@@ -1329,6 +1329,12 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
                 continue
             rname = str(rj["name"])
             r_gpus = [uuid_to_idx[u] for u in (rj.get("gpus") or []) if u in uuid_to_idx]
+            raw_tail = rj.get("tail")
+            tail_lines = [str(x) for x in raw_tail if x is not None] if isinstance(raw_tail, list) else []
+            raw_log_tail = "\n".join(tail_lines) if tail_lines else (str(rj["log_tail"]) if isinstance(rj.get("log_tail"), str) and rj["log_tail"] else None)
+            if raw_log_tail and len(raw_log_tail.encode("utf-8", errors="ignore")) > 64 * 1024:
+                raw_log_tail = raw_log_tail.encode("utf-8", errors="ignore")[-(64 * 1024):].decode("utf-8", errors="ignore")
+            raw_last = (tail_lines[-1] if tail_lines else None) or (str(rj["last_line"]) if isinstance(rj.get("last_line"), str) and rj["last_line"] else None)
             run_map[rname] = {
                 "id": rname,
                 **({"attempt_id": rj["attempt_id"]} if DB.row_attempt_id(rj) else {}),
@@ -1339,8 +1345,9 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
                 "rc": None,
                 "est_min": rj.get("est_min"),
                 "progress": None,
-                "last_line": (rj.get("tail") or [None])[-1] if isinstance(rj.get("tail"), list) and rj.get("tail") else None,
-                "log_mtime": None,
+                "last_line": raw_last,
+                **({"log_tail": raw_log_tail} if raw_log_tail else {}),
+                "log_mtime": round(t, 3) if (raw_last or raw_log_tail) else None,
                 "artifact_dir": art_def,
                 "util_mean": None,
                 "vram_peak": None,
@@ -1362,6 +1369,13 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             done_map[(str(j["id"]), DB.row_attempt_id(j) or round(float(j.get("start_ts") or j.get("end_ts") or 0)))] = j
         else:
             other_jobs.append(j)
+    prev_logs_by_id: dict[str, tuple[str | None, str | None]] = {}
+    for pj in list(rec.get("jobs") or []) + list(jobs or []):
+        if isinstance(pj, dict) and pj.get("id"):
+            lt = pj.get("log_tail") if isinstance(pj.get("log_tail"), str) and pj["log_tail"] else None
+            ll = pj.get("last_line") if isinstance(pj.get("last_line"), str) and pj["last_line"] else None
+            if lt or ll:
+                prev_logs_by_id[str(pj["id"])] = (lt, ll)
     for row in usage:
         if not isinstance(row, dict) or row.get("proxy") or row.get("requeued") or row.get("void"):
             continue
@@ -1396,6 +1410,14 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
                 continue
             if (prev_st == "unknown") == (new_st == "unknown") and float(prev.get("end_ts") or 0) > e1:
                 continue
+        prev_lt, prev_ll = prev_logs_by_id.get(rname, (None, None))
+        row_tail = row.get("tail")
+        row_lt = ("\n".join(str(x) for x in row_tail if x is not None) if isinstance(row_tail, list) and row_tail else None) or (
+            str(row["log_tail"]) if isinstance(row.get("log_tail"), str) and row["log_tail"] else None
+        ) or prev_lt
+        row_ll = (str(row["last_line"]) if isinstance(row.get("last_line"), str) and row["last_line"] else None) or (
+            str(row_tail[-1]) if isinstance(row_tail, list) and row_tail else None
+        ) or prev_ll
         done_map[dkey] = {
             **({"attempt_id": row["attempt_id"]} if DB.row_attempt_id(row) else {}),
             "id": rname,
@@ -1407,6 +1429,8 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             "root": row.get("root"),
             "queue": row.get("queue"),
             "artifact_dir": row.get("artifact_dir") or art_def,
+            **({"log_tail": row_lt} if row_lt else {}),
+            **({"last_line": row_ll} if row_ll else {}),
             "util_mean": row.get("gpu_util"),
             "vram_peak": row.get("vram_peak"),
             "ram_peak": row.get("ram_peak"),

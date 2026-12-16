@@ -352,6 +352,10 @@ class ProviderLocalState:
             st[field] = parsed_map
         return st
 
+    def sample_seq(self) -> int:
+        with self._lock:
+            return int(self.data.get("sample_seq") or 0)
+
     def next_sample_seq(self) -> int:
         """持久化跨进程重启单调递增的采样序号（清单 3 / P1-V02）。"""
         with self._lock:
@@ -649,6 +653,7 @@ class ColabHostDaemon:
         self._pending_drive_summary: dict[str, Any] | None = None
         self._fail_streak = 0
         self._boot_id = secrets.token_hex(4)
+        self._last_observed_at = 0.0
         self._sample_lock = threading.Lock()
         self._hb_lock = threading.Lock()
         self._stats_lock = threading.Lock()
@@ -659,7 +664,10 @@ class ColabHostDaemon:
         """铁律 1 + 清单 3（P0-R01/P0-Q01/P1-V02）：持久化跨重启单调递增 sample_seq，在采样完成瞬间固化 (sample_id, sample_seq, observed_at)。"""
         with self._sample_lock:
             seq = self.state.next_sample_seq()
-            return f"s-{self._boot_id}-{seq}", seq, round(float(self.clock()), 6)
+            obs = round(float(self.clock()), 6)
+            if obs > self._last_observed_at:
+                self._last_observed_at = obs
+            return f"s-{self._boot_id}-{seq}", seq, obs
 
     def _sample_sessions(self) -> tuple[list[dict[str, Any]], str | None, str, str, int, float]:
         """采集一次 `colab sessions` 并在采集瞬间固化 (sample_id, sample_seq, observed_at)（清单 3 / P0-V03）。"""
@@ -749,6 +757,14 @@ class ColabHostDaemon:
         """先落盘 pending_acks 再向看板发送 ACK；仅 200 或 400/403 不可重试错才清理，断网/503 自动留盘补发（P1-04/P1-Q04）。"""
         clean_ack = dict(ack)
         clean_ack.pop("_done_at", None)
+        if str(clean_ack.get("op") or "") != "sessions":
+            clean_ack.setdefault("provider_boot_id", self._boot_id)
+            cur_sseq = self.state.sample_seq()
+            if cur_sseq > 0:
+                clean_ack.setdefault("provider_sample_seq", cur_sseq)
+            eff_obs_t = max(float(self._last_observed_at or 0.0), float(self.clock() or 0.0))
+            if eff_obs_t > 0.0:
+                clean_ack.setdefault("provider_observed_at", round(eff_obs_t, 6))
         if op_id:
             self.state.queue_pending_ack(
                 op_id, clean_ack, now=self.clock(), record_completed=record_completed, keep_inflight=keep_inflight,
@@ -831,13 +847,14 @@ class ColabHostDaemon:
                 body["drive_summary"] = drive_sum
             code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
             if code == 200:
-                u_ok = resp.get("usage_saved") is not False
-                d_ok = resp.get("drive_saved") is not False
+                # P2-1：仅在服务端明确返回 usage_saved is True / drive_saved is True 时清除统计缓存；重复采样返回 None 时保留待补发
+                u_ok = resp.get("usage_saved") is True
+                d_ok = resp.get("drive_saved") is True
                 with self._stats_lock:
                     if usage and u_ok:
                         self._pending_usage = None
                         self._last_usage_sync = self.clock()
-                    elif include_usage and u_ok and not usage:
+                    elif include_usage and not usage and not resp.get("duplicate_sample") and not resp.get("stale_sample"):
                         self._last_usage_sync = self.clock()
                     if drive_sum and d_ok:
                         self._pending_drive_summary = None
@@ -887,7 +904,8 @@ class ColabHostDaemon:
                 iid = str(rec.get("instance_id") or "")
                 loc = self.state.managed_sessions().get(sname) or {}
                 rpid = loc.get("remote_pid") or rec.get("remote_pid")
-                log_p = str(rec.get("log") or f"{LE.LAUNCH_DIR}/{hid or sname}.log")
+                default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
+                log_p = str(rec.get("log") or default_log)
                 alive_remote = False
                 online_remote = False
                 probe_err: str | None = None
@@ -1052,7 +1070,8 @@ class ColabHostDaemon:
                 "op_id": op_id, "op": "launch_worker", "ok": False, "session_name": sname,
                 "error_kind": "config", "error": "缺少启动统一 Agent 所需的 project/host_id/agent_token/board_url",
             }
-        data_root = str(payload.get("data_root") or f"/tmp/labmon/{hid}").strip()
+        default_root = f"/tmp/labmon/{hid}/{iid}" if iid else f"/tmp/labmon/{hid}"
+        data_root = str(payload.get("data_root") or default_root).strip()
         worker_home = str(payload.get("worker_home") or f"{data_root}/labmon").strip()
         root_dir = str(payload.get("root") or f"{data_root}/work").strip()
         jobs_name = str(payload.get("jobs_name") or "jobs.txt").strip().lstrip("/")
@@ -1096,7 +1115,7 @@ class ColabHostDaemon:
                 "error_kind": "forbidden", "error": "检测到 agent_token 残留在非 env 参数中，已拒绝启动",
             }
 
-        log_path = f"{LE.LAUNCH_DIR}/{hid or sname}.log"
+        log_path = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
         remote_args: dict[str, Any] = {
             "argv": argv_remote,
             "env": env,
@@ -1341,7 +1360,13 @@ class ColabHostDaemon:
                 self._fail_streak += 1
                 return []
         self._flush_pending_acks()
-        path = f"/api/colab/provider/poll?timeout={self.poll_timeout_s:g}"
+        # P1-2：长轮询领单携带本机最新逻辑采样坐标 (boot_id, sample_seq, observed_at)，供服务端建立供给侧同源因果基线
+        cur_sseq = self.state.sample_seq()
+        q_parts = [f"timeout={self.poll_timeout_s:g}", f"boot_id={urllib.parse.quote(self._boot_id, safe='')}", f"sample_seq={cur_sseq}"]
+        eff_obs_t = max(float(self._last_observed_at or 0.0), float(self.clock() or 0.0))
+        if eff_obs_t > 0.0:
+            q_parts.append(f"observed_at={eff_obs_t:.6f}")
+        path = "/api/colab/provider/poll?" + "&".join(q_parts)
         min_hop = self.poll_timeout_s + 10.0
         code, data = self.transport.request("GET", path, None, timeout=self.poll_timeout_s + 15.0, min_hop_timeout=min_hop)
         if code != 200:
@@ -1365,7 +1390,8 @@ class ColabHostDaemon:
         iid = str(rec.get("instance_id") or "")
         loc = self.state.managed_sessions().get(sname) or {}
         rpid = loc.get("remote_pid") or rec.get("remote_pid")
-        log_p = str(rec.get("log") or f"{LE.LAUNCH_DIR}/{hid or sname}.log")
+        default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
+        log_p = str(rec.get("log") or default_log)
         try:
             chk = CR.exec_remote(
                 self.runner, self.colab_bin, "launch_check",

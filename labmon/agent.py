@@ -2374,6 +2374,9 @@ def provider_poll(
     since_rev: int = 0,
     stop_ev: threading.Event | None = None,
     redeliver_s: float = PROVIDER_REDELIVER_S,
+    provider_boot_id: str | None = None,
+    provider_sample_seq: int | None = None,
+    provider_observed_at: float | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
     """供给侧出站 HTTPS 长轮询：先做切主冻结检查与补刷事务化发件箱/作废项，再按控制代次升序投递并在响应瞬间内存按需物化短寿命令牌（P0-R02/P0-R03/P1-R04/P1-N08）。"""
@@ -2476,9 +2479,23 @@ def provider_poll(
             except OSError:
                 pass
             continue
-        # 点 4（P0-V05）：每次投递或重投 new 均将 last_delivered_at 持久化到 SQLite 业务尝试记录中，不依赖发件箱记录留存
-        if str(mat.get("op") or "") == "new" and isinstance(deliv_ts_item, (int, float)):
-            CLP.record_grab_op_delivered(pid, str(mat.get("op_id") or ""), float(deliv_ts_item))
+        # 点 4 + P1-2：每次投递或重投 new/stop 均将供给侧同源逻辑坐标 (boot_id, sample_seq, observed_at) 持久化落库，彻底消除跨机墙钟比较
+        mat_op = str(mat.get("op") or "")
+        mat_oid = str(mat.get("op_id") or "")
+        if mat_op == "new" and isinstance(deliv_ts_item, (int, float)):
+            CLP.record_grab_op_delivered(
+                pid, mat_oid, float(deliv_ts_item),
+                provider_boot_id=provider_boot_id,
+                provider_sample_seq=provider_sample_seq,
+                provider_observed_at=provider_observed_at,
+            )
+        elif mat_op == "stop":
+            CLP.record_stop_op_delivered(
+                pid, mat_oid,
+                provider_boot_id=provider_boot_id,
+                provider_sample_seq=provider_sample_seq,
+                provider_observed_at=provider_observed_at,
+            )
         cmds.append(mat)
     return {
         "ok": True,
@@ -2605,6 +2622,7 @@ def provider_record_heartbeat(
     duplicate_sample = bool(sample_key and sample_key in seen_samples)
     stale_sample = bool(
         prev_dict is not None
+        and same_boot_or_legacy
         and (
             (sample_seq is not None and prev_cseq > 0 and sample_seq <= prev_cseq)
             or (has_explicit_obs and obs_at is not None and prev_obs > 0.0 and obs_at < prev_obs)
@@ -2627,7 +2645,7 @@ def provider_record_heartbeat(
         snap_seq = prev_seq
     eff_sessions = sessions if sessions_ok else (list(prev_dict.get("sessions") or []) if prev_dict else [])
     if sessions_ok and has_sample_identity and obs_at is not None:
-        eff_obs: float | None = round(max(prev_obs, obs_at), 6)
+        eff_obs: float | None = round(max(prev_obs, obs_at) if same_boot_or_legacy else obs_at, 6)
     elif prev_obs > 0.0:
         eff_obs = round(prev_obs, 6)
     else:

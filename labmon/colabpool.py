@@ -114,16 +114,177 @@ def _persisted_provider_watermark(pid: str | None) -> dict[str, Any]:
     }
 
 
-def _mark_session_stopped_in_tx(grab: dict[str, Any], sname: str, now: float) -> None:
-    """记录已确认停止会话的短时墓碑，阻止早于停卡时刻的迟到 sessions ACK 重新复活已删热卡（P1-V10）。"""
+def _norm_provider_baseline(raw: object) -> dict[str, Any]:
+    """归一化供给侧同源逻辑基线 {boot_id, sample_seq, observed_at}（绝不混入看板墙钟，P1-2）。"""
+    if isinstance(raw, Mapping):
+        bid = str(raw.get("boot_id") or "").strip()[:40] or None
+        raw_seq = raw.get("sample_seq")
+        sseq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else 0
+        raw_obs = raw.get("observed_at")
+        obs = round(float(raw_obs), 6) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else 0.0
+        return {"boot_id": bid, "sample_seq": sseq, "observed_at": obs}
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0:
+        return {"boot_id": None, "sample_seq": 0, "observed_at": round(float(raw), 6)}
+    return {"boot_id": None, "sample_seq": 0, "observed_at": 0.0}
+
+
+def _has_provider_baseline(base: Mapping[str, Any] | None) -> bool:
+    b = _norm_provider_baseline(base)
+    return bool(int(b["sample_seq"]) > 0 or float(b["observed_at"]) > 0.0)
+
+
+def _merge_provider_baseline(prev: object, nxt: object) -> dict[str, Any]:
+    """合并两个供给侧同源基线：同 boot_id 取最大 (sample_seq, observed_at)，新 boot_id 取代旧代次。"""
+    a = _norm_provider_baseline(prev)
+    b = _norm_provider_baseline(nxt)
+    a_has = bool(a["boot_id"] or a["sample_seq"] > 0 or a["observed_at"] > 0.0)
+    b_has = bool(b["boot_id"] or b["sample_seq"] > 0 or b["observed_at"] > 0.0)
+    if not b_has:
+        return a
+    if not a_has:
+        return b
+    if a["boot_id"] and b["boot_id"] and a["boot_id"] != b["boot_id"]:
+        return b
+    return {
+        "boot_id": b["boot_id"] or a["boot_id"],
+        "sample_seq": max(int(a["sample_seq"]), int(b["sample_seq"])),
+        "observed_at": round(max(float(a["observed_at"]), float(b["observed_at"])), 6),
+    }
+
+
+def _provider_sample_baseline(
+    pid: str | None,
+    grab: Mapping[str, Any],
+    *,
+    boot_id: str | None = None,
+    sample_seq: int | None = None,
+    observed_at: float | None = None,
+) -> dict[str, Any]:
+    """汇总当前已知的供给侧同源基线（仅取供给侧自身汇报过的 boot_id / sample_seq / observed_at，零看板墙钟）。"""
+    base = _norm_provider_baseline(None)
+    for src in (grab, _mem_watermark(pid), _persisted_provider_watermark(pid)):
+        if not isinstance(src, Mapping):
+            continue
+        sb = {
+            "boot_id": str(src.get("last_sample_boot") or "").strip()[:40] or None,
+            "sample_seq": int(src.get("last_sample_seq") or 0),
+            "observed_at": float(src.get("last_observed_at") or 0.0),
+        }
+        base = _merge_provider_baseline(base, sb)
+    explicit = _norm_provider_baseline({
+        "boot_id": boot_id,
+        "sample_seq": sample_seq,
+        "observed_at": observed_at,
+    })
+    return _merge_provider_baseline(base, explicit)
+
+
+def _ack_provider_baseline(pid: str | None, grab: Mapping[str, Any], body: Mapping[str, Any] | None) -> dict[str, Any]:
+    """从非 sessions ACK 中提取供给侧附带的同源坐标并与三源水位合并。"""
+    if not isinstance(body, Mapping):
+        return _provider_sample_baseline(pid, grab)
+    raw_bid = body.get("provider_boot_id") or body.get("boot_id")
+    raw_seq = body.get("provider_sample_seq") if "provider_sample_seq" in body else body.get("sample_seq")
+    raw_obs = body.get("provider_observed_at") if "provider_observed_at" in body else body.get("observed_at")
+    return _provider_sample_baseline(
+        pid,
+        grab,
+        boot_id=str(raw_bid).strip()[:40] if isinstance(raw_bid, str) and raw_bid.strip() else None,
+        sample_seq=int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else None,
+        observed_at=float(raw_obs) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else None,
+    )
+
+
+def _is_sample_after_provider_baseline(
+    base: Mapping[str, Any] | None,
+    *,
+    boot_id: str | None,
+    sample_seq: int | None,
+    observed_at: float | None,
+    reconciled: bool = True,
+) -> bool:
+    """判断一次供给侧快照是否严格晚于给定供给侧同源基线（纯同源因果，彻底杜绝跨机墙钟比较，P1-2）。"""
+    b = _norm_provider_baseline(base)
+    b_boot = b.get("boot_id")
+    b_seq = int(b.get("sample_seq") or 0)
+    b_obs = float(b.get("observed_at") or 0.0)
+    c_boot = str(boot_id or "").strip()[:40] or None
+    c_seq = int(sample_seq) if isinstance(sample_seq, int) and not isinstance(sample_seq, bool) and sample_seq > 0 else 0
+    c_obs = float(observed_at) if isinstance(observed_at, (int, float)) and not isinstance(observed_at, bool) and float(observed_at) > 0 else 0.0
+    if b_boot and c_boot and b_boot != c_boot:
+        return bool(reconciled and (c_seq > 0 or c_obs > 0.0))
+    if b_seq > 0:
+        if c_seq > 0:
+            if c_seq <= b_seq:
+                return False
+            if b_obs > 0.0 and c_obs > 0.0 and c_obs < b_obs:
+                return False
+            return True
+        # 仅当对方未带 sample_seq 时退回同源供给侧 observed_at 比较
+        return bool(b_obs > 0.0 and c_obs > b_obs)
+    if b_obs > 0.0:
+        return bool(c_obs > b_obs)
+    return False
+
+
+def _is_sample_before_provider_baseline(
+    base: Mapping[str, Any] | None,
+    *,
+    boot_id: str | None,
+    sample_seq: int | None,
+    observed_at: float | None,
+) -> bool:
+    """判断快照是否严格早于热卡诞生时的供给侧同源基线（同 boot_id 下序号或同源时钟倒退）。"""
+    b = _norm_provider_baseline(base)
+    b_boot = b.get("boot_id")
+    b_seq = int(b.get("sample_seq") or 0)
+    b_obs = float(b.get("observed_at") or 0.0)
+    c_boot = str(boot_id or "").strip()[:40] or None
+    if b_boot and c_boot and b_boot != c_boot:
+        return False
+    c_seq = int(sample_seq) if isinstance(sample_seq, int) and not isinstance(sample_seq, bool) and sample_seq > 0 else 0
+    c_obs = float(observed_at) if isinstance(observed_at, (int, float)) and not isinstance(observed_at, bool) and float(observed_at) > 0 else 0.0
+    if b_seq > 0 and c_seq > 0:
+        return c_seq < b_seq
+    if b_obs > 0.0 and c_obs > 0.0:
+        return c_obs < b_obs
+    return False
+
+
+def _mark_session_stopped_in_tx(
+    grab: dict[str, Any],
+    sname: str,
+    now: float,
+    *,
+    pid: str | None = None,
+    stop_base: Mapping[str, Any] | None = None,
+) -> None:
+    """记录已确认停止会话的同源供给侧基线墓碑，阻止停卡前迟到 sessions ACK 复活已删热卡（P1-V10 / P1-2）。"""
     sn = str(sname or "").strip()
     if not sn:
         return
+    base = _norm_provider_baseline(stop_base) if stop_base is not None else _provider_sample_baseline(pid, grab)
+    entry = {**base, "marked_at": round(float(now), 3)}
     rs = grab.setdefault("recently_stopped", {})
-    rs[sn] = round(float(now), 6)
+    rs[sn] = entry
     if len(rs) > 64:
-        ordered = sorted(rs.items(), key=lambda kv: float(kv[1] or 0.0))
+        def _sort_key(kv: tuple[str, Any]) -> float:
+            v = kv[1]
+            if isinstance(v, Mapping):
+                return float(v.get("marked_at") or v.get("observed_at") or 0.0)
+            return float(v or 0.0)
+        ordered = sorted(rs.items(), key=_sort_key)
         grab["recently_stopped"] = dict(ordered[-64:])
+
+
+def _same_sample_stream(src: Mapping[str, Any], provider_id: str | None, boot_id: str | None) -> bool:
+    """判断水位来源与当前采样是否属于同一 (provider_id, boot_id) 供给侧会话流（跨重启/换机换 boot_id 后重置时钟流）。"""
+    last_prov = str(src.get("last_sample_provider") or "").strip()
+    last_boot = str(src.get("last_sample_boot") or "").strip()
+    return (
+        (not provider_id or not last_prov or str(provider_id) == last_prov)
+        and (not boot_id or not last_boot or str(boot_id) == last_boot)
+    )
 
 
 def _update_mem_watermark(
@@ -146,23 +307,22 @@ def _update_mem_watermark(
             "last_sample_provider": None,
             "last_sample_boot": None,
         })
+        same_stream = _same_sample_stream(cur, provider_id, boot_id)
         if snapshot_seq is not None and int(snapshot_seq) > int(cur.get("last_consumed_snapshot_seq") or 0):
             cur["last_consumed_snapshot_seq"] = int(snapshot_seq)
-        if observed_at is not None and float(observed_at) > float(cur.get("last_observed_at") or 0.0):
+        if observed_at is not None and (not same_stream or float(observed_at) > float(cur.get("last_observed_at") or 0.0)):
             cur["last_observed_at"] = round(float(observed_at), 6)
         if sample_seq is not None and int(sample_seq) > 0:
-            last_prov = str(cur.get("last_sample_provider") or "").strip()
-            last_boot = str(cur.get("last_sample_boot") or "").strip()
-            same_stream = (
-                (not provider_id or not last_prov or str(provider_id) == last_prov)
-                and (not boot_id or not last_boot or str(boot_id) == last_boot)
-            )
             if not same_stream or int(sample_seq) > int(cur.get("last_sample_seq") or 0):
                 cur["last_sample_seq"] = int(sample_seq)
-                if provider_id:
-                    cur["last_sample_provider"] = str(provider_id)
-                if boot_id:
-                    cur["last_sample_boot"] = str(boot_id)
+        elif not same_stream:
+            cur["last_sample_seq"] = 0
+        if not same_stream or not cur.get("last_sample_provider"):
+            if provider_id:
+                cur["last_sample_provider"] = str(provider_id)
+        if not same_stream or not cur.get("last_sample_boot"):
+            if boot_id:
+                cur["last_sample_boot"] = str(boot_id)
 
 
 class ColabPoolError(Exception):
@@ -2327,6 +2487,40 @@ def record_attempt_finish(
         )
 
 
+def _extract_ephemeral_job_log(job_rec: Mapping[str, Any] | None) -> tuple[str | None, str | None]:
+    """从 EphemeralAgent 任务记录中提取并截断多行日志文本与最后一行（供运行中增量同步与终态落账共用，P2-2）。"""
+    if not isinstance(job_rec, Mapping):
+        return None, None
+    raw_text = job_rec.get("log_text")
+    if not isinstance(raw_text, str) or not raw_text:
+        raw_tail = job_rec.get("log_tail")
+        if isinstance(raw_tail, str) and raw_tail:
+            raw_text = raw_tail
+        else:
+            tail_v = job_rec.get("tail")
+            if isinstance(tail_v, list):
+                lines = [str(x).rstrip("\r\n") for x in tail_v if x is not None and str(x).strip()]
+                raw_text = "\n".join(lines) if lines else None
+            elif isinstance(tail_v, str) and tail_v:
+                raw_text = tail_v
+            else:
+                raw_text = None
+    log_text: str | None = None
+    if isinstance(raw_text, str) and raw_text.strip():
+        log_text, _ = _truncate_utf8_tail(raw_text, LOG_MAX_BYTES)
+    raw_last = job_rec.get("last_line")
+    last_line = str(raw_last).strip()[:500] if isinstance(raw_last, str) and raw_last.strip() else None
+    if last_line is None and log_text:
+        for ln in reversed(log_text.splitlines()):
+            s = ln.strip()
+            if s:
+                last_line = s[:500]
+                break
+    if log_text is None and last_line:
+        log_text = last_line
+    return log_text, last_line
+
+
 def confirm_instance_stopped(
     host_id: str,
     instance_id: str | None = None,
@@ -2334,7 +2528,7 @@ def confirm_instance_stopped(
     strict_read: bool = False,
     t: float | None = None,
 ) -> int:
-    """实例终态/关闭确认回调：优先采用 ephemeral 记录中的真实完成终态（done/failed/rc），无终态才兜底 killed(143)，并释放全部活跃/释放中租约（P1-06/P1-N03/P1-V08）。"""
+    """实例终态/关闭确认回调：优先采用 ephemeral 记录中的真实完成终态（done/failed/rc）与任务日志，无终态才兜底 killed(143)，并释放全部活跃/释放中租约（P1-06/P1-N03/P1-V08/P2-2）。"""
     if not host_id or not LS.primary():
         return 0
     now = util.now() if t is None else float(t)
@@ -2347,6 +2541,7 @@ def confirm_instance_stopped(
             (host_id,),
         ).fetchall()
     ep_jobs_by_name: dict[str, dict[str, Any]] = {}
+    ep_any_jobs_by_name: dict[str, dict[str, Any]] = {}
     if a_rows:
         from . import ephemeral as EP
         ep_path = EP._file(host_id)
@@ -2363,8 +2558,10 @@ def confirm_instance_stopped(
                 ep_rec = None
         if isinstance(ep_rec, dict) and (not instance_id or ep_rec.get("instance_id") == instance_id):
             for j in ep_rec.get("jobs") or []:
-                if isinstance(j, Mapping) and j.get("id") and str(j.get("status") or "") in ("done", "failed", "killed"):
-                    ep_jobs_by_name[str(j["id"])] = dict(j)
+                if isinstance(j, Mapping) and j.get("id"):
+                    ep_any_jobs_by_name[str(j["id"])] = dict(j)
+                    if str(j.get("status") or "") in ("done", "failed", "killed"):
+                        ep_jobs_by_name[str(j["id"])] = dict(j)
     matched: list[tuple[str, str]] = []
     for aid, a_inst, jname in a_rows:
         if instance_id and a_inst and str(a_inst) != str(instance_id):
@@ -2375,15 +2572,19 @@ def confirm_instance_stopped(
         if ep_j is not None:
             st_real = str(ep_j.get("status") or "killed")
             rc_real = ep_j.get("rc")
+            log_t, last_l = _extract_ephemeral_job_log(ep_j)
             res = record_attempt_finish(
                 aid,
                 status=st_real if st_real in ("done", "failed", "killed", "unknown") else "killed",
                 rc=int(rc_real) if isinstance(rc_real, int) and not isinstance(rc_real, bool) else (0 if st_real == "done" else 143),
+                log_text=log_t,
+                last_line=last_l,
                 artifact_dir=str(ep_j.get("artifact_dir")) if ep_j.get("artifact_dir") else None,
                 t=now,
             )
         else:
-            res = record_attempt_finish(aid, status="killed", rc=143, t=now)
+            log_t, last_l = _extract_ephemeral_job_log(ep_any_jobs_by_name.get(jname))
+            res = record_attempt_finish(aid, status="killed", rc=143, log_text=log_t, last_line=last_l, t=now)
         if not res.get("already_finished"):
             finished += 1
     # 同时释放该实例下已确认下线的空转/active/releasing 租约，杜绝不经 queue kill 直接停机导致的永久卡槽
@@ -4831,10 +5032,21 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
         str(k): dict(v) for k, v in (raw.get("adopted_sessions") or {}).items()
         if isinstance(v, Mapping) and str(k).strip()
     } if isinstance(raw.get("adopted_sessions"), Mapping) else {}
-    st["recently_stopped"] = {
-        str(k).strip(): float(v) for k, v in (raw.get("recently_stopped") or {}).items()
-        if str(k).strip() and isinstance(v, (int, float)) and not isinstance(v, bool)
-    } if isinstance(raw.get("recently_stopped"), Mapping) else {}
+    rs_norm: dict[str, Any] = {}
+    if isinstance(raw.get("recently_stopped"), Mapping):
+        for k, v in (raw.get("recently_stopped") or {}).items():
+            ks = str(k).strip()
+            if not ks:
+                continue
+            if isinstance(v, Mapping):
+                nb = _norm_provider_baseline(v)
+                mk = v.get("marked_at")
+                if isinstance(mk, (int, float)) and not isinstance(mk, bool):
+                    nb["marked_at"] = round(float(mk), 3)
+                rs_norm[ks] = nb
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                rs_norm[ks] = _norm_provider_baseline(v)
+    st["recently_stopped"] = rs_norm
     st["processed_ops"] = {
         str(k): dict(v) for k, v in (raw.get("processed_ops") or {}).items()
         if isinstance(v, Mapping) and str(k).strip()
@@ -5357,16 +5569,23 @@ def _enter_releasing_in_tx(
     *,
     reason: str,
     events: list[dict[str, Any]],
+    release_base: Mapping[str, Any] | None = None,
 ) -> str:
-    """将托管/已收编热卡原子置为 releasing 并在同事务登记唯一 stop 指令（保留浮点 releasing_since 与作废旧 stop_op_id，P0-Q03/P1-05/P2-N02）。"""
+    """将托管/已收编热卡原子置为 releasing 并在同事务登记唯一 stop 指令（记录供给侧同源 release_prov_base 并作废旧 stop_op_id，P0-Q03/P1-05/P1-2）。"""
     prev_stop_op = str(card.get("stop_op_id") or "").strip() or None
     stop_op = f"stop-{secrets.token_hex(6)}"
     rel_ts = round(float(now), 6)
+    eff_rel_base = _merge_provider_baseline(
+        card.get("release_prov_base"),
+        release_base if release_base is not None else _provider_sample_baseline(pid, grab),
+    )
     card["state"] = "releasing"
     card["release_reason"] = reason
     if not card.get("releasing_since"):
         card["releasing_since"] = rel_ts
     card["releasing_at"] = rel_ts
+    if _has_provider_baseline(eff_rel_base):
+        card["release_prov_base"] = eff_rel_base
     card["stop_op_id"] = stop_op
     card["stop_fail_count"] = int(card.get("stop_fail_count") or 0)
     card["next_stop_retry_at"] = round(now + 60.0, 3)
@@ -5400,8 +5619,16 @@ def _enter_releasing_in_tx(
     return stop_op
 
 
-def record_grab_op_delivered(pool_id: str, op_id: str, delivered_at: float) -> None:
-    """点 4（P0-V05）：将每次投递/重投 `new` 的浮点时间戳持久化到 SQLite 业务尝试记录中，覆盖重投/ACK/撤销与重启全路径。"""
+def record_grab_op_delivered(
+    pool_id: str,
+    op_id: str,
+    delivered_at: float,
+    *,
+    provider_boot_id: str | None = None,
+    provider_sample_seq: int | None = None,
+    provider_observed_at: float | None = None,
+) -> None:
+    """点 4（P0-V05 / P1-2）：将每次投递/重投 `new` 的投递记录与供给侧同源基线 (boot_id, sample_seq, observed_at) 持久化到 SQLite 业务尝试记录中，彻底消除跨机墙钟比较。"""
     if not LS.primary():
         return
     oid = str(op_id or "").strip()
@@ -5409,12 +5636,19 @@ def record_grab_op_delivered(pool_id: str, op_id: str, delivered_at: float) -> N
         return
     pid = canonical_pool_id(pool_id)
     deliv_ts = round(float(delivered_at), 6)
-    with DB.colab_write_tx("持久化记录 Colab 池抢卡指令投递时刻") as conn:
+    with DB.colab_write_tx("持久化记录 Colab 池抢卡指令投递基线") as conn:
         row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
         if row is None:
             return
         pstate = _json_loads_dict(row[0])
         grab = _norm_colab_grab(pstate.get("grab"))
+        deliv_base = _provider_sample_baseline(
+            pid,
+            grab,
+            boot_id=provider_boot_id,
+            sample_seq=provider_sample_seq,
+            observed_at=provider_observed_at,
+        )
         updated = False
         for gt in grab.get("tasks") or []:
             att = gt.get("attempt") if isinstance(gt, dict) and isinstance(gt.get("attempt"), dict) else None
@@ -5426,6 +5660,59 @@ def record_grab_op_delivered(pool_id: str, op_id: str, delivered_at: float) -> N
                 if deliv_ts > prev_last:
                     att["last_delivered_at"] = deliv_ts
                     updated = True
+                merged_b = _merge_provider_baseline(att.get("prov_base"), deliv_base)
+                if _has_provider_baseline(merged_b) and merged_b != att.get("prov_base"):
+                    att["prov_base"] = merged_b
+                    updated = True
+        if updated:
+            pstate["grab"] = grab
+            conn.execute(
+                "UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?",
+                (_json_dumps(pstate), pid),
+            )
+
+
+def record_stop_op_delivered(
+    pool_id: str,
+    op_id: str,
+    *,
+    provider_boot_id: str | None = None,
+    provider_sample_seq: int | None = None,
+    provider_observed_at: float | None = None,
+) -> None:
+    """持久化记录 `stop` 指令投递/重投时刻的供给侧同源基线，杜绝停卡前迟到空快照提前删除 releasing 热卡（P1-2）。"""
+    if not LS.primary():
+        return
+    oid = str(op_id or "").strip()
+    if not oid:
+        return
+    pid = canonical_pool_id(pool_id)
+    with DB.colab_write_tx("持久化记录 Colab 池停卡指令投递基线") as conn:
+        row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+        if row is None:
+            return
+        pstate = _json_loads_dict(row[0])
+        grab = _norm_colab_grab(pstate.get("grab"))
+        deliv_base = _provider_sample_baseline(
+            pid,
+            grab,
+            boot_id=provider_boot_id,
+            sample_seq=provider_sample_seq,
+            observed_at=provider_observed_at,
+        )
+        updated = False
+        for card in (grab.get("warm_cards") or {}).values():
+            if not isinstance(card, dict) or card.get("state") != "releasing":
+                continue
+            if str(card.get("stop_op_id") or "").strip() != oid:
+                continue
+            if not card.get("stop_delivered"):
+                card["stop_delivered"] = True
+                updated = True
+            merged_b = _merge_provider_baseline(card.get("release_prov_base"), deliv_base)
+            if _has_provider_baseline(merged_b) and merged_b != card.get("release_prov_base"):
+                card["release_prov_base"] = merged_b
+                updated = True
         if updated:
             pstate["grab"] = grab
             conn.execute(
@@ -5578,7 +5865,7 @@ def _reserve_warm_card_launch_in_tx(
                 if att_old is not None:
                     att_old["cancel_requested"] = True
 
-    data_root = f"/tmp/labmon/{hid}"
+    data_root = f"/tmp/labmon/{hid}/{iid}"
     jobs_name = str(job["jobs_name"] or "jobs.txt").strip().lstrip("/")
     grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
     _queue_outbox_in_tx(
@@ -5961,6 +6248,9 @@ def materialize_provider_command(
     proj = str(payload.get("project") or "")
     sub = str(payload.get("submitted_by") or colab_pool_owner(pid) or "")
     accel = str(payload.get("accel") or "CPU")
+    pl_data_root = str(payload.get("data_root") or (f"/tmp/labmon/{hid}/{iid}" if iid else f"/tmp/labmon/{hid}"))
+    pl_worker_home = str(payload.get("worker_home") or f"{pl_data_root}/labmon")
+    pl_local_dir = str(payload.get("local_dir") or f"{pl_data_root}/local")
     try:
         reg_resp, _ = EP.register_agent(
             {
@@ -5972,6 +6262,9 @@ def materialize_provider_command(
                 "colab_pool": pid,
                 "materialized_job": str(payload.get("job_name") or ""),
                 "expected_launch_op_id": oid,
+                "data_root": pl_data_root,
+                "worker_home": pl_worker_home,
+                "local_dir": pl_local_dir,
             },
             who=sub,
             who_role="admin",
@@ -5981,13 +6274,13 @@ def materialize_provider_command(
         _rollback_launch_reservation(pid, sname, hid, iid, now, reason=str(exc), launch_op_id=oid)
         return None
 
-    data_root = str(reg_resp.get("data_root") or payload.get("data_root") or f"/tmp/labmon/{hid}")
+    data_root = str(reg_resp.get("data_root") or pl_data_root)
     jobs_name = str(payload.get("jobs_name") or "jobs.txt").strip().lstrip("/")
     payload["agent_token"] = str(reg_resp.get("agent_token") or "")
     payload["board_url"] = _resolve_board_url_for_ephemeral()
     payload["data_root"] = data_root
-    payload["worker_home"] = str(reg_resp.get("worker_home") or f"{data_root}/labmon")
-    payload["local_dir"] = str(reg_resp.get("local_dir") or f"{data_root}/local")
+    payload["worker_home"] = str(reg_resp.get("worker_home") or pl_worker_home)
+    payload["local_dir"] = str(reg_resp.get("local_dir") or pl_local_dir)
     payload["root"] = f"{data_root}/work"
     payload["jobs_file"] = f"{data_root}/work/{jobs_name}"
     return out
@@ -6154,6 +6447,68 @@ def _ephemeral_matches_launch_card(ep_rec: Mapping[str, Any] | None, card: Mappi
     return bool(c_lop and e_lop and e_lop == c_lop)
 
 
+def _sync_ephemeral_running_logs(
+    pid: str,
+    hid: str,
+    iid: str | None,
+    rec: Mapping[str, Any],
+    now: float,
+) -> int:
+    """将 EphemeralAgent 上报的运行中任务日志幂等同步进 SQLite（仅在日志文本或末行确有变化时写盘，零空写，P2-2）。"""
+    raw_jobs = rec.get("jobs")
+    if not isinstance(raw_jobs, list) or not raw_jobs:
+        return 0
+    log_by_name: dict[str, tuple[str, str | None]] = {}
+    for j in raw_jobs:
+        if not isinstance(j, Mapping) or not j.get("id"):
+            continue
+        lt, ll = _extract_ephemeral_job_log(j)
+        if lt:
+            log_by_name[str(j["id"])] = (lt, ll)
+    if not log_by_name:
+        return 0
+    to_update: list[tuple[str, int | None, str, str | None]] = []
+    with DB.colab_read_conn() as rconn:
+        if rconn is None:
+            return 0
+        rows = rconn.execute(
+            "SELECT attempt_id, job_id, instance_id, job_name, log_text, last_line "
+            "FROM colab_attempts WHERE pool_id = ? AND host_id = ? AND status IN ('running', 'stopping')",
+            (pid, hid),
+        ).fetchall()
+    for aid, jid, a_inst, jname, cur_log, cur_last in rows:
+        if iid and a_inst and str(a_inst) != iid:
+            continue
+        pair = log_by_name.get(str(jname or ""))
+        if pair is None:
+            continue
+        new_log, new_last = pair
+        if (cur_log or "") == new_log and (cur_last or "") == (new_last or ""):
+            continue
+        to_update.append((str(aid), int(jid) if jid is not None else None, new_log, new_last))
+    if not to_update:
+        return 0
+    updated = 0
+    with DB.colab_write_tx("同步 Colab 运行中任务日志") as conn:
+        for aid, jid, new_log, new_last in to_update:
+            cur = conn.execute(
+                "UPDATE colab_attempts SET log_text = ?, last_line = COALESCE(?, last_line), log_mtime = ? "
+                "WHERE attempt_id = ? AND status IN ('running', 'stopping')",
+                (new_log, new_last, now, aid),
+            )
+            if cur.rowcount > 0:
+                updated += 1
+                if jid is not None:
+                    conn.execute(
+                        "UPDATE colab_jobs SET log_tail = ?, last_line = COALESCE(?, last_line), log_mtime = ?, updated_at = ? "
+                        "WHERE job_id = ? AND current_attempt_id = ? AND status IN ('running', 'stopping')",
+                        (new_log, new_last, now, now, jid, aid),
+                    )
+        if updated > 0:
+            DB.colab_bump_gen(conn)
+    return updated
+
+
 def _reconcile_ephemeral_terminal_jobs(
     pid: str,
     hid: str,
@@ -6161,7 +6516,7 @@ def _reconcile_ephemeral_terminal_jobs(
     rec: Mapping[str, Any],
     now: float,
 ) -> list[str]:
-    """铁律 2 + 点 5（P1-N03/P1-Q07）：在单个 SQLite 写事务内原子完成终态落账与 busy 热卡回收为 warm_idle，杜绝半途失败卡死 busy。"""
+    """铁律 2 + 点 5（P1-N03/P1-Q07/P2-2）：在单个 SQLite 写事务内原子完成终态与日志落账、并回收 busy 热卡为 warm_idle，杜绝半途失败卡死 busy。"""
     finished_aids: list[str] = []
     raw_jobs = rec.get("jobs")
     if not isinstance(raw_jobs, list) or not raw_jobs:
@@ -6194,11 +6549,14 @@ def _reconcile_ephemeral_terminal_jobs(
             st_v = str(tj.get("status") or "failed")
             rc_v = tj.get("rc")
             eff_rc = int(rc_v) if isinstance(rc_v, int) and not isinstance(rc_v, bool) else (0 if st_v == "done" else 1)
+            log_t, last_l = _extract_ephemeral_job_log(tj)
             fin = _record_attempt_finish_in_tx(
                 conn,
                 aid_s,
                 status=st_v,
                 rc=eff_rc,
+                log_text=log_t,
+                last_line=last_l,
                 artifact_dir=str(tj.get("artifact_dir")) if tj.get("artifact_dir") else None,
                 now=now,
             )
@@ -6307,6 +6665,7 @@ def on_ephemeral_agent_synced(rec: Mapping[str, Any], *, t: float | None = None)
                 materialized_job=heal_bind[2],
             )
 
+    _sync_ephemeral_running_logs(pid, hid, iid, rec, now)
     finished_aids = _reconcile_ephemeral_terminal_jobs(pid, hid, iid, rec, now)
     return {"ok": True, "committed": committed, "finished_attempts": finished_aids}
 
@@ -6370,15 +6729,14 @@ def _sample_fresh_for_destructive(
     prov_is_self = bool(prov_wm and prov_wm.get("sample_key") and str(prov_wm["sample_key"]) == skey)
     if not is_same_pass and not prov_is_self and prov_wm and skey in (prov_wm.get("seen_samples") or []):
         return False, "duplicate_sample"
+    wm_sources = (grab, mem) if prov_is_self else (grab, mem, prov_wm)
     last_obs = max(
-        float(grab.get("last_observed_at") or 0.0),
-        float(mem.get("last_observed_at") or 0.0),
-        0.0 if prov_is_self else float(prov_wm.get("last_observed_at") or 0.0),
+        (float(src.get("last_observed_at") or 0.0) for src in wm_sources if _same_sample_stream(src, provider_id, boot_id)),
+        default=0.0,
     )
     if last_obs > 0.0 and float(observed_at) < last_obs:
         return False, "stale_observed_at"
     if not is_same_pass and sample_seq is not None and sample_seq > 0:
-        wm_sources = (grab, mem) if prov_is_self else (grab, mem, prov_wm)
         for src in wm_sources:
             last_sseq = int(src.get("last_sample_seq") or 0)
             last_prov = str(src.get("last_sample_provider") or "").strip()
@@ -6406,27 +6764,26 @@ def _advance_sample_watermark_in_tx(
     observed_at: float | None,
     has_sample_identity: bool,
 ) -> None:
-    """推进全池单调采样水位线（落盘 + 进程内缓存同步更新）。"""
+    """推进全池单调采样水位线（落盘 + 进程内缓存同步更新；换新 boot_id 时重置同源时钟与序号流）。"""
     last_seq = int(grab.get("last_consumed_snapshot_seq") or 0)
     if snapshot_seq is not None and snapshot_seq > last_seq:
         grab["last_consumed_snapshot_seq"] = int(snapshot_seq)
     if not has_sample_identity:
         return
-    if observed_at is not None and float(observed_at) > float(grab.get("last_observed_at") or 0.0):
+    same_stream = _same_sample_stream(grab, provider_id, boot_id)
+    if observed_at is not None and (not same_stream or float(observed_at) > float(grab.get("last_observed_at") or 0.0)):
         grab["last_observed_at"] = round(float(observed_at), 6)
     if sample_seq is not None and sample_seq > 0:
-        last_prov = str(grab.get("last_sample_provider") or "").strip()
-        last_boot = str(grab.get("last_sample_boot") or "").strip()
-        same_stream = (
-            (not provider_id or not last_prov or str(provider_id) == last_prov)
-            and (not boot_id or not last_boot or str(boot_id) == last_boot)
-        )
         if not same_stream or int(sample_seq) > int(grab.get("last_sample_seq") or 0):
             grab["last_sample_seq"] = int(sample_seq)
-            if provider_id:
-                grab["last_sample_provider"] = str(provider_id)
-            if boot_id:
-                grab["last_sample_boot"] = str(boot_id)
+    elif not same_stream:
+        grab["last_sample_seq"] = 0
+    if not same_stream or not grab.get("last_sample_provider"):
+        if provider_id:
+            grab["last_sample_provider"] = str(provider_id)
+    if not same_stream or not grab.get("last_sample_boot"):
+        if boot_id:
+            grab["last_sample_boot"] = str(boot_id)
     skey = str(sample_key or "").strip()
     if skey:
         consumed = grab.setdefault("consumed_samples", [])
@@ -6459,11 +6816,12 @@ def _sync_warm_cards_from_sessions(
     boot_id: str | None = None,
     observed_at: float | None = None,
     has_sample_identity: bool | None = None,
+    from_reconciled: bool = True,
     defer_watermark: bool = False,
 ) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
-    """根据 Provider 上报的真实 sessions 列表同步 warm_cards（铁律 1 零旁路守门 + 稳定在线零 SQLite 写盘，P0-Q01/P0-Q03/P2-V01）：
+    """根据 Provider 上报的真实 sessions 列表同步 warm_cards（铁律 1 零旁路守门 + 供给侧同源因果 + 稳定在线零 SQLite 写盘，P0-Q01/P0-Q03/P1-2/P2-V01）：
     - 仅带有效 sample_id + observed_at 且不早于单调水位线的新采样才允许累计 missing_count 或删除 releasing 卡；
-    - releasing 热卡仅当 observed_at > releasing_since 时才允许确认消失释放容量；
+    - releasing 热卡、新建热卡诞生界与 recently_stopped 墓碑全部采用供给侧同源基线 (boot_id, sample_seq, observed_at)，绝不与看板墙钟跨机比较；
     - 稳定在线心跳无卡片变化时仅更新进程内水位线缓存，绝不强制写库。"""
     if not sessions_ok:
         return [], False, []
@@ -6478,16 +6836,20 @@ def _sync_warm_cards_from_sessions(
     consumed = grab.setdefault("consumed_samples", [])
     if skey and (skey in consumed or (not prov_is_self and skey in (prov_wm.get("seen_samples") or []))):
         return [], False, []
-    eff_obs = float(observed_at) if observed_at is not None else float(now)
-    # 迟于已有三源单调水位线的旧采样（含看板重启后从 Provider 状态文件恢复的水位，P0-N01）：绝不更新卡片状态或触发消失
+    # 迟于同流三源单调水位线的旧采样（仅在同一 provider_id+boot_id 会话流内比 observed_at，跨重启换 boot_id 允许新时钟流，P0-N01/P1-2）
+    wm_sources_s = (grab, mem) if prov_is_self else (grab, mem, prov_wm)
     last_obs = max(
-        float(grab.get("last_observed_at") or 0.0),
-        float(mem.get("last_observed_at") or 0.0),
-        0.0 if prov_is_self else float(prov_wm.get("last_observed_at") or 0.0),
+        (float(src.get("last_observed_at") or 0.0) for src in wm_sources_s if _same_sample_stream(src, provider_id, boot_id)),
+        default=0.0,
     )
-    is_stale_obs = bool(observed_at is not None and last_obs > 0.0 and eff_obs < last_obs)
+    is_stale_obs = bool(observed_at is not None and last_obs > 0.0 and float(observed_at) < last_obs)
     if is_stale_obs:
         return [], False, []
+    cur_sample_base = _norm_provider_baseline({
+        "boot_id": boot_id,
+        "sample_seq": sample_seq,
+        "observed_at": observed_at,
+    })
     warm = grab.setdefault("warm_cards", {})
     adopted_map = grab.setdefault("adopted_sessions", {})
     recently_stopped = grab.setdefault("recently_stopped", {})
@@ -6541,13 +6903,22 @@ def _sync_warm_cards_from_sessions(
                 changed = True
             cur["last_seen"] = round(now, 3)
         elif sname not in inflight_snames:
-            # 点 7（P1-V10）：命中已停会话墓碑且观测不晚于停卡时刻时，严禁被停卡前迟到 sessions ACK 复活已删热卡
-            stopped_at = float(recently_stopped.get(sname) or 0.0)
-            if stopped_at > 0.0:
-                if observed_at is None or float(observed_at) <= stopped_at:
+            # 点 7（P1-V10 / P1-2）：命中已停会话墓碑且快照未严格晚于停卡同源供给侧基线时，严禁被停卡前迟到 sessions ACK 复活已删热卡
+            stop_entry = recently_stopped.get(sname)
+            if stop_entry is not None:
+                if _has_provider_baseline(stop_entry):
+                    if not _is_sample_after_provider_baseline(
+                        stop_entry,
+                        boot_id=boot_id,
+                        sample_seq=sample_seq,
+                        observed_at=observed_at,
+                        reconciled=from_reconciled,
+                    ):
+                        continue
+                elif not eff_has_id:
                     continue
                 recently_stopped.pop(sname, None)
-            warm[sname] = {
+            new_card: dict[str, Any] = {
                 "session_name": sname,
                 "host_id": str(s.get("host_id") or _new_host_id_for_session(sname)),
                 "instance_id": str(s.get("instance_id") or "") or None,
@@ -6564,6 +6935,9 @@ def _sync_warm_cards_from_sessions(
                 "job_id": None,
                 "attempt_id": None,
             }
+            if _has_provider_baseline(cur_sample_base):
+                new_card["created_prov_base"] = dict(cur_sample_base)
+            warm[sname] = new_card
             changed = True
 
     gone_cards: list[dict[str, Any]] = []
@@ -6587,17 +6961,30 @@ def _sync_warm_cards_from_sessions(
                 warm.pop(gone, None)
                 changed = True
                 continue
-            born_at = float(c.get("created_at") or c.get("assigned_at") or 0.0)
-            if born_at > 0 and eff_obs < born_at:
+            # P1-2：按供给侧同源基线判断快照是否早于热卡诞生（绝不拿 observed_at 与看板 created_at 跨机比较）
+            c_born_base = c.get("created_prov_base")
+            if isinstance(c_born_base, Mapping) and _is_sample_before_provider_baseline(
+                c_born_base,
+                boot_id=boot_id,
+                sample_seq=sample_seq,
+                observed_at=observed_at,
+            ):
                 continue
             if c.get("state") == "releasing":
-                # 铁律 1（P0-Q03）：releasing 热卡仅在严格晚于停卡请求时刻 releasing_since 的有效空快照才允许确认消失释放容量
-                rel_since = float(c.get("releasing_since") or c.get("releasing_at") or 0.0)
-                if rel_since > 0 and eff_obs <= rel_since:
-                    continue
+                # 铁律 1 + P1-2：releasing 热卡仅在严格晚于停卡供给侧同源基线 release_prov_base 的有效空快照才允许确认消失释放容量
+                rel_base = c.get("release_prov_base") if isinstance(c.get("release_prov_base"), Mapping) else None
+                if _has_provider_baseline(rel_base):
+                    if not _is_sample_after_provider_baseline(
+                        rel_base,
+                        boot_id=boot_id,
+                        sample_seq=sample_seq,
+                        observed_at=observed_at,
+                        reconciled=from_reconciled,
+                    ):
+                        continue
                 popped = warm.pop(gone, None)
                 adopted_map.pop(gone, None)
-                _mark_session_stopped_in_tx(grab, gone, now)
+                _mark_session_stopped_in_tx(grab, gone, now, pid=pid, stop_base=cur_sample_base if _has_provider_baseline(cur_sample_base) else None)
                 if isinstance(popped, dict):
                     _queue_cleanup_in_tx(grab, popped.get("host_id"), popped.get("instance_id"), now)
                     gone_cards.append(popped)
@@ -6611,7 +6998,7 @@ def _sync_warm_cards_from_sessions(
             if mc >= 2 or (now - float(c["missing_since"])) >= 60.0:
                 popped = warm.pop(gone, None)
                 adopted_map.pop(gone, None)
-                _mark_session_stopped_in_tx(grab, gone, now)
+                _mark_session_stopped_in_tx(grab, gone, now, pid=pid, stop_base=cur_sample_base if _has_provider_baseline(cur_sample_base) else None)
                 if isinstance(popped, dict):
                     _queue_cleanup_in_tx(grab, popped.get("host_id"), popped.get("instance_id"), now)
                     gone_cards.append(popped)
@@ -6784,10 +7171,11 @@ def _reconcile_task_with_sessions_in_tx(
     boot_id: str | None = None,
     observed_at: float | None = None,
     has_sample_identity: bool = True,
+    from_reconciled: bool = True,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     events: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """根据只读 sessions 列表按代次、在途 op、统一采样守门与 delivered_at 因果下界核对单条 needs_reconcile / submitting 任务，绝不重复开卡（P0-03/P0-N02/P0-V03/P0-V05）。"""
+    """根据只读 sessions 列表按代次、在途 op、统一采样守门与供给侧同源基线核对单条 needs_reconcile / submitting 任务，绝不重复开卡（P0-03/P0-N02/P0-V03/P1-2）。"""
     from . import agent as AG
     ts = round(now)
     att = task.get("attempt") if isinstance(task.get("attempt"), dict) else {}
@@ -6808,7 +7196,8 @@ def _reconcile_task_with_sessions_in_tx(
     if found is not None:
         acc = _ACCEL_CANON.get(str(found.get("accel") or "CPU").strip().lower(), str(found.get("accel") or "CPU"))
         hm = bool(found.get("high_mem"))
-        card = grab.setdefault("warm_cards", {}).setdefault(sname, {
+        cur_base = _norm_provider_baseline({"boot_id": boot_id, "sample_seq": sample_seq, "observed_at": observed_at})
+        card_init: dict[str, Any] = {
             "session_name": sname,
             "host_id": _new_host_id_for_session(sname),
             "instance_id": f"inst-{secrets.token_hex(5)}",
@@ -6821,7 +7210,10 @@ def _reconcile_task_with_sessions_in_tx(
             "first_idle_at": round(now, 3),
             "idle_since": round(now, 3),
             "last_seen": round(now, 3),
-        })
+        }
+        if _has_provider_baseline(cur_base):
+            card_init["created_prov_base"] = cur_base
+        card = grab.setdefault("warm_cards", {}).setdefault(sname, card_init)
         task.pop("reconcile_op_id", None)
         return _converge_allocated_session_in_tx(
             conn, pid, owner, task, grab, card, now, board_jobs=board_jobs, events=events, reconciled=True,
@@ -6858,12 +7250,26 @@ def _reconcile_task_with_sessions_in_tx(
             task["last_note"] = f"对账未通过（{note}），继续冻结 needs_reconcile 绝不重开"
         return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": fresh_why}
 
-    # 点 4（P0-V05）：浮点因果顺序严格要求 observed_at > max(submit_at, persisted_last_delivered_at, outbox_delivered_at)
-    sub_at = float(att.get("submit_at") or 0.0)
-    persisted_deliv = float(att.get("last_delivered_at") or att.get("first_delivered_at") or 0.0)
-    outbox_deliv = float(AG.provider_op_delivered_at(pid, cur_att_op) or 0.0) if cur_att_op else 0.0
-    causal_floor = max(sub_at, persisted_deliv, outbox_deliv)
-    if observed_at is None or (causal_floor > 0.0 and float(observed_at) <= causal_floor):
+    # P1-2：彻底消除跨机墙钟比较！全量基于供给侧同源逻辑基线 (boot_id, sample_seq, observed_at) 与精准 reconcile_op_id 确权
+    prov_base = att.get("prov_base") if isinstance(att.get("prov_base"), Mapping) else None
+    has_base = _has_provider_baseline(prov_base)
+    matched_rec_op = bool(reconcile_op_id and exp_rec_op and str(reconcile_op_id) == exp_rec_op)
+    was_deliv = bool(
+        att.get("last_delivered_at")
+        or att.get("first_delivered_at")
+        or (cur_att_op and AG.provider_op_was_delivered(pid, cur_att_op))
+    )
+    if has_base:
+        if not _is_sample_after_provider_baseline(
+            prov_base,
+            boot_id=boot_id,
+            sample_seq=sample_seq,
+            observed_at=observed_at,
+            reconciled=from_reconciled,
+        ):
+            return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": "stale_snapshot_before_submit_or_delivery"}
+    elif was_deliv and not matched_rec_op:
+        # 已投递但缺失供给侧基线：拒绝普通心跳解冻，等待精准 reconcile_op_id 现采回执或供给侧建立新基线
         return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": "stale_snapshot_before_submit_or_delivery"}
 
     # 完整可信快照确认不存在且非在途：先作废未领取的旧 new 指令（P0-R02），再安全重置回 waiting 并清理旧尝试取消标志（P1-N01）
@@ -7035,7 +7441,8 @@ def handle_grab_new_result(
                     sname = str(result.get("session_name") or att.get("session_name") or "").strip()
                     acc = _ACCEL_CANON.get(str(result.get("accel") or mt.get("accel") or "CPU").strip().lower(), str(mt.get("accel") or "CPU"))
                     hm = bool(result.get("high_mem", mt.get("high_mem", False)))
-                    card = {
+                    card_base = _ack_provider_baseline(pid, grab, result)
+                    card: dict[str, Any] = {
                         "session_name": sname,
                         "host_id": _new_host_id_for_session(sname),
                         "instance_id": f"inst-{secrets.token_hex(5)}",
@@ -7049,6 +7456,8 @@ def handle_grab_new_result(
                         "idle_since": round(now, 3),
                         "last_seen": round(now, 3),
                     }
+                    if _has_provider_baseline(card_base):
+                        card["created_prov_base"] = card_base
                     grab.setdefault("warm_cards", {})[sname] = card
                     grab.get("recently_stopped", {}).pop(sname, None)
                     grab["rate_limit_streak"] = 0
@@ -7208,6 +7617,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             boot_id=str(pstat.get("boot_id") or "") or None,
             observed_at=pstat.get("observed_at"),
             has_sample_identity=bool(pstat.get("has_sample_identity")),
+            from_reconciled=bool(pstat.get("reconciled", True)),
         )
         if sync_changed:
             changed = True
@@ -7418,6 +7828,7 @@ def _tick_pool_dispatch_new_in_tx(
             cand.pop("cancel_op_id", None)
             cand.pop("absorbed_by_session", None)
             cand["matched_target"] = {"accel": chosen["accel"], "high_mem": bool(chosen["high_mem"]), "tier": tier_i}
+            init_prov_base = _provider_sample_baseline(pid, grab)
             cand["attempt"] = {
                 "op_id": op_id,
                 "session_name": sname,
@@ -7430,6 +7841,8 @@ def _tick_pool_dispatch_new_in_tx(
                 "control_gen": grab["control_gen"],
                 "stage": "submitting",
             }
+            if _has_provider_baseline(init_prov_base):
+                cand["attempt"]["prov_base"] = init_prov_base
             cand["last_note"] = f"已落库提交意图（{op_id}），向供给侧申请 {chosen['accel']}{' 高内存' if chosen['high_mem'] else ''}"
             cand["updated_at"] = ts
             cand["rev"] = int(cand.get("rev") or 0) + 1
@@ -7633,9 +8046,19 @@ def handle_provider_heartbeat(
                     boot_id=hb_boot,
                     observed_at=hb_obs,
                     has_sample_identity=hb_has_id,
+                    from_reconciled=bool(hb_rec.get("reconciled", True)),
                     defer_watermark=True,
                 )
                 rec_changed = False
+                if hb_inflight and hb_has_id:
+                    hb_cur_base = _norm_provider_baseline({"boot_id": hb_boot, "sample_seq": hb_sseq, "observed_at": hb_obs})
+                    for gt in grab["tasks"]:
+                        att_i = gt.get("attempt") if isinstance(gt, dict) and isinstance(gt.get("attempt"), dict) else None
+                        if att_i is not None and str(att_i.get("op_id") or "").strip() in hb_inflight:
+                            merged_i = _merge_provider_baseline(att_i.get("prov_base"), hb_cur_base)
+                            if _has_provider_baseline(merged_i) and merged_i != att_i.get("prov_base"):
+                                att_i["prov_base"] = merged_i
+                                rec_changed = True
                 for gt in grab["tasks"]:
                     if gt.get("status") == "needs_reconcile":
                         r_out = _reconcile_task_with_sessions_in_tx(
@@ -7649,6 +8072,7 @@ def handle_provider_heartbeat(
                             boot_id=hb_boot,
                             observed_at=hb_obs,
                             has_sample_identity=hb_has_id,
+                            from_reconciled=bool(hb_rec.get("reconciled", True)),
                             board_jobs=board_jobs,
                             events=events,
                         )
@@ -7813,6 +8237,7 @@ def _handle_launch_worker_ack(
                         pid, owner, eff_sname, card, grab, now,
                         reason=f"启动统一 Agent 失败（{detail or err_kind or 'unknown'}），自动停卡止损",
                         events=events,
+                        release_base=_ack_provider_baseline(pid, grab, body),
                     )
                     out["action"] = "releasing"
                     out["stop_op_id"] = stop_op
@@ -7877,7 +8302,7 @@ def _handle_stop_ack(
                     else:
                         card = grab.get("warm_cards", {}).pop(sname, None)
                         grab.get("adopted_sessions", {}).pop(sname, None)
-                        _mark_session_stopped_in_tx(grab, sname, now)
+                        _mark_session_stopped_in_tx(grab, sname, now, pid=pid, stop_base=_ack_provider_baseline(pid, grab, body))
                         if isinstance(card, Mapping):
                             hid = hid or str(card.get("host_id") or "")
                             iid = iid or (str(card.get("instance_id") or "") or None)
@@ -7982,7 +8407,7 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
             elif ka_status == "reclaimed":
                 popped = grab.get("warm_cards", {}).pop(sname, None)
                 grab.get("adopted_sessions", {}).pop(sname, None)
-                _mark_session_stopped_in_tx(grab, sname, now)
+                _mark_session_stopped_in_tx(grab, sname, now, pid=pid, stop_base=_ack_provider_baseline(pid, grab, body))
                 if isinstance(popped, dict):
                     _queue_cleanup_in_tx(grab, popped.get("host_id"), popped.get("instance_id"), now)
                 out["action"] = "reclaimed_cleaned"
@@ -7991,6 +8416,7 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
                     pid, owner, sname, card, grab, now,
                     reason=f"低频保活确认远端训练进程已死亡（{detail or 'process_dead'}），自动停卡止损",
                     events=events,
+                    release_base=_ack_provider_baseline(pid, grab, body),
                 )
                 out["action"] = "releasing"
                 out["stop_op_id"] = stop_op
@@ -8076,6 +8502,7 @@ def handle_provider_ack(
                         boot_id=ack_boot,
                         observed_at=ack_obs_at,
                         has_sample_identity=ack_has_sid,
+                        from_reconciled=bool(pstat_cur.get("reconciled", True)),
                         defer_watermark=True,
                     )
                     for gt in grab["tasks"]:
@@ -8095,6 +8522,7 @@ def handle_provider_ack(
                                 boot_id=ack_boot,
                                 observed_at=ack_obs_at,
                                 has_sample_identity=ack_has_sid,
+                                from_reconciled=bool(pstat_cur.get("reconciled", True)),
                                 board_jobs=board_jobs,
                                 events=events,
                             ))
@@ -8214,6 +8642,7 @@ def adopt_manual_session(
                 "host_id": eff_hid,
                 "instance_id": eff_iid,
             }
+            adopt_base = _provider_sample_baseline(pid, grab)
             card = {
                 "session_name": sname,
                 "host_id": eff_hid,
@@ -8231,6 +8660,8 @@ def adopt_manual_session(
                 "job_id": None,
                 "attempt_id": None,
             }
+            if _has_provider_baseline(adopt_base):
+                card["created_prov_base"] = adopt_base
             grab.setdefault("warm_cards", {})[sname] = card
             grab.get("recently_stopped", {}).pop(sname, None)
 

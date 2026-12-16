@@ -2509,8 +2509,24 @@ class Handler(BaseHTTPRequestHandler):
             timeout = float(qs.get("timeout") or AG.POLL_MAX_S)
         except ValueError:
             timeout = float(AG.POLL_MAX_S)
+        prov_boot = str(qs.get("boot_id") or "").strip()[:40] or None
         try:
-            out = AG.provider_poll(who.pool_id, timeout=timeout, stop_ev=self.board.shutdown_ev)
+            prov_sseq = int(qs["sample_seq"]) if qs.get("sample_seq") else None
+        except ValueError:
+            prov_sseq = None
+        try:
+            prov_obs = float(qs["observed_at"]) if qs.get("observed_at") else None
+        except ValueError:
+            prov_obs = None
+        try:
+            out = AG.provider_poll(
+                who.pool_id,
+                timeout=timeout,
+                stop_ev=self.board.shutdown_ev,
+                provider_boot_id=prov_boot,
+                provider_sample_seq=prov_sseq,
+                provider_observed_at=prov_obs,
+            )
         except U.Denied as x:
             return self._json(x.code, {"error": x.msg})
         except ConfigError as x:
