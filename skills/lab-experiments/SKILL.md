@@ -21,7 +21,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 - **不绕开估计与告警**：被 OOM、旧峰值或告警挡住时，不改任务名、不换 tag、不拆清单绕开，按 [alerts.md](alerts.md) 处理（代码瘦身后用 `labmon worker reset-hist` 写水印）。
 - **进度行要真**：每个任务打印随真实步数推进的 `PROGRESS k/N`（`k > 0` 才算有效进度），严禁外层 shell 打 `0/1`、`1/1` 假壳（[lists.md「进度行」](lists.md#进度行必须)）。
 - **一个项目只一个会话挂 `labmon wait`**，严禁管道过滤输出（如 `2>&1 | grep`），挂法与退出码见 [sessions.md](sessions.md)。
-- **守目录隔离与共享盘安全写入**：队列与产物落 `projects/<项目>/`（`--root` 不挂个人根目录），脚本优先用 `$LABMON_PROJ` 与 `$LABMON_SHARED`；不跨人硬依赖他人个人目录；公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，新增前先查重并按 [lists.md「文件放哪」](lists.md#文件放哪) 安全落盘（`datasets/`/`weights/` 用 `.tmp` + `mv -Tn` + `test ! -e` 防嵌套原子改名、绝不覆盖已有目录；`envs/` 先 `mkdir envs/<名称>` 占位后在最终路径原地创建，失败即 `rm -rf envs/<名称>`）；压缩包解压校验后即删；不扫共享盘或 Drive（严禁 `du`/`find`，用量看 `labmon disk`），不轮询 SSH，多文件传输打 tar 单包。
+- **守目录隔离与共享盘安全写入**：队列与产物落 `projects/<项目>/`（`--root` 不挂个人根目录），脚本优先用 `$LABMON_PROJ` 与 `$LABMON_SHARED`；不跨人硬依赖他人个人目录；公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，开源预训练底座模型与公共数据集禁默认落进个人项目目录（下载前先看 `labmon project init` 列出的公共目录，已有直接复用，缺失的通用大底座模型按 [lists.md「文件放哪」](lists.md#文件放哪) 规范放公共目录：`datasets/`/`weights/` 用 `.tmp` + `mv -Tn` + `test ! -e` 防嵌套原子改名、绝不覆盖已有目录；`envs/` 先 `mkdir envs/<名称>` 占位后在最终路径原地创建，失败即 `rm -rf envs/<名称>`）；单次 run 权重 > 5–10 GiB 或批量 sweep 预计总写入 > 30 GiB 的「训完即评、仅留 JSON/图表指标」逐层中间权重/probe/mapper/消融 checkpoint 写本机 `$LABMON_SCRATCH`（同任务内评完仅将指标与极少数代表性权重回写共享盘并清理中间权重，开跑批量 sweep 前先核估算总落盘 ≤ 共享盘剩余 15%）；压缩包解压校验后即删；不扫共享盘或 Drive（严禁 `du`/`find`，用量看 `labmon disk`），不轮询 SSH，多文件传输打 tar 单包。
 - **平台、租期、借卡、权重与优先由用户定**：会话不碰平台、不自行借卡、不改 `[sched]`。重启即容器重置：标了 `worker = "auto"` 的由看板拉起，否则 `labmon worker start <主机>`。
 - **要用户亲手做的事同时推送**：登录、开工前一次问清、降级确认、Drive/rclone 授权等，对话里说的同时发 `labmon notify send`；首次接入尚未建立并登记 `monitor.toml` 前免发，项目登记后再按需推送。
 
@@ -72,7 +72,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 2. **写清单与脚本**（详见 [lists.md](lists.md)）：
    - 统一用只读变量 `$LABMON_PROJ`（项目目录）与 `$LABMON_SHARED`（共享盘根或 Colab `--drive-root`，无则 `""`），不硬编码绝对路径。
    - **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时，凡依赖本地盘文件或 `$LABMON_CACHE` 必写 `needs=<本地><主副本>` 或命令开头 `[ -f 路径 ] || 重新生成`；强绑单机独有本地文件则挂单机清单。
-   - **防共享盘 IO 抖动**：高频随机读写与数据预热落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），最终产物与日志落共享盘。
+   - **防共享盘 IO 抖动与防撑爆**：开源预训练底座模型与公共数据集优先复用公共 `weights/`/`datasets/`（禁默认重复下进个人项目目录）；高频随机读写、数据预热及大中间权重（单次 > 5–10 GiB 或批量 sweep 预计 > 30 GiB 的训完即评 checkpoint）落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），开跑批量 sweep 前估算总落盘不超过共享盘剩余 15%，最终指标与极少数代表性权重落共享盘；收到 `disk:`/`disk_person:`/`bigwrite:` 告警按 [alerts.md](alerts.md) 立即止损处置，严禁无视继续写满。
    - **并发与依赖**：同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，主动上报临时实例可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。
 3. **建队列与开跑**：代码打包 tar 同步后，走 `labmon queue new / add / rm / par / retry`（[lists.md「命令」](lists.md#命令)；`queue move` 与 `worker add` 见 [lists.md「进阶与附录」](lists.md#进阶与附录)）。
 4. **挂 `labmon wait` 盯与处理告警**：按 [sessions.md](sessions.md) 后台挂 `labmon wait -c monitor.toml [--job <名>]`。退 1 时**先重挂 wait 再按 [alerts.md](alerts.md) 当次闭环**；退 0/4 结束；退 5 自主 `labmon update`（源码安装退 3 在源码仓 git 更新）。

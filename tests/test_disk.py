@@ -464,7 +464,7 @@ class DiskPublicReadonlyProjectionTest(_DiskFixture, MediumTest):
 
 
 class PublicDirsPolicyTest(SmallTest):
-    """共享盘与独立机公共目录规范（#955）：区分静态资源防嵌套改名与环境最终路径新建，与 skill 保持一致。"""
+    """共享盘与独立机公共目录规范（#955、#1195）：区分静态资源防嵌套改名与环境最终路径新建，并含防撑爆规范。"""
 
     def test_readme_and_skill_public_dirs_append_policy(self):
         repo = Path(__file__).resolve().parent.parent
@@ -495,6 +495,141 @@ class PublicDirsPolicyTest(SmallTest):
                 self.assertNotIn("mv foo.tmp foo", text)
                 self.assertNotIn("mv <名称>.tmp <名称>", text)
                 self.assertIsNone(bare_mv_re.search(text))
+
+    def test_skill_shared_disk_anti_burst_rules(self):
+        repo = Path(__file__).resolve().parent.parent
+        skill = (repo / "skills" / "lab-experiments" / "SKILL.md").read_text(encoding="utf-8")
+        lists = (repo / "skills" / "lab-experiments" / "lists.md").read_text(encoding="utf-8")
+        alerts = (repo / "skills" / "lab-experiments" / "alerts.md").read_text(encoding="utf-8")
+        for tok in ("开源预训练底座模型", "labmon project init", "$LABMON_SCRATCH", "15%", "disk_person:"):
+            self.assertIn(tok, skill)
+        for tok in ("开源预训练底座模型", "$LABMON_SCRATCH", "15%"):
+            self.assertIn(tok, lists)
+        for tok in ("disk:<项目>", "disk_person:<项目>", "bigwrite:", "labmon disk --me", "$LABMON_SCRATCH", "严禁无视告警"):
+            self.assertIn(tok, alerts)
+
+
+class MemberSharedProjectStorageTest(_DiskFixture, MediumTest):
+    """#1195：非单人 data_root 共享盘项目根发现、跨目录个人 burst:<本人> 同步至活跃项目会话与边界隔离。"""
+
+    def setUp(self):
+        super().setUp()
+        DK._VIEW_CACHE.clear()
+        self.addCleanup(DK._VIEW_CACHE.clear)
+        self.hf.write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\n\n'
+            '[[hosts]]\nid = "loc1"\nssh = "u@192.0.2.11"\nstandalone = true\ndata_root = "/local/work"\nworker_home = "/local/wk"\n',
+            encoding="utf-8",
+        )
+        save_json(self.td / "overview" / "fleet" / "people.json", {"ALICE": {}, "BOB": {}, "CHARLIE": {}})
+
+    def _add_users_and_projects(self):
+        from labmon import projects as PJ
+        from tests.fixtures import add_account
+        add_account("boss", "admin", person="BOSS")
+        add_account("alice", "user", person="ALICE")
+        add_account("bob", "user", person="BOB")
+        PJ.put_config("alice_p", 'id = "alice_p"\ntitle = "Alice Proj"\n', owner="alice")
+        PJ.put_config("bob_p", 'id = "bob_p"\ntitle = "Bob Proj"\n', owner="bob")
+        PJ.put_config("bob_local", 'id = "bob_local"\ntitle = "Bob Local"\n', owner="bob")
+
+    def test_shared_project_root_normalization(self):
+        self.assertEqual(DK.shared_project_root("/r/bob/projects/p1", "/r"), "/r/bob/projects/p1")
+        self.assertEqual(DK.shared_project_root("/r/bob/projects/p1/sub/q", "/r"), "/r/bob/projects/p1")
+        self.assertEqual(DK.shared_project_root("/r/users/bob/projects/p1/run", "/r"), "/r/users/bob/projects/p1")
+        self.assertEqual(DK.shared_project_root("/r/projects/p1/run", "/r"), "/r/projects/p1")
+        self.assertEqual(DK.shared_project_root("/r/bob/exp1/run", "/r"), "/r/bob/exp1")
+        for bad in ("/r", "/r/bob", "/r/bob/projects", "/r/projects", "/r/users/bob", "/local/bob/projects/p1", "/r/../etc/p1"):
+            self.assertIsNone(DK.shared_project_root(bad, "/r"), bad)
+
+    def test_member_project_matched_via_regs_and_triggers_disk_and_bigwrite(self):
+        from labmon import collect as C
+        from labmon import store as DB
+        self._add_users_and_projects()
+        t0, t1 = 1_800_000_000, 1_800_003_600
+        bp = "/r/bob/projects/bob_p"
+        DK.absorb("1\n" + json.dumps({"root": "/r", "host": "h1", "t": t0, "listed": t0, "split": ["/r/bob/projects", bp],
+                                      "units": {f"{bp}/runs": _unit(5, t0), "/r/alice/projects/alice_p": _unit(10, t0)}}), t0)
+        DB.keep_usage("h1", [{"t": t0 + 2400, "s": t0 + 100, "n": "j_bob", "p": "bob_p", "root": f"{bp}/run", "queue": "q.txt", "st": "done"}],
+                      keep_s=30 * 86400, t=t0 + 2400)
+        DK.absorb("2\n" + json.dumps({"root": "/r", "host": "h1", "t": t1, "listed": t1, "split": ["/r/bob/projects", bp],
+                                      "units": {f"{bp}/runs": _unit(40, t1), "/r/alice/projects/alice_p": _unit(10, t1)}}), t1)
+        # worker storage.projects 仅含管理员目录（复现线上单人 data_root 缺口），成员项目经 regs 补齐
+        hosts = [{"id": "h1", "status": {"t": t1, "info": {"disk": [{"path": "/r/alice", "free": 200, "total": 1000}]},
+                                         "storage": {"projects": {"/r/alice/projects/alice_p": "alice_p"}}, "running": []}}]
+        regs = [{"host": "pool:gpu", "state": "pool", "standalone": False, "queues": [{"project": "bob_p", "root": f"{bp}/run", "jobs": "q.txt"}]}]
+        v, _ = DK.update(hosts, t1, {"servers": [], "disk": {"burst_gb": 20}}, regs=regs)
+        snap_g = {"generated": t1, "disk": v, "hosts": hosts, "regs": regs}
+        st = DK.project_storage("bob_p", snap_g)
+        self.assertEqual(st["roots"], [bp])
+        self.assertEqual((round(st["b"] / GIB), round(st["d24"] / GIB), st["burst"]), (40, 35, True))
+        self.assertEqual(len(st["jobs"]), 1)
+        self.assertTrue(st["jobs"][0]["big"])
+        psnap = {"alerts": [], "no_work_since": None}
+        C._storage({"id": "bob_p"}, psnap, snap_g, t1 + 60)
+        keys = {a["key"]: a for a in psnap["alerts"]}
+        self.assertIn("disk:bob_p", keys)
+        self.assertTrue(any(k.startswith("bigwrite:") for k in keys))
+        # 单项目已触发 disk: 时绝不重复报 disk_person:
+        self.assertNotIn("disk_person:bob_p", keys)
+
+    def test_index_structure_matches_owner_and_blocks_cross_user_leak(self):
+        self._add_users_and_projects()
+        t0 = 1_800_010_000
+        ix = {"root": "/r", "host": "h1", "t": t0, "listed": t0, "split": ["/r/bob/projects", "/r/charlie/projects"],
+              "units": {"/r/bob/projects/bob_p/ckpts": _unit(40, t0), "/r/charlie/projects/bob_p/ckpts": _unit(90, t0)}}
+        DK.absorb("1\n" + json.dumps(ix), t0)
+        hosts = [{"id": "h1", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]},
+                                         "storage": {"projects": {}}, "running": []}}]
+        v, _ = DK.update(hosts, t0, {"servers": [], "disk": {}})
+        st = DK.project_storage("bob_p", {"generated": t0, "disk": v, "hosts": hosts, "regs": []})
+        self.assertEqual(st["roots"], ["/r/bob/projects/bob_p"])
+        self.assertEqual(round(st["b"] / GIB), 40)
+        self.assertNotIn("charlie", json.dumps(st, ensure_ascii=False))
+
+    def test_person_burst_syncs_to_active_shared_project_only_and_keeps_records_perm(self):
+        from labmon import api as API
+        from labmon import collect as C
+        from labmon import projects as PJ
+        from labmon import waits as WT
+        self._add_users_and_projects()
+        t0, t1 = 1_800_020_000, 1_800_023_600
+        bp, ap = "/r/bob/projects/bob_p", "/r/alice/projects/alice_p"
+        DK.absorb("1\n" + json.dumps({"root": "/r", "host": "h1", "t": t0, "listed": t0, "split": [],
+                                      "units": {"/r/bob/hf_cache": _unit(10, t0), bp: _unit(2, t0), ap: _unit(2, t0)}}), t0)
+        DK.absorb("2\n" + json.dumps({"root": "/r", "host": "h1", "t": t1, "listed": t1, "split": [],
+                                      "units": {"/r/bob/hf_cache": _unit(60, t1), bp: _unit(2, t1), ap: _unit(2, t1)}}), t1)
+        hosts = [{"id": "h1", "status": {"t": t1, "info": {"disk": [{"path": "/r/alice", "free": 200, "total": 1000}]},
+                                         "storage": {"projects": {ap: "alice_p"}}, "running": []}}]
+        regs = [
+            {"host": "pool:gpu", "state": "pool", "standalone": False, "queues": [{"project": "bob_p", "root": bp, "jobs": "q.txt"}]},
+            {"host": "loc1", "state": "active", "standalone": True, "queues": [{"project": "bob_local", "root": "/local/work/projects/bob_local", "jobs": "q.txt"}]},
+        ]
+        v, _ = DK.update(hosts, t1, {"servers": [], "disk": {"burst_gb": 30}}, regs=regs)
+        snap_g = {"generated": t1, "disk": v, "hosts": hosts, "regs": regs}
+        # 1. Bob 活跃共享盘项目：单项目未超线，收到去重 to="agent" 的 disk_person:bob_p，且 status/wait 可见
+        p_act = {"id": "bob_p", "title": "Bob Proj", "generated": t1, "hosts": [], "lanes": [], "jobs": [], "groups": [], "alerts": [], "no_work_since": None}
+        C._storage({"id": "bob_p"}, p_act, snap_g, t1 + 60)
+        by_k = {a["key"]: a for a in p_act["alerts"]}
+        self.assertIn("disk_person:bob_p", by_k)
+        self.assertEqual(by_k["disk_person:bob_p"]["to"], "agent")
+        self.assertEqual(C.user_alerts(p_act["alerts"]), [])
+        for tok in ("+50 GiB", "200 GiB", "$LABMON_CACHE", "$LABMON_SCRATCH", "先问用户"):
+            self.assertIn(tok, by_k["disk_person:bob_p"]["msg"])
+        save_json(PJ.out_dir("bob_p") / "snapshot.json", p_act)
+        self.assertIn("[disk_person:bob_p]", API.status("bob_p", now=t1 + 60)["out"])
+        w_cfg = PJ.load_cfg("bob_p")
+        w_sf = PJ.out_dir("bob_p") / "wait_state.json"
+        self.assertIn("disk_person:bob_p", WT.wait_check(w_cfg, PJ.out_dir("bob_p"), w_sf))
+        self.assertEqual(WT.wait_check(w_cfg, PJ.out_dir("bob_p"), w_sf), {})
+        # 2. 空闲项目、非共享盘项目、他人项目均不触发；记录页 FLEET_CATS 权限不变
+        for pid, nw in (("bob_p", t1 - 60), ("bob_local", None), ("alice_p", None)):
+            ps = {"alerts": [], "no_work_since": nw}
+            C._storage({"id": pid}, ps, snap_g, t1 + 60)
+            self.assertFalse(any(a["key"].startswith("disk_person:") for a in ps["alerts"]), (pid, nw))
+        self.assertIn("disk", U.FLEET_CATS)
+        bob_id = U.Ident("bob", "user", frozenset({"read"}), "token", "k")
+        self.assertFalse(U.visible(bob_id, U.Access(set(), set(), set()))({"kind": "disk", "who": "BOB", "msg": "BOB 共享盘暴涨"}))
 
 
 if __name__ == "__main__":
