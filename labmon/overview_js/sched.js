@@ -3346,7 +3346,7 @@ async function reportTriageAct(act, rid) {
     if (r.body?.triage) _patchReportTriage(rid, r.body.triage);
     if (r.body?.reports_summary && typeof r.body.reports_summary === "object") D.reports_summary = r.body.reports_summary;
     const curR = route();
-    if (curR?.kind === "log" && (curR.f?.pending === "1" || curR.f?.pending === "true") && LOG?.rows) {
+    if (curR?.kind === "log" && logPending(curR.f) && LOG?.rows) {
       LOG.rows = LOG.rows.filter(x => !(x.kind === "report" && x.report_id === rid));
     }
     if (POP === ref) POP = null;

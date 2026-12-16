@@ -7,6 +7,8 @@ const LOG_DAYS = [["", "全部"], ["1", "24h"], ["7", "7天"], ["30", "30天"]];
 const LOG_DAYS_LONG = {"1": "近 24 小时", "7": "近 7 天", "30": "近 30 天"};
 const logEffView = f => f.view || (f.cat === "report" ? "report" : f.cat ? "all" : "key");
 const logIsReport = f => logEffView(f) === "report" && (!f.cat || f.cat === "report");
+const logPending = f => /^(?:1|true)$/i.test(String(f?.pending || "").trim());
+const logRepSig = () => JSON.stringify(D?.reports_summary ?? null);
 const logSince = (f, j) => (j && typeof j.since === "number" && j.since > 0)
   ? j.since
   : f.since ? (+f.since || 0)
@@ -17,13 +19,13 @@ const rowKey = e => e.nid
   ? `${e.t}|${e.kind}|${e.nid}`
   : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
 const logHref = f => { const q = new URLSearchParams(Object.entries(f).filter(([, v]) => v)).toString(); return "#/log" + (q ? "?" + q : ""); };
-async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是采集了新的一轮（新的接在前面），"old" 是加载更早
-  const L = LOG, q = {...f, limit: LOGN};
+async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是采集了新的一轮（新的接在前面；pending 视图全量替换以移除外部已处置条目），"old" 是加载更早
+  const L = LOG, q = {...f, limit: LOGN}, replace = !mode || (mode === "new" && logPending(f));
   if (mode === "old") q.before = L.rows.at(-1).t + 1;          // 同一秒的可能跨页：含上这一秒、去重
   else if (mode !== "new" || !L.cats || (Date.now() - (L.catsAt || 0) >= LOG_CATS_TTL_MS)) q.cats = 1;  // 换筛选或每 60s 限频刷新计数，避免每 15s 全扫（#519）
   const qs = new URLSearchParams(q).toString();
   if (!mode) etagClear("log:" + qs);                           // 换筛选时 L.rows 仍是旧筛选的淡显数据，清旧 ETag 确保 A→B→A 不因 304 误留 B 的列表
-  L.busy = true; L.gen = D.generated;
+  L.busy = true; L.gen = D.generated; L.repSig = logRepSig();
   let unchanged = false;
   try {
     const res = await etagFetch("records.json?" + qs, "log:" + qs, {retry: true});
@@ -39,10 +41,10 @@ async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是�
       L.err = null;
     } else {
       const j = res.body, minT = logSince(f, j), seen = new Set();
-      const all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
+      const all = mode === "old" ? [...L.rows, ...j.rows] : replace ? j.rows : [...j.rows, ...L.rows];
       L.rows = all.filter(e => (!minT || e.t >= minT) && !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
       L.since = minT;
-      if (mode !== "new") L.more = j.more;
+      if (mode !== "new" || replace) L.more = j.more;
       if (j.view) L.view = j.view;
       if (j.cats) { L.cats = j.cats; L.catsAt = Date.now(); }
       if (j.views) L.views = j.views;
@@ -134,12 +136,18 @@ function logSync(f) {
 }
 function logPage(f) {
   if (!LIVE) return `<div class="card"><div class="empty">记录要经看板服务（labmon serve）打开才看得到。</div></div>`;
-  const key = new URLSearchParams(f).toString();
+  const key = new URLSearchParams(f).toString(), isNotify = f.cat === "notify", effView = logEffView(f), isReport = logIsReport(f);
+  const hasPending = logPending(f), pendingOn = isReport && hasPending;
+  const needRefresh = LOG && (LOG.gen !== D.generated || ((isReport || hasPending) && LOG.repSig !== undefined && LOG.repSig !== logRepSig()));
   if (LOG?.key !== key) { LOG = {key, rows: LOG?.rows || null, cats: LOG?.cats, views: LOG?.views, stale: !!LOG?.rows}; logLoad(f); }    // 换筛选时先淡显旧的，不闪「读取中」
-  else if (LOG.gen !== D.generated && !LOG.busy) logLoad(f, "new");
-  const L = LOG, F = D.fleet, isNotify = f.cat === "notify", effView = logEffView(f), isReport = logIsReport(f);
-  const pendingOn = isReport && (f.pending === "1" || f.pending === "true");
+  else if (needRefresh && !LOG.busy) logLoad(f, "new");
+  const L = LOG, F = D.fleet;
   const chip = (k, ico, text) => `<button class="lgchip" data-lg="rm" data-k="${k}" aria-label="去掉筛选：${esc(text)}">${icon(ico)}${esc(text)}${icon("x")}</button>`;
+  const sinceChip = f.since && chip("since", "clock", +f.since > 0 ? `${ts(+f.since)} 起` : `since=${f.since}`);
+  const hosts = [...D.hosts.map(h => [h.id, h.label]), ...(F ? [...F.mine, ...F.servers].map(x => [x.id, x.holder ? `${x.holder} ${x.id}` : x.id]) : [])]
+    .filter(([id], k, a) => a.findIndex(x => x[0] === id) === k).sort((a, b) => byName(a[0], b[0]));
+  if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
+  const hostLabel = id => hosts.find(x => x[0] === id)?.[1] || id;
   const catList = (D.event_cats || []).filter(([k]) => !L.cats || (L.cats[k] || 0) > 0 || k === f.cat);
   const catLabel = k => (D.event_cats || []).find(x => x[0] === k)?.[1] || k;
   const catMenu = filterMenu({
@@ -208,16 +216,17 @@ function logPage(f) {
     dimMenusHtml = catMenu + toMenu + ncatMenu + nresMenu;
     on = [
       f.cat && chip("cat", "list", catLabel(f.cat)),
+      hasPending && chip("pending", "flag", "仅看待处理"),
       f.days && chip("days", "clock", daysLabel(f.days)),
+      sinceChip,
+      f.host && chip("host", "server", hostLabel(f.host)),
+      f.who && chip("who", "users", f.who),
       f.to && chip("to", "users", accMap.get(f.to) || f.to),
       f.ncat && chip("ncat", "bell", pushCatLabel(f.ncat)),
       f.nres && chip("nres", "sliders", NOTIFY_RES_LABELS[f.nres] || f.nres),
       f.q && chip("q", "search", `“${f.q}”`),
     ].filter(Boolean);
   } else {
-    const hosts = [...D.hosts.map(h => [h.id, h.label]), ...(F ? [...F.mine, ...F.servers].map(x => [x.id, x.holder ? `${x.holder} ${x.id}` : x.id]) : [])]
-      .filter(([id], k, a) => a.findIndex(x => x[0] === id) === k).sort((a, b) => byName(a[0], b[0]));
-    if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
     const people = Object.keys(fops().people || {}).sort(byName);
     if (f.who && !people.includes(f.who)) people.push(f.who);
     const hostMenu = filterMenu({
@@ -242,6 +251,11 @@ function logPage(f) {
       searchPlaceholder: "搜索成员…",
       attrs: 'data-lg-dim="who"',
     }) : "";
+    const extraNotifyChips = [
+      f.to && chip("to", "users", f.to),
+      f.ncat && chip("ncat", "bell", pushCatLabel(f.ncat)),
+      f.nres && chip("nres", "sliders", NOTIFY_RES_LABELS[f.nres] || f.nres),
+    ];
     if (isReport) {
       const pendingSegHtml = `<div class="seg lgdays lgpend" role="group" aria-label="处置状态">${[
         ["", "全部"],
@@ -250,26 +264,32 @@ function logPage(f) {
         const active = (v === "1") === pendingOn;
         return `<button type="button" class="${active ? "on" : ""}" data-lg="pending" data-v="${v}" aria-pressed="${active}">${nm}</button>`;
       }).join("")}</div>`;
-      dimMenusHtml = pendingSegHtml + hostMenu;
+      dimMenusHtml = pendingSegHtml + hostMenu + whoMenu;
       on = [
         pendingOn && chip("pending", "flag", "仅看待处理"),
         f.days && chip("days", "clock", daysLabel(f.days)),
-        f.host && chip("host", "server", hosts.find(x => x[0] === f.host)[1]),
+        sinceChip,
+        f.host && chip("host", "server", hostLabel(f.host)),
+        f.who && chip("who", "users", f.who),
+        ...extraNotifyChips,
         f.q && chip("q", "search", `“${f.q}”`),
       ].filter(Boolean);
     } else {
       dimMenusHtml = catMenu + hostMenu + whoMenu;
       on = [
         f.cat && chip("cat", "list", catLabel(f.cat)),
+        hasPending && chip("pending", "flag", "仅看待处理"),
         f.days && chip("days", "clock", daysLabel(f.days)),
-        f.host && chip("host", "server", hosts.find(x => x[0] === f.host)[1]),
+        sinceChip,
+        f.host && chip("host", "server", hostLabel(f.host)),
         f.who && chip("who", "users", f.who),
+        ...extraNotifyChips,
         f.q && chip("q", "search", `“${f.q}”`),
       ].filter(Boolean);
     }
   }
-  const hasNotifySub = isNotify && !!(f.to || f.ncat || f.nres);
-  const n = (hasNotifySub || pendingOn) ? (L.rows ? (L.more ? `${L.rows.length}+` : L.rows.length) : null)
+  const hasSub = !!(f.to || f.ncat || f.nres || hasPending);
+  const n = hasSub ? (L.rows ? (L.more ? `${L.rows.length}+` : L.rows.length) : null)
     : isReport ? (L.views ? L.views.report || 0 : (L.cats ? L.cats.report || 0 : null))
     : f.cat ? (L.cats ? L.cats[f.cat] || 0 : null)
     : (L.views ? L.views[effView] || 0 : (L.cats ? Object.values(L.cats).reduce((a, b) => a + b, 0) : null));
@@ -286,10 +306,11 @@ function logPage(f) {
   }
   s += `<div class="card rlog${L.stale ? " stale" : ""}">`;
   if (!L.rows) return s + `<div class="empty">读取中…</div></div>`;
+  const hasReportSub = !!(f.q || f.days || f.since || f.host || f.who || f.to || f.ncat || f.nres);
   if (!L.rows.length) {
-    const emptyHint = pendingOn && !f.q && !f.days && !f.host
+    const emptyHint = pendingOn && !hasReportSub
       ? `暂无待处理问题报告。<button type="button" class="lglink" data-lg="pending" data-v="">查看全部报告</button>`
-      : isReport && !pendingOn && !f.q && !f.days && !f.host
+      : isReport && !pendingOn && !hasReportSub
         ? "还没有问题报告。"
         : hiddenWaits > 0 && effView === "key"
           ? `没有关键记录（另有 ${hiddenWaits} 条队列等待，可点上方「查看全部原始」查看）。`

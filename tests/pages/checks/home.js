@@ -609,6 +609,71 @@ module.exports = function register(ctx) {
     ok(/\.rr-d\s*\{[^}]*overflow-wrap:\s*anywhere[^}]*word-break:\s*break-word/.test(ovHtml), ".rr-d 必须双保险折行防右侧裁断");
     ok(/\.card\.rlog\s*\{\s*padding-top:\s*0;?\s*\}/.test(ovHtml), "窄屏 .card.rlog 须保持顶部贴齐并与 .lgblk 内边距对齐");
   });
+  ta("overview", "#1186 P2 回归：待处理报告刷新移除外部已处置行（分页不受影响）与报告视图无幽灵筛选", async () => {
+    const ctx = ovCtx({...OV, reports_summary: {pending: 2, total: 2}}, []);
+    run(ctx, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    const r1 = {t: NOW - 10, kind: "report", report_id: "R-1", reporter: "amy", host: "srv-a", msg: "R-1 · amy：待处理1"};
+    const r2 = {t: NOW - 20, kind: "report", report_id: "R-2", reporter: "bob", host: "srv-b", msg: "R-2 · bob：待处理2"};
+    const r3 = {t: NOW - 30, kind: "report", report_id: "R-3", reporter: "amy", host: "srv-a", msg: "R-3 · amy：更早待处理"};
+    // 1. P2 #1：待处理报告刷新（mode="new"）全量替换，外部会话处置后返回子集/空列表时旧待处理行立即消失，more 同步更新
+    run(ctx, `location.hash = "#/log?view=report&pending=1"; LOG = {key: "view=report&pending=1", rows: ${JSON.stringify([r1, r2])}, views: {report: 2, all: 2}, catsAt: Date.now(), more: true, gen: D.generated, repSig: JSON.stringify(D.reports_summary)};`);
+    run(ctx, `etagFetch = async () => ({notModified: false, body: {rows: [${JSON.stringify(r2)}], more: false, view: "report", views: {report: 2, all: 2}}});`);
+    await run(ctx, 'logLoad({view: "report", pending: "1"}, "new")');
+    ok(JSON.stringify(run(ctx, "LOG.rows.map(r => r.report_id)")) === '["R-2"]' && run(ctx, "LOG.more") === false,
+      "外部处置一条后刷新应移除已消失的 R-1 并更新 more");
+    // 全部被外部处置：刷新返回空 rows，旧待处理行立即清空并展示友好空态
+    run(ctx, `etagFetch = async () => ({notModified: false, body: {rows: [], more: false, view: "report", views: {report: 2, all: 2}}});`);
+    await run(ctx, 'logLoad({view: "report", pending: "1"}, "new")');
+    ok(run(ctx, "LOG.rows.length") === 0, "外部全部处置后刷新返回空 rows 时旧待处理行应立即清空");
+    has(el(ctx, "view").innerHTML, "暂无待处理问题报告", "清空后应立即展示待处理空态提示");
+    // 分页加载（mode="old"）不受影响，仍追加更早页面
+    run(ctx, `LOG = {key: "view=report&pending=1", rows: [${JSON.stringify(r1)}], views: {report: 2, all: 2}, catsAt: Date.now(), more: true, gen: D.generated, repSig: JSON.stringify(D.reports_summary)};`);
+    run(ctx, `etagFetch = async () => ({notModified: false, body: {rows: [${JSON.stringify(r3)}], more: false, view: "report"}});`);
+    await run(ctx, 'logLoad({view: "report", pending: "1"}, "old")');
+    ok(JSON.stringify(run(ctx, "LOG.rows.map(r => r.report_id)")) === '["R-1","R-3"]' && run(ctx, "LOG.more") === false,
+      "待处理视图加载更早（old）应保留首屏并追加下一页");
+    // 外部处置令 D.reports_summary 变化（D.generated 未变）时，logPage 自动触发刷新清空已消失项
+    let fetched = 0;
+    run(ctx, `D.reports_summary = {pending: 0, total: 2};`);
+    ctx.etagFetch = async () => { fetched++; return {notModified: false, body: {rows: [], more: false, view: "report", views: {report: 2, all: 2}}}; };
+    run(ctx, 'logPage({view: "report", pending: "1"})');
+    await new Promise(r => setImmediate(r));
+    ok(fetched === 1 && run(ctx, "LOG.rows.length") === 0, "reports_summary 变化但 generated 未变时也应触发待处理刷新清空旧行");
+
+    // 2. P2 #2 + 同模式清盘：从普通记录带 who/host/days/q 切到问题报告 Tab，每个传给后端生效的参数均可见且可清除
+    const fFrom = {who: "OWNER", host: "srv-a", days: "7", q: "oom", cat: "notify", to: "amy", ncat: "host_lease", nres: "failed", pending: "1"};
+    const tabs = run(ctx, `logTabs(${JSON.stringify(fFrom)})`);
+    const repHref = (tabs.match(/href="([^"]*view=report[^"]*)"/) || [])[1] || "";
+    const repQs = repHref.replace(/&amp;/g, "&");
+    ok(repQs.includes("who=OWNER") && repQs.includes("host=srv-a") && repQs.includes("days=7") && repQs.includes("q=oom"),
+      "切入问题报告 Tab 保留共享筛选参数：" + repQs);
+    ok(!repQs.includes("cat=") && !repQs.includes("to=") && !repQs.includes("ncat=") && !repQs.includes("nres=") && !repQs.includes("pending="),
+      "切入问题报告 Tab 应清掉 cat/to/ncat/nres/pending：" + repQs);
+    // 带 who 进报告视图：工具栏保留成员筛选按钮，激活条显示可移除的 who chip，空列表不误报「还没有问题报告」
+    const repWhoF = {view: "report", who: "OWNER"};
+    run(ctx, `location.hash = "#/log?view=report&who=OWNER"; LOG = {key: "view=report&who=OWNER", rows: [], views: {report: 0, all: 0}, view: "report", gen: D.generated};`);
+    const repWhoHtml = run(ctx, `logPage(${JSON.stringify(repWhoF)})`);
+    has(repWhoHtml, 'data-fmenu="lg:who"', "报告视图必须保留成员筛选下拉按钮");
+    has(repWhoHtml, 'data-lg="rm" data-k="who"', "报告视图必须展示可一键清除的成员筛选 chip");
+    has(repWhoHtml, "没有符合筛选的记录。", "带 who 筛选为空时不得误报「还没有问题报告」");
+    ok(!repWhoHtml.includes("还没有问题报告"), "带 who 筛选为空时不应出现无筛选空态文案");
+    // 点击清除成员 chip 后，地址移除 who 且报告视图不再有 who chip
+    run(ctx, 'logSet({who: ""})');
+    ok(!run(ctx, "location.hash").includes("who="), "清除 who chip 后地址应移除 who：" + run(ctx, "location.hash"));
+    // 同模式深链兜底：手工 URL 带 since / pending / to / ncat / nres / host / who 在任意视图均可见可清，无幽灵过滤
+    const deepF = {view: "report", since: String(NOW - 3600), who: "amy", to: "bob", ncat: "host_lease", nres: "failed"};
+    run(ctx, `LOG = {key: new URLSearchParams(${JSON.stringify(deepF)}).toString(), rows: [], views: {report: 0, all: 0}, view: "report", gen: D.generated};`);
+    const deepHtml = run(ctx, `logPage(${JSON.stringify(deepF)})`);
+    for (const k of ["since", "who", "to", "ncat", "nres"]) {
+      has(deepHtml, `data-lg="rm" data-k="${k}"`, `报告视图深链残留参数 ${k} 必须可见且可清除`);
+    }
+    const notifyDeepF = {cat: "notify", host: "srv-a", who: "amy", since: String(NOW - 3600), pending: "1"};
+    run(ctx, `LOG = {key: new URLSearchParams(${JSON.stringify(notifyDeepF)}).toString(), rows: [], cats: {notify: 0}, gen: D.generated};`);
+    const notifyDeepHtml = run(ctx, `logPage(${JSON.stringify(notifyDeepF)})`);
+    for (const k of ["host", "who", "since", "pending"]) {
+      has(notifyDeepHtml, `data-lg="rm" data-k="${k}"`, `推送视图深链残留参数 ${k} 必须可见且可清除`);
+    }
+  });
   ta("overview", "#939 切换细分分类保留有效主视图与时间窗增量刷新裁剪过期记录", async () => {
     const ctx = ovCtx(OV, []);
     run(ctx, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
