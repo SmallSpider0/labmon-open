@@ -23,7 +23,11 @@ if TYPE_CHECKING:
 COLAB_POOL_PREFIX = "colab:"
 USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COLAB_POOL_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-DEFAULT_MAX_CONCURRENT = 1
+DEFAULT_MAX_CONCURRENT = 5
+DEFAULT_CONCURRENCY_MODE = "auto"
+INFLIGHT_GRAB_STATES = frozenset({"submitting", "running", "handoff", "needs_reconcile"})
+PROBE_COOL_S = 1800
+EMPTY_POOL_COOL_S = 60
 MAX_CONCURRENT_LIMIT = 16
 DEFAULT_TIMEOUT_MIN = 360
 MAX_TIMEOUT_MIN = 1440
@@ -819,9 +823,45 @@ GRAB_STOP_ALERT_STREAK = 3
 GRAB_LAUNCH_FAIL_TRIP = 3
 
 
+def effective_cap(configured: int, grab: Mapping[str, Any], *, new_at: float | None = None) -> int:
+    """唯一并发窗口。仅申请新卡时传入当前时刻，允许到期多试一张，未确认前不扩大签租与推演。"""
+    detected = grab.get("detected_cap")
+    if detected is None:
+        return configured
+    if new_at is not None:
+        # 手动模式也尊重账号拒绝，但不限制现卡签租。零卡短冷却只阻止 new。
+        # 回补尚在途的槽位不能当作已开卡的证据，已有探测也不能重复签发。
+        ready = new_at >= grab["next_probe_at"] and not any(
+            t.get("status") in INFLIGHT_GRAB_STATES for t in grab.get("tasks", ())
+        )
+        return min(configured, detected + int(ready))
+    if grab.get("concurrency_mode") == "manual" or detected == 0:
+        return configured
+    return min(configured, detected)
+
+
+def _concurrency_summary(configured: int, grab: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "concurrency_mode": grab["concurrency_mode"], "max_concurrent": configured,
+        "effective_cap": effective_cap(configured, grab),
+        "detected_cap": grab.get("detected_cap"), "detected_cap_at": grab.get("detected_cap_at"),
+        "next_probe_at": grab.get("next_probe_at"),
+    }
+
+
+def _probe_delay(count: int) -> int:
+    return PROBE_COOL_S if count else EMPTY_POOL_COOL_S
+
+
+def _record_session_cap(grab: dict[str, Any], count: int | None, now: float) -> None:
+    grab.update(detected_cap=count, detected_cap_at=now if count is not None else None,
+                next_probe_at=now + _probe_delay(count) if count is not None else None)
+
+
 def _blank_colab_grab() -> dict[str, Any]:
     return {
         "schema": FG.SCHEMA_VERSION,
+        "concurrency_mode": "manual",
         "rev": 0,
         "settings_rev": 0,
         "settings": dict(GRAB_DEFAULT_SETTINGS),
@@ -859,6 +899,10 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st = _blank_colab_grab()
     if not isinstance(raw, Mapping):
         return st
+    # 存量池缺模式时保留原手动上限，全部存量池显式保存模式后可删。
+    st["concurrency_mode"] = raw.get("concurrency_mode", st["concurrency_mode"])
+    for key in ("detected_cap", "detected_cap_at", "next_probe_at"):
+        st[key] = raw.get(key)
     st["rev"] = int(raw.get("rev") or 0)
     st["settings_rev"] = int(raw.get("settings_rev") or 0)
     raw_set = raw.get("settings")

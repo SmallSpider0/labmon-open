@@ -1093,13 +1093,11 @@ class ColabHostDaemon:
         try:
             rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False)
         except (OSError, subprocess.SubprocessError) as exc:
-            detail = str(exc)
-            kind = CC.classify_error(detail, command="new")
-            return {"op_id": op_id, "op": "new", "ok": False, "session_name": sname, "error": CC.failure_summary(detail, kind), "error_kind": kind}
-        combined = CC.strip_traceback_frames("\n".join(x for x in (out, err) if x))
+            rc, out, err = 1, "", str(exc)
         if rc != 0:
+            combined = "\n".join(x for x in (out, err) if x)
             kind = CC.classify_error(combined, command="new")
-            code_map = {"capacity": 412, "limited": 429, "ineligible": 400}
+            code_map = {"session_cap": 412, "capacity": 412, "limited": 429, "ineligible": 400}
             return {
                 "op_id": op_id, "op": "new", "ok": False, "session_name": sname,
                 "error": CC.failure_summary(combined, kind), "error_kind": kind,

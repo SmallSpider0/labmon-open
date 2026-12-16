@@ -11,7 +11,7 @@ from ..state import snapshot
 from ..worker import pure as WP
 from ..worker.common import WAIT_CAP_S
 from .billing import _positive_finite_float
-from .model import DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
+from .model import effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
 def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) -> bool:
@@ -93,7 +93,7 @@ def _running_end(now: float, start: float, est_min: Any, eta: Any, timeout: Any)
 
 def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any], now: float,
                     online: Mapping[str, Mapping[str, Any]], targets: Sequence[Mapping[str, Any]],
-                    free: int) -> _Forecast:
+                    configured: int, occupied: int) -> _Forecast:
     """只用受管热卡或活跃租约，按实例与尝试匹配实时进度。"""
     forecast = _Forecast()
     if grab.get("lease_frozen"):
@@ -161,7 +161,7 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
                 forecast.queue_ends.setdefault(qid, []).append((end, rough))
         if reusable:
             forecast.slots.append(_Slot(card, end, rough))
-    forecast.pool = _release_window(free, forecast.pool, now)
+    forecast.pool = _release_window(effective_cap(configured, grab) - occupied, forecast.pool, now)
     return forecast
 
 

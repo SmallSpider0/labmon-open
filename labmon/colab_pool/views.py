@@ -15,6 +15,7 @@ from ..state import file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
 from .attempts import _occupied_pool_slots_in_conn, _is_cpu_only_hints, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
+from .grab import _try_count, _visible_next_check
 from .schedule import _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
@@ -22,7 +23,7 @@ from .billing import (
 )
 from .model import (
     ColabPoolError, GRAB_DEFAULT_SETTINGS, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
-    _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
+    _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
     is_pool_owned_session, lease_work_dir, normalize_colab_targets, target_allowed,
 )
@@ -987,8 +988,8 @@ def _pool_waiting_preview(
         targets, max_concurrent = _pool_effective_targets(row, grab), int(row[3])
     else:
         targets, max_concurrent = _pool_effective_targets(pool, grab), int(pool["max_concurrent"])
-    free = max_concurrent - _occupied_pool_slots_in_conn(conn, pid, grab, now)
-    forecast = _forecast_slots(conn, pid, grab, now, online or {}, targets, free)
+    occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
+    forecast = _forecast_slots(conn, pid, grab, now, online or {}, targets, max_concurrent, occupied)
     plan = _queue_plan_in_conn(
         conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, include_inflight_grabs=False,
         board_jobs=_prefetch_board_deps_for_pool(pid, now),
@@ -1275,10 +1276,7 @@ def _grab_progress_view(
         sent = bool(att and att.get("submit_sent") and not att.get("refused"))
         t_targets = normalize_colab_targets(t.get("targets"), strict=False) or eff_targets
         mt = t.get("matched_target") if isinstance(t.get("matched_target"), Mapping) else None
-        try_n = max(
-            int(t.get("try_count") or 0),
-            int(t.get("err_count") or 0) + (1 if att else 0),
-        )
+        try_n = _try_count(t)
         nretry = t.get("next_retry_at")
         exp_at = t.get("expires_at")
         tasks_out.append({
@@ -1853,6 +1851,15 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
                 card.pop(key, None)
 
 
+def _overview_provider_state(conn: sqlite3.Connection | None, pool: Mapping[str, Any], is_own: bool) -> dict[str, Any]:
+    """完整状态仅在服务端用于计算共享摘要，成员的池对象不含订阅和原始抢卡记录。"""
+    if not is_own and conn is not None:
+        row = _provider_row(conn, pool["pool_id"])
+        if row:
+            return _json_loads_dict(row[0])
+    return dict(pool.get("provider_state") or {})
+
+
 def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
@@ -1867,12 +1874,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
         for p in pools:
             pid = p["pool_id"]
             is_own = is_owner(pid, who)
-            # 读取池主完整 provider_state 仅用于计算脱敏摘要（grab/sync_stale/最近到期时间戳），绝不把私密字段或 lots 泄给非池主
-            raw_ps: dict[str, Any] = dict(p.get("provider_state") or {})
-            if not is_own and conn is not None:
-                prow = _provider_row(conn, pid)
-                if prow:
-                    raw_ps = _json_loads_dict(prow[0])
+            raw_ps = _overview_provider_state(conn, p, is_own)
             grab = _norm_colab_grab(raw_ps.get("grab"))
             hsum = p.get("host_summary")
             if not isinstance(hsum, Mapping):
@@ -1888,6 +1890,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 obs_rates_by_accel=obs_rates_by_accel,
             )
             eff_targets = _pool_effective_targets(p, grab)
+            grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
             if not is_own:
                 _hide_other_jobs(warm_cards, grab, who.name)
             grab["tasks"] = _ordered_intents(grab["tasks"], waiting)
@@ -1957,7 +1960,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "members_ver": p.get("members_ver", 1),
                 "shared": p["shared"],
                 "is_owner": is_own,
-                "max_concurrent": p["max_concurrent"],
+                **_concurrency_summary(p["max_concurrent"], p),
                 "gpu_order": p["gpu_order"],
                 "high_mem": p["high_mem"],
                 "default_timeout_min": p["default_timeout_min"],
@@ -2038,10 +2041,12 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone() if conn is not None else None
         pstate = _json_loads_dict(row[9]) if row is not None else {}
         grab = _norm_colab_grab(pstate.get("grab"))
+        targets = _pool_effective_targets(row, grab)
+        if row:
+            grab["next_check_at"] = _visible_next_check(conn, pid, grab, targets, now, row[3], pstat["online"] and pstat["reconciled"])
         if not is_own:
             cards = list(grab["warm_cards"].values())
             _hide_other_jobs(cards, grab, _actor_name(who) or "", _card_attempts(conn, pid, cards))
-    targets = _pool_effective_targets(row, grab)
     sessions = pstat.get("sessions") or []
     adoptable = [
         {

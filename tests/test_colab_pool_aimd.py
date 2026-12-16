@@ -1,0 +1,295 @@
+"""Colab 池并发探测、回执分类与首轮申请，均用离线合成队列。"""
+from __future__ import annotations
+
+from unittest import mock
+
+from labmon import agent as AG
+from labmon import colab_cli as CC
+from labmon import colab_host as CH
+from labmon import colabpool as CP
+from labmon import store as DB
+from tests.sizes import MediumTest, SmallTest
+from tests.test_colab_host import T0, _ident, _seed_pool_env
+
+
+class ColabClassificationTest(SmallTest):
+    def test_session_limit_requires_account_evidence(self):
+        for reason in ("TOO MANY Active Sessions", "too many sessions", "Active Session Limit",
+                       "maximum number of active sessions", "session limit exceeded"):
+            for prefix in ("", "HTTP 412 Precondition Failed: "):
+                self.assertEqual(CC.classify_error(prefix + reason, command="new"), "session_cap")
+        for reason in ("cannot currently connect to a GPU", "no backend with GPU", "precondition failed", "HTTP 412"):
+            self.assertEqual(CC.classify_error(reason, command="new"), "capacity")
+        self.assertEqual(CC.classify_error("HTTP 429 too many active sessions", command="new"), "limited")
+
+
+class ColabConcurrencyTest(MediumTest):
+    def setUp(self):
+        self.pid, self.owner, self.token = _seed_pool_env(self)
+        CP.queue_new(self.owner, "proj-a", self.pid, "jobs.txt", par=5, t=T0)
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", [f"j{i} | echo ok" for i in range(5)], t=T0)
+
+    def config(self, **patch):
+        return CP.update_pool_config(self.pid, patch, who=self.owner, t=T0)
+
+    def tick(self, delta):
+        AG.provider_record_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + delta)
+        return CP.colab_grab_tick(self.pid, t=T0 + delta)["pools"][self.pid]["dispatched"]
+
+    def ack(self, op, delta, **result):
+        return CP.handle_grab_new_result(self.pid, op["op_id"], result, t=T0 + delta)
+
+    def view(self, delta=0):
+        return CP.get_pool_host_view(self.pid, who=self.owner, t=T0 + delta)["grab"]
+
+    def pool(self):
+        return CP.get_pool(self.pid, for_viewer=self.owner)
+
+    def start(self):
+        return CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "j0", host_id="vm-a", t=T0)
+
+    def test_new_intent_ignores_previous_random_check(self):
+        self.assertEqual(len(self.tick(0)), 1)
+        self.assertGreater(self.view()["next_check_at"], T0 + 1)
+        self.assertEqual(len(self.tick(1)), 1)
+        self.assertEqual(len(self.view(1)["tasks"]), 2)
+
+    def test_host_ack_and_zero_slot_recovery(self):
+        op = self.tick(0)[0]
+        daemon = CH.ColabHostDaemon(
+            pool_id=self.pid, urls=["https://board.example"], token=self.token, state_path=self.tmp / "local.json",
+            runner=lambda *_: (1, "", "HTTP 412 Too many active sessions sample-hidden"),
+            requester=lambda *_: (200, {}), sleep=lambda _: None,
+        )
+        with mock.patch.object(CH, "_host_log"):
+            ack = daemon.handle_command({"op": "new", "op_id": op["op_id"], "payload": op})
+        self.assertEqual((ack["http_code"], ack["error_kind"]), (412, "session_cap"))
+        self.assertNotIn("sample-hidden", str(ack))
+        CP.handle_grab_new_result(self.pid, op["op_id"], ack, t=T0 + 1)
+        self.assertEqual(self.view(1)["tier_cool"], {})
+        self.assertEqual(self.pool()["detected_cap"], 0)
+        self.assertGreater(self.pool()["effective_cap"], 0)
+        self.assertFalse(self.tick(60))
+        self.assertEqual(len(self.tick(61)), 1)
+
+    def test_probe_reject_replay_then_success(self):
+        self.start()
+        op = self.tick(0)[0]
+        self.ack(op, 1, http_code=412, error_kind="session_cap")
+        self.assertTrue(self.ack(op, 9, error_kind="session_cap")["idempotent_replay"])
+        p = self.pool()
+        self.assertEqual((p["effective_cap"], p["detected_cap_at"], p["next_probe_at"]), (1, T0 + 1, T0 + 1801))
+        with self.assertRaises(CP.ColabPoolError):
+            CP.acquire_lease(self.pid, "proj-a", "vm-extra", t=T0 + 3)
+        self.assertFalse(self.tick(1800))
+        probe = self.tick(1801)[0]
+        self.assertFalse(self.tick(1802))
+        self.ack(probe, 1803, error_kind="session_cap")
+        self.assertFalse(self.tick(3602))
+        op = self.tick(3603)[0]
+        self.assertEqual(self.ack(op, 3604, ok=True)["action"], "launched")
+        p = self.pool()
+        self.assertEqual((p["effective_cap"], p["detected_cap"], p["next_probe_at"]), (2, 2, T0 + 5404))
+        self.assertFalse(self.tick(3605))
+
+    def test_legacy_manual_permissions_reset_and_stale_ack(self):
+        self.assertEqual((self.pool()["concurrency_mode"], self.pool()["max_concurrent"]), ("auto", 5))
+        with DB.colab_write_tx("模拟旧池缺少模式") as conn:
+            conn.execute("UPDATE colab_pools SET provider_state='{}', max_concurrent=3 WHERE pool_id=?", (self.pid,))
+        self.assertEqual((self.pool()["concurrency_mode"], self.pool()["effective_cap"]), ("manual", 3))
+        for mode in ("AUTO", None, False, 1, {}):
+            with self.assertRaises(CP.ColabPoolError) as cm:
+                self.config(concurrency_mode=mode)
+            self.assertEqual(cm.exception.code, 400)
+        for cap in (False, 0, 17, 1.5, "2"):
+            with self.assertRaises(CP.ColabPoolError):
+                self.config(max_concurrent=cap)
+        for who in (_ident("boss", "admin"), _ident("bob")):
+            with self.assertRaises(CP.ColabPoolError) as cm:
+                CP.update_pool_config(self.pid, {"concurrency_mode": "auto"}, who=who)
+            self.assertEqual(cm.exception.code, 403)
+        self.start()
+        self.ack(self.tick(0)[0], 1, http_code=412, error="session limit exceeded")
+        self.assertEqual((self.pool()["detected_cap"], self.pool()["effective_cap"]), (1, 3))
+        self.assertFalse(self.tick(2))
+        self.assertIsNone(self.config(concurrency_mode="auto")["detected_cap"])
+        self.ack(self.tick(3)[0], 4, error_kind="session_cap")
+        self.assertEqual(self.config(max_concurrent=3)["effective_cap"], 1)
+        self.assertIsNone(self.config(max_concurrent=16)["next_probe_at"])
+        old = self.tick(5)[0]
+        self.config(max_concurrent=2)
+        self.ack(old, 6, error_kind="session_cap")
+        self.assertIsNone(self.pool()["detected_cap"])
+
+    def test_session_limit_defers_unpolled_and_preserves_queued_jobs(self):
+        self.start()
+        first, pending = self.tick(0)[0], self.tick(1)[0]
+        self.ack(first, 2, error_kind="session_cap")
+        DB.close_all()
+        CP.save_provider_state(self.owner.name, {"grab": {}, "active": 9}, t=T0 + 3)
+        self.assertEqual(self.pool()["effective_cap"], 1)
+        self.assertEqual(self.pool()["job_counts"]["queued"], 4)
+        self.assertTrue(all(t["status"] == "waiting" for t in self.view(3)["tasks"]))
+        self.assertFalse(self.tick(3))
+        self.assertNotIn(pending["op_id"], [c["op_id"] for c in AG.provider_poll(self.pid, timeout=0, t=T0 + 4)["commands"]])
+
+    def test_429_and_tier_cooldown_do_not_reduce_or_raise_cap(self):
+        self.start()
+        self.ack(self.tick(0)[0], 1, error_kind="session_cap")
+        trial = self.tick(1801)[0]
+        self.ack(trial, 1802, http_code=412, error="cannot currently connect to a GPU")
+        second = self.tick(1803)[0]
+        self.assertNotEqual(trial["accel"], second["accel"])
+        reply = self.ack(second, 1804, http_code=429)
+        self.assertFalse(self.tick(1805))
+        self.assertEqual(self.view(1805)["next_check_at"], T0 + 1804 + reply["delay_s"])
+        self.assertEqual((self.pool()["detected_cap"], self.pool()["detected_cap_at"]), (1, T0 + 1))
+
+    def test_slot_refill_before_probe(self):
+        att = self.start()
+        self.ack(self.tick(0)[0], 1, http_code=412, error_kind="session_cap")
+        CP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0 + 2)
+        refill = self.tick(3)[0]
+        self.assertEqual(self.ack(refill, 4, ok=True)["action"], "launched")
+        self.assertEqual(self.pool()["detected_cap_at"], T0 + 1)
+
+    def test_probe_requires_parallel_backlog(self):
+        self.start()
+        self.ack(self.tick(0)[0], 1, error_kind="session_cap")
+        CP.queue_par(self.owner, "proj-a", self.pid, "jobs.txt", 1, t=T0 + 5)
+        self.assertFalse(self.tick(1802))
+
+    def test_projection_for_members_and_actual_route_responses(self):
+        from labmon import serve
+        member = _ident("bob")
+        CP.add_member(self.pid, member.name, who=self.owner)
+        self.start()
+        self.ack(self.tick(0)[0], 1, error_kind="session_cap")
+        handler = object.__new__(serve.Handler)
+        path = "/api/colab/pools"
+        with mock.patch.object(handler, "_json") as respond:
+            handler._get_colab_pools(member, path)
+            items = respond.call_args.args[1]["pools"]
+            handler._get_colab_pool(member, path + "/" + self.pid)
+            detail = respond.call_args.args[1]["pool"]
+        self.assertNotIn("grab", detail["provider_state"])
+        for p in (detail, *items, *CP.overview_pools_for_user(member)):
+            if p["pool_id"] == self.pid:
+                self.assertEqual((p["concurrency_mode"], p["max_concurrent"], p["effective_cap"]), ("auto", 5, 1))
+                self.assertEqual((p["detected_cap"], p["detected_cap_at"], p["next_probe_at"]), (1, T0 + 1, T0 + 1801))
+            else:
+                self.assertEqual((p["concurrency_mode"], p["effective_cap"]), ("auto", 5))
+                self.assertIsNone(p["detected_cap"])
+
+    def test_actual_and_forecast_wait_for_same_slot(self):
+        self.start()
+        self.ack(self.tick(0)[0], 1, error_kind="session_cap")
+        grab = CP.get_provider_state(self.owner.name)["grab"]
+        grab["warm_cards"]["labmon-pool-idle"] = {"host_id": "extra", "state": "warm_idle", "accel": "T4"}
+        with DB.colab_read_conn() as conn:
+            rows, _, _ = CP._pool_waiting_preview(conn, self.pid, "测试池", grab, now=T0 + 2)
+            self.assertGreater(rows[0]["est_start_ts"], T0 + 2)
+        self.assertFalse(self.tick(2))
+
+    def test_online_first_attempt_and_countdown_ignore_random_window(self):
+        # 供给端离线时先挂起，恢复在线后读取真实总览和供给端视图。
+        self.assertFalse(CP.colab_grab_tick(self.pid, t=T0 + 130)["pools"][self.pid]["dispatched"])
+        saved = CP.get_provider_state(self.owner.name)["grab"]
+        self.assertGreater(saved["next_check_at"], T0 + 131)
+        self.assertIsNone(self.view(130)["next_check_at"])
+        AG.provider_record_heartbeat(self.pid, {"reconciled": True, "sessions": []}, provider_id="p1", t=T0 + 131)
+        with mock.patch.object(CP.util, "now", return_value=T0 + 131):
+            progress = CP.overview_pools_for_user(self.owner)[0]["grab_progress"]
+        self.assertEqual(progress["next_check_at"], T0 + 131)
+        self.assertEqual(self.view(131)["next_check_at"], T0 + 131)
+        self.assertEqual(CP.get_provider_state(self.owner.name)["grab"], saved)
+        self.assertEqual(self.tick(131)[0]["task_id"], saved["tasks"][0]["id"])
+
+    def test_old_retry_cannot_use_fresh_intent_and_reconcile_blocks_next(self):
+        op = self.tick(0)[0]
+        self.ack(op, 1, error_kind="other")
+        second = self.tick(2)[0]
+        self.assertNotEqual(op["task_id"], second["task_id"])
+        self.ack(second, 3, error_kind="lost")
+        self.assertFalse(self.tick(4))
+        self.assertIsNone(self.view(4)["next_check_at"])
+
+    def test_rate_limit_blocks_fresh_intents_and_preserves_prior_cap(self):
+        first, second = self.tick(0)[0], self.tick(1)[0]
+        reply = self.ack(first, 2, http_code=429)
+        self.assertFalse(self.tick(3))
+        self.assertIsNone(self.pool()["detected_cap"])
+        self.assertEqual(self.view(3)["next_check_at"], T0 + 2 + reply["delay_s"])
+        self.assertNotIn(second["op_id"], [c["op_id"] for c in AG.provider_poll(self.pid, timeout=0, t=T0 + 4)["commands"]])
+
+    def test_first_attempt_respects_tier_cooling_and_job_hints(self):
+        self.config(targets=[{"accel": "T4"}])
+        self.ack(self.tick(0)[0], 1, http_code=412)
+        self.assertFalse(self.tick(2))
+        self.assertEqual(self.view(2)["next_check_at"], T0 + 31)
+        self.assertIsNone(self.pool()["detected_cap"])
+        self.assertEqual(self.tick(31)[0]["accel"], "T4")
+
+    def test_inflight_probe_restart_and_uncertain_result(self):
+        self.start()
+        self.ack(self.tick(0)[0], 1, error_kind="session_cap")
+        probe = self.tick(1801)[0]
+        DB.close_all()
+        self.assertEqual(self.pool()["next_probe_at"], T0 + 3601)
+        self.assertFalse(self.tick(1802))
+        self.ack(probe, 1803, error_kind="other")
+        self.assertFalse(self.tick(2100))
+        self.assertEqual(self.pool()["effective_cap"], 1)
+
+    def test_releasing_during_probe_does_not_prove_higher_concurrency(self):
+        first = self.start()
+        self.ack(self.tick(0)[0], 1, error_kind="session_cap")
+        probe = self.tick(1801)[0]
+        CP.record_attempt_finish(first["attempt_id"], status="done", rc=0, t=T0 + 1802)
+        self.assertEqual(self.ack(probe, 1803, ok=True)["action"], "launched")
+        self.assertEqual(self.pool()["effective_cap"], 1)
+
+    def test_batch_dispatch_checks_queue_once_for_many_intents(self):
+        from labmon.colab_pool import grab
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", [f"q{i} | echo ok" for i in range(500)], t=T0)
+        with DB.colab_read_conn() as conn:
+            jobs = grab._queue_plan_in_conn(conn, self.pid, now=T0)
+            tasks = [{"id": str(j["job_id"]), "job_id": j["job_id"], "status": "waiting",
+                      "targets": [{"accel": "T4"}]} for j in jobs]
+            tasks[-1]["targets"] = [{"accel": "A100"}]
+            state = dict(tasks=tasks, tier_cool={"T4:std": T0 + 30}, next_check_at=T0 + 200)
+            with mock.patch.object(grab, "_queue_plan_in_conn", wraps=grab._queue_plan_in_conn) as plan:
+                decision = grab._plan_new(conn, self.pid, state, [{"accel": "T4"}], T0,
+                                          prov_online=True, occupied=0, max_c=5, board_jobs={})
+            self.assertEqual(plan.call_count, 1)
+            self.assertEqual(len(jobs), 505)
+            self.assertEqual(decision.choice[0], tasks[-1])
+
+    def test_probe_reconciled_by_session_ack(self):
+        self.start()
+        self.ack(self.tick(0)[0], 1, error_kind="session_cap")
+        trial = self.tick(1801)[0]
+        rec = self.ack(trial, 1802, error_kind="lost")
+        self.assertFalse(self.tick(1803))
+        CP.handle_provider_ack(self.pid, {
+            "op": "sessions", "op_id": rec["reconcile_op_id"], "ok": True,
+            "sessions": [{"name": trial["session_name"], "accel": trial["accel"], "high_mem": True}],
+            "boot_id": "boot", "sample_seq": 2, "sample_id": "sample", "observed_at": T0 + 1804,
+        }, provider_id="p1", t=T0 + 1804)
+        self.assertEqual(self.pool()["effective_cap"], 2)
+        self.assertEqual(self.pool()["active_leases"], 2)
+
+    def test_first_attempt_checks_freeze_retry_and_target_constraints(self):
+        from labmon.colab_pool import grab
+        with DB.colab_read_conn() as conn:
+            job = grab._queue_plan_in_conn(conn, self.pid, now=T0)[0]
+            first = {"job_id": job["job_id"], "status": "waiting", "targets": [{"accel": "T4"}]}
+            state = dict(tasks=[first], next_check_at=T0 + 200)
+            for gate in ({"lease_frozen": True}, {"ineligible_tiers": {"T4:std": True}},
+                         {"tier_cool": {"T4:std": T0 + 30}}, {"rate_limit_until": T0 + 60}):
+                decision = grab._plan_new(conn, self.pid, dict(state, **gate), [{"accel": "L4"}], T0,
+                                          prov_online=True, occupied=0, max_c=5, board_jobs={})
+                self.assertIsNone(decision.choice)
+            first["next_retry_at"] = T0 + 10
+            self.assertIsNone(grab._plan_new(conn, self.pid, state, [], T0, prov_online=True,
+                                             occupied=0, max_c=5, board_jobs={}).choice)

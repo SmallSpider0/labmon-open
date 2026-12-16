@@ -20,7 +20,7 @@ _sessions_lock = threading.Lock()
 _sessions: dict[tuple[str, str], threading.Lock] = {}
 _last: dict[tuple[str, str], float] = {}
 _MESSAGES = {
-    "capacity": "无卡或配额已满", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
+    "session_cap": "账号并发会话已满", "capacity": "当前档位无卡", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
     "auth": "Google 登录已失效，请在本机重新运行 colab login",
     "offline": "本机网络离线", "transient": "网络瞬态抖动", "reclaimed": "会话已回收或不存在",
     "other": "调用失败",
@@ -84,8 +84,6 @@ _HTTP_CODE_RE = re.compile(
 
 
 def _map_http_code(code: str, command: str) -> str:
-    if code == "429":
-        return "limited"
     if code == "412":
         return "capacity"
     if code == "410":
@@ -95,12 +93,27 @@ def _map_http_code(code: str, command: str) -> str:
     return "transient"
 
 
-def classify_error(detail: str, *, command: str = "") -> str:
+def classify_error(detail: str, *, command: str = "", http_code: object = None, error_kind: str = "") -> str:
+    """统一解析本机 CLI 与供给端回执。只有明确会话限制才能把普通 412 升为账号拒绝。"""
     s = strip_traceback_frames(detail).lower()
     m = _HTTP_CODE_RE.search(s)
-    if m:
-        return _map_http_code(m[1] or m[2] or m[3] or m[4], command)
-    if re.search(r"allocation refused|precondition failed|too many active sessions|capacity limit|no available (?:gpu|tpu|runtime)", s):
+    code = str(http_code or (next(filter(None, m.groups())) if m else ""))
+    kind = error_kind.strip().lower()
+    if code == "429" or kind in ("limited", "rate_limit", "rate_limit_429"):
+        return "limited"
+    if kind == "session_cap" or (code in ("", "412") and re.search(
+        r"\b(?:too many (?:active |concurrent )?sessions|active session limit|"
+        r"maximum number of (?:active |concurrent )?sessions|session limit exceeded)\b", " ".join(s.split()),
+    )):
+        return "session_cap"
+    if code in ("412", "400", "410", "502", "503", "504"):
+        return _map_http_code(code, command)
+    if kind == "capacity_412":
+        return "capacity"
+    if kind and kind != "other":
+        return kind
+    if re.search(r"allocation refused|precondition failed|capacity limit|no available (?:gpu|tpu|runtime)"
+                 r"|cannot currently connect to a gpu|no backend with gpu", s):
         return "capacity"
     if command in ("", "new", "create", "exec") and re.search(
         r"backend rejected accelerator|not have quota or entitlement|entitlement for this accelerator|unsupported accelerator",

@@ -2359,4 +2359,141 @@ module.exports = function register(ctx) {
     has(hMemDrw, 'data-colab-weights="1"');
     ok(!hMemDrw.includes("保存成员权重") && !hMemDrw.includes("保存设置"), "普通成员抽屉不得显示保存按钮");
   });
+
+  ta("overview", "#1211 Colab 池并发上限自适应探测、detected_cap=0、session_cap 提示、首枪立即申请与权限边界", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const now = snap.generated;
+    const calls = [];
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      if (u.startsWith("api/")) calls.push([u, body]);
+      if (u === "overview.json") return {ok: true, status: 200, json: async () => structuredClone(snap)};
+      if (u.endsWith("/host")) {
+        return {ok: true, status: 200, json: async () => ({
+          pool_id: "colab:boss", is_owner: true, targets: [{accel: "A100", high_mem: true}],
+          provider: {online: true, reconciled: true, configured: true},
+          grab: {explicit_targets: false, settings: {min_min: 3, max_min: 7, default_wait_h: null}, tasks: [], history: []},
+        })};
+      }
+      if (u === "api/users") return {ok: true, status: 200, json: async () => ({users: [{name: "boss"}, {name: "amy"}, {name: "bob"}]})};
+      return {ok: true, status: 200, json: async () => ({ok: true, pool: {pool_id: "colab:boss"}})};
+    };
+    const bossMe = {...ADMIN_ME, name: "boss", own: ["proj-a", "proj-b"], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    C.RR = RR;
+
+    // 1. 唯一并发摘要函数 colabConcurrencySummary 全 6 态（特别验证 detected_cap === 0 绝不误判为空）
+    const sum = p => run(C, `colabConcurrencySummary(${JSON.stringify(p)}, ${now})`);
+    const sAutoInit = sum({concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5, detected_cap: null, detected_cap_at: null, next_probe_at: null});
+    ok(sAutoInit.text === "自动探测 · 安全上限 5 张" && sAutoInit.effCap === 5 && !sAutoInit.hasDetected, "auto 未探测：" + JSON.stringify(sAutoInit));
+    const sAutoDet = sum({concurrency_mode: "auto", max_concurrent: 5, effective_cap: 2, detected_cap: 2, detected_cap_at: now - 300, next_probe_at: now + 900});
+    ok(sAutoDet.text === "当前探测账号并发上限约 2 张 · 最早约 15 分钟后再探" && sAutoDet.effCap === 2, "auto 已探测未到期：" + JSON.stringify(sAutoDet));
+    const sAutoDue = sum({concurrency_mode: "auto", max_concurrent: 5, effective_cap: 2, detected_cap: 2, detected_cap_at: now - 2000, next_probe_at: now - 10});
+    ok(sAutoDue.text === "当前探测账号并发上限约 2 张 · 有额外排队时再探", "auto 已探测窗口到期：" + JSON.stringify(sAutoDue));
+    const sManInit = sum({concurrency_mode: "manual", max_concurrent: 3, effective_cap: 3, detected_cap: null, detected_cap_at: null, next_probe_at: null});
+    ok(sManInit.text === "手动封顶 3 张" && sManInit.effCap === 3, "manual 无探测：" + JSON.stringify(sManInit));
+    const sManCap = sum({concurrency_mode: "manual", max_concurrent: 3, effective_cap: 3, detected_cap: 2, detected_cap_at: now - 60, next_probe_at: now + 1740});
+    ok(sManCap.text === "手动封顶 3 张 · 账号当前约可开 2 张", "manual 探测低于配置：" + JSON.stringify(sManCap));
+    const sZero = sum({concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5, detected_cap: 0, detected_cap_at: now - 15, next_probe_at: now + 45});
+    ok(sZero.hasDetected === true && sZero.detected === 0 && sZero.text === "账号会话已满，可能有池外会话占用，稍后重试",
+      "detected_cap === 0 必须按已探测零卡处理，严禁真值误判：" + JSON.stringify(sZero));
+
+    // 2. 主卡与总览算力池条统一使用 effective_cap 作为分母，并展示探测提示与 session_cap 原因
+    const hColab = page(C, "#/colab");
+    clean(hColab, "#1211 #/colab 主卡并发探测与 session_cap");
+    has(hColab, "活跃 2 / 2 张", "colab:boss 主卡分母必须展示 effective_cap=2 而非 max_concurrent=3");
+    has(hColab, "当前探测账号并发上限约 2 张 · 最早约 20 分钟后再探", "colab:boss 副行应展示探测上限与最早再探时间");
+    has(hColab, "手动封顶 1 张", "colab:amy 应展示手动封顶提示");
+    has(hColab, "账号会话已满，可能有池外会话占用，稍后重试", "colab:carol detected_cap=0 应展示账号会话已满提示");
+    has(hColab, ">账号并发已满</span>", "session_cap 抢卡任务应展示「账号并发已满」清晰标签");
+    const hHome = page(C, "#/");
+    has(hHome, "活跃 2/2 张", "总览 .hpool-strip 也必须统一使用 effective_cap=2");
+
+    // 3. 抢卡进度与 colabGrabNextInfo：首枪立即申请、无等待不残留假倒计时、离线与 session_cap 零假倒计时
+    const nextOf = (gp, pool = null) => run(C, `colabGrabNextInfo(${JSON.stringify(gp)}, ${now}, ${JSON.stringify(pool)})`);
+    const baseT = [{accel: "A100", high_mem: true}];
+    const rImm = nextOf({
+      targets: baseT, next_check_at: now,
+      tasks: [{id: "t-new", status: "waiting", try_count: 0, next_retry_at: null}],
+    }, {provider_online: true});
+    ok(rImm?.kind === "immediate" && rImm?.targetAt === null && rImm?.text === "即将立即申请",
+      "try_count=0 且后端返回当前时刻时应直出「即将立即申请」且无假倒计时：" + JSON.stringify(rImm));
+    const rNoWait = nextOf({
+      targets: baseT, next_check_at: now + 300,
+      tasks: [{id: "t-p", status: "paused", try_count: 1, next_retry_at: null}],
+    }, {provider_online: true});
+    ok(rNoWait === null, "无等待任务时必须忽略残留 next_check_at，不得产生假倒计时：" + JSON.stringify(rNoWait));
+    const rOff = nextOf({
+      targets: baseT, next_check_at: null,
+      tasks: [{id: "t-new", status: "waiting", try_count: 0, next_retry_at: null}],
+    }, {provider_online: false});
+    ok(rOff?.kind === "offline" && rOff?.targetAt === null, "供给端离线且 next_check_at=null 不得显示假倒计时：" + JSON.stringify(rOff));
+    const rCap = nextOf({
+      targets: baseT, next_check_at: null,
+      tasks: [{id: "t-cap", status: "waiting", try_count: 1, last_reason: "session_cap", next_retry_at: null}],
+    }, {provider_online: true, detected_cap: 0, next_probe_at: now + 45});
+    ok(rCap?.kind === "probe" && rCap?.targetAt === now + 45 && rCap?.label === "下次探测",
+      "session_cap 且有 next_probe_at 时应对齐下次探测时刻：" + JSON.stringify(rCap));
+    ok(run(C, `colabGrabReasonMeta("session_cap")?.note`) === "账号并发会话已满，已自动收敛上限",
+      "session_cap 默认大白话原因应清晰");
+
+    // 4. 编辑抽屉（池主）：回显 max_concurrent=3、切换模式保留上限并联动文案、精确提交 payload
+    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hEditAuto = el(C, "drwp").innerHTML;
+    clean(hEditAuto, "#1211 池主编辑抽屉自动模式");
+    has(hEditAuto, 'data-colab-cap-edit="1"');
+    has(hEditAuto, "自动探测（推荐）");
+    has(hEditAuto, "安全并发上限（1–16）", "自动模式应联动输入框标题为安全并发上限");
+    has(hEditAuto, 'data-cedf="max_concurrent" value="3"', "编辑抽屉必须回填 max_concurrent=3 而非 effective_cap=2");
+    has(hEditAuto, 'data-colab-cap-probe="1"', "已有探测记录时应在编辑抽屉轻巧回显探测现状");
+    // 切换至手动封顶：保留原 max_concurrent=3 不隐式改值，标题联动为「固定最大并发（1–16）」
+    run(C, 'colabEditAct("cap-mode", {v: "manual"})');
+    const hEditMan = el(C, "drwp").innerHTML;
+    clean(hEditMan, "#1211 池主编辑抽屉手动模式");
+    ok(run(C, 'CED.form.concurrency_mode === "manual" && CED.form.max_concurrent === "3"'), "切换模式必须保留原 max_concurrent 不隐式抬高上限");
+    has(hEditMan, "固定最大并发（1–16）", "手动模式应联动输入框标题为固定最大并发");
+    has(hEditMan, "保存并发改动后会清空当前探测记录");
+    calls.length = 0;
+    await run(C, 'colabEditAct("save")');
+    const modeOnlyCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
+    ok(modeOnlyCall && JSON.stringify(modeOnlyCall[1]) === JSON.stringify({concurrency_mode: "manual"}),
+      "仅切换模式保存应只提交 concurrency_mode：" + JSON.stringify(modeOnlyCall));
+    // 同时切回 auto 并改上限为 6 -> 提交两者
+    calls.length = 0;
+    run(C, 'colabEditAct("cap-mode", {v: "auto"}); CED.form.max_concurrent = "6";');
+    await run(C, 'colabEditAct("save")');
+    const bothCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
+    ok(bothCall && bothCall[1]?.concurrency_mode === "auto" && bothCall[1]?.max_concurrent === 6 && Object.keys(bothCall[1]).length === 2,
+      "同时切换模式并改上限应提交 concurrency_mode 与 max_concurrent：" + JSON.stringify(bothCall));
+
+    // 5. 普通成员与非池主管理员权限边界：不显示编辑并发按钮/输入框，管理员代改权重绝不提交并发字段
+    const memSnap = JSON.parse(JSON.stringify(snap));
+    memSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false}];
+    const memMe = {...ctx.USER_ME, name: "amy", role: "user", admin: false, write: true, own: ["proj-a"], scopes: ["read", "project"]};
+    const CM = mkCtx(ovSrc, memSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: memMe});
+    CM.RR = RR;
+    run(CM, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hMemDrw = el(CM, "drwp").innerHTML;
+    clean(hMemDrw, "#1211 普通成员只读并发抽屉");
+    has(hMemDrw, 'data-colab-cap-ro="1"', "普通成员应只读展示并发摘要");
+    ok(!hMemDrw.includes('data-ced="cap-mode"') && !hMemDrw.includes('data-cedf="max_concurrent"'),
+      "普通成员抽屉严禁渲染编辑并发模式按钮或并发上限输入框");
+
+    calls.length = 0;
+    const admMemberMe = {...ADMIN_ME, name: "amy", role: "admin", admin: true, write: true, scopes: ["read", "project", "admin"], own: ["proj-a"]};
+    const CA = mkCtx(ovSrc, memSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: admMemberMe});
+    CA.RR = RR;
+    run(CA, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hAdmDrw = el(CA, "drwp").innerHTML;
+    ok(!hAdmDrw.includes('data-ced="cap-mode"') && !hAdmDrw.includes('data-cedf="max_concurrent"'),
+      "非池主管理员抽屉严禁渲染并发编辑控件");
+    run(CA, 'CED.form.concurrency_mode = "manual"; CED.form.max_concurrent = "8"; CED.form.weights.bob = "1.5";');
+    await run(CA, 'colabEditAct("save")');
+    const admCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
+    ok(admCall && admCall[1]?.member_weights?.bob === 1.5 && admCall[1]?.concurrency_mode === undefined && admCall[1]?.max_concurrent === undefined,
+      "非池主管理员保存权重绝不得提交 concurrency_mode 或 max_concurrent：" + JSON.stringify(admCall));
+  });
 };

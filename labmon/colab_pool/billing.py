@@ -11,7 +11,7 @@ from .. import store as DB
 from .. import util
 
 from .model import (
-    CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, LEASE_ACTIVE_STATES, USER_ID_RE,
+    INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, LEASE_ACTIVE_STATES, USER_ID_RE,
     _ACCEL_CANON, _UNSET_BAL, _canonical_user, _cu_grant_tol, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _norm_colab_grab, _provider_row, _sync_pstate_drive_views, _write_provider_state_in_tx, colab_pool_id,
     normalize_drive_summary,
@@ -462,7 +462,7 @@ def _merge_provider_metrics(
     allow_clock_reset_metrics = bool(not explicit_updated and now < float(cur_m_t or 0.0) and ("balance" in src))
     skip_stale_metrics = bool((explicit_updated and (is_older_sample or is_older_metrics)) or (is_older_metrics and not allow_clock_reset_metrics))
     for k, v in src.items():
-        if k in ("member_weights", "balance", "balance_hwm", "balance_updated", "updated", "metrics_updated"):
+        if k in ("grab", "member_weights", "balance", "balance_hwm", "balance_updated", "updated", "metrics_updated"):
             continue
         if skip_stale_metrics and k in ("rate", "active", "active_at"):
             continue
@@ -997,7 +997,7 @@ def _reserved_cu_in_conn(
         for gt in eff_grab.get("tasks") or []:
             if not isinstance(gt, Mapping):
                 continue
-            if str(gt.get("status") or "") not in ("submitting", "running", "handoff", "needs_reconcile"):
+            if str(gt.get("status") or "") not in INFLIGHT_GRAB_STATES:
                 continue
             if exclude_task_ids and str(gt.get("id") or "") in exclude_task_ids:
                 continue

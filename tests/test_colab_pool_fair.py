@@ -304,6 +304,7 @@ class ColabFairScheduleTest(MediumTest):
         self.check_reduced_capacity("T4", "L4")
 
     def test_inflight_grab_has_no_known_release(self) -> None:
+        CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
         self.add(False, "new | echo ok")
         grab = {"warm_cards": {"labmon-pool-idle": {"host_id": "vm", "state": "warm_idle", "accel": "T4"}},
                 "tasks": [{"id": "grab", "status": "submitting"}]}
@@ -332,6 +333,7 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual(old["eta_state"], "waiting_grab")
 
     def test_launching_old_card_reserves_pool_until_estimated_end(self) -> None:
+        CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)
         self.add(False, "new | echo ok")
         grab = {"targets": [{"accel": "L4"}], "warm_cards": {
             "labmon-pool-idle": {"host_id": "vm", "state": "warm_idle", "accel": "L4"},

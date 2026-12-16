@@ -286,7 +286,8 @@ function projComputeSec(p) {
     const colabPoolRows = colabPools.map(cp => {
       const ref = cp.pool_id, ck = sel.has(ref);
       const modeTag = cp.shared ? `<span class="badge b-acc">共享 ${cp.members?.length || 1} 人</span>` : `<span class="badge b-mute">个人池</span>`;
-      const info = `并发上限 ${cp.max_concurrent || 1} · 排队 ${cp.job_counts?.queued || 0}`;
+      const effCap = colabEffectiveCap(cp);
+      const info = `并发上限 ${effCap} 张 · 排队 ${cp.job_counts?.queued || 0}`;
       return `<label class="cs-item${write ? "" : " ro"}" ${tip("私有或互信共享的 Colab 池，不计入组内公用份额")}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
         + `<b>${esc(cp.label || ref)}</b> <code>${esc(ref)}</code> ${modeTag}<span class="sp"></span><span class="sm mut nw">${esc(info)}</span></label>`;
     }).join("");

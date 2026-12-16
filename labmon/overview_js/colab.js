@@ -42,6 +42,106 @@ function colabGrabStatusMeta(st) {
   return COLAB_GRAB_STATUS[String(st || "")] || {label: String(st || "未知"), cls: "b-mute"};
 }
 
+// Colab 自动抢卡失败/等待原因唯一中文映射（主卡进度区与抢卡抽屉共用）
+const COLAB_GRAB_REASON = {
+  session_cap:    {label: "账号并发已满", cls: "b-warn", note: "账号并发会话已满，已自动收敛上限"},
+  capacity_412:   {label: "档位满卡",     cls: "b-mute", note: "目标型号暂时满卡，冷却后重试"},
+  limited_429:    {label: "触发限流",     cls: "b-warn", note: "触发 Colab 限流，冷却后自动重试"},
+  ineligible_400: {label: "无订阅资格",   cls: "b-bad",  note: "该档位无可用订阅资格"},
+};
+
+/** @param {string | null | undefined} reason */
+function colabGrabReasonMeta(reason) {
+  return reason && Object.prototype.hasOwnProperty.call(COLAB_GRAB_REASON, reason)
+    ? COLAB_GRAB_REASON[reason]
+    : null;
+}
+
+/**
+ * 读取 Colab 池当前有效并发上限唯一入口（严格消费后端 effective_cap，绝不在前端重算）。
+ * @param {any} p
+ * @returns {number}
+ */
+function colabEffectiveCap(p) {
+  const eff = p?.effective_cap;
+  if (typeof eff === "number" && Number.isFinite(eff) && eff >= 1) return Math.round(eff);
+  const cfg = p?.max_concurrent;
+  if (typeof cfg === "number" && Number.isFinite(cfg) && cfg >= 1) return Math.round(cfg);
+  return 1;
+}
+
+/**
+ * 统一生成 Colab 池并发模式与探测现状大白话摘要（主卡、编辑抽屉与只读详情共用唯一实现）。
+ * 严格使用空值判断区分 detected_cap === 0 与 null/undefined。
+ * @param {any} p
+ * @param {number} [now]
+ */
+function colabConcurrencySummary(p, now = (D?.generated || Date.now() / 1000)) {
+  const mode = p?.concurrency_mode === "auto" ? "auto" : "manual";
+  const maxC = Math.max(1, Math.round(Number(p?.max_concurrent || 1)));
+  const effCap = colabEffectiveCap(p);
+  const hasDetected = p?.detected_cap !== null && p?.detected_cap !== undefined
+    && typeof p.detected_cap === "number" && Number.isFinite(p.detected_cap);
+  const detected = hasDetected ? Math.max(0, Math.round(p.detected_cap)) : null;
+  const detectedAt = typeof p?.detected_cap_at === "number" && Number.isFinite(p.detected_cap_at) ? p.detected_cap_at : null;
+  const nextProbeAt = typeof p?.next_probe_at === "number" && Number.isFinite(p.next_probe_at) ? p.next_probe_at : null;
+  let probeHint = "";
+  if (nextProbeAt !== null) {
+    if (nextProbeAt > now) {
+      const remMin = Math.max(1, Math.ceil((nextProbeAt - now) / 60));
+      probeHint = `最早约 ${remMin} 分钟后再探`;
+    } else {
+      probeHint = "有额外排队时再探";
+    }
+  }
+  const atSuffix = detectedAt !== null ? `（确认于 ${tsNear(detectedAt)}）` : "";
+  if (hasDetected && detected === 0) {
+    return {
+      mode, maxC, effCap, detected: 0, hasDetected: true, detectedAt, nextProbeAt, probeHint,
+      tone: "warn",
+      badge: "账号会话已满",
+      text: "账号会话已满，可能有池外会话占用，稍后重试",
+      tip: `最近一次申请返回账号并发会话已满，且池内当前没有已占槽位${atSuffix}；可能有池外会话占用名额，冷却后自动重试`,
+    };
+  }
+  if (mode === "auto") {
+    if (!hasDetected) {
+      return {
+        mode, maxC, effCap, detected: null, hasDetected: false, detectedAt, nextProbeAt, probeHint: "",
+        tone: "mute",
+        badge: "自动探测",
+        text: `自动探测 · 安全上限 ${maxC} 张`,
+        tip: `自动探测模式：按需申请并自动收敛到账号实际并发上限，最高不超过安全上限 ${maxC} 张`,
+      };
+    }
+    const text = `当前探测账号并发上限约 ${detected} 张${probeHint ? ` · ${probeHint}` : ""}`;
+    return {
+      mode, maxC, effCap, detected, hasDetected: true, detectedAt, nextProbeAt, probeHint,
+      tone: detected < maxC ? "acc" : "ok",
+      badge: `自动 · 约 ${detected} 张`,
+      text,
+      tip: `自动探测模式（安全上限 ${maxC} 张）：最近确认账号约可开 ${detected} 张${atSuffix}${probeHint ? `；${probeHint}` : ""}`,
+    };
+  }
+  if (hasDetected && detected !== null && detected > 0 && detected < maxC) {
+    const text = `手动封顶 ${maxC} 张 · 账号当前约可开 ${detected} 张`;
+    return {
+      mode, maxC, effCap, detected, hasDetected: true, detectedAt, nextProbeAt, probeHint,
+      tone: "warn",
+      badge: `手动 ${maxC} 张`,
+      text,
+      tip: `手动封顶模式：固定最大并发 ${maxC} 张，最近探测账号实际约可开 ${detected} 张${atSuffix}；已暂停超额开卡${probeHint ? `（${probeHint}）` : ""}`,
+    };
+  }
+  return {
+    mode, maxC, effCap, detected, hasDetected, detectedAt, nextProbeAt, probeHint: "",
+    tone: "mute",
+    badge: `手动 ${maxC} 张`,
+    text: `手动封顶 ${maxC} 张`,
+    tip: `手动封顶模式：固定最大并发 ${maxC} 张`,
+  };
+}
+
 // Colab 池排队排位理由唯一中文映射（主卡排队表与悬停提示共用）
 const COLAB_RANK_REASON = {
   direct:           {label: "空闲直跑", tone: "ok",   desc: "当前唯一候选，满足条件即可直接上卡"},
@@ -234,7 +334,9 @@ function colabGrabCountdownStr(sec) {
 function colabGrabCountdownText(label, targetAt, now) {
   const rem = Math.max(0, Math.round(targetAt - now));
   if (rem <= 0) {
-    return label === "下次试抢" ? "下次试抢：即将执行" : "冷却已结束，即将试抢";
+    if (label === "下次试抢") return "下次试抢：即将执行";
+    if (label === "下次探测") return "探测窗口已到，有额外排队时再探";
+    return "冷却已结束，即将试抢";
   }
   return `${label}：${colabGrabCountdownStr(rem)}（${tsHM(targetAt)}）`;
 }
@@ -501,15 +603,17 @@ function _colabTierAllCoolUntil(targets, tierCool, now, ineligibleTiers) {
 }
 
 /**
- * 计算自动抢卡下次重试/冷却解除时刻（唯一口径：与后端 grab._tick_pool_dispatch_new_in_tx / _select_next_colab_tier / _expire_pending_grabs 严格对齐）。
+ * 计算自动抢卡下次重试/冷却解除时刻（唯一口径：与后端 grab._visible_next_check / _plan_new / _select_next_colab_tier 严格对齐）。
  * - 先判切主冻结，再判待核对阻断（不显示倒计时）；
  * - 过滤掉已过期（expires_at <= now 或 <= taskReadyAt）与全档不可用（all_ineligible）的 waiting 任务；
- * - 任一有效 waiting 任务的 next_retry_at == null 或 <= now 视为当前已就绪（有效时刻为 now），不被其他退避任务推迟；
- * - 过滤后无有效可派单 waiting 任务时，严禁 Math.min(...[])，安全回落到限流冷却 / 档位冷却 / null。
+ * - 存在 try_count === 0 的就绪新意图且后端 next_check_at <= now 时，直出「即将立即申请」（零假倒计时）；
+ * - 传入 pool 且后端 next_check_at === null（如离线、达账号并发上限等无法确定放行时刻）时，不编造假倒计时；
+ * - 过滤后无有效可派单 waiting 任务时，严禁 Math.min(...[])，忽略残留 next_check_at，安全回落到限流冷却 / 档位冷却 / null。
  * @param {any} gp
  * @param {number} now
+ * @param {any} [pool]
  */
-function colabGrabNextInfo(gp, now) {
+function colabGrabNextInfo(gp, now, pool = null) {
   if (!gp) return null;
   if (gp.lease_frozen) return {targetAt: null, label: "已冻结", text: "切主冻结，需核实后解冻", kind: "frozen"};
   const tasks = Array.isArray(gp.tasks) ? gp.tasks : [];
@@ -525,11 +629,17 @@ function colabGrabNextInfo(gp, now) {
     .filter(([tk, v]) => !ineligSet.has(tk) && typeof v === "number" && Number.isFinite(v) && v > now)
     .map(([, v]) => v);
   if (waitingTasks.length) {
-    const nextCheckReady = (typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at) && gp.next_check_at > now)
-      ? gp.next_check_at
-      : now;
+    if (pool && pool.provider_online === false) {
+      if (rlAt != null) {
+        return {targetAt: rlAt, label: "限流冷却", text: colabGrabCountdownText("限流冷却", rlAt, now), kind: "rl"};
+      }
+      return {targetAt: null, label: "等待供给端", text: "本机供给端未连入，连入后自动申请", kind: "offline"};
+    }
+    const hasExplicitNextCheck = typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at);
+    const nextCheckReady = (hasExplicitNextCheck && gp.next_check_at > now) ? gp.next_check_at : now;
     /** @type {number[]} */
     const readyTimes = [];
+    let hasFreshImmediate = false;
     for (const t of waitingTasks) {
       const expAt = typeof t.expires_at === "number" && Number.isFinite(t.expires_at) ? t.expires_at : null;
       if (expAt != null && expAt <= now) continue;
@@ -540,10 +650,34 @@ function colabGrabNextInfo(gp, now) {
       if (coolReady === "all_ineligible") continue;
       const taskReadyAt = coolReady != null ? Math.max(retryReady, coolReady) : retryReady;
       if (expAt != null && expAt <= taskReadyAt) continue;
-      if (Number.isFinite(taskReadyAt)) readyTimes.push(taskReadyAt);
+      if (Number.isFinite(taskReadyAt)) {
+        readyTimes.push(taskReadyAt);
+        if (t.try_count === 0 && taskReadyAt <= now) hasFreshImmediate = true;
+      }
     }
     if (readyTimes.length) {
+      if (hasFreshImmediate && rlAt == null && hasExplicitNextCheck && gp.next_check_at <= now) {
+        return {targetAt: null, label: "首枪就绪", text: "即将立即申请", kind: "immediate"};
+      }
       const minTaskReady = Math.min(...readyTimes);
+      if (!hasExplicitNextCheck && pool) {
+        if (rlAt != null) {
+          return {targetAt: rlAt, label: "限流冷却", text: colabGrabCountdownText("限流冷却", rlAt, now), kind: "rl"};
+        }
+        const capBlocked = waitingTasks.some(t => t.last_reason === "session_cap")
+          || (pool.detected_cap !== null && pool.detected_cap !== undefined && Number(pool.detected_cap) === 0);
+        if (capBlocked) {
+          const probeAt = typeof pool.next_probe_at === "number" && Number.isFinite(pool.next_probe_at) ? pool.next_probe_at : null;
+          if (probeAt != null && probeAt > now) {
+            return {targetAt: probeAt, label: "下次探测", text: colabGrabCountdownText("下次探测", probeAt, now), kind: "probe"};
+          }
+          return {targetAt: null, label: "等待空位", text: "账号并发会话已满，等待空位", kind: "cap"};
+        }
+        if (minTaskReady > now) {
+          return {targetAt: minTaskReady, label: "下次试抢", text: colabGrabCountdownText("下次试抢", minTaskReady, now), kind: "wait"};
+        }
+        return null;
+      }
       let targetAt = Math.max(nextCheckReady, minTaskReady);
       if (rlAt != null) targetAt = Math.max(targetAt, rlAt);
       if (rlAt != null && targetAt === rlAt) {
@@ -718,7 +852,12 @@ function colabPoolsList() {
     is_owner: true,
     member_weights: {[owner]: 1},
     member_cu_7d: {[owner]: 0},
+    concurrency_mode: "manual",
     max_concurrent: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
+    effective_cap: Math.max(1, ephHosts.filter(h => h.worker_up).length || 1),
+    detected_cap: null,
+    detected_cap_at: null,
+    next_probe_at: null,
     gpu_order: [],
     high_mem: false,
     default_timeout_min: 360,
@@ -1197,10 +1336,11 @@ function colabMemberSec(p, liveEntries) {
     const qN = p.waiting_total ?? p.job_counts?.queued ?? 0;
     const cuTot = Number(p.cu_summary?.total_cu || 0);
     const provTxt = p.provider_online ? "本机供给端在线" : "本机供给端未连入";
+    const effCap = colabEffectiveCap(p);
     return `<div class="pm-sec colab-solo-sec">
       <div class="pm-hd"><span class="sub" style="margin:0">单人池态势</span><span class="sp"></span><span class="badge ${p.provider_online ? "b-ok" : "b-mute"}">${provTxt}</span></div>
       <div class="colab-solo-grid sm">
-        <div class="colab-solo-cell"><span class="mut">在线槽位</span><b class="num">${liveEntries.length} / ${p.max_concurrent || 1}</b></div>
+        <div class="colab-solo-cell"><span class="mut">活跃槽位</span><b class="num">${liveEntries.length} / ${effCap} 张</b></div>
         <div class="colab-solo-cell"><span class="mut">运行 / 排队</span><b class="num">${runN} / ${qN}</b></div>
         <div class="colab-solo-cell"><span class="mut">累计拆分 CU</span><b class="num">${g1(cuTot)}</b></div>
       </div>
@@ -1674,16 +1814,18 @@ function colabGrabProgressSec(p, now) {
   const isOwner = !!p.is_owner;
   const canWriteGrab = isOwner && LIVE && ME?.write !== false;
   const busy = !!COLAB_GRAB_BUSY[p.pool_id];
-  const nextInfo = colabGrabNextInfo(gp, now);
+  const nextInfo = colabGrabNextInfo(gp, now, p);
   const hasAtt = !!(att && !att.paused_only) || gp.lease_frozen || gp.has_reconcile_block;
-  const hasWarn = hasAtt || inRateLimit || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status));
+  const hasSessionCap = (gp.tasks || []).some(t => t && t.last_reason === "session_cap");
+  const hasWarn = hasAtt || inRateLimit || hasSessionCap || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status));
   const titleTxt = att?.title || (gp.lease_frozen ? "主备切换已冻结自动申请" : (gp.has_reconcile_block ? "有待核对的 Colab 实例" : (inRateLimit ? "自动抢卡限流冷却中" : "自动抢卡进度")));
   const badgeCls = att?.tripped || gp.lease_frozen || gp.has_reconcile_block || (gp.tasks || []).some(t => ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status))
-    ? "b-bad" : (inRateLimit ? "b-warn" : "b-acc");
+    ? "b-bad" : (inRateLimit || hasSessionCap ? "b-warn" : "b-acc");
   const badgeTxt = gp.lease_frozen ? "切主冻结"
     : att?.tripped ? "需恢复"
     : (gp.has_reconcile_block || att?.needs_reconcile) ? "待核对"
-    : (inRateLimit ? "限流冷却" : `${gp.tasks.length || 1} 项活跃`);
+    : inRateLimit ? "限流冷却"
+    : (hasSessionCap ? "账号并发已满" : `${gp.tasks.length || 1} 项活跃`);
   const targetTxt = colabGrabTargetsText(gp.targets);
   const cdHtml = nextInfo
     ? (nextInfo.targetAt
@@ -1709,9 +1851,13 @@ function colabGrabProgressSec(p, now) {
 
   const taskRows = (gp.tasks || []).map(t => {
     const stMeta = colabGrabStatusMeta(t.status);
+    const reasonMeta = colabGrabReasonMeta(t.last_reason);
+    const reasonTag = reasonMeta && t.last_reason === "session_cap"
+      ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
+      : "";
     const tTargets = colabGrabTargetsText(t.targets, t.matched_target);
     const tryTxt = t.try_count > 0 ? `第 ${t.try_count} 次尝试` : "等待首次尝试";
-    const errRaw = t.last_err || t.last_note || "";
+    const errRaw = t.last_err || t.last_note || (reasonMeta ? reasonMeta.note : "");
     const noteTxt = colabFriendlyErr(errRaw, "");
     const retryTxt = t.next_retry_at && t.next_retry_at > now
       ? `下次重试 ${tsHM(t.next_retry_at)}`
@@ -1723,6 +1869,7 @@ function colabGrabProgressSec(p, now) {
         <div class="colab-grab-task-top">
           <b>${esc(titleItem)}</b>
           <span class="badge ${stMeta.cls} tag-sm">${esc(stMeta.label)}</span>
+          ${reasonTag}
           <span class="sm mut num">${esc(tTargets)}</span>
           <span class="sm mut num">· ${esc(tryTxt)}</span>
           ${retryTxt ? `<span class="sm mut num">· ${esc(retryTxt)}</span>` : ""}
@@ -1763,12 +1910,13 @@ function colabGrabProgressSec(p, now) {
 function colabPoolCard(p, hostsById, now) {
   const shared = colabIsShared(p);
   const liveEntries = colabPoolLiveEntries(p, hostsById);
-  const maxC = Math.max(1, Number(p.max_concurrent || 1));
+  const effCap = colabEffectiveCap(p);
+  const capInfo = colabConcurrencySummary(p, now);
   const runSlots = liveEntries.filter(x => (x.host && jobsOf(x.host).length > 0) || ["busy", "running", "start_pending"].includes(x.wc?.state || "")).length;
   const warmIdleSlots = Math.max(0, liveEntries.length - runSlots);
   const grabSub = Number(p.grab_summary?.submitting || 0);
   const extCnt = (p.adoptable_sessions || []).length;
-  const barDenom = Math.max(maxC, runSlots + warmIdleSlots + grabSub + extCnt, 1);
+  const barDenom = Math.max(effCap, runSlots + warmIdleSlots + grabSub + extCnt, 1);
   const segs = [];
   if (runSlots > 0) segs.push({w: 100 * runSlots / barDenom, bg: "var(--accent)", tip: `运行中：${runSlots} 个槽位`});
   if (warmIdleSlots > 0) segs.push({w: 100 * warmIdleSlots / barDenom, bg: "var(--ok)", op: 0.65, tip: `热卡待命：${warmIdleSlots} 台`});
@@ -1784,7 +1932,7 @@ function colabPoolCard(p, hostsById, now) {
   const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
   const balTxt = p.balance != null ? `剩 ${g1(p.balance)} CU` : "未同步 CU";
   const rateTxt = !stale && p.rate != null && p.rate > 0 ? ` · ${g1(p.rate)}/h` : (stale ? " · 数据已过时" : "");
-  const topRightStat = `${balTxt}${rateTxt} · 槽位 ${liveEntries.length}/${maxC}`;
+  const topRightStat = `${balTxt}${rateTxt} · 活跃 ${liveEntries.length} / ${effCap} 张`;
   const gp = colabGrabProgressOf(p);
   const hasGrabPanel = gp.active || !!p.grab_attention;
   const grabLogBtn = !hasGrabPanel
@@ -1797,7 +1945,10 @@ function colabPoolCard(p, hostsById, now) {
   const editBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(p.pool_id))}">${p.is_owner ? "编辑" : (canEditW ? "编辑权重" : "池详情")}</button>`;
 
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
-  const subParts = [];
+  const capCls = capInfo.tone === "warn" ? " is-warn" : capInfo.tone === "acc" ? " is-acc" : "";
+  const subParts = [
+    `<span class="colab-cap-hint${capCls}" data-colab-cap="${esc(p.pool_id)}" ${tip(capInfo.tip)}>${esc(capInfo.text)}</span>`,
+  ];
   if (shared) subParts.push(`成员：${p.members.map(esc).join("、")}`);
   subParts.push(p.provider_online ? "本机供给端在线" : "本机供给端未连入");
   if (!hasGrabPanel) subParts.push("自动抢卡待命中");
@@ -1863,10 +2014,10 @@ function colabPage() {
   }
   if (pools.length > 1) {
     const totSlots = pools.reduce((a, p) => a + colabPoolLiveEntries(p, hostsById).length, 0);
-    const totMax = pools.reduce((a, p) => a + (p.max_concurrent || 1), 0);
+    const totMax = pools.reduce((a, p) => a + colabEffectiveCap(p), 0);
     const totQ = pools.reduce((a, p) => a + (p.waiting_total ?? p.job_counts?.queued ?? 0), 0);
     const totBal = pools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
-    s += `<div class="pool-multi-bar sm num"><b>共 ${pools.length} 个 Colab 池</b><span class="mut">·</span><span>在线槽位 <b>${totSlots}/${totMax}</b></span><span class="mut">·</span><span>排队 <b>${totQ}</b></span><span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span></div>`;
+    s += `<div class="pool-multi-bar sm num"><b>共 ${pools.length} 个 Colab 池</b><span class="mut">·</span><span>活跃 <b>${totSlots}/${totMax}</b> 张</span><span class="mut">·</span><span>排队 <b>${totQ}</b></span><span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span></div>`;
   }
   for (const p of pools) s += colabPoolCard(p, hostsById, now);
   if (LIVE) setTimeout(colabGrabClockSync, 0);
@@ -1911,9 +2062,13 @@ let CED = null;
 function colabEditLeave() { CED = null; }
 /** @param {string} pid */
 function colabEditInit(pid) {
-  const p = colabPoolsList().find(x => x.pool_id === pid) || {
+  const existing = colabPoolsList().find(x => x.pool_id === pid);
+  const p = existing || {
     pool_id: pid, owner: pid.replace(/^colab:/, ""), label: `${pid.replace(/^colab:/, "")} 的 Colab 池`,
-    members: [pid.replace(/^colab:/, "")], is_owner: true, max_concurrent: 1, gpu_order: [],
+    members: [pid.replace(/^colab:/, "")], is_owner: true,
+    concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5,
+    detected_cap: null, detected_cap_at: null, next_probe_at: null,
+    gpu_order: [],
     high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 300, require_drive_sync: false,
     subscription: null, expire_at: null, pre_open: true, provider_online: false, provider_info: null,
     member_weights: {}, member_cu_7d: {},
@@ -1935,9 +2090,11 @@ function colabEditInit(pid) {
   const sub = p.subscription || {};
   const effDriveSync = colabPoolRequiresDriveSync(p);
   const rawExpStr = typeof p.expire_at === "string" && /^\d{4}-\d{2}-\d{2}$/.test(p.expire_at.trim()) ? p.expire_at.trim() : "";
+  const initMode = p.concurrency_mode === "auto" ? "auto" : "manual";
   const initForm = {
     label: String(p.label || ""),
-    max_concurrent: String(p.max_concurrent ?? 1),
+    concurrency_mode: initMode,
+    max_concurrent: String(p.max_concurrent ?? (initMode === "auto" ? 5 : 1)),
     gpu_order: Array.isArray(p.gpu_order) ? [...p.gpu_order] : [],
     high_mem: !!p.high_mem,
     default_timeout_min: String(p.default_timeout_min ?? 360),
@@ -2123,11 +2280,63 @@ function colabValidateWeights(st, members) {
   return {err: null, changed, payload, normCur};
 }
 
+/**
+ * 渲染编辑抽屉基础配置内的并发上限区块：池主可切换自动探测/手动封顶并配置上限，非池主仅只读展示并发摘要。
+ * @param {any} st
+ * @param {any} p
+ * @param {boolean} isOwner
+ * @param {string} dis
+ * @param {number} now
+ */
+function colabEditCapSec(st, p, isOwner, dis, now) {
+  const f = st.form, orig = st.origForm;
+  const capInfo = colabConcurrencySummary(p || {
+    concurrency_mode: f.concurrency_mode,
+    max_concurrent: Number(f.max_concurrent || 1),
+    effective_cap: Number(f.max_concurrent || 1),
+    detected_cap: null,
+  }, now);
+  if (!isOwner) {
+    return `<div class="colab-cap-sec is-ro" data-colab-cap-ro="1">
+      <div class="colab-cap-hd"><b class="sm">并发上限</b><span class="badge b-mute tag-sm num">有效 ${capInfo.effCap} 张</span></div>
+      <div class="sm mut">${esc(capInfo.text)}</div>
+    </div>`;
+  }
+  const isAuto = f.concurrency_mode === "auto";
+  const capLbl = isAuto ? "安全并发上限（1–16）" : "固定最大并发（1–16）";
+  const capDesc = isAuto
+    ? "按需逐张申请并自动收敛到账号实际并发上限，最高不超过此值。"
+    : "按此固定上限签租与排期；遇账号并发会话已满会暂停超额开卡。";
+  const capDirty = f.concurrency_mode !== orig.concurrency_mode
+    || String(f.max_concurrent ?? "").trim() !== String(orig.max_concurrent ?? "").trim();
+  const probeLine = capInfo.hasDetected
+    ? `<div class="colab-cap-probe sm${capInfo.tone === "warn" ? " is-warn" : ""}" data-colab-cap-probe="1">
+        <span>${esc(capInfo.text)}</span>${capDirty ? `<span class="mut"> · 保存并发改动后会清空当前探测记录</span>` : ""}
+      </div>`
+    : "";
+  return `<div class="colab-cap-sec" data-colab-cap-edit="1">
+    <div class="colab-cap-hd"><b class="sm">并发策略</b><span class="sm mut">切换模式保留原上限数字</span></div>
+    <div class="colab-cap-seg" role="radiogroup" aria-label="并发上限模式">
+      <button type="button" class="btn colab-cap-opt${isAuto ? " on" : ""}" role="radio" aria-checked="${isAuto}" data-ced="cap-mode" data-v="auto"${dis}>自动探测（推荐）</button>
+      <button type="button" class="btn colab-cap-opt${!isAuto ? " on" : ""}" role="radio" aria-checked="${!isAuto}" data-ced="cap-mode" data-v="manual"${dis}>手动封顶</button>
+    </div>
+    <div class="colab-cap-row">
+      <label class="colab-cap-in-lbl">
+        <span data-colab-cap-lbl="1">${esc(capLbl)}</span>
+        <input class="ain num" type="number" min="1" max="16" step="1" data-cedf="max_concurrent" value="${esc(f.max_concurrent)}"${dis}>
+      </label>
+      <div class="colab-cap-desc sm mut">${esc(capDesc)}</div>
+    </div>
+    ${probeLine}
+  </div>`;
+}
+
 /** @param {string} pid */
 function colabEditDrawer(pid) {
   if (!CED || CED.pid !== pid) colabEditInit(pid);
   const st = CED, f = st.form;
   const p = colabPoolsList().find(x => x.pool_id === pid);
+  const now = D.generated || Date.now() / 1000;
   const owner = st.owner || p?.owner || pid.replace(/^colab:/, "");
   const isOwner = colabCanEdit(pid);
   const canEditWeights = isOwner || colabCanManageWeights(p);
@@ -2155,8 +2364,8 @@ function colabEditDrawer(pid) {
   const basicSec = `<section class="card"><div class="chd wrap"><b>基础配置</b><code class="sm">${esc(pid)}</code><span class="sp"></span><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">查看自动申请状态</button></div>
     <div class="aform">
       <label>池显示名称<input class="ain" data-cedf="label" value="${esc(f.label)}" maxlength="60" autocomplete="off"${dis}></label>
-      <label>最大并发实例数（1–16）<input class="ain" type="number" min="1" max="16" step="1" data-cedf="max_concurrent" value="${esc(f.max_concurrent)}"${dis}></label>
     </div>
+    ${colabEditCapSec(st, p, isOwner, dis, now)}
     <details class="dfold pl-adv" data-cedfold="adv"${st.advOpen ? " open" : ""}>
       <summary><b>高级策略</b><span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
       <div class="pl-adv-body colab-adv-body">
@@ -2399,6 +2608,8 @@ function colabValidateEditForm(st) {
   const f = st.form, orig = st.origForm;
   const labelStr = String(f.label || "").trim();
   if (labelStr.length > 60) return {err: "池显示名称最多 60 个字符"};
+  const capMode = f.concurrency_mode === "auto" ? "auto" : (f.concurrency_mode === "manual" ? "manual" : "");
+  if (!capMode) return {err: "并发模式仅支持自动探测或手动封顶"};
   const maxCStr = String(f.max_concurrent ?? "").trim();
   if (!/^\d+$/.test(maxCStr) || Number(maxCStr) < 1 || Number(maxCStr) > 16) return {err: "并发上限须为 1–16 的整数"};
   const toStr = String(f.default_timeout_min ?? "").trim();
@@ -2437,6 +2648,7 @@ function colabValidateEditForm(st) {
   /** @type {Record<string, any>} */
   const cfgPatch = {};
   if (labelStr !== String(orig.label || "").trim()) cfgPatch.label = labelStr;
+  if (capMode !== orig.concurrency_mode) cfgPatch.concurrency_mode = capMode;
   if (Number(maxCStr) !== Number(orig.max_concurrent)) cfgPatch.max_concurrent = Number(maxCStr);
   if (JSON.stringify(f.gpu_order) !== JSON.stringify(orig.gpu_order)) cfgPatch.gpu_order = [...f.gpu_order];
   if (!!f.high_mem !== !!orig.high_mem) cfgPatch.high_mem = !!f.high_mem;
@@ -2578,6 +2790,11 @@ async function colabEditAct(act, d = {}) {
   const isOwner = colabCanEdit(st.pid);
   const canEditW = isOwner || colabCanManageWeights(p);
   st.err = null;
+  if (act === "cap-mode" && (d.v === "auto" || d.v === "manual")) {
+    if (!LIVE || !isOwner) return;
+    f.concurrency_mode = d.v;
+    return render(false);
+  }
   if (act === "sub-preset" && d.cu) {
     f.sub_monthly_cu = String(d.cu);
     return render(false);
@@ -2798,9 +3015,13 @@ function colabGrabDrawer(pid) {
   };
   const rows = tasks.length ? tasks.map(t => {
     const stMeta = colabGrabStatusMeta(t.status);
+    const reasonMeta = colabGrabReasonMeta(t.last_reason);
+    const reasonTag = reasonMeta && t.last_reason === "session_cap"
+      ? `<span class="badge ${reasonMeta.cls} tag-sm">${esc(reasonMeta.label)}</span>`
+      : "";
     const att = ["tripped", "needs_reconcile", "cleanup_failed"].includes(t.status);
     const acts = colabGrabActionBtns(pid, t, actCtx, "drawer");
-    const noteTxt = colabFriendlyErr(t.last_err || t.last_note || t.reason || "", "");
+    const noteTxt = colabFriendlyErr(t.last_err || t.last_note || t.reason || (reasonMeta ? reasonMeta.note : ""), "");
     const tryN = Math.max(Number(t.try_count || 0), Number(t.err_count || 0) + (t.attempt ? 1 : 0));
     const metaBits = [
       colabGrabTargetsText(t.targets || d?.targets, t.matched_target),
@@ -2808,7 +3029,7 @@ function colabGrabDrawer(pid) {
       t.next_retry_at && Number(t.next_retry_at) > now ? `下次重试 ${tsHM(Number(t.next_retry_at))}` : "",
     ].filter(Boolean).join(" · ");
     return `<div class="grab-card${att ? " grab-att" : ""}">
-      <div class="chd wrap"><b>${esc(t.job_name || t.accel || t.id)}</b><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span><span class="sp"></span>${acts}</div>
+      <div class="chd wrap"><b>${esc(t.job_name || t.accel || t.id)}</b><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span>${reasonTag}<span class="sp"></span>${acts}</div>
       <div class="sm mut num" style="margin-top:3px">${esc(metaBits)}</div>
       ${noteTxt ? `<div class="sm mut" style="margin-top:4px">${esc(noteTxt)}</div>` : ""}
     </div>`;

@@ -309,6 +309,8 @@ export interface ArchivedProject {
 
 export type ColabRankReason = "direct" | "fair" | "fifo" | "starvation_guard";
 export type ColabEtaState = "estimated" | "waiting_grab" | "blocked";
+export type ColabConcurrencyMode = "auto" | "manual";
+export type ColabGrabReason = "session_cap" | "capacity_412" | "limited_429" | "ineligible_400" | string;
 
 export interface ColabWaitingItem {
   job_id: number;
@@ -361,7 +363,12 @@ export interface ColabPoolItem {
   is_owner: boolean;
   member_weights?: Readonly<Record<string, number>>;
   member_cu_7d?: Readonly<Record<string, number>>;
+  concurrency_mode?: ColabConcurrencyMode;
   max_concurrent?: number;
+  effective_cap?: number;
+  detected_cap?: number | null;
+  detected_cap_at?: number | null;
+  next_probe_at?: number | null;
   gpu_order?: readonly string[];
   high_mem?: boolean;
   default_timeout_min?: number;
