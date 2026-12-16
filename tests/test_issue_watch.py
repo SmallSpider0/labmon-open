@@ -8,6 +8,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -649,6 +652,276 @@ class TriageTest(MediumTest):
             self.assertIn("needs-triage", text, name)
             self.assertIn("职责边界", text, name)
             self.assertIn("算力调度", text, name)
+
+
+class WaitLockCmdTest(SmallTest):
+    def test_is_issue_watch_wait_cmd_matches_only_wait(self):
+        cases = [
+            ("python3 -I tools/issue_watch.py wait --reports-token /x/r.tok", True),
+            ("/opt/homebrew/bin/Python -I tools/issue_watch.py --repo a/b --state /t/s.json wait --replace", True),
+            ("./tools/issue_watch.py --state=/t/s.json wait", True),
+            ("python3 -Iu -W ignore tools/issue_watch.py wait", True),
+            ("python3 -I tools/issue_watch.py seen", False),
+            ("python3 -I tools/issue_watch.py triage add --ext-issue 1 --decision NEED_INFO --summary wait", False),
+            ("python3 -c 'tools/issue_watch.py wait'", False),
+            ("python3 -Ic 'tools/issue_watch.py wait'", False),
+            ("python3 -m unittest tests.test_issue_watch", False),
+            ("sh -c 'python3 tools/issue_watch.py wait'", False),
+            ("vim tools/issue_watch.py", False),
+            ("sleep 300", False),
+            ("", False),
+        ]
+        for cmd, want in cases:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(IW._is_issue_watch_wait_cmd(cmd), want)
+
+
+class WaitLockTest(MediumTest):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "smallspider0--labmon-open.json"
+        self.lp = IW.lock_file_path(self.path)
+        self.t = 1700000000.0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _hold_lock(self, payload: str):
+        fh, tok = IW._try_lock(self.lp)
+        self.assertIsNotNone(fh)
+        fh.seek(0)
+        fh.truncate(0)
+        fh.write(payload)
+        fh.flush()
+        return fh, tok
+
+    def _release_lock(self, fh, tok):
+        try:
+            IW.unlock_file(tok)
+        finally:
+            fh.close()
+
+    def test_acquire_writes_meta_and_releases_on_exit(self):
+        IW.save_seen(self.path, {1})
+        seen_during = {}
+
+        def gh():
+            meta = json.loads(self.lp.read_text(encoding="utf-8"))
+            seen_during["meta"] = meta
+            seen_during["busy"] = IW._try_lock(self.lp) == (None, None)
+            return [issue(1), issue(2)]
+
+        with mock.patch.object(IW, "gh_issues", gh), mock.patch.object(IW, "_now", lambda: self.t), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(IW.wait(300, self.path), 0)
+        self.assertEqual(seen_during["meta"]["pid"], os.getpid())
+        self.assertEqual(seen_during["meta"]["started_at"], int(self.t))
+        self.assertEqual(seen_during["meta"]["state"], str(self.path))
+        self.assertTrue(seen_during["busy"])
+        # 退出后锁文件保留不删，且第二次 wait 可再次拿到同一 inode 的锁
+        ino = self.lp.stat().st_ino
+        with mock.patch.object(IW, "gh_issues", return_value=[issue(1), issue(2)]), \
+                mock.patch.object(IW, "_sleep", side_effect=Stop), self.assertRaises(Stop):
+            IW.wait(300, self.path)
+        self.assertEqual(self.lp.stat().st_ino, ino)
+        fh, tok = IW._try_lock(self.lp)
+        self.assertIsNotNone(fh)
+        self._release_lock(fh, tok)
+
+    def test_active_non_orphan_blocks_without_replace(self):
+        fh, tok = self._hold_lock(json.dumps({"pid": 54321, "started_at": 1000}) + "\n")
+        try:
+            err = io.StringIO()
+            kill = mock.Mock()
+            gh = mock.Mock()
+            with mock.patch.object(IW, "_inspect_holder", return_value=(999, "python3 -I tools/issue_watch.py wait")), \
+                    mock.patch.object(IW, "_kill", kill), mock.patch.object(IW, "gh_issues", gh), \
+                    contextlib.redirect_stderr(err):
+                rc = IW.wait(300, self.path)
+            self.assertEqual(rc, IW.LOCK_RC)
+            self.assertNotEqual(IW.LOCK_RC, IW.AUTH_RC)
+            self.assertIn("54321", err.getvalue())
+            self.assertIn("--replace", err.getvalue())
+            kill.assert_not_called()
+            gh.assert_not_called()
+        finally:
+            self._release_lock(fh, tok)
+
+    def test_spoofed_or_unverified_pid_never_killed_even_with_replace(self):
+        cases = [
+            ("non_issue_watch", json.dumps({"pid": 54321}), (1, "sleep 300")),
+            ("non_wait_subcmd", json.dumps({"pid": 54321}), (1, "python3 -I tools/issue_watch.py seen")),
+            ("inspect_none", json.dumps({"pid": 54321}), None),
+            ("self_pid", json.dumps({"pid": os.getpid()}), (1, "python3 -I tools/issue_watch.py wait")),
+            ("pid_one", json.dumps({"pid": 1}), None),
+            ("corrupt_json", "{not-json", None),
+        ]
+        for label, payload, inspected in cases:
+            with self.subTest(case=label):
+                fh, tok = self._hold_lock(payload)
+                try:
+                    err = io.StringIO()
+                    kill = mock.Mock()
+                    with mock.patch.object(IW, "_inspect_holder", return_value=inspected), \
+                            mock.patch.object(IW, "_kill", kill), \
+                            mock.patch.object(IW, "_sleep", lambda s: None), \
+                            contextlib.redirect_stderr(err):
+                        rc = IW.wait(300, self.path, replace=True)
+                    self.assertEqual(rc, IW.LOCK_RC)
+                    kill.assert_not_called()
+                    self.assertTrue(err.getvalue().strip())
+                finally:
+                    self._release_lock(fh, tok)
+
+    def test_orphan_wait_is_auto_taken_over(self):
+        IW.save_seen(self.path, {1})
+        fh, tok = self._hold_lock(json.dumps({"pid": 54321, "started_at": 1000}) + "\n")
+        released = [False]
+
+        def fake_kill(pid, sig):
+            self.assertEqual((pid, sig), (54321, signal.SIGTERM))
+            if not released[0]:
+                released[0] = True
+                self._release_lock(fh, tok)
+
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with mock.patch.object(IW, "_inspect_holder", return_value=(1, "/usr/bin/python3 -I tools/issue_watch.py wait")), \
+                    mock.patch.object(IW, "_kill", fake_kill), \
+                    mock.patch.object(IW, "_sleep", lambda s: None), \
+                    mock.patch.object(IW, "gh_issues", return_value=[issue(1), issue(8)]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = IW.wait(300, self.path)
+            self.assertEqual(rc, 0)
+            self.assertIn("已接管旧监听进程（PID 54321", err.getvalue())
+            self.assertIn("#8", out.getvalue())
+            self.assertEqual(json.loads(self.lp.read_text(encoding="utf-8"))["pid"], os.getpid())
+        finally:
+            if not released[0]:
+                self._release_lock(fh, tok)
+
+    def test_replace_takes_over_active(self):
+        IW.save_seen(self.path, {1})
+        fh, tok = self._hold_lock(json.dumps({"pid": 54321, "started_at": 1000}) + "\n")
+        released = [False]
+
+        def fake_kill(pid, sig):
+            self.assertEqual((pid, sig), (54321, signal.SIGTERM))
+            if not released[0]:
+                released[0] = True
+                self._release_lock(fh, tok)
+
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with mock.patch.object(IW, "_inspect_holder", return_value=(888, "python3 -I tools/issue_watch.py wait")), \
+                    mock.patch.object(IW, "_kill", fake_kill), \
+                    mock.patch.object(IW, "_sleep", lambda s: None), \
+                    mock.patch.object(IW, "gh_issues", return_value=[issue(1), issue(9)]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = IW.main(["--state", str(self.path), "wait", "--replace"])
+            self.assertEqual(rc, 0)
+            self.assertIn("已接管旧监听进程（PID 54321）", err.getvalue())
+            self.assertIn("#9", out.getvalue())
+        finally:
+            if not released[0]:
+                self._release_lock(fh, tok)
+
+    def test_replace_timeout_errors_without_double_run(self):
+        fh, tok = self._hold_lock(json.dumps({"pid": 54322, "started_at": 1000}) + "\n")
+        try:
+            err = io.StringIO()
+            gh = mock.Mock()
+
+            def tick_sleep(s):
+                self.t += s
+
+            with mock.patch.object(IW, "_inspect_holder", return_value=(888, "python3 -I tools/issue_watch.py wait")), \
+                    mock.patch.object(IW, "_kill", mock.Mock()) as kill_mock, \
+                    mock.patch.object(IW, "_now", lambda: self.t), \
+                    mock.patch.object(IW, "_sleep", tick_sleep), \
+                    mock.patch.object(IW, "gh_issues", gh), \
+                    contextlib.redirect_stderr(err):
+                rc = IW.wait(300, self.path, replace=True)
+            self.assertEqual(rc, IW.LOCK_RC)
+            kill_mock.assert_called_once_with(54322, signal.SIGTERM)
+            self.assertIn("仍未释放锁", err.getvalue())
+            gh.assert_not_called()
+        finally:
+            self._release_lock(fh, tok)
+
+
+@unittest.skipIf(sys.platform == "win32", "POSIX 真实 flock/ps/SIGTERM 子进程互斥测试")
+class WaitLockSubprocessTest(LargeTest):
+    def _make_gh_stub(self, root: Path, sock_path: Path, gh_out: Path) -> Path:
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "gh"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, socket\n"
+            f"p = {str(sock_path)!r}\n"
+            "try:\n"
+            "    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
+            "        s.connect(p)\n"
+            "        s.sendall(b'ok')\n"
+            "except OSError:\n"
+            "    pass\n"
+            f"print(pathlib.Path({str(gh_out)!r}).read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        return bin_dir
+
+    def test_real_subprocess_flock_mutual_exclusion_and_replace(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_path = root / "smallspider0--labmon-open.json"
+            lp = IW.lock_file_path(state_path)
+            IW.save_seen(state_path, {1})
+            gh_out = root / "gh.json"
+            gh_out.write_text(json.dumps([issue(1)]), encoding="utf-8")
+            sock_path = root / "r.sock"
+            bin_dir = self._make_gh_stub(root, sock_path, gh_out)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+                srv.settimeout(10)
+                proc_a = subprocess.Popen(
+                    [sys.executable, "-I", str(_P), "--state", str(state_path), "wait", "--every", "60"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        self.assertEqual(conn.recv(2), b"ok")
+                    ino = lp.stat().st_ino
+                    self.assertEqual(json.loads(lp.read_text(encoding="utf-8"))["pid"], proc_a.pid)
+                    proc_b = subprocess.run(
+                        [sys.executable, "-I", str(_P), "--state", str(state_path), "wait"],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(proc_b.returncode, IW.LOCK_RC)
+                    self.assertIn(str(proc_a.pid), proc_b.stderr)
+                    self.assertIn("--replace", proc_b.stderr)
+                    self.assertIsNone(proc_a.poll())
+                    self.assertEqual(lp.stat().st_ino, ino)
+                    gh_out.write_text(json.dumps([issue(1), issue(99)]), encoding="utf-8")
+                    proc_c = subprocess.run(
+                        [sys.executable, "-I", str(_P), "--state", str(state_path), "wait", "--replace"],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(proc_c.returncode, 0, proc_c.stderr)
+                    self.assertIn(f"已接管旧监听进程（PID {proc_a.pid}）", proc_c.stderr)
+                    self.assertIn("#99", proc_c.stdout)
+                    self.assertEqual(lp.stat().st_ino, ino)
+                    proc_a.wait(timeout=5)
+                finally:
+                    if proc_a.poll() is None:
+                        proc_a.terminate()
+                        proc_a.wait(timeout=5)
+                    proc_a.stdout.close()
+                    proc_a.stderr.close()
 
 
 if __name__ == "__main__":

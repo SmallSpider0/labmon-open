@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """issue_watch：总控的常驻等待，本仓库出现新 Issue 或看板有新问题报告才退出（Issue #44）。
 
-    python3 -I tools/issue_watch.py wait [--every 300] [--reports-token 文件]   # 后台跑；有新 Issue 或新报告时打印每条并退出（退出码 0）
+    python3 -I tools/issue_watch.py wait [--every 300] [--reports-token 文件] [--replace]   # 后台跑；有新 Issue 或新报告时打印每条并退出（退出码 0）
     python3 -I tools/issue_watch.py mark 48 49           # 把这几个号记为已见（自己 gh issue create 开的，紧接着跑）
     python3 -I tools/issue_watch.py seen                 # 列出已见的 Issue 号
     python3 -I tools/issue_watch.py forget 43 44         # 把这几个号标回未见（测试用：下一次 wait 会报它们）
@@ -26,12 +26,19 @@
   看板把关联这些单号的已采纳、重复报告推进为已修复（#657）。推进是幂等的、没推进时不写记录；集合没变也照交，
   因为管理员可能事后才把报告归并到早已关闭的单，只看 GitHub 一侧的变化会漏掉它。这一路任何失败（含令牌被拒）都只按 FAIL_SAY 提示、下轮重交，
   不挡新 Issue 与新报告；令牌被拒由读报告那一路发现并退出。
+- 单实例排他锁（#1217）：wait 在状态文件同目录对 `<stem>.wait.lock` 经 `labmon.worker.osutil.lock_file` 加非阻塞排他锁（POSIX `fcntl.flock`），
+  拿锁后原地写入 `{pid, started_at, state}` 并全程持锁至退出（不替换/删除锁文件以规避 inode 竞态）。
+  若已有活跃监听持锁，默认往 stderr 提示持锁 PID 及 `--replace` 并以退出码 4（LOCK_RC）退出，绝不静默双开；
+  传 `--replace` 或经 `ps` 确认持锁进程为 `ppid == 1` 的孤儿 `issue_watch.py wait` 时，才发送 SIGTERM 并在最多 3 秒内等待接管，
+  对非匹配或无法确认的 PID 一律拒绝发信号。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -41,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from labmon import state  # noqa: E402
 from labmon.records import REPORT_TRIAGE_STATUSES  # noqa: E402
 from labmon.state import append_row, load_json, load_rows, save_json  # noqa: E402
+from labmon.worker.osutil import lock_file, unlock_file  # noqa: E402
 
 REPO = "SmallSpider0/labmon-open"
 EVERY = 300          # 缺省多久查一次（秒）
@@ -48,6 +56,9 @@ FAIL_SAY = 3600      # gh 连续失败多久才说一句（秒）；说过之后
 GH_TIMEOUT = 60
 LABMON_AUTH_RC = 4   # labmon report --list 认证失败的退出码（__main__.cmd_report）
 AUTH_RC = 3          # 本脚本因报告令牌被拒而退出的退出码
+LOCK_RC = 4          # 已有活跃 wait 实例持锁或接管失败时的退出码
+TAKEOVER_WAIT_S = 3.0
+TAKEOVER_POLL_S = 0.1
 TOKEN_FIX = ("重建报告令牌（docs/api.md「问题报告」）：在看板那台以服务账号跑 "
              "labmon user token <管理员> --scope reports --name 等待 --out ~/.config/labmon/reports.token，"
              "放到这台同一路径、权限 600，用 labmon report --list --token-file ~/.config/labmon/reports.token 核对后再重挂")
@@ -62,6 +73,7 @@ TRIAGE_DECISIONS = (
 
 _now = time.time      # 测试打桩
 _sleep = time.sleep
+_kill = os.kill
 
 
 class AuthFailed(Exception):
@@ -70,6 +82,201 @@ class AuthFailed(Exception):
 
 def state_file() -> Path:
     return state.state_root() / "issue_watch" / (REPO.lower().replace("/", "--") + ".json")
+
+
+def lock_file_path(path: Path) -> Path:
+    """wait 单实例排他锁路径：与状态文件同目录，命名为 <stem>.wait.lock。"""
+    return path.with_name(path.stem + ".wait.lock")
+
+
+def _is_issue_watch_wait_cmd(command: str) -> bool:
+    """校验 ps 命令行确为运行 issue_watch.py wait 的进程（防误杀无关进程或复用 PID）。"""
+    tokens = (command or "").split()
+    if not tokens:
+        return False
+    first = os.path.basename(tokens[0])
+    if first == "issue_watch.py":
+        idx = 0
+    elif first.lower().startswith("python"):
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in ("-W", "-X"):
+                i += 2
+                continue
+            if tok.startswith(("-W", "-X")):
+                i += 1
+                continue
+            if tok.startswith("-") and not tok.startswith("--"):
+                if "c" in tok[1:] or "m" in tok[1:]:
+                    return False
+                i += 1
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            break
+        if i >= len(tokens) or os.path.basename(tokens[i]) != "issue_watch.py":
+            return False
+        idx = i
+    else:
+        return False
+    i = idx + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("--repo", "--state"):
+            i += 2
+            continue
+        if tok.startswith("--repo=") or tok.startswith("--state="):
+            i += 1
+            continue
+        return tok == "wait"
+    return False
+
+
+def _inspect_holder(pid: int) -> tuple[int, str] | None:
+    """查询持锁 PID 的 (ppid, command)；进程不存在、无权查或超时时返回 None。"""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return None
+    try:
+        r = subprocess.run(
+            ["ps", "-ww", "-o", "ppid=,command=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    for raw in (r.stdout or "").splitlines():
+        line_s = raw.strip()
+        if not line_s:
+            continue
+        parts = line_s.split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            return None
+        return int(parts[0]), parts[1].strip()
+    return None
+
+
+def _try_lock(lp: Path):
+    """非阻塞尝试对锁文件加排他锁（不截断原内容）；成功返回 (fh, tok)，冲突返回 (None, None)。"""
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lp), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fh = os.fdopen(fd, "r+", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        tok = lock_file(fh, nonblocking=True)
+    except BlockingIOError:
+        fh.close()
+        return None, None
+    except Exception:
+        fh.close()
+        raise
+    return fh, tok
+
+
+def _write_lock_meta(fh, state_path: Path) -> None:
+    """拿锁后原地写入持锁元数据（不替换 inode，保持 flock 互斥）。"""
+    payload = json.dumps(
+        {"pid": os.getpid(), "started_at": int(_now()), "state": str(state_path)},
+        ensure_ascii=False,
+    )
+    fh.seek(0)
+    fh.truncate(0)
+    fh.write(payload + "\n")
+    fh.flush()
+
+
+def _read_lock_meta(lp: Path) -> dict | None:
+    """读取持锁方写入的 JSON 元数据；遇刚拿锁尚未落盘的极短窗口重试一次。"""
+    for attempt in range(2):
+        try:
+            data = json.loads(lp.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        if attempt == 0:
+            _sleep(0.05)
+    return None
+
+
+def _takeover_lock(lp: Path, state_path: Path, pid: int, ppid: int, *, replace: bool):
+    try:
+        _kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError as e:
+        print(f"issue_watch：向旧监听进程（PID {pid}）发送 SIGTERM 失败：{e}", file=sys.stderr, flush=True)
+        return None, None, LOCK_RC
+    deadline = _now() + TAKEOVER_WAIT_S
+    max_steps = max(1, int(TAKEOVER_WAIT_S / TAKEOVER_POLL_S) + 1)
+    for i in range(max_steps):
+        fh, tok = _try_lock(lp)
+        if fh is not None:
+            _write_lock_meta(fh, state_path)
+            tag = "，孤儿进程" if (ppid == 1 and not replace) else ""
+            print(f"issue_watch：已接管旧监听进程（PID {pid}{tag}）", file=sys.stderr, flush=True)
+            return fh, tok, 0
+        if i + 1 >= max_steps or _now() >= deadline:
+            break
+        _sleep(TAKEOVER_POLL_S)
+    print(
+        f"issue_watch：已向旧监听进程（PID {pid}）发送 SIGTERM，但 {TAKEOVER_WAIT_S:g} 秒内仍未释放锁，放弃启动。",
+        file=sys.stderr, flush=True,
+    )
+    return None, None, LOCK_RC
+
+
+def _acquire_wait_lock(path: Path, *, replace: bool = False):
+    """获取 wait 单实例排他锁；成功返回 (fh, tok, 0)，失败向 stderr 说明原因并返回 (None, None, LOCK_RC)。"""
+    lp = lock_file_path(path)
+    fh, tok = _try_lock(lp)
+    if fh is not None:
+        _write_lock_meta(fh, path)
+        return fh, tok, 0
+    meta = _read_lock_meta(lp)
+    raw_pid = meta.get("pid") if meta else None
+    pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+    holder = _inspect_holder(pid) if (pid is not None and pid != os.getpid()) else None
+    if holder is None:
+        fh, tok = _try_lock(lp)
+        if fh is not None:
+            _write_lock_meta(fh, path)
+            return fh, tok, 0
+        if pid is not None:
+            print(
+                f"issue_watch：锁文件 {lp} 已被占用（记录 PID {pid}，无法确认属于 issue_watch.py wait 进程），"
+                "已拒绝接管并退出，请核查持锁进程。",
+                file=sys.stderr, flush=True,
+            )
+        else:
+            print(
+                f"issue_watch：锁文件 {lp} 已被占用（无法读取持锁 PID），本次不重复启动，请核查持锁进程。",
+                file=sys.stderr, flush=True,
+            )
+        return None, None, LOCK_RC
+    ppid, cmd = holder
+    if not _is_issue_watch_wait_cmd(cmd):
+        print(
+            f"issue_watch：锁文件 {lp} 已被占用，但记录的 PID {pid} 不是 issue_watch.py wait 进程，"
+            "已拒绝接管并退出，请人工核查。",
+            file=sys.stderr, flush=True,
+        )
+        return None, None, LOCK_RC
+    if not replace and ppid != 1:
+        print(
+            f"issue_watch：已有活跃监听在跑（PID {pid}，锁文件 {lp}），本次不重复启动；如需接管请加 --replace。",
+            file=sys.stderr, flush=True,
+        )
+        return None, None, LOCK_RC
+    return _takeover_lock(lp, path, pid, ppid, replace=replace)
 
 
 def triage_file(state_path: Path | None = None) -> Path:
@@ -194,7 +401,20 @@ def new_reports(path: Path, token: Path) -> list:
     return [x for x in unseen if not x.get("status")]
 
 
-def wait(every: float, path: Path, report_token: Path | None = None) -> int:
+def wait(every: float, path: Path, report_token: Path | None = None, *, replace: bool = False) -> int:
+    fh, tok, lock_rc = _acquire_wait_lock(path, replace=replace)
+    if fh is None:
+        return lock_rc
+    try:
+        return _wait_loop(every, path, report_token)
+    finally:
+        try:
+            unlock_file(tok)
+        finally:
+            fh.close()
+
+
+def _wait_loop(every: float, path: Path, report_token: Path | None = None) -> int:
     seen = None
     closed = None          # 这轮 gh 看到的已关闭（completed）单号，每轮都交给看板（#657）
 
@@ -418,6 +638,7 @@ def main(argv=None) -> int:
     w = sub.add_parser("wait", help="等到出现新 Issue，打印后退出")
     w.add_argument("--reports-token", type=Path, help="读取问题报告的令牌文件")
     w.add_argument("--every", type=float, default=EVERY, help=f"多久查一次（秒，缺省 {EVERY}）")
+    w.add_argument("--replace", action="store_true", help="已有活跃监听持锁时，校验进程后发送 SIGTERM 接管")
     m = sub.add_parser("mark", help="把这几个号记为已见（自己开的 Issue，开完紧接着跑）；"
                                     "还没有已见列表时不写、退出码 0：首次 wait 会把现有的全记为已见")
     m.add_argument("nums", type=int, nargs="+")
@@ -451,7 +672,12 @@ def main(argv=None) -> int:
         return _cmd_triage(a, ap)
     path = a.state or state_file()
     if a.cmd == "wait":
-        return wait(a.every, path, a.reports_token.expanduser() if a.reports_token else None)
+        return wait(
+            a.every,
+            path,
+            a.reports_token.expanduser() if a.reports_token else None,
+            replace=a.replace,
+        )
     seen = load_seen(path)
     if a.cmd == "seen":
         print(" ".join(f"#{n}" for n in sorted(seen)) if seen else
