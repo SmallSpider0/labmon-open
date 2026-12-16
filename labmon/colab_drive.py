@@ -1103,6 +1103,7 @@ def sync_remote_push_ckpt(
     pool_root: str = "",
     user: str = "",
     run_id: str = "",
+    attempt_id: str = "",
     root_folder_id: str = "",
     colab_bin: Optional[str] = None,
     colab_config: Optional[str] = None,
@@ -1118,6 +1119,7 @@ def sync_remote_push_ckpt(
             "pool_root": pool_root,
             "user": user,
             "run_id": run_id,
+            "attempt_id": attempt_id,
             "root_folder_id": root_folder_id,
         },
         auth_provider=auth_provider,
@@ -1138,6 +1140,7 @@ def sync_remote_push_out(
     log_file: Optional[str] = None,
     ckpt_dir: Optional[str] = None,
     run_id: str = "",
+    attempt_id: str = "",
     pool_root: str = "",
     user: str = "",
     root_folder_id: str = "",
@@ -1154,6 +1157,7 @@ def sync_remote_push_out(
         "pool_root": pool_root,
         "user": user,
         "run_id": run_id,
+        "attempt_id": attempt_id,
         "root_folder_id": root_folder_id,
         "allow_shared_write": allow_shared_write,
     }
@@ -1210,6 +1214,7 @@ def build_drive_parser() -> argparse.ArgumentParser:
     _add_common_drive_args(p_ckpt)
     p_ckpt.add_argument("--ckpt-dir", required=True, help="本地/VM 断点源目录（含 ckpt_meta.json / .sync_token）")
     p_ckpt.add_argument("--ckpt-remote", required=True, help="Drive 目标断点目录路径")
+    p_ckpt.add_argument("--attempt-id", default="", help="可选：当前池租约 attempt_id（开启 require_drive_sync 时写入 .sync_state.json 用于收敛校验）")
 
     p_out = sub.add_parser("push-out", help="上传最终产物与日志并原子提交最终清单（清单失败或空产物不误报成功）")
     _add_common_drive_args(p_out)
@@ -1218,6 +1223,7 @@ def build_drive_parser() -> argparse.ArgumentParser:
     p_out.add_argument("--out-dir", default=None, help="可选：输出产物目录（默认 <base-dir>/output）")
     p_out.add_argument("--log", dest="log_file", default=None, help="可选：作业日志路径（默认 <base-dir>/job.log）")
     p_out.add_argument("--ckpt-dir", default=None, help="可选：断点目录（用于写入 .sync_state.json 随 Agent 上报与释卡握手）")
+    p_out.add_argument("--attempt-id", default="", help="可选：当前池租约 attempt_id（开启 require_drive_sync 时写入 .sync_state.json 用于收敛校验）")
     p_out.add_argument("--allow-shared-write", action="store_true", help="显式允许向 <pool_root>/shared/{datasets,weights,envs}/ 写入共享资产")
     return ap
 
@@ -1259,6 +1265,7 @@ def drive_cli(
             "pool_root": a.pool_root,
             "user": a.user,
             "run_id": a.run_id,
+            "attempt_id": a.attempt_id,
             "root_folder_id": a.root_folder_id,
             "max_workers": a.workers,
         }
@@ -1271,6 +1278,7 @@ def drive_cli(
             "log_file": a.log_file,
             "ckpt_dir": a.ckpt_dir,
             "run_id": a.run_id,
+            "attempt_id": a.attempt_id,
             "root_folder_id": a.root_folder_id,
             "allow_shared_write": bool(a.allow_shared_write),
             "pool_root": a.pool_root,

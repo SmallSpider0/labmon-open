@@ -56,6 +56,7 @@ GENERATIONS_DIR = "generations"
 SYNC_STATE_FILE = ".sync_state.json"
 TOKEN_ENV_KEY = "LABMON_DRIVE_ACCESS_TOKEN"
 INSTANCE_ENV_KEY = "LABMON_INSTANCE_ID"
+ATTEMPT_ENV_KEY = "LABMON_ATTEMPT_ID"
 MANAGED_TOP_DIRS = ("_colab_results", "_checkpoints", "checkpoints", "runs", GENERATIONS_DIR)
 
 SHARED_ASSET_CATEGORIES = ("datasets", "weights", "envs")
@@ -353,7 +354,7 @@ def write_sync_state(
         except (OSError, ValueError):
             prev = {}
     eff_run_id = (run_id if run_id is not None else (os.environ.get(INSTANCE_ENV_KEY) or "")).strip()
-    eff_aid = (attempt_id if attempt_id is not None else (os.environ.get("LABMON_ATTEMPT_ID") or "")).strip()
+    eff_aid = (attempt_id if attempt_id is not None else (os.environ.get(ATTEMPT_ENV_KEY) or "")).strip()
     if ckpt_err_kind is not None:
         eff_ckpt_err = ckpt_err_kind.strip()
     else:
@@ -2207,13 +2208,14 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
     max_tries = int(cfg.get("seqlock_tries") or 10)
     retry_delay = float(cfg.get("seqlock_delay") or 0.5)
     run_id = str(cfg.get("run_id") or os.environ.get(INSTANCE_ENV_KEY) or "").strip() or None
+    attempt_id = str(cfg.get("attempt_id") or os.environ.get(ATTEMPT_ENV_KEY) or "").strip() or None
     state_path = src / SYNC_STATE_FILE
 
     ckpt_segs = enforce_user_fence(ckpt_remote_spec, pool_root=pool_root, user=user, write=True)
     if not src.is_dir() or not any(p.name != SYNC_STATE_FILE for p in src.iterdir()):
         return {"marker": "CKPT_SYNC_EMPTY", "generation": "", "token": ""}
 
-    write_sync_state(state_path, stage="pushing_ckpt", run_id=run_id, clock=client.clock)
+    write_sync_state(state_path, stage="pushing_ckpt", run_id=run_id, attempt_id=attempt_id, clock=client.clock)
     try:
         purge_markers: List[Tuple[Path, str]] = []
         for marker in sorted(src.rglob(".purge_remote")):
@@ -2236,7 +2238,8 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             )
             write_sync_state(
                 state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
-                run_id=run_id, err_kind="", ckpt_err_kind="", final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
+                run_id=run_id, attempt_id=attempt_id, err_kind="", ckpt_err_kind="",
+                final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
             )
             return {
                 "marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token,
@@ -2310,17 +2313,24 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         )
         write_sync_state(
             state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
-            run_id=run_id, err_kind="", ckpt_err_kind="", final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
+            run_id=run_id, attempt_id=attempt_id, err_kind="", ckpt_err_kind="",
+            final_ok=False, prune_pending=bool(prune_errs), clock=client.clock,
         )
         return {
             "marker": "CKPT_SYNC_OK", "generation": gen_id, "token": sync_token,
             "idempotent": False, "prune_errors": prune_errs,
         }
     except DriveSyncError as exc:
-        write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, ckpt_err_kind=exc.kind, clock=client.clock)
+        write_sync_state(
+            state_path, stage="error", run_id=run_id, attempt_id=attempt_id,
+            err_kind=exc.kind, ckpt_err_kind=exc.kind, clock=client.clock,
+        )
         raise
     except Exception as exc:
-        write_sync_state(state_path, stage="error", run_id=run_id, err_kind="other", ckpt_err_kind="other", clock=client.clock)
+        write_sync_state(
+            state_path, stage="error", run_id=run_id, attempt_id=attempt_id,
+            err_kind="other", ckpt_err_kind="other", clock=client.clock,
+        )
         raise DriveSyncError(client._redact(str(exc)), kind="other") from None
     finally:
         shutil.rmtree(snap, ignore_errors=True)
@@ -2340,6 +2350,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
     log_file = Path(explicit_log) if explicit_log else (base_dir / "job.log")
     ckpt_dir = Path(cfg.get("ckpt_dir")) if cfg.get("ckpt_dir") else None
     run_id = str(cfg.get("run_id") or os.environ.get(INSTANCE_ENV_KEY) or "").strip() or None
+    attempt_id = str(cfg.get("attempt_id") or os.environ.get(ATTEMPT_ENV_KEY) or "").strip() or None
     state_path = (ckpt_dir / SYNC_STATE_FILE) if ckpt_dir else None
 
     dest_segs = enforce_user_fence(
@@ -2353,6 +2364,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
         state_path,
         stage="error" if snap_ckpt_err else "pushing_out",
         run_id=run_id,
+        attempt_id=attempt_id,
         err_kind=snap_ckpt_err,
         ckpt_err_kind=snap_ckpt_err if snap_ckpt_err else None,
         final_ok=False,
@@ -2462,18 +2474,20 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
         )
         can_finalize = ckpt_unchanged and not pending_ckpt_err
         if can_finalize:
+            # 无 4-Pass Seqlock 断点时落本轮已提交产物代次 out_gen_id，保 strict_aid 门禁非空；有断点时严格保留断点代次与 token
+            eff_final_gen = snap_gen or ("" if snap_obs_tok else out_gen_id)
             write_sync_state(
-                state_path, stage="ok", run_id=run_id, err_kind="",
-                final_ok=True, final_token=snap_obs_tok, final_gen=snap_gen, clock=client.clock,
+                state_path, stage="ok", run_id=run_id, attempt_id=attempt_id, err_kind="",
+                final_ok=True, final_token=snap_obs_tok, final_gen=eff_final_gen, clock=client.clock,
             )
         elif pending_ckpt_err:
             write_sync_state(
-                state_path, stage="error", run_id=run_id, err_kind=pending_ckpt_err,
+                state_path, stage="error", run_id=run_id, attempt_id=attempt_id, err_kind=pending_ckpt_err,
                 ckpt_err_kind=pending_ckpt_err, final_ok=False, final_token="", final_gen="", clock=client.clock,
             )
         else:
             write_sync_state(
-                state_path, stage="ok", run_id=run_id, err_kind="",
+                state_path, stage="ok", run_id=run_id, attempt_id=attempt_id, err_kind="",
                 final_ok=False, final_token="", final_gen="", clock=client.clock,
             )
         return {
@@ -2484,10 +2498,16 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             "final_ok": can_finalize,
         }
     except DriveSyncError as exc:
-        write_sync_state(state_path, stage="error", run_id=run_id, err_kind=exc.kind, final_ok=False, clock=client.clock)
+        write_sync_state(
+            state_path, stage="error", run_id=run_id, attempt_id=attempt_id,
+            err_kind=exc.kind, final_ok=False, clock=client.clock,
+        )
         raise
     except Exception as exc:
-        write_sync_state(state_path, stage="error", run_id=run_id, err_kind="other", final_ok=False, clock=client.clock)
+        write_sync_state(
+            state_path, stage="error", run_id=run_id, attempt_id=attempt_id,
+            err_kind="other", final_ok=False, clock=client.clock,
+        )
         raise DriveSyncError(client._redact(str(exc)), kind="other") from None
     finally:
         shutil.rmtree(stage, ignore_errors=True)

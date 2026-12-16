@@ -20,6 +20,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from unittest import mock
 
 from labmon import colab_drive as CD
 from labmon import colab_drive_sync as CDS
@@ -1483,6 +1484,126 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
         for rel in ("labmon/colab_drive_sync.py", "labmon/colab_drive.py", "labmon/labmon_agent.py"):
             src = (repo_root / rel).read_text(encoding="utf-8")
             ast.parse(src, filename=rel, feature_version=(3, 8))
+
+    def test_p1_push_out_cli_attempt_id_no_ckpt_converges_strict_aid(self) -> None:
+        state = FakeDriveState()
+        state.valid_tokens.add("ya29.ok")
+        now_box = [1_700_000_000.0]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "rclone.conf"
+            tok = json.dumps({"access_token": "ya29.ok", "refresh_token": "1//rt", "expiry": "2099-01-01T00:00:00Z"})
+            conf.write_text(f"[gdrive]\ntype = drive\ntoken = {tok}\n", encoding="utf-8")
+            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, clock=lambda: now_box[0], sleep=lambda _s: None)
+            work, ckpt = root / "work", root / "ckpt"
+            (work / "output").mkdir(parents=True)
+            (work / "output" / "metrics.json").write_text('{"acc":0.95}\n', encoding="utf-8")
+            ckpt.mkdir()
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = CD.drive_cli(
+                    [
+                        "push-out", "--local", "--pool-root", "pool", "--user", "alice",
+                        "--run-id", "inst-strict-1", "--attempt-id", "att-strict-1",
+                        "--base-dir", str(work), "--ckpt-dir", str(ckpt),
+                        "--dst-remote", "pool/users/alice/projects/p1/runs/r1", "--workers", "1",
+                    ],
+                    auth_provider=prov, opener=_make_drive_opener(state),
+                )
+            self.assertEqual(rc, 0)
+            out_res = json.loads(buf.getvalue().strip())
+            st = json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(st["stage"], "ok")
+            self.assertTrue(st["final_ok"])
+            self.assertEqual(st["run_id"], "inst-strict-1")
+            self.assertEqual(st["attempt_id"], "att-strict-1")
+            self.assertEqual(st["final_gen"], out_res["generation"])
+            self.assertEqual(st["ckpt_err_kind"], "")
+            ag = LA.EphemeralAgent(
+                urls=["https://board.invalid"], project="p1", host_id="colab-a100-1", token="tok",
+                agent_token="lma_tok", instance_id="inst-strict-1", worker_dir=td, ckpt_dir=str(ckpt), sync_wait=0.05,
+            )
+            ok_same, err_same = ag._wait_drive_sync_converged(expected_aid="att-strict-1", strict_aid=True)
+            self.assertTrue(ok_same, err_same)
+            ok_other, _ = ag._wait_drive_sync_converged(expected_aid="att-other", strict_aid=True)
+            self.assertFalse(ok_other)
+
+    def test_p1_push_ckpt_and_push_out_attempt_id_preserves_seqlock(self) -> None:
+        state = FakeDriveState()
+        state.valid_tokens.add("ya29.ok")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "rclone.conf"
+            tok = json.dumps({"access_token": "ya29.ok", "refresh_token": "1//rt", "expiry": "2099-01-01T00:00:00Z"})
+            conf.write_text(f"[gdrive]\ntype = drive\ntoken = {tok}\n", encoding="utf-8")
+            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, clock=lambda: 1_700_000_000.0, sleep=lambda _s: None)
+            work, ckpt = root / "work", root / "ckpt"
+            (work / "output").mkdir(parents=True)
+            (work / "output" / "res.txt").write_text("done", encoding="utf-8")
+            slot = ckpt / "s0"
+            slot.mkdir(parents=True)
+            (slot / "ckpt.pt").write_bytes(b"W1")
+            (slot / "ckpt_log.jsonl").write_bytes(b"l1\n")
+            (slot / ".seq").write_text("2\n", encoding="utf-8")
+            (slot / "ckpt_meta.json").write_text(json.dumps({"seq": 2, "ckpt_size": 2, "log_size": 3}), encoding="utf-8")
+            (ckpt / ".sync_token").write_text("tok-s1\n", encoding="utf-8")
+            opener = _make_drive_opener(state)
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc1 = CD.drive_cli(
+                    [
+                        "push-ckpt", "--local", "--pool-root", "pool", "--user", "alice",
+                        "--run-id", "inst-ck-1", "--attempt-id", "att-ck-1",
+                        "--ckpt-dir", str(ckpt), "--ckpt-remote", "pool/users/alice/projects/p1/ck", "--workers", "1",
+                    ],
+                    auth_provider=prov, opener=opener,
+                )
+                rc2 = CD.drive_cli(
+                    [
+                        "push-out", "--local", "--pool-root", "pool", "--user", "alice",
+                        "--run-id", "inst-ck-1", "--attempt-id", "att-ck-1",
+                        "--base-dir", str(work), "--ckpt-dir", str(ckpt),
+                        "--dst-remote", "pool/users/alice/projects/p1/runs/r1", "--workers", "1",
+                    ],
+                    auth_provider=prov, opener=opener,
+                )
+            self.assertEqual((rc1, rc2), (0, 0))
+            st = json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(st["attempt_id"], "att-ck-1")
+            self.assertEqual(st["final_gen"], st["last_gen"])
+            self.assertEqual(st["final_token"], "tok-s1")
+            ag = LA.EphemeralAgent(
+                urls=["https://board.invalid"], project="p1", host_id="colab-a100-1", token="tok",
+                agent_token="lma_tok", instance_id="inst-ck-1", worker_dir=td, ckpt_dir=str(ckpt), sync_wait=0.05,
+            )
+            self.assertEqual(ag._wait_drive_sync_converged(expected_aid="att-ck-1", strict_aid=True), (True, ""))
+
+    def test_p1_drive_attempt_id_env_fallback_and_remote_payload(self) -> None:
+        state = FakeDriveState()
+        state.valid_tokens.add("ya29.ok")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "rclone.conf"
+            tok = json.dumps({"access_token": "ya29.ok", "refresh_token": "1//rt", "expiry": "2099-01-01T00:00:00Z"})
+            conf.write_text(f"[gdrive]\ntype = drive\ntoken = {tok}\n", encoding="utf-8")
+            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, clock=lambda: 1_700_000_000.0, sleep=lambda _s: None)
+            work, ckpt = root / "work", root / "ckpt"
+            (work / "output").mkdir(parents=True)
+            (work / "output" / "res.txt").write_text("done", encoding="utf-8")
+            ckpt.mkdir()
+            cli = CDS.DriveV3Client(access_token="ya29.ok", opener=_make_drive_opener(state), sleep=lambda _s: None, max_workers=1)
+            with mock.patch.dict(os.environ, {"LABMON_ATTEMPT_ID": "att-env-2"}, clear=False):
+                CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r2", "base_dir": str(work), "ckpt_dir": str(ckpt), "run_id": "inst-e1"})
+            self.assertEqual(json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8"))["attempt_id"], "att-env-2")
+            with mock.patch.dict(os.environ, {"LABMON_ATTEMPT_ID": ""}, clear=False):
+                CDS.action_push_out(cli, {"dest_remote_spec": "pool/users/alice/projects/p1/runs/r3", "base_dir": str(work), "ckpt_dir": str(ckpt), "run_id": "inst-e1"})
+            self.assertNotIn("attempt_id", json.loads((ckpt / CDS.SYNC_STATE_FILE).read_text(encoding="utf-8")))
+            seen: List[Dict[str, Any]] = []
+            with mock.patch.object(CD, "run_remote_drive_action", side_effect=lambda a, p, **_k: seen.append({"a": a, "p": p}) or {"ok": True}):
+                with mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(CD.drive_cli(["push-ckpt", "--ckpt-dir", str(ckpt), "--ckpt-remote", "pool/ck", "--attempt-id", "att-rem-1"], auth_provider=prov), 0)
+                    self.assertEqual(CD.drive_cli(["push-out", "--dst-remote", "pool/out", "--attempt-id", "att-rem-2"], auth_provider=prov), 0)
+                    self.assertEqual(CD.drive_cli(["push-out", "--dst-remote", "pool/out"], auth_provider=prov), 0)
+            self.assertEqual([x["p"]["attempt_id"] for x in seen], ["att-rem-1", "att-rem-2", ""])
 
 
 class Py38RuntimeAndStubTest(LargeTest):

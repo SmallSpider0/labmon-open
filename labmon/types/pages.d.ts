@@ -37,6 +37,10 @@ declare global {
   function poolHistStackedChart(cfg: Record<string, any>): {svg: string; foot: string};
   function helpTip(key: string): string;
   function dHead(iconHtml: string, title: string, sub?: string): string;
+  function dSec(title: string, body: string, headRight?: string): string;
+  function guideBoardUrls(base?: string | null, opts?: Record<string, any>): {lanUrl: string; pubUrl: string; pubExact: boolean; primary: string; hasCa: boolean; dual: boolean};
+  function aiOnboardPrompt(base: string, entry?: string, opts?: Record<string, any>): string;
+  function aiPromptBox(opts?: Record<string, any>): string;
   function waitingTable(w: any[], showHost: boolean, opts?: any): string;
   function colabPoolDriveSec(pool: any, opts?: any): string;
   function canControlPoolJob(item: any, pool?: any): boolean;

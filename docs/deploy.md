@@ -359,6 +359,7 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
    ```
    - **macOS**：写入 `~/Library/LaunchAgents/com.labmon.colab-host.<slug>.plist`，自动通过 `/usr/bin/caffeinate -s` 防系统休眠；日志在 `~/Library/Logs/labmon-colab-host-<slug>.log`。
    - **Linux / WSL**：写入 `~/.config/systemd/user/labmon-colab-host-<slug>.service`（开机自启需开启 `loginctl enable-linger`）；日志在 `<状态根>/colab-host-<slug>.log`。
+   - **Drive 参数边界**：`--drive-remote` 与 `--pool-root` 仅用于本机刷新短寿命 `access_token` 与周期采集池 Drive 空间摘要，**不会**自动开启池端收尾同步保护，也**不会**自动上传任务产物；若需在切单/释卡前强制核验同步完成，须另在看板 `#/colab` 本池「编辑」→「高级策略」勾选「切单/释卡前要求确认 Google Drive 同步完成」（或调用 `POST /api/colab/pools/colab:<你的账号>/config` 传入 `{"require_drive_sync": true}`），并配合 `labmon colab drive`（`pull` / `push-ckpt` / `push-out`；统一池租约 `LABMON_OUT_DIR` 是与 `work/` 平级的 `out/` 而 `push-out` 默认读 `<base-dir>/output` 与 `<base-dir>/job.log`，收尾须显式传 `--out-dir <租约out目录>`、`--log <日志路径>`、`--ckpt-dir <租约ckpt目录>`、`--run-id <instance_id>` 与 `--attempt-id <attempt_id>`）完成断点/产物与真实日志上传及 `.sync_state.json` 收敛确认。
    - 明文令牌仅经 `0600` 权限 `--token-file` 读取，不进入 plist / systemd 单元命令行参数。
 3. **查看状态、前台调试与卸载**：
    ```bash

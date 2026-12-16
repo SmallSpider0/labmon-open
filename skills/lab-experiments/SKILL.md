@@ -10,11 +10,11 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 > **两种保活严格区分（不混称）**：
 > - **GPU 空载保活**：集群平台防空闲回收的 CUDA 空载占位（由 worker 与 `ka.sh` 自动管，实验会话绝不碰）；
-> - **会话/连接保活**：Colab 脱离 kernel 运行后本机后台 `labmon colab keepalive` 定时发短 exec 防 kernel 闲置回收。
+> - **会话/连接保活**：Colab 统一池模式下由池主本机 `labmon colab host` 自动维持；仅应急手工模式需本机后台跑 `labmon colab keepalive` 定时发短 exec 防 kernel 闲置回收。
 
 ## 红线
 
-- **正式实验一律经 labmon 排队**：耗时训练、评测、批处理一律走 `labmon queue`（或 Colab 的 `labmon colab launch worker`）排队、`labmon wait` 盯，个人本机与免 SSH 固定机同样如此。仅秒级短命令（单测、lint、快速调试）可直接本地跑。异常不私自绕开；遇工具缺陷或被迫绕过，处置完当次顺手补报 `labmon report`（见「主动提报」）。
+- **正式实验一律经 labmon 排队**：耗时训练、评测、批处理一律走 `labmon queue` 排队（含统一 Colab 池 `colab:<池主>`；仅应急单次手工调试才用 `labmon colab launch worker`）、`labmon wait` 盯，个人本机与免 SSH 固定机同样如此。仅秒级短命令（单测、lint、快速调试）可直接本地跑。异常不私自绕开；遇工具缺陷或被迫绕过，处置完当次顺手补报 `labmon report`（见「主动提报」）。
 - **不逃 CPU 记账**：耗核任务不写 `cpus=0`（只给几乎不占核的监督/等待脚本）；代码按 `$LABMON_CPUS` 限制线程与多进程数。
 - **不 SSH kill 任务、不碰 GPU 空载保活**：中止在跑任务只用 `labmon queue kill`；绝不自行 `ka.sh start/stop` 或 kill **GPU 空载保活**进程。
 - **不手改队列文件**：新建清单与 `.env`、调 `par`、增删行、重跑失败及共享清单冻结认领 `--force` 处置一律走 `labmon queue new / par / add / rm / retry`（[lists.md「命令」](lists.md#命令)），不手改 `.txt`/`.env`、不手删 `.failed`。
@@ -92,11 +92,11 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 | `借自 <人>` / `借来` | 借还由用户在看板定；与共有池同共享盘且无特殊硬件/多卡要求时，**默认投给 `pool[:<id>]` 并调大 `par`，不另建借用机单机直投清单**（借用机自动代领、归还零搬迁）；仅异盘、独有硬件或需 `gang=`/`--gpus` 时单投；对方 **GPU 空载保活**由 worker 处理。 |
 | `个人` / `个人·共享` | 仅机主及授权成员可用，机主非抢占优先；防卡顿可配 `--cpu-quota`/`--mem-quota`/`--vram-quota`；私有本机原地直跑需 `--allow-outside-root`。 |
 | `限时归还` / `外租限时` / `外租` | 长任务必写 `est_min=` 触发截止准入；到期前提前回传核对产物；续租用 `labmon host edit --until`，退租先 `worker rm` 再 `host return`。 |
-| `限时计费` | 按时/CU 计费且有 24h 上限；最后一条带 `--unassign`（或 `--unassign-delay`），不用即 `labmon colab stop` 止损。 |
+| `限时计费` | 按时/CU 计费且有 24h 上限；**首选投给统一 Colab 池 `colab:<池主>`**（走 `labmon queue new/add colab:<池主> jobs.txt --project <id>`，行尾可写 `gpu=`/`high_mem=`/`timeout_min=`/`max_cu=`，池主本机 `labmon colab host` 自动按需抢卡、复用热卡与空闲释卡；共享池成员零配置直接投，无需 Google 账号；`queue kill` 默认仅停此单保卡，加 `--release` 才停止并释卡）。应急手工模式最后一条带 `--unassign`（或 `--unassign-delay`），不用即 `labmon colab stop` 止损（[colab.md](colab.md)）。 |
 | `本机盘` | 独立工作盘，`$LABMON_SHARED=""`；先 `project init`（WSL2 放 ext4 禁 `/mnt/c`）；支持跨机 `after=`/`afterany=`，不支持 `gang=`、`domain`、算力池与跨盘搬登记；`disk_low:` 先 `worker clean`。 |
 | `临时盘` | 实例释放即清本地盘，重要产物同步 Drive/云存储或宽限期拉回（[colab.md](colab.md)）。 |
 | `客户端直连` | 本机客户端主动连接看板（无需开放 SSH 端口）；看日志用 `labmon queue log`，轮换令牌用 `labmon host token --rotate`；文件按已有入口或 rclone 进出。 |
-| `主动上报` | 备用监控模式（Notebook `track()`/`attach`/`relay`），无 worker；正式跑 Colab 队列首选 `labmon colab launch worker` 并后台跑 `labmon colab keepalive` 做**会话/连接保活**、结束 `labmon colab stop`（[colab.md](colab.md)）。 |
+| `主动上报` | 备用监控模式（Notebook `track()`/`attach`/`relay`），无 worker；正式跑 Colab 优先走统一 Colab 池 `colab:<池主>`（`labmon queue` 排队 + 池主本机 `labmon colab host`），仅应急手工模式用 `labmon colab launch worker` + `labmon colab keepalive`（[colab.md](colab.md)）。 |
 | `Windows` | 原生 PowerShell 经 `labmon queue` 跑，不切 WSL2；Python `subprocess` 先 `shutil.which("labmon")`；PowerShell 5.1 不用 `&&`（[lists.md](lists.md#清单行)）。 |
 | `Mac MPS` / `macOS` | 默认留 2 核给桌面；Apple Silicon 单卡互斥并导出 `LABMON_ACCEL=mps`；隔离副本可用 `git worktree add --detach` 或 `cp -cR`。 |
 | `TPU` / `纯 CPU` | `纯 CPU` 仅跑 `gpus=0`；`TPU` 按框架选设备，均守 `$LABMON_CPUS` 上限。 |
