@@ -1,7 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, sessWinOpen: false, av: null, cliOs: null, tokOpen: false,
-             colabSubEdit: false, colabSubDraft: null, colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
+const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, sessWinOpen: false, av: null, cliOs: null, tokOpen: false};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
@@ -12,7 +11,7 @@ function uaName(ua) {                                  // 会话的浏览器写�
 const accLine = k => (ACC.msg?.k === k ? `<div class="rn-state">${esc(ACC.msg.m)}</div>` : "") + (ACC.err?.k === k ? `<div class="rn-err">${esc(ACC.err.m)}</div>` : "");
 function accLeave(r) {
   const directory = r.kind === "people" || r.drw?.k === "person";
-  const colabView = r.drw?.k === "colab" || (r.kind === "hosts" && r.tab === "colab");
+  const colabView = r.kind === "colab" || r.drw?.k === "colabedit";
   const view = directory || r.kind === "me" || colabView ? location.hash : null;
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
@@ -23,10 +22,6 @@ function accLeave(r) {
     delete ACC.at.me;
     ACC.tokOpen = false;
     ACC.sessWinOpen = false;
-    ACC.colabSubEdit = false;
-    ACC.colabSubDraft = null;
-    ACC.colabUsageAt = null;
-    ACC.colabUsageErr = null;
   }
 }
 const ACC_LAN = "账号管理只在内网入口：从内网打开看板再管理账号";
@@ -223,93 +218,8 @@ async function accAct(act, d = {}) {
     if (ok) accLoad("me");
     return;
   }
-  const syncColab = j => {
-    const c = j?.colab;
-    if (c) {
-      if (ME) ME = {...ME, colab: c};
-      if (ACC.me) ACC.me = {...ACC.me, colab: c};
-      if (colabHasData(c)) D.my_colab = c; else delete D.my_colab;
-    }
-    poll();
-  };
-  if (act === "colab-save") {
-    const exp = v("accolabexp").trim();
-    return accPost("ephemeral/colab", {expire_at: exp || null}, "colab", "me", syncColab);
-  }
-  if (act === "colab-clear-exp") {
-    return accPost("ephemeral/colab", {expire_at: null}, "colab", "me", syncColab);
-  }
-  if (act === "colab-sub-toggle") {
-    ACC.colabSubEdit = !ACC.colabSubEdit;
-    if (ACC.colabSubEdit) {
-      const sub = (ACC.me || ME)?.colab?.subscription || D.my_colab?.subscription || null;
-      ACC.colabSubDraft = {
-        grant_day: sub?.grant_day != null ? String(sub.grant_day) : "",
-        monthly_cu: sub?.monthly_cu != null ? String(sub.monthly_cu) : "",
-        start_date: sub?.start_date || "",
-      };
-    } else {
-      ACC.colabSubDraft = null;
-    }
-    if (ACC.err?.k === "colab") ACC.err = null;
-    return render(false);
-  }
-  if (act === "colab-sub-preset") {
-    if (d.cu) {
-      ACC.colabSubDraft ||= {grant_day: v("accolabsubday"), monthly_cu: "", start_date: v("accolabsubstart")};
-      ACC.colabSubDraft.monthly_cu = String(d.cu);
-      const el = document.getElementById("accolabsubcu");
-      if (el) { el.value = String(d.cu); el.focus(); }
-    }
-    return;
-  }
-  if (act === "colab-sub-save") {
-    const dayStr = (ACC.colabSubDraft?.grant_day ?? v("accolabsubday")).trim();
-    const cuStr = (ACC.colabSubDraft?.monthly_cu ?? v("accolabsubcu")).trim();
-    const startStr = (ACC.colabSubDraft?.start_date ?? v("accolabsubstart")).trim();
-    ACC.colabSubDraft = {grant_day: dayStr, monthly_cu: cuStr, start_date: startStr};
-    const gd = Number(dayStr), mcu = Number(cuStr);
-    if (!/^\d+$/.test(dayStr) || !Number.isInteger(gd) || gd < 1 || gd > 31) {
-      ACC.err = {k: "colab", m: "每月发放日须为 1–31 的整数"};
-      return render(false);
-    }
-    if (!cuStr || !Number.isFinite(mcu) || mcu <= 0 || mcu > 100000) {
-      ACC.err = {k: "colab", m: "每期月度赠额须大于 0 且不超过 100000 CU"};
-      return render(false);
-    }
-    if (startStr && !/^\d{4}-\d{2}-\d{2}$/.test(startStr)) {
-      ACC.err = {k: "colab", m: "首期订阅日须为 YYYY-MM-DD 格式"};
-      return render(false);
-    }
-    return accPost("ephemeral/colab", {subscription: {grant_day: gd, monthly_cu: mcu, start_date: startStr || null}}, "colab", "me", j => {
-      ACC.colabSubEdit = false;
-      ACC.colabSubDraft = null;
-      syncColab(j);
-    });
-  }
-  if (act === "colab-sub-clear") {
-    return accPost("ephemeral/colab", {subscription: null}, "colab", "me", j => {
-      ACC.colabSubEdit = false;
-      ACC.colabSubDraft = null;
-      syncColab(j);
-    });
-  }
   if (act === "cli-os") {
     ACC.cliOs = d.os === "win" ? "win" : "unix";
-    return render(false);
-  }
-  if (act === "colab-days") {
-    const days = Number(d.days) === 30 ? 30 : 7;
-    ACC.colabUsageDays = days;
-    ACC.colabUsageAt = null;
-    ACC.colabUsageErr = null;
-    if (LIVE && ME) colabUsageLoad(days);
-    return render(false);
-  }
-  if (act === "colab-usage-reload") {
-    ACC.colabUsageAt = null;
-    ACC.colabUsageErr = null;
-    if (LIVE && ME) colabUsageLoad(ACC.colabUsageDays === 30 ? 30 : 7);
     return render(false);
   }
   if (act === "pushgo" && popIs("acc-push", ME.name)) {
@@ -1233,163 +1143,11 @@ function clientSec(M) {
   return dSec("命令行", body,
     `${helpTip("acc_cli")}${M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : ""}`);
 }
-// 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448、#468、#736、#742、#775）：总览右侧抽屉（#/colab）与「主机 → Colab」（#/hosts/colab）共用同一份实现与交互
+// Colab 额度有无同步判定与 90 天 FIFO 批次渲染（#700/#1173，供 #/colab 与 /api/me 同步共用）
 const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || c.subscription || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
-function colabSummaryParts(M) {
-  const C = M?.colab || {};
-  const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up);
-  const active = colabHasData(C) || liveColabs.length > 0;
-  const stale = colabSyncStale(C);
-  const parts = [
-    C.balance != null ? `剩 ${C.balance} CU` : "",
-    !stale && C.rate != null ? `${C.rate} CU/hr` : "",
-    stale ? "数据已过时" : "",
-    liveColabs.length ? `在线 ${liveColabs.length} 台` : "",
-  ].filter(Boolean);
-  if (!parts.length) parts.push("尚未同步余额");
-  return {active, liveColabs, parts, stale};
-}
-const COLAB_USAGE_TTL_MS = 60000;
-async function colabUsageLoad(days = 7) {
-  const d = Number(days) === 30 ? 30 : 7;
-  const seq = ++ACC.colabUsageReq;
-  ACC.colabUsageLoad = true;
-  ACC.colabUsageErr = null;
-  let unchanged = false;
-  try {
-    const res = await etagFetch(`api/ephemeral/usage?days=${d}`, `ephemeral:usage:${d}`, {retry: true});
-    if (seq !== ACC.colabUsageReq) return;
-    if (res.notModified) {
-      unchanged = true;
-    } else {
-      ACC.colabUsage = res.body;
-    }
-    ACC.colabUsageAt = {days: d, ts: Date.now()};
-    ACC.colabUsageErr = null;
-  } catch (e) {
-    if (seq !== ACC.colabUsageReq) return;
-    ACC.colabUsageAt = {days: d, ts: Date.now()};
-    ACC.colabUsageErr = "读取近期用量失败：" + (e.message || e);
-  }
-  ACC.colabUsageLoad = false;
-  if (!unchanged) render(false);
-}
-const colabNum = v => {
-  const n = Number(v);
-  if (!Number.isFinite(n) || n <= 0) return "0";
-  return n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(1).replace(/\.0$/, "") : n.toFixed(2).replace(/\.?0+$/, "");
-};
-function colabUsageChart(daily, days) {
-  const n = Math.max(daily.length, 1);
-  const maxH = Math.max(...daily.map(x => Number(x.gpu_hours) || 0), 0);
-  if (maxH <= 0) return "";
-  const dense = days > 7 || n > 10;
-  const step = n > 20 ? 5 : 3;
-  const stepMob = Math.max(step * 2, Math.ceil(Math.max(n - 1, 1) / 3));
-  const cols = daily.map((x, i) => {
-    const gh = Number(x.gpu_hours) || 0;
-    const cu = Number(x.cu) || 0;
-    const unr = Number(x.unrated_hours) || 0;
-    const jobs = Number(x.jobs) || 0;
-    const pct = gh > 0 ? Math.max(3, Math.round((gh / maxH) * 1000) / 10) : 0;
-    const tipParts = [`${x.date || x.label || ""}`];
-    tipParts.push(`${colabNum(gh)} 卡·时`);
-    if (cu > 0) tipParts.push(`约 ${colabNum(cu)} CU`);
-    if (unr > 0) tipParts.push(`另 ${colabNum(unr)} 卡·时未计入速率`);
-    tipParts.push(`${jobs} 个任务`);
-    const unratedCls = gh > 0 && cu <= 0 && unr > 0 ? " unrated" : "";
-    const showLbl = !dense || i === 0 || i === n - 1 || (i % step === 0 && n - 1 - i >= step);
-    const keepMob = !dense || i === 0 || i === n - 1 || (i % stepMob === 0 && n - 1 - i >= Math.ceil(stepMob * 0.6));
-    const edgeCls = i === 0 ? " edge-l" : i === n - 1 ? " edge-r" : "";
-    const mobCls = showLbl && !keepMob ? " colab-lbl-dsk" : "";
-    return `<div class="colab-bar-col" ${tip(tipParts.join(" · "))}>
-      <div class="colab-bar-track">${pct > 0 ? `<span class="colab-bar-fill${unratedCls}" style="height:${pct}%"></span>` : ""}</div>
-      <div class="colab-bar-lbl">${showLbl ? `<span class="colab-bar-txt${edgeCls}${mobCls}">${esc(x.label || "")}</span>` : ""}</div>
-    </div>`;
-  }).join("");
-  return `<div class="colab-usage-chart" role="img" aria-label="近 ${days} 天每日临时实例卡时柱状图">
-    <div class="colab-chart-hd"><span>每日卡·时</span><span>峰值 ${esc(colabNum(maxH))} 卡·时</span></div>
-    <div class="colab-chart-plot${dense ? " dense" : ""}">${cols}</div>
-  </div>`;
-}
-function colabUsageSec(opts = {}) {
-  const days = ACC.colabUsageDays === 30 ? 30 : 7;
-  const at = ACC.colabUsageAt;
-  const stale = !at || at.days !== days
-    || (Date.now() - at.ts >= COLAB_USAGE_TTL_MS);
-  if (LIVE && ME && !ACC.colabUsageLoad && stale) colabUsageLoad(days);
-  const U = (ACC.colabUsage && Number(ACC.colabUsage.days) === days)
-    ? ACC.colabUsage
-    : (!LIVE && D.ephemeral_usage ? D.ephemeral_usage : null);
-  const seg = `<div class="seg" role="radiogroup" aria-label="统计周期">${[7, 30].map(d =>
-    `<button type="button" role="radio" aria-checked="${days === d}" class="${days === d ? "on" : ""}" data-acc="colab-days" data-days="${d}">近 ${d} 天</button>`).join("")}</div>`;
-  let body = "";
-  if (ACC.colabUsageErr && !U) {
-    body = `<div class="rn-err">${esc(ACC.colabUsageErr)} <button type="button" class="lnk" data-acc="colab-usage-reload">重试</button></div>`;
-  } else if (!U) {
-    body = `<div class="sm mut">${ACC.colabUsageLoad ? "正在读取近期用量…" : `近 ${days} 天还没有临时实例运行记录。`}</div>`;
-  } else {
-    const errInline = ACC.colabUsageErr ? `<div class="rn-err">${esc(ACC.colabUsageErr)} <button type="button" class="lnk" data-acc="colab-usage-reload">重试</button></div>` : "";
-    const totalH = Number(U.total_gpu_hours) || 0;
-    const totalCu = Number(U.total_cu) || 0;
-    const unrH = Number(U.unrated_hours) || 0;
-    const jDone = Number(U.jobs_done) || 0, jFail = Number(U.jobs_failed) || 0, jRun = Number(U.jobs_running) || 0;
-    const jTotal = jDone + jFail + jRun;
-    const specs = Array.isArray(U.specs) ? U.specs : [];
-    const daily = Array.isArray(U.daily) ? U.daily : [];
-    if (totalH <= 0 && jTotal === 0 && !specs.length) {
-      body = `${errInline}<div class="sm mut">近 ${U.days || days} 天还没有临时实例运行记录。</div>`;
-    } else {
-      const cuSub = unrH > 0 ? `<span class="sm mut">（另 ${colabNum(unrH)} 卡·时未计入速率）</span>` : "";
-      const cuVal = (totalCu > 0 || unrH <= 0)
-        ? `<b>${colabNum(totalCu)}</b> CU${cuSub}`
-        : `<span class="mut">速率未记</span>${cuSub}`;
-      const jobParts = [`完成 ${jDone}`];
-      if (jFail > 0) jobParts.push(`失败 ${jFail}`);
-      if (jRun > 0) jobParts.push(`运行中 ${jRun}`);
-      const kpis = `<div class="colab-usage-kpis sm">
-        <span class="colab-stat">总运行 <b>${colabNum(totalH)}</b> 卡·时</span>
-        <span class="colab-stat">估算消耗 ${cuVal}</span>
-        <span class="colab-stat">任务 <b>${jTotal}</b>（${jobParts.join(" / ")}）</span>
-        <span class="colab-stat">实例运行 <b>${colabNum(U.total_hours)}</b> 小时</span>
-        <span class="colab-stat">规格 <b>${specs.length}</b> 种</span>
-      </div>`;
-      const chart = colabUsageChart(daily, U.days || days);
-      // 明细按规格一行（#677）：抢卡随机分配、关掉的开不回来，按实例名列没有回看价值；下一行列各项目用了多久、多少 CU
-      const cuTxt = (cu, unr) => cu > 0 ? (unr > 0 ? `约 ${colabNum(cu)} CU（另 ${colabNum(unr)} 小时未计速率）` : `约 ${colabNum(cu)} CU`)
-        : (unr > 0 ? "速率未记" : "0 CU");
-      const specRows = specs.length ? `<div class="ulist colab-usage-specs">${specs.map(x => {
-        const jDoneX = Number(x.jobs_done) || 0, xFail = Number(x.jobs_failed) || 0, xRun = Number(x.jobs_running) || 0;
-        const xJobDetail = [xFail > 0 ? `${xFail} 失败` : "", xRun > 0 ? `${xRun} 运行中` : ""].filter(Boolean).join("、");
-        const gh = Number(x.gpu_hours) || 0;
-        const onl = Number(x.online) || 0;
-        const projs = (x.projects || []).map(p => {
-          const pn = visibleProject(p.id) ? `<a href="#/p/${encodeURIComponent(p.id)}">${esc(p.id)}</a>` : esc(p.id);
-          return `<span class="nw">${pn} ${colabNum(p.hours)} 小时 · ${esc(cuTxt(Number(p.cu) || 0, Number(p.unrated_hours) || 0))}</span>`;
-        }).join("；");
-        return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
-          <b>${esc(x.spec || "未知规格")}</b>${onl ? ` <span class="badge b-ok">在线 ${onl} 台</span>` : ""}
-          <div class="sm">${colabNum(x.hours)} 小时${gh > 0 ? ` · ${colabNum(gh)} 卡·时` : ""} · ${esc(cuTxt(Number(x.cu) || 0, Number(x.unrated_hours) || 0))} · ${jDoneX + xFail + xRun} 个任务${xJobDetail ? `（${xJobDetail}）` : ""}${x.last_active ? ` · 最近 ${tsNear(x.last_active)}` : ""}</div>
-          ${projs ? `<div class="sm mut">${projs}</div>` : ""}
-        </div></div></div>`;
-      }).join("")}</div>` : "";
-      body = `${errInline}${kpis}${chart}${specRows}`;
-    }
-  }
-  if (opts.card) {
-    return `<section class="card colab-usage-card">
-      <div class="chd wrap"><b>近期使用情况</b>${helpTip("colab_usage")}<span class="sm mut">每日卡·时与按规格的用量</span><span class="sp"></span>${seg}</div>
-      ${body}
-    </section>`;
-  }
-  return `<div class="colab-usage" style="border-top:1px solid var(--line);padding-top:8px">
-    <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">近期使用情况</b>${helpTip("colab_usage")}<span class="sp"></span>${seg}</div>
-    ${body}
-  </div>`;
-}
 function colabLotsHtml(C, now) {
   const lots = Array.isArray(C.lots) ? C.lots : [];
-  if (!lots.length || (!C.subscription && lots.length <= 1)) return "";
+  if (!lots.length || (!C.showSingle && !C.subscription && lots.length <= 1)) return "";
   const items = lots.map(x => {
     const src = x.sub && x.grant_date ? `${esc(x.grant_date)} 发放` : (x.pre ? "额外/记账前" : "批次账");
     let expTxt = '<span class="mut">到期日未填</span>';
@@ -1402,146 +1160,6 @@ function colabLotsHtml(C, now) {
     return `<span class="colab-lot-item"><span class="mut">${src}</span> · <b>${esc(String(x.cu))} CU</b> · ${expTxt}</span>`;
   }).join("");
   return `<div class="colab-lots sm"><span class="colab-lots-lbl mut">按 FIFO 消耗顺序：</span><div class="colab-lots-list">${items}</div></div>`;
-}
-function colabSubSec(C) {
-  const sub = C.subscription || null;
-  if (!ACC.colabSubEdit) {
-    if (sub) {
-      const sd = sub.start_date ? ` · 首期 ${esc(sub.start_date)}` : "";
-      return `<div class="colab-sub-box sm">
-        <div class="colab-sub-hd">
-          <span>按月度订阅推算：每月 <b>${esc(String(sub.grant_day))}</b> 日发放 <b>${esc(String(sub.monthly_cu))}</b> CU${sd}</span>
-          <span class="colab-sub-acts">
-            <button type="button" class="btn mini-btn" data-acc="colab-sub-toggle" ${ACC.busy ? "disabled" : ""}>修改</button>
-            <button type="button" class="btn mini-btn" data-acc="colab-sub-clear" ${ACC.busy ? "disabled" : ""}>清除</button>
-          </span>
-        </div>
-      </div>`;
-    }
-    return `<div class="colab-sub-box sm">
-      <div class="colab-sub-hd">
-        <span class="mut">按月度订阅自动推算到期日（填一次每月发放日与月赠额，按 90 天 FIFO 精确反推）</span>
-        <span class="colab-sub-acts">
-          <button type="button" class="btn mini-btn" data-acc="colab-sub-toggle" ${ACC.busy ? "disabled" : ""}>设置月度订阅</button>
-        </span>
-      </div>
-    </div>`;
-  }
-  const draft = ACC.colabSubDraft || {
-    grant_day: sub?.grant_day != null ? String(sub.grant_day) : "",
-    monthly_cu: sub?.monthly_cu != null ? String(sub.monthly_cu) : "",
-    start_date: sub?.start_date || "",
-  };
-  const dayVal = draft.grant_day ?? "";
-  const cuVal = draft.monthly_cu ?? "";
-  const startVal = draft.start_date ?? "";
-  return `<div class="colab-sub-box editing sm">
-    <div class="colab-sub-hd">
-      <b>月度订阅参数</b>
-      <span class="colab-sub-presets">
-        <span class="mut">快捷填入：</span>
-        <button type="button" class="btn mini-btn" data-acc="colab-sub-preset" data-cu="100" ${ACC.busy ? "disabled" : ""}>Pro 100 CU</button>
-        <button type="button" class="btn mini-btn" data-acc="colab-sub-preset" data-cu="500" ${ACC.busy ? "disabled" : ""}>Pro+ 500 CU</button>
-      </span>
-    </div>
-    <div class="colab-sub-fields">
-      <label class="colab-sub-field"><span class="mut">每月发放日 (1–31)</span><input id="accolabsubday" data-colab-sub="grant_day" class="ain colab-sub-num" type="number" min="1" max="31" step="1" placeholder="如 15" value="${esc(dayVal)}" ${ACC.busy ? "disabled" : ""}></label>
-      <label class="colab-sub-field"><span class="mut">每期月赠额 (CU)</span><input id="accolabsubcu" data-colab-sub="monthly_cu" class="ain colab-sub-num" type="number" min="0.01" max="100000" step="any" placeholder="如 100" value="${esc(cuVal)}" ${ACC.busy ? "disabled" : ""}></label>
-      <label class="colab-sub-field"><span class="mut">首期订阅日 (可选)</span><input id="accolabsubstart" data-colab-sub="start_date" class="ain colab-sub-date" type="date" value="${esc(startVal)}" ${ACC.busy ? "disabled" : ""}></label>
-    </div>
-    <div class="colab-sub-foot">
-      <span class="mut">遇短月/2 月自动对齐月末；超出近 90 天订阅额的额外买包自动改按批次账或手动日期核算。</span>
-      <span class="colab-sub-acts">
-        <button type="button" class="btn pri mini-btn" data-acc="colab-sub-save" ${ACC.busy ? "disabled" : ""}>保存订阅</button>
-        <button type="button" class="btn mini-btn" data-acc="colab-sub-toggle" ${ACC.busy ? "disabled" : ""}>取消</button>
-        ${sub ? `<button type="button" class="btn mini-btn" data-acc="colab-sub-clear" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}
-      </span>
-    </div>
-  </div>`;
-}
-function myColabBody(M, where = "me", opts = {}) {
-  const C = M.colab || {}, now = D.generated || Date.now() / 1000;
-  const isPage = !!opts.page;
-  const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up);
-  const endedEphs = D.ephemeral_ended || [];       // 刚结束的临时实例只是记录，不是主机（#677）
-  const statParts = colabStatItems(C, now);
-  const statHtml = statParts.length
-    ? statParts.map(x => `<span class="colab-stat">${x}</span>`).join("")
-    : '<span class="mut">尚未上报个人 CU 摘要（在终端运行 <code>labmon colab sync</code> 即可同步）。</span>';
-  const lotsHtml = colabLotsHtml(C, now);
-  const subSec = colabSubSec(C);
-  // 到期日由服务端批次账/月度订阅推算（#700、#742）；手填的只管来源不明的记账前/超额余额，账里没有这部分了就不再显示
-  const expForm = C.pre_open === false ? "" : `<div class="colab-exp-form">
-    <label class="sm mut colab-exp-lbl" for="accolabexp" ${tip("开始记账前或超出订阅总额的余额来源不明，填它的到期日；订阅批次或之后新增批次按 90 天自动推算")}>${C.subscription ? "额外余额到期日" : "记账前余额到期日"}</label>
-    <div class="colab-exp-row">
-      <input id="accolabexp" class="ain colab-exp-in" type="date" value="${esc(C.expire_at || "")}" ${ACC.busy ? "disabled" : ""}>
-      <button type="button" class="btn mini-btn" data-acc="colab-save" ${ACC.busy ? "disabled" : ""}>保存日期</button>
-      ${C.expire_at ? `<button type="button" class="btn mini-btn" data-acc="colab-clear-exp" ${ACC.busy ? "disabled" : ""}>清除</button>` : ""}
-    </div>
-  </div>`;
-  const curDrw = route().drw;
-  const instList = liveColabs.length
-    ? `<div class="hwall">${liveColabs.map(h => hostCard(h, {mode: "colab", where, curDrw})).join("")}</div>`
-    : isPage
-    ? hostsEmptyState("当前没有在线的 Colab 实例", "在终端运行 <code>labmon colab launch</code> 启动实例，上线后自动显示于此。")
-    : `<div class="sm mut">当前没有在线的 Colab 实例。</div>`;
-  const endedSec = endedEphs.length ? `<div class="colab-ended-sec">${ephEndedSec(endedEphs, where)}</div>` : "";
-  const driveSec = colabDriveSec(C.drive, {card: isPage, fold: true, now});
-  if (isPage) {
-    const {active, parts, stale} = colabSummaryParts(M);
-    const badge = `<span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;
-    return `<section class="card colab-inst-card">
-        <div class="chd wrap"><b>本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线</span></div>
-        ${instList}
-        ${endedSec}
-      </section>
-      <div class="colab-main-grid">
-        <section class="card colab-overview-card">
-          <div class="chd wrap"><b>Colab 额度与订阅</b>${helpTip("colab_cu")}${badge}<span class="sm mut">个人付费算力，不计入组内份额 · 仅本人可见</span></div>
-          <div class="colab-ov-grid">
-            <div class="colab-ov-main">
-              <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
-            </div>
-            ${expForm ? `<div class="colab-ov-ctl">${expForm}</div>` : ""}
-          </div>
-          ${lotsHtml}
-          ${subSec}
-          ${accLine("colab")}
-        </section>
-        ${colabUsageSec({card: true})}
-      </div>
-      ${driveSec}`;
-  }
-  return `<div style="display:flex;flex-direction:column;gap:10px">
-      <div>
-        <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><b class="sm">本人在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut">${liveColabs.length} 台在线 · 点击卡片看详情</span></div>
-        ${instList}
-      </div>
-      ${endedSec}
-      <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:8px">
-        <div class="sm mut">个人付费算力，不计入组内份额</div>
-        <div class="sm colab-stats colab-stat-grid">${statHtml}</div>
-        ${lotsHtml}
-        ${subSec}
-        ${expForm}
-        ${accLine("colab")}
-      </div>
-      ${colabUsageSec()}
-      ${driveSec}
-    </div>`;
-}
-function colabDrawer() {
-  if (LIVE && ME && !ACC.at.me) accLoad("me");
-  const M = ACC.me || ME || (D.my_colab ? {colab: D.my_colab, admin: true, own: []} : null);
-  const sub = "仅本人可见 · 到期日、实例与近期用量";
-  if (!M) {
-    return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub)
-      + `<div class="db"><div class="card"><div class="empty">个人 Colab 设置要经看板服务（labmon serve）打开才看得到。</div></div></div>`;
-  }
-  const {active, parts, stale} = colabSummaryParts(M);
-  const mark = ` <span class="badge ${active && !stale ? "b-ok" : "b-mute"}"${stale ? ` ${tip(stale.tip)}` : ""}>${esc(parts.join(" · "))}</span>`;
-  return dHead(`<span class="fav">${icon("cloud")}</span>`, "我的 Colab", sub, "", mark)
-    + `<div class="db">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}<section class="card">${myColabBody(M, "colab")}</section></div>`;
 }
 const accountList = xs => xs?.length ? xs.map(esc).join("、") : "没有";
 const poolEntryHtml = pid => {
@@ -1615,7 +1233,7 @@ async function extCandsNeed(force = false) {
     EXT_CANDS.at = Date.now();
   }
   EXT_CANDS.load = false;
-  if (EXT) render(false);
+  if (EXT || (typeof CED !== "undefined" && CED)) render(false);
 }
 function userPickerFiltered(list, {exclude = "", query = "", selected = []} = {}) {
   const exLow = String(exclude || "").trim().toLowerCase();
@@ -1679,12 +1297,18 @@ function renderUserPicker({key, mode = "multi", selected, exclude = "", query = 
   </div>`;
 }
 function userPickerSearch(el) {
-  if (!EXT) return;
   const key = el.dataset.upickQ || "";
-  EXT.pickQ[key] = el.value;
   const box = el.closest?.(".upick");
   const grid = box?.querySelector?.(".upick-grid");
   if (!grid) return;
+  if (key === "colab_members" && typeof CED !== "undefined" && CED) {
+    CED.pickQ = el.value;
+    const owner = CED.pid.replace(/^colab:/, "");
+    grid.innerHTML = userPickerChipsHtml({key: "colab_members", mode: "multi", selected: CED.form.members, exclude: owner, query: el.value, disabled: !LIVE || CED.busy});
+    return;
+  }
+  if (!EXT) return;
+  EXT.pickQ[key] = el.value;
   const f = EXT.form;
   const dis = EXT.busy || EXT.loading;
   if (key === "owner") {
@@ -1695,6 +1319,7 @@ function userPickerSearch(el) {
   }
 }
 function userPickerToggle(key, u, mode) {
+  if (key === "colab_members" && typeof colabEditUserPick === "function") return colabEditUserPick("toggle", u);
   if (!EXT || EXT.busy || EXT.loading) return;
   const f = EXT.form;
   EXT.revokeConfirm = null;
@@ -1718,6 +1343,7 @@ function userPickerToggle(key, u, mode) {
 }
 function userPickerAct(act, key) {
   if (act === "reload") { extCandsNeed(true); return; }
+  if (key === "colab_members" && typeof colabEditUserPick === "function") return colabEditUserPick(act, "");
   if (!EXT || EXT.busy || EXT.loading) return;
   const f = EXT.form;
   EXT.revokeConfirm = null;
@@ -2199,7 +1825,7 @@ function extHostDrawer(id, mode = "") {
     const curScene = AI_HOST_SCENES[sceneId] || AI_HOST_SCENES.personal;
     const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
     const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "host", scene: curScene.id, hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
-    const colabBtn = LIVE && ME ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colab())}">查看 Colab 额度</button>` : "";
+    const colabBtn = LIVE && ME ? `<a class="btn mini-btn" href="#/colab">前往 Colab 页</a>` : "";
     const colabNote = `<div class="ai-colab-note"><span>Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入。</span>${colabBtn}</div>`;
     return dSec("让 AI 帮你接入主机（推荐）", aiPromptBox({
       prompt,

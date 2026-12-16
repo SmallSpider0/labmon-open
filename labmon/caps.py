@@ -106,6 +106,7 @@ class _HostTraits(_HostId, total=False):
     allow_shared_gpu: bool
     ephemeral: bool
     colab_pool: str | None
+    personal_pool: str | None
     mode: str
     project: str
     instance_id: str | None

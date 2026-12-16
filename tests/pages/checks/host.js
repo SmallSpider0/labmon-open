@@ -946,33 +946,39 @@ module.exports = function register(ctx) {
     ok(!drwU.includes("平台与运维"), "无 SCM 权限的普通用户不应看到平台与运维按钮");
     run(C, "closeDrw()");
 
-    // 4. Colab 选项卡主次重构：在线实例 -> 双列（额度与订阅 + 近期使用情况）-> Google Drive 底部默认折叠（高水位/回收站告警自动展开）
-    page(C, "#/hosts/colab");
+    // 4. Colab 一级页结构（#780/#1173）：54:46 双栏 .pool-ws-grid -> 在线实例 .pool-racks-fold -> Google Drive 底部默认折叠（高水位/回收站告警自动展开）
+    const S_LOW = JSON.parse(JSON.stringify(S));
+    S_LOW.my_colab = {balance: 92, rate: 11.77, active: 1, expire_at: "2026-12-31", drive: lowDrive};
+    const CL = mkCtx(ctx.ovSrc, S_LOW, {hash: "#/colab", filename: "overview.js", me: {...ADMIN_ME, colab: S_LOW.my_colab}, fetch: mkFx(lowDrive)});
+    CL.RR = RR;
+    page(CL, "#/colab");
     await new Promise(r => setTimeout(r, 20));
-    const colabLow = el(C, "view").innerHTML;
-    clean(colabLow, "#780 Colab 选项卡（低水位 Drive）");
-    has(colabLow, 'class="colab-main-grid"', "Colab 页应使用 PC 宽屏双列网格容器");
+    const colabLow = el(CL, "view").innerHTML;
+    clean(colabLow, "#780/#1173 Colab 一级页（低水位 Drive）");
+    has(colabLow, 'class="pool-ws-grid"', "Colab 页应复用 54:46 双栏网格 .pool-ws-grid");
     ok(!colabLow.includes(">主机页</a>"), "Colab 卡片不应再渲染冗余「主机页」按钮");
-    const iInst = colabLow.indexOf("colab-inst-card");
-    const iGrid = colabLow.indexOf("colab-main-grid");
+    const iGrid = colabLow.indexOf("pool-ws-grid");
+    const iInst = colabLow.indexOf("pool-racks-fold");
     const iDrive = colabLow.indexOf("colab-drive-fold");
-    ok(iInst > 0 && iGrid > iInst && iDrive > iGrid, `Colab 区块主次顺序应为 在线实例(${iInst}) < 额度与趋势网格(${iGrid}) < Google Drive(${iDrive})`);
+    ok(iGrid > 0 && iInst > iGrid && iDrive > iInst, `Colab 区块主次顺序应为 双栏态势(${iGrid}) < 在线实例(${iInst}) < Google Drive(${iDrive})`);
     const driveTagLow = (colabLow.match(/<details[^>]*colab-drive-fold[^>]*>/) || [""])[0];
     ok(driveTagLow && !driveTagLow.includes(" open"), "低水位且无回收站告警时 Google Drive 应默认折叠");
     // 高水位/回收站告警时 Google Drive 自动展开
-    const CH = mkCtx(ctx.ovSrc, S, {hash: "#/hosts/colab", filename: "overview.js", me: {...ADMIN_ME, colab: {balance: 92, rate: 11.77, active: 1, expire_at: "2026-12-31", drive: highDrive}}, fetch: mkFx(highDrive)});
+    const S_HI = JSON.parse(JSON.stringify(S));
+    S_HI.my_colab = {balance: 92, rate: 11.77, active: 1, expire_at: "2026-12-31", drive: highDrive};
+    const CH = mkCtx(ctx.ovSrc, S_HI, {hash: "#/colab", filename: "overview.js", me: {...ADMIN_ME, colab: S_HI.my_colab}, fetch: mkFx(highDrive)});
     CH.RR = RR;
-    page(CH, "#/hosts/colab");
+    page(CH, "#/colab");
     await new Promise(r => setTimeout(r, 20));
     const driveTagHigh = (el(CH, "view").innerHTML.match(/<details[^>]*colab-drive-fold[^>]*>/) || [""])[0];
     ok(driveTagHigh && driveTagHigh.includes(" open"), "高水位或回收站告警时 Google Drive 应自动展开");
-    // 0 台在线 Colab 时渲染统一空态 hosts-empty
-    const S0 = JSON.parse(JSON.stringify(S));
+    // 0 台在线 Colab 时干净提示未占用池内槽位
+    const S0 = JSON.parse(JSON.stringify(S_LOW));
     S0.hosts = S0.hosts.filter(h => !h.ephemeral);
-    const C0 = mkCtx(ctx.ovSrc, S0, {hash: "#/hosts/colab", filename: "overview.js", me: {...ADMIN_ME, colab: {balance: 92, drive: lowDrive}}, fetch: mkFx(lowDrive)});
+    const C0 = mkCtx(ctx.ovSrc, S0, {hash: "#/colab", filename: "overview.js", me: {...ADMIN_ME, colab: S0.my_colab}, fetch: mkFx(lowDrive)});
     C0.RR = RR;
-    page(C0, "#/hosts/colab");
-    has(el(C0, "view").innerHTML, 'class="hosts-empty"', "0 台在线 Colab 实例应使用统一空态组件");
+    page(C0, "#/colab");
+    has(el(C0, "view").innerHTML, "未占用池内槽位", "0 台在线 Colab 实例应提示未占用池内槽位");
   });
 
   t("overview", "#889 PR3 多卡主机页 gpuSegs 防均分预留、resCard 留卡/保活徽标与 hostDrawer 逐卡紧凑明细（含普通用户脱敏）", () => {

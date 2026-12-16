@@ -1139,6 +1139,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
   .ph-foot { flex-wrap: wrap; min-height: 0; }
   .ph-foot .ph-stat { white-space: normal; }
   .ph-leg-scroll { flex-wrap: wrap; overflow-x: visible; }
+  .colab-pool-card .ph-foot { flex-wrap: nowrap; min-height: 26px; }
+  .colab-pool-card .ph-leg-scroll { flex-wrap: nowrap; overflow-x: auto; }
   .ph-u-ctrl { margin-left: auto; }
 }
 .pm-idle-note { padding: 4px 0 2px; }
@@ -2630,6 +2632,14 @@ body.more-open { overflow: hidden; }
   .dku.storage-bktbl td:first-child { grid-column: 1 / -1; }
   .dku.storage-bktbl td.dkb { min-width: 0; }
   .dku.storage-bktbl td:nth-child(3) { justify-self: end; white-space: nowrap; }
+  /* Colab CU 拆账明细表（5 列）：独立样式，首列结算时间全宽，次行 2 列带真实 data-label 网格（#1173） */
+  .colab-ledger-tbl, .colab-ledger-tbl > tbody { display: block; width: 100%; }
+  .colab-ledger-tbl tr:first-child { display: none; }
+  .colab-ledger-tbl tr:not(:first-child) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; padding: 7px 2px; border-bottom: 1px solid var(--line); align-items: start; }
+  .colab-ledger-tbl tr:last-child { border-bottom: 0; }
+  .colab-ledger-tbl td { min-width: 0; border-bottom: 0; padding: 0; text-align: left; overflow-wrap: anywhere; }
+  .colab-ledger-tbl td:first-child { grid-column: 1 / -1; color: var(--muted); padding-bottom: 2px; }
+  .colab-ledger-tbl td:not(:first-child)::before { content: attr(data-label); display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
   /* 共享盘「本人目录」/人员抽屉（6 列）：首列目录名全宽，其余指标 3 列带标签网格行，零重叠零挤压（#768） */
   .dku:not(.lwt):not(.wdt):not(.storage-bktbl),
   .dku:not(.lwt):not(.wdt):not(.storage-bktbl) > tbody { display: block; width: 100%; }
@@ -2717,4 +2727,40 @@ body.more-open { overflow: hidden; }
   .btn.mini-btn { min-height: 32px; padding-top: 4px; padding-bottom: 4px; }
   .htip-btn { min-width: 32px; min-height: 32px; width: 32px; height: 32px; font-size: 12px; }
   .pm-item { min-height: 42px; padding: 9px 12px; }
+}
+/* #1173 Colab 独立页与全站统一任务实时尾日志抽屉增量样式（复刻最新版 .card.pool-card 与 #/disk） */
+.colab-att-bar { margin: -2px 0 10px; }
+.colab-pool-card .pres-row { grid-template-columns: 36px minmax(0, 1fr) minmax(96px, auto); }
+.colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
+.colab-pool-card .pres-val { max-width: 100%; }
+.colab-pool-card .ph-foot { min-height: 26px; }
+.colab-solo-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
+.colab-solo-cell { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); }
+.colab-cu-fold > summary { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.colab-cu-body { padding: 8px 2px 2px; }
+.colab-gpu-list { display: flex; flex-direction: column; gap: 5px; }
+.colab-gpu-row { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); }
+.colab-gpu-add { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 6px; }
+.prc-acts { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.w-acts { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; }
+.hp-item.hp-colab .ico { width: 14px; height: 14px; flex: none; color: var(--accent); }
+.hp-more-grp { display: inline-flex; align-items: center; gap: 4px; }
+.colab-exp-bad { color: var(--bad); font-weight: 600; }
+.colab-exp-warn { color: var(--warn); font-weight: 600; }
+.logtail-btn { padding: 1px 6px; font-size: 11px; line-height: 1.4; }
+.ps-lt { margin-left: auto; padding: 0 5px; font-size: 10.5px; line-height: 16px; min-height: 18px; }
+.logtail-wrap { display: flex; flex-direction: column; gap: 8px; }
+.logtail-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
+.logtail-meta { min-width: 0; overflow-wrap: anywhere; }
+.logtail-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.logtail-ck { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; }
+.logtail-pre { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; max-height: 62vh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.logtail-note { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); }
+.logtail-foot { text-align: right; }
+@media (max-width: 760px) {
+  .colab-pool-card .pres-row { grid-template-columns: 36px minmax(44px, 1fr) minmax(0, auto); gap: 6px; }
+  .colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
+  .colab-pool-card .pres-val { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.3; }
+  .colab-solo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .colab-solo-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
 }

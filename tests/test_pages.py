@@ -495,26 +495,13 @@ if (!html.includes("45.5<small> / 100 GiB</small>") || !html.includes("全盘扫
         self.assertIsNotNone(viewed.get("my_colab"))
 
         r = self._render_colab(viewed, me_obj, r"""
-if (!html.includes("额度到期") || !html.includes("按月度订阅推算：每月 <b>15</b> 日发放 <b>100</b> CU")) {
-  throw new Error("页面未渲染月度订阅摘要");
+if (!html.includes("45 CU") || !html.includes("100 CU") || !html.includes("按 FIFO 消耗顺序：")) {
+  throw new Error("Colab 页未渲染真实上游多期 FIFO 批次明细");
 }
-if (!html.includes("按 FIFO 消耗顺序：") || !html.includes("45 CU") || !html.includes("100 CU")) {
-  throw new Error("页面未渲染多期 FIFO 批次明细");
-}
-if (html.includes("记账前余额到期日")) {
-  throw new Error("已配订阅且无超额余额时不应显示记账前余额手填框");
-}
-// 展开编辑态，验证表单控件、快捷填入与独立草稿在校验失败/重绘后不被覆盖（#742 PR #779 P2-3）
-run(C, "accAct('colab-sub-toggle', {});");
-const editHtml = C.document.getElementById("view").innerHTML;
-if (!editHtml.includes("accolabsubday") || !editHtml.includes("accolabsubcu") || !editHtml.includes("Pro+ 500 CU")) {
-  throw new Error("订阅编辑表单缺少预期控件");
-}
-run(C, "ACC.colabSubDraft.grant_day = '99'; ACC.colabSubDraft.monthly_cu = '500'; ACC.colabSubDraft.start_date = '2026-02-01'; accAct('colab-sub-save', {});");
-const afterErrHtml = C.document.getElementById("view").innerHTML;
-if (!afterErrHtml.includes("每月发放日须为 1–31 的整数")) throw new Error("未展示订阅校验错误");
-if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"') || !afterErrHtml.includes('value="2026-02-01"')) {
-  throw new Error("校验失败重绘后订阅表单草稿被清空或覆盖");
+run(C, 'nav("#/colab/edit/colab%3Aalice")');
+const editHtml = C.document.getElementById("drwp").innerHTML;
+if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value="15"') || !editHtml.includes('value="100"')) {
+  throw new Error("编辑 Colab 池抽屉未渲染真实上游月度订阅字段");
 }
 """)
         self.assertEqual(r.returncode, 0, f"真实上游 Colab 订阅端到端渲染失败：\n{r.stderr}")

@@ -101,7 +101,7 @@ const HELP_SECTIONS = [
     title: "接自己的电脑和服务器",
     short: "接入主机",
     admin: false,
-    pages: ["hosts:custom", "hosts:colab"],
+    pages: ["hosts:custom", "colab"],
     intro: "接入个人电脑或外部服务器一起排队，以及 Google Colab 用法。",
     blocks: [
       {
@@ -122,12 +122,12 @@ const HELP_SECTIONS = [
         h: "外租机与 Google Colab",
         items: [
           "外租机填好到期时间，看板会拦住预计跑不完的新任务。续费需自己办理。",
-          "Colab 可先在池里排队，由池主本机 colab host 按需自动抢卡或实验会话手工启动；断点与产物走本机 Drive 同步，去「主机 → Colab」看余额、热卡和实例。",
+          "Colab 可先在池里排队，由池主本机 colab host 按需自动抢卡或实验会话手工启动；断点与产物走本机 Drive 同步，去侧栏「Colab」看余额、成员趋势、热卡和实例。",
         ],
       },
     ],
     deeps: ["colab"],
-    links: [["主机", "#/hosts"], ["独立主机", "#/hosts/custom"], ["Colab", "#/hosts/colab"], ["接入主机", "#/ext/new"]],
+    links: [["主机", "#/hosts"], ["独立主机", "#/hosts/custom"], ["Colab", "#/colab"], ["接入主机", "#/ext/new"]],
   },
   {
     id: "faq",
@@ -417,7 +417,7 @@ const HELP_TIPS = {
     title: "Google Drive 空间怎么更新与清理",
     def: "空间统计可能包含回收站与共享池成员目录的占用。",
     pts: [
-      "清理后跑 labmon colab sync --scan-drive 更新按人用量。",
+      "清理后跑 colab sync --scan-drive --pool-root 更新。",
     ],
     sec: "standalone",
     deep: "colab",
@@ -426,16 +426,17 @@ const HELP_TIPS = {
     title: "在线 Colab 实例销毁须知",
     def: "销毁实例会清空本地盘，无法再从这台继续。",
     pts: [
-      "先确认模型和日志已存入 Google Drive，再停止实例。",
+      "「停单保卡」只停当前任务。「释卡」会释放实例，确认前请把模型和日志存入 Google Drive。",
     ],
     sec: "standalone",
     deep: "colab",
   },
   colab_usage: {
-    title: "Colab 近期用量「卡·时」怎么算",
-    def: "一张 GPU 用一小时算 1 卡·时，两张用半小时也一样。",
+    title: "Colab 趋势与按人 CU 用量怎么算",
+    def: "按余额差分与成员运行时长权重守恒拆账，不计入实验室公平份额。",
     pts: [
-      "这里仅统计你的 Colab 用量，不计入实验室公平份额。",
+      "多人共享池点击图例可独看某位成员趋势，再次点击或点「全部」恢复堆叠。",
+      "GPU 与显存利用率按池归属时段聚合，无样本时段断线不补零。",
     ],
     sec: "standalone",
     deep: "colab",

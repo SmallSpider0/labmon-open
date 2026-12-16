@@ -7,5 +7,5 @@
     "strict": false,
     "types": []
   },
-  "include": ["labmon/common.js", "labmon/types/*.d.ts"]
+  "include": ["labmon/common.js", "labmon/overview_js/colab.js", "labmon/types/*.d.ts"]
 }

@@ -2140,14 +2140,19 @@ _STATUS_KEYS = frozenset({
 
 # 结束记录不再是在线主机，只给所属项目看规格、终态和任务记录。
 _ENDED_KEYS = frozenset({
-    "id", "label", "project", "ephemeral", "colab_pool", "transport", "mode", "spec", "accel", "instance_id", "started_at",
+    "id", "label", "project", "ephemeral", "colab_pool", "personal_pool", "transport", "mode", "spec", "accel", "instance_id", "started_at",
     "down_at", "released", "releasing", "release_reason", "error", "lost_jobs", "cu_rate", "done", "caps", "tags", "unsupported",
 })
 
 
-def _host_view_fields(h: Mapping[str, Any], keys: frozenset[str]) -> dict:
+def _host_view_fields(h: Mapping[str, Any], keys: frozenset[str], my_colab_pools: set[str] | frozenset[str] | None) -> dict:
     """取主机投影的已声明字段，能力字典复用反序列化所需的完整键集。"""
     out: dict = {k: v for k, v in h.items() if k in keys}
+    if "personal_pool" in out:
+        from . import colabpool as CLP
+        pp = out.get("personal_pool")
+        if my_colab_pools is None or not (isinstance(pp, str) and CLP.is_colab_pool_id(pp) and CLP.target_allowed(pp, my_colab_pools)):
+            out.pop("personal_pool", None)
     if isinstance(out.get("caps"), dict):
         out["caps"] = {k: v for k, v in out["caps"].items() if k in CP.CAPS_DICT_KEYS}
     if isinstance(out.get("platform"), dict):
@@ -2786,7 +2791,8 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
 def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = False,
                 keep_others: bool | None = None, exclude_projs: set[str] | None = None,
                 vis_hosts: set[str] | frozenset[str] | None = None,
-                vis_pools: set[str] | frozenset[str] | None = None) -> HostView:
+                vis_pools: set[str] | frozenset[str] | None = None,
+                my_colab_pools: set[str] | frozenset[str] | None = None) -> HostView:
     """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518/#528/#550，管理员与普通用户共用）：
     - 普通用户（admin=False）或被共享管理员查看他人个人独立机（admin=True, keep_others=False）：
       彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，保留匿名资源占位与他项聚合数（other_load）；
@@ -2799,7 +2805,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     - 绝不原地修改共享 snap 及其嵌套结构。"""
     own_set = set(own or ())
     show_others = bool(admin) if keep_others is None else bool(admin and keep_others)
-    nh = _host_view_fields(h, _HOST_KEYS)
+    nh = _host_view_fields(h, _HOST_KEYS, my_colab_pools)
     # 旧快照先从原条目补出共享域，白名单裁掉 worker_home 后无法恢复自定义目录。
     if "worker_home" in h and not (nh.get("caps") or {}).get("source"):
         nh["caps"] = CP.caps_to_dict(CP.caps_of_entry(h))
@@ -3722,7 +3728,7 @@ def _mark_omitted_cpu_occ(hosts: list[HostView], raw_occ: dict, lite_occ: dict) 
 def _ended_view(snap: dict, projects, *, my_colab_pools: set[str] | None = None) -> list[dict]:
     """刚结束的临时实例记录（#677，ephemeral.overview_hosts 出）只给看得到它所属项目且对绑定 Colab 池仍有成员权限的人（R1 P1-1）。"""
     return [
-        _host_view_fields(e, _ENDED_KEYS)
+        _host_view_fields(e, _ENDED_KEYS, my_colab_pools)
         for e in snap.get("ephemeral_ended") or []
         if isinstance(e, dict) and e.get("project") in projects
         and (my_colab_pools is None or _host_colab_pool_allowed(e, my_colab_pools))
@@ -3747,7 +3753,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     out["hosts"] = [
         _clean_host(h, adm_projs, admin=True, lite=lite,
                     keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
-                    vis_hosts=vis_hosts)
+                    vis_hosts=vis_hosts, my_colab_pools=my_colab_pools)
         for h in snap.get("hosts") or []
         if isinstance(h, dict) and str(h.get("id")) in vis_hosts
     ]
@@ -3860,7 +3866,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
-    out["hosts"] = [_clean_host(h, acc.projects, lite=lite, vis_hosts=acc.hosts, vis_pools=my_pool_ids) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
+    out["hosts"] = [_clean_host(h, acc.projects, lite=lite, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects, my_colab_pools=my_colab_pools)
@@ -3902,6 +3908,7 @@ def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None 
     ephs = [e for e in raw if isinstance(e, dict) and e.get("id") and CP.caps_of_entry(e).source == "ephemeral"]
     if not ephs:
         return []
+    mcp = None
     if who is not None:
         from . import colabpool as CLP
         mcp = CLP.user_pool_ids(who)
@@ -3910,7 +3917,7 @@ def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None 
     if project:
         ephs = [e for e in ephs if e.get("project") == project]
     # 主机列表会直接使用临时机随快照携带的 caps，须和总览使用同一字段边界。
-    return [_host_view_fields(e, _HOST_KEYS) for e in ephs]
+    return [_host_view_fields(e, _HOST_KEYS, mcp) for e in ephs]
 
 
 def check_host_feature(hid: str, feature: str, *, who: Ident | None = None, snap: dict | None = None) -> str | None:

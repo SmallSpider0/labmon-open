@@ -40,14 +40,12 @@ module.exports = function register(ctx) {
     ok(al.some(a => a.includes("L4 高内存 临时实例") && a.includes("意外掉线")), "中断了任务的已结束实例仍要提示意外掉线");
     ok(!al.some(a => a.includes("labmon worker start")), "已结束实例不提示 labmon worker start");
     ok(al.filter(a => a.includes("临时实例")).length === 1, "正常释放的实例不产生告警");
-    // 用过 Colab（快照带 my_colab，无需 enabled 字段）时，主机表上方自动渲染独立紧凑 .colab-bar（不复用 .strip，避免窄屏底部孤行）
+    // 用过 Colab（快照带 my_colab）时，总览 .hpool-strip 自动纳入 Colab 池紧凑项直达 #/colab，移除分散冗余独立 .colab-bar（#1173）
     const withColab = JSON.parse(JSON.stringify(OVEPH));
     withColab.my_colab = {balance: 85.5, rate: 1.96, active: 1, updated: withColab.generated - 120, expire_at: "2026-12-01"};
     const homeC = page(ovCtx(withColab, RR), "#/"); clean(homeC, "ephemeral my_colab #/");
-    has(homeC, "我的 Colab"); has(homeC, "85.5 CU"); has(homeC, "1.96 CU/hr"); has(homeC, "活跃 <b>1</b> 台");
-    has(homeC, 'class="card colab-bar"'); has(homeC, 'class="colab-hd"'); has(homeC, 'class="colab-stats"'); has(homeC, 'class="colab-stat"');
-    has(homeC, 'data-drw="#/colab"', "总览我的 Colab 管理按钮应打开右侧抽屉 #/colab");
-    ok(!homeC.includes('class="btn mini-btn colab-act" href="#/me"'), "总览我的 Colab 管理按钮不应再跳转到 #/me");
+    has(homeC, 'class="hpool-strip"'); has(homeC, 'class="hp-item hp-colab"'); has(homeC, 'href="#/colab"'); has(homeC, "85.5 CU");
+    ok(!homeC.includes('class="card colab-bar"'), "总览应移除分散冗余独立 .colab-bar");
     ok(!homeC.includes('class="card strip"'), "总览 Colab 摘要条不应再复用 .strip");
     // 主机页：复用唯一主机卡展示硬件、已跑时长、Drive/本地盘余量、个人付费不计份额说明，隐藏续租/借用/临时指令
     const hp = page(C, "#/host/colab-t4-01"); clean(hp, "ephemeral #/host/colab-t4-01");
@@ -65,7 +63,7 @@ module.exports = function register(ctx) {
     // 旧的主机地址（#677）：已结束实例给一张说明卡，不再渲染主机页（没有曲线、任务表与停止按钮）
     const hpDown = page(C, "#/host/colab-l4-down"); clean(hpDown, "ephemeral #/host/colab-l4-down");
     has(hpDown, "这台临时实例已结束"); has(hpDown, "L4 高内存"); has(hpDown, "意外掉线"); has(hpDown, "中断的任务：colab_lost_1");
-    has(hpDown, "/content/drive/MyDrive/labmon/proj-a/runs/colab_lost_1"); has(hpDown, "我的 Colab → 近期使用情况");
+    has(hpDown, "/content/drive/MyDrive/labmon/proj-a/runs/colab_lost_1"); has(hpDown, 'href="#/colab"');
     ok(!hpDown.includes("<svg class=\"spark\"") && !hpDown.includes("Colab 运行时"), "已结束实例不再渲染主机页");
     const hpRel = page(C, "#/host/colab-l4-rel"); clean(hpRel, "ephemeral #/host/colab-l4-rel");
     has(hpRel, "这台临时实例已结束"); has(hpRel, ">已释放</span>"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
@@ -144,44 +142,33 @@ module.exports = function register(ctx) {
     const meUser = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "public", entry_name: "公网",
                     own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"],
                     colab: {balance: 85.5, rate: 1.96, active: 1}};
-    const A = mkCtx(ovSrc, S, {hash: "#/hosts/colab", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
+    const A = mkCtx(ovSrc, S, {hash: "#/colab", filename: "overview.js", path: "/pfx/", fetch: fakeFetch, me: meUser});
     A.RR = RR;
-    page(A, "#/hosts/colab");
+    page(A, "#/colab");
     await new Promise(r => setTimeout(r, 0));
     const meHtml = el(A, "view").innerHTML;
-    clean(meHtml, "#288/#395 我的 Colab 聚合与近期用量");
-    has(meHtml, "本人在线 Colab 实例");
-    has(meHtml, "个人付费算力，不计入组内份额");
-    has(meHtml, 'data-hcard="colab"', "我的 Colab 必须复用唯一主机卡组件 hostCard");
-    has(meHtml, "Colab T4 #1"); has(meHtml, ">临时实例</span>"); has(meHtml, "约 1.96 CU/hr"); has(meHtml, "Google Drive 剩 12.4G");
-    has(meHtml, "剩 85.5 CU · 1.96 CU/hr");
-    has(meHtml, 'data-go="#/host-drw/colab-t4-01"');
-    has(meHtml, 'data-ephstop="open"');
-    // #395：彻底移除无头 CLI 接入命令块，原地替换为近期使用情况图表与实例明细
-    ok(!meHtml.includes("google-colab-cli 无头接入"), "我的 Colab 不应再显示 google-colab-cli 无头接入命令块");
+    clean(meHtml, "#288/#395/#1173 Colab 独立页与实例操作");
+    has(meHtml, 'class="card pool-card colab-pool-card"', "Colab 页应复刻最新版 .card.pool-card");
+    has(meHtml, "Colab T4 #1");
+    has(meHtml, "剩 85.5 CU");
+    ok(!meHtml.includes("google-colab-cli 无头接入"), "Colab 页不应再显示 google-colab-cli 无头接入命令块");
     ok(!meHtml.includes("data-colabproj"), "不应再有 Colab 接入项目下拉");
-    ok(!meHtml.includes("api/client/ephemeral.py"), "不应再在我的 Colab 放 labmon_ephemeral.py 下载按钮");
-    has(meHtml, "近期使用情况");
-    has(meHtml, "近 7 天"); has(meHtml, "近 30 天");
-    has(meHtml, "6.5</b> 卡·时"); has(meHtml, "14.8</b> CU"); has(meHtml, "另 0.5 卡·时未计入速率");
-    has(meHtml, 'class="colab-usage-chart"');
-    has(meHtml, 'class="colab-bar-fill"');
-    ok(!meHtml.includes('class="colab-usage-svg"'), "柱状图应改用纯 CSS Flex 实现，不再使用等比拉伸 SVG");
-    // #677：用量明细按规格一行，下一行列各项目用了多久、多少 CU；不再按实例名列
-    has(meHtml, 'class="ulist colab-usage-specs"'); has(meHtml, "规格 <b>2</b> 种"); has(meHtml, "实例运行 <b>7</b> 小时");
-    has(meHtml, "<b>T4</b> <span class=\"badge b-ok\">在线 1 台</span>"); has(meHtml, "<b>L4 高内存</b>");
-    has(meHtml, "proj-b</a> 2 小时 · 约 4 CU"); has(meHtml, "约 4.82 CU（另 0.5 小时未计速率）");
-    ok(!meHtml.includes("colab-usage-insts"), "用量不应再按实例列");
-    ok(calls.some(([u]) => u === "api/ephemeral/usage?days=7"), "进入我的 Colab 应自动请求近 7 天用量");
-    // 切换近 30 天应请求 api/ephemeral/usage?days=30 并刷新汇总与柱状图
-    await run(A, `accAct("colab-days", {days: "30"})`);
-    await new Promise(r => setTimeout(r, 0));
-    ok(calls.some(([u]) => u === "api/ephemeral/usage?days=30"), "切换近 30 天应请求 api/ephemeral/usage?days=30");
-    has(el(A, "view").innerHTML, "14.5</b> 卡·时");
-    has(el(A, "view").innerHTML, "28.4</b> CU");
-    // 恶意字符串在用量实例明细里必须全部转义
-    run(A, `ACC.colabUsage = {...ACC.colabUsage, specs: [{spec: "T4" + ${JSON.stringify(BAD)}, accel: "T4", hours: 1, gpu_hours: 1, cu: 2, unrated_hours: 0, jobs_done: 1, jobs_failed: 0, jobs_running: 0, online: 0, projects: [{id: "p" + ${JSON.stringify(BAD)}, hours: 1, gpu_hours: 1, cu: 2, unrated_hours: 0, jobs: 1}], last_active: D.generated}]}; render(false);`);
-    clean(el(A, "view").innerHTML, "#395 evil usage");
+    ok(!meHtml.includes("api/client/ephemeral.py"), "不应再在 Colab 页放 labmon_ephemeral.py 下载按钮");
+    has(meHtml, 'data-ephstop="open" data-host="colab-t4-01" data-where="colab"');
+    await run(A, 'ephStopAct("open", {host:"colab-t4-01", where:"colab"})');
+    has(el(A, "view").innerHTML, "确认停止");
+    ok(!calls.some(([u]) => u.endsWith("/stop")), "手工释卡首击不得停机");
+    // 让后续概览轮询与替换后的实例保持一致。
+    S.hosts.find(h => h.id === "colab-t4-01").instance_id = "i-new";
+    run(A, 'D.hosts.find(h => h.id === "colab-t4-01").instance_id = "i-new"');
+    await run(A, 'ephStopAct("go", {host:"colab-t4-01", where:"colab"})');
+    ok(!calls.some(([u]) => u.endsWith("/stop")), "旧确认不能停止同名新实例");
+    await run(A, 'ephStopAct("open", {host:"colab-t4-01", where:"colab"})');
+    await run(A, 'ephStopAct("go", {host:"colab-t4-01", where:"colab"})');
+    ok(calls.some(([u, b]) => u.endsWith("/stop") && b.instance_id === "i-new"), "须带已确认的实例编号");
+    ok(calls.filter(([u]) => u.endsWith("/stop")).length === 1, "手工释卡确认后只发一次");
+    run(A, 'D.hosts.find(h => h.id === "colab-t4-01").want_stop = false');
+    calls.length = 0;
     // 主机详情页：有写权限在线 Colab 实例显示停止按钮，二次确认后调用 POST api/ephemeral/colab-t4-01/stop 并切换为等待生效禁用态
     const hp = page(A, "#/host/colab-t4-01");
     clean(hp, "#288 主机页停止按钮");
@@ -197,9 +184,6 @@ module.exports = function register(ctx) {
     const hpDown = page(A, "#/host/colab-l4-down");
     ok(!hpDown.includes('data-ephstop="open"'), "已结束 Colab 实例不应显示停止按钮");
     has(hpDown, 'data-ephclean="open"');
-    has(meHtml, "刚结束的临时实例");
-    has(meHtml, "<span>约 4.82 CU/hr</span>", "我的 Colab 已结束实例行也应显示 CU/hr");
-    has(meHtml, 'data-ephclean="open-all"');
     run(A, `ephCleanAct("open", {host: "colab-l4-down", where: "host"});`);
     has(el(A, "view").innerHTML, "确认清除");
     has(el(A, "view").innerHTML, "保留 30 天用量历史");
@@ -245,19 +229,18 @@ module.exports = function register(ctx) {
     nextSnap.my_colab = {...S0.my_colab, balance: 71.2, rate: 2.4, active: 2};
     await run(C, "poll()");
     has(el(C, "view").innerHTML, "71.2 CU");
-    has(el(C, "view").innerHTML, "2.4 CU/hr");
     ok(run(C, "ME.colab.balance") === 71.2 && run(C, "ME.colab.rate") === 2.4, "poll 应同步更新 ME.colab");
-    // 2) 另一端清空个人摘要（D.my_colab 消失）：poll() 自动隐藏摘要条并同步清空 ME.colab / ACC.me.colab 缓存
+    // 2) 另一端清空个人摘要（D.my_colab 消失）：poll() 自动清空 ME.colab / ACC.me.colab 缓存
     run(C, "ACC.me = {...ME};");
     delete nextSnap.my_colab;
     await run(C, "poll()");
-    ok(!el(C, "view").innerHTML.includes('class="card colab-bar"'), "无 my_colab 时总览应自动隐藏 Colab 摘要条");
+    ok(!el(C, "view").innerHTML.includes('class="card colab-bar"'), "无 my_colab 时总览不应渲染独立 .colab-bar");
     ok(run(C, "ME.colab?.balance === null && ME.colab?.expire_at === null"), "my_colab 消失时应清空 ME.colab 缓存");
     ok(run(C, "ACC.me?.colab?.balance === null && ACC.me?.colab?.expire_at === null"), "my_colab 消失时应清空 ACC.me.colab 缓存");
-    // 3) 在「Colab」独立子页不再出现手动开关与冗余说明；保存到期日后 D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
+    // 3) 在「Colab」一级页（含旧路由 #/hosts/colab 重定向）不显示旧开关与冗余文字
     const colabSub = page(C, "#/hosts/colab");
-    ok(!colabSub.includes("colab-toggle") && !colabSub.includes("开启总览摘要") && !colabSub.includes("关闭总览摘要"), "Colab 子页不应再显示手动开关");
-    ok(!colabSub.includes("关闭时总览完全隐藏") && !colabSub.includes("也不替你抢卡"), "Colab 子页不应再显示冗余说明文字");
+    ok(!colabSub.includes("colab-toggle") && !colabSub.includes("开启总览摘要") && !colabSub.includes("关闭总览摘要"), "Colab 页不应再显示手动开关");
+    ok(!colabSub.includes("关闭时总览完全隐藏") && !colabSub.includes("也不替你抢卡"), "Colab 页不应再显示冗余说明文字");
     savedColab = {balance: null, rate: null, active: null, updated: null, expire_at: null};
     await run(C, 'accPost("ephemeral/colab", {expire_at: "2026-12-28"}, "colab", "me", j => { if (j?.colab) { ME = {...ME, colab: j.colab}; D.my_colab = j.colab; } poll(); })');
     ok(run(C, "D.my_colab?.expire_at") === "2026-12-28", "保存到期日后应即时同步 D.my_colab");
@@ -307,58 +290,31 @@ module.exports = function register(ctx) {
     ok(lotItems.includes("90 天到期"), "推算批次的悬停应写明按发放 + 90 天推算");
     ok(!run(C, 'colabStatItems({balance: 5, pre_open: false, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("过期"), "记账前余额用完后手填日期不再提醒");
     ok(run(C, 'colabStatItems({balance: 5, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("已过期"), "还没开始记账时仍按手填日期提醒");
-    ok(!run(C, 'myColabBody({colab: {balance: 5, pre_open: false}}, "me")').includes("accolabexp"), "记账前余额用完后不显示补录到期日");
-    // #775 复审回归：「主机 → Colab」顶部 summaryStrip 必须经 colabExpireFor 与 colabStatItems 保持同口径（next_lot 优先、pre_open 门控、bad/warn 着色）
-    const ctLot = run(C, '(() => { const prev = ACC.me; ACC.me = {colab: {balance: 120, next_lot: {cu: 100, exp_date: "2000-01-01", pre: false}, pre_open: false, expire_at: "2099-01-01"}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
-    has(ctLot, "额度到期", "#/hosts/colab 摘要条存在 next_lot 时必须展示额度到期");
-    has(ctLot, "最近一批约 100 CU 已过期", "#/hosts/colab 摘要条应按 next_lot 口径渲染");
-    has(ctLot, 'class="fs bad"', "已过期批次在摘要条应标 bad 告警色");
-    const ctPreClosed = run(C, '(() => { const prev = ACC.me; ACC.me = {colab: {balance: 5, pre_open: false, expire_at: "2000-01-01"}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
-    ok(!ctPreClosed.includes("额度到期"), "pre_open=false 且无 next_lot 时摘要条不应展示手填过期日");
-    const ctWarn = run(C, '(() => { const prev = ACC.me; const d2 = new Date((D.generated + 2 * 86400) * 1000); const iso = d2.getFullYear() + "-" + String(d2.getMonth() + 1).padStart(2, "0") + "-" + String(d2.getDate()).padStart(2, "0"); ACC.me = {colab: {balance: 40, expire_at: iso, drive: {total_gb: 100, free_gb: 10}}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
-    has(ctWarn, 'class="fs warn"', "3 天内到期与高占比 Drive 在摘要条应标 warn");
-    has(ctWarn, "已用 90%", "仅给 free_gb 时 Drive 摘要条应按 colabDriveMetrics 反推已用百分比");
-    // 打开总览：管理按钮指向右侧抽屉 #/colab
+    ok(!run(C, '(() => { const prev = D.my_colab; D.my_colab = {balance: 5, pre_open: false}; CED = null; const h = colabEditDrawer("colab:alice"); CED = null; D.my_colab = prev; return h; })()').includes('data-cedf="expire_at"'), "记账前余额用完后编辑抽屉不显示手动补录到期日");
+    // #775/#1173 复审回归：Colab 一级页头部到期口径与 colabExpireFor / colabStatItems 保持同源（next_lot 优先、pre_open 门控、bad/warn 着色）
+    const ctLot = run(C, '(() => { const prev = D.my_colab; D.my_colab = {balance: 120, next_lot: {cu: 100, exp_date: "2000-01-01", pre: false}, pre_open: false, expire_at: "2099-01-01"}; const h = colabPage(); D.my_colab = prev; return h; })()');
+    has(ctLot, "最近一批约 100 CU 已过期", "Colab 池卡应按 next_lot 口径渲染已过期批次");
+    has(ctLot, 'class="colab-exp-bad"', "已过期批次应标 bad 告警色");
+    const ctPreClosed = run(C, '(() => { const prev = D.my_colab; D.my_colab = {balance: 5, pre_open: false, expire_at: "2000-01-01"}; const h = colabPage(); D.my_colab = prev; return h; })()');
+    ok(!ctPreClosed.includes("已过期"), "pre_open=false 且无 next_lot 时不应展示手填过期日");
+    // 总览 .hpool-strip 直达一级页面 #/colab；点击编辑打开 #/colab/edit/<pool_id> 右侧抽屉
     const homeHtml = page(C, "#/");
-    has(homeHtml, 'data-drw="#/colab"');
-    // 打开右侧抽屉 #/colab：停留在总览页，按需加载 /api/me，渲染完整共用主体
-    run(C, 'nav("#/colab")');
+    has(homeHtml, 'href="#/colab"');
+    const colabHtml = page(C, "#/colab");
+    clean(colabHtml, "#386/#1173 #/colab page");
+    has(colabHtml, "85.5 CU");
+    has(colabHtml, 'data-drw="#/colab/edit/colab%3Aalice"');
+    run(C, 'nav("#/colab/edit/colab%3Aalice")');
     await new Promise(r => setTimeout(r, 0));
-    ok(calls.some(([u]) => u === "api/me"), "首次打开 #/colab 抽屉应按需请求 api/me");
-    ok(run(C, 'DKEY') === "colab:", "抽屉 DKEY 应为 colab:");
-    ok(el(C, "drw").classList.contains("on"), "打开 #/colab 后抽屉应展开");
+    ok(run(C, 'DKEY') === "colabedit:colab:alice", "抽屉 DKEY 应为 colabedit:colab:alice");
+    ok(el(C, "drw").classList.contains("on"), "打开编辑抽屉后抽屉应展开");
     const drwHtml = el(C, "drwp").innerHTML;
-    clean(drwHtml, "#386 #/colab drawer");
-    has(drwHtml, "我的 Colab"); has(drwHtml, 'id="accolabexp"'); has(drwHtml, "记账前余额到期日");
-    ok(!drwHtml.includes("colab-toggle") && !drwHtml.includes("开启总览摘要") && !drwHtml.includes("关闭总览摘要"), "抽屉内不应再显示手动开关按钮");
-    ok(!drwHtml.includes("关闭时总览完全隐藏") && !drwHtml.includes("也不替你抢卡"), "抽屉内不应再显示冗余说明");
-    has(drwHtml, "85.5 CU"); has(drwHtml, "约 1.96 CU/hr"); has(drwHtml, "约 4.82 CU/hr");
-    ok(!drwHtml.includes("google-colab-cli 无头接入"), "抽屉内不应再显示无头 CLI 接入命令块");
-    has(drwHtml, "近期使用情况"); has(drwHtml, 'class="colab-usage-chart"'); has(drwHtml, 'class="colab-bar-fill"');
-    ok(!drwHtml.includes('class="colab-usage-svg"'), "抽屉内柱状图应复用纯 CSS Flex 实现");
-    has(drwHtml, 'data-ephstop="open"'); has(drwHtml, 'data-ephclean="open"');
-    // #519：近期用量按 60s TTL + ETag 刷新，快照生成时间戳每 15s 变化时不强刷，超 TTL 后自动刷新
-    const usageCallsBefore = calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length;
-    run(C, "D.generated += 15; render(false);");
-    await new Promise(r => setTimeout(r, 0));
-    ok(calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length === usageCallsBefore, "TTL 内快照更新不应强刷近期用量");
-    run(C, "ACC.colabUsageAt.ts -= COLAB_USAGE_TTL_MS + 1000; render(false);");
-    await new Promise(r => setTimeout(r, 0));
-    ok(calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length > usageCallsBefore, "超过 TTL 后保持打开的抽屉应自动刷新近期用量");
-    // 抽屉内停机与清理使用 where="colab"
-    run(C, 'ephStopAct("open", {host: "colab-t4-01", where: "colab"})');
-    has(el(C, "drwp").innerHTML, "确认停止");
-    await run(C, 'ephStopAct("go", {host: "colab-t4-01", where: "colab"})');
-    ok(calls.some(([u]) => u === "api/ephemeral/colab-t4-01/stop"), "抽屉内应能发起远程停机");
-    has(el(C, "drwp").innerHTML, "已下发停止，30 秒内生效");
-    run(C, 'ephCleanAct("open", {host: "colab-l4-rel", where: "colab"})');
-    has(el(C, "drwp").innerHTML, "确认清除");
-    await run(C, 'ephCleanAct("go", {host: "colab-l4-rel", where: "colab"})');
-    ok(calls.some(([u, b]) => u === "api/ephemeral/cleanup" && b?.host_id === "colab-l4-rel"), "抽屉内应能清理已结束实例");
-    ok(!run(C, 'D.ephemeral_ended.some(e => e.id === "colab-l4-rel")'), "抽屉内清除后应立即从刚结束的记录里移除");
-    // 关闭抽屉回到总览
+    clean(drwHtml, "#386/#1173 colabEditDrawer");
+    has(drwHtml, "编辑 Colab 池");
+    has(drwHtml, "互信成员管理");
+    has(drwHtml, "Google Drive 原生共享目录提示");
     run(C, "closeDrw()");
-    ok(run(C, "DKEY") === null && !el(C, "drw").classList.contains("on"), "closeDrw 应关闭 #/colab 抽屉");
+    ok(run(C, "DKEY") === null && !el(C, "drw").classList.contains("on"), "closeDrw 应关闭编辑抽屉");
   });
   ta("overview", "#453 服务器子页顶栏选项卡去重、Colab PC 宽屏卡片化与独立主机/Colab 就地右侧详情抽屉", async () => {
     const S = JSON.parse(JSON.stringify(OV));
@@ -415,10 +371,11 @@ module.exports = function register(ctx) {
     const Adm = mkCtx(ovSrc, S, {hash: "#/hosts/scm", filename: "overview.js", path: "/pfx/", fetch: mkFetch(true), me: ADMIN_ME});
     page(Adm, "#/hosts/scm");
     const topScm = el(Adm, "top").innerHTML;
-    has(topScm, 'class="ftabs"'); has(topScm, ">全部<"); has(topScm, ">平台服务器<"); has(topScm, ">独立主机<"); has(topScm, ">Colab<");
+    has(topScm, 'class="ftabs"'); has(topScm, ">全部<"); has(topScm, ">平台服务器<"); has(topScm, ">独立主机<");
+    ok(!topScm.includes(">Colab<"), "#1173 主机页子标签应精简为 3 个，Colab 迁至侧边栏一级核心区");
     ok(!topScm.includes('data-drw="#/ext/new"'), "平台服务器子标签顶栏应隐藏 + 接入主机");
-    page(Adm, "#/hosts/colab");
-    ok(!el(Adm, "top").innerHTML.includes('data-drw="#/ext/new"'), "Colab 子标签顶栏应隐藏 + 接入主机");
+    page(Adm, "#/colab");
+    ok(!el(Adm, "top").innerHTML.includes('data-drw="#/ext/new"'), "Colab 一级页顶栏应隐藏 + 接入主机");
     for (const r of ["#/hosts", "#/hosts/custom"]) {
       page(Adm, r);
       has(el(Adm, "top").innerHTML, 'data-drw="#/ext/new"', `${r} 顶栏应显示 + 接入主机`);
@@ -441,20 +398,18 @@ module.exports = function register(ctx) {
     ok(!el(Usr, "top").innerHTML.includes('class="ftabs"'), "普通用户进入 #/disk 顶栏不应有选项卡");
     page(Usr, "#/hosts");
     const usrHostsTop = el(Usr, "top").innerHTML;
-    has(usrHostsTop, ">全部<"); has(usrHostsTop, ">独立主机<"); has(usrHostsTop, ">Colab<");
+    has(usrHostsTop, ">全部<"); has(usrHostsTop, ">独立主机<");
+    ok(!usrHostsTop.includes(">Colab<"), "普通用户主机页子标签也不应含 Colab");
     ok(!usrHostsTop.includes(">平台服务器<"), "普通用户名下无平台服务器时选项卡栏应自动隐藏平台服务器");
-    // 3. Colab 独立子页 PC 宽屏卡片化分区 + 复用唯一主机卡
+    // 3. Colab 一级页复刻 .card.pool-card（旧路由 #/hosts/colab 自动重定向至 #/colab）
     page(Usr, "#/hosts/colab");
     await new Promise(r => setTimeout(r, 0));
     const colabPageHtml = el(Usr, "view").innerHTML;
-    clean(colabPageHtml, "#453 Colab 独立页");
-    has(colabPageHtml, 'class="colab-page"');
-    has(colabPageHtml, "colab-overview-card");
-    has(colabPageHtml, "colab-inst-card");
-    has(colabPageHtml, "colab-usage-card");
-    has(colabPageHtml, 'class="colab-usage-chart"');
-    has(colabPageHtml, 'data-go="#/host-drw/colab-t4-live"');
-    // 4. Colab 在线实例卡片就地弹出统一主机抽屉，关闭回原页 #/hosts/colab
+    clean(colabPageHtml, "#453/#1173 Colab 一级页");
+    has(colabPageHtml, 'class="card pool-card colab-pool-card"');
+    has(colabPageHtml, 'class="pool-ws-grid"');
+    has(colabPageHtml, "pool-racks-fold");
+    // 4. Colab 在线实例就地弹出统一主机抽屉，关闭回原页 #/colab
     run(Usr, 'nav("#/host-drw/colab-t4-live")');
     ok(el(Usr, "drw").classList.contains("on"), "点击 Colab 实例应打开右侧详情抽屉");
     const colabDrw = el(Usr, "drwp").innerHTML;
@@ -463,7 +418,7 @@ module.exports = function register(ctx) {
     has(colabDrw, 'href="#/host/colab-t4-live"'); has(colabDrw, "打开完整主机页");
     has(colabDrw, 'data-ephstop="open"');
     run(Usr, "closeDrw()");
-    ok(Usr.location.hash === "#/hosts/colab", "关闭 Colab 实例抽屉应留在 #/hosts/colab：" + Usr.location.hash);
+    ok(Usr.location.hash === "#/colab", "关闭 Colab 实例抽屉应留在 #/colab：" + Usr.location.hash);
     // 5. 独立主机并入总览，点击卡片主体就地弹出统一主机抽屉：管理员可见 users 授权与编辑，普通用户对公共机脱敏且隐藏无权按钮
     page(Adm, "#/");
     await new Promise(r => setTimeout(r, 10));
@@ -613,47 +568,28 @@ module.exports = function register(ctx) {
     const rB = run(C, `colabSyncStale({balance: 85.5, rate: 1.96, active: 1, updated: ${now - 1800}, sync_stale: {reason: "age", age_s: 1800}})`);
     ok(rB && rB.stale && rB.reason === "age" && rB.tip.includes("已过 30 分钟"), "sync_stale.reason=age 应写距上次同步多久");
 
-    // 2) 总览 .colab-bar：保留余额（hover 注明时间），弱化隐藏过期速率与活跃数
+    // 2) 总览 .hpool-strip 与 #/colab 过时态：保留余额，隐藏过时速率并提示刷新
     const homeHtml = page(C, "#/");
     clean(homeHtml, "#520 home stale");
-    has(homeHtml, "剩余 <b>85.5 CU</b>");
-    has(homeHtml, "数据已过时 · 运行 <code>labmon colab sync</code> 刷新");
-    has(homeHtml, "上次同步于");
-    ok(!homeHtml.includes("速率 <b>1.96 CU/hr</b>"), "过时态总览 .colab-bar 不应粗体展示过期速率");
-    ok(!homeHtml.includes("活跃 <b>1</b> 台"), "过时态总览 .colab-bar 不应粗体展示过期活跃数");
-
-    // 3) #/colab 抽屉与 #/hosts/colab 子页及标题徽标同步弱化
-    page(C, "#/");
-    const dHtml = drw(C, "#/colab");
-    clean(dHtml, "#520 drawer stale");
-    has(dHtml, "数据已过时 · 运行 <code>labmon colab sync</code> 刷新");
-    has(dHtml, 'class="badge b-mute"');
-    has(dHtml, "剩 85.5 CU · 数据已过时");
-    ok(!dHtml.includes("剩 85.5 CU · 1.96 CU/hr"), "过时态抽屉标题徽标不应展示过期速率");
-    ok(!dHtml.includes("速率 <b>1.96 CU/hr</b>"), "过时态抽屉主体不应粗体展示过期速率");
-
-    const subHtml = page(C, "#/hosts/colab");
-    clean(subHtml, "#520 fleet/colab stale");
+    has(homeHtml, "85.5 CU");
+    const subHtml = page(C, "#/colab");
+    clean(subHtml, "#520 colab stale");
     has(subHtml, "数据已过时 · 运行 <code>labmon colab sync</code> 刷新");
     has(subHtml, "剩 85.5 CU · 数据已过时");
-    ok(!subHtml.includes("剩 85.5 CU · 1.96 CU/hr"), "过时态子页标题徽标不应展示过期速率");
-    ok(!subHtml.includes("活跃 <b>1</b> 台"), "过时态子页主体不应粗体展示过期活跃数");
+    ok(!subHtml.includes("1.96/h"), "过时态不应展示过期速率");
 
-    // 4) 重新 labmon colab sync 归零后立即恢复正常展示（总览、抽屉、子页一致）
+    // 3) 重新 labmon colab sync 归零后立即恢复正常展示
     const freshColab = {balance: 82.0, rate: 0, active: 0, updated: now, expire_at: "2026-12-15", last_ended_at: tEnd};
     run(C, `D.my_colab = ${JSON.stringify(freshColab)}; ME = {...ME, colab: ${JSON.stringify(freshColab)}}; ACC.me = {...ME};`);
-    const homeOk = page(C, "#/");
-    clean(homeOk, "#520 home recovered");
-    has(homeOk, "剩余 <b>82 CU</b>");
-    has(homeOk, "速率 <b>0 CU/hr</b>");
-    has(homeOk, "活跃 <b>0</b> 台");
-    ok(!homeOk.includes("数据已过时"), "归零同步后总览不应再提示数据已过时");
+    const colabOk = page(C, "#/colab");
+    clean(colabOk, "#520 colab recovered");
+    has(colabOk, "剩 82.0 CU");
+    ok(!colabOk.includes("数据已过时"), "归零同步后不应再提示数据已过时");
 
     const subOk = page(C, "#/hosts/colab");
-    clean(subOk, "#520 fleet/colab recovered");
-    has(subOk, 'class="badge b-ok"');
-    has(subOk, "剩 82 CU · 0 CU/hr");
-    ok(!subOk.includes("数据已过时"), "归零同步后子页标题徽标应恢复正常");
+    clean(subOk, "#520 colab recovered redirect");
+    has(subOk, "剩 82.0 CU");
+    ok(!subOk.includes("数据已过时"), "归零同步后重定向到 #/colab 也不应再提示数据已过时");
   });
 
   t("overview", "#561 临时主机 24h 参考释放屏障、时间线图例与悬停文案（工作台 + 项目页）", () => {
@@ -954,10 +890,10 @@ module.exports = function register(ctx) {
 
     // 1. 无 drive 数据空态
     const C0 = mkCtxColab(null);
-    const h0 = page(C0, "#/hosts/colab");
+    const h0 = page(C0, "#/colab");
     clean(h0, "#736 drive 空态");
     has(h0, "Google Drive");
-    has(h0, "尚未同步 Google Drive 额度");
+    has(h0, "尚未同步本池 Google Drive 空间摘要");
     has(h0, "--scan-drive");
 
     // 2. 仅 about 额度（无 scan、有回收站可清理）
@@ -993,9 +929,9 @@ module.exports = function register(ctx) {
       ],
     };
     const C2 = mkCtxColab(driveFull);
-    const h2 = page(C2, "#/hosts/colab");
-    clean(h2, "#736 drive full 子页");
-    has(h2, 'data-storage-card="card"', "应复用唯一 storageOverviewCard 组件");
+    const h2 = page(C2, "#/colab");
+    clean(h2, "#736 drive full 一级页");
+    has(h2, 'data-storage-card="inline"', "应复用唯一 storageOverviewCard 组件");
     has(h2, "全盘扫描");
     has(h2, 'data-storage-trend="1"', "应展示近 30 天容量走势折线图");
     has(h2, "42.0 GiB → <b>68.4 GiB</b>");
@@ -1011,12 +947,8 @@ module.exports = function register(ctx) {
     // 所有表格必须包裹在 .scroll 内（移动端防溢出）
     const tblPos = h2.indexOf("storage-bktbl");
     ok(tblPos > 0 && h2.slice(Math.max(0, tblPos - 120), tblPos).includes('class="scroll"'), "Drive 分布表必须包裹在 .scroll 内");
-    // 右侧抽屉 #/colab 同样渲染紧凑版 Drive 存储块
-    const d2 = drw(C2, "#/colab");
-    clean(d2, "#736 drive full 抽屉");
-    has(d2, 'data-storage-card="inline"');
-    has(d2, "全盘扫描");
-    has(d2, "回收站占用 <b>6.2 GiB</b>");
+    // 单人池底部 Google Drive 折叠条同样复用 storageOverviewCard（inline）
+    has(h2, 'data-storage-card="inline"');
 
     // 4. labmon_only 降级口径：仅扫描 labmon/ + 反推 Drive 其他 + --scan-drive 重扫提示
     const driveDegraded = {
@@ -1073,7 +1005,502 @@ module.exports = function register(ctx) {
     driveEvil.remote = "gd" + BAD;
     driveEvil.scan.projects["p" + BAD] = 3.2;
     const CE = mkCtxColab(driveEvil);
-    clean(page(CE, "#/hosts/colab"), "#736 drive evil 子页");
-    clean(drw(CE, "#/colab"), "#736 drive evil 抽屉");
+    clean(page(CE, "#/colab"), "#736 drive evil 一级页");
+  });
+
+  ta("overview", "#1173 统一 Colab 独立页（#/colab）：真实后端契约、单人/3人多人池、#1167趋势单成员过滤、真实字节Drive与离池残留、编辑抽屉脏字段/订阅校验、抢卡状态机与纯文本尾日志", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const calls = [];
+    let pendingLog;
+    let logResp = {ok: true, text: "epoch 1/10 <img src=x onerror=alert(1)>\nepoch 2/10 loss=0.31", lines: 2, online: true, source: "live", truncated: false};
+    const fakeFetch = async (u, o) => {
+      ok(!u.split("?")[0].includes("colab%3A"), "所有 Colab 池接口路径绝不可把 colab: 编码为 colab%3A：" + u);
+      const body = o?.body ? JSON.parse(o.body) : null;
+      calls.push([u, body]);
+      if (u.startsWith("api/queue/log?")) {
+        const data = pendingLog || structuredClone(logResp);
+        return {ok: true, status: 200, json: async () => data};
+      }
+      if (u === "api/hosts/external/candidates") {
+        return {ok: true, status: 200, json: async () => ({candidates: [{name: "amy", person: "OWNER"}, {name: "bob", person: "PERSON3"}, {name: "carol", person: "CAROL"}]})};
+      }
+      if (u === "api/colab/pools/colab:boss/host") {
+        return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:boss"])};
+      }
+      if (/^api\/colab\/pools\/colab:[^/]+\/(config|members\/add|members\/remove|provider\/token|adopt|grab\/(pause|resume|cancel|reconcile))$/.test(u)) {
+        return {ok: true, status: 200, json: async () => ({ok: true, token: u.endsWith("/provider/token") ? "lmcp_demo_once" : undefined})};
+      }
+      if (["api/queue/kill", "api/queue/move", "api/queue/rm", "api/ephemeral/colab"].includes(u)) {
+        return {ok: true, status: 200, json: async () => ({ok: true})};
+      }
+      if (u === "overview.json" || u.startsWith("overview.json?")) {
+        return {ok: true, status: 200, json: async () => structuredClone(snap)};
+      }
+      throw new Error("未预期的测试请求 URL：" + u);
+    };
+    const admMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: admMe});
+    C.RR = RR;
+
+    // 1. 侧边栏一级核心区精确顺序：总览 → 主机 → 算力池 → Colab → 共享盘，含红点聚合
+    const sideHtml = el(C, "side").innerHTML;
+    const navLabels = [...sideHtml.matchAll(/<div class="top1">([\s\S]*?)<\/div>/g)][0][1];
+    const iHome = navLabels.indexOf('href="#/"');
+    const iHosts = navLabels.indexOf('href="#/hosts"');
+    const iPool = navLabels.indexOf('href="#/pool"');
+    const iColab = navLabels.indexOf('href="#/colab"');
+    const iDisk = navLabels.indexOf('href="#/disk"');
+    ok(iHome >= 0 && iHome < iHosts && iHosts < iPool && iPool < iColab && iColab < iDisk,
+      `侧栏核心区顺序不符：home=${iHome}, hosts=${iHosts}, pool=${iPool}, colab=${iColab}, disk=${iDisk}`);
+    has(navLabels, 'class="ct bad"', "Colab 侧栏入口应聚合异常红点");
+
+    // 2. #/colab 页面渲染：多池汇总条 + 3 人多人共享池 + 真实字节 Drive（离池残留/公共资产/回收站）+ 队列与热卡动作
+    const hColab = page(C, "#/colab");
+    clean(hColab, "#1173 管理员 #/colab 多池页");
+    has(hColab, 'class="pool-multi-bar', "同时拥有多个 Colab 池时顶部应复用 .pool-multi-bar");
+    has(hColab, "多人共享 · 3 人", "应支持任意人数（3 人）多人共享池，不写死 2 人池");
+    has(hColab, "单人池");
+    has(hColab, "⚡ 连跑 4 单", "热卡连跑多单应展示 ⚡ 连跑 N 单徽章");
+    has(hColab, "收编", "手工外部会话应提供一键收编入口");
+    has(hColab, "自动抢卡已暂停", "仅在异常时浮出 1 条 lanbar 提示条");
+    has(hColab, "已移出本池的成员残留目录", "真实字节 by_user 应识别离池残留目录");
+    has(hColab, "users/dave/", "离池成员残留提示应给出对应目录");
+    has(hColab, "28.0 GiB", "应正确将 shared 字节换算为 GiB");
+    has(hColab, "按人按笔自动拆账明细", "多人共享池底部应提供按人拆账明细表");
+    has(hColab, 'class="colab-ledger-tbl"', "拆账表必须使用独立 colab-ledger-tbl 防移动端复写共享盘列标签");
+    has(hColab, 'data-label="分摊 CU"', "拆账表单元格应带 data-label 供窄屏展示真实列名");
+    has(hColab, "尚未同步本池 Google Drive 空间摘要", "默认零值 drive_summary{at:null,shared:0,trash:0} 应展示未同步态");
+    has(hColab, "热卡待命", "warm_idle 热卡应展示热卡待命");
+    ok(!hColab.includes('data-hid="colab-l4-idle" data-managed="1"'), "warm_idle 热卡不可提供可点释卡或停单保卡");
+    has(hColab, "--pool-root", "Drive 扫描指引应包含 --pool-root 参数");
+    ok(!hColab.includes("1 位搭档") && !hColab.includes("2 人池"), "绝不可写死 1 位搭档或 2 人池");
+    for (const m of hColab.matchAll(/<table\b/g)) {
+      ok(hColab.slice(Math.max(0, m.index - 120), m.index).includes('class="scroll"'), "#1173 #/colab 中每个 table 必须包裹在 .scroll 内");
+    }
+
+    // 2b. 队列与热卡写接口真实契约（受管热卡必须带 managed=1 与 aid 才走 queue/kill；普通临时机走 ephemeral/stop）
+    const task = {cpid: "colab:boss", managed: "1", proj: "proj-a", jobs: "colab.txt", job: "exp_hot_4", aid: "att-4"};
+    for (const [act, data, url, impact] of [
+      ["kill-keep", task, "api/queue/kill", "保留实例"],
+      ["release", task, "api/queue/kill", "释放 Colab 实例"],
+      ["q-rm", {...task, job: "ablation_seed4", aid: "", jid: "103"}, "api/queue/rm", "取消排队"],
+    ]) {
+      const count = () => calls.filter(([u]) => u === url).length, prev = count();
+      await run(C, `colabPoolAct("${act}", ${JSON.stringify(data)})`);
+      ok(count() === prev, act + " 首击不能发请求");
+      has(el(C, "view").innerHTML, impact);
+      has(el(C, "view").innerHTML, 'data-cp-yes="1"');
+      await run(C, `colabPoolAct("${act}", ${JSON.stringify({...data, cpYes: "1"})})`);
+      ok(count() === prev + 1, act + " 确认后只发一次");
+      const body = calls.filter(([u]) => u === url).at(-1)[1];
+      ok(act === "q-rm" ? body.job_id === 103 : body.attempt_id === task.aid, "确认仅对指定任务生效");
+      if (act === "release") ok(calls.filter(([u]) => u === url).at(-1)[1].release, "释卡需明确请求释放");
+    }
+    const killCall = calls.find(([u]) => u === "api/queue/kill");
+    ok(killCall && killCall[1].host === "colab:boss:colab.txt" && killCall[1].release === false && killCall[1].jobs === undefined,
+      "queue/kill 必须把清单编码进 host=colab:boss:colab.txt 且不传无效 jobs 字段：" + JSON.stringify(killCall));
+    await run(C, 'colabPoolAct("q-top", {cpid: "colab:boss", proj: "proj-a", jobs: "colab.txt", job: "ablation_seed4", before: "ablation_seed3"})');
+    const mvCall = calls.find(([u]) => u === "api/queue/move");
+    ok(mvCall && mvCall[1].from_host === "colab:boss" && mvCall[1].to_host === "colab:boss" && mvCall[1].before === "ablation_seed3" && mvCall[1].to === undefined,
+      "queue/move 置顶必须传 from_host/from_jobs/to_host/to_jobs/before：" + JSON.stringify(mvCall));
+    await run(C, 'colabPoolAct("adopt", {cpid: "colab:boss", sname: "manual-l4-dev", iid: "inst-man-l4"})');
+    ok(calls.some(([u]) => u === "api/colab/pools/colab:boss/adopt"), "adopt 应命中未编码 colab: 前缀的路由");
+
+    // 3. #1167 趋势交互：多人池默认首位「成员占用」，点图例独看单成员、切 7d/30d 保持选中态
+    has(hColab, 'data-ch-tab="usage"', "多人池应提供成员占用 Tab");
+    has(hColab, 'data-ch-focus="amy"', "多人池成员占用应提供可点击成员图例按钮");
+    run(C, 'colabHistAct("focus", "colab:boss", "amy")');
+    const hFocus = el(C, "view").innerHTML;
+    clean(hFocus, "#1173 成员独看");
+    has(hFocus, 'data-ch-focus=""', "选中单成员后应出现「全部」恢复按钮");
+    has(hFocus, 'class="ph-leg-btn on"', "选中成员图例应高亮 .on");
+    has(hFocus, 'class="ph-leg-btn dim"', "其余成员图例应淡显 .dim");
+    run(C, 'colabHistAct("range", "colab:boss", "7d")');
+    ok(run(C, 'COLAB_HIST_UI["colab:boss"].focus === "amy"'), "切换 7d 时间窗应保持成员选中态");
+    run(C, 'colabHistAct("range", "colab:boss", "30d")');
+    ok(run(C, 'COLAB_HIST_UI["colab:boss"].focus === "amy"'), "切换 30d 时间窗应保持成员选中态");
+    run(C, 'colabHistAct("tab", "colab:boss", "cu")');
+    clean(el(C, "view").innerHTML, "#1173 切 CU 消耗 Tab");
+    run(C, 'colabHistAct("tab", "colab:boss", "gpu")');
+    clean(el(C, "view").innerHTML, "#1173 切 GPU Tab");
+    run(C, 'colabHistAct("tab", "colab:boss", "vram")');
+    clean(el(C, "view").innerHTML, "#1173 切 显存 Tab");
+
+    // 4. 「编辑 Colab 池」抽屉：真实启动命令、configured 令牌轮换、搜索全选并集保留既有成员、订阅半填校验与脏字段提交
+    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hEdit = el(C, "drwp").innerHTML;
+    clean(hEdit, "#1173 编辑 Colab 池抽屉");
+    has(hEdit, "编辑 Colab 池");
+    has(hEdit, 'data-upick="colab_members"', "编辑抽屉应复用多选成员选择器");
+    has(hEdit, "Google Drive 原生共享目录提示");
+    has(hEdit, "labmon colab host run --pool colab:boss", "供给端启动命令须为真实 CLI 命令 labmon colab host run --pool");
+    ok(!hEdit.includes("colab provider run"), "严禁出现不存在的 labmon colab provider run 命令");
+    has(hEdit, "轮换供给端令牌", "configured=true 时按钮应为轮换供给端令牌");
+    ok(run(C, 'CED.form.require_drive_sync === true && CED.form.expire_at === ""'),
+      "effective_require_drive_sync=true 应真实勾选；无手填 expire_at 时保持空串不塞时间戳");
+    // 取消勾选 Drive 同步应提交 require_drive_sync: false；移除成员警示应写明取消排队与停止在跑
+    run(C, 'colabEditUserPick("toggle", "bob")');
+    has(el(C, "drwp").innerHTML, "立即取消其在本池的全部排队任务、停止正在运行的任务", "移除成员警示应说明真实取消/停止后果");
+    run(C, 'colabEditUserPick("toggle", "bob")');
+    // 筛选 carol 后点全选：必须保留原有 amy、bob（取并集）
+    run(C, 'CED.pickQ = "carol"; colabEditUserPick("all", "")');
+    ok(run(C, 'CED.form.members.includes("amy") && CED.form.members.includes("bob") && CED.form.members.includes("carol")'),
+      "筛选状态下全选必须与既有成员取并集，不得误删未命中成员");
+    // 订阅只填一半时应拦截报错且保留草稿不清空
+    run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = ""; colabEditAct("save")');
+    ok(run(C, 'Boolean(CED.err && CED.err.includes("同时填写"))'), "订阅只填发放日不填月赠额应拦截报错");
+    ok(run(C, 'CED.form.sub_grant_day === "15"'), "校验报错后应保留表单草稿");
+    // 非法发放日拦截
+    run(C, 'CED.form.sub_grant_day = "35"; CED.form.sub_monthly_cu = "500"; colabEditAct("save")');
+    ok(run(C, 'Boolean(CED.err && CED.err.includes("1–31"))'), "非法发放日 35 应拦截报错");
+    // 恢复订阅并改并发上限 + 显式取消 Drive 同步 -> 有订阅无手填 expire_at 不误报错，只提交脏字段
+    run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = "500"; CED.form.max_concurrent = "4"; CED.form.require_drive_sync = false');
+    await run(C, 'colabEditAct("save")');
+    const cfgCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
+    ok(cfgCall && cfgCall[1].max_concurrent === 4 && cfgCall[1].require_drive_sync === false && Object.keys(cfgCall[1]).length === 2,
+      "编辑保存应仅提交实际修改的脏字段（含显式关闭 require_drive_sync）：" + JSON.stringify(cfgCall));
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol"), "应新增成员 carol");
+    // 令牌轮换应走 rotate（读 configured=true）
+    for (const [act, action] of [["tok-issue", "rotate"], ["tok-revoke", "revoke"]]) {
+      await run(C, `colabEditAct("${act}")`);
+      const sent = () => calls.filter(([u, b]) => u.endsWith("/provider/token") && b?.action === action).length;
+      ok(!sent(), "令牌操作不得直接提交");
+      has(el(C, "drwp").innerHTML, "旧令牌");
+      await run(C, `colabEditAct("${act}", {cpYes:"1"})`);
+      ok(sent() === 1, "确认后才可轮换或撤销");
+    }
+    await run(C, 'colabEditUserPick("toggle","bob"); colabEditAct("save")');
+    has(el(C, "drwp").innerHTML, "确认移出");
+    ok(!calls.some(([u]) => u.endsWith("/members/remove")), "移出成员首击只提示影响");
+    await run(C, 'colabEditAct("save", {cpYes:"1"})');
+    ok(calls.filter(([u,b]) => u.endsWith("/members/remove") && b.user === "bob").length === 1, "确认后移出指定成员");
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/provider/token" && b?.action === "rotate"),
+      "configured=true 时点击令牌按钮应发 rotate");
+
+    // 5. 抢卡恢复抽屉 + 全站统一尾日志抽屉（纯文本 textContent 写入 + 离线 online=false 契约 + copyText）
+    run(C, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hGrab = el(C, "drwp").innerHTML;
+    clean(hGrab, "#1173 抢卡恢复抽屉");
+    has(hGrab, "已自动暂停");
+    has(hGrab, 'data-cgrab="resume"');
+    for (const action of ["pause", "cancel"]) {
+      const url = "api/colab/pools/colab:boss/grab/" + action;
+      await run(C, `colabGrabAct("${action}", "cg-trip-1")`);
+      has(el(C, "drwp").innerHTML, 'data-cp-yes="1"');
+      ok(!calls.some(([u]) => u === url), "首次点击不能改变抢卡状态");
+      await run(C, `colabGrabAct("${action}", "cg-trip-1", "1")`);
+      ok(calls.filter(([u,b]) => u === url && b.id === "cg-trip-1").length === 1, "确认后才改变抢卡状态");
+    }
+
+    run(C, 'nav(logTailOpenHash({project: "proj-a", host: "colab:boss", jobs: "colab.txt", job: "exp_hot_4", attempt_id: "att-4"}))');
+    await new Promise(r => setTimeout(r, 20));
+    ok(run(C, 'document.getElementById("logtail-pre")?.textContent?.includes("step=120/500 loss=0.412")'),
+      "尾日志离线夹具应通过 textContent 写入 #logtail-pre");
+    run(C, 'delete D._queue_logs; logTailRefreshWork();');
+    await new Promise(r => setTimeout(r, 20));
+    const preTxt = run(C, 'document.getElementById("logtail-pre")?.textContent || ""');
+    ok(preTxt.includes("epoch 1/10 <img src=x onerror=alert(1)>"), "尾日志纯文本应经 textContent 完整保留且不执行 HTML");
+    ok(!el(C, "drwp").innerHTML.includes("<img src=x"), "尾日志容器绝不可注入未转义 HTML 标签");
+    ok(calls.some(([u]) => u.startsWith("api/queue/log?") && u.includes("attempt_id=att-4")), "尾日志抽屉应按 attempt_id 请求 /api/queue/log");
+    // 验证关闭自动滚底时刷新日志保留原 scrollTop
+    run(C, 'WLT.autoScroll = false; const pre = document.getElementById("logtail-pre"); if (pre) pre.scrollTop = 42;');
+    await run(C, 'logTailRefreshWork()');
+    ok(run(C, 'document.getElementById("logtail-pre")?.scrollTop === 42'), "关闭自动滚底后刷新应保留原 scrollTop 位置");
+    // 验证 copyText 可用且不抛 ReferenceError
+    ok(typeof run(C, 'typeof copyText') === "string" && run(C, 'typeof copyText') === "function", "common.js 应提供全局 copyText");
+    // 验证后端真实离线契约 online=false + offline_notice
+    logResp = {ok: true, text: "last line before stop", lines: 1, online: false, source: "sqlite_cache", offline_notice: "实例已释放，当前展示最后保留的日志末尾", artifact_dir: "labmon/colab-pools/boss/users/amy/proj-a/runs/exp_hot_4"};
+    await run(C, 'logTailRefreshWork()');
+    const hLogOff = el(C, "drwp").innerHTML;
+    clean(hLogOff, "#1173 尾日志离线态");
+    has(hLogOff, "实例已释放，当前展示最后保留的日志末尾", "online=false 时应展示后端 offline_notice");
+
+    let finishOld;
+    pendingLog = new Promise(resolve => { finishOld = resolve; });
+    const firstRefresh = run(C, 'logTailRefreshWork()');
+    pendingLog = null;
+    await run(C, 'logTailRefreshWork()');
+    finishOld({ok: true, text: "旧日志"});
+    await firstRefresh;
+    ok(run(C, 'WLT.data.text === "last line before stop"'), "刷新乱序不得覆盖新日志");
+    pendingLog = new Promise(resolve => { finishOld = resolve; });
+    const lastRefresh = run(C, 'logTailRefreshWork()');
+    run(C, 'nav("#/colab")');
+    finishOld({ok: true, text: "已关闭"});
+    await lastRefresh;
+    ok(run(C, 'WLT === null'), "关闭后返回的请求不得复活尾日志抽屉");
+    pendingLog = null;
+
+    // 6. 普通用户非池主视角（脱敏校验：看不到池主私密月度订阅、批次与供给端令牌按钮，仅看共享池只读详情）
+    const usrSnap = JSON.parse(JSON.stringify(snap));
+    usrSnap.colab_pools = usrSnap.colab_pools.map(p => {
+      if (p.pool_id !== "colab:boss") return p;
+      const cp = {...p, is_owner: false};
+      delete cp.subscription; delete cp.lots; delete cp.next_lot; delete cp.pre_open; delete cp.drive;
+      if (cp.provider_info) delete cp.provider_info.configured;
+      return cp;
+    });
+    const usrMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const U = mkCtx(ovSrc, usrSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: usrMe});
+    U.RR = RR;
+    const hUsr = page(U, "#/colab");
+    clean(hUsr, "#1173 普通用户 #/colab");
+    has(hUsr, "池详情", "非池主成员进入他人共享池按钮应显示「池详情」而非「编辑」");
+    ok(!hUsr.includes("2026-10-05 发放"), "非池主成员视图不得透出池主订阅批次发放日");
+    run(U, 'nav("#/colab/edit/colab%3Aboss")');
+    const hUsrDrw = el(U, "drwp").innerHTML;
+    clean(hUsrDrw, "#1173 普通用户查看共享池详情抽屉");
+    ok(!hUsrDrw.includes("生成供给端令牌") && !hUsrDrw.includes("轮换供给端令牌") && !hUsrDrw.includes('data-ced="save"'),
+      "非池主成员不得看到供给端令牌管理或保存池配置按钮");
+    run(U, 'D.colab_pools = []; colabPruneAccess(); render(false)');
+    ok(run(U, 'CED === null && !canOpenDrawer(route())'), "离池后清除编辑草稿，禁止旧路由恢复");
+    ok(run(U, '!Object.keys(COLAB_SER).some(k => k.startsWith("colab:boss:"))'), "清除离池趋势缓存");
+    ok(run(U, '!logTailVisible({project:"proj-a", host:"colab:boss"})'), "仍有项目权限也不能保留已离池的尾日志");
+    ok(run(U, 'logTailHostForJob({}, {id:"colab-push", unsupported:{job_log:"仅推送"}}) === ""'), "推模式不可点尾日志");
+  });
+
+  ta("overview", "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、GPU 顺位同步抢卡档位与 Drive 实时额度防旧扫描抬高", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const calls = [];
+    let failGrab = true, failMember = false, failSub = false;
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      calls.push([u, body]);
+      if (u === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: []})};
+      if (u === "api/colab/pools/colab:boss/host") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true, pool_id: "colab:boss", is_owner: true,
+            provider: {online: true, configured: true},
+            targets: [{accel: "T4", high_mem: false}],
+            grab: {explicit_targets: true, tasks: []},
+          }),
+        };
+      }
+      if ((failMember && u.endsWith("/members/add") && body.user === "charlie") || (failSub && u === "api/ephemeral/colab")) {
+        return {ok:false, status:503, json:async () => ({})};
+      }
+      if (u === "api/colab/pools/colab:boss/config") return {ok: true, status: 200, json: async () => ({ok: true})};
+      if (u === "api/colab/pools/colab:boss/grab/settings") {
+        if (failGrab) return {ok:false, status:503, json:async () => ({})};
+        const ts = body?.targets || [{accel: "T4", high_mem: false}];
+        return {ok: true, status: 200, json: async () => ({ok: true, targets: ts})};
+      }
+      return {ok: true, status: 200, json: async () => structuredClone(snap)};
+    };
+
+    // P2 #2：非管理员池主（alice，own=["proj-a"]）查看池中其他成员项目（proj-b）运行/排队任务时，不展示必定 403 的队列/停单/尾日志按钮，本人项目 proj-a 正常展示
+    const ownerSnap = JSON.parse(JSON.stringify(snap));
+    ownerSnap.colab_pools = [{
+      ...snap.colab_pools[0],
+      pool_id: "colab:alice", owner: "alice", label: "Alice 共享池", members: ["alice", "bob"], is_owner: true,
+      warm_cards: [{
+        host_id: "colab-b-hot", instance_id: "i-b1", session_name: "labmon-pool-alice-01",
+        accel: "A100", high_mem: true, state: "busy", reuse_count: 2,
+        project: "proj-b", jobs_name: "colab.txt", job_name: "bob_run", submitted_by: "bob", attempt_id: "att-b1",
+      }],
+      waiting: [
+        {job_id: 201, project: "proj-b", queue: "colab.txt", name: "bob_wait", user: "bob", status: "queued", state: "wait", locked: false, pool_id: "colab:alice", pool_rank: 1, since: snap.generated - 60},
+        {job_id: 202, project: "proj-a", queue: "colab.txt", name: "alice_wait", user: "alice", status: "queued", state: "wait", locked: false, pool_id: "colab:alice", pool_rank: 2, since: snap.generated - 30},
+      ],
+      waiting_total: 2,
+    }];
+    const aliceMe = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const A = mkCtx(ovSrc, ownerSnap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: aliceMe});
+    A.RR = RR;
+    const hAlice = page(A, "#/colab");
+    clean(hAlice, "#1173 P2#2 非管理员池主");
+    ok(!hAlice.includes('data-job="bob_run"'), "非管理员池主不得对他人项目运行任务渲染停单保卡/释卡按钮");
+    ok(!hAlice.includes('data-job="bob_wait"'), "非管理员池主不得对他人项目排队任务渲染置顶/取消按钮");
+    has(hAlice, 'data-cp-act="q-rm" data-cpid="colab:alice" data-proj="proj-a" data-jobs="colab.txt" data-job="alice_wait"', "非管理员池主本人项目排队任务应保留取消按钮");
+
+    // P2 #3：编辑抽屉修改 gpu_order/high_mem 时同步调用 /grab/settings，清空 gpu_order 时传 targets: null
+    const admMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project", "admin"]};
+    const B = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: admMe});
+    B.RR = RR;
+    run(B, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    run(B, 'CED.form.gpu_order = ["A100"]; CED.form.high_mem = true;');
+    await run(B, 'colabEditAct("save")');
+    ok(run(B, '!!CED.err'), "基础配置已保存但档位失败须提示");
+    failGrab = false;
+    await run(B, 'colabEditAct("save")');
+    ok(calls.filter(([u]) => u.endsWith("/config")).length === 1 && calls.filter(([u]) => u.endsWith("/grab/settings")).length === 2,
+       "重试应只补交失败的档位");
+    await run(B, 'colabEditAct("save")');
+    ok(calls.filter(([u]) => u.endsWith("/grab/settings")).length === 2, "成功后不重发");
+    const gs1 = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
+    ok(gs1 && JSON.stringify(gs1[1]?.targets) === JSON.stringify([{accel: "A100", high_mem: true}]),
+      "编辑 gpu_order/high_mem 保存应同步 POST /grab/settings 更新 targets：" + JSON.stringify(gs1));
+    has(el(B, "drwp").innerHTML, "A100(高内存)", "抽屉生效档位应立即同步为 A100(高内存)");
+    calls.length = 0;
+    run(B, 'CED.form.gpu_order = [];');
+    await run(B, 'colabEditAct("save")');
+    const gs2 = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
+    ok(gs2 && gs2[1]?.targets === null, "清空 gpu_order 保存应向 /grab/settings 传 targets: null 清除覆盖：" + JSON.stringify(gs2));
+
+    run(B, 'nav("#/colab"); nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    calls.length = 0;
+    run(B, 'CED.form.label = "新池名"');
+    await run(B, 'colabEditAct("save")');
+    ok(calls.some(([u]) => u.endsWith("/config")) && !calls.some(([u]) => u.endsWith("/grab/settings")),
+       "只改池名保留单独设置的抢卡档位");
+    has(el(B, "drwp").innerHTML, "按池配置同步抢卡档位");
+    calls.length = 0;
+    await run(B, 'colabEditAct("save")');
+    await run(B, 'colabEditAct("save")');
+    ok(!calls.some(([u]) => u.endsWith("/config")) && calls.filter(([u]) => u.endsWith("/grab/settings")).length === 1,
+       "重开后可直接同步漂移的显式档位且仅同步一次");
+
+    calls.length = 0;
+    failMember = failSub = true;
+    run(B, 'CED.form.members.push("alice", "charlie"); CED.form.expire_at = "2030-01-02"');
+    await run(B, 'colabEditAct("save")');
+    ok(run(B, '!!CED.err && CED.origMembers.includes("alice") && !CED.origMembers.includes("charlie")'), "成员逐项推进");
+    failMember = false;
+    await run(B, 'colabEditAct("save")');
+    ok(run(B, '!!CED.err && CED.origMembers.includes("charlie")'), "成员已保存，余额到期日失败");
+    failSub = false;
+    await run(B, 'colabEditAct("save")');
+    await run(B, 'colabEditAct("save")');
+    ok(calls.filter(([u]) => u.endsWith("/members/add")).length === 3, "成员失败后只补交一次");
+    ok(calls.filter(([u]) => u === "api/ephemeral/colab").length === 2, "到期日失败重试不重复写入");
+    ok(!calls.some(([u]) => u.endsWith("/grab/settings")), "后续操作不重复同步档位");
+
+    // P2 #4：实时额度 total=100, used=20, free=80，旧目录扫描合计 100 GiB -> 必须显示已用 20% 且不触发满盘告警
+    const GIB_B = 1073741824;
+    const drivePool = {
+      pool_id: "colab:boss", owner: "boss", members: ["boss", "amy"], shared: true,
+      drive: {total_gb: 100.0, used_gb: 20.0, free_gb: 80.0, trash_gb: 0.0, updated_at: snap.generated - 30},
+      drive_summary: {
+        at: snap.generated - 1800, shared: 0, trash: 0,
+        by_user: {
+          boss: {bytes: 60 * GIB_B, in_pool: true, projects: {"proj-a": 60 * GIB_B}},
+          amy: {bytes: 40 * GIB_B, in_pool: true, projects: {"proj-b": 40 * GIB_B}},
+        },
+      },
+    };
+    const hDrv = run(B, `colabPoolDriveSec(${JSON.stringify(drivePool)}, {fold: true})`);
+    clean(hDrv, "#1173 P2#4 Drive 实时额度");
+    has(hDrv, "已用 20%", "实时额度已用 20/100 GiB 必须显示已用 20%");
+    ok(!hDrv.includes("已用 100%"), "绝不可被旧目录扫描之和抬高为已用 100%");
+    ok(!hDrv.includes("b-bad") && !hDrv.includes("建议清理旧产物"), "实际仅用 20% 不应触发满盘告警");
+    has(hDrv, "进度条已按最新占比缩放", "旧扫描大于实时活跃占用时应提示按最新占比缩放");
+    const mBar = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hDrv);
+    ok(mBar && Math.abs(Number(mBar[1]) - 20) < 0.3, "总占用条宽应缩放对齐 20%，实际：" + (mBar && mBar[1]));
+  });
+
+  ta("overview", "#1173 Codex R2 4条P2：personal_pool 归属、paused 恢复入口、普通算力池共享清单 vs 直投尾日志宿主", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    const manHost = {
+      id: "colab-man-alice", label: "Alice 手工 T4", ephemeral: true, kind: "colab", personal_pool: "colab:alice",
+      accel: "T4", spec: "T4", cu_rate: 1.96, instance_id: "i-ma", project: "proj-a", started_at: snap.generated - 600, worker_up: true,
+      caps: {source: "ephemeral", link: "push", ops: ["stop"], runner: "external", home: ["ephemeral", "colab-man-alice"], disk_scan: "none", claim: false, lifetime: "ttl", deadline: true, billing: "hourly", platform_ops: "none", tenancy: "ephemeral", keepalive: "none", pool: null},
+      status: {t: snap.generated - 10, info: {gpus: [{i: 0, uuid: "G-MA", name: "Tesla T4", used: 2048, total: 15360, util: 40}], nproc: 2, cpu_quota: 2, cpu_used: 0.5, mem: {used: 2.0, limit: 12.7}}, running: [], external: [], waiting: []},
+    };
+    const otherHost = {...manHost, id: "colab-unbound", label: "未绑池实例", personal_pool: undefined};
+    const S1 = JSON.parse(JSON.stringify(snap));
+    S1.hosts = [manHost, otherHost];
+    S1.colab_pools = [{
+      ...snap.colab_pools[1],
+      pool_id: "colab:alice", owner: "alice", label: "Alice 池", members: ["alice"], shared: false, is_owner: true,
+      grab_attention: {tripped: false, needs_reconcile: false, paused: true, paused_only: true, count: 1, title: "自动申请已暂停", msg: "所有档位暂不可用，可随时恢复"},
+    }];
+    const meA = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const C1 = mkCtx(ovSrc, S1, {hash: "#/colab", filename: "overview.js", me: meA});
+    C1.RR = RR;
+    // P2 #1（单人态）：命中 personal_pool 的手工实例展示，未绑池实例绝不混入
+    const hSolo = page(C1, "#/colab");
+    clean(hSolo, "#1173 R2 P2#1 单人态");
+    has(hSolo, "Alice 手工 T4", "单人池应展示 personal_pool 匹配的手工实例");
+    ok(!hSolo.includes("未绑池实例"), "单人池绝不可混入未绑池的其他 Colab 实例");
+    // P2 #3：paused 抢卡任务呈现温和恢复提示条、入口与编辑抽屉常驻链接；侧栏不挂红色错误角标
+    has(hSolo, "自动申请已暂停");
+    has(hSolo, 'class="lanbar colab-att-bar"', "paused_only 提示条应使用温和样式而非红色 .bad");
+    has(hSolo, 'data-drw="#/colab/grab/colab%3Aalice"', "paused 提示条必须带进入抢卡抽屉的恢复入口");
+    ok(run(C1, "colabNavAlerts()") === 0, "温和 paused_only 不应触发侧栏红点告警");
+    const hHome = page(C1, "#/");
+    has(hHome, "已暂停", "总览 .hpool-strip 应区分显示「已暂停」");
+    run(C1, 'D.colab_pools[0].grab_attention = null; nav("#/colab/edit/colab%3Aalice")');
+    has(el(C1, "drwp").innerHTML, "查看自动申请状态", "编辑抽屉应提供常驻的「查看自动申请状态」兜底入口");
+    // P2 #1（扩容为 2 人共享池）：手工实例依然留在 colab:alice，绝不因加成员消失
+    run(C1, 'closeDrw(); D.colab_pools[0].members = ["alice", "bob"]; D.colab_pools[0].shared = true;');
+    const hShared = page(C1, "#/colab");
+    has(hShared, "Alice 手工 T4", "池主添加成员升级为多人共享池后，personal_pool 手工实例仍须保留");
+    ok(!hShared.includes("未绑池实例"), "多人共享池同样绝不可混入未绑池实例");
+
+    // P2 #4：普通算力池机架卡 & jobDetail & waitingTable 对共享清单传 pool:<id>，对直投传物理主机 id
+    const SP = JSON.parse(JSON.stringify(OV));
+    const eh = SP.hosts[0];
+    eh.id = "h1";
+    eh.pool_id = "p1";
+    eh.status.info.gpus = [
+      {i: 0, uuid: "GPU-SH", name: "RTX 4090", used: 8192, total: 24576, util: 80},
+      {i: 1, uuid: "GPU-DIR", name: "RTX 4090", used: 4096, total: 24576, util: 60},
+    ];
+    eh.status.shared_lists = [{pool: "p1", project: "proj-a", root: "/r", jobs: "sh.txt"}];
+    eh.status.running = [
+      {name: "sh_job", project: "proj-a", root: "/r", queue: "sh.txt", t0: SP.generated - 300, gpus: ["GPU-SH"]},
+      {name: "dir_job", project: "proj-a", root: "/r", queue: "dir.txt", t0: SP.generated - 200, gpus: ["GPU-DIR"]},
+    ];
+    SP.regs = [
+      {host: "pool:p1", queues: [{project: "proj-a", root: "/r", jobs: "sh.txt", shared: "p1"}]},
+      {host: "h1", queues: [{project: "proj-a", root: "/r", jobs: "dir.txt"}]},
+    ];
+    const CP = ovCtx(SP, RR);
+    const hRack = run(CP, '(() => { const eh0 = D.hosts[0]; const cards = poolCardStates({id: "h1", online: true, gpus: 2, free_gpus: 0}, eh0, true); return poolRackCard({id: "h1", label: "H1", online: true, gpus: 2, free_gpus: 0}, eh0, cards, null, null, true, D.generated); })()');
+    has(hRack, 'data-lt-host="pool:p1" data-lt-jobs="sh.txt" data-lt-job="sh_job"', "算力池机架卡共享清单运行任务日志必须传逻辑池 host=pool:p1");
+    has(hRack, 'data-lt-host="h1" data-lt-jobs="dir.txt" data-lt-job="dir_job"', "算力池机架卡直投运行任务日志必须传物理机 host=h1");
+    const jdSh = run(CP, 'jobDetail({...D.hosts[0].status.running[0], h: D.hosts[0]})');
+    const jdDir = run(CP, 'jobDetail({...D.hosts[0].status.running[1], h: D.hosts[0]})');
+    has(jdSh, 'data-lt-host="pool:p1"', "jobDetail 对共享清单任务必须传 host=pool:p1");
+    has(jdDir, 'data-lt-host="h1"', "jobDetail 对池内直投任务必须传物理机 host=h1");
+    // 复核边界：默认池 "pool" 不得拼成 "pool:pool"；POSIX 路径大小写敏感；跨项目同名清单绝不乱匹配
+    const defPoolH = run(CP, 'logTailHostForJob({project: "proj-a", root: "/R", queue: "sh.txt"}, {id: "h1", status: {shared_lists: [{pool: "pool", project: "proj-a", root: "/R", jobs: "sh.txt"}]}}, [])');
+    ok(defPoolH === "pool", "默认池必须解析为 pool 而非 pool:pool，实际：" + defPoolH);
+    const caseDiffH = run(CP, 'logTailHostForJob({project: "proj-a", root: "/r", queue: "sh.txt"}, {id: "h1", status: {shared_lists: [{pool: "p1", project: "proj-a", root: "/R", jobs: "sh.txt"}]}}, [])');
+    ok(caseDiffH === "h1", "POSIX 路径大小写不同不应误匹配共享清单，实际：" + caseDiffH);
+    const foreignRegH = run(CP, 'logTailHostForJob({project: "", root: "/r", queue: "sh.txt"}, {id: "h1"}, [{host: "pool:other", queues: [{project: "proj-b", root: "/r", jobs: "sh.txt", shared: "other"}]}])');
+    ok(foreignRegH === "h1", "缺少 project 时绝不可宽松匹配其他项目的同名清单，实际：" + foreignRegH);
+    // 复核边界：切主冻结 paused + submit_sent 抢卡抽屉展示 last_note、解冻按钮与发起只读核对按钮
+    const unfCalls = [];
+    const frzFetch = async (u, o) => {
+      unfCalls.push([u, o?.body ? JSON.parse(o.body) : null]);
+      if (u === "overview.json" || u.startsWith("overview.json?")) {
+        return {ok: true, status: 200, json: async () => structuredClone(SF)};
+      }
+      return {ok: true, status: 200, json: async () => ({ok: true, grab: {lease_frozen: false, tasks: []}})};
+    };
+    const SF = JSON.parse(JSON.stringify(snap));
+    SF._colab_host["colab:boss"] = {
+      ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [],
+      grab: {lease_frozen: true, tasks: [{id: "cg-frz", status: "paused", job_name: "j_frz", last_note: "主备切换已冻结整池", attempt: {submit_sent: true, refused: false}}]},
+    };
+    const CF = mkCtx(ovSrc, SF, {hash: "#/colab", filename: "overview.js", fetch: frzFetch, me: {name: "boss", role: "admin", admin: true, write: true, own: ["proj-a"]}});
+    CF.RR = RR;
+    run(CF, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const hFrz = el(CF, "drwp").innerHTML;
+    has(hFrz, "主备切换已冻结整池", "抢卡抽屉应展示 t.last_note");
+    has(hFrz, 'data-cgrab="unfreeze"', "切主冻结态应提供解除冻结按钮");
+    has(hFrz, 'data-cgrab="reconcile" data-tid="cg-frz"', "paused + submit_sent 任务应开放发起只读核对按钮");
+    await run(CF, 'colabGrabAct("unfreeze", "")');
+    ok(unfCalls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.unfreeze === true), "点击解除冻结应 POST /grab/settings {unfreeze: true}");
+    // R3 P2 #2：余额 0 + 月度订阅 + 历史手填 expire_at 且 pre_open=false 时，colabExpireFor 与 colabNavAlerts 绝不误报过期红点
+    ok(run(CF, 'colabExpireFor({balance: 0, pre_open: false, lots: [], next_lot: null, expire_at: "2020-01-01", effective_expire_at: "2020-01-01"}, D.generated) === null'),
+      "pre_open=false 且 lots 为空时 colabExpireFor 必须返回 null");
+    const S0Exp = JSON.parse(JSON.stringify(snap));
+    S0Exp.colab_pools = [{
+      ...snap.colab_pools[1], pool_id: "colab:alice", owner: "alice", balance: 0, rate: 0, active: 0,
+      pre_open: false, lots: [], next_lot: null, expire_at: "2020-01-01", effective_expire_at: null, grab_attention: null,
+    }];
+    const C0Exp = mkCtx(ovSrc, S0Exp, {hash: "#/colab", filename: "overview.js", me: meA});
+    C0Exp.RR = RR;
+    ok(run(C0Exp, "colabNavAlerts()") === 1, "余额 0 仅计 1 条低余额提醒，绝不可叠加已过期红点（应为 1 而非 2）");
+    ok(run(C0Exp, "D.colab_pools[0].balance = null; colabNavAlerts()") === 0, "无低余额且 pre_open=false 隐藏历史过期日时红点数应为 0");
   });
 };

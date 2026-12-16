@@ -34,7 +34,7 @@ from . import store as DB
 from . import util
 from .config import GIB
 from .records import log_events
-from .state import file_sig, load_json, state_dir
+from .state import file_sig, load_json, read_rows_since, state_dir
 from .worker import ops as WOPS
 from .worker import pure as WP
 
@@ -78,7 +78,7 @@ _LEGACY_COLAB_KEYS = frozenset({
     "last_ended_at", "active_at", "over_since", "over_project", "drive", "ledger",
     "drive_summary", "balance_updated", "metrics_updated",
 })
-_SHARED_PROVIDER_KEYS = ("balance", "rate", "active", "expire_at", "updated", "balance_updated", "metrics_updated")
+_SHARED_PROVIDER_KEYS = ("balance", "rate", "active", "updated", "balance_updated", "metrics_updated")
 
 _MIGRATE_LOCK = threading.Lock()
 _MIGRATED_DIR_SIG: dict[str, tuple[int, int, int] | None] = {}
@@ -949,6 +949,8 @@ def _row_to_pool(
     counts = {str(st): int(cnt) for st, cnt in j_rows}
     now = util.now()
     host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now)
+    if not is_viewer_owner:
+        host_summary["provider_info"].pop("configured", None)
     lease_cnt = conn.execute(
         "SELECT COUNT(*) FROM colab_leases WHERE pool_id = ? "
         "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
@@ -971,7 +973,8 @@ def _row_to_pool(
         "default_timeout_min": int(def_to),
         "default_max_cu": float(def_cu) if def_cu is not None else None,
         "idle_release_s": int(idle_s),
-        "require_drive_sync": bool(raw_ps.get("require_drive_sync")),
+        "require_drive_sync": raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None,
+        "effective_require_drive_sync": _pool_requires_drive_sync_from_ps(raw_ps),
         "provider_state": exposed_ps,
         "host_summary": host_summary,
         "drive_summary": drive_sum,
@@ -2727,6 +2730,29 @@ def _reconcile_attempt_cu_in_tx(
     return {"reconciled_cu": reconciled, "provisional_cu": provisional_tail, "cu_estimated": estimated_flag, "reserved_cu": reserved, "max_cu": meta.get("max_cu")}
 
 
+def _is_cpu_only_hints(hints: Mapping[str, Any] | None) -> bool:
+    """判定任务提示是否声明纯 CPU（唯一实现，覆盖 ngpu==0、gpus==0、gpu='cpu'/'none'、accel='CPU'、is_cpu_only；绝不把设备编号 gpu='0' 误判为纯 CPU）。"""
+    if not isinstance(hints, Mapping):
+        return False
+    if hints.get("is_cpu_only") is True or hints.get("no_gpu") is True:
+        return True
+    acc = str(hints.get("accel") or "").strip().upper()
+    if acc == "CPU":
+        return True
+    gpu_val = hints.get("gpu")
+    if isinstance(gpu_val, str) and gpu_val.strip().upper() in ("CPU", "NONE"):
+        return True
+    for k in ("ngpu", "gpus"):
+        if k not in hints or hints[k] is None:
+            continue
+        v = hints[k]
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+            return True
+        if isinstance(v, str) and v.strip() == "0":
+            return True
+    return False
+
+
 def record_attempt_start(
     pool_id: str,
     project: str,
@@ -2739,6 +2765,7 @@ def record_attempt_start(
     submitted_by: str | None = None,
     rate_delta: float | None = None,
     cu_rate: float | None = None,
+    accel: str | None = None,
     expires_at: float | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
@@ -2753,6 +2780,8 @@ def record_attempt_start(
         meta["rate_delta"] = float(rate_delta)
     if cu_rate is not None and cu_rate > 0:
         meta["cu_rate"] = float(cu_rate)
+    if accel and isinstance(accel, str) and accel.strip():
+        meta["accel"] = _ACCEL_CANON.get(accel.strip().lower(), accel.strip())
 
     with PJ._reg_locked():
         _require_project_active(project)
@@ -2786,6 +2815,12 @@ def record_attempt_start(
                 meta["max_cu"] = max_cu_v
             if res_cu > 0.0:
                 meta["reserved_cu"] = res_cu
+            if "accel" not in meta:
+                h_acc = j_hints.get("accel")
+                if isinstance(h_acc, str) and h_acc.strip():
+                    meta["accel"] = _ACCEL_CANON.get(h_acc.strip().lower(), h_acc.strip())
+                elif _is_cpu_only_hints(j_hints):
+                    meta["accel"] = "CPU"
             # 确认任务没有未释放租约与活跃尝试
             open_lease = conn.execute(
                 "SELECT lease_id, state FROM colab_leases WHERE job_id = ? AND state IN ('active', 'releasing')",
@@ -3645,6 +3680,7 @@ def queue_rm(
     jobs: str,
     job_names: list[str],
     *,
+    job_id: int | None = None,
     cascade_after: bool = False,
     dry_run: bool = False,
     force: bool = False,
@@ -3677,6 +3713,11 @@ def queue_rm(
         missing = [n for n in clean_names if n not in by_name]
         if missing:
             raise ColabPoolError(404, f"队列 {nj} 中找不到任务：{'、'.join(missing[:5])}")
+
+        if job_id is not None:
+            target = by_name[clean_names[0]]
+            if len(clean_names) != 1 or target["job_id"] != job_id or target["status"] != "queued":
+                raise ColabPoolError(409, "排队任务已变化，请刷新后重新确认")
 
         # 唯一实现：复用 worker.pure.after_closure 计算同队列未完成强依赖（after=）下游，严格排除 afterany=（P1-14）
         parsed_rows = [(i, r["name"], r["cmd"], r["line"]) for i, r in enumerate(existing)]
@@ -4103,6 +4144,7 @@ def queue_kill(
     root: str | None = None,
     requeue: bool = False,
     release: bool = False,
+    attempt_id: str | None = None,
     stop_fn: Callable[..., dict[str, Any]] | None = None,
     dispatch_fn: Callable[..., dict[str, Any]] | None = None,
     t: float | None = None,
@@ -4167,6 +4209,8 @@ def queue_kill(
         job_id = int(killable[0][0])
         prev_job_st = str(killable[0][1])
         aid = str(killable[0][2]) if killable[0][2] else None
+        if attempt_id and aid != attempt_id:
+            raise ColabPoolError(409, "任务已重新执行，请刷新后重新确认")
         stop_host = str(killable[0][3]) if killable[0][3] else None
         qjobs = str(killable[0][4])
         qroot = str(killable[0][5])
@@ -5697,41 +5741,827 @@ def waits_project_snapshot_overlay(
         return lanes, jobs, attempts_by_id
 
 
-def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
-    """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不泄露他人池）。"""
-    pools = list_pools_for_user(who, include_ledger=True)
-    out: list[dict[str, Any]] = []
-    for p in pools:
-        ps = dict(p.get("provider_state") or {})
-        hsum = p.get("host_summary") if isinstance(p.get("host_summary"), Mapping) else pool_host_summary(p["pool_id"], pstate=ps)
-        out.append({
-            "pool_id": p["pool_id"],
-            "owner": p["owner"],
-            "label": p["label"],
-            "members": p["members"],
-            "members_ver": p.get("members_ver", 1),
-            "shared": p["shared"],
-            "is_owner": is_owner(p["pool_id"], who),
-            "max_concurrent": p["max_concurrent"],
-            "gpu_order": p["gpu_order"],
-            "high_mem": p["high_mem"],
-            "default_timeout_min": p["default_timeout_min"],
-            "default_max_cu": p["default_max_cu"],
-            "idle_release_s": p["idle_release_s"],
-            "queues_count": p["queues_count"],
-            "job_counts": p["job_counts"],
-            "active_leases": p["active_leases"],
-            "drive_summary": p["drive_summary"],
-            "cu_summary": p.get("cu_summary"),
-            "balance": ps.get("balance"),
-            "rate": ps.get("rate"),
-            "active": ps.get("active"),
-            "updated": ps.get("updated"),
-            "provider_online": hsum["provider_online"],
-            "warm_cards_count": hsum["warm_cards_count"],
-            "adoptable_sessions_count": hsum["adoptable_sessions_count"],
-            "grab_summary": hsum["grab_summary"],
+def _pool_waiting_preview(
+    conn: sqlite3.Connection | None,
+    pid: str,
+    label: str,
+    grab: Mapping[str, Any],
+    *,
+    limit: int = 50,
+) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
+    """返回 Colab 池当前排队与抢卡中任务预览及全量按人排队计数（对齐 waitingTable 行结构，零写锁）。"""
+    if conn is None:
+        return [], 0, {}
+    by_user_rows = conn.execute(
+        "SELECT LOWER(COALESCE(submitted_by, '')), COUNT(*) FROM colab_jobs "
+        "WHERE pool_id = ? AND status IN ('queued', 'launching') "
+        "GROUP BY LOWER(COALESCE(submitted_by, ''))",
+        (pid,),
+    ).fetchall()
+    queued_by_user: dict[str, int] = {}
+    total = 0
+    for u_low, cnt in by_user_rows:
+        c_i = int(cnt or 0)
+        total += c_i
+        if u_low:
+            queued_by_user[str(u_low)] = c_i
+    if total <= 0:
+        return [], 0, queued_by_user
+    launching_jids = _launching_job_ids(grab)
+    pending_jids: set[int] = set(launching_jids)
+    for wc in (grab.get("warm_cards") or {}).values():
+        if not isinstance(wc, Mapping):
+            continue
+        if wc.get("state") in ("launching", "start_pending"):
+            pj = wc.get("pending_job")
+            if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
+                pending_jids.add(int(pj["job_id"]))
+            elif isinstance(wc.get("job_id"), int):
+                pending_jids.add(int(wc["job_id"]))
+    rows = conn.execute(
+        "SELECT j.job_id, j.project, q.jobs_name, j.name, j.submitted_by, j.status, "
+        "j.last_host, j.current_attempt_id, j.gpu_n, j.hints_json, j.created_at, j.updated_at "
+        "FROM colab_jobs j JOIN colab_queues q ON j.queue_id = q.queue_id "
+        "WHERE j.pool_id = ? AND j.status IN ('queued', 'launching') "
+        "ORDER BY CASE WHEN j.status='launching' THEN 0 ELSE 1 END, j.queue_id ASC, j.pos ASC, j.job_id ASC LIMIT ?",
+        (pid, max(1, int(limit))),
+    ).fetchall()
+    grab_by_job: dict[int, Mapping[str, Any]] = {}
+    for t_item in grab.get("tasks") or []:
+        if isinstance(t_item, Mapping) and t_item.get("status") not in FG.TERMINAL_STATUSES:
+            jid = t_item.get("job_id")
+            if isinstance(jid, int):
+                grab_by_job[jid] = t_item
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        jid, proj, qname, jname, sub_by, st, lhost, aid, gpu_n, hints_s, cat, uat = r
+        jid_i = int(jid)
+        hints = _json_loads_dict(hints_s)
+        gt = grab_by_job.get(jid_i)
+        gt_st = str(gt.get("status") or "") if gt is not None else ""
+        is_reserved = jid_i in pending_jids
+        is_launching = str(st) == "launching" or is_reserved or gt_st in ("submitting", "running")
+        accel = str(hints.get("gpu") or hints.get("accel") or (gt.get("accel") if gt else "") or "")
+        if is_reserved:
+            why = "任务正在启动预留中，即将上卡"
+        elif is_launching:
+            why = "正在申请新 Colab 实例"
+        elif gt_st == "tripped":
+            why = "自动抢卡已暂停，等待池主核对后恢复"
+        elif gt_st == "paused":
+            why = "自动抢卡已人工暂停"
+        elif gt_st == "waiting":
+            why = "正在自动巡检可用 Colab 实例"
+        else:
+            why = "等待可用 Colab 槽位"
+        items.append({
+            "job_id": jid_i,
+            "project": str(proj),
+            "queue": str(qname),
+            "name": str(jname),
+            "user": str(sub_by or ""),
+            "status": "launching" if is_launching else "queued",
+            "state": "launching" if is_launching else "wait",
+            "locked": is_reserved or str(st) == "launching",
+            "lock_reason": "任务正在启动预留中，暂不可调整或取消" if (is_reserved or str(st) == "launching") else None,
+            "pool_id": pid,
+            "pool_label": label,
+            "pool_rank": 0,
+            "host": str(lhost) if lhost else None,
+            "attempt_id": str(aid) if aid else None,
+            "gpu_n": int(gpu_n) if gpu_n is not None else 1,
+            "accel": accel or None,
+            "high_mem": bool(hints.get("high_mem")),
+            "since": float(cat or uat or 0.0) or None,
+            "why": why,
         })
+    items.sort(key=lambda x: (0 if x["status"] == "launching" else 1))
+    for idx, it in enumerate(items, 1):
+        it["pool_rank"] = idx
+    return items, total, queued_by_user
+
+
+def _pool_warm_cards_preview(
+    conn: sqlite3.Connection | None,
+    pid: str,
+    grab: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """提取在线/预热/运行中的热卡只读摘要列表（按真实 warm_cards 字段并关联 colab_attempts 补全）。"""
+    raw_cards = [
+        c for c in (grab.get("warm_cards") or {}).values()
+        if isinstance(c, Mapping) and str(c.get("state") or "") not in ("released", "closed", "ended")
+    ]
+    att_by_id: dict[str, dict[str, Any]] = {}
+    reuse_by_inst: dict[str, int] = {}
+    reuse_by_host: dict[str, int] = {}
+    if conn is not None and raw_cards:
+        aids: list[str] = []
+        inst_ids: set[str] = set()
+        host_ids: set[str] = set()
+        for c in raw_cards:
+            pj = c.get("pending_job") if isinstance(c.get("pending_job"), Mapping) else {}
+            aid = str(c.get("attempt_id") or pj.get("attempt_id") or "").strip()
+            if aid:
+                aids.append(aid)
+            if c.get("instance_id"):
+                inst_ids.add(str(c["instance_id"]))
+            if c.get("host_id"):
+                host_ids.add(str(c["host_id"]))
+        if aids:
+            qs = ",".join("?" for _ in aids)
+            for r in conn.execute(
+                f"SELECT attempt_id, project, jobs_name, job_name, submitted_by, status, start_ts, meta_json "
+                f"FROM colab_attempts WHERE pool_id = ? AND attempt_id IN ({qs})",
+                [pid, *aids],
+            ).fetchall():
+                am = _json_loads_dict(r[7])
+                att_by_id[str(r[0])] = {
+                    "project": str(r[1]) if r[1] else None,
+                    "jobs_name": str(r[2]) if r[2] else None,
+                    "job_name": str(r[3]) if r[3] else None,
+                    "submitted_by": str(r[4]) if r[4] else None,
+                    "status": str(r[5]) if r[5] else None,
+                    "start_ts": float(r[6]) if r[6] is not None else None,
+                    "kill_stage": str(am.get("kill_stage") or "") or None,
+                }
+        if inst_ids:
+            qs = ",".join("?" for _ in inst_ids)
+            for iid, cnt in conn.execute(
+                f"SELECT instance_id, COUNT(*) FROM colab_attempts WHERE pool_id = ? AND instance_id IN ({qs}) GROUP BY instance_id",
+                [pid, *inst_ids],
+            ).fetchall():
+                if iid:
+                    reuse_by_inst[str(iid)] = int(cnt or 0)
+        if host_ids:
+            qs = ",".join("?" for _ in host_ids)
+            for hid, cnt in conn.execute(
+                f"SELECT host_id, COUNT(*) FROM colab_attempts WHERE pool_id = ? AND host_id IN ({qs}) GROUP BY host_id",
+                [pid, *host_ids],
+            ).fetchall():
+                if hid:
+                    reuse_by_host[str(hid)] = int(cnt or 0)
+    out: list[dict[str, Any]] = []
+    for c in raw_cards:
+        st = str(c.get("state") or "") or "warm_idle"
+        is_idle = st in ("warm_idle", "resetting")
+        pj = c.get("pending_job") if isinstance(c.get("pending_job"), Mapping) else {}
+        aid = None if is_idle else (str(c.get("attempt_id") or pj.get("attempt_id") or "").strip() or None)
+        att = att_by_id.get(aid) if aid else None
+        if is_idle:
+            proj = jobs_n = job_n = sub_u = kstage = None
+            att_st = None
+        else:
+            proj = c.get("project") or pj.get("project") or (att["project"] if att else None) or c.get("current_project")
+            jobs_n = c.get("jobs_name") or pj.get("jobs_name") or (att["jobs_name"] if att else None) or c.get("current_jobs")
+            job_n = c.get("job_name") or pj.get("job_name") or (att["job_name"] if att else None) or c.get("current_job")
+            sub_u = c.get("submitted_by") or pj.get("submitted_by") or (att["submitted_by"] if att else None) or c.get("current_user")
+            kstage = c.get("kill_stage") or (att["kill_stage"] if att else None)
+            att_st = att["status"] if att else None
+        hid = str(c["host_id"]) if c.get("host_id") else None
+        iid = str(c["instance_id"]) if c.get("instance_id") else None
+        explicit_rc = int(c.get("reuse_count") or 0)
+        att_rc = reuse_by_inst.get(iid, 0) if iid else (reuse_by_host.get(hid, 0) if hid else 0)
+        rc_val = max(explicit_rc, att_rc)
+        out.append({
+            "host_id": hid,
+            "instance_id": iid,
+            "session_name": c.get("session_name"),
+            "accel": str(c.get("accel") or "CPU"),
+            "high_mem": bool(c.get("high_mem")),
+            "state": st,
+            "reuse_count": rc_val,
+            "project": proj,
+            "jobs_name": jobs_n,
+            "job_name": job_n,
+            "submitted_by": sub_u,
+            "current_project": proj,
+            "current_jobs": jobs_n,
+            "current_job": job_n,
+            "current_user": sub_u,
+            "attempt_id": aid,
+            "attempt_status": att_st,
+            "kill_stage": kstage,
+            "started_at": c.get("assigned_at") or c.get("started_at") or (att["start_ts"] if att else None) or c.get("created_at"),
+            "idle_since": c.get("idle_since"),
+        })
+    return out
+
+
+def _grab_attention_view(grab: Mapping[str, Any]) -> dict[str, Any] | None:
+    """提炼需人工关注的抢卡暂停/切主冻结/待核对状态（无内部术语），正常态返回 None。"""
+    raw_tasks = [x for x in (grab.get("tasks") or []) if isinstance(x, Mapping)]
+    att_tasks = [x for x in raw_tasks if x.get("status") in FG.ATTENTION_STATUSES]
+    paused_tasks = [x for x in raw_tasks if x.get("status") == "paused"]
+    frozen = bool(grab.get("lease_frozen"))
+    tasks = att_tasks + paused_tasks
+    if not tasks and not frozen:
+        return None
+    tripped = any(x.get("status") == "tripped" for x in att_tasks)
+    reconcile = any(x.get("status") in ("needs_reconcile", "cleanup_failed") for x in att_tasks)
+    paused_only = (not att_tasks) and (not frozen) and bool(paused_tasks)
+    first_why = str((tasks[0].get("last_err") or tasks[0].get("last_note") or tasks[0].get("reason") or "") if tasks else "").strip()
+    if tripped and reconcile:
+        title = "自动抢卡已暂停，且有待核对的实例"
+    elif tripped:
+        title = "自动抢卡已暂停"
+    elif reconcile:
+        title = "有待核对的 Colab 实例"
+    elif frozen:
+        title = "主备切换后已冻结自动申请"
+    else:
+        title = "自动申请已暂停"
+    default_msg = (
+        "主备切换后已暂缓自动申请，请打开状态抽屉核实后解冻"
+        if frozen else ("可随时打开自动申请状态抽屉查看原因并恢复" if paused_only else "请打开抢卡状态抽屉查看详情并恢复")
+    )
+    return {
+        "tripped": tripped,
+        "needs_reconcile": reconcile,
+        "frozen": frozen,
+        "paused": bool(paused_tasks),
+        "paused_only": paused_only,
+        "count": max(1, len(tasks)),
+        "title": title,
+        "msg": first_why or default_msg,
+    }
+
+
+def _pool_member_stats(
+    members: Sequence[str],
+    owner: str,
+    cu_summary: Mapping[str, Any] | None,
+    queued_by_user: Mapping[str, int],
+    warm_cards: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """汇总池内每位成员的当前占卡、全量排队数与累计 CU（支持任意人数，不限 2 人）。"""
+    by_user = (cu_summary or {}).get("by_user") or {}
+    run_cnt: dict[str, int] = {}
+    for wc in warm_cards:
+        u = str(wc.get("submitted_by") or wc.get("current_user") or "").lower()
+        if u and wc.get("state") in ("busy", "running", "start_pending", "launching"):
+            run_cnt[u] = run_cnt.get(u, 0) + 1
+    cu_by_low: dict[str, float] = {}
+    for uk, uv in by_user.items():
+        if isinstance(uv, Mapping):
+            cu_by_low[str(uk).lower()] = round(float(uv.get("total") or 0.0), 4)
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    for m in members:
+        low = str(m).lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        rows.append({
+            "user": str(m),
+            "role": "owner" if low == owner.lower() else "member",
+            "cu_total": cu_by_low.get(low, 0.0),
+            "running": run_cnt.get(low, 0),
+            "queued": int(queued_by_user.get(low, 0)),
+        })
+    rows.sort(key=lambda x: (0 if x["role"] == "owner" else 1, -x["cu_total"], -x["running"], x["user"].lower()))
+    return rows
+
+
+COLAB_SERIES_RANGES: dict[str, tuple[int, int]] = {
+    "24h": (24, 3600),
+    "7d": (28, 6 * 3600),
+    "30d": (30, 86400),
+}
+
+_COLAB_ACCEL_VRAM_GIB: dict[str, float] = {
+    "H100": 80.0,
+    "A100-80GB": 80.0,
+    "A100": 40.0,
+    "L4": 24.0,
+    "G4": 24.0,
+    "V100": 16.0,
+    "T4": 16.0,
+}
+
+
+def _infer_vram_total_gib(rec: Mapping[str, Any]) -> float | None:
+    """按 usage 记录的显式总量或卡型推算单卡显存容量（GiB），用于显存峰值百分比兜底。"""
+    vtot = rec.get("vram_total")
+    if isinstance(vtot, (int, float)) and not isinstance(vtot, bool) and float(vtot) > 0:
+        return float(vtot)
+    raw_acc = str(rec.get("accel") or "").strip()
+    if raw_acc:
+        up = raw_acc.upper()
+        for k, v in _COLAB_ACCEL_VRAM_GIB.items():
+            if k in up:
+                return v
+    models = rec.get("gpu_models")
+    if isinstance(models, list):
+        for m in models:
+            up = str(m or "").upper()
+            if "A100" in up and "80" in up:
+                return 80.0
+            for k, v in _COLAB_ACCEL_VRAM_GIB.items():
+                if k in up:
+                    return v
+    return None
+
+
+def _subtract_spans(
+    spans: Sequence[tuple[float, float]],
+    exclude: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """将 spans 合并后扣除 exclude 区间，避免受管热卡同时出现于 usage/ephemeral 记录时双算。"""
+    base = _merge_spans(spans)
+    excl = _merge_spans(exclude)
+    if not base or not excl:
+        return base
+    out: list[tuple[float, float]] = []
+    for a, b in base:
+        cur = a
+        for ea, eb in excl:
+            if eb <= cur:
+                continue
+            if ea >= b:
+                break
+            if ea > cur:
+                out.append((cur, ea))
+            cur = max(cur, eb)
+            if cur >= b:
+                break
+        if cur < b:
+            out.append((cur, b))
+    return out
+
+
+def _pool_colab_rec(rec: dict, owner: dict, leases: Mapping[str, dict]) -> bool:
+    from . import ephemeral as EP
+    return bool(rec.get("colab_pool") or EP._is_colab_rec(rec)) and EP._belongs_to_user(rec, owner, lease_map=leases)
+
+
+_SeriesSpans = dict[str, list[tuple[float, float]]]
+
+
+def _pool_manual_colab_recs(
+    owner: str, start: float, now: float, excluded: _SeriesSpans,
+) -> tuple[dict[str, dict], dict[str, tuple[float, float]]]:
+    """只用同一实例的实际存续窗。其他池和纯 CPU 实例同时约束无身份的历史用量。"""
+    from . import ephemeral as EP
+    from . import users as U
+
+    acc = U.account(owner) or {"name": owner}
+    leases = active_pool_hosts_map(t=now)
+    matched = {}
+    spans = {}
+    for rec in EP._load_all_cached():
+        hid = rec["host_id"]
+        lo = rec.get("started_at") or rec.get("first_seen") or start
+        hi = now if rec.get("state") == "online" else rec.get("down_at") or rec.get("last_seen") or lo
+        if hi < start or lo > now:
+            continue
+        if not _pool_colab_rec(rec, acc, leases) or _is_cpu_only_hints(rec):
+            excluded.setdefault(hid, []).append((lo, hi))
+            continue
+        matched[hid] = rec
+        spans[hid] = (max(start, lo), min(now, hi))
+    return matched, spans
+
+
+def _pool_gpu_sources(
+    owner: str, start: float, now: float, managed: list[tuple[Any, ...]], foreign: list[tuple[Any, ...]],
+) -> tuple[_SeriesSpans, _SeriesSpans, dict[str, dict], list[tuple[str, dict]]]:
+    """时长、主机采样、任务用量和实时兜底共用同一归属。优先按执行记录计时，独立租约和手工任务仅补缺口。"""
+    from . import ephemeral as EP
+    from . import users as U
+
+    excluded: _SeriesSpans = {}
+    for hid, lo, hi in foreign:
+        excluded.setdefault(hid, []).append((lo, hi))
+    recs, rec_windows = _pool_manual_colab_recs(owner, start, now, excluded)
+    windows: _SeriesSpans = {}
+    by_user: _SeriesSpans = {}
+    attempts: dict[str, tuple[str, float, float]] = {}
+    occupied: _SeriesSpans = {}
+    for lo, hi, user, meta, lease_meta, hints, hid, aid in managed:
+        hi = min(now, hi) if hi is not None else now
+        lo = max(start, lo)
+        if any(_is_cpu_only_hints(_json_loads_dict(x)) for x in (meta, lease_meta, hints)):
+            excluded.setdefault(hid, []).append((lo, hi))
+            continue
+        if aid:
+            attempts[aid] = (hid, lo, hi)
+        if hid:
+            windows.setdefault(hid, []).append((lo, hi))
+        # 没有物理主机的历史尝试按自身身份计时，不能互相抵消。
+        seen = occupied.setdefault(hid, []) if hid else []
+        if hi <= lo:
+            continue
+        spans = by_user.setdefault(user or owner, [])
+        # SQL 各自按开始时间排序。连续复用同一热卡时直接追加，仅重叠或补旧租约才需扣减。
+        if not seen or lo >= seen[-1][1]:
+            spans.append((lo, hi))
+            seen.append((lo, hi))
+        else:
+            spans.extend(_subtract_spans([(lo, hi)], seen))
+            occupied[hid] = _merge_spans([*seen, (lo, hi)])
+
+    manual: _SeriesSpans = {}
+    for hid, rec in recs.items():
+        lo, hi = rec_windows[hid]
+        windows.setdefault(hid, []).append((lo, hi))
+        for job in rec.get("jobs") or []:
+            if job.get("status") != "running" or job.get("attempt_id") or _is_cpu_only_hints(job):
+                continue
+            if job.get("start_ts") is not None:
+                manual.setdefault(hid, []).append((max(lo, job["start_ts"]), hi))
+
+    usage: list[tuple[str, dict]] = []
+    project_owners: dict[str, str | None] = {}
+    for hid, row in DB.query_usage(ephemeral_only=True, since_t=start):
+        t = row["t"] if row.get("t") is not None else row["t1"]
+        if t > now or any(a <= t <= b for a, b in excluded.get(hid, ())):
+            continue
+        # 推模式未报卡号时 ngpu 由空卡号列表推得 0，优先采用实例明确上报的卡型。
+        inferred_zero = row.get("queue") == EP.EPHEMERAL_QUEUE and row.get("accel") and row.get("g") == [] and row.get("ngpu") == 0
+        if _is_cpu_only_hints(dict(row, ngpu=None) if inferred_zero else row):
+            continue
+        aid = DB.row_attempt_id(row)
+        if aid:
+            att = attempts.get(aid)
+            if att and att[0] == hid and att[1] <= t <= att[2]:
+                usage.append((hid, row))
+            continue
+        proj = row.get("p", row.get("project"))
+        lo = max(start, row["s"] if row.get("s") is not None else row["t0"])
+        if hid in rec_windows and rec_windows[hid][0] <= t <= rec_windows[hid][1]:
+            if proj != recs[hid].get("project"):
+                continue
+            lo = max(lo, rec_windows[hid][0])
+        elif any(a <= t <= b for a, b in occupied.get(hid, ())):
+            # 旧用量无执行编号，受管区间已有精确计时，只补利用率。
+            usage.append((hid, row))
+            continue
+        else:
+            # 实例记录先于 30 天用量清理，按项目主人恢复旧的手工任务。
+            if hid in occupied or not proj or not EP._is_colab_rec(dict(row, host_id=hid)):
+                continue
+            if proj not in project_owners:
+                project_owners[proj] = U.owner_of(proj)
+            if (project_owners[proj] or "").lower() != owner.lower():
+                continue
+        manual.setdefault(hid, []).append((lo, t))
+        usage.append((hid, row))
+
+    for hid, spans in manual.items():
+        by_user.setdefault(owner, []).extend(_subtract_spans(spans, [*occupied.get(hid, ()), *excluded.get(hid, ())]))
+    for hid, blocked in excluded.items():
+        if hid in windows:
+            windows[hid] = _subtract_spans(windows[hid], blocked)
+    return by_user, windows, recs, usage
+
+
+def _pool_series_gpu_vram(
+    start: float, now: float, step_s: int, n_slots: int,
+    windows: _SeriesSpans, recs: dict[str, dict], usage: list[tuple[str, dict]],
+) -> tuple[list[float | None], list[float | None]]:
+    """每台主机每时段按指标独立选取曲线、用量或快照，先按主机平均，避免密集上报挤占其他实例的权重。"""
+    samples: dict[tuple[str, int, str], tuple[int, list[float]]] = {}
+
+    def add(hid: str, t: float, metric: str, val: float | None, priority: int) -> None:
+        if val is None or not WP._fin(val) or not start <= t <= now:
+            return
+        idx = int((t - start) // step_s)
+        rank, values = samples.setdefault((hid, idx, metric), (priority, []))
+        if rank == priority:
+            values.append(max(0.0, min(100.0, val)))
+
+    def in_window(hid: str, t: float) -> bool:
+        return any(a <= t <= b for a, b in windows.get(hid, ()))
+
+    sdir = state_dir() / "series"
+    for hid in sorted(windows):
+        for row in read_rows_since(sdir / f"{hid}.jsonl", start, ts_key="t"):
+            t = row.get("t")
+            if t is None or not in_window(hid, t):
+                continue
+            for g in row.get("gpu") or ():
+                if len(g) < 3:
+                    continue
+                add(hid, t, "gpu", g[3] if len(g) > 3 and g[3] is not None else g[2], 1)
+                if g[0] is not None and g[1]:
+                    add(hid, t, "vram", 100 * g[0] / g[1], 1)
+
+    for hid, row in usage:
+        t = row["t"] if row.get("t") is not None else row["t1"]
+        add(hid, t, "gpu", row.get("u") if row.get("u") is not None else row.get("gpu_util"), 2)
+        pct = row.get("vram_pct")
+        if pct is None and row.get("vram_peak") is not None:
+            total = _infer_vram_total_gib(row)
+            if total:
+                pct = 100 * row["vram_peak"] / (total * 1024)
+        add(hid, t, "vram", pct, 2)
+
+    for hid, rec in recs.items():
+        t = rec.get("last_seen")
+        if t is None or not in_window(hid, t):
+            continue
+        for gpu in rec.get("gpus") or ():
+            add(hid, t, "gpu", gpu.get("util"), 3)
+            if gpu.get("mem_total") and gpu.get("mem_used") is not None:
+                add(hid, t, "vram", 100 * gpu["mem_used"] / gpu["mem_total"], 3)
+
+    def means(metric: str) -> list[float | None]:
+        slots: list[list[float]] = [[] for _ in range(n_slots)]
+        for (_, idx, name), (_, values) in samples.items():
+            if metric == name:
+                slots[idx].append(sum(values) / len(values))
+        return [round(sum(v) / len(v), 1) if v else None for v in slots]
+
+    return means("gpu"), means("vram")
+
+
+def colab_pool_series(
+    pool_id: str,
+    *,
+    who: Actor | str | None = None,
+    range_key: str = "24h",
+    t: float | None = None,
+) -> dict[str, Any]:
+    """按需聚合 Colab 池 24h/7d/30d 历史趋势（按人 CU、总 CU、GPU/显存利用率，严格按池成员鉴权）。"""
+    ensure_migrated()
+    if range_key not in COLAB_SERIES_RANGES:
+        raise ColabPoolError(400, "range 参数仅支持 24h、7d 或 30d")
+    pid = need_pool_member(pool_id, who)
+    n_slots, step_s = COLAB_SERIES_RANGES[range_key]
+    now = util.now() if t is None else float(t)
+    tz_off = WP.local_tz_offset(now)
+    end_ts = float(((now + tz_off) // step_s + 1) * step_s - tz_off)
+    start_ts = end_ts - n_slots * step_s
+    ts_list = [start_ts + i * step_s for i in range(n_slots)]
+
+    members: list[str] = []
+    led_rows: list[tuple[Any, ...]] = []
+    att_rows: list[tuple[Any, ...]] = []
+    lease_rows: list[tuple[Any, ...]] = []
+    foreign: list[tuple[Any, ...]] = []
+    with DB.colab_read_conn() as conn:
+        if conn is not None:
+            m_rows = conn.execute(
+                "SELECT user FROM colab_pool_members WHERE pool_id = ? "
+                "ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, LOWER(user) ASC",
+                (pid,),
+            ).fetchall()
+            members = [str(r[0]) for r in m_rows]
+            led_rows = conn.execute(
+                "SELECT t0, t1, user, cu FROM colab_cu_ledger "
+                "WHERE pool_id = ? AND t1 >= ? AND t0 <= ? ORDER BY t0, t1, id",
+                (pid, start_ts, now),
+            ).fetchall()
+            att_rows = conn.execute(
+                "SELECT a.start_ts, a.end_ts, a.submitted_by, a.meta_json, "
+                "(SELECT l.meta_json FROM colab_leases l WHERE l.pool_id = a.pool_id AND l.attempt_id = a.attempt_id "
+                "ORDER BY l.heartbeat_at DESC, l.acquired_at DESC, l.lease_id DESC LIMIT 1), "
+                "j.hints_json, a.host_id, a.attempt_id "
+                "FROM colab_attempts a LEFT JOIN colab_jobs j ON j.job_id = a.job_id "
+                "WHERE a.pool_id = ? AND a.start_ts <= ? AND (a.end_ts IS NULL OR a.end_ts >= ?) "
+                "ORDER BY a.start_ts, a.attempt_id",
+                (pid, now, start_ts),
+            ).fetchall()
+            lease_rows = conn.execute(
+                "SELECT acquired_at, COALESCE(released_at, CASE WHEN state='active' THEN expires_at END), "
+                "holder, meta_json, NULL, NULL, host_id, NULL FROM colab_leases "
+                "WHERE pool_id = ? AND (attempt_id IS NULL OR attempt_id = '') "
+                "AND acquired_at <= ? AND (released_at IS NULL OR released_at >= ?) ORDER BY acquired_at, lease_id",
+                (pid, now, start_ts),
+            ).fetchall()
+            foreign = conn.execute(
+                "SELECT host_id, acquired_at, COALESCE(released_at, ?) FROM colab_leases "
+                "WHERE pool_id != ? AND acquired_at <= ? AND (released_at IS NULL OR released_at >= ?) "
+                "UNION ALL SELECT host_id, start_ts, COALESCE(end_ts, ?) FROM colab_attempts "
+                "WHERE pool_id != ? AND start_ts <= ? AND (end_ts IS NULL OR end_ts >= ?)",
+                (now, pid, now, start_ts, now, pid, now, start_ts),
+            ).fetchall()
+
+    owner = colab_pool_owner(pid) or ""
+    if owner and owner.lower() not in {m.lower() for m in members}:
+        members.insert(0, owner)
+    member_low_map = {m.lower(): m for m in members}
+    user_cu: dict[str, list[float]] = {m: [0.0] * n_slots for m in members}
+    user_gh: dict[str, list[float]] = {m: [0.0] * n_slots for m in members}
+    cu_tot = [0.0] * n_slots
+    has_cu_slot = [False] * n_slots
+
+    for r_t0, r_t1, r_u, r_cu in led_rows:
+        t0, t1, cu_v = float(r_t0 or 0.0), float(r_t1 or 0.0), float(r_cu or 0.0)
+        if cu_v <= 0 and t1 <= t0:
+            continue
+        raw_u = str(r_u or owner or "外部")
+        uname = member_low_map.get(raw_u.lower(), raw_u)
+        if uname not in user_cu:
+            user_cu[uname] = [0.0] * n_slots
+            user_gh[uname] = [0.0] * n_slots
+        span = t1 - t0
+        i0 = max(0, int((t0 - start_ts) // step_s))
+        i1 = min(n_slots - 1, int((max(t0, t1) - start_ts) // step_s))
+        for i in range(i0, i1 + 1):
+            b0, b1 = ts_list[i], ts_list[i] + step_s
+            ov = _overlap_s(t0, min(now, t1), b0, b1) if t1 > t0 else (1.0 if b0 <= t0 < b1 else 0.0)
+            if ov <= 0:
+                continue
+            frac = min(1.0, ov / span) if t1 > t0 else 1.0
+            part_cu = cu_v * frac
+            user_cu[uname][i] += part_cu
+            cu_tot[i] += part_cu
+            has_cu_slot[i] = True
+
+    by_user, windows, recs, usage = _pool_gpu_sources(owner, start_ts, now, att_rows + lease_rows, foreign)
+    for user, spans in by_user.items():
+        uname = member_low_map.get(user.lower(), user)
+        user_cu.setdefault(uname, [0.0] * n_slots)
+        hours = user_gh.setdefault(uname, [0.0] * n_slots)
+        for lo, hi in spans:
+            first = int((lo - start_ts) // step_s)
+            last = int((hi - start_ts) // step_s)
+            for i in range(first, last + 1):
+                hours[i] += _overlap_s(lo, hi, ts_list[i], ts_list[i] + step_s) / 3600
+
+    gpu_vals, vram_vals = _pool_series_gpu_vram(start_ts, now, step_s, n_slots, windows, recs, usage)
+    cu_vals: list[float | None] = [round(cu_tot[i], 3) if has_cu_slot[i] else None for i in range(n_slots)]
+
+    mem_series: list[dict[str, Any]] = []
+    for uname, arr in user_cu.items():
+        tot_u = round(sum(arr), 3)
+        tot_gh = round(sum(user_gh[uname]), 2)
+        in_pool = uname.lower() in member_low_map
+        if tot_u > 0 or tot_gh > 0 or in_pool:
+            mem_series.append({
+                "key": uname,
+                "label": uname,
+                "in_pool": in_pool,
+                "cu": [round(v, 3) for v in arr],
+                "gpu_h": [round(v, 3) for v in user_gh[uname]],
+                "total_cu": tot_u,
+                "total_gpu_h": tot_gh,
+            })
+    mem_series.sort(key=lambda x: (-x["total_cu"], 0 if x["in_pool"] else 1, x["label"].lower()))
+
+    def _agg(vals: list[float | None]) -> tuple[float | None, float | None, float | None]:
+        valid = [(i, v) for i, v in enumerate(vals) if v is not None]
+        if not valid:
+            return None, None, None
+        avg = round(sum(v for _, v in valid) / len(valid), 2)
+        pk_i, pk_v = max(valid, key=lambda x: x[1])
+        return avg, round(pk_v, 2), ts_list[pk_i]
+
+    cu_avg, cu_pk, cu_pk_ts = _agg(cu_vals)
+    g_avg, g_pk, g_pk_ts = _agg(gpu_vals)
+    v_avg, v_pk, v_pk_ts = _agg(vram_vals)
+    covered = sum(1 for i in range(n_slots) if has_cu_slot[i] or gpu_vals[i] is not None or vram_vals[i] is not None)
+    return {
+        "pool_id": pid,
+        "range": range_key,
+        "bucket_s": step_s,
+        "start": start_ts,
+        "end": min(now, end_ts),
+        "covered_buckets": covered,
+        "ts": ts_list,
+        "members": mem_series,
+        "metrics": {
+            "cu": cu_vals,
+            "gpu": gpu_vals,
+            "vram_pct": vram_vals,
+        },
+        "summary": {
+            "cu": {"total": round(sum(cu_tot), 3), "avg": cu_avg, "peak": cu_pk, "peak_ts": cu_pk_ts},
+            "gpu": {"avg": g_avg, "peak": g_pk, "peak_ts": g_pk_ts},
+            "vram": {"avg_pct": v_avg, "peak_pct": v_pk, "peak_ts": v_pk_ts},
+        },
+    }
+
+
+def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
+    """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
+    from . import ephemeral as EP
+    from . import users as U
+    pools = list_pools_for_user(who, include_ledger=True)
+    now = util.now()
+    ep_recs = EP._load_all_cached()
+    lease_map = active_pool_hosts_map(t=now)
+    out: list[dict[str, Any]] = []
+    with DB.colab_read_conn() as conn:
+        for p in pools:
+            pid = p["pool_id"]
+            is_own = is_owner(pid, who)
+            # 读取池主完整 provider_state 仅用于计算脱敏摘要（grab/sync_stale/最近到期时间戳），绝不把私密字段或 lots 泄给非池主
+            raw_ps: dict[str, Any] = dict(p.get("provider_state") or {})
+            if not is_own and conn is not None:
+                prow = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+                if prow:
+                    raw_ps = _json_loads_dict(prow[0])
+            grab = _norm_colab_grab(raw_ps.get("grab"))
+            hsum = p.get("host_summary") if isinstance(p.get("host_summary"), Mapping) else pool_host_summary(pid, pstate=raw_ps, t=now)
+            waiting, waiting_total, queued_by_user = _pool_waiting_preview(conn, pid, p["label"], grab, limit=50)
+            warm_cards = _pool_warm_cards_preview(conn, pid, grab)
+            grab_att = _grab_attention_view(grab)
+            member_stats = _pool_member_stats(p["members"], p["owner"], p.get("cu_summary"), queued_by_user, warm_cards)
+            # 合并活跃热卡与归属本池/池主的在线手工实例（按 host_id 去重），并与已结束手工实例最大结束时刻对齐 colab_sync_stale
+            live_hids: set[str] = set()
+            live_anon = 0
+            for wc in warm_cards:
+                if wc.get("state") in ("busy", "running", "warm_idle", "start_pending", "launching"):
+                    whid = str(wc.get("host_id") or "").strip()
+                    if whid:
+                        live_hids.add(whid)
+                    else:
+                        live_anon += 1
+            owner_acc = U.account(p["owner"]) or {"name": p["owner"]}
+            warm_hids = {str(wc.get("host_id") or "").strip() for wc in warm_cards if wc.get("host_id")}
+            manual_online: list[dict[str, Any]] = []
+            rec_ended: float | None = None
+            for rec in ep_recs:
+                if not _pool_colab_rec(rec, owner_acc, lease_map):
+                    continue
+                if rec.get("state") == "online":
+                    ehid = str(rec.get("host_id") or "").strip()
+                    if ehid:
+                        live_hids.add(ehid)
+                    else:
+                        live_anon += 1
+                    if ehid and ehid not in warm_hids:
+                        manual_online.append({
+                            "host_id": ehid,
+                            "instance_id": rec.get("instance_id"),
+                            "label": rec.get("label") or ehid,
+                            "accel": rec.get("accel"),
+                            "spec": EP.rec_spec(rec),
+                            "cu_rate": rec.get("cu_rate"),
+                            "started_at": rec.get("started_at") or rec.get("first_seen"),
+                        })
+                else:
+                    end_t = rec.get("down_at") or rec.get("last_seen")
+                    if isinstance(end_t, (int, float)) and not isinstance(end_t, bool) and math.isfinite(float(end_t)) and float(end_t) > 0:
+                        val = float(end_t)
+                        if rec_ended is None or val > rec_ended:
+                            rec_ended = val
+            live_n = len(live_hids) + live_anon
+            ps_for_stale = raw_ps
+            if rec_ended is not None and rec_ended > float(raw_ps.get("last_ended_at") or 0):
+                ps_for_stale = dict(raw_ps, last_ended_at=rec_ended)
+            sync_stale = EP.colab_sync_stale(ps_for_stale, live_n, now)
+            lots, next_lot, pre_open = EP.colab_lot_view(raw_ps, now)
+            raw_expire_at = raw_ps.get("expire_at")
+            eff_expire_at = (
+                next_lot.get("exp_date")
+                if (isinstance(next_lot, Mapping) and next_lot.get("exp_date"))
+                else (raw_expire_at if pre_open else None)
+            )
+            eff_req_drive = _pool_requires_drive_sync_from_ps(raw_ps)
+            raw_req_drive = raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None
+            item: dict[str, Any] = {
+                "pool_id": pid,
+                "owner": p["owner"],
+                "label": p["label"],
+                "members": p["members"],
+                "members_ver": p.get("members_ver", 1),
+                "shared": p["shared"],
+                "is_owner": is_own,
+                "max_concurrent": p["max_concurrent"],
+                "gpu_order": p["gpu_order"],
+                "high_mem": p["high_mem"],
+                "default_timeout_min": p["default_timeout_min"],
+                "default_max_cu": p["default_max_cu"],
+                "idle_release_s": p["idle_release_s"],
+                "require_drive_sync": raw_req_drive,
+                "effective_require_drive_sync": eff_req_drive,
+                "queues_count": p["queues_count"],
+                "job_counts": p["job_counts"],
+                "active_leases": p["active_leases"],
+                "drive_summary": p["drive_summary"],
+                "cu_summary": p.get("cu_summary"),
+                "balance": raw_ps.get("balance"),
+                "rate": raw_ps.get("rate"),
+                "active": raw_ps.get("active"),
+                "updated": raw_ps.get("updated"),
+                "sync_stale": sync_stale,
+                "expire_at": raw_expire_at if is_own else None,
+                "effective_expire_at": eff_expire_at,
+                "provider_online": hsum["provider_online"],
+                "provider_info": hsum["provider_info"],
+                "warm_cards_count": hsum["warm_cards_count"],
+                "warm_cards": warm_cards,
+                "manual_online": manual_online,
+                "adoptable_sessions_count": hsum["adoptable_sessions_count"],
+                "adoptable_sessions": hsum.get("adoptable_sessions") or [],
+                "grab_summary": hsum["grab_summary"],
+                "grab_attention": grab_att,
+                "waiting": waiting,
+                "waiting_total": waiting_total,
+                "member_stats": member_stats,
+            }
+            if is_own:
+                item["lots"] = lots
+                item["next_lot"] = next_lot
+                item["pre_open"] = pre_open
+                if isinstance(raw_ps.get("subscription"), Mapping):
+                    item["subscription"] = dict(raw_ps["subscription"])
+                if isinstance(raw_ps.get("drive"), Mapping):
+                    item["drive"] = dict(raw_ps["drive"])
+            out.append(item)
     return out
 
 
@@ -6794,11 +7624,15 @@ def _reserve_warm_card_launch_in_tx(
         return {"bound": False, "budget_blocked": True, "reason": cu_why}
 
     op_id = f"launch-{secrets.token_hex(6)}"
-    cu_r, cu_src = _resolve_effective_cu_rate(card.get("accel"))
+    raw_res_acc = str(card.get("accel") or "").strip()
+    res_acc = _ACCEL_CANON.get(raw_res_acc.lower(), raw_res_acc) if raw_res_acc else ""
+    cu_r, cu_src = _resolve_effective_cu_rate(res_acc or card.get("accel"))
     res_meta_d: dict[str, Any] = {
         "session_name": sname, "reserved_job_id": jid, "launch_op_id": op_id, "reserved": True,
         "cu_rate_source": cu_src,
     }
+    if res_acc:
+        res_meta_d["accel"] = res_acc
     if cu_r is not None:
         res_meta_d["cu_rate"] = cu_r
     if eff_tm is not None:
@@ -7458,7 +8292,9 @@ def _commit_launching_card_running_in_tx(
     if cur.rowcount != 1:
         return {"launched": False, "aborted": True, "reason": "任务状态已变更", "session_name": sname}
 
-    cu_r, cu_src = _resolve_effective_cu_rate(card.get("accel"))
+    raw_card_acc = str(card.get("accel") or "").strip()
+    card_acc = _ACCEL_CANON.get(raw_card_acc.lower(), raw_card_acc) if raw_card_acc else ""
+    cu_r, cu_src = _resolve_effective_cu_rate(card_acc or card.get("accel"))
     att_meta_d: dict[str, Any] = {
         "session_name": sname,
         "launch_op_id": op_id,
@@ -7466,6 +8302,8 @@ def _commit_launching_card_running_in_tx(
         "work_dir": f"/tmp/labmon/{hid}/{iid}/work" if iid else f"/tmp/labmon/{hid}/work",
         "cu_rate_source": cu_src,
     }
+    if card_acc:
+        att_meta_d["accel"] = card_acc
     if cu_r is not None:
         att_meta_d["cu_rate"] = cu_r
     if eff_tm is not None:
@@ -7538,12 +8376,8 @@ def _ephemeral_matches_launch_card(ep_rec: Mapping[str, Any] | None, card: Mappi
     return bool(c_lop and e_lop and e_lop == c_lop)
 
 
-def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> bool:
-    """判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（接通池配置 require_drive_sync 与真实 Drive 同步字段，P0-D）。"""
-    row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
-    if row is None:
-        return False
-    ps = _json_loads_dict(row[0])
+def _pool_requires_drive_sync_from_ps(ps: Mapping[str, Any]) -> bool:
+    """从 provider_state 判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（唯一实现）。"""
     if isinstance(ps.get("require_drive_sync"), bool):
         return bool(ps["require_drive_sync"])
     if ps.get("drive_sync") is True:
@@ -7557,6 +8391,14 @@ def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> boo
     ):
         return True
     return False
+
+
+def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> bool:
+    """判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（接通池配置 require_drive_sync 与真实 Drive 同步字段，P0-D）。"""
+    row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+    if row is None:
+        return False
+    return _pool_requires_drive_sync_from_ps(_json_loads_dict(row[0]))
 
 
 def _sync_lease_scope_aid(rec: Mapping[str, Any]) -> tuple[str | None, Mapping[str, Any] | None]:
@@ -11390,10 +12232,15 @@ def update_colab_grab_settings(
             grab["settings_rev"] = int(grab.get("settings_rev") or 0) + 1
             FG.ensure_waiting_next_check(grab, now, rng=rng, force_recalc=True)
         if "targets" in body:
-            new_t = normalize_colab_targets(body.get("targets"), strict=True)
-            grab["targets"] = new_t
-            grab["ineligible_tiers"] = {}
-            _refresh_unsubmitted_task_targets(grab, new_t, round(now))
+            if body.get("targets") is None:
+                grab["targets"] = []
+                grab["ineligible_tiers"] = {}
+                _refresh_unsubmitted_task_targets(grab, _pool_effective_targets(row, grab), round(now))
+            else:
+                new_t = normalize_colab_targets(body.get("targets"), strict=True)
+                grab["targets"] = new_t
+                grab["ineligible_tiers"] = {}
+                _refresh_unsubmitted_task_targets(grab, new_t, round(now))
         if body.get("clear_ineligible"):
             grab["ineligible_tiers"] = {}
         unfroze = False
@@ -11501,10 +12348,10 @@ def control_colab_grab_task(
             if isinstance(task.get("job_id"), int):
                 grab.setdefault("suppressed_jobs", {})[str(task["job_id"])] = ts
         elif action == "reconcile":
-            if st not in ("needs_reconcile", "submitting"):
+            if st not in ("needs_reconcile", "submitting") and not (st == "paused" and sent):
                 raise ColabPoolError(409, f"任务 {tid} 当前状态 {st} 无需对账")
             rec_op = f"rec-{secrets.token_hex(6)}"
-            if st == "submitting":
+            if st in ("submitting", "paused"):
                 task["status"] = "needs_reconcile"
                 if isinstance(att, dict):
                     att["stage"] = "needs_reconcile"
@@ -11572,10 +12419,28 @@ def pool_host_summary(
         "paused": sum(1 for x in active_tasks if x.get("status") == "paused"),
         "attention": sum(1 for x in active_tasks if x.get("status") in FG.ATTENTION_STATUSES),
     }
+    adoptable_items = [
+        {
+            "name": str(s["name"]),
+            "accel": str(s.get("accel") or "CPU"),
+            "high_mem": bool(s.get("high_mem")),
+            "status": str(s.get("status") or "ACTIVE"),
+            "host_id": s.get("host_id"),
+            "instance_id": s.get("instance_id"),
+        }
+        for s in adoptable
+    ]
     return {
         "provider_online": bool(pstat["online"] and pstat["reconciled"]),
+        "provider_info": {
+            "online": bool(pstat["online"]),
+            "reconciled": bool(pstat["reconciled"]),
+            "last_seen": pstat.get("last_seen"),
+            "configured": bool(pstat.get("configured")),
+        },
         "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") == "warm_idle"),
-        "adoptable_sessions_count": len(adoptable),
+        "adoptable_sessions_count": len(adoptable_items),
+        "adoptable_sessions": adoptable_items,
         "grab_summary": counts,
     }
 
@@ -11613,6 +12478,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     provider_view = dict(pstat)
     if not is_own:
         provider_view.pop("token", None)
+        provider_view.pop("configured", None)
     return {
         "ok": True,
         "pool_id": pid,
@@ -11625,6 +12491,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             "rev": grab["rev"],
             "settings_rev": grab["settings_rev"],
             "settings": grab["settings"],
+            "explicit_targets": bool(grab.get("targets")),
             "lease_frozen": bool(grab.get("lease_frozen")),
             "control_gen": grab["control_gen"],
             "next_check_at": grab["next_check_at"],

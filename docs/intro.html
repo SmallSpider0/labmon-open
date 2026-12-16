@@ -490,12 +490,12 @@ html { scroll-behavior: smooth; }
     <ul>
       <li><b>不用在网页「接入主机」里添加，支持先排队与热卡接力</b>：Colab 默认为你自己的 1 人池，尚未开实例时就能先排队；池主可邀请任意多位互信成员共用池，单张热卡跑完一单经清理与显存归零核查后原地接力下一兼容任务。</li>
       <li><b>不占组内份额、仅池成员可见</b>：Colab 属于私人付费算力，不计入课题组公平份额；CU 余额、按人估算拆账、Drive 占用与在线实例仅池成员可见，Google OAuth 凭据永不离开池主本机（供给侧守护 <code>labmon colab host</code> 仅在池主本机按需自动抢卡与停卡）。</li>
-      <li><b>同步余额、运行超时与 CU 预算保护、保卡停单与防空烧</b>：断点与产物走本机 <code>labmon colab drive</code>；任务支持 <code>timeout_min=</code> 运行超时保护与 <code>max_cu=</code> CU 预算保护；<code>queue kill</code> 默认仅停此单保卡续跑、加 <code>--release</code> 才停止并释卡，正常释卡先等排空与同步确认，同步异常会保留本地目录并发告警，实例失联或超宽限时按异常释卡止损并记录证据。</li>
+      <li><b>同步余额、运行超时与 CU 预算保护、保卡停单与防空烧</b>：断点与产物走本机 <code>labmon colab drive</code>；任务支持 <code>timeout_min=</code> 运行超时保护与 <code>max_cu=</code> CU 预算保护；看板确认后可「停单保卡」或「释卡」，分别对应 <code>queue kill</code> 与加 <code>--release</code> 的命令，正常释卡先等排空与同步确认，同步异常会保留本地目录并发告警，实例失联或超宽限时按异常释卡止损并记录证据。</li>
     </ul>
   </div>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步先在个人或互信共享 Colab 池排队，由池主本机 colab host 按需抢卡或手工拉起；第 2 步热卡在独立目录跑实验，自动保活、支持运行超时保护与 CU 预算保护，断点同步 Drive；第 3 步看板实时监控、支持保卡停单或释放、按本次执行拉取在线尾日志与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步先在个人或互信共享 Colab 池排队，由池主本机 colab host 按需抢卡或手工拉起；第 2 步热卡在独立目录跑实验，自动保活、支持运行超时保护与 CU 预算保护，断点同步 Drive；第 3 步看板确认后停单保卡或释放实例、按本次执行拉取在线尾日志与 22h 预警；第 4 步热卡经显存归零与目录清理原地复用于下一成员任务，空闲超时或显式释卡先排空确认再停实例，同步失败保留目录并告警">
         <defs>
           <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -523,7 +523,7 @@ html { scroll-behavior: smooth; }
         <rect class="node-r" x="452" y="20" width="194" height="122" rx="8"/>
         <circle cx="476" cy="44" r="11" class="f-run"/>
         <text class="t-on" x="472" y="48">3</text>
-        <text class="t" x="494" y="48">看板监控与停单</text>
+        <text class="t" x="494" y="48">看板停单须确认</text>
         <text class="s" x="466" y="74">实时尾日志与 22h 预警</text>
         <text class="s" x="466" y="96">默认保卡停单续跑下一单</text>
         <text class="s" x="466" y="118">加 --release 停止并释卡</text>
@@ -732,7 +732,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <figure class="guide">
     <h3>主机 <code>#/hosts</code></h3>
     <svg viewBox="0 0 328 184" role="img" aria-label="主机页可切换类型或接入主机，示例展示逐卡状态、续租状态与平台核对范围">
-      <text class="pin" x="16" y="28">①</text><text x="44" y="26">全部　平台服务器　独立主机　Colab</text>
+      <text class="pin" x="16" y="28">①</text><text x="44" y="26">全部　平台服务器　独立主机</text>
       <path class="fit" d="M44 34h28"/>
       <rect class="node-k" x="175" y="44" width="136" height="30" rx="6"/>
       <text class="pin" x="186" y="66">②</text><text x="216" y="64">+ 接入主机</text>
@@ -815,7 +815,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <li>记录不连贯时搜「事件缺口」，查看文件轮转或跳过损坏行的原因。</li>
     </ol></figcaption>
   </figure>
-  <p class="routes"><span>平台服务器 <code>#/hosts/scm</code></span><span>独立主机 <code>#/hosts/custom</code></span><span>Colab <code>#/hosts/colab</code></span></p>
+  <p class="routes"><span>平台服务器 <code>#/hosts/scm</code></span><span>独立主机 <code>#/hosts/custom</code></span><span>Colab <code>#/colab</code></span></p>
   <p class="routes"><span>我的账号 <code>#/me</code></span><span>人员与账号 <code>#/people</code>（管理员）</span></p>
   <p class="src">细节：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">docs/workbench.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#页面">fleet.md「页面」</a></p>
 </section>
@@ -1891,8 +1891,8 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
           <rect class="node-r" x="562" y="18" width="180" height="210" rx="6"/>
           <text class="t" x="576" y="42">统一视图与控制</text>
-          <text class="s" x="576" y="66">· #/hosts/colab 独立页</text>
-          <text class="s" x="576" y="88">· #/colab 右侧管理抽屉</text>
+          <text class="s" x="576" y="66">· #/colab 一级 Colab 池页</text>
+          <text class="s" x="576" y="88">· 成员趋势与全站尾日志抽屉</text>
           <text class="s" x="576" y="110">· 本人 CU 订阅 FIFO 推算</text>
           <text class="s" x="576" y="132">· Drive 用量与趋势</text>
           <text class="s" x="576" y="154">· 完整 labmon queue *</text>
@@ -1916,7 +1916,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机。</li>
         <li>满 22 小时或任务预计跨过 24 小时参考线时，尽快把产物保存到 Drive。实例也可能提前结束。</li>
         <li>默认 180 秒收不到状态上报会判失联，未结束的任务记失败。先核对云端实际状态和日志再重跑。</li>
-        <li>在「主机 → Colab」查余额和实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。若仍提示待确认，请核对对应会话是否还在计费。</li>
+        <li>在侧栏「Colab」独立页查余额、多人拆账与在线实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。若仍提示待确认，请核对对应会话是否还在计费。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>

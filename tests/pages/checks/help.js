@@ -53,7 +53,7 @@ module.exports = function register(ctx) {
 
     // 校验核心页面均有对应帮助章节
     const covered = new Set(secs.flatMap(s => s.pages || []));
-    for (const pg of ["home", "pool", "log", "hosts:all", "hosts:scm", "hosts:custom", "hosts:colab", "disk", "people", "me"]) {
+    for (const pg of ["home", "pool", "colab", "log", "hosts:all", "hosts:scm", "hosts:custom", "disk", "people", "me"]) {
       ok(covered.has(pg), `核心页面 ${pg} 缺少对应的帮助章节映射`);
     }
   });
@@ -105,9 +105,9 @@ module.exports = function register(ctx) {
     has(admPoolPop, 'data-help-deep="algo"', "管理员打开 pool_mode 微提示应联动展开 algo");
     run(C, "helpTipClose()");
 
-    // 关闭抽屉应回到 Colab 底页
+    // 关闭抽屉应回到 Colab 底页（#/hosts/colab 自动重定向为 #/colab）
     run(C, "closeDrw()");
-    ok(C.location.hash === "#/hosts/colab", `关闭帮助抽屉后应回到原底页，实际为 ${C.location.hash}`);
+    ok(C.location.hash === "#/colab", `关闭帮助抽屉后应回到原底页 #/colab，实际为 ${C.location.hash}`);
 
     // 离线快照模式：不输出外链，展开时展示清晰降级提示
     const off = makeOv({hash: "#/help/overview", protocol: "file:"});
