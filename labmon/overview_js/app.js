@@ -426,7 +426,10 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
   if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
-  if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
+  if (e.target.dataset?.popField && POP?.draft) {
+    POP.draft[e.target.dataset.popField] = e.target.value;
+    if (POP.k === "colab-inv-accept") { POP.touched = true; POP.err = null; }
+  }
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
   if (e.target.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
 });
@@ -520,6 +523,14 @@ document.addEventListener("keydown", e => {
   if (filterMenuKey(e, () => closePop())) return;
   if (e.key === "[" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.target.closest?.("input,textarea,select,[contenteditable]")) {
     e.preventDefault(); return document.querySelector("[data-side]")?.click();
+  }
+  if (e.key === "Enter" && e.target?.id === "cbinv-ge") {
+    const cf = e.target.closest?.("[data-cbinvf='accept']");
+    if (cf && typeof colabInvAcceptSubmit === "function") {
+      e.preventDefault();
+      colabInvAcceptSubmit(cf.dataset.cpid, cf.dataset.iid);
+      return;
+    }
   }
   if (e.target.dataset?.win) {
     if (e.key === "Enter") { e.preventDefault(); return schedWCommit(e.target.dataset.win, e.target.value); }
@@ -947,7 +958,7 @@ document.addEventListener("error", e => {
   p.classList.remove("has-av");
   img.replaceWith(document.createTextNode(img.dataset.avfb || "?"));
 }, true);
-document.addEventListener("submit", e => {                // 账号表单
+document.addEventListener("submit", e => {                // 账号表单：回车提交、口令管理认得出来，都改走 postJSON
   const f = e.target.closest?.("[data-accf]");
   if (!f) return;
   e.preventDefault();
@@ -978,6 +989,7 @@ async function poll(signal) {
   if (TL.d && !signal) return;                            // 拖动期间跳过定时刷新，立即采集仍取回新数据
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
   const myColab = JSON.stringify(D.my_colab ?? null), colabPools = JSON.stringify(D.colab_pools ?? null), avatars = JSON.stringify(D.avatars ?? null);
+  const colabInvCnt = Number(D.colab_invitation_count ?? 0);
   const repSum = JSON.stringify(D.reports_summary ?? null);
   let unchanged = false;
   try {
@@ -1014,7 +1026,9 @@ async function poll(signal) {
     if (OFFLINE !== was || PENDING) render(false);
     return;
   }
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  const invChanged = Number(D.colab_invitation_count ?? 0) !== colabInvCnt;
+  if (invChanged && route().kind === "colab" && typeof colabEnsureLive === "function") colabEnsureLive(true);
+  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh) {

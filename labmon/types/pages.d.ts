@@ -7,13 +7,18 @@ declare global {
 
   // 工作台脚本提供的自动刷新互斥状态与跨脚本共用助手，其他页面由 typeof 守卫。
   const SWB: Map<string, {timer?: number; post?: boolean}>;
-  let POP: object | null;
+  let POP: any;
+  let FFOCUS: string | null;
+  const popX: string;
   function popIs(k: string, id: string): boolean;
   function popToggle(k: string, id: string, extra?: object): void;
   function popClose(): void;
-  function popConfirm(btn: string, open: boolean, body: string, go: string): string;
+  function popConfirm(btn: string, open: boolean, body: string, go: string | null, keep?: boolean): string;
   function popMenu(menuKey: string, id: string, triggerOpts: Record<string, any>, items: Array<Record<string, any> | null | undefined>, opts?: {subPops?: Array<Record<string, any> | null | undefined>}): string;
   function ephStopPop(h: any, where?: string, label?: string): string;
+  function closeDrw(): void;
+  function accLoad(k: string): Promise<void>;
+  function accClearSensitive(): void;
   let DKEY: string | null;
   let MORE: boolean;
   let PROJ_POP: boolean;
@@ -88,6 +93,39 @@ declare global {
   };
   function colabSupplyBanner(pool: any, now?: number, opts?: {surface?: "card" | "drawer"}): string;
   function colabGuardReasonText(reason: string | null | undefined): string;
+  function colabDriveErrorText(code: string | null | undefined): string;
+  function colabDriveSetupMeta(pool: any): {
+    known: boolean;
+    ready: boolean;
+    protocol: number | null;
+    scope: string;
+    code: string;
+    level: "ok" | "warn" | "bad" | "mute";
+    badge: string;
+    label: string;
+    canBidirectional: boolean;
+    upgradeRequired: boolean;
+    checkedAt: number;
+  };
+  function colabDriveShareMeta(ds: any): {
+    state: string;
+    level: "ok" | "warn" | "bad" | "mute" | "acc";
+    badge: string;
+    text: string;
+    reason: string;
+    canRetry: boolean;
+    webViewLink: string | null;
+    folderId: string | null;
+    needsEmail: boolean;
+    externalAccess: boolean;
+    errorCode: string | null;
+  };
+  function colabInvitationCount(): number;
+  function colabInvitationsList(): any[];
+  function colabClearSensitive(): void;
+  function colabEnsureLive(force?: boolean): Promise<void>;
+  function colabInvAcceptSubmit(pid: string, iid: string): Promise<void>;
+  function colabInviteLockedBadges(st: any): Record<string, string>;
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;
   function canControlPoolJob(item: any, pool?: any): boolean;

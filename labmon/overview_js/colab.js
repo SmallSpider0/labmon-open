@@ -18,6 +18,268 @@ const COLAB_SYNCING = {};      // pid -> 正在触发供给端即时同步
 const COLAB_GRAB_BUSY = {};    // pid -> 正在执行主卡抢卡写操作
 /** @type {any} */
 let COLAB_GRAB_CLOCK = null;
+/** @type {{user: string | null, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null}} */
+const COLAB_LIVE = {user: null, invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null};
+
+// Colab Drive 共享与体检白名单错误码唯一中文映射（严禁渲染底层异常或 OAuth 原文）
+const COLAB_DRIVE_ERROR_TEXT = {
+  network:              "网络连接异常，稍后自动重试",
+  rate_limit:           "触发 Google Drive 请求限流，稍后自动重试",
+  recipient_invalid:    "邮箱无效或未关联可用 Google 账号，请核对后重试",
+  policy:               "Google 组织共享策略限制了外部目录授权",
+  binding_conflict:     "目录绑定冲突（可能存在同名历史目录），请池主核对移走历史目录后重试",
+  permission_conflict:  "目录权限冲突（如已有不兼容权限），请池主核对后重试",
+  external_access:      "托管授权已撤销，仍存在外部或继承访问来源",
+  scope_unknown:        "无法确认当前凭据的 Drive 授权范围，请重新运行 drive-setup",
+  scope_insufficient:   "当前 Drive 授权范围不足，请按引导升级权限",
+  login_required:       "本机 Google 登录已失效，请重新完成 colab login",
+  setup_required:       "池主本机尚未完成 Drive 共享配置（运行 labmon colab drive-setup）",
+  unknown:              "操作未能完成，请稍后重试或检查供给端状态",
+  ready:                "Drive 共享已就绪",
+  pending:              "正在体检本机 Drive 共享配置",
+  upgrade_required:     "本机供给端版本较旧，请升级后启用自动目录共享",
+  no_project:           "未找到可用 GCP 配额项目，请运行 drive-setup 创建或指定项目",
+  api_disabled:         "GCP 项目尚未启用 Google Drive API，请运行 drive-setup 启用",
+  project_denied:       "当前账号无权使用该 GCP 配额项目，请更换项目后重试",
+  scan_incomplete:      "未能枚举全部 GCP 项目，请用 --project 指定已有项目",
+  enable_pending:       "已提交启用 Drive API，生效后将自动复检",
+  dependencies_missing: "本机缺少 Drive 体检所需依赖，请先补齐环境",
+  quota_denied:         "GCP 配额项目权限不足（需 serviceusage.services.use）",
+};
+
+/**
+ * 将后端 Drive 共享/体检错误码映射为固定脱敏中文提示（未知码统一收敛）。
+ * @param {string | null | undefined} code
+ * @returns {string}
+ */
+function colabDriveErrorText(code) {
+  const k = String(code || "").trim();
+  if (!k) return "";
+  return Object.prototype.hasOwnProperty.call(COLAB_DRIVE_ERROR_TEXT, k)
+    ? COLAB_DRIVE_ERROR_TEXT[k]
+    : COLAB_DRIVE_ERROR_TEXT.unknown;
+}
+
+/**
+ * 统一解析 Colab 池 Drive 共享分级体检能力（主卡、编辑抽屉与 AI 引导共用唯一实现）。
+ * 严格区分算力在线、受控共享就绪（app_only）、完整双向同步（full）与旧协议待升级（protocol === 0）。
+ * @param {any} pool
+ */
+function colabDriveSetupMeta(pool) {
+  const info = pool?.provider_info || pool?.provider || null;
+  const hasProto = pool?.drive_share_protocol !== undefined || info?.drive_share_protocol !== undefined;
+  const hasScope = pool?.drive_scope_level !== undefined || info?.drive_scope_level !== undefined;
+  const hasCode = pool?.drive_setup_code !== undefined || info?.drive_setup_code !== undefined;
+  const hasReady = pool?.drive_share_ready !== undefined || info?.drive_share_ready !== undefined;
+  if (!hasProto && !hasScope && !hasCode && !hasReady) {
+    return {
+      known: false, ready: false, protocol: null, scope: "none", code: "",
+      level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("mute"),
+      badge: "", label: "", canBidirectional: false, upgradeRequired: false, checkedAt: 0,
+    };
+  }
+  const rawProto = pool?.drive_share_protocol ?? info?.drive_share_protocol;
+  const protocol = Number(rawProto) === 1 ? 1 : 0;
+  const rawScope = String(pool?.drive_scope_level ?? info?.drive_scope_level ?? "none");
+  const scope = (rawScope === "full" || rawScope === "app_only") ? rawScope : "none";
+  const ready = (pool?.drive_share_ready ?? info?.drive_share_ready) === true && protocol === 1 && scope !== "none";
+  const code = String(pool?.drive_setup_code ?? info?.drive_setup_code ?? (protocol === 0 ? "upgrade_required" : (ready ? "ready" : "unknown")));
+  const checkedAt = Number(pool?.drive_checked_at ?? info?.drive_checked_at ?? 0) || 0;
+  if (protocol === 0 || code === "upgrade_required") {
+    return {
+      known: true, ready: false, protocol: 0, scope: "none", code: "upgrade_required",
+      level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("warn"),
+      badge: "待升级供给端",
+      label: colabDriveErrorText("upgrade_required"),
+      canBidirectional: false, upgradeRequired: true, checkedAt,
+    };
+  }
+  if (ready && scope === "full") {
+    return {
+      known: true, ready: true, protocol: 1, scope: "full", code: "ready",
+      level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
+      badge: "Drive 完整授权",
+      label: "Drive 共享已就绪（完整授权，支持双向同步）",
+      canBidirectional: true, upgradeRequired: false, checkedAt,
+    };
+  }
+  if (ready && scope === "app_only") {
+    return {
+      known: true, ready: true, protocol: 1, scope: "app_only", code: "ready",
+      level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
+      badge: "Drive 已就绪",
+      label: "Drive 已就绪（自动共享个人目录与网页取回；跨账号 CLI 双向同步需升级授权）",
+      canBidirectional: false, upgradeRequired: false, checkedAt,
+    };
+  }
+  const isPend = code === "pending" || code === "enable_pending";
+  return {
+    known: true, ready: false, protocol: 1, scope, code,
+    level: /** @type {"ok" | "warn" | "bad" | "mute"} */ (isPend ? "mute" : "warn"),
+    badge: isPend ? "Drive 体检中" : "Drive 待配置",
+    label: colabDriveErrorText(code),
+    canBidirectional: false, upgradeRequired: false, checkedAt,
+  };
+}
+
+/**
+ * 统一解析成员个人 Drive 目录共享状态（池卡本人条、编辑抽屉正式成员与离池撤权区共用唯一实现）。
+ * 严禁将 external_access 展示为全部访问均已取消；仅放行安全的 https://drive.google.com/ 链接。
+ * @param {any} ds
+ */
+function colabDriveShareMeta(ds) {
+  const st = String(ds?.state || "needs_email");
+  const errCode = ds?.error_code ? String(ds.error_code) : null;
+  const reason = errCode ? colabDriveErrorText(errCode) : "";
+  const canRetry = !!ds?.can_retry;
+  const rawLink = typeof ds?.webViewLink === "string" ? ds.webViewLink.trim() : "";
+  const webViewLink = /^https:\/\/drive\.google\.com\//i.test(rawLink) ? rawLink : null;
+  const folderId = typeof ds?.folder_id === "string" && ds.folder_id ? ds.folder_id : null;
+  const extAccess = errCode === "external_access";
+  if (extAccess && (st === "revoked" || st === "needs_email")) {
+    return {
+      state: st, level: /** @type {"ok" | "warn" | "bad" | "mute" | "acc"} */ ("warn"),
+      badge: "外部访问提醒", text: "托管授权已撤，仍存在其他访问来源", reason,
+      canRetry: false, webViewLink: null, folderId: null, needsEmail: false, externalAccess: true, errorCode: errCode,
+    };
+  }
+  const map = {
+    needs_email:      {level: "warn", badge: "待补邮箱",   text: "补充 Google 邮箱后自动共享", needsEmail: true},
+    waiting_provider: {level: "mute", badge: "等供给端",   text: "等待池主供给端上线后自动共享"},
+    waiting_setup:    {level: "mute", badge: "等池主配置", text: "Drive 尚未配置，算力可正常使用"},
+    grant_pending:    {level: "acc",  badge: "等待共享",   text: "正在排队共享个人目录"},
+    granting:         {level: "acc",  badge: "共享中",     text: "正在创建并共享个人目录"},
+    shared:           {level: "ok",   badge: "已共享",     text: "个人目录已共享"},
+    grant_failed:     {level: "bad",  badge: "共享失败",   text: "目录共享失败"},
+    revoke_pending:   {level: "warn", badge: "待撤权",     text: "等待撤销目录访问权限"},
+    revoking:         {level: "warn", badge: "撤权中",     text: "正在撤销目录访问权限"},
+    revoke_failed:    {level: "bad",  badge: "撤权失败",   text: "撤权未完成"},
+    revoked:          {level: "mute", badge: "已撤权",     text: "托管目录权限已撤销"},
+  };
+  const base = map[st] || {level: "mute", badge: st || "未知", text: "目录状态同步中"};
+  return {
+    state: st,
+    level: /** @type {"ok" | "warn" | "bad" | "mute" | "acc"} */ (base.level),
+    badge: base.badge,
+    text: base.text,
+    reason,
+    canRetry,
+    webViewLink: st === "shared" ? webViewLink : null,
+    folderId: st === "shared" ? folderId : null,
+    needsEmail: !!base.needsEmail,
+    externalAccess: extAccess,
+    errorCode: errCode,
+  };
+}
+
+/** 清理全部 Colab 敏感前端缓存（退登、切号、权限变更或离池时调用，严防跨账号脏展示）。 */
+function colabClearSensitive() {
+  COLAB_LIVE.reqId += 1;
+  COLAB_LIVE.user = null;
+  COLAB_LIVE.invitations = null;
+  COLAB_LIVE.myDriveByPool = {};
+  COLAB_LIVE.loading = false;
+  COLAB_LIVE.loaded = false;
+  COLAB_LIVE.err = null;
+  COLAB_LIVE.at = 0;
+  COLAB_LIVE.busyKey = null;
+  if (typeof CED !== "undefined" && CED) colabEditLeave();
+  if (typeof CGRAB !== "undefined" && CGRAB) colabGrabLeave();
+  for (const k of Object.keys(COLAB_SER)) delete COLAB_SER[k];
+  for (const k of Object.keys(COLAB_HIST_UI)) delete COLAB_HIST_UI[k];
+  if (POP && (POP.k === "colab-inv-accept" || POP.k === "colab")) popClose();
+}
+
+/** 清理单个池的前端缓存（退出或被移出该池后调用）。 @param {string} pid */
+function colabClearPoolCache(pid) {
+  if (!pid) return;
+  delete COLAB_LIVE.myDriveByPool[pid];
+  if (typeof CED !== "undefined" && CED && CED.pid === pid) colabEditLeave();
+  if (typeof CGRAB !== "undefined" && CGRAB && CGRAB.pid === pid) colabGrabLeave();
+  for (const key of Object.keys(COLAB_SER)) {
+    if (key.slice(0, key.lastIndexOf(":")) === pid) delete COLAB_SER[key];
+  }
+  delete COLAB_HIST_UI[pid];
+}
+
+/** 获取当前用户待接受邀请列表（优先实时拉取，离线回退 D._colab_invitations）。 */
+function colabInvitationsList() {
+  if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && Array.isArray(COLAB_LIVE.invitations)) {
+    return COLAB_LIVE.invitations;
+  }
+  if (Array.isArray(D?._colab_invitations)) return D._colab_invitations;
+  return [];
+}
+
+/** 获取当前用户待接受邀请数量（用于导航红点与提示）。 */
+function colabInvitationCount() {
+  if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && Array.isArray(COLAB_LIVE.invitations)) {
+    return COLAB_LIVE.invitations.length;
+  }
+  if (Array.isArray(D?._colab_invitations)) return D._colab_invitations.length;
+  return Math.max(0, Number(D?.colab_invitation_count) || 0);
+}
+
+/** 获取非池主成员当前池的本人 Drive 共享状态（合并 /api/colab/pools 返回的链接）。 @param {any} p */
+function colabMyDriveOf(p) {
+  if (!p || p.is_owner) return null;
+  if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && COLAB_LIVE.myDriveByPool[p.pool_id]) {
+    return COLAB_LIVE.myDriveByPool[p.pool_id];
+  }
+  return p.my_drive || null;
+}
+
+/** 在 #/colab 按需拉取实时邀请与本人目录链接（GET /api/colab/pools，失败回落 /api/colab/invitations）。 @param {boolean} [force] */
+async function colabEnsureLive(force = false) {
+  if (!LIVE || !ME?.name) return;
+  const reqUser = ME.name;
+  if (COLAB_LIVE.user && COLAB_LIVE.user !== reqUser) {
+    COLAB_LIVE.invitations = null;
+    COLAB_LIVE.myDriveByPool = {};
+    COLAB_LIVE.loaded = false;
+    COLAB_LIVE.at = 0;
+  }
+  const now = Date.now();
+  if (!force) {
+    if (COLAB_LIVE.loading && COLAB_LIVE.user === reqUser) return;
+    if ((COLAB_LIVE.loaded || COLAB_LIVE.at > 0) && COLAB_LIVE.user === reqUser && now - COLAB_LIVE.at < 15000) return;
+  }
+  const reqId = ++COLAB_LIVE.reqId;
+  COLAB_LIVE.user = reqUser;
+  COLAB_LIVE.loading = true;
+  COLAB_LIVE.err = null;
+  try {
+    let r = await api("api/colab/pools", {cache: "no-store"});
+    let j = await r.json().catch(() => ({}));
+    if (COLAB_LIVE.reqId !== reqId || ME?.name !== reqUser) return;
+    if (!r.ok && r.status !== 409 && r.status !== 401) {
+      r = await api("api/colab/invitations", {cache: "no-store"});
+      j = await r.json().catch(() => ({}));
+      if (COLAB_LIVE.reqId !== reqId || ME?.name !== reqUser) return;
+    }
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    COLAB_LIVE.invitations = Array.isArray(j.invitations) ? j.invitations : [];
+    if (Array.isArray(j.pools)) {
+      /** @type {Record<string, any>} */
+      const map = {};
+      for (const p of j.pools) {
+        if (p && p.pool_id && !p.is_owner && p.my_drive) map[p.pool_id] = p.my_drive;
+      }
+      COLAB_LIVE.myDriveByPool = map;
+    }
+    COLAB_LIVE.loaded = true;
+    COLAB_LIVE.at = Date.now();
+    COLAB_LIVE.err = null;
+  } catch (e) {
+    if (COLAB_LIVE.reqId !== reqId || ME?.name !== reqUser) return;
+    COLAB_LIVE.err = colabFriendlyErr(e?.message || e, "读取邀请与目录状态失败");
+    COLAB_LIVE.at = Date.now();
+  }
+  if (COLAB_LIVE.reqId === reqId && ME?.name === reqUser) {
+    COLAB_LIVE.loading = false;
+    render(false);
+  }
+}
 
 // Colab 自动抢卡唯一中文状态映射（主卡进度区与抽屉共用）
 const COLAB_GRAB_STATUS = {
@@ -1197,11 +1459,11 @@ function colabPoolsList() {
   }];
 }
 
-/** 聚合侧边栏 Colab 入口红点数（池主供给高优故障、余额过低、到期提醒、24h 内将耗尽、自动抢卡暂停或待核对实例）。 */
+/** 聚合侧边栏 Colab 入口红点数（待接受邀请、池主供给高优故障、余额过低、到期提醒、24h 内将耗尽、自动抢卡暂停或待核对实例）。 */
 function colabNavAlerts() {
   const pools = colabPoolsList();
   const now = D.generated || Date.now() / 1000;
-  let bad = 0;
+  let bad = colabInvitationCount();
   for (const p of pools) {
     const grabAtt = !!(p.grab_attention && !p.grab_attention.paused_only);
     if (grabAtt) bad += Math.max(1, Number(p.grab_attention.count) || 1);
@@ -1252,13 +1514,30 @@ function colabPoolVisible(pid) {
 function logTailVisible(q) {
   return canReadPoolJobLog(q) && (!q.host.startsWith("colab:") || colabPoolVisible(q.host));
 }
-// 覆盖从抽屉进入帮助、后台刷新时被移出池或权限切换等场景。
+// 覆盖从抽屉进入帮助、后台刷新时被移出池、切号或权限切换等场景。
 function colabPruneAccess() {
+  if (LIVE && COLAB_LIVE.user && ME?.name && COLAB_LIVE.user !== ME.name) {
+    colabClearSensitive();
+    return;
+  }
   const list = colabPoolsList();
+  for (const pid of Object.keys(COLAB_LIVE.myDriveByPool)) {
+    const pHit = list.find(x => x.pool_id === pid);
+    if (!pHit || pHit.is_owner) delete COLAB_LIVE.myDriveByPool[pid];
+  }
   if (CED) {
     const pEd = list.find(x => x.pool_id === CED.pid);
     if (!colabPoolVisible(CED.pid) && !colabCanEdit(CED.pid)) colabEditLeave();
-    else if (pEd && CED.hostView && Boolean(CED.hostView.is_owner) !== Boolean(pEd.is_owner)) CED.hostView = null;
+    else if (pEd) {
+      if (CED.hostView && Boolean(CED.hostView.is_owner) !== Boolean(pEd.is_owner)) CED.hostView = null;
+      if (Boolean(CED.wasOwner) !== Boolean(pEd.is_owner) || Boolean(CED.wasCanManageWeights) !== Boolean(colabCanManageWeights(pEd))) {
+        CED.membersData = null;
+        CED.pendingInvites = [];
+        CED.revocations = [];
+        CED.wasOwner = !!pEd.is_owner;
+        CED.wasCanManageWeights = colabCanManageWeights(pEd);
+      }
+    }
   }
   if (CGRAB) {
     const pGr = list.find(x => x.pool_id === CGRAB.pid);
@@ -2041,13 +2320,28 @@ function colabPoolRequiresDriveSync(p) {
 }
 
 /**
- * 提取 Colab 池共享 Drive 配置摘要（用于 AI 提示词按需附上目录约定）。
+ * 提取 Colab 池共享 Drive 配置与分级就绪摘要（唯一实现，供池卡、抽屉与 AI 提示词共用）。
  * @param {any} p
  */
 function colabPoolDriveMeta(p) {
   const poolRoot = String(p?.pool_root || p?.drive_summary?.pool_root || p?.drive?.pool_root || "").trim();
-  const hasDrive = colabPoolRequiresDriveSync(p);
-  return {poolRoot, hasDrive};
+  const requiresDriveSync = colabPoolRequiresDriveSync(p);
+  const setupMeta = colabDriveSetupMeta(p);
+  const myDrive = colabMyDriveOf(p);
+  const shareMeta = myDrive ? colabDriveShareMeta(myDrive) : null;
+  return {
+    poolRoot,
+    hasDrive: requiresDriveSync,
+    requiresDriveSync,
+    driveScopeLevel: setupMeta.scope,
+    driveShareReady: setupMeta.ready,
+    driveSetupCode: setupMeta.code,
+    driveShareProtocol: setupMeta.protocol,
+    setupMeta,
+    myDrive,
+    shareState: shareMeta?.state || null,
+    hasFolderLink: !!shareMeta?.webViewLink,
+  };
 }
 
 /**
@@ -2075,7 +2369,7 @@ function colabOwnerOnboardPrompt(pid, p = null) {
  */
 function colabMemberOnboardPrompt(p) {
   const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
-  const {poolRoot, hasDrive} = colabPoolDriveMeta(p);
+  const {poolRoot, hasDrive, driveShareReady} = colabPoolDriveMeta(p);
   return aiOnboardPrompt(urls.primary, ME?.entry, {
     kind: "colab_member",
     poolId: p?.pool_id || "",
@@ -2083,6 +2377,7 @@ function colabMemberOnboardPrompt(p) {
     member: ME?.name || "",
     poolRoot,
     hasDrive,
+    driveShareReady,
     hasCa: urls.hasCa,
     lanUrl: urls.lanUrl,
     publicUrl: urls.pubUrl,
@@ -2090,7 +2385,7 @@ function colabMemberOnboardPrompt(p) {
 }
 
 /**
- * 池主未连入本机供给端时的引导卡片（内嵌唯一 aiPromptBox + 折叠 3 步手动命令；在线后自动隐藏）。
+ * 池主未连入本机供给端时的引导卡片（内嵌唯一 aiPromptBox + 折叠 4 步手动命令；在线后自动隐藏）。
  * @param {string} pid
  * @param {any} [p]
  * @param {{standalone?: boolean, headExtra?: string}} [opts]
@@ -2099,12 +2394,13 @@ function colabOnboardCard(pid, p = null, opts = {}) {
   const prompt = colabOwnerOnboardPrompt(pid, p);
   const manualSteps = [
     "labmon update",
+    `labmon colab drive-setup --pool ${pid} --json`,
     `labmon colab host token --pool ${pid} --save`,
     `labmon colab host install --pool ${pid}`,
   ];
   const manualCmdAll = manualSteps.join("\n");
   const manualFold = `<details class="dfold colab-manual-fold">
-    <summary class="sm mut">不用 AI，手动 3 步命令</summary>
+    <summary class="sm mut">不用 AI，手动命令步骤</summary>
     <div class="colab-manual-body">
       <div class="row wrap" style="justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
         <span class="sm mut">首次使用前请先确认本机已装好 <code>google-colab-cli</code> 并完成一次 <code>colab login</code>：</span>
@@ -2112,14 +2408,15 @@ function colabOnboardCard(pid, p = null, opts = {}) {
       </div>
       <ol class="colab-manual-ol sm">
         <li><code>${esc(manualSteps[0])}</code> <span class="mut">更新命令行与 skill</span></li>
-        <li><code>${esc(manualSteps[1])}</code> <span class="mut">领取受限供给端令牌并 0600 落盘</span></li>
-        <li><code>${esc(manualSteps[2])}</code> <span class="mut">安装本机常驻守护（随后跑 <code>labmon colab host status --pool ${esc(pid)}</code> 验证）</span></li>
+        <li><code>${esc(manualSteps[1])}</code> <span class="mut">自动发现可用 GCP 配额项目并体检 Drive 共享（默认零 rclone，未就绪也不阻断算力）</span></li>
+        <li><code>${esc(manualSteps[2])}</code> <span class="mut">领取受限供给端令牌并 0600 落盘</span></li>
+        <li><code>${esc(manualSteps[3])}</code> <span class="mut">安装本机常驻守护（随后跑 <code>labmon colab host status --pool ${esc(pid)} --json</code> 验证）</span></li>
       </ol>
     </div>
   </details>`;
   const desc = opts.standalone
-    ? "还没有接入个人 Colab 算力池或加入任何共享池。把下面指令复制到 Claude Code / Codex / Cursor / Antigravity 等 AI 助手，按步骤更新命令行、装好 google-colab-cli、领取受限供给端令牌并安装本机常驻守护。"
-    : "复制到 Claude Code / Codex / Cursor / Antigravity 等 AI 助手，按步骤更新命令行、装好 google-colab-cli、领取受限供给端令牌并安装本机常驻守护。";
+    ? "还没有接入个人 Colab 算力池或加入任何共享池。把下面指令复制到 Claude Code / Codex / Cursor / Antigravity 等 AI 助手，按步骤更新命令行、体检 Drive 共享、领取受限供给端令牌并安装本机常驻守护。"
+    : "复制到 Claude Code / Codex / Cursor / Antigravity 等 AI 助手，按步骤更新命令行、体检 Drive 共享、领取受限供给端令牌并安装本机常驻守护。";
   const boxHtml = aiPromptBox({
     prompt,
     copyLabel: "复制给 AI 自动配好",
@@ -2252,6 +2549,150 @@ function colabGrabProgressSec(p, now) {
 }
 
 /**
+ * 渲染 #/colab 顶部的「待接受 Colab 池邀请」区块（即使当前无任何可用池也必须可见）。
+ * 接受弹窗预填本人已有 Google 邮箱（按需从 GET /api/account/google-email 读取），首次必填，允许顺手修改；拒绝无需邮箱。
+ */
+function colabInvitationsSec() {
+  const list = colabInvitationsList();
+  const loadErr = LIVE && COLAB_LIVE.err && !list.length
+    ? `<div class="rn-err" style="margin-bottom:10px">${esc(COLAB_LIVE.err)} <button type="button" class="lnk" data-cp-act="inv-reload">重试</button></div>`
+    : "";
+  if (!list.length) return loadErr;
+  const canAct = !LIVE || !!ME?.account;
+  const knownGe = (typeof ACC !== "undefined" && ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email)
+    ? String(ACC.googleEmail.google_email)
+    : "";
+  const rows = list.map(inv => {
+    const iid = String(inv.invite_id || "");
+    const pid = String(inv.pool_id || "");
+    const lbl = String(inv.label || pid);
+    const busy = COLAB_LIVE.busyKey === iid;
+    const accOpen = popIs("colab-inv-accept", iid);
+    const draftGe = accOpen
+      ? (POP.touched ? String(POP.draft?.ge ?? "") : String(POP.draft?.ge || knownGe || ""))
+      : knownGe;
+    const accBtn = `<button type="button" class="btn mini-btn pri" data-cp-act="inv-accept-open" data-cpid="${esc(pid)}" data-iid="${esc(iid)}" aria-haspopup="dialog" aria-expanded="${accOpen}"${!canAct || busy ? " disabled" : ""}${!canAct ? ` ${tip("请使用本人账号在浏览器登录后接受邀请")}` : ""}>接受邀请</button>`;
+    const accForm = accOpen ? `<div class="aform acc-pop-form colab-inv-form" data-cbinvf="accept" data-cpid="${esc(pid)}" data-iid="${esc(iid)}">
+      <b>确认加入 ${esc(lbl)}</b>
+      <label>Google 邮箱（必填）<input class="ain" id="cbinv-ge" type="email" data-pop-field="ge" value="${esc(draftGe)}" placeholder="输入接收个人目录共享的 Google 邮箱" autocomplete="email" required></label>
+      <div class="sm mut">加入后立即获得算力使用资格，池主供给端会自动创建并共享你的个人 Drive 目录；此处修改邮箱也会同步更新你已加入的其他 Colab 池。</div>
+      ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}
+      <div class="pop-b"><button type="button" class="btn pri" data-cp-act="inv-accept-go" data-cpid="${esc(pid)}" data-iid="${esc(iid)}" ${busy ? "disabled" : ""}>${busy ? "提交中…" : "确认加入"}</button>${popX}</div>
+    </div>` : "";
+    const accPop = popConfirm(accBtn, accOpen, accForm, null, true);
+    const decPop = canAct
+      ? colabConfirmBtn(
+          JSON.stringify(["inv-decline", pid, iid]),
+          `data-cp-act="inv-decline" data-cpid="${esc(pid)}" data-iid="${esc(iid)}"${busy ? " disabled" : ""}`,
+          "拒绝",
+          `拒绝加入 ${lbl}（${pid}）后，该邀请将被移除；之后如需加入可请池主重新邀请。`,
+          "btn mini-btn",
+        )
+      : `<button type="button" class="btn mini-btn" disabled ${tip("请使用本人账号在浏览器登录后拒绝邀请")}>拒绝</button>`;
+    return `<div class="colab-inv-row" data-colab-invite="${esc(iid)}" data-colab-invite-pool="${esc(pid)}">
+      <div class="colab-inv-main">
+        <div class="colab-inv-top">
+          <b>${esc(lbl)}</b>
+          <code class="sm">${esc(pid)}</code>
+          <span class="badge b-acc tag-sm">待接受</span>
+        </div>
+        <div class="sm mut">邀请于 ${inv.invited_at ? esc(tsNear(inv.invited_at)) : "刚刚"} · 确认 Google 邮箱后即可投单并自动共享个人 Drive 目录</div>
+      </div>
+      <div class="colab-inv-acts">${accPop}${decPop}</div>
+    </div>`;
+  }).join("");
+  return `${loadErr}<section class="card colab-inv-sec" data-colab-inv-sec="1" data-colab-invitations="${list.length}">
+    <div class="chd wrap"><b>待接受的 Colab 池邀请</b><span class="badge b-acc num">${list.length}</span><span class="sp"></span><span class="sm mut">接受前不授予算力资格，也不共享目录</span></div>
+    <div class="colab-inv-list">${rows}</div>
+  </section>`;
+}
+
+/**
+ * 渲染非池主成员的本人 Drive 目录共享状态条（含次级网页直链、待补邮箱引导与脱敏失败原因）。
+ * @param {any} p
+ */
+function colabMyDriveStrip(p) {
+  if (!p || p.is_owner) return "";
+  const myDrive = colabMyDriveOf(p);
+  if (!myDrive) return "";
+  const dm = colabDriveShareMeta(myDrive);
+  const bCls = `b-${dm.level}`;
+  const reasonHtml = dm.reason && !dm.externalAccess ? `<span class="sm mut">· ${esc(dm.reason)}</span>` : "";
+  let actHtml = "";
+  if (dm.state === "shared") {
+    const linkBtn = dm.webViewLink
+      ? `<a class="btn mini-btn" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer" data-colab-drive-link="${esc(p.pool_id)}">打开 Drive 目录</a>`
+      : "";
+    actHtml = `<span class="sm mut">AI 运行 <code>labmon colab pools --json</code> 自动发现目录</span>${linkBtn}`;
+  } else if (dm.needsEmail) {
+    actHtml = `<a class="btn mini-btn pri" href="#/me" data-colab-need-email="${esc(p.pool_id)}">去账号页填邮箱</a>`;
+  } else if (dm.state === "grant_failed" && dm.errorCode === "recipient_invalid") {
+    actHtml = `<a class="btn mini-btn" href="#/me">检查我的邮箱</a>`;
+  }
+  return `<div class="colab-mydrive-bar is-${dm.level}" data-colab-mydrive="${esc(p.pool_id)}" data-share-state="${esc(dm.state)}">
+    <span class="badge ${bCls} tag-sm">${esc(dm.badge)}</span>
+    <span class="sm">${esc(dm.text)}</span>
+    ${reasonHtml}
+    <span class="sp"></span>
+    <span class="colab-mydrive-acts">${actHtml}</span>
+  </div>`;
+}
+
+/**
+ * 池主本机供给端在线但 Drive 共享尚未就绪/版本过旧时的紧凑提示条（不影响算力使用）。
+ * @param {any} p
+ */
+function colabDriveSetupStrip(p) {
+  if (!p?.is_owner || !p.provider_online) return "";
+  const ds = colabDriveSetupMeta(p);
+  if (!ds.known || ds.ready) return "";
+  const cmd = `labmon colab drive-setup --pool ${p.pool_id} --json`;
+  const actHtml = ds.upgradeRequired
+    ? `<span class="sm mut">运行 <code>labmon update</code> 后重装守护</span>`
+    : `<button type="button" class="btn mini-btn" data-copy="${esc(cmd)}">复制体检命令</button>`;
+  return `<div class="colab-mydrive-bar is-${ds.level}" data-colab-drive-setup="${esc(p.pool_id)}" data-setup-code="${esc(ds.code)}">
+    <span class="badge b-${ds.level} tag-sm">${esc(ds.badge)}</span>
+    <span class="sm">${esc(ds.label)}</span>
+    <span class="sm mut">· 算力排队不受影响</span>
+    <span class="sp"></span>
+    <span class="colab-mydrive-acts">${actHtml}</span>
+  </div>`;
+}
+
+/**
+ * 构造非池主正式成员的「退出该池」操作规格（主卡「更多 ▾」与详情抽屉共用）。
+ * @param {any} p
+ */
+function colabLeavePoolSpec(p) {
+  if (!p || p.is_owner) return null;
+  const canLeave = !LIVE || !!ME?.account;
+  const popKey = JSON.stringify(["leave-pool", p.pool_id]);
+  const attrs = `data-cp-act="leave-pool" data-cpid="${esc(p.pool_id)}"`;
+  const impact = `退出 ${p.label || p.pool_id} 后，将立即取消本池算力使用资格与待跑任务，并由供给端自动撤销你的托管 Drive 目录权限；历史结果文件会保留。`;
+  return {
+    popKey,
+    canLeave,
+    attrs,
+    impact,
+    menuItem: {
+      label: "退出该池",
+      sub: "立即取消算力资格并自动撤权，保留历史文件",
+      ico: "x",
+      danger: true,
+      disabled: !canLeave,
+      attrs,
+      tip: canLeave ? impact : "请使用本人账号在浏览器登录后退出该池",
+    },
+    subPop: {
+      open: popIs("colab", popKey),
+      keep: false,
+      body: () => `<b>退出 ${esc(p.label || p.pool_id)}？</b><div class="rn-note">${esc(impact)}</div>`,
+      go: () => `<button type="button" class="btn pri dz" ${attrs} data-cp-yes="1">确认退出该池</button>`,
+    },
+  };
+}
+
+/**
  * 单张 Colab 池主卡（1:1 复刻新版算力池 .card.pool-card）。
  * @param {any} p
  * @param {Map<string, any>} hostsById
@@ -2277,6 +2718,10 @@ function colabPoolCard(p, hostsById, now) {
   const modeTag = shared
     ? `<span class="badge b-acc">多人共享 · ${p.members.length} 人</span>`
     : `<span class="badge b-mute">单人池</span>`;
+  const driveSetup = colabDriveSetupMeta(p);
+  const driveTag = driveSetup.known
+    ? `<span class="badge b-${driveSetup.level} tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`
+    : "";
   const gpuOrder = Array.isArray(p.gpu_order) && p.gpu_order.length ? p.gpu_order.join(" → ") : "默认 GPU 顺位";
   const gpuChip = `<span class="badge b-mute tag-sm">${esc(gpuOrder)}${p.high_mem ? " · 高内存" : ""}</span>`;
   const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
@@ -2293,6 +2738,16 @@ function colabPoolCard(p, hostsById, now) {
     : "";
   const canEditW = !p.is_owner && colabCanManageWeights(p) && shared;
   const editBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(p.pool_id))}">${p.is_owner ? "编辑" : (canEditW ? "编辑权重" : "池详情")}</button>`;
+  const leaveSpec = colabLeavePoolSpec(p);
+  const memberMoreBtn = leaveSpec
+    ? popMenu(
+        "colab-pool-more",
+        p.pool_id,
+        {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || p.pool_id} 更多操作`},
+        [leaveSpec.menuItem],
+        {subPops: [leaveSpec.subPop]},
+      )
+    : "";
 
   const sm = colabSupplyMeta(p, now);
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
@@ -2310,6 +2765,7 @@ function colabPoolCard(p, hostsById, now) {
 
   // 供给健康 / 离线冻结 / 结果抢救高优横幅（优先级高于普通冷却与抢卡面板）
   const supplyBannerHtml = colabSupplyBanner(p, now, {surface: "card"});
+  const driveStripHtml = p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p);
 
   // 自动抢卡进度直显面板（无活跃抢卡/冷却/冻结时不渲染，零空噪声）
   const grabPanelHtml = colabGrabProgressSec(p, now);
@@ -2329,14 +2785,15 @@ function colabPoolCard(p, hostsById, now) {
   return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <b>${esc(p.label)}</b><code class="sm">${esc(p.pool_id)}</code>${modeTag}${helpTip("colab_cu")}${gpuChip}
+        <b>${esc(p.label)}</b><code class="sm">${esc(p.pool_id)}</code>${modeTag}${driveTag}${helpTip("colab_cu")}${gpuChip}
         <span class="sp"></span>
-        <span class="sm mut num">${esc(topRightStat)}</span>${grabLogBtn}${memberAiBtn}${editBtn}
+        <span class="sm mut num">${esc(topRightStat)}</span>${grabLogBtn}${memberAiBtn}${editBtn}${memberMoreBtn}
       </div>
       ${subHtml}
       ${slimBarHtml}
     </div>
     ${supplyBannerHtml}
+    ${driveStripHtml}
     ${grabPanelHtml}
     ${onboardHtml}
     <div class="pool-ws-grid">
@@ -2347,23 +2804,25 @@ function colabPoolCard(p, hostsById, now) {
   </div>`;
 }
 
-/** 顶层一级页 #/colab（单池直出主卡；多池复用 .pool-multi-bar 汇总条 + 垂直堆叠同款卡片）。 */
+/** 顶层一级页 #/colab（顶部展示待接受邀请；单池直出主卡；多池复用 .pool-multi-bar 汇总条 + 垂直堆叠同款卡片）。 */
 function colabPage() {
   colabHistClear();
+  if (LIVE && ME?.name) colabEnsureLive(false);
   const pools = colabPoolsList();
   const now = D.generated || Date.now() / 1000;
   /** @type {Map<string, any>} */
   const hostsById = new Map();
   for (const h of /** @type {any[]} */ (D.hosts || [])) hostsById.set(h.id, h);
   const msg = CMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
+  const invSec = colabInvitationsSec();
   if (!pools.length) {
     colabGrabClockStop();
     const owner = ME?.name || "me";
     const pid = `colab:${owner}`;
     const initBtn = LIVE && ME ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">配置个人 Colab 池</button>` : "";
-    return msg + colabOnboardCard(pid, null, {standalone: true, headExtra: initBtn});
+    return msg + invSec + colabOnboardCard(pid, null, {standalone: true, headExtra: initBtn});
   }
-  let s = msg;
+  let s = msg + invSec;
   if (pools.some(p => !!p?.is_owner && colabIsShared(p))) {
     s += pushRecommendBanner({
       scene: "colab_shared_owner",
@@ -2459,16 +2918,23 @@ function colabEditInit(pid) {
     default_max_cu: p.default_max_cu != null ? String(p.default_max_cu) : "",
     idle_release_s: String(p.idle_release_s ?? 300),
     require_drive_sync: effDriveSync,
-    members: [...extraMems],
     weights: initWeights,
     expire_at: rawExpStr,
     sub_grant_day: sub.grant_day != null ? String(sub.grant_day) : "",
     sub_monthly_cu: sub.monthly_cu != null ? String(sub.monthly_cu) : "",
     sub_start_date: String(sub.start_date || ""),
   };
+  const preMembers = D?._colab_members?.[pid] || null;
+  const isOwner = !!p.is_owner;
+  const canManageW = colabCanManageWeights(p);
+  const initActive = Array.isArray(preMembers?.active)
+    ? preMembers.active.filter(m => m && m.role !== "owner" && String(m.user || "").toLowerCase() !== ownerLow).map(m => String(m.user))
+    : [...extraMems];
   CED = {
     pid,
     owner,
+    wasOwner: isOwner,
+    wasCanManageWeights: canManageW,
     origTargets: colabFormTargets(initForm),
     pendingTargets: false,
     busy: false,
@@ -2479,13 +2945,22 @@ function colabEditInit(pid) {
     tokenOnce: null,
     hostView: null,
     hostLoading: LIVE,
-    origMembers: [...extraMems],
+    activeMembers: initActive,
+    pendingInvites: Array.isArray(preMembers?.pending) ? [...preMembers.pending] : [],
+    revocations: Array.isArray(preMembers?.revocations) ? [...preMembers.revocations] : [],
+    inviteDraft: [],
+    membersData: preMembers,
+    membersLoading: LIVE && !!ME?.account && (isOwner || canManageW) && !preMembers,
+    membersErr: null,
+    membersReqId: 0,
+    memberBusy: {},
     origWeights,
     origForm: {...initForm, gpu_order: [...initForm.gpu_order], weights: {...initWeights}},
     form: initForm,
   };
-  if (LIVE && p.is_owner) extCandsNeed();
+  if (LIVE && isOwner) extCandsNeed();
   if (LIVE) colabLoadHostView(CED);
+  if (LIVE && ME?.account && (isOwner || canManageW)) colabLoadMembers(CED);
 }
 function colabFormTargets(f) {
   return f.gpu_order.length ? f.gpu_order.map(accel => ({accel, high_mem: !!f.high_mem})) : null;
@@ -2505,12 +2980,63 @@ async function colabLoadHostView(st) {
   if (CED === st) { st.hostLoading = false; render(false); }
 }
 
-function colabMemberDiff(st) {
-  const diff = (a, b) => {
-    const seen = new Set(b.map(x => x.toLowerCase()));
-    return a.filter(x => !seen.has(x.toLowerCase()));
-  };
-  return {toAdd: diff(st.form.members, st.origMembers), toRm: diff(st.origMembers, st.form.members)};
+/** 按需加载池成员管理三分区（正式成员 + 待确认邀请 + 离池撤权；仅池主与同池授权管理员调用）。 @param {any} st */
+async function colabLoadMembers(st) {
+  if (!st || !LIVE || !ME?.account) return;
+  const reqId = ++st.membersReqId;
+  const reqUser = ME?.name || null;
+  st.membersLoading = true;
+  st.membersErr = null;
+  try {
+    const r = await api(colabPoolApi(st.pid, "/members"), {cache: "no-store"});
+    const j = await r.json().catch(() => ({}));
+    if (CED !== st || st.membersReqId !== reqId || ME?.name !== reqUser) return;
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    if (!Array.isArray(j.active)) {
+      st.membersErr = null;
+      return;
+    }
+    const ownerLow = String(st.owner || st.pid.replace(/^colab:/, "")).toLowerCase();
+    const activeRows = Array.isArray(j.active) ? j.active : [];
+    const pendRows = Array.isArray(j.pending) ? j.pending : [];
+    const revRows = Array.isArray(j.revocations) ? j.revocations : [];
+    st.membersData = {active: activeRows, pending: pendRows, revocations: revRows};
+    st.activeMembers = activeRows
+      .filter(m => m && m.role !== "owner" && String(m.user || "").toLowerCase() !== ownerLow)
+      .map(m => String(m.user));
+    st.pendingInvites = pendRows;
+    st.revocations = revRows;
+    // 清理草稿中已入池或已发出邀请的账号
+    const blockLow = new Set([
+      ownerLow,
+      ...st.activeMembers.map(u => u.toLowerCase()),
+      ...pendRows.map(inv => String(inv.user || "").toLowerCase()),
+    ]);
+    st.inviteDraft = (st.inviteDraft || []).filter(u => !blockLow.has(String(u).toLowerCase()));
+    if (!st.form.weights || typeof st.form.weights !== "object") st.form.weights = {};
+    for (const u of [st.owner, ...st.activeMembers]) {
+      if (u && !Object.prototype.hasOwnProperty.call(st.form.weights, u)) st.form.weights[u] = "1";
+    }
+    st.membersErr = null;
+  } catch (e) {
+    if (CED !== st || st.membersReqId !== reqId || ME?.name !== reqUser) return;
+    st.membersErr = colabFriendlyErr(e?.message || e, "读取成员管理状态失败");
+  }
+  if (CED === st && st.membersReqId === reqId && ME?.name === reqUser) {
+    st.membersLoading = false;
+    render(false);
+  }
+}
+
+/** 构造邀请选择器中的锁定标签（已发出待确认邀请的账号禁用，防止重复提交）。 @param {any} st */
+function colabInviteLockedBadges(st) {
+  /** @type {Record<string, string>} */
+  const map = {};
+  for (const inv of st?.pendingInvites || []) {
+    const low = String(inv?.user || "").trim().toLowerCase();
+    if (low) map[low] = "待确认";
+  }
+  return map;
 }
 
 /** @param {any} f */
@@ -2524,14 +3050,14 @@ function colabCanEdit(pid) {
   return p ? !!p.is_owner : !LIVE || pid.toLowerCase() === `colab:${ME?.name}`.toLowerCase();
 }
 /**
- * 统一解析编辑抽屉当前成员权重行与均分状态（colabWeightSec 与 colabEditWeightInput 共用唯一实现）。
+ * 统一解析编辑抽屉当前正式成员权重行与均分状态（严禁把待确认邀请或邀请草稿计入权重）。
  * @param {any} st
  * @param {any} p
  * @param {string} owner
  */
 function colabWeightRows(st, p, owner) {
   const f = st.form;
-  const members = [owner, ...(f.members || [])];
+  const members = [owner, ...(st.activeMembers || [])];
   const wMap = f.weights || {};
   const rows = members.map(u => {
     const raw = String(wMap[u] ?? "1").trim();
@@ -2689,6 +3215,168 @@ function colabEditCapSec(st, p, isOwner, dis, now) {
   </div>`;
 }
 
+/**
+ * 渲染编辑/详情抽屉中的「成员与邀请管理」三分区（正式成员 / 待确认邀请 / 离池撤权进度 + 邀请选择器）。
+ * 严守脱敏边界：邮箱仅在池主或授权管理员的管理视图以纯文本展示，不放 data-* 属性或悬停提示；普通成员仅见成员名单与本人状态。
+ * @param {any} st
+ * @param {any} p
+ * @param {string} owner
+ * @param {boolean} isOwner
+ * @param {boolean} canViewAdminMembers
+ */
+function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
+  const activeCount = (st.activeMembers || []).length + 1;
+  const pendList = st.pendingInvites || [];
+  const revList = st.revocations || [];
+  const canWrite = LIVE && isOwner && ME?.write !== false && !st.busy;
+
+  if (!canViewAdminMembers) {
+    const myDrive = colabMyDriveOf(p);
+    const myDriveHtml = myDrive ? (() => {
+      const dm = colabDriveShareMeta(myDrive);
+      const linkBtn = dm.webViewLink
+        ? `<a class="btn mini-btn" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer">打开 Drive 目录</a>`
+        : (dm.needsEmail ? `<a class="btn mini-btn pri" href="#/me">去账号页填邮箱</a>` : "");
+      return `<div class="colab-mem-row" data-colab-self-drive="1">
+        <div class="colab-mem-info"><b>我的个人目录</b><span class="badge b-${dm.level} tag-sm">${esc(dm.badge)}</span><span class="sm mut">${esc(dm.reason || dm.text)}</span></div>
+        ${linkBtn ? `<div class="colab-mem-acts">${linkBtn}</div>` : ""}
+      </div>`;
+    })() : "";
+    const leaveSpec = colabLeavePoolSpec(p);
+    const leaveHtml = leaveSpec ? `<div class="colab-leave-row">
+      <div class="sm mut">退出后立即取消本池算力资格与待跑任务，自动撤销托管 Drive 目录权限，历史结果文件会保留。</div>
+      ${leaveSpec.canLeave
+        ? colabConfirmBtn(
+            leaveSpec.popKey,
+            `data-ced="leave-pool"`,
+            "退出该池",
+            leaveSpec.impact,
+            "btn mini-btn dz",
+          )
+        : `<button type="button" class="btn mini-btn dz" disabled ${tip("请使用本人账号在浏览器登录后退出该池")}>退出该池</button>`}
+    </div>` : "";
+    return `<section class="card" data-colab-members-ro="1">
+      <div class="chd"><b>池成员与本人目录</b><span class="badge ${activeCount > 1 ? "b-acc" : "b-mute"}">共 ${activeCount} 人</span></div>
+      <div class="sm">当前正式成员：<b>${esc((p?.members || [owner]).join("、"))}</b></div>
+      ${myDriveHtml}
+      ${leaveHtml}
+    </section>`;
+  }
+
+  const activeRows = Array.isArray(st.membersData?.active) && st.membersData.active.length
+    ? st.membersData.active
+    : [owner, ...(st.activeMembers || [])].map(u => ({
+        user: u, role: String(u).toLowerCase() === owner.toLowerCase() ? "owner" : "member", google_email: null, drive_share: null,
+      }));
+
+  const activeHtml = activeRows.map(m => {
+    const u = String(m.user || "");
+    const isOwnRow = m.role === "owner" || u.toLowerCase() === owner.toLowerCase();
+    const rowBusy = !!st.memberBusy?.[u];
+    const emailTxt = m.google_email ? `<span class="colab-mem-email mono sm">${esc(m.google_email)}</span>` : `<span class="sm mut">未设邮箱</span>`;
+    let shareHtml = "";
+    let retryBtn = "";
+    if (!isOwnRow && m.drive_share) {
+      const dm = colabDriveShareMeta(m.drive_share);
+      shareHtml = `<span class="badge b-${dm.level} tag-sm">${esc(dm.badge)}</span>`;
+      if (dm.reason) shareHtml += `<span class="colab-mem-reason sm mut">${esc(dm.reason)}</span>`;
+      if (isOwner && dm.canRetry) {
+        retryBtn = `<button type="button" class="btn mini-btn" data-ced="retry-share" data-u="${esc(u)}"${!canWrite || rowBusy ? " disabled" : ""}>${rowBusy ? "处理中…" : "重试共享"}</button>`;
+      }
+    }
+    const rmBtn = !isOwnRow && isOwner
+      ? colabConfirmBtn(
+          JSON.stringify(["remove-member", st.pid, u]),
+          `data-ced="remove-member" data-u="${esc(u)}"${!canWrite || rowBusy ? " disabled" : ""}`,
+          "移出",
+          `确认将 ${u} 移出本池？将立即取消其在本池的排队任务、停止在跑任务并收回看板权限，同时自动撤销托管 Drive 目录权限，历史结果文件会保留。`,
+          "btn mini-btn dz",
+        )
+      : "";
+    return `<div class="colab-mem-row" data-colab-active-member="${esc(u)}">
+      <div class="colab-mem-info">
+        <div class="colab-mem-top"><b>${esc(u)}</b>${isOwnRow ? `<span class="badge b-mute tag-sm">池主</span>` : ""}${emailTxt}${shareHtml}</div>
+      </div>
+      ${retryBtn || rmBtn ? `<div class="colab-mem-acts">${retryBtn}${rmBtn}</div>` : ""}
+    </div>`;
+  }).join("");
+
+  const pendHtml = pendList.length ? `<div class="colab-mem-sub" data-colab-pending-sec="1">
+    <div class="colab-mem-sub-hd"><b class="sm">待确认邀请</b><span class="badge b-acc tag-sm num">${pendList.length}</span><span class="sm mut">接受前不授予算力资格、不计入公平权重</span></div>
+    <div class="colab-mem-list">${pendList.map(inv => {
+      const u = String(inv.user || "");
+      const iid = String(inv.invite_id || "");
+      const rowBusy = !!st.memberBusy?.[iid];
+      const wdBtn = isOwner
+        ? colabConfirmBtn(
+            JSON.stringify(["withdraw-invite", st.pid, iid]),
+            `data-ced="withdraw-invite" data-iid="${esc(iid)}" data-u="${esc(u)}"${!canWrite || rowBusy ? " disabled" : ""}`,
+            "撤回邀请",
+            `撤回发给 ${u} 的 Colab 池邀请后，对方将无法通过该邀请加入本池。`,
+            "btn mini-btn",
+          )
+        : "";
+      return `<div class="colab-mem-row" data-colab-pending-invite="${esc(iid)}">
+        <div class="colab-mem-info"><div class="colab-mem-top"><b>${esc(u)}</b><span class="badge b-acc tag-sm">待确认</span><span class="sm mut">邀请于 ${inv.invited_at ? esc(tsNear(inv.invited_at)) : "刚刚"}</span></div></div>
+        ${wdBtn ? `<div class="colab-mem-acts">${wdBtn}</div>` : ""}
+      </div>`;
+    }).join("")}</div>
+  </div>` : "";
+
+  const revHtml = revList.length ? `<div class="colab-mem-sub" data-colab-revocations-sec="1">
+    <div class="colab-mem-sub-hd"><b class="sm">离池撤权进度</b><span class="badge b-warn tag-sm num">${revList.length}</span><span class="sm mut">不计入正式成员、权重或算力配额</span></div>
+    <div class="colab-mem-list">${revList.map(rv => {
+      const u = String(rv.user || "");
+      const dm = colabDriveShareMeta(rv.drive_share);
+      const rowBusy = !!st.memberBusy?.[u];
+      const retryBtn = isOwner && dm.canRetry
+        ? `<button type="button" class="btn mini-btn" data-ced="retry-share" data-u="${esc(u)}"${!canWrite || rowBusy ? " disabled" : ""}>${rowBusy ? "处理中…" : "重试撤权"}</button>`
+        : "";
+      return `<div class="colab-mem-row" data-colab-revocation="${esc(u)}">
+        <div class="colab-mem-info"><div class="colab-mem-top"><b>${esc(u)}</b><span class="badge b-${dm.level} tag-sm">${esc(dm.badge)}</span><span class="colab-mem-reason sm mut">${esc(dm.reason || dm.text)}</span></div></div>
+        ${retryBtn ? `<div class="colab-mem-acts">${retryBtn}</div>` : ""}
+      </div>`;
+    }).join("")}</div>
+  </div>` : "";
+
+  const invitePickerHtml = isOwner ? `<div class="colab-mem-sub colab-invite-box" data-colab-invite-picker="1">
+    <div class="colab-mem-sub-hd"><b class="sm">邀请新成员</b><span class="sm mut">发邀请后等待对方确认本人 Google 邮箱，自动创建并共享个人 Drive 目录</span></div>
+    ${renderUserPicker({
+      key: "colab_members",
+      mode: "multi",
+      selected: st.inviteDraft || [],
+      exclude: owner,
+      excludeList: st.activeMembers || [],
+      lockedBadges: colabInviteLockedBadges(st),
+      query: st.pickQ,
+      disabled: !LIVE || st.busy,
+      emptyText: "没有可邀请的其他账号",
+    })}
+    <div class="row wrap" style="margin-top:8px;gap:8px;align-items:center">
+      <button type="button" class="btn pri mini-btn" data-ced="send-invites"${!canWrite || !(st.inviteDraft || []).length ? " disabled" : ""}>${st.busy ? "发送中…" : `发送邀请${(st.inviteDraft || []).length ? `（${st.inviteDraft.length} 人）` : ""}`}</button>
+      <span class="sm mut">已发出待确认邀请的账号已锁定，防止重复发送。</span>
+    </div>
+  </div>` : `<div class="sm mut" style="margin-top:8px">管理员可只读查看正式成员邮箱与 Drive 共享状态，并调整下方成员调度权重；邀请、撤回、移出与重试共享仅池主可操作。</div>`;
+
+  const loadLine = st.membersLoading
+    ? `<div class="sm mut" style="margin-bottom:6px">正在读取成员邮箱与 Drive 共享状态…</div>`
+    : st.membersErr
+      ? `<div class="rn-err" style="margin-bottom:6px">${esc(st.membersErr)} <button type="button" class="lnk" data-ced="reload-members">重试</button></div>`
+      : "";
+
+  return `<section class="card" data-colab-members-sec="1">
+    <div class="chd wrap"><b>成员与邀请管理</b><span class="badge ${activeCount > 1 ? "b-acc" : "b-mute"}">${activeCount > 1 ? `正式成员 ${activeCount} 人` : "当前单人池"}</span>${pendList.length ? `<span class="badge b-acc tag-sm">待确认 ${pendList.length}</span>` : ""}${revList.length ? `<span class="badge b-warn tag-sm">撤权 ${revList.length}</span>` : ""}</div>
+    ${loadLine}
+    <div class="colab-mem-sub" data-colab-active-sec="1">
+      <div class="colab-mem-sub-hd"><b class="sm">正式成员</b><span class="sm mut num">${activeCount} 人 · 享有算力资格与公平权重</span></div>
+      <div class="colab-mem-list">${activeHtml}</div>
+    </div>
+    ${pendHtml}
+    ${revHtml}
+    ${invitePickerHtml}
+  </section>`;
+}
+
 /** @param {string} pid */
 function colabEditDrawer(pid) {
   if (!CED || CED.pid !== pid) colabEditInit(pid);
@@ -2698,7 +3386,8 @@ function colabEditDrawer(pid) {
   const owner = st.owner || p?.owner || pid.replace(/^colab:/, "");
   const isOwner = colabCanEdit(pid);
   const canEditWeights = isOwner || colabCanManageWeights(p);
-  const isMulti = (f.members || []).length >= 1;
+  const canViewAdminMembers = isOwner || colabCanManageWeights(p);
+  const isMulti = (st.activeMembers || []).length >= 1;
   const dis = !LIVE || !isOwner || st.busy ? " disabled" : "";
 
   const gpuRows = (f.gpu_order || []).map((g, i) => `<div class="colab-gpu-row">
@@ -2780,20 +3469,7 @@ function colabEditDrawer(pid) {
     </details>
   </section>`;
 
-  const {toRm: removingMems} = colabMemberDiff(st);
-  const rmWarnHtml = isOwner && removingMems.length
-    ? `<div class="rn-err sm" style="margin-top:8px">保存后将立即移出成员：<b>${esc(removingMems.join("、"))}</b>，并立即取消其在本池的全部排队任务、停止正在运行的任务及收回访问权限，其在 Google Drive 中的既有目录保留为离池残留供池主核对。</div>`
-    : "";
-
-  const memSec = `<section class="card"><div class="chd"><b>互信成员管理</b><span class="badge ${f.members.length ? "b-acc" : "b-mute"}">${f.members.length ? `共 ${f.members.length + 1} 人共享` : "当前单人池"}</span></div>
-    <div class="sm mut" style="margin-bottom:8px">池主 <b>${esc(owner)}</b> 默认拥有本池全部权限；可自由多选添加或移除多位互信成员（不设人数上限），加入后即可使用 <code>${esc(pid)}</code> 并按人自动拆账。</div>
-    ${isOwner
-      ? renderUserPicker({key: "colab_members", mode: "multi", selected: f.members, exclude: owner, query: st.pickQ, disabled: !LIVE || st.busy, emptyText: "没有可添加的其他账号"})
-      : `<div class="sm">当前成员：<b>${esc((p?.members || [owner]).join("、"))}</b></div>`}
-    ${rmWarnHtml}
-    <div class="rn-state sm" style="margin-top:8px">Google Drive 原生共享目录提示：新增成员后，池主可在 Google Drive 中将本池根目录原生共享给新成员各自的 Google 账号，方便各自就近读取产物与公共资产。</div>
-  </section>`;
-
+  const memSec = colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
   const weightSec = colabWeightSec(st, p, owner, isOwner, canEditWeights);
 
   const showManualExp = p?.pre_open !== false;
@@ -2816,16 +3492,19 @@ function colabEditDrawer(pid) {
     provider_info: st.hostView?.provider || p?.provider_info || null,
   };
   const provMeta = colabSupplyMeta(provPool, now);
+  const provDriveMeta = colabDriveSetupMeta(provPool);
   const provBadgeCls = provMeta.level === "ok" ? "b-ok" : (provMeta.level === "bad" ? "b-bad" : (provMeta.level === "warn" ? "b-warn" : "b-mute"));
   const provConfigured = !!(st.hostView?.provider?.configured ?? p?.provider_info?.configured);
+  const driveSetupCmd = `labmon colab drive-setup --pool ${pid} --json`;
   const installCmd = `labmon colab host install --pool ${pid}`;
   const debugCmd = `labmon colab host run --pool ${pid}`;
   const actionDis = st.hostLoading ? " disabled" : dis;
   const tokenBtn = (act, label) => colabConfirmBtn(JSON.stringify([act, pid]), `data-ced="${act}"${actionDis}`, label,
     "旧令牌将立即失效，本机供给端需要新令牌才能继续连接。");
   const ownerAiPrompt = isOwner ? colabOwnerOnboardPrompt(pid, p) : "";
-  const provSec = isOwner ? `<section class="card"><div class="chd"><b>本机供给端</b><span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span></div>
-    <div class="sm mut">自动抢卡与手工热卡收编由池主本机供给端守护进程执行（看板不保存你的 Google 账号凭据）。</div>
+  const provSec = isOwner ? `<section class="card"><div class="chd wrap"><b>本机供给端与 Drive 体检</b><span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
+    <div class="sm mut">自动抢卡、手工热卡收编与成员 Drive 目录共享均由池主本机供给端执行（看板不保存你的 Google 账号凭据）。</div>
+    ${provDriveMeta.known ? `<div class="sm ${provDriveMeta.ready ? "mut" : "colab-exp-warn"}" style="margin-top:4px">${esc(provDriveMeta.label)}</div>` : ""}
     ${provMeta.upgradeHint ? `<div class="rn-state sm colab-supply-hint">${esc(provMeta.upgradeHint)}</div>` : ""}
     <details class="dfold colab-ai-fold" style="margin-top:8px">
       <summary class="sm mut">让 AI 帮忙配置或重装本机供给端（不含明文令牌）</summary>
@@ -2837,7 +3516,9 @@ function colabEditDrawer(pid) {
         showNever: true,
       })}</div>
     </details>
-    <div class="sm mut" style="margin-top:8px">常驻守护安装（推荐）：</div>
+    <div class="sm mut" style="margin-top:8px">Drive 共享分级体检（默认零 rclone）：</div>
+    <div class="storage-note-cmd" style="margin-top:4px"><code>${esc(driveSetupCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(driveSetupCmd)}">复制体检命令</button></div>
+    <div class="sm mut" style="margin-top:6px">常驻守护安装（推荐）：</div>
     <div class="storage-note-cmd" style="margin-top:4px"><code>${esc(installCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(installCmd)}">复制常驻命令</button></div>
     <div class="sm mut" style="margin-top:6px">前台调试运行：</div>
     <div class="storage-note-cmd" style="margin-top:4px"><code>${esc(debugCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(debugCmd)}">复制调试命令</button></div>
@@ -2851,20 +3532,17 @@ function colabEditDrawer(pid) {
   const memberAiSec = !isOwner && p ? dSec("让 AI 使用此共享池", aiPromptBox({
     prompt: colabMemberOnboardPrompt(p),
     copyLabel: "复制给 AI 使用此池",
-    previewLabel: "预览发给 AI 的使用指令（无需 Google 账号或供给端）",
-    desc: "你是本共享池成员，无需安装 google-colab-cli、无需 Google 账号，也无需启动本机供给端，直接交给 AI 按常规队列投任务即可。",
+    previewLabel: "预览发给 AI 的使用指令（自动发现本池与个人共享目录）",
+    desc: "你是本共享池成员，无需安装 google-colab-cli 或启动池主供给端；确认本人 Google 邮箱后，AI 运行 labmon colab pools --json 即可自动发现本池与个人共享目录。",
     previewOpen: false,
     showNever: true,
-  }), `<span class="badge b-ok">成员零配置</span>`) : "";
+  }), `<span class="badge b-ok">AI 自动发现</span>`) : "";
 
   const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
   const noteHtml = st.note ? `<div class="rn-state">${esc(st.note)}</div>` : "";
   const changes = isOwner ? colabValidateEditForm(st) : {err: null};
-  const alignOnly = isOwner && "cfgPatch" in changes && changes.syncTargets && !Object.keys(changes.cfgPatch).length;
-  const saveBtn = removingMems.length
-    ? colabConfirmBtn(JSON.stringify(["save", pid, removingMems]), `data-ced="save"${actionDis}`, "保存设置",
-      `请确认移出 ${removingMems.join("、")}。将取消这些成员的排队任务、停止在跑任务并收回访问权限，保留 Drive 目录。`, "btn pri")
-    : `<button type="button" class="btn pri" data-ced="save"${actionDis}>${st.busy ? "保存中…" : alignOnly ? "按池配置同步抢卡档位" : "保存设置"}</button>`;
+  const alignOnly = isOwner && "cfgPatch" in changes && changes.syncTargets && !Object.keys(changes.cfgPatch).length && !(st.inviteDraft || []).length;
+  const saveBtn = `<button type="button" class="btn pri" data-ced="save"${actionDis}>${st.busy ? "保存中…" : alignOnly ? "按池配置同步抢卡档位" : "保存设置"}</button>`;
   const adminWBtn = !isOwner && canEditWeights && isMulti
     ? `<button type="button" class="btn pri" data-ced="save"${!LIVE || st.busy ? " disabled" : ""}>${st.busy ? "保存中…" : "保存成员权重"}</button>`
     : "";
@@ -2931,38 +3609,44 @@ function colabEditWeightInput(el, rerender = false) {
   }
 }
 /**
+ * 邀请成员选择器交互：仅更新 CED.inviteDraft（严禁写入正式成员或权重表）。
  * @param {string} act
  * @param {string} u
  */
 function colabEditUserPick(act, u) {
   if (!CED || CED.busy) return;
-  const f = CED.form;
+  const owner = CED.owner || CED.pid.replace(/^colab:/, "");
+  const blocked = new Set([
+    owner.toLowerCase(),
+    ...(CED.activeMembers || []).map(x => String(x).toLowerCase()),
+    ...(CED.pendingInvites || []).map(inv => String(inv?.user || "").toLowerCase()),
+  ]);
   const low = String(u || "").toLowerCase();
-  if (!f.weights || typeof f.weights !== "object") f.weights = {};
-  const ensureW = name => {
-    if (name && !Object.prototype.hasOwnProperty.call(f.weights, name)) f.weights[name] = "1";
-  };
   if (act === "toggle") {
-    const cur = [...f.members];
+    if (!low || blocked.has(low)) return;
+    const cur = [...(CED.inviteDraft || [])];
     const i = cur.findIndex(x => String(x).toLowerCase() === low);
     if (i >= 0) cur.splice(i, 1);
-    else { cur.push(u); ensureW(u); }
-    f.members = cur;
+    else cur.push(u);
+    CED.inviteDraft = cur;
     render(false);
   } else if (act === "clear") {
-    f.members = [];
+    CED.inviteDraft = [];
     render(false);
   } else if (act === "all") {
-    const owner = CED.owner || CED.pid.replace(/^colab:/, "");
-    const list = userPickerFiltered(extCandsList() || [], {exclude: owner, query: CED.pickQ || "", selected: f.members});
-    // 与已选成员取并集去重，绝不因搜索筛选抹掉未命中的既有成员
-    const seen = new Set(f.members.map(x => String(x).toLowerCase()));
-    const merged = [...f.members];
+    const list = userPickerFiltered(extCandsList() || [], {
+      exclude: owner,
+      excludeList: CED.activeMembers || [],
+      query: CED.pickQ || "",
+      selected: CED.inviteDraft || [],
+    });
+    const seen = new Set((CED.inviteDraft || []).map(x => String(x).toLowerCase()));
+    const merged = [...(CED.inviteDraft || [])];
     for (const item of list) {
       const k = String(item.name || "").toLowerCase();
-      if (k && !seen.has(k)) { seen.add(k); merged.push(item.name); ensureW(item.name); }
+      if (k && !blocked.has(k) && !seen.has(k)) { seen.add(k); merged.push(item.name); }
     }
-    f.members = merged;
+    CED.inviteDraft = merged;
     render(false);
   }
 }
@@ -3025,7 +3709,7 @@ function colabValidateEditForm(st) {
   if (!!f.require_drive_sync !== !!orig.require_drive_sync) cfgPatch.require_drive_sync = !!f.require_drive_sync;
 
   const owner = st.owner || st.pid.replace(/^colab:/, "");
-  const activeMembers = [owner, ...(f.members || [])];
+  const activeMembers = [owner, ...(st.activeMembers || [])];
   /** @type {Record<string, number> | null} */
   let weightNorm = null;
   if (activeMembers.length >= 2) {
@@ -3038,13 +3722,13 @@ function colabValidateEditForm(st) {
   }
 
   const targets = colabFormTargets(f);
-  const {toAdd, toRm} = colabMemberDiff(st);
+  const toInvite = [...(st.inviteDraft || [])];
   const editTargets = "gpu_order" in cfgPatch || "high_mem" in cfgPatch;
-  const otherChanges = Object.keys(cfgPatch).length || Object.keys(subPatch).length || toAdd.length || toRm.length;
-  // 供给端可能单独设过混合档位。单改池名、成员或订阅时保留它，空表单保存可主动对齐。
+  const otherChanges = Object.keys(cfgPatch).length || Object.keys(subPatch).length || toInvite.length;
+  // 供给端可能单独设过混合档位。单改池名、邀请或订阅时保留它，空表单保存可主动对齐。
   const syncTargets = (editTargets || st.pendingTargets || !otherChanges)
     && JSON.stringify(targets) !== JSON.stringify(st.origTargets);
-  return {err: null, cfgPatch, subPatch, targets, syncTargets, toAdd, toRm, weightNorm};
+  return {err: null, cfgPatch, subPatch, targets, syncTargets, toInvite, weightNorm};
 }
 
 async function colabPost(url, body, desc) {
@@ -3054,10 +3738,10 @@ async function colabPost(url, body, desc) {
   return j;
 }
 
-// 非池主管理员代改权重保存：仅提交 {"member_weights": ...} 并在成功后刷新视图。
+// 非池主管理员代改权重保存：仅提交 {"member_weights": ...} 并在成功后刷新视图（严格基于正式成员）。
 async function colabSaveWeightsOnly(st) {
   const owner = st.owner || st.pid.replace(/^colab:/, "");
-  const members = [owner, ...(st.form.members || [])];
+  const members = [owner, ...(st.activeMembers || [])];
   if (members.length < 2) { st.note = "单人池无需设置成员权重"; return render(false); }
   const wv = colabValidateWeights(st, members);
   if (wv.err) { st.err = wv.err; return render(false); }
@@ -3078,8 +3762,31 @@ async function colabSaveWeightsOnly(st) {
   }
 }
 
+/** 批量发送邀请草稿（逐项推进：成功入 pendingInvites、绝不入正式成员；失败保留在 inviteDraft 便于重试）。 @param {any} st */
+async function colabSendInviteDraft(st) {
+  const users = [...(st.inviteDraft || [])];
+  if (!users.length) return [];
+  const url = colabPoolApi(st.pid, "/members/add");
+  /** @type {string[]} */
+  const sent = [];
+  for (const user of users) {
+    const j = await colabPost(url, {user}, `邀请 ${user}`);
+    st.inviteDraft = (st.inviteDraft || []).filter(x => String(x).toLowerCase() !== String(user).toLowerCase());
+    if (!(st.pendingInvites || []).some(inv => String(inv.user || "").toLowerCase() === String(user).toLowerCase())) {
+      st.pendingInvites = [...(st.pendingInvites || []), {
+        user: j.user || user,
+        invite_id: j.invite_id || "",
+        invited_at: Date.now() / 1000,
+        status: "pending",
+      }];
+    }
+    sent.push(user);
+  }
+  return sent;
+}
+
 // 同一次保存固定提交内容。每个请求只推进自己已经落库的字段，失败时可从剩余差异继续。
-async function colabSave(st, yes) {
+async function colabSave(st) {
   const p = colabPoolsList().find(x => x.pool_id === st.pid);
   const isOwner = colabCanEdit(st.pid);
   if (!isOwner) {
@@ -3088,11 +3795,10 @@ async function colabSave(st, yes) {
   }
   const v = colabValidateEditForm(st);
   if (!("cfgPatch" in v)) { st.err = v.err; return render(false); }
-  const {cfgPatch, subPatch, targets, syncTargets, toAdd, toRm, weightNorm} = v;
-  if (toRm.length && !colabConfirmed(JSON.stringify(["save", st.pid, toRm]), yes)) return;
+  const {cfgPatch, subPatch, targets, syncTargets, toInvite, weightNorm} = v;
   const cfgKeys = Object.keys(cfgPatch);
   const hasSub = Object.keys(subPatch).length > 0;
-  if (!cfgKeys.length && !syncTargets && !toAdd.length && !toRm.length && !hasSub) {
+  if (!cfgKeys.length && !syncTargets && !toInvite.length && !hasSub) {
     st.note = "当前配置没有改动";
     return render(false);
   }
@@ -3101,11 +3807,9 @@ async function colabSave(st, yes) {
   st.busy = true;
   render(false);
   try {
-    // 先加新成员再提交 /config，确保同一轮给新成员设置权重时已通过服务端成员资格校验。
-    for (const user of toAdd) {
-      await colabPost(url("/members/add"), {user}, `添加成员 ${user}`);
-      st.origMembers.push(user);
-      done.push(`添加 ${user}`);
+    if (toInvite.length) {
+      const sent = await colabSendInviteDraft(st);
+      for (const u of sent) done.push(`邀请 ${u}`);
     }
     if (cfgKeys.length) {
       await colabPost(url("/config"), cfgPatch, "保存池配置");
@@ -3123,25 +3827,24 @@ async function colabSave(st, yes) {
       st.hostView = {...st.hostView, targets: j.targets, grab: {...st.hostView?.grab, explicit_targets: targets !== null}};
       done.push("抢卡档位同步");
     }
-    for (const user of toRm) {
-      await colabPost(url("/members/remove"), {user}, `移除成员 ${user}`);
-      st.origMembers = st.origMembers.filter(x => x !== user);
-      if (st.origWeights) delete st.origWeights[String(user).toLowerCase()];
-      done.push(`移除 ${user}`);
-    }
     if (hasSub) {
       await colabPost("api/ephemeral/colab", subPatch, "保存订阅与到期日");
       for (const key of ["sub_grant_day", "sub_monthly_cu", "sub_start_date", "expire_at"]) st.origForm[key] = form[key];
       done.push("订阅与到期日");
     }
-    st.note = "已保存 Colab 池配置";
-    if (CED === st) cmsg("已更新 Colab 池配置");
+    st.note = toInvite.length && !cfgKeys.length && !syncTargets && !hasSub
+      ? "已发送邀请，等待对方确认 Google 邮箱后入池"
+      : "已保存 Colab 池配置";
+    if (CED === st) cmsg(st.note);
   } catch (e) {
     const prefix = done.length ? `已完成：${done.join("、")}；后续步骤失败：` : "";
     st.err = prefix + colabFriendlyErr(e.message, "保存配置失败");
   } finally {
     st.busy = false;
-    if (done.length) poll();
+    if (done.length) {
+      if (CED === st && ME?.account) colabLoadMembers(st);
+      poll();
+    }
     if (CED === st) render(false);
   }
 }
@@ -3157,6 +3860,28 @@ async function colabEditAct(act, d = {}) {
   const isOwner = colabCanEdit(st.pid);
   const canEditW = isOwner || colabCanManageWeights(p);
   st.err = null;
+  if (act === "reload-members") {
+    if (LIVE && ME?.account && (isOwner || canEditW)) colabLoadMembers(st);
+    return;
+  }
+  if (act === "leave-pool") {
+    if (!LIVE || !ME?.account || isOwner) return;
+    if (!colabConfirmed(JSON.stringify(["leave-pool", st.pid]), d.cpYes)) return;
+    st.busy = true; st.note = null; render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/members/leave"), {}, "退出该池");
+      const leftLabel = p?.label || st.pid;
+      colabClearPoolCache(st.pid);
+      cmsg(`已退出 ${leftLabel}，算力资格已取消且正在撤销托管目录权限`);
+      colabEnsureLive(true);
+      poll();
+      if (route().drw?.k === "colabedit") closeDrw();
+    } catch (e) {
+      if (CED === st) { st.err = colabFriendlyErr(e?.message || e, "退出该池失败"); st.busy = false; }
+    }
+    render(false);
+    return;
+  }
   if (act === "cap-mode" && (d.v === "auto" || d.v === "manual")) {
     if (!LIVE || !isOwner) return;
     f.concurrency_mode = d.v;
@@ -3189,7 +3914,7 @@ async function colabEditAct(act, d = {}) {
   if (act === "w-reset") {
     if (!LIVE || !canEditW) return;
     const owner = st.owner || st.pid.replace(/^colab:/, "");
-    const members = [owner, ...(f.members || [])];
+    const members = [owner, ...(st.activeMembers || [])];
     /** @type {Record<string, string>} */
     const nextW = {};
     for (const m of members) nextW[m] = "1";
@@ -3201,12 +3926,95 @@ async function colabEditAct(act, d = {}) {
   if (act === "save") {
     if (isOwner) {
       if (st.hostLoading) return;
-      return colabSave(st, d.cpYes);
+      return colabSave(st);
     }
     if (canEditW) return colabSaveWeightsOnly(st);
     return;
   }
-  if (st.hostLoading || !isOwner) return;
+  if (!isOwner) return;
+  if (act === "send-invites") {
+    if (!(st.inviteDraft || []).length) return;
+    st.busy = true; render(false);
+    try {
+      const sent = await colabSendInviteDraft(st);
+      st.note = `已向 ${sent.join("、")} 发送邀请，等待对方在看板确认 Google 邮箱`;
+      if (CED === st) cmsg(st.note);
+    } catch (e) {
+      st.err = colabFriendlyErr(e?.message || e, "发送邀请失败");
+    } finally {
+      st.busy = false;
+      if (CED === st && ME?.account) colabLoadMembers(st);
+      poll();
+      if (CED === st) render(false);
+    }
+    return;
+  }
+  if (act === "withdraw-invite" && d.iid) {
+    const iid = String(d.iid), u = String(d.u || "");
+    if (!colabConfirmed(JSON.stringify(["withdraw-invite", st.pid, iid]), d.cpYes)) return;
+    st.memberBusy = {...(st.memberBusy || {}), [iid]: true};
+    render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/members/withdraw"), {invite_id: iid}, "撤回邀请");
+      st.pendingInvites = (st.pendingInvites || []).filter(inv => String(inv.invite_id) !== iid);
+      st.note = u ? `已撤回发给 ${u} 的邀请` : "已撤回邀请";
+      if (CED === st) cmsg(st.note);
+      if (CED === st && ME?.account) colabLoadMembers(st);
+      poll();
+    } catch (e) {
+      if (CED === st) st.err = colabFriendlyErr(e?.message || e, "撤回邀请失败");
+    } finally {
+      if (CED === st) {
+        delete st.memberBusy[iid];
+        render(false);
+      }
+    }
+    return;
+  }
+  if (act === "remove-member" && d.u) {
+    const u = String(d.u);
+    if (!colabConfirmed(JSON.stringify(["remove-member", st.pid, u]), d.cpYes)) return;
+    st.memberBusy = {...(st.memberBusy || {}), [u]: true};
+    render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/members/remove"), {user: u}, `移出 ${u}`);
+      st.activeMembers = (st.activeMembers || []).filter(x => String(x).toLowerCase() !== u.toLowerCase());
+      if (st.origWeights) delete st.origWeights[u.toLowerCase()];
+      st.note = `已将 ${u} 移出本池，正在自动撤销其托管 Drive 目录权限`;
+      if (CED === st) cmsg(st.note);
+      if (CED === st && ME?.account) colabLoadMembers(st);
+      poll();
+    } catch (e) {
+      if (CED === st) st.err = colabFriendlyErr(e?.message || e, "移出成员失败");
+    } finally {
+      if (CED === st) {
+        delete st.memberBusy[u];
+        render(false);
+      }
+    }
+    return;
+  }
+  if (act === "retry-share" && d.u) {
+    const u = String(d.u);
+    st.memberBusy = {...(st.memberBusy || {}), [u]: true};
+    render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/members/retry-share"), {user: u}, `重试 ${u} 的目录操作`);
+      st.note = `已提交 ${u} 的目录权限重试，等待供给端处理`;
+      if (CED === st) cmsg(st.note);
+      if (CED === st && ME?.account) colabLoadMembers(st);
+      poll();
+    } catch (e) {
+      if (CED === st) st.err = colabFriendlyErr(e?.message || e, "提交目录重试失败");
+    } finally {
+      if (CED === st) {
+        delete st.memberBusy[u];
+        render(false);
+      }
+    }
+    return;
+  }
+  if (st.hostLoading) return;
   if (act === "tok-issue" || act === "tok-revoke") {
     const configured = st.hostView?.provider?.configured ?? p?.provider_info?.configured;
     const action = act === "tok-revoke" ? "revoke" : (configured ? "rotate" : "issue");
@@ -3446,14 +4254,107 @@ function colabGrabDrawer(pid) {
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
 
+/** 提交「接受邀请」弹窗表单（校验必填 Google 邮箱并调用 POST /members/accept）。 @param {string} pid @param {string} iid */
+async function colabInvAcceptSubmit(pid, iid) {
+  if (!LIVE || !ME?.account || !pid || !iid || !popIs("colab-inv-accept", iid)) return;
+  if (COLAB_LIVE.busyKey === iid) return;
+  const inputEl = /** @type {HTMLInputElement | null} */ (document.getElementById("cbinv-ge"));
+  const rawEmail = String(POP?.draft?.ge ?? inputEl?.value ?? "").trim();
+  if (!rawEmail) {
+    POP.err = "接受邀请须填写本人 Google 邮箱";
+    return render(false);
+  }
+  const invObj = colabInvitationsList().find(x => String(x.invite_id) === iid);
+  COLAB_LIVE.busyKey = iid;
+  POP.err = null;
+  render(false);
+  try {
+    await colabPost(colabPoolApi(pid, "/members/accept"), {invite_id: iid, google_email: rawEmail}, "接受邀请");
+    popClose();
+    if (typeof accLoad === "function") accLoad("googleEmail");
+    cmsg(`已加入 ${invObj?.label || pid}，立即具备算力使用资格，个人 Drive 目录正在自动共享`);
+    await colabEnsureLive(true);
+    poll();
+  } catch (e) {
+    const msg = colabFriendlyErr(e?.message || e, "接受邀请失败");
+    if (popIs("colab-inv-accept", iid)) POP.err = msg;
+    else cmsg(`操作失败：${msg}`);
+    if (/已结束|不存在|失效|已入池/.test(msg)) colabEnsureLive(true);
+  } finally {
+    if (COLAB_LIVE.busyKey === iid) COLAB_LIVE.busyKey = null;
+    render(false);
+  }
+}
+
 /* ---------- 主屏队列、抢卡、热卡与供给端轻量写动作 ---------- */
 /**
  * @param {string} act
  * @param {Record<string, any>} [d]
  */
 async function colabPoolAct(act, d = {}) {
-  if (!LIVE || !ME?.write) return;
+  if (!LIVE) return;
   const pid = d.cpid || "";
+  if (act === "inv-reload") {
+    return colabEnsureLive(true);
+  }
+  if (act === "inv-accept-open") {
+    if (!ME?.account || !d.iid) return;
+    const iid = String(d.iid);
+    const knownGe = (typeof ACC !== "undefined" && ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email)
+      ? String(ACC.googleEmail.google_email)
+      : "";
+    popToggle("colab-inv-accept", iid, {route: location.hash, pid, draft: {ge: knownGe}, touched: false, err: null});
+    if (POP && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
+      accLoad("googleEmail");
+    }
+    if (POP) FFOCUS = "cbinv-ge";
+    return render(false);
+  }
+  if (act === "inv-accept-go") {
+    return colabInvAcceptSubmit(pid, String(d.iid || ""));
+  }
+  if (act === "inv-decline") {
+    if (!ME?.account || !pid || !d.iid) return;
+    const iid = String(d.iid);
+    if (!colabConfirmed(JSON.stringify(["inv-decline", pid, iid]), d.cpYes)) return;
+    COLAB_LIVE.busyKey = iid;
+    render(false);
+    try {
+      await colabPost(colabPoolApi(pid, "/members/decline"), {invite_id: iid}, "拒绝邀请");
+      cmsg("已拒绝该 Colab 池邀请");
+      await colabEnsureLive(true);
+      poll();
+    } catch (e) {
+      cmsg(`操作失败：${colabFriendlyErr(e?.message || e)}`);
+      colabEnsureLive(true);
+    } finally {
+      if (COLAB_LIVE.busyKey === iid) COLAB_LIVE.busyKey = null;
+      render(false);
+    }
+    return;
+  }
+  if (act === "leave-pool") {
+    const poolObj = colabPoolsList().find(x => x.pool_id === pid);
+    if (!ME?.account || !pid || poolObj?.is_owner) return;
+    if (!colabConfirmed(JSON.stringify(["leave-pool", pid]), d.cpYes)) return;
+    COLAB_LIVE.busyKey = pid;
+    render(false);
+    try {
+      await colabPost(colabPoolApi(pid, "/members/leave"), {}, "退出该池");
+      const leftLabel = poolObj?.label || pid;
+      colabClearPoolCache(pid);
+      cmsg(`已退出 ${leftLabel}，算力资格已取消且正在撤销托管目录权限`);
+      await colabEnsureLive(true);
+      poll();
+    } catch (e) {
+      cmsg(`操作失败：${colabFriendlyErr(e?.message || e)}`);
+    } finally {
+      if (COLAB_LIVE.busyKey === pid) COLAB_LIVE.busyKey = null;
+      render(false);
+    }
+    return;
+  }
+  if (!ME?.write) return;
   const poolObj = colabPoolsList().find(x => x.pool_id === pid);
   try {
     if (["kill-keep", "release", "q-rm"].includes(act)) {

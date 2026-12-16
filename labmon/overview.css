@@ -2879,6 +2879,32 @@ body.more-open { overflow: hidden; }
 .colab-manual-ol { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; line-height: 1.5; }
 .colab-manual-ol li { overflow-wrap: anywhere; }
 .colab-manual-ol code, .storage-note-cmd code { word-break: break-all; }
+/* #1216 Colab 成员邀请卡、本人 Drive 目录状态条、抽屉三分区成员管理与手机端长邮箱换行 */
+.colab-inv-sec { margin-bottom: 12px; border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.colab-inv-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.colab-inv-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); min-width: 0; }
+.colab-inv-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 220px; }
+.colab-inv-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.colab-inv-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+.colab-inv-form { min-width: min(300px, 84vw); }
+.colab-mydrive-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 8px 0 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); min-width: 0; }
+.colab-mydrive-bar.is-ok { border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); background: color-mix(in srgb, var(--ok) 7%, var(--card)); }
+.colab-mydrive-bar.is-warn { border-color: color-mix(in srgb, var(--warn) 42%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, var(--card)); }
+.colab-mydrive-bar.is-bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 8%, var(--card)); }
+.colab-mydrive-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.colab-mem-sub { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.colab-mem-sub:first-of-type { margin-top: 4px; padding-top: 0; border-top: 0; }
+.colab-mem-sub-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 6px; }
+.colab-mem-list { display: flex; flex-direction: column; gap: 6px; }
+.colab-mem-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); min-width: 0; }
+.colab-mem-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 180px; }
+.colab-mem-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.colab-mem-email { overflow-wrap: anywhere; word-break: break-word; color: var(--muted); }
+.colab-mem-reason { overflow-wrap: anywhere; line-height: 1.4; }
+.colab-mem-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+.colab-leave-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.upick-chip.is-locked { opacity: .72; cursor: not-allowed; }
+.account-gemail .account-target { overflow-wrap: anywhere; word-break: break-word; }
 .logtail-btn { padding: 1px 6px; font-size: 11px; line-height: 1.4; }
 .ps-lt { margin-left: auto; padding: 0 5px; font-size: 10.5px; line-height: 16px; min-height: 18px; }
 .logtail-wrap { display: flex; flex-direction: column; gap: 8px; }
@@ -2910,6 +2936,9 @@ body.more-open { overflow: hidden; }
   .colab-cap-row { flex-direction: column; align-items: stretch; }
   .colab-cap-in-lbl { flex: 1 1 auto; min-width: 0; }
   .colab-cap-in-lbl .ain { font-size: 16px; min-height: 36px; }
+  .colab-inv-row, .colab-mem-row, .colab-leave-row { flex-direction: column; align-items: stretch; }
+  .colab-inv-acts, .colab-mem-acts { justify-content: flex-end; }
+  .colab-inv-form .ain, #acge { font-size: 16px; min-height: 36px; }
 }
 /* #1194 已归档项目抽屉：紧凑高密度列表 + 即时检索与分段排序（容器禁 overflow:hidden 防裁切 popConfirm） */
 .arch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 10px; }

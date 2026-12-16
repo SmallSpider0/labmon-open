@@ -2042,11 +2042,11 @@ function registerAccountActions(ctx) {
     ok(!dExtShare.includes('class="dfold ext-share-fold" data-extshare>'), "从共享入口打开时归属与共享成员应直接展开");
   });
 
-  t("auth", "#1184 aiOnboardPrompt 扩展支持 Colab 池主接入（colab）与共享池成员使用（colab_member）且零明文令牌", () => {
+  t("auth", "#1184/#1216 aiOnboardPrompt 扩展支持 Colab 池主零 rclone 分级接入与共享池成员自动发现且零明文令牌", () => {
     const A = accCtx(OV, ADMIN_ME);
     const qaHint = run(A, "AI_QA_TOOL_HINT");
 
-    // 1. kind: "colab"（池主接入个人 Colab 供给端）
+    // 1. kind: "colab"（池主接入个人 Colab 供给端：drive-setup 分级授权，无强制 rclone）
     const ownerPub = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab", poolId: "colab:alice", poolLabel: "Alice 池", poolRoot: "labmon_pool"})');
     for (const kw of [
       "https://board.example",
@@ -2056,13 +2056,14 @@ function registerAccountActions(ctx) {
       "google-colab-cli",
       "colab login",
       "Google Drive",
-      "rclone",
       "labmon_pool",
+      "labmon colab drive-setup --pool colab:alice --pool-root labmon_pool --json",
+      "app_only",
+      "full",
+      "--enable",
       "labmon colab host token --pool colab:alice --save",
       "0600",
       "labmon colab host install --pool colab:alice",
-      "--drive-remote <远端名> --pool-root labmon_pool",
-      "仅用于本机刷新短寿命 token 与周期查池空间摘要",
       "切单/释卡前要求确认 Google Drive 同步完成",
       'POST /api/colab/pools/colab:alice/config',
       '{"require_drive_sync": true}',
@@ -2087,20 +2088,23 @@ function registerAccountActions(ctx) {
     }
     const ownerLan = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab", poolId: "colab:alice"})');
     has(ownerLan, "本地 CA 公钥证书");
+    has(ownerLan, "labmon colab drive-setup --pool colab:alice --json");
     has(ownerLan, "labmon colab host token --pool colab:alice --save");
-    has(ownerLan, "--drive-remote <远端名> --pool-root <池目录>");
     has(ownerLan, "切单/释卡前要求确认 Google Drive 同步完成");
     has(ownerLan, "labmon colab drive push-out");
 
-    // 2. kind: "colab_member"（共享池非池主成员，不含供给端安装与池主令牌步骤）
+    // 2. kind: "colab_member"（共享池非池主成员：不含供给端安装，引导自动发现共享目录，删除过时「无需 Google 账号」）
     const memDrive = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", poolLabel: "课题组 A100 池", member: "amy", poolRoot: "labmon_pool"})');
     for (const kw of [
       "colab:boss",
       "课题组 A100 池",
       "无需安装 `google-colab-cli`",
-      "无需 Google 账号",
       "无需启动本机供给端",
       "labmon update",
+      "labmon colab pools --json",
+      "my_drive",
+      "folder_id",
+      "labmon colab drive pull --local --pool colab:boss",
       "labmon queue new colab:boss jobs.txt --project <proj>",
       "labmon queue add colab:boss jobs.txt --project <proj>",
       "labmon_pool/users/amy/projects/<proj>/",
@@ -2108,12 +2112,76 @@ function registerAccountActions(ctx) {
     ]) {
       ok(memDrive.includes(kw), "colab_member 成员提示词缺少关键内容：" + kw);
     }
+    ok(!memDrive.includes("无需 Google 账号"), "成员提示词绝不可再含过时「无需 Google 账号」说法");
     for (const leak of ["colab host token", "colab host install", "colab host status", "colab login", "lmcp_", "Bearer "]) {
       ok(!memDrive.includes(leak), "colab_member 成员提示词绝不可透出池主供给端或凭据步骤：" + leak);
     }
-    // 未启用 Drive 同步时省略共享 Drive 目录说明
+    // 未启用 Drive 同步时省略共享 Drive 目录说明，仍引导自动发现
     const memNoDrive = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab_member", poolId: "colab:boss", member: "amy"})');
     ok(!memNoDrive.includes("/users/amy/projects/"), "未配置 Drive 同步时成员提示词不应冗余展示 Drive 目录约定");
-    has(memNoDrive, "无需 Google 账号");
+    ok(!memNoDrive.includes("无需 Google 账号"), "无 Drive 同步时也不应出现过时「无需 Google 账号」说法");
+    has(memNoDrive, "labmon colab pools --json");
+  });
+
+  ta("auth", "#1216 账号页 Google 邮箱按需加载、保存同步、清空二次确认与跨账号缓存清理", async () => {
+    const calls = [];
+    let curEmail = "amy@example.test";
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      calls.push([o?.method || "GET", u, body]);
+      if (u === "api/account/google-email" && (!o || !o.method || o.method === "GET")) {
+        return {ok: true, status: 200, json: async () => ({ok: true, google_email: curEmail, revision: 1})};
+      }
+      if (u === "api/account/google-email" && o?.method === "POST") {
+        curEmail = body.google_email;
+        return {ok: true, status: 200, json: async () => ({ok: true, google_email: curEmail, revision: 2, affected_pools: 2})};
+      }
+      if (u === "overview.json") return {ok: true, status: 200, json: async () => structuredClone(OVU)};
+      if (u === "api/me") return {ok: true, status: 200, json: async () => structuredClone(USER_ME)};
+      if (u === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: []})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+    const A = accCtx(OVU, {...USER_ME}, "#/me", {fetch: fakeFetch});
+    page(A, "#/me");
+    await new Promise(r => setTimeout(r, 20));
+    ok(calls.some(([m, u]) => m === "GET" && u === "api/account/google-email"), "#/me 应按需请求 GET api/account/google-email");
+    const hLoaded = el(A, "view").innerHTML;
+    clean(hLoaded, "#1216 账号页 Google 邮箱");
+    has(hLoaded, 'data-google-email-val="1"', "账号页应渲染 Google 邮箱卡片");
+    has(hLoaded, "amy@example.test", "应回显按需拉取的 Google 邮箱");
+    ok(!JSON.stringify(USER_ME).includes("google_email"), "ME / overview.json 不应内嵌 google_email");
+
+    // 1. 打开修改弹窗、提交新邮箱
+    await run(A, 'accAct("open-gemail")');
+    run(A, 'POP.draft.ge = "amy.new@example.test"');
+    await run(A, 'accAct("gemail")');
+    const saveCall = calls.find(([m, u]) => m === "POST" && u === "api/account/google-email");
+    ok(saveCall && saveCall[2]?.google_email === "amy.new@example.test", "保存应提交 POST api/account/google-email");
+    has(run(A, "ACC.msg?.m || ''"), "2 个 Colab 池", "保存反馈应包含 affected_pools 数量");
+    has(el(A, "view").innerHTML, "amy.new@example.test");
+
+    // 2. 空输入拦截提示，不发无效 POST
+    const prevPosts = calls.filter(([m, u]) => m === "POST" && u === "api/account/google-email").length;
+    await run(A, 'accAct("open-gemail")');
+    run(A, 'POP.draft.ge = "   "');
+    await run(A, 'accAct("gemail")');
+    ok(calls.filter(([m, u]) => m === "POST" && u === "api/account/google-email").length === prevPosts, "空输入不应发保存请求");
+    has(run(A, "ACC.err?.m || ''"), "清空", "空输入应引导使用清空按钮");
+
+    // 3. 清空邮箱（二次确认弹窗明确保留算力与历史文件，确认后传 null）
+    await run(A, 'accAct("gemail-rm")');
+    has(el(A, "view").innerHTML, "算力使用资格与历史文件均会保留", "清空确认应明确不影响算力资格与历史文件");
+    await run(A, 'accAct("gemail-rmgo")');
+    const clearCall = calls.filter(([m, u]) => m === "POST" && u === "api/account/google-email").pop();
+    ok(clearCall && clearCall[2]?.google_email === null, "清空应提交 {google_email: null}");
+    has(run(A, "ACC.msg?.m || ''"), "已清空 Google 邮箱");
+    has(el(A, "view").innerHTML, "未设置");
+
+    // 4. 切账号 / 退登时 accClearSensitive 必须立即清理邮箱缓存
+    run(A, 'ACC.googleEmail = {google_email: "leak@example.test", revision: 3}; ACC.googleEmailUser = "amy"; accClearSensitive();');
+    ok(run(A, 'ACC.googleEmail === null && ACC.googleEmailUser === null && !ACC.at.googleEmail'),
+      "accClearSensitive 必须彻底清空跨账号邮箱缓存");
+    // 清理 accPost 的 60s 提示定时器避免拖慢测试退出
+    run(A, 'clearTimeout(ACC.mt)');
   });
 }

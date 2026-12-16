@@ -684,12 +684,18 @@ function navModel(r) {
   }
   const cbPools = typeof colabPoolsList === "function" ? colabPoolsList() : [];
   const cbN = typeof colabNavAlerts === "function" ? colabNavAlerts() : 0;
+  const cbInv = typeof colabInvitationCount === "function" ? colabInvitationCount() : Math.max(0, Number(D?.colab_invitation_count) || 0);
   const cbLive = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
   const cbBal = cbPools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
   const cbHasBal = cbPools.some(p => typeof p.balance === "number");
+  const cbInvTxt = cbInv ? `${cbInv} 个待接受邀请` : "";
   top.push({k: "colab", href: "#/colab", ico: icon("cloud"), label: "Colab 池", ab: "Colab 池", on: r.kind === "colab", bad: cbN,
-    full: cbPools.length ? `Colab 池：${cbPools.length} 个池，在线 ${cbLive} 台${cbHasBal ? `，剩 ${g1(cbBal)} CU` : ""}${cbN ? `，${cbN} 条提醒` : ""}` : "Colab 池：个人与互信共享 Colab 池",
-    sub: cbPools.length ? `${cbPools.length} 个池 · 在线 ${cbLive} 台${cbHasBal ? ` · ${g1(cbBal)} CU` : ""}` : "个人 / 共享 Colab 池"});
+    full: cbPools.length
+      ? `Colab 池：${cbPools.length} 个池，在线 ${cbLive} 台${cbHasBal ? `，剩 ${g1(cbBal)} CU` : ""}${cbInvTxt ? `，${cbInvTxt}` : ""}${cbN > cbInv ? `，${cbN - cbInv} 条提醒` : ""}`
+      : (cbInvTxt ? `Colab 池：${cbInvTxt}` : "Colab 池：个人与互信共享 Colab 池"),
+    sub: cbInvTxt
+      ? (cbPools.length ? `${cbInv} 份邀请 · ${cbPools.length} 个池` : cbInvTxt)
+      : (cbPools.length ? `${cbPools.length} 个池 · 在线 ${cbLive} 台${cbHasBal ? ` · ${g1(cbBal)} CU` : ""}` : "个人 / 共享 Colab 池")});
   if (D.disk?.df || D.disk?.error) {
     const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : "读取失败";
     top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "共享盘", ab: "共享盘", on: r.kind === "disk", bad: dkN,

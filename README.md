@@ -93,7 +93,11 @@ labmon backup pull --to 看板地址 [--ca 证书] | schedule --to … | list | 
 labmon server restore <备份>              # 从冷备恢复成这台的看板服务（原来的状态挪到旁边）
 labmon secret set|rm platform [--user 账号]   # 在看板服务那台机器上放（或删）平台密码：macOS 钥匙串，Linux 600 权限的文件（docs/deploy.md）
 
-labmon colab launch -s <会话> worker|attach <参数>   # 个人 Colab（skills/lab-experiments/colab.md）：worker 下发轻量 zipapp 运行统一 labmon/worker/（主力）；attach 补挂已有单进程；-- <命令> 为裸启动（接 relay）
+labmon colab pools [--json]                                  # 列出本人可用 Colab 池、待接受邀请与本人共享目录（folder_id / 链接）
+labmon colab drive-setup --pool colab:<池主> [--project P --enable] [--json]   # 默认零 rclone 复用 Colab 登录自动发现 GCP 配额项目并分级体检 Drive 共享（app_only / full）
+labmon colab host token --pool colab:<池主> --save | install | status | run    # 统一 Colab 池供给侧本机常驻守护（零明文领令牌、自动抢卡与 Drive 目录授权）
+labmon colab drive pull --local --pool colab:<池主> --src <相对路径> --dst <本地目录>   # 按本人共享目录自动拉取结果（跨账号 CLI 需 full 授权；app_only 可网页取回）
+labmon colab launch -s <会话> worker|attach <参数>   # 应急手工 Colab（skills/lab-experiments/colab.md）：worker 下发轻量 zipapp 运行统一 labmon/worker/；attach 补挂已有单进程；-- <命令> 为裸启动（接 relay）
 labmon colab keepalive -s <会话> --pid N [--project P --host-id H] | stop -s <会话> | sync | drive-cleanup [--drive-remote 名] | cleanup <host_id> | relay …   # 每 5 分钟短 exec 保活并每 15 分钟顺带同步 / 停实例 / 同步 CU 与 Drive 额度 / 本机清空 Drive 回收站并同步 / 清理已结束记录 / 纯内网中继
 ```
 
@@ -151,7 +155,7 @@ labmon/agent.py         服务端出站 Agent 管理（单台受限令牌签发/
 labmon/exthost.py       外部独立主机管理（零私钥 Ed25519 SSH / Agent 接入、共享与撤回、防卡顿上限与外租机截止保护）
 labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注册、Push 心跳、180s TTL 结转、个人 CU 订阅推算与 Drive 摘要）
 labmon/colabpool.py     统一 Colab 池兼容入口，保留原有导入路径
-labmon/colab_pool/      池模型与成员、SQLite v5 原生队列、公平排位与现卡推演、并发自适应探测、供给健康与结果抢救（guard.py）、CU 拆账与预算、抢卡和热卡租约、看板投影（模块索引见 docs/concepts.md 第 227–232 条）
+labmon/colab_pool/      池模型与邀请确认制成员管理、SQLite v6 原生队列与 Drive 自动共享/撤权（sharing.py）、公平排位与现卡推演、并发自适应探测、供给健康与结果抢救（guard.py）、CU 拆账与预算、抢卡和热卡租约、看板投影（模块索引见 docs/concepts.md 第 227–233 条）
 labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
 labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
@@ -165,8 +169,9 @@ labmon/fleetops.py      平台操作：核对、续租（自用主机与组内�
 labmon/fleetgrab.py     目标池自动抢卡：任务持久化状态机（grab.json）、准入校验、主备切换暂停、在途预留与冲突判定
 labmon/fleetboot.py     开机参数：人员名单、资源池与模板作业、跨池模板装配、端口；自用主机当成组内的一台 mine
 labmon/colab_cli.py     本机 Colab 与 rclone 进程入口，统一会话间隔、幂等操作退避重试、错误分类与系统代理
-labmon/colab_drive.py   本机 Google Drive 短寿命 OAuth 刷新、双层共享目录围栏、按人空间汇总与 `labmon colab drive` CLI
-labmon/colab_drive_sync.py 独立纯标准库 Python 3.8+ Drive v3 同步与 4-Pass Seqlock 断点引擎（按需懒下发，不进 worker zipapp）
+labmon/colab_drive.py   本机 Google Drive 双凭据后端（Colab OAuth / ADC 与 rclone 兼容）短寿命刷新、授权分级、双层共享目录围栏、按人空间汇总与 `labmon colab drive` CLI
+labmon/colab_drive_setup.py 本机 GCP 配额项目自动发现、显式启用 Drive API 与分级体检配置（`labmon colab drive-setup` 与供给端常驻复检共用）
+labmon/colab_drive_sync.py 独立纯标准库 Python 3.8+ Drive v3 同步、权限管理与 4-Pass Seqlock 断点引擎（按需懒下发，不进 worker zipapp）
 labmon/colab_host.py    Colab 池供给侧本机常驻守护（`labmon colab host`）：出站 HTTPS 长轮询、轻量唤醒对账、两阶段停卡、低频保活、按需防休眠与 launchd/systemd 托管
 labmon/colab_host_guard.py  Colab 供给侧连接代次与可取消轮询、唤醒/网络恢复监督、按需 caffeinate 防休眠与半断网自主止损
 labmon/colab_vm_guard.py    独立纯标准库 Python 3.8+ Colab VM 结果优先死手看门狗（按 SHA-256 按需下发，不进 worker zipapp）：本机彻底离线时核验最终交付、限时抢救并经本地 `/unassign` 兜底止损

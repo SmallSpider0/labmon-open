@@ -51,7 +51,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "multigpu": ("overview_multigpu", "project_multigpu", "records", "project_events"),     # #889 PR3：多卡主机、模型并行、异构混池与 8 卡机预览
          "pool_timeline": ("overview_pool_timeline", "project_shared", "records", "project_events"),     # #1081：总览共享清单时间线（物理行池预计、池待领泳道、去重队列数与受阻提示）
          "grab": ("overview_grab", "project", "records", "project_events"),     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
-         "colab": ("overview_colab", "project_ephemeral", "records", "project_events")}     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
+         "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
+         "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events")}     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -233,6 +234,9 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     orig_colab_pools = snap.get("colab_pools")
     orig_cser = snap.get("_colab_series")
     orig_chost = snap.get("_colab_host")
+    orig_cinv = snap.get("_colab_invitations")
+    orig_cmem = snap.get("_colab_members")
+    orig_gemail = snap.get("_google_email")
     orig_qlogs = snap.get("_queue_logs")
     with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
         acc = U.access(ident, snap) if ident.role != "admin" else None
@@ -275,6 +279,22 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             snap["_colab_host"] = ch_out
         if isinstance(orig_qlogs, dict):
             snap["_queue_logs"] = _cp.deepcopy(orig_qlogs)
+        if isinstance(orig_cinv, list):
+            invs_for_me = _cp.deepcopy(orig_cinv) if ident.name.lower() == "boss" else []
+            snap["_colab_invitations"] = invs_for_me
+            snap["colab_invitation_count"] = len(invs_for_me)
+        if isinstance(orig_cmem, dict):
+            cm_out = {}
+            for p in vis_pools:
+                pid = p["pool_id"]
+                if pid in orig_cmem and (bool(p["is_owner"]) or ident.role == "admin"):
+                    mv = _cp.deepcopy(orig_cmem[pid])
+                    mv["is_owner"] = bool(p["is_owner"])
+                    mv["read_only"] = not bool(p["is_owner"])
+                    cm_out[pid] = mv
+            snap["_colab_members"] = cm_out
+        if orig_gemail is not None:
+            snap["_google_email"] = orig_gemail if ident.name.lower() == "boss" else f"{ident.name}@example.test"
     cats = P.event_cats(admin=ident.role == "admin")
     if ident.name == "amy":
         sess = {"projects": ["proj-a"], "tz": "Asia/Shanghai", "cn_holidays": True,
@@ -439,9 +459,23 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         for rk in ("24h", "7d"):
             ser = S.pool_series(str(p["id"]), rk, admin=is_adm, now=snap.get("generated") or S.NOW, gpus=ng, hosts_total=nh)
             (pdir / f"series_{rk}.json").write_text(json.dumps(ser, ensure_ascii=False), encoding="utf-8")
-    # 为所有可见 Colab 池写出 24h / 7d / 30d 趋势、供给端视图与合成尾日志（#1173 离线零 404 预览）
+    # 为所有可见 Colab 池写出 24h / 7d / 30d 趋势、供给端视图、成员管理、邀请与账号邮箱（#1173 / #1216 离线零 404 预览）
     cser_map = snap.get("_colab_series") or {}
     chost_map = snap.get("_colab_host") or {}
+    cmem_map = snap.get("_colab_members") or {}
+    cinv_list = snap.get("_colab_invitations") if isinstance(snap.get("_colab_invitations"), list) else []
+    (out / "api" / "account").mkdir(parents=True, exist_ok=True)
+    (out / "api" / "account" / "google-email.json").write_text(
+        json.dumps({"ok": True, "google_email": snap.get("_google_email")}, ensure_ascii=False), encoding="utf-8"
+    )
+    (out / "api" / "colab").mkdir(parents=True, exist_ok=True)
+    (out / "api" / "colab" / "invitations.json").write_text(
+        json.dumps({"ok": True, "invitations": cinv_list}, ensure_ascii=False), encoding="utf-8"
+    )
+    (out / "api" / "colab" / "pools.json").write_text(
+        json.dumps({"ok": True, "pools": snap.get("colab_pools") or [], "invitations": cinv_list}, ensure_ascii=False),
+        encoding="utf-8",
+    )
     for cp in snap.get("colab_pools") or []:
         if not isinstance(cp, dict) or not cp.get("pool_id"):
             continue
@@ -453,6 +487,8 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
             (cpdir / f"series_{rk}.json").write_text(json.dumps(ser, ensure_ascii=False), encoding="utf-8")
         hview = chost_map.get(cpid) or {"ok": True, "pool_id": cpid, "is_owner": bool(cp.get("is_owner")), "provider": cp.get("provider_info") or {"online": False}, "grab": {"tasks": []}}
         (cpdir / "host.json").write_text(json.dumps(hview, ensure_ascii=False), encoding="utf-8")
+        if cpid in cmem_map:
+            (cpdir / "members.json").write_text(json.dumps(cmem_map[cpid], ensure_ascii=False), encoding="utf-8")
     qlogs = snap.get("_queue_logs") or {}
     if qlogs:
         qdir = out / "api" / "queue"
@@ -464,6 +500,9 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
 class Handler(SimpleHTTPRequestHandler):
     """静态目录，另把看板服务的几个无扩展名的路由对到文件上（/login、/api/me、/api/users）。"""
     ALIAS = {"/login": "/login.html", "/api/me": "/api/me.json", "/api/users": "/api/users.json",
+             "/api/account/google-email": "/api/account/google-email.json",
+             "/api/colab/pools": "/api/colab/pools.json",
+             "/api/colab/invitations": "/api/colab/invitations.json",
              "/api/hosts": "/api/hosts.json",
              "/api/hosts/external/candidates": "/api/hosts/external/candidates.json",
              "/api/pools/options": "/api/pools/options.json", "/api/ephemeral/usage": "/api/ephemeral/usage.json"}
@@ -474,10 +513,10 @@ class Handler(SimpleHTTPRequestHandler):
         colab_pfx = self.prefix + "/api/colab/pools/"
         if u.path.startswith(colab_pfx):
             rest = u.path[len(colab_pfx):]
-            if rest.endswith("/series") or rest.endswith("/host"):
+            if rest.endswith("/series") or rest.endswith("/host") or rest.endswith("/members"):
                 import re
                 from urllib.parse import unquote
-                suffix = "/series" if rest.endswith("/series") else "/host"
+                suffix = "/series" if rest.endswith("/series") else ("/host" if rest.endswith("/host") else "/members")
                 raw_pid = rest[:-len(suffix)]
                 # 严格复刻 serve.py 路由正则：必须带字面 "colab:" 前缀（若前端误编码成 colab%3A 应 404 暴露）
                 if re.fullmatch(r"colab:[^/]+", raw_pid):
@@ -494,8 +533,10 @@ class Handler(SimpleHTTPRequestHandler):
                             self.wfile.write(body)
                             return
                         fp = Path(self.translate_path(f"{colab_pfx}{cpid}/series_{rk}.json"))
-                    else:
+                    elif suffix == "/host":
                         fp = Path(self.translate_path(f"{colab_pfx}{cpid}/host.json"))
+                    else:
+                        fp = Path(self.translate_path(f"{colab_pfx}{cpid}/members.json"))
                     if fp.is_file():
                         body = fp.read_bytes()
                         self.send_response(200)
