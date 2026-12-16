@@ -677,7 +677,9 @@ class ColabHostDaemon:
         self.reconciled = False
         self._last_usage_sync = 0.0
         self._pending_usage: dict[str, Any] | None = None
+        self._pending_usage_gen = 0
         self._pending_drive_summary: dict[str, Any] | None = None
+        self._pending_drive_gen = 0
         self._fail_streak = 0
         self._boot_id = secrets.token_hex(4)
         self._last_observed_at = 0.0
@@ -752,17 +754,26 @@ class ColabHostDaemon:
             with self._stats_lock:
                 if usage:
                     self._pending_usage = dict(usage)
+                    self._pending_usage_gen += 1
                 if drive_sum:
-                    self._pending_drive_summary = drive_sum
+                    self._pending_drive_summary = dict(drive_sum)
+                    self._pending_drive_gen += 1
         return self._read_cached_usage_and_drive()
 
-    def _read_cached_usage_and_drive(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """亚毫秒读取内存统计缓存，供常规心跳无阻塞捎带（P1-N04）。"""
+    def _read_cached_usage_and_drive_with_gen(self) -> tuple[dict[str, Any] | None, int, dict[str, Any] | None, int]:
+        """亚毫秒读取内存统计缓存及对应单调版本号，供心跳 CAS 清理防误删新采样（Codex R3-P2）。"""
         with self._stats_lock:
             return (
                 dict(self._pending_usage) if self._pending_usage else None,
+                self._pending_usage_gen,
                 dict(self._pending_drive_summary) if self._pending_drive_summary else None,
+                self._pending_drive_gen,
             )
+
+    def _read_cached_usage_and_drive(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """亚毫秒读取内存统计缓存，供常规心跳无阻塞捎带（P1-N04）。"""
+        u, _ug, d, _dg = self._read_cached_usage_and_drive_with_gen()
+        return u, d
 
     def _collect_usage_and_drive(self, *, force: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """兼容入口：force=True 同步刷新缓存，常规调用走缓存并在到期时异步唤醒统计线程。"""
@@ -827,6 +838,15 @@ class ColabHostDaemon:
         sample_seq: int | None = None,
         observed_at: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        # Codex R3-P2：慢统计采集（colab usage / rclone Drive 扫描）绝不在 _hb_lock 临界区内执行，防止阻塞独立周期心跳保在线
+        if include_usage:
+            self._refresh_usage_and_drive_cache(force=True)
+        else:
+            now_u = self.clock()
+            with self._stats_lock:
+                usage_due = self._last_usage_sync <= 0 or (now_u - self._last_usage_sync) >= self.usage_sync_s
+            if usage_due:
+                self._stats_wake.set()
         with self._hb_lock:
             eff_ok = sessions_ok
             eff_err = sessions_error
@@ -849,7 +869,7 @@ class ColabHostDaemon:
                     eff_sseq = auto_sseq if eff_sseq is None else eff_sseq
                     eff_obs = auto_obs if eff_obs is None else eff_obs
                 sessions = self._enrich_sessions(sessions)
-            usage, drive_sum = self._collect_usage_and_drive(force=include_usage)
+            usage, sent_u_gen, drive_sum, sent_d_gen = self._read_cached_usage_and_drive_with_gen()
             body: dict[str, Any] = {
                 "version": HOST_VERSION,
                 "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
@@ -874,17 +894,19 @@ class ColabHostDaemon:
                 body["drive_summary"] = drive_sum
             code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
             if code == 200:
-                # P2-1：仅在服务端明确返回 usage_saved is True / drive_saved is True 时清除统计缓存；重复采样返回 None 时保留待补发
+                # P2-1 + Codex R3-P2：仅在服务端显式返回 True 且缓存版本仍匹配本次发送快照时才清除，防误删并发新采样
                 u_ok = resp.get("usage_saved") is True
                 d_ok = resp.get("drive_saved") is True
                 with self._stats_lock:
                     if usage and u_ok:
-                        self._pending_usage = None
+                        if self._pending_usage_gen == sent_u_gen:
+                            self._pending_usage = None
                         self._last_usage_sync = self.clock()
                     elif include_usage and not usage and not resp.get("duplicate_sample") and not resp.get("stale_sample"):
                         self._last_usage_sync = self.clock()
                     if drive_sum and d_ok:
-                        self._pending_drive_summary = None
+                        if self._pending_drive_gen == sent_d_gen:
+                            self._pending_drive_summary = None
                     if isinstance(resp.get("pool_members"), list):
                         self._pool_members = [str(m) for m in resp["pool_members"] if m]
             return code, resp

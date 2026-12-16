@@ -2237,3 +2237,69 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
         # 服务端收到 probe_error 保持 launching（等待真实上线或超时止损）
         CLP.handle_provider_ack(pid, lw_ack, provider_id="p1", t=T0 + 7)
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 7)["warm_cards"][0]["state"], "launching")
+
+    def test_codex_r3_p2_stats_cache_gen_cas_keeps_concurrent_newer_sample(self) -> None:
+        pid, _alice, prov_tok = _seed_pool_env(self)
+        sent_bodies: list[dict[str, Any]] = []
+        usage_vals = [{"cu_balance": 50.0}, {"cu_balance": 42.0}]
+        drive_vals = [{"scan": {"pool_summary": {"shared": 100, "by_user": {}, "trash": 0}}}, {"scan": {"pool_summary": {"shared": 200, "by_user": {}, "trash": 0}}}]
+        d: CH.ColabHostDaemon
+        def fake_req(_b: str, _m: str, _p: str, bd: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
+            sent_bodies.append(dict(bd or {}))
+            if len(sent_bodies) == 1:
+                # 模拟心跳 HTTP 在途期间 _stats_loop 刷出 v2 新统计
+                d._refresh_usage_and_drive_cache(force=True)
+            return 200, {"ok": True, "usage_saved": True, "drive_saved": True}
+        d = CH.ColabHostDaemon(
+            pool_id=pid, urls=["https://p.local"], token=prov_tok, drive_remote="gd", pool_root="labmon-pool",
+            state_path=self.tmp / "r3_cas.json",
+            runner=lambda a, to, si: (0, "[colab] No active sessions found on server.\n", ""),
+            requester=fake_req, clock=lambda: T0 + 10, sleep=lambda _: None,
+        )
+        with mock.patch.object(CH, "read_colab_usage", side_effect=lambda *a, **kw: (usage_vals.pop(0), None, "ok")), \
+             mock.patch.object(EP, "read_drive_quota", side_effect=lambda *a, **kw: drive_vals.pop(0)):
+            d._refresh_usage_and_drive_cache(force=True)
+            self.assertEqual(d.send_heartbeat(include_usage=False)[0], 200)
+            # v1 确认后绝不误删在途刷出的 v2 新采样
+            self.assertEqual(d._pending_usage, {"cu_balance": 42.0})
+            self.assertEqual(d._pending_drive_summary, {"shared": 200, "by_user": {}, "trash": 0})
+            # 下一轮心跳送出 v2 并收到 True 后版本匹配才清空
+            self.assertEqual(d.send_heartbeat(include_usage=False)[0], 200)
+            self.assertIsNone(d._pending_usage)
+            self.assertIsNone(d._pending_drive_summary)
+            self.assertEqual(sent_bodies[1]["usage"], {"cu_balance": 42.0})
+            self.assertEqual(sent_bodies[1]["drive_summary"]["shared"], 200)
+
+    def test_codex_r3_p2_slow_include_usage_never_blocks_hb_lock(self) -> None:
+        import threading
+        pid, _alice, prov_tok = _seed_pool_env(self)
+        in_slow = threading.Event()
+        release_slow = threading.Event()
+        hb_order: list[bool] = []
+        def fake_req(_b: str, _m: str, _p: str, bd: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
+            hb_order.append(bool((bd or {}).get("usage")))
+            return 200, {"ok": True, "usage_saved": True, "drive_saved": True}
+        d = CH.ColabHostDaemon(
+            pool_id=pid, urls=["https://p.local"], token=prov_tok, drive_remote="gd", pool_root="labmon-pool",
+            state_path=self.tmp / "r3_lock.json",
+            runner=lambda a, to, si: (0, "[colab] No active sessions found on server.\n", ""),
+            requester=fake_req, clock=lambda: T0 + 20, sleep=lambda _: None,
+        )
+        def slow_drive(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            in_slow.set()
+            self.assertTrue(release_slow.wait(timeout=3.0))
+            return {"scan": {"pool_summary": {"shared": 512, "by_user": {}, "trash": 0}}}
+        res_t1: list[int] = []
+        with mock.patch.object(CH, "read_colab_usage", return_value=({"cu_balance": 77.0}, None, "ok")), \
+             mock.patch.object(EP, "read_drive_quota", side_effect=slow_drive):
+            t1 = threading.Thread(target=lambda: res_t1.append(d.send_heartbeat(include_usage=True)[0]))
+            t1.start()
+            self.assertTrue(in_slow.wait(timeout=2.0))
+            # 慢 Drive 统计期间不持 _hb_lock，普通周期心跳立刻发送成功
+            code_fast, _ = d.send_heartbeat(include_usage=False)
+            self.assertEqual(code_fast, 200)
+            self.assertEqual(hb_order, [False])
+            release_slow.set()
+            t1.join(timeout=3.0)
+        self.assertEqual(res_t1, [200])
+        self.assertEqual(hb_order, [False, True])
