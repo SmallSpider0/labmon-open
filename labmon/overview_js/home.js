@@ -734,7 +734,7 @@ function homePoolStrip() {
   const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   const colabItems = cps.map(cp => {
     const shared = typeof colabIsShared === "function" ? colabIsShared(cp) : !!cp.shared;
-    const liveN = typeof colabPoolLiveHosts === "function" ? colabPoolLiveHosts(cp, hostsById).length : (cp.active_leases || 0);
+    const liveN = colabPoolLiveEntries(cp, hostsById).length;
     const maxC = Math.max(1, Number(cp.max_concurrent || 1));
     const qN = cp.waiting_total ?? cp.job_counts?.queued ?? 0;
     const balTxt = cp.balance != null ? `剩 <b>${g1(cp.balance)} CU</b>` : "未同步 CU";
@@ -2267,7 +2267,7 @@ function jobDetail(j) {
     ["命令", j.cmd ? `<code>${esc(j.cmd)}</code>` : `<span class="mut">（没有记录）</span>`],
     j.kind === "ephemeral" ? ["来源", `${esc(j.project)} 的临时主机上报`] : j.kind === "slot" ? ["来源", `${esc(j.project)} 的单元申请`] : ["队列", `<code>${esc(j.root)}/${esc(j.queue)}</code>${j.src === "worker" ? "" : `<span class="mut">（旧 gpu_queue.sh）</span>`}`],
     ...(j.artifact_dir ? [["产物目录", `<code>${esc(j.artifact_dir)}</code>`]] : []),
-    ["日志", `${j.log ? `<code>${j.root ? esc(j.root) + "/" : ""}${esc(j.log)}</code>` : "—"}${j.project && j.queue && j.name ? ` ${logTailBtn({project: j.project, host: logTailHostForJob(j, j.h, D?.regs), jobs: j.queue, job: j.name, attempt_id: j.attempt_id || "", root: j.root || "", artifact_dir: j.artifact_dir || ""})}` : ""}`],
+    ["日志", `${j.log ? `<code>${j.root ? esc(j.root) + "/" : ""}${esc(j.log)}</code>` : "—"}`],
     j.kind === "ephemeral" ? ["开始", ts(j.t0)] : ["进程", `PID ${esc(j.pid)}，${u.nproc ?? "?"} 个进程，开始于 ${ts(j.t0)}`],
     ...(ephemeralPhase(j) && ephemeralPhase(j).key !== "running" ? [["阶段", ephemeralPhaseBadge(j) + ` <span class="sm mut">（暂停 noprogress 与 ETA 推演）</span>`]] : []),
     // 有进度行、还算不出速度（进度刚开始、刚换段、这段不打进度）写“暂无速度”，没有进度行才写“没有进度行”（#17 维护者定）
@@ -2449,7 +2449,9 @@ function waitTaskCell(x, opts = {}) {
     const alreadyTop = !firstBefore || firstBefore === x.name;
     const topDis = locked || alreadyTop;
     const topTip = locked ? lockTip : (alreadyTop ? tip("已在同清单可调队列最前") : "");
-    cpBtns = `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>置顶</button><button type="button" class="btn mini-btn dz" data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}>取消</button></span>`;
+    const cancel = colabConfirmBtn(colabJobKey("q-rm", x.pool_id, x.project, x.queue, x.name, String(x.job_id)),
+      `data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-jid="${esc(x.job_id)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}`, "取消", `取消排队任务 ${x.project} / ${x.name}，将从清单中移除。`);
+    cpBtns = `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>置顶</button>${cancel}</span>`;
   }
   return `<td ${tp}><div class="w-task"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${ltBtn}${cpBtns}</div></td>`;
 }

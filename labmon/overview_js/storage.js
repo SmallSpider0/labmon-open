@@ -1121,13 +1121,13 @@ function canStopEphemeral(h) {
   if (ME.admin) return true;
   return !!(h.project && (ME.own || []).includes(h.project));
 }
-function ephStopPop(h, where = "host") {
+function ephStopPop(h, where = "host", label = "停止实例") {
   if (!canStopEphemeral(h)) return "";
   if (h.want_stop) {
     return `<button type="button" class="btn mini-btn" disabled ${tip("已下发停止指令，实例将在 30 秒内触发优雅终止并尝试释放运行时")}>已下发停止，30 秒内生效</button>`;
   }
-  const key = `${h.id}:${where}`, open = popIs("eph-stop", key);
-  const btn = `<button type="button" class="btn mini-btn danger" data-ephstop="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">停止实例</button>`;
+  const key = `${h.id}:${where}:${h.instance_id || ""}`, open = popIs("eph-stop", key);
+  const btn = `<button type="button" class="btn mini-btn danger" data-ephstop="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
   const body = open ? `<b>停止临时实例 ${esc(h.label || h.id)}？</b>
     <div class="rn-note">将向该实例下发远程停止指令：30 秒内会通知训练进程优雅终止并等待保存检查点，上报完成后自动尝试释放运行时实例止损。</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
@@ -1137,9 +1137,9 @@ function ephStopPop(h, where = "host") {
 async function ephStopAct(act, d = {}) {
   const host = d.host || "", where = d.where || "host", h = (D.hosts || []).find(x => x.id === host);
   if (!h || !canStopEphemeral(h) || h.want_stop) return;
-  const key = `${host}:${where}`;
+  const key = `${host}:${where}:${h.instance_id || ""}`;
   if (act === "open") {
-    popToggle("eph-stop", key, {busy: false, err: null});
+    popToggle("eph-stop", key, {busy: false, err: null, route: location.hash});
     EPH_STOP_ERR = null;
     return render(false);
   }
@@ -1147,10 +1147,10 @@ async function ephStopAct(act, d = {}) {
     const pop = POP;
     pop.busy = true; pop.err = null; render(false);
     try {
-      const r = await postJSON(`api/ephemeral/${encodeURIComponent(host)}/stop`, {});
+      const r = await postJSON(`api/ephemeral/${encodeURIComponent(host)}/stop`, {instance_id: h.instance_id || undefined});
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-      const cur = (D.hosts || []).find(x => x.id === host) || h;
+      const cur = (D.hosts || []).find(x => x.id === host && x.instance_id === h.instance_id) || h;
       cur.want_stop = true;
       cur.stop_by = j.stop_by || ME?.name || null;
       cur.stop_at = j.stop_at || Date.now() / 1000;

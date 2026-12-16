@@ -3882,7 +3882,7 @@ class Handler(BaseHTTPRequestHandler):
         if not esm:
             return self._json(404, {"error": f"不认识的动作 {act}"})
         hid = unquote(esm[1])
-        res = EP.request_stop(hid, who=who.name)
+        res = EP.request_stop(hid, who=who.name, instance_id=_str_field(body, "instance_id") or None)
         pid = res.get("project")
         if pid and (p := self.board.projects.get(pid)):
             p.wake.set()
@@ -3909,9 +3909,12 @@ class Handler(BaseHTTPRequestHandler):
         cascade_after = _queue_bool(body, "cascade_after")
         dry_run = _queue_bool(body, "dry_run")
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
+        job_id = body.get("job_id")
+        if job_id is not None and type(job_id) is not int:
+            raise U.Denied(400, "job_id 须为整数")
         res = QCTL.rm_jobs(
             who, proj.strip(), host.strip(), jobs.strip(),
-            jnames, cascade_after=cascade_after, dry_run=dry_run, force=force,  # pyright: ignore[reportGeneralTypeIssues]  未传任务名时由 rm_jobs 校验
+            jnames, job_id=job_id, cascade_after=cascade_after, dry_run=dry_run, force=force,  # pyright: ignore[reportGeneralTypeIssues]  未传任务名时由 rm_jobs 校验
             root=_str_field(body, "root").strip() or None, snap=snapshot(),
         )
         if not dry_run:
@@ -3968,6 +3971,7 @@ class Handler(BaseHTTPRequestHandler):
             who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "job").strip(),
             requeue=_queue_bool(body, "requeue"),
             release=_queue_bool(body, "release"),
+            attempt_id=_str_field(body, "attempt_id") or None,
             root=_str_field(body, "root").strip() or None,
             snap=snapshot(),
         )

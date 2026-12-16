@@ -1078,29 +1078,8 @@ function openPageLogTail(q, triggerEl = null) {
 }
 async function refreshPageLogTail() {
   if (!PG_LT || KPI_OPEN !== "__logtail__") return;
-  const st = PG_LT, rid = ++st.reqId;
-  st.loading = true;
-  st.err = null;
-  renderKpiModal(true);
-  try {
-    const res = await logTailFetch(st.q, {apiPrefix: "../../"});
-    if (PG_LT !== st || st.reqId !== rid) return;
-    st.loading = false;
-    st.fetchedAt = Date.now() / 1000;
-    if (res.ok) {
-      st.data = res;
-      st.err = null;
-    } else {
-      st.data = res.offline ? {offline: true, artifact_dir: res.artifact_dir || st.q.artifact_dir || "", note: res.error} : null;
-      st.err = res.error || "读取尾日志失败";
-    }
-  } catch (e) {
-    if (PG_LT !== st || st.reqId !== rid) return;
-    st.loading = false;
-    st.err = (e && e.message) ? e.message : String(e);
-  }
-  renderKpiModal(true);
-  if (st.data?.text) logTailFillPre(st.data.text, st.autoScroll !== false, document.getElementById("kpi-modal-bd"));
+  const st = PG_LT;
+  await logTailRefresh(st, () => PG_LT === st, () => renderKpiModal(true), "../../");
 }
 function renderKpiModal(keepScroll = false) {
   const bg = document.getElementById("kpi-modal"), t = document.getElementById("kpi-modal-t"),
@@ -1136,6 +1115,7 @@ function openKpi(id, triggerEl = null) {
   if (!KPI_MAP[id]) return;
   hideTip();
   if (KPI_OPEN === id) { closeKpi(); return; }
+  PG_LT = null;
   KPI_OPEN = id;
   KPI_TRIGGER = triggerEl || document.querySelector?.(`.kpi[data-kpi="${id}"]`) || document.activeElement;
   renderKpiModal(false);
@@ -2428,9 +2408,8 @@ function jobDetailsBody(filt, gf, q, tables) {
         const jMultiGpu = (jobGpuCount(j) || 0) > 1;
         const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
         const out = jobOutCell(j);
-        const ltHost = l.pool_id
-          ? ((String(l.pool_id) === "pool" || String(l.pool_id) === "domain" || String(l.pool_id).startsWith("colab:") || String(l.pool_id).startsWith("pool:")) ? l.pool_id : `pool:${l.pool_id}`)
-          : (l.colab_pool || l.host || j.host || "");
+        const host = l.colab_pool || l.host || j.host || "";
+        const ltHost = logTailHostForJob({...l, host, shared: l.shared || (!host && l.pool_id)}, hostOf(host), []);
         const ltBtn = logTailBtn({
           project: D.id || D.project,
           host: ltHost,

@@ -1403,14 +1403,14 @@ def _forced_details(forced: list[dict]) -> str:
 
 
 def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: list[str], *,
-            cascade_after: bool = False, dry_run: bool = False, force: bool = False,
+            job_id: int | None = None, cascade_after: bool = False, dry_run: bool = False, force: bool = False,
             root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """在清单锁内移除任务，可级联、预览或作废共享清单的失联认领。"""
     from . import colabpool as CLP
     if host and CLP.is_colab_pool_entry(host):
         return _call_colab_pool(
             CLP.queue_rm, who, project, host, jobs, job_names,
-            cascade_after=cascade_after, dry_run=dry_run, force=force,
+            job_id=job_id, cascade_after=cascade_after, dry_run=dry_run, force=force,
         )
     if not dry_run:
         try:
@@ -2662,7 +2662,7 @@ def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | N
 
 
 def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
-             requeue: bool = False, release: bool = False, root: str | None = None,
+             requeue: bool = False, release: bool = False, root: str | None = None, attempt_id: str | None = None,
              snap: dict | None = None, ssh_fn: CF.SshRunner | None = None, actor_override: str | None = None) -> dict:
     """受控终止单个正在运行的任务（#340 / #1171）：校验主租约、权限隔离、快照定位运行实例（算力池共享清单的行定位到认领它的那台），
     Colab 池默认仅停此单保卡续跑（release=True 停止并释卡）；常驻主机向 hosts/<host>/kills.json 写入控制请求。"""
@@ -2689,7 +2689,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         cp_pool, cp_jobs = _call_colab_pool(CLP.split_colab_target, hid)
         return _call_colab_pool(
             CLP.queue_kill, who, project, cp_pool, job_name,
-            jobs=cp_jobs, root=norm_r, requeue=requeue, release=release,
+            jobs=cp_jobs, root=norm_r, requeue=requeue, release=release, attempt_id=attempt_id,
         )
     if release:
         raise QueueError(400, "--release 仅适用于 Colab 池热卡任务（colab:<owner>），常驻主机不支持释卡")

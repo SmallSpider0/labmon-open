@@ -426,7 +426,7 @@ const HELP_TIPS = {
     title: "在线 Colab 实例销毁须知",
     def: "销毁实例会清空本地盘，无法再从这台继续。",
     pts: [
-      "先确认模型和日志已存入 Google Drive，再停止实例。",
+      "「停单保卡」只停当前任务。「释卡」会释放实例，确认前请把模型和日志存入 Google Drive。",
     ],
     sec: "standalone",
     deep: "colab",

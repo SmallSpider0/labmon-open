@@ -801,6 +801,8 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             "root": root, "queue": EPHEMERAL_QUEUE, "gpus": g_uuids, "rc": rc_str,
             "wait": 0.0, "gpu_util": gpu_util,
         }
+        if j.get("no_gpu"):
+            row["gpu"] = "CPU"  # 区分显式不用卡与未上报卡号
         if DB.row_attempt_id(j):
             row["attempt_id"] = j["attempt_id"]
             row["t0"] = s0
@@ -1339,6 +1341,7 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
                 "id": rname,
                 **({"attempt_id": rj["attempt_id"]} if DB.row_attempt_id(rj) else {}),
                 "status": "running",
+                **({"no_gpu": True} if rj.get("gpus") == [] else {}),
                 "gpus": r_gpus,
                 "start_ts": round(float(rj.get("t0") or t) + offset, 3) if rj.get("t0") else round(t, 3),
                 "end_ts": None,
@@ -1434,6 +1437,7 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
             **({"attempt_id": row["attempt_id"]} if DB.row_attempt_id(row) else {}),
             "id": rname,
             "status": new_st,
+            **({"no_gpu": True} if row.get("gpus") == [] else {}),
             "gpus": r_gpus,
             "start_ts": s0,
             "end_ts": e1,
@@ -2532,6 +2536,13 @@ def _done_rows(rec: Mapping[str, Any], proj_ids: set[str]) -> list[dict]:
     return out[-60:]
 
 
+def _attach_colab_pool(entry: CP.HostEntry | dict[str, Any], rec: Mapping[str, Any]) -> None:
+    if rec.get("colab_pool"):
+        entry["colab_pool"] = str(rec["colab_pool"])
+    elif rec.get("personal_pool") and _is_colab_rec(rec):
+        entry["personal_pool"] = str(rec["personal_pool"])
+
+
 def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str]) -> CP.HostEntry:
     """已结束（已释放或心跳超时离线）的临时实例在工作台上的记录（#677）：关掉的实例开不回来，不再作为主机条目，
     只留规格、项目、结束原因、中断的任务与跑完的任务；进快照 ephemeral_ended，不进 hosts / occ / 可见主机集合。"""
@@ -2554,8 +2565,7 @@ def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str]) -> CP.HostEntry:
     }
     if _is_agent_rec(rec):
         entry.update({"transport": "agent", "mode": "agent"})
-    if rec.get("colab_pool"):
-        entry["colab_pool"] = str(rec["colab_pool"])
+    _attach_colab_pool(entry, rec)
     CP.attach_caps(entry)
     return entry
 
@@ -2766,10 +2776,7 @@ def overview_hosts(
                 "home": h_cfg["worker_home"],
                 "health": {"state": "ok", "fails": 0, "since": None, "why": None},
             })
-            if rec.get("colab_pool"):
-                entry["colab_pool"] = str(rec["colab_pool"])
-            if rec.get("personal_pool") and _is_colab_rec(rec):
-                entry["personal_pool"] = str(rec["personal_pool"])
+            _attach_colab_pool(entry, rec)
             CP.attach_caps(entry, h_cfg)
             if out_regs is not None:
                 _append_agent_regs(out_regs, hid, pid, h_cfg, entry, raw_ag)
@@ -2796,9 +2803,8 @@ def overview_hosts(
             "worker_up": True,
             "storage": rec.get("storage") or [],
             "health": {"state": "ok", "fails": 0, "since": None, "why": None},
-            **({"colab_pool": str(rec["colab_pool"])} if rec.get("colab_pool") else {}),
-            **({"personal_pool": str(rec["personal_pool"])} if (rec.get("personal_pool") and _is_colab_rec(rec)) else {}),
         }
+        _attach_colab_pool(entry, rec)
         CP.attach_caps(entry)
         rows = O._series({"id": hid}, st, t)
         entry["series"] = O._thin(rows)
@@ -3608,6 +3614,13 @@ def colab_sync_stale(d: dict, live_n: int, t: float) -> dict | None:
     return {"reason": reason, "age_s": round(age)}
 
 
+def colab_lot_view(d: dict, t: float) -> tuple[list[dict], dict | None, bool]:
+    """个人与池视图共用批次、最近到期批次及记账前余额门控。"""
+    lots = colab_lots(d, t)
+    next_lot = next((x for x in lots if x["exp"] is not None), None)
+    return lots, next_lot, any(x["pre"] for x in lots) or (not lots and not d.get("subscription"))
+
+
 def _colab_with_context(user: str, t: float | None = None, *, keep_ledger: bool = False) -> tuple[dict, bool]:
     """get_colab() 与 colab_view() 共用的无锁只读内部实现（#520）：
     合并落盘与现存已结束 Colab 实例的最大结束时间戳，派生只读 last_ended_at（绝不覆写 rate/active），
@@ -3621,10 +3634,7 @@ def _colab_with_context(user: str, t: float | None = None, *, keep_ledger: bool 
         d["last_ended_at"] = round(max(stored_end, rec_ended), 3) if stored_end is not None else round(rec_ended, 3)
     t = time.time() if t is None else t
     d["sync_stale"] = colab_sync_stale(d, live_n, t)
-    lots = colab_lots(d, t)                       # 批次账只给派生视图（#700）：各批、最近到期的一批、记账前余额还剩没剩
-    d["lots"] = lots
-    d["next_lot"] = next((x for x in lots if x["exp"] is not None), None)
-    d["pre_open"] = any(x["pre"] for x in lots) or (not lots and not d.get("subscription"))
+    d["lots"], d["next_lot"], d["pre_open"] = colab_lot_view(d, t)
     if not keep_ledger:
         d.pop("ledger", None)
     return d, has_host
@@ -3981,7 +3991,7 @@ def unmonitored_colab(pid: str, t: float) -> list[dict]:
 def _belongs_to_user(rec: dict, acc: dict, *, lease_map: Mapping[str, dict] | None = None) -> bool:
     """判断临时主机记录是否唯一归属当前账号计费（#1169）：
     - 命中活跃池租约时唯一归属该池池主（绝不与项目主人双重认领，P1-12）；
-    - 其次按显式 colab_pool 池主归属；
+    - 其次按显式 colab_pool 或 personal_pool 池主归属；
     - 其余手动实例按项目主人归属。"""
     from . import colabpool as CLP
     me = acc["name"]
@@ -3996,7 +4006,7 @@ def _belongs_to_user(rec: dict, acc: dict, *, lease_map: Mapping[str, dict] | No
             if not (l_inst and rec_iid and l_inst != rec_iid):
                 l_owner = CLP.colab_pool_owner(l_info.get("pool_id"))
                 return l_owner is not None and l_owner.lower() == me.lower()
-    cp_raw = rec.get("colab_pool")
+    cp_raw = rec.get("colab_pool") or rec.get("personal_pool")
     if CLP.is_colab_pool_id(cp_raw):
         cp_owner = CLP.colab_pool_owner(cp_raw)
         return cp_owner is not None and cp_owner.lower() == me.lower()
@@ -4175,7 +4185,7 @@ def _mark_stop_unlocked(rec: dict, *, hid: str, who: str, t: float) -> tuple[dic
     return rec, is_ag
 
 
-def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
+def request_stop(hid: str, *, who: str, instance_id: str | None = None, t: float | None = None) -> dict:
     """下发临时主机单向远程安全停止指令（走主备租约，等待下次心跳返回 action='stop' 生效）。"""
     LS.need("远程停止临时主机")
     t = time.time() if t is None else float(t)
@@ -4186,6 +4196,8 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
         rec = next((r for r in recs if r["host_id"] == hid), None)
         if rec is None:
             raise EphemeralError(404, f"找不到临时主机 {hid}")
+        if instance_id and rec.get("instance_id") != instance_id:
+            raise EphemeralError(409, "实例已更换，请刷新后重新确认")
         if rec.get("state") != "online":
             st_s = "已释放" if rec.get("released") else "已离线"
             raise EphemeralError(409, f"临时主机 {hid} 当前{st_s}，无需停止")

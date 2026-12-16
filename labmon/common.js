@@ -3261,6 +3261,17 @@ async function copyText(text) {
 }
 
 /* ---------- 全站统一任务实时尾日志（#1173，Colab 池、算力池、主机与项目页共用唯一实现） ---------- */
+function logTailParams(q) {
+  const n = logTailNorm(q);
+  const p = new URLSearchParams();
+  if (n.project) p.set("project", n.project);
+  if (n.host) p.set("host", n.host);
+  if (n.jobs) p.set("jobs", n.jobs);
+  if (n.job) p.set("job", n.job);
+  if (n.attempt_id) p.set("attempt_id", n.attempt_id);
+  if (n.root) p.set("root", n.root);
+  return p;
+}
 /**
  * 归一化尾日志查询参数。
  * @param {Record<string, any> | null | undefined} q
@@ -3292,14 +3303,7 @@ function logTailKey(q) {
  * @param {number} [lines]
  */
 function logTailUrl(q, apiPrefix = "", lines = 1000) {
-  const n = logTailNorm(q);
-  const p = new URLSearchParams();
-  if (n.project) p.set("project", n.project);
-  if (n.host) p.set("host", n.host);
-  if (n.jobs) p.set("jobs", n.jobs);
-  if (n.job) p.set("job", n.job);
-  if (n.attempt_id) p.set("attempt_id", n.attempt_id);
-  if (n.root) p.set("root", n.root);
+  const p = logTailParams(q);
   p.set("lines", String(Math.max(1, Math.min(1000, Number(lines) || 1000))));
   return `${apiPrefix}api/queue/log?${p.toString()}`;
 }
@@ -3319,7 +3323,7 @@ function logTailHostForJob(j, h = null, regs = null) {
   const fmtEntry = v => {
     const s = String(v || "").trim();
     if (!s) return "";
-    if (s === "domain" || s === "pool" || s.startsWith("pool:") || s.startsWith("colab:")) return s;
+    if (s === DOMAIN_ID || isPoolId(s) || s.startsWith("colab:")) return s;
     return `pool:${s}`;
   };
   // POSIX 路径大小写敏感：仅统一分隔符、压缩重复斜杠并去末尾斜杠，绝不做 .toLowerCase()
@@ -3338,6 +3342,7 @@ function logTailHostForJob(j, h = null, regs = null) {
   if (j?.pool_id && String(j.pool_id).startsWith("colab:")) return String(j.pool_id);
   if (j?.host && String(j.host).startsWith("colab:")) return String(j.host);
   if (hostObj?.colab_pool && String(hostObj.colab_pool).startsWith("colab:")) return String(hostObj.colab_pool);
+  if (hostObj && !hostSupports(hostObj, "job_log").ok) return "";
   if (j?.shared) {
     if (typeof j.shared === "string") return fmtEntry(j.shared);
     if (j.pool_id || hostObj?.pool_id) return fmtEntry(j.pool_id || hostObj.pool_id);
@@ -3363,8 +3368,8 @@ function logTailHostForJob(j, h = null, regs = null) {
       for (const rq of (rx?.queues || [])) {
         if (!rq || rq.project !== jProj) continue;
         if (!sameList(rq.root, rq.jobs, jRoot, jQueue) && listKey(rq.root, rq.jobs) !== targetKey) continue;
-        if (rh === "domain" || rh === "pool" || rh.startsWith("pool:") || rq.shared) {
-          return fmtEntry(rh === "domain" || rh === "pool" || rh.startsWith("pool:") ? rh : rq.shared);
+        if (rh === DOMAIN_ID || isPoolId(rh) || rq.shared) {
+          return fmtEntry(rh === DOMAIN_ID || isPoolId(rh) ? rh : rq.shared);
         }
         if (hostObj?.id && rh === hostObj.id) physMatch = rh;
       }
@@ -3469,6 +3474,25 @@ async function logTailFetch(q, opts = {}) {
     return {ok: false, status: r.status, online: false, offline: r.status === 404 || r.status === 410, error: errMsg, artifact_dir: j.artifact_dir || n.artifact_dir || ""};
   }
   return _normLogTailResp(j, n);
+}
+// 工作台和项目页共用请求序号与抽屉身份。关闭、切任务或后发请求都使旧响应失效。
+async function logTailRefresh(st, current, paint, apiPrefix = "") {
+  const rid = ++st.reqId;
+  st.loading = true;
+  st.err = null;
+  paint();
+  let res;
+  try {
+    res = await logTailFetch(st.q, {apiPrefix});
+  } catch (e) {
+    res = {ok: false, error: e?.message || "读取尾日志失败"};
+  }
+  if (!current() || st.reqId !== rid) return;
+  st.loading = false;
+  st.fetchedAt = Date.now() / 1000;
+  st.data = res.ok || res.offline ? res : null;
+  if (!res.ok) st.err = res.error || "读取尾日志失败";
+  paint();
 }
 /**
  * 以纯文本（textContent）填充尾日志 <pre> 容器并维护滚动位置（绝不经 innerHTML 注入日志原文）。

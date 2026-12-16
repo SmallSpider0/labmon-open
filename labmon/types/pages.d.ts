@@ -8,6 +8,11 @@ declare global {
   // 工作台脚本提供的自动刷新互斥状态与跨脚本共用助手，其他页面由 typeof 守卫。
   const SWB: Map<string, {timer?: number; post?: boolean}>;
   let POP: object | null;
+  function popIs(k: string, id: string): boolean;
+  function popToggle(k: string, id: string, extra?: object): void;
+  function popClose(): void;
+  function popConfirm(btn: string, open: boolean, body: string, go: string): string;
+  function ephStopPop(h: any, where?: string, label?: string): string;
   let DKEY: string | null;
   let MORE: boolean;
   let PROJ_POP: boolean;
