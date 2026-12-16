@@ -1375,5 +1375,17 @@ module.exports = function register(ctx) {
     has(hFrz, 'data-cgrab="reconcile" data-tid="cg-frz"', "paused + submit_sent 任务应开放发起只读核对按钮");
     await run(CF, 'colabGrabAct("unfreeze", "")');
     ok(unfCalls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.unfreeze === true), "点击解除冻结应 POST /grab/settings {unfreeze: true}");
+    // R3 P2 #2：余额 0 + 月度订阅 + 历史手填 expire_at 且 pre_open=false 时，colabExpireFor 与 colabNavAlerts 绝不误报过期红点
+    ok(run(CF, 'colabExpireFor({balance: 0, pre_open: false, lots: [], next_lot: null, expire_at: "2020-01-01", effective_expire_at: "2020-01-01"}, D.generated) === null'),
+      "pre_open=false 且 lots 为空时 colabExpireFor 必须返回 null");
+    const S0Exp = JSON.parse(JSON.stringify(snap));
+    S0Exp.colab_pools = [{
+      ...snap.colab_pools[1], pool_id: "colab:alice", owner: "alice", balance: 0, rate: 0, active: 0,
+      pre_open: false, lots: [], next_lot: null, expire_at: "2020-01-01", effective_expire_at: null, grab_attention: null,
+    }];
+    const C0Exp = mkCtx(ovSrc, S0Exp, {hash: "#/colab", filename: "overview.js", me: meA});
+    C0Exp.RR = RR;
+    ok(run(C0Exp, "colabNavAlerts()") === 1, "余额 0 仅计 1 条低余额提醒，绝不可叠加已过期红点（应为 1 而非 2）");
+    ok(run(C0Exp, "D.colab_pools[0].balance = null; colabNavAlerts()") === 0, "无低余额且 pre_open=false 隐藏历史过期日时红点数应为 0");
   });
 };

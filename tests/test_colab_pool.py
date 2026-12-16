@@ -1894,3 +1894,46 @@ class ColabPoolRecheckRegressionTest(MediumTest):
         self.assertTrue(att_v and att_v["frozen"] and "主备切换已冻结整池" in att_v["msg"])
         rec_out = CLP.control_colab_grab_task("colab:alice", "reconcile", "cg-frz", who=alice, t=T0 + 25)
         self.assertTrue(rec_out["ok"])
+
+    def test_1173_codex_r3_p2_manual_series_and_pre_open_expire_gate(self) -> None:
+        """#1173 Codex R3 P2 #1/#2：手工 T4 实例纳入 /series GPU/显存与 gpu_h（不与受管热卡双算）；0 余额+订阅+旧手填 expire_at 严守 pre_open 门控。"""
+        alice, bob = _ident("alice"), _ident("bob")
+        CLP.ensure_pool("alice", t=T0 - 7200)
+        CLP.ensure_pool("bob", t=T0 - 7200)
+        # 1) 真实 EP.push 上报 1 小时 T4 手工实例任务（结束落 SQLite usage）+ 另一池 bob 的手工实例（隔离）+ 纯 CPU 手工实例（不计 gpu_h）
+        EP.push({
+            "host_id": "colab-man-t4", "instance_id": "i-mt4", "project": "proj-a", "accel": "T4", "cu_rate": 1.96,
+            "started_at": T0 - 3600, "closing": True, "released": True,
+            "jobs": [{"id": "m_gpu", "status": "done", "start_ts": T0 - 3600, "end_ts": T0, "rc": 0, "util_mean": 76.0, "vram_peak": 8.0}],
+        }, who="alice", who_role="user", t=T0)
+        EP.push({
+            "host_id": "colab-man-cpu", "instance_id": "i-mcpu", "project": "proj-a", "accel": "CPU",
+            "started_at": T0 - 3600, "closing": True, "released": True,
+            "jobs": [{"id": "m_cpu", "status": "done", "start_ts": T0 - 3600, "end_ts": T0, "rc": 0}],
+        }, who="alice", who_role="user", t=T0)
+        EP.push({
+            "host_id": "colab-bob-t4", "instance_id": "i-bt4", "project": "proj-b", "accel": "T4",
+            "started_at": T0 - 3600, "closing": True, "released": True,
+            "jobs": [{"id": "b_gpu", "status": "done", "start_ts": T0 - 3600, "end_ts": T0, "rc": 0, "util_mean": 10.0, "vram_peak": 1.5}],
+        }, who="bob", who_role="user", t=T0)
+        # 同池另跑 1 小时受管热卡并同步推 EP.push，验证不重复累加（总计 1.0 手工 + 1.0 受管 = 2.0h，绝非 3.0h）
+        QCTL.new_queue(alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.add_jobs(alice, "proj-a", "colab:alice", "q.txt", ["mng_1 | echo 1"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "mng_1", host_id="colab-mng-1", instance_id="i-mng1", accel="T4", t=T0 - 3600)
+        EP.push({
+            "host_id": "colab-mng-1", "instance_id": "i-mng1", "project": "proj-a", "colab_pool": "colab:alice", "accel": "T4",
+            "started_at": T0 - 3600, "closing": True, "released": True,
+            "jobs": [{"id": "mng_1", "status": "done", "start_ts": T0 - 3600, "end_ts": T0, "rc": 0, "util_mean": 76.0, "vram_peak": 8.0}],
+        }, who="alice", who_role="user", t=T0)
+        CLP.record_attempt_finish(att["attempt_id"], status="done", rc=0, t=T0)
+        ser = CLP.colab_pool_series("colab:alice", who=alice, range_key="24h", t=T0)
+        self.assertIsNotNone(ser["summary"]["gpu"]["avg"])
+        self.assertAlmostEqual(ser["summary"]["gpu"]["avg"], 76.0, places=1)
+        self.assertAlmostEqual(ser["summary"]["vram"]["avg_pct"], 50.0, places=1)
+        self.assertAlmostEqual({m["key"]: m["total_gpu_h"] for m in ser["members"]}["alice"], 2.0, places=2)
+        # 2) 余额 0 + 月度订阅 + 历史过期手填 expire_at -> pre_open=False，effective_expire_at 必须为 None
+        EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 100.0}, "balance": 0.0, "expire_at": "2020-01-01"}, t=T0 + 5)
+        with mock.patch.object(CLP.util, "now", return_value=T0 + 10):
+            p_zero = CLP.overview_pools_for_user(alice)[0]
+        self.assertFalse(p_zero["pre_open"])
+        self.assertIsNone(p_zero["effective_expire_at"])

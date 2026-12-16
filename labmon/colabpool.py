@@ -6051,33 +6051,121 @@ def _infer_vram_total_gib(rec: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _subtract_spans(
+    spans: Sequence[tuple[float, float]],
+    exclude: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """将 spans 合并后扣除 exclude 区间，避免受管热卡同时出现于 usage/ephemeral 记录时双算。"""
+    base = _merge_spans(spans)
+    excl = _merge_spans(exclude)
+    if not base or not excl:
+        return base
+    out: list[tuple[float, float]] = []
+    for a, b in base:
+        cur = a
+        for ea, eb in excl:
+            if eb <= cur:
+                continue
+            if ea >= b:
+                break
+            if ea > cur:
+                out.append((cur, ea))
+            cur = max(cur, eb)
+            if cur >= b:
+                break
+        if cur < b:
+            out.append((cur, b))
+    return out
+
+
+def _pool_manual_colab_recs(
+    pid: str,
+    owner: str,
+    start_ts: float,
+    end_ts: float,
+    now: float,
+) -> tuple[dict[str, list[tuple[float, float]]], list[dict[str, Any]], set[str]]:
+    """扫描 EP._load_all_cached()，返回归属本池的真实 Colab 手工实例时间窗、记录列表与跨池 host_id 集合。"""
+    from . import ephemeral as EP
+    from . import users as U
+
+    owner_acc = U.account(owner) or {"name": owner}
+    lease_map = active_pool_hosts_map(t=now)
+    pid_low = pid.lower()
+    manual_wins: dict[str, list[tuple[float, float]]] = {}
+    matched: list[dict[str, Any]] = []
+    other_hids: set[str] = set()
+    for rec in EP._load_all_cached():
+        hid = str(rec.get("host_id") or "").strip()
+        if not hid:
+            continue
+        rec_cp = str(rec.get("colab_pool") or "").strip().lower()
+        if rec_cp:
+            if rec_cp != pid_low:
+                other_hids.add(hid)
+                continue
+        else:
+            if not EP._is_colab_rec(rec):
+                continue
+            rec_pp = str(rec.get("personal_pool") or "").strip().lower()
+            if rec_pp and rec_pp != pid_low:
+                other_hids.add(hid)
+                continue
+            if rec_pp != pid_low and not EP._belongs_to_user(rec, owner_acc, lease_map=lease_map):
+                other_hids.add(hid)
+                continue
+        w0_raw = rec.get("started_at") or rec.get("first_seen")
+        w0 = float(w0_raw) if isinstance(w0_raw, (int, float)) and not isinstance(w0_raw, bool) else start_ts
+        if rec.get("state") == "online":
+            w1 = now
+        else:
+            w1_raw = rec.get("down_at") or rec.get("last_seen") or w0
+            w1 = float(w1_raw) if isinstance(w1_raw, (int, float)) and not isinstance(w1_raw, bool) else w0
+        if w1 >= start_ts and w0 <= end_ts:
+            manual_wins.setdefault(hid, []).append((w0, max(w0, w1)))
+            matched.append(rec)
+    return manual_wins, matched, other_hids
+
+
 def _pool_series_gpu_vram(
     pid: str,
+    owner: str,
     start_ts: float,
     end_ts: float,
     step_s: int,
     n_slots: int,
     now: float,
+    *,
+    manual_wins: Mapping[str, Sequence[tuple[float, float]]] | None = None,
+    manual_recs: Sequence[Mapping[str, Any]] = (),
+    other_pool_hids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[float | None], list[float | None], list[int], list[int]]:
-    """按本池租约与尝试归属时间窗采集 GPU 与显存利用率（优先 series/<hid>.jsonl，不足再查 DB.query_usage(hosts=...)）。"""
+    """按本池租约、尝试与归属手工实例时间窗采集 GPU 与显存利用率（优先 series/<hid>.jsonl，不足再查 DB.query_usage 与在线快照）。"""
+    from . import users as U
+
     gpu_sum = [0.0] * n_slots
     gpu_cnt = [0] * n_slots
     vram_sum = [0.0] * n_slots
     vram_cnt = [0] * n_slots
     host_windows: dict[str, list[tuple[float, float]]] = {}
     pool_attempt_ids: set[str] = set()
+    other_leased_hids: set[str] = set(other_pool_hids)
     with DB.colab_read_conn() as conn:
         if conn is not None:
-            for hid, acq, rel in conn.execute(
-                "SELECT host_id, acquired_at, released_at FROM colab_leases "
-                "WHERE pool_id = ? AND host_id IS NOT NULL "
+            for l_pid, hid, acq, rel in conn.execute(
+                "SELECT pool_id, host_id, acquired_at, released_at FROM colab_leases "
+                "WHERE host_id IS NOT NULL "
                 "AND (released_at IS NULL OR released_at >= ?) AND (acquired_at IS NULL OR acquired_at <= ?)",
-                (pid, start_ts, end_ts),
+                (start_ts, end_ts),
             ).fetchall():
-                if hid:
-                    w0 = float(acq) if acq is not None else start_ts
-                    w1 = float(rel) if rel is not None else now
-                    host_windows.setdefault(str(hid), []).append((w0, max(w0, w1)))
+                if not hid:
+                    continue
+                if str(l_pid or "").lower() != pid.lower():
+                    other_leased_hids.add(str(hid))
+                    continue
+                w0 = float(acq) if acq is not None else start_ts
+                w1 = float(rel) if rel is not None else now
+                host_windows.setdefault(str(hid), []).append((w0, max(w0, w1)))
             for aid, hid, st0, st1 in conn.execute(
                 "SELECT attempt_id, host_id, start_ts, end_ts FROM colab_attempts "
                 "WHERE pool_id = ? AND (end_ts IS NULL OR end_ts >= ?) AND (start_ts IS NULL OR start_ts <= ?)",
@@ -6089,6 +6177,8 @@ def _pool_series_gpu_vram(
                     w0 = float(st0) if st0 is not None else start_ts
                     w1 = float(st1) if st1 is not None else now
                     host_windows.setdefault(str(hid), []).append((w0, max(w0, w1)))
+    for m_hid, m_ws in (manual_wins or {}).items():
+        host_windows.setdefault(str(m_hid), []).extend(m_ws)
 
     def _in_win(hid: str, rt: float) -> bool:
         wins = host_windows.get(hid)
@@ -6135,37 +6225,84 @@ def _pool_series_gpu_vram(
                 vram_cnt[idx] += 1
                 series_has_vram.add((hid, idx))
 
-    if host_windows:
-        for hid_raw, rec in DB.query_usage(hosts=list(host_windows.keys()), ephemeral_only=True, since_t=start_ts):
-            hid = str(hid_raw)
-            rt = rec.get("t")
-            if isinstance(rt, bool) or not isinstance(rt, (int, float)):
+    owner_low = owner.lower()
+    usage_has_gpu: set[tuple[str, int]] = set()
+    usage_has_vram: set[tuple[str, int]] = set()
+    for hid_raw, rec in DB.query_usage(ephemeral_only=True, since_t=start_ts):
+        hid = str(hid_raw)
+        rt = rec.get("t")
+        if isinstance(rt, bool) or not isinstance(rt, (int, float)):
+            continue
+        rtf = float(rt)
+        aid_r = str(rec.get("attempt_id") or "").strip()
+        if aid_r:
+            if aid_r not in pool_attempt_ids:
                 continue
-            rtf = float(rt)
-            aid_r = str(rec.get("attempt_id") or "").strip()
-            if aid_r:
-                if aid_r not in pool_attempt_ids:
-                    continue
-            elif not _in_win(hid, rtf):
+        elif _in_win(hid, rtf):
+            pass
+        else:
+            # 兼容 7 天后 ephemeral JSON 已清理但 30 天 SQLite usage 仍在的池主历史手工 Colab 实例
+            if hid in other_leased_hids or hid in host_windows:
                 continue
-            idx = int((rtf - start_ts) // step_s)
-            if not (0 <= idx < n_slots):
+            if not (hid.lower().startswith("colab") or bool(rec.get("accel"))):
                 continue
-            if (hid, idx) not in series_has_gpu:
-                gu = rec.get("u") if rec.get("u") is not None else rec.get("gpu_util")
-                if isinstance(gu, (int, float)) and not isinstance(gu, bool):
-                    gpu_sum[idx] += max(0.0, min(100.0, float(gu)))
-                    gpu_cnt[idx] += 1
-            if (hid, idx) not in series_has_vram:
-                vp = rec.get("vram_pct")
-                if vp is None:
-                    vpk = rec.get("vram_peak")
-                    vtot = _infer_vram_total_gib(rec)
-                    if isinstance(vpk, (int, float)) and not isinstance(vpk, bool) and vtot and vtot > 0:
-                        vp = min(100.0, 100.0 * float(vpk) / vtot)
-                if isinstance(vp, (int, float)) and not isinstance(vp, bool):
-                    vram_sum[idx] += max(0.0, min(100.0, float(vp)))
-                    vram_cnt[idx] += 1
+            p_own = U.owner_of(str(rec.get("p") or "")) if rec.get("p") else None
+            if not p_own or p_own.lower() != owner_low:
+                continue
+        if str(rec.get("accel") or "").strip().upper() == "CPU":
+            continue
+        idx = int((rtf - start_ts) // step_s)
+        if not (0 <= idx < n_slots):
+            continue
+        if (hid, idx) not in series_has_gpu:
+            gu = rec.get("u") if rec.get("u") is not None else rec.get("gpu_util")
+            if isinstance(gu, (int, float)) and not isinstance(gu, bool):
+                gpu_sum[idx] += max(0.0, min(100.0, float(gu)))
+                gpu_cnt[idx] += 1
+                usage_has_gpu.add((hid, idx))
+        if (hid, idx) not in series_has_vram:
+            vp = rec.get("vram_pct")
+            if vp is None:
+                vpk = rec.get("vram_peak")
+                vtot = _infer_vram_total_gib(rec)
+                if isinstance(vpk, (int, float)) and not isinstance(vpk, bool) and vtot and vtot > 0:
+                    vp = min(100.0, 100.0 * float(vpk) / vtot)
+            if isinstance(vp, (int, float)) and not isinstance(vp, bool):
+                vram_sum[idx] += max(0.0, min(100.0, float(vp)))
+                vram_cnt[idx] += 1
+                usage_has_vram.add((hid, idx))
+
+    # 在线或刚结束的手工实例若尚无 series/usage 样本，用其最近一次上报的 gpus 快照兜底
+    for rec in manual_recs:
+        hid = str(rec.get("host_id") or "").strip()
+        if not hid or str(rec.get("accel") or "").strip().upper() == "CPU":
+            continue
+        lt = rec.get("last_seen")
+        gpus = rec.get("gpus")
+        if isinstance(lt, bool) or not isinstance(lt, (int, float)) or not isinstance(gpus, list) or not gpus:
+            continue
+        idx = int((float(lt) - start_ts) // step_s)
+        if not (0 <= idx < n_slots):
+            continue
+        g_utils = [
+            max(0.0, min(100.0, float(g["util"])))
+            for g in gpus
+            if isinstance(g, Mapping) and isinstance(g.get("util"), (int, float)) and not isinstance(g.get("util"), bool)
+        ]
+        v_pcts = [
+            max(0.0, min(100.0, 100.0 * float(g["used"]) / float(g["total"])))
+            for g in gpus
+            if isinstance(g, Mapping)
+            and isinstance(g.get("used"), (int, float)) and not isinstance(g.get("used"), bool)
+            and isinstance(g.get("total"), (int, float)) and not isinstance(g.get("total"), bool)
+            and float(g["total"]) > 0
+        ]
+        if g_utils and (hid, idx) not in series_has_gpu and (hid, idx) not in usage_has_gpu:
+            gpu_sum[idx] += sum(g_utils) / len(g_utils)
+            gpu_cnt[idx] += 1
+        if v_pcts and (hid, idx) not in series_has_vram and (hid, idx) not in usage_has_vram:
+            vram_sum[idx] += sum(v_pcts) / len(v_pcts)
+            vram_cnt[idx] += 1
 
     gpu_vals: list[float | None] = [round(gpu_sum[i] / gpu_cnt[i], 1) if gpu_cnt[i] > 0 else None for i in range(n_slots)]
     vram_vals: list[float | None] = [round(vram_sum[i] / vram_cnt[i], 1) if vram_cnt[i] > 0 else None for i in range(n_slots)]
@@ -6217,13 +6354,13 @@ def colab_pool_series(
                 "SELECT a.start_ts, a.end_ts, a.submitted_by, a.meta_json, "
                 "(SELECT l.meta_json FROM colab_leases l WHERE l.pool_id = a.pool_id AND l.attempt_id = a.attempt_id "
                 "ORDER BY l.heartbeat_at DESC, l.acquired_at DESC, l.lease_id DESC LIMIT 1), "
-                "j.hints_json "
+                "j.hints_json, a.host_id "
                 "FROM colab_attempts a LEFT JOIN colab_jobs j ON j.job_id = a.job_id "
                 "WHERE a.pool_id = ? AND a.start_ts <= ? AND (a.end_ts IS NULL OR a.end_ts >= ?)",
                 (pid, win_end_cap, start_ts),
             ).fetchall()
             lease_rows = conn.execute(
-                "SELECT acquired_at, released_at, holder, meta_json, NULL, NULL FROM colab_leases "
+                "SELECT acquired_at, released_at, holder, meta_json, NULL, NULL, host_id FROM colab_leases "
                 "WHERE pool_id = ? AND (attempt_id IS NULL OR attempt_id = '') "
                 "AND acquired_at <= ? AND (released_at IS NULL OR released_at >= ?)",
                 (pid, win_end_cap, start_ts),
@@ -6262,7 +6399,8 @@ def colab_pool_series(
             has_cu_slot[i] = True
 
     # 按真实占卡区间（colab_attempts + 无 attempt 的独立 colab_leases）精确统计成员 GPU 时长，排除纯 CPU 任务，杜绝按余额采样窗 t0/t1 高估或重复累加
-    for r_s, r_e, r_u, r_meta, r_lmeta, r_hints in (*att_rows, *lease_rows):
+    managed_spans_by_host: dict[str, list[tuple[float, float]]] = {}
+    for r_s, r_e, r_u, r_meta, r_lmeta, r_hints, r_hid in (*att_rows, *lease_rows):
         meta = _json_loads_dict(r_meta)
         lmeta = _json_loads_dict(r_lmeta)
         jhints = _json_loads_dict(r_hints)
@@ -6273,6 +6411,8 @@ def colab_pool_series(
         a1 = min(float(r_e) if r_e is not None else win_end_cap, win_end_cap)
         if a1 <= a0:
             continue
+        if r_hid:
+            managed_spans_by_host.setdefault(str(r_hid), []).append((a0, a1))
         raw_u = str(r_u or owner or "外部")
         uname = member_low_map.get(raw_u.lower(), raw_u)
         if uname not in user_cu:
@@ -6286,7 +6426,80 @@ def colab_pool_series(
             if ov > 0:
                 user_gh[uname][i] += ov / 3600.0
 
-    gpu_vals, vram_vals, gpu_cnt, vram_cnt = _pool_series_gpu_vram(pid, start_ts, end_ts, step_s, n_slots, now)
+    # 将归属本池的真实 Colab 手工实例（personal_pool == pid / colab_pool == pid）纳入成员 GPU 时长与 GPU/显存趋势，按受管区间去重防双算
+    from . import users as U
+    manual_wins, manual_recs, other_pool_hids = _pool_manual_colab_recs(pid, owner, start_ts, end_ts, now)
+    manual_spans_by_user_host: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    manual_rec_by_hid = {str(r.get("host_id") or ""): r for r in manual_recs if r.get("host_id")}
+    owner_low = owner.lower()
+    # 1) 来自 SQLite usage 的已完成手工 Colab 任务（严格排除带 attempt_id、纯 CPU 与跨池记录）
+    for hid_raw, urec in DB.query_usage(ephemeral_only=True, since_t=start_ts):
+        hid = str(hid_raw)
+        if str(urec.get("attempt_id") or "").strip():
+            continue
+        if hid in other_pool_hids:
+            continue
+        m_rec = manual_rec_by_hid.get(hid)
+        if m_rec is None:
+            if not (hid.lower().startswith("colab") or bool(urec.get("accel"))):
+                continue
+            p_own = U.owner_of(str(urec.get("p") or "")) if urec.get("p") else None
+            if not p_own or p_own.lower() != owner_low:
+                continue
+        acc_u = str(urec.get("accel") or (m_rec.get("accel") if m_rec else "") or "").strip().upper()
+        if acc_u == "CPU" or (not acc_u and (urec.get("ngpu") == 0 or urec.get("gpus") == 0)):
+            continue
+        t_end = urec.get("t")
+        if isinstance(t_end, bool) or not isinstance(t_end, (int, float)):
+            continue
+        t_start = urec.get("s")
+        if isinstance(t_start, bool) or not isinstance(t_start, (int, float)):
+            mins = float(urec.get("min") or 0.0)
+            t_start = float(t_end) - max(0.0, mins * 60.0)
+        a0 = max(float(t_start), start_ts)
+        a1 = min(float(t_end), win_end_cap)
+        if a1 <= a0:
+            continue
+        raw_u = str((m_rec.get("pushed_by") if m_rec else None) or owner or "外部")
+        uname = member_low_map.get(raw_u.lower(), owner or raw_u)
+        manual_spans_by_user_host.setdefault((uname, hid), []).append((a0, a1))
+    # 2) 来自在线手工实例中尚未写入 usage 的运行中任务
+    for m_rec in manual_recs:
+        hid = str(m_rec.get("host_id") or "").strip()
+        if not hid or str(m_rec.get("accel") or "").strip().upper() == "CPU":
+            continue
+        raw_u = str(m_rec.get("pushed_by") or owner or "外部")
+        uname = member_low_map.get(raw_u.lower(), owner or raw_u)
+        for j in m_rec.get("jobs") or []:
+            if not isinstance(j, Mapping) or j.get("status") != "running":
+                continue
+            js = j.get("start_ts")
+            if isinstance(js, bool) or not isinstance(js, (int, float)):
+                continue
+            a0 = max(float(js), start_ts)
+            a1 = win_end_cap
+            if a1 > a0:
+                manual_spans_by_user_host.setdefault((uname, hid), []).append((a0, a1))
+    for (uname, hid), raw_spans in manual_spans_by_user_host.items():
+        deduped = _subtract_spans(raw_spans, managed_spans_by_host.get(hid, ()))
+        if not deduped:
+            continue
+        if uname not in user_cu:
+            user_cu[uname] = [0.0] * n_slots
+            user_gh[uname] = [0.0] * n_slots
+        for a0, a1 in deduped:
+            i0 = max(0, int((a0 - start_ts) // step_s))
+            i1 = min(n_slots - 1, int((a1 - start_ts) // step_s))
+            for i in range(i0, i1 + 1):
+                b0, b1 = ts_list[i], ts_list[i] + step_s
+                ov = _overlap_s(a0, a1, b0, b1)
+                if ov > 0:
+                    user_gh[uname][i] += ov / 3600.0
+
+    gpu_vals, vram_vals, gpu_cnt, vram_cnt = _pool_series_gpu_vram(
+        pid, owner, start_ts, end_ts, step_s, n_slots, now,
+        manual_wins=manual_wins, manual_recs=manual_recs, other_pool_hids=other_pool_hids,
+    )
     cu_vals: list[float | None] = [round(cu_tot[i], 3) if has_cu_slot[i] else None for i in range(n_slots)]
 
     mem_series: list[dict[str, Any]] = []
@@ -6417,7 +6630,11 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             next_lot = next((x for x in lots if x.get("exp") is not None), None)
             pre_open = any(x.get("pre") for x in lots) or (not lots and not raw_ps.get("subscription"))
             raw_expire_at = raw_ps.get("expire_at")
-            eff_expire_at = next_lot.get("exp_date") if (isinstance(next_lot, Mapping) and next_lot.get("exp_date")) else raw_expire_at
+            eff_expire_at = (
+                next_lot.get("exp_date")
+                if (isinstance(next_lot, Mapping) and next_lot.get("exp_date"))
+                else (raw_expire_at if pre_open else None)
+            )
             eff_req_drive = _pool_requires_drive_sync_from_ps(raw_ps)
             raw_req_drive = raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None
             pinfo_raw = hsum.get("provider_info")

@@ -1417,7 +1417,10 @@ function colabSyncStale(c) {
 function colabExpireFor(c, nowSec) {
   if (!c) return null;
   if (c.next_lot) return colabExpireInfo(null, nowSec, c.next_lot);
-  if (c.effective_expire_at != null && c.effective_expire_at !== "") return colabExpireInfo(c.effective_expire_at, nowSec);
+  if (c.effective_expire_at != null && c.effective_expire_at !== "") {
+    if (c.pre_open === false && Array.isArray(c.lots) && !c.lots.length) return null;
+    return colabExpireInfo(c.effective_expire_at, nowSec);
+  }
   return c.pre_open !== false ? colabExpireInfo(c.expire_at, nowSec) : null;
 }
 // 个人 Colab 额度摘要项（唯一实现，#364、#520）：总览摘要条与「我的 Colab」抽屉/子页共用，避免重复拼接
