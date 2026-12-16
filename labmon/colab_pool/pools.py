@@ -1,0 +1,1050 @@
+"""个人状态迁移、池配置、成员授权与池级账本查询。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+from .. import fleetgrab as FG
+from .. import lease as LS
+from .. import store as DB
+from .. import util
+from ..records import log_events
+from ..state import file_sig, load_json
+
+from .model import (
+    CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
+    DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
+    USER_ID_RE, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
+    _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
+    _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _mapping_or_empty, _norm_colab_grab,
+    _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
+    _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
+    canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_id, is_pool_owned_session,
+    normalize_colab_targets, normalize_drive_summary,
+)
+
+if TYPE_CHECKING:
+    from ..config import Actor
+
+
+def _file_stat_id(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
+
+
+def _rename_migrated_file(path: Path, expected_stat: tuple[int, int, int]) -> bool:
+    """复核主节点角色与文件身份后原子改名为 *.migrated；返回是否完成改名。"""
+    if not LS.primary():
+        return False
+    cur_stat = _file_stat_id(path)
+    if cur_stat is None:
+        return True
+    if cur_stat != expected_stat:
+        return False
+    dst = path.with_name(path.name + DB.MIGRATED_SUFFIX)
+    if dst.exists():
+        dst = path.with_name(f"{path.name}{DB.MIGRATED_SUFFIX}.{int(util.now())}")
+    try:
+        os.replace(path, dst)
+        return True
+    except OSError:
+        return False
+
+
+def _ensure_pool_row_in_tx(conn: sqlite3.Connection, owner: str, *, label: str | None = None, t: float) -> str:
+    """在写事务内确保 colab:<owner> 与池主成员行存在，返回规范 pool_id。"""
+    canon_owner = _canonical_user(owner)
+    pid = colab_pool_id(canon_owner)
+    row = conn.execute("SELECT owner FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+    if row is None:
+        eff_label = label or f"{canon_owner} 的 Colab 池"
+        conn.execute(
+            "INSERT INTO colab_pools(pool_id, owner, label, max_concurrent, gpu_order, high_mem, "
+            "default_timeout_min, default_max_cu, idle_release_s, provider_state, members_ver, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, '[]', 0, ?, NULL, ?, '{}', 1, ?, ?)",
+            (pid, canon_owner, eff_label, DEFAULT_MAX_CONCURRENT, DEFAULT_TIMEOUT_MIN, DEFAULT_IDLE_RELEASE_S, t, t),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO colab_pool_members(pool_id, user, role, added_at, added_by) VALUES (?, ?, 'owner', ?, ?)",
+            (pid, canon_owner, t, canon_owner),
+        )
+    else:
+        conn.execute(
+            "INSERT OR IGNORE INTO colab_pool_members(pool_id, user, role, added_at, added_by) VALUES (?, ?, 'owner', ?, ?)",
+            (pid, str(row[0]), t, str(row[0])),
+        )
+    return pid
+
+
+def _merge_legacy_provider_state(
+    existing: dict[str, Any],
+    legacy: dict[str, Any],
+    *,
+    had_existing_state: bool,
+) -> dict[str, Any]:
+    """将旧版 ephemeral/users/<user>.json 无损合并进 provider_state：
+    - 区分「键不存在」与「用户明确清空（键存在且值为 None/空）」，绝不复活 SQLite 中已清空的 drive/subscription；
+    - 已有较新状态时不被旧文件回写覆盖；首次迁入同步初始化 balance_updated 与 metrics_updated。"""
+    out = dict(existing)
+    existing_upd = out.get("updated")
+    legacy_upd = legacy.get("updated")
+    if had_existing_state:
+        prefer_legacy = (
+            isinstance(legacy_upd, (int, float))
+            and isinstance(existing_upd, (int, float))
+            and legacy_upd > existing_upd
+        )
+    else:
+        prefer_legacy = True
+
+    for k in _LEGACY_COLAB_KEYS:
+        if k not in legacy:
+            continue
+        lv = legacy[k]
+        if lv is None:
+            continue
+        if k in out:
+            # 键已显式存在（包括用户明确置 None 清空）：仅当旧文件明确更新时才覆盖
+            if prefer_legacy and out[k] is not None:
+                out[k] = lv
+        elif not had_existing_state or prefer_legacy:
+            out[k] = lv
+
+    if "balance_updated" not in out and out.get("balance") is not None and isinstance(out.get("updated"), (int, float)):
+        out["balance_updated"] = float(out["updated"])
+    if "metrics_updated" not in out and (out.get("active") is not None or out.get("rate") is not None):
+        if isinstance(out.get("updated"), (int, float)):
+            out["metrics_updated"] = float(out["updated"])
+    return out
+
+
+def ensure_migrated() -> int:
+    """可删（#1169 存量迁移，2027-06-01 后可删）：主节点自动无损迁入 ephemeral/users/*.json 至 SQLite v5。
+    - 备机只读直接跳过；
+    - 同事务记录源指纹 `colab_migrated_src:<pid>`，若提交后改名前崩溃，重启遇同源仅重试改名绝不重复合并；
+    - 改名失败不缓存目录签名，保留下次自动重试资格。"""
+    if not LS.primary():
+        return 0
+    udir = _legacy_users_dir()
+    dkey = str(udir)
+    dsig = file_sig(udir)
+    if dsig is None or not udir.is_dir():
+        _MIGRATED_DIR_SIG.pop(dkey, None)
+        return 0
+    with _MIGRATE_LOCK:
+        if _MIGRATED_DIR_SIG.get(dkey) == dsig:
+            return 0
+        try:
+            files = sorted(p for p in udir.glob("*.json") if p.is_file() and not DB.is_migrated_file(p.name))
+        except OSError:
+            return 0
+        if not files:
+            _MIGRATED_DIR_SIG[dkey] = dsig
+            return 0
+        t = util.now()
+        candidates: list[tuple[Path, str, dict[str, Any], tuple[int, int, int], str]] = []
+        for f in files:
+            stem = f.stem
+            if not USER_ID_RE.fullmatch(stem):
+                continue
+            sid = _file_stat_id(f)
+            if sid is None:
+                continue
+            try:
+                raw_bytes = f.read_bytes()
+                raw = json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not _is_valid_legacy_colab_dict(raw):
+                continue
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            src_sig = f"{sid[0]}:{sid[1]}:{sid[2]}:{sha}"
+            candidates.append((f, stem, raw, sid, src_sig))
+        if not candidates:
+            _MIGRATED_DIR_SIG[dkey] = dsig
+            return 0
+
+        to_rename: list[tuple[Path, tuple[int, int, int]]] = []
+        merged_count = 0
+        with DB.colab_write_tx("迁移存量个人 Colab 状态至 Colab 池") as conn:
+            for f, stem, raw, sid, src_sig in candidates:
+                pid = colab_pool_id(_canonical_user(stem))
+                meta_row = conn.execute(
+                    "SELECT val FROM store_meta WHERE key = ?",
+                    (f"colab_migrated_src:{pid}",),
+                ).fetchone()
+                if meta_row is not None and str(meta_row[0]) == src_sig:
+                    # 上次事务已提交、仅改名未完成：绝不再合并旧内容，只重试改名
+                    to_rename.append((f, sid))
+                    continue
+                had_row = _provider_row(conn, pid)
+                cur_ps = _json_loads_dict(had_row[0]) if had_row is not None else {}
+                _ensure_pool_row_in_tx(conn, stem, t=t)
+                merged = _merge_legacy_provider_state(cur_ps, raw, had_existing_state=(had_row is not None and bool(cur_ps)))
+                _write_provider_state_in_tx(conn, pid, merged, updated_at=t)
+                conn.execute(
+                    "INSERT INTO store_meta(key, val) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+                    (f"colab_migrated:{pid}", str(round(t))),
+                )
+                conn.execute(
+                    "INSERT INTO store_meta(key, val) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+                    (f"colab_migrated_src:{pid}", src_sig),
+                )
+                to_rename.append((f, sid))
+                merged_count += 1
+            if merged_count > 0:
+                DB.colab_bump_gen(conn, kind="balance")
+                DB.colab_bump_gen(conn, kind="queue")
+
+        all_renamed = True
+        for f, sid in to_rename:
+            if not _rename_migrated_file(f, sid):
+                all_renamed = False
+        if all_renamed:
+            _MIGRATED_DIR_SIG[dkey] = file_sig(udir)
+        else:
+            _MIGRATED_DIR_SIG.pop(dkey, None)
+        return len(to_rename)
+
+
+def _read_legacy_provider_state(owner: str) -> dict[str, Any] | None:
+    """备机或未迁移时的只读回退：从旧版 ephemeral/users/<owner>.json 读取原始字典。"""
+    p = _find_legacy_file(owner)
+    if p is None:
+        return None
+    raw = load_json(p, None)
+    return dict(raw) if _is_valid_legacy_colab_dict(raw) else None
+
+
+_POOL_SELECT = (
+    "SELECT pool_id, owner, label, max_concurrent, gpu_order, high_mem, default_timeout_min, "
+    "default_max_cu, idle_release_s, provider_state, members_ver, created_at, updated_at FROM colab_pools"
+)
+
+
+def _pool_grab(row: tuple[Any, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """解析 _POOL_SELECT 完整池行，返回可在当前事务内合并的状态及抢卡记录。"""
+    state = _json_loads_dict(row[9])
+    return state, _norm_colab_grab(state.get("grab"))
+
+
+def _shared_provider_summary(pstate: Mapping[str, Any], drive_sum: dict[str, Any]) -> dict[str, Any]:
+    """池详情共享字段清单（不包含池主个人原始订阅/账单/Drive 扫描明细）。"""
+    out: dict[str, Any] = {k: pstate.get(k) for k in _SHARED_PROVIDER_KEYS if k in pstate}
+    out["drive_summary"] = drive_sum
+    return out
+
+
+def _row_to_pool(
+    conn: sqlite3.Connection,
+    row: tuple[Any, ...],
+    *,
+    include_ledger: bool = False,
+    for_viewer: Actor | str | None = None,
+) -> dict[str, Any]:
+    (pid, owner, label, max_c, gpu_order_s, high_mem, def_to, def_cu, idle_s, pstate_s, mver, created_at, updated_at) = row
+    m_rows = conn.execute(
+        "SELECT user, role, added_at, added_by FROM colab_pool_members WHERE pool_id = ? "
+        "ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, LOWER(user) ASC",
+        (pid,),
+    ).fetchall()
+    members = [str(r[0]) for r in m_rows]
+    if owner not in members:
+        members.insert(0, str(owner))
+    raw_ps = _json_loads_dict(pstate_s)
+    synced_ps, drive_sum = _sync_pstate_drive_views(raw_ps, members)
+    viewer_name = _actor_name(for_viewer)
+    is_viewer_owner = (viewer_name is None) or (viewer_name.lower() == str(owner).lower())
+    exposed_ps = synced_ps if is_viewer_owner else _shared_provider_summary(synced_ps, drive_sum)
+
+    q_cnt = conn.execute("SELECT COUNT(*) FROM colab_queues WHERE pool_id = ?", (pid,)).fetchone()
+    j_rows = conn.execute(
+        "SELECT status, COUNT(*) FROM colab_jobs WHERE pool_id = ? GROUP BY status",
+        (pid,),
+    ).fetchall()
+    counts = {str(st): int(cnt) for st, cnt in j_rows}
+    now = util.now()
+    host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now)
+    if not is_viewer_owner:
+        host_summary["provider_info"].pop("configured", None)
+    lease_cnt = conn.execute(
+        "SELECT COUNT(*) FROM colab_leases WHERE pool_id = ? "
+        "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
+        (pid, now),
+    ).fetchone()
+    out: dict[str, Any] = {
+        "pool_id": str(pid),
+        "owner": str(owner),
+        "label": str(label or f"{owner} 的 Colab 池"),
+        "members": members,
+        "member_details": [
+            {"user": str(r[0]), "role": str(r[1]), "added_at": float(r[2]), "added_by": str(r[3])}
+            for r in m_rows
+        ],
+        "members_ver": int(mver or 1),
+        "shared": len(members) >= 2,
+        "max_concurrent": int(max_c),
+        "gpu_order": [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)],
+        "high_mem": bool(high_mem),
+        "default_timeout_min": int(def_to),
+        "default_max_cu": float(def_cu) if def_cu is not None else None,
+        "idle_release_s": int(idle_s),
+        "require_drive_sync": raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None,
+        "effective_require_drive_sync": _pool_requires_drive_sync_from_ps(raw_ps),
+        "provider_state": exposed_ps,
+        "host_summary": host_summary,
+        "drive_summary": drive_sum,
+        "queues_count": int(q_cnt[0]) if q_cnt else 0,
+        "job_counts": {
+            "queued": counts.get("queued", 0),
+            "running": counts.get("running", 0) + counts.get("stopping", 0),
+            "stopping": counts.get("stopping", 0),
+            "done": counts.get("done", 0),
+            "failed": counts.get("failed", 0) + counts.get("killed", 0),
+            "verify": counts.get("verify", 0),
+        },
+        "active_leases": int(lease_cnt[0]) if lease_cnt else 0,
+        "created_at": float(created_at),
+        "updated_at": float(updated_at),
+    }
+    if include_ledger:
+        out["cu_summary"] = _cu_ledger_in_conn(conn, str(pid), limit=50)
+    return out
+
+
+def _empty_cu_ledger(pool_id: str) -> dict[str, Any]:
+    return {
+        "pool_id": pool_id,
+        "estimated": True,
+        "note": CU_LEDGER_NOTE,
+        "total_cu": 0.0,
+        "by_kind": {"pool_job": 0.0, "pool_idle": 0.0, "personal": 0.0, "external": 0.0},
+        "by_user": {},
+        "rows": [],
+    }
+
+
+def _virtual_default_pool(
+    owner: str,
+    pstate: dict[str, Any] | None = None,
+    *,
+    include_ledger: bool = False,
+) -> dict[str, Any]:
+    canon = _canonical_user(owner)
+    pid = colab_pool_id(canon)
+    members = [canon]
+    synced_ps, drive_sum = _sync_pstate_drive_views(dict(pstate or {}), members)
+    out: dict[str, Any] = {
+        "pool_id": pid,
+        "owner": canon,
+        "label": f"{canon} 的 Colab 池",
+        "members": members,
+        "member_details": [{"user": canon, "role": "owner", "added_at": 0.0, "added_by": canon}],
+        "members_ver": 1,
+        "shared": False,
+        "max_concurrent": DEFAULT_MAX_CONCURRENT,
+        "gpu_order": [],
+        "high_mem": False,
+        "default_timeout_min": DEFAULT_TIMEOUT_MIN,
+        "default_max_cu": None,
+        "idle_release_s": DEFAULT_IDLE_RELEASE_S,
+        "provider_state": synced_ps,
+        "host_summary": pool_host_summary(pid, pstate=synced_ps),
+        "drive_summary": drive_sum,
+        "queues_count": 0,
+        "job_counts": {"queued": 0, "running": 0, "stopping": 0, "done": 0, "failed": 0, "verify": 0},
+        "active_leases": 0,
+        "created_at": 0.0,
+        "updated_at": 0.0,
+    }
+    if include_ledger:
+        out["cu_summary"] = _empty_cu_ledger(pid)
+    return out
+
+
+def ensure_pool(owner: str, *, label: str | None = None, t: float | None = None) -> dict[str, Any]:
+    """确保指定账号的默认 1 人 Colab 池存在并返回池字典。"""
+    ensure_migrated()
+    now = util.now() if t is None else float(t)
+    with DB.colab_write_tx("初始化 Colab 池") as conn:
+        pid = _ensure_pool_row_in_tx(conn, owner, label=label, t=now)
+        DB.colab_bump_gen(conn)
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        assert row is not None
+        return _row_to_pool(conn, row)
+
+
+def get_pool(
+    pool_id: str,
+    *,
+    include_ledger: bool = False,
+    default_if_missing: bool = False,
+    for_viewer: Actor | str | None = None,
+) -> dict[str, Any] | None:
+    """只读读取指定 Colab 池（必要时在主节点先自动无损迁移存量个人文件）。"""
+    ensure_migrated()
+    pid = canonical_pool_id(pool_id)
+    with DB.colab_read_conn() as conn:
+        if conn is not None:
+            row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if row is not None:
+                return _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=for_viewer)
+    owner = colab_pool_owner(pid)
+    assert owner is not None
+    legacy = _read_legacy_provider_state(owner)
+    if legacy is not None:
+        return _virtual_default_pool(owner, legacy, include_ledger=include_ledger)
+    if default_if_missing:
+        return _virtual_default_pool(owner, include_ledger=include_ledger)
+    return None
+
+
+def is_owner(pool_id: str, who: Actor | str | None) -> bool:
+    """判断 who 是否为该 Colab 池的池主。"""
+    if who is None:
+        return True
+    uname = _actor_name(who)
+    if not uname or not is_colab_pool_id(pool_id):
+        return False
+    owner = colab_pool_owner(pool_id)
+    return owner is not None and owner.lower() == uname.lower()
+
+
+def _is_member_in_conn(conn: sqlite3.Connection, pool_id: str, uname: str) -> bool:
+    if is_owner(pool_id, uname):
+        return True
+    row = conn.execute(
+        "SELECT 1 FROM colab_pool_members WHERE pool_id = ? AND LOWER(user) = ?",
+        (pool_id, uname.lower()),
+    ).fetchone()
+    return row is not None
+
+
+def _require_member_in_tx(conn: sqlite3.Connection, pool_id: str, who: Actor | str | None) -> None:
+    """在 SQLite 写事务内重验当前成员资格，消除检查与写入之间的撤权竞态窗口（P1-02）。"""
+    if who is None:
+        return
+    uname = _actor_name(who)
+    if not uname or not _is_member_in_conn(conn, pool_id, uname):
+        raise ColabPoolError(403, _DENIED_MSG)
+
+
+def is_member(pool_id: str, who: Actor | str | None) -> bool:
+    """判断 who 是否为该 Colab 池的合法成员（池主本人永远是自己池的成员；其他账号须在 colab_pool_members 中）。"""
+    if who is None:
+        return True
+    uname = _actor_name(who)
+    if not uname or not is_colab_pool_id(pool_id):
+        return False
+    if is_owner(pool_id, uname):
+        return True
+    ensure_migrated()
+    pid = canonical_pool_id(pool_id)
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return False
+        return _is_member_in_conn(conn, pid, uname)
+
+
+def need_pool_member(pool_id: object, who: Actor | str | None) -> str:
+    """对象级权限校验（防枚举 403）：非池成员一律抛 ColabPoolError(403)，返回规范 pool_id。"""
+    if not isinstance(pool_id, str) or not is_colab_pool_id(pool_id.strip()):
+        if who is not None:
+            raise ColabPoolError(403, _DENIED_MSG)
+        raise ColabPoolError(400, f"Colab 池标识格式不对：{pool_id!r}")
+    pid = canonical_pool_id(pool_id)
+    if who is not None and not is_member(pid, who):
+        raise ColabPoolError(403, _DENIED_MSG)
+    return pid
+
+
+def need_pool_owner(pool_id: object, who: Actor | str | None) -> str:
+    """对象级池主权限校验（防枚举 403）：仅池主可改配置与增删成员。"""
+    if not isinstance(pool_id, str) or not is_colab_pool_id(pool_id.strip()):
+        if who is not None:
+            raise ColabPoolError(403, _DENIED_MSG)
+        raise ColabPoolError(400, f"Colab 池标识格式不对：{pool_id!r}")
+    pid = canonical_pool_id(pool_id)
+    if who is not None and not is_owner(pid, who):
+        raise ColabPoolError(403, _DENIED_MSG)
+    return pid
+
+
+def user_pool_ids(who: Actor | str) -> set[str]:
+    """返回账号 who 有权访问的全部 Colab 池 ID（含本人默认 1 人池与受邀加入的多人共享池）。"""
+    uname = _actor_name(who)
+    if not uname:
+        return set()
+    ensure_migrated()
+    out: set[str] = set()
+    if USER_ID_RE.fullmatch(uname):
+        out.add(colab_pool_id(uname))
+    with DB.colab_read_conn() as conn:
+        if conn is not None:
+            rows = conn.execute(
+                "SELECT pool_id FROM colab_pool_members WHERE LOWER(user) = ?",
+                (uname.lower(),),
+            ).fetchall()
+            for (pid,) in rows:
+                out.add(str(pid))
+    return out
+
+
+def list_pools_for_user(who: Actor | str, *, include_ledger: bool = False) -> list[dict[str, Any]]:
+    """列出 who 为成员的全部 Colab 池。"""
+    uname = _actor_name(who)
+    if not uname:
+        return []
+    ensure_migrated()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    with DB.colab_read_conn() as conn:
+        if conn is not None:
+            rows = conn.execute(
+                "SELECT p.pool_id, p.owner, p.label, p.max_concurrent, p.gpu_order, p.high_mem, "
+                "p.default_timeout_min, p.default_max_cu, p.idle_release_s, p.provider_state, "
+                "p.members_ver, p.created_at, p.updated_at "
+                "FROM colab_pools p "
+                "JOIN colab_pool_members m ON p.pool_id = m.pool_id "
+                "WHERE LOWER(m.user) = ? "
+                "ORDER BY CASE WHEN LOWER(p.owner) = ? THEN 0 ELSE 1 END, p.pool_id ASC",
+                (uname.lower(), uname.lower()),
+            ).fetchall()
+            for row in rows:
+                p = _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=who)
+                seen.add(p["pool_id"])
+                out.append(p)
+    if USER_ID_RE.fullmatch(uname):
+        own_pid = colab_pool_id(uname)
+        if own_pid not in seen:
+            legacy = _read_legacy_provider_state(uname)
+            # 新用户尚未写库且无旧文件时也返回只读虚拟默认 1 人池（零写库、备机安全，与 user_pool_ids 口径对齐）
+            out.insert(0, _virtual_default_pool(uname, legacy, include_ledger=include_ledger))
+    return out
+
+
+def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
+    """更新 Colab 池配置（仅池主可改；挂主备租约）。"""
+    ensure_migrated()
+    pid = need_pool_owner(pool_id, who)
+    if not isinstance(body, Mapping):
+        raise ColabPoolError(400, "请求体须为 JSON 对象")
+    owner = colab_pool_owner(pid)
+    assert owner is not None
+    now = util.now() if t is None else float(t)
+
+    updates: dict[str, Any] = {}
+    if "label" in body:
+        lbl = _clean_str(body["label"], "label", LABEL_MAX)
+        updates["label"] = lbl or f"{_canonical_user(owner)} 的 Colab 池"
+    if "max_concurrent" in body:
+        mc = body["max_concurrent"]
+        if isinstance(mc, bool) or not isinstance(mc, int) or mc < 1 or mc > MAX_CONCURRENT_LIMIT:
+            raise ColabPoolError(400, f"max_concurrent 须为 1–{MAX_CONCURRENT_LIMIT} 的整数")
+        updates["max_concurrent"] = mc
+    if "gpu_order" in body:
+        raw_go = body["gpu_order"]
+        if not isinstance(raw_go, list) or len(raw_go) > GPU_ORDER_MAX:
+            raise ColabPoolError(400, f"gpu_order 须为不超过 {GPU_ORDER_MAX} 项的字符串列表")
+        cleaned_go: list[str] = []
+        for g in raw_go:
+            gs = _clean_str(g, "gpu_order[]", 32, required=True)
+            assert gs is not None
+            if gs not in cleaned_go:
+                cleaned_go.append(gs)
+        updates["gpu_order"] = _json_dumps(cleaned_go)
+    if "high_mem" in body:
+        if not isinstance(body["high_mem"], bool):
+            raise ColabPoolError(400, "high_mem 须为布尔值")
+        updates["high_mem"] = 1 if body["high_mem"] else 0
+    if "default_timeout_min" in body:
+        tm = body["default_timeout_min"]
+        if isinstance(tm, bool) or not isinstance(tm, int) or tm < 1 or tm > MAX_TIMEOUT_MIN:
+            raise ColabPoolError(400, f"default_timeout_min 须为 1–{MAX_TIMEOUT_MIN} 的整数")
+        updates["default_timeout_min"] = tm
+    if "default_max_cu" in body:
+        updates["default_max_cu"] = _finite_float(body["default_max_cu"], "default_max_cu", lo=0.1, hi=100_000.0)
+    if "idle_release_s" in body:
+        irs = body["idle_release_s"]
+        if isinstance(irs, bool) or not isinstance(irs, int) or irs < 0 or irs > MAX_IDLE_RELEASE_S:
+            raise ColabPoolError(400, f"idle_release_s 须为 0–{MAX_IDLE_RELEASE_S} 的整数")
+        updates["idle_release_s"] = irs
+    new_targets: list[dict[str, Any]] | None = None
+    if "targets" in body:
+        new_targets = normalize_colab_targets(body["targets"], strict=True)
+    new_req_drive: bool | None = None
+    if "require_drive_sync" in body:
+        if not isinstance(body["require_drive_sync"], bool):
+            raise ColabPoolError(400, "require_drive_sync 须为布尔值")
+        new_req_drive = body["require_drive_sync"]
+
+    with DB.colab_write_tx("更新 Colab 池配置") as conn:
+        _ensure_pool_row_in_tx(conn, owner, t=now)
+        if updates:
+            sets = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(
+                f"UPDATE colab_pools SET {sets}, updated_at = ? WHERE pool_id = ?",
+                [*updates.values(), now, pid],
+            )
+            DB.colab_bump_gen(conn)
+        if new_req_drive is not None:
+            prow_d = _provider_row(conn, pid)
+            pstate_d = _json_loads_dict(prow_d[0] if prow_d else "{}")
+            pstate_d["require_drive_sync"] = new_req_drive
+            _write_provider_state_in_tx(conn, pid, pstate_d, updated_at=now)
+            DB.colab_bump_gen(conn)
+        if new_targets is not None:
+            prow = _provider_row(conn, pid)
+            pstate = _json_loads_dict(prow[0] if prow else "{}")
+            grab = _norm_colab_grab(pstate.get("grab"))
+            grab["targets"] = new_targets
+            grab["ineligible_tiers"] = {}
+            _refresh_unsubmitted_task_targets(grab, new_targets, round(now))
+            _save_grab_in_tx(conn, pid, pstate, grab, now)
+        elif "gpu_order" in updates or "high_mem" in updates:
+            # 未显式设置 grab.targets 时，修改 gpu_order/high_mem 同样刷新未提交 waiting 任务的目标档位
+            row_eff = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+            if row_eff is not None:
+                pstate, grab = _pool_grab(row_eff)
+                if not grab.get("targets"):
+                    eff_t = _pool_effective_targets(row_eff, grab)
+                    grab["ineligible_tiers"] = {}
+                    if _refresh_unsubmitted_task_targets(grab, eff_t, round(now)) > 0:
+                        _save_grab_in_tx(conn, pid, pstate, grab, now)
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        assert row is not None
+        res = _row_to_pool(conn, row, for_viewer=who)
+    actor = _actor_name(who) or owner
+    log_events([{"kind": "pool", "host": pid, "who": actor, "msg": f"{actor} 更新了 Colab 池 {pid} 的配置"}])
+    return res
+
+
+def add_member(pool_id: str, member: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
+    """向 Colab 池添加互信成员（仅池主可操作，支持任意多位成员、无 2 人上限，#1169）。"""
+    ensure_migrated()
+    pid = need_pool_owner(pool_id, who)
+    if not isinstance(member, str) or not USER_ID_RE.fullmatch(member.strip()):
+        raise ColabPoolError(400, f"成员账号名不合法：{member!r}")
+    from .. import users as U
+    acc = U.account(member.strip())
+    if acc is None:
+        raise ColabPoolError(404, f"找不到看板账号 {member.strip()}")
+    canon_member = acc["name"]
+    owner = colab_pool_owner(pid)
+    assert owner is not None
+    now = util.now() if t is None else float(t)
+    actor = _actor_name(who) or _canonical_user(owner)
+
+    with DB.colab_write_tx("添加 Colab 池成员") as conn:
+        _ensure_pool_row_in_tx(conn, owner, t=now)
+        exists = conn.execute(
+            "SELECT 1 FROM colab_pool_members WHERE pool_id = ? AND LOWER(user) = ?",
+            (pid, canon_member.lower()),
+        ).fetchone()
+        if exists is None:
+            conn.execute(
+                "INSERT INTO colab_pool_members(pool_id, user, role, added_at, added_by) "
+                "VALUES (?, ?, 'member', ?, ?)",
+                (pid, canon_member, now, actor),
+            )
+            conn.execute(
+                "UPDATE colab_pools SET members_ver = members_ver + 1, updated_at = ? WHERE pool_id = ?",
+                (now, pid),
+            )
+            DB.colab_bump_gen(conn)
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        assert row is not None
+        res = _row_to_pool(conn, row, for_viewer=who)
+    log_events([{"kind": "pool", "host": pid, "who": actor, "msg": f"{actor} 将 {canon_member} 加入 Colab 池 {pid}"}])
+    return res
+
+
+def _revoke_member_in_tx(
+    conn: sqlite3.Connection,
+    pool_id: str,
+    target_lower: str,
+    now: float,
+) -> tuple[bool, list[tuple[str, str | None, str | None]]]:
+    """在写事务内原子撤权并处置该成员在池内的全部任务（P1-02）：
+    - queued/verify 立即标为 killed（不再可领跑、不阻挡项目归档）；
+    - running 转为 stopping，对应尝试置 stopping、租约置 releasing，返回待通知停机的实例清单。"""
+    cur = conn.execute(
+        "DELETE FROM colab_pool_members WHERE pool_id = ? AND LOWER(user) = ? AND role != 'owner'",
+        (pool_id, target_lower),
+    )
+    removed = cur.rowcount > 0
+    # 取消该成员待跑/待核验任务，并清除已处于 stopping 任务的 requeue 标记防退出后回排队
+    c_q = conn.execute(
+        "UPDATE colab_jobs SET status = 'killed', rc = 143, end_ts = ?, requeue_on_stop = 0, "
+        "last_line = COALESCE(last_line, '成员已移出 Colab 池，待跑任务已自动取消'), updated_at = ? "
+        "WHERE pool_id = ? AND LOWER(submitted_by) = ? AND status IN ('queued', 'verify')",
+        (now, now, pool_id, target_lower),
+    )
+    c_sp = conn.execute(
+        "UPDATE colab_jobs SET requeue_on_stop = 0, updated_at = ? "
+        "WHERE pool_id = ? AND LOWER(submitted_by) = ? AND status = 'stopping' AND requeue_on_stop != 0",
+        (now, pool_id, target_lower),
+    )
+    # 正在跑的任务进入 stopping 中间态，保留租约释放追踪
+    running_rows = conn.execute(
+        "SELECT j.job_id, j.current_attempt_id, j.last_host, a.instance_id "
+        "FROM colab_jobs j LEFT JOIN colab_attempts a ON j.current_attempt_id = a.attempt_id "
+        "WHERE j.pool_id = ? AND LOWER(j.submitted_by) = ? AND j.status = 'running'",
+        (pool_id, target_lower),
+    ).fetchall()
+    stop_targets: list[tuple[str, str | None, str | None]] = []
+    for jid, aid, lhost, inst_id in running_rows:
+        conn.execute(
+            "UPDATE colab_jobs SET status = 'stopping', requeue_on_stop = 0, updated_at = ? "
+            "WHERE job_id = ? AND status = 'running'",
+            (now, int(jid)),
+        )
+        if aid:
+            conn.execute(
+                "UPDATE colab_attempts SET status = 'stopping' WHERE attempt_id = ? AND status = 'running'",
+                (str(aid),),
+            )
+            conn.execute(
+                "UPDATE colab_leases SET state = 'releasing', heartbeat_at = ? "
+                "WHERE attempt_id = ? AND state = 'active'",
+                (now, str(aid)),
+            )
+        if lhost:
+            stop_targets.append((str(lhost), str(inst_id) if inst_id else None, str(aid) if aid else None))
+    # 若被移除成员有处于 start_pending 的已预约热卡，同步作废待启动意图并转 resetting 防止后续重派
+    prow_rm = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pool_id,)).fetchone()
+    if prow_rm is not None and (removed or stop_targets):
+        pstate_rm, grab_rm = _pool_grab(prow_rm)
+        revoked_aids = {str(a) for _, _, a in stop_targets if a}
+        grab_changed_rm = False
+        for card in (grab_rm.get("warm_cards") or {}).values():
+            if not isinstance(card, dict) or card.get("state") != "start_pending":
+                continue
+            c_aid = str(card.get("attempt_id") or "")
+            sop = _mapping_or_empty(card.get("start_op_payload"))
+            c_sub = str(card.get("submitted_by") or sop.get("submitted_by") or "").strip().lower()
+            if (c_aid and c_aid in revoked_aids) or (c_sub and c_sub == target_lower):
+                r_gen = int(card.get("lease_gen") or 1) + 1
+                card["state"] = "resetting"
+                card["lease_gen"] = r_gen
+                card["reset_attempt_id"] = c_aid
+                card["reset_lease_id"] = str(card.get("lease_id") or f"lease-{c_aid or card.get('host_id')}")
+                card["reset_gen"] = r_gen
+                card["reset_release"] = False
+                card["reset_since"] = round(now, 3)
+                card.pop("start_op_payload", None)
+                card.pop("start_deadline", None)
+                grab_changed_rm = True
+        if grab_changed_rm:
+            _save_grab_in_tx(conn, pool_id, pstate_rm, grab_rm, now)
+    if removed or c_q.rowcount > 0 or c_sp.rowcount > 0 or stop_targets:
+        conn.execute(
+            "UPDATE colab_pools SET members_ver = members_ver + 1, updated_at = ? WHERE pool_id = ?",
+            (now, pool_id),
+        )
+        DB.colab_bump_gen(conn)
+    return removed, stop_targets
+
+
+def _notify_stop_targets(targets: Sequence[tuple[str, str | None, str | None]], *, actor: str, now: float) -> None:
+    if not targets:
+        return
+    from .. import ephemeral as EP
+    for hid, inst_id, aid in targets:
+        try:
+            EP.request_stop_for_attempt(hid, instance_id=inst_id, attempt_id=aid, who=actor, t=now)
+        except Exception:  # noqa: BLE001 — 撤权事务已收敛为 stopping，通知失败可由后续停机/重试收尾
+            pass
+
+
+def remove_member(pool_id: str, member: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
+    """从 Colab 池移除成员（仅池主可操作，同事务处置其待跑与在跑任务，撤权即时生效）。"""
+    ensure_migrated()
+    pid = need_pool_owner(pool_id, who)
+    if not isinstance(member, str) or not member.strip():
+        raise ColabPoolError(400, "缺少要移除的成员账号名")
+    target = member.strip()
+    owner = colab_pool_owner(pid)
+    assert owner is not None
+    if target.lower() == owner.lower():
+        raise ColabPoolError(409, "不能将池主本人移出自己的 Colab 池")
+    now = util.now() if t is None else float(t)
+    actor = _actor_name(who) or _canonical_user(owner)
+
+    with DB.colab_write_tx("移除 Colab 池成员") as conn:
+        _ensure_pool_row_in_tx(conn, owner, t=now)
+        _removed, stop_targets = _revoke_member_in_tx(conn, pid, target.lower(), now)
+        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
+        assert row is not None
+        res = _row_to_pool(conn, row, for_viewer=who)
+    _notify_stop_targets(stop_targets, actor=actor, now=now)
+    log_events([{"kind": "pool", "host": pid, "who": actor, "msg": f"{actor} 将 {target} 移出 Colab 池 {pid}"}])
+    return res
+
+
+def _pool_unfinished_reason_in_conn(conn: sqlite3.Connection, pool_id: str, now: float) -> str | None:
+    """检查池内（含任意成员）是否仍有未完成任务或活跃/释放中租约（供删池主预检，P1-01）。"""
+    lrows = conn.execute(
+        "SELECT host_id, project, state FROM colab_leases WHERE pool_id = ? "
+        "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
+        (pool_id, now),
+    ).fetchall()
+    jrows = conn.execute(
+        "SELECT status, COUNT(*) FROM colab_jobs "
+        "WHERE pool_id = ? AND status IN ('queued', 'running', 'stopping', 'verify') GROUP BY status",
+        (pool_id,),
+    ).fetchall()
+    parts: list[str] = []
+    if lrows:
+        hs = "、".join(sorted({f"{r[0]}({r[1]})" for r in lrows}))
+        parts.append(f"仍有活跃/释放中卡槽租约（{hs}）")
+    if jrows:
+        tot = sum(int(r[1]) for r in jrows)
+        parts.append(f"仍有 {tot} 条未完成任务")
+    return f"Colab 池 {pool_id} " + "、".join(parts) + "，请先终止或清理后再删除该账号" if parts else None
+
+
+def user_delete_block_reason(user: str) -> str | None:
+    """删除账号前预检其自有 Colab 池（含其他成员任务与租约），存在未完成工作时拒绝删账号（P1-01）。"""
+    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user.strip()):
+        return None
+    ensure_migrated()
+    pid = colab_pool_id(user.strip())
+    now = util.now()
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return None
+        return _pool_unfinished_reason_in_conn(conn, pid, now)
+
+
+def remove_user_memberships(user: str) -> None:
+    """删除用户账号时同步撤权其在其他池的成员与待跑任务，并安全清理已空闲的自有池定义（保留历史账本与尝试，P1-01/P2-01）。"""
+    if not isinstance(user, str) or not USER_ID_RE.fullmatch(user.strip()):
+        return
+    uname = user.strip()
+    pid = colab_pool_id(uname)
+    now = util.now()
+    stop_targets: list[tuple[str, str | None, str | None]] = []
+    with DB.colab_write_tx("清理已删用户的 Colab 池成员授权") as conn:
+        # 锁内二次核对自有池无未完成任务或活跃租约
+        blk = _pool_unfinished_reason_in_conn(conn, pid, now)
+        if blk:
+            raise ColabPoolError(409, blk)
+        # 在其作为普通成员加入的所有其他池中执行完整撤权（取消待跑、在跑置 stopping）
+        other_pools = conn.execute(
+            "SELECT pool_id FROM colab_pool_members WHERE LOWER(user) = ? AND pool_id != ?",
+            (uname.lower(), pid),
+        ).fetchall()
+        for (opid,) in other_pools:
+            _rem, st = _revoke_member_in_tx(conn, str(opid), uname.lower(), now)
+            stop_targets.extend(st)
+        # 清理自有空池定义与已结束租约；colab_attempts 与 colab_cu_ledger 独立保留不级联销毁
+        conn.execute("DELETE FROM colab_leases WHERE pool_id = ? AND state IN ('released', 'expired')", (pid,))
+        conn.execute("DELETE FROM colab_queues WHERE pool_id = ?", (pid,))
+        conn.execute("DELETE FROM colab_pool_members WHERE LOWER(user) = ? OR pool_id = ?", (uname.lower(), pid))
+        conn.execute("DELETE FROM colab_pools WHERE pool_id = ?", (pid,))
+        DB.colab_bump_gen(conn)
+    _notify_stop_targets(stop_targets, actor=uname, now=now)
+    # 仅主节点执行旧文件清理
+    if LS.primary():
+        lf = _find_legacy_file(uname)
+        if lf is not None:
+            try:
+                lf.unlink()
+            except OSError:
+                pass
+
+
+def get_provider_state(owner: str) -> dict[str, Any]:
+    """读取用户对应 1 人/多人 Colab 池的 provider_state（实时刷新 Drive 摘要 in_pool）。"""
+    if not isinstance(owner, str) or not USER_ID_RE.fullmatch(owner):
+        return {}
+    ensure_migrated()
+    pid = colab_pool_id(owner)
+    with DB.colab_read_conn() as conn:
+        if conn is not None:
+            row = conn.execute("SELECT provider_state, owner FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+            if row is not None:
+                m_rows = conn.execute("SELECT user FROM colab_pool_members WHERE pool_id = ?", (pid,)).fetchall()
+                members = [str(r[0]) for r in m_rows] or [str(row[1])]
+                synced_ps, _ = _sync_pstate_drive_views(_json_loads_dict(row[0]), members)
+                return synced_ps
+    legacy = _read_legacy_provider_state(owner)
+    if legacy is not None:
+        synced_ps, _ = _sync_pstate_drive_views(legacy, [_canonical_user(owner)])
+        return synced_ps
+    return {}
+
+
+def save_drive_summary(
+    pool_id: str,
+    summary: Mapping[str, Any],
+    *,
+    who: Actor | str | None = None,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """在写事务内增量更新池级 Drive 按人聚合摘要（不覆盖并发同步的余额字段，供 #1172 调用）。"""
+    ensure_migrated()
+    pid = need_pool_member(pool_id, who)
+    owner = colab_pool_owner(pid)
+    assert owner is not None
+    now = util.now() if t is None else float(t)
+    with DB.colab_write_tx("更新 Colab 池 Drive 摘要") as conn:
+        _ensure_pool_row_in_tx(conn, owner, t=now)
+        _require_member_in_tx(conn, pid, who)
+        row = _provider_row(conn, pid)
+        pstate = _json_loads_dict(row[0] if row else "{}")
+        m_rows = conn.execute("SELECT user FROM colab_pool_members WHERE pool_id = ?", (pid,)).fetchall()
+        members = [str(r[0]) for r in m_rows] or [_canonical_user(owner)]
+        norm = normalize_drive_summary(summary, members, at=now)
+        pstate["drive_summary"] = norm
+        if isinstance(pstate.get("drive"), Mapping):
+            dr = dict(pstate["drive"])
+            dr["pool_summary"] = norm
+            pstate["drive"] = dr
+        _write_provider_state_in_tx(conn, pid, pstate, updated_at=now)
+        DB.colab_bump_gen(conn, kind="balance")
+    return norm
+
+
+def _cu_ledger_in_conn(
+    conn: sqlite3.Connection,
+    pool_id: str,
+    *,
+    since: float | None = None,
+    until: float | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    clauses = ["pool_id = ?"]
+    params: list[Any] = [pool_id]
+    if since is not None:
+        clauses.append("t1 >= ?")
+        params.append(float(since))
+    if until is not None:
+        clauses.append("t0 <= ?")
+        params.append(float(until))
+    where = " AND ".join(clauses)
+    agg_rows = conn.execute(
+        f"SELECT kind, user, SUM(CAST(ROUND(cu * {CU_UNIT_SCALE}) AS INTEGER)) FROM colab_cu_ledger WHERE {where} GROUP BY kind, user",
+        params,
+    ).fetchall()
+    by_kind_u: dict[str, int] = {k: 0 for k in ("pool_job", "pool_idle", "personal", "external")}
+    by_user_u: dict[str, dict[str, int]] = {}
+    total_u = 0
+    for kind, user, units in agg_rows:
+        ks = str(kind)
+        us = str(user or "")
+        u = int(units or 0)
+        if ks in by_kind_u:
+            by_kind_u[ks] += u
+        total_u += u
+        if us:
+            ub = by_user_u.setdefault(us, {"pool_job": 0, "pool_idle": 0, "personal": 0, "external": 0, "total": 0})
+            if ks in ub:
+                ub[ks] += u
+            ub["total"] += u
+
+    by_kind = {k: round(u / float(CU_UNIT_SCALE), 4) for k, u in by_kind_u.items()}
+    by_user = {us: {k: round(u / float(CU_UNIT_SCALE), 4) for k, u in d.items()} for us, d in by_user_u.items()}
+    total_cu = round(total_u / float(CU_UNIT_SCALE), 4)
+
+    raw_rows = conn.execute(
+        f"SELECT id, t0, t1, kind, user, project, job_name, attempt_id, host_id, cu, weight, rate_est, estimated "
+        f"FROM colab_cu_ledger WHERE {where} ORDER BY t1 DESC, id DESC LIMIT ?",
+        [*params, max(1, min(int(limit), 1000))],
+    ).fetchall()
+    rows = [
+        {
+            "id": int(r[0]), "t0": float(r[1]), "t1": float(r[2]), "kind": str(r[3]),
+            "user": str(r[4]), "project": r[5], "job_name": r[6], "attempt_id": r[7],
+            "host_id": r[8], "cu": round(float(r[9]), 4), "weight": float(r[10]),
+            "rate_est": float(r[11]) if r[11] is not None else None,
+            "estimated": bool(r[12]),
+        }
+        for r in raw_rows
+    ]
+    return {
+        "pool_id": pool_id,
+        "estimated": True,
+        "note": CU_LEDGER_NOTE,
+        "total_cu": total_cu,
+        "by_kind": by_kind,
+        "by_user": by_user,
+        "rows": rows,
+    }
+
+
+def cu_ledger(
+    pool_id: str,
+    *,
+    who: Actor | str | None = None,
+    since: float | None = None,
+    until: float | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """查询指定 Colab 池的按人 CU 拆账明细与汇总（任意多成员聚合，防枚举鉴权）。"""
+    ensure_migrated()
+    pid = need_pool_member(pool_id, who)
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return _empty_cu_ledger(pid)
+        return _cu_ledger_in_conn(conn, pid, since=since, until=until, limit=limit)
+
+
+def pool_host_summary(
+    pool_id: str,
+    *,
+    pstate: Mapping[str, Any] | None = None,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """生成附带在总览池卡中的轻量供给侧与抢卡摘要（零敏感字段）。"""
+    from .. import agent as AG
+    pid = canonical_pool_id(pool_id)
+    now = util.now() if t is None else float(t)
+    pstat = AG.provider_status(pid, t=now)
+    grab = _norm_colab_grab((pstate or {}).get("grab"))
+    sessions = pstat.get("sessions") or []
+    adoptable = [
+        s for s in sessions
+        if isinstance(s, Mapping) and str(s.get("name") or "") not in ("", "?") and not is_pool_owned_session(s.get("name"), grab)
+    ]
+    active_tasks = [x for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
+    counts = {
+        "waiting": sum(1 for x in active_tasks if x.get("status") == "waiting"),
+        "submitting": sum(1 for x in active_tasks if x.get("status") in ("submitting", "running")),
+        "paused": sum(1 for x in active_tasks if x.get("status") == "paused"),
+        "attention": sum(1 for x in active_tasks if x.get("status") in FG.ATTENTION_STATUSES),
+    }
+    adoptable_items = [
+        {
+            "name": str(s["name"]),
+            "accel": str(s.get("accel") or "CPU"),
+            "high_mem": bool(s.get("high_mem")),
+            "status": str(s.get("status") or "ACTIVE"),
+            "host_id": s.get("host_id"),
+            "instance_id": s.get("instance_id"),
+        }
+        for s in adoptable
+    ]
+    return {
+        "provider_online": bool(pstat["online"] and pstat["reconciled"]),
+        "provider_info": {
+            "online": bool(pstat["online"]),
+            "reconciled": bool(pstat["reconciled"]),
+            "last_seen": pstat.get("last_seen"),
+            "configured": bool(pstat.get("configured")),
+        },
+        "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") == "warm_idle"),
+        "adoptable_sessions_count": len(adoptable_items),
+        "adoptable_sessions": adoptable_items,
+        "grab_summary": counts,
+    }

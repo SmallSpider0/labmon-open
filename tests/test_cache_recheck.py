@@ -16,7 +16,6 @@ from unittest import mock
 
 from labmon import colab_launch as CL
 from labmon import disk as DK
-from labmon import ephemeral as EP
 from labmon import labmon_ephemeral as LE
 from labmon import lease as LS
 from labmon import projects as PJ

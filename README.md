@@ -149,7 +149,8 @@ labmon/labmon_ephemeral.py  Colab / 临时实例最薄 HTTPS Push 客户端（�
 labmon/agent.py         服务端出站 Agent 管理（单台受限令牌签发/轮换、心跳与长轮询动作分发、安装命令生成）
 labmon/exthost.py       外部独立主机管理（零私钥 Ed25519 SSH / Agent 接入、共享与撤回、防卡顿上限与外租机截止保护）
 labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注册、Push 心跳、180s TTL 结转、个人 CU 订阅推算与 Drive 摘要）
-labmon/colabpool.py     统一 Colab 池（colab:<owner>）模型、SQLite v5 原生队列、自动抢卡状态机、热卡收编、任意多成员权限、Drive 按人摘要与 CU 守恒拆账
+labmon/colabpool.py     统一 Colab 池兼容入口，保留原有导入路径
+labmon/colab_pool/      池模型与成员、SQLite v5 原生队列、CU 拆账与预算、抢卡和热卡租约、看板投影（模块索引见 docs/concepts.md 第 227–229 条）
 labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
 labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）

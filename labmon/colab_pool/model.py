@@ -1,0 +1,1101 @@
+"""池标识、配置值、Drive 摘要、采样基线与抢卡状态读写。"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import secrets
+import sqlite3
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence, cast
+
+from .. import fleetgrab as FG
+from .. import store as DB
+from ..config import GIB
+from ..state import load_json, state_dir
+
+if TYPE_CHECKING:
+    from ..config import Actor
+
+
+COLAB_POOL_PREFIX = "colab:"
+USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+COLAB_POOL_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+DEFAULT_MAX_CONCURRENT = 1
+MAX_CONCURRENT_LIMIT = 16
+DEFAULT_TIMEOUT_MIN = 360
+MAX_TIMEOUT_MIN = 1440
+DEFAULT_IDLE_RELEASE_S = 300
+MAX_IDLE_RELEASE_S = 3600
+LABEL_MAX = 60
+GPU_ORDER_MAX = 16
+DRIVE_SUMMARY_MAX_BYTES = 8192
+DRIVE_BYTES_MAX = 1 << 62
+LOG_MAX_BYTES = 64 * 1024
+CU_UNIT_SCALE = 10000
+CU_LEDGER_NOTE = "按余额差分与区间实测权重整数守恒估算，不与任务用量历史重复累计"
+CU_LEDGER_KINDS = frozenset({"pool_job", "pool_idle", "personal", "external"})
+JOB_STATUSES = frozenset({"queued", "running", "stopping", "done", "failed", "killed", "verify"})
+UNFINISHED_STATUSES = frozenset({"queued", "running", "stopping", "verify"})
+LEASE_ACTIVE_STATES = frozenset({"active", "releasing"})
+LEASE_ALL_STATES = frozenset({"active", "releasing", "released", "expired"})
+KILL_STAGE_LABELS: dict[str, str] = {
+    "accepted": "停止已受理",
+    "exited": "进程已退",
+    "cleaned": "收尾完成",
+    "released": "释卡已确认",
+}
+LOG_MAX_LINES = 1000
+_UNSET_BAL = object()
+_LEGACY_COLAB_KEYS = frozenset({
+    "balance", "rate", "active", "updated", "expire_at", "subscription",
+    "last_ended_at", "active_at", "over_since", "over_project", "drive", "ledger",
+    "drive_summary", "balance_updated", "metrics_updated",
+})
+_SHARED_PROVIDER_KEYS = ("balance", "rate", "active", "updated", "balance_updated", "metrics_updated")
+_MIGRATE_LOCK = threading.Lock()
+_MIGRATED_DIR_SIG: dict[str, tuple[int, int, int] | None] = {}
+_MEM_WM_LOCK = threading.Lock()
+_MEM_WATERMARKS: dict[tuple[str, str], dict[str, Any]] = {}
+_DENIED_MSG = "无权访问该 Colab 池或池不存在"
+
+
+def _mem_watermark(pid: str | None) -> dict[str, Any]:
+    """读取进程内采样水位线缓存（稳定在线心跳零 SQLite 写盘时仍拦截迟到空快照，P2-V01）。"""
+    if not pid:
+        return {}
+    key = (str(state_dir()), str(pid))
+    with _MEM_WM_LOCK:
+        cur = _MEM_WATERMARKS.get(key)
+        return dict(cur) if cur else {}
+
+
+def _persisted_provider_watermark(pid: str | None) -> dict[str, Any]:
+    """读取持久化在磁盘的 Provider 状态文件采样水位线（看板重启后不回退，同时维持稳定心跳零 SQLite 写盘，P0-N01）。"""
+    if not pid:
+        return {}
+    try:
+        from .. import agent as AG
+        st = AG.provider_status(pid)
+    except Exception:  # noqa: BLE001 — 严格读盘由上层入口把关，辅助水印读失败回退空
+        return {}
+    raw_obs = st.get("observed_at")
+    obs = float(raw_obs) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else 0.0
+    sseq = int(st.get("sample_seq") or 0)
+    if obs <= 0.0 and sseq <= 0:
+        return {}
+    return {
+        "last_consumed_snapshot_seq": int(st.get("snapshot_seq") or 0),
+        "last_observed_at": obs,
+        "last_sample_seq": sseq,
+        "last_sample_provider": str(st.get("provider_id") or "").strip() or None,
+        "last_sample_boot": str(st.get("boot_id") or "").strip() or None,
+        "sample_key": str(st.get("sample_key") or "").strip() or None,
+        "seen_samples": list(st.get("seen_samples") or []),
+    }
+
+
+def _norm_provider_baseline(raw: object) -> dict[str, Any]:
+    """归一化供给侧同源逻辑基线 {boot_id, sample_seq, observed_at}（绝不混入看板墙钟，P1-2）。"""
+    if isinstance(raw, Mapping):
+        bid = str(raw.get("boot_id") or "").strip()[:40] or None
+        raw_seq = raw.get("sample_seq")
+        sseq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else 0
+        raw_obs = raw.get("observed_at")
+        obs = round(float(raw_obs), 6) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else 0.0
+        return {"boot_id": bid, "sample_seq": sseq, "observed_at": obs}
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0:
+        return {"boot_id": None, "sample_seq": 0, "observed_at": round(float(raw), 6)}
+    return {"boot_id": None, "sample_seq": 0, "observed_at": 0.0}
+
+
+def _has_provider_baseline(base: Mapping[str, Any] | None) -> bool:
+    b = _norm_provider_baseline(base)
+    return bool(int(b["sample_seq"]) > 0 or float(b["observed_at"]) > 0.0)
+
+
+def _merge_provider_baseline(prev: object, nxt: object) -> dict[str, Any]:
+    """合并两个供给侧同源基线：同 boot_id 取最大 (sample_seq, observed_at)，新 boot_id 取代旧代次。"""
+    a = _norm_provider_baseline(prev)
+    b = _norm_provider_baseline(nxt)
+    a_has = bool(a["boot_id"] or a["sample_seq"] > 0 or a["observed_at"] > 0.0)
+    b_has = bool(b["boot_id"] or b["sample_seq"] > 0 or b["observed_at"] > 0.0)
+    if not b_has:
+        return a
+    if not a_has:
+        return b
+    if a["boot_id"] and b["boot_id"] and a["boot_id"] != b["boot_id"]:
+        return b
+    return {
+        "boot_id": b["boot_id"] or a["boot_id"],
+        "sample_seq": max(int(a["sample_seq"]), int(b["sample_seq"])),
+        "observed_at": round(max(float(a["observed_at"]), float(b["observed_at"])), 6),
+    }
+
+
+def _provider_sample_baseline(
+    pid: str | None,
+    grab: Mapping[str, Any],
+    *,
+    boot_id: str | None = None,
+    sample_seq: int | None = None,
+    observed_at: float | None = None,
+) -> dict[str, Any]:
+    """汇总当前已知的供给侧同源基线（仅取供给侧自身汇报过的 boot_id / sample_seq / observed_at，零看板墙钟）。"""
+    base = _norm_provider_baseline(None)
+    for src in (grab, _mem_watermark(pid), _persisted_provider_watermark(pid)):
+        if not isinstance(src, Mapping):
+            continue
+        sb = {
+            "boot_id": str(src.get("last_sample_boot") or "").strip()[:40] or None,
+            "sample_seq": int(src.get("last_sample_seq") or 0),
+            "observed_at": float(src.get("last_observed_at") or 0.0),
+        }
+        base = _merge_provider_baseline(base, sb)
+    explicit = _norm_provider_baseline({
+        "boot_id": boot_id,
+        "sample_seq": sample_seq,
+        "observed_at": observed_at,
+    })
+    return _merge_provider_baseline(base, explicit)
+
+
+def _ack_provider_baseline(pid: str | None, grab: Mapping[str, Any], body: Mapping[str, Any] | None) -> dict[str, Any]:
+    """从非 sessions ACK 中提取供给侧附带的同源坐标并与三源水位合并。"""
+    if not isinstance(body, Mapping):
+        return _provider_sample_baseline(pid, grab)
+    raw_bid = body.get("provider_boot_id") or body.get("boot_id")
+    raw_seq = body.get("provider_sample_seq") if "provider_sample_seq" in body else body.get("sample_seq")
+    raw_obs = body.get("provider_observed_at") if "provider_observed_at" in body else body.get("observed_at")
+    return _provider_sample_baseline(
+        pid,
+        grab,
+        boot_id=str(raw_bid).strip()[:40] if isinstance(raw_bid, str) and raw_bid.strip() else None,
+        sample_seq=int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else None,
+        observed_at=float(raw_obs) if isinstance(raw_obs, (int, float)) and not isinstance(raw_obs, bool) and float(raw_obs) > 0 else None,
+    )
+
+
+def _is_sample_after_provider_baseline(
+    base: Mapping[str, Any] | None,
+    *,
+    boot_id: str | None,
+    sample_seq: int | None,
+    observed_at: float | None,
+    reconciled: bool = True,
+) -> bool:
+    """判断一次供给侧快照是否严格晚于给定供给侧同源基线（纯同源因果，彻底杜绝跨机墙钟比较，P1-2）。"""
+    b = _norm_provider_baseline(base)
+    b_boot = b.get("boot_id")
+    b_seq = int(b.get("sample_seq") or 0)
+    b_obs = float(b.get("observed_at") or 0.0)
+    c_boot = str(boot_id or "").strip()[:40] or None
+    c_seq = int(sample_seq) if isinstance(sample_seq, int) and not isinstance(sample_seq, bool) and sample_seq > 0 else 0
+    c_obs = float(observed_at) if isinstance(observed_at, (int, float)) and not isinstance(observed_at, bool) and float(observed_at) > 0 else 0.0
+    if b_boot and c_boot and b_boot != c_boot:
+        return bool(reconciled and (c_seq > 0 or c_obs > 0.0))
+    if b_seq > 0:
+        if c_seq > 0:
+            if c_seq <= b_seq:
+                return False
+            if b_obs > 0.0 and c_obs > 0.0 and c_obs < b_obs:
+                return False
+            return True
+        # 仅当对方未带 sample_seq 时退回同源供给侧 observed_at 比较
+        return bool(b_obs > 0.0 and c_obs > b_obs)
+    if b_obs > 0.0:
+        return bool(c_obs > b_obs)
+    return False
+
+
+def _is_sample_before_provider_baseline(
+    base: Mapping[str, Any] | None,
+    *,
+    boot_id: str | None,
+    sample_seq: int | None,
+    observed_at: float | None,
+) -> bool:
+    """判断快照是否严格早于热卡诞生时的供给侧同源基线（同 boot_id 下序号或同源时钟倒退）。"""
+    b = _norm_provider_baseline(base)
+    b_boot = b.get("boot_id")
+    b_seq = int(b.get("sample_seq") or 0)
+    b_obs = float(b.get("observed_at") or 0.0)
+    c_boot = str(boot_id or "").strip()[:40] or None
+    if b_boot and c_boot and b_boot != c_boot:
+        return False
+    c_seq = int(sample_seq) if isinstance(sample_seq, int) and not isinstance(sample_seq, bool) and sample_seq > 0 else 0
+    c_obs = float(observed_at) if isinstance(observed_at, (int, float)) and not isinstance(observed_at, bool) and float(observed_at) > 0 else 0.0
+    if b_seq > 0 and c_seq > 0:
+        return c_seq < b_seq
+    if b_obs > 0.0 and c_obs > 0.0:
+        return c_obs < b_obs
+    return False
+
+
+def _mark_session_stopped_in_tx(
+    grab: dict[str, Any],
+    sname: str,
+    now: float,
+    *,
+    pid: str | None = None,
+    stop_base: Mapping[str, Any] | None = None,
+) -> None:
+    """记录已确认停止会话的同源供给侧基线墓碑，阻止停卡前迟到 sessions ACK 复活已删热卡（P1-V10 / P1-2）。"""
+    sn = str(sname or "").strip()
+    if not sn:
+        return
+    base = _norm_provider_baseline(stop_base) if stop_base is not None else _provider_sample_baseline(pid, grab)
+    entry = {**base, "marked_at": round(float(now), 3)}
+    rs = grab.setdefault("recently_stopped", {})
+    rs[sn] = entry
+    if len(rs) > 64:
+        def _sort_key(kv: tuple[str, Any]) -> float:
+            v = kv[1]
+            if isinstance(v, Mapping):
+                return float(v.get("marked_at") or v.get("observed_at") or 0.0)
+            return float(v or 0.0)
+        ordered = sorted(rs.items(), key=_sort_key)
+        grab["recently_stopped"] = dict(ordered[-64:])
+
+
+def _same_sample_stream(src: Mapping[str, Any], provider_id: str | None, boot_id: str | None) -> bool:
+    """判断水位来源与当前采样是否属于同一 (provider_id, boot_id) 供给侧会话流（跨重启/换机换 boot_id 后重置时钟流）。"""
+    last_prov = str(src.get("last_sample_provider") or "").strip()
+    last_boot = str(src.get("last_sample_boot") or "").strip()
+    return (
+        (not provider_id or not last_prov or str(provider_id) == last_prov)
+        and (not boot_id or not last_boot or str(boot_id) == last_boot)
+    )
+
+
+def _update_mem_watermark(
+    pid: str | None,
+    *,
+    snapshot_seq: int | None = None,
+    observed_at: float | None = None,
+    sample_seq: int | None = None,
+    provider_id: str | None = None,
+    boot_id: str | None = None,
+) -> None:
+    if not pid:
+        return
+    key = (str(state_dir()), str(pid))
+    with _MEM_WM_LOCK:
+        cur = _MEM_WATERMARKS.setdefault(key, {
+            "last_consumed_snapshot_seq": 0,
+            "last_observed_at": 0.0,
+            "last_sample_seq": 0,
+            "last_sample_provider": None,
+            "last_sample_boot": None,
+        })
+        same_stream = _same_sample_stream(cur, provider_id, boot_id)
+        if snapshot_seq is not None and int(snapshot_seq) > int(cur.get("last_consumed_snapshot_seq") or 0):
+            cur["last_consumed_snapshot_seq"] = int(snapshot_seq)
+        if observed_at is not None and (not same_stream or float(observed_at) > float(cur.get("last_observed_at") or 0.0)):
+            cur["last_observed_at"] = round(float(observed_at), 6)
+        if sample_seq is not None and int(sample_seq) > 0:
+            if not same_stream or int(sample_seq) > int(cur.get("last_sample_seq") or 0):
+                cur["last_sample_seq"] = int(sample_seq)
+        elif not same_stream:
+            cur["last_sample_seq"] = 0
+        if not same_stream or not cur.get("last_sample_provider"):
+            if provider_id:
+                cur["last_sample_provider"] = str(provider_id)
+        if not same_stream or not cur.get("last_sample_boot"):
+            if boot_id:
+                cur["last_sample_boot"] = str(boot_id)
+
+
+class ColabPoolError(Exception):
+    """Colab 池配置、权限或原生队列操作错误，附带 HTTP 状态码。"""
+
+    def __init__(self, code: int, msg: str) -> None:
+        super().__init__(msg)
+        self.code = int(code)
+        self.msg = str(msg)
+
+
+def _max_batch_lines() -> int:
+    from .. import queuectl as QCTL
+    return int(QCTL.MAX_BATCH_LINES)
+
+
+def _cu_grant_tol() -> float:
+    from .. import ephemeral as EP
+    return float(EP.CU_GRANT_TOL)
+
+
+def is_colab_pool_entry(hid: object) -> bool:
+    """判断入口字符串是否以 colab: 开头（供 config.is_entry 统一识别）。"""
+    return isinstance(hid, str) and hid.startswith(COLAB_POOL_PREFIX)
+
+
+def is_colab_pool_id(hid: object) -> bool:
+    """判断字符串是否为合法的 colab:<owner> 池标识。"""
+    return isinstance(hid, str) and bool(COLAB_POOL_RE.fullmatch(hid))
+
+
+def colab_pool_owner(hid: object) -> str | None:
+    """从 colab:<owner> 提取 owner 部分，非法返回 None。"""
+    if not is_colab_pool_id(hid):
+        return None
+    return cast(str, hid)[len(COLAB_POOL_PREFIX):]
+
+
+def colab_pool_id(owner: str) -> str:
+    """按账号名构造规范化 Colab 池 ID（colab:<owner_lower>）。"""
+    if not isinstance(owner, str) or not USER_ID_RE.fullmatch(owner.strip()):
+        raise ColabPoolError(400, f"Colab 池主账号名不合法：{owner!r}")
+    return f"{COLAB_POOL_PREFIX}{owner.strip().lower()}"
+
+
+def canonical_pool_id(hid: object) -> str:
+    """校验并规范化 colab:<owner> 入口字符串，非法抛 400。"""
+    if not isinstance(hid, str) or not is_colab_pool_id(hid.strip()):
+        raise ColabPoolError(400, f"Colab 池标识格式不对：{hid!r}（应为 colab:<账号名>）")
+    s = hid.strip()
+    return f"{COLAB_POOL_PREFIX}{s[len(COLAB_POOL_PREFIX):].lower()}"
+
+
+def split_colab_target(raw: object) -> tuple[str, str | None]:
+    """统一拆分 Colab 池目标（支持 colab:<owner> 与 colab:<owner>:<jobs> 消歧格式，P2-3）。"""
+    if not isinstance(raw, str):
+        raise ColabPoolError(400, f"Colab 池标识格式不对：{raw!r}")
+    s = raw.strip()
+    if not is_colab_pool_entry(s):
+        raise ColabPoolError(400, f"Colab 池标识格式不对：{raw!r}")
+    parts = s.split(":", 2)
+    pool_raw = f"{parts[0]}:{parts[1]}" if len(parts) >= 2 else s
+    pool_id = canonical_pool_id(pool_raw)
+    jobs_part: str | None = None
+    if len(parts) == 3:
+        jp = parts[2].strip()
+        if not jp:
+            raise ColabPoolError(400, f"Colab 池目标缺少清单名：{raw!r}")
+        jobs_part = jp
+    return pool_id, jobs_part
+
+
+def target_allowed(val: object, allowed_pools: set[str] | frozenset[str] | None) -> bool:
+    """判断任意主机/车道/池标识是否允许在 allowed_pools 集合内访问（唯一实现，供 users 与 colabpool 共用，R4 P1-1）：
+    - allowed_pools is None 或目标非 colab: 入口 → 放行；
+    - colab: 入口统一经 split_colab_target 解析出 pool_id 并核对是否在 allowed_pools 中。"""
+    if allowed_pools is None or not isinstance(val, str) or not val or not is_colab_pool_entry(val):
+        return True
+    try:
+        cp_id, _jobs = split_colab_target(val)
+    except ColabPoolError:
+        return False
+    return cp_id in allowed_pools
+
+
+def _actor_name(who: Actor | str | None) -> str | None:
+    if who is None:
+        return None
+    if isinstance(who, str):
+        return who.strip() or None
+    return getattr(who, "name", None) or None
+
+
+def _canonical_user(name: str) -> str:
+    """优先对齐 users.json 中的规范大小写账号名，不存在时保留原去空串。"""
+    clean = name.strip()
+    from .. import users as U
+    acc = U.account(clean)
+    return acc["name"] if acc is not None else clean
+
+
+def _legacy_users_dir() -> Path:
+    return state_dir() / "ephemeral" / "users"
+
+
+def _legacy_user_file(owner: str) -> Path:
+    return _legacy_users_dir() / f"{owner}.json"
+
+
+def _is_valid_legacy_colab_dict(raw: object) -> bool:
+    return isinstance(raw, dict) and bool(set(raw.keys()) & _LEGACY_COLAB_KEYS)
+
+
+def is_pending_legacy_colab_file(root: Path, p: Path) -> bool:
+    """判断 p 是否为 overview/ephemeral/users/ 下尚未迁入 SQLite 的有效个人 Colab JSON（供 backup.py 使用）。"""
+    try:
+        parts = p.relative_to(root).parts
+    except ValueError:
+        return False
+    if len(parts) != 4 or parts[:3] != ("overview", "ephemeral", "users"):
+        return False
+    name = parts[3]
+    if not name.endswith(".json") or DB.is_migrated_file(name):
+        return False
+    stem = p.stem
+    if not USER_ID_RE.fullmatch(stem):
+        return False
+    raw = load_json(p, None)
+    return _is_valid_legacy_colab_dict(raw)
+
+
+def _find_legacy_file(owner: str) -> Path | None:
+    """按大小写无关定位存量 ephemeral/users/<owner>.json（跳过已迁移文件）。"""
+    d = _legacy_users_dir()
+    if not d.is_dir():
+        return None
+    direct = d / f"{owner}.json"
+    if direct.is_file() and not DB.is_migrated_file(direct.name):
+        return direct
+    want = owner.lower()
+    for p in sorted(d.glob("*.json")):
+        if not DB.is_migrated_file(p.name) and p.stem.lower() == want and p.is_file():
+            return p
+    return None
+
+
+def _json_dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _mapping_or_empty(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _provider_row(conn: sqlite3.Connection, pid: str) -> tuple[Any, ...] | None:
+    """保留缺行与空状态的区别，迁移及只读回退依赖此判定。"""
+    return conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+
+
+def _write_provider_state_in_tx(
+    conn: sqlite3.Connection, pid: str, state: dict[str, Any], *, updated_at: float | None = None,
+) -> None:
+    """投递与补偿只写状态。业务更新时间和版本推进由各事务决定。"""
+    raw = _json_dumps(state)
+    if updated_at is None:
+        conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (raw, pid))
+    else:
+        conn.execute(
+            "UPDATE colab_pools SET provider_state = ?, updated_at = ? WHERE pool_id = ?",
+            (raw, updated_at, pid),
+        )
+
+
+def _json_value(raw: object) -> Any:
+    if isinstance(raw, str) and raw:
+        try:
+            return json.loads(raw)
+        except ValueError:
+            pass
+    return None
+
+
+def _json_loads_dict(raw: object) -> dict[str, Any]:
+    val = _json_value(raw)
+    return val if isinstance(val, dict) else {}
+
+
+def _json_loads_list(raw: object) -> list[Any]:
+    val = _json_value(raw)
+    return val if isinstance(val, list) else []
+
+
+def _nonneg_int(val: object, label: str) -> int:
+    """严格校验非负整数（拒绝 bool、浮点如 1.5、负数与溢出值）。"""
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ColabPoolError(400, f"{label} 须为非负整数")
+    if val < 0 or val > DRIVE_BYTES_MAX:
+        raise ColabPoolError(400, f"{label} 须为合法范围内的非负整数")
+    return int(val)
+
+
+def _finite_float(val: object, label: str, *, lo: float | None = None, hi: float | None = None, allow_none: bool = True) -> float | None:
+    if val is None:
+        if allow_none:
+            return None
+        raise ColabPoolError(400, f"缺少 {label}")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ColabPoolError(400, f"{label} 须为数字")
+    x = float(val)
+    if not math.isfinite(x):
+        raise ColabPoolError(400, f"{label} 须为有限数字")
+    if lo is not None and x < lo:
+        raise ColabPoolError(400, f"{label} 不能小于 {lo}")
+    if hi is not None and x > hi:
+        raise ColabPoolError(400, f"{label} 不能大于 {hi}")
+    return x
+
+
+def _clean_str(val: object, label: str, limit: int, *, required: bool = False) -> str | None:
+    if val is None:
+        if required:
+            raise ColabPoolError(400, f"缺少 {label}")
+        return None
+    if not isinstance(val, str):
+        raise ColabPoolError(400, f"{label} 须为字符串")
+    if "\x00" in val or any(0xD800 <= ord(c) <= 0xDFFF for c in val):
+        raise ColabPoolError(400, f"{label} 含非法字符")
+    s = " ".join(val.replace("\r", "\n").splitlines()).strip()
+    s = "".join(c for c in s if ord(c) >= 32)
+    if required and not s:
+        raise ColabPoolError(400, f"{label} 不能为空")
+    if len(s) > limit:
+        raise ColabPoolError(400, f"{label} 长度不能超过 {limit} 字符")
+    return s or None
+
+
+def _truncate_utf8_tail(text: str, max_bytes: int = LOG_MAX_BYTES) -> tuple[str, bool]:
+    """按 UTF-8 字节上限截取尾部日志，避免截断多字节字符，返回 (sliced, truncated)。"""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text, False
+    tail = raw[-max_bytes:]
+    # 跳过 UTF-8 续字节（10xxxxxx）
+    i = 0
+    while i < len(tail) and (tail[i] & 0xC0) == 0x80:
+        i += 1
+    return tail[i:].decode("utf-8", errors="replace"), True
+
+
+def normalize_drive_summary(
+    raw: object,
+    members: Iterable[str],
+    *,
+    drive: Mapping[str, Any] | None = None,
+    at: float | None = None,
+) -> dict[str, Any]:
+    """规整池级 Drive 摘要结构（唯一实现，#1169）：
+    - `shared`：公共资产占用字节数（严格 int >= 0）；
+    - `by_user`：`{user: {"bytes": int, "in_pool": bool}}`，用户名规范去重（防大小写重复），
+      对象条目必含显式 `bytes`，`in_pool` 实时对照当前池成员集合计算（离池残留标 False）；
+    - `trash`：回收站字节数（严格 int >= 0）；
+    - `at`：采集时间戳（可选）。
+    """
+    member_lowers = {str(m).lower() for m in members if m}
+    shared_b = 0
+    trash_b = 0
+    by_user: dict[str, dict[str, Any]] = {}
+    seen_lowers: set[str] = set()
+    ts_val: float | None = at
+
+    if isinstance(raw, Mapping):
+        if raw.get("shared") is not None:
+            shared_b = _nonneg_int(raw["shared"], "drive_summary.shared")
+        if raw.get("trash") is not None:
+            trash_b = _nonneg_int(raw["trash"], "drive_summary.trash")
+        if raw.get("at") is not None:
+            ts_val = _finite_float(raw["at"], "drive_summary.at", lo=0.0)
+        raw_bu = raw.get("by_user")
+        if raw_bu is not None:
+            if isinstance(raw_bu, Mapping):
+                for uname, uval in raw_bu.items():
+                    if not isinstance(uname, str) or not USER_ID_RE.fullmatch(uname.strip()):
+                        raise ColabPoolError(400, f"drive_summary.by_user 用户名不合法：{uname!r}")
+                    uk_norm = _canonical_user(uname.strip())
+                    lk = uk_norm.lower()
+                    if lk in seen_lowers:
+                        raise ColabPoolError(400, f"drive_summary.by_user 存在重复用户名：{uname.strip()}")
+                    seen_lowers.add(lk)
+                    if isinstance(uval, Mapping):
+                        if "bytes" not in uval or uval["bytes"] is None:
+                            raise ColabPoolError(400, f"drive_summary.by_user.{uk_norm} 缺少 bytes 字段")
+                        ub = _nonneg_int(uval["bytes"], f"drive_summary.by_user.{uk_norm}.bytes")
+                    else:
+                        ub = _nonneg_int(uval, f"drive_summary.by_user.{uk_norm}")
+                    by_user[uk_norm] = {"bytes": ub, "in_pool": lk in member_lowers}
+            elif isinstance(raw_bu, list):
+                for item in raw_bu:
+                    if not isinstance(item, Mapping):
+                        raise ColabPoolError(400, "drive_summary.by_user 列表项须为对象")
+                    uname = item.get("user")
+                    if not isinstance(uname, str) or not USER_ID_RE.fullmatch(uname.strip()):
+                        raise ColabPoolError(400, f"drive_summary.by_user 用户名不合法：{uname!r}")
+                    uk_norm = _canonical_user(uname.strip())
+                    lk = uk_norm.lower()
+                    if lk in seen_lowers:
+                        raise ColabPoolError(400, f"drive_summary.by_user 存在重复用户名：{uname.strip()}")
+                    seen_lowers.add(lk)
+                    if "bytes" not in item or item["bytes"] is None:
+                        raise ColabPoolError(400, f"drive_summary.by_user.{uk_norm} 缺少 bytes 字段")
+                    ub = _nonneg_int(item["bytes"], f"drive_summary.by_user.{uk_norm}.bytes")
+                    by_user[uk_norm] = {"bytes": ub, "in_pool": lk in member_lowers}
+            else:
+                raise ColabPoolError(400, "drive_summary.by_user 须为对象或列表")
+    elif raw is not None:
+        raise ColabPoolError(400, "drive_summary 须为对象或 null")
+
+    if raw is None and isinstance(drive, Mapping):
+        t_gb = drive.get("trash_gb")
+        if isinstance(t_gb, (int, float)) and not isinstance(t_gb, bool) and math.isfinite(float(t_gb)) and t_gb >= 0:
+            trash_b = int(round(float(t_gb) * GIB))
+        scan = drive.get("scan")
+        if isinstance(scan, Mapping):
+            sc_shared = scan.get("shared")
+            if isinstance(sc_shared, Mapping):
+                tot_gb = sum(
+                    float(v) for v in sc_shared.values()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and v >= 0
+                )
+                shared_b = int(round(tot_gb * GIB))
+        if ts_val is None and isinstance(drive.get("at"), (int, float)):
+            ts_val = float(drive["at"])
+
+    out_sum: dict[str, Any] = {
+        "shared": shared_b,
+        "by_user": by_user,
+        "trash": trash_b,
+        "at": round(ts_val, 3) if ts_val is not None else None,
+    }
+    was_truncated = bool(isinstance(raw, Mapping) and (raw.get("truncated") or raw.get("by_user_truncated")))
+    if was_truncated:
+        out_sum["truncated"] = True
+    # 对齐 #1172 的 8 KiB 请求体预算策略：支持任意多位成员及历史离池残留，超预算时按字节降序保头并标 truncated
+    if len(_json_dumps(out_sum).encode("utf-8")) > DRIVE_SUMMARY_MAX_BYTES and by_user:
+        ordered = sorted(by_user.items(), key=lambda kv: (-int(kv[1]["bytes"]), kv[0].lower()))
+        kept_bu: dict[str, dict[str, Any]] = {}
+        out_sum = {"shared": shared_b, "by_user": kept_bu, "trash": trash_b, "at": out_sum["at"], "truncated": True}
+        for uk, uv in ordered:
+            kept_bu[uk] = uv
+            if len(_json_dumps(out_sum).encode("utf-8")) > DRIVE_SUMMARY_MAX_BYTES:
+                del kept_bu[uk]
+                break
+    return out_sum
+
+
+def _recompute_drive_in_pool(pstate: dict[str, Any], members: Sequence[str]) -> dict[str, Any]:
+    """根据当前池成员实时刷新池级 Drive 摘要（含嵌套 drive.pool_summary）的 in_pool 离池标记。"""
+    raw_sum = pstate.get("drive_summary")
+    dr = pstate.get("drive") if isinstance(pstate.get("drive"), Mapping) else None
+    if raw_sum is None and isinstance(dr, Mapping) and dr.get("pool_summary") is not None:
+        raw_sum = dr.get("pool_summary")
+    try:
+        norm = normalize_drive_summary(raw_sum, members, drive=dr)
+    except ColabPoolError:
+        norm = normalize_drive_summary(None, members, drive=dr)
+    return norm
+
+
+def _sync_pstate_drive_views(pstate: dict[str, Any], members: Sequence[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """返回同步更新了顶层 drive_summary 与嵌套 drive.pool_summary 的浅拷贝及规整摘要。"""
+    ps = dict(pstate)
+    drive_sum = _recompute_drive_in_pool(ps, members)
+    if "drive_summary" in ps and ps["drive_summary"] is not None:
+        ps["drive_summary"] = drive_sum
+    if isinstance(ps.get("drive"), Mapping):
+        dr_copy = dict(ps["drive"])
+        if dr_copy.get("pool_summary") is not None:
+            dr_copy["pool_summary"] = drive_sum
+        ps["drive"] = dr_copy
+    return ps, drive_sum
+VALID_COLAB_ACCELS: tuple[str, ...] = ("A100", "H100", "G4", "L4", "T4", "CPU", "v5e1", "v6e1")
+_ACCEL_CANON: dict[str, str] = {x.lower(): x for x in VALID_COLAB_ACCELS}
+MANAGED_SESSION_PREFIX = "labmon-pool-"
+GRAB_SUBMIT_TIMEOUT_S = 180.0
+GRAB_LAUNCH_GRACE_S = 240.0
+GRAB_412_COOL_S = FG.POOL_COOL_S
+GRAB_429_BASE_S = 60.0
+GRAB_429_CAP_S = 900.0
+GRAB_MAX_TARGETS = 8
+
+
+def is_managed_session_name(name: object) -> bool:
+    """判断会话名是否带有 labmon 托管池前缀（labmon-pool-*）。"""
+    return isinstance(name, str) and name.startswith(MANAGED_SESSION_PREFIX)
+
+
+def is_pool_owned_session(session_name: object, grab: Mapping[str, Any] | None) -> bool:
+    """判断会话是否归属本池纳管（带 labmon-pool-* 前缀或已经用户明确一键收编）；绝不误操作未纳管个人手工会话。"""
+    if not isinstance(session_name, str) or not session_name.strip():
+        return False
+    sname = session_name.strip()
+    if is_managed_session_name(sname):
+        return True
+    adopted = grab.get("adopted_sessions") if isinstance(grab, Mapping) else None
+    return isinstance(adopted, Mapping) and sname in adopted
+
+
+def colab_tier_key(target: Mapping[str, Any]) -> str:
+    """生成 Colab 档位唯一键（accel + high_mem）。"""
+    acc = str(target.get("accel") or "CPU")
+    hm = bool(target.get("high_mem"))
+    return f"{acc}:{'hm' if hm else 'std'}"
+
+
+def normalize_colab_targets(
+    raw_targets: object = None,
+    *,
+    fallback_gpu_order: Sequence[str] = (),
+    fallback_high_mem: bool = False,
+    strict: bool = True,
+) -> list[dict[str, Any]]:
+    """归一化 Colab 池多档位目标数组 targets=[{accel, high_mem}]（唯一实现，#1170）。"""
+    items: list[tuple[str, bool]] = []
+    if raw_targets is not None:
+        if not isinstance(raw_targets, list):
+            if strict:
+                raise ColabPoolError(400, "targets 须为档位对象数组")
+            return []
+        for idx, entry in enumerate(raw_targets, 1):
+            if isinstance(entry, str):
+                raw_acc, hm = entry.strip(), bool(fallback_high_mem)
+            elif isinstance(entry, Mapping):
+                raw_acc = str(entry.get("accel") or "").strip()
+                raw_hm = entry.get("high_mem", False)
+                if strict and not isinstance(raw_hm, bool):
+                    raise ColabPoolError(400, f"第 {idx} 档 high_mem 须为布尔值")
+                hm = bool(raw_hm)
+            else:
+                if strict:
+                    raise ColabPoolError(400, f"第 {idx} 档配置格式无效")
+                continue
+            canon = _ACCEL_CANON.get(raw_acc.lower())
+            if not canon:
+                if strict:
+                    raise ColabPoolError(400, f"第 {idx} 档不支持的加速器：{raw_acc!r}（支持 {'/'.join(VALID_COLAB_ACCELS)}）")
+                continue
+            items.append((canon, hm))
+    else:
+        for g in fallback_gpu_order:
+            canon = _ACCEL_CANON.get(str(g or "").strip().lower())
+            if canon:
+                items.append((canon, bool(fallback_high_mem)))
+
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, bool]] = set()
+    for acc, hm in items:
+        key = (acc, hm)
+        if key in seen:
+            if strict:
+                raise ColabPoolError(400, f"targets 不能包含重复档位：{acc}（high_mem={hm}）")
+            continue
+        seen.add(key)
+        out.append({"accel": acc, "high_mem": hm})
+    if len(out) > GRAB_MAX_TARGETS:
+        if strict:
+            raise ColabPoolError(400, f"targets 最多配置 {GRAB_MAX_TARGETS} 档")
+        out = out[:GRAB_MAX_TARGETS]
+    if strict and raw_targets is not None and not out:
+        raise ColabPoolError(400, "请至少指定 1 个合法加速器档位")
+    return out
+
+
+GRAB_PROCESSED_OPS_LIMIT = 200
+GRAB_STOP_RETRY_BASE_S = 30.0
+GRAB_STOP_RETRY_CAP_S = 300.0
+GRAB_STOP_ALERT_STREAK = 3
+GRAB_LAUNCH_FAIL_TRIP = 3
+
+
+def _blank_colab_grab() -> dict[str, Any]:
+    return {
+        "schema": FG.SCHEMA_VERSION,
+        "rev": 0,
+        "settings_rev": 0,
+        "settings": dict(FG.DEFAULT_SETTINGS),
+        "lease_owner": None,
+        "lease_frozen": False,
+        "control_gen": 0,
+        "last_consumed_snapshot_seq": 0,
+        "last_observed_at": 0.0,
+        "last_sample_seq": 0,
+        "last_sample_provider": None,
+        "last_sample_boot": None,
+        "consumed_samples": [],
+        "next_check_at": None,
+        "last_check": None,
+        "tier_cool": {},
+        "ineligible_tiers": {},
+        "rate_limit_until": None,
+        "rate_limit_streak": 0,
+        "error_streak": 0,
+        "targets": [],
+        "warm_cards": {},
+        "adopted_sessions": {},
+        "recently_stopped": {},
+        "processed_ops": {},
+        "suppressed_jobs": {},
+        "pending_outbox": [],
+        "pending_cancels": [],
+        "pending_cleanups": [],
+        "tasks": [],
+    }
+
+
+def _norm_colab_grab(raw: object) -> dict[str, Any]:
+    st = _blank_colab_grab()
+    if not isinstance(raw, Mapping):
+        return st
+    st["rev"] = int(raw.get("rev") or 0)
+    st["settings_rev"] = int(raw.get("settings_rev") or 0)
+    raw_set = raw.get("settings")
+    if isinstance(raw_set, Mapping):
+        st["settings"] = {
+            "min_min": int(raw_set.get("min_min") or cast(int, FG.DEFAULT_SETTINGS["min_min"])),
+            "max_min": int(raw_set.get("max_min") or cast(int, FG.DEFAULT_SETTINGS["max_min"])),
+            "default_wait_h": raw_set.get("default_wait_h", FG.DEFAULT_SETTINGS["default_wait_h"]),
+        }
+    st["lease_owner"] = raw.get("lease_owner")
+    st["lease_frozen"] = bool(raw.get("lease_frozen"))
+    st["control_gen"] = int(raw.get("control_gen") or 0)
+    st["last_consumed_snapshot_seq"] = int(raw.get("last_consumed_snapshot_seq") or 0)
+    st["last_observed_at"] = float(raw.get("last_observed_at") or 0.0)
+    st["last_sample_seq"] = int(raw.get("last_sample_seq") or 0)
+    st["last_sample_provider"] = str(raw.get("last_sample_provider") or "").strip() or None
+    st["last_sample_boot"] = str(raw.get("last_sample_boot") or "").strip() or None
+    cs = raw.get("consumed_samples")
+    st["consumed_samples"] = [str(x).strip() for x in cs if str(x or "").strip()][-64:] if isinstance(cs, list) else []
+    st["next_check_at"] = raw.get("next_check_at")
+    st["last_check"] = dict(raw["last_check"]) if isinstance(raw.get("last_check"), Mapping) else None
+    st["tier_cool"] = dict(raw.get("tier_cool") or {}) if isinstance(raw.get("tier_cool"), Mapping) else {}
+    st["ineligible_tiers"] = dict(raw.get("ineligible_tiers") or {}) if isinstance(raw.get("ineligible_tiers"), Mapping) else {}
+    st["rate_limit_until"] = raw.get("rate_limit_until")
+    st["rate_limit_streak"] = int(raw.get("rate_limit_streak") or 0)
+    st["error_streak"] = int(raw.get("error_streak") or 0)
+    st["targets"] = normalize_colab_targets(raw.get("targets"), strict=False) if raw.get("targets") else []
+    st["warm_cards"] = {
+        str(k): dict(v) for k, v in (raw.get("warm_cards") or {}).items()
+        if isinstance(v, Mapping) and str(k).strip()
+    } if isinstance(raw.get("warm_cards"), Mapping) else {}
+    st["adopted_sessions"] = {
+        str(k): dict(v) for k, v in (raw.get("adopted_sessions") or {}).items()
+        if isinstance(v, Mapping) and str(k).strip()
+    } if isinstance(raw.get("adopted_sessions"), Mapping) else {}
+    rs_norm: dict[str, Any] = {}
+    if isinstance(raw.get("recently_stopped"), Mapping):
+        for k, v in (raw.get("recently_stopped") or {}).items():
+            ks = str(k).strip()
+            if not ks:
+                continue
+            if isinstance(v, Mapping):
+                nb = _norm_provider_baseline(v)
+                mk = v.get("marked_at")
+                if isinstance(mk, (int, float)) and not isinstance(mk, bool):
+                    nb["marked_at"] = round(float(mk), 3)
+                rs_norm[ks] = nb
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                rs_norm[ks] = _norm_provider_baseline(v)
+    st["recently_stopped"] = rs_norm
+    st["processed_ops"] = {
+        str(k): dict(v) for k, v in (raw.get("processed_ops") or {}).items()
+        if isinstance(v, Mapping) and str(k).strip()
+    } if isinstance(raw.get("processed_ops"), Mapping) else {}
+    st["suppressed_jobs"] = {
+        str(k): int(v) for k, v in (raw.get("suppressed_jobs") or {}).items()
+        if str(k).strip().isdigit() and isinstance(v, (int, float)) and not isinstance(v, bool)
+    } if isinstance(raw.get("suppressed_jobs"), Mapping) else {}
+    po = raw.get("pending_outbox")
+    st["pending_outbox"] = [dict(x) for x in po if isinstance(x, Mapping)] if isinstance(po, list) else []
+    pcn = raw.get("pending_cancels")
+    st["pending_cancels"] = [str(x).strip() for x in pcn if str(x or "").strip()][-128:] if isinstance(pcn, list) else []
+    pc = raw.get("pending_cleanups")
+    st["pending_cleanups"] = [dict(x) for x in pc if isinstance(x, Mapping)] if isinstance(pc, list) else []
+    tasks = raw.get("tasks")
+    st["tasks"] = [dict(x) for x in tasks if isinstance(x, Mapping)] if isinstance(tasks, list) else []
+    return st
+
+
+def _queue_cancel_in_tx(grab: dict[str, Any], op_id: str | None) -> None:
+    """在 SQLite 写事务内原子登记待作废指令 op_id，同步移除尚未刷出的 pending_outbox 条目（P0-R02/P2-R01）。"""
+    oid = str(op_id or "").strip()
+    if not oid:
+        return
+    po = grab.setdefault("pending_outbox", [])
+    po[:] = [x for x in po if str(x.get("op_id") or "") != oid]
+    pcn = grab.setdefault("pending_cancels", [])
+    if oid not in pcn:
+        pcn.append(oid)
+        if len(pcn) > 128:
+            del pcn[:-128]
+
+
+def _queue_outbox_in_tx(
+    grab: dict[str, Any],
+    op: str,
+    payload: Mapping[str, Any],
+    op_id: str,
+    now: float,
+    *,
+    cancel_op_id: str | None = None,
+) -> None:
+    """在 SQLite 写事务内原子登记待下发指令（绝不含明文令牌，配合 flush_pool_side_effects 消除丢单窗口，P1-04/P1-N08）。"""
+    safe_pl = {str(k): v for k, v in payload.items() if str(k) not in ("agent_token", "token", "secret")}
+    po = grab.setdefault("pending_outbox", [])
+    if cancel_op_id:
+        _queue_cancel_in_tx(grab, cancel_op_id)
+    if any(str(x.get("op_id") or "") == str(op_id) for x in po):
+        return
+    rec: dict[str, Any] = {
+        "op_id": str(op_id),
+        "op": str(op),
+        "payload": safe_pl,
+        "control_gen": int(grab.get("control_gen") or 0),
+        "created_at": round(now, 3),
+    }
+    if cancel_op_id:
+        rec["cancel_op_id"] = str(cancel_op_id)
+    po.append(rec)
+
+
+def _queue_cleanup_in_tx(grab: dict[str, Any], host_id: str | None, instance_id: str | None, now: float) -> None:
+    """在 SQLite 写事务内原子登记待收尾补偿记录，防止删卡后事务外收尾失败导致永久占槽（P1-06/P1-N04）。"""
+    hid = str(host_id or "").strip()
+    if not hid:
+        return
+    iid = str(instance_id or "").strip() or None
+    pc = grab.setdefault("pending_cleanups", [])
+    if any(str(x.get("host_id") or "") == hid and (x.get("instance_id") or None) == iid for x in pc):
+        return
+    pc.append({"host_id": hid, "instance_id": iid, "created_at": round(now, 3)})
+
+
+def _record_processed_op(grab: dict[str, Any], op_id: str, op: str, summary: Mapping[str, Any], ts: int) -> None:
+    """持久化记录已处理回执 op_id（上限 200 条），杜绝重放回执误触发状态迁移或释卡（P0-02）。"""
+    if not op_id:
+        return
+    pops = grab.setdefault("processed_ops", {})
+    pops[str(op_id)] = {"at": ts, "op": str(op), "result": dict(summary)}
+    if len(pops) > GRAB_PROCESSED_OPS_LIMIT:
+        ordered = sorted(pops.items(), key=lambda kv: int((kv[1] or {}).get("at") or 0))
+        grab["processed_ops"] = dict(ordered[-GRAB_PROCESSED_OPS_LIMIT:])
+
+
+def _refresh_unsubmitted_task_targets(grab: dict[str, Any], new_targets: list[dict[str, Any]], ts: int) -> int:
+    """修改池 targets 时同步刷新所有未提交的 waiting/paused/tripped 抢卡任务，保留已提交任务原规格供对账（P2-04）。"""
+    updated = 0
+    for gt in grab.get("tasks") or []:
+        if gt.get("status") not in ("waiting", "paused", "tripped"):
+            continue
+        att = gt.get("attempt") if isinstance(gt.get("attempt"), Mapping) else None
+        if att and att.get("submit_sent") and not att.get("refused"):
+            continue
+        gt["targets"] = copy.deepcopy(new_targets)
+        gt["updated_at"] = ts
+        gt["rev"] = int(gt.get("rev") or 0) + 1
+        updated += 1
+    return updated
+
+
+def _pool_effective_targets(pool_row: tuple[Any, ...], grab: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_t = grab.get("targets")
+    if isinstance(raw_t, list) and raw_t:
+        norm = normalize_colab_targets(raw_t, strict=False)
+        if norm:
+            return norm
+    gpu_order = [str(x) for x in _json_loads_list(pool_row[4]) if isinstance(x, str)]
+    high_mem = bool(pool_row[5])
+    derived = normalize_colab_targets(None, fallback_gpu_order=gpu_order, fallback_high_mem=high_mem, strict=False)
+    return derived or [{"accel": "T4", "high_mem": high_mem}]
+
+
+def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[str, Any]]) -> bool:
+    if not targets:
+        return True
+    acc = _ACCEL_CANON.get(str(card.get("accel") or "").strip().lower())
+    hm = bool(card.get("high_mem"))
+    for t in targets:
+        if t.get("accel") == acc and (not bool(t.get("high_mem")) or hm):
+            return True
+    return False
+
+
+def _sessions_snapshot_trustworthy(
+    sessions_ok: bool,
+    sessions: Sequence[Mapping[str, Any]],
+    *,
+    ambiguous: bool = False,
+) -> tuple[bool, str | None]:
+    """判断 sessions 快照是否完整可信（可用于解除 needs_reconcile 或判定会话消失，P0-03）。"""
+    if not sessions_ok:
+        return False, "sessions_query_failed"
+    if ambiguous or any(
+        isinstance(s, Mapping) and str(s.get("name") or "").strip() == "?"
+        for s in sessions
+    ):
+        return False, "ambiguous_orphan_sessions"
+    return True, None
+
+
+def _trim_colab_grab_tasks(grab: dict[str, Any]) -> None:
+    tasks = grab.get("tasks") or []
+    active = [t for t in tasks if t.get("status") not in FG.TERMINAL_STATUSES]
+    done = [t for t in tasks if t.get("status") in FG.TERMINAL_STATUSES]
+    if len(done) > FG.MAX_HISTORY:
+        done.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or x.get("created_at") or 0)
+        done = done[-FG.MAX_HISTORY:]
+    grab["tasks"] = active + done
+
+
+def _save_grab_in_tx(conn: sqlite3.Connection, pid: str, pstate: dict[str, Any], grab: dict[str, Any], now: float) -> None:
+    grab["rev"] = int(grab.get("rev") or 0) + 1
+    _trim_colab_grab_tasks(grab)
+    pstate["grab"] = grab
+    _write_provider_state_in_tx(conn, pid, pstate, updated_at=now)
+    DB.colab_bump_gen(conn)
+
+
+def _new_managed_session_name(owner: str) -> str:
+    slug = re.sub(r"[^a-z0-9]", "", owner.lower())[:12] or "pool"
+    return f"{MANAGED_SESSION_PREFIX}{slug}-{secrets.token_hex(3)}"
+
+
+def _new_host_id_for_session(session_name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_.-]", "-", session_name).strip("-")[:48]
+    if not slug or not slug[0].isalnum():
+        slug = "colab-" + secrets.token_hex(3)
+    return slug
+
+
+def _notify_colab_grab(owner: str, msg: str) -> None:
+    try:
+        from .. import service as SV
+        SV.notify([msg], to=[owner], cat="host_lease")
+    except Exception:  # noqa: BLE001 — 通知失败绝不阻断状态机
+        pass
+
+
+def _launching_job_ids(grab: Mapping[str, Any]) -> set[int]:
+    """返回当前所有处于 launching 启动中热卡预占的 job_id 集合。"""
+    out: set[int] = set()
+    for card in (grab.get("warm_cards") or {}).values():
+        if isinstance(card, Mapping) and card.get("state") == "launching":
+            pj = card.get("pending_job")
+            if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
+                out.add(int(pj["job_id"]))
+            elif isinstance(card.get("job_id"), int):
+                out.add(int(card["job_id"]))
+    return out
+
+
+def _launching_queue_counts(grab: Mapping[str, Any]) -> dict[int, int]:
+    """统计每条队列当前处于 launching 预占状态的任务数（计入队列 par 上限）。"""
+    out: dict[int, int] = {}
+    for card in (grab.get("warm_cards") or {}).values():
+        if isinstance(card, Mapping) and card.get("state") == "launching":
+            pj = card.get("pending_job")
+            if isinstance(pj, Mapping) and isinstance(pj.get("queue_id"), int):
+                qid = int(pj["queue_id"])
+                out[qid] = out.get(qid, 0) + 1
+    return out
+
+
+def _pool_requires_drive_sync_from_ps(ps: Mapping[str, Any]) -> bool:
+    """从 provider_state 判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（唯一实现）。"""
+    if isinstance(ps.get("require_drive_sync"), bool):
+        return bool(ps["require_drive_sync"])
+    if ps.get("drive_sync") is True:
+        return True
+    drv = ps.get("drive")
+    if isinstance(drv, Mapping) and (
+        drv.get("enabled") is True
+        or drv.get("require_sync") is True
+        or drv.get("sync_enabled") is True
+        or bool(drv.get("root_folder_id"))
+    ):
+        return True
+    return False
+
+
+def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> bool:
+    """判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（接通池配置 require_drive_sync 与真实 Drive 同步字段，P0-D）。"""
+    row = _provider_row(conn, pid)
+    if row is None:
+        return False
+    return _pool_requires_drive_sync_from_ps(_json_loads_dict(row[0]))

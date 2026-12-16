@@ -1,0 +1,958 @@
+"""余额增量合并、CU 权重拆账、执行限额与预留对账。"""
+from __future__ import annotations
+
+import math
+import sqlite3
+from typing import Any, Callable, Mapping, Sequence, cast
+from dataclasses import dataclass, field
+
+from .. import lease as LS
+from .. import store as DB
+from .. import util
+
+from .model import (
+    CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, LEASE_ACTIVE_STATES, USER_ID_RE,
+    _ACCEL_CANON, _UNSET_BAL, _canonical_user, _cu_grant_tol, _json_dumps, _json_loads_dict, _mapping_or_empty,
+    _norm_colab_grab, _provider_row, _sync_pstate_drive_views, _write_provider_state_in_tx, colab_pool_id,
+    normalize_drive_summary,
+)
+from .pools import _ensure_pool_row_in_tx, ensure_migrated
+
+
+def _overlap_s(a0: float, a1: float, b0: float, b1: float) -> float:
+    lo = max(a0, b0)
+    hi = min(a1, b1)
+    return max(0.0, hi - lo)
+
+
+def _allocate_cu_units(total_cu: float, weights: Sequence[float]) -> list[float]:
+    """万分之一 CU 整数单位 + 最大余数法分配（P1-11）：
+    保证所有桶非负且 sum(units) == round(total_cu * 10000) 严格守恒（任意多桶小额 100% 无损）。"""
+    total_units = int(round(float(total_cu) * CU_UNIT_SCALE))
+    n = len(weights)
+    if total_units <= 0 or n == 0:
+        return [0.0] * n
+    clean_w = [max(0.0, float(w)) for w in weights]
+    sum_w = sum(clean_w)
+    if sum_w <= 0.0:
+        return [0.0] * n
+    exacts = [total_units * (w / sum_w) for w in clean_w]
+    floors = [int(math.floor(e)) for e in exacts]
+    rems = [e - f for e, f in zip(exacts, floors)]
+    left = total_units - sum(floors)
+    if left > 0:
+        order = sorted(range(n), key=lambda i: (-rems[i], -clean_w[i], i))
+        for idx in order[:left]:
+            floors[idx] += 1
+    assert all(u >= 0 for u in floors) and sum(floors) == total_units
+    return [u / float(CU_UNIT_SCALE) for u in floors]
+
+
+def _merge_spans(spans: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[list[float]] = []
+    for a, b in ordered:
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(x[0], x[1]) for x in merged]
+
+
+def _estimate_uncovered_tail_cu(
+    s0: float,
+    s1: float,
+    ledger_cu: float,
+    ledger_t1: float | None,
+    *,
+    rate: Any = None,
+    prev_provisional: float = 0.0,
+) -> float:
+    """统一计算已结束 attempt 未被余额账本覆盖尾段 (max_t1, end_ts] 的暂估 CU（_settle_cu_delta_in_tx 与 _reconcile_attempt_cu_in_tx 唯一实现）。"""
+    cov_t = max(s0, float(ledger_t1)) if ledger_t1 is not None else s0
+    uncov_s = max(0.0, s1 - cov_t)
+    if uncov_s <= 0.0:
+        return 0.0
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate)) and float(rate) > 0.0:
+        return round((uncov_s / 3600.0) * float(rate), 4)
+    if ledger_cu > 0.0 and cov_t > s0:
+        inferred_rate = ledger_cu / ((cov_t - s0) / 3600.0)
+        return round((uncov_s / 3600.0) * inferred_rate, 4)
+    return round(max(0.0, float(prev_provisional or 0.0) - max(0.0, ledger_cu)), 4)
+
+
+def _clear_covered_provisional_in_tx(conn: sqlite3.Connection, pid: str, covered_until: float) -> None:
+    """余额有效推进至 covered_until（含零差额或零分摊采样）时，统一清零已被覆盖的已结束 attempt 尾段暂估占用。"""
+    rows = conn.execute(
+        "SELECT attempt_id, meta_json FROM colab_attempts "
+        "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed', 'unknown') "
+        "AND end_ts IS NOT NULL AND end_ts <= ?",
+        (pid, covered_until + 1e-3),
+    ).fetchall()
+    for aid_c, mraw_c in rows:
+        am_c = _json_loads_dict(mraw_c)
+        if am_c.get("cu_estimated") is True or float(am_c.get("provisional_cu") or 0.0) > 0.0:
+            am_c["cu_estimated"] = False
+            am_c["provisional_cu"] = 0.0
+            am_c["reconciled_at"] = round(covered_until, 3)
+            conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am_c), str(aid_c)))
+
+
+_Instance = tuple[str, str]
+_Spans = dict[_Instance, list[tuple[float, float]]]
+
+
+@dataclass
+class _CuWindow:
+    """同一余额区间内按实例累计的权重及已计费时段。桶的顺序决定最大余数并列时的分配。"""
+
+    buckets: list[dict[str, Any]] = field(default_factory=list)
+    job_spans: _Spans = field(default_factory=dict)
+    covered: _Spans = field(default_factory=dict)
+    online: set[_Instance] = field(default_factory=set)
+    rates: dict[_Instance, float] = field(default_factory=dict)
+    lease_rates: dict[_Instance, float | None] = field(default_factory=dict)
+
+
+def _add_job_weights(
+    conn: sqlite3.Connection,
+    pool_id: str,
+    owner: str,
+    t0: float,
+    t1: float,
+    active_recs: Sequence[Mapping[str, Any]],
+    window: _CuWindow,
+) -> None:
+    att_rows = conn.execute(
+        "SELECT attempt_id, project, job_name, host_id, instance_id, submitted_by, start_ts, end_ts, meta_json "
+        "FROM colab_attempts WHERE pool_id = ? AND start_ts < ? AND (end_ts IS NULL OR end_ts > ?)",
+        (pool_id, t1, t0),
+    ).fetchall()
+
+    for r in active_recs:
+        hid = str(r.get("host_id") or "")
+        riid = str(r.get("instance_id") or "")
+        cr = r.get("cu_rate")
+        if hid and isinstance(cr, (int, float)) and not isinstance(cr, bool) and cr > 0:
+            window.rates[(hid, riid)] = float(cr)
+
+    for aid, proj, jname, hid, aiid, sub_by, st0, st1, mjson in att_rows:
+        s0 = float(st0)
+        s1 = float(st1) if st1 is not None else t1
+        ov = _overlap_s(t0, t1, s0, s1)
+        if ov <= 0:
+            continue
+        meta = _json_loads_dict(mjson)
+        hs = str(hid or "")
+        iid_s = str(aiid or "")
+        ikey = (hs, iid_s)
+        rate_w = None
+        for rk in ("rate_delta", "cu_rate"):
+            rv = meta.get(rk)
+            if isinstance(rv, (int, float)) and not isinstance(rv, bool) and math.isfinite(float(rv)) and rv > 0:
+                rate_w = float(rv)
+                break
+        if rate_w is None and hs:
+            rate_w = window.rates.get(ikey)
+        eff_rate = rate_w if rate_w is not None else 1.0
+        w = (ov / 3600.0) * eff_rate
+        user_attr = str(sub_by or owner)
+        if hs:
+            span = (max(t0, s0), min(t1, s1))
+            window.job_spans.setdefault(ikey, []).append(span)
+            window.covered.setdefault(ikey, []).append(span)
+            if st1 is None or float(st1) >= t1:
+                window.online.add(ikey)
+        window.buckets.append({
+            "kind": "pool_job",
+            "user": user_attr,
+            "project": str(proj or "") or None,
+            "job_name": str(jname or "") or None,
+            "attempt_id": str(aid),
+            "host_id": hs or None,
+            "weight": w,
+            "rate_est": rate_w,
+        })
+
+
+def _add_idle_weights(
+    conn: sqlite3.Connection,
+    pool_id: str,
+    owner: str,
+    t0: float,
+    t1: float,
+    window: _CuWindow,
+) -> None:
+    lease_rows = conn.execute(
+        "SELECT host_id, instance_id, acquired_at, released_at, expires_at, state, meta_json FROM colab_leases "
+        "WHERE pool_id = ? AND acquired_at < ? AND (released_at IS NULL OR released_at > ?)",
+        (pool_id, t1, t0),
+    ).fetchall()
+    lease_spans_by_inst: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    for lhid, liid, acq, rel, exp_at, lstate, lmjson in lease_rows:
+        hid_s = str(lhid)
+        liid_s = str(liid or "")
+        lkey = (hid_s, liid_s)
+        # 区间终点统一取实际有效释放与到期边界 min(released_at, expires_at, t1)
+        end_bounds = [t1]
+        if rel is not None:
+            end_bounds.append(float(rel))
+        if exp_at is not None:
+            end_bounds.append(float(exp_at))
+        ls0 = max(t0, float(acq))
+        ls1 = min(end_bounds)
+        if ls1 <= ls0:
+            continue
+        still_active_at_t1 = (
+            lstate in LEASE_ACTIVE_STATES
+            and rel is None
+            and (exp_at is None or float(exp_at) > t1)
+        )
+        if still_active_at_t1:
+            window.online.add(lkey)
+        lease_spans_by_inst.setdefault(lkey, []).append((ls0, ls1))
+        window.covered.setdefault(lkey, []).append((ls0, ls1))
+        lmeta = _json_loads_dict(lmjson)
+        lr = lmeta.get("cu_rate")
+        if isinstance(lr, (int, float)) and not isinstance(lr, bool) and lr > 0:
+            window.lease_rates[lkey] = float(lr)
+
+    for lkey, lspans in lease_spans_by_inst.items():
+        hid_s, liid_s = lkey
+        merged_lease = _merge_spans(lspans)
+        merged_job = _merge_spans(window.job_spans.get(lkey) or ())
+        total_lease_s = sum(b - a for a, b in merged_lease)
+        busy_s = sum(_overlap_s(la, lb, ja, jb) for la, lb in merged_lease for ja, jb in merged_job)
+        idle_s = max(0.0, total_lease_s - busy_s)
+        if idle_s > 1.0:
+            rate_est = window.lease_rates.get(lkey) or window.rates.get(lkey)
+            eff_r = rate_est if rate_est is not None else 1.0
+            window.buckets.append({
+                "kind": "pool_idle",
+                "user": owner,
+                "project": None,
+                "job_name": None,
+                "attempt_id": None,
+                "host_id": hid_s,
+                "weight": (idle_s / 3600.0) * eff_r,
+                "rate_est": rate_est,
+            })
+
+
+def _add_remaining_instance_weights(
+    pool_id: str,
+    owner: str,
+    active_recs: Sequence[Mapping[str, Any]],
+    t0: float,
+    t1: float,
+    window: _CuWindow,
+) -> None:
+    for r in active_recs:
+        hid_s = str(r.get("host_id") or "")
+        riid_s = str(r.get("instance_id") or "")
+        if not hid_s:
+            continue
+        rkey = (hid_s, riid_s)
+        s0 = float(r.get("started_at") or r.get("created_at") or t0)
+        end_r = r.get("ended_at") or r.get("down_at")
+        if r.get("state") == "online":
+            s1 = t1
+            # t1 时刻仍在线的受管实例一律计入 window.online，防止租约释放后仍在线的尾段被误判为 external
+            if s0 <= t1:
+                if riid_s:
+                    window.online.discard((hid_s, ""))
+                    window.online.add(rkey)
+                elif not any(h == hid_s for h, _ in window.online):
+                    window.online.add(rkey)
+        elif isinstance(end_r, (int, float)):
+            s1 = float(end_r)
+        else:
+            s1 = t1
+        r0 = max(t0, s0)
+        r1 = min(t1, s1)
+        if r1 <= r0:
+            continue
+        # 仅按同 (host_id, instance_id)（以及无 instance_id 历史记录）减除已计费时段，绝不跨新旧不同 instance_id 互相吞并
+        cov_spans: list[tuple[float, float]] = []
+        if riid_s:
+            cov_spans.extend(window.covered.get(rkey) or ())
+            cov_spans.extend(window.covered.get((hid_s, "")) or ())
+        else:
+            for (ch, _), csp in window.covered.items():
+                if ch == hid_s:
+                    cov_spans.extend(csp)
+        merged_cov = _merge_spans(cov_spans)
+        covered_s = sum(_overlap_s(r0, r1, ca, cb) for ca, cb in merged_cov)
+        rem_s = max(0.0, (r1 - r0) - covered_s)
+        window.covered.setdefault(rkey, []).append((r0, r1))
+        if rem_s <= 1.0:
+            continue
+        # 若显式标记为池实例，或该同 (host_id, instance_id) 在本区间内承接过池任务/租约，其剩余在线尾段归入 pool_idle
+        is_pool_rec = (
+            (r.get("billing_kind") == "pool")
+            or (r.get("colab_pool") == pool_id and r.get("billing_kind") != "personal")
+            or bool(cov_spans)
+        )
+        cr = r.get("cu_rate")
+        rate_est = float(cr) if isinstance(cr, (int, float)) and not isinstance(cr, bool) and cr > 0 else None
+        if rate_est is None:
+            rate_est = window.lease_rates.get(rkey)
+        eff_r = rate_est if rate_est is not None else 1.0
+        window.buckets.append({
+            "kind": "pool_idle" if is_pool_rec else "personal",
+            "user": owner,
+            "project": None if is_pool_rec else (str(r.get("project") or "") or None),
+            "job_name": None,
+            "attempt_id": None,
+            "host_id": hid_s,
+            "weight": (rem_s / 3600.0) * eff_r,
+            "rate_est": rate_est,
+        })
+
+
+def _add_external_weights(owner: str, active_count: int | None, window: _CuWindow, t0: float, t1: float) -> None:
+    extra_n = max(0, int(active_count) - len(window.online)) if active_count is not None else 0
+    if extra_n > 0:
+        base_n = max(1, len(window.online)) if window.buckets else 1
+        avg_w = (sum(b["weight"] for b in window.buckets) / base_n) if window.buckets else ((t1 - t0) / 3600.0)
+        window.buckets.append({
+            "kind": "external",
+            "user": owner,
+            "project": None,
+            "job_name": None,
+            "attempt_id": None,
+            "host_id": None,
+            "weight": max(1e-6, avg_w * extra_n),
+            "rate_est": None,
+        })
+    elif not window.buckets:
+        window.buckets.append({
+            "kind": "external",
+            "user": owner,
+            "project": None,
+            "job_name": None,
+            "attempt_id": None,
+            "host_id": None,
+            "weight": max(1e-6, (t1 - t0) / 3600.0),
+            "rate_est": None,
+        })
+
+
+def _refresh_settled_attempts_in_tx(
+    conn: sqlite3.Connection,
+    buckets: list[dict[str, Any]],
+    allocated: list[float],
+    t0: float,
+    t1: float,
+) -> None:
+    # 余额差分实际落账后，按单次 GROUP BY 批量刷新关联 attempt 的对账进度（仅账本覆盖过 end_ts 才清暂估，未覆盖尾段保留 provisional_cu）
+    settled_aids = sorted({str(b["attempt_id"]) for b, cu_val in zip(buckets, allocated) if cu_val > 0 and b.get("attempt_id")})
+    if not settled_aids:
+        return
+    rate_by_aid = {
+        str(b["attempt_id"]): float(b["rate_est"])
+        for b, cu_val in zip(buckets, allocated)
+        if cu_val > 0 and b.get("attempt_id") and isinstance(b.get("rate_est"), (int, float)) and float(b["rate_est"]) > 0
+    }
+    ph = ",".join("?" for _ in settled_aids)
+    led_totals = {
+        str(r[0]): (round(float(r[1] or 0.0), 4), float(r[2]) if r[2] is not None else None)
+        for r in conn.execute(
+            f"SELECT attempt_id, COALESCE(SUM(cu), 0.0), MAX(t1) FROM colab_cu_ledger WHERE attempt_id IN ({ph}) GROUP BY attempt_id",
+            settled_aids,
+        ).fetchall()
+        if r[0] is not None
+    }
+    att_rows_s = conn.execute(
+        f"SELECT attempt_id, status, start_ts, end_ts, meta_json FROM colab_attempts WHERE attempt_id IN ({ph})",
+        settled_aids,
+    ).fetchall()
+    for aid_s, a_st, st0, st1, am_raw in att_rows_s:
+        aid_k = str(aid_s)
+        tot_cu, led_max_t1 = led_totals.get(aid_k, (0.0, None))
+        am = _json_loads_dict(am_raw)
+        am["reconciled_cu"] = tot_cu
+        am["reconciled_at"] = round(t1, 3)
+        if st1 is not None and str(a_st) in ("done", "failed", "killed", "unknown"):
+            s0 = float(st0 or t0)
+            s1 = max(s0, float(st1))
+            if led_max_t1 is not None and led_max_t1 >= s1 - 1e-3:
+                am["cu_estimated"] = False
+                am["provisional_cu"] = 0.0
+            else:
+                am["cu_estimated"] = True
+                r_v = am.get("cu_rate") or am.get("rate_delta") or rate_by_aid.get(aid_k)
+                am["provisional_cu"] = _estimate_uncovered_tail_cu(
+                    s0, s1, tot_cu, led_max_t1, rate=r_v, prev_provisional=float(am.get("provisional_cu") or 0.0),
+                )
+        else:
+            am["cu_estimated"] = True
+        res_v = float(am.get("reserved_cu") or 0.0)
+        if res_v > 0.0:
+            am["cu_diff"] = round(tot_cu - res_v, 4)
+        conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am), aid_k))
+
+
+def _settle_cu_delta_in_tx(
+    conn: sqlite3.Connection,
+    pool_id: str,
+    owner: str,
+    *,
+    t0: float,
+    t1: float,
+    delta_cu: float,
+    active_count: int | None,
+    active_recs: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """按余额差分与区间实测权重将 delta_cu 以万分之一 CU 整数守恒拆账至 colab_cu_ledger（不写 usage 表）。"""
+    if round(delta_cu * CU_UNIT_SCALE) <= 0 or t1 <= t0:
+        return []
+    window = _CuWindow()
+    # 1. 收集区间内池内任务尝试（pool_job）：速率、占用区间与已认领集合统一按 (host_id, instance_id) 区分
+    _add_job_weights(conn, pool_id, owner, t0, t1, active_recs, window)
+
+    # 2. 收集区间内池租约空转部分（pool_idle）：按 (host_id, instance_id) 合并租约区间并减去同实例 pool_job 并集时长
+    _add_idle_weights(conn, pool_id, owner, t0, t1, window)
+
+    # 3. 收集区间内池主手动实例或租约释放后仍在线的受管池实例残余时段（按 (host_id, instance_id) 区间去重）
+    _add_remaining_instance_weights(pool_id, owner, active_recs, t0, t1, window)
+
+    # 4. 外部手工会话残差（external，只读保护）：仅比对 t1 时刻在线受控实例数，避免区间内先后运行多机掩盖外部会话
+    _add_external_weights(owner, active_count, window, t0, t1)
+    buckets = window.buckets
+    # 5. 万分之一 CU 整数单位 + 最大余数法严守恒分配
+    allocated = _allocate_cu_units(delta_cu, [b["weight"] for b in buckets])
+
+    inserted: list[dict[str, Any]] = []
+    for b, cu_val in zip(buckets, allocated):
+        if cu_val <= 0:
+            continue
+        conn.execute(
+            "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, attempt_id, "
+            "host_id, cu, weight, rate_est, estimated, meta_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            (
+                pool_id, round(t0, 3), round(t1, 3), b["kind"], b["user"],
+                b["project"], b["job_name"], b["attempt_id"], b["host_id"],
+                cu_val, round(b["weight"], 6), b["rate_est"], _json_dumps({"note": CU_LEDGER_NOTE}),
+            ),
+        )
+        inserted.append({**b, "cu": cu_val, "t0": round(t0, 3), "t1": round(t1, 3), "estimated": True})
+    _refresh_settled_attempts_in_tx(conn, buckets, allocated, t0, t1)
+    return inserted
+
+
+def _merge_provider_metrics(
+    now: float,
+    cur_ps: dict[str, Any],
+    req_t: float,
+    explicit_updated: bool,
+    src: Mapping[str, Any],
+    is_older_sample: bool,
+    merged: dict[str, Any],
+    members: list[str],
+) -> bool:
+    # 合并非余额字段（按独立 metrics_updated 拒绝乱序旧 rate/active 样本；余额与 Drive 互不覆盖）
+    cur_m_t = cur_ps.get("metrics_updated")
+    is_older_metrics = isinstance(cur_m_t, (int, float)) and req_t < float(cur_m_t)
+    allow_clock_reset_metrics = bool(not explicit_updated and now < float(cur_m_t or 0.0) and ("balance" in src))
+    skip_stale_metrics = bool((explicit_updated and (is_older_sample or is_older_metrics)) or (is_older_metrics and not allow_clock_reset_metrics))
+    for k, v in src.items():
+        if k in ("balance", "balance_hwm", "balance_updated", "updated", "metrics_updated"):
+            continue
+        if skip_stale_metrics and k in ("rate", "active", "active_at"):
+            continue
+        if k == "drive_summary":
+            if v is not None:
+                merged["drive_summary"] = normalize_drive_summary(v, members, at=now)
+            else:
+                merged["drive_summary"] = None
+        elif k == "drive":
+            if isinstance(v, Mapping):
+                dv = dict(v)
+                if dv.get("pool_summary") is not None:
+                    norm_ds = normalize_drive_summary(dv["pool_summary"], members, at=now)
+                    dv["pool_summary"] = norm_ds
+                    merged["drive_summary"] = norm_ds
+                merged["drive"] = dv
+            else:
+                merged["drive"] = v
+        else:
+            merged[k] = v
+    return skip_stale_metrics
+
+
+def save_provider_state(
+    owner: str,
+    pstate: dict[str, Any],
+    *,
+    patch: Mapping[str, Any] | None = None,
+    explicit_updated: bool = False,
+    prev_balance: float | None = None,
+    prev_updated: float | None = None,
+    prev_rate: float | None = None,
+    active_recs: Sequence[Mapping[str, Any]] = (),
+    fifo_fn: Callable[[dict[str, Any], float | None, float, float | None, float | None, float], None] | None = None,
+    t: float | None = None,
+) -> dict[str, Any]:
+    """在 SQLite 写事务内读取最新 provider_state，按字段增量合并并按单调高水位余额基准触发 FIFO 与整数守恒拆账（P1-10/P2-06）。"""
+    ensure_migrated()
+    now = util.now() if t is None else float(t)
+    canon_owner = _canonical_user(owner)
+    grant_tol = _cu_grant_tol()
+
+    with DB.colab_write_tx("保存 Colab 池账本与状态") as conn:
+        pid = _ensure_pool_row_in_tx(conn, canon_owner, t=now)
+        m_rows = conn.execute("SELECT user FROM colab_pool_members WHERE pool_id = ?", (pid,)).fetchall()
+        members = [str(r[0]) for r in m_rows] or [canon_owner]
+        row = _provider_row(conn, pid)
+        cur_ps = _json_loads_dict(row[0] if row else "{}")
+
+        # 事务内读取权威高水位余额采样基准（绝不回退，杜绝乱序样本导致 CU 重复入账）
+        cur_hwm_bal = cur_ps.get("balance_hwm", cur_ps.get("balance"))
+        cur_hwm_t = cur_ps.get("balance_updated")
+        if cur_hwm_t is None and cur_hwm_bal is not None and isinstance(cur_ps.get("updated"), (int, float)):
+            cur_hwm_t = float(cur_ps["updated"])
+        cur_rate = cur_ps.get("rate")
+
+        merged: dict[str, Any] = dict(cur_ps)
+        src = patch if patch is not None else pstate
+        has_balance_key = ("balance" in src)
+        req_ts = src.get("updated")
+        req_t = float(req_ts) if isinstance(req_ts, (int, float)) else now
+
+        is_older_sample = isinstance(cur_hwm_t, (int, float)) and req_t < float(cur_hwm_t)
+        is_same_sample = isinstance(cur_hwm_t, (int, float)) and req_t == float(cur_hwm_t)
+
+        # 判断余额样本是否推进高水位结算基准；显式传 {"balance": None} 保留清空展示态语义（不动 balance_hwm 且不生成虚假账本）
+        balance_settled = False
+        delta_cu = 0.0
+        settle_t0: float | None = None
+        if has_balance_key and src["balance"] is None:
+            if not (explicit_updated and is_older_sample):
+                merged["balance"] = None
+        elif has_balance_key and src["balance"] is not None:
+            new_bal_f = float(src["balance"])
+            if not is_older_sample and not is_same_sample:
+                balance_settled = True
+                if isinstance(cur_hwm_bal, (int, float)) and isinstance(cur_hwm_t, (int, float)) and req_t > float(cur_hwm_t):
+                    settle_t0 = float(cur_hwm_t)
+                    if new_bal_f < float(cur_hwm_bal):
+                        delta_cu = float(cur_hwm_bal) - new_bal_f
+                    elif new_bal_f > float(cur_hwm_bal) + grant_tol:
+                        req_rate = src.get("rate") if isinstance(src.get("rate"), (int, float)) else cur_rate
+                        eff_r = min(float(req_rate or 0.0), float(cur_rate or 0.0))
+                        delta_cu = eff_r * (req_t - float(cur_hwm_t)) / 3600.0
+                merged["balance"] = new_bal_f
+                merged["balance_hwm"] = new_bal_f
+                merged["balance_updated"] = req_t
+            elif is_older_sample and not explicit_updated and now < float(cur_hwm_t or 0.0):
+                # 仅当调用方未传显式 updated 且直接以更早墙钟 t 重置展示态时同步展示值，但高水位基准仍不回退
+                merged["balance"] = new_bal_f
+
+        skip_stale_metrics = _merge_provider_metrics(now, cur_ps, req_t, explicit_updated, src, is_older_sample, merged, members)
+
+        # 仅在有效推进高水位的余额变化时同步推进 FIFO 账本（与按人拆账共享同一有效余额样本）
+        if balance_settled and fifo_fn is not None:
+            fifo_fn(
+                merged,
+                float(cur_hwm_bal) if isinstance(cur_hwm_bal, (int, float)) else None,
+                float(cast(float, merged["balance"])),
+                float(cur_hwm_t) if isinstance(cur_hwm_t, (int, float)) else None,
+                float(cur_rate) if isinstance(cur_rate, (int, float)) else None,
+                req_t,
+            )
+
+        if ("active" in src or "rate" in src) and not skip_stale_metrics:
+            cur_m_upd = merged.get("metrics_updated")
+            if not isinstance(cur_m_upd, (int, float)) or req_t >= float(cur_m_upd):
+                merged["metrics_updated"] = req_t
+
+        cur_u = merged.get("updated")
+        if not skip_stale_metrics:
+            if is_older_sample and not explicit_updated and now < float(cur_hwm_t or 0.0):
+                merged["updated"] = req_t
+            elif balance_settled or ("active" in src) or ("rate" in src) or (cur_u is None):
+                if not isinstance(cur_u, (int, float)) or req_t > float(cur_u):
+                    merged["updated"] = req_t
+
+        pending_spans = [
+            dict(x) for x in (merged.get("pending_inst_spans") or ())
+            if isinstance(x, Mapping) and x.get("host_id")
+        ]
+        # 余额推进高水位结算后自动裁剪已完全 <= req_t 的待结算实例区间（零 Schema 变更）
+        if balance_settled:
+            kept_spans = [
+                sp for sp in pending_spans
+                if not isinstance(sp.get("ended_at"), (int, float)) or float(sp["ended_at"]) > req_t
+            ]
+            if kept_spans:
+                merged["pending_inst_spans"] = kept_spans[-200:]
+            else:
+                merged.pop("pending_inst_spans", None)
+
+        synced_ps, _ = _sync_pstate_drive_views(merged, members)
+        _write_provider_state_in_tx(conn, pid, synced_ps, updated_at=now)
+
+        if balance_settled and settle_t0 is not None and delta_cu > 0:
+            new_act = synced_ps.get("active")
+            combined_recs: list[Mapping[str, Any]] = list(active_recs)
+            if pending_spans:
+                combined_recs.extend(pending_spans)
+            _settle_cu_delta_in_tx(
+                conn, pid, canon_owner,
+                t0=settle_t0, t1=req_t,
+                delta_cu=delta_cu,
+                active_count=int(new_act) if isinstance(new_act, int) else None,
+                active_recs=combined_recs,
+            )
+        if balance_settled:
+            _clear_covered_provisional_in_tx(conn, pid, req_t)
+        DB.colab_bump_gen(conn, kind="balance")
+    return synced_ps
+
+
+def record_ended_instance(
+    owner: str,
+    span: Mapping[str, Any] | None,
+    *,
+    last_ended_at: float | None = None,
+    create_if_missing: bool = False,
+    t: float | None = None,
+) -> None:
+    """持久化已结束/将清理/被替换的临时实例计费区间与 last_ended_at（备机静默跳过、零 Schema 变更，R3 P2-2）。"""
+    if not LS.primary():
+        return
+    if not isinstance(owner, str) or not USER_ID_RE.fullmatch(owner):
+        return
+    ensure_migrated()
+    now = util.now() if t is None else float(t)
+    canon_owner = _canonical_user(owner)
+    pid = colab_pool_id(canon_owner)
+
+    with DB.colab_write_tx("记录已结束临时实例待结算计费区间") as conn:
+        row = _provider_row(conn, pid)
+        if row is None:
+            if not create_if_missing:
+                return
+            _ensure_pool_row_in_tx(conn, canon_owner, t=now)
+            row = _provider_row(conn, pid)
+        cur_ps = _json_loads_dict(row[0] if row else "{}")
+        changed = False
+
+        if isinstance(last_ended_at, (int, float)) and not isinstance(last_ended_at, bool):
+            et = round(float(last_ended_at), 3)
+            prev_end = cur_ps.get("last_ended_at")
+            if not isinstance(prev_end, (int, float)) or et > float(prev_end):
+                cur_ps["last_ended_at"] = et
+                changed = True
+
+        if isinstance(span, Mapping):
+            hid = str(span.get("host_id") or "")
+            iid = str(span.get("instance_id") or "")
+            s0 = span.get("started_at")
+            e1 = span.get("ended_at")
+            if (
+                hid
+                and isinstance(s0, (int, float)) and not isinstance(s0, bool)
+                and isinstance(e1, (int, float)) and not isinstance(e1, bool)
+            ):
+                s0_f = round(float(s0), 3)
+                e1_f = round(float(e1), 3)
+                cur_hwm_t = cur_ps.get("balance_updated")
+                if e1_f > s0_f and (not isinstance(cur_hwm_t, (int, float)) or e1_f > float(cur_hwm_t)):
+                    cr = span.get("cu_rate")
+                    cu_r = round(float(cr), 4) if isinstance(cr, (int, float)) and not isinstance(cr, bool) and cr > 0 else None
+                    entry: dict[str, Any] = {
+                        "host_id": hid,
+                        "instance_id": iid,
+                        "project": str(span.get("project") or "") or None,
+                        "colab_pool": str(span.get("colab_pool") or "") or None,
+                        "billing_kind": str(span.get("billing_kind") or "") or None,
+                        "started_at": s0_f,
+                        "ended_at": e1_f,
+                        "cu_rate": cu_r,
+                        "state": "down",
+                    }
+                    raw_list = [dict(x) for x in (cur_ps.get("pending_inst_spans") or ()) if isinstance(x, Mapping) and x.get("host_id")]
+                    # 裁剪已完全落在最新余额高水位之前的旧区间
+                    if isinstance(cur_hwm_t, (int, float)):
+                        raw_list = [
+                            x for x in raw_list
+                            if not isinstance(x.get("ended_at"), (int, float)) or float(x["ended_at"]) > float(cur_hwm_t)
+                        ]
+                    merged_hit = False
+                    for idx, ex in enumerate(raw_list):
+                        if str(ex.get("host_id") or "") == hid and str(ex.get("instance_id") or "") == iid:
+                            ex_s0 = float(ex.get("started_at") or s0_f)
+                            ex_e1 = float(ex.get("ended_at") or e1_f)
+                            ex["started_at"] = round(min(ex_s0, s0_f), 3)
+                            ex["ended_at"] = round(max(ex_e1, e1_f), 3)
+                            if cu_r is not None:
+                                ex["cu_rate"] = cu_r
+                            if entry["colab_pool"]:
+                                ex["colab_pool"] = entry["colab_pool"]
+                            if entry["billing_kind"]:
+                                ex["billing_kind"] = entry["billing_kind"]
+                            raw_list[idx] = ex
+                            merged_hit = True
+                            break
+                    if not merged_hit:
+                        raw_list.append(entry)
+                    cur_ps["pending_inst_spans"] = raw_list[-200:]
+                    changed = True
+
+        if changed:
+            _write_provider_state_in_tx(conn, pid, cur_ps, updated_at=now)
+            DB.colab_bump_gen(conn, kind="balance")
+
+
+def _resolve_effective_cu_rate(
+    accel: object,
+    *,
+    cu_rate: object = None,
+    rate_delta: object = None,
+    spec_rates: dict[str, float] | None = None,
+) -> tuple[float | None, str]:
+    """统一复用 ephemeral.effective_cu_rate 解析有效 CU/hr 速率与来源（唯一实现，P1-H / P2-04；无观测速率绝不伪造）。"""
+    from .. import ephemeral as EP
+    hd: dict[str, Any] = {}
+    if accel:
+        hd["accel"] = str(accel)
+    if isinstance(cu_rate, (int, float)) and not isinstance(cu_rate, bool) and math.isfinite(float(cu_rate)) and float(cu_rate) > 0:
+        hd["cu_rate"] = float(cu_rate)
+        r, _ = EP.effective_cu_rate(hd, spec_rates=spec_rates)
+        return r, "reported"
+    eff_specs = dict(spec_rates or {})
+    if isinstance(rate_delta, (int, float)) and not isinstance(rate_delta, bool) and math.isfinite(float(rate_delta)) and float(rate_delta) > 0:
+        if accel:
+            eff_specs.setdefault(str(accel), float(rate_delta))
+            eff_specs.setdefault(_ACCEL_CANON.get(str(accel).strip().lower(), str(accel).strip().upper()), float(rate_delta))
+        else:
+            return float(rate_delta), "spec_observed"
+    r, _ = EP.effective_cu_rate(hd, spec_rates=eff_specs or None)
+    if r is None and isinstance(rate_delta, (int, float)) and not isinstance(rate_delta, bool) and math.isfinite(float(rate_delta)) and float(rate_delta) > 0:
+        return float(rate_delta), "spec_observed"
+    return (r, "spec_observed") if r is not None else (None, "unknown")
+
+
+def _pool_defaults_in_conn(conn: sqlite3.Connection, pid: str) -> tuple[int, float | None, int]:
+    """读取池级默认超时（分钟）、默认单任务 CU 上限与空闲释放秒数（P2-04）。"""
+    row = conn.execute(
+        "SELECT default_timeout_min, default_max_cu, idle_release_s FROM colab_pools WHERE pool_id = ?",
+        (pid,),
+    ).fetchone()
+    if row is None:
+        return DEFAULT_TIMEOUT_MIN, None, DEFAULT_IDLE_RELEASE_S
+    def_tm = int(row[0]) if row[0] is not None and int(row[0]) > 0 else DEFAULT_TIMEOUT_MIN
+    def_cu = float(row[1]) if isinstance(row[1], (int, float)) and float(row[1]) > 0 else None
+    idle_s = int(row[2]) if row[2] is not None else DEFAULT_IDLE_RELEASE_S
+    return def_tm, def_cu, idle_s
+
+
+def _effective_job_limits(
+    hints: Mapping[str, Any] | None,
+    *,
+    default_timeout_min: int | float | None = None,
+    default_max_cu: float | None = None,
+) -> tuple[float | None, float | None]:
+    """合并任务行尾提示与池默认配置（任务显式提示优先，缺失时继承池默认值，P2-04）。"""
+    h = hints if isinstance(hints, Mapping) else {}
+    raw_tm = h.get("timeout_min")
+    if isinstance(raw_tm, (int, float)) and not isinstance(raw_tm, bool) and math.isfinite(float(raw_tm)) and float(raw_tm) > 0:
+        tm_v: float | None = float(raw_tm)
+    elif isinstance(default_timeout_min, (int, float)) and not isinstance(default_timeout_min, bool) and float(default_timeout_min) > 0:
+        tm_v = float(default_timeout_min)
+    else:
+        tm_v = None
+    cu_v = _job_max_cu(h)
+    if cu_v is None and isinstance(default_max_cu, (int, float)) and not isinstance(default_max_cu, bool) and math.isfinite(float(default_max_cu)) and float(default_max_cu) > 0:
+        cu_v = float(default_max_cu)
+    return tm_v, cu_v
+
+
+def _pool_balance_cu_in_conn(conn: sqlite3.Connection, pid: str) -> float | None:
+    row = _provider_row(conn, pid)
+    if row is None:
+        return None
+    ps = _json_loads_dict(row[0])
+    bal = ps.get("balance")
+    if isinstance(bal, (int, float)) and not isinstance(bal, bool) and math.isfinite(float(bal)) and float(bal) >= 0.0:
+        return float(bal)
+    return None
+
+
+def _reserved_cu_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+    now: float,
+    *,
+    grab: Mapping[str, Any] | None = None,
+    exclude_attempt_id: str | None = None,
+    exclude_task_ids: set[str] | frozenset[str] = frozenset(),
+) -> float:
+    """汇总当前池内所有并发预留 CU（活跃/释放中租约 + 在途抢卡任务 new 预留，P1-08）。"""
+    rows = conn.execute(
+        "SELECT attempt_id, meta_json FROM colab_leases WHERE pool_id = ? "
+        "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
+        (pid, now),
+    ).fetchall()
+    total = 0.0
+    for aid, mjson in rows:
+        if exclude_attempt_id and aid and str(aid) == exclude_attempt_id:
+            continue
+        meta = _json_loads_dict(mjson)
+        rcu = meta.get("reserved_cu")
+        if isinstance(rcu, (int, float)) and not isinstance(rcu, bool) and math.isfinite(float(rcu)) and float(rcu) > 0.0:
+            total += float(rcu)
+    eff_grab = grab
+    bal_updated: float | None = None
+    has_balance = False
+    prow = _provider_row(conn, pid)
+    if prow is not None:
+        ps_d = _json_loads_dict(prow[0])
+        if eff_grab is None:
+            eff_grab = _norm_colab_grab(ps_d.get("grab"))
+        has_balance = isinstance(ps_d.get("balance"), (int, float)) and not isinstance(ps_d.get("balance"), bool)
+        # 仅以真实余额刷新时间戳 balance_updated 判定对账边界（绝不以仅更新 rate/active 的 updated 误清暂估占用）
+        bu = ps_d.get("balance_updated")
+        if isinstance(bu, (int, float)) and not isinstance(bu, bool):
+            bal_updated = float(bu)
+        elif has_balance:
+            bal_updated = 0.0
+    if isinstance(eff_grab, Mapping):
+        for gt in eff_grab.get("tasks") or []:
+            if not isinstance(gt, Mapping):
+                continue
+            if str(gt.get("status") or "") not in ("submitting", "running", "handoff", "needs_reconcile"):
+                continue
+            if exclude_task_ids and str(gt.get("id") or "") in exclude_task_ids:
+                continue
+            att = _mapping_or_empty(gt.get("attempt"))
+            if att.get("refused"):
+                continue
+            rcu = att.get("reserved_cu")
+            if isinstance(rcu, (int, float)) and not isinstance(rcu, bool) and math.isfinite(float(rcu)) and float(rcu) > 0.0:
+                total += float(rcu)
+    # 余额滞后期间，将尚未被真实余额差分对账的近期已结案 attempt 的 provisional_cu 保留为占用，防基于旧余额超订
+    if bal_updated is not None:
+        unrec_rows = conn.execute(
+            "SELECT attempt_id, meta_json FROM colab_attempts "
+            "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed', 'unknown') AND end_ts IS NOT NULL AND end_ts > ?",
+            (pid, bal_updated + 1e-3),
+        ).fetchall()
+        for u_aid, u_mjson in unrec_rows:
+            if exclude_attempt_id and str(u_aid) == exclude_attempt_id:
+                continue
+            um = _json_loads_dict(u_mjson)
+            if um.get("cu_estimated") is True:
+                pcu = um.get("provisional_cu")
+                if isinstance(pcu, (int, float)) and not isinstance(pcu, bool) and math.isfinite(float(pcu)) and float(pcu) > 0.0:
+                    total += float(pcu)
+    return round(total, 6)
+
+
+def _job_max_cu(hints: Mapping[str, Any] | None) -> float | None:
+    if not isinstance(hints, Mapping):
+        return None
+    raw = hints.get("max_cu")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and float(raw) > 0.0:
+        return float(raw)
+    return None
+
+
+def _reserve_cu_check_in_conn(
+    conn: sqlite3.Connection,
+    pid: str,
+    max_cu: float | None,
+    now: float,
+    *,
+    grab: Mapping[str, Any] | None = None,
+    exclude_attempt_id: str | None = None,
+    exclude_task_ids: set[str] | frozenset[str] = frozenset(),
+    balance_cu: Any = _UNSET_BAL,
+    reserved_cu: float | None = None,
+) -> tuple[bool, float, str]:
+    """分配/绑定/抢卡前做并发 CU 余额预留防超订（支持候选筛选单次预取防 N+1 查询，#1171 / P1-08 / P2-02）。"""
+    if max_cu is None or max_cu <= 0.0:
+        return True, 0.0, ""
+    need = round(float(max_cu), 4)
+    bal = _pool_balance_cu_in_conn(conn, pid) if balance_cu is _UNSET_BAL else balance_cu
+    if bal is not None:
+        reserved = (
+            float(reserved_cu)
+            if reserved_cu is not None
+            else _reserved_cu_in_conn(conn, pid, now, grab=grab, exclude_attempt_id=exclude_attempt_id, exclude_task_ids=exclude_task_ids)
+        )
+        avail = max(0.0, float(bal) - reserved)
+        if avail + 1e-6 < need:
+            return False, 0.0, f"Colab 池 {pid} 可用 CU 余额不足（可用 {avail:.2f} < 需预留 {need:.2f}，池余额 {float(bal):.2f}，已并发预留 {reserved:.2f}）"
+    return True, need, ""
+
+
+def _reconcile_attempt_cu_in_tx(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+    *,
+    now: float,
+    actual_cu: float | None = None,
+) -> dict[str, Any]:
+    """尝试结束时做 CU 对账（P1-09）：
+    - 严禁将终态暂估值写入 colab_cu_ledger（避免与后续余额差分拆账重复累计，破坏万分之一 CU 整数守恒）；
+    - 实测账本已覆盖则记为最终 reconciled_cu；尚无实测账本时仅把 provisional_cu 存于 attempt.meta_json，待余额差分同步自动覆盖。"""
+    row = conn.execute(
+        "SELECT pool_id, project, job_name, host_id, submitted_by, start_ts, end_ts, meta_json "
+        "FROM colab_attempts WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        return {}
+    pid, proj, jname, hid, sub, st0, st1, mjson = row
+    meta = _json_loads_dict(mjson)
+    s0 = float(st0 or now)
+    s1 = max(s0, float(st1 or now))
+    led_row = conn.execute(
+        "SELECT COALESCE(SUM(cu), 0.0), MAX(t1) FROM colab_cu_ledger WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+    ledger_cu = float(led_row[0] or 0.0) if led_row else 0.0
+    ledger_t1 = float(led_row[1]) if (led_row and led_row[1] is not None) else None
+    rate = meta.get("cu_rate") or meta.get("rate_delta")
+    rate_f = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and float(rate) > 0 else None
+    est_cu = round(((s1 - s0) / 3600.0) * rate_f, 4) if rate_f else 0.0
+    if isinstance(actual_cu, (int, float)) and not isinstance(actual_cu, bool) and math.isfinite(float(actual_cu)) and float(actual_cu) >= 0:
+        reconciled = round(float(actual_cu), 4)
+        provisional_tail = 0.0
+        estimated_flag = False
+    elif ledger_cu > 0.0 and ledger_t1 is not None and ledger_t1 >= s1 - 1e-3:
+        reconciled = round(ledger_cu, 4)
+        provisional_tail = 0.0
+        estimated_flag = False
+    elif ledger_cu > 0.0:
+        # P1-H / P2：复用唯一尾段暂估函数，确保「先部分到账再结束」与「先结束再部分到账」口径 100% 一致
+        reconciled = round(ledger_cu, 4)
+        provisional_tail = _estimate_uncovered_tail_cu(
+            s0, s1, ledger_cu, ledger_t1, rate=rate_f, prev_provisional=float(meta.get("provisional_cu") or 0.0),
+        )
+        estimated_flag = True
+    else:
+        reconciled = est_cu
+        provisional_tail = est_cu
+        estimated_flag = True
+    reserved = float(meta.get("reserved_cu") or 0.0)
+    if reconciled > 0.0 or reserved > 0.0 or meta.get("max_cu"):
+        meta["provisional_cu"] = provisional_tail
+        meta["reconciled_cu"] = reconciled
+        meta["cu_estimated"] = estimated_flag
+        meta["reconciled_at"] = round(now, 3)
+        if reserved > 0.0:
+            meta["cu_diff"] = round(reconciled - reserved, 4)
+        conn.execute(
+            "UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?",
+            (_json_dumps(meta), attempt_id),
+        )
+    return {"reconciled_cu": reconciled, "provisional_cu": provisional_tail, "cu_estimated": estimated_flag, "reserved_cu": reserved, "max_cu": meta.get("max_cu")}

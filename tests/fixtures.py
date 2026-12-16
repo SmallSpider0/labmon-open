@@ -501,8 +501,6 @@ def board(case, scopes=("project",), name: str = "boss", role: str = "admin"):
     """起一个临时看板服务（serve.Server，绑 127.0.0.1 的随机端口；不起采集线程：Project.start 换成空的；服务日志不打到标准输出），
     写 client.toml（LABMON_CLIENT）指向它，LABMON_TOKEN 是 name 的令牌（作用域 scopes）。用例里的 labmon 命令（__main__.main、projsync）都连它。
     要在 LABMON_STATE 指到临时目录后用；用例结束时停掉。返回 Server（sync() 按登记加载项目）。"""
-    import shutil
-    import tempfile
     import threading
     from unittest import mock
     from labmon import serve as SV

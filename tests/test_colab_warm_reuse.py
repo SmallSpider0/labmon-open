@@ -476,6 +476,32 @@ class TestEphemeralAgentWarmReuse(LargeTest):
 class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
     """服务端 3+ 成员热卡复用、max_cu 预留止损对账、保卡/释卡 4 态反馈与在线尾日志。"""
 
+    def test_repeated_reset_blocked_during_release_keeps_stop_identity(self):
+        """已登记停卡后，同代重置阻塞回执不能再生成停卡命令。"""
+        now = 1796000000.0
+        _setup_pool_env(self, now=now)
+        pid, hid, iid = "colab:alice", "labmon-pool-demo", "inst-demo"
+        rec = _register_online_pool_card(hid, iid, now=now)
+        with DB.colab_write_tx("准备重置中的热卡") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+            state = json.loads(row[0])
+            grab = state["grab"]
+            grab["warm_cards"][hid].update(
+                state="resetting", lease_gen=3, reset_gen=3, reset_attempt_id="a", reset_lease_id="l",
+            )
+            CLP._save_grab_in_tx(conn, pid, state, grab, now)
+        rec["pool_lease"] = {
+            "warm_state": "reset_blocked", "stage": "exited", "lease_gen": 3, "attempt_id": "a", "lease_id": "l",
+        }
+        with mock.patch.object(CLP, "flush_pool_side_effects") as flush:
+            first = CLP._reconcile_pool_lease_sync(pid, hid, iid, rec, now + 1)
+            self.assertTrue(first["blocked_releasing"])
+            before = CLP.get_provider_state("alice")["grab"]
+            repeat = CLP._reconcile_pool_lease_sync(pid, hid, iid, rec, now + 2)
+            self.assertNotIn("blocked_releasing", repeat)
+            self.assertEqual(CLP.get_provider_state("alice")["grab"], before)
+            flush.assert_called_once_with(pid, t=now + 1)
+
     def test_three_members_warm_reuse_dynamic_auth_and_reset_blocked_release(self):
         now = 1796000000.0
         _, alice, bob, charlie, _ = _setup_pool_env(self, now=now)
@@ -836,7 +862,7 @@ class TestRedteamP1AndP2Closures(MediumTest):
         CLP.queue_new(alice, "proj-a", "colab:alice", "jobs.txt", t=now)
         CLP.queue_add(alice, "proj-a", "colab:alice", "jobs.txt", ["jb1|echo 1 # max_cu=2", "jrq|echo 2", "jkp|echo 3"], t=now)
         # P1-10：预算止损首次派发失败后任务进 stopping，下一轮继续按 attempt_id 重试
-        a1 = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jb1", host_id="h-b1", instance_id="i-b1", cu_rate=12.0, t=now)
+        CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "jb1", host_id="h-b1", instance_id="i-b1", cu_rate=12.0, t=now)
         r1 = CLP.check_cu_budgets("colab:alice", t=now + 600, dispatch_fn=lambda h, o, p: {"ok": False, "error": "timeout"})
         self.assertFalse(r1["stopped"][0]["kill_ok"])
         r2 = CLP.check_cu_budgets("colab:alice", t=now + 610, dispatch_fn=lambda h, o, p: {"ok": True, "data": {"stage": "cleaned", "warm_state": "warm_idle"}})

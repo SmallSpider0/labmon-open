@@ -7,6 +7,7 @@ import plistlib
 import random
 import ssl
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from labmon import agent as AG
@@ -20,7 +21,6 @@ from labmon import store as DB
 from labmon import ephemeral as EP
 from labmon import lease as LS
 from labmon import projects as PJ
-from labmon import serve as S
 from labmon import users as U
 from labmon.state import write_atomic
 from tests import fixtures
@@ -213,7 +213,8 @@ class ColabGrabStateMachineTest(MediumTest):
         _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run1 | python train.py", alice, t=T0)
         rng = random.Random(7)
         d1 = CLP.colab_grab_tick(pid, t=T0, rng=rng)["pools"][pid]["dispatched"][0]
-        op1, sname = d1["op_id"], d1["session_name"]
+        self.assertTrue(d1["op_id"])
+        sname = d1["session_name"]
 
         # 模拟回执丢失超时 → 冻结 needs_reconcile 且后续 tick 绝不重开第二张卡
         CLP.handle_provider_heartbeat(pid, {"reconciled": False, "sessions": []}, provider_id="p1", t=T0 + 200, rng=rng)

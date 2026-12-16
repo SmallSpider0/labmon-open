@@ -75,7 +75,7 @@ shared = ["{self.d}"]
 
     def overview(self, *, online):
         by = {h["id"]: h for h in CF.active_hosts() if h["id"] in {"srv-a", "srv-b"}}
-        old = ST.snapshot()
+        ST.snapshot()
         st = json.loads(self.status_file.read_text()) if online else None
         hosts = [host_entry(h, st if hid == "srv-a" else fake_status(host=hid),
                             err="模拟连接失败" if not online and hid == "srv-a" else None) for hid, h in by.items()]
