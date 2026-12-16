@@ -117,6 +117,7 @@ EVENT_KINDS = {
     "notify": ("系统推送", "mute", "notify"),                             # 系统与测试推送审计（sent/suppressed/failed，30 天保留，#812）
     "session_notify": ("会话推送", "mute", "notify"),                     # 实验会话主动推送审计（含发出、策略拦截、429 限流与失败，30 天保留，#370/#812）
     "report_triage": ("报告处置", "mute", "board"),                        # 管理员标定问题报告处置回执的审计（#379）
+    "admin_tell": ("定向提醒", "mute", "board"),                           # 管理员经 /api/admin/tell 向实验会话发送定向提醒（#1196）
 }
 
 

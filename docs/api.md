@@ -120,6 +120,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/admin/deploy` | `deploy`，只给管理员，只在内网入口（支持可选 `?diag=1` 按需返回轻量只读进程自诊） |
 | `GET /api/admin/backup`（冷备，回 `.tar.gz`） | `backup`，只给管理员，只在内网入口 |
 | `POST /api/admin/deploy`、`/api/deploy/tell` | `deploy`，只给管理员，只在内网入口（`/api/deploy/tell` 仅主服务可写，备用看板回 409） |
+| `POST /api/admin/tell` | `admin`，只给管理员（管理员令牌或管理员浏览器会话，仅主服务可写，备用看板回 409）；向指定活跃项目实验会话发送定向提醒 |
 | `GET /api/reports`、`POST /api/report/triage`、`POST /api/report/fixed`（[问题报告](#问题报告)） | `reports`，只给管理员（`admin` 令牌与管理员浏览器会话兼容；仅主服务可用，备用看板回 409 `standby`） |
 | `POST /api/report/deployed`（[问题报告](#问题报告)） | `deploy`，只给管理员，只在内网入口（仅主服务可写，备用看板回 409 `standby`） |
 | `POST /api/worker/start` | 双路径鉴权（`own="worker_ctrl"`）：管理员须在内网入口且具 `deploy`（或 `admin`）作用域（公网回 404），且对个人主机经 `users.need_host_manage` 严格仅放行机主本人（被共享管理员同样 403）；普通用户可用 `project` 令牌或浏览器会话对本人名下独立外部主机（`users.need_external_host`）自助启动 worker（不限内网/公网入口），非本人主机/集群机/公共固定机一律 403；仅主服务可写（备用回 409） |
@@ -276,6 +277,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/admin/deploy[?diag=1]` | `{"commit"（在跑的）, "started", "head"（checkout 现在的）, "busy"（正在做平台操作的服务器）, "tracebacks"（这次启动以来服务日志里每个 Traceback 的异常行）}`；仅在内网入口可用（`admin=True, lan=True`）。默认无参数时响应与开销完全不变；仅传入 `?diag=1` 时额外附加只读自诊字段 `diag`（`rss_mb`、`rss_anon_mb`、`rss_file_mb`、`heap_mb`、`arena_count`、`arena_mb`、`arena_dirty_mb`（Linux 按需流式解析 `/proc/self/status` 与 `/proc/self/smaps` 的匿名内存、主堆 `[heap]` 与 64 MiB 对齐 arena 统计，全脱敏不含地址/路径，非 Linux 为 `null`）、`malloc_arena_max`（进程 `MALLOC_ARENA_MAX` 环境变量值，未设为 `null`）、`malloc_trim`（`supported`/`calls`/`trimmed`/`gc_runs`/`last_at`/`last_released` 运行态摘要）、`gc_counts`、`threads`（活跃线程名/ID/daemon/Linux 累计 CPU 秒数与最多 4 帧 `文件名:行号 函数名`，不含局部变量值）、`caches`（`rows`/`snap`/`sqlite`（内置 SQLite `labmon.db` 存在态、体积、WAL 模式与四表行数）/`disk_view`/`serve` 各缓存与存储摘要）、`top_files`（状态根目录前 15 个最大文件的相对路径与 MiB，跳过符号链接与 `*.lock`，不读文件内容），绝不暴露任何密钥/凭据） |
 | `POST /api/admin/deploy {"bundle": git bundle 的 base64}` | `{"old", "new", "commits", "files", "restart", "worker", "msg"}`；不部署回 409 与原因 |
 | `POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}` | `{"notified", "skipped", "text", "msg"}`：部署验收通过后经 `records.tell(pid, "deploy", text, src="部署")` 通知未归档活跃项目（`projects` 指定时仅发指定活跃项目）并唤醒全局采集；仅主服务可写，备用看板回 409 |
+| `POST /api/admin/tell {"project", "msg"}` | `{"ok": true, "project", "msg"}`：管理员向指定活跃项目（未找到或已归档回 404）的实验会话发送定向提醒（`msg` 去首尾空白后 1..1000 字且不含 `\x00`，非法回 400），经 `records.tell(project, "admin", msg, src="管理员（<账号>）")` 落盘并立即唤醒目标项目与全局采集，同时记入 `admin_tell` 审计事件；仅主服务可写，备用看板回 409；对应命令行 `labmon tell <project> <msg...>` |
 | `POST /api/report/deployed {"before"}` | `{"rc", "advanced", "pending", "stale", "out"}`：核对全部通过后把 `before` 之前已修复的问题报告推进为已部署并告诉报告人（[问题报告](#问题报告)）；仅主服务 |
 | `POST /api/worker/start {"host"}` | `{"rc", "out", "err"}`：拉起这台的 worker（推上去的是 checkout 里 main 上已提交的版本）；`labmon worker start` 与部署脚本（本机、远端模式）都经它 |
 
