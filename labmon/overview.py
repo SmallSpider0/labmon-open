@@ -28,7 +28,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, NotRequired, Protocol, Sequence, TypedDict, cast
 
 from . import agent as AG
 from . import borrow as B
@@ -60,7 +60,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets  # pyright: ignore[reportGeneralTypeIssues]  worker 门面由 _EXPORTS 动态导出
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
 if TYPE_CHECKING:
@@ -1613,13 +1613,16 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             if hp:
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
                 CP.attach_caps(e, pool_map=pm)
+        hosts, _ = strip_paused_stuck(hosts, sw=sw)
         pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm)
     except ConfigError as ex:
+        hosts, _ = strip_paused_stuck(hosts, sw=sw)
         msg = f"共有算力池配置错误：{ex}"
         notices.append(msg)
         notice_groups.setdefault("fleet_ops", []).append(msg)
         pool_data = {"error": str(ex), "pools": []}
     except Exception as ex:  # noqa: BLE001
+        hosts, _ = strip_paused_stuck(hosts, sw=sw)
         msg = f"共有算力池调度出错：{ex}"
         notices.append(msg)
         notice_groups.setdefault("fleet_ops", []).append(msg)
@@ -1899,6 +1902,247 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
             "crank_n": crank_n, "pool_only": bool(sh.get("pool")), "projects": out,
             **({"_arch_comp": arch_comp} if arch_comp else {}),
             **({"_corrupt_pks": corrupt_pks} if corrupt_pks else {})}
+
+
+def is_paused_stuck_reason(reason: object, *, stuck_dep: object = None) -> bool:
+    """判断一条推演 stuck 原因是否属于「领清单主机无容量 / 被临时指令挡住」的 fallback（#1200）。
+    若存在 stuck_dep（依赖/占位/成组阻塞）或属于其他真实失败/缺估时/放不下原因，一律返回 False，不误删真实告警。"""
+    if stuck_dep or not isinstance(reason, str) or not reason:
+        return False
+    return ("领这条共享清单的主机都没报能接多少" in reason) or ("都被临时指令挡住" in reason)
+
+
+def _host_online_for_pause(h: Mapping[str, Any]) -> bool:
+    return not (
+        h.get("returned")
+        or h.get("error")
+        or h.get("status_error")
+        or h.get("lan_off")
+        or h.get("stale")
+        or h.get("worker_up") is False
+    )
+
+
+def _host_consumes_pool(h: Mapping[str, Any], shared: str, project: str) -> bool:
+    """判断主机 h 是否正在消费共享池/域 shared（并允许 project，#1200）：
+    status 含 shared_pools / shared_pool 时严格复用唯一实现 worker.pure.consumes()；
+    仅在已裁剪视图或旧快照缺少这两字段时，按 pool_id / share.pool / 非 drain shared_lists / plan.lanes 回退。"""
+    st = h.get("status")
+    if isinstance(st, Mapping) and (
+        isinstance(st.get("shared_pools"), (list, tuple, set, frozenset))
+        or isinstance(st.get("shared_pool"), str)
+    ):
+        return bool(consumes(st, shared, project))
+    if h.get("pool_id") == shared:
+        return True
+    if not isinstance(st, Mapping):
+        return False
+    if isinstance(st.get("share"), Mapping) and st["share"].get("pool") == shared:
+        return True
+    if any(isinstance(sl, Mapping) and not sl.get("drain") and sl.get("pool") == shared
+           for sl in (st.get("shared_lists") or ())):
+        return True
+    return any(isinstance(ln, Mapping) and ln.get("shared") == shared
+               for ln in ((st.get("plan") or {}).get("lanes") or ()))
+
+
+def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
+                 sw: Mapping[str, Any] | None = None,
+                 sched_data: Mapping[str, Any] | None = None) -> tuple[set[str], dict[str, set[str]]]:
+    """提取当前无期限主动 pause 覆盖生效态：(全主机无期限暂停项目集, {项目: 无期限暂停主机集})（#1200）。
+    - 带有限 until（即将自动恢复）或 once=True 的暂停不纳入，确保保留真实告警；
+    - 离线/过期主机（worker_up=False / lan_off / status_error / stale / error / returned）快照不参与 overrides 与摘要回填，防止旧 global=True 重新声明全局暂停；
+    - 当 sw 已传入（或 sched_data 已包含该项目摘要）时，以当前全局配置/摘要为准，不从主机旧 global=True 覆盖误提升。"""
+    global_paused: set[str] = set()
+    host_paused: dict[str, set[str]] = {}
+    timed_host_paused: dict[str, set[str]] = {}
+    once_host_paused: dict[str, set[str]] = {}
+    offline_hosts: set[str] = set()
+    sw_given = isinstance(sw, Mapping)
+    if sw_given:
+        raw_p = sw.get("pause")
+        if isinstance(raw_p, Mapping):
+            for pid, until in raw_p.items():
+                if pid and until is None:
+                    global_paused.add(str(pid))
+    sched_known: set[str] = set()
+    if isinstance(sched_data, Mapping):
+        for sp in sched_data.get("projects") or ():
+            if isinstance(sp, Mapping) and sp.get("id"):
+                sched_known.add(str(sp["id"]))
+    for h in hosts or ():
+        if not isinstance(h, Mapping):
+            continue
+        hid = str(h.get("id") or "")
+        if not _host_online_for_pause(h):
+            if hid:
+                offline_hosts.add(hid)
+            continue
+        st = h.get("status")
+        if not isinstance(st, Mapping):
+            continue
+        for o in st.get("overrides") or ():
+            if not isinstance(o, Mapping) or o.get("kind") != "pause":
+                continue
+            tgt = o.get("target")
+            if not tgt:
+                continue
+            pid = str(tgt)
+            if o.get("once"):
+                if hid:
+                    once_host_paused.setdefault(pid, set()).add(hid)
+                continue
+            is_global = bool(o.get("global"))
+            if is_global and (sw_given or pid in sched_known):
+                continue
+            if o.get("until") is None:
+                if is_global:
+                    global_paused.add(pid)
+                if hid:
+                    host_paused.setdefault(pid, set()).add(hid)
+            elif hid:
+                timed_host_paused.setdefault(pid, set()).add(hid)
+    if isinstance(sched_data, Mapping):
+        for sp in sched_data.get("projects") or ():
+            if not isinstance(sp, Mapping) or not sp.get("id"):
+                continue
+            pf = sp.get("paused")
+            if not isinstance(pf, Mapping) or pf.get("until") is not None:
+                continue
+            pid = str(sp["id"])
+            hs = pf.get("hosts")
+            if hs is None:
+                if not sw_given:
+                    global_paused.add(pid)
+            elif isinstance(hs, list):
+                timed = timed_host_paused.get(pid, set())
+                once = once_host_paused.get(pid, set())
+                by_map = pf.get("by") if isinstance(pf.get("by"), Mapping) else None
+                for x in hs:
+                    if not x:
+                        continue
+                    hid = str(x)
+                    if hid in timed or hid in once or hid in offline_hosts:
+                        continue
+                    if by_map is not None and hid not in by_map:
+                        continue
+                    host_paused.setdefault(pid, set()).add(hid)
+    return global_paused, host_paused
+
+
+def _is_lane_indefinitely_paused(project: str, host_id: str, shared: str | None,
+                                 root: object, queue: object,
+                                 ref_hosts: Sequence[Mapping[str, Any]],
+                                 global_paused: set[str],
+                                 host_paused: Mapping[str, set[str]]) -> bool:
+    """判断某条车道/池排队项是否因主动无期限 pause 覆盖而被全部受影响在线主机挡住（#1200）。"""
+    if not project:
+        return False
+    if project in global_paused:
+        return True
+    hp = host_paused.get(project)
+    if not hp:
+        return False
+    if not shared:
+        return bool(host_id and host_id in hp)
+    online = [h for h in ref_hosts if isinstance(h, Mapping) and h.get("id") and _host_online_for_pause(h)]
+    targets: set[str] = set()
+    r_str = str(root) if isinstance(root, str) and root else None
+    q_str = str(queue) if isinstance(queue, str) and queue else None
+    has_list = bool(r_str and q_str)
+    for h in online:
+        if not _host_consumes_pool(h, shared, project):
+            continue
+        st = h.get("status")
+        if not isinstance(st, Mapping):
+            continue
+        for sl in st.get("shared_lists") or ():
+            if not isinstance(sl, Mapping) or sl.get("drain"):
+                continue
+            sl_pool = sl.get("pool")
+            if sl_pool and sl_pool != shared:
+                continue
+            if has_list:
+                assert r_str is not None and q_str is not None
+                if same_list(sl, r_str, q_str):
+                    targets.add(str(h["id"]))
+                    break
+            elif sl_pool == shared and sl.get("project") == project:
+                targets.add(str(h["id"]))
+                break
+    if not targets:
+        for h in online:
+            if _host_consumes_pool(h, shared, project):
+                targets.add(str(h["id"]))
+    if not targets and host_id:
+        targets.add(host_id)
+    return bool(targets) and all(hid in hp for hid in targets)
+
+
+def strip_paused_stuck(hosts: Sequence[Any], *,
+                       sw: Mapping[str, Any] | None = None,
+                       sched_data: Mapping[str, Any] | None = None,
+                       pool_data: dict[str, Any] | None = None,
+                       ref_hosts: Sequence[Mapping[str, Any]] | None = None) -> tuple[list[Any], dict[str, Any] | None]:
+    """剔除已被主动无期限 pause 挡住的项目在 status.plan.lanes 与 pool.pools[].queue.items 中的假 stuck（唯一实现，#1200）。
+    按写时拷贝返回，不原地修改共享快照。"""
+    src_hosts: Sequence[Mapping[str, Any]] = ref_hosts if ref_hosts is not None else hosts
+    global_paused, host_paused = _pause_index(src_hosts, sw=sw, sched_data=sched_data)
+    if not global_paused and not host_paused:
+        return list(hosts), pool_data
+    out_hosts: list[Any] = list(hosts)
+    for idx, h in enumerate(out_hosts):
+        if not isinstance(h, dict):
+            continue
+        st = h.get("status")
+        pl = st.get("plan") if isinstance(st, dict) else None
+        lanes = pl.get("lanes") if isinstance(pl, dict) else None
+        if not isinstance(lanes, list):
+            continue
+        hid = str(h.get("id") or "")
+        new_lanes = None
+        for li, ln in enumerate(lanes):
+            if not isinstance(ln, dict):
+                continue
+            if not is_paused_stuck_reason(ln.get("stuck"), stuck_dep=ln.get("stuck_dep")):
+                continue
+            proj = str(ln.get("project") or "")
+            sh = str(ln["shared"]) if isinstance(ln.get("shared"), str) and ln.get("shared") else None
+            if _is_lane_indefinitely_paused(proj, hid, sh, ln.get("root"), ln.get("queue"), src_hosts, global_paused, host_paused):
+                if new_lanes is None:
+                    new_lanes = list(lanes)
+                new_lanes[li] = {**ln, "stuck": None}
+        if new_lanes is not None:
+            assert isinstance(st, dict) and isinstance(pl, dict)
+            out_hosts[idx] = {**h, "status": {**st, "plan": {**pl, "lanes": new_lanes}}}
+    out_pool = pool_data
+    if isinstance(pool_data, dict) and isinstance(pool_data.get("pools"), list):
+        new_pools = None
+        for pi, p in enumerate(pool_data["pools"]):
+            if not isinstance(p, dict):
+                continue
+            q = p.get("queue")
+            items = q.get("items") if isinstance(q, dict) else None
+            if not isinstance(items, list):
+                continue
+            pid_pool = str(p.get("id") or "")
+            new_items = None
+            for ii, x in enumerate(items):
+                if not isinstance(x, dict) or not is_paused_stuck_reason(x.get("stuck")):
+                    continue
+                proj = str(x.get("project") or "")
+                if _is_lane_indefinitely_paused(proj, "", pid_pool or None, x.get("root"), x.get("queue"), src_hosts, global_paused, host_paused):
+                    if new_items is None:
+                        new_items = list(items)
+                    new_items[ii] = {k: v for k, v in x.items() if k != "stuck"}
+            if new_items is not None:
+                assert isinstance(q, dict)
+                if new_pools is None:
+                    new_pools = list(pool_data["pools"])
+                new_pools[pi] = {**p, "queue": {**q, "items": new_items}}
+        if new_pools is not None:
+            out_pool = {**pool_data, "pools": new_pools}
+    return out_hosts, out_pool
 
 
 def platform_ok(url: str) -> bool:
