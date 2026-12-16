@@ -1855,17 +1855,30 @@ function countTaskQueues(hs, showHost) {
 // 判断一条推演 stuck 是否为「领清单主机无容量 / 被临时指令挡住」的 fallback（与后端 overview.is_paused_stuck_reason 同口径，#1200）
 const isPausedStuckReason = (reason, stuckDep) =>
   !stuckDep && typeof reason === "string" && (reason.includes("领这条共享清单的主机都没报能接多少") || reason.includes("都被临时指令挡住"));
+const isHostOnlineForPause = h => !!(h && !(h.returned || h.error || h.stale || h.worker_up === false));
 function isLaneIndefinitelyPaused(project, hostId, shared, root, queue, allHosts) {
   if (!project) return false;
   const sp = (D.sched?.projects || []).find(p => p && p.id === project);
   const pf = sp?.paused;
   if (pf && pf.until == null && pf.hosts == null) return true;
+  const schedKnown = !!sp;
   const pausedHosts = new Set();
   const timedHosts = new Set();
+  const onceHosts = new Set();
+  const offlineHosts = new Set();
   for (const h of allHosts || []) {
     if (!h) continue;
+    if (!isHostOnlineForPause(h)) {
+      if (h.id) offlineHosts.add(h.id);
+      continue;
+    }
     for (const o of h.status?.overrides || []) {
-      if (!o || o.kind !== "pause" || o.once || o.target !== project) continue;
+      if (!o || o.kind !== "pause" || o.target !== project) continue;
+      if (o.once) {
+        if (h.id) onceHosts.add(h.id);
+        continue;
+      }
+      if (o.global && schedKnown) continue;
       if (o.until == null) {
         if (o.global) return true;
         if (h.id) pausedHosts.add(h.id);
@@ -1875,20 +1888,28 @@ function isLaneIndefinitelyPaused(project, hostId, shared, root, queue, allHosts
     }
   }
   if (pf && pf.until == null && Array.isArray(pf.hosts)) {
+    const byMap = pf.by && typeof pf.by === "object" && !Array.isArray(pf.by) ? pf.by : null;
     for (const hid of pf.hosts) {
-      if (hid && !timedHosts.has(hid)) pausedHosts.add(hid);
+      if (!hid || timedHosts.has(hid) || onceHosts.has(hid) || offlineHosts.has(hid)) continue;
+      if (byMap && !Object.prototype.hasOwnProperty.call(byMap, hid)) continue;
+      pausedHosts.add(hid);
     }
   }
   if (!pausedHosts.size) return false;
   if (!shared) return !!(hostId && pausedHosts.has(hostId));
-  const online = (allHosts || []).filter(h => h && h.id && !(h.returned || h.error || h.stale || h.worker_up === false));
+  const online = (allHosts || []).filter(h => h && h.id && isHostOnlineForPause(h));
   const lk = normQueueListKey(root, queue);
   const targets = new Set();
   for (const h of online) {
     for (const sl of h.status?.shared_lists || []) {
       if (!sl) continue;
-      const slk = normQueueListKey(sl.root, sl.jobs || sl.queue);
-      if ((lk && slk && slk === lk) || (sl.pool === shared && sl.project === project)) {
+      if (lk) {
+        const slk = normQueueListKey(sl.root, sl.jobs || sl.queue);
+        if (slk && slk === lk) {
+          targets.add(h.id);
+          break;
+        }
+      } else if (sl.pool === shared && sl.project === project) {
         targets.add(h.id);
         break;
       }
@@ -1898,6 +1919,7 @@ function isLaneIndefinitelyPaused(project, hostId, shared, root, queue, allHosts
     for (const h of online) {
       const inPool = h.pool_id === shared
         || h.status?.share?.pool === shared
+        || (h.status?.shared_lists || []).some(sl => sl && sl.pool === shared)
         || planLanes(h).some(ln => ln && ln.shared === shared);
       if (inPool) targets.add(h.id);
     }

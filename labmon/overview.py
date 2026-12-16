@@ -1920,32 +1920,53 @@ def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
                  sw: Mapping[str, Any] | None = None,
                  sched_data: Mapping[str, Any] | None = None) -> tuple[set[str], dict[str, set[str]]]:
     """提取当前无期限主动 pause 覆盖生效态：(全主机无期限暂停项目集, {项目: 无期限暂停主机集})（#1200）。
-    带有限 until（即将自动恢复）或 once=True 的暂停不纳入，确保保留真实告警。"""
+    - 带有限 until（即将自动恢复）或 once=True 的暂停不纳入，确保保留真实告警；
+    - 离线/过期主机（worker_up=False / stale / error / returned）快照不参与 overrides 与摘要回填，防止旧 global=True 重新声明全局暂停；
+    - 当 sw 已传入（或 sched_data 已包含该项目摘要）时，以当前全局配置/摘要为准，不从主机旧 global=True 覆盖误提升。"""
     global_paused: set[str] = set()
     host_paused: dict[str, set[str]] = {}
     timed_host_paused: dict[str, set[str]] = {}
-    if isinstance(sw, Mapping):
+    once_host_paused: dict[str, set[str]] = {}
+    offline_hosts: set[str] = set()
+    sw_given = isinstance(sw, Mapping)
+    if sw_given:
         raw_p = sw.get("pause")
         if isinstance(raw_p, Mapping):
             for pid, until in raw_p.items():
                 if pid and until is None:
                     global_paused.add(str(pid))
+    sched_known: set[str] = set()
+    if isinstance(sched_data, Mapping):
+        for sp in sched_data.get("projects") or ():
+            if isinstance(sp, Mapping) and sp.get("id"):
+                sched_known.add(str(sp["id"]))
     for h in hosts or ():
         if not isinstance(h, Mapping):
             continue
         hid = str(h.get("id") or "")
+        if not _host_online_for_pause(h):
+            if hid:
+                offline_hosts.add(hid)
+            continue
         st = h.get("status")
         if not isinstance(st, Mapping):
             continue
         for o in st.get("overrides") or ():
-            if not isinstance(o, Mapping) or o.get("kind") != "pause" or o.get("once"):
+            if not isinstance(o, Mapping) or o.get("kind") != "pause":
                 continue
             tgt = o.get("target")
             if not tgt:
                 continue
             pid = str(tgt)
+            if o.get("once"):
+                if hid:
+                    once_host_paused.setdefault(pid, set()).add(hid)
+                continue
+            is_global = bool(o.get("global"))
+            if is_global and (sw_given or pid in sched_known):
+                continue
             if o.get("until") is None:
-                if o.get("global"):
+                if is_global:
                     global_paused.add(pid)
                 if hid:
                     host_paused.setdefault(pid, set()).add(hid)
@@ -1961,12 +1982,21 @@ def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
             pid = str(sp["id"])
             hs = pf.get("hosts")
             if hs is None:
-                global_paused.add(pid)
+                if not sw_given:
+                    global_paused.add(pid)
             elif isinstance(hs, list):
                 timed = timed_host_paused.get(pid, set())
+                once = once_host_paused.get(pid, set())
+                by_map = pf.get("by") if isinstance(pf.get("by"), Mapping) else None
                 for x in hs:
-                    if x and str(x) not in timed:
-                        host_paused.setdefault(pid, set()).add(str(x))
+                    if not x:
+                        continue
+                    hid = str(x)
+                    if hid in timed or hid in once or hid in offline_hosts:
+                        continue
+                    if by_map is not None and hid not in by_map:
+                        continue
+                    host_paused.setdefault(pid, set()).add(hid)
     return global_paused, host_paused
 
 
@@ -1989,6 +2019,7 @@ def _is_lane_indefinitely_paused(project: str, host_id: str, shared: str | None,
     targets: set[str] = set()
     r_str = str(root) if isinstance(root, str) and root else None
     q_str = str(queue) if isinstance(queue, str) and queue else None
+    has_list = bool(r_str and q_str)
     for h in online:
         st = h.get("status")
         if not isinstance(st, Mapping):
@@ -1996,10 +2027,12 @@ def _is_lane_indefinitely_paused(project: str, host_id: str, shared: str | None,
         for sl in st.get("shared_lists") or ():
             if not isinstance(sl, Mapping):
                 continue
-            if r_str and q_str and same_list(sl, r_str, q_str):
-                targets.add(str(h["id"]))
-                break
-            if sl.get("pool") == shared and sl.get("project") == project:
+            if has_list:
+                assert r_str is not None and q_str is not None
+                if same_list(sl, r_str, q_str):
+                    targets.add(str(h["id"]))
+                    break
+            elif sl.get("pool") == shared and sl.get("project") == project:
                 targets.add(str(h["id"]))
                 break
     if not targets:
@@ -2008,6 +2041,10 @@ def _is_lane_indefinitely_paused(project: str, host_id: str, shared: str | None,
             in_pool = (
                 h.get("pool_id") == shared
                 or (isinstance(st, Mapping) and isinstance(st.get("share"), Mapping) and st["share"].get("pool") == shared)
+                or (isinstance(st, Mapping) and any(
+                    isinstance(sl, Mapping) and sl.get("pool") == shared
+                    for sl in (st.get("shared_lists") or ())
+                ))
                 or (isinstance(st, Mapping) and any(
                     isinstance(ln, Mapping) and ln.get("shared") == shared
                     for ln in ((st.get("plan") or {}).get("lanes") or ())

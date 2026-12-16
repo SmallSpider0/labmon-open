@@ -23,13 +23,16 @@ AMY = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k-amy")
 
 
 def _host(hid: str, *, lanes: list[dict], overrides: list[dict] | None = None,
-          shared_lists: list[dict] | None = None, pool_id: str | None = "gpu") -> dict:
+          shared_lists: list[dict] | None = None, pool_id: str | None = "gpu",
+          worker_up: bool = True, with_share: bool = False) -> dict:
     st: dict = {"t": NOW, "plan": {"t": NOW, "lanes": lanes}, "overrides": overrides or []}
     if shared_lists is not None:
         st["shared_lists"] = shared_lists
-    if pool_id:
+    if with_share:
+        st["share"] = {"pool": pool_id, "weight": {}, "use": {}, "wait_cap_min": 30, "half_life_h": 24}
+    elif pool_id:
         st["share"] = {"pool": pool_id}
-    return {"id": hid, "label": hid, "worker_up": True, **({"pool_id": pool_id} if pool_id else {}), "status": st}
+    return {"id": hid, "label": hid, "worker_up": worker_up, **({"pool_id": pool_id} if pool_id else {}), "status": st}
 
 
 def _lane(pid: str, queue: str, stuck: str | None, *, shared: str | None = "gpu", stuck_dep: str | None = None) -> dict:
@@ -136,3 +139,96 @@ class PausedNotStuckTest(SmallTest):
         lane_dep: dict = {"paused": "已暂停"}
         CO._apply_shared_view(q, lane_dep, [], {**sv_fake, "stuck": DEP_WHY}, {"id": "proj-a"}, {})
         self.assertEqual(lane_dep["stuck"], DEP_WHY)
+
+    def test_real_sched_view_once_pause_not_treated_as_indefinite(self):
+        """P2 #1：真实 sched_view() 为 once=True 生成 paused={until:None,hosts:[h],by:{}} 时，不误清 once 暂停的 stuck。"""
+        sl = [{"pool": "gpu", "project": "proj-a", "root": "/data/proj-a", "jobs": "jobs/a.txt"}]
+        h1 = _host("h1", lanes=[_lane("proj-a", "jobs/a.txt", PAUSED_WHY)],
+                   overrides=[{"kind": "pause", "target": "proj-a", "until": None, "once": True}],
+                   shared_lists=sl, with_share=True)
+        h2 = _host("h2", lanes=[], overrides=[{"kind": "pause", "target": "proj-a", "until": NOW + 3600}],
+                   shared_lists=sl, with_share=True)
+        projs = [{"id": "proj-a", "title": "项目 A"}]
+        sv_single = OV.sched_view([h1], projs, NOW, sw={"pause": {}}, people={"proj-a": None}, pool_map={}, fcfg={})
+        assert sv_single is not None
+        self.assertEqual(sv_single["projects"][0]["paused"], {"until": None, "hosts": ["h1"], "by": {}})
+        # 即使目标主机未携带 overrides，仅凭真实 sched_view() 摘要也不应将 once 主机回填进无期限暂停
+        h1_no_ovr = _host("h1", lanes=[_lane("proj-a", "jobs/a.txt", PAUSED_WHY)], overrides=[], shared_lists=sl, with_share=True)
+        for hosts_arg in ([h1], [h1_no_ovr]):
+            out_hs, _ = OV.strip_paused_stuck(hosts_arg, sched_data=sv_single)
+            self.assertEqual(out_hs[0]["status"]["plan"]["lanes"][0]["stuck"], PAUSED_WHY)
+        # 经过真实 U.view（管理员与普通用户）同样保留 once 暂停的 stuck
+        snap = {"generated": NOW, "hosts": [h1], "projects": projs, "sched": sv_single,
+                "pool": {"pools": [{"id": "gpu", "label": "共享池", "queue": {"items": [
+                    {"project": "proj-a", "root": "/data/proj-a", "queue": "jobs/a.txt", "stuck": PAUSED_WHY},
+                ]}}]}}
+        acc = U.Access({"proj-a"}, {"h1"}, {"h1"})
+        for view in (U.view(BOSS, snap, lite=True), U.view(AMY, snap, acc, lite=True)):
+            self.assertEqual(view["hosts"][0]["status"]["plan"]["lanes"][0]["stuck"], PAUSED_WHY)
+            if view.get("pool") and view["pool"].get("pools"):
+                self.assertEqual(view["pool"]["pools"][0]["queue"]["items"][0].get("stuck"), PAUSED_WHY)
+        # 混合场景：h1 仅 once=True、h2 仅限时暂停，真实 sched_view 仍产出 until=None，但两者均不应误清
+        sv_mix = OV.sched_view([h1, h2], projs, NOW, sw={"pause": {}}, people={"proj-a": None}, pool_map={}, fcfg={})
+        assert sv_mix is not None
+        self.assertIsNone(sv_mix["projects"][0]["paused"]["until"])
+        out_mix, _ = OV.strip_paused_stuck([h1, h2], sched_data=sv_mix)
+        self.assertEqual(out_mix[0]["status"]["plan"]["lanes"][0]["stuck"], PAUSED_WHY)
+
+    def test_same_project_distinct_lists_match_by_same_list_only(self):
+        """P2 #2：同项目同池双清单（h1 领 a.txt 已无期限暂停、h2 领 b.txt 未暂停），仅按 same_list 精确匹配消费者。"""
+        sl_a = [{"pool": "gpu", "project": "proj-a", "root": "/data/proj-a", "jobs": "jobs/a.txt"}]
+        sl_b = [{"pool": "gpu", "project": "proj-a", "root": "/data/proj-a", "jobs": "jobs/b.txt"}]
+        h1 = _host("h1", lanes=[_lane("proj-a", "./jobs/a.txt", PAUSED_WHY)],
+                   overrides=[{"kind": "pause", "target": "proj-a", "until": None}],
+                   shared_lists=sl_a, with_share=True)
+        h2 = _host("h2", lanes=[_lane("proj-a", "jobs/b.txt", PAUSED_WHY)],
+                   overrides=[], shared_lists=sl_b, with_share=True)
+        pool = {"pools": [{"id": "gpu", "label": "共享池", "queue": {"items": [
+            {"project": "proj-a", "root": "/data/proj-a", "queue": "jobs/a.txt", "stuck": PAUSED_WHY},
+            {"project": "proj-a", "root": "/data/proj-a", "queue": "jobs/b.txt", "stuck": PAUSED_WHY},
+        ]}}]}
+        projs = [{"id": "proj-a", "title": "项目 A"}]
+        sv = OV.sched_view([h1, h2], projs, NOW, sw={"pause": {}}, people={"proj-a": None}, pool_map={}, fcfg={})
+        out_hs, out_pool = OV.strip_paused_stuck([h1, h2], sw={"pause": {}}, pool_data=pool)
+        self.assertIsNone(out_hs[0]["status"]["plan"]["lanes"][0]["stuck"])
+        self.assertEqual(out_hs[1]["status"]["plan"]["lanes"][0]["stuck"], PAUSED_WHY)
+        assert out_pool is not None
+        items = out_pool["pools"][0]["queue"]["items"]
+        self.assertNotIn("stuck", items[0])
+        self.assertEqual(items[1]["stuck"], PAUSED_WHY)
+        # 经真实 sched_view + U.view 验证同口径
+        snap = {"generated": NOW, "hosts": [h1, h2], "projects": projs, "sched": sv, "pool": pool}
+        acc = U.Access({"proj-a"}, {"h1", "h2"}, {"h1", "h2"})
+        for view in (U.view(BOSS, snap, lite=True), U.view(AMY, snap, acc, lite=True)):
+            self.assertIsNone(view["hosts"][0]["status"]["plan"]["lanes"][0]["stuck"])
+            self.assertEqual(view["hosts"][1]["status"]["plan"]["lanes"][0]["stuck"], PAUSED_WHY)
+
+    def test_offline_stale_global_pause_does_not_suppress_online_stuck(self):
+        """P2 #3：离线旧 worker 残留 global=True 且项目已恢复时，绝不重新声明全局暂停误清在线主机真实 stuck。"""
+        sl = [{"pool": "gpu", "project": "proj-a", "root": "/data/proj-a", "jobs": "jobs/a.txt"}]
+        h_off = _host("h1", lanes=[], overrides=[{"kind": "pause", "target": "proj-a", "until": None, "global": True}],
+                      shared_lists=sl, worker_up=False, with_share=True)
+        h_on = _host("h2", lanes=[_lane("proj-a", "jobs/a.txt", PAUSED_WHY)],
+                     overrides=[], shared_lists=sl, worker_up=True, with_share=True)
+        pool = {"pools": [{"id": "gpu", "label": "共享池", "queue": {"items": [
+            {"project": "proj-a", "root": "/data/proj-a", "queue": "jobs/a.txt", "stuck": PAUSED_WHY},
+        ]}}]}
+        # 路径 1：显式传入已恢复的 sw={"pause": {}}
+        hs_sw, pool_sw = OV.strip_paused_stuck([h_off, h_on], sw={"pause": {}}, pool_data=pool)
+        self.assertEqual(hs_sw[1]["status"]["plan"]["lanes"][0]["stuck"], PAUSED_WHY)
+        assert pool_sw is not None
+        self.assertEqual(pool_sw["pools"][0]["queue"]["items"][0]["stuck"], PAUSED_WHY)
+        # 路径 2：未传 sw（如单用快照）也不得从 worker_up=False 主机提升 global_paused
+        hs_nosw, pool_nosw = OV.strip_paused_stuck([h_off, h_on], pool_data=pool)
+        self.assertEqual(hs_nosw[1]["status"]["plan"]["lanes"][0]["stuck"], PAUSED_WHY)
+        assert pool_nosw is not None
+        self.assertEqual(pool_nosw["pools"][0]["queue"]["items"][0]["stuck"], PAUSED_WHY)
+        # 路径 3：真实 sched_view（已恢复）+ U.view 同样保留在线主机真实 stuck
+        projs = [{"id": "proj-a", "title": "项目 A"}]
+        sv = OV.sched_view([h_off, h_on], projs, NOW, sw={"pause": {}}, people={"proj-a": None}, pool_map={}, fcfg={})
+        snap = {"generated": NOW, "hosts": [h_off, h_on], "projects": projs, "sched": sv, "pool": pool}
+        acc = U.Access({"proj-a"}, {"h1", "h2"}, {"h1", "h2"})
+        for view in (U.view(BOSS, snap, lite=True), U.view(AMY, snap, acc, lite=True)):
+            self.assertEqual(view["hosts"][1]["status"]["plan"]["lanes"][0]["stuck"], PAUSED_WHY)
+            if view.get("pool") and view["pool"].get("pools"):
+                self.assertEqual(view["pool"]["pools"][0]["queue"]["items"][0].get("stuck"), PAUSED_WHY)

@@ -844,4 +844,61 @@ module.exports = function register(ctx) {
     ok(!el(C2, "tlstuck").innerHTML, "仅剩无期限暂停假 stuck 时黄条应为空");
     ok(!el(C2, "view").innerHTML.includes("条排不上"), "仅剩无期限暂停假 stuck 时标题栏不应显示 N 条排不上");
   });
+  t("timeline", "#1200 P2 回归：once 摘要不误清、同项目双清单按路径匹配、离线主机旧 global 暂停不误清在线告警", () => {
+    const PAUSED_WHY = "领这条共享清单的主机都没报能接多少（还是旧版 worker，或都被临时指令挡住）";
+    const mkBase = () => {
+      const D0 = clone(J("overview_pool_timeline.json"));
+      for (const h of D0.hosts) {
+        h.worker_up = true;
+        h.status.overrides = [];
+        h.status.shared_lists = [];
+        for (const ln of h.status?.plan?.lanes || []) { ln.stuck = null; ln.stuck_dep = null; }
+      }
+      for (const p of D0.pool?.pools || []) {
+        if (p.queue?.items) p.queue.items = [];
+      }
+      return D0;
+    };
+    // 1. P2 #1：真实 sched_view 对 once=True 生成 paused={until:null, hosts:[h0], by:{}}，前端不得误清黄条
+    const D1 = mkBase();
+    const h10 = D1.hosts[0];
+    h10.status.overrides = [{kind: "pause", target: "proj-a", until: null, once: true}];
+    h10.status.shared_lists = [{pool: "shared", project: "proj-a", root: "/data/me/proj-a", jobs: "jobs/once.txt"}];
+    h10.status.plan.lanes.push({root: "/data/me/proj-a", queue: "jobs/once.txt", project: "proj-a", kind: "queue",
+      shared: "shared", jobs: [], stuck: PAUSED_WHY, stuck_dep: null});
+    D1.sched = {projects: [{id: "proj-a", paused: {until: null, hosts: [h10.id], by: {}}}]};
+    const C1 = ovCtx(D1, RR, "#/");
+    run(C1, "render(true); drawTimeline()");
+    has(el(C1, "view").innerHTML, "1 条排不上", "once 暂停项目仍应计入排不上");
+    has(el(C1, "tlstuck").innerHTML, "jobs/once.txt", "once 暂停项目仍应保留黄条告警");
+    // 2. P2 #2：同项目同池双清单（h0 领 a.txt 已无期限暂停、h1 领 b.txt 未暂停），仅过滤 a.txt、保留 b.txt
+    const D2 = mkBase();
+    const [h20, h21] = D2.hosts;
+    h20.status.overrides = [{kind: "pause", target: "proj-a", until: null}];
+    h20.status.shared_lists = [{pool: "shared", project: "proj-a", root: "/data/me/proj-a", jobs: "jobs/a.txt"}];
+    h21.status.shared_lists = [{pool: "shared", project: "proj-a", root: "/data/me/proj-a", jobs: "jobs/b.txt"}];
+    h20.status.plan.lanes.push({root: "/data/me/proj-a", queue: "jobs/a.txt", project: "proj-a", kind: "queue",
+      shared: "shared", jobs: [], stuck: PAUSED_WHY, stuck_dep: null});
+    h21.status.plan.lanes.push({root: "/data/me/proj-a", queue: "jobs/b.txt", project: "proj-a", kind: "queue",
+      shared: "shared", jobs: [], stuck: PAUSED_WHY, stuck_dep: null});
+    D2.sched = {projects: [{id: "proj-a", paused: {until: null, hosts: [h20.id], by: {[h20.id]: null}}}]};
+    const C2 = ovCtx(D2, RR, "#/");
+    run(C2, "render(true); drawTimeline()");
+    has(el(C2, "view").innerHTML, "1 条排不上", "仅未暂停的 b.txt 应计入排不上，已暂停的 a.txt 应剔除");
+    has(el(C2, "tlstuck").innerHTML, "jobs/b.txt", "未暂停消费者所领的 b.txt 应保留黄条告警");
+    ok(!el(C2, "tlstuck").innerHTML.includes("jobs/a.txt"), "仅由已暂停主机领走的 a.txt 不应出现在黄条中");
+    // 3. P2 #3：离线旧 worker 残留 global=true，项目已恢复时保留在线主机真实 stuck
+    const D3 = mkBase();
+    const [h30, h31] = D3.hosts;
+    h30.worker_up = false;
+    h30.status.overrides = [{kind: "pause", target: "proj-a", until: null, global: true}];
+    h31.status.shared_lists = [{pool: "shared", project: "proj-a", root: "/data/me/proj-a", jobs: "jobs/live.txt"}];
+    h31.status.plan.lanes.push({root: "/data/me/proj-a", queue: "jobs/live.txt", project: "proj-a", kind: "queue",
+      shared: "shared", jobs: [], stuck: PAUSED_WHY, stuck_dep: null});
+    D3.sched = null;
+    const C3 = ovCtx(D3, RR, "#/");
+    run(C3, "render(true); drawTimeline()");
+    has(el(C3, "view").innerHTML, "1 条排不上", "离线主机旧 global=true 不应抹掉在线主机真实排不上告警");
+    has(el(C3, "tlstuck").innerHTML, "jobs/live.txt", "离线主机旧 global=true 不应隐藏在线主机黄条告警");
+  });
 };
