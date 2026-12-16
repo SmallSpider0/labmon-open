@@ -973,7 +973,7 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
   const tokN = Array.isArray(M?.tokens) ? M.tokens.length : 0;
   const step2Ok = tokN > 0;
   const pushCfg = M?.push || {};
-  const step3Ok = !!pushCfg.set;
+  const step3Ok = isPushConfigured(M) === true;
   const projN = Math.max((D.projects || []).length, (M?.own || []).length);
   const step4Ok = projN > 0;
   const doneN = [step1Ok, step2Ok, step3Ok, step4Ok].filter(Boolean).length;

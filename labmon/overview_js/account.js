@@ -70,8 +70,9 @@ async function accPost(path, body, k, reload, after) {
 const AV_SIZE = 160, AV_MAX_FILE = 10 * 1024 * 1024, AV_MAX_OUT = 120 * 1024;
 function syncMyPush(p) {
   if (!p || typeof p !== "object") return;
-  if (ME) ME = {...ME, push: p};
-  if (ACC.me) ACC.me = {...ACC.me, push: p};
+  const configured = !!p.set;
+  if (ME) ME = {...ME, push: p, push_configured: configured};
+  if (ACC.me) ACC.me = {...ACC.me, push: p, push_configured: configured};
 }
 function syncMyAvatar(v) {
   const val = v || null;

@@ -2351,6 +2351,9 @@ class Handler(BaseHTTPRequestHandler):
         if out["account"]:                             # 浏览器会话（「我的账号」）：自己的推送（只有打码的目标，#167）
             self._client_tokens(out["tokens"])
             out["push"] = S.push_view(who.name, admin=out["admin"])
+            out["push_configured"] = bool(out["push"].get("set"))
+        else:                                          # 非浏览器会话仅透出只读布尔值，绝不暴露推送密钥或地址（#1213）
+            out["push_configured"] = bool(S.push_view(who.name, include_quota=False).get("set"))
         out["colab"] = EP.get_colab(who.name)          # 个人 Colab 额度状态（#281，仅本人可见）
         out["ephemeral_urls"] = list(self.board.ephemeral_urls)   # 可选海外推模式边缘入口（#435，不含凭据）
         b_urls = self._board_urls_info()

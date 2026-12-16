@@ -269,6 +269,28 @@ module.exports = function register(ctx) {
     ok(P.sessionStorage.getItem(key + "scroll") === "5" && P.sessionStorage.getItem(key + "filter") == null, "项目页 sessionStorage 的键名或分工变了");
     ok(run(P, 'SS.get("scroll", 0)') === 5 && run(P, 'LS.get("nope", 7)') === 7);
   });
+  t("common", "#1213 全站唯一「未配手机推送」引导组件 pushRecommendBanner / isPushConfigured 只在 common.js 一份，带 XSS 与无痕存储兜底", () => {
+    once("isPushConfigured");
+    once("pushRecommendBanner");
+    const C = mkCtx(ovSrc, OV, {filename: "overview.js", me: {...ADMIN_ME, push_configured: false, push: {set: false}}});
+    ok(run(C, "isPushConfigured()") === false, "未配推送应返回 false");
+    ok(run(C, "isPushConfigured({push_configured: true})") === true, "仅 push_configured=true 应返回 true");
+    ok(run(C, "isPushConfigured({push: {set: true}})") === true, "push.set=true 应返回 true");
+    const h = run(C, `pushRecommendBanner({scene: "demo_xss", reason: "提醒" + ${JSON.stringify(ctx.BAD)}, href: "javascript:alert(1)"})`);
+    ctx.clean(h, "pushRecommendBanner XSS 转义");
+    has(h, 'href="#/me/push"', "非法 href 必须安全回落至 #/me/push");
+    has(h, 'data-push-rec="demo_xss"');
+    has(h, 'data-push-rec-dismiss="demo_xss"');
+    // 禁用/抛错 localStorage 兜底：不抛错且当前会话点击暂不提示后仍收起
+    const B = mkCtx(ovSrc, OV, {filename: "overview.js", me: {...ADMIN_ME, push_configured: false}});
+    run(B, 'localStorage.getItem = () => { throw new Error("blocked"); }; localStorage.setItem = () => { throw new Error("blocked"); };');
+    has(run(B, 'pushRecommendBanner({scene: "incog", reason: "测试无痕兜底"})'), 'data-push-rec="incog"');
+    run(B, 'dismissPushRecommend("incog")');
+    ok(run(B, 'pushRecommendBanner({scene: "incog", reason: "测试无痕兜底"})') === "", "禁用 storage 时内存兜底也应保持已收起");
+    // 离线 file:// 与未登录静默
+    const F = mkCtx(ovSrc, OV, {filename: "overview.js", protocol: "file:", me: null});
+    ok(run(F, 'pushRecommendBanner({scene: "offline", reason: "离线不展示"})') === "", "离线 file:// 必须静默");
+  });
 
   ta("overview", "权重胶囊（#143、#280）：连点不锁按钮并 350ms 防抖合并、立即联动应得份额、不强制整页 collect、旧回包不覆盖新值、失败优雅回滚、支持内联输入自定义权重", async () => {
     const O = ovCtx(OV, RR);
