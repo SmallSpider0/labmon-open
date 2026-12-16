@@ -538,8 +538,18 @@ class MemberSharedProjectStorageTest(_DiskFixture, MediumTest):
         self.assertEqual(DK.shared_project_root("/r/bob/projects/p1/sub/q", "/r"), "/r/bob/projects/p1")
         self.assertEqual(DK.shared_project_root("/r/users/bob/projects/p1/run", "/r"), "/r/users/bob/projects/p1")
         self.assertEqual(DK.shared_project_root("/r/projects/p1/run", "/r"), "/r/projects/p1")
-        self.assertEqual(DK.shared_project_root("/r/bob/exp1/run", "/r"), "/r/bob/exp1")
-        for bad in ("/r", "/r/bob", "/r/bob/projects", "/r/projects", "/r/users/bob", "/local/bob/projects/p1", "/r/../etc/p1"):
+        self.assertEqual(DK.shared_project_root("/r/team/bob/projects/p1", "/r"), "/r/team/bob/projects/p1")
+        self.assertEqual(DK.shared_project_root("/r/team/bob/projects/p1/runs/exp1", "/r"), "/r/team/bob/projects/p1")
+        self.assertEqual(DK.shared_project_root("/r/dept/team/bob/projects/p2/queues", "/r"), "/r/dept/team/bob/projects/p2")
+        self.assertEqual(DK.shared_project_root("/r/team/bob/p1", "/r"), "/r/team/bob/p1")
+        self.assertEqual(DK.shared_project_root("/r/bob/exp1/run", "/r"), "/r/bob/exp1/run")
+        self.assertEqual(DK.shared_project_root("/r/team/bob/p1/queues", "/r", prefixes=("/r/team/{user}",)), "/r/team/bob/p1")
+        self.assertIsNone(DK.shared_project_root("/r/team/bob", "/r", prefixes=("/r/team/{user}",)))
+        self.assertEqual(DK.shared_project_root("/r/projects/bob/projects/p1/runs", "/r", prefixes=("/r/projects/{user}",)), "/r/projects/bob/projects/p1")
+        self.assertIsNone(DK.shared_project_root("/r/projects/bob", "/r", prefixes=("/r/projects/{user}",)))
+        # 纯通配 1 级前缀 /r/{user} 不得吞并多层未知路径
+        self.assertEqual(DK.shared_project_root("/r/team/bob/p1", "/r", prefixes=("/r/{user}",)), "/r/team/bob/p1")
+        for bad in ("/r", "/r/bob", "/r/bob/projects", "/r/team/bob/projects", "/r/projects", "/r/users/bob", "/r/users/bob/projects", "/r/users/projects/p1", "/local/bob/projects/p1", "/r/../etc/p1"):
             self.assertIsNone(DK.shared_project_root(bad, "/r"), bad)
 
     def test_member_project_matched_via_regs_and_triggers_disk_and_bigwrite(self):
@@ -718,6 +728,49 @@ class MemberSharedProjectStorageTest(_DiskFixture, MediumTest):
                        ps_ok, snap_g, t1 + 60)
             self.assertEqual(ps_ok["storage"]["roots"], ["/r/bob/projects/bob_p"], hid)
             self.assertTrue(any(a["key"] == "disk_person:bob_p" for a in ps_ok["alerts"]), hid)
+
+    def test_multilevel_user_root_prefix_isolates_projects_without_cross_counting(self):
+        """第 2 轮 P2 回归：多层 user_root_prefix（/r/team/{user}）下 p1/p2 各得独立根与精确 10/20 GiB，绝不串算 30 GiB。"""
+        self.hf.write_text(
+            self.hf.read_text(encoding="utf-8")
+            + '\n[pools.gpu]\nlabel = "GPU池"\nhosts = ["h1"]\nuser_root_prefix = "/r/team/{user}"\n',
+            encoding="utf-8",
+        )
+        t0 = 1_800_060_000
+        p1, p2 = "/r/team/bob/projects/p1", "/r/team/bob/projects/p2"
+        p3, p4 = "/r/team/bob/p3", "/r/team/bob/p4"
+        ix = {
+            "root": "/r", "host": "h1", "t": t0, "listed": t0,
+            "split": ["/r/team", "/r/team/bob", "/r/team/bob/projects", p1, p2, p3, p4],
+            "units": {
+                f"{p1}/runs": _unit(10, t0),
+                f"{p2}/runs": _unit(20, t0),
+                "/r/team/bob/other_cache": _unit(5, t0),
+                f"{p3}/ckpts": _unit(7, t0),
+                f"{p4}/ckpts": _unit(13, t0),
+            },
+        }
+        DK.absorb("1\n" + json.dumps(ix), t0)
+        hosts = [{"id": "h1", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]},
+                                         "storage": {"projects": {}}, "running": []}}]
+        regs = [{"host": "pool:gpu", "state": "pool", "standalone": False, "queues": [
+            {"project": "p1", "root": f"{p1}/queues", "jobs": "q.txt"},
+            {"project": "p2", "root": p2, "jobs": "q.txt"},
+            {"project": "p3", "root": f"{p3}/queues", "jobs": "q.txt"},
+            {"project": "p4", "root": f"{p4}/queues", "jobs": "q.txt"},
+        ]}]
+        # 1. 全局 _ours 路径：各项目独立根与精确字节，绝不截为 /r/team/bob 或混入相邻目录
+        v, _ = DK.update(hosts, t0, {"servers": [], "disk": {}}, regs=regs)
+        snap = {"generated": t0, "disk": v, "hosts": hosts, "regs": regs}
+        for pid, root, want_gb in (("p1", p1, 10), ("p2", p2, 20), ("p3", p3, 7), ("p4", p4, 13)):
+            st = DK.project_storage(pid, snap)
+            self.assertEqual((st["roots"], round(st["b"] / GIB)), ([root], want_gb), pid)
+        # 2. _fallback_project_storage 路径（ours 未收录时按配置 queues 回退）：同样独立精确，绝不串算 30 GiB
+        v_empty, _ = DK.update(hosts, t0 + 60, {"servers": [], "disk": {}}, regs=[])
+        snap_fb = {"generated": t0 + 60, "disk": v_empty, "hosts": hosts, "regs": []}
+        for pid, qroot, root, want_gb in (("p1", f"{p1}/queues", p1, 10), ("p2", f"{p2}/runs", p2, 20)):
+            st = DK.project_storage(pid, snap_fb, queues=[{"host": "pool:gpu", "root": qroot, "jobs": "q.txt"}])
+            self.assertEqual((st["roots"], round(st["b"] / GIB)), ([root], want_gb), pid)
 
 
 if __name__ == "__main__":
