@@ -801,4 +801,47 @@ module.exports = function register(ctx) {
     has(tipText, "agg_2 等的 unk_very_long_upstream_name 跑不成或不知道何时跑完", "data-tip 应保留第 3 条完整原因");
     has(tipText, "等待依赖任务", "data-tip 应保留全部受阻条目而非截断为 2 条");
   });
+  t("timeline", "#1200 无期限主动暂停项目不计入「部分未来排队暂未排上」黄条与计数，限时暂停/真实故障仍保留", () => {
+    const D0 = clone(J("overview_pool_timeline.json"));
+    const PAUSED_WHY = "领这条共享清单的主机都没报能接多少（还是旧版 worker，或都被临时指令挡住）";
+    const h0 = D0.hosts[0];
+    // 清理原有示例 stuck，构造精确对照组
+    for (const h of D0.hosts) {
+      for (const ln of h.status?.plan?.lanes || []) { ln.stuck = null; ln.stuck_dep = null; }
+    }
+    for (const p of D0.pool?.pools || []) {
+      for (const it of p.queue?.items || []) delete it.stuck;
+    }
+    h0.status.plan.lanes.push(
+      {root: "/data/me/proj-a/paused", queue: "jobs/paused.txt", project: "proj-a", kind: "queue",
+       shared: "shared", jobs: [], stuck: PAUSED_WHY, stuck_dep: null},
+      {root: "/data/me/proj-b/timed", queue: "jobs/timed.txt", project: "proj-b", kind: "queue",
+       shared: "shared", jobs: [], stuck: PAUSED_WHY, stuck_dep: null},
+    );
+    if (D0.pool?.pools?.[0]?.queue?.items) {
+      D0.pool.pools[0].queue.items.push(
+        {project: "proj-a", root: "/data/me/proj-a/paused", queue: "jobs/paused.txt", stuck: PAUSED_WHY},
+      );
+    }
+    D0.sched = {
+      projects: [
+        {id: "proj-a", paused: {until: null, hosts: null}},
+        {id: "proj-b", paused: {until: D0.generated + 3600, hosts: null}},
+      ],
+    };
+    const C = ovCtx(D0, RR, "#/");
+    run(C, "render(true); drawTimeline()");
+    const viewHtml = el(C, "view").innerHTML;
+    const stuckHtml = el(C, "tlstuck").innerHTML;
+    const tipText = el(C, "tlstuck").getAttribute("data-tip") || "";
+    has(viewHtml, "1 条排不上", "仅限时暂停的 proj-b 应计入排不上，无期限暂停的 proj-a 不应计入");
+    has(stuckHtml, "jobs/timed.txt", "限时暂停项目应保留黄条告警");
+    ok(!stuckHtml.includes("jobs/paused.txt") && !tipText.includes("jobs/paused.txt"), "无期限暂停项目不应出现在黄条或 tooltip 中");
+    // 若仅剩无期限暂停项目，黄条与 N 条排不上计数完全隐藏
+    h0.status.plan.lanes.pop();
+    const C2 = ovCtx(D0, RR, "#/");
+    run(C2, "render(true); drawTimeline()");
+    ok(!el(C2, "tlstuck").innerHTML, "仅剩无期限暂停假 stuck 时黄条应为空");
+    ok(!el(C2, "view").innerHTML.includes("条排不上"), "仅剩无期限暂停假 stuck 时标题栏不应显示 N 条排不上");
+  });
 };

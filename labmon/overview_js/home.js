@@ -1852,9 +1852,63 @@ function countTaskQueues(hs, showHost) {
   }
   return {active, empty};
 }
-// 汇总当前可见范围内推演排不上的车道与池等待受阻原因（按共享清单/车道去重；匿名项不泄露他人原始原因）
+// 判断一条推演 stuck 是否为「领清单主机无容量 / 被临时指令挡住」的 fallback（与后端 overview.is_paused_stuck_reason 同口径，#1200）
+const isPausedStuckReason = (reason, stuckDep) =>
+  !stuckDep && typeof reason === "string" && (reason.includes("领这条共享清单的主机都没报能接多少") || reason.includes("都被临时指令挡住"));
+function isLaneIndefinitelyPaused(project, hostId, shared, root, queue, allHosts) {
+  if (!project) return false;
+  const sp = (D.sched?.projects || []).find(p => p && p.id === project);
+  const pf = sp?.paused;
+  if (pf && pf.until == null && pf.hosts == null) return true;
+  const pausedHosts = new Set();
+  const timedHosts = new Set();
+  for (const h of allHosts || []) {
+    if (!h) continue;
+    for (const o of h.status?.overrides || []) {
+      if (!o || o.kind !== "pause" || o.once || o.target !== project) continue;
+      if (o.until == null) {
+        if (o.global) return true;
+        if (h.id) pausedHosts.add(h.id);
+      } else if (h.id) {
+        timedHosts.add(h.id);
+      }
+    }
+  }
+  if (pf && pf.until == null && Array.isArray(pf.hosts)) {
+    for (const hid of pf.hosts) {
+      if (hid && !timedHosts.has(hid)) pausedHosts.add(hid);
+    }
+  }
+  if (!pausedHosts.size) return false;
+  if (!shared) return !!(hostId && pausedHosts.has(hostId));
+  const online = (allHosts || []).filter(h => h && h.id && !(h.returned || h.error || h.stale || h.worker_up === false));
+  const lk = normQueueListKey(root, queue);
+  const targets = new Set();
+  for (const h of online) {
+    for (const sl of h.status?.shared_lists || []) {
+      if (!sl) continue;
+      const slk = normQueueListKey(sl.root, sl.jobs || sl.queue);
+      if ((lk && slk && slk === lk) || (sl.pool === shared && sl.project === project)) {
+        targets.add(h.id);
+        break;
+      }
+    }
+  }
+  if (!targets.size) {
+    for (const h of online) {
+      const inPool = h.pool_id === shared
+        || h.status?.share?.pool === shared
+        || planLanes(h).some(ln => ln && ln.shared === shared);
+      if (inPool) targets.add(h.id);
+    }
+  }
+  if (!targets.size && hostId) targets.add(hostId);
+  return targets.size > 0 && [...targets].every(hid => pausedHosts.has(hid));
+}
+// 汇总当前可见范围内推演排不上的车道与池等待受阻原因（按共享清单/车道去重；匿名项不泄露他人原始原因；剔除主动无期限 pause 导致的假受阻）
 function collectTimelineStuck(hs, pools = []) {
   const seen = new Set(), items = [];
+  const allHosts = D.hosts || hs || [];
   const add = (key, label, reason) => {
     if (!reason || seen.has(key)) return;
     seen.add(key);
@@ -1867,6 +1921,7 @@ function collectTimelineStuck(hs, pools = []) {
         : (typeof l.stuck_dep === "string" && l.stuck_dep) ? l.stuck_dep
         : l.stuck_dep ? "前置依赖未就绪" : "";
       if (!reason) continue;
+      if (isPausedStuckReason(reason, l.stuck_dep) && isLaneIndefinitelyPaused(l.project, h.id, l.shared || "", l.root, l.queue, allHosts)) continue;
       const lk = normQueueListKey(l.root, l.queue);
       const key = l.shared
         ? `sh|${l.shared}|${l.project}|${lk}|${reason}`
@@ -1879,6 +1934,7 @@ function collectTimelineStuck(hs, pools = []) {
     for (const x of p?.queue?.items || []) {
       if (x.other || !x.project || x.start || !x.stuck) continue;
       const reason = String(x.stuck);
+      if (isPausedStuckReason(reason, null) && isLaneIndefinitelyPaused(x.project, "", p.id || "", x.root, x.queue, allHosts)) continue;
       const lk = normQueueListKey(x.root, x.queue);
       const key = `sh|${p.id}|${x.project}|${lk}|${reason}`;
       const label = `${projName(x.project, {always: true, plain: true})}（${p.label || p.id}）`;

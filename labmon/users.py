@@ -4077,6 +4077,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         return snap
     from . import colabpool as CLP
     from . import ephemeral as EP
+    from . import overview as OV
     from . import pool as PO
     my_colab = EP.colab_view(who.name)
     my_colab_pools = CLP.user_pool_ids(who)
@@ -4084,11 +4085,21 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     av_map = avatars_map(who)
     rep_summary = report_summary(see=lambda e: can_see_report(who, e))
     occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None
+    raw_hosts = snap.get("hosts") if isinstance(snap.get("hosts"), list) else ()
+    raw_sched = snap.get("sched") if isinstance(snap.get("sched"), dict) else None
     if who.role == "admin":
         out = _view_admin(
             who, snap, av_map, my_colab, occ_since, lite=lite, pool_module=PO,
             colab_pools=colab_pools, my_colab_pools=my_colab_pools,
         )
+        if isinstance(out.get("hosts"), list):
+            out["hosts"], out_pool = OV.strip_paused_stuck(
+                out["hosts"], sched_data=raw_sched,
+                pool_data=out.get("pool") if isinstance(out.get("pool"), dict) else None,
+                ref_hosts=raw_hosts,
+            )
+            if out_pool is not None:
+                out["pool"] = out_pool
         out["reports_summary"] = rep_summary
         return out
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
@@ -4128,7 +4139,12 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["sched"] = _clean_sched(snap.get("sched"), acc.projects, vis_hosts=acc.hosts, snap=snap, viewer_key=who.name.lower())
     out["disk"] = _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
     out["fleet"] = _self_fleet(snap.get("fleet"), person, snap, acc)
-    out["pool"] = pool_view
+    out["hosts"], out_pool = OV.strip_paused_stuck(
+        out["hosts"], sched_data=raw_sched,
+        pool_data=pool_view if isinstance(pool_view, dict) else None,
+        ref_hosts=raw_hosts,
+    )
+    out["pool"] = out_pool if out_pool is not None else pool_view
     if av_map:
         out["avatars"] = av_map
     if my_colab is not None:

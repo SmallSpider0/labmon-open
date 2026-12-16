@@ -1872,11 +1872,13 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
 
 def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dict, work: dict) -> None:
     """把池内合并的等待与推演结果写回共享车道和各任务。"""
+    from . import overview as OV
     paused = bool(lane.get("paused"))
+    stuck_val = None if (paused and OV.is_paused_stuck_reason(sv["stuck"])) else sv["stuck"]
     lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
                 waiting=None if paused else sv["waiting"], dep=None if paused else sv["dep"],
                 head=None if paused else sv["head"], bad={} if paused else sv["bad"],
-                cpu_wait=None if paused else sv["cpu_wait"], stuck=sv["stuck"], consumers=sv["consumers"])
+                cpu_wait=None if paused else sv["cpu_wait"], stuck=stuck_val, consumers=sv["consumers"])
     if sv.get("consumer_spans"):
         lane["consumer_spans"] = sv["consumer_spans"]
     if not paused and sv.get("eta_reasons"):
