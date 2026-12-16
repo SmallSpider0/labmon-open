@@ -458,6 +458,7 @@ members = ["alice"]
         # 非池成员 bob：返回 None
         self.assertIsNone(P.summary(snap_pool, who("bob")))
 
+        current = (self.d / "hosts.toml").read_text()
         # #479：manage_data 自动排除他人个人私有独立机
         CF.hosts_file().write_text(
             '[[hosts]]\nid = "h1"\nssh = "u@h1"\nworker_home = "/data/lab/labmon"\n'
@@ -474,6 +475,9 @@ members = ["alice"]
         self.assertEqual(RC.cat_of("pool"), "sched")
         ev_a = {"kind": "pool", "hosts": ["h1", "pool:a100"], "project": "pa", "msg": "pa 搬到 h1"}
         ev_b = {"kind": "pool", "hosts": ["h1", "pool:a100"], "project": "pb", "msg": "pb 搬到 h1"}
+        vis_alice = U.visible(who("alice"), U.Access({"pa"}, {"solo"}, {"solo", "h1", "h2"}))
+        self.assertFalse(vis_alice(ev_a))  # 上一步已移除池，旧迁移记录也应隐藏
+        (self.d / "hosts.toml").write_text(current)
         vis_alice = U.visible(who("alice"), U.Access({"pa"}, {"solo"}, {"solo", "h1", "h2"}))
         self.assertTrue(vis_alice(ev_a))
         self.assertFalse(vis_alice(ev_b))
@@ -2304,7 +2308,7 @@ borrow_for = ["pc"]
                     for r in rows:
                         self.assertTrue(r["other"] and r["pool_plan"])
                         self.assertEqual((r["p"], r["n"], r["lane"]), (None, "他人占用", None))
-                        self.assertFalse(set(r) - {"p", "n", "lane", "t0", "t1", "g", "st", "pool_plan", "other", "gpu_n"})
+                        self.assertFalse(set(r) - {"p", "n", "lane", "t0", "t1", "g", "st", "pool_plan", "other", "person", "gpu_n"})
         owner = U.Ident("alice", "user", frozenset({"read"}), "session", "")
         mine = U.view_occ(owner, snap, acc=U.Access({"pa"}, set(), {"h1", "h2"}))["occ"]
         self.assertEqual(mine, snap["occ"])
@@ -3480,10 +3484,16 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
                     "user_stats": [{"user": "amy", "gpus": 0.0, "running": 0, "queued": 2, "weight": 1}]}
         self.assertEqual(P._derive_my_stat(legacy_p, "amy")["deserved_active"], 4.0)
 
-    def test_anon_user_stats_projection_sorting_and_immutability(self):
-        """#1130：_anon_user_stats 白名单脱敏、同分 self 优先、静默自定义权重归入计数、缺字段降级且 summary 不污染原快照。"""
-        self.assertIsNone(P._anon_user_stats({"id": "p1"}, "amy", None))
-        self.assertIsNone(P._anon_user_stats({"id": "p1", "user_stats": None}, "amy", None))
+    def test_member_stats_projection_sorting_and_immutability(self):
+        """#1130：_member_stats 白名单脱敏、同分 self 优先、静默成员保留权重、缺字段降级且 summary 不污染原快照。"""
+        users = {u: {"role": "user", "fleet_person": u.title()} for u in ("amy", "bob", "carol", "dave")}
+        users["unbound"] = {"role": "user"}
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": users}))
+        people = U._ProjectPeople({})
+        unbound = {"user_stats": [{"user": "unbound", "name": "unbound", "gpus": 3}]}
+        self.assertEqual(P._member_stats(unbound, "amy", None, cfg={"members": ["*"]}, people=people), [])
+        self.assertIsNone(P._member_stats({"id": "p1"}, "amy", None, cfg={}, people=people))
+        self.assertIsNone(P._member_stats({"id": "p1", "user_stats": None}, "amy", None, cfg={}, people=people))
         raw_p = {
             "id": "p1", "host_id": "pool:p1", "label": "池1", "exclusive": True,
             "members": ["amy", "bob", "carol", "dave"], "member_weights": {"amy": 2, "dave": 3},
@@ -3497,15 +3507,12 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
             "hosts": [], "queue": {"lists": 1, "claims": {}, "backlog": 0, "items": []},
         }
         orig_snapshot = json.loads(json.dumps(raw_p))
-        res = P._anon_user_stats(raw_p, "amy", None, who_name="Amy")
-        self.assertIsNotNone(res)
-        rows, idle_n = res
-        self.assertEqual(idle_n, 1)
-        self.assertEqual(rows, [
-            {"self": True, "user": "amy", "name": "Amy", "gpus": 2.0, "running": 1, "queued": 1, "weight": 2, "deserved": 2.3, "active": True},
-            {"anon": True, "gpus": 2.0, "queued": 1, "active": True},
-            {"anon": True, "gpus": 0.0, "queued": 2, "active": True},
-        ])
+        rows = P._member_stats(raw_p, "amy", P._derive_my_stat(raw_p, "amy"), cfg=raw_p, people=people)
+        self.assertEqual([r["name"] for r in rows], ["Amy", "Bob", "Carol", "Dave"])
+        self.assertEqual([r["weight"] for r in rows], [2, 1, 1, 3])
+        self.assertEqual(rows[0]["deserved"], 2.3)
+        self.assertTrue(rows[0]["self"])
+        self.assertTrue(all(r["other"] and not {"user", "pk", "admin"} & r.keys() for r in rows[1:]))
         pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
                      "members": ["amy", "bob", "carol", "dave"], "member_weights": {"amy": 2}, "exclusive": True, "worker_home": "/data/w"}}
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
@@ -3514,10 +3521,9 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         out_a = P.summary({"pools": [raw_p]}, boss, pool_map=pm)
         self.assertEqual(raw_p, orig_snapshot, "summary 不得原地修改原快照")
         self.assertEqual(len(out_a["pools"][0]["user_stats"]), 4)
-        self.assertEqual(out_u["pools"][0]["idle_other_count"], 1)
         self.assertEqual(out_u["pools"][0]["user_stats"], rows)
 
-    def test_anon_user_stats_deserved_parity_and_reprojection_idempotency(self):
+    def test_member_stats_deserved_parity_and_reprojection_idempotency(self):
         """#1130 审计回归：本人行 deserved 唯一消费 my_stat.deserved_all（非整数权重/老行缺 deserved 零漂移）；预脱敏快照同查看者幂等、跨查看者零泄露。"""
         pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
                      "members": ["*"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
@@ -3557,11 +3563,10 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         out1 = P.summary({"pools": [raw_wild]}, amy, acc, pool_map=pm)
         out2 = P.summary(out1, amy, acc, pool_map=pm)
         self.assertEqual(out2, out1)
-        self.assertEqual(out2["pools"][0]["idle_other_count"], 1)
+        self.assertEqual(len(out2["pools"][0]["user_stats"]), 3)
         out_cross = P.summary(out1, bob, acc, pool_map=pm)["pools"][0]
         self.assertNotIn("my_stat", out_cross)
-        self.assertEqual(out_cross["idle_other_count"], 2)
-        self.assertEqual(out_cross["user_stats"], [{"anon": True, "gpus": 2.0, "queued": 0, "active": True}])
+        self.assertNotIn("user_stats", out_cross)
         for secret in ("amy", "Amy", "carol", "Carol", "dave", "Dave"):
             self.assertNotIn(secret, json.dumps(out_cross, ensure_ascii=False))
 
@@ -3967,14 +3972,24 @@ class PoolSeriesTest(SmallTest):
                 mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
             adm = P.pool_series("p1", snap, range_key="24h", is_admin=True, pcfg=CF.pools()["p1"])
             usr = P.pool_series("p1", snap, range_key="24h", is_admin=False, own_projs={"p-alice"}, pcfg=CF.pools()["p1"])
+            same = U.view_pool_series(U.Ident("alice", "user", frozenset({"read"}), "session", "a"), snap, "p1",
+                                      acc=U.Access({"p-alice"}, set(), {"h1", "h2"}))
+            self.assertEqual(same["usage"], usr["usage"])
+            cfg = {**CF.pools()["p1"], "members": ["alice", "bob"]}
+            with mock.patch.object(CF, "pools", return_value={"p1": cfg}):
+                peer = U.view_pool_series(U.Ident("alice", "user", frozenset({"read"}), "session", "a"), snap, "p1",
+                                          acc=U.Access({"p-alice"}, set(), {"h1", "h2"}))
+            self.assertEqual(peer["usage"]["members"], [{"label": "Bob", **usr["usage"]["others"]}])
+            for secret in ("p-alice", "p-bob", "j_b", "j_run", "bob", "j_proxy"):
+                self.assertNotIn(secret, json.dumps(peer))
         by_k = {m["key"]: m for m in adm["usage"]["members"]}
         # Alice: done 0.5*0.5h=0.25 + run 1.0*0.5h=0.5 -> 0.75 卡·时; cpu: 2.0 + 1.0 = 3.0 核·时
         self.assertEqual((by_k["alice"]["gpu_h"], by_k["alice"]["cpu_h"]), (0.75, 3.0))
         # Bob: done 2.0*1h=2.0 卡·时, 4.0 核·时（保活与 proxy 已跳过）
         self.assertEqual((by_k["bob"]["gpu_h"], by_k["bob"]["cpu_h"]), (2.0, 4.0))
-        # 普通用户严格零泄露：无 members、无 Bob/p-bob，mine/others 精确守恒
+        # 退池成员仅计入合计，不下发人员曲线，mine/others 精确守恒
         self.assertEqual(usr["usage"]["scope"], "user")
-        self.assertNotIn("members", usr["usage"])
+        self.assertEqual(usr["usage"]["members"], [])
         self.assertEqual((usr["usage"]["mine"]["gpu_h"], usr["usage"]["mine"]["cpu_h"]), (0.75, 3.0))
         self.assertEqual((usr["usage"]["others"]["gpu_h"], usr["usage"]["others"]["cpu_h"]), (2.0, 4.0))
         raw_u = json.dumps(usr, ensure_ascii=False)

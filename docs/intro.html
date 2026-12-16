@@ -772,17 +772,17 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <figcaption><ol>
       <li>顶部融合规格、近24h利用率与超薄卡位总览条。</li>
       <li>左栏看可用算力、成员顺位与显存/CPU/内存紧凑水位条。</li>
-      <li>右栏默认看成员或个人占用，点图例可独看单人并切四维曲线。</li>
+      <li>右栏默认看成员占用，点图例可独看单人并切四维曲线。</li>
       <li>每卡明细默认折叠按池记忆，下方直达公平份额调度表。</li>
     </ol></figcaption>
   </figure>
 
   <figure class="guide">
     <h3>共享盘 <code>#/disk</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="共享盘还剩四分之一，个人目录近一天增长较快，公共资源单独统计">
+    <svg viewBox="0 0 328 164" role="img" aria-label="共享盘还剩四分之一，展示同盘按人总额与个人目录增量，公共资源单独统计">
       <text class="pin" x="16" y="29">①</text><text x="44" y="27">已用 75%</text><text x="233" y="27">剩余 25%</text>
       <rect class="band" x="18" y="39" width="292" height="12" rx="5"/><rect class="f-lab" x="18" y="39" width="219" height="12" rx="5"/>
-      <text class="pin" x="16" y="80">②</text><text x="44" y="78">个人目录</text><text x="218" y="78">+36 GiB</text>
+      <text class="pin" x="16" y="80">②</text><text x="44" y="78">按人总额 · 本人目录</text><text x="218" y="78">+36 GiB</text>
       <text class="pin" x="16" y="115">③</text><text x="44" y="113">近 24 小时</text>
       <path class="shade" d="M142 116V109l48 -2 24 1 48 -8 46 -12v28Z"/><path class="fit" d="M142 109l48 -2 24 1 48 -8 46 -12"/>
       <path class="axis" d="M12 125H316"/>
@@ -790,7 +790,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </svg>
     <figcaption><ol>
       <li>先看还剩多少空间，再决定是否解压数据。</li>
-      <li>展开自己的目录，按增量找出最近写得最多的项目。</li>
+      <li>先看同盘各人占用总额，再展开本人目录按增量定位大头。</li>
       <li>「在涨」和「暴涨」按近一天的增速估算。能重建的缓存放本地盘。</li>
       <li>公共资源单独统计，成员可只读查看。系统目录只显示总量。</li>
     </ol></figcaption>
@@ -1533,7 +1533,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- 普通用户入口与组员机自动接入 -->
   <div class="algo" id="a-member">
     <h3>成员权限与组员机自动接入</h3>
-    <p class="prose">普通成员可以看自己的项目、有权限的主机和所属池的汇总。组员开通账号后，名下平台服务器默认接入本人调度。</p>
+    <p class="prose">普通成员可以看自己的项目、授权主机、同池成员占用与同盘各人总额。组员开通账号后，名下平台服务器默认接入本人调度。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 256" role="img" aria-label="左侧区分管理员与普通成员能看到的内容；右侧展示组内服务器按持有人是否开通账号分流：未开账号的默认只监控，已开账号的默认接入本人调度，支持单台一键切换为仅监控；底部列出五条安全护栏">
@@ -1549,8 +1549,8 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="44" y="86">全组服务器 · 平台操作 · 人员与共有池管理</text>
 
           <rect class="node-r" x="30" y="114" width="290" height="66" rx="6"/>
-          <text class="t" x="44" y="136">普通用户（#/hosts · #/disk）</text>
-          <text class="s" x="44" y="155">本人盘与公共资源只读 · 本人机 · 所属池聚合</text>
+          <text class="t" x="44" y="136">普通用户（#/hosts · #/pool · #/disk）</text>
+          <text class="s" x="44" y="155">同盘各人总额与本人目录 · 同池成员占用</text>
           <text class="s" x="44" y="172">上限：20 项目 · 30 报告/天 · 8 wait · 3 独立机</text>
 
           <!-- 右：组员机分流 -->

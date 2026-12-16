@@ -957,6 +957,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .storage-trend-empty { margin-top: 8px; }
 .storage-bk-hd { margin: 10px 0 4px; }
 .storage-bktbl td.dkb { min-width: 140px; }
+.dk-by-person td:first-child { min-width: 6.5em; white-space: nowrap; }
+.dk-by-person tr.dk-bp-self td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
 .storage-foot { margin-top: 8px; line-height: 1.5; }
 .rk-need .pop-ck { margin-top: 4px; font-weight: 600; }
 .rk-more { margin-top: 6px; }
@@ -1250,6 +1252,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pq-empty { margin-top: 10px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
 .w-task { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
 .w-task .dot { flex: none; }
+.w-behind { margin-top: 2px; line-height: 1.35; white-space: normal; }
 .w-proj { color: var(--muted); white-space: nowrap; }
 a.w-proj { color: var(--muted); text-decoration: none; }
 a.w-proj:hover { color: var(--accent); text-decoration: underline; }

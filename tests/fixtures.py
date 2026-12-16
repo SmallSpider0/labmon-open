@@ -538,6 +538,27 @@ def add_account(name, role, by="测试", **kw):
     return U.add(name, role, by, person=person, **kw)
 
 
+def memory_get(path, token):
+    """内存流走真实 GET 路由与响应头，不监听端口。"""
+    import io
+    from http.client import parse_headers
+    from threading import Event
+    from types import SimpleNamespace
+    from labmon import serve
+    req = object.__new__(serve.Handler)
+    board = SimpleNamespace(shutdown_ev=Event(), min_client_commit=None, ephemeral_urls=[], secure=False)
+    req.server = SimpleNamespace(entry="lan", dport=80, hosts={("localhost", 80)}, board=board)
+    req.client_address = ("127.0.0.1", 0)
+    req.command, req.path, req.request_version = "GET", path, "HTTP/1.1"
+    req.headers = {"Host": "localhost", "Authorization": "Bearer " + token}
+    req.requestline = f"GET {path} HTTP/1.1"
+    req.wfile = io.BytesIO()
+    req.do_GET()
+    req.wfile.seek(0)
+    code = int(req.wfile.readline().split()[1])
+    return code, parse_headers(req.wfile), req.wfile.read()
+
+
 def make_token(name: str = "boss", role: str = "admin", scopes=("admin",)) -> str:
     """在当前 LABMON_STATE 下建账号（还没有就建；第一个必须是管理员，建普通用户前先补一个 boss）与一个令牌，返回令牌原文。
     不设口令（不算 PBKDF2）：令牌就够测路由。建的时候不记进记录页（不打乱各用例对记录的断言）。"""

@@ -121,9 +121,11 @@ class LitePlanTest(SmallTest):
                     nt += 1
             self.assertGreater(nl, 0, who)
             self.assertGreater(nt, 0, who)
-        # 普通用户路径只留本人项目（脱敏在汇总之前，汇总不放出别人的车道）
+        # 普通用户路径：本人车道保留项目名，他人车道经 #1187 脱敏为 other=True、project=None（绝不泄露他人项目名）
         lite, _ = self.views()["user"]
-        self.assertEqual({ln["project"] for h in lite["hosts"] for ln in h["status"]["plan"]["lanes"]}, {"proj-00", "proj-01"})
+        user_lanes = [ln for h in lite["hosts"] for ln in h["status"]["plan"]["lanes"]]
+        self.assertEqual({ln["project"] for ln in user_lanes if not ln.get("other")}, {"proj-00", "proj-01"})
+        self.assertTrue(all(ln.get("project") is None for ln in user_lanes if ln.get("other")))
 
     def test_full_view_and_snapshot_untouched(self):
         """lite=False（离线导出、CLI）照旧逐行；投影不改共享的 snap。"""

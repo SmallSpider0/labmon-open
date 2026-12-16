@@ -2063,8 +2063,8 @@ function tlOccItems(tlh) {
 }
 tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), now: () => D.generated, draw: () => drawTimeline(),
   all: () => { const hs = TLH?.hs || [], xs = tlOccItems(TLH);     // 「全部」也包住主机到期截止线与池待领未来排队时段
-    return tlSpan(xs.map(x => x.t0), [...xs.map(x => x.t1), ...hs.map(h => expiryOf(h, D.generated)?.t).filter(Boolean)]); },
-  near: () => tlOccItems(TLH).map(x => [x.t0, x.t1, x.st === "run" || x.st === "plan"])});
+    return tlSpan(xs.map(x => x.t0), [...xs.map(x => occEnd(x, D.generated)), ...hs.map(h => expiryOf(h, D.generated)?.t).filter(Boolean)]); },
+  near: () => tlOccItems(TLH).map(x => [x.t0, occEnd(x, D.generated), x.st === "run" || x.st === "plan"])});
 function tlPoolWaitRowObj(p, sep, grp, inWin) {
   const {xs, lay} = occPoolRows(occOf(p.host_id));
   inWin(xs);
@@ -2084,7 +2084,7 @@ function drawTimeline() {
   const lastIdxByPool = new Map();
   visHs.forEach((h, idx) => { if (h.pool_id) lastIdxByPool.set(h.pool_id, idx); });
   const {t0, t1} = tlRange(), rows = [], used = new Set();
-  const inWin = xs => { let on = false; for (const x of xs) if (x.t1 > t0 && x.t0 < t1) { on = true; used.add(x.other || !x.p ? "__other__" : x.p); } return on; };
+  const inWin = xs => { let on = false; for (const x of xs) if (occEnd(x, D.generated) > t0 && x.t0 < t1) { on = true; used.add(x.other || !x.p ? "__other__" : x.p); } return on; };
   let idleCount = 0, hiddenIdle = 0;
   const grp = TLH.showHost;
   const sep = visHs.length > 1 || visPools.length > 0;     // 多台主机或含池待领行时每组第一行上面画淡分隔线
@@ -2198,9 +2198,9 @@ function poolWaitGpuDesc(x) {
 function poolWaitRow(p, xs, lay, y, hh, c) {
   let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
   s += occBars(xs, y, hh, c, {layout: lay, color: proj => proj ? color(proj) : "var(--faint)",
-    label: x => x.other || !x.p ? "他人占用" : (x.n || ""),
-    text: x => (x.other || !x.p ? "他人占用" : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
-      + `\n算力池待领（预计） · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${poolWaitGpuDesc(x)}`});
+    label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
+    text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
+      + `\n算力池待领（预计） · ${occTimeText(x, D.generated)}· ${poolWaitGpuDesc(x)}`});
   return s;
 }
 // 一张卡（g 为空是纯 CPU）一行的左栏行名（时间线的 lab，#650：拖着平移时不跟着绘图区挪）
@@ -2217,9 +2217,9 @@ function cardLab(h, g, y, hh, c, isFirst = true) {
 // 一张卡一行的绘图区：中线、占用条、租期到期线、临时主机参考释放线（时间线的 draw；c 可能是左右多画的范围，#650）
 function cardRow(h, g, xs, lay, y, hh, c) {
   let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
-  s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)", label: x => x.other || !x.p ? "他人占用" : (x.n || ""),
-    text: x => (x.other || !x.p ? "他人占用" : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
-      + `\n${occState(x)} · ${ts(x.t0)} → ${ts(x.t1)}（${dur(x.t1 - x.t0)}）· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
+  s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)", label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
+    text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
+      + `\n${occState(x)} · ${occTimeText(x, D.generated)}· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
       + (x.after ? `\n等 ${afterText(x.after)} 跑完才轮到` : "")});
   s += expiryLine(h, y, hh, c, D.generated);
   return s;
@@ -2238,12 +2238,10 @@ const jobKey = j => [j.h?.id, j.root, j.queue, j.name].join("|");
 
 function etaOf(j) {
   // 先用项目看板按日志算的进度；没有就用 worker 推演里这条在跑的（plan 的 run 条）；再按 worker 给这条清单行的预计时长（状态 queues[].dur，
-  // 同类历史、实际/估时比值，#140）；都没有才按清单估时；匿名他人任务仅看 t1 / est_min
+  // 同类历史、实际/估时比值，#140）；都没有才按清单估时；他人任务仅消费后端解析好的精确 t1，省略 t1 时返回 null（绝不拿 est_min 兜底，#1187）
   const p = j.prog || {}, t0 = j.t0, at = (ts, src) => ({ts, rem: ts - D.generated, src});
   if (isOtherJob(j)) {
-    if (j.t1) return at(j.t1, "预计结束");
-    if (j.est_min && t0) return at(t0 + j.est_min * 60, "清单估时");
-    return null;
+    return typeof j.t1 === "number" && Number.isFinite(j.t1) ? at(j.t1, "预计结束") : null;
   }
   const ph = ephemeralPhase(j);
   if (ph && ph.key !== "running") return null;    // 临时主机准备阶段（#576）不推演结束，也不拿 worker 推演或估时补一个
@@ -2276,11 +2274,15 @@ function jobsTable(rows, showHost, fold = false) {
       : j.kind === "ephemeral" ? ""
       : j.src !== "worker" ? `<span class="badge b-mute" ${tip("旧 gpu_queue.sh 在跑：只统计用量，不归 worker 管")}>旧队列</span>`
       : j.kind === "slot" ? `<span class="badge b-mute" ${tip("项目自己的监督进程申请的单元（labmon_worker.py slot）")}>单元</span>` : "";
-    const pr = anon ? null : j.prog?.progress, e = etaOf(j), barBg = anon ? "var(--faint)" : color(j.project);
+    const pr = anon ? null : j.prog?.progress;
+    const pct = anon && typeof j.prog_pct === "number" && Number.isFinite(j.prog_pct)
+      ? Math.max(0, Math.min(100, Math.round(j.prog_pct))) : null;
+    const e = etaOf(j), barBg = anon ? "var(--faint)" : color(j.project);
     const prog = pr ? `<div class="prog">${segBar([{w: pr[1] ? 100 * pr[0] / pr[1] : 0, bg: barBg}], {cls: "bar"})}<span class="sm num nw bar-val w-prog" ${tip(`${pr[0]}/${pr[1]}`)}>${pr[0]}/${pr[1]}</span></div>`
+      : pct != null ? `<div class="prog" ${tip(`进度 ${pct}%`)}>${segBar([{w: pct, bg: barBg}], {cls: "bar"})}<span class="sm num nw bar-val w-prog">${pct}%</span></div>`
       : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: barBg, cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw bar-val w-prog">估</span></div>` : `<span class="mut">—</span>`;
     const eta = e ? `<span class="nw" ${tip("依据：" + e.src)}>${e.rem < 0 ? `<span style="color:var(--warn)">超时 ${dur(-e.rem)}</span>` : `剩 ${dur(e.rem)} · ${tsHM(e.ts)}`}</span>` : `<span class="mut">—</span>`;
-    const nameHtml = anon ? `<span class="nw mut">他人占用</span>` : `<span class="nw">${esc(j.name)}</span>`;
+    const nameHtml = anon ? `<span class="nw mut">${esc(otherJobLabel(j, "run"))}</span>` : `<span class="nw">${esc(j.name)}</span>`;
     const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）
     let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
       ${showHost ? `<td class="nw"><a href="${esc(DH.host(h.id))}" data-drw="${esc(DH.host(h.id))}">${esc(hostShort(h))}</a></td>` : ""}
@@ -2479,7 +2481,7 @@ function waitTaskCell(x, opts = {}) {
   const anon = isOtherJob(x);
   const caps = waitCapsules(x, {anon});
   if (anon) {
-    return `<td><div class="w-task"><span class="dot" style="background:var(--faint)"></span><span class="mut">他人排队</span>${caps}</div></td>`;
+    return `<td><div class="w-task"><span class="dot" style="background:var(--faint)"></span><span class="mut">${esc(otherJobLabel(x, "wait"))}</span>${caps}</div></td>`;
   }
   const tp = x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : "";
   const pLbl = x.project ? pname(x.project) : "";
@@ -2579,10 +2581,13 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const rTip = rankTip(x, jobs);
     const stuck = !anon && !x.start ? (x.stuck || stuckWhy(x)) : null;
     const staleNote = x.stale ? "主机 worker 状态已过期（显示最后已知等待状态）" : "";
+    const bd = !anon && x.pos ? behindDesc(x.pos, pname) : "";
+    const bdLine = bd ? `让位：${bd}` : "";
+    const bdTip = bdLine ? `${bdLine}${x.pos?.behind_until != null ? "（预计放行时间仅供参考，不保证准点）" : ""}` : "";
     const stWhy = anon
       ? [sm.why, staleNote].filter(Boolean).join("\n")
-      : [x.why || sm.why, stuck ? `推演：${stuck}` : "", staleNote].filter(Boolean).join("\n");
-    const stCell = `<td class="nw" ${stWhy ? tip(stWhy) : ""}><span class="badge b-${sm.tone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">状态过期</span>` : ""}</td>`;
+      : [bdTip, (x.why && (!bdLine || !x.why.includes("让位："))) ? x.why : (!bdTip ? sm.why : ""), stuck ? `推演：${stuck}` : "", staleNote].filter(Boolean).join("\n");
+    const stCell = `<td${bdLine ? "" : ' class="nw"'} ${stWhy ? tip(stWhy) : ""}><span class="nw"><span class="badge b-${sm.tone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">状态过期</span>` : ""}</span>${bdLine ? `<div class="sm mut w-behind">${esc(bdLine)}</div>` : ""}</td>`;
     const etaTip = x.start ? "" : anon ? tip("暂未排出预计开跑时刻") : tip(x.pos || x.dep || x.backlog ? `推演里排不上${stuck ? "：" + stuck : ""}` : "被临时指令挡住的不推演");
     const mk = anon ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}` : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
     return `<tr data-mk="${esc(mk)}">`
@@ -2751,15 +2756,15 @@ function memSegs(h) {
   const segs = [], resvLines = [];
   let resvSum = 0;
   for (const j of jobs) {
-    const r = j.use.ram || 0, anon = isOtherJob(j);
+    const r = j.use.ram || 0, anon = isOtherJob(j), oLbl = anon ? otherJobLabel(j) : "";
     if (r > 0) segs.push(seg(100 * r / m.limit, anon ? "var(--faint)" : color(j.project),
-      anon ? `他人占用\n${g1(r)} GiB` : j.kind === "ephemeral" ? `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${j.use.ram_peak != null ? g1(j.use.ram_peak) : "—"}，整台容器工作集）`
+      anon ? `${oLbl}\n${g1(r)} GiB` : j.kind === "ephemeral" ? `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${j.use.ram_peak != null ? g1(j.use.ram_peak) : "—"}，整台容器工作集）`
         : `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${g1(j.use.ram_peak)}，${j.use.nproc} 个进程，按 PSS 计）`,
-      anon ? "他人占用" : j.name));
+      anon ? oLbl : j.name));
     const resv = j.acct ? j.acct.ram - r : 0;
     if (resv > 0.2) {
       resvSum += resv;
-      resvLines.push(anon ? `他人占用：记账还没占上的 ${g1(resv)} GiB`
+      resvLines.push(anon ? `${oLbl}：记账还没占上的 ${g1(resv)} GiB`
         : `${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est?.ram_src || ""}）`);
     }
   }
@@ -2893,15 +2898,15 @@ function resCard(h) {
     const csegs = [], cpuResvLines = [];
     let cpuResvSum = 0;
     for (const j of js) {
-      const c = j.use?.cores || 0, anon = isOtherJob(j);
+      const c = j.use?.cores || 0, anon = isOtherJob(j), oLbl = anon ? otherJobLabel(j) : "";
       if (c > 0) csegs.push(seg(100 * c / q, anon ? "var(--faint)" : color(j.project),
-        anon ? `他人占用：${g1(c)} 核`
+        anon ? `${oLbl}：${g1(c)} 核`
           : `${j.project} · ${j.name}：${g1s(c)} 核${ov[j.project + "|" + j.name] ? `\n超核：给 ${ov[j.project + "|" + j.name].give} 核，1 分钟窗口实测 ${g1(ov[j.project + "|" + j.name].cores)} 核` : ""}`,
-        anon ? "他人占用" : j.name));
+        anon ? oLbl : j.name));
       const resv = (j.acct?.cpu || 0) - c;
       if (resv > 0.05) {
         cpuResvSum += resv;
-        cpuResvLines.push(anon ? `他人占用：记账还没占上的 ${g1(resv)} 核`
+        cpuResvLines.push(anon ? `${oLbl}：记账还没占上的 ${g1(resv)} 核`
           : `${j.name}：记账还没占上的 ${g1(resv)} 核（开跑 3 分钟内按估计值预留：${j.est?.cpu_src || ""}；满 3 分钟后按近 3 分钟窗口核数）`);
       }
     }
@@ -2952,7 +2957,7 @@ function resCard(h) {
       : dkLazy && !DISK_DET.d ? (DISK_DET.err ? `<span class="sm mut">7 天曲线取不到</span>` : `<span class="sm mut">7 天曲线加载中…</span>`) : "7 天曲线攒数据中";
     s += row(`<a href="#/disk">共享盘</a>`, sharedBar(x, false), `<span style="${x.dk.free < x.dk.warn_gb ? "color:var(--bad)" : ""}">剩 ${Math.round(x.dk.free)} / ${Math.round(x.dk.total)} GiB</span>${eta != null ? `<span class="mut" style="${eta < 3 ? "color:var(--bad)" : ""}">约 ${eta} 天满</span>` : ""}`,
       dkSpk,
-      `${x.dk.path}：组里各服务器挂的同一块盘，总量与剩余由 df 直接读出\n${diskProg(dkFull || D.disk)}\n红线：剩余低于 ${x.dk.warn_gb} GiB 告警\n点「共享盘」看${LIVE && ME && !ME.admin ? "本人用量" : "各人用了多少"}`);
+      `${x.dk.path}：组里各服务器挂的同一块盘，总量与剩余由 df 直接读出\n${diskProg(dkFull || D.disk)}\n红线：剩余低于 ${x.dk.warn_gb} GiB 告警\n点「共享盘」看${LIVE && ME && !ME.admin ? (D.disk?.by_person?.length ? "本人目录与各人总额" : "本人用量") : "各人用了多少"}`);
   }
   const nf = h.standalone ? null : pr.nfs;
   if (nf) {                                       // 共享盘读写延迟：条的一半是近 14 天基线（竖线），超过基线变红

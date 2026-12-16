@@ -77,21 +77,6 @@ def _scan_svg_non_scaling(html):
     return p.issues
 
 
-def _get(path, token):
-    """内存流走真实 GET 路由与响应头，不监听端口。"""
-    req = object.__new__(serve.Handler)
-    board = SimpleNamespace(shutdown_ev=Event(), min_client_commit=None, ephemeral_urls=[], secure=False)
-    req.server = SimpleNamespace(entry="lan", dport=80, hosts={("localhost", 80)}, board=board)
-    req.command, req.path, req.request_version = "GET", path, "HTTP/1.1"
-    req.headers = {"Host": "localhost", "Authorization": "Bearer " + token}
-    req.requestline = f"GET {path} HTTP/1.1"
-    req.wfile = io.BytesIO()
-    req.do_GET()
-    req.wfile.seek(0)
-    code = int(req.wfile.readline().split()[1])
-    return code, parse_headers(req.wfile), req.wfile.read()
-
-
 class PageAssetsTest(SmallTest):
     def test_http_and_single_file_bytes(self):
         assets = C.static_assets()
@@ -232,7 +217,7 @@ class PageVersionTest(MediumTest):
                 self.assertNotIn(marker, C.render_page(tpl, {}))
                 with (root / src).open("a", encoding="utf-8") as f:
                     f.write(marker)
-                code, headers, _ = _get("/api/me", tok)
+                code, headers, _ = fixtures.memory_get("/api/me", tok)
                 self.assertEqual(code, 200)
                 version = headers["x-labmon-ui-version"]
                 self.assertNotEqual(version, before)
@@ -240,7 +225,7 @@ class PageVersionTest(MediumTest):
                 self.assertIn(marker, C.render_page(tpl, {}))
                 new, = set(C.static_assets()) - old
                 self.assertRegex(new, rf"^{stem}\.[0-9a-f]{{12}}\.{ext}$")
-                code, headers, raw = _get("/assets/" + new, tok)
+                code, headers, raw = fixtures.memory_get("/assets/" + new, tok)
                 self.assertEqual(code, 200)
                 self.assertEqual(headers["X-Labmon-UI-Version"], version)
                 self.assertIn(marker.encode(), raw)
@@ -270,7 +255,7 @@ class PageContractTest(LargeTest):
         records.log_events([{"kind": "config", "msg": "示例变更"}])
 
         def get(path):
-            code, _, raw = _get(path, token)
+            code, _, raw = fixtures.memory_get(path, token)
             self.assertEqual(code, 200)
             return json.loads(raw)
 
@@ -327,17 +312,18 @@ class PageContractTest(LargeTest):
         for k in ("shares", "members", "member_weights"):
             self.assertNotIn(k, usr_p)
         self.assertIn("my_stat", usr_p)
-        self.assertEqual((usr_p.get("idle_other_count"), len(usr_p["user_stats"])), (0, 2))
+        self.assertEqual(len(usr_p["user_stats"]), 2)
         self.assertTrue(any(r.get("self") is True and "pk" not in r and "admin" not in r for r in usr_p["user_stats"]))
-        anon_rows = [r for r in usr_p["user_stats"] if r.get("anon") is True]
-        self.assertEqual(len(anon_rows), 1)
-        self.assertEqual(set(anon_rows[0].keys()), {"anon", "gpus", "queued", "active"})
-        self.assertNotIn("Bob", json.dumps(usr_p, ensure_ascii=False))
+        peer, = [r for r in usr_p["user_stats"] if r.get("other") is True]
+        self.assertEqual(peer["name"], "Bob")
+        self.assertNotIn("user", peer)
+        self.assertNotIn("p-bob", json.dumps(usr_p, ensure_ascii=False))
+        self.assertEqual(usr_p["queue"]["items"][0]["person"], "Bob")
         self.assertIsNone(v_out["pool"])
         self.check_types(root, {
             "OverviewSnap": v_adm, "PoolSnap": v_adm["pool"], "SchedSnap": v_adm["sched"],
             "SchedProject": v_adm["sched"]["projects"][0],
-            "PoolItem": usr_p, "PoolMyStat": usr_p["my_stat"], "PoolUserStat": anon_rows[0],
+            "PoolItem": usr_p, "PoolMyStat": usr_p["my_stat"], "PoolUserStat": peer,
         })
         self.check_types(root, {"OverviewSnap": v_usr, "PoolUserStat": [r for r in usr_p["user_stats"] if r.get("self")][0]})
         self.check_types(root, {"OverviewSnap": v_out})
@@ -351,7 +337,7 @@ class PageContractTest(LargeTest):
         self.assertIsNone(ps_out)
         self.assertEqual(ps_adm["usage"]["scope"], "admin")
         self.assertEqual(ps_usr["usage"]["scope"], "user")
-        self.assertNotIn("members", ps_usr["usage"])
+        self.assertIn("members", ps_usr["usage"])
         self.check_types(root, {"PoolSeriesResp": ps_adm})
         self.check_types(root, {"PoolSeriesResp": ps_usr})
 
