@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import json
+import math
 import time
+import unicodedata
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Callable, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence, TypedDict, Unpack, cast
 
 from . import agent as AG
 from . import borrow as B
@@ -80,6 +82,240 @@ class Out:
 def usage(msg: str) -> dict:
     """参数错：客户端照旧 ap.error（退出码 2）。"""
     return {"rc": 2, "out": "", "err": "", "usage": msg}
+
+
+def disp_width(s: str) -> int:
+    """计算终端等宽显示宽度（全角/宽字符按 2 计，唯一实现）。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+
+
+def pad_cell(s: str, width: int) -> str:
+    """按终端显示宽度右补空格（唯一实现）。"""
+    return s + (" " * max(0, width - disp_width(s)))
+
+
+def render_table(headers: Sequence[str], rows: Sequence[Sequence[str]], *, indent: str = "  ") -> list[str]:
+    """统一终端中文宽字符对齐表格渲染（`labmon host list` 与 `labmon colab pools` 共用）。"""
+    widths = [disp_width(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            if i < len(widths):
+                widths[i] = max(widths[i], disp_width(cell))
+
+    def _fmt(cols: Sequence[str]) -> str:
+        return indent + " | ".join(
+            pad_cell(cols[i], widths[i]) if i < len(cols) - 1 else cols[i]
+            for i in range(len(cols))
+        ).rstrip()
+
+    sep = indent + "-+-".join("-" * w for w in widths)
+    return [_fmt(headers), sep, *(_fmt(r) for r in rows)]
+
+
+def _as_mapping(val: object) -> Mapping[str, Any]:
+    return val if isinstance(val, Mapping) else {}
+
+
+def _nonneg_int_or_zero(val: object) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def is_colab_pool_available(pool: Mapping[str, Any]) -> bool:
+    """判断一条 Colab 池记录是否属于已接入/可用的池（唯一实现）：
+    - 合法 pool_id 须为 `colab:<账号>`；
+    - 服务端为全新账号合成的未落盘虚拟默认池（virtual=True）若无供给端配置/在线、无余额、无队列、无租约且非共享，则不计入可用池；
+    - 已持久化池（virtual=False 或旧版未带 virtual 字段）一律视为可用池。"""
+    if not isinstance(pool, Mapping):
+        return False
+    pid = pool.get("pool_id")
+    if not isinstance(pid, str) or not pid.startswith("colab:") or len(pid) <= 6:
+        return False
+    if pool.get("virtual") is not True:
+        return True
+    if pool.get("shared") or pool.get("is_owner") is False or str(pool.get("role") or "").lower() == "member":
+        return True
+    hsum = _as_mapping(pool.get("host_summary"))
+    pinfo = _as_mapping(hsum.get("provider_info"))
+    if (
+        hsum.get("provider_online")
+        or pool.get("provider_online")
+        or pinfo.get("online")
+        or pinfo.get("configured")
+        or _nonneg_int_or_zero(hsum.get("warm_cards_count")) > 0
+        or _nonneg_int_or_zero(hsum.get("active_cards_count")) > 0
+    ):
+        return True
+    pstate = _as_mapping(pool.get("provider_state"))
+    if pstate.get("balance") is not None or pstate.get("updated") or pool.get("balance") is not None:
+        return True
+    if _nonneg_int_or_zero(pool.get("queues_count")) > 0 or _nonneg_int_or_zero(pool.get("active_leases")) > 0:
+        return True
+    jc = _as_mapping(pool.get("job_counts"))
+    return any(_nonneg_int_or_zero(v) > 0 for v in jc.values())
+
+
+def filter_available_colab_pools(
+    pools: Iterable[object],
+    *,
+    include_uninitialized: bool = False,
+) -> list[dict[str, Any]]:
+    """筛选合法且可用的 Colab 池列表（唯一实现；`include_uninitialized=True` 时保留未接入虚拟默认池）。"""
+    out: list[dict[str, Any]] = []
+    for p in pools:
+        if not isinstance(p, Mapping):
+            continue
+        pid = p.get("pool_id")
+        if not isinstance(pid, str) or not pid.startswith("colab:") or len(pid) <= 6:
+            continue
+        if include_uninitialized or is_colab_pool_available(p):
+            out.append(dict(p))
+    return out
+
+
+def _colab_effective_targets(pool: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_t = pool.get("effective_targets")
+    targets: list[dict[str, Any]] = []
+    if isinstance(raw_t, Sequence) and not isinstance(raw_t, (str, bytes)):
+        for item in raw_t:
+            if isinstance(item, Mapping) and item.get("accel"):
+                targets.append({"accel": str(item["accel"]), "high_mem": bool(item.get("high_mem"))})
+    if not targets:
+        hm = bool(pool.get("high_mem"))
+        raw_go = pool.get("gpu_order")
+        if isinstance(raw_go, Sequence) and not isinstance(raw_go, (str, bytes)):
+            for g in raw_go:
+                if isinstance(g, str) and g.strip():
+                    targets.append({"accel": g.strip(), "high_mem": hm})
+    if not targets:
+        targets = [{"accel": "T4", "high_mem": bool(pool.get("high_mem"))}]
+    return targets
+
+
+def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
+    """将 `/api/colab/pools` 单条池记录规整为脱敏结构化摘要（`labmon colab pools`、`--json` 与 `labmon host list` 唯一共用）。"""
+    pid = str(pool.get("pool_id") or "").strip()
+    owner = str(pool.get("owner") or "").strip() or (pid[6:] if pid.startswith("colab:") else "")
+    label = str(pool.get("label") or "").strip() or pid
+    raw_role = str(pool.get("role") or "").strip().lower()
+    if raw_role in ("owner", "member"):
+        role = raw_role
+    elif isinstance(pool.get("is_owner"), bool):
+        role = "owner" if pool["is_owner"] else "member"
+    else:
+        role = "owner"
+    role_text = "池主" if role == "owner" else "成员"
+
+    hsum = _as_mapping(pool.get("host_summary"))
+    pinfo = _as_mapping(hsum.get("provider_info"))
+    prov_online = bool(hsum.get("provider_online")) if "provider_online" in hsum else bool(pool.get("provider_online"))
+    raw_online = bool(pinfo.get("online"))
+    reconciled = bool(pinfo.get("reconciled"))
+    if isinstance(pool.get("provider_state_text"), str) and pool["provider_state_text"] in ("在线", "对账中", "离线") and not hsum:
+        prov_state = pool["provider_state_text"]
+    elif prov_online:
+        prov_state = "在线"
+    elif raw_online and not reconciled:
+        prov_state = "对账中"
+    else:
+        prov_state = "离线"
+
+    pstate = _as_mapping(pool.get("provider_state"))
+    raw_bal = pstate.get("balance") if "balance" in pstate else pool.get("balance")
+    bal: float | None = None
+    if isinstance(raw_bal, (int, float)) and not isinstance(raw_bal, bool) and math.isfinite(float(raw_bal)):
+        bal = round(float(raw_bal), 2)
+    bal_text = f"{bal:.1f}".rstrip("0").rstrip(".") + " CU" if bal is not None else "未知"
+
+    warm_raw = (
+        hsum.get("warm_cards_count") if "warm_cards_count" in hsum
+        else (pool.get("warm_cards_count") if "warm_cards_count" in pool else pool.get("warm_idle_cards"))
+    )
+    warm_idle = _nonneg_int_or_zero(warm_raw)
+    active_raw = (
+        hsum.get("active_cards_count") if "active_cards_count" in hsum
+        else (pool.get("active_cards_count") if "active_cards_count" in pool else pool.get("active_cards"))
+    )
+    active_cards = max(_nonneg_int_or_zero(active_raw), _nonneg_int_or_zero(pool.get("active_leases")), warm_idle)
+    max_conc = max(1, _nonneg_int_or_zero(pool.get("max_concurrent") or 1))
+
+    jc = _as_mapping(pool.get("job_counts"))
+    running_jobs = _nonneg_int_or_zero(jc.get("running") if "running" in jc else pool.get("running_jobs"))
+    queued_jobs = _nonneg_int_or_zero(jc.get("queued") if "queued" in jc else pool.get("queued_jobs"))
+
+    targets = _colab_effective_targets(pool)
+    targets_text = " → ".join(f"{t['accel']}(高内存)" if t["high_mem"] else str(t["accel"]) for t in targets)
+    members = pool.get("members")
+    if isinstance(members, Sequence) and not isinstance(members, (str, bytes)):
+        members_count = len(members)
+    elif "members_count" in pool:
+        members_count = max(1, _nonneg_int_or_zero(pool.get("members_count")))
+    else:
+        members_count = 1
+    req_drive = bool(
+        pool.get("effective_require_drive_sync")
+        if "effective_require_drive_sync" in pool
+        else pool.get("require_drive_sync")
+    )
+
+    return {
+        "pool_id": pid,
+        "label": label,
+        "owner": owner,
+        "role": role,
+        "role_text": role_text,
+        "shared": bool(pool.get("shared")) or members_count >= 2,
+        "provider_online": prov_online,
+        "provider_state_text": prov_state,
+        "balance": bal,
+        "balance_text": bal_text,
+        "active_cards": active_cards,
+        "warm_idle_cards": warm_idle,
+        "max_concurrent": max_conc,
+        "running_jobs": running_jobs,
+        "queued_jobs": queued_jobs,
+        "effective_targets": targets,
+        "targets_text": targets_text,
+        "require_drive_sync": req_drive,
+        "members_count": members_count,
+    }
+
+
+def format_colab_pools(pools: Sequence[Mapping[str, Any]], *, section: bool = False) -> str:
+    """格式化可用 Colab 池清单（唯一实现：`labmon colab pools` 与 `labmon host list` 底部摘要共用）。"""
+    items = [colab_pool_summary(p) for p in pools]
+    if not items:
+        if section:
+            return ""
+        return (
+            "[labmon] 暂无可用 Colab 池；如需自建供给端请执行 "
+            "labmon colab host token --pool colab:<账号> --save && "
+            "labmon colab host install --pool colab:<账号>，"
+            "或让池主在看板「Colab（#/colab）」将你拉入共享池"
+        )
+    headers = ("池", "名称", "角色", "供给端", "余额", "热卡/上限", "排队", "生效 GPU 档位")
+    rows: list[tuple[str, ...]] = []
+    for it in items:
+        cards_s = f"{it['active_cards']}/{it['max_concurrent']}"
+        if it["warm_idle_cards"] > 0:
+            cards_s += f"（{it['warm_idle_cards']}空闲）"
+        q_s = f"{it['queued_jobs']}" if it["running_jobs"] == 0 else f"{it['queued_jobs']}（{it['running_jobs']}在跑）"
+        rows.append((
+            it["pool_id"],
+            it["label"],
+            it["role_text"],
+            it["provider_state_text"],
+            it["balance_text"],
+            cards_s,
+            q_s,
+            it["targets_text"],
+        ))
+    lines = render_table(headers, rows)
+    if section:
+        head = f"可用 Colab 池（共 {len(items)} 个，投放用 labmon queue new/add colab:<池主> ...；详查用 labmon colab pools）："
+        return "\n".join([head, *lines])
+    return "\n".join(lines)
 
 
 def borrow_text(b: dict | None) -> str:
@@ -343,18 +579,37 @@ def _pool_row(p: dict, full: dict, snap_hosts: dict, who: U.Ident | None) -> dic
     }
 
 
+def _colab_pool_rows(who: U.Ident | None, scope: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """构造 GET /api/hosts 附带的可用 Colab 池脱敏摘要列表（严格仅本人所属池，异常温和降级不影响主输出）。"""
+    if who is None:
+        return []
+    try:
+        from . import colabpool as CLP
+        raw = CLP.list_pools_for_user(who)
+    except Exception:  # noqa: BLE001 — Colab 池读库异常时降级为空，不阻断主 hosts 列表
+        return []
+    avail = filter_available_colab_pools(raw)
+    if isinstance(scope, Mapping) and scope.get("restricted"):
+        allowed = {str(x) for x in (scope.get("colab_pools") or []) if isinstance(x, str)}
+        avail = [p for p in avail if str(p.get("pool_id") or "") in allowed]
+    return [colab_pool_summary(p) for p in avail]
+
+
 def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     """GET /api/hosts：用户级主机清单里的主机（labmon host list、labmon borrow 不给参数时列）。没有清单时 missing 是它的路径。
     传了 project 时经唯一三层求值 projects.compute_scope(project, who=who) 过滤为该项目当前可用主机、共有算力池与借用机，并附 compute_scope 摘要（#357）。
     管理员（或 who=None）默认排除他人私有的 member_auto 主机及其 home_with 引用（#236）；普通用户交由 serve.py 按 access 筛选本人可用主机（含本人 member_auto）。
     worker_home 已补缺省值；home_with 是与它共用 worker_home 的别的在用主机（config.home_peers，#35 A；已归还或独立机为 []）。
-    每台主机附带服务端唯一实现 caps / tags（caps.host_tags）与实时状态/卡汇总；顶层 ephemeral_hosts 列出当前用户可见的在线临时实例（不依赖 hosts.toml，#690 U9 / S4）。
+    每台主机附带服务端唯一实现 caps / tags（caps.host_tags）与实时状态/卡汇总；顶层 ephemeral_hosts 列出当前用户可见的在线临时实例（不依赖 hosts.toml，#690 U9 / S4）；
+    顶层 colab_pools 列出当前用户可用 Colab 池脱敏摘要（#1210，严格仅本人所属池，异常温和降级）。
     同时返回分类字段与托管公钥指纹（绝不返回私钥路径或原文）。"""
     snap_raw = snapshot() or {}
     eph_out = _ephemeral_host_rows(who, snap_raw, project=project)
     hf = hosts_file()
     if not hf.exists():
-        res = {"missing": str(hf), "hosts": [], "pools": [], "ephemeral_hosts": eph_out}
+        scope_empty = PJ.compute_scope(project, who=who, hosts=[], pool_map={}) if project else None
+        cp_out = _colab_pool_rows(who, scope_empty)
+        res = {"missing": str(hf), "hosts": [], "pools": [], "ephemeral_hosts": eph_out, "colab_pools": cp_out}
         if project:
             res["project"] = project
             res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
@@ -373,8 +628,9 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if isinstance(e, dict) and e.get("id")}
     out = _configured_host_rows(who, act, full, pm, scope, filter_other, snap_raw, snap_hosts)
     p_out = [_pool_row(p, full, snap_hosts, who) for p in pm.values() if scope is None or p["id"] in scope["pools"]]
+    cp_out = _colab_pool_rows(who, scope)
 
-    res = {"missing": None, "hosts": out, "pools": p_out, "ephemeral_hosts": eph_out}
+    res = {"missing": None, "hosts": out, "pools": p_out, "ephemeral_hosts": eph_out, "colab_pools": cp_out}
     if scope is not None:
         res["project"] = project
         res["compute_scope"] = PJ.compute_view(cast(str, project), who=who, hosts=act_all, pool_map=pm)

@@ -18,7 +18,7 @@ from ..state import file_sig, load_json
 from .model import (
     CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
-    USER_ID_RE, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
+    USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
     _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
     _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _mapping_or_empty, _norm_colab_grab,
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
@@ -273,6 +273,8 @@ def _row_to_pool(
     ).fetchall()
     counts = {str(st): int(cnt) for st, cnt in j_rows}
     now = util.now()
+    grab = _norm_colab_grab(synced_ps.get("grab"))
+    eff_targets = _pool_effective_targets(row, grab)
     host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now)
     if not is_viewer_owner:
         host_summary["provider_info"].pop("configured", None)
@@ -285,6 +287,9 @@ def _row_to_pool(
         "pool_id": str(pid),
         "owner": str(owner),
         "label": str(label or f"{owner} 的 Colab 池"),
+        "virtual": False,
+        "is_owner": is_viewer_owner,
+        "role": "owner" if is_viewer_owner else "member",
         "members": members,
         "member_details": [
             {"user": str(r[0]), "role": str(r[1]), "added_at": float(r[2]), "added_by": str(r[3])}
@@ -295,6 +300,7 @@ def _row_to_pool(
         "max_concurrent": int(max_c),
         "gpu_order": [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)],
         "high_mem": bool(high_mem),
+        "effective_targets": eff_targets,
         "default_timeout_min": int(def_to),
         "default_max_cu": float(def_cu) if def_cu is not None else None,
         "idle_release_s": int(idle_s),
@@ -343,10 +349,15 @@ def _virtual_default_pool(
     pid = colab_pool_id(canon)
     members = [canon]
     synced_ps, drive_sum = _sync_pstate_drive_views(dict(pstate or {}), members)
+    v_grab = _norm_colab_grab(synced_ps.get("grab"))
+    v_targets = normalize_colab_targets(v_grab.get("targets"), strict=False) or [{"accel": "T4", "high_mem": False}]
     out: dict[str, Any] = {
         "pool_id": pid,
         "owner": canon,
         "label": f"{canon} 的 Colab 池",
+        "virtual": True,
+        "is_owner": True,
+        "role": "owner",
         "members": members,
         "member_details": [{"user": canon, "role": "owner", "added_at": 0.0, "added_by": canon}],
         "members_ver": 1,
@@ -354,6 +365,7 @@ def _virtual_default_pool(
         "max_concurrent": DEFAULT_MAX_CONCURRENT,
         "gpu_order": [],
         "high_mem": False,
+        "effective_targets": v_targets,
         "default_timeout_min": DEFAULT_TIMEOUT_MIN,
         "default_max_cu": None,
         "idle_release_s": DEFAULT_IDLE_RELEASE_S,
@@ -1044,6 +1056,7 @@ def pool_host_summary(
             "configured": bool(pstat.get("configured")),
         },
         "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") == "warm_idle"),
+        "active_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") in WARM_CARD_ACTIVE_STATES),
         "adoptable_sessions_count": len(adoptable_items),
         "adoptable_sessions": adoptable_items,
         "grab_summary": counts,

@@ -19,7 +19,7 @@
     labmon wait    -c monitor.toml --job 任务 [--job 项目/任务 …]   同时等这些任务跑完（问看板）：都有结果时退出，全成功 0、其余 4；告警照常退出 1；超过 5 个任务时打汇总并仅列变动/异常项；
                                                             连不上看板不退出、连回来报 server_back；连着 1 小时连不上才以 server_unreachable 告警退出（1）
                                                             一个项目只让一个会话等：已有别的会话在等时拒绝（退出码 3）；--take 改由本会话等（那边下一轮退出）
-    labmon host list [--project <id>] | return <id> [--at 时间 | --now] | restore <id>  用户级主机清单：查看（可按项目可用算力范围过滤）、标记已归还（借来的：跑完就还）、恢复在用（借来的：撤销跑完就还）；改的要 admin 令牌
+    labmon host list [--project <id>] [--json] | return <id> [--at 时间 | --now] | restore <id>  用户级主机清单（兼容别名 labmon hosts）：查看（含底部可用 Colab 池摘要，可按项目可用算力范围过滤）、标记已归还（借来的：跑完就还）、恢复在用（借来的：撤销跑完就还）；改的要 admin 令牌
     labmon host add <id> --ssh user@host [--port 22] [--platform other|none] [--label 名称] [--until 到期] [--data-root 目录] [--disk-warn 20] [--disk-stop 10] [--disk-quota N]
     labmon host edit|test|rm|key <id> [...]                 外部主机双入口：增删改查、连通测试与专用公钥查看/轮换（零私钥上传）
     labmon borrow [<组内服务器> [--until "明天 18:30"] [--for a1,b] [--away]]   借来给自己的项目跑（见 borrow.py；--away 对方说好约定前不用；要 admin 令牌）；不给参数列出在借的
@@ -44,7 +44,7 @@
     labmon project push|pull [-c monitor.toml]               推送配置到看板（首次登记，每篇论文或每个研究课题一个项目）/ 拉回看板配置
     labmon project push --admin [-c monitor.toml]            改了 [[hosts]]、[[queues]] 时：用 labmon login --admin 建的管理员令牌推
     labmon project archive|restore <项目 id>                 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回（见 projects.py）
-    labmon colab launch|keepalive|stop|drive|sync|cleanup|relay [...]  个人/池 Colab 自助命令：脱离启动并核对上线、短 exec 会话/连接保活、停实例收尾（colab_launch.py）、
+    labmon colab pools [--json] [--all] | launch|keepalive|stop|drive|sync|cleanup|relay [...]  个人/池 Colab 自助命令：只读列出本人可用 Colab 池、脱离启动并核对上线、短 exec 会话/连接保活、停实例收尾（colab_launch.py）、
                                                              纯 Python Google Drive v3 同步与断点协议（colab_drive.py）、同步 CU 摘要、清理已结束记录、纯内网本机侧中继上报（colab_relay.py）
 
 只在看板服务那台机器上用的（管的是那台机器上的状态与秘密，不经接口）：
@@ -73,7 +73,6 @@ import subprocess
 import re
 import sys
 import time
-import unicodedata
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
@@ -91,7 +90,10 @@ from . import projects as PJ
 from . import projsync as PS
 from . import service as S
 from . import users as U
-from .api import OVR, WORKER_ACTS, borrow_text, lease_text
+from .api import (
+    OVR, WORKER_ACTS, borrow_text, colab_pool_summary, filter_available_colab_pools,
+    format_colab_pools, lease_text, render_table,
+)
 from .config import PORT, ConfigError, brief, check_future, fmt_time, parse_time, stale_limit
 from .platform import PlatformError
 from .serve import serve
@@ -135,16 +137,6 @@ def _call(method: str, path: str, body: dict[str, Any] | None = None, **kw: Unpa
         return 2
 
 
-def _disp_width(s: str) -> int:
-    """计算终端等宽显示宽度（全角/宽字符按 2 计）。"""
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
-
-
-def _pad_cell(s: str, width: int) -> str:
-    pad = max(0, width - _disp_width(s))
-    return s + (" " * pad)
-
-
 def _tags_text(tags: object) -> str:
     if not isinstance(tags, list):
         return "-"
@@ -154,24 +146,26 @@ def _tags_text(tags: object) -> str:
 
 def _render_host_table(rows: list[tuple[str, str, str, str]]) -> list[str]:
     """统一单表渲染：算力 | 状态 | 卡 | 标签（#690 U9 / S4）。"""
-    headers = ("算力", "状态", "卡", "标签")
-    widths = [_disp_width(h) for h in headers]
-    for r in rows:
-        for i, cell in enumerate(r):
-            widths[i] = max(widths[i], _disp_width(cell))
-    fmt = lambda cols: "  " + " | ".join(
-        _pad_cell(cols[i], widths[i]) if i < len(cols) - 1 else cols[i]
-        for i in range(len(cols))
-    ).rstrip()
-    sep = "  " + "-+-".join("-" * w for w in widths)
-    out = [fmt(headers), sep]
-    out.extend(fmt(r) for r in rows)
-    return out
+    return render_table(("算力", "状态", "卡", "标签"), rows)
+
+
+def _cmd_colab_pools(*, as_json: bool, show_all: bool) -> int:
+    r = _call("GET", "/api/colab/pools", timeout=30)
+    if isinstance(r, int):
+        return r
+    raw = r.get("pools") if isinstance(r, dict) else None
+    pools = filter_available_colab_pools(raw if isinstance(raw, list) else (), include_uninitialized=show_all)
+    if as_json:
+        print(json.dumps({"pools": [colab_pool_summary(p) for p in pools]}, ensure_ascii=False, indent=2))
+        return 0
+    print(format_colab_pools(pools, section=False))
+    return 0
 
 
 def _cmd_host_list(rest: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog="labmon host list", description="查看可用算力统一单表（含固定/个人/借用/独立主机、共有算力池与在线临时实例）")
-    ap.add_argument("-p", "--project", help="按项目可用算力范围过滤可用主机、共有算力池、借用机与在线临时实例")
+    ap = argparse.ArgumentParser(prog="labmon host list", description="查看可用算力统一单表（含固定/个人/借用/独立主机、共有算力池、在线临时实例与可用 Colab 池摘要）")
+    ap.add_argument("-p", "--project", help="按项目可用算力范围过滤可用主机、共有算力池、借用机、在线临时实例与 Colab 池")
+    ap.add_argument("--json", action="store_true", help="输出结构化 JSON（含主机、共有算力池、在线临时实例与可用 Colab 池摘要）")
     a = ap.parse_args(rest)
     path = f"/api/hosts?project={quote(a.project, safe='')}" if a.project else "/api/hosts"
     r = _call("GET", path)
@@ -180,15 +174,29 @@ def _cmd_host_list(rest: list[str]) -> int:
     pools_list = r.get("pools") or []
     hosts_list = r.get("hosts") or []
     eph_list = r.get("ephemeral_hosts") or []
-    if r.get("missing") and not eph_list:
-        print(f"[labmon] 没有用户级主机清单 {r['missing']}")
-        return 1
     cs = r.get("compute_scope") if a.project else None
+    raw_cp = r.get("colab_pools")
+    colab_pools = filter_available_colab_pools(raw_cp) if isinstance(raw_cp, list) else []
+    if isinstance(cs, dict) and cs.get("restricted"):
+        allowed_cp = {str(x) for x in (cs.get("colab_pools") or []) if isinstance(x, str)}
+        colab_pools = [p for p in colab_pools if str(p.get("pool_id") or "") in allowed_cp]
+    if r.get("missing") and not eph_list and not colab_pools:
+        if a.json:
+            print(json.dumps({**r, "colab_pools": []}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[labmon] 没有用户级主机清单 {r['missing']}")
+        return 1
+    if a.json:
+        print(json.dumps({**r, "colab_pools": [colab_pool_summary(p) for p in colab_pools]}, ensure_ascii=False, indent=2))
+        return 0
+    printed = False
     if isinstance(cs, dict):
         mode_s = "指定范围" if cs.get("restricted") else "不限"
         print(f"[labmon] 项目 {a.project} 可用算力范围（{mode_s}）：主机 {len(hosts_list)} 台，共有算力池 {len(pools_list)} 个"
               + (f"，含借用机 {len(cs.get('borrowed_hosts') or [])} 台" if cs.get("borrowed_hosts") else "")
-              + (f"，在线临时实例 {len(eph_list)} 台" if eph_list else ""))
+              + (f"，在线临时实例 {len(eph_list)} 台" if eph_list else "")
+              + (f"，Colab 池 {len(colab_pools)} 个" if colab_pools else ""))
+        printed = True
         if cs.get("stale"):
             print(f"[labmon] 注意：已自动忽略失效项 {'、'.join(cs['stale'])}（可在看板项目「管理 → 主机与队列 → 可用算力」清理）")
     table_rows: list[tuple[str, str, str, str]] = []
@@ -228,8 +236,10 @@ def _cmd_host_list(rest: list[str]) -> int:
     if table_rows:
         for ln in _render_host_table(table_rows):
             print(ln)
-    elif not a.project:
+        printed = True
+    elif not a.project and not colab_pools:
         print("[labmon] 当前账号暂无可用主机或共有算力池：请联系管理员分配主机或加入共有算力池，也可通过 labmon host add 接入个人主机或使用 Colab 临时实例。")
+        printed = True
     groups: dict = {}                   # 共用 worker 目录的在用主机按目录分组（#35 A；旧看板没有 home_with 时不打）
     for h in hosts_list:
         if h.get("home_with") and not h.get("returned"):
@@ -244,7 +254,11 @@ def _cmd_host_list(rest: list[str]) -> int:
             print(f"  {p['host_id']} 你的项目目录：{u_root}（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
         elif d_root:
             print(f"  {p['host_id']} 共享盘目录：{str(d_root).rstrip('/')}/projects/（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
-    if a.project and not hosts_list and not pools_list and not eph_list:
+    if colab_pools:
+        if printed:
+            print()
+        print(format_colab_pools(colab_pools, section=True))
+    if a.project and not hosts_list and not pools_list and not eph_list and not colab_pools:
         print(f"[labmon] 项目 {a.project} 当前范围内暂无可用主机或算力池：请前往看板项目「管理 → 主机与队列 → 可用算力」开启")
     return 0
 
@@ -1125,6 +1139,9 @@ def cmd_colab(argv: list[str]) -> int:
                    help="纯 Python Google Drive v3 同步与 4-Pass Seqlock 断点协议（pull / push-ckpt / push-out，零 refresh_token 出本机）")
     sub.add_parser("host", add_help=False,
                    help="Colab 池供给侧本机常驻守护（install / uninstall / status / run / token，OAuth 凭据永不离本机）")
+    pp = sub.add_parser("pools", help="只读列出本人有权访问的全部可用 Colab 池（状态、CU 余额、热卡/并发、排队数与生效 GPU 档位）")
+    pp.add_argument("--json", action="store_true", help="输出脱敏结构化 JSON（供脚本与实验会话解析）")
+    pp.add_argument("--all", action="store_true", dest="show_all", help="包含尚未配置供给端或同步余额的本人默认空池")
     kp = sub.add_parser("keepalive", help="每 5 分钟一次短 colab exec 保活、每 15 分钟顺带同步 CU 余额，远端 labmon 进程退出或看板显示已释放就停")
     CL.add_keepalive_args(kp)
     stp = sub.add_parser("stop", help="本机 colab stop 释放实例，再核对活跃数并同步看板")
@@ -1167,6 +1184,8 @@ def cmd_colab(argv: list[str]) -> int:
     if argv[:1] == ["launch"]:
         return CL.launch_cli(["--help"])
     a = ap.parse_args(argv)
+    if a.sub == "pools":
+        return _cmd_colab_pools(as_json=a.json, show_all=a.show_all)
     if a.sub == "sync":
         members = [m.strip() for m in (a.pool_members or "").split(",") if m.strip()] if a.pool_members else None
         return EP.sync_colab_usage(
@@ -1744,6 +1763,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.run("GET", "/api/projects", as_json=ap.parse_args(argv[2:]).json)
     if argv[:1] == ["host"]:
         return cmd_host(argv[1:])
+    if argv[:1] == ["hosts"]:
+        return _cmd_host_list(argv[1:])
     if argv[:1] == ["borrow"]:
         return cmd_borrow(argv[1:])
     if argv[:1] == ["user"]:
