@@ -8,38 +8,17 @@ from .. import lease as LS
 from .. import store as DB
 from .. import util
 from ..records import log_events
-from ..state import load_json
 
 from .queue import save_before_stop
 from .attempts import _online_pool_agent_host, _set_attempt_kill_stage_in_tx, record_attempt_finish
-from .billing import _effective_job_limits, _pool_defaults_in_conn, _resolve_effective_cu_rate
+from .billing import (
+    _eval_running_cu_budget, _live_budget_rates, _pool_defaults_in_conn, _pool_observed_cu_rates_in_conn,
+)
 from .model import (
-    _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty, _norm_colab_grab, _provider_row,
+    _json_dumps, _json_loads_dict, _mapping_or_empty, _norm_colab_grab, _provider_row,
     _save_grab_in_tx, canonical_pool_id, colab_pool_owner,
 )
 from .pools import _POOL_SELECT, _pool_grab, ensure_migrated
-
-
-def _live_budget_rates(now: float) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
-    from .. import ephemeral as EP
-
-    ep_by_hid: dict[str, dict[str, Any]] = {}
-    obs_rates_by_accel: dict[str, float] = {}
-    try:
-        for eh in EP.active_agent_hosts(t=now):
-            ehid = str(eh.get("id") or eh.get("host_id") or "").strip()
-            if not ehid:
-                continue
-            erec = load_json(EP._file(ehid), None)
-            if isinstance(erec, dict):
-                ep_by_hid[ehid] = erec
-                e_acc = str(erec.get("accel") or "").strip()
-                e_rt = erec.get("cu_rate")
-                if e_acc and isinstance(e_rt, (int, float)) and not isinstance(e_rt, bool) and float(e_rt) > 0:
-                    obs_rates_by_accel[_ACCEL_CANON.get(e_acc.lower(), e_acc.upper())] = float(e_rt)
-    except Exception:  # noqa: BLE001
-        pass
-    return ep_by_hid, obs_rates_by_accel
 
 
 def _collect_budget_candidates(
@@ -59,19 +38,9 @@ def _collect_budget_candidates(
         str(c.get("host_id") or ""): str(c.get("accel") or "")
         for c in (grab_p.get("warm_cards") or {}).values()
         if isinstance(c, Mapping) and c.get("host_id") and c.get("accel")
+        and str(c.get("state") or "") not in ("released", "closed", "ended")
     }
-    pool_obs = dict(obs_rates_by_accel)
-    for l_acc_r in conn.execute(
-        "SELECT a.meta_json, l.rate_est FROM colab_cu_ledger l "
-        "JOIN colab_attempts a ON l.attempt_id = a.attempt_id "
-        "WHERE l.pool_id = ? AND l.rate_est IS NOT NULL AND l.rate_est > 0 ORDER BY l.t1 DESC LIMIT 20",
-        (pid,),
-    ).fetchall():
-        lm = _json_loads_dict(l_acc_r[0])
-        la = str(lm.get("accel") or "").strip()
-        if la:
-            ck = _ACCEL_CANON.get(la.lower(), la.upper())
-            pool_obs.setdefault(ck, float(l_acc_r[1]))
+    pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, obs_rates_by_accel)
 
     rows = conn.execute(
         "SELECT a.attempt_id, a.job_id, a.project, a.jobs_name, a.job_name, a.host_id, a.instance_id, "
@@ -110,29 +79,25 @@ def _collect_budget_candidates(
                 "max_cu": max_cu_f, "est_cu": round(est_cu, 4), "cu_rate": cu_r_v, "retry": True,
             })
             continue
-        max_cu = am.get("max_cu")
-        if not (isinstance(max_cu, (int, float)) and not isinstance(max_cu, bool) and float(max_cu) > 0):
-            _, max_cu = _effective_job_limits(jh, default_timeout_min=def_tm, default_max_cu=def_cu)
-        if not max_cu:
-            continue
-        max_cu_f = float(max_cu)
         hid_s = str(hid or "")
-        ep_r = ep_by_hid.get(hid_s) or {}
-        eff_acc = str(am.get("accel") or ep_r.get("accel") or card_accel_by_hid.get(hid_s) or "").strip() or None
-        eff_acc_k = _ACCEL_CANON.get(eff_acc.lower(), eff_acc.upper()) if eff_acc else None
-        live_rt = ep_r.get("cu_rate") if (not iid or not ep_r.get("instance_id") or str(ep_r.get("instance_id")) == str(iid)) else None
-        live_ok = float(live_rt) if (isinstance(live_rt, (int, float)) and not isinstance(live_rt, bool) and float(live_rt) > 0) else None
-        obs_rt = pool_obs.get(eff_acc_k) if eff_acc_k else None
-        stored_live = am.get("cu_rate") if am.get("cu_rate_source") == "live" else None
-        # 优先使用实时实测速率 -> 已确认实时速率 -> 池同规格实测速率 -> 静态初始估算
-        cu_r, _ = _resolve_effective_cu_rate(
-            eff_acc,
-            cu_rate=live_ok or stored_live or obs_rt or am.get("cu_rate") or am.get("rate_delta"),
-            rate_delta=obs_rt,
+        ev = _eval_running_cu_budget(
+            att_meta=am,
+            att_hints=jh,
+            ep_rec=ep_by_hid.get(hid_s),
+            instance_id=iid,
+            card_accel=card_accel_by_hid.get(hid_s),
+            pool_obs_rates=pool_obs,
+            start_ts=st0,
+            now=now,
+            ledger_cu=led_by_aid.get(aid_s, 0.0),
+            default_timeout_min=def_tm,
+            default_max_cu=def_cu,
         )
-        led_cu = led_by_aid.get(aid_s, 0.0)
-        elapsed_h = max(0.0, (now - float(st0 or now)) / 3600.0)
-        est_cu = max(led_cu, elapsed_h * cu_r) if (cu_r is not None and cu_r > 0) else led_cu
+        max_cu_f = ev["max_cu"]
+        if not max_cu_f:
+            continue
+        cu_r = ev["cu_rate"]
+        est_cu = float(ev["est_cu"] or 0.0)
         margin = min(max_cu_f * 0.05, (cu_r * (60.0 / 3600.0)) if (cu_r is not None and cu_r > 0) else 0.0)
         if est_cu >= max(0.0, max_cu_f - margin):
             candidates.append({

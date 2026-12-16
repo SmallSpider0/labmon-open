@@ -15,7 +15,10 @@ from ..state import file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
 from .attempts import _is_cpu_only_hints, active_pool_hosts_map
-from .billing import _effective_job_limits, _merge_spans, _overlap_s, _resolve_effective_cu_rate
+from .billing import (
+    _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
+    _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
+)
 from .model import (
     ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
@@ -1075,45 +1078,53 @@ def _warm_card_guard_metrics(
     default_max_cu: float | None,
     led_by_aid: Mapping[str, float],
     ep_by_hid: Mapping[str, Mapping[str, Any]] | None,
+    pool_obs_rates: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
-    """计算单张热卡的估算单价 CU/h 与运行期预算/超时保护余量（唯一口径，对齐 budgets.py）。"""
+    """计算单张热卡的估算单价 CU/h 与运行期预算/超时保护余量（直接复用 billing 运行期预算唯一实现）。"""
     ep_r = ep_by_hid.get(hid) if (hid and ep_by_hid) else None
-    live_rt = ep_r.get("cu_rate") if (
-        isinstance(ep_r, Mapping) and (not iid or not ep_r.get("instance_id") or str(ep_r.get("instance_id")) == iid)
-    ) else None
     att_meta = att["meta"] if att else {}
     att_hints = att["hints"] if att else {}
-    accel_s = str(c.get("accel") or "CPU")
-    cu_r, _ = _resolve_effective_cu_rate(
-        accel_s,
-        cu_rate=live_rt or att_meta.get("cu_rate") or att_meta.get("rate_delta"),
-    )
-    timeout_min: float | None = None
-    max_cu: float | None = None
-    est_cu: float | None = None
-    elapsed_s: int | None = None
+    card_accel = c.get("accel")
     if not is_idle and st in ("busy", "running", "stopping", "start_pending"):
-        eff_tm, eff_cu = _effective_job_limits(
-            att_hints, default_timeout_min=default_timeout_min, default_max_cu=default_max_cu,
+        ev = _eval_running_cu_budget(
+            att_meta=att_meta,
+            att_hints=att_hints,
+            fallback_meta=pj,
+            ep_rec=ep_r,
+            instance_id=iid,
+            card_accel=card_accel,
+            pool_obs_rates=pool_obs_rates,
+            start_ts=(att["start_ts"] if att and att.get("start_ts") is not None else started_at),
+            now=cur_now,
+            ledger_cu=(led_by_aid.get(aid, 0.0) if aid else 0.0),
+            default_timeout_min=default_timeout_min,
+            default_max_cu=default_max_cu,
         )
-        raw_tm = att_meta.get("timeout_min") if att_meta.get("timeout_min") is not None else pj.get("timeout_min")
-        raw_cu = att_meta.get("max_cu") if att_meta.get("max_cu") is not None else pj.get("max_cu")
-        timeout_min = float(raw_tm) if isinstance(raw_tm, (int, float)) and not isinstance(raw_tm, bool) and float(raw_tm) > 0 else eff_tm
-        max_cu = float(raw_cu) if isinstance(raw_cu, (int, float)) and not isinstance(raw_cu, bool) and float(raw_cu) > 0 else eff_cu
-        st0 = (att["start_ts"] if att and att.get("start_ts") is not None else started_at)
-        if isinstance(st0, (int, float)) and not isinstance(st0, bool) and float(st0) > 0:
-            el = max(0.0, cur_now - float(st0))
-            elapsed_s = int(round(el))
-            led_cu = led_by_aid.get(aid, 0.0) if aid else 0.0
-            est_v = max(led_cu, (el / 3600.0) * cu_r) if (cu_r is not None and cu_r > 0) else (led_cu if led_cu > 0 else None)
-            if est_v is not None:
-                est_cu = round(est_v, 2)
+        cu_r = ev["cu_rate"]
+        timeout_min = ev["timeout_min"]
+        max_cu = ev["max_cu"]
+        est_cu_v = ev["est_cu"]
+        el_s = ev["elapsed_s"]
+        return {
+            "cu_rate": round(cu_r, 2) if (cu_r is not None and cu_r > 0) else None,
+            "timeout_min": round(timeout_min, 1) if timeout_min is not None else None,
+            "max_cu": round(max_cu, 2) if max_cu is not None else None,
+            "est_cu": round(est_cu_v, 2) if est_cu_v is not None else None,
+            "elapsed_s": int(round(el_s)) if el_s is not None else None,
+        }
+    cu_r, _ = _resolve_running_cu_rate(
+        att_meta=att_meta,
+        ep_rec=ep_r,
+        instance_id=iid,
+        card_accel=card_accel,
+        pool_obs_rates=pool_obs_rates,
+    )
     return {
         "cu_rate": round(cu_r, 2) if (cu_r is not None and cu_r > 0) else None,
-        "timeout_min": round(timeout_min, 1) if timeout_min is not None else None,
-        "max_cu": round(max_cu, 2) if max_cu is not None else None,
-        "est_cu": est_cu,
-        "elapsed_s": elapsed_s,
+        "timeout_min": None,
+        "max_cu": None,
+        "est_cu": None,
+        "elapsed_s": None,
     }
 
 
@@ -1127,6 +1138,7 @@ def _pool_warm_cards_preview(
     default_max_cu: float | None = None,
     idle_release_s: int | None = None,
     ep_by_hid: Mapping[str, Mapping[str, Any]] | None = None,
+    obs_rates_by_accel: Mapping[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """提取在线/预热/运行中的热卡只读摘要列表（按真实 warm_cards 字段并关联 colab_attempts/账本补全单价与保护余量）。"""
     cur_now = util.now() if now is None else float(now)
@@ -1134,6 +1146,16 @@ def _pool_warm_cards_preview(
         c for c in (grab.get("warm_cards") or {}).values()
         if isinstance(c, Mapping) and str(c.get("state") or "") not in ("released", "closed", "ended")
     ]
+    if not raw_cards:
+        return []
+    if ep_by_hid is None and obs_rates_by_accel is None:
+        eff_ep_by_hid: Mapping[str, Mapping[str, Any]]
+        eff_obs_rates: Mapping[str, float]
+        eff_ep_by_hid, eff_obs_rates = _live_budget_rates(cur_now)
+    else:
+        eff_ep_by_hid = ep_by_hid or {}
+        eff_obs_rates = obs_rates_by_accel if obs_rates_by_accel is not None else _obs_rates_from_ep_map(eff_ep_by_hid)
+    pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, eff_obs_rates)
     att_by_id: dict[str, dict[str, Any]] = {}
     led_by_aid: dict[str, float] = {}
     reuse_by_inst: dict[str, int] = {}
@@ -1222,7 +1244,7 @@ def _pool_warm_cards_preview(
             c, st=st, is_idle=is_idle, pj=pj, att=att, aid=aid, hid=hid, iid=iid,
             started_at=started_at, cur_now=cur_now,
             default_timeout_min=default_timeout_min, default_max_cu=default_max_cu,
-            led_by_aid=led_by_aid, ep_by_hid=ep_by_hid,
+            led_by_aid=led_by_aid, ep_by_hid=eff_ep_by_hid, pool_obs_rates=pool_obs,
         )
         out.append({
             "host_id": hid,
@@ -1838,11 +1860,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     pools = list_pools_for_user(who, include_ledger=True)
     now = util.now()
     ep_recs = EP._load_all_cached()
-    ep_by_hid = {
-        str(rec.get("host_id") or ""): rec
-        for rec in ep_recs
-        if isinstance(rec, Mapping) and rec.get("host_id")
-    }
+    ep_by_hid, obs_rates_by_accel = _live_budget_rates(now)
     lease_map = active_pool_hosts_map(t=now)
     out: list[dict[str, Any]] = []
     with DB.colab_read_conn() as conn:
@@ -1867,6 +1885,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 default_max_cu=p.get("default_max_cu"),
                 idle_release_s=p.get("idle_release_s"),
                 ep_by_hid=ep_by_hid,
+                obs_rates_by_accel=obs_rates_by_accel,
             )
             eff_targets = _pool_effective_targets(p, grab)
             grab_att = _grab_attention_view(grab)

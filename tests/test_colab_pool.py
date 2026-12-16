@@ -2434,3 +2434,122 @@ class ColabSeriesBoundaryTest(MediumTest):
         # 3. 仅传 host_id（未传 session_name）仍可按 host_id 释放
         rel = CLP.release_warm_card("colab:alice", host_id="h-reused", who=self.alice, t=T0 + 8)
         self.assertTrue(rel["ok"] and rel["session_name"] == "labmon-pool-alice-02")
+
+    def test_1190_r3_warm_card_budget_matches_watchdog_with_pool_obs_rate(self) -> None:
+        """#1190 R3 P1：当前实例无实时单价时，主卡保护余量与 budgets._collect_budget_candidates 100% 共用同规格实测价与用量口径。"""
+        from labmon.colab_pool.budgets import _collect_budget_candidates
+        CLP.ensure_pool("alice", t=T0)
+        CLP.queue_new(self.alice, "proj-a", "colab:alice", "jobs.txt", t=T0)
+        CLP.queue_add(self.alice, "proj-a", "colab:alice", "jobs.txt", ["j_a100 | echo 1 # max_cu=10"], t=T0)
+        att = CLP.record_attempt_start(
+            "colab:alice", "proj-a", "jobs.txt", "j_a100",
+            host_id="vm-a100-1", instance_id="inst-1", cu_rate=1.0, t=T0,
+        )
+        aid = att["attempt_id"]
+        with DB.colab_write_tx("写入 A100 初始估价与热卡快照") as conn:
+            am = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (aid,)).fetchone()[0])
+            am.update({"accel": "A100", "cu_rate": 1.0, "cu_rate_source": "reported", "max_cu": 10.0})
+            conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (json.dumps(am), aid))
+            ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = 'colab:alice'").fetchone()[0] or "{}")
+            ps.setdefault("grab", {})["warm_cards"] = {
+                "labmon-pool-alice-1": {
+                    "host_id": "vm-a100-1", "instance_id": "inst-1", "session_name": "labmon-pool-alice-1",
+                    "accel": "A100", "state": "busy", "attempt_id": aid, "started_at": T0,
+                },
+            }
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = 'colab:alice'", (json.dumps(ps),))
+            grab = ps["grab"]
+        now = T0 + 3600.0
+        # 1) 池内另一在线同规格实例实测 10 CU/h，当前实例尚无实时单价
+        ep_map = {
+            "vm-a100-1": {"host_id": "vm-a100-1", "instance_id": "inst-1", "accel": "A100", "state": "online"},
+            "vm-a100-2": {"host_id": "vm-a100-2", "instance_id": "inst-2", "accel": "A100", "cu_rate": 10.0, "state": "online"},
+        }
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            cands: list[dict[str, Any]] = []
+            _collect_budget_candidates(conn, "colab:alice", now, {"A100": 10.0}, cands, ep_map)
+            wcs = CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid=ep_map)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual((cands[0]["cu_rate"], cands[0]["est_cu"], cands[0]["max_cu"]), (10.0, 10.0, 10.0))
+        self.assertEqual((wcs[0]["cu_rate"], wcs[0]["est_cu"], wcs[0]["max_cu"]), (10.0, 10.0, 10.0))
+        # 2) 无其他在线实例，仅池账本最近同规格实测 rate_est=10 CU/h（同步验证 overview_pools_for_user 端到端链路）
+        with DB.colab_write_tx("写入池账本同规格实测速率") as conn:
+            conn.execute(
+                "INSERT INTO colab_attempts(attempt_id, pool_id, project, jobs_name, job_name, host_id, submitted_by, status, start_ts, end_ts, meta_json) "
+                "VALUES ('att-hist', 'colab:alice', 'proj-a', 'jobs.txt', 'j_old', 'vm-old', 'alice', 'done', ?, ?, ?)",
+                (T0 - 7200, T0 - 3600, json.dumps({"accel": "A100"})),
+            )
+            conn.execute(
+                "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, attempt_id, host_id, cu, weight, rate_est, estimated, meta_json) "
+                "VALUES ('colab:alice', ?, ?, 'pool_job', 'alice', 'proj-a', 'j_old', 'att-hist', 'vm-old', 10.0, 10.0, 10.0, 0, '{}')",
+                (T0 - 7200, T0 - 3600),
+            )
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            cands2: list[dict[str, Any]] = []
+            _collect_budget_candidates(conn, "colab:alice", now, {}, cands2, {})
+            wcs2 = CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid={}, obs_rates_by_accel={})
+        self.assertEqual((cands2[0]["cu_rate"], cands2[0]["est_cu"]), (10.0, 10.0))
+        self.assertEqual((wcs2[0]["cu_rate"], wcs2[0]["est_cu"], wcs2[0]["max_cu"]), (10.0, 10.0, 10.0))
+        with mock.patch("labmon.util.now", return_value=now):
+            ov_wc = next(p for p in CLP.overview_pools_for_user(self.alice) if p["pool_id"] == "colab:alice")["warm_cards"][0]
+        self.assertEqual((ov_wc["cu_rate"], ov_wc["est_cu"], ov_wc["max_cu"]), (10.0, 10.0, 10.0))
+
+    def test_1190_r3_warm_card_budget_rate_priority_and_boundaries(self) -> None:
+        """#1190 R3 P1：核验运行期单价优先级（实时>live>同规格实测>初始估价）、instance_id 错配隔离、零/缺省预算与账本下界。"""
+        from labmon.colab_pool.budgets import _collect_budget_candidates
+        CLP.ensure_pool("alice", t=T0)
+        CLP.update_pool_config("colab:alice", {"max_concurrent": 2}, who=self.alice, t=T0)
+        CLP.queue_new(self.alice, "proj-a", "colab:alice", "jobs.txt", t=T0)
+        CLP.queue_add(self.alice, "proj-a", "colab:alice", "jobs.txt", ["j_live | echo 1 # max_cu=20", "j_nobud | echo 2"], t=T0)
+        a_live = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "j_live", host_id="vm-live", instance_id="inst-new", cu_rate=1.0, t=T0)["attempt_id"]
+        a_nb = CLP.record_attempt_start("colab:alice", "proj-a", "jobs.txt", "j_nobud", host_id="vm-nb", instance_id="inst-nb", cu_rate=2.0, t=T0)["attempt_id"]
+        grab = {"warm_cards": {
+            "s-live": {"host_id": "vm-live", "instance_id": "inst-new", "accel": "A100", "state": "busy", "attempt_id": a_live, "started_at": T0},
+            "s-nb": {"host_id": "vm-nb", "instance_id": "inst-nb", "accel": "T4", "state": "busy", "attempt_id": a_nb, "started_at": T0},
+        }}
+        now = T0 + 3600.0
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            # 1) 实例实时单价 12.5 优先于同规格实测 10.0 与初始估价 1.0；无预算任务 max_cu 为 None 且不入止损候选
+            ep_live = {"vm-live": {"host_id": "vm-live", "instance_id": "inst-new", "accel": "A100", "cu_rate": 12.5, "state": "online"}}
+            wcs_live = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid=ep_live, obs_rates_by_accel={"A100": 10.0})}
+            self.assertEqual((wcs_live["vm-live"]["cu_rate"], wcs_live["vm-live"]["est_cu"], wcs_live["vm-live"]["max_cu"]), (12.5, 12.5, 20.0))
+            self.assertIsNone(wcs_live["vm-nb"]["max_cu"])
+            self.assertEqual((wcs_live["vm-nb"]["cu_rate"], wcs_live["vm-nb"]["est_cu"]), (2.0, 2.0))
+            # 2) instance_id 错配或非 online 旧实例绝不覆写 card_accel/cu_rate，回退至同规格实测 10.0；仅初始估价按 1.0 计算且未达上限不触发止损
+            obs_two = {"A100": 10.0, "T4": 2.0}
+            ep_stale = {"vm-live": {"host_id": "vm-live", "instance_id": "inst-old", "accel": "T4", "cu_rate": 99.0, "state": "online"}}
+            wcs_stale = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid=ep_stale, obs_rates_by_accel=obs_two)}
+            self.assertEqual((wcs_stale["vm-live"]["cu_rate"], wcs_stale["vm-live"]["est_cu"]), (10.0, 10.0))
+            ep_offline = {"vm-live": {"host_id": "vm-live", "instance_id": "inst-new", "accel": "T4", "cu_rate": 88.0, "state": "offline"}}
+            wcs_off = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid=ep_offline, obs_rates_by_accel=obs_two)}
+            self.assertEqual((wcs_off["vm-live"]["cu_rate"], wcs_off["vm-live"]["est_cu"]), (10.0, 10.0))
+            wcs_init = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid={}, obs_rates_by_accel={})}
+            self.assertEqual((wcs_init["vm-live"]["cu_rate"], wcs_init["vm-live"]["est_cu"]), (1.0, 1.0))
+            cands: list[dict[str, Any]] = []
+            _collect_budget_candidates(conn, "colab:alice", now, {}, cands, {})
+            self.assertEqual(cands, [])
+        # 3) 已确认 live 单价（11.5）优先于同规格实测（10.0）；账本实测已扣 19.9 CU 高于时间估算时取 max 并触发止损
+        with DB.colab_write_tx("写入 stored_live 与账本已扣 CU") as conn:
+            am = json.loads(conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (a_live,)).fetchone()[0])
+            am.update({"cu_rate": 11.5, "cu_rate_source": "live"})
+            conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (json.dumps(am), a_live))
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            wcs_sl = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid={}, obs_rates_by_accel={"A100": 10.0})}
+        self.assertEqual((wcs_sl["vm-live"]["cu_rate"], wcs_sl["vm-live"]["est_cu"]), (11.5, 11.5))
+        with DB.colab_write_tx("写入高于时间估算的账本已扣 CU") as conn:
+            conn.execute(
+                "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, attempt_id, host_id, cu, weight, rate_est, estimated, meta_json) "
+                "VALUES ('colab:alice', ?, ?, 'pool_job', 'alice', 'proj-a', 'j_live', ?, 'vm-live', 19.9, 1.0, NULL, 0, '{}')",
+                (T0, now, a_live),
+            )
+        with DB.colab_read_conn() as conn:
+            assert conn is not None
+            cands_led: list[dict[str, Any]] = []
+            _collect_budget_candidates(conn, "colab:alice", now, {}, cands_led, {})
+            wcs_led = {w["host_id"]: w for w in CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=now, ep_by_hid={}, obs_rates_by_accel={})}
+        self.assertEqual((cands_led[0]["attempt_id"], cands_led[0]["est_cu"]), (a_live, 19.9))
+        self.assertEqual(wcs_led["vm-live"]["est_cu"], 19.9)
