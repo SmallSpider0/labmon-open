@@ -3316,15 +3316,18 @@ def _legacy_disk_person(st: DK.ProjectStorage, glob_snap: dict) -> str | None:
         if isinstance(raw_owners, dict) else {}
     )
     names = [n for n in (dk.get("names") or ()) if isinstance(n, str)]
+    known_names = {n.strip() for n in names if n.strip()}
     pub_dirs = dk.get("public_dirs") if isinstance(dk.get("public_dirs"), (list, tuple)) else None
+    pub_cf = {str(d).casefold() for d in (pub_dirs if pub_dirs is not None else DK.default_public_dirs(sr))}
     found: set[str] = set()
     for r in st.get("roots") or ():
         if isinstance(r, str) and r.startswith(sr + "/"):
             top = r[len(sr) + 1:].split("/", 1)[0]
-            if top:
-                o = DK.owner_of(top, owners_map, names, pub_dirs)
-                if o and o != DK.PUBLIC:
-                    found.add(o)
+            if not top or DK._is_split_public(top, owners_map.get(top), pub_cf, known_names):
+                continue
+            o = DK.owner_of(top, owners_map, names, pub_dirs)
+            if o and o != DK.PUBLIC and o in known_names:
+                found.add(o)
     return next(iter(found)) if len(found) == 1 else None
 
 

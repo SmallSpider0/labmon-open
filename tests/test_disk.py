@@ -631,6 +631,94 @@ class MemberSharedProjectStorageTest(_DiskFixture, MediumTest):
         bob_id = U.Ident("bob", "user", frozenset({"read"}), "token", "k")
         self.assertFalse(U.visible(bob_id, U.Access(set(), set(), set()))({"kind": "disk", "who": "BOB", "msg": "BOB 共享盘暴涨"}))
 
+    def test_index_owner_collision_blocks_account_name_matching_other_person(self):
+        """P2 #1 回归：账号名 alice 绑定 person=BOB 且名单含 ALICE/BOB 时，绝不把 /r/alice/projects/demo 误关联到 demo。"""
+        from labmon import projects as PJ
+        from tests.fixtures import add_account
+        add_account("boss", "admin", person="BOSS")
+        add_account("alice", "user", person="BOB")
+        PJ.put_config("demo", 'id = "demo"\ntitle = "Demo"\n', owner="alice")
+        t0 = 1_800_030_000
+        hosts = [{"id": "h1", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]},
+                                         "storage": {"projects": {}}, "running": []}}]
+        ix_only_alice = {"root": "/r", "host": "h1", "t": t0, "listed": t0, "split": ["/r/alice/projects"],
+                         "units": {"/r/alice/projects/demo/runs": _unit(90, t0)}}
+        DK.absorb("1\n" + json.dumps(ix_only_alice), t0)
+        v1, _ = DK.update(hosts, t0, {"servers": [], "disk": {}})
+        st1 = DK.project_storage("demo", {"generated": t0, "disk": v1, "hosts": hosts, "regs": []})
+        self.assertEqual((st1["roots"], st1["b"]), ([], 0))
+        ix_both = {"root": "/r", "host": "h1", "t": t0 + 60, "listed": t0 + 60, "split": ["/r/alice/projects", "/r/bob/projects"],
+                   "units": {"/r/alice/projects/demo/runs": _unit(90, t0 + 60), "/r/bob/projects/demo/runs": _unit(20, t0 + 60)}}
+        DK.absorb("2\n" + json.dumps(ix_both), t0 + 60)
+        v2, _ = DK.update(hosts, t0 + 60, {"servers": [], "disk": {}})
+        st2 = DK.project_storage("demo", {"generated": t0 + 60, "disk": v2, "hosts": hosts, "regs": []})
+        self.assertEqual(st2["roots"], ["/r/bob/projects/demo"])
+        self.assertEqual(round(st2["b"] / GIB), 20)
+        self.assertNotIn("/r/alice", json.dumps(st2, ensure_ascii=False))
+
+    def test_index_discovers_explicit_owner_override_on_default_public_dir(self):
+        """P2 #2 回归：owners.json 将默认公共目录 envs 显式覆盖给 BOB 时，仅靠扫描索引即可发现 /r/envs/projects/bob_p。"""
+        self._add_users_and_projects()
+        DK.set_owner("envs", "BOB")
+        DK.set_owner("datasets", "datasets")
+        t0 = 1_800_040_000
+        ix = {"root": "/r", "host": "h1", "t": t0, "listed": t0,
+              "split": ["/r/envs/projects", "/r/weights/projects", "/r/datasets/projects"],
+              "units": {
+                  "/r/envs/projects/bob_p/runs": _unit(35, t0),
+                  "/r/weights/projects/bob_p/runs": _unit(50, t0),
+                  "/r/datasets/projects/bob_p/runs": _unit(45, t0),
+              }}
+        DK.absorb("1\n" + json.dumps(ix), t0)
+        hosts = [{"id": "h1", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]},
+                                         "storage": {"projects": {}}, "running": []}}]
+        v, _ = DK.update(hosts, t0, {"servers": [], "disk": {}})
+        st = DK.project_storage("bob_p", {"generated": t0, "disk": v, "hosts": hosts, "regs": []})
+        self.assertEqual(st["roots"], ["/r/envs/projects/bob_p"])
+        self.assertEqual(round(st["b"] / GIB), 35)
+
+    def test_fallback_queues_exclude_standalone_and_ephemeral_hosts(self):
+        """P2 #3 回归：project_storage 配置队列回退先按主机能力排除独立机与临时机，同名本地路径不进共享盘 roots 也不触发 disk_person:。"""
+        from labmon import collect as C
+        from labmon import projects as PJ
+        self._add_users_and_projects()
+        PJ.put_config("bob_eph", 'id = "bob_eph"\ntitle = "Bob Eph"\n', owner="bob")
+        t0, t1 = 1_800_050_000, 1_800_053_600
+        DK.absorb("1\n" + json.dumps({"root": "/r", "host": "h1", "t": t0, "listed": t0, "split": [],
+                                      "units": {"/r/bob/hf_cache": _unit(10, t0)}}), t0)
+        DK.absorb("2\n" + json.dumps({"root": "/r", "host": "h1", "t": t1, "listed": t1, "split": [],
+                                      "units": {"/r/bob/hf_cache": _unit(60, t1)}}), t1)
+        hosts = [
+            {"id": "h1", "status": {"t": t1, "info": {"disk": [{"path": "/r/alice", "free": 200, "total": 1000}]},
+                                    "storage": {"projects": {}}, "running": []}},
+            {"id": "eph-1", "ephemeral": True, "status": {"t": t1}},
+        ]
+        v, _ = DK.update(hosts, t1, {"servers": [], "disk": {"burst_gb": 30}}, regs=[])
+        snap_g = {"generated": t1, "disk": v, "hosts": hosts, "regs": []}
+        # 1. 独立机 loc1 本地目录与共享盘路径同名：排除，不进 roots 且不报 disk_person:
+        q_loc = [{"host": "loc1", "root": "/r/bob/projects/bob_local", "jobs": "q.txt"}]
+        ps_loc = {"alerts": [], "no_work_since": None}
+        C._storage({"id": "bob_local", "queues": q_loc}, ps_loc, snap_g, t1 + 60)
+        self.assertEqual(ps_loc["storage"]["roots"], [])
+        self.assertFalse(any(a["key"].startswith("disk_person:") for a in ps_loc["alerts"]))
+        # 2. 临时实例（ephemeral 条目 / type=ephemeral / colab: 池）：均排除
+        q_eph = [
+            {"host": "eph-1", "root": "/r/bob/projects/bob_eph", "jobs": "q.txt"},
+            {"host": "eph-gone", "type": "ephemeral", "root": "/r/bob/projects/bob_eph", "jobs": "q.txt"},
+            {"host": "colab:bob", "root": "/r/bob/projects/bob_eph", "jobs": "q.txt"},
+        ]
+        ps_eph = {"alerts": [], "no_work_since": None}
+        C._storage({"id": "bob_eph", "queues": q_eph}, ps_eph, snap_g, t1 + 60)
+        self.assertEqual(ps_eph["storage"]["roots"], [])
+        self.assertFalse(any(a["key"].startswith("disk_person:") for a in ps_eph["alerts"]))
+        # 3. 共享盘主机 h1 与共有池 pool:gpu 队列回退仍正常识别共享盘根并同步 disk_person:
+        for hid in ("h1", "pool:gpu"):
+            ps_ok = {"alerts": [], "no_work_since": None}
+            C._storage({"id": "bob_p", "queues": [{"host": hid, "root": "/r/bob/projects/bob_p", "jobs": "q.txt"}]},
+                       ps_ok, snap_g, t1 + 60)
+            self.assertEqual(ps_ok["storage"]["roots"], ["/r/bob/projects/bob_p"], hid)
+            self.assertTrue(any(a["key"] == "disk_person:bob_p" for a in ps_ok["alerts"]), hid)
+
 
 if __name__ == "__main__":
     unittest.main()

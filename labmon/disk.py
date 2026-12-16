@@ -28,7 +28,7 @@ from typing import Literal, TypedDict, cast
 from . import caps as CP
 from . import fleet as F
 from . import store as DB
-from .config import GIB, active_hosts, all_hosts, hosts_file, pick_color
+from .config import GIB, active_hosts, all_hosts, hosts_file, is_shared_host, pick_color
 from .records import log_events
 from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, state_root
 
@@ -703,18 +703,135 @@ def shared_project_root(path: str | None, shared_root: str | None) -> str | None
     return (sr + "/" + "/".join(sub)) if sub else None
 
 
-def _reg_shared_roots(regs: Sequence[DB.JsonRow] | None, shared_root: str) -> list[tuple[str, str]]:
-    """从全局登记视图 regs 提取共享盘项目根 [(proj_root, pid)]（排除独立机、临时机与 unlisted）。"""
+def _allow_user_owner(
+    user: str | None,
+    person: str | None,
+    known_names_cf: Container[str],
+    *,
+    people_map: dict[str, tuple[str | None, str | None]] | None = None,
+) -> bool:
+    """判定账号名 user 是否允许在共享盘上作为非人目录归属（person_storage 与 _index_shared_project_roots 共用唯一防撞名实现）：
+    仅当 user 非空、与 person 不同（不分大小写）、不在已登记人员名单 known_names_cf 中，
+    且不是其他任何账号绑定的 fleet_person 时返回 True。"""
+    u_cf = user.strip().casefold() if isinstance(user, str) and user.strip() else None
+    p_cf = person.strip().casefold() if isinstance(person, str) and person.strip() else None
+    if not u_cf or u_cf == p_cf or u_cf in known_names_cf:
+        return False
+    if people_map is None:
+        try:
+            from .users import people_of
+            people_map = people_of()
+        except Exception:
+            people_map = {}
+    for acct, (fp, _) in people_map.items():
+        if not fp or acct.casefold() == u_cf:
+            continue
+        if fp.strip().casefold() == u_cf:
+            return False
+    return True
+
+
+def _match_owner_kind(
+    oname: str,
+    dirs: Sequence[str],
+    *,
+    is_person: bool | None,
+    person: str | None,
+    user: str | None,
+    allow_user: bool,
+    explicit_owners: dict[str, str],
+    known_names: set[str],
+    pub_cf: set[str],
+) -> Literal["person", "user"] | None:
+    """判定共享盘归属条目（或单个一级目录）是否归属 (person, user)（person_storage 与 _index_shared_project_roots 共用唯一实现）：
+    返回 'person'（命中人员归属）、'user'（经防撞名放行命中账号同名非人目录）或 None（拒绝，含默认公共/拆出公共/撞名/改归他人）。"""
+    oname_clean = oname.strip()
+    if not oname_clean or oname_clean == PUBLIC:
+        return None
+    oname_cf = oname_clean.casefold()
+    p_cf = person.strip().casefold() if isinstance(person, str) and person.strip() else None
+    u_cf = user.strip().casefold() if isinstance(user, str) and user.strip() else None
+    clean_dirs = [seg.strip() for seg in dirs if isinstance(seg, str) and seg.strip()]
+    chk_segs = clean_dirs or [oname_clean]
+    # 非人员条目若属于默认公共目录（含管理员显式设 owner==dir 拆出的独立公共目录），绝不允许被成员或同名普通账号认领
+    if is_person is False:
+        if any(_is_split_public(seg, explicit_owners.get(seg), pub_cf, known_names) for seg in chk_segs):
+            return None
+        if any(seg.casefold() in pub_cf and explicit_owners.get(seg) is None for seg in chk_segs):
+            return None
+    want_cf = {x for x in (p_cf, u_cf) if x}
+
+    def _owned_by_other(seg: str) -> bool:
+        cur_own = explicit_owners.get(seg)
+        if cur_own is not None:
+            if _is_split_public(seg, cur_own, pub_cf, known_names):
+                return True
+            return cur_own == PUBLIC or cur_own.casefold() not in want_cf
+        return seg.casefold() in pub_cf
+
+    if p_cf and oname_cf == p_cf:
+        if is_person is False and oname_clean not in known_names:
+            return None
+        if any(_owned_by_other(seg) for seg in clean_dirs):
+            return None
+        return "person"
+    if allow_user and u_cf and oname_cf == u_cf and not is_person:
+        if any(_owned_by_other(seg) for seg in chk_segs):
+            return None
+        return "user"
+    return None
+
+
+def _is_shared_queue_target(
+    hid: object,
+    snap_hosts: dict[str, DB.JsonRow],
+    hc: dict[str, DB.JsonRow],
+    *,
+    entry: DB.JsonRow | None = None,
+    q_type: object = None,
+) -> bool:
+    """按唯一能力模型判定队列/登记目标主机是否属于共享盘（_reg_shared_roots 与 _fallback_project_storage 共用，排除独立机、临时实例与 Colab 池）。"""
+    if q_type == "ephemeral":
+        return False
+    if entry is not None:
+        caps = CP.caps_of_entry(entry)
+        if entry.get("standalone") or caps.home[0] == "local" or caps.source == "ephemeral":
+            return False
+    if not isinstance(hid, str) or not hid.strip():
+        return False
+    h = hid.strip()
+    if h.startswith("colab:"):
+        return False
+    if is_shared_host(h):
+        return True
+    e = snap_hosts.get(h)
+    hcfg = hc.get(h)
+    if e is not None or hcfg is not None:
+        return _is_shared_host(e, hcfg)
+    return False
+
+
+def _reg_shared_roots(
+    regs: Sequence[DB.JsonRow] | None,
+    shared_root: str,
+    *,
+    hosts: Sequence[DB.JsonRow] | None = None,
+    hc: dict[str, DB.JsonRow] | None = None,
+) -> list[tuple[str, str]]:
+    """从全局登记视图 regs 提取共享盘项目根 [(proj_root, pid)]（按能力模型排除独立机、临时机、Colab 池与 unlisted）。"""
     if not regs or not shared_root:
         return []
+    snap_hosts = {str(e["id"]): e for e in (hosts or ()) if isinstance(e, dict) and e.get("id")}
+    hc_all = {h["id"]: h for h in all_hosts()}
+    if hc:
+        hc_all.update(hc)
     out: list[tuple[str, str]] = []
     for x in regs:
         if not isinstance(x, dict):
             continue
         if x.get("state") == "unlisted" or x.get("queues") is None:
             continue
-        caps = CP.caps_of_entry(x)
-        if x.get("standalone") or caps.home[0] == "local" or caps.source == "ephemeral":
+        if not _is_shared_queue_target(x.get("host"), snap_hosts, hc_all, entry=x):
             continue
         for q in x.get("queues") or ():
             if not isinstance(q, dict):
@@ -755,7 +872,7 @@ def _index_shared_project_roots(
     cfg: DB.JsonRow | None,
 ) -> list[tuple[str, str]]:
     """从共享盘扫描索引的 <shared_root>/<owner>/projects/<pid>（及 users/<user>/projects/<pid>）结构识别已登记项目根。
-    严格核对目录归属与项目主人一致，绝不把他人同名目录或公共目录误挂到本项目。"""
+    先按 owner_of 解析 owners.json 显式个人归属覆盖再排公共目录，并复用 person_storage 防撞名归属判定，绝不把他人同名目录或公共目录误挂到本项目。"""
     sr = shared_root.strip().rstrip("/")
     if not sr or not units:
         return []
@@ -765,17 +882,28 @@ def _index_shared_project_roots(
     if not reg_pids:
         return []
     pub_cf = {d.casefold() for d in pub_dirs}
-    known_names = set(names)
+    known_names = {n.strip() for n in names if isinstance(n, str) and n.strip()}
+    known_names_cf = {n.casefold() for n in known_names}
+    explicit_owners = {
+        top.strip(): own.strip()
+        for top, own in owners_map.items()
+        if isinstance(top, str) and top.strip() and isinstance(own, str) and own.strip()
+    }
+    try:
+        people_map = U.people_of()
+    except Exception:
+        people_map = {}
     leg = F.legacy_person(cfg)
     leg_cf = leg.casefold() if leg else None
     base_norm = base.rstrip("/") if isinstance(base, str) and base.strip() else None
-    owner_cache: dict[str, tuple[str | None, str | None]] = {}
+    owner_cache: dict[str, tuple[str | None, str | None, bool]] = {}
 
-    def _pid_owner(pid: str) -> tuple[str | None, str | None]:
+    def _pid_owner(pid: str) -> tuple[str | None, str | None, bool]:
         if pid not in owner_cache:
             acct = U.owner_of(pid)
             person = U.person_of(acct)[0] if acct else None
-            owner_cache[pid] = (acct, person)
+            allow = _allow_user_owner(acct, person, known_names_cf, people_map=people_map) if acct else False
+            owner_cache[pid] = (acct, person, allow)
         return owner_cache[pid]
 
     out: list[tuple[str, str]] = []
@@ -794,24 +922,25 @@ def _index_shared_project_roots(
             top, pid, user_seg = parts[0], parts[3], parts[1]
         else:
             continue
-        if pid not in reg_pids or top.casefold() in pub_cf:
+        if pid not in reg_pids:
             continue
-        explicit_own = owners_map.get(top)
+        explicit_own = explicit_owners.get(top)
         if _is_split_public(top, explicit_own, pub_cf, known_names):
             continue
-        dir_owner = owner_of(top, owners_map, names, pub_dirs)
-        if dir_owner == PUBLIC:
+        dir_owner = owner_of(top, explicit_owners, names, pub_dirs)
+        if dir_owner == PUBLIC or (explicit_own is None and top.casefold() in pub_cf):
             continue
-        acct, person = _pid_owner(pid)
+        acct, person, allow_user = _pid_owner(pid)
         if user_seg is not None:
             if not acct or user_seg.casefold() != acct.casefold():
                 continue
         elif acct:
-            want_cf = {x.casefold() for x in (acct, person) if x}
-            matched = dir_owner.casefold() in want_cf
-            if not matched and explicit_own is None and top.casefold() in want_cf and dir_owner not in known_names:
-                matched = True
-            if not matched:
+            if _match_owner_kind(
+                dir_owner, (top,),
+                is_person=(dir_owner in known_names),
+                person=person, user=acct, allow_user=allow_user,
+                explicit_owners=explicit_owners, known_names=known_names, pub_cf=pub_cf,
+            ) is None:
                 continue
         else:
             is_base = bool(base_norm and f"{sr}/{top}" == base_norm)
@@ -1020,7 +1149,7 @@ def _ours(hosts: list[DB.JsonRow], units: dict[str, DB.JsonRow], ser: dict[str, 
                 projects[d.rstrip("/")] = p
     for d, p in _host_shared_roots(sh, root_p):
         projects.setdefault(d, p)
-    for d, p in _reg_shared_roots(regs, root_p):
+    for d, p in _reg_shared_roots(regs, root_p, hosts=hosts, hc=hc):
         projects.setdefault(d, p)
     sh_ids = [e["id"] for e in sh if e.get("id")]
     all_rows = [
@@ -1279,16 +1408,22 @@ def _fallback_project_storage(
     sr = (dk.get("root") or "").strip().rstrip("/") if isinstance(dk.get("root"), str) else ""
     if not sr:
         return None
+    snap_hosts_list = snap.get("hosts") or []
+    snap_hosts_by_id = {str(e["id"]): e for e in snap_hosts_list if isinstance(e, dict) and e.get("id")}
+    hc_all = {h["id"]: h for h in all_hosts()}
+    hc_all.update(hc)
     fb_roots: set[str] = set()
     for q in queues or ():
         if isinstance(q, dict) and q.get("project") in (None, pid):
+            if not _is_shared_queue_target(q.get("host"), snap_hosts_by_id, hc_all, q_type=q.get("type")):
+                continue
             pr = shared_project_root(q.get("root"), sr)
             if pr:
                 fb_roots.add(pr)
-    for pr, p in _reg_shared_roots(snap.get("regs"), sr):
+    for pr, p in _reg_shared_roots(snap.get("regs"), sr, hosts=snap_hosts_list, hc=hc_all):
         if p == pid:
             fb_roots.add(pr)
-    sh = _shared_hosts(snap.get("hosts") or [], hc)
+    sh = _shared_hosts(snap_hosts_list, hc)
     for pr, p in _host_shared_roots(sh, sr):
         if p == pid:
             fb_roots.add(pr)
@@ -1486,12 +1621,9 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
         d["error"] = "共享盘暂时不可用"
     p_clean = person.strip() if isinstance(person, str) and person.strip() else None
     u_clean = user.strip() if isinstance(user, str) and user.strip() else None
-    p_cf = p_clean.casefold() if p_clean else None
-    u_cf = u_clean.casefold() if u_clean else None
-    want_cf = {x for x in (p_cf, u_cf) if x}
 
-    allow_user = False
     known_names = {n.strip() for n in (dk.get("names") or []) if isinstance(n, str) and n.strip()}
+    known_names_cf = {n.casefold() for n in known_names}
     explicit_owners: dict[str, str] = {}
     for src in (dk.get("owners_set"), None):
         if src is None:
@@ -1504,30 +1636,10 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
                 if isinstance(top, str) and isinstance(own, str) and own.strip():
                     explicit_owners[top.strip()] = own.strip()
 
-    if u_cf and u_cf != p_cf:
-        snap_names_cf = {n.casefold() for n in known_names}
-        other_people_cf: set[str] = set()
-        try:
-            from .users import people_of
-            for acct, (fp, _) in people_of().items():
-                if not fp or acct.casefold() == u_cf:
-                    continue
-                other_people_cf.add(fp.strip().casefold())
-        except Exception:
-            pass
-        if u_cf not in snap_names_cf and u_cf not in other_people_cf:
-            allow_user = True
+    allow_user = _allow_user_owner(u_clean, p_clean, known_names_cf)
 
     pub_raw = dk.get("public_dirs") if isinstance(dk.get("public_dirs"), (list, tuple)) else None
     pub_cf = {str(x).casefold() for x in (pub_raw or default_public_dirs(dk.get("root")))}
-
-    def _dir_owned_by_other(seg: str) -> bool:
-        cur_own = explicit_owners.get(seg)
-        if cur_own is not None:
-            if _is_split_public(seg, cur_own, pub_cf, known_names):
-                return True
-            return cur_own == PUBLIC or cur_own.casefold() not in want_cf
-        return seg.casefold() in pub_cf
 
     by_person: list[DB.JsonRow] = []
     by_user: list[DB.JsonRow] = []
@@ -1542,27 +1654,16 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
             continue
         if o.get("public"):
             continue
-        oname_cf = oname.casefold()
         dirs = [seg.strip() for seg in (o.get("dirs") or []) if isinstance(seg, str) and seg.strip()]
-        # 非人员条目若属于默认公共目录（含管理员显式设 owner==dir 拆出的独立公共目录），绝不允许被成员或同名普通账号认领
-        if o.get("person") is False:
-            chk_segs = dirs or ([oname] if oname else [])
-            if any(_is_split_public(seg, explicit_owners.get(seg), pub_cf, known_names) for seg in chk_segs):
-                continue
-            if any(seg.casefold() in pub_cf and explicit_owners.get(seg) is None for seg in chk_segs):
-                continue
-        if p_cf and oname_cf == p_cf:
-            if o.get("person") is False and oname not in known_names:
-                continue
-            if any(_dir_owned_by_other(seg) for seg in dirs):
-                continue
+        kind = _match_owner_kind(
+            oname, dirs,
+            is_person=o.get("person"),
+            person=p_clean, user=u_clean, allow_user=allow_user,
+            explicit_owners=explicit_owners, known_names=known_names, pub_cf=pub_cf,
+        )
+        if kind == "person":
             by_person.append(o)
-        elif allow_user and oname_cf == u_cf and not o.get("person"):
-            if dirs:
-                if any(_dir_owned_by_other(seg) for seg in dirs):
-                    continue
-            elif _dir_owned_by_other(oname):
-                continue
+        elif kind == "user":
             by_user.append(o)
 
     mine = by_person + by_user
