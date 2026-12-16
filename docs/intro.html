@@ -810,21 +810,21 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <text class="s" x="44" y="143">09:40</text><text x="104" y="143">主机 A　事件文件已轮转</text>
     </svg>
     <figcaption><ol>
-      <li>默认看「关键动态」；问题报告可在侧栏或本页按待处理直查。</li>
+      <li>默认看「关键动态」；问题报告可在本页顶栏按待处理直查。</li>
       <li>想追查每次排队等待，切到「全部原始」。</li>
       <li>按时间、主机和分类缩小范围。没收到通知就查「推送」。</li>
       <li>记录不连贯时搜「事件缺口」，查看文件轮转或跳过损坏行的原因。</li>
     </ol></figcaption>
   </figure>
   <p class="routes"><span>平台服务器 <code>#/hosts/scm</code></span><span>独立主机 <code>#/hosts/custom</code></span><span>Colab <code>#/colab</code></span></p>
-  <p class="routes"><span>问题报告 <code>#/log?view=report</code></span><span>我的账号 <code>#/me</code></span><span>人员与账号 <code>#/people</code>（管理员）</span></p>
+  <p class="routes"><span>我的账号 <code>#/me</code></span><span>人员与账号 <code>#/people</code>（管理员）</span></p>
   <p class="src">细节：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">docs/workbench.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#页面">fleet.md「页面」</a></p>
 </section>
 
 <section id="alerts">
   <h2>告警与该怎么办</h2>
   <p class="prose">标「你」的告警需要你处理。标「会话」的由 <code>labmon wait</code> 提醒实验会话；若项目曾挂过 <code>labmon wait</code> 但当前未挂，正常在跑无异常时仅显示灰色「未挂会话」徽章而不报警，一旦出现会话未领走的异常（失败、GPU 空转、卡死、依赖死锁等）或实验跑完（<code>no_work:</code>）会立即升为红框告警并推送给你，重挂领走后自动消失。标「两边」的请先和会话确认谁来处理。</p>
-  <p class="prose">遇到 labmon 自身的问题，用 <code>labmon report</code> 报告，去侧栏「问题报告」或「记录 → 问题报告」看处理进展。</p>
+  <p class="prose">遇到 labmon 自身的问题，用 <code>labmon report</code> 报告，去「记录 → 问题报告」看处理进展。</p>
   <div class="tbl">
     <table>
       <thead><tr><th>告警</th><th>给谁</th><th>意思</th><th>该怎么办</th></tr></thead>

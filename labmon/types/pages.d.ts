@@ -52,7 +52,6 @@ declare global {
   function userPickerFiltered(list: any[], opts: any): any[];
   function ephemeralPhaseBadge(h: any): string;
   function reportsSummary(): {pending: number; total: number};
-  function isLogReportView(r: any): boolean;
   function logPending(f: any): boolean;
   function tokAdminOptSync(scope: string): void;
   function icon(name: string): string;

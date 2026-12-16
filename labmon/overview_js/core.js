@@ -94,6 +94,8 @@ function parsePage(h) {
   if (m) return {kind: m[1], id: dec(m[2])};
   const d = h.match(/^#\/log(?:\?(.*))?$/);
   if (d) return {kind: "log", f: Object.fromEntries(new URLSearchParams(d[1] || ""))};
+  const rr = h.match(/^#\/records\/reports(?:\?(.*))?$/);
+  if (rr) return {kind: "log", f: {...Object.fromEntries(new URLSearchParams(rr[1] || "")), view: "report"}};
   return {kind: "home"};
 }
 function route(h = location.hash, bg = BG) {
@@ -639,18 +641,17 @@ function setIcon(n) {
 }
 // 导航（宽屏的侧栏、窄屏的底栏与「更多」面板同用这一份，#775）：
 // 顶层核心区：总览（#/）、主机（#/hosts）、算力池（#/pool）、共享盘（#/disk，管理员与普通用户入口完全一致）；
-// 折叠列表区：主机（末尾 + 接入主机）、项目（末尾 + 新项目）；底部管理区：人员与账号（#/people，仅管理员）、问题报告（#/log?view=report）、记录（#/log）；
+// 折叠列表区：主机（末尾 + 接入主机）、项目（末尾 + 新项目）；底部管理区：人员与账号（#/people，仅管理员）、记录（#/log）；
 // me 是「我的账号」（侧栏底部、「更多」顶部快捷栏；file:// 打开时没有）
 // 每项 {href, ico, label, on, bad（告警数）, full（悬停全名）, ab（收起时的简写）, sub（「更多」里的一行说明）}
 const canAddHost = () => !LIVE || !!(ME && (ME.admin ? canOps() : ME.write));
-// 问题报告摘要唯一读取（#1186）：侧边栏入口、移动端「更多」与总览轻提示共用；后端按当前登录者严格隔离计数
+// 问题报告摘要唯一读取（#1186）：总览轻提示等共用；后端按当前登录者严格隔离计数
 function reportsSummary() {
   const s = D?.reports_summary;
   const pending = Math.max(0, Number(s?.pending) || 0);
   const total = Math.max(pending, Number(s?.total) || 0);
   return {pending, total};
 }
-const isLogReportView = r => r?.kind === "log" && (r.f?.view === "report" || (!r.f?.view && r.f?.cat === "report"));
 function addHostItem(r) {
   if (!canAddHost()) return [];
   return [{href: "#/ext/new", drw: "#/ext/new", ico: `<span class="hico">${icon("plus")}</span>`, label: "接入主机", ab: "接入",
@@ -724,21 +725,8 @@ function navModel(r) {
       full: "人员与账号管理", sub: pplN ? `${pplN} 人` : "组内人员与账号"});
   }
   if (LIVE) {
-    const repOn = isLogReportView(r);
-    const {pending: repPend, total: repTotal} = reportsSummary();
-    if (!selfView) {
-      manageItems.push({k: "reports", href: repPend ? "#/log?view=report&pending=1" : "#/log?view=report",
-        ico: icon("flag"), label: "问题报告", ab: "报告", on: repOn, bad: repPend,
-        full: repPend ? `问题报告：${repPend} 份待处理（共 ${repTotal} 份）` : repTotal ? `问题报告：暂无待处理（共 ${repTotal} 份）` : "问题报告：暂无待处理",
-        sub: repPend ? `${repPend} 份待处理` : "暂无待处理"});
-    } else if (repTotal > 0) {
-      manageItems.push({k: "reports", href: "#/log?view=report",
-        ico: icon("flag"), label: "问题报告", ab: "报告", on: repOn, bad: 0,
-        full: repPend ? `问题报告：${repPend} 份处理中（共 ${repTotal} 份）` : `问题报告：${repTotal} 份已提交`,
-        sub: repPend ? `${repPend} 份处理中` : `${repTotal} 份已提交`});
-    }
     manageItems.push({k: "log", href: "#/log", ico: icon("clock"), label: "记录", ab: "记录",
-      on: r.kind === "log" && !repOn, bad: 0,
+      on: r.kind === "log", bad: 0,
       full: "记录：系统事件、平台操作、配置改动", sub: "系统事件"});
   }
   if (manageItems.length) secs.push({id: "manage", name: "管理", ct: "", sep: true, items: manageItems});
@@ -839,7 +827,7 @@ function tabbarCatalog(r, nm = navModel(r)) {
   if (disk) push("disk", "常用功能", {...disk, tbLabel: "共享盘"});
   if (me) push("me", "常用功能", {...me, label: "我的账号", tbLabel: "我的"});
   for (const x of fsec?.items || []) {
-    const tbLabel = x.k === "people" ? "人员" : x.k === "reports" ? "报告" : x.k === "log" ? "记录" : x.ab || x.label;
+    const tbLabel = x.k === "people" ? "人员" : x.k === "log" ? "记录" : x.ab || x.label;
     push(x.k, fsec.name, {...x, tbLabel});
   }
   for (const x of secs.find(g => g.id === "proj")?.items || []) {
@@ -971,7 +959,6 @@ function morePanel(r, nm = navModel(r)) {
     top.find(x => x.k === "hosts"),
     me ? {...me, label: "我的账号", sub: me.sub || "我的账号"} : null,
     manageItems.find(x => x.k === "people"),
-    manageItems.find(x => x.k === "reports"),
     manageItems.find(x => x.k === "log"),
     top.find(x => x.k === "home"),
     {k: "help", href: "#/help", ico: icon("help"), label: "使用说明", sub: "快速上手与指南", on: r.drw?.k === "help"},

@@ -558,7 +558,7 @@ module.exports = function register(ctx) {
     ok(grp.length === 3 && grp[0].rows.length === 2 && grp[1].rows.length === 1 && grp[2].rows[0].kind === "dep",
       "同日同主机同项目 wait 跨多机交错聚合且不打乱高价值事件：" + JSON.stringify(grp.map(g => g.rows.length)));
   });
-  t("overview", "#1186 侧栏问题报告入口与角标、总览轻提示、一等视图待处理切换与防裁断样式契约", () => {
+  t("overview", "#1186/#1209 侧栏移除问题报告独立入口、总览轻提示、一等视图待处理切换、路由兼容与防裁断样式契约", () => {
     const adm = ovCtx({...OV, reports_summary: {pending: 2, total: 5}}, []);
     run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
     const homeOut = page(adm, "#/");
@@ -566,43 +566,44 @@ module.exports = function register(ctx) {
     has(homeOut, 'href="#/log?view=report&pending=1"', "总览轻提示直达待处理报告视图");
     has(homeOut, "有 <b>2</b> 份待处理问题报告", "总览轻提示展示待处理数");
     const sideAdm = el(adm, "side").innerHTML;
-    has(sideAdm, 'href="#/log?view=report&pending=1"', "管理员有待处理时侧栏入口直达待处理队列");
-    has(sideAdm, '>问题报告</span><span class="ab">报告</span><span class="ct bad">2</span>', "管理员侧栏问题报告带待处理红角标");
+    ok(!sideAdm.includes("问题报告"), "侧栏管理区不应再出现独立问题报告入口");
+    has(sideAdm, 'href="#/people"', "侧栏管理区保留人员与账号入口");
+    has(sideAdm, 'href="#/log"', "侧栏管理区保留记录入口");
     const moreAdm = run(adm, 'MORE = true; morePanel(route())');
-    has(moreAdm, "2 份待处理", "移动端更多面板展示管理员待处理副文案");
-    // 处于 #/log?view=report、pending=1 与旧链接 cat=report 时高亮「问题报告」而非「记录」
-    for (const h of ["#/log?view=report", "#/log?view=report&pending=1", "#/log?cat=report"]) {
+    ok(!moreAdm.includes("问题报告"), "移动端更多面板不应再出现独立问题报告入口");
+    // 处于 #/log?view=report、pending=1、cat=report 与旧书签 #/records/reports 时均落到记录页问题报告视图，侧栏统一高亮「记录」
+    for (const h of ["#/log?view=report", "#/log?view=report&pending=1", "#/log?cat=report", "#/records/reports", "#/records/reports?pending=1"]) {
       page(adm, h);
       const sd = el(adm, "side").innerHTML;
-      ok(/class="nav on"[^>]*href="#\/log\?view=report/.test(sd), `${h} 时侧栏应高亮问题报告`);
-      ok(!/class="nav on"[^>]*href="#\/log"/.test(sd), `${h} 时侧栏不应同时高亮记录`);
+      ok(/class="nav on"[^>]*href="#\/log"/.test(sd), `${h} 时侧栏应高亮记录`);
+      ok(!sd.includes("问题报告"), `${h} 时侧栏不应出现独立问题报告入口`);
+      const tabs = run(adm, 'logTabs(route().f)');
+      ok(/class="ftab on"[^>]*>问题报告/.test(tabs), `${h} 时记录页顶栏应高亮问题报告一等视图`);
     }
+    ok(JSON.stringify(run(adm, 'route("#/records/reports?pending=1")')) === JSON.stringify({kind: "log", f: {pending: "1", view: "report"}}),
+      "#/records/reports?pending=1 路由兼容应落到记录页待处理报告视图");
     const repOut = run(adm, 'LOG = {key: "view=report&pending=1", rows: [], views: {key: 5, alerts: 1, ops: 1, report: 5, all: 10}, view: "report", gen: D.generated}; logPage({view: "report", pending: "1"})');
     has(repOut, 'data-lg="pending" data-v="1" aria-pressed="true"', "问题报告视图含仅看待处理分段按钮");
     has(repOut, "暂无待处理问题报告", "空待处理态给出友好提示");
     has(repOut, "查看全部报告", "空待处理态支持一键切回全部报告");
     ok(!repOut.includes("<select"), "问题报告筛选不得使用原生 <select>");
-    // 管理员待处理归 0：侧栏保留入口但无红角标，总览轻提示消失
+    // 管理员待处理归 0：总览轻提示消失，侧栏仍无独立入口
     run(adm, 'D.reports_summary = {pending: 0, total: 5}');
     const homeZero = page(adm, "#/");
     ok(!homeZero.includes('id="home-report-notice"'), "待处理归 0 时总览轻提示应隐藏");
-    const sideZero = el(adm, "side").innerHTML;
-    has(sideZero, 'href="#/log?view=report"', "待处理为 0 时侧栏仍常驻问题报告入口");
-    ok(!sideZero.includes('>问题报告</span><span class="ab">报告</span><span class="ct bad">'), "待处理为 0 时无红角标");
-    // 普通用户视角：total=0 隐藏入口；total>0 显示入口、无红角标、无总览轻提示
+    ok(!el(adm, "side").innerHTML.includes("问题报告"), "待处理为 0 时侧栏亦无独立问题报告入口");
+    // 普通用户视角：无论有无报告，侧栏与总览均无独立入口与管理员轻提示
     const u0 = ovCtx({...OV, reports_summary: {pending: 0, total: 0}}, []);
     run(u0, 'ME = {name: "carol", admin: false, write: true, ops: false, own: [], hosts: [], entry: "lan"}');
     const u0Home = page(u0, "#/");
     ok(!u0Home.includes('id="home-report-notice"'), "普通用户总览不得出现待处理轻提示");
-    ok(!el(u0, "side").innerHTML.includes("问题报告"), "无可见报告的普通用户侧栏隐藏问题报告");
+    ok(!el(u0, "side").innerHTML.includes("问题报告"), "无可见报告的普通用户侧栏无问题报告入口");
     const u1 = ovCtx({...OV, reports_summary: {pending: 1, total: 2}}, []);
     run(u1, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
     const u1Home = page(u1, "#/");
     ok(!u1Home.includes('id="home-report-notice"'), "有报告的普通用户总览也不得出现管理员轻提示");
-    const u1Side = el(u1, "side").innerHTML;
-    has(u1Side, 'href="#/log?view=report"', "有报告的普通用户侧栏展示问题报告入口");
-    ok(!u1Side.includes('>问题报告</span><span class="ab">报告</span><span class="ct bad">'), "普通用户侧栏问题报告不挂红角标");
-    has(run(u1, 'MORE = true; morePanel(route())'), "1 份处理中", "普通用户副文案展示处理中数");
+    ok(!el(u1, "side").innerHTML.includes("问题报告"), "有报告的普通用户侧栏亦不出现独立问题报告入口");
+    ok(!run(u1, 'MORE = true; morePanel(route())').includes("问题报告"), "有报告的普通用户更多面板不出现独立问题报告入口");
     // 正文防裁断 CSS 契约（桌面与 375px 窄屏）
     ok(/\.rr-b\s*\{[^}]*min-width:\s*0/.test(ovHtml), ".rr-b 必须设置 min-width: 0");
     ok(/\.rr-m\s+\.nw[^{]*\{[^}]*white-space:\s*normal/.test(ovHtml), ".rr-m 内项目胶囊须允许折行防撞裁剪");
