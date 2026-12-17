@@ -3039,7 +3039,7 @@ module.exports = function register(ctx) {
     const hOwn = el(COwn, "view").innerHTML;
     clean(hOwn, "#1219 池主 #/colab");
     has(hOwn, "自动同步已就绪", "sync_protocol=1 且 drive_sync_ready=true 应展示自动同步已就绪徽标");
-    has(hOwn, "自动同步待配置", "仅共享就绪但 drive_sync_ready=false 时应提示远端自动同步需完整授权或独立 Drive-only rclone 远端");
+    has(hOwn, "自动同步待配置", "仅共享就绪但 drive_sync_ready=false 时应提示远端自动同步需纯 Python Drive 完整授权");
     has(hOwn, 'data-colab-drive-stage="preparing"', "热卡应展示 preparing 阶段");
     has(hOwn, 'data-colab-drive-stage="pushing_ckpt"', "热卡应展示 pushing_ckpt 阶段");
     has(hOwn, 'data-colab-drive-stage="pushing_out"', "热卡应展示 pushing_out 阶段");
@@ -3176,7 +3176,7 @@ module.exports = function register(ctx) {
     const hOwn = el(COwn, "view").innerHTML;
     clean(hOwn, "#1229 池主 #/colab");
     ok(!hOwn.includes("自动申请记录"), "全页不得再出现名实不符的「自动申请记录」");
-    ok(!hOwn.includes("Drive-only rclone") && !hOwn.includes("0600 落盘") && !hOwn.includes("serviceusage.services.use"),
+    ok(!hOwn.includes("0600 落盘") && !hOwn.includes("serviceusage.services.use"),
       "界面文案不得暴露工程/算法黑话");
     const topActBlocks = [...hOwn.matchAll(/<span class="colab-top-acts">([\s\S]*?)<\/span>/g)].map(m => m[1]);
     ok(topActBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有统一 .colab-top-acts 容器，实际 ${topActBlocks.length}`);
@@ -3230,7 +3230,7 @@ module.exports = function register(ctx) {
     has(stripHtml, "不用 AI，手动命令", "未就绪提示条手动命令应锁进折叠框");
     has(stripHtml, 'data-help="colab_auto_sync"');
     ok(stripHtml.indexOf("复制给 AI 自动处理") < stripHtml.indexOf("不用 AI，手动命令"));
-    // 2b. s3SyncOnly（目录共享已就绪，仅缺独立云盘同步授权）：提示条与池主 4 步清单第 3 步手动折叠区均须给独立远端 + --drive-remote 完整命令，不再只给无参 drive-setup 死循环
+    // 2b. s3SyncOnly（目录共享已就绪，仅缺完整同步授权）：提示条与池主 4 步清单第 3 步手动折叠区均须给纯 Python drive-login + drive-setup + host install 完整步骤与首次授权提示
     const syncOnlyPool = {
       ...structuredClone(ovSnap.colab_pools[0]),
       is_owner: true, provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
@@ -3249,11 +3249,56 @@ module.exports = function register(ctx) {
     const syncStripHtml = run(COwn, `colabDriveSetupStrip(${JSON.stringify(syncOnlyPool)})`);
     const syncListHtml = run(COwn, `colabOwnerChecklistSec(${JSON.stringify(syncOnlyPool)}, [], ${ovSnap.generated})`);
     for (const [label, html] of [["colabDriveSetupStrip(s3SyncOnly)", syncStripHtml], ["colabOwnerChecklistSec(s3SyncOnly)", syncListHtml]]) {
-      has(html, "rclone config create gdrive drive scope=drive", `${label} 手动折叠区须包含独立远端配置步骤`);
-      has(html, "labmon colab host install --pool colab:boss --drive-remote gdrive", `${label} 手动折叠区须包含 --drive-remote 守护重启步骤`);
-      has(html, "labmon colab drive-setup --pool colab:boss --drive-remote gdrive --json", `${label} 手动折叠区须包含带 --drive-remote 的核验命令`);
-      ok(!html.includes("<code>labmon colab drive-setup --pool colab:boss --json</code>"), `${label} 不得再只给无参 drive-setup 导致重复体检死循环`);
+      has(html, "labmon colab drive-login", `${label} 手动折叠区须包含纯 Python drive-login 登录步骤`);
+      has(html, "labmon colab drive-setup --pool colab:boss --json", `${label} 手动折叠区须包含 drive-setup 复查步骤`);
+      has(html, "labmon colab host install --pool colab:boss", `${label} 手动折叠区须包含守护重启步骤`);
+      has(html, "高级 → 转至应用（不安全）→ 继续", `${label} 须包含首次未验证应用警告一句引导`);
     }
+    // 2c. #1239 管理员团队 OAuth 客户端配置栏：仅管理员可见、已配置仅脱敏回显 client_id_masked 绝不泄露 client_secret、普通成员完全隐藏、离线/404不裸露 HTTP 404、主次按钮收敛
+    const oauthData = {configured: true, client_id_masked: "123456…nt.com", app_name: "LabMon Drive", can_manage: true};
+    let offlineOauthFetches = 0;
+    const COauthOffline = mkCtx(ovSrc, structuredClone(ovSnap), {
+      hash: "#/colab", filename: "overview.js", protocol: "file:",
+      fetch: async (u) => { if (String(u).includes("drive-oauth-client")) offlineOauthFetches += 1; return {ok: false, status: 404, json: async () => ({})}; },
+      me: {name: "boss", role: "admin", write: true, entry: "lan", account: true},
+    });
+    const hOfflineBar = run(COauthOffline, "colabDriveOauthAdminBar()");
+    await new Promise(r => setTimeout(r, 10));
+    has(hOfflineBar, 'data-colab-oauth-admin="1"');
+    has(hOfflineBar, "配置 OAuth 客户端");
+    ok(!hOfflineBar.includes("HTTP 404"), "离线态绝不可裸露 HTTP 404");
+    ok(!hOfflineBar.includes('class="btn mini-btn pri" data-cp-act="oauth-toggle"'), "收起态配置 OAuth 客户端按钮应为次按钮避免抢占主流程焦点");
+    ok(offlineOauthFetches === 0, "离线态 (!LIVE) 绝不发起 /api/colab/drive-oauth-client 请求");
+
+    const COauth404 = mkCtx(ovSrc, structuredClone(ovSnap), {
+      hash: "#/colab", filename: "overview.js", protocol: "http:",
+      fetch: async () => ({ok: false, status: 404, json: async () => ({})}),
+      me: {name: "boss", role: "admin", write: true, entry: "lan", account: true},
+    });
+    await run(COauth404, "colabDriveOauthLoad(true)");
+    const h404Bar = run(COauth404, "colabDriveOauthAdminBar()");
+    ok(!h404Bar.includes("HTTP 404") && run(COauth404, "COLAB_OAUTH.err") === null, "接口返回 404 时静默退回只读未配置态，绝不裸吐 HTTP 404");
+
+    const COauthAdmin = mkCtx(ovSrc, structuredClone(ovSnap), {hash: "#/colab", filename: "overview.js", me: {name: "boss", role: "admin", write: true, entry: "lan", account: true}});
+    run(COauthAdmin, `COLAB_OAUTH.data = ${JSON.stringify(oauthData)}; COLAB_OAUTH.open = false;`);
+    const hAdminBar = run(COauthAdmin, "colabDriveOauthAdminBar()");
+    has(hAdminBar, 'data-colab-oauth-admin="1"');
+    has(hAdminBar, "123456…nt.com");
+    has(hAdminBar, "LabMon Drive");
+    has(hAdminBar, "更新配置");
+    has(hAdminBar, "清除");
+    ok(!hAdminBar.includes("client_secret"), "收起态不得出现明文 secret 字段");
+    run(COauthAdmin, 'COLAB_OAUTH.open = true');
+    const hAdminForm = run(COauthAdmin, "colabDriveOauthAdminBar()");
+    has(hAdminForm, 'data-colab-oauth-form="1"');
+    has(hAdminForm, 'placeholder="如 LabMon Drive（可选）"');
+    has(hAdminForm, 'class="btn pri mini-btn" data-cp-act="oauth-save"');
+    ok(!hAdminForm.includes('class="btn mini-btn pri" data-cp-act="oauth-toggle"'), "展开态右上角收起按钮不得使用主按钮 .pri");
+    has(hAdminForm, "发布应用（Publish app）");
+    has(hAdminForm, "高级 → 转至应用（不安全）→ 继续");
+    const COauthUser = mkCtx(ovSrc, structuredClone(ovSnap), {hash: "#/colab", filename: "overview.js", me: {name: "amy", role: "user", write: true, entry: "lan", account: true}});
+    run(COauthUser, `COLAB_OAUTH.data = ${JSON.stringify(oauthData)};`);
+    ok(run(COauthUser, "colabDriveOauthAdminBar()") === "", "普通成员绝不渲染团队 OAuth 管理栏");
 
     // 3. 非池主成员视图收紧 storage.js:487-491：隐藏「打开 Drive 回收站 / 复制清空命令」写操作按钮，池主保留
     const trashPoolBase = {

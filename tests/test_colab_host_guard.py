@@ -77,7 +77,7 @@ class HostTest(MediumTest):
         send = Mock(return_value=(200, {}))
         daemon = host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
                                       state_path=self.root / "host.json", runner=Mock(), requester=send,
-                                      drive_remote="demo", pool_root="pool", sleep=lambda _: None)
+                                      pool_root="pool", sleep=lambda _: None)
         name = "labmon-pool-alice-demo"
         payload = dict(session_name=name, guard_version=1, endpoint="ep")
         daemon.state.note_managed_session(name, dict(payload, origin_op_id="new"))
@@ -103,7 +103,7 @@ class HostTest(MediumTest):
     def test_stop_reconciles_after_unconfirmed_probe(self):
         daemon = host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
                                       state_path=self.root / "host.json", runner=Mock(), requester=Mock(return_value=(200, {})),
-                                      drive_remote="demo", pool_root="pool", sleep=lambda _: None)
+                                      pool_root="pool", sleep=lambda _: None)
         name = "labmon-pool-alice-demo"
         daemon.state.note_managed_session(name, dict(origin_op_id="new", endpoint="ep"))
         cmd = dict(op="stop", op_id="s", payload=dict(session_name=name))
@@ -136,7 +136,7 @@ class HostTest(MediumTest):
 
         daemon = host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
                                       state_path=self.root / "host.json", runner=runner, requester=request,
-                                      drive_remote="demo", pool_root="pool", sleep=lambda _: None)
+                                      pool_root="pool", sleep=lambda _: None)
         self.assertEqual(daemon.poll_once(), [])
         self.assertFalse(daemon.reconciled)
         self.assertEqual(calls, ["sessions", "usage"])

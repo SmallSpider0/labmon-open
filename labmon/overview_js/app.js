@@ -397,6 +397,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if (d.hcm === "vis" && d.id) return homeCustomAct("vis", {id: d.id, on: t.checked});
   if (d.hcm === "tl" || d.hcm === "task-list") return homeCustomAct(d.hcm, {on: t.checked});
   if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
+  if ("coauthFile" in d) { const f = t.files?.[0]; t.value = ""; if (f) colabDriveOauthPickFile(f); return; }
   const sel = d.rsel, ack = d.rack;
   if (!RPICK || (!sel && !ack) || RPICK.busy) return;      // 提交中不改（同 renewDrawer 的 lock）
   const set = sel ? RPICK.sel : RPICK.ack, id = sel || ack;
@@ -425,6 +426,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.cedw) colabEditWeightInput(e.target, false);
   if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
   if (e.target.dataset?.colabGeIn) colabGuideEmailInput(e.target);
+  if (e.target.dataset?.coauth) colabDriveOauthInput(e.target);
   if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) {

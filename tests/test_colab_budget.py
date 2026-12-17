@@ -344,229 +344,108 @@ class CuLedgerTest(MediumTest):
 
 
 class DriveQuotaTest(MediumTest):
-    """#700/#712：本机 rclone 只打桩（绝不连真 Drive），覆盖 trashed 键名、rclone-gdrive.env、方案 D 门控扫描、脱敏聚合、超时/规模降级与服务端走势点。"""
+    """#700/#712/#1239：纯 Python Drive v3 额度读取、方案 D 门控扫描、脱敏聚合、超时/规模降级、回收站清理与服务端走势点。"""
 
     def setUp(self):
         self.enterContext(mock.patch.object(EP.CC, "_system_proxy", return_value={}))
         self.enterContext(mock.patch.object(EP.CC, "MIN_INTERVAL", 0))
 
-    def _run(self, remotes: str, about: dict | None, lsjson=None, *, labmon_lsjson=None):
-        calls: list = []
-        envs: list = []
-        killed: list[str] = []
-
-        class _FakePopen:
-            def __init__(self, target: str, payload: bytes | None, *, rc: int = 0, block_until_kill: bool = False):
-                self._target = target
-                self.returncode = rc
-                self._killed = threading.Event()
-                self._block = block_until_kill
-                self._buf = io.BytesIO(payload or b"")
-                self.stdout = self
-                self.stderr = io.BytesIO()
-
-            def read(self, n: int = -1) -> bytes:
-                if self._block:
-                    if not self._killed.wait(timeout=5):
-                        raise TimeoutError("模拟的 rclone 未收到终止信号")
-                    return b""
-                if self._killed.is_set():
-                    return b""
-                return self._buf.read(n)
-
-            def close(self) -> None:
-                self._buf.close()
-
-            def kill(self) -> None:
-                self._killed.set()
-                killed.append(self._target)
-                self.returncode = -9
-
-            def wait(self, timeout=None) -> int:
-                return self.returncode
-
-        def fake_run(argv, **kw):
-            calls.append(argv[1:])
-            envs.append(kw.get("env"))
-            cmd = argv[1]
-            if cmd == "listremotes":
-                return subprocess.CompletedProcess(argv, 0, remotes, "")
-            if cmd == "about":
-                return subprocess.CompletedProcess(argv, 0 if about is not None else 1, json.dumps(about or {}), "")
-            return subprocess.CompletedProcess(argv, 1, "", "")
-
-        def fake_popen(argv, **kw):
-            calls.append(argv[1:])
-            envs.append(kw.get("env"))
-            target = argv[-1]
-            src = labmon_lsjson if target.endswith(":labmon") and labmon_lsjson is not None else lsjson
-            if isinstance(src, subprocess.TimeoutExpired):
-                return _FakePopen(target, None, rc=-9, block_until_kill=True)
-            if isinstance(src, Exception):
-                raise src
-            if isinstance(src, (bytes, bytearray)):
-                return _FakePopen(target, bytes(src), rc=0)
-            if src is None:
-                return _FakePopen(target, b"", rc=1)
-            return _FakePopen(target, json.dumps(src).encode("utf-8"), rc=0)
-
-        return calls, envs, fake_run, fake_popen, killed
-
-    def _patch_rclone(self, fake_run, fake_popen):
-        return (
-            mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"),
-            mock.patch.object(EP.subprocess, "run", side_effect=fake_run),
-            mock.patch.object(EP.subprocess, "Popen", side_effect=fake_popen),
+    def _make_provider(self, *, now: float = T0):
+        from labmon import colab_drive as CD
+        return CD.DriveAuthProvider(
+            credential_source=lambda: {
+                "access_token": "tok-drive-demo",
+                "expires_at": now + 3000.0,
+                "scope": "https://www.googleapis.com/auth/drive",
+            },
+            clock=lambda: now,
+            sleep=lambda _: None,
         )
 
-    def test_single_remote_about_trashed_key_and_compat_trash(self):
-        """#712：rclone about 优先读 trashed（实际字段），同时向后兼容旧 trash 键；首次无缓存触发一次 lsjson 并写入脱敏缓存。"""
+    def _fake_client(self, quota: dict | None, full_res=(None, None), labmon_res=(None, None), *, trash_ok: bool = True):
+        calls: list[tuple] = []
+
+        class _Client:
+            def __init__(self, *a, **kw):
+                pass
+
+            def get_about_quota(self):
+                calls.append(("about",))
+                if isinstance(quota, Exception):
+                    raise quota
+                return {"storageQuota": quota} if isinstance(quota, dict) else {}
+
+            def list_tree_entries(self, root_segments=(), *, max_entries=50000, timeout_s=30.0):
+                segs = tuple(root_segments)
+                calls.append(("tree", segs, max_entries))
+                return labmon_res if segs == ("labmon",) else full_res
+
+            def empty_trash(self):
+                calls.append(("empty_trash",))
+                if not trash_ok:
+                    from labmon import colab_drive_sync as CDS
+                    raise CDS.DriveSyncError("模拟清空失败", kind="network")
+
+        return calls, _Client
+
+    def test_drive_v3_about_quota_and_cache_hit(self):
+        """#712/#1239：纯 Python Drive v3 读取 storageQuota 并首次触发扫描写入脱敏缓存；live 未变时不重扫。"""
         entries = [
             {"Path": "labmon/projects/proj-a/runs/j1/ckpt.pt", "Size": 2 * GIB, "IsDir": False},
             {"Path": "labmon/datasets/ds.tar", "Size": 3 * GIB, "IsDir": False},
         ]
-        with tempfile.TemporaryDirectory() as tmp:
-            no_env = Path(tmp) / "missing.env"
-            with mock.patch.dict(os.environ, {"LABMON_STATE": tmp, "LABMON_RCLONE_ENV": str(no_env)}):
-                calls, _, fr, fp, _ = self._run(
-                    "gdrive: drive\nstore: s3\n",
-                    {"total": 100 * GIB, "used": 60 * GIB, "trashed": 5 * GIB, "free": 40 * GIB, "other": 0},
-                    entries,
-                )
-                p1, p2, p3 = self._patch_rclone(fr, fp)
-                with p1, p2, p3:
-                    d = EP.read_drive_quota(now=T0)
-                self.assertEqual(d["remote"], "gdrive")
-                self.assertEqual(d["total_gb"], 100.0)
-                self.assertEqual(d["used_gb"], 60.0)
-                self.assertEqual(d["trash_gb"], 5.0)
-                self.assertEqual(d["free_gb"], 40.0)
-                self.assertEqual(d["scan"]["scope"], "full")
-                self.assertEqual(d["scan"]["projects"], {"proj-a": 2.0})
-                self.assertEqual(d["scan"]["shared"]["datasets"], 3.0)
-                self.assertEqual(d["scan"]["trashed_gb"], 5.0)
-                self.assertEqual(
-                    calls,
-                    [
-                        ["listremotes", "--long"],
-                        ["about", "gdrive:", "--json"],
-                        ["lsjson", "-R", "--fast-list", "--no-modtime", "--no-mimetype", "gdrive:"],
-                    ],
-                )
+        sq = {"limit": str(100 * GIB), "usage": str(60 * GIB), "usageInDriveTrash": str(5 * GIB)}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LABMON_STATE": tmp}):
+            c1, cls1 = self._fake_client(sq, full_res=(entries, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls1):
+                d = EP.read_drive_quota(now=T0, auth_provider=self._make_provider())
+            self.assertEqual((d["remote"], d["total_gb"], d["used_gb"], d["trash_gb"], d["free_gb"]), ("drive", 100.0, 60.0, 5.0, 40.0))
+            self.assertEqual(d["scan"]["scope"], "full")
+            self.assertEqual(d["scan"]["projects"], {"proj-a": 2.0})
+            self.assertEqual(d["scan"]["shared"]["datasets"], 3.0)
+            self.assertEqual([x[0] for x in c1], ["about", "tree"])
 
-                # 兼容旧 trash 键且已有缓存、live 未变时不重跑 lsjson
-                calls2, _, fr2, fp2, _ = self._run(
-                    "gdrive: drive\n",
-                    {"total": 100 * GIB, "used": 60 * GIB, "trash": 5 * GIB, "free": 40 * GIB},
-                    entries,
-                )
-                q1, q2, q3 = self._patch_rclone(fr2, fp2)
-                with q1, q2, q3:
-                    d2 = EP.read_drive_quota(now=T0 + 120)
-                self.assertEqual(d2["trash_gb"], 5.0)
-                self.assertEqual(calls2, [["listremotes", "--long"], ["about", "gdrive:", "--json"]])
-
-    def test_rclone_env_file_discovery_and_secret_isolation(self):
-        """#712：兼容 ~/.config/labmon/rclone-gdrive.env 发现远端并仅传入子进程 env，绝不污染 os.environ 或打印/落盘凭据。"""
-        secret_tok = '{"access_token":"SECRET_ACCESS_TOKEN_XYZ","refresh_token":"SECRET_REFRESH_999"}'
-        with tempfile.TemporaryDirectory() as tmp:
-            env_file = Path(tmp) / "rclone-gdrive.env"
-            env_file.write_text(
-                "# comment line\n"
-                "export RCLONE_CONFIG_GDRIVE_TYPE=drive  # inline comment\n"
-                'export RCLONE_CONFIG_GDRIVE_SCOPE="drive"\n'
-                f"export RCLONE_CONFIG_GDRIVE_TOKEN='{secret_tok}'\n"
-                "UNRELATED_SECRET=must_not_load\n",
-                encoding="utf-8",
-            )
-            calls, envs, fr, fp, _ = self._run(
-                "",
-                {"total": 15 * GIB, "used": 4 * GIB, "trashed": 1 * GIB, "free": 11 * GIB},
-                [],
-            )
-            base_env = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_CONFIG_")}
-            base_env.update({"LABMON_STATE": tmp, "LABMON_RCLONE_ENV": str(env_file)})
-            p1, p2, p3 = self._patch_rclone(fr, fp)
-            with mock.patch.dict(os.environ, base_env, clear=True), p1, p2, p3, \
-                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
-                d = EP.read_drive_quota(now=T0)
-                self.assertNotIn("RCLONE_CONFIG_GDRIVE_TOKEN", os.environ, "绝不修改当前进程 os.environ")
-            self.assertEqual(d["remote"], "gdrive")
-            self.assertEqual(d["trash_gb"], 1.0)
-            self.assertEqual(calls[0], ["listremotes", "--long"])
-            self.assertEqual(calls[1], ["about", "gdrive:", "--json"])
-            # 子进程收到 RCLONE_CONFIG_*，但不收无关键
-            for sub_env in envs:
-                self.assertEqual(sub_env["RCLONE_CONFIG_GDRIVE_TYPE"], "drive")
-                self.assertEqual(sub_env["RCLONE_CONFIG_GDRIVE_TOKEN"], secret_tok)
-                self.assertNotIn("UNRELATED_SECRET", sub_env)
-            # stdout/stderr 与落盘缓存绝不含凭据原文
-            cache_text = (Path(tmp) / "colab_drive_cache.json").read_text(encoding="utf-8")
-            for blob in (out.getvalue(), err.getvalue(), cache_text, json.dumps(d)):
-                self.assertNotIn("SECRET_ACCESS_TOKEN_XYZ", blob)
-                self.assertNotIn("SECRET_REFRESH_999", blob)
-
-            # listremotes 与 env 同名 gdrive 去重后仍算 1 个，不误报多远端
-            calls_dup, _, fr_dup, fp_dup, _ = self._run("gdrive: drive\n", {"total": 15 * GIB, "used": 4 * GIB, "trashed": 1 * GIB, "free": 11 * GIB}, [])
-            q1, q2, q3 = self._patch_rclone(fr_dup, fp_dup)
-            with mock.patch.dict(os.environ, base_env, clear=True), q1, q2, q3:
-                d_dup = EP.read_drive_quota(now=T0 + 10)
-            self.assertEqual(d_dup["remote"], "gdrive")
-            self.assertEqual(calls_dup, [["listremotes", "--long"], ["about", "gdrive:", "--json"]])
-
-            # LABMON_NO_KEYCHAIN=1 且未设 LABMON_RCLONE_ENV 时绝不读取默认凭据文件（与 platform.py 同口径）
-            nk_env = {k: v for k, v in base_env.items() if k != "LABMON_RCLONE_ENV"}
-            nk_env["LABMON_NO_KEYCHAIN"] = "1"
-            with mock.patch.dict(os.environ, nk_env, clear=True), mock.patch.object(EP, "_rclone_env_path", return_value=env_file):
-                self.assertEqual(EP._load_rclone_env(), {})
+            # 已有缓存且 live 未变时不重跑 list_tree_entries
+            c2, cls2 = self._fake_client(sq, full_res=(entries, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls2):
+                d2 = EP.read_drive_quota(now=T0 + 120, auth_provider=self._make_provider(now=T0 + 120))
+            self.assertEqual(d2["trash_gb"], 5.0)
+            self.assertEqual([x[0] for x in c2], ["about"])
 
     def test_gate_delta_64mib_cooldown_and_force_scan_drive(self):
-        """#712：方案 D 门控——仅当 |live - last_live| >= 64 MiB 且满冷却（45m）或显式 --scan-drive 时触发 lsjson。"""
+        """#712/#1239：方案 D 门控——仅当 |live - last_live| >= 64 MiB 且满冷却（45m）或显式 --scan-drive 时触发扫描。"""
         mib = 1024 * 1024
-        entries_v1 = [{"Path": "labmon/projects/proj-a/a.bin", "Size": 1 * GIB, "IsDir": False}]
-        entries_v2 = [{"Path": "labmon/projects/proj-a/a.bin", "Size": 2 * GIB, "IsDir": False}]
-        with tempfile.TemporaryDirectory() as tmp:
-            no_env = Path(tmp) / "missing.env"
-            with mock.patch.dict(os.environ, {"LABMON_STATE": tmp, "LABMON_RCLONE_ENV": str(no_env)}):
-                # 1) 首次无缓存：触发扫描
-                c1, _, fr1, fp1, _ = self._run("gdrive: drive\n", {"total": 100 * GIB, "used": 10 * GIB, "trashed": 1 * GIB, "free": 90 * GIB}, entries_v1)
-                p1, p2, p3 = self._patch_rclone(fr1, fp1)
-                with p1, p2, p3:
-                    d1 = EP.read_drive_quota(now=T0)
-                self.assertEqual(len(c1), 3)
-                self.assertEqual(d1["scan"]["projects"]["proj-a"], 1.0)
+        e1 = [{"Path": "labmon/projects/proj-a/a.bin", "Size": 1 * GIB, "IsDir": False}]
+        e2 = [{"Path": "labmon/projects/proj-a/a.bin", "Size": 2 * GIB, "IsDir": False}]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LABMON_STATE": tmp}):
+            c1, cls1 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB), "usageInDriveTrash": str(1 * GIB)}, full_res=(e1, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls1):
+                d1 = EP.read_drive_quota(now=T0, auth_provider=self._make_provider())
+            self.assertEqual(len(c1), 2)
+            self.assertEqual(d1["scan"]["projects"]["proj-a"], 1.0)
 
-                # 2) live 变动 100 MiB（>=64 MiB）但仅过 10 分钟（未满 45 分钟冷却）：不扫，沿用缓存
-                c2, _, fr2, fp2, _ = self._run("gdrive: drive\n", {"total": 100 * GIB, "used": 10 * GIB + 100 * mib, "trashed": 1 * GIB, "free": 89 * GIB}, entries_v2)
-                p1, p2, p3 = self._patch_rclone(fr2, fp2)
-                with p1, p2, p3:
-                    d2 = EP.read_drive_quota(now=T0 + 600)
-                self.assertEqual(len(c2), 2, "未满冷却不触发 lsjson")
-                self.assertEqual(d2["scan"]["projects"]["proj-a"], 1.0)
+            c2, cls2 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 100 * mib), "usageInDriveTrash": str(1 * GIB)}, full_res=(e2, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls2):
+                d2 = EP.read_drive_quota(now=T0 + 600, auth_provider=self._make_provider(now=T0 + 600))
+            self.assertEqual(len(c2), 1, "未满冷却不触发扫描")
+            self.assertEqual(d2["scan"]["projects"]["proj-a"], 1.0)
 
-                # 3) 已满 45 分钟冷却但 live 变动仅 32 MiB（<64 MiB）：不扫
-                c3, _, fr3, fp3, _ = self._run("gdrive: drive\n", {"total": 100 * GIB, "used": 10 * GIB + 32 * mib, "trashed": 1 * GIB, "free": 89 * GIB}, entries_v2)
-                p1, p2, p3 = self._patch_rclone(fr3, fp3)
-                with p1, p2, p3:
-                    d3 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 10)
-                self.assertEqual(len(c3), 2, "变动不足 64 MiB 不触发 lsjson")
-                self.assertEqual(d3["scan"]["projects"]["proj-a"], 1.0)
+            c3, cls3 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 32 * mib), "usageInDriveTrash": str(1 * GIB)}, full_res=(e2, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls3):
+                d3 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 10, auth_provider=self._make_provider(now=T0 + EP.DRIVE_SCAN_COOL_S + 10))
+            self.assertEqual(len(c3), 1, "变动不足 64 MiB 不触发扫描")
 
-                # 4) 变动 >=64 MiB 且已满冷却：触发重扫
-                c4, _, fr4, fp4, _ = self._run("gdrive: drive\n", {"total": 100 * GIB, "used": 10 * GIB + 64 * mib, "trashed": 1 * GIB, "free": 89 * GIB}, entries_v2)
-                p1, p2, p3 = self._patch_rclone(fr4, fp4)
-                with p1, p2, p3:
-                    d4 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 20)
-                self.assertEqual(len(c4), 3, "变动 >=64 MiB 且满冷却应触发重扫")
-                self.assertEqual(d4["scan"]["projects"]["proj-a"], 2.0)
+            c4, cls4 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 64 * mib), "usageInDriveTrash": str(1 * GIB)}, full_res=(e2, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls4):
+                d4 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 20, auth_provider=self._make_provider(now=T0 + EP.DRIVE_SCAN_COOL_S + 20))
+            self.assertEqual(len(c4), 2, "变动 >=64 MiB 且满冷却应触发重扫")
+            self.assertEqual(d4["scan"]["projects"]["proj-a"], 2.0)
 
-                # 5) 显式 --scan-drive（scan=True）：无视冷却与变动门槛立即触发
-                c5, _, fr5, fp5, _ = self._run("gdrive: drive\n", {"total": 100 * GIB, "used": 10 * GIB + 64 * mib, "trashed": 1 * GIB, "free": 89 * GIB}, entries_v1)
-                p1, p2, p3 = self._patch_rclone(fr5, fp5)
-                with p1, p2, p3:
-                    d5 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 25, scan=True)
-                self.assertEqual(len(c5), 3, "--scan-drive 强制触发")
-                self.assertEqual(d5["scan"]["projects"]["proj-a"], 1.0)
+            c5, cls5 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 64 * mib), "usageInDriveTrash": str(1 * GIB)}, full_res=(e1, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls5):
+                d5 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 25, scan=True, auth_provider=self._make_provider(now=T0 + EP.DRIVE_SCAN_COOL_S + 25))
+            self.assertEqual(len(c5), 2, "--scan-drive 强制触发")
+            self.assertEqual(d5["scan"]["projects"]["proj-a"], 1.0)
 
     def test_aggregate_sanitization_and_negative_size(self):
         """#712：脱敏聚合绝不泄露非 labmon 真实目录名/文件名，Size < 0（Google 原生文档）按 0 计。"""
@@ -591,85 +470,41 @@ class DriveQuotaTest(MediumTest):
         self.assertEqual(bd["scope"], "full")
         self.assertEqual(bd["projects"], {"proj-a": 4.0, "proj-b": 1.0})
         self.assertEqual(bd["shared"], {"datasets": 5.0, "weights": 3.0, "envs": 0.5, "cache": 0.25, "tmp-transfer": 0.75})
-        self.assertEqual(bd["other_drive_gb"], 4.0)     # 2.0 + 0.5 + 0.5 + 0.5(projects 直接文件) + 0.5(labmon/datasets 同名直接文件)
+        self.assertEqual(bd["other_drive_gb"], 4.0)
         self.assertEqual(bd["trashed_gb"], 1.5)
         dumped = json.dumps(bd, ensure_ascii=False)
         for secret in ("PrivateTax2026", "secret_passport_scan", "PersonalPhotos", "family_trip", "MyDoc", "unlisted_private_dir", "secret.txt", "ckpt.pt", "private_notes.txt"):
             self.assertNotIn(secret, dumped)
 
     def test_timeout_and_too_many_entries_degrade_to_labmon_only_and_cache_fallback(self):
-        """#712：全盘超时或条目超限自动降级仅扫 labmon/ 并标 labmon_only；全失败静默沿用上次缓存。"""
+        """#712/#1239：全盘超时或条目超限自动降级仅扫 labmon/ 并标 labmon_only；全失败静默沿用上次缓存。"""
         labmon_entries = [
             {"Path": "projects/proj-a/runs/j1/ckpt.pt", "Size": 4 * GIB, "IsDir": False},
             {"Path": "datasets/ds.tar", "Size": 6 * GIB, "IsDir": False},
         ]
-        with tempfile.TemporaryDirectory() as tmp:
-            no_env = Path(tmp) / "missing.env"
-            with mock.patch.dict(os.environ, {"LABMON_STATE": tmp, "LABMON_RCLONE_ENV": str(no_env)}):
-                # 1) 全盘超时 -> 立即 kill 并降级扫 gdrive:labmon
-                c1, _, fr1, fp1, k1 = self._run(
-                    "gdrive: drive\n",
-                    {"total": 100 * GIB, "used": 25 * GIB, "trashed": 5 * GIB, "free": 75 * GIB},
-                    subprocess.TimeoutExpired(["rclone", "lsjson"], 0.05),
-                    labmon_lsjson=labmon_entries,
-                )
-                p1, p2, p3 = self._patch_rclone(fr1, fp1)
-                with p1, p2, p3:
-                    d1 = EP.read_drive_quota(now=T0, scan_timeout=0.05)
-                self.assertEqual(d1["scan"]["scope"], "labmon_only")
-                self.assertEqual(d1["scan"]["projects"], {"proj-a": 4.0})
-                self.assertEqual(d1["scan"]["shared"]["datasets"], 6.0)
-                self.assertEqual(d1["scan"]["other_drive_gb"], 10.0, "live=20 GiB 减去 labmon 10 GiB = 10 GiB")
-                self.assertEqual(c1[-1][-1], "gdrive:labmon")
-                self.assertIn("gdrive:", k1, "超时应立即 kill 全盘子进程")
+        sq = {"limit": str(100 * GIB), "usage": str(25 * GIB), "usageInDriveTrash": str(5 * GIB)}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LABMON_STATE": tmp}):
+            c1, cls1 = self._fake_client(sq, full_res=(None, "timeout"), labmon_res=(labmon_entries, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls1):
+                d1 = EP.read_drive_quota(now=T0, auth_provider=self._make_provider())
+            self.assertEqual(d1["scan"]["scope"], "labmon_only")
+            self.assertEqual(d1["scan"]["projects"], {"proj-a": 4.0})
+            self.assertEqual(d1["scan"]["other_drive_gb"], 10.0)
+            self.assertEqual(c1[-1][1], ("labmon",))
 
-                self._assert_scan_limits_fall_back(labmon_entries)
+            c2, cls2 = self._fake_client(sq, full_res=(None, "too_large"), labmon_res=(labmon_entries, None))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls2):
+                d2 = EP.read_drive_quota(now=T0 + 10, scan=True, max_entries=5, auth_provider=self._make_provider(now=T0 + 10))
+            self.assertEqual(d2["scan"]["scope"], "labmon_only")
+            self.assertEqual(c2[-1][1], ("labmon",))
 
-                # 4) 全盘与降级都超时 -> 静默沿用上次缓存，并同步最新 trashed_gb
-                _, _, fr3, fp3, k3 = self._run(
-                    "gdrive: drive\n",
-                    {"total": 100 * GIB, "used": 30 * GIB, "trashed": 8 * GIB, "free": 70 * GIB},
-                    subprocess.TimeoutExpired(["rclone", "lsjson"], 0.05),
-                    labmon_lsjson=subprocess.TimeoutExpired(["rclone", "lsjson"], 0.05),
-                )
-                p1, p2, p3 = self._patch_rclone(fr3, fp3)
-                with p1, p2, p3, redirect_stderr(io.StringIO()):
-                    d3 = EP.read_drive_quota(now=T0 + 20, scan=True, scan_timeout=0.05)
-                self.assertEqual(d3["used_gb"], 30.0)
-                self.assertEqual(d3["trash_gb"], 8.0)
-                self.assertEqual(d3["scan"]["projects"], {"proj-a": 4.0}, "失败沿用上次缓存")
-                self.assertEqual(d3["scan"]["trashed_gb"], 8.0, "沿用缓存时同步最新回收站体积")
-                self.assertEqual(k3, ["gdrive:", "gdrive:labmon"])
-
-    def _assert_scan_limits_fall_back(self, labmon_entries):
-        # 2) 全盘流式输出超过 max_out_bytes -> 读满即 kill 不收全量并降级扫 gdrive:labmon
-        huge_stream = b"[" + (b'{"Path":"a/b.bin","Size":1,"IsDir":false},' * 3000) + b"]"
-        c_big, _, fr_big, fp_big, k_big = self._run(
-            "gdrive: drive\n",
-            {"total": 100 * GIB, "used": 25 * GIB, "trashed": 5 * GIB, "free": 75 * GIB},
-            huge_stream,
-            labmon_lsjson=labmon_entries,
-        )
-        p1, p2, p3 = self._patch_rclone(fr_big, fp_big)
-        with p1, p2, p3:
-            d_big = EP.read_drive_quota(now=T0 + 5, scan=True, max_out_bytes=1024)
-        self.assertEqual(d_big["scan"]["scope"], "labmon_only")
-        self.assertIn("gdrive:", k_big, "输出超限时应在流式读取期间立即 kill 子进程")
-        self.assertEqual(c_big[-1][-1], "gdrive:labmon")
-
-        # 3) 全盘条目超过 max_entries -> 降级扫 gdrive:labmon
-        too_many = [{"Path": f"f{i}.bin", "Size": 10, "IsDir": False} for i in range(6)]
-        c2, _, fr2, fp2, _ = self._run(
-            "gdrive: drive\n",
-            {"total": 100 * GIB, "used": 25 * GIB, "trashed": 5 * GIB, "free": 75 * GIB},
-            too_many,
-            labmon_lsjson=labmon_entries,
-        )
-        p1, p2, p3 = self._patch_rclone(fr2, fp2)
-        with p1, p2, p3:
-            d2 = EP.read_drive_quota(now=T0 + 10, scan=True, max_entries=5)
-        self.assertEqual(d2["scan"]["scope"], "labmon_only")
-        self.assertEqual(c2[-1][-1], "gdrive:labmon")
+            sq3 = {"limit": str(100 * GIB), "usage": str(30 * GIB), "usageInDriveTrash": str(8 * GIB)}
+            _, cls3 = self._fake_client(sq3, full_res=(None, "timeout"), labmon_res=(None, "timeout"))
+            with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls3), redirect_stderr(io.StringIO()):
+                d3 = EP.read_drive_quota(now=T0 + 20, scan=True, auth_provider=self._make_provider(now=T0 + 20))
+            self.assertEqual(d3["used_gb"], 30.0)
+            self.assertEqual(d3["scan"]["projects"], {"proj-a": 4.0})
+            self.assertEqual(d3["scan"]["trashed_gb"], 8.0)
 
     def test_server_save_colab_scan_validation_carryover_history_and_view(self):
         """#712：服务端严格校验 scan 白名单、同远端沿用 scan、维护近 30 天走势点，并经 users.view 仅本人可见。"""
@@ -686,157 +521,71 @@ class DriveQuotaTest(MediumTest):
                 "other_drive_gb": 3.5,
                 "trashed_gb": 1.0,
             }
-            # 拒绝非白名单 shared 键与非法项目名
             with self.assertRaises(EP.EphemeralError):
-                EP.save_colab("alice", {"drive": {"remote": "gdrive", "total_gb": 100.0, "scan": dict(scan, shared={"private_dir": 1.0})}}, t=T0)
+                EP.save_colab("alice", {"drive": {"remote": "drive", "total_gb": 100.0, "scan": dict(scan, shared={"private_dir": 1.0})}}, t=T0)
             with self.assertRaises(EP.EphemeralError):
-                EP.save_colab("alice", {"drive": {"remote": "gdrive", "total_gb": 100.0, "scan": dict(scan, projects={"../etc": 1.0})}}, t=T0)
+                EP.save_colab("alice", {"drive": {"remote": "drive", "total_gb": 100.0, "scan": dict(scan, projects={"../etc": 1.0})}}, t=T0)
 
-            # 首次带 scan 保存
-            r1 = EP.save_colab("alice", {"balance": 50.0, "drive": {"remote": "gdrive", "total_gb": 100.0, "used_gb": 21.0, "trash_gb": 1.0, "free_gb": 79.0, "scan": scan}}, t=T0)
+            r1 = EP.save_colab("alice", {"balance": 50.0, "drive": {"remote": "drive", "total_gb": 100.0, "used_gb": 21.0, "trash_gb": 1.0, "free_gb": 79.0, "scan": scan}}, t=T0)
             self.assertEqual(r1["drive"]["scan"]["projects"], {"proj-a": 4.5})
             self.assertEqual(len(r1["drive"]["history"]), 1)
 
-            # 2 小时后仅推 about（无 scan）：沿用上次 scan 且追加走势点
-            r2 = EP.save_colab("alice", {"drive": {"remote": "gdrive", "total_gb": 100.0, "used_gb": 23.0, "trash_gb": 2.0, "free_gb": 77.0}}, t=T0 + 7200)
-            self.assertEqual(r2["drive"]["scan"]["projects"], {"proj-a": 4.5}, "同远端未带 scan 时沿用旧 scan")
+            r2 = EP.save_colab("alice", {"drive": {"remote": "drive", "total_gb": 100.0, "used_gb": 23.0, "trash_gb": 2.0, "free_gb": 77.0}}, t=T0 + 7200)
+            self.assertEqual(r2["drive"]["scan"]["projects"], {"proj-a": 4.5})
             self.assertEqual(len(r2["drive"]["history"]), 2)
             self.assertEqual(r2["drive"]["history"][-1]["used_gb"], 23.0)
 
-            # 经 users.view 仅本人可见
             va = U.view(U.Ident("alice", "user", frozenset({"read"}), "session", "k1"), {"generated": T0 + 7200, "hosts": [], "projects": {}})
             vb = U.view(U.Ident("bob", "user", frozenset({"read"}), "session", "k2"), {"generated": T0 + 7200, "hosts": [], "projects": {}})
             self.assertEqual(va["my_colab"]["drive"]["scan"]["scope"], "full")
             self.assertEqual(len(va["my_colab"]["drive"]["history"]), 2)
             self.assertIsNone(vb.get("my_colab"))
 
-            # 切换远端时重置 scan 与 history
-            r3 = EP.save_colab("alice", {"drive": {"remote": "gdrive2", "total_gb": 15.0, "used_gb": 1.0, "trash_gb": 0.0, "free_gb": 14.0}}, t=T0 + 7300)
-            self.assertNotIn("scan", r3["drive"])
-            self.assertEqual(len(r3["drive"]["history"]), 1)
-
-    def test_skip_without_rclone_and_with_ambiguous_remotes(self):
+    def test_skip_without_local_drive_oauth(self):
         with tempfile.TemporaryDirectory() as tmp:
-            no_env = Path(tmp) / "missing.env"
-            base_env = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_CONFIG_")}
-            base_env.update({"LABMON_STATE": tmp, "LABMON_RCLONE_ENV": str(no_env)})
-            with mock.patch.dict(os.environ, base_env, clear=True):
-                with mock.patch.object(EP.shutil, "which", return_value=None), redirect_stderr(io.StringIO()) as e:
-                    self.assertIsNone(EP.read_drive_quota())
-                self.assertEqual(e.getvalue(), "", "没装 rclone 不报错")
-                calls, _, fr, fp, _ = self._run("a: drive\nb: drive\n", {"total": 1})
-                p1, p2, p3 = self._patch_rclone(fr, fp)
-                with p1, p2, p3, redirect_stderr(io.StringIO()) as e:
-                    self.assertIsNone(EP.read_drive_quota())
-                self.assertIn("--drive-remote", e.getvalue())
-                self.assertEqual(calls, [["listremotes", "--long"]], "多个远端不猜、不调 about")
-                calls, _, fr, fp, _ = self._run("", {"total": 2 * GIB, "free": GIB})
-                p1, p2, p3 = self._patch_rclone(fr, fp)
-                with p1, p2, p3:
-                    self.assertEqual(EP.read_drive_quota("b:")["remote"], "b")
-                self.assertEqual(calls, [["about", "b:", "--json"]])
+            missing_tok = Path(tmp) / "missing_oauth.json"
+            with mock.patch.dict(os.environ, {"LABMON_STATE": tmp, "LABMON_DRIVE_OAUTH_TOKEN": str(missing_tok)}), redirect_stderr(io.StringIO()) as err:
+                self.assertIsNone(EP.read_drive_quota())
+            self.assertEqual(err.getvalue(), "", "未登录 Drive OAuth 时静默跳过不报错")
 
     def test_sync_pushes_drive_and_cli_scan_drive_flag(self):
         usage = subprocess.CompletedProcess(["colab", "usage"], 0, "Current balance: 42.5\nUsage rate: 4.8 CU/hr\nActive assignments: 1\n", "")
-        drive = {"remote": "gdrive", "total_gb": 15.0, "used_gb": 3.0, "trash_gb": 0.0, "free_gb": 12.0}
+        drive = {"remote": "drive", "total_gb": 15.0, "used_gb": 3.0, "trash_gb": 0.0, "free_gb": 12.0}
         with mock.patch.object(EP, "find_colab_bin", return_value="colab"), mock.patch.object(EP.subprocess, "run", return_value=usage), \
                 mock.patch.object(EP, "read_drive_quota", return_value=drive) as rq, \
                 mock.patch.object(client, "call", return_value={"online_count": 1}) as call, redirect_stdout(io.StringIO()) as o:
-            rc = EP.sync_colab_usage(drive_remote="gdrive")
+            rc = EP.sync_colab_usage()
         self.assertEqual(rc, 0)
-        rq.assert_called_once_with("gdrive", quiet=False)
+        rq.assert_called_once_with(quiet=False)
         self.assertEqual(call.call_args.args[2]["drive"], drive)
         self.assertIn("Drive 剩 12 GiB", o.getvalue())
 
-        # CLI --scan-drive 透传 scan=True
         with mock.patch.object(EP, "find_colab_bin", return_value="colab"), mock.patch.object(EP.subprocess, "run", return_value=usage), \
                 mock.patch.object(EP, "read_drive_quota", return_value=drive) as rq2, \
                 mock.patch.object(client, "call", return_value={"online_count": 1}), redirect_stdout(io.StringIO()):
-            rc2 = CLI.cmd_colab(["sync", "--drive-remote", "gdrive", "--scan-drive"])
+            rc2 = CLI.cmd_colab(["sync", "--scan-drive"])
         self.assertEqual(rc2, 0)
-        rq2.assert_called_once_with("gdrive", quiet=False, scan=True)
+        rq2.assert_called_once_with(quiet=False, scan=True)
 
-    def test_drive_cleanup_env_precedence_and_sync(self):
-        """#768：labmon colab drive-cleanup 复用 _rclone_subprocess_env()：终端变量(账号 A)严格优先于 rclone-gdrive.env(账号 B)，忽略无关键，成功后自动同步。"""
-        tok_a = '{"access_token":"ACCOUNT_A_TERM"}'
-        tok_b = '{"access_token":"ACCOUNT_B_FILE"}'
-        with tempfile.TemporaryDirectory() as tmp:
-            env_file = Path(tmp) / "rclone-gdrive.env"
-            env_file.write_text(
-                "export RCLONE_CONFIG_GDRIVE_TYPE=drive\n"
-                f"export RCLONE_CONFIG_GDRIVE_TOKEN='{tok_b}'\n"
-                "export RCLONE_CONFIG_GDRIVE_SCOPE=drive\n"
-                "UNRELATED_KEY=must_ignore\n",
-                encoding="utf-8",
-            )
-            calls: list[tuple[list[str], dict]] = []
+    def test_drive_cleanup_pure_python_and_failure(self):
+        """#768/#1239：labmon colab drive-cleanup 走纯 Python Drive v3 清空回收站并自动同步；失败不误触发同步。"""
+        calls, cls_ok = self._fake_client({}, trash_ok=True)
+        with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls_ok), \
+                mock.patch.object(EP, "sync_colab_usage", return_value=0) as sync_m, \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = EP.drive_cleanup_cli(auth_provider=self._make_provider())
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual(calls, [("empty_trash",)])
+        sync_m.assert_called_once_with(colab_bin=None)
+        self.assertIn("已清空 Google Drive 回收站", out.getvalue())
 
-            def fake_run(cmd, **kw):
-                calls.append((list(cmd), dict(kw.get("env") or {})))
-                if cmd[1] == "listremotes":
-                    return mock.Mock(returncode=0, stdout="", stderr="")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
-            base_env = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_CONFIG_")}
-            base_env.update({
-                "LABMON_RCLONE_ENV": str(env_file),
-                "RCLONE_CONFIG_GDRIVE_TOKEN": tok_a,
-            })
-            with mock.patch.dict(os.environ, base_env, clear=True), \
-                    mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), \
-                    mock.patch.object(EP.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(EP, "sync_colab_usage", return_value=0) as sync_m, \
-                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
-                rc = CLI.cmd_colab(["drive-cleanup"])
-                self.assertNotIn("RCLONE_CONFIG_GDRIVE_SCOPE", os.environ, "绝不修改当前进程 os.environ")
-            self.assertEqual(rc, 0, err.getvalue())
-            self.assertEqual(calls[0][0], ["/usr/bin/rclone", "listremotes", "--long"])
-            self.assertEqual(calls[1][0], ["/usr/bin/rclone", "cleanup", "gdrive:"])
-            sub_env = calls[1][1]
-            self.assertEqual(sub_env["RCLONE_CONFIG_GDRIVE_TOKEN"], tok_a, "终端环境变量必须优先于 env 文件")
-            self.assertEqual(sub_env["RCLONE_CONFIG_GDRIVE_TYPE"], "drive", "env 文件中未在终端设置的键应补齐")
-            self.assertEqual(sub_env["RCLONE_CONFIG_GDRIVE_SCOPE"], "drive")
-            self.assertNotIn("UNRELATED_KEY", sub_env, "非 RCLONE_CONFIG_* 键绝不加载")
-            sync_m.assert_called_once_with(colab_bin=None, drive_remote="gdrive")
-            self.assertIn("已清空 Google Drive 回收站（远端 gdrive:）", out.getvalue())
-
-    def test_drive_cleanup_rejects_bad_remote_and_handles_failure(self):
-        """#768：非法远端名、缺 rclone、多远端与 rclone cleanup 失败均返回非 0 且不误触发同步。"""
-        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), \
-                mock.patch.object(EP, "sync_colab_usage") as sync_m:
-            for bad in ("-rf", "--config=/tmp/x", "gdrive; rm -rf /", "a/b", "", "   "):
-                with redirect_stderr(io.StringIO()) as err:
-                    rc = EP.drive_cleanup_cli(drive_remote=bad)
-                self.assertEqual(rc, 2, f"应拒绝非法远端名 {bad!r}")
-                self.assertIn("不合法", err.getvalue())
-            sync_m.assert_not_called()
-
-        # 未安装 rclone
-        with mock.patch.object(EP.shutil, "which", return_value=None), \
-                mock.patch.object(EP, "sync_colab_usage") as sync_m, \
-                redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(EP.drive_cleanup_cli(drive_remote="gdrive"), 3)
-            self.assertIn("未找到 rclone", err.getvalue())
-            sync_m.assert_not_called()
-
-        # 多个 Drive 远端未指定 --drive-remote
-        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), \
-                mock.patch.object(EP, "_drive_remotes", return_value=["gd1", "gd2"]), \
-                mock.patch.object(EP, "sync_colab_usage") as sync_m, \
-                redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(EP.drive_cleanup_cli(), 2)
-            self.assertIn("--drive-remote", err.getvalue())
-            sync_m.assert_not_called()
-
-        # rclone cleanup 返回非 0：不误触发 sync
-        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), \
-                mock.patch.object(EP.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="failed to cleanup")), \
-                mock.patch.object(EP, "sync_colab_usage") as sync_m, \
-                redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(CLI.cmd_colab(["drive-cleanup", "--drive-remote", "gdrive:"]), 3)
-            self.assertIn("调用失败", err.getvalue())
-            self.assertNotIn("failed to cleanup", err.getvalue())
-            sync_m.assert_not_called()
+        _, cls_bad = self._fake_client({}, trash_ok=False)
+        with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls_bad), \
+                mock.patch.object(EP, "sync_colab_usage") as sync_m2, \
+                redirect_stderr(io.StringIO()) as err2:
+            self.assertEqual(EP.drive_cleanup_cli(auth_provider=self._make_provider()), 3)
+        self.assertIn("清空 Google Drive 回收站失败", err2.getvalue())
+        sync_m2.assert_not_called()
 
 
 class PeriodicSyncTest(SmallTest):

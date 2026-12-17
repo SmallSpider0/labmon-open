@@ -34,6 +34,7 @@ from . import deploy as DP
 from . import lease as LS
 from . import projects as PJ
 from . import store as DB
+from . import util
 from .config import GIB, POOL, all_hosts, fmt_dur, fmt_time, pick_color
 from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir, state_root
@@ -105,17 +106,15 @@ SUB_MONTHLY_CU_MAX = 100_000.0   # 月度订阅单期赠额校验上限（#742�
 CU_GRANT_TOL = 1.0               # 两次同步之间余额上升超过这么多 CU 才记一批发放（读数两位小数，期间消耗按速率估有误差）
 CU_LOTS_MAX = 24                 # 批次账最多留几批（按月发放约两年），多了把最早的两批并成一批
 DRIVE_FULL_PCT = 90.0            # labmon status：Drive 用量到这个百分比提示回收站占多少（#700）
-RCLONE_TIMEOUT_S = 30
-RCLONE_CLEANUP_TIMEOUT_S = 60                  # rclone cleanup 清空 Drive 回收站超时（秒，#768）
-_DRIVE_REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+DRIVE_API_TIMEOUT_S = 30
+DRIVE_CLEANUP_TIMEOUT_S = 60                     # 纯 Python Drive v3 清空回收站超时（秒，#768/#1239）
 DRIVE_SHARED_DIRS = ("datasets", "weights", "envs", "cache", "tmp-transfer")
 DRIVE_SHARED_SET = frozenset(DRIVE_SHARED_DIRS)
 DRIVE_SCAN_SCOPES = frozenset({"full", "labmon_only"})
 DRIVE_SCAN_DELTA_BYTES = 64 * 1024 * 1024    # 64 MiB：live = used - trashed 变动满此门槛才触发重扫（#712）
 DRIVE_SCAN_COOL_S = 45 * 60                  # 45 分钟默认扫描冷却（LABMON_DRIVE_SCAN_COOL_S 可覆盖，#712）
-DRIVE_SCAN_TIMEOUT_S = 30                    # rclone lsjson 独立短超时（秒，#712）
+DRIVE_SCAN_TIMEOUT_S = 30                    # Drive v3 列表扫描独立短超时（秒，#712/#1239）
 DRIVE_SCAN_MAX_ENTRIES = 50_000              # 全盘条目上限，超出降级仅扫 labmon/（#712）
-DRIVE_SCAN_MAX_OUT_BYTES = 32 * 1024 * 1024  # lsjson 输出字节上限，防超大盘打爆内存（#712）
 DRIVE_PROJECTS_MAX = 64                      # 脱敏汇总最多保留的项目数，超出并入 other_drive_gb（#712）
 DRIVE_HISTORY_KEEP_S = 30 * 86400            # Drive 走势保留 30 天（#712）
 DRIVE_HISTORY_STEP_S = 3600                  # 常规每小时记 1 点（#712）
@@ -247,7 +246,7 @@ GPU_IDLE_TIERS: tuple[tuple[float, float], ...] = (
 )
 _HIGH_CU_ACCEL_RE = re.compile(r"(?:^|[^A-Za-z0-9]|\d+x)(H100|H200|B200|A100)\b", re.I)
 _MID_CU_ACCEL_RE = re.compile(r"(?:^|[^A-Za-z0-9]|\d+x)(L4|V100|A10G|A10|L40S?|RTX\s*4090|RTX\s*5090)\b", re.I)
-_RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}:")
+_CLOUD_REMOTE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}:")
 _DRIVE_MOUNT_PREFIXES = ("/content/drive", "/gdrive")
 
 
@@ -321,14 +320,14 @@ def _path_under(path: str, prefix: str, *, case_insensitive: bool = False) -> bo
 def artifact_vol(artifact_dir: str | None, storage: list[dict] | None = None) -> dict | None:
     """判定临时实例任务产物目录落在 Google Drive 还是容器本地盘（唯一实现，#690 S8 / #726）：
     - 优先按实例上报的 storage / mounts（{kind: "cloud"|"local", path}）做路径段边界最长前缀匹配；
-    - 未传 storage 或未命中时按规则兜底：/content/drive（含子路径）或 rclone 远端前缀（如 gdrive:...）归为 "drive"，
+    - 未传 storage 或未命中时按规则兜底：/content/drive（含子路径）或云盘远端前缀（如 drive:...）归为 "drive"，
       其余路径归为 "local"；
     - 返回 {vol: "drive"|"local", persistent: bool, label: str, hint: str}；空路径返回 None。"""
     if not isinstance(artifact_dir, str) or not artifact_dir.strip():
         return None
     raw = artifact_dir.strip()
     vol: str | None = None
-    if _RCLONE_REMOTE_RE.match(raw):
+    if _CLOUD_REMOTE_RE.match(raw):
         vol = "drive"
     else:
         norm = _norm_vol_path(raw)
@@ -3106,7 +3105,7 @@ def _append_drive_history(prev_hist: list[dict], dr: dict, t: float) -> list[dic
 
 
 def _norm_drive(raw: object, *, at: float | None, prev: dict | None = None, keep_history: bool = False) -> dict | None:
-    """个人 Drive 额度与脱敏占用分布（labmon colab sync 经本机 rclone 推来，#700、#712）：
+    """个人 Drive 额度与脱敏占用分布（labmon colab sync 经本机纯 Python Drive v3 推来，#700、#712、#1239）：
     {remote, total_gb, used_gb, trash_gb, free_gb, at, scan?, history?}，GiB；null 清掉。
     prev：同远端旧记录，本次未带 scan 时沿用旧 scan；keep_history：读落盘文件时保留已存的 history。"""
     if raw is None:
@@ -4068,7 +4067,7 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
             patch["expire_at"] = _norm_expire_at(body["expire_at"])
         if "subscription" in body:
             patch["subscription"] = _norm_subscription(body["subscription"])
-        if "drive" in body:                       # Drive 额度与脱敏占用分布（rclone，#700、#712）：自带时刻，不动 balance_updated
+        if "drive" in body:                       # Drive 额度与脱敏占用分布（纯 Python Drive v3，#700、#712、#1239）：自带时刻，不动 balance_updated
             prev_dr = cur.get("drive")
             raw_dr = body["drive"]
             dr = _norm_drive(raw_dr, at=t, prev=prev_dr)
@@ -4469,106 +4468,22 @@ def parse_colab_usage(text: str) -> dict:
     return out
 
 
-_RCLONE_ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?(RCLONE_CONFIG_[A-Za-z0-9_]+)\s*=\s*(.*)$")
-_RCLONE_TYPE_KEY_RE = re.compile(r"^RCLONE_CONFIG_([A-Za-z0-9_]+)_TYPE$")
-
-
-def _rclone_env_path() -> Path:
-    """本机 rclone Drive env 凭据文件路径（#712；遵循 skills/lab-experiments/colab.md 约定，LABMON_RCLONE_ENV 可覆盖）。"""
-    return Path(os.environ.get("LABMON_RCLONE_ENV") or "~/.config/labmon/rclone-gdrive.env").expanduser()
-
-
-def _parse_env_val(raw: str) -> str:
-    """解析单行 .env 赋值右侧值（支持单引号、双引号与无引号值，剥离行尾注释）。"""
-    s = raw.strip()
-    if not s:
-        return ""
-    if s[0] == "'":
-        end = s.find("'", 1)
-        return s[1:end] if end != -1 else s[1:]
-    if s[0] == '"':
-        out: list[str] = []
-        i = 1
-        while i < len(s):
-            ch = s[i]
-            if ch == "\\" and i + 1 < len(s):
-                nxt = s[i + 1]
-                out.append({'"': '"', "\\": "\\", "n": "\n", "t": "\t"}.get(nxt, "\\" + nxt))
-                i += 2
-                continue
-            if ch == '"':
-                break
-            out.append(ch)
-            i += 1
-        return "".join(out)
-    # 无引号值：剥离空白后的 # 注释
-    for i, ch in enumerate(s):
-        if ch == "#" and (i == 0 or s[i - 1].isspace()):
-            return s[:i].rstrip()
-    return s
-
-
-def _load_rclone_env(path: Path | None = None) -> dict[str, str]:
-    """只读解析 ~/.config/labmon/rclone-gdrive.env 中的 RCLONE_CONFIG_* 键（唯一实现，#712）。
-    绝不修改 os.environ、绝不打印或落盘凭据原文，文件不存在或不可读时返回空字典；
-    设了 LABMON_NO_KEYCHAIN 且未指定 path/LABMON_RCLONE_ENV 时不碰真实凭据文件（与 platform.py 同口径）。"""
-    if path is None and os.environ.get("LABMON_NO_KEYCHAIN") and not os.environ.get("LABMON_RCLONE_ENV"):
-        return {}
-    p = _rclone_env_path() if path is None else Path(path)
-    try:
-        text = p.read_text(encoding="utf-8")
-    except OSError:
-        return {}
-    out: dict[str, str] = {}
-    for line in text.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        m = _RCLONE_ENV_LINE_RE.match(line)
-        if m:
-            out[m.group(1)] = _parse_env_val(m.group(2))
-    return out
-
-
-def _rclone_subprocess_env(env_path: Path | None = None) -> dict[str, str]:
-    """构造仅传给本次 rclone 子进程的环境字典（#712）：合并 rclone-gdrive.env 的 RCLONE_CONFIG_*，当前进程已有同名变量优先。"""
-    file_vars = _load_rclone_env(env_path)
-    proc_env = dict(os.environ)
-    for k, v in file_vars.items():
-        proc_env.setdefault(k, v)
-    return proc_env
-
-
-def _drive_remotes(exe: str, *, env: dict[str, str] | None = None) -> list[str]:
-    """本机 rclone 配置里的 drive 类型远端名（唯一实现，#700、#712）：合并 `rclone listremotes --long` 与子进程 env 中
-    `RCLONE_CONFIG_<NAME>_TYPE=drive`（兼容 ~/.config/labmon/rclone-gdrive.env，按小写去重，只读本机配置、不连网）。"""
-    out: list[str] = []
-    seen: set[str] = set()
-    try:
-        proc = CC.run([exe, "listremotes", "--long"], timeout=RCLONE_TIMEOUT_S, env=env)
-    except (OSError, subprocess.SubprocessError):
-        proc = None
-    if proc is not None and proc.returncode == 0:
-        for line in (proc.stdout or "").splitlines():
-            name, sep, kind = line.partition(":")
-            n = name.strip()
-            if sep and n and kind.split()[:1] == ["drive"] and n.lower() not in seen:
-                seen.add(n.lower())
-                out.append(n)
-    src_env = os.environ if env is None else env
-    from . import colab_drive as CD
-    for n in CD.env_drive_remotes(dict(src_env)):
-        if n not in seen:
-            seen.add(n)
-            out.append(n)
-    return out
-
-
 def _nonneg_bytes(val: object) -> int | None:
-    """将 rclone 返回的非负字节数字段转为 int；非法、bool 或负数返回 None。"""
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    """将 Drive API 返回的非负字节数（支持字符串或数值）转为 int；非法、bool 或负数返回 None。"""
+    if isinstance(val, bool) or val is None:
         return None
-    x = float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            x = float(s)
+        except ValueError:
+            return None
+    elif isinstance(val, (int, float)):
+        x = float(val)
+    else:
+        return None
     if not math.isfinite(x) or x < 0:
         return None
     return int(round(x))
@@ -4628,7 +4543,7 @@ def aggregate_drive_entries(
     pool_root: str | None = None,
     pool_members: Iterable[str] | None = None,
 ) -> dict:
-    """本机内存脱敏聚合 rclone lsjson 条目（唯一实现，#712）：
+    """本机内存脱敏聚合 Drive 文件树条目（唯一实现，#712/#1239）：
     - 跳过 IsDir=True 的目录项；Size < 0（Google Docs/Sheets 等原生文档）按 0 计；
     - 严格白名单：仅输出 labmon/projects/<proj>（按体积降序最多 64 项）、共享层 datasets/weights/envs/cache/tmp-transfer、
       other_drive_gb 与 trashed_gb；非 labmon 真实目录名与所有文件名绝不离开本机内存；
@@ -4655,15 +4570,12 @@ def aggregate_drive_entries(
                 other_b += sz
                 continue
             sub = parts[1:]
-        # 只统计文件（IsDir 已过滤）：labmon/projects/<proj>/<file...> 须至少 3 段，避免 projects/ 下的直接文件名被当成项目名；
-        # 共享目录 labmon/<shared>/<file...> 同理须至少 2 段，避免 labmon/ 下同名文件被归入共享目录。
         if len(sub) >= 3 and sub[0] == "projects" and HOST_ID_RE.fullmatch(sub[1]):
             proj_b[sub[1]] = proj_b.get(sub[1], 0) + sz
         elif len(sub) >= 2 and sub[0] in DRIVE_SHARED_SET:
             shared_b[sub[0]] += sz
         elif scope == "full":
             other_b += sz
-    # 按体积降序截断项目列表，超上限项目并入 other_drive_gb
     sorted_projs = sorted(proj_b.items(), key=lambda kv: (-kv[1], kv[0]))
     kept_projs = sorted_projs[:DRIVE_PROJECTS_MAX]
     overflow_b = sum(b for _, b in sorted_projs[DRIVE_PROJECTS_MAX:])
@@ -4673,7 +4585,7 @@ def aggregate_drive_entries(
     else:
         other_gb = round((other_b + overflow_b) / GIB, 3)
     out: dict[str, Any] = {
-        "at": round(time.time() if at is None else float(at), 3),
+        "at": round(util.now() if at is None else float(at), 3),
         "scope": scope,
         "projects": {k: round(b / GIB, 3) for k, b in kept_projs},
         "shared": {k: round(shared_b[k] / GIB, 3) for k in DRIVE_SHARED_DIRS},
@@ -4694,49 +4606,30 @@ def aggregate_drive_entries(
     return out
 
 
-def _run_rclone_lsjson(
-    exe: str,
-    target: str,
-    *,
-    env: dict[str, str] | None = None,
-    timeout: float = DRIVE_SCAN_TIMEOUT_S,
-    max_out_bytes: int = DRIVE_SCAN_MAX_OUT_BYTES,
-) -> tuple[list[dict] | None, str | None]:
-    """执行单次 `rclone lsjson -R --fast-list --no-modtime --no-mimetype <target>`，流式读取 stdout 并在超出
-    max_out_bytes 或 timeout 时立即 kill 子进程，防止超大盘打爆客户端内存；返回 (条目列表, 失败原因)。"""
-    argv = [exe, "lsjson", "-R", "--fast-list", "--no-modtime", "--no-mimetype", target]
-    raw, err = CC.lsjson(argv, env, timeout, max_out_bytes)
-    if err:
-        return None, err
-    try:
-        data = json.loads(raw)
-    except (UnicodeDecodeError, ValueError):
-        return None, "json_error"
-    if not isinstance(data, list):
-        return None, "not_list"
-    return data, None
-
-
 def scan_drive_breakdown(
-    exe: str,
-    remote: str,
+    client: Any,
     *,
-    env: dict[str, str] | None = None,
     at: float | None = None,
     trashed_bytes: int | None = None,
     live_bytes: int | None = None,
     timeout: float = DRIVE_SCAN_TIMEOUT_S,
     max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
-    max_out_bytes: int = DRIVE_SCAN_MAX_OUT_BYTES,
     quiet: bool = False,
     pool_root: str | None = None,
     pool_members: Iterable[str] | None = None,
 ) -> dict | None:
-    """方案 D 门控扫描执行器（唯一实现，#712）：
-    全盘 `rclone lsjson -R --fast-list --no-modtime --no-mimetype <remote>:`（独立短超时与流式字节上限）；
-    超时、输出超限或条目 > max_entries 时自动降级仅扫 `<remote>:labmon` 并标 scope='labmon_only'；
-    失败返回 None，由调用方静默沿用上次缓存。"""
-    entries, err = _run_rclone_lsjson(exe, f"{remote}:", env=env, timeout=timeout, max_out_bytes=max_out_bytes)
+    """方案 D 门控扫描执行器（纯 Python Drive v3，唯一实现，#712/#1239）：
+    优先全盘 list_tree_entries（独立短超时与条目上限）；超时或条目超限时自动降级仅扫 labmon/ 并标 scope='labmon_only'；
+    认证刷新异常、网络错误或扫描失败一律返回 None，由调用方保留已读额度并沿用上次缓存，绝不阻断 CU 上传。"""
+    from . import colab_drive as CD
+    from . import colab_drive_sync as CDS
+
+    try:
+        entries, err = client.list_tree_entries(max_entries=max_entries, timeout_s=timeout)
+    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
+        if not quiet:
+            print(f"[labmon] Google Drive 占用扫描失败（{CDS.redact_secrets(str(exc), ())}），沿用上次缓存", file=sys.stderr)
+        return None
     pool_kw: dict[str, Any] = {}
     if pool_root:
         pool_kw["pool_root"] = pool_root
@@ -4747,86 +4640,96 @@ def scan_drive_breakdown(
             entries, scope="full", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes, **pool_kw,
         )
     if err in ("timeout", "too_large") or (err is None and entries is not None and len(entries) > max_entries):
-        sub_entries, sub_err = _run_rclone_lsjson(exe, f"{remote}:labmon", env=env, timeout=timeout, max_out_bytes=max_out_bytes)
+        try:
+            sub_entries, sub_err = client.list_tree_entries(["labmon"], max_entries=max_entries, timeout_s=timeout)
+        except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
+            if not quiet:
+                print(f"[labmon] Google Drive 降级扫描失败（{CDS.redact_secrets(str(exc), ())}），沿用上次缓存", file=sys.stderr)
+            return None
         if sub_err is None and sub_entries is not None and len(sub_entries) <= max_entries:
             return aggregate_drive_entries(
                 sub_entries, scope="labmon_only", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes, **pool_kw,
             )
         if not quiet:
-            print(f"[labmon] rclone lsjson {remote}: 全盘过大/超时且降级扫描 labmon/ 失败，沿用上次缓存", file=sys.stderr)
+            print("[labmon] Google Drive 全盘过大/超时且降级扫描 labmon/ 失败，沿用上次缓存", file=sys.stderr)
         return None
     if not quiet:
-        print(f"[labmon] rclone lsjson {remote}: 扫描失败，沿用上次缓存", file=sys.stderr)
+        print("[labmon] Google Drive 占用扫描失败，沿用上次缓存", file=sys.stderr)
     return None
 
 
 def read_drive_quota(
-    remote: str | None = None,
     *,
     quiet: bool = False,
     scan: bool = False,
     now: float | None = None,
     cool_s: float | None = None,
-    env_path: Path | None = None,
+    auth_provider: Any = None,
+    opener: Any = None,
     scan_timeout: float = DRIVE_SCAN_TIMEOUT_S,
     max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
-    max_out_bytes: int = DRIVE_SCAN_MAX_OUT_BYTES,
     pool_root: str | None = None,
     pool_members: Iterable[str] | None = None,
 ) -> dict | None:
-    """本机 rclone 读 Google Drive 账号额度与门控占用分布（唯一实现，#700、#712）：
-    1. 兼容 ~/.config/labmon/rclone-gdrive.env（仅传子进程 env，绝不打印/落盘凭据）；
-    2. 跑 `rclone about <远端>: --json`，优先读 `trashed`（兼容 `trash`），算 `live = max(0, used - trashed)`；
-    3. 仅当无本地缓存、`|live - last_live| >= 64 MiB` 且满冷却（默认 45 分钟）或 `scan=True`（--scan-drive）时，
-       触发一次 `rclone lsjson` 并在本机内存脱敏聚合；失败静默沿用缓存，不阻塞主同步流程。"""
-    exe = shutil.which("rclone")
-    if exe is None:
-        if remote and not quiet:
-            print("[labmon] 本机没有 rclone，跳过 Drive 额度", file=sys.stderr)
+    """本机纯 Python Drive v3 读取 Google Drive 账号额度与门控占用分布（唯一实现，#700/#712/#1239）：
+    1. 复用本机 ~/.config/labmon/drive_oauth.json（未登录时静默跳过，不阻塞 CU 同步）；
+    2. 调 GET /drive/v3/about?fields=storageQuota 读取 limit/usage/usageInDriveTrash，算 live = max(0, used - trashed)；
+    3. 仅当无本地缓存、|live - last_live| >= 64 MiB 且满冷却（默认 45 分钟）或 scan=True（--scan-drive）时，
+       触发一次纯 Python Drive v3 列表扫描并在本机内存脱敏聚合；失败静默沿用缓存，不阻塞主同步流程。"""
+    from . import colab_drive as CD
+    from . import colab_drive_sync as CDS
+
+    provider = auth_provider if auth_provider is not None else CD.DriveAuthProvider(opener=opener)
+    if auth_provider is None and not CD.has_local_drive_auth():
         return None
-    proc_env = _rclone_subprocess_env(env_path)
-    if remote:
-        remote = remote.rstrip(":")
-    else:
-        names = _drive_remotes(exe, env=proc_env)
-        if len(names) > 1 and not quiet:
-            print(f"[labmon] 本机配了多个 Drive 远端（{'、'.join(names)}），用 --drive-remote <名> 指定要看哪个；这次跳过 Drive 额度", file=sys.stderr)
-        if len(names) != 1:
-            return None
-        remote = names[0]
     try:
-        proc = CC.run([exe, "about", f"{remote}:", "--json"], timeout=RCLONE_TIMEOUT_S, env=proc_env)
-        raw = json.loads(proc.stdout) if proc.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        raw = None
-    total_b = _nonneg_bytes(raw.get("total")) if isinstance(raw, dict) else None
-    if not isinstance(raw, dict) or total_b is None:
+        auth = provider.local_auth(force_refresh=False)
+        client = CDS.DriveV3Client(
+            access_token=str(auth["access_token"]),
+            root_folder_id=str(auth.get("root_folder_id") or ""),
+            team_drive=str(auth.get("team_drive") or ""),
+            token_provider=provider.make_token_provider(),
+            timeout=DRIVE_API_TIMEOUT_S,
+            sleep=provider._sleep,
+            opener=opener or provider._opener or CD._LocalDriveOpener(provider),
+        )
+        about = client.get_about_quota()
+    except CD.DriveAuthError as exc:
         if not quiet:
-            print(f"[labmon] rclone about {remote}: 没读到 Drive 额度，跳过", file=sys.stderr)
+            print(f"[labmon] 读取 Google Drive 额度失败：{provider.redact(str(exc))}", file=sys.stderr)
         return None
-    used_b = _nonneg_bytes(raw.get("used"))
-    trashed_b = _nonneg_bytes(raw.get("trashed"))
-    if trashed_b is None:
-        trashed_b = _nonneg_bytes(raw.get("trash"))
-    free_b = _nonneg_bytes(raw.get("free"))
+    except (CDS.DriveSyncError, OSError, ValueError):
+        if not quiet:
+            print("[labmon] 未读到 Google Drive 额度，跳过", file=sys.stderr)
+        return None
+
+    sq = about.get("storageQuota") if isinstance(about, dict) else None
+    total_b = _nonneg_bytes(sq.get("limit")) if isinstance(sq, dict) else None
+    if not isinstance(sq, dict) or total_b is None:
+        if not quiet:
+            print("[labmon] Google Drive 未返回有限总容量（limit），跳过 Drive 额度", file=sys.stderr)
+        return None
+    used_b = _nonneg_bytes(sq.get("usage"))
+    if used_b is None:
+        used_b = _nonneg_bytes(sq.get("usageInDrive"))
+    trashed_b = _nonneg_bytes(sq.get("usageInDriveTrash"))
+    free_b = max(0, total_b - used_b) if used_b is not None else None
     live_b = max(0, used_b - (trashed_b or 0)) if used_b is not None else None
     out: dict = {
-        "remote": remote,
+        "remote": "drive",
         "total_gb": round(total_b / GIB, 2),
         "used_gb": round(used_b / GIB, 2) if used_b is not None else None,
         "trash_gb": round(trashed_b / GIB, 2) if trashed_b is not None else None,
         "free_gb": round(free_b / GIB, 2) if free_b is not None else None,
     }
 
-    t = time.time() if now is None else float(now)
-    from . import colab_drive as CD
-    from . import colab_drive_sync as CDS
+    t = util.now() if now is None else float(now)
     norm_pool_root = CDS.sanitize_rel_path(pool_root) if pool_root else ""
     cache_path = _drive_cache_file()
     cache_all = load_json(cache_path, {})
     if not isinstance(cache_all, dict):
         cache_all = {}
-    cache_key = f"{remote}::{norm_pool_root}" if norm_pool_root else remote
+    cache_key = f"drive::{norm_pool_root}" if norm_pool_root else "drive"
     cached_entry = cache_all.get(cache_key) if isinstance(cache_all.get(cache_key), dict) else None
     cached_scan: dict | None = None
     if isinstance(cached_entry, dict) and isinstance(cached_entry.get("scan"), dict):
@@ -4844,11 +4747,15 @@ def read_drive_quota(
             scan_kw["pool_root"] = norm_pool_root
         if pool_members is not None:
             scan_kw["pool_members"] = pool_members
-        scan_res = scan_drive_breakdown(
-            exe, remote, env=proc_env, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
-            timeout=scan_timeout, max_entries=max_entries, max_out_bytes=max_out_bytes, quiet=quiet,
-            **scan_kw,
-        )
+        try:
+            scan_res = scan_drive_breakdown(
+                client, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
+                timeout=scan_timeout, max_entries=max_entries, quiet=quiet, **scan_kw,
+            )
+        except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
+            if not quiet:
+                print(f"[labmon] Google Drive 占用扫描失败：{provider.redact(str(exc))}，沿用上次缓存", file=sys.stderr)
+            scan_res = None
         if scan_res is not None:
             cache_all[cache_key] = {
                 "live_bytes": live_b,
@@ -4876,47 +4783,34 @@ def read_drive_quota(
 
 def drive_cleanup_cli(
     *,
-    drive_remote: str | None = None,
     colab_bin: str | None = None,
-    env_path: Path | None = None,
-    timeout: float = RCLONE_CLEANUP_TIMEOUT_S,
+    auth_provider: Any = None,
+    opener: Any = None,
+    timeout: float = DRIVE_CLEANUP_TIMEOUT_S,
 ) -> int:
-    """本机 CLI `labmon colab drive-cleanup`（#768）：复用 `_rclone_subprocess_env()` 与 `_drive_remotes()`，
-    在本机执行 `rclone cleanup <remote>:` 清空 Google Drive 回收站，成功后自动调用 `sync_colab_usage()` 刷新看板额度。
-    全程纯本机执行，绝不上传 Google/rclone 凭据，且严格保持当前终端环境变量优先于 `~/.config/labmon/rclone-gdrive.env`。"""
-    exe = shutil.which("rclone")
-    if exe is None:
-        print("[labmon] 本机未找到 rclone，请先安装并配置 rclone 后重试。", file=sys.stderr)
-        return 3
-    proc_env = _rclone_subprocess_env(env_path)
-    if drive_remote is not None:
-        remote = str(drive_remote).strip().rstrip(":")
-        if not _DRIVE_REMOTE_RE.match(remote):
-            print(f"[labmon] Drive 远端名不合法：{drive_remote!r}（仅允许字母、数字、点、下划线与连字符，且不能以连字符开头）", file=sys.stderr)
-            return 2
-    else:
-        names = _drive_remotes(exe, env=proc_env)
-        if not names:
-            print("[labmon] 本机未找到 Drive 类型的 rclone 远端（请先配置 rclone 或 ~/.config/labmon/rclone-gdrive.env）。", file=sys.stderr)
-            return 3
-        if len(names) > 1:
-            print(f"[labmon] 本机配了多个 Drive 远端（{'、'.join(names)}），请用 --drive-remote <名> 指定要清理哪个。", file=sys.stderr)
-            return 2
-        remote = names[0]
-        if not _DRIVE_REMOTE_RE.match(remote):
-            print(f"[labmon] 发现的 Drive 远端名不合法：{remote!r}", file=sys.stderr)
-            return 2
+    """本机 CLI `labmon colab drive-cleanup`（#768/#1239）：纯 Python Drive v3 清空个人 Google Drive 回收站，
+    成功后自动调用 `sync_colab_usage()` 刷新看板额度。全程纯本机执行，绝不上传 Google 凭据。"""
+    from . import colab_drive as CD
+    from . import colab_drive_sync as CDS
+
+    provider = auth_provider if auth_provider is not None else CD.DriveAuthProvider(opener=opener)
     try:
-        proc = CC.run([exe, "cleanup", f"{remote}:"], timeout=timeout, env=proc_env)
-    except (OSError, subprocess.SubprocessError) as e:
-        print(f"[labmon] 执行 `rclone cleanup {remote}:` 失败：{CC.diagnostic(str(e))}", file=sys.stderr)
+        auth = provider.local_auth(force_refresh=False)
+        client = CDS.DriveV3Client(
+            access_token=str(auth["access_token"]),
+            root_folder_id=str(auth.get("root_folder_id") or ""),
+            team_drive=str(auth.get("team_drive") or ""),
+            token_provider=provider.make_token_provider(),
+            timeout=int(max(5.0, float(timeout))),
+            sleep=provider._sleep,
+            opener=opener or provider._opener or CD._LocalDriveOpener(provider),
+        )
+        client.empty_trash()
+    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
+        print(f"[labmon] 清空 Google Drive 回收站失败：{provider.redact(str(exc))}", file=sys.stderr)
         return 3
-    if proc.returncode != 0:
-        detail = CC.diagnostic(proc.stderr or proc.stdout or "")
-        print(f"[labmon] `rclone cleanup {remote}:` 失败（退出码 {proc.returncode}）：{detail}", file=sys.stderr)
-        return 3
-    print(f"[labmon] 已清空 Google Drive 回收站（远端 {remote}:），正在同步最新额度…")
-    return sync_colab_usage(colab_bin=colab_bin, drive_remote=remote)
+    print("[labmon] 已清空 Google Drive 回收站，正在同步最新额度…")
+    return sync_colab_usage(colab_bin=colab_bin)
 
 
 def colab_subscription_cli(
@@ -4966,11 +4860,11 @@ def colab_subscription_cli(
 
 
 def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None = None, dry_run: bool = False,
-                     after_stop: bool = False, drive_remote: str | None = None, quiet_drive: bool = False,
+                     after_stop: bool = False, quiet_drive: bool = False,
                      scan_drive: bool = False, pool_root: str | None = None,
                      pool_members: Iterable[str] | None = None) -> int:
     """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。
-    本机 rclone 配了 Drive 远端时顺带推 Drive 额度（read_drive_quota，#700；drive_remote 指定远端，quiet_drive 不打 Drive 的提示）。
+    本机已登录 Google Drive OAuth 时顺带经纯 Python Drive v3 推 Drive 额度（read_drive_quota，#700/#1239；quiet_drive 不打 Drive 的提示）。
     活跃数多于看板在线数时提示：平时提示用 `labmon colab launch … attach` 补挂监控；after_stop（`labmon colab stop` 收尾，#675）提示逐个停掉多出来的。"""
     from . import client, colab_relay as CR
 
@@ -5025,7 +4919,7 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
         dq_kw["pool_root"] = pool_root
     if pool_members is not None:
         dq_kw["pool_members"] = pool_members
-    drive = read_drive_quota(drive_remote, **dq_kw)
+    drive = read_drive_quota(**dq_kw)
     if drive:
         payload["drive"] = drive
         from . import colab_drive as CD

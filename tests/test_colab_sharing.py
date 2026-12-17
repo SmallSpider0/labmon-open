@@ -362,3 +362,45 @@ class SharingTest(MediumTest):
 
         pool.update_colab_grab_settings("colab:delta", {"min_min": 3}, who=delta_id)
         self.assertTrue(next(p for p in pool.overview_pools_for_user(delta_id) if p["pool_id"] == "colab:delta")["has_custom_config"])
+
+    def test_token_expired_and_auth_errors_auto_retry_grant_and_revoke(self):
+        """#1239：token_expired / oauth_client_missing 经 DriveSetup.execute -> apply_ack 保留 next_retry_at，重登后 _due 自动重新派发共享与离池撤权。"""
+        from labmon import colab_drive as CD, colab_drive_setup as CDSU
+        from labmon.colab_pool import sharing
+
+        self.join("beta")
+        cmd, = self.poll()
+        setup_svc = CDSU.DriveSetup(self.pid)
+        setup_svc.client = type("_C", (), {"get_folder_capabilities": lambda _s, _f: (_ for _ in ()).throw(CD.DriveAuthError("invalid_grant", code="token_expired"))})()
+        setup_svc.users_id = "users-dir"
+        ack = setup_svc.execute(cmd["op"], cmd["payload"], type("_S", (), {"drive_attempt": lambda _s, _o: ""})(), cmd["op_id"])
+        self.assertEqual((ack["ok"], ack["error_code"]), (False, "token_expired"))
+        sharing.apply_ack(self.pid, ack, now=100)
+        with store.colab_read_conn() as conn:
+            row = sharing._one(conn, "pool_id=? AND user=?", (self.pid, "beta"))
+            self.assertEqual((row["state"], row["error_code"]), ("grant_failed", "token_expired"))
+            self.assertIsNotNone(row["next_retry_at"])
+            self.assertIsNone(sharing._due(conn, self.pid, row["next_retry_at"] - 1))
+            self.assertEqual(sharing._due(conn, self.pid, row["next_retry_at"])["user"], "beta")
+
+        sharing.dispatch(self.pid, {"drive_share_ready": True}, row["next_retry_at"])
+        self.ack(self.poll()[0])
+        pool.leave_pool(self.pid, who="beta")
+        rev_cmd, = self.poll()
+        sharing.apply_ack(self.pid, dict(op="drive_revoke", op_id=rev_cmd["op_id"], binding_id=rev_cmd["payload"]["binding_id"],
+                                         generation=rev_cmd["payload"]["generation"], ok=False, error_code="oauth_client_missing"), now=200)
+        with store.colab_read_conn() as conn:
+            r_rev = sharing._one(conn, "pool_id=? AND user=?", (self.pid, "beta"))
+            self.assertEqual((r_rev["state"], r_rev["error_code"]), ("revoke_failed", "oauth_client_missing"))
+            self.assertIsNotNone(r_rev["next_retry_at"])
+        sharing.dispatch(self.pid, {"drive_share_ready": True}, r_rev["next_retry_at"])
+        retry_rev, = self.poll()
+        self.assertEqual(retry_rev["op"], "drive_revoke")
+        self.ack(retry_rev)
+
+        self.join("gamma")
+        g_cmd, = self.poll()
+        sharing.apply_ack(self.pid, dict(op="drive_grant", op_id=g_cmd["op_id"], binding_id=g_cmd["payload"]["binding_id"],
+                                         generation=g_cmd["payload"]["generation"], ok=False, error_code="recipient_invalid"), now=300)
+        with store.colab_read_conn() as conn:
+            self.assertIsNone(sharing._one(conn, "pool_id=? AND user=?", (self.pid, "gamma"))["next_retry_at"])

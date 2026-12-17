@@ -1,4 +1,4 @@
-"""本机 Colab 与 rclone 的唯一进程入口。仅显式幂等操作可重试。"""
+"""本机 Colab CLI 的唯一进程入口。仅显式幂等操作可重试。"""
 from __future__ import annotations
 
 import os
@@ -256,9 +256,6 @@ def _subcommand(argv: Sequence[str]) -> str:
 
 
 def _session(argv: Sequence[str]) -> tuple[str, str]:
-    sub = _subcommand(argv)
-    if sub in ("listremotes", "about", "lsjson", "cleanup"):
-        return ("rclone", next((v.split(":")[0] for v in argv[2:] if ":" in v), ""))
     config = argv[2] if len(argv) >= 3 and argv[1] == "--config" else ""
     return (config, argv[argv.index("-s") + 1] if "-s" in argv else "")
 
@@ -399,99 +396,7 @@ def run(argv: list[str], *, timeout: float, env: dict[str, str] | None = None,
     rc, out, err = _call(
         argv,
         lambda rem: transport(argv, timeout if rem is None else min(timeout, rem), env=env, deadline=deadline),
-        probe=sub in ("usage", "sessions", "status", "listremotes", "about"),
+        probe=sub in ("usage", "sessions", "status"),
         deadline=deadline,
     )
     return subprocess.CompletedProcess(argv, rc, out, err)
-
-
-def lsjson(argv: list[str], env: dict[str, str] | None, timeout: float, max_out_bytes: int) -> tuple[str, str | None]:
-    """全盘扫描仅在明确瞬态错误时重试，超时或流量超限交给上层降级。"""
-    rc, data, err = _call(argv, lambda _rem: _bounded(argv, env, timeout, max_out_bytes), probe=_subcommand(argv) == "lsjson")
-    if rc == -1:
-        return "", "timeout" if err == "deadline" else err
-    return data, "rc" if rc else None
-
-
-def _bounded(argv: list[str], env: dict[str, str] | None, timeout: float, max_out_bytes: int) -> tuple[int, str, str]:
-    try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=process_env(env))
-    except (OSError, subprocess.SubprocessError):
-        return -1, "", "exec_error"
-    # 并行排空错误管道，仅保留有限诊断信息，避免大盘扫描死锁。
-    errors = bytearray()
-
-    def drain() -> None:
-        stream = proc.stderr
-        if stream is not None:
-            with stream:
-                for part in iter(lambda: stream.read(4096), b""):
-                    errors.extend(part[:4096 - len(errors)])
-
-    reader = threading.Thread(target=drain, daemon=True)
-    reader.start()
-    timed_out = False
-    too_large = False
-
-    def _on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        try:
-            proc.kill()
-        except OSError:
-            pass
-
-    timer = threading.Timer(timeout, _on_timeout)
-    timer.daemon = True
-    timer.start()
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        assert proc.stdout is not None
-        while True:
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_out_bytes:
-                too_large = True
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                break
-            chunks.append(chunk)
-    except OSError:
-        if not timed_out and not too_large:
-            return -1, "", "exec_error"
-    finally:
-        timer.cancel()
-        try:
-            if proc.stdout is not None:
-                proc.stdout.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.SubprocessError:
-                pass
-        except subprocess.SubprocessError:
-            pass
-    if timed_out:
-        return -1, "", "deadline"
-    if too_large:
-        return -1, "", "too_large"
-    reader.join(timeout=1)
-    if proc.returncode != 0:
-        return 1, "", errors.decode("utf-8", "replace")
-    try:
-        return 0, b"".join(chunks).decode("utf-8"), ""
-    except UnicodeDecodeError:
-        return -1, "", "json_error"

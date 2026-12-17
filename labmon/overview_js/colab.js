@@ -36,9 +36,11 @@ const COLAB_DRIVE_ERROR_TEXT = {
   binding_conflict:     "目录绑定冲突（可能存在同名历史目录），请池主核对移走历史目录后重试",
   permission_conflict:  "目录权限冲突（如已有不兼容权限），请池主核对后重试",
   external_access:      "托管授权已撤销，仍存在其他访问来源",
-  scope_unknown:        "无法确认当前云盘授权范围，请让 AI 或本机重新检查授权",
-  scope_insufficient:   "当前云盘授权范围不足，请按引导升级权限",
-  login_required:       "本机 Google 登录已失效，请重新登录 Colab 账号",
+  scope_unknown:        "无法确认当前云盘授权范围，请运行 labmon colab drive-login 重新授权",
+  scope_insufficient:   "需要完整 Google Drive 读写权限，请运行 labmon colab drive-login 重新授权",
+  login_required:       "本机尚未登录 Google Drive，请运行 labmon colab drive-login 完成授权",
+  oauth_client_missing: "未配置桌面 OAuth 客户端，请管理员在 #/colab 顶部配置一次或自建后导入",
+  token_expired:        "Google Drive 授权已过期（invalid_grant），请运行 labmon colab drive-login 重登；管理员发布应用可免 7 天过期",
   setup_required:       "池主本机尚未配好云盘共享，算力排队不受影响",
   unknown:              "操作未能完成，请稍后重试或检查供给端状态",
   ready:                "Drive 共享已就绪",
@@ -120,7 +122,7 @@ function colabDriveSetupMeta(pool) {
       known: true, ready: true, protocol: 1, syncProtocol, autoSyncReady: false, scope: "full", code: "ready",
       level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
       badge: "Drive 完整授权",
-      label: "云盘共享已就绪；如需自动传回产物和日志，还需配置独立云盘同步授权",
+      label: "云盘共享已就绪；如需全自动同步，请运行 labmon colab drive-login 并复检",
       canBidirectional: true, upgradeRequired: false, checkedAt,
     };
   }
@@ -129,7 +131,7 @@ function colabDriveSetupMeta(pool) {
       known: true, ready: true, protocol: 1, syncProtocol, autoSyncReady: false, scope: "app_only", code: "ready",
       level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
       badge: "Drive 已就绪",
-      label: "云盘共享已就绪（支持自动共享目录与网页查看）；如需自动同步，请升级完整授权",
+      label: "云盘共享已就绪；如需全自动同步，请运行 labmon colab drive-login 升级完整 Drive 授权",
       canBidirectional: false, upgradeRequired: false, checkedAt,
     };
   }
@@ -203,6 +205,7 @@ function colabClearSensitive() {
   COLAB_LIVE.loaded = false;
   COLAB_LIVE.err = null;
   COLAB_LIVE.at = 0;
+  if (typeof colabDriveOauthReset === "function") colabDriveOauthReset();
   COLAB_LIVE.busyKey = null;
   COLAB_LIVE.snapCount = null;
   COLAB_GUIDE_ROLE = null;
@@ -2556,6 +2559,7 @@ function colabOwnerDrivePrompt(pid, p = null) {
 function colabOwnerManualFold(pid, opts = {}) {
   const manualSteps = [
     "labmon update",
+    "labmon colab drive-login",
     `labmon colab drive-setup --pool ${pid} --json`,
     `labmon colab host token --pool ${pid} --save`,
     `labmon colab host install --pool ${pid}`,
@@ -2569,15 +2573,17 @@ function colabOwnerManualFold(pid, opts = {}) {
     <summary class="sm mut">${esc(opts.summary || "不用 AI，手动命令")}</summary>
     <div class="colab-manual-body">
       <div class="row wrap" style="justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
-        <span class="sm mut">首次使用请先在本机装好 <code>google-colab-cli</code> 并登录一次 Google 账号（<code>colab login</code>）：</span>
+        <span class="sm mut">首次使用请先在本机装好 <code>google-colab-cli</code> 并登录一次 Colab 算力账号（<code>colab login</code>）：</span>
         <button type="button" class="btn mini-btn" data-copy="${esc(manualCmdAll)}">复制全部命令</button>
       </div>
       <ol class="colab-manual-ol sm">
         <li><code>${esc(manualSteps[0])}</code> <span class="mut">更新命令行与 skill</span></li>
-        <li><code>${esc(manualSteps[1])}</code> <span class="mut">检查本机云盘共享权限（默认无需额外装同步工具，未配好也不影响排队）</span></li>
-        <li><code>${esc(manualSteps[2])}</code> <span class="mut">领取供给端令牌并安全保存到本机</span></li>
-        <li><code>${esc(manualSteps[3])}</code> <span class="mut">安装本机常驻守护（随后跑 <code>labmon colab host status --pool ${esc(pid)} --json</code> 验证）</span></li>
+        <li><code>${esc(manualSteps[1])}</code> <span class="mut">完成纯 Python Google Drive 登录（仅申请 Drive 读写权，凭据 0600 留本机；未配好也不影响排队）</span></li>
+        <li><code>${esc(manualSteps[2])}</code> <span class="mut">体检目录共享与全自动同步（一次就绪）</span></li>
+        <li><code>${esc(manualSteps[3])}</code> <span class="mut">领取供给端令牌并安全保存到本机</span></li>
+        <li><code>${esc(manualSteps[4])}</code> <span class="mut">安装本机常驻守护（随后跑 <code>labmon colab host status --pool ${esc(pid)} --json</code> 验证）</span></li>
       </ol>
+      <div class="sm mut" style="margin-top:6px">首次浏览器授权如出现 Google 未验证应用警告，点左下角 <b>高级 → 转至应用（不安全）→ 继续</b> 即可，仅首次需要，后续长期免重复确认。</div>
       ${debugLine}
       ${opts.extraHtml || ""}
     </div>
@@ -2585,14 +2591,14 @@ function colabOwnerManualFold(pid, opts = {}) {
 }
 
 /**
- * 生成补配独立云盘同步或升级供给端的手动命令列表（池主上手清单、状态提示条与编辑抽屉唯一共用）。
+ * 生成补配纯 Python Drive OAuth 或升级供给端的手动命令列表（池主上手清单、状态提示条与编辑抽屉唯一共用）。
  * @param {string} pid
  * @param {any} ds
  */
 function colabDriveManualSteps(pid, ds) {
   if (ds?.upgradeRequired) {
     return {
-      intro: "升级本机命令行并重装供给端守护即可启用新版云盘体检：",
+      intro: "升级本机命令行并重装供给端守护即可启用新版云盘授权与体检：",
       steps: [
         {cmd: "labmon update", note: "更新本机命令行与 skill"},
         {cmd: `labmon colab host install --pool ${pid}`, note: "重装常驻守护使新版生效"},
@@ -2602,18 +2608,19 @@ function colabDriveManualSteps(pid, ds) {
   const isSyncOnly = !!(ds?.ready && ds?.syncProtocol === 1 && !ds?.autoSyncReady);
   if (isSyncOnly) {
     return {
-      intro: "本机目录共享已就绪；开启全自动同步须配独立 Google Drive 远端并重装守护（已有独立远端把 gdrive 换成对应远端名即可）：",
+      intro: "完成一次本机纯 Python Google Drive 登录并复检，即可一步开启目录共享与全自动三段同步（首次浏览器授权如出现 Google 未验证应用警告，点左下角「高级 → 转至应用（不安全）→ 继续」即可，仅首次需要，后续长期免重复确认）：",
       steps: [
-        {cmd: "rclone config create gdrive drive scope=drive", note: "新建独立 Google Drive 远端（按终端提示完成本人 Google 授权）"},
-        {cmd: `labmon colab host install --pool ${pid} --drive-remote gdrive`, note: "为本机常驻守护绑定该远端并重启生效（前台调试可改用 host run）"},
-        {cmd: `labmon colab drive-setup --pool ${pid} --drive-remote gdrive --json`, note: "复查独立远端权限并确认自动同步就绪"},
+        {cmd: "labmon colab drive-login", note: "纯 Python 本地浏览器完成 Drive-only 授权（凭据 0600 保存在本机，绝不上传看板）"},
+        {cmd: `labmon colab drive-setup --pool ${pid} --json`, note: "复查目录共享与全自动同步就绪状态"},
+        {cmd: `labmon colab host install --pool ${pid}`, note: "重装常驻守护使新版授权立即生效（前台调试可改用 host run）"},
       ],
     };
   }
   return {
-    intro: "在本机终端运行体检命令并按输出提示处理：",
+    intro: "在本机完成 Google Drive 登录并体检（首次浏览器授权如出现 Google 未验证应用警告，点左下角「高级 → 转至应用（不安全）→ 继续」即可，仅首次需要，后续长期免重复确认）：",
     steps: [
-      {cmd: `labmon colab drive-setup --pool ${pid} --json`, note: "检查本机云盘目录共享权限并自动发现可用项目"},
+      {cmd: "labmon colab drive-login", note: "完成纯 Python Drive-only 授权（本机未配客户端时自动拉取看板团队配置）"},
+      {cmd: `labmon colab drive-setup --pool ${pid} --json`, note: "校验池目录共享权限并开启全自动同步"},
     ],
   };
 }
@@ -3519,7 +3526,7 @@ function colabDriveSetupStrip(p) {
   const level = isSyncOnly ? "warn" : ds.level;
   const setupCode = isSyncOnly ? "sync_not_ready" : ds.code;
   const desc = isSyncOnly
-    ? "本机目录共享已就绪；补齐独立云盘同步授权后可开启全自动同步"
+    ? "本机目录共享已就绪；运行 labmon colab drive-login 完成 Drive 授权后即可开启全自动同步"
     : ds.label;
   return `<div class="colab-mydrive-bar colab-drive-setup-bar is-${level}" data-colab-drive-setup="${esc(p.pool_id)}" data-setup-code="${esc(setupCode)}">
     <div class="colab-drive-setup-top">
@@ -3677,6 +3684,7 @@ function colabPage() {
     || (curDrw?.k === "colabgrab" && !!(CGRAB?.note || CGRAB?.err));
   const msg = CMSG && !hideBgMsg ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
   const invSec = colabInvitationsSec();
+  const oauthAdminSec = colabDriveOauthAdminBar();
   /** @type {any[]} */
   const realPools = [];
   /** @type {any[]} */
@@ -3694,9 +3702,9 @@ function colabPage() {
     }
     const owner = shellPool?.owner || ME?.name || "me";
     const pid = shellPool?.pool_id || `colab:${owner}`;
-    return msg + invSec + colabEmptyGuide(pid, shellPool);
+    return msg + invSec + oauthAdminSec + colabEmptyGuide(pid, shellPool);
   }
-  let s = msg + invSec;
+  let s = msg + invSec + oauthAdminSec;
   if (realPools.some(p => !!p?.is_owner && colabIsShared(p))) {
     s += pushRecommendBanner({
       scene: "colab_shared_owner",
@@ -5406,6 +5414,9 @@ async function colabPoolAct(act, d = {}) {
   if (act === "inv-reload") {
     return colabEnsureLive(true);
   }
+  if (act.startsWith("oauth-")) {
+    return colabDriveOauthAct(act, d);
+  }
   if (act === "inv-accept-open") {
     if (!ME?.account || !d.iid) return;
     const iid = String(d.iid);
@@ -5553,4 +5564,283 @@ async function colabPoolAct(act, d = {}) {
     cmsg(`操作失败：${colabFriendlyErr(e?.message || e)}`);
   }
   render(false);
+}
+
+/* ---------- 管理员团队 Google Drive OAuth 客户端配置（#1239，仅管理员可见，绝不回显明文 secret） ---------- */
+/** @type {{user: string | null, data: any, loading: boolean, loaded: boolean, open: boolean, mode: "json" | "manual", rawJson: string, clientId: string, clientSecret: string, appName: string, busy: boolean, err: string | null, reqId: number}} */
+const COLAB_OAUTH = {
+  user: null, data: null, loading: false, loaded: false, open: false,
+  mode: "json", rawJson: "", clientId: "", clientSecret: "", appName: "",
+  busy: false, err: null, reqId: 0,
+};
+
+function colabDriveOauthReset() {
+  COLAB_OAUTH.reqId += 1;
+  COLAB_OAUTH.user = null;
+  COLAB_OAUTH.data = null;
+  COLAB_OAUTH.loading = false;
+  COLAB_OAUTH.loaded = false;
+  COLAB_OAUTH.open = false;
+  COLAB_OAUTH.mode = "json";
+  COLAB_OAUTH.rawJson = "";
+  COLAB_OAUTH.clientId = "";
+  COLAB_OAUTH.clientSecret = "";
+  COLAB_OAUTH.appName = "";
+  COLAB_OAUTH.busy = false;
+  COLAB_OAUTH.err = null;
+}
+
+/** @param {boolean} [force] */
+async function colabDriveOauthLoad(force = false) {
+  if (!LIVE || ME?.role !== "admin") return;
+  const user = ME?.name || null;
+  if (COLAB_OAUTH.user !== user) {
+    colabDriveOauthReset();
+    COLAB_OAUTH.user = user;
+  }
+  if (!force && (COLAB_OAUTH.loading || COLAB_OAUTH.loaded)) return;
+  const reqId = ++COLAB_OAUTH.reqId;
+  COLAB_OAUTH.loading = true;
+  COLAB_OAUTH.err = null;
+  try {
+    const r = await api("api/colab/drive-oauth-client", {cache: "no-store"});
+    const j = await r.json().catch(() => ({}));
+    if (COLAB_OAUTH.reqId !== reqId || ME?.name !== user) return;
+    if (r.status === 404) {
+      // 静态离线预览或旧版看板无该接口时静默退回未配置/只读摘要，绝不裸吐原始 HTTP 404
+      COLAB_OAUTH.data = D?._colab_drive_oauth_client || {configured: false, can_manage: ME?.entry !== "public"};
+      COLAB_OAUTH.loaded = true;
+      COLAB_OAUTH.err = null;
+      return;
+    }
+    if (!r.ok) {
+      COLAB_OAUTH.err = (typeof j?.error === "string" && j.error.trim())
+        ? j.error.trim()
+        : "读取团队 OAuth 客户端状态失败，请稍后重试";
+      return;
+    }
+    COLAB_OAUTH.data = j;
+    COLAB_OAUTH.loaded = true;
+    COLAB_OAUTH.err = null;
+  } catch (e) {
+    if (COLAB_OAUTH.reqId !== reqId || ME?.name !== user) return;
+    const msg = String(e?.message || "");
+    COLAB_OAUTH.err = /^HTTP\s+\d+/i.test(msg)
+      ? "读取团队 OAuth 客户端状态失败，请稍后重试"
+      : colabFriendlyErr(msg || e, "读取团队 OAuth 客户端状态失败");
+  } finally {
+    if (COLAB_OAUTH.reqId === reqId && ME?.name === user) {
+      COLAB_OAUTH.loading = false;
+      render(false);
+    }
+  }
+}
+
+/** @param {HTMLInputElement | HTMLTextAreaElement} el */
+function colabDriveOauthInput(el) {
+  const k = el.dataset?.coauth || "";
+  if (k === "raw_json") COLAB_OAUTH.rawJson = el.value;
+  else if (k === "client_id") COLAB_OAUTH.clientId = el.value;
+  else if (k === "client_secret") COLAB_OAUTH.clientSecret = el.value;
+  else if (k === "app_name") COLAB_OAUTH.appName = el.value;
+  COLAB_OAUTH.err = null;
+}
+
+/** @param {File} file */
+function colabDriveOauthPickFile(file) {
+  if (!file) return;
+  if (file.size > 65536) {
+    COLAB_OAUTH.err = "所选 JSON 文件过大（须不超过 64 KiB）";
+    render(false);
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    COLAB_OAUTH.mode = "json";
+    COLAB_OAUTH.rawJson = String(reader.result || "");
+    COLAB_OAUTH.err = null;
+    render(false);
+  };
+  reader.onerror = () => {
+    COLAB_OAUTH.err = "读取本地 JSON 文件失败";
+    render(false);
+  };
+  reader.readAsText(file, "utf-8");
+}
+
+/**
+ * 管理员团队 Google Drive OAuth 客户端配置条（仅管理员可见；已配置仅脱敏展示 client_id_masked，严禁回显 client_secret）。
+ */
+function colabDriveOauthAdminBar() {
+  if (ME?.role !== "admin") return "";
+  if (LIVE && !COLAB_OAUTH.loaded && !COLAB_OAUTH.loading && !COLAB_OAUTH.err) {
+    setTimeout(() => colabDriveOauthLoad(false), 0);
+  }
+  const info = LIVE ? COLAB_OAUTH.data : (D?._colab_drive_oauth_client || COLAB_OAUTH.data || {configured: false, can_manage: true});
+  const configured = !!info?.configured;
+  const isPublic = LIVE && ME?.entry === "public";
+  const canEdit = (!LIVE || (ME?.write !== false && !isPublic && info?.can_manage !== false)) && !COLAB_OAUTH.busy;
+  const masked = String(info?.client_id_masked || "");
+  const appNm = String(info?.app_name || "");
+  const badgeHtml = configured
+    ? `<span class="badge b-ok tag-sm">已配置</span>`
+    : `<span class="badge b-mute tag-sm">未配置</span>`;
+  const statusDesc = configured
+    ? `客户端 <code class="sm">${esc(masked)}</code>${appNm ? ` · ${esc(appNm)}` : ""}（看板仅存桌面客户端标识，绝不存成员 token）`
+    : "配置一次 Google 桌面应用 OAuth Client ID 后，全组零配置直接运行 <code>labmon colab drive-login</code>";
+  const pubNote = isPublic ? `<span class="sm mut">仅内网入口可修改</span>` : "";
+  const clearBtn = configured && !isPublic
+    ? colabConfirmBtn(
+        JSON.stringify(["oauth-clear"]),
+        `data-cp-act="oauth-clear"${!canEdit ? " disabled" : ""}`,
+        "清除",
+        "清除看板团队桌面 OAuth 客户端配置后，未在本机自配客户端的成员将无法执行新登录（已登录成员的本机凭据不受影响）。",
+        "btn mini-btn dz",
+      )
+    : "";
+  const toggleLbl = COLAB_OAUTH.open ? "收起" : (configured ? "更新配置" : "配置 OAuth 客户端");
+  const toggleBtn = !isPublic
+    ? `<button type="button" class="btn mini-btn" data-cp-act="oauth-toggle"${COLAB_OAUTH.busy ? " disabled" : ""}>${esc(toggleLbl)}</button>`
+    : "";
+  const errHtml = COLAB_OAUTH.err ? `<div class="err sm" style="margin-top:6px">${esc(COLAB_OAUTH.err)}</div>` : "";
+
+  let formHtml = "";
+  if (COLAB_OAUTH.open && !isPublic) {
+    const isJson = COLAB_OAUTH.mode !== "manual";
+    const dis = COLAB_OAUTH.busy ? " disabled" : "";
+    const fieldsHtml = isJson
+      ? `<div class="colab-oauth-fields">
+          <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">
+            <label class="btn mini-btn" style="cursor:pointer">选择 Google Cloud 下载的 JSON 文件<input type="file" accept=".json,application/json" data-coauth-file="1" hidden${dis}></label>
+            <span class="sm mut">或直接粘贴完整 JSON 内容（兼容 <code>{"installed": {...}}</code>）</span>
+          </div>
+          <textarea class="ain colab-oauth-ta mono" rows="4" data-coauth="raw_json" placeholder='{"installed":{"client_id":"...","client_secret":"..."}}'${dis}>${esc(COLAB_OAUTH.rawJson)}</textarea>
+          <label class="colab-oauth-row sm"><span>可选应用名</span><input class="ain" type="text" maxlength="80" data-coauth="app_name" value="${esc(COLAB_OAUTH.appName)}" placeholder="如 LabMon Drive（可选）"${dis}></label>
+        </div>`
+      : `<div class="colab-oauth-fields">
+          <label class="colab-oauth-row sm"><span>Client ID</span><input class="ain mono" type="text" autocomplete="off" data-coauth="client_id" value="${esc(COLAB_OAUTH.clientId)}" placeholder="123456-xxxx.apps.googleusercontent.com"${dis}></label>
+          <label class="colab-oauth-row sm"><span>Client Secret</span><input class="ain mono" type="password" autocomplete="new-password" data-coauth="client_secret" value="${esc(COLAB_OAUTH.clientSecret)}" placeholder="粘贴桌面应用 client_secret（保存后绝不回显明文）"${dis}></label>
+          <label class="colab-oauth-row sm"><span>可选应用名</span><input class="ain" type="text" maxlength="80" data-coauth="app_name" value="${esc(COLAB_OAUTH.appName)}" placeholder="如 LabMon Drive（可选）"${dis}></label>
+        </div>`;
+    formHtml = `<div class="colab-oauth-form" data-colab-oauth-form="1">
+      <div class="colab-oauth-tabs">
+        <button type="button" class="btn mini-btn${isJson ? " on" : ""}" data-cp-act="oauth-mode" data-mode="json"${dis}>粘贴 / 上传 JSON（推荐）</button>
+        <button type="button" class="btn mini-btn${!isJson ? " on" : ""}" data-cp-act="oauth-mode" data-mode="manual"${dis}>手动填写</button>
+      </div>
+      ${fieldsHtml}
+      <ol class="colab-oauth-guide sm mut">
+        <li>在 Google Cloud 控制台创建项目并启用 <b>Google Drive API</b>；</li>
+        <li>在 <b>Google Auth Platform → 客户端</b> 创建「<b>桌面应用（Desktop app）</b>」类型客户端并下载 JSON（勿选 Web 应用）；</li>
+        <li>推荐在 <b>目标对象</b> 点一次「<b>发布应用（Publish app）</b>」（跳过付费验证），彻底解除 Testing 态 7 天过期限制，100 人内全组免加名单且长期自动续期；</li>
+        <li>新成员首次浏览器授权如出现 Google 未验证应用警告，点左下角 <b>高级 → 转至应用（不安全）→ 继续</b> 即可，仅首次需要，后续长期免重复确认。</li>
+      </ol>
+      <div class="row wrap" style="gap:8px;margin-top:8px">
+        <button type="button" class="btn pri mini-btn" data-cp-act="oauth-save"${!canEdit ? " disabled" : ""}>${COLAB_OAUTH.busy ? "保存中…" : "保存团队配置"}</button>
+        <button type="button" class="btn mini-btn" data-cp-act="oauth-toggle"${COLAB_OAUTH.busy ? " disabled" : ""}>取消</button>
+      </div>
+    </div>`;
+  }
+
+  return `<section class="card colab-oauth-bar" data-colab-oauth-admin="1" data-configured="${configured ? "1" : "0"}">
+    <div class="colab-oauth-hd">
+      <b class="sm">团队 Google Drive OAuth</b>
+      ${badgeHtml}
+      <span class="sm mut">${statusDesc}</span>
+      <span class="sp"></span>
+      ${pubNote}
+      <span class="colab-oauth-acts">${toggleBtn}${clearBtn}</span>
+    </div>
+    ${errHtml}
+    ${formHtml}
+  </section>`;
+}
+
+/**
+ * @param {string} act
+ * @param {Record<string, any>} [d]
+ */
+async function colabDriveOauthAct(act, d = {}) {
+  if (ME?.role !== "admin") return;
+  if (act === "oauth-toggle") {
+    COLAB_OAUTH.open = !COLAB_OAUTH.open;
+    COLAB_OAUTH.err = null;
+    if (!COLAB_OAUTH.open) {
+      COLAB_OAUTH.rawJson = "";
+      COLAB_OAUTH.clientId = "";
+      COLAB_OAUTH.clientSecret = "";
+    }
+    return render(false);
+  }
+  if (act === "oauth-mode") {
+    COLAB_OAUTH.mode = d.mode === "manual" ? "manual" : "json";
+    COLAB_OAUTH.err = null;
+    return render(false);
+  }
+  if (!LIVE || ME?.entry === "public") return;
+  if (act === "oauth-save") {
+    const body = COLAB_OAUTH.mode === "manual"
+      ? {client_id: COLAB_OAUTH.clientId.trim(), client_secret: COLAB_OAUTH.clientSecret.trim(), app_name: COLAB_OAUTH.appName.trim()}
+      : {raw_json: COLAB_OAUTH.rawJson.trim(), app_name: COLAB_OAUTH.appName.trim()};
+    if (COLAB_OAUTH.mode === "manual" && (!body.client_id || !body.client_secret)) {
+      COLAB_OAUTH.err = "请同时填写 Client ID 与 Client Secret";
+      return render(false);
+    }
+    if (COLAB_OAUTH.mode !== "manual" && !body.raw_json) {
+      COLAB_OAUTH.err = "请先粘贴或选择从 Google Cloud 下载的桌面应用 JSON";
+      return render(false);
+    }
+    COLAB_OAUTH.busy = true;
+    COLAB_OAUTH.err = null;
+    render(false);
+    try {
+      const j = await colabPost("api/colab/drive-oauth-client", body, "保存团队 OAuth 配置");
+      COLAB_OAUTH.data = j;
+      COLAB_OAUTH.loaded = true;
+      COLAB_OAUTH.open = false;
+      COLAB_OAUTH.rawJson = "";
+      COLAB_OAUTH.clientId = "";
+      COLAB_OAUTH.clientSecret = "";
+      COLAB_OAUTH.appName = "";
+      cmsg(`已保存团队 Google Drive OAuth 客户端配置（${j.client_id_masked || "已就绪"}）`);
+    } catch (e) {
+      COLAB_OAUTH.err = colabFriendlyErr(e?.message || e, "保存团队 OAuth 配置失败");
+    } finally {
+      COLAB_OAUTH.busy = false;
+      render(false);
+    }
+    return;
+  }
+  if (act === "oauth-clear") {
+    if (!colabConfirmed(JSON.stringify(["oauth-clear"]), d.cpYes)) return;
+    COLAB_OAUTH.busy = true;
+    COLAB_OAUTH.err = null;
+    render(false);
+    try {
+      const r = await api("api/colab/drive-oauth-client", {
+        method: "DELETE",
+        headers: {"Content-Type": "application/json", "X-Labmon-Req": "1"},
+        body: "{}",
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 404) {
+        COLAB_OAUTH.err = "当前入口不支持修改团队 OAuth 配置，请从内网入口操作";
+        return;
+      }
+      if (!r.ok) {
+        COLAB_OAUTH.err = (typeof j?.error === "string" && j.error.trim())
+          ? j.error.trim()
+          : "清除团队 OAuth 配置失败，请稍后重试";
+        return;
+      }
+      COLAB_OAUTH.data = j;
+      COLAB_OAUTH.loaded = true;
+      COLAB_OAUTH.open = false;
+      cmsg("已清除团队 Google Drive OAuth 客户端配置");
+    } catch (e) {
+      COLAB_OAUTH.err = colabFriendlyErr(e?.message || e, "清除团队 OAuth 配置失败");
+    } finally {
+      COLAB_OAUTH.busy = false;
+      render(false);
+    }
+  }
 }

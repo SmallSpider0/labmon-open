@@ -785,7 +785,7 @@ class ColabRulesTest(_ColabFixture, SmallTest):
         self.assertIn("不按小时/CU 计费", why_scm)
 
     def test_artifact_vol_unique_classifier(self):
-        """验证 artifact_vol 对挂载点最长前缀、路径边界、Drive、rclone 与本地盘的唯一判定。"""
+        """验证 artifact_vol 对挂载点最长前缀、路径边界、Drive、云盘前缀与本地盘的唯一判定。"""
         storage = [
             {"kind": "local", "path": "/content"},
             {"kind": "cloud", "path": "/content/drive/MyDrive"},
@@ -804,8 +804,8 @@ class ColabRulesTest(_ColabFixture, SmallTest):
         v_edge = EP.artifact_vol("/content/drive2/runs/r1")
         self.assertEqual(v_edge["vol"], "local")
 
-        # rclone 远端前缀判为 Drive，Windows 盘符 C:\... 不得误判为 rclone
-        self.assertEqual(EP.artifact_vol("gdrive:labmon/projects/p/runs/r1")["vol"], "drive")
+        # 云盘远端前缀判为 Drive，Windows 盘符 C:\... 不得误判为云盘前缀
+        self.assertEqual(EP.artifact_vol("drive:labmon/projects/p/runs/r1")["vol"], "drive")
         self.assertEqual(EP.artifact_vol("C:\\work\\runs\\r1")["vol"], "local")
         self.assertIsNone(EP.artifact_vol(None))
         self.assertIsNone(EP.artifact_vol("   "))

@@ -6,7 +6,7 @@
 
 ## Colab 独有红线
 
-- **职责与凭据边界**：看板不托管个人 Google OAuth 凭据，也不中转大文件。池主 Google OAuth（`colab login` 与本机 Drive OAuth）与长期 `client.token` **永不离池主本机**；**VM 内严禁运行 `rclone` 或注入长期 `refresh_token`**（会被 Colab 反滥用查杀并外泄授权）。Drive 同步统一走本机 `labmon colab drive`（纯 Python Drive v3 + 内存短寿命 `access_token`），绝不将任何凭据写入仓库、`monitor.toml`、日志、AI 对话或 Drive。
+- **职责与凭据边界**：`google-colab-cli` 仅负责 Colab 算力运行时（开卡、保活、停卡）；Google Drive 全部能力（目录自动共享/撤权、VM 全自动三段同步、成员本机 `drive ls/push/fetch`）统一走**纯 Python 零外部依赖** Drive-only OAuth（只申请 `https://www.googleapis.com/auth/drive`，绝不申请 Colab 控制权）。看板只可由管理员保存公用桌面 OAuth Client ID，**绝不托管任何人的 `refresh_token`/`access_token`**，也不中转大文件。个人 `refresh_token` 仅保存在各自本机 `~/.config/labmon/drive_oauth.json`（`0600`），**VM 仅在内存消费 15–55 分钟短寿命 `access_token`，严禁注入长期 `refresh_token`**，绝不将任何凭据写入仓库、`monitor.toml`、日志、AI 对话或 Drive。
 - **开卡前已登记、降级先问用户**：正式提交前先 `labmon project push` 并确认已 `labmon login`；无货降级（如 `A100` → `L4`）或回退实验室队列先问用户并同步 `labmon notify send`。
 - **只用短 exec，不空烧 CU**：统一走 `labmon colab host` / `labmon colab launch / keepalive / drive / relay / stop`（均带外层硬超时），**勿裸跑无超时 `colab exec`**（禁 `--timeout 0`）；应急手工模式用完或失败立刻 `labmon colab stop -s <会话>`。
 - **热盘训练 + 轻推快取 + 大资产 VM 内网直下**：成员本机 `labmon colab drive push` 仅上传轻量源码与配置（自动打包单 `source.tar.gz`，跳过 `.git/`、venv、缓存、密钥与大文件）；**数据集、底座权重与大型预编译包默认投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载或构建并落盘 Drive**，不从成员本机上传。训练读写在容器热盘 `/tmp/labmon/leases/<attempt_id>/`（或手工 `/content/work/`）；不直接 mmap Drive FUSE，不对 Drive 跑 `du`/`find`。热卡环境统一用 `python3 -m venv --system-site-packages .venv` 按项目隔离增量依赖，复用自动注入的 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，禁止默认修改全局 Python 环境。
@@ -27,24 +27,25 @@
 
 ### 1.1 池主首次接入（一次配置、长期常驻）
 
-1. **一次问清再动手**：未经同意绝不静默装软件、写定时任务或碰 OAuth 凭据。首次接入在**一条消息**里一次问清（同 [SKILL.md](SKILL.md) 优先调用可点击选择题工具）：① 确认/安装 `google-colab-cli`；② 自动体检并启用本机 Google Drive 目录共享（默认运行 `labmon colab drive-setup --pool colab:<池主> --json` 复用 Colab OAuth 自动发现 GCP 配额项目，**本机建目录/自动共享与撤权无需默认安装 `rclone`**；但如需后文远端 VM 断点/产物同步 `pull`/`push-ckpt`/`push-out` 或开启收尾同步保护 `require_drive_sync`，出于安全隔离边界不得向远端 VM 下发宽权限 Colab 登录令牌，须另在本机配置独立 Drive-only `rclone` 远端并在命令中显式传 `--remote <远端名>`）；③ 安装本机常驻守护 `labmon colab host install`。
-2. **更新、授权、Drive 分级体检与零明文领令牌**：先跑 `labmon update` 确认命令行与 skill 最新（未登录停下来让用户本人在终端跑 `labmon login`）；缺失 `colab` 时按系统安装 `google-colab-cli` 并引导用户本人完成一次 Google OAuth 登录（`colab login`），随后体检 Drive 共享、领受限供给端令牌（`0600` 落盘，严禁向 AI 贴明文令牌/口令/私钥，也不读取令牌文件）并安装常驻守护：
+1. **一次问清再动手**：未经同意绝不静默装软件、写定时任务或碰 OAuth 凭据。首次接入在**一条消息**里一次问清（同 [SKILL.md](SKILL.md) 优先调用可点击选择题工具）：① 确认/安装 `google-colab-cli`（仅管 Colab 算力）；② 运行纯 Python `labmon colab drive-login` 与 `labmon colab drive-setup --pool colab:<池主> --json` 一步打通目录自动共享/撤权与远端 VM 全自动三段同步（零外部同步依赖，两级自动发现桌面 OAuth Client ID：优先 `~/.config/labmon/drive_oauth_client.json`，未配时自动拉取管理员在看板 `#/colab` 配置的团队客户端；若两端均未配置，可请管理员在看板配一次或个人下载桌面应用 JSON 后运行 `labmon colab drive-login --client-file <JSON>`）；③ 安装本机常驻守护 `labmon colab host install`。
+2. **更新、授权、Drive 体检与零明文领令牌**：先跑 `labmon update` 确认命令行与 skill 最新（未登录停下来让用户本人在终端跑 `labmon login`）；缺失 `colab` 时按系统安装 `google-colab-cli` 并引导用户本人完成一次 Colab 登录（`colab login`），随后完成纯 Python Drive 登录、体检、领受限供给端令牌（`0600` 落盘，严禁向 AI 贴明文令牌/口令/私钥，也不读取令牌文件）并安装常驻守护：
    ```bash
+   labmon colab drive-login [--client-file <桌面OAuth.json>] [--no-browser]
    labmon colab drive-setup --pool colab:<池主> --json
    labmon colab host token --pool colab:<池主> --save
-   labmon colab host install --pool colab:<池主> [--drive-remote gdrive --pool-root labmon_pool] [--offline-stop-s 1500]
+   labmon colab host install --pool colab:<池主> [--pool-root labmon_pool] [--offline-stop-s 1500]
    labmon colab host status --pool colab:<池主> --json
    ```
-   - **本机目录共享分级体检（免装 `rclone`）**：`drive-setup` 默认复用 Colab CLI OAuth（或 `--auth adc`）自动发现 GCP 配额项目并验证 `serviceusage.services.use`，覆盖本机目录创建、成员自动共享/撤权与体检；未启用 Drive API 时仅在用户确认后运行 `labmon colab drive-setup --pool colab:<池主> --project <项目ID> --enable --json`（绝不自动开通付费/改 IAM）。分级上报 `drive_scope_level`：`app_only`（`drive.file`，默认）满足自动共享与网页/桌面取回；`full` 支持跨账号 CLI 双向同步；`none`/失败不阻断算力供给，按返回提示后续修复。
-   - macOS 注册 `launchd` 并在有活跃托管卡或在途动作时按需拉起 `caffeinate -i -s -w`（无卡自动回收、exit 5/EIO 自动重试、5s 代理缓存）；Linux/WSL 注册 `systemd --user`；`--offline-stop-s`（默认 1500s / 25m）控半断网止损；单步调试 `host run --once`，卸载 `uninstall`。守护离线满 3 分钟自动冻结新派单并推池主告警，彻底断网由 VM 独立看门狗按「结果优先、最终兜底释卡」止损，**绝不触碰非本池或未纳管的个人手工会话**。
-3. **启用远端 VM 全自动三段 Drive 同步与收尾保护**：
-   - **本机共享 vs 远端同步的凭据隔离边界**：`drive-setup` 默认复用本机 Colab 登录负责本机目录共享/撤权（免装 `rclone`）；开启**远端 VM 全自动三段同步**（开跑前预拉、运行中断点增量、结束后产物与完整日志回传）或收尾保护（`require_drive_sync`）时，出于安全隔离边界（绝不向远端 VM 下发宽权限 Colab 登录令牌），须在本机配独立 Drive-only `rclone` 远端并传 `--drive-remote <远端名>`（或具受控范围的 `full` 授权）。
-   - **自动同步与验收**：心跳上报 `drive_sync_ready: true` 且成员目录已共享后自动三段同步与收尾保护默认生效（`effective_require_drive_sync: true`），无需池主逐单手工上传；旧端仍可在 `#/colab` 编辑抽屉勾选「切单/释卡前要求确认 Google Drive 同步完成」（`require_drive_sync: true`）作兼容保护。验收运行 `labmon colab host status --pool colab:<池主> --json`、`labmon colab pools --json` 与 `labmon colab sync --scan-drive --pool-root <池目录>`，确认 `drive_share_ready`/`drive_sync_ready`/`effective_require_drive_sync` 为 `true` 且首单自动交付放行。
+   - **首次授权一句引导（必告知用户）**：首次浏览器授权如出现 Google 未验证应用警告，点左下角 **高级 → 转至 <应用名>（不安全）→ 继续** 即可，仅首次需要，后续长期免重复确认。
+   - **过期诊断（`invalid_grant` / `token_expired`）**：若刷新命中 `invalid_grant`，运行 `labmon colab drive-login`（3 秒重登）；如每 7 天反复过期，提醒管理员/自建者在 Google Auth Platform 点一次「**发布应用（跳过付费验证）**」或改用 Google Workspace 内部应用即可永久免 7 天过期。
+   - **一步就绪与常驻守护**：`drive-setup` 直接校验纯 Python Drive-only OAuth 并绑定 `<pool_root>/users/<池主>`，一步同时就绪 `drive_share_ready=true` 与 `drive_sync_ready=true`（未配好不阻断算力排队）。macOS 注册 `launchd` 并在有活跃托管卡或在途动作时按需拉起 `caffeinate -i -s -w`（无卡自动回收、exit 5/EIO 自动重试、5s 代理缓存）；Linux/WSL 注册 `systemd --user`；`--offline-stop-s`（默认 1500s / 25m）控半断网止损；单步调试 `host run --once`，卸载 `uninstall`。守护离线满 3 分钟自动冻结新派单并推池主告警，彻底断网由 VM 独立看门狗按「结果优先、最终兜底释卡」止损，**绝不触碰非本池或未纳管的个人手工会话**。
+3. **远端 VM 全自动三段同步验收**：
+   - 心跳上报 `drive_sync_ready: true` 且成员目录已共享后，自动三段同步与收尾保护默认生效（`effective_require_drive_sync: true`），无需池主逐单手工上传；验收运行 `labmon colab host status --pool colab:<池主> --json`、`labmon colab pools --json` 与 `labmon colab sync --scan-drive --pool-root <池目录>`，确认 `drive_share_ready`/`drive_sync_ready`/`effective_require_drive_sync` 为 `true` 且空间摘要可刷新。
 
 ### 1.2 共享池成员邀请确认与自动发现使用
 
 - 池主在 `#/colab` →「编辑」→「成员与邀请管理」发邀请后，受邀成员**无需装 `google-colab-cli` 或启动池主供给端**；由**本人登录看板 `#/colab`** 填写/确认 Google 邮箱并点「接受邀请」（项目令牌不能代替），随即获算力资格并由供给端异步创建共享 `<pool_root>/users/<成员>/`（离池或清空邮箱自动撤权，保留历史文件）。
-- 成员跑 `labmon update`（若旧版）后，用 `labmon colab pools --json` 自动发现可用池、`invitations` 与本人 `my_drive`（含 `folder_id` 与 `webViewLink`，绝不手抄 ID），即可按第 1.3 节全自动闭环跑实验。
+- 成员跑 `labmon update`（若旧版）与 `labmon colab drive-login`（首次即可，自动拉取看板团队桌面 OAuth 客户端；首次浏览器授权如出现 Google 未验证应用警告，点左下角 **高级 → 转至 <应用名>（不安全）→ 继续** 即可，仅首次需要，后续长期免重复确认）后，用 `labmon colab pools --json` 自动发现可用池、`invitations` 与本人 `my_drive`（含 `folder_id` 与 `webViewLink`，绝不手抄 ID），即可按第 1.3 节全自动闭环跑实验。
 
 ### 1.3 AI 优先完整主流程：推源码 → 投队列 → 等交付 → 取产物
 
@@ -60,14 +61,14 @@ labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-
 
 - **行尾 `#` 注释提示（仅解析真实尾注释，绝不猜测命令正文）**：资源提示支持 `gpu=`（`A100`/`L4`/`T4`/`CPU`）、`high_mem=`（`1`/`0`）、`timeout_min=`、`max_cu=`（不支持 `gpus>1`）；同步提示默认自动三段同步（单 `.tar/.tar.gz/.tgz/.zip` 包安全解压防穿越、唯一顶层目录作执行 `cwd`，确证目录不存在则空输入启动），`pull=none` 跳过开跑前预拉仍保留断点与交付，`drive=none` 优先完全关闭同步，`drive=<相对子目录>` 相对本人目录（与 `push --drive` 一致，拒绝绝对路径/远端前缀/`..`/反斜杠/重复键）。
 - **大资产准备与热卡增量环境**：大资产（数据集/底座权重/大型预编译包）严禁从本机 `drive push`（限轻量源码与配置，≤5 万文件 / 100 MiB），默认投轻量 CPU/低耗卡任务（`# gpu=CPU pull=none`）在 Colab VM 内网直接下载或构建落盘 Drive。热卡自动注入只读 `LABMON_COLAB_POOL`/`LABMON_HIGH_MEM`/`LABMON_WORK_DIR`/`LABMON_OUT_DIR`/`LABMON_CKPT_DIR` 与共享 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，每个项目用 `python3 -m venv --system-site-packages .venv && . .venv/bin/activate && python -m pip install -r requirements.txt` 隔离增量依赖，**禁止默认修改全局 Python**。
-- **自动交付确认、长任务断点与停单尾日志**：单卡跑完经双端交付确认（远端清单 + `.sync_state.json` + 供给端核验回执 + 看门狗确认）与 `pool_lease_reset`（进程退出 → 交付确认 → GPU `0 MiB` 显存归零 → 清理租约目录）回 `warm_idle` 复用。正常上传不报抢救，失败/超时进入限时抢救（25m/30m，勿删目录、重提或强释），`labmon wait` 计算结束后自动续等交付确认（失败/被停亦交付完整日志，超期返回 1）。长任务（>30m）每 25m（20–30m）写稳定偶数代 `.seq` 并原子更新 `$LABMON_CKPT_DIR/.sync_token`，供给端自动增量回传。`app_only` 跨账号不可见时切本人 `full` 授权 `--remote`、桌面盘或次级网页直链。停单 `queue kill` 默认保卡（加 `--release` 释卡），`queue log` 看尾日志（64 KiB/1000 行），转后处理行首打 `PHASE postprocess`（切回 `PHASE running`），满 22h 报 `host_expiring:`。
+- **自动交付确认、长任务断点与停单尾日志**：单卡跑完经双端交付确认（远端清单 + `.sync_state.json` + 供给端核验回执 + 看门狗确认）与 `pool_lease_reset`（进程退出 → 交付确认 → GPU `0 MiB` 显存归零 → 清理租约目录）回 `warm_idle` 复用。正常上传不报抢救，失败/超时进入限时抢救（25m/30m，勿删目录、重提或强释），`labmon wait` 计算结束后自动续等交付确认（失败/被停亦交付完整日志，超期返回 1）。长任务（>30m）每 25m（20–30m）写稳定偶数代 `.seq` 并原子更新 `$LABMON_CKPT_DIR/.sync_token`，供给端自动增量回传。停单 `queue kill` 默认保卡（加 `--release` 释卡），`queue log` 看尾日志（64 KiB/1000 行），转后处理行首打 `PHASE postprocess`（切回 `PHASE running`），满 22h 报 `host_expiring:`。
 
 ## 2. 双层共享目录、4-Pass Seqlock 断点与成员本机双向取放
 
 - **Drive 双层共享目录**：共用只读层 `<pool_root>/shared/{datasets,weights,envs}/`（仅 `--allow-shared-write` 可写）；个人隔离层 `<pool_root>/users/<user>/projects/<proj>/`（含 `checkpoints/` 与 `runs/<job_id>/`，双端前缀围栏，个人单用兼容 `labmon/...`）。
-- **纯 Python Drive v3 同步与双后端凭据隔离**：本机共享/撤权与本机拉取（`drive-setup`/`colab host`/`drive pull --local`）默认复用本机 Colab OAuth/ADC 免装 `rclone`；远端 VM 同步（`pull`/`push-ckpt`/`push-out` 及 `require_drive_sync`）因隔离边界禁下发宽权限 Colab 令牌，须在本机配独立 Drive-only `rclone` 远端（`~/.config/rclone/rclone.conf` 或 `~/.config/labmon/rclone-gdrive.env`）并显式传 `--remote <远端名>`，短寿命 `access_token` 经一次性环境文件入 VM 内存，懒下发 `/tmp/labmon/drive_sync.py`（不进 zipapp，≥4 MiB 走 16 MiB HTTP 308 续传）。
+- **纯 Python Drive v3 同步与凭据隔离**：本机目录共享/撤权、额度与回收站清理、成员本机推拉与远端 VM 同步统一走纯 Python `labmon colab drive-login`（`~/.config/labmon/drive_oauth.json`，`0600`），仅申请 `drive` 权限；短寿命 `access_token` 经一次性环境文件入 VM 内存，懒下发 `/tmp/labmon/drive_sync.py`（不进 zipapp，≥4 MiB 走 16 MiB HTTP 308 续传）。
 - **4-Pass Seqlock 断点**：写断点前 `.seq` 置奇数，原子替换权重/日志/元数据后再置偶数并更新 `$LABMON_CKPT_DIR/.sync_token`；`push-ckpt` 写不可变 `generations/<gen_id>/` 并提交 `_manifest.json`，中途崩溃旧代完整可读。
-- **成员本机 AI 优先推拉（零中转、不分发池主凭据）**：`labmon colab drive push colab:<池主> --project <proj> ./src [--drive projects/variant] [--remote <名>]`、`labmon colab drive fetch colab:<池主> --project <proj> --job <编号> [--attempt-id <尝试>] --dst ./results [--remote <名>]`（亦兼容 `labmon colab drive pull --local --pool colab:<池主> --src projects/<proj>/runs/<run> --dst ./results`）。
+- **成员本机 AI 优先推拉与列表（零中转、不分发池主凭据）**：`labmon colab drive ls colab:<池主> [--project <proj>] [--path <相对子目录>]`、`labmon colab drive push colab:<池主> --project <proj> ./src [--drive projects/variant]`、`labmon colab drive fetch colab:<池主> --project <proj> --job <编号> [--attempt-id <尝试>] --dst ./results`（亦兼容 `labmon colab drive pull --local --pool colab:<池主> --src projects/<proj>/runs/<run> --dst ./results`）。
 
 ## 3. 兼容与应急手工模式（临时单次运行 / 调试后一键收编入池）
 
@@ -76,11 +77,11 @@ labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-
 1. **查额度与开卡**：`labmon colab sync [--scan-drive --pool-root labmon_pool]` 刷新 CU 与 Drive；`colab new` 分配实例（多实例隔离 `--config`/`-s`/`--host-id`/`--artifact-dir`，并发用 `# labmon: par=N`）。
 2. **拉料、拉起 worker、会话/连接保活与应急 `push-out` 收尾**（统一池租约 `LABMON_OUT_DIR` 为与 `work/` 平级的 `out/` 而非默认 `<base-dir>/output`，应急手工补传须显式传 `--out-dir <租约out目录>`、`--log <日志路径>` 与 `--attempt-id <attempt_id>`）：
    ```bash
-   labmon colab drive pull -s session-1 --remote gdrive --pool-root labmon_pool --user alice --src labmon_pool/users/alice/projects/demo-paper --dst /content/work --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints --ckpt-dir /content/work/checkpoints --extract
-   labmon colab launch -s session-1 --cwd /content/work worker --project demo-paper --host-id colab-l4-01 --root /content/work --jobs /content/work/jobs.txt --ckpt-dir /content/work/checkpoints --artifact-dir gdrive:labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0 --keep-vm --handover-grace 600
+   labmon colab drive pull -s session-1 --pool-root labmon_pool --user alice --src labmon_pool/users/alice/projects/demo-paper --dst /content/work --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints --ckpt-dir /content/work/checkpoints --extract
+   labmon colab launch -s session-1 --cwd /content/work worker --project demo-paper --host-id colab-l4-01 --root /content/work --jobs /content/work/jobs.txt --ckpt-dir /content/work/checkpoints --artifact-dir drive:labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0 --keep-vm --handover-grace 600
    labmon colab keepalive -s session-1 --pid <PID> --project demo-paper --host-id colab-l4-01   # 后台：每 5m 保活、每 15m 同步 CU
    labmon wait --project demo-paper --job exp1_s0
-   labmon colab drive push-out -s session-1 --remote gdrive --pool-root labmon_pool --user alice --run-id <instance_id> --attempt-id <attempt_id> --base-dir /content/work --out-dir <租约out目录> --log <日志路径> --ckpt-dir /content/work/checkpoints --dst-remote labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0
+   labmon colab drive push-out -s session-1 --pool-root labmon_pool --user alice --run-id <instance_id> --attempt-id <attempt_id> --base-dir /content/work --out-dir <租约out目录> --log <日志路径> --ckpt-dir /content/work/checkpoints --dst-remote labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0
    labmon colab stop -s session-1 --host-id colab-l4-01 --instance-id <instance_id>
    ```
    - 调试留盘 `--fail-grace 900`，自动释放 `--unassign`，清理记录 `labmon colab cleanup <host_id> | --project <id> | --all`，`wss://` 报 403 立刻 `colab stop`。

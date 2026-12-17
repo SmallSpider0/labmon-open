@@ -8,7 +8,13 @@ from .. import store as DB
 
 OPS = {"drive_grant", "drive_revoke"}
 ERRORS = {"network", "rate_limit", "recipient_invalid", "policy", "binding_conflict", "external_access",
-          "scope_unknown", "scope_insufficient", "login_required", "permission_conflict", "setup_required", "unknown"}
+          "scope_unknown", "scope_insufficient", "login_required", "oauth_client_missing", "token_expired",
+          "permission_conflict", "setup_required", "unknown"}
+# 池主重登 drive-login、补齐团队/本机 OAuth 客户端或瞬态网络恢复后可自动重试的错误码（唯一定义）
+RETRYABLE_ERRORS = frozenset({
+    "network", "rate_limit", "setup_required", "login_required",
+    "oauth_client_missing", "token_expired", "scope_unknown", "scope_insufficient",
+})
 SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "api_disabled", "project_denied",
                         "scan_incomplete", "enable_pending", "dependencies_missing", "quota_denied"}
 FIELDS = ("sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
@@ -206,7 +212,7 @@ def apply_ack(pid, body, now):
             if grant and stale:
                 _reconcile(r, now)
             else:
-                retry = code in ("network", "rate_limit", "setup_required", "login_required")
+                retry = code in RETRYABLE_ERRORS
                 r.update(state="grant_failed" if grant else "revoke_failed", error_code=code,
                          next_retry_at=now+min(900, 30*2**min(r["attempts"], 5)) if retry else None,
                          attempts=r["attempts"]+1)

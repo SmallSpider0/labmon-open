@@ -176,6 +176,10 @@ declare global {
   function colabInviteLockedBadges(st: any): Record<string, string>;
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;
+  function colabDriveOauthReset(): void;
+  function colabDriveOauthInput(el: HTMLInputElement | HTMLTextAreaElement): void;
+  function colabDriveOauthPickFile(file: File): void;
+  function colabDriveOauthAdminBar(): string;
   function axisFmtSec(s: number): string;
   function axisSecToMinStr(s: number): string;
   function axisScaleToPct(val: number, stops: readonly number[]): number;

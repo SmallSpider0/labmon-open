@@ -161,7 +161,7 @@ class VmTest(MediumTest):
         data = dict(dest_remote_spec="pool/users/alice/projects/demo/out", base_dir=root + "/work",
                     ckpt_dir=root + "/ckpt", out_dir=root + "/out", run_id="vm", attempt_id="a",
                     pool_root="pool", user="alice")
-        auth = colab_drive.DriveAuthProvider(remote="demo", env={})
+        auth = colab_drive.DriveAuthProvider(env={})
         args = dict(auth_provider=auth, colab_bin="colab", server="test")
         good = dict(ok=True, final_ok=True, stage="ok", run_id="vm", attempt_id="a")
         pending = [{"ok": True}] + [dict(good, **change) for change in
@@ -170,23 +170,23 @@ class VmTest(MediumTest):
                 patch.object(auth, "run_with_auth", side_effect=[OSError(), *pending, good]):
             with self.assertRaises(OSError):
                 colab_drive.run_remote_drive_action("push_out", dict(data, access_token="不可留存"), **args)
-            retry = colab_drive.pending_push(None, "test", status, "pool", ["alice"], "demo")
+            retry = colab_drive.pending_push(None, "test", status, "pool", ["alice"])
             self.assertEqual(retry, data)
-            self.assertIsNone(colab_drive.pending_push(None, "test", status, "pool", [], "demo"))
-            self.assertIsNone(colab_drive.pending_push(None, "test", dict(status, project="other"), "pool", ["alice"], "demo"))
+            self.assertIsNone(colab_drive.pending_push(None, "test", status, "pool", []))
+            self.assertIsNone(colab_drive.pending_push(None, "test", dict(status, project="other"), "pool", ["alice"]))
             for receipt in pending:
                 self.assertEqual(colab_drive.sync_remote_push_out(**retry, **args), receipt)
-                self.assertEqual(colab_drive.pending_push(None, "test", status, "pool", ["alice"], "demo"), data)
+                self.assertEqual(colab_drive.pending_push(None, "test", status, "pool", ["alice"]), data)
             daemon = colab_host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
                                                 state_path=self.root / "host.json", runner=MagicMock(), requester=MagicMock(),
-                                                drive_remote="demo", pool_root="pool", sleep=lambda _: None)
+                                                pool_root="pool", sleep=lambda _: None)
             daemon.drive_auth = auth
             daemon.reconciled = True
             daemon._pool_members = ["alice"]
             with patch.object(daemon, "_vm_status", return_value=dict(status, guard_state="rescuing", accepted=True)) as probe:
                 daemon._check_delivery("test", status)
                 self.assertEqual(probe.call_args.kwargs, {"takeover": True})
-            self.assertIsNone(colab_drive.pending_push(None, "test", status, "pool", ["alice"], "demo"))
+            self.assertIsNone(colab_drive.pending_push(None, "test", status, "pool", ["alice"]))
 
     def test_guarded_agent_uses_real_upstream(self):
         cls = guard.guarded_class(labmon_agent.EphemeralAgent, self.root)

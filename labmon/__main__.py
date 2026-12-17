@@ -1143,6 +1143,12 @@ def cmd_colab(argv: list[str]) -> int:
 
     if argv[:1] == ["launch"] and not {"-h", "--help"} & set(CL.split_launch_argv(argv[1:])[0]):
         return CL.launch_cli(argv[1:])           # 子命令之后的参数原样交给远端 labmon_ephemeral，不经这里的解析器
+    if argv[:1] == ["drive-login"]:
+        from . import drive_oauth as DO
+        return DO.drive_login_cli(argv[1:])
+    if argv[:1] == ["drive-status"]:
+        from . import drive_oauth as DO
+        return DO.drive_status_cli(argv[1:])
     if argv[:1] == ["drive-setup"]:
         from .colab_drive_setup import setup_cli
         return setup_cli(argv[1:])
@@ -1154,9 +1160,11 @@ def cmd_colab(argv: list[str]) -> int:
     sub = ap.add_subparsers(dest="sub", required=True)
     sub.add_parser("launch", add_help=False,
                    help="经短 colab exec 在远端脱离 kernel 启动统一 worker 或 attach 补挂并核对心跳上线（或 -- 裸启动给 relay 用）")
-    sub.add_parser("drive-setup", add_help=False, help="发现并体检 Drive 共享配置")
+    sub.add_parser("drive-login", add_help=False, help="纯 Python Google Drive OAuth 登录（仅申请 Drive 权限，凭据仅存本机 0600 文件）")
+    sub.add_parser("drive-status", add_help=False, help="查看本机 Google Drive OAuth 客户端来源与登录态（零明文）")
+    sub.add_parser("drive-setup", add_help=False, help="体检本机纯 Python Drive OAuth 共享与自动同步配置")
     sub.add_parser("drive", add_help=False,
-                   help="本人项目直传与结果取回（push / fetch），以及显式同步（pull / push-ckpt / push-out）")
+                   help="本人项目直传、目录查看与结果取回（push / fetch / ls），以及显式同步（pull / push-ckpt / push-out）")
     sub.add_parser("host", add_help=False,
                    help="Colab 池供给侧本机常驻守护（install / uninstall / status / run / token，OAuth 凭据永不离本机）")
     pp = sub.add_parser("pools", help="只读列出本人有权访问的全部可用 Colab 池（状态、CU 余额、热卡/并发、排队数与生效 GPU 档位）")
@@ -1172,7 +1180,6 @@ def cmd_colab(argv: list[str]) -> int:
     sp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（默认按 PATH → ~/.local/bin/colab 查找）")
     sp.add_argument("--colab-config", default=None, help="指定 google-colab-cli 配置文件路径（透传给 `colab --config`）")
     sp.add_argument("--dry-run", action="store_true", help="仅打印解析结果，不向看板推送")
-    sp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找；顺带推 Drive 额度，没装 rclone 跳过）")
     sp.add_argument("--scan-drive", action="store_true", help="强制触发一次 Google Drive 占用分布脱敏扫描（忽略 64 MiB 变动与冷却门槛）")
     sp.add_argument("--pool-root", default=None, help="可选：共享池 Drive 根目录，沿用本次文件列表附带按人 + 共用资产空间汇总")
     sp.add_argument("--pool-members", default=None, help="可选：当前在池成员用户名（逗号分隔），用于标记离池残留目录")
@@ -1181,8 +1188,7 @@ def cmd_colab(argv: list[str]) -> int:
     subp.add_argument("--monthly-cu", type=float, default=None, help="每期月度赠额 CU（如 Pro 为 100，Pro+ 为 500）")
     subp.add_argument("--start-date", default=None, help="可选首期订阅日（YYYY-MM-DD，不早于该日生成订阅批次）")
     subp.add_argument("--clear", action="store_true", help="清除月度订阅配置，回退原批次账/手动到期日模式")
-    dcp = sub.add_parser("drive-cleanup", help="在本机调用 rclone cleanup 清空 Google Drive 回收站并同步最新额度（沿用本机凭据环境，看板不存凭据）")
-    dcp.add_argument("--drive-remote", default=None, help="本机 rclone 的 Drive 远端名（只配了一个时自动找）")
+    dcp = sub.add_parser("drive-cleanup", help="在本机经纯 Python Drive v3 清空 Google Drive 回收站并同步最新额度（看板不存个人凭据）")
     dcp.add_argument("--colab-bin", default=None, help="指定 google-colab-cli 可执行文件路径（清空后自动同步用）")
     cp = sub.add_parser("cleanup", help="清理已结束（已释放或已离线）的临时主机看板记录，保留 30 天用量历史")
     cp.add_argument("host_id", nargs="?", default=None, help="要清理的临时主机标识（省略时需指定 --project 或 --all）")
@@ -1210,13 +1216,13 @@ def cmd_colab(argv: list[str]) -> int:
         members = [m.strip() for m in (a.pool_members or "").split(",") if m.strip()] if a.pool_members else None
         return EP.sync_colab_usage(
             colab_bin=a.colab_bin, colab_config=a.colab_config, dry_run=a.dry_run,
-            drive_remote=a.drive_remote, scan_drive=a.scan_drive,
+            scan_drive=a.scan_drive,
             pool_root=a.pool_root, pool_members=members,
         )
     if a.sub == "subscription":
         return EP.colab_subscription_cli(grant_day=a.grant_day, monthly_cu=a.monthly_cu, start_date=a.start_date, clear=a.clear)
     if a.sub == "drive-cleanup":
-        return EP.drive_cleanup_cli(drive_remote=a.drive_remote, colab_bin=a.colab_bin)
+        return EP.drive_cleanup_cli(colab_bin=a.colab_bin)
     if a.sub == "keepalive":
         return CL.keepalive_cli(pid=a.pid, project=a.project, host_id=a.host_id, every=a.every, max_fails=a.max_fails,
                                 colab_bin=a.colab_bin, colab_config=a.colab_config, server=a.server)

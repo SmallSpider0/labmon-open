@@ -481,16 +481,16 @@ module.exports = function register(ctx) {
     has(dAlert, 'href="https://drive.google.com/drive/trash"', "应提供直达 Drive 回收站官方链接");
     has(dAlert, 'target="_blank" rel="noopener"');
     has(dAlert, "打开 Drive 回收站 ↗");
-    has(dAlert, 'data-copy="labmon colab drive-cleanup --drive-remote gdrive"', "有 remote 时应带入真实远端名并复用本机 CLI");
+    has(dAlert, 'data-copy="labmon colab drive-cleanup"', "应复用本机纯 Python Drive v3 清空命令");
     has(dAlert, "复制清空命令");
-    has(dAlert, "看板不存 Google 凭据", "应附说明为何不由服务端代删");
+    has(dAlert, "看板不存个人 Google 凭据", "应附说明为何不由服务端代删");
     assertAllTablesInScroll(dAlert, "#768 colabDriveSec");
 
     const dNoRemote = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0.2, at: ${NOW - 60}}, {card: true})`);
-    clean(dNoRemote, "#768 Drive 未达告警线但有回收站且无 remote");
+    clean(dNoRemote, "#768 Drive 未达告警线但有回收站");
     has(dNoRemote, 'class="drive-trash-acts"', "未达告警线但回收站 > 0.01 GiB 时也应显示快捷按钮");
-    has(dNoRemote, 'data-copy="labmon colab drive-cleanup"', "无 remote 时应复制无参本机清理命令");
-    has(dNoRemote, "--drive-remote");
+    has(dNoRemote, 'data-copy="labmon colab drive-cleanup"', "应复制无参本机清理命令");
+    ok(!dNoRemote.includes("drive-remote"), "彻底取消旧远端参数提示");
 
     const dZero = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0, remote: "gdrive", at: ${NOW - 60}}, {card: true})`);
     ok(!dZero.includes("drive-trash-acts"), "回收站为 0 时不渲染清理入口");
