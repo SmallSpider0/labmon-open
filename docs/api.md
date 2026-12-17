@@ -278,9 +278,10 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
   - `drive_result.state` 取 `off`、`preparing`、`running`、`pushing_ckpt`、`finalizing`、`pushing_out`、`rescuing`、`expired`、`not_started`、`confirmed`；异常态附 `error_code`（默认 `prepare_failed` / `result_unconfirmed` / `drive_auth_expired` 等）。
   - **严格按查看者与绑定裁剪**：仅任务提交者本人且仍为当前正式池成员、目录绑定及代次一致且 `state === "confirmed"` 时，才附带 `relative_dir`/`folder_id`/`webViewLink`（同 `web_url`）/`generation`/`run_id`/`fetch_command`；其他有权查看任务的成员或管理员最多可见状态、时间或错误码；公共快照与等待游标绝不写入目录链接，`/api/wait` 去重键区分用户、项目与池/绑定签名。
   - `labmon wait --job` 独立保留计算状态 `st`（`done`/`failed`/`voided` 均可交付成功）：计算结束但交付处于 `preparing`/`pushing_ckpt`/`finalizing`/`pushing_out`/`rescuing` 时 `final=false` 继续等待；确认交付后直接打印 `fetch_command` 与 `webViewLink`；交付 `expired` 退出码返回 `1`；定向告警仅发给本人（`drive:<attempt_id>:<rescuing|expired>`）。
-- **成员本机 AI 优先推拉 CLI（看板零文件中转）**：
-  - `labmon colab drive push <pool_id> --project <id> <目录或包> [--drive <相对子目录>] [--remote <名称>] [--json]`：经看板定位本人目录后从本机直传 Drive，默认规整为轻量源码包 `source.tar.gz`（跳过 `.git`/venv/缓存/密钥/大数据集与权重，限 5 万文件 / 100 MiB）；
-  - `labmon colab drive fetch <pool_id> --project <id> --job <整数> [--attempt-id <尝试>] --dst <目录> [--remote <名称>] [--json]`：核对目录、任务、尝试、实例与清单代次后取回 `output/` 与根下 `<任务名>.log`（未指定尝试查本人最新尝试，未确认不回退旧结果）。跨账号 `app_only` 无法保证可见性时提示切本人 `full` 授权 `--remote`、桌面端或次级网页链接。
+- **成员本机 AI 优先推拉 CLI（看板零文件中转，纯 Python Drive OAuth）**：
+  - `labmon colab drive ls <pool_id> [--project <id>] [--path <子路径>] [--json]`：经看板定位本人共享目录后列出远端文件与子目录；
+  - `labmon colab drive push <pool_id> --project <id> <目录或包> [--drive <相对子目录>] [--json]`：经看板定位本人目录后从本机直传 Drive，默认规整为轻量源码包 `source.tar.gz`（跳过 `.git`/venv/缓存/密钥/大数据集与权重，限 5 万文件 / 100 MiB）；
+  - `labmon colab drive fetch <pool_id> --project <id> --job <整数> [--attempt-id <尝试>] --dst <目录> [--json]`：核对目录、任务、尝试、实例与清单代次后取回 `output/` 与根下 `<任务名>.log`（未指定尝试查本人最新尝试，未确认不回退旧结果）。首次使用前在本机运行一次 `labmon colab drive-login`（授权范围不足或过期时提示重新运行 `drive-login`，也提供次级网页直链应急查看）。
 
 ## 立即采集
 

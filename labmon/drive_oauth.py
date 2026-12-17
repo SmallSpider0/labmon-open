@@ -845,17 +845,16 @@ def drive_login_cli(
         return 2
 
     def _on_url(url: str, port: int) -> None:
-        if a.json:
-            return
+        stream = sys.stderr if a.json else sys.stdout
         src_lbl = "本机配置" if source == "local" else "看板团队配置"
-        print(f"[labmon] 使用{src_lbl}的桌面 OAuth 客户端（{mask_client_id(client['client_id'])}）发起 Google Drive 授权。")
-        print(f"[labmon] 提示：{first_login_browser_hint(client.get('app_name', ''))}")
+        print(f"[labmon] 使用{src_lbl}的桌面 OAuth 客户端（{mask_client_id(client['client_id'])}）发起 Google Drive 授权。", file=stream, flush=True)
+        print(f"[labmon] 提示：{first_login_browser_hint(client.get('app_name', ''))}", file=stream, flush=True)
         if a.no_browser:
-            print(f"[labmon] 请在浏览器打开以下链接完成授权（远程终端可先做 SSH 端口转发 `ssh -L {port}:127.0.0.1:{port}`）：")
-            print(url)
+            print(f"[labmon] 请在浏览器打开以下链接完成授权（远程终端可先做 SSH 端口转发 `ssh -L {port}:127.0.0.1:{port}`）：", file=stream, flush=True)
+            print(url, file=stream, flush=True)
         else:
-            print("[labmon] 正在打开浏览器完成授权；若未自动弹出，请手动打开以下链接：")
-            print(url)
+            print("[labmon] 正在打开浏览器完成授权；若未自动弹出，请手动打开以下链接：", file=stream, flush=True)
+            print(url, file=stream, flush=True)
 
     try:
         res = run_pkce_login(

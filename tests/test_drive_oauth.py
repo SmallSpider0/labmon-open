@@ -275,6 +275,41 @@ class DriveOAuthPkceCliTest(MediumTest):
         self.assertTrue(res["ok"])
         self.assertFalse(browser_called)
 
+    def test_no_browser_json_emits_auth_url_on_stderr_and_pure_json_stdout(self) -> None:
+        DO.save_local_client({"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET, "app_name": "LabDrive"}, client_path=self.client_p)
+        seen_urls: list[str] = []
+        driver = self._make_browser_driver([])
+
+        class _StderrWatcher(io.StringIO):
+            def write(self, s: str) -> int:
+                n = super().write(s)
+                for line in s.splitlines():
+                    if line.startswith("https://accounts.google.com/"):
+                        seen_urls.append(line.strip())
+                        driver(line.strip())
+                return n
+
+        out_buf = io.StringIO()
+        err_buf = _StderrWatcher()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = DO.drive_login_cli(
+                ["--no-browser", "--json", "--timeout", "10"],
+                client_path=self.client_p,
+                token_path=self.token_p,
+                open_browser=lambda _u: self.fail("--no-browser 不得调用浏览器"),
+                opener=self._make_exchange_opener(),
+                clock=lambda: 2000.0,
+                sleep=lambda _: None,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_urls), 1)
+        self.assertIn("高级 → 转至 LabDrive（不安全）→ 继续", err_buf.getvalue())
+        self.assertIn("ssh -L ", err_buf.getvalue())
+        parsed = json.loads(out_buf.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertNotIn(SAMPLE_SECRET, out_buf.getvalue())
+        self.assertNotIn(SAMPLE_SECRET, err_buf.getvalue())
+
 
 class BoardDriveOAuthApiTest(MediumTest):
     def setUp(self) -> None:
@@ -400,3 +435,84 @@ class PurePythonDriveOpsTest(MediumTest):
             rc_ls = colab_drive.drive_cli(["ls", "colab:alice"])
         self.assertEqual(rc_ls, 0)
         self.assertIn("model.pt", ls_buf.getvalue())
+
+    def test_list_tree_keeps_member_owned_files_and_excludes_unrelated_shared(self) -> None:
+        pool_root = self.fake.add_folder("root", "labmon_pool", owner="me")
+        users_dir = self.fake.add_folder(pool_root, "users", owner="me")
+        bob_dir = self.fake.add_folder(users_dir, "bob", owner="me")
+        bob_proj = self.fake.add_folder(bob_dir, "projects", owner="bob")
+        bob_demo = self.fake.add_folder(bob_proj, "demo", owner="bob")
+        self.fake.add_file(bob_demo, "ckpt.pt", b"m" * 4096, owner="bob")
+        # 外部与当前 My Drive 根目录无关的「与我共享」文件应被排除
+        self.fake.add_file("", "unrelated_shared.bin", b"u" * 8192, owner="carol")
+
+        all_entries, err = self.client.list_tree_entries()
+        self.assertIsNone(err)
+        paths = {e["Path"]: e["Size"] for e in (all_entries or [])}
+        self.assertEqual(paths.get("labmon_pool/users/bob/projects/demo/ckpt.pt"), 4096)
+        self.assertNotIn("unrelated_shared.bin", paths)
+
+        # 池主按人汇总准确统计成员上传的 bob 文件，不因 owner != me 漏计为 0
+        bd = EP.scan_drive_breakdown(self.client, pool_root="labmon_pool", pool_members=["alice", "bob"])
+        self.assertIsNotNone(bd)
+        by_user = (bd["pool_summary"].get("by_user") or {})
+        self.assertEqual(by_user.get("bob", {}).get("bytes"), 4096)
+
+        # 成员视角（root_folder_id=bob_dir，祖先目录归池主）同样完整列举
+        member_client = CDS.DriveV3Client(
+            token_provider=self.provider.make_token_provider(),
+            root_folder_id=bob_dir,
+            opener=self.opener,
+            sleep=lambda _: None,
+        )
+        m_entries, m_err = member_client.list_tree_entries()
+        self.assertIsNone(m_err)
+        self.assertTrue(any(e["Path"] == "projects/demo/ckpt.pt" and e["Size"] == 4096 for e in (m_entries or [])))
+
+    def test_list_tree_deadline_bounds_request_timeout_retries_and_last_page(self) -> None:
+        pool_root = self.fake.add_folder("root", "labmon_pool")
+        self.fake.add_file(pool_root, "a.bin", b"a" * 10)
+        self.fake.add_file(pool_root, "b.bin", b"b" * 10)
+        self.fake.page_limit = 1
+        now = [100.0]
+        timeouts: list[float] = []
+
+        class _ClockOpener:
+            def __init__(self, inner, steps: list[float]) -> None:
+                self._inner = inner
+                self._steps = list(steps)
+
+            def open(self, req: urllib.request.Request, timeout: float = 0):
+                timeouts.append(float(timeout))
+                resp = self._inner.open(req, timeout=timeout)
+                now[0] += self._steps.pop(0) if self._steps else 0.0
+                return resp
+
+        # 1. 最后一页返回时已超截止时间，绝不返回成功，且单次请求 timeout 被剩余时间截断
+        c1 = CDS.DriveV3Client(
+            token_provider=self.provider.make_token_provider(),
+            opener=_ClockOpener(self.opener, [0.5, 3.5, 2.0, 2.0]),
+            timeout=30,
+            sleep=lambda _: None,
+            monotonic=lambda: now[0],
+        )
+        res1, err1 = c1.list_tree_entries(timeout_s=5.0)
+        self.assertIsNone(res1)
+        self.assertEqual(err1, "timeout")
+        self.assertTrue(any(t <= 1.05 for t in timeouts), f"单次请求 timeout 应受剩余截止时间约束：{timeouts}")
+
+        # 2. HTTP 503 重试延迟超过剩余截止时间时立即中止、零 sleep、返回 timeout
+        now[0] = 200.0
+        sleeps: list[float] = []
+        self.fake.faults.append(lambda m, u, h, b: (503, b'{"error":"busy"}', {}) if "/files?" in u else None)
+        c2 = CDS.DriveV3Client(
+            token_provider=self.provider.make_token_provider(),
+            opener=_ClockOpener(self.opener, [0.2, 0.2]),
+            timeout=30,
+            sleep=lambda d: sleeps.append(d),
+            monotonic=lambda: now[0],
+        )
+        res2, err2 = c2.list_tree_entries(timeout_s=0.5)
+        self.assertIsNone(res2)
+        self.assertEqual(err2, "timeout")
+        self.assertEqual(sleeps, [])

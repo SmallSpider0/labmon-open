@@ -598,6 +598,7 @@ class DriveV3Client:
         resumable_chunk_bytes: int = RESUMABLE_CHUNK_BYTES,
         sleep: SleepFn = time.sleep,
         clock: ClockFn = _utc_now,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.quota_project = quota_project
         self.strict_paths = strict_paths
@@ -621,6 +622,7 @@ class DriveV3Client:
         self.resumable_chunk_bytes = max(1, int(resumable_chunk_bytes))
         self.sleep = sleep
         self.clock = clock
+        self._monotonic = monotonic
 
         self._lock = threading.RLock()
         self._children_cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -660,6 +662,21 @@ class DriveV3Client:
             tokens = tuple(self._seen_tokens)
         return redact_secrets(text, tokens)
 
+    def _req_timeout(self, deadline: Optional[float]) -> float:
+        if deadline is None:
+            return float(self.timeout)
+        rem = float(deadline) - float(self._monotonic())
+        if rem <= 0:
+            raise DriveSyncError("Drive API 请求超出截止时间", kind="timeout", retryable=False)
+        return min(float(self.timeout), max(0.05, rem))
+
+    def _sleep_before_retry(self, delay: float, deadline: Optional[float]) -> None:
+        if deadline is not None:
+            rem = float(deadline) - float(self._monotonic())
+            if rem <= 0 or delay >= rem:
+                raise DriveSyncError("Drive API 重试超出截止时间", kind="timeout", retryable=False)
+        self.sleep(delay)
+
     def _request_raw(
         self,
         method: str,
@@ -670,6 +687,7 @@ class DriveV3Client:
         allow_codes: Sequence[int] = (200, 201, 204),
         retries: int = MAX_RETRIES,
         idempotent: Optional[bool] = None,
+        deadline: Optional[float] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
         is_idemp = (method.upper() != "POST") if idempotent is None else bool(idempotent)
         eff_retries = (min(retries, 3) if self.strict_paths else retries) if is_idemp else 0
@@ -677,10 +695,11 @@ class DriveV3Client:
         refreshed_401 = False
         attempt = 0
         while True:
+            req_timeout = self._req_timeout(deadline)
             used_tok, hdrs = self._auth_headers(headers)
             req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
             try:
-                with self.opener.open(req, timeout=self.timeout) as resp:
+                with self.opener.open(req, timeout=req_timeout) as resp:
                     status = int(resp.getcode() or 200)
                     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                     body = resp.read()
@@ -689,11 +708,12 @@ class DriveV3Client:
                     body_txt = body.decode("utf-8", errors="replace")[:500]
                     if status == 401 and not refreshed_401 and self._refresh_token_after_401(used_tok):
                         refreshed_401 = True
+                        self._req_timeout(deadline)
                         continue
                     retryable = _is_retryable_http(status, body_txt)
                     ra = resp_headers.get("retry-after")
                     if retryable and attempt < eff_retries:
-                        self.sleep(_retry_delay(attempt, ra))
+                        self._sleep_before_retry(_retry_delay(attempt, ra), deadline)
                         attempt += 1
                         continue
                     raise DriveSyncError(
@@ -720,11 +740,12 @@ class DriveV3Client:
                 body_txt = body.decode("utf-8", errors="replace")[:500]
                 if status == 401 and not refreshed_401 and self._refresh_token_after_401(used_tok):
                     refreshed_401 = True
+                    self._req_timeout(deadline)
                     continue
                 retryable = _is_retryable_http(status, body_txt)
                 ra = resp_headers.get("retry-after")
                 if retryable and attempt < eff_retries:
-                    self.sleep(_retry_delay(attempt, ra))
+                    self._sleep_before_retry(_retry_delay(attempt, ra), deadline)
                     attempt += 1
                     continue
                 raise DriveSyncError(
@@ -743,8 +764,14 @@ class DriveV3Client:
                 OSError,
             ) as exc:
                 last_err = exc
+                if deadline is not None and float(self._monotonic()) >= float(deadline):
+                    raise DriveSyncError(
+                        self._redact(f"Drive API {method} 请求超时: {exc}"),
+                        kind="timeout",
+                        retryable=False,
+                    ) from None
                 if attempt < eff_retries:
-                    self.sleep(_retry_delay(attempt))
+                    self._sleep_before_retry(_retry_delay(attempt), deadline)
                     attempt += 1
                     continue
                 raise DriveSyncError(
@@ -762,6 +789,7 @@ class DriveV3Client:
         payload: Optional[Dict[str, Any]] = None,
         allow_codes: Sequence[int] = (200, 201),
         idempotent: Optional[bool] = None,
+        deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         data = None
         headers: Dict[str, str] = {}
@@ -769,7 +797,7 @@ class DriveV3Client:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=UTF-8"
         _, _, body = self._request_raw(
-            method, url, data=data, headers=headers, allow_codes=allow_codes, idempotent=idempotent,
+            method, url, data=data, headers=headers, allow_codes=allow_codes, idempotent=idempotent, deadline=deadline,
         )
         return json.loads(body.decode("utf-8")) if body else {}
 
@@ -788,25 +816,28 @@ class DriveV3Client:
             params["pageToken"] = page_token
         return params
 
-    def _list_all_query(self, q: str) -> List[Dict[str, Any]]:
+    def _list_all_query(self, q: str, *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
         all_items: List[Dict[str, Any]] = []
         page_token = ""
         while True:
+            self._req_timeout(deadline)
             qs = urllib.parse.urlencode(self._list_params(q, page_token))
-            data = self._request_json("GET", f"{DRIVE_API_BASE}/files?{qs}")
+            data = self._request_json("GET", f"{DRIVE_API_BASE}/files?{qs}", deadline=deadline)
             for item in data.get("files") or []:
                 if self.strict_paths and item.get("mimeType") == SHORTCUT_MIME:
                     raise DriveSyncError("拒绝沿快捷方式越出目录", kind="binding_conflict")
                 all_items.append(item)
+            if deadline is not None and float(self._monotonic()) >= float(deadline):
+                raise DriveSyncError("Drive API 列表分页超出截止时间", kind="timeout", retryable=False)
             page_token = str(data.get("nextPageToken") or "")
             if not page_token:
                 break
         return all_items
 
-    def list_children_raw(self, parent_id: str) -> List[Dict[str, Any]]:
+    def list_children_raw(self, parent_id: str, *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
         """完整分页列出目录全部非回收站直接子项（保留重名条目，供清理与对账使用）。"""
         q = f"'{_q_escape(parent_id)}' in parents and trashed = false"
-        return self._list_all_query(q)
+        return self._list_all_query(q, deadline=deadline)
 
     def list_children(self, parent_id: str, *, use_cache: bool = True) -> Dict[str, Dict[str, Any]]:
         """列出目录直接非回收站子项，按名称去重（共用唯一择优规则）。"""
@@ -845,6 +876,7 @@ class DriveV3Client:
         *,
         prefer_folder: bool = False,
         use_cache: bool = True,
+        deadline: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         if use_cache:
             with self._lock:
@@ -855,7 +887,7 @@ class DriveV3Client:
                     return {"id": self._folder_id_cache[(parent_id, name)], "name": name, "mimeType": FOLDER_MIME}
 
         q = f"'{_q_escape(parent_id)}' in parents and name = '{_q_escape(name)}' and trashed = false"
-        files = self._list_all_query(q)
+        files = self._list_all_query(q, deadline=deadline)
         if self.strict_paths and len(files) > 1:
             raise DriveSyncError("同名文件或目录无法消歧", kind="binding_conflict")
         chosen = _pick_preferred_item(files, prefer_folder=prefer_folder)
@@ -1014,14 +1046,20 @@ class DriveV3Client:
                             return fid
             raise DriveSyncError(f"创建目录失败：{name}", kind="network")
 
-    def resolve_path(self, segments: Sequence[str], *, use_cache: bool = True) -> Optional[Dict[str, Any]]:
+    def resolve_path(
+        self,
+        segments: Sequence[str],
+        *,
+        use_cache: bool = True,
+        deadline: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
         if not segments:
             return {"id": self.root_id, "name": "", "mimeType": FOLDER_MIME}
         cur_id = self.root_id
         cur_item: Optional[Dict[str, Any]] = None
         for idx, seg in enumerate(segments):
             is_last = idx == len(segments) - 1
-            raw_item = self.find_child(cur_id, seg, prefer_folder=not is_last, use_cache=use_cache)
+            raw_item = self.find_child(cur_id, seg, prefer_folder=not is_last, use_cache=use_cache, deadline=deadline)
             if not raw_item or not raw_item.get("id"):
                 return None
             cur_item = _resolve_shortcut(raw_item)
@@ -1120,6 +1158,50 @@ class DriveV3Client:
         rows.sort(key=lambda r: (not r["is_dir"], r["name"].lower(), r["name"]))
         return rows
 
+    def _list_subtree_bfs(
+        self,
+        start_id: str,
+        *,
+        max_entries: int,
+        deadline: float,
+    ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+        out: List[Dict[str, Any]] = []
+        queue: List[Tuple[str, str]] = [(start_id, "")]
+        seen_dirs: Set[str] = {start_id}
+        while queue:
+            if float(self._monotonic()) >= deadline:
+                return None, "timeout"
+            cur_id, prefix = queue.pop(0)
+            try:
+                children = self.list_children_raw(cur_id, deadline=deadline)
+            except DriveSyncError as exc:
+                if exc.kind == "timeout" or float(self._monotonic()) >= deadline:
+                    return None, "timeout"
+                return None, "error"
+            if float(self._monotonic()) >= deadline:
+                return None, "timeout"
+            for item in children:
+                name = str(item.get("name") or "").strip("/")
+                if not name:
+                    continue
+                rel = f"{prefix}/{name}" if prefix else name
+                is_dir = item.get("mimeType") == FOLDER_MIME
+                raw_sz = item.get("size")
+                try:
+                    sz = int(raw_sz) if raw_sz is not None and not is_dir else 0
+                except (TypeError, ValueError):
+                    sz = 0
+                out.append({"Path": rel, "Name": name, "Size": sz, "IsDir": is_dir})
+                if len(out) > max_entries:
+                    return None, "too_large"
+                cid = str(item.get("id") or "")
+                if is_dir and cid and cid not in seen_dirs:
+                    seen_dirs.add(cid)
+                    queue.append((cid, rel))
+        if float(self._monotonic()) >= deadline:
+            return None, "timeout"
+        return out, None
+
     def list_tree_entries(
         self,
         root_segments: Sequence[str] = (),
@@ -1128,72 +1210,67 @@ class DriveV3Client:
         timeout_s: float = 30.0,
     ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
         """纯 Python Drive v3 递归列举文件树，输出统一条目格式 {Path, Name, Size, IsDir}。
-        - root_segments 为空时一次分页查询全盘非回收站条目并在内存还原相对路径；
-        - root_segments 非空时从目标子目录 BFS 遍历，输出相对该子目录的路径；
-        - 超出 timeout_s 返回 (None, 'timeout')，超出 max_entries 返回 (None, 'too_large')。
+        - root_segments 非空或客户端绑定指定子根目录（root_id != 'root'）时，从目标目录 BFS 遍历，天然包含共享池内其他成员上传的文件与非本人拥有的祖先目录；
+        - root_segments 为空且 root_id == 'root' 时，分页查询全部非回收站条目（不加 'me' in owners 过滤），并在内存中严格仅保留祖先链能追溯到 My Drive 根目录的条目（保留共享池内其他成员上传的文件，同时排除无关的外部「与我共享」文件）；
+        - 全程将硬截止时间 deadline 透传至每一次网络请求与重试，超出 timeout_s 返回 (None, 'timeout')，超出 max_entries 返回 (None, 'too_large')。
         """
-        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        deadline = float(self._monotonic()) + max(0.001, float(timeout_s))
         if root_segments:
-            target = self.resolve_path(root_segments, use_cache=False)
+            try:
+                target = self.resolve_path(root_segments, use_cache=False, deadline=deadline)
+            except DriveSyncError as exc:
+                if exc.kind == "timeout" or float(self._monotonic()) >= deadline:
+                    return None, "timeout"
+                return None, "error"
+            if float(self._monotonic()) >= deadline:
+                return None, "timeout"
             if not target or not target.get("id"):
                 return None, "not_found"
             if target.get("mimeType") != FOLDER_MIME:
                 return None, "not_dir"
-            out: List[Dict[str, Any]] = []
-            queue: List[Tuple[str, str]] = [(str(target["id"]), "")]
-            seen_dirs: Set[str] = {str(target["id"])}
-            while queue:
-                if time.monotonic() > deadline:
-                    return None, "timeout"
-                cur_id, prefix = queue.pop(0)
-                try:
-                    children = self.list_children_raw(cur_id)
-                except DriveSyncError:
-                    return None, "error"
-                for item in children:
-                    name = str(item.get("name") or "").strip("/")
-                    if not name:
-                        continue
-                    rel = f"{prefix}/{name}" if prefix else name
-                    is_dir = item.get("mimeType") == FOLDER_MIME
-                    raw_sz = item.get("size")
-                    try:
-                        sz = int(raw_sz) if raw_sz is not None and not is_dir else 0
-                    except (TypeError, ValueError):
-                        sz = 0
-                    out.append({"Path": rel, "Name": name, "Size": sz, "IsDir": is_dir})
-                    if len(out) > max_entries:
-                        return None, "too_large"
-                    cid = str(item.get("id") or "")
-                    if is_dir and cid and cid not in seen_dirs:
-                        seen_dirs.add(cid)
-                        queue.append((cid, rel))
-            return out, None
+            return self._list_subtree_bfs(str(target["id"]), max_entries=max_entries, deadline=deadline)
 
-        # 全盘高效分页查询 + 内存还原相对路径
+        if self.root_id != "root":
+            return self._list_subtree_bfs(self.root_id, max_entries=max_entries, deadline=deadline)
+
+        # 全盘高效分页查询（不按 'me' in owners 过滤，避免漏掉共享池目录内其他成员上传的文件）
         try:
-            root_meta = self._request_json("GET", f"{DRIVE_API_BASE}/files/root?fields=id")
+            root_meta = self._request_json("GET", f"{DRIVE_API_BASE}/files/root?fields=id", deadline=deadline)
             real_root_id = str(root_meta.get("id") or "")
-        except DriveSyncError:
+        except DriveSyncError as exc:
+            if exc.kind == "timeout" or float(self._monotonic()) >= deadline:
+                return None, "timeout"
             return None, "error"
+        if float(self._monotonic()) >= deadline:
+            return None, "timeout"
+        root_ids: Set[str] = {"root"}
+        if real_root_id:
+            root_ids.add(real_root_id)
+
         items: List[Dict[str, Any]] = []
         page_token = ""
         while True:
-            if time.monotonic() > deadline:
+            if float(self._monotonic()) >= deadline:
                 return None, "timeout"
-            params = {
-                "q": "trashed = false and 'me' in owners",
+            params: Dict[str, str] = {
+                "q": "trashed = false",
                 "fields": "nextPageToken,files(id,name,mimeType,size,parents)",
                 "pageSize": "1000",
                 "spaces": "drive",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
             }
             if page_token:
                 params["pageToken"] = page_token
             qs = urllib.parse.urlencode(params)
             try:
-                data = self._request_json("GET", f"{DRIVE_API_BASE}/files?{qs}")
-            except DriveSyncError:
+                data = self._request_json("GET", f"{DRIVE_API_BASE}/files?{qs}", deadline=deadline)
+            except DriveSyncError as exc:
+                if exc.kind == "timeout" or float(self._monotonic()) >= deadline:
+                    return None, "timeout"
                 return None, "error"
+            if float(self._monotonic()) >= deadline:
+                return None, "timeout"
             batch = data.get("files") or []
             items.extend(batch)
             if len(items) > max_entries:
@@ -1204,29 +1281,39 @@ class DriveV3Client:
 
         by_id: Dict[str, Dict[str, Any]] = {str(it["id"]): it for it in items if isinstance(it, dict) and it.get("id")}
         path_cache: Dict[str, Optional[str]] = {}
+        visiting: Set[str] = set()
 
         def _build_rel(fid: str, depth: int = 0) -> Optional[str]:
             if fid in path_cache:
                 return path_cache[fid]
-            if depth > 64 or fid not in by_id:
+            if depth > 64 or fid in visiting or fid not in by_id:
                 return None
             it = by_id[fid]
             name = str(it.get("name") or "").strip("/")
             if not name:
                 path_cache[fid] = None
                 return None
-            parents = it.get("parents") or []
+            parents = [str(p) for p in (it.get("parents") or []) if p]
             if not parents:
-                path_cache[fid] = name
-                return name
-            pid = str(parents[0])
-            if pid == real_root_id or pid == "root":
-                path_cache[fid] = name
-                return name
-            p_rel = _build_rel(pid, depth + 1)
-            rel = f"{p_rel}/{name}" if p_rel else name
-            path_cache[fid] = rel
-            return rel
+                # 无父目录的孤立/外部「与我共享」条目不属于当前 My Drive 根目录树，直接排除
+                path_cache[fid] = None
+                return None
+            visiting.add(fid)
+            try:
+                for pid in parents:
+                    if pid in root_ids:
+                        path_cache[fid] = name
+                        return name
+                for pid in parents:
+                    p_rel = _build_rel(pid, depth + 1)
+                    if p_rel:
+                        rel = f"{p_rel}/{name}"
+                        path_cache[fid] = rel
+                        return rel
+                path_cache[fid] = None
+                return None
+            finally:
+                visiting.discard(fid)
 
         out_all: List[Dict[str, Any]] = []
         for it in items:
@@ -1241,6 +1328,8 @@ class DriveV3Client:
             except (TypeError, ValueError):
                 sz = 0
             out_all.append({"Path": rel, "Name": str(it.get("name") or ""), "Size": sz, "IsDir": is_dir})
+        if float(self._monotonic()) >= deadline:
+            return None, "timeout"
         return out_all, None
 
     def download_bytes(self, file_id: str) -> bytes:

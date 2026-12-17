@@ -95,12 +95,13 @@ class FakeDriveState:
             out["md5Checksum"] = hashlib.md5(data).hexdigest()
         return out
 
-    def add_folder(self, parent_id: str, name: str) -> str:
+    def add_folder(self, parent_id: str, name: str, *, owner: str = "me") -> str:
         with self.lock:
             fid = self._new_id("dir")
             self.items[fid] = {
                 "id": fid, "name": name, "mimeType": CDS.FOLDER_MIME,
-                "parents": [parent_id], "trashed": False, "modifiedTime": self._next_mtime(), "data": b"",
+                "parents": [parent_id] if parent_id else [], "trashed": False,
+                "modifiedTime": self._next_mtime(), "data": b"", "owner": owner,
             }
             return fid
 
@@ -114,12 +115,13 @@ class FakeDriveState:
             }
             return fid
 
-    def add_file(self, parent_id: str, name: str, data: bytes, *, mtime: Optional[str] = None) -> str:
+    def add_file(self, parent_id: str, name: str, data: bytes, *, mtime: Optional[str] = None, owner: str = "me") -> str:
         with self.lock:
             fid = self._new_id("file")
             self.items[fid] = {
                 "id": fid, "name": name, "mimeType": "application/octet-stream",
-                "parents": [parent_id], "trashed": False, "modifiedTime": mtime or self._next_mtime(), "data": data,
+                "parents": [parent_id] if parent_id else [], "trashed": False,
+                "modifiedTime": mtime or self._next_mtime(), "data": data, "owner": owner,
             }
             return fid
 
@@ -207,11 +209,13 @@ class FakeDriveState:
             q = (qs.get("q") or [""])[0]
             m_p = re.search(r"'([^']+)' in parents", q)
             m_n = re.search(r"name = '([^']+)'", q)
+            only_me = "'me' in owners" in q
             pid = m_p.group(1) if m_p else ""
             want_name = m_n.group(1) if m_n else None
             all_rows = [
                 self.meta_of(it) for it in self.items.values()
                 if not it.get("trashed")
+                and (not only_me or it.get("owner", "me") == "me")
                 and (not pid or pid in (it.get("parents") or []))
                 and (want_name is None or it.get("name") == want_name)
             ]
