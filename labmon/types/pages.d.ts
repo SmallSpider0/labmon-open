@@ -56,6 +56,11 @@ declare global {
   function aiOnboardPrompt(base: string, entry?: string, opts?: Record<string, any>): string;
   function aiPromptBox(opts?: Record<string, any>): string;
   function waitingTable(w: any[], showHost: boolean, opts?: any): string;
+  function poolQueueView(p: any): {items: any[]; total: number; hasMore: boolean; loading: boolean; err: string | null; needSync: boolean};
+  function syncPoolQueueMore(pid: string): void;
+  function loadPoolQueueMore(pid: string, opts?: {foldKey?: string; sync?: boolean}): Promise<boolean>;
+  const POOL_Q_MORE: Record<string, any>;
+  let OCC_PLAN: any;
   function colabPoolDriveSec(pool: any, opts?: any): string;
   function colabEditWeightInput(el: HTMLInputElement, rerender?: boolean): void;
   function colabRankReasonMeta(reason: string | null | undefined): {label: string; tone: string; desc: string} | null;

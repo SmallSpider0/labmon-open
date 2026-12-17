@@ -116,17 +116,18 @@ class PoolTimelineTest(UnitBase, SmallTest):
         self.assertEqual([(r["n"], r["st"]) for rows in occ.values() for r in rows], [("claimed", "run")])
 
     def test_bounded_earliest_intervals(self):
-        from labmon import overview as O, pool
+        # #1253：timeline_plan 取消 120 条硬上限，全量有序投影全部有效推演时段（含 250+ 短任务之后的晚开跑多卡任务）
+        from labmon import overview as O
         hs = self.entries([row("seed", 10)])
         lane = hs[0]["status"]["plan"]["lanes"][0]
         seed = lane["jobs"][0]
         lane["jobs"] = [dict(seed, name=f"job_{i}", t0=T + i, t1=T + i + 600) for i in reversed(range(3000))]
         occ = O.occupancy(hs, [], T)
-        self.assertEqual([r["n"] for r in occ[seed["host"]]], [f"job_{i}" for i in range(pool.POOL_QUEUE_ITEMS_MAX)])
+        self.assertEqual([r["n"] for r in occ[seed["host"]]], [f"job_{i}" for i in range(3000)])
         for j in lane["jobs"]:
             j["gpus"] = []
         occ_fb = O.occupancy(hs, [], T)
-        self.assertEqual([r["n"] for r in occ_fb["pool:a100"]], [f"job_{i}" for i in range(pool.POOL_QUEUE_ITEMS_MAX)])
+        self.assertEqual([r["n"] for r in occ_fb["pool:a100"]], [f"job_{i}" for i in range(3000)])
 
     def test_des_multi_gpu_cpu_and_cross_host_card_index(self):
         # 推演机 a 仅 1 卡，目标机 b 有 3 卡（卡 0 忙，卡 1/2 空）：单卡/多卡/纯 CPU/占位任务输出目标机物理卡号且不污染推演机 a

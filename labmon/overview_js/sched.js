@@ -2308,17 +2308,19 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const rfKey = `racks:${p.id}`, rfOpen = poolRacksIsOpen(p.id) ? " open" : "";
   const racksHtml = `<details class="dfold pool-racks-fold" data-pfold="${esc(rfKey)}"${rfOpen}><summary><b>各主机与每张卡明细</b><span class="sm mut num">在线 ${p.online}/${p.total} 台 · 共 ${p.gpus} 卡 · 空 ${p.free_gpus} 卡</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary><div class="pool-racks-body">${racksRaw}</div></details>`;
   const q = p.queue || {};
-  const qItems = Array.isArray(q.items) ? q.items : [];
-  const qTotal = q.items_total ?? qItems.length;
+  const pqv = poolQueueView(p);
+  if (pqv.needSync) syncPoolQueueMore(p.id);
+  const qItems = pqv.items;
+  const qTotal = pqv.total;
   const qOther = qItems.filter(isOtherJob).length, qOwn = qItems.length - qOther;
-  const qTrunc = !!(q.items_truncated || qTotal > qItems.length);
+  const qTrunc = !!(pqv.hasMore || qTotal > qItems.length);
   const qCntText = qOther > 0
     ? (qTrunc ? `共 ${qTotal}（仅显示前 ${qItems.length}：本人 ${qOwn} / 他人 ${qOther}）` : `共 ${qTotal} · 本人 ${qOwn} / 他人 ${qOther}`)
     : (qTrunc ? `共 ${qTotal}（仅显示前 ${qItems.length}）` : `共 ${qTotal}`);
   let queueHtml = "";
   if (qItems.length) {
     const qRows = qItems.map(item => ({...item, h: item.host ? (hostsById.get(item.host) || {id: item.host, label: item.host}) : null, pool_id: p.id, pool_label: p.label}));
-    const qMeta = qTrunc ? {truncatedPools: [{id: p.id, label: p.label || p.id, shown: qItems.length, total: qTotal}]} : null;
+    const qMeta = qTrunc ? {truncatedPools: [{id: p.id, label: p.label || p.id, shown: qItems.length, total: qTotal, canLoadMore: true, loading: pqv.loading, err: pqv.err}]} : null;
     queueHtml = `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">排队中</span><span class="badge b-mute pq-cnt num">${esc(qCntText)}</span><span class="sp"></span><span class="sm mut">${esc(poolQueueText({queue: q}))}</span></div>`
       + waitingTable(qRows, true, {fold: true, limit: 5, keyPrefix: "pq:" + p.id, flat: true, poolRank: true, waitMeta: qMeta}) + `</div>`;
   } else if (q.lists || q.backlog) {

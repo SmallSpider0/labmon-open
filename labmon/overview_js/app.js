@@ -890,6 +890,8 @@ document.addEventListener("click", e => {
   }
   const tko = e.target.closest?.("[data-tkopen]");
   if (tko) { const f = ST.get("cardOpen", {}), k = "tk:" + tko.dataset.tkopen; f[k] = !f[k]; ST.set("cardOpen", f); return render(false); }   // 总览任务卡折起的行（#605）
+  const pqm = e.target.closest?.("[data-pqmore]");
+  if (pqm) { loadPoolQueueMore(pqm.dataset.pqmore, {foldKey: pqm.dataset.pqkey || ""}); return; }   // 共有池等待表按需分页加载更多（#1253）
   const plb = e.target.closest?.("[data-pl]");
   if (plb) { if (!plb.disabled) poolAct(plb.dataset.pl, plb.dataset); return; }
   const dm = e.target.closest?.("[data-dem]");
@@ -1058,7 +1060,8 @@ async function collectNow(fresh) {
     return;
   }
   return triggerAsyncCollect(fresh, () => render(false), signal => {
-    OCC_FULL.errGen = null; DISK_DET.errGen = null;
+    OCC_FULL.errGen = null; OCC_PLAN.errGen = null; DISK_DET.errGen = null;
+    for (const v of Object.values(POOL_Q_MORE)) { v.err = null; v.syncErrGen = null; }
     for (const v of Object.values(HSER)) v.errGen = null;
     for (const v of Object.values(PSER)) v.errGen = null;
     return poll(signal);

@@ -29,7 +29,7 @@ from tests.sizes import MediumTest, SmallTest
 def _clear_all_resp_caches() -> None:
     caches = (
         SV._OVERVIEW_CACHE, SV._PROJ_SNAP_CACHE, SV._HTML_CACHE, SV._RECORDS_CACHE,
-        SV._EVENTS_RESP_CACHE, SV._HOST_SERIES_CACHE, SV._POOL_SERIES_CACHE, SV._OVERVIEW_OCC_CACHE, SV._DISK_DETAIL_CACHE,
+        SV._EVENTS_RESP_CACHE, SV._HOST_SERIES_CACHE, SV._POOL_SERIES_CACHE, SV._POOL_QUEUE_CACHE, SV._OVERVIEW_OCC_CACHE, SV._DISK_DETAIL_CACHE,
     )
     with SV._RESP_CACHE_LOCK:
         for c in caches:

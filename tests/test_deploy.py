@@ -1900,7 +1900,7 @@ class DiagTest(MediumTest):
             DK._VIEW_CACHE.clear()
         with SV._RESP_CACHE_LOCK:
             for attr in ("_OVERVIEW_CACHE", "_PROJ_SNAP_CACHE", "_HTML_CACHE", "_RECORDS_CACHE",
-                         "_EVENTS_RESP_CACHE", "_HOST_SERIES_CACHE", "_POOL_SERIES_CACHE", "_OVERVIEW_OCC_CACHE", "_DISK_DETAIL_CACHE"):
+                         "_EVENTS_RESP_CACHE", "_HOST_SERIES_CACHE", "_POOL_SERIES_CACHE", "_POOL_QUEUE_CACHE", "_OVERVIEW_OCC_CACHE", "_DISK_DETAIL_CACHE"):
                 getattr(SV, attr).clear()
 
     def _assert_top_files(self, root, ov, td):

@@ -2215,10 +2215,18 @@ const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empt
 
 // 任务卡里的占用时间线（common.js 的时间线引擎）：每台主机每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色。已跑的是工作台存的用量记录，往后是 worker 推演（overview.occupancy）。
 // TLH 是 tasksCard 定的这次画哪些主机；render 之后调；TL_POOL 记总览时间线按算力池筛选的当前组（"" 全部、"__other__" 未入池、或 pool_id）
-// HTTP 轻量化视图（D.occ_days = 2，#528）默认秒画近 48h；切到 7 天/全部或左拖超出 42h 时按需 etagFetch 拉取 api/overview/occ.json?days=7 并局部重绘
+// HTTP 轻量化视图（D.occ_days = 2，#528）默认秒画近 48h 历史 + 未来 12h 全量推演（#1253）；
+// 切到 7 天/全部或左拖超出 42h 时按需 etagFetch 拉取 api/overview/occ.json?days=7；
+// 右拖/缩放或切到 24 小时/7 天/全部超出 D.occ_plan_until 时按严格互斥视窗增量流式拉取未来推演并合并重绘（零条数上限）
 const isCpuOcc = x => !x.g || !x.g.length;
+const OCC_PLAN_STEPS_H = [36, 84, 168];
 let TLH = null, TL_POOL = "";
-let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null};
+let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null, planComplete: false};
+let OCC_PLAN = {
+  chunks: [], untilH: 0, until: 0, more: false, end: null, gen: null,
+  inflightH: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null,
+  merged: null, mergedBase: null, mergedKey: "",
+};
 function occNeedDays() {
   const base = D.occ_days;
   if (base == null || base >= 7) return base || 7;
@@ -2229,11 +2237,89 @@ function occNeedDays() {
   const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
   return mode === "week" || mode === "all" ? 7 : base;
 }
+function occBasePlanHours() {
+  if (!D.occ_plan_more) return Infinity;
+  const pu = finiteNum(D.occ_plan_until), gen = finiteNum(D.generated);
+  if (pu == null || gen == null) return Infinity;
+  return Math.max(1, Math.round((pu - gen) / 3600));
+}
+function occCoveredPlanH() {
+  const baseH = occBasePlanHours();
+  if (!Number.isFinite(baseH)) return Infinity;
+  if (OCC_FULL.occ && OCC_FULL.planComplete && OCC_FULL.gen === D.generated) return Infinity;
+  if (OCC_PLAN.gen === D.generated && OCC_PLAN.untilH > baseH) {
+    return OCC_PLAN.more ? OCC_PLAN.untilH : Infinity;
+  }
+  return baseH;
+}
+function occNeedPlanH() {
+  const baseH = occBasePlanHours();
+  if (!Number.isFinite(baseH)) return baseH;
+  const now = finiteNum(D.generated);
+  if (now == null) return baseH;
+  const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
+  if (!TL.v && mode === "all") return Infinity;
+  let t0 = now, t1 = now;
+  if (TL.v) {
+    t0 = now + TL.v.a;
+    t1 = now + TL.v.b;
+  } else if (mode === "day" || mode === "week") {
+    const win = TL_WIN[mode];
+    t0 = now + win[1] * 3600;
+    t1 = now + win[2] * 3600;
+  } else {
+    const r = tlRange();
+    t0 = r.t0; t1 = r.t1;
+  }
+  const margin = Math.max(3600, (t1 - t0) * 0.25);
+  const aheadH = Math.ceil((t1 + margin - now) / 3600);
+  if (aheadH <= baseH) return baseH;
+  const planEnd = finiteNum(OCC_PLAN.end) ?? finiteNum(D.occ_plan_end);
+  const step = OCC_PLAN_STEPS_H.find(h => h >= aheadH);
+  if (!step || (planEnd != null && now + step * 3600 >= planEnd)) return Infinity;
+  return step;
+}
+function occMergePlan(baseOcc) {
+  if (!OCC_PLAN.chunks.length) return baseOcc;
+  const mKey = `${OCC_PLAN.gen}|${OCC_PLAN.chunks.length}|${OCC_PLAN.until}`;
+  if (OCC_PLAN.merged && OCC_PLAN.mergedBase === baseOcc && OCC_PLAN.mergedKey === mKey) return OCC_PLAN.merged;
+  let minFrom = Infinity, maxUntil = -Infinity;
+  for (const ch of OCC_PLAN.chunks) {
+    if (ch.from < minFrom) minFrom = ch.from;
+    if (ch.until > maxUntil) maxUntil = ch.until;
+  }
+  const keys = new Set(Object.keys(baseOcc || {}));
+  for (const ch of OCC_PLAN.chunks) for (const k of Object.keys(ch.occ || {})) keys.add(k);
+  const out = {};
+  for (const hid of keys) {
+    const baseList = baseOcc[hid] || [];
+    const kept = [];
+    for (const x of baseList) {
+      if (x && x.pinned && x.st === "plan" && typeof x.t0 === "number" && x.t0 >= minFrom && x.t0 < maxUntil) continue;
+      kept.push(x);
+    }
+    for (const ch of OCC_PLAN.chunks) {
+      const add = ch.occ?.[hid];
+      if (add?.length) for (const x of add) kept.push(x);
+    }
+    out[hid] = kept;
+  }
+  OCC_PLAN.merged = out;
+  OCC_PLAN.mergedBase = baseOcc;
+  OCC_PLAN.mergedKey = mKey;
+  return out;
+}
 function occSource() {
   const base = D.occ_days;
-  if (base == null || base >= 7) return D.occ || {};
-  if (OCC_FULL.occ && OCC_FULL.days > base && (OCC_FULL.gen === D.generated || occNeedDays() > base)) return OCC_FULL.occ;
-  return D.occ || {};
+  let src = D.occ || {};
+  if (base != null && base < 7 && OCC_FULL.occ && OCC_FULL.days > base && (OCC_FULL.gen === D.generated || occNeedDays() > base)) {
+    src = OCC_FULL.occ;
+    if (OCC_FULL.planComplete && OCC_FULL.gen === D.generated) return src;
+  }
+  if (OCC_PLAN.chunks.length && (OCC_PLAN.gen === D.generated || occNeedPlanH() > occBasePlanHours())) {
+    return occMergePlan(src);
+  }
+  return src;
 }
 const occOf = hid => occSource()[hid] || [];
 function loadOverviewOcc(days = 7, {force = false} = {}) {
@@ -2259,9 +2345,11 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       }
       OCC_FULL.occ = res.body?.occ || {};
       OCC_FULL.days = res.body?.days || reqDays;
+      OCC_FULL.planComplete = res.body?.plan_more === false;
       OCC_FULL.gen = gen;
       OCC_FULL.err = null;
       OCC_FULL.errGen = null;
+      OCC_PLAN.merged = null;
       return true;
     } catch (e) {
       if (seq === OCC_FULL.req) {
@@ -2276,18 +2364,88 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
   OCC_FULL.prom = p;
   return p;
 }
-function ensureOverviewOcc() {
-  const base = D.occ_days;
-  if (!LIVE || base == null || base >= 7 || !TLH) return;     // 拖着往前看超出已取的 48 小时时也马上去取（#650），不等松手
-  const need = occNeedDays();
-  if (need <= base) return;
+function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
+  const baseH = occBasePlanHours();
+  if (!LIVE || !Number.isFinite(baseH)) return Promise.resolve(false);
+  const reqH = Number.isFinite(targetH) ? Math.max(baseH + 1, Math.ceil(targetH)) : Infinity;
   const gen = D.generated;
-  if (OCC_FULL.occ && OCC_FULL.days >= need && OCC_FULL.gen === gen) return;
-  if (OCC_FULL.err && OCC_FULL.errGen === gen) return;
-  if (OCC_FULL.prom && OCC_FULL.inflight >= need && OCC_FULL.reqGen === gen) return;
-  loadOverviewOcc(need).then(changed => {
-    if ((changed || OCC_FULL.err) && TLH) drawTimeline();     // 拖着时也马上画上（#650）
-  });
+  if (!force && OCC_PLAN.prom && OCC_PLAN.inflightH >= reqH && OCC_PLAN.reqGen === gen) return OCC_PLAN.prom;
+  const sameGen = OCC_PLAN.gen === gen && OCC_PLAN.chunks.length > 0 && OCC_PLAN.untilH > baseH;
+  const fromH = sameGen ? OCC_PLAN.untilH : baseH;
+  if (sameGen && fromH >= reqH) return Promise.resolve(false);
+  const qs = Number.isFinite(reqH)
+    ? `plan_only=1&plan_from_h=${fromH}&plan_until_h=${reqH}`
+    : `plan_only=1&plan_from_h=${fromH}`;
+  const key = `occ-plan:${fromH}:${Number.isFinite(reqH) ? reqH : "all"}`;
+  if (!sameGen) etagClear(key);
+  const seq = ++OCC_PLAN.req;
+  const hadHint = !OCC_PLAN.chunks.length || !!OCC_PLAN.err;
+  OCC_PLAN.inflightH = reqH;
+  OCC_PLAN.reqGen = gen;
+  const p = (async () => {
+    try {
+      const res = await etagFetch(`api/overview/occ.json?${qs}`, key, {retry: true});
+      if (seq !== OCC_PLAN.req) return false;
+      if (res.notModified) {
+        OCC_PLAN.gen = gen;
+        OCC_PLAN.err = null;
+        OCC_PLAN.errGen = null;
+        return hadHint;
+      }
+      const body = res.body || {};
+      const chunkFrom = finiteNum(body.plan_from) ?? ((finiteNum(D.generated) || 0) + fromH * 3600);
+      const chunkUntil = finiteNum(body.plan_until) ?? Infinity;
+      const chunk = {from: chunkFrom, until: chunkUntil, occ: body.occ || {}};
+      OCC_PLAN.chunks = sameGen ? [...OCC_PLAN.chunks, chunk] : [chunk];
+      OCC_PLAN.more = !!body.plan_more;
+      OCC_PLAN.untilH = OCC_PLAN.more && Number.isFinite(reqH) ? reqH : Infinity;
+      OCC_PLAN.until = OCC_PLAN.more ? chunkUntil : Infinity;
+      const pe = finiteNum(body.plan_end);
+      if (pe != null) OCC_PLAN.end = pe;
+      OCC_PLAN.gen = gen;
+      OCC_PLAN.err = null;
+      OCC_PLAN.errGen = null;
+      OCC_PLAN.merged = null;
+      return true;
+    } catch (e) {
+      if (seq === OCC_PLAN.req) {
+        OCC_PLAN.err = e.message || String(e);
+        OCC_PLAN.errGen = gen;
+      }
+      return false;
+    } finally {
+      if (seq === OCC_PLAN.req) { OCC_PLAN.inflightH = 0; OCC_PLAN.prom = null; }
+    }
+  })();
+  OCC_PLAN.prom = p;
+  return p;
+}
+function ensureOverviewOcc() {
+  if (!LIVE || !TLH) return;     // 拖着往前或往后看超出首屏覆盖窗时立刻按需拉取（#650/#1253），不等松手
+  const gen = D.generated;
+  const base = D.occ_days;
+  if (base != null && base < 7) {
+    const need = occNeedDays();
+    if (need > base
+        && !(OCC_FULL.occ && OCC_FULL.days >= need && OCC_FULL.gen === gen)
+        && !(OCC_FULL.err && OCC_FULL.errGen === gen)
+        && !(OCC_FULL.prom && OCC_FULL.inflight >= need && OCC_FULL.reqGen === gen)) {
+      loadOverviewOcc(need).then(changed => {
+        if ((changed || OCC_FULL.err) && TLH) drawTimeline();     // 拖着时也马上画上（#650）
+      });
+    }
+  }
+  const baseH = occBasePlanHours();
+  if (Number.isFinite(baseH)) {
+    const needH = occNeedPlanH();
+    if (needH > occCoveredPlanH()
+        && !(OCC_PLAN.err && OCC_PLAN.errGen === gen)
+        && !(OCC_PLAN.prom && OCC_PLAN.inflightH >= needH && OCC_PLAN.reqGen === gen)) {
+      loadOverviewOccPlan(needH).then(changed => {
+        if ((changed || OCC_PLAN.err) && TLH) drawTimeline();
+      });
+    }
+  }
 }
 function tlVisiblePools(poolFilter = "") {
   if (poolFilter === "__other__") return [];
@@ -2300,8 +2458,8 @@ function tlOccItems(tlh) {
   return [...hOcc, ...tlVisiblePools(TL_POOL).flatMap(p => occOf(p.host_id))];
 }
 tlInit({get: (k, d) => ST.get("ov" + k, d), set: (k, v) => ST.set("ov" + k, v), now: () => D.generated, draw: () => drawTimeline(),
-  all: () => { const hs = TLH?.hs || [], xs = tlOccItems(TLH);     // 「全部」也包住主机到期截止线与池待领未来排队时段
-    return tlSpan(xs.map(x => x.t0), [...xs.map(x => occEnd(x, D.generated)), ...hs.map(h => expiryOf(h, D.generated)?.t).filter(Boolean)]); },
+  all: () => { const hs = TLH?.hs || [], xs = tlOccItems(TLH), pe = finiteNum(OCC_PLAN.end) ?? finiteNum(D.occ_plan_end);     // 「全部」也包住主机到期截止线、池待领与未拉取最远推演终点（#1253）
+    return tlSpan(xs.map(x => x.t0), [...xs.map(x => occEnd(x, D.generated)), ...hs.map(h => expiryOf(h, D.generated)?.t).filter(Boolean), ...(pe != null ? [pe] : [])]); },
   near: () => tlOccItems(TLH).map(x => [x.t0, occEnd(x, D.generated), x.st === "run" || x.st === "plan"])});
 function tlPoolWaitRowObj(p, sep, grp, inWin) {
   const {xs, lay} = occPoolRows(occOf(p.host_id));
@@ -2372,7 +2530,9 @@ function drawTimeline() {
       : TLH.showHost && canHideIdle && hideIdle && hiddenIdle > 0
       ? `<span class="sm mut">已隐藏 ${hiddenIdle} 张空闲卡（可在「显示 ▾」展开）</span>` : "";
     const occHint = OCC_FULL.inflight > 0 && !OCC_FULL.occ ? `<span class="sm mut">加载 7 天历史中…</span>`
-      : OCC_FULL.err && !OCC_FULL.occ && occNeedDays() > (D.occ_days || 7) ? `<span class="sm mut">7 天历史取不到</span>` : "";
+      : OCC_PLAN.inflightH > 0 ? `<span class="sm mut">加载更多未来排队中…</span>`
+      : OCC_FULL.err && !OCC_FULL.occ && occNeedDays() > (D.occ_days || 7) ? `<span class="sm mut">7 天历史取不到</span>`
+      : OCC_PLAN.err && occNeedPlanH() > occCoveredPlanH() ? `<span class="sm mut">未来排队取不到</span>` : "";
     const h = pflt + idleBtn + occHint;
     if (ctl._tlh !== h) ctl.innerHTML = ctl._tlh = h;     // 拖着时每帧都画：没变不写
   }
@@ -2613,7 +2773,147 @@ function jobDetail(j) {
     + `<div class="row wrap sm" style="margin-top:6px;gap:8px">${ltBtn}${visibleProject(j.link) ? `<a href="#/p/${encodeURIComponent(j.link)}">在项目页看 →</a>` : ""}</div>`;
 }
 
-// 总览页排队汇总与池级去重（唯一实现，#859）：共有池成员机优先消费后端去重且融合积压的 pool.queue.items，
+// 共有算力池等待表按需分页加载状态（总览页与算力池页共用，#1253）：
+// 每池首屏沿用 /overview.json 的前 120 条，用户点击「加载更多」后经 /api/pool/<id>/queue.json 增量追加到底；
+// 快照刷新时保留已载入条数并静默续拉同步，不突然塌缩回首屏。
+const POOL_Q_PAGE = 120;
+const POOL_Q_MORE = Object.create(null);
+
+function poolQueueView(p) {
+  const baseItems = Array.isArray(p?.queue?.items) ? p.queue.items : [];
+  const rawTotal = Number(p?.queue?.items_total);
+  const baseTotal = Number.isFinite(rawTotal) && rawTotal > baseItems.length ? rawTotal : baseItems.length;
+  const baseTrunc = baseTotal > baseItems.length || !!p?.queue?.items_truncated;
+  const pid = p?.id;
+  const st = pid ? POOL_Q_MORE[pid] : null;
+  if (!st) {
+    return {items: baseItems, total: baseTotal, hasMore: baseTrunc, loading: false, err: null, needSync: false};
+  }
+  if (!baseTrunc && !st.loading) {
+    delete POOL_Q_MORE[pid];
+    return {items: baseItems, total: baseTotal, hasMore: false, loading: false, err: null, needSync: false};
+  }
+  const gen = D.generated;
+  if (st.gen === gen) {
+    const items = st.items.length ? [...baseItems, ...st.items] : baseItems;
+    const total = Math.max(st.total || baseTotal, items.length);
+    const hasMore = items.length < total && (st.hasMore !== false);
+    return {items, total, hasMore, loading: !!st.loading, err: st.err || null, needSync: false};
+  }
+  // 快照已刷新但用户之前加载过更多页：先展示上次合并结果防塌缩，再由调用方触发静默同步
+  const items = st.items.length ? [...baseItems, ...st.items] : baseItems;
+  const total = Math.max(baseTotal, items.length);
+  const hasMore = items.length < total;
+  const needSync = LIVE && st.wantCount > baseItems.length && !st.loading && st.syncErrGen !== gen;
+  return {items, total, hasMore, loading: !!st.loading, err: st.err || null, needSync};
+}
+
+function _mergePoolQueueMeta(body) {
+  if (!body || typeof body !== "object") return;
+  if (body.colors && typeof body.colors === "object") {
+    D.colors = D.colors || {};
+    for (const [k, v] of Object.entries(body.colors)) if (!(k in D.colors)) D.colors[k] = v;
+  }
+  if (body.proj_meta && typeof body.proj_meta === "object") {
+    D.proj_meta = D.proj_meta || {};
+    for (const [k, v] of Object.entries(body.proj_meta)) if (!(k in D.proj_meta)) D.proj_meta[k] = v;
+  }
+}
+
+function loadPoolQueueMore(pid, {foldKey = "", sync = false} = {}) {
+  if (!LIVE || !pid) return Promise.resolve(false);
+  const p = (D.pool?.pools || []).find(x => x && x.id === pid);
+  if (!p) return Promise.resolve(false);
+  const baseItems = Array.isArray(p.queue?.items) ? p.queue.items : [];
+  const baseLen = baseItems.length;
+  const gen = D.generated;
+  let st = POOL_Q_MORE[pid];
+  if (!st) {
+    st = POOL_Q_MORE[pid] = {items: [], total: Number(p.queue?.items_total) || baseLen, hasMore: true, gen, wantCount: baseLen, loading: false, err: null, req: 0, prom: null, syncErrGen: null};
+  }
+  if (foldKey && !sync) {
+    const f = ST.get("cardOpen", {});
+    f["tk:" + foldKey] = true;
+    ST.set("cardOpen", f);
+  }
+  if (st.loading && st.prom && (sync || st.gen === gen)) return st.prom;
+  const seq = ++st.req;
+  st.loading = true;
+  st.err = null;
+  if (!sync) render(false);
+  const prom = (async () => {
+    try {
+      const sameGen = !sync && st.gen === gen;
+      if (sameGen) {
+        const offset = baseLen + st.items.length;
+        const limit = POOL_Q_PAGE;
+        st.wantCount = Math.max(st.wantCount || baseLen, offset + limit);
+        const key = `pq:${pid}:${offset}:${limit}`;
+        const res = await etagFetch(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${offset}&limit=${limit}`, key, {retry: true});
+        if (seq !== st.req) return false;
+        const body = res.body || {};
+        _mergePoolQueueMeta(body);
+        const got = Array.isArray(body.items) ? body.items : [];
+        if (got.length) st.items = [...st.items, ...got];
+        const tot = Number(body.total);
+        if (Number.isFinite(tot) && tot >= 0) st.total = tot;
+        st.hasMore = !!body.has_more;
+        st.gen = gen;
+        st.syncErrGen = null;
+        return true;
+      }
+      // 跨快照静默刷新或首次从头续拉：拉取 [baseLen, wantCount) 区间保持已展开条数不塌缩
+      const targetExtra = Math.max(POOL_Q_PAGE, (st.wantCount || baseLen + POOL_Q_PAGE) - baseLen);
+      const collected = [];
+      let curOff = baseLen;
+      let total = Number(p.queue?.items_total) || baseLen;
+      let hasMore = false;
+      while (collected.length < targetExtra) {
+        const lim = Math.min(500, targetExtra - collected.length);
+        const key = `pq:${pid}:${curOff}:${lim}`;
+        etagClear(key);
+        const res = await etagFetch(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${curOff}&limit=${lim}`, key, {retry: true});
+        if (seq !== st.req) return false;
+        const body = res.body || {};
+        _mergePoolQueueMeta(body);
+        const got = Array.isArray(body.items) ? body.items : [];
+        for (const row of got) collected.push(row);
+        const tot = Number(body.total);
+        if (Number.isFinite(tot) && tot >= 0) total = tot;
+        hasMore = !!body.has_more;
+        if (!got.length || !hasMore) break;
+        curOff += got.length;
+      }
+      st.items = collected;
+      st.total = total;
+      st.hasMore = hasMore;
+      st.gen = gen;
+      st.syncErrGen = null;
+      return true;
+    } catch (e) {
+      if (seq === st.req) {
+        st.err = e.message || String(e);
+        if (sync) st.syncErrGen = gen;
+      }
+      return false;
+    } finally {
+      if (seq === st.req) {
+        st.loading = false;
+        st.prom = null;
+        render(false);
+      }
+    }
+  })();
+  st.prom = prom;
+  return prom;
+}
+
+function syncPoolQueueMore(pid) {
+  if (!LIVE || !pid) return;
+  Promise.resolve().then(() => loadPoolQueueMore(pid, {sync: true}));
+}
+
+// 总览页排队汇总与池级去重（唯一实现，#859/#1253）：共有池成员机优先消费后端去重且融合积压的 pool.queue.items（含按需流式分页续页），
 // 其余非池主机保留单机 waiting；旧快照无 pool.queue.items 时按 (project, root, queue, name) 对池共享项兜底去重。
 function homeWaitingData(hs) {
   const hostMap = new Map((hs || []).map(h => [h.id, h]));
@@ -2639,8 +2939,10 @@ function homeWaitingData(hs) {
           if (lk) managedSharedLists.add(lk);
         }
       }
+      const pqv = poolQueueView(p);
+      if (pqv.needSync) syncPoolQueueMore(p.id);
       let shownTasks = 0, myShownTasks = 0;
-      for (const item of p.queue.items) {
+      for (const item of pqv.items) {
         if (isWaitTask(item)) {
           shownTasks++;
           if (!isOtherJob(item)) myShownTasks++;
@@ -2652,12 +2954,14 @@ function homeWaitingData(hs) {
         const h = item.host ? hostMap.get(item.host) || {id: item.host, label: item.host} : null;
         out.push({...item, h, pool_id: p.id, pool_label: p.label});
       }
-      const rawTotal = Number(p.queue.items_total);
-      const total = Number.isFinite(rawTotal) && rawTotal > shownTasks ? rawTotal : shownTasks;
-      const isTrunc = total > shownTasks || !!p.queue.items_truncated;
+      const total = pqv.total > shownTasks ? pqv.total : shownTasks;
+      const isTrunc = total > shownTasks || pqv.hasMore;
       if (isTrunc) {
         omitted += Math.max(0, total - shownTasks);
-        truncatedPools.push({id: p.id, label: p.label || p.id, shown: shownTasks, total});
+        truncatedPools.push({
+          id: p.id, label: p.label || p.id, shown: shownTasks, total,
+          canLoadMore: true, loading: pqv.loading, err: pqv.err,
+        });
       }
       const myQ = finiteNum(p.my_stat?.queued);
       if (myQ != null && myQ >= 0) {
@@ -2872,9 +3176,21 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const lnk = g.h ? ` · <a href="${esc(DH.host(g.h.id))}" data-drw="${esc(DH.host(g.h.id))}">看主机详情</a>` : "";
     const tr = g.poolId ? truncByPool.get(g.poolId) : null;
     const moreN = tr ? Math.max(0, tr.total - tr.shown) : 0;
-    const truncRow = tr && moreN > 0
-      ? `<tr class="m-empty tkmore" data-mk="ttr:${esc(tr.id)}"><td colspan="${cols}" class="sm mut">${esc(tr.label)} 共 ${tr.total} 条排队，当前列表仅显示前 ${tr.shown} 条明细（另有 ${moreN} 条未载入）${flat ? "" : ` · <a href="#/pool">查看算力池</a>`}</td></tr>`
-      : "";
+    let truncRow = "";
+    if (tr && moreN > 0) {
+      if (LIVE && tr.canLoadMore) {
+        const nextN = Math.min(POOL_Q_PAGE, moreN);
+        const poolLink = flat ? "" : ` · <a href="#/pool">查看算力池</a>`;
+        const body = tr.loading
+          ? `正在加载 ${esc(tr.label)} 更多排队（已载入 ${tr.shown} / 共 ${tr.total} 条）…`
+          : tr.err
+            ? `加载更多失败（${esc(tr.err)}） · <button class="lnk" type="button" data-pqmore="${esc(tr.id)}" data-pqkey="${esc(g.key)}">重试</button>${poolLink}`
+            : `<button class="lnk" type="button" data-pqmore="${esc(tr.id)}" data-pqkey="${esc(g.key)}">加载更多（已显示 ${tr.shown} / 共 ${tr.total} 条，再加载 ${nextN} 条）</button>${poolLink}`;
+        truncRow = `<tr class="m-empty tkmore" data-mk="ttr:${esc(tr.id)}"><td colspan="${cols}" class="sm mut">${body}</td></tr>`;
+      } else {
+        truncRow = `<tr class="m-empty tkmore" data-mk="ttr:${esc(tr.id)}"><td colspan="${cols}" class="sm mut">${esc(tr.label)} 共 ${tr.total} 条排队，当前列表仅显示前 ${tr.shown} 条明细（另有 ${moreN} 条未载入）${flat ? "" : ` · <a href="#/pool">查看算力池</a>`}</td></tr>`;
+      }
+    }
     return f.rows.map((x, i) => row(x, i)).join("") + tkMore(g.key, f, cols, what, lnk) + truncRow;
   };
   let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("排位顺序（悬停查看公平份额排位解释）")}>排位</th><th>任务</th>${showHost ? "<th>落机</th>" : ""}<th>状态</th><th class="r">已等</th><th ${tip("worker 推演（按同一套放行规则）预计开跑时刻")}>预计开跑</th></tr>`

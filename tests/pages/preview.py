@@ -50,6 +50,7 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "profiles": ("overview_profiles", "project", "records", "project_events"),     # #690 U2+S5：10 类全档案主机快照（含 caps / tags）
          "multigpu": ("overview_multigpu", "project_multigpu", "records", "project_events"),     # #889 PR3：多卡主机、模型并行、异构混池与 8 卡机预览
          "pool_timeline": ("overview_pool_timeline", "project_shared", "records", "project_events"),     # #1081：总览共享清单时间线（物理行池预计、池待领泳道、去重队列数与受阻提示）
+         "pool_backlog": ("overview_pool_backlog", "project_shared", "records", "project_events"),     # #1253：大积压共有算力池（260+ 多成员短任务 + 高排位 4 卡独占晚开跑任务，时间线视窗流式加载 + 等待表分页加载更多）
          "grab": ("overview_grab", "project", "records", "project_events"),     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
          "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
@@ -241,10 +242,22 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     orig_gemail = snap.get("_google_email")
     orig_qlogs = snap.get("_queue_logs")
     raw_snap = snap
+    use_lite = kind in ("lite", "pool_backlog")
     with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
         acc = U.access(ident, snap) if ident.role != "admin" else None
         ev_people = U._ProjectPeople(raw_snap, pm_mock) if ident.role != "admin" else None
-        snap, me = U.view(ident, snap, acc), U.me(ident, entry)
+        snap, me = U.view(ident, snap, acc, lite=use_lite), U.me(ident, entry)
+        if use_lite:
+            ov_api = out / "api" / "overview"
+            ov_api.mkdir(parents=True, exist_ok=True)
+            full_occ = U.view_occ(ident, raw_snap, days=7, acc=acc)
+            (ov_api / "occ_full.json").write_text(json.dumps(full_occ, ensure_ascii=False), encoding="utf-8")
+        for pid in pm_mock:
+            q_full = U.view_pool_queue(ident, raw_snap, pid, offset=0, limit=500, acc=acc)
+            if q_full is not None:
+                pdir = out / "api" / "pool" / str(pid)
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "queue_all.json").write_text(json.dumps(q_full, ensure_ascii=False), encoding="utf-8")
         listing = U.listing(directory=True) if ident.role == "admin" else None
         if listing is not None:
             listing["board"] = {"lan": "https://192.0.2.10:8443", "public": "https://board.example", "has_ca": True}
@@ -563,7 +576,145 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if u.path == self.prefix + "/api/overview/occ.json":
+            fp = Path(self.translate_path(self.prefix + "/api/overview/occ_full.json"))
+            if fp.is_file():
+                import math as _math
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                qs = {k: v[0] for k, v in parse_qs(u.query).items()}
+                plan_only = (qs.get("plan_only") or "").strip().lower() in ("1", "true", "yes")
+                gen = float(data.get("generated") or 0)
+                days = 7.0
+                if "days" in qs:
+                    try:
+                        dv = float(qs["days"])
+                        if _math.isfinite(dv):
+                            days = max(1.0, min(7.0, dv))
+                    except (ValueError, TypeError):
+                        pass
+                fh = None
+                if "plan_from_h" in qs:
+                    try:
+                        fh = max(0, min(720, int(_math.floor(float(qs["plan_from_h"])))))
+                    except (ValueError, TypeError):
+                        pass
+                uh = None
+                if "plan_until_h" in qs:
+                    try:
+                        uv = float(qs["plan_until_h"])
+                        if 0 < uv <= 720:
+                            uh = int(_math.ceil(uv))
+                    except (ValueError, TypeError):
+                        pass
+                eff_from = (gen + fh * 3600.0) if fh is not None else None
+                eff_until = (gen + uh * 3600.0) if uh is not None else None
+                since = None if plan_only else (gen - days * 86400.0)
+                out_occ: dict = {}
+                plan_more = False
+                plan_end = None
+                for hid, rows in (data.get("occ") or {}).items():
+                    kept = []
+                    for r in rows or []:
+                        st = r.get("st")
+                        is_plan = (st == "plan")
+                        if plan_only and not is_plan:
+                            continue
+                        if is_plan:
+                            t1 = r.get("t1")
+                            if isinstance(t1, (int, float)) and (plan_end is None or t1 > plan_end):
+                                plan_end = float(t1)
+                            t0 = r.get("t0")
+                            if eff_from is not None and isinstance(t0, (int, float)) and t0 < eff_from:
+                                continue
+                            if eff_until is not None and isinstance(t0, (int, float)) and t0 >= eff_until:
+                                plan_more = True
+                                continue
+                        elif since is not None and st not in ("run", "plan"):
+                            t1 = r.get("t1")
+                            if isinstance(t1, (int, float)) and t1 < since:
+                                continue
+                        kept.append(r)
+                    if not plan_only or kept:
+                        out_occ[hid] = kept
+                resp: dict = {"occ": out_occ, "generated": data.get("generated"), "plan_more": plan_more, "plan_end": plan_end}
+                if plan_only:
+                    resp["plan_only"] = True
+                else:
+                    resp["days"] = int(days) if days == int(days) else round(days, 3)
+                if eff_from is not None:
+                    resp["plan_from"] = eff_from
+                if eff_until is not None:
+                    resp["plan_until"] = eff_until
+                body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                etag = f'"preview-occ-{hashlib.sha256(body).hexdigest()[:12]}"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "private, no-cache")
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         pool_pfx = self.prefix + "/api/pool/"
+        if u.path.startswith(pool_pfx) and u.path.endswith("/queue.json"):
+            pid = u.path[len(pool_pfx):-len("/queue.json")]
+            if pid and "/" not in pid:
+                f_path = Path(self.translate_path(f"{pool_pfx}{pid}/queue_all.json"))
+                if f_path.is_file():
+                    data = json.loads(f_path.read_text(encoding="utf-8"))
+                    qs = {k: v[0] for k, v in parse_qs(u.query).items()}
+                    try:
+                        off = max(0, int(qs.get("offset") or 0))
+                        lim = max(1, min(500, int(qs.get("limit") or 120)))
+                    except ValueError:
+                        body = json.dumps({"error": "分页参数不合法"}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    all_items = list(data.get("items") or [])
+                    pf = (qs.get("project") or "").strip()
+                    if pf:
+                        all_items = [w for w in all_items if not w.get("other") and str(w.get("project") or "") == pf]
+                    page = all_items[off:off + lim]
+                    resp = {
+                        "pool_id": pid, "items": page, "total": len(all_items),
+                        "offset": off, "limit": lim, "has_more": (off + len(page)) < len(all_items),
+                        "generated": data.get("generated"),
+                    }
+                    if "colors" in data:
+                        resp["colors"] = data["colors"]
+                    if "proj_meta" in data:
+                        resp["proj_meta"] = data["proj_meta"]
+                    body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                    etag = f'"preview-pq-{pid}-{off}-{lim}-{hashlib.sha256(body).hexdigest()[:12]}"'
+                    if self.headers.get("If-None-Match") == etag:
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "private, no-cache")
+                    self.send_header("ETag", etag)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps({"error": "没有这个算力池或无权查看"}, ensure_ascii=False).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         if u.path.startswith(pool_pfx) and u.path.endswith("/series.json"):
             pid = u.path[len(pool_pfx):-len("/series.json")]
             if pid and "/" not in pid:

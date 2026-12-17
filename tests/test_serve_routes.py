@@ -305,6 +305,8 @@ class ServeGetMatrixTest(MediumTest):
             ("/api/disk", {"anon": 401, "alice": 200, "bob": 200, "admin": 200}),
             ("/api/disk/detail.json", {"anon": 401, "alice": 200, "bob": 200, "admin": 200}),
             ("/api/overview/occ.json?days=3", {"anon": 401, "alice": 200, "bob": 200, "admin": 200}),
+            ("/api/overview/occ.json?plan_only=1&plan_from_h=12", {"anon": 401, "alice": 200, "bob": 200, "admin": 200}),
+            ("/api/pool/no-such/queue.json", {"anon": 401, "alice": 404, "bob": 404, "admin": 404}),
             ("/api/host/h1/series.json", {"anon": 401, "alice": 200, "bob": 404, "admin": 200}),
             ("/api/avatar/nobody", {"anon": 401, "alice": 404, "admin": 404}),
             # 纯内网管理员 API

@@ -2248,7 +2248,12 @@ module.exports = function register(ctx) {
     has(homeTrunc, "/ 3001<small> 等</small>", "总览 KPI 应显示截断前池排队总数 3000 + 池外本地任务 1 = 3001（不得误显 13）");
     has(drw(CT, "#/kpi/work"), "明细显示前 13 条", "总览运行/排队抽屉应提示明细截断");
     has(homeTrunc, "等待 3001（仅显示前 13）", "总览 tasksCard 标题应显示截断前总数与明细条数");
-    has(homeTrunc, "共 3000 条排队，当前列表仅显示前 12 条明细（另有 2988 条未载入）", "总览等待表底部应展示池截断提示行");
+    has(homeTrunc, 'data-pqmore="shared"', "在线模式下总览等待表底部应展示可点击的加载更多按钮");
+    has(homeTrunc, "加载更多（已显示 12 / 共 3000 条，再加载 120 条）", "在线模式下总览等待表底部加载更多文案应含已显示、总数与下批条数");
+    const CTOff = mkCtx(ovSrc, ST, {hash: "#/", filename: "overview.js", protocol: "file:", me: ADMIN_ME});
+    const homeTruncOff = page(CTOff, "#/");
+    has(homeTruncOff, "共 3000 条排队，当前列表仅显示前 12 条明细（另有 2988 条未载入）", "离线静态快照等待表底部应安全降级保留原静态说明文案");
+    ok(!homeTruncOff.includes("data-pqmore"), "离线静态快照不得渲染不可点击的加载更多按钮");
     const STU = clone(SU);
     STU.pool.pools[0].queue.items_total = 3000;
     STU.pool.pools[0].queue.items_truncated = true;
@@ -3039,5 +3044,104 @@ module.exports = function register(ctx) {
     const dMulti = drw(C, "#/kpi/compute");
     clean(dMulti, "#1238 多池同时存在 drain_ts 与 drain_prep 的抽屉");
     has(dMulti, `剩 ${run(C, `dur(${8 * H})`)} · 另有待推演`, "poolDrainTs 与 poolDrainPrep 同时存在时须在副文案明示另有待推演");
+  });
+
+  t("overview", "#1253 总览时间线未来视窗流式加载与等待表按需分页加载更多", async () => {
+    const S = clone(OV);
+    S.occ_days = 2;
+    S.occ_plan_until = NOW + 12 * H;
+    S.occ_plan_more = true;
+    S.occ_plan_end = NOW + 29 * H;
+    S.occ = {
+      "srv-a": [
+        {p: "proj-a", n: "near_job", t0: NOW + 1800, t1: NOW + 3600, g: [0], st: "plan", pool_plan: true},
+        {p: "proj-a", n: "vip_late_4gpu", t0: NOW + 15 * H, t1: NOW + 18 * H, g: [0, 1, 2, 3], st: "plan", pool_plan: true, pinned: true},
+      ],
+      "pool:shared": [],
+    };
+    const mkRow = i => ({
+      kind: "queue", project: i % 2 ? "proj-b" : "proj-a", name: `q_job_${i}`,
+      root: "/data/p", queue: "jobs/s.txt", host: null, est_host: "srv-a", shared: "shared",
+      backlog: true, gpu_n: 1, state: "backlog", why: "排队中", start: NOW + 600 + i * 300, pool_rank: i + 1,
+    });
+    const all262 = Array.from({length: 262}, (_, i) => mkRow(i));
+    S.pool = {
+      pools: [{
+        id: "shared", host_id: "pool:shared", label: "共有池", exclusive: false,
+        gpus: 8, free_gpus: 0, sched_free_gpus: 0, max_free_gpus: 0, online: 2, total: 2, running: 8, queued: 262,
+        hosts: [{id: "srv-a", label: "srv-a", online: true, gpus: 4, free_gpus: 0}],
+        queue: {lists: 2, claims: {"srv-a": 1}, backlog: 262, items: all262.slice(0, 120), items_total: 262, items_truncated: true},
+      }],
+    };
+    const C = accCtx(S, ADMIN_ME, "#/");
+    const reqs = [];
+    run(C, `etagFetch = async (url, key) => {
+      globalThis.__REQS = globalThis.__REQS || [];
+      globalThis.__REQS.push(url);
+      if (url.startsWith("api/overview/occ.json")) {
+        const isAll = !url.includes("plan_until_h=");
+        return {
+          notModified: false,
+          body: {
+            occ: {
+              "srv-a": [
+                {p: "proj-a", n: "vip_late_4gpu", t0: D.generated + 15 * 3600, t1: D.generated + 18 * 3600, g: [0, 1, 2, 3], st: "plan", pool_plan: true},
+                {p: "proj-b", n: "far_short_job", t0: D.generated + 22 * 3600, t1: D.generated + 23 * 3600, g: [1], st: "plan", pool_plan: true},
+              ],
+              "pool:shared": isAll ? [{p: "proj-b", n: "pool_far_2gpu", t0: D.generated + 26 * 3600, t1: D.generated + 29 * 3600, g: [], st: "plan", pool_plan: true, gpu_n: 2}] : [],
+            },
+            generated: D.generated,
+            plan_only: true,
+            plan_from: D.generated + 12 * 3600,
+            plan_until: isAll ? null : D.generated + 36 * 3600,
+            plan_more: false,
+            plan_end: D.generated + 29 * 3600,
+          },
+        };
+      }
+      if (url.startsWith("api/pool/shared/queue.json")) {
+        const mOff = /offset=(\\d+)/.exec(url), mLim = /limit=(\\d+)/.exec(url);
+        const off = mOff ? Number(mOff[1]) : 0, lim = mLim ? Number(mLim[1]) : 120;
+        const page = [];
+        for (let i = off; i < Math.min(262, off + lim); i++) {
+          page.push({kind: "queue", project: i % 2 ? "proj-b" : "proj-a", name: "q_job_" + i,
+            root: "/data/p", queue: "jobs/s.txt", host: null, est_host: "srv-a", shared: "shared",
+            backlog: true, gpu_n: 1, state: "backlog", why: "排队中", start: D.generated + 600 + i * 300, pool_rank: i + 1});
+        }
+        return {notModified: false, body: {pool_id: "shared", items: page, total: 262, offset: off, limit: lim, has_more: off + page.length < 262, generated: D.generated}};
+      }
+      return {notModified: false, body: {}};
+    };`);
+    // 1) 时间线：切到 24 小时 / 全部流式拉取，保底 vip_late_4gpu 不重复，远期任务合并进 occSource 且引用稳定
+    await run(C, `loadOverviewOccPlan(36)`);
+    const occAfter = run(C, `({
+      sameRef: occSource() === occSource(),
+      names: occOf("srv-a").map(x => x.n),
+      vipCount: occOf("srv-a").filter(x => x.n === "vip_late_4gpu").length,
+      farPool: occOf("pool:shared").map(x => x.n),
+    })`);
+    ok(occAfter.sameRef, "occSource() 连续读取应命中合并引用缓存（保障 OCC_ROWS WeakMap 拖动零重排）");
+    ok(occAfter.vipCount === 1, "流式拉取覆盖区间后，首屏 pinned 保底任务不得重复出现：" + occAfter.vipCount);
+    ok(occAfter.names.includes("far_short_job"), "流式拉取后应合并远期推演任务");
+    // 2) 等待表：连续分页加载更多翻到底（120 -> 240 -> 262），零重复且自动展开折叠、刷新不塌缩
+    const h0 = page(C, "#/");
+    has(h0, "加载更多（已显示 120 / 共 262 条，再加载 120 条）");
+    await run(C, `loadPoolQueueMore("shared", {foldKey: "w:p:shared"})`);
+    const st1 = run(C, `({v: poolQueueView(D.pool.pools[0]), open: !!ST.get("cardOpen", {})["tk:w:p:shared"]})`);
+    ok(st1.v.items.length === 240 && st1.v.hasMore === true && st1.open === true, "首次加载更多应追加至 240 条并自动展开分组折叠");
+    await run(C, `loadPoolQueueMore("shared", {foldKey: "w:p:shared"})`);
+    const st2 = run(C, `(() => {
+      const v = poolQueueView(D.pool.pools[0]);
+      const uniq = new Set(v.items.map(x => x.name)).size;
+      return {n: v.items.length, uniq, hasMore: v.hasMore, lastRank: v.items[v.items.length - 1]?.pool_rank};
+    })()`);
+    ok(st2.n === 262 && st2.uniq === 262 && !st2.hasMore && st2.lastRank === 262, "连续翻页到底应完整 262 条且零重复、rank 连续：" + JSON.stringify(st2));
+    ok(!page(C, "#/").includes("data-pqmore"), "全部加载完毕后底部不应再显示加载更多按钮");
+    // 快照刷新时保留已载入数量不塌缩回首屏 120 条，并标记 needSync
+    const stRefresh = run(C, `(() => { D.generated += 60; return poolQueueView(D.pool.pools[0]); })()`);
+    ok(stRefresh.items.length === 262 && stRefresh.needSync === true, "快照刷新瞬间应保留已载入条数不塌缩并触发后台同步");
+    reqs.push(...run(C, `globalThis.__REQS || []`));
+    ok(reqs.some(u => u.includes("api/overview/occ.json?plan_only=1")), "应通过扩展后的 api/overview/occ.json 流式拉取未来推演");
+    ok(reqs.some(u => u.includes("api/pool/shared/queue.json?offset=120&limit=120")), "应通过 api/pool/<id>/queue.json 分页拉取等待表");
   });
 };
