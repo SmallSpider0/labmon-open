@@ -74,7 +74,7 @@ def charge_hours(cards, dur_min):
 def run_row(j, cards, end, now):
     """保留 share.run 的前五项，采过样的任务追加卡秒、积分截止与竞争卡秒。"""
     u = j.get("use") or {}
-    cs = u.get("c_spans") or j.get("c_spans") or []
+    cs = u.get("c_spans", j.get("c_spans")) or []
     row = (j.get("project"), cards, j["t0"] if "gpu_s" in u else round(j["t0"]), end, cs)
     return row + (_M.gpu_seconds(j, now, cards), now, u.get("c_gpu_s")) if "gpu_s" in u else row
 
@@ -90,11 +90,9 @@ def run_parts(row):
     yield p, n, a, b
 
 
-def _competition(spans, n, seconds, end):
+def _competition(spans, n, seconds):
     """竞争切片按竞争期卡秒折算，缺计量值的旧行沿用原卡数。"""
     valid = [(s[0], s[1]) for s in spans if isinstance(s, (tuple, list)) and len(s) == 2 and s[1] > s[0]]
-    if seconds and not valid:
-        return [(seconds, end - 1, end)]  # 切片起止舍入到同一秒，按最后一秒摊入实际卡秒。
     if seconds is not None and valid:
         n = seconds / sum(b - a for a, b in valid)
     return [(n, a, b) for a, b in valid]
@@ -129,7 +127,7 @@ def usage_cuse(runs, t, hl, base=None, contended=False, default_min=0.0):
         cs = row[4] if len(row) > 4 else None
         if isinstance(cs, list):
             avg = row[5] / (row[6] - a) if len(row) >= 7 and row[6] > a else n
-            for rate, s, e in _competition(cs, avg, row[7] if len(row) >= 8 else None, row[6] if len(row) >= 7 else t):
+            for rate, s, e in _competition(cs, avg, row[7] if len(row) >= 8 else None):
                 if t > s:
                     crows.append((p, rate, s, min(e, t)))
         else:
@@ -2560,6 +2558,7 @@ class SchedMixin:
         防 PID 映射不上把还在卡上的当成离卡）；不是独占、占位任务；不在借来的主机上（回卡会挤到对方）、不是 Windows 或 MPS（量不到单进程显存）；
         同类历史允许（vram_tail_ok）。回卡（measure 记的 v_back 涨了）：这一类本 worker 里不再让出（vback_keys，用量行要等那一行收尾才写）；这一行之前让出过的，
         给同卡在跑的各任务（含它自己）的 use 记 vback（同项目记任务名，别的项目只记 True），这些任务之后 CUDA OOM 按被挤掉重排、不抬同类估计（squeezed_by），并记一条事件。"""
+        getattr(self, "gpu_sample")(t)  # 按本轮实测和变更前的让卡状态一起结算，包含查询失败时收回让卡。
         if not self.gp_ok:                    # 这一轮 GPU 进程没查成（或 sample 出错）：vram_by 是空的、未归因也是旧的，让出的先收回、回到保守记账；
             for j in self.running.values():   # 记住让出过（_vrel0），查成的那一轮若认出回卡照样标同卡任务
                 if j.get("vrel"):
@@ -3121,7 +3120,8 @@ class SchedMixin:
     def charge_competition(u, start, now, cards, contended, gpu_s):
         # 离卡与挂起也要推进游标，回卡后不能把空白期补进竞争段。
         prev = u.get("c_t", start)
-        if contended and cards and 0 < now - prev <= _C.STATUS_STALE_S:
+        # 本轮刚让卡时瞬时份额已为零，仍须入账让卡前结清的增量。
+        if contended and (cards or gpu_s > u.get("c_base", gpu_s)) and 0 < now - prev <= _C.STATUS_STALE_S:
             spans = u.get("c_spans") or []
             if "c_gpu_s" not in u:
                 u["c_gpu_s"] = cards * sum(b - a for a, b in spans)
@@ -3189,7 +3189,7 @@ class SchedMixin:
             if n:
                 acc.add(p, n, start, end, now)
                 if isinstance(x.get("c_spans"), list):
-                    for rate, a, b in _competition(x["c_spans"], n, x.get("c_gpu_s"), end):
+                    for rate, a, b in _competition(x["c_spans"], n, x.get("c_gpu_s")):
                         cacc.add(p, rate, a, b, now)
                 else:
                     cacc.add(p, n, start, end, now)

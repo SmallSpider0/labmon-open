@@ -1004,6 +1004,8 @@ def resume_use(old, t0, status_t):
         u.update(gpu_s=old["cards"] * max(0, t - t0 - u.get("sus_s", 0)), gpu_t=t)
         if u.get("c_spans"):
             u["c_gpu_s"] = min(u["gpu_s"], old["cards"] * sum(b - a for a, b in u["c_spans"]))
+    elif "gpu_s" not in u:
+        u["gpu_t"] = t0 + u.get("sus_s", 0)
     return u
 
 
@@ -1189,7 +1191,7 @@ class MeasureMixin:
         """同一轮先量完全部任务，再按本轮显存、挂起状态统一分摊，避免受遍历顺序影响。"""
         jobs = self.running.values() if jobs is None else jobs
         shares = gpu_shares(jobs, self.info.get("gpus") or ())
-        for j in jobs if only is None else (only,):
+        for j in jobs if only is None else only:
             u = j.setdefault("use", {})
             u.update(gpu_s=gpu_seconds(j, t, shares[id(j)]), gpu_t=max(t, u.get("gpu_t", t)))
         return shares
@@ -1309,7 +1311,7 @@ class MeasureMixin:
         u["with_host"] = sorted(set(u.get("with_host", [])) | set(host))[:8]
         u["with_gpu"] = sorted(set(u.get("with_gpu", [])) | set(card))[:8]
         if not batch:
-            self.gpu_sample(t, jobs, only=j)
+            self.gpu_sample(t, jobs, only=(j,))
         return on
 
     def mem_events(self, m, t=None, started=None):

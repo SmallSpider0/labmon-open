@@ -4203,6 +4203,22 @@ class PoolSeriesTest(SmallTest):
                 self.assertEqual(adm[key]["gpu_h"], 0.25 if released else 0.5)
                 self.assertEqual(adm[key]["gpu"][-6:], [0.5] * 3 + [0 if released else 0.5] * 3)
 
+    def test_measured_gpu_seconds_before_release(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000
+        DB.keep_usage("h1", [
+            dict(p="p-alice", n="a", s=now - 7200, t=now, gi=[0], cards=0.5, gpu_s=3600, v_tail=60, cpu_s=7200),
+        ], t=now)
+        snap = self._mk_snap(now, running=[
+            dict(project="p-bob", name="b", t0=now - 7200, gpus=["G1-1"], cards=0, use=dict(gpu_s=3600, cpu_s=7200), vrel=now - 3600),
+        ])
+        adm, usr = self._usage_views(snap)
+        for row in (adm["alice"], adm["bob"], usr["mine"], usr["others"]):
+            self.assertEqual(row["gpu_h"], 1)
+            self.assertEqual(row["gpu"][-12:], [1] * 6 + [0] * 6)
+            self.assertEqual(row["cpu"][-12:], [1] * 12)
+
     def test_release_tail_and_cpu(self):
         from labmon import store as DB
         self._setup_pool_env()

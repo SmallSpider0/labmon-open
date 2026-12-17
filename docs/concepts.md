@@ -133,7 +133,7 @@
 | 124 | 编辑态防刷与点击空白失焦 | `editing`（`typingEl`）与捕获阶段 click 监听（common.js）；工作台 `selecting`（overview_js/app.js）；项目页 `redraw`（page.js） |
 | 125 | 拖拽排序 | `sortBind`（`SORT`、`sortMove`、`sortEnd`，common.js） |
 | 126 | 前端本地存储封装 | `mkStore(前缀, 存储)`（common.js） |
-| 127 | worker 增量读用量历史与记录写入 | worker `load_hist`（`worker.pure.scan_jsonl`、`HistRows`、`Worker.hist_since`）、`Worker.gpu_sample` / `measure.gpu_seconds` / `resume_use`、`Worker.usage_rec`、`Worker.usage_add` |
+| 127 | worker 增量读用量历史与记录写入 | worker `load_hist`（`worker.pure.scan_jsonl`、`HistRows`、`Worker.hist_since`）、`Worker._add_running` / `Worker.gpu_sample` / `measure.gpu_seconds` / `resume_use`、`Worker.usage_rec`、`Worker.usage_add` |
 | 128 | 进程树归集、CPU/IO 与挂起测量 | `worker.pure.proc_tree`；worker `scan_procs`、`job_procs`、`measure`（`proc_io`、`PEAK_WIN`、`use.sus_s`）、`job_sus`、`cpu_since`；页面 `ioText`（overview_js/home.js） |
 | 129 | 主机 CPU/读写压力与共享盘慢基线 | worker `Worker.press`（`press_raw`、`press_rates`、`nfs_counts`、`local_dev`、`disk_counts`、`psi`）、`io_base`、`nfs_slow`、`Worker.slow`；看板曲线 `overview._series` |
 | 130 | 容器 CPU 限流与超核检测 | worker `thr_step`、`cpu_over`、`Worker.throttle`；看板 `collect._host_alerts`（`throttle:`）；页面 `thrText` / `thrTag` / `thrOver`（overview_js/core.js） |

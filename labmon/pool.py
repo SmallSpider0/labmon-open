@@ -3350,8 +3350,9 @@ def _aggregate_pool_usage(
         uuid_idx, cap = meta[hid]
         if hi <= lo or not gpu_h or not cap:
             return
-        # 只有累计挂起时长，按完整墙钟均摊扣除后的卡时。让卡只截断积分区间。
-        avg_cards = gpu_h / wall_h
+        # 实计卡秒已扣让卡尾段，按截窗前的用卡区间均摊。旧行仍按完整墙钟折算。
+        gpu_wall_h = (gpu_end - start) / 3600 if DB.measured_gpu_seconds(row) is not None else wall_h
+        avg_cards = gpu_h / gpu_wall_h
         cards = _num_or_none(row.get("cards"))
         if cards is None or cards < 0:
             cards = avg_cards

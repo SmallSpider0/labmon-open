@@ -37,6 +37,40 @@ class GpuSeconds(UnitBase, SmallTest):
         self.a.update(excl="host", gpus=[])
         self.assertEqual(pair(), [2, 0])
 
+    def test_join_between_samples(self):
+        w = self.w
+        gpus = w.info["gpus"][:1]
+        q = dict(self.b["q"], jobs_path=str(self.d / "bb.txt"), env=None)
+        Path(self.m.SLOTS).mkdir(exist_ok=True, parents=True)
+        for entry in ("grant", "slot_reqs", "adopt", "start"):
+            with self.subTest(entry=entry):
+                self.hosts.freeze(self.t)
+                other = running_entry("cc", "cc", ["GPU-b"], t0=self.t, vram=0)
+                w.running = {"a": dict(self.a, use={}), "c": other}
+                w.gpu_sample(self.t)
+                t0 = self.hosts.advance(9)
+                if entry == "grant":
+                    w.grant(dict(self.b, kind="slot", id="b", key="slot:b"), gpus)
+                elif entry == "slot_reqs":
+                    req = dict(pid=80002, project="bb", name="bb", gpus=1)
+                    Path(self.m.SLOTS, "b.req").write_text(json.dumps(req), encoding="utf-8")
+                    Path(self.m.SLOTS, "b.ok").write_text(json.dumps(dict(gpus=["GPU-a"])), encoding="utf-8")
+                    w.prev[(None, None, "bb", 80002)] = self.b
+                    with patch.object(self.m, "cmdline", return_value="job"), patch("os.path.getmtime", return_value=t0):
+                        w.slot_reqs()
+                elif entry == "adopt":
+                    w.prev[(q["root"], q["jobs"], "bb", self.b["pid"])] = self.b
+                    with patch.object(self.m, "alive", return_value=True):
+                        w.adopt(q, ("bb", self.b["pid"], t0, "t"), state_gone=True)
+                else:
+                    with patch("subprocess.Popen") as spawn, patch.object(self.m, "pstart", return_value=1):
+                        spawn.return_value.pid = self.b["pid"]
+                        self.assertIsNone(w.start(q, dict(self.b, cmd="true"), gpus))
+                self.assertEqual([j["use"]["gpu_t"] for j in w.running.values()], [t0, self.t, t0])
+                other["use"]["vram_by"] = {"GPU-b": 10240}
+                w.gpu_sample(self.hosts.advance(1))
+                self.assertEqual([j["use"]["gpu_s"] for j in w.running.values()], [9.5, 2.5, 0.5])
+
     def test_sample_and_finish(self):
         self.a.update(kind="slot", id="aa", pid=80001)
         self.b.update(kind="slot", id="bb", pid=80002)
@@ -100,9 +134,19 @@ class GpuSeconds(UnitBase, SmallTest):
             r["cards"] = 9
         for values in w.hist_share(t, hl):
             self.assertAlmostEqual(sum(values.values()) * 3600, 10, delta=0.01)
-        self.a.pop("vrel")
-        w.gpu_sample(self.hosts.advance(10))
+        w.gp_ok = False
+        w.vram_release(self.hosts.advance(3))
+        self.assertIsNone(self.a["vrel"])
+        self.assertEqual(self.a["use"]["gpu_s"], 5)
+        w.gp_ok = True
+        self.a["use"]["v_off"] = self.hosts.now()
+        t = self.hosts.advance(10)
+        with patch.object(self.m.common, "VRAM_REL_S", 10), patch.object(self.m.sched, "vram_tail_ok", return_value=True):
+            w.vram_release(t)
+        self.assertTrue(self.a["vrel"])
+        w.update_cspans(t, True)
         self.assertEqual(self.a["use"]["gpu_s"], 15)
+        self.assertEqual(self.a["use"]["c_gpu_s"], 15)
 
     def test_short_tail_and_peer(self):
         now = self.hosts.advance(2)
@@ -140,6 +184,20 @@ class GpuSeconds(UnitBase, SmallTest):
             w.gpu_sample(now + 10)
             self.assertAlmostEqual(j["use"]["gpu_s"], 11, places=3)
 
+    def test_clear_competition_keeps_project_usage(self):
+        w = self.w
+        now = self.hosts.advance(10)
+        w.update_cspans(now, True)
+        row = w.usage_rec(self.a, "0", None, False, now=now)
+        self.assertEqual(row["c_gpu_s"], 5)
+        w.hist = [dict(row, c_spans=[])]
+        use, cuse = w.hist_share(now, 86400)
+        self.assertAlmostEqual(use["aa"] * 3600, 5, delta=0.01)
+        self.assertEqual(cuse.get("aa", 0), 0)
+        self.a["c_spans"] = row["c_spans"]
+        self.a["use"]["c_spans"] = []
+        self.assertEqual(self.m.usage_cuse(w.own_runs(now), now, 86400).get("aa", 0), 0)
+
     def test_subsecond_competition_and_legacy_hold(self):
         w = self.w
         w._contended = True
@@ -148,6 +206,8 @@ class GpuSeconds(UnitBase, SmallTest):
             w._init_cspan(j)
         now = round(self.t) + 0.25
         w.hist = [w.usage_rec(j, "0", None, False, now=now) for j in w.running.values()]
+        for row in w.hist:
+            self.assertEqual(row["c_spans"], [[row["t1"] - 1, row["t1"]]])
         for ledger in w.hist_share(now, 86400):
             self.assertAlmostEqual(sum(ledger.values()) * 3600, 0.25, delta=0.001)
         old = dict(name="hold_wait", hold=True, cards=1, use={"t": now})

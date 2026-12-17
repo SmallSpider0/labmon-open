@@ -956,14 +956,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.event("worker", "%s：%s" % (job["name"], shm_warn), name=job["name"], project=q["project"])
         k = _Q.run_key(q, job["name"])
         att_id = str((self.qenv(q) or {}).get("LABMON_ATTEMPT_ID") or env.get("LABMON_ATTEMPT_ID") or "").strip()
-        self.running[k] = dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, mono_t0=_C.time.monotonic(), mono_base=0.0,
+        self._add_running(dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, mono_t0=_C.time.monotonic(), mono_base=0.0,
                                       q=q, gpus=[c["uuid"] for c in gpus], use={},
                                       project=q["project"], stop=q["stop"], pstart=_C.pstart(pr.pid),
                                       oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")),
                                       tmp_scripts=list(tmp_scripts),
                                       **({"attempt_id": att_id} if att_id else {}),
-                                      **({"master_port": mport} if mport else {}))
-        self._init_cspan(self.running[k])
+                                      **({"master_port": mport} if mport else {})), new=True)
         if aff_cores:
             self.cpu_aff[k] = aff_cores
             self._aff_cursor = aff_next
@@ -1000,6 +999,18 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if wj is not None:
                 wj.detach()
 
+    def _add_running(self, j, new=False):
+        """放行和接管都按原集合结清到起跑时刻。接管保留上次积分游标。"""
+        cards = set(j["gpus"])
+        host = j.get("excl") == "host"
+        if host or cards:
+            peers = [o for o in self.running.values() if host or o.get("excl") == "host" or cards.intersection(o["gpus"])]
+            if peers:
+                self.gpu_sample(j["t0"], only=peers)
+        if new:
+            self._init_cspan(j)
+        self.running[j["key"]] = j
+
     def _init_cspan(self, j):
         """放行新任务（start / grant）时同步初始化竞争记账起点，确保两轮 tick 之间跑完的竞争期短任务也能经 usage_rec 补齐 c_spans（#797）。"""
         if self.job_cards(j) > 0:
@@ -1025,9 +1036,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                             **({"nice": nice_inc} if nice_inc else {})}))
         if os.path.exists(base + ".why"):
             os.remove(base + ".why")
-        self.running[r["key"]] = dict(r, t0=_C.time.time(), mono_t0=_C.time.monotonic(), mono_base=0.0, gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]), oom0=_M.oom_kills(),
-                                      **({"master_port": mport} if mport else {}))
-        self._init_cspan(self.running[r["key"]])
+        self._add_running(dict(r, t0=_C.time.time(), mono_t0=_C.time.monotonic(), mono_base=0.0, gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]), oom0=_M.oom_kills(),
+                                      **({"master_port": mport} if mport else {})), new=True)
         shm_warn = _P.shm_small_warn((self.info or {}).get("rootfs"), ngpu=ng_run)
         if shm_warn:
             self.event("worker", "%s：%s" % (r["name"], shm_warn), name=r["name"], project=r["project"])
@@ -1605,7 +1615,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             return False
         k = job["key"] = self.free_key(q, name)
         if local and (_C.alive(pid, ("labmon-job:" + name,)) or (job.get("killing") and self._pgrp_alive(job))):
-            self.running[k] = job
+            self._add_running(job)
             if (job.get("ngpu", 1) or 0) == 0 and not _C.is_hold(name) and job.get("cpus") is not None and job["cpus"] >= 1:
                 avail, _ = self._cpu_affinity_pool()
                 if avail:
@@ -1622,7 +1632,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.wlog("接管运行中的 %s（PID %d%s）" % (name, pid, "，状态目录已删除" if gone else ""))
         elif rc is not None or job.get("timeout_hit") or (isinstance(job.get("killing"), dict) and job["killing"].get("kind") == "timeout"):
             self.active.add(q["key"])
-            self.running[k] = job
+            self._add_running(job)
             self.finish(k)
         elif local and _C.alive(pid, ("gpu_queue",)) or (not gone and _C.alive(_C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",))):
             return False                          # 旧 gpu_queue.sh 还在管这条队列：尚未收尾，不判空
@@ -1754,7 +1764,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                            pstart=old.get("pstart") if old.get("pstart") is not None else _C.pstart(pid),
                            io_sus=old.get("io_sus"), oom0=old.get("oom0"), cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"),
                            killing=old.get("killing"), **({"master_port": mport} if mport else {}))
-                self.running[key] = _P.normalize_hold(req["name"], job)
+                self._add_running(_P.normalize_hold(req["name"], job))
                 if old.get("killing") and old["killing"].get("kind") != "orphan":
                     self.running[key]["stopping"] = True
                 continue
@@ -1902,7 +1912,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.mem_events(m, t, started=h.get("started"))
         self.gp_ok = apps_ok
         self.vram_release(t)
-        self.gpu_sample(t)  # 同轮让卡、回卡先判定，再一起积分。
 
     def void_check(self, jobs, cards_on, gp, extra, unacct=None):
         """独占任务运行中被打扰（intruders：同卡、整机独占时同机有别的，未归因外部活跃占卡，或 labmon 之外占了 VOID_CPU 核以上）连着两轮就作废。

@@ -2292,6 +2292,8 @@ def merge_spans(spans, a, b):
     """合并一个竞争期时间切片 [a, b]（epoch 秒，整数取整）进有序不重叠区间表 [[s, e], ...]（#797）。
     只保留 b > a 的有效区间；与相邻或重叠区间（间隔 <= 1 秒，容忍四舍五入抖动）自动合并，返回新列表。"""
     s, e = round(a), round(b)
+    if b > a and s == e:  # 亚秒竞争段保留一秒微片，空列表专指无债。
+        s = e - 1
     out = [list(x) for x in (spans or ()) if isinstance(x, (list, tuple)) and len(x) == 2 and x[1] > x[0]]
     if e <= s:
         return out
