@@ -66,7 +66,7 @@ def slot_main(argv):
         ok = _C.read(base + ".ok")
         if ok:
             ok = json.loads(ok)
-            _M.accel_env(os.environ, ok.get("gpus", []), accel=ok.get("accel"))
+            _M.accel_env(os.environ, ok.get("gpu_cards", ok.get("gpus", [])), accel=ok.get("accel"))
             _M.cpu_env(os.environ, ok.get("cpus") or max(1, _M.job_cpus(_C.CPU_DEFAULT if a.cpus is None else a.cpus)),
                        ngpu=ok.get("ngpu", len(ok.get("gpus", []))), master_port=ok.get("master_port"))   # 旧 worker 的 .ok 不带 cpus/ngpu/master_port 时向后兼容
             if ok.get("adj"):                     # 借来的主机：撞容器内存上限时内核先杀我们的

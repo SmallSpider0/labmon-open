@@ -1029,10 +1029,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         mq = getattr(self, "_mem_quota_gb", None)
         if mq is None:
             mq = getattr(self, "mem_quota_gb", None)
+        # 旧申请方仍读 gpus，新增卡信息让 slot_main 与清单共用 accel_env。
+        cards = [{"uuid": c["uuid"], "i": c.get("i"), "backend": c.get("backend")} for c in gpus] if ng_run else []
         hw = _M.hw_env_info(gpus if ng_run > 0 else (), self.info, mem_quota_gb=mq)
         with _C.flock(self.p.scratch_lock):
             self._note_scratch(r.get("project"), r.get("name"), r.get("pid"))
-            _C.write(base + ".ok", json.dumps({"gpus": [c["uuid"] for c in gpus], "accel": _M.accel_kind(gpus), "t": _C.time.time(), "cpus": self.cpus_for(r),
+            _C.write(base + ".ok", json.dumps({"gpus": [c["uuid"] for c in cards], "gpu_cards": cards,
+                                            "accel": _M.accel_kind(cards), "t": _C.time.time(), "cpus": self.cpus_for(r),
                                             "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(), "hw": hw,
                                             **({"master_port": mport} if mport else {}),
                                             **({"adj": _C.GUEST_ADJ} if self.guest() else {}),

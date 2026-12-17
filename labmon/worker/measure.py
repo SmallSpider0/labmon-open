@@ -51,6 +51,9 @@ def smi(query, fields, *, strict=False, with_ok=False):
             raise
         return ([], False) if with_ok else []
     if r.returncode != 0:
+        # 旧驱动可能不认识 MIG 字段，仅在明确拒绝该字段时退回原查询。
+        if fields.endswith(",mig.mode.current") and "mig.mode.current" in (r.stdout + r.stderr):
+            return smi(query, fields.rsplit(",", 1)[0], strict=strict, with_ok=with_ok)
         return ([], False) if with_ok else []
     out = r.stdout
     n = fields.count(",") + 1
@@ -243,9 +246,14 @@ def accel_env(env, gpus, accel=None):
     - CUDA：CUDA_VISIBLE_DEVICES="<uuids>" + LABMON_ACCEL=cuda；
     - 纯 CPU：CUDA_VISIBLE_DEVICES="" + LABMON_ACCEL=cpu。"""
     kind = accel or accel_kind(gpus)
+    env["LABMON_GPU_INDICES"] = ""
     if kind == "cuda" and gpus:
         uuids = [g["uuid"] if isinstance(g, dict) else str(g) for g in gpus]
         env["CUDA_VISIBLE_DEVICES"] = ",".join(uuids)
+        # 只认整组物理卡的采样序号。MIG、旧单元的裸 UUID 或缺号时不能压缩列表造成错位。
+        if all(isinstance(g, dict) and g.get("backend") in (None, "cuda") and g["uuid"].startswith("GPU-")
+               and type(g.get("i")) is int and g["i"] >= 0 for g in gpus):
+            env["LABMON_GPU_INDICES"] = ",".join(str(g["i"]) for g in gpus)
         env["LABMON_ACCEL"] = "cuda"
     elif kind == "mps":
         env["CUDA_VISIBLE_DEVICES"] = ""
@@ -276,9 +284,10 @@ def gpu_table(mps_vram_gb=None, mem=None, *, distinguish_error=False):
                 row["backend"] = backend
             out.append(row)
         return out
-    raw, ok = smi("gpu", "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu", with_ok=True)
+    raw, ok = smi("gpu", "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu,mig.mode.current", with_ok=True)
     rows = [{"i": int(r[0]), "uuid": r[1], "name": r[2], "total": num(r[3], 0.0), "used": num(r[4], 0.0),
-             "free": num(r[5], 0.0), "util": num(r[6])}
+             "free": num(r[5], 0.0), "util": num(r[6]),
+             **({"backend": "mig"} if len(r) > 7 and r[7] == "Enabled" else {})}
             for r in raw if r[0].isdigit()]
     if rows:
         return rows if not distinguish_error or (ok and len(rows) == len(raw)) else None

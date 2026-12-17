@@ -2730,7 +2730,7 @@ def merge_probe_delta(prev_probe, delta_probe, unchanged_queues, *, expected_pro
 
 
 # ---------- 统一任务只读环境变量（#690 E1 / #721，唯一实现，Python 3.8 纯函数） ----------
-TASK_ENV_KEYS = ("LABMON_PROJ", "LABMON_SHARED", "LABMON_GPU_TYPE", "LABMON_VRAM_GIB", "LABMON_RAM_GIB")
+TASK_ENV_KEYS = ("LABMON_PROJ", "LABMON_SHARED", "LABMON_GPU_TYPE", "LABMON_VRAM_GIB", "LABMON_RAM_GIB", "LABMON_GPU_INDICES")
 COLAB_TASK_ENV_KEYS = ("LABMON_COLAB_POOL", "LABMON_HIGH_MEM", "LABMON_WORK_DIR", "LABMON_OUT_DIR", "LABMON_CKPT_DIR")
 
 

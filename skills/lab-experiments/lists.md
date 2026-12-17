@@ -65,6 +65,8 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                      
 - **单容器多卡模型并行（TP / PP / FSDP / DeepSpeed / `device_map="auto"`）**：
   - 行尾写 `gpus=2`/`gpus=4` 并如实填单卡最高 `vram=` 与整任务 `cpus=`；worker 自动导出 `LABMON_NGPUS`、`LABMON_MASTER_PORT`（不覆盖已有 `MASTER_PORT`）并按卡分摊未显式设置的 BLAS/OMP 线程数（`$LABMON_CPUS` 保持整任务核数）。
   - 推荐写法：`torchrun --nproc_per_node=$LABMON_NGPUS --master_port=$LABMON_MASTER_PORT train.py ...   # gpus=4 vram=30 cpus=16 est_min=120`。
+  - **单卡与多卡均保留 UUID**。worker 默认按 `GPU-<UUID>` 绑定 `CUDA_VISIBLE_DEVICES`，避免 CUDA 默认 `FASTEST_FIRST` 与物理序号不同导致串卡。一行拆多个子进程时按逗号拆这个变量，每个子进程传完整 UUID。继承整组绑定的进程内用逻辑号 `0..N-1`，如物理卡 `0,2` 对应逻辑卡 `0,1`。
+  - **框架强制解析整数**（如 vLLM 0.8.x 部分路径调用 `int()`）时，在同一容器用 `nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv` 核对 NVML index 与 CUDA 按 `PCI_BUS_ID` 排序的序号一致、UUID 逐项匹配后，才用 `test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$LABMON_GPU_INDICES" python infer.py`。变量为空（CPU、MPS、MIG 或缺号）或顺序未确认时禁用整数替换。
   - **严禁 `deepspeed --include localhost:0,1`**（会覆盖 worker 注入的 UUID 版 `CUDA_VISIBLE_DEVICES` 致跑歪卡互踩）；直接让 DeepSpeed 继承 `CUDA_VISIBLE_DEVICES` 或改用 `torchrun`。
   - 容器 `/dev/shm < 2 GiB` 易引发多卡 `SIGBUS`，按提示调大 `--shm-size` 或临时设 `NCCL_SHM_DISABLE=1`。
 
