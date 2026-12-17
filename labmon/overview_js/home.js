@@ -1455,7 +1455,7 @@ function kpiComputeDrawer(kd) {
       {
         k: "全池推演清队参考",
         v: poolDrainTs ? tsNear(poolDrainTs) : "—",
-        s: poolDrainTs ? `剩 ${dur(poolDrainTs - now)}` : poolDrainPrep ? PREP_END : "暂无队列推演",
+        s: poolDrainTs ? `剩 ${dur(poolDrainTs - now)}${poolDrainPrep ? " · 另有待推演" : ""}` : poolDrainPrep ? PREP_END : "暂无队列推演",
         tip: "仅反映所属算力池已推演队列的最晚结束时刻，用作拥挤度参考，不代表需等清空才能开跑",
       },
       {k: "可见在线主机", v: `${hostsUp}<small> / ${allHosts.length}</small>`, s: totalGpus ? `显存 ${vramPct ?? "—"}%` : "无 GPU 主机"},

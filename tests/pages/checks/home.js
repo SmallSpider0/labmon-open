@@ -3034,5 +3034,8 @@ module.exports = function register(ctx) {
     ok(pa.shareableCards === 3 && pa.maxFreeVramMb === 23000, "多池可拼卡应求和且最高余量取最大：" + JSON.stringify(pa));
     ok(pa.poolDrainTs === NOW + 8 * H && pa.poolDrainPrep === true, "多池清队参考应取最大并合并 prep：" + JSON.stringify(pa));
     has(page(C, "#/"), "最快约 15 分钟后空卡 · 3 卡可拼（最高剩 22G）");
+    const dMulti = drw(C, "#/kpi/compute");
+    clean(dMulti, "#1238 多池同时存在 drain_ts 与 drain_prep 的抽屉");
+    has(dMulti, `剩 ${run(C, `dur(${8 * H})`)} · 另有待推演`, "poolDrainTs 与 poolDrainPrep 同时存在时须在副文案明示另有待推演");
   });
 };

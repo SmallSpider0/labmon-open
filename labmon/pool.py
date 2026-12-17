@@ -914,6 +914,7 @@ def _pool_drain_stats(
             if not isinstance(ln, dict) or ln.get("proxy"):
                 continue
             shared = ln.get("shared")
+            is_shared = bool(shared)
             other_pool_shared = bool(shared and shared != pid)
             if ln.get("prep"):
                 if not other_pool_shared:
@@ -924,12 +925,12 @@ def _pool_drain_stats(
                 for j in jobs:
                     if not isinstance(j, dict) or U.job_is_hold(j):
                         continue
-                    if other_pool_shared and not j.get("run"):
+                    if is_shared and not j.get("run"):
                         continue
                     tv = _num_or_none(j.get("t1"))
                     if tv is not None and tv > t and (max_t1 is None or tv > max_t1):
                         max_t1 = tv
-            elif not other_pool_shared:
+            elif not is_shared:
                 ev = _num_or_none(ln.get("end"))
                 if ev is not None and ev > t and (max_t1 is None or ev > max_t1):
                     max_t1 = ev
