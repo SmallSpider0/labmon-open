@@ -1017,12 +1017,23 @@ const gpuBusy = (h, i) => (h?.busy || []).find(b => b.i === i) || null;
 const forUser = al => al.filter(a => a.to !== "agent").map(a => a.page ?? a.msg);
 const forAgent = al => al.filter(a => a.to === "agent").map(a => a.msg);
 // 告警栏：给用户的进红框；只给实验会话的收进紧跟着的一行「给实验会话的提示」，默认折叠（open 由页面记在本机设置里，details.agal 开合时存）
-function alertBox(al, open = false) {
-  const u = forUser(al), g = forAgent(al);
-  return (u.length ? `<div class="alerts">${u.map(m => `<div>⚠ ${esc(m)}</div>`).join("")}</div>` : "")
+/**
+ * @param {any[]} al
+ * @param {boolean} [open]
+ * @param {{itemSuffix?: (a: any) => string}} [opts]
+ */
+function alertBox(al, open = false, opts = {}) {
+  const list = Array.isArray(al) ? al : [];
+  const u = list.filter(a => a.to !== "agent"), g = list.filter(a => a.to === "agent");
+  const suf = typeof opts?.itemSuffix === "function" ? opts.itemSuffix : null;
+  const tail = a => {
+    const x = suf ? suf(a) : "";
+    return x ? ` ${x}` : "";
+  };
+  return (u.length ? `<div class="alerts">${u.map(a => `<div>⚠ ${esc(a.page ?? a.msg)}${tail(a)}</div>`).join("")}</div>` : "")
     + (g.length ? `<details class="agal sm mut" style="margin:-4px 0 10px;overflow-wrap:anywhere" ${open ? "open" : ""}><summary style="cursor:pointer;padding:2px 0;width:max-content;max-width:100%" `
       + `${tip("实验会话经 labmon wait 收到、自己处理的事（重跑失败的任务、补依赖、挪清单等），不算告警数")}>给实验会话的提示 ${g.length} 条</summary>`
-      + `${g.map(m => `<div style="padding:2px 0 2px 14px">· ${esc(m)}</div>`).join("")}</details>` : "");
+      + `${g.map(a => `<div style="padding:2px 0 2px 14px">· ${esc(a.msg)}${tail(a)}</div>`).join("")}</details>` : "");
 }
 // 主机的名字只有三种写法：短名 hostShort（表格的主机列、小图与时间线的行名、车道名、KPI 的注、项目页顶栏（top:true 去 h.label 末尾括号备注）；直接借来的叫「借 EVA」，其余用 id）；
 // 全名 h.label（主机清单里写的，借来的是「节点（借 EVA）」：告警、标题、悬停里的整句话）；组内服务器 fName「使用人（id）」（overview.html）
@@ -3924,7 +3935,17 @@ async function copyText(text) {
   }
 }
 
-/* ---------- 全站统一任务实时尾日志（#1173，Colab 池、算力池、主机与项目页共用唯一实现） ---------- */
+/* ---------- 全站统一任务实时日志（#1173 / #1303，Colab 池、算力池、主机与项目页共用唯一实现） ---------- */
+// 统一 `>_` 圆角终端框线性图标（Lucide square-terminal 风格，双页共用零重复）
+const LOG_TERM_SVG = '<svg class="ico lt-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m7 9.5 3.5 3L7 15.5"/><path d="M12.5 15.5h4.5"/></svg>';
+/**
+ * 返回统一的 `>_` 圆角终端框图标 SVG。
+ * @param {string} [cls]
+ */
+function logTermIcon(cls = "") {
+  if (!cls) return LOG_TERM_SVG;
+  return LOG_TERM_SVG.replace('class="ico lt-ico"', `class="${esc(`ico lt-ico ${cls}`)}"`);
+}
 function logTailParams(q) {
   const n = logTailNorm(q);
   const p = new URLSearchParams();
@@ -3937,7 +3958,7 @@ function logTailParams(q) {
   return p;
 }
 /**
- * 归一化尾日志查询参数。
+ * 归一化任务日志查询参数。
  * @param {Record<string, any> | null | undefined} q
  */
 function logTailNorm(q) {
@@ -3953,7 +3974,7 @@ function logTailNorm(q) {
   };
 }
 /**
- * 生成尾日志查询唯一键（含 root，缓存、防串台与离线合成日志共用）。
+ * 生成任务日志查询唯一键（含 root，缓存、防串台与离线合成日志共用）。
  * @param {Record<string, any>} q
  */
 function logTailKey(q) {
@@ -3961,7 +3982,7 @@ function logTailKey(q) {
   return [n.project, n.host, n.jobs, n.job, n.attempt_id, n.root].join("|");
 }
 /**
- * 拼装受控尾日志只读接口 URL（64 KiB / 1000 行纯文本，每次请求重鉴权）。
+ * 拼装受控任务日志只读接口 URL（64 KiB / 1000 行纯文本，每次请求重鉴权）。
  * @param {Record<string, any>} q
  * @param {string} [apiPrefix]
  * @param {number} [lines]
@@ -4046,15 +4067,22 @@ function logTailHostForJob(j, h = null, regs = null) {
   return "";
 }
 /**
- * 生成打开全站统一尾日志抽屉的轻量按钮。
+ * 生成打开全站统一任务日志抽屉/弹窗的终端图标按钮（唯一实现，#1303）：
+ * - 默认紧凑图标模式（`withLabel: false`）：22×22 柔和幽灵图标按钮，用于密集行/表格/卡片槽位；
+ * - 文字模式（`withLabel: true`）：`>_` 图标 +「日志」，用于宽松底栏与已有文字按钮同排齐平。
  * @param {Record<string, any>} q
- * @param {{label?: string, cls?: string, title?: string}} [opts]
+ * @param {{withLabel?: boolean, iconOnly?: boolean, label?: string, cls?: string, title?: string, ariaLabel?: string}} [opts]
  */
 function logTailBtn(q, opts = {}) {
   const n = logTailNorm(q);
   if (!n.project || !n.host || !n.jobs || !n.job) return "";
-  const label = opts.label || "尾日志";
-  const cls = opts.cls || "btn mini-btn logtail-btn";
+  const withLabel = opts.withLabel !== undefined ? !!opts.withLabel : (opts.iconOnly === false);
+  const label = opts.label || "日志";
+  const baseCls = withLabel ? "btn mini-btn logtail-btn lt-lbl" : "lt-ib logtail-btn";
+  const extraCls = String(opts.cls || "").trim();
+  const cls = extraCls ? `${baseCls} ${extraCls}` : baseCls;
+  const tipTxt = opts.title || "查看实时日志";
+  const ariaTxt = opts.ariaLabel || `查看任务 ${n.job} 实时日志`;
   const attrs = [
     `data-logtail="1"`,
     `data-lt-project="${esc(n.project)}"`,
@@ -4064,11 +4092,14 @@ function logTailBtn(q, opts = {}) {
     n.attempt_id ? `data-lt-attempt="${esc(n.attempt_id)}"` : "",
     n.root ? `data-lt-root="${esc(n.root)}"` : "",
     n.artifact_dir ? `data-lt-art="${esc(n.artifact_dir)}"` : "",
+    `aria-label="${esc(ariaTxt)}"`,
+    tip(tipTxt),
   ].filter(Boolean).join(" ");
-  return `<button type="button" class="${esc(cls)}" ${attrs}>${esc(label)}</button>`;
+  const inner = withLabel ? `${LOG_TERM_SVG}<span>${esc(label)}</span>` : LOG_TERM_SVG;
+  return `<button type="button" class="${esc(cls)}" ${attrs}>${inner}</button>`;
 }
 /**
- * 从带有 data-lt-* 的按钮读取尾日志查询参数。
+ * 从带有 data-lt-* 的按钮读取任务日志查询参数。
  * @param {HTMLElement | null | undefined} el
  */
 function logTailFromEl(el) {
@@ -4111,9 +4142,9 @@ function _normLogTailResp(j, n) {
   };
 }
 const LOG_TAIL_TIMEOUT_MS = 25000;
-const LOG_TAIL_TIMEOUT_MSG = "读取尾日志超时，请稍后点「刷新」重试";
+const LOG_TAIL_TIMEOUT_MSG = "读取实时日志超时，请稍后点「刷新」重试";
 /**
- * 取消尾日志状态对象上的在途请求。
+ * 取消任务日志状态对象上的在途请求。
  * @param {any} st
  */
 function logTailAbort(st) {
@@ -4123,7 +4154,7 @@ function logTailAbort(st) {
   try { ac.abort(); } catch (e) {}
 }
 /**
- * 发起一次任务尾日志拉取（离线优先读合成夹具 _queue_logs，在线走 GET /api/queue/log）。
+ * 发起一次任务实时日志拉取（离线优先读合成夹具 _queue_logs，在线走 GET /api/queue/log）。
  * 单次拉取默认 25 秒超时（给后端 20 秒总预算留 5 秒网络余量），支持外部 signal 主动取消并清理定时器。
  * @param {Record<string, any>} q
  * @param {{apiPrefix?: string, lines?: number, signal?: AbortSignal, timeoutMs?: number}} [opts]
@@ -4141,7 +4172,7 @@ async function logTailFetch(q, opts = {}) {
       : _normLogTailResp(mock, n);
   }
   if (typeof LIVE !== "undefined" && !LIVE) {
-    return {ok: false, offline: true, online: false, error: "离线预览模式下未包含该任务的实时尾日志"};
+    return {ok: false, offline: true, online: false, error: "离线预览模式下未包含该任务的实时日志"};
   }
   const url = logTailUrl(n, opts.apiPrefix || "", opts.lines || 1000);
   const timeoutMs = opts.timeoutMs === undefined ? LOG_TAIL_TIMEOUT_MS : Number(opts.timeoutMs) || 0;
@@ -4221,7 +4252,7 @@ async function logTailRefresh(st, current, paint, apiPrefix = "", opts = {}) {
   } catch (e) {
     if (ac?.signal?.aborted || e?.aborted || e?.name === "AbortError") res = {ok: false, aborted: true};
     else if (e?.timeout || e?.name === "TimeoutError") res = {ok: false, timeout: true, online: false, error: LOG_TAIL_TIMEOUT_MSG};
-    else res = {ok: false, error: e?.message || "读取尾日志失败"};
+    else res = {ok: false, error: e?.message || "读取任务日志失败"};
   } finally {
     if (st._ac === ac) st._ac = null;
   }
@@ -4229,11 +4260,11 @@ async function logTailRefresh(st, current, paint, apiPrefix = "", opts = {}) {
   st.loading = false;
   st.fetchedAt = Date.now() / 1000;
   st.data = res.ok || res.offline ? res : null;
-  if (!res.ok) st.err = res.error || "读取尾日志失败";
+  if (!res.ok) st.err = res.error || "读取任务日志失败";
   paint();
 }
 /**
- * 以纯文本（textContent）填充尾日志 <pre> 容器并维护滚动位置（绝不经 innerHTML 注入日志原文）。
+ * 以纯文本（textContent）填充任务日志 <pre> 容器并维护滚动位置（绝不经 innerHTML 注入日志原文）。
  * @param {string | null | undefined} text
  * @param {boolean} [autoScroll]
  * @param {ParentNode | null} [root]
@@ -4252,7 +4283,7 @@ function logTailFillPre(text, autoScroll = true, root = null, savedScrollTop = n
   else pre.scrollTop = prevTop;
 }
 /**
- * 渲染全站统一任务实时尾日志正文（<pre> 正文留空，挂载后统一经 logTailFillPre 以 textContent 写入）。
+ * 渲染全站统一任务实时日志正文（<pre> 正文留空，挂载后统一经 logTailFillPre 以 textContent 写入）。
  * @param {{q: Record<string, any>, loading?: boolean, data?: Record<string, any> | null, err?: string | null, autoScroll?: boolean, fetchedAt?: number | null}} st
  */
 function logTailRenderBody(st) {
@@ -4261,8 +4292,12 @@ function logTailRenderBody(st) {
   const text = data && typeof data.text === "string" ? data.text : "";
   const art = String(data?.artifact_dir || n.artifact_dir || "").trim();
   const autoScroll = st?.autoScroll !== false;
+  const isOfflineSnap = !!(data && (data.offline || data.online === false || data.live === false));
+  const modeTag = data
+    ? (isOfflineSnap ? '<span class="badge b-mute tag-sm">结束快照</span>' : '<span class="badge b-ok tag-sm">实时 · 最近 1000 行</span>')
+    : "";
   const metaParts = [
-    data?.source === "live" ? "实时尾日志" : "",
+    modeTag,
     n.project ? `项目 <b>${esc(n.project)}</b>` : "",
     n.host ? `算力 <code>${esc(n.host)}</code>` : "",
     n.jobs ? `清单 <code>${esc(n.jobs)}</code>` : "",
@@ -4279,15 +4314,15 @@ function logTailRenderBody(st) {
   let banner = "";
   if (st?.err) {
     banner = `<div class="rn-err logtail-note">${esc(st.err)}${art ? `<div class="sm mut" style="margin-top:4px">若实例已释放，可前往自存结果位置查看：<code>${esc(art)}</code></div>` : `<div class="sm mut" style="margin-top:4px">若实例已释放，请前往项目产物目录或 Google Drive 自存结果位置查看完整日志。</div>`}</div>`;
-  } else if (data?.offline || data?.online === false || data?.live === false) {
-    const why = data.offline_notice || data.note || "实例已释放或当前离线，以下为最后保留的日志末尾。";
+  } else if (isOfflineSnap) {
+    const why = data.offline_notice || data.note || "实例已释放或当前离线，以下为最后保留的日志快照。";
     banner = `<div class="rn-state logtail-note">${esc(why)}${art ? ` 自存结果位置：<code>${esc(art)}</code>` : " 完整产物请查看项目目录或 Google Drive 自存结果位置。"}</div>`;
   } else if (data?.truncated) {
     banner = `<div class="sm mut logtail-note">已按上限截取最后 64 KiB / 1000 行纯文本；更早输出请查看任务日志文件或自存结果位置。</div>`;
   }
   let body = "";
   if (st?.loading && !text) {
-    body = `<div class="empty logtail-empty">正在读取任务尾日志…</div>`;
+    body = `<div class="empty logtail-empty">正在读取任务日志…</div>`;
   } else if (text) {
     body = `<pre class="tail logtail-pre" id="logtail-pre"></pre>`;
   } else if (!st?.err) {

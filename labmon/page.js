@@ -20,7 +20,7 @@ const PAGE_HELP_TIPS = {
     title: "运行中进度、速度与超估时",
     def: "进度条按开始到预计结束的比例推进，速度来自日志最新步数；超估时会以琥珀色标出超出时长。",
     pts: [
-      "若任务开头加载久还没打步数，会暂用同类历史或清单估时；悬停或点开行看具体估算来源，多任务时可切紧凑视图。",
+      "若任务开头加载久还没打步数，会暂用同类历史或清单估时；悬停看估算来源，点右侧终端图标可直看实时日志，多任务时可切紧凑视图。",
     ],
   },
   p_resources: {
@@ -469,7 +469,7 @@ function topline() {
   const feedback = offBadge(OFFLINE, `，显示的是 ${tsNear(NOW)} 的数据`) || (BUSY ? '<span class="sm mut">采集中…</span>' : "");
   const s = `<div class="top">${EMBED ? meta : `${title}${actions}<div class="project-meta">${update} ${meta}</div>
     <div class="project-feedback" role="status">${feedback}</div>`}</div>`;
-  return s + alertBox(D.alerts, SS.get("agal", false)) + platformFaultNotes(D.hosts);
+  return s + alertBox(D.alerts, SS.get("agal", false), {itemSuffix: pageAlertLogTailBtn}) + platformFaultNotes(D.hosts);
 }
 
 /* ---------- 指标块与点击详情抽屉（唯一数据构造 KPI_MAP，#733） ---------- */
@@ -1075,6 +1075,107 @@ function bindKpiViewport(on) {
   } catch (e) {}
 }
 let PG_LT = null;
+// 项目页统一构造任务日志终端图标按钮（运行中紧凑/详细视图、顶部告警项与任务明细表共用唯一实现，#1303）
+function pageJobLogTailBtn(j, l = null, opts = {}) {
+  if (!j) return "";
+  const lane = l || (D.lanes || []).find(x => x.id === j.lane) || {};
+  const host = lane.colab_pool || lane.host || j.host || "";
+  const ltHost = logTailHostForJob({...lane, host, shared: lane.shared || (!host && lane.pool_id)}, hostOf(host), []);
+  return logTailBtn({
+    project: D.id || D.project,
+    host: ltHost,
+    jobs: lane.queue || lane.jobs || j.queue || "",
+    job: j.id || j.name,
+    attempt_id: j.attempt_id || "",
+    root: lane.root || j.root || "",
+    artifact_dir: j.artifact_dir || "",
+  }, opts);
+}
+// 项目页顶部告警项关联具体任务时附直达日志图标按钮（失败 / 无进度 / 日志静默 / 核验告警，#1303）
+// 严格按 start_ts、attempt_id、laneId 与告警消息中的车道/重试目标消歧；候选不唯一时绝不盲选第一个。
+function pageAlertLogTailBtn(a) {
+  if (!a || typeof a !== "object") return "";
+  if (a.job && (a.queue || a.jobs) && a.host) {
+    return logTailBtn({
+      project: a.project || D.id || D.project,
+      host: a.host,
+      jobs: a.jobs || a.queue,
+      job: a.job,
+      attempt_id: a.attempt_id || "",
+      root: a.root || "",
+      artifact_dir: a.artifact_dir || "",
+    }, {cls: "al-lt"});
+  }
+  const key = String(a.key || "");
+  const jobs = Array.isArray(D.jobs) ? D.jobs : [];
+  if (!key || !jobs.length) return "";
+  const lanes = Array.isArray(D.lanes) ? D.lanes : [];
+  const laneById = id => lanes.find(x => x.id === id) || null;
+  const msg = String(a.page ?? a.msg ?? "");
+  const aAttempt = String(a.attempt_id || "").trim();
+  const aLane = String(a.lane || "").trim();
+  const aStart = a.start_ts != null && a.start_ts !== "" && Number.isFinite(Number(a.start_ts)) ? Math.trunc(Number(a.start_ts)) : null;
+
+  const matchMsgLane = j => {
+    if (!msg) return false;
+    const ln = laneById(j.lane) || {id: j.lane, host: j.host, label: ""};
+    const h = hostOf(ln.host || j.host);
+    const whereFull = h?.label && ln.label ? `${h.label} ${ln.label}` : "";
+    if (whereFull && msg.includes(`（${whereFull}）`)) return true;
+    const dispName = laneName(ln, D.hosts);
+    if (dispName && msg.includes(`（${dispName}）`)) return true;
+    const qHost = ln.host || j.host || "";
+    const qFile = ln.queue || ln.jobs || j.queue || "";
+    if (qHost && qFile && msg.includes(`labmon queue retry ${qHost} ${qFile} `)) return true;
+    return false;
+  };
+
+  const pickUnique = (jobId, {wantStatus = "", laneId = "", startTs = null} = {}) => {
+    if (!jobId) return null;
+    const effLane = laneId || aLane;
+    const effStart = startTs != null ? startTs : aStart;
+    let cands = jobs.filter(j => j.id === jobId && (!effLane || j.lane === effLane));
+    if (wantStatus) cands = cands.filter(j => j.status === wantStatus);
+    if (aAttempt) cands = cands.filter(j => String(j.attempt_id || "") === aAttempt);
+    if (effStart != null) cands = cands.filter(j => j.start_ts != null && Math.trunc(Number(j.start_ts)) === effStart);
+    if (cands.length === 1) return cands[0];
+    if (cands.length <= 1) return null;
+    const byMsg = cands.filter(matchMsgLane);
+    return byMsg.length === 1 ? byMsg[0] : null;
+  };
+
+  let hit = null;
+  if (key.startsWith("failed:")) {
+    hit = pickUnique(key.slice(7), {wantStatus: "failed"});
+  } else if (key.startsWith("noprogress:") || key.startsWith("log_silent:")) {
+    const rest = key.slice(key.indexOf(":") + 1);
+    const noTier = rest.replace(/:(?:1h|2h|4h|8h)$/, "");
+    const mTs = noTier.match(/:(\d{9,})$/);
+    if (mTs) {
+      hit = pickUnique(noTier.slice(0, mTs.index), {wantStatus: "running", startTs: Number(mTs[1])});
+    }
+    if (!hit) {
+      hit = pickUnique(noTier, {wantStatus: "running"});
+    }
+  } else if (key.startsWith("verify:")) {
+    const projId = String(D.id || D.project || "");
+    const prefix = projId ? `verify:${projId}:` : "";
+    const tail = prefix && key.startsWith(prefix) ? key.slice(prefix.length) : key.split(":").slice(2).join(":");
+    // 按已知车道 ID 前缀匹配，兼容含冒号的 lane.id（如 ephemeral:colab-t4-01 / pool:a100:q1）
+    const laneHits = lanes
+      .filter(ln => ln?.id && tail.startsWith(`${ln.id}:`))
+      .sort((x, y) => y.id.length - x.id.length);
+    for (const ln of laneHits) {
+      const h = pickUnique(tail.slice(ln.id.length + 1), {laneId: ln.id});
+      if (h) { hit = h; break; }
+    }
+    if (!hit && !laneHits.length) {
+      const parts = key.split(":");
+      if (parts.length === 4) hit = pickUnique(parts[3], {laneId: parts[2]});
+    }
+  }
+  return hit ? pageJobLogTailBtn(hit, null, {cls: "al-lt"}) : "";
+}
 function openPageLogTail(q, triggerEl = null) {
   const n = logTailNorm(q);
   if (!n.project || !n.host || !n.jobs || !n.job) return;
@@ -1098,7 +1199,7 @@ function renderKpiModal(keepScroll = false) {
   if (!bg || !t || !bd) return;
   const isLt = KPI_OPEN === "__logtail__";
   const item = isLt
-    ? (PG_LT ? {title: `任务尾日志 · ${PG_LT.q.job}`, help: "经受控日志接口按本次执行实时拉取最后 64 KiB / 1000 行纯文本，每次刷新重新核验权限。", body: logTailRenderBody(PG_LT)} : null)
+    ? (PG_LT ? {title: `任务日志 · ${PG_LT.q.job}`, help: "经受控日志接口按本次执行实时拉取最后 64 KiB / 1000 行纯文本，每次刷新重新核验权限。", body: logTailRenderBody(PG_LT)} : null)
     : (KPI_OPEN ? KPI_MAP[KPI_OPEN] : null);
   if (!item) { closeKpi(); return; }
   const prevTop = keepScroll ? bd.scrollTop : 0;
@@ -2158,18 +2259,19 @@ function runningCard() {
 }
 // 运行中卡详细视图的一条在跑任务
 function runItem(j, l) {
+  const ltBtn = pageJobLogTailBtn(j, l, {cls: "ri-lt"});
   if (j.suspended) return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n进程已被系统挂起，需在目标机恢复运行\n日志最后更新 ${ts(j.log_mtime)}` + (j.last_line ? "\n" + j.last_line : ""))}>
-    <div class="row"><span class="sm" style="color:var(--warn);font-weight:600">⏸ 已挂起</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
-      <span class="sm nw">${j.progress ? j.progress[0] + "/" + j.progress[1] : ""} · 停在 ${tsNear(j.log_mtime)}</span></div>
+    <div class="row"><span class="sm nw" style="color:var(--warn);font-weight:600">⏸ 已挂起</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
+      <span class="sm nw">${j.progress ? j.progress[0] + "/" + j.progress[1] : ""} · 停在 ${tsNear(j.log_mtime)}</span>${ltBtn}</div>
     ${segBar([{w: jobFrac(j) * 100, bg: "var(--muted)"}], {cls: "meter", style: "margin:4px 0 0"})}</div>`;
   if (j.hold) return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已等 ${dur(j.elapsed_min * 60)}${holdLine(j)}` + (j.last_line ? "\n" + j.last_line : ""))}>
-    <div class="row"><span class="sm" style="color:var(--warn);font-weight:600">⏸ 暂停中</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
-      <span class="sm nw">已等 <b>${dur(j.elapsed_min * 60)}</b>${holdDepEta(j) && j.eta_ts ? ` · 预计 ${tsNear(j.eta_ts)} 放行` : ""}</span></div>
+    <div class="row"><span class="sm nw" style="color:var(--warn);font-weight:600">⏸ 暂停中</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
+      <span class="sm nw">已等 <b>${dur(j.elapsed_min * 60)}</b>${holdDepEta(j) && j.eta_ts ? ` · 预计 ${tsNear(j.eta_ts)} 放行` : ""}</span>${ltBtn}</div>
     <div class="sm mut ell" style="margin-top:3px">${esc(j.last_line || "等条件放行")}</div></div>`;
   const ph = ephemeralPhase(j);
   if (ph && ph.key !== "running") return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)}\n阶段：${ph.label}（暂停 noprogress 告警与 ETA 推演）` + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
     <div class="row">${ephemeralPhaseBadge(j)}<span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
-      <span class="sm nw mut">暂不推演 ETA</span></div>
+      <span class="sm nw mut">暂不推演 ETA</span>${ltBtn}</div>
     <div class="sm mut ell" style="margin-top:3px">${esc(j.last_line || `当前处于${ph.label}阶段，进入 running 后恢复 ETA 推演与停滞判定`)}</div></div>`;
   const f = jobFrac(j), sp = (j.speed || []).filter(p => p[0] >= NOW - 6 * 3600);
   const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
@@ -2184,7 +2286,7 @@ function runItem(j, l) {
     ? ` <span class="badge b-${drMeta.level} tag-sm" data-cdr-state="${esc(drMeta.state)}" ${tip(drMeta.errorText ? `${drMeta.text}\n原因：${drMeta.errorText}` : drMeta.text)}>${esc(drMeta.badge)}</span>` : "";
   return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已用 ${dur(j.elapsed_min * 60)}\n预计结束依据：${j.eta_source}` + (j.gpus?.length ? `\n占用：${gpuIndexText(j, jHostGpus)}` : "") + (vd?.tip ? `\n${vd.tip}` : "") + (drMeta ? `\nDrive 同步：${drMeta.badge}（${drMeta.text}）` : "") + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
     <div class="row"><span class="dot" style="background:${gcolor(j.group)}"></span><span class="mono ell">${esc(j.id)}</span>${gpuTag}${drRunBadge}<span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
-      <span class="sm nw">${j.overrun_min ? `<span style="color:var(--warn)">超估时 <b>+${dur(j.overrun_min * 60)}</b></span> · 估 ${dur(j.dur_min * 60)}` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`}</span></div>
+      <span class="sm nw">${j.overrun_min ? `<span style="color:var(--warn)">超估时 <b>+${dur(j.overrun_min * 60)}</b></span> · 估 ${dur(j.dur_min * 60)}` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`}</span>${ltBtn}</div>
     <div class="row" style="margin-top:4px">${segBar([{w: f * 100, bg: gcolor(j.group), cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "flex:1;min-width:40px;margin:0"})}
       <span class="sm num nw" style="min-width:92px;flex:none;text-align:right">${j.progress ? `${j.progress[0]}/${j.progress[1]}` : j.overrun_min ? "超估时" : Math.round(f * 100) + "% 估"}</span></div>
     ${mgRow}
@@ -2220,9 +2322,10 @@ function runCompact(run) {
       : j.overrun_min ? `<span style="color:var(--warn)">超估时 +${dur(j.overrun_min * 60)}</span>` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`;
     const mgTag = jGpuTxt ? ` <span class="sm mut num">[${esc(jGpuTxt)}]</span>` : "";
     const unbalTag = jVd?.unbalanced ? ` <span class="badge b-warn tag-sm">不均</span>` : "";
+    const ltBtn = pageJobLogTailBtn(j, l, {cls: "jr-lt"});
     return `<div class="jr" ${tip(tt)}><span class="mono ell">${esc(barName(j))}${mgTag}${unbalTag}</span><span class="sm mut ell hide-sm">${esc(ln)}</span>
       ${segBar([{w: (j.hold || inPrep ? 0 : f) * 100, bg: j.suspended ? "var(--muted)" : c, cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "margin:0"})}
-      <span class="sm num ell" style="text-align:right">${right}</span></div>`;
+      <span class="sm num ell" style="text-align:right">${right}</span>${ltBtn}</div>`;
   };
   let s = "";
   for (const [k, js] of by) {
@@ -2454,17 +2557,7 @@ function jobDetailsBody(filt, gf, q, tables) {
         const jMultiGpu = (jobGpuCount(j) || 0) > 1;
         const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
         const out = jobOutCell(j);
-        const host = l.colab_pool || l.host || j.host || "";
-        const ltHost = logTailHostForJob({...l, host, shared: l.shared || (!host && l.pool_id)}, hostOf(host), []);
-        const ltBtn = logTailBtn({
-          project: D.id || D.project,
-          host: ltHost,
-          jobs: l.queue || l.jobs || j.queue || "",
-          job: j.id || j.name,
-          attempt_id: j.attempt_id || "",
-          root: l.root || "",
-          artifact_dir: j.artifact_dir || "",
-        });
+        const ltBtn = pageJobLogTailBtn(j, l);
         const drHtml = typeof colabDriveResultHtml === "function" ? colabDriveResultHtml(j, {compact: true}) : "";
         return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
         <td>${badge(...stOf(j))}${prog}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r">${est}</td><td class="r">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>
@@ -2798,6 +2891,8 @@ document.addEventListener("click", e => {
   if (e.target.id === "kpi-modal" || e.target.closest?.("[data-kpi-close]")) { closeKpi(); return; }
   const ltOpen = e.target.closest?.("[data-logtail]");
   if (ltOpen) {
+    e.preventDefault();
+    e.stopPropagation();
     const q = logTailFromEl(ltOpen);
     if (q) openPageLogTail(q, ltOpen);
     return;
@@ -2821,7 +2916,7 @@ document.addEventListener("click", e => {
     if (act === "refresh") { refreshPageLogTail(); return; }
     if (act === "copy" && PG_LT.data?.text) {
       copyText(PG_LT.data.text).then(ok => {
-        if (ok) flashTip(e, "已复制尾日志", ltActEl);
+        if (ok) flashTip(e, "已复制任务日志", ltActEl);
       });
       return;
     }

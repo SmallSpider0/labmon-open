@@ -1293,7 +1293,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pq-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 6px; }
 .pq-cnt { font-weight: 500; }
 .pq-empty { margin-top: 10px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
-.w-task { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
+.w-task { display: flex; align-items: center; gap: 4px 6px; min-width: 0; }
+.w-task-main { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; flex: 0 1 auto; }
 .w-task .dot { flex: none; }
 .w-behind { margin-top: 2px; line-height: 1.35; white-space: normal; }
 .w-proj { color: var(--muted); white-space: nowrap; }
@@ -2020,6 +2021,8 @@ html.drw-on { overflow: hidden; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4),
 #drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 2; order: 2; justify-self: end; }
 #drw .waittbl:not(.wqtbl) tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; order: 3; }
+#drw .waittbl .w-task { justify-content: space-between; width: 100%; }
+#drw .waittbl .w-task-main { flex: 1 1 auto; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "落机"; display: inline; margin-right: 4px; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5),
@@ -2559,6 +2562,7 @@ body.more-open { overflow: hidden; }
   .jobtbl tr.job > td:nth-child(1) { grid-column: span 2; order: 1; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(3) { grid-column: span 2; order: 2; justify-self: end; }
   .jobtbl tr.job > td:nth-child(2) { grid-column: 1 / -1; order: 3; font-weight: 600; }
+  .jobtbl tr.job > td:nth-child(2) .j-nm-row { display: flex; justify-content: space-between; width: 100%; gap: 6px; }
   .jobtbl tr.job > td:nth-child(2) .nw { white-space: normal; overflow-wrap: anywhere; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(4), .jobtbl.no-host tr.job > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
   .jobtbl .prog { min-width: 0; }
@@ -2584,6 +2588,8 @@ body.more-open { overflow: hidden; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4),
   .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 2; order: 2; justify-self: end; }
   .waittbl:not(.wqtbl) tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; order: 3; }
+  .waittbl .w-task { justify-content: space-between; width: 100%; }
+  .waittbl .w-task-main { flex: 1 1 auto; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "落机"; display: inline; margin-right: 4px; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5),
@@ -2861,7 +2867,7 @@ body.more-open { overflow: hidden; }
   .htip-btn { min-width: 32px; min-height: 32px; width: 32px; height: 32px; font-size: 12px; }
   .pm-item { min-height: 42px; padding: 9px 12px; }
 }
-/* #1173 Colab 独立页与全站统一任务实时尾日志抽屉增量样式（复刻最新版 .card.pool-card 与 #/disk） */
+/* #1173 Colab 独立页与全站统一任务实时日志抽屉增量样式（复刻最新版 .card.pool-card 与 #/disk） */
 .colab-att-bar { margin: -2px 0 10px; }
 .colab-pool-card .pres-row { grid-template-columns: 36px minmax(0, 1fr) minmax(96px, auto); }
 .colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
@@ -3134,8 +3140,20 @@ body.more-open { overflow: hidden; }
 .colab-leave-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 12px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); min-width: 0; }
 .upick-chip.is-locked { opacity: .72; cursor: not-allowed; }
 .account-gemail .account-target { overflow-wrap: anywhere; word-break: break-word; }
-.logtail-btn { padding: 1px 6px; font-size: 11px; line-height: 1.4; }
-.ps-lt { margin-left: auto; padding: 0 5px; font-size: 10.5px; line-height: 16px; min-height: 18px; }
+/* 全站统一任务日志终端图标按钮（#1303）：紧凑幽灵图标模式 .lt-ib + 底栏文字模式 .lt-lbl */
+.lt-ib { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; flex: none; vertical-align: middle; transition: color .14s ease, background-color .14s ease, border-color .14s ease; }
+.lt-ib::after { content: ""; position: absolute; inset: -4px; }
+.lt-ib:hover { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--soft)); border-color: color-mix(in srgb, var(--accent) 28%, transparent); }
+.lt-ib:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; color: var(--accent); }
+.lt-ib .lt-ico { width: 14px; height: 14px; }
+.logtail-btn.lt-lbl { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; font-size: 11px; line-height: 1.5; vertical-align: middle; }
+.logtail-btn.lt-lbl .lt-ico { width: 13px; height: 13px; }
+.ps-lt { margin-left: auto; width: 20px; height: 20px; }
+.ps-lt .lt-ico { width: 13px; height: 13px; }
+.j-nm-row { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; vertical-align: middle; }
+.j-nm-main { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+#drw .jobtbl tr.job > td:nth-child(2) .j-nm-row { display: flex; justify-content: space-between; width: 100%; gap: 6px; }
+.dw-lt { margin-left: auto; }
 .logtail-wrap { display: flex; flex-direction: column; gap: 8px; }
 .logtail-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
 .logtail-meta { min-width: 0; overflow-wrap: anywhere; }

@@ -2908,6 +2908,27 @@ function etaOf(j) {
   return null;
 }
 
+// 工作台统一构造任务日志终端图标按钮（运行中表行内/展开底栏、等待表、主机抽屉与算力池槽位共用唯一实现，#1303）
+function jobLogTailBtn(j, opts = {}) {
+  if (!j || isOtherJob(j)) return "";
+  const project = String(j.project || j.link || "").trim();
+  const job = String(j.name || j.job || "").trim();
+  const jobs = String(j.queue || j.jobs || "").trim();
+  if (!project || !job || !jobs) return "";
+  const host = logTailHostForJob(j, opts.hostObj || j.h, D?.regs);
+  if (!host) return "";
+  if (typeof logTailVisible === "function" && !logTailVisible({project, host})) return "";
+  return logTailBtn({
+    project,
+    host,
+    jobs,
+    job,
+    attempt_id: j.attempt_id || "",
+    root: j.root || "",
+    artifact_dir: j.artifact_dir || "",
+  }, opts);
+}
+
 function jobsTable(rows, showHost, fold = false) {
   if (!rows.length) return `<div class="empty">没有任务在跑。</div>`;
   const n = showHost ? 10 : 9, f = fold ? tkFold(rows, TK_RUN, tkPinJ, "run") : {rows, hid: 0};
@@ -2937,8 +2958,12 @@ function jobsTable(rows, showHost, fold = false) {
       : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: barBg, cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw bar-val w-prog">估</span></div>` : `<span class="mut">—</span>`;
     const eta = e ? `<span class="nw" ${tip("依据：" + e.src)}>${e.rem < 0 ? `<span style="color:var(--warn)">超时 ${dur(-e.rem)}</span>` : `剩 ${dur(e.rem)} · ${tsHM(e.ts)}`}</span>` : `<span class="mut">—</span>`;
     const nameHtml = anon ? `<span class="nw${otherPersonName(j) ? "" : " mut"}">${esc(otherJobLabel(j, "run"))}</span>` : `<span class="nw">${esc(j.name)}</span>`;
+    const rowLtBtn = anon ? "" : jobLogTailBtn(j, {cls: "j-lt"});
+    const nameCell = rowLtBtn
+      ? `<div class="j-nm-row"><span class="j-nm-main">${nameHtml}${old ? ` ${old}` : ""}${ex ? ` ${ex}` : ""}</span>${rowLtBtn}</div>`
+      : `${nameHtml} ${old}${ex}`;
     const trAttr = anon ? ` class="job job-anon"` : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）；他人行加 job job-anon 复用窄屏卡片网格且不可点击展开
-    let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
+    let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameCell}</td>
       ${showHost ? `<td class="nw"><a href="${esc(DH.host(h.id))}" data-drw="${esc(DH.host(h.id))}">${esc(hostShort(h))}</a></td>` : ""}
       <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm nw">${esc(gpuTxt)}</td>
       <td class="r" ${vramTipAttr}>${u.vram != null ? esc(mb2gs(u.vram)) : "—"} <span class="mut">/ ${u.vram_peak != null ? esc(mb2gs(u.vram_peak)) : "—"}</span>${vramUnbal}</td>
@@ -3001,15 +3026,7 @@ function jobDetail(j) {
   if (j.tag || j.stop) kv.push(["tag / 停法", `${esc(j.tag || "—")} / ${esc(j.stop || "—")}`]);
   if (u.rd != null || u.cores_peak != null) kv.push(["CPU 与读写", [`此刻 ${esc(g1s(u.cores))} 核、读 ${g1(u.rd)} / 写 ${g1(u.wr)} MiB/s`, ioText(u)].filter(Boolean).join("；")]);
   if (hintText(j)) kv.push(["资源提示", `${esc(hintText(j))} <span class="mut">（${HINT_NOTE}）</span>`]);
-  const ltBtn = logTailBtn({
-    project: j.project || j.link || "",
-    host: logTailHostForJob(j, j.h, D?.regs),
-    jobs: j.queue || "",
-    job: j.name || "",
-    attempt_id: j.attempt_id || "",
-    root: j.root || "",
-    artifact_dir: j.artifact_dir || "",
-  });
+  const ltBtn = jobLogTailBtn(j, {withLabel: true});
   return `<div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("")}</div>`
     + (j.tail?.length ? `<pre class="tail">${esc(j.tail.join("\n"))}</pre>` : `<div class="empty">没有日志末尾。</div>`)
     + `<div class="row wrap sm" style="margin-top:6px;gap:8px">${ltBtn}${visibleProject(j.link) ? `<a href="#/p/${encodeURIComponent(j.link)}">在项目页看 →</a>` : ""}</div>`;
@@ -3345,17 +3362,7 @@ function waitTaskCell(x, opts = {}) {
   const pHtml = pLbl
     ? (pLink ? `<a class="w-proj sm" href="#/p/${encodeURIComponent(pLink)}">${esc(pLbl)}</a>` : `<span class="w-proj sm mut">${esc(pLbl)}</span>`)
     : "";
-  const canReadLt = !x.colab_actions || (typeof canReadPoolJobLog === "function" ? canReadPoolJobLog(x) : true);
-  const ltBtn = x.project && x.queue && x.name && canReadLt
-    ? logTailBtn({
-        project: x.project,
-        host: logTailHostForJob(x, x.h, D?.regs),
-        jobs: x.queue,
-        job: x.name,
-        attempt_id: x.attempt_id || "",
-        root: x.root || "",
-      })
-    : "";
+  const ltBtn = jobLogTailBtn(x);
   const canCpAct = !!(x.colab_actions && x.project && x.queue && x.name && typeof canControlPoolJob === "function" && canControlPoolJob(x));
   let cpBtns = "";
   if (canCpAct) {
@@ -3369,7 +3376,7 @@ function waitTaskCell(x, opts = {}) {
       `data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-jid="${esc(x.job_id)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}`, "取消", `取消排队任务 ${x.project} / ${x.name}，将从清单中移除。`);
     cpBtns = `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>置顶</button>${cancel}</span>`;
   }
-  return `<td ${tp}><div class="w-task"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${ltBtn}${cpBtns}</div></td>`;
+  return `<td ${tp}><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${cpBtns}</div>${ltBtn}</div></td>`;
 }
 
 function waitingTable(w, showHost, foldOrOpts = false) {

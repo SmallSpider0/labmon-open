@@ -1,4 +1,4 @@
-/* ---------- Colab 独立一级页（#/colab）、全站任务实时尾日志抽屉、编辑 Colab 池抽屉与抢卡恢复抽屉（#1173） ---------- */
+/* ---------- Colab 独立一级页（#/colab）、全站任务实时日志抽屉、编辑 Colab 池抽屉与抢卡恢复抽屉（#1173） ---------- */
 // 1:1 复刻最新版算力池 .card.pool-card 视觉与 #1167 趋势交互：单人池（1 人）vs 多人共享池（≥2 人，不设人数上限）
 
 const COLAB_ACCELS = ["A100", "H100", "L4", "T4", "G4", "CPU", "v5e1", "v6e1"];
@@ -1657,7 +1657,7 @@ function canControlPoolJob(item) {
 }
 
 /**
- * 统一判定当前登录用户是否有权读取某条 Colab 池任务的实时尾日志（对齐 GET /api/queue/log 的 own="queue" 授权）。
+ * 统一判定当前登录用户是否有权读取某条 Colab 池任务的实时日志（对齐 GET /api/queue/log 的 own="queue" 授权）。
  * @param {any} item
  */
 function canReadPoolJobLog(item) {
@@ -2287,7 +2287,7 @@ function colabRacksSec(p, liveEntries, now) {
     const hasTaskId = !!(qProj && qJobs && qJob);
     const canPoolKill = isManaged && wcActive && hasTaskId && !!qAid;
     const ltBtn = hasTaskId && canReadPoolJobLog({project: qProj})
-      ? logTailBtn({project: qProj, host: isManaged ? p.pool_id : logTailHostForJob(curJ, h), root: curJ?.root || "", jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""})
+      ? logTailBtn({project: qProj, host: isManaged ? p.pool_id : logTailHostForJob(curJ, h), root: curJ?.root || "", jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}, {withLabel: true})
       : "";
     const canCtl = canControlPoolJob({project: qProj || h?.project || ""});
     const taskBtn = (act, label, impact, cls) => colabConfirmBtn(
@@ -2459,7 +2459,7 @@ function colabCuFoldSec(p, now) {
 }
 
 /**
- * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并附加置顶 / 取消 / 尾日志动作）。
+ * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并附加置顶 / 取消 / 日志动作）。
  * @param {any} p
  * @param {Map<string, any>} hostsById
  */
@@ -3887,7 +3887,7 @@ function colabPage() {
   return s;
 }
 
-/* ---------- 工作台全站统一「任务实时尾日志」右侧抽屉（#/log-tail?...） ---------- */
+/* ---------- 工作台全站统一「任务实时日志」右侧抽屉（#/log-tail?...） ---------- */
 /** @type {{key: string, q: any, loading: boolean, data: any, err: string | null, autoScroll: boolean, fetchedAt: number | null, reqId: number, _ac?: AbortController | null} | null} */
 let WLT = null;
 function logTailLeave() {
@@ -3918,7 +3918,7 @@ function logTailDrawer(rawQuery) {
     Promise.resolve().then(() => { if (WLT === opened) logTailRefreshWork(); });
   }
   const sub = `${q.project || "项目"} · ${q.host || "算力"}`;
-  return dHead(`<span class="fav">${icon("list")}</span>`, `任务尾日志 · ${esc(q.job || "—")}`, esc(sub))
+  return dHead(`<span class="fav">${logTermIcon()}</span>`, `任务日志 · ${esc(q.job || "—")}`, esc(sub))
     + `<div class="db"><section class="card">${logTailRenderBody(WLT)}</section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
