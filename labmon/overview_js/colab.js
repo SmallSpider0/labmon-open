@@ -2566,6 +2566,71 @@ function colabOwnerManualFold(pid, opts = {}) {
 }
 
 /**
+ * 生成补配独立云盘同步或升级供给端的手动命令列表（池主上手清单、状态提示条与编辑抽屉唯一共用）。
+ * @param {string} pid
+ * @param {any} ds
+ */
+function colabDriveManualSteps(pid, ds) {
+  if (ds?.upgradeRequired) {
+    return {
+      intro: "升级本机命令行并重装供给端守护即可启用新版云盘体检：",
+      steps: [
+        {cmd: "labmon update", note: "更新本机命令行与 skill"},
+        {cmd: `labmon colab host install --pool ${pid}`, note: "重装常驻守护使新版生效"},
+      ],
+    };
+  }
+  const isSyncOnly = !!(ds?.ready && ds?.syncProtocol === 1 && !ds?.autoSyncReady);
+  if (isSyncOnly) {
+    return {
+      intro: "本机目录共享已就绪；开启全自动同步须配独立 Google Drive 远端并重装守护（已有独立远端把 gdrive 换成对应远端名即可）：",
+      steps: [
+        {cmd: "rclone config create gdrive drive scope=drive", note: "新建独立 Google Drive 远端（按终端提示完成本人 Google 授权）"},
+        {cmd: `labmon colab host install --pool ${pid} --drive-remote gdrive`, note: "为本机常驻守护绑定该远端并重启生效（前台调试可改用 host run）"},
+        {cmd: `labmon colab drive-setup --pool ${pid} --drive-remote gdrive --json`, note: "复查独立远端权限并确认自动同步就绪"},
+      ],
+    };
+  }
+  return {
+    intro: "在本机终端运行体检命令并按输出提示处理：",
+    steps: [
+      {cmd: `labmon colab drive-setup --pool ${pid} --json`, note: "检查本机云盘目录共享权限并自动发现可用项目"},
+    ],
+  };
+}
+
+/**
+ * 云盘共享/自动同步手动 CLI 命令折叠框唯一实现（池主上手清单第 3 步与主卡提示条共用）。
+ * @param {string} pid
+ * @param {any} ds
+ * @param {{cls?: string, summary?: string}} [opts]
+ */
+function colabDriveManualFold(pid, ds, opts = {}) {
+  const {intro, steps} = colabDriveManualSteps(pid, ds);
+  const allCmd = steps.map(s => s.cmd).join("\n");
+  const cls = opts.cls ? `dfold ${opts.cls}` : "dfold colab-manual-fold";
+  const bodyHtml = steps.length === 1
+    ? `<div class="storage-note-cmd"><code>${esc(steps[0].cmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(steps[0].cmd)}">复制命令</button></div>`
+    : `<div class="row wrap" style="justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
+        <span class="sm mut">${esc(intro)}</span>
+        <button type="button" class="btn mini-btn" data-copy="${esc(allCmd)}">复制全部命令</button>
+      </div>
+      <ol class="colab-manual-ol sm">${steps.map(s => `<li><code>${esc(s.cmd)}</code> <span class="mut">${esc(s.note)}</span></li>`).join("")}</ol>`;
+  return `<details class="${cls}">
+    <summary class="sm mut">${esc(opts.summary || "不用 AI，手动命令")}</summary>
+    <div class="colab-manual-body">${bodyHtml}</div>
+  </details>`;
+}
+
+/** 与后端 labmon/colab_pool/model.py 对齐的 Colab 池默认策略常量（仅作离线/合成快照缺 has_custom_config 时的兜底比对）。 */
+const COLAB_POOL_DEFAULTS = {
+  concurrency_mode: "auto",
+  max_concurrent: 5,
+  default_timeout_min: 360,
+  idle_release_s: 300,
+};
+
+/**
  * 判定 Colab 池是否属于「已激活/可用算力」（唯一实现，供首页首屏联动与 #/colab 空壳分流共用）：
  * 区分后端为新账号默认预建的未激活空壳个人池，与真实可用/已配置/已加入的共享池。
  * @param {any} p
@@ -2596,10 +2661,18 @@ function colabPoolIsUsable(p) {
     || !!p.subscription
     || !!p.expire_at
     || (Array.isArray(p.lots) && p.lots.length > 0);
-  const hasManualCfg = (Array.isArray(p.gpu_order) && p.gpu_order.length > 0)
+  const defaultLabel = p.owner ? `${p.owner} 的 Colab 池` : "";
+  const cleanLabel = String(p.label || "").trim();
+  const hasManualCfg = p.has_custom_config === true
+    || (typeof p.concurrency_mode === "string" && p.concurrency_mode !== COLAB_POOL_DEFAULTS.concurrency_mode)
+    || (typeof p.max_concurrent === "number" && p.max_concurrent !== COLAB_POOL_DEFAULTS.max_concurrent)
+    || (typeof p.default_timeout_min === "number" && p.default_timeout_min !== COLAB_POOL_DEFAULTS.default_timeout_min)
+    || (typeof p.idle_release_s === "number" && p.idle_release_s !== COLAB_POOL_DEFAULTS.idle_release_s)
+    || p.default_max_cu != null
+    || (Array.isArray(p.gpu_order) && p.gpu_order.length > 0)
     || !!p.high_mem
-    || p.require_drive_sync === true
-    || p.default_max_cu != null;
+    || typeof p.require_drive_sync === "boolean"
+    || !!(defaultLabel && cleanLabel && cleanLabel !== defaultLabel);
   const hasGrabOrAlerts = !!(
     p.grab_progress?.active
     || p.grab_attention
@@ -2746,7 +2819,6 @@ function colabOwnerChecklistSec(p, liveEntries, now) {
   const pid = p.pool_id;
   const ownerPrompt = colabOwnerOnboardPrompt(pid, p);
   const drivePrompt = colabOwnerDrivePrompt(pid, p);
-  const driveCmd = `labmon colab drive-setup --pool ${pid} --json`;
 
   const s2Acts = step2Ok
     ? ""
@@ -2770,7 +2842,7 @@ function colabOwnerChecklistSec(p, liveEntries, now) {
     : `<button type="button" class="btn pri mini-btn" data-copy="${esc(drivePrompt)}" data-colab-drive-ai="${esc(pid)}">复制给 AI 自动处理</button>`;
   const s3Extra = step3Ok || s3Locked
     ? ""
-    : `<div class="colab-ob-extra"><details class="dfold colab-manual-fold"><summary class="sm mut">不用 AI，手动命令</summary><div class="colab-manual-body"><div class="storage-note-cmd"><code>${esc(ds.upgradeRequired ? `labmon update && labmon colab host install --pool ${pid}` : driveCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(ds.upgradeRequired ? `labmon update && labmon colab host install --pool ${pid}` : driveCmd)}">复制命令</button></div></div></details></div>`;
+    : `<div class="colab-ob-extra">${colabDriveManualFold(pid, ds)}</div>`;
 
   const pushNeed = colabIsShared(p) && isPushConfigured((typeof ACC !== "undefined" && ACC.me) || ME) === false;
   const s4Desc = step4Ok
@@ -3168,9 +3240,6 @@ function colabDriveSetupStrip(p) {
   if (!ds.known || ds.autoSyncReady) return "";
   if (ds.ready && ds.syncProtocol !== 1) return "";
   const aiPrompt = colabOwnerDrivePrompt(p.pool_id, p);
-  const manualCmd = ds.upgradeRequired
-    ? `labmon update && labmon colab host install --pool ${p.pool_id}`
-    : `labmon colab drive-setup --pool ${p.pool_id} --json`;
   const isSyncOnly = ds.ready && ds.syncProtocol === 1 && !ds.autoSyncReady;
   const badge = isSyncOnly ? "自动同步待配置" : ds.badge;
   const level = isSyncOnly ? "warn" : ds.level;
@@ -3186,10 +3255,7 @@ function colabDriveSetupStrip(p) {
       <span class="sp"></span>
       <span class="colab-mydrive-acts"><button type="button" class="btn mini-btn pri" data-copy="${esc(aiPrompt)}" data-colab-drive-ai="${esc(p.pool_id)}">复制给 AI 自动处理</button></span>
     </div>
-    <details class="dfold colab-manual-inline">
-      <summary class="sm mut">不用 AI，手动命令</summary>
-      <div class="storage-note-cmd" style="margin-top:4px"><code>${esc(manualCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(manualCmd)}">复制命令</button></div>
-    </details>
+    ${colabDriveManualFold(p.pool_id, ds, {cls: "colab-manual-inline"})}
   </div>`;
 }
 
@@ -4028,6 +4094,18 @@ function colabEditDrawer(pid) {
       ${provConfigured ? tokenBtn("tok-issue", "轮换供给端令牌") + tokenBtn("tok-revoke", "撤销令牌")
         : `<button type="button" class="btn mini-btn" data-ced="tok-issue"${actionDis}>生成供给端令牌</button>`}
     </div>`;
+  const provSyncOnly = !!(provPool.provider_online && provDriveMeta.ready && provDriveMeta.syncProtocol === 1 && !provDriveMeta.autoSyncReady);
+  const provSyncExtraHtml = provSyncOnly ? (() => {
+    const {intro, steps} = colabDriveManualSteps(pid, provDriveMeta);
+    const allCmd = steps.map(s => s.cmd).join("\n");
+    return `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)">
+      <div class="row wrap" style="justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
+        <span class="sm mut">${esc(intro)}</span>
+        <button type="button" class="btn mini-btn" data-copy="${esc(allCmd)}">复制同步配置命令</button>
+      </div>
+      <ol class="colab-manual-ol sm">${steps.map(s => `<li><code>${esc(s.cmd)}</code> <span class="mut">${esc(s.note)}</span></li>`).join("")}</ol>
+    </div>`;
+  })() : "";
   const provSec = isOwner ? `<section class="card" data-colab-prov-sec="1"><div class="chd wrap"><b>本机供给端与 Drive 体检</b>${helpTip("colab_guard")}${helpTip("colab_auto_sync")}<span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
     <div class="sm mut">自动抢卡、收编手工实例与成员云盘目录共享均由池主本机供给端完成（Google 账号凭据只留在本机）。</div>
     ${provDriveMeta.known ? `<div class="sm ${provDriveMeta.ready ? "mut" : "colab-exp-warn"}" style="margin-top:4px">${esc(provDriveMeta.label)}</div>` : ""}
@@ -4041,7 +4119,7 @@ function colabEditDrawer(pid) {
       footHtml: colabOwnerManualFold(pid, {
         summary: "不用 AI，手动命令与令牌管理",
         includeDebug: true,
-        extraHtml: tokenActsHtml,
+        extraHtml: provSyncExtraHtml + tokenActsHtml,
         open: popIs("colab", JSON.stringify(["tok-issue", pid])) || popIs("colab", JSON.stringify(["tok-revoke", pid])),
       }),
     })}</div>

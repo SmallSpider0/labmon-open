@@ -3219,6 +3219,30 @@ module.exports = function register(ctx) {
     has(stripHtml, "不用 AI，手动命令", "未就绪提示条手动命令应锁进折叠框");
     has(stripHtml, 'data-help="colab_auto_sync"');
     ok(stripHtml.indexOf("复制给 AI 自动处理") < stripHtml.indexOf("不用 AI，手动命令"));
+    // 2b. s3SyncOnly（目录共享已就绪，仅缺独立云盘同步授权）：提示条与池主 4 步清单第 3 步手动折叠区均须给独立远端 + --drive-remote 完整命令，不再只给无参 drive-setup 死循环
+    const syncOnlyPool = {
+      ...structuredClone(ovSnap.colab_pools[0]),
+      is_owner: true, provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+      supply_alert: null, rescue_count: 0, shared: false, members: ["boss"],
+      job_counts: {queued: 0, running: 0, stopping: 0, done: 0, failed: 0, verify: 0},
+      active_leases: 0, cu_summary: {total_cu: 0, by_user: {}, rows: []},
+      drive_share_protocol: 1, drive_share_ready: true, drive_scope_level: "app_only", drive_setup_code: "ready",
+      sync_protocol: 1, drive_sync_ready: false,
+      provider_info: {
+        online: true, reconciled: true, configured: true, last_seen: ovSnap.generated - 10,
+        guard_version: 1, sessions_complete: true,
+        drive_share_protocol: 1, drive_share_ready: true, drive_scope_level: "app_only", drive_setup_code: "ready",
+        sync_protocol: 1, drive_sync_ready: false,
+      },
+    };
+    const syncStripHtml = run(COwn, `colabDriveSetupStrip(${JSON.stringify(syncOnlyPool)})`);
+    const syncListHtml = run(COwn, `colabOwnerChecklistSec(${JSON.stringify(syncOnlyPool)}, [], ${ovSnap.generated})`);
+    for (const [label, html] of [["colabDriveSetupStrip(s3SyncOnly)", syncStripHtml], ["colabOwnerChecklistSec(s3SyncOnly)", syncListHtml]]) {
+      has(html, "rclone config create gdrive drive scope=drive", `${label} 手动折叠区须包含独立远端配置步骤`);
+      has(html, "labmon colab host install --pool colab:boss --drive-remote gdrive", `${label} 手动折叠区须包含 --drive-remote 守护重启步骤`);
+      has(html, "labmon colab drive-setup --pool colab:boss --drive-remote gdrive --json", `${label} 手动折叠区须包含带 --drive-remote 的核验命令`);
+      ok(!html.includes("<code>labmon colab drive-setup --pool colab:boss --json</code>"), `${label} 不得再只给无参 drive-setup 导致重复体检死循环`);
+    }
 
     // 3. 非池主成员视图收紧 storage.js:487-491：隐藏「打开 Drive 回收站 / 复制清空命令」写操作按钮，池主保留
     const trashPoolBase = {
@@ -3322,6 +3346,22 @@ module.exports = function register(ctx) {
     run(CShell, 'D.colab_pools[0].pending_invites_count = 0; render(false);');
     ok(run(CShell, 'colabPoolIsUsable(D.colab_pools[0])') === false, "撤回待确认邀请且无其他激活痕迹时应回到空壳判定");
     has(el(CShell, "view").innerHTML, 'data-colab-empty-guide="1"', "撤回待确认邀请后应回到空态双角色分流卡");
+    // 池主保存任意非默认并发/保护策略（或后端标记 has_custom_config）时，即使尚未接通供给端，也必须保留完整池卡与设置入口
+    for (const [desc, patch] of [
+      ["concurrency_mode=manual", {concurrency_mode: "manual"}],
+      ["max_concurrent=1", {max_concurrent: 1}],
+      ["default_timeout_min=60", {default_timeout_min: 60}],
+      ["idle_release_s=0", {idle_release_s: 0}],
+      ["require_drive_sync=false", {require_drive_sync: false}],
+      ["has_custom_config=true", {has_custom_config: true}],
+    ]) {
+      const pCustom = {...structuredClone(shellSnap.colab_pools[0]), ...patch};
+      ok(run(CShell, `colabPoolIsUsable(${JSON.stringify(pCustom)})`) === true, `保存 ${desc} 后 colabPoolIsUsable 必须为 true`);
+    }
+    run(CShell, 'D.colab_pools[0].concurrency_mode = "manual"; D.colab_pools[0].max_concurrent = 1; D.colab_pools[0].has_custom_config = true; render(false);');
+    has(el(CShell, "view").innerHTML, 'class="card pool-card colab-pool-card"', "保存自定义并发策略后必须展示池卡而非退回空态分流卡");
+    has(el(CShell, "view").innerHTML, 'data-drw="#/colab/edit/colab%3Acarol"', "保存自定义并发策略后必须保留设置入口");
+    run(CShell, 'D.colab_pools[0].concurrency_mode = "auto"; D.colab_pools[0].max_concurrent = 5; D.colab_pools[0].has_custom_config = false; render(false);');
     // 一旦接通供给端、开启共享或产生任务/余额，即自动切入完整池卡（含池主上手清单）
     run(CShell, 'D.colab_pools[0].provider_online = true; D.colab_pools[0].provider_info.configured = true; render(false);');
     const hActivated = el(CShell, "view").innerHTML;

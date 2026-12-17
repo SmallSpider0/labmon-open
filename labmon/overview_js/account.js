@@ -1103,12 +1103,18 @@ function aiOnboardPrompt(base, entry, opts = {}) {
       : isSyncOnly
         ? `请帮我为 Colab 池 \`${pid}\`${labelPart} 补齐 Google Drive 自动同步配置（开跑前预拉输入、运行中存断点、结束后自动回传产物与完整日志）${urlPart}：`
         : `请帮我检查并配通 Colab 池 \`${pid}\`${labelPart} 的 Google Drive 目录共享与自动同步${urlPart}：`;
+    const step2Line = isSyncOnly
+      ? `2. 配置独立云盘同步远端（避免重复跑无参体检）：本机目录共享已就绪，开启远端自动同步须在本机配置独立 Drive-only \`rclone\` 远端（如 \`rclone config create gdrive drive scope=drive\`，或复用已有独立 Drive 远端；严禁向远端实例下发宽权限 Colab 登录令牌），需要我本人在终端完成 Google 授权时集中提示我确认。${AI_QA_TOOL_HINT}`
+      : `2. 自动体检本机 Drive 目录共享：运行 \`${driveSetupCmd}\`，优先复用当前 Colab 登录身份自动发现可用 GCP 项目并完成保存；仅在需要新建项目、开启 Drive API（\`--project <项目ID> --enable\`）或首次授权时集中向我确认。${AI_QA_TOOL_HINT}`;
+    const step3Line = isSyncOnly
+      ? `3. 绑定远端重启守护并核验：运行 \`labmon colab host install --pool ${pid} --drive-remote <远端名>\` 更新常驻守护，再运行 \`labmon colab drive-setup --pool ${pid} --drive-remote <远端名> --json\` 与 \`labmon colab host status --pool ${pid} --json\` 验证 \`drive_sync_ready: true\`；随后可顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新空间分布。`
+      : `3. 按需开启远端自动同步：若我需要自动拉取输入、自动保存断点与结束后自动回传产物日志，请为本机配置独立 Drive-only \`rclone\` 远端（严禁向远端实例下发宽权限 Colab 登录令牌），再用 \`labmon colab host install --pool ${pid} --drive-remote <远端名>\` 更新常驻守护，并用 \`labmon colab drive-setup --pool ${pid} --drive-remote <远端名> --json\` 验证 \`drive_sync_ready: true\`；随后可顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新空间分布。`;
     return [
       goalLine,
       "",
       `1. 检查版本与现状：先运行 \`labmon update\` 确认本机命令行与 \`lab-experiments\` skill 为最新版，然后读 \`lab-experiments\` skill 的 \`colab.md\`，并运行 \`labmon colab host status --pool ${pid} --json\` 查看当前供给端与 Drive 体检状态。`,
-      `2. 自动体检本机 Drive 目录共享：运行 \`${driveSetupCmd}\`，优先复用当前 Colab 登录身份自动发现可用 GCP 项目并完成保存；仅在需要新建项目、开启 Drive API（\`--project <项目ID> --enable\`）或首次授权时集中向我确认。${AI_QA_TOOL_HINT}`,
-      `3. 按需开启远端自动同步：若我需要自动拉取输入、自动保存断点与结束后自动回传产物日志，请为本机配置独立 Drive-only \`rclone\` 远端（严禁向远端实例下发宽权限 Colab 登录令牌），再用 \`labmon colab host install --pool ${pid} --drive-remote <远端名>\` 更新常驻守护并验证 \`drive_sync_ready: true\`；随后可顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新空间分布。`,
+      step2Line,
+      step3Line,
       "4. 安全边界：绝不要向我索要看板口令、设置码、供给端令牌、Google 账号密码或任何私钥内容；所有登录与授权均由我本人在本机完成。",
     ].join("\n");
   }
