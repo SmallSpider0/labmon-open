@@ -4031,17 +4031,23 @@ class TestEphemeralFailGrace(MediumTest):
                     fail_grace=30.0, poster=fake_post,
                 )
                 tr.start()
-                if mode == "cancel":
-                    tm = threading.Timer(0.08, tr.cancel_unassign_delay)
-                else:
-                    tm = threading.Timer(0.08, lambda: os.kill(os.getpid(), signal.SIGINT))
-                tm.start()
-                try:
+                orig_wait = tr._delay_cancel.wait
+                triggered = False
+
+                def trigger_in_grace(timeout=None):
+                    nonlocal triggered
+                    if not triggered:
+                        triggered = True
+                        if mode == "cancel":
+                            tr.cancel_unassign_delay()
+                        else:
+                            os.kill(os.getpid(), signal.SIGINT)
+                    return orig_wait(timeout)
+
+                with mock.patch.object(tr._delay_cancel, "wait", trigger_in_grace):
                     t0 = time.monotonic()
                     tr.finish(ok=False, rc=1, note="KeyError: lr")
                     elapsed = time.monotonic() - t0
-                finally:
-                    tm.cancel()
 
             self.assertLess(elapsed, 2.0, f"mode={mode} 未立即中断保修期")
             self.assertEqual(events, ["open:running", "open:failed", "close"])

@@ -24,9 +24,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, make_token, register  # noqa: E402
+from fixtures import NO_HOSTS, board, isolated, make_token, register  # noqa: E402
 
-from tests.sizes import LargeTest, SmallTest  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import __main__ as M  # noqa: E402
 from labmon import backup  # noqa: E402
 from labmon import client  # noqa: E402
@@ -480,6 +480,119 @@ class SessionIdTest(SmallTest):
         self.assertNotIn(c, (a, d))
 
 
+class WaitCommitConcurrencyTest(MediumTest):
+    """长轮询投递提交并发屏障回归（#1228）：防响应刷出后、commit_delivery 落盘/写 _RIDS 前的竞态。"""
+
+    def setUp(self):
+        self.d = isolated(self)
+        (self.d / "proj").mkdir()
+        cfg = self.d / "proj" / "monitor.toml"
+        cfg.write_text('id = "p1"\n')
+        register(cfg)
+        save_json(PJ.out_dir("p1") / "snapshot.json", {
+            "id": "p1", "generated": time.time(), "alerts": [{"key": "a1", "msg": "一"}], "hosts": [], "lanes": [], "jobs": [],
+        })
+        with W._RID_LOCK:
+            W._RIDS.clear()
+
+    def tearDown(self):
+        with W._RID_LOCK:
+            W._RIDS.clear()
+
+    def test_same_rid_replay_waits_for_commit_after_save_json(self):
+        # 竞态 A：commit_delivery 落盘 reported 释放 _reg_locked 后、写 _RIDS 前收到同 rid 重放，必须命中原结果而非返空。
+        saved_and_unlocked, release, t2_started = threading.Event(), threading.Event(), threading.Event()
+        orig_reg, orig_save = PJ._reg_locked, W.save_json
+        sf_name, committed_on_disk = str(W.state_file(PJ.out_dir("p1"))), False
+
+        def mark_save(path, data):
+            nonlocal committed_on_disk
+            res = orig_save(path, data)
+            if str(path) == sf_name and data.get("reported"):
+                committed_on_disk = True
+            return res
+
+        @contextlib.contextmanager
+        def gated_reg():
+            entered_with = committed_on_disk
+            with orig_reg():
+                yield
+            if not entered_with and committed_on_disk and not saved_and_unlocked.is_set():
+                saved_and_unlocked.set()
+                release.wait(2.0)
+
+        def replay_r1():
+            t2_started.set()
+            return W.wait("p1", hold=0, rid="r1", on_deliver=lambda _r: None)
+
+        with mock.patch.object(W, "save_json", mark_save), mock.patch.object(PJ, "_reg_locked", gated_reg), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(W.wait, "p1", hold=0, rid="r1", on_deliver=lambda _r: None)
+            self.assertTrue(saved_and_unlocked.wait(5), "首个 wait 未完成 wait_state.json 落盘")
+            f2 = pool.submit(replay_r1)
+            self.assertTrue(t2_started.wait(5))
+            try:
+                try:
+                    f2.result(timeout=0.05)
+                    blocked = False
+                except TimeoutError:
+                    blocked = True
+            finally:
+                release.set()
+            r1, r2 = f1.result(timeout=5), f2.result(timeout=5)
+        self.assertEqual((r1["new"], r2["new"]), ({"a1": "一"}, {"a1": "一"}))
+        self.assertTrue(blocked, "同 rid 重放未等待在途投递提交完成")
+        self.assertEqual(W._COMMITTING, {})
+
+    def test_next_rid_waits_for_commit_after_on_deliver(self):
+        # 竞态 B：on_deliver 刷出响应后、commit_delivery 落盘前收到下一轮新 rid 请求，必须等待提交完成且不得重复领取。
+        in_commit, release, t2_started = threading.Event(), threading.Event(), threading.Event()
+        orig_commit = W.commit_delivery
+
+        def gated_commit(*a, **kw):
+            if not in_commit.is_set():
+                in_commit.set()
+                release.wait(2.0)
+            return orig_commit(*a, **kw)
+
+        def next_r2():
+            t2_started.set()
+            return W.wait("p1", hold=0, rid="r2", on_deliver=lambda _r: None)
+
+        with mock.patch.object(W, "commit_delivery", gated_commit), ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(W.wait, "p1", hold=0, rid="r1", on_deliver=lambda _r: None)
+            self.assertTrue(in_commit.wait(5), "首个 wait 未进入 commit_delivery")
+            f2 = pool.submit(next_r2)
+            self.assertTrue(t2_started.wait(5))
+            try:
+                try:
+                    f2.result(timeout=0.05)
+                    blocked = False
+                except TimeoutError:
+                    blocked = True
+            finally:
+                release.set()
+            r1, r2 = f1.result(timeout=5), f2.result(timeout=5)
+        self.assertEqual((r1["new"], r2["new"]), ({"a1": "一"}, {}))
+        self.assertTrue(blocked, "下一轮 wait 未等待在途投递提交完成")
+        self.assertEqual(W._COMMITTING, {})
+
+    def test_on_deliver_broken_pipe_releases_barrier_and_keeps_alert(self):
+        # 断连边界（#1146）：on_deliver 抛 BrokenPipeError 时释放屏障、不缓存 rid，下一轮 wait 仍能领到告警且无回调路径也可重放。
+        def broken(_r):
+            raise BrokenPipeError("client disconnected")
+
+        with self.assertRaises(BrokenPipeError):
+            W.wait("p1", hold=0, rid="r1", on_deliver=broken)
+        self.assertEqual(W._COMMITTING, {})
+        with W._RID_LOCK:
+            self.assertNotIn("r1", W._RIDS)
+        delivered = []
+        r2 = W.wait("p1", hold=0, rid="r2", on_deliver=delivered.append)
+        self.assertEqual((r2["new"], len(delivered), W._COMMITTING), ({"a1": "一"}, 1, {}))
+        self.assertEqual(W.wait("p1", hold=0, rid="r2")["new"], {"a1": "一"})
+
+
 class BoardTest(_Base):
     """经临时看板服务（fixtures.board）。"""
 
@@ -504,17 +617,21 @@ class BoardTest(_Base):
 
     def test_long_poll_events_and_rid(self):
         # 看板那边挂着：快照里出了告警就回（不等满）；回话丢了带同一个请求号再来，回上次那份（已记成报过的不漏）；接着来的下一件照样报
-        board(self)
+        srv = board(self)
         a1, a2 = {"key": "a1", "msg": "一"}, {"key": "a2", "msg": "二"}
-        threading.Timer(0.5, self.snap, [[a1]]).start()
-        t0 = time.time()
-        r = client.call("POST", "/api/wait", {"project": "p1", "hold": 10, "rid": "r1"}, timeout=30, idem=True)
+        t0 = time.monotonic()
+        with self._held_wait(srv, hold=10, rid="r1") as held:
+            self.snap([a1])
+        r = held.result()
         self.assertEqual(r["new"], {"a1": "一"})
-        self.assertLess(time.time() - t0, 5)
+        self.assertLess(time.monotonic() - t0, 5)
         self.assertEqual(client.call("POST", "/api/wait", {"project": "p1", "hold": 0, "rid": "r1"}, idem=True)["new"], {"a1": "一"})
         self.assertEqual(client.call("POST", "/api/wait", {"project": "p1", "hold": 0, "rid": "r2"}, idem=True)["new"], {})
-        threading.Timer(0.5, self.snap, [[a1, a2]]).start()
-        self.assertEqual(client.call("POST", "/api/wait", {"project": "p1", "hold": 10, "rid": "r3"}, timeout=30, idem=True)["new"], {"a2": "二"})
+        t1 = time.monotonic()
+        with self._held_wait(srv, hold=10, rid="r3") as held:
+            self.snap([a1, a2])
+        self.assertEqual(held.result()["new"], {"a2": "二"})
+        self.assertLess(time.monotonic() - t1, 5)
         with self.assertRaises(client.Failed) as e:
             client.call("POST", "/api/wait", {"project": "nope", "hold": 0}, idem=True)
         self.assertEqual(e.exception.code, 404)
