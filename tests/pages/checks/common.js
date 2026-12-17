@@ -340,6 +340,27 @@ module.exports = function register(ctx) {
     const ownerCol = run(CA, `poolMemColor("OWNER")`);
     has(poolHtml, `background-color:${ownerCol}`, "管理员算力池页实时显存/CPU/内存水位条应与顶部 OWNER 人色严格一致");
     ok(!poolHtml.includes("background-color:#7C4DFF"), "管理员算力池水位条不得回退与人色脱节的项目色");
+    // 6) 普通用户算力池：顶部「我的在用」条与图例、成员实时用量 .pm-row.is-self 高亮/进度条、机架卡槽均统一消费本人主色（绝不混入蓝色 var(--accent)）
+    const PU = clone(OVU);
+    PU.person_colors = {OWNER: "#139C6E", PERSON3: "#D83A84", Carol: "#E86A17"};
+    PU.colors = {"proj-a": "#139C6E"};
+    PU.pool = {
+      pools: [{
+        id: "shared", host_id: "pool", label: "共有算力池", exclusive: false, gpus: 2, free_gpus: 0, sched_free_gpus: 0, online: 1, total: 1, running: 2, queued: 1,
+        hosts: [{id: PU.hosts[0].id, label: PU.hosts[0].label, online: true, gpus: 2, free_gpus: 0, running: 2, queued: 1}],
+        my_stat: {gpus: 1, running: 1, queued: 0, weight: 1, deserved_all: 0.7, active: true},
+        user_stats: [
+          {self: true, user: "amy", name: "OWNER", gpus: 1.0, running: 1, queued: 0, weight: 1, deserved: 0.7, active: true},
+          {other: true, name: "PERSON3", gpus: 1.0, running: 1, queued: 1, weight: 1, deserved: 0.7, active: true},
+        ],
+      }],
+    };
+    const CU = accCtx(PU, {...USER_ME, name: "amy", fleet_person: "OWNER", pools: ["pool"], pool_member: true}, "#/pool");
+    const uPoolHtml = page(CU, "#/pool");
+    has(uPoolHtml, `style="background:#139C6E"></i>我的在用`, "普通用户算力池顶部图例「我的在用」应使用本人主色");
+    has(uPoolHtml, `class="pm-row is-self" style="--pc:#139C6E"`, "普通用户成员实时用量本人行左侧高亮应使用本人主色");
+    ok(!uPoolHtml.includes("background-color:var(--accent)") && !uPoolHtml.includes("background:var(--accent)"),
+      "普通用户算力池有本人主色时不得回退写死的 var(--accent)");
   });
 
   ta("overview", "权重胶囊（#143、#280）：连点不锁按钮并 350ms 防抖合并、立即联动应得份额、不强制整页 collect、旧回包不覆盖新值、失败优雅回滚、支持内联输入自定义权重", async () => {

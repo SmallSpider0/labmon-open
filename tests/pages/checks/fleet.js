@@ -3760,7 +3760,9 @@ function registerGuiSimplificationA(ctx) {
     const uSelfRow = pmListHtml.split('<div class="pm-row').find(s => s.startsWith(' is-self"')) || "";
     const uAnonRow = pmListHtml.split('<div class="pm-row').find(s => s.startsWith(' is-anon"')) || "";
     has(uSelfRow, ">Bob<"); has(uSelfRow, 'pm-me">你</span>'); has(uSelfRow, 'class="due pm-due"'); has(uSelfRow, ">欠用</span>");
-    has(uSelfRow, "background-color:var(--accent)");
+    const bobSelfCol = run(U, 'poolMemColor("Bob")');
+    has(uSelfRow, `background-color:${bobSelfCol}`);
+    has(uSelfRow, `style="--pc:${bobSelfCol}"`);
     has(uAnonRow, "其他成员 1"); has(uAnonRow, 'pm-anon-av num"'); has(uAnonRow, "hatch"); has(uAnonRow, '排 <b class="num">1</b>');
     ok(!/\bpm-w\b/.test(uAnonRow) && !/\bpm-due\b/.test(uAnonRow) && !/\bpm-dev\b/.test(uAnonRow) && !uAnonRow.includes("超用") && !uAnonRow.includes("欠用") && !uAnonRow.includes("突发"),
       "匿名他人行绝不得展示权重、保底参考竖线或竞争态徽章");

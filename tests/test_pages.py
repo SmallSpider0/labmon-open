@@ -1444,7 +1444,7 @@ class BarAlignCssTest(SmallTest):
         self.assertIsNotNone(m_self)
         self.assertIn("margin: 0 -6px", m_self.group(1))
         self.assertIn("padding: 4px 6px", m_self.group(1))
-        self.assertIn("box-shadow: inset 3px 0 0 var(--accent)", m_self.group(1))
+        self.assertIn("box-shadow: inset 3px 0 0 var(--pc, var(--accent))", m_self.group(1))
         m_who = re.search(r"^\.pm-who\s*\{([^}]+)\}", css, re.M)
         self.assertIsNotNone(m_who)
         self.assertIn("overflow: hidden", m_who.group(1))

@@ -81,17 +81,17 @@ def _demo_avatar_png(rgb: tuple[int, int, int], size: int = 32) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
 
 
-def accounts(who: str):
+def accounts(who: str, *, kind: str = "normal"):
     """在当前 LABMON_STATE（main 已指到临时目录）里建几个假账号、会话与令牌，返回 (who 的 Ident, 入口)。口令哈希的轮数调低，只为快。"""
     from labmon import users as U
     it, U.ITER = U.ITER, 1000
     try:
-        return _accounts(U, who)
+        return _accounts(U, who, kind=kind)
     finally:
         U.ITER = it
 
 
-def _accounts(U, who: str):
+def _accounts(U, who: str, *, kind: str = "normal"):
     ua = {"mac": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
           "phone": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
           "win": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
@@ -113,7 +113,7 @@ def _accounts(U, who: str):
         except U.Denied:
             pass
     U.set_avatar("boss", _demo_avatar_png((55, 138, 221)))  # 合成预览头像（#458）
-    if who == "user":
+    if who == "user" and kind != "member_colors":
         U.set_avatar("amy", _demo_avatar_png((93, 202, 165)))
     from labmon import projects as PJ
     from labmon.state import save_json
@@ -836,7 +836,7 @@ def main() -> None:
     try:     # 退出（Ctrl-C、端口被占、渲染出错）都删掉临时目录
         top = Path(tmp, "site")
         out = top / pfx.lstrip("/") if pfx else top
-        ids = build(out, a.kind, accounts(a.who))
+        ids = build(out, a.kind, accounts(a.who, kind=a.kind))
         hosts = [h["id"] for h in json.loads((out / "overview.json").read_text(encoding="utf-8")).get("hosts") or []]
         try:
             Handler.prefix = pfx

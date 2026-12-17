@@ -794,8 +794,15 @@ function poolPersonOfProject(pid, p = null) {
   const pj = (D?.projects || []).find(x => x.id === pid);
   return pj?.owner ? poolAccountLabel(pj.owner, p) : "";
 }
+function poolSelfColor(p = null, name = "") {
+  const s = typeof name === "string" ? name.trim() : "";
+  if (s) return personColor(s);
+  const selfRow = Array.isArray(p?.user_stats) ? p.user_stats.find(r => r && r.self) : null;
+  const cand = String(selfRow?.name || selfRow?.user || (typeof ME !== "undefined" && (ME?.fleet_person || ME?.name)) || D?.disk?.person || "").trim();
+  return cand ? personColor(cand) : "var(--accent)";
+}
 function poolCardColor(pid, admin, p = null) {
-  if (!admin) return "var(--accent)";
+  if (!admin) return poolSelfColor(p);
   const person = poolPersonOfProject(pid, p);
   return person ? poolMemColor(person) : color(pid);
 }
@@ -1591,7 +1598,8 @@ function poolHistUsageSvg(p, ser, st, adminView) {
     const mH = Number(met === "cpu" ? mine.cpu_h : mine.gpu_h) || 0;
     const oH = Number(met === "cpu" ? others.cpu_h : others.gpu_h) || 0;
     if (mH > 0 || mVals.some(v => v > 0)) {
-      series.push({key: "mine", label: "我的占用", vals: mVals, tot: mH, color: "var(--accent)", fill: "var(--accent)", hatch: false});
+      const myCol = poolSelfColor(p);
+      series.push({key: "mine", label: "我的占用", vals: mVals, tot: mH, color: myCol, fill: myCol, hatch: false});
     }
     const mems = Array.isArray(uObj.members) ? uObj.members : [];
     if (mems.length > 0) {
@@ -2085,7 +2093,7 @@ function poolMemberRankings(p, info, opts) {
     }
     const statParts = [`<span class="nw">占 <b class="num">${gpuNum(r.gpus)}</b> 卡<span class="mut num">（${pctInt}%）</span></span>`];
     if (r.queued > 0) statParts.push(`<span class="nw"><span class="mut">·</span> 排 <b class="num">${r.queued}</b></span>`);
-    return `<div class="pm-row${isSelf ? " is-self" : ""}"><div class="pm-who">${av}${rkBadge}<b class="pm-nm">${esc(r.name)}</b>${meBadge}${wBadge}</div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statParts.join("")}${devBadge}</div></div>`;
+    return `<div class="pm-row${isSelf ? " is-self" : ""}"${isSelf ? ` style="--pc:${esc(bg)}"` : ""}><div class="pm-who">${av}${rkBadge}<b class="pm-nm">${esc(r.name)}</b>${meBadge}${wBadge}</div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statParts.join("")}${devBadge}</div></div>`;
   };
   const emptyMsg = Number(info.usedGpus || 0) > 0.05 ? "暂无成员占卡或排队" : "当前全池空闲，暂无成员占卡或排队";
   // 兼容极老离线匿名快照（user_stats 含 anon: true）：按匿名路径渲染；新快照已下发实名同池成员，走下方实名统一逻辑
@@ -2097,7 +2105,7 @@ function poolMemberRankings(p, info, opts) {
     }
     let anonSeq = 0;
     const rowsHtml = stats.map(r => {
-      if (r.self && !r.anon) return renderNamedRow(r, "var(--accent)", true);
+      if (r.self && !r.anon) return renderNamedRow(r, poolSelfColor(p, r.name || r.user), true);
       anonSeq += 1;
       const lbl = `其他成员 ${anonSeq}`;
       const av = `<span class="fav sm pm-anon-av num" aria-hidden="true">${anonSeq}</span>`;
@@ -2124,7 +2132,7 @@ function poolMemberRankings(p, info, opts) {
   const active = stats.filter(showInList);
   const idle = stats.filter(r => !showInList(r));
   const activeHtml = active.length
-    ? `<div class="pm-list">${active.map((r, i) => renderNamedRow(r, r.self ? "var(--accent)" : poolMemColor(r.name || r.user, i), !!r.self)).join("")}</div>`
+    ? `<div class="pm-list">${active.map((r, i) => renderNamedRow(r, r.self ? poolSelfColor(p, r.name || r.user) : poolMemColor(r.name || r.user, i), !!r.self)).join("")}</div>`
     : `<div class="pm-idle-note sm mut">${emptyMsg}</div>`;
   let idleHtml = "";
   if (idle.length) {
@@ -2134,7 +2142,7 @@ function poolMemberRankings(p, info, opts) {
       ? `其余 ${idle.length} 人未占用（默认 ×1${idleRankN ? ` · 含 ${idleRankN} 人有竞争顺位` : ""}）`
       : `共 ${idle.length} 位池成员（均未占用 · 默认 ×1${idleRankN ? ` · 含 ${idleRankN} 人有竞争顺位` : ""}）`;
     const chips = idle.map((r, i) => {
-      const bg = r.self ? "var(--accent)" : poolMemColor(r.name || r.user, i);
+      const bg = r.self ? poolSelfColor(p, r.name || r.user) : poolMemColor(r.name || r.user, i);
       const rkHtml = r.crank != null && crankN >= 2 ? ` <span class="badge ${r.crank === 1 ? "b-ok" : "b-mute"} num fair-rk">#${r.crank}</span>` : "";
       const rkNote = r.crank != null && crankN >= 2 ? ` · ${fairRankTip(r.crank, crankN, r.puse, r.weight ?? 1, hlH, rkScope)}` : "";
       const desNote = r.deserved != null ? ` · 竞争保底参考约 ${gpuNum(r.deserved)} 卡` : "";
@@ -2157,8 +2165,9 @@ function poolUserGpuBar(p, u) {
   if (totalGpus <= 0) {
     return `<div class="pbar-box pool-slim-wrap"><div class="bar pool-own-bar pool-slim-bar empty-bar" ${tip("当前池内无在线 GPU")}></div><div class="pbar-leg sm mut"><span>当前无在线 GPU</span><span class="sp"></span><span class="num">${esc(statTxt)}</span></div></div>`;
   }
+  const myCol = poolSelfColor(p);
   const segs = [];
-  if (myGpus != null && myGpus > 0) segs.push({w: 100 * myGpus / totalGpus, bg: "var(--accent)", tip: `我的在用：${gpuNum(myGpus)} / ${totalGpus} 卡（${Math.round(100 * myGpus / totalGpus)}%）`});
+  if (myGpus != null && myGpus > 0) segs.push({w: 100 * myGpus / totalGpus, bg: myCol, tip: `我的在用：${gpuNum(myGpus)} / ${totalGpus} 卡（${Math.round(100 * myGpus / totalGpus)}%）`});
   if (otherGpus > 0.05) {
     const oLbl = hasStat ? "他人占用" : "已占用";
     segs.push({w: 100 * otherGpus / totalGpus, bg: "var(--muted)", cls: "hatch", tip: `${oLbl}：${gpuNum(otherGpus)} / ${totalGpus} 卡（${Math.round(100 * otherGpus / totalGpus)}%）`});
@@ -2173,7 +2182,7 @@ function poolUserGpuBar(p, u) {
     segs.push({w, bg: "color-mix(in srgb, var(--warn) 34%, var(--card))", cls: "pseg-drain", tip: `排空/维护主机上的物理空卡：${drainFree} / ${totalGpus} 卡（暂不可立跑）`});
   }
   const legParts = [
-    `<span><i class="dot" style="background:var(--accent)"></i>我的在用 <b class="num">${myGpus != null ? `${gpuNum(myGpus)}` : "—"}</b> 卡</span>`,
+    `<span><i class="dot" style="background:${myCol}"></i>我的在用 <b class="num">${myGpus != null ? `${gpuNum(myGpus)}` : "—"}</b> 卡</span>`,
     `<span><i class="dot hatch" style="background:var(--muted)"></i>${hasStat ? "他人占用" : "已占用"} <b class="num">${gpuNum(otherGpus)}</b> 卡</span>`,
   ];
   if (schedFreeGpus > 0 || drainFree === 0) {
