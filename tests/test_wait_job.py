@@ -568,6 +568,53 @@ class CmdWaitClientTest(_Base, LargeTest):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             M.main(["check", "-c", str(self.d / "m.toml"), "--take"])
 
+    def test_windows_update_resumes_holder_without_repeating_take(self):
+        commit = "b" * 40
+        exe = self.d / commit / "Scripts" / "labmon.exe"
+        inst = M.dist.Installed(exe, exe, None, [])
+        config = str(self.d / "m.toml")
+
+        def poll(method, path, body, **kwargs):
+            polls.append(body)
+            with W._claim_window("p1", None):
+                W._claim("p1", sf, body["session"], None, body["take"], False, 100 + len(polls), body["wid"])
+            if len(polls) == 1:
+                return {"commit": commit, "client_status": "outdated", "board_urls": {}}
+            return {"done": True, "board_urls": {}}
+
+        def restart(argv, env):
+            self.assertNotIn("--take", argv)
+            with mock.patch.dict(os.environ, {M.WAIT_RESUME: env[M.WAIT_RESUME]}):
+                return M.main(argv[1:])
+
+        for take in (False, True):
+            with self.subTest(take=take):
+                polls = []
+                sf = self.d / f"wait-{take}.json"
+                if take:
+                    W._claim("p1", sf, "previous", None, False, False, 100, "old")
+                with (contextlib.redirect_stdout(io.StringIO()),
+                      mock.patch.object(M, "_sync", return_value={"act": "same"}),
+                      mock.patch.object(M.client, "call", side_effect=poll),
+                      mock.patch.object(M.client, "session_id", side_effect=["original", "child"]),
+                      mock.patch.object(M.dist, "_is_win", return_value=True),
+                      mock.patch.object(M.dist, "installed", return_value=True),
+                      mock.patch.object(M.dist, "ensure_skill"),
+                      mock.patch.object(M.dist, "skill_problem_hint", return_value=None),
+                      mock.patch.object(M.client, "install_update", return_value=(commit, inst)),
+                      mock.patch.object(M.subprocess, "call", side_effect=restart),
+                      self.assertRaises(SystemExit) as result):
+                    M.cmd_wait(config, take=take)
+                self.assertEqual(result.exception.code, 0)
+                self.assertEqual([p["take"] for p in polls], [take, False])
+                holder = json.loads(sf.read_text())["holder"]
+                self.assertTrue(polls[0]["wid"])
+                self.assertEqual((holder["s"], holder["w"], holder["t0"], holder["t"]),
+                                 ("original", polls[0]["wid"], 101, 102))
+                with self.assertRaises(PJ.Refused) as conflict:
+                    W._claim("p1", sf, "other", None, False, False, 103, holder["w"])
+                self.assertEqual(conflict.exception.code, 409)
+
     def test_plain_wait_wid_stable_and_survives_update(self):
         # 普通 wait 每轮（含断网重试、自动更新 exec）保持同一 wid，不自踢；wait --job 不带 wid（#165）
         config = str(self.d / "m.toml")

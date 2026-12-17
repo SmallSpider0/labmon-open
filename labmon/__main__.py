@@ -767,7 +767,7 @@ def _wait_resume(cfg_path: str, jobs: list[str]) -> dict:
     return saved
 
 
-def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict | None, take: bool = False, wid: str | None = None,
+def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict | None, session: str | None, take: bool = False, wid: str | None = None,
                  pub_synced: tuple[str, bool] | None = None) -> str | None:
     """装好才 exec（不返回）。commit：要装的版本（刚收到的看板回话给的；None 时取看板发的那份）。take：--take 还没生效（还没收到过回话），新版本接着带上（#142）。
     wid：普通 wait 的实例标识，exec 后原样带回（#165）。已是看板的版本返回 None；更新失败返回原因，由调用处决定继续等（可更新时）还是退出（426）。"""
@@ -778,6 +778,9 @@ def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict
         executable = dist.updated_executable(inst, got)
         env = dict(os.environ)
         resume = {"config": cfg_path, "jobs": jobs, "watch": watch}
+        # Windows 子进程的祖先可能变成旧版 wait，须沿用这轮请求的会话标识。
+        if session:
+            resume["session"] = session
         if wid:
             resume["wid"] = wid
         if (dist.skill_of(dist.HERE) / "SKILL.md").is_file():         # 新版本拿它与自己那份比，skill 改了就叫醒会话（_skill_woke，#57）
@@ -812,11 +815,11 @@ def _skill_woke(saved: dict) -> str | None:
     ) if changes else None
 
 
-def _wait_outdated(msg: str, commit: str | None, cfg_path: str, jobs: list[str], watch: dict | None, take: bool = False, wid: str | None = None) -> int:
+def _wait_outdated(msg: str, commit: str | None, cfg_path: str, jobs: list[str], watch: dict | None, session: str | None, take: bool = False, wid: str | None = None) -> int:
     """wait 被拦下（426，低于最低版本）：看板安装的客户端先自动更新一次（装好就 exec 接着等），装不成或不是看板装的以 5 退出（#17）。"""
     print(f"[labmon] [{client.CLIENT_OUTDATED_REASON}] {msg}", file=sys.stderr, flush=True)
     if dist.installed():
-        err = _wait_update(commit if isinstance(commit, str) else None, cfg_path, jobs, watch, take, wid)
+        err = _wait_update(commit if isinstance(commit, str) else None, cfg_path, jobs, watch, session, take, wid)
         if err:
             print(f"[labmon] 自动更新不成：{err}；跑 labmon update 后再挂等待", file=sys.stderr, flush=True)
     return client.CLIENT_OUTDATED_RC
@@ -857,7 +860,10 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
     """沿用恢复的等待状态，处理长轮询、断线重试与版本更新。"""
     first, synced, watch = not saved, bool(saved), saved.get("watch")
     wid = None if jobs else (saved.get("wid") if isinstance(saved.get("wid"), str) and saved.get("wid") else uuid.uuid4().hex[:16])
-    rid, down, back, sess, told = uuid.uuid4().hex, None, 1.0, client.session_id(), False
+    sess = saved.get("session")
+    if not isinstance(sess, str) or not sess:
+        sess = client.session_id()
+    rid, down, back, told = uuid.uuid4().hex, None, 1.0, False
     retry_commit, retry_at, hinted, skill_drift_warned = None, 0.0, False, None
     saved_pub = saved.get("pub_synced")
     pub_synced: tuple[str, bool] | None = (
@@ -872,7 +878,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
             with client.suppress_stale_hint():
                 r = _sync(cfg_path)
                 if r.get("code") == client.CLIENT_OUTDATED:
-                    return _wait_outdated(r["msg"], None, cfg_path, jobs, watch, take, wid)
+                    return _wait_outdated(r["msg"], None, cfg_path, jobs, watch, sess, take, wid)
                 if r["act"] in ("unregistered", "denied"):
                     print(f"[labmon] {r['msg']}", file=sys.stderr)
                     return 3
@@ -892,7 +898,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
                 wait_srv = client._LAST_SERVER
         except client.Failed as e:
             if e.code == client.CLIENT_OUTDATED:
-                return _wait_outdated(e.msg, e.data.get("commit"), cfg_path, jobs, watch, take, wid)
+                return _wait_outdated(e.msg, e.data.get("commit"), cfg_path, jobs, watch, sess, take, wid)
             print(f"[labmon] {e.msg}", file=sys.stderr)
             return 3
         except client.Unreachable as e:
@@ -940,7 +946,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
             changes = res.get("skill_changes")
             if res.get("client_status") == "outdated" and isinstance(commit, str) and dist.installed():
                 if commit != retry_commit or time.monotonic() >= retry_at:
-                    if err := _wait_update(commit, cfg_path, jobs, watch, wid=wid, pub_synced=pub_synced):
+                    if err := _wait_update(commit, cfg_path, jobs, watch, sess, wid=wid, pub_synced=pub_synced):
                         print(f"[labmon] 暂时更新不了，继续等待：{err}", file=sys.stderr, flush=True)
                     retry_commit, retry_at = commit, time.monotonic() + WAIT_UPDATE_RETRY_S
             if changes and isinstance(commit, str) and commit != skill_drift_warned:
