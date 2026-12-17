@@ -726,7 +726,8 @@ function hostNowSec(h) {
           ? ["暂停", "b-warn"]
           : (c.state === "ext" && c.kaStuck && !c.unacct && !c.ownerPaused ? ["保活", "b-warn"] : (stMeta[c.state] || ["空闲", "b-ok"]));
         const who = c.state === "run" ? `${esc(c.label)}${c.groupSize > 1 ? ` <span class="badge b-mute tag-sm num">${c.groupSize}卡</span>` : ""}`
-          : c.state === "other_proj" ? `<span class="mut">${c.hostExclLocked ? "他人整机独占锁定" : `他人占用${c.groupSize > 1 ? `（${c.groupSize}卡）` : ""}`}</span>`
+          : c.state === "other_proj"
+            ? `<span class="dot" style="background:${c.bg}"></span> <span${c.person ? "" : ` class="mut"`}>${esc(c.hostExclLocked ? `${c.label}锁定` : c.label)}${!c.hostExclLocked && c.groupSize > 1 ? `（${c.groupSize}卡）` : ""}</span>`
           : c.state === "hold" ? `<span style="color:var(--warn)">${esc(c.holdText || "排空留卡中")}</span>`
           : c.state === "ext" ? `<span class="mut">${esc(c.label)}</span>`
           : c.state === "ka" ? `<span class="mut">空闲 · 保活运行中</span>`
@@ -797,14 +798,14 @@ function hostWorkSec(h, {srv = null} = {}) {
   const items = [];
   for (const j of run) {
     if (isOtherJob(j)) {
-      const u = j.use || {}, e = etaOf({...j, h});
+      const u = j.use || {}, e = etaOf({...j, h}), ps = otherProgSteps(j), hasP = !!otherPersonName(j);
       const om = [
         u.vram != null ? `显存 ${mb2gs(u.vram)} GiB` : "",
         u.cores != null ? `${g1s(u.cores)} 核` : "",
-        typeof j.prog_pct === "number" && Number.isFinite(j.prog_pct) ? `进度 ${Math.max(0, Math.min(100, Math.round(j.prog_pct)))}%` : "",
+        ps ? `进度 ${ps[0]}/${ps[1]}` : typeof j.prog_pct === "number" && Number.isFinite(j.prog_pct) ? `进度 ${Math.max(0, Math.min(100, Math.round(j.prog_pct)))}%` : "",
         e ? (e.rem < 0 ? `超时 ${dur(-e.rem)}` : `预计 ${tsHM(e.ts)} 完`) : "",
       ].filter(Boolean).join(" · ");
-      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span><span class="mut">${esc(otherJobLabel(j, "run"))}</span></div>${om ? `<div class="sm mut">${esc(om)}</div>` : ""}</div>`);
+      items.push(`<div class="dw"><div class="row"><span class="badge b-ok">在跑</span><span class="dot" style="background:${otherPersonColor(j)}"></span><span${hasP ? "" : ` class="mut"`}>${esc(otherJobLabel(j, "run"))}</span></div>${om ? `<div class="sm mut">${esc(om)}</div>` : ""}</div>`);
     } else {
       const pn = j.project ? projName(j.project) : "", u = j.use || {}, e = etaOf({...j, h});
       const gList = (j.gpus || []).map(x => gpuIdx[x] ?? x).join(",");
@@ -822,7 +823,8 @@ function hostWorkSec(h, {srv = null} = {}) {
   }
   for (const w of wait) {
     if (isOtherJob(w)) {
-      items.push(`<div class="dw"><div class="row"><span class="badge b-warn">排队</span><span class="mut">${esc(otherJobLabel(w, "wait"))}</span></div></div>`);
+      const hasP = !!otherPersonName(w);
+      items.push(`<div class="dw"><div class="row"><span class="badge b-warn">排队</span><span class="dot" style="background:${otherPersonColor(w)}"></span><span${hasP ? "" : ` class="mut"`}>${esc(otherJobLabel(w, "wait"))}</span></div></div>`);
     } else {
       const pn = w.project ? projName(w.project) : "";
       const pos = w.pos ? `<span class="sm mut">第 ${w.pos.n}${w.pos.barrier ? " · 屏障" : ""}</span>` : "";

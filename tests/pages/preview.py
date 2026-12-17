@@ -53,7 +53,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "grab": ("overview_grab", "project", "records", "project_events"),     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
          "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
-         "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events")}     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
+         "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events"),     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
+         "member_colors": ("overview_member_colors", "project", "records", "project_events_member_colors")}     # #1235：普通用户全站成员稳定配色、明文进度 done/total 与无名灰斜纹对照预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -96,7 +97,7 @@ def _accounts(U, who: str):
     from labmon import fleetboot as FB
     raw = {}
     for name, role, pw in (("boss", "admin", True), ("amy", "user", True), ("bob", "user", True), ("carol", "user", who == "empty")):
-        person = {"amy": "OWNER", "bob": "PERSON3"}.get(name, name)
+        person = {"amy": "OWNER", "bob": "PERSON3", "carol": "Carol", "boss": "BOSS"}.get(name, name)
         FB.set_person(person, create=True, roster_only=True)
         code = U.add(name, role, "本机命令行" if name == "boss" else "boss", person=person)
         if pw:
@@ -116,7 +117,7 @@ def _accounts(U, who: str):
     from labmon import projects as PJ
     from labmon.state import save_json
     # 管理员日常只看本人与无主项目（users.admin_projects，#479），proj-b / proj-older 归 boss，--as admin/public 才有项目页与已归档项目可看
-    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-member", "bob"), ("proj-old", "amy"), ("proj-older", "boss")):
+    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-member", "bob"), ("proj-carol", "carol"), ("proj-old", "amy"), ("proj-older", "boss")):
         f = PJ.cfg_file(pid)
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(f'[project]\nid = "{pid}"\n', encoding="utf-8")
@@ -239,8 +240,10 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     orig_cmem = snap.get("_colab_members")
     orig_gemail = snap.get("_google_email")
     orig_qlogs = snap.get("_queue_logs")
+    raw_snap = snap
     with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
         acc = U.access(ident, snap) if ident.role != "admin" else None
+        ev_people = U._ProjectPeople(raw_snap, pm_mock) if ident.role != "admin" else None
         snap, me = U.view(ident, snap, acc), U.me(ident, entry)
         listing = U.listing(directory=True) if ident.role == "admin" else None
         if listing is not None:
@@ -348,7 +351,7 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             (out / "api" / "pools" / "options.json").write_text(json.dumps(_preview_pool_options(kind, snap, listing), ensure_ascii=False), encoding="utf-8")
     (out / "login.html").write_text(C.render_page("login.html", {"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
                                                                  "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
-    return snap, me, acc
+    return snap, me, acc, ev_people
 
 
 def _write_fleet_people(out: Path, snap: dict) -> None:
@@ -367,7 +370,7 @@ def _write_fleet_people(out: Path, snap: dict) -> None:
             (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False), encoding="utf-8")
 
 
-def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None) -> list[str]:
+def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None, occ_people=None) -> list[str]:
     """渲染各项目页 HTML、snapshot.json 与 events.json，返回本人项目 id 列表（管理员预览另写出 proj_meta 中的成员项目页供调度表点击验收，#1142）。"""
     import re
     from labmon import users as U
@@ -389,7 +392,7 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
         (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
         ev_data = ev()
         if own_projs is not None:
-            ev_data = {**ev_data, "occ": U.clean_occ(ev_data.get("occ"), own_projs)}
+            ev_data = {**ev_data, "occ": U.clean_occ(ev_data.get("occ"), own_projs, people=occ_people)}
         (d / "events.json").write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
         written.add(pid)
 
@@ -417,9 +420,9 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     ov, pj, rec, ev = (getattr(S, n) for n in KINDS[kind])
     snap = ov()
     out.mkdir(parents=True, exist_ok=True)
-    me, acc = None, None
+    me, acc, ev_people = None, None, None
     if who:
-        snap, me, acc = _write_who_assets(out, kind, snap, who, C, S)
+        snap, me, acc, ev_people = _write_who_assets(out, kind, snap, who, C, S)
     if not who or who[0].role == "admin":
         _write_fleet_people(out, snap)
         gv = ((snap.get("fleet") or {}).get("ops") or {}).get("grab_view")
@@ -495,7 +498,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         qdir = out / "api" / "queue"
         qdir.mkdir(parents=True, exist_ok=True)
         (qdir / "logs.json").write_text(json.dumps(qlogs, ensure_ascii=False), encoding="utf-8")
-    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs)
+    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs, occ_people=ev_people)
 
 
 class Handler(SimpleHTTPRequestHandler):

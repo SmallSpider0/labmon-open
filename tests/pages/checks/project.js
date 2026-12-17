@@ -1071,11 +1071,12 @@ function registerProjectScaleAndDetails(ctx) {
     has(tlRemoved, ">srv-removed</text>", "已从 D.hosts 移除但保留历史车道的主机应在时间线中可见");
     has(tlRemoved, "done_job", "历史车道已完成任务应在时间线中可见");
   });
-  t("project", "项目页时间线 othersRow 兼容普通用户脱敏 occ（#442/#1187）：无 null/undefined，支持 person 与无 t1", () => {
+  t("project", "项目页时间线 othersRow 兼容普通用户脱敏 occ（#442/#1187/#1235）：成员稳定配色、无 null/undefined，支持 person 与无 t1", () => {
     const anonEv = {
       events: {},
       occ: {
         "srv-a": [
+          {p: null, n: "他人占用", person: "Bob", lane: null, t0: NOW - 5400, t1: NOW - 2400, g: [0], st: "done", other: true},
           {p: null, n: "他人占用", person: "Bob", lane: null, t0: NOW - 1800, t1: NOW + 900, g: [0], st: "run", other: true},
           {p: null, n: "他人占用", person: "Dave", lane: null, t0: NOW - 1200, g: [1], st: "run", other: true},
           {p: null, n: "他人占用", lane: null, t0: NOW + 900, t1: NOW + 2400, g: [], st: "plan", other: true},
@@ -1087,6 +1088,14 @@ function registerProjectScaleAndDetails(ctx) {
     run(C, "drawTimeline()");
     const tl = el(C, "tlbox").innerHTML;
     clean(tl, "项目页脱敏 othersRow 时间线");
+    const bobCol = run(C, `personColor("Bob")`), daveCol = run(C, `personColor("Dave")`);
+    has(tl, `fill="${bobCol}"`, "项目页 othersRow 有 person 的历史与在跑条应按成员稳定色渲染");
+    has(tl, `fill="${daveCol}"`, "项目页 othersRow 中 Dave 应按其成员稳定色渲染");
+    has(tl, 'fill="url(#hatch)"', "项目页 othersRow 无 person 的匿名条仍保留中性灰斜纹");
+    const pjLeg = el(C, "tllegend").innerHTML;
+    has(pjLeg, `background:${bobCol}`, "项目页时间线顶部图例应展示 Bob 成员色圆点");
+    has(pjLeg, `background:${daveCol}`, "项目页时间线顶部图例应展示 Dave 成员色圆点");
+    has(pjLeg, "tl-oth-leg", "项目页时间线顶部图例存在无名占用时应展示灰斜纹他人占用");
     has(tl, "他人占用", "项目页 othersRow 无 person 时应回退「他人占用」");
     has(tl, "Bob", "项目页 othersRow 有 person 时应展示成员名");
     const tipStr = tips(tl);

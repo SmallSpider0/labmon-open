@@ -636,15 +636,7 @@ function poolEditBtn(pid) {
   return `<button class="btn mini-btn" type="button" disabled ${tip(POOL_LAN_TIP)}>${icon("pencil")}编辑</button>`;
 }
 
-// 算力池多用户调度权重可视化唯一实现（#455、#1110）：成员配色与分段份额预览条（算力池页卡片与抽屉共用）
-const POOL_PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#0E8A9B"];
-function poolMemColor(name, idx = 0) {
-  const s = String(name || "");
-  if (s && D.disk?.colors?.[s]) return D.disk.colors[s];
-  let h = 0;
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-  return POOL_PALETTE[(s ? h : idx) % POOL_PALETTE.length];
-}
+// 算力池多用户调度权重可视化唯一实现（#455、#1110）：成员配色复用 common.js 的 personColor/poolMemColor，此处实现分段份额预览条（算力池页卡片与抽屉共用）
 function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "", id = "", formulaTip = ""} = {}) {
   if (!Array.isArray(rows) || !rows.length) return "";
   const totW = rows.reduce((a, r) => a + (r.weight > 0 ? r.weight : 1), 0);
@@ -1737,10 +1729,11 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
       if (c.kind === "free") {
         return `<div class="pslot free" ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">空闲</span>${c.hasKa ? `<span class="ps-ka">保活</span>` : ""}</div></div>`;
       }
-      const cls = c.kind === "run" ? "run" : c.kind === "other_proj" ? "other" : "ext";
+      const namedOther = c.kind === "other_proj" && !!c.person;
+      const cls = c.kind === "run" ? "run" : c.kind === "other_proj" ? (namedOther ? "other named" : "other") : "ext";
       const grpAttr = c.groupKey ? ` data-jgrp="${esc(h.id + ":" + c.groupKey)}"` : "";
       const mgBadge = c.groupSize > 1 ? `<span class="ps-mg num">${c.groupSize}卡</span>` : "";
-      const sty = c.kind === "run" ? ` style="--sc:${c.bg}"` : "";
+      const sty = c.kind === "run" || namedOther ? ` style="--sc:${c.bg}"` : "";
       const memTxt = c.total
         ? (cards.length > 4 ? `${Math.round((c.used || 0) / 1024)}G` : `${Math.round((c.used || 0) / 1024)}/${Math.round(c.total / 1024)}G`)
         : "—";

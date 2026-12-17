@@ -36,6 +36,9 @@ declare global {
   function mb2g(x: any): string;
   function color(p: any): string;
   function hostDot(h: any): string;
+  function personColor(name: string, idx?: number): string;
+  function otherPersonColor(x: any, fallback?: string): string;
+  function otherProgSteps(j: any): [number, number] | null;
   function poolMemColor(name: string, idx?: number): string;
   function poolWeightBar(rows: Array<Record<string, any>>, gpus: number, opts?: {compact?: boolean; meName?: string; actionHtml?: string; id?: string; formulaTip?: string}): string;
   function poolHistNiceMax(v: number, floor?: number): number;

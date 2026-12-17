@@ -2035,11 +2035,11 @@ function projectColorDot(color) {
   const safe = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(c) || /^var\(--[a-z0-9-]+\)$/i.test(c) ? c : "";
   return safe ? `<span class="pcol-dot" style="background:${esc(safe)}" ${tip("项目主色（与总览一致）")} aria-hidden="true"></span>` : "";
 }
-// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 他人占用/匿名任务全状态统一中性灰斜纹；frac 运行中填色到哪；a 附加属性（class、提示）
-function jobBar(st, hold, x, y, w, h, c, frac, a = "", other = false) {
+// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）
+function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false)) {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
     stroke-width="${st === "running" ? 1.3 : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
-  if (other) {
+  if (other === true) {
     if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".10"/>
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)"/>
       <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="url(#hatch-run)"/>
@@ -2048,6 +2048,9 @@ function jobBar(st, hold, x, y, w, h, c, frac, a = "", other = false) {
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" fill-opacity=".78" stroke="var(--muted)" stroke-opacity=".75" stroke-width="1" stroke-dasharray="3 2" ${a}/>`;
     return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="var(--muted)" fill-opacity=".16"/>
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="var(--muted)" stroke-opacity=".55" stroke-width="1" ${a}/>`;
+  }
+  if (typeof other === "string" && other.trim() && (!c || c === "var(--muted)" || c === "var(--faint)")) {
+    c = personColor(other);
   }
   if (st === "failed") {
     const bar = w >= 6 ? `<rect x="${x}" y="${y}" width="2.5" height="${h}" rx="1.5" fill="var(--bad)"/>` : "";
@@ -2078,9 +2081,34 @@ function occTimeText(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
   const end = occEnd(x, now), t0 = typeof x?.t0 === "number" && Number.isFinite(x.t0) ? x.t0 : end;
   return `${ts(t0)} → 至今（已跑 ${dur(Math.max(0, end - t0))}，暂无预计结束）`;
 }
-// 他人任务/占用/排队的成员显示名（#1187 唯一实现）：仅消费白名单 person 文本，调用方负责 HTML 转义；绝不作账号键、项目链接或展开依据
+// 全站唯一成员稳定配色（#455、#1110、#1235）：时间线、表格、资源条、GPU 卡格、算力池/Colab 池与共享盘共用同源色板与确定性哈希；
+// 优先复用共享盘 D.disk.colors 同名颜色，其余按人名哈希落 8 色饱和高对比色板（深浅色均清晰可读）；无成员名时回退中性灰
+const MEMBER_PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#0E8A9B"];
+function personColor(name, idx = 0) {
+  const s = typeof name === "string" ? name.trim() : String(name || "").trim();
+  if (s && typeof D !== "undefined" && D?.disk?.colors?.[s]) return D.disk.colors[s];
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return MEMBER_PALETTE[(s ? h : Math.max(0, Number(idx) || 0)) % MEMBER_PALETTE.length];
+}
+function poolMemColor(name, idx = 0) {
+  return personColor(name, idx);
+}
+// 他人任务/占用/排队的成员显示名与成员色（#1187/#1235 唯一实现）：仅消费白名单 person 文本，调用方负责 HTML 转义；绝不作账号键、项目链接或展开依据
 function otherPersonName(x) {
   return typeof x?.person === "string" && x.person.trim() ? x.person.trim() : "";
+}
+function otherPersonColor(x, fallback = "var(--faint)") {
+  const p = otherPersonName(x);
+  return p ? personColor(p) : fallback;
+}
+// 他人任务纯数值进度校验（#1235 唯一实现，jobsTable 与 hostWorkSec 共用）：仅接受有限非负 [done, total] 且 total > 0
+function otherProgSteps(j) {
+  const ps = j?.prog_steps;
+  if (!Array.isArray(ps) || ps.length < 2) return null;
+  const d = ps[0], t = ps[1];
+  if (typeof d !== "number" || typeof t !== "number" || !Number.isFinite(d) || !Number.isFinite(t) || d < 0 || t <= 0) return null;
+  return [d, t];
 }
 function otherJobLabel(x, kind = "occ") {
   const p = otherPersonName(x);
@@ -2270,17 +2298,21 @@ function occBars(items, y, h, c, o) {
     const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(endT) - xa - 1), yy = y + pad / 2 + k * th;
     const isPoolPlan = x.st === "plan" && !!x.pool_plan;
     const isOther = !!(x.other || !x.p);
+    const otherPerson = isOther ? otherPersonName(x) : "";
+    const anonHatch = isOther && !otherPerson;
     const st = isPoolPlan ? "pool_plan" : (OCC_BAR[x.st] || "done");
     if (c.vwin(x.t0, endT)) c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
-    let r = jobBar(st, false, xa, yy, w, bh, x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)" : o.color(x.p),
-      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), isOther);
+    const barCol = x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)"
+      : isOther ? (otherPerson ? personColor(otherPerson) : "var(--muted)") : o.color(x.p);
+    let r = jobBar(st, false, xa, yy, w, bh, barCol,
+      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), anonHatch);
     if (w > 56 && th >= 11.5) {
-      const alertBar = !isOther && (st === "failed" || st === "stopped");
+      const alertBar = !anonHatch && (st === "failed" || st === "stopped");
       const padL = alertBar ? 6 : 4;
-      const stPre = !isOther ? (x.st === "failed" ? "✕ " : x.st === "stop" ? "⊘ " : "") : "";
+      const stPre = !anonHatch ? (x.st === "failed" ? "✕ " : x.st === "stop" ? "⊘ " : "") : "";
       const rawPre = o.pre ? o.pre(x) : "";
       const pre = stPre || rawPre ? stPre + rawPre : true;
-      r += `<text x="${xa + padL}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!isOther && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - padL - 4, pre))}</text>`;
+      r += `<text x="${xa + padL}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!anonHatch && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - padL - 4, pre))}</text>`;
     }
     return r;
   };
@@ -2621,7 +2653,7 @@ function hostGpuCards(h, opts = {}) {
       : `显存 ${_fmtGib1(g.used)} / ${_fmtGib1(g.total)} GiB（${vPct}%）· 利用率 ${u.big}${u.span ? `（${u.span}）` : ""}`;
     const holdNote = primaryHold ? holdSummaryText(primaryHold) : "";
 
-    let state = "free", label = "空闲", bg = "var(--ok)", pid = null, pids = [];
+    let state = "free", label = "空闲", bg = "var(--ok)", pid = null, pids = [], person = "";
     let groupKey = null, groupSize = 1, job = null, hostExclLocked = false, detailLines = [];
     if (runs.length) {
       const vis = runs.filter(j => !isOther(j) && isVis(j.project));
@@ -2652,9 +2684,10 @@ function hostGpuCards(h, opts = {}) {
       } else {
         state = "other_proj";
         const otherNames = [...new Set(runs.map(otherPersonName).filter(Boolean))];
+        person = otherNames[0] || "";
         const whoLbl = otherNames.length ? (otherNames.length <= 2 ? otherNames.join("、") : `${otherNames[0]} 等${otherNames.length}人`) : "他人占用";
         label = whoLbl;
-        bg = "var(--faint)";
+        bg = person ? personColor(person) : "var(--faint)";
         const xNote = runs.some(j => j.excl === "host") ? "（整机独占）" : (groupSize > 1 ? `（${groupSize} 卡任务）` : "");
         detailLines = [`${otherNames.length ? `${otherNames.join("、")} 占用` : "他人占用"}${xNote}`];
         if (maxEta) detailLines.push(`预计完成：${tsNear(maxEta)}`);
@@ -2664,9 +2697,10 @@ function hostGpuCards(h, opts = {}) {
       const ownExts = exts.filter(j => !isOther(j) && isVis(j.project));
       if ((exts.length && !ownExts.length) || (!ownExts.length && otherJobP.length && !orphanJobP.length && !otherP.length && !unacct && !ownerPaused && !kaStuckCard)) {
         state = "other_proj";
-        const extNames = [...new Set(exts.map(otherPersonName).filter(Boolean))];
+        const extNames = [...new Set([...exts, ...otherJobP].map(otherPersonName).filter(Boolean))];
+        person = extNames[0] || "";
         label = extNames.length ? (extNames.length <= 2 ? extNames.join("、") : `${extNames[0]} 等${extNames.length}人`) : "他人占用";
-        bg = "var(--faint)";
+        bg = person ? personColor(person) : "var(--faint)";
         detailLines = [extNames.length ? `${extNames.join("、")} 占用` : "他人占用"];
       } else {
         state = "ext";
@@ -2708,8 +2742,9 @@ function hostGpuCards(h, opts = {}) {
       } else {
         state = "other_proj";
         const whoEx = otherPersonName(hostExclJob);
+        person = whoEx;
         label = otherJobLabel(hostExclJob, "host_excl");
-        bg = "var(--faint)";
+        bg = person ? personColor(person) : "var(--faint)";
         detailLines = [
           `${whoEx ? `${whoEx} 的` : "他人"}整机独占任务运行中，本卡暂停放行` + (hasKa ? "（保活运行中）" : ""),
           ...(e ? [`预计完成：${tsNear(e.ts)}`] : []),
@@ -2735,7 +2770,7 @@ function hostGpuCards(h, opts = {}) {
     return {
       i: idx, uuid: uu, name: g.name || "", backend: g.backend || "", g,
       state, kind: state === "ka" ? "free" : state,
-      label, bg, pid, pids, job, jobs: runs,
+      label, bg, pid, pids, person, job, jobs: runs,
       groupKey, groupSize, hostExclLocked,
       hasKa, kaStuck: kaStuckCard, unacct, ownerPaused, hold: primaryHold, holds: cardHolds, holdText: holdNote,
       used: g.used || 0, total: g.total || 0, vPct,

@@ -360,8 +360,8 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
     const c = cards[pos];
     const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util), up = unacctPaused(h, g), umb = g.unacct_mb || 0;
     const stTag = c && gs.length > 1
-      ? (c.hostExclLocked ? (c.state === "other_proj" ? "[他人整机独占]" : "[整机独占]") : c.state === "run" ? `[在跑:${c.label}]` : c.state === "other_proj" ? "[他人占用]" : c.state === "hold" ? `[排空留卡:${c.holdText}]` : c.state === "ext" ? `[${c.label}]` : c.state === "ka" ? "[保活]" : "[空闲]")
-      : (c?.hostExclLocked ? "[整机独占]" : c?.state === "hold" ? `[排空留卡:${c.holdText}]` : c?.ownerPaused ? "[暂停放行]" : "");
+      ? (c.hostExclLocked ? `[${c.state === "other_proj" ? c.label : "整机独占"}]` : c.state === "run" ? `[在跑:${c.label}]` : c.state === "other_proj" ? `[${c.label}]` : c.state === "hold" ? `[排空留卡:${c.holdText}]` : c.state === "ext" ? `[${c.label}]` : c.state === "ka" ? "[保活]" : "[空闲]")
+      : (c?.hostExclLocked ? `[${c.state === "other_proj" ? c.label : "整机独占"}]` : c?.state === "hold" ? `[排空留卡:${c.holdText}]` : c?.ownerPaused ? "[暂停放行]" : "");
     const utip = isMps ? `（${g.name || "Apple Silicon MPS"} 统一内存，默认单卡互斥）`
       : up ? `；外部占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}`
       : umb >= 512 ? `；外部未归因显存约 ${mb2g(umb)} GiB` : "";
@@ -378,7 +378,7 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
   const gpuTip = [...stateHead, allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
   const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: compact ? "bar xs hrow-bar" : "bar xs"});
   const gstrip = (!allMps && cards.length > 1)
-    ? `<span class="hc-gstrip${compact ? " hrow-gstrip" : ""}" aria-hidden="true">${cards.map(c => `<i class="hc-gdot st-${c.state}"${c.state === "run" ? ` style="--sc:${c.bg}"` : ""}></i>`).join("")}</span>`
+    ? `<span class="hc-gstrip${compact ? " hrow-gstrip" : ""}" aria-hidden="true">${cards.map(c => `<i class="hc-gdot st-${c.state}"${c.state === "run" || (c.state === "other_proj" && c.person) ? ` style="--sc:${c.bg}"` : ""}></i>`).join("")}</span>`
     : "";
   const extTag = anyUp ? `<span class="badge b-warn">外部占卡</span>` : sumUmb >= 512 ? `<span class="hc-ext mut nw">外${mb2g(sumUmb)}G</span>` : "";
   const holdTag = sum.hold > 0 ? `<span class="badge b-warn tag-sm">留卡${sum.hold > 1 ? " " + sum.hold : ""}</span>` : "";
@@ -1146,12 +1146,16 @@ function homeKpiData() {
   const waitOmitted = selfView ? waitMeta.myOmitted : waitMeta.omitted;
   const waitTruncUnknown = selfView ? waitMeta.myTruncUnknown : false;
   const runBy = new Map(), waitBy = new Map(), endBy = new Map(), prepSet = new Set();
+  const otherWorkKey = x => {
+    const p = otherPersonName(x);
+    return p ? `__person__:${p}` : "__other__";
+  };
   for (const j of jobs) {
-    const k = isOtherJob(j) ? "__other__" : (j.project || "__unreg__");
+    const k = isOtherJob(j) ? otherWorkKey(j) : (j.project || "__unreg__");
     runBy.set(k, (runBy.get(k) || 0) + 1);
   }
   for (const w of waits) {
-    const k = isOtherJob(w) ? "__other__" : (w.project || "__unreg__");
+    const k = isOtherJob(w) ? otherWorkKey(w) : (w.project || "__unreg__");
     waitBy.set(k, (waitBy.get(k) || 0) + 1);
   }
   let fin = null, prepAll = false;
@@ -1176,7 +1180,14 @@ function homeKpiData() {
   }
   const extraWorkRows = selfView ? [] : [...new Set([...runBy.keys(), ...waitBy.keys()])]
     .filter(k => !seenProj.has(k))
-    .map(k => ({k, rn: runBy.get(k) || 0, wn: waitBy.get(k) || 0, lbl: k === "__other__" ? "他人占用" : k === "__unreg__" ? "未归属项目" : k}));
+    .map(k => {
+      const p = k.startsWith("__person__:") ? k.slice("__person__:".length) : "";
+      return {
+        k, rn: runBy.get(k) || 0, wn: waitBy.get(k) || 0,
+        lbl: p || (k === "__other__" ? "他人占用" : k === "__unreg__" ? "未归属项目" : k),
+        bg: p ? personColor(p) : k.startsWith("__") ? "var(--faint)" : color(k),
+      };
+    });
   const allLeaseHosts = allHosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end);
   const leaseHosts = selfView ? allLeaseHosts.filter(isSelfLeaseHost) : allLeaseHosts;
   const leaseRows = leaseHosts.map(h => homeKpiLeaseRow(h, selfView));
@@ -1409,8 +1420,9 @@ function kpiWorkDrawer(kd) {
       + `<span class="kdrw-val num">${rn ? `<b class="hc-run">${rn} 跑</b>` : ""}${rn && wn ? " · " : ""}${wn ? `<span class="hc-wait">${wn} 等</span>` : ""}${!rn && !wn ? `<span class="mut">空闲</span>` : ""}</span></div>`
       + (etaTxt || mkTxt ? `<div class="kdrw-sub sm mut">${esc([etaTxt, mkTxt].filter(Boolean).join(" · "))}</div>` : "") + `</div>`;
   });
-  for (const {k, rn, wn, lbl} of extraWorkRows) {
-    projRows.push(`<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><span class="dot" style="background:${k.startsWith("__") ? "var(--faint)" : color(k)}"></span><b>${esc(lbl)}</b></span>`
+  for (const {k, rn, wn, lbl, bg} of extraWorkRows) {
+    const dotBg = bg || (k.startsWith("__") ? "var(--faint)" : color(k));
+    projRows.push(`<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><span class="dot" style="background:${dotBg}"></span><b>${esc(lbl)}</b></span>`
       + `<span class="kdrw-val num">${rn ? `<b>${rn} 跑</b>` : ""}${rn && wn ? " · " : ""}${wn ? `${wn} 等` : ""}</span></div></div>`);
   }
   const omitNote = waitOmitted > 0 && selfView
@@ -2187,7 +2199,14 @@ function drawTimeline() {
   const lastIdxByPool = new Map();
   visHs.forEach((h, idx) => { if (h.pool_id) lastIdxByPool.set(h.pool_id, idx); });
   const {t0, t1} = tlRange(), rows = [], used = new Set();
-  const inWin = xs => { let on = false; for (const x of xs) if (occEnd(x, D.generated) > t0 && x.t0 < t1) { on = true; used.add(x.other || !x.p ? "__other__" : x.p); } return on; };
+  const tlLegendKey = x => {
+    if (x.other || !x.p) {
+      const p = otherPersonName(x);
+      return p ? `__person__:${p}` : "__other__";
+    }
+    return x.p;
+  };
+  const inWin = xs => { let on = false; for (const x of xs) if (occEnd(x, D.generated) > t0 && x.t0 < t1) { on = true; used.add(tlLegendKey(x)); } return on; };
   let idleCount = 0, hiddenIdle = 0;
   const grp = TLH.showHost;
   const sep = visHs.length > 1 || visPools.length > 0;     // 多台主机或含池待领行时每组第一行上面画淡分隔线
@@ -2255,13 +2274,20 @@ function drawTimeline() {
     ? `<div class="empty">当前时间段共 ${hiddenIdle} 张空闲卡已隐藏，<button type="button" class="lnk" data-tlidle>点此展开</button></div>`
     : !rows.length && hasOmittedCpu
     ? `<div class="empty">${OCC_FULL.inflight > 0 ? "正在加载近 7 天历史…" : OCC_FULL.err ? "7 天历史取不到" : "近 48 小时无任务记录，切换「7 天」或「全部」可查看更早历史。"}</div>` : "";
-  const firstProj = [...used].find(p => p !== "__other__");
+  const firstKey = [...used].find(p => p !== "__other__");
+  const firstCol = !firstKey ? "var(--faint)"
+    : firstKey.startsWith("__person__:") ? personColor(firstKey.slice("__person__:".length)) : color(firstKey);
   tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more,
-    items: () => [...occItems(firstProj ? color(firstProj) : "var(--faint)"), expiryLegend()]});
+    items: () => [...occItems(firstCol), expiryLegend()]});
   const lg = document.getElementById("tllegend");
-  const lgh = [...used].map(p => p === "__other__"
-    ? `<span class="nw tl-oth-leg">${tlSw(jobBar("done", false, 0, 1, 22, 10, "var(--muted)", 0, "", true))} 他人占用</span>`
-    : projName(p, {always: true})).join(" &nbsp;");     // 只列这段时间图上有的
+  const lgh = [...used].map(p => {
+    if (p === "__other__") return `<span class="nw tl-oth-leg">${tlSw(jobBar("done", false, 0, 1, 22, 10, "var(--muted)", 0, "", true))} 他人占用</span>`;
+    if (p.startsWith("__person__:")) {
+      const nm = p.slice("__person__:".length);
+      return `<span class="nw tl-person-leg"><span class="dot" style="background:${personColor(nm)}"></span> ${esc(nm)}</span>`;
+    }
+    return projName(p, {always: true});
+  }).join(" &nbsp;");     // 只列这段时间图上有的
   if (lg && lg._tlh !== lgh) lg.innerHTML = lg._tlh = lgh;
 }
 // 一台主机的占用按卡拆好、各自分道（#650）：只随数据（occOf 给的数组）变，拖动、缩放每帧不再重拆重排。分道按全部任务排，不随视图变（#143）
@@ -2377,16 +2403,16 @@ function jobsTable(rows, showHost, fold = false) {
       : j.kind === "ephemeral" ? ""
       : j.src !== "worker" ? `<span class="badge b-mute" ${tip("旧 gpu_queue.sh 在跑：只统计用量，不归 worker 管")}>旧队列</span>`
       : j.kind === "slot" ? `<span class="badge b-mute" ${tip("项目自己的监督进程申请的单元（labmon_worker.py slot）")}>单元</span>` : "";
-    const pr = anon ? null : j.prog?.progress;
+    const pr = anon ? otherProgSteps(j) : j.prog?.progress;
     const pct = anon && typeof j.prog_pct === "number" && Number.isFinite(j.prog_pct)
       ? Math.max(0, Math.min(100, Math.round(j.prog_pct))) : null;
-    const e = etaOf(j), barBg = anon ? "var(--faint)" : color(j.project);
-    const prog = pr ? `<div class="prog">${segBar([{w: pr[1] ? 100 * pr[0] / pr[1] : 0, bg: barBg}], {cls: "bar"})}<span class="sm num nw bar-val w-prog" ${tip(`${pr[0]}/${pr[1]}`)}>${pr[0]}/${pr[1]}</span></div>`
+    const e = etaOf(j), barBg = anon ? otherPersonColor(j) : color(j.project);
+    const prog = pr ? `<div class="prog">${segBar([{w: pr[1] ? Math.min(100, Math.max(0, 100 * pr[0] / pr[1])) : 0, bg: barBg}], {cls: "bar"})}<span class="sm num nw bar-val w-prog" ${tip(`${pr[0]}/${pr[1]}`)}>${pr[0]}/${pr[1]}</span></div>`
       : pct != null ? `<div class="prog" ${tip(`进度 ${pct}%`)}>${segBar([{w: pct, bg: barBg}], {cls: "bar"})}<span class="sm num nw bar-val w-prog">${pct}%</span></div>`
       : e && t0 ? `<div class="prog" ${tip("没有进度行，按估时画")}>${segBar([{w: e.ts > t0 ? Math.min(100, 100 * (D.generated - t0) / (e.ts - t0)) : 0, bg: barBg, cls: "hatch"}], {cls: "bar"})}<span class="sm mut nw bar-val w-prog">估</span></div>` : `<span class="mut">—</span>`;
     const eta = e ? `<span class="nw" ${tip("依据：" + e.src)}>${e.rem < 0 ? `<span style="color:var(--warn)">超时 ${dur(-e.rem)}</span>` : `剩 ${dur(e.rem)} · ${tsHM(e.ts)}`}</span>` : `<span class="mut">—</span>`;
-    const nameHtml = anon ? `<span class="nw mut">${esc(otherJobLabel(j, "run"))}</span>` : `<span class="nw">${esc(j.name)}</span>`;
-    const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）
+    const nameHtml = anon ? `<span class="nw${otherPersonName(j) ? "" : " mut"}">${esc(otherJobLabel(j, "run"))}</span>` : `<span class="nw">${esc(j.name)}</span>`;
+    const trAttr = anon ? ` class="job job-anon"` : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）；他人行加 job job-anon 复用窄屏卡片网格且不可点击展开
     let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
       ${showHost ? `<td class="nw"><a href="${esc(DH.host(h.id))}" data-drw="${esc(DH.host(h.id))}">${esc(hostShort(h))}</a></td>` : ""}
       <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm nw">${esc(gpuTxt)}</td>
@@ -2584,7 +2610,8 @@ function waitTaskCell(x, opts = {}) {
   const anon = isOtherJob(x);
   const caps = waitCapsules(x, {anon});
   if (anon) {
-    return `<td><div class="w-task"><span class="dot" style="background:var(--faint)"></span><span class="mut">${esc(otherJobLabel(x, "wait"))}</span>${caps}</div></td>`;
+    const hasP = !!otherPersonName(x);
+    return `<td><div class="w-task"><span class="dot" style="background:${otherPersonColor(x)}"></span><span${hasP ? "" : ` class="mut"`}>${esc(otherJobLabel(x, "wait"))}</span>${caps}</div></td>`;
   }
   const tp = x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : "";
   const pLbl = x.project ? pname(x.project) : "";
@@ -2760,6 +2787,76 @@ const seg = (w, bg, t = "", label = "", cls = "") => ({w, bg, tip: t, label, cls
 // 该卡此刻是否因外部（如宿主机）活跃占卡暂停放新任务（仅读 worker 写进 room.unacct 的判定，页面不另写门槛）
 const unacctPaused = (h, g) => (h.status?.room?.unacct || []).includes(g.uuid);
 
+function splitOtherCardVram(otherJobProcs, cardOtherJobs, gpuUuid) {
+  const byPerson = new Map();
+  let anonMb = 0, unattrMb = 0;
+  for (const p of otherJobProcs) {
+    const mb = Math.max(0, Number(p.mb || 0));
+    const who = otherPersonName(p);
+    if (who) byPerson.set(who, (byPerson.get(who) || 0) + mb);
+    else unattrMb += mb;
+  }
+  if (!(unattrMb > 0)) return {byPerson, anonMb};
+  if (!cardOtherJobs.length) return {byPerson, anonMb: anonMb + unattrMb};
+
+  const hasAttributedProc = byPerson.size > 0;
+  const namedEst = new Map(), namedCnt = new Map();
+  let anonEst = 0, anonCnt = 0;
+  for (const j of cardOtherJobs) {
+    const vb = finiteNum(j.use?.vram_by?.[gpuUuid]);
+    const ng = Math.max(1, (j.gpus || []).length);
+    const raw = Number(j.use?.vram || 0) / ng;
+    const est = vb != null && vb > 0 ? vb : (Number.isFinite(raw) && raw > 0 ? raw : 0);
+    const who = otherPersonName(j);
+    if (who) {
+      namedEst.set(who, (namedEst.get(who) || 0) + est);
+      namedCnt.set(who, (namedCnt.get(who) || 0) + 1);
+    } else {
+      anonEst += est;
+      anonCnt += 1;
+    }
+  }
+  if (!hasAttributedProc) {
+    // 兼容老快照（gpu_procs 均未带 person）：按本卡他人任务显存估计（缺省按任务数均分）分摊
+    const estSum = [...namedEst.values()].reduce((a, v) => a + v, 0) + anonEst;
+    const useEst = estSum > 0;
+    const denom = useEst ? estSum : cardOtherJobs.length;
+    for (const [who, cnt] of namedCnt.entries()) {
+      const wt = useEst ? (namedEst.get(who) || 0) : cnt;
+      if (wt > 0) byPerson.set(who, (byPerson.get(who) || 0) + unattrMb * wt / denom);
+    }
+    const aWt = useEst ? anonEst : anonCnt;
+    if (aWt > 0) anonMb += unattrMb * aWt / denom;
+    return {byPerson, anonMb};
+  }
+  // 新快照已存在具名 gpu_procs：仅按各具名成员尚未被具名进程覆盖的正缺口分摊，绝不将匿名显存重复加到已归属成员头上
+  const namedGap = new Map();
+  let namedGapSum = 0;
+  for (const [who, est] of namedEst.entries()) {
+    const gap = Math.max(0, est - (byPerson.get(who) || 0));
+    if (gap > 0) {
+      namedGap.set(who, gap);
+      namedGapSum += gap;
+    }
+  }
+  if (namedGapSum > 0) {
+    const totGap = namedGapSum + anonEst;
+    const scale = totGap > 0 ? Math.min(1, unattrMb / totGap) : 0;
+    let usedForNamed = 0;
+    for (const [who, gap] of namedGap.entries()) {
+      const add = gap * scale;
+      if (add > 0) {
+        byPerson.set(who, (byPerson.get(who) || 0) + add);
+        usedForNamed += add;
+      }
+    }
+    anonMb += Math.max(0, unattrMb - usedForNamed);
+  } else {
+    anonMb += unattrMb;
+  }
+  return {byPerson, anonMb};
+}
+
 function gpuSegs(h, g) {
   // 实测条只画实际占用（各任务实测＋labmon 之外的进程＋不可见的外部占卡显存差额）；记账预留用竖标（acct-mark）标在记账位置
   const procs = h.status.gpu_procs || [], jobs = jobsOf(h), mine = procs.filter(p => p.uuid === g.uuid);
@@ -2769,11 +2866,13 @@ function gpuSegs(h, g) {
     // 推模式临时主机不采进程级 gpu_procs：按运行中使用该卡的任务显存画彩色段，避免整段画灰误报「没有对应进程的显存」（#365）
     const ephJobs = jobs.filter(j => (j.gpus || []).includes(g.uuid));
     if (ephJobs.length && g.used > 0 && g.total > 0) {
-      const j = ephJobs[0], u = j.use || {};
+      const j = ephJobs[0], u = j.use || {}, anon = isOtherJob(j);
       const pk = u.vram_peak ? `（峰值 ${mb2g(u.vram_peak)} GiB）` : "";
       accounted += g.used;
-      segs.push(seg(100 * g.used / g.total, color(j.project),
-        `${j.project} · ${j.name}\n${mb2g(g.used)} GiB${pk}（临时主机整卡显存）`, j.name));
+      const oLbl = anon ? otherJobLabel(j) : "";
+      segs.push(seg(100 * g.used / g.total, anon ? otherPersonColor(j) : color(j.project),
+        anon ? `${oLbl} · ${mb2g(g.used)} GiB${pk}` : `${j.project} · ${j.name}\n${mb2g(g.used)} GiB${pk}（临时主机整卡显存）`,
+        anon ? oLbl : j.name));
     }
   } else {
     // 计算单个多卡/单卡任务在本卡尚未占满的预留显存（#889）：不再把总记账 acct.vram 盲目除以卡数，
@@ -2798,15 +2897,36 @@ function gpuSegs(h, g) {
       }
       return Math.max(0, acctTot / ng - cardActualMb);
     };
-    let otherResvSum = 0;
+    const otherJobProcs = mine.filter(p => p.owner === "other_job");
+    const cardOtherJobs = jobs.filter(x => isOtherJob(x) && (x.gpus || []).includes(g.uuid));
+    const {byPerson: otherMbByPerson, anonMb: initAnonMb} = splitOtherCardVram(otherJobProcs, cardOtherJobs, g.uuid);
+    let otherAnonMb = initAnonMb;
+    const cardOtherNamedCnt = new Map();
+    let cardOtherAnonCnt = 0;
+    for (const j of cardOtherJobs) {
+      const who = otherPersonName(j);
+      if (who) cardOtherNamedCnt.set(who, (cardOtherNamedCnt.get(who) || 0) + 1);
+      else cardOtherAnonCnt += 1;
+    }
+    const otherResvByPerson = new Map();
+    let otherResvAnon = 0;
     for (const j of jobs) {
       if (isOtherJob(j)) {
         if ((j.gpus || []).includes(g.uuid)) {
           const vb = j.use?.vram_by;
           const vbOther = vb ? finiteNum(vb[g.uuid]) : null;
+          const who = otherPersonName(j);
+          if (!otherJobProcs.length && vbOther != null && vbOther > 0) {
+            accounted += vbOther;
+            if (who) otherMbByPerson.set(who, (otherMbByPerson.get(who) || 0) + vbOther);
+            else otherAnonMb += vbOther;
+          }
           const omb = vbOther != null ? vbOther
-            : (mine.filter(p => p.owner === "other_job").reduce((a, p) => a + p.mb, 0) / Math.max(1, jobs.filter(x => isOtherJob(x) && (x.gpus || []).includes(g.uuid)).length));
-          otherResvSum += cardResvMb(j, omb);
+            : who ? ((otherMbByPerson.get(who) || 0) / Math.max(1, cardOtherNamedCnt.get(who) || 1))
+            : (otherAnonMb / Math.max(1, cardOtherAnonCnt));
+          const rMb = cardResvMb(j, omb);
+          if (who) otherResvByPerson.set(who, (otherResvByPerson.get(who) || 0) + rMb);
+          else otherResvAnon += rMb;
         }
         continue;
       }
@@ -2826,11 +2946,19 @@ function gpuSegs(h, g) {
         resvLines.push(`${j.name}：记账还没占上的 ${mb2g(resv)} GiB（按每卡估计值预留：${j.est?.src || ""}）`);
       }
     }
-    const otherJobMb = mine.filter(p => p.owner === "other_job").reduce((a, p) => a + p.mb, 0);
-    if (otherJobMb > 0) segs.push(seg(100 * otherJobMb / g.total, "var(--faint)", `他人占用\n${mb2g(otherJobMb)} GiB`, "他人占用"));
-    if (otherResvSum > 256) {
-      resvSum += otherResvSum;
-      resvLines.push(`他人占用：记账还没占上的 ${mb2g(otherResvSum)} GiB`);
+    for (const [who, mb] of otherMbByPerson.entries()) {
+      if (mb > 0) segs.push(seg(100 * mb / g.total, personColor(who), `${who} · ${mb2g(mb)} GiB`, who));
+    }
+    if (otherAnonMb > 0) segs.push(seg(100 * otherAnonMb / g.total, "var(--faint)", `他人占用 · ${mb2g(otherAnonMb)} GiB`, "他人占用"));
+    for (const [who, rMb] of otherResvByPerson.entries()) {
+      if (rMb > 256) {
+        resvSum += rMb;
+        resvLines.push(`${who}：记账还没占上的 ${mb2g(rMb)} GiB`);
+      }
+    }
+    if (otherResvAnon > 256) {
+      resvSum += otherResvAnon;
+      resvLines.push(`他人占用：记账还没占上的 ${mb2g(otherResvAnon)} GiB`);
     }
     for (const p of mine.filter(p => p.owner !== "job" && p.owner !== "other_job")) {
       const lab = p.owner === "keepalive" ? "GPU 保活"
@@ -2858,7 +2986,8 @@ function gpuSegs(h, g) {
   const acctMb = g.used + resvSum, acctPct = g.total ? Math.min(100, 100 * acctMb / g.total) : 0;
   const mark = resvSum > 0 && acctPct > sumW
     ? `<b class="acct-mark" style="left:${acctPct}%" ${tip(`记账位置 ${mb2g(acctMb)} / ${mb2g(g.total)} GiB（含预留 ${mb2g(resvSum)} GiB）\n${resvLines.join("\n")}`)}></b>` : "";
-  return {segs, mark};
+  const hasAnonOther = segs.some(x => x.label === "他人占用");
+  return {segs, mark, hasAnonOther};
 }
 
 // 一台主机内存的拆分（唯一实现，主机页 memSegs 与算力池 poolMemState 共用，#662）：
@@ -2872,19 +3001,42 @@ function memParts(m, jobRam = 0) {
 function memSegs(h) {
   const m = h.status.info.mem, jobs = jobsOf(h).filter(j => j.use && (j.use.ram || j.acct));
   const segs = [], resvLines = [];
+  const otherByPerson = new Map(), otherAnon = {ram: 0, resv: 0};
   let resvSum = 0;
   for (const j of jobs) {
-    const r = j.use.ram || 0, anon = isOtherJob(j), oLbl = anon ? otherJobLabel(j) : "";
-    if (r > 0) segs.push(seg(100 * r / m.limit, anon ? "var(--faint)" : color(j.project),
-      anon ? `${oLbl}\n${g1(r)} GiB` : j.kind === "ephemeral" ? `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${j.use.ram_peak != null ? g1(j.use.ram_peak) : "—"}，整台容器工作集）`
+    const r = j.use.ram || 0, anon = isOtherJob(j);
+    const resv = j.acct ? Math.max(0, j.acct.ram - r) : 0;
+    if (anon) {
+      const who = otherPersonName(j);
+      if (who) {
+        const cur = otherByPerson.get(who) || {ram: 0, resv: 0};
+        cur.ram += r; cur.resv += resv;
+        otherByPerson.set(who, cur);
+      } else {
+        otherAnon.ram += r; otherAnon.resv += resv;
+      }
+      continue;
+    }
+    if (r > 0) segs.push(seg(100 * r / m.limit, color(j.project),
+      j.kind === "ephemeral" ? `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${j.use.ram_peak != null ? g1(j.use.ram_peak) : "—"}，整台容器工作集）`
         : `${j.project} · ${j.name}\n${g1(r)} GiB（峰值 ${g1(j.use.ram_peak)}，${j.use.nproc} 个进程，按 PSS 计）`,
-      anon ? oLbl : j.name));
-    const resv = j.acct ? j.acct.ram - r : 0;
+      j.name));
     if (resv > 0.2) {
       resvSum += resv;
-      resvLines.push(anon ? `${oLbl}：记账还没占上的 ${g1(resv)} GiB`
-        : `${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est?.ram_src || ""}）`);
+      resvLines.push(`${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est?.ram_src || ""}）`);
     }
+  }
+  for (const [who, info] of otherByPerson.entries()) {
+    if (info.ram > 0) segs.push(seg(100 * info.ram / m.limit, personColor(who), `${who} · ${g1(info.ram)} GiB`, who));
+    if (info.resv > 0.2) {
+      resvSum += info.resv;
+      resvLines.push(`${who}：记账还没占上的 ${g1(info.resv)} GiB`);
+    }
+  }
+  if (otherAnon.ram > 0) segs.push(seg(100 * otherAnon.ram / m.limit, "var(--faint)", `他人占用 · ${g1(otherAnon.ram)} GiB`, "他人占用"));
+  if (otherAnon.resv > 0.2) {
+    resvSum += otherAnon.resv;
+    resvLines.push(`他人占用：记账还没占上的 ${g1(otherAnon.resv)} GiB`);
   }
   const mp = memParts(m, jobs.reduce((a, j) => a + (j.use.ram || 0), 0)), anon = mp.anon;
   if (mp.sys > 0.2) segs.push(seg(100 * mp.sys / m.limit, "var(--muted)", `其他进程与内核占用 ${g1(mp.sys)} GiB`, "", "hatch"));
@@ -2894,7 +3046,8 @@ function memSegs(h) {
   const acctRam = anon + resvSum, acctPct = m.limit ? Math.min(100, 100 * acctRam / m.limit) : 0;
   const mark = resvSum > 0 && acctPct > sumW
     ? `<b class="acct-mark" style="left:${acctPct}%" ${tip(`记账位置（按放行口径，不含页缓存）${g1(acctRam)} / ${g1(m.limit)} GiB（含预留 ${g1(resvSum)} GiB）\n${resvLines.join("\n")}`)}></b>` : "";
-  return {segs, mark};
+  const hasAnonOther = segs.some(x => x.label === "他人占用");
+  return {segs, mark, hasAnonOther};
 }
 
 // 小曲线：每种资源一条；鼠标移上去，同组（同一台主机）的小曲线一起显示十字线，提示里给那一刻的全部数值
@@ -2968,7 +3121,7 @@ function resCard(h) {
   const row = (l, bar, v, spk, lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
   const big = (segs, marks = "") => segBar(segs, {cls: "bar big", marks});
   const hCards = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
-  let s = "";
+  let s = "", hasGpuAnonOther = false;
   gs.forEach((g, k) => {
     const isMps = g.backend === "mps", room = st.room?.gpus?.[g.uuid], nm = gs.length > 1 ? `GPU ${g.i} ` : "GPU ";
     const up = unacctPaused(h, g), umb = g.unacct_mb || 0;
@@ -2986,6 +3139,7 @@ function resCard(h) {
         + (umb >= 512 ? `<span class="mut" ${tip(`外部（如宿主机）未归因显存约 ${mb2g(umb)} GiB，已从可放显存扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`)}>外部占 ${mb2g(umb)} GiB</span>` : "")
         + ownerBadge + hostExclBadge + holdBadge + kaBadge;
     const gsBar = gpuSegs(h, g);
+    if (gsBar.hasAnonOther) hasGpuAnonOther = true;
     s += row(nm + (isMps ? "显存（MPS）" : "显存"), big(gsBar.segs, gsBar.mark), `${mb2g(g.used)} / ${mb2g(g.total)} GiB${uNote}`,
       sp(r => r.gpu?.[k] ? 100 * r.gpu[k][0] / r.gpu[k][1] : null), `GPU ${g.i}：${g.name || ""}${isMps ? "\nApple Silicon 统一内存保守估算，默认单卡互斥" : ""}`);
     const U = utilText(gpuBusy(h, g.i), g.util);      // 吃满程度（只有保活时按 0，#51）：条、数与小曲线都是近 10 分钟平均（小曲线是 series 卡的第 4 项，#665）
@@ -3014,19 +3168,41 @@ function resCard(h) {
     const js = jobsOf(h), acct = js.reduce((a, j) => a + (j.acct?.cpu || 0), 0), rc = st.room?.cpu;
     const ov = Object.fromEntries((st.throttle?.over || []).map(o => [o.project + "|" + o.name, o]));   // 限流中超核的任务（#39）
     const csegs = [], cpuResvLines = [];
+    const otherCpuByPerson = new Map(), otherCpuAnon = {cores: 0, resv: 0};
     let cpuResvSum = 0;
     for (const j of js) {
-      const c = j.use?.cores || 0, anon = isOtherJob(j), oLbl = anon ? otherJobLabel(j) : "";
-      if (c > 0) csegs.push(seg(100 * c / q, anon ? "var(--faint)" : color(j.project),
-        anon ? `${oLbl}：${g1(c)} 核`
-          : `${j.project} · ${j.name}：${g1s(c)} 核${ov[j.project + "|" + j.name] ? `\n超核：给 ${ov[j.project + "|" + j.name].give} 核，1 分钟窗口实测 ${g1(ov[j.project + "|" + j.name].cores)} 核` : ""}`,
-        anon ? oLbl : j.name));
-      const resv = (j.acct?.cpu || 0) - c;
+      const c = j.use?.cores || 0, anon = isOtherJob(j);
+      const resv = Math.max(0, (j.acct?.cpu || 0) - c);
+      if (anon) {
+        const who = otherPersonName(j);
+        if (who) {
+          const cur = otherCpuByPerson.get(who) || {cores: 0, resv: 0};
+          cur.cores += c; cur.resv += resv;
+          otherCpuByPerson.set(who, cur);
+        } else {
+          otherCpuAnon.cores += c; otherCpuAnon.resv += resv;
+        }
+        continue;
+      }
+      if (c > 0) csegs.push(seg(100 * c / q, color(j.project),
+        `${j.project} · ${j.name}：${g1s(c)} 核${ov[j.project + "|" + j.name] ? `\n超核：给 ${ov[j.project + "|" + j.name].give} 核，1 分钟窗口实测 ${g1(ov[j.project + "|" + j.name].cores)} 核` : ""}`,
+        j.name));
       if (resv > 0.05) {
         cpuResvSum += resv;
-        cpuResvLines.push(anon ? `${oLbl}：记账还没占上的 ${g1(resv)} 核`
-          : `${j.name}：记账还没占上的 ${g1(resv)} 核（开跑 3 分钟内按估计值预留：${j.est?.cpu_src || ""}；满 3 分钟后按近 3 分钟窗口核数）`);
+        cpuResvLines.push(`${j.name}：记账还没占上的 ${g1(resv)} 核（开跑 3 分钟内按估计值预留：${j.est?.cpu_src || ""}；满 3 分钟后按近 3 分钟窗口核数）`);
       }
+    }
+    for (const [who, infoC] of otherCpuByPerson.entries()) {
+      if (infoC.cores > 0) csegs.push(seg(100 * infoC.cores / q, personColor(who), `${who} · ${g1(infoC.cores)} 核`, who));
+      if (infoC.resv > 0.05) {
+        cpuResvSum += infoC.resv;
+        cpuResvLines.push(`${who}：记账还没占上的 ${g1(infoC.resv)} 核`);
+      }
+    }
+    if (otherCpuAnon.cores > 0) csegs.push(seg(100 * otherCpuAnon.cores / q, "var(--faint)", `他人占用 · ${g1(otherCpuAnon.cores)} 核`, "他人占用"));
+    if (otherCpuAnon.resv > 0.05) {
+      cpuResvSum += otherCpuAnon.resv;
+      cpuResvLines.push(`他人占用：记账还没占上的 ${g1(otherCpuAnon.resv)} 核`);
     }
     const otherCpu = info.cpu_used - js.reduce((a, j) => a + (j.use?.cores || 0), 0);
     if (otherCpu > 0.05) csegs.push(seg(100 * otherCpu / q, "var(--muted)", `其他进程 ${g1(otherCpu)} 核`, "", "hatch"));
@@ -3100,10 +3276,14 @@ function resCard(h) {
     `${dk.dev}：容器 /tmp 背后的盘，近 1 分钟有读写在做的时间比例与每次平均用时\n容器里看到的是宿主机的计数，同一物理机的几个容器共用这块盘\n只记录，准入不看${psiT("io")}`);
   const ps = [...new Set([...jobsOf(h).map(j => j.project).filter(Boolean), ...Object.keys(x?.byP || {}), ...Object.keys(sg.local || {})])];
   const any = k => (st.gpu_procs || []).some(p => p.owner === k);
-  const hasOtherOcc = jobsOf(h).some(isOtherJob) || any("other_job");
+  const otherJobsH = jobsOf(h).filter(isOtherJob);
+  const otherGpsH = (st.gpu_procs || []).filter(p => p.owner === "other_job");
+  const otherPeople = [...new Set([...otherJobsH, ...otherGpsH].map(otherPersonName).filter(Boolean))];
+  const hasAnonOther = hasGpuAnonOther || otherJobsH.some(j => !otherPersonName(j));
   const hasScratch = Object.values(sg.local || {}).some(v => v?.scratch);
   const lg = `<div class="legend">${ps.map(p => `<span><span class="dot" style="background:${color(p)}"></span>${esc(p)}</span>`).join("")}
-    ${hasOtherOcc ? `<span><span class="dot" style="background:var(--faint)"></span>他人占用</span>` : ""}
+    ${otherPeople.map(who => `<span><span class="dot" style="background:${personColor(who)}"></span>${esc(who)}</span>`).join("")}
+    ${hasAnonOther ? `<span><span class="dot" style="background:var(--faint)"></span>他人占用</span>` : ""}
     <span><span class="mark-dot"></span>竖标：记账位置（含预留）</span>
     ${hasScratch ? `<span><span class="dot" style="background:var(--muted);opacity:.4"></span>淡色：单格临时</span>` : ""}
     ${any("keepalive") ? `<span><span class="dot" style="background:var(--faint)"></span>GPU 保活</span>` : ""}

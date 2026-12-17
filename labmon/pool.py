@@ -2191,7 +2191,7 @@ def _member_stats(p: dict, who_low: str, my_stat: dict | None, *, who_name: str 
                 continue
         else:
             user = str(r.get("user") or "").lower()
-            if not user or not U._pool_member_account(user, cfg):
+            if not user or not U._pool_member_account(user, cfg, people.users):
                 continue
             account = U._key(people.users, user)
             bound = people.links.get(account, (None, None))[0]
@@ -3171,7 +3171,7 @@ def _aggregate_pool_usage(
         if not is_admin:
             if proj in own_set:
                 ukey, disp = "", "我的"
-            elif not U._pool_member_account(ukey, cfg) or not links.get(U._key(users_map, ukey) or "", (None, None))[0]:
+            elif not U._pool_member_account(ukey, cfg, users_map) or not links.get(U._key(users_map, ukey) or "", (None, None))[0]:
                 ukey, disp = "*", "其余合并"
         entry = buckets.get(ukey)
         if entry is None:
