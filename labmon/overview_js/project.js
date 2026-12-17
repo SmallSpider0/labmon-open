@@ -665,7 +665,7 @@ function cfAlerts(X) {
   // 数据过期的实际门槛（config.stale_limit，与 labmon wait、项目页标红同一个）：没改草稿取后端算好的 s；改了采集间隔或这项时拿后端给的系数当场套（#141）
   const SL = X.c.stale, st = Math.max(0, ok("stale_min")), siv = X.c.interval_fixed ? +SL.iv || iv : iv, floor = SL.runs * siv;
   const lim = X.dirty.has("interval") || X.dirty.has("stale_min") ? Math.max(floor, st * 60) + SL.pad : +SL.s, span = lim * 1.3;
-  return row("al-gpu", ["gpu_idle_util", "gpu_idle_min"], "zap", `GPU 利用率（近 10 分钟平均，保活按 0 算）低于 ${n("gpu_idle_util", 52)} % 持续 ${n("gpu_idle_min")} 分钟，算空闲、告警`,
+  return row("al-gpu", ["gpu_idle_util", "gpu_idle_min"], "zap", `GPU 利用率（近 10 分钟平均，保活按 0 算）低于 ${n("gpu_idle_util", 52)} % 持续 ${n("gpu_idle_min")} 分钟，常驻机结合任务步进告警，计费机有步进也报`,
       `${segBar([{w: u, bg: "color-mix(in srgb, var(--warn) 55%, transparent)"}], {cls: "bar thin", marks: `<b style="left:${u}%"></b>`})}<span>0 · 低于 ${+u.toFixed(1)}% 算空闲 · 100%</span>`)
     + row("al-stale", ["stale_min"], "clock", `数据 ${n("stale_min")} 分钟没更新，算过期`,
       `<div class="bar thin tks" style="--st:${(100 * siv / span).toFixed(3)}%"><b style="left:${(100 * lim / span).toFixed(2)}%"></b></div>`

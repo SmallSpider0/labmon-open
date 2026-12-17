@@ -645,7 +645,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
       "jobs": [{                       // 推模式单任务（status 仅允许 running / done / failed；排队队列统一走 launch worker）
         "id": "colab_s1", "attempt_id": "trial-a", "status": "running", "gpus": [0],
         "start_ts": 1793774460.0, "end_ts": null, "rc": null, "est_min": 90.0,
-        "progress": [30, 100], "last_line": "PROGRESS 30/100 loss=0.42",
+        "progress": [30, 100], "last_line": "PROGRESS 30/100 loss=0.42", // 计费实例步进不豁免 gpu_idle，窗口内有步进时提示排查 CPU 回退或 I/O 等待
         "util_mean": 85.0, "vram_peak": 9216.0, "vram_card_peak": 9216.0, "ram_peak": 6.1, // 可选运行期累计均值与峰值（含多卡单卡最重峰值 vram_card_peak，finish 时冻结，防退出后 0.0 覆盖）
         "phase": "running",            // 可选，只对 running 行有意义（取值同顶层 phase，grace 不认），不带的随顶层 phase
         "artifact_dir": "/content/drive/MyDrive/labmon/projects/proj-a/runs/colab_s1"   // 可选，最长 256 字符

@@ -218,6 +218,88 @@ class CollectTest(Tmp, SmallTest):
         self.assertEqual(a, [])
 
 
+class IdleProgressTest(Tmp, SmallTest):
+    def setUp(self):
+        super().setUp()
+        self.state = {"progress": {}, "segments": {}}
+        self.now = 1800000000
+        self.job = dict(lane="l", id="a", hold=False, start_ts=self.now - 3600, status="running")
+
+    def sample(self, step, dt=0, total=100):
+        self.job.update(progress=[step, total], log_mtime=self.now + dt)
+        C._progress_samples(self.state["progress"], self.state["segments"], self.job, self.now + dt)
+
+    def idle(self, dt=0, *, multi=False, extra=()):
+        t = self.now + dt
+        cfg = {"id": "p", "hosts": [{"id": "h", "checks": []}], "alerts": {"gpu_idle_util": 5, "gpu_idle_min": 15}}
+        cards = ["G0", "G1", "G2"] if multi else ["G0"]
+        hd = dict(id="h", label="h", ok=True, gpus=[dict(index=i, uuid=u) for i, u in enumerate(cards)])
+        jobs = [self.job, *extra]
+        snap = dict(hosts=[hd], lanes=[dict(id="l", label="l", host="h", unfinished=len(jobs))], jobs=jobs, alerts=[])
+        hist = [dict(t=t-i, host="h", ok=True, busy=[0] * len(cards)) for i in range(0, 901, 60)][::-1]
+        running = [dict(project="p", name=j["id"], t0=j["start_ts"], gpus=cards[:2] if j is self.job else cards[2:]) for j in jobs]
+        glob = {"hosts": [{"id": "h", "status": {"running": running}}]} if multi else {}
+        C._host_alerts(cfg, snap, self.state, hist, glob, t)
+        return [a["key"] for a in snap["alerts"] if a["key"].startswith("gpu_idle:")]
+
+    def test_step_expires_even_with_repeated_lines(self):
+        initial = self.idle()
+        self.assertTrue(initial)
+        self.sample(7, -240)
+        self.sample(7, -120)
+        self.assertEqual(self.idle(), initial)
+        self.sample(8)
+        self.assertFalse(self.idle())
+        self.sample(8, 899)
+        self.assertEqual(self.state["segments"]["l/a"]["last_ts"], self.now)
+        self.job.pop("progress")
+        self.assertFalse(self.idle(899))
+        stalled = self.idle(900)
+        self.assertTrue(stalled)
+        self.assertNotEqual(stalled, initial)
+
+    def test_segment_and_run_boundaries(self):
+        self.sample(0, -240)
+        self.sample(1)
+        self.assertFalse(self.idle())
+        self.sample(2, 10, total=200)
+        self.assertTrue(self.idle(10))
+        self.sample(3, 20, total=200)
+        self.assertFalse(self.idle(20))
+        self.sample(1, 30, total=200)
+        self.assertTrue(self.idle(30))
+        self.sample(2, 40, total=200)
+        self.assertTrue(self.idle(39))
+        self.assertFalse(self.idle(40))
+        self.job["start_ts"] = self.now + 41
+        self.sample(9, 50)
+        self.assertTrue(self.idle(50))
+
+    def test_no_false_step_from_backfill_or_missing_start(self):
+        self.sample(1, -240)
+        self.job["progress_backfilled"] = True
+        self.sample(2)
+        self.assertTrue(self.idle())
+        self.job.pop("progress_backfilled")
+        self.sample(3, 60)
+        self.assertFalse(self.idle(60))
+        self.job["start_ts"] = None
+        self.assertTrue(self.idle(60))
+
+    def test_progress_is_scoped_to_gpu_job(self):
+        self.sample(1, -240)
+        self.sample(2)
+        other = dict(self.job, id="b", progress=None)
+        self.assertTrue(self.idle(extra=[other]))
+        keys = self.idle(multi=True, extra=[other])
+        self.assertEqual(len(keys), 1)
+        self.assertIn(":b:", keys[0])
+        self.assertEqual(len(self.idle(900, multi=True, extra=[other])), 2)
+        self.assertFalse(self.idle(extra=[dict(other, gpu_n=0)]))
+        self.job["gpu_n"] = 0
+        self.assertTrue(self.idle())
+
+
 class UsageTest(Tmp, MediumTest):
     def test_gpu_mine(self):
         """本项目近 24 小时的平均利用率：跑完的取用量记录的 u、在跑的取 use.util_mean，按 卡数 × 落在窗口里的秒数 加权；别的项目、窗口外、没有 u 的不算。"""
