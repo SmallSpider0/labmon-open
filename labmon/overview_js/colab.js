@@ -5710,15 +5710,43 @@ function colabDriveOauthPickFile(file) {
 }
 
 /**
- * 管理员团队 Google Drive OAuth 客户端配置条（仅管理员可见；已配置仅脱敏展示 client_id_masked，严禁回显 client_secret）。
+ * 解析管理员团队 Google Drive OAuth 配置状态（仅管理员可见；在线态首次异步拉取未返回前暂返 null 防顶部闪烁）。
+ * @returns {any}
  */
-function colabDriveOauthAdminBar() {
-  if (ME?.role !== "admin") return "";
+function colabDriveOauthInfo() {
+  if (ME?.role !== "admin") return null;
   if (LIVE && !COLAB_OAUTH.loaded && !COLAB_OAUTH.loading && !COLAB_OAUTH.err) {
     setTimeout(() => colabDriveOauthLoad(false), 0);
   }
-  const info = LIVE ? COLAB_OAUTH.data : (D?._colab_drive_oauth_client || COLAB_OAUTH.data || {configured: false, can_manage: true});
-  const configured = !!info?.configured;
+  if (LIVE) {
+    if (!COLAB_OAUTH.data && !COLAB_OAUTH.loaded && !COLAB_OAUTH.err) return null;
+    return COLAB_OAUTH.data || {configured: false, can_manage: ME?.entry !== "public"};
+  }
+  return D?._colab_drive_oauth_client || COLAB_OAUTH.data || {configured: false, can_manage: true};
+}
+
+/**
+ * Colab 页顶栏右侧二级按钮（仅管理员且已配置时渲染，紧邻「立即采集」，点击展开/收起配置面板）。
+ * @returns {string}
+ */
+function colabDriveOauthTopBtn() {
+  const info = colabDriveOauthInfo();
+  if (!info?.configured) return "";
+  const open = !!COLAB_OAUTH.open;
+  const masked = String(info.client_id_masked || "");
+  const appNm = String(info.app_name || "");
+  const tipTxt = `团队 Drive OAuth 已配置${appNm ? `（${appNm}）` : ""}${masked ? ` · ${masked}` : ""}`;
+  return `<button type="button" class="btn colab-oauth-top-btn${open ? " on" : ""}" data-colab-oauth-btn="1" data-cp-act="oauth-toggle" aria-expanded="${open}" aria-label="Drive 设置"${COLAB_OAUTH.busy ? " disabled" : ""} ${tip(tipTxt)}>${icon("cloud")}<span class="dsk">Drive 设置</span></button>`;
+}
+
+/**
+ * 管理员团队 Google Drive OAuth 配置面板（未配置时顶部引导；已配置时默认收起不占卡片，点顶栏「Drive 设置」按需展开；绝不回显 client_secret）。
+ */
+function colabDriveOauthAdminBar() {
+  const info = colabDriveOauthInfo();
+  if (!info) return "";
+  const configured = !!info.configured;
+  if (configured && !COLAB_OAUTH.open && !COLAB_OAUTH.err) return "";
   const isPublic = LIVE && ME?.entry === "public";
   const canEdit = (!LIVE || (ME?.write !== false && !isPublic && info?.can_manage !== false)) && !COLAB_OAUTH.busy;
   const masked = String(info?.client_id_masked || "");
@@ -5727,20 +5755,20 @@ function colabDriveOauthAdminBar() {
     ? `<span class="badge b-ok tag-sm">已配置</span>`
     : `<span class="badge b-mute tag-sm">未配置</span>`;
   const statusDesc = configured
-    ? `客户端 <code class="sm">${esc(masked)}</code>${appNm ? ` · ${esc(appNm)}` : ""}（看板仅存桌面客户端标识，绝不存成员 token）`
-    : "配置一次 Google 桌面应用 OAuth Client ID 后，全组零配置直接运行 <code>labmon colab drive-login</code>";
+    ? `<code class="sm">${esc(masked)}</code>${appNm ? ` · ${esc(appNm)}` : ""}`
+    : "配置桌面应用 OAuth Client ID 后，成员即可直接运行 <code>labmon colab drive-login</code>";
   const pubNote = isPublic ? `<span class="sm mut">仅内网入口可修改</span>` : "";
   const clearBtn = configured && !isPublic
     ? colabConfirmBtn(
         JSON.stringify(["oauth-clear"]),
         `data-cp-act="oauth-clear"${!canEdit ? " disabled" : ""}`,
         "清除",
-        "清除看板团队桌面 OAuth 客户端配置后，未在本机自配客户端的成员将无法执行新登录（已登录成员的本机凭据不受影响）。",
+        "清除后，本机未单独配置客户端的成员将无法新登录（已登录凭据不受影响）。",
         "btn mini-btn dz",
       )
     : "";
   const toggleLbl = COLAB_OAUTH.open ? "收起" : (configured ? "更新配置" : "配置 OAuth 客户端");
-  const toggleBtn = !isPublic
+  const toggleBtn = (!isPublic || COLAB_OAUTH.open)
     ? `<button type="button" class="btn mini-btn" data-cp-act="oauth-toggle"${COLAB_OAUTH.busy ? " disabled" : ""}>${esc(toggleLbl)}</button>`
     : "";
   const errHtml = COLAB_OAUTH.err ? `<div class="err sm" style="margin-top:6px">${esc(COLAB_OAUTH.err)}</div>` : "";
@@ -5752,31 +5780,31 @@ function colabDriveOauthAdminBar() {
     const fieldsHtml = isJson
       ? `<div class="colab-oauth-fields">
           <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">
-            <label class="btn mini-btn" style="cursor:pointer">选择 Google Cloud 下载的 JSON 文件<input type="file" accept=".json,application/json" data-coauth-file="1" hidden${dis}></label>
-            <span class="sm mut">或直接粘贴完整 JSON 内容（兼容 <code>{"installed": {...}}</code>）</span>
+            <label class="btn mini-btn" style="cursor:pointer">选择 JSON 文件<input type="file" accept=".json,application/json" data-coauth-file="1" hidden${dis}></label>
+            <span class="sm mut">或直接粘贴桌面应用 JSON</span>
           </div>
           <textarea class="ain colab-oauth-ta mono" rows="4" data-coauth="raw_json" placeholder='{"installed":{"client_id":"...","client_secret":"..."}}'${dis}>${esc(COLAB_OAUTH.rawJson)}</textarea>
-          <label class="colab-oauth-row sm"><span>可选应用名</span><input class="ain" type="text" maxlength="80" data-coauth="app_name" value="${esc(COLAB_OAUTH.appName)}" placeholder="如 LabMon Drive（可选）"${dis}></label>
+          <label class="colab-oauth-row sm"><span>应用名</span><input class="ain" type="text" maxlength="80" data-coauth="app_name" value="${esc(COLAB_OAUTH.appName)}" placeholder="如 LabMon Drive（可选）"${dis}></label>
         </div>`
       : `<div class="colab-oauth-fields">
           <label class="colab-oauth-row sm"><span>Client ID</span><input class="ain mono" type="text" autocomplete="off" data-coauth="client_id" value="${esc(COLAB_OAUTH.clientId)}" placeholder="123456-xxxx.apps.googleusercontent.com"${dis}></label>
-          <label class="colab-oauth-row sm"><span>Client Secret</span><input class="ain mono" type="password" autocomplete="new-password" data-coauth="client_secret" value="${esc(COLAB_OAUTH.clientSecret)}" placeholder="粘贴桌面应用 client_secret（保存后绝不回显明文）"${dis}></label>
-          <label class="colab-oauth-row sm"><span>可选应用名</span><input class="ain" type="text" maxlength="80" data-coauth="app_name" value="${esc(COLAB_OAUTH.appName)}" placeholder="如 LabMon Drive（可选）"${dis}></label>
+          <label class="colab-oauth-row sm"><span>Client Secret</span><input class="ain mono" type="password" autocomplete="new-password" data-coauth="client_secret" value="${esc(COLAB_OAUTH.clientSecret)}" placeholder="粘贴桌面应用 client_secret"${dis}></label>
+          <label class="colab-oauth-row sm"><span>应用名</span><input class="ain" type="text" maxlength="80" data-coauth="app_name" value="${esc(COLAB_OAUTH.appName)}" placeholder="如 LabMon Drive（可选）"${dis}></label>
         </div>`;
     formHtml = `<div class="colab-oauth-form" data-colab-oauth-form="1">
       <div class="colab-oauth-tabs">
-        <button type="button" class="btn mini-btn${isJson ? " on" : ""}" data-cp-act="oauth-mode" data-mode="json"${dis}>粘贴 / 上传 JSON（推荐）</button>
+        <button type="button" class="btn mini-btn${isJson ? " on" : ""}" data-cp-act="oauth-mode" data-mode="json"${dis}>粘贴 / 上传 JSON</button>
         <button type="button" class="btn mini-btn${!isJson ? " on" : ""}" data-cp-act="oauth-mode" data-mode="manual"${dis}>手动填写</button>
       </div>
       ${fieldsHtml}
       <ol class="colab-oauth-guide sm mut">
-        <li>在 Google Cloud 控制台创建项目并启用 <b>Google Drive API</b>；</li>
-        <li>在 <b>Google Auth Platform → 客户端</b> 创建「<b>桌面应用（Desktop app）</b>」类型客户端并下载 JSON（勿选 Web 应用）；</li>
-        <li>推荐在 <b>目标对象</b> 点一次「<b>发布应用（Publish app）</b>」（跳过付费验证），彻底解除 Testing 态 7 天过期限制，100 人内全组免加名单且长期自动续期；</li>
-        <li>新成员首次浏览器授权如出现 Google 未验证应用警告，点左下角 <b>高级 → 转至应用（不安全）→ 继续</b> 即可，仅首次需要，后续长期免重复确认。</li>
+        <li>在 Google Cloud 启用 <b>Google Drive API</b>；</li>
+        <li>在 <b>Google Auth Platform → 客户端</b> 创建「<b>桌面应用（Desktop app）</b>」并下载 JSON；</li>
+        <li>在 <b>目标对象</b> 点击「<b>发布应用（Publish app）</b>」，避免测试态 7 天过期与手动加名单；</li>
+        <li>首次浏览器授权若提示未验证应用，点击 <b>高级 → 转至应用（不安全）→ 继续</b>。</li>
       </ol>
       <div class="row wrap" style="gap:8px;margin-top:8px">
-        <button type="button" class="btn pri mini-btn" data-cp-act="oauth-save"${!canEdit ? " disabled" : ""}>${COLAB_OAUTH.busy ? "保存中…" : "保存团队配置"}</button>
+        <button type="button" class="btn pri mini-btn" data-cp-act="oauth-save"${!canEdit ? " disabled" : ""}>${COLAB_OAUTH.busy ? "保存中…" : "保存配置"}</button>
         <button type="button" class="btn mini-btn" data-cp-act="oauth-toggle"${COLAB_OAUTH.busy ? " disabled" : ""}>取消</button>
       </div>
     </div>`;
@@ -5789,7 +5817,7 @@ function colabDriveOauthAdminBar() {
       <span class="sm mut">${statusDesc}</span>
       <span class="sp"></span>
       ${pubNote}
-      <span class="colab-oauth-acts">${toggleBtn}${clearBtn}</span>
+      <span class="colab-oauth-acts">${clearBtn}${toggleBtn}</span>
     </div>
     ${errHtml}
     ${formHtml}

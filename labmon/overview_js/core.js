@@ -1048,6 +1048,7 @@ function topbar(r) {
     extra = poolNewBtn("mini-btn pri");
   } else if (r.kind === "colab") {
     title = "Colab池";
+    rightAct = colabDriveOauthTopBtn();
   } else if (r.kind === "disk") {
     title = "共享盘";
   } else if (r.kind === "people") {

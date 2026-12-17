@@ -194,6 +194,8 @@ declare global {
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;
   function colabDriveOauthReset(): void;
+  function colabDriveOauthInfo(): any;
+  function colabDriveOauthTopBtn(): string;
   function colabDriveOauthInput(el: HTMLInputElement | HTMLTextAreaElement): void;
   function colabDriveOauthPickFile(file: File): void;
   function colabDriveOauthAdminBar(): string;

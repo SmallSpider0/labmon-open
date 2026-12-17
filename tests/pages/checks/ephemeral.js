@@ -3263,8 +3263,8 @@ module.exports = function register(ctx) {
       has(html, "labmon colab host install --pool colab:boss", `${label} 手动折叠区须包含守护重启步骤`);
       has(html, "高级 → 转至应用（不安全）→ 继续", `${label} 须包含首次未验证应用警告一句引导`);
     }
-    // 2c. #1239 管理员团队 OAuth 客户端配置栏：仅管理员可见、已配置仅脱敏回显 client_id_masked 绝不泄露 client_secret、普通成员完全隐藏、离线/404不裸露 HTTP 404、主次按钮收敛
-    const oauthData = {configured: true, client_id_masked: "123456…nt.com", app_name: "LabMon Drive", can_manage: true};
+    // 2c. #1239 + #1315 管理员团队 OAuth 客户端配置：未配置顶部引导（精简去 AI 味）、已配置撤掉顶部大卡片收纳到右上角「Drive 设置」二级按钮、展开可修改/清除、普通成员零入口
+    const oauthData = {configured: true, client_id_masked: "104517…nt.com", app_name: "LabMon Drive", can_manage: true};
     let offlineOauthFetches = 0;
     const COauthOffline = mkCtx(ovSrc, structuredClone(ovSnap), {
       hash: "#/colab", filename: "overview.js", protocol: "file:",
@@ -3274,7 +3274,11 @@ module.exports = function register(ctx) {
     const hOfflineBar = run(COauthOffline, "colabDriveOauthAdminBar()");
     await new Promise(r => setTimeout(r, 10));
     has(hOfflineBar, 'data-colab-oauth-admin="1"');
+    has(hOfflineBar, 'data-configured="0"');
     has(hOfflineBar, "配置 OAuth 客户端");
+    has(hOfflineBar, "配置桌面应用 OAuth Client ID 后，成员即可直接运行 <code>labmon colab drive-login</code>");
+    ok(!hOfflineBar.includes("全组零配置直接运行"), "未配置引导须去除 AI 味宣传文案");
+    ok(run(COauthOffline, "colabDriveOauthTopBtn()") === "", "未配置时顶栏不重复展示 Drive 设置按钮");
     ok(!hOfflineBar.includes("HTTP 404"), "离线态绝不可裸露 HTTP 404");
     ok(!hOfflineBar.includes('class="btn mini-btn pri" data-cp-act="oauth-toggle"'), "收起态配置 OAuth 客户端按钮应为次按钮避免抢占主流程焦点");
     ok(offlineOauthFetches === 0, "离线态 (!LIVE) 绝不发起 /api/colab/drive-oauth-client 请求");
@@ -3286,28 +3290,82 @@ module.exports = function register(ctx) {
     });
     await run(COauth404, "colabDriveOauthLoad(true)");
     const h404Bar = run(COauth404, "colabDriveOauthAdminBar()");
+    has(h404Bar, 'data-configured="0"');
     ok(!h404Bar.includes("HTTP 404") && run(COauth404, "COLAB_OAUTH.err") === null, "接口返回 404 时静默退回只读未配置态，绝不裸吐 HTTP 404");
 
-    const COauthAdmin = mkCtx(ovSrc, structuredClone(ovSnap), {hash: "#/colab", filename: "overview.js", me: {name: "boss", role: "admin", write: true, entry: "lan", account: true}});
-    run(COauthAdmin, `COLAB_OAUTH.data = ${JSON.stringify(oauthData)}; COLAB_OAUTH.open = false;`);
-    const hAdminBar = run(COauthAdmin, "colabDriveOauthAdminBar()");
-    has(hAdminBar, 'data-colab-oauth-admin="1"');
-    has(hAdminBar, "123456…nt.com");
-    has(hAdminBar, "LabMon Drive");
-    has(hAdminBar, "更新配置");
-    has(hAdminBar, "清除");
-    ok(!hAdminBar.includes("client_secret"), "收起态不得出现明文 secret 字段");
-    run(COauthAdmin, 'COLAB_OAUTH.open = true');
-    const hAdminForm = run(COauthAdmin, "colabDriveOauthAdminBar()");
-    has(hAdminForm, 'data-colab-oauth-form="1"');
-    has(hAdminForm, 'placeholder="如 LabMon Drive（可选）"');
-    has(hAdminForm, 'class="btn pri mini-btn" data-cp-act="oauth-save"');
-    ok(!hAdminForm.includes('class="btn mini-btn pri" data-cp-act="oauth-toggle"'), "展开态右上角收起按钮不得使用主按钮 .pri");
-    has(hAdminForm, "发布应用（Publish app）");
-    has(hAdminForm, "高级 → 转至应用（不安全）→ 继续");
+    let adminOauthCur = structuredClone(oauthData);
+    const COauthAdmin = mkCtx(ovSrc, structuredClone(ovSnap), {
+      hash: "#/colab", filename: "overview.js",
+      fetch: async (u, init) => {
+        const url = String(u || "");
+        const m = String(init?.method || "GET").toUpperCase();
+        if (url.includes("api/colab/drive-oauth-client")) {
+          if (m === "DELETE") {
+            adminOauthCur = {configured: false, can_manage: true};
+            return {ok: true, status: 200, json: async () => ({ok: true, ...adminOauthCur})};
+          }
+          if (m === "POST") {
+            adminOauthCur = structuredClone(oauthData);
+            return {ok: true, status: 200, json: async () => ({ok: true, ...adminOauthCur})};
+          }
+          return {ok: true, status: 200, json: async () => adminOauthCur};
+        }
+        return {ok: true, status: 200, json: async () => ({ok: true, pools: ovSnap.colab_pools || [], invitations: []})};
+      },
+      me: {...ADMIN_ME, name: "boss", role: "admin", admin: true, write: true, entry: "lan", account: true},
+    });
+    COauthAdmin.RR = RR;
+    run(COauthAdmin, `COLAB_OAUTH.data = ${JSON.stringify(oauthData)}; COLAB_OAUTH.loaded = true; COLAB_OAUTH.open = false;`);
+    // 已配置默认收起态：页面顶部零大卡片常驻，收纳到顶栏右上角「立即采集」旁的二级按钮
+    ok(run(COauthAdmin, "colabDriveOauthAdminBar()") === "", "已配置默认收起态不得在页面顶部常驻展示卡片");
+    const hAdminPage = page(COauthAdmin, "#/colab");
+    ok(!hAdminPage.includes('data-colab-oauth-admin="1"'), "已配置默认收起态 #/colab 主体顶部无常驻 OAuth 卡片");
+    const hAdminTop = el(COauthAdmin, "top").innerHTML;
+    has(hAdminTop, 'data-colab-oauth-btn="1"');
+    has(hAdminTop, ">Drive 设置</span>");
+    has(hAdminTop, "data-now");
+    ok(!hAdminTop.includes("colab-oauth-top-btn pri"), "右上角 Drive 设置须为低存在感二级按钮而非主按钮");
+    ok(hAdminTop.indexOf('data-colab-oauth-btn="1"') < hAdminTop.indexOf("data-now"), "Drive 设置按钮须位于顶栏右侧立即采集按钮旁边");
+    ok(!hAdminTop.includes("client_secret"), "顶栏按钮不得出现任何 secret 字段");
+
+    // 点击「Drive 设置」切换展开配置面板：展示脱敏状态、修改表单与清除按钮，且彻底去除冗余括注
+    await run(COauthAdmin, 'colabDriveOauthAct("oauth-toggle")');
+    has(el(COauthAdmin, "top").innerHTML, 'colab-oauth-top-btn on', "展开态顶栏按钮高亮选中");
+    const hAdminOpen = run(COauthAdmin, "colabDriveOauthAdminBar()");
+    has(hAdminOpen, 'data-colab-oauth-admin="1"');
+    has(hAdminOpen, 'data-colab-oauth-form="1"');
+    has(hAdminOpen, "104517…nt.com");
+    has(hAdminOpen, "LabMon Drive");
+    has(hAdminOpen, "清除");
+    has(hAdminOpen, "收起");
+    has(hAdminOpen, 'placeholder="如 LabMon Drive（可选）"');
+    has(hAdminOpen, 'class="btn pri mini-btn" data-cp-act="oauth-save"');
+    ok(!hAdminOpen.includes('class="btn mini-btn pri" data-cp-act="oauth-toggle"'), "展开态收起按钮不得使用主按钮 .pri");
+    ok(!hAdminOpen.includes("看板仅存桌面客户端标识") && !hAdminOpen.includes("绝不存成员 token"), "已配置面板须删除解释性/宣传性括注");
+    has(hAdminOpen, "发布应用（Publish app）");
+    has(hAdminOpen, "高级 → 转至应用（不安全）→ 继续");
+
+    // 清除配置（二次确认）回到未配置状态 -> 顶栏按钮消失，顶部恢复未配置引导卡片
+    await run(COauthAdmin, 'colabDriveOauthAct("oauth-clear")');
+    has(el(COauthAdmin, "view").innerHTML, "确认清除", "首次点击清除须弹出二次确认浮窗");
+    await run(COauthAdmin, 'colabDriveOauthAct("oauth-clear", {cpYes: "1"})');
+    ok(run(COauthAdmin, "colabDriveOauthTopBtn()") === "", "清除配置后右上角 Drive 设置按钮立即撤除");
+    has(el(COauthAdmin, "view").innerHTML, 'data-configured="0"', "清除配置后页面顶部恢复显示未配置引导卡片");
+
+    // 在未配置态重新保存配置 -> 自动收起面板并切回右上角轻量按钮
+    await run(COauthAdmin, 'colabDriveOauthAct("oauth-toggle")');
+    run(COauthAdmin, 'COLAB_OAUTH.rawJson = JSON.stringify({installed: {client_id: "104517-demo.apps.googleusercontent.com", client_secret: "GOCSPX-demo"}});');
+    await run(COauthAdmin, 'colabDriveOauthAct("oauth-save")');
+    ok(run(COauthAdmin, "COLAB_OAUTH.open") === false && run(COauthAdmin, "colabDriveOauthAdminBar()") === "", "保存成功后自动收起配置面板并撤掉顶部卡片");
+    has(el(COauthAdmin, "top").innerHTML, 'data-colab-oauth-btn="1"', "保存成功后回到右上角轻量 Drive 设置按钮");
+
+    // 普通成员：无论已配置或未配置，顶栏与页面顶部均零入口
     const COauthUser = mkCtx(ovSrc, structuredClone(ovSnap), {hash: "#/colab", filename: "overview.js", me: {name: "amy", role: "user", write: true, entry: "lan", account: true}});
-    run(COauthUser, `COLAB_OAUTH.data = ${JSON.stringify(oauthData)};`);
-    ok(run(COauthUser, "colabDriveOauthAdminBar()") === "", "普通成员绝不渲染团队 OAuth 管理栏");
+    COauthUser.RR = RR;
+    run(COauthUser, `COLAB_OAUTH.data = ${JSON.stringify(oauthData)}; COLAB_OAUTH.loaded = true;`);
+    ok(run(COauthUser, "colabDriveOauthAdminBar()") === "" && run(COauthUser, "colabDriveOauthTopBtn()") === "", "普通成员绝不渲染团队 OAuth 管理栏或顶栏按钮");
+    const hUserPage = page(COauthUser, "#/colab");
+    ok(!hUserPage.includes("data-colab-oauth-admin") && !el(COauthUser, "top").innerHTML.includes("data-colab-oauth-btn"), "普通成员 #/colab 整页与顶栏均无任何 OAuth 配置入口");
 
     // 3. 非池主成员视图收紧 storage.js:487-491：隐藏「打开 Drive 回收站 / 复制清空命令」写操作按钮，池主保留
     const trashPoolBase = {

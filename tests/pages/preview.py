@@ -502,6 +502,16 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     (out / "api" / "colab" / "invitations.json").write_text(
         json.dumps({"ok": True, "invitations": cinv_list}, ensure_ascii=False), encoding="utf-8"
     )
+    if who or snap.get("colab_pools"):
+        can_mng_oauth = bool(not who or (who[0].role == "admin" and who[1] == "lan"))
+        oauth_preview = (
+            {"configured": True, "client_id_masked": "104517…nt.com", "app_name": "LabMon Drive", "can_manage": can_mng_oauth}
+            if (snap.get("colab_pools") and kind != "sparse")
+            else {"configured": False, "can_manage": can_mng_oauth}
+        )
+        (out / "api" / "colab" / "drive-oauth-client.json").write_text(
+            json.dumps(oauth_preview, ensure_ascii=False), encoding="utf-8"
+        )
     (out / "api" / "colab" / "pools.json").write_text(
         json.dumps({"ok": True, "pools": snap.get("colab_pools") or [], "invitations": cinv_list}, ensure_ascii=False),
         encoding="utf-8",
@@ -533,6 +543,7 @@ class Handler(SimpleHTTPRequestHandler):
              "/api/account/google-email": "/api/account/google-email.json",
              "/api/colab/pools": "/api/colab/pools.json",
              "/api/colab/invitations": "/api/colab/invitations.json",
+             "/api/colab/drive-oauth-client": "/api/colab/drive-oauth-client.json",
              "/api/hosts": "/api/hosts.json",
              "/api/hosts/external/candidates": "/api/hosts/external/candidates.json",
              "/api/pools/options": "/api/pools/options.json", "/api/ephemeral/usage": "/api/ephemeral/usage.json"}
