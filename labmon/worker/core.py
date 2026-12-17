@@ -52,7 +52,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.pool_holds = []  # 本机当前承接预约排空（excl_hold 或 barrier）的共享任务规范键 [[list_pk, name], ...]（#798）
         self.wsince = {}      # 请求 key → (在等的任务, 开始等的时刻, 上一轮是不是被临时指令挡着)
         self.prev_since = {}  # 重启接管时上一个 worker 状态里清单行开始等的时刻 {(root, 清单, 任务): 时刻}（load_prev；prep 第一次见时沿用，#586）
-        self.info, self.gprocs, self.gp, self.cpu_prev = {}, [], [], None   # gp：这一轮 sample 认过归属的 GPU 进程（带任务引用）
+        self.info, self.gprocs, self.gp, self.cpu_prev = {}, [], [], None   # gp：采样或准入复查认过归属的 GPU 进程（带任务引用）
         self.cpu_n = 0                        # labmon 之外的进程连着几轮占 VOID_CPU 核以上（整机独占放行前看，一轮的尖峰不算）
         self.local, self.local_t = None, 0   # 待跑任务声明的本地依赖（续租前看会不会丢）
         self.envc = {}                        # 队列 key → (.env 的 fsig, 变量)
@@ -1756,14 +1756,25 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return out
 
     # ---- 用量 ----
+    def _classify_gp(self, apps):
+        """先查 GPU 再扫进程树，避免两次查询间刚启动的子进程缺少宿主 PID 映射。"""
+        procs = _M.scan_procs()
+        jobs = [*self.running.values(), *self.ext.values()]
+        extra = {pid: wj.pids() for pid, wj in self._win_jobs.items() if wj is not None and wj.handle}
+        mine = _M.job_procs(procs, jobs, extra_pids=extra)
+        owner = {pid: j for j in jobs for pid in mine[id(j)]}
+        return _K.gpu_owners(apps, procs, owner, self.ka_full if self.guest() else None, no_ka=self.no_ka), procs, jobs, mine
+
     def sample(self, queues):
         """主机现状与各任务用量：内存（任务进程 PSS 之和）、核数、读写、显存（按卡），以及运行期间同卡、同机还有谁。
-        步骤：读主机（host_info、压力 press）→ 认旧 gpu_queue.sh 的任务（ext_jobs）→ 各任务的进程（job_procs）→ GPU 进程归属（gpu_owners）
+        步骤：查询 GPU → 认旧队列任务（ext_jobs）→ 归集进程与 GPU 归属（_classify_gp）→ 读主机（host_info、压力 press）
         → 各卡利用率窗口（util_window）→ 逐任务量用量（measure）→ labmon 之外的用量、作废、借来主机的几项判定 → 内存闸门事件（mem_events）。"""
         t = _C.time.time()
         self.gp_ok = False                        # 这一轮的 GPU 进程量全了没有（量完各任务才置）：显存让出只信量全了的轮（vram_release，#582）
-        procs, gpus = _M.scan_procs(), _M.gpu_table(mps_vram_gb=self._mps_vram_gb)
+        gpus = _M.gpu_table(mps_vram_gb=self._mps_vram_gb)
+        self.ext = self.ext_jobs(queues)
         apps, apps_ok = _M.gpu_procs(with_ok=True)
+        gp, procs, jobs, mine = self._classify_gp(apps)
         h = _M.host_info(gpus, _C.DATA_ROOT)
         h["press"] = self.press(t)
         self.slow = h["press"]["nfs"] if (h["press"]["nfs"] or {}).get("slow") else None
@@ -1797,11 +1808,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self._proc_ticks_prev = (t, cur_ticks)
             else:
                 self._proc_ticks_prev = None
-        self.ext = self.ext_jobs(queues)
-        jobs = list(self.running.values()) + list(self.ext.values())
-        extra_pids = {pid: wj.pids() for pid, wj in self._win_jobs.items() if wj is not None and wj.handle} if self._win_jobs else None
-        mine = _M.job_procs(procs, jobs, extra_pids=extra_pids)
-        gp = _K.gpu_owners(apps, procs, {pid: j for j in jobs for pid in mine[id(j)]}, self.ka_full if self.guest() else None, no_ka=self.no_ka)
         self.util_window(gpus, gp, t)
         util = {g["uuid"]: g.get("util") for g in gpus}
         ovram, ogid = {}, {}                      # labmon 之外的进程各卡占的显存（MB）、各卡上它们的宿主机 PID
