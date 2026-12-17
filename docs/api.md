@@ -214,7 +214,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
   - 独立 VM 看门狗（`colab_vm_guard.py`，按 SHA-256 原子下发至实例临时目录，不进 worker zipapp）：正常空闲兜底释放阈值为 `idle_release_s + 120s`（`idle_release_s=0` 仍保留 120 秒兜底）；同步失败或结果未确认进入结果抢救，固定 `rescue_started_at`（后续报告只可缩短不顺延），常规抢救窗 `1500s`（25 分钟）、失联硬窗 `1800s`（30 分钟）。同代租约一旦进入 `result_state="confirmed"` 即双端单调锁定（仅绑定新租约重置），清理租约目录前先持锁原子持久化终态与 `cleaned=True`（未确认拒绝删目录），且交付未确认或抢救窗内阻断 Agent 提前空闲/释卡超时退出。
 
 - **内部协议增量（白名单可选字段，向后兼容旧客户端）**：
-  - `POST /api/colab/provider/heartbeat` 请求新增：`guard_version`（int，首版 `1`）、`recovery_gen`（int）、`sessions_complete`（bool，超过 64 条或身份有重复/歧义时为 `false`）、`guard_events`（单次最多 16 条未确认自主止损摘要，服务端保留最近 128 个去重编号，不含凭据/路径/原始异常，不参与 CU 记账）；`sessions[]` 新增 `origin_op_id`、`local_busy`、`guard_state`、`attempt_id`、`lease_gen`。响应新增 `reconcile_accepted`（bool）与 `accepted_guard_event_ids`（list）。
+  - `POST /api/colab/provider/heartbeat` 请求新增：`guard_version`（int，首版 `1`）、`recovery_gen`（int）、`sessions_complete`（bool，超过 64 条或身份有重复/歧义时为 `false`）、`guard_events`（单次最多 16 条未确认自主止损摘要，服务端保留最近 128 个去重编号，不含凭据/路径/原始异常，不参与 CU 记账）、可选 `colab_cli`（供给侧本机 `google-colab-cli` 版本摘要 `{version, latest, min_version, outdated, update_available, checked_at}`，服务端按唯一常量 `MIN_COLAB_CLI_VERSION = (0, 8, 0)` 重算 `outdated`/`update_available`）；`sessions[]` 新增 `origin_op_id`、`local_busy`、`guard_state`、`attempt_id`、`lease_gen`。响应新增 `reconcile_accepted`（bool）与 `accepted_guard_event_ids`（list）。
   - 临时 Agent `POST /api/agent/sync` 的 `ephemeral_meta.pool_lease` 保留租约四元组，增补 `guard_version`、`guard_state`（`active` / `idle` / `rescuing` / `releasing` / `fallback`）、`result_state`（`not_required` / `pending` / `confirmed` / `failed` / `unknown`）、`guard_reason`（`result_unconfirmed` / `drive_auth_expired` / `missing_target` / `runtime_limit` / `release_failed`）、`rescue_rem_s`、`rescue_hard_rem_s`（VM 仅传非负剩余秒数，看板按本地时钟落截止，严禁传 VM 墙钟）。
 
 - **总览 `colab_pools[]` 与 `GET /api/colab/pools/<pool>/host` 权限投影**：
@@ -222,7 +222,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 | 范围 | 字段 | 类型与语义 |
 |---|---|---|
 | 池主与成员共有（池顶层） | `provider_online`、`provider_status`、`provider_frozen`、`lease_frozen` | `provider_online` 为已对账可用布尔；`provider_status` 取 `online`/`stale`/`offline`/`reconciling`；`provider_frozen` 为自动离线冻结，`lease_frozen` 为切主冻结（可并存） |
-| 池主与成员共有（`provider_info` / `provider`） | `guard_version`、`sessions_complete`、`online`、`reconciled`、`last_seen` | 旧供给端缺省或 `guard_version=0` 时前端提示升级，不虚报保护已启用；详情池主另含 `last_valid_heartbeat_at`、`last_reconciled_at`、`recovery_gen`、`control_gen` |
+| 池主与成员共有（`provider_info` / `provider`） | `guard_version`、`sessions_complete`、`online`、`reconciled`、`last_seen` | 旧供给端缺省或 `guard_version=0` 时前端提示升级，不虚报保护已启用；详情池主另含 `last_valid_heartbeat_at`、`last_reconciled_at`、`recovery_gen`、`control_gen`；`colab_cli`（本机 `google-colab-cli` 版本与升级状态）严格仅池主可见，非池主成员视角彻底剥离 |
 | 仅池主可见（池顶层） | `managed_unconfirmed`、`guarded_count`、`rescue_count`、`rescue_until`、`rescue_hard_until`、`supply_alert` | 按受管实例去重计数；两项截止为最早看板 Unix 秒或 `null`；`supply_alert` 取 `rescuing`/`release_unconfirmed`/`offline`/`stale`/`reconciling`/`null`；普通成员响应不含上述字段 |
 | 仅池主可见（`warm_cards[]`） | `guard_version`、`guard_state`、`result_state`、`drive_stage`、`guard_reason`、`rescue_started_at`、`rescue_until`、`rescue_hard_until` | 未知或缺少 `guard_version` 时不可展示为已启用离线看门狗保护；`drive_stage` 展示供给端同步阶段（`preparing`/`ready`/`running`/`pushing_ckpt`/`finalizing`/`pushing_out`/`confirmed`/`rescuing`/`expired`），普通成员响应一律剥离 |
 

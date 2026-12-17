@@ -2670,3 +2670,85 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
         self.assertEqual(sent_acks[0]["sampled_at"], round(T0 + 10.0, 3))
         self.assertEqual(sent_acks[1]["sampled_at"], round(T0 + 10.0, 3))
         self.assertEqual(sent_acks[1]["op_id"], "sync-u-r1")
+
+    def test_1193_cli_version_heartbeat_capture_and_owner_only_projection(self) -> None:
+        """#1193：供给端检测旧版/捕获新版横幅落盘并随心跳上报，后端投影严格仅池主可见、非池主共享成员完全不可见。"""
+        pid, alice, prov_tok = _seed_pool_env(self)
+        bob = _ident("bob")
+        join_colab_pool(pid, "bob", who=alice, t=T0)
+        st_path = self.tmp / "cli_ver.json"
+        mode = {"step": "old"}
+
+        def fake_runner(argv: list[str], _to: float, _si: str | None) -> tuple[int, str, str]:
+            sub = argv[1]
+            if sub == "--version":
+                return (0, "colab 0.7.5\n", "") if mode["step"] == "old" else (0, "colab 0.8.1\n", "")
+            if sub == "sessions":
+                banner = "A new version of Colab CLI is available: 0.8.1 -> 0.8.2\n" if mode["step"] == "banner" else ""
+                return 0, banner + EMPTY + "\n", ""
+            if sub == "usage":
+                return 0, "Current balance: 90.00 CU\nUsage rate: 0.00 CU/hr\nActive assignments: 0\n", ""
+            return 0, "", ""
+
+        def fake_req(_b: str, _m: str, path: str, bd: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
+            if path == "/api/colab/provider/heartbeat" and isinstance(bd, dict):
+                return 200, CLP.handle_provider_heartbeat(pid, bd, provider_id="p-alice", t=clk[0])
+            return 200, {"ok": True}
+
+        clk = [T0 + 10.0]
+        daemon = CH.ColabHostDaemon(
+            pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=st_path,
+            runner=fake_runner, requester=fake_req, clock=lambda: clk[0], sleep=lambda _: None,
+        )
+        self.assertTrue(daemon.reconcile_on_startup()["ok"])
+        self.assertEqual(daemon.send_heartbeat(include_usage=True)[0], 200)
+        self.assertEqual(daemon.state.colab_cli()["version"], "0.7.5")
+        self.assertTrue(daemon.state.colab_cli()["outdated"])
+        self.assertEqual(CLP.colab_provider_health_tick(t=clk[0])["notices"], 0)
+
+        owner_pool = CLP.get_pool(pid, for_viewer=alice)
+        member_pool = CLP.get_pool(pid, for_viewer=bob)
+        self.assertEqual(owner_pool["host_summary"]["provider_info"]["colab_cli"]["version"], "0.7.5")
+        self.assertTrue(owner_pool["host_summary"]["provider_info"]["colab_cli"]["outdated"])
+        self.assertNotIn("colab_cli", member_pool["host_summary"]["provider_info"])
+
+        owner_ov = next(x for x in CLP.overview_pools_for_user(alice) if x["pool_id"] == pid)
+        member_ov = next(x for x in CLP.overview_pools_for_user(bob) if x["pool_id"] == pid)
+        self.assertTrue(owner_ov["provider_info"]["colab_cli"]["outdated"])
+        self.assertNotIn("colab_cli", member_ov["provider_info"])
+        self.assertTrue(CLP.get_pool_host_view(pid, who=alice, t=clk[0])["provider"]["colab_cli"]["outdated"])
+        self.assertNotIn("colab_cli", CLP.get_pool_host_view(pid, who=bob, t=clk[0])["provider"])
+
+        # 升级后日常 sessions 输出捕获官方新版横幅 0.8.1 -> 0.8.2：仍仅池主可见
+        mode["step"] = "banner"
+        clk[0] = T0 + 25000.0
+        self.assertEqual(daemon.send_heartbeat(include_usage=True)[0], 200)
+        cli_owner = CLP.get_pool_host_view(pid, who=alice, t=clk[0])["provider"]["colab_cli"]
+        self.assertEqual((cli_owner["version"], cli_owner["latest"], cli_owner["outdated"], cli_owner["update_available"]), ("0.8.1", "0.8.2", False, True))
+        self.assertNotIn("colab_cli", CLP.get_pool_host_view(pid, who=bob, t=clk[0])["provider"])
+
+    def test_1193_host_status_cli_version_hint_and_upgrade_clear(self) -> None:
+        """#1193：labmon colab host status 对旧版与新版横幅输出温和提示，升级到最新后自动清除。"""
+        import contextlib
+        import io
+        pid, _alice, _tok = _seed_pool_env(self)
+        st_path = CH.default_host_state_path(pid)
+        lstate = CH.ProviderLocalState(st_path, pid)
+        lstate.drive_probe({"drive_share_protocol": 1, "drive_scope_level": "app_only", "drive_share_ready": True, "drive_setup_code": "ready", "drive_checked_at": T0})
+        lstate.colab_cli(CC.colab_cli_status("0.8.1", latest="0.8.2", checked_at=T0))
+
+        with mock.patch.object(CH.util, "now", return_value=T0 + 60):
+            st_old = CH.service_status(pid, cli_probe=lambda: ("0.7.9", None))
+            self.assertTrue(st_old["colab_cli"]["outdated"])
+            self.assertIn("0.7.9", st_old["colab_cli_hint"])
+            self.assertIn(CC.COLAB_CLI_UPGRADE_CMD, st_old["colab_cli_hint"])
+
+            buf = io.StringIO()
+            with mock.patch.object(CC, "probe_colab_cli_version", return_value=("0.8.1", None)), contextlib.redirect_stdout(buf):
+                CH.host_cli(["status", "--pool", pid])
+            self.assertIn("0.8.1 -> 0.8.2", buf.getvalue())
+            self.assertIn(CC.COLAB_CLI_UPGRADE_CMD, buf.getvalue())
+
+            st_up = CH.service_status(pid, cli_probe=lambda: ("0.8.2", None))
+            self.assertFalse(st_up["colab_cli"]["outdated"] or st_up["colab_cli"]["update_available"])
+            self.assertIsNone(st_up["colab_cli_hint"])

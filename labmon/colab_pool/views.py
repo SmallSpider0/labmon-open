@@ -1993,7 +1993,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 **{key: hsum.get(key) for key in ("provider_online", "provider_status", "provider_frozen", "lease_frozen")},
                 **({key: hsum.get(key) for key in ("managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own else {}),
                 **sharing.capabilities(hsum["provider_info"]),
-                "provider_info": hsum["provider_info"],
+                "provider_info": hsum["provider_info"] if is_own else {k: v for k, v in hsum["provider_info"].items() if k != "colab_cli"},
                 "warm_cards_count": hsum["warm_cards_count"],
                 "warm_cards": warm_cards,
                 "manual_online": manual_online,
@@ -2083,7 +2083,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "drive_available", *sharing.FIELDS]
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous",
-                     "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen"))
+                     "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))
     else:
         for card in grab["warm_cards"].values():
             for key in (*RESCUE_KEYS, "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version"):

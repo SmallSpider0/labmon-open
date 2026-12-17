@@ -1,17 +1,21 @@
 """本机 Colab CLI 的唯一进程入口。仅显式幂等操作可重试。"""
 from __future__ import annotations
 
-import os
 import contextlib
 import hashlib
-import tempfile
-import weakref
+import importlib.metadata
+import math
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from typing import Callable, Optional, Sequence, Tuple
+import weakref
+from pathlib import Path
+from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
 Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
 BACKOFF = (2.0, 4.0)
@@ -33,7 +37,25 @@ _MESSAGES = {
     "other": "调用失败",
 }
 
+MIN_COLAB_CLI_VERSION: tuple[int, int, int] = (0, 8, 0)
+MIN_COLAB_CLI_VERSION_TEXT = f"{MIN_COLAB_CLI_VERSION[0]}.{MIN_COLAB_CLI_VERSION[1]}.{MIN_COLAB_CLI_VERSION[2]}"
+COLAB_CLI_UPGRADE_CMD = "pip install -U google-colab-cli"
+_MIN_COLAB_CLI_KEY = (*MIN_COLAB_CLI_VERSION, 4, 0, 0)
+_PRE_STAGE_RANK = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "rc": 3}
+
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_UPDATE_NOTICE_LINE_RE = re.compile(
+    r"^\s*(?:\[colab\]\s*)?A new version of (?:Colab CLI|colab-cli) is available:\s*(?P<rest>.+?)\s*$",
+    re.I,
+)
+_NOTICE_ARROW_RE = re.compile(r"(?P<cur>[^\s]+)\s*(?:->|=>|→)\s*(?P<lat>[^\s]+)")
+_NOTICE_CURRENT_RE = re.compile(r"(?P<lat>[^\s(]+)\s*\(\s*current\s*[:=]?\s*(?P<cur>[^)\s]+)\s*\)", re.I)
+_SEMVER_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])v?(?P<major>\d+)\.(?P<minor>\d+)(?:\.(?P<patch>\d+))?"
+    r"(?:[-._]?(?P<pre_kind>dev|alpha|a|beta|b|rc)[-._]?(?P<pre_num>\d*))?"
+    r"(?:\.?post(?P<post_num>\d+))?(?:\+[A-Za-z0-9.-]+)?(?![A-Za-z0-9._-])",
+    re.I,
+)
 _UPDATE_NOTICE_RE = re.compile(
     r"^\s*(?:\[colab\]\s*)?(?:"
     r"A new version of (?:Colab CLI|colab-cli) is available:.*|"
@@ -50,6 +72,248 @@ def strip_update_notice(text: str) -> str:
     clean = _ANSI_RE.sub("", text or "")
     kept = [ln for ln in clean.splitlines() if not _UPDATE_NOTICE_RE.match(ln)]
     return "\n".join(kept).strip()
+
+
+def parse_colab_cli_version(raw: object) -> tuple[str, tuple[int, int, int, int, int, int]] | None:
+    """容错解析 google-colab-cli 版本号（兼容 v 前缀、预发布与 post 后缀，唯一实现）。"""
+    if not isinstance(raw, str):
+        return None
+    clean = _ANSI_RE.sub("", raw).strip()
+    if not clean:
+        return None
+    m = _SEMVER_RE.search(clean)
+    if not m:
+        return None
+    norm = m.group(0).lstrip("vV")[:32]
+    major = int(m.group("major"))
+    minor = int(m.group("minor"))
+    patch = int(m.group("patch") or 0)
+    pre_kind = (m.group("pre_kind") or "").lower()
+    post_num = m.group("post_num")
+    if pre_kind:
+        stage_rank = _PRE_STAGE_RANK[pre_kind]
+        stage_num = int(m.group("pre_num") or 0)
+        post_val = 0
+    elif post_num is not None:
+        stage_rank = 5
+        stage_num = 0
+        post_val = int(post_num)
+    else:
+        stage_rank = 4
+        stage_num = 0
+        post_val = 0
+    return norm, (major, minor, patch, stage_rank, stage_num, post_val)
+
+
+def extract_update_notice(text: str) -> tuple[str | None, str | None]:
+    """从 google-colab-cli 输出的官方新版横幅中提取 (current, latest)（与 strip_update_notice 共用口径）。"""
+    clean = _ANSI_RE.sub("", text or "")
+    cur_out: str | None = None
+    lat_out: str | None = None
+    for ln in clean.splitlines():
+        m = _UPDATE_NOTICE_LINE_RE.match(ln)
+        if not m:
+            continue
+        rest = m.group("rest").strip()
+        ma = _NOTICE_ARROW_RE.search(rest)
+        if ma:
+            cp = parse_colab_cli_version(ma.group("cur"))
+            lp = parse_colab_cli_version(ma.group("lat"))
+            if cp:
+                cur_out = cp[0]
+            if lp:
+                lat_out = lp[0]
+            continue
+        mc = _NOTICE_CURRENT_RE.search(rest)
+        if mc:
+            cp = parse_colab_cli_version(mc.group("cur"))
+            lp = parse_colab_cli_version(mc.group("lat"))
+            if cp:
+                cur_out = cp[0]
+            if lp:
+                lat_out = lp[0]
+            continue
+        sp = parse_colab_cli_version(rest)
+        if sp:
+            lat_out = sp[0]
+    return cur_out, lat_out
+
+
+def colab_cli_status(
+    version: object = None,
+    *,
+    latest: object = None,
+    checked_at: object = None,
+) -> dict[str, Any] | None:
+    """按唯一最低版本常量规范化 google-colab-cli 版本状态（用于本机落盘、心跳上报与看板只读投影）。"""
+    vp = parse_colab_cli_version(version)
+    lp = parse_colab_cli_version(latest)
+    if vp is None and lp is None:
+        return None
+    ver_str, ver_key = vp if vp is not None else (None, None)
+    lat_str, lat_key = lp if lp is not None else (None, None)
+    outdated = bool(ver_key is not None and ver_key < _MIN_COLAB_CLI_KEY)
+    if lat_key is not None and ver_key is not None and lat_key <= ver_key:
+        lat_str = None
+        update_available = False
+    else:
+        update_available = bool(lat_str is not None)
+    chk = (
+        round(float(checked_at), 3)
+        if isinstance(checked_at, (int, float)) and not isinstance(checked_at, bool)
+        and math.isfinite(float(checked_at)) and 0 < float(checked_at) < 1e12
+        else 0
+    )
+    return {
+        "version": ver_str,
+        "latest": lat_str,
+        "min_version": MIN_COLAB_CLI_VERSION_TEXT,
+        "outdated": outdated,
+        "update_available": update_available,
+        "checked_at": chk,
+    }
+
+
+def normalize_colab_cli_info(raw: object) -> dict[str, Any] | None:
+    """校验并规范化外部或落盘的 colab_cli 状态对象（重算 outdated/update_available 防篡改）。"""
+    if not isinstance(raw, Mapping):
+        return None
+    return colab_cli_status(
+        raw.get("version"),
+        latest=raw.get("latest"),
+        checked_at=raw.get("checked_at"),
+    )
+
+
+def _resolve_colab_exe(colab_bin: str | None) -> Path | None:
+    if colab_bin:
+        cand = Path(colab_bin).expanduser()
+        if cand.is_file():
+            return cand
+        found = shutil.which(colab_bin)
+        return Path(found) if found else None
+    found = shutil.which("colab")
+    if found:
+        return Path(found)
+    local_bin = Path("~/.local/bin/colab").expanduser()
+    return local_bin if local_bin.is_file() else None
+
+
+def _version_from_dist_info(prefix: Path) -> str | None:
+    for lib_dir in ("lib", "lib64"):
+        root = prefix / lib_dir
+        if not root.is_dir():
+            continue
+        for meta in sorted(root.glob("python*/site-packages/google_colab_cli-*.dist-info/METADATA")):
+            try:
+                with open(meta, encoding="utf-8", errors="replace") as fh:
+                    for ln in fh:
+                        if ln.startswith("Version:"):
+                            parsed = parse_colab_cli_version(ln.split(":", 1)[1].strip())
+                            if parsed:
+                                return parsed[0]
+                            break
+                        if not ln.strip():
+                            break
+            except OSError:
+                continue
+    return None
+
+
+def _metadata_version_for_bin(colab_bin: str | None) -> str | None:
+    """优先从 colab 入口脚本所在 Python 环境的分发元数据读取版本（零子进程开销）。"""
+    exe = _resolve_colab_exe(colab_bin)
+    if exe is not None:
+        try:
+            with open(exe, "rb") as fh:
+                first = fh.readline(256)
+        except OSError:
+            first = b""
+        if first.startswith(b"#!"):
+            parts = first[2:].decode("utf-8", "replace").strip().split()
+            interp: str | None = None
+            if parts and Path(parts[0]).name == "env" and len(parts) >= 2:
+                interp = shutil.which(parts[1])
+            elif parts:
+                interp = parts[0]
+            if interp and "python" in Path(interp).name.lower():
+                interp_p = Path(interp)
+                try:
+                    same_py = os.path.realpath(str(interp_p)) == os.path.realpath(sys.executable)
+                except OSError:
+                    same_py = False
+                if same_py:
+                    try:
+                        parsed = parse_colab_cli_version(importlib.metadata.version("google-colab-cli"))
+                        if parsed:
+                            return parsed[0]
+                    except importlib.metadata.PackageNotFoundError:
+                        pass
+                else:
+                    ver = _version_from_dist_info(interp_p.parent.parent)
+                    if ver:
+                        return ver
+    elif colab_bin is None:
+        try:
+            parsed = parse_colab_cli_version(importlib.metadata.version("google-colab-cli"))
+            if parsed:
+                return parsed[0]
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return None
+
+
+def probe_colab_cli_version(
+    colab_bin: str | None = None,
+    *,
+    runner: Runner | None = None,
+    timeout: float = 5.0,
+    allow_exec: bool = True,
+) -> tuple[str | None, str | None]:
+    """检测本机 google-colab-cli 版本与可能附带的新版横幅，返回 (version, latest)。"""
+    use_real_env = runner is None or runner is transport
+    if use_real_env:
+        meta_ver = _metadata_version_for_bin(colab_bin)
+        if meta_ver:
+            return meta_ver, None
+    if not allow_exec:
+        return None, None
+    exe = str(colab_bin or "colab")
+    if use_real_env:
+        resolved = _resolve_colab_exe(colab_bin)
+        if resolved is None:
+            return None, None
+        exe = str(resolved)
+    argv = [exe, "--version"]
+    try:
+        rc, out, err = transport(argv, timeout) if use_real_env else runner(argv, timeout, None)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    combined = "\n".join(x for x in (out, err) if x)
+    cur_notice, lat_notice = extract_update_notice(combined)
+    ver: str | None = None
+    if rc == 0:
+        parsed = parse_colab_cli_version(strip_update_notice(combined))
+        if parsed:
+            ver = parsed[0]
+    return ver or cur_notice, lat_notice
+
+
+def format_colab_cli_hint(info: Mapping[str, Any] | None) -> str | None:
+    """为池主本机 CLI（labmon colab host status）生成单行温和升级提示，最新或未知时返回 None。"""
+    norm = normalize_colab_cli_info(info)
+    if not norm:
+        return None
+    ver = norm["version"]
+    lat = norm["latest"]
+    min_v = norm["min_version"]
+    if norm["outdated"] and ver:
+        ver_part = f"当前 {ver}，最低要求 {min_v}，已有新版 {lat}" if lat else f"当前 {ver}，最低要求 {min_v}"
+        return f"提示：本机 google-colab-cli 版本过旧（{ver_part}），建议升级：{COLAB_CLI_UPGRADE_CMD}（pipx 安装可用 pipx upgrade google-colab-cli）"
+    if norm["update_available"] and lat:
+        ver_part = f"{ver} -> {lat}" if ver else lat
+        return f"提示：检测到 google-colab-cli 新版（{ver_part}），可按需升级：{COLAB_CLI_UPGRADE_CMD}（pipx 安装可用 pipx upgrade google-colab-cli）"
+    return None
 
 
 def strip_traceback_frames(text: str) -> str:

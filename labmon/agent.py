@@ -2738,6 +2738,13 @@ def provider_record_heartbeat(
     else:
         eff_obs = None
     eff_sseq = max(prev_cseq, sample_seq) if (has_sample_identity and sample_seq is not None) else prev_cseq
+    from . import colab_cli as CC
+    if "colab_cli" in body:
+        colab_cli_info = CC.normalize_colab_cli_info(body.get("colab_cli"))
+    elif same_boot_or_legacy:
+        colab_cli_info = CC.normalize_colab_cli_info(prev.get("colab_cli"))
+    else:
+        colab_cli_info = None
     rec: dict[str, Any] = {
         "pool_id": pid,
         "provider_id": str(provider_id),
@@ -2753,6 +2760,7 @@ def provider_record_heartbeat(
         "stale_sample": False,
         "seen_samples": seen_samples,
         "version": str(body.get("version") or "")[:40] or None,
+        "colab_cli": colab_cli_info,
         "os": str(body.get("os") or "")[:40] or None,
         "host_label": str(body.get("host_label") or "")[:80] or None,
         "reconciled": reconciled,
@@ -2804,6 +2812,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
             "has_sample_identity": False,
             "reconciled": False,
             "control_gen": 0,
+            "colab_cli": None,
             **_sharing.capabilities({}),
             "drive_available": False,
             "inflight_ops": [],
@@ -2812,6 +2821,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
             "sessions": [],
         }
     last_seen = raw.get("last_seen")
+    from . import colab_cli as CC
     from .colab_pool.guard import provider_health
     health = provider_health({**raw, "configured": tok is not None}, now=now)
     online = health.online
@@ -2832,6 +2842,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "has_sample_identity": bool(raw.get("has_sample_identity")),
         "age_s": round(health.age_s, 1) if health.age_s is not None else None,
         "version": raw.get("version"),
+        "colab_cli": CC.normalize_colab_cli_info(raw.get("colab_cli")),
         "os": raw.get("os"),
         "host_label": raw.get("host_label"),
         "reconciled": health.reconciled,

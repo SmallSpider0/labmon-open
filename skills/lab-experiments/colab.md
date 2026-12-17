@@ -27,8 +27,8 @@
 
 ### 1.1 池主首次接入（一次配置、长期常驻）
 
-1. **一次问清再动手**：未经同意绝不静默装软件、写定时任务或碰 OAuth 凭据。首次接入在**一条消息**里一次问清（同 [SKILL.md](SKILL.md) 优先调用可点击选择题工具）：① 确认/安装 `google-colab-cli`（仅管 Colab 算力）；② 运行纯 Python `labmon colab drive-login` 与 `labmon colab drive-setup --pool colab:<池主> --json` 一步打通目录自动共享/撤权与远端 VM 全自动三段同步（零外部同步依赖，两级自动发现桌面 OAuth Client ID：优先 `~/.config/labmon/drive_oauth_client.json`，未配时自动拉取管理员在看板 `#/colab` 配置的团队客户端；若两端均未配置，可请管理员在看板配一次或个人下载桌面应用 JSON 后运行 `labmon colab drive-login --client-file <JSON>`）；③ 安装本机常驻守护 `labmon colab host install`。
-2. **更新、授权、Drive 体检与零明文领令牌**：先跑 `labmon update` 确认命令行与 skill 最新（未登录停下来让用户本人在终端跑 `labmon login`）；缺失 `colab` 时按系统安装 `google-colab-cli` 并引导用户本人完成一次 Colab 登录（`colab login`），随后完成纯 Python Drive 登录、体检、领受限供给端令牌（`0600` 落盘，严禁向 AI 贴明文令牌/口令/私钥，也不读取令牌文件）并安装常驻守护：
+1. **一次问清再动手**：未经同意绝不静默装软件、写定时任务或碰 OAuth 凭据。首次接入在**一条消息**里一次问清（同 [SKILL.md](SKILL.md) 优先调用可点击选择题工具）：① 确认/安装 `google-colab-cli`（最低要求 `>= 0.8.0`，推荐最新；仅管 Colab 算力，低于 `0.8.0` 时须经用户同意后再用 `pip install -U google-colab-cli` 或 `pipx upgrade google-colab-cli` 升级，绝不静默自动升级）；② 运行纯 Python `labmon colab drive-login` 与 `labmon colab drive-setup --pool colab:<池主> --json` 一步打通目录自动共享/撤权与远端 VM 全自动三段同步（零外部同步依赖，两级自动发现桌面 OAuth Client ID：优先 `~/.config/labmon/drive_oauth_client.json`，未配时自动拉取管理员在看板 `#/colab` 配置的团队客户端；若两端均未配置，可请管理员在看板配一次或个人下载桌面应用 JSON 后运行 `labmon colab drive-login --client-file <JSON>`）；③ 安装本机常驻守护 `labmon colab host install`。
+2. **更新、授权、Drive 体检与零明文领令牌**：先跑 `labmon update` 确认命令行与 skill 最新（未登录停下来让用户本人在终端跑 `labmon login`）；缺失 `colab` 时按系统安装 `google-colab-cli >= 0.8.0`（推荐最新，过旧时经用户同意运行 `pip install -U google-colab-cli` 或 `pipx upgrade google-colab-cli` 升级）并引导用户本人完成一次 Colab 登录（`colab login`），随后完成纯 Python Drive 登录、体检、领受限供给端令牌（`0600` 落盘，严禁向 AI 贴明文令牌/口令/私钥，也不读取令牌文件）并安装常驻守护：
    ```bash
    labmon colab drive-login [--client-file <桌面OAuth.json>] [--no-browser]
    labmon colab drive-setup --pool colab:<池主> --json

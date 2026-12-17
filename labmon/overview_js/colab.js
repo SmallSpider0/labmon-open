@@ -2573,7 +2573,7 @@ function colabOwnerManualFold(pid, opts = {}) {
     <summary class="sm mut">${esc(opts.summary || "不用 AI，手动命令")}</summary>
     <div class="colab-manual-body">
       <div class="row wrap" style="justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
-        <span class="sm mut">首次使用请先在本机装好 <code>google-colab-cli</code> 并登录一次 Colab 算力账号（<code>colab login</code>）：</span>
+        <span class="sm mut">首次使用请先在本机装好 <code>google-colab-cli &gt;= 0.8.0</code>（推荐最新，升级用 <code>pip install -U google-colab-cli</code>）并登录一次 Colab 算力账号（<code>colab login</code>）：</span>
         <button type="button" class="btn mini-btn" data-copy="${esc(manualCmdAll)}">复制全部命令</button>
       </div>
       <ol class="colab-manual-ol sm">
@@ -3511,6 +3511,66 @@ function colabMyDriveStrip(p) {
   </div>`;
 }
 
+const COLAB_CLI_UPGRADE_CMD = "pip install -U google-colab-cli";
+
+/**
+ * 仅池主可见的本机 google-colab-cli 版本温和升级提示元数据（唯一实现；非池主一律返回 null，绝不计入侧边栏红点）。
+ * @param {any} pool
+ * @returns {{kind: "outdated" | "update", level: "warn" | "acc", badge: string, text: string, cmd: string, tip: string} | null}
+ */
+function colabCliVersionMeta(pool) {
+  if (!pool?.is_owner) return null;
+  const cli = pool?.provider_info?.colab_cli || pool?.provider?.colab_cli || null;
+  if (!cli || typeof cli !== "object") return null;
+  const version = typeof cli.version === "string" ? cli.version.trim() : "";
+  const latest = typeof cli.latest === "string" ? cli.latest.trim() : "";
+  const minVersion = typeof cli.min_version === "string" && cli.min_version.trim() ? cli.min_version.trim() : "0.8.0";
+  const outdated = !!cli.outdated;
+  const updateAvailable = !!cli.update_available && !!latest;
+  if (!outdated && !updateAvailable) return null;
+  const tipTxt = "不会自动静默升级第三方 CLI；若通过 pipx 安装，请运行 pipx upgrade google-colab-cli";
+  if (outdated) {
+    const verPart = version
+      ? (latest ? `当前 ${version}，最低要求 ${minVersion}，已有新版 ${latest}` : `当前 ${version}，最低要求 ${minVersion}`)
+      : `最低要求 ${minVersion}`;
+    return {
+      kind: "outdated",
+      level: "warn",
+      badge: "CLI 建议升级",
+      text: `本机 google-colab-cli 版本过旧（${verPart}），建议在本机升级`,
+      cmd: COLAB_CLI_UPGRADE_CMD,
+      tip: tipTxt,
+    };
+  }
+  const verPart = version ? `${version} → ${latest}` : latest;
+  return {
+    kind: "update",
+    level: "acc",
+    badge: "CLI 有新版",
+    text: `检测到本机 google-colab-cli 新版（${verPart}），可按需升级`,
+    cmd: COLAB_CLI_UPGRADE_CMD,
+    tip: tipTxt,
+  };
+}
+
+/**
+ * 仅池主可见的温和非告警 CLI 升级提示条（池主主卡与设置抽屉共用，复用 .colab-mydrive-bar 与 data-copy）。
+ * @param {any} pool
+ */
+function colabCliVersionStrip(pool) {
+  const meta = colabCliVersionMeta(pool);
+  if (!meta) return "";
+  return `<div class="colab-mydrive-bar colab-cli-hint is-${meta.level}" data-colab-cli-hint="${esc(pool.pool_id)}" data-cli-kind="${esc(meta.kind)}">
+    <span class="colab-strip-lbl is-${meta.level} sm">${esc(meta.badge)}</span>
+    <span class="sm mut colab-cli-hint-txt">${esc(meta.text)}</span>
+    <span class="sp"></span>
+    <span class="colab-cli-hint-acts">
+      <code class="sm">${esc(meta.cmd)}</code>
+      <button type="button" class="btn mini-btn" data-copy="${esc(meta.cmd)}" ${tip(meta.tip)}>复制升级命令</button>
+    </span>
+  </div>`;
+}
+
 /**
  * 池主本机供给端在线但云盘共享或自动同步尚未就绪时的紧凑提示条（AI 提示词优先 + 折叠手动命令，不影响算力排队）。
  * @param {any} p
@@ -3637,6 +3697,7 @@ function colabPoolCard(p, hostsById, now) {
   const driveStripHtml = checklistHtml
     ? ""
     : (p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p));
+  const cliHintHtml = p.is_owner ? colabCliVersionStrip(p) : "";
 
   // 自动抢卡进度直显面板（无活跃抢卡/冷却/冻结时不渲染，零空噪声）
   const grabPanelHtml = colabGrabProgressSec(p, now);
@@ -3660,6 +3721,7 @@ function colabPoolCard(p, hostsById, now) {
     </div>
     ${supplyBannerHtml}
     ${driveStripHtml}
+    ${cliHintHtml}
     ${grabPanelHtml}
     ${checklistHtml}
     <div class="pool-ws-grid">
@@ -4411,6 +4473,7 @@ function colabEditDrawer(pid) {
     <div class="sm mut">自动抢卡、收编手工实例与成员云盘目录共享均由池主本机供给端完成（Google 账号凭据只留在本机）。</div>
     ${provDriveMeta.known ? `<div class="sm ${provDriveMeta.ready ? "mut" : "colab-exp-warn"}" style="margin-top:4px">${esc(provDriveMeta.label)}</div>` : ""}
     ${provMeta.upgradeHint ? `<div class="rn-state sm colab-supply-hint">${esc(provMeta.upgradeHint)}</div>` : ""}
+    ${colabCliVersionStrip(provPool)}
     <div style="margin-top:8px">${aiPromptBox({
       prompt: ownerAiPrompt,
       copyLabel: "复制给 AI 自动处理",

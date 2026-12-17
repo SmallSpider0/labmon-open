@@ -59,6 +59,7 @@ DEFAULT_POLL_TIMEOUT_S = 20.0
 DEFAULT_HEARTBEAT_S = 30.0
 DEFAULT_USAGE_SYNC_S = float(EP.COLAB_SYNC_EVERY_S)  # 15 分钟
 DEFAULT_KEEPALIVE_S = float(CLN.DEFAULT_KEEPALIVE_S)  # 5 分钟
+DEFAULT_CLI_VERSION_CHECK_S = 6 * 3600.0  # 6 小时低频巡检 google-colab-cli 版本
 DEFAULT_STOP_DEADLINE_S = 90.0
 DEFAULT_NEW_TIMEOUT_S = 90.0
 DEFAULT_FAIL_BACKOFF_BASE_S = 2.0
@@ -215,6 +216,7 @@ def list_colab_sessions(
     timeout: float = 30.0,
     deadline: float | None = None,
     wait: Callable[[float], None] = time.sleep,
+    on_notice: Callable[[str | None, str | None], None] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, str]:
     """只读列出本账号全部活跃 Colab 会话（在 deadline 预算内对 SSLError/transient 瞬断做有界重试）。
     返回 (sessions, error_or_none, error_kind)。"""
@@ -227,6 +229,10 @@ def list_colab_sessions(
         kind = CC.classify_error(detail, command="sessions")
         return [], CC.failure_summary(detail, kind), kind
     combined = "\n".join(x for x in (out, err) if x)
+    if on_notice is not None:
+        cur_v, lat_v = CC.extract_update_notice(combined)
+        if cur_v or lat_v:
+            on_notice(cur_v, lat_v)
     sessions, parse_err = parse_colab_sessions(combined, rc=rc)
     if parse_err is None:
         return sessions, None, ""
@@ -242,6 +248,7 @@ def read_colab_usage(
     timeout: float = 30.0,
     deadline: float | None = None,
     wait: Callable[[float], None] = time.sleep,
+    on_notice: Callable[[str | None, str | None], None] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str]:
     """只读调用 `colab usage` 并解析 CU 余额/速率/活跃数（剥离 0.8.0 更新提示并支持 transient 有界重试）。"""
     argv = CR.build_colab_argv(colab_bin, "usage", colab_config=colab_config)
@@ -252,7 +259,12 @@ def read_colab_usage(
         detail = str(exc)
         kind = CC.classify_error(detail, command="usage")
         return None, CC.failure_summary(detail, kind), kind
-    combined = CC.strip_traceback_frames("\n".join(x for x in (out, err) if x))
+    raw_combined = "\n".join(x for x in (out, err) if x)
+    if on_notice is not None:
+        cur_v, lat_v = CC.extract_update_notice(raw_combined)
+        if cur_v or lat_v:
+            on_notice(cur_v, lat_v)
+    combined = CC.strip_traceback_frames(raw_combined)
     if rc != 0:
         kind = CC.classify_error(combined, command="usage")
         return None, CC.failure_summary(combined, kind), kind
@@ -272,6 +284,7 @@ def stop_colab_session(
     deadline: float | None = None,
     wait: Callable[[float], None] = time.sleep,
     verify_sessions: bool = True,
+    on_notice: Callable[[str | None, str | None], None] | None = None,
 ) -> dict[str, Any]:
     """两阶段幂等 `colab stop`：在 deadline 预算内对 SSLError 等瞬断做有界重试，随后复查 sessions 确权消失。"""
     eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_STOP_DEADLINE_S)
@@ -283,7 +296,12 @@ def stop_colab_session(
         rc, out, err = CC.colab(runner, argv, timeout, wait=wait, deadline=stop_deadline, idempotent=True)
     except (OSError, subprocess.SubprocessError) as exc:
         rc, out, err = -1, "", str(exc)
-    combined = CC.strip_traceback_frames("\n".join(x for x in (out, err) if x))
+    raw_combined = "\n".join(x for x in (out, err) if x)
+    if on_notice is not None:
+        cur_v, lat_v = CC.extract_update_notice(raw_combined)
+        if cur_v or lat_v:
+            on_notice(cur_v, lat_v)
+    combined = CC.strip_traceback_frames(raw_combined)
     if rc != 0 and not _NO_SESSIONS_RE.fullmatch(combined):
         kind = CC.classify_error(combined, command="stop")
         return {
@@ -294,6 +312,7 @@ def stop_colab_session(
         return {"ok": True, "confirmed": False, "session_name": session_name}
     sessions, ls_err, ls_kind = list_colab_sessions(
         runner, colab_bin, colab_config=colab_config, timeout=min(30.0, timeout), deadline=eff_deadline, wait=wait,
+        on_notice=on_notice,
     )
     if ls_err is not None:
         return {
@@ -348,7 +367,7 @@ class ProviderLocalState:
             "pool_id": self.pool_id,
             "control_gen": 0,
             "sample_seq": 0,
-            "drive_attempts": {}, "drive_probe": {},
+            "drive_attempts": {}, "drive_probe": {}, "colab_cli": {},
             "inflight_ops": {},
             "pending_acks": {},
             "completed_ops": {},
@@ -373,7 +392,7 @@ class ProviderLocalState:
         st["sample_seq"] = int(raw_sseq)
         if raw.get("pool_id", self.pool_id) != self.pool_id:
             raise ValueError("供给端状态不属于本池")
-        for field in ("drive_attempts", "drive_probe", "inflight_ops", "pending_acks", "completed_ops", "managed_sessions", "guard_events", "outage"):
+        for field in ("drive_attempts", "drive_probe", "colab_cli", "inflight_ops", "pending_acks", "completed_ops", "managed_sessions", "guard_events", "outage"):
             if field not in raw:
                 continue
             val = raw[field]
@@ -426,6 +445,15 @@ class ProviderLocalState:
                 self.data["drive_probe"]["latest"] = sharing.capabilities(report)
                 self._save_unlocked()
             return dict(self.data["drive_probe"].get("latest", {}))
+
+    def colab_cli(self, info: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            if info is not None:
+                norm = CC.normalize_colab_cli_info(info)
+                if norm is not None:
+                    self.data["colab_cli"]["latest"] = norm
+                    self._save_unlocked()
+            return CC.normalize_colab_cli_info(self.data["colab_cli"].get("latest"))
 
     def control_gen(self) -> int:
         with self._lock:
@@ -714,6 +742,7 @@ class ColabHostDaemon:
         heartbeat_s: float = DEFAULT_HEARTBEAT_S,
         usage_sync_s: float = DEFAULT_USAGE_SYNC_S,
         keepalive_s: float = DEFAULT_KEEPALIVE_S,
+        cli_version_check_s: float = DEFAULT_CLI_VERSION_CHECK_S,
         offline_stop_s: float = 1500,
         runner: CR.Runner | None = None,
         requester: HttpRequester | None = None,
@@ -729,6 +758,7 @@ class ColabHostDaemon:
         self.heartbeat_s = max(0.05, float(heartbeat_s))
         self.usage_sync_s = max(60.0, float(usage_sync_s))
         self.keepalive_s = max(60.0, float(keepalive_s))
+        self.cli_version_check_s = max(60.0, float(cli_version_check_s))
         self.runner: CR.Runner = CC.transport if runner is None else runner
         self.transport = BoardTransport(urls, token, ca=ca, servers=servers, requester=requester)
         self.state = ProviderLocalState(state_path or default_host_state_path(self.pool_id), self.pool_id)
@@ -761,6 +791,8 @@ class ColabHostDaemon:
         self._hb_lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._stats_wake = threading.Event()
+        self._cli_version_info: dict[str, Any] | None = self.state.colab_cli()
+        self._last_cli_version_check = 0.0
         self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
 
     def _observe_board(self, code, valid):
@@ -787,6 +819,7 @@ class ColabHostDaemon:
         """采集一次 `colab sessions` 并在采集瞬间固化 (sample_id, sample_seq, observed_at)（清单 3 / P0-V03）。"""
         raw_s, ls_err, ls_kind = list_colab_sessions(
             self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+            on_notice=self._note_cli_update_notice,
         )
         ok = ls_err is None and not _has_ambiguous_sessions(raw_s)
         mono = time.monotonic()
@@ -834,12 +867,71 @@ class ColabHostDaemon:
             out.append(item)
         return out
 
+    def _cli_version_snapshot(self) -> dict[str, Any] | None:
+        with self._stats_lock:
+            return dict(self._cli_version_info) if self._cli_version_info else None
+
+    def _update_cli_version(
+        self,
+        *,
+        version: str | None = None,
+        latest: str | None = None,
+        checked: bool = False,
+    ) -> dict[str, Any] | None:
+        now = round(float(self.clock()), 3)
+        to_persist: dict[str, Any] | None = None
+        with self._stats_lock:
+            prev = dict(self._cli_version_info) if self._cli_version_info else {}
+            eff_ver = version or prev.get("version")
+            eff_lat = latest or prev.get("latest")
+            if latest and prev.get("latest"):
+                p_new = CC.parse_colab_cli_version(latest)
+                p_old = CC.parse_colab_cli_version(prev.get("latest"))
+                if p_new and p_old and p_old[1] > p_new[1]:
+                    eff_lat = p_old[0]
+            eff_chk = now if checked else (prev.get("checked_at") or now)
+            merged = CC.colab_cli_status(eff_ver, latest=eff_lat, checked_at=eff_chk)
+            if merged is not None:
+                prev_sig = (prev.get("version"), prev.get("latest"), prev.get("outdated"), prev.get("update_available"))
+                new_sig = (merged["version"], merged["latest"], merged["outdated"], merged["update_available"])
+                if new_sig != prev_sig or (checked and not prev.get("checked_at")):
+                    self._cli_version_info = merged
+                    to_persist = dict(merged)
+                elif checked:
+                    self._cli_version_info = merged
+        if to_persist is not None:
+            self.state.colab_cli(to_persist)
+        return self._cli_version_snapshot()
+
+    def _note_cli_update_notice(self, cur: str | None, lat: str | None) -> None:
+        if cur or lat:
+            self._update_cli_version(version=cur, latest=lat, checked=False)
+
+    def _refresh_cli_version(self, *, force: bool = False, allow_exec: bool = True) -> dict[str, Any] | None:
+        """低频检测本机 google-colab-cli 版本（恢复对账仅读零子进程元数据，常规低频统计允许回退 --version）。"""
+        now = self.clock()
+        with self._stats_lock:
+            due = force or self._last_cli_version_check <= 0 or (now - self._last_cli_version_check) >= self.cli_version_check_s
+        if not due:
+            return self._cli_version_snapshot()
+        ver, lat = CC.probe_colab_cli_version(self.colab_bin, runner=self.runner, allow_exec=allow_exec)
+        if allow_exec or ver or lat:
+            with self._stats_lock:
+                self._last_cli_version_check = now
+        if ver or lat:
+            return self._update_cli_version(version=ver, latest=lat, checked=True)
+        return self._cli_version_snapshot()
+
     def _refresh_usage_and_drive_cache(self, *, force: bool = False, usage_only: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """独立低频统计采集：采集 usage 与 Drive 池空间摘要写入缓存，绝不阻塞常规周期心跳线程（P1-N04/P2-01）。"""
+        self._refresh_cli_version(force=False, allow_exec=not usage_only)
         now = self.clock()
         due = force or self._last_usage_sync <= 0 or (now - self._last_usage_sync) >= self.usage_sync_s
         if due:
-            usage, _err, _kind = read_colab_usage(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            usage, _err, _kind = read_colab_usage(
+                self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+                on_notice=self._note_cli_update_notice,
+            )
             usage_sampled_at = round(float(self.clock()), 3) if usage else None
             drive_sum: dict[str, Any] | None = None
             eff_pool_root = self.pool_root or (self.sharing.runtime[1]["pool_root"] if self.sharing.runtime else None)
@@ -1016,6 +1108,9 @@ class ColabHostDaemon:
                     body["usage_sampled_at"] = usage_sampled_at
             if drive_sum:
                 body["drive_summary"] = drive_sum
+            cli_info = self._cli_version_snapshot()
+            if cli_info:
+                body["colab_cli"] = cli_info
             code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
             if code == 200:
                 if not (resp.get("duplicate_sample") or resp.get("stale_sample")):
@@ -1216,6 +1311,9 @@ class ColabHostDaemon:
             rc, out, err = CC.colab(self.runner, argv, DEFAULT_NEW_TIMEOUT_S, wait=self.sleep, idempotent=False)
         except (OSError, subprocess.SubprocessError) as exc:
             rc, out, err = 1, "", str(exc)
+        cur_v, lat_v = CC.extract_update_notice("\n".join(x for x in (out, err) if x))
+        if cur_v or lat_v:
+            self._note_cli_update_notice(cur_v, lat_v)
         if rc != 0:
             combined = "\n".join(x for x in (out, err) if x)
             kind = CC.classify_error(combined, command="new")
@@ -1495,7 +1593,7 @@ class ColabHostDaemon:
             if generation is not None and not self._still_offline(generation):
                 return failure
             return stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config,
-                                      deadline=deadline, wait=self.sleep)
+                                      deadline=deadline, wait=self.sleep, on_notice=self._note_cli_update_notice)
 
     def _still_offline(self, generation):
         return (not self.stop_ev.is_set() and self.recovery.generation == generation
@@ -1677,7 +1775,10 @@ class ColabHostDaemon:
                 **({"error": err, "error_kind": kind} if err else {}),
             }
         elif op == "usage":
-            usage, err, kind = read_colab_usage(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            usage, err, kind = read_colab_usage(
+                self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+                on_notice=self._note_cli_update_notice,
+            )
             sampled_at = round(float(self.clock()), 3)
             ack = {
                 "op_id": op_id,
@@ -1713,7 +1814,10 @@ class ColabHostDaemon:
         elif op == "keepalive":
             ack = self._keepalive_one(op_id, payload)
         elif op == "adopt_check":
-            sessions, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+            sessions, err, kind = list_colab_sessions(
+                self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep,
+                on_notice=self._note_cli_update_notice,
+            )
             sname = str(payload.get("session_name") or "").strip()
             found = next((s for s in sessions if s["name"] == sname), None)
             ack = {"op_id": op_id, "op": "adopt_check", "ok": err is None and found is not None, "session": found,
@@ -2263,6 +2367,8 @@ def service_status(
     *,
     manager: str | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    colab_bin: str | None = None,
+    cli_probe: Callable[[], tuple[str | None, str | None]] | None = None,
 ) -> dict[str, Any]:
     """查看本机供给侧常驻守护安装、运行状态与本地对账状态。"""
     pid = CLP.canonical_pool_id(pool_id)
@@ -2272,9 +2378,24 @@ def service_status(
     installed = cfg_p.exists()
     state_p = default_host_state_path(pid)
     lstate = ProviderLocalState(state_p, pid)
+    now = util.now()
     report = lstate.drive_probe()
-    if util.now() - report.get("drive_checked_at", 0) > 3600:
+    if now - report.get("drive_checked_at", 0) > 3600:
         report = sharing.capabilities(DriveSetup(pid).probe())
+    cli_info = lstate.colab_cli()
+    need_cli_probe = (
+        cli_probe is not None
+        or cli_info is None
+        or bool(cli_info.get("outdated"))
+        or bool(cli_info.get("update_available"))
+        or (now - float(cli_info.get("checked_at") or 0)) > 3600
+    )
+    if need_cli_probe:
+        ver, lat = cli_probe() if cli_probe is not None else CC.probe_colab_cli_version(colab_bin)
+        if ver or lat:
+            prev_ver = (cli_info or {}).get("version")
+            prev_lat = (cli_info or {}).get("latest")
+            cli_info = CC.colab_cli_status(ver or prev_ver, latest=lat or prev_lat, checked_at=now)
     running = False
     detail = "未安装"
     if installed:
@@ -2291,6 +2412,8 @@ def service_status(
         "pool_id": pid,
         "manager": mgr,
         **report,
+        "colab_cli": cli_info,
+        "colab_cli_hint": CC.format_colab_cli_hint(cli_info),
         "installed": installed,
         "running": running,
         "state": detail,
@@ -2336,6 +2459,7 @@ def host_cli(argv: list[str]) -> int:
 
     p_st = sub.add_parser("status", help="查看本机常驻守护状态与本地对账记录")
     p_st.add_argument("--pool", required=True, help="Colab 池标识，如 colab:<你的账号>")
+    p_st.add_argument("--colab-bin", default=None, help="google-colab-cli 路径（默认自动查找）")
     p_st.add_argument("--json", action="store_true", help="输出 JSON")
 
     p_tok = sub.add_parser("token", help="向看板颁发、轮换或撤销 Colab 池供给侧受限令牌（仅池主）")
@@ -2358,7 +2482,7 @@ def host_cli(argv: list[str]) -> int:
         print(f"[labmon] 已卸载 Colab 供给侧守护（{res['manager']}：{res['removed']}）")
         return 0
     if a.sub == "status":
-        st = service_status(pid)
+        st = service_status(pid, colab_bin=a.colab_bin)
         if a.json:
             print(json.dumps(st, ensure_ascii=False, indent=2))
         else:
@@ -2367,6 +2491,8 @@ def host_cli(argv: list[str]) -> int:
                 f"[labmon] Colab 供给侧守护 {pid}：{st['state']}（{st['manager']}，已安装={st['installed']}，"
                 f"control_gen={st['control_gen']}，在途操作={st['inflight_ops']}，托管会话={len(st['managed_sessions'])}）；日志 {st['log']}"
             )
+            if st.get("colab_cli_hint"):
+                print(f"[labmon] {st['colab_cli_hint']}")
         return 0 if st["running"] else 1
     if a.sub == "token":
         body: dict[str, Any] = {"action": "revoke" if a.revoke else "issue", "rotate": bool(a.rotate)}

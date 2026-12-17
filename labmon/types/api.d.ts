@@ -426,11 +426,21 @@ export interface AccountGoogleEmailResp {
   readonly affected_pools?: number;
 }
 
+export interface ColabCliVersionInfo {
+  readonly version?: string | null;
+  readonly latest?: string | null;
+  readonly min_version?: string;
+  readonly outdated?: boolean;
+  readonly update_available?: boolean;
+  readonly checked_at?: number;
+}
+
 export interface ColabPoolProviderInfo {
   readonly online?: boolean;
   readonly reconciled?: boolean;
   readonly last_seen?: number | null;
   readonly configured?: boolean;
+  readonly colab_cli?: ColabCliVersionInfo | null;
   readonly guard_version?: number;
   readonly sessions_complete?: boolean;
   readonly age_s?: number | null;
