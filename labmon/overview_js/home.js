@@ -1125,9 +1125,9 @@ function homeKpiLeaseRow(h, selfView) {
 const POOL_SHARE_MIN_MB = 4096;   // 算力池可拼卡门槛：单卡剩余显存 ≥ 4 GiB
 
 // 所属算力池可用性汇总（唯一实现，#1238）：总览普通用户「可用算力」KPI 卡与明细抽屉共用，零漂移。
-// 复用 hostState / hostGpuCards / etaOf / planLanes / laneEnd / poolUserViewData：
-// - nextFreeTs：最快预计空卡时刻（优先采用后端权威 next_free_ts；缺失时取池内在线可调度忙卡全部在跑任务最晚有效未来 ETA 的最小值，存在 prep 或未知时不胡编）；
-// - shareableCards / maxFreeVramMb：在线、未停放、未整机独占且未留卡排空主机上正在跑且可拼卡的 GPU 数与最高剩余显存 MiB（排除独占卡/独占任务/MPS/外部占卡/留卡/暂停放行，优先取 worker 记账 room.gpus，否则 total - used，门槛 >= 4096 MiB）；
+// - nextFreeTs：唯一权威消费后端 pool._pool_next_free_ts（p.next_free_ts，经 poolUserViewData 解析），显式 null 严格保留未知、绝不二次推算；
+// - shareableCards / maxFreeVramMb：统计池内在线、未停放、未整机独占且未留卡排空主机上正在跑且可拼卡的 GPU（排除独占卡/独占任务/MPS/外部占卡/留卡/暂停放行/卡住保活，门槛 ≥ 4096 MiB）；
+//   快照带后端权威 max_card_free_mb（pool._pool_max_card_free_mb）时严格尊重显式 null / < 4 GiB 结论，且在跑卡仅采信 worker 记账 room.gpus（绝不按物理 used 虚报）；仅旧快照缺失该键时允许按 total - used 回退；
 // - poolDrainTs：全池主机有效推演（!prep 且 laneEnd > now）的最晚清队时刻，仅作明细抽屉辅助参考。
 function poolComputeAvailability(poolViews, allHosts, now, hostRowById = null) {
   const hostsById = new Map((allHosts || []).map(h => [h.id, h]));
@@ -1141,23 +1141,6 @@ function poolComputeAvailability(poolViews, allHosts, now, hostRowById = null) {
   const isHostAllHeld = hc => !!(hc?.summary?.holds || []).some(
     hd => hd && (hd.all_cards || hd.excl === "host" || (hd.cards || []).includes("*"))
   );
-  const jobIsPrep = (h, j) => {
-    const ph = ephemeralPhase(j);
-    if (ph && ph.key !== "running") return true;
-    const other = isOtherJob(j);
-    const jGpus = new Set((j.gpus || []).map(String));
-    return planLanes(h).some(l => {
-      if (!l || !l.prep) return false;
-      const ljs = l.jobs || [];
-      if (other) {
-        if (!l.other) return false;
-        return !ljs.length || ljs.some(pj => pj && pj.run && (pj.gpus || []).some(u => jGpus.has(String(u))));
-      }
-      if (l.other || (l.project && j.project && l.project !== j.project)) return false;
-      if (!ljs.length) return (!l.project || l.project === j.project) && (!l.queue || l.queue === j.queue);
-      return !!j.name && ljs.some(pj => pj && pj.run && pj.name === j.name);
-    });
-  };
   const cardHasExt = (h, uuid) => {
     if (!uuid) return false;
     const st = h?.status;
@@ -1166,25 +1149,25 @@ function poolComputeAvailability(poolViews, allHosts, now, hostRowById = null) {
       gp => gp && gp.uuid === uuid && gp.owner !== "keepalive" && gp.owner !== "job" && gp.owner !== "other_job"
     );
   };
-  const cardFreeVramMb = (h, c) => {
+  const cardFreeVramMb = (h, c, allowPhysFallback) => {
     const rg = h?.status?.room?.gpus;
     if (rg && typeof rg === "object" && c.uuid && c.uuid in rg) {
       const rv = finiteNum(rg[c.uuid]);
       return rv != null && rv >= 0 ? Math.floor(rv) : null;
     }
+    if (!allowPhysFallback) return null;
     const tot = finiteNum(c.g?.total ?? c.total), used = finiteNum(c.g?.used ?? c.used);
     if (tot == null || tot <= 0 || used == null || used < 0) return null;
     return Math.max(0, Math.floor(tot - used));
   };
 
   for (const {p, u} of poolViews || []) {
-    const pNextCands = [];
-    let pShareCards = 0, pMaxFreeMb = null, pMissingGpuDetail = false;
-    const hasBackendNext = u.nextFreeTs != null && u.nextFreeTs > now;
-    if (hasBackendNext) {
-      pNextCands.push(u.nextFreeTs);
-      nextCands.push(u.nextFreeTs);
-    }
+    const pNextFreeTs = u.nextFreeTs != null && u.nextFreeTs > now ? u.nextFreeTs : null;
+    if (pNextFreeTs != null) nextCands.push(pNextFreeTs);
+    const hasBackendMaxFree = p != null && ("max_card_free_mb" in p);
+    const backendMaxFreeMb = hasBackendMaxFree ? u.maxCardFreeMb : null;
+    const backendAllowsShare = !hasBackendMaxFree || (backendMaxFreeMb != null && backendMaxFreeMb >= POOL_SHARE_MIN_MB);
+    let pShareCards = 0, pMaxFreeMb = null;
     const phMap = new Map((p.hosts || []).filter(x => x && x.id).map(x => [x.id, x]));
     const poolHostIds = new Set([...phMap.keys()]);
     for (const h of allHosts || []) {
@@ -1202,78 +1185,49 @@ function poolComputeAvailability(poolViews, allHosts, now, hostRowById = null) {
           if (t1 > now && (poolDrainTs == null || t1 > poolDrainTs)) poolDrainTs = t1;
         }
       }
+      if (!backendAllowsShare) continue;
       if (ph && (ph.online === false || ph.drain || ph.returned)) continue;
-      if (!h) {
-        if (ph && ph.online !== false && (ph.gpus == null || ph.gpus > 0)) pMissingGpuDetail = true;
-        continue;
-      }
+      if (!h) continue;
       const stCode = hostState(h, now).code;
       if (stCode === "down" || stCode === "draining" || stCode === "prep") continue;
       const row = hostRowById ? hostRowById.get(hid) : null;
       const hc = row ? row.hc : ((h.status?.info?.gpus || []).length
         ? hostGpuCards(h, {isOtherJob, visibleProject, projLabel: pid => pname(pid), projColor: pid => color(pid), etaOf, admin: false})
         : null);
-      if (!hc || !hc.cards.length) {
-        if (ph && ph.online !== false && ph.gpus > 0) pMissingGpuDetail = true;
-        continue;
-      }
+      if (!hc || !hc.cards.length) continue;
       const allHeld = isHostAllHeld(hc);
       const firstVisit = !seenSchedHosts.has(hid);
       seenSchedHosts.add(hid);
-      const hostExclRun = (h.status?.running || []).find(j => j && !j.hold && j.excl === "host") || null;
+      if (allHeld || hc.summary.hostExcl) continue;
 
-      if (!hasBackendNext && !allHeld) {
-        for (const c of hc.cards) {
-          if (c.state !== "run" && c.state !== "other_proj") continue;
-          if (c.unacct || c.ownerPaused || c.kaStuck || (c.holds && c.holds.length > 0)) continue;
-          if (cardHasExt(h, c.uuid)) continue;
-          const cardJobs = c.hostExclLocked
-            ? (c.job ? [c.job] : [])
-            : [...(c.jobs || []), ...(hostExclRun && !(c.jobs || []).includes(hostExclRun) ? [hostExclRun] : [])];
-          if (!cardJobs.length) continue;
-          let cardMax = 0, valid = true;
-          for (const j of cardJobs) {
-            if (jobIsPrep(h, j)) { valid = false; break; }
-            const e = etaOf({...j, h});
-            if (!e || !(e.ts > now)) { valid = false; break; }
-            if (e.ts > cardMax) cardMax = e.ts;
-          }
-          if (valid && cardMax > now) {
-            pNextCands.push(cardMax);
-            if (firstVisit) nextCands.push(cardMax);
-          }
-        }
-      }
-
-      if (!allHeld && !hc.summary.hostExcl) {
-        for (const c of hc.cards) {
-          if (c.state !== "run" && c.state !== "other_proj") continue;
-          if (c.backend === "mps" || c.hostExclLocked) continue;
-          if (c.unacct || c.ownerPaused || c.kaStuck || (c.holds && c.holds.length > 0)) continue;
-          if (c.g?.exclusive || c.g?.excl) continue;
-          if (cardHasExt(h, c.uuid)) continue;
-          const cJobs = c.jobs || [];
-          if (!cJobs.length || cJobs.some(j => j?.excl) || c.job?.excl) continue;
-          const freeMb = cardFreeVramMb(h, c);
-          if (freeMb != null && freeMb >= POOL_SHARE_MIN_MB) {
-            pShareCards += 1;
-            if (pMaxFreeMb == null || freeMb > pMaxFreeMb) pMaxFreeMb = freeMb;
-            if (firstVisit) {
-              shareableCards += 1;
-              if (maxFreeVramMb == null || freeMb > maxFreeVramMb) maxFreeVramMb = freeMb;
-            }
+      for (const c of hc.cards) {
+        if (c.state !== "run" && c.state !== "other_proj") continue;
+        if (c.backend === "mps" || c.hostExclLocked) continue;
+        if (c.unacct || c.ownerPaused || c.kaStuck || (c.holds && c.holds.length > 0)) continue;
+        if (c.g?.exclusive || c.g?.excl) continue;
+        if (cardHasExt(h, c.uuid)) continue;
+        const cJobs = c.jobs || [];
+        if (!cJobs.length || cJobs.some(j => j?.excl) || c.job?.excl) continue;
+        const freeMb = cardFreeVramMb(h, c, !hasBackendMaxFree);
+        if (freeMb != null && freeMb >= POOL_SHARE_MIN_MB) {
+          pShareCards += 1;
+          if (pMaxFreeMb == null || freeMb > pMaxFreeMb) pMaxFreeMb = freeMb;
+          if (firstVisit) {
+            shareableCards += 1;
+            if (maxFreeVramMb == null || freeMb > maxFreeVramMb) maxFreeVramMb = freeMb;
           }
         }
       }
     }
     let pFallbackMb = null;
-    if (pMissingGpuDetail && u.schedFreeGpus === 0 && u.maxCardFreeMb != null && u.maxCardFreeMb >= POOL_SHARE_MIN_MB) {
-      pFallbackMb = Math.floor(u.maxCardFreeMb);
+    if (backendAllowsShare && hasBackendMaxFree && pShareCards === 0 && u.schedFreeGpus === 0
+        && backendMaxFreeMb != null && backendMaxFreeMb >= POOL_SHARE_MIN_MB) {
+      pFallbackMb = Math.floor(backendMaxFreeMb);
       if (pMaxFreeMb == null || pFallbackMb > pMaxFreeMb) pMaxFreeMb = pFallbackMb;
       if (fallbackShareMb == null || pFallbackMb > fallbackShareMb) fallbackShareMb = pFallbackMb;
     }
     byPool.set(p.id, {
-      nextFreeTs: pNextCands.length ? Math.min(...pNextCands) : null,
+      nextFreeTs: pNextFreeTs,
       shareableCards: pShareCards,
       maxFreeVramMb: pMaxFreeMb,
       hasShareFallback: pShareCards === 0 && pFallbackMb != null,
