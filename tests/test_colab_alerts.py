@@ -60,6 +60,7 @@ def _push_colab(
     phase: str | None = "running",
     job_id: str = "exp1",
     step: int | None = None,
+    skew: int = 0,
     job_status: str = "running",
     artifact_dir: str | None = "/content/work/runs/exp1",
     storage: list[dict] | None = None,
@@ -84,7 +85,7 @@ def _push_colab(
         "artifact_dir": artifact_dir,
     }
     if step is not None:
-        job.update(progress=[step, 100], log_mtime=t)
+        job.update(progress=[step, 100], log_mtime=t + skew, start_ts=started_at + skew)
     if job_status in ("done", "failed"):
         job["end_ts"] = t
     if fail_reason:
@@ -102,6 +103,8 @@ def _push_colab(
         "jobs": [job],
         "closing": closing,
     }
+    if skew:
+        body.update(client_t=t + skew, started_at=started_at + skew)
     if cu_rate is not None:
         body["cu_rate"] = cu_rate
     if cpu_pct is not None:
@@ -155,15 +158,19 @@ class ColabAlertsTest(_ColabFixture, MediumTest):
 
     def test_progress_keeps_metered_alert_and_warns_about_cpu(self):
         cfg, out_dir = _make_project(self.root)
-        for dt, step in [(0, 1), (300, 2), (600, 2)]:
-            _push_colab(step=step, t=T0 + dt)
-            snap = _build_with_ephemeral(cfg, out_dir, "colab-a100-1", t=T0 + dt)
-            if dt:
-                a, = [a for a in snap["alerts"] if a["key"].startswith("gpu_idle:")]
-                self.assertEqual(a["to"], "both")
-                self.assertIn("labmon colab stop", a["msg"])
-                for field in ("msg", "page"):
-                    self.assertEqual("退回 CPU" in a[field], dt == 300)
+        for skew in (-120, 0, 120):
+            hid = f"colab-a100-{skew + 121}"
+            for dt, step in [(0, 1), (300, 2), (599, 2), (600, 2)]:
+                with self.subTest(skew=skew, dt=dt):
+                    if dt != 600:
+                        _push_colab(hid=hid, step=step, skew=skew, t=T0 + dt)
+                    snap = _build_with_ephemeral(cfg, out_dir, hid, t=T0 + dt)
+                    if dt:
+                        a, = [a for a in snap["alerts"] if a["key"].startswith(f"gpu_idle:{hid}:")]
+                        self.assertEqual(a["to"], "both")
+                        self.assertIn("labmon colab stop", a["msg"])
+                        for field in ("msg", "page"):
+                            self.assertEqual("退回 CPU" in a[field], dt < 600)
 
     def test_s7_a100_triggers_at_5min_while_t4_waits_until_10min(self):
         """真实上游链路：A100（11.8 CU/hr）空转 5 分钟即报 gpu_idle，T4（1.96 CU/hr）5 分钟不报、10 分钟才报。"""

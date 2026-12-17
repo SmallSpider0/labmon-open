@@ -1399,6 +1399,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "ratios": {},                                            # 计划项 → {同类名: 实际/估时}，任务里汇，计划项里取
             "running": set(),                                        # 运行中任务的 车道/任务 键
             "hcfg": {h["id"]: h for h in cfg["hosts"]},
+            "worker_board_t": (glob_snap or {}).get("generated") or t,
             "regs": (glob_snap or {}).get("regs") or [],
             "pool_map": all_pm,
             "all_hosts": all_hs,
@@ -2283,6 +2284,19 @@ def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
     return tier
 
 
+def host_skew(entry: dict, board_t: float) -> float:
+    """执行机时钟减看板时钟。优先用实测偏差，缺失时沿用多卡按 worker 状态时间折算的口径。"""
+    if not entry or caps_of_entry(entry).source == "ephemeral":
+        return 0.0  # push 入口已按 client_t 校时
+    skew = entry.get("clock_skew")
+    if isinstance(skew, (int, float)) and not isinstance(skew, bool):
+        return skew
+    if entry.get("error") or entry.get("worker_up") is False:
+        return 0.0
+    st_t = (entry.get("status") or {}).get("t")
+    return st_t - board_t if isinstance(st_t, (int, float)) and not isinstance(st_t, bool) else 0.0
+
+
 def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list[dict], t: float, where: str, fresh: bool = True, *, exec_host: str | None = None) -> None:
     """一个任务的时间：预计时长（worker 的 duration，没有就清单估时）与同类的 实际/估时（汇到计划项）；跑完的实际耗时（不含挂起）；
     运行中的已用、进度与速度、预计结束（_segment_eta，退路是估时）、日志不更新与一直没有进度行（noprogress，where 是告警里的车道）的告警；排队的预计开始与结束按车道另算（_queued_times）。
@@ -2322,8 +2336,13 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
     elif j["status"] == "running":
         in_prep = bool(j.get("phase") and not EP.is_running_phase(j.get("phase")))
-        sr = _suspend_track(work["susp"], key, j, t, paused=bool(j.get("suspended") or in_prep), prep=in_prep)
-        el = max(1.0, t - j["start_ts"] - sr["s"])             # 已用时间不含挂起与非 running 准备阶段
+        # 采样与日志用执行机时钟，挂起区间与预计结束保留看板时钟。
+        hid = exec_host or j.get("host") or (work.get("lane_host") or {}).get(lane_id)
+        entry = (work.get("wst") or {}).get(hid) or {}
+        skew = host_skew(entry, work.get("worker_board_t", t))
+        host_t = t + skew
+        sr = _suspend_track(work["susp"], key, j, t, skew=skew, paused=bool(j.get("suspended") or in_prep), prep=in_prep)
+        el = max(1.0, host_t - j["start_ts"] - sr["s"])             # 已用时间不含挂起与非 running 准备阶段
         j["elapsed_min"] = el / 60
         seg = None
         if in_prep:
@@ -2336,7 +2355,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             work["prog"].pop(pkey, None)
             pseg = work["segs"].get(pkey)
             if pseg and pseg.get("run") == j.get("start_ts"):
-                pseg["t0"], pseg["i0"], pseg["s0"] = t, int((pseg.get("last") or [0, 0])[0]), round(float(sr["s"]), 1)
+                pseg["t0"], pseg["i0"], pseg["s0"] = host_t, int((pseg.get("last") or [0, 0])[0]), round(float(sr["s"]), 1)
             j["eta_source"] = f"阶段：{EP.phase_label(j['phase'])}（暂不推演 ETA）"
             j["remaining_min"] = None
             j["eta_ts"] = None
@@ -2346,7 +2365,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             prev_last_ts = prev_seg.get("last_ts") if (prev_seg and prev_seg.get("run") == j.get("start_ts")) else None
             # 采样点累计挂起量取 log_mtime 对应时刻的 log_s（不含采样后才发生的挂起，#980 P1-B）
             sample_sus = cast(Mapping[str, float], sr)["log_s"] if (j.get("log_mtime") and sr.get("log_t") == j.get("log_mtime") and sr.get("log_s") is not None) else sr["s"]
-            samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sample_sus)
+            samples, seg = _progress_samples(work["prog"], work["segs"], j, host_t, sample_sus)
             new_sample = bool(seg and seg.get("last_ts") is not None and seg.get("last_ts") != prev_last_ts)
             if pr is None and seg and j.get("start_ts") is not None and j["start_ts"] != t and seg.get("run") == j["start_ts"]:
                 # 本轮进度行被高频 \r 进度条刷出日志尾部窗口时，沿用同次运行上次真实采到的进度；不追加伪造采样或刷新时间戳
@@ -2358,7 +2377,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
                 work["multi"] |= {j["id"]} | ({j["group"]} if j["group"] else set())
             is_multi = j["id"] in work["multi"] or (j["group"] in work["multi"] if j["group"] else False) or bool(pr and pr[0] >= pr[1])
             floor = j["dur_min"]                   # 整个任务的时长兜底
-            est = _segment_eta(pr, samples, seg, el, floor, is_multi, t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
+            est = _segment_eta(pr, samples, seg, el, floor, is_multi, host_t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
             if not j["hold"]:
                 est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh, new_sample=new_sample, exec_host=exec_host)
             if est:
@@ -2383,19 +2402,19 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
                 rem, j["eta_source"] = 0.0, "无估时"
             j["remaining_min"] = rem / 60
             j["eta_ts"] = t + rem
-        _job_progress_alerts(j, al_cfg, alerts, t, where, fresh, in_prep, sr, el, seg)
+        _job_progress_alerts(j, al_cfg, alerts, t, where, fresh, in_prep, sr, el, seg, host_t)
 
 
 def _job_progress_alerts(j: dict, al_cfg: dict, alerts: list[dict], t: float, where: str, fresh: bool,
-                         in_prep: bool, sr: _Suspension, el: float, seg: dict | None) -> None:
+                         in_prep: bool, sr: _Suspension, el: float, seg: dict | None, host_t: float) -> None:
     """按本轮采样和挂起时长判断无进度与日志静默告警。"""
     # key 带这一次的开跑时刻（#129）：重跑后又卡住是新的一件；开跑时刻只是这一轮的现在（日志与 current 都没有）时不带，免得每轮变
     run = f":{int(j['start_ts'])}" if j.get("start_ts") and j["start_ts"] != t else ""
     # 运行中有效静默时长：非 running 准备阶段非进程挂起，log_silent 阶梯按真实日志静默计（不把准备期扣成 0）；
     # running 阶段扣除本次 log_mtime 之后累计的挂起/准备时长，且仅在已知开跑时刻、未挂起、非占位时计（#339、#576）
-    raw_silent = max(0.0, t - j["log_mtime"]) if j.get("log_mtime") else 0.0
+    raw_silent = max(0.0, host_t - j["log_mtime"]) if j.get("log_mtime") else 0.0
     if in_prep:
-        wall_el = max(1.0, t - j["start_ts"]) if j.get("start_ts") else raw_silent
+        wall_el = max(1.0, host_t - j["start_ts"]) if j.get("start_ts") else raw_silent
         silent_s = min(wall_el, raw_silent) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
     else:
         sus_after_log = max(0.0, sr["s"] - sr.get("log_s", sr["s"]))
@@ -2415,8 +2434,7 @@ def _job_progress_alerts(j: dict, al_cfg: dict, alerts: list[dict], t: float, wh
                                 f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有有效进度更新（PROGRESS k/N，k>0），"
                                 "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
                                 "还没开跑的同类任务先给脚本补上随步骤推进的进度行（docs/worker.md「进度行」）"))
-    if fresh and al_cfg["log_silent_min"] and j.get("log_mtime") and t - j["log_mtime"] > al_cfg["log_silent_min"] * 60:
-        raw_silent = t - j["log_mtime"]
+    if fresh and al_cfg["log_silent_min"] and raw_silent > al_cfg["log_silent_min"] * 60:
         tier = _silent_tier(silent_s, al_cfg["log_silent_min"] * 60)
         key = f"log_silent:{j['id']}{run}:{tier}" if tier else f"log_silent:{j['id']}{run}"
         extra_hint = "（长静默升级提醒：请核查是否卡死，确认卡死可用 labmon queue kill 受控终止）" if tier else ""
@@ -2744,14 +2762,18 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
     alerts.extend(_ram_fit_alerts(ram_fits))
 
 
-def _recent_gpu_progress(j: dict | None, segments: dict, t: float, win: float) -> bool:
+def _recent_gpu_progress(j: dict | None, segments: dict, t: float, win: float, skew: float) -> bool:
     """只认可本次运行、本段内实际增加的步数。首采非零也会写 seen 和 last_ts。"""
     if not j or not _job_needs_gpu(j) or j.get("start_ts") is None or j.get("suspended") or not EP.is_running_phase(j.get("phase")):
         return False
     seg = segments.get(f"{j['lane']}/{j['id']}") or {}
     ts = seg.get("last_ts")
-    return bool(seg.get("run") == j["start_ts"] and seg.get("advanced") and isinstance(ts, (int, float))
-                and 0 < ts and j["start_ts"] <= ts <= t and t - ts < win)
+    if seg.get("run") != j["start_ts"] or not seg.get("advanced"):
+        return False
+    if not isinstance(ts, (int, float)) or ts <= 0 or ts < j["start_ts"]:
+        return False
+    board_ts = ts - skew
+    return t - win < board_ts <= t
 
 
 def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list[dict], hstate: dict, t: float, hd: dict,
@@ -2820,7 +2842,9 @@ def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list[dict], h
             and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"]) for x in recent)
         )
     # 工作台快照里这台 worker 的状态（多卡按任务绑定卡集合判活、/dev/shm 提示与 CPU 限流共用，#889）
-    st = next((e.get("status") for e in glob_snap.get("hosts", []) if e.get("id") == hd["id"] and not e.get("error")), None)
+    entry = next((e for e in glob_snap.get("hosts", []) if e.get("id") == hd["id"]), {})
+    st = entry.get("status") if not entry.get("error") else None
+    skew = host_skew(entry, glob_snap.get("generated") or t)
     hd_gpus = hd.get("gpus") or []
     hd_busy = hd.get("busy") or []
     all_proj_run_gpu: list[dict] = [
@@ -2833,18 +2857,18 @@ def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list[dict], h
     # 仅当该任务全部绑定卡持续低载满 gpu_idle_min 且任务已运行满 win 才报警；不同任务彼此独立，#889）
     if proj_run_gpu:
         _multi_gpu_idle_alerts(hd, hs, cast(dict, st), hd_gpus, hd_busy, proj_run_gpu, snap, lane_host_map,
-                               in_prep_phase, recent, win, t, al_cfg, alerts, segments)
+                               in_prep_phase, recent, win, t, al_cfg, alerts, segments, skew)
     else:
         hs.pop("gpu_idle_jobs", None)
         idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and idle_hist_ok)
         used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"], raw_util=tight_idle)
         # 整机只有一个告警键，并发时不能让一个任务的步进掩盖另一个任务停滞。计费机只补提示。
         advancing = bool(running_gpu_jobs) and (any if tight_idle else all)(
-            _recent_gpu_progress(j, segments, t, win) for j in running_gpu_jobs
+            _recent_gpu_progress(j, segments, t, win, skew) for j in running_gpu_jobs
         )
         since = _idle_stretch(hs, idle_gpu, used, win, t, advancing=advancing and not tight_idle)
         if since is not None:
-            _append_gpu_idle_alert(hd, lanes, gpu_left, snap, t, postprocess_expired, postprocess_elapsed_s,
+            _append_gpu_idle_alert(hd, lanes, gpu_left, snap, t + skew, postprocess_expired, postprocess_elapsed_s,
                                    tight_idle, rate_desc, eff_min, unfinished, al_cfg, since, alerts, advancing)
     return spec_rates, hs, st, all_proj_run_gpu
 
@@ -2960,13 +2984,12 @@ def _idle_job_indexes(snap: dict, hd: dict, lane_host_map: dict, proj_run_gpu: l
 
 def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list[dict], hd_busy: list[dict], proj_run_gpu: list[dict],
                            snap: dict, lane_host_map: dict, in_prep_phase: bool, recent: list[dict], win: float,
-                           t: float, al_cfg: dict, alerts: list[dict], segments: dict) -> None:
+                           t: float, al_cfg: dict, alerts: list[dict], segments: dict, skew: float) -> None:
     """逐任务检查所有绑定卡，保留仍在运行的任务的空转计时。"""
     u2pos, u2idx = _gpu_positions(hd_gpus, st)
     lane_by_id, lane_id_by_lp, snap_run_by, snap_run_by_name_list, run_name_cnt = _idle_job_indexes(
         snap, hd, lane_host_map, proj_run_gpu,
     )
-    st_t = float(st["t"]) if isinstance(st.get("t"), (int, float)) and not isinstance(st.get("t"), bool) else None
     job_states = cast(dict[str, dict], hs.get("gpu_idle_jobs")) if isinstance(hs.get("gpu_idle_jobs"), dict) else {}
     live_jkeys: set[str] = set()
     busy_by_i = {b.get("i"): b for b in hd_busy if isinstance(b, dict) and b.get("i") is not None}
@@ -3018,8 +3041,8 @@ def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list[dict], hd
                or (hd_busy[p] if p < len(hd_busy) else {})).get("now")) or 0) >= al_cfg["gpu_idle_util"]
             for p in card_pos
         )
-        # 经远端 worker 状态时间 st["t"] 折算相对运行时长至看板时钟，消除跨机时钟偏差导致的漏报与误报（#889）
-        jt0_board = (t - max(0.0, st_t - jt0)) if (jt0 and st_t is not None) else jt0
+        # 开跑和最近步进共用同一执行机偏差，历史利用率和收尾期限均为看板时间。
+        jt0_board = min(t, jt0 - skew) if jt0 else jt0
         pp_end = float(jst.get("pp_end") or 0.0)
         jt0_eff = max(jt0_board, pp_end) if jt0_board else pp_end
         j_recent = [x for x in recent if not jt0_eff or x["t"] >= jt0_eff - 60]
@@ -3030,7 +3053,7 @@ def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list[dict], hd
         )
         job_idle = bool(not job_now_active and j_hist_ok)
         job_used = bool(j_recent) and _hist_gpu_active(j_recent[-1], al_cfg["gpu_idle_util"], idxs=card_pos)
-        jsince = _idle_stretch(jst, job_idle, job_used, win, t, advancing=_recent_gpu_progress(sj, segments, t, win))
+        jsince = _idle_stretch(jst, job_idle, job_used, win, t, advancing=_recent_gpu_progress(sj, segments, t, win, skew))
         if jsince is not None:
             c_idxs = sorted({u2idx[u] for u in jgpus if u in u2idx} or {hd_gpus[p].get("index", p) for p in card_pos if p < len(hd_gpus)})
             c_label = "GPU " + ",".join(str(i) for i in c_idxs)
@@ -3046,7 +3069,7 @@ def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list[dict], hd
     hs["gpu_idle"] = None
 
 
-def _append_gpu_idle_alert(hd: dict, lanes: list[dict], gpu_left: dict, snap: dict, t: float,
+def _append_gpu_idle_alert(hd: dict, lanes: list[dict], gpu_left: dict, snap: dict, host_t: float,
                            postprocess_expired: bool, postprocess_elapsed_s: float, tight_idle: bool,
                            rate_desc: str, eff_min: float, unfinished: int, al_cfg: dict, since: int | None,
                            alerts: list[dict], advancing: bool) -> None:
@@ -3055,7 +3078,8 @@ def _append_gpu_idle_alert(hd: dict, lanes: list[dict], gpu_left: dict, snap: di
     for ln in lanes:
         if ln.get("unfinished") and not gpu_left[ln["id"]]:
             continue                      # 只剩不用卡的任务的车道与 GPU 空着无关，不列
-        j = next((x for x in snap["jobs"] if x["lane"] == ln["id"] and x["status"] == "running"), None)
+        j = next((x for x in snap["jobs"] if x["lane"] == ln["id"] and x["status"] == "running"
+                  and (x.get("host") or ln["host"]) == hd["id"]), None)
         if ln.get("paused"):
             why.append(f"{ln['label']} 已暂停")
         elif j is None:
@@ -3066,7 +3090,7 @@ def _append_gpu_idle_alert(hd: dict, lanes: list[dict], gpu_left: dict, snap: di
         elif j.get("hold"):
             why.append(f"{j['id']} 暂停中")
         elif j.get("log_mtime"):
-            why.append(f"{j['id']} 日志 {(t - j['log_mtime']) / 60:.0f} 分钟前更新")
+            why.append(f"{j['id']} 日志 {max(0, host_t - j['log_mtime']) / 60:.0f} 分钟前更新")
     why = [w for w in why if w]
     if postprocess_expired:
         why.insert(0, f"收尾阶段（postprocess）已持续 {postprocess_elapsed_s / 60:.0f} 分钟，超过 {EP.POSTPROCESS_MAX_MIN} 分钟上限")
@@ -4149,7 +4173,9 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
             rows.append(rec)
             rows.sort(key=_prog_hist_sort_key)
             del rows[:-PROG_HIST_KEEP]
-    if fresh and t - float(j.get("end_ts") or t) <= SKEW_ALERT_COOLDOWN_S:
+    entry = (work.get("wst") or {}).get(host_val) or {}
+    host_t = t + host_skew(entry, work.get("worker_board_t", t))
+    if fresh and host_t - float(j.get("end_ts") or host_t) <= SKEW_ALERT_COOLDOWN_S:
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
 
 
@@ -4369,7 +4395,7 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     return ss, seg
 
 
-def _suspend_track(susp: dict[str, _Suspension], key: str, j: dict, t: float, *, paused: bool | None = None, prep: bool = False) -> _Suspension:
+def _suspend_track(susp: dict[str, _Suspension], key: str, j: dict, t: float, *, skew: float = 0, paused: bool | None = None, prep: bool = False) -> _Suspension:
     """累计运行中任务被挂起或处于临时主机非 running 准备阶段的时长。刚发现挂起时，从日志最后更新算起（挂起后日志不再写，最多多算一个日志间隔）；
     刚发现处于准备阶段且尚未有进度时，从 start_ts 起算的准备时长一并扣除，防止进入 running 后把准备期混入已用时长与速度推演（#576）；
     之后相邻两次采集都看到挂起/准备，就把这段间隔记上。同时记下最近一次看到的 log_mtime 与当时累计挂起秒数（log_t / log_s），
@@ -4388,7 +4414,7 @@ def _suspend_track(susp: dict[str, _Suspension], key: str, j: dict, t: float, *,
         # 记上 t_from → t 这段；其中落在日志最后更新之前的部分同步记进 log_s，静默只扣日志之后的那部分（#576 审查）
         span = t - t_from
         if mt and sr.get("log_t") == mt:
-            sr["log_s"] = sr.get("log_s", 0.0) + min(span, max(0.0, mt - t_from))
+            sr["log_s"] = sr.get("log_s", 0.0) + min(span, max(0.0, mt - skew - t_from))
         sr["s"] += span
 
     if is_paused:
@@ -4398,13 +4424,13 @@ def _suspend_track(susp: dict[str, _Suspension], key: str, j: dict, t: float, *,
             # 仅在本次运行首次采集即处于准备阶段（created=True）才从 start_ts 起扣；带 0/N 这类还没步进的进度也算没开跑（#576 审查）；
             # 运行中途动态切到非 running 阶段时绝不回扣历史已跑时长，仅从本轮起记录准备起点（#576）
             pr0 = j.get("progress")
-            if created and j.get("start_ts") and t > j["start_ts"] and not (pr0 and pr0[0] > 0):
-                add(j["start_ts"])
-        elif mt and j["start_ts"] < mt < t:
+            if created and j.get("start_ts") and t + skew > j["start_ts"] and not (pr0 and pr0[0] > 0):
+                add(j["start_ts"] - skew)
+        elif mt and j["start_ts"] < mt < t + skew:
             resume_floor = sr.get("resume_t")
             if resume_floor is None and sr.get("s", 0.0) > 0:
                 resume_floor = sr.get("t")
-            t0_sus = max(mt, float(resume_floor or 0.0))
+            t0_sus = max(mt - skew, float(resume_floor or 0.0))
             if t0_sus < t:
                 sr["s"] += t - t0_sus
         sr["last"] = t

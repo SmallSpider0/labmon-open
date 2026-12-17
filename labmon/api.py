@@ -1539,6 +1539,7 @@ def _status_jobs(o: Out, pid: str, snap: dict, lanes: dict, now: float, glob: di
         return f"{ln.get('label') or j['lane']}（{loc}）"
 
     cores_src = raw_glob if raw_glob is not None else glob
+    entries = {e["id"]: e for e in (cores_src or {}).get("hosts") or [] if e.get("id")}
     cores = {(e.get("id"), r.get("name")): u.get("cores")
              for e in (cores_src or {}).get("hosts") or []
              for r in (e.get("status") or {}).get("running") or [] if r.get("project") == pid for u in [r.get("use") or {}]}
@@ -1584,7 +1585,8 @@ def _status_jobs(o: Out, pid: str, snap: dict, lanes: dict, now: float, glob: di
         if (art_s := _art_line(j)):
             o.p(f"      产物：{art_s}")
         if j.get("last_line") and (tail := _clip_line(str(j["last_line"]))):
-            o.p("      日志" + (f" {fmt_dur(now - j['log_mtime'])}前" if j.get("log_mtime") else "") + f"：{tail}")
+            host_now = now + C.host_skew(entries.get(host) or {}, (cores_src or {}).get("generated") or now)
+            o.p("      日志" + (f" {fmt_dur(max(0, host_now - j['log_mtime']))}前" if j.get("log_mtime") else "") + f"：{tail}")
     if eph_done_arts:
         o.p("临时实例已完成产物：")
         for hid, arts in eph_done_arts.items():

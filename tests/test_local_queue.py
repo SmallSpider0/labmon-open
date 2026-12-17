@@ -1365,6 +1365,19 @@ class ProgressRetainAndProbeTailTest(MediumTest):
             j["progress"] = list(progress)
         return j
 
+    def test_exec_host_clock_for_progress_and_silence(self):
+        for skew in (-120, 120):
+            work = {"ratios": {}, "susp": {}, "prog": {}, "segs": {}, "multi": set(),
+                    "lane_host": {"q": "home"}, "wst": {"home": {"clock_skew": -skew}, "away": {"clock_skew": skew}}}
+            for t, step in ((1300, 10), (1600, 20), (1900, 30), (2200, 30), (2201, 30)):
+                alerts = []
+                j = self._job(start_ts=1000 + skew, log_mtime=min(t, 1900) + skew, progress=[step, 100])
+                C._job_times(j, "q", "p", {"log_silent_min": 5}, work, alerts, t, "车道", exec_host="away")
+                self.assertEqual(j["elapsed_min"], (t - 1000) / 60)
+                self.assertEqual(any(a["key"].startswith("log_silent:") for a in alerts), t > 2200)
+                if t >= 1900:
+                    self.assertEqual(j["eta_ts"], 4000)
+
     def test_retain_progress_and_speed_without_forging_samples(self):
         """\\r 刷屏超过窗口导致本轮 progress=None：同次运行保留上次进度与速度曲线，且不伪造新采样或刷新时间戳，长时间停更正常触发 stale。"""
         work = {"ratios": {}, "susp": {}, "prog": {}, "segs": {}, "multi": set()}
