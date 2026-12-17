@@ -291,12 +291,12 @@ module.exports = function register(ctx) {
     const F = mkCtx(ovSrc, OV, {filename: "overview.js", protocol: "file:", me: null});
     ok(run(F, 'pushRecommendBanner({scene: "offline", reason: "离线不展示"})') === "", "离线 file:// 必须静默");
   });
-  t("common", "#1251 全站 12 色高对比色板、person_colors 优先消费与离线/旧快照无碰撞兜底", () => {
+  t("common", "#1251/#1266 全站 24 色高对比色板、活跃优先占前 12 主色、person_colors 优先消费与离线/旧快照无碰撞兜底", () => {
     once("personColor");
     once("buildPersonColorFallback");
-    // 1) MEMBER_PALETTE 为 12 色高对比无重复纯彩
+    // 1) MEMBER_PALETTE 为 24 色高对比无重复纯彩（前 12 黄金主色 + 12 扩展区分色）
     const pal = run(O, "MEMBER_PALETTE");
-    ok(Array.isArray(pal) && pal.length === 12 && new Set(pal.map(c => c.toUpperCase())).size === 12, "MEMBER_PALETTE 应为 12 个互异纯彩色：" + JSON.stringify(pal));
+    ok(Array.isArray(pal) && pal.length === 24 && new Set(pal.map(c => c.toUpperCase())).size === 24, "MEMBER_PALETTE 应为 24 个互异纯彩色：" + JSON.stringify(pal));
     // 2) 优先消费 D.person_colors / OCC_FULL.person_colors / EV.person_colors
     const S1 = clone(OVU);
     S1.person_colors = {AA1: "#2E7DD1", BB2: "#E06D2B", CC3: "#7C5CE0", DD4: "#169C72", EE5: "#D44A86"};
@@ -326,10 +326,31 @@ module.exports = function register(ctx) {
       ok(new Set(dynCols1).size === group.length && JSON.stringify(dynCols1) === JSON.stringify(dynCols2),
         `空快照动态兜底 ${group.join(",")} 应零撞色且稳定：` + JSON.stringify(dynCols1));
     }
-    // 4) buildPersonColorFallback 冲突迁移、旧色板迁移与旧灰排除
+    // 4) buildPersonColorFallback 冲突迁移、旧色板迁移与旧灰排除 + 18/24/30 人活跃优先与休眠复用
     const fb = run(O, `buildPersonColorFallback(["M1", "M2", "M3", "M4"], {M1: "#1D9E75", M2: "#139C6E", M3: "#888780", M4: "#D85A30"})`);
     ok(fb.M1 === "#139C6E" && fb.M2 !== "#139C6E" && fb.M3 !== "#888780" && fb.M4 === "#E86A17" && new Set([fb.M1, fb.M2, fb.M3, fb.M4]).size === 4,
-      "buildPersonColorFallback 应将旧色迁入新 12 色、修复同色冲突并迁出旧灰：" + JSON.stringify(fb));
+      "buildPersonColorFallback 应将旧色迁入新 24 色、修复同色冲突并迁出旧灰：" + JSON.stringify(fb));
+    const prioRes = run(O, `(() => {
+      const dorm12 = Array.from({length: 12}, (_, i) => "A_D" + String(i + 1).padStart(2, "0"));
+      const act6 = Array.from({length: 6}, (_, i) => "Z_A" + String(i + 1).padStart(2, "0"));
+      const ex12 = Object.fromEntries(dorm12.map((n, i) => [n, MEMBER_PALETTE[i]]));
+      const r18 = buildPersonColorFallback([...dorm12, ...act6], ex12, [], act6);
+      const p24 = Array.from({length: 24}, (_, i) => "M" + String(i + 1).padStart(2, "0"));
+      const r24 = buildPersonColorFallback(p24, null, [], p24.slice(18));
+      const dorm18 = Array.from({length: 18}, (_, i) => "A_D" + String(i + 1).padStart(2, "0"));
+      const act12 = Array.from({length: 12}, (_, i) => "Z_A" + String(i + 1).padStart(2, "0"));
+      const r30 = buildPersonColorFallback([...dorm18, ...act12], null, [], act12);
+      const prim = new Set(MEMBER_PALETTE.slice(0, 12));
+      return {
+        u18: new Set(Object.values(r18)).size,
+        act6Prim: act6.every(n => prim.has(r18[n])) && new Set(act6.map(n => r18[n])).size === 6,
+        u24: new Set(Object.values(r24)).size,
+        act12U: new Set(act12.map(n => r30[n])).size,
+        dormNoActHit: dorm18.every(n => !prim.has(r30[n])),
+      };
+    })()`);
+    ok(prioRes.u18 === 18 && prioRes.act6Prim && prioRes.u24 === 24 && prioRes.act12U === 12 && prioRes.dormNoActHit,
+      "24 色离线兜底应满足 18 人 6 活跃占前 12 主色、24 人 0 碰撞、30 人超容仅休眠复用：" + JSON.stringify(prioRes));
     // 5) 管理员算力池实时资源水位条（显存/CPU/内存）与顶部成员条统一走所属人主色，不与项目色分裂
     const PA = clone(OV);
     PA.person_colors = {OWNER: "#139C6E", PERSON3: "#E86A17"};

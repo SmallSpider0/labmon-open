@@ -4073,14 +4073,176 @@ def _collect_view_people(out: Mapping[str, Any]) -> tuple[set[str], set[str]]:
     return vis_people, vis_accounts
 
 
+_ACTIVE_OCC_WINDOW_S = 7 * 86400
+
+
+def active_people(
+    snap: Mapping[str, Any] | None,
+    *,
+    aliases: Mapping[str, str] | None = None,
+    project_people: Mapping[str, str | None] | None = None,
+) -> set[str]:
+    """统一收集当前活跃成员规范人名集合（唯一实现，#1266）：
+    包含有在跑/排队/推演、近 7 天占用（occ）或有当前活跃项目的成员，供 _base_people_context 与 overview.collect 共用。"""
+    if not isinstance(snap, Mapping):
+        return set()
+    from . import fleet as F
+
+    alias_cf = {
+        k.strip().casefold(): v.strip()
+        for k, v in (aliases or {}).items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+    }
+    proj_resolver = _ProjectPeople(cast(dict, snap))
+    proj_map = {str(k): v.strip() for k, v in (project_people or {}).items() if k and isinstance(v, str) and v.strip()}
+    active: set[str] = set()
+
+    def _add_p(val: Any) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s != F.ADMIN_PERSON and not s.startswith("账号 "):
+                _add_person_name(active, s)
+
+    def _add_acct(val: Any) -> None:
+        if isinstance(val, str) and (s := val.strip()):
+            _add_p(alias_cf.get(s.casefold(), s))
+
+    def _add_proj(pid: Any) -> None:
+        if not isinstance(pid, str) or not pid.strip():
+            return
+        ps = proj_map.get(pid)
+        if ps:
+            _add_p(ps)
+            return
+        resolved = proj_resolver.person(pid, admin=True)
+        if resolved:
+            _add_p(resolved)
+
+    # 1. 在跑 / 排队 / 外部进程 / 推演（主机视图）
+    for h in snap.get("hosts") or ():
+        if not isinstance(h, Mapping):
+            continue
+        st = h.get("status")
+        if not isinstance(st, Mapping):
+            continue
+        for key in ("running", "external", "waiting", "gpu_procs"):
+            rows = st.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                _add_p(row.get("person"))
+                _add_proj(row.get("project"))
+                pos = row.get("pos")
+                if isinstance(pos, Mapping):
+                    _add_p(pos.get("behind_person"))
+        plan = st.get("plan")
+        if isinstance(plan, Mapping):
+            for ln in plan.get("lanes") or ():
+                if isinstance(ln, Mapping):
+                    _add_p(ln.get("person"))
+                    _add_proj(ln.get("project"))
+        elif isinstance(plan, list):
+            for row in plan:
+                if isinstance(row, Mapping):
+                    _add_p(row.get("person"))
+                    _add_proj(row.get("project"))
+
+    # 2. 近 7 天占用（occ）
+    raw_gen = snap.get("generated")
+    cutoff = float(raw_gen) - _ACTIVE_OCC_WINDOW_S if isinstance(raw_gen, (int, float)) and not isinstance(raw_gen, bool) else None
+    occ = snap.get("occ")
+    if isinstance(occ, Mapping):
+        for rows in occ.values():
+            if not isinstance(rows, list):
+                continue
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    continue
+                t1 = r.get("t1")
+                if cutoff is not None and isinstance(t1, (int, float)) and not isinstance(t1, bool) and float(t1) < cutoff:
+                    continue
+                _add_p(r.get("person"))
+                _add_proj(r.get("p"))
+
+    # 3. 当前活跃（未归档）项目
+    for p in snap.get("projects") or ():
+        if not isinstance(p, Mapping):
+            continue
+        _add_p(p.get("person"))
+        if p.get("id"):
+            _add_proj(p.get("id"))
+        else:
+            _add_acct(p.get("owner"))
+
+    # 4. 调度卡中在跑 / 排队 / 仍有份额的项目
+    sched_obj = snap.get("sched")
+    if isinstance(sched_obj, Mapping):
+        for sp in sched_obj.get("projects") or ():
+            if not isinstance(sp, Mapping):
+                continue
+            if (
+                sp.get("gpu_active")
+                or (sp.get("cards") or 0) > 0
+                or (sp.get("queued") or 0) > 0
+                or (sp.get("waiting") or 0) > 0
+                or (sp.get("use") or 0) > 0
+            ):
+                _add_p(sp.get("person"))
+                _add_proj(sp.get("id"))
+
+    # 5. 共有算力池在跑 / 排队成员
+    pool_obj = snap.get("pool")
+    if isinstance(pool_obj, Mapping):
+        for p in pool_obj.get("pools") or ():
+            if not isinstance(p, Mapping):
+                continue
+            for r in p.get("user_stats") or ():
+                if isinstance(r, Mapping) and (
+                    r.get("active")
+                    or (r.get("running") or 0) > 0
+                    or (r.get("queued") or 0) > 0
+                    or (r.get("gpus") or 0) > 0
+                ):
+                    if isinstance(r.get("name"), str) and str(r.get("name")).strip():
+                        _add_p(r.get("name"))
+                    else:
+                        _add_acct(r.get("user"))
+            q = p.get("queue")
+            if isinstance(q, Mapping):
+                for w in q.get("items") or ():
+                    if isinstance(w, Mapping):
+                        _add_p(w.get("person"))
+                        _add_proj(w.get("project"))
+                        pos = w.get("pos")
+                        if isinstance(pos, Mapping):
+                            _add_p(pos.get("behind_person"))
+
+    # 6. 活跃 Colab 池成员
+    for cp in snap.get("colab_pools") or ():
+        if not isinstance(cp, Mapping):
+            continue
+        for ms in cp.get("member_stats") or ():
+            if isinstance(ms, Mapping) and (
+                ms.get("active")
+                or (ms.get("running") or 0) > 0
+                or (ms.get("queued") or 0) > 0
+            ):
+                _add_acct(ms.get("user"))
+
+    return active
+
+
 def _base_people_context(
     snap: Mapping[str, Any] | None = None,
     *,
     disk_colors: Mapping[str, Any] | None = None,
     extra_people: Iterable[str] = (),
     reserved_colors: Iterable[str] = (),
-) -> tuple[set[str], dict[str, str], Mapping[str, Any] | None, list[str]]:
-    """构造与查看者无关的全组稳定规范基线人名池、账号→人员别名表、共享盘已有色与手填项目占用色（唯一实现，#1251）。"""
+    project_people: Mapping[str, str | None] | None = None,
+) -> tuple[set[str], dict[str, str], Mapping[str, Any] | None, list[str], set[str]]:
+    """构造与查看者无关的全组稳定规范基线人名池、账号→人员别名表、共享盘已有色、手填项目占用色与当前活跃优先成员（唯一实现，#1251、#1266）。"""
     from . import fleet as F
 
     base: set[str] = set()
@@ -4104,6 +4266,7 @@ def _base_people_context(
     if isinstance(existing, Mapping):
         for k in existing:
             _add_person_name(base, k)
+    priority: set[str] = set()
     if isinstance(snap, Mapping):
         dk = snap.get("disk")
         if existing is None and isinstance(dk, Mapping):
@@ -4123,7 +4286,9 @@ def _base_people_context(
         for acct in snap_accounts:
             target = alias_cf.get(acct.casefold(), acct)
             _add_person_name(base, target)
-    return base, aliases, existing, reserved
+        priority = active_people(snap, aliases=aliases, project_people=project_people)
+        base |= priority
+    return base, aliases, existing, reserved, priority
 
 
 def resolve_all_person_colors(
@@ -4132,12 +4297,17 @@ def resolve_all_person_colors(
     disk_colors: Mapping[str, Any] | None = None,
     extra_people: Iterable[str] = (),
     reserved_colors: Iterable[str] = (),
+    project_people: Mapping[str, str | None] | None = None,
 ) -> dict[str, str]:
     """供 overview.collect 等内部全组协调使用的全量人员主色表（绝不直接下发普通用户，视图下发必须走 _build_person_colors 裁剪）。"""
-    base, aliases, existing, reserved = _base_people_context(
-        snap, disk_colors=disk_colors, extra_people=extra_people, reserved_colors=reserved_colors,
+    base, aliases, existing, reserved, priority = _base_people_context(
+        snap, disk_colors=disk_colors, extra_people=extra_people,
+        reserved_colors=reserved_colors, project_people=project_people,
     )
-    return resolve_person_colors(base, base, existing_colors=existing, aliases=aliases, reserved_colors=reserved)
+    return resolve_person_colors(
+        base, base, existing_colors=existing, aliases=aliases,
+        reserved_colors=reserved, priority_people=priority,
+    )
 
 
 def _build_person_colors(
@@ -4151,9 +4321,10 @@ def _build_person_colors(
     vis_a = {s for a in visible_accounts if isinstance(a, str) and (s := a.strip()) and s not in skip}
     if not vis_p and not vis_a:
         return {}
-    base, aliases, existing, reserved = _base_people_context(snap)
+    base, aliases, existing, reserved, priority = _base_people_context(snap)
     return resolve_person_colors(
-        base, vis_p, existing_colors=existing, aliases=aliases, visible_accounts=vis_a, reserved_colors=reserved,
+        base, vis_p, existing_colors=existing, aliases=aliases,
+        visible_accounts=vis_a, reserved_colors=reserved, priority_people=priority,
     )
 
 

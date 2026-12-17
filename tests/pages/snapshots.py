@@ -3830,11 +3830,12 @@ def project_colab_auto_sync():
 
 
 def _member_colors_palette():
-    """#1251：经后端唯一算法 resolve_person_colors / resolve_project_colors 协同生成 member_colors 预览色表（零旧色硬编码）。"""
+    """#1251/#1266：经后端唯一算法 resolve_person_colors / resolve_project_colors 协同生成 member_colors 预览色表（零旧色硬编码）。"""
     from labmon import config as CF
 
     base_people = ["BOSS", "Carol", "ME", "OWNER", "PERSON3"]
-    pcols = CF.resolve_person_colors(base_people, base_people)
+    active = ("Carol", "ME", "OWNER", "PERSON3")
+    pcols = CF.resolve_person_colors(base_people, base_people, priority_people=active)
     proj_rows = [{"id": "proj-a"}, {"id": "proj-b"}, {"id": "proj-member"}, {"id": "proj-carol"}]
     proj_people = {"proj-a": "OWNER", "proj-b": "BOSS", "proj-member": "PERSON3", "proj-carol": "Carol"}
     proj_cols = CF.resolve_project_colors(proj_rows, pcols, project_people=proj_people)
@@ -3937,7 +3938,7 @@ def overview_member_colors():
 
 
 def project_member_colors():
-    """#1251：项目页使用唯一 12 色高对比色板，主组锚定项目主色、其余计划项自动避开同屏成员色。"""
+    """#1251/#1266：项目页使用唯一 24 色高对比色板，主组锚定项目主色、其余计划项自动避开同屏成员色。"""
     import copy
     from labmon import config as CF
 

@@ -1678,9 +1678,11 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "archived": DB.attach_archived_totals(archived_rows()),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
             "hostcheck": HC.view(t),                  # 看板服务所在机的体检（#166）：总览的「看板服务」小卡；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
-    # 本轮共享盘更新与整份快照汇总完成后，再按最终 snap 统一协调项目色与人员色，保证与 users.view() 首次即 100% 一致且下轮不跳色（#1251）
+    # 本轮共享盘更新与整份快照汇总完成后，再按最终 snap 统一协调项目色与人员色（活跃成员优先占前 12 主色并回写共享盘落盘，
+    # 保证与 users.view() 首次即 100% 一致且下轮不跳色，#1251、#1266）
     seen_pids = list(dict.fromkeys(k for k in colors if k not in saved_colors))
-    person_colors = U.resolve_all_person_colors(snap=snap)
+    person_colors = U.resolve_all_person_colors(snap=snap, project_people=proj_people)
+    DK.sync_colors(disk, person_colors)
     active_ids = _sync_project_colors(saved_colors, projects, person_colors=person_colors, project_people=proj_people)
     colors.clear()
     colors.update(saved_colors)
