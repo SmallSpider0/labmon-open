@@ -1866,10 +1866,10 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- Colab 临时主机 -->
   <div class="algo" id="a-ephemeral">
     <h3>Colab 算力池与个人额度</h3>
-    <p class="prose">临时实例用个人额度，不占实验室份额。正式实验首选统一 Colab 池：池主本机 <code>labmon colab host</code> 自动抢卡、共享个人 Drive 目录并执行三段自动同步，成员 AI 用 <code>drive push</code>、<code>queue add</code>、<code>wait</code>、<code>drive fetch</code> 闭环跑实验；应急手工模式仍兼容 <code>launch worker</code> / <code>attach</code> / <code>relay</code>。</p>
+    <p class="prose">临时实例用个人额度，不占实验室份额。正式实验首选统一 Colab 池：池主本机 <code>labmon colab host</code> 自动抢卡、共享 Drive 目录并执行三段同步，看板安装版在空闲时自动升级，成员 AI 用 <code>drive push</code>、<code>queue add</code>、<code>wait</code>、<code>drive fetch</code> 闭环跑实验；应急手工模式仍兼容 <code>launch worker</code> / <code>attach</code> / <code>relay</code>。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：主力走统一 Colab 池，池主本机 colab host 体检 Drive 授权、自动共享与撤权个人目录、全自动执行开跑前拉取、运行中断点增量与结束后产物回传、按需防休眠、自动探测并发并下发统一 worker 与独立看门狗；成员 AI 经 drive push 与 drive fetch 闭环推拉，看板不中转文件，负责成员邀请确认、邮箱隔离、离线 3 分钟自动冻结、结果交付确认、CU 拆账与 labmon wait 唤醒">
+        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：主力走统一 Colab 池，池主本机 colab host 空闲升级、体检 Drive 授权、自动共享与撤权个人目录、全自动执行开跑前拉取、运行中断点增量与结束后产物回传、按需防休眠、自动探测并发并下发统一 worker 与独立看门狗；成员 AI 经 drive push 与 drive fetch 闭环推拉，看板不中转文件，负责成员邀请确认、邮箱隔离、离线 3 分钟自动冻结、结果交付确认、CU 拆账与 labmon wait 唤醒">
           <defs>
             <marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a13r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -1877,7 +1877,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="node-k" x="18" y="18" width="222" height="92" rx="6"/>
           <text class="t" x="32" y="42">主力：统一 Colab 池</text>
           <text class="s" x="32" y="62">自动三段同步 · 自动探测并发</text>
-          <text class="s" x="32" y="80">统一 worker · 按需防休眠</text>
+          <text class="s" x="32" y="80">按需防休眠 · 守护空闲升级</text>
           <text class="s" x="32" y="98">交付确认放行 · 断网独立止损</text>
 
           <rect class="node-o" x="18" y="120" width="222" height="54" rx="6"/>

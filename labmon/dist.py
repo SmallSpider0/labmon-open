@@ -424,6 +424,22 @@ def _install_win_entry(bin_dir: Path, cmd: Path) -> Path:
     return exe
 
 
+def fixed_entry() -> Path:
+    """系统服务跟随安装器维护的固定入口，保留软链本身。"""
+    folder = _data_root() / "bin"
+    if _is_win():
+        return _win_fixed_entry(folder) or folder / f"{NAME}.exe"
+    return folder / NAME
+
+
+def updated_executable(inst: Installed, commit: str) -> Path:
+    """换版前复核，避免跟随另一条并发命令切到不同版本。"""
+    executable = resolve_fixed(inst.fixed)
+    if executable.parent.parent.name != commit:
+        raise Unavailable("另一条命令已换了客户端版本，等下一轮再试")
+    return executable
+
+
 def resolve_fixed(fixed: Path) -> Path:
     """解析固定命令入口对应的实际可执行文件（POSIX 软链 / Windows 原生 .exe 或回退 .cmd 统一返回 versions/<commit>/{bin,Scripts}/labmon）。"""
     if fixed.is_symlink():
@@ -790,11 +806,7 @@ def ensure_skill(*, force: bool = False) -> list[str]:
             cur = _venv_root(HERE)
             if cur is None:
                 return []
-            if _is_win():
-                shim = _win_fixed_entry(root / "bin")
-                if shim is None or resolve_fixed(shim).parent.parent != cur:
-                    return []
-            elif resolve_fixed(root / "bin" / NAME).parent.parent != cur:
+            if resolve_fixed(fixed_entry()).parent.parent != cur:
                 return []
             return _link_skill(skill_of(HERE), force=force)
     except (OSError, IndexError):
@@ -811,7 +823,7 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
     versions = root / "versions"
     versions.mkdir(parents=True, exist_ok=True)
     win = _is_win()
-    fixed = root / "bin" / (f"{NAME}.exe" if win else NAME)
+    fixed = fixed_entry()
     short_path = fixed if win else (home / ".local/bin" / NAME)
     fixed.parent.mkdir(parents=True, exist_ok=True)
     short_path.parent.mkdir(parents=True, exist_ok=True)
@@ -890,6 +902,16 @@ def hold_version() -> None:
         fh.close()
         return
     _HOLD = (fh, tok)
+
+
+def release_version() -> None:
+    """Windows 启动后继进程前释放本版 ready 共享锁。POSIX 由 exec 自动关闭。"""
+    global _HOLD
+    if _HOLD is not None:
+        fh, token = _HOLD
+        _HOLD = None
+        with fh:
+            osutil.unlock_file(token)
 
 
 def _prune(versions: Path, keep: set[str | None]) -> None:
@@ -1482,7 +1504,7 @@ try:
         print(f"[labmon] {{note}}")
     c = Path.home() / ".config/labmon"
     c.mkdir(parents=True, exist_ok=True)
-    with (c / ".client-install.lock").open("a") as lock:
+    with (c / ".client-install.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         ca = sys.argv[3]
         if ca:
