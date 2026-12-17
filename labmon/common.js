@@ -3166,6 +3166,11 @@ function hostGpuCards(h, opts = {}) {
       label = "排空留卡";
       bg = "var(--warn)";
       detailLines = [holdNote + (hasKa ? "（保活运行中）" : "")];
+    } else if (st.info.gpus_stale) {
+      state = "ext";
+      label = "采样失败";
+      bg = "var(--muted)";
+      detailLines = ["显存沿用上次采样，暂不计入可调度空卡"];
     } else if (hasKa) {
       state = "ka";
       label = "保活";

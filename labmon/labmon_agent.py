@@ -3846,6 +3846,15 @@ class EphemeralAgent(LabmonAgent):
         """完整临时 Agent 运行闭环：注册 →（预颁发令牌先同步一次拉取完整 sched.json，未成功前绝不拉起 worker）→ 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
         guard_t0 = time.monotonic()
         guard_box: List[Optional[dict]] = [_parent_guard_from_env(self.worker_home, now=guard_t0)]
+
+        def guard_stopped() -> bool:
+            why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
+            if not why:
+                return False
+            _log("临时 Agent 守卫退出：%s" % why)
+            self.stop()
+            return True
+
         pre_registered = self._registered
         self.register()
         if pre_registered:
@@ -3858,10 +3867,7 @@ class EphemeralAgent(LabmonAgent):
                 # 同步成功前绝不拉起本地 worker，防止网络超时或 5xx 绕过暂停约束抢跑任务（#739、#851）
                 pre_backoff = 1.0
                 while not self._stop.is_set() and not self._remote_stop.is_set():
-                    guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
-                    if guard_why:
-                        _log("临时 Agent 守卫退出：%s" % guard_why)
-                        self.stop()
+                    if guard_stopped():
                         break
                     ok_pre, code_pre = False, 0
                     try:
@@ -3883,10 +3889,7 @@ class EphemeralAgent(LabmonAgent):
                     if has_guard:
                         wait_end = time.monotonic() + pre_backoff
                         while not self._stop.is_set() and not self._remote_stop.is_set():
-                            guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
-                            if guard_why:
-                                _log("临时 Agent 守卫退出：%s" % guard_why)
-                                self.stop()
+                            if guard_stopped():
                                 break
                             rem_w = wait_end - time.monotonic()
                             if rem_w <= 0.0:
@@ -3909,6 +3912,8 @@ class EphemeralAgent(LabmonAgent):
             # worker 异步写首份状态，最多等两秒，停止信号可随时打断。
             status_path = os.path.join(self._host_dir(), "status.json")
             for _ in range(20):
+                if guard_stopped():
+                    return 0
                 if os.path.isfile(status_path):
                     break
                 if self._remote_stop.is_set() or self._stop.wait(0.1):
@@ -3930,10 +3935,7 @@ class EphemeralAgent(LabmonAgent):
                 self._next_sync_mono = time.monotonic() + backoff
                 backoff = min(30.0, backoff * 2.0)
             while not auth_failed and not self._stop.is_set() and not self._remote_stop.is_set():
-                guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
-                if guard_why:
-                    _log("临时 Agent 守卫退出：%s" % guard_why)
-                    self.stop()
+                if guard_stopped():
                     break
                 if self._check_lifecycle():
                     break
@@ -3944,10 +3946,7 @@ class EphemeralAgent(LabmonAgent):
                 self._wake_sync.clear()
                 if self._stop.is_set() or self._remote_stop.is_set():
                     break
-                guard_why = _poll_parent_guard(guard_box, self.worker_home, guard_t0)
-                if guard_why:
-                    _log("临时 Agent 守卫退出：%s" % guard_why)
-                    self.stop()
+                if guard_stopped():
                     break
                 if self._check_lifecycle():
                     break

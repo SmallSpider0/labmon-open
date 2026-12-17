@@ -28,7 +28,7 @@ from .records import tell
 from .state import load_json, read_rows_since, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
-from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
+from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
 
 if TYPE_CHECKING:
     _GpuSegment = tuple[float, float, str, float]  # 起止秒、成员键、等效卡数
@@ -490,7 +490,7 @@ def tell_removed(old_pool: dict, *, old_pools: dict[str, dict] | None = None) ->
 
 def _host_gpu_card_flags(st: dict) -> dict:
     """提取一台在线主机每张物理卡的阻塞/留卡/独占/外部占用集合（_free_gpu_count、_card_sched_free_mb 与 _pool_next_free_ts 共用唯一实现，#1151）。"""
-    gs = (st.get("info") or {}).get("gpus") or []
+    gs = admission_info(st.get("info") or {}).get("gpus") or []
     room = cast(dict, st.get("room")) if isinstance(st.get("room"), dict) else {}
     owner_raw = room.get("owner")
     owner_vals = owner_raw.keys() if isinstance(owner_raw, dict) else (owner_raw or ())

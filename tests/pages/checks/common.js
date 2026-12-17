@@ -914,6 +914,9 @@ module.exports = function register(ctx) {
     const dBal = run(C, `vramDistInfo({vram: 28672, vram_by: {"0": 14336, "1": 14336}})`);
     ok(dBal && dBal.unbalanced === false, "14G vs 14G 不应误报不均衡");
     // 终审回归（PR #911）：room.owner（借用冷静期对方刚退暂停放行）与 keepalive.stuck 卡均必须排除出 summary.avail，不得误算为空闲可调度
+    const staleRes = run(C, `hostGpuCards({status: {info: {gpus_stale: true,
+      gpus: [{i: 0, uuid: "G0", total: 40960, used: 0, util: null}]}}})`);
+    ok(staleRes.summary.total === 1 && staleRes.summary.avail === 0, "采样失败保留卡槽，旧卡不能计入空闲");
     const ownerRes = run(C, `hostGpuCards({
       id: "brw-quiet",
       status: {

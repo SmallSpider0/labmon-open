@@ -2274,7 +2274,7 @@ def cpu_line(st):
         unit = "本机" if info.get("os") in ("darwin", "windows") else "容器"
         return "CPU：%s没设配额，不按核记账" % unit + ("（%s）" % host if host else "")
     cap = room.get("cpu_cap") or _M.cpu_cap(q, info.get("cpu_quota_src"))
-    cards = info.get("gpus") or ()
+    cards = _P.admission_info(info).get("gpus") or ()
     rsv = gpu_cpu_reserve(cards, cap)
     run = [j for j in st.get("running") or [] if (j.get("acct") or {}).get("cpu")]
     used = sum(j["acct"]["cpu"] for j in run)
@@ -2511,7 +2511,7 @@ class SchedMixin:
         for st in (self.peer_st or {}).values():
             info, room = st.get("info") or {}, st.get("room") or {}
             cap = room.get("cpu_cap") if room.get("cpu_cap") is not None else _M.cpu_cap(info.get("cpu_quota"), info.get("cpu_quota_src"))
-            rows.extend(live_cpu_rows(st.get("running") or (), cap, info.get("gpus") or ()))
+            rows.extend(live_cpu_rows(st.get("running") or (), cap, _P.admission_info(info).get("gpus") or ()))
         return rows
 
     def ram_shrink_off_reason(self, now=None):
@@ -2669,7 +2669,7 @@ class SchedMixin:
         holds 就是 excl_hold 本身：place 在里面留卡、清卡；gholds 同理是成组留的资源 gang_hold。"""
         now = _C.time.time() if now is None else now
         m = self.info.get("mem") or {}
-        info = {g["uuid"]: g for g in self.info.get("gpus") or []}
+        info = {g["uuid"]: g for g in _P.admission_info(self.info).get("gpus") or []}
         if gpus is None:
             gpus = [(g["i"], g["uuid"], g["free"]) for g in info.values()]
         shares = self.live_cards()

@@ -288,6 +288,16 @@ def gpu_table(mps_vram_gb=None, mem=None, *, distinguish_error=False):
     return None if distinguish_error and (not ok or raw) else []
 
 
+def sample_gpu_table(mps_vram_gb):
+    """采样失败返回 None。旧版采样函数只返回列表，空表也视为成功。"""
+    try:
+        return gpu_table(distinguish_error=True, mps_vram_gb=mps_vram_gb)
+    except TypeError as exc:
+        if "unexpected keyword argument 'distinguish_error'" not in str(exc):
+            raise
+        return gpu_table() if mps_vram_gb is None else gpu_table(mps_vram_gb=mps_vram_gb)
+
+
 def query_gpus(mps_vram_gb=None):
     """[(序号, UUID, 空闲 MB)]。"""
     return [(g["i"], g["uuid"], g["free"]) for g in gpu_table(mps_vram_gb=mps_vram_gb)]

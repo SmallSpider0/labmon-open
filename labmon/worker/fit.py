@@ -41,7 +41,7 @@ def fit_snapshot(st):
     room、cpu_room 是 labmon 全停时能给的（room 加回在跑的记账：ram_need、cpu_need 按它封顶）；tag 上限照 limits；对方超出预留与有停不了保活的卡
     照 room.owner 不放（旧 worker 没写为空）。独占任务留着的卡、成组成员留着的资源照 room.holds、room.gholds 还原（place 按它们挡、按留到的时刻许回填，
     同真放行；旧 worker 没写为空，#592）。"""
-    room, info = st.get("room") or {}, st.get("info") or {}
+    room, info = st.get("room") or {}, _P.admission_info(st.get("info") or {})
     ka_st = st.get("keepalive") or {}
     ka_stuck = ka_st.get("stuck")
     ka_ctl = ka_st.get("ctl", True)
@@ -98,7 +98,7 @@ class FitHost:
 
     def __init__(self, host, st, hist, eta, resets=None):
         self.host, self.st, self.hist, self.eta, self.resets = host, st, hist, eta, resets
-        self.info, self.ovr = st.get("info") or {}, st.get("overrides") or []
+        self.info, self.ovr = _P.admission_info(st.get("info") or {}), st.get("overrides") or []
         self.view = _FitView(_C.Paths(host), self.info, bool(st.get("standalone")))
         self.pol = self.view.policy()
         self.allowed = _P.allowed_projects(self.pol, os.environ.get("LABMON_RESTRICT_PROJECTS") == "1")
