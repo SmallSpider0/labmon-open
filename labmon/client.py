@@ -50,6 +50,7 @@ if TYPE_CHECKING:
         ctx: ssl.SSLContext | None
 
 PATIENCE = 15        # 一次性命令连不上最多再试这么久（秒），之后退出码 2
+UPDATE_RETRY_S = 300  # wait 与供给端自动更新的尝试间隔
 BACKOFF_MAX = 15     # 退避最长一次
 NOT_SENT = (502, 503)          # 网关说后端不在、服务说忙：请求没进到看板的处理，会改东西的也能重试
 RETRY = (502, 503, 504)        # 做两遍也没事的请求：这几个都重试
@@ -522,16 +523,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _download_wheel() -> tuple[str, bytes, str]:
+def _download_wheel(source: tuple[str, Iterable[_Server]] | None = None) -> tuple[str, bytes, str]:
     """从首个能用的入口读取更新包。备用入口回 409 standby 时接着试。"""
     global _LAST_SERVER
     _LAST_SERVER = None
     try:
-        srvs = servers()
+        if source is None:
+            srvs = servers()
+            tok = token()
+        else:
+            tok, srvs = source
     except (config.ConfigError, OSError) as e:
         raise Failed(0, str(e)) from e
     why = []
-    tok = token()
     for srv in srvs:
         req = urllib.request.Request(srv["url"] + "/api/client/wheel", headers={HEADER: dist.version()})
         if tok:
@@ -555,14 +559,16 @@ def _download_wheel() -> tuple[str, bytes, str]:
     raise Unreachable("取不到客户端（试过 " + "；".join(why) + "）" + ca_hint(why))
 
 
-def install_update(expected: str | None = None, auto: bool = False, *, force_skill: bool = False) -> tuple[str, dist.Installed | None]:
-    """从看板安装更新包。自动更新时下载必须与刚收到的主看板响应同一版本。已是这一版时回 None（labmon update、wait 共用）。
+def install_update(expected: str | None = None, auto: bool = False, *, force_skill: bool = False,
+                   source: tuple[str, Iterable[_Server]] | None = None) -> tuple[str, dist.Installed | None]:
+    """从看板安装更新包。自动更新时下载必须与刚收到的主看板响应同一版本。已是这一版时回 None（labmon update、wait、供给端共用）。
+    source 同时指定令牌和可信入口，供给端不得回退读取普通用户令牌。
     auto（wait 的自动更新）：这一版最近装不上、还没到再试的时候（dist.failed_wait），不下载、抛 Unavailable（#18）。装不上记下、装成清掉。"""
     global _LAST_SERVER
     _LAST_SERVER = None
     if auto and (why := dist.failed_wait(expected)):
         raise dist.Unavailable(why)
-    name, data, commit = _download_wheel()
+    name, data, commit = _download_wheel(source) if source is not None else _download_wheel()
     if expected and commit != expected:
         raise dist.Unavailable("下载的版本与刚收到的看板版本不同，等下一轮再试")
     if commit == dist.version():

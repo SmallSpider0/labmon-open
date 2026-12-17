@@ -670,7 +670,7 @@ def _sync(cfg_path: str) -> dict:
 
 
 WAIT_RESUME = "_LABMON_WAIT_RESUME"
-WAIT_UPDATE_RETRY_S = 300
+WAIT_UPDATE_RETRY_S = client.UPDATE_RETRY_S
 WAIT_OFFLINE_MAX_S = 3600   # wait 连着连不上看板这么久才退出一次（#154）；过了 stale_limit 只提示一次、接着退避重试
 WAIT_JOB_BRIEF_N = 5        # wait --job 超过这么多任务时改打单行汇总 + 仅列变动/异常项（#200）
 _WAIT_JOB_ST = (("queued", "排队"), ("running", "运行"), ("done", "成功"), ("failed", "失败"),
@@ -749,9 +749,7 @@ def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict
         got, inst = client.install_update(commit, auto=True)
         if inst is None:
             return None
-        executable = dist.resolve_fixed(inst.fixed)
-        if executable.parent.parent.name != got:
-            raise dist.Unavailable("另一条命令已换了客户端版本，等下一轮再试")
+        executable = dist.updated_executable(inst, got)
         env = dict(os.environ)
         resume = {"config": cfg_path, "jobs": jobs, "watch": watch}
         if wid:

@@ -1657,7 +1657,10 @@ class Handler(BaseHTTPRequestHandler):
             except U.Denied as x:
                 self._json(x.code, {"error": x.msg})
                 return False
-        if r.scope == PROVIDER:
+        # 供给端仅可额外下载 wheel。普通用户仍按原 read 权限鉴权。
+        provider_wheel = (self.command == "GET" and path == "/api/client/wheel"
+                          and self.headers.get("Authorization", "").strip().partition(" ")[2].strip().startswith(AG.PROVIDER_TOKEN_PREFIX))
+        if r.scope == PROVIDER or provider_wheel:
             if self._standby(path):
                 return False
             if path in ("/api/colab/provider/heartbeat", "/api/colab/provider/ack") and self.command == "POST":
@@ -2842,7 +2845,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(503, {"error": f"打包 worker 代码失败：{x}"})
         return self._json(200, out)
 
-    def _get_client(self, who: U.Ident, path: str) -> None:
+    def _get_client(self, who: U.Ident | AG.ProviderIdent, path: str) -> None:
         return self._client(path.rsplit("/", 1)[-1])
 
     def _get_external_candidates(self, who: U.Ident, path: str) -> None:
@@ -4259,10 +4262,15 @@ class Handler(BaseHTTPRequestHandler):
         self.board.overview.wake.set()
         return self._json(200, res)
 
+    def _client_version(self) -> tuple[str | None, str | None]:
+        running = DP.RUNNING["commit"]
+        return running, DI.client_status(self.headers.get(CLIENT_HEADER), running, self.board.min_client_commit)
+
     def _api_colab_provider_heartbeat(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
         res = CLP.handle_provider_heartbeat(who.pool_id, body, provider_id=who.provider_id)
         self.board.overview.wake.set()
-        return self._json(200, res)
+        running, status = self._client_version()
+        return self._json(200, {**res, "commit": running, "client_status": status})
 
     def _api_colab_provider_ack(self, act: str, body: dict, who: AG.ProviderIdent) -> None:
         res = CLP.handle_provider_ack(who.pool_id, body, provider_id=who.provider_id)
@@ -4493,9 +4501,8 @@ class Handler(BaseHTTPRequestHandler):
         def send_resp(res: WT.WaitResult) -> None:
             nonlocal delivered
             delivered = True
-            running = DP.RUNNING["commit"]
+            running, status = self._client_version()
             cli = self.headers.get(CLIENT_HEADER)
-            status = DI.client_status(cli, running, self.board.min_client_commit)
             extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
             b_urls = self._board_urls_info()
             pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}

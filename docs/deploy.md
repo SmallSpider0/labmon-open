@@ -360,6 +360,7 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
    ```
    - **macOS**：写入 `~/Library/LaunchAgents/com.labmon.colab-host.<slug>.plist`，直接运行守护进程（不再永久外包 `caffeinate -s`）；守护内部仅在存在活跃托管会话或在途动作期间按需拉起 `/usr/bin/caffeinate -i -s -w <守护PID>`，确认无活跃卡后立即回收；安装重载 `launchctl bootstrap` 遇 exit 5/EIO 短暂竞态自动按 0.25/0.5/1/2 秒重试并核对已加载；守护按 5 秒缓存动态刷新系统代理并将看板入口并入 `NO_PROXY`；日志在 `~/Library/Logs/labmon-colab-host-<slug>.log`。
    - **Linux / WSL**：写入 `~/.config/systemd/user/labmon-colab-host-<slug>.service`（开机自启需开启 `loginctl enable-linger`）；日志在 `<状态根>/colab-host-<slug>.log`。
+   - 看板安装版支持[空闲自动升级与旧服务迁移](colab-pool.md)。Windows 用固定入口运行 `colab host run`，可配合任务计划使用。
    - **半断网止损参数**：`--offline-stop-s`（默认 `1500` 秒，即 25 分钟，`run` 与 `install` 均支持）控制看板连续不可达且 Google 仍可达时，本机守护进入自主止损的等待阈值（空闲且结果安全立即停卡，运行中任务等待完成或满 3600 秒硬上限进入结果保护）；本机彻底离线后由 VM 独立看门狗（`colab_vm_guard.py`）接力兜底释放。
    - **Drive 授权与参数边界**：`google-colab-cli` 只负责 Colab 算力运行时，Google Drive 全部能力（池目录共享/撤权、远端 VM 全自动三段同步与池空间摘要）统一走纯 Python `labmon colab drive-login`（两级桌面 OAuth Client ID：优先本机 `~/.config/labmon/drive_oauth_client.json`，缺失则自动拉取管理员在看板 `#/colab` 配置的团队桌面 OAuth 客户端，个人 `refresh_token` 仅以 `0600` 保存在 `~/.config/labmon/drive_oauth.json`，绝不上传看板、绝不下发 VM）+ `labmon colab drive-setup --pool colab:<你的账号>` 一步到位；`--pool-root` 指定共享池 Drive 根目录（默认 `labmon_pool`）。若旧端需手动兼容收尾保护，也可在看板 `#/colab` 本池「编辑」→「高级策略」勾选「切单/释卡前要求确认 Google Drive 同步完成」（或调用 `POST /api/colab/pools/colab:<你的账号>/config` 传入 `{"require_drive_sync": true}`）；仅应急补传时使用 `labmon colab drive push-out`（统一池租约 `LABMON_OUT_DIR` 是与 `work/` 平级的 `out/` 而非默认 `<base-dir>/output`，须显式传 `--out-dir <租约out目录>`、`--log <日志路径>`、`--ckpt-dir <租约ckpt目录>`、`--run-id <instance_id>` 与 `--attempt-id <attempt_id>`）。
    - 明文令牌仅经 `0600` 权限 `--token-file` 读取，不进入 plist / systemd 单元命令行参数。
@@ -369,4 +370,5 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
    labmon colab host run --pool colab:<你的账号> --once
    labmon colab host uninstall --pool colab:<你的账号>
    ```
+   - 同一池只能运行一个守护。调试前确认该池的常驻服务已停，`--once` 不自动升级。
    - 守护休眠唤醒、网络恢复或重启后先打断旧长轮询、冲刷未确认 ACK 并轻量只读核对 `colab sessions`（不顺带扫 Drive）再恢复领单，定期同步 `colab usage` 与可选池 Drive 空间摘要，执行低频 kernel 保活与两阶段 `colab stop` 确权释放，且绝不触碰非托管、其他池或未收编的个人手工会话。

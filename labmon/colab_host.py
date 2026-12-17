@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import platform as PYPLAT
@@ -48,7 +49,8 @@ from . import colabpool as CLP
 from . import ephemeral as EP
 from . import labmon_ephemeral as LE
 from . import service as SV
-from . import util
+from . import config, dist, util
+from .worker import osutil
 from . import workerctl as W
 from .state import state_root, write_atomic
 
@@ -625,6 +627,14 @@ class BoardTransport:
         self.poll = HG.PollConnection()
         self.on_result = None
 
+    def update_servers(self):
+        """只用守护已配置的入口和对应证书，先试刚成功的入口。"""
+        start = self._idx
+        for step in range(len(self.urls)):
+            idx = (start + step) % len(self.urls)
+            url = self.urls[idx]
+            yield {"url": url, "ctx": self._ssl_ctx(idx, url)}
+
     def cancel_poll(self, *, generation):
         self.poll.cancel(generation)
 
@@ -656,6 +666,7 @@ class BoardTransport:
         url = base + path
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         headers = {
+            CL.HEADER: dist.version(),
             "Authorization": f"Bearer {self.token}",
             "Accept": "application/json",
             "User-Agent": f"labmon-colab-host/{HOST_VERSION}",
@@ -665,7 +676,7 @@ class BoardTransport:
         if poll_generation is not None:
             return self.poll.request(url, headers, self._ssl_ctx(idx, url), timeout, poll_generation)
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        opener = CL.opener(self._ssl_ctx(idx, url))
+        opener = CL.opener(self._ssl_ctx(idx, url), CL._NoRedirect())
         try:
             with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
@@ -737,6 +748,11 @@ class BoardTransport:
 # 供给侧本机常驻守护核心（重连对账、领单闭环、用量/Drive 同步、低频保活、两阶段停卡）
 # ==============================================================================
 
+def _instance_lock(path: Path):
+    # 独立锁文件不随状态 JSON 原子替换。文件描述符默认不可继承，exec 成功时内核关锁。
+    return osutil.file_lock(path.with_suffix(".lock"), nonblocking=True)
+
+
 class ColabHostDaemon:
     """Colab 池供给侧本机常驻守护。支持离线合成 Runner + HttpRequester + 确定性时钟单测。"""
 
@@ -786,6 +802,13 @@ class ColabHostDaemon:
         self.auto_sync = AutoSync(self)
         self._drive_queue = queue.Queue(maxsize=1)
         self._drive_busy = threading.Lock()
+        self._instance: contextlib.ExitStack | None = None
+        self._work_gate = threading.Lock()
+        self._background_jobs = 0
+        self._poll_busy = False
+        self._retry_update_at = 0.0
+        self._update_thread: threading.Thread | None = None
+        self._update_ready: tuple[str, dist.Installed] | None = None
         self.clock = clock
         self.sleep = sleep
         self.stop_ev = threading.Event()
@@ -808,6 +831,109 @@ class ColabHostDaemon:
         self._cli_version_info: dict[str, Any] | None = self.state.colab_cli()
         self._last_cli_version_check = 0.0
         self._pool_members: list[str] = [CLP.colab_pool_owner(self.pool_id) or ""]
+
+    @contextlib.contextmanager
+    def _background(self):
+        """后台各链路并发工作，只在登记、注销和空闲换版时互斥。"""
+        with self._work_gate:
+            self._background_jobs += 1
+        try:
+            yield not self.stop_ev.is_set()
+        finally:
+            with self._work_gate:
+                self._background_jobs -= 1
+
+    def _update_idle(self) -> bool:
+        return (self.reconciled and not self.stop_ev.is_set() and not self.recovery.pending.is_set()
+                and not self._background_jobs and not self._drive_busy.locked() and self._drive_queue.empty()
+                and not (self._offline_check and self._offline_check.is_alive())
+                and not self.auto_sync.active and not self.state.inflight_items()
+                and not self.state.pending_ack_items() and not self.state.pending_ack_items(drive=True))
+
+    def _update_failed(self, commit: str, stage: str, exc: Exception) -> None:
+        # 安装器已登记安装失败。网络与切换错误只记类别，不把入口或凭据写入冷却文件。
+        reason = f"供给端{stage}失败（{type(exc).__name__}）"
+        try:
+            if not dist.failed_wait(commit):
+                dist.note_failure(commit, dist.Unavailable(reason))
+        except OSError:
+            _host_log("自动升级冷却记录不可写，按进程内间隔重试")
+        _host_log(f"labmon {dist.short(commit)} {reason}，冷却后重试")
+
+    def _install_update(self, commit: str) -> None:
+        """独立安装，不占用心跳、保活与保护巡检的锁。只有主循环能切换进程。"""
+        try:
+            if self.stop_ev.is_set() or dist.failed_wait(commit):
+                return
+            source = self.transport.token, self.transport.update_servers()
+            got, inst = CL.install_update(commit, auto=True, source=source)
+            if inst is not None and not self.stop_ev.is_set():
+                self._update_ready = got, inst
+        except Exception as exc:
+            self._update_failed(commit, "下载或安装", exc)
+
+    def _try_update(self, response: Mapping[str, Any]) -> None:
+        """主循环在完整心跳末尾串行调度，安装线程结束后才读取结果。"""
+        commit = response.get("commit")
+        if (self._instance is None or response.get("ok") is not True or not response.get("reconcile_accepted", True)
+                or response.get("duplicate_sample") or response.get("stale_sample")
+                or response.get("client_status") not in ("outdated", "below_minimum")
+                or not isinstance(commit, str) or not config.COMMIT_RE.fullmatch(commit)
+                or not dist.installed() or commit == dist.version() or not self._update_idle()
+                or (self._update_thread and self._update_thread.is_alive())):
+            return
+        if self._update_ready is None or self._update_ready[0] != commit:
+            if time.monotonic() < self._retry_update_at:
+                return
+            self._retry_update_at = time.monotonic() + CL.UPDATE_RETRY_S
+            self._update_ready = None
+            thread = threading.Thread(target=self._install_update, args=(commit,), name="colab-update", daemon=True)
+            try:
+                thread.start()
+                self._update_thread = thread
+            except RuntimeError as exc:
+                self._update_failed(commit, "启动安装线程", exc)
+            return
+
+        # 安装期间照常接单。只在目标仍匹配、且没有新工作时封住入口切换。
+        try:
+            with self._work_gate, self.auto_sync.lock:
+                if not self._update_idle():
+                    return
+                _, inst = self._update_ready
+                self._update_ready = None
+                executable = dist.updated_executable(inst, commit)
+                self.inhibitor.close()
+                _host_log(f"已安装 labmon {dist.short(commit)}，正在切换供给端")
+                if not self.stop_ev.is_set():
+                    self._restart(inst, executable, self._instance)
+        except Exception as exc:
+            self._update_failed(commit, "切换入口", exc)
+
+    def _restart(self, inst: dist.Installed, executable: Path, instance: contextlib.ExitStack) -> None:
+        args = list(sys.argv[1:])
+        env = dict(os.environ)
+        # 前台显式传入的令牌仅经环境交接，服务安装的 --token-file 原样保留。
+        for i in reversed(range(len(args))):
+            if args[i] == "--token" or args[i].startswith("--token="):
+                env["LABMON_COLAB_HOST_TOKEN"] = self.transport.token
+                del args[i:i + (2 if args[i] == "--token" else 1)]
+        if not dist._is_win():
+            os.execve(executable, [str(inst.fixed), *args], env)
+            return
+        dist.release_version()
+        instance.close()
+        try:
+            subprocess.Popen([str(executable), *args], env=env, close_fds=True)
+        except Exception:
+            dist.hold_version()
+            try:
+                instance.enter_context(_instance_lock(self.state.path))
+            except OSError:
+                self.stop_ev.set()
+                _host_log("无法重新取得本池单实例锁，停止接单")
+            raise
+        self.stop_ev.set()
 
     def _observe_board(self, code, valid):
         self.watchdog.observe_board(ok=valid, mono=time.monotonic())
@@ -1056,6 +1182,7 @@ class ColabHostDaemon:
         sessions_error: str | None = None,
         include_usage: bool = False,
         reconciling: bool = False,
+        check_update: bool = False,
         sample_id: str | None = None,
         sample_seq: int | None = None,
         observed_at: float | None = None,
@@ -1070,6 +1197,7 @@ class ColabHostDaemon:
             if usage_due:
                 self._stats_wake.set()
         with self._hb_lock:
+            check_update = check_update and self._update_idle()
             eff_ok = sessions_ok
             eff_err = sessions_error
             eff_sid = sample_id
@@ -1146,7 +1274,9 @@ class ColabHostDaemon:
                             self._pending_drive_summary = None
                     if isinstance(resp.get("pool_members"), list):
                         self._pool_members = [str(m) for m in resp["pool_members"] if m]
-            return code, resp
+        if check_update and code == 200 and body["sessions_complete"]:
+            self._try_update(resp)
+        return code, resp
 
     def reconcile_on_startup(self) -> dict[str, Any]:
         """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`（采样时刻即刻固化，执行过停卡等变更则强制重采新快照，P0-V03/P1-V10）。"""
@@ -1619,26 +1749,29 @@ class ColabHostDaemon:
         while not self.stop_ev.wait(2):
             now = time.monotonic()
             try:
-                if self.recovery.observe_clocks(self.clock(), now):
-                    CC.invalidate_proxy_cache()
-                interfaces = tuple(socket.if_nameindex())
-                if network is not None and network != interfaces:
-                    self.recovery.request_recovery("网络接口变化")
-                    CC.invalidate_proxy_cache()
-                network = interfaces
-                if self.recovery.pending.is_set():
-                    self.reconciled = False
-                sessions = self.state.managed_sessions()
-                if self.runner is CC.transport:
-                    active = set(sessions) if self._live_names is None else self._live_names.intersection(sessions)
-                    self.inhibitor.update(len(active) + len(self.state.inflight_items()))
-                if self.watchdog.offline_since is not None and now - last >= 15:
-                    self.state.save_outage(now - self.watchdog.offline_since)
-                    last = now
-                    if self.watchdog.due(now) and not (self._offline_check and self._offline_check.is_alive()):
-                        self._offline_check = threading.Thread(target=self._autonomous_stop, args=(sessions,),
-                                                               name="colab-offline", daemon=True)
-                        self._offline_check.start()
+                with self._background() as running:
+                    if not running:
+                        return
+                    if self.recovery.observe_clocks(self.clock(), now):
+                        CC.invalidate_proxy_cache()
+                    interfaces = tuple(socket.if_nameindex())
+                    if network is not None and network != interfaces:
+                        self.recovery.request_recovery("网络接口变化")
+                        CC.invalidate_proxy_cache()
+                    network = interfaces
+                    if self.recovery.pending.is_set():
+                        self.reconciled = False
+                    sessions = self.state.managed_sessions()
+                    if self.runner is CC.transport:
+                        active = set(sessions) if self._live_names is None else self._live_names.intersection(sessions)
+                        self.inhibitor.update(len(active) + len(self.state.inflight_items()))
+                    if self.watchdog.offline_since is not None and now - last >= 15:
+                        self.state.save_outage(now - self.watchdog.offline_since)
+                        last = now
+                        if self.watchdog.due(now) and not (self._offline_check and self._offline_check.is_alive()):
+                            self._offline_check = threading.Thread(target=self._autonomous_stop, args=(sessions,),
+                                                                   name="colab-offline", daemon=True)
+                            self._offline_check.start()
             except (OSError, ValueError, CR.ProbeError):
                 _host_log("本机保护巡检未完成，等待下一次复核")
 
@@ -1942,13 +2075,16 @@ class ColabHostDaemon:
         while not self.stop_ev.is_set():
             try:
                 from .state import file_sig
-                self._flush_pending_acks(drive=True)
-                if time.monotonic() >= due or file_sig(self.sharing.path) != signature:
-                    report = self.sharing.probe()
-                    self.state.drive_probe(report)
-                    signature = file_sig(self.sharing.path)
-                    failures = 0 if report["drive_share_ready"] else failures+1
-                    due = time.monotonic() + (1800 if not failures else min(900, 30*2**min(failures-1, 5)))
+                with self._background() as running:
+                    if not running:
+                        return
+                    self._flush_pending_acks(drive=True)
+                    if time.monotonic() >= due or file_sig(self.sharing.path) != signature:
+                        report = self.sharing.probe()
+                        self.state.drive_probe(report)
+                        signature = file_sig(self.sharing.path)
+                        failures = 0 if report["drive_share_ready"] else failures+1
+                        due = time.monotonic() + (1800 if not failures else min(900, 30*2**min(failures-1, 5)))
                 try:
                     cmd = self._drive_queue.get(timeout=5)
                 except queue.Empty:
@@ -1991,6 +2127,7 @@ class ColabHostDaemon:
             return []
         self._fail_streak = 0
         cmds = data.get("commands") if isinstance(data.get("commands"), list) else []
+        self._poll_busy = bool(cmds)
         results = []
         for cmd in cmds:
             if not isinstance(cmd, Mapping) or not self.reconciled or generation != self.recovery.generation:
@@ -2082,7 +2219,10 @@ class ColabHostDaemon:
             if not self.reconciled:
                 continue
             try:
-                self.send_heartbeat(include_usage=False)
+                with self._background() as running:
+                    if not running:
+                        return
+                    self.send_heartbeat(include_usage=False)
             except Exception as exc:  # noqa: BLE001 — 后台心跳异常记日志不退出线程
                 _host_log(f"独立心跳线程异常：{CC.failure_summary(str(exc))}")
 
@@ -2093,13 +2233,16 @@ class ColabHostDaemon:
             if not self.reconciled:
                 continue
             try:
-                self.keepalive_due_sessions()
-                for name, local in self.state.managed_sessions().items():
-                    if name not in self.auto_sync.current and local.get("guard_version") == 1 and self._is_owned_locally(name):
-                        try:
-                            self._check_delivery(name, local)
-                        except (CR.ProbeError, OSError, CD.DriveAuthError, CD.CDS.DriveSyncError):
-                            _host_log("交付复核暂未完成，等待下次检查")
+                with self._background() as running:
+                    if not running:
+                        return
+                    self.keepalive_due_sessions()
+                    for name, local in self.state.managed_sessions().items():
+                        if name not in self.auto_sync.current and local.get("guard_version") == 1 and self._is_owned_locally(name):
+                            try:
+                                self._check_delivery(name, local)
+                            except (CR.ProbeError, OSError, CD.DriveAuthError, CD.CDS.DriveSyncError):
+                                _host_log("交付复核暂未完成，等待下次检查")
             except Exception as exc:  # noqa: BLE001 — 后台保活异常记日志不退出线程
                 _host_log(f"独立保活线程异常：{CC.failure_summary(str(exc))}")
 
@@ -2114,7 +2257,10 @@ class ColabHostDaemon:
             if not self.reconciled:
                 continue
             try:
-                self._refresh_usage_and_drive_cache(force=False)
+                with self._background() as running:
+                    if not running:
+                        return
+                    self._refresh_usage_and_drive_cache(force=False)
             except Exception as exc:  # noqa: BLE001 — 统计线程异常记日志不退出线程
                 _host_log(f"独立统计线程异常：{CC.failure_summary(str(exc))}")
 
@@ -2131,7 +2277,8 @@ class ColabHostDaemon:
         if is_main:
             signal.signal(signal.SIGTERM, _on_sig)
             signal.signal(signal.SIGINT, _on_sig)
-        _host_log(f"启动 Colab 池供给侧守护（pool={self.pool_id} urls={len(self.transport.urls)}）")
+        version = dist.short(dist.version()) if dist.installed() else "源码"
+        _host_log(f"启动 Colab 池供给侧守护（labmon={version} pool={self.pool_id} urls={len(self.transport.urls)}）")
         hb_thread: threading.Thread | None = None
         ka_thread: threading.Thread | None = None
         st_thread: threading.Thread | None = None
@@ -2158,12 +2305,14 @@ class ColabHostDaemon:
                         continue
                     self._fail_streak = 0
                     last_hb = self.clock()
+                check_update = not once and self._instance is not None and self._update_idle()
+                self._poll_busy = False
                 self.poll_once()
                 now = self.clock()
                 if once:
                     self.keepalive_due_sessions()
                 if (now - last_hb) >= self.heartbeat_s:
-                    hb_code, _ = self.send_heartbeat(include_usage=False)
+                    hb_code, _ = self.send_heartbeat(check_update=check_update and not self._poll_busy and not self._fail_streak)
                     if hb_code == 200:
                         last_hb = now
                     elif self._fail_streak == 0:
@@ -2176,6 +2325,9 @@ class ColabHostDaemon:
         finally:
             self.stop_ev.set()
             self._stats_wake.set()
+            # 安装可能还在等跨进程锁。限时回收，慢安装不能拖住 SIGTERM 退出。
+            if self._update_thread is not None:
+                self._update_thread.join(timeout=2)
             if supervisor.is_alive():
                 supervisor.join(timeout=2)
             self.auto_sync.pool.shutdown(wait=False, cancel_futures=True)
@@ -2224,7 +2376,8 @@ def build_host_run_args(
     offline_stop_s: int = 1500,
 ) -> list[str]:
     """构造常驻启动参数（明文令牌绝不进命令行，仅传 0600 权限的 --token-file）。"""
-    args = [python_exe or sys.executable, "-u", "-m", "labmon", "colab", "host", "run",
+    entry = [str(dist.fixed_entry())] if not python_exe and dist.installed() else [python_exe or sys.executable, "-u", "-m", "labmon"]
+    args = [*entry, "colab", "host", "run",
             "--pool", CLP.canonical_pool_id(pool_id), "--token-file", str(token_file)]
     for u in urls:
         args.extend(["--url", str(u).strip()])
@@ -2315,6 +2468,8 @@ def install_service(
 ) -> dict[str, Any]:
     """将 `labmon colab host` 安装为 macOS launchd(+caffeinate) 或 Linux systemd --user 常驻服务。"""
     pid = CLP.canonical_pool_id(pool_id)
+    if manager is None and dist._is_win():
+        raise ValueError("Windows 请用固定入口运行 colab host run，可交给任务计划启动")
     if not token.startswith(AG.PROVIDER_TOKEN_PREFIX):
         raise ValueError("供给侧令牌格式不对（需 lmcp_ 前缀）")
     info = host_service_paths(pid, manager=manager)
@@ -2622,9 +2777,17 @@ def host_cli(argv: list[str]) -> int:
         print(f"[labmon] {exc}", file=sys.stderr)
         return 3
     CC.configure_managed_proxy([urllib.parse.urlsplit(u).hostname or "" for u in urls])
-    daemon = ColabHostDaemon(
-        pool_id=pid, urls=urls, token=tok, ca=ca, servers=srvs or None, offline_stop_s=a.offline_stop_s,
-        colab_bin=exe, colab_config=a.colab_config,
-        pool_root=a.pool_root,
-    )
-    return daemon.run_forever(once=bool(a.once))
+    # 加锁后才读本池状态，避免另一个进程用旧快照覆盖新回执。
+    with contextlib.ExitStack() as instance:
+        try:
+            instance.enter_context(_instance_lock(default_host_state_path(pid)))
+        except OSError:
+            _host_log("无法取得本池单实例锁，请检查已有守护和状态目录权限")
+            return 3
+        daemon = ColabHostDaemon(
+            pool_id=pid, urls=urls, token=tok, ca=ca, servers=srvs or None, offline_stop_s=a.offline_stop_s,
+            colab_bin=exe, colab_config=a.colab_config,
+            pool_root=a.pool_root,
+        )
+        daemon._instance = instance
+        return daemon.run_forever(once=bool(a.once))
