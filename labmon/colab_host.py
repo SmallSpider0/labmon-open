@@ -20,6 +20,7 @@ import queue
 import plistlib
 import re
 import secrets
+import shlex
 import signal
 import socket
 import ssl
@@ -446,14 +447,27 @@ class ProviderLocalState:
                 self._save_unlocked()
             return dict(self.data["drive_probe"].get("latest", {}))
 
-    def colab_cli(self, info: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    def colab_cli(self, info: Mapping[str, Any] | None = None, *, colab_bin: str | None = None) -> dict[str, Any] | None:
         with self._lock:
+            changed = False
             if info is not None:
                 norm = CC.normalize_colab_cli_info(info)
                 if norm is not None:
                     self.data["colab_cli"]["latest"] = norm
-                    self._save_unlocked()
+                    changed = True
+            if isinstance(colab_bin, str) and os.path.isabs(colab_bin.strip()):
+                self.data["colab_cli"]["meta"] = {"colab_bin": colab_bin.strip()}
+                changed = True
+            if changed:
+                self._save_unlocked()
             return CC.normalize_colab_cli_info(self.data["colab_cli"].get("latest"))
+
+    def colab_bin(self) -> str | None:
+        with self._lock:
+            raw = (self.data["colab_cli"].get("meta") or {}).get("colab_bin")
+            if isinstance(raw, str) and os.path.isabs(raw.strip()):
+                return raw.strip()
+            return None
 
     def control_gen(self) -> int:
         with self._lock:
@@ -900,7 +914,7 @@ class ColabHostDaemon:
                 elif checked:
                     self._cli_version_info = merged
         if to_persist is not None:
-            self.state.colab_cli(to_persist)
+            self.state.colab_cli(to_persist, colab_bin=self.colab_bin)
         return self._cli_version_snapshot()
 
     def _note_cli_update_notice(self, cur: str | None, lat: str | None) -> None:
@@ -2362,6 +2376,48 @@ def uninstall_service(
     return {"ok": True, "manager": mgr, "removed": str(cfg_p)}
 
 
+def _extract_colab_bin_from_args(args: Sequence[str]) -> str | None:
+    """从已安装服务启动参数列表中提取显式 `--colab-bin` 路径。"""
+    for i, arg in enumerate(args):
+        if arg == "--colab-bin" and i + 1 < len(args):
+            val = str(args[i + 1]).strip()
+            return val or None
+        if arg.startswith("--colab-bin="):
+            val = arg.split("=", 1)[1].strip()
+            return val or None
+    return None
+
+
+def _installed_service_colab_bin(cfg_p: Path, manager: str) -> str | None:
+    """从已安装的 launchd plist / systemd unit 中解析守护实际配置的 `--colab-bin`。"""
+    if not cfg_p.is_file():
+        return None
+    if manager == "launchd":
+        try:
+            data = plistlib.loads(cfg_p.read_bytes())
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            return None
+        args = data.get("ProgramArguments")
+        return _extract_colab_bin_from_args([str(a) for a in args]) if isinstance(args, list) else None
+    try:
+        text = cfg_p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s.startswith("ExecStart="):
+            continue
+        raw_cmd = s.split("=", 1)[1].strip()
+        try:
+            parts = [p.replace("%%", "%").replace("$$", "$") for p in shlex.split(raw_cmd)]
+        except ValueError:
+            return None
+        found = _extract_colab_bin_from_args(parts)
+        if found:
+            return found
+    return None
+
+
 def service_status(
     pool_id: str,
     *,
@@ -2383,18 +2439,40 @@ def service_status(
     if now - report.get("drive_checked_at", 0) > 3600:
         report = sharing.capabilities(DriveSetup(pid).probe())
     cli_info = lstate.colab_cli()
-    need_cli_probe = (
+    svc_colab_bin = _installed_service_colab_bin(cfg_p, mgr) if installed else None
+    cached_colab_bin = lstate.colab_bin()
+    target_colab_bin: str | None = None
+    allow_probe = False
+    same_bin = True
+    if cli_probe is not None:
+        allow_probe = True
+    elif colab_bin:
+        target_colab_bin = colab_bin
+        allow_probe = True
+        same_bin = cached_colab_bin is None or os.path.abspath(colab_bin) == os.path.abspath(cached_colab_bin)
+    elif svc_colab_bin:
+        target_colab_bin = svc_colab_bin
+        allow_probe = True
+        same_bin = cached_colab_bin is None or os.path.abspath(svc_colab_bin) == os.path.abspath(cached_colab_bin)
+    elif cached_colab_bin:
+        target_colab_bin = cached_colab_bin
+        allow_probe = True
+    elif not installed and cli_info is None:
+        allow_probe = True
+    need_cli_probe = allow_probe and (
         cli_probe is not None
+        or bool(colab_bin)
+        or not same_bin
         or cli_info is None
         or bool(cli_info.get("outdated"))
         or bool(cli_info.get("update_available"))
         or (now - float(cli_info.get("checked_at") or 0)) > 3600
     )
     if need_cli_probe:
-        ver, lat = cli_probe() if cli_probe is not None else CC.probe_colab_cli_version(colab_bin)
+        ver, lat = cli_probe() if cli_probe is not None else CC.probe_colab_cli_version(target_colab_bin)
         if ver or lat:
-            prev_ver = (cli_info or {}).get("version")
-            prev_lat = (cli_info or {}).get("latest")
+            prev_ver = (cli_info or {}).get("version") if same_bin else None
+            prev_lat = (cli_info or {}).get("latest") if same_bin else None
             cli_info = CC.colab_cli_status(ver or prev_ver, latest=lat or prev_lat, checked_at=now)
     running = False
     detail = "未安装"

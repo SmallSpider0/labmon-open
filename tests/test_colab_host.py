@@ -2752,3 +2752,52 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
             st_up = CH.service_status(pid, cli_probe=lambda: ("0.8.2", None))
             self.assertFalse(st_up["colab_cli"]["outdated"] or st_up["colab_cli"]["update_available"])
             self.assertIsNone(st_up["colab_cli_hint"])
+
+    def test_1193_r3_service_status_probes_daemon_colab_bin_or_keeps_cache(self) -> None:
+        """#1193 R3 P2：host status 优先探测已安装服务/守护记录的 colab_bin；入口未知时保留守护缓存绝不用终端 PATH 覆盖。"""
+        pid, _alice, _tok = _seed_pool_env(self)
+        st_path = CH.default_host_state_path(pid)
+        lstate = CH.ProviderLocalState(st_path, pid)
+        lstate.drive_probe({"drive_share_protocol": 1, "drive_scope_level": "full", "drive_share_ready": True, "drive_setup_code": "ready", "drive_checked_at": T0})
+        lstate.colab_cli(CC.colab_cli_status("0.7.9", checked_at=T0))
+        daemon_bin = str(self.tmp / "venv_daemon" / "bin" / "colab")
+        fake_ok = mock.Mock(returncode=0, stdout="state = running\nactive\n", stderr="")
+
+        def fake_probe(colab_bin: str | None = None, **_kw: Any) -> tuple[str | None, str | None]:
+            return ("0.7.9", None) if colab_bin == daemon_bin else ("0.8.2", None)
+
+        for mgr in ("launchd", "systemd"):
+            cfg_p = self.tmp / f"svc-{mgr}.cfg"
+            args = CH.build_host_run_args(pool_id=pid, urls=["https://b.local"], token_file=self.tmp / "tok", colab_bin=daemon_bin)
+            if mgr == "launchd":
+                cfg_p.write_bytes(CH.build_launchd_plist(pid, args, self.tmp / "h.log"))
+            else:
+                cfg_p.write_text(CH.build_systemd_unit(pid, args, self.tmp / "h.log"), encoding="utf-8")
+            svc_info = {"manager": mgr, "label": "lbl", "unit": "u.service", "plist": cfg_p, "unit_file": cfg_p, "log": self.tmp / "h.log"}
+            with mock.patch.object(CH, "host_service_paths", return_value=svc_info), \
+                 mock.patch.object(CH.util, "now", return_value=T0 + 60), \
+                 mock.patch.object(CC, "probe_colab_cli_version", side_effect=fake_probe) as pr:
+                st = CH.service_status(pid, manager=mgr, run_cmd=lambda _a: fake_ok)
+                self.assertEqual(st["colab_cli"]["version"], "0.7.9")
+                self.assertTrue(st["colab_cli"]["outdated"])
+                self.assertIn("0.7.9", st["colab_cli_hint"] or "")
+                pr.assert_called_once_with(daemon_bin)
+
+        # 已安装服务配置未写 --colab-bin 且本地未记录入口路径时：绝不调终端 PATH 覆盖守护缓存 0.7.9
+        cfg_plain = self.tmp / "svc-plain.plist"
+        args_plain = CH.build_host_run_args(pool_id=pid, urls=["https://b.local"], token_file=self.tmp / "tok")
+        cfg_plain.write_bytes(CH.build_launchd_plist(pid, args_plain, self.tmp / "h.log"))
+        svc_plain = {"manager": "launchd", "label": "lbl", "unit": "u.service", "plist": cfg_plain, "unit_file": cfg_plain, "log": self.tmp / "h.log"}
+        with mock.patch.object(CH, "host_service_paths", return_value=svc_plain), \
+             mock.patch.object(CH.util, "now", return_value=T0 + 60), \
+             mock.patch.object(CC, "probe_colab_cli_version", side_effect=fake_probe) as pr:
+            st_keep = CH.service_status(pid, manager="launchd", run_cmd=lambda _a: fake_ok)
+            self.assertEqual(st_keep["colab_cli"]["version"], "0.7.9")
+            self.assertTrue(st_keep["colab_cli"]["outdated"])
+            pr.assert_not_called()
+
+            # 守护状态文件记录了绝对路径 colab_bin 时，按守护实际入口探测而非终端 PATH
+            lstate.colab_cli(CC.colab_cli_status("0.7.9", checked_at=T0), colab_bin=daemon_bin)
+            st_meta = CH.service_status(pid, manager="launchd", run_cmd=lambda _a: fake_ok)
+            self.assertEqual(st_meta["colab_cli"]["version"], "0.7.9")
+            pr.assert_called_once_with(daemon_bin)
