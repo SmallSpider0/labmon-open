@@ -246,7 +246,7 @@ class HostUpdateTest(MediumTest):
 
     def test_windows_close_before_spawn_and_relock_on_failure(self):
         self.reply.update(client_status="below_minimum")
-        def spawn(args, *, env, close_fds):
+        def spawn(args, *, env, close_fds, **kwargs):
             self.assertTrue(self.lock.closed)
             with host._instance_lock(self.daemon.state.path):
                 self.assertTrue(close_fds)
@@ -264,9 +264,25 @@ class HostUpdateTest(MediumTest):
         with self.assertRaises(BlockingIOError), host._instance_lock(self.daemon.state.path):
             self.fail("切换失败后应已重新持锁")
 
+    def test_windows_supervised_handoff_keeps_lock_until_exit(self):
+        with (mock.patch.dict(os.environ, {host.HW.SUPERVISED: "1"}),
+              mock.patch.object(dist, "_is_win", return_value=True),
+              mock.patch.object(client, "install_update", return_value=(NEW, self.inst)),
+              mock.patch.object(host.subprocess, "Popen") as start):
+            self.heartbeat()
+            self.wait_install()
+            self.heartbeat()
+            start.assert_not_called()
+            self.assertTrue(self.daemon.stop_ev.is_set())
+            self.assertTrue(self.daemon._reload)
+            self.assertFalse(self.lock.closed)
+            with self.assertRaises(BlockingIOError), host._instance_lock(self.daemon.state.path):
+                self.fail("退出前不允许第二个守护接管")
+
     def test_windows_success_and_inline_token(self):
         self.argv = self.argv[:-2]
-        with (mock.patch.object(host.sys, "argv", ["labmon", *self.argv, "--token=lmcp_synthetic"]),
+        with (mock.patch.dict(os.environ, LABMON_OS="windows"),
+              mock.patch.object(host.sys, "argv", ["labmon", *self.argv, "--token=lmcp_synthetic"]),
               mock.patch.object(dist, "_is_win", return_value=True),
               mock.patch.object(client, "install_update", return_value=(NEW, self.inst)),
               mock.patch.object(host.subprocess, "Popen") as start):
@@ -274,6 +290,7 @@ class HostUpdateTest(MediumTest):
             self.wait_install()
             self.heartbeat()
         self.assertEqual(start.call_args.args[0], [str(self.exe), *self.argv])
+        self.assertTrue(start.call_args.kwargs["creationflags"] & host.osutil.CREATE_NO_WINDOW)
         self.assertEqual(start.call_args.kwargs["env"]["LABMON_COLAB_HOST_TOKEN"], "lmcp_synthetic")
         self.assertTrue(self.daemon.stop_ev.is_set())
         self.assertTrue(self.lock.closed)

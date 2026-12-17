@@ -17,6 +17,8 @@ import weakref
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
+from .worker import osutil
+
 Runner = Callable[[Sequence[str], float, Optional[str]], Tuple[int, str, str]]
 BACKOFF = (2.0, 4.0)
 READ_DEADLINE_S = 45.0
@@ -754,7 +756,7 @@ def transport(argv: Sequence[str], timeout: float, stdin_text: str | None = None
     if eff_to <= 0:
         return -1, "", "timeout"
     proc = subprocess.run(list(argv), input=stdin_text, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=eff_to, env=penv)
+                          errors="replace", timeout=eff_to, env=penv, **osutil.no_window_kwargs())
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 

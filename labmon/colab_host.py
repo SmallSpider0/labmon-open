@@ -39,6 +39,7 @@ from . import agent as AG
 from . import client as CL
 from . import colab_cli as CC
 from . import colab_host_guard as HG
+from . import colab_host_win as HW
 from .colab_pool import sharing
 from .colab_drive_setup import DriveSetup
 from .colab_pool.model import _sessions_snapshot_trustworthy
@@ -113,7 +114,7 @@ def _inflight_remote_proc(
 
 
 def _host_log(msg: str) -> None:
-    """供给侧守护结构化时间戳日志（实时刷新，供 launchd/systemd 排障，严禁打印凭据）。"""
+    """供给侧守护结构化时间戳日志（实时刷新，供系统托管排障，严禁打印凭据）。"""
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         print(f"[{ts}] [colab-host] {msg}", file=sys.stderr, flush=True)
@@ -802,6 +803,7 @@ class ColabHostDaemon:
         self.auto_sync = AutoSync(self)
         self._drive_queue = queue.Queue(maxsize=1)
         self._drive_busy = threading.Lock()
+        self._reload = False
         self._instance: contextlib.ExitStack | None = None
         self._work_gate = threading.Lock()
         self._background_jobs = 0
@@ -921,10 +923,15 @@ class ColabHostDaemon:
         if not dist._is_win():
             os.execve(executable, [str(inst.fixed), *args], env)
             return
+        if os.environ.get(HW.SUPERVISED) == "1":
+            # 启动器等待本进程完整退出。清理线程期间仍持有版本锁与本池锁。
+            self._reload = True
+            self.stop_ev.set()
+            return
         dist.release_version()
         instance.close()
         try:
-            subprocess.Popen([str(executable), *args], env=env, close_fds=True)
+            subprocess.Popen([str(executable), *args], env=env, close_fds=True, **osutil.no_window_kwargs())
         except Exception:
             dist.hold_version()
             try:
@@ -2321,7 +2328,7 @@ class ColabHostDaemon:
                     return 0
                 if self._fail_streak > 0:
                     self._backoff_sleep_on_failure()
-            return 0
+            return HW.RELOAD if self._reload else 0
         finally:
             self.stop_ev.set()
             self._stats_wake.set()
@@ -2344,13 +2351,17 @@ class ColabHostDaemon:
 
 
 # ==============================================================================
-# 本机常驻服务托管（macOS launchd + caffeinate / Linux systemd --user）与 CLI
+# 本机常驻服务托管（macOS launchd / Windows schtasks / Linux systemd --user）与 CLI
 # ==============================================================================
 
 def host_service_paths(pool_id: str, *, manager: str | None = None) -> dict[str, Any]:
     """返回供给侧本机常驻守护的服务名、配置文件路径与日志路径（唯一实现）。"""
-    mgr = manager or SV.MANAGER
+    mgr = manager or ("schtasks" if dist._is_win() else SV.MANAGER)
     slug = _pool_slug(pool_id)
+    if mgr == "schtasks":
+        folder = state_root() / "colab_host"
+        return dict(manager=mgr, task_name=f"labmon-colab-host-{slug}", launcher=folder / f"{slug}.pyw",
+                    log=folder / f"{slug}.log", pid_file=folder / f"{slug}.pid")
     label = f"com.labmon.colab-host.{slug}"
     unit = f"labmon-colab-host-{slug}.service"
     plist = Path(f"~/Library/LaunchAgents/{label}.plist").expanduser()
@@ -2375,7 +2386,7 @@ def build_host_run_args(
     python_exe: str | None = None,
     offline_stop_s: int = 1500,
 ) -> list[str]:
-    """构造常驻启动参数（明文令牌绝不进命令行，仅传 0600 权限的 --token-file）。"""
+    """构造常驻启动参数（明文令牌绝不进命令行，仅传当前用户可读的 --token-file）。"""
     entry = [str(dist.fixed_entry())] if not python_exe and dist.installed() else [python_exe or sys.executable, "-u", "-m", "labmon"]
     args = [*entry, "colab", "host", "run",
             "--pool", CLP.canonical_pool_id(pool_id), "--token-file", str(token_file)]
@@ -2466,16 +2477,12 @@ def install_service(
     manager: str | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
-    """将 `labmon colab host` 安装为 macOS launchd(+caffeinate) 或 Linux systemd --user 常驻服务。"""
+    """将 `labmon colab host` 安装为 macOS launchd、Windows 计划任务或 Linux systemd --user 常驻服务。"""
     pid = CLP.canonical_pool_id(pool_id)
-    if manager is None and dist._is_win():
-        raise ValueError("Windows 请用固定入口运行 colab host run，可交给任务计划启动")
     if not token.startswith(AG.PROVIDER_TOKEN_PREFIX):
         raise ValueError("供给侧令牌格式不对（需 lmcp_ 前缀）")
     info = host_service_paths(pid, manager=manager)
     tok_path = default_host_token_path(pid)
-    tok_path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(tok_path, token.strip() + "\n", mode=0o600)
     info["log"].parent.mkdir(parents=True, exist_ok=True)
     mgr = info["manager"]
     args = build_host_run_args(
@@ -2483,6 +2490,9 @@ def install_service(
         colab_config=colab_config, pool_root=pool_root,
         ca=ca, offline_stop_s=offline_stop_s,
     )
+    if mgr == "schtasks":
+        return HW.install(info, args, tok_path, token)
+    write_atomic(tok_path, token.strip() + "\n", mode=0o600)
     exec_fn = run_cmd or (lambda argv: subprocess.run(argv, capture_output=True, text=True))
     if mgr == "launchd":
         plist_p: Path = info["plist"]
@@ -2518,6 +2528,8 @@ def uninstall_service(
     pid = CLP.canonical_pool_id(pool_id)
     info = host_service_paths(pid, manager=manager)
     mgr = info["manager"]
+    if mgr == "schtasks":
+        return HW.uninstall(info)
     exec_fn = run_cmd or (lambda argv: subprocess.run(argv, capture_output=True, text=True))
     if mgr == "launchd":
         exec_fn(["launchctl", "bootout", f"{SV._domain()}/{info['label']}"])
@@ -2544,9 +2556,11 @@ def _extract_colab_bin_from_args(args: Sequence[str]) -> str | None:
 
 
 def _installed_service_colab_bin(cfg_p: Path, manager: str) -> str | None:
-    """从已安装的 launchd plist / systemd unit 中解析守护实际配置的 `--colab-bin`。"""
+    """从已安装的服务配置中解析守护实际配置的 `--colab-bin`。"""
     if not cfg_p.is_file():
         return None
+    if manager == "schtasks":
+        return _extract_colab_bin_from_args(HW._args(cfg_p))
     if manager == "launchd":
         try:
             data = plistlib.loads(cfg_p.read_bytes())
@@ -2585,8 +2599,9 @@ def service_status(
     pid = CLP.canonical_pool_id(pool_id)
     info = host_service_paths(pid, manager=manager)
     mgr = info["manager"]
-    cfg_p: Path = info["plist"] if mgr == "launchd" else info["unit_file"]
-    installed = cfg_p.exists()
+    cfg_p: Path = info[{"launchd": "plist", "systemd": "unit_file", "schtasks": "launcher"}[mgr]]
+    task = HW.status(info) if mgr == "schtasks" else dict(installed=cfg_p.exists(), running=False, state="未安装")
+    installed = task["installed"]
     state_p = default_host_state_path(pid)
     lstate = ProviderLocalState(state_p, pid)
     now = util.now()
@@ -2629,9 +2644,7 @@ def service_status(
             prev_ver = (cli_info or {}).get("version") if same_bin else None
             prev_lat = (cli_info or {}).get("latest") if same_bin else None
             cli_info = CC.colab_cli_status(ver or prev_ver, latest=lat or prev_lat, checked_at=now)
-    running = False
-    detail = "未安装"
-    if installed:
+    if installed and mgr != "schtasks":
         exec_fn = run_cmd or (lambda argv: subprocess.run(argv, capture_output=True, text=True))
         if mgr == "launchd":
             r = exec_fn(["launchctl", "print", f"{SV._domain()}/{info['label']}"])
@@ -2641,15 +2654,14 @@ def service_status(
             r = exec_fn(["systemctl", "--user", "is-active", info["unit"]])
             detail = (r.stdout or "").strip() or "inactive"
             running = detail == "active"
+        task.update(running=running, state=detail)
     return {
         "pool_id": pid,
         "manager": mgr,
         **report,
         "colab_cli": cli_info,
         "colab_cli_hint": CC.format_colab_cli_hint(cli_info),
-        "installed": installed,
-        "running": running,
-        "state": detail,
+        **task,
         "config_path": str(cfg_p),
         "log": str(info["log"]),
         "control_gen": lstate.control_gen(),
@@ -2679,10 +2691,10 @@ def host_cli(argv: list[str]) -> int:
     p_run = sub.add_parser("run", help="前台运行供给侧守护（先只读对账再接新单）")
     _add_common(p_run)
     p_run.add_argument("--token", default=None, help="Provider 令牌（推荐用 --token-file 或 LABMON_COLAB_HOST_TOKEN）")
-    p_run.add_argument("--token-file", default=None, help="存放 Provider 令牌的文件（0600 权限）")
+    p_run.add_argument("--token-file", default=None, help="存放 Provider 令牌的文件（仅当前用户可读）")
     p_run.add_argument("--once", action="store_true", help="对账并执行一轮轮询后退出（调试用）")
 
-    p_inst = sub.add_parser("install", help="安装为本机常驻守护（macOS launchd+caffeinate / Linux systemd --user）")
+    p_inst = sub.add_parser("install", help="安装为本机常驻守护（macOS launchd / Windows schtasks / Linux systemd --user）")
     _add_common(p_inst)
     p_inst.add_argument("--token", default=None, help="Provider 令牌（缺省读 LABMON_COLAB_HOST_TOKEN 或已有 token 文件）")
     p_inst.add_argument("--token-file", default=None, help="从文件读取 Provider 令牌")
@@ -2699,7 +2711,7 @@ def host_cli(argv: list[str]) -> int:
     p_tok.add_argument("--pool", required=True, help="Colab 池标识，如 colab:<你的账号>")
     p_tok.add_argument("--rotate", action="store_true", help="轮换现有令牌")
     p_tok.add_argument("--revoke", action="store_true", help="撤销现有令牌")
-    p_tok.add_argument("--save", action="store_true", help="颁发后将明文令牌以 0600 权限保存到本机默认 token 文件")
+    p_tok.add_argument("--save", action="store_true", help="颁发后将明文令牌保存到仅当前用户可读的本机默认 token 文件")
 
     a = ap.parse_args(argv)
     if a.sub in ("run", "install") and a.offline_stop_s <= 0:
@@ -2710,6 +2722,14 @@ def host_cli(argv: list[str]) -> int:
         print(f"[labmon] {exc.msg}", file=sys.stderr)
         return 2
 
+    try:
+        return _host_action(a, pid)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+        print(f"[labmon] 供给侧守护操作失败：{exc}", file=sys.stderr)
+        return 3
+
+
+def _host_action(a: argparse.Namespace, pid: str) -> int:
     if a.sub == "uninstall":
         res = uninstall_service(pid)
         print(f"[labmon] 已卸载 Colab 供给侧守护（{res['manager']}：{res['removed']}）")
@@ -2724,6 +2744,8 @@ def host_cli(argv: list[str]) -> int:
                 f"[labmon] Colab 供给侧守护 {pid}：{st['state']}（{st['manager']}，已安装={st['installed']}，"
                 f"control_gen={st['control_gen']}，在途操作={st['inflight_ops']}，托管会话={len(st['managed_sessions'])}）；日志 {st['log']}"
             )
+            if "task_name" in st:
+                print(f"[labmon] 计划任务 {st['task_name']}，登录自启={st['autostart']}，PID={st['pid'] or '—'}")
             if st.get("colab_cli_hint"):
                 print(f"[labmon] {st['colab_cli_hint']}")
         return 0 if st["running"] else 1
@@ -2741,8 +2763,11 @@ def host_cli(argv: list[str]) -> int:
         if a.save and raw_tok:
             tf = default_host_token_path(pid)
             tf.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(tf, raw_tok + "\n", mode=0o600)
-            print(f"[labmon] 已为 {pid} 颁发供给侧令牌并保存至 {tf}（0600）")
+            if dist._is_win():
+                HW.save_token(tf, raw_tok)
+            else:
+                write_atomic(tf, raw_tok + "\n", mode=0o600)
+            print(f"[labmon] 已为 {pid} 颁发供给侧令牌并保存至 {tf}（仅当前用户）")
         else:
             print(json.dumps(resp, ensure_ascii=False, indent=2))
         return 0
@@ -2789,5 +2814,9 @@ def host_cli(argv: list[str]) -> int:
             colab_bin=exe, colab_config=a.colab_config,
             pool_root=a.pool_root,
         )
+        if dist._is_win() and os.environ.get(HW.SUPERVISED) == "1":
+            pid_file = host_service_paths(pid)["pid_file"]
+            write_atomic(pid_file, json.dumps([os.getpid(), osutil.win_proc_start_ft(os.getpid())]))
+            instance.callback(pid_file.unlink, missing_ok=True)
         daemon._instance = instance
         return daemon.run_forever(once=bool(a.once))

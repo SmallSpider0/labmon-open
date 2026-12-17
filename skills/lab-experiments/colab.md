@@ -38,7 +38,7 @@
    ```
    - **首次授权一句引导（必告知用户）**：首次浏览器授权如出现 Google 未验证应用警告，点左下角 **高级 → 转至 <应用名>（不安全）→ 继续** 即可，仅首次需要，后续长期免重复确认。
    - **过期诊断（`invalid_grant` / `token_expired`）**：若刷新命中 `invalid_grant`，运行 `labmon colab drive-login`（3 秒重登）；如每 7 天反复过期，提醒管理员/自建者在 Google Auth Platform 点一次「**发布应用（跳过付费验证）**」或改用 Google Workspace 内部应用即可永久免 7 天过期。
-   - **一步就绪与常驻守护**：`drive-setup` 直接校验纯 Python Drive-only OAuth 并绑定 `<pool_root>/users/<池主>`，一步同时就绪 `drive_share_ready=true` 与 `drive_sync_ready=true`（未配好不阻断算力排队）。macOS 注册 `launchd` 并在有活跃托管卡或在途动作时按需拉起 `caffeinate -i -s -w`（无卡自动回收、exit 5/EIO 自动重试、5s 代理缓存）；Linux/WSL 注册 `systemd --user`；`--offline-stop-s`（默认 1500s / 25m）控半断网止损；单步调试 `host run --once`，卸载 `uninstall`。守护离线满 3 分钟自动冻结新派单并推池主告警，彻底断网由 VM 独立看门狗按「结果优先、最终兜底释卡」止损，**绝不触碰非本池或未纳管的个人手工会话**。
+   - **一步就绪与常驻守护**：`drive-setup` 直接校验纯 Python Drive-only OAuth 并绑定 `<pool_root>/users/<池主>`，一步同时就绪 `drive_share_ready=true` 与 `drive_sync_ready=true`（未配好不阻断算力排队）。macOS 注册 `launchd` 并在有活跃托管卡或在途动作时按需拉起 `caffeinate -i -s -w`（无卡自动回收、exit 5/EIO 自动重试、5s 代理缓存）；Linux/WSL 注册 `systemd --user`；原生 Windows 用 `schtasks` 注册当前用户登录任务并立即无窗启动，先停用旧手工任务，检查 `status --json` 的 `autostart`、`running`、`pid` 和 `log`，无需另建任务；`--offline-stop-s`（默认 1500s / 25m）控半断网止损；单步调试 `host run --once`，卸载 `uninstall`。守护离线满 3 分钟自动冻结新派单并推池主告警，彻底断网由 VM 独立看门狗按「结果优先、最终兜底释卡」止损，**绝不触碰非本池或未纳管的个人手工会话**。
 3. **远端 VM 全自动三段同步验收**：
    - 心跳上报 `drive_sync_ready: true` 且成员目录已共享后，自动三段同步与收尾保护默认生效（`effective_require_drive_sync: true`），无需池主逐单手工上传；验收运行 `labmon colab host status --pool colab:<池主> --json`、`labmon colab pools --json` 与 `labmon colab sync --scan-drive --pool-root <池目录>`，确认 `drive_share_ready`/`drive_sync_ready`/`effective_require_drive_sync` 为 `true` 且空间摘要可刷新。
 

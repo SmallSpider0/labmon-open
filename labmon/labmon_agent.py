@@ -4504,8 +4504,8 @@ def _win_service_python(in_dist_venv: bool) -> str:
     return exe
 
 
-def _build_win_launcher_source(bin_dir: str, fallback_script: str) -> str:
-    """生成极薄纯标准库 Windows 稳定启动器：启动时动态解析 bin/ 固定入口（labmon.exe / .labmon-target / labmon.cmd）指向的最新版本 labmon_agent.py 并原地执行。"""
+def _win_launcher_prelude(bin_dir: str, fallback_script: str) -> str:
+    """生成极薄纯标准库 Windows 稳定启动器：启动时动态解析 bin/ 固定入口（labmon.exe / .labmon-target / labmon.cmd）指向的最新版本 labmon_agent.py，供 Agent 与 Colab 守护定位包目录。"""
     tmpl = (
         '# -*- coding: utf-8 -*-\n'
         '"""labmon Windows 出站 Agent 稳定入口（跨 labmon update 动态解析最新版本）。"""\n'
@@ -4570,6 +4570,15 @@ def _build_win_launcher_source(bin_dir: str, fallback_script: str) -> str:
         '    return None\n'
         '\n'
         '\n'
+    )
+    return (
+        tmpl.replace("__LABMON_BIN_DIR__", json.dumps(bin_dir, ensure_ascii=False))
+            .replace("__FALLBACK_AGENT__", json.dumps(fallback_script, ensure_ascii=False))
+    )
+
+
+def _build_win_launcher_source(bin_dir: str, fallback_script: str) -> str:
+    return _win_launcher_prelude(bin_dir, fallback_script) + (
         'def _main():\n'
         '    target = _resolve_agent_script()\n'
         '    if not target:\n'
@@ -4597,10 +4606,6 @@ def _build_win_launcher_source(bin_dir: str, fallback_script: str) -> str:
         '\n'
         'if __name__ == "__main__":\n'
         '    _main()\n'
-    )
-    return (
-        tmpl.replace("__LABMON_BIN_DIR__", json.dumps(bin_dir, ensure_ascii=False))
-            .replace("__FALLBACK_AGENT__", json.dumps(fallback_script, ensure_ascii=False))
     )
 
 
@@ -4707,6 +4712,7 @@ def _build_win_task_xml(
     *,
     user_id: Optional[str] = None,
     at_startup: bool = False,
+    description: Optional[str] = None,
 ) -> str:
     """构造 Windows Task Scheduler v1.2 XML（UTF-16 声明）：
     - 默认 AtLogOn（InteractiveToken / LeastPrivilege，免提权）；
@@ -4724,7 +4730,7 @@ def _build_win_task_xml(
         logon_type = "InteractiveToken"
         run_level = "LeastPrivilege"
     principal_uid = ("      <UserId>%s</UserId>\n" % _xml_escape(user_id)) if user_id else ""
-    desc = "labmon 出站 HTTPS Agent（主机 %s）" % host_id
+    desc = description or "labmon 出站 HTTPS Agent（主机 %s）" % host_id
     return (
         '<?xml version="1.0" encoding="UTF-16"?>\n'
         '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
@@ -4784,6 +4790,20 @@ def _build_win_task_xml(
     )
 
 
+def _win_task(name: str, action: str, xml: Optional[str] = None) -> Tuple[int, str, str]:
+    """共用计划任务操作。注册前关闭临时文件，允许 Windows 任务计划程序读取。"""
+    argv = ["schtasks", action, "/TN", name]
+    if xml is not None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "task.xml")
+            with open(path, "wb") as fh:
+                fh.write(xml.encode("utf-16"))
+            return _run_win_cmd(argv + ["/XML", path, "/F"], timeout=30)
+    if action == "/Delete":
+        argv.append("/F")
+    return _run_win_cmd(argv, timeout=15 if action == "/End" else 30)
+
+
 def _stop_win_agent(host_id: str, task_name: str, *, wait_s: float = 5.0, worker_home: Optional[str] = None) -> None:
     """优雅停止 Windows 上正在运行的 labmon-agent-<host_id> 进程（强杀前严格核验进程创建时间与身份，绝不误杀 PID 复用的无关进程或在跑任务）。"""
     pid_file = _pid_file_path(host_id)
@@ -4801,7 +4821,7 @@ def _stop_win_agent(host_id: str, task_name: str, *, wait_s: float = 5.0, worker
                 break
             time.sleep(0.2)
     try:
-        _run_win_cmd(["schtasks", "/End", "/TN", task_name], timeout=15)
+        _win_task(task_name, "/End")
     except (OSError, subprocess.SubprocessError):
         pass
     # 强杀前二次复核 PID 身份与创建时间，防止等待/schtasks /End 间隙 PID 复用或陈旧记录误杀其他进程
@@ -4968,25 +4988,15 @@ def _install_service(args: argparse.Namespace) -> int:
         # 重装前先停掉旧实例，防止 IgnoreNew 挡住新令牌与新配置生效
         eff_wh = _expand(worker_home) if (worker_home and str(worker_home).strip()) else os.path.join(data_root, "labmon")
         _stop_win_agent(hid, task_name, worker_home=eff_wh)
-        tmp_xml = os.path.join(log_dir, ".task-%s.%d.xml" % (hid, os.getpid()))
-        try:
-            with open(tmp_xml, "wb") as xfh:
-                xfh.write(xml_text.encode("utf-16"))
-            rc_cr, out_cr, err_cr = _run_win_cmd(["schtasks", "/Create", "/TN", task_name, "/XML", tmp_xml, "/F"], timeout=30)
-            if rc_cr != 0:
-                detail = (err_cr or out_cr).strip()
-                if at_startup:
-                    _log("schtasks 注册开机自启（--at-startup / S4U）任务失败，请以管理员身份运行终端后重试：%s" % detail)
-                else:
-                    _log("schtasks 注册计划任务失败：%s" % detail)
-                return 1
-        finally:
-            try:
-                if os.path.isfile(tmp_xml):
-                    os.unlink(tmp_xml)
-            except OSError:
-                pass
-        rc_run, out_run, err_run = _run_win_cmd(["schtasks", "/Run", "/TN", task_name], timeout=30)
+        rc_cr, out_cr, err_cr = _win_task(task_name, "/Create", xml_text)
+        if rc_cr != 0:
+            detail = (err_cr or out_cr).strip()
+            if at_startup:
+                _log("schtasks 注册开机自启（--at-startup / S4U）任务失败，请以管理员身份运行终端后重试：%s" % detail)
+            else:
+                _log("schtasks 注册计划任务失败：%s" % detail)
+            return 1
+        rc_run, out_run, err_run = _win_task(task_name, "/Run")
         if rc_run != 0:
             _log("计划任务已注册但立即启动失败（%s）：%s" % (task_name, (err_run or out_run).strip()))
             return 1
@@ -5021,7 +5031,7 @@ def _uninstall_service(args: argparse.Namespace) -> int:
     elif sys.platform == "win32":
         task_name = _win_task_name(hid)
         _stop_win_agent(hid, task_name)
-        rc_del, _, _ = _run_win_cmd(["schtasks", "/Delete", "/TN", task_name, "/F"], timeout=30)
+        rc_del, _, _ = _win_task(task_name, "/Delete")
         if rc_del == 0:
             print("[labmon-agent] 已注销 Windows 计划任务：%s" % task_name)
         else:

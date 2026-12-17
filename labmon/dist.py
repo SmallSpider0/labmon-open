@@ -933,10 +933,11 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
             if venv.exists():
                 shutil.rmtree(venv)
             try:
-                subprocess.run([sys.executable, "-Im", "venv", str(venv)], check=True)
-                subprocess.run([str(python), "-Im", "pip", "--isolated", "install", "--no-deps", "--no-index", str(wheel_path)], check=True)
+                window: dict = osutil.no_window_kwargs()
+                subprocess.run([sys.executable, "-Im", "venv", str(venv)], check=True, **window)
+                subprocess.run([str(python), "-Im", "pip", "--isolated", "install", "--no-deps", "--no-index", str(wheel_path)], check=True, **window)
                 actual = subprocess.check_output(
-                    [str(python), "-Ic", "from labmon._build import COMMIT; print(COMMIT)"], text=True
+                    [str(python), "-Ic", "from labmon._build import COMMIT; print(COMMIT)"], text=True, **window
                 ).strip()
                 if actual != commit or not cmd.is_file():
                     raise Unavailable("安装后的客户端版本不对")
