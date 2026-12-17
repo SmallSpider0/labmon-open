@@ -186,6 +186,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 ### Colab 池并发与抢卡
 
+池主在「抢卡设置」保存时向 `POST /api/colab/pools/colab:<owner>/grab/settings` 一起提交 `targets`、`interval_s` 和 `default_wait_h`。目标按顺位排列，最多 8 档，型号与高内存布尔值的组合不能重复。调度和自动抢卡优先使用显式档位，已发出且未被拒绝的申请保留原规格。`targets: null` 解除覆盖后先读池的 `gpu_order` 与 `high_mem`。恢复系统默认时，看板先通过 `/config` 清除已有回退值，再解除覆盖，回到普通 T4。
+
 池主通过 `POST /api/colab/pools/colab:<owner>/config` 设置并发，例如 `{"concurrency_mode":"auto","max_concurrent":5}`。两项可单独提交，省略的字段保持原值。成功返回 `{"ok":true,"pool":{…}}`，非法值回 400。非池主改并发回 403，管理员代改权重的权限不含并发。实际切换模式或更改上限时清空探测记录，旧申请的迟到回执不能恢复旧上限。缩容不抢占已运行任务。
 
 `GET /api/colab/pools` 的 `pools[]`、`GET /api/colab/pools/colab:<owner>` 的 `pool`、配置成功返回的 `pool`（池主）及 `/overview.json` 的 `colab_pools[]` 在池对象顶层提供同一组字段。成员可读摘要。
