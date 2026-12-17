@@ -19,7 +19,7 @@ labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.
 | 新组员接入与 AI 一键上手指南（向管理员要什么、怎么交给 AI、管理员要做的、AI 上手指令原文） | [docs/onboarding.md](docs/onboarding.md) |
 | 接入一个项目、排队、暂停、看告警、取结果（给实验会话的操作规程） | [skills/lab-experiments/SKILL.md](skills/lab-experiments/SKILL.md) |
 | 看板服务与命令、工作台各块、项目页各块、告警清单、掉线与租期、预备续租、借用与归还 | [docs/workbench.md](docs/workbench.md)（告警清单在 [这里](docs/workbench.md#告警)） |
-| worker：命令、清单写法、资源提示、占位、依赖、独占、准入与公平份额、预计时长、推演、临时指令、单元申请 | [docs/worker.md](docs/worker.md) |
+| worker：命令、清单写法、资源提示、占位、依赖、独占、秒崩修复缓冲期、准入与公平份额、预计时长、推演、临时指令、单元申请 | [docs/worker.md](docs/worker.md) |
 | 跨项目调度的设计与依据、分期、改动记录 | [docs/scheduler.md](docs/scheduler.md) |
 | 组内服务器：配置、探测与归类、保活守护、平台操作（核对、续租、开关机、换人）、故障待修、借用、共享盘 | [docs/fleet.md](docs/fleet.md) |
 | 快照与状态文件的字段 | [docs/schema.md](docs/schema.md) |

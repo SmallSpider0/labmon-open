@@ -743,6 +743,22 @@ def controllable_hosts_for_project(who: U.Ident | None, project: str, *, may: _M
     return out
 
 
+def crash_hold(who: U.Ident, project: str, hosts: list[str], ident: str, extend: bool) -> dict:
+    """物理主机上的单次指令。用预约标识约束重试，不把迟到的释放应用到新预约。"""
+    U.need_project(who, project)
+    if len(hosts) != 1 or is_entry(hosts[0]) or not ident:
+        raise U.Denied(400, "请指定一台实际运行主机和修复预约 id")
+    hid = hosts[0]
+    U.need_host(who, hid)
+    U.need_host_project(who, hid, project)
+    if why := U.check_host_feature(hid, "crash_hold", who=who):
+        raise U.Denied(400, why)
+    result, = W.override_each("add" if extend else "rm", "crash_hold", project, hosts, keep={"id": ident}, by=who.name)
+    out = Out()
+    (out.err if result["rc"] else out.p)(result["out"].strip())
+    return out.done(result["rc"])
+
+
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
              by: str | None = None, check: Callable[[str | None], None] | None = None, own: bool = False, who: U.Ident | None = None) -> dict:
     """labmon pause|resume|focus|unfocus|drain|undrain：项目的不带 --host 记在主机清单（所有主机，含之后加入的，#96），带 --host 的、drain 与 --now

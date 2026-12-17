@@ -122,7 +122,7 @@ DEFAULT_RELEASE_CONFIRM_S = 120.0
 
 ALLOWED_WORKER_SUBS = frozenset({"ls", "add", "rm", "limit", "fit", "clean"})
 ALLOWED_OVERRIDE_ACTIONS = frozenset({"add", "rm"})
-ALLOWED_OVERRIDE_KINDS = frozenset({"pause", "focus", "drain", "guest", "deadline"})
+ALLOWED_OVERRIDE_KINDS = frozenset({"pause", "focus", "drain", "guest", "deadline", "crash_hold"})
 
 
 _LOG_LOCK = threading.Lock()

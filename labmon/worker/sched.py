@@ -9,6 +9,7 @@ import re
 import statistics
 
 from . import common as _C
+from . import crash as _CR
 from . import queue as _Q
 from . import measure as _M
 from . import keepalive as _K
@@ -871,11 +872,16 @@ def cpu_give(cpus, cap, ngpu=1, cards=()):
     return cpus if lim is None else min(cpus, lim)
 
 
-def hold_until(S, cards, t):
+def hold_until(S, cards, t, *, request=None):
     """为独占任务留着的卡（cards 为 None 是整台）预计何时腾空：上面 labmon 任务的预计结束取最晚的；这之前跑得完的任务可以回填。
     有一个时长不明的（t1 为 None）就不知道（None），不回填。占位任务与不用卡、不占 CPU 的任务不算。"""
     ts = [j["t1"] for j in S["jobs"] if not j["hold"] and not _C.idle_job(j) and (cards is None or set(j["gpus"]) & set(cards))]
-    return None if None in ts else max(ts, default=t)
+    if None in ts:
+        return None
+    until = max(ts, default=t)
+    # 重试又遇到在跑的回填任务时，排空预约不能把修复窗的允许回填时间拉长。
+    repair = request and _CR.match(S["holds"], request, t)
+    return min(until, repair["until"]) if repair else until
 
 
 # 放不了的原因：同一个判定两种说法。真放行写全（给看板的等待表与事件），推演只要一句短的（plan 里 stuck 的“一直排不上，…”）。
@@ -891,6 +897,7 @@ WHY = {
     "cut": ("截止前跑不完", "截止前跑不完"),
     "tag": ("tag %(tag)s 已到上限", "tag %(tag)s 已有 %(n)d 个在跑（上限 %(lim)d）"),
     "xhost_run": ("等独占整机的任务", "独占整机的 %(name)s 在跑"),
+    "crash_hold": ("修复缓冲期至 %(at)s，可回填短任务", "为%(owner)s预留修复缓冲期至 %(at)s，可回填此前能跑完的短任务"),
     "xhost_hold": ("等独占整机的任务", "主机留给等腾空的独占任务（%(note)s）"),
     "xhost_theirs": ("独占整机：等%(who)s用完", "独占整机：%(who)s在用（%(names)s），等用完；不为它留主机，别的任务照常放"),
     "xhost_wait": ("独占整机：等主机腾空", "独占整机：等主机腾空（还在跑：%(names)s）"),
@@ -1070,7 +1077,7 @@ def _place_check_host_excl(x, S, t, all_jobs, unacct_info, w):
         if x.get("no_hold"):
             S["holds"].pop(x["key"], None)
             return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or ""), False
-        S["holds"][x["key"]] = {"cards": ["*"], "until": hold_until(S, None, t)}
+        S["holds"][x["key"]] = {"cards": ["*"], "until": hold_until(S, None, t, request=x)}
         return None, w("xhost_wait", names="、".join(ours)), True
     S["holds"].pop(x["key"], None)
     return None
@@ -1103,7 +1110,7 @@ def _place_pick_excl_gpu(x, S, t, mine, all_jobs, unacct_info, flex_note, kept, 
         return None, w("pool_hold_other", host=x["no_hold"], eta=x.get("hold_eta") or ""), False
     if len(keep) < x["ngpu"]:             # 留下上面任务最少、最快能腾空的卡
         keep = [c["uuid"] for c in sorted(cand, key=lambda c: (len(occ[c["uuid"]][0]), c["keep"]))[:x["ngpu"]]]
-    S["holds"][x["key"]] = {"cards": keep, "until": hold_until(S, keep, t)}
+    S["holds"][x["key"]] = {"cards": keep, "until": hold_until(S, keep, t, request=x)}
     return None, w("xgpu_wait", idx=",".join(str(c["i"]) for c in S["cards"] if c["uuid"] in keep),
                    names="、".join(sorted({n for u in keep for n in occ[u][0]})) or "刚启动的任务"), True
 
@@ -1155,6 +1162,18 @@ def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, e
                    owner="；对方在用卡 %s（超出预留或刚回落，%d 分钟内不放）" % (owner, _C.GUEST_QUIET_S / 60) if owner else "", note=ext_s), True
 
 
+def _repair_block(x, S, repairs, t):
+    """只拦可能占用预约卡的长任务。不能再立全机屏障，否则短任务也无法回填。"""
+    cards = {c["uuid"] for c in S["cards"] if x["allowed"] is None or c["i"] in x["allowed"]}
+    for h in sorted(repairs, key=lambda h: h["until"]):
+        cards.difference_update(h["cards"])
+        if h["cards"] == ["*"] or x["excl"] == "host" or len(cards) < x["ngpu"]:
+            until = h["until"]
+            owner = "%s/%s" % (h["project"], h["queue"]) if x["project"] == h["project"] else "其他项目的队列"
+            return why_of(S, "crash_hold", owner=owner, at=_C.now_str(until)[11:16])
+    return None
+
+
 def _place(x, S, t, pre=None):
     """准入核心：放不放一个请求 x（Worker.as_job / job_spec 的形状）：按资源快照 S 定，规则只有这一份，只经 place（外面一层是成组）调。
     返回 (给哪几张卡, 原因, 是否卡在资源上)：放行时卡是快照里的卡（不用卡为 []）、原因 None；不放时卡为 None。
@@ -1192,10 +1211,17 @@ def _place(x, S, t, pre=None):
         S["holds"].pop(x["key"], None)
         return None, why, False
     jobs = [j for j in S["jobs"] if not j["hold"]]
-    rsv = {k: v for k, v in S["holds"].items() if k != x["key"] and not fits_before(t, x["dur"], v["until"])}   # 回填不了的留卡
+    repair = _CR.match(S["holds"], x, t)
+    rsv = {k: v for k, v in S["holds"].items() if k != x["key"] and v is not repair
+           and (not v.get("crash") or v["until"] > t) and not fits_before(t, x["dur"], v["until"])}
     xh = next((j["name"] for j in jobs if j["excl"] == "host"), None)
     if xh:
         return None, w("xhost_run", name=xh), True
+    repairs = [h for h in rsv.values() if h.get("crash")]
+    if repairs:
+        fail = _repair_block(x, S, repairs, t)
+        if fail:
+            return None, fail, False
     until = [v["until"] for v in rsv.values() if v["cards"] == ["*"]]
     if until:
         return None, w("xhost_hold", note="预计 %s 腾空，这之前跑得完的才放" % _C.now_str(max(until))[5:16] if None not in until
@@ -1346,7 +1372,10 @@ def peer_runs_plan_key(peer_runs):
 def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, holds=None):
     """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
-    pending = dict(holds or {})
+    if holds is None:
+        holds = {}
+    pending = {k: h for k, h in holds.items() if not h.get("crash")}
+    repairs = _CR.active(holds, now)
     hold = _is_hold_req
     if cuse is None:
         cuse_map, charge_c = dict(use), True
@@ -1363,7 +1392,11 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         if keys is None:
             tot = person_use(pol, cuse_map)
             keys = [fair_key(x, focus, pol, use, tot) for x in left]
-        i = min(range(len(left)), key=keys.__getitem__)
+        if repairs:
+            ranked = keys
+            i = min(range(len(left)), key=lambda n: (not _CR.match(repairs, left[n], now), ranked[n]))
+        else:
+            i = min(range(len(left)), key=keys.__getitem__)
         r = left.pop(i)
         not_owner, puse, not_focus, ratio, _ = keys.pop(i)
         pk = (pol.get("own") or {}).get(r["project"])
@@ -1415,6 +1448,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
                 cuse_map[r["project"]] = cuse_map.get(r["project"], 0.0) + ch
             keys = None
         if res is None:
+            if repairs:  # 启动阶段失败也会返回 None，只有确认启动才会从 holds 取走预约
+                repairs = _CR.active(holds, now)
             continue
         why, is_res = res
         if mine and is_res and holds.get(r["key"]) is mine:

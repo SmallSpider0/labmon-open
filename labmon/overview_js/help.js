@@ -141,7 +141,7 @@ const HELP_SECTIONS = [
       {
         h: "排队不动 / 暂停与重跑",
         items: [
-          "进项目页看等待原因。前置任务失败时，修好后用 labmon queue retry 重跑。",
+          "进项目页看等待原因。修好后用 labmon queue retry 重跑，有修复缓冲期时可优先续跑。",
           "要让在跑任务自然结束，点「暂停」。需要中断时先确认任务名，再用 labmon queue kill（Colab 池默认仅停此单保卡续跑，加 --release 才停止并释卡；若清理或同步异常可能转为异常释卡并告警）。",
         ],
       },

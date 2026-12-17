@@ -1001,6 +1001,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "按项目或主机下发 pause / focus / drain 调度指令",
         _check_pause,
     ),
+    "crash_hold": FeatureSpec(
+        "修复缓冲期",
+        "在失败主机延长或提前释放多卡、整机独占任务的修复预约",
+        _check_pause,
+    ),
     "job_kill": FeatureSpec(
         "单任务受控终止（queue kill）",
         "通过看板或 CLI 终止单个运行中任务",

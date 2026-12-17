@@ -52,7 +52,7 @@ from . import users as U
 from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
-from .collect import REG_GONE_S, eta_by_progress, write_page
+from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
@@ -60,7 +60,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets  # pyright: ignore[reportGeneralTypeIssues]  worker 门面由 _EXPORTS 动态导出
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
+from .worker.pure import CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
 if TYPE_CHECKING:
@@ -1311,6 +1311,12 @@ def _annotate(e: CP.HostEntry | dict, h: Mapping[str, Any], projects: list[dict]
     e["lw"] = None if host_caps(h).home[0] != "shared" else F.local_writes((st.get("info") or {}).get("rootfs"), sg.get("wrote"), sg.get("own"))   # 借来的主机上 scan 只数借来以后的（归还确认列它）
     e["work_disk"] = DK.host_work_disk(dict(e), dict(h), t) if e.get("standalone") else None
     now = e.get("clock") or t
+    if "crash_hold" in st:
+        st["crash_hold"] = crash_views(st["crash_hold"], now)
+        live = {h["id"] for h in st["crash_hold"]}
+        room = st.get("room") or {}
+        if room.get("holds"):
+            room["holds"] = {k: v for k, v in room["holds"].items() if not k.startswith(CRASH_PREFIX) or k in live}
     e["age"] = now - st.get("t", 0)
     e["worker_up"] = e["age"] < STALE_S
     e["worker_slow"] = worker_slow(e)
@@ -1693,7 +1699,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         notices.append(msg)
         notice_groups.setdefault("fleet_ops", []).append(msg)
         pool_data = {"error": str(ex), "pools": []}
-    wake = wake + _cycle_wakes(hosts)
+    wake = wake + _cycle_wakes(hosts) + crash_wakes(hosts, t)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/sched_view/regs
     if lan["ok"]:
         wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm)

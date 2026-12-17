@@ -4555,6 +4555,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake_dirty()
         return self._cli_done(who, what, r, silent=act in ("worker/status", "worker/fit"))
 
+    def _api_crash_hold(self, act: str, body: dict, who: U.Ident) -> None:
+        target = _str_field(body, "target")
+        result = A.crash_hold(who, target, _strings(body, "hosts"), _str_field(body, "id"), act.endswith("/extend"))
+        self._cli_done(who, f"{act} {target}", result)
+
     def _api_override(self, act: str, body: dict, who: U.Ident) -> None:
         verb = act[len("override/"):]
         now = body.get("now", False)
@@ -5491,6 +5496,7 @@ ROUTES = [
     _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_patch_external_host"),
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_delete_external_host"),
     _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host", handler="_api_hosts_external_act"),
+    _R("POST", r"/api/override/crash-hold/(extend|release)", "project", own="override", handler="_api_crash_hold"),
     _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override", handler="_api_override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
     _R("POST", r"/api/override/(drain|undrain)", ("admin", "project", U.ACCOUNT), own="drain", handler="_api_override"),
     _R("POST", r"/api/borrow", "admin", admin=True, ops=True, handler="_api_borrow"),                     # 借用：会 ssh 到组内服务器

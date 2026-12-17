@@ -5,6 +5,7 @@ import re
 import time as _time
 
 from . import common as _C
+from . import crash as _CR
 from . import keepalive as _K
 from . import measure as _M
 from . import pure as _P
@@ -106,7 +107,7 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner
     )
     ext_n = sum(1 for c in S["cards"] if c["uuid"] in owner or c["uuid"] in unacct or (c.get("other") or 0.0) + (c.get("keep") or 0.0) >= 1024.0)
     return dict(S, cards=cards,
-                jobs=jobs, ext=ext_jobs, gp=[], cpu=S.get("cpu"), holds={}, owner=owner,
+                jobs=jobs, ext=ext_jobs, gp=[], cpu=S.get("cpu"), holds={k: h for k, h in (S.get("holds") or {}).items() if h.get("crash")}, owner=owner,
                 unacct=unacct, unacct_info=dict(S.get("unacct_info") or {}),
                 ext_busy=ext_busy, ext_theirs=ext_theirs,
                 **({"_ka_stuck_u": set(S["_ka_stuck_u"])} if S.get("_ka_stuck_u") else {}),
@@ -642,9 +643,10 @@ def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=No
             _P.cut_block(t, cut_u, c_t)
             or _ps_would_exceed(rx_t, cs, S["jobs"], t, cut_u[0], model=model, cache=cache)
         ))
-        bad_bar = bool(not bad_cut and bar_u is not None and (
-            not _S.fits_before(t, d_t, bar_u)
-            or _ps_would_exceed(rx_t, cs, S["jobs"], t, bar_u, model=model, cache=cache)
+        limit = _CR.backfill_limit(S["holds"], rx_t, cs, t, bar_u)
+        bad_bar = bool(not bad_cut and limit is not None and (
+            not _S.fits_before(t, d_t, limit)
+            or _ps_would_exceed(rx_t, cs, S["jobs"], t, limit, model=model, cache=cache)
         ))
         if not bad_cut and not bad_bar:
             return cs, d_t, c_t, None, None, False
@@ -1086,7 +1088,7 @@ class _SimRunner:
         try:
             cs, why, res = _S.place(rx, S, t)
             cut_u, bar_u = S.get("cut"), r.get("_bar_until")
-            if cs is not None and (cut_u or bar_u is not None) and not rx["hold"]:
+            if cs is not None and (cut_u or bar_u is not None or _CR.active(S["holds"], t)) and not rx["hold"]:
                 cs, _, _, fcode, fwhy, fres = _cut_bar_retry(rx, S, t, cs, cut_u=cut_u, bar_u=bar_u,
                                                              cache=self.ps_cache, clear_ghold=True)
                 if cs is None:
@@ -1100,7 +1102,10 @@ class _SimRunner:
         if cs is not None:
             if reasons is not None and t > r["since"]:
                 self.r_wait.add(lk)
-            return self._launch(r, cs)
+            result = self._launch(r, cs)
+            if result is None:
+                _CR.take(S["holds"], r, t)
+            return result
         if reasons is not None:
             self.r_wait.add(lk)
             if S["code"] == "cut":
@@ -1239,7 +1244,9 @@ class _SimRunner:
             reqs = self._collect_reqs(push)
             if S["holds"]:
                 for k in S["holds"].keys() - {r["key"] for r in reqs if not r.get("no_hold")}:
-                    del S["holds"][k]
+                    h = S["holds"][k]
+                    if not h.get("crash") or h["until"] <= t:
+                        del S["holds"][k]
             if self.cuse0 is not None:
                 cur_contended = self._is_contended_at(t, reqs)
                 rej = _S.admit(reqs, self.focus, self.pol, self._used(), t, self._place, self._shadow,
@@ -1556,6 +1563,7 @@ class _SimRunner:
     def _initial_events(self):
         S, now, horizon = self.S, self.now, self.horizon
         ev0 = [_rel_t1(y) for y in S["jobs"] if _rel_t1(y) is not None]
+        ev0.extend(h["until"] for h in _CR.active(S["holds"], now).values())
         ev0 += [ev[0] for y in S["jobs"] for ev in (y.get("reclaim") or ()) if now < ev[0] < now + horizon]
         if S.get("_ext_reg") and now < S["_ext_reg"][0] < now + horizon:
             ev0.append(S["_ext_reg"][0])
@@ -2109,6 +2117,9 @@ def _unpack_priv(h_id, priv, V, now):
     """解析 shared_room['priv'] 为惰性私有车道（#920）。"""
     out, ng_h = [], _S.snap_ngpus(V.S)
     pi_ok = lambda v, lo=0: int(v) if _iint(v) and v > lo else None
+    for k, h in V.repairs.items():
+        if "priv_i" in h:
+            V.repairs[k] = dict(h, lane="_priv:%s:%d" % (h_id, h["priv_i"]))
     for pi, pl in enumerate(priv or ()):
         if not isinstance(pl, dict) or not isinstance(pl.get("j"), list):
             continue
@@ -2304,7 +2315,9 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
               for c in S["cards"]
               if float(c.get("hw_total") or c.get("total") or 0.0) > _S._card_cap(c) + 1e-6}
     ocpu = float(S["cpu"]) if (_fin(S.get("cpu")) and float(S["cpu"]) > _C.VOID_CPU) else None
-    return {"cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
+    repairs = {k: dict(_CR.room_entry(h), cards=["*" if u == "*" else "c%d" % idx[u] for u in h["cards"] if u == "*" or u in idx])
+               for k, h in _CR.active(S.get("holds"), now).items()}
+    return {**({"repairs": repairs} if repairs else {}), "cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
             **({"hw_vram": hw_vram} if hw_vram else {}),
             **({"model": model} if model else {}),
             **({"ext_n": ext_n} if ext_n else {}),
@@ -2436,6 +2449,7 @@ class _RoomHost:
             for ex in v.get("ext_ours") or ()
             if isinstance(ex, (list, tuple)) and len(ex) >= 2 and isinstance(ex[1], (list, tuple))
         ]
+        self.repairs = dict(v.get("repairs") or {})  # 已发布的预约。at 每次探测只复制届时仍有效的部分
         self.S = {"cards": card_rows,
                   "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
@@ -2564,6 +2578,7 @@ class _RoomHost:
     def times(self):
         """本机 plan 的各行释放、稳态回收与外部占用回归事件时刻：积压推演的事件。"""
         ts = [_rel_t1(y) for y in self.own if _rel_t1(y) is not None]
+        ts.extend(h["until"] for h in self.repairs.values())
         ts += [ev[0] for y in self.own for ev in (y.get("reclaim") or ())]
         if self.ext_t is not None:
             ts.append(self.ext_t)
@@ -2583,7 +2598,7 @@ class _RoomHost:
         S, sk = self._base_snap(t), set(self.skip(x)) if x is not None else ()
         S["jobs"] = [_S.reclaimed_job(y, t) for y in [y for n, y in enumerate(self.own) if n not in sk] + self.jobs
                      if (_rel_t1(y) is None or _rel_t1(y) > t) and (end is None or y["t0"] is None or y["t0"] < end)]
-        S["holds"], S["gholds"] = {}, {}
+        S["holds"], S["gholds"] = _CR.active(self.repairs, t), {}
         return S
 
     def spec_for(self, x, cache=None):
@@ -2629,7 +2644,7 @@ class _RoomHost:
             if end is not None:
                 return S, cs, end
             cut_u = S.get("cut")
-            if cut_u:
+            if cut_u or S["holds"]:
                 cs, d, _, fcode, fwhy, fres = _cut_bar_retry(xh_c, S, t, cs, cut_u=cut_u, model=self.model, cache=cache)
                 if cs is None:
                     self.why, self.code, self.res = fwhy, fcode or "cut", bool(fres)
@@ -2657,6 +2672,7 @@ class _RoomHost:
             evs_set.update(ev[0] for y in live for ev in (y.get("reclaim") or ()) if t < ev[0] <= end_lim)
             if self.ext_t is not None and t < self.ext_t <= end_lim:
                 evs_set.add(self.ext_t)
+            evs_set.update(h["until"] for h in self.repairs.values() if t < h["until"] <= end_lim)
             evs_set.update(u for u in self.cap_until.values() if _fin(u) and t < u <= end_lim)
             # 这里只裁去已经到点的事件，实际时长留给选卡时复核。
             cut_u = None if xh["hold"] else self.S.get("cut")
@@ -2793,7 +2809,7 @@ def room_run_snap(st, t_ref):
     else:
         ext = list(H.S.get("ext") or ())
     other_cpu = (st.get("room") or {}).get("other_cpu")
-    return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds={}, gholds={}, brief=True, sim_util_gate=False, ufull_init={})
+    return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds=dict(H.repairs), gholds={}, brief=True, sim_util_gate=False, ufull_init={})
 
 
 def host_ready_wait(S_run, x, t_ref):
@@ -2807,17 +2823,18 @@ def host_ready_wait(S_run, x, t_ref):
         return None
     x_probe = dict(x, allowed=None, no_hold=None, hold_eta=None)
     cur_jobs = [y for y in (S_run.get("jobs") or ()) if y["t1"] is None or y["t1"] > t_ref]
-    S0 = dict(S_run, jobs=list(cur_jobs), holds={}, gholds={}, brief=True)
+    repairs = _CR.active(S_run.get("holds"), t_ref)
+    S0 = dict(S_run, jobs=list(cur_jobs), holds=dict(repairs), gholds={}, brief=True)
     cs, _, res = _S.place(x_probe, S0, t_ref)
     if cs is not None:
         return (0, 0.0)
-    if not res and S0.get("code") != "tag":
+    if not res and S0.get("code") not in ("tag", "crash_hold"):
         return None
     unk = [y for y in cur_jobs if y["t1"] is None and not y.get("hold") and not _C.idle_job(y)]
     unk_ext = [ex for ex in (S_run.get("ext") or ()) if isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex)]
     hold_ext = [ex for ex in (S_run.get("ext") or ()) if not (isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex))]
     unk_n = len(unk) + len(unk_ext)
-    if x_probe.get("excl") == "host":
+    if x_probe.get("excl") == "host" and not repairs:
         active = [y for y in cur_jobs if not y.get("hold") and not _C.idle_job(y)]
         if active or unk_ext:
             t_known = max((y["t1"] for y in active if y["t1"] is not None), default=t_ref)
@@ -2827,7 +2844,7 @@ def host_ready_wait(S_run, x, t_ref):
                 return None
             if not unk_n:
                 rem = [y for y in cur_jobs if y["t1"] is None or y["t1"] > t_known]
-                Si = dict(S_run, jobs=rem, holds={}, gholds={}, brief=True)
+                Si = dict(S_run, jobs=rem, holds=dict(repairs), gholds={}, brief=True)
                 cs, _, _ = _S.place(x_probe, Si, t_known)
                 if cs is not None:
                     return (0, float(t_known - t_ref))
@@ -2836,18 +2853,19 @@ def host_ready_wait(S_run, x, t_ref):
             else:
                 # 未知与已知混跑（含未知时长旧队列 S_run["ext"]）：保留已知活跃任务最早腾空时刻 t_known 校验截止与外部约束，避免过截止主机误入未知档
                 rem_k = [y for y in cur_jobs if y["t1"] is not None and y["t1"] > t_known]
-                Se = dict(S_run, jobs=rem_k, ext=hold_ext, holds={}, gholds={}, brief=True)
+                Se = dict(S_run, jobs=rem_k, ext=hold_ext, holds=dict(repairs), gholds={}, brief=True)
                 cs, _, _ = _S.place(x_probe, Se, t_known)
                 if cs is not None:
                     return (1, unk_n)
                 if Se.get("code") == "cut" or not rem_k:
                     return None
-    times = sorted({y["t1"] for y in cur_jobs if y["t1"] is not None and y["t1"] > t_ref})
+    times = sorted({y["t1"] for y in cur_jobs if y["t1"] is not None and y["t1"] > t_ref}
+                   | {h["until"] for h in repairs.values()})
     for ev_t in times:
         if ev_t - t_ref > _C.FORECAST_S:
             break
         rem = [y for y in cur_jobs if y["t1"] is None or y["t1"] > ev_t]
-        Si = dict(S_run, jobs=rem, holds={}, gholds={}, brief=True)
+        Si = dict(S_run, jobs=rem, holds=dict(repairs), gholds={}, brief=True)
         cs, _, _ = _S.place(x_probe, Si, ev_t)
         if cs is not None:
             return (0, float(ev_t - t_ref))
@@ -2858,7 +2876,7 @@ def host_ready_wait(S_run, x, t_ref):
         known_only = [y for y in cur_jobs if y["t1"] is not None]
         for ev_t in [t_ref] + [u for u in times if u - t_ref <= _C.FORECAST_S]:
             rem_k = [y for y in known_only if y["t1"] > ev_t]
-            Se = dict(S_run, jobs=rem_k, ext=hold_ext, holds={}, gholds={}, brief=True)
+            Se = dict(S_run, jobs=rem_k, ext=hold_ext, holds=dict(repairs), gholds={}, brief=True)
             cs, _, _ = _S.place(x_probe, Se, ev_t)
             if cs is not None:
                 return (1, unk_n)
@@ -2905,6 +2923,7 @@ class _BacklogRunner:
         all_lists = self._init_peers_and_priv(peer_runs)
         self.dep_targets = _fluid_dep_targets(all_lists)
         self.dset = _sim_dead_deps([dict(L, jobs=L["_priv_dep_rows"]) if L.get("_priv_dep_rows") else L for L in all_lists], self.ends, dead, dead_deps)
+        self.has_repairs = any(v.repairs for v in self.H.values())
         self._init_lanes(all_lists, init_holds)
         self._bind_own_runs()
 
@@ -3119,6 +3138,8 @@ class _BacklogRunner:
         need_dyn = bool(dyn_cands and not x.get("hold") and _S.job_ngpu(x) == 0)
         hosts = s["hosts"] if ng_need <= 0 or len(s["hosts"]) <= 1 else sorted(
             s["hosts"], key=lambda h: (_P.card_fit_rank(len(H[h].S["cards"]), ng_need), h))
+        if self.has_repairs:
+            hosts = sorted(hosts, key=lambda h: not _CR.match(H[h].repairs, x, t))
         try_cut, try_caps = set(), {}
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
         chk_bar = barriers and not x.get("hold")
@@ -3161,7 +3182,7 @@ class _BacklogRunner:
             ug_h = ug_k or (x.get("lane") if x.get("lane") in V.cap_self_lanes else None)
             al_m = (al_h, round(dyn, 2)) if dyn > 0 else al_h
             mk = (k, V.skip(x), ug_h, al_m) if xh is x else (k, V.skip(x), ug_h, al_m, xh.get("dur"), xh.get("cut"))
-            m = V.memo.get(mk)
+            m = V.memo.get(mk) if not V.repairs else None
             memo_hit = bool(m and m[0] == V.ver and t < m[1])
             if b is not None and not _S.fits_before(t, xh["dur"], b[0]):
                 if memo_hit:
@@ -3516,6 +3537,11 @@ class _BacklogRunner:
         s, i, r = best["s"], best["i"], best["r"]
         L = s["L"]
         h_id, V, S, cs, t1 = got
+        if self.has_repairs:
+            for hid in s["hosts"]:
+                holds = self.H[hid].repairs
+                if _CR.take(holds, x, t):
+                    self.H[hid].memo.clear()
         self.prev_hold.pop((best["lkey"], i), None)
         cards_on = 0.0 if r["hold"] else _S.card_share(r["ngpu"], r["vram"], r["excl"], V.hw_vram, _S.snap_ngpus(S))
         yj = dict(_S.acct_job(dict(x, cards=cards_on), cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)),
@@ -3596,6 +3622,13 @@ class _BacklogRunner:
                     tot = _P.person_use(pol, cu if cu is not None else u)
                 ckeys = {(c["lkey"], c["i"]): _S.fair_key(c, focus, pol, u, tot) for c in avail}
             w0 = min(avail, key=lambda c: (ckeys[(c["lkey"], c["i"])], c["lkey"], c["i"]))
+            repair_cand = None
+            if self.has_repairs:
+                for c in avail:
+                    x0 = self._cand_job(c["s"], c["r"], t)
+                    if any(_CR.match(self.H[h].repairs, x0, t) for h in c["s"]["hosts"]):
+                        repair_cand = c
+                        break
             win_proj = w0["project"]
             if win_proj:
                 same_p = [c for c in avail if c["project"] == win_proj]
@@ -3605,6 +3638,7 @@ class _BacklogRunner:
                 ))
             else:
                 best = w0
+            best = repair_cand or best
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
             x = self._cand_job(s, r, t)
@@ -3670,6 +3704,10 @@ class _BacklogRunner:
 
     def _tick(self, t, push):
         self._tick_advance(t, push)
+        if self.has_repairs:
+            for v in self.H.values():
+                v.repairs = _CR.active(v.repairs, t)
+            self.has_repairs = any(v.repairs for v in self.H.values())
         cands = self._collect_cands(t, push)
         if not cands:
             if self.cuse0 is not None:
@@ -4081,6 +4119,8 @@ class _BacklogRunner:
         return t_jump
 
     def _try_fluid_bl(self, t, barriers, cands, cur_u, cur_cu, push):
+        if self.has_repairs:
+            return None
         got = self._fluid_collect_bl(t, barriers, cands)
         if got is None:
             return None
@@ -4288,6 +4328,7 @@ def comp_fc(sts, grp=None, hyst=_C.SHQ_FC_HYST_S):
 
 
 class ForecastMixin:
+    excl_hold: dict
 
     # ---- 推演 ----
     def job_spec(self, n, h, est, dur, durk=None, cut=None, v_tail=None, c_ref=1.0):
@@ -4304,7 +4345,7 @@ class ForecastMixin:
                 d_j = _S.duration(getattr(self, "hist", ()), r, self.model(), 1)
             cr = _S.dur_c_ref(d_j)
         return dict(self.job_spec(r["name"], r, r["est"], r["dur"], cut=r.get("cut"), c_ref=cr if cr is not None else 1.0), key=r["key"], project=r["project"],
-                    allowed=r["q"]["gpus"] if r["kind"] == "queue" else None)
+                    **({"lane": _C.lane_key(r)} if _CR.match(self.excl_hold, r, _C.time.time()) else {}), allowed=r["q"]["gpus"] if r["kind"] == "queue" else None)
 
     def cutoff(self):
         """推演里的截止：最早的 deadline 指令时刻与是否允许无估时任务 (时刻, 没估时的放不放)；没有为 None。
@@ -4402,6 +4443,14 @@ class ForecastMixin:
             for jidx, pos_i in enumerate(lm[:v["nrun"]]):
                 y = S["jobs"][pos_i]
                 rbl.setdefault(y.get("lane") or y["key"], []).append(jidx)
+            # 私有车道在联合推演中会匿名重编号。仅保留可能接管预约的行名，并把预约键映射到同一车道。
+            repairs = v.get("repairs") or {}
+            if repairs:
+                priv_refs = set(priv_refs or ()) | {(h["project"], n) for h in repairs.values() for n in h["names"]}
+                for i, q in enumerate(_priv_lanes(priv_qs)):
+                    for h in repairs.values():
+                        if h["lane"] == q["key"]:
+                            h["priv_i"] = i
             pv = _pack_priv(priv_qs, rbl, model=self.model(), ref_names=priv_refs, live_ram=live_ram)
             if pv:
                 v["priv"] = pv
@@ -4708,7 +4757,8 @@ class ForecastMixin:
                 room_keys[h] = room_key(self.peer_st[h].get("shared_room"))
             return room_keys[h]
 
-        key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
+        key += (tuple((k, h["until"], tuple(h["names"])) for k, h in _CR.active(self.excl_hold, now).items()),
+                bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 bool((getattr(self, "disk_gate", None) or {}).get("on")), bool(getattr(self, "gate", False)),
                 ext_gp_u, ext_leg_u, ka_stuck_u, ext_cpu_busy,
                 bool(contended_now), tuple(sorted(peer_wait)), peer_runs_key, hist_share_key, bl_extra_key, stale_cap_cards, ext_prof_key,
@@ -4838,6 +4888,7 @@ class ForecastMixin:
             qrows = [(n, _Q.row_hints(n, c)) for n, c in _Q.list_jobs(q)] if is_prx else self.qlists[k][1]
             if is_prx and not q.get("_jobs_ok"):
                 continue
+            qrows = _CR.order(self.excl_hold, q, qrows, now)
             marks, pend = _Q.rows_left(q["state"], qrows, list(cur) + [c[0] for c in cl], skip_verify=True)
             if marks is None:
                 continue

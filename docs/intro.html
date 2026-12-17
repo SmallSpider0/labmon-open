@@ -989,7 +989,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">分两层排序且不抢占在跑任务：先比人（竞争期衰减卡·时 ÷ 人员权重，默认 24 小时减半，少的先放），再比同人名下项目。排在前面的大任务暂时放不下时，后排短任务仅在预计能提前跑完时才插空提前放行。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 270" role="img" aria-label="时间轴上，在跑的任务约 70 分钟后结束，届时按公平顺序排在前面且等待资源满 30 分钟的屏障 proj-a 大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，插空提前放行；3 小时的长任务与后排未启动的独占留卡会越过屏障，一起让位">
+        <svg viewBox="0 0 760 306" role="img" aria-label="下方为秒崩后修复期，15 分钟可延长一次 10 分钟。时间轴上，在跑的任务约 70 分钟后结束，届时按公平顺序排在前面且等待资源满 30 分钟的屏障 proj-a 大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，插空提前放行；3 小时的长任务与后排未启动的独占留卡会越过屏障，一起让位">
           <defs>
             <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-b" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1024,6 +1024,12 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="node" x="408" y="230" width="166" height="24" rx="12"/><text x="491" y="247" text-anchor="middle">项目全量衰减÷项目权</text>
           <rect class="node" x="594" y="230" width="136" height="24" rx="12"/><text x="662" y="247" text-anchor="middle">项目内先来先跑</text>
           <text class="lbl" x="246" y="247" text-anchor="middle">›</text><text class="lbl" x="398" y="247" text-anchor="middle">›</text><text class="lbl" x="584" y="247" text-anchor="middle">›</text>
+          <text class="t" x="20" y="285">久等后秒崩</text>
+          <rect class="f-lab2" x="120" y="268" width="150" height="24" rx="3"/>
+          <rect class="node" x="270" y="268" width="100" height="24" rx="3"/>
+          <text x="195" y="285" text-anchor="middle">修复期 15 分钟</text>
+          <text x="320" y="285" text-anchor="middle">可加 10 分</text>
+          <text class="s" x="390" y="285">短任务能提前跑完就放，修好后重试优先</text>
         </svg>
       </div>
       <div class="legend"><span><i class="lg-lab"></i>在跑</span><span><i class="lg-lab2"></i>屏障预计的放行</span><span><i class="lg-run"></i>插空提前放行（浅色段是 ×1.2 余量）</span><span><i class="lg-bad"></i>让位</span></div>
@@ -1033,7 +1039,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <ul>
         <li>不抢占在跑任务；两人以上同时在跑或等卡才计入人层竞争期衰减卡·时（默认 24 小时减半，停跑后自然衰减）。单人独用不记人层竞争账。拼卡按显存占比分摊，缺估值和实测时等分，每张卡合计最多一份。让卡或挂起后停止累计。</li>
         <li>同一人的项目间「优先」先跑，其余按项目全量衰减卡·时 ÷ 项目权重轮流。暂停只拦新任务。</li>
-        <li>队首卡在资源上等满屏障门槛（默认 30 分钟）即立屏障，后排短任务留出两成时间余量、确认能提前跑完才插空提前放行；具备屏障资格的请求不被后排未启动的独占留卡反向挡住，互相重叠的旧留卡按本轮次序让路。</li>
+        <li>队首等资源满 30 分钟后默认立屏障，后排短任务留出两成时间余量、能提前跑完才放。多卡或整机独占任务久等后若在 5 分钟内失败，可在修复期内用 <code>labmon queue retry</code> 优先重跑，连续最多保留两次。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」排序、屏障与插空放行、公平份额</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/scheduler.md#设计要点为什么这样">scheduler.md「设计要点」</a></p>
     </div></details>
