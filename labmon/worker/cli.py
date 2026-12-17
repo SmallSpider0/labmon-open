@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from . import common as _C
+from . import crash as _CR
 from . import disk as _D
 from . import osutil as _OS
 from . import ops as _OPS
@@ -300,6 +301,11 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
     shm_w = _P.shm_small_warn((st.get("info") or {}).get("rootfs"), running=st.get("running"))
     if shm_w:
         lines.append("  警告：" + shm_w)
+    for h in _P.crash_views(st.get("crash_hold"), now):
+        if not scoped or h["project"] in projs:
+            lines.append("  %s/%s %s 修复缓冲期至 %s，还剩 %d 秒（%s可提前释放，预约 %s）" % (
+                h["project"], h["queue"], h["name"], _C.now_str(h["until"])[11:16], h["remaining_s"],
+                "可延长一次 10 分钟，" if h["can_extend"] else "已延长，", h["id"]))
     for o in st.get("overrides") or []:
         if not scoped:
             lines.append("  临时指令 " + _C.ovr_text(o))
@@ -567,6 +573,10 @@ def _change_registration(a, p, root):
 
 def _override_cmd(a, p, ap):
     if a.args[:1] in (["add"], ["rm"]):
+        if a.args[1:2] == ["crash_hold"] and len(a.args) == 3:
+            ok, msg = _CR.change(p, a.args[2], (a.keep or {}).get("id"), a.args[0] == "add")
+            print(msg)
+            return 0 if ok else 2
         if len(a.args) < 2 or a.args[1] not in ("pause", "focus", "drain", "deadline", "guest"):
             ap.error("override add|rm pause|focus|drain|deadline|guest [目标]")
         kind, target = a.args[1], (a.args[2] if len(a.args) > 2 else None)

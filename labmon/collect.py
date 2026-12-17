@@ -48,7 +48,7 @@ from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
-from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
     class _AgentHost(CP.HostConfig, total=False):
@@ -709,6 +709,9 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
     _prune_dead_reg_lanes(cfg, probes, sd, t)
     _groups(cfg, snap, state, ratios)
     _host_alerts(cfg, snap, state, hist, glob_snap, t)
+    for wake in crash_wakes(glob_snap.get("hosts", []), t):
+        if cfg["id"] in wake["projects"]:
+            snap["alerts"].append(dict(alert(wake["key"], "agent", wake["msg"]), until=wake["until"]))
     _ephemeral_alerts(cfg, snap, raw_by_host, t)
     _no_work(cfg, snap, glob_snap, quiet, t)
     state.pop("idle_regs", None)                     # #164 已改由 worker 自动休眠，删除旧 idle_regs: 状态字段
@@ -722,6 +725,23 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
     snap["thresholds"] = {"stale_s": stale_limit(cfg["interval"], cfg["alerts"]["stale_min"])}      # 页面据此标“数据过期”，与 labmon wait 同一门槛
     save_json(sd / "state.json", state)
     return snap
+
+
+def crash_wakes(hosts: list[dict], t: float) -> list[dict]:
+    """只提醒预约所属项目，按实例去重，剩余秒数变化不重复唤醒。"""
+    wakes = []
+    for entry in hosts:
+        if not worker_fresh(entry):
+            continue
+        skew = entry.get("clock_skew") or 0
+        for h in crash_views(entry["status"].get("crash_hold"), t + skew):
+            until = h["until"] - skew
+            options = "可延长 1 次 +10 分钟或提前释放" if h["can_extend"] else "已延长 10 分钟，可提前释放"
+            msg = (f"{entry['id']} 的 {h['queue']} / {h['name']} 启动后失败，已为你保留 15 分钟修复缓冲期"
+                   f"至 {fmt_time(until, date=False)}（{options}）。修好后直接 labmon queue retry 即可优先续跑。"
+                   f"预约 {h['id']}")
+            wakes.append(dict(key=h["id"], projects=[h["project"]], msg=msg, until=until))
+    return wakes
 
 
 def _host_cpu(cg: dict, prev: dict | None, t: float, w_entry: dict | None) -> dict | None:

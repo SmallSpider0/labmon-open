@@ -2585,13 +2585,24 @@ def other_load(st, project):
     return {"running": run_n, "queued": queued, "until": until}
 
 
-def barrier_of(st):
+CRASH_PREFIX = "crash:"  # 单次修复预约的留卡键，也是告警去重键
+
+
+def crash_views(rows, now) -> list:
+    """统一按绝对时刻刷新倒计时，旧快照过期后不再提示。"""
+    return [dict(h, remaining_s=math.ceil(h["until"] - max(h["start"], now)), can_extend=not h["extensions"])
+            for h in rows or () if h["until"] > now]
+
+
+def barrier_of(st, now=None):
     """一台主机的状态 st（status.json）里此刻的屏障：上一轮 admit 里卡在资源上又等满 wait_cap 的那一格（waiting 里 pos.barrier），
     没有为 None。它在等的资源是为它腾的：新来的（算力池搬来的、挪来的）只有预计在它放行前（pos.until）跑完的才放，
     所以看板侧数“这台有空卡可接”时不把有屏障的主机算进去，能不能回填由 fit（FitHost.queue_block，同真放行的 admit）判（#592）。"""
     for w in (st or {}).get("waiting") or []:
         if isinstance(w, dict) and isinstance(w.get("pos"), dict) and w["pos"].get("barrier"):
             return w
+    for h in crash_views((st or {}).get("crash_hold"), time.time() if now is None else now):
+        return dict(h, pos={"barrier": True, "until": h["until"]})
     return None
 
 
@@ -3179,7 +3190,7 @@ WAIT_STATES = (
 )
 WAIT_STATE_MAP = {k: {"code": k, "label": lab, "tone": tone, "why": safe} for k, lab, tone, safe in WAIT_STATES}
 _NOFIT_CODES = frozenset(("nofit_ram", "nofit_gpu_count", "nofit_vram_count", "nofit_vram", "nofit_cpu", "xgpu_nofit", "no_gpu", "no_gpu_darwin"))
-_EXCL_CODES = frozenset(("xhost_run", "xhost_hold", "xhost_theirs", "xhost_wait", "xgpu_none", "xgpu_theirs", "xgpu_wait", "pool_hold_other"))
+_EXCL_CODES = frozenset(("crash_hold", "xhost_run", "xhost_hold", "xhost_theirs", "xhost_wait", "xgpu_none", "xgpu_theirs", "xgpu_wait", "pool_hold_other"))
 _VRAM_CODES = frozenset(("vram", "mps_busy", "ext_gpu"))
 _CPU_CODES = frozenset(("cpu", "cpu_est", "cpu_other"))
 _RAM_CODES = frozenset(("ram", "ram_est"))

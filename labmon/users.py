@@ -45,7 +45,7 @@ from . import store as DB
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
@@ -2426,6 +2426,9 @@ def _hold_label(kind: str, gpu_n: int | None, excl: str | None, all_cards: bool,
                 can_see: bool = False) -> str:
     """生成留卡排空摘要标签（room_hold_summary 唯一文案口径，#889）：
     can_see=True 时带项目/任务归属；can_see=False 时严格脱敏，绝不含任何项目名、任务名、路径、成组名或用户名。"""
+    if kind == "crash_hold":
+        who = f"{proj}/{name}" if can_see and proj and name else "任务"
+        return f"{who} 的修复缓冲期，可回填短任务"
     if can_see and (proj or name):
         who = f"{proj}/{name}" if (proj and name) else str(name or proj)
         if kind == "gang":
@@ -2524,6 +2527,8 @@ def _match_hold_wait(key: str, idx: dict, hold_count: int, *, slot_hold_count: i
     严格禁止跨类绑定与 slug/name/project/显式 slot id 冲突误绑，无法证实归属一律返回 (None, None) 走 fail-closed）。"""
     by_key = idx["by_key"]
     slug_proj = idx["slug_proj"]
+    if key.startswith(CRASH_PREFIX):  # 修复预约已注明归属，不能按等待人数回猜另一条清单
+        return None, None
     if key in by_key:
         w = by_key[key]
         return w, (str(w["project"]) if w.get("project") else None)
@@ -2594,7 +2599,8 @@ def _append_exclusive_holds(out: list[dict], raw_holds: dict, all_indices: list,
         if not cards and not all_cards:
             continue
         card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
-        gpu_n = waiting_gpu_n(w) if w else None
+        kind = "crash_hold" if v.get("crash") else "excl"
+        gpu_n = waiting_gpu_n(w) if w else v.get("ngpu")
         if gpu_n is None and isinstance(v.get("gpu_n"), int) and not isinstance(v.get("gpu_n"), bool) and v["gpu_n"] > 0:
             gpu_n = v["gpu_n"]
         if gpu_n is None and all_cards and all_indices:
@@ -2604,7 +2610,7 @@ def _append_exclusive_holds(out: list[dict], raw_holds: dict, all_indices: list,
         is_pool = bool((w and w.get("shared")) or (pk and name and (pk, name) in pool_holds))
         can_see = visible(proj)
         item: dict = {
-            "kind": "excl",
+            "kind": kind,
             "cards": ["*"] if all_cards else cards,
             "card_indices": card_indices,
             "all_cards": all_cards,
@@ -2613,7 +2619,7 @@ def _append_exclusive_holds(out: list[dict], raw_holds: dict, all_indices: list,
             "excl": excl,
             "pool": is_pool,
             "other": not can_see,
-            "label": _hold_label("excl", gpu_n, excl, all_cards, proj=proj, name=name, can_see=can_see),
+            "label": _hold_label(kind, gpu_n, excl, all_cards, proj=proj, name=name, can_see=can_see),
         }
         if can_see:
             if proj:
@@ -2691,7 +2697,7 @@ def _append_saved_holds(out: list[dict], raw_pre: list, all_indices: list, uuid_
                   if isinstance(pre.get("card_indices"), list)
                   else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i}))
         )
-        kind = "gang" if pre.get("kind") == "gang" else "excl"
+        kind = pre["kind"] if pre.get("kind") in ("gang", "crash_hold") else "excl"
         gpu_n = pre.get("gpu_n") if isinstance(pre.get("gpu_n"), int) and not isinstance(pre.get("gpu_n"), bool) and pre["gpu_n"] > 0 else None
         proj = str(pre["project"]) if pre.get("project") else None
         name = str(pre["name"]) if pre.get("name") else None
@@ -3077,6 +3083,9 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     raw_done = [r for r in (h.get("done") or []) if isinstance(r, dict)]
 
     nst = {k: v for k, v in st.items() if k in _STATUS_KEYS} if isinstance(st, dict) else {}
+    if isinstance(st, dict) and "crash_hold" in st:
+        nst["crash_hold"] = [r for r in st["crash_hold"] if r["project"] in own_set
+                             or (show_others and r["project"] not in (exclude_projs or ()))]
     if "log" in nh:
         nh["log"] = []
     if show_others:

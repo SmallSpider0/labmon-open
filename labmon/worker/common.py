@@ -638,6 +638,7 @@ class Paths:
         self.queues = os.path.join(self.dir, "queues")
         self.pid = os.path.join(self.dir, "worker.pid")
         self.log = os.path.join(self.dir, "worker.log")
+        self.prev = os.path.join(self.dir, "prev.json")
         self.status = os.path.join(self.dir, "status.json")
         self.usage = os.path.join(self.dir, "usage.jsonl")
         self.events = os.path.join(self.dir, "events.jsonl")      # 放行、跑完、中断、闸门、临时指令等结构化事件

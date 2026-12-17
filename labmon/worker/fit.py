@@ -6,6 +6,7 @@ import os
 from copy import copy
 
 from . import common as _C
+from . import crash as _CR
 from . import keepalive as _K
 from . import pure as _P
 from . import queue as _Q
@@ -77,7 +78,7 @@ def fit_snapshot(st):
             "room": None if room.get("ram") is None else room["ram"] + sum(j["ram"] for j in jobs), "margin": room.get("margin") or 0,
             "cpu_cap": room.get("cpu_cap"), "cpu_room": None if room.get("cpu") is None else room["cpu"] + sum(j["cpu"] for j in jobs),
             "jobs": jobs, "ext": st.get("external") or [], "gp": gp, "cpu": room.get("other_cpu"), "tags": (st.get("limits") or {}).get("tags") or {},
-            "holds": {k: {"cards": list(v.get("cards") or []), "until": v.get("until")} for k, v in (room.get("holds") or {}).items() if isinstance(v, dict)},
+            "holds": {k: dict(v, cards=list(v.get("cards") or []), until=v.get("until")) for k, v in (room.get("holds") or {}).items() if isinstance(v, dict)},
             "owner": set(room.get("owner") or []), "unacct": unacct_set, "unacct_info": unacct_info,
             "who": "对方" if st.get("guest") else "labmon 之外的进程",
             "guest": bool(st.get("guest")), "kept": bool((st.get("guest") or {}).get("keep")), "cut": None, "brief": False, "gangs": {}, "gfirst": {},
@@ -203,12 +204,13 @@ class FitHost:
         这一行当新来的加进去：开始等的时刻为此刻（搬来的清单在那台 worker 上从头计时）；这台本来就在等的同一行（同清单同名）沿用它的 since、不重复算。
         调度设置读这台的 sched.json（Worker.policy，同真放行），用量取状态的 share.use，优先取它的 focus 临时指令。
         原因里别的项目只说“他项任务”，不写项目与任务名。"""
-        if _P.barrier_of(self.st) is None:
+        if _P.barrier_of(self.st, t) is None:
             return None                                   # 没有屏障：在等的上一轮都没放行，资源放得下的新来的照放
         me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"],
               "ngpu": x.get("ngpu", 0), "excl": x.get("excl"),
               "ram": x.get("ram"), "ram_src": x.get("ram_src"), "tag": x.get("tag"),
               "charge": _S.charge_hours(x.get("cards", 0), x["dur"])}
+        me["lane"] = x.get("lane")
         reqs = []
         for i, wt in enumerate(self.st.get("waiting") or []):
             pos, since = wt.get("pos"), wt.get("since")
@@ -251,7 +253,7 @@ class FitHost:
         focus = {o.get("target") for o in self.ovr if o.get("kind") == "focus"}
         out = _S.admit(reqs + [me], focus, pol, use, t,
                        lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),
-                       cuse=cuse, contended=contended)
+                       cuse=cuse, contended=contended, holds=dict(self.S["holds"]))
         hit = next(((why, pos) for q, why, pos in out if q is me), None)
         if hit is None:
             return None
@@ -278,6 +280,8 @@ class FitHost:
         if "" in self.solo:
             return None, "这次已把没有实测的 %s 分到这台（只在这台没有别的 labmon 任务时开） → 不再与它同开" % self.solo[""]
         S, gpu = self.S, x["ngpu"] > 0
+        if S["holds"]:
+            x = dict(x, lane=(r.get("q") or {}).get("key"))
         src_s = e["src" if gpu else "ram_src"]
         hint = _S.is_hint_src(src_s)
         free = _S.card_free(S)
@@ -338,6 +342,7 @@ class FitHost:
         else:
             say = "不用 GPU，内存要 %.0f GiB（%s）、%d 核（%s）" % (rneed, rsrc, need, csrc)
         S["jobs"].append(_S.acct_job(x, cs, t, None, S["cpu_cap"], _S.snap_ngpus(S)))
+        _CR.take(S["holds"], x, t)
         self.lanes.append((r["name"], [y["i"] for y in cs]))
         if hint:                                          # 没有实测的不与别的同卡（同一次 fit 后面分的也算）
             _S.solo_note(self.solo, x, cs, r["name"])

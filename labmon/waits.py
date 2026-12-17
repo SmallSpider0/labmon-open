@@ -28,7 +28,7 @@ from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP
-from .worker.pure import DEAD_DEPS, DEP_STALE_S, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, dedup_lane_replicas, job_key, lane_authority_rank, lane_file_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import CRASH_PREFIX, DEAD_DEPS, DEP_STALE_S, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, dedup_lane_replicas, job_key, lane_authority_rank, lane_file_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
 
 _JobKey = tuple[str, str]
 _JobStatus = Literal["running", "queued", "blocked", "done", "failed", "missing", "unknown"]
@@ -395,11 +395,16 @@ def dup_refused(out: Path, t: float | None = None) -> _Refusal | None:
     return r
 
 
+def _wake_live(w: DB.JsonRow) -> bool:
+    return not w["key"].startswith(CRASH_PREFIX) or w["until"] > util.now()
+
+
 def _wakes(pid: str, hosts: set[str] | None, overview: Path | None = None) -> _Alerts:
     """全局快照 wake 里给这个项目的 {key: msg}。projects：只报给这些项目（None 为都报）；host：只报给项目快照里有这台主机的项目（要还、已还、对方在用），
     hosts 为 None 时只取不带 host 的。overview：测试换一份全局快照用。"""
     return {w["key"]: w["msg"] for w in ((load_json(overview, None) if overview else snapshot()) or {}).get("wake") or []
-            if (w.get("projects") is None or pid in w["projects"]) and (not w.get("host") or w["host"] in (hosts or ()))}
+            if (w.get("projects") is None or pid in w["projects"]) and (not w.get("host") or w["host"] in (hosts or ()))
+            and _wake_live(w)}
 
 
 def check_told(cfg: DB.JsonRow, sf: Path, overview: Path | None = None, *, remember: bool = True) -> list[str]:
@@ -529,6 +534,7 @@ def wait_check(
     current = {
         a["key"]: a["msg"] for a in (snap or {}).get("alerts", [])
         if a.get("to") != "user" and _dep_cycle_lid(a, cycle_lids) is None
+        and _wake_live(a)
     }   # 只给用户的（常驻主机 host_down:）不叫醒会话，labmon status 照列（#88、#715）；与 cycle_lanes 同一车道的 dep:...:cycle 精确归一到 cycle_wake_key 去重
     if viewer:
         from .colab_pool.drive_plan import delivery_alerts

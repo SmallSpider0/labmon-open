@@ -37,6 +37,7 @@
     labmon queue new <host|pool> <jobs> [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
     labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
     labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；--force 收回共享清单里所在主机失联的认领行）
+    labmon crash-hold extend|release <项目> --host id --id 预约标识  延长或释放修复缓冲期
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
     labmon project list [--json]                          列出工作台可见项目（含已归档）
@@ -1781,6 +1782,14 @@ def main(argv: list[str] | None = None) -> int:
     if argv in (["--version"], ["-V"]):
         print(f"labmon {dist.version()}")
         return 0
+    if argv[:1] == ["crash-hold"]:
+        ap = argparse.ArgumentParser(prog="labmon crash-hold", description="延长一次或提前释放修复缓冲期")
+        ap.add_argument("action", choices=("extend", "release"))
+        ap.add_argument("target", help="项目名")
+        ap.add_argument("--host", required=True, help="失败任务实际运行的主机")
+        ap.add_argument("--id", required=True, help="labmon wait 或 worker status 提示的预约 id")
+        a = ap.parse_args(argv[1:])
+        return client.run("POST", f"/api/override/crash-hold/{a.action}", {"target": a.target, "hosts": [a.host], "id": a.id}, ap=ap)
     if argv[:1] and argv[0] in OVR:
         return cmd_override(argv)
     if argv[:2] == ["project", "list"]:
