@@ -39,7 +39,7 @@ class AdapterTest(SmallTest):
             CC.colab(runner, ["colab", op], 5, entry="launch_check", wait=self.fail)
             runner.assert_called_once()
         with mock.patch.object(CC, "transport", return_value=(1, "", "429")) as call:
-            CC.run(["rclone", "cleanup", "demo:"], timeout=5)
+            CC.run(["colab", "stop", "-s", "demo"], timeout=5)
             call.assert_called_once()
 
     def test_proxy_reload_respects_explicit_env(self):

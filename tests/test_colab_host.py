@@ -999,11 +999,13 @@ class ColabHostRedteamRegressionTest(MediumTest):
             self.assertIsNone(CLP._next_queued_job_in_conn(conn, pid, exclude_job_ids={jmap["urgent"], jmap["first"]}, now=T0 + 10))
 
         # P1-09：验证真实 CD.run_remote_drive_action 签名调用零 TypeError
-        rconf = self.tmp / "rclone.conf"
-        rconf.write_text(
-            '[gd]\ntype = drive\ntoken = {"access_token":"ya29.fake_short_tok","expiry":"2099-01-01T00:00:00Z"}\n',
-            encoding="utf-8",
-        )
+        tok_p = self.tmp / "drive_oauth.json"
+        tok_p.write_text(json.dumps({
+            "access_token": "ya29.fake_short_tok",
+            "refresh_token": "1//rt-fake",
+            "expires_at": T0 + 3000.0,
+            "scope": "https://www.googleapis.com/auth/drive",
+        }), encoding="utf-8")
         fake_colab = self.tmp / "fake-colab"
         fake_colab.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake_colab.chmod(0o755)
@@ -1011,7 +1013,7 @@ class ColabHostRedteamRegressionTest(MediumTest):
             pool_id=pid, urls=["https://p.local"], token=prov_tok, state_path=self.tmp / "drv.json",
             colab_bin=str(fake_colab),
             runner=lambda a, to, si: (0, "", ""), requester=lambda b, m, p, bd, to: (200, {"ok": True}),
-            drive_auth=CD.DriveAuthProvider(remote="gd", rclone_conf=rconf, env={}, clock=lambda: T0),
+            drive_auth=CD.DriveAuthProvider(token_path=tok_p, env={}, clock=lambda: T0),
             clock=lambda: T0, sleep=lambda _: None,
         )
         d.state.note_managed_session("labmon-pool-alice-d1", {"managed": True, "origin_op_id": "new-test"})
@@ -2376,7 +2378,7 @@ class ColabHostV6AuditClosureTest(MediumTest):
         CLP.handle_provider_ack(pid, {"op_id": "rec-prestop", "op": "sessions", "ok": True, "boot_id": "b1", "sample_id": "s-prestop", "observed_at": T0 + 19, "sessions": [{"name": "labmon-pool-alice-noid", "endpoint": "e-old", "accel": "T4"}]}, provider_id="p1", t=T0 + 22)
         self.assertNotIn("labmon-pool-alice-noid", [c["session_name"] for c in CLP.get_pool_host_view(pid, who=alice, t=T0 + 22)["warm_cards"]])
         # P1-N04：常规心跳 send_heartbeat(include_usage=False) 绝不同步调用 usage/Drive 扫描，只异步唤醒统计线程
-        d_st = CH.ColabHostDaemon(pool_id=pid, urls=["https://p.local"], token=prov_tok, drive_remote="gd", pool_root="labmon-pool", state_path=self.tmp / "st_dec.json", runner=lambda a, to, si: (0, "[colab] No active sessions found on server.\n", ""), requester=lambda b, m, p, bd, to: (200, {"ok": True}), clock=lambda: T0 + 30, sleep=lambda _: None)
+        d_st = CH.ColabHostDaemon(pool_id=pid, urls=["https://p.local"], token=prov_tok, pool_root="labmon-pool", state_path=self.tmp / "st_dec.json", runner=lambda a, to, si: (0, "[colab] No active sessions found on server.\n", ""), requester=lambda b, m, p, bd, to: (200, {"ok": True}), clock=lambda: T0 + 30, sleep=lambda _: None)
         with mock.patch.object(CH, "read_colab_usage", side_effect=AssertionError("hb must not sync usage")), \
              mock.patch.object(EP, "read_drive_quota", side_effect=AssertionError("hb must not sync drive")):
             self.assertEqual(d_st.send_heartbeat(include_usage=False)[0], 200)
@@ -2570,7 +2572,8 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
                 d._refresh_usage_and_drive_cache(force=True)
             return 200, {"ok": True, "usage_saved": True, "drive_saved": True}
         d = CH.ColabHostDaemon(
-            pool_id=pid, urls=["https://p.local"], token=prov_tok, drive_remote="gd", pool_root="labmon-pool",
+            pool_id=pid, urls=["https://p.local"], token=prov_tok, pool_root="labmon-pool",
+            drive_auth=CD.DriveAuthProvider(credential_source=lambda: {"access_token": "ya29.fake", "expires_at": T0 + 3000, "scope": "https://www.googleapis.com/auth/drive"}, clock=lambda: T0),
             state_path=self.tmp / "r3_cas.json",
             runner=lambda a, to, si: (0, "[colab] No active sessions found on server.\n", ""),
             requester=fake_req, clock=lambda: T0 + 10, sleep=lambda _: None,
@@ -2599,7 +2602,8 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
             hb_order.append(bool((bd or {}).get("usage")))
             return 200, {"ok": True, "usage_saved": True, "drive_saved": True}
         d = CH.ColabHostDaemon(
-            pool_id=pid, urls=["https://p.local"], token=prov_tok, drive_remote="gd", pool_root="labmon-pool",
+            pool_id=pid, urls=["https://p.local"], token=prov_tok, pool_root="labmon-pool",
+            drive_auth=CD.DriveAuthProvider(credential_source=lambda: {"access_token": "ya29.fake", "expires_at": T0 + 3000, "scope": "https://www.googleapis.com/auth/drive"}, clock=lambda: T0),
             state_path=self.tmp / "r3_lock.json",
             runner=lambda a, to, si: (0, "[colab] No active sessions found on server.\n", ""),
             requester=fake_req, clock=lambda: T0 + 20, sleep=lambda _: None,

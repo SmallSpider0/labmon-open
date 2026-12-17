@@ -84,6 +84,7 @@ class FakeDriveState:
             "id": item["id"],
             "name": item["name"],
             "mimeType": item["mimeType"],
+            "parents": list(item.get("parents") or []),
             "modifiedTime": item.get("modifiedTime") or self._next_mtime(),
         }
         if item.get("shortcutDetails"):
@@ -171,6 +172,12 @@ class FakeDriveState:
                 out = self._handle_resumable_put(parsed.path, hdrs, body)
             elif parsed.path.startswith("/upload/drive/v3/files"):
                 out = self._handle_upload(method, parsed.path, qs, hdrs, body)
+            elif parsed.path == "/drive/v3/about":
+                out = self._handle_about()
+            elif parsed.path == "/drive/v3/files/trash" and method == "DELETE":
+                for fid in [k for k, v in self.items.items() if v.get("trashed")]:
+                    del self.items[fid]
+                out = (204, b"", {})
             elif parsed.path.startswith("/drive/v3/files"):
                 out = self._handle_files(method, parsed.path, qs, body)
             else:
@@ -180,6 +187,19 @@ class FakeDriveState:
                 if err is not None:
                     raise err
             return out
+
+    def _handle_about(self) -> Tuple[int, bytes, Dict[str, str]]:
+        in_drive = sum(len(it.get("data", b"")) for it in self.items.values() if not it.get("trashed"))
+        in_trash = sum(len(it.get("data", b"")) for it in self.items.values() if it.get("trashed"))
+        payload = {
+            "storageQuota": {
+                "limit": str(15 * 1024 ** 3),
+                "usage": str(in_drive + in_trash),
+                "usageInDrive": str(in_drive),
+                "usageInDriveTrash": str(in_trash),
+            }
+        }
+        return 200, json.dumps(payload).encode("utf-8"), {}
 
     def _handle_files(self, method: str, path: str, qs: Dict[str, List[str]], body: bytes) -> Tuple[int, bytes, Dict[str, str]]:
         tail = path[len("/drive/v3/files"):].strip("/")
@@ -1127,33 +1147,45 @@ class SeqlockAndManifestTest(SmallTest):
 class DriveAuthAndBudgetTest(SmallTest):
     """P1-03 临时 0600 conf 刷新、P1-09 清单 401 穿透、P1-16 8KiB 预算、P2-22/23/24 汇总与缓存。"""
 
-    def test_p1_03_env_only_temp_conf_refresh_strips_old_env_and_validates_ttl(self) -> None:
+    def test_p1_03_pure_python_oauth_refresh_and_ttl_guard(self) -> None:
         now_box = [1_700_000_000.0]
         seen: Dict[str, Any] = {}
-        old_tok = json.dumps({"access_token": "ya29.expired", "refresh_token": "1//rt-env", "expiry": "2020-01-01T00:00:00Z"})
-        env = {"RCLONE_CONFIG_GDRIVE_TYPE": "drive", "RCLONE_CONFIG_GDRIVE_TOKEN": old_tok, "HTTPS_PROXY": "http://127.0.0.1:7890"}
 
-        def _fake_rclone(argv: List[str], _to: float, proc_env: Optional[Dict[str, str]]) -> subprocess.CompletedProcess:
-            seen["argv"] = argv
-            seen["env"] = dict(proc_env or {})
-            cfg_path = Path(argv[argv.index("--config") + 1])
-            seen["mode"] = os.stat(cfg_path).st_mode & 0o777
-            seen["tmp_path"] = cfg_path
-            new_tok = json.dumps({"access_token": "ya29.fresh-env", "refresh_token": "1//rt-env", "expiry": "2026-12-31T00:00:00Z"})
-            cfg_path.write_text(f"[gdrive]\ntype = drive\ntoken = {new_tok}\n", encoding="utf-8")
-            return subprocess.CompletedProcess(argv, 0, '{"total":10}', "")
+        def _oauth(req: urllib.request.Request) -> Any:
+            seen["url"] = req.full_url
+            seen["body"] = (req.data or b"").decode("utf-8")
+            return _http_resp(
+                req.full_url,
+                200,
+                json.dumps({
+                    "access_token": "ya29.fresh-oauth",
+                    "expires_in": 3600,
+                    "scope": "https://www.googleapis.com/auth/drive",
+                }).encode("utf-8"),
+                {},
+            )
 
-        prov = CD.DriveAuthProvider(
-            remote="gdrive", rclone_conf=Path("/nonexistent/rclone.conf"), rclone_bin="/usr/bin/rclone",
-            env=env, rclone_runner=_fake_rclone, clock=lambda: now_box[0], sleep=lambda _s: None,
-        )
-        auth = prov.export_vm_auth()
-        self.assertEqual(auth["access_token"], "ya29.fresh-env")
-        self.assertEqual(seen["mode"], 0o600)
-        self.assertFalse(seen["tmp_path"].exists())  # finally 已删临时文件
-        self.assertNotIn("RCLONE_CONFIG_GDRIVE_TOKEN", seen["env"])
-        self.assertNotIn("RCLONE_CONFIG", seen["env"])
-        self.assertEqual(seen["env"].get("HTTPS_PROXY"), "http://127.0.0.1:7890")
+        with tempfile.TemporaryDirectory() as td:
+            tok_p = Path(td) / "drive_oauth.json"
+            tok_p.write_text(json.dumps({
+                "access_token": "ya29.expired",
+                "refresh_token": "1//rt-local",
+                "expires_at": 1_600_000_000.0,
+                "scope": "https://www.googleapis.com/auth/drive",
+                "client_id": "12345678-demo.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-demo-secret",
+            }), encoding="utf-8")
+            prov = CD.DriveAuthProvider(
+                token_path=tok_p, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None,
+            )
+            auth = prov.export_vm_auth()
+            self.assertEqual(auth["access_token"], "ya29.fresh-oauth")
+            self.assertNotIn("refresh_token", auth)
+            self.assertNotIn("client_secret", auth)
+            self.assertIn("grant_type=refresh_token", seen["body"])
+            saved = json.loads(tok_p.read_text(encoding="utf-8"))
+            self.assertEqual(saved["access_token"], "ya29.fresh-oauth")
+            self.assertEqual(os.stat(tok_p).st_mode & 0o777, 0o600)
 
     def test_p1_09_manifest_401_preserves_auth_kind_and_triggers_outer_refresh(self) -> None:
         now_box = [1_700_000_000.0]
@@ -1161,7 +1193,16 @@ class DriveAuthAndBudgetTest(SmallTest):
 
         def _oauth(req: urllib.request.Request) -> Any:
             oauth_n["n"] += 1
-            return _http_resp(req.full_url, 200, json.dumps({"access_token": f"ya29.t{oauth_n['n']}", "expires_in": 3600}).encode(), {})
+            return _http_resp(
+                req.full_url,
+                200,
+                json.dumps({
+                    "access_token": f"ya29.t{oauth_n['n']}",
+                    "expires_in": 3600,
+                    "scope": "https://www.googleapis.com/auth/drive",
+                }).encode(),
+                {},
+            )
 
         state = FakeDriveState(valid_tokens={"ya29.t1", "ya29.t2"})
         expired_once = {"done": False}
@@ -1176,10 +1217,16 @@ class DriveAuthAndBudgetTest(SmallTest):
         state.faults.append(_expire_on_manifest)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            conf = root / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.old", "refresh_token": "1//rt", "expiry": "2020-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\nclient_id = c1\nclient_secret = s1\ntoken = {tok}\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
+            tok_p = root / "drive_oauth.json"
+            tok_p.write_text(json.dumps({
+                "access_token": "ya29.old",
+                "refresh_token": "1//rt",
+                "expires_at": 1_600_000_000.0,
+                "scope": "https://www.googleapis.com/auth/drive",
+                "client_id": "12345678-c1.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-s1",
+            }), encoding="utf-8")
+            prov = CD.DriveAuthProvider(token_path=tok_p, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
             base = root / "work"
             (base / "output").mkdir(parents=True)
             (base / "output" / "a.txt").write_text("ok", encoding="utf-8")
@@ -1272,13 +1319,28 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             release.wait(timeout=3.0)
             if fail_mode["fail"]:
                 return _http_resp(req.full_url, 400, b'{"error":"invalid_grant"}', {})
-            return _http_resp(req.full_url, 200, json.dumps({"access_token": f"ya29.sf-{hits['n']}", "expires_in": 3600}).encode(), {})
+            return _http_resp(
+                req.full_url,
+                200,
+                json.dumps({
+                    "access_token": f"ya29.sf-{hits['n']}",
+                    "expires_in": 3600,
+                    "scope": "https://www.googleapis.com/auth/drive",
+                }).encode(),
+                {},
+            )
 
         with tempfile.TemporaryDirectory() as td:
-            conf = Path(td) / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.init", "refresh_token": "1//rt", "expiry": "2099-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\nclient_id = c\nclient_secret = s\ntoken = {tok}\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
+            tok_p = Path(td) / "drive_oauth.json"
+            tok_p.write_text(json.dumps({
+                "access_token": "ya29.init",
+                "refresh_token": "1//rt",
+                "expires_at": now_box[0] + 1800,
+                "scope": "https://www.googleapis.com/auth/drive",
+                "client_id": "12345678-c.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-s",
+            }), encoding="utf-8")
+            prov = CD.DriveAuthProvider(token_path=tok_p, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
             out: List[Any] = []
             self._run_overlap(
                 prov, entered, release,
@@ -1476,14 +1538,26 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
             if hits["n"] == 1:
                 entered.set()
                 release.wait(timeout=3.0)
-                return _http_resp(req.full_url, 200, json.dumps({"access_token": "ya29.short-1200", "expires_in": 1200}).encode(), {})
-            return _http_resp(req.full_url, 200, json.dumps({"access_token": "ya29.long-3600", "expires_in": 3600}).encode(), {})
+                return _http_resp(
+                    req.full_url, 200,
+                    json.dumps({"access_token": "ya29.short-1200", "expires_in": 1200, "scope": "https://www.googleapis.com/auth/drive"}).encode(), {},
+                )
+            return _http_resp(
+                req.full_url, 200,
+                json.dumps({"access_token": "ya29.long-3600", "expires_in": 3600, "scope": "https://www.googleapis.com/auth/drive"}).encode(), {},
+            )
 
         with tempfile.TemporaryDirectory() as td:
-            conf = Path(td) / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.old", "refresh_token": "1//rt", "expiry": "2020-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\nclient_id = c\nclient_secret = s\ntoken = {tok}\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
+            tok_p = Path(td) / "drive_oauth.json"
+            tok_p.write_text(json.dumps({
+                "access_token": "ya29.old",
+                "refresh_token": "1//rt",
+                "expires_at": 1_600_000_000.0,
+                "scope": "https://www.googleapis.com/auth/drive",
+                "client_id": "12345678-c.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-s",
+            }), encoding="utf-8")
+            prov = CD.DriveAuthProvider(token_path=tok_p, env={}, opener=_make_memory_opener(_oauth), clock=lambda: now_box[0], sleep=lambda _s: None)
             res: Dict[str, Any] = {}
             self._run_overlap(
                 prov, entered, release,
@@ -1513,10 +1587,14 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
         now_box = [1_700_000_000.0]
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            conf = root / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.ok", "refresh_token": "1//rt", "expiry": "2099-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\ntoken = {tok}\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, clock=lambda: now_box[0], sleep=lambda _s: None)
+            tok_p = root / "drive_oauth.json"
+            tok_p.write_text(json.dumps({
+                "access_token": "ya29.ok",
+                "refresh_token": "1//rt",
+                "expires_at": now_box[0] + 3000.0,
+                "scope": "https://www.googleapis.com/auth/drive",
+            }), encoding="utf-8")
+            prov = CD.DriveAuthProvider(token_path=tok_p, env={}, clock=lambda: now_box[0], sleep=lambda _s: None)
             work, ckpt = root / "work", root / "ckpt"
             (work / "output").mkdir(parents=True)
             (work / "output" / "metrics.json").write_text('{"acc":0.95}\n', encoding="utf-8")
@@ -1557,10 +1635,14 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
         state.valid_tokens.add("ya29.ok")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            conf = root / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.ok", "refresh_token": "1//rt", "expiry": "2099-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\ntoken = {tok}\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, clock=lambda: 1_700_000_000.0, sleep=lambda _s: None)
+            tok_p = root / "drive_oauth.json"
+            tok_p.write_text(json.dumps({
+                "access_token": "ya29.ok",
+                "refresh_token": "1//rt",
+                "expires_at": 1_700_003_000.0,
+                "scope": "https://www.googleapis.com/auth/drive",
+            }), encoding="utf-8")
+            prov = CD.DriveAuthProvider(token_path=tok_p, env={}, clock=lambda: 1_700_000_000.0, sleep=lambda _s: None)
             work, ckpt = root / "work", root / "ckpt"
             (work / "output").mkdir(parents=True)
             (work / "output" / "res.txt").write_text("done", encoding="utf-8")
@@ -1606,10 +1688,14 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
         state.valid_tokens.add("ya29.ok")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            conf = root / "rclone.conf"
-            tok = json.dumps({"access_token": "ya29.ok", "refresh_token": "1//rt", "expiry": "2099-01-01T00:00:00Z"})
-            conf.write_text(f"[gdrive]\ntype = drive\ntoken = {tok}\n", encoding="utf-8")
-            prov = CD.DriveAuthProvider(remote="gdrive", rclone_conf=conf, env={}, clock=lambda: 1_700_000_000.0, sleep=lambda _s: None)
+            tok_p = root / "drive_oauth.json"
+            tok_p.write_text(json.dumps({
+                "access_token": "ya29.ok",
+                "refresh_token": "1//rt",
+                "expires_at": 1_700_003_000.0,
+                "scope": "https://www.googleapis.com/auth/drive",
+            }), encoding="utf-8")
+            prov = CD.DriveAuthProvider(token_path=tok_p, env={}, clock=lambda: 1_700_000_000.0, sleep=lambda _s: None)
             work, ckpt = root / "work", root / "ckpt"
             (work / "output").mkdir(parents=True)
             (work / "output" / "res.txt").write_text("done", encoding="utf-8")
@@ -1629,19 +1715,17 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
                     self.assertEqual(CD.drive_cli(["push-out", "--dst-remote", "pool/out"], auth_provider=prov), 0)
             self.assertEqual([x["p"]["attempt_id"] for x in seen], ["att-rem-1", "att-rem-2", ""])
 
-    def test_drive_cli_help_distinguishes_remote_vm_rclone_from_local_reuse(self) -> None:
-        """P2 #1225：pull/push-ckpt/push-out 的 --remote 帮助文案须明确远端 VM 同步须显式独立 rclone 远端。"""
+    def test_drive_cli_help_has_ls_and_no_legacy_remote_flag(self) -> None:
+        """#1239：labmon colab drive 提供 ls/push/fetch/pull/push-ckpt/push-out，彻底移除旧 --remote 选项。"""
         import argparse
         ap = CD.build_drive_parser()
         sub_actions = [a for a in ap._actions if isinstance(a, argparse._SubParsersAction)]
         self.assertTrue(sub_actions)
         choices = sub_actions[0].choices
-        for sub_name in ("pull", "push-ckpt", "push-out"):
+        self.assertIn("ls", choices)
+        for sub_name in ("ls", "push", "fetch", "pull", "push-ckpt", "push-out"):
             h = choices[sub_name].format_help()
-            self.assertIn("--remote", h)
-            self.assertIn("远端 VM 同步必填", h, sub_name)
-            self.assertIn("--local", h, sub_name)
-            self.assertNotIn("（省略时复用 Colab 登录）", h, sub_name)
+            self.assertNotIn("--remote", h, sub_name)
 
 
 class Py38RuntimeAndStubTest(LargeTest):

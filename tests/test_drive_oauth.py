@@ -1,0 +1,402 @@
+"""纯 Python Google Drive OAuth 客户端、两级 Client ID 自动发现与看板接口全离线回归测试（#1239）。"""
+from __future__ import annotations
+
+import contextlib
+import http.client
+import io
+import json
+import os
+import stat
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+from labmon import backup, colab_drive, colab_drive_sync as CDS, drive_oauth as DO, ephemeral as EP
+from tests import fixtures
+from tests.sizes import MediumTest, SmallTest
+from tests.test_colab_drive import FakeDriveState, _make_drive_opener
+
+SAMPLE_CID = "123456789012-syntheticoauthclient.apps.googleusercontent.com"
+SAMPLE_SECRET = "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12345"
+BOARD_CID = "987654321098-boardteamclientid0000.apps.googleusercontent.com"
+BOARD_SECRET = "GOCSPX-BoardTeamDesktopSecret67890"
+
+
+class _FakeResp:
+    def __init__(self, payload: dict, status: int = 200) -> None:
+        self._raw = json.dumps(payload).encode("utf-8")
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> "_FakeResp":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+
+class _MockTokenOpener:
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self.calls: list[dict[str, str]] = []
+
+    def open(self, req: urllib.request.Request, timeout: float = 0) -> _FakeResp:
+        body = (req.data or b"").decode("utf-8")
+        form = {k: v[0] for k, v in urllib.parse.parse_qs(body).items()}
+        self.calls.append(form)
+        return self._handler(req.full_url, form)
+
+
+def _http_call(port: int, method: str, path: str, *, token: str = "", body: dict | None = None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        raw = b""
+        if body is not None:
+            raw = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        elif method in ("POST", "PUT", "PATCH", "DELETE"):
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=raw if body is not None else None, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8", errors="replace")
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        try:
+            parsed = json.loads(data)
+        except ValueError:
+            parsed = data
+        return resp.status, hdrs, parsed
+    finally:
+        conn.close()
+
+
+class DriveOAuthParseAndDiscoveryTest(SmallTest):
+    def setUp(self) -> None:
+        self.tmp = fixtures.mkdtemp(self, prefix="labmon-doauth-")
+        DO.invalidate_board_client_cache()
+
+    def test_parse_installed_flat_and_reject_invalid(self) -> None:
+        installed = {
+            "installed": {
+                "client_id": SAMPLE_CID,
+                "client_secret": SAMPLE_SECRET,
+                "auth_uri": DO.DEFAULT_AUTH_URI,
+                "token_uri": DO.DEFAULT_TOKEN_URI,
+            }
+        }
+        p1 = DO.parse_oauth_client_payload(json.dumps(installed))
+        self.assertEqual(p1["client_id"], SAMPLE_CID)
+        self.assertEqual(p1["client_secret"], SAMPLE_SECRET)
+        p2 = DO.parse_oauth_client_payload({"raw_json": json.dumps(installed), "app_name": " Labmon Drive "})
+        self.assertEqual(p2["app_name"], "Labmon Drive")
+        p3 = DO.parse_oauth_client_payload({"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET})
+        self.assertEqual(p3["token_uri"], DO.DEFAULT_TOKEN_URI)
+        self.assertTrue(DO.mask_client_id(SAMPLE_CID).startswith("123456…"))
+        with self.assertRaisesRegex(ValueError, "Web 应用"):
+            DO.parse_oauth_client_payload({"web": {"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET}})
+        with self.assertRaisesRegex(ValueError, "Google 官方 HTTPS"):
+            DO.parse_oauth_client_payload({"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET, "token_uri": "https://evil.example/token"})
+
+    def test_two_level_client_discovery_precedence(self) -> None:
+        local_p = self.tmp / "drive_oauth_client.json"
+        board_calls = 0
+
+        def _fetch():
+            nonlocal board_calls
+            board_calls += 1
+            return {"configured": True, "client_id": BOARD_CID, "client_secret": BOARD_SECRET, "app_name": "TeamDrive"}
+
+        # 1. 本机缺失 -> 自动回退看板团队配置
+        cfg_b, src_b = DO.resolve_oauth_client(client_path=local_p, board_fetcher=_fetch)
+        self.assertEqual(src_b, "board")
+        self.assertEqual(cfg_b["client_id"], BOARD_CID)
+        self.assertEqual(board_calls, 1)
+
+        # 2. 本机配置存在 -> 本机优先，不请求看板
+        DO.save_local_client({"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET}, client_path=local_p)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(local_p.stat().st_mode), 0o600)
+        cfg_l, src_l = DO.resolve_oauth_client(client_path=local_p, board_fetcher=_fetch)
+        self.assertEqual(src_l, "local")
+        self.assertEqual(cfg_l["client_id"], SAMPLE_CID)
+        self.assertEqual(board_calls, 1)
+
+        # 3. 两级都缺失 -> 稳定错误码 oauth_client_missing
+        local_p.unlink()
+        with self.assertRaises(DO.DriveOAuthError) as ctx:
+            DO.resolve_oauth_client(client_path=local_p, board_fetcher=lambda: {"configured": False})
+        self.assertEqual(ctx.exception.code, "oauth_client_missing")
+
+    def test_invalid_grant_refresh_yields_token_expired_guide(self) -> None:
+        def _fail(url: str, form: dict[str, str]):
+            body = json.dumps({"error": "invalid_grant", "error_description": "Token has been expired or revoked."}).encode("utf-8")
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(body))
+
+        opener = _MockTokenOpener(_fail)
+        with self.assertRaises(DO.DriveOAuthError) as ctx:
+            DO.refresh_access_token(
+                client_id=SAMPLE_CID,
+                client_secret=SAMPLE_SECRET,
+                refresh_token="1//expired-rt",
+                opener=opener,
+                sleep=lambda _: None,
+            )
+        self.assertEqual(ctx.exception.code, "token_expired")
+        self.assertIn("labmon colab drive-login", str(ctx.exception))
+        self.assertIn("发布应用", str(ctx.exception))
+
+        # DriveAuthProvider 刷新命中 invalid_grant 时同样保留 token_expired 错误码
+        tok_p = self.tmp / "tok.json"
+        DO.save_local_token({
+            "access_token": "old-at",
+            "refresh_token": "1//expired-rt",
+            "expires_at": 100.0,
+            "scope": DO.DRIVE_SCOPE,
+            "client_id": SAMPLE_CID,
+            "client_secret": SAMPLE_SECRET,
+        }, token_path=tok_p)
+        prov = colab_drive.DriveAuthProvider(token_path=tok_p, opener=opener, clock=lambda: 500.0)
+        with self.assertRaises(colab_drive.DriveAuthError) as pctx:
+            prov.local_auth()
+        self.assertEqual(pctx.exception.code, "token_expired")
+
+
+class DriveOAuthPkceCliTest(MediumTest):
+    def setUp(self) -> None:
+        self.tmp = fixtures.mkdtemp(self, prefix="labmon-pkce-")
+        self.client_p = self.tmp / "drive_oauth_client.json"
+        self.token_p = self.tmp / "drive_oauth.json"
+        DO.invalidate_board_client_cache()
+
+    def _make_exchange_opener(self) -> _MockTokenOpener:
+        def _exchange(url: str, form: dict[str, str]) -> _FakeResp:
+            self.assertEqual(form["grant_type"], "authorization_code")
+            self.assertGreaterEqual(len(form["code_verifier"]), 43)
+            return _FakeResp({
+                "access_token": "ya29.pkce-ok-1",
+                "refresh_token": "1//pkce-rt-1",
+                "expires_in": 3600,
+                "scope": DO.DRIVE_SCOPE,
+                "token_type": "Bearer",
+            })
+
+        return _MockTokenOpener(_exchange)
+
+    def _make_browser_driver(self, seen: list[int]):
+        def _fake_browser(auth_url: str) -> bool:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(auth_url).query)
+            self.assertEqual(qs["code_challenge_method"], ["S256"])
+            self.assertEqual(qs["access_type"], ["offline"])
+            self.assertEqual(qs["scope"], [DO.DRIVE_SCOPE])
+            redirect, state = qs["redirect_uri"][0], qs["state"][0]
+
+            def _hit() -> None:
+                try:
+                    urllib.request.urlopen(f"{redirect}?state=wrong&code=bad", timeout=5)
+                except urllib.error.HTTPError as exc:
+                    seen.append(exc.code)
+                with urllib.request.urlopen(f"{redirect}?state={urllib.parse.quote(state)}&code=auth-code-ok", timeout=5) as r:
+                    seen.append(r.status)
+
+            threading.Thread(target=_hit, daemon=True).start()
+            return True
+
+        return _fake_browser
+
+    def test_pkce_loopback_and_client_file(self) -> None:
+        raw_dl = self.tmp / "gcloud_desktop.json"
+        raw_dl.write_text(json.dumps({"installed": {"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET}}), encoding="utf-8")
+        seen: list[int] = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = DO.drive_login_cli(
+                ["--client-file", str(raw_dl), "--timeout", "10"],
+                client_path=self.client_p,
+                token_path=self.token_p,
+                open_browser=self._make_browser_driver(seen),
+                opener=self._make_exchange_opener(),
+                clock=lambda: 1000.0,
+                sleep=lambda _: None,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [400, 200])
+        self.assertIn("高级 → 转至应用（不安全）→ 继续", buf.getvalue())
+        self.assertTrue(self.client_p.is_file() and self.token_p.is_file())
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.token_p.stat().st_mode), 0o600)
+
+    def test_status_logout_and_no_browser(self) -> None:
+        DO.save_local_client({"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET, "app_name": "LabDrive"}, client_path=self.client_p)
+        DO.save_local_token({
+            "access_token": "ya29.ok",
+            "refresh_token": "1//rt-ok",
+            "expires_at": 1500.0,
+            "scope": DO.DRIVE_SCOPE,
+            "client_id": SAMPLE_CID,
+            "client_secret": SAMPLE_SECRET,
+        }, token_path=self.token_p)
+        st_buf = io.StringIO()
+        with contextlib.redirect_stdout(st_buf):
+            rc_st = DO.drive_status_cli(["--json"], client_path=self.client_p, token_path=self.token_p, clock=lambda: 1050.0)
+        self.assertEqual(rc_st, 0)
+        st = json.loads(st_buf.getvalue())
+        self.assertTrue(st["logged_in"])
+        self.assertEqual(st["client_source"], "local")
+        self.assertNotIn(SAMPLE_SECRET, st_buf.getvalue())
+
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            self.assertEqual(DO.drive_login_cli(["--logout", "--json"], client_path=self.client_p, token_path=self.token_p), 0)
+        self.assertFalse(self.token_p.exists())
+        self.assertTrue(self.client_p.exists())
+
+        # --no-browser 打印授权 URL 且不调浏览器打开器
+        browser_called: list[str] = []
+        nb_buf = io.StringIO()
+        with contextlib.redirect_stdout(nb_buf):
+            res = DO.run_pkce_login(
+                client={"client_id": SAMPLE_CID, "client_secret": SAMPLE_SECRET, "app_name": "LabDrive"},
+                token_path=self.token_p,
+                no_browser=True,
+                timeout_s=10.0,
+                open_browser=lambda u: browser_called.append(u),
+                on_auth_url=lambda u, _p: self._make_browser_driver([])(u),
+                opener=self._make_exchange_opener(),
+                clock=lambda: 2000.0,
+                sleep=lambda _: None,
+            )
+        self.assertTrue(res["ok"])
+        self.assertFalse(browser_called)
+
+
+class BoardDriveOAuthApiTest(MediumTest):
+    def setUp(self) -> None:
+        fixtures.isolated(self, lan="on")
+        DO.invalidate_board_client_cache()
+        self.srv = fixtures.board(self, scopes=("read", "project", "admin"), name="boss", role="admin")
+        self.port = self.srv.server_address[1]
+        self.tok_admin = fixtures.make_token("boss", "admin", ("read", "project", "admin"))
+        self.tok_user = fixtures.make_token("alice", "user", ("read", "project"))
+
+    def test_permissions_masking_dual_order_and_backup_skip(self) -> None:
+        url = "/api/colab/drive-oauth-client"
+        # 未登录 401
+        self.assertEqual(_http_call(self.port, "GET", url)[0], 401)
+        # 普通用户写/删 403
+        self.assertEqual(_http_call(self.port, "POST", url, token=self.tok_user, body={"client_id": BOARD_CID, "client_secret": BOARD_SECRET})[0], 403)
+        self.assertEqual(_http_call(self.port, "DELETE", url, token=self.tok_user)[0], 403)
+
+        # 公网入口管理员禁写（lan=True 路由在公网入口隐身返回 404）
+        self.srv.entry = "public"
+        self.assertEqual(_http_call(self.port, "POST", url, token=self.tok_admin, body={"client_id": BOARD_CID, "client_secret": BOARD_SECRET})[0], 404)
+        self.assertEqual(_http_call(self.port, "DELETE", url, token=self.tok_admin)[0], 404)
+        self.srv.entry = "lan"
+
+        # 内网管理员保存 Google Cloud 原始 installed JSON，响应绝不回显明文 secret
+        installed = {"installed": {"client_id": BOARD_CID, "client_secret": BOARD_SECRET}}
+        st, _, saved = _http_call(self.port, "POST", url, token=self.tok_admin, body={"raw_json": json.dumps(installed), "app_name": "LabDrive"})
+        self.assertEqual(st, 200)
+        self.assertTrue(saved["configured"])
+        self.assertNotIn("client_secret", saved)
+        self.assertNotIn(BOARD_SECRET, json.dumps(saved))
+        self.assertEqual(saved["app_name"], "LabDrive")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(DO.board_client_path().stat().st_mode), 0o600)
+
+        # 顺序 A：先 admin 后 user；顺序 B：先 user 后 admin，默认 GET 绝不泄露 secret 且 can_manage 正确隔离
+        for tok, expect_manage in ((self.tok_admin, True), (self.tok_user, False), (self.tok_user, False), (self.tok_admin, True)):
+            st_g, _, body_g = _http_call(self.port, "GET", url, token=tok)
+            self.assertEqual(st_g, 200)
+            self.assertEqual(body_g["can_manage"], expect_manage)
+            self.assertNotIn("client_secret", body_g)
+            self.assertNotIn("client_id", body_g)
+            self.assertNotIn(BOARD_SECRET, json.dumps(body_g))
+
+        # CLI 拉取端点（?for=cli）向已登录普通成员下发桌面客户端标识并禁缓存
+        st_c, hdrs_c, body_c = _http_call(self.port, "GET", f"{url}?for=cli", token=self.tok_user)
+        self.assertEqual(st_c, 200)
+        self.assertEqual(body_c["client_id"], BOARD_CID)
+        self.assertEqual(body_c["client_secret"], BOARD_SECRET)
+        self.assertIn("no-store", hdrs_c.get("cache-control", ""))
+
+        # 团队客户端配置不进冷备
+        self.assertIn(DO.BOARD_CLIENT_FILENAME, backup.SKIP)
+        self.assertTrue(backup._skip(DO.board_client_path(), DO.BOARD_CLIENT_FILENAME))
+        with patch.object(backup.DP, "head", return_value="deadbeef"):
+            self.assertNotIn(DO.BOARD_CLIENT_FILENAME.encode("utf-8"), backup.make_bytes())
+
+        # 删除后清空
+        st_d, _, cleared = _http_call(self.port, "DELETE", url, token=self.tok_admin)
+        self.assertEqual(st_d, 200)
+        self.assertFalse(cleared["configured"])
+
+
+class PurePythonDriveOpsTest(MediumTest):
+    def setUp(self) -> None:
+        fixtures.isolated(self, lan="off")
+        self.tmp = fixtures.mkdtemp(self, prefix="labmon-pydrive-")
+        self.fake = FakeDriveState(valid_tokens={"ya29.member-1"})
+        self.opener = _make_drive_opener(self.fake)
+        self.provider = colab_drive.DriveAuthProvider(
+            credential_source=lambda: {"access_token": "ya29.member-1", "expires_at": 1_900_000_000.0, "scope": DO.DRIVE_SCOPE},
+            opener=self.opener,
+            clock=lambda: 1_899_990_000.0,
+        )
+        self.client = CDS.DriveV3Client(token_provider=self.provider.make_token_provider(), opener=self.opener, sleep=lambda _: None)
+
+    def test_pure_python_ls_quota_breakdown_and_trash_cleanup(self) -> None:
+        pool_root = self.fake.add_folder("root", "labmon_pool")
+        proj_dir = self.fake.add_folder(pool_root, "projects")
+        demo_dir = self.fake.add_folder(proj_dir, "demo")
+        self.fake.add_file(demo_dir, "model.pt", b"x" * 2048)
+        self.fake.add_file("root", "old.bin", b"y" * 1024)
+        tid = self.fake.add_file("root", "deleted.bin", b"z" * 4096)
+        self.fake.items[tid]["trashed"] = True
+
+        # list_dir_entries / list_tree_entries / get_about_quota / read_drive_quota / scan_drive_breakdown / drive_cleanup_cli
+        entries = self.client.list_dir_entries(["labmon_pool", "projects", "demo"])
+        self.assertEqual([e["name"] for e in entries], ["model.pt"])
+        tree, terr = self.client.list_tree_entries(["labmon_pool"])
+        self.assertIsNone(terr)
+        self.assertTrue(any(e["Path"] == "projects/demo/model.pt" for e in (tree or [])))
+        quota = self.client.get_about_quota()
+        self.assertEqual(int(quota["storageQuota"]["usageInDriveTrash"]), 4096)
+
+        q_ep = EP.read_drive_quota(auth_provider=self.provider, opener=self.opener, scan=True, pool_root="labmon_pool")
+        self.assertIsNotNone(q_ep)
+        self.assertEqual(q_ep["remote"], "drive")
+        self.assertEqual(q_ep["total_gb"], 15.0)
+        self.assertIn("pool_summary", q_ep["scan"])
+        bd = EP.scan_drive_breakdown(self.client, pool_root="labmon_pool")
+        self.assertIsNotNone(bd)
+        self.assertEqual(bd["scope"], "full")
+        self.assertIn("pool_summary", bd)
+        buf = io.StringIO()
+        with patch.object(EP, "sync_colab_usage", return_value=0), contextlib.redirect_stdout(buf):
+            rc = EP.drive_cleanup_cli(auth_provider=self.provider, opener=self.opener)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(tid, self.fake.items)
+
+        # labmon colab drive ls
+        member_client = CDS.DriveV3Client(
+            token_provider=self.provider.make_token_provider(),
+            root_folder_id=demo_dir,
+            opener=self.opener,
+            sleep=lambda _: None,
+        )
+        pool_info = {"pools": [{"pool_id": "colab:alice", "drive_scope_level": "full", "my_drive": {"state": "shared", "folder_id": demo_dir}}]}
+        ls_buf = io.StringIO()
+        with patch("labmon.client.call", return_value=pool_info), \
+             patch.object(colab_drive, "DriveAuthProvider", return_value=self.provider), \
+             patch.object(CDS, "DriveV3Client", return_value=member_client), \
+             contextlib.redirect_stdout(ls_buf):
+            rc_ls = colab_drive.drive_cli(["ls", "colab:alice"])
+        self.assertEqual(rc_ls, 0)
+        self.assertIn("model.pt", ls_buf.getvalue())

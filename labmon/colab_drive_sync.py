@@ -591,7 +591,7 @@ class DriveV3Client:
         quota_project: str = "",
         strict_paths: bool = False,
         token_provider: Optional[TokenProvider] = None,
-        opener: Optional[urllib.request.OpenerDirector] = None,
+        opener: Any = None,
         timeout: int = DEFAULT_TIMEOUT_SEC,
         max_workers: int = DEFAULT_WORKERS,
         multipart_max_bytes: int = MULTIPART_MAX_BYTES,
@@ -612,7 +612,7 @@ class DriveV3Client:
         self.access_token = tok
         self._seen_tokens.add(tok)
         self.team_drive = (team_drive or "").strip()
-        # 与 rclone 一致：同时配置 Shared Drive 与 root_folder_id 时优先使用显式子目录 root_folder_id
+        # 同时配置 Shared Drive 与 root_folder_id 时优先使用显式子目录 root_folder_id
         self.root_id = (root_folder_id or "").strip() or self.team_drive or "root"
         self.opener = opener or _build_opener()
         self.timeout = int(timeout)
@@ -1073,6 +1073,175 @@ class DriveV3Client:
         qs = urllib.parse.urlencode({"supportsAllDrives": "true", "fields": "id,name,mimeType,size,md5Checksum,modifiedTime"})
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id, safe='')}?{qs}"
         return self._request_json("GET", url)
+
+    def get_about_quota(self) -> Dict[str, Any]:
+        """纯 Python Drive v3 读取账号存储配额与身份（GET /about?fields=storageQuota,user(permissionId)）。"""
+        qs = urllib.parse.urlencode({"fields": "storageQuota,user(permissionId)"})
+        return self._request_json("GET", f"{DRIVE_API_BASE}/about?{qs}")
+
+    def empty_trash(self) -> None:
+        """纯 Python Drive v3 清空个人 Google Drive 回收站（DELETE /files/trash）。"""
+        self._request_raw("DELETE", f"{DRIVE_API_BASE}/files/trash", allow_codes=(200, 204), idempotent=True)
+
+    def list_dir_entries(self, segments: Sequence[str] = ()) -> List[Dict[str, Any]]:
+        """列出指定相对路径下的直接子项（目录排前、名称升序，供 `labmon colab drive ls` 复用）。"""
+        if segments:
+            target = self.resolve_path(segments, use_cache=False)
+            if not target or not target.get("id"):
+                raise DriveSyncError(f"Drive 目录不存在：{'/'.join(segments)}", kind="io")
+            if target.get("mimeType") != FOLDER_MIME:
+                sz = int(target["size"]) if target.get("size") is not None else 0
+                return [{
+                    "name": str(target.get("name") or segments[-1]),
+                    "id": str(target["id"]),
+                    "is_dir": False,
+                    "size": sz,
+                    "modified_time": str(target.get("modifiedTime") or ""),
+                }]
+            folder_id = str(target["id"])
+        else:
+            folder_id = self.root_id
+        rows: List[Dict[str, Any]] = []
+        for name, item in self.list_children(folder_id, use_cache=False).items():
+            resolved = _resolve_shortcut(item)
+            is_dir = resolved.get("mimeType") == FOLDER_MIME
+            sz_raw = resolved.get("size")
+            try:
+                sz = int(sz_raw) if sz_raw is not None and not is_dir else 0
+            except (TypeError, ValueError):
+                sz = 0
+            rows.append({
+                "name": name,
+                "id": str(resolved.get("id") or ""),
+                "is_dir": is_dir,
+                "size": max(0, sz),
+                "modified_time": str(item.get("modifiedTime") or ""),
+            })
+        rows.sort(key=lambda r: (not r["is_dir"], r["name"].lower(), r["name"]))
+        return rows
+
+    def list_tree_entries(
+        self,
+        root_segments: Sequence[str] = (),
+        *,
+        max_entries: int = 100000,
+        timeout_s: float = 30.0,
+    ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+        """纯 Python Drive v3 递归列举文件树，输出统一条目格式 {Path, Name, Size, IsDir}。
+        - root_segments 为空时一次分页查询全盘非回收站条目并在内存还原相对路径；
+        - root_segments 非空时从目标子目录 BFS 遍历，输出相对该子目录的路径；
+        - 超出 timeout_s 返回 (None, 'timeout')，超出 max_entries 返回 (None, 'too_large')。
+        """
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        if root_segments:
+            target = self.resolve_path(root_segments, use_cache=False)
+            if not target or not target.get("id"):
+                return None, "not_found"
+            if target.get("mimeType") != FOLDER_MIME:
+                return None, "not_dir"
+            out: List[Dict[str, Any]] = []
+            queue: List[Tuple[str, str]] = [(str(target["id"]), "")]
+            seen_dirs: Set[str] = {str(target["id"])}
+            while queue:
+                if time.monotonic() > deadline:
+                    return None, "timeout"
+                cur_id, prefix = queue.pop(0)
+                try:
+                    children = self.list_children_raw(cur_id)
+                except DriveSyncError:
+                    return None, "error"
+                for item in children:
+                    name = str(item.get("name") or "").strip("/")
+                    if not name:
+                        continue
+                    rel = f"{prefix}/{name}" if prefix else name
+                    is_dir = item.get("mimeType") == FOLDER_MIME
+                    raw_sz = item.get("size")
+                    try:
+                        sz = int(raw_sz) if raw_sz is not None and not is_dir else 0
+                    except (TypeError, ValueError):
+                        sz = 0
+                    out.append({"Path": rel, "Name": name, "Size": sz, "IsDir": is_dir})
+                    if len(out) > max_entries:
+                        return None, "too_large"
+                    cid = str(item.get("id") or "")
+                    if is_dir and cid and cid not in seen_dirs:
+                        seen_dirs.add(cid)
+                        queue.append((cid, rel))
+            return out, None
+
+        # 全盘高效分页查询 + 内存还原相对路径
+        try:
+            root_meta = self._request_json("GET", f"{DRIVE_API_BASE}/files/root?fields=id")
+            real_root_id = str(root_meta.get("id") or "")
+        except DriveSyncError:
+            return None, "error"
+        items: List[Dict[str, Any]] = []
+        page_token = ""
+        while True:
+            if time.monotonic() > deadline:
+                return None, "timeout"
+            params = {
+                "q": "trashed = false and 'me' in owners",
+                "fields": "nextPageToken,files(id,name,mimeType,size,parents)",
+                "pageSize": "1000",
+                "spaces": "drive",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            qs = urllib.parse.urlencode(params)
+            try:
+                data = self._request_json("GET", f"{DRIVE_API_BASE}/files?{qs}")
+            except DriveSyncError:
+                return None, "error"
+            batch = data.get("files") or []
+            items.extend(batch)
+            if len(items) > max_entries:
+                return None, "too_large"
+            page_token = str(data.get("nextPageToken") or "")
+            if not page_token:
+                break
+
+        by_id: Dict[str, Dict[str, Any]] = {str(it["id"]): it for it in items if isinstance(it, dict) and it.get("id")}
+        path_cache: Dict[str, Optional[str]] = {}
+
+        def _build_rel(fid: str, depth: int = 0) -> Optional[str]:
+            if fid in path_cache:
+                return path_cache[fid]
+            if depth > 64 or fid not in by_id:
+                return None
+            it = by_id[fid]
+            name = str(it.get("name") or "").strip("/")
+            if not name:
+                path_cache[fid] = None
+                return None
+            parents = it.get("parents") or []
+            if not parents:
+                path_cache[fid] = name
+                return name
+            pid = str(parents[0])
+            if pid == real_root_id or pid == "root":
+                path_cache[fid] = name
+                return name
+            p_rel = _build_rel(pid, depth + 1)
+            rel = f"{p_rel}/{name}" if p_rel else name
+            path_cache[fid] = rel
+            return rel
+
+        out_all: List[Dict[str, Any]] = []
+        for it in items:
+            fid = str(it.get("id") or "")
+            rel = _build_rel(fid)
+            if not rel:
+                continue
+            is_dir = it.get("mimeType") == FOLDER_MIME
+            raw_sz = it.get("size")
+            try:
+                sz = int(raw_sz) if raw_sz is not None and not is_dir else 0
+            except (TypeError, ValueError):
+                sz = 0
+            out_all.append({"Path": rel, "Name": str(it.get("name") or ""), "Size": sz, "IsDir": is_dir})
+        return out_all, None
 
     def download_bytes(self, file_id: str) -> bytes:
         qs = urllib.parse.urlencode({"alt": "media", "supportsAllDrives": "true", "acknowledgeAbuse": "true"})

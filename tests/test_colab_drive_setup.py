@@ -1,6 +1,8 @@
-"""合成 Google API、真实供给端心跳和权限回执。"""
+"""合成 Google API、纯 Python Drive OAuth 体检、真实供给端心跳和权限回执。"""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import ssl
@@ -18,9 +20,7 @@ class MemoryDrive(FakeDriveState):
         super().__init__()
         self.faults.append(self.service)
         self.permissions = {}
-        self.enabled = True
         self.creates = 0
-        self.projects = True
         self.lost = False
 
     def meta_of(self, item):
@@ -29,19 +29,6 @@ class MemoryDrive(FakeDriveState):
     def service(self, method, url, headers, body):
         def result(**data):
             return 200, json.dumps(data).encode(), {}
-        if "projects:search" in url:
-            if not self.projects:
-                return result()
-            if "pageToken=next" in url:
-                return result(projects=[dict(name="projects/123", projectId="demo-test", state="ACTIVE")])
-            return result(nextPageToken="next")
-        if "serviceusage" in url:
-            if method == "POST":
-                self.enabled = True
-                return result(name="operations/synthetic")
-            if "operations/" in url:
-                return result(done=True)
-            return result(state="ENABLED" if self.enabled else "DISABLED")
         if "/about?" in url:
             return result(user={"permissionId": "owner"})
         if "/permissions" not in url:
@@ -71,42 +58,52 @@ class DriveSetupTest(MediumTest):
         tmp = fixtures.isolated(self)
         self.enterContext(patch.dict(os.environ, LABMON_CONFIG_DIR=str(tmp)))
         self.fake = MemoryDrive()
-        self.provider = drive.DriveAuthProvider(credential_source=self.source, opener=_make_drive_opener(self.fake))
+        self.now = 1_700_000_000.0
+        self.provider = drive.DriveAuthProvider(
+            credential_source=self.source,
+            opener=_make_drive_opener(self.fake),
+            clock=lambda: self.now,
+        )
         self.setup = setup.DriveSetup(self.pid, provider=self.provider)
 
     def source(self):
-        return dict(access_token="tok-valid-1", expires_at=3000000000,
-                    granted_scopes=["https://www.googleapis.com/auth/drive.file"])
+        return dict(
+            access_token="tok-valid-1",
+            expires_at=self.now + 3000.0,
+            granted_scopes=["https://www.googleapis.com/auth/drive"],
+        )
 
     def test_scopes_and_vm_boundary(self):
         for scope, expected in (("drive", "full"), ("drive.file", "app_only"), ("drive.readonly", "none"),
                                 ("drive.metadata", "none"), ("cloud-platform", "none")):
-            self.assertEqual(drive.drive_scope_level("https://www.googleapis.com/auth/"+scope), expected)
+            self.assertEqual(drive.drive_scope_level("https://www.googleapis.com/auth/" + scope), expected)
+        # app_only 或超宽 cloud-platform 均严禁下发至远端 VM
+        self.provider.credential_source = lambda: dict(self.source(), granted_scopes=["https://www.googleapis.com/auth/drive.file"])
         with self.assertRaises(drive.DriveAuthError):
             self.provider.export_vm_auth()
-        data = self.source()
-        self.provider.credential_source = lambda: data
-        data.pop("granted_scopes")
+        self.assertEqual(self.setup.probe()["drive_setup_code"], "scope_insufficient")
+        self.provider.credential_source = lambda: dict(access_token="tok-valid-1", expires_at=self.now + 3000.0)
+        self.provider._cached = None
         self.assertEqual(self.setup.probe()["drive_setup_code"], "scope_unknown")
         self.assertFalse(self.fake.requests)
 
-    def test_discovery_enable_and_headers(self):
-        self.fake.projects = False
-        self.assertEqual(self.setup.probe()["drive_setup_code"], "no_project")
-        self.fake.projects = True
-        self.fake.enabled = False
-        report = self.setup.probe()
-        self.assertEqual(report["drive_setup_code"], "api_disabled")
-        self.assertFalse(self.fake.enabled)
-        ready = self.setup.probe(project=report["project"], enable=True)
+    def test_oauth_probe_once_ready_and_error_codes(self):
+        # 未配置客户端与令牌过期均返回明确错误码
+        self.provider.credential_source = lambda: (_ for _ in ()).throw(drive.DriveAuthError("missing", code="oauth_client_missing"))
+        self.assertEqual(self.setup.probe()["drive_setup_code"], "oauth_client_missing")
+        self.provider.credential_source = lambda: (_ for _ in ()).throw(drive.DriveAuthError("expired", code="token_expired"))
+        self.assertEqual(self.setup.probe()["drive_setup_code"], "token_expired")
+        # 正常 Drive-only full OAuth 一步到位：drive_share_ready 与 drive_sync_ready 同时为 True
+        self.provider.credential_source = self.source
+        ready = self.setup.probe()
         self.assertTrue(ready["drive_share_ready"])
-        self.assertEqual(ready["drive_scope_level"], "app_only")
+        self.assertTrue(ready["drive_sync_ready"])
+        self.assertEqual(ready["drive_scope_level"], "full")
+        self.assertEqual(ready["drive_setup_code"], "ready")
         self.assertEqual(self.setup.path.stat().st_mode & 0o777, 0o600)
         config = self.setup.path.read_text(encoding="utf-8")
         self.assertNotIn("tok-valid", config)
-        self.assertIn("demo-test", config)
-        self.assertTrue(all(h.get("x-goog-user-project") == "demo-test"
-                            for _, url, h in self.fake.requests if "/drive/v3/" in url))
+        self.assertIn('"backend": "drive_oauth"', config)
         self.assertFalse(self.fake.creates)
 
     def test_directory_identity_and_shortcut(self):
@@ -141,14 +138,20 @@ class DriveSetupTest(MediumTest):
         fixtures.add_account("alpha", "admin", t=100)
         fixtures.add_account("beta", "user", t=100)
         fixtures.join_colab_pool(self.pid, "beta", who="alpha")
+
         def request(base, method, path, body, timeout):
             handler = pool.handle_provider_heartbeat if path.endswith("heartbeat") else pool.handle_provider_ack
             return 200, handler(self.pid, body, provider_id="local")
-        daemon = host.ColabHostDaemon(pool_id=self.pid, urls=["https://board.invalid"], token="synthetic",
-                                      drive_auth=self.provider, requester=request)
+
+        daemon = host.ColabHostDaemon(
+            pool_id=self.pid, urls=["https://board.invalid"], token="synthetic",
+            drive_auth=self.provider, requester=request,
+        )
         daemon.sharing.probe()
         daemon.send_heartbeat(sessions=[])
-        self.assertEqual(agent.provider_status(self.pid)["drive_scope_level"], "app_only")
+        st = agent.provider_status(self.pid)
+        self.assertEqual(st["drive_scope_level"], "full")
+        self.assertTrue(st["drive_sync_ready"])
         cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
         self.assertNotIn("@example.org", agent._provider_outbox_file(self.pid).read_text(encoding="utf-8"))
         ack = daemon.handle_command(cmd)
@@ -169,35 +172,41 @@ class DriveSetupTest(MediumTest):
         self.assertFalse(self.fake.permissions)
         self.assertIn(ack["folder_id"], self.fake.items)
 
-    def test_rclone_respects_scope_and_root(self):
-        data = dict(access_token="tok-valid-1", scope="https://www.googleapis.com/auth/drive", expiry="2099-01-01T00:00:00Z")
+    def test_oauth_token_file_respects_scope_and_root(self):
         root = self.fake.add_folder("root", "指定根")
-        provider = drive.DriveAuthProvider(remote="demo", rclone_conf=self.setup.path.with_suffix(".conf"),
-            env={"RCLONE_CONFIG_DEMO_TYPE": "drive", "RCLONE_CONFIG_DEMO_TOKEN": json.dumps(data),
-                 "RCLONE_CONFIG_DEMO_ROOT_FOLDER_ID": root}, opener=_make_drive_opener(self.fake))
-        service = setup.DriveSetup(self.pid, provider=provider, remote="demo")
+        tok_file = self.setup.path.with_suffix(".oauth.json")
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(json.dumps({
+            "access_token": "tok-valid-1",
+            "refresh_token": "1//rt-demo",
+            "expires_at": self.now + 3000.0,
+            "scope": "https://www.googleapis.com/auth/drive",
+            "root_folder_id": root,
+        }), encoding="utf-8")
+        provider = drive.DriveAuthProvider(token_path=tok_file, opener=_make_drive_opener(self.fake), clock=lambda: self.now)
+        service = setup.DriveSetup(self.pid, provider=provider)
         report = service.probe()
         self.assertTrue(report["drive_share_ready"])
+        self.assertTrue(report["drive_sync_ready"])
         self.assertEqual(report["drive_scope_level"], "full")
         self.assertEqual(provider.export_vm_auth()["root_folder_id"], root)
         self.assertTrue(self.fake.children_named(root, "labmon_pool"))
-        self.assertFalse(any("projects:search" in url for _, url, _ in self.fake.requests))
 
     def test_setup_cli_and_local_pull(self):
-        import contextlib
-        import io
         from labmon import __main__ as cli, client
-        self.fake.projects = False
+        self.provider.credential_source = lambda: (_ for _ in ()).throw(drive.DriveAuthError("login_required", code="login_required"))
         with patch.object(drive, "DriveAuthProvider", return_value=self.provider), contextlib.redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(cli.cmd_colab(["drive-setup", "--pool", self.pid, "--json"]), 1)
         report = json.loads(stdout.getvalue())
-        self.assertEqual(len(report["links"]), 2)
+        self.assertEqual(report["drive_setup_code"], "login_required")
+        self.assertEqual(report["command"], "labmon colab drive-login")
+
         data = dict(pools=[dict(pool_id=self.pid, my_drive=dict(state="shared", folder_id="folder"))])
         with patch.object(client, "call", return_value=data):
             payload = dict(remote_spec="projects/demo", ckpt_remote_spec="")
             with self.assertRaises(drive.DriveAuthError):
                 drive._personal_pull(self.pid, payload, self.provider)
-            self.provider.credential_source = lambda: dict(self.source(), scope="https://www.googleapis.com/auth/drive")
+            self.provider.credential_source = self.source
             self.provider.local_auth(force_refresh=True)
             drive._personal_pull(self.pid, payload, self.provider)
             self.assertEqual(payload["root_folder_id"], "folder")

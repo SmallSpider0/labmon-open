@@ -2055,11 +2055,11 @@ function registerAccountActions(ctx) {
     ok(!dExtShare.includes('class="dfold ext-share-fold" data-extshare>'), "从共享入口打开时归属与共享成员应直接展开");
   });
 
-  t("auth", "#1184/#1216 aiOnboardPrompt 扩展支持 Colab 池主零 rclone 分级接入与共享池成员自动发现且零明文令牌", () => {
+  t("auth", "#1184/#1216/#1239 aiOnboardPrompt 扩展支持 Colab 池主纯 Python Drive OAuth 接入与共享池成员自动发现且零明文令牌", () => {
     const A = accCtx(OV, ADMIN_ME);
     const qaHint = run(A, "AI_QA_TOOL_HINT");
 
-    // 1. kind: "colab"（池主接入个人 Colab 供给端：drive-setup 分级授权，无强制 rclone）
+    // 1. kind: "colab"（池主接入个人 Colab 供给端：纯 Python drive-login + drive-setup 一步到位）
     const ownerPub = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "colab", poolId: "colab:alice", poolLabel: "Alice 池", poolRoot: "labmon_pool"})');
     for (const kw of [
       "https://board.example",
@@ -2070,18 +2070,12 @@ function registerAccountActions(ctx) {
       "colab login",
       "Google Drive",
       "labmon_pool",
+      "labmon colab drive-login",
+      "高级 → 转至应用（不安全）→ 继续",
       "labmon colab drive-setup --pool colab:alice --pool-root labmon_pool --json",
-      "独立 Drive-only `rclone` 远端",
-      "--remote <独立rclone远端名>",
-      "app_only",
-      "full",
-      "--enable",
       "labmon colab host token --pool colab:alice --save",
       "0600",
       "labmon colab host install --pool colab:alice",
-      "切单/释卡前要求确认 Google Drive 同步完成",
-      'POST /api/colab/pools/colab:alice/config',
-      '{"require_drive_sync": true}',
       "labmon colab drive",
       "push-out",
       "--out-dir <租约out目录>",
@@ -2104,9 +2098,9 @@ function registerAccountActions(ctx) {
     }
     const ownerLan = run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "colab", poolId: "colab:alice"})');
     has(ownerLan, "本地 CA 公钥证书");
+    has(ownerLan, "labmon colab drive-login");
     has(ownerLan, "labmon colab drive-setup --pool colab:alice --json");
     has(ownerLan, "labmon colab host token --pool colab:alice --save");
-    has(ownerLan, "切单/释卡前要求确认 Google Drive 同步完成");
     has(ownerLan, "labmon colab drive push-out");
 
     // 2. kind: "colab_member"（共享池非池主成员：不含供给端安装，引导自动发现共享目录，删除过时「无需 Google 账号」）
@@ -2233,14 +2227,14 @@ function registerAccountActions(ctx) {
     const scmEmpty = page(uScmEmpty, "#/hosts/scm");
     ok(!scmEmpty.includes("点右上角"), "平台服务器空态不应再指向不存在的右上角按钮");
     has(scmEmpty, 'data-drw="#/ext/new"', "平台服务器空态应直接提供接入主机入口");
-    // 4. 管理抽屉与提示收敛底层术语（零 boot.json / [[fleet.servers]] / lan=True / rclone about / .hcust-lock 虚线盒）
+    // 4. 管理抽屉与提示收敛底层术语（零 boot.json / [[fleet.servers]] / lan=True / .hcust-lock 虚线盒）
     const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
     const lockCss = (ovCss.match(/\.hcust-lock\s*\{[^}]*\}/) || [""])[0];
     ok(!lockCss.includes("dashed") && !lockCss.includes("background: var(--soft)"), "#1234 .hcust-lock 应去除灰底与虚线框");
     for (const f of ["fleetops.js", "storage.js", "sched.js"]) {
       const src = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview_js/" + f), "utf8");
       const noComments = src.replace(/^\s*\/\/.*$/gm, "");
-      for (const jargon of ["boot.json", "[[fleet.servers]]", "lan=True", "rclone about", ".tmp/{cache,jobs}"]) {
+      for (const jargon of ["boot.json", "[[fleet.servers]]", "lan=True", ".tmp/{cache,jobs}"]) {
         ok(!noComments.includes(jargon), `#1234 ${f} 面向用户文案不得残留底层术语：${jargon}`);
       }
     }

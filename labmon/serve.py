@@ -134,6 +134,7 @@ from . import lease as LS
 from . import link as LK
 from . import maint as MT
 from . import colabpool as CLP
+from . import drive_oauth as DO
 from . import overview as O
 from . import platform as PF
 from . import pool as PO
@@ -2526,6 +2527,13 @@ class Handler(BaseHTTPRequestHandler):
         CLP.attach_my_drive(pools, who)
         return self._json(200, {"pools": pools, "invitations": CLP.invitations(who)}, cache="private, no-store")
 
+    def _get_colab_drive_oauth_client(self, who: U.Ident, path: str) -> None:
+        qs = parse_qs(urlsplit(self.path).query)
+        for_cli = (qs.get("for") or [""])[0] == "cli"
+        can_manage = (who.role == "admin" and self.entry != "public")
+        data = DO.get_board_client(include_secret=for_cli, can_manage=can_manage)
+        return self._json(200, data, cache="private, no-store")
+
     def _get_colab_pool(self, who: U.Ident, path: str) -> None:
         m = COLAB_POOL_PATH.fullmatch(path)
         if not m:
@@ -3497,6 +3505,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(409, {"error": str(x)})
         return self._json(200, out)
 
+    def _delete_colab_drive_oauth_client(self, path: str, who: U.Ident) -> None:
+        if self._body() is None:
+            return
+        try:
+            summary = DO.clear_board_client()
+        except ConfigError as x:
+            return self._json(409, {"error": str(x)})
+        log(f"团队 Google Drive OAuth 客户端配置已清除（{who.name}）")
+        return self._json(200, {"ok": True, **summary}, cache="private, no-store")
+
     def _delete_external_host(self, path: str, who: U.Ident) -> None:
         em = EXT_HOST_PATH.fullmatch(path)
         if not em:
@@ -3898,6 +3916,16 @@ class Handler(BaseHTTPRequestHandler):
         pool = CLP.update_pool_config(unquote(m[1]), body, who=who)
         self.board.overview.wake.set()
         return self._json(200, {"ok": True, "pool": pool})
+
+    def _api_colab_drive_oauth_client(self, act: str, body: dict, who: U.Ident) -> None:
+        try:
+            summary = DO.save_board_client(body, updated_by=who.name)
+        except ConfigError as x:
+            return self._json(409, {"error": str(x)})
+        except ValueError as x:
+            return self._json(400, {"error": str(x)})
+        log(f"团队 Google Drive OAuth 客户端配置已更新（{who.name}，{summary['client_id_masked']}）")
+        return self._json(200, {"ok": True, **summary}, cache="private, no-store")
 
     def _api_colab_pool_member_add(self, act: str, body: dict, who: U.Ident) -> None:
         m = COLAB_POOL_MEMBER_ADD_PATH.fullmatch("/api/" + act)
@@ -5058,7 +5086,7 @@ def _queue_job_names(body: dict) -> list[str] | None:
 HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 资源曲线按需只读接口（#528）：GET，复用 users._view_scope 权限隔离
 POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
-CLI_READS = re.compile(r"/api/(hosts|projects|disk|account/google-email|colab/invitations|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
+CLI_READS = re.compile(r"/api/(hosts|projects|disk|account/google-email|colab/invitations|colab/drive-oauth-client|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
 
 
@@ -5176,6 +5204,9 @@ ROUTES = [
     _R("GET", r"/api/account/google-email", U.ACCOUNT, own="self", handler="_get_google_email"),
     _R("POST", r"/api/account/google-email", U.ACCOUNT, own="self", handler="_api_google_email"),
     _R("GET", r"/api/colab/invitations", "read", own="self", handler="_get_invitations"),
+    _R("GET", r"/api/colab/drive-oauth-client", "read", handler="_get_colab_drive_oauth_client"),                             # 团队桌面 Google Drive OAuth 客户端（#1239，默认脱敏，?for=cli 仅登录态按需返给 CLI）
+    _R("POST", r"/api/colab/drive-oauth-client", "admin", admin=True, lan=True, handler="_api_colab_drive_oauth_client"),     # 管理员设置团队桌面 OAuth 客户端（#1239，仅内网管理员）
+    _R("DELETE", r"/api/colab/drive-oauth-client", "admin", admin=True, lan=True, handler="_delete_colab_drive_oauth_client"),# 管理员清除团队桌面 OAuth 客户端（#1239，仅内网管理员）
     _R("GET", r"/api/colab/pools/(colab:[^/]+)/result", "read", handler="_get_colab_result"),
     _R("GET", r"/api/colab/pools/(colab:[^/]+)/members", U.ACCOUNT, own="self", handler="_get_pool_members"),
     _R("POST", r"/api/colab/pools/(colab:[^/]+)/members/(accept|decline|leave)", U.ACCOUNT, own="self", handler="_api_member_action"),

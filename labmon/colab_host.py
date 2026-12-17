@@ -708,7 +708,6 @@ class ColabHostDaemon:
         servers: Sequence[Mapping[str, Any]] | None = None,
         colab_bin: str | None = None,
         colab_config: str | None = None,
-        drive_remote: str | None = None,
         pool_root: str | None = None,
         state_path: Path | None = None,
         poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
@@ -725,7 +724,6 @@ class ColabHostDaemon:
         self.pool_id = CLP.canonical_pool_id(pool_id)
         self.colab_bin = colab_bin or "colab"
         self.colab_config = colab_config
-        self.drive_remote = drive_remote
         self.pool_root = pool_root
         self.poll_timeout_s = max(0.0, float(poll_timeout_s))
         self.heartbeat_s = max(0.05, float(heartbeat_s))
@@ -739,7 +737,7 @@ class ColabHostDaemon:
         self.watchdog = HG.ProviderWatchdog(offline_stop_s)
         self.transport.on_result = self._observe_board
         self.drive_auth = drive_auth
-        self.sharing = DriveSetup(self.pool_id, remote=drive_remote, root=pool_root, provider=drive_auth, colab_bin=colab_bin)
+        self.sharing = DriveSetup(self.pool_id, root=pool_root, provider=drive_auth)
         from .colab_auto_sync import AutoSync
         self.auto_sync = AutoSync(self)
         self._drive_queue = queue.Queue(maxsize=1)
@@ -844,12 +842,13 @@ class ColabHostDaemon:
             usage, _err, _kind = read_colab_usage(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
             usage_sampled_at = round(float(self.clock()), 3) if usage else None
             drive_sum: dict[str, Any] | None = None
-            if not usage_only and self.drive_remote and self.pool_root:
+            eff_pool_root = self.pool_root or (self.sharing.runtime[1]["pool_root"] if self.sharing.runtime else None)
+            if not usage_only and eff_pool_root and (self.drive_auth is not None or CD.has_local_drive_auth()):
                 try:
                     with self._stats_lock:
                         members_snap = list(self._pool_members)
                     dr = EP.read_drive_quota(
-                        self.drive_remote, quiet=True, pool_root=self.pool_root, pool_members=members_snap,
+                        quiet=True, auth_provider=self.drive_auth, pool_root=eff_pool_root, pool_members=members_snap,
                     )
                     if isinstance(dr, dict):
                         scan = dr.get("scan")
@@ -955,7 +954,7 @@ class ColabHostDaemon:
         sample_seq: int | None = None,
         observed_at: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        # Codex R3-P2：慢统计采集（colab usage / rclone Drive 扫描）绝不在 _hb_lock 临界区内执行，防止阻塞独立周期心跳保在线
+        # Codex R3-P2：慢统计采集（colab usage / Drive 空间扫描）绝不在 _hb_lock 临界区内执行，防止阻塞独立周期心跳保在线
         if include_usage:
             self._refresh_usage_and_drive_cache(force=True, usage_only=reconciling)
         else:
@@ -1000,7 +999,7 @@ class ColabHostDaemon:
                 **self.sharing.report, "sync_protocol": 1,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
                 "sync_receipts": self.auto_sync.receipts(),
-                "drive_available": bool(self.drive_auth is not None or self.drive_remote),
+                "drive_available": bool(self.drive_auth is not None or self.sharing.runtime is not None or CD.has_local_drive_auth()),
                 "inflight_ops": [k for k, _ in self.state.inflight_items()],
                 "sessions_ok": eff_ok,
                 "sessions_ambiguous": _has_ambiguous_sessions(sessions),
@@ -1443,12 +1442,12 @@ class ColabHostDaemon:
                 return
             with self._stats_lock:
                 members = tuple(self._pool_members)
-            data = CD.pending_push(self.colab_config, name, status, self.pool_root, members, self.drive_remote)
+            data = CD.pending_push(self.colab_config, name, status, self.pool_root, members)
             current = {**local, **status}
             if not data:
                 self._vm_status(name, current, missing_target=True)
                 return
-            provider = self.drive_auth or CD.DriveAuthProvider(remote=self.drive_remote, clock=self.clock, sleep=self.sleep)
+            provider = self.drive_auth or CD.DriveAuthProvider(clock=self.clock, sleep=self.sleep)
             if not self._vm_status(name, current, takeover=True).get("accepted"):
                 return
             CD.sync_remote_push_out(**data, auth_provider=provider, colab_config=self.colab_config,
@@ -1617,7 +1616,7 @@ class ColabHostDaemon:
                     or args.get("attempt_id") != status["attempt_id"] or args.get("user") != status.get("submitted_by")
                     or args.get("pool_root") != self.pool_root or args.get("user") not in self._pool_members):
                 return {"op_id": op_id, "op": "drive_sync", "ok": False, "error_kind": "forbidden"}
-        provider = self.drive_auth or CD.DriveAuthProvider(remote=self.drive_remote, clock=self.clock, sleep=self.sleep)
+        provider = self.drive_auth or CD.DriveAuthProvider(clock=self.clock, sleep=self.sleep)
         try:
             # 严格对齐 colab_drive.run_remote_drive_action 真实签名（P1-09）
             CD.run_remote_drive_action(
@@ -2101,7 +2100,6 @@ def build_host_run_args(
     token_file: Path,
     colab_bin: str | None = None,
     colab_config: str | None = None,
-    drive_remote: str | None = None,
     pool_root: str | None = None,
     ca: str | None = None,
     python_exe: str | None = None,
@@ -2118,8 +2116,6 @@ def build_host_run_args(
         args.extend(["--colab-bin", str(colab_bin)])
     if colab_config:
         args.extend(["--colab-config", str(colab_config)])
-    if drive_remote:
-        args.extend(["--drive-remote", str(drive_remote)])
     if offline_stop_s != 1500:
         args.extend(["--offline-stop-s", str(offline_stop_s)])
     if pool_root:
@@ -2194,7 +2190,6 @@ def install_service(
     ca: str | None = None,
     colab_bin: str | None = None,
     colab_config: str | None = None,
-    drive_remote: str | None = None,
     pool_root: str | None = None,
     offline_stop_s: int = 1500,
     manager: str | None = None,
@@ -2212,7 +2207,7 @@ def install_service(
     mgr = info["manager"]
     args = build_host_run_args(
         pool_id=pid, urls=urls, token_file=tok_path, colab_bin=colab_bin,
-        colab_config=colab_config, drive_remote=drive_remote, pool_root=pool_root,
+        colab_config=colab_config, pool_root=pool_root,
         ca=ca, offline_stop_s=offline_stop_s,
     )
     exec_fn = run_cmd or (lambda argv: subprocess.run(argv, capture_output=True, text=True))
@@ -2321,7 +2316,6 @@ def host_cli(argv: list[str]) -> int:
         p.add_argument("--ca", default=None, help="内网私有 CA 证书路径（缺省读 client.toml）")
         p.add_argument("--colab-bin", default=None, help="google-colab-cli 路径（默认自动查找）")
         p.add_argument("--colab-config", default=None, help="透传给 `colab --config <PATH>`")
-        p.add_argument("--drive-remote", default=None, help="本机 rclone Drive 远端名（可选，仅本机刷短时 token 与查池空间）")
         p.add_argument("--pool-root", default=None, help="共享池 Drive 根目录（如 labmon_pool）")
 
         p.add_argument("--offline-stop-s", type=int, default=1500, help="看板失联多久后开始空闲止损（秒）")
@@ -2410,7 +2404,7 @@ def host_cli(argv: list[str]) -> int:
             res = install_service(
                 pool_id=pid, urls=inst_urls, token=tok, ca=ca,
                 colab_bin=a.colab_bin, colab_config=a.colab_config,
-                drive_remote=a.drive_remote, pool_root=a.pool_root, offline_stop_s=a.offline_stop_s,
+                pool_root=a.pool_root, offline_stop_s=a.offline_stop_s,
             )
         except (ValueError, RuntimeError, OSError) as exc:
             print(f"[labmon] 安装供给侧守护失败：{exc}", file=sys.stderr)
@@ -2427,6 +2421,6 @@ def host_cli(argv: list[str]) -> int:
     daemon = ColabHostDaemon(
         pool_id=pid, urls=urls, token=tok, ca=ca, servers=srvs or None, offline_stop_s=a.offline_stop_s,
         colab_bin=exe, colab_config=a.colab_config,
-        drive_remote=a.drive_remote, pool_root=a.pool_root,
+        pool_root=a.pool_root,
     )
     return daemon.run_forever(once=bool(a.once))

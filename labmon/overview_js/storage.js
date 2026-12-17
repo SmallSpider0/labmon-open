@@ -556,7 +556,7 @@ function colabDriveSec(dr, opts = {}) {
       help: fold ? "" : helpTip("colab_drive"),
       card: fold ? false : card,
       cls: "colab-drive-card",
-      emptyHtml: `<div class="sm mut">尚未同步 Google Drive 额度。在本机配置 rclone 后运行 <code>labmon colab sync</code> 即可同步额度与走势；需要按项目/共享目录分布时加 <code>--scan-drive</code>。</div>`,
+      emptyHtml: `<div class="sm mut">尚未同步 Google Drive 额度。在本机运行 <code>labmon colab drive-login</code> 完成纯 Python 授权后，再运行 <code>labmon colab sync</code> 即可同步额度与走势；需要按项目/共享目录分布时加 <code>--scan-drive</code>。</div>`,
     });
     return fold ? wrapFold(inner, `<span class="badge b-mute">未同步</span><span class="sm mut">仅本人可见 · 额度与回收站</span>`, false) : inner;
   }
@@ -679,16 +679,10 @@ function colabDriveSec(dr, opts = {}) {
   }
   legend.push(["var(--bad)", "85% 预警线", ""]);
 
-  const remoteRaw = String(dr.remote || "").trim().replace(/:+$/, "");
-  const remoteName = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/.test(remoteRaw) ? remoteRaw : "";
-  const cleanupCmd = remoteName
-    ? `labmon colab drive-cleanup --drive-remote ${remoteName}`
-    : "labmon colab drive-cleanup";
-  const trashCopyTip = remoteName
-    ? `复制本机清空命令（远端 ${remoteName}:，沿用本机 rclone 凭据环境并自动同步）`
-    : "复制本机清空命令（单 Drive 远端自动识别；多远端可追加 --drive-remote <名>）";
+  const cleanupCmd = "labmon colab drive-cleanup";
+  const trashCopyTip = "复制本机清空命令（纯 Python Drive v3 清空个人回收站并自动同步额度）";
   const trashActsHtml = hasTrash && trash > 0.01
-    ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="${esc(cleanupCmd)}" ${tip(trashCopyTip)}>复制清空命令</button></div><div class="sm mut drive-trash-note">看板不存 Google 凭据，请打开官方回收站或在本机终端执行命令清理${remoteName ? "" : "（若本机配了多个 Drive 远端，请在命令后追加 <code>--drive-remote &lt;名&gt;</code>）"}。</div>`
+    ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="${esc(cleanupCmd)}" ${tip(trashCopyTip)}>复制清空命令</button></div><div class="sm mut drive-trash-note">看板不存个人 Google 凭据，请打开官方回收站或在本机终端执行命令清理。</div>`
     : "";
 
   const banners = [];

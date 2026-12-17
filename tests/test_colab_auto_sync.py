@@ -30,10 +30,15 @@ class SyncContract(SmallTest):
                 parse("a | echo 1 # " + tail)
 
     def test_native_controlled(self):
+        # 超宽非 Drive-only 权限（含 cloud-platform）严禁下发至远端 VM
+        wide = CD.DriveAuthProvider(clock=lambda: 1, credential_source=lambda: dict(
+            expires_at=3200, access_token="宽权限", scope="https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/cloud-platform"))
+        with self.assertRaises(CD.DriveAuthError):
+            wide.export_vm_auth()
+        # 纯 Drive-only 短寿命令牌允许安全导出与受管执行
         p = CD.DriveAuthProvider(clock=lambda: 1, credential_source=lambda: dict(
             expires_at=3200, access_token="合成", scope="https://www.googleapis.com/auth/drive"))
-        with self.assertRaises(CD.DriveAuthError):
-            p.export_vm_auth()
+        self.assertEqual(p.export_vm_auth()["access_token"], "合成")
         self.assertEqual(p.run_with_auth(lambda a: a["access_token"], managed_check=lambda a: True), "合成")
 
     def test_off(self):
@@ -79,7 +84,7 @@ class DriveFlow(MediumTest):
         self.home = self.fake.add_folder("root", "本人")
         self.provider = CD.DriveAuthProvider(credential_source=lambda: dict(
             access_token="test", expires_at=3200, scope="https://www.googleapis.com/auth/drive"),
-            quota_project="demo", clock=lambda: 1)
+            clock=lambda: 1)
         self.client = DS.DriveV3Client("test", self.home, opener=self.opener, strict_paths=True)
         self.cfg = dict(automatic=True, run_id="vm", job_id=17, attempt_id="att-1", assigned_at=1,
                         base_dir=str(self.tmp), log_file=str(self.tmp / "a.log"), out_dir=str(self.tmp / "out"),
@@ -225,7 +230,7 @@ class DriveFlow(MediumTest):
             rc = self.cli(["push", "colab:a", "--project", "p", str(self.tmp)], [
                 dict(pools=[dict(self.pool, drive_scope_level="app_only")])])
         self.assertEqual(rc, 1)
-        for text in ("app_only", "桌面", "网页", "--remote"):
+        for text in ("drive-login", "授权范围不足", "网页"):
             self.assertIn(text, stream.getvalue())
 
 

@@ -8,7 +8,8 @@ from .. import store as DB
 
 OPS = {"drive_grant", "drive_revoke"}
 ERRORS = {"network", "rate_limit", "recipient_invalid", "policy", "binding_conflict", "external_access",
-          "scope_unknown", "scope_insufficient", "login_required", "permission_conflict", "setup_required", "unknown"}
+          "scope_unknown", "scope_insufficient", "login_required", "oauth_client_missing", "token_expired",
+          "permission_conflict", "setup_required", "unknown"}
 SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "api_disabled", "project_denied",
                         "scan_incomplete", "enable_pending", "dependencies_missing", "quota_denied"}
 FIELDS = ("sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
