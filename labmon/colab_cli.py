@@ -547,6 +547,9 @@ def diagnostic(detail: str, *, command: str = "") -> str:
 def failure_summary(detail: str, kind: str = "") -> str:
     """只输出固定诊断、已知异常名与错误码，避免回显 URL、命令、凭据或远端原文。"""
     clean = strip_traceback_frames(detail)
+    # 看板再次脱敏供给端已经归类的短因时，保留固定诊断，绝不透传原文。
+    if not kind:
+        kind = next((k for k, msg in _MESSAGES.items() if clean.startswith(msg)), "")
     label = _MESSAGES.get(kind) or {
         "lost": "未找到在途操作结果", "timeout": "操作超时", "config": "启动参数不完整",
         "forbidden": "操作未获授权", "probe_error": "远端进程探测失败", "ambiguous": "存在未命名会话，无法确认释卡",

@@ -786,7 +786,7 @@ def _reconcile_task_with_sessions_in_tx(
             task["status"] = "needs_reconcile"
             task["updated_at"] = ts
             task["rev"] = int(task.get("rev") or 0) + 1
-            note = "供给侧 sessions 查询失败" if fresh_why == "sessions_query_failed" else "存在无本地名称（?）的远端孤儿会话"
+            note = "供给侧 sessions 查询失败" if fresh_why == "sessions_query_failed" else "会话列表不完整或托管身份无法核实"
             task["last_note"] = f"对账未通过（{note}），继续冻结 needs_reconcile 绝不重开"
         return {"action": "kept_reconcile", "task_id": task["id"], "found": False, "reason": fresh_why}
 

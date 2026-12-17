@@ -2580,6 +2580,15 @@ module.exports = function register(ctx) {
       "已配置供给端超时应识别为短时异常 stale");
     ok(meta({is_owner: true, provider_online: false, provider_frozen: false, provider_status: "stale", provider_info: {configured: false, last_seen: null}}).kind === "unconfigured",
       "从未配置供给端的新池不得误判为短时异常");
+    const probing = {is_owner: true, provider_status: "reconciling", provider_online: true};
+    const ambiguous = {sessions_ambiguous: true, unnamed_session_count: 2};
+    const banner = info => run(C, `colabSupplyBanner(${JSON.stringify({...probing, provider_info: info})}, ${now})`);
+    has(banner(ambiguous), "未命名会话（?）");
+    has(banner({sessions_ambiguous: true}), "身份冲突");
+    has(banner({...ambiguous, sessions_error: "连接超时"}), "会话列表查询失败：连接超时");
+    const quiet = meta({...probing, provider_status: "online", provider_info: {unnamed_session_count: 2}});
+    ok(!quiet.showBanner && quiet.sessionHint.includes("已跳过 2 个未命名个人会话"), "在线时只显示次要提示");
+    ok(!meta({...probing, is_owner: false, provider_info: ambiguous}).sessionHint, "成员不可见个人会话诊断");
     const mOldProv = meta({is_owner: true, provider_online: true, provider_status: "online", provider_info: {online: true, reconciled: true, guard_version: 0}});
     ok(mOldProv.kind === "ok" && mOldProv.upgradeHint.includes("版本较旧"), "旧版供给端 guard_version=0 应提示升级：" + JSON.stringify(mOldProv));
 

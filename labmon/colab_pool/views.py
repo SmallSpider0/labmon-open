@@ -2095,7 +2095,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     summary = guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_own)
     keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "drive_available", *sharing.FIELDS]
     if is_own:
-        keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous",
+        keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))
     else:
         for card in grab["warm_cards"].values():

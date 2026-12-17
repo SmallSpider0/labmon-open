@@ -10,7 +10,7 @@ from . import drive_plan as DP
 from .guard import delivery_deadline
 from .attempts import _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
 from .model import (GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
-                    colab_pool_owner, is_pool_owned_session)
+                    colab_pool_owner, is_pool_owned_session, _sessions_snapshot_trustworthy)
 from .pools import _is_member_in_conn
 
 _KEYS = ("instance_id", "attempt_id", "job_id", "lease_id", "lease_gen", "vm_launch_op_id")
@@ -140,7 +140,12 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
 
 
 def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
-    if not hb.get("sync_protocol") or grab.get("lease_frozen") or hb.get("sessions_ambiguous"):
+    if not hb.get("sync_protocol") or grab.get("lease_frozen"):
+        return False
+    # 在写事务内复核，避免心跳入盘后新增的待核对任务或缺失卡被漏掉。
+    if not _sessions_snapshot_trustworthy(hb.get("sessions_ok", True), hb.get("sessions") or [],
+                                          ambiguous=bool(hb.get("sessions_ambiguous")), grab=grab,
+                                          inflight=bool(hb.get("inflight_ops")))[0]:
         return False
     if hb.get("drive_share_ready"):
         _owner_binding(conn, pid, body.get("owner_folder_id"), now)

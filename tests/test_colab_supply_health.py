@@ -123,6 +123,8 @@ class SupplyTest(MediumTest):
             self.assertEqual("managed_unconfirmed" in view, viewer == alice)
             self.assertEqual("origin_op_id" in view["warm_cards"][0], viewer == alice)
             self.assertEqual("token" in view["provider"], viewer == alice)
+            for field in ("sessions_ambiguous", "sessions_error", "unnamed_session_count"):
+                self.assertEqual(field in view["provider"], viewer == alice)
         colabpool.remove_member(self.pid, "bob", who=alice, t=T0 + 183)
         with self.assertRaises((users.Denied, model.ColabPoolError)):
             colabpool.get_pool_host_view(self.pid, who=bob, t=T0 + 184)

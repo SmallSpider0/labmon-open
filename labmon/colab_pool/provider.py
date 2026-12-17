@@ -563,7 +563,7 @@ def _sample_fresh_for_destructive(
     """铁律 1 唯一破坏性采样守门函数（零旁路，合并落盘与进程内水位线）：
     任何会累计 missing_count、删除 releasing 热卡或解除 needs_reconcile 复位 waiting 的观测，
     必须同时满足：可信无歧义 + 携带稳定 sample_id 与 observed_at + 未曾消费 + 不早于全池单调水位线 last_observed_at / last_sample_seq（P0-Q01/P0-Q02/P0-Q03/P0-V03/P2-V01）。"""
-    trustworthy, why = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous)
+    trustworthy, why = _sessions_snapshot_trustworthy(sessions_ok, sessions, ambiguous=sessions_ambiguous, grab=grab)
     if not trustworthy:
         return False, why or "sessions_untrustworthy"
     if not has_sample_identity or not str(sample_key or "").strip() or observed_at is None:

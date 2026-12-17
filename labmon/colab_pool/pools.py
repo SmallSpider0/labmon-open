@@ -1100,6 +1100,8 @@ def pool_host_summary(
         "last_seen": pstat.get("last_seen"),
         "configured": bool(pstat.get("configured")),
     }
+    if is_viewer_owner:
+        prov_info.update({k: pstat.get(k) for k in ("sessions_ambiguous", "sessions_error", "unnamed_session_count")})
     if is_viewer_owner and isinstance(pstat.get("colab_cli"), Mapping):
         prov_info["colab_cli"] = dict(pstat["colab_cli"])
     return {

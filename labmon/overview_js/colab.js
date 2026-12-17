@@ -496,6 +496,16 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
     upgradeHint = `其中 ${managedUnconfirmed - guardedCount} 张旧实例未启用离线兜底`;
   }
 
+  const unnamed = isOwner ? Number(provInfo?.unnamed_session_count) || 0 : 0;
+  let sessionHint = "";
+  if (isOwner && (providerStatus === "reconciling" || supplyAlert === "reconciling")) {
+    if (provInfo?.sessions_error) sessionHint = `会话列表查询失败：${String(provInfo.sessions_error).slice(0, 100)}。暂停新派单，查询成功后自动核对。`;
+    else if (provInfo?.sessions_ambiguous) sessionHint = unnamed
+      ? "检测到未命名会话（?），尚无法核实全部托管卡。暂停新派单，待旧会话结束或核实后自动恢复。"
+      : "会话列表不完整或身份冲突，暂停新派单，待列表恢复后自动核对。";
+  } else if (unnamed && providerOnline && providerStatus === "online" && !provInfo?.sessions_ambiguous) {
+    sessionHint = `已跳过 ${unnamed} 个未命名个人会话`;
+  }
   const blocked = !providerOnline || providerFrozen || leaseFrozen || providerStatus !== "online";
   /** @param {Record<string, any>} fields */
   const mk = fields => ({
@@ -506,6 +516,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
     title: "本机供给端在线",
     message: "",
     extra: "",
+    sessionHint,
     upgradeHint,
     attention: false,
     blocked,
@@ -522,7 +533,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   /** @type {string[]} */
   const extraParts = [];
   if (providerFrozen) extraParts.push("供给端离线超过 3 分钟已自动冻结新派单");
-  else if (providerStatus === "reconciling") extraParts.push("供给端已重连，正在核对会话");
+  else if (providerStatus === "reconciling") extraParts.push(sessionHint || "供给端已重连，正在核对会话");
   else if (providerStatus === "stale" && !isUnconfigured) extraParts.push("供给端连接短暂异常，已暂缓新派单");
   if (leaseFrozen) extraParts.push("主备切换同时冻结了自动申请");
 
@@ -610,9 +621,9 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
       level: "warn",
       label: "正在核对会话",
       bannerBadge: "核对中",
-      title: "供给端已重新连接，正在核对会话",
+      title: sessionHint ? "供给端暂缓派单" : "供给端已重新连接，正在核对会话",
       message: isOwner
-        ? "完成会话核对后会自动恢复新派单，期间暂停新申请。"
+        ? sessionHint || "完成会话核对后会自动恢复新派单，期间暂停新申请。"
         : "供给端正在核对会话，新任务暂停派发，当前排队记录已保留。",
       attention: false,
       showBanner: true,
@@ -3775,6 +3786,7 @@ function colabPoolCard(p, hostsById, now) {
   if (gpuOrder || p.high_mem) subParts.push(esc(`${gpuOrder || "默认卡型"}${p.high_mem ? " · 高内存" : ""}`));
   if (shared) subParts.push(`成员：${p.members.map(esc).join("、")}`);
   if (sm.kind !== "ok") subParts.push(esc(sm.label));
+  else if (sm.sessionHint) subParts.push(esc(sm.sessionHint));
   if (sm.upgradeHint && p.is_owner && !ownerUpgradeTop) subParts.push(`<span class="colab-exp-warn">${esc(sm.upgradeHint)}</span>`);
   if (stale) {
     subParts.push(
@@ -4575,6 +4587,7 @@ function colabEditDrawer(pid) {
   const provSec = isOwner ? `<section class="card" data-colab-prov-sec="1"><div class="chd wrap"><b>本机供给端与 Drive 体检</b>${helpTip("colab_guard")}${helpTip("colab_auto_sync")}<span class="badge ${provBadgeCls}">${esc(provMeta.label)}</span>${provDriveMeta.known ? `<span class="badge b-${provDriveMeta.level} tag-sm">${esc(provDriveMeta.badge)}</span>` : ""}</div>
     <div class="sm mut">自动抢卡、收编手工实例与成员云盘目录共享均由池主本机供给端完成（Google 账号凭据只留在本机）。</div>
     ${provDriveMeta.known ? `<div class="sm ${provDriveMeta.ready ? "mut" : "colab-exp-warn"}" style="margin-top:4px">${esc(provDriveMeta.label)}</div>` : ""}
+    ${provMeta.sessionHint ? `<div class="sm mut">${esc(provMeta.sessionHint)}</div>` : ""}
     ${provMeta.upgradeHint ? `<div class="rn-state sm colab-supply-hint">${esc(provMeta.upgradeHint)}</div>` : ""}
     ${colabCliVersionStrip(provPool)}
     <div style="margin-top:8px">${aiPromptBox({

@@ -177,7 +177,7 @@ class ColabCliAndServiceUnitTest(SmallTest):
         self.assertEqual(CC.classify_error(TRACE + "\n" + plain.replace("503", "429")), "limited")
         self.assertNotIn("balance", EP.parse_colab_usage(TRACE))
         runner = mock.Mock(return_value=(1, "", TRACE))
-        res = CH.stop_colab_session(runner, "colab", "sample", wait=lambda _: None, verify_sessions=False)
+        res = CH.stop_colab_session(runner, "colab", "sample", adopted=True, wait=lambda _: None, verify_sessions=False)
         self.assertFalse(res["confirmed"])
         self.assertEqual(res["error_kind"], "transient")
         self.assertNotIn("typer", res["error"])
@@ -198,7 +198,7 @@ class ColabCliAndServiceUnitTest(SmallTest):
                 return 1, "", TRACE
             return (1, EMPTY, "") if argv[1] == "sessions" else (0, "ok", "")
 
-        res = CH.stop_colab_session(runner, "colab", "sample", wait=waits.append)
+        res = CH.stop_colab_session(runner, "colab", "sample", adopted=True, wait=waits.append)
         self.assertEqual(waits, [0.5, 0.5])
         self.assertTrue(res["confirmed"])
         self.assertEqual(seen, ["stop", "stop", "sessions", "sessions"])
@@ -934,6 +934,11 @@ class ColabHostRedteamRegressionTest(MediumTest):
             provider_id="p1", t=T0 + 20,
         )
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 20)["grab"]["tasks"][0]["status"], "needs_reconcile")
+
+        out = CLP.handle_provider_heartbeat(pid, {**_sample(T0 + 21), "sessions": orph, "reconciled": True},
+                                            provider_id="p1", t=T0 + 21)
+        self.assertFalse(out["reconcile_accepted"])
+        self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=T0 + 21)["grab"]["tasks"][0]["status"], "needs_reconcile")
 
     def test_p1_01_inflight_session_in_heartbeat_not_stolen_by_absorb(self) -> None:
         pid, alice, _ = _seed_pool_env(self)
@@ -2907,3 +2912,193 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
             st_meta = CH.service_status(pid, manager="launchd", run_cmd=lambda _a: fake_ok)
             self.assertEqual(st_meta["colab_cli"]["version"], "0.7.9")
             pr.assert_called_once_with(daemon_bin)
+
+
+class UnnamedSessionsTest(MediumTest):
+    name = "labmon-pool-alice-demo"
+
+    def setUp(self):
+        self.pid, self.owner, token = _seed_pool_env(self)
+        self.live = [("?", "personal-a"), ("?", "personal-b")]
+        self.calls = []
+        self.beats = []
+        self.now = T0 + 10
+        self.daemon = CH.ColabHostDaemon(
+            pool_id=self.pid, urls=["https://board.invalid"], token=token, state_path=self.tmp / "host.json",
+            runner=self.runner, requester=self.request, clock=lambda: self.now, sleep=lambda _: None)
+
+    def runner(self, argv, timeout, stdin):
+        if argv[1] == "sessions":
+            return 0, "".join(f"[{name}] {ep} | Hardware: T4\n" for name, ep in self.live), ""
+        if argv[1] == "usage":
+            return 0, "Current balance: 90 CU\n", ""
+        if argv[1] == "--version":
+            return 0, "colab 0.8.1", ""
+        self.calls.append(argv)
+        self.assertIn(self.name, argv)
+        if argv[1] == "new":
+            self.live.append((self.name, "managed"))
+        elif argv[1] == "stop":
+            self.live.remove((self.name, "managed"))
+        else:
+            self.fail("意外操作")
+        return 0, "", ""
+
+    def request(self, base, method, path, body, timeout):
+        if path.endswith("/heartbeat"):
+            self.now += 1
+            reply = CLP.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=self.now)
+            self.beats.append((body, reply))
+            return 200, reply
+        if path.endswith("/ack"):
+            return 200, CLP.handle_provider_ack(self.pid, body, provider_id="p1", t=self.now)
+        return 200, {"ok": True}
+
+    def test_dispatch_with_unnamed_sessions(self):
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "train | echo ok", self.owner, t=self.now)
+        result = CLP.colab_grab_tick(self.pid, t=self.now, rng=random.Random(3))
+        cmd, = result["pools"][self.pid]["dispatched"]
+        self.name = cmd["session_name"]
+        self.assertTrue(self.daemon.handle_command(dict(op_id=cmd["op_id"], op="new", payload=cmd))["ok"])
+        self.assertTrue(self.beats[-1][1]["reconcile_accepted"])
+        self.assertEqual(self.beats[-1][0]["inflight_ops"], [])
+        self.assertEqual(CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["provider_status"], "online")
+
+    def test_start_create_release(self):
+        self.assertTrue(self.daemon.reconcile_on_startup()["ok"])
+        self.assertTrue(self.daemon.reconciled)
+        status = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["provider"]
+        self.assertEqual(status["unnamed_session_count"], 2)
+        self.assertFalse(status["sessions_ambiguous"])
+        payload = dict(session_name=self.name, accel="T4")
+        self.assertTrue(self.daemon.handle_command(dict(op_id="create", op="new", payload=payload))["ok"])
+        self.daemon.send_heartbeat()
+        with mock.patch.object(CR, "exec_remote", return_value={"alive": True}) as probe:
+            beat = self.daemon.handle_command(dict(op_id="ping-card", op="keepalive", payload=dict(payload, remote_pid=23)))
+            self.assertTrue(beat["ok"])
+            self.assertEqual(probe.call_args.kwargs["server"], self.name)
+        self.assertTrue(self.daemon.handle_command(dict(op_id="release", op="stop", payload=payload))["confirmed"])
+        self.assertEqual([a[1] for a in self.calls], ["new", "stop"])
+        for body, reply in self.beats:
+            self.assertTrue(body["sessions_complete"] and reply["reconcile_accepted"])
+            self.assertEqual(body["unnamed_session_count"], 2)
+        for target in ("?", "personal"):
+            self.assertFalse(CH.stop_colab_session(self.runner, "colab", target)["ok"])
+            for op in ("stop", "launch_worker", "keepalive"):
+                cmd = dict(op_id=op+target, op=op, payload=dict(session_name=target, adopted=target == "?"))
+                self.assertFalse(self.daemon.handle_command(cmd)["ok"])
+        self.assertEqual(len(self.calls), 2)
+
+    def _manual_launch(self, adopted=True):
+        self.live = [("manual", "ep")]
+        payload = dict(session_name="manual", endpoint="ep", guard_version=1, adopted=adopted,
+                       host_id="host", instance_id="vm", project="proj-a", agent_token="fake-agent-token")
+        return dict(op_id="launch", op="launch_worker", payload=payload)
+
+    def test_first_adoption_lost_reply(self):
+        cmd = self._manual_launch()
+        status = dict(guard_version=1, instance_id="vm", vm_launch_op_id="launch", agent_pid=42, agent_starttime=123)
+        with mock.patch.object(CR, "exec_remote", side_effect=[CR.ProbeError("瞬断"), status, {"alive": True}]) as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["status"], "probe_error")
+            self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+            self.assertNotIn("manual", self.daemon.state.managed_sessions())
+            result, = self.daemon.reconcile_on_startup()["reconciled_ops"]
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["pid"], 42)
+            self.assertEqual([c.args[2] for c in remote.call_args_list], ["launch_detached", "guard_status", "launch_check"])
+            self.assertEqual(remote.call_args.args[3]["starttime"], 123)
+        info = self.daemon.state.managed_sessions()["manual"]
+        self.assertTrue(info["adopted"])
+        self.assertEqual((info["remote_pid"], info["launch_op_id"]), (42, "launch"))
+        self.assertIsNone(self.daemon.state.get_inflight("launch"))
+
+    def test_manual_launch_requires_persisted_adoption(self):
+        cmd = self._manual_launch(adopted=False)
+        with mock.patch.object(CR, "exec_remote") as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["error_kind"], "forbidden")
+            self.daemon.state.mark_inflight("old", dict(op="launch_worker", session_name="manual",
+                                                       instance_id="vm", guard_version=1, remote_pid=42))
+            retry = dict(self._manual_launch(), op_id="old")
+            self.assertEqual(self.daemon.handle_command(retry)["status"], "probe_error")
+            remote.assert_not_called()
+        self.assertNotIn("manual", self.daemon.state.managed_sessions())
+
+    def test_failed_adoption_does_not_grant_ownership(self):
+        cmd = self._manual_launch()
+        status = dict(guard_version=1, instance_id="vm", vm_launch_op_id="retry", agent_pid=42, agent_starttime=123)
+        with mock.patch.object(CR, "exec_remote", side_effect=[{"error": "未启动"}, CR.ProbeError("瞬断"), status, {"alive": False}]):
+            self.assertFalse(self.daemon.handle_command(cmd)["ok"])
+            self.assertIsNone(self.daemon.state.get_inflight("launch"))
+            self.assertNotIn("manual", self.daemon.state.managed_sessions())
+            cmd["op_id"] = "retry"
+            self.assertEqual(self.daemon.handle_command(cmd)["status"], "probe_error")
+            self.assertEqual(self.daemon.handle_command(cmd)["error_kind"], "lost")
+        self.assertIsNone(self.daemon.state.get_inflight("retry"))
+        self.assertNotIn("manual", self.daemon.state.managed_sessions())
+
+    def test_stop_revokes_pending_adoption(self):
+        cmd = self._manual_launch()
+        with mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("瞬断")) as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["status"], "probe_error")
+            self.live = [("other", "ep2")]
+            stop = dict(op_id="stop", op="stop", payload=cmd["payload"])
+            self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
+            self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+            self.live.append(("manual", "replacement"))
+            self.assertFalse(self.daemon.handle_command(cmd)["ok"])
+            remote.assert_called_once()
+        self.assertNotIn("manual", self.daemon.state.managed_sessions())
+
+    def test_ambiguous_startup_preserves_inflight(self):
+        for op in ("new", "stop", "launch_worker"):
+            self.daemon.state.mark_inflight(op, dict(op=op, session_name=self.name))
+        rec = self.daemon.reconcile_on_startup()
+        self.assertFalse(rec["ok"])
+        self.assertFalse(rec["reconciled_ops"])
+        self.assertEqual(len(self.daemon.state.inflight_items()), 3)
+        self.assertFalse(self.calls)
+
+    def test_server_checks_missing_and_inflight_independently(self):
+        sessions = [dict(name=n, endpoint=e) for n, e in self.live]
+        for i in range(4):
+            if i == 1:
+                _seed_created_card(self.pid, self.name)
+            now = self.now + 90 * i
+            body = dict(_sample(now), sessions=sessions, reconciled=True, inflight_ops=["pending"] if not i else [])
+            reply = CLP.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=now)
+            self.assertFalse(reply["reconcile_accepted"])
+            view = CLP.get_pool_host_view(self.pid, who=self.owner, t=now)
+            self.assertTrue(view["provider"]["sessions_ambiguous"])
+            if i:
+                self.assertFalse(view["warm_cards"][0].get("missing_count"))
+
+    def test_local_missing_or_replaced_card(self):
+        self.daemon.state.note_managed_session(self.name, dict(endpoint="managed", origin_op_id="new"))
+        self.assertFalse(self.daemon.reconcile_on_startup()["ok"])
+        self.live.append((self.name, "replacement"))
+        self.assertFalse(self.daemon.reconcile_on_startup()["ok"])
+        self.assertFalse(self.calls)
+
+    def test_stop_cannot_confirm_if_endpoint_becomes_unnamed(self):
+        def runner(argv, timeout, stdin):
+            return 0, "[?] managed | Hardware: T4" if argv[1] == "sessions" else "", ""
+        res = CH.stop_colab_session(runner, "colab", self.name, expected_endpoint="managed", wait=lambda _: None)
+        self.assertFalse(res["confirmed"])
+
+    def test_startup_query_failure_reports_safe_reason(self):
+        with mock.patch.object(CH, "list_colab_sessions", return_value=([], "ProxyError synthetic-detail", "transient")):
+            self.assertFalse(self.daemon.reconcile_on_startup()["ok"])
+        status = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)
+        self.assertEqual(status["provider_status"], "reconciling")
+        self.assertIn("ProxyError", status["provider"]["sessions_error"])
+        self.assertNotIn("synthetic-detail", status["provider"]["sessions_error"])
+
+    def test_bad_identities(self):
+        for key in ("endpoint", "name", "instance_id"):
+            sessions = [dict(name=n, endpoint=e) for n, e in self.live]
+            for i, item in enumerate(sessions):
+                item.update(name=f"manual-{i}")
+                item[key] = "duplicate"
+            self.assertFalse(CLP._sessions_snapshot_trustworthy(True, sessions)[0])
+        self.assertFalse(CLP._sessions_snapshot_trustworthy(True, [dict(name="?")])[0])

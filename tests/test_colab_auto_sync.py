@@ -289,6 +289,16 @@ class PoolFlow(MediumTest):
             return jobs
         return self.transaction(send)
 
+    def test_unnamed_sessions_keep_warm_sync(self):
+        self.reserve()
+        live = [dict(name="?", endpoint=e) for e in ("private-a", "private-b")]
+        live.append(dict(name=self.name, endpoint="test", instance_id="inst-1", accel="A100", high_mem=True))
+        hb = dict(self.hb, sessions=live, sample_id="复用", observed_at=self.now, reconciled=True)
+        reply = CLP.handle_provider_heartbeat(self.pid, hb, provider_id="p1", t=self.now)
+        self.assertTrue(reply["reconcile_accepted"])
+        job, = reply["sync_assignments"]
+        self.assertEqual((job["session_name"], job["drive_stage"]), (self.name, "preparing"))
+
     def test_cold(self):
         self.reserve(hot=False)
         job, = self.exchange()
