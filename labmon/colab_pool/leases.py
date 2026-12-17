@@ -1064,6 +1064,8 @@ def _reconcile_start_failure_in_tx(
                     "WHERE job_id = ? AND current_attempt_id = ? AND status IN ('running', 'stopping')",
                     (report.now, int(report.card["job_id"]), pl_aid),
                 )
+        from .sync import mark_not_started
+        mark_not_started(conn, report.card, report.now)
         DP.clear(report.card)
         fc = int(report.card.get("start_fail_count") or 0) + 1
         report.card["start_fail_count"] = fc
@@ -1181,7 +1183,7 @@ def _reconcile_pool_lease_sync(
     drained = bool(rec.get("drained") or pl.get("drained"))
     auto_timeout = bool(pl.get("autonomous_timeout"))
     timeout_tail = capture_attempt_tail(pid, hid, iid, pl_aid, now) if auto_timeout and stage != "cleaned" else None
-    start_safe = pl.get("start_safe") is not False
+    start_safe = pl.get("start_safe") is True
     events: list[dict[str, Any]] = []
     out: dict[str, Any] = {"warm_state": ws, "stage": stage}
     need_flush = False
@@ -1604,6 +1606,8 @@ def _reject_start_ack(start: _StartIdentity, now: float, ack: Mapping[str, Any])
                     if isinstance(c, dict) and c.get("state") == "start_pending" and _card_matches_pool_lease_identity(c, hid=start.hid, iid=start.iid, pl_aid=start.aid, pl_lid=start.lid, pl_gen=start.lease_gen):
                         card_hit = True
                         if c.get("sync_mode") == "auto":
+                            from .sync import mark_not_started
+                            mark_not_started(conn, c, now)
                             c.update(lease_id=c.get("previous_lease_id"), lease_gen=start.lease_gen-1)
                         DP.clear(c)
                         c["state"] = "warm_idle"

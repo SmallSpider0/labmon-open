@@ -236,7 +236,7 @@ class PoolFlow(MediumTest):
 
     def setUp(self):
         _, self.owner, self.member, self.other, _ = _setup_pool_env(self, now=self.now)
-        _register_online_pool_card(self.name, "inst-1", now=self.now)
+        self.rec = _register_online_pool_card(self.name, "inst-1", now=self.now)
         self.hb = dict(sessions=[], sample_id="同步", observed_at=self.now+1, sync_protocol=1, drive_sync_ready=True,
                        drive_scope_level="full", drive_share_protocol=1, drive_share_ready=True, drive_setup_code="ready")
         AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now+1)
@@ -374,11 +374,161 @@ class PoolFlow(MediumTest):
         pl.update(guard_version=1, sync_protocol=1, **fields)
         return leases._reconcile_pool_lease_sync(self.pid, self.name, job["instance_id"], {"pool_lease": pl}, self.now)
 
-    def test_wait_and_private_cache(self):
-        self.reserve()
+    def prepared(self):
+        res = self.reserve()
         job, = self.exchange()
+        self.exchange(dict(job, state="ready", cwd_rel="."))
+        return res, job
+
+    def result_state(self, job):
+        path = "/api/colab/pools/" + self.pid + "/result"
+        url = f"{path}?project={self.proj}&job_id={self.ids['train']}&attempt_id={job['attempt_id']}"
+        handler = SimpleNamespace(path=url, _json=lambda code, value, **kw: (code, value))
+        code, row = serve.Handler._get_colab_result(handler, self.member, path)
+        self.assertEqual(code, 200)
+        return row["drive_result"]["state"]
+
+    def test_safe_start_failure(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="start_failed", start_safe=True)
+        self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "warm_idle")
+        self.assertEqual(self.result_state(job), "not_started")
+
+    def test_rejected_before_execution(self):
+        res, job = self.prepared()
+        leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now,
+            dispatch_fn=lambda *a, **kw: dict(ok=False, rc=2, data=dict(unexecuted=True)))
+        self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "warm_idle")
+        self.assertEqual(self.result_state(job), "not_started")
+
+    def test_missing_start_proof(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="start_failed")
+        self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "reconcile_hold")
+        self.assertNotEqual(self.result_state(job), "not_started")
+
+    def test_uncertain_start(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="start_failed", start_safe=False)
+        self.assertNotEqual(self.result_state(job), "not_started")
+        self.assertEqual(self.transaction(lambda conn, g, c: c["attempt_id"]), job["attempt_id"])
+
+    def test_budget_cleanup_keeps_delivery(self):
+        from labmon.colab_pool import budgets
+        _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
         aid = job["attempt_id"]
-        self.exchange(dict(job, state="ready", cwd_rel="src"))
+        self.transaction(lambda conn, g, c: c.update(state="resetting", reset_attempt_id=aid))
+        budgets._record_budget_ack(dict(pool_id=self.pid, attempt_id=aid, host_id=self.name), self.now, True)
+        self.assertEqual(self.transaction(lambda conn, g, c: c["attempt_id"]), aid)
+        self.assertNotEqual(self.result_state(job), "not_started")
+
+    def test_missing_session_delivery(self):
+        from labmon.colab_pool import sessions
+        _, job = self.prepared()
+        def missing(conn, grab, card):
+            for seq in (1, 2):
+                _, _, gone = sessions._sync_warm_cards_from_sessions(
+                    grab, [], self.now+seq, pid=self.pid, conn=conn, sample_key=f"empty-{seq}",
+                    observed_at=self.now+seq, has_sample_identity=True, provider_id="p1")
+                self.assertEqual(len(gone), seq-1)
+        self.transaction(missing)
+        self.assertEqual(self.result_state(job), "expired")
+
+    def test_reclaimed_delivery(self):
+        from labmon.colab_pool import grab
+        _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        body = dict(status="reclaimed", session_name=self.name, instance_id=job["instance_id"],
+                    launch_op_id="launch", attempt_id=job["attempt_id"])
+        ack = grab._handle_keepalive_ack(self.pid, "lost", body, self.now)
+        self.assertEqual(ack["action"], "reclaimed_cleaned")
+        self.assertEqual(self.result_state(job), "expired")
+
+    def overview_snapshot(self):
+        from labmon import caps, ephemeral as ep, overview
+        _, job = self.prepared()
+        aid = job["attempt_id"]
+        self.confirm_delivery(job)
+        rec = dict(self.rec, project=self.proj, last_seen=self.now,
+                   jobs=[dict(id="train", attempt_id=aid, status="failed", rc=7)])
+        cfg = ep._agent_host_cfg(rec)
+        ended = ep._ended_entry(rec, {self.proj})
+        host = overview._host_entry(cfg, dict(usage=ended["done"]), None, False, None, serve.state_dir(), self.now)
+        host.update(ephemeral=True, project=self.proj, instance_id=rec["instance_id"])
+        ep._attach_colab_pool(host, rec)
+        self.assertEqual(caps.host_caps(cfg), caps.caps_of_entry(host))
+        snap = dict(hosts=[host], ephemeral_ended=[ended], projects=[dict(id=self.proj)])
+        return snap
+
+    def test_overview_delivery(self):
+        snap = self.overview_snapshot()
+        def read(who):
+            return U.view(who, snap, lite=True)
+        admin = U.Ident(self.owner.name, "admin", frozenset({"read"}), "session", "h")
+        for who in (admin, self.other):
+            projected = DP.attach_history(json.loads(json.dumps(snap)), who)
+            self.assertEqual(projected["hosts"][0]["done"][0]["drive_result"]["state"], "confirmed")
+            self.assertNotIn("fetch_command", json.dumps(projected))
+            self.assertNotIn("private-folder", json.dumps(projected))
+        for who in (admin, self.member, self.other, self.member, admin):
+            view = read(who)
+            if who == self.member:
+                for key in ("hosts", "ephemeral_ended"):
+                    result = view[key][0]["done"][0]["drive_result"]
+                    self.assertIn("fetch", result["fetch_command"])
+                    self.assertIn("private-folder", result["web_url"])
+            else:
+                self.assertNotIn("private-folder", json.dumps(view))
+                self.assertNotIn("fetch_command", json.dumps(view))
+            self.assertNotIn("drive_result", json.dumps(snap))
+        self.assertNotIn("drive_result", json.dumps(DP.attach_history(json.loads(json.dumps(snap)), None)))
+        for group in ("hosts", "ephemeral_ended"):
+            snap[group][0].pop("colab_pool")
+        self.assertNotIn("drive_result", json.dumps(read(self.member)))
+
+    def test_overview_batch_identity(self):
+        from contextlib import nullcontext
+        snap = self.overview_snapshot()
+        row = snap["hosts"][0]["done"][0]
+        snap["hosts"][0]["done"].extend([dict(row, project="another"), dict(row, name="other")])
+        with DB.colab_read_conn() as conn, patch.object(DB, "colab_read_conn", return_value=nullcontext(conn)):
+            seen = []
+            conn.set_trace_callback(seen.append)
+            DP.attach_history(snap, self.member)
+        self.assertEqual(sum("FROM colab_attempts" in sql for sql in seen), 1)
+        self.assertEqual(["drive_result" in r for r in snap["hosts"][0]["done"]], [True, False, False])
+        self.assertIn("drive_result", snap["ephemeral_ended"][0]["done"][0])
+
+    def test_overview_cache_permissions(self):
+        from labmon.colab_pool import sharing
+        snap = self.overview_snapshot()
+        path = serve.state_dir() / "snapshot.json"
+        path.write_text(json.dumps(snap), encoding="utf-8")
+        def read():
+            return serve._packed_raw(serve._overview_packed(self.member))
+        self.assertIn(b"private-folder", read())
+        self.transaction(lambda conn, g, c: sharing.set_share_target_in_tx(
+            conn, self.pid, self.member.name, "new@example.org", self.now))
+        self.assertNotIn(b"private-folder", read())
+        self.assertNotIn(b"fetch_command", read())
+        self.assertNotIn("drive_result", path.read_text(encoding="utf-8"))
+
+    def test_overview_revoked_share(self):
+        snap = self.overview_snapshot()
+        self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET state='revoked'"))
+        view = U.view(self.member, snap)
+        self.assertNotIn("private-folder", json.dumps(view))
+        self.assertNotIn("fetch_command", json.dumps(view))
+
+    def test_overview_membership(self):
+        snap = self.overview_snapshot()
+        self.transaction(lambda conn, g, c: conn.execute("DELETE FROM colab_pool_members WHERE user=?", (self.member.name,)))
+        self.assertNotIn("fetch_command", json.dumps(U.view(self.member, snap)))
+        self.assertNotIn("private-folder", json.dumps(DP.attach_history(snap, self.member)))
+
+    def confirm_delivery(self, job):
+        aid = job["attempt_id"]
         self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
         self.now += 3
         CLP.record_attempt_finish(aid, status="failed", rc=7, t=self.now)
@@ -396,6 +546,14 @@ class PoolFlow(MediumTest):
         self.assertTrue(verified["verified"])
         self.report(job, warm_state="warm_idle", stage="cleaned", guard_state="idle",
                     result_state="confirmed", drive_stage="confirmed")
+        return watch, key, out
+
+    def test_wait_and_private_cache(self):
+        self.reserve()
+        job, = self.exchange()
+        aid = job["attempt_id"]
+        self.exchange(dict(job, state="ready", cwd_rel="src"))
+        watch, key, out = self.confirm_delivery(job)
         row = watch.check()[key]
         self.assertTrue(row["final"])
         self.assertEqual(row["st"], "failed")

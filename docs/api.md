@@ -255,7 +255,7 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
   - `POST /api/colab/provider/heartbeat` 扩展 `sync_protocol`（`0|1`）、`drive_sync_ready`（仅 `sync_protocol=1`、`drive_share_ready=true`、`drive_scope_level="full"` 且供给端明确就绪时为 `true`）、`owner_folder_id` 与 `sync_receipts[]`，响应返回 `sync_assignments[]`；`effective_require_drive_sync` 在共享就绪、自动同步就绪或配置 `require_drive_sync=true` 时生效。
   - 可见排队预览行可带 `drive_stage="preparing"` 与 `drive_block_reason`（`invalid_drive`、`drive_auth_upgrade_required`、`drive_binding_pending`、`drive_not_ready`）；他人匿名行剥离上述明细。
 - **本人交付投影（`drive_result`）与 `waits.py` 交付等待**：
-  - 队列列表行（`GET /api/queue/ls`）、按查看者裁剪的项目快照 `jobs[]`、`/api/wait` `jobs[]` 与 `GET /api/colab/pools/<pool_id>/result` 共用同一 `drive_result` 结构：
+  - 队列列表行（`GET /api/queue/ls`）、按查看者裁剪的总览 `hosts[].done` 与 `ephemeral_ended[].done`、项目快照 `jobs[]`、`/api/wait` `jobs[]` 与 `GET /api/colab/pools/<pool_id>/result` 共用同一 `drive_result` 结构：
     ```json
     {
       "job_id": 17,
@@ -274,7 +274,7 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
     }
     ```
   - `drive_result.state` 取 `off`、`preparing`、`running`、`pushing_ckpt`、`finalizing`、`pushing_out`、`rescuing`、`expired`、`not_started`、`confirmed`；异常态附 `error_code`（默认 `prepare_failed` / `result_unconfirmed` / `drive_auth_expired` 等）。
-  - **严格按查看者与绑定裁剪**：仅任务提交者本人且仍为当前正式池成员、目录绑定及代次一致且 `state === "confirmed"` 时，才附带 `relative_dir`/`folder_id`/`webViewLink`/`generation`/`run_id`/`fetch_command`；其他有权查看任务的成员或管理员最多可见状态、时间或错误码；公共快照与等待游标绝不写入目录链接，`/api/wait` 去重键区分用户、项目与池/绑定签名。
+  - **严格按查看者与绑定裁剪**：仅任务提交者本人且仍为当前正式池成员、目录绑定及代次一致且 `state === "confirmed"` 时，才附带 `relative_dir`/`folder_id`/`webViewLink`（同 `web_url`）/`generation`/`run_id`/`fetch_command`；其他有权查看任务的成员或管理员最多可见状态、时间或错误码；公共快照与等待游标绝不写入目录链接，`/api/wait` 去重键区分用户、项目与池/绑定签名。
   - `labmon wait --job` 独立保留计算状态 `st`（`done`/`failed`/`voided` 均可交付成功）：计算结束但交付处于 `preparing`/`pushing_ckpt`/`finalizing`/`pushing_out`/`rescuing` 时 `final=false` 继续等待；确认交付后直接打印 `fetch_command` 与 `webViewLink`；交付 `expired` 退出码返回 `1`；定向告警仅发给本人（`drive:<attempt_id>:<rescuing|expired>`）。
 - **成员本机 AI 优先推拉 CLI（看板零文件中转）**：
   - `labmon colab drive push <pool_id> --project <id> <目录或包> [--drive <相对子目录>] [--remote <名称>] [--json]`：经看板定位本人目录后从本机直传 Drive，默认规整为轻量源码包 `source.tar.gz`（跳过 `.git`/venv/缓存/密钥/大数据集与权重，限 5 万文件 / 100 MiB）；

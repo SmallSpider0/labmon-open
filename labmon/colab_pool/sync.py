@@ -145,6 +145,18 @@ def exchange(conn, pid, grab, hb, body, now, jobs):
     return changed
 
 
+def mark_not_started(conn, card, now):
+    """仅在确认未执行时调用，解绑前结束自动同步尝试。"""
+    if card.get("sync_mode") != "auto" or not card.get("attempt_id"):
+        return
+
+    def mark(meta):
+        meta["drive_result"] = dict(version=1, state="not_started", updated_at=now)
+        return True
+
+    _update_attempt_meta_in_tx(conn, card["attempt_id"], mark)
+
+
 def cancel_preparation(conn, card, now, *, stopped=False):
     """尚未投递启动。结束本次预约，恢复物理实例原代次，不向上一单发 reset。"""
     from .attempts import _record_attempt_finish_in_tx
@@ -155,11 +167,7 @@ def cancel_preparation(conn, card, now, *, stopped=False):
         _record_attempt_finish_in_tx(conn, aid, status="killed" if stopped else "failed",
                                      rc=143 if stopped else 125, last_line=msg, now=now)
 
-        def mark(meta):
-            meta["drive_result"] = dict(version=1, state="not_started", updated_at=now)
-            return True
-
-        _update_attempt_meta_in_tx(conn, aid, mark)
+        mark_not_started(conn, card, now)
         card.update(lease_gen=card["lease_gen"]-1, lease_id=card.get("previous_lease_id"))
     else:
         conn.execute("UPDATE colab_leases SET state='released', released_at=? WHERE lease_id=? AND state='active'",
@@ -188,6 +196,12 @@ def inspect_delivery(conn, pid, card, now):
         record_stage(conn, card, now)
         return True
     return False
+
+
+def record_lost(conn, card, now):
+    """实例已确认消失，未双确认的交付无法再推进。"""
+    if isinstance(card, dict) and card.get("sync_mode") == "auto":
+        record_stage(conn, dict(card, drive_stage="expired"), now)
 
 
 def record_stage(conn, card, now):

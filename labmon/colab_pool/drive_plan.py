@@ -145,7 +145,7 @@ def web_link(fid):
 
 
 def _project(row, viewer):
-    aid, jid, pid, project, user, iid, status, raw, bid, gen, shared, fid, member, name = row
+    aid, jid, pid, project, user, iid, status, raw, bid, gen, shared, fid, member, host, name = row
     if not member and user.lower() != colab_pool_owner(pid):
         return None
     meta = _json_loads_dict(raw)
@@ -166,21 +166,25 @@ def _project(row, viewer):
     private = (user.lower() == viewer.lower() and matches(plan, dict(binding_id=bid, binding_generation=gen,
                                                                      folder_id=fid, state=shared)))
     if private and state == "confirmed":
+        link = web_link(result["folder_id"])
         view.update(relative_dir=f"{plan['relative_dir']}/runs/{jid}", folder_id=result["folder_id"],
-                    webViewLink=web_link(result["folder_id"]), generation=result["generation"], run_id=iid,
+                    webViewLink=link, web_url=link, generation=result["generation"], run_id=iid,
                     fetch_command=shlex.join(["labmon", "colab", "drive", "fetch", pid, "--project", project,
                                               "--job", str(jid), "--attempt-id", aid, "--dst", "./results"]))
     return dict(job_id=jid, attempt_id=aid, pool_id=pid, drive_result=view)
 
 
-def results(project, viewer, *, attempts=(), pool=None, job_id=None, attempt_id=None, current=False):
+def results(project, viewer, *, attempts=(), pool=None, job_id=None, attempt_id=None, current=False, history=False):
     """对当前查看者一次批量回查。公共快照与等待游标都不保存目录。"""
     user = _actor_name(viewer)
     if not user:
         return {}
-    args = [project, user.lower()]
-    clause = """a.project=? AND EXISTS (SELECT 1 FROM colab_pool_members v
+    args = [user.lower()]
+    clause = """EXISTS (SELECT 1 FROM colab_pool_members v
                  WHERE v.pool_id=a.pool_id AND lower(v.user)=?)"""
+    if not history:
+        clause += " AND a.project=?"
+        args.append(project)
     if current:
         clause += " AND EXISTS (SELECT 1 FROM colab_jobs j WHERE j.job_id=a.job_id AND j.current_attempt_id=a.attempt_id)"
     if pool:
@@ -202,13 +206,35 @@ def results(project, viewer, *, attempts=(), pool=None, job_id=None, attempt_id=
             return {}
         rows = conn.execute("""
             SELECT a.attempt_id,a.job_id,a.pool_id,a.project,a.submitted_by,a.instance_id,a.status,a.meta_json,
-                   s.binding_id,s.generation,s.state,s.folder_id,m.user,a.job_name
+                   s.binding_id,s.generation,s.state,s.folder_id,m.user,a.host_id,a.job_name
             FROM colab_attempts a
             LEFT JOIN colab_drive_shares s ON s.pool_id=a.pool_id AND s.user=a.submitted_by
             LEFT JOIN colab_pool_members m ON m.pool_id=a.pool_id AND lower(m.user)=lower(a.submitted_by)
             WHERE """ + clause, args)
-        return {r[0]: v for r in rows if (not isinstance(attempts, dict) or r[-1] in attempts[r[0]])
+        return {(r[0], r[2], r[3], r[-2], r[5], r[-1]) if history else r[0]: v
+                for r in rows if (not isinstance(attempts, dict) or r[-1] in attempts[r[0]])
                 and (v := _project(r, user))}
+
+
+def attach_history(view, viewer):
+    """只改裁剪后主机的派生行，跨项目一次查回历史尝试（允许已重跑）。"""
+    pending = []
+    for host in (view.get("hosts") or []) + (view.get("ephemeral_ended") or []):
+        if not host.get("done") or not host.get("colab_pool"):
+            continue
+        rows = host["done"] = [dict(row) for row in host["done"] if isinstance(row, dict)]
+        for row in rows:
+            row.pop("drive_result", None)
+            aid = DB.row_attempt_id(row)
+            if aid:
+                pending.append(((aid, host["colab_pool"], row.get("project"), host["id"],
+                                 host.get("instance_id"), row.get("name")), row))
+    if pending:
+        found = results(None, viewer, attempts=[k[0] for k, _ in pending], history=True)
+        for key, row in pending:
+            if key in found:
+                row["drive_result"] = found[key]["drive_result"]
+    return view
 
 
 def attach(rows, project, viewer):

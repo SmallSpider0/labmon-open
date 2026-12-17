@@ -172,7 +172,8 @@ def _sync_warm_cards_from_sessions(
     has_sample_identity: bool | None = None,
     from_reconciled: bool = True,
     defer_watermark: bool = False,
-    orphan_context: tuple[sqlite3.Connection, frozenset[str], list[dict[str, Any]]] | None = None,
+    conn: sqlite3.Connection | None = None,
+    orphan_context: tuple[frozenset[str], list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
     """根据 Provider 上报的真实 sessions 列表同步 warm_cards（铁律 1 零旁路守门 + 供给侧同源因果 + 稳定在线零 SQLite 写盘，P0-Q01/P0-Q03/P1-2/P2-V01）：
     - 仅带有效 sample_id + observed_at 且不早于单调水位线的新采样才允许累计 missing_count 或删除 releasing 卡；
@@ -225,15 +226,15 @@ def _sync_warm_cards_from_sessions(
     seen_names, live_list, changed = _merge_live_sessions(
         sample, grab, now, sessions, adopted_map, warm if fresh_dest else {}, pid or "")
     if fresh_dest:
-        if orphan_context and pid and from_reconciled:
-            conn, inflight, events = orphan_context
+        if conn is not None and orphan_context and pid and from_reconciled:
+            inflight, events = orphan_context
             changed |= _reconcile_orphans(conn, pid, grab, sessions, sample, now, inflight, events)
         if _collect_missing_cards(sample, pid, grab, now, warm, seen_names, adopted_map, gone_cards):
             changed = True
-            if orphan_context:
-                from .sync import record_stage
+            if conn is not None:
+                from .sync import record_lost
                 for lost in gone_cards:
-                    record_stage(orphan_context[0], dict(lost, drive_stage="expired"), now)
+                    record_lost(conn, lost, now)
     # 仅在已有实质变更时将水位线随事务落盘；稳定在线心跳零变化时仅更新进程内水位线缓存，零 SQLite 写盘
     if not defer_watermark and eff_has_id:
         if changed:

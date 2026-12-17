@@ -352,6 +352,7 @@ export interface ColabDriveResult {
   readonly relative_dir?: string | null;
   readonly folder_id?: string | null;
   readonly webViewLink?: string | null;
+  readonly web_url?: string | null;
   readonly generation?: string | null;
   readonly run_id?: string | null;
   readonly fetch_command?: string | null;

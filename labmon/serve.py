@@ -344,7 +344,7 @@ def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None) -> tuple:
         file_sig(PJ._file()),
         PJ.registry_sig(),
         DK.owners_sig(),
-        CLP.viewer_pools_sig(who)[1] if who is not None else (),
+        CLP.viewer_pools_sig(who)[1:] if who is not None else (),
     )
 
 
