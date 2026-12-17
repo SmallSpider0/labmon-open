@@ -470,7 +470,7 @@ def _comment_strip_edits(
 
 
 def _compress_py_indent(src: str) -> str:
-    """无损压缩缩进与括号续行前导空白（完整保护三引号多行字符串与 Python 3.12+ 多行 f-string，保真行号，#1171 / P2-A）。"""
+    """无损压缩缩进、括号续行前导空白与逗号后空白（完整保护三引号多行字符串与 Python 3.12+ 多行 f-string，保真行号，#1171 / P2-A）。"""
     lines = src.splitlines(keepends=True)
     if not lines:
         return src
@@ -479,7 +479,14 @@ def _compress_py_indent(src: str) -> str:
     fstart = getattr(tokenize, "FSTRING_START", None)
     fend = getattr(tokenize, "FSTRING_END", None)
     fstack: list[int] = []
-    for tok in toks:
+    # 仅去掉同一行逗号后的空白。调试 f-string 会输出表达式原文，内部必须原样保留。
+    gaps: dict[int, list[tuple[int, int]]] = {}
+    for i, tok in enumerate(toks):
+        if i and not fstack and toks[i - 1].string == ",":
+            line, col = tok.start
+            prev_line, end = toks[i - 1].end
+            if prev_line == line and col > end:
+                gaps.setdefault(line, []).append((end, col))
         if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
             inner_str_lines.update(range(tok.start[0] + 1, tok.end[0] + 1))
         elif fstart is not None and tok.type == fstart:
@@ -514,6 +521,8 @@ def _compress_py_indent(src: str) -> str:
         if i in inner_str_lines:
             out.append(ln)
             continue
+        for a, b in reversed(gaps.get(i, [])):
+            ln = ln[:a] + ln[b:]
         eol = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
         body = ln[:-len(eol)] if eol else ln
         stripped = body.lstrip(" \t")

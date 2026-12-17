@@ -817,13 +817,22 @@ def _make_totals_buckets(
     return out
 
 
+def measured_gpu_seconds(row: Mapping[str, Any]) -> float | None:
+    """新状态和用量行中的累计卡秒。零也是实测值，不能用整卡回填。"""
+    use = row.get("use")
+    seconds = _as_num(row.get("gpu_s"))
+    if seconds is None and isinstance(use, Mapping):
+        seconds = _as_num(use.get("gpu_s"))
+    return seconds if seconds is not None and seconds >= 0 else None
+
+
 def usage_row_totals(row: Mapping[str, Any]) -> list[_TotalsRow]:
     """计算单条已完成用量记录的累计分桶列表 [(project, gpu, gpu_h, cpu_h, jobs, gpu_since, cpu_since), ...]（唯一口径，#1128）。
 
     - 跳过占位保活（is_hold）与 proxy=True 代收记录，返回空列表；
     - 有效时长：若显式提供非负 min（含 0.0），直接取 min / 60.0（0.0 即跳过，不回退未扣挂起的墙钟）；
-      仅缺 min 时回退 max(0, (t1 - t0) - sus) / 3600.0；时长 <= 0 跳过；
-    - 拼卡卡·时（方案 A）优先取 cards（worker.pure.card_share 显存占比），老历史行无 cards 时若有 ngpu > 0，
+      仅缺 min 时回退 max(0, (t1 - t0) - sus) / 3600.0；极短任务 min 舍入为零仍保留正卡秒；
+    - 卡·时优先取 gpu_s / 3600，旧行回退 cards × 有效小时，无 cards 时若有 ngpu > 0，
       conc > 1 按 ngpu / conc 兜底，否则按 ngpu；
     - CPU 核·时优先取 cpu_s / 3600.0，其次 cores_mean * hours；老历史行缺两者记 0.0 且 cpu_since=None（绝不拿 cores_peak 伪造）；
     - 有卡任务若带多卡型映射 gpu_models 按各型号张数占比拆分 gpu_h，jobs=1 与 cpu_h/cpu_since 仅记入主型号桶；
@@ -840,6 +849,7 @@ def usage_row_totals(row: Mapping[str, Any]) -> list[_TotalsRow]:
         return []
     s_val = _as_num(row.get("s") if row.get("s") is not None else row.get("t0"))
     t_val = _as_num(row.get("t") if row.get("t") is not None else row.get("t1"))
+    seconds = measured_gpu_seconds(row)
     min_val = _as_num(row.get("min"))
     if min_val is not None and min_val >= 0.0:
         hours = min_val / 60.0
@@ -848,12 +858,14 @@ def usage_row_totals(row: Mapping[str, Any]) -> list[_TotalsRow]:
         sus_s = max(0.0, sus_val) if sus_val is not None else 0.0
         hours = max(0.0, (t_val - s_val) - sus_s) / 3600.0
     else:
-        return []
-    if hours <= 0.0:
+        hours = 0.0
+    if hours <= 0.0 and not seconds:
         return []
     cards_val = _as_num(row.get("cards"))
-    if cards_val is not None and cards_val >= 0.0:
-        eff_cards = cards_val
+    if seconds is not None:
+        gpu_h = seconds / 3600.0
+    elif cards_val is not None and cards_val >= 0.0:
+        gpu_h = cards_val * hours
     else:
         ngpu_val = _as_num(row.get("ngpu"))
         gpus_raw = row.get("gpus")
@@ -874,7 +886,7 @@ def usage_row_totals(row: Mapping[str, Any]) -> list[_TotalsRow]:
             eff_cards = ngpu / conc_val
         else:
             eff_cards = ngpu
-    gpu_h = eff_cards * hours
+        gpu_h = eff_cards * hours
     cpu_s_val = _as_num(row.get("cpu_s"))
     cm_val = _as_num(row.get("cores_mean"))
     if cpu_s_val is not None and cpu_s_val >= 0.0:
@@ -929,12 +941,15 @@ def running_job_totals(
     sus_val = _as_num(job.get("sus_s") if job.get("sus_s") is not None else use.get("sus_s"))
     sus_s = min(wall, max(0.0, sus_val)) if sus_val is not None else 0.0
     hours = max(0.0, wall - sus_s) / 3600.0
-    if hours <= 0.0:
+    seconds = measured_gpu_seconds(job)
+    if hours <= 0.0 and not seconds:
         return []
     info: Mapping[str, Any] = host_info if isinstance(host_info, Mapping) else {}
     cards_val = _as_num(job.get("cards"))
-    if cards_val is not None and cards_val >= 0.0:
-        eff_cards = cards_val
+    if seconds is not None:
+        gpu_h = seconds / 3600.0
+    elif cards_val is not None and cards_val >= 0.0:
+        gpu_h = cards_val * hours
     else:
         gpus_raw = job.get("gpus")
         gpu_n_val = _as_num(job.get("gpu_n"))
@@ -948,8 +963,7 @@ def running_job_totals(
         est: Mapping[str, Any] = est_raw if isinstance(est_raw, Mapping) else {}
         vram_val = _as_num(est.get("vram") if est.get("vram") is not None else job.get("vram"))
         vram_gib = vram_val if vram_val is not None else 0.0
-        eff_cards = host_cards(info, ngpu, vram_gib, job.get("excl"))
-    gpu_h = eff_cards * hours
+        gpu_h = host_cards(info, ngpu, vram_gib, job.get("excl")) * hours
     cpu_s_val = _as_num(job.get("cpu_s") if job.get("cpu_s") is not None else use.get("cpu_s"))
     cm_val = _as_num(job.get("cores_mean") if job.get("cores_mean") is not None else use.get("cores_mean"))
     if cpu_s_val is not None and cpu_s_val >= 0.0:

@@ -976,6 +976,8 @@ class PressTest(_PressBase, SmallTest):
         self.w.measure(j, [100], procs, [], {}, {}, [j, h], self.hosts.advance(30))     # 30 秒只有自己（占位任务不算）
         self.w.measure(j, [100], procs, [], {}, {}, [j, o], self.hosts.advance(90))     # 90 秒有两条
         self.assertEqual(j["use"]["conc"], 1.75)
+        self.assertEqual(j["use"]["gpu_s"], 75)
+        self.assertNotIn("use", o)
         self.w.finish("s")
         self.assertEqual(self.m.load_jsonl(self.w.p.usage)[-1]["conc"], 1.75)
 

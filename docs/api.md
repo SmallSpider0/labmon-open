@@ -315,6 +315,12 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
 - **前端版本指纹与安全自动刷新**：服务端按全部前端静态资源与页面模板内容计算 12 位短哈希（`collect.ui_version()`，随 `collect.asset_sig()` 与静态资源/HTML 壳同一缓存同步更新，纯后端改动不变），在所有已登录响应（含 `304 Not Modified`）统一附带 `X-Labmon-UI-Version`（未登录请求不发送），并在 `/` 与 `/p/<id>/` 的 HTTP HTML 壳中写入 `<meta name="labmon-ui-version">` 锁定首屏基准。工作台、项目页与单机视图经 `common.js` 共享同一套逻辑：轮询发现响应头版本变化时，页面空闲（无打开弹窗/抽屉、焦点不在输入控件、无拖动、无待提交防抖写入与在途写请求）直接经带 `_ui` 缓存破坏参数的 `location.replace()` 绕缓存刷新（服务端对带 `_ui` 的 `/` 与 `/p/<id>/` 请求跳过 `304` 并下发 `Cache-Control: no-store`，加载后由 `uiReloadCleanUrl()` 静默清理地址栏中的 `_ui` 参数）；用户正在操作时不打断，顶部浮出温和提示条并在关闭弹窗、失焦或写入结束后自动刷新（若后续轮询回到当前版本则自动清除待刷新状态与提示条）；通过 `sessionStorage` 记录目标版本防止缓存异常引起刷新死循环，并在 `pageshow`（`event.persisted`）bfcache 恢复时通过轻量 `HEAD /api/me` 核对版本。
 - **敏感接口严格不缓存**：`/login`、`/api/login|setup|logout|password|tokens/add|users/*`、`/api/me`、`/api/admin/backup` 等敏感与写接口及非 200 响应一律保持 `Cache-Control: no-store`。
 
+## GPU 用量字段
+
+- worker 状态 `running[].cards` 表示当前分摊的卡数，`gpu_s` 是已累计卡秒。离卡或挂起后当前卡数为零，累计值保留。`shared_room.live_cards` 按运行行号给出推演用的即时卡数。
+- `share.run` 保留前五项 `[项目, 当前卡数, 起点, 预计结束, c_spans]`，有积分时追加 `[gpu_s, 积分截止时刻, c_gpu_s]`。末项是竞争期卡秒，缺测可为 `null`。读取端兼容四、五项旧行。
+- 完成记录 `usage.jsonl` 的 `cards` 是扣除挂起后每秒平均占卡数，保留三位小数。看板按 `gpu_s / 3600` 累计 `gpu_h`，旧记录沿用原卡数与时长。项目 `gpu_mine.card_s` 按任务在近 24 小时内的时长比例折算，利用率样本仍是整卡读数。详见[调度记账](scheduler.md#资源模型)。
+
 ## 普通用户看到的
 
 - `/` 与 `/overview.json`：按白名单取（`users.view`），快照以后新加的字段默认不给普通用户。原样给 `generated`、`lan`、`event_kinds`；`projects`、`archived`、`regs` 按可见范围过滤；刚结束的临时实例记录 `ephemeral_ended`只留本人项目的（管理员按 `users.admin_projects`）；`sched`（`overview.sched_view` 在多算力池共存时聚合全部活跃池成员主机的全量 `use` 与竞争期 `cuse` 用量、占卡、排队与加权人员权重，不含池外/借用机，并经唯一入口 `fleet.fair_rank_state` + `worker.pure.fair_ranks` 按竞争期衰减卡·时 ÷ 人员权重计算同分并列顺位 `crank` 与参与竞争人数 `crank_n`，同时记录各项目 `gpu_active` 排除纯 CPU 排队误入 GPU 竞争者）仅留本人项目（含本人 `crank`）并附全站同口径活跃人数 `people_n`、竞争期总用量分母 `cuse_sum`、纯布尔竞争态 `contended`、参与竞争人数 `crank_n`、竞争期活跃人数 `cpeople_n` / 竞争期活跃总权重 `cpeople_w` 及脱敏标记 `redacted: true`（存在自定义全量人员权重时另附纯匿名 `people_w`，同查看者重复投影幂等保留原分母，跨查看者二次投影严格归零并剥离 `people_w` 防泄露上一人统计）；`colors` 只留自己的项目；`server` 只给 `role` 和一句通用的备用提示；

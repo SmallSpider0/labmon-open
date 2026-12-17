@@ -31,7 +31,11 @@ SIM_ADMIT_SIMPLIFICATIONS = (
 )
 
 
-_SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", "_cc_init", "_live_i")
+_SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", "_cc_init", "_live_i", "_charge_t")
+
+
+def _live_runs(snap, now):
+    return [_S.run_row(y, y["cards"], _rel_t1(y), now) for y in snap["jobs"] if not y["hold"]]
 
 
 def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner=False):
@@ -908,6 +912,11 @@ class _SimRunner:
     def _init_live_jobs(self):
         S, now, live_out, _ext_adj = self.S, self.now, self.live_out, self._ext_adj
         for y in S["jobs"]:
+            if not y["hold"] and y.get("project") and "gpu_s" in (y.get("use") or {}) and now > y["t0"]:
+                # 已跑段只结一次，后续推演按当前份额从 now 起算，不改用于估时的原开跑时刻。
+                past = next(_S.run_parts(_S.run_row(y, y["cards"], now, now)))
+                self.sim_uacc.add(*past, now)
+                y["_charge_t"] = now
             if "reclaim" not in y:
                 rc = _S.job_reclaim_events(y, now, S, vrel_ok=bool(y.get("vrel_ok")), tail_min=y.get("v_tail"), end_t=_rel_t1(y))
                 if rc:
@@ -961,7 +970,7 @@ class _SimRunner:
         u = {p: v * d for p, v in self.use0.items()}
         for p, v in self.sim_uacc.value(t).items():
             u[p] = u.get(p, 0.0) + v
-        live_rows = [[y["project"], y["cards"], y["t0"], _rel_t1(y)]
+        live_rows = [[y["project"], y["cards"], y.get("_charge_t", y["t0"]), _rel_t1(y)]
                      for y in self.S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0]
         if live_rows:
             for p, v in _S.usage(live_rows, t, pol["hl"], default_min=_C.DEFAULT_CHARGE_MIN).items():
@@ -1112,6 +1121,11 @@ class _SimRunner:
         ch_r, vrel_u = _S.apply_reclaims(S["jobs"], cur_t)
         if ch_r:
             self.smemo.clear()
+        if vrel_u:
+            for y in S["jobs"]:
+                if y.get("vrel") and y["cards"] and y["project"]:
+                    self.sim_uacc.add(y["project"], y["cards"], y.get("_charge_t", y["t0"]), y["vrel"], cur_t)
+                    y["cards"] = 0.0
         dirty = set(vrel_u)
         while True:
             done = [y for y in S["jobs"] if _rel_t1(y) is not None and _rel_t1(y) <= cur_t]
@@ -1119,7 +1133,7 @@ class _SimRunner:
                 for y in done:
                     rt1 = _rel_t1(y)
                     if not y["hold"] and y["project"] and y["cards"] > 0 and rt1 is not None and rt1 > y["t0"]:
-                        self.sim_uacc.add(y["project"], y["cards"], y["t0"], rt1, cur_t)
+                        self.sim_uacc.add(y["project"], y["cards"], y.get("_charge_t", y["t0"]), rt1, cur_t)
                 S["jobs"] = [y for y in S["jobs"] if not (_rel_t1(y) is not None and _rel_t1(y) <= cur_t)]
                 self.freed.extend([y["project"], y["name"]] for y in done if not y["hold"])
                 dirty |= {u for y in done if not y["hold"] for u in y["gpus"]}
@@ -1383,7 +1397,7 @@ class _SimRunner:
             rt1 = _rel_t1(y)
             if rt1 is not None and rt1 <= t_jump:
                 if not y["hold"] and y["project"] and y["cards"] > 0 and rt1 > y["t0"]:
-                    self.sim_uacc.add(y["project"], y["cards"], y["t0"], rt1, t_jump)
+                    self.sim_uacc.add(y["project"], y["cards"], y.get("_charge_t", y["t0"]), rt1, t_jump)
             else:
                 keep_jobs.append(y)
         S["jobs"] = keep_jobs
@@ -2143,10 +2157,8 @@ def _unpack_priv(h_id, priv, V, now):
             if V.nrun is not None and jidx >= V.nrun:
                 continue
             y = V.own[jidx]
-            gs = y.get("gpus") or ()
-            rc = 0.0 if y.get("hold") else _S.card_share(y.get("ngpu") or 0, (sum((y.get("vram") or {}).values()) / (1024.0 * len(gs))) if gs else 0.0, y.get("excl"), V.hw_vram, ng_h)
             rip.append((jidx, len(run)))
-            run.append((proj, y["name"], _rel_t1(y), rc, bool(y.get("est_end")), h_id))
+            run.append((proj, y["name"], _rel_t1(y), y["cards"], bool(y.get("est_end")), h_id))
         out.append({"key": "_priv:%s:%d" % (h_id, pi), "project": proj, "par": par, "since": since, "hosts": [h_id],
                     "allowed": al, "wpar": pi_ok(pl.get("wp")), "gpar": pi_ok(pl.get("gp")), "par_lvl": pi_ok(pl.get("pl")) or 0,
                     "gpar_until": float(pl["gu"]) if _fin(pl.get("gu")) else None, "gpar_empty": bool(pl.get("ge")), "cap_new": bool(pl.get("cn")),
@@ -2227,6 +2239,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
         if kset:
             items = items[:nrun] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) in kset] + [p for p in items[nrun:] if (p[1].get("lane") or p[1].get("key")) not in kset]
     jobs, kept_run, kept_b, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, ps_k_map, ps_cr_map, proj_map, dk_cache = [], 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, {}
+    live_cards = {}
     for pos_i, y in items:
         g = [u for u in y.get("gpus") or () if u in idx]
         vr = [(y.get("vram") or {}).get(u, 0.0) for u in g]
@@ -2272,6 +2285,8 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             _live_map.append(pos_i)
         if nrun is None or pos_i < nrun:
             kept_run += 1
+            if _fin(y.get("cards")):
+                live_cards[str(jidx)] = y["cards"]
         elif kset and (y.get("lane") or y.get("key")) in kset:
             kept_b += 1
     hw_vram = (min((c.get("hw_total") or c.get("total") or 0.0) for c in S["cards"]) / 1024.0) if S["cards"] else None
@@ -2309,6 +2324,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             **({"job_util": job_util} if job_util else {}),
             **({"reclaim": rec_map} if rec_map else {}),
             **({"vrel": vrel_idx} if vrel_idx else {}),
+            **({"live_cards": live_cards} if live_cards else {}),
             **({"ps_d0": ps_d0_map} if ps_d0_map else {}),
             **({"ps_k": ps_k_map} if ps_k_map else {}),
             **({"ps_cr": ps_cr_map} if ps_cr_map else {}),
@@ -2337,6 +2353,8 @@ def room_key(v):
     cards = [[c[0], c[1], round(c[2] / 64), c[3]] for c in v.get("cards") or ()]
     base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ps_cr", "ext_reg", "priv", "cu", "keep", "hw", "ocpu")}
     extra = {}
+    if isinstance(v.get("live_cards"), dict):
+        base["live_cards"] = {k: round(n, 2) for k, n in v["live_cards"].items() if _fin(n)}
     if isinstance(v.get("cu"), dict):
         extra["cu"] = {k: m(val) for k, val in v["cu"].items() if _fin(val)}
     if isinstance(v.get("keep"), dict):
@@ -2449,6 +2467,7 @@ class _RoomHost:
         pk_map = v.get("ps_k") if isinstance(v.get("ps_k"), dict) else {}
         cr_map = v.get("ps_cr") if isinstance(v.get("ps_cr"), dict) else {}
         pr_map = v.get("proj") if isinstance(v.get("proj"), dict) else {}
+        live_cards = v.get("live_cards") if isinstance(v.get("live_cards"), dict) else {}
         self.unk_n = 0
         self.own_index = {}  # 原行号 → 过滤坏行后的下标；旁表按原行号读取，推演按 own 下标访问
         nkeep = _room_count(v, "nkeep")
@@ -2494,9 +2513,16 @@ class _RoomHost:
             if cr_n is not None:
                 extra_y["_ps_cr"] = cr_n
             pr_y = pr_map.get(str(n))
+            n_cards = live_cards.get(str(n))
+            if y["hold"] or n in vr_set:
+                n_cards = 0.0
+            elif not _fin(n_cards):
+                vr_l = y["vram"]
+                vr = sum(vr_l) / (1024.0 * len(gs)) if gs and isinstance(vr_l, list) else 0.0
+                n_cards = _S.card_share(y["ngpu"], vr, y.get("excl"), self.hw_vram, _S.snap_ngpus(self.S))
             self.own.append(dict(y, key="_room%d" % n, lane=None, project=pr_y if isinstance(pr_y, str) and pr_y else None,
                                  gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
-                                 use=u_y, cards=0.0, **extra_y))
+                                 use=u_y, cards=n_cards, **extra_y))
             for p, w in y.get("wait") or ():
                 self.waiters[(p, w)] = self.waiters.get((p, w), ()) + (self.own_index[n],)
         if self.nrun is not None:
@@ -2904,12 +2930,15 @@ class _BacklogRunner:
                 if isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] and row[1] > 0:
                     all_peer.append((row[0], row[1], row[2], row[3], []))
         for row in all_peer:
-            if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] > 0):
+            if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0]):
                 continue
-            if row[3] is not None and row[3] <= now:
-                self.sim_uacc.add(row[0], row[1], row[2], row[3], now)
-            else:
-                self.active_peer.append(row)
+            for part in _S.run_parts(row):
+                if part[1] <= 0:
+                    continue
+                if part[3] is not None and part[3] <= now:
+                    self.sim_uacc.add(*part, now)
+                else:
+                    self.active_peer.append(part)
         self.H = {h: _RoomHost(v, drop_book=h in has_priv) for h, v in views.items() if v}
         all_lists, priv_lists = list(self.lists), []
         for h in sorted(has_priv):
@@ -2918,13 +2947,11 @@ class _BacklogRunner:
             Vh = self.H[h]
             priv_lists.extend(_unpack_priv(h, views[h]["priv"], Vh, now))
             if Vh.nrun is not None and len(Vh.own) > Vh.nrun and (sc_set is None or h in sc_set):
-                ng_h = _S.snap_ngpus(Vh.S)
                 for y in Vh.own[Vh.nrun:]:
                     t1_y = _rel_t1(y)
                     if y.get("hold") or not y.get("project") or not _S._is_gpu_req(y) or (t1_y is not None and t1_y <= now):
                         continue
-                    gs = y.get("gpus") or ()
-                    rc = _S.card_share(y.get("ngpu") or 0, (sum((y.get("vram") or {}).values()) / (1024.0 * len(gs))) if gs else 0.0, y.get("excl"), Vh.hw_vram, ng_h)
+                    rc = y["cards"]
                     if rc > 0:
                         self.active_peer.append((y["project"], rc, now if y.get("t0") is None else y["t0"], t1_y, []))
         for L in priv_lists:
@@ -4457,8 +4484,7 @@ class ForecastMixin:
             extra_h = [h for h in views if h != self.host and h not in orig_ph]
             if extra_h:
                 bl_pol = dict(pol, pool_hosts=sorted(orig_ph | set(extra_h)))
-                own_r = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
-                         for y in base["jobs"] if not y["hold"] and y["cards"] > 0]
+                own_r = _live_runs(base, now)
                 ex_runs, bl_use, bl_hc = self._share_parts_for(now, bl_pol)
                 ex_runs = list(ex_runs)
                 pby = getattr(self, "peer_by", None) or {}
@@ -4747,13 +4773,18 @@ class ForecastMixin:
                         ec = 0.0
                     else:
                         peer_info = pst.get("info") or {}
-                        ng_p = len(pj.get("gpus") or ())
-                        vram_p = (pj.get("est") or {}).get("vram")
-                        if vram_p is None:
-                            vram_p = pj.get("vram")
-                        has_vram = isinstance(vram_p, (int, float)) and not isinstance(vram_p, bool)
-                        if has_vram or pj.get("excl") or ng_p == 0:
-                            ec = _P.host_cards(peer_info, ng_p, float(vram_p) if has_vram else 0.0, pj.get("excl"))
+                        if pj.get("vrel") or (pj.get("use") or {}).get("sus_on"):
+                            ec = 0.0
+                        elif _fin(pj.get("cards")):
+                            ec = pj["cards"]
+                        else:
+                            # 旧同伴无 cards，沿用清单提示，缺估值时由车道的默认卡数预记。
+                            ng = len(pj.get("gpus") or ())
+                            vr = (pj.get("est") or {}).get("vram")
+                            if vr is None:
+                                vr = pj.get("vram")
+                            if _fin(vr) or pj.get("excl") or not ng:
+                                ec = _P.host_cards(peer_info, ng, vr if _fin(vr) else 0.0, pj.get("excl"))
                         if pend_c is None:
                             pr_rm = pst.get("shared_room") or {}
                             pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
@@ -4962,8 +4993,7 @@ class ForecastMixin:
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
         sim_base = self._sim_base(base, now, pol)
         use = _S.usage(peer_runs, now, pol["hl"], hist_use, default_min=_C.DEFAULT_CHARGE_MIN)
-        own_past = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
-                    for y in sim_base["jobs"] if not y["hold"] and y["cards"] > 0]
+        own_past = _live_runs(sim_base, now)
         cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=False)
         waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in qs + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}
         waits.update({(k, j["name"]): _DP.dep_keys(j) for k, j in self.running.items()})
@@ -4999,8 +5029,7 @@ class ForecastMixin:
             if shl:
                 ends_in.update(((y["project"], y["name"]), y["t1"]) for y in sim_run["jobs"] if y.get("t1") is not None)
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
-                own_r = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
-                         for y in sim_run["jobs"] if not y["hold"] and y["cards"] > 0]
+                own_r = _live_runs(sim_run, now)
                 bl_runs_r = list(peer_runs) + own_r
                 bl_adj, bl_priv = {}, {}
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_run, book, g_gpus, ends_in, on_dep, waits,

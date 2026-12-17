@@ -1472,11 +1472,14 @@ class PreReviewSweepRegressionTest(UnitBase, SmallTest):
         # 3) 升级后新 worker 接管（prev 含旧状态 excl=None）
         w2 = self.hosts.worker("t")
         w2.info = self.w.info
-        w2.prev = {(None, None, "mp_slot", 71001): {"kind": "slot", "name": "mp_slot", "pid": 71001, "excl": None, "gpus": ["GPU-r0", "GPU-r1"], "use": {}}}
+        w2.prev = {(None, None, "mp_slot", 71001): {"kind": "slot", "name": "mp_slot", "pid": 71001, "excl": None, "gpus": ["GPU-r0", "GPU-r1"],
+                                                      "use": {"gpu_s": 12, "gpu_t": now - 10}}}
         with mock.patch.object(self.m, "cmdline", lambda p: "python run.py" if p in (71001, 71002) else None), \
                 mock.patch.object(self.m, "pstart", lambda p: 1001):
             pending = w2.slot_reqs()
         j_old = w2.running["slot:" + rid_old]
+        w2.gpu_sample(now)
+        self.assertEqual(j_old["use"]["gpu_s"], 17)
         self.assertIsNone(j_old["excl"], "升级接管已放行旧双卡单元必须保留原 excl=None")
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["excl"], "gpu", "未放行的新双卡单元申请必须仍默认 excl='gpu'")

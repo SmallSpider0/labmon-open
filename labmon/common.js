@@ -1006,9 +1006,9 @@ function utilText(b, raw = null) {
           tip: [`${span === "此刻" ? "此刻" : span + "平均"} ${pctText(v)}`, span !== "此刻" ? `此刻 ${pctText(b.now)}` : "", b.m10 != null && b.h1 != null && b.cov >= 570 ? `${h1Span} ${pctText(b.h1)}` : "",
                 d1 ? "近 " + d1 : "", ka, b.nprobe ? `其中 ${b.nprobe} 张卡没有 worker 数据，按实时读数计入（不到 1 秒的瞬时采集，含保活）` : "", b.how || UTIL_HOW].filter(Boolean).join("\n")};
 }
-// 项目自己的平均利用率（collect.gpu_mine）：近 24 小时本项目的任务平均把所用的卡用到多少，按 卡数 × 时长 加权
+// 项目自己的平均利用率（collect.gpu_mine）：近 24 小时本项目的任务平均把所用的卡用到多少，按窗口内卡秒加权
 const utilMine = m => m ? {big: pctText(m.util), sub: `本项目近 24 小时 ${pctText(m.util)}`,
-  tip: `本项目近 24 小时 ${m.n} 个任务、${(m.card_s / 3600).toFixed(1)} 卡·时，平均把所用的卡用到 ${pctText(m.util)}（各任务运行期间所用卡的平均利用率，按卡数 × 时长加权；同卡有别的任务时是整卡合计）`} : null;
+  tip: `本项目近 24 小时 ${m.n} 个任务、${(m.card_s / 3600).toFixed(1)} 卡·时，平均把所用的卡用到 ${pctText(m.util)}（各任务运行期间所用卡的平均利用率，按窗口内分摊卡秒加权；同卡有别的任务时是整卡合计）`} : null;
 // 一台主机第 i 张卡的吃满程度（主机项的 busy：工作台 overview.gpu_busy 算好，项目快照照搬）
 const gpuBusy = (h, i) => (h?.busy || []).find(b => b.i === i) || null;
 // 告警给谁看（#142）：每条带 to（项目告警由 collect.alert 定，工作台主机告警由 alertsOf 定）：user 要用户处理、agent 只给实验会话、both 两边都要。
@@ -3485,6 +3485,9 @@ function sumProjectTotals(list) {
     cpu_since: cpuSince,
   };
 }
+function usageAccountingText() {
+  return "永久累计含在跑用量，明细过期后仍保留。拼卡按显存占比分摊，估值和实测都缺时等分，每卡合计最多一份。让卡、挂起、保活和代收不计卡时。";
+}
 /** @param {ProjectTotals | null | undefined} tot */
 function projTotalsTip(tot) {
   const u = projTotalsSummary(tot);
@@ -3507,7 +3510,7 @@ function projTotalsTip(tot) {
   } else if (u.cpuDay) {
     lines.push(`统计起点：CPU 核·时自 ${u.cpuDay} 起`);
   }
-  lines.push("口径：永久累计（含在跑实时增量，不受 30 天明细淘汰影响）；拼卡按显存占比估算，跳过暂停等待、保活与代收记录");
+  lines.push(usageAccountingText());
   return lines.join("\n");
 }
 /**

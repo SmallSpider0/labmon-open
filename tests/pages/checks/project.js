@@ -2440,7 +2440,7 @@ function registerProjectPlanCols(ctx) {
     ok(!bd.includes("口径：永久累计") && !bd.includes('class="kpop-note"'), "累计用量抽屉顶部不再复读整段 projTotalsTip 文本墙");
     has(el(A, "kpi-modal-help").innerHTML, 'class="kpop-help"', "累计用量抽屉标题栏应渲染 ? 口径按钮");
     const uHelp = tips(el(A, "kpi-modal-help").innerHTML);
-    ok(uHelp.includes("永久累计") && uHelp.includes("显存占比") && uHelp.includes("不按峰值伪造"), "累计用量 ? 口径应涵盖永久累计、拼卡占比与不伪造 CPU");
+    ok(uHelp.includes("永久累计") && uHelp.includes("显存占比") && uHelp.includes("等分") && uHelp.includes("每卡合计最多一份") && uHelp.includes("不按峰值伪造"), "累计用量 ? 口径应涵盖永久累计、拼卡占比与不伪造 CPU");
     ok(!bd.includes("9 卡·时"), "非法非字符串 gpu 键应被安全忽略且不抛异常");
     ok(!raw(bd), "详情抽屉中的卡型名必须转义");
 
