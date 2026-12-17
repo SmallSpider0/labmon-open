@@ -433,6 +433,128 @@ class AlertKeysUnificationTest(MediumTest):
         return glob
 
 
+class LockDeadAlertTest(MediumTest):
+    """#1265：lock_dead 文案杜绝 PID None、区分队列模式，及共享队列 worker 升级/拉起短暂间隙去抖回归测试。"""
+
+    def setUp(self):
+        self.d = isolated(self, reset_overview=True).resolve()
+        (self.d / "hosts.toml").write_text("", encoding="utf-8")
+
+    def _cfg(self, hosts: list[dict], queues: list[dict], pid: str = "p-ld", interval: int = 60) -> dict:
+        return {
+            "id": pid, "title": "LockDead Test", "interval": interval, "refresh": 60,
+            "history_hours": 24, "hide_done_hours": 24, "hosts": hosts, "queues": queues,
+            "groups": [], "auto_groups": False, "markers": [],
+            "alerts": {"stale_min": 5, "log_silent_min": 60, "gpu_idle_util": 5, "gpu_idle_min": 30},
+        }
+
+    def _shared_setup(self, t0: float, *, pid: str = "p-sh") -> tuple[dict, dict, dict]:
+        h_pool = {"id": "pool:p1", "label": "算力池 P1", "pool": True, "returned": None,
+                  "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        h1 = {"id": "h1", "label": "成员机 1", "ssh": "u@192.0.2.41", "transport": "ssh", "returned": None,
+              "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon", "reader_only": True}
+        q_pool = {
+            "id": "l_pool", "name": "车道 1", "label": "", "type": "gpu_queue",
+            "host": "pool:p1", "read_via": "h1", "reg_shared": "p1", "reg": True, "reg_live": True,
+            "root": "/data/p1", "jobs": "jobs/pool.txt", "discover": False,
+        }
+        raw_q = {"jobs": [{"name": "j1", "cmd": "true"}], "marks": {}, "log_tail": [],
+                 "lock_alive": False, "lock_pid": None, "current": [], "activity": t0 - 10}
+        probes = {
+            "pool:p1": (None, None),
+            "h1": ({"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {"l_pool": raw_q}}, None),
+        }
+        glob_up = {"hosts": [{"id": "h1", "label": "成员机 1", "worker_up": True, "worker_slow": False, "status": {
+            "t": t0, "caps": ["shq1", "shq2"], "shared_pools": ["p1"], "shared_scope": {"p1": None}, "shared_lists": [],
+        }}]}
+        return self._cfg([h_pool, h1], [q_pool], pid=pid), probes, glob_up
+
+    def test_lock_dead_wording_no_pid_none(self):
+        """#1265：lock_dead 文案绝不输出 PID None，且区分共享队列、worker 托管与传统 gpu_queue.sh 锁进程。"""
+        t0 = 1_796_000_000.0
+        h = {"id": "h1", "label": "机器 1", "ssh": "u@192.0.2.40", "transport": "ssh", "returned": None,
+             "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"}
+        q_trad_pid = {"id": "q_pid", "name": "车道 1", "label": "", "type": "gpu_queue", "host": "h1",
+                      "root": "/data/p", "jobs": "jobs/a.txt", "discover": False}
+        q_trad_none = {"id": "q_none", "name": "车道 2", "label": "", "type": "gpu_queue", "host": "h1",
+                       "root": "/data/p", "jobs": "jobs/b.txt", "discover": False}
+        q_reg_none = {"id": "q_reg", "name": "车道 3", "label": "", "type": "gpu_queue", "host": "h1",
+                      "root": "/data/p", "jobs": "jobs/c.txt", "discover": False, "reg": True, "reg_live": True}
+        mk_q = lambda lp: {"jobs": [{"name": "j1", "cmd": "true"}], "marks": {}, "log_tail": [],
+                           "lock_alive": False, "lock_pid": lp, "current": [], "activity": t0 - 10}
+        probe = ({"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {},
+                  "queues": {"q_pid": mk_q(43210), "q_none": mk_q(None), "q_reg": mk_q(None)}}, None)
+        snap = C.build(self._cfg([h], [q_trad_pid, q_trad_none, q_reg_none]), {"h1": probe},
+                       self.d / "out_ld_1", {"ok": True, "since": None}, {"hosts": []}, t=t0)
+        by_k = {a["key"]: a for a in snap["alerts"] if a["key"].startswith("lock_dead:")}
+        self.assertIn("lock_dead:q_pid:43210", by_k)
+        self.assertIn("（PID 43210）", by_k["lock_dead:q_pid:43210"]["msg"])
+        self.assertIn("lock_dead:q_none", by_k)
+        self.assertNotIn("PID None", by_k["lock_dead:q_none"]["msg"])
+        self.assertIn("队列进程不在", by_k["lock_dead:q_none"]["msg"])
+        self.assertIn("lock_dead:q_reg", by_k)
+        self.assertNotIn("PID None", by_k["lock_dead:q_reg"]["msg"])
+        self.assertIn("托管 worker 未运行", by_k["lock_dead:q_reg"]["msg"])
+        # 共享队列（无在线 worker、无 lock_pid）：不输出 PID None 且提示共享队列无在线 worker
+        cfg_sh, probes_sh, _ = self._shared_setup(t0, pid="p-sh-cold")
+        snap_sh = C.build(cfg_sh, probes_sh, self.d / "out_ld_sh", {"ok": True, "since": None}, {"hosts": []}, t=t0)
+        sh_als = [a for a in snap_sh["alerts"] if a["key"].startswith("lock_dead:")]
+        self.assertEqual([a["key"] for a in sh_als], ["lock_dead:l_pool"])
+        self.assertNotIn("PID None", sh_als[0]["msg"])
+        self.assertIn("共享队列", sh_als[0]["msg"])
+
+    def test_shared_queue_transient_gap_debounced_and_recovers(self):
+        """#1265：共享队列在 worker 升级/拉起单轮瞬时不可达期间去抖不误报，恢复后清零可再次去抖。"""
+        t0 = 1_796_010_000.0
+        cfg, probes, glob_up = self._shared_setup(t0, pid="p-sh-gap")
+        out_dir = self.d / "out_sh_gap"
+        glob_down = {"hosts": [{"id": "h1", "label": "成员机 1", "worker_up": False, "worker_slow": False, "error": "ssh 超时"}]}
+        lan_ok = {"ok": True, "since": None}
+        # 轮 1：新鲜在线
+        s1 = C.build(cfg, probes, out_dir, lan_ok, glob_up, t=t0)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s1["alerts"]))
+        # 轮 2（+60s）：升级/瞬时不可达第 1 轮，去抖不误报
+        s2 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=t0 + 60)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s2["alerts"]))
+        # 轮 3（+100s，距首次不可达 40s < SHARED_DEAD_GRACE_S）：仍在宽限窗内，不误报
+        s3 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=t0 + 100)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s3["alerts"]))
+        # 轮 4（+110s）：新 worker 上线恢复
+        s4 = C.build(cfg, probes, out_dir, lan_ok, glob_up, t=t0 + 110)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s4["alerts"]))
+        # 轮 5（+170s）：再次单轮不可达，重新进入去抖不误报
+        s5 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=t0 + 170)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s5["alerts"]))
+
+    def test_shared_queue_sustained_outage_and_relaunch_grace(self):
+        """#1265：共享队列持续不可达满宽限窗仍正常告警；刚经 relaunch 拉起享宽限，超时未起照报。"""
+        t0 = 1_796_020_000.0
+        cfg, probes, glob_up = self._shared_setup(t0, pid="p-sh-dead")
+        out_dir = self.d / "out_sh_dead"
+        glob_down = {"hosts": [{"id": "h1", "label": "成员机 1", "worker_up": False, "worker_slow": False, "status": {
+            "t": t0 - 300, "caps": ["shq1", "shq2"], "shared_pools": ["p1"], "shared_scope": {"p1": None},
+        }}]}
+        lan_ok = {"ok": True, "since": None}
+        # 1) 持续不可达：轮 1 在线 -> 轮 2 不可达抑制 -> 满 SHARED_DEAD_GRACE_S 仍不可达正常报 lock_dead
+        C.build(cfg, probes, out_dir, lan_ok, glob_up, t=t0)
+        s2 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=t0 + 60)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s2["alerts"]))
+        s3 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=t0 + 60 + C.SHARED_DEAD_GRACE_S)
+        als = [a for a in s3["alerts"] if a["key"].startswith("lock_dead:")]
+        self.assertEqual([a["key"] for a in als], ["lock_dead:l_pool"])
+        self.assertNotIn("PID None", als[0]["msg"])
+        self.assertIn("没有在线 worker 托管该共享队列", als[0]["msg"])
+        # 2) 冷启动但 relaunch.json 记录成员机刚成功拉起：首轮宽限不误报，超窗仍未起照常告警
+        (self.d / "hosts.toml").write_text('[pools.p1]\nlabel = "算力池 P1"\nhosts = ["h1"]\n', encoding="utf-8")
+        save_json(state_dir() / "relaunch.json", {"h1": {"t": t0 - 10, "rc": 0, "err": ""}})
+        cfg_r, probes_r, _ = self._shared_setup(t0, pid="p-sh-relaunch")
+        out_r = self.d / "out_sh_relaunch"
+        sr1 = C.build(cfg_r, probes_r, out_r, lan_ok, glob_down, t=t0)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in sr1["alerts"]))
+        sr2 = C.build(cfg_r, probes_r, out_r, lan_ok, glob_down, t=t0 + C.SHARED_DEAD_GRACE_S + 5)
+        self.assertEqual([a["key"] for a in sr2["alerts"] if a["key"].startswith("lock_dead:")], ["lock_dead:l_pool"])
+
+
 class AlertSourceTest(LargeTest):
     def test_no_legacy_alert_keys_in_labmon_source(self):
         """静态防回退扫描：labmon/ 非注释代码行不得残留任何旧告警键发射或双兼容判断（Q12）。"""
