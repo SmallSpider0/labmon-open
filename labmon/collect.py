@@ -47,7 +47,7 @@ from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effect
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
-from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
+from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
 from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
@@ -108,6 +108,7 @@ IDLE_GRACE_S = 5 * 60         # 保活与任务都不在要连续这么久才报
 AUDIENCE = ("user", "agent", "both")
 REG_GONE_S = 2 * STALE_S      # 登记“暂时看不到”不算没了（#614）：在用主机的登记取自它的 worker 状态，比共享盘上的登记文件最多晚 STALE_S，全局快照再晚至多一轮
 REG_KEEP_S = 24 * 3600        # 从快照消失的登记，按上次见到的主机保留车道记忆的常规时限
+SHARED_DEAD_GRACE_S = 120     # 共享队列 worker 升级/拉起或单轮瞬时不可达去抖宽限（秒，#1265）：连续至少 2 轮且满此窗仍无在线 worker 才报 lock_dead
 
 
 # ---------------- 探针 ----------------
@@ -1374,6 +1375,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "prog_hist": state.setdefault("prog_hist", {}),          # 同类任务近期已完成进度档案（#980：偏斜识别与历史校验夹逼）
             "skew_alerts": {},                                       # (lane_id, cls) -> where 本轮待校验 progress_skew 候选
             "susp": state.setdefault("suspended", {}),               # 各任务被挂起的累计秒数：从耗时与速度里扣掉
+            "shared_dead": state.setdefault("shared_dead", {}),      # 共享队列不可达去抖状态（#1265）：避开 worker 升级/拉起短暂间隙单轮误报 lock_dead
             "ratios": {},                                            # 计划项 → {同类名: 实际/估时}，任务里汇，计划项里取
             "running": set(),                                        # 运行中任务的 车道/任务 键
             "hcfg": {h["id"]: h for h in cfg["hosts"]},
@@ -1401,6 +1403,10 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     for k in list(work["susp"]):                       # 挂起记录留到任务结束后记完账（3 天足够）
         if t - work["susp"][k]["t"] > 3 * 86400:
             del work["susp"][k]
+    active_shared = {q["id"] for q in specs if q.get("reg_shared")}
+    for k in list(work["shared_dead"]):
+        if k not in active_shared:
+            del work["shared_dead"][k]
     _recompute_all_done_ts(snap, t)
     eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
     snap["attempts"] = _attempts(snap, cfg["id"], t, eph_hids=eph_hids)
@@ -1856,18 +1862,146 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     work["running"] |= {f"{q['id']}/{j['id']}" for j in jobs if j["status"] == "running"}
     unfinished = summarize_lane_jobs(lane, jobs, ngpu_by_idx=ngpu_by_idx, plans=plans)
     snap["lanes"].append(lane)
+    cut_a = (
+        host_cut_alert(q, where, unfinished, lane["waiting"], next(x for x in snap["hosts"] if x["id"] == q["host"]), hcfg[q["host"]])
+        if (not returned and lane.get("held") == "deadline" and unfinished) else None
+    )
+    dead_cond = bool(
+        not returned and cut_a is None and host_ok and unfinished
+        and not lane["alive"] and not lane["managed"] and lane["started"] and not lane.get("paused")
+    )
+    suppressed = (
+        _shared_lock_dead_suppressed(q, lane, sv, work, cfg, t, dead_cond=dead_cond, host_ok=host_ok)
+        if (sv is not None and not returned) else False
+    )
     if returned:
+        if sv is not None:
+            work.setdefault("shared_dead", {}).pop(q["id"], None)
         if unfinished:
             left = f"{hcfg[q['host']]['label']} 已归还，{q['name']} 还有 {unfinished} 个任务没跑完"
             # key 带主机与归还时刻（#129）：搬到别的主机、那台又还掉是新的一件；归还期间不变
             alerts.append(alert(f"returned_unfinished:{q['id']}:{q['host']}:{int(returned)}", "both",
                                 f"{left}：把这条清单 labmon worker add 到别的在用主机（车道跟着登记走，monitor.toml 不用改）",
                                 f"{left}，在项目「管理」换到别的主机"))
-    elif lane.get("held") == "deadline" and unfinished and (cut_a := host_cut_alert(q, where, unfinished, lane["waiting"], next(x for x in snap["hosts"] if x["id"] == q["host"]), hcfg[q["host"]])):
+    elif cut_a is not None:
         alerts.append(cut_a)
-    elif host_ok and unfinished and not lane["alive"] and not lane["managed"] and lane["started"] and not lane.get("paused"):
-        # key 带锁里的 PID（#129）：拉起后又挂是新的一件；没有锁文件时不带
-        alerts.append(alert(f"lock_dead:{q['id']}" + (f":{lane['pid']}" if lane.get("pid") else ""), "agent", f"{where} 的队列进程不在（PID {lane.get('pid')}），还有 {unfinished} 个任务没跑"))
+    elif dead_cond and not suppressed:
+        alerts.append(_lock_dead_alert(q, lane, where, unfinished))
+
+
+def _lock_dead_alert(q: dict, lane: dict, where: str, unfinished: int) -> dict:
+    """构造 lock_dead 告警（唯一实现，#129/#1265）：
+    - key 保留已有契约：存在有效锁 PID 时带 :<pid>，否则不带；
+    - 文案绝不裸露 PID None，并区分共享队列、worker 托管队列与传统 gpu_queue.sh 锁进程。"""
+    raw_pid = lane.get("pid")
+    pid = raw_pid if (raw_pid and not isinstance(raw_pid, bool) and str(raw_pid).strip()) else None
+    key = f"lock_dead:{q['id']}" + (f":{pid}" if pid is not None else "")
+    if lane.get("shared") or q.get("reg_shared"):
+        msg = f"{where} 当前没有在线 worker 托管该共享队列，还有 {unfinished} 个任务没跑"
+    elif pid is not None:
+        msg = f"{where} 的队列进程不在（PID {pid}），还有 {unfinished} 个任务没跑"
+    elif q.get("reg") or q.get("reg_live"):
+        msg = f"{where} 的托管 worker 未运行，还有 {unfinished} 个任务没跑"
+    else:
+        msg = f"{where} 的队列进程不在，还有 {unfinished} 个任务没跑"
+    return alert(key, "agent", msg)
+
+
+def _shared_pool_relaunching(q: dict, sv: dict, work: dict, t: float) -> float | None:
+    """返回共享队列所属池成员主机在 SHARED_DEAD_GRACE_S 宽限窗内经 overview.relaunch 成功拉起的最新时间戳，无则返回 None（#1265）。"""
+    relaunch_map = work.get("relaunch")
+    if relaunch_map is None:
+        raw = load_json(state_dir() / "relaunch.json", {})
+        relaunch_map = raw if isinstance(raw, dict) else {}
+        work["relaunch"] = relaunch_map
+    if not relaunch_map:
+        return None
+    pid = q.get("reg_shared")
+    cands: set[str] = set(sv.get("consumers") or ())
+    pm = work.get("pool_map") or {}
+    if pid and pid in pm:
+        cands.update(str(h) for h in (pm[pid].get("hosts") or ()) if h)
+    latest: float | None = None
+    for hid in cands:
+        rec = relaunch_map.get(hid)
+        if not isinstance(rec, dict) or rec.get("rc") != 0:
+            continue
+        rt = rec.get("t")
+        if isinstance(rt, (int, float)) and not isinstance(rt, bool):
+            rt_f = float(rt)
+            # overview.relaunch 以 round(time.time()) 落盘，允许至多 5 秒并发/取整超前
+            if -5.0 <= t - rt_f < SHARED_DEAD_GRACE_S and (latest is None or rt_f > latest):
+                latest = rt_f
+    return latest
+
+
+def _shared_lock_dead_suppressed(
+    q: dict,
+    lane: dict,
+    sv: dict,
+    work: dict,
+    cfg: dict,
+    t: float,
+    *,
+    dead_cond: bool,
+    host_ok: bool,
+) -> bool:
+    """共享队列 lock_dead 去抖状态机（#1265）：
+    - 池内有在线 worker（sv['up']）或因非成员阻挡托管（lane['managed']）时清零不可达计时，并记录是否处于新鲜在线态（sv['fresh_up']）；
+    - 从新鲜在线态进入不可达，或失联期间发生更新的 overview.relaunch 成功拉起（latest_rt > rec['relaunch_t']）时，
+      均按 SHARED_DEAD_GRACE_S 宽限（连续至少 2 轮且满窗）再报 lock_dead；同一次拉起仅记一次，超窗仍未上线照报；
+    - 从未在线且无新拉起，或已退化为 worker_slow（状态已超 STALE_S 过期）后进程消失的共享队列不进入去抖，及时告警。"""
+    sdead = work.setdefault("shared_dead", {})
+    qid = q["id"]
+    rec = sdead.get(qid)
+    if not isinstance(rec, dict):
+        rec = {}
+        sdead[qid] = rec
+    if sv.get("up") or lane.get("managed"):
+        rec.pop("down_since", None)
+        rec.pop("down_n", None)
+        if sv.get("fresh_up"):
+            rec["was_fresh"] = True
+            rec["fresh_t"] = t
+        else:
+            rec["was_fresh"] = False
+        return False
+    if not dead_cond:
+        if host_ok:
+            rec.pop("down_since", None)
+            rec.pop("down_n", None)
+        return False
+    prev_rt = rec.get("relaunch_t")
+    prev_rt_f = float(prev_rt) if isinstance(prev_rt, (int, float)) and not isinstance(prev_rt, bool) else 0.0
+    latest_rt = _shared_pool_relaunching(q, sv, work, t)
+    if latest_rt is not None and latest_rt > prev_rt_f:
+        rec["relaunch_t"] = latest_rt
+        rec["down_since"] = min(latest_rt, t)
+        rec["down_n"] = 1
+        return True
+    down_since = rec.get("down_since")
+    if isinstance(down_since, (int, float)) and not isinstance(down_since, bool):
+        since = float(down_since)
+        if t < since:
+            rec["down_since"] = t
+            rec["down_n"] = 1
+            return True
+        down_n = int(rec.get("down_n") or 0) + 1
+        rec["down_n"] = down_n
+        return down_n < 2 or (t - since) < SHARED_DEAD_GRACE_S
+    fresh_t = rec.get("fresh_t")
+    fresh_win = max(2.0 * SHARED_DEAD_GRACE_S, 2.0 * float(cfg.get("interval") or 120))
+    recently_fresh = (
+        bool(rec.get("was_fresh"))
+        and isinstance(fresh_t, (int, float))
+        and not isinstance(fresh_t, bool)
+        and 0 <= t - float(fresh_t) <= fresh_win
+    )
+    if recently_fresh:
+        rec["down_since"] = t
+        rec["down_n"] = 1
+        return True
+    return False
 
 
 def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dict, work: dict) -> None:
@@ -2319,7 +2453,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
     )
     wait_items: list[dict] = []
     out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "bad_deps": {},
-           "win_deadlock": False, "active_wait": False, "cpu_wait": None, "stuck": None, "par": None, "up": False,
+           "win_deadlock": False, "active_wait": False, "cpu_wait": None, "stuck": None, "par": None, "up": False, "fresh_up": False,
            "consumers": consumers, "consumer_spans": consumer_spans, "eta_reasons": [], "eta_hi": None}
     seen_hids: set[str] = set()
     reg_h = CP.norm_shared_home_path(q.get("reg_home"))
@@ -2336,6 +2470,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
         if consumes(st, pid, q.get("project")):   # 会读这个项目的共享登记才算在管：借来只领别的项目的、来源已撤只收尾的不算（#671）
             out["up"] = True
+            if e.get("worker_up"):
+                out["fresh_up"] = True
         if sl is None or not e.get("worker_up"):
             continue
         seen_hids.add(hid)
