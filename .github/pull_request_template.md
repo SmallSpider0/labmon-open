@@ -36,6 +36,7 @@ Closes #
 - [ ] 性能（最坏规模下单轮/单次耗时与余量、重复重算、缓存键、参考的成熟算法、前端渲染耗时与载荷、改前改后基准）：
 
 **测试**（写结果；没跑的写原因；Windows 原生环境写明已跑 `flake8` 与改动模块单测，Linux 全量由 CI 兜底）
+- [ ] `python3.11 tests/run.py pre-pr`（开 PR / 推提交前一键预检：对齐 CI 快检门禁并动态覆盖全套全仓棘轮）
 - [ ] `python3.11 tests/run.py --size all`（或日常快跑 `--size small,medium`，自动隔离 `LABMON_STATE` / `LABMON_HOSTS` 并禁通知与钥匙串）
 - [ ] `python3.11 tests/run.py sim --seeds 20 --steps 8`
 - [ ] `flake8 --select=F --max-line-length=200 labmon tools`

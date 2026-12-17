@@ -1,6 +1,8 @@
 """零依赖标准库测试运行器（Part of #897 T1）。
 
 用法示例：
+    python tests/run.py pre-pr
+    python tests/run.py pre-pr --ratchets-only
     python tests/run.py --size small,medium
     python tests/run.py --size all --slowest 20 --report /tmp/report.json --summary-md /tmp/summary.md
     python tests/run.py tests/test_pure.py --slowest 5 -v
@@ -16,9 +18,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
+import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1880,10 +1885,424 @@ def run_sim_cli(argv: Sequence[str], *, stream: Any = None) -> int:
     return 0 if not failed else 1
 
 
+@dataclasses.dataclass(frozen=True)
+class PrePrStep:
+    """本地开 PR 前一键预检的单步门禁定义。"""
+
+    key: str
+    title: str
+    commands: tuple[list[str], ...]
+    missing_error: str | None = None
+
+
+def discover_ratchet_targets(
+    tests_dir: Path = TESTS_DIR,
+    *,
+    repo_root: Path = ROOT,
+) -> list[str]:
+    """动态发现全套全仓棘轮（test_*ratchet*.py + test_utf8_encoding.py），确保新增棘轮自动纳入。"""
+    found: list[Path] = sorted(
+        (p for p in tests_dir.glob("test_*ratchet*.py") if p.is_file()),
+        key=lambda p: p.name,
+    )
+    utf8_guard = tests_dir / "test_utf8_encoding.py"
+    if utf8_guard.is_file() and utf8_guard not in found:
+        found.append(utf8_guard)
+    root_res = repo_root.resolve()
+    targets: list[str] = []
+    for path in found:
+        try:
+            targets.append(path.resolve().relative_to(root_res).as_posix())
+        except ValueError:
+            targets.append(str(path.resolve()))
+    return targets
+
+
+def _discover_local_tool_bin_dirs(base_path: str, *, home_dir: Path | None = None) -> list[str]:
+    """补齐本机 ~/.local/bin 与 ~/.npm/_npx 缓存中的后备工具目录（追加至 PATH 末尾，不抢占显式命令）。"""
+    home = Path.home() if home_dir is None else home_dir
+    existing = {p for p in base_path.split(os.pathsep) if p}
+    extras: list[str] = []
+
+    local_bin = home / ".local" / "bin"
+    if local_bin.is_dir() and str(local_bin) not in existing:
+        extras.append(str(local_bin))
+        existing.add(str(local_bin))
+
+    probe_path = os.pathsep.join([base_path, *extras]) if base_path else os.pathsep.join(extras)
+    missing_tools = [t for t in ("pyright", "tsc") if not shutil.which(t, path=probe_path)]
+    npx_root = home / ".npm" / "_npx"
+    if missing_tools and npx_root.is_dir():
+        candidates: list[tuple[float, Path]] = []
+        for entry in npx_root.iterdir():
+            bin_dir = entry / "node_modules" / ".bin"
+            if bin_dir.is_dir():
+                try:
+                    mtime = bin_dir.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, bin_dir))
+        candidates.sort(key=lambda item: (-item[0], str(item[1])))
+        for tool in list(missing_tools):
+            for _mtime, bin_dir in candidates:
+                exe = shutil.which(tool, path=str(bin_dir))
+                if exe:
+                    s_dir = str(bin_dir)
+                    if s_dir not in existing:
+                        extras.append(s_dir)
+                        existing.add(s_dir)
+                    break
+    return extras
+
+
+def build_pre_pr_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    state_dir: Path,
+    hosts_path: Path,
+    home_dir: Path | None = None,
+) -> dict[str, str]:
+    """构造 pre-pr 门禁统一离线安全隔离环境（含 LABMON_REQUIRE_TSC=1 与本机工具后备 PATH）。"""
+    env = dict(os.environ if base_env is None else base_env)
+    env["LABMON_STATE"] = str(state_dir)
+    env["LABMON_HOSTS"] = str(hosts_path)
+    env["LABMON_NO_NOTIFY"] = "1"
+    env["LABMON_NO_KEYCHAIN"] = "1"
+    env["LABMON_LAN"] = "off"
+    env["LABMON_NO_HOSTCHECK"] = "1"
+    env["LABMON_REQUIRE_TSC"] = "1"
+    env.setdefault("LABMON_FAKE_DISK_FREE_GB", "200")
+    env["PYTHONUNBUFFERED"] = "1"
+    cur_path = env.get("PATH", "")
+    extra_bins = _discover_local_tool_bin_dirs(cur_path, home_dir=home_dir)
+    if extra_bins:
+        env["PATH"] = os.pathsep.join([cur_path, *extra_bins] if cur_path else extra_bins)
+    return env
+
+
+def resolve_flake8_cmd(
+    env: Mapping[str, str],
+    *,
+    home_dir: Path | None = None,
+    python_exe: str | None = None,
+    allow_py_module: bool = True,
+) -> list[str] | None:
+    """定位 flake8 命令（兼容 PATH 中 flake8、~/.local/bin/flake8 与 python -m flake8）。"""
+    home = Path.home() if home_dir is None else home_dir
+    found = shutil.which("flake8", path=env.get("PATH")) or shutil.which("flake8", path=str(home / ".local" / "bin"))
+    if found:
+        return [found]
+    if allow_py_module and importlib.util.find_spec("flake8") is not None:
+        return [python_exe or sys.executable, "-m", "flake8"]
+    return None
+
+
+def build_pre_pr_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tests/run.py pre-pr",
+        description="本地开 PR / 推提交前一键预检门禁（对齐 CI 快检门禁并动态覆盖全套全仓棘轮，Issue #1313）",
+    )
+    parser.add_argument(
+        "targets",
+        nargs="*",
+        help="可选：额外附加运行的定向测试文件、目录或点分模块/用例名（以 --size all 运行）",
+    )
+    parser.add_argument(
+        "--ratchets-only",
+        action="store_true",
+        help="快速局部核验模式：跑完空白检查、全套棘轮、flake8、type_gate 与 py38_smoke 后跳过全量 small,medium 快测",
+    )
+    parser.add_argument(
+        "-j",
+        "--workers",
+        type=int,
+        default=1,
+        help="可选：步骤 6 全量快测（small,medium）的并行分片进程数（默认 1）",
+    )
+    return parser
+
+
+def build_pre_pr_steps(
+    *,
+    env: Mapping[str, str],
+    ratchets_only: bool = False,
+    extra_targets: Sequence[str] = (),
+    workers: int = 1,
+    python_exe: str | None = None,
+    repo_root: Path = ROOT,
+    tests_dir: Path | None = None,
+    home_dir: Path | None = None,
+    allow_py_flake8_module: bool = True,
+) -> list[PrePrStep]:
+    """按「由快到慢、早失败省时间」拼装与 CI 对齐的开 PR 前本地预检步骤列表。"""
+    py = python_exe or sys.executable
+    t_dir = (repo_root / "tests") if tests_dir is None else tests_dir
+    run_py = str((t_dir / "run.py").resolve())
+    type_gate_py = str((repo_root / "tools" / "type_gate.py").resolve())
+    py38_smoke_py = str((repo_root / "tools" / "py38_smoke.py").resolve())
+
+    steps: list[PrePrStep] = [
+        PrePrStep(
+            key="git-diff-check",
+            title="工作区与暂存区空白规范检查（git diff --check）",
+            commands=(
+                ["git", "diff", "--check"],
+                ["git", "diff", "--cached", "--check"],
+            ),
+        ),
+    ]
+
+    ratchets = discover_ratchet_targets(t_dir, repo_root=repo_root)
+    if ratchets:
+        steps.append(
+            PrePrStep(
+                key="ratchets",
+                title=f"全套全仓棘轮与 UTF-8 编码守门（{len(ratchets)} 个模块）",
+                commands=([py, run_py, "--size", "all", "--slowest", "0", *ratchets],),
+            )
+        )
+    else:
+        steps.append(
+            PrePrStep(
+                key="ratchets",
+                title="全套全仓棘轮与 UTF-8 编码守门",
+                commands=(),
+                missing_error=f"未在 {t_dir} 下发现任何 test_*ratchet*.py 或 test_utf8_encoding.py",
+            )
+        )
+
+    flake8_prefix = resolve_flake8_cmd(
+        env,
+        home_dir=home_dir,
+        python_exe=py,
+        allow_py_module=allow_py_flake8_module,
+    )
+    if flake8_prefix is not None:
+        steps.append(
+            PrePrStep(
+                key="flake8",
+                title="Python 静态检查（flake8 --select=F）",
+                commands=([*flake8_prefix, "--select=F", "--max-line-length=200", "labmon", "tools"],),
+            )
+        )
+    else:
+        steps.append(
+            PrePrStep(
+                key="flake8",
+                title="Python 静态检查（flake8 --select=F）",
+                commands=(),
+                missing_error="未找到 flake8（请确认 ~/.local/bin/flake8 或执行 python3.11 -m pip install flake8）",
+            )
+        )
+
+    steps.append(
+        PrePrStep(
+            key="type-gate",
+            title="类型门禁（tools/type_gate.py all：pyright + checkJs）",
+            commands=([py, "-I", type_gate_py, "all"],),
+        )
+    )
+
+    py38_exe = shutil.which("python3.8", path=env.get("PATH"))
+    if py38_exe:
+        steps.append(
+            PrePrStep(
+                key="py38-smoke",
+                title="Python 3.8 远端运行集真实冒烟（tools/py38_smoke.py）",
+                commands=([py38_exe, "-IBS", py38_smoke_py],),
+            )
+        )
+    else:
+        steps.append(
+            PrePrStep(
+                key="py38-smoke",
+                title="Python 3.8 远端运行集真实冒烟（tools/py38_smoke.py）",
+                commands=(),
+                missing_error="未找到 python3.8 可执行文件（CI worker-py38 必检，请确认 PATH 中包含 python3.8）",
+            )
+        )
+
+    if not ratchets_only:
+        fast_cmd = [py, run_py, "--size", "small,medium", "--slowest", "10"]
+        if int(workers) > 1:
+            fast_cmd.extend(["--workers", str(int(workers))])
+        steps.append(
+            PrePrStep(
+                key="fast-tests",
+                title="离线全量快测（tests/run.py --size small,medium）",
+                commands=(fast_cmd,),
+            )
+        )
+
+    if extra_targets:
+        raw_extra = [str(x) for x in extra_targets if str(x).strip()]
+        if raw_extra:
+            norm_extra = _normalize_targets_for_manifest(raw_extra)
+            steps.append(
+                PrePrStep(
+                    key="extra-targets",
+                    title=f"附加定向测试模块（{', '.join(raw_extra)}）",
+                    commands=([py, run_py, "--size", "all", "--slowest", "10", *norm_extra],),
+                )
+            )
+    return steps
+
+
+def _default_pre_pr_cmd_runner(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    stream: Any,
+) -> int:
+    if stream is None:
+        proc = subprocess.run(list(cmd), cwd=str(cwd), env=dict(env), check=False)
+        return int(proc.returncode)
+    proc = subprocess.run(
+        list(cmd),
+        cwd=str(cwd),
+        env=dict(env),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.stdout:
+        stream.write(proc.stdout)
+    if proc.stderr:
+        stream.write(proc.stderr)
+    stream.flush()
+    return int(proc.returncode)
+
+
+def _write_pre_pr_summary(
+    out: Any,
+    *,
+    ok: bool,
+    total_steps: int,
+    records: Sequence[tuple[int, str, bool, float, int]],
+    total_elapsed: float,
+) -> None:
+    verdict = "PASS" if ok else "FAIL"
+    headline = (
+        f"全部 {total_steps} 项门禁通过"
+        if ok
+        else f"在第 {len(records)}/{total_steps} 步中断"
+    )
+    out.write(f"\n[pre-pr] {verdict}: {headline}（总耗时 {total_elapsed:.2f}s）\n")
+    for idx, title, passed, sec, rc in records:
+        tag = "PASS" if passed else f"FAIL(rc={rc})"
+        out.write(f"  [{tag}] {idx}/{total_steps} {title} — {sec:.2f}s\n")
+    out.flush()
+
+
+def run_pre_pr_cli(
+    argv: Sequence[str],
+    *,
+    stream: Any = None,
+    base_env: Mapping[str, str] | None = None,
+    repo_root: Path = ROOT,
+    tests_dir: Path | None = None,
+    home_dir: Path | None = None,
+    python_exe: str | None = None,
+    allow_py_flake8_module: bool = True,
+    cmd_runner: Any = None,
+) -> int:
+    """执行 tests/run.py pre-pr [--ratchets-only] [targets ...] 子命令，任一步失败立即返回非零退出码。"""
+    parser = build_pre_pr_arg_parser()
+    args = parser.parse_args(list(argv))
+    if args.workers <= 0:
+        parser.error("--workers 必须为正整数")
+
+    out = sys.stdout if stream is None else stream
+    runner_fn = _default_pre_pr_cmd_runner if cmd_runner is None else cmd_runner
+    t_start = time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix="labmon-pre-pr-") as tmp:
+        tmp_path = Path(tmp)
+        state_dir = tmp_path / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        hosts_path = tmp_path / "hosts.toml"
+        hosts_path.write_text("", encoding="utf-8")
+        env = build_pre_pr_env(
+            base_env,
+            state_dir=state_dir,
+            hosts_path=hosts_path,
+            home_dir=home_dir,
+        )
+        steps = build_pre_pr_steps(
+            env=env,
+            ratchets_only=bool(args.ratchets_only),
+            extra_targets=args.targets,
+            workers=int(args.workers),
+            python_exe=python_exe,
+            repo_root=repo_root,
+            tests_dir=tests_dir,
+            home_dir=home_dir,
+            allow_py_flake8_module=allow_py_flake8_module,
+        )
+        total = len(steps)
+        records: list[tuple[int, str, bool, float, int]] = []
+
+        for idx, step in enumerate(steps, start=1):
+            out.write(f"\n===> [{idx}/{total}] {step.title}\n")
+            out.flush()
+            step_t0 = time.monotonic()
+            if step.missing_error:
+                elapsed = time.monotonic() - step_t0
+                out.write(f"[pre-pr] 错误：{step.missing_error}\n")
+                out.flush()
+                records.append((idx, step.title, False, elapsed, 2))
+                _write_pre_pr_summary(
+                    out,
+                    ok=False,
+                    total_steps=total,
+                    records=records,
+                    total_elapsed=time.monotonic() - t_start,
+                )
+                return 2
+
+            step_rc = 0
+            for cmd in step.commands:
+                rc = int(runner_fn(cmd, cwd=repo_root, env=env, stream=stream))
+                if rc != 0:
+                    step_rc = rc if rc > 0 else 1
+                    break
+            elapsed = time.monotonic() - step_t0
+            if step_rc != 0:
+                out.write(f"--- [{idx}/{total}] 失败：{step.title}（rc={step_rc}，耗时 {elapsed:.2f}s）\n")
+                out.flush()
+                records.append((idx, step.title, False, elapsed, step_rc))
+                _write_pre_pr_summary(
+                    out,
+                    ok=False,
+                    total_steps=total,
+                    records=records,
+                    total_elapsed=time.monotonic() - t_start,
+                )
+                return step_rc
+
+            out.write(f"--- [{idx}/{total}] 通过：{step.title}（{elapsed:.2f}s）\n")
+            out.flush()
+            records.append((idx, step.title, True, elapsed, 0))
+
+    _write_pre_pr_summary(
+        out,
+        ok=True,
+        total_steps=total,
+        records=records,
+        total_elapsed=time.monotonic() - t_start,
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "sim":
         return run_sim_cli(raw_argv[1:], stream=stream)
+    if raw_argv and raw_argv[0] == "pre-pr":
+        return run_pre_pr_cli(raw_argv[1:], stream=stream)
     parser = build_arg_parser()
     args = parser.parse_args(raw_argv)
     if args._worker_manifest:

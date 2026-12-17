@@ -206,7 +206,8 @@ ETA、时间线、计划项和告警都不用改。
 ## 测试
 
 ```bash
-LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off python3.11 tests/run.py --size all
+python3.11 tests/run.py pre-pr        # 开 PR / 推提交前一键预检（对齐 CI 门禁与全套棘轮，自动隔离环境）
+python3.11 tests/run.py --size all    # 全量离线回归
 ```
 
 测试的结构见 [docs/workbench.md「测试」](docs/workbench.md#测试)，改代码的规则见 [AGENTS.md](AGENTS.md)；PR 上由 CI 在 Linux 上跑同样的测试。

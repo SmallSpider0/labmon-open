@@ -38,7 +38,8 @@ python3 -m pip install flake8
 # 2. 静态检查（只查 F 类）
 python3 -m flake8 --select=F --max-line-length=200 labmon tools
 
-# 3. 离线测试（tests/run.py 自动隔离 LABMON_STATE / 空 LABMON_HOSTS / 禁通知与钥匙串）
+# 3. 离线测试与开 PR 前一键预检（tests/run.py 自动隔离 LABMON_STATE / 空 LABMON_HOSTS / 禁通知与钥匙串）
+python3 tests/run.py pre-pr                     # 提 PR / 推提交前一键预检（空白检查 + 全套棘轮 + flake8 + 类型门禁 + py38_smoke + 快测）
 python3 tests/run.py --size small,medium        # 日常快跑
 python3 tests/run.py --size all --slowest 20    # 全量离线回归
 python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量模拟
