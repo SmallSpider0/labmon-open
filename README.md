@@ -28,9 +28,9 @@ labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.
 | SCM 平台的接口记录 | [docs/platform_scm.md](docs/platform_scm.md) |
 | 配置逐项说明 | [examples/monitor.toml](examples/monitor.toml)、[examples/hosts.toml](examples/hosts.toml) |
 | 参与开发（合作开发者指南：Fork/分支提 PR、本地离线校验、5 条红线、过 Codex 审查与自带 AI 提示） | [CONTRIBUTING.md](CONTRIBUTING.md) |
-| 改 labmon 本身的规则（高频硬红线、开发档位、审查与 2 轮返工熔断、唯一实现硬约束、测试与部署速查） | [AGENTS.md](AGENTS.md)；完整操作手册见 [docs/dev-workflow.md](docs/dev-workflow.md)；唯一实现表在 [docs/concepts.md](docs/concepts.md) |
+| 改 labmon 本身的规则（高频硬红线、开发档位、审查与返工熔断、唯一实现硬约束、测试与部署速查） | [AGENTS.md](AGENTS.md)；完整操作手册见 [docs/dev-workflow.md](docs/dev-workflow.md)；唯一实现表在 [docs/concepts.md](docs/concepts.md) |
 | 设计新功能、改行为时逐维度对照的影响清单与设计说明模板 | [docs/interactions.md](docs/interactions.md) |
-| 开发流程一页图：从 Issue 到部署、分工与强度档、2 轮返工熔断、实验会话怎么报问题（只概括，以 AGENTS.md 与 docs/dev-workflow.md 为准） | [docs/workflow.html](docs/workflow.html)；维护规则见 [AGENTS.md「流程总览」](AGENTS.md#流程总览) |
+| 开发流程一页图：从 Issue 到部署、分工与强度档、返工熔断、实验会话怎么报问题（只概括，以 AGENTS.md 与 docs/dev-workflow.md 为准） | [docs/workflow.html](docs/workflow.html)；维护规则见 [AGENTS.md「流程总览」](AGENTS.md#流程总览) |
 
 ## 安装
 
