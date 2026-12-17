@@ -1800,6 +1800,63 @@ class FleetGrabEditTest(_GrabBase):
         self.assertEqual(s["by_sid"]["23-15151"]["id"], t1["id"])
         self.assertNotIn("23-15999", s["by_sid"])
 
+    def test_1254_grab_scheduler_wakes_at_15s_and_idle_standby_safe(self):
+        """#1254 R2：SCM 抢卡设 15 秒时独立唤醒器精准到期执行，无任务/非主零请求，改配置立即重算且停机干净退出。"""
+        import threading
+        from labmon import serve as SV
+
+        cfg = self._cfg(public_max=4, private_max=4)
+        self.plat.specs["p-pub-a"][0]["quantityAvailable"] = 0
+        cli = self._login(T0)
+        ticks: list[float] = []
+        clock = [T0]
+        stop_ev = threading.Event()
+        sched = SV._GrabScheduler(
+            stop_ev,
+            now_fn=lambda: clock[0],
+            scm_tick_fn=lambda now: (ticks.append(now), FO.auto_grab_tick(cfg, hosts=[], t=now, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None))[1],
+            colab_due_fn=lambda _now: None,
+            idle_wait_s=30.0,
+            min_retry_s=2.0,
+        )
+        # 1. 无活跃守候任务：返回 30s 空闲等待，零平台请求
+        self.assertIsNone(FG.next_due_at(T0))
+        self.assertEqual(sched.step(), 30.0)
+        self.assertEqual(ticks, [])
+
+        # 2. 注册唤醒钩子；创建任务并修改为 15s 均触发唤醒事件并把等待缩短为 15s（绝不拉频 Overview 60s）
+        FG.set_grab_wake_hook(sched.wake.set)
+        try:
+            FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+            self.assertTrue(sched.wake.is_set())
+            sched.wake.clear()
+            self.assertAlmostEqual(sched.step(), 60.0, delta=0.5)
+            FG.update_settings({"interval_s": 15}, account="boss", t=T0)
+            self.assertTrue(sched.wake.is_set())
+            self.assertAlmostEqual(sched.step(), 15.0, delta=0.5)
+
+            # 3. 备节点（LS.primary=False）不执行巡检
+            with mock.patch.object(SV.LS, "primary", return_value=False):
+                clock[0] = T0 + 15
+                self.assertEqual(sched.step(), 30.0)
+                self.assertEqual(ticks, [])
+
+            # 4. 主节点推进至 T0+15 到期精准触发 auto_grab_tick，并把下次等待推进至下一轮 15s
+            wait_after = sched.step()
+            self.assertEqual(len(ticks), 1)
+            self.assertAlmostEqual(wait_after, 15.0, delta=0.5)
+            self.assertEqual(FG.load_state()["next_check_at"], round(T0 + 30))
+
+            # 5. 后台线程 loop 收到停机信号立即干净退出不泄漏
+            th = threading.Thread(target=sched.loop, daemon=True)
+            th.start()
+            stop_ev.set()
+            sched.wake.set()
+            th.join(timeout=2.0)
+            self.assertFalse(th.is_alive())
+        finally:
+            FG.clear_grab_wake_hook(sched.wake.set)
+
 
 if __name__ == "__main__":
     import unittest

@@ -50,6 +50,31 @@ ATTENTION_STATUSES = frozenset({"needs_reconcile", "cleanup_failed", "tripped"})
 NO_CANCEL_STATUSES = frozenset({"submitting", "handoff", "retiring", "needs_reconcile", "cleanup_failed"})
 RESERVED_STATUSES = frozenset({"running", "submitting", "handoff", "retiring", "needs_reconcile", "cleanup_failed"})
 
+_GRAB_WAKE_HOOK: Callable[[], None] | None = None
+
+
+def set_grab_wake_hook(fn: Callable[[], None] | None) -> None:
+    """由 serve.py 注册全站唯一抢卡到期唤醒回调（SCM 目标池与 Colab 池共用，#1254）。"""
+    global _GRAB_WAKE_HOOK
+    _GRAB_WAKE_HOOK = fn
+
+
+def clear_grab_wake_hook(fn: Callable[[], None] | None = None) -> None:
+    """清理已注册的抢卡到期唤醒回调（仅当匹配或 fn 为 None 时清理）。"""
+    global _GRAB_WAKE_HOOK
+    if fn is None or _GRAB_WAKE_HOOK is fn:
+        _GRAB_WAKE_HOOK = None
+
+
+def notify_grab_wake() -> None:
+    """抢卡任务或巡检间隔变化后立即唤醒独立抢卡调度器重算等待时长。"""
+    fn = _GRAB_WAKE_HOOK
+    if fn is not None:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001 — 唤醒回调异常绝不影响主流程
+            pass
+
 
 class GrabError(P.PlatformError):
     """抢卡参数校验或业务拒绝异常（HTTP 400 / 409）。"""
@@ -436,6 +461,28 @@ def next_check_at(
     """全站唯一抢卡下次巡检时刻计算：按固定 interval_s 整数秒推进（零随机抖动）。"""
     norm = normalize_grab_settings(settings, default_interval_s=default_interval_s)
     return round(now + cast(int, norm["interval_s"]))
+
+
+def next_due_at(now: float | None = None) -> float | None:
+    """只读计算 SCM 目标池自动抢卡下一次需要唤醒的绝对时间戳（无 waiting 任务时返回 None，零平台请求）。"""
+    cur = board_now() if now is None else float(now)
+    st = load_state(strict=False)
+    waiting = [x for x in (st.get("tasks") or []) if x.get("status") == "waiting"]
+    if not waiting:
+        return None
+    raw_nxt = st.get("next_check_at")
+    nxt = float(raw_nxt) if isinstance(raw_nxt, (int, float)) and not isinstance(raw_nxt, bool) else cur
+    cands: list[float] = []
+    for t in waiting:
+        nretry = t.get("next_retry_at")
+        if isinstance(nretry, (int, float)) and not isinstance(nretry, bool):
+            cands.append(max(nxt, float(nretry)))
+        else:
+            cands.append(nxt)
+        exp = t.get("expires_at")
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+            cands.append(float(exp))
+    return min(cands) if cands else nxt
 
 
 def ensure_waiting_next_check(
@@ -1064,6 +1111,7 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
         ack_txt = "，已开启强停授权" if task.get("force_ack") else ""
         log_events([{"kind": "grab", "host": task.get("sid"), "who": account or task.get("holder"),
                      "msg": f"新建自动抢卡任务 {task['id']}：{src_txt}，{task['gpus']} 卡{ack_txt}"}], now)
+        notify_grab_wake()
     return task, created_flag
 
 
@@ -1099,6 +1147,7 @@ def update_settings(body: dict[str, Any], *, account: str | None = None, t: floa
     int_txt = fmt_interval_s(cast(int, saved["interval_s"]))
     log_events([{"kind": "grab", "who": account,
                  "msg": f"更新自动抢卡设置：每 {int_txt} 固定巡检，默认守候 {saved['default_wait_h'] or '无限'} 小时"}], now)
+    notify_grab_wake()
     return saved
 
 
@@ -1299,6 +1348,7 @@ def edit_task(
     poll_txt = f"，队列巡检每 {fmt_interval_s(cast(int, res['settings']['interval_s']))}" if has_poll else ""
     log_events([{"kind": "grab", "host": task_out.get("sid"), "who": account or task_out.get("holder"),
                  "msg": f"编辑自动抢卡任务 {task_out['id']}：目标 {route}，P{task_out['priority']}{ack_txt}{poll_txt}"}], now)
+    notify_grab_wake()
     return res
 
 
@@ -1377,6 +1427,7 @@ def resume_task(cfg: dict, task_id: str, *, rev: object = None, account: str | N
     task = edit_state(_mutate)
     log_events([{"kind": "grab", "host": task.get("sid"), "who": account or task.get("holder"),
                  "msg": f"恢复自动抢卡任务 {task['id']}"}], now)
+    notify_grab_wake()
     return task
 
 
@@ -2061,6 +2112,8 @@ def complete_task_and_maybe_upgrade(
     parent_out, child_out, note_out = edit_state(_mutate)
     if spawned_log:
         log_events(spawned_log, cur_now)
+    if child_out is not None:
+        notify_grab_wake()
     return parent_out, child_out, note_out
 
 

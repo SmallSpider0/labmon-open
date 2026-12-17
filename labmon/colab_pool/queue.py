@@ -5,6 +5,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
+from .. import fleetgrab as FG
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
@@ -411,6 +412,7 @@ def queue_add(
         "action": "add", "actor": actor, "queue": f"{qroot}/{nj}",
         "jobs": added, "msg": msg,
     }])
+    FG.notify_grab_wake()
     return {
         "ok": True, "host": pid, "root": qroot, "jobs": nj, "project": project,
         "job_ids": dict(zip(added, new_ids)), "added": added, "before": before_name, "total": total, "backend": "colab_pool",

@@ -74,7 +74,7 @@ from .colab_pool.views import (
     viewer_pools_sig, colab_pools_sig, get_pool_host_view,
 )
 from .colab_pool.grab import (
-    handle_grab_new_result, colab_grab_tick, handle_provider_heartbeat, handle_provider_ack, adopt_manual_session,
+    handle_grab_new_result, colab_grab_tick, next_colab_grab_due_at, handle_provider_heartbeat, handle_provider_ack, adopt_manual_session,
     update_colab_grab_settings, control_colab_grab_task, release_warm_card, request_provider_sync,
 )
 
@@ -108,7 +108,7 @@ __all__ = (
     "colab_provider_health_tick", "DispatchFrozen", "is_pool_dispatch_frozen", "record_grab_op_delivered", "record_stop_op_delivered", "is_pool_lease_frozen", "flush_pool_side_effects",
     "materialize_provider_command", "on_ephemeral_agent_synced", "reconcile_pool_project_handover",
     "dispatch_pool_lease_start", "dispatch_pool_lease_reset", "check_cu_budgets", "handle_grab_new_result",
-    "colab_grab_tick", "handle_provider_heartbeat", "handle_provider_ack", "adopt_manual_session",
+    "colab_grab_tick", "next_colab_grab_due_at", "handle_provider_heartbeat", "handle_provider_ack", "adopt_manual_session",
     "update_colab_grab_settings", "control_colab_grab_task", "release_warm_card", "request_provider_sync",
     "pool_host_summary", "get_pool_host_view",
 )

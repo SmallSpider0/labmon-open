@@ -434,6 +434,7 @@ def handle_grab_new_result(
         log_events(events, now)
     if notify_msg is not None:
         _notify_colab_grab(notify_msg[0], notify_msg[1])
+    FG.notify_grab_wake()
     return out
 
 
@@ -752,6 +753,56 @@ def _visible_next_check(conn: sqlite3.Connection | None, pid: str, grab: Mapping
     if plan.choice is None and plan.next_check is not None and plan.next_check <= now:
         return None
     return plan.next_check
+
+
+def next_colab_grab_due_at(now: float | None = None) -> float | None:
+    """只读计算全部 Colab 池自动抢卡最早需要唤醒的绝对时间戳（复用 _visible_next_check，零写锁零空转）。"""
+    cur = util.now() if now is None else float(now)
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return None
+        rows = conn.execute(f"{_POOL_SELECT} ORDER BY pool_id ASC").fetchall()
+        if not rows:
+            return None
+        from .. import agent as AG
+        due_list: list[float] = []
+        for row in rows:
+            pid = str(row[0])
+            pstat = AG.provider_status(pid, t=cur)
+            if not (pstat["online"] and pstat["reconciled"]):
+                continue
+            _, grab = _pool_grab(row)
+            if grab.get("lease_frozen") or supply_blocked(pid, cur):
+                continue
+            targets = _pool_effective_targets(row, grab)
+            if any(t.get("status") == "waiting" for t in grab["tasks"]):
+                if any(t.get("status") == "waiting" and FG.is_expired(t, cur) for t in grab["tasks"]):
+                    due_list.append(cur)
+                    continue
+                nxt = _visible_next_check(conn, pid, grab, targets, cur, int(row[3]), True)
+                if nxt is not None:
+                    due_list.append(float(nxt))
+                continue
+            if any(t.get("status") == "needs_reconcile" for t in grab["tasks"]):
+                continue
+            if not conn.execute("SELECT 1 FROM colab_jobs WHERE pool_id = ? AND status = 'queued' LIMIT 1", (pid,)).fetchone():
+                continue
+            max_c = effective_cap(int(row[3]), grab, new_at=cur)
+            if _occupied_pool_slots_in_conn(conn, pid, grab, cur) >= max_c:
+                continue
+            sup_jids = {int(k) for k in (grab.get("suppressed_jobs") or {}) if str(k).isdigit()}
+            active_jids = {
+                int(t["job_id"]) for t in grab["tasks"]
+                if t.get("status") not in FG.TERMINAL_STATUSES and isinstance(t.get("job_id"), int)
+            }
+            board_jobs = _prefetch_board_deps_for_pool(pid, cur)
+            if _next_queued_job_in_conn(
+                conn, pid, grab=grab, targets=targets,
+                exclude_job_ids=active_jids | sup_jids, include_inflight_grabs=True,
+                board_jobs=board_jobs, now=cur,
+            ) is not None:
+                due_list.append(cur)
+        return min(due_list) if due_list else None
 
 
 def _tick_pool_dispatch_new_in_tx(
@@ -1162,6 +1213,7 @@ def handle_provider_heartbeat(
             log_events(events, now)
 
     tick_out = colab_grab_tick(pid, t=now, rng=rng)
+    FG.notify_grab_wake()
     pool = get_pool(pid, default_if_missing=True)
     return {
         "ok": True,
@@ -1404,6 +1456,7 @@ def _handle_stop_ack(
     flush_pool_side_effects(pid, t=now)
     if notify_msg is not None:
         _notify_colab_grab(notify_msg[0], notify_msg[1])
+    FG.notify_grab_wake()
     return out
 
 
@@ -1915,6 +1968,7 @@ def update_colab_grab_settings(
                         g2["control_gen"] = new_max
                         _save_grab_in_tx(conn2, pid, ps2, g2, now)
     log_events([{"kind": "grab", "host": pid, "who": actor, "msg": f"{actor} 更新了 Colab 池 {pid} 的自动抢卡配置"}], now)
+    FG.notify_grab_wake()
     return {"ok": True, "pool_id": pid, **out}
 
 
@@ -2096,6 +2150,7 @@ def control_colab_grab_task(
     if action == "resume":
         _sync_resume_control_gen(pid, now)
     log_events([{"kind": "grab", "host": pid, "who": actor, "msg": f"{actor} 对 Colab 池 {pid} 抢卡任务 {tid} 执行 {action}"}], now)
+    FG.notify_grab_wake()
     out: dict[str, Any] = {"ok": True, "pool_id": pid, "task": task_copy}
     if tick_res is not None:
         out["dispatched"] = (tick_res.get("pools") or {}).get(pid, {}).get("dispatched") or []

@@ -567,6 +567,57 @@ class ColabGrabStateMachineTest(MediumTest):
         v = CLP.get_pool_host_view(pid, who=alice, t=T0)["grab"]
         self.assertEqual(v["next_check_at"], round(T0 + 15))
 
+    def test_1254_colab_grab_15s_scheduler_wake_without_heartbeat(self) -> None:
+        """#1254 R2：Colab 池设 15s 且无 30s 心跳/60s Fleet.tick 时，_GrabScheduler 按 next_check_at 精准唤醒下发。"""
+        import threading
+        from labmon import serve as SV
+
+        pid, alice, _ = _seed_pool_env(self)
+        wakes: list[int] = []
+        FG.set_grab_wake_hook(lambda: wakes.append(1))
+        try:
+            # 无任务时 next_colab_grab_due_at 为 None，零空转
+            self.assertIsNone(CLP.next_colab_grab_due_at(T0))
+            CLP.update_colab_grab_settings(pid, {"interval_s": 15}, who=alice, t=T0)
+            self.assertGreaterEqual(len(wakes), 1)
+            wakes.clear()
+
+            # 入队触发唤醒，且首枪任务立即可抢（due == T0）
+            _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_15s_sched | python train.py", alice, t=T0)
+            self.assertGreaterEqual(len(wakes), 1)
+            self.assertEqual(CLP.next_colab_grab_due_at(T0), T0)
+
+            # 首枪触发后模拟次轮等待（try_count=1 且 next_check_at=T0+15）：不发新心跳，仅靠 _GrabScheduler 推进
+            CLP.colab_grab_tick(pid, t=T0)
+            op1 = CLP.get_pool_host_view(pid, who=alice, t=T0)["grab"]["tasks"][0]["attempt"]["op_id"]
+            CLP.handle_grab_new_result(pid, op1, {"ok": False, "http_code": 500, "error_kind": "transient"}, t=T0 + 1)
+            # 构造非 412 冷却的 waiting 任务（try_count=1, next_check_at=T0+15）检验 15s 精准唤醒
+            with DB.colab_write_tx("test-15s-due") as conn:
+                row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+                ps = json.loads(row[0])
+                ps["grab"]["tasks"][0].update(status="waiting", try_count=1, attempt=None, next_retry_at=None)
+                ps["grab"]["next_check_at"] = round(T0 + 15)
+                conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
+
+            clock = [T0 + 5]
+            stop_ev = threading.Event()
+            dispatched: list[str] = []
+            sched = SV._GrabScheduler(
+                stop_ev,
+                now_fn=lambda: clock[0],
+                scm_due_fn=lambda _now: None,
+                colab_tick_fn=lambda now: dispatched.extend(x["op_id"] for x in (CLP.colab_grab_tick(pid, t=now)["pools"][pid]["dispatched"])),
+            )
+            # T0+5 时只等待 10s，不提前发单
+            self.assertAlmostEqual(sched.step(), 10.0, delta=0.5)
+            self.assertEqual(dispatched, [])
+            # T0+15 精准唤醒并派发新 op（期间无任何 30s 心跳或 60s Fleet.tick）
+            clock[0] = T0 + 15
+            sched.step()
+            self.assertEqual(len(dispatched), 1)
+        finally:
+            FG.clear_grab_wake_hook()
+
 
 class ColabHostDaemonAndAuthTest(MediumTest):
     """供给侧本机守护重启先对账、幂等防重开、白名单越权 403、多成员权限与令牌隔离单测。"""

@@ -167,13 +167,14 @@ def clear_wake_hook(fn: Callable[[], None] | None = None) -> None:
 
 
 def _trigger_wake() -> None:
-    """在状态落盘且 op 锁释放后通知工作台尽快开始下一轮采集与接力。"""
+    """在状态落盘且 op 锁释放后通知工作台尽快开始下一轮采集与接力，并同步唤醒独立抢卡调度器。"""
     fn = _WAKE_HOOK
     if fn is not None:
         try:
             fn()
         except Exception:  # noqa: BLE001 — 唤醒回调异常绝不影响主流程
             pass
+    FG.notify_grab_wake()
 _ACTIVE_COUNT_KEYS = ("waitingCount", "pendingCount", "queueCount", "startingCount", "creatingCount")
 _ACTIVE_STATUS = frozenset({"0", "1", "6",
                             "running", "pending", "queued", "queueing", "waiting", "starting", "creating", "scheduling",
