@@ -1003,6 +1003,23 @@ def _consume_guard_events(grab, body, events, pid):
     return accepted, changed
 
 
+def _repeat_heartbeat_reply(pid: str, owner: str, now: float, hb_rec: Mapping[str, Any]) -> dict[str, Any]:
+    pool_dup = get_pool(pid, default_if_missing=True)
+    return {
+        "ok": True,
+        "pool_id": pid,
+        "server_t": round(now, 3),
+        "usage_saved": None,
+        "drive_saved": None,
+        "duplicate_sample": bool(hb_rec.get("duplicate_sample")),
+        "stale_sample": bool(hb_rec.get("stale_sample")),
+        "reconciled": [],
+        "tick": None,
+        "pool_members": list(pool_dup["members"]) if pool_dup else [owner],
+        "idle_release_s": int(pool_dup["idle_release_s"]) if pool_dup else DEFAULT_IDLE_RELEASE_S,
+    }
+
+
 def handle_provider_heartbeat(
     pool_id: str,
     body: Mapping[str, Any],
@@ -1024,21 +1041,14 @@ def handle_provider_heartbeat(
 
     # 重复或迟到采样立即幂等返回，绝不进入热卡同步、对账或覆盖任何在途状态
     if hb_rec.get("duplicate_sample") or hb_rec.get("stale_sample"):
-        pool_dup = get_pool(pid, default_if_missing=True)
-        return {
-            "ok": True,
-            "pool_id": pid,
-            "server_t": round(now, 3),
-            "usage_saved": None,
-            "drive_saved": None,
-            "duplicate_sample": bool(hb_rec.get("duplicate_sample")),
-            "stale_sample": bool(hb_rec.get("stale_sample")),
-            "reconciled": [],
-            "tick": None,
-            "pool_members": list(pool_dup["members"]) if pool_dup else [owner],
-            "idle_release_s": int(pool_dup["idle_release_s"]) if pool_dup else DEFAULT_IDLE_RELEASE_S,
-        }
+        return _repeat_heartbeat_reply(pid, owner, now, hb_rec)
 
+    from . import sharing
+    try:
+        sharing.dispatch(pid, hb_rec, now)
+    except OSError:
+        # outbox 写盘失败不影响算力心跳，下次按已登记的 op_id 幂等补投。
+        pass
     usage_saved, drive_saved = _save_heartbeat_metrics(pid, owner, now, body)
 
     accepted: list[str] = []
@@ -1552,6 +1562,13 @@ def handle_provider_ack(
     now = util.now() if t is None else float(t)
 
     from .. import agent as AG
+    from . import sharing
+    if isinstance(body.get("op"), str) and body["op"] in sharing.OPS:
+        token = AG.provider_token_info(pid)
+        if token and token["provider_id"] != provider_id:
+            raise ColabPoolError(403, "供给端身份已变更")
+        sharing.apply_ack(pid, body, now)
+        return AG.provider_ack(pid, body, provider_id=provider_id, t=now)
     ack_res = AG.provider_ack(pid, body, provider_id=provider_id, t=now)
     op = str(body.get("op") or "").strip()
     op_id = str(body.get("op_id") or "").strip()

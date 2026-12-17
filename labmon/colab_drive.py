@@ -192,11 +192,78 @@ class _LocalDriveOpener:
         return _oauth_opener_for_env(self.provider._proc_env()).open(*args, **kwargs)
 
 
+def drive_scope_level(scopes):
+    granted = set(scopes.split() if isinstance(scopes, str) else scopes or ())
+    base = "https://www.googleapis.com/auth/drive"
+    if base in granted:
+        return "full"
+    return "app_only" if base + ".file" in granted else "none"
+
+
+class ColabCredentialSource:
+    """在 Colab CLI 的 Python 环境内非交互刷新，仅通过本机匿名管道取得短期结果。"""
+    def __init__(self, colab_bin=None, auth=None):
+        self.colab_bin = colab_bin
+        self.auth = auth or os.environ.get("COLAB_AUTH", "oauth2")
+
+    def __call__(self):
+        if os.environ.get("LABMON_NO_KEYCHAIN") == "1":
+            raise DriveAuthError("login_required")
+        try:
+            cli = Path(EP.find_colab_bin(self.colab_bin)).resolve()
+            python = cli.with_name("python.exe" if os.name == "nt" else "python")
+            # pipx/uv 的入口和解释器同目录，普通安装回到当前解释器。
+            result = subprocess.run([str(python) if python.is_file() else sys.executable, "-I", "-c", _COLAB_REFRESH, self.auth],
+                                    capture_output=True, timeout=45, env=CC.process_env(), stdin=subprocess.DEVNULL)
+            if result.returncode == 2:
+                raise DriveAuthError("dependencies_missing")
+            if result.returncode == 0:
+                return json.loads(result.stdout)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
+        raise DriveAuthError("login_required")
+
+
+_COLAB_REFRESH = r"""
+import datetime, json, sys
+try:
+    from colab_cli import auth
+    from google.auth.transport.requests import Request
+except ImportError:
+    sys.exit(2)
+if sys.argv[1] == "adc":
+    creds = auth._get_adc_credentials()
+elif sys.argv[1] == "oauth2":
+    saved = auth._get_token_from_keyring()
+    if not saved:
+        sys.exit(1)
+    creds = auth.Credentials.from_authorized_user_info(json.loads(saved))
+else:
+    sys.exit(1)
+class RefreshRequest(Request):
+    scope = None
+
+    def __call__(self, *args, **kwargs):
+        result = super().__call__(*args, **kwargs)
+        if result.status == 200:
+            data = json.loads(result.data)
+            if isinstance(data, dict) and "scope" in data:
+                self.scope = data["scope"]
+        return result
+
+request = RefreshRequest()
+creds.refresh(request)
+expiry = creds.expiry.replace(tzinfo=datetime.timezone.utc).timestamp()
+json.dump(dict(access_token=creds.token, expires_at=expiry, granted_scopes=request.scope or getattr(creds, "granted_scopes", None),
+               quota_project=creds.quota_project_id), sys.stdout)
+"""
+
+
 class DriveAuthProvider:
     """本机 Google Drive 短寿命 access_token 提供者（零 refresh_token 出本机）。
 
     特性：
-    - 复用 `~/.config/labmon/rclone-gdrive.env` 与 `rclone.conf`；
+    - 缺省复用 Colab 登录（仅限本机目录共享/撤权、体检与 `--local` 本机操作；`export_vm_auth` 拒绝向远端 VM 下发宽权限 Colab 登录令牌，远端 VM 同步须显式指定独立 Drive-only `rclone` 远端）；
     - 按真实到期时间与 min_ttl_s 校验复用，绝不伪造有效期，绝不返回过期令牌；
     - 真 Singleflight：普通刷新与并发强制刷新均共享同一在途刷新结果与失败；
     - 有自配 `client_id` + `client_secret` + `refresh_token` 时直刷 Google OAuth2 token 端点；
@@ -209,6 +276,8 @@ class DriveAuthProvider:
         self,
         remote: Optional[str] = None,
         *,
+        credential_source: Optional[Callable[[], Dict[str, Any]]] = None,
+        quota_project: str = "",
         env_path: Optional[Path] = None,
         rclone_conf: Optional[Path] = None,
         rclone_bin: Optional[str] = None,
@@ -221,6 +290,9 @@ class DriveAuthProvider:
         clock: Callable[[], float] = util.now,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        self.credential_source = credential_source or ColabCredentialSource()
+        self.quota_project = quota_project
+        self.granted_scopes = None
         self._explicit_remote = remote.strip().rstrip(":") if remote else None
         self.env_path = env_path
         self.rclone_conf = rclone_conf
@@ -241,24 +313,14 @@ class DriveAuthProvider:
         self._secrets: List[str] = []
 
     def _proc_env(self) -> Dict[str, str]:
+        if not self._explicit_remote:
+            return CC.process_env(self._explicit_env)
         env = self._explicit_env if self._explicit_env is not None else EP._rclone_subprocess_env(self.env_path)
         return CC.process_env(env) if CC._board_hosts else dict(env)
 
-    def _resolve_remote(self, proc_env: Dict[str, str]) -> str:
-        if self._explicit_remote:
-            return self._explicit_remote
-        conf_p = self.rclone_conf if self.rclone_conf is not None else default_rclone_conf(proc_env)
-        names = discover_drive_remotes(env_path=self.env_path, rclone_conf=conf_p, env=proc_env)
-        if not names:
-            raise DriveAuthError(
-                "本机未找到 Google Drive 类型的 rclone 远端（请配置 ~/.config/rclone/rclone.conf 或 ~/.config/labmon/rclone-gdrive.env）"
-            )
-        if len(names) > 1:
-            raise DriveAuthError(f"本机配了多个 Drive 远端（{'、'.join(names)}），请用 --remote 指定")
-        return names[0]
-
     def _read_remote_section(self, proc_env: Dict[str, str]) -> Tuple[str, Dict[str, str]]:
-        remote = self._resolve_remote(proc_env)
+        remote = self._explicit_remote
+        assert remote
         conf_p = self.rclone_conf if self.rclone_conf is not None else default_rclone_conf(proc_env)
         sections = _read_rclone_conf_sections(conf_p)
         sec: Dict[str, str] = {}
@@ -332,6 +394,7 @@ class DriveAuthProvider:
                 exp_in_raw = data.get("expires_in")
                 if tok and isinstance(exp_in_raw, (int, float)) and not isinstance(exp_in_raw, bool) and exp_in_raw > 0:
                     self._note_secrets(tok)
+                    self.granted_scopes = data.get("scope")
                     return tok, self._clock() + float(exp_in_raw)
                 raise DriveAuthError("OAuth 响应缺少合法 access_token 或 expires_in")
             except urllib.error.HTTPError as exc:
@@ -429,6 +492,7 @@ class DriveAuthProvider:
                     f"本机 rclone 执行完成但未回写合法的短寿命 access_token 或真实到期时间（远端 {remote}:），"
                     f"请运行 `rclone config reconnect {remote}:`"
                 )
+            self.granted_scopes = json.loads(refreshed_sec["token"]).get("scope")
             return tok2, exp2
         finally:
             try:
@@ -444,8 +508,24 @@ class DriveAuthProvider:
 
     def _do_refresh(self, *, force_refresh: bool, need_ttl: float) -> Dict[str, Any]:
         now = self._clock()
+        if not self._explicit_remote:
+            try:
+                data = self.credential_source()
+                tok = data["access_token"]
+                if not tok or data["expires_at"] - now < need_ttl:
+                    raise DriveAuthError("login_required")
+                self._note_secrets(tok)
+                self.quota_project = self.quota_project or data.get("quota_project") or ""
+                self.granted_scopes = data.get("scope", data.get("granted_scopes"))
+                return dict(access_token=tok, expires_at=data["expires_at"],
+                            root_folder_id=self._override_root_folder_id, team_drive="")
+            except DriveAuthError:
+                raise
+            except Exception:
+                raise DriveAuthError("login_required") from None
         proc_env = self._proc_env()
         remote, sec = self._read_remote_section(proc_env)
+        self.granted_scopes = None
         access_token, refresh_token, expiry_ts = self._parse_token_fields(sec)
         root_folder_id = self._override_root_folder_id or (sec.get("root_folder_id") or "").strip()
         team_drive = (sec.get("team_drive") or "").strip()
@@ -454,6 +534,7 @@ class DriveAuthProvider:
         if not force_refresh and valid_disk:
             assert expiry_ts is not None
             fresh_tok, fresh_exp = access_token, expiry_ts
+            self.granted_scopes = json.loads(sec["token"]).get("scope")
         else:
             client_id = (sec.get("client_id") or "").strip()
             client_secret = (sec.get("client_secret") or "").strip()
@@ -483,14 +564,25 @@ class DriveAuthProvider:
             "expires_at": round(float(fresh_exp), 3),
         }
 
-    def export_vm_auth(
+    @property
+    def scope_level(self):
+        if not self._cached or self._cached["expires_at"] <= self._clock():
+            return "none"
+        return drive_scope_level(self.granted_scopes)
+
+    def export_vm_auth(self, **kwargs):
+        if not self._explicit_remote:
+            raise DriveAuthError("Colab 登录仅用于本机 Drive 操作，远端同步请显式指定独立 rclone 远端")
+        return self.local_auth(**kwargs)
+
+    def local_auth(
         self,
         *,
         force_refresh: bool = False,
         min_ttl_s: Optional[float] = None,
         stale_token: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """获取可安全传给 VM 内存的短寿命凭据（真 Singleflight + 严格白名单零 refresh_token/client_secret）。"""
+        """获取本机短寿命凭据（真 Singleflight + 严格白名单零 refresh_token/client_secret）。"""
         need_ttl = self.min_ttl_s if min_ttl_s is None else max(0.0, float(min_ttl_s))
         while True:
             with self._lock:
@@ -533,11 +625,17 @@ class DriveAuthProvider:
                     flight.done.set()
                 raise
 
+    def checked_auth(self):
+        auth = self.local_auth()
+        if self._explicit_remote and not self.granted_scopes:
+            auth = self.local_auth(force_refresh=True)
+        return auth
+
     def make_token_provider(self) -> CDS.TokenProvider:
         last_tok = [""]
 
         def _provide(force_refresh: bool) -> str:
-            auth = self.export_vm_auth(force_refresh=force_refresh, stale_token=last_tok[0] if force_refresh else None)
+            auth = self.local_auth(force_refresh=force_refresh, stale_token=last_tok[0] if force_refresh else None)
             tok = str(auth["access_token"])
             last_tok[0] = tok
             return tok
@@ -581,12 +679,14 @@ def pool_shared_path(pool_root: str, category: str, *rest: str) -> str:
 
 def pool_user_project_path(pool_root: str, user: str, project: str, *rest: str) -> str:
     """构造池个人隔离层路径：`<pool_root>/users/<user>/projects/<proj>/...`（支持任意多位成员）。"""
+    return pool_user_path(pool_root, user, "projects", CDS.validate_ident(project, "项目名"), *rest)
+
+
+def pool_user_path(pool_root, user, *rest):
     root = CDS.sanitize_rel_path(pool_root)
     if not root:
         raise CDS.DriveSyncError("pool_root 不能为空", kind="fence")
-    u = CDS.validate_ident(user, "成员用户名")
-    p = CDS.validate_ident(project, "项目名")
-    parts = [root, "users", u, "projects", p]
+    parts = [root, "users", CDS.validate_ident(user, "成员用户名")]
     for seg in rest:
         s = CDS.sanitize_rel_path(seg, allow_remote_prefix=False)
         if s:
@@ -1087,16 +1187,23 @@ def run_local_drive_action(
 ) -> Dict[str, Any]:
     """在本机直接运行纯 Python Drive v3 同步（支持成员本机双向取放共享文件夹资产/产物）。"""
     _check_payload_fence(action, payload)
-    auth = auth_provider.export_vm_auth(force_refresh=False)
+    auth = auth_provider.local_auth(force_refresh=False)
     root_fid = str(payload.get("root_folder_id") or auth.get("root_folder_id") or "")
     client = CDS.DriveV3Client(
         access_token=str(auth["access_token"]),
+        quota_project=auth_provider.quota_project,
+        strict_paths=bool(payload.get("personal_root")),
         root_folder_id=root_fid,
         team_drive=str(auth.get("team_drive") or ""),
         token_provider=auth_provider.make_token_provider(),
         opener=opener or _LocalDriveOpener(auth_provider),
         max_workers=int(payload.get("max_workers") or CDS.DEFAULT_WORKERS),
     )
+    if not auth_provider._explicit_remote and not client.quota_project:
+        from .colab_drive_setup import select_project
+        quota, _, _ = select_project(client)
+        if not quota:
+            raise DriveAuthError("请先运行 labmon colab drive-setup 检查配额项目")
     if action == "pull":
         return CDS.action_pull(client, payload)
     if action == "push_ckpt":
@@ -1235,7 +1342,11 @@ def sync_remote_push_out(
 
 def _add_common_drive_args(ap: argparse.ArgumentParser) -> None:
     CL.add_colab_args(ap)
-    ap.add_argument("--remote", default=None, help="本机 rclone Drive 远端名（仅配一个时自动识别）")
+    ap.add_argument(
+        "--remote",
+        default=None,
+        help="本机独立 Drive-only rclone 远端名（远端 VM 同步必填，绝不向 VM 下发 Colab 登录令牌；仅 --local 本机操作省略时复用 Colab 登录）",
+    )
     ap.add_argument("--root-folder-id", default="", help="可选：覆盖 Drive 根目录文件夹 ID（用于访问原生共享文件夹）")
     ap.add_argument("--pool-root", default="", help="可选：共享池 Drive 根目录（与 --user 成对启用双端路径围栏）")
     ap.add_argument("--user", default="", help="可选：成员用户名（与 --pool-root 成对启用双端路径围栏）")
@@ -1254,6 +1365,7 @@ def build_drive_parser() -> argparse.ArgumentParser:
 
     p_pull = sub.add_parser("pull", help="从 Drive 拉取工作目录/资产并按 manifest 恢复最新完整断点")
     _add_common_drive_args(p_pull)
+    p_pull.add_argument("--pool", help="本机拉取时自动定位本人共享目录")
     p_pull.add_argument("--src", default="", help="Drive 源路径（如 pool/users/alice/projects/p1 或 pool/shared/datasets/ds.tar）")
     p_pull.add_argument("--dst", default="/content/work", help="目标工作目录（默认 /content/work）")
     p_pull.add_argument("--ckpt-remote", default="", help="可选：Drive 断点目录路径（须同时指定 --ckpt-dir）")
@@ -1278,6 +1390,30 @@ def build_drive_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _personal_pull(pid, payload, provider):
+    from . import client
+    try:
+        rows = client.call("GET", "/api/colab/pools", timeout=30)["pools"]
+    except (client.Failed, client.Unreachable):
+        raise DriveAuthError("无法获取本人目录，请检查看板登录") from None
+    drive = next((p.get("my_drive") for p in rows if p["pool_id"] == pid), None)
+    if not drive or drive.get("state") != "shared" or not drive.get("folder_id"):
+        raise DriveAuthError("个人目录尚未共享，请运行 labmon colab pools")
+    for key in ("remote_spec", "ckpt_remote_spec"):
+        raw = payload[key]
+        if not raw:
+            continue
+        rel = CDS.sanitize_rel_path(raw, allow_remote_prefix=False)
+        if not rel or raw.startswith(("/", "\\")) or CDS.strip_remote_name(raw) != raw:
+            raise CDS.DriveSyncError("请使用个人目录下的相对路径", kind="fence")
+        path = pool_user_path("pool", "self", rel)
+        payload[key] = "/".join(CDS.enforce_user_fence(path, pool_root="pool", user="self", write=False)[3:])
+    provider.checked_auth()
+    if provider.scope_level != "full":
+        raise DriveAuthError("跨账号拉取需要本机完整 Drive 授权，也可通过网页下载")
+    payload.update(personal_root=True, root_folder_id=drive["folder_id"])
+
+
 def drive_cli(
     argv: Sequence[str],
     *,
@@ -1288,7 +1424,8 @@ def drive_cli(
     """`labmon colab drive {pull, push-ckpt, push-out}` CLI 入口。"""
     ap = build_drive_parser()
     a = ap.parse_args(list(argv))
-    provider = auth_provider or DriveAuthProvider(remote=a.remote, root_folder_id=a.root_folder_id or None)
+    provider = auth_provider or DriveAuthProvider(remote=a.remote, root_folder_id=a.root_folder_id or None,
+                                                  credential_source=ColabCredentialSource(a.colab_bin))
 
     if a.action == "pull":
         if not a.src and not a.ckpt_remote:
@@ -1337,6 +1474,10 @@ def drive_cli(
         }
 
     try:
+        if act == "pull" and a.pool:
+            if not a.local or a.root_folder_id or a.pool_root or a.user:
+                ap.error("--pool 仅配合 --local 使用，由看板提供本人根目录")
+            _personal_pull(a.pool, payload, provider)
         if a.local:
             res = run_local_drive_action(act, payload, auth_provider=provider, opener=opener)
         else:

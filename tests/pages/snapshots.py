@@ -2816,7 +2816,16 @@ def overview_colab():
             "rescue_until": None,
             "rescue_hard_until": None,
             "supply_alert": None,
-            "provider_info": {"online": True, "reconciled": True, "last_seen": NOW - 12, "configured": True, "guard_version": 1, "sessions_complete": True},
+            "provider_info": {
+                "online": True, "reconciled": True, "last_seen": NOW - 12, "configured": True, "guard_version": 1, "sessions_complete": True,
+                "drive_scope_level": "full", "drive_share_ready": True, "drive_setup_code": "ready",
+                "drive_checked_at": NOW - 12, "drive_share_protocol": 1,
+            },
+            "drive_scope_level": "full",
+            "drive_share_ready": True,
+            "drive_setup_code": "ready",
+            "drive_checked_at": NOW - 12,
+            "drive_share_protocol": 1,
             "warm_cards_count": 1,
             "warm_cards": [
                 {
@@ -2992,7 +3001,16 @@ def overview_colab():
             "lots": [{"cu": 42.0, "exp": NOW + 40 * 86400, "exp_date": "2027-01-25", "pre": False}],
             "next_lot": {"cu": 42.0, "exp": NOW + 40 * 86400, "exp_date": "2027-01-25", "pre": False},
             "provider_online": False,
-            "provider_info": {"online": False, "reconciled": False, "last_seen": None, "configured": False},
+            "provider_info": {
+                "online": False, "reconciled": False, "last_seen": None, "configured": False,
+                "drive_scope_level": "none", "drive_share_ready": False, "drive_setup_code": "provider_offline",
+                "drive_checked_at": None, "drive_share_protocol": 1,
+            },
+            "drive_scope_level": "none",
+            "drive_share_ready": False,
+            "drive_setup_code": "provider_offline",
+            "drive_checked_at": None,
+            "drive_share_protocol": 1,
             "warm_cards_count": 0,
             "warm_cards": [],
             "adoptable_sessions_count": 0,
@@ -3049,7 +3067,20 @@ def overview_colab():
             "expire_at": None,
             "effective_expire_at": "2027-02-10",
             "provider_online": True,
-            "provider_info": {"online": True, "reconciled": True, "last_seen": NOW - 30},
+            "provider_info": {
+                "online": True, "reconciled": True, "last_seen": NOW - 30,
+                "drive_scope_level": "app_only", "drive_share_ready": True, "drive_setup_code": "ready",
+                "drive_checked_at": NOW - 30, "drive_share_protocol": 1,
+            },
+            "drive_scope_level": "app_only",
+            "drive_share_ready": True,
+            "drive_setup_code": "ready",
+            "drive_checked_at": NOW - 30,
+            "drive_share_protocol": 1,
+            "my_drive": {
+                "state": "shared", "can_fetch": None, "error_code": None, "updated_at": NOW - 300,
+                "folder_id": None, "webViewLink": None,
+            },
             "warm_cards_count": 0,
             "warm_cards": [],
             "adoptable_sessions_count": 0,
@@ -3083,6 +3114,7 @@ def overview_colab():
             "cu_summary": {"pool_id": "colab:carol", "estimated": True, "total_cu": 25.5, "by_user": {"carol": {"total": 18.0}, "boss": {"total": 7.5}}, "rows": []},
         },
     ]
+    d["colab_invitation_count"] = 0
     d["_colab_series"] = {
         "colab:boss": {rk: colab_pool_series("colab:boss", rk, members=("boss", "amy", "bob"), now=NOW) for rk in ("24h", "7d", "30d")},
         "colab:amy": {rk: colab_pool_series("colab:amy", rk, members=("amy",), now=NOW) for rk in ("24h", "7d", "30d")},
@@ -3228,6 +3260,7 @@ def overview_colab_guard():
         p_member_off.pop(owner_key, None)
 
     d["colab_pools"] = [p_rescue, p_offline, p_reconcile, p_member_off]
+    d["colab_invitation_count"] = 0
     d["_colab_series"] = {
         p["pool_id"]: {rk: colab_pool_series(p["pool_id"], rk, members=tuple(p["members"]), now=NOW) for rk in ("24h", "7d", "30d")}
         for p in d["colab_pools"]
@@ -3259,13 +3292,154 @@ def overview_colab_guard():
     return d
 
 
+def overview_colab_invite():
+    """#1216：Colab 池邀请确认、接受填邮箱、三分区成员管理、双后端分级授权与共享状态合成预览快照。"""
+    import copy
+    d = overview_colab()
+    base_boss = copy.deepcopy(d["colab_pools"][0])
+    base_carol = copy.deepcopy(d["colab_pools"][2])
+
+    p_boss = copy.deepcopy(base_boss)
+    p_boss["members"] = ["boss", "amy", "bob", "claire"]
+    p_boss["member_weights"] = {"boss": 2.0, "amy": 1.0, "bob": 0.5, "claire": 1.0}
+
+    p_app = copy.deepcopy(base_boss)
+    p_app.update({
+        "pool_id": "colab:alice",
+        "owner": "boss",
+        "label": "Boss 精简授权池",
+        "members": ["boss", "amy"],
+        "member_weights": {"boss": 1.0, "amy": 1.0},
+        "drive_scope_level": "app_only",
+        "drive_share_ready": True,
+        "drive_setup_code": "ready",
+        "drive_checked_at": NOW - 45,
+        "drive_share_protocol": 1,
+        "provider_info": {
+            "online": True, "reconciled": True, "last_seen": NOW - 45, "configured": True,
+            "guard_version": 1, "sessions_complete": True,
+            "drive_scope_level": "app_only", "drive_share_ready": True, "drive_setup_code": "ready",
+            "drive_checked_at": NOW - 45, "drive_share_protocol": 1,
+        },
+        "warm_cards_count": 0,
+        "warm_cards": [],
+        "waiting": [],
+        "waiting_total": 0,
+        "grab_summary": {"waiting": 0, "submitting": 0, "paused": 0, "attention": 0},
+        "grab_attention": None,
+    })
+
+    p_legacy = copy.deepcopy(p_app)
+    p_legacy.update({
+        "pool_id": "colab:legacy",
+        "label": "Boss 旧版供给端池",
+        "drive_scope_level": "none",
+        "drive_share_ready": False,
+        "drive_setup_code": "upgrade_required",
+        "drive_checked_at": NOW - 120,
+        "drive_share_protocol": 0,
+        "provider_info": {
+            "online": True, "reconciled": True, "last_seen": NOW - 120, "configured": True,
+            "guard_version": 1, "sessions_complete": True,
+            "drive_scope_level": "none", "drive_share_ready": False, "drive_setup_code": "upgrade_required",
+            "drive_checked_at": NOW - 120, "drive_share_protocol": 0,
+        },
+    })
+
+    p_shared = copy.deepcopy(base_carol)
+    p_shared.update({
+        "pool_id": "colab:carol",
+        "owner": "carol",
+        "label": "Carol 协作共享池",
+        "is_owner": False,
+        "drive_scope_level": "full",
+        "drive_share_ready": True,
+        "drive_setup_code": "ready",
+        "drive_checked_at": NOW - 20,
+        "drive_share_protocol": 1,
+        "my_drive": {
+            "state": "shared", "can_fetch": None, "error_code": None, "updated_at": NOW - 600,
+            "folder_id": "fld-carol-boss-1",
+            "webViewLink": "https://drive.google.com/drive/folders/fld-carol-boss-1",
+        },
+    })
+
+    p_need_email = copy.deepcopy(p_shared)
+    p_need_email.update({
+        "pool_id": "colab:frank",
+        "owner": "frank",
+        "label": "Frank 缺邮箱池",
+        "members": ["frank", "boss"],
+        "my_drive": {
+            "state": "needs_email", "can_fetch": False, "error_code": "needs_email", "updated_at": NOW - 300,
+            "folder_id": None, "webViewLink": None,
+        },
+    })
+
+    p_grant_fail = copy.deepcopy(p_shared)
+    p_grant_fail.update({
+        "pool_id": "colab:grace",
+        "owner": "grace",
+        "label": "Grace 共享异常池",
+        "members": ["grace", "boss"],
+        "drive_scope_level": "app_only",
+        "my_drive": {
+            "state": "grant_failed", "can_fetch": False, "error_code": "recipient_invalid", "updated_at": NOW - 120,
+            "folder_id": None, "webViewLink": None,
+        },
+    })
+
+    d["colab_pools"] = [p_boss, p_app, p_legacy, p_shared, p_need_email, p_grant_fail]
+    d["colab_invitation_count"] = 2
+    d["_google_email"] = "boss@example.test"
+    d["_colab_invitations"] = [
+        {"invite_id": "inv-501", "pool_id": "colab:dave", "label": "Dave 共享 A100 池", "invited_at": NOW - 900, "status": "pending"},
+        {"invite_id": "inv-502", "pool_id": "colab:erin", "label": "Erin 视觉训练池", "invited_at": NOW - 3600, "status": "pending"},
+    ]
+    d["_colab_members"] = {
+        "colab:boss": {
+            "ok": True,
+            "pool_id": "colab:boss",
+            "owner": "boss",
+            "is_owner": True,
+            "read_only": False,
+            "drive_share_ready": True,
+            "drive_scope_level": "full",
+            "drive_setup_code": "ready",
+            "drive_checked_at": NOW - 15,
+            "drive_share_protocol": 1,
+            "active": [
+                {"user": "boss", "role": "owner", "weight": 2.0, "joined_at": NOW - 86400 * 30, "google_email": "boss@example.test", "drive_share": None},
+                {"user": "amy", "role": "member", "weight": 1.0, "joined_at": NOW - 86400 * 10, "google_email": "amy@example.test",
+                 "drive_share": {"state": "shared", "can_fetch": None, "error_code": None, "updated_at": NOW - 3600, "can_retry": False}},
+                {"user": "bob", "role": "member", "weight": 0.5, "joined_at": NOW - 86400 * 5, "google_email": "bob@example.test",
+                 "drive_share": {"state": "grant_failed", "can_fetch": False, "error_code": "recipient_invalid", "updated_at": NOW - 180, "can_retry": True}},
+                {"user": "claire", "role": "member", "weight": 1.0, "joined_at": NOW - 86400 * 2, "google_email": None,
+                 "drive_share": {"state": "needs_email", "can_fetch": False, "error_code": "needs_email", "updated_at": NOW - 120, "can_retry": False}},
+            ],
+            "pending": [
+                {"invite_id": "inv-601", "user": "helen", "invited_at": NOW - 720, "status": "pending"},
+            ],
+            "revocations": [
+                {"user": "ivan", "drive_share": {"state": "revoke_failed", "error_code": "rate_limited", "updated_at": NOW - 300, "can_retry": True}},
+                {"user": "judy", "drive_share": {"state": "revoked", "error_code": "external_access", "updated_at": NOW - 900, "can_retry": False}},
+            ],
+        },
+    }
+    d["_colab_series"] = {
+        p["pool_id"]: {rk: colab_pool_series(p["pool_id"], rk, members=tuple(p["members"]), now=NOW) for rk in ("24h", "7d", "30d")}
+        for p in d["colab_pools"]
+    }
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
          "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
-         "overview_colab": overview_colab, "overview_colab_guard": overview_colab_guard,
+         "overview_colab": overview_colab, "overview_colab_guard": overview_colab_guard, "overview_colab_invite": overview_colab_invite,
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,

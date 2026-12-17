@@ -279,6 +279,11 @@ def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
         "targets_text": targets_text,
         "require_drive_sync": req_drive,
         "members_count": members_count,
+        **{k: pool[k] for k in ("drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at",
+                                "drive_share_protocol") if k in pool},
+        **({"my_drive": {k: v for k, v in _as_mapping(pool.get("my_drive")).items()
+                         if k in ("state", "folder_id", "webViewLink", "can_fetch", "error_code", "can_retry")}}
+           if "my_drive" in pool else {}),
     }
 
 

@@ -42,6 +42,7 @@ from .colab_pool.model import (
     GRAB_STOP_ALERT_STREAK, GRAB_LAUNCH_FAIL_TRIP,
 )
 from .colab_pool.pools import (
+    accept_invite, decline_invite, withdraw_invite, invitations, leave_pool, retry_share,
     ensure_migrated, ensure_pool, get_pool, is_owner, is_member, need_pool_member, need_pool_owner, user_pool_ids,
     list_pools_for_user, can_manage_weights, update_pool_config, add_member, remove_member, user_delete_block_reason,
     remove_user_memberships, get_provider_state, save_drive_summary, cu_ledger, pool_host_summary,
@@ -65,7 +66,7 @@ from .colab_pool.leases import (
     dispatch_pool_lease_reset,
 )
 from .colab_pool.views import (
-    strip_materialized_lanes, project_lanes_and_jobs, filter_project_snapshot_for_viewer, waits_deps_overlay,
+    member_management, attach_my_drive, strip_materialized_lanes, project_lanes_and_jobs, filter_project_snapshot_for_viewer, waits_deps_overlay,
     waits_project_snapshot_overlay, COLAB_SERIES_RANGES, colab_pool_series, overview_pools_for_user, attach_pool_waiting,
     viewer_pools_sig, colab_pools_sig, get_pool_host_view,
 )
@@ -75,6 +76,7 @@ from .colab_pool.grab import (
 )
 
 __all__ = (
+    "accept_invite", "decline_invite", "withdraw_invite", "invitations", "leave_pool", "retry_share", "member_management", "attach_my_drive",
     "annotations", "Any", "Callable", "DB", "FG", "GIB", "Iterable", "LS", "Mapping", "PJ", "Path", "Sequence", "TYPE_CHECKING",
     "WOPS", "WP", "cast", "copy", "file_sig", "hashlib", "json", "load_json", "log_events", "math", "os", "random",
     "re", "read_rows_since", "secrets", "sqlite3", "state_dir", "threading", "util", "uuid", "COLAB_POOL_PREFIX",

@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from labmon import agent, ephemeral, service, store
 from labmon.colab_pool import guard, leases, model, provider
+from tests.fixtures import join_colab_pool
 from tests.sizes import SmallTest, MediumTest
 from tests.test_colab_host import T0, _seed_pool_env, _seed_created_card, _sample
 
@@ -114,7 +115,7 @@ class SupplyTest(MediumTest):
         from labmon import colabpool, users
         from tests.test_colab_host import _ident
         alice, bob = _ident("alice"), _ident("bob")
-        colabpool.add_member(self.pid, "bob", who=alice, t=T0)
+        join_colab_pool(self.pid, "bob", who=alice, t=T0)
         _seed_created_card(self.pid, self.name)
         for viewer in (alice, bob, bob, alice):
             view = colabpool.get_pool_host_view(self.pid, who=viewer, t=T0 + 182)

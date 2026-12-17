@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -16,6 +17,7 @@ from .. import util
 from ..records import log_events
 from ..state import file_sig, load_json
 
+from . import sharing
 from .guard import guard_view, provider_health
 from .model import (
     DEFAULT_CONCURRENCY_MODE, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
@@ -341,6 +343,7 @@ def _row_to_pool(
         "require_drive_sync": raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None,
         "effective_require_drive_sync": _pool_requires_drive_sync_from_ps(raw_ps),
         "provider_state": exposed_ps,
+        **sharing.capabilities(host_summary["provider_info"]),
         "host_summary": host_summary,
         "drive_summary": drive_sum,
         "queues_count": int(q_cnt[0]) if q_cnt else 0,
@@ -414,6 +417,7 @@ def _virtual_default_pool(
         "created_at": 0.0,
         "updated_at": 0.0,
     }
+    out.update(sharing.capabilities(out["host_summary"]["provider_info"]))
     if include_ledger:
         out["cu_summary"] = _empty_cu_ledger(pid)
     return out
@@ -717,44 +721,125 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
     return res
 
 
-def add_member(pool_id: str, member: str, *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
-    """向 Colab 池添加互信成员（仅池主可操作，支持任意多位成员、无 2 人上限，#1169）。"""
+def add_member(pool_id: str, member: str, *, who, t=None) -> dict[str, Any]:
+    """仅发邀请，重复提交返回同一标识。"""
+    from .. import users as U
     ensure_migrated()
     pid = need_pool_owner(pool_id, who)
+    if not who:
+        raise ColabPoolError(403, _DENIED_MSG)
     if not isinstance(member, str) or not USER_ID_RE.fullmatch(member.strip()):
-        raise ColabPoolError(400, f"成员账号名不合法：{member!r}")
-    from .. import users as U
-    acc = U.account(member.strip())
-    if acc is None:
-        raise ColabPoolError(404, f"找不到看板账号 {member.strip()}")
-    canon_member = acc["name"]
-    owner = colab_pool_owner(pid)
-    assert owner is not None
-    now = util.now() if t is None else float(t)
-    actor = _actor_name(who) or _canonical_user(owner)
+        raise ColabPoolError(400, "成员账号名不合法")
+    now = util.now() if t is None else t
+    with U._edit(write=False) as d:
+        name = U._key(d["users"], member.strip())
+        owner = U._key(d["users"], colab_pool_owner(pid) or "")
+        if not name or not owner:
+            raise ColabPoolError(404, "找不到看板账号")
+        with DB.colab_write_tx("邀请 Colab 池成员") as conn:
+            _ensure_pool_row_in_tx(conn, owner, t=now)
+            if _is_member_in_conn(conn, pid, name):
+                raise ColabPoolError(409, "已经是正式成员")
+            cur = conn.execute("INSERT OR IGNORE INTO colab_pool_invites VALUES(?,?,?,?,?)",
+                               (secrets.token_hex(16), pid, name, owner, now))
+            if cur.rowcount:
+                DB.colab_bump_gen(conn)
+            iid, = conn.execute("SELECT invite_id FROM colab_pool_invites WHERE pool_id=? AND user=?", (pid, name)).fetchone()
+    if cur.rowcount:
+        log_events([{"kind": "pool", "host": pid, "who": owner, "msg": "已发出 Colab 池邀请"}])
+    return dict(invite_id=iid, pool_id=pid, user=name, status="pending")
 
-    with DB.colab_write_tx("添加 Colab 池成员") as conn:
-        _ensure_pool_row_in_tx(conn, owner, t=now)
-        exists = conn.execute(
-            "SELECT 1 FROM colab_pool_members WHERE pool_id = ? AND LOWER(user) = ?",
-            (pid, canon_member.lower()),
-        ).fetchone()
-        if exists is None:
-            conn.execute(
-                "INSERT INTO colab_pool_members(pool_id, user, role, added_at, added_by) "
-                "VALUES (?, ?, 'member', ?, ?)",
-                (pid, canon_member, now, actor),
-            )
-            conn.execute(
-                "UPDATE colab_pools SET members_ver = members_ver + 1, updated_at = ? WHERE pool_id = ?",
-                (now, pid),
-            )
-            DB.colab_bump_gen(conn)
-        row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
-        assert row is not None
-        res = _row_to_pool(conn, row, for_viewer=who)
-    log_events([{"kind": "pool", "host": pid, "who": actor, "msg": f"{actor} 将 {canon_member} 加入 Colab 池 {pid}"}])
-    return res
+
+def invitations(who) -> list[dict]:
+    with DB.colab_read_conn() as conn:
+        if conn is None or not DB._has_table(conn, "colab_pool_invites"):
+            return []
+        return [dict(invite_id=i, pool_id=p, label=label, invited_at=t, status="pending")
+                for i, p, label, t in conn.execute("""SELECT invite_id,pool_id,label,i.created_at FROM colab_pool_invites i
+                    JOIN colab_pools USING(pool_id) WHERE i.user=? ORDER BY i.created_at""", (_actor_name(who),))]
+
+
+def _take_invite(conn, pid, iid, name):
+    row = conn.execute("SELECT user,invited_by FROM colab_pool_invites WHERE pool_id=? AND invite_id=?", (pid, iid)).fetchone()
+    if not row:
+        raise ColabPoolError(409, "邀请已经结束")
+    if name is not None and row[0].lower() != name.lower():
+        raise ColabPoolError(403, _DENIED_MSG)
+    conn.execute("DELETE FROM colab_pool_invites WHERE invite_id=?", (iid,))
+    DB.colab_bump_gen(conn)
+    return row
+
+
+def accept_invite(pool_id, invite_id, *, who, google_email=None, t=None):
+    from .. import users as U
+    pid = canonical_pool_id(pool_id)
+    now = util.now() if t is None else t
+    with U._edit(write=False) as d:
+        name = U._key(d["users"], _actor_name(who) or "")
+        if not name:
+            raise ColabPoolError(403, _DENIED_MSG)
+        with DB.colab_write_tx("确认加入 Colab 池") as conn:
+            if not invite_id:
+                raise ColabPoolError(400, "缺少邀请标识")
+            done = conn.execute("""SELECT state FROM colab_drive_shares WHERE pool_id=? AND user=?
+                                   AND accepted_invite=?""", (pid, name, invite_id)).fetchone()
+            joined = not done
+            if joined:
+                _, actor = _take_invite(conn, pid, invite_id, name)
+                if google_email is None:
+                    row = conn.execute("SELECT google_email FROM account_google WHERE user=?", (name,)).fetchone()
+                    google_email = row[0] if row else None
+                try:
+                    email = U.normalize_google_email(google_email)
+                except U.Denied:
+                    email = None
+                if not email:
+                    raise ColabPoolError(400, "请填写有效的 Google 邮箱")
+                U._save_google_email(conn, name, email, now)
+                conn.execute("INSERT INTO colab_pool_members(pool_id,user,role,added_at,added_by) VALUES(?,?,'member',?,?)",
+                             (pid, name, now, actor))
+                conn.execute("UPDATE colab_pools SET members_ver=members_ver+1,updated_at=? WHERE pool_id=?", (now, pid))
+                sharing.set_share_target_in_tx(conn, pid, name, email, now, accepted=invite_id)
+                done = conn.execute("SELECT state FROM colab_drive_shares WHERE pool_id=? AND user=?", (pid, name)).fetchone()
+    if joined:
+        log_events([{"kind": "pool", "host": pid, "who": name, "msg": "已接受 Colab 池邀请"}])
+    return dict(ok=True, pool_id=pid, membership="active", drive_share=dict(state=done[0]))
+
+
+def decline_invite(pool_id, invite_id, *, who):
+    pid = canonical_pool_id(pool_id)
+    with DB.colab_write_tx("拒绝 Colab 池邀请") as conn:
+        _take_invite(conn, pid, invite_id, _actor_name(who) or "")
+    log_events([{"kind": "pool", "host": pid, "who": _actor_name(who), "msg": "已拒绝 Colab 池邀请"}])
+    return {"ok": True}
+
+
+def withdraw_invite(pool_id, invite_id, *, who):
+    pid = need_pool_owner(pool_id, who)
+    with DB.colab_write_tx("撤回 Colab 池邀请") as conn:
+        _take_invite(conn, pid, invite_id, None)
+    log_events([{"kind": "pool", "host": pid, "who": _actor_name(who), "msg": "已撤回 Colab 池邀请"}])
+    return {"ok": True}
+
+
+def retry_share(pool_id, member, *, who):
+    pid = need_pool_owner(pool_id, who)
+    with DB.colab_write_tx("重试目录授权") as conn:
+        return sharing.retry_share(conn, pid, member, util.now())
+
+
+def leave_pool(pool_id, *, who):
+    pid = need_pool_member(pool_id, who)
+    name = _actor_name(who) or ""
+    if is_owner(pid, who):
+        raise ColabPoolError(409, "池主不能退出自己的池")
+    now = util.now()
+    with DB.colab_write_tx("退出 Colab 池") as conn:
+        _require_member_in_tx(conn, pid, who)
+        _, targets = _revoke_member_in_tx(conn, pid, name.lower(), now)
+    _notify_stop_targets(targets, actor=name, now=now)
+    log_events([{"kind": "pool", "host": pid, "who": name, "msg": "已退出 Colab 池"}])
+    return {"ok": True}
 
 
 def _revoke_member_in_tx(
@@ -771,6 +856,8 @@ def _revoke_member_in_tx(
         (pool_id, target_lower),
     )
     removed = cur.rowcount > 0
+    if removed:
+        sharing.set_share_target_in_tx(conn, pool_id, target_lower, None, now, leaving=True)
     # 取消该成员待跑/待核验任务，并清除已处于 stopping 任务的 requeue 标记防退出后回排队
     c_q = conn.execute(
         "UPDATE colab_jobs SET status = 'killed', rc = 143, end_ts = ?, requeue_on_stop = 0, "
@@ -894,6 +981,11 @@ def _pool_unfinished_reason_in_conn(conn: sqlite3.Connection, pool_id: str, now:
         (pool_id,),
     ).fetchall()
     parts: list[str] = []
+    if DB._has_table(conn, "colab_drive_shares") and conn.execute(
+        "SELECT 1 FROM colab_drive_shares WHERE pool_id=? AND (managed_permission=1 OR op_id IS NOT NULL OR uncertain_email IS NOT NULL OR state='revoke_failed')",
+        (pool_id,),
+    ).fetchone():
+        parts.append("请先移出成员并等待 Drive 撤权完成")
     if lrows:
         hs = "、".join(sorted({f"{r[0]}({r[1]})" for r in lrows}))
         parts.append(f"仍有活跃/释放中卡槽租约（{hs}）")
@@ -937,12 +1029,22 @@ def remove_user_memberships(user: str) -> None:
         for (opid,) in other_pools:
             _rem, st = _revoke_member_in_tx(conn, str(opid), uname.lower(), now)
             stop_targets.extend(st)
+        conn.execute("DELETE FROM account_google WHERE user=?", (uname,))
+        conn.execute("DELETE FROM colab_pool_invites WHERE user=? OR pool_id=?", (uname, pid))
+        conn.execute("UPDATE colab_drive_shares SET retired=1 WHERE user=?", (uname,))
+        # 池主注销后只留目录隔离标记，不能让同名池重新投递旧任务。
+        conn.execute("""UPDATE colab_drive_shares SET retired=1, desired_email=NULL, granted_email=NULL,
+                     accepted_invite=NULL, state='revoked', next_retry_at=NULL, permission_id=NULL,
+                     error_code=NULL WHERE pool_id=?""", (pid,))
         # 清理自有空池定义与已结束租约；colab_attempts 与 colab_cu_ledger 独立保留不级联销毁
         conn.execute("DELETE FROM colab_leases WHERE pool_id = ? AND state IN ('released', 'expired')", (pid,))
         conn.execute("DELETE FROM colab_queues WHERE pool_id = ?", (pid,))
         conn.execute("DELETE FROM colab_pool_members WHERE LOWER(user) = ? OR pool_id = ?", (uname.lower(), pid))
         conn.execute("DELETE FROM colab_pools WHERE pool_id = ?", (pid,))
         DB.colab_bump_gen(conn)
+    from .. import agent
+    if agent.provider_token_info(pid):
+        agent.revoke_provider_token(pid, by=uname)
     _notify_stop_targets(stop_targets, actor=uname, now=now)
     # 仅主节点执行旧文件清理
     if LS.primary():
@@ -1129,6 +1231,7 @@ def pool_host_summary(
     return {
         **guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_viewer_owner),
         "provider_info": {
+            **sharing.capabilities(pstat),
             "guard_version": pstat.get("guard_version") or 0,
             "sessions_complete": bool(pstat.get("sessions_complete")),
             "online": bool(pstat["online"]),

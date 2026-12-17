@@ -1,6 +1,13 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, sessWinOpen: false, av: null, cliOs: null, tokOpen: false};
+const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, sessWinOpen: false, av: null, cliOs: null, tokOpen: false};
+function accClearSensitive() {
+  ACC.googleEmail = null;
+  ACC.googleEmailUser = null;
+  delete ACC.at.googleEmail;
+  delete ACC.loadError.googleEmail;
+  if (typeof colabClearSensitive === "function") colabClearSensitive();
+}
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
@@ -20,6 +27,10 @@ function accLeave(r) {
   if (!directory) { delete ACC.at.users; }
   if (r.kind !== "me" && !colabView) {
     delete ACC.at.me;
+    delete ACC.at.googleEmail;
+    delete ACC.loadError.googleEmail;
+    ACC.googleEmail = null;
+    ACC.googleEmailUser = null;
     ACC.tokOpen = false;
     ACC.sessWinOpen = false;
   }
@@ -29,21 +40,57 @@ const accLan = () => ME?.entry === "lan";
 // 账号列表读不了的那句：公网入口的提示不标红、不给重试
 const accErr = (e, retry = true) => !e ? "" : e === ACC_LAN ? `<p class="sm mut">${esc(e)}</p>`
   : `<p class="rn-err">${esc(e)}${retry ? ' <button class="lnk" data-acc="reload">重试</button>' : ""}</p>`;
-async function accLoad(k) {                            // k：me、users
+function accSyncGoogleEmailInputs(ge) {
+  if (!ge || !POP) return;
+  if ((POP.k === "colab-inv-accept" || POP.k === "acc-gemail") && !POP.touched) {
+    const curDraft = String(POP.draft?.ge || "").trim();
+    const inp = /** @type {HTMLInputElement | null} */ (document.getElementById(POP.k === "colab-inv-accept" ? "cbinv-ge" : "acge"));
+    const curVal = inp ? String(inp.value || "").trim() : "";
+    if (!curDraft && !curVal) {
+      POP.draft = {...(POP.draft || {}), ge};
+      if (inp) inp.value = ge;
+    }
+  }
+}
+async function accLoad(k) {                            // k：me、users、googleEmail
   if (ACC.load[k]) return;
   ACC.at[k] = Date.now();
   if (k === "users" && !accLan()) { ACC.users = null; ACC.loadError.users = ACC_LAN; return; }   // 公网入口没有 /api/users（#17）：不发请求，直接说
+  if (k === "googleEmail" && (!LIVE || !ME?.account)) { ACC.googleEmail = null; ACC.googleEmailUser = null; ACC.loadError.googleEmail = null; return; }
+  const reqUser = ME?.name || null;
   ACC.load[k] = true;
   try {
-    const r = await api(k === "me" ? "api/me" : "api/users", {cache: "no-store"}, {retry: true}), j = await r.json().catch(() => ({}));
+    const path = k === "me" ? "api/me" : k === "googleEmail" ? "api/account/google-email" : "api/users";
+    const r = await api(path, {cache: "no-store"}, {retry: true}), j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-    ACC[k] = j;
-    if (k === "me") {
-      ME = j;                            // 角色变了（被撤了管理员）：侧栏、按钮跟着变
-      if (j.colab && (colabHasData(j.colab) || D.my_colab)) D.my_colab = j.colab;
+    if (k === "googleEmail") {
+      if (ME?.name === reqUser) {
+        ACC.googleEmail = {google_email: j.google_email || null, revision: Number(j.revision || 0)};
+        ACC.googleEmailUser = reqUser;
+        ACC.loadError.googleEmail = null;
+        if (ACC.googleEmail.google_email) accSyncGoogleEmailInputs(ACC.googleEmail.google_email);
+      }
+    } else {
+      ACC[k] = j;
+      if (k === "me") {
+        const switched = !!(ME?.name && j.name && ME.name !== j.name);
+        ME = j;                            // 角色变了（被撤了管理员）：侧栏、按钮跟着变
+        if (switched) accClearSensitive();
+        if (j.colab && (colabHasData(j.colab) || D.my_colab)) D.my_colab = j.colab;
+      }
+      ACC.loadError[k] = null;
     }
-    ACC.loadError[k] = null;
-  } catch (e) { ACC[k] = null; ACC.loadError[k] = "读不了：" + (e.message || e); }
+  } catch (e) {
+    if (k === "googleEmail") {
+      if (ME?.name === reqUser) {
+        ACC.googleEmail = null;
+        ACC.googleEmailUser = reqUser;
+        ACC.loadError.googleEmail = "读不了：" + (e.message || e);
+      }
+    } else {
+      ACC[k] = null; ACC.loadError[k] = "读不了：" + (e.message || e);
+    }
+  }
   ACC.load[k] = false;
   render(false);
 }
@@ -150,6 +197,42 @@ function avatarPickFile(file) {
 async function accAct(act, d = {}) {
   const v = id => document.getElementById(id)?.value || "", n = d.n;
   if (act === "reload") return accLoad("users");
+  if (act === "gemail-reload") return accLoad("googleEmail");
+  if (act === "open-gemail") {
+    const curGe = (ACC.googleEmailUser === ME?.name ? ACC.googleEmail?.google_email : "") || "";
+    popToggle("acc-gemail", ME.name, {route: location.hash, trigger: "open-gemail", draft: {ge: curGe}});
+    ACC.show = ACC.err = ACC.msg = null;
+    FFOCUS = POP ? "acge" : "open-gemail";
+    return render(false);
+  }
+  if (act === "gemail" && popIs("acc-gemail", ME.name)) {
+    document.activeElement?.blur();
+    const raw = String(POP.draft?.ge ?? v("acge")).trim();
+    if (!raw) {
+      const hasCur = !!(ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email);
+      ACC.err = {k: "pop", m: hasCur ? "请填写新的 Google 邮箱；如需清空，请点右侧「清空」按钮确认" : "请填写有效的 Google 邮箱"};
+      return render(false);
+    }
+    return accPost("account/google-email", {google_email: raw}, "gemail", "googleEmail", j => {
+      ACC.googleEmail = {google_email: j.google_email || null, revision: Number(j.revision || 0)};
+      ACC.googleEmailUser = ME?.name || null;
+      const aff = Number(j.affected_pools || 0);
+      ACC.msg = {k: "gemail", m: aff > 0 ? `已保存 Google 邮箱，正在同步更新 ${aff} 个 Colab 池的目录共享` : "已保存 Google 邮箱"};
+      if (typeof colabEnsureLive === "function") colabEnsureLive(true);
+      poll();
+    });
+  }
+  if (act === "gemail-rm") { popToggle("acc-gemailrm", ME.name); ACC.err = null; return render(false); }
+  if (act === "gemail-rmgo" && popIs("acc-gemailrm", ME.name)) {
+    return accPost("account/google-email", {google_email: null}, "gemail", "googleEmail", j => {
+      ACC.googleEmail = {google_email: null, revision: Number(j.revision || 0)};
+      ACC.googleEmailUser = ME?.name || null;
+      const aff = Number(j.affected_pools || 0);
+      ACC.msg = {k: "gemail", m: aff > 0 ? `已清空 Google 邮箱，正在撤销 ${aff} 个 Colab 池的托管共享（算力资格与历史文件保留）` : "已清空 Google 邮箱"};
+      if (typeof colabEnsureLive === "function") colabEnsureLive(true);
+      poll();
+    });
+  }
   if (act === "open-onboard") {
     popToggle("acc-onboard", n, {route: location.hash, trigger: "open-onboard",
       draft: {un: /^[a-z][a-z0-9._-]{0,31}$/i.test(n) ? n : ""}});
@@ -248,7 +331,7 @@ async function accAct(act, d = {}) {
     return accPost("push", {push: k, [k]: conf}, "push", "me", j => syncMyPush(j.push));
   }
   if (act === "showx") { ACC.show = null; return render(false); }
-  if (act === "out") { await postJSON("api/logout", {}).catch(() => null); return toLogin(); }
+  if (act === "out") { accClearSensitive(); await postJSON("api/logout", {}).catch(() => null); return toLogin(); }
   if (act === "pw" && popIs("acc-pw", ME.name)) {
     document.activeElement?.blur();
     if (!v("acpo") || !v("acpn")) { ACC.err = {k: "pop", m: "原口令、新口令都要填"}; return render(false); }
@@ -1009,21 +1092,18 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     const label = String(opts?.poolLabel || "").trim();
     const labelPart = label && label !== pid ? `（${label}）` : "";
     const poolRoot = String(opts?.poolRoot || "").trim();
-    const rootShow = poolRoot || "<池目录>";
-    const driveHint = poolRoot
-      ? `如启用，本池 Google Drive 根目录为 \`${poolRoot}\`，请一并核对本机 \`rclone\` 远端名`
-      : "如启用，请与我确认本机 `rclone` 远端名与共享池 Drive 根目录（如 `labmon_pool`）";
-    const installExtra = poolRoot
-      ? `（启用 Drive 同步时加上 \`--drive-remote <远端名> --pool-root ${poolRoot}\`，注意这两个参数仅用于本机刷新短寿命 token 与周期查池空间摘要，不会自动开启收尾保护也不会自动上传产物）`
-      : "（启用 Drive 同步时加上 `--drive-remote <远端名> --pool-root <池目录>`，注意这两个参数仅用于本机刷新短寿命 token 与周期查池空间摘要，不会自动开启收尾保护也不会自动上传产物）";
+    const rootShow = poolRoot || "labmon_pool";
+    const driveSetupCmd = poolRoot
+      ? `labmon colab drive-setup --pool ${pid} --pool-root ${poolRoot} --json`
+      : `labmon colab drive-setup --pool ${pid} --json`;
     return [
       `请帮我把个人 Google Colab 供给端接入 labmon 看板${urlPart}，目标 Colab 池为 \`${pid}\`${labelPart}：`,
       "",
       `1. 更新命令行与 skill：先运行 \`labmon update\` 确认本机命令行与 \`lab-experiments\` skill 为最新版（若尚未安装或未登录，先帮我安装${caPart}并停下来让我本人在终端运行 \`labmon login\`）；然后读已安装的 \`lab-experiments\` skill（\`SKILL.md\` 与 \`colab.md\`）。`,
       "2. 检测并安装 `google-colab-cli`：检查本机是否已有 `colab` 命令，缺失时按当前操作系统帮我安装 `google-colab-cli`，并停下来引导我本人完成一次 Google OAuth 登录（`colab login`）；绝不要向我索要 Google 账号密码或 OAuth 凭据。",
-      `3. 可选确认 Google Drive 同步完整链路：向我确认是否需要启用 Google Drive 同步（${driveHint}；仅在本机刷短寿命访问令牌，严禁在 Colab VM 内运行 \`rclone\` 或导出 \`refresh_token\`）。若启用，请同步说明并按完整三环落实：① 供给端配 \`--drive-remote\` / \`--pool-root\`（仅本机刷短时 token 与查池空间）；② 池端开启收尾同步保护（在看板 \`#/colab\` 本池「编辑」→「高级策略」勾选「切单/释卡前要求确认 Google Drive 同步完成」并保存，或经已登录池主会话调用 \`POST /api/colab/pools/${pid}/config\` 传入 \`{"require_drive_sync": true}\`）；③ 任务/实验侧按 \`colab.md\` 经本机 \`labmon colab drive\`（\`pull\` / \`push-ckpt\` / \`push-out\`）实际拉取并上传断点/产物（守护进程不会自动代传；统一池租约 \`LABMON_OUT_DIR\` 是与 \`work/\` 平级的 \`out/\` 而 \`push-out\` 默认读 \`<base-dir>/output\` 与 \`<base-dir>/job.log\`，须显式传 \`push-out --out-dir <租约out目录> --log <日志路径> --ckpt-dir <断点目录> --run-id <instance_id> --attempt-id <attempt_id>\` 上传产物与真实日志并写入同步收敛确认后才会放行切单/释卡）。${AI_QA_TOOL_HINT}`,
+      `3. 自动体检并配置本机 Google Drive 目录共享（本机共享默认零 rclone，远端同步须独立 rclone 远端）：运行 \`${driveSetupCmd}\` 优先复用当前 Colab 登录身份自动发现可用 GCP 配额项目（本机建目录、自动共享与撤权无需默认安装 \`rclone\`；若我已有明确 \`--drive-remote\` 再沿用）。已有可用项目时直接完成本机配置并保存；仅在需要新建项目、显式启用 Drive API（\`--project <项目ID> --enable\`）或首次 Google 授权时集中告诉我确认。请说明授权分级与凭据边界：默认 \`app_only\`（\`drive.file\`）即可满足池主本机自动创建成员目录、自动共享与成员网页取回结果；仅当需要本机跨账号 CLI 无人值守双向同步时，再引导配置 \`full\` 完整 Drive 授权（或自建 OAuth 客户端）。如本池需执行远端 VM 断点/产物同步或开启收尾同步保护，出于安全隔离边界（绝不向远端 VM 下发宽权限 Colab 登录令牌），请先在本机配置独立 Drive-only \`rclone\` 远端并向我确认后按三环落实：① 池端开启（在看板 \`#/colab\` 本池「编辑」→「高级策略」勾选「切单/释卡前要求确认 Google Drive 同步完成」，或调用 \`POST /api/colab/pools/${pid}/config\` 传入 \`{"require_drive_sync": true}\`）；② 任务侧经本机 \`labmon colab drive push-out\`（以及 \`pull\` / \`push-ckpt\`，显式传 \`--remote <独立rclone远端名> --out-dir <租约out目录> --log <日志路径> --ckpt-dir <断点目录> --run-id <instance_id> --attempt-id <attempt_id>\`，统一池租约 \`LABMON_OUT_DIR\` 与 \`work/\` 平级而非 \`<base-dir>/output\`）上传产物与日志（严禁在 Colab VM 内运行 \`rclone\` 或导出 \`refresh_token\`）；③ Drive 暂未就绪时先完成算力供给端接入，不阻塞算力使用。${AI_QA_TOOL_HINT}`,
       `4. 领取受限供给端令牌（零明文粘贴）：在本机运行 \`labmon colab host token --pool ${pid} --save\`，自动走我已登录的 labmon 会话领取受限供给端令牌并以 \`0600\` 权限落盘；严禁要求我贴明文令牌、看板口令、设置码或任何私钥，也不要用工具读取或打印令牌文件内容。`,
-      `5. 安装本机常驻守护并完成验收：运行 \`labmon colab host install --pool ${pid}\`${installExtra} 安装本机常驻守护，再运行 \`labmon colab host status --pool ${pid}\` 确认守护运行正常且看板 \`#/colab\` 显示本机供给端在线；若已启用 Google Drive 同步，须一并验收：① 本池已开启「切单/释卡前要求确认 Google Drive 同步完成」（\`GET /api/colab/pools/${pid}\` 中 \`effective_require_drive_sync\` 为 \`true\`）；② Drive 空间摘要可刷新（守护周期上报或 \`labmon colab sync --scan-drive --pool-root ${rootShow}\`）；③ 首次/试跑任务按 \`colab.md\` 完成 \`labmon colab drive push-out\`（显式带 \`--out-dir\`、\`--log\`、\`--ckpt-dir\`、\`--run-id\` 与 \`--attempt-id\`）产物上传与同步收敛确认后正常收尾。`,
+      `5. 安装本机常驻守护并完成验收：运行 \`labmon colab host install --pool ${pid}\` 安装本机常驻守护，再运行 \`labmon colab host status --pool ${pid} --json\` 确认守护在线与 Drive 分级体检结果（\`drive_scope_level\` / \`drive_share_ready\`），且看板 \`#/colab\` 显示本机供给端在线；若同时开启了收尾同步保护，顺带确认 \`effective_require_drive_sync\` 为 \`true\` 且 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 空间摘要可刷新。`,
     ].join("\n");
   }
 
@@ -1034,21 +1114,25 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     const member = String(opts?.member || "").trim() || "<成员>";
     const poolRoot = String(opts?.poolRoot || "").trim();
     const hasDrive = typeof opts?.hasDrive === "boolean" ? opts.hasDrive : !!poolRoot;
-    const rootShow = poolRoot || "<pool_root>";
+    const rootShow = poolRoot || "labmon_pool";
     const steps = [
       `检查客户端与 skill：确认本机已安装并登录 \`labmon\`（若旧版先运行 \`labmon update\`，未安装先帮我装好${caPart}，未登录时停下来让我本人在终端运行 \`labmon login\`；绝不要向我索要看板口令、设置码、令牌或任何私钥），然后读已安装的 \`lab-experiments\` skill（\`SKILL.md\` 与 \`colab.md\`）。`,
-      `核对课题项目：${projectScope}运行 \`labmon host list\` 确认已可见共享 Colab 池 \`${pid}\`；课题尚未登记时按 skill 完成校验与 \`labmon project push\`。`,
-      `按常规队列投放并盯进度：在课题项目里直接运行 \`labmon queue new ${pid} jobs.txt --project <proj>\` 与 \`labmon queue add ${pid} jobs.txt --project <proj> --line '...'\` 投放任务（行尾可按需写 \`gpu=\`、\`high_mem=\`、\`timeout_min=\`、\`max_cu=\`），并用 \`labmon wait\` 盯进度、用 \`labmon queue log\` 看实时尾日志；开卡、热卡复用与空闲释卡均由池主供给端自动完成。`,
+      `自动发现可用池、待接受邀请与个人共享目录：先运行 \`labmon colab pools --json\` 查看可用池（\`pools\`）与待接受邀请（\`invitations\`）。若尚未加入 \`${pid}\`，停下来请我本人在看板 \`#/colab\` 确认本人 Google 邮箱并点击接受邀请；加入后直接从返回结果的 \`my_drive\` 自动读取共享目录 \`folder_id\` 与授权状态（绝不要让我手抄 \`folder_id\`，也不要向池主索要 OAuth 凭据）。`,
+      `核对课题项目并按常规队列投放：${projectScope}在课题项目里运行 \`labmon queue new ${pid} jobs.txt --project <proj>\` 与 \`labmon queue add ${pid} jobs.txt --project <proj> --line '...'\` 投放任务（行尾可按需写 \`gpu=\`、\`high_mem=\`、\`timeout_min=\`、\`max_cu=\`），并用 \`labmon wait\` 盯进度、用 \`labmon queue log\` 看实时尾日志；开卡、热卡复用与空闲释卡均由池主供给端自动完成。`,
     ];
-    if (hasDrive) {
+    if (hasDrive || opts?.driveShareReady) {
       steps.push(
-        `共享 Drive 目录约定：本池已启用 Google Drive 同步——本人代码、断点与最终产物放在 \`${rootShow}/users/${member}/projects/<proj>/\`，池内公共数据集/权重/环境位于 \`${rootShow}/shared/\`（默认只读共用）；如需在本机直接取放产物，按 \`colab.md\` 经池主 Google Drive 原生共享读取，绝不索要池主的 OAuth 凭据。`,
+        `读取个人共享目录与取回结果：我的代码、断点与产物位于个人共享目录 \`${rootShow}/users/${member}/projects/<proj>/\`（公共只读资产在 \`${rootShow}/shared/\`）。需要本机自动拉取时运行 \`labmon colab drive pull --local --pool ${pid} --src projects/<proj>/runs/<run> --dst ./results\`（自动定位本人共享目录，跨账号 CLI 双向同步需本机具备 \`full\` 完整 Drive 授权）；若本机仅 \`app_only\` 或未配本地 Drive，则引导升级授权或直接通过看板提供的 Drive 网页链接取回结果。Drive 暂时不可用时继续处理不依赖 Drive 的算力排队步骤。`,
+      );
+    } else {
+      steps.push(
+        `结果取回与异常降级：加入后若池主已配置 Drive 自动共享，可直接通过 \`labmon colab pools --json\` 发现本人 \`my_drive\` 目录并通过本机 \`labmon colab drive pull --local --pool ${pid} --src ... --dst ./results\`（需完整 \`full\` 授权）或看板网页链接取回；Drive 尚未就绪时不影响正常使用算力池排队。`,
       );
     }
     return [
       `请帮我在当前课题项目里使用共享 Colab 算力池 \`${pid}\`${labelPart}${urlPart} 跑实验：`,
       "",
-      "先说明权限边界：我是该共享池的普通成员，**无需安装 `google-colab-cli`、无需 Google 账号、也无需启动本机供给端**（这些都由池主维护，直接把任务投给该池即可）。",
+      "先说明权限边界：我是该共享池的普通成员，**无需安装 `google-colab-cli`、也无需启动本机供给端**；接受邀请和自动接收个人 Drive 目录共享时由我本人在看板确认 Google 邮箱，池主凭据绝不跨人共享。",
       "",
       ...steps.map((s, i) => `${i + 1}. ${s}`),
     ].join("\n");
@@ -1302,15 +1386,21 @@ async function extCandsNeed(force = false) {
   EXT_CANDS.load = false;
   if (EXT || (typeof CED !== "undefined" && CED)) render(false);
 }
-function userPickerFiltered(list, {exclude = "", query = "", selected = []} = {}) {
+function userPickerFiltered(list, {exclude = "", excludeList = null, query = "", selected = []} = {}) {
+  const exSet = new Set();
   const exLow = String(exclude || "").trim().toLowerCase();
+  if (exLow) exSet.add(exLow);
+  for (const x of Array.isArray(excludeList) ? excludeList : []) {
+    const low = String(x || "").trim().toLowerCase();
+    if (low) exSet.add(low);
+  }
   const q = String(query || "").trim().toLowerCase();
   const base = [];
   const seen = new Set();
   for (const u of list || []) {
     if (!u?.name) continue;
     const low = String(u.name).toLowerCase();
-    if (exLow && low === exLow) continue;
+    if (exSet.has(low)) continue;
     if (seen.has(low)) continue;
     seen.add(low);
     base.push({name: String(u.name), person: u.person ? String(u.person) : null, avatar_v: u.avatar_v || null});
@@ -1318,14 +1408,14 @@ function userPickerFiltered(list, {exclude = "", query = "", selected = []} = {}
   // 保留已选但尚未出现在候选列表中的历史项（防止失真）
   for (const s of Array.isArray(selected) ? selected : (selected ? [selected] : [])) {
     const nm = String(s || "").trim(), low = nm.toLowerCase();
-    if (!nm || (exLow && low === exLow) || seen.has(low)) continue;
+    if (!nm || exSet.has(low) || seen.has(low)) continue;
     seen.add(low);
     base.push({name: nm, person: null, avatar_v: null});
   }
   if (!q) return base;
   return base.filter(u => u.name.toLowerCase().includes(q) || (u.person && u.person.toLowerCase().includes(q)));
 }
-function userPickerChipsHtml({key, mode = "multi", selected, exclude = "", query = "", disabled = false, emptyText = "没有匹配的成员"} = {}) {
+function userPickerChipsHtml({key, mode = "multi", selected, exclude = "", excludeList = null, lockedBadges = null, query = "", disabled = false, emptyText = "没有匹配的成员"} = {}) {
   const list = extCandsList();
   if (list === null) {
     if (EXT_CANDS.err) {
@@ -1335,19 +1425,22 @@ function userPickerChipsHtml({key, mode = "multi", selected, exclude = "", query
   }
   const selArr = Array.isArray(selected) ? selected : (selected ? [selected] : []);
   const selLow = new Set(selArr.map(x => String(x || "").toLowerCase()));
-  const items = userPickerFiltered(list, {exclude, query, selected: selArr});
+  const items = userPickerFiltered(list, {exclude, excludeList, query, selected: selArr});
   if (!items.length) return `<div class="upick-empty">${esc(emptyText)}</div>`;
   return items.map(u => {
-    const on = selLow.has(u.name.toLowerCase());
-    return `<button type="button" class="upick-chip${on ? " on" : ""}" role="${mode === "single" ? "radio" : "checkbox"}" aria-checked="${on}" data-upick="${esc(key)}" data-upick-mode="${mode}" data-u="${esc(u.name)}" ${disabled ? "disabled" : ""}>
+    const low = u.name.toLowerCase();
+    const lockedLbl = lockedBadges && Object.prototype.hasOwnProperty.call(lockedBadges, low) ? lockedBadges[low] : "";
+    const on = !lockedLbl && selLow.has(low);
+    const dis = disabled || !!lockedLbl;
+    return `<button type="button" class="upick-chip${on ? " on" : ""}${lockedLbl ? " is-locked" : ""}" role="${mode === "single" ? "radio" : "checkbox"}" aria-checked="${on}" data-upick="${esc(key)}" data-upick-mode="${mode}" data-u="${esc(u.name)}" ${dis ? "disabled" : ""}>
       ${accAv(u.name, " xs", u.avatar_v)}
       <span class="upick-name">${esc(u.name)}</span>
       ${u.person && u.person !== u.name ? `<span class="upick-sub">${esc(u.person)}</span>` : ""}
-      ${on ? `<span class="upick-ck" aria-hidden="true">✓</span>` : ""}
+      ${lockedLbl ? `<span class="badge b-mute tag-sm">${esc(lockedLbl)}</span>` : (on ? `<span class="upick-ck" aria-hidden="true">✓</span>` : "")}
     </button>`;
   }).join("");
 }
-function renderUserPicker({key, mode = "multi", selected, exclude = "", query = "", disabled = false, emptyText = "没有匹配的成员"} = {}) {
+function renderUserPicker({key, mode = "multi", selected, exclude = "", excludeList = null, lockedBadges = null, query = "", disabled = false, emptyText = "没有匹配的成员"} = {}) {
   const selArr = Array.isArray(selected) ? selected : (selected ? [selected] : []);
   const cnt = selArr.length;
   const barTools = mode === "multi"
@@ -1360,7 +1453,7 @@ function renderUserPicker({key, mode = "multi", selected, exclude = "", query = 
       <input class="ain upick-q" type="search" data-upick-q="${esc(key)}" value="${esc(query || "")}" placeholder="按账号或姓名筛选…" autocomplete="off" ${disabled ? "disabled" : ""}>
       ${barTools}
     </div>
-    <div class="upick-grid" role="${mode === "single" ? "radiogroup" : "group"}" aria-label="${mode === "single" ? "选择机主账号" : "选择成员"}">${userPickerChipsHtml({key, mode, selected: selArr, exclude, query, disabled, emptyText})}</div>
+    <div class="upick-grid" role="${mode === "single" ? "radiogroup" : "group"}" aria-label="${mode === "single" ? "选择机主账号" : "选择成员"}">${userPickerChipsHtml({key, mode, selected: selArr, exclude, excludeList, lockedBadges, query, disabled, emptyText})}</div>
   </div>`;
 }
 function userPickerSearch(el) {
@@ -1370,8 +1463,19 @@ function userPickerSearch(el) {
   if (!grid) return;
   if (key === "colab_members" && typeof CED !== "undefined" && CED) {
     CED.pickQ = el.value;
-    const owner = CED.pid.replace(/^colab:/, "");
-    grid.innerHTML = userPickerChipsHtml({key: "colab_members", mode: "multi", selected: CED.form.members, exclude: owner, query: el.value, disabled: !LIVE || CED.busy});
+    const owner = CED.owner || CED.pid.replace(/^colab:/, "");
+    const locked = typeof colabInviteLockedBadges === "function" ? colabInviteLockedBadges(CED) : null;
+    grid.innerHTML = userPickerChipsHtml({
+      key: "colab_members",
+      mode: "multi",
+      selected: CED.inviteDraft || [],
+      exclude: owner,
+      excludeList: CED.activeMembers || [],
+      lockedBadges: locked,
+      query: el.value,
+      disabled: !LIVE || CED.busy,
+      emptyText: "没有可邀请的其他账号",
+    });
     return;
   }
   if (!EXT) return;
@@ -1959,6 +2063,32 @@ function newProjectDrawer() {
       }) + steps + manual, `${helpTip("ai_onboard")}<span class="badge b-ok">AI 优先</span>`)}</div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
+function googleEmailSec(M) {
+  if (!M?.account) return "";
+  if (LIVE && (!ACC.at.googleEmail || ACC.googleEmailUser !== M.name)) accLoad("googleEmail");
+  const valid = ACC.googleEmailUser === M.name ? ACC.googleEmail : null;
+  const ge = valid?.google_email || null;
+  const loading = !!ACC.load.googleEmail && !valid;
+  const open = popIs("acc-gemail", M.name);
+  const draft = open ? (POP.draft || {}) : {};
+  const editPop = accountFormPop("gemail", M.name, ge ? "修改" : "设置", `
+    <label>Google 邮箱<input class="ain" id="acge" type="email" data-pop-field="ge" value="${esc(draft.ge ?? (ge || ""))}" placeholder="如 name@example.com" autocomplete="email" required></label>
+    <p class="sm mut">修改后将先撤销旧邮箱的托管共享，再自动共享给新邮箱（同步覆盖你已加入的全部 Colab 池）。</p>`);
+  const rmPop = ge ? popConfirm(
+    `<button type="button" class="btn" data-acc="gemail-rm" ${ACC.busy ? "disabled" : ""}>清空</button>`,
+    popIs("acc-gemailrm", M.name),
+    `<b>清空 Google 邮箱？</b><div class="rn-note">将撤销你已加入 Colab 池的托管 Google Drive 目录共享；你的算力使用资格与历史文件均会保留，之后可随时重新填写邮箱恢复自动共享。</div>${accLine("pop")}`,
+    accGo("gemail-rmgo", M.name, "确认清空", true)) : "";
+  const valHtml = loading
+    ? `<span class="account-target mut" data-google-email-val="1">正在读取…</span>`
+    : ge
+      ? `<span class="account-target mono" data-google-email-val="1">${esc(ge)}</span>`
+      : `<span class="account-target mut" data-google-email-val="1">未设置</span>`;
+  const loadErr = ACC.loadError.googleEmail
+    ? `<div class="rn-err">${esc(ACC.loadError.googleEmail)} <button type="button" class="lnk" data-acc="gemail-reload">重试</button></div>` : "";
+  return dSec("Google 邮箱", `<div class="row wrap account-push account-gemail">${valHtml}${editPop}${rmPop}</div>
+    <div class="sm mut" style="margin-top:6px">用于接收共享 Colab 池的个人 Google Drive 目录自动共享；仅本人、已加入池的池主及该池授权管理员在管理视图可见。</div>${loadErr}${accLine("gemail")}`, helpTip("colab_drive"));
+}
 function mePage(tab, r = null) {
   if (!LIVE || !ME) return `<div class="card"><div class="empty">账号要经看板服务（labmon serve）打开才看得到。</div></div>`;
   if (!ACC.at.me) accLoad("me");
@@ -2031,7 +2161,7 @@ function mePage(tab, r = null) {
     }
     return head + sess + toks;
   }
-  return head + clientSec(M);
+  return head + googleEmailSec(M) + clientSec(M);
 }
 function accStatus(u, brief = false) {
   if (u.lock) return `<span class="badge b-bad">${brief ? "已锁定" : `锁到 ${tsNear(u.lock)}`}</span>`;

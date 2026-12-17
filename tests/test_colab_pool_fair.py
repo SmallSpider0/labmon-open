@@ -8,6 +8,7 @@ from labmon import ephemeral as EP
 from labmon import store as DB
 from labmon import util
 from labmon.worker.common import WAIT_CAP_S
+from tests.fixtures import join_colab_pool
 from tests.sizes import MediumTest
 from tests.test_colab_host import _sample, _ident, _poll_and_sync_online, _seed_pool_env
 from tests.test_colab_warm_reuse import _register_online_pool_card
@@ -20,7 +21,7 @@ class ColabFairScheduleTest(MediumTest):
         self.now = int(util.now())
         from labmon import agent
         agent.provider_record_heartbeat(self.pid, {**_sample(self.now), "sessions": []}, provider_id="p1", t=self.now)
-        CP.add_member(self.pid, self.member.name, who=self.owner)
+        join_colab_pool(self.pid, self.member.name, who=self.owner)
         for actor, project in ((self.owner, "proj-a"), (self.member, "proj-b")):
             CP.queue_new(actor, project, self.pid, "jobs.txt", par=1)
 
@@ -65,7 +66,7 @@ class ColabFairScheduleTest(MediumTest):
         CP.save_provider_state("alice", {"member_weights": {"bob": 8}})
         self.assertEqual(self.overview(self.member)["member_weights"], {"alice": 1000, "bob": 2.346})
         CP.remove_member(self.pid, "bob", who=self.owner)
-        self.assertEqual(CP.add_member(self.pid, "bob", who=self.owner)["member_weights"], {"alice": 1000, "bob": 1})
+        self.assertEqual(join_colab_pool(self.pid, "bob", who=self.owner)["member_weights"], {"alice": 1000, "bob": 1})
         self.assertEqual(self.configure({})["member_weights"], {"alice": 1, "bob": 1})
 
     def test_actual_usage_weights_tie_and_starvation(self) -> None:
@@ -238,7 +239,7 @@ class ColabFairScheduleTest(MediumTest):
     def test_member_cold_launch_visibility_before_and_after_sync(self) -> None:
         from labmon import agent
         other = _ident("carol")
-        CP.add_member(self.pid, other.name, who=self.owner)
+        join_colab_pool(self.pid, other.name, who=self.owner)
         self.add(False, "mine | echo ok # est_min=10")
         agent.provider_record_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         op = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"][0]

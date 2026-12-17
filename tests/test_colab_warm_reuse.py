@@ -37,6 +37,7 @@ from labmon.worker import common as WC
 from labmon.worker import core as WCore
 from labmon.worker import measure as WM
 from labmon.worker import pure as WP
+from tests.fixtures import join_colab_pool
 from tests import fixtures as FX
 from tests.sizes import LargeTest, MediumTest, SmallTest
 
@@ -55,8 +56,8 @@ def _setup_pool_env(tc: unittest.TestCase, *, now: float = 1796000000.0):
     charlie = U.Ident("charlie", "user", frozenset({"read", "project"}), "session", "kc")
     outsider = U.Ident("outsider", "user", frozenset({"read", "project"}), "session", "ko")
     CLP.ensure_pool("alice", t=now)
-    CLP.add_member("colab:alice", "bob", who=alice, t=now)
-    CLP.add_member("colab:alice", "charlie", who=alice, t=now)
+    join_colab_pool("colab:alice", "bob", who=alice, t=now)
+    join_colab_pool("colab:alice", "charlie", who=alice, t=now)
     AG.issue_provider_token("colab:alice", "alice", t=now)
     AG.provider_record_heartbeat("colab:alice", {"sessions": [], "sample_id": "初始", "observed_at": now}, provider_id="p1", t=now)
     return tmp, alice, bob, charlie, outsider

@@ -14,6 +14,7 @@ from .. import util
 from ..state import file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
+from . import sharing
 from .attempts import _occupied_pool_slots_in_conn, _is_cpu_only_hints, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab import _try_count, _visible_next_check
 from .schedule import _forecast_slots, _ordered_intents, _running_end
@@ -29,7 +30,7 @@ from .model import (
     is_pool_owned_session, lease_work_dir, normalize_colab_targets, target_allowed,
 )
 from .pools import (
-    _POOL_SELECT, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
+    _POOL_SELECT, can_manage_weights, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
     user_pool_ids,
 )
 from .queue import _check_queue_cycle, _load_queue_rows_in_conn
@@ -1986,6 +1987,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "effective_expire_at": eff_expire_at,
                 **{key: hsum.get(key) for key in ("provider_online", "provider_status", "provider_frozen", "lease_frozen")},
                 **({key: hsum.get(key) for key in ("managed_unconfirmed", "rescue_count", "rescue_until", "rescue_hard_until", "supply_alert", "guarded_count")} if is_own else {}),
+                **sharing.capabilities(hsum["provider_info"]),
                 "provider_info": hsum["provider_info"],
                 "warm_cards_count": hsum["warm_cards_count"],
                 "warm_cards": warm_cards,
@@ -2008,6 +2010,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 if isinstance(raw_ps.get("drive"), Mapping):
                     item["drive"] = dict(raw_ps["drive"])
             out.append(item)
+    attach_my_drive(out, who, links=False)
     return out
 
 
@@ -2069,7 +2072,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
     history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)
     summary = guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_own)
-    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "drive_available"]
+    keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "drive_available", *sharing.FIELDS]
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous",
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen"))
@@ -2107,3 +2110,66 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
             "history": history_tasks[:20],
         },
     }
+
+
+def _share_view(row, info, *, links=False):
+    state, error, fid, link = row or ("needs_email", None, None, None)
+    if state == "revoked":
+        state = "needs_email"
+    if state == "grant_pending":
+        if not info.get("online"):
+            state = "waiting_provider"
+        elif not info.get("drive_share_ready"):
+            state = "waiting_setup"
+    view = dict(state=state, error_code=error, can_retry=state in ("grant_failed", "revoke_failed"))
+    if links and state == "shared":
+        view.update(folder_id=fid, webViewLink=link, can_fetch=None)
+    return view
+
+
+def attach_my_drive(pools, who, *, links=True):
+    """仅对当前请求的新对象补本人状态，公共快照及主机列表不含链接。"""
+    with DB.colab_read_conn() as conn:
+        found = {}
+        if conn is not None and DB._has_table(conn, "colab_drive_shares"):
+            found = {pid: data for pid, *data in conn.execute("""
+                SELECT s.pool_id,s.state,s.error_code,s.folder_id,s.web_view_link FROM colab_pool_members m
+                JOIN colab_drive_shares s ON m.pool_id=s.pool_id AND m.user=s.user COLLATE NOCASE
+                WHERE LOWER(m.user)=?""", ((_actor_name(who) or "").lower(),))}
+    for p in pools:
+        if not p["is_owner"]:
+            info = p.get("host_summary", p)["provider_info"]
+            p["my_drive"] = _share_view(found.get(p["pool_id"]), info, links=links)
+
+
+def member_management(pool_id, *, who):
+    pid = need_pool_member(pool_id, who)
+    if not (is_owner(pid, who) or can_manage_weights(who)):
+        raise ColabPoolError(403, "仅池主和本池管理员可查看")
+    info = pool_host_summary(pid)["provider_info"]
+    with DB.colab_read_conn() as conn:
+        if conn is None or not DB._has_table(conn, "colab_drive_shares"):
+            return dict(active=[], pending=[], revocations=[])
+        with conn:
+            conn.execute("BEGIN")
+            return _management_snapshot(conn, pid, who, info)
+
+
+def _management_snapshot(conn, pid, who, info):
+    # 复核与读取同一快照，成员数量不改变查询次数。
+    if not _is_member_in_conn(conn, pid, _actor_name(who) or ""):
+        raise ColabPoolError(403, "成员资格已失效")
+    active = [dict(user=user, role=role, google_email=email,
+                   drive_share=None if role == "owner" else _share_view(data if data[0] else None, info))
+              for user, role, email, *data in conn.execute("""
+        SELECT m.user,m.role,g.google_email,s.state,s.error_code,s.folder_id,s.web_view_link FROM colab_pool_members m
+        LEFT JOIN account_google g ON g.user=m.user
+        LEFT JOIN colab_drive_shares s ON s.pool_id=m.pool_id AND s.user=m.user
+        WHERE m.pool_id=? ORDER BY m.role DESC,m.user""", (pid,))]
+    pending = [dict(user=user, invite_id=iid, invited_at=t, status="pending")
+               for user, iid, t in conn.execute("SELECT user,invite_id,created_at FROM colab_pool_invites WHERE pool_id=?", (pid,))]
+    revocations = [dict(user=u, drive_share=_share_view(data, info)) for u, *data in conn.execute("""
+        SELECT s.user,s.state,s.error_code,NULL,NULL FROM colab_drive_shares s
+        WHERE s.pool_id=? AND (s.state IN ('revoke_pending','revoking','revoke_failed','granting') OR s.error_code='external_access')
+        AND NOT EXISTS (SELECT 1 FROM colab_pool_members m WHERE m.pool_id=s.pool_id AND m.user=s.user)""", (pid,))]
+    return dict(active=active, pending=pending, revocations=revocations)

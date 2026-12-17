@@ -1085,6 +1085,10 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
             else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED 与硬件自省环境变量；需统一队列与环境变量请改用 `labmon colab launch worker`")
         ),
     ),
+    "colab_drive_share": FeatureSpec(
+        "Colab 池个人目录授权", "由池主供给端按实际授权范围执行",
+        lambda c, rt: (True, "") if c.tenancy == "colab_pool" else (False, "仅适用于 Colab 池"),
+    ),
     "colab_runtime_guard": FeatureSpec(
         "Colab 池独立看门狗",
         "托管实例按租约代次保护结果并限时释放，实际启用以实例上报为准",

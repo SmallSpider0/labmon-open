@@ -2867,7 +2867,7 @@ body.more-open { overflow: hidden; }
 .colab-cap-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; min-width: 0; }
 .colab-cap-in-lbl { display: flex; flex-direction: column; gap: 4px; flex: 0 1 170px; min-width: 130px; max-width: 100%; font-size: 12.5px; }
 .colab-cap-in-lbl .ain { width: 100%; min-width: 0; }
-.colab-cap-desc { flex: 1 1 180px; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.colab-cap-desc { flex: 1 1 auto; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
 .colab-cap-probe { padding: 6px 8px; border-radius: 6px; border: 1px dashed var(--line); background: var(--card); line-height: 1.4; overflow-wrap: anywhere; }
 .colab-cap-probe.is-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); color: var(--warn); }
 /* #1184 Colab 池主 AI 接入引导卡与手动 3 步折叠（宽窄屏零溢出） */
@@ -2879,6 +2879,32 @@ body.more-open { overflow: hidden; }
 .colab-manual-ol { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; line-height: 1.5; }
 .colab-manual-ol li { overflow-wrap: anywhere; }
 .colab-manual-ol code, .storage-note-cmd code { word-break: break-all; }
+/* #1216 Colab 成员邀请卡、本人 Drive 目录状态条、抽屉三分区成员管理与手机端长邮箱换行 */
+.colab-inv-sec { margin-bottom: 12px; border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.colab-inv-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.colab-inv-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); min-width: 0; }
+.colab-inv-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.colab-inv-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.colab-inv-acts { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.colab-inv-form { min-width: min(300px, 84vw); }
+.colab-mydrive-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 8px 0 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); min-width: 0; }
+.colab-mydrive-bar.is-ok { border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); background: color-mix(in srgb, var(--ok) 7%, var(--card)); }
+.colab-mydrive-bar.is-warn { border-color: color-mix(in srgb, var(--warn) 42%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, var(--card)); }
+.colab-mydrive-bar.is-bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 8%, var(--card)); }
+.colab-mydrive-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.colab-mem-sub { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.colab-mem-sub:first-of-type { margin-top: 4px; padding-top: 0; border-top: 0; }
+.colab-mem-sub-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 6px; }
+.colab-mem-list { display: flex; flex-direction: column; gap: 6px; }
+.colab-mem-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); min-width: 0; }
+.colab-mem-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.colab-mem-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.colab-mem-email { overflow-wrap: anywhere; word-break: break-word; color: var(--muted); }
+.colab-mem-reason { overflow-wrap: anywhere; line-height: 1.4; }
+.colab-mem-acts { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.colab-leave-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 12px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); min-width: 0; }
+.upick-chip.is-locked { opacity: .72; cursor: not-allowed; }
+.account-gemail .account-target { overflow-wrap: anywhere; word-break: break-word; }
 .logtail-btn { padding: 1px 6px; font-size: 11px; line-height: 1.4; }
 .ps-lt { margin-left: auto; padding: 0 5px; font-size: 10.5px; line-height: 16px; min-height: 18px; }
 .logtail-wrap { display: flex; flex-direction: column; gap: 8px; }
@@ -2901,6 +2927,11 @@ body.more-open { overflow: hidden; }
   .colab-pool-card .pres-hd { flex-wrap: wrap; row-gap: 4px; }
   .colab-sync-btn { margin-left: 0; }
 }
+@media (max-width: 640px) {
+  .colab-inv-row, .colab-mem-row, .colab-leave-row { grid-template-columns: minmax(0, 1fr); align-items: start; }
+  .colab-inv-acts, .colab-mem-acts { justify-content: flex-end; width: 100%; }
+  .colab-leave-row > .pop-w, .colab-leave-row > .btn { justify-self: end; }
+}
 @media (max-width: 480px) {
   .colab-adv-num-grid, .colab-grab-cfg { grid-template-columns: minmax(0, 1fr); }
   .colab-adv-num-grid > .colab-num-field:last-child, .colab-grab-cfg > .colab-num-field:last-child { grid-column: auto; }
@@ -2908,8 +2939,10 @@ body.more-open { overflow: hidden; }
   .colab-w-ctl { margin-left: auto; }
   .colab-w-in { width: 96px; font-size: 16px; min-height: 34px; }
   .colab-cap-row { flex-direction: column; align-items: stretch; }
-  .colab-cap-in-lbl { flex: 1 1 auto; min-width: 0; }
+  .colab-cap-in-lbl { flex: 0 0 auto; min-width: 0; }
+  .colab-cap-desc { flex: 0 0 auto; }
   .colab-cap-in-lbl .ain { font-size: 16px; min-height: 36px; }
+  .colab-inv-form .ain, #acge { font-size: 16px; min-height: 36px; }
 }
 /* #1194 已归档项目抽屉：紧凑高密度列表 + 即时检索与分段排序（容器禁 overflow:hidden 防裁切 popConfirm） */
 .arch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 10px; }

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
 
 from . import caps as CP
+from .colab_pool import sharing as _sharing
 from . import lease as LS
 from . import users as U
 from . import util
@@ -1892,6 +1893,7 @@ PROVIDER_POOL_ID_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 # 供给侧硬编码操作白名单：绝不开放任意命令或 shell 执行
 PROVIDER_ALLOWED_OPS = frozenset({
+    *_sharing.OPS,
     "ping",
     "sessions",
     "usage",
@@ -2077,7 +2079,7 @@ def _provider_state_file(pool_id: str) -> Path:
     return _agent_dir() / f"provider_{_provider_slug(pool_id)}.json"
 
 
-_PROVIDER_SECRET_KEYS = frozenset({"agent_token", "token", "secret", "refresh_token", "access_token"})
+_PROVIDER_SECRET_KEYS = frozenset({"google_email", "agent_token", "token", "secret", "refresh_token", "access_token"})
 
 
 def _sanitize_provider_payload(payload: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -2580,7 +2582,7 @@ def provider_ack(
         _provider_load_outbox_locked(ch, pid)
         if op_id in ch.outbox:
             cmd = ch.outbox[op_id]
-            if op and cmd["op"] != op:
+            if (op or cmd["op"] in _sharing.OPS) and cmd["op"] != op:
                 raise U.Denied(409, "操作类型不匹配")
             if cmd["op"] == "drive_sync":
                 payload = cmd["payload"]
@@ -2756,6 +2758,7 @@ def provider_record_heartbeat(
         "guard_version": 1 if body.get("guard_version") == 1 else 0,
         "recovery_gen": body.get("recovery_gen") if type(body.get("recovery_gen")) is int else 0,
         "control_gen": gen_val,
+        **_sharing.capabilities(body),
         "drive_available": bool(body.get("drive_available")),
         "inflight_ops": inflight_ops,
         "sessions_ok": sessions_ok,
@@ -2796,6 +2799,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
             "has_sample_identity": False,
             "reconciled": False,
             "control_gen": 0,
+            **_sharing.capabilities({}),
             "drive_available": False,
             "inflight_ops": [],
             "sessions_ok": False,
@@ -2830,6 +2834,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         "last_valid_heartbeat_at": raw.get("last_valid_heartbeat_at", last_seen),
         **{k: raw.get(k) for k in ("last_reconciled_at", "offline_latched", "guard_version", "recovery_gen", "sessions_complete")},
         "control_gen": int(raw.get("control_gen") or 0),
+        **_sharing.capabilities(raw),
         "drive_available": bool(raw.get("drive_available")),
         "inflight_ops": list(raw.get("inflight_ops") or []),
         "sessions_ok": bool(raw.get("sessions_ok", True)),

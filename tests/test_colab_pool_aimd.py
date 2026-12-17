@@ -8,6 +8,7 @@ from labmon import colab_cli as CC
 from labmon import colab_host as CH
 from labmon import colabpool as CP
 from labmon import store as DB
+from tests.fixtures import join_colab_pool
 from tests.sizes import MediumTest, SmallTest
 from tests.test_colab_host import _sample, T0, _ident, _seed_pool_env
 
@@ -162,7 +163,7 @@ class ColabConcurrencyTest(MediumTest):
     def test_projection_for_members_and_actual_route_responses(self):
         from labmon import serve
         member = _ident("bob")
-        CP.add_member(self.pid, member.name, who=self.owner)
+        join_colab_pool(self.pid, member.name, who=self.owner)
         self.start()
         self.ack(self.tick(0)[0], 1, error_kind="session_cap")
         handler = object.__new__(serve.Handler)

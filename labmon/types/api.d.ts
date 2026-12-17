@@ -316,6 +316,62 @@ export type ColabSupplyAlert = "rescuing" | "release_unconfirmed" | "offline" | 
 export type ColabGuardState = "active" | "idle" | "rescuing" | "releasing" | "fallback";
 export type ColabResultState = "not_required" | "pending" | "confirmed" | "failed" | "unknown";
 export type ColabGuardReason = "result_unconfirmed" | "drive_auth_expired" | "missing_target" | "runtime_limit" | "release_failed";
+export type ColabDriveScopeLevel = "full" | "app_only" | "none";
+export type ColabDriveShareState =
+  | "needs_email"
+  | "waiting_provider"
+  | "waiting_setup"
+  | "grant_pending"
+  | "granting"
+  | "shared"
+  | "grant_failed"
+  | "revoke_pending"
+  | "revoking"
+  | "revoke_failed"
+  | "revoked";
+
+export interface ColabDriveShareView {
+  readonly state: ColabDriveShareState;
+  readonly error_code: string | null;
+  readonly can_retry: boolean;
+  readonly folder_id?: string | null;
+  readonly webViewLink?: string | null;
+  readonly can_fetch?: boolean | null;
+}
+
+export interface ColabInvitationItem {
+  readonly invite_id: string;
+  readonly pool_id: string;
+  readonly label: string;
+  readonly invited_at: number;
+  readonly status: "pending";
+}
+
+export interface ColabPoolMembersResp {
+  readonly active: readonly {
+    readonly user: string;
+    readonly role: "owner" | "member" | string;
+    readonly google_email: string | null;
+    readonly drive_share: ColabDriveShareView | null;
+  }[];
+  readonly pending: readonly {
+    readonly user: string;
+    readonly invite_id: string;
+    readonly invited_at: number;
+    readonly status: "pending";
+  }[];
+  readonly revocations: readonly {
+    readonly user: string;
+    readonly drive_share: ColabDriveShareView;
+  }[];
+}
+
+export interface AccountGoogleEmailResp {
+  readonly ok: boolean;
+  readonly google_email: string | null;
+  readonly revision: number;
+  readonly affected_pools?: number;
+}
 
 export interface ColabPoolProviderInfo {
   readonly online?: boolean;
@@ -326,6 +382,11 @@ export interface ColabPoolProviderInfo {
   readonly sessions_complete?: boolean;
   readonly age_s?: number | null;
   readonly drive_available?: boolean;
+  readonly drive_scope_level?: ColabDriveScopeLevel;
+  readonly drive_share_ready?: boolean;
+  readonly drive_setup_code?: string;
+  readonly drive_checked_at?: number;
+  readonly drive_share_protocol?: 0 | 1 | number;
   readonly host_label?: string | null;
   readonly version?: string | null;
   readonly os?: string | null;
@@ -463,6 +524,12 @@ export interface ColabPoolItem {
   rescue_until?: number | null;
   rescue_hard_until?: number | null;
   supply_alert?: ColabSupplyAlert | null;
+  drive_scope_level?: ColabDriveScopeLevel;
+  drive_share_ready?: boolean;
+  drive_setup_code?: string;
+  drive_checked_at?: number;
+  drive_share_protocol?: 0 | 1 | number;
+  my_drive?: ColabDriveShareView | null;
   provider_info?: ColabPoolProviderInfo | null;
   warm_cards_count?: number;
   warm_cards?: readonly ColabWarmCardItem[];
@@ -506,6 +573,7 @@ export interface OverviewSnap {
   fleet: FleetView | null;
   pool?: PoolSnap | null;
   colab_pools?: readonly ColabPoolItem[];
+  colab_invitation_count?: number;
   reports_summary?: {pending: number; total: number};
 }
 

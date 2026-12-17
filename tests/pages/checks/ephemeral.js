@@ -311,8 +311,8 @@ module.exports = function register(ctx) {
     const drwHtml = el(C, "drwp").innerHTML;
     clean(drwHtml, "#386/#1173 colabEditDrawer");
     has(drwHtml, "编辑 Colab 池");
-    has(drwHtml, "互信成员管理");
-    has(drwHtml, "Google Drive 原生共享目录提示");
+    has(drwHtml, "成员与邀请管理");
+    has(drwHtml, "Drive");
     run(C, "closeDrw()");
     ok(run(C, "DKEY") === null && !el(C, "drw").classList.contains("on"), "closeDrw 应关闭编辑抽屉");
   });
@@ -1133,20 +1133,21 @@ module.exports = function register(ctx) {
     clean(hEdit, "#1173 编辑 Colab 池抽屉");
     has(hEdit, "编辑 Colab 池");
     has(hEdit, 'data-upick="colab_members"', "编辑抽屉应复用多选成员选择器");
-    has(hEdit, "Google Drive 原生共享目录提示");
+    has(hEdit, "成员与邀请管理");
     has(hEdit, "labmon colab host run --pool colab:boss", "供给端启动命令须为真实 CLI 命令 labmon colab host run --pool");
     ok(!hEdit.includes("colab provider run"), "严禁出现不存在的 labmon colab provider run 命令");
     has(hEdit, "轮换供给端令牌", "configured=true 时按钮应为轮换供给端令牌");
     ok(run(C, 'CED.form.require_drive_sync === true && CED.form.expire_at === ""'),
       "effective_require_drive_sync=true 应真实勾选；无手填 expire_at 时保持空串不塞时间戳");
-    // 取消勾选 Drive 同步应提交 require_drive_sync: false；移除成员警示应写明取消排队与停止在跑
-    run(C, 'colabEditUserPick("toggle", "bob")');
-    has(el(C, "drwp").innerHTML, "立即取消其在本池的全部排队任务、停止正在运行的任务", "移除成员警示应说明真实取消/停止后果");
-    run(C, 'colabEditUserPick("toggle", "bob")');
-    // 筛选 carol 后点全选：必须保留原有 amy、bob（取并集）
-    run(C, 'CED.pickQ = "carol"; colabEditUserPick("all", "")');
-    ok(run(C, 'CED.form.members.includes("amy") && CED.form.members.includes("bob") && CED.form.members.includes("carol")'),
-      "筛选状态下全选必须与既有成员取并集，不得误删未命中成员");
+    // 移出正式成员二次确认应写明取消排队、停止在跑与撤销托管 Drive 共享；筛选 carol 后点全选：将 carol 加入邀请草稿且保留既有邀请草稿（取并集）
+    await run(C, 'colabEditAct("remove-member", {u: "bob"})');
+    has(el(C, "drwp").innerHTML, "立即取消其在本池的排队任务、停止在跑任务", "移除成员警示应说明真实取消/停止后果");
+    run(C, 'popClose()');
+    run(C, 'CED.inviteDraft = ["dave"]; CED.pickQ = "carol"; colabEditUserPick("all", "")');
+    ok(run(C, 'CED.inviteDraft.includes("dave") && CED.inviteDraft.includes("carol") && !CED.activeMembers.includes("carol")'),
+      "筛选状态下全选必须与既有邀请草稿取并集，且不直接塞入正式成员");
+    await run(C, 'colabEditAct("send-invites")');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol"), "发送邀请应调用 /members/add 邀请 carol");
     // 订阅只填一半时应拦截报错且保留草稿不清空
     run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = ""; colabEditAct("save")');
     ok(run(C, 'Boolean(CED.err && CED.err.includes("同时填写"))'), "订阅只填发放日不填月赠额应拦截报错");
@@ -1160,7 +1161,6 @@ module.exports = function register(ctx) {
     const cfgCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
     ok(cfgCall && cfgCall[1].max_concurrent === 4 && cfgCall[1].require_drive_sync === false && Object.keys(cfgCall[1]).length === 2,
       "编辑保存应仅提交实际修改的脏字段（含显式关闭 require_drive_sync）：" + JSON.stringify(cfgCall));
-    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol"), "应新增成员 carol");
     // 令牌轮换应走 rotate（读 configured=true）
     for (const [act, action] of [["tok-issue", "rotate"], ["tok-revoke", "revoke"]]) {
       await run(C, `colabEditAct("${act}")`);
@@ -1170,11 +1170,11 @@ module.exports = function register(ctx) {
       await run(C, `colabEditAct("${act}", {cpYes:"1"})`);
       ok(sent() === 1, "确认后才可轮换或撤销");
     }
-    await run(C, 'colabEditUserPick("toggle","bob"); colabEditAct("save")');
-    has(el(C, "drwp").innerHTML, "确认移出");
+    await run(C, 'colabEditAct("remove-member", {u: "bob"})');
+    has(el(C, "drwp").innerHTML, "确认将 bob 移出本池");
     ok(!calls.some(([u]) => u.endsWith("/members/remove")), "移出成员首击只提示影响");
-    await run(C, 'colabEditAct("save", {cpYes:"1"})');
-    ok(calls.filter(([u,b]) => u.endsWith("/members/remove") && b.user === "bob").length === 1, "确认后移出指定成员");
+    await run(C, 'colabEditAct("remove-member", {u: "bob", cpYes: "1"})');
+    ok(calls.filter(([u, b]) => u.endsWith("/members/remove") && b.user === "bob").length === 1, "确认后移出指定成员");
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/provider/token" && b?.action === "rotate"),
       "configured=true 时点击令牌按钮应发 rotate");
 
@@ -1280,8 +1280,26 @@ module.exports = function register(ctx) {
           }),
         };
       }
+      if (u === "api/colab/pools/colab:boss/members") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true, pool_id: "colab:boss", owner: "boss", is_owner: true, read_only: false,
+            drive_share_ready: true, drive_scope_level: "full", drive_setup_code: "ok", drive_share_protocol: 1,
+            active: [
+              {user: "boss", role: "owner", weight: 2.0, google_email: "boss@example.test", drive_share: null},
+              {user: "amy", role: "member", weight: 1.0, google_email: "amy@example.test", drive_share: {state: "shared", can_retry: false}},
+              {user: "bob", role: "member", weight: 0.5, google_email: "bob@example.test", drive_share: {state: "shared", can_retry: false}},
+            ],
+            pending: [], revocations: [],
+          }),
+        };
+      }
       if ((failMember && u.endsWith("/members/add") && body.user === "charlie") || (failSub && u === "api/ephemeral/colab")) {
         return {ok:false, status:503, json:async () => ({})};
+      }
+      if (u.endsWith("/members/add")) {
+        return {ok: true, status: 200, json: async () => ({ok: true, invite_id: body.user === "alice" ? 701 : 702, status: "pending"})};
       }
       if (u === "api/colab/pools/colab:boss/config") return {ok: true, status: 200, json: async () => ({ok: true})};
       if (u === "api/colab/pools/colab:boss/grab/settings") {
@@ -1358,16 +1376,21 @@ module.exports = function register(ctx) {
 
     calls.length = 0;
     failMember = failSub = true;
-    run(B, 'CED.form.members.push("alice", "charlie"); CED.form.expire_at = "2030-01-02"');
-    await run(B, 'colabEditAct("save")');
-    ok(run(B, '!!CED.err && CED.origMembers.includes("alice") && !CED.origMembers.includes("charlie")'), "成员逐项推进");
+    run(B, 'CED.inviteDraft.push("alice", "charlie"); CED.form.expire_at = "2030-01-02"');
+    await run(B, 'colabEditAct("send-invites")');
+    ok(run(B, '!!CED.err && !CED.inviteDraft.includes("alice") && CED.inviteDraft.includes("charlie")'),
+       "发送邀请逐项推进，已发出移出草稿、失败项留存待重试");
+    ok(run(B, '!CED.activeMembers.includes("alice") && !CED.activeMembers.includes("charlie")'),
+       "发送邀请后对方为待确认状态，绝不进入正式成员或权重表");
     failMember = false;
+    await run(B, 'colabEditAct("send-invites")');
+    ok(run(B, 'CED.inviteDraft.length === 0'), "重试后剩余邀请全部发出");
     await run(B, 'colabEditAct("save")');
-    ok(run(B, '!!CED.err && CED.origMembers.includes("charlie")'), "成员已保存，余额到期日失败");
+    ok(run(B, '!!CED.err'), "余额到期日失败应提示");
     failSub = false;
     await run(B, 'colabEditAct("save")');
     await run(B, 'colabEditAct("save")');
-    ok(calls.filter(([u]) => u.endsWith("/members/add")).length === 3, "成员失败后只补交一次");
+    ok(calls.filter(([u]) => u.endsWith("/members/add")).length === 3, "邀请失败后只补交失败项一次");
     ok(calls.filter(([u]) => u === "api/ephemeral/colab").length === 2, "到期日失败重试不重复写入");
     ok(!calls.some(([u]) => u.endsWith("/grab/settings")), "后续操作不重复同步档位");
 
@@ -1525,8 +1548,9 @@ module.exports = function register(ctx) {
     has(hOff, 'data-colab-onboard="colab:boss"', "池主未连入供给端时应展示接入引导卡");
     has(hOff, "接入个人 Colab（推荐发给 AI 自动配好）");
     has(hOff, "复制给 AI 自动配好");
-    has(hOff, "不用 AI，手动 3 步命令");
+    has(hOff, "不用 AI，手动命令步骤");
     has(hOff, "labmon update");
+    has(hOff, "labmon colab drive-setup --pool colab:boss --json");
     has(hOff, "labmon colab host token --pool colab:boss --save");
     has(hOff, "labmon colab host install --pool colab:boss");
     has(hOff, "labmon colab host status --pool colab:boss");
@@ -1578,7 +1602,8 @@ module.exports = function register(ctx) {
     has(hMem, 'data-colab-member-ai="colab:boss"', "非池主成员共享池卡片应提供「复制给 AI 使用此池」入口");
     has(hMem, "复制给 AI 使用此池");
     const memPrompt = run(CMem, 'colabMemberOnboardPrompt(D.colab_pools[0])');
-    has(memPrompt, "无需 Google 账号", "成员提示词应明确无需 Google 账号");
+    ok(!memPrompt.includes("无需 Google 账号"), "成员提示词不应再含过时「无需 Google 账号」说法");
+    has(memPrompt, "labmon colab pools --json", "成员提示词应引导 AI 自动发现共享目录");
     has(memPrompt, "无需启动本机供给端", "成员提示词应明确无需启动本机供给端");
     has(memPrompt, "users/amy/projects/<proj>/", "启用 Drive 同步的共享池成员提示词应附带双层目录说明");
     has(memPrompt, "/shared/");
@@ -1590,12 +1615,12 @@ module.exports = function register(ctx) {
     const memPromptScanOnly = run(CMem, 'colabMemberOnboardPrompt({pool_id: "colab:boss", label: "无同步池", drive_summary: {at: D.generated - 30, shared: 512, by_user: {}}})');
     ok(!memPromptScanOnly.includes("已启用 Google Drive 同步"), "仅存在 drive_summary.at 空间扫描摘要且未开启同步时不得误判为已启用同步");
     const memPromptLegacy = run(CMem, 'colabMemberOnboardPrompt({pool_id: "colab:boss", label: "旧快照池", require_drive_sync: true})');
-    has(memPromptLegacy, "本池已启用 Google Drive 同步", "旧快照缺失 effective_require_drive_sync 时应向后兼容 require_drive_sync=true");
+    has(memPromptLegacy, "users/amy/projects/<proj>/", "旧快照缺失 effective_require_drive_sync 时应向后兼容 require_drive_sync=true");
     run(CMem, 'nav("#/colab/edit/colab%3Aboss")');
     const hMemDrw = el(CMem, "drwp").innerHTML;
     clean(hMemDrw, "#1184 共享池成员池详情抽屉");
     has(hMemDrw, "让 AI 使用此共享池");
-    has(hMemDrw, "成员零配置");
+    has(hMemDrw, "AI 自动发现");
     ok(!hMemDrw.includes("colab host token") && !hMemDrw.includes("colab host install") && !hMemDrw.includes("生成供给端令牌"),
       "非池主成员池详情抽屉严守脱敏边界，绝不展示池主令牌或供给端安装步骤");
 
@@ -2224,15 +2249,15 @@ module.exports = function register(ctx) {
       ok(run(C, 'Boolean(CED.err && CED.err.includes("权重"))'), `非法权重 ${badW} 必须拦截报错`);
     }
     ok(!calls.some(([u]) => u.endsWith("/config")), "校验失败不得发 /config 请求");
-    // 混合保存：新增成员 carol 并设权重 1.5，同时改 amy 为 3、清空 bob 恢复默认 1 -> 先 /members/add 再 /config
+    // 混合保存：草稿勾选邀请 carol，同时改正式成员 amy 为 3、清空 bob 恢复默认 1 -> 发出邀请且 member_weights 仅含正式成员（绝不含待确认邀请人 carol）
     run(C, 'colabEditUserPick("toggle", "carol"); CED.form.weights.amy = "3"; CED.form.weights.bob = ""; CED.form.weights.carol = "1.5";');
     await run(C, 'colabEditAct("save")');
     const addIdx = calls.findIndex(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol");
     const cfgIdx = calls.findIndex(([u]) => u === "api/colab/pools/colab:boss/config");
-    ok(addIdx >= 0 && cfgIdx > addIdx, "同时新增成员与设权重时必须先 /members/add 再 /config");
+    ok(addIdx >= 0 && cfgIdx > addIdx, "存在待发邀请草稿与权重变更时应先发邀请再保存配置");
     const mwSent = calls[cfgIdx][1]?.member_weights;
-    ok(mwSent && mwSent.boss === 2 && mwSent.amy === 3 && mwSent.carol === 1.5 && mwSent.bob === undefined,
-      "提交的 member_weights 应省略留空/默认 1 并保留有效自定义权重：" + JSON.stringify(mwSent));
+    ok(mwSent && mwSent.boss === 2 && mwSent.amy === 3 && mwSent.bob === undefined && mwSent.carol === undefined,
+      "提交的 member_weights 应省略留空/默认 1 与待确认邀请人，仅保留正式成员有效自定义权重：" + JSON.stringify(mwSent));
     // 一键恢复均分 -> 提交空对象 {}
     calls.length = 0;
     run(C, 'colabEditAct("w-reset")');
@@ -2618,5 +2643,357 @@ module.exports = function register(ctx) {
     ok(run(C, 'Boolean(CGRAB && CGRAB.data && CGRAB.data.is_owner === true)'), "池主打开抢卡抽屉应有 is_owner=true 缓存");
     run(C, 'D.colab_pools[0].is_owner = false; colabPruneAccess();');
     ok(run(C, "CGRAB === null"), "权限角色变化后 colabPruneAccess 必须立即清空旧 CGRAB 缓存防敏感字段串用");
+  });
+
+  ta("overview", "#1216 Colab 池成员邀请确认、接受填邮箱、三分区成员管理、分级 Drive 体检、退出与脱敏防串用", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    const calls = [];
+    let accountEmail = "boss@example.test";
+    let invs = structuredClone(snap._colab_invitations);
+    let membersResp = structuredClone(snap._colab_members["colab:boss"]);
+
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      const m = (o && o.method) || "GET";
+      calls.push([m, u, body]);
+      if (u === "api/hosts/external/candidates") {
+        return {ok: true, status: 200, json: async () => ({candidates: [
+          {name: "amy", role: "user"}, {name: "bob", role: "user"}, {name: "claire", role: "user"},
+          {name: "helen", role: "user"}, {name: "kevin", role: "user"},
+        ]})};
+      }
+      if (u === "api/account/google-email" && m === "GET") {
+        return {ok: true, status: 200, json: async () => ({ok: true, google_email: accountEmail, revision: 1})};
+      }
+      if (u === "api/colab/pools") {
+        return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(snap.colab_pools), invitations: structuredClone(invs)})};
+      }
+      if (u === "api/colab/invitations") {
+        return {ok: true, status: 200, json: async () => ({ok: true, invitations: structuredClone(invs)})};
+      }
+      if (u === "api/colab/pools/colab:boss/host") {
+        return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [], grab: {tasks: []}})};
+      }
+      if (u === "api/colab/pools/colab:boss/members" && m === "GET") {
+        return {ok: true, status: 200, json: async () => structuredClone(membersResp)};
+      }
+      if (u === "api/colab/pools/colab:dave/members/accept" && m === "POST") {
+        accountEmail = body.google_email;
+        invs = invs.filter(x => x.pool_id !== "colab:dave");
+        snap.colab_invitation_count = invs.length;
+        return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:dave", drive_share: {state: "grant_pending"}})};
+      }
+      if (u === "api/colab/pools/colab:erin/members/decline" && m === "POST") {
+        invs = invs.filter(x => x.pool_id !== "colab:erin");
+        snap.colab_invitation_count = invs.length;
+        return {ok: true, status: 200, json: async () => ({ok: true})};
+      }
+      if (u === "api/colab/pools/colab:carol/members/leave" && m === "POST") {
+        snap.colab_pools = snap.colab_pools.filter(x => x.pool_id !== "colab:carol");
+        return {ok: true, status: 200, json: async () => ({ok: true})};
+      }
+      if (u === "api/colab/pools/colab:boss/members/add" && m === "POST") {
+        membersResp.pending.push({invite_id: "inv-602", user: body.user, invited_at: snap.generated - 5, status: "pending"});
+        return {ok: true, status: 200, json: async () => ({ok: true, invite_id: "inv-602", status: "pending"})};
+      }
+      if (u === "api/colab/pools/colab:boss/members/withdraw" && m === "POST") {
+        membersResp.pending = membersResp.pending.filter(x => x.invite_id !== body.invite_id);
+        return {ok: true, status: 200, json: async () => ({ok: true})};
+      }
+      if (u === "api/colab/pools/colab:boss/members/remove" && m === "POST") {
+        membersResp.active = membersResp.active.filter(x => x.user !== body.user);
+        return {ok: true, status: 200, json: async () => ({ok: true})};
+      }
+      if (u === "api/colab/pools/colab:boss/members/retry-share" && m === "POST") {
+        return {ok: true, status: 200, json: async () => ({ok: true, state: "grant_pending"})};
+      }
+      return {ok: true, status: 200, json: async () => structuredClone(snap)};
+    };
+
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    C.RR = RR;
+    page(C, "#/colab");
+    await new Promise(r => setTimeout(r, 25));
+
+    // 1. 导航红点与待接受邀请区（含 navModel）
+    const navModelOut = run(C, 'navModel({kind: "colab"})');
+    const colabNav = navModelOut.top.find(x => x.k === "colab");
+    ok(colabNav && colabNav.bad >= 2 && colabNav.sub.includes("2 份邀请") && colabNav.full.includes("2 个待接受邀请"),
+       "侧栏 Colab 池导航应计入并展示待接受邀请数：" + JSON.stringify(colabNav));
+
+    const hMain = el(C, "view").innerHTML;
+    clean(hMain, "#1216 #/colab 邀请与分级体检");
+    has(hMain, 'data-colab-invitations="2"', "顶部应展示 2 条待接受邀请区");
+    has(hMain, "Dave 共享 A100 池");
+    has(hMain, "Erin 视觉训练池");
+
+    // 2. 分级 Drive 授权徽标与状态映射：full / app_only / protocol=0 升级提示 / 成员 my_drive / external_access / 脱敏
+    has(hMain, "Drive 完整授权");
+    has(hMain, "Drive 已就绪");
+    has(hMain, "待升级供给端");
+    has(hMain, 'data-colab-mydrive="colab:carol"');
+    has(hMain, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应渲染次级安全 Drive 网页直链");
+    has(hMain, "labmon colab pools --json", "shared 态应提示 AI 自动发现共享目录");
+    has(hMain, 'data-colab-mydrive="colab:frank"');
+    has(hMain, "#/me", "needs_email 态应引导前往账号页补邮箱");
+    has(hMain, 'data-colab-mydrive="colab:grace"');
+    has(hMain, "邮箱无效或未关联可用 Google 账号", "grant_failed(recipient_invalid) 应展示脱敏可读原因");
+
+    const extMeta = run(C, 'colabDriveShareMeta({state: "revoked", error_code: "external_access"})');
+    ok(extMeta.badge === "外部访问提醒" && extMeta.text.includes("其他访问来源") && !extMeta.text.includes("全部访问均已取消"),
+       "external_access 绝不可误报已取消全部访问：" + JSON.stringify(extMeta));
+    const badLink = run(C, 'colabDriveShareMeta({state: "shared", webViewLink: "javascript:alert(1)"})');
+    ok(badLink.webViewLink === null, "非 https://drive.google.com/ 链接必须被拒绝：" + JSON.stringify(badLink));
+    const unkErr = run(C, 'colabDriveErrorText("raw_internal_trace_secret_token")');
+    ok(!unkErr.includes("secret_token") && unkErr.includes("稍后重试"), "未知错误码必须收敛为固定中文脱敏文案：" + unkErr);
+    const setupApiDis = run(C, 'colabDriveSetupMeta({drive_share_protocol: 1, drive_share_ready: false, drive_setup_code: "api_disabled"})');
+    has(setupApiDis.label, "Drive API", "api_disabled 应给出明确修复提示");
+
+    // 3. 接受邀请弹窗预填邮箱、必填拦截、修改提交 & 拒绝邀请无需邮箱
+    await run(C, 'colabPoolAct("inv-accept-open", {cpid: "colab:dave", iid: "inv-501"})');
+    await new Promise(r => setTimeout(r, 20));
+    const hPop = el(C, "view").innerHTML;
+    clean(hPop, "#1216 接受邀请弹窗");
+    has(hPop, 'data-cbinvf="accept"');
+    has(hPop, "boss@example.test", "接受弹窗应预填本人 Google 邮箱");
+    // 清空邮箱提交应被前端拦截
+    run(C, 'POP.draft.ge = "   "');
+    await run(C, 'colabInvAcceptSubmit("colab:dave", "inv-501")');
+    ok(!calls.some(([m, u]) => m === "POST" && u.endsWith("/members/accept")), "未填邮箱时不得发送 accept 请求");
+    has(run(C, "POP?.err || ''"), "Google 邮箱");
+    // 填写新邮箱并提交
+    run(C, 'POP.draft.ge = "boss.lab@example.test"');
+    await run(C, 'colabInvAcceptSubmit("colab:dave", "inv-501")');
+    const accCall = calls.find(([m, u]) => m === "POST" && u === "api/colab/pools/colab:dave/members/accept");
+    ok(accCall && accCall[2]?.google_email === "boss.lab@example.test" && accCall[2]?.invite_id === "inv-501",
+       "accept 应提交 invite_id 与 google_email");
+    // 拒绝另一条邀请（无需邮箱）
+    run(C, 'popToggle("colab", JSON.stringify(["inv-decline", "colab:erin", "inv-502"]), {route: location.hash})');
+    await run(C, 'colabPoolAct("inv-decline", {cpid: "colab:erin", iid: "inv-502", cpYes: "1"})');
+    const decCall = calls.find(([m, u]) => m === "POST" && u === "api/colab/pools/colab:erin/members/decline");
+    ok(decCall && decCall[2]?.invite_id === "inv-502" && !("google_email" in decCall[2]), "decline 仅提交 invite_id 且不要求邮箱");
+
+    // 4. 退出该池（非池主成员，空请求体 {}）
+    const leaveSpec = run(C, 'colabLeavePoolSpec(D.colab_pools.find(x => x.pool_id === "colab:carol"))');
+    ok(leaveSpec && leaveSpec.subPop.body().includes("立即取消") && leaveSpec.subPop.body().includes("保留"),
+       "退出该池确认弹窗应明确算力立即取消且保留历史文件");
+    run(C, 'popToggle("colab", JSON.stringify(["leave-pool", "colab:carol"]), {route: location.hash})');
+    await run(C, 'colabPoolAct("leave-pool", {cpid: "colab:carol", cpYes: "1"})');
+    const lvCall = calls.find(([m, u]) => m === "POST" && u === "api/colab/pools/colab:carol/members/leave");
+    ok(lvCall && JSON.stringify(lvCall[2]) === "{}", "leave 必须发空对象 {}");
+
+    // 5. 池主编辑抽屉三分区（正式成员 / 待确认邀请 / 离池撤权）、邮箱不进 data-*/tip、权重不含待确认
+    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 25));
+    const hEdit = el(C, "drwp").innerHTML;
+    clean(hEdit, "#1216 池主三分区成员管理抽屉");
+    has(hEdit, 'data-colab-active-sec="1"');
+    has(hEdit, 'data-colab-pending-sec="1"');
+    has(hEdit, 'data-colab-revocations-sec="1"');
+    has(hEdit, "amy@example.test", "池主可见正式成员邮箱");
+    has(hEdit, "helen", "待确认邀请区应展示 helen");
+    has(hEdit, "ivan", "离池撤权区应展示 ivan");
+    has(hEdit, "judy", "离池撤权区应展示 external_access 成员 judy");
+    has(hEdit, "外部访问提醒", "external_access 应显式提示存在其他访问");
+    ok(!/data-[a-z-]+="[^"]*@example\.test/.test(hEdit) && !/title="[^"]*@example\.test/.test(hEdit),
+       "邮箱绝不可写入 data-* 属性或 title 提示");
+    has(hEdit, "待确认");
+    const wUsers = run(C, 'colabWeightRows(CED, D.colab_pools.find(x => x.pool_id === "colab:boss"), "boss").rows.map(r => r.user)');
+    ok(!wUsers.includes("helen") && wUsers.includes("amy") && wUsers.includes("bob"),
+       "权重编辑草稿只能包含正式成员，绝不含 pending 邀请：" + JSON.stringify(wUsers));
+
+    // 发送新邀请、撤回邀请、重试共享、移除成员
+    run(C, 'CED.inviteDraft = ["kevin"]');
+    const wUsers2 = run(C, 'colabWeightRows(CED, D.colab_pools.find(x => x.pool_id === "colab:boss"), "boss").rows.map(r => r.user)');
+    ok(!wUsers2.includes("kevin"), "邀请草稿成员绝不可进入权重表");
+    await run(C, 'colabEditAct("send-invites")');
+    ok(calls.some(([m, u, b]) => m === "POST" && u === "api/colab/pools/colab:boss/members/add" && b?.user === "kevin"));
+    run(C, 'popToggle("colab", JSON.stringify(["withdraw-invite", "colab:boss", "inv-601"]), {route: location.hash})');
+    await run(C, 'colabEditAct("withdraw-invite", {iid: "inv-601", u: "helen", cpYes: "1"})');
+    ok(calls.some(([m, u, b]) => m === "POST" && u === "api/colab/pools/colab:boss/members/withdraw" && b?.invite_id === "inv-601"));
+    await run(C, 'colabEditAct("retry-share", {u: "bob"})');
+    ok(calls.some(([m, u, b]) => m === "POST" && u === "api/colab/pools/colab:boss/members/retry-share" && b?.user === "bob"));
+    run(C, 'popToggle("colab", JSON.stringify(["remove-member", "colab:boss", "claire"]), {route: location.hash})');
+    await run(C, 'colabEditAct("remove-member", {u: "claire", cpYes: "1"})');
+    ok(calls.some(([m, u, b]) => m === "POST" && u === "api/colab/pools/colab:boss/members/remove" && b?.user === "claire"));
+
+    // 6. 管理员只读视角（非池主管理员打开他人的池）：可读成员邮箱/状态，不渲染邀请/撤回/移除/重试写按钮
+    const roFetch = async (u, o) => {
+      if (u === "api/colab/pools/colab:carol/members") {
+        return {ok: true, status: 200, json: async () => ({
+          ok: true, pool_id: "colab:carol", owner: "carol", is_owner: false, read_only: true,
+          drive_share_ready: true, drive_scope_level: "full", drive_setup_code: "ready", drive_share_protocol: 1,
+          active: [
+            {user: "carol", role: "owner", weight: 1.0, google_email: "carol@example.test", drive_share: null},
+            {user: "boss", role: "member", weight: 1.0, google_email: "boss@example.test", drive_share: {state: "grant_failed", error_code: "rate_limited", can_retry: true}},
+          ],
+          pending: [{invite_id: "inv-801", user: "zoe", invited_at: snap.generated - 60, status: "pending"}],
+          revocations: [],
+        })};
+      }
+      return fakeFetch(u, o);
+    };
+    const snapRO = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    const CRO = mkCtx(ovSrc, snapRO, {hash: "#/colab", filename: "overview.js", fetch: roFetch, me: bossMe});
+    CRO.RR = RR;
+    run(CRO, 'nav("#/colab/edit/colab%3Acarol")');
+    await new Promise(r => setTimeout(r, 25));
+    const hRO = el(CRO, "drwp").innerHTML;
+    clean(hRO, "#1216 管理员只读成员视角");
+    has(hRO, "carol@example.test", "管理员只读视角应可见成员邮箱");
+    has(hRO, "仅池主可操作", "应提示邀请/撤回/移出/重试仅池主可操作");
+    ok(!hRO.includes('data-ced="send-invites"') && !hRO.includes('data-ced="withdraw-invite"') && !hRO.includes('data-ced="remove-member"') && !hRO.includes('data-ced="retry-share"'),
+       "管理员只读视角不得渲染邀请/撤回/移除/重试写按钮");
+
+    // 7. 普通成员视角脱敏：绝不请求 /members，绝不泄露他人邮箱，且零池态仍可见待接受邀请
+    const memCalls = [];
+    const memFetch = async u => {
+      memCalls.push(u);
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [], invitations: [
+        {invite_id: "inv-901", pool_id: "colab:boss", label: "Boss 池", invited_at: snap.generated - 30, status: "pending"},
+      ]})};
+      if (u === "api/account/google-email") return {ok: true, status: 200, json: async () => ({ok: true, google_email: null, revision: 0})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+    const emptyMemSnap = JSON.parse(JSON.stringify(snap));
+    emptyMemSnap.colab_pools = [];
+    emptyMemSnap.colab_invitation_count = 1;
+    emptyMemSnap._colab_invitations = [];
+    const amyMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const CMemEmpty = mkCtx(ovSrc, emptyMemSnap, {hash: "#/colab", filename: "overview.js", fetch: memFetch, me: amyMe});
+    CMemEmpty.RR = RR;
+    page(CMemEmpty, "#/colab");
+    await new Promise(r => setTimeout(r, 25));
+    const hMemEmpty = el(CMemEmpty, "view").innerHTML;
+    clean(hMemEmpty, "#1216 无池普通成员待接受邀请");
+    has(hMemEmpty, 'data-colab-invitations="1"', "即使当前无任何可用池，仍须清晰展示待接受邀请");
+    has(hMemEmpty, "Boss 池");
+    ok(!memCalls.some(u => u.includes("/members")), "普通成员绝不应调用 /members 接口");
+    ok(!hMemEmpty.includes("boss@example.test"), "普通成员页面绝不可泄露他人邮箱");
+
+    // 8. 切账号 / 权限变化缓存清理、接受弹窗异步预填竞态（含聚焦 editing() 拦截与不覆盖手改）与 XSS 防护
+    // 8a. 异步竞态：弹窗打开且输入框聚焦导致 render(false) 被 editing() 跳过时，后返回的 google_email 仍即时回填且不覆盖用户手改
+    let resolveLateEmail = null;
+    const raceSnap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    const CRace = mkCtx(ovSrc, raceSnap, {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u === "api/account/google-email") {
+        return new Promise(r => { resolveLateEmail = email => r({ok: true, status: 200, json: async () => ({ok: true, google_email: email, revision: 1})}); });
+      }
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [], invitations: structuredClone(raceSnap._colab_invitations)})};
+      return {ok: true, status: 200, json: async () => structuredClone(raceSnap)};
+    }, me: bossMe});
+    CRace.RR = RR;
+    page(CRace, "#/colab");
+    await new Promise(r => setTimeout(r, 10));
+    await run(CRace, 'colabPoolAct("inv-accept-open", {cpid: "colab:dave", iid: "inv-501"})');
+    const fakeInp = {value: ""};
+    CRace.__fakeInp = fakeInp;
+    run(CRace, `(() => {
+      const origGet = document.getElementById.bind(document);
+      document.getElementById = id => id === "cbinv-ge" ? __fakeInp : origGet(id);
+      const origRender = render;
+      render = how => { if (how === false) return; return origRender(how); };
+    })()`);
+    ok(typeof resolveLateEmail === "function", "打开接受弹窗应触发延迟的 GET api/account/google-email");
+    resolveLateEmail("late.boss@example.test");
+    await new Promise(r => setTimeout(r, 15));
+    ok(fakeInp.value === "late.boss@example.test" && run(CRace, 'POP?.draft?.ge') === "late.boss@example.test",
+       "即使 render(false) 被聚焦 editing() 跳过，延迟回包的 google_email 仍必须同步回填输入框与草稿：" + fakeInp.value);
+    // 若用户已手改（touched=true 或输入框已有值），后到回包绝不覆盖
+    fakeInp.value = "typed.by.user@example.test";
+    run(CRace, 'POP.touched = true; POP.draft.ge = "typed.by.user@example.test"; accSyncGoogleEmailInputs("other@example.test");');
+    ok(fakeInp.value === "typed.by.user@example.test" && run(CRace, 'POP.draft.ge') === "typed.by.user@example.test",
+       "用户已手改邮箱时不得被异步回包覆盖");
+
+    // 8b. 窄屏布局防回归：邀请行与抽屉成员行改用 CSS Grid（零像素 flex-basis），杜绝纵向堆叠时撑出 180-220px 空白
+    const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    ok(!/\.colab-inv-main\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss) && !/\.colab-mem-info\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
+       ".colab-inv-main 与 .colab-mem-info 不得使用像素 flex-basis，避免窄屏纵向布局撑出多余高度");
+    has(ovCss, ".colab-inv-row { display: grid; grid-template-columns: minmax(0, 1fr) auto;");
+    has(ovCss, ".colab-mem-row { display: grid; grid-template-columns: minmax(0, 1fr) auto;");
+    has(ovCss, "@media (max-width: 640px) {\n  .colab-inv-row, .colab-mem-row, .colab-leave-row { grid-template-columns: minmax(0, 1fr);");
+
+    // 8c. P2 #1225 回归：离开 #/colab 后 /overview.json 推送邀请数变化须立即同步红点与缓存失效，切回 #/colab 立刻重新拉取，接受/拒绝后不倒退
+    let snapInv = 0;
+    let liveInvs = [];
+    let livePoolsCalls = 0;
+    const invSyncSnap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    invSyncSnap.colab_pools = [];
+    invSyncSnap.colab_invitation_count = 0;
+    invSyncSnap.access = {own: ["proj-a"], hosts: [], pools: []};
+    delete invSyncSnap._colab_invitations;
+    const CSync = mkCtx(ovSrc, invSyncSnap, {hash: "#/colab", filename: "overview.js", fetch: async (u, o) => {
+      const m = (o && o.method) || "GET";
+      if (u === "overview.json") {
+        const next = structuredClone(invSyncSnap);
+        next.generated += 10 + livePoolsCalls;
+        next.colab_invitation_count = snapInv;
+        return {ok: true, status: 200, headers: new Map(), json: async () => next};
+      }
+      if (u === "api/colab/pools") {
+        livePoolsCalls += 1;
+        return {ok: true, status: 200, json: async () => ({ok: true, pools: [], invitations: structuredClone(liveInvs)})};
+      }
+      if (u === "api/colab/pools/colab:dave/members/accept" && m === "POST") {
+        liveInvs = [];
+        snapInv = 0;
+        return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:dave"})};
+      }
+      if (u === "api/account/google-email") return {ok: true, status: 200, json: async () => ({ok: true, google_email: "amy@example.test", revision: 1})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: amyMe});
+    CSync.RR = RR;
+    page(CSync, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    ok(run(CSync, "colabInvitationCount()") === 0 && livePoolsCalls === 1, "首次访问 #/colab 缓存 invitations=[]");
+    // 切到总览页，服务端推新邀请 colab_invitation_count=1
+    page(CSync, "#/");
+    snapInv = 1;
+    liveInvs = [{invite_id: "inv-sync-1", pool_id: "colab:dave", label: "Dave 同步测试池", invited_at: snap.generated, status: "pending"}];
+    await run(CSync, "poll()");
+    const nav1 = run(CSync, 'navModel({kind: "home"}).top.find(x => x.k === "colab")');
+    ok(run(CSync, "colabInvitationCount()") === 1 && nav1?.bad === 1 && nav1?.sub.includes("1 份邀请"),
+       "离开 #/colab 后快照新增邀请必须立刻点亮导航红点：" + JSON.stringify(nav1));
+    ok(run(CSync, "COLAB_LIVE.invitations === null"), "非 #/colab 页收到邀请数变化应立即清空陈旧缓存");
+    // 邀请被池主撤回：快照变为 0 -> 红点立刻消失
+    snapInv = 0;
+    liveInvs = [];
+    await run(CSync, "poll()");
+    const nav0 = run(CSync, 'navModel({kind: "home"}).top.find(x => x.k === "colab")');
+    ok(run(CSync, "colabInvitationCount()") === 0 && nav0?.bad === 0,
+       "离开 #/colab 后快照撤回邀请必须立刻消除导航红点：" + JSON.stringify(nav0));
+    // 再推 1 条新邀请后切回 #/colab：不得展示陈旧空缓存，必须立即触发新鲜拉取
+    snapInv = 1;
+    liveInvs = [{invite_id: "inv-sync-2", pool_id: "colab:dave", label: "Dave 同步测试池", invited_at: snap.generated, status: "pending"}];
+    await run(CSync, "poll()");
+    const callsBeforeBack = livePoolsCalls;
+    page(CSync, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    ok(livePoolsCalls > callsBeforeBack, "切回 #/colab 必须触发新鲜拉取，不得沿用 15 秒陈旧空缓存");
+    has(el(CSync, "view").innerHTML, "Dave 同步测试池", "切回 #/colab 后应立即渲染最新邀请");
+    // 在 #/colab 接受邀请后，计数与列表立刻清零且不被旧快照倒退
+    await run(CSync, 'colabPoolAct("inv-accept-open", {cpid: "colab:dave", iid: "inv-sync-2"})');
+    run(CSync, 'POP.draft.ge = "amy@example.test"');
+    await run(CSync, 'colabInvAcceptSubmit("colab:dave", "inv-sync-2")');
+    await new Promise(r => setTimeout(r, 20));
+    ok(run(CSync, "colabInvitationCount()") === 0 && run(CSync, "colabInvitationsList().length") === 0,
+       "接受邀请后计数与列表应立即归零且不被旧快照倒退");
+
+    run(C, 'colabClearSensitive();');
+    ok(run(C, 'COLAB_LIVE.invitations === null && Object.keys(COLAB_LIVE.myDriveByPool).length === 0 && CED === null'),
+       "colabClearSensitive 必须彻底清空邀请、my_drive 与编辑抽屉缓存");
+    const evilInvSnap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    evilInvSnap.colab_pools[0].label = "恶意池" + BAD;
+    const CEvil = mkCtx(ovSrc, evilInvSnap, {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: evilInvSnap.colab_pools, invitations: [
+        {invite_id: "inv-999", pool_id: "colab:evil", label: "恶意邀请" + BAD, invited_at: snap.generated, status: "pending"},
+      ]})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: bossMe});
+    CEvil.RR = RR;
+    page(CEvil, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    clean(el(CEvil, "view").innerHTML, "#1216 恶意字符转义");
   });
 };

@@ -24,6 +24,7 @@ from labmon import lease as LS
 from labmon import projects as PJ
 from labmon import users as U
 from labmon.state import write_atomic
+from tests.fixtures import join_colab_pool
 from tests import fixtures
 from tests.sizes import MediumTest, SmallTest
 
@@ -593,7 +594,7 @@ class ColabHostDaemonAndAuthTest(MediumTest):
         fixtures.Clock(fixed=T0).install(self)
         # 任意多人成员（5 人池，绝无 2 人上限）
         for nm in ("bob", "carol", "dave"):
-            CLP.add_member(pid, nm, who=alice, t=T0)
+            join_colab_pool(pid, nm, who=alice, t=T0)
         t_alice = U.token_add("alice", "cli", ["read", "project"])[0]
         t_dave = U.token_add("dave", "cli", ["read", "project"])[0]
         t_eve = U.token_add("eve", "cli", ["read", "project"])[0]
@@ -984,7 +985,7 @@ class ColabHostRedteamRegressionTest(MediumTest):
 
         # P2-03 + P2-04 + 切主整池冻结 + P2-05 + P2-07
         pid, alice, prov_tok = _seed_pool_env(self)
-        CLP.add_member(pid, "bob", who=alice, t=T0)
+        join_colab_pool(pid, "bob", who=alice, t=T0)
         _enqueue_pool_job(pid, "proj-a", "jobs.txt", "j1 | python a.py", alice, t=T0)
         d1 = CLP.colab_grab_tick(pid, t=T0, rng=random.Random(8))["pools"][pid]["dispatched"][0]
         # 手工 reconcile 对 submitting 立即转 needs_reconcile，并校验真实 reconcile_op_id

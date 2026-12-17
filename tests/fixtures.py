@@ -1207,3 +1207,11 @@ def colab_kernel(argv, timeout, stdin_text=None):
     env["PYTHONPATH"] = str(root)
     r = subprocess.run([sys.executable, "-I", "-"], input=source, capture_output=True, text=True, timeout=timeout, env=env)
     return r.returncode, r.stdout, r.stderr
+
+
+def join_colab_pool(pid, name, *, who, t=None):
+    """通过邀请和本人确认建立正式资格。"""
+    from labmon import colabpool
+    invite = colabpool.add_member(pid, name, who=who, t=t)
+    colabpool.accept_invite(pid, invite["invite_id"], who=name, google_email=name+"@example.org", t=t)
+    return colabpool.get_pool(pid, for_viewer=who)

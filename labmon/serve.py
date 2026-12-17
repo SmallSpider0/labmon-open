@@ -1826,6 +1826,7 @@ class Handler(BaseHTTPRequestHandler):
     def _own_colab_pool_owner(self, r: Route, path: str, who: U.Ident) -> bool:
         m = (
             COLAB_POOL_CONFIG_PATH.fullmatch(path)
+            or COLAB_POOL_MEMBER_ADMIN.fullmatch(path)
             or COLAB_POOL_MEMBER_ADD_PATH.fullmatch(path)
             or COLAB_POOL_MEMBER_RM_PATH.fullmatch(path)
             or COLAB_POOL_PROVIDER_TOKEN_PATH.fullmatch(path)
@@ -2476,10 +2477,53 @@ class Handler(BaseHTTPRequestHandler):
     def _get_ephemeral_colab(self, who: U.Ident, path: str) -> None:
         return self._json(200, EP.get_colab(who.name))
 
+    def _get_google_email(self, who, path):
+        return self._json(200, U.get_google_email(who.name), cache="private, no-store")
+
+    def _api_google_email(self, act, body, who):
+        if set(body) != {"google_email"}:
+            return self._json(400, {"error": "请仅提交本人 Google 邮箱"})
+        result = U.set_google_email(who, body["google_email"])
+        self.board.overview.wake.set()
+        return self._json(200, result, cache="private, no-store")
+
+    def _get_invitations(self, who, path):
+        return self._json(200, {"invitations": CLP.invitations(who)}, cache="private, no-store")
+
+    def _get_pool_members(self, who, path):
+        try:
+            result = CLP.member_management(unquote(path.split("/")[-2]), who=who)
+        except CLP.ColabPoolError as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._json(200, result, cache="private, no-store")
+
+    def _api_member_action(self, act, body, who):
+        pid, action = unquote(act.split("/")[-3]), act.split("/")[-1]
+        if action == "retry-share":
+            result = CLP.retry_share(pid, _str_field(body, "user"), who=who)
+        elif action == "leave":
+            if body:
+                return self._json(400, {"error": "只能本人退出"})
+            result = CLP.leave_pool(pid, who=who)
+        else:
+            allowed = {"invite_id", "google_email"} if action == "accept" else {"invite_id"}
+            if set(body) - allowed:
+                return self._json(400, {"error": "邀请参数不合法"})
+            iid = _str_field(body, "invite_id")
+            if action == "accept":
+                result = CLP.accept_invite(pid, iid, who=who, google_email=body.get("google_email"))
+            elif action == "decline":
+                result = CLP.decline_invite(pid, iid, who=who)
+            else:
+                result = CLP.withdraw_invite(pid, iid, who=who)
+        self.board.overview.wake.set()
+        return self._json(200, result)
+
     def _get_colab_pools(self, who: U.Ident, path: str) -> None:
         pools = CLP.list_pools_for_user(who, include_ledger=True)
         CLP.attach_pool_waiting(pools, who)
-        return self._json(200, {"pools": pools})
+        CLP.attach_my_drive(pools, who)
+        return self._json(200, {"pools": pools, "invitations": CLP.invitations(who)}, cache="private, no-store")
 
     def _get_colab_pool(self, who: U.Ident, path: str) -> None:
         m = COLAB_POOL_PATH.fullmatch(path)
@@ -2492,6 +2536,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         if pool is None:
             return self._json(403, {"error": CLP._DENIED_MSG})
+        CLP.attach_my_drive([pool], who)
         CLP.attach_pool_waiting([pool], who)
         return self._json(200, {"pool": pool})
 
@@ -3838,9 +3883,9 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             return self._json(404, {"error": f"不认识的动作 {act}"})
         member = _str_field(body, "user") or _str_field(body, "member")
-        pool = CLP.add_member(unquote(m[1]), member, who=who)
+        invite = CLP.add_member(unquote(m[1]), member, who=who)
         self.board.overview.wake.set()
-        return self._json(200, {"ok": True, "pool": pool})
+        return self._json(200, {"ok": True, **invite})
 
     def _api_colab_pool_member_remove(self, act: str, body: dict, who: U.Ident) -> None:
         m = COLAB_POOL_MEMBER_RM_PATH.fullmatch("/api/" + act)
@@ -4961,6 +5006,7 @@ COLAB_POOL_LEDGER_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/ledger")   
 COLAB_POOL_SERIES_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/series")   # Colab 池 24h/7d/30d 历史趋势（#1173）：GET
 COLAB_POOL_HOST_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/host")       # Colab 池供给侧与自动抢卡视图（#1170）：GET
 COLAB_POOL_CONFIG_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/config")   # Colab 池配置更新（#1169）：POST
+COLAB_POOL_MEMBER_ADMIN = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/(withdraw|retry-share)")
 COLAB_POOL_MEMBER_ADD_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/add")      # Colab 池加成员（#1169）：POST
 COLAB_POOL_MEMBER_RM_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/remove")    # Colab 池删成员（#1169）：POST
 COLAB_POOL_DRIVE_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/drive")     # Colab 池 Drive 按人摘要上报（#1169/#1172）：POST
@@ -4991,7 +5037,7 @@ def _queue_job_names(body: dict) -> list[str] | None:
 HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 资源曲线按需只读接口（#528）：GET，复用 users._view_scope 权限隔离
 POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
-CLI_READS = re.compile(r"/api/(hosts|projects|disk|colab/pools|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
+CLI_READS = re.compile(r"/api/(hosts|projects|disk|account/google-email|colab/invitations|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
 
 
@@ -5106,6 +5152,12 @@ ROUTES = [
     _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self", handler="_api_ephemeral_colab"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
     _R("POST", r"/api/ephemeral/cleanup", ("project", U.ACCOUNT), own="ephemeral_cleanup", handler="_api_ephemeral_cleanup"),  # 清理已结束临时主机记录（#366）
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop", handler="_api_ephemeral_stop"),  # 临时主机单向远程停机（#288）
+    _R("GET", r"/api/account/google-email", U.ACCOUNT, own="self", handler="_get_google_email"),
+    _R("POST", r"/api/account/google-email", U.ACCOUNT, own="self", handler="_api_google_email"),
+    _R("GET", r"/api/colab/invitations", "read", own="self", handler="_get_invitations"),
+    _R("GET", r"/api/colab/pools/(colab:[^/]+)/members", U.ACCOUNT, own="self", handler="_get_pool_members"),
+    _R("POST", r"/api/colab/pools/(colab:[^/]+)/members/(accept|decline|leave)", U.ACCOUNT, own="self", handler="_api_member_action"),
+    _R("POST", COLAB_POOL_MEMBER_ADMIN.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_member_action"),
     _R("GET", r"/api/colab/pools", "read", handler="_get_colab_pools"),                                                        # 本人所属 Colab 池列表（#1169，仅本人所属池）
     _R("GET", COLAB_POOL_LEDGER_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_ledger"),                     # Colab 池按人 CU 拆账明细（#1169，仅池成员）
     _R("GET", COLAB_POOL_SERIES_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_series"),                     # Colab 池历史趋势曲线（#1173，仅池成员）
