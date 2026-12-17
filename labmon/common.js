@@ -2215,7 +2215,7 @@ function _collectOccPeopleJs(target, occ) {
 function _parentPersonColor(s) {
   try {
     const pw = typeof window !== "undefined" && window.parent && window.parent !== window ? /** @type {any} */ (window.parent) : null;
-    const c = pw?.D?.person_colors?.[s];
+    const c = pw?.D?.person_colors?.[s] || (typeof pw?.knownPersonColor === "function" ? pw.knownPersonColor(s) : null);
     return typeof c === "string" && c ? c : null;
   } catch (e) {
     return null;
@@ -2313,15 +2313,32 @@ function _ensurePersonFallbackCache() {
   _PERSON_FB_CACHE.dyn = new Map();
   return _PERSON_FB_CACHE;
 }
-function personColor(name, idx = 0) {
+/**
+ * 查询已登记人员的确定性配色（不含未登记陌生名的动态兜底，供头像、共享盘目录等未认领项需回退中性灰/默认色的场景复用，#1251）。
+ * 无 person_colors 的离线旧快照统一让 D.disk.colors 经 buildPersonColorFallback 完成迁移与防碰撞消解后再返回，彻底避免旧色迁撞。
+ * @param {unknown} name
+ * @returns {string | null}
+ */
+function knownPersonColor(name) {
   const s = typeof name === "string" ? name.trim() : String(name || "").trim();
-  if (!s) return MEMBER_PALETTE[Math.max(0, Number(idx) || 0) % MEMBER_PALETTE.length];
+  if (!s) return null;
   if (typeof D !== "undefined" && D?.person_colors?.[s]) return D.person_colors[s];
   if (typeof OCC_FULL !== "undefined" && OCC_FULL?.person_colors?.[s]) return OCC_FULL.person_colors[s];
+  if (typeof OCC_PLAN !== "undefined" && OCC_PLAN?.person_colors?.[s]) return OCC_PLAN.person_colors[s];
   if (typeof EV !== "undefined" && EV?.person_colors?.[s]) return EV.person_colors[s];
   const pCol = _parentPersonColor(s);
   if (pCol) return pCol;
-  if (typeof D !== "undefined" && D?.disk?.colors?.[s]) return _migratePaletteHex(D.disk.colors[s]) || D.disk.colors[s];
+  if (typeof D !== "undefined" && D?.disk?.colors?.[s]) {
+    const cache = _ensurePersonFallbackCache();
+    return cache.map[s] || _migratePaletteHex(D.disk.colors[s]) || D.disk.colors[s];
+  }
+  return null;
+}
+function personColor(name, idx = 0) {
+  const s = typeof name === "string" ? name.trim() : String(name || "").trim();
+  if (!s) return MEMBER_PALETTE[Math.max(0, Number(idx) || 0) % MEMBER_PALETTE.length];
+  const known = knownPersonColor(s);
+  if (known) return known;
   const cache = _ensurePersonFallbackCache();
   if (cache.map[s]) return cache.map[s];
   const low = s.toLowerCase();

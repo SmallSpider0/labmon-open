@@ -2225,7 +2225,7 @@ let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null
 let OCC_PLAN = {
   chunks: [], untilH: 0, until: 0, more: false, end: null, gen: null, dataGen: null,
   inflightH: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null,
-  merged: null, mergedBase: null, mergedKey: "",
+  merged: null, mergedBase: null, mergedKey: "", person_colors: null,
 };
 function occNeedDays() {
   const base = D.occ_days;
@@ -2419,6 +2419,9 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
       const chunkUntil = finiteNum(body.plan_until) ?? Infinity;
       const chunk = {from: chunkFrom, until: chunkUntil, occ: body.occ || {}};
       OCC_PLAN.chunks = appendMode ? [...OCC_PLAN.chunks, chunk] : [chunk];
+      OCC_PLAN.person_colors = appendMode
+        ? {...(OCC_PLAN.person_colors || {}), ...(body.person_colors || {})}
+        : (body.person_colors || null);
       OCC_PLAN.more = !!body.plan_more;
       OCC_PLAN.untilH = OCC_PLAN.more && Number.isFinite(reqH) ? reqH : Infinity;
       OCC_PLAN.until = OCC_PLAN.more ? chunkUntil : Infinity;

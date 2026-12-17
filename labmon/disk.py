@@ -1172,8 +1172,13 @@ def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None
     return copy.deepcopy(v)
 
 
-def _sync_disk_colors(raw_cols: Mapping[str, str], person_names: Iterable[str]) -> dict[str, str]:
-    """将共享盘人员配色统一收口到全站唯一 12 色无碰撞算法（自动迁出历史旧色板与旧灰，未认领目录不分配）。"""
+def _sync_disk_colors(
+    raw_cols: Mapping[str, str],
+    person_names: Iterable[str],
+    *,
+    reserved_colors: Iterable[str] = (),
+) -> dict[str, str]:
+    """将共享盘人员配色统一收口到全站唯一 12 色无碰撞算法（自动迁出历史旧色板与旧灰、避开手填项目色，未认领目录不分配）。"""
     vis = {str(n).strip() for n in person_names if isinstance(n, str) and str(n).strip()}
     for k in raw_cols:
         if isinstance(k, str) and k.strip() and k.strip() != PUBLIC:
@@ -1181,12 +1186,13 @@ def _sync_disk_colors(raw_cols: Mapping[str, str], person_names: Iterable[str]) 
     if not vis:
         return {}
     base = set(F.registered_people()) | vis
-    return resolve_person_colors(base, vis, existing_colors=raw_cols)
+    return resolve_person_colors(base, vis, existing_colors=raw_cols, reserved_colors=reserved_colors)
 
 
 def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None,
            per_user: dict[str, list[str]] | None = None, *,
-           regs: Sequence[DB.JsonRow] | None = None) -> tuple[DB.JsonRow | None, list[str]]:
+           regs: Sequence[DB.JsonRow] | None = None,
+           reserved_colors: Iterable[str] = ()) -> tuple[DB.JsonRow | None, list[str]]:
     """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。
     per_user 非空时，将 burst:<人> / over:<人> 首次触发定向写入对应非管理员账号（带冷却防抖，#489）。"""
     t = time.time() if t is None else t
@@ -1199,7 +1205,7 @@ def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | No
     st = load_json(_f("state.json"), {})
     raw_cols = st.get("colors") or {}
     person_names = [o["name"] for o in v["owners"] if o["person"]]
-    cols = _sync_disk_colors(raw_cols, person_names)
+    cols = _sync_disk_colors(raw_cols, person_names, reserved_colors=reserved_colors)
     if cols != raw_cols:
         st["colors"] = cols
         save_json(_f("state.json"), st)

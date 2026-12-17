@@ -9,8 +9,10 @@ from pathlib import Path
 
 from labmon import collect as C
 from labmon import config as K
+from labmon import disk as DK
 from labmon import overview as O
 from labmon import projects as PJ
+from labmon import users as U
 from labmon.serve import Overview, Project, Server
 from labmon.state import save_json, state_dir
 from tests import fixtures
@@ -179,6 +181,51 @@ class TestColors(SmallTest):
         self.assertNotEqual(colors["arch_gray"].upper(), K.LEGACY_GRAY_COLOR)
         # 三个活跃项目互不撞色
         self.assertEqual(len({colors["p_custom"], colors["p_gray"], colors["p_new"]}), 3)
+
+    def test_collect_syncs_project_colors_after_first_disk_init_with_manual_color(self) -> None:
+        root = fixtures.isolated(self, lan="on")
+        t0 = 1_770_000_000
+        gib = 2 ** 30
+        save_json(root / "state" / "overview" / "fleet" / "people.json", {"Alice": {}, "Bob": {}})
+        save_json(DK._f("index.json"), {
+            "root": "/r", "t": t0,
+            "df": {"total": 100 * gib, "free": 60 * gib, "used": 40 * gib, "t": t0},
+            "units": {
+                "Alice": {"b": 10 * gib, "n": 2, "m": t0, "age": [10 * gib, 0, 0, 0, 0], "t": t0, "s": 2},
+                "Bob": {"b": 10 * gib, "n": 2, "m": t0, "age": [10 * gib, 0, 0, 0, 0], "t": t0, "s": 2},
+            },
+        })
+        save_json(DK._f("owners.json"), {"owners": {"Alice": "Alice", "Bob": "Bob"}, "limits": {}})
+        U.add("alice", "admin", "cli", person="Alice")
+        U.add("bob", "user", "cli", person="Bob")
+        PJ.put_config("p_alice", 'id = "p_alice"\n', owner="alice")
+        PJ.put_config("p_bob", 'id = "p_bob"\n', owner="bob")
+        projs = [
+            {"id": "p_manual", "title": "手填蓝", "color": "#2563EB", "lanes": []},
+            {"id": "p_alice", "title": "A实验", "color": None, "lanes": []},
+            {"id": "p_bob", "title": "B实验", "color": None, "lanes": []},
+        ]
+        admin = U.Ident("alice", "admin", "session", U.ROLE_SCOPES["admin"], None)
+        snap1 = O.collect(projs, use_ssh=False, write_html=False)
+        self.assertIsNotNone(snap1)
+        assert snap1 is not None
+        uv1 = U.view(admin, snap1)
+        vd1 = U.view_disk(admin, snap1)
+        self.assertEqual(snap1["colors"]["p_manual"], "#2563EB")
+        for person, pid in (("Alice", "p_alice"), ("Bob", "p_bob")):
+            c = snap1["colors"][pid]
+            self.assertNotEqual(c, "#2563EB")
+            self.assertEqual(c, uv1["person_colors"][person])
+            self.assertEqual(c, snap1["disk"]["colors"][person])
+            self.assertEqual(c, vd1["colors"][person])
+        self.assertNotEqual(snap1["colors"]["p_alice"], snap1["colors"]["p_bob"])
+        # 下一轮采集与视图颜色必须保持 100% 稳定不跳变
+        snap2 = O.collect(projs, use_ssh=False, write_html=False)
+        assert snap2 is not None
+        uv2 = U.view(admin, snap2)
+        self.assertEqual(snap2["colors"], snap1["colors"])
+        self.assertEqual(uv2["person_colors"]["Alice"], uv1["person_colors"]["Alice"])
+        self.assertEqual(uv2["person_colors"]["Bob"], uv1["person_colors"]["Bob"])
 
     def test_collect_project_color_and_single_group_inheritance(self) -> None:
         with tempfile.TemporaryDirectory() as td:

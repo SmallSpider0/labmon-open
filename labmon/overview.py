@@ -1394,7 +1394,8 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
              per_user: dict[str, list[str]] | None = None,
              user_groups: dict[str, dict[str, list[str]]] | None = None,
              host_active: dict[str, list[str]] | None = None,
-             regs: list[dict] | None = None) -> tuple[list[str], list[dict], dict | None, dict | None, dict | None]:
+             regs: list[dict] | None = None,
+             reserved_colors: Iterable[str] = ()) -> tuple[list[str], list[dict], dict | None, dict | None, dict | None]:
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
     返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。
     groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。
@@ -1416,7 +1417,10 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     ops_msgs += msgs
     disk_per_user: dict[str, list[str]] = {}
     try:
-        disk, msgs = DK.update(hosts, t, per_user=disk_per_user if user_groups is not None else None, regs=regs)   # 共享盘：总量、按人与目录的用量、增量与告警
+        disk, msgs = DK.update(
+            hosts, t, per_user=disk_per_user if user_groups is not None else None, regs=regs,
+            reserved_colors=reserved_colors,
+        )   # 共享盘：总量、按人与目录的用量、增量与告警
     except Exception as x:  # noqa: BLE001
         disk, msgs = {"error": f"共享盘数据读不了：{x}"}, []
     ops_msgs += msgs
@@ -1574,18 +1578,12 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     sd.mkdir(parents=True, exist_ok=True)
     from . import colabpool as CLP
     CLP.ensure_migrated()
-    colors = load_json(sd / "colors.json", {})
+    saved_colors = load_json(sd / "colors.json", {})
+    colors = dict(saved_colors)
     # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）
     sw, pm_init, fcfg, people = _build_sched_ctx(projects, t)
     manual_cols = [p["color"] for p in projects if isinstance(p.get("color"), str) and p.get("color")]
-    disk_colors = (load_json(DK._f("state.json"), {}) or {}).get("colors") or {}
-    person_colors = U.resolve_all_person_colors(
-        disk_colors=disk_colors,
-        extra_people=(n for n in people.values() if n and n != F.ADMIN_PERSON),
-        reserved_colors=manual_cols,
-    )
     proj_people = {pid: n for pid, n in people.items() if n and n != F.ADMIN_PERSON}
-    active_ids = _sync_project_colors(colors, projects, person_colors=person_colors, project_people=proj_people)
     old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；独立机历史筛选登记项目
     prog, put = _to_worker(projects, t, sw, old, pool_map=pm_init, fcfg=fcfg)
     hcfg = {h["id"]: h for h in active_hosts()}
@@ -1600,11 +1598,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         e = _host_entry(h, *got[h["id"]], not lan["ok"] and LK.needs_lan(h), prev.get(h["id"]), sd, t)
         _annotate(e, h, projects, prog, colors, t)
         hosts.append(e)
-    for p in projects:                                # 看板上的项目都有配色，还没跑过任务的也有（按活跃已用色避撞色）
-        pick_color(colors, p["id"], active=_active_color_list(colors, active_ids, exclude=p["id"]))
     eph_regs: list[dict] = []
     eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t, put_fn=put, out_regs=eph_regs)     # 在线的是主机；刚结束的只留记录（#677/#739）
-    save_json(sd / "colors.json", colors)
     per_host: dict[str, list[str]] = {}
     per_user: dict[str, list[str]] = {}
     user_notice_groups: dict[str, dict[str, list[str]]] = {}
@@ -1617,7 +1612,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     )
     regs, _ = QCTL.removed_regs(regs, t, grace=REG_GONE_S, confirm=True)
     notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
-                                                     user_groups=user_notice_groups, host_active=host_active, regs=regs)
+                                                     user_groups=user_notice_groups, host_active=host_active, regs=regs,
+                                                     reserved_colors=manual_cols)
     pm: dict = {}
     try:
         pm = pools()
@@ -1682,6 +1678,15 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "archived": DB.attach_archived_totals(archived_rows()),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
             "hostcheck": HC.view(t),                  # 看板服务所在机的体检（#166）：总览的「看板服务」小卡；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
+    # 本轮共享盘更新与整份快照汇总完成后，再按最终 snap 统一协调项目色与人员色，保证与 users.view() 首次即 100% 一致且下轮不跳色（#1251）
+    seen_pids = list(dict.fromkeys(k for k in colors if k not in saved_colors))
+    person_colors = U.resolve_all_person_colors(snap=snap)
+    active_ids = _sync_project_colors(saved_colors, projects, person_colors=person_colors, project_people=proj_people)
+    colors.clear()
+    colors.update(saved_colors)
+    for pid in active_ids + seen_pids:                # 看板上的项目与主机上发现的未登记项目均有配色且避开活跃已用色
+        pick_color(colors, pid, active=_active_color_list(colors, active_ids, exclude=pid))
+    save_json(sd / "colors.json", colors)
     snap_path = sd / "snapshot.json"
     with _state_lock(snap_path):
         QCTL.merge_recent_regs(snap["regs"], t, prune=False)

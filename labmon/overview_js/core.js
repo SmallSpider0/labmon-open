@@ -626,9 +626,9 @@ function avatarInner(n, extra = "", kind = "user", verHint = null) {
   if (!info) return {has: false, html: `${esc(fb)}${extra}`};
   return {has: true, html: `<img class="av-img" src="${esc(avatarUrl(info.acct, info.v))}" alt="" loading="lazy" decoding="async" data-avfb="${esc(fb)}">${extra}`};
 }
-// 人的头像：有自定义头像用图片，否则缩写 + 全站统一人员配色（优先 D.person_colors，其次共享盘 D.disk.colors，没有的用主色）；extra 是角上的状态点
+// 人的头像：有自定义头像用图片，否则缩写 + 全站统一人员配色（复用 knownPersonColor，离线旧快照经防碰撞兜底消解；没有的用主色）；extra 是角上的状态点
 const pfav = (n, extra = "", cls = "fav") => {
-  const c = D.person_colors?.[n] || D.disk?.colors?.[n], av = avatarInner(n, extra, "person");
+  const c = knownPersonColor(n), av = avatarInner(n, extra, "person");
   return `<span class="${cls}${av.has ? " has-av" : ""}"${c ? ` style="--pc:${esc(c)}"` : ""} aria-hidden="true">${av.html}</span>`;
 };
 const inkOn = hex => { const m = /^#(..)(..)(..)$/.exec(hex || ""); if (!m) return "#fff";

@@ -2000,4 +2000,35 @@ function registerSvgAndFilterMenu(ctx) {
     has(ovHtml, ".ax-ctl { display: flex; flex-direction: column;", "新时间轴样式应绑定专属 .ax-ctl 根类");
     ok(!/(?:^|\n)\.ax\s*(?:\{|\.is-)/.test(ovHtml), "绝不可存在全局裸 .ax 选择器覆盖 .rhy .ax");
   });
+  t("common", "#1251 无 person_colors 的离线旧快照：D.disk.colors 经防碰撞兜底消解，personColor/knownPersonColor/DKC/pfav/diskByPersonCard 绝不迁撞", () => {
+    const legacy = JSON.parse(JSON.stringify(OV));
+    delete legacy.person_colors;
+    legacy.disk = {
+      ...(legacy.disk || {}),
+      colors: {Alice: "#378ADD", Bob: "#2563EB"},
+      person: "Bob",
+      owners: [
+        {name: "Alice", person: true, public: false, b: 10e9},
+        {name: "Bob", person: true, public: false, b: 8e9},
+        {name: "stray_dir", person: false, public: false, b: 1e9},
+      ],
+      by_person: [{name: "Alice", b: 10e9}, {name: "Bob", b: 8e9}],
+      df: {total: 100e9, used: 20e9, free: 80e9},
+    };
+    const C = ovCtx(legacy, RR, "#/disk");
+    const r = run(C, `(() => {
+      const pa = personColor("Alice"), pb = personColor("Bob");
+      const ka = knownPersonColor("Alice"), kb = knownPersonColor("Bob"), ks = knownPersonColor("stray_dir");
+      const da = DKC("Alice"), db = DKC("Bob"), ds = DKC("stray_dir");
+      const fa = pfav("Alice"), fb = pfav("Bob");
+      const card = diskByPersonCard(D.disk, {name: "Bob", public: false});
+      return {pa, pb, ka, kb, ks, da, db, ds, fa, fb, card};
+    })()`);
+    ok(r.pa && r.pb && r.pa !== r.pb, `旧共享盘 #378ADD 与 #2563EB 迁移后必须消解碰撞：Alice=${r.pa} Bob=${r.pb}`);
+    ok(r.ka === r.pa && r.kb === r.pb && r.ks === null, `knownPersonColor 应返回消解后同源色且未认领目录返回 null：${JSON.stringify(r)}`);
+    ok(r.da === r.pa && r.db === r.pb && r.ds === "var(--muted)", `DKC 应复用消解后颜色且未认领目录退回 var(--muted)：${JSON.stringify(r)}`);
+    has(r.fa, `--pc:${r.pa}`, "pfav(Alice) 应使用消解后的 Alice 主色");
+    has(r.fb, `--pc:${r.pb}`, "pfav(Bob) 应使用消解后的 Bob 主色");
+    has(r.card, `background:${r.pb}`, "diskByPersonCard 本人行应使用消解后的 Bob 主色而非撞色");
+  });
 }

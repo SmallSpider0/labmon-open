@@ -3904,10 +3904,16 @@ def view_disk(who: Ident, snap: dict | None, acc: Access | None = None, *, lite:
     if not snap:
         return None
     if who.role == "admin":
-        return _view_disk(who, snap, admin_projects(who), lite=lite)
-    acc = acc or access(who, snap)
-    person, _ = person_of(who.name)
-    return _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
+        d = _view_disk(who, snap, admin_projects(who), lite=lite)
+    else:
+        acc = acc or access(who, snap)
+        person, _ = person_of(who.name)
+        d = _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
+    if isinstance(d, dict) and isinstance(d.get("colors"), dict) and d["colors"]:
+        pcols = _build_person_colors(snap, d["colors"].keys())
+        if pcols:
+            d = {**d, "colors": {k: pcols.get(k, v) for k, v in d["colors"].items()}}
+    return d
 
 
 def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None = None) -> dict | None:
