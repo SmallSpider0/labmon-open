@@ -250,7 +250,7 @@ class ProjectTotalsIntegrationTest(MediumTest):
         self.tmp = fixtures.isolated(self, primary=True, reset_overview=True)
 
     def test_worker_passthrough_and_zipapp_size_limit(self):
-        self.assertLessEqual(len(WCTL.worker_zipapp_bytes()), 352000)
+        self.assertLessEqual(len(WCTL.worker_zipapp_bytes()), WCTL.WORKER_ZIPAPP_MAX_BYTES)
         w = object.__new__(WC.Worker)
         w.host = "h1"
         w.info = {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "A100", "total": 81920}]}

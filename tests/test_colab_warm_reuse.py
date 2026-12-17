@@ -855,7 +855,7 @@ class TestRedteamP1AndP2Closures(MediumTest):
         import zipfile
         from labmon import workerctl as WCTL
         raw = WCTL.worker_zipapp_bytes()
-        self.assertLessEqual(len(raw), 352_000)
+        self.assertLessEqual(len(raw), WCTL.WORKER_ZIPAPP_MAX_BYTES)
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
             self.assertTrue(all(i.compress_type == zipfile.ZIP_DEFLATED for i in zf.infolist()))
         # P1-05：nvidia-smi 报 N/A 或缺失一律阻断复用

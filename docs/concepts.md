@@ -8,7 +8,7 @@
 | # | 概念 | 唯一实现 |
 |---|---|---|
 | 1 | ssh 参数与执行；按主机隔离长连接与专用密钥 | `lan.ssh_argv`（`ctl_path`、`ext_known_hosts`）、`lan.host_ssh_argv`、`lan.close_host_ssh`、`lan.ssh_run` |
-| 2 | 远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包 | `workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）、`workerctl.worker_zipapp_bytes`（`workerctl._strip_py_source`） |
+| 2 | 远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包 | `workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）、`workerctl.worker_zipapp_bytes`（`workerctl._strip_py_source`、`workerctl.WORKER_ZIPAPP_MAX_BYTES`） |
 | 3 | 本机是否在内网；主机是否需要内网；按主机并行探测 | `lan.check`、`lan.gather`、`link.needs_lan`、`link.ensure_lan`（`Link.needs_lan`） |
 | 4 | 整文件原子覆盖写 | `state.write_atomic`（支持 `str \| bytes`，`save_json`、`collect.write_page`、`users.json`、头像落盘共用） |
 | 5 | 本机状态根目录与 `overview/` 目录 | `state.state_root`、`state.state_dir` |
@@ -279,7 +279,7 @@
 按上表同号列出各概念的核心口径、关键不变量与边界约束；具体实现位置见上表同号行，完整行为规格以对应 `docs/` 专题文档与代码为准。
 
 1. **ssh 参数与执行；按主机隔离长连接与专用密钥**：按主机隔离 ControlMaster 长连接，支持外部机专用 SSH 密钥与独立 `ext_known_hosts`，避免多主机频繁新建连接触发限流。
-2. **远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包**：传到服务器持久使用的 `labmon_worker.py`、`worker/*.py`、`ka.sh` 与共享盘 README 仅取 `main` 已提交版本，不带未合并分支或脏工作区。Colab 临时 Agent 经 `workerctl.worker_zipapp_bytes` 打成纯标准库可执行 zipapp，打包期经 `_strip_py_source` 剥离注释与 docstring，压缩缩进与字符串外的逗号后空白，保留等量换行确保 Traceback 行号与源码一致。
+2. **远端持久化代码仅取 main 已提交版本；轻量 zipapp 打包**：传到服务器持久使用的 `labmon_worker.py`、`worker/*.py`、`ka.sh` 与共享盘 README 仅取 `main` 已提交版本，不带未合并分支或脏工作区。Colab 临时 Agent 经 `workerctl.worker_zipapp_bytes` 打成纯标准库可执行 zipapp，打包期经 `_strip_py_source` 剥离注释与 docstring，压缩缩进与字符串外的逗号后空白，保留等量换行确保 Traceback 行号与源码一致；防误打包安全体积上限唯一收口为 `workerctl.WORKER_ZIPAPP_MAX_BYTES`（`512 * 1024`，即 512 KiB）。
 3. **本机是否在内网；主机是否需要内网；按主机并行探测**：主机是否依赖内网由 `link.needs_lan` / `ensure_lan` 一处判定（`SSHLink` 看是否配了 `ssh` 目标，`AgentLink`/`PushLink` 恒不需要）。`lan.gather` 按主机并行探测、各走独立长连接，远程失败时复检本机是否离开内网。
 4. **整文件原子覆盖写**：先写同目录临时文件再原子改名；需要 `0600` 权限时建临时文件即设定，不产生半写状态或短暂放宽权限窗口。
 5. **本机状态根目录与 `overview/` 目录**：状态根目录取 `LABMON_STATE`（缺省 `~/.local/state/labmon`），工作台状态置于其下 `overview/`，`tools/issue_watch.py` 已见记录也存此根下。

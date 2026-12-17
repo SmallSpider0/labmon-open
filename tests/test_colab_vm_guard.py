@@ -72,7 +72,7 @@ class VmTest(MediumTest):
             self.assertTrue(labmon_ephemeral.install_verified_script(script, data["sha"], encoded))
         ast.parse(Path(script).read_text(), feature_version=(3, 8))
         bundle = workerctl.worker_zipapp_bytes()
-        self.assertLessEqual(len(bundle), 351459)
+        self.assertLessEqual(len(bundle), workerctl.WORKER_ZIPAPP_MAX_BYTES)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
             self.assertFalse(any("colab_vm_guard" in n for n in archive.namelist()))
 

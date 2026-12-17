@@ -72,7 +72,7 @@ class SyncContract(SmallTest):
 class ZipappContract(MediumTest):
     def test_size(self):
         data = workerctl.worker_zipapp_bytes()
-        self.assertLessEqual(len(data), 351438)
+        self.assertLessEqual(len(data), workerctl.WORKER_ZIPAPP_MAX_BYTES)
         self.assertFalse(any("colab_" in n for n in zipfile.ZipFile(io.BytesIO(data)).namelist()))
 
 
