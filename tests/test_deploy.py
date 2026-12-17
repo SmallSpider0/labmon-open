@@ -184,7 +184,7 @@ class DeployTest(MediumTest):
 
     def test_docs_tests_tools_only_no_restart(self):
         """只改了文档、测试、工具：不重启、不采集、不拉 worker，照样核对。"""
-        r = self.rig(files=["docs/workbench.md", "AGENTS.md", "tests/test_x.py", "tools/deploy.py", ".github/x.yml", "skills/a/SKILL.md", ".claude/settings.json"])
+        r = self.rig(files=["docs/workbench.md", "AGENTS.md", "tests/test_x.py", "tools/deploy.py", ".github/x.yml", "skills/a/SKILL.md"])
         rc, out = r.run()
         self.assertEqual(rc, 0, out)
         self.assertNotIn("kickstart", r.calls)
@@ -1306,11 +1306,11 @@ class AutoCleanBranchesTest(SmallTest):
 HEAD ce51f631075caa10d8f08b74c63bafff6e5b2de7
 branch refs/heads/main
 
-worktree /Users/alice/Projects/labmon/.claude/worktrees/agent-1
+worktree /Users/alice/Projects/labmon-wt/agent-1
 HEAD a2a11faa8817bb589fc01c5c160b536a4f2dddfe
 branch refs/heads/feature/active-worktree
 
-worktree /Users/alice/Projects/labmon/.claude/worktrees/detached
+worktree /Users/alice/Projects/labmon-wt/detached
 HEAD deadbeef
 detached
 """
