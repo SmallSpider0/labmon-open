@@ -362,6 +362,8 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual(len(tick["dispatched"]), 1)
 
     def test_drain_at_22h_even_without_estimate(self):
+        from labmon.colab_pool import schedule
+        self.assertFalse(schedule.fits_lifetime({}, {"born_at": self.now-22*3600}, self.now, fresh=True))
         self.aged_card(22)
         self.add(True, "unknown | echo ok")
         self.assertTrue(self.overview()["warm_cards"][0]["draining"])
@@ -384,16 +386,41 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual(third["est_start_ts"], second["est_end_ts"])
         self.assertNotIn("est_switch_ts", third)
 
-    def test_oversize_warns_without_grab_loop(self):
-        self.add(False, "long | echo ok # est_min=1411")
-        self.assertIn("超时", self.overview()["waiting"][0]["lifetime_warning"])
+    def _check_fresh_launch(self, minutes, delay):
+        self.add(False, f"long | echo ok # est_min={minutes}")
+        if minutes == 1411:
+            self.assertIn("超时", self.overview()["waiting"][0]["lifetime_warning"])
         op = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"][0]
         result = CP.handle_grab_new_result(self.pid, op["op_id"], {
             "ok": True, "session_name": op["session_name"], "accel": op["accel"], "high_mem": True,
         }, t=self.now+1)
         self.assertEqual(result["action"], "launched")
-        self.assertIn("超时", self.overview()["warm_cards"][0]["slots"][0]["lifetime_warning"])
-        self.assertEqual(len(_poll_and_sync_online(self.pid, self.now+2)), 1)
+        if minutes == 1411:
+            self.assertIn("超时", self.overview()["warm_cards"][0]["slots"][0]["lifetime_warning"])
+        from labmon import agent
+        t = self.now+1+delay
+        agent.provider_record_heartbeat(self.pid, dict(_sample(t), sessions=[{"name": op["session_name"]}]),
+                                        provider_id="p1", t=t)
+        cmd, = _poll_and_sync_online(self.pid, t)
+        self.assertEqual(cmd["payload"]["job_name"], "long")
+
+    def test_oversize_warns_without_grab_loop(self):
+        self._check_fresh_launch(1411, 1)
+
+    def test_fresh_launch_at_exact_lifetime(self):
+        self._check_fresh_launch(1410, 1)
+
+    def test_fresh_launch_after_three_minutes(self):
+        self._check_fresh_launch(1408, 180)
+
+    def test_hour_old_card_rejected_for_full_lifetime(self):
+        CP.update_pool_config(self.pid, {"max_concurrent": 2}, who=self.owner)
+        self.aged_card(1)
+        self.add(True, "long | echo ok # est_min=1410")
+        tick = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]
+        self.assertFalse(tick.get("absorbed"))
+        self.assertEqual(len(tick["dispatched"]), 1)
+        self.assertEqual(self.overview()["warm_cards"][0]["state"], "releasing")
 
     def test_floor_stops_grab_and_reuse_without_max_cu(self):
         self.add(True, "new | echo ok # est_min=10")

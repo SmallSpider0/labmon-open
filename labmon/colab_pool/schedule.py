@@ -81,11 +81,9 @@ def fits_lifetime(job, card, start, *, fresh=False):
     if deadline is None:
         # 手工卡没有可验证的剩余窗口，不能承诺任何正估时。
         return not (card.get("adopted") and job.get("est_min"))
-    # 超长任务仅允许新申请的首单尝试，避免不断申请又退回。
+    # 新卡首单仍受排空限制，但不因准备或投递耗时越过收尾线而反复抢卡。
     minutes = job.get("est_min") or 0
-    return not draining(card, start) and (
-        round(start + minutes * 60, 3) <= deadline or fresh and minutes > _continuous_minutes()
-    )
+    return not draining(card, start) and (fresh or round(start + minutes * 60, 3) <= deadline)
 
 
 def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
