@@ -471,53 +471,44 @@ class PurePythonDriveOpsTest(MediumTest):
         self.assertIsNone(m_err)
         self.assertTrue(any(e["Path"] == "projects/demo/ckpt.pt" and e["Size"] == 4096 for e in (m_entries or [])))
 
+    def _clock_opener(self, inner, steps: list[float], now: list[float], timeouts: list[float]):
+        seq = list(steps)
+
+        class _ClockOpener:
+            def open(self, req: urllib.request.Request, timeout: float = 0):
+                timeouts.append(float(timeout))
+                resp = inner.open(req, timeout=timeout)
+                now[0] += seq.pop(0) if seq else 0.0
+                return resp
+
+        return _ClockOpener()
+
     def test_list_tree_deadline_bounds_request_timeout_retries_and_last_page(self) -> None:
         pool_root = self.fake.add_folder("root", "labmon_pool")
         self.fake.add_file(pool_root, "a.bin", b"a" * 10)
         self.fake.add_file(pool_root, "b.bin", b"b" * 10)
         self.fake.page_limit = 1
-        now = [100.0]
-        timeouts: list[float] = []
-
-        class _ClockOpener:
-            def __init__(self, inner, steps: list[float]) -> None:
-                self._inner = inner
-                self._steps = list(steps)
-
-            def open(self, req: urllib.request.Request, timeout: float = 0):
-                timeouts.append(float(timeout))
-                resp = self._inner.open(req, timeout=timeout)
-                now[0] += self._steps.pop(0) if self._steps else 0.0
-                return resp
-
-        # 1. 最后一页返回时已超截止时间，绝不返回成功，且单次请求 timeout 被剩余时间截断
-        c1 = CDS.DriveV3Client(
+        now, timeouts = [100.0], []
+        mk = lambda op, steps, slp=lambda _: None: CDS.DriveV3Client(
             token_provider=self.provider.make_token_provider(),
-            opener=_ClockOpener(self.opener, [0.5, 3.5, 2.0, 2.0]),
-            timeout=30,
-            sleep=lambda _: None,
-            monotonic=lambda: now[0],
+            opener=self._clock_opener(op, steps, now, timeouts),
+            timeout=30, sleep=slp, monotonic=lambda: now[0],
         )
-        res1, err1 = c1.list_tree_entries(timeout_s=5.0)
-        self.assertIsNone(res1)
-        self.assertEqual(err1, "timeout")
+        # 1. 多页扫描单次请求 timeout 被剩余时间截断且超时返回 timeout
+        self.assertEqual(mk(self.opener, [0.5, 3.5, 2.0, 2.0]).list_tree_entries(timeout_s=5.0), (None, "timeout"))
         self.assertTrue(any(t <= 1.05 for t in timeouts), f"单次请求 timeout 应受剩余截止时间约束：{timeouts}")
 
         # 2. HTTP 503 重试延迟超过剩余截止时间时立即中止、零 sleep、返回 timeout
-        now[0] = 200.0
-        sleeps: list[float] = []
+        now[0], sleeps = 200.0, []
         self.fake.faults.append(lambda m, u, h, b: (503, b'{"error":"busy"}', {}) if "/files?" in u else None)
-        c2 = CDS.DriveV3Client(
-            token_provider=self.provider.make_token_provider(),
-            opener=_ClockOpener(self.opener, [0.2, 0.2]),
-            timeout=30,
-            sleep=lambda d: sleeps.append(d),
-            monotonic=lambda: now[0],
-        )
-        res2, err2 = c2.list_tree_entries(timeout_s=0.5)
-        self.assertIsNone(res2)
-        self.assertEqual(err2, "timeout")
+        self.assertEqual(mk(self.opener, [0.2, 0.2], sleeps.append).list_tree_entries(timeout_s=0.5), (None, "timeout"))
         self.assertEqual(sleeps, [])
+
+        # 3. 空盘最后一页返回 {"files": []} 但请求期间单调时钟推进 100s，timeout_s=1 必须返回 (None, "timeout") 而非 ([], None)
+        self.fake.faults.clear()
+        now[0] = 300.0
+        empty_op = _make_drive_opener(FakeDriveState(valid_tokens={"ya29.member-1"}))
+        self.assertEqual(mk(empty_op, [0.1, 100.0]).list_tree_entries(timeout_s=1.0), (None, "timeout"))
 
     def test_scan_401_refresh_auth_error_keeps_quota_cache_and_cu_sync(self) -> None:
         from labmon import state as ST
@@ -570,8 +561,12 @@ class PurePythonDriveOpsTest(MediumTest):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 colab_drive.drive_cli(["pull", "--local", "--pool", "colab:boss", "--project", "demo", "--dst", "./out"])
-        # 2. 扫描前端/文档/skill 中所有 `labmon colab drive <subcmd>` 示例命令的选项均真实受支持
+        # 2. 扫描前端/文档/README/skill 中所有 `labmon colab drive*` 示例命令的选项均真实受支持
         known_flags = {
+            "drive-login": {"--client-file", "--no-browser", "--logout", "--status", "--timeout", "--json"},
+            "drive-status": {"--client-file", "--no-browser", "--logout", "--status", "--timeout", "--json"},
+            "drive-setup": {"--pool", "--pool-root", "--json"},
+            "drive-cleanup": {"--colab-bin"},
             "ls": {"--project", "--path", "--json"},
             "push": {"--project", "--json", "--drive"},
             "fetch": {"--project", "--job", "--attempt-id", "--dst", "--json"},
@@ -584,10 +579,11 @@ class PurePythonDriveOpsTest(MediumTest):
                          "--user", "--run-id", "--local", "--workers", "--timeout", "--dst-remote", "--base-dir",
                          "--out-dir", "--log", "--ckpt-dir", "--attempt-id", "--allow-shared-write"},
         }
-        pat = re.compile(r"labmon colab drive (push-ckpt|push-out|ls|push|fetch|pull)\b([^\n`\"']*)")
-        for rel in ("labmon/overview_js/account.js", "labmon/overview_js/colab.js", "README.md", "docs/api.md", "skills/lab-experiments/colab.md"):
+        pat = re.compile(r"labmon colab (?:(drive-login|drive-status|drive-setup|drive-cleanup)|drive (push-ckpt|push-out|ls|push|fetch|pull))\b([^\n`\"']*)")
+        for rel in ("labmon/overview_js/account.js", "labmon/overview_js/colab.js", "README.md", "docs/api.md", "docs/workbench.md", "skills/lab-experiments/colab.md"):
             text = (fixtures.ROOT / rel).read_text(encoding="utf-8")
             for m in pat.finditer(text):
-                sub, tail = m.group(1), re.split(r"[；;|）)），,]", m.group(2))[0]
+                sub = m.group(1) or m.group(2)
+                tail = re.split(r"[；;|）)），,]", m.group(3))[0]
                 for flag in re.findall(r"--[a-z][a-z0-9-]*", tail):
-                    self.assertIn(flag, known_flags[sub], f"{rel} 中的 `labmon colab drive {sub}` 使用了不支持的参数 {flag}")
+                    self.assertIn(flag, known_flags[sub], f"{rel} 中的 `labmon colab {sub}` 使用了不支持的参数 {flag}")

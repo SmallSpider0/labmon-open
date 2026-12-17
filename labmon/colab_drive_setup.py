@@ -40,6 +40,8 @@ def classify(exc):
             return exc.code
         return str(exc) if str(exc) in _HINT else "login_required"
     if isinstance(exc, DS.DriveSyncError):
+        if exc.kind == "timeout":
+            return "network"
         if exc.kind in ("binding_conflict", "permission_conflict", "rate_limit", "network"):
             return exc.kind
         if exc.status == 401:
@@ -221,6 +223,8 @@ def setup_cli(argv):
     report["message"] = _HINT.get(code, "请检查 Google Drive OAuth 配置后重新体检")
     if code in ("login_required", "token_expired", "scope_unknown", "scope_insufficient"):
         report["command"] = "labmon colab drive-login"
+    elif code == "oauth_client_missing":
+        report["command"] = "labmon colab drive-login --client-file <下载的JSON路径>"
     if a.json:
         print(json.dumps(report, ensure_ascii=False))
     else:

@@ -1494,6 +1494,8 @@ const COLAB_DRIVE_RESULT_ERR = {
   network:                     "网络连接异常，稍后自动重试",
   rate_limit:                  "触发 Google Drive 限流，稍后自动重试",
   scope_insufficient:          "当前 Drive 授权范围不足",
+  token_expired:               "Google Drive 授权已过期（invalid_grant），池主运行 labmon colab drive-login 重登后自动续传",
+  oauth_client_missing:        "尚未配置桌面 OAuth 客户端，管理员在 #/colab 顶部配置一次或池主导入 JSON 后即可恢复",
 };
 
 /**
