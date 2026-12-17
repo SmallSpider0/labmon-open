@@ -42,7 +42,7 @@ from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
 from .colab_drive_setup import DriveSetup
-from .colab_pool.model import _sessions_snapshot_trustworthy
+from .colab_pool.model import _sessions_snapshot_trustworthy, unnamed_session_count
 from . import colab_drive as CD
 from . import colab_launch as CLN
 from . import colab_relay as CR
@@ -288,9 +288,13 @@ def stop_colab_session(
     deadline: float | None = None,
     wait: Callable[[float], None] = time.sleep,
     verify_sessions: bool = True,
+    expected_endpoint: str | None = None,
+    adopted: bool = False,
     on_notice: Callable[[str | None, str | None], None] | None = None,
 ) -> dict[str, Any]:
     """两阶段幂等 `colab stop`：在 deadline 预算内对 SSLError 等瞬断做有界重试，随后复查 sessions 确权消失。"""
+    if session_name.strip() in ("", "?") or not (adopted or CLP.is_managed_session_name(session_name)):
+        return {"ok": False, "confirmed": False, "error_kind": "forbidden", "session_name": session_name}
     eff_deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_STOP_DEADLINE_S)
     # 给第二阶段留出复核窗口，两阶段各自的锁等待、子进程与退避都计入总预算。
     left = max(0.0, eff_deadline - time.monotonic())
@@ -323,10 +327,12 @@ def stop_colab_session(
             "ok": False, "confirmed": False, "session_name": session_name,
             "status": "probe_error", "error": f"stop 执行后复核 sessions 失败：{ls_err}", "error_kind": ls_kind or "transient",
         }
-    if _has_ambiguous_sessions(sessions):
+    # 只有停前核实过的端点也已消失，才可排除停后丢名。
+    if _has_ambiguous_sessions(sessions) or (unnamed_session_count(sessions) and (
+            not expected_endpoint or any(s.get("endpoint") == expected_endpoint for s in sessions))):
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
-            "status": "probe_error", "error": f"stop 后复核 sessions 仍存在未命名孤儿会话（?），无法确认 {session_name} 已释卡",
+            "status": "probe_error", "error": f"停卡后会话身份仍有歧义，无法确认 {session_name} 已释卡",
             "error_kind": "ambiguous",
         }
     still_there = any(s["name"] == session_name for s in sessions)
@@ -980,7 +986,16 @@ class ColabHostDaemon:
         sid, sseq, obs_at = self._next_sample_meta()
         return raw_s, ls_err, ls_kind, sid, sseq, obs_at
 
+    def _local_ambiguous(self, sessions: Sequence[Mapping[str, Any]]) -> bool:
+        pending = self.state.inflight_items() + self.state.pending_ack_items()
+        return not _sessions_snapshot_trustworthy(
+            True, sessions, grab={"warm_cards": self.state.managed_sessions()},
+            inflight=any(r.get("op") in ("new", "stop", "launch_worker") for _, r in pending)
+        )[0]
+
     def _is_owned_locally(self, session_name: str, payload: Mapping[str, Any] | None = None) -> bool:
+        if session_name.strip() in ("", "?"):
+            return False
         local = self.state.managed_sessions().get(session_name) or {}
         incoming = payload or {}
         if incoming.get("pool_id", self.pool_id) != self.pool_id:
@@ -1227,6 +1242,7 @@ class ColabHostDaemon:
                     eff_obs = auto_obs if eff_obs is None else eff_obs
                 sessions = self._enrich_sessions(sessions)
             usage, sent_u_gen, usage_sampled_at, drive_sum, sent_d_gen = self._read_cached_usage_and_drive_with_gen()
+            ambiguous = self._local_ambiguous(sessions)
             body: dict[str, Any] = {
                 "version": HOST_VERSION,
                 "os": f"{PYPLAT.system().lower()}/{PYPLAT.machine().lower()}",
@@ -1235,7 +1251,7 @@ class ColabHostDaemon:
                 "reconciled": self.reconciled or reconciling,
                 "guard_version": 1, "recovery_gen": self.recovery.generation,
                 "guard_events": self.state.guard_events(),
-                "sessions_complete": bool(eff_ok and not _has_ambiguous_sessions(sessions)),
+                "sessions_complete": bool(eff_ok and not ambiguous),
                 "control_gen": self.state.control_gen(),
                 **self.sharing.report, "sync_protocol": 1,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
@@ -1243,7 +1259,8 @@ class ColabHostDaemon:
                 "drive_available": bool(self.drive_auth is not None or self.sharing.runtime is not None or CD.has_local_drive_auth()),
                 "inflight_ops": [k for k, _ in self.state.inflight_items()],
                 "sessions_ok": eff_ok,
-                "sessions_ambiguous": _has_ambiguous_sessions(sessions),
+                "sessions_ambiguous": ambiguous,
+                "unnamed_session_count": unnamed_session_count(sessions),
                 "sample_id": eff_sid,
                 "sample_seq": eff_sseq,
                 "observed_at": eff_obs,
@@ -1294,9 +1311,11 @@ class ColabHostDaemon:
         sessions, ls_err, ls_kind, init_sid, init_sseq, init_obs = self._sample_sessions()
         if ls_err is not None:
             _host_log(f"reconcile 启动对账失败 error_kind={ls_kind}，{CC.failure_summary(ls_err, ls_kind)}")
+            self.send_heartbeat(sessions=[], sessions_ok=False, sessions_error=ls_err,
+                                sample_id=init_sid, sample_seq=init_sseq, observed_at=init_obs)
             return {"ok": False, "error": ls_err, "error_kind": ls_kind, "reconciled_ops": []}
         by_name = {s["name"]: s for s in sessions if s.get("name") != "?"}
-        has_amb = _has_ambiguous_sessions(sessions)
+        has_amb = self._local_ambiguous(sessions)
         reconciled_ops: list[dict[str, Any]] = []
         mutated_sessions = False
         now = self.clock()
@@ -1317,11 +1336,7 @@ class ColabHostDaemon:
                         "op_id": op_id, "op": "new", "ok": False, "reconciled": True,
                         "session_name": sname, "error_kind": "lost",
                         "sessions_ambiguous": has_amb,
-                        "error": (
-                            f"供给侧重启对账发现未命名孤儿会话（?），无法确认 {sname} 是否已开出"
-                            if has_amb
-                            else f"供给侧重启对账确认会话 {sname} 未在 Colab 服务端创建"
-                        ),
+                        "error": f"供给侧重启对账确认会话 {sname} 未在 Colab 服务端创建",
                     }
                 self._deliver_ack(op_id, ack_body, record_completed=True)
                 reconciled_ops.append(ack_body)
@@ -1437,7 +1452,7 @@ class ColabHostDaemon:
         )
         self.reconciled = bool(code == 200 and response.get("ok") and response.get("reconcile_accepted", True)
                                and not (response.get("duplicate_sample") or response.get("stale_sample"))
-                               and hb_ok and not _has_ambiguous_sessions(hb_sessions)
+                               and hb_ok and not self._local_ambiguous(hb_sessions)
                                and generation == self.recovery.generation and not self.state.pending_ack_items())
         if self.reconciled:
             self.auto_sync.reconcile(response.get("sync_assignments", []), hb_sessions)
@@ -1477,19 +1492,20 @@ class ColabHostDaemon:
         self.state.note_managed_session(sname, {"managed": True, "origin_op_id": op_id, "adopted": False, "accel": accel, "high_mem": high_mem, "started_at": round(now, 3)})
         sessions, ls_err, _k, sid, sseq, obs_at = self._sample_sessions()
         found = next((s for s in sessions if s["name"] == sname), None)
-        if found and not _has_ambiguous_sessions(sessions):
+        if found and not ls_err and not _has_ambiguous_sessions(sessions):
             self.state.note_managed_session(sname, {"endpoint": found["endpoint"]})
         else:
             self.reconciled = False
             self.recovery.request_recovery("等待新会话身份确认")
             return {"op_id": op_id, "op": "new", "ok": False, "session_name": sname,
-                    "status": "probe_error", "error_kind": "lost", "error": "新会话身份尚未确认"}
+                    "status": "probe_error", "error_kind": "probe_error", "error": "新会话身份尚未确认"}
         res = {
             "op_id": op_id, "op": "new", "ok": True, "session_name": sname,
-            "endpoint": found["endpoint"] if found else "",
-            "accel": found["accel"] if found else accel,
-            "high_mem": found["high_mem"] if found else high_mem,
+            "endpoint": found["endpoint"], "accel": found["accel"], "high_mem": found["high_mem"],
         }
+        # 有未命名会话时先送明确回执，再用原采样上报，避免本次操作被当作未决。
+        if unnamed_session_count(sessions):
+            return dict(res, _sample=(sessions, sid, sseq, obs_at))
         # 分配成功后采集 usage 并立刻随心跳上报驱动池账本（P2-01）
         self.send_heartbeat(
             sessions=sessions if ls_err is None else [],
@@ -1714,6 +1730,8 @@ class ColabHostDaemon:
                 return dict(failure, status="probe_error")
             found = next((s for s in live if s["name"] == sname), None)
             if not found:
+                if unnamed_session_count(live):
+                    return dict(failure, status="probe_error")
                 return {"ok": True, "confirmed": True, "session_name": sname, "sessions": live}
             endpoint = local.get("endpoint") or payload.get("endpoint")
             if not endpoint or found.get("endpoint") != endpoint:
@@ -1744,6 +1762,7 @@ class ColabHostDaemon:
             if generation is not None and not self._still_offline(generation):
                 return failure
             return stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config,
+                                      expected_endpoint=endpoint, adopted=bool(local.get("adopted") or payload.get("adopted")),
                                       deadline=deadline, wait=self.sleep, on_notice=self._note_cli_update_notice)
 
     def _still_offline(self, generation):
@@ -1845,6 +1864,9 @@ class ColabHostDaemon:
         if res.get("confirmed"):
             sid, sseq, obs_at = self._next_sample_meta()
             self.state.drop_managed_session(sname)
+            if unnamed_session_count(res.get("sessions") or []):
+                return dict(res, op_id=op_id, op="stop", host_id=hid, instance_id=iid,
+                            _sample=(res["sessions"], sid, sseq, obs_at))
             # 停卡确认后采集最新 usage 并立刻随心跳上报结算账本（采样时刻即时固化，P0-V03/P2-01）
             self.send_heartbeat(
                 sessions=res.get("sessions"), sessions_ok=True, include_usage=True,
@@ -1919,7 +1941,7 @@ class ColabHostDaemon:
             ack = {
                 "op_id": op_id, "op": "sessions", "ok": err is None,
                 "sessions": enriched,
-                "sessions_ambiguous": _has_ambiguous_sessions(enriched),
+                "sessions_ambiguous": self._local_ambiguous(enriched),
                 "boot_id": self._boot_id,
                 "sample_id": sid,
                 "sample_seq": sseq,
@@ -1984,7 +2006,11 @@ class ColabHostDaemon:
             if op == "launch_worker" and self.state.get_inflight(op_id):
                 self._deliver_ack(op_id, ack, record_completed=False, keep_inflight=True)
             return ack
+        sample = ack.pop("_sample", None)
         self._deliver_ack(op_id, ack, record_completed=True)
+        if sample:
+            self.send_heartbeat(sessions=sample[0], sample_id=sample[1], sample_seq=sample[2],
+                                observed_at=sample[3], include_usage=True)
         return ack
 
     def _keepalive_one(self, op_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -2153,6 +2179,9 @@ class ColabHostDaemon:
         self.recovery.pending.wait(delay) if self.sleep is time.sleep else self.sleep(delay)
 
     def _recover_launch(self, op_id, name, local, rec):
+        # 旧在途记录可能只有本池创建的名称和进程号，个人名称仍须有收编凭证。
+        if not (self._is_owned_locally(name, rec) or CLP.is_managed_session_name(name, owner=CLP.colab_pool_owner(self.pool_id))):
+            return None, None
         pid, stamp = _inflight_remote_proc(local, rec, rec.get("instance_id"))
         if pid or not rec.get("guard_version"):
             return pid, stamp

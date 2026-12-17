@@ -39,7 +39,7 @@ from .model import (
     _queue_cleanup_in_tx, _queue_outbox_in_tx, _record_processed_op, _refresh_unsubmitted_task_targets,
     _save_grab_in_tx, _session_matches_targets, _update_mem_watermark, canonical_pool_id, colab_pool_owner,
     colab_tier_key, is_managed_session_name, is_pool_owned_session, next_colab_check_at,
-    normalize_colab_targets, validate_colab_grab_settings,
+    normalize_colab_targets, validate_colab_grab_settings, _sessions_snapshot_trustworthy,
 )
 from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _pool_grab, _require_member_in_tx, ensure_migrated, get_pool,
@@ -1664,9 +1664,7 @@ def handle_provider_ack(
         sessions_ok = bool(body.get("ok", True))
         raw_sessions = body.get("sessions") if sessions_ok else None
         sessions = raw_sessions if isinstance(raw_sessions, list) else []
-        sessions_amb = bool(body.get("sessions_ambiguous")) or any(
-            isinstance(s, Mapping) and str(s.get("name") or "").strip() == "?" for s in sessions
-        )
+        sessions_amb = bool(body.get("sessions_ambiguous")) or not isinstance(raw_sessions, list)
         target_tid = str(body.get("task_id") or "").strip()
         attempt_oid = str(body.get("attempt_op_id") or "").strip() or None
         # 严禁拿 op_id 顶替 sample_id 或拿服务端 now 顶替缺失 observed_at
@@ -1697,6 +1695,8 @@ def handle_provider_ack(
                     if sw_ack:
                         _save_grab_in_tx(conn, pid, pstate, grab, now)
                 else:
+                    sessions_amb = not _sessions_snapshot_trustworthy(
+                        sessions_ok, sessions, ambiguous=sessions_amb, grab=grab, inflight=bool(cur_inflight))[0]
                     _, sync_changed, _gone = _sync_warm_cards_from_sessions(
                         grab, sessions, now,
                         pid=pid,

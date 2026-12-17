@@ -1157,22 +1157,55 @@ def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[
     return False
 
 
+def unnamed_session_count(sessions: Sequence[Mapping[str, Any]]) -> int:
+    return sum(1 for s in sessions if isinstance(s, Mapping) and str(s.get("name") or "").strip() == "?"
+               and str(s.get("endpoint") or "").strip())
+
+
 def _sessions_snapshot_trustworthy(
     sessions_ok: bool,
     sessions: Sequence[Mapping[str, Any]],
     *,
     ambiguous: bool = False,
+    grab: Mapping[str, Any] | None = None,
+    inflight: bool = False,
 ) -> tuple[bool, str | None]:
-    """判断 sessions 快照是否完整可信（可用于解除 needs_reconcile 或判定会话消失，P0-03）。"""
+    """先验快照身份，再核对未命名会话是否可能属于在途操作或丢名的托管卡。"""
     if not sessions_ok:
         return False, "sessions_query_failed"
-    names = {str(s.get("name") or "").strip() for s in sessions if isinstance(s, Mapping)}
-    if ambiguous or len(sessions) > 64 or len(names) != len(sessions) or names.intersection({"", "?"}):
-        return False, "ambiguous_orphan_sessions"
-    for key in ("endpoint", "instance_id"):
-        values = [item[key] for item in sessions if item.get(key)]
-        if len(values) != len(set(values)):
-            return False, "ambiguous_orphan_sessions"
+    reject = (False, "ambiguous_orphan_sessions")
+    if ambiguous or len(sessions) > 64:
+        return reject
+    named: dict[str, Mapping[str, Any]] = {}
+    endpoints: set[str] = set()
+    instances: set[str] = set()
+    for item in sessions:
+        if not isinstance(item, Mapping):
+            return reject
+        name = str(item.get("name") or "").strip()
+        endpoint = str(item.get("endpoint") or "").strip()
+        instance = str(item.get("instance_id") or "").strip()
+        if not name or name in named or endpoint in endpoints or instance in instances:
+            return reject
+        if endpoint:
+            endpoints.add(endpoint)
+        if instance:
+            instances.add(instance)
+        if name == "?":
+            if not endpoint or any(item.get(k) for k in ("origin_op_id", "managed", "adopted")):
+                return reject
+        else:
+            named[name] = item
+    if len(named) != len(sessions):
+        state = grab or {}
+        if inflight or any(t.get("status") in ("submitting", "needs_reconcile") for t in state.get("tasks", ())):
+            return reject
+        for name, card in state.get("warm_cards", {}).items():
+            live = named.get(name)
+            if not live or (card.get("endpoint") and card["endpoint"] != live.get("endpoint")):
+                return reject
+            if any(card.get(k) and live.get(k) and card[k] != live[k] for k in ("instance_id", "origin_op_id")):
+                return reject
     return True, None
 
 

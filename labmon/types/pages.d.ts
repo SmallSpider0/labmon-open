@@ -97,6 +97,7 @@ declare global {
     title: string;
     message: string;
     extra: string;
+    sessionHint: string;
     upgradeHint: string;
     attention: boolean;
     blocked: boolean;
