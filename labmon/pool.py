@@ -3350,17 +3350,19 @@ def _aggregate_pool_usage(
         uuid_idx, cap = meta[hid]
         if hi <= lo or not gpu_h or not cap:
             return
+        # 只有累计挂起时长，按完整墙钟均摊扣除后的卡时。让卡只截断积分区间。
+        avg_cards = gpu_h / wall_h
         cards = _num_or_none(row.get("cards"))
         if cards is None or cards < 0:
-            cards = gpu_h / wall_h
+            cards = avg_cards
         uuids = row.get("g") or row.get("gpus") or ()
         slots = set(row.get("gi") or (uuid_idx.get(u, u) for u in uuids))
         ngpu = max(row.get("ngpu") or 0, len(uuids), len(slots))
         # 整机独占的卡数可超过任务实际绑定的卡数；卡号不全时也按主机总量处理。
         if not slots or len(slots) < ngpu or row.get("excl") == "host" or (cards > len(slots) and cards >= cap):
-            segments[hid].setdefault(None, []).append((lo, hi, ukey, cards))
+            segments[hid].setdefault(None, []).append((lo, hi, ukey, avg_cards))
         else:
-            rate = min(1.0, cards / ngpu)
+            rate = min(1.0, avg_cards / ngpu)
             for slot in slots:
                 segments[hid].setdefault(slot, []).append((lo, hi, ukey, rate))
 

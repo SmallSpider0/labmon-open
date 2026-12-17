@@ -4156,6 +4156,53 @@ class PoolSeriesTest(SmallTest):
         self.assertIn(rest, (3.3, 3.4))
         self.assertEqual(sum(round(x * 10) for x in (mine, peer, rest)), 40)
 
+    def test_suspended_usage_matches_totals(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000
+        done = {"p": "p-alice", "n": "a", "s": now - 3600, "t": now, "cards": 1, "gi": [0], "sus": 1800}
+        live = {"project": "p-bob", "name": "b", "t0": now - 3600, "cards": 1,
+                "gpus": ["G1-1"], "sus_s": 1800, "suspended": True}
+        DB.keep_usage("h1", [done], t=now)
+        snap = self._mk_snap(now, running=[live])
+        adm, _ = self._usage_views(snap)
+        for key, totals in (("alice", DB.usage_row_totals(done)),
+                            ("bob", DB.running_job_totals(live, {}, now))):
+            with self.subTest(key=key):
+                self.assertEqual(sum(r[2] for r in totals), 0.5)
+                self.assertEqual(adm[key]["gpu_h"], 0.5)
+                self.assertEqual(adm[key]["gpu"][-6:], [0.5] * 6)
+
+        # 同卡叠加一张整卡，按 1:2 分摊，逐桶均不超过一张。
+        snap["hosts"][0]["status"]["running"].append(
+            {"project": "p-c", "name": "c", "t0": now - 3600, "cards": 1, "gpus": ["G1-0"]})
+        adm, _ = self._usage_views(snap)
+        self.assertEqual((adm["alice"]["gpu_h"], adm["c"]["gpu_h"]), (0.33, 0.67))
+        for a, c in zip(adm["alice"]["gpu"], adm["c"]["gpu"]):
+            self.assertLessEqual(a + c, 1)
+
+    def test_suspended_usage_without_slots_and_release_tail(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000
+        # 缺卡号时仍按有效时长折算，显式 min 优先，不再扣 sus。
+        done = {"s": now - 3600, "t": now, "min": 30, "sus": 600, "ngpu": 1}
+        DB.keep_usage("h1", [
+            dict(done, p="p-alice", n="a", cards=1),
+            dict(done, p="p-bob", n="b", v_tail=30),
+        ], t=now)
+        live = {"t0": now - 3600, "use": {"sus_s": 1800}, "gpu_n": 1}
+        snap = self._mk_snap(now, running=[
+            dict(live, project="p-c", name="c", cards=1, vrel=now - 1800),
+            dict(live, project="p-d", name="d"),
+        ])
+        adm, _ = self._usage_views(snap)
+        for key in ("alice", "bob", "c", "d"):
+            with self.subTest(key=key):
+                released = key in ("bob", "c")
+                self.assertEqual(adm[key]["gpu_h"], 0.25 if released else 0.5)
+                self.assertEqual(adm[key]["gpu"][-6:], [0.5] * 3 + [0 if released else 0.5] * 3)
+
     def test_release_tail_and_cpu(self):
         from labmon import store as DB
         self._setup_pool_env()
