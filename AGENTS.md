@@ -109,7 +109,7 @@ python3.11 -I tools/type_gate.py all               # 类型门禁（pyright 零�
 ```
 
 - 推新提交后先查 `gh pr view <N> --json mergeable,mergeStateStatus`（冲突先变基），再前台 `gh pr checks <N> --watch` 等完（~5 分钟无 checks 即排查）。
-- 编码代理与 CLI 严禁调用本机或无头浏览器；视觉验收由总控用内置浏览器或人工完成。细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md#怎么测与离线预览)。Bash 搜索计数用 `/usr/bin/grep`。
+- 编码代理与 CLI 严禁调用本机或无头浏览器；视觉验收由总控用内置浏览器或人工完成，验收后即停预览服并关闭内置浏览器会话。细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md#怎么测与离线预览)。Bash 搜索计数用 `/usr/bin/grep`。
 
 ### 验收隔离与清理
 
