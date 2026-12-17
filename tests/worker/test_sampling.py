@@ -18,9 +18,9 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import Clock, running_job, usage_row, worker_module  # noqa: E402
+from fixtures import Clock, Hosts, running_job, usage_row, worker_module  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
-from helpers import UnitBase, wait_until  # noqa: E402
+from helpers import UnitBase, gpu_info, running_entry, wait_until  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
@@ -36,6 +36,102 @@ class UsageTest(SmallTest):
         (d / "cmdline").write_text(comm)
         if pss_kb is not None:
             (d / "smaps").write_text(f"Rss: {pss_kb * 2} kB\nPss: {pss_kb} kB\nPss: {pss_kb} kB\n")
+
+    def test_gpu_now_preserves_four_card_barrier(self):
+        """采样后才上卡的子进程不能打破四卡留位，真正外来进程仍使预约让路。"""
+        with tempfile.TemporaryDirectory() as td, Hosts(Path(td), LABMON_PROC=td) as hosts:
+            self.p = Path(td)
+            m, w, now = hosts.m, hosts.worker("t"), hosts.now()
+            w.info = gpu_info(ngpus=4)
+            cards = [g["uuid"] for g in w.info["gpus"]]
+            w.running["r"] = running_entry("run", "x", cards[:1], t0=now - 60, pid=100, key="r")
+            qs = hosts.queues({"a": ["wide|true # gpus=4 exclusive=gpu vram=8 est_min=30"],
+                               "b": ["long|true # gpus=1 vram=8 est_min=180"]})
+            w.queue_durs(qs)
+            _, reqs = w.requests(qs, False, pol=m.POLICY)
+            for r in reqs:
+                w.prep(r, now, {})
+                r["since"] = now - (m.POLICY["cap"] + 1 if r["name"] == "wide" else 0)
+            key = next(r["key"] for r in reqs if r["name"] == "wide")
+            started = []
+
+            def admit(gp):
+                return m.admit(reqs, set(), m.POLICY, {"b": 1}, now,
+                               lambda r: w.place(r, w.snapshot({}, gp=gp), launch=lambda x, cs: started.append(x["name"])),
+                               lambda r: w.shadow(r, now, m.POLICY, set(), {}, gp=gp), holds=w.excl_hold)
+
+            self.assertTrue(admit([])[0][2]["barrier"])
+            before = w.excl_hold[key]
+            self.proc(100, "sh", 100, 5100)
+            self.proc(101, "python", 101, 5101, ppid=100)
+            with mock.patch.dict(os.environ, LABMON_GPU_APPS="5101:1024:" + cards[0]):
+                gp = w.gpu_now()
+            out = admit(gp)
+            self.assertEqual(started, [])
+            self.assertEqual((gp[0]["owner"], gp[0]["pid"]), ("job", 101))
+            self.assertIs(gp[0]["_j"], w.running["r"])
+            self.assertEqual(w.excl_hold[key], before)
+            self.assertCountEqual(before["cards"], cards)
+            self.assertTrue(out[0][2]["barrier"])
+            self.assertGreater(before["until"], now)
+            self.assertEqual(out[0][2]["until"], round(before["until"]))
+            self.assertEqual(out[1][2]["behind"], ["a", "wide"])
+            self.proc(202, "external", 202, 5202)
+            with mock.patch.dict(os.environ, LABMON_GPU_APPS="5202:1024:" + cards[0]):
+                gp = w.gpu_now()
+            self.assertEqual((gp[0]["owner"], gp[0]["pid"]), ("other", 202))
+            self.assertFalse(admit(gp)[0][2].get("barrier"))
+            self.assertNotIn(key, w.excl_hold)
+            self.assertEqual(started, ["long"])
+
+    def test_gpu_now_ext_keepalive_and_expansion(self):
+        """同批新进程合扫一次，老进程扩卡不重扫，借机不可停的保活保留外部标记。"""
+        with tempfile.TemporaryDirectory() as td:
+            self.p = Path(td)
+            m = worker_module(self.p, LABMON_PROC=td)
+            w = m.Worker("t")
+            w.ovr = [{"kind": "guest", "target": "x"}]
+            w.ka_full = str(self.p / "keep_alive.py")
+            w.ext["old"] = {"name": "old", "project": "x", "pid": 100}
+            self.proc(101, "python", 100, 5101)
+            for pid, path in [(201, w.ka_full), (202, str(self.p / "other_keep_alive.py"))]:
+                self.proc(pid, "python", pid, pid + 5000)
+                (self.p / str(pid) / "cmdline").write_text("python\0" + path, encoding="utf-8")
+            apps = "5101:12:A,5201:34:B,5202:56:C"
+            with mock.patch.object(m, "scan_procs", wraps=m.scan_procs) as scan, mock.patch.dict(os.environ, LABMON_GPU_APPS=apps):
+                gp = w.gpu_now()
+                self.assertEqual([(g["owner"], g["ka"]) for g in gp], [("job", False), ("keepalive", False), ("other", True)])
+                self.assertIs(gp[0]["_j"], w.ext["old"])
+                with mock.patch.dict(os.environ, LABMON_GPU_APPS=apps + ",5101:78:D"):
+                    expanded = w.gpu_now()
+                self.assertEqual(expanded[-1], dict(gp[0], uuid="D", mb=78))
+                scan.assert_called_once_with()
+                w.no_ka, w.gp = True, []
+                self.assertEqual([(g["owner"], g["ka"]) for g in w.gpu_now()[1:]], [("other", False)] * 2)
+
+    def test_sample_gpu_child_appears_during_query(self):
+        """采样查询时刚出现的子进程当轮归属，任务收尾后残留行不继承旧归属。"""
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_GPUS="A:40000:41024:10", LABMON_GPU_APPS="5101:1024:A"):
+            self.p = Path(td)
+            m = worker_module(self.p, LABMON_PROC=td)
+            w = m.Worker("t")
+            self.proc(100, "sh", 100, 5100)
+            w.running["r"] = running_entry("run", "x", ["A"], t0=m.time.time(), pid=100, key="r")
+            query = m.gpu_procs
+
+            def discover(**kwargs):
+                self.proc(101, "python", 100, 5101, ppid=100)
+                return query(**kwargs)
+
+            with mock.patch.object(m, "gpu_procs", discover):
+                w.sample([])
+            with mock.patch.object(m, "scan_procs", wraps=m.scan_procs) as scan:
+                self.assertIs(w.gpu_now()[0]["_j"], w.running["r"])
+                scan.assert_not_called()
+            w.running.clear()
+            w.sample([])
+            self.assertEqual(w.gp[0]["owner"], "other")
+            self.assertIsNone(w.gp[0]["_j"])
 
     def test_sample_attributes_memory_and_gpu(self):
         with tempfile.TemporaryDirectory() as td:

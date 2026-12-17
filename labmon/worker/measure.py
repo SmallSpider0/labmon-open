@@ -469,16 +469,15 @@ def scan_procs():
     for n in names:
         if not n.isdigit():
             continue
+        st = _C.read(os.path.join(_C.PROC, n, "stat"), "")
         try:
-            with open(os.path.join(_C.PROC, n, "stat")) as f:
-                st = f.read()
             f = st.rsplit(")", 1)[1].split()
             p = {"comm": st[st.find("(") + 1:st.rfind(")")], "state": f[0], "ppid": int(f[1]), "pgid": int(f[2]), "sid": int(f[3]), "ticks": sum(int(x) for x in f[11:15])}
-        except (OSError, IndexError, ValueError):
+        except (IndexError, ValueError):
             continue
         try:
-            with open(os.path.join(_C.PROC, n, "sched")) as fh:   # 3.10 内核在容器里也写宿主机 PID：nvidia-smi 给的就是它
-                m = re.search(r"\((\d+), #threads", fh.readline())
+            with open(os.path.join(_C.PROC, n, "sched"), "rb") as fh:   # 只取首行宿主 PID，进程名可能含非 UTF-8 字节
+                m = re.search(rb"\((\d+), #threads", fh.readline())
             p["hpid"] = int(m.group(1)) if m else None
         except OSError:
             p["hpid"] = None
@@ -490,13 +489,12 @@ def mem_of(pid, procs=None):
     """进程占的内存（字节）：优先 /proc PSS（共享页按份摊），次选 /proc statm RSS，无 /proc 时回退 ps 采集的 RSS。"""
     for name in ("smaps_rollup", "smaps"):
         try:
-            with open(os.path.join(_C.PROC, str(pid), name)) as f:
+            with open(os.path.join(_C.PROC, str(pid), name), encoding="utf-8") as f:
                 return sum(int(l.split()[1]) for l in f if l.startswith("Pss:")) * 1024
         except (OSError, ValueError, IndexError):
             continue
     try:
-        with open(os.path.join(_C.PROC, str(pid), "statm")) as f:
-            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        return int(_C.read(os.path.join(_C.PROC, str(pid), "statm"), "").split()[1]) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, IndexError):
         pass
     if procs and pid in procs and "rss" in procs[pid]:
@@ -1429,16 +1427,16 @@ class MeasureMixin:
         }
 
     def gpu_now(self):
-        """停保活之后此刻的 GPU 进程（放行独占任务前看）：按 (hpid, uuid) 归属沿用这一轮 sample 认的，防单进程多卡覆盖 uuid（#889）；
-        同进程刚扩到新卡时沿用其归属并保留实测 mb/uuid；之后才冒出来的算 labmon 之外的。"""
-        known = {(g["hpid"], g.get("uuid")): g for g in self.gp}
-        by_hp = {g["hpid"]: g for g in self.gp}
-        out = []
-        for hp, mb, uu in gpu_procs():
-            g = known.get((hp, uu)) or by_hp.get(hp)
-            out.append(dict(g, mb=mb, uuid=uu) if g is not None else
-                       {"hpid": hp, "pid": None, "mb": mb, "uuid": uu, "comm": None, "owner": "other", "ka": False, "job": None, "_j": None})
-        return out
+        """独占准入前复查。归属跟进程走，卡号与显存逐行取实测值；有新进程才重扫一次。"""
+        apps = gpu_procs()
+        if not apps:
+            return []
+        known = {g["hpid"]: g for g in self.gp}
+        if any(hp not in known for hp, _, _ in apps):
+            self.gp = self._classify_gp(apps)[0]
+        else:
+            self.gp = [dict(known[hp], mb=mb, uuid=uu) for hp, mb, uu in apps]
+        return self.gp
 
     def ka_cores(self, procs, pids, t, tree="all"):
         """保活进程树这一段占的核数：整棵树的累计 CPU 之和求差（cpu_since，同 measure）÷ 间隔，第一轮为 0。
