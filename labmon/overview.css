@@ -3349,6 +3349,8 @@ body.mini .sfoot .nav.theme-nav .theme-cur { display: none; }
 /* 公告管理抽屉 */
 .ann-tpls { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .ann-tpl { font-size: 12px; }
+#ann-adv-summary { overflow-wrap: anywhere; }
+#ann-verr[data-advanced] { color: var(--bad); }
 .ann-form { display: flex; flex-direction: column; gap: 10px; }
 .ann-fgrp { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .ann-flbl { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--fg); }

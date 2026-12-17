@@ -12,6 +12,7 @@ const ANNOUNCE_TEMPLATES = Object.freeze([
 ]);
 
 const ANN_DUR_SECONDS = Object.freeze({"1h": 3600, "4h": 14400, "24h": 86400, "3d": 259200});
+const ANN_DUR_LABELS = Object.freeze({"1h": "1 小时", "4h": "4 小时", "24h": "24 小时", "3d": "3 天", none: "长期有效", custom: "自定义到期"});
 const ANN_URGENT_MAX_S = 86400;
 
 let ANN_DRW = null;
@@ -104,6 +105,8 @@ function annBlankForm() {
   const sParts = annEpochToParts(annNext5Min(Date.now() / 1000 + 3600));
   const eParts = annEpochToParts(annNext5Min(Date.now() / 1000 + 4 * 3600));
   return {
+    advOpen: false,
+    advDirty: false,
     level: "info",
     title: "",
     body: "",
@@ -152,6 +155,8 @@ function annFormFromRow(row) {
     const ep = annEpochToParts(endSec);
     f.endDate = ep.date; f.endHour = ep.hour; f.endMin = ep.min;
   }
+  f.advOpen = !!(f.title || f.link || f.scope !== "all" || stSec > Date.now() / 1000
+    || f.durMode !== "24h" || !f.dismissible);
   return f;
 }
 
@@ -231,14 +236,25 @@ function annComputeWindow(f, nowSec = Date.now() / 1000) {
 
 function announceValidate(f, nowSec = Date.now() / 1000) {
   const title = (f.title || "").trim(), body = (f.body || "").trim(), link = (f.link || "").trim();
-  if (title.length > 80) return "标题最多 80 字";
-  if (!body) return "请填写公告正文";
-  if (body.length > 500) return "公告正文最多 500 字";
-  if (link.length > 2048) return "链接最多 2048 字";
-  if (link && !safeAnnounceLink(link)) return "链接仅支持 #/…、单斜线开头的站内路径或 http(s):// 地址";
+  if (title.length > 80) return {field: "title", err: "标题最多 80 字"};
+  if (!body) return {field: "body", err: "请填写公告正文"};
+  if (body.length > 500) return {field: "body", err: "公告正文最多 500 字"};
+  if (link.length > 2048) return {field: "link", err: "链接最多 2048 字"};
+  if (link && !safeAnnounceLink(link)) return {field: "link", err: "链接仅支持 #/…、单斜线开头的站内路径或 http(s):// 地址"};
   const scopeOpts = announceScopeOptions(f.scope);
-  if (!scopeOpts.some(o => o.value === f.scope)) return "请从列表选择有效的可见范围";
-  return annComputeWindow(f, nowSec).err;
+  if (!scopeOpts.some(o => o.value === f.scope)) return {field: "scope", err: "请从列表选择有效的可见范围"};
+  const win = annComputeWindow(f, nowSec);
+  const field = win.startSec == null ? "startDate" : f.durMode === "custom" ? "endDate" : "durMode";
+  return {field: win.err ? field : "", err: win.err};
+}
+
+function annAdvancedSummary(f) {
+  const at = prefix => `${f[prefix + "Date"] || "待选日期"} ${f[prefix + "Hour"]}:${f[prefix + "Min"]}`;
+  const start = f.startMode === "now" ? "立即生效" : (f.startMode === "keep" ? safeTs(f.origStartsAt) : at("start")) + " 生效";
+  const duration = f.durMode === "custom" ? at("end") + " 到期" : ANN_DUR_LABELS[f.durMode];
+  const short = text => text.length > 24 ? text.slice(0, 23) + "…" : text;
+  return [announceScopeLabel(f.scope, D), start, duration, short(f.title.trim()), short(f.link.trim()),
+    !f.dismissible && "不可关闭", f.notify && "同步手机推送"].filter(Boolean).join(" · ");
 }
 
 function annHourMinSelects(prefix, hourVal, minVal, dis) {
@@ -302,14 +318,8 @@ function annFormSecHtml(st, canW, dis) {
     + `<div class="ann-chips">${startModes.map(([k, lbl]) =>
       `<button type="button" class="ann-chip${f.startMode === k ? " on" : ""}" data-ann-act="startMode" data-v="${k}"${dis}>${esc(lbl)}</button>`
     ).join("")}</div>${startPicker}</div>`;
-  const durChoices = [
-    ["1h", "1 小时", false],
-    ["4h", "4 小时", false],
-    ["24h", "24 小时", false],
-    ["3d", "3 天", isUrgent],
-    ["none", "长期有效", isUrgent],
-    ["custom", "自定义到期", false],
-  ];
+  const durChoices = Object.entries(ANN_DUR_LABELS).map(([k, label]) =>
+    [k, label, isUrgent && (k === "3d" || k === "none")]);
   const endPicker = f.durMode === "custom"
     ? `<div class="ann-dt"><input class="ain" type="date" data-annf="endDate" value="${esc(f.endDate)}" aria-label="到期日期"${dis}>${annHourMinSelects("end", f.endHour, f.endMin, dis)}</div>`
     : "";
@@ -333,18 +343,23 @@ function annFormSecHtml(st, canW, dis) {
         + `<span><b>同步手机推送</b><br><span class="sm mut">默认不勾选；勾选后按可见范围推送（沿用告警通道与个人静音，即时推送间隔至少 1 分钟，定时公告在生效后采集轮次推送）</span></span></label>`
       : `<div class="sm mut">编辑现有公告不重复触发手机推送；如需再次推送请撤下后新建。</div>`)
     + `</div>`;
-  const vErr = canW ? announceValidate(f) : "";
+  const {err: vErr, field} = canW ? announceValidate(f) : {err: "", field: ""};
+  const advError = field && field !== "body";
   const actRow = canW
     ? `<div class="rn" style="margin-top:4px">`
       + `<button type="button" class="btn pri" id="ann-submit" data-ann-act="save"${st.busy || !!vErr ? " disabled" : ""}>${st.busy && !st.removingId ? "保存中…" : isEdit ? "保存修改" : "发布公告"}</button>`
       + (isEdit
         ? `<button type="button" class="btn" data-ann-act="cancel-edit"${st.busy ? " disabled" : ""}>取消编辑</button>`
         : `<button type="button" class="btn" data-ann-act="reset"${st.busy ? " disabled" : ""}>清空草稿</button>`)
-      + `<span class="sm mut" id="ann-verr">${esc(vErr)}</span></div>`
+      + `<span class="sm mut" id="ann-verr"${advError ? " data-advanced" : ""} role="status">${esc(vErr)}</span></div>`
     : `<div class="sm mut">${esc(announceReadonlyTip())}</div>`;
   const feedback = (st.note ? `<div class="rn-state" role="status">${esc(st.note)}</div>` : "")
     + (st.err ? `<div class="rn-err" role="alert">${esc(st.err)}</div>` : "");
-  return tplsHtml + `<div class="ann-form">${feedback}${lvHtml}${titleHtml}${bodyHtml}${scopeHtml}${startHtml}${durHtml}${linkHtml}${checksHtml}${actRow}</div>`;
+  const open = f.advOpen || f.advDirty || advError;
+  const advanced = `<details class="dfold pl-adv" id="ann-adv"${open ? " open" : ""}>`
+    + `<summary><b>高级选项</b><span class="sm mut" id="ann-adv-summary">${esc(annAdvancedSummary(f))}</span></summary>`
+    + tplsHtml + `<div class="ann-form">${titleHtml}${scopeHtml}${startHtml}${durHtml}${linkHtml}${checksHtml}</div></details>`;
+  return `<div class="ann-form">${feedback}${lvHtml}${bodyHtml}${actRow}${advanced}</div>`;
 }
 
 function annListSecHtml(st, canW) {
@@ -435,9 +450,16 @@ function announceSyncLiveDom() {
   if (tc) tc.textContent = `${(f.title || "").trim().length}/80`;
   const bc = document.getElementById("ann-body-cnt");
   if (bc) bc.textContent = `${(f.body || "").trim().length}/500`;
-  const vErr = canW ? announceValidate(f) : "";
+  const {err: vErr, field} = canW ? announceValidate(f) : {err: "", field: ""};
+  const summary = document.getElementById("ann-adv-summary");
+  if (summary) summary.textContent = annAdvancedSummary(f);
+  const advError = !!field && field !== "body";
+  if (f.advDirty || advError) document.getElementById("ann-adv")?.setAttribute("open", "");
   const ve = document.getElementById("ann-verr");
-  if (ve) ve.textContent = vErr;
+  if (ve) {
+    ve.textContent = vErr;
+    ve.toggleAttribute("data-advanced", advError);
+  }
   const sb = document.getElementById("ann-submit");
   if (sb) sb.disabled = ANN_DRW.busy || !!vErr;
   const wp = document.getElementById("ann-win-preview");
@@ -453,6 +475,7 @@ function announceInput(el, how) {
   if (!ANN_DRW || !canAnnounceWrite() || ANN_DRW.busy) return;
   const k = el.dataset.annf, f = ANN_DRW.form;
   if (!k) return;
+  if (k !== "body") f.advDirty = true;
   ANN_DRW.dirty = true;
   ANN_DRW.err = "";
   ANN_DRW.note = "";
@@ -473,6 +496,7 @@ function announceApplyTemplate(tplId) {
   const tpl = ANNOUNCE_TEMPLATES.find(t => t.id === tplId);
   if (!tpl) return;
   const f = annBlankForm();
+  f.advDirty = true;
   f.level = tpl.level;
   f.durMode = tpl.dur;
   f.title = tpl.title;
@@ -517,6 +541,7 @@ async function announceAct(act, d = {}) {
   if (act === "level") {
     const v = d.v === "urgent" || d.v === "warn" ? d.v : "info";
     const wasUrgent = f.level === "urgent";
+    if (wasUrgent !== (v === "urgent")) f.advDirty = true;
     f.level = v;
     if (v === "urgent") {
       f.dismissible = false;
@@ -529,6 +554,7 @@ async function announceAct(act, d = {}) {
   }
   if (act === "startMode") {
     const v = d.v || "now";
+    f.advDirty = true;
     if (v === "+1h") {
       const p = annEpochToParts(annNext5Min(Date.now() / 1000 + 3600));
       f.startMode = "custom";
@@ -546,6 +572,7 @@ async function announceAct(act, d = {}) {
   if (act === "durMode") {
     const v = d.v || "24h";
     if (f.level === "urgent" && (v === "3d" || v === "none")) return;
+    f.advDirty = true;
     f.durMode = v;
     if (v === "custom" && !f.endDate) {
       const base = f.startMode === "custom" ? (annPartsToEpoch(f.startDate, f.startHour, f.startMin) || Date.now() / 1000) : Date.now() / 1000;
@@ -606,8 +633,15 @@ async function announceAct(act, d = {}) {
   }
   if (act === "save") {
     const nowSec = Date.now() / 1000;
-    const vErr = announceValidate(f, nowSec);
-    if (vErr) { st.err = vErr; return render("keep"); }
+    const {err, field} = announceValidate(f, nowSec);
+    if (err) {
+      st.err = err;
+      render("keep");
+      if (field !== "body") document.getElementById("ann-adv")?.setAttribute("open", "");
+      const selector = field === "durMode" ? '[data-ann-act="durMode"].on' : `[data-annf="${field}"]`;
+      document.querySelector(selector)?.focus();
+      return;
+    }
     const win = annComputeWindow(f, nowSec);
     const isEdit = st.mode === "edit" && !!st.editId;
     const payload = {
@@ -633,6 +667,7 @@ async function announceAct(act, d = {}) {
       const res = await postJSON(url, payload, {json: true});
       if (!ANN_DRW || ANN_DRW.visit !== visit) return;
       if (!res.ok) {
+        if (res.status === 400) f.advOpen = true;
         st.err = res.body?.error || ("HTTP " + res.status);
       } else {
         st.mode = "add";

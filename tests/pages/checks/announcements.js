@@ -302,7 +302,7 @@ module.exports = function registerAnnouncementChecks(ctx) {
           return jsonResp(errResp.status, {error: errResp.error});
         }
         if (u === "api/announcements" && method === "POST") {
-          const id = "new-ann-1";
+          const id = body.body === "即时公告" ? "immediate" : "new-ann-1";
           serverItems.unshift({
             id, by: "boss", created_at: NOW,
             starts_at: body.starts_at ?? NOW,
@@ -348,6 +348,45 @@ module.exports = function registerAnnouncementChecks(ctx) {
     has(pane, "value=\"pool:pool\"", "包含既有算力池选项");
     has(pane, "value=\"host:srv-a\"", "包含既有主机选项");
 
+    const drawer = () => el(O, "drwp").innerHTML;
+    const advanced = () => drawer().match(/<details class="dfold pl-adv" id="ann-adv"[^>]*>[\s\S]*?<\/details>/)?.[0] || "";
+    const expanded = () => advanced().startsWith('<details class="dfold pl-adv" id="ann-adv" open>');
+    has(advanced(), "全员 · 立即生效 · 24 小时", "默认摘要按实际有效期显示");
+    ok(!expanded() && pane.indexOf('id="ann-body"') < pane.indexOf('id="ann-submit"')
+      && pane.indexOf('id="ann-submit"') < pane.indexOf(advanced()), "正文后可直接提交，默认收起高级选项");
+    for (const key of ["title", "scope", "dismissible", "link", "notify"]) {
+      has(advanced(), `data-annf="${key}"`, "低频字段收进高级选项");
+    }
+    const input = (annf, value) => fire(O, "input", {dataset: {annf}, type: "text", value});
+    input("body", "即时公告");
+    ok(!expanded() && !el(O, "ann-submit").disabled, "只填正文即可提交");
+    await O.announceAct("save");
+    const immediate = calls.find(c => c.method === "POST")?.body;
+    ok(immediate?.body === "即时公告" && immediate.scope === "all" && !("starts_at" in immediate)
+      && immediate.notify === false, "默认全员即时发布，不推送");
+    input("title", "维护");
+    has(el(O, "ann-adv-summary").textContent, "维护", "标题逐字更新摘要");
+    await O.announceAct("durMode", {v: "4h"});
+    ok(expanded(), "切换有效期后展开");
+    has(advanced(), "4 小时", "预设实时更新摘要");
+    fire(O, "change", {dataset: {annf: "notify"}, type: "checkbox", checked: true});
+    has(advanced().split("</summary>")[0], "同步手机推送", "开关实时更新摘要");
+    input("body", "测试链接");
+    input("link", "javascript:void(0)");
+    fire(O, "toggle", {id: "ann-adv", open: false, dataset: {}, matches: () => false});
+    ok(el(O, "ann-verr").getAttribute("data-advanced") !== null, "输入错误即时高亮");
+    const query = O.document.querySelector;
+    let focused = "";
+    O.document.querySelector = sel => sel === '[data-annf="link"]' ? {focus() { focused = sel; }} : query(sel);
+    const beforeInvalid = calls.length;
+    await O.announceAct("save");
+    O.document.querySelector = query;
+    ok(!!focused, "提交校验定位到链接输入框");
+    ok(expanded() && calls.length === beforeInvalid, "无效链接自动展开且阻止请求");
+    has(drawer(), "链接仅支持", "显示链接错误");
+    await O.announceAct("reset");
+    ok(!expanded(), "清空草稿后折叠");
+
     // 4 个快捷模板仅填充草稿，不发请求；「算力池调整」自动选中既有池，「新功能通知」设 3d，切 urgent 自动降为 4h 且禁用 3d/长期/可关闭
     const beforeCalls = calls.length;
     for (const tplId of ["maint", "pool", "disk", "feature"]) {
@@ -380,6 +419,7 @@ module.exports = function registerAnnouncementChecks(ctx) {
     await O.poll();
     ok(run(O, "ANN_DRW.form.body.includes('今晚 23:00 清理共享盘临时缓存')"), "后台轮询绝不冲掉抽屉内未提交的用户草稿");
 
+    ok(expanded(), "模板草稿提交失败和轮询后保持展开");
     // 再次点保存成功：立即刷新顶栏与列表，清空草稿回新建态
     await O.announceAct("save");
     const addCall = calls.find(c => c.url === "api/announcements" && c.method === "POST" && c.body.body.includes("今晚 23:00"));
@@ -389,6 +429,7 @@ module.exports = function registerAnnouncementChecks(ctx) {
 
     // 编辑已有公告 act-1：回填后修改正文并提交 update，严禁回传 by / created_at / source / notify
     await O.announceAct("edit", {id: "act-1"});
+    ok(expanded(), "编辑带非默认参数的公告自动展开");
     ok(run(O, "ANN_DRW.mode === 'edit' && ANN_DRW.editId === 'act-1'"), "进入编辑模式");
     fire(O, "input", {dataset: {annf: "body"}, type: "textarea", value: "修改后的共享盘清理说明"});
     await O.poll();
