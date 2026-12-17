@@ -565,7 +565,7 @@ function colabDriveSec(dr, opts = {}) {
   const scope = sc?.scope === "labmon_only" ? "labmon_only" : sc?.scope === "full" ? "full" : null;
   const P = gb => total > 0 ? Math.max(0, Math.min(100, 100 * gb / total)) : 0;
 
-  let scopeBadge = `<span class="badge b-mute" ${tip("尚未运行分布扫描，仅展示 rclone about 总额度与回收站")}>仅额度</span>`;
+  let scopeBadge = `<span class="badge b-mute" ${tip("尚未运行目录分布扫描，目前仅展示云盘总额度与回收站大小")}>仅额度</span>`;
   if (scope === "full") {
     scopeBadge = `<span class="badge b-ok" ${tip("全盘脱敏汇总：在本机按白名单聚合项目与共享目录，其余统称 Drive 其他，绝不上传私有文件名或路径")}>全盘扫描</span>`;
   } else if (scope === "labmon_only") {
@@ -753,7 +753,7 @@ function colabDriveSec(dr, opts = {}) {
       {k: "总盘已用", v: `${fmtGb(used)}<small> / ${fmtGb(total)} GiB</small>`, sub: `已用 ${usedPct}% · 剩 ${fmtGb(free)} GiB`, bad: usedPct >= 95, warn: usedPct >= 85 && usedPct < 95},
       {k: "活跃占用", v: `${fmtGb(live)}<small> GiB</small>`, sub: hasTrash ? "总已用 − 回收站" : "已用容量"},
       {k: "回收站", v: hasTrash ? `${fmtGb(trash)}<small> GiB</small>` : "—", sub: !hasTrash ? "未上报" : trash >= 0.05 ? "清空回收站可释放" : "无需清理", warn: trashAlert},
-      {k: "剩余可用", v: `${fmtGb(free)}<small> GiB</small>`, sub: scope === "full" ? "全盘脱敏分布" : scope === "labmon_only" ? "仅扫 labmon/" : "rclone about 额度", bad: free < 1},
+      {k: "剩余可用", v: `${fmtGb(free)}<small> GiB</small>`, sub: scope === "full" ? "全盘脱敏分布" : scope === "labmon_only" ? "仅扫 labmon/" : "仅云盘总额度", bad: free < 1},
     ],
     barHtml: storageBar(segs, {warnPct: 85, warnTip: "使用率超过 85% 提醒清理 Google Drive 或清空回收站", legend}),
     banners,
@@ -995,19 +995,19 @@ function workCleanPop(h, where = "block") {
   const off = !h.worker_up || !!h.error;
   if (off) return `<button type="button" class="btn mini-btn" disabled ${tip("worker 未运行或主机离线，无法清理缓存")}>预览清理缓存</button>`;
   const key = `${h.id}:${where}`, open = popIs("wclean", key);
-  const btn = `<button type="button" class="btn mini-btn" data-wclean="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${tip("先预览 .tmp/{cache,jobs} 可释放项数与体积，确认后再清理；绝不触碰 projects/")}>预览清理缓存</button>`;
+  const btn = `<button type="button" class="btn mini-btn" data-wclean="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${tip("先预览可释放的临时缓存项数与体积，确认后再清理；不会触碰项目产物与日志")}>预览清理缓存</button>`;
   let body = "", go = "";
   if (open) {
     const projs = ME.admin ? [] : cleanProjectsOf(h);
     const pick = projs.length > 1
       ? `<div class="field" style="margin:6px 0"><span class="sm mut">项目</span><div class="seg form-seg" role="radiogroup" aria-label="选择清理项目">${projs.map(p => `<button type="button" role="radio" aria-checked="${POP.project === p}" class="${POP.project === p ? "on" : ""}" data-wclean="proj" data-host="${esc(h.id)}" data-where="${esc(where)}" data-p="${esc(p)}" ${POP.busy ? "disabled" : ""}>${esc(p)}</button>`).join("")}</div></div>`
       : projs.length === 1 ? `<div class="sm mut" style="margin:4px 0">范围：项目 <code>${esc(POP.project)}</code></div>` : "";
-    const status = POP.busy && !POP.out ? `<div class="sm mut" style="margin:6px 0">正在扫描 <code>.tmp/{cache,jobs}</code>…</div>`
+    const status = POP.busy && !POP.out ? `<div class="sm mut" style="margin:6px 0">正在扫描可清理的临时缓存…</div>`
       : POP.out ? `<pre style="margin:6px 0;max-height:180px;overflow:auto;font-size:11px;white-space:pre-wrap">${esc(POP.out)}</pre>` : "";
     const scope = ME.admin ? "此主机全部项目的" : `项目 <code>${esc(POP.project)}</code> 的`;
     const ack = POP.hasTargets && !POP.busy ? `<label class="ack"><input type="checkbox" data-pack ${POP.ack ? "checked" : ""}><span>我已核对上方清空范围，确认删除不可恢复</span></label>` : "";
     body = `<b>清理 ${esc(hostShort(h))} 自管缓存</b>${pick}${status}
-      <div class="rn-note">清空范围：${scope} <code>.tmp/{cache,jobs}</code>。删除后不可恢复；单格临时会跳过在跑任务，但 <code>cache/</code> 目录会直接删除（若在跑任务正读取缓存将受影响），绝不触碰 <code>projects/</code> 下的产物与日志。</div>
+      <div class="rn-note">清空范围：${scope}临时缓存与单任务临时目录。删除后不可恢复；单任务临时目录会跳过在跑任务，但共享缓存会直接删除（若在跑任务正读取缓存将受影响），绝不触碰项目产物与日志。</div>
       ${ack}${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
     go = `<button type="button" class="btn pri dz" data-wclean="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP.busy || !POP.hasTargets || !POP.ack ? "disabled" : ""}>${POP.busy && POP.running ? "清理中…" : "确认清理"}</button>`;
   }

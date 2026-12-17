@@ -559,7 +559,7 @@ function setupGuideText(name, base, opts = {}) {
   if (sum.hosts.length) resLines.push(`   - 可用主机：${sum.hosts.join("、")}`);
   if (sum.rootPrefixes.length) {
     const rpTxt = sum.rootPrefixes.map(r => `${r.label || r.target} → ${r.prefix}${r.require_child ? "/<项目>/" : "/"}`).join("；");
-    resLines.push(`   - 目录围栏（user_root_prefix）：${rpTxt}（项目代码与任务清单请放在此目录内）`);
+    resLines.push(`   - 目录围栏：${rpTxt}（项目代码与任务清单请放在此目录内）`);
   }
   if (resLines.length) {
     lines.push("已开通算力与目录围栏：", ...resLines);
@@ -1240,10 +1240,11 @@ function aiOnboardPrompt(base, entry, opts = {}) {
 }
 
 // 统一 AI 提示词展示外壳（#690 U3b、#754）：接入主机抽屉、首页引导、新建项目抽屉与「我的 → 账号与安装」共用
-function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLabel = "预览提示词（不含口令、令牌或私钥）",
+function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLabel = "",
   desc = "", scenes = null, activeScene = "", sceneAttr = "", sceneLabel = "接入场景",
   subScenes = null, activeSubScene = "", subSceneAttr = "", subSceneLabel = "",
   previewOpen = true, extraActs = "", footHtml = "", showCopy = true, showNever = true} = {}) {
+  const preLbl = previewLabel || (showNever ? "预览提示词（不含口令、令牌或私钥）" : "预览提示词（不含口令或令牌）");
   const sceneHtml = Array.isArray(scenes) && scenes.length
     ? `<div class="seg form-seg ai-scenes" role="radiogroup" aria-label="${esc(sceneLabel)}">${scenes.map(s =>
         `<button type="button" role="radio" aria-checked="${s.id === activeScene}" class="${s.id === activeScene ? "on" : ""}" ${sceneAttr}="${esc(s.id)}">${esc(s.label)}</button>`
@@ -1254,7 +1255,7 @@ function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLa
       ).join("")}</div></div>` : "";
   const preHtml = previewOpen
     ? `<pre class="account-ai-pre">${esc(prompt)}</pre>`
-    : `<details class="dfold account-ai-preview"><summary class="sm mut">${esc(previewLabel)}</summary><pre class="account-ai-pre">${esc(prompt)}</pre></details>`;
+    : `<details class="dfold account-ai-preview"><summary class="sm mut">${esc(preLbl)}</summary><pre class="account-ai-pre">${esc(prompt)}</pre></details>`;
   const actsHtml = (showCopy || extraActs)
     ? `<div class="row wrap ai-acts">${showCopy ? `<button type="button" class="btn pri mini-btn" data-copy="${esc(prompt)}">${esc(copyLabel)}</button>` : ""}${extraActs}</div>` : "";
   return `<div class="ai-box">${sceneHtml}${subSceneHtml}${desc ? `<p class="sm mut ai-desc">${esc(desc)}</p>` : ""}${actsHtml}${preHtml}${showNever ? `<p class="sm mut ai-never">${esc(ONBOARD.never)}</p>` : ""}${footHtml}</div>`;
@@ -1306,8 +1307,8 @@ function clientSec(M) {
       </div>`;
   const body = `<div class="account-install">
     <div class="cli-block">
-      <div class="cli-hd"><b>发给 AI 自动装</b><span class="badge b-ok">推荐</span><span class="sm mut">复制到 Claude Code / Codex / Cursor 等 AI 助手自动完成安装${prefSsh ? "、配置连服务器 SSH " : ""}与上手</span></div>
-      ${aiPromptBox({prompt, copyLabel: "复制给 AI 的上手指令", previewLabel: "预览发给 AI 的上手指令（不含口令、令牌或私钥）", previewOpen: false, showNever: true})}
+      <div class="cli-hd"><b>发给 AI 自动装</b><span class="sm mut">复制到 Claude Code / Codex / Cursor 等 AI 助手自动完成安装${prefSsh ? "、配置连服务器 SSH " : ""}与上手</span></div>
+      ${aiPromptBox({prompt, copyLabel: "复制给 AI 的上手指令", previewLabel: prefSsh ? "预览发给 AI 的上手指令（不含口令、令牌或私钥）" : "预览发给 AI 的上手指令（不含口令或令牌）", previewOpen: false, showNever: !!prefSsh})}
     </div>
     <div class="cli-block">
       <div class="cli-hd"><b>手动安装</b>${osSeg}</div>
@@ -1323,7 +1324,7 @@ function clientSec(M) {
       ${manualSshFold}
     </div>
   </div>`;
-  return dSec("命令行", body,
+  return dSec("安装与上手", body,
     `${helpTip("acc_cli")}${M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : ""}`);
 }
 // Colab 额度有无同步判定与 90 天 FIFO 批次渲染（#700/#1173，供 #/colab 与 /api/me 同步共用）
@@ -1918,26 +1919,22 @@ function extHostDrawer(id, mode = "") {
   const agentCard = isAg ? (st.agentTok || st.agentInfo ? `<div class="secret" role="status">
       <div class="row wrap"><b>客户端直连令牌（免开 SSH）</b>
         <span class="sm mut">${st.agentRT?.online ? "当前在线" : st.agentInfo?.prefix ? `前缀 ${esc(st.agentInfo.prefix)}…` : "等待首次连接"}</span><span class="sp"></span>
-        ${st.agentTok ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentTok)}">复制令牌</button>` : ""}
-        ${st.agentGuide?.install_cmd ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.install_cmd)}">复制常驻安装命令</button>` : ""}
-        ${st.agentGuide?.win_install_cmd ? `<button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.win_install_cmd)}">复制 Windows 安装命令</button>` : ""}
         ${can && !st.isNew ? `<button class="btn mini-btn" type="button" data-ext="rotate_token" ${dis}>轮换令牌</button>` : ""}</div>
       ${st.agentTok
-        ? `<div class="sm mut" style="margin:4px 0">一次性主机令牌原文（仅显示这一次，看板只存哈希，仅绑定此主机且绝不开放任意 shell）：</div>
+        ? `<div class="secret-sub-hd"><span class="sm mut">一次性主机令牌原文（仅显示这一次，看板只存哈希，仅绑定此主机且绝不开放任意 shell）：</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentTok)}">复制令牌</button></div>
            <code class="v" style="word-break:break-all">${esc(st.agentTok)}</code>`
         : `<div class="sm mut" style="margin:4px 0">看板只存令牌哈希不保留明文；如需在目标机重新配置请点右上角「轮换令牌」。</div>`}
-      ${st.agentGuide?.install_cmd ? `<div class="sm mut" style="margin:6px 0 4px">在目标机（macOS / Linux）先下载 <code>/api/client/agent.py</code> 到 <code>~/.local/share/labmon/labmon_agent.py</code>，再执行：</div>
+      ${st.agentGuide?.install_cmd ? `<div class="secret-sub-hd"><span class="sm mut">macOS / Linux（先下载 <code>/api/client/agent.py</code> 到 <code>~/.local/share/labmon/labmon_agent.py</code>）：</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.install_cmd)}">复制常驻安装命令</button></div>
         <code class="v" style="word-break:break-all">${esc(st.agentGuide.install_cmd)}</code>` : ""}
-      ${st.agentGuide?.win_install_cmd ? `<div class="sm mut" style="margin:6px 0 4px">原生 Windows（PowerShell，免提权无弹窗计划任务；已装客户端也可直接 <code>python -m labmon.labmon_agent install …</code>）：</div>
+      ${st.agentGuide?.win_install_cmd ? `<div class="secret-sub-hd"><span class="sm mut">原生 Windows（PowerShell，免提权无弹窗计划任务；已装客户端也可直接 <code>python -m labmon.labmon_agent install …</code>）：</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.win_install_cmd)}">复制 Windows 安装命令</button></div>
         <code class="v" style="word-break:break-all">${esc(st.agentGuide.win_install_cmd)}</code>` : ""}
     </div>`
     : `<div class="sm mut" style="margin-top:8px">保存后将自动颁发绑定此主机的受限客户端令牌与 macOS / Linux / Windows 常驻安装命令（无需开放 SSH 端口，仅接受白名单队列与 worker 控制动作）。</div>`) : "";
   const keyCardRaw = isAg ? agentCard : (st.key ? `<div class="secret" role="status">
       <div class="row wrap"><b>看板专用公钥（零私钥上传）</b><span class="sm mut">${esc(st.key.fingerprint || "")}</span><span class="sp"></span>
         <button class="btn mini-btn" type="button" data-copy="${esc(st.key.pubkey)}">复制公钥</button>
-        <button class="btn mini-btn" type="button" data-copy="${esc(st.key.auth_cmd)}">复制授权命令</button>
         ${can ? `<button class="btn mini-btn" type="button" data-ext="rotate" ${dis}>轮换密钥</button>` : ""}</div>
-      <div class="sm mut" style="margin:4px 0">将下面命令粘贴到目标机执行一次，授权看板公钥登录（私钥仅留看板本机隔离目录，绝不索要个人私钥）：</div>
+      <div class="secret-sub-hd"><span class="sm mut">将下面命令粘贴到目标机执行一次，授权看板公钥登录（私钥仅留看板本机隔离目录，绝不索要个人私钥）：</span><button class="btn mini-btn" type="button" data-copy="${esc(st.key.auth_cmd)}">复制授权命令</button></div>
       <code class="v" style="word-break:break-all">${esc(st.key.auth_cmd)}</code></div>`
     : `<div class="sm mut" style="margin-top:8px">${f.ssh_key === "system" ? "使用看板宿主机的默认 SSH 密钥（仅管理员可用）。" : "保存后将自动为这台主机生成专属 Ed25519 公钥与一行 authorized_keys 授权命令（零私钥上传）。"}</div>`);
   const hasExistingCred = !st.isNew && ((isAg && !!(st.agentTok || st.agentInfo)) || (!isAg && !!st.key));
@@ -1969,24 +1966,27 @@ function extHostDrawer(id, mode = "") {
         <button type="button" role="radio" aria-checked="${f.ssh_key === "system"}" class="${f.ssh_key === "system" ? "on" : ""}" data-extseg="ssh_key" data-val="system" ${dis}>宿主机默认</button>
       </div></div>` : ""}`}
     </div>${keyCard}`;
-  const shareSec = dSec(isPersonal ? "归属与共享成员" : "归属与授权成员", `<div class="aform ext-grid">${ownerSec}${sharePickerHtml}</div>`,
+  const shareFormHtml = `<div class="aform ext-grid">${ownerSec}${sharePickerHtml}</div>`;
+  const shareTitle = isPersonal ? "归属与共享成员" : "归属与授权成员";
+  const shareSec = dSec(shareTitle, shareFormHtml,
     isShareMode ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(st.id))}">完整主机配置</button>` : "");
   const shareCnt = (f.users || []).length;
   const shareSummary = isPersonal
     ? `机主 ${effOwner || "本人"} · ${shareCnt ? `已共享给 ${shareCnt} 人` : "仅本人使用"}`
     : `实验室公共固定机 · ${shareCnt ? `已授权 ${shareCnt} 人` : "仅管理员"}`;
   const shareFoldSec = `<section class="card"><details class="dfold ext-share-fold" data-extshare${st.shareOpen || st.revokeConfirm ? " open" : ""}>
-      <summary><b>${isPersonal ? "归属与共享成员" : "归属与授权成员"}</b><span class="sm mut">（${esc(shareSummary)}）</span></summary>
+      <summary><b>${shareTitle}</b><span class="sm mut">（${esc(shareSummary)}）</span></summary>
       <div class="aform ext-grid" style="margin-top:8px">${ownerSec}${sharePickerHtml}</div>
     </details></section>`;
-  const quotaSec = dSec("资源上限（防卡顿）", `<div class="sm mut" style="margin-bottom:8px">设置该主机允许 labmon 使用的资源上限，避免实验抢占个人电脑日常交互（修改后无需重启 worker 自动生效；macOS 默认保留 2 核，外部占卡默认暂停放行）。</div>
+  const quotaBodyHtml = `<div class="sm mut" style="margin-bottom:8px">设置该主机允许 labmon 使用的资源上限，避免实验抢占个人电脑日常交互（修改后无需重启 worker 自动生效；macOS 默认保留 2 核，外部占卡默认暂停放行）。</div>
     <div class="aform ext-grid">
       ${inp("cpu_quota", "CPU 核数上限", "留空自动（Mac 留 2 核）", 'type="number" min="1"')}
       ${inp("mem_quota_gb", "内存上限（GiB）", "留空按宿主机自动", 'type="number" min="1"')}
       ${inp("vram_quota_gb", "单卡显存上限（GiB）", "留空按卡满额", 'type="number" min="1"')}
       ${inp("mps_vram_gb", "MPS 显存上限（GiB）", "仅 Apple Silicon 用", 'type="number" min="1"')}
       <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_shared_gpu" ${f.allow_shared_gpu ? "checked" : ""} ${dis}> 外部（如宿主机桌面/游戏）占卡时允许按剩余显存共享放行（默认整卡暂停，个人电脑与 WSL2 建议关闭）</label>
-    </div>`, helpTip("ext_quota"));
+    </div>`;
+  const quotaSec = dSec("资源上限（防卡顿）", quotaBodyHtml, helpTip("ext_quota"));
   const hasWslWarn = /^\/mnt\/[a-zA-Z](?:\/|$)/.test((f.data_root || "").trim());
   const wslMntWarn = hasWslWarn
     ? `<div class="sm ext-span" style="color:var(--warn)">⚠ 路径指向 Windows 盘（WSL2 9p 挂载），大量小文件、日志与检查点读写极慢；WSL2 下建议改到 Linux ext4 盘（如 ~/.local/share/labmon/work）</div>` : "";
@@ -2030,7 +2030,7 @@ function extHostDrawer(id, mode = "") {
     const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "host", scene: curScene.id, hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
     const colabBtn = LIVE && ME ? `<a class="btn mini-btn" href="#/colab">前往 Colab 池</a>` : "";
     const colabNote = `<div class="ai-colab-note"><span>Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入。</span>${colabBtn}</div>`;
-    return dSec("让 AI 帮你接入主机（推荐）", aiPromptBox({
+    return dSec("让 AI 帮你接入主机", aiPromptBox({
       prompt,
       copyLabel: "复制给 AI 的接入提示词",
       desc: curScene.desc,
@@ -2043,20 +2043,22 @@ function extHostDrawer(id, mode = "") {
       subSceneAttr: 'data-extseg="ai_server_type" data-val',
       subSceneLabel: "服务器类型",
       previewOpen: false,
+      showNever: isServer,
       extraActs: `<a class="btn mini-btn" href="${esc(DH.help("standalone"))}">查看接入说明</a>`,
       footHtml: colabNote,
-    }), `${helpTip("ai_onboard")}<span class="badge b-ok">AI 优先</span>`);
+    }), helpTip("ai_onboard"));
   })() : "";
+  const extSubSec = (title, body, extra = "") => `<div class="ext-subsec"><div class="ext-subhd"><b>${esc(title)}</b>${extra}</div>${body}</div>`;
   const manualBody = st.isNew
-    ? `${revBox}${shareSec}${dSec("基本信息与连接", mainForm)}${quotaSec}<section class="card">${adv}</section>`
+    ? `${revBox}${extSubSec(shareTitle, shareFormHtml)}${extSubSec("基本信息与连接", mainForm)}${extSubSec("资源上限（防卡顿）", quotaBodyHtml, helpTip("ext_quota"))}<div class="ext-subsec">${adv}</div>`
     : `${revBox}${dSec("基本信息与连接", mainForm)}${shareFoldSec}${quotaSec}<section class="card">${adv}</section>`;
   const manualSaveRow = can
     ? `<div class="row wrap ext-manual-acts"><button class="btn pri" type="button" data-ext="save" ${dis || st.revokeConfirm ? "disabled" : ""}>${saveTxt}</button></div>`
     : `<div class="ext-manual-acts">${opsNote()}</div>`;
-  const manualFold = `<section class="card ext-manual-card"><details class="dfold ext-manual-fold" data-extmanual${manualOpen ? " open" : ""}>
+  const manualFold = `<details class="dfold ext-manual-fold" data-extmanual${manualOpen ? " open" : ""}>
       <summary><b>不用 AI，手动填写主机配置</b><span class="sm mut">（归属、连接、资源上限与高级选项）</span></summary>
       <div class="ext-manual-body">${manualBody}${manualSaveRow}</div>
-    </details></section>`;
+    </details>`;
   const foot = st.isNew
     ? `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose ${dis}>关闭</button></div></footer>`
     : can ? `<footer class="dft"><div class="rn">
@@ -2071,7 +2073,8 @@ function extHostDrawer(id, mode = "") {
   return dHead(`<span class="fav">${icon(isShareMode ? "users" : "server")}</span>`,
       st.isNew ? "接入主机" : isShareMode ? `共享主机 · ${esc(st.id)}` : `主机配置 · ${esc(st.id)}`,
       st.isNew ? "选择机器类型复制给 AI 引导接入，或展开手动配置"
-        : isShareMode ? "个人主机共享 · 机主非抢占优先 · 目录围栏硬隔离" : (isAg ? "独立工作盘 · 客户端直连 · 免开 SSH" : "独立工作盘 · 零私钥上传 · 绝不碰平台操作"))
+        : isShareMode ? "管理这台个人主机的共享成员；机主项目优先，共享成员按目录隔离"
+        : (isAg ? "独立工作盘，通过本机客户端直连看板，无需开放 SSH" : "独立工作盘，使用看板专用公钥经 SSH 连接，不触发平台操作"))
     + `<div class="db">${st.loading ? `<div class="empty">正在读取配置…</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}${sections}</div>${foot}`;
 }
 
@@ -2086,13 +2089,14 @@ function newProjectDrawer() {
   const manual = `<details class="dfold" style="margin-top:8px"><summary class="sm mut">不用 AI，手动在项目目录命令行登记</summary>
     <div class="sm mut" style="margin-top:6px;line-height:1.6">先确认看板上还没有同课题项目，再按顺序执行：<code>labmon host list</code> 查看可用算力 → <code>labmon project init &lt;主机|pool|pool:&lt;id&gt;&gt; &lt;项目名&gt;</code> 初始化远端项目目录 → 在本地项目根目录编写 <code>monitor.toml</code> → <code>labmon check -c monitor.toml</code> 校验 → <code>labmon project push -c monitor.toml</code> 正式登记到看板。详细流程见 <a href="${esc(DH.help("quickstart"))}">快速上手</a>。</div></details>`;
   return dHead(`<span class="fav">${icon("plus")}</span>`, "新项目", ONBOARD.projectRule + ONBOARD.projectReuse)
-    + `<div class="db">${dSec("让 AI 帮你登记新项目（推荐）", aiPromptBox({
+    + `<div class="db">${dSec("让 AI 帮你登记新项目", aiPromptBox({
         prompt,
         copyLabel: "复制给 AI 的登记项目提示词",
         desc: "在课题 / 论文代码根目录打开 AI 编码助手，粘贴这段提示词。",
         previewOpen: false,
+        showNever: false,
         extraActs: `<a class="btn mini-btn" href="${esc(DH.help("quickstart"))}">快速上手</a>`,
-      }) + steps + manual, `${helpTip("ai_onboard")}<span class="badge b-ok">AI 优先</span>`)}</div>`
+      }) + steps + manual, helpTip("ai_onboard"))}</div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
 function googleEmailSec(M) {

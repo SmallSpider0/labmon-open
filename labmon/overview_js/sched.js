@@ -482,7 +482,7 @@ function fleetDemoteSubPop(id, where = "host", optHost = null) {
   return {
     open: popIs(popKey, id),
     keep: true,
-    body: () => `<div class="rk-say"><b>撤回常驻主机「${esc(st.label)}」（<code>${esc(id)}</code>）</b>：将从 <code>hosts.toml</code> 的 <code>[[hosts]]</code> 移除，恢复按组内服务器管理。</div>
+    body: () => `<div class="rk-say"><b>撤回常驻主机「${esc(st.label)}」（<code>${esc(id)}</code>）</b>：将从常驻调度主机清单移除，恢复按组内服务器管理。</div>
       ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
     go: () => `<button class="btn pri dz" type="button" data-dem="go" data-id="${esc(id)}" data-where="${esc(where)}"${busy ? " disabled" : ""}>${busy ? "撤回中…" : "确认撤回"}</button>`,
   };
@@ -501,7 +501,7 @@ function fleetDemoteMenuItems(id, where = "host", optHost = null) {
     return {items, subPop: null};
   }
   if (st.canDemote) {
-    items.push({label: "撤回常驻", danger: true, disabled: busy, attrs: `data-dem="ask" data-id="${esc(id)}" data-where="${esc(where)}"`, tip: "从 [[hosts]] 撤回常驻，恢复按组内服务器管理"});
+    items.push({label: "撤回常驻", danger: true, disabled: busy, attrs: `data-dem="ask" data-id="${esc(id)}" data-where="${esc(where)}"`, tip: "撤回常驻调度，恢复按组内服务器管理"});
     return {items, subPop: fleetDemoteSubPop(id, where, optHost)};
   }
   items.push({label: "撤回常驻", disabled: true, tip: st.why || "当前不可撤回常驻"});
@@ -547,10 +547,10 @@ function fleetDemoteHint(id) {
 function fleetDemoteBlockHtml(dem, verb = "关机") {
   if (!dem) return "";
   return dem.poolId
-    ? `<div class="rn-err">这台已登记为常驻主机 [[hosts]] 且仍在算力池「${esc(dem.poolLabel)}」中：请先${canPoolManage() ? `<a href="${esc(DH.pool(dem.poolId))}" data-drw="${esc(DH.pool(dem.poolId))}">编辑该算力池</a>移出主机` : "在内网算力池管理中移出主机"}，再撤回常驻登记后${esc(verb)}。</div>`
+    ? `<div class="rn-err">这台已登记为常驻调度主机且仍在算力池「${esc(dem.poolLabel)}」中：请先${canPoolManage() ? `<a href="${esc(DH.pool(dem.poolId))}" data-drw="${esc(DH.pool(dem.poolId))}">编辑该算力池</a>移出主机` : "在内网算力池管理中移出主机"}，再撤回常驻登记后${esc(verb)}。</div>`
     : canPoolManage()
-      ? `<div class="rn-err">这台已登记为常驻主机 [[hosts]]：请先在当前抽屉的「调度接入」处点击「撤回常驻」撤回常驻登记，再${esc(verb)}。</div>`
-      : `<div class="rn-err">这台已登记为常驻主机 [[hosts]]：请先在内网入口的当前抽屉「调度接入」处撤回常驻登记，再${esc(verb)}。</div>`;
+      ? `<div class="rn-err">这台已登记为常驻调度主机：请先在当前抽屉的「调度接入」处点击「撤回常驻」撤回常驻登记，再${esc(verb)}。</div>`
+      : `<div class="rn-err">这台已登记为常驻调度主机：请先在内网入口的当前抽屉「调度接入」处撤回常驻登记，再${esc(verb)}。</div>`;
 }
 function fleetDemoteFeedback(id, where) {
   if (DEM_ST.id !== id || DEM_ST.where !== where) return "";
@@ -2525,7 +2525,7 @@ function poolValidation(st) {
   if (f.label.trim().length > 40) return "显示名称最多 40 个字";
   const urpErr = poolUrpError(f.user_root_prefix);
   if (urpErr) return urpErr;
-  if (!f.hosts.size) return "至少选择一台同 worker_home 的常驻集群主机";
+  if (!f.hosts.size) return "至少选择一台同共享调度目录的常驻集群主机";
   return "";
 }
 function poolAdvSummary(f) {
@@ -2545,7 +2545,7 @@ function poolDrawer(id) {
   const curPool = !isNew ? ((st.opts?.pools || []).find(x => x.id === id) || (D.pool?.pools || []).find(x => x.id === id)) : null;
   if (!isNew && !curPool && !st.loading) {
     return dHead(`<span class="fav">${icon("zap")}</span>`, `编辑算力池 · ${esc(id)}`, "找不到这个算力池")
-      + `<div class="db"><div class="card empty">hosts.toml 中没有算力池 <code>${esc(id)}</code>（可能已被删除）。</div></div>`
+      + `<div class="db"><div class="card empty">当前配置中没有算力池 <code>${esc(id)}</code>（可能已被删除）。</div></div>`
       + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
   }
   const pidTrim = f.id.trim();
@@ -2560,7 +2560,7 @@ function poolDrawer(id) {
     </div>
     <div class="sm mut" style="margin-top:6px">${isNew ? `字母开头，仅含字母、数字、_ 或 -；提交入口将为 <code id="plentry">${esc(entryPreview)}</code>（填 <code>pool</code> 为默认池）。` : `提交入口：<code>${esc(entryPreview)}</code>（池 ID 创建后不可更改）。`}</div>
     <div style="margin-top:10px">
-      <div class="sm mut" style="margin-bottom:5px">提交模式</div>
+      <div class="sm mut" style="margin-bottom:5px">提交模式 ${helpTip("pool_mode")}</div>
       <div class="seg form-seg" role="radiogroup" aria-label="提交模式">
         <button type="button" role="radio" aria-checked="${f.exclusive}" class="${f.exclusive ? "on" : ""}" data-pl="mode" data-v="1"${dis}>独占模式</button>
         <button type="button" role="radio" aria-checked="${!f.exclusive}" class="${!f.exclusive ? "on" : ""}" data-pl="mode" data-v="0"${dis}>开放模式</button>
@@ -2586,11 +2586,11 @@ function poolDrawer(id) {
             : `跟随「自动运维 → 算力池优雅自动续租」全局设置（当前默认${fops().auto_renew?.pool_enabled !== false ? "已开" : "已关"}）。`}</div>
         </div>
         <div style="margin-top:10px">
-          <label>成员项目目录围栏 <code>user_root_prefix</code>（多人池推荐）
+          <label>成员项目目录范围（多人池推荐）
             <input class="ain" data-plf="user_root_prefix" value="${esc(f.user_root_prefix)}" placeholder="如 /root/data1/{user}、{person} 或 {disk_dir}（留空不限制）" autocomplete="off"${dis}>
           </label>
-          <div class="sm mut" style="margin-top:5px">仅约束普通用户经本池提交的清单目录前缀（管理员不受限），与池调度目录 <code>worker_home</code> 互不锁死；支持 <code>{user}</code>（账号名）、<code>{user_lower}</code>、<code>{person}</code>（组内人员名）与 <code>{disk_dir}</code>（共享盘个人目录）按用户各自隔离。</div>
-          <div class="rn-state" id="plurpwarn" style="margin-top:6px${(f.allMembers || f.members.size > 0) && !urpVal ? "" : ";display:none"}">推荐多人共享盘算力池配置 <code>user_root_prefix</code>（如 <code>/root/data1/{user}</code>、<code>{person}</code> 或 <code>{disk_dir}</code>）；留空时普通成员可向共享盘他人未登记目录提交路径（单人或无需隔离可留空）。</div>
+          <div class="sm mut" style="margin-top:5px">仅限制普通用户经本池提交任务的项目目录前缀（管理员不受限），与池共享调度目录互不冲突；支持 <code>{user}</code>（账号名）、<code>{user_lower}</code>、<code>{person}</code>（组内人员名）与 <code>{disk_dir}</code>（共享盘个人目录）按成员各自隔离。</div>
+          <div class="rn-state" id="plurpwarn" style="margin-top:6px${(f.allMembers || f.members.size > 0) && !urpVal ? "" : ";display:none"}">推荐多人共享盘算力池配置成员项目目录范围（如 <code>/root/data1/{user}</code>、<code>{person}</code> 或 <code>{disk_dir}</code>）；留空时普通成员可向共享盘他人未登记目录提交路径（单人或无需隔离可留空）。</div>
         </div>
       </div>
     </details>`;
@@ -2609,7 +2609,7 @@ function poolDrawer(id) {
     if (h.pool_id && h.pool_id !== (isNew ? "" : id)) return {checked, disabled: true, why: `已归属「${h.pool_label || h.pool_id}」（单机单池互斥）`, ord: 2};
     if (!h.eligible && !checked) return {checked, disabled: true, why: h.why || "不可入池", ord: 3};
     if (targetHome && h.worker_home !== targetHome && !checked) {
-      const rsn = lockedHome ? `与原池共享域不同（${h.worker_home}），有未完成清单时不可切换` : `worker_home 不同（${h.worker_home}，当前已选 ${targetHome}）`;
+      const rsn = lockedHome ? `与原池共享调度目录不同（${h.worker_home}），有未完成清单时不可切换` : `共享调度目录不同（${h.worker_home}，当前已选 ${targetHome}）`;
       return {checked, disabled: true, why: rsn, ord: 2};
     }
     return {checked, disabled: false, why: h.returned ? "已归还（取消勾选即可移出池）" : "", ord: checked ? 0 : 1};
@@ -2628,7 +2628,7 @@ function poolDrawer(id) {
   }).join("");
   const multiHomes = new Set(allHosts.filter(h => h.eligible && h.worker_home).map(h => h.worker_home)).size > 1;
   const multiHomeTip = multiHomes
-    ? `<div class="sm mut" style="margin-top:6px">检测到多个不同 <code>worker_home</code> 的候选主机；如需合并入同一算力池，请在 <code>hosts.toml</code> 中将相关主机的 <code>worker_home</code> 统一设为多用户公共路径（如 <code>/root/data1/labmon</code>）并重启对应 worker。</div>` : "";
+    ? `<div class="sm mut" style="margin-top:6px">检测到多个共享调度目录不一致的候选主机；如需编入同一算力池，请在主机配置中把这些主机的调度目录统一设为多用户公共路径（如 <code>/root/data1/labmon</code>）并重启对应 worker。</div>` : "";
   const fleetBadge = fs => fs.state === "borrowed" ? `<span class="badge b-warn">${esc(fs.status)}</span>`
     : fs.state && fs.state !== "monitor_only" && fs.state !== "no_account" ? `<span class="badge b-ok">${esc(fs.status)}</span>`
     : `<span class="badge b-mute">${esc(fs.status || "仅监控")}</span>`;
@@ -2639,7 +2639,7 @@ function poolDrawer(id) {
     const promPop = canProm ? popConfirm(
       `<button class="btn mini-btn" type="button" data-pl="promask" data-v="${esc(fs.id)}"${st.busy ? " disabled" : ""}>登记为常驻</button>`,
       promOpen,
-      !promOpen ? "" : `<div class="rk-say"><b>将「${esc(fs.label || fs.id)}」（<code>${esc(fs.id)}</code>）登记为常驻主机</b>：将写入 <code>hosts.toml</code>（<code>worker = "auto"</code>、<code>share = "pool"</code>）并唤醒采集，随后可在上方勾选入池。</div>
+      !promOpen ? "" : `<div class="rk-say"><b>将「${esc(fs.label || fs.id)}」（<code>${esc(fs.id)}</code>）登记为常驻主机</b>：将加入常驻调度主机清单并自动启用调度服务，随后可在上方勾选入池。</div>
         <div class="rk-need"><label class="sm pop-ck"><input type="checkbox" data-plf="promAck"${f.promAck ? " checked" : ""}${st.busy ? " disabled" : ""}> 已与持有人${fs.holder ? `（${esc(fs.holder)}）` : ""}说好，同意纳入常驻调度</label></div>
         ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
       `<button class="btn pri" type="button" data-pl="promgo" data-v="${esc(fs.id)}"${st.busy || !f.promAck ? " disabled" : ""}>${st.busy ? "登记中…" : "确认登记"}</button>`,
@@ -2660,20 +2660,20 @@ function poolDrawer(id) {
         </div>
       </details>` : "";
   const removedHosts = !isNew ? [...st.origHosts].filter(x => !f.hosts.has(x)) : [];
-  const homeIntro = `<div class="sm mut" style="margin-bottom:6px">池内调度元数据目录 <code>worker_home</code>（同池主机须共用；建议设为多用户公共路径如 <code>/root/data1/labmon</code>，各成员项目代码与数据目录由上方 <code>user_root_prefix</code> 按用户各自隔离）。</div>`;
+  const homeIntro = `<div class="sm mut" style="margin-bottom:6px">同池主机须共用同一共享调度目录（建议设为多用户公共路径如 <code>/root/data1/labmon</code>）；各成员项目代码与数据目录由上方「成员项目目录范围」按用户各自隔离。</div>`;
   const hostsBody = st.loading ? `<div class="empty">正在读取主机清单…</div>`
     : st.optsErr ? `<div class="rn-err">${esc(st.optsErr)}</div>`
     : !can ? `<div class="empty">${POOL_LAN_TIP}</div>`
     : (st.note ? `<div class="rn-state" style="margin-bottom:8px">${esc(st.note)}</div>` : "")
       + homeIntro
-      + (fleetSrvs.length ? `<div class="sub" style="margin-top:4px">可选调度主机（<code>[[hosts]]</code>）</div>` : "")
+      + (fleetSrvs.length ? `<div class="sub" style="margin-top:4px">可选常驻调度主机</div>` : "")
       + (hostRows ? `<div class="pl-list">${hostRows}</div>` : `<div class="empty">主机清单里还没有可加入算力池的常驻集群主机。</div>`)
       + multiHomeTip
       + (removedHosts.length ? `<div class="rn-state">已取消勾选 ${esc(removedHosts.join("、"))}：移出主机不会中断在跑任务，移出后它不再认领本池的共享清单，由池内其他主机接着认领。</div>` : "")
       + fleetSec;
   const hostsExtra = targetHome
-    ? `<span class="sm mut">池调度目录 <code>worker_home</code>：<code>${esc(targetHome)}</code></span>`
-    : `<span class="sm mut">同池主机须共用同一 <code>worker_home</code></span>`;
+    ? `<span class="sm mut">共享调度目录：<code>${esc(targetHome)}</code></span>`
+    : `<span class="sm mut">同池主机须共用同一共享调度目录</span>`;
 
   // 池成员与调度权重合并为单一成员列表（#1110）：按小写账号去重并排除已升管理员的 extraMems，勾选成员后行尾展示紧凑唯一的 [−] ×1 [+] 步进/直输胶囊
   const users = st.opts?.users || [], admins = st.opts?.admins || [];
@@ -2751,7 +2751,7 @@ function poolDrawer(id) {
   const delPop = !isNew && can ? popConfirm(
     `<button class="btn danger" type="button" data-pl="delask"${st.busy ? " disabled" : ""}>删除算力池</button>`,
     delOpen,
-    !delOpen ? "" : `<div class="rk-say"><b>删除算力池「${esc(curPool?.label || id)}」（<code>${esc(entryPreview)}</code>）</b>：将从 <code>hosts.toml</code> 移除该池配置。</div>
+    !delOpen ? "" : `<div class="rk-say"><b>删除算力池「${esc(curPool?.label || id)}」（<code>${esc(entryPreview)}</code>）</b>：将移除该算力池配置，不影响主机本身与已保存的实验数据。</div>
       ${delWarn}${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
     `<button class="btn pri dz" type="button" data-pl="delgo"${st.busy || (hasAct && !f.forceDel) ? " disabled" : ""}>${st.busy ? "删除中…" : "确认删除"}</button>`,
     true
@@ -2762,8 +2762,8 @@ function poolDrawer(id) {
        <span class="sm mut" id="plverr">${esc(vErr)}</span><span class="sp"></span>${delPop}</div>${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}`
     : `<div class="rn"><button class="btn" type="button" data-dclose>关闭</button><span class="sm mut">${POOL_LAN_TIP}</span></div>`;
   return dHead(`<span class="fav">${icon("zap")}</span>`, isNew ? "新建算力池" : `编辑算力池 · ${esc(curPool?.label || id)}`,
-      isNew ? "组合同共享盘常驻集群主机，提供统一公平调度入口" : `${esc(entryPreview)} · 改完自动写入 hosts.toml 并唤醒采集`)
-    + `<div class="db">${dSec("基本设置", basic)}${dSec("池内主机", hostsBody, hostsExtra)}${dSec("池成员与调度权重", memWeightBody, weightResetBtn)}</div>`
+      isNew ? "组合同共享盘常驻集群主机，提供统一公平调度入口" : `${esc(entryPreview)} · 保存后立即生效并同步刷新`)
+    + `<div class="db">${dSec("基本设置", basic, helpTip("pool_edit"))}${dSec("池内主机", hostsBody, hostsExtra)}${dSec("池成员与调度权重", memWeightBody, `${helpTip("pool_weight")}${weightResetBtn}`)}</div>`
     + `<footer class="dft">${foot}</footer>`;
 }
 function poolInput(t, how) {

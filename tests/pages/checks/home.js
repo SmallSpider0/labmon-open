@@ -1683,8 +1683,10 @@ module.exports = function register(ctx) {
     }
     ok(run(C, 'typeof HOME_PRESETS === "undefined" && typeof matchHomePreset === "undefined"'),
       "HOME_PRESETS 与 matchHomePreset 应同提交删净");
-    has(d0, "告警与系统横幅", "抽屉应展示不可隐藏的安全保护行");
+    has(d0, "告警与系统横幅", "抽屉应展示不可隐藏的固定横幅行");
     has(d0, "固定置顶 · 不可隐藏");
+    ok(!d0.includes("安全保护"), "#1234 .hcust-lock 应去掉多余「安全保护」药丸");
+    has(d0, 'data-help="home_custom"', "#1234 自定义总览抽屉应挂载 home_custom 问号指引");
     has(d0, 'data-hsort', "模块行应接入 sortBind 拖拽把手");
     const rowMods = [...d0.matchAll(/data-hmod-row="([a-z]+)"/g)].map(m => m[1]);
     ok(JSON.stringify(rowMods) === JSON.stringify(["kpi", "projects", "tasks", "hosts", "svc", "rec"]),

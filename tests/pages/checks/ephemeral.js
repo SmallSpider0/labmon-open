@@ -3141,8 +3141,10 @@ module.exports = function register(ctx) {
     const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
     ok(!/\.cdr-[a-z-]+\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(pgCss) && !/\.cdr-[a-z-]+\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
        ".cdr-* 不得使用像素 flex-basis，防窄屏纵向留白");
-    has(ovCss, ".colab-pool-card .ph-leg-scroll { flex-wrap: wrap; overflow-x: visible; }",
-        "窄屏 640px 下 Colab 池趋势图图例行必须允许折行，防止 375px 右溢出");
+    const legRule = (ovCss.match(/\.ph-leg-scroll\s*\{[^}]*\}/) || [""])[0];
+    has(legRule, "flex-wrap: wrap;", "#1234 桌面与窄屏趋势图图例行统一允许自动换行不裁切");
+    has(legRule, "overflow-x: visible;", "#1234 趋势图图例行统一 overflow-x: visible");
+    ok(!legRule.includes("flex-wrap: nowrap"), "#1234 .ph-leg-scroll 不得再设 flex-wrap: nowrap");
   });
 
   ta("overview", "#1229 Colab 池 GUI 瘦身、名实一致、分角色实时上手清单、AI 优先体检、首页联动、成员回收站只读与全量问号指引", async () => {

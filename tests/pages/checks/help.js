@@ -259,6 +259,24 @@ module.exports = function register(ctx) {
     has(appHtml, 'data-help="p_tl"', "项目页时间线应包含 p_tl 微提示");
     has(appHtml, 'data-help="p_groups"', "项目页计划项应包含 p_groups 微提示");
     has(appHtml, 'data-help="p_running"', "项目页运行中应包含 p_running 微提示");
+    has(appHtml, 'data-help="p_resources"', "项目页资源卡应包含 p_resources 微提示");
+    run(P, `(() => {
+      const btn = {dataset: {help: "p_resources"}, attrs: {}, setAttribute(a, v) { this.attrs[a] = String(v); }, getAttribute(a) { return this.attrs[a]; }};
+      helpTipToggle(btn);
+    })()`);
+    has(run(P, 'document.getElementById("htip").innerHTML'), "主机资源曲线与存储统计", "项目页 p_resources 气泡应显示标题");
+    run(P, "helpTipClose()");
+    const susJob = run(P, `(() => { D.jobs[0].suspended = true; D.jobs[0].status = "running"; return runningCard(); })()`);
+    ok(!susJob.includes("SIGSTOP") && !susJob.includes("kill -CONT") && susJob.includes("进程已被系统挂起"),
+      "#1234 项目页挂起任务提示应使用大白话且不暴露 SIGSTOP / kill -CONT");
+    for (const k of ["home_custom", "pool_edit"]) {
+      run(C, `(() => {
+        const btn = {dataset: {help: ${JSON.stringify(k)}}, attrs: {}, setAttribute(a, v) { this.attrs[a] = String(v); }, getAttribute(a) { return this.attrs[a]; }};
+        helpTipToggle(btn);
+      })()`);
+      ok(run(C, 'document.getElementById("htip").hidden') === false, `#1234 新增 ${k} 问号气泡应正常展开`);
+      run(C, "helpTipClose()");
+    }
     run(P, `(() => {
       const btn = {dataset: {help: "p_tl"}, attrs: {}, setAttribute(a, v) { this.attrs[a] = String(v); }, getAttribute(a) { return this.attrs[a]; }};
       globalThis.__pbtn = btn;

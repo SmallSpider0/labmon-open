@@ -1051,13 +1051,13 @@ function homeOnboardCard({noHost, poolAllReturned, colabPoolN = 0, colabInvN = 0
   const s4Desc = step4Ok
     ? `已登记 ${projN} 个项目。${ONBOARD.projectReuse}`
     : s4Locked
-    ? `完成步骤 2 后，复制给 AI 的上手指令按论文或课题登记首个项目。${ONBOARD.projectReuse}`
-    : `复制给 AI 的上手指令，让 AI 按论文或课题登记首个项目。${ONBOARD.projectReuse}${prefSsh ? "AI 也会按需配置连服务器的 SSH。" : ""}`;
+    ? `完成步骤 2 后，复制给 AI 的登记项目指令按论文或课题登记首个项目。${ONBOARD.projectReuse}`
+    : `复制给 AI 的登记项目指令，让 AI 按论文或课题登记首个项目。${ONBOARD.projectReuse}${prefSsh ? "AI 也会按需配置连服务器的 SSH。" : ""}`;
   const s4Acts = step4Ok
     ? `<a class="btn mini-btn" href="#/p/${encodeURIComponent((D.projects[0]?.id || M?.own?.[0] || ""))}">打开项目</a>`
     : s4Locked
     ? `<span class="sm mut ob-wait">完成步骤 2 后继续</span>`
-    : `<button type="button" class="btn pri mini-btn" data-copy="${esc(projPrompt)}">复制给 AI 开始上手</button><a class="btn mini-btn" href="#/me">不用 AI，手动安装</a>`;
+    : `<button type="button" class="btn pri mini-btn" data-copy="${esc(projPrompt)}">复制给 AI 登记项目</button><button type="button" class="btn mini-btn" data-drw="#/project/new">新建项目指引</button>`;
 
   const steps = [
     {n: 1, ok: step1Ok, title: "算力已分配", desc: s1Desc, acts: s1Acts},
@@ -1073,7 +1073,8 @@ function homeOnboardCard({noHost, poolAllReturned, colabPoolN = 0, colabInvN = 0
     </div>
     ${s.acts ? `<div class="ob-acts row wrap">${s.acts}</div>` : ""}
   </div>`).join("");
-  return dSec("开始使用", `<div class="ob-list">${rowsHtml}</div><p class="sm mut ob-never">${esc(ONBOARD.never)}</p>`,
+  const neverHtml = prefSsh ? `<p class="sm mut ob-never">${esc(ONBOARD.never)}</p>` : "";
+  return dSec("开始使用", `<div class="ob-list">${rowsHtml}</div>${neverHtml}`,
     `<span class="badge ${doneN === 4 ? "b-ok" : "b-mute"}">进度 ${doneN} / 4</span>`);
 }
 // 总览告警统一汇总（导航角标、#home-alerts、KPI「告警」卡片与抽屉共用，普通用户不混入管理员全局运维告警）
@@ -1769,7 +1770,7 @@ function homeCustomDrawer() {
   const prefs = homePrefs(vp), hid = new Set(prefs.hidden);
   const isDef = isDefaultHomePrefs(prefs, vp);
   const pins = homePins();
-  const lockedRow = `<div class="hcust-lock">${icon("lock")}<div class="hcust-info"><b>告警与系统横幅</b><span class="sm mut">固定置顶 · 不可隐藏</span></div><span class="badge b-mute">安全保护</span></div>`;
+  const lockedRow = `<div class="hcust-lock">${icon("lock")}<div class="hcust-info"><b>告警与系统横幅</b><span class="sm mut">固定置顶 · 不可隐藏</span></div></div>`;
   const visMods = homeCustModIds(prefs.order);
   const n = visMods.length;
   const showHostModeSub = isAdminView() || (D.hosts || []).length > 0;
@@ -1815,7 +1816,7 @@ function homeCustomDrawer() {
   const clearPinsBtn = pinChips.length ? `<button type="button" class="lnk sm" data-hcm="clear-pins">清空置顶</button>` : "";
   return dHead(`<span class="hico hcust-ico">${icon("sliders")}</span>`, "自定义总览", `当前编辑：${vpLabel} · 实时预览，关闭即生效`)
     + `<div class="db hcust-body">`
-    + dSec("模块显隐与顺序", `${lockedRow}<div class="hcust-list" data-hvp="${vp}">${modRows}</div>`, `<span class="sm mut">拖拽 ⋮⋮ 或点 ↑↓ 调序</span>`)
+    + dSec("模块显隐与顺序", `${lockedRow}<div class="hcust-list" data-hvp="${vp}">${modRows}</div>`, `${helpTip("home_custom")}<span class="sm mut">拖拽 ⋮⋮ 或点 ↑↓ 调序</span>`)
     + dSec("关注置顶", pinsBody, clearPinsBtn)
     + `</div>`
     + `<div class="dft hcust-ft"><span class="sm mut">PC 与手机端布局独立保存</span><div class="hcust-ft-acts">`
