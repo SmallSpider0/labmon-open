@@ -1407,6 +1407,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
             proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
             kpi: id => "#/kpi/" + encodeURIComponent(id),
             colabEdit: id => "#/colab/edit/" + encodeURIComponent(id),
+            colaboauth: () => "#/colab/drive-oauth",
             colabGrab: id => "#/colab/grab/" + encodeURIComponent(id),
             logtail: q => "#/log-tail" + (q ? "?" + q : ""),
             host: id => "#/host-drw/" + encodeURIComponent(id),
@@ -1435,6 +1436,7 @@ function dBackLabel(hash) {
   if (d.k === "renew") return "批量续租";
   if (d.k === "new") return "开新的";
   if (d.k === "colabedit") return "设置";
+  if (d.k === "colaboauth") return "Drive 设置";
   if (d.k === "colabgrab") return "抢卡设置";
   if (d.k === "logtail") return "任务日志";
   if (d.k === "arch") return "已归档";

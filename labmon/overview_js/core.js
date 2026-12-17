@@ -10,7 +10,7 @@ const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h?.status ? [...(h.status.running || []).map(j => ({...j, src: "worker"})), ...(h.status.external || []).map(j => ({...j, src: "gpu_queue"}))] : [];
 
 /* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool、#/colab、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
-   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab/edit/*、#/colab/grab/*、#/log-tail?*、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
+   全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab/edit/*、#/colab/grab/*、#/colab/drive-oauth、#/log-tail?*、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
    直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
 let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
 function baseRoute(r) {
@@ -50,6 +50,7 @@ function parseDrw(h) {
   if (h === "#/project/new") return {drw: {k: "newproj", id: ""}, fallback: {kind: "home"}};
   if (h === "#/home/custom") return {drw: {k: "homecust", id: ""}, fallback: {kind: "home"}, pin: true};
   if ((d = h.match(/^#\/kpi\/(compute|work|lease|quota|alerts)$/))) return {drw: {k: "kpi", id: d[1]}, fallback: {kind: "home"}, pin: true};
+  if (h === DH.colaboauth()) return {drw: {k: "colaboauth", id: ""}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/colab\/edit\/([^/]+)$/))) return {drw: {k: "colabedit", id: dec(d[1])}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/colab\/grab\/([^/]+)$/))) return {drw: {k: "colabgrab", id: dec(d[1])}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/log-tail(?:\?(.*))?$/))) return {drw: {k: "logtail", id: d[1] || ""}, fallback: {kind: "home"}};
