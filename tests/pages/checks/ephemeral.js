@@ -1265,9 +1265,10 @@ module.exports = function register(ctx) {
     ok(run(U, 'logTailHostForJob({}, {id:"colab-push", unsupported:{job_log:"仅推送"}}) === ""'), "推模式不可点尾日志");
   });
 
-  ta("overview", "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、GPU 顺位同步抢卡档位与 Drive 实时额度防旧扫描抬高", async () => {
+  ta("overview", "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、抢卡设置独立编辑档位与 Drive 实时额度防旧扫描抬高", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
     const calls = [];
+    delete snap._colab_host["colab:boss"];
     let failGrab = true, failMember = false, failSub = false;
     const fakeFetch = async (u, o) => {
       const body = o?.body ? JSON.parse(o.body) : null;
@@ -1339,30 +1340,42 @@ module.exports = function register(ctx) {
     ok(!hAlice.includes('data-job="bob_wait"'), "非管理员池主不得对他人项目排队任务渲染置顶/取消按钮");
     has(hAlice, 'data-cp-act="q-rm" data-cpid="colab:alice" data-proj="proj-a" data-jobs="colab.txt" data-job="alice_wait"', "非管理员池主本人项目排队任务应保留取消按钮");
 
-    // P2 #3：编辑抽屉修改 gpu_order/high_mem 时同步调用 /grab/settings，清空 gpu_order 时传 targets: null
     const admMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a", "proj-b"], hosts: [], scopes: ["read", "project", "admin"]};
     const B = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: admMe});
     B.RR = RR;
     run(B, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
-    run(B, 'CED.form.gpu_order = ["A100"]; CED.form.high_mem = true;');
-    await run(B, 'colabEditAct("save")');
-    ok(run(B, '!!CED.err'), "基础配置已保存但档位失败须提示");
-    failGrab = false;
-    await run(B, 'colabEditAct("save")');
-    ok(calls.filter(([u]) => u.endsWith("/config")).length === 1 && calls.filter(([u]) => u.endsWith("/grab/settings")).length === 2,
-       "重试应只补交失败的档位");
-    await run(B, 'colabEditAct("save")');
-    ok(calls.filter(([u]) => u.endsWith("/grab/settings")).length === 2, "成功后不重发");
-    const gs1 = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
-    ok(gs1 && JSON.stringify(gs1[1]?.targets) === JSON.stringify([{accel: "A100", high_mem: true}]),
-      "编辑 gpu_order/high_mem 保存应同步 POST /grab/settings 更新 targets：" + JSON.stringify(gs1));
-    has(el(B, "drwp").innerHTML, "A100(高内存)", "抽屉生效档位应立即同步为 A100(高内存)");
+    const editHtml = el(B, "drwp").innerHTML;
+    has(editHtml, 'data-drw="#/colab/grab/colab%3Aboss">去抢卡设置调整');
+    has(editHtml, '<b>T4</b>');
+    ok(!editHtml.includes("colab-gpu-chips") && !editHtml.includes('data-cedf="high_mem"'), "设置仅展示顺位");
+    run(B, 'nav(DH.colabGrab(CED.pid))');
+    await new Promise(r => setTimeout(r, 15));
+    const act = (action, id = "") => run(B, `colabGrabAct("${action}", "${id}")`);
     calls.length = 0;
-    run(B, 'CED.form.gpu_order = [];');
-    await run(B, 'colabEditAct("save")');
-    const gs2 = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
-    ok(gs2 && gs2[1]?.targets === null, "清空 gpu_order 保存应向 /grab/settings 传 targets: null 清除覆盖：" + JSON.stringify(gs2));
+    has(el(B, "drwp").innerHTML, 'data-cgrab="gpu-add" data-tid="L4"');
+    await act("gpu-add", "L4");
+    await act("gpu-add", "A100");
+    await act("gpu-mem", 2);
+    await act("gpu-up", 2);
+    await act("gpu-rm", 0);
+    has(el(B, "drwp").innerHTML, 'aria-checked="true" aria-label="A100 高内存"');
+    await act("save-cfg");
+    ok(run(B, '!!CGRAB.err'), "保存失败保留草稿");
+    failGrab = false;
+    await act("save-cfg");
+    const saved = calls.filter(([u]) => u.endsWith("/grab/settings"));
+    ok(saved.length === 2 && saved.every(([, b]) => b.interval_s === 30 && b.default_wait_h === null &&
+      JSON.stringify(b.targets) === JSON.stringify([{accel:"A100", high_mem:true}, {accel:"L4", high_mem:false}])), "混合档位与巡检设置一起重试");
+    ok(!calls.some(([u]) => u.endsWith("/config")), "混合档位不双写");
+    calls.length = 0;
+    await act("gpu-reset");
+    has(el(B, "drwp").innerHTML, "系统默认顺位");
+    await act("save-cfg");
+    const writes = calls.filter(([u]) => u.endsWith("/config") || u.endsWith("/grab/settings"));
+    ok(writes.length === 2 && writes[0][0].endsWith("/config") && writes[0][1].gpu_order.length === 0 &&
+      writes[0][1].high_mem === false && writes[1][1].targets === null, "先清旧池回退再解除覆盖");
+    ok(run(B, 'colabConfiguredTargets({grab:{explicit_targets:false},targets:[{accel:"T4"}]}, {gpu_order:[]}).length === 0'), "默认 T4 不固定成显式档位");
 
     run(B, 'nav("#/colab"); nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
@@ -1371,12 +1384,10 @@ module.exports = function register(ctx) {
     await run(B, 'colabEditAct("save")');
     ok(calls.some(([u]) => u.endsWith("/config")) && !calls.some(([u]) => u.endsWith("/grab/settings")),
        "只改池名保留单独设置的抢卡档位");
-    has(el(B, "drwp").innerHTML, "按池配置同步抢卡档位");
+    ok(calls.some(([u,b]) => u.endsWith("/config") && JSON.stringify(b) === '{"label":"新池名"}'), "只提交池名");
     calls.length = 0;
     await run(B, 'colabEditAct("save")');
-    await run(B, 'colabEditAct("save")');
-    ok(!calls.some(([u]) => u.endsWith("/config")) && calls.filter(([u]) => u.endsWith("/grab/settings")).length === 1,
-       "重开后可直接同步漂移的显式档位且仅同步一次");
+    ok(!calls.some(([u]) => u.endsWith("/config") || u.endsWith("/grab/settings")), "空保存不写入");
 
     calls.length = 0;
     failMember = failSub = true;
@@ -1785,9 +1796,7 @@ module.exports = function register(ctx) {
     has(hEdit, "CU 预算上限", "CU 预算框应使用短单行标签");
     has(hEdit, "热卡空闲释卡（秒）", "热卡空闲释卡框应使用短单行标签");
     ok(!hEdit.includes("默认单任务超时（1–1440 分钟）") && !hEdit.includes("热卡空闲自动释卡时长（0–3600 秒"), "应彻底清除旧长标签防孤字换行");
-    has(hEdit, 'class="colab-toggle-grid"', "高级策略开关应采用 2 列对齐卡片网格");
     has(hEdit, 'class="colab-switch"', "高级策略开关应采用现代 pill toggle 开关");
-    has(hEdit, 'class="colab-gpu-chips"', "GPU 可选规格应采用整齐胶囊容器");
     has(hEdit, 'class="colab-eff-targets sm"', "当前生效抢卡档位应对齐展示");
 
     // 4. 抢卡抽屉：调频保存、近期申请记录与「取消本次申请」popMenu -> subPops -> popConfirm
@@ -1796,6 +1805,7 @@ module.exports = function register(ctx) {
     const hGrabDrw = el(C, "drwp").innerHTML;
     clean(hGrabDrw, "#1190 抢卡调频与记录抽屉");
     has(hGrabDrw, "自动抢卡设置");
+    has(hGrabDrw, 'class="colab-gpu-chips"');
     has(hGrabDrw, "近期抢卡记录");
     has(hGrabDrw, "exp_hot_4");
     has(hGrabDrw, 'data-popmenu="colab-grab-more"', "抽屉抢卡行尾危险操作应经 popMenu「更多 ▾」收纳");
@@ -1814,9 +1824,9 @@ module.exports = function register(ctx) {
     has(hDrwCancelPop, "确认取消本次申请", "抽屉确认框按钮文案应明确");
     await run(C, 'colabGrabAct("cancel", "cg-wait-1", "1")');
     ok(calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/cancel").length === cancelCountBefore + 1, "抽屉确认后应请求 /grab/cancel");
-    run(C, 'CGRAB.cfg = {interval_s: "120", default_wait_h: "24"};');
+    run(C, 'CGRAB.cfg.interval_s = "120"; CGRAB.cfg.default_wait_h = "24";');
     await run(C, 'colabGrabAct("save-cfg", "")');
-    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.interval_s === 120 && b?.default_wait_h === 24), "抽屉调频应发 /grab/settings");
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.interval_s === 120 && b?.default_wait_h === 24 && b.targets[0].high_mem && !b.targets[1].high_mem), "抽屉调频保留逐档高内存");
 
     // 5. 共享成员只读视角：可见抢卡进度与倒计时，无任何写按钮（无立即试抢/暂停/恢复/取消/立即释卡/同步余额）
     const memSnap = JSON.parse(JSON.stringify(snap));
@@ -2657,6 +2667,8 @@ module.exports = function register(ctx) {
     run(C, 'nav("#/colab/grab/colab%3Amemberoff")');
     await new Promise(r => setTimeout(r, 15));
     const hDrwMem = el(C, "drwp").innerHTML;
+    has(hDrwMem, "目标显卡");
+    ok(!/data-cgrabf=|data-cgrab="(?:gpu-|save-cfg)/.test(hDrwMem), "成员不可编辑抢卡配置");
     clean(hDrwMem, "#1214 普通成员抢卡抽屉");
     has(hDrwMem, 'data-colab-supply="colab:memberoff" data-supply-kind="offline_frozen"');
     ok(!hDrwMem.includes("可能计费") && !hDrwMem.includes("结果抢救"), "普通成员抢卡抽屉不得泄露池主风险字段");
@@ -4028,8 +4040,8 @@ module.exports = function register(ctx) {
     ok(!hGrabDrw.includes("返回编辑 Colab"), "抢卡设置抽屉不得再出现过长截断的「返回编辑 Colab...」");
     await run(CBoss, 'colabGrabAct("save-cfg", "")');
     await new Promise(r => setTimeout(r, 15));
-    has(el(CBoss, "drwp").innerHTML, "已保存自动抢卡巡检间隔");
-    ok(!el(CBoss, "view").innerHTML.includes("已更新自动抢卡巡检间隔"), "抢卡抽屉展示反馈条时，背景主页面不得重复渲染 CMSG");
+    has(el(CBoss, "drwp").innerHTML, "已保存抢卡设置");
+    ok(!el(CBoss, "view").innerHTML.includes("已更新抢卡设置"), "抢卡抽屉展示反馈条时，背景主页面不得重复渲染 CMSG");
 
     // 6 + 7b + 7c. 零池文案、无障碍命名与就地保存邮箱后同行绿字轻提示（无全宽灰底 .rn-state 大条）
     const zeroOnlySnap = {...structuredClone(snapOneReal), colab_pools: [structuredClone(shellZoe)]};

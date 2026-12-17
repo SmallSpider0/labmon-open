@@ -989,7 +989,7 @@ function colabGrabTargetsText(targets, matched = null) {
     return `${tPrefix}${matched.accel}${matched.high_mem ? " (高内存)" : ""}`;
   }
   const list = Array.isArray(targets) ? targets : [];
-  if (!list.length) return "默认 GPU 顺位";
+  if (!list.length) return "系统默认顺位";
   return list.map(t => `${t.accel || "GPU"}${t.high_mem ? "(高内存)" : ""}`).join(" → ");
 }
 
@@ -2751,8 +2751,7 @@ function colabPoolIsUsable(p) {
     || (typeof p.default_timeout_min === "number" && p.default_timeout_min !== COLAB_POOL_DEFAULTS.default_timeout_min)
     || (typeof p.idle_release_s === "number" && p.idle_release_s !== COLAB_POOL_DEFAULTS.idle_release_s)
     || p.default_max_cu != null
-    || (Array.isArray(p.gpu_order) && p.gpu_order.length > 0)
-    || !!p.high_mem
+    || colabHasFallback(p)
     || typeof p.require_drive_sync === "boolean"
     || !!(defaultLabel && cleanLabel && cleanLabel !== defaultLabel);
   const hasGrabOrAlerts = !!(
@@ -3755,7 +3754,7 @@ function colabPoolCard(p, hostsById, now) {
     : driveNeedsTop
       ? `<span class="badge b-${driveSetup.level} tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`
       : `<span class="badge ${shared ? "b-acc" : "b-mute"} tag-sm">${esc(modeTxt)}</span>`;
-  const gpuOrder = Array.isArray(p.gpu_order) && p.gpu_order.length ? p.gpu_order.join(" → ") : "";
+  const gpuOrder = colabGrabProgressOf(p).targets;
   const stale = colabSyncStale(
     {updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active},
     {managed: !p._legacy_fallback, isOwner: !!p.is_owner, providerOnline: !!p.provider_online},
@@ -3783,7 +3782,7 @@ function colabPoolCard(p, hostsById, now) {
     subParts.push(`<span class="colab-sub-status is-${driveSetup.level}" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`);
   }
   subParts.push(`<span class="colab-cap-hint${capCls}" data-colab-cap="${esc(p.pool_id)}" ${tip(capInfo.tip)}>${esc(capInfo.text)}</span>`);
-  if (gpuOrder || p.high_mem) subParts.push(esc(`${gpuOrder || "默认卡型"}${p.high_mem ? " · 高内存" : ""}`));
+  if (gpuOrder.length) subParts.push(esc(colabGrabTargetsText(gpuOrder)));
   if (shared) subParts.push(`成员：${p.members.map(esc).join("、")}`);
   if (sm.kind !== "ok") subParts.push(esc(sm.label));
   else if (sm.sessionHint) subParts.push(esc(sm.sessionHint));
@@ -3947,8 +3946,7 @@ function colabEditInit(pid) {
     members: [pid.replace(/^colab:/, "")], is_owner: true,
     concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5,
     detected_cap: null, detected_cap_at: null, next_probe_at: null,
-    gpu_order: [],
-    high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 300, require_drive_sync: false,
+    default_timeout_min: 360, default_max_cu: null, idle_release_s: 300, require_drive_sync: false,
     subscription: null, expire_at: null, pre_open: true, provider_online: false, provider_info: null,
     member_weights: {}, member_cu_7d: {},
   };
@@ -3974,8 +3972,6 @@ function colabEditInit(pid) {
     label: String(p.label || ""),
     concurrency_mode: initMode,
     max_concurrent: String(p.max_concurrent ?? (initMode === "auto" ? 5 : 1)),
-    gpu_order: Array.isArray(p.gpu_order) ? [...p.gpu_order] : [],
-    high_mem: !!p.high_mem,
     default_timeout_min: String(p.default_timeout_min ?? 360),
     default_max_cu: p.default_max_cu != null ? String(p.default_max_cu) : "",
     idle_release_s: String(p.idle_release_s ?? 300),
@@ -3997,8 +3993,6 @@ function colabEditInit(pid) {
     owner,
     wasOwner: isOwner,
     wasCanManageWeights: canManageW,
-    origTargets: colabFormTargets(initForm),
-    pendingTargets: false,
     busy: false,
     err: null,
     note: null,
@@ -4017,17 +4011,13 @@ function colabEditInit(pid) {
     membersReqId: 0,
     memberBusy: {},
     origWeights,
-    origForm: {...initForm, gpu_order: [...initForm.gpu_order], weights: {...initWeights}},
+    origForm: {...initForm, weights: {...initWeights}},
     form: initForm,
   };
   if (LIVE && isOwner) extCandsNeed();
   if (LIVE) colabLoadHostView(CED);
   if (LIVE && ME?.account && (isOwner || canManageW)) colabLoadMembers(CED);
 }
-function colabFormTargets(f) {
-  return f.gpu_order.length ? f.gpu_order.map(accel => ({accel, high_mem: !!f.high_mem})) : null;
-}
-
 async function colabLoadHostView(st) {
   try {
     const r = await api(colabPoolApi(st.pid, "/host"), {cache: "no-store"});
@@ -4035,7 +4025,6 @@ async function colabLoadHostView(st) {
     if (CED !== st) return;
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     st.hostView = j;
-    if (j.grab?.explicit_targets) st.origTargets = j.targets.map(t => ({accel: t.accel, high_mem: !!t.high_mem}));
   } catch (e) {
     st.err = colabFriendlyErr(e.message, "读取抢卡档位失败，请重新打开抽屉");
   }
@@ -4103,9 +4092,8 @@ function colabInviteLockedBadges(st) {
 
 /** @param {any} f */
 function colabAdvSummary(f) {
-  const gpus = (f.gpu_order || []).length ? f.gpu_order.join("→") : "默认";
   const idleM = Math.round((Number(f.idle_release_s) || 0) / 60);
-  return `${gpus}${f.high_mem ? " · 高内存" : ""} · 超时 ${f.default_timeout_min || 360}m · 空闲 ${idleM}m 释卡`;
+  return `超时 ${f.default_timeout_min || 360}m · 空闲 ${idleM}m 释卡`;
 }
 function colabCanEdit(pid) {
   const p = colabPoolsList().find(x => x.pool_id === pid);
@@ -4454,24 +4442,7 @@ function colabEditDrawer(pid) {
   const isMulti = (st.activeMembers || []).length >= 1;
   const dis = !LIVE || !isOwner || st.busy ? " disabled" : "";
 
-  const gpuRows = (f.gpu_order || []).map((g, i) => `<div class="colab-gpu-row">
-    <span class="badge b-mute num">${i + 1}</span>
-    <span class="colab-gpu-nm"><b>${esc(g)}</b></span>
-    <span class="sp"></span>
-    ${isOwner ? `<button type="button" class="btn mini-btn" data-ced="gpu-up" data-i="${i}"${i === 0 || st.busy ? " disabled" : ""}>上移</button>
-    <button type="button" class="btn mini-btn" data-ced="gpu-rm" data-i="${i}"${st.busy ? " disabled" : ""}>移除</button>` : ""}
-  </div>`).join("");
-  const unusedGpus = COLAB_ACCELS.filter(g => !(f.gpu_order || []).includes(g));
-  const gpuAddChips = isOwner && unusedGpus.length
-    ? `<div class="colab-gpu-add"><span class="colab-gpu-add-lbl sm mut">添加规格</span><div class="colab-gpu-chips">${unusedGpus.map(g => `<button type="button" class="btn mini-btn colab-gpu-chip" data-ced="gpu-add" data-v="${esc(g)}"${st.busy ? " disabled" : ""}>+ ${esc(g)}</button>`).join("")}</div></div>`
-    : "";
-  const effTargets = Array.isArray(st.hostView?.targets) && st.hostView.targets.length
-    ? st.hostView.targets
-    : (Array.isArray(p?.grab_progress?.targets) ? p.grab_progress.targets : []);
-  const effTargetNote = effTargets.length
-    ? `<div class="colab-eff-targets sm"><span class="colab-eff-lbl mut">当前生效抢卡档位</span><div class="colab-eff-list">${effTargets.map((t, i) => `<span class="badge b-mute tag-sm num">${i + 1}. ${esc(t.accel || "GPU")}${t.high_mem ? "(高内存)" : ""}</span>`).join("")}</div></div>`
-    : "";
-
+  const targets = colabConfiguredTargets(st.hostView, p);
   const basicSec = `<section class="card"><div class="chd wrap"><b>基础配置</b><code class="sm">${esc(pid)}</code></div>
     <div class="aform">
       <label>池显示名称<input class="ain" data-cedf="label" value="${esc(f.label)}" maxlength="60" autocomplete="off"${dis}></label>
@@ -4480,11 +4451,8 @@ function colabEditDrawer(pid) {
     <details class="dfold pl-adv" data-cedfold="adv"${st.advOpen ? " open" : ""}>
       <summary><b>高级策略</b><span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
       <div class="pl-adv-body colab-adv-body">
-        <div class="colab-adv-sec colab-adv-gpu">
-          <div class="colab-adv-sec-hd"><b class="sm">GPU 优先顺位</b>${helpTip("colab_policy")}<span class="sm mut">留空按默认顺位；高优先级满卡时自动顺延</span></div>
-          <div class="colab-gpu-list">${gpuRows || `<div class="sm mut">未限定（按系统默认顺位）</div>`}</div>
-          ${gpuAddChips}
-          ${effTargetNote}
+        <div class="colab-eff-targets sm"><span class="mut">目标显卡</span><b>${esc(colabGrabTargetsText(targets))}</b>
+          ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>去抢卡设置调整</button><span class="mut">切换前请先保存改动</span>` : ""}
         </div>
         <div class="colab-adv-sec colab-adv-nums">
           <div class="colab-adv-num-grid">
@@ -4506,17 +4474,6 @@ function colabEditDrawer(pid) {
           </div>
         </div>
         <div class="colab-adv-sec colab-adv-toggles">
-          <div class="colab-toggle-grid">
-            <label class="colab-toggle-card${f.high_mem ? " is-on" : ""}${dis ? " is-dis" : ""}">
-              <span class="colab-toggle-copy">
-                <span class="colab-toggle-title">优先申请高内存实例</span>
-                <span class="colab-toggle-desc">支持高内存规格时优先申请</span>
-              </span>
-              <span class="colab-switch">
-                <input type="checkbox" data-cedf="high_mem"${f.high_mem ? " checked" : ""}${dis}>
-                <span class="colab-switch-track" aria-hidden="true"></span>
-              </span>
-            </label>
             <label class="colab-toggle-card${f.require_drive_sync ? " is-on" : ""}${dis ? " is-dis" : ""}">
               <span class="colab-toggle-copy">
                 <span class="colab-toggle-title">切单/释卡前要求确认 Google Drive 同步完成</span>
@@ -4527,7 +4484,6 @@ function colabEditDrawer(pid) {
                 <span class="colab-switch-track" aria-hidden="true"></span>
               </span>
             </label>
-          </div>
         </div>
       </div>
     </details>
@@ -4617,9 +4573,7 @@ function colabEditDrawer(pid) {
 
   const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
   const noteHtml = st.note ? `<div class="rn-state">${esc(st.note)}</div>` : "";
-  const changes = isOwner ? colabValidateEditForm(st) : {err: null};
-  const alignOnly = isOwner && "cfgPatch" in changes && changes.syncTargets && !Object.keys(changes.cfgPatch).length && !(st.inviteDraft || []).length;
-  const saveBtn = `<button type="button" class="btn pri" data-ced="save"${actionDis}>${st.busy ? "保存中…" : alignOnly ? "按池配置同步抢卡档位" : "保存设置"}</button>`;
+  const saveBtn = `<button type="button" class="btn pri" data-ced="save"${actionDis}>${st.busy ? "保存中…" : "保存设置"}</button>`;
   const adminWBtn = !isOwner && canEditWeights && isMulti
     ? `<button type="button" class="btn pri" data-ced="save"${!LIVE || st.busy ? " disabled" : ""}>${st.busy ? "保存中…" : "保存成员权重"}</button>`
     : "";
@@ -4778,8 +4732,6 @@ function colabValidateEditForm(st) {
   if (labelStr !== String(orig.label || "").trim()) cfgPatch.label = labelStr;
   if (capMode !== orig.concurrency_mode) cfgPatch.concurrency_mode = capMode;
   if (Number(maxCStr) !== Number(orig.max_concurrent)) cfgPatch.max_concurrent = Number(maxCStr);
-  if (JSON.stringify(f.gpu_order) !== JSON.stringify(orig.gpu_order)) cfgPatch.gpu_order = [...f.gpu_order];
-  if (!!f.high_mem !== !!orig.high_mem) cfgPatch.high_mem = !!f.high_mem;
   if (Number(toStr) !== Number(orig.default_timeout_min)) cfgPatch.default_timeout_min = Number(toStr);
   if (maxCuStr !== String(orig.default_max_cu ?? "").trim()) cfgPatch.default_max_cu = maxCu;
   if (Number(idleStr) !== Number(orig.idle_release_s)) cfgPatch.idle_release_s = Number(idleStr);
@@ -4798,14 +4750,8 @@ function colabValidateEditForm(st) {
     }
   }
 
-  const targets = colabFormTargets(f);
   const toInvite = [...(st.inviteDraft || [])];
-  const editTargets = "gpu_order" in cfgPatch || "high_mem" in cfgPatch;
-  const otherChanges = Object.keys(cfgPatch).length || Object.keys(subPatch).length || toInvite.length;
-  // 供给端可能单独设过混合档位。单改池名、邀请或订阅时保留它，空表单保存可主动对齐。
-  const syncTargets = (editTargets || st.pendingTargets || !otherChanges)
-    && JSON.stringify(targets) !== JSON.stringify(st.origTargets);
-  return {err: null, cfgPatch, subPatch, targets, syncTargets, toInvite, weightNorm};
+  return {err: null, cfgPatch, subPatch, toInvite, weightNorm};
 }
 
 async function colabPost(url, body, desc) {
@@ -4872,10 +4818,10 @@ async function colabSave(st) {
   }
   const v = colabValidateEditForm(st);
   if (!("cfgPatch" in v)) { st.err = v.err; return render(false); }
-  const {cfgPatch, subPatch, targets, syncTargets, toInvite, weightNorm} = v;
+  const {cfgPatch, subPatch, toInvite, weightNorm} = v;
   const cfgKeys = Object.keys(cfgPatch);
   const hasSub = Object.keys(subPatch).length > 0;
-  if (!cfgKeys.length && !syncTargets && !toInvite.length && !hasSub) {
+  if (!cfgKeys.length && !toInvite.length && !hasSub) {
     st.note = "当前配置没有改动";
     return render(false);
   }
@@ -4894,22 +4840,14 @@ async function colabSave(st) {
         if (key === "member_weights") st.origWeights = {...(weightNorm || {})};
         else st.origForm[key] = form[key];
       }
-      if ("gpu_order" in cfgPatch || "high_mem" in cfgPatch) st.pendingTargets = syncTargets;
       done.push(cfgKeys.length === 1 && cfgKeys[0] === "member_weights" ? "成员调度权重" : "基础与策略配置");
-    }
-    if (syncTargets) {
-      const j = await colabPost(url("/grab/settings"), {targets}, "同步抢卡档位");
-      st.origTargets = targets;
-      st.pendingTargets = false;
-      st.hostView = {...st.hostView, targets: j.targets, grab: {...st.hostView?.grab, explicit_targets: targets !== null}};
-      done.push("抢卡档位同步");
     }
     if (hasSub) {
       await colabPost("api/ephemeral/colab", subPatch, "保存订阅与到期日");
       for (const key of ["sub_grant_day", "sub_monthly_cu", "sub_start_date", "expire_at"]) st.origForm[key] = form[key];
       done.push("订阅与到期日");
     }
-    st.note = toInvite.length && !cfgKeys.length && !syncTargets && !hasSub
+    st.note = toInvite.length && !cfgKeys.length && !hasSub
       ? "已发送邀请，等待对方确认 Google 邮箱后入池"
       : "已保存 Colab 池配置";
     if (CED === st) cmsg(st.note);
@@ -4967,26 +4905,6 @@ async function colabEditAct(act, d = {}) {
   if (act === "sub-preset" && d.cu) {
     f.sub_monthly_cu = String(d.cu);
     return render(false);
-  }
-  if (act === "gpu-add" && d.v) {
-    if (!f.gpu_order.includes(d.v)) f.gpu_order = [...f.gpu_order, d.v];
-    return render(false);
-  }
-  if (act === "gpu-rm") {
-    const idx = Number(d.i);
-    if (Number.isInteger(idx) && idx >= 0 && idx < f.gpu_order.length) {
-      f.gpu_order = f.gpu_order.filter((_, i) => i !== idx);
-      return render(false);
-    }
-  }
-  if (act === "gpu-up") {
-    const idx = Number(d.i);
-    if (Number.isInteger(idx) && idx > 0 && idx < f.gpu_order.length) {
-      const next = [...f.gpu_order];
-      [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-      f.gpu_order = next;
-      return render(false);
-    }
   }
   if (act === "w-reset") {
     if (!LIVE || !canEditW) return;
@@ -5109,17 +5027,32 @@ async function colabEditAct(act, d = {}) {
 }
 
 /* ---------- Colab 自动抢卡调频、状态与记录抽屉（#/colab/grab/<pool_id>，复用 common.js 单端点时间轴） ---------- */
+const COLAB_GRAB_MAX_TARGETS = 8;
 const COLAB_GRAB_DEFAULT_SETTINGS = {interval_s: 30, default_wait_h: null};
-/** @type {{pid: string, loading: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: {interval_s: string, default_wait_h: string} | null} | null} */
+/** @type {{pid: string, loading: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: ReturnType<typeof colabGrabSyncCfg> | null} | null} */
 let CGRAB = null;
 function colabGrabLeave() { CGRAB = null; colabGrabClockSync(); }
+// /host 返回生效值。只有没有显式档位、也没有旧池回退时，默认 T4 才表示未限定。
+function colabHasFallback(pool) {
+  return !!(pool?.gpu_order?.length || pool?.high_mem);
+}
+
+function colabConfiguredTargets(data, pool) {
+  if (data?.grab?.explicit_targets === false && !colabHasFallback(pool) && data.targets?.length === 1
+      && data.targets[0].accel === "T4" && !data.targets[0].high_mem) return [];
+  return data?.targets || colabGrabProgressOf(pool).targets;
+}
+
 /** @param {any} data */
 function colabGrabSyncCfg(data) {
+  const pool = colabPoolsList().find(p => p.pool_id === data?.pool_id);
+  const targets = colabConfiguredTargets(data, pool);
   const s = data?.grab?.settings || {};
   const intervalS = grabIntervalNormSec(s, COLAB_GRAB_DEFAULT_SETTINGS.interval_s);
   const rawDw = s.default_wait_h;
   const dw = (rawDw === null || rawDw === undefined || rawDw === "") ? 0 : Number(rawDw);
   return {
+    targets: targets.map(t => ({accel: t.accel, high_mem: !!t.high_mem})),
     interval_s: String(intervalS),
     default_wait_h: String(Number.isFinite(dw) ? dw : 0),
   };
@@ -5212,6 +5145,21 @@ function colabGrabInput(el) {
 async function colabGrabAct(action, tid, yes = "") {
   if (!CGRAB || CGRAB.loading || CGRAB.busy || !LIVE || ME?.write === false) return;
   const st = CGRAB;
+  if (action.startsWith("gpu-") || action === "save-cfg") {
+    if (!st.data?.is_owner || !st.cfg) return;
+    if (action.startsWith("gpu-")) {
+      const list = st.cfg.targets, i = Number(tid);
+      if (action === "gpu-reset") list.length = 0;
+      else if (action === "gpu-add" && COLAB_ACCELS.includes(tid) && list.length < COLAB_GRAB_MAX_TARGETS && !list.some(t => t.accel === tid)) {
+        list.push({accel: tid, high_mem: false});
+      } else if (action === "gpu-up" && list[i] && i > 0) {
+        [list[i - 1], list[i]] = [list[i], list[i - 1]];
+      } else if (action === "gpu-rm" && list[i]) list.splice(i, 1);
+      else if (action === "gpu-mem" && list[i]) list[i].high_mem = !list[i].high_mem;
+      st.note = st.err = null;
+      return render(false);
+    }
+  }
   if (["pause", "cancel"].includes(action) && !colabConfirmed(JSON.stringify([action, st.pid, tid]), yes)) return;
   st.busy = true; st.err = null; st.note = null; render(false);
   try {
@@ -5226,13 +5174,16 @@ async function colabGrabAct(action, tid, yes = "") {
       if (!Number.isInteger(wh) || wh < 0 || wh > 720) {
         throw new Error("默认守候时长须为 0–720 的整数小时（0 表示不限）");
       }
-      await colabPost(
-        colabPoolApi(st.pid, "/grab/settings"),
-        {interval_s: sec, default_wait_h: wh === 0 ? null : wh},
-        "保存巡检频率",
-      );
-      st.note = `已保存自动抢卡巡检间隔（${axisFmtSec(sec)}）`;
-      cmsg("已更新自动抢卡巡检间隔");
+      const pool = colabPoolsList().find(p => p.pool_id === st.pid);
+      const targets = c.targets.length ? c.targets : null;
+      // 显式档位直接供调度和抢卡共用。恢复默认前先清旧回退，避免解除覆盖后旧顺位复活。
+      if (!targets && colabHasFallback(pool)) {
+        await colabPost(colabPoolApi(st.pid, "/config"), {gpu_order: [], high_mem: false}, "清除旧池顺位");
+      }
+      await colabPost(colabPoolApi(st.pid, "/grab/settings"),
+        {targets, interval_s: sec, default_wait_h: wh === 0 ? null : wh}, "保存抢卡设置");
+      st.note = `已保存抢卡设置（巡检间隔 ${axisFmtSec(sec)}）`;
+      cmsg("已更新抢卡设置");
     } else {
       const isUnfreeze = action === "unfreeze";
       const suffix = isUnfreeze ? "/grab/settings" : `/grab/${encodeURIComponent(action)}`;
@@ -5250,6 +5201,23 @@ async function colabGrabAct(action, tid, yes = "") {
   }
   if (CGRAB === st) { st.busy = false; render(false); }
 }
+function colabGrabTargetEditor(list, dis) {
+  const rows = list.map((t, i) => {
+    const paired = list.some(other => other !== t && other.accel === t.accel);
+    return `<div class="colab-gpu-row">
+      <span class="badge b-mute num">${i + 1}</span><b>${esc(t.accel)}</b><span class="sp"></span>
+      <button type="button" class="btn mini-btn" role="checkbox" aria-checked="${t.high_mem}" aria-label="${esc(t.accel)} 高内存" data-cgrab="gpu-mem" data-tid="${i}"${paired ? ' disabled title="请先移除同型号的另一档"' : dis}>${t.high_mem ? "☑" : "☐"} 高内存</button>
+      <button type="button" class="btn mini-btn" data-cgrab="gpu-up" data-tid="${i}"${i ? dis : " disabled"}>上移</button>
+      <button type="button" class="btn mini-btn" data-cgrab="gpu-rm" data-tid="${i}"${dis}>移除</button>
+    </div>`;
+  }).join("");
+  const chips = list.length < COLAB_GRAB_MAX_TARGETS ? COLAB_ACCELS.filter(g => !list.some(t => t.accel === g)) : [];
+  return `<div class="colab-adv-sec-hd"><b>目标显卡</b><span class="sm mut">按顺位依次尝试</span><span class="sp"></span>
+    <button type="button" class="btn mini-btn" data-cgrab="gpu-reset" data-tid=""${rows ? dis : " disabled"}>恢复默认顺位</button></div>
+    <div class="colab-gpu-list">${rows || '<span class="sm mut">系统默认顺位（T4）</span>'}</div>
+    ${chips.length ? `<div class="colab-gpu-add"><span class="colab-gpu-add-lbl sm mut">添加规格</span><div class="colab-gpu-chips">${chips.map(g => `<button type="button" class="btn mini-btn colab-gpu-chip" data-cgrab="gpu-add" data-tid="${esc(g)}"${dis}>+ ${esc(g)}</button>`).join("")}</div></div>` : ""}`;
+}
+
 /** @param {string} pid */
 function colabGrabDrawer(pid) {
   if (!CGRAB || CGRAB.pid !== pid) {
@@ -5261,7 +5229,7 @@ function colabGrabDrawer(pid) {
   const st = CGRAB, d = st.data, grab = d?.grab || {}, tasks = grab.tasks || [], history = grab.history || [];
   const pSnap = colabPoolsList().find(x => x.pool_id === pid);
   const isOwner = !!(d?.is_owner ?? pSnap?.is_owner);
-  const canWriteGrab = isOwner && LIVE && ME?.write !== false;
+  const canWriteGrab = !!d?.is_owner && LIVE && ME?.write !== false;
   const provObj = d?.provider;
   const provOnline = !!(provObj?.online ?? pSnap?.provider_online);
   const provReconciled = provObj && Object.prototype.hasOwnProperty.call(provObj, "reconciled") ? !!provObj.reconciled : true;
@@ -5312,7 +5280,9 @@ function colabGrabDrawer(pid) {
     meta: {pid},
   });
   const cfgSec = `<section class="card">
-    <div class="chd wrap"><b>自动抢卡设置</b>${helpTip("colab_queue_grab")}<span class="sp"></span><span class="sm mut">${esc(colabGrabTargetsText(d?.targets || pSnap?.grab_progress?.targets))}</span></div>
+    <div class="chd wrap"><b>自动抢卡设置</b>${helpTip("colab_queue_grab")}</div>
+    ${canWriteGrab ? colabGrabTargetEditor(cfg.targets, disCfg) : `<div class="sm">目标显卡：${esc(colabGrabTargetsText(d?.targets || pSnap?.grab_progress?.targets))} · 巡检间隔 ${axisFmtSec(axSec)} · 默认守候 ${Number(cfg.default_wait_h) ? esc(cfg.default_wait_h) + " 小时" : "不限"}</div>`}
+    ${canWriteGrab ? `
     ${axisHtml}
     <div class="sm mut grab-axis-note">默认 30 秒，最低 15 秒（再低可能触发官方限流）</div>
     <div class="colab-grab-cfg">
@@ -5327,7 +5297,7 @@ function colabGrabDrawer(pid) {
         <span class="colab-field-hint">0 表示不限</span>
       </label>
     </div>
-    ${isOwner ? `<div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>保存抢卡设置</button></div>` : ""}
+    <div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>保存抢卡设置</button></div>` : ""}
   </section>`;
 
   const drawerSupply = colabSupplyMeta(drawerPool, now);
