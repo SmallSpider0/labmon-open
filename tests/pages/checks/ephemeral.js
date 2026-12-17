@@ -2574,6 +2574,33 @@ module.exports = function register(ctx) {
     ok(bothCall && bothCall[1]?.concurrency_mode === "auto" && bothCall[1]?.max_concurrent === 6 && Object.keys(bothCall[1]).length === 2,
       "同时切换模式并改上限应提交 concurrency_mode 与 max_concurrent：" + JSON.stringify(bothCall));
 
+    has(hEditAuto, 'data-cedf="pack_policy"');
+    has(hEditAuto, 'value="pool" selected>允许同池拼卡（默认）');
+    has(hEditAuto, '<span id="ced-pack-hint" class="sm mut">同池成员共享');
+    has(hEditAuto, 'excl=gpu');
+    has(hEditAuto, 'value="off">单卡独占');
+    calls.length = 0;
+    const hint = el(C, "ced-pack-hint");
+    for (const value of ["off", "same_user", "pool", "same_user"]) {
+      ctx.fire(C, "change", {tagName: "SELECT", dataset: {cedf: "pack_policy"}, value});
+      ok(hint.hidden === (value !== "pool"), `切换到 ${value} 时共享容器提示应随拼卡策略更新`);
+    }
+    await run(C, 'colabEditAct("save")');
+    const policyCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
+    ok(JSON.stringify(policyCall?.[1]) === JSON.stringify({pack_policy:"same_user"}), "单改拼卡策略只提交对应字段");
+    const racks = run(C, `colabRacksSec({pool_id:"colab:boss", is_owner:true}, [{
+      id:"vm", host:null, wc:{state:"busy", host_id:"vm", accel:"A100", slots:[
+        {project:"proj-a",job_name:"first",jobs_name:"a.txt",attempt_id:"slot-a",state:"running",used_vram_gb:2.5,progress:[4,7]},
+        {project:"proj-b",job_name:"second",jobs_name:"b.txt",attempt_id:"slot-b",state:"start_pending",vram_gb:6},
+        {state:"running",vram_gb:3}
+      ]}}], ${now})`);
+    clean(racks, "同卡多任务");
+    for (const label of ["proj-a/first", "proj-b/second", "4/7", "2.5 GiB", "预留 6.0 GiB", "启动中", "其他成员任务"]) has(racks, label);
+    ok((racks.match(/class="colab-slot"/g) || []).length === 3, "多槽应逐行展示");
+    ok(!racks.includes('data-cp-act="release"'), "共享实例不显示整机释卡入口");
+    ok((racks.match(/data-logtail="1"/g) || []).length === 2, "匿名行不提供日志");
+    for (const aid of ["slot-a", "slot-b"]) has(racks, `data-lt-attempt="${aid}"`);
+
     // 5. 普通成员与非池主管理员权限边界：不显示编辑并发按钮/输入框，管理员代改权重绝不提交并发字段
     const memSnap = JSON.parse(JSON.stringify(snap));
     memSnap.colab_pools = [{...snap.colab_pools[0], is_owner: false}];
@@ -2584,6 +2611,7 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 15));
     const hMemDrw = el(CM, "drwp").innerHTML;
     clean(hMemDrw, "#1211 普通成员只读并发抽屉");
+    ok(!hMemDrw.includes('data-cedf="pack_policy"'), "成员只能查看拼卡策略");
     has(hMemDrw, 'data-colab-cap-ro="1"', "普通成员应只读展示并发摘要");
     ok(!hMemDrw.includes('data-ced="cap-mode"') && !hMemDrw.includes('data-cedf="max_concurrent"'),
       "普通成员抽屉严禁渲染编辑并发模式按钮或并发上限输入框");

@@ -159,13 +159,13 @@ class AutoSync:
             if cancel or "previous_gen" in job:
                 prev = host._vm_status(name, local)
                 append = bool(job.get("append_slot"))
-                if not (cancel and append) and (prev.get("lease_gen") != job["previous_gen"]
-                                                or prev.get("guard_state") != ("active" if append else "idle")):
+                # 追加使用所有活跃槽的最大代次，首槽仍是看门狗控制身份。
+                if not append and (prev.get("lease_gen") != job["previous_gen"] or prev.get("guard_state") != "idle"):
                     return
                 control = (dict(drive_action="cancel_prepare", cancel_attempt_id=job["attempt_id"])
                            if cancel else dict(prepare=job["attempt_id"]))
                 if append:
-                    if prev.get("lease_id") != job["lease_id"]:
+                    if prev.get("lease_id") != job["lease_id"] or (not cancel and prev.get("guard_state") != "active"):
                         return
                     control["append_slot"] = True
                 ack = host._vm_status(name, dict(local, **prev), next_gen=job["lease_gen"], **control)

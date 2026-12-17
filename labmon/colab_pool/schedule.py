@@ -5,14 +5,15 @@ import bisect
 import heapq
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from ..state import snapshot
 from ..worker import pure as WP
-from ..worker.common import WAIT_CAP_S
+from ..worker import sched as WS, measure as WM
+from ..worker.common import WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float
 from .guard import supply_blocked
-from .model import card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
+from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
 def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) -> bool:
@@ -52,6 +53,126 @@ def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) ->
     return True
 
 
+def packing_history(pid, now):
+    """写锁外批量取同类峰值。无共卡需求时不读用量索引。"""
+    from .. import store
+    from ..worker_history import resource_history
+    with store.colab_read_conn() as conn:
+        if conn is None:
+            return None
+        jobs = conn.execute("SELECT DISTINCT project,status FROM colab_jobs WHERE pool_id=? "
+                            "AND status IN ('queued','running')", (pid,)).fetchall()
+    if len({s for _, s in jobs}) < 2:
+        return None
+    return resource_history("", {p for p, _ in jobs}, now)
+
+
+def _pack_request(job, history):
+    """显式声明是下限，历史峰值按 worker 同类与重置水印估算。"""
+    hints = job["hints"]
+    if hints.get("excl") or _is_cpu_only_hints(hints):
+        return None
+    req = dict(hints, project=job["project"], name=job["job_name"])
+    est = WS.estimate(history[0], req, resets=history[1])
+    res = slot_resources(hints)
+    res["vram_gb"] = max(res["vram_gb"], est["vram"])
+    res["ram_gb"] = max(res["ram_gb"], est["ram"])
+    res["cpus"] = WM.job_cpus(hints["cpus"]) if hints.get("cpus") is not None else est["cpus"]
+    return res if res["vram_gb"] > 0 else None
+
+
+@dataclass
+class PackRoom:
+    free_mb: float
+    ram: float
+    cpus: float | None
+    owners: set[str]
+    reservations: dict[str, dict] = field(default_factory=dict)
+
+    def fit(self, job, history):
+        if self.owners and self.owners != {job["submitted_by"].lower()}:
+            return None
+        req = _pack_request(job, history)
+        if (not req or self.free_mb < WS.need_mb(req["vram_gb"]) or self.ram < req["ram_gb"]
+                or self.cpus is not None and req["cpus"] > self.cpus):
+            return None
+        return req
+
+
+def _worker_room(status, just_started):
+    """物理剩余与 worker 已扣记账的 room 取较小值，不能对 room 再全额扣一次。"""
+    info = status.get("info") or {}
+    gpus = info.get("gpus") or []
+    mem = info.get("mem") or {}
+    room = status.get("room") or {}
+    if (len(gpus) != 1 or info.get("gpus_stale") or room.get("unacct") or room.get("owner")
+            or (status.get("gate") or {}).get("on") or (status.get("disk_gate") or {}).get("on")):
+        return None
+    gpu = gpus[0]
+    total, free, util = gpu.get("total"), gpu.get("free"), gpu.get("util")
+    limit, used = mem.get("limit"), mem.get("used")
+    if WP._fin(total) and WP._fin(gpu.get("used")):
+        computed = total - gpu["used"]
+        free = min(free, computed) if WP._fin(free) else computed
+    # 刚起跑、整卡空闲且尚无进程样本时，可只按预约核算。已有占用而利用率未知时不放行。
+    if util is None and just_started and total == free and not status.get("running") and not status.get("external"):
+        util = 0
+    if (not all(WP._fin(x) for x in (total, free, util, limit, used))
+            or not 0 < free <= total or not 0 <= util < UTIL_FULL or not 0 <= used < limit):
+        return None
+    cap = room.get("cpu_cap") or WM.cpu_cap(info.get("cpu_quota"), info.get("cpu_quota_src")) or info.get("nproc")
+    return PackRoom(free, limit - used - WS.ram_margin(limit), cap, set())
+
+
+def packing_room(conn, pid, grab, card, now, history):
+    """仅为当前 Agent 的新鲜采样算余量。缺进程样本的在跑槽按全额预约。"""
+    from .. import agent
+    policy = grab["pack_policy"]
+    slots = card_slots(card)
+    if (history is None or policy == "off" or len(slots) >= MAX_VM_SLOTS or not card.get("host_id")
+            or any(s.get("state") != "busy" for s in slots)):
+        return None
+    state = agent._load_state(card["host_id"]) or {}
+    status = state.get("status") or {}
+    last, sampled = state.get("last_sync"), status.get("t")
+    if (not last or not WP._fin(sampled) or now - last > agent.AGENT_STALE_S
+            or abs(now - last + (state.get("clock") or last) - sampled) > STATUS_STALE_S
+            or state.get("stopped") or state.get("worker_alive") is False or state.get("status_error")):
+        return None
+    left = _worker_room(status, all(now - (s.get("assigned_at") or 0) < STATUS_STALE_S for s in slots))
+    if left is None:
+        return None
+    attempts = _card_attempts(conn, pid, [card])
+    running = {r.get("attempt_id"): r for r in status.get("running") or []}
+    if len(attempts) != len(slots) or not running.keys() <= attempts.keys():
+        return None
+    for aid, att in attempts.items():
+        req = _pack_request(att, history)
+        if not req or att["meta"].get("excl") or att["status"] != "running" or att["end_ts"] is not None or not att["submitted_by"]:
+            return None
+        if policy == "same_user":
+            left.owners.add(att["submitted_by"].lower())
+        row = running.get(aid, {})
+        if row.get("excl") or row.get("killing"):
+            return None
+        left.reservations[aid] = req
+        use = row.get("use") or {}
+        meta = att["meta"]
+        # 实占已经从物理剩余中扣掉，只补齐声明与实占的正差。刚确认但进程未采到时全额扣。
+        left.free_mb -= max(0, max(req["vram_gb"], meta.get("vram_gb") or 0) * 1024 - (WP._num(use.get("vram")) or 0))
+        left.ram -= max(0, max(req["ram_gb"], meta.get("ram_gb") or 0) - (WP._num(use.get("ram")) or 0))
+        if left.cpus is not None:
+            left.cpus -= req["cpus"]
+    room = status.get("room") or {}
+    gpu = status["info"]["gpus"][0]
+    for key, value in (("free_mb", (room.get("gpus") or {}).get(gpu.get("uuid"))),
+                       ("ram", room.get("ram")), ("cpus", room.get("cpu"))):
+        if WP._fin(value):
+            current = getattr(left, key)
+            setattr(left, key, value if current is None else min(current, value))
+    return left
+
+
 @dataclass
 class _Slot:
     card: Mapping[str, Any]
@@ -59,7 +180,8 @@ class _Slot:
     rough: bool = False
 
 
-_Releases = list[tuple[float, bool]]
+if TYPE_CHECKING:
+    _Releases = list[tuple[float, bool]]
 
 
 def _release_window(free: int, ends: _Releases, now: float) -> _Releases:
@@ -258,5 +380,5 @@ def _ordered_intents(tasks: list[dict[str, Any]], plan: Sequence[Mapping[str, An
     by_job: dict[int, list[dict[str, Any]]] = {}
     for task in tasks:
         by_job.setdefault(task.get("job_id", 0), []).append(task)
-    ordered = [task for job in plan for task in by_job.pop(job["job_id"], ())]
+    ordered = [task for job in plan if "job_id" in job for task in by_job.pop(job["job_id"], ())]
     return ordered + [t for t in tasks if t.get("job_id", 0) in by_job]

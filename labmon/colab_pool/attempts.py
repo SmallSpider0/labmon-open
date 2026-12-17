@@ -23,8 +23,9 @@ from .billing import (
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
 )
 from .model import (
+    _is_cpu_only_hints,
     SNAPSHOT_BYTES, SNAPSHOT_LINES, LOG_MAX_BYTES, lease_work_dir,
-    card_slots, detach_stopped_slots, remove_cleaned_slot, project_vm_identity, slot_items, slot_resources, _save_grab_in_tx, INFLIGHT_GRAB_STATES, ColabPoolError, effective_cap, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
+    job_resource_hints, card_slots, detach_stopped_slots, remove_cleaned_slot, project_vm_identity, slot_items, slot_resources, _save_grab_in_tx, INFLIGHT_GRAB_STATES, ColabPoolError, effective_cap, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
     _launching_queue_counts, _mapping_or_empty, _merge_provider_baseline, _norm_colab_grab,
     _provider_sample_baseline, _provider_row, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
@@ -403,29 +404,6 @@ def _build_kill_stages(stage: str, *, release: bool) -> dict[str, Any]:
             for i, s in enumerate(order)
         ],
     }
-
-
-def _is_cpu_only_hints(hints: Mapping[str, Any] | None) -> bool:
-    """判定任务提示是否声明纯 CPU（唯一实现，覆盖 ngpu==0、gpus==0、gpu='cpu'/'none'、accel='CPU'、is_cpu_only；绝不把设备编号 gpu='0' 误判为纯 CPU）。"""
-    if not isinstance(hints, Mapping):
-        return False
-    if hints.get("is_cpu_only") is True or hints.get("no_gpu") is True:
-        return True
-    acc = str(hints.get("accel") or "").strip().upper()
-    if acc == "CPU":
-        return True
-    gpu_val = hints.get("gpu")
-    if isinstance(gpu_val, str) and gpu_val.strip().upper() in ("CPU", "NONE"):
-        return True
-    for k in ("ngpu", "gpus"):
-        if k not in hints or hints[k] is None:
-            continue
-        v = hints[k]
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
-            return True
-        if isinstance(v, str) and v.strip() == "0":
-            return True
-    return False
 
 
 def record_attempt_start(
@@ -1394,7 +1372,7 @@ def _queue_busy_counts_in_conn(
 def _row_to_sched_job(r: tuple[Any, ...], pid: str) -> dict[str, Any]:
     sub = str(r[7] or "")
     from . import drive_plan
-    opts = _json_loads_dict(r[11])
+    opts = job_resource_hints(r[11], str(r[6]))
     if not ("drive" in opts or "pull" in opts):
         try:
             opts.update(drive_plan.hints(str(r[6])))
@@ -1559,6 +1537,7 @@ def _queue_plan_in_conn(
     card: Mapping[str, Any] | None = None,
     check_cu_budget: bool = True,
     now: float | None = None,
+    held_cu: float = 0.0,
     forecast: _Forecast | None = None,
     fairness: Mapping[str, Any] | None = None,
     include_blocked: bool = False,
@@ -1636,7 +1615,7 @@ def _queue_plan_in_conn(
         )
         if eligible and check_cu_budget and max_cu is not None:
             eligible, _, _ = _reserve_cu_check_in_conn(
-                conn, pid, max_cu, eff_now, balance_cu=bal_cu,
+                conn, pid, max_cu, eff_now, balance_cu=bal_cu, held_cu=held_cu,
                 reserved_cu=max(0.0, res_cu - self_grab_cu_by_jid.get(jid, 0.0)),
             )
         if eligible or forecast is not None or include_blocked:

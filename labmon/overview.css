@@ -2929,6 +2929,13 @@ body.more-open { overflow: hidden; }
 .colab-grab-hist { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .colab-grab-hist-row { padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); display: flex; flex-direction: column; gap: 2px; }
 .colab-grab-hist-top { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.colab-slots { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.colab-slot { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; padding: 6px 0; }
+.colab-slot + .colab-slot { border-top: 1px solid var(--line); }
+.colab-slot-info { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
+.colab-slot-info b { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.colab-slot .prc-acts { flex-wrap: wrap; max-width: 100%; }
+.colab-adv-sec select.ain { max-width: 100%; min-width: 0; }
 .colab-card-guard { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 4px 8px; border-radius: 6px; background: var(--soft); color: var(--muted); }
 .colab-guard-item b { color: var(--fg); font-weight: 600; }
 .colab-guard-item.is-ok, .colab-guard-item.is-ok b { color: var(--ok); }

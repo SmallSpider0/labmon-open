@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import heapq
 import json
 import math
 import os
@@ -28,7 +27,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, NotRequired, Protocol, Sequence, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, NotRequired, Protocol, Sequence, TypedDict, cast
 
 from . import agent as AG
 from . import borrow as B
@@ -60,7 +59,8 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .store import USAGE_KEEP_S
 from .service import log
-from .worker import RATIO_N, base_name, normalize_hist_resets  # pyright: ignore[reportGeneralTypeIssues]  worker 门面由 _EXPORTS 动态导出
+from .worker.common import normalize_hist_resets
+from .worker_history import load_board_hist_resets, resource_history
 from .worker.pure import CRASH_PREFIX, DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, _fin, clean_dep_pairs, consumes, crash_views, cycle_wake_key, encode_deps_board, is_hold, is_source, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, same_list, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n  # noqa: F401 — person_use 供单测与既有调用方保持唯一实现导出
 from .workerctl import run_out, ssh
 
@@ -89,16 +89,10 @@ if TYPE_CHECKING:
         def __call__(self, host: dict, remote: str, /, *, stdin: str) -> tuple[int, str]: ...
 
     _Put = Callable[[dict], dict[str, dict]]
-    _HistKey = tuple[str | None, str | None, str, str | None]
-    _HistFlat = list[tuple[float, int, _HistKey]]
-    _HistIndex = tuple[dict[tuple[str, _HistKey], list[tuple[float, int]]],
-                       dict[tuple[str, str | None], _HistFlat], dict[str, float]]
-
 KEEP_S = 7 * 86400
 SHOW_S = 24 * 3600
 SEP = "@@labmon@@"
 REG = "@@labmon-reg@@"
-HIST_SHARED_MAX = 300                # 转送给独立主机 hist_shared.json 的历史总条数封顶（#114）
 _PUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -713,13 +707,6 @@ def _host_owner_projects(h: dict) -> list[str] | None:
     return sorted(_projects_for_accounts({owner}))
 
 
-def load_board_hist_resets(now: float | None = None) -> list[dict]:
-    """读取看板本机保存的历史峰值水印副本（供独立主机 _hist_payload 透传兜底，#300）。"""
-    raw = load_json(state_dir() / "hist_reset.json", {})
-    rules = raw.get("rules") if isinstance(raw, dict) else []
-    return normalize_hist_resets(rules, now=now)
-
-
 def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: float, *, all_tags: bool = False) -> list[dict]:
     """写入/更新看板本机历史峰值水印副本（与 worker_home/hist_reset.json 同口径去重与 90 天清理，#300/#784）。"""
     cur = load_board_hist_resets(now=t)
@@ -730,102 +717,6 @@ def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: fl
     out = normalize_hist_resets(cur, now=t)
     save_json(state_dir() / "hist_reset.json", {"rules": out})
     return out
-
-
-HIST_ROW_KEYS = ("min", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用，#889 补 vram_card_peak）
-def _hist_key(r: dict) -> _HistKey:
-    """独立机历史转送里的“同类”：(project, tag, base_name, gpu)，每类留最近 RATIO_N 条（#282）。"""
-    return (r.get("p"), r.get("tag"), base_name(r.get("n") or ""), r.get("gpu"))
-
-
-def _hist_add(idx: _HistIndex, rows: list[tuple[int, str, dict]]) -> None:
-    """独立机历史转送的增量索引（store.usage_index 的 "hist"）：idx = (groups, flat, meta)。
-    groups {(来源主机, 同类键): [(-t, 行 id)]} 每台每类只留最近 RATIO_N 条；flat {(来源主机, 项目): [(-t, 行 id, 同类键)]} 是该台该项目各类留下的合在一起、从新到旧排好；
-    meta {"pruned": 上次按保留期淘汰的时刻}（_hist_prune）。"""
-    groups, flat, _ = idx
-    touched = set()
-    for rid, src, r in rows:
-        if not any(r.get(k) is not None for k in HIST_ROW_KEYS):
-            continue
-        key = (src, _hist_key(r))
-        groups.setdefault(key, []).append((-(r.get("t") or 0), rid))
-        touched.add(key)
-    for key in touched:
-        groups[key].sort()
-        del groups[key][RATIO_N:]
-    _hist_flat(idx, {(key[0], key[1][0]) for key in touched})
-
-
-def _hist_flat(idx: _HistIndex, pairs: set[tuple[str, str | None]]) -> None:
-    """按 groups 重排这几个 (来源主机, 项目) 的 flat；一类都不剩的去掉。"""
-    groups, flat, _ = idx
-    for src, p in pairs:
-        lst = sorted((nt, rid, key[1]) for key, g in groups.items() if key[0] == src and key[1][0] == p for nt, rid in g)
-        if lst:
-            flat[(src, p)] = lst
-        else:
-            flat.pop((src, p), None)
-
-
-HIST_PRUNE_S = 3600     # 转送索引按保留期淘汰过期项的间隔：表里按保留期删最旧的行不让 usage_index 重建，不淘汰的话过期的类会一直留在内存里
-
-
-def _hist_prune(idx: _HistIndex, cut: float, t: float) -> None:
-    """把结束时刻早于 cut（保留期外）的项从转送索引里去掉，一类都不剩的整类删掉；每 HIST_PRUNE_S 秒至多一次。"""
-    groups, _, meta = idx
-    if t - meta.get("pruned", 0.0) < HIST_PRUNE_S:
-        return
-    meta["pruned"] = t
-    pairs = set()
-    for key in list(groups):
-        lst = groups[key]
-        keep = [e for e in lst if -e[0] >= cut]
-        if len(keep) != len(lst):
-            pairs.add((key[0], key[1][0]))
-            if keep:
-                groups[key] = keep
-            else:
-                del groups[key]
-    _hist_flat(idx, pairs)
-
-
-def _hist_stream(flat: _HistFlat, src: str) -> Iterator[tuple[float, str, int, _HistKey]]:
-    """归并用：给一台的 flat 每条带上来源主机，惰性地出（只走到挑够为止）。"""
-    for nt, rid, key in flat:
-        yield nt, src, rid, key
-
-
-def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dict]]:
-    """独立机 hid 要转送的历史行 [(来源主机, 用量行)]，从新到旧：别的主机上 target_pids 的、30 天内的，每类最近 RATIO_N 条，合计最多 HIST_SHARED_MAX 条。
-    各来源的 flat 按（结束时刻从新到旧、主机名、行 id）归并着走，挑够就停，只取回被选中的那几行（store.usage_rows_by_id）；
-    挑法与逐行全扫一致（一行能进某类的最近 RATIO_N 条，必在它那台的该类最近 RATIO_N 条里）。取回时行已被删（替换、修剪）就重建索引再挑一次。"""
-    cut = t - USAGE_KEEP_S
-    for attempt in (0, 1):
-        with DB.USAGE_INDEX_LOCK:
-            idx: _HistIndex | None = DB.usage_index("hist", lambda: ({}, {}, {}), _hist_add)
-            if idx is None:
-                return []
-            _hist_prune(idx, cut, t)
-            flat = idx[1]
-            streams = [_hist_stream(flat[(src, p)], src) for src, p in cast(list[tuple[str, str | None]], sorted(flat)) if src != hid and p in target_pids and flat[(src, p)]]
-            counts: dict[tuple, int] = {}
-            chosen = []
-            for nt, src, rid, key in heapq.merge(*streams):
-                if -nt < cut:
-                    break
-                if counts.get(key, 0) >= RATIO_N:
-                    continue
-                counts[key] = counts.get(key, 0) + 1
-                chosen.append((nt, src, rid))
-                if len(chosen) >= HIST_SHARED_MAX:
-                    break
-        got = DB.usage_rows_by_id(rid for _, _, rid in chosen)
-        if all(rid in got and -(got[rid][1].get("t") or 0) == nt for nt, _, rid in chosen):
-            return [got[rid] for _, _, rid in chosen]
-        DB.usage_index_drop("hist")
-        if attempt:
-            return [got[rid] for _, _, rid in chosen if rid in got]
-    return []
 
 
 def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = None, *,
@@ -854,35 +745,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     had_hist = (hid, "hist_shared.json") in _SENT or (c.link == "agent" and AG.has_put_file(hid, "hist_shared.json"))
     if not target_pids:
         return {"t": round(t), "rows": []} if had_hist else None
-    resets = [r for r in load_board_hist_resets(now=t) if r.get("project") in target_pids]
-    picked = _hist_pick(hid, target_pids, t)
-    rows = []
-    for src_hid, r in picked:
-        row = {
-            "host": src_hid, "t0": r["s"], "t1": r["t"], "project": r["p"], "name": r["n"],
-            "min": r.get("min"), "est_min": r.get("est_min"), "tag": r.get("tag"),
-            "gpu": r.get("gpu"), "conc": r.get("conc"), "ram_peak": r.get("ram_peak"),
-            "vram_peak": r.get("vram_peak"), "vram_card_peak": r.get("vram_card_peak"), "cores_peak": r.get("cores_peak"),
-            "give": r.get("give"), "oom": r.get("oom"), "rc": r.get("rc"),
-            "kind": r.get("kind") or "queue", "gpus": r.get("g") or [],
-        }
-        if r.get("ngpu") is not None:
-            row["ngpu"] = r["ngpu"]
-        if r.get("est") is not None:
-            row["est"] = r["est"]
-        if r.get("cpus") is not None:
-            row["cpus"] = r["cpus"]
-        for k in ("v_back", "v_tail"):         # GPU 段（#582）：独立主机的 vram_tail_ok 按 v_back 判同类能不能让出显存
-            if r.get(k) is not None:
-                row[k] = r[k]
-        if r.get("root"):
-            row["root"] = r["root"]
-        if r.get("queue"):
-            row["queue"] = r["queue"]
-        if r.get("st") == "stop":
-            row["requeued"] = True
-        rows.append(row)
-    rows.sort(key=lambda x: (x.get("t1") or 0, x.get("host") or "", x.get("name") or ""))
+    rows, resets = resource_history(hid, target_pids, t)
     if not rows and not resets and not had_hist:
         return None
     payload = {"t": round(t), "rows": rows}

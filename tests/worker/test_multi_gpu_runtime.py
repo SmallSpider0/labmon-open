@@ -21,7 +21,7 @@ from labmon import caps as CAPS  # noqa: E402
 from labmon import collect as CL  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import fleet as FL  # noqa: E402
-from labmon import overview as OV  # noqa: E402
+from labmon import overview as OV, worker_history as WH  # noqa: E402
 from labmon import probe as PR  # noqa: E402
 from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
@@ -454,7 +454,7 @@ class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
         self.assertAlmostEqual(est_old["vram"], 16.5, places=2)
 
         # 3) overview 跨机同步白名单 & users 脱敏白名单均含 vram_card_peak
-        self.assertIn("vram_card_peak", OV.HIST_ROW_KEYS)
+        self.assertIn("vram_card_peak", WH.HIST_ROW_KEYS)
         self.assertIn("vram_card_peak", U._ANON_USE_KEYS)
         state = isolated(self) / "state"
         OV._keep_usage(state, "h4", [row_new], now, {"GPU-%d" % i: i for i in range(4)})

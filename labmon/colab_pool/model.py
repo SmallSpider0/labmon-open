@@ -25,6 +25,9 @@ USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 COLAB_POOL_RE = re.compile(r"^colab:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 DEFAULT_MAX_CONCURRENT = 5
 DEFAULT_CONCURRENCY_MODE = "auto"
+PACK_POLICIES = ("pool", "same_user", "off")
+DEFAULT_PACK_POLICY = PACK_POLICIES[0]
+MAX_VM_SLOTS = 4
 INFLIGHT_GRAB_STATES = frozenset({"submitting", "running", "handoff", "needs_reconcile"})
 PROBE_COOL_S = 1800
 EMPTY_POOL_COOL_S = 60
@@ -908,6 +911,7 @@ def effective_cap(configured: int, grab: Mapping[str, Any], *, new_at: float | N
 
 def _concurrency_summary(configured: int, grab: Mapping[str, Any]) -> dict[str, Any]:
     return {
+        "pack_policy": grab.get("pack_policy", DEFAULT_PACK_POLICY),
         "concurrency_mode": grab["concurrency_mode"], "max_concurrent": configured,
         "effective_cap": effective_cap(configured, grab),
         "detected_cap": grab.get("detected_cap"), "detected_cap_at": grab.get("detected_cap_at"),
@@ -928,6 +932,7 @@ def _blank_colab_grab() -> dict[str, Any]:
     return {
         "schema": FG.SCHEMA_VERSION,
         "concurrency_mode": "manual",
+        "pack_policy": DEFAULT_PACK_POLICY,
         "rev": 0,
         "settings_rev": 0,
         "settings": dict(GRAB_DEFAULT_SETTINGS),
@@ -965,6 +970,8 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st = _blank_colab_grab()
     if not isinstance(raw, Mapping):
         return st
+    policy = raw.get("pack_policy", DEFAULT_PACK_POLICY)
+    st["pack_policy"] = policy if policy in PACK_POLICIES else "off"
     # 存量池缺模式时保留原手动上限，全部存量池显式保存模式后可删。
     st["concurrency_mode"] = raw.get("concurrency_mode", st["concurrency_mode"])
     for key in ("detected_cap", "detected_cap_at", "next_probe_at"):
@@ -1306,6 +1313,38 @@ def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str, *, ps=
     return _pool_requires_drive_sync_from_ps({**ps, **status})
 
 
+def _is_cpu_only_hints(hints: Mapping[str, Any] | None) -> bool:
+    """判定任务提示是否声明纯 CPU（唯一实现，覆盖 ngpu==0、gpus==0、gpu='cpu'/'none'、accel='CPU'、is_cpu_only；绝不把设备编号 gpu='0' 误判为纯 CPU）。"""
+    if not isinstance(hints, Mapping):
+        return False
+    if hints.get("is_cpu_only") is True or hints.get("no_gpu") is True:
+        return True
+    acc = str(hints.get("accel") or "").strip().upper()
+    if acc == "CPU":
+        return True
+    gpu_val = hints.get("gpu")
+    if isinstance(gpu_val, str) and gpu_val.strip().upper() in ("CPU", "NONE"):
+        return True
+    for k in ("ngpu", "gpus"):
+        if k not in hints or hints[k] is None:
+            continue
+        v = hints[k]
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+            return True
+        if isinstance(v, str) and v.strip() == "0":
+            return True
+    return False
+
+
+def job_resource_hints(raw, cmd):
+    """旧清单可能只在原命令里保留 excl 短写，仍按 worker 的解析口径识别。"""
+    from ..worker.pure import job_hints
+    hints = _json_loads_dict(raw)
+    if not hints.get("excl") and "excl=" in cmd:
+        hints["excl"] = job_hints(cmd)["excl"]
+    return hints
+
+
 def slot_resources(hints):
     """将原生清单资源声明固化为本次尝试的预留，历史行可从原清单读取。"""
     return dict(vram_gb=hints.get("vram_gb", hints.get("vram")) or 0,
@@ -1401,13 +1440,13 @@ def _card_attempts(conn: sqlite3.Connection | None, pid: str, cards: Iterable[Ma
         return att_by_id
     qs = ",".join("?" for _ in aids)
     for r in conn.execute(
-        f"SELECT a.attempt_id, a.project, a.jobs_name, a.job_name, a.submitted_by, a.status, a.start_ts, a.meta_json, j.hints_json, a.job_id, a.end_ts "
+        f"SELECT a.attempt_id, a.project, a.jobs_name, a.job_name, a.submitted_by, a.status, a.start_ts, a.meta_json, j.hints_json, a.job_id, a.end_ts, j.cmd "
         f"FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
         f"WHERE a.pool_id = ? AND a.attempt_id IN ({qs})",
         [pid, *aids],
     ).fetchall():
         am = _json_loads_dict(r[7])
-        jh = _json_loads_dict(r[8])
+        jh = job_resource_hints(r[8], r[11] or "")
         att_by_id[str(r[0])] = {
             "project": str(r[1]) if r[1] else None,
             "jobs_name": str(r[2]) if r[2] else None,

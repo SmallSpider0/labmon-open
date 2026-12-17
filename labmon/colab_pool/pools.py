@@ -20,7 +20,7 @@ from ..state import file_sig, load_json
 from . import sharing
 from .guard import guard_view, provider_health
 from .model import (
-    DEFAULT_CONCURRENCY_MODE, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
+    DEFAULT_PACK_POLICY, PACK_POLICIES, DEFAULT_CONCURRENCY_MODE, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
     normalize_colab_grab_settings,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
@@ -297,7 +297,7 @@ def _pool_has_custom_config(
     clean_label = str(label or "").strip()
     if clean_label and clean_label != default_label:
         return True
-    if grab.get("concurrency_mode") != DEFAULT_CONCURRENCY_MODE:
+    if grab.get("concurrency_mode") != DEFAULT_CONCURRENCY_MODE or grab.get("pack_policy") != DEFAULT_PACK_POLICY:
         return True
     if int(max_c) != DEFAULT_MAX_CONCURRENT:
         return True
@@ -671,6 +671,8 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
     if "label" in body:
         lbl = _clean_str(body["label"], "label", LABEL_MAX)
         updates["label"] = lbl or f"{_canonical_user(owner)} 的 Colab 池"
+    if "pack_policy" in body and body["pack_policy"] not in PACK_POLICIES:
+        raise ColabPoolError(400, "pack_policy 须为 pool、same_user 或 off")
     if "concurrency_mode" in body and body["concurrency_mode"] not in ("auto", "manual"):
         raise ColabPoolError(400, "concurrency_mode 须为 auto 或 manual")
     if "max_concurrent" in body:
@@ -718,16 +720,20 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         if delegated and _provider_row(conn, pid) is None:
             raise ColabPoolError(403, _DENIED_MSG)
         _ensure_pool_row_in_tx(conn, owner, t=now)
-        if "concurrency_mode" in body or "max_concurrent" in updates:
+        if "pack_policy" in body or "concurrency_mode" in body or "max_concurrent" in updates:
             current = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
             ps, grab = _pool_grab(current)
             mode = body.get("concurrency_mode", grab["concurrency_mode"])
-            if mode != grab["concurrency_mode"] or updates.get("max_concurrent", current[3]) != current[3]:
+            cap_changed = mode != grab["concurrency_mode"] or updates.get("max_concurrent", current[3]) != current[3]
+            if cap_changed:
                 grab["concurrency_mode"] = mode
                 _record_session_cap(grab, None, now)
                 for task in grab["tasks"]:
                     if task.get("status") in INFLIGHT_GRAB_STATES and task.get("attempt"):
                         task["attempt"]["cap_reset"] = True
+            policy = body.get("pack_policy", grab["pack_policy"])
+            if cap_changed or policy != grab["pack_policy"]:
+                grab["pack_policy"] = policy
                 _save_grab_in_tx(conn, pid, ps, grab, now)
         if updates:
             sets = ", ".join(f"{k} = ?" for k in updates)
