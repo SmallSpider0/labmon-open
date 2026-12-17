@@ -1,5 +1,5 @@
 // 模板注入的全局值。登录页没有快照，项目页没有工作台登记表。
-import type {MeResp, OverviewSnap, ProjectEvents, ProjectSnap} from "./api";
+import type {AnnouncementItem, AnnouncementLevel, MeResp, OverviewSnap, ProjectEvents, ProjectSnap} from "./api";
 
 declare global {
   let ME: MeResp | null;
@@ -224,6 +224,17 @@ declare global {
   function tokAdminOptSync(scope: string): void;
   function helpSyncDeepThemes(): void;
   function icon(name: string): string;
+  function announceLevelMeta(level: unknown): {key: AnnouncementLevel; label: string; cls: string; badgeCls: string; svg: string};
+  function safeAnnounceLink(raw: unknown): {href: string; external: boolean} | null;
+  function resolveAnnounceHref(lk: {href: string; external: boolean}, inProjectPage?: boolean): string;
+  function announceScopeLabel(scope: unknown, snap?: Record<string, any> | null): string;
+  function announceIsDismissible(item: unknown): boolean;
+  function announceDismissKey(acct?: string): string;
+  function announceDismissedSet(acct?: string): Set<string>;
+  function dismissAnnouncement(id: string, acct?: string): void;
+  function visibleAnnouncements(rawList: unknown, acct?: string): AnnouncementItem[];
+  function announceBannerHtml(rawList: unknown, opts?: {snap?: Record<string, any> | null; manageHref?: string; inProjectPage?: boolean; acct?: string}): string;
+  function announceBind(repaint: () => void): void;
   interface Window {
     uiVerSeen?: (version: string) => boolean;
     uiReloadBusy?: () => boolean;

@@ -4725,6 +4725,25 @@ def _ended_view(snap: dict, projects, *, my_colab_pools: set[str] | None = None)
     ]
 
 
+def _pause_view(snap: dict, vis_hosts: set[str], my_pools=None, acc: Access | None = None) -> dict:
+    return {
+        k: target_pause_view(r, acc.projects) if acc else r
+        for k, r in (snap.get("target_pause") or {}).items()
+        if ((my_pools is None or k in my_pools) if is_pool_id(k) else k in vis_hosts)}
+
+
+def _pool_entries(pool_map: dict) -> list[str]:
+    return sorted(p["host_id"] for p in pool_map.values() if p.get("hosts"))
+
+
+def announcement_scope(who: Ident, snap: dict) -> dict:
+    """独立接口、项目页与推送复用总览的可见主机、池入口与暂停裁剪。"""
+    _, hosts, _, acc, _ = _view_scope(who, snap)
+    entries = _pool_entries(_visible_pools(who)) if acc else None
+    return {"hosts": [{"id": h} for h in hosts], "access": {"pools": entries or []},
+            "target_pause": _pause_view(snap, hosts, entries, acc)}
+
+
 def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bool, pool_module,
                 colab_pools: list[dict] | None = None, my_colab_pools: set[str] | None = None) -> dict:
     """按管理员的项目范围和各主机的明细权限投影全局快照。"""
@@ -4734,7 +4753,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     pool_view = pool_module.summary(snap.get("pool"), who)
 
     out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
-    out["target_pause"] = {k: r for k, r in (snap.get("target_pause") or {}).items() if is_pool_id(k) or k in vis_hosts}
+    out["target_pause"] = _pause_view(snap, vis_hosts)
     if av_map:
         out["avatars"] = av_map
     if my_colab is not None:
@@ -4841,6 +4860,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     if not snap:
         return snap
     from .colab_pool.drive_plan import attach_history
+    from . import announcements, util
     from . import colabpool as CLP
     from . import ephemeral as EP
     from . import overview as OV
@@ -4872,19 +4892,19 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         vis_p, vis_a = _collect_view_people(out)
         out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
         _sync_view_disk_colors(out, out["person_colors"])
+        out.update(announcements.announcements_view(who, util.now(), overview_data=out))
         return out
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
     u_pools = _visible_pools(who)
     my_pool_ids = set(u_pools)
-    my_pools = sorted(p["host_id"] for p in u_pools.values() if p.get("hosts"))
+    my_pools = _pool_entries(u_pools)
     people = _ProjectPeople(snap, u_pools)
     pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=u_pools, people=people)
     times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in vis_hosts}
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}
-    out["target_pause"] = {k: target_pause_view(r, acc.projects) for k, r in (snap.get("target_pause") or {}).items()
-                           if k in (my_pools if is_pool_id(k) else vis_hosts)}
+    out["target_pause"] = _pause_view(snap, vis_hosts, my_pools, acc)
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
@@ -4940,6 +4960,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     vis_p, vis_a = _collect_view_people(out)
     out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
     _sync_view_disk_colors(out, out["person_colors"])
+    out.update(announcements.announcements_view(who, util.now(), overview_data=out))
     return out
 
 

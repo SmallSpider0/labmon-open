@@ -1413,6 +1413,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
             extShare: id => "#/ext/share/" + encodeURIComponent(id),
             pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new",
+            announce: () => "#/announcements",
             help: (sec = "") => sec ? "#/help/" + encodeURIComponent(sec) : "#/help"};
 let DKEY = null, DLAST = "";
 const dHead = (av, title, sub, right = "", mark = "", status = "") => { const b = dBack(), hov = !matchMedia("(hover: none)").matches;
@@ -1437,6 +1438,7 @@ function dBackLabel(hash) {
   if (d.k === "colabgrab") return "抢卡设置";
   if (d.k === "logtail") return "任务日志";
   if (d.k === "arch") return "已归档";
+  if (d.k === "announce") return "全站公告";
   if (d.k === "homecust") return "自定义总览";
   if (d.k === "kpi") {
     const selfView = !!(LIVE && ME && !ME.admin);

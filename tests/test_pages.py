@@ -270,6 +270,10 @@ class PagesTest(LargeTest):
         """看板两层内嵌使用说明（Issue #456）：问号微提示、#/help 抽屉、路由有效性与普通用户权限隔离。"""
         self._group("help")
 
+    def test_announcements_ui(self):
+        """全站公告（Issue #1291）：双页唯一顶栏横幅、多条折叠、三档色与系统横幅不可关、按账号关闭提位、防 XSS、管理抽屉与普通用户零入口泄露。"""
+        self._group("announcements")
+
     def test_help_source_contract(self):
         """#456 防过时静态契约：页面所有 helpTip(key) 引用与 help.js 字典双向匹配（零死 key、零孤儿 key），且登记进 docs/concepts.md 与 AGENTS.md。"""
         pkg = Path(ROOT, "labmon")
@@ -1236,6 +1240,53 @@ pool = "pool-pub"
             for k, v in flags.items():
                 self.assertTrue(v, f"#1125 {route_name}.{k} 断言失败: {out}")
 
+    def test_announcements_upstream_to_frontend_e2e(self):
+        """#1291 上游集成：真实 announcements.change + maint.start + users.view 产出快照直接驱动双页渲染与普通用户裁剪。"""
+        from labmon import announcements as AN, config as CF, maint as MT, users as U, util as UT
+        boss = U.Ident("boss", "admin", frozenset({"admin", "read", "project"}), "session", "")
+        amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "")
+        now_t = UT.now()
+        AN.change(boss, "add", {"level": "urgent", "title": "电力检修", "body": "今晚短时切换供电", "ends_at": now_t + 3600, "scope": "all"})
+        AN.change(boss, "add", {"level": "warn", "title": "主机B专线维护", "body": "仅主机B可见", "ends_at": now_t + 7200, "scope": "host:srv-b"})
+        AN.change(boss, "add", {"level": "info", "title": "未来预告", "body": "两小时后生效", "starts_at": now_t + 7200, "ends_at": now_t + 14400, "scope": "all"})
+        MT.start(now_t + 1800, "boss")
+        raw_ov = S.overview()
+        hosts = [{"id": "srv-a", "label": "主机 A", "ssh": "root@192.0.2.1", "port": 15155, "worker_home": "/root/data1/labmon", "users": ["amy"]},
+                 {"id": "srv-b", "label": "主机 B", "ssh": "root@192.0.2.2", "port": 15156, "worker_home": "/root/data1/labmon"}]
+        with mock.patch.object(U, "user_hosts", return_value=hosts), mock.patch.object(CF, "pools", return_value={}):
+            adm_view = U.view(boss, copy.deepcopy(raw_ov)) if "copy" in globals() else U.view(boss, json.loads(json.dumps(raw_ov)))
+            acc = U.access(amy, raw_ov)
+            usr_view = U.view(amy, json.loads(json.dumps(raw_ov)), acc)
+            pj_snap = {**S.project(), **AN.announcements_view(amy, UT.now())}
+        self.assertEqual(len(adm_view["announcements_all"]), 3)
+        self.assertTrue(all("by" not in r for r in usr_view["announcements"]))
+        self.assertNotIn("announcements_all", usr_view)
+        js = (
+            "const fs = require('fs'), {mkCtx, run} = require('./tests/pages/dom.js');\n"
+            "const payload = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "const ovSrc = fs.readFileSync(payload.ovJs, 'utf8'), pgSrc = fs.readFileSync(payload.pgJs, 'utf8');\n"
+            "const Oadm = mkCtx(ovSrc, payload.adm, {hash: '#/announcements', filename: 'overview.js'});\n"
+            "const Ousr = mkCtx(ovSrc, payload.usr, {hash: '#/', filename: 'overview.js', me: {name: 'amy', role: 'user', role_name: '普通用户', scopes: ['read'], entry: 'lan', entry_name: '内网入口', admin: false, ops: false, write: false}});\n"
+            "const Pusr = mkCtx(pgSrc, payload.pj, {filename: 'page.js'});\n"
+            "console.log(JSON.stringify({\n"
+            "  admTop: Oadm.document.getElementById('top').innerHTML,\n"
+            "  admDrw: Oadm.document.getElementById('drwp').innerHTML,\n"
+            "  usrTop: Ousr.document.getElementById('top').innerHTML,\n"
+            "  pjApp: Pusr.document.getElementById('app').innerHTML,\n"
+            "}));\n"
+        )
+        r = self._run_node(js, {"ovJs": str(self.render_dir / "overview.js"), "pgJs": str(self.render_dir / "page.js"),
+                                "adm": adm_view, "usr": usr_view, "pj": pj_snap})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        dom = json.loads(r.stdout.strip())
+        self.assertIn("电力检修", dom["admTop"])
+        self.assertIn("未来预告", dom["admDrw"])
+        self.assertIn("看板计划维护", dom["admDrw"])
+        self.assertIn("电力检修", dom["usrTop"])
+        self.assertNotIn("主机B专线维护", dom["usrTop"])
+        self.assertIn("还有 1 条 ▾", dom["usrTop"])
+        self.assertIn("电力检修", dom["pjApp"])
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)
@@ -1321,6 +1372,36 @@ class PreviewTest(SmallTest):
                         self.assertTrue(Path(out, "p", "proj-member", "index.html").is_file())
                     else:
                         self.assertFalse(Path(out, "p", "proj-member").exists())
+                finally:
+                    from labmon import store as _store
+                    _store.close_all()
+
+    def test_build_announcements_all_accounts(self):
+        """#1291：preview.py --kind announcements 在 admin/public/user/empty 四种账号下均可构建且严格裁剪 target_pause、范围与管理列表。"""
+        for who in preview.AS:
+            with self.subTest(who), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
+                try:
+                    out = Path(d, "site")
+                    ids = preview.build(out, "announcements", preview.accounts(who, kind="announcements"))
+                    ov = json.loads(Path(out, "overview.json").read_text(encoding="utf-8"))
+                    ann_api = json.loads(Path(out, "api", "announcements.json").read_text(encoding="utf-8"))
+                    if who in ("admin", "public"):
+                        self.assertEqual(len(ov["announcements_all"]), 5)
+                        self.assertEqual(len(ann_api["all"]), 5)
+                        self.assertTrue(any(r["source"] == "target_pause" for r in ov["announcements"]))
+                    elif who == "user":
+                        self.assertNotIn("announcements_all", ov)
+                        self.assertNotIn("all", ann_api)
+                        self.assertTrue(all("by" not in r for r in ov["announcements"]))
+                        self.assertTrue(any(r["source"] == "target_pause" for r in ov["announcements"]))
+                        self.assertTrue(any(r["scope"] == "pool:pool" and r["source"] == "manual" for r in ov["announcements"]))
+                    else:
+                        self.assertNotIn("announcements_all", ov)
+                        self.assertFalse(any(r["scope"] == "pool:pool" for r in ov["announcements"]))
+                    for i in ids:
+                        ps = json.loads(Path(out, "p", i, "snapshot.json").read_text(encoding="utf-8"))
+                        self.assertTrue(ps["announcements"])
+                        self.assertTrue(all("by" not in r for r in ps["announcements"]))
                 finally:
                     from labmon import store as _store
                     _store.close_all()

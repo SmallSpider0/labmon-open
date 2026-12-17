@@ -652,6 +652,40 @@ export interface OverviewSnap {
   colab_pools?: readonly ColabPoolItem[];
   colab_invitation_count?: number;
   reports_summary?: {pending: number; total: number};
+  announcements?: readonly AnnouncementItem[];
+  announcements_all?: readonly AnnouncementManualRow[];
+}
+
+export type AnnouncementLevel = "urgent" | "warn" | "info";
+export type AnnouncementSource = "manual" | "maint" | "target_pause";
+
+export interface AnnouncementItem {
+  id: string;
+  level: AnnouncementLevel;
+  title: string;
+  body: string;
+  starts_at: number | null;
+  ends_at: number | null;
+  scope: string;
+  link: string;
+  created_at: number;
+  dismissible: boolean;
+  source?: AnnouncementSource;
+  by?: string;
+}
+
+export interface AnnouncementManualRow {
+  id: string;
+  by?: string;
+  created_at: number;
+  starts_at: number;
+  ends_at: number | null;
+  level: AnnouncementLevel;
+  title: string;
+  body: string;
+  link: string;
+  scope: string;
+  dismissible: boolean;
 }
 
 export interface ProjectSnap {
@@ -668,6 +702,7 @@ export interface ProjectSnap {
   alerts: readonly {key: string; to: string; msg: string; page?: string}[];
   totals?: ProjectTotals;
   thresholds: {stale_s: number};
+  announcements?: readonly AnnouncementItem[];
 }
 
 export interface ProjectEvents {

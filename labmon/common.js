@@ -3,6 +3,8 @@
 /** @typedef {import("./types/api").LaneSnap} LaneSnap */
 /** @typedef {import("./types/api").AsyncCollectResp} AsyncCollectResp */
 /** @typedef {import("./types/api").ProjectTotals} ProjectTotals */
+/** @typedef {import("./types/api").AnnouncementItem} AnnouncementItem */
+/** @typedef {import("./types/api").AnnouncementLevel} AnnouncementLevel */
 /* 项目页（page.html）与看板（overview.html）共用：渲染时内联进页面（file:// 打开也能用）。 */
 // 经 labmon serve（http）打开时原地取新快照；file:// 打开时整页重载
 const LIVE = location.protocol.startsWith("http");
@@ -5499,3 +5501,281 @@ function themeInit() {
   window.themeSync = themeSync;
 }
 themeInit();
+
+/* ---------- 全站公告唯一横幅引擎（#1291，工作台与独立项目页零重复共用）：
+   - 级别：urgent（红，强制不可关）> warn（黄，手工默认可关，系统联动不可关）> info（蓝，可关），文字 + SVG 图标同时表达；
+   - 默认仅展示最高优第 1 条，多于 1 条时附「还有 N 条 ▾」展开/收起；
+   - 关闭记录按当前登录账号名隔离持久化于 localStorage（切换账号不串，关闭首条后下一条自动提位）；
+   - 防 XSS 硬红线：标题与正文一律纯文本 esc()，链接经 safeAnnounceLink 白名单校验并隔离外链 opener。 ---------- */
+const ANN_DISMISS_MAX = 200;
+const annStore = () => mkStore("labmon:", localStorage);
+let ANN_OPEN = false;
+/** @type {(() => void) | null} */
+let ANN_REPAINT = null;
+
+/** @type {Readonly<Record<AnnouncementLevel, {key: AnnouncementLevel, label: string, cls: string, badgeCls: string, svg: string}>>} */
+const ANNOUNCE_LEVEL_META = Object.freeze({
+  urgent: Object.freeze({
+    key: "urgent",
+    label: "紧急",
+    cls: "urgent",
+    badgeCls: "b-bad",
+    svg: '<svg class="ann-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/></svg>',
+  }),
+  warn: Object.freeze({
+    key: "warn",
+    label: "注意",
+    cls: "warn",
+    badgeCls: "b-warn",
+    svg: '<svg class="ann-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4.5m0 3.5h.01"/></svg>',
+  }),
+  info: Object.freeze({
+    key: "info",
+    label: "通知",
+    cls: "info",
+    badgeCls: "b-acc",
+    svg: '<svg class="ann-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4h.01"/></svg>',
+  }),
+});
+
+/**
+ * @param {unknown} level
+ */
+function announceLevelMeta(level) {
+  if (level === "urgent") return ANNOUNCE_LEVEL_META.urgent;
+  if (level === "warn") return ANNOUNCE_LEVEL_META.warn;
+  return ANNOUNCE_LEVEL_META.info;
+}
+
+/**
+ * 校验公告可选跳转链接（唯一实现，与后端 announcements._safe_link 1:1 对齐）：
+ * 仅允许 `#/…`、单斜线开头的站内路径（拒绝 `//`）与无用户名口令的 HTTP(S) 地址。
+ * @param {unknown} raw
+ * @returns {{href: string, external: boolean} | null}
+ */
+function safeAnnounceLink(raw) {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s || s.length > 2048) return null;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 32 || code === 127 || s[i] === "\\" || /\s/.test(s[i])) return null;
+  }
+  if (s.startsWith("#/")) return {href: s, external: false};
+  if (s.startsWith("/")) return s.startsWith("//") ? null : {href: s, external: false};
+  try {
+    const u = new URL(s);
+    if ((u.protocol === "http:" || u.protocol === "https:") && !!u.hostname && !u.username && !u.password) {
+      return {href: s, external: true};
+    }
+  } catch (e) {}
+  return null;
+}
+
+/**
+ * 将经过 safeAnnounceLink 校验的链接转换为当前页面的安全相对地址（兼容反向代理路径前缀，#165 / #1291）。
+ * @param {{href: string, external: boolean}} lk
+ * @param {boolean} [inProjectPage]
+ * @returns {string}
+ */
+function resolveAnnounceHref(lk, inProjectPage = false) {
+  if (lk.external) return lk.href;
+  if (lk.href.startsWith("#/")) return inProjectPage ? "../../" + lk.href : lk.href;
+  if (lk.href.startsWith("/")) {
+    const rel = lk.href.slice(1);
+    return inProjectPage ? "../../" + rel : (rel || "./");
+  }
+  return lk.href;
+}
+
+/**
+ * 将公告 scope 格式化为可读范围文字（横幅与管理抽屉共用）。
+ * @param {unknown} scope
+ * @param {Record<string, any> | null} [snap]
+ * @returns {string}
+ */
+function announceScopeLabel(scope, snap = null) {
+  const s = typeof scope === "string" ? scope.trim() : "";
+  if (!s || s === "all") return "全员";
+  const d = snap || (typeof D !== "undefined" ? D : null);
+  const withPrefix = (prefix, rawLbl) => {
+    const lbl = typeof rawLbl === "string" ? rawLbl.trim() : "";
+    return !lbl || lbl === prefix ? prefix : `${prefix} · ${lbl}`;
+  };
+  if (s.startsWith("pool:")) {
+    const pid = s.slice(5);
+    const pools = Array.isArray(d?.pool?.pools) ? d.pool.pools : [];
+    const hitP = pools.find(p => p && (p.id === pid || p.host_id === s || (pid === "pool" && p.host_id === "pool")));
+    if (hitP?.label) return withPrefix("算力池", hitP.label);
+    const hosts = Array.isArray(d?.hosts) ? d.hosts : [];
+    const matchHost = h => h && (h.id === s || (pid === "pool" && h.id === "pool") || h.pool_id === pid);
+    const namedH = hosts.find(h => matchHost(h) && typeof h.pool_label === "string" && h.pool_label.trim() && h.pool_label.trim() !== "算力池");
+    if (namedH) return withPrefix("算力池", namedH.pool_label);
+    const hitH = hosts.find(matchHost);
+    const rawLbl = hitH?.pool_label || (hitH?.pool ? hitH?.label : "") || (pid === "pool" ? "算力池" : pid);
+    return withPrefix("算力池", rawLbl);
+  }
+  if (s.startsWith("host:")) {
+    const hid = s.slice(5);
+    const hosts = Array.isArray(d?.hosts) ? d.hosts : [];
+    const hitH = hosts.find(h => h && h.id === hid);
+    return withPrefix("主机", hitH?.label || hid);
+  }
+  return s;
+}
+
+/**
+ * 判定公告是否允许当前用户关闭（urgent 与系统联动公告强制不可关闭）。
+ * @param {unknown} item
+ * @returns {boolean}
+ */
+function announceIsDismissible(item) {
+  if (!item || typeof item !== "object") return false;
+  const r = /** @type {Record<string, any>} */ (item);
+  const src = typeof r.source === "string" && r.source ? r.source : "manual";
+  return r.dismissible === true && r.level !== "urgent" && src === "manual";
+}
+
+/**
+ * @param {string} [acct]
+ * @returns {string}
+ */
+function announceDismissKey(acct) {
+  const u = typeof acct === "string" && acct ? acct : (LIVE && ME?.name ? ME.name : "_anon");
+  return "ann_dismiss:" + u;
+}
+
+/**
+ * @param {string} [acct]
+ * @returns {Set<string>}
+ */
+function announceDismissedSet(acct) {
+  const raw = annStore().get(announceDismissKey(acct), []);
+  if (!Array.isArray(raw)) return new Set();
+  return new Set(raw.filter(x => typeof x === "string" && x.length > 0));
+}
+
+/**
+ * @param {string} id
+ * @param {string} [acct]
+ */
+function dismissAnnouncement(id, acct) {
+  if (typeof id !== "string" || !id) return;
+  const annSto = annStore(), key = announceDismissKey(acct);
+  const raw = annSto.get(key, []);
+  const prev = Array.isArray(raw) ? raw.filter(x => typeof x === "string" && x && x !== id) : [];
+  prev.push(id);
+  if (prev.length > ANN_DISMISS_MAX) prev.splice(0, prev.length - ANN_DISMISS_MAX);
+  annSto.set(key, prev);
+}
+
+/**
+ * 按服务端返回顺序过滤当前账号已关闭且可关闭的公告。
+ * @param {unknown} rawList
+ * @param {string} [acct]
+ * @returns {AnnouncementItem[]}
+ */
+function visibleAnnouncements(rawList, acct) {
+  if (!Array.isArray(rawList) || !rawList.length) return [];
+  const dis = announceDismissedSet(acct);
+  /** @type {AnnouncementItem[]} */
+  const out = [];
+  for (const r of rawList) {
+    if (!r || typeof r !== "object" || typeof r.id !== "string" || !r.id) continue;
+    if (announceIsDismissible(r) && dis.has(r.id)) continue;
+    out.push(r);
+  }
+  return out;
+}
+
+/**
+ * 渲染单条公告横幅行。
+ * @param {AnnouncementItem} item
+ * @param {number} idx
+ * @param {number} total
+ * @param {boolean} open
+ * @param {{snap?: Record<string, any> | null, manageHref?: string, inProjectPage?: boolean}} opts
+ * @returns {string}
+ */
+function announceRowHtml(item, idx, total, open, opts) {
+  const lv = announceLevelMeta(item.level);
+  const src = typeof item.source === "string" && item.source ? item.source : "manual";
+  const sysTag = src === "maint" ? "系统维护" : src === "target_pause" ? "系统暂停" : "";
+  const scopeRaw = typeof item.scope === "string" ? item.scope : "all";
+  const scopeTxt = scopeRaw && scopeRaw !== "all" ? announceScopeLabel(scopeRaw, opts.snap || null) : "";
+  const startFull = safeTs(item.starts_at);
+  const endN = finiteNum(item.ends_at);
+  const endFull = safeTs(endN);
+  const endTxt = endFull && endN != null ? `至 ${tsNear(endN)}` : "";
+  const endTip = endFull ? (startFull ? `${startFull} 至 ${endFull}` : `至 ${endFull}`) : "";
+  const titleTxt = typeof item.title === "string" ? item.title.trim() : "";
+  const bodyTxt = typeof item.body === "string" ? item.body.trim() : "";
+  const lk = safeAnnounceLink(item.link);
+  let linkHtml = "";
+  if (lk) {
+    const href = resolveAnnounceHref(lk, !!opts.inProjectPage);
+    const extAttr = lk.external ? ' target="_blank" rel="noopener noreferrer"' : "";
+    linkHtml = `<a class="ann-link" href="${esc(href)}"${extAttr}>详情${lk.external ? " ↗" : " →"}</a>`;
+  }
+  const rest = total - 1;
+  const foldBtn = idx === 0 && rest > 0
+    ? `<button type="button" class="ann-btn ann-more" data-ann-toggle aria-expanded="${open}">${open ? `收起 (${rest}) ▴` : `还有 ${rest} 条 ▾`}</button>`
+    : "";
+  const mgrBtn = idx === 0 && opts.manageHref
+    ? `<button type="button" class="ann-btn ann-mgr" data-drw="${esc(opts.manageHref)}" ${tip("打开全站公告管理抽屉")}>公告管理</button>`
+    : "";
+  const closeBtn = announceIsDismissible(item)
+    ? `<button type="button" class="ann-x" data-ann-dismiss="${esc(item.id)}" aria-label="关闭此条公告" ${tip("在本机当前账号下隐藏此条公告")}>✕</button>`
+    : "";
+  return `<div class="ann-bar ann-${lv.cls}" data-mk="ann:${esc(item.id)}" data-ann-id="${esc(item.id)}" data-ann-level="${lv.key}" data-ann-source="${esc(src)}" role="${lv.key === "urgent" ? "alert" : "region"}" aria-label="${esc(lv.label)}公告">`
+    + `<span class="ann-lv">${lv.svg}<b>${esc(lv.label)}</b></span>`
+    + (sysTag ? `<span class="ann-tag">${esc(sysTag)}</span>` : "")
+    + (scopeTxt ? `<span class="ann-tag">${esc(scopeTxt)}</span>` : "")
+    + `<span class="ann-main">${titleTxt ? `<b class="ann-title">${esc(titleTxt)}</b>` : ""}<span class="ann-body">${esc(bodyTxt)}</span>${linkHtml ? " " + linkHtml : ""}${endTxt ? ` <span class="ann-time"${endTip ? " " + tip(endTip) : ""}>${esc(endTxt)}</span>` : ""}</span>`
+    + `<span class="ann-acts">${foldBtn}${mgrBtn}${closeBtn}</span>`
+    + `</div>`;
+}
+
+/**
+ * 渲染双页共享唯一顶栏公告横幅（首条 + 按需展开其余生效项）。
+ * @param {unknown} rawList
+ * @param {{snap?: Record<string, any> | null, manageHref?: string, inProjectPage?: boolean, acct?: string}} [opts]
+ * @returns {string}
+ */
+function announceBannerHtml(rawList, opts = {}) {
+  const items = visibleAnnouncements(rawList, opts.acct);
+  if (!items.length) return "";
+  const open = items.length > 1 && ANN_OPEN;
+  const shown = open ? items : items.slice(0, 1);
+  return `<div class="ann-wrap" id="ann-banner" data-ann-total="${items.length}" data-ann-open="${open ? "1" : "0"}">${shown.map((it, i) => announceRowHtml(it, i, items.length, open, opts)).join("")}</div>`;
+}
+
+/**
+ * 绑定当前页面的公告横幅重绘回调（工作台顶栏与独立项目页共用唯一交互事件）。
+ * @param {() => void} repaint
+ */
+function announceBind(repaint) {
+  ANN_REPAINT = repaint;
+}
+
+document.addEventListener("click", e => {
+  const target = /** @type {Element | null} */ (e.target);
+  const tgl = target?.closest?.("[data-ann-toggle]");
+  if (tgl) {
+    e.preventDefault();
+    ANN_OPEN = !ANN_OPEN;
+    ANN_REPAINT?.();
+    return;
+  }
+  const disBtn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-ann-dismiss]"));
+  if (disBtn) {
+    e.preventDefault();
+    const id = disBtn.getAttribute("data-ann-dismiss") || "";
+    const curList = typeof D !== "undefined" && Array.isArray(D?.announcements) ? D.announcements : [];
+    const hit = curList.find(x => x && x.id === id);
+    if (hit && !announceIsDismissible(hit)) return;
+    dismissAnnouncement(id);
+    if (visibleAnnouncements(curList).length <= 1) ANN_OPEN = false;
+    ANN_REPAINT?.();
+  }
+});

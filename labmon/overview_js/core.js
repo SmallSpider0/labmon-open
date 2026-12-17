@@ -46,6 +46,7 @@ function parseDrw(h) {
   let d = h.match(/^#\/p\/([^/]+)\/manage$/);
   if (d) return {drw: {k: "proj", id: dec(d[1])}, fallback: {kind: "p", id: dec(d[1])}, pin: true};
   if (h === "#/archived") return {drw: {k: "arch", id: ""}, fallback: {kind: "home"}};
+  if (h === "#/announcements") return {drw: {k: "announce", id: ""}, fallback: {kind: "home"}};
   if (h === "#/project/new") return {drw: {k: "newproj", id: ""}, fallback: {kind: "home"}};
   if (h === "#/home/custom") return {drw: {k: "homecust", id: ""}, fallback: {kind: "home"}, pin: true};
   if ((d = h.match(/^#\/kpi\/(compute|work|lease|quota|alerts)$/))) return {drw: {k: "kpi", id: d[1]}, fallback: {kind: "home"}, pin: true};
@@ -733,6 +734,13 @@ function navModel(r) {
       on: r.kind === "people", bad: 0,
       full: "人员与账号管理", sub: pplN ? `${pplN} 人` : "组内人员与账号"});
   }
+  if (LIVE && ME?.admin) {
+    const actManualN = (D?.announcements || []).filter(a => (a?.source || "manual") === "manual").length;
+    manageItems.push({k: "announce", href: "#/announcements", drw: "#/announcements", ico: icon("bell"), label: "全站公告", ab: "公告",
+      on: r.drw?.k === "announce", bad: 0,
+      full: actManualN ? `全站公告：当前 ${actManualN} 条手工公告生效中` : "全站公告：发布、编辑与撤下通知横幅",
+      sub: actManualN ? `${actManualN} 条生效中` : "发布与管理横幅"});
+  }
   if (LIVE) {
     manageItems.push({k: "log", href: "#/log", ico: icon("clock"), label: "记录", ab: "记录",
       on: r.kind === "log", bad: 0,
@@ -836,7 +844,7 @@ function tabbarCatalog(r, nm = navModel(r)) {
   if (disk) push("disk", "常用功能", {...disk, tbLabel: "共享盘"});
   if (me) push("me", "常用功能", {...me, label: "我的账号", tbLabel: "我的"});
   for (const x of fsec?.items || []) {
-    const tbLabel = x.k === "people" ? "人员" : x.k === "log" ? "记录" : x.ab || x.label;
+    const tbLabel = x.k === "people" ? "人员" : x.k === "announce" ? "公告" : x.k === "log" ? "记录" : x.ab || x.label;
     push(x.k, fsec.name, {...x, tbLabel});
   }
   for (const x of secs.find(g => g.id === "proj")?.items || []) {
@@ -917,7 +925,7 @@ function tabbar(r, nm = navModel(r)) {
     const on = !MORE && (x.isProjAgg ? (x.on || PROJ_POP) : x.on);
     const attr = x.isProjAgg
       ? `href="${esc(x.href)}" data-tbproj="tap" data-tbslot="${esc(x.id)}" role="button" aria-expanded="${PROJ_POP}"`
-      : `href="${esc(x.href)}" data-tbslot="${esc(x.id)}"`;
+      : `href="${esc(x.href)}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""} data-tbslot="${esc(x.id)}"`;
     return tab({...x, on}, attr);
   });
   const moreOn = MORE || (!items.some(x => x.on) && rest.some(x => x.on));
@@ -968,6 +976,7 @@ function morePanel(r, nm = navModel(r)) {
     top.find(x => x.k === "hosts"),
     me ? {...me, label: "我的账号", sub: me.sub || "我的账号"} : null,
     manageItems.find(x => x.k === "people"),
+    manageItems.find(x => x.k === "announce"),
     manageItems.find(x => x.k === "log"),
     top.find(x => x.k === "home"),
     {k: "help", href: "#/help", ico: icon("help"), label: "使用说明", sub: "快速上手与指南", on: r.drw?.k === "help"},
@@ -1026,8 +1035,13 @@ function collectButton(busy) {
   const label = busy ? "采集中…" : "立即采集";
   return `<button class="btn" data-now ${busy ? 'disabled aria-busy="true"' : ""} ${tip(busy ? label : "立即采集一次")} aria-label="${label}">${icon("renew", busy)}<span class="dsk">${label}</span></button>`;
 }
+const announceTopBar = () => announceBannerHtml(D?.announcements, {
+  snap: D,
+  manageHref: LIVE && ME?.admin ? "#/announcements" : "",
+});
 let TOP_TITLE = "调度总览";
 function topbar(r) {
+  const annHtml = announceTopBar();
   const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
   let title = "调度总览", crumbs = null, extra = "", rightAct = "";
@@ -1061,7 +1075,7 @@ function topbar(r) {
     title = p?.title || meta?.title || r.id;
   } else if (r.kind === "me") {
     TOP_TITLE = "我的账号";
-    return `<div class="account-content account-top"><h1>我的账号</h1>${LIVE && ME?.account ? meTabs(r.tab) : ""}
+    return annHtml + `<div class="account-content account-top"><h1>我的账号</h1>${LIVE && ME?.account ? meTabs(r.tab) : ""}
       ${off ? `<div class="account-feedback" role="status">${offBadge(off)}</div>` : ""}</div>`;
   }
   TOP_TITLE = title;
@@ -1075,13 +1089,13 @@ function topbar(r) {
     const otherBadge = isOtherProj
       ? `<span class="badge b-mute proj-other-tag" ${tip("管理员查看其他成员名下项目（只读查看，调度请在算力池页操作，更改归属请在人员与账号页操作）")}>${esc(meta.person ? `${meta.person} · 他人项目` : "他人项目 · 只读查看")}</span>`
       : "";
-    return `<div class="project-title">${crumbHtml(pCrumbs)}${projectColorDot(D.colors?.[r.id] || color(r.id))}<h1 ${tip(title)}>${esc(title)}</h1>${otherBadge}</div>
+    return annHtml + `<div class="project-title">${crumbHtml(pCrumbs)}${projectColorDot(D.colors?.[r.id] || color(r.id))}<h1 ${tip(title)}>${esc(title)}</h1>${otherBadge}</div>
       ${upd}
       <div class="project-actions">${writable ? `<button class="btn" data-now ${busy ? "disabled" : ""} ${tip("立即采集一次")} aria-label="立即采集">${icon("renew")}<span class="dsk">立即采集</span></button>` : ""}
         ${LIVE && !isOtherProj ? `<button class="btn" data-drw="${esc(DH.proj(r.id))}" aria-label="管理" ${tip("这个项目登记在哪几台主机、调度与配置")}>${icon("gear")}<span class="dsk">管理</span></button>` : ""}</div>
       <div class="project-feedback" role="status">${offBadge(off) || (busy ? '<span class="sm mut">采集中…</span>' : "")}</div>`;
   }
-  return `${crumbHtml(crumbs)}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
+  return annHtml + `${crumbHtml(crumbs)}<h1>${esc(title)}</h1>${extra}<span class="sp"></span>
     ${offBadge(off)}
     ${upd}
     ${rightAct}

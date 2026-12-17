@@ -1652,6 +1652,14 @@ def project_list(who: U.Ident) -> dict:
     return o.done(0, data=rows)
 
 
+def announcement_fields(who: U.Ident, view: dict | None = None) -> dict:
+    """CLI 提示随业务响应返回，不改 data、退出码及等待游标。"""
+    if view is None:
+        from . import announcements, util
+        view = announcements.announcements_view(who, util.now())
+    return {"announcements": view.get("announcements", [])}
+
+
 def status(pid: str, glob: dict | None = None, now: float | None = None, *,
            viewer: str | None = None, raw_glob: dict | None = None) -> dict:
     """labmon status（#52、#902）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、

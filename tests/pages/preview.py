@@ -55,7 +55,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
          "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events"),     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
-         "member_colors": ("overview_member_colors", "project_member_colors", "records", "project_events_member_colors")}     # #1235/#1251：双视角全站成员唯一高对比配色、项目锚定人主色、明文进度与无名灰斜纹对照预览
+         "member_colors": ("overview_member_colors", "project_member_colors", "records", "project_events_member_colors"),     # #1235/#1251：双视角全站成员唯一高对比配色、项目锚定人主色、明文进度与无名灰斜纹对照预览
+         "announcements": ("overview_announcements", "project_announcements", "records", "project_events")}     # #1291：全站公告三档顶栏横幅、系统暂停联动与三态管理抽屉预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -123,6 +124,22 @@ def _accounts(U, who: str, *, kind: str = "normal"):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(f'[project]\nid = "{pid}"\n', encoding="utf-8")
         save_json(f.parent / "meta.json", {"owner": owner})
+    if kind == "announcements":
+        from labmon import announcements as AN, state as ST, util as UT
+        boss_ident = U.Ident("boss", "admin", frozenset({"admin", "read", "project"}), "session", "")
+        now_t = UT.now()
+        AN.change(boss_ident, "add", {"level": "info", "title": "新功能通知", "body": "全站公告与四档浅深外观已上线，使用方法见帮助。", "link": "#/help", "scope": "all"})
+        AN.change(boss_ident, "add", {"level": "warn", "title": "共享盘清理", "body": "请移走不再使用的临时数据目录。", "link": "#/disk", "scope": "pool:pool", "ends_at": now_t + 24 * 3600})
+        AN.change(boss_ident, "add", {"level": "warn", "title": "计划维护预告", "body": "看板将短暂重启升级，不影响在跑实验。", "starts_at": now_t + 2 * 3600, "ends_at": now_t + 6 * 3600, "scope": "all"})
+        AN.change(boss_ident, "add", {"level": "urgent", "title": "机房电力检修", "body": "今晚 22:00 起机房短时切换供电，请提前保存断点。", "link": "#/hosts", "ends_at": now_t + 4 * 3600, "scope": "all"})
+        ann_data = ST.load_json(ST.state_dir() / "announcements.json", {})
+        ann_data.setdefault("items", {})["ann-expired-demo"] = {
+            "id": "ann-expired-demo", "by": "boss", "created_at": now_t - 12 * 3600,
+            "starts_at": now_t - 8 * 3600, "ends_at": now_t - 2 * 3600,
+            "level": "info", "title": "昨日维护已完成", "body": "服务已恢复正常采集。",
+            "link": "", "scope": "all", "dismissible": True,
+        }
+        save_json(ST.state_dir() / "announcements.json", ann_data)
     name, entry = AS[who]
     return U.ident({"Cookie": f"{U.COOKIE}={raw['public' if who == 'public' else name]}"}), entry
 
@@ -332,6 +349,10 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False), encoding="utf-8")
     (out / "api").mkdir(exist_ok=True)
     (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False), encoding="utf-8")
+    ann_api: dict = {"announcements": list(snap.get("announcements") or [])}
+    if "announcements_all" in snap:
+        ann_api["all"] = list(snap["announcements_all"] or [])
+    (out / "api" / "announcements.json").write_text(json.dumps(ann_api, ensure_ascii=False), encoding="utf-8")
     # 外部主机候选人列表与示例独立主机元数据（#481、#775，供离线预览 #/hosts/custom、#/ext/new、#/ext/share/<id> 零 404 渲染）
     (out / "api" / "hosts" / "external").mkdir(parents=True, exist_ok=True)
     (out / "api" / "hosts" / "external" / "candidates.json").write_text(
@@ -400,6 +421,8 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
             ps["totals"] = totals
         if colors.get(pid):
             ps["project_color"] = colors[pid]
+        if "announcements" in snap:
+            ps["announcements"] = [{k: v for k, v in r.items() if k != "by"} for r in (snap.get("announcements") or [])]
         C.write_page("page.html", ps, d / "index.html", title=ps["title"])
         fill(d / "index.html")
         (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
@@ -540,6 +563,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
 class Handler(SimpleHTTPRequestHandler):
     """静态目录，另把看板服务的几个无扩展名的路由对到文件上（/login、/api/me、/api/users）。"""
     ALIAS = {"/login": "/login.html", "/api/me": "/api/me.json", "/api/users": "/api/users.json",
+             "/api/announcements": "/api/announcements.json",
              "/api/account/google-email": "/api/account/google-email.json",
              "/api/colab/pools": "/api/colab/pools.json",
              "/api/colab/invitations": "/api/colab/invitations.json",
