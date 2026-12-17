@@ -100,7 +100,9 @@ labmon colab drive-login [--client-file <JSON>] [--no-browser] [--logout|--statu
 labmon colab drive-setup --pool colab:<池主> [--pool-root <目录>] [--json]          # 体检并一次就绪本机 Google Drive 目录共享与远端 VM 全自动三段同步（零外部同步依赖）
 labmon colab host token --pool colab:<池主> --save | install | status | uninstall | run    # 统一 Colab 池供给侧本机常驻守护（自动抢卡、Drive 目录授权与三段同步，升级迁移见 docs/colab-pool.md）
 labmon colab drive ls|push|fetch colab:<池主> …                                # 成员本机纯 Python 查看目录、直传轻量源码或按任务/尝试核对清单取回产物与完整日志
-labmon colab launch -s <会话> worker|attach <参数>   # 应急手工 Colab（skills/lab-experiments/colab.md）：worker 下发轻量 zipapp 运行统一 labmon/worker/；attach 补挂已有单进程；-- <命令> 为裸启动（接 relay）
+labmon update                                                # 旧式 labmon colab launch 已停用，池主升级后安装守护
+labmon colab host install --pool colab:<你的账号>
+labmon queue new colab:<你的账号> jobs.txt                     # 已有队列用 labmon queue add colab:<你的账号> jobs.txt
 labmon colab keepalive -s <会话> --pid N [--project P --host-id H] | stop -s <会话> | sync | drive-cleanup | cleanup <host_id> | relay …   # 每 5 分钟短 exec 保活并每 15 分钟顺带同步 / 停实例 / 同步 CU 与 Drive 额度 / 本机纯 Python 清空 Drive 回收站并同步 / 清理已结束记录 / 纯内网中继
 ```
 
@@ -180,7 +182,7 @@ labmon/colab_drive_sync.py 独立纯标准库 Python 3.8+ Drive v3 同步、权�
 labmon/colab_host.py    Colab 池供给侧本机常驻守护（`labmon colab host`）：出站 HTTPS 长轮询、轻量唤醒对账、两阶段停卡、低频保活、按需防休眠、空闲升级与 launchd/systemd/Windows 登录计划任务托管
 labmon/colab_host_guard.py  Colab 供给侧连接代次与可取消轮询、唤醒/网络恢复监督、按需 caffeinate 防休眠与半断网自主止损
 labmon/colab_vm_guard.py    独立纯标准库 Python 3.8+ Colab VM 结果优先死手看门狗（按 SHA-256 按需下发，不进 worker zipapp）：本机彻底离线时核验最终交付、限时抢救并经本地 `/unassign` 兜底止损
-labmon/colab_launch.py  本机 Colab 启动链（labmon colab launch / keepalive / stop）：用 colab upload 传一次性环境文件，经短 colab exec 下发统一 worker zipapp（`worker` 主力）或最薄 `labmon_ephemeral.py`（`attach` 兜底）脱离 kernel 启动、核对心跳上线（没上线报错并给止损命令）、低频保活、停实例后核对活跃数
+labmon/colab_launch.py  Colab 旧命令迁移提示、会话保活与停机收尾（keepalive / stop）
 labmon/colab_relay.py   纯内网无公网入口看板的本机侧 Colab 中继上报（labmon colab relay）：经 colab exec 把 labmon_ephemeral 的只读探测送去远端，结果交给 EphemeralTracker 经 client.call 上报、响应远程 stop（令牌不下发远端）
 labmon/platform.py      SCM 平台的接口（登录、作业列表、克隆、停止、提交）
 labmon/disk.py          共享盘：取回 worker 的扫描索引，按人汇总用量、增量、冷数据，快满与暴涨告警；GPU 负载按归属表归人 whose

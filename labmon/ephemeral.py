@@ -147,6 +147,16 @@ _EP_DIR_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[tuple[str, tup
 _EP_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict | None]] = OrderedDict()
 
 
+COLAB_RELAY_HINT = "labmon colab relay -s <会话> --pid <PID> [--log <PATH>] --project <项目ID> --host-id <主机> --job <任务ID>"
+COLAB_LAUNCH_RETIRED = (
+    "旧式手动直连开卡（labmon colab launch）已停用。请改用托管 Colab 池，依次执行：\n"
+    "labmon update\n"
+    "labmon colab host install --pool colab:<你的账号>\n"
+    "labmon queue new colab:<你的账号> jobs.txt\n"
+    "追加任务用 labmon queue add colab:<你的账号> jobs.txt"
+)
+
+
 class EphemeralError(Exception):
     """临时主机上报校验或状态异常，带 HTTP 状态码。"""
 
@@ -634,7 +644,7 @@ def _norm_jobs(raw: object, prev_jobs: dict[str, dict], offset: float, t: float)
         seen.add(jid)
         st = j.get("status")
         if st not in JOB_STATUSES:
-            raise EphemeralError(400, f"任务 {jid} 的 status 须为 running/done/failed（排队队列请改用 `labmon colab launch worker`）")
+            raise EphemeralError(400, f"任务 {jid} 的 status 须为 running/done/failed（排队队列请改用 `labmon queue new colab:<池主> jobs.txt`）")
         gpus_raw = j.get("gpus")
         if gpus_raw is None:
             gpus: list[int] = []
@@ -1157,7 +1167,7 @@ def register_agent(
     who_role: str = "admin",
     t: float | None = None,
 ) -> tuple[dict, bool]:
-    """处理 POST /api/ephemeral/register：注册临时 Colab Agent 主机并颁发绑定 (host_id, instance_id, project) 的临时 Agent 令牌（#690 C4 / #739）。
+    """为托管池或通用临时主机注册 Agent 并颁发绑定 (host_id, instance_id, project) 的临时 Agent 令牌（#690 C4 / #739）。
 
     - 严格过主备租约、项目存在/归档、host_id 命名与防重名/跨项目抢占、单项目活跃配额（MAX_ACTIVE_PER_PROJECT）；
     - 状态仅落盘在 ephemeral/<host_id>.json（mode='agent'），绝不写入 hosts.toml；
@@ -4920,7 +4930,7 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
                      pool_members: Iterable[str] | None = None) -> int:
     """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。
     本机已登录 Google Drive OAuth 时顺带经纯 Python Drive v3 推 Drive 额度（read_drive_quota，#700/#1239；quiet_drive 不打 Drive 的提示）。
-    活跃数多于看板在线数时提示：平时提示用 `labmon colab launch … attach` 补挂监控；after_stop（`labmon colab stop` 收尾，#675）提示逐个停掉多出来的。"""
+    活跃数多于看板在线数时提示：平时提示用 `labmon colab relay` 补挂监控；after_stop（`labmon colab stop` 收尾，#675）提示逐个停掉多出来的。"""
     from . import client, colab_relay as CR
 
     try:
@@ -5019,7 +5029,7 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
             print(
                 f"[labmon] 提示：当前检测到 {active} 台活跃 Colab 实例，看板仅在线 {online_count} 台；"
                 "若训练已在跑但未接入监控，在本机执行："
-                "labmon colab launch [-s <会话>] attach --pid <PID> [--log <PATH>] --project <项目ID> --host-id <主机> --job <任务ID>"
+                f"{COLAB_RELAY_HINT}"
             )
     return 0
 

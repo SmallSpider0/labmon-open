@@ -3331,6 +3331,7 @@ class EphemeralAgent(LabmonAgent):
         if not self.accel:
             self.accel = auto_accel
         body: Dict[str, Any] = {
+            "kind": "ephemeral",  # 托管 Colab 由供给端预发实例令牌，不走公开注册。
             "project": self.project,
             "host_id": self.host_id,
             "instance_id": self.instance_id,
@@ -3976,7 +3977,7 @@ class EphemeralAgent(LabmonAgent):
 
 
 def build_ephemeral_parser(ap: Optional[argparse.ArgumentParser] = None) -> argparse.ArgumentParser:
-    """构造临时 Agent 统一 worker 模式参数解析器（labmon_agent ephemeral 与 labmon colab launch worker 共用，唯一定义）。"""
+    """构造临时 Agent 统一 worker 模式参数解析器（labmon_agent ephemeral）。"""
     p = ap if ap is not None else argparse.ArgumentParser(
         prog="labmon_agent ephemeral",
         description="在 Colab 等临时实例内以临时出站 Agent 模式运行统一 labmon/worker/",

@@ -2,18 +2,18 @@
 
 [SKILL.md](SKILL.md)「看到某个标签时多做一步」中 Colab 池与 `临时盘`/`限时计费`/`主动上报` 的展开，只写 **Colab 独有差异**；通用流程、`$LABMON_PROJ`/`$LABMON_SHARED`、进度行与告警处置见 [SKILL.md](SKILL.md)、[lists.md](lists.md)、[alerts.md](alerts.md)，接口字段见 [docs/api.md「推模式临时主机」](../../docs/api.md#推模式临时主机与个人-colab-额度213281)。
 
-> **区分两种保活**：Colab 不用集群 **GPU 空载保活**（`ka.sh`）。统一池模式下由池主本机 `labmon colab host` 自动维持**会话/连接保活**；仅第 3 节应急手工模式需本机后台跑 `labmon colab keepalive`。
+> **区分两种保活**：Colab 不用集群 **GPU 空载保活**（`ka.sh`）。统一池模式下由池主本机 `labmon colab host` 自动维持**会话/连接保活**；仅第 3 节旧实例收尾需本机后台跑 `labmon colab keepalive`。
 
 ## Colab 独有红线
 
 - **职责与凭据边界**：`google-colab-cli` 仅负责 Colab 算力运行时（开卡、保活、停卡）；Google Drive 全部能力（目录自动共享/撤权、VM 全自动三段同步、成员本机 `drive ls/push/fetch`）统一走**纯 Python 零外部依赖** Drive-only OAuth（只申请 `https://www.googleapis.com/auth/drive`，绝不申请 Colab 控制权）。看板只可由管理员保存公用桌面 OAuth Client ID，**绝不托管任何人的 `refresh_token`/`access_token`**，也不中转大文件。个人 `refresh_token` 仅保存在各自本机 `~/.config/labmon/drive_oauth.json`（`0600`），**VM 仅在内存消费 15–55 分钟短寿命 `access_token`，严禁注入长期 `refresh_token`**，绝不将任何凭据写入仓库、`monitor.toml`、日志、AI 对话或 Drive。
 - **开卡前已登记、降级先问用户**：正式提交前先 `labmon project push` 并确认已 `labmon login`；无货降级（如 `A100` → `L4`）或回退实验室队列先问用户并同步 `labmon notify send`。
-- **只用短 exec，不空烧 CU**：统一走 `labmon colab host` / `labmon colab launch / keepalive / drive / relay / stop`（均带外层硬超时），**勿裸跑无超时 `colab exec`**（禁 `--timeout 0`）；应急手工模式用完或失败立刻 `labmon colab stop -s <会话>`。
+- **只用短 exec，不空烧 CU**：统一走 `labmon colab host` / `labmon colab keepalive / drive / relay / stop`（均带外层硬超时），**勿裸跑无超时 `colab exec`**（禁 `--timeout 0`）；旧会话核对任务结束、产物交付后再用 `labmon colab stop -s <会话>`。
 - **热盘训练 + 轻推快取 + 大资产 VM 内网直下**：成员本机 `labmon colab drive push` 仅上传轻量源码与配置（自动打包单 `source.tar.gz`，跳过 `.git/`、venv、缓存、密钥与大文件）；**数据集、底座权重与大型预编译包默认投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载或构建并落盘 Drive**，不从成员本机上传。训练读写在容器热盘 `/tmp/labmon/leases/<attempt_id>/`（或手工 `/content/work/`）；不直接 mmap Drive FUSE，不对 Drive 跑 `du`/`find`。热卡环境统一用 `python3 -m venv --system-site-packages .venv` 按项目隔离增量依赖，复用自动注入的 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，禁止默认修改全局 Python 环境。
 
-## 1. 首选主路径：统一 Colab 池（`colab:<池主>` + 池主本机 `labmon colab host`）
+## 1. 托管 Colab 池（`colab:<池主>` + 池主本机 `labmon colab host`）
 
-正式 Colab 实验**首选统一 Colab 池**：所有实验按常规 `labmon queue` 投给 `colab:<池主>`（0 台在线实例即可排队），由池主本机常驻守护 `labmon colab host` 自动按需抢卡、下发统一 `labmon/worker/`、维持会话/连接保活、复用热卡并在空闲超时后两阶段确权释卡。
+所有实验按常规 `labmon queue` 投给 `colab:<池主>`（0 台在线实例即可排队），由池主本机常驻守护 `labmon colab host` 自动按需抢卡、下发统一 `labmon/worker/`、维持会话/连接保活、复用热卡并在空闲超时后两阶段确权释卡。
 
 ### 1.0 多池发现与透明路由（用户说「用 Colab 跑」时）
 
@@ -70,26 +70,22 @@ labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-
 - **4-Pass Seqlock 断点**：写断点前 `.seq` 置奇数，原子替换权重/日志/元数据后再置偶数并更新 `$LABMON_CKPT_DIR/.sync_token`；`push-ckpt` 写不可变 `generations/<gen_id>/` 并提交 `_manifest.json`，中途崩溃旧代完整可读。
 - **成员本机 AI 优先推拉与列表（零中转、不分发池主凭据）**：`labmon colab drive ls colab:<池主> [--project <proj>] [--path <相对子目录>]`、`labmon colab drive push colab:<池主> --project <proj> ./src [--drive projects/variant]`、`labmon colab drive fetch colab:<池主> --project <proj> --job <编号> [--attempt-id <尝试>] --dst ./results`（亦兼容 `labmon colab drive pull --local --pool colab:<池主> --src projects/<proj>/runs/<run> --dst ./results`）。
 
-## 3. 兼容与应急手工模式（临时单次运行 / 调试后一键收编入池）
+## 3. 旧实例保活与收尾
 
-仅用于**尚未部署 `labmon colab host` 的临时单次运行、手工开卡调试或应急补传**；手工会话可随时在 `#/colab` 点「收编」（`POST /api/colab/pools/colab:<池主>/adopt`）一键收编为池热卡。
+旧式 `labmon colab launch` 已停用。池主先运行 `labmon update`，再执行 `labmon colab host install --pool colab:<你的账号>`。新任务按第 1.3 节排队。已有实例继续运行，可在看板查看日志，核对会话和实例编号后再收尾。
 
-1. **查额度与开卡**：`labmon colab sync [--scan-drive --pool-root labmon_pool]` 刷新 CU 与 Drive；`colab new` 分配实例（多实例隔离 `--config`/`-s`/`--host-id`/`--artifact-dir`，并发用 `# labmon: par=N`）。
-2. **拉料、拉起 worker、会话/连接保活与应急 `push-out` 收尾**（统一池租约 `LABMON_OUT_DIR` 为与 `work/` 平级的 `out/` 而非默认 `<base-dir>/output`，应急手工补传须显式传 `--out-dir <租约out目录>`、`--log <日志路径>` 与 `--attempt-id <attempt_id>`）：
+旧实例会话/连接保活、等待、应急补传与停止示例（统一池租约 `LABMON_OUT_DIR` 为与 `work/` 平级的 `out/` 而非默认 `<base-dir>/output`，应急补传须显式传 `--out-dir <租约out目录>`、`--log <日志路径>` 与 `--attempt-id <attempt_id>`）：
    ```bash
-   labmon colab drive pull -s session-1 --pool-root labmon_pool --user alice --src labmon_pool/users/alice/projects/demo-paper --dst /content/work --ckpt-remote labmon_pool/users/alice/projects/demo-paper/checkpoints --ckpt-dir /content/work/checkpoints --extract
-   labmon colab launch -s session-1 --cwd /content/work worker --project demo-paper --host-id colab-l4-01 --root /content/work --jobs /content/work/jobs.txt --ckpt-dir /content/work/checkpoints --artifact-dir drive:labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0 --keep-vm --handover-grace 600
    labmon colab keepalive -s session-1 --pid <PID> --project demo-paper --host-id colab-l4-01   # 后台：每 5m 保活、每 15m 同步 CU
    labmon wait --project demo-paper --job exp1_s0
    labmon colab drive push-out -s session-1 --pool-root labmon_pool --user alice --run-id <instance_id> --attempt-id <attempt_id> --base-dir /content/work --out-dir <租约out目录> --log <日志路径> --ckpt-dir /content/work/checkpoints --dst-remote labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0
    labmon colab stop -s session-1 --host-id colab-l4-01 --instance-id <instance_id>
    ```
-   - 调试留盘 `--fail-grace 900`，自动释放 `--unassign`，清理记录 `labmon colab cleanup <host_id> | --project <id> | --all`，`wss://` 报 403 立刻 `colab stop`。
-3. **纯单进程 / 无公网兜底**：补挂单进程用 `labmon colab launch -s <会话> attach --pid <PID> --log /tmp/train.log --project <id> --host-id <hid> --job <名> [--unassign]`；纯内网用 `labmon colab launch -s <会话> -- <裸命令>` 配本机后台 `labmon colab relay ... --stop-vm`（自带短 exec 无需 `keepalive`）。
+已结束的记录用 `labmon colab cleanup <host_id>` 清理。已有单进程可用 `labmon colab relay -s <会话> --pid <PID> --project <id> --job <名>` 中继。
 
 ## 附录 A：空闲自动刷新 CU 摘要（仅未装 `colab host` 时按需）
 
-已安装 `labmon colab host` 会自动同步 CU 与 Drive，无需另配定时任务。仅手工模式且用户同意后，可配空闲 15 分钟定时 `labmon colab sync`：macOS `launchd` 的 `PATH` 须含 `/usr/sbin:/sbin`（感知系统代理，可传 `--colab-bin`）；Linux `cron` 设代理变量；Windows 用 `schtasks`。
+已安装 `labmon colab host` 会自动同步 CU 与 Drive，无需另配定时任务。仅旧实例收尾且用户同意后，可配空闲 15 分钟定时 `labmon colab sync`：macOS `launchd` 的 `PATH` 须含 `/usr/sbin:/sbin`（感知系统代理，可传 `--colab-bin`）；Linux `cron` 设代理变量；Windows 用 `schtasks`。
 
 ## 附录 B：浏览器 Notebook 兜底接入
 

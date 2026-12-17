@@ -47,7 +47,7 @@
     labmon project push|pull [-c monitor.toml]               推送配置到看板（首次登记，每篇论文或每个研究课题一个项目）/ 拉回看板配置
     labmon project push --admin [-c monitor.toml]            改了 [[hosts]]、[[queues]] 时：用 labmon login --admin 建的管理员令牌推
     labmon project archive|restore <项目 id>                 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回（见 projects.py）
-    labmon colab pools [--json] [--all] | launch|keepalive|stop|drive|sync|cleanup|relay [...]  个人/池 Colab 自助命令：只读列出本人可用 Colab 池、脱离启动并核对上线、短 exec 会话/连接保活、停实例收尾（colab_launch.py）、
+    labmon colab pools [--json] [--all] | host|keepalive|stop|drive|sync|cleanup|relay [...]  个人/池 Colab 自助命令：只读列出本人可用 Colab 池、托管供给端、短 exec 会话/连接保活、停实例收尾（colab_launch.py）、
                                                              纯 Python Google Drive v3 同步与断点协议（colab_drive.py）、同步 CU 摘要、清理已结束记录、纯内网本机侧中继上报（colab_relay.py）
 
 只在看板服务那台机器上用的（管的是那台机器上的状态与秘密，不经接口）：
@@ -1156,7 +1156,7 @@ def cmd_notify(argv: list[str]) -> int:
 
 def cmd_colab(argv: list[str]) -> int:
     """labmon colab sync / drive / cleanup / relay / launch / keepalive / stop：Colab 自助命令（同步 CU 摘要、纯 Python Google Drive v3 同步、
-    清理已结束记录、本机侧中继上报、经短 colab exec 脱离启动并核对上线、低频保活、停实例收尾，#675/#1172）。"""
+    清理已结束记录、本机侧中继上报、供给端守护、低频保活、停实例收尾，#675/#1172）。"""
     from . import colab_drive as CD
     from . import colab_host as CH
     from . import colab_launch as CL
@@ -1164,8 +1164,8 @@ def cmd_colab(argv: list[str]) -> int:
     from . import ephemeral as EP
     from . import labmon_ephemeral as LE
 
-    if argv[:1] == ["launch"] and not {"-h", "--help"} & set(CL.split_launch_argv(argv[1:])[0]):
-        return CL.launch_cli(argv[1:])           # 子命令之后的参数原样交给远端 labmon_ephemeral，不经这里的解析器
+    if argv[:1] == ["launch"]:
+        return CL.launch_cli(argv[1:])
     if argv[:1] == ["drive-login"]:
         from . import drive_oauth as DO
         return DO.drive_login_cli(argv[1:])
@@ -1182,7 +1182,7 @@ def cmd_colab(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="labmon colab", description="个人 Google Colab 自助命令（绝不向看板上传 Google 凭据）")
     sub = ap.add_subparsers(dest="sub", required=True)
     sub.add_parser("launch", add_help=False,
-                   help="经短 colab exec 在远端脱离 kernel 启动统一 worker 或 attach 补挂并核对心跳上线（或 -- 裸启动给 relay 用）")
+                   help="旧式手动开卡已停用，查看托管池迁移步骤")
     sub.add_parser("drive-login", add_help=False, help="纯 Python Google Drive OAuth 登录（仅申请 Drive 权限，凭据仅存本机 0600 文件）")
     sub.add_parser("drive-status", add_help=False, help="查看本机 Google Drive OAuth 客户端来源与登录态（零明文）")
     sub.add_parser("drive-setup", add_help=False, help="体检本机纯 Python Drive OAuth 共享与自动同步配置")
@@ -1230,8 +1230,6 @@ def cmd_colab(argv: list[str]) -> int:
     rp.add_argument("--stop-vm", action="store_true", help="目标自然退出后也在本机执行 `colab stop` 释放实例（收到看板远程停止时一律释放）")
     rp.add_argument("--probe-timeout", type=float, default=CR.DEFAULT_PROBE_TIMEOUT, help="单次远端探测超时秒数（同步透传给 `colab exec --timeout`，默认 30；首轮至少 45）")
     rp.add_argument("--max-probe-fails", type=int, default=CR.DEFAULT_MAX_PROBE_FAILS, help="远端连续探测失败达到此次数后退出中继（退出码 3，设 0 不限次，默认 10）")
-    if argv[:1] == ["launch"]:
-        return CL.launch_cli(["--help"])
     a = ap.parse_args(argv)
     if a.sub == "pools":
         return _cmd_colab_pools(as_json=a.json, show_all=a.show_all)

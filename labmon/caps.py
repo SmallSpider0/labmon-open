@@ -1096,7 +1096,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         lambda c, _rt: (
             (True, "")
             if c.runner == "worker"
-            else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED 与硬件自省环境变量；需统一队列与环境变量请改用 `labmon colab launch worker`")
+            else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED 与硬件自省环境变量；需统一队列与环境变量请改用 `labmon queue new colab:<池主> jobs.txt`")
         ),
     ),
     "colab_drive_share": FeatureSpec(

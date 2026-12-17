@@ -10,11 +10,11 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 > **两种保活严格区分（不混称）**：
 > - **GPU 空载保活**：集群平台防空闲回收的 CUDA 空载占位（由 worker 与 `ka.sh` 自动管，实验会话绝不碰）；
-> - **会话/连接保活**：Colab 统一池模式下由池主本机 `labmon colab host` 自动维持；仅应急手工模式需本机后台跑 `labmon colab keepalive` 定时发短 exec 防 kernel 闲置回收。
+> - **会话/连接保活**：Colab 统一池模式下由池主本机 `labmon colab host` 自动维持；仅在跑的旧实例需本机后台跑 `labmon colab keepalive` 定时发短 exec 防 kernel 闲置回收。
 
 ## 红线
 
-- **正式实验一律经 labmon 排队**：耗时训练、评测、批处理一律走 `labmon queue` 排队（含统一 Colab 池 `colab:<池主>`；仅应急单次手工调试才用 `labmon colab launch worker`）、`labmon wait` 盯，个人本机与免 SSH 固定机同样如此。仅秒级短命令（单测、lint、快速调试）可直接本地跑。异常不私自绕开；遇工具缺陷或被迫绕过，处置完当次顺手补报 `labmon report`（见「主动提报」）。
+- **正式实验一律经 labmon 排队**：耗时训练、评测、批处理一律走 `labmon queue` 排队（含统一 Colab 池 `colab:<池主>`）、`labmon wait` 盯，个人本机与免 SSH 固定机同样如此。仅秒级短命令（单测、lint、快速调试）可直接本地跑。异常不私自绕开；遇工具缺陷或被迫绕过，处置完当次顺手补报 `labmon report`（见「主动提报」）。
 - **不逃 CPU 记账**：耗核任务不写 `cpus=0`（只给几乎不占核的监督/等待脚本）；代码按 `$LABMON_CPUS` 限制线程与多进程数。
 - **不 SSH kill 任务、不碰 GPU 空载保活**：中止在跑任务只用 `labmon queue kill`；绝不自行 `ka.sh start/stop` 或 kill **GPU 空载保活**进程。
 - **不手改队列文件**：新建清单与 `.env`、调 `par`、增删行、重跑失败及共享清单冻结认领 `--force` 处置一律走 `labmon queue new / par / add / rm / retry`（[lists.md「命令」](lists.md#命令)），不手改 `.txt`/`.env`、不手删 `.failed`。
@@ -100,11 +100,11 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 | `借自 <人>` / `借来` | 借还由用户在看板定；与共有池同共享盘且无特殊硬件/多卡要求时，**默认投给 `pool[:<id>]` 并调大 `par`，不另建借用机单机直投清单**（借用机自动代领、归还零搬迁）；仅异盘、独有硬件或需 `gang=`/`--gpus` 时单投；对方 **GPU 空载保活**由 worker 处理。 |
 | `个人` / `个人·共享` | 仅机主及授权成员可用，机主非抢占优先；防卡顿可配 `--cpu-quota`/`--mem-quota`/`--vram-quota`；私有本机原地直跑需 `--allow-outside-root`。 |
 | `限时归还` / `外租限时` / `外租` | 长任务必写 `est_min=` 触发截止准入；到期前提前回传核对产物；续租用 `labmon host edit --until`，退租先 `worker rm` 再 `host return`。 |
-| `限时计费` | 按时/CU 计费且有 24h 上限；**首选投给统一 Colab 池 `colab:<池主>`**。用户说「用 Colab 跑」时先静默执行 `labmon colab pools --json`（人类阅读 `labmon colab pools`）查看可用池（重点看 `drive_sync_ready` 与 `my_drive`）、待接受邀请与本人共享目录（若有未接受邀请，提醒用户本人在看板 `#/colab` 确认 Google 邮箱接受；加入后自动发现 `my_drive.folder_id`，不手抄目录 ID）：1 池直投并回报现状；多池按线索唯一匹配或按 `labmon queue ls` 沿用本项目已有池并提示可切；多池首次使用一次列状态并推荐在线、余额足、排队少的池请用户确认（完整细则见 [colab.md](colab.md#10-多池发现与透明路由用户说用-colab-跑时)）。成员 AI 主流程为先确保本机已完成一次 `labmon colab drive-login`（纯 Python Drive-only 授权，自动拉取看板团队桌面 OAuth 客户端，零外部同步依赖）→ `labmon colab drive push`（仅轻量源码与配置；数据集/底座权重等大资产默认投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载落盘 Drive；热卡增量依赖用 `python3 -m venv --system-site-packages .venv` 复用自动注入的 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，不改全局 Python）→ `labmon queue new/add colab:<池主> jobs.txt --project <id>`（行尾支持 `gpu=`/`high_mem=`/`timeout_min=`/`max_cu=` 与 `drive=<相对子目录>`/`drive=none`/`pull=none`；`queue kill` 默认保卡停单，加 `--release` 才停止并释卡）→ `labmon wait`（自动等产物与完整日志交付并打印 `fetch_command`）→ `labmon colab drive fetch`（查看目录可用 `labmon colab drive ls`）。成员无需装 `google-colab-cli` 或启动供给端；池主通过 `labmon colab drive-login` + `labmon colab drive-setup` 一步同时打通目录共享与远端 VM 全自动三段同步（绝不向远端 VM 下发宽权限 Colab 登录令牌）。应急手工模式最后一条带 `--unassign`（或 `--unassign-delay`），不用即 `labmon colab stop` 止损（[colab.md](colab.md)）。 |
+| `限时计费` | 按时/CU 计费且有 24h 上限；**新任务投给托管 Colab 池 `colab:<池主>`**。用户说「用 Colab 跑」时先静默执行 `labmon colab pools --json`（人类阅读 `labmon colab pools`）查看可用池（重点看 `drive_sync_ready` 与 `my_drive`）、待接受邀请与本人共享目录（若有未接受邀请，提醒用户本人在看板 `#/colab` 确认 Google 邮箱接受；加入后自动发现 `my_drive.folder_id`，不手抄目录 ID）：1 池直投并回报现状；多池按线索唯一匹配或按 `labmon queue ls` 沿用本项目已有池并提示可切；多池首次使用一次列状态并推荐在线、余额足、排队少的池请用户确认（完整细则见 [colab.md](colab.md#10-多池发现与透明路由用户说用-colab-跑时)）。成员 AI 主流程为先确保本机已完成一次 `labmon colab drive-login`（纯 Python Drive-only 授权，自动拉取看板团队桌面 OAuth 客户端，零外部同步依赖）→ `labmon colab drive push`（仅轻量源码与配置；数据集/底座权重等大资产默认投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载落盘 Drive；热卡增量依赖用 `python3 -m venv --system-site-packages .venv` 复用自动注入的 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，不改全局 Python）→ `labmon queue new/add colab:<池主> jobs.txt --project <id>`（行尾支持 `gpu=`/`high_mem=`/`timeout_min=`/`max_cu=` 与 `drive=<相对子目录>`/`drive=none`/`pull=none`；`queue kill` 默认保卡停单，加 `--release` 才停止并释卡）→ `labmon wait`（自动等产物与完整日志交付并打印 `fetch_command`）→ `labmon colab drive fetch`（查看目录可用 `labmon colab drive ls`）。成员无需装 `google-colab-cli` 或启动供给端；池主通过 `labmon colab drive-login` + `labmon colab drive-setup` 一步同时打通目录共享与远端 VM 全自动三段同步（绝不向远端 VM 下发宽权限 Colab 登录令牌）。旧实例核对任务结束和产物交付后再用 `labmon colab stop` 收尾（[colab.md](colab.md)）。 |
 | `本机盘` | 独立工作盘，`$LABMON_SHARED=""`；先 `project init`（WSL2 放 ext4 禁 `/mnt/c`）；支持跨机 `after=`/`afterany=`，不支持 `gang=`、`domain`、算力池与跨盘搬登记；`disk_low:` 先 `worker clean`。 |
 | `临时盘` | 实例释放即清本地盘；Colab 池自动同步就绪时由供给端自动检测 `.sync_token` 增量回传断点（长任务 >30m 脚本每 25m 写稳定偶数代断点）并在结束后自动回传产物与完整日志，正常上传不报抢救，同步失败进入限时抢救期间勿删目录或重提（[colab.md](colab.md)）。 |
 | `客户端直连` | 本机客户端主动连接看板（无需开放 SSH 端口）；看日志用 `labmon queue log`，轮换令牌用 `labmon host token --rotate`；文件按已有同步入口进出。 |
-| `主动上报` | 备用监控模式（Notebook `track()`/`attach`/`relay`），无 worker；正式跑 Colab 优先走统一 Colab 池 `colab:<池主>`（`labmon queue` 排队 + 池主本机 `labmon colab host`），仅应急手工模式用 `labmon colab launch worker` + `labmon colab keepalive`（[colab.md](colab.md)）。 |
+| `主动上报` | 备用监控模式（Notebook `track()`/`attach`/`relay`），无 worker；Colab 新任务统一走统一 Colab 池 `colab:<池主>`（`labmon queue` 排队 + 池主本机 `labmon colab host`），旧实例按 [colab.md](colab.md) 保活与收尾。 |
 | `Windows` | 原生 PowerShell 经 `labmon queue` 跑，不切 WSL2；Python `subprocess` 先 `shutil.which("labmon")`；PowerShell 5.1 不用 `&&`（[lists.md](lists.md#清单行)）。 |
 | `Mac MPS` / `macOS` | 默认留 2 核给桌面；Apple Silicon 单卡互斥并导出 `LABMON_ACCEL=mps`；隔离副本可用 `git worktree add --detach` 或 `cp -cR`。 |
 | `TPU` / `纯 CPU` | `纯 CPU` 仅跑 `gpus=0`；`TPU` 按框架选设备，均守 `$LABMON_CPUS` 上限。 |

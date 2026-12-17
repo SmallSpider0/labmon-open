@@ -640,7 +640,7 @@ class ServeApiMatrixTest(MediumTest):
             ("/api/report", {"title": "t", "evidence": "e", "project": "p-alice"}, {"anon": 401, "alice": 201, "alice_ro": 403, "bob": 403, "admin": 201, "admin_ro": 403}),
             ("/api/notify/send", {"project": "p-alice", "message": "hi"}, p_own),
             ("/api/ephemeral/push", {"project": "p-alice"}, p_own),
-            ("/api/ephemeral/register", {"project": "p-alice"}, p_own),
+            ("/api/ephemeral/register", {"kind": "custom", "project": "p-alice"}, p_own),
             ("/api/ephemeral/colab", {"enabled": True}, {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 200, "admin": 200, "admin_ro": 403}),
             ("/api/ephemeral/cleanup", {"project": "p-alice"}, p_own),
             ("/api/ephemeral/eph-1/stop", {}, p_own),

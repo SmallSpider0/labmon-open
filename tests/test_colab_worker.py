@@ -7,7 +7,7 @@
    经 AgentLink + worker/ops.py 推队列（par=2、after=、$LABMON_PROJ）、查状态、看日志、drain、单任务终止、retry →
    跑完自动收尾释放与令牌吊销；
 3. 临时实例生命周期：--fail-grace 保修、--keep-vm 交棒、远程停止秒级唤醒长轮询触发 unassign()；
-4. labmon colab launch worker 离线 kernel 端到端下发 zipapp、核对 LABMON_ONLINE 与 S8 落盘提示；
+4. 通用临时 Agent 注册与旧实例令牌保护；
 5. 多用户隔离、双序视图防串缓存、主备租约 409、S7 gpu_idle 收紧、24h lease_deadline 与跨主机 deps_board。
 """
 from __future__ import annotations
@@ -656,54 +656,6 @@ class TestColabLifecycleAndRemoteStop(LargeTest):
         self.assertTrue(unassigned)
 
 
-class TestColabLaunchWorkerCLI(LargeTest):
-    """4. labmon colab launch worker 离线 kernel 端到端下发 zipapp、核对 LABMON_ONLINE 与 S8 落盘提示。"""
-
-    def setUp(self):
-        self.tmp, self.hosts = _isolated(self)
-        FX.add_account("boss", "admin", "cli", person="BOSS")
-        FX.add_account("alice", "user", "boss", person="ALICE")
-        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "A"\n', {}, None, owner="alice")
-        self.srv = FX.board(self, scopes=("read", "project"), name="alice", role="user")
-        self.base_url = f"http://127.0.0.1:{self.srv.server_address[1]}"
-
-    def test_colab_launch_worker_ships_zipapp_and_verifies_online(self):
-        remote_dir = self.tmp / "remote-colab"
-        jobs_f = self.tmp / "launch_jobs.txt"
-        jobs_f.write_text(f"lj1 | {sys.executable} -c \"import time; time.sleep(0.15); print('lj1')\"  # gpus=0\n", encoding="utf-8")
-        log_f = remote_dir / "launch.log"
-
-        out_buf, err_buf = io.StringIO(), io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(EP, "sync_colab_usage", return_value=0), \
-             mock.patch.dict(os.environ, {"LABMON_URL": self.base_url}), \
-             mock.patch.object(CL, "FIRST_CHECK_S", 0.2), \
-             mock.patch.object(CL, "CHECK_EVERY_S", 0.2), \
-             redirect_stdout(out_buf), redirect_stderr(err_buf):
-            rc = CL.launch_cli([
-                "--log", str(log_f),
-                "--wait", "20",
-                "worker",
-                "--project", "proj-a",
-                "--host-id", "colab-launch-w1",
-                "--worker-dir", str(remote_dir / "w1"),
-                "--jobs", str(jobs_f),
-                "--artifact-dir", "/content/local-out",
-                "--interval", "1",
-                "--worker-tick", "0.3",
-                "--unassign",
-            ], runner=FX.colab_kernel)
-        self.assertEqual(rc, 0, f"stdout={out_buf.getvalue()}\nstderr={err_buf.getvalue()}")
-        self.assertIn("已在看板上线", out_buf.getvalue())
-        self.assertIn("容器本地盘", out_buf.getvalue())
-        self.assertIn("labmon queue ls", out_buf.getvalue())
-        # 等待远端自动跑完并收尾释放，防止孤儿进程残留
-        self.assertTrue(_wait_until(
-            lambda: bool(EP._file("colab-launch-w1").is_file() and json.loads(EP._file("colab-launch-w1").read_text("utf-8")).get("released")),
-            timeout=20,
-        ))
-
-
 class TestColabWorkerPermissionsAndUpstream(LargeTest):
     """5. 多用户隔离、双序视图防串缓存、主备租约 409、S7 gpu_idle 收紧、24h deadline 与跨主机 deps_board。"""
 
@@ -726,21 +678,21 @@ class TestColabWorkerPermissionsAndUpstream(LargeTest):
     def test_permissions_standby_and_dual_order_view_isolation(self):
         # 1. bob 不能为 alice 的 proj-a 注册临时 Agent（403）
         st_b, _ = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
         }, token=self.bob_tok)
         self.assertEqual(st_b, 403)
 
         # 2. 备用租约下注册返回 409 standby
         with mock.patch.object(LS, "primary", return_value=False):
             st_sb, sb_body = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-                "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
+                "kind": "ephemeral", "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
             }, token=self.alice_tok)
             self.assertEqual(st_sb, 409)
             self.assertTrue(sb_body.get("standby"))
 
         # 3. alice 正常注册 proj-a 临时 Agent
         st_ok, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
             "accel": "A100", "cu_rate": 11.77,
             "started_at": time.time() - 23 * 3600,   # 距 24h 上限仅剩 1 小时 → 触发 host_expiring
         }, token=self.alice_tok)
@@ -890,7 +842,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
     def test_heartbeat_ttl_expired_agent_can_resync_and_recover(self):
         # 注册临时 Agent
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-ttl-rec", "instance_id": "inst-rec-1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-ttl-rec", "instance_id": "inst-rec-1",
             "ttl_s": 90,
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
@@ -932,7 +884,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
 
         # 实例被新 instance_id 接替后，旧令牌必须返回 401
         st3, reg_new = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-ttl-rec", "instance_id": "inst-rec-2",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-ttl-rec", "instance_id": "inst-rec-2",
         }, token=self.alice_tok)
         self.assertEqual(st3, 200, reg_new)
         st_old, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=ag_tok)
@@ -1029,7 +981,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         from labmon import store as ST
 
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-cu-1", "instance_id": "inst-cu-1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-cu-1", "instance_id": "inst-cu-1",
             "accel": "A100", "cu_rate": 11.77,
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
@@ -1073,226 +1025,15 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         rates = EP.spec_cu_rates(now)
         self.assertTrue(any(abs(v - 11.77) < 0.01 for v in rates.values()), f"spec_cu_rates 未包含 11.77：{rates}")
 
-    def test_colab_launch_worker_with_preissued_agent_token_only(self):
-        # 预颁发临时 Agent 令牌
-        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-pretok-1", "instance_id": "inst-pretok-1",
-        }, token=self.alice_tok)
-        self.assertEqual(st, 200, reg)
-        pre_tok = reg["agent_token"]
-
-        seen_payloads: list[dict] = []
-        orig_exec = CL.CR.exec_remote
-
-        def _spy_exec(run, exe, fn_name, payload, **kw):
-            if fn_name == "launch_detached":
-                seen_payloads.append(dict(payload))
-            return orig_exec(run, exe, fn_name, payload, **kw)
-
-        remote_dir = self.tmp / "remote-pretok"
-        jobs_f = self.tmp / "pretok_jobs.txt"
-        jobs_f.write_text(f"pt1 | {sys.executable} -c \"import time; time.sleep(0.4); print('pt1')\"  # gpus=0\n", encoding="utf-8")
-        log_f = remote_dir / "pretok.log"
-
-        out_buf, err_buf = io.StringIO(), io.StringIO()
-        # 彻底清空本机 LABMON_TOKEN / LABMON_AGENT_TOKEN，只传 --agent-token
-        clean_env = {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(EP, "sync_colab_usage", return_value=0), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=_spy_exec), \
-             mock.patch.dict(os.environ, clean_env), \
-             mock.patch.object(CL, "FIRST_CHECK_S", 0.4), \
-             mock.patch.object(CL, "CHECK_EVERY_S", 0.4), \
-             redirect_stdout(out_buf), redirect_stderr(err_buf):
-            rc = CL.launch_cli([
-                "--log", str(log_f),
-                "--wait", "20",
-                "worker",
-                "--project", "proj-a",
-                "--host-id", "colab-pretok-1",
-                "--instance-id", "inst-pretok-1",
-                "--agent-token", pre_tok,
-                "--worker-dir", str(remote_dir / "w-pretok"),
-                "--jobs", str(jobs_f),
-                "--interval", "1",
-                "--worker-tick", "0.3",
-                "--unassign",
-            ], runner=FX.colab_kernel)
-        self.assertEqual(rc, 0, f"stdout={out_buf.getvalue()}\nstderr={err_buf.getvalue()}")
-        self.assertIn("已在看板上线", out_buf.getvalue())
-        self.assertTrue(seen_payloads)
-        # 令牌必须仅走环境变量 LABMON_AGENT_TOKEN，绝不出现在远端命令行参数里
-        self.assertEqual(seen_payloads[0]["env"].get("LABMON_AGENT_TOKEN"), pre_tok)
-        self.assertNotIn("LABMON_TOKEN", seen_payloads[0]["env"])
-        self.assertNotIn(pre_tok, seen_payloads[0]["argv"])
-        self.assertTrue(_wait_until(
-            lambda: bool(EP._file("colab-pretok-1").is_file() and json.loads(EP._file("colab-pretok-1").read_text("utf-8")).get("released")),
-            timeout=20,
-        ))
-
-    def test_colab_launch_worker_auto_preregisters_with_client_token_e2e(self):
-        """#851 真实上游集成测试：仅本机 client.token（清空 LABMON_TOKEN/LABMON_AGENT_TOKEN）时，
-        colab launch worker 自动由本机预换单实例受限 agent_token，长期令牌不离本机，instance_id 两端一致，远端真实上线并释放。"""
-        from labmon import client
-
-        tok_file = client.token_file()
-        tok_file.parent.mkdir(parents=True, exist_ok=True)
-        tok_file.write_text(self.alice_tok + "\n", encoding="utf-8")
-
-        seen_payloads: list[dict] = []
-        orig_exec = CL.CR.exec_remote
-
-        def _spy_exec(run, exe, fn_name, payload, **kw):
-            if fn_name == "launch_detached":
-                seen_payloads.append(dict(payload))
-            return orig_exec(run, exe, fn_name, payload, **kw)
-
-        remote_dir = self.tmp / "remote-auto-pre"
-        jobs_f = self.tmp / "auto_pre_jobs.txt"
-        jobs_f.write_text(f"ap1 | {sys.executable} -c \"import time; time.sleep(0.4); print('ap1')\"  # gpus=0\n", encoding="utf-8")
-        log_f = remote_dir / "auto-pre.log"
-
-        out_buf, err_buf = io.StringIO(), io.StringIO()
-        clean_env = {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(EP, "sync_colab_usage", return_value=0), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=_spy_exec), \
-             mock.patch.dict(os.environ, clean_env), \
-             mock.patch.object(CL, "FIRST_CHECK_S", 0.4), \
-             mock.patch.object(CL, "CHECK_EVERY_S", 0.4), \
-             redirect_stdout(out_buf), redirect_stderr(err_buf):
-            rc = CL.launch_cli([
-                "--log", str(log_f),
-                "--wait", "20",
-                "worker",
-                "--project", "proj-a",
-                "--host-id", "colab-auto-1",
-                "--worker-dir", str(remote_dir / "w-auto"),
-                "--jobs", str(jobs_f),
-                "--interval", "1",
-                "--worker-tick", "0.3",
-                "--unassign",
-            ], runner=FX.colab_kernel)
-        self.assertEqual(rc, 0, f"stdout={out_buf.getvalue()}\nstderr={err_buf.getvalue()}")
-        self.assertIn("已在看板上线", out_buf.getvalue())
-        self.assertIn("长期令牌未离开本机", out_buf.getvalue())
-        self._assert_preregistered_worker_release(seen_payloads, log_f)
-
-    def _assert_preregistered_worker_release(self, seen_payloads, log_f):
-        self.assertTrue(seen_payloads)
-        env_sent = seen_payloads[0]["env"]
-        argv_sent = seen_payloads[0]["argv"]
-        ag_tok = env_sent.get("LABMON_AGENT_TOKEN") or ""
-        self.assertTrue(ag_tok.startswith("lma_"), f"应下发临时受限 lma_ 令牌：{env_sent}")
-        self.assertNotIn("LABMON_TOKEN", env_sent)
-        self.assertNotIn(self.alice_tok, " ".join(argv_sent))
-        self.assertNotIn(ag_tok, " ".join(argv_sent))
-        self.assertNotIn(self.alice_tok, json.dumps(env_sent))
-        self.assertIn("--instance-id", argv_sent)
-        passed_iid = argv_sent[argv_sent.index("--instance-id") + 1]
-        self.assertTrue(_wait_until(
-            lambda: bool(EP._file("colab-auto-1").is_file() and json.loads(EP._file("colab-auto-1").read_text("utf-8")).get("released")),
-            timeout=20,
-        ))
-        rec = json.loads(EP._file("colab-auto-1").read_text("utf-8"))
-        self.assertEqual(rec["instance_id"], passed_iid)
-        log_txt = log_f.read_text(encoding="utf-8")
-        self.assertIn(f"instance_id={passed_iid}", log_txt)
-        self.assertNotIn(self.alice_tok, log_txt)
-        self.assertNotIn(ag_tok, log_txt)
-        # 释放后临时令牌已吊销，本机长期 client.token 仍可用
-        st_rev, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=ag_tok)
-        self.assertEqual(st_rev, 401)
-        st_me, _ = _http_json(f"{self.base_url}/api/me", method="GET", token=self.alice_tok)
-        self.assertEqual(st_me, 200)
-
-    def test_colab_launch_worker_auto_prereg_rollback_on_spawn_exit_timeout(self):
-        """#851：本机自动预注册后若远端拉起失败、上线前退出或等待超时，必须自动吊销临时令牌并清理幽灵主机，且不误伤并发新实例。"""
-        from labmon import client
-
-        tok_file = client.token_file()
-        tok_file.parent.mkdir(parents=True, exist_ok=True)
-        tok_file.write_text(self.alice_tok + "\n", encoding="utf-8")
-        clean_env = {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}
-
-        # 场景 A：launch_detached 抛 ProbeError -> 立刻回滚吊销令牌并删掉幽灵记录
-        captured_toks: list[str] = []
-
-        def _fail_spawn(run, exe, fn_name, payload, **kw):
-            captured_toks.append(payload["env"]["LABMON_AGENT_TOKEN"])
-            raise CL.CR.ProbeError("wss 403")
-
-        err_a = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=_fail_spawn), \
-             mock.patch.dict(os.environ, clean_env), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err_a):
-            rc_a = CL.launch_cli(["worker", "--project", "proj-a", "--host-id", "colab-rb-spawn"], runner=lambda *a: (0, "", ""))
-        self.assertEqual(rc_a, 3)
-        self.assertIn("已撤销 colab-rb-spawn 的本次预注册", err_a.getvalue())
-        self.assertFalse(EP._file("colab-rb-spawn").exists(), "启动失败回滚后看板不应留幽灵记录")
-        st_a, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=captured_toks[-1])
-        self.assertEqual(st_a, 401)
-
-        # 场景 B：远端进程在上线前即退出 -> 回滚吊销并清理
-        def _exit_before_online(run, exe, fn_name, payload, **kw):
-            if fn_name == "launch_detached":
-                captured_toks.append(payload["env"]["LABMON_AGENT_TOKEN"])
-                return {"pid": 99999, "starttime": 1, "log": "/tmp/x.log"}
-            return {"alive": False, "online": False, "tail": "boom"}
-
-        err_b = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=_exit_before_online), \
-             mock.patch.dict(os.environ, clean_env), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err_b):
-            rc_b = CL.launch_cli(["--wait", "5", "worker", "--project", "proj-a", "--host-id", "colab-rb-exit"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
-        self.assertEqual(rc_b, 3)
-        self.assertIn("已撤销 colab-rb-exit 的本次预注册", err_b.getvalue())
-        self.assertFalse(EP._file("colab-rb-exit").exists())
-        st_b, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=captured_toks[-1])
-        self.assertEqual(st_b, 401)
-
-        self._assert_late_start_rejected(clean_env, captured_toks)
-        self._assert_rollback_spares_replacement(clean_env)
-
-    def _assert_late_start_rejected(self, clean_env, captured_toks):
-        # 场景 C：等满 --wait 超时未上线 -> 回滚吊销，且远端滞后用该已吊销令牌启动时收到 401 绝不拉起本地 worker
-        def _timeout_alive(run, exe, fn_name, payload, **kw):
-            if fn_name == "launch_detached":
-                captured_toks.append(payload["env"]["LABMON_AGENT_TOKEN"])
-                return {"pid": 88888, "starttime": 2, "log": "/tmp/t.log"}
-            return {"alive": True, "online": False, "tail": "connecting..."}
-
-        err_c = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=_timeout_alive), \
-             mock.patch.dict(os.environ, clean_env), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err_c):
-            rc_c = CL.launch_cli(["--wait", "0", "worker", "--project", "proj-a", "--host-id", "colab-rb-to"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
-        self.assertEqual(rc_c, 3)
-        self.assertIn("已撤销 colab-rb-to 的本次预注册", err_c.getvalue())
-        self.assertNotIn("会继续重试上报", err_c.getvalue())
-        self.assertFalse(EP._file("colab-rb-to").exists())
-        revoked_tok = captured_toks[-1]
-        late_ag = LA.EphemeralAgent(
-            urls=[self.base_url], project="proj-a", host_id="colab-rb-to",
-            token="", agent_token=revoked_tok, worker_dir=str(self.tmp / "w-late-401"),
-        )
-        with mock.patch.object(late_ag, "start_local_worker", side_effect=AssertionError("401 不应拉起本地 worker")):
-            self.assertEqual(
-                FX.run_with_timeout(self, late_ag.run_ephemeral, timeout=20.0, on_timeout=late_ag.stop, label="late_ag run_ephemeral"),
-                2,
-            )
-
-    def _assert_rollback_spares_replacement(self, clean_env):
+    def test_rollback_spares_replacement(self):
+        clean_env = {"LABMON_URL": self.base_url, "LABMON_TOKEN": self.alice_tok}
         # 场景 D：并发新实例接替同名主机后，旧实例回滚绝不误删新实例记录或吊销新令牌
         st1, r1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-rb-race", "instance_id": "inst-old",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-rb-race", "instance_id": "inst-old",
         }, token=self.alice_tok)
         self.assertEqual(st1, 200, r1)
         st2, r2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-rb-race", "instance_id": "inst-new",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-rb-race", "instance_id": "inst-new",
         }, token=self.alice_tok)
         self.assertEqual(st2, 200, r2)
         with mock.patch.dict(os.environ, clean_env):
@@ -1316,7 +1057,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         boot_4h_ago = round(now - 4 * 3600, 3)
 
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-pre-pause", "instance_id": "inst-pre-p1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-pre-pause", "instance_id": "inst-pre-p1",
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
         pre_rec = json.loads(EP._file("colab-pre-pause").read_text("utf-8"))
@@ -1366,7 +1107,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
 
         # 场景 1：前 2 次同步分别遇 URLError 与 HTTP 503，第 3 次恢复 200 后才允许拉起 worker，且此时已落盘含 pause 的 sched.json
         st1, reg1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-pre-5xx", "instance_id": "inst-pre-5xx",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-pre-5xx", "instance_id": "inst-pre-5xx",
         }, token=self.alice_tok)
         self.assertEqual(st1, 200, reg1)
         wdir1 = self.tmp / "w-pre-5xx"
@@ -1414,7 +1155,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
     def _assert_revocation_blocks_start(self):
         # 场景 2：启动前同步先遇 503，随后本机回滚吊销令牌变成 401 -> 立即退出码 2，绝不拉起 worker
         st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-pre-5xx-401", "instance_id": "inst-pre-5xx-401",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-pre-5xx-401", "instance_id": "inst-pre-5xx-401",
         }, token=self.alice_tok)
         self.assertEqual(st2, 200, reg2)
         ag2 = LA.EphemeralAgent(
@@ -1432,96 +1173,26 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
             )
 
     def test_timeout_rollback_preserves_token_after_remote_first_sync(self):
-        """#851 复审回归（P1）：远端完成首次同步并可能已启动 worker 后，即使尚未打出 ONLINE_MARK 导致 launch 超时，
-        也绝不可吊销临时令牌或清理主机记录；旧版看板（无 cancel_unsynced）超时存活时同样保守保留令牌。"""
-        from labmon import client
+        body = {"project": "proj-a", "host_id": "colab-rb-synced", "instance_id": "inst-sync"}
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST",
+                             body=dict(body, kind="custom"), token=self.alice_tok)
+        self.assertEqual(st, 200)
+        token = reg["agent_token"]
 
-        tok_file = client.token_file()
-        tok_file.parent.mkdir(parents=True, exist_ok=True)
-        tok_file.write_text(self.alice_tok + "\n", encoding="utf-8")
-        clean_env = {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}
+        def sync():
+            st, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST",
+                               body={"clock": int(time.time())}, token=token)
+            self.assertEqual(st, 200)
 
-        # 场景 1：远端启动前首次同步成功（synced_once=True，worker 已启动），但尚未打印 ONLINE_MARK 导致 launch 超时
-        # -> 服务端锁内原子回 409 拒绝吊销，令牌继续有效、主机记录保留 online
-        tok_holder: list[str] = []
+        sync()
+        with mock.patch.dict(os.environ, {"LABMON_URL": self.base_url, "LABMON_TOKEN": self.alice_tok}):
+            self.assertFalse(CL._rollback_pre_reg(dict(body, agent_token=token, cancel_unsynced=True), reason="超时"))
+        sync()
 
-        def _synced_then_no_mark(run, exe, fn_name, payload, **kw):
-            if fn_name == "launch_detached":
-                tok = payload["env"]["LABMON_AGENT_TOKEN"]
-                tok_holder.append(tok)
-                # 模拟远端启动前首次同步 200（拿到 sched.json 并随即启动 worker）
-                st_sync, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok)
-                self.assertEqual(st_sync, 200)
-                return {"pid": 77777, "starttime": 3, "log": "/tmp/synced.log"}
-            # 后续 launch_check 显示进程存活但因二次 sync 超时/5xx 尚未打印 ONLINE_MARK
-            return {"alive": True, "online": False, "tail": "worker started, retrying sync..."}
-
-        err1 = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=_synced_then_no_mark), \
-             mock.patch.dict(os.environ, clean_env), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err1):
-            rc1 = CL.launch_cli(["--wait", "0", "worker", "--project", "proj-a", "--host-id", "colab-rb-synced"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
-        self.assertEqual(rc1, 3)
-        self.assertIn("已保留本次注册与临时令牌", err1.getvalue())
-        self.assertTrue(EP._file("colab-rb-synced").exists(), "远端已同步过的主机记录绝不可被超时回滚清理")
-        rec1 = json.loads(EP._file("colab-rb-synced").read_text("utf-8"))
-        self.assertEqual(rec1["state"], "online")
-        self.assertTrue(rec1["synced_once"])
-        # 远端恢复网络后继续上报必须依然返回 200（令牌绝未被吊销）
-        st_retry, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok_holder[0])
-        self.assertEqual(st_retry, 200)
-
-        self._assert_legacy_board_keeps_token(clean_env)
-
-    def _assert_legacy_board_keeps_token(self, clean_env):
-        # 场景 2：旧版看板（register 响应无 cancel_unsynced）超时且远端仍存活 -> 绝不发 closing 盲吊销
-        st_old, r_old = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-rb-oldboard", "instance_id": "inst-oldb",
-        }, token=self.alice_tok)
-        self.assertEqual(st_old, 200, r_old)
-        old_pre = {"host_id": "colab-rb-oldboard", "project": "proj-a", "instance_id": "inst-oldb", "agent_token": r_old["agent_token"], "cancel_unsynced": False}
-        err2 = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL, "_preregister_worker", return_value=(old_pre, None)), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=lambda run, exe, fn, payload, **kw: (
-                 {"pid": 66666, "starttime": 4, "log": "/tmp/o.log"} if fn == "launch_detached" else {"alive": True, "online": False, "tail": ""}
-             )), \
-             mock.patch.dict(os.environ, clean_env), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err2):
-            rc2 = CL.launch_cli(["--wait", "0", "worker", "--project", "proj-a", "--host-id", "colab-rb-oldboard"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
-        self.assertEqual(rc2, 3)
-        self.assertIn("不支持未同步原子撤销", err2.getvalue())
-        st_old_ok, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=r_old["agent_token"])
-        self.assertEqual(st_old_ok, 200)
-
-        # 场景 3（#395 P2）：旧版看板（cancel_unsynced=False）下 launch_detached 抛 ProbeError 同样保守保留令牌不盲吊销
-        err3 = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL, "_preregister_worker", return_value=(old_pre, None)), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=CL.CR.ProbeError("wss drop after spawn")), \
-             mock.patch.dict(os.environ, clean_env), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err3):
-            rc3 = CL.launch_cli(["worker", "--project", "proj-a", "--host-id", "colab-rb-oldboard"], runner=lambda *a: (0, "", ""))
-        self.assertEqual(rc3, 3)
-        self.assertIn("不支持未同步原子撤销", err3.getvalue())
-        st_old_ok2, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=r_old["agent_token"])
-        self.assertEqual(st_old_ok2, 200)
-
-    def test_start_local_worker_failure_and_hard_crash_revoke_token_cleanly(self):
-        """#851 预审回归（P1）：
-        1) 首同步 200 后 start_local_worker() 失败（如 --jobs 缺失）时，run_ephemeral() 经 finally 主动下线并吊销令牌、绝不误 unassign；
-        2) 远端首同步 200 后硬崩退出（未发 closing，launch_check 确证 alive=False）时，launch_cli 传 cancel_if_unsynced=False 兜底彻底吊销并清理。"""
-        from labmon import client
-
-        tok_file = client.token_file()
-        tok_file.parent.mkdir(parents=True, exist_ok=True)
-        tok_file.write_text(self.alice_tok + "\n", encoding="utf-8")
-        clean_env = {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}
-
+    def test_start_local_worker_failure_revokes_token_cleanly(self):
         # 1) 远端首同步 200 后 start_local_worker() 因找不到 --jobs 抛 RuntimeError -> finally 主动发 closing=True 下线吊销令牌
         st1, r1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-start-fail", "instance_id": "inst-sf1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-start-fail", "instance_id": "inst-sf1",
         }, token=self.alice_tok)
         self.assertEqual(st1, 200, r1)
         wdir1 = self.tmp / "w-start-fail"
@@ -1542,92 +1213,6 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual((rec1["state"], rec1["closing"], rec1["released"]), ("down", True, False))
         st_rev1, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=r1["agent_token"])
         self.assertEqual(st_rev1, 401, "start_local_worker 失败后临时令牌必须已吊销")
-
-        # 2) 远端首同步 200（synced_once=True）后硬崩 SIGKILL 未发 closing，本机确证 not alive 后强制吊销并清理幽灵记录
-        tok_crash: list[str] = []
-
-        def _synced_then_dead(run, exe, fn_name, payload, **kw):
-            if fn_name == "launch_detached":
-                tok = payload["env"]["LABMON_AGENT_TOKEN"]
-                tok_crash.append(tok)
-                st_s, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok)
-                self.assertEqual(st_s, 200)
-                return {"pid": 55555, "starttime": 9, "log": "/tmp/crash.log"}
-            return {"alive": False, "online": False, "tail": "Killed"}
-
-        err_c = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=_synced_then_dead), \
-             mock.patch.dict(os.environ, clean_env), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err_c):
-            rc_c = CL.launch_cli(["--wait", "5", "worker", "--project", "proj-a", "--host-id", "colab-hard-crash"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
-        self.assertEqual(rc_c, 3)
-        self.assertIn("已撤销 colab-hard-crash 的本次预注册", err_c.getvalue())
-        self.assertNotIn("已保留本次注册", err_c.getvalue())
-        self.assertFalse(EP._file("colab-hard-crash").exists(), "远端进程硬崩退出后应彻底清理幽灵记录")
-        st_rev2, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok_crash[0])
-        self.assertEqual(st_rev2, 401, "远端进程硬崩退出后临时令牌必须已彻底吊销")
-
-    def test_launch_worker_token_precedence_and_attach_no_silent_client_token(self):
-        """#851：验证显式 --agent-token/--token 优先、未登录清晰报错、无公网入口不误注册，以及 attach 绝不静默外传 client.token。"""
-        from labmon import client
-
-        tok_file = client.token_file()
-        tok_file.parent.mkdir(parents=True, exist_ok=True)
-        tok_file.write_text(self.alice_tok + "\n", encoding="utf-8")
-
-        # 1. 显式 --agent-token 优先（不调本机预注册）
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL, "_preregister_worker", side_effect=AssertionError("显式 --agent-token 不应触发预注册")), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=CL.CR.ProbeError("stop")) as ex, \
-             mock.patch.dict(os.environ, {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}), \
-             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            rc = CL.launch_cli(["worker", "--project", "proj-a", "--host-id", "colab-p1", "--agent-token", "lma_explicit"], runner=lambda *a: (0, "", ""))
-        self.assertEqual(rc, 3)
-        self.assertEqual(ex.call_args.args[3]["env"]["LABMON_AGENT_TOKEN"], "lma_explicit")
-        self.assertNotIn("LABMON_TOKEN", ex.call_args.args[3]["env"])
-
-        # 2. 显式 LABMON_TOKEN 优先（不调本机预注册）
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(CL, "_preregister_worker", side_effect=AssertionError("显式 LABMON_TOKEN 不应触发预注册")), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=CL.CR.ProbeError("stop")) as ex2, \
-             mock.patch.dict(os.environ, {"LABMON_URL": self.base_url, "LABMON_TOKEN": "lmt_explicit", "LABMON_AGENT_TOKEN": ""}), \
-             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            rc2 = CL.launch_cli(["worker", "--project", "proj-a", "--host-id", "colab-p2"], runner=lambda *a: (0, "", ""))
-        self.assertEqual(rc2, 3)
-        self.assertEqual(ex2.call_args.args[3]["env"]["LABMON_TOKEN"], "lmt_explicit")
-
-        # 3. 无公网入口在预注册前即拦下（退出码 2，绝不发 /api/ephemeral/register）
-        err_no_url = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(client, "url_info", return_value={"labmon_url": ""}), \
-             mock.patch.object(CL, "_preregister_worker", side_effect=AssertionError("无公网入口前不应触发预注册")), \
-             mock.patch.dict(os.environ, {"LABMON_URL": "", "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err_no_url):
-            rc3 = CL.launch_cli(["worker", "--project", "proj-a", "--host-id", "colab-p3"], runner=lambda *a: (0, "", ""))
-        self.assertEqual(rc3, 2)
-        self.assertIn("labmon colab relay", err_no_url.getvalue())
-
-        # 4. attach 即使本机存在 client.token 也绝不静默外传，报错明确告知 client.token 即 project 令牌与导出方式并优先引导 worker
-        err_att = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.dict(os.environ, {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err_att):
-            rc4 = CL.launch_cli(["attach", "--project", "proj-a", "--host-id", "colab-att", "--job", "j1", "--pid", "123"], runner=lambda *a: (0, "", ""))
-        self.assertEqual(rc4, 2)
-        self.assertIn("client.token", err_att.getvalue())
-        self.assertIn("export LABMON_TOKEN=", err_att.getvalue())
-        self.assertIn("labmon colab launch worker", err_att.getvalue())
-
-        # 5. 未登录（删掉 client.token 且无环境变量）时 worker 报清晰提示并退出码 2
-        tok_file.unlink()
-        err_nologin = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.dict(os.environ, {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}), \
-             redirect_stdout(io.StringIO()), redirect_stderr(err_nologin):
-            rc5 = CL.launch_cli(["worker", "--project", "proj-a", "--host-id", "colab-nologin"], runner=lambda *a: (0, "", ""))
-        self.assertEqual(rc5, 2)
-        self.assertIn("labmon login", err_nologin.getvalue())
 
     def test_started_at_reuses_worker_pure_detect_started_at(self):
         """复审回归 P1：未传 --started-at 时复用 worker.pure.detect_started_at() 探测容器真实开机时刻，不把 Agent 启动当 24h 起点。"""
@@ -1718,7 +1303,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
 
         now = time.time()
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-rec-dedup", "instance_id": "inst-dedup-1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-rec-dedup", "instance_id": "inst-dedup-1",
             "accel": "A100", "cu_rate": 10.0, "ttl_s": 90,
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
@@ -1799,7 +1384,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
 
         # #5: _validate_ephemeral_payload 拒绝 events[].p、events override target 与 status.overrides target 越权
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-p2-1", "instance_id": "inst-p2-1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-p2-1", "instance_id": "inst-p2-1",
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
         tok = reg["agent_token"]
@@ -1816,7 +1401,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
 
         # #7: disk._shared_hosts 排除 colab_agent（不混入集群共享盘列表），且 host_work_disk 返回 None
         st_d, _ = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-disk-1", "instance_id": "inst-disk-1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-disk-1", "instance_id": "inst-disk-1",
         }, token=self.alice_tok)
         self.assertEqual(st_d, 200)
         h_disk = EP.active_agent_host("colab-disk-1")
@@ -1891,7 +1476,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         (board_dir / "README.md").write_text(orig_readme, encoding="utf-8")
 
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a",
+            "kind": "ephemeral", "project": "proj-a",
             "host_id": "colab-pinit-1",
             "instance_id": "inst-pinit-1",
             "data_root": str(board_dir),
@@ -1980,7 +1565,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
     def _assert_preissued_worker_paused(self, proj_dir, jfile, marker):
         # 2. 预颁发 --agent-token 路径（跳过 register）：run_ephemeral 在启动 worker 前先同步一次以拿到服务端最新 sched.json
         st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-paused-2", "instance_id": "inst-paused-2",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-paused-2", "instance_id": "inst-paused-2",
         }, token=self.alice_tok)
         self.assertEqual(st2, 200, reg2)
         wdir2 = self.tmp / "paused-wdir-2"
@@ -2025,7 +1610,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         """审查回归（P2）：临时 Agent 上报终态 usage 并正常关闭后，ephemeral_ended[].done 仍完整保留最近跑完任务摘要。"""
         now = time.time()
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a",
+            "kind": "ephemeral", "project": "proj-a",
             "host_id": "colab-done-1",
             "instance_id": "inst-done-1",
             "artifact_dir": "/content/drive/MyDrive/out-done",
@@ -2163,7 +1748,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
     def _preregister_original_worker_dir(self, old_dir, old_wh):
         # 1. 预注册时填写 old_dir / old_wh，换取预颁发 agent_token
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a",
+            "kind": "ephemeral", "project": "proj-a",
             "host_id": "colab-dir-1",
             "instance_id": "inst-dir-1",
             "data_root": str(old_dir),
@@ -2179,11 +1764,11 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         以及 worker reset-hist all 均必须纳入该项目在线临时 Agent，且严格不波及其他项目的临时 Agent。"""
         PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "B"\n', {}, None, owner="alice")
         st_a, reg_a = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-pnow-a", "instance_id": "inst-pnow-a",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-pnow-a", "instance_id": "inst-pnow-a",
         }, token=self.alice_tok)
         self.assertEqual(st_a, 200, reg_a)
         st_b, reg_b = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-b", "host_id": "colab-pnow-b", "instance_id": "inst-pnow-b",
+            "kind": "ephemeral", "project": "proj-b", "host_id": "colab-pnow-b", "instance_id": "inst-pnow-b",
         }, token=self.alice_tok)
         self.assertEqual(st_b, 200, reg_b)
 
@@ -2234,7 +1819,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         collect.collect 端到端在 20 分钟硬上限内豁免 gpu_idle、超过 20 分钟恢复告警，且多路混排含 running 路绝不误豁免。"""
         reg_t0 = float(int(time.time())) - 60
         st_reg, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-c4-pp", "instance_id": "inst-c4-pp",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-c4-pp", "instance_id": "inst-c4-pp",
             "label": "Colab A100 C4", "accel": "A100", "cu_rate": 11.8,
             "worker_home": str(self.tmp / "wh_pp"), "data_root": str(self.tmp / "dr_pp"),
             "started_at": reg_t0, "ttl_s": 180,
@@ -2391,7 +1976,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         record_reg 与 eph_regs 合并去重且可 prune、下线后零僵尸残留。"""
         reg_t0 = time.time()
         st_reg, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-regs-853", "instance_id": "inst-regs-853",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-regs-853", "instance_id": "inst-regs-853",
             "started_at": reg_t0, "ttl_s": 180,
             "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 20, "mem_used": 1024, "mem_total": 40960}],
         }, token=self.alice_tok)
@@ -2626,7 +2211,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
         }], t=now)
         # 2. 注册临时 Agent 并同步最新 status.todo（pre_step 重新排队待跑）
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-dep-1", "instance_id": "inst-dep-1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-dep-1", "instance_id": "inst-dep-1",
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
         st_s, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
@@ -2656,7 +2241,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
         """第 3 轮复审回归 P1：旧实例在途 closing 同步并发到达时，绝不能覆盖同名新实例状态或吊销新令牌。"""
         # 1. 旧实例注册拿 tok_old
         st1, reg1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-race-1", "instance_id": "inst-old",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-race-1", "instance_id": "inst-old",
         }, token=self.alice_tok)
         self.assertEqual(st1, 200, reg1)
         tok_old = reg1["agent_token"]
@@ -2664,7 +2249,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
 
         # 2. 同名新实例完成注册拿 tok_new
         st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-race-1", "instance_id": "inst-new",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-race-1", "instance_id": "inst-new",
         }, token=self.alice_tok)
         self.assertEqual(st2, 200, reg2)
         tok_new = reg2["agent_token"]
@@ -2698,7 +2283,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
     def test_ephemeral_sync_rejects_cross_project_usage_and_status(self):
         """回归（#739 第 4 轮 P1）：普通用户为 proj-a 注册的临时 Agent 令牌严禁上报其他项目的 usage/events/regs/status。"""
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-iso-1", "instance_id": "inst-iso",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-iso-1", "instance_id": "inst-iso",
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
         tok_a = reg["agent_token"]
@@ -2816,16 +2401,6 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
         secret_proj = "lmt_secret_proj_token_abc"
 
         # 1. worker 解析器关闭 allow_abbrev，传入 --agent-tok 缩写直接本地报错退出（code 2），绝不透传远端
-        with self.assertRaises(SystemExit) as cm:
-            CL.launch_cli([
-                "worker",
-                "--project", "proj-a",
-                "--host-id", "colab-abbr-1",
-                "--url", self.base_url,
-                "--agent-tok", secret_ag,
-            ])
-        self.assertEqual(cm.exception.code, 2)
-
         with self.assertRaises(SystemExit) as cm2:
             LA.main([
                 "ephemeral",
@@ -2975,7 +2550,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
 
         # 1. 注册 proj-a 临时 Agent：注册响应、AG put 缓存与 overview._to_worker 均应包含仅属 proj-a 的 hist_shared.json
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-hist-1", "instance_id": "inst-hist-1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-hist-1", "instance_id": "inst-hist-1",
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
         self.assertIn("hist_shared", reg)
@@ -3015,7 +2590,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
     def test_stale_instance_poll_ack_and_finalize_isolated_on_takeover(self):
         """清盘回归（切面 A1/A2）：同名新实例接替时，旧实例在途 poll/ack 立即 401，且旧 finalize_closed_agent 绝不误清现役通道。"""
         st1, reg1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-poll-race", "instance_id": "inst-old",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-poll-race", "instance_id": "inst-old",
         }, token=self.alice_tok)
         self.assertEqual(st1, 200, reg1)
         old_hash = AG._h(reg1["agent_token"])
@@ -3043,7 +2618,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
 
         # 新实例接替同一 host_id：必须立刻唤醒并终止旧实例的 poll，且旧实例对新通道的 poll/ack 均 401
         st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-poll-race", "instance_id": "inst-new",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-poll-race", "instance_id": "inst-new",
         }, token=self.alice_tok)
         self.assertEqual(st2, 200, reg2)
         tp.join(timeout=3.0)
@@ -3069,7 +2644,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
         from labmon import waits as WA
 
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a",
+            "kind": "ephemeral", "project": "proj-a",
             "host_id": "colab-s8-1",
             "instance_id": "inst-s8-1",
             "artifact_dir": "/content/drive/MyDrive/runs/exp1",
@@ -3119,7 +2694,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
         now = time.time()
         # 1. proj-a 注册并同步落盘 + 塞一条待发指令，然后标为 down
         st1, reg1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-xproj-1", "instance_id": "inst-a",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-xproj-1", "instance_id": "inst-a",
         }, token=self.alice_tok)
         self.assertEqual(st1, 200, reg1)
         st_s1, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
@@ -3138,7 +2713,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
 
         # 2. 同用户为 proj-b 接替同名 host_id：必须清理旧 state 文件、旧 pending 与旧令牌
         st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-b", "host_id": "colab-xproj-1", "instance_id": "inst-b",
+            "kind": "ephemeral", "project": "proj-b", "host_id": "colab-xproj-1", "instance_id": "inst-b",
         }, token=self.alice_tok)
         self.assertEqual(st2, 200, reg2)
         self.assertFalse(AG._state_file("colab-xproj-1").exists(), "跨项目接替已离线同名主机必须删掉旧项目状态文件")
@@ -3175,7 +2750,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
     def test_sigterm_while_running_with_unassign_does_not_destroy_vm_or_drop_lost_jobs(self):
         """预审回归（#3）：开启 --unassign 运行中收到 SIGTERM/异常进 _shutdown 时，绝不误调 unassign() 炸毁 VM 且保留 lost_jobs。"""
         st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-sigterm-1", "instance_id": "inst-sig-1",
+            "kind": "ephemeral", "project": "proj-a", "host_id": "colab-sigterm-1", "instance_id": "inst-sig-1",
             "artifact_dir": "/content/local_out",
         }, token=self.alice_tok)
         self.assertEqual(st, 200, reg)
