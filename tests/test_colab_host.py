@@ -618,6 +618,31 @@ class ColabGrabStateMachineTest(MediumTest):
         finally:
             FG.clear_grab_wake_hook()
 
+    def test_scheduler_refreshes_clock_between_colab_pools(self) -> None:
+        import threading
+        from labmon import serve, util
+        from labmon.colab_pool import grab
+
+        first, _, _ = _seed_pool_env(self)
+        CLP.ensure_pool("bob", t=T0)
+        seen = {}
+        with util.freeze_clock(T0) as clock:
+            def budget(pid, *, t):
+                seen[pid] = t
+                clock.advance(10)
+                return {}
+
+            sched = serve._GrabScheduler(
+                threading.Event(), scm_due_fn=lambda now: None,
+                colab_due_fn=mock.Mock(side_effect=[T0, None]),
+            )
+            with mock.patch.object(grab, "check_cu_budgets", side_effect=budget):
+                sched.step()
+                self.assertEqual(seen, {first: T0, "colab:bob": T0 + 10})
+                seen.clear()
+                CLP.colab_grab_tick(t=T0)
+                self.assertEqual(seen, {first: T0, "colab:bob": T0})
+
     def test_1254_r2_concurrent_colab_grab_tick_dispatches_once(self) -> None:
         """#1254 R2 熔断同模式回归：双线程在 T0+15 并发调用 colab_grab_tick，仅原子下发 1 条 new 指令。"""
         import threading

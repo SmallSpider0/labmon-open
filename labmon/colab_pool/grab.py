@@ -906,7 +906,6 @@ def colab_grab_tick(
     if not LS.primary():
         return {"ok": True, "skipped": "standby", "pools": {}}
     ensure_migrated()
-    now = util.now() if t is None else float(t)
     owner_node = LS.ident()
 
     with DB.colab_read_conn() as conn:
@@ -919,6 +918,7 @@ def colab_grab_tick(
     from .. import agent as AG
     results: dict[str, Any] = {}
     for pid in pids:
+        now = util.now() if t is None else float(t)
         pstat = AG.provider_status(pid, t=now)
         prov_online = bool(pstat["online"] and pstat["reconciled"])
         board_jobs = _prefetch_board_deps_for_pool(pid, now)
@@ -1212,7 +1212,7 @@ def handle_provider_heartbeat(
         if events:
             log_events(events, now)
 
-    tick_out = colab_grab_tick(pid, t=now, rng=rng)
+    tick_out = colab_grab_tick(pid, t=t, rng=rng)
     FG.notify_grab_wake()
     pool = get_pool(pid, default_if_missing=True)
     return {
@@ -2139,7 +2139,7 @@ def control_colab_grab_task(
     flush_pool_side_effects(pid, t=now)
     tick_res: dict[str, Any] | None = None
     if action == "try_now":
-        tick_res = colab_grab_tick(pid, t=now, rng=rng)
+        tick_res = colab_grab_tick(pid, t=t, rng=rng)
         with DB.colab_read_conn() as rconn:
             r_row = rconn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone() if rconn is not None else None
         if r_row is not None:

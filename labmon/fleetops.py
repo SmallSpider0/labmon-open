@@ -8293,7 +8293,7 @@ def _auto_grab_tick_locked(
 
 
 def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | None = None) -> list[str]:
-    """主看板每轮全局采集后统一调一次：低频探活 → 自动续登 → 平台登录态节制告警 → 两段式自动续租 → 平台故障核对与拉起。"""
+    """主看板每轮全局采集后统一调一次：低频探活 → 自动续登 → 平台登录态节制告警 → 两段式自动续租 → 目标池抢卡 → 平台故障核对与拉起。"""
     if not LS.primary():
         return []
     if snap and not (snap.get("lan") or {}).get("ok", True):
@@ -8304,31 +8304,31 @@ def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | N
         return []
     if not cfg:
         return []
-    now = time.time() if t is None else t
+    # 探活和续登可能阻塞，未指定时间时让各步骤在执行时自行取时。
     hosts = (snap or {}).get("hosts")
     out: list[str] = []
     try:
-        probe_session(cfg, hosts=hosts, t=now)
+        probe_session(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台登录态探活出错：{x}")
     try:
-        auto_relogin_tick(cfg, hosts=hosts, t=now)
+        auto_relogin_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台自动续登出错：{x}")
     try:
-        out += session_notices(cfg, hosts=hosts, t=now)
+        out += session_notices(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台登录态提醒出错：{x}")
     try:
-        out += auto_renew_tick(cfg, hosts=hosts, t=now)
+        out += auto_renew_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"自动续租调度出错：{x}")
     try:
-        out += auto_grab_tick(cfg, hosts=hosts, t=now)
+        out += auto_grab_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"目标池自动抢卡调度出错：{x}")
     try:
-        out += auto_recover_tick(cfg, hosts=hosts, t=now)
+        out += auto_recover_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台故障核对与拉起调度出错：{x}")
     return out

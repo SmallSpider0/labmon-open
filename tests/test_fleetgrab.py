@@ -16,7 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import fleet_cfg, isolated, make_token, post_req  # noqa: E402
 from test_fleetops import FleetPlat, REG, RUN  # noqa: E402
-from tests.sizes import MediumTest  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 from labmon import caps as CAP  # noqa: E402
 from labmon import fleet as F  # noqa: E402
@@ -163,6 +163,64 @@ class GrabPlat(FleetPlat):
                 "hardDisk": 500, "gpuTotal": j.get("gpu", 2), "status": st, "containerId": "c-" + j["id"],
             }]}}
         return super().api(method, path, q, body, hdr)
+
+
+class GrabSchedulerClockTest(SmallTest):
+    def setUp(self):
+        from labmon import util
+
+        self.clock = self.enterContext(util.freeze_clock(T0))
+        self.enterContext(mock.patch.object(SV.LS, "primary", return_value=True))
+
+    def test_slow_scm_checks_colab_with_current_time(self):
+        import threading
+
+        for elapsed, next_scm, ticks, wait in (
+            (20, T0 + 60, [T0 + 20], 40),
+            (10, T0 + 60, [], 5),
+            (20, T0, [T0 + 20], 5),
+            (13, T0, [], 2),
+        ):
+            with self.subTest(elapsed=elapsed, next_scm=next_scm):
+                self.clock.set(T0)
+                calls = []
+
+                def scm_tick(now):
+                    self.clock.advance(elapsed)
+                    return []
+
+                sched = SV._GrabScheduler(
+                    threading.Event(), now_fn=self.clock.time,
+                    scm_due_fn=mock.Mock(side_effect=[T0, next_scm]), scm_tick_fn=scm_tick,
+                    colab_due_fn=lambda now: None if calls else T0 + 15, colab_tick_fn=calls.append,
+                )
+                remaining = sched.step()
+                self.assertEqual(calls, ticks)
+                self.assertAlmostEqual(remaining, wait)
+
+    def test_colab_time_counts_toward_scm_deadline_and_retry(self):
+        import threading
+
+        for due, elapsed, wait in ((T0 + 15, 10, 5), (T0, 3, 2), (T0, 6, SV._GrabScheduler.MIN_WAIT_S)):
+            with self.subTest(due=due, elapsed=elapsed):
+                self.clock.set(T0)
+                sched = SV._GrabScheduler(
+                    threading.Event(), now_fn=self.clock.time,
+                    scm_due_fn=lambda now: due, scm_tick_fn=lambda now: [],
+                    colab_due_fn=mock.Mock(side_effect=[T0, None]),
+                    colab_tick_fn=lambda now: self.clock.advance(elapsed),
+                )
+                self.assertAlmostEqual(sched.step(), wait)
+
+    def test_auto_tick_resamples_after_relogin_unless_time_is_explicit(self):
+        for name in ("probe_session", "session_notices", "auto_renew_tick", "auto_recover_tick"):
+            self.enterContext(mock.patch.object(FO, name, return_value=[]))
+        self.enterContext(mock.patch.object(FO, "auto_relogin_tick", side_effect=lambda *a, **kw: self.clock.advance(20)))
+        with mock.patch.object(FO, "auto_grab_tick", return_value=[]) as grab:
+            FO.auto_tick(cfg={"enabled": True})
+            self.assertIsNone(grab.call_args.kwargs["t"])
+            FO.auto_tick(cfg={"enabled": True}, t=T0)
+            self.assertEqual(grab.call_args.kwargs["t"], T0)
 
 
 class _GrabBase(MediumTest):

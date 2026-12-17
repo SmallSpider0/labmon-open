@@ -1112,11 +1112,12 @@ class _GrabScheduler:
         self.shutdown_ev = shutdown_ev
         self.wake = threading.Event()
         self._lock = threading.Lock()
-        self._now_fn = now_fn or time.time
+        self._now = now_fn or _now
         self._scm_due_fn = scm_due_fn or FG.next_due_at
         self._scm_tick_fn = scm_tick_fn or self._run_scm_tick
         self._colab_due_fn = colab_due_fn or CLP.next_colab_grab_due_at
-        self._colab_tick_fn = colab_tick_fn or (lambda now: CLP.colab_grab_tick(t=now))
+        # 只在显式注入时钟时固定节拍时间，平时由 Colab 逐池取时。
+        self._colab_tick_fn = colab_tick_fn or (lambda now: CLP.colab_grab_tick(t=now if now_fn is not None else None))
         self._idle_wait_s = max(0.05, float(idle_wait_s))
         self._min_retry_s = max(0.05, float(min_retry_s))
 
@@ -1132,36 +1133,40 @@ class _GrabScheduler:
         """执行单步判定与到期调度，返回下次建议等待秒数（无活跃任务返回 IDLE_WAIT_S）。"""
         if not LS.primary():
             return self._idle_wait_s
-        now = float(self._now_fn())
-        waits: list[float] = []
+        deadlines: list[float] = []
         with self._lock:
             for label, due_fn, tick_fn in (
                 ("SCM 目标池抢卡", self._scm_due_fn, self._scm_tick_fn),
                 ("Colab 池抢卡", self._colab_due_fn, self._colab_tick_fn),
             ):
+                now = self._now()
                 try:
-                    due = due_fn(now)
+                    due_at = due_fn(now)
                 except Exception as exc:  # noqa: BLE001 — 单侧查到期异常不阻断另一侧
                     log(f"{label}到期检查失败：{exc!r}")
                     continue
-                if due is None:
+                if due_at is None:
                     continue
-                if due <= now:
+                if due_at <= now:
                     try:
                         tick_fn(now)
                     except Exception as exc:  # noqa: BLE001 — 单次节拍异常不终止调度线程
                         log(f"{label}到期调度异常：{exc!r}")
-                    after = float(self._now_fn())
+                    after = self._now()
                     try:
-                        next_due = due_fn(after)
+                        due_at = due_fn(after)
                     except Exception:  # noqa: BLE001
-                        next_due = None
-                    if next_due is not None:
-                        rem = next_due - after
-                        waits.append(self._min_retry_s if rem <= 0.0 else max(self.MIN_WAIT_S, rem))
-                else:
-                    waits.append(max(self.MIN_WAIT_S, due - now))
-        return min(waits) if waits else self._idle_wait_s
+                        continue
+                    if due_at is None:
+                        continue
+                    if due_at <= after:
+                        due_at = after + self._min_retry_s
+                deadlines.append(due_at)
+        if not deadlines:
+            return self._idle_wait_s
+        # 两侧串行执行，后端耗时也计入另一侧的等待或退避。
+        end_now = self._now()
+        return max(self.MIN_WAIT_S, min(deadlines) - end_now)
 
     def loop(self) -> None:
         while not self.shutdown_ev.is_set():
