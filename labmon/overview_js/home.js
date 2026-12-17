@@ -1122,125 +1122,39 @@ function homeKpiLeaseRow(h, selfView) {
   return {h, soon: meta.soon, autoOn: meta.autoQuiet, badge: meta.badge, blk: meta.note};
 }
 
-const POOL_SHARE_MIN_MB = 4096;   // 算力池可拼卡门槛：单卡剩余显存 ≥ 4 GiB
+const POOL_SHARE_MIN_MB = 4096;   // 算力池可拼卡门槛（与后端 pool.SHAREABLE_MIN_MB 同口径：4 GiB）
 
 // 所属算力池可用性汇总（唯一实现，#1238）：总览普通用户「可用算力」KPI 卡与明细抽屉共用，零漂移。
-// - nextFreeTs：唯一权威消费后端 pool._pool_next_free_ts（p.next_free_ts，经 poolUserViewData 解析），显式 null 严格保留未知、绝不二次推算；
-// - shareableCards / maxFreeVramMb：统计池内在线、未停放、未整机独占且未留卡排空主机上正在跑且可拼卡的 GPU（排除独占卡/独占任务/MPS/外部占卡/留卡/暂停放行/卡住保活，门槛 ≥ 4096 MiB）；
-//   快照带后端权威 max_card_free_mb（pool._pool_max_card_free_mb）时严格尊重显式 null / < 4 GiB 结论，且在跑卡仅采信 worker 记账 room.gpus（绝不按物理 used 虚报）；仅旧快照缺失该键时允许按 total - used 回退；
-// - poolDrainTs：全池主机有效推演（!prep 且 laneEnd > now）的最晚清队时刻，仅作明细抽屉辅助参考。
-function poolComputeAvailability(poolViews, allHosts, now, hostRowById = null) {
-  const hostsById = new Map((allHosts || []).map(h => [h.id, h]));
+// 全部指标唯一权威消费后端 labmon/pool.py（_pool_next_free_ts / _pool_card_free_stats / _pool_drain_stats）经 _USER_POOL_KEYS 投影的字段：
+// - nextFreeTs：各池有效 next_free_ts（> now）的最小值，显式 null 严格保留未知；
+// - shareableCards / maxFreeVramMb：各池在跑可拼卡张数之和与最高单卡可分配余量（含后端可控保活回收显存，门槛 ≥ 4 GiB）；
+// - poolDrainTs / poolDrainPrep：各池有效推演清队参考（含他人未认领共享清单推演）的最大值与 prep 标记，仅作明细抽屉辅助参考。
+function poolComputeAvailability(poolViews, now) {
   const nextCands = [];
-  const seenSchedHosts = new Set();
-  const seenDrainHosts = new Set();
   let shareableCards = 0, maxFreeVramMb = null, poolDrainTs = null, poolDrainPrep = false;
-  let fallbackShareMb = null;
   const byPool = new Map();
-
-  const isHostAllHeld = hc => !!(hc?.summary?.holds || []).some(
-    hd => hd && (hd.all_cards || hd.excl === "host" || (hd.cards || []).includes("*"))
-  );
-  const cardHasExt = (h, uuid) => {
-    if (!uuid) return false;
-    const st = h?.status;
-    if ((st?.external || []).some(j => j && !j.hold && (j.gpus || []).includes(uuid))) return true;
-    return (st?.gpu_procs || []).some(
-      gp => gp && gp.uuid === uuid && gp.owner !== "keepalive" && gp.owner !== "job" && gp.owner !== "other_job"
-    );
-  };
-  const cardFreeVramMb = (h, c, allowPhysFallback) => {
-    const rg = h?.status?.room?.gpus;
-    if (rg && typeof rg === "object" && c.uuid && c.uuid in rg) {
-      const rv = finiteNum(rg[c.uuid]);
-      return rv != null && rv >= 0 ? Math.floor(rv) : null;
-    }
-    if (!allowPhysFallback) return null;
-    const tot = finiteNum(c.g?.total ?? c.total), used = finiteNum(c.g?.used ?? c.used);
-    if (tot == null || tot <= 0 || used == null || used < 0) return null;
-    return Math.max(0, Math.floor(tot - used));
-  };
-
   for (const {p, u} of poolViews || []) {
     const pNextFreeTs = u.nextFreeTs != null && u.nextFreeTs > now ? u.nextFreeTs : null;
     if (pNextFreeTs != null) nextCands.push(pNextFreeTs);
-    const hasBackendMaxFree = p != null && ("max_card_free_mb" in p);
-    const backendMaxFreeMb = hasBackendMaxFree ? u.maxCardFreeMb : null;
-    const backendAllowsShare = !hasBackendMaxFree || (backendMaxFreeMb != null && backendMaxFreeMb >= POOL_SHARE_MIN_MB);
-    let pShareCards = 0, pMaxFreeMb = null;
-    const phMap = new Map((p.hosts || []).filter(x => x && x.id).map(x => [x.id, x]));
-    const poolHostIds = new Set([...phMap.keys()]);
-    for (const h of allHosts || []) {
-      if (h?.pool_id === p.id) poolHostIds.add(h.id);
+    const pShareCards = typeof p?.shareable_cards === "number" && Number.isFinite(p.shareable_cards) && p.shareable_cards > 0
+      ? Math.floor(p.shareable_cards) : 0;
+    const rawShareMb = typeof p?.shareable_max_free_mb === "number" && Number.isFinite(p.shareable_max_free_mb) && p.shareable_max_free_mb >= POOL_SHARE_MIN_MB
+      ? Math.floor(p.shareable_max_free_mb) : null;
+    const pMaxFreeMb = pShareCards > 0 ? rawShareMb : null;
+    const effShareCards = pMaxFreeMb != null ? pShareCards : 0;
+    if (effShareCards > 0) {
+      shareableCards += effShareCards;
+      if (maxFreeVramMb == null || pMaxFreeMb > maxFreeVramMb) maxFreeVramMb = pMaxFreeMb;
     }
-    for (const hid of poolHostIds) {
-      const ph = phMap.get(hid) || null;
-      const h = hostsById.get(hid) || null;
-      if (h && !seenDrainHosts.has(hid)) {
-        seenDrainHosts.add(hid);
-        for (const l of planLanes(h)) {
-          if (!l) continue;
-          if (l.prep) { poolDrainPrep = true; continue; }
-          const t1 = laneEnd(l);
-          if (t1 > now && (poolDrainTs == null || t1 > poolDrainTs)) poolDrainTs = t1;
-        }
-      }
-      if (!backendAllowsShare) continue;
-      if (ph && (ph.online === false || ph.drain || ph.returned)) continue;
-      if (!h) continue;
-      const stCode = hostState(h, now).code;
-      if (stCode === "down" || stCode === "draining" || stCode === "prep") continue;
-      const row = hostRowById ? hostRowById.get(hid) : null;
-      const hc = row ? row.hc : ((h.status?.info?.gpus || []).length
-        ? hostGpuCards(h, {isOtherJob, visibleProject, projLabel: pid => pname(pid), projColor: pid => color(pid), etaOf, admin: false})
-        : null);
-      if (!hc || !hc.cards.length) continue;
-      const allHeld = isHostAllHeld(hc);
-      const firstVisit = !seenSchedHosts.has(hid);
-      seenSchedHosts.add(hid);
-      if (allHeld || hc.summary.hostExcl) continue;
-
-      for (const c of hc.cards) {
-        if (c.state !== "run" && c.state !== "other_proj") continue;
-        if (c.backend === "mps" || c.hostExclLocked) continue;
-        if (c.unacct || c.ownerPaused || c.kaStuck || (c.holds && c.holds.length > 0)) continue;
-        if (c.g?.exclusive || c.g?.excl) continue;
-        if (cardHasExt(h, c.uuid)) continue;
-        const cJobs = c.jobs || [];
-        if (!cJobs.length || cJobs.some(j => j?.excl) || c.job?.excl) continue;
-        const freeMb = cardFreeVramMb(h, c, !hasBackendMaxFree);
-        if (freeMb != null && freeMb >= POOL_SHARE_MIN_MB) {
-          pShareCards += 1;
-          if (pMaxFreeMb == null || freeMb > pMaxFreeMb) pMaxFreeMb = freeMb;
-          if (firstVisit) {
-            shareableCards += 1;
-            if (maxFreeVramMb == null || freeMb > maxFreeVramMb) maxFreeVramMb = freeMb;
-          }
-        }
-      }
-    }
-    let pFallbackMb = null;
-    if (backendAllowsShare && hasBackendMaxFree && pShareCards === 0 && u.schedFreeGpus === 0
-        && backendMaxFreeMb != null && backendMaxFreeMb >= POOL_SHARE_MIN_MB) {
-      pFallbackMb = Math.floor(backendMaxFreeMb);
-      if (pMaxFreeMb == null || pFallbackMb > pMaxFreeMb) pMaxFreeMb = pFallbackMb;
-      if (fallbackShareMb == null || pFallbackMb > fallbackShareMb) fallbackShareMb = pFallbackMb;
-    }
-    byPool.set(p.id, {
-      nextFreeTs: pNextFreeTs,
-      shareableCards: pShareCards,
-      maxFreeVramMb: pMaxFreeMb,
-      hasShareFallback: pShareCards === 0 && pFallbackMb != null,
-    });
+    const pDrainTs = typeof p?.drain_ts === "number" && Number.isFinite(p.drain_ts) && p.drain_ts > now ? p.drain_ts : null;
+    if (pDrainTs != null && (poolDrainTs == null || pDrainTs > poolDrainTs)) poolDrainTs = pDrainTs;
+    if (p?.drain_prep) poolDrainPrep = true;
+    byPool.set(p.id, {nextFreeTs: pNextFreeTs, shareableCards: effShareCards, maxFreeVramMb: pMaxFreeMb});
   }
-  const effMaxFreeVramMb = maxFreeVramMb != null
-    ? (fallbackShareMb != null ? Math.max(maxFreeVramMb, fallbackShareMb) : maxFreeVramMb)
-    : fallbackShareMb;
   return {
     nextFreeTs: nextCands.length ? Math.min(...nextCands) : null,
     shareableCards,
-    maxFreeVramMb: effMaxFreeVramMb,
-    hasShareFallback: shareableCards === 0 && fallbackShareMb != null,
+    maxFreeVramMb,
     poolDrainTs,
     poolDrainPrep,
     byPool,
@@ -1278,10 +1192,9 @@ function homeKpiData() {
   const poolMaxFree = poolViews.reduce((m, x) => Math.max(m, x.u.maxFree), 0);
   const poolQueued = poolViews.reduce((s, x) => s + x.u.poolQueued, 0);
   const usePoolCompute = selfView && pools.length > 0 && (poolTotalGpus > 0 || totalGpus === 0);
-  const hostRowById = new Map(hostRows.map(r => [r.h.id, r]));
   const poolAvail = usePoolCompute
-    ? poolComputeAvailability(poolViews, allHosts, now, hostRowById)
-    : {nextFreeTs: null, shareableCards: 0, maxFreeVramMb: null, hasShareFallback: false, poolDrainTs: null, poolDrainPrep: false, byPool: new Map()};
+    ? poolComputeAvailability(poolViews, now)
+    : {nextFreeTs: null, shareableCards: 0, maxFreeVramMb: null, poolDrainTs: null, poolDrainPrep: false, byPool: new Map()};
   const allJobs = allHosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
   const waitMeta = homeWaitingData(allHosts), allw = waitMeta.items;
   const allWaits = allw.filter(isWaitTask), allBlocked = allw.filter(isBlockedQueue);
@@ -1428,11 +1341,9 @@ function homeKpiBuildCards(kd) {
     : allHosts.length ? `${hostsUp}<small> / ${allHosts.length} 台在线</small>` : `0<small> 台主机</small>`;
   const uCompWarn = usePoolCompute ? poolSchedFree === 0 : (totalGpus > 0 && freeGpus === 0);
   const {nextFreeTs, shareableCards, maxFreeVramMb} = poolAvail;
-  const shareGib = maxFreeVramMb != null && maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(maxFreeVramMb / 1024) : 0;
+  const shareGib = shareableCards > 0 && maxFreeVramMb != null && maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(maxFreeVramMb / 1024) : 0;
   const nextShort = nextFreeTs ? `最快约 ${dur(nextFreeTs - now)}后空卡` : "";
-  const shareShort = shareGib > 0
-    ? (shareableCards > 0 ? `${shareableCards} 卡可拼（最高剩 ${shareGib}G）` : `可拼卡（最高剩 ${shareGib}G）`)
-    : "";
+  const shareShort = shareGib > 0 ? `${shareableCards} 卡可拼（最高剩 ${shareGib}G）` : "";
   const uCompSub = usePoolCompute
     ? (poolSchedFree > 0
       ? `单机连空 ${poolMaxFree} 卡 · 全池排队 ${poolQueued}`
@@ -1443,7 +1354,7 @@ function homeKpiBuildCards(kd) {
     : totalGpus > 0 ? `显存 ${vramPct ?? "—"}% · 算力 ${U.v != null ? U.big : "—"}`
     : (allHosts.length ? `无 GPU 主机 · 在线 ${hostsUp} 台` : "暂无可用主机");
   const shareTipLine = shareGib > 0
-    ? `可拼卡余量：${shareableCards > 0 ? `${shareableCards} 卡可拼，` : ""}最高剩 ${floorGibText(maxFreeVramMb)} GiB`
+    ? `可拼卡余量：${shareableCards} 卡可拼，最高剩 ${floorGibText(maxFreeVramMb)} GiB`
     : "可拼卡余量：暂无可拼";
   const uCompTip = usePoolCompute
     ? (poolSchedFree > 0
@@ -1513,11 +1424,11 @@ function kpiComputeDrawer(kd) {
   const {selfView, now, allHosts, hostsUp, hostRows, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
     pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail} = kd;
   const {nextFreeTs, shareableCards, maxFreeVramMb, poolDrainTs, poolDrainPrep, byPool} = poolAvail;
-  const shareGib = maxFreeVramMb != null && maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(maxFreeVramMb / 1024) : 0;
+  const shareGib = shareableCards > 0 && maxFreeVramMb != null && maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(maxFreeVramMb / 1024) : 0;
   const sub = usePoolCompute
     ? (poolSchedFree > 0
       ? `所属算力池可立跑 ${poolSchedFree}/${poolTotalGpus} 卡 · 单机连空 ${poolMaxFree} 卡`
-      : `所属算力池可立跑 0/${poolTotalGpus} 卡${nextFreeTs ? ` · 最快约 ${dur(nextFreeTs - now)}后空卡` : ""}${shareGib > 0 ? ` · ${shareableCards > 0 ? `${shareableCards} 卡可拼` : "可拼卡"}` : ""}`)
+      : `所属算力池可立跑 0/${poolTotalGpus} 卡${nextFreeTs ? ` · 最快约 ${dur(nextFreeTs - now)}后空卡` : ""}${shareGib > 0 ? ` · ${shareableCards} 卡可拼` : ""}`)
     : `在线 ${hostsUp}/${allHosts.length} 台${totalGpus ? ` · 共 ${totalGpus} 张 GPU` : ""}`;
   const stats = usePoolCompute
     ? [
@@ -1534,10 +1445,10 @@ function kpiComputeDrawer(kd) {
       },
       {
         k: "可拼卡余量",
-        v: shareGib > 0 ? (shareableCards > 0 ? `${shareableCards}<small> 卡</small>` : "可拼") : "—",
+        v: shareGib > 0 ? `${shareableCards}<small> 卡</small>` : "—",
         s: shareGib > 0 ? `最高剩 ${floorGibText(maxFreeVramMb)} GiB` : "暂无可拼",
         tip: shareGib > 0
-          ? `${shareableCards > 0 ? `当前有 ${shareableCards} 张非独占在跑卡剩余显存 ≥ 4 GiB，` : "当前存在非独占在跑卡可拼显存，"}最高单卡剩约 ${floorGibText(maxFreeVramMb)} GiB（不含独占卡、整机独占与留卡排空）`
+          ? `当前有 ${shareableCards} 张非独占在跑卡剩余显存 ≥ 4 GiB，最高单卡剩约 ${floorGibText(maxFreeVramMb)} GiB（不含独占卡、整机独占与留卡排空）`
           : "当前无非独占、未锁卡且剩余显存 ≥ 4 GiB 的在跑卡",
       },
       {k: "全池排队", v: `${poolQueued}<small> 个</small>`, s: `${pools.length} 个算力池`},
@@ -1566,12 +1477,12 @@ function kpiComputeDrawer(kd) {
         ? `可立跑 <b>${u.schedFreeGpus}</b>/${u.totalGpus} 卡`
         : `空 <b>${u.freeGpus}</b>/${u.totalGpus} 卡${u.schedFreeGpus < u.freeGpus ? `（可调度 ${u.schedFreeGpus}）` : ""}`;
       const pa = byPool.get(p.id);
-      const pShareGib = pa?.maxFreeVramMb != null && pa.maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(pa.maxFreeVramMb / 1024) : 0;
+      const pShareGib = pa?.shareableCards > 0 && pa?.maxFreeVramMb != null && pa.maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(pa.maxFreeVramMb / 1024) : 0;
       const pLead = !u.totalGpus ? "当前无在线 GPU"
         : u.schedFreeGpus > 0 ? `单机连空 ${u.maxFree} 卡`
         : [
           pa?.nextFreeTs ? `最快约 ${dur(pa.nextFreeTs - now)}后空卡` : "",
-          pShareGib > 0 ? `${pa.shareableCards > 0 ? `${pa.shareableCards} 卡可拼` : "可拼卡"}（最高剩 ${pShareGib}G）` : "",
+          pShareGib > 0 ? `${pa.shareableCards} 卡可拼（最高剩 ${pShareGib}G）` : "",
         ].filter(Boolean).join(" · ") || "当前满载";
       const subParts = selfView
         ? [pLead, u.hasStat ? `我的在用 ${gpuNum(u.myGpus)} 卡` : "", u.otherGpus > 0 ? `他人占用 ${gpuNum(u.otherGpus)} 卡` : "", `全池排队 ${u.poolQueued}`].filter(Boolean)

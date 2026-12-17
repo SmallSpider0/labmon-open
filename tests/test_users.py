@@ -3519,6 +3519,61 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
                                    "my_stat": {"puse": 19, "crank": 2, "weight": 5}}]}
                 self.assertNotIn("my_stat", PO.summary(bare, bob, acc_b, pool_map=pm)["pools"][0])
 
+    def test_pool_view_projects_shareable_and_drain_without_leaking(self):
+        """#1238：真实 pool.tick -> users.view(lite=True/False) 均准确投影含保活回收的可拼卡与含他人共享积压的清队时刻且零泄露。"""
+        import labmon.config as CF
+        import labmon.overview as O
+        import labmon.pool as PO
+        t_now = 1795140700.0
+        um = {"amy": {"role": "user", "fleet_person": "Amy"}, "bob": {"role": "user", "fleet_person": "Bob"}}
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
+                     "members": ["amy", "bob"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        hcfg = {"id": "h1", "label": "H1", "ssh": "root@192.0.2.16", "worker_home": "/data/w", "share": "pool"}
+        st = {
+            "t": t_now, "shared_pools": ["p1"], "shared_scope": {"p1": None},
+            "info": {"gpus": [
+                {"i": 0, "uuid": "G0", "name": "A6000", "used": 26000, "total": 49140},
+                {"i": 1, "uuid": "G1", "name": "A6000", "used": 40000, "total": 49140},
+            ]},
+            "keepalive": {"ctl": True, "stuck": None},
+            "gpu_procs": [{"uuid": "G0", "owner": "keepalive", "mb": 22000.0}],
+            "room": {"gpus": {"G0": 1000.0, "G1": 8192.0}},
+            "running": [
+                {"project": "p-bob", "name": "b_secret", "gpus": ["G0"], "hold": False, "prog": {"eta_ts": t_now + 1800}},
+                {"project": "p-bob", "name": "b_secret2", "gpus": ["G1"], "hold": False, "prog": {"eta_ts": t_now + 1800}},
+            ],
+            "waiting": [], "todo": [],
+            "plan": {"t": t_now, "lanes": [
+                {"project": "p-bob", "root": "/r", "queue": "q.txt", "shared": "p1", "fc": True, "jobs": [
+                    {"name": "b_secret", "run": True, "t0": t_now - 300, "t1": t_now + 1800, "gpus": [0]},
+                    {"name": "b_backlog", "run": False, "t0": t_now + 1800, "t1": t_now + 6 * 3600, "host": "h1", "gpus": [0]},
+                ]},
+            ]},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            e1 = O._host_entry(hcfg, {"status": st, "worker_alive": True}, None, False, None, Path(td), t_now, pool_map=pm)
+            e1["worker_up"] = True
+            owners = {"p-amy": "amy", "p-bob": "bob"}
+            with mock.patch.object(CF, "all_hosts", return_value=[hcfg]), mock.patch.object(CF, "pools", return_value=pm), \
+                    mock.patch.object(U, "_read", return_value={"users": um}), \
+                    mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
+                snap_pool = PO.tick([e1], [], t_now, pool_map=pm)
+                snap = {"generated": t_now, "hosts": [e1], "projects": [{"id": "p-amy"}, {"id": "p-bob"}],
+                        "regs": [], "occ": {}, "sched": None, "disk": None, "fleet": None, "pool": snap_pool}
+                amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
+                acc_a = U.Access({"p-amy"}, {"h1"}, {"h1"})
+                for lite in (False, True):
+                    vu = U.view(amy, snap, acc_a, lite=lite)
+                    p_out = vu["pool"]["pools"][0]
+                    self.assertEqual((p_out["shareable_cards"], p_out["shareable_max_free_mb"]), (2, 23000))
+                    self.assertEqual((p_out["drain_ts"], p_out["drain_prep"]), (int(t_now + 6 * 3600), False))
+                    # 证实他人未认领共享积压已从 host plan 裁剪，单靠前端扫 host plan 必然漏算
+                    h_ends = [j.get("t1") or 0 for ln in vu["hosts"][0]["status"]["plan"]["lanes"] for j in ln.get("jobs") or []]
+                    self.assertLessEqual(max(h_ends, default=0), t_now + 1800)
+                    dumped = json.dumps(vu, ensure_ascii=False)
+                    for secret in ("bob", "p-bob", "b_secret", "b_backlog"):
+                        self.assertNotIn(secret, dumped)
+
     def test_clean_sched_r2_redacted_identity_archived_denom_and_private_gpu_active(self):
         """#1151 R2：空项目/仅归档二次投影幂等与跨查看者/跨角色隔离；归档独占 pk 计入 cpeople；管理员裁剪隐藏私有机不泄 gpu_active。"""
         from labmon import config as CF, overview as O
