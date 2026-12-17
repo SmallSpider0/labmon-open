@@ -70,6 +70,22 @@ declare global {
   function loadPoolQueueMore(pid: string, opts?: {foldKey?: string; sync?: boolean}): Promise<boolean>;
   const POOL_Q_MORE: Record<string, any>;
   let OCC_PLAN: any;
+  type ColabPackPolicy = "pool" | "same_user" | "off";
+  interface ColabSlot {
+    owner?: string;
+    state: string;
+    project?: string | null;
+    jobs_name?: string | null;
+    job_name?: string | null;
+    job_id?: number;
+    attempt_id?: string;
+    vram_gb: number;
+    used_vram_gb?: number | null;
+    ram_gb: number;
+    cpus: number;
+    excl?: "gpu" | "host" | null;
+    progress?: [number, number] | null;
+  }
   function colabPoolDriveSec(pool: any, opts?: any): string;
   function colabEditWeightInput(el: HTMLInputElement, rerender?: boolean): void;
   function colabRankReasonMeta(reason: string | null | undefined): {label: string; tone: string; desc: string} | null;

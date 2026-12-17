@@ -186,7 +186,11 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 ### Colab 池物理租约与任务槽位
 
-默认调度仍只向空卡发单。并发上限按物理 VM 计数。热卡摘要保留单任务字段，另有 `slots`、`reserved_vram_gb`、`reserved_ram_gb`、`reserved_cpus`。空卡的槽列表为空。每槽含 `attempt_id`、`job_id`、`owner`、`state`、`started_at`、`vram_gb`、`ram_gb`、`cpus` 和 `excl`。普通成员在热卡、槽位、抢卡任务和历史中均看不到其他任务的编号、尝试和项目，也看不到池主专属的同步阶段与交付凭据。
+池主通过 `POST /api/colab/pools/<pid>/config` 设置 `pack_policy`。新池和缺字段的旧池默认 `pool`，同池成员可共享容器和显卡。`same_user` 要求所有槽的提交者相同，`off` 限单卡单任务。省略保持原值，非法值回 400，非池主改动回 403。池列表、详情、配置响应、供给视图和总览在顶层返回该字段。只影响后续预约，不中断在跑任务，也不重置并发探测。
+
+调度按公平排位先拼符合档位的在跑 VM，再用空卡，仍有需求才申请新卡。每台最多 4 槽，追加后等所有槽确认在跑。仅单 GPU 任务可拼，任一槽缺少正显存声明和有效同类历史，或写了 `excl=gpu|host`（亦可写 `exclusive=`），均独占。来源为 Agent 的新鲜 worker 状态，GPU 利用率须低于 90%，仅刚启动、显存全空且尚无进程样本时允许缺少利用率。可用显存扣除各槽尚未实占的预留后至少为新任务显存加 1 GiB。RAM 同样扣未实占预留并留出 worker 安全余量，CPU 按核数记账。冻结、停机、重置、抢救或租约未核实时不追加。
+
+并发上限按物理 VM 计数。热卡摘要保留单任务字段，另有 `slots`、`reserved_vram_gb`、`reserved_ram_gb`、`reserved_cpus`。空卡的槽列表为空。每槽含 `attempt_id`、`job_id`、`owner`、`state`、`started_at`、`vram_gb`、`ram_gb`、`cpus` 和 `excl`。可见任务另有 `project`、`jobs_name`、`job_name`。拼卡时按实例和尝试关联实占 `used_vram_gb` 及进度 `progress`（当前步、总步数），缺采样为 `null`。普通成员在等待队列、热卡、槽位、抢卡任务和历史中均看不到其他任务的编号、尝试和项目，也看不到池主专属的同步阶段与交付凭据。
 
 受管 Agent 在 `pool_lease` 保留首槽摘要，同时声明 `slot_protocol=1`，上报 `active_slots`、`active_attempt_ids` 和 `completed_slots`。仅在当前实例按此协议确认在跑槽后，才可预约同租约的追加任务并下发 `append_slot=true`。旧 Agent 保留单槽绑定与上传权限。
 

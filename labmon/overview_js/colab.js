@@ -2218,6 +2218,51 @@ function colabCompactResBars(p, liveEntries, now) {
   return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">实时水位与额度</span><span class="sp"></span>${p.updated ? `<span class="sm mut">同步于 ${esc(tsNear(p.updated))}</span>` : ""}${syncBtn}</div><div class="pres-rows">${vRow}${mRow}${cuRow}</div></div>`;
 }
 
+/** 同卡各槽的日志与停单都按尝试编号定位，整机释卡只给单任务。
+ * @param {any} p
+ * @param {string} hid
+ * @param {any} task
+ */
+function colabRackActions(p, hid, task) {
+  const {qProj, qJobs, qJob, qAid, isManaged, wcActive, curJ, h, shared} = task;
+  const hasTaskId = !!(qProj && qJobs && qJob);
+  const canPoolKill = isManaged && wcActive && hasTaskId && !!qAid;
+  const ltBtn = hasTaskId && canReadPoolJobLog({project: qProj})
+    ? logTailBtn({project: qProj, host: isManaged ? p.pool_id : logTailHostForJob(curJ, h), root: curJ?.root || "", jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}, {withLabel: true})
+    : "";
+  const canCtl = canControlPoolJob({project: qProj || h?.project || ""});
+  const taskBtn = (act, label, impact, cls) => colabConfirmBtn(
+    colabJobKey(act, p.pool_id, qProj, qJobs, qJob, qAid),
+    `data-cp-act="${act}" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="1" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}" data-aid="${esc(qAid)}"`,
+    label, `${qProj} / ${qJob} · ${impact}`, cls);
+  const stopKeepBtn = canCtl && canPoolKill
+    ? taskBtn("kill-keep", "停单保卡", "仅停止当前任务，保留实例供后续任务复用。", "btn mini-btn") : "";
+  let relBtn = "";
+  if (!shared && canPoolKill && canCtl) {
+    relBtn = taskBtn("release", "释卡", "停止当前任务并释放 Colab 实例。", "btn mini-btn dz");
+  }
+  return {ltBtn, stopKeepBtn, relBtn, canPoolKill};
+}
+
+/** @param {any} p @param {string} hid @param {ColabSlot[]} slots */
+function colabRackSlots(p, hid, slots) {
+  return `<div class="colab-slots">${slots.map(s => {
+    const visible = s.project && s.job_name && s.attempt_id;
+    const title = visible ? `${s.project}/${s.job_name}` : "其他成员任务";
+    const mem = s.used_vram_gb != null ? `显存 ${g1(s.used_vram_gb)} GiB` : `预留 ${g1(s.vram_gb)} GiB`;
+    const state = s.state === "start_pending" ? "启动中" : s.state === "running" ? "运行中" : "收尾中";
+    const prog = visible && s.progress ? ` · ${s.progress[0]}/${s.progress[1]}` : "";
+    const actions = visible && colabRackActions(p, hid, {
+      isManaged: true, shared: true, wcActive: s.state === "running",
+      qProj: s.project, qJobs: s.jobs_name, qJob: s.job_name, qAid: s.attempt_id,
+    });
+    return `<div class="colab-slot"><div class="colab-slot-info">
+        <b title="${esc(title)}">${esc(title)}</b>
+        <span class="sm mut num">${esc(state + prog)} · ${esc(mem)}</span>
+      </div>${actions ? `<span class="prc-acts">${actions.ltBtn}${actions.stopKeepBtn}</span>` : ""}</div>`;
+  }).join("")}</div>`;
+}
+
 /**
  * Colab 池底部第 2 块：复用 .pool-racks-fold + .pracks 机架卡展示在线实例与可收编手工会话。
  * @param {any} p
@@ -2233,11 +2278,14 @@ function colabRacksSec(p, liveEntries, now) {
     const label = h?.label || wc?.session_name || hid;
     const reuseN = Number(wc?.reuse_count || h?.reuse_count || 0);
     const js = h ? jobsOf(h) : [];
-    const curJ = js[0] || null;
+    const shared = wc?.slots?.length > 1;
+    const curJ = wc?.slots?.length
+      ? (!shared && wc.attempt_id && js.find(j => j.attempt_id === wc.attempt_id)) || null
+      : js[0] || null;
     const hm = colabHostMetrics(h);
     const gpus = hm.gpus;
     const specTxt = [wc?.accel || h?.accel || h?.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h?.high_mem) ? "高内存" : ""].filter(Boolean).join(" · ");
-    const reuseBadge = reuseN > 1 ? `<span class="badge b-ok tag-sm num">⚡ 连跑 ${reuseN} 单</span>` : "";
+    const reuseBadge = shared ? `<span class="badge b-acc tag-sm num">${wc.slots.length} 槽</span>` : reuseN > 1 ? `<span class="badge b-ok tag-sm num">⚡ 连跑 ${reuseN} 单</span>` : "";
     const isRescuing = !!(p.is_owner && (wc?.guard_state === "rescuing" || wc?.state === "draining_release" || wc?.rescue_until != null || wc?.drive_stage === "rescuing"));
     const dStage = p.is_owner && typeof colabDriveStageMeta === "function" ? colabDriveStageMeta(wc?.drive_stage) : null;
     const isDriveExpired = !!(p.is_owner && wc?.drive_stage === "expired");
@@ -2274,7 +2322,7 @@ function colabRacksSec(p, liveEntries, now) {
     const qJob = wcIdle ? "" : (wc?.job_name || wc?.current_job || curJ?.name || "");
     const qUser = wcIdle ? "" : (wc?.submitted_by || wc?.current_user || "");
     const qAid = wcIdle ? "" : (wc?.attempt_id || curJ?.attempt_id || "");
-    const activeJobLabel = wcIdle ? "" : (qProj && qJob ? `${qProj}/${qJob}` : (!isManaged && curJ ? `${curJ.project || ""}/${curJ.name || "任务"}` : ""));
+    const activeJobLabel = shared ? "同卡拼跑" : wcIdle ? "" : (qProj && qJob ? `${qProj}/${qJob}` : (!isManaged && curJ ? `${curJ.project || ""}/${curJ.name || "任务"}` : ""));
     const slotHtml = gpus.length
       ? `<div class="pslots c2">${gpus.map((g, i) => {
           const uPct = g.util != null ? Math.max(0, Math.min(100, Number(g.util))) : 0;
@@ -2300,22 +2348,10 @@ function colabRacksSec(p, liveEntries, now) {
       const mPct = Math.min(100, 100 * hm.mUsed / hm.mTot);
       resRows.push(`<div class="prc-cpu-row"><span class="prc-cpu-lbl">内存</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${g1(hm.mUsed)}/${g1(hm.mTot)} G</span></div>`);
     }
-    const hasTaskId = !!(qProj && qJobs && qJob);
-    const canPoolKill = isManaged && wcActive && hasTaskId && !!qAid;
-    const ltBtn = hasTaskId && canReadPoolJobLog({project: qProj})
-      ? logTailBtn({project: qProj, host: isManaged ? p.pool_id : logTailHostForJob(curJ, h), root: curJ?.root || "", jobs: qJobs, job: qJob, attempt_id: qAid, artifact_dir: curJ?.artifact_dir || ""}, {withLabel: true})
-      : "";
-    const canCtl = canControlPoolJob({project: qProj || h?.project || ""});
-    const taskBtn = (act, label, impact, cls) => colabConfirmBtn(
-      colabJobKey(act, p.pool_id, qProj, qJobs, qJob, qAid),
-      `data-cp-act="${act}" data-cpid="${esc(p.pool_id)}" data-hid="${esc(hid)}" data-managed="1" data-proj="${esc(qProj)}" data-jobs="${esc(qJobs)}" data-job="${esc(qJob)}" data-aid="${esc(qAid)}"`,
-      label, `${qProj} / ${qJob} · ${impact}`, cls);
-    const stopKeepBtn = canCtl && canPoolKill
-      ? taskBtn("kill-keep", "停单保卡", "仅停止当前任务，保留实例供后续任务复用。", "btn mini-btn") : "";
-    let relBtn = "";
-    if (canPoolKill && canCtl) {
-      relBtn = taskBtn("release", "释卡", "停止当前任务并释放 Colab 实例。", "btn mini-btn dz");
-    } else if (isManaged && wc?.state === "warm_idle" && LIVE && p.is_owner && ME?.write !== false) {
+    const {ltBtn, stopKeepBtn, canPoolKill, relBtn: taskRelease} = colabRackActions(p, hid,
+      {qProj, qJobs, qJob, qAid, isManaged, wcActive, curJ, h, shared});
+    let relBtn = taskRelease;
+    if (isManaged && wc?.state === "warm_idle" && LIVE && p.is_owner && ME?.write !== false) {
       const wSpec = colabWarmReleaseSpec(p, wc, hid, label);
       if (wSpec) {
         relBtn = popMenu(
@@ -2362,7 +2398,7 @@ function colabRacksSec(p, liveEntries, now) {
         guardParts.push(`<span class="colab-guard-item${cls}" ${tip(dStage.tip)}>${esc(dStage.label)}</span>`);
       }
     }
-    if (!wcIdle) {
+    if (!wcIdle && !shared) {
       const maxCu = typeof wc?.max_cu === "number" && Number.isFinite(wc.max_cu) && wc.max_cu > 0 ? wc.max_cu : null;
       const estCu = typeof wc?.est_cu === "number" && Number.isFinite(wc.est_cu) ? wc.est_cu : null;
       if (maxCu != null) {
@@ -2396,10 +2432,11 @@ function colabRacksSec(p, liveEntries, now) {
     cards.push(`<div class="prc">
       <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(label)}">${esc(label)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span>${reuseBadge}${stBadge}</span></div>
       ${slotHtml}
+      ${shared ? colabRackSlots(p, hid, wc.slots) : ""}
       ${resRows.length ? `<div class="prc-cpu">${resRows.join("")}</div>` : ""}
       ${guardHtml}
       ${cardDrHtml}
-      <div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(ftLeftTxt)}">${esc(ftLeftTxt)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>
+      ${shared ? "" : `<div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(ftLeftTxt)}">${esc(ftLeftTxt)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>`}
     </div>`);
   }
   const sm = colabSupplyMeta(p, now);
@@ -2711,6 +2748,7 @@ function colabDriveManualFold(pid, ds, opts = {}) {
 
 /** 与后端 labmon/colab_pool/model.py 对齐的 Colab 池默认策略常量（仅作离线/合成快照缺 has_custom_config 时的兜底比对）。 */
 const COLAB_POOL_DEFAULTS = {
+  pack_policy: "pool",
   concurrency_mode: "auto",
   max_concurrent: 5,
   default_timeout_min: 360,
@@ -2751,6 +2789,7 @@ function colabPoolIsUsable(p) {
   const defaultLabel = p.owner ? `${p.owner} 的 Colab 池` : "";
   const cleanLabel = String(p.label || "").trim();
   const hasManualCfg = p.has_custom_config === true
+    || (p.pack_policy && p.pack_policy !== COLAB_POOL_DEFAULTS.pack_policy)
     || (typeof p.concurrency_mode === "string" && p.concurrency_mode !== COLAB_POOL_DEFAULTS.concurrency_mode)
     || (typeof p.max_concurrent === "number" && p.max_concurrent !== COLAB_POOL_DEFAULTS.max_concurrent)
     || (typeof p.default_timeout_min === "number" && p.default_timeout_min !== COLAB_POOL_DEFAULTS.default_timeout_min)
@@ -3978,6 +4017,7 @@ function colabEditInit(pid) {
   const initForm = {
     label: String(p.label || ""),
     concurrency_mode: initMode,
+    pack_policy: p.pack_policy ?? COLAB_POOL_DEFAULTS.pack_policy,
     max_concurrent: String(p.max_concurrent ?? (initMode === "auto" ? 5 : 1)),
     default_timeout_min: String(p.default_timeout_min ?? 360),
     default_max_cu: p.default_max_cu != null ? String(p.default_max_cu) : "",
@@ -4096,6 +4136,9 @@ function colabInviteLockedBadges(st) {
   }
   return map;
 }
+
+/** @type {Record<ColabPackPolicy, string>} */
+const COLAB_PACK_LABELS = {pool: "允许同池拼卡（默认）", same_user: "仅同用户拼卡", off: "单卡独占"};
 
 /** @param {any} f */
 function colabAdvSummary(f) {
@@ -4461,6 +4504,14 @@ function colabEditDrawer(pid) {
         <div class="colab-eff-targets sm"><span class="mut">目标显卡</span><b>${esc(colabGrabTargetsText(targets))}</b>
           ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>去抢卡设置调整</button><span class="mut">切换前请先保存改动</span>` : ""}
         </div>
+        <div class="colab-adv-sec">
+          <label class="colab-adv-sec-hd">同卡拼卡策略
+            ${isOwner ? `<select class="ain" data-cedf="pack_policy"${dis}>${Object.entries(COLAB_PACK_LABELS).map(([k, text]) =>
+              `<option value="${k}"${f.pack_policy === k ? " selected" : ""}>${text}</option>`).join("")}</select>`
+            : `<b>${esc(COLAB_PACK_LABELS[f.pack_policy])}</b>`}
+          </label>
+          <span id="ced-pack-hint" class="sm mut"${f.pack_policy === "pool" ? "" : " hidden"}>同池成员共享同一容器和显卡，单个任务可写 <code>excl=gpu</code> 独占。</span>
+        </div>
         <div class="colab-adv-sec colab-adv-nums">
           <div class="colab-adv-num-grid">
             <label class="colab-num-field">
@@ -4608,6 +4659,10 @@ function colabEditInput(el) {
     return;
   }
   CED.form[k] = el.value;
+  if (k === "pack_policy") {
+    const hint = document.getElementById("ced-pack-hint");
+    if (hint) hint.hidden = el.value !== "pool";
+  }
 }
 /**
  * 成员权重输入处理：input 时仅更新草稿与实时占比、份额条图例、均分徽标及恢复均分按钮（不重绘防失焦），change 时完整同步。
@@ -4737,6 +4792,7 @@ function colabValidateEditForm(st) {
   /** @type {Record<string, any>} */
   const cfgPatch = {};
   if (labelStr !== String(orig.label || "").trim()) cfgPatch.label = labelStr;
+  if (f.pack_policy !== orig.pack_policy) cfgPatch.pack_policy = f.pack_policy;
   if (capMode !== orig.concurrency_mode) cfgPatch.concurrency_mode = capMode;
   if (Number(maxCStr) !== Number(orig.max_concurrent)) cfgPatch.max_concurrent = Number(maxCStr);
   if (Number(toStr) !== Number(orig.default_timeout_min)) cfgPatch.default_timeout_min = Number(toStr);

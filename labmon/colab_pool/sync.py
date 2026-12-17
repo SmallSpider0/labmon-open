@@ -9,7 +9,7 @@ from ..colab_drive_sync import DriveSyncError, delivery_proof
 from . import drive_plan as DP
 from .guard import delivery_deadline
 from .attempts import DRIVE_KEYS, settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
-from .model import (slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
+from .model import (remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
                     colab_pool_owner, is_pool_owned_session, _sessions_snapshot_trustworthy)
 from .pools import _is_member_in_conn
 
@@ -70,6 +70,8 @@ def _assignment(conn, pid, card, shares, now):
         job["shared_slot"] = True
     if stage == "preparing" and card["state"] == "start_pending":
         job["previous_gen"] = card["lease_gen"]-1
+        if (card.get("start_binding") or {}).get("append"):
+            job["append_slot"] = True
     until = card.get("prepare_until") or card.get("delivery_until")
     if until:
         job["remaining_s"] = max(0, until-now)
@@ -193,7 +195,7 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
     return changed
 
 
-def cancel_preparation(conn, card, now, *, stopped=False):
+def cancel_preparation(conn, card, now, *, stopped=False, vm=None):
     """尚未投递启动。结束本次预约，恢复物理实例原代次，不向上一单发 reset。"""
     from .attempts import _record_attempt_finish_in_tx
     msg = "启动前已取消" if stopped else "输入准备失败或超时，请检查授权、目录绑定与项目包"
@@ -210,7 +212,11 @@ def cancel_preparation(conn, card, now, *, stopped=False):
                                      rc=143 if stopped else 125, last_line=msg, now=now)
 
         mark_not_started(conn, card, now)
-        rollback_prepare(card)
+        rollback_prepare(card, vm=vm)
+        if vm is not None:
+            remove_cleaned_slot(vm, card)
+            DB.colab_bump_gen(conn)
+            return
     else:
         conn.execute("UPDATE colab_leases SET state='released', released_at=? WHERE lease_id=? AND state='active'",
                      (now, card["lease_id"]))
@@ -228,12 +234,12 @@ def cancel_preparation(conn, card, now, *, stopped=False):
     DB.colab_bump_gen(conn)
 
 
-def inspect_delivery(conn, pid, card, now):
+def inspect_delivery(conn, pid, card, now, *, vm=None):
     if card.get("sync_mode") != "auto":
         return False
     if card.get("drive_stage") == "preparing":
         if card.get("prepare_failed") or not _assignment(conn, pid, card, DP.bindings(conn, pid), now):
-            cancel_preparation(conn, card, now)
+            cancel_preparation(conn, card, now, vm=vm)
             return True
     elif now >= delivery_deadline(card) and card.get("drive_stage") not in ("expired", "confirmed"):
         card["delivery_until"] = delivery_deadline(card)

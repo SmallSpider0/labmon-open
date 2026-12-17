@@ -101,12 +101,19 @@ class _SlotFixture:
         self.aid = self.first["attempt_id"]
         self.save_agent(self.heartbeat({})["pool_lease"])
 
+    def sample_room(self, *, free=20480, util=35, used=5, cpus=8, running=None, age=0):
+        gpu = dict(i=0, name="A100", uuid="card", total=24576, used=24576-free, free=free, util=util)
+        info = dict(gpus=[gpu], mem=dict(limit=32, used=used), nproc=cpus)
+        status = dict(t=self.now-age, info=info, running=running or [], waiting=[], external=[], queues=[])
+        ephemeral.save_json(agent._state_file(self.hid), dict(last_sync=self.now, status=status))
+
     def save_agent(self, pl):
         path = ephemeral._file(self.hid)
         rec = json.loads(path.read_text(encoding="utf-8"))
         ephemeral.save_json(path, dict(rec, pool_lease=pl))
 
     def append_slot(self, job_id=None, aid="second", *, prepared=False):
+        self.sample_room()
         with store.colab_write_tx("绑定第二槽") as db:
             ps = json.loads(model._provider_row(db, self.pid)[0])
             grab = model._norm_colab_grab(ps["grab"])
@@ -167,6 +174,217 @@ class _SlotFixture:
             sessions._sync_warm_cards_from_sessions(state, [], self.now+80+seq, conn=db,
                 sample_key=f"missing-{seq}", observed_at=self.now+seq, sample_seq=seq, boot_id="boot")
         self.assertFalse(state["warm_cards"])
+
+
+class Packing(_SlotFixture, MediumTest):
+    def config(self, **body):
+        return pool.update_pool_config(self.pid, body, who=self.owner, t=self.now)
+
+    def dispatch(self, jid=None):
+        return pool.dispatch_pool_lease_start(self.pid, self.hid, jid or self.second, t=self.now,
+            dispatch_fn=lambda *_: dict(ok=True, data=dict(accepted=True, stage="running", warm_state="busy")))
+
+    def add_job(self, actor, project, hints):
+        args = actor, project, self.pid, "more.txt"
+        pool.queue_new(*args, t=self.now)
+        return pool.queue_add(*args, ["more|echo ok # " + hints], t=self.now)["job_ids"]["more"]
+
+    def test_config_route_and_projection(self):
+        from labmon import serve
+        from unittest.mock import Mock
+        self.assertEqual(model._norm_colab_grab({})["pack_policy"], "pool")
+        for bad in ("all", 1, None, []):
+            with self.assertRaises(model.ColabPoolError) as caught:
+                self.config(pack_policy=bad)
+            self.assertEqual(caught.exception.code, 400)
+        with self.assertRaises(model.ColabPoolError) as caught:
+            pool.update_pool_config(self.pid, dict(pack_policy="off"), who=self.member)
+        self.assertEqual(caught.exception.code, 403)
+        handler = object.__new__(serve.Handler)
+        handler.server = Mock()
+        with patch.object(handler, "_json") as respond:
+            handler._api_colab_pool_config("colab/pools/"+self.pid+"/config", dict(pack_policy="same_user"), self.owner)
+        self.assertEqual(respond.call_args.args[1]["pool"]["pack_policy"], "same_user")
+        self.assertEqual(self.config(max_concurrent=3)["pack_policy"], "same_user")
+        self.assertEqual(views.get_pool_host_view(self.pid, who=self.member)["pack_policy"], "same_user")
+        item = next(p for p in views.overview_pools_for_user(self.member) if p["pool_id"] == self.pid)
+        self.assertEqual(item["pack_policy"], "same_user")
+
+    def test_policy_and_exclusive_requests(self):
+        self.sample_room()
+        local = self.add_job(self.owner, "proj-a", "vram=4")
+        for policy in ("off", "same_user"):
+            self.config(pack_policy=policy)
+            with self.assertRaises(model.ColabPoolError):
+                self.dispatch()
+        self.config(pack_policy="off")
+        with self.assertRaises(model.ColabPoolError):
+            self.dispatch(local)
+        self.config(pack_policy="same_user")
+        self.assertTrue(self.dispatch(local)["confirmed_running"])
+
+    def test_missing_vram_and_exclusive(self):
+        self.sample_room()
+        jid = self.add_job(self.third, "proj-c", "ram=1")
+        with self.assertRaises(model.ColabPoolError):
+            self.dispatch(jid)
+        for value in ("excl=gpu", "excl=host", "exclusive=gpu"):
+            with store.colab_write_tx("切换单任务独占提示") as db:
+                cmd = "echo ok # vram=2 " + value
+                db.execute("UPDATE colab_jobs SET cmd=?,hints_json=? WHERE job_id=?",
+                           (cmd, json.dumps(attempts.WP.job_hints(cmd)), jid))
+            with self.assertRaises(model.ColabPoolError):
+                self.dispatch(jid)
+        self.assertEqual(len(self.view()["slots"]), 1)
+
+    def test_existing_slot_exclusive_or_unknown(self):
+        self.sample_room()
+        for hints in (dict(vram=4, excl="gpu"), {}, dict(vram=4, excl="host")):
+            with store.colab_write_tx("原任务的资源提示") as db:
+                db.execute("UPDATE colab_jobs SET hints_json=? WHERE name='a'", (json.dumps(hints),))
+            with self.assertRaises(model.ColabPoolError):
+                self.dispatch()
+
+    def test_historical_peak(self):
+        jid = self.add_job(self.third, "proj-c", "ram=2")
+        overview._keep_usage(overview.state_dir(), "demo", [
+            dict(project="proj-c", name="more", t0=self.now-600, t1=self.now-60, rc="0", min=9,
+                 kind="queue", vram_peak=5120, gpu="A100")], self.now, {})
+        self.sample_room()
+        self.assertTrue(self.dispatch(jid)["confirmed_running"])
+        self.assertEqual(self.view()["slots"][1]["vram_gb"], 5.5)
+
+    def test_idle_first_sample_and_worker_accounting(self):
+        self.sample_room(free=24576, util=None)
+        path = agent._state_file(self.hid)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        for room in (dict(gpus=dict(card=8192)), dict(ram=2), dict(cpu=1), dict(unacct=["card"])):
+            raw["status"]["room"] = room
+            ephemeral.save_json(path, raw)
+            with self.subTest(room=room), self.assertRaises(model.ColabPoolError):
+                self.dispatch()
+        raw["status"]["room"] = dict(gpus=dict(card=9216), ram=3, cpu=2)
+        ephemeral.save_json(path, raw)
+        self.assertTrue(self.dispatch()["confirmed_running"])
+
+    def test_gate_boundaries_and_reserved_delta(self):
+        for sample in (dict(free=13*1024-1), dict(util=90), dict(util=None), dict(used=22.1),
+                       dict(cpus=3), dict(age=common.STATUS_STALE_S+1)):
+            with self.subTest(sample=sample), self.assertRaises(model.ColabPoolError):
+                self.sample_room(**sample)
+                self.dispatch()
+        row = dict(attempt_id=self.aid, use=dict(vram=2048, ram=1))
+        self.sample_room(free=11*1024-1, running=[row])
+        with self.assertRaises(model.ColabPoolError):
+            self.dispatch()
+        self.sample_room(free=11*1024, util=89, used=23, cpus=4, running=[row])
+        self.assertTrue(self.dispatch()["confirmed_running"])
+
+    def report_cards(self, *names):
+        cards = [dict(name=name, accel="A100", high_mem=True, status="ACTIVE") for name in names]
+        agent.provider_record_heartbeat(self.pid, dict(sessions=cards, sample_id="存在", observed_at=self.now+1),
+                                        provider_id="p1", t=self.now+1)
+
+    def test_slot_cap_freeze_and_rescue(self):
+        from labmon.colab_pool import schedule
+        self.sample_room()
+        with patch.object(schedule, "MAX_VM_SLOTS", 1), self.assertRaises(model.ColabPoolError):
+            self.dispatch()
+        for key, value in (("guard_state", "rescuing"), ("reset_release", True), ("release_claimed", True)):
+            self.change_card(lambda db, state, vm: vm.update({key: value}))
+            with self.subTest(key=key), self.assertRaises(model.ColabPoolError):
+                self.dispatch()
+            self.change_card(lambda db, state, vm: vm.pop(key))
+        self.change_card(lambda db, state, vm: state.update(lease_frozen=True))
+        with self.assertRaises(model.ColabPoolError):
+            self.dispatch()
+
+    def test_auto_prepare_append(self):
+        from labmon.colab_pool import sync
+        self.change_card(lambda db, state, vm: vm.update(vm_launch_op_id="launch", sync_protocol=1))
+        binding = dict(state="shared", binding_id="key", binding_generation=1, folder_id="demo")
+        shares = {self.member.name.lower(): binding}
+        with patch.object(leases.DP, "policy", return_value=(dict(drive_sync_ready=True), shares, True)):
+            self.append_slot()
+        def prepare(db, state, vm):
+            slot = vm["slot_states"][1]
+            task = sync._assignment(db, self.pid, slot, shares, self.now)
+            self.assertTrue(task["append_slot"])
+            self.assertEqual(task["previous_gen"], self.first["gen"])
+            self.assertEqual(task["drive_stage"], "preparing")
+            self.assertTrue(sync._prepared(slot, state, dict(cwd_rel="demo"), self.now+1))
+            self.assertEqual(slot["drive_stage"], "ready")
+            self.assertIn("/demo", slot["start_op_payload"]["cmd"])
+        self.change_card(prepare)
+
+    def test_failed_input_only_cancels_new_slot(self):
+        from labmon.colab_pool import sync
+        self.change_card(lambda db, state, vm: vm.update(vm_launch_op_id="launch", sync_protocol=1))
+        plan = dict(mode="auto", version=1, binding_id="demo", binding_generation=1)
+        with patch.object(leases.DP, "plan_for", return_value=plan):
+            self.append_slot()
+        def failed(db, state, vm):
+            slot = vm["slot_states"][1]
+            slot["prepare_failed"] = True
+            self.assertTrue(sync.inspect_delivery(db, self.pid, slot, self.now+1, vm=vm))
+            self.assertEqual(vm["append_cancel"]["attempt_id"], "second")
+            self.assertEqual(vm["attempt_id"], self.aid)
+            self.assertEqual(vm["state"], "busy")
+            self.assertEqual(db.execute("SELECT state FROM colab_leases").fetchone()[0], "active")
+        self.change_card(failed)
+        self.assertEqual(len(self.view()["slots"]), 1)
+
+    def test_waiting_intent_absorbed_before_grab(self):
+        self.config(targets=[dict(accel="A100", high_mem=True)], max_concurrent=1)
+        pool.save_provider_state(self.owner.name, dict(balance=5., updated=self.now), t=self.now)
+        self.sample_room()
+        def waiting(db, state, vm):
+            state["tasks"].append(dict(id="waiting", job_id=self.second, submitted_by=self.member.name,
+                                       status="waiting", rev=1))
+        self.change_card(waiting)
+        self.report_cards(self.hid)
+        with patch.object(agent, "dispatch", return_value=dict(ok=True, data=dict(accepted=True))) as send:
+            result = pool.colab_grab_tick(self.pid, t=self.now+1)["pools"][self.pid]
+        self.assertEqual(result["dispatched"], [])
+        self.assertEqual(result["absorbed"][0]["job_id"], self.second)
+        self.assertTrue(send.call_args.args[2]["append_slot"])
+        self.assertEqual(send.call_args.args[2]["lease_id"], self.lid)
+        self.assertEqual(self.view()["slots"][1]["state"], "start_pending")
+        another = self.add_job(self.third, "proj-c", "vram=1")
+        with self.assertRaises(model.ColabPoolError):
+            self.dispatch(another)
+        with store.colab_read_conn() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM colab_leases").fetchone()[0], 1)
+
+    def test_tick_before_idle_and_new(self):
+        self.config(targets=[dict(accel="A100", high_mem=True)], max_concurrent=3)
+        self.sample_room()
+        warm._register_online_pool_card("colab-spare", "inst-spare", now=self.now)
+        self.report_cards(self.hid, "colab-spare")
+        with patch.object(agent, "dispatch", return_value=dict(ok=True)) as send:
+            result = pool.colab_grab_tick(self.pid, t=self.now+1)["pools"][self.pid]
+        self.assertFalse(result["dispatched"])
+        self.assertTrue(result["absorbed"][0]["append_slot"])
+        self.assertEqual(send.call_args.args[0], self.hid)
+
+    def test_slot_projection(self):
+        self.append_slot()
+        row = dict(attempt_id="second", project="proj-b", name="b", use=dict(vram=2560))
+        self.sample_room(running=[row])
+        prog = {("proj-b", "b"): dict(progress=[2, 7], secret="hidden")}
+        hosts, _ = ephemeral.overview_hosts([dict(id="proj-a"), dict(id="proj-b")], prog, {}, self.now)
+        with patch.object(views, "snapshot", return_value=dict(hosts=hosts)):
+            card = views.get_pool_host_view(self.pid, who=self.member)["warm_cards"][0]
+            hidden = views.get_pool_host_view(self.pid, who=self.third)["warm_cards"][0]
+            item = next(p for p in views.overview_pools_for_user(self.member) if p["pool_id"] == self.pid)
+            self.assertEqual(item["warm_cards"][0]["slots"], card["slots"])
+        slot = card["slots"][1]
+        self.assertEqual((slot["project"], slot["job_name"], slot["jobs_name"]), ("proj-b", "b", "jobs.txt"))
+        self.assertEqual((slot["progress"], slot["used_vram_gb"]), ([2, 7], 2.5))
+        for s in hidden["slots"]:
+            self.assertFalse(s["project"])
+            self.assertFalse(s["job_name"])
+            self.assertTrue({"attempt_id", "job_id", "progress", "artifact_dir"}.isdisjoint(s))
 
 
 class SlotRestart(_SlotFixture, LargeTest):

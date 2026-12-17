@@ -1874,7 +1874,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">临时实例用个人额度，不占实验室份额。新开卡统一走托管 Colab 池：池主本机 <code>labmon colab host</code> 自动抢卡、共享 Drive 目录并执行三段同步，Windows 登录时自动启动，看板安装版空闲时自动升级，成员 AI 用 <code>drive push</code>、<code>queue add</code>、<code>wait</code>、<code>drive fetch</code> 闭环跑实验。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：新开卡走托管 Colab 池，池主本机 colab host 支持 Windows 登录自启与空闲升级、体检 Drive 授权、自动共享与撤权个人目录、全自动执行开跑前拉取、运行中断点增量与结束后产物回传、按需防休眠、自动探测并发并下发统一 worker 与独立看门狗；成员 AI 经 drive push 与 drive fetch 闭环推拉，看板不中转文件，负责成员邀请确认、邮箱隔离、离线 3 分钟自动冻结、结果交付确认、CU 拆账与 labmon wait 唤醒">
+        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：先按策略拼入在跑卡，再使用空卡或新开卡，池主本机 colab host 支持 Windows 登录自启与空闲升级、体检 Drive 授权、自动共享与撤权个人目录、全自动执行开跑前拉取、运行中断点增量与结束后产物回传、按需防休眠、自动探测并发并下发统一 worker 与独立看门狗；成员 AI 经 drive push 与 drive fetch 闭环推拉，看板不中转文件，负责成员邀请确认、邮箱隔离、离线 3 分钟自动冻结、结果交付确认、CU 拆账与 labmon wait 唤醒">
           <defs>
             <marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a13r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -1899,7 +1899,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="330" y="84">· Google 凭据与长令牌不离本机</text>
           <text class="s" x="330" y="104">· 供给离线 3m 自动冻结与推送</text>
           <text class="s" x="330" y="124">· 单机临时令牌，按槽核验项目</text>
-          <text class="s" x="330" y="144">· 24h 琥珀参考线与 22h 提醒</text>
+          <text class="s" x="330" y="144">· 先拼在跑卡，再用空卡或开卡</text>
           <text class="s" x="330" y="164">· CU 拆账与空转提醒（有进度也报）</text>
           <text class="s" x="330" y="184">· 交付确认 / 抢救窗与释卡确权</text>
           <text class="s" x="330" y="204">· 抢卡设置：显卡顺位与逐档高内存</text>
@@ -1908,9 +1908,12 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="t" x="576" y="42">统一视图与控制</text>
           <text class="s" x="576" y="66">· 待接受邀请与本人目录</text>
           <text class="s" x="576" y="88">· 权重排位、同步阻塞与抢卡</text>
-          <text class="s" x="576" y="110">· 三段同步进度与实时日志</text>
+          <rect class="node-k" x="576" y="99" width="70" height="17" rx="3"/>
+          <rect class="node-k" x="650" y="99" width="78" height="17" rx="3"/>
+          <text class="s" x="582" y="111">甲 4G 日志</text>
+          <text class="s" x="656" y="111">乙 8G 日志</text>
           <text class="s" x="576" y="132">· AI 取回命令与网页直链</text>
-          <text class="s" x="576" y="154">· 完整 labmon queue *</text>
+          <text class="s" x="576" y="154">· 同卡分槽看显存、进度</text>
           <text class="s" x="576" y="176">· labmon wait 交付确认唤醒</text>
           <text class="s" x="576" y="198">· 池主风险与成员视图隔离</text>
 
@@ -1928,7 +1931,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </figure>
     <details><summary>临时实例何时需要处理？</summary><div class="in">
       <ul>
-        <li>同一项目最多同时在线 5 台。默认只向空卡派单。25 小时临时令牌绑定单机，受管 Agent 按槽核验上传项目。个人 Google 凭据留在本机，看板不中转源码、断点与产物文件。</li>
+        <li>同池默认共享容器和显卡，每卡最多 4 槽。写 <code>vram=</code> 或有历史峰值才可拼卡，写 <code>excl=gpu</code> 独占。池主可在「设置 → 高级策略」限同用户或关闭拼卡。Agent 按槽核验项目，凭据留本机。</li>
         <li>供给端同步就绪后自动完成开跑前拉取、运行中断点增量回传与结束后产物和完整日志交付；成员本机用 <code>drive push</code> 仅传轻量源码，大资产在 VM 内直接下载落盘 Drive，结束后优先执行 <code>wait</code> 或页面给出的 <code>drive fetch</code> 命令取回。</li>
         <li>供给端失联满 3 分钟会自动冻结新派单并向有计费卡的池主推送提醒；正常上传产物不报抢救，仅回传失败或超时进入 25 分钟限时抢救窗，抢救期间勿删目录或强行释卡，本机彻底断网时由实例独立兜底止损。</li>
         <li>成员收到邀请后在「Colab池」确认本人 Google 邮箱即可入池排队，供给端自动共享个人 Drive 目录；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接与取回命令仅对有效成员本人可见。</li>

@@ -17,7 +17,7 @@ from .. import util
 from ..records import log_events
 from ..state import load_json
 
-from .schedule import _ordered_intents
+from .schedule import _ordered_intents, packing_history
 from .attempts import (
     _grab_already_delivered, _enter_releasing_in_tx, _expire_stale_leases_in_tx, _job_matches_card, _queue_plan_in_conn,
     _next_queued_job_in_conn, _occupied_pool_slots_in_conn, _online_pool_agent_host,
@@ -26,7 +26,7 @@ from .attempts import (
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
 from .leases import (
-    _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
+    reserve_packed_in_tx, _commit_launching_card_running_in_tx, _dispatch_reserved_pool_lease_start, _ephemeral_matches_launch_card,
     _reconcile_ephemeral_terminal_jobs, _reserve_online_warm_card_reuse_in_tx, _reserve_warm_card_launch_in_tx,
 )
 from .model import (
@@ -483,11 +483,24 @@ def _absorb_waiting_jobs_in_tx(
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None,
     pending_lease_starts: list[dict[str, Any]] | None,
     pool_res: dict[str, Any],
+    history=((), ()),
 ) -> tuple[set[int], bool]:
     changed = False
     bound_jids: set[int] = set()
     if prov_online and not grab.get("lease_frozen"):
         from .. import ephemeral as EP
+        # 先试全部在跑 VM，清单并行度在每次成功追加后重算，物理并发满了也能拼。
+        if history is not None and pending_lease_starts is not None and grab["pack_policy"] != "off":
+            for name, vm in grab["warm_cards"].items():
+                if (vm.get("state") != "busy" or not _session_matches_targets(vm, targets)
+                        or not is_pool_owned_session(name, grab, pool_id=pid)):
+                    continue
+                bound = reserve_packed_in_tx(conn, pid, grab, vm, now, board_jobs, history)
+                if bound:
+                    pending_lease_starts.append(bound)
+                    bound_jids.add(bound["job_id"])
+                    pool_res.setdefault("absorbed", []).append(dict(job_id=bound["job_id"], session_name=name, append_slot=True))
+                    changed = True
         for sname, card in list((grab.get("warm_cards") or {}).items()):
             if not isinstance(card, dict) or card.get("state") != "warm_idle":
                 continue
@@ -557,6 +570,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     pending_finish_recs: list[tuple[str, str | None, dict[str, Any]]] | None = None,
     pending_lease_starts: list[dict[str, Any]] | None = None,
     pending_lease_resets: list[dict[str, Any]] | None = None,
+    history=((), ()),
 ) -> tuple[bool, int]:
     """单池抢卡节拍前半段：唯一消费快照、超时 submitting 冻结、止损巡检、热卡 Absorb（零双算容量）与公平选单建抢卡意图。"""
     ts = round(now)
@@ -596,7 +610,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     ):
         changed = True
 
-    bound_jids, absorbed = _absorb_waiting_jobs_in_tx(conn, pid, grab, now, prov_online, targets, board_jobs, pending_lease_starts, pool_res)
+    bound_jids, absorbed = _absorb_waiting_jobs_in_tx(conn, pid, grab, now, prov_online, targets, board_jobs, pending_lease_starts, pool_res, history)
     if absorbed:
         changed = True
     # 清理已不在 queued 状态的 suppressed_jobs
@@ -923,6 +937,7 @@ def colab_grab_tick(
         pstat = AG.provider_status(pid, t=now)
         prov_online = bool(pstat["online"] and pstat["reconciled"])
         board_jobs = _prefetch_board_deps_for_pool(pid, now)
+        history = packing_history(pid, now)
         events: list[dict[str, Any]] = []
         pending_bindings: list[tuple[str, str | None, int | None, str | None, str | None]] = []
         pending_finish_recs: list[tuple[str, str | None, dict[str, Any]]] = []
@@ -954,7 +969,7 @@ def colab_grab_tick(
                 conn, pid, owner, max_c, idle_s, targets, grab, pstat, now,
                 board_jobs=board_jobs, events=events, pool_res=pool_res,
                 pending_bindings=pending_bindings, pending_finish_recs=pending_finish_recs,
-                pending_lease_starts=pending_lease_starts, pending_lease_resets=pending_lease_resets,
+                pending_lease_starts=pending_lease_starts, pending_lease_resets=pending_lease_resets, history=history,
             )
             c2 = _tick_pool_dispatch_new_in_tx(
                 conn, pid, owner, max_c, targets, grab,

@@ -583,7 +583,9 @@ def _inspect_shared_in_tx(conn, check, name, vm, hid, iid):
     from .sync import inspect_delivery
     changed = False
     for slot in vm["slot_states"]:
-        changed |= inspect_delivery(conn, check.pid, slot, check.now)
+        changed |= inspect_delivery(conn, check.pid, slot, check.now, vm=vm)
+        if slot not in vm.get("slot_states", ()):
+            return True
         if slot.get("sync_failed") and slot.get("rescue_started_at") is None:
             changed |= enter_result_rescue(slot, now=check.now, reason="result_unconfirmed")
         if slot.get("sync_failed") or result_release_decision(slot, now=check.now) == "force_expired":

@@ -15,10 +15,11 @@ from .. import util
 from ..records import log_events
 
 from . import drive_plan as DP
+from .schedule import packing_history, packing_room
 from .attempts import (
     record_stage, unstarted_job, settle_unstarted, confirm_cleanup, _worker_terminal, capture_attempt_tail, finish_cleanup,
     may_have_started, _mark_card_resetting_in_tx, _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
-    _extract_ephemeral_job_log, _is_cpu_only_hints, _save_tail_in_tx, _sync_lease_scope_aid, _grab_already_delivered, _is_project_archived, _job_matches_card,
+    _extract_ephemeral_job_log, _save_tail_in_tx, _sync_lease_scope_aid, _grab_already_delivered, _is_project_archived, _job_matches_card,
     _job_schedulable_in_conn, _online_pool_agent_host, _prefetch_board_deps_for_pool,
     _record_attempt_finish_in_tx, _replaceable_grab_task_ids_for_job, _require_project_active,
     _row_to_sched_job, _set_attempt_kill_stage_in_tx, _update_attempt_meta_in_tx,
@@ -27,6 +28,7 @@ from .billing import (
     record_compute_end, _effective_job_limits, _pool_defaults_in_conn, _reserve_cu_check_in_conn, _resolve_effective_cu_rate,
 )
 from .model import (
+    _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
     _queue_cancel_in_tx, _queue_outbox_in_tx, _record_processed_op, _save_grab_in_tx, canonical_pool_id,
@@ -1572,26 +1574,28 @@ def _reuse_attempt_meta_in_tx(
     return accel, hm, lease_gen, req_drive, meta_s
 
 
-def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_id, instance_id,
-                      board_jobs=None, prepared=False):
-    """只供已经完成准入的调用方在主节点写事务内使用，调用方同事务保存 grab。"""
+def _append_target(conn, pid, grab, card, now, lease_id, instance_id):
+    """每台 VM 仅复核一次物理租约、活跃槽和 Agent 多槽协议。"""
     hid = card.get("host_id")
     name = card.get("session_name")
     from .. import ephemeral as EP
     from ..state import load_json
     rec = load_json(EP._file(hid), None) if hid else None
     pl = (rec or {}).get("pool_lease") or {}
-    if (not rec or rec.get("state") != "online" or not rec.get("synced_once") or rec.get("host_id") != hid
-            or pl.get("slot_protocol") != 1 or pl.get("instance_id") != instance_id or not pl.get("active_slots")
+    if (not rec or rec.get("want_stop") or rec.get("state") != "online" or not rec.get("synced_once") or rec.get("host_id") != hid
+            or pl.get("slot_protocol") != 1 or pl.get("instance_id") != instance_id or len(pl.get("active_slots") or []) != len(card_slots(card))
             or rec.get("colab_pool") != pid or card.get("append_cancel")
             or not all(_running_lease_matches(rec, slot, hid, instance_id) for slot in card_slots(card))):
         raise ColabPoolError(409, "等待当前实例确认多槽协议和在跑租约")
     if (grab.get("lease_frozen") or supply_blocked(pid, now) or card.get("state") != "busy" or not instance_id
             or (grab.get("warm_cards") or {}).get(name) is not card or not is_pool_owned_session(name, grab, pool_id=pid)
-            or card.get("missing_count") or card.get("identity_conflict") or _superseded_grabs(grab, set(), job_id)
+            or card.get("missing_count") or card.get("identity_conflict") or card.get("last_cleanup") or card.get("release_claimed")
             or instance_id != card.get("instance_id") or lease_id != card.get("lease_id")
-            or any(c.get("state") != "busy" or c.get("sync_failed")
-                   or c.get("guard_state") in ("rescuing", "releasing", "fallback") for c in card_slots(card))):
+            or any(c.get("state") != "busy" for c in card_slots(card))
+            or any(c.get("sync_failed") or c.get("compute_state") == "ended"
+                   or c.get("reset_release") or c.get("rescue_started_at") or c.get("drive_stage") == "rescuing"
+                   or c.get("guard_state") in ("rescuing", "releasing", "fallback")
+                   for c in (card, *card_slots(card), pl, *pl["active_slots"]))):
         raise ColabPoolError(409, "当前实例无法追加槽位")
     lease = conn.execute("SELECT meta_json FROM colab_leases WHERE pool_id=? AND host_id=? AND instance_id=? "
                          "AND lease_id=? AND state='active' AND (expires_at IS NULL OR expires_at>?)",
@@ -1602,27 +1606,74 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
                         "AND instance_id=? AND status='running'", (pid, hid, instance_id)).fetchall()
     if not live or {r[0] for r in live} != {c.get("attempt_id") for c in card_slots(card)}:
         raise ColabPoolError(409, "活跃槽位已变化")
-    job = _job_schedulable_in_conn(conn, pid, job_id, grab=grab, card=card, now=now,
-                                   board_jobs=board_jobs, check_cu_budget=False)
-    if not job:
-        raise ColabPoolError(409, "任务已不满足调度条件")
-    _require_project_active(job["project"])
-    plan = DP.plan_for(job, DP.policy(conn, pid, now))
-    if not plan or (plan["mode"] == "auto" and not prepared):
-        raise ColabPoolError(409, "输入尚未准备")
-    job["drive_plan"] = plan
+    return _json_loads_dict(lease[0]), live
+
+
+def _pack_candidate(conn, pid, grab, card, now, job_id, board_jobs, room, history, prepared, held_cu):
+    """定向派发复核单个任务，自动派发共用公平队列，按同一物理租约增量预筛 CU。"""
+    from .attempts import _queue_plan_in_conn
+    if job_id is None:
+        jobs = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, card=card, now=now,
+                                   held_cu=held_cu, include_inflight_grabs=False)
+    else:
+        job = _job_schedulable_in_conn(conn, pid, job_id, grab=grab, card=card, now=now,
+                                       board_jobs=board_jobs, check_cu_budget=False, include_inflight_grabs=False)
+        jobs = [job] if job else []
+    policy = DP.policy(conn, pid, now)
+    for job in jobs:
+        request = room.fit(job, history)
+        if not request:
+            continue
+        plan = DP.plan_for(job, policy)
+        if not plan or (plan["mode"] in ("auto", "off") and not prepared and card.get("sync_protocol") != 1):
+            continue
+        jid = job["job_id"]
+        replaced = _superseded_grabs(grab, set(), jid)
+        replaceable = _replaceable_grab_task_ids_for_job(pid, grab, jid) if replaced else set()
+        if any(t["status"] in INFLIGHT_GRAB_STATES and t["id"] not in replaceable for t in replaced):
+            continue
+        job["drive_plan"] = plan
+        return job, request, replaced, replaceable
+    raise ColabPoolError(409, "当前没有符合拼卡策略、调度条件和实时余量的任务")
+
+
+def _fill_reservation(meta, request):
+    """保留清单声明用于拆账，缺项才用准入时的历史估算补齐。"""
+    for key, value in request.items():
+        if not meta.get(key):
+            meta[key] = value
+
+
+def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_id, instance_id,
+                      board_jobs=None, prepared=False, history=((), ())):
+    """在同一写事务内完成准入和绑定。自动选单只允许在写入前跳过不可拼的卡。"""
+    hid, name = card.get("host_id"), card.get("session_name")
+    try:
+        meta, live = _append_target(conn, pid, grab, card, now, lease_id, instance_id)
+        room = packing_room(conn, pid, grab, card, now, history)
+        if not room:
+            raise ColabPoolError(409, "策略或实时资源不允许拼卡")
+        job, request, replaced, replaceable = _pack_candidate(
+            conn, pid, grab, card, now, job_id, board_jobs, room, history, prepared, meta.get("reserved_cu") or 0)
+        _require_project_active(job["project"])
+    except ColabPoolError:
+        if job_id is not None:
+            raise
+        return None
+    job_id, plan = job["job_id"], job["drive_plan"]
     tm, cu, idle = _pool_defaults_in_conn(conn, pid)
     timeout, limit = _effective_job_limits(job["hints"], default_timeout_min=tm, default_max_cu=cu)
-    ok, increment, reason = _reserve_cu_check_in_conn(conn, pid, limit, now, grab=grab, lease_id=lease_id)
+    ok, increment, reason = _reserve_cu_check_in_conn(conn, pid, limit, now, grab=grab, lease_id=lease_id, exclude_task_ids=replaceable)
     if not ok:
         raise ColabPoolError(409, reason)
-    meta = _json_loads_dict(lease[0])
     meta["reserved_cu"] = round((meta.get("reserved_cu") or 0) + increment, 4)
     if not _claim_queued_job_in_tx(conn, attempt_id, hid, job_id, now):
         raise ColabPoolError(409, "任务状态已变化")
+    _absorb_grabs_in_tx(grab, now, replaced, name, replaceable, online=True)
     for aid, raw in live:
         am = _json_loads_dict(raw)
         if not am.get("shared"):
+            _fill_reservation(am, room.reservations[aid])
             am.update(shared=True, lease_id=lease_id)
             conn.execute("UPDATE colab_attempts SET meta_json=? WHERE attempt_id=?", (_json_dumps(am), aid))
     conn.execute("UPDATE colab_leases SET meta_json=?, heartbeat_at=? WHERE lease_id=?", (_json_dumps(meta), now, lease_id))
@@ -1630,6 +1681,7 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
     _, _, _, required, raw = _reuse_attempt_meta_in_tx(conn, pid, card, meta, attempt_id, job, timeout, limit, limit or 0)
     gen = max(c.get("lease_gen") or 1 for c in card_slots(card)) + 1
     am = dict(_json_loads_dict(raw), shared=True, lease_id=lease_id, lease_gen=gen)
+    _fill_reservation(am, request)
     _bind_active_attempt_in_tx(conn, attempt, now, _json_dumps(am), None, None, append_to=lease_id)
     if not card.get("slot_states"):
         card["slot_batch"] = True
@@ -1646,7 +1698,21 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
                 timeout_min=timeout, task_deadline_s=timeout*60+30 if timeout else None,
                 is_cpu_only=_is_cpu_only_hints(job["hints"]))
     _reserve_start(slot, payload, now)
+    if plan["mode"] == "auto" and not prepared:
+        DP.reserve(slot, plan, now, hot=True)
     return dict(payload)
+
+
+def reserve_packed_in_tx(conn, pid, grab, card, now, board_jobs, history, *, job_id=None):
+    """自动调度与定向派发共用追加槽的唯一绑定和派发协议。"""
+    if not _online_pool_agent_host(card.get("host_id"), card.get("instance_id"), t=now):
+        return None
+    payload = append_slot_in_tx(conn, pid, grab, card, job_id, now, attempt_id=f"att-{uuid.uuid4().hex[:12]}",
+                                lease_id=card.get("lease_id"), instance_id=card.get("instance_id"),
+                                board_jobs=board_jobs, history=history)
+    if payload:
+        return dict(payload, bound=True, warm_reuse=True, payload=payload)
+    return None
 
 
 def _reserve_start(card, payload, now):
@@ -2040,7 +2106,7 @@ def _dispatch_reserved_pool_lease_start(
             ack = dispatch_fn(hid, "pool_lease_start", payload)
         else:
             from .. import link as LK
-            ack = LK.link_for(cast(dict[str, Any], eh)).op("pool_lease_start", payload)
+            ack = LK.link_for(cast(dict, eh)).op("pool_lease_start", payload)
     except Exception as exc:  # noqa: BLE001
         ack = {"ok": False, "rc": 255, "error": str(exc)}
 
@@ -2070,6 +2136,7 @@ def dispatch_pool_lease_start(
     if dispatch_fn is None and ep_host is None:
         raise ColabPoolError(409, f"Colab 池热卡 {hid} 当前未在线，无法原地派发 pool_lease_start")
     board_jobs = _prefetch_board_deps_for_pool(pid, now)
+    history = packing_history(pid, now)
 
     res_bound: dict[str, Any] = {}
     with PJ._reg_locked():
@@ -2087,7 +2154,7 @@ def dispatch_pool_lease_start(
             )
             if card is None:
                 raise ColabPoolError(409, "未登记本池热卡")
-            elif card.get("state") != "warm_idle":
+            elif card.get("state") not in ("warm_idle", "busy"):
                 raise ColabPoolError(409, f"热卡 {hid} 当前处于 {card.get('state')}，禁止派发新租约")
             jrow = conn.execute(
                 "SELECT j.job_id, j.queue_id, j.project, q.jobs_name, j.name, j.line, j.cmd, j.submitted_by, "
@@ -2101,9 +2168,12 @@ def dispatch_pool_lease_start(
             if str(jrow[13]) != "queued":
                 raise ColabPoolError(409, f"任务 {jrow[4]} 当前状态为 {jrow[13]}，无法热卡复用启动")
             job = _row_to_sched_job(jrow[:13], pid)
-            res_bound = _reserve_online_warm_card_reuse_in_tx(
-                conn, pid, card, job, grab, now, ep_host=ep_host, board_jobs=board_jobs,
-            )
+            if card["state"] == "busy":
+                res_bound = reserve_packed_in_tx(conn, pid, grab, card, now, board_jobs, history, job_id=job_id) or {}
+            else:
+                res_bound = _reserve_online_warm_card_reuse_in_tx(
+                    conn, pid, card, job, grab, now, ep_host=ep_host, board_jobs=board_jobs,
+                )
             if not res_bound.get("bound"):
                 raise ColabPoolError(409, str(res_bound.get("reason") or f"热卡 {hid} 无法派发任务 {job['job_name']}"))
             _save_grab_in_tx(conn, pid, pstate, grab, now)

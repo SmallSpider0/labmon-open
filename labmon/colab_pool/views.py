@@ -5,17 +5,17 @@ import copy
 import math
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Sequence, Tuple
 
 from .. import fleetgrab as FG
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
-from ..state import file_sig, read_rows_since, state_dir
+from ..state import snapshot, file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
 from . import sharing
-from .attempts import _occupied_pool_slots_in_conn, _is_cpu_only_hints, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
+from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab import _try_count, _visible_next_check
 from .schedule import _forecast_slots, _ordered_intents, _running_end
 from .billing import (
@@ -24,6 +24,7 @@ from .billing import (
 )
 from .guard import guard_view, provider_health, RESCUE_KEYS
 from .model import (
+    _is_cpu_only_hints,
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
@@ -1046,7 +1047,7 @@ def _pool_waiting_preview(
         else:
             why = "等待可用 Colab 槽位"
         items.append({
-            "job_id": jid_i,
+            **({"job_id": jid_i, "attempt_id": job["attempt_id"]} if visible else {}),
             **({"drive_stage": "preparing"} if visible and jid_i in preparing else {}),
             **({"drive_block_reason": job["drive_block_reason"]} if visible and job.get("drive_block_reason") else {}),
             "project": job["project"] if visible else None,
@@ -1065,7 +1066,6 @@ def _pool_waiting_preview(
                 "est_start_ts", "est_end_ts", "est_slot_host_id", "est_accel", "eta_rough",
             )},
             "host": job["last_host"],
-            "attempt_id": job["attempt_id"],
             "gpu_n": job["gpu_n"] if job["gpu_n"] is not None else 1,
             "accel": accel or None,
             "high_mem": bool(hints.get("high_mem")),
@@ -1146,13 +1146,26 @@ def _warm_card_guard_metrics(
 
 def _slot_summary(card, attempts):
     slots = []
+    live = {}
+    if card.get("slot_states"):
+        for host in snapshot().get("hosts") or ():
+            if host.get("id") == card.get("host_id") and host.get("instance_id") == card.get("instance_id"):
+                live = {r.get("attempt_id"): r for r in (host.get("status") or {}).get("running") or ()}
+                break
     for c in card_slots(card):
         aid = _card_attempt_id(c)
         if not aid or c.get("state") == "warm_idle":
             continue
         att = attempts.get(aid, {})
         meta = att.get("meta", {})
+        row = live.get(aid, {})
+        used = (row.get("use") or {}).get("vram")
+        progress = (row.get("prog") or {}).get("progress")
         slots.append(dict(attempt_id=aid, job_id=att.get("job_id") or c.get("job_id"),
+                          project=att.get("project"), jobs_name=att.get("jobs_name"), job_name=att.get("job_name"),
+                          used_vram_gb=round(used / 1024, 2) if WP._fin(used) else None,
+                          progress=progress if isinstance(progress, (list, tuple)) and len(progress) == 2
+                          and all(WP._fin(n) for n in progress) else None,
                           owner=_card_submitter(c, attempts), state=c.get("state") if c.get("state") != "busy" else att.get("status", "running"),
                           started_at=att.get("start_ts") or c.get("assigned_at"),
                           **slot_resources({**att.get("hints", {}), **meta})))
@@ -1522,7 +1535,7 @@ def _pool_colab_rec(rec: dict, owner: dict, leases: Mapping[str, dict]) -> bool:
     return bool(rec.get("colab_pool") or EP._is_colab_rec(rec)) and EP._belongs_to_user(rec, owner, lease_map=leases)
 
 
-_SeriesSpans = dict[str, list[tuple[float, float]]]
+_SeriesSpans = Dict[str, List[Tuple[float, float]]]
 
 
 def _pool_manual_colab_recs(
@@ -1913,7 +1926,7 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
                 item.pop(key, None)
             owner = submitter if item is card else item.get("owner")
             if not owner or owner.lower() != viewer.lower():
-                for key in ("attempt_id", "job_id", "reset_attempt_id", "lease_id",
+                for key in ("attempt_id", "job_id", "progress", "reset_attempt_id", "lease_id",
                             "reset_lease_id", "last_err", "last_note", "release_reason", "reconcile_reason", "last_launch_error"):
                     item.pop(key, None)
                 for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
@@ -2160,6 +2173,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         "ok": True,
         "pool_id": pid,
         "is_owner": is_own,
+        "pack_policy": grab["pack_policy"],
         "provider": provider_view,
         "targets": targets,
         "warm_cards": list((grab.get("warm_cards") or {}).values()),

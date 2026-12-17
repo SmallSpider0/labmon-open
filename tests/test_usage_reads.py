@@ -18,7 +18,7 @@ from unittest import mock
 import fixtures  # noqa: F401  （测试环境）
 from tests.sizes import MediumTest  # noqa: E402
 from labmon import ephemeral as EP
-from labmon import overview as O
+from labmon import overview as O, worker_history as WH
 from labmon import config as CF
 from labmon import state as ST
 from labmon import store as DB
@@ -107,16 +107,16 @@ def full_query(rows: list[tuple[str, dict]] | None = None, **kw) -> list[tuple[s
 def ref_pick(hid: str, target: set, t: float, rows: list[tuple[str, dict]] | None = None) -> list[tuple[str, dict]]:
     """改前 _hist_payload 的挑法：别的主机整份逐行读，按结束时刻从新到旧、每类最近 RATIO_N 条、合计封顶。"""
     cands = [(s, r) for s, r in (all_rows() if rows is None else rows) if s != hid
-             if r.get("p") in target and (r.get("t") or 0) >= t - O.USAGE_KEEP_S and any(r.get(k) is not None for k in O.HIST_ROW_KEYS)]
+             if r.get("p") in target and (r.get("t") or 0) >= t - O.USAGE_KEEP_S and any(r.get(k) is not None for k in WH.HIST_ROW_KEYS)]
     cands.sort(key=lambda x: (-(x[1].get("t") or 0), x[0]))
     counts, out = {}, []
     for s, r in cands:
-        key = O._hist_key(r)
-        if counts.get(key, 0) >= O.RATIO_N:
+        key = WH._hist_key(r)
+        if counts.get(key, 0) >= WH.RATIO_N:
             continue
         counts[key] = counts.get(key, 0) + 1
         out.append((s, r))
-        if len(out) >= O.HIST_SHARED_MAX:
+        if len(out) >= WH.HIST_SHARED_MAX:
             break
     return out
 
@@ -210,7 +210,7 @@ class UsageReadsTest(MediumTest):
             ref = ref_pick(h, set(PIDS), t, rows=rows)
             self.assertEqual([(r["host"], r["t1"], r["name"]) for r in pay["rows"]],
                              sorted(((s, r["t"], r["n"]) for s, r in ref), key=lambda x: (x[1], x[0], x[2])))
-            self.assertEqual(len(pay["rows"]), O.HIST_SHARED_MAX)
+            self.assertEqual(len(pay["rows"]), WH.HIST_SHARED_MAX)
 
     def test_second_round_reads_window_only(self):
         t1 = NOW + 60
@@ -222,7 +222,7 @@ class UsageReadsTest(MediumTest):
         n = len(self.hids)
         # 改前（JSONL）一轮：_keep_usage、占用、调度卡各读全部 + 每台独立机读别的全部 = 3 × 18000 + 3 × 16500 ≈ 10.4 万行
         # 改后：去重靠唯一键不读；占用读 7 天窗口、调度卡读 1 天窗口；转送只读新插入的 1 行与选中的 3 × 300 行，约 7 千行
-        bound = n * (self.NR * 8 // 30) + n * (self.NR * 2 // 30) + self.NS * O.HIST_SHARED_MAX + 10
+        bound = n * (self.NR * 8 // 30) + n * (self.NR * 2 // 30) + self.NS * WH.HIST_SHARED_MAX + 10
         self.assertLessEqual(c.n, bound, c.n)
         self.check_same(t2, got)
         with Count() as c:                      # 输入没变的一轮：去重不读存量，转送只取回选中的行
@@ -230,13 +230,13 @@ class UsageReadsTest(MediumTest):
             for h in self.hids:
                 if h[0] == "s":
                     O._hist_payload(self.cfg[h], self.projects, t2, {})
-        self.assertLessEqual(c.n, self.NS * O.HIST_SHARED_MAX, c.n)
+        self.assertLessEqual(c.n, self.NS * WH.HIST_SHARED_MAX, c.n)
 
     def test_hist_index_follows_append_trim_and_delete(self):
         """转送索引：插入只读新行、保留期修剪不重建、按键删行（重连修正）从头建、取回前行被删就重建再挑；挑出来的始终与逐行全扫一致，只给本机 target 的项目。"""
         def same(hid, target, t, count=None):
             with (count or mock.MagicMock()):
-                got = O._hist_pick(hid, target, t)
+                got = WH._hist_pick(hid, target, t)
             self.assertEqual([(s, r["t"], r["n"]) for s, r in got], [(s, r["t"], r["n"]) for s, r in ref_pick(hid, target, t)])
             self.assertTrue(all(r["p"] in target for _, r in got))
         same("s00", {"proj-a"}, NOW)
@@ -246,13 +246,13 @@ class UsageReadsTest(MediumTest):
         O._keep_usage(ST.state_dir(), "c01", rows, NOW + 40, self.idx("c01"))
         c = Count()
         same("s00", {"proj-a"}, NOW + 40, c)
-        self.assertLessEqual(c.n, 29 + O.HIST_SHARED_MAX, c.n)    # 只读插入的 29 行与选中的行
+        self.assertLessEqual(c.n, 29 + WH.HIST_SHARED_MAX, c.n)    # 只读插入的 29 行与选中的行
         # 保留期修剪（3 天后，最早的行被删）：索引照用，不整表重读
         late = NOW + 3 * 86400
         O._keep_usage(ST.state_dir(), "c02", [wrow("c02", self.NR + 99, late, self.rnd)], late, self.idx("c02"))
         c = Count()
         same("s00", {"proj-a", "proj-d"}, late, c)
-        self.assertLessEqual(c.n, 1 + O.HIST_SHARED_MAX, c.n)
+        self.assertLessEqual(c.n, 1 + WH.HIST_SHARED_MAX, c.n)
         # 按键删了中间的行（临时主机重连修正）：从头建
         x = self.w["c03"][-1]
         EP._drop_usage_rows("c03", {(round(x["t0"]), x["name"], x["root"], x["queue"])})
@@ -271,7 +271,7 @@ class UsageReadsTest(MediumTest):
                 conn.close()
             return real(ids)
         with mock.patch.object(DB, "usage_rows_by_id", drop_then_read):
-            got = O._hist_pick("s02", set(PIDS), late)
+            got = WH._hist_pick("s02", set(PIDS), late)
         self.assertTrue(swapped)
         self.assertEqual([(s, r["t"], r["n"]) for s, r in got], [(s, r["t"], r["n"]) for s, r in ref_pick("s02", set(PIDS), late)])
 
@@ -282,11 +282,11 @@ class UsageReadsTest(MediumTest):
             t += O.USAGE_KEEP_S + 86400
             r = dict(wrow(h, self.NR + 500 + k, t - 60, self.rnd), tag=f"w{k}", project="proj-a")
             O._keep_usage(ST.state_dir(), h, [r], t, self.idx(h))
-            got = O._hist_pick("s00", {"proj-a"}, t)
+            got = WH._hist_pick("s00", {"proj-a"}, t)
             self.assertEqual([(s, x["t"], x["n"]) for s, x in got], [(s, x["t"], x["n"]) for s, x in ref_pick("s00", {"proj-a"}, t)])
             groups, flat = DB._UIDX["hist"][2][:2]
             cut = t - O.USAGE_KEEP_S
-            self.assertEqual(list(groups), [(h, O._hist_key({"p": "proj-a", "tag": f"w{k}", "n": r["name"], "gpu": r["gpu"]}))])
+            self.assertEqual(list(groups), [(h, WH._hist_key({"p": "proj-a", "tag": f"w{k}", "n": r["name"], "gpu": r["gpu"]}))])
             self.assertTrue(all(-nt >= cut for lst in flat.values() for nt, _, _ in lst))
             self.assertEqual(sorted(flat), [(h, "proj-a")])
 

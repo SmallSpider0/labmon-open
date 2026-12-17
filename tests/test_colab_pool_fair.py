@@ -122,9 +122,15 @@ class ColabFairScheduleTest(MediumTest):
         pools = CP.list_pools_for_user(self.member, include_ledger=True)
         CP.attach_pool_waiting(pools, self.member)
         api = next(p for p in pools if p["pool_id"] == self.pid)
-        fields = ("job_id", "est_start_ts", "est_end_ts", "eta_state", "fair_rank", "rank_reason")
+        fields = ("est_start_ts", "est_end_ts", "eta_state", "fair_rank", "rank_reason")
         for left, right in zip(api["waiting"], self.overview(self.member)["waiting"], strict=True):
             self.assertEqual([left[k] for k in fields], [right[k] for k in fields])
+            if left["user"] == self.member.name:
+                self.assertEqual(left["job_id"], right["job_id"])
+            else:
+                for item in (left, right):
+                    self.assertNotIn("job_id", item)
+                    self.assertNotIn("attempt_id", item)
         self.assertNotIn("proj-a", json.dumps(api))
 
     def test_earliest_compatible_card_parallel_limit_and_rough_tail(self) -> None:

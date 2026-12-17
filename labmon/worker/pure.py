@@ -1699,14 +1699,14 @@ def shared_wait_tier(cw):
 
 def job_hints(cmd):
     """清单行尾（或单元申请）的资源提示（唯一实现，#706/#889）：gpus=（缺省 1；未写 gpus= 且显式写 vram=0 时按 0 不用卡处理）
-    vram=（每张卡 GiB）ram=（GiB）tag= exclusive=gpu|host|none（ngpu>=2 默认 gpu，exclusive=none 显式放开拼卡）est_min=，
+    vram=（每张卡 GiB）ram=（GiB）tag= exclusive=gpu|host|none（可简写 excl=）（ngpu>=2 默认 gpu，exclusive=none 显式放开拼卡）est_min=，
     以及 needs=、after=/afterany=（记在 deps/deps_any）、cpus=、io=heavy|light、gang=组名:人数（记在 gang/gn）。
     提示键前面不能是 - 或单词字符：命令自己的参数 --gpus=0、--ram=64 不算；needs=、after=、gang= 只认 # 之后。
     worker 与队列工具共用唯一实现。"""
     s = cmd or ""
     f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, s)
     g, v, r, e, c = f("gpus"), f("vram"), f("ram"), f("est_min"), f("cpus")
-    t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", s), re.search(r"(?<![\w-])exclusive=(gpu|host|none)\b", s)
+    t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", s), re.search(r"(?<![\w-])excl(?:usive)?=(gpu|host|none)\b", s)
     io = re.search(r"(?<![\w-])io=(heavy|light)\b", s)
     tail = s[len(job_body(s)):]
     gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from typing import Any, Callable, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence, cast
 from dataclasses import dataclass, field
 
 from .. import lease as LS
@@ -116,8 +116,9 @@ def _refresh_provisional_in_tx(conn: sqlite3.Connection, pid: str, covered_until
         _refresh_settled_attempts_in_tx(conn, [], [], covered_until, covered_until, previous_aids=partial)
 
 
-_Instance = tuple[str, str]
-_Spans = dict[_Instance, list[tuple[float, float]]]
+if TYPE_CHECKING:
+    _Instance = tuple[str, str]
+    _Spans = dict[_Instance, list[tuple[float, float]]]
 
 
 @dataclass
@@ -1200,6 +1201,7 @@ def _reserve_cu_check_in_conn(
     balance_cu: Any = _UNSET_BAL,
     reserved_cu: float | None = None,
     lease_id: str | None = None,
+    held_cu: float = 0.0,
 ) -> tuple[bool, float, str]:
     """分配/绑定/抢卡前做并发 CU 余额预留防超订（支持候选筛选单次预取防 N+1 查询，#1171 / P1-08 / P2-02）。"""
     if max_cu is None or max_cu <= 0.0:
@@ -1210,8 +1212,8 @@ def _reserve_cu_check_in_conn(
                            "AND state='active' AND (expires_at IS NULL OR expires_at>?)", (pid, lease_id, now)).fetchone()
         if not row:
             return False, 0.0, "原物理租约已失效"
-        held = float(_json_loads_dict(row[0]).get("reserved_cu") or 0.0)
-        need = round(max(0.0, need - held), 4)
+        held_cu = float(_json_loads_dict(row[0]).get("reserved_cu") or 0.0)
+    need = round(max(0.0, need - held_cu), 4)
     bal = _pool_balance_cu_in_conn(conn, pid) if balance_cu is _UNSET_BAL else balance_cu
     if bal is not None:
         reserved = (
