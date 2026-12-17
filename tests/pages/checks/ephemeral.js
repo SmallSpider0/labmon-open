@@ -2996,4 +2996,132 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 20));
     clean(el(CEvil, "view").innerHTML, "#1216 恶意字符转义");
   });
+
+  ta("overview", "#1219 Colab 池全自动三段 Drive 同步：同步就绪/未就绪、排队阻塞、热卡多阶段、项目页 AI 优先取回、权限双序与脱敏", async () => {
+    const ovSnap = JSON.parse(JSON.stringify(J("overview_colab_auto_sync.json")));
+    const pjSnap = JSON.parse(JSON.stringify(J("project_colab_auto_sync.json")));
+    const bossMe = {...ADMIN_ME, name: "boss", account: true};
+    const amyMe = {name: "amy", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+
+    // 1. 池主视角 #/colab：自动同步已就绪、仅共享未开自动同步提示、排队 4 种阻塞原因与 preparing、热卡正常上传不误报抢救
+    const livePoolsBoss = structuredClone(ovSnap.colab_pools);
+    const COwn = mkCtx(ovSrc, structuredClone(ovSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(livePoolsBoss), invitations: []})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: bossMe});
+    COwn.RR = RR;
+    page(COwn, "#/colab");
+    await new Promise(r => setTimeout(r, 25));
+    const hOwn = el(COwn, "view").innerHTML;
+    clean(hOwn, "#1219 池主 #/colab");
+    has(hOwn, "自动同步已就绪", "sync_protocol=1 且 drive_sync_ready=true 应展示自动同步已就绪徽标");
+    has(hOwn, "自动同步待配置", "仅共享就绪但 drive_sync_ready=false 时应提示远端自动同步需完整授权或独立 Drive-only rclone 远端");
+    has(hOwn, 'data-colab-drive-stage="preparing"', "热卡应展示 preparing 阶段");
+    has(hOwn, 'data-colab-drive-stage="pushing_ckpt"', "热卡应展示 pushing_ckpt 阶段");
+    has(hOwn, 'data-colab-drive-stage="pushing_out"', "热卡应展示 pushing_out 阶段");
+    has(hOwn, "上传产物中", "正常上传应显示上传产物中");
+    // 确认 pushing_out 对应卡片未误标为红色抢救
+    const outCardIdx = hOwn.indexOf("pool-boss-out");
+    const outCardSeg = hOwn.slice(outCardIdx, outCardIdx + 1200);
+    has(outCardSeg, "上传产物中");
+    ok(!outCardSeg.includes("结果抢救中"), "正常 pushing_out 热卡绝不可误报红色结果抢救中");
+    // 排队阻塞 4 原因与 preparing 均清晰可见，且他人匿名行不泄露
+    has(hOwn, "准备输入中");
+    has(hOwn, "待目录共享");
+    has(hOwn, "同步参数无效");
+    has(hOwn, "需完整授权");
+    has(hOwn, "等同步恢复");
+    has(hOwn, "复制推代码命令", "成员自动同步就绪池本人目录条应优先提供 AI 推代码命令按钮");
+    has(hOwn, "打开 Drive 目录", "次级仍保留打开 Drive 目录网页链接");
+
+    // 2. 撤权 / my_drive 消失后刷新：绝不从旧快照补回已缺失链接
+    const carolLive = livePoolsBoss.find(x => x.pool_id === "colab:carol");
+    carolLive.my_drive = {state: "revoked", error_code: null, can_retry: false};
+    await run(COwn, "colabEnsureLive(true)");
+    await new Promise(r => setTimeout(r, 15));
+    const hRevoked = el(COwn, "view").innerHTML;
+    clean(hRevoked, "#1219 撤权后刷新");
+    ok(!hRevoked.includes("fld-carol-sync-1"), "撤权后绝不可从旧快照残留或补回目录链接");
+
+    // 3. 权限双序校验：管理员先读后成员读、成员先读后管理员读均不串号不漏池主内部 drive_stage
+    const memberSnap = structuredClone(ovSnap);
+    memberSnap.colab_pools = [structuredClone(ovSnap.colab_pools[0])];
+    memberSnap.colab_pools[0].is_owner = false;
+    memberSnap.colab_pools[0].my_drive = {
+      state: "shared", folder_id: "fld-amy-1",
+      webViewLink: "https://drive.google.com/drive/folders/fld-amy-1",
+    };
+    for (const wc of memberSnap.colab_pools[0].warm_cards) {
+      delete wc.drive_stage; delete wc.guard_state; delete wc.result_state; delete wc.rescue_until;
+    }
+    const CMem = mkCtx(ovSrc, structuredClone(memberSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(memberSnap.colab_pools), invitations: []})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: amyMe});
+    CMem.RR = RR;
+    page(CMem, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    const hMem = el(CMem, "view").innerHTML;
+    clean(hMem, "#1219 成员视角 #/colab");
+    ok(!hMem.includes("data-colab-drive-stage="), "成员视角热卡绝不展示池主内部 drive_stage");
+    has(hMem, "复制推代码命令", "成员自动同步池应展示 AI 优先推代码入口");
+    has(hMem, "fld-amy-1", "成员可见本人共享目录链接");
+    ok(!hMem.includes("fld-carol-sync-1"), "成员视角绝不残留管理员缓存链接");
+
+    // 4. 项目页（page.js）：drive_result 全 10 态渲染、AI 优先复制按钮、失败仍可交付、非本人/撤权/换号零泄露、普通任务无按钮
+    const CPj = pjCtx(structuredClone(pjSnap), EVN);
+    run(CPj, 'LS.set("filter", "all"); SS.set("jobsOpen", true); render();');
+    const hPj = el(CPj, "app").innerHTML;
+    clean(hPj, "#1219 项目页 drive_result");
+    has(hPj, 'data-cdr-fetch="101"', "本人已确认任务应优先渲染 AI 取回复制按钮");
+    has(hPj, 'data-cdr-web="101"', "本人已确认任务次级应渲染打开 Drive 网页链接");
+    has(hPj, "复制给 AI 取回");
+    has(hPj, "打开 Drive");
+    has(hPj, 'data-cdr-fetch="102"', "失败但已确认交付日志/产物的任务同样应提供取回入口");
+    has(hPj, 'data-cdr-state="pushing_out"', "运行中上传产物阶段应清晰展示");
+    has(hPj, 'data-cdr-state="pushing_ckpt"', "运行中保存断点阶段应清晰展示");
+    has(hPj, 'data-cdr-state="preparing"', "准备输入阶段应清晰展示");
+    has(hPj, 'data-cdr-state="rescuing"', "抢救中应展示状态与错误说明");
+    has(hPj, 'data-cdr-state="expired"', "窗口到期应标交付未确认而非成功");
+    has(hPj, "交付未确认");
+    has(hPj, 'data-cdr-state="not_started"', "准备未启动应展示状态");
+    has(hPj, 'data-cdr-state="off"', "关闭同步任务应标已关同步");
+    // 脱敏任务（110，非本人/撤权/换号，confirmed 但无链接/命令）：仅状态徽标，零取回按钮与链接
+    has(hPj, 'data-cdr="110"');
+    ok(!hPj.includes('data-cdr-fetch="110"') && !hPj.includes('data-cdr-web="110"'),
+       "非本人、撤权或换号任务绝不可渲染取回命令按钮或拼接 Drive 链接");
+    // 普通旧记录（111，无 drive_result）：不渲染任何 cdr 容器
+    ok(!hPj.includes('data-cdr="111"'), "无 drive_result 的普通或旧记录不应画交付区块或取回按钮");
+
+    // 5. 项目页切换尝试 / 撤权更新快照（setData）：旧链接立即清除绝不回填
+    const pjRevoked = structuredClone(pjSnap);
+    pjRevoked.jobs[0].attempt_id = "att-101-v2";
+    pjRevoked.jobs[0].drive_result = {state: "confirmed", confirmed_at: pjSnap.generated - 10};
+    run(CPj, `setData(${JSON.stringify(pjRevoked)}); render();`);
+    const hPjRev = el(CPj, "app").innerHTML;
+    clean(hPjRev, "#1219 项目页撤权/换尝试");
+    ok(!hPjRev.includes("fld-run-101") && !hPjRev.includes('data-cdr-fetch="101"'),
+       "换尝试或撤权后必须彻底清掉旧取回命令与旧直链");
+
+    // 6. 非安全 Drive URL 拦截 + 恶意 XSS 字符转义 + 窄屏 CSS 防回归
+    const unsafeHtml = run(CPj, `colabDriveResultHtml({
+      job_id: 999,
+      drive_result: {
+        state: "confirmed",
+        folder_id: "fld-999",
+        webViewLink: "javascript:alert(1)",
+        fetch_command: "labmon colab drive fetch colab:boss --job 999 " + ${JSON.stringify(BAD)},
+        relative_dir: "projects/" + ${JSON.stringify(BAD)},
+      },
+    })`);
+    clean(unsafeHtml, "#1219 drive_result XSS 与非法 URL");
+    ok(!unsafeHtml.includes("javascript:") && !unsafeHtml.includes('data-cdr-web="999"'),
+       "非 https://drive.google.com/ 链接必须拦截，且前端绝不根据 folder_id 拼接 Drive URL");
+    has(unsafeHtml, 'data-cdr-fetch="999"', "合法 fetch_command 经转义后保留");
+
+    const pgCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/page.css"), "utf8");
+    const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    ok(!/\.cdr-[a-z-]+\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(pgCss) && !/\.cdr-[a-z-]+\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
+       ".cdr-* 不得使用像素 flex-basis，防窄屏纵向留白");
+  });
 };

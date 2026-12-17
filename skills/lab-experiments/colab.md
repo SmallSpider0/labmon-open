@@ -9,7 +9,7 @@
 - **职责与凭据边界**：看板不托管个人 Google OAuth 凭据，也不中转大文件。池主 Google OAuth（`colab login` 与本机 Drive OAuth）与长期 `client.token` **永不离池主本机**；**VM 内严禁运行 `rclone` 或注入长期 `refresh_token`**（会被 Colab 反滥用查杀并外泄授权）。Drive 同步统一走本机 `labmon colab drive`（纯 Python Drive v3 + 内存短寿命 `access_token`），绝不将任何凭据写入仓库、`monitor.toml`、日志、AI 对话或 Drive。
 - **开卡前已登记、降级先问用户**：正式提交前先 `labmon project push` 并确认已 `labmon login`；无货降级（如 `A100` → `L4`）或回退实验室队列先问用户并同步 `labmon notify send`。
 - **只用短 exec，不空烧 CU**：统一走 `labmon colab host` / `labmon colab launch / keepalive / drive / relay / stop`（均带外层硬超时），**勿裸跑无超时 `colab exec`**（禁 `--timeout 0`）；应急手工模式用完或失败立刻 `labmon colab stop -s <会话>`。
-- **热盘训练 + Drive 单包/断点同步**：训练读写在容器热盘 `/content/work/`；Drive 只放打包资产、断点快照与最终产物，不放 `.git/`、碎文件与高频日志，不直接 mmap Drive FUSE，不对 Drive 跑 `du`/`find`，多小文件打单 `.tar` 中转（自动解压严格校验路径防穿越）。
+- **热盘训练 + 轻推快取 + 大资产 VM 内网直下**：成员本机 `labmon colab drive push` 仅上传轻量源码与配置（自动打包单 `source.tar.gz`，跳过 `.git/`、venv、缓存、密钥与大文件）；**数据集、底座权重与大型预编译包默认投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载或构建并落盘 Drive**，不从成员本机上传。训练读写在容器热盘 `/tmp/labmon/leases/<attempt_id>/`（或手工 `/content/work/`）；不直接 mmap Drive FUSE，不对 Drive 跑 `du`/`find`。热卡环境统一用 `python3 -m venv --system-site-packages .venv` 按项目隔离增量依赖，复用自动注入的 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，禁止默认修改全局 Python 环境。
 
 ## 1. 首选主路径：统一 Colab 池（`colab:<池主>` + 池主本机 `labmon colab host`）
 
@@ -41,11 +41,10 @@
      - `none` / 体检失败：不阻断算力供给进程，先完成算力接入并按返回 `links`/`command` 后续修复。
    - macOS 注册 `launchd` 并由守护在存在活跃托管卡或在途动作时按需拉起 `caffeinate -i -s -w`（无活跃卡自动回收，安装遇 exit 5/EIO 自动重试），按 5 秒缓存跟随系统代理；Linux / WSL 注册 `systemd --user`；`--offline-stop-s`（默认 1500 秒 / 25 分钟）控制半断网自主止损阈值；单步调试用 `labmon colab host run --pool colab:<池主> --once`，卸载用 `uninstall`。
    - 守护在线后，看板 `#/colab` 显示「本机供给端在线」并自动收起引导卡；供给端离线满 3 分钟自动冻结新派单并向池主推送计费提醒，本机彻底断网后由 VM 独立看门狗按「结果优先、最终兜底释卡」接力止损，**绝不触碰非本池或未纳管的个人手工会话**。
-3. **启用 Google Drive 收尾同步保护时的完整三环与验收（缺一不可）**：
-   - **参数边界**：`drive-setup` 与 `host install` 配置的 Drive 后端仅负责本机刷新短寿命 `access_token`、自动管理成员目录权限与周期采集空间摘要，**不会**自动开启池收尾同步保护（新池默认 `effective_require_drive_sync` 为 `false`），也**不会**在任务收尾时自动上传产物。
-   - **开启池端收尾同步保护**：在看板 `#/colab` 打开本池「编辑」→「高级策略」，勾选「**切单/释卡前要求确认 Google Drive 同步完成**」并保存（或由已登录池主会话调用 `POST /api/colab/pools/colab:<池主>/config` 传入 `{"require_drive_sync": true}`）。开启后，`pool_lease_reset` 在切单/释卡前强制核验 `$LABMON_CKPT_DIR/.sync_state.json` 已记录匹配本次 `instance_id`、`attempt_id`、`final_ok: true` 与最新 `final_gen`/`final_token` 的收敛状态；缺失或未确认时阻断清理并保留租约目录防丢数据（报 `sync_failed`）。
-   - **实验/任务侧安排实际上传与收敛确认（须显式指定独立 Drive-only `rclone` 远端）**：供给端守护不会自动代传文件；实际数据拉取、4-Pass Seqlock 断点推送与最终产物上传须按第 2 节在本机配置独立 Drive-only `rclone` 远端（因安全隔离边界，默认 Colab 登录仅用于本机目录共享/体检，绝不向远端 VM 下发宽权限 Colab 登录令牌），并经池主本机 `labmon colab drive`（`pull` / `push-ckpt` / `push-out`，显式传 `--remote <远端名>`，仅将独立远端短寿命 `access_token` 送入 VM 内存，绝不在 VM 内跑 `rclone` 或导出 `refresh_token`）执行，其中统一池租约收尾须显式传独立远端、租约输出目录、断点目录与真实日志路径：`labmon colab drive push-out -s <会话> --remote <远端名> --pool-root <池目录> --user <成员> --run-id <instance_id> --attempt-id <attempt_id> --base-dir <租约work目录> --out-dir <租约out目录> --log <日志路径> --ckpt-dir <租约ckpt目录> --dst-remote <目标目录>`（统一池租约目录为 `/tmp/labmon/leases/<attempt_id>/{work,out,ckpt}`，`LABMON_OUT_DIR` 是与 `work/` 平级的 `out/`，而 `push-out` 默认读 `<base-dir>/output` 与 `<base-dir>/job.log`，因此须显式传入 `--out-dir` 以及 `QUEUE_LOGS` 下的真实日志 `--log <work/.logs/<job>.log>`）上传最终产物与日志并写入 `.sync_state.json` 收敛确认（若只开启 `require_drive_sync: true` 而未执行产物上传与收敛确认，任务收尾将被门禁拦截并保留本地目录）。
-   - **完整验收**：除确认 `labmon colab host status --pool colab:<池主> --json` 正常且 `#/colab` 显示本机供给端在线与 Drive 体检状态外，若开启收尾保护还须核对：① `GET /api/colab/pools/colab:<池主>` 返回 `effective_require_drive_sync: true`；② 池 Drive 空间摘要可刷新（守护周期上报或跑一次 `labmon colab sync --scan-drive --pool-root <池目录>`）；③ 首次/试跑任务完成 `labmon colab drive push-out` 产物上传与同步收敛确认后正常收尾释放。
+3. **启用远端 VM 全自动三段 Drive 同步与收尾保护**：
+   - **本机共享 vs 远端同步的凭据隔离边界**：`drive-setup` 默认复用本机 Colab 登录负责**本机目录创建、成员自动共享与撤权**（免装 `rclone`）。开启**远端 VM 全自动三段同步**（开跑前自动拉取输入与断点、运行中按 `.sync_token` 自动增量回传断点、结束后自动上传产物与完整日志）或开启收尾同步保护（`require_drive_sync`）时，出于安全隔离边界（绝不向远端 VM 下发宽权限 Colab 登录令牌），须在本机配置独立 Drive-only `rclone` 远端并在安装守护时传 `--drive-remote <远端名>`（或具备受控白名单范围的完整 `full` 授权）。
+   - **自动三段同步就绪与收尾保护**：供给端心跳上报 `drive_sync_ready: true` 且成员目录已共享后，自动三段同步与收尾保护默认生效（`effective_require_drive_sync: true`），无需池主逐单手工上传；若供给端尚未升级或仅配了旧式保护，仍可在 `#/colab` 编辑抽屉勾选「切单/释卡前要求确认 Google Drive 同步完成」（`POST /api/colab/pools/colab:<池主>/config` 传 `{"require_drive_sync": true}`）作为兼容保护。
+   - **完整验收**：运行 `labmon colab host status --pool colab:<池主> --json` 与 `labmon colab pools --json`，核对供给端在线、`drive_share_ready: true`、`drive_sync_ready: true`、`effective_require_drive_sync: true`，且 `labmon colab sync --scan-drive --pool-root <池目录>` 可刷新空间摘要；首单试跑确认自动预拉、交付确认与正常切单/释卡（无需池主手工执行 `push-out`；仅应急手工补传时再用第 3 节 `push-out`）。
 
 ### 1.2 共享池成员邀请确认与自动发现使用
 
@@ -53,23 +52,45 @@
 - 确认加入后立即获得算力资格，池主供给端异步创建 `<pool_root>/users/<成员>/` 并自动共享给本人邮箱（离池或清空邮箱时自动撤销托管授权，保留历史文件；已有存量成员未设邮箱时不影响算力，在「我的账号」补邮箱即可自动共享）。
 - 成员只需确认 `labmon update`（若旧版），运行 `labmon colab pools --json` 自动发现可用池、`invitations` 与本人共享目录 `my_drive`（含 `folder_id` 与 `webViewLink`，绝不手抄目录 ID），即可在课题项目中按上方透明路由与统一队列命令直接投放与盯进度。
 
-### 1.3 提交队列、行尾提示、热卡复用与保护机制
+### 1.3 AI 优先完整主流程：推源码 → 投队列 → 等交付 → 取产物
+
+实验 AI 默认按以下四步端到端闭环运行，**不要求用户手工上传、查目录 ID 或手工搬运产物**（网页直链与桌面同步盘仅作人工查看或应急兜底）：
 
 ```bash
+# 1) 仅上传轻量源码与配置（默认传到本人目录 projects/<id>/，自动打包 source.tar.gz）
+labmon colab drive push colab:<池主> --project <id> ./src
+
+# 2) 建队列并投单（支持行尾 drive=<相对子目录> / drive=none / pull=none 与资源提示）
 labmon queue new colab:<池主> colab.txt --project <id>
 labmon queue add colab:<池主> colab.txt --project <id> --line \
   'train_s0 | python3 train.py  # gpu=A100 high_mem=1 timeout_min=240 max_cu=25'
-labmon wait -c monitor.toml
+
+# 3) 持续等待直到计算结束且产物与完整日志确认交付（直接输出取回命令）
+labmon wait -c monitor.toml --job train_s0
+
+# 4) 直接执行 wait 返回的 fetch_command 取回本次产物（output/ 与完整日志）
+labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-id <尝试> --dst ./results
 ```
 
-- **行尾 `#` 注释提示与单卡上限**：支持 `gpu=`（`A100`/`L4`/`T4`/`CPU` 等）、`high_mem=`（`1`/`0`）、`timeout_min=`（运行超时保护，worker 单调时钟跟踪并在发信号前持久化超时意图）、`max_cu=`（CU 预算保护：抢卡前并发余额预留 + 运行期观测速率提前止损 + 最终对账；非绝对零超支）。Colab 池不支持 `gpus>1`。
-- **扩展只读环境变量**：除全主机统一的 `LABMON_PROJ`/`LABMON_SHARED`/`LABMON_GPU_TYPE`/`LABMON_VRAM_GIB`/`LABMON_RAM_GIB` 外，Colab 池额外注入 `LABMON_COLAB_POOL`、`LABMON_HIGH_MEM`、`LABMON_WORK_DIR`、`LABMON_OUT_DIR`、`LABMON_CKPT_DIR`（不被 `.env` 覆盖）。
-- **互信热卡连续复用与自动释卡**：单卡跑完一单经 `pool_lease_reset`（进程组退出 → 若启用 Drive 同步则确认收敛 → GPU 任务 `nvidia-smi` `0 MiB` 显存归零核查 → 清理独立租约目录）四元组确认后回 `warm_idle`，立即接力任意池成员的下一兼容单；同步失败进入限时结果抢救（常规 25 分钟、硬窗 30 分钟），阻断复用、保留本地目录并发池主告警，显存未归零或清理异常转两阶段释卡；空闲超 `idle_release_s` 自动排空释卡（VM 独立看门狗在 `idle_release_s + 120s` 兜底）。
-- **长任务断点与最终结果**：
-  - 运行超过 30 分钟的 Colab 实验，建议每 **25 分钟**提交一次可恢复断点（允许按任务开销调整至 **20–30 分钟**），沿用 `.seq`、`.sync_token` 和 `push-ckpt` 的一致性约定。
-  - 任务结束后执行 `push-out`，显式提供当前实例（`--run-id`）、执行尝试（`--attempt-id`）、租约输出目录（`--out-dir`）、断点目录（`--ckpt-dir`）及真实日志位置（`--log`），核对最终清单和最新同步代次已确认（仅有 `push-ckpt` 成功不视作最终交付）。
-  - 如遇短期授权失效或上传失败，优先恢复本机供给端并补传当前尝试（已登记原始 `push-out` 目标的请求可由守护重连后自动续签补传；未登记目标不会猜测路径）。**抢救期间不要删除租约目录、重复提交同一实验或手动强行释放尚未交付结果的实例**。
-  - 供给端短期离线不会立即停止正在运行的实验。持续失联达到止损上限（默认半断网 25 分钟 / 连续运行硬上限 60 分钟）后，系统会尝试结束计算、保留限时补传机会（25 分钟常规窗 / 30 分钟硬窗）并最终释放实例。重要结果仍应通过周期断点降低丢失风险。
+- **行尾 `#` 注释提示（仅解析真实尾注释，绝不猜测命令正文）**：
+  - 通用资源提示：`gpu=`（`A100`/`L4`/`T4`/`CPU` 等）、`high_mem=`（`1`/`0`）、`timeout_min=`（运行超时保护）、`max_cu=`（CU 预算保护）；Colab 池不支持 `gpus>1`。
+  - 自动三段同步提示：
+    - 默认不写（且供给端 `drive_sync_ready=true`、本人目录已共享）：开跑前自动预拉 `projects/<id>/`（仅存在单个 `.tar/.tar.gz/.tgz/.zip` 源码包时安全解压防穿越，唯一顶层目录自动作为执行 `cwd`；确认项目目录不存在则按空输入启动）、运行中检测 `.sync_token` 自动增量回传断点、结束后自动上传 `$LABMON_OUT_DIR` 与完整日志并双端校验交付；
+    - `pull=none`：跳过开跑前输入与历史断点拉取（适合任务内自行 `git clone` 或拉远端数据），仍保留断点与最终产物交付；
+    - `drive=none`：优先级最高，完全关闭本次三段同步与交付等待（适合纯计算/无文件交付探测）；
+    - `drive=<相对子目录>`：覆盖本人目录下的相对路径（如 `drive=projects/variant`，与 `push --drive projects/variant` 保持一致），拒绝绝对路径、远端前缀、`..`、反斜杠与重复键。
+- **大资产准备与热卡多项目增量环境规范**：
+  - **大资产（数据集、底座权重、大型预编译包）**：严禁从成员本机 `drive push` 推送（`push` 限轻量源码与配置，≤5 万文件 / 100 MiB，自动过滤 `.git`/venv/缓存/密钥/大文件）。默认提交一条纯 CPU 或低耗卡任务（`# gpu=CPU pull=none`），在 Colab VM 内网直接高速下载/预处理并落盘 Drive（个人目录或池主管理的 `<pool_root>/shared/`）。
+  - **热卡多项目环境隔离**：冷启与热复用均自动注入卡内共享缓存 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，每个尝试在独立租约目录内使用虚拟环境复用系统预装深度学习包，**禁止默认修改全局 Python 环境**：
+    ```bash
+    python3 -m venv --system-site-packages .venv
+    . .venv/bin/activate
+    python -m pip install -r requirements.txt
+    ```
+- **扩展只读环境变量**：除全主机统一的 `LABMON_PROJ`/`LABMON_SHARED`/`LABMON_GPU_TYPE`/`LABMON_VRAM_GIB`/`LABMON_RAM_GIB` 外，Colab 池额外注入 `LABMON_COLAB_POOL`、`LABMON_HIGH_MEM`、`LABMON_WORK_DIR`、`LABMON_OUT_DIR`、`LABMON_CKPT_DIR` 与共享 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`（只读变量不被 `.env` 覆盖）。
+- **互信热卡连续复用、自动交付确认与自动释卡**：单卡跑完一单经供给端最终上传与双端交付确认（远端清单 + `.sync_state.json` + 供给端核验回执 + 看门狗确认），再经 `pool_lease_reset`（进程组退出 → 交付已确认 → GPU 任务 `nvidia-smi` `0 MiB` 显存归零核查 → 清理独立租约目录）回 `warm_idle` 接力下一单。正常上传阶段持续等待、**不报抢救**；仅回传失败或进度超时才进入限时抢救（常规 25 分钟、硬窗 30 分钟），阻断热卡复用并保留租约目录自动重试；`labmon wait` 在计算结束后会自动继续等待交付确认（失败或被停任务同样交付完整日志与已有产物），交付超期未确认返回退出码 `1`。
+- **长任务断点约定**：运行超过 30 分钟的实验，脚本每 **25 分钟**（可按开销调至 20–30 分钟）按 `.seq` 与原子更新 `$LABMON_CKPT_DIR/.sync_token` 提交稳定偶数代断点即可，供给端后台会自动检测令牌变化并增量回传（无变化不遍历目录也不发起上传）。抢救期间勿删除租约目录、重复提交同一实验或手动强行释放实例。
+- **`app_only` 权限兜底与成员推拉**：`labmon colab drive push` / `fetch` 复用本机 Drive 登录，看板绝不中转文件内容。若跨账号仅具 `app_only` 权限无法保证可见性，引导成员切换本人完整 `full` 授权的 `--remote <远端名>`，或改用桌面同步盘 / 看板与 `wait` 给出的次级 Drive 网页直链人工取回。
 - **停单双语义、尾日志与收尾**：`labmon queue kill colab:<池主> <job>` 默认「仅停此单保卡续跑」（Agent 离线回 409 不静默毁卡），加 `--release` 才「停止并释卡」（4 态反馈）；`labmon queue log colab:<池主> <jobs> <job> [--attempt-id <ID>]` 拉取在线实时尾日志（限 64 KiB / 1000 行，离线回落留存尾日志，越权 403）。GPU 训练转 CPU 后处理前在日志行首打 `PHASE postprocess`（豁免 `gpu_idle` 最多 20 分钟并暂停 `noprogress`，切回打 `PHASE running`）；满 22h 报 `host_expiring:`，脚本可调 `labmon_ephemeral.remaining_seconds(max_hours=24.0)` 提前换卡。
 
 ## 2. 双层共享目录、4-Pass Seqlock 断点与成员本机双向取放
@@ -81,9 +102,13 @@ labmon wait -c monitor.toml
   - **本机目录共享、撤权与本机拉取（`drive-setup` / `colab host` / `drive pull --local`）**：默认复用本机 Colab OAuth / ADC（无需安装 `rclone`）。
   - **远端 VM 断点与产物同步（`pull` / `push-ckpt` / `push-out` 及开启 `require_drive_sync`）**：出于安全隔离边界（`export_vm_auth` 拒绝向互信成员跑代码的远端 VM 下发宽权限 Colab 登录令牌），**须在本机配置独立 Drive-only `rclone` 远端**（执行 `rclone config` 创建 `type = drive` 远端写入 `~/.config/rclone/rclone.conf`，或配置 `~/.config/labmon/rclone-gdrive.env`；高频读写建议自建 `client_id` 防 `403 rateLimitExceeded`），并在所有远端同步命令中**显式传 `--remote <远端名>`**。执行时仅经一次性环境文件（读后即删、日志脱敏）将独立远端短寿命 `access_token` 送入 VM 内存，按需懒下发 `/tmp/labmon/drive_sync.py`（绝不进 `worker_zipapp`）；≥4 MiB 走 16 MiB 分块 HTTP 308 续传，MD5 一致跳过。
 - **4-Pass Seqlock 断点**：写断点前向槽位 `.seq` 写奇数（`1`），写 `.tmp` 后 `os.replace` 替换 `ckpt.pt`/`ckpt_log.jsonl`/`ckpt_meta.json`（含偶数 `seq`），再向 `.seq` 写偶数（`2`）并原子更新 `$LABMON_CKPT_DIR/.sync_token`。`push-ckpt` 先清旧槽位 → 硬链稳定偶数代 → 传不可变 `generations/<gen_id>/` 复核 → 提交 `_manifest.json` 与 `.sync_token` → 裁剪已完结大权重（中途崩溃旧代完整可读，同代幂等）。
-- **成员本机自动发现与拉取（自动共享 `<pool_root>/users/<成员>/`，绝不分发池主凭据）**：成员接受邀请并确认 Google 邮箱后，池主供给端自动创建并共享 `<pool_root>/users/<成员>/`；AI 经 `labmon colab pools --json` 读取 `my_drive.folder_id`（不要求手抄 ID），直接用 `--pool` 相对本人共享目录拉取结果：
+- **成员本机自动发现与 AI 优先推拉（绝不分发池主凭据、看板零中转）**：成员接受邀请并确认 Google 邮箱后，池主供给端自动创建并共享 `<pool_root>/users/<成员>/`；AI 经 `labmon colab pools --json` 读取 `my_drive.folder_id`（不要求手抄 ID），优先使用 `push` / `fetch`（兼容 `pull --local`）：
   ```bash
-  # 自动定位本人共享目录并拉取（--src 仅填相对本人目录路径；跨账号 CLI 拉取需成员本机具备 full 授权，仅 app_only 时可直接点看板 Drive 网页链接取回）
+  # 推送轻量源码与配置（跳过 .git / venv / 缓存 / 密钥 / 大数据集与权重）
+  labmon colab drive push colab:<池主> --project <proj> ./src [--drive projects/variant] [--remote <名称>]
+  # 按任务与尝试核对清单取回 output/ 与完整日志（优先直接执行 wait 返回的 fetch_command）
+  labmon colab drive fetch colab:<池主> --project <proj> --job <编号> [--attempt-id <尝试>] --dst ./results [--remote <名称>]
+  # 兼容通用相对目录拉取（跨账号 CLI 需本人 full 授权，仅 app_only 时切换 --remote 或用次级 Drive 网页直链）
   labmon colab drive pull --local --pool colab:<池主> --src projects/<proj>/runs/<run> --dst ./results
   ```
 

@@ -317,6 +317,52 @@ export type ColabGuardState = "active" | "idle" | "rescuing" | "releasing" | "fa
 export type ColabResultState = "not_required" | "pending" | "confirmed" | "failed" | "unknown";
 export type ColabGuardReason = "result_unconfirmed" | "drive_auth_expired" | "missing_target" | "runtime_limit" | "release_failed";
 export type ColabDriveScopeLevel = "full" | "app_only" | "none";
+export type ColabDriveStage =
+  | "preparing"
+  | "ready"
+  | "running"
+  | "pushing_ckpt"
+  | "finalizing"
+  | "pushing_out"
+  | "confirmed"
+  | "rescuing"
+  | "expired"
+  | "not_started";
+export type ColabDriveBlockReason =
+  | "invalid_drive"
+  | "drive_auth_upgrade_required"
+  | "drive_binding_pending"
+  | "drive_not_ready";
+export type ColabDriveResultState =
+  | "off"
+  | "preparing"
+  | "running"
+  | "pushing_ckpt"
+  | "finalizing"
+  | "pushing_out"
+  | "rescuing"
+  | "expired"
+  | "not_started"
+  | "confirmed";
+
+export interface ColabDriveResult {
+  readonly state: ColabDriveResultState;
+  readonly error_code?: string | null;
+  readonly confirmed_at?: number | null;
+  readonly relative_dir?: string | null;
+  readonly folder_id?: string | null;
+  readonly webViewLink?: string | null;
+  readonly generation?: string | null;
+  readonly run_id?: string | null;
+  readonly fetch_command?: string | null;
+}
+
+export interface ColabPoolResultResp {
+  readonly job_id: number;
+  readonly attempt_id: string;
+  readonly pool_id: string;
+  readonly drive_result: ColabDriveResult;
+}
 export type ColabDriveShareState =
   | "needs_email"
   | "waiting_provider"
@@ -382,6 +428,8 @@ export interface ColabPoolProviderInfo {
   readonly sessions_complete?: boolean;
   readonly age_s?: number | null;
   readonly drive_available?: boolean;
+  readonly sync_protocol?: 0 | 1 | number;
+  readonly drive_sync_ready?: boolean;
   readonly drive_scope_level?: ColabDriveScopeLevel;
   readonly drive_share_ready?: boolean;
   readonly drive_setup_code?: string;
@@ -429,6 +477,7 @@ export interface ColabWarmCardItem {
   readonly guard_version?: number | null;
   readonly guard_state?: ColabGuardState | null;
   readonly result_state?: ColabResultState | null;
+  readonly drive_stage?: ColabDriveStage | string | null;
   readonly guard_reason?: ColabGuardReason | null;
   readonly rescue_started_at?: number | null;
   readonly rescue_until?: number | null;
@@ -467,6 +516,8 @@ export interface ColabWaitingItem {
   high_mem?: boolean;
   since?: number | null;
   why?: string;
+  drive_stage?: ColabDriveStage | string | null;
+  drive_block_reason?: ColabDriveBlockReason | string | null;
 }
 
 export interface ColabPoolMemberStat {
@@ -524,6 +575,8 @@ export interface ColabPoolItem {
   rescue_until?: number | null;
   rescue_hard_until?: number | null;
   supply_alert?: ColabSupplyAlert | null;
+  sync_protocol?: 0 | 1 | number;
+  drive_sync_ready?: boolean;
   drive_scope_level?: ColabDriveScopeLevel;
   drive_share_ready?: boolean;
   drive_setup_code?: string;
@@ -597,7 +650,7 @@ export interface LaneSnap {
   id: string;
   host: string;
   label: string;
-  type: "gpu_queue" | "ephemeral";
+  type: "gpu_queue" | "ephemeral" | "colab_pool";
   queue?: string | null;
   stale: boolean;
   alive: boolean;
@@ -616,6 +669,9 @@ export interface LaneSnap {
 
 export interface JobSnap {
   id: string;
+  job_id?: number;
+  attempt_id?: string | null;
+  pool_id?: string | null;
   lane: string;
   host?: string;
   group: string | null;
@@ -629,6 +685,7 @@ export interface JobSnap {
   dur_min?: number | null;
   eta_ts?: number | null;
   eta_hi?: number | null;
+  drive_result?: ColabDriveResult | null;
 }
 
 export type TokenScope = "read" | "project" | "deploy" | "backup" | "reports" | "admin";

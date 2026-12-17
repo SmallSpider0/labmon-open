@@ -71,50 +71,65 @@ function colabDriveSetupMeta(pool) {
   const hasScope = pool?.drive_scope_level !== undefined || info?.drive_scope_level !== undefined;
   const hasCode = pool?.drive_setup_code !== undefined || info?.drive_setup_code !== undefined;
   const hasReady = pool?.drive_share_ready !== undefined || info?.drive_share_ready !== undefined;
-  if (!hasProto && !hasScope && !hasCode && !hasReady) {
+  const hasSyncProto = pool?.sync_protocol !== undefined || info?.sync_protocol !== undefined;
+  const hasSyncReady = pool?.drive_sync_ready !== undefined || info?.drive_sync_ready !== undefined;
+  if (!hasProto && !hasScope && !hasCode && !hasReady && !hasSyncProto && !hasSyncReady) {
     return {
-      known: false, ready: false, protocol: null, scope: "none", code: "",
+      known: false, ready: false, protocol: null, syncProtocol: null, autoSyncReady: false, scope: "none", code: "",
       level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("mute"),
       badge: "", label: "", canBidirectional: false, upgradeRequired: false, checkedAt: 0,
     };
   }
   const rawProto = pool?.drive_share_protocol ?? info?.drive_share_protocol;
   const protocol = Number(rawProto) === 1 ? 1 : 0;
+  const rawSyncProto = pool?.sync_protocol ?? info?.sync_protocol;
+  const syncProtocol = rawSyncProto === undefined || rawSyncProto === null ? null : (Number(rawSyncProto) === 1 ? 1 : 0);
   const rawScope = String(pool?.drive_scope_level ?? info?.drive_scope_level ?? "none");
   const scope = (rawScope === "full" || rawScope === "app_only") ? rawScope : "none";
   const ready = (pool?.drive_share_ready ?? info?.drive_share_ready) === true && protocol === 1 && scope !== "none";
+  const autoSyncReady = ready && scope === "full" && syncProtocol === 1
+    && (pool?.drive_sync_ready ?? info?.drive_sync_ready) === true;
   const code = String(pool?.drive_setup_code ?? info?.drive_setup_code ?? (protocol === 0 ? "upgrade_required" : (ready ? "ready" : "unknown")));
   const checkedAt = Number(pool?.drive_checked_at ?? info?.drive_checked_at ?? 0) || 0;
   if (protocol === 0 || code === "upgrade_required") {
     return {
-      known: true, ready: false, protocol: 0, scope: "none", code: "upgrade_required",
+      known: true, ready: false, protocol: 0, syncProtocol, autoSyncReady: false, scope: "none", code: "upgrade_required",
       level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("warn"),
       badge: "待升级供给端",
       label: colabDriveErrorText("upgrade_required"),
       canBidirectional: false, upgradeRequired: true, checkedAt,
     };
   }
+  if (autoSyncReady) {
+    return {
+      known: true, ready: true, protocol: 1, syncProtocol: 1, autoSyncReady: true, scope: "full", code: "ready",
+      level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
+      badge: "自动同步已就绪",
+      label: "Drive 自动三段同步已就绪（开跑前预拉、运行中断点增量、结束后自动交付产物与完整日志）",
+      canBidirectional: true, upgradeRequired: false, checkedAt,
+    };
+  }
   if (ready && scope === "full") {
     return {
-      known: true, ready: true, protocol: 1, scope: "full", code: "ready",
+      known: true, ready: true, protocol: 1, syncProtocol, autoSyncReady: false, scope: "full", code: "ready",
       level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
       badge: "Drive 完整授权",
-      label: "Drive 共享已就绪（完整授权，支持双向同步）",
+      label: "Drive 共享已就绪（完整授权，支持双向同步；启用远端自动三段同步需供给端支持并配置独立 Drive-only rclone 远端）",
       canBidirectional: true, upgradeRequired: false, checkedAt,
     };
   }
   if (ready && scope === "app_only") {
     return {
-      known: true, ready: true, protocol: 1, scope: "app_only", code: "ready",
+      known: true, ready: true, protocol: 1, syncProtocol, autoSyncReady: false, scope: "app_only", code: "ready",
       level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
       badge: "Drive 已就绪",
-      label: "Drive 已就绪（自动共享个人目录与网页取回；跨账号 CLI 双向同步需升级授权）",
+      label: "Drive 已就绪（自动共享个人目录与网页取回；跨账号 CLI 双向同步与远端自动三段同步需升级完整授权或独立 Drive-only rclone 远端）",
       canBidirectional: false, upgradeRequired: false, checkedAt,
     };
   }
   const isPend = code === "pending" || code === "enable_pending";
   return {
-    known: true, ready: false, protocol: 1, scope, code,
+    known: true, ready: false, protocol: 1, syncProtocol, autoSyncReady: false, scope, code,
     level: /** @type {"ok" | "warn" | "bad" | "mute"} */ (isPend ? "mute" : "warn"),
     badge: isPend ? "Drive 体检中" : "Drive 待配置",
     label: colabDriveErrorText(code),
@@ -273,7 +288,7 @@ function colabInvitationCount() {
 /** 获取非池主成员当前池的本人 Drive 共享状态（合并 /api/colab/pools 返回的链接）。 @param {any} p */
 function colabMyDriveOf(p) {
   if (!p || p.is_owner) return null;
-  if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && COLAB_LIVE.myDriveByPool[p.pool_id]) {
+  if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && Object.prototype.hasOwnProperty.call(COLAB_LIVE.myDriveByPool, p.pool_id)) {
     return COLAB_LIVE.myDriveByPool[p.pool_id];
   }
   return p.my_drive || null;
@@ -319,7 +334,7 @@ async function colabEnsureLive(force = false) {
       /** @type {Record<string, any>} */
       const map = {};
       for (const p of j.pools) {
-        if (p && p.pool_id && !p.is_owner && p.my_drive) map[p.pool_id] = p.my_drive;
+        if (p && p.pool_id && !p.is_owner) map[p.pool_id] = p.my_drive || null;
       }
       COLAB_LIVE.myDriveByPool = map;
     }
@@ -788,6 +803,13 @@ function colabCanManageWeights(p) {
  * @param {any} x
  */
 function colabWaitStateMeta(x) {
+  if (x?.drive_stage === "preparing") {
+    return {code: "preparing", label: "准备输入中", tone: "acc", why: x.why || "正在准备本次输入与断点，完成后自动启动"};
+  }
+  const dbm = typeof colabDriveBlockMeta === "function" ? colabDriveBlockMeta(x?.drive_block_reason) : null;
+  if (dbm) {
+    return {code: dbm.code, label: dbm.label, tone: dbm.tone, why: dbm.text};
+  }
   if (x?.locked) return {code: "launching", label: "启动预留", tone: "warn", why: x.lock_reason || x.why || "任务正在启动预留中，即将上卡"};
   if (x?.status === "launching") return {code: "launching", label: "申请中", tone: "warn", why: x.why || "正在申请新 Colab 实例"};
   if (x?.eta_state === "blocked") return {code: "blocked", label: "受阻", tone: "mute", why: x.why || "暂未满足调度条件"};
@@ -801,6 +823,8 @@ function colabWaitStateMeta(x) {
  * @param {any} x
  */
 function colabWaitingRankHtml(x) {
+  if (x?.drive_stage === "preparing") return `<span class="badge b-acc tag-sm">准备输入</span>`;
+  if (x?.drive_block_reason) return `<span class="badge b-warn tag-sm">同步受阻</span>`;
   if (x?.locked) return `<span class="badge b-warn tag-sm">启动中</span>`;
   if (typeof x?.fair_rank === "number" && Number.isFinite(x.fair_rank)) {
     const rm = colabRankReasonMeta(x.rank_reason);
@@ -811,11 +835,18 @@ function colabWaitingRankHtml(x) {
 }
 
 /**
- * Colab 池排队行预计开跑/结束列唯一渲染（严格区分 locked / estimated / waiting_grab / blocked）。
+ * Colab 池排队行预计开跑/结束列唯一渲染（严格区分 preparing / drive_block / locked / estimated / waiting_grab / blocked）。
  * @param {any} x
  * @param {number} now
  */
 function colabWaitingEtaCell(x, now) {
+  if (x?.drive_stage === "preparing") {
+    return `<td class="sm nw num" ${tip(x.why || "正在准备本次输入与断点，完成后自动启动")}><span class="badge b-acc tag-sm">准备输入中</span></td>`;
+  }
+  const dbm = typeof colabDriveBlockMeta === "function" ? colabDriveBlockMeta(x?.drive_block_reason) : null;
+  if (dbm) {
+    return `<td class="sm nw num" ${tip(dbm.text)}><span class="mut">等待同步就绪</span></td>`;
+  }
   if (x?.locked) {
     return `<td class="sm nw num" ${tip(x.lock_reason || "任务正在启动预留中，即将上卡")}><span class="badge b-warn tag-sm">即将上卡</span></td>`;
   }
@@ -876,6 +907,9 @@ function colabRankTip(x, now) {
     ? x.wait_s
     : (x?.since ? Math.max(0, Math.round(now - x.since)) : null);
   if (waitSec != null) lines.push(`已等待 ${dur(waitSec)}`);
+  const dbm = typeof colabDriveBlockMeta === "function" ? colabDriveBlockMeta(x?.drive_block_reason) : null;
+  if (dbm) lines.push(`同步阻塞：${dbm.text}`);
+  else if (x?.drive_stage === "preparing") lines.push("同步阶段：正在准备本次输入与断点");
   if (x?.why) lines.push(`状态：${x.why}`);
   return lines.join("\n");
 }
@@ -2108,12 +2142,18 @@ function colabRacksSec(p, liveEntries, now) {
     const gpus = hm.gpus;
     const specTxt = [wc?.accel || h?.accel || h?.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h?.high_mem) ? "高内存" : ""].filter(Boolean).join(" · ");
     const reuseBadge = reuseN > 1 ? `<span class="badge b-ok tag-sm num">⚡ 连跑 ${reuseN} 单</span>` : "";
-    const isRescuing = !!(p.is_owner && (wc?.guard_state === "rescuing" || wc?.state === "draining_release" || wc?.rescue_until != null));
+    const isRescuing = !!(p.is_owner && (wc?.guard_state === "rescuing" || wc?.state === "draining_release" || wc?.rescue_until != null || wc?.drive_stage === "rescuing"));
+    const dStage = p.is_owner && typeof colabDriveStageMeta === "function" ? colabDriveStageMeta(wc?.drive_stage) : null;
+    const isDriveExpired = !!(p.is_owner && wc?.drive_stage === "expired");
     const phaseBadge = h && typeof ephemeralPhaseBadge === "function" ? ephemeralPhaseBadge(h) : "";
     const stBadge = isRescuing
       ? `<span class="badge b-bad tag-sm">结果抢救中</span>`
+      : isDriveExpired
+      ? `<span class="badge b-bad tag-sm" ${tip(dStage?.tip || "抢救窗口到期，交付未确认")}>交付未确认</span>`
       : wc?.kill_stage
       ? `<span class="badge b-warn tag-sm">${esc(colabKillStageLabel(wc.kill_stage))}</span>`
+      : dStage && ["preparing", "ready", "pushing_ckpt", "finalizing", "pushing_out", "confirmed", "not_started"].includes(dStage.code)
+      ? `<span class="badge b-${dStage.tone} tag-sm" data-colab-drive-stage="${esc(dStage.code)}" ${tip(dStage.tip)}>${esc(dStage.label)}</span>`
       : phaseBadge
       ? phaseBadge
       : wc?.state === "launching"
@@ -2218,6 +2258,12 @@ function colabRacksSec(p, liveEntries, now) {
         if (typeof rUntil === "number" && Number.isFinite(rUntil)) {
           guardParts.push(`<span class="colab-guard-item is-bad" data-cgrab-cd="${esc(String(rUntil))}" data-cgrab-lbl="剩余抢救">${esc(colabGrabCountdownText("剩余抢救", rUntil, now))}</span>`);
         }
+      } else if (isDriveExpired) {
+        const gReason = colabGuardReasonText(wc?.guard_reason) || "抢救窗口到期，交付未确认";
+        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(gReason)}>${esc(gReason)}</span>`);
+      } else if (dStage && ["preparing", "ready", "pushing_ckpt", "finalizing", "pushing_out", "confirmed"].includes(dStage.code)) {
+        const cls = dStage.tone === "ok" ? " is-ok" : " is-acc";
+        guardParts.push(`<span class="colab-guard-item${cls}" ${tip(dStage.tip)}>${esc(dStage.label)}</span>`);
       }
     }
     if (!wcIdle) {
@@ -2248,12 +2294,14 @@ function colabRacksSec(p, liveEntries, now) {
       }
     }
     const guardHtml = guardParts.length ? `<div class="colab-card-guard sm num">${guardParts.join('<span class="mut">·</span>')}</div>` : "";
-    const dotBg = isRescuing ? "var(--bad)" : (h ? hostDot(h) : (wc?.state === "releasing" || wc?.state === "draining_release" ? "var(--warn)" : "var(--ok)"));
+    const cardDrHtml = typeof colabDriveResultHtml === "function" && curJ?.drive_result ? colabDriveResultHtml(curJ, {compact: true}) : "";
+    const dotBg = (isRescuing || isDriveExpired) ? "var(--bad)" : (h ? hostDot(h) : (wc?.state === "releasing" || wc?.state === "draining_release" ? "var(--warn)" : "var(--ok)"));
     cards.push(`<div class="prc">
       <div class="prc-hd"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm">${esc(label)}</b><span class="prc-sp num">${esc(specTxt)}</span><span class="sp"></span>${reuseBadge}${stBadge}</div>
       ${slotHtml}
       ${resRows.length ? `<div class="prc-cpu">${resRows.join("")}</div>` : ""}
       ${guardHtml}
+      ${cardDrHtml}
       <div class="prc-ft"><span class="sm mut">${esc(qUser ? `使用人：${qUser}` : hid)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>
     </div>`);
   }
@@ -2392,6 +2440,8 @@ function colabPoolDriveMeta(p) {
     requiresDriveSync,
     driveScopeLevel: setupMeta.scope,
     driveShareReady: setupMeta.ready,
+    autoSyncReady: setupMeta.autoSyncReady,
+    syncProtocol: setupMeta.syncProtocol,
     driveSetupCode: setupMeta.code,
     driveShareProtocol: setupMeta.protocol,
     setupMeta,
@@ -2426,7 +2476,7 @@ function colabOwnerOnboardPrompt(pid, p = null) {
  */
 function colabMemberOnboardPrompt(p) {
   const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
-  const {poolRoot, hasDrive, driveShareReady} = colabPoolDriveMeta(p);
+  const {poolRoot, hasDrive, driveShareReady, autoSyncReady} = colabPoolDriveMeta(p);
   return aiOnboardPrompt(urls.primary, ME?.entry, {
     kind: "colab_member",
     poolId: p?.pool_id || "",
@@ -2435,6 +2485,7 @@ function colabMemberOnboardPrompt(p) {
     poolRoot,
     hasDrive,
     driveShareReady,
+    autoSyncReady,
     hasCa: urls.hasCa,
     lanUrl: urls.lanUrl,
     publicUrl: urls.pubUrl,
@@ -2673,14 +2724,19 @@ function colabMyDriveStrip(p) {
   const myDrive = colabMyDriveOf(p);
   if (!myDrive) return "";
   const dm = colabDriveShareMeta(myDrive);
+  const setup = colabDriveSetupMeta(p);
   const bCls = `b-${dm.level}`;
   const reasonHtml = dm.reason && !dm.externalAccess ? `<span class="sm mut">· ${esc(dm.reason)}</span>` : "";
   let actHtml = "";
   if (dm.state === "shared") {
+    const aiCmd = `labmon colab drive push ${p.pool_id} --project <proj> ./src`;
+    const aiTip = setup.autoSyncReady
+      ? `<span class="sm mut">AI 主流程：<code>push</code> 传轻量源码 → <code>queue add</code> → <code>wait</code> → <code>fetch</code> 取产物</span><button type="button" class="btn mini-btn pri" data-copy="${esc(aiCmd)}" ${tip("复制给实验 AI 的上传源码模板命令（大资产请在 VM 内直接下载落盘 Drive）")}>复制推代码命令</button>`
+      : `<span class="sm mut">AI 运行 <code>labmon colab pools --json</code> 自动发现目录</span>`;
     const linkBtn = dm.webViewLink
       ? `<a class="btn mini-btn" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer" data-colab-drive-link="${esc(p.pool_id)}">打开 Drive 目录</a>`
       : "";
-    actHtml = `<span class="sm mut">AI 运行 <code>labmon colab pools --json</code> 自动发现目录</span>${linkBtn}`;
+    actHtml = `${aiTip}${linkBtn}`;
   } else if (dm.needsEmail) {
     actHtml = `<a class="btn mini-btn pri" href="#/me" data-colab-need-email="${esc(p.pool_id)}">去账号页填邮箱</a>`;
   } else if (dm.state === "grant_failed" && dm.errorCode === "recipient_invalid") {
@@ -2696,14 +2752,24 @@ function colabMyDriveStrip(p) {
 }
 
 /**
- * 池主本机供给端在线但 Drive 共享尚未就绪/版本过旧时的紧凑提示条（不影响算力使用）。
+ * 池主本机供给端在线但 Drive 共享或自动三段同步尚未就绪/版本过旧时的紧凑提示条（不影响算力使用）。
  * @param {any} p
  */
 function colabDriveSetupStrip(p) {
   if (!p?.is_owner || !p.provider_online) return "";
   const ds = colabDriveSetupMeta(p);
-  if (!ds.known || ds.ready) return "";
+  if (!ds.known || ds.autoSyncReady) return "";
+  if (ds.ready && ds.syncProtocol !== 1) return "";
   const cmd = `labmon colab drive-setup --pool ${p.pool_id} --json`;
+  if (ds.ready && ds.syncProtocol === 1 && !ds.autoSyncReady) {
+    return `<div class="colab-mydrive-bar is-warn" data-colab-drive-setup="${esc(p.pool_id)}" data-setup-code="sync_not_ready">
+      <span class="badge b-warn tag-sm">自动同步待配置</span>
+      <span class="sm">本机目录共享已就绪；远端 VM 自动三段同步需完整授权或配置独立 Drive-only rclone 远端</span>
+      <span class="sm mut">· 算力排队不受影响</span>
+      <span class="sp"></span>
+      <span class="colab-mydrive-acts"><button type="button" class="btn mini-btn" data-copy="${esc(cmd)}">复制体检命令</button></span>
+    </div>`;
+  }
   const actHtml = ds.upgradeRequired
     ? `<span class="sm mut">运行 <code>labmon update</code> 后重装守护</span>`
     : `<button type="button" class="btn mini-btn" data-copy="${esc(cmd)}">复制体检命令</button>`;

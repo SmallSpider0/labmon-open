@@ -98,6 +98,8 @@ declare global {
     known: boolean;
     ready: boolean;
     protocol: number | null;
+    syncProtocol: number | null;
+    autoSyncReady: boolean;
     scope: string;
     code: string;
     level: "ok" | "warn" | "bad" | "mute";
@@ -107,6 +109,37 @@ declare global {
     upgradeRequired: boolean;
     checkedAt: number;
   };
+  function colabDriveBlockMeta(reason: string | null | undefined): {
+    code: string;
+    label: string;
+    text: string;
+    tone: "warn" | "bad" | "mute";
+  } | null;
+  function colabDriveStageMeta(stage: string | null | undefined): {
+    code: string;
+    label: string;
+    tone: "ok" | "warn" | "bad" | "mute" | "acc";
+    tip: string;
+    waiting: boolean;
+  } | null;
+  function colabDriveResultMeta(dr: any): {
+    state: string;
+    level: "ok" | "warn" | "bad" | "mute" | "acc";
+    badge: string;
+    text: string;
+    waiting: boolean;
+    errorCode: string | null;
+    errorText: string;
+    confirmedAt: number | null;
+    relativeDir: string | null;
+    folderId: string | null;
+    webViewLink: string | null;
+    fetchCommand: string | null;
+    generation: string | null;
+    runId: string | null;
+    hasActions: boolean;
+  } | null;
+  function colabDriveResultHtml(j: any, opts?: {compact?: boolean; showCmdText?: boolean}): string;
   function colabDriveShareMeta(ds: any): {
     state: string;
     level: "ok" | "warn" | "bad" | "mute" | "acc";

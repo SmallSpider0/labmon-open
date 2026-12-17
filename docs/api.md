@@ -132,7 +132,8 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /api/ephemeral/colab`、`POST /api/ephemeral/colab`（个人 Colab 额度摘要） | `GET` 要 `read`，`POST` 要 `project` 或浏览器会话（`own="self"`，单请求 ≤ 8 KiB，仅主服务可写）；按登录用户严格隔离，仅本人可见；底层统一落盘至本人默认 1 人池 `colab:<user>`（SQLite v6） |
 | `GET /api/account/google-email`、`POST /api/account/google-email`（本人 Google 邮箱） | 浏览器会话（`account`，`own="self"`，纳入 `CLI_READS`，备机读回 409 `standby`）；写仅接受 `{"google_email": string\|null}`（空字符串/null 清空），仅主服务可写，返回 `{ok, google_email, revision, affected_pools?}`；邮箱存于 SQLite v6 `account_google`，绝不进 `/overview.json`、`ME` 或通用账号列表 |
 | `GET /api/colab/invitations`（本人待接受 Colab 池邀请） | `read`，`own="self"`（纳入 `CLI_READS`，`Cache-Control: private, no-store`）；返回 `{invitations: [{invite_id, pool_id, label, invited_at, status: "pending"}]}`，不含池余额、成员、目录或他人邮箱 |
-| `GET /api/colab/pools`、`GET /api/colab/pools/colab:<owner>`、`GET /api/colab/pools/colab:<owner>/ledger`、`GET /api/colab/pools/colab:<owner>/series?range=24h\|7d\|30d`（兼容 `?win=`）（统一 Colab 池列表、详情、按人 CU 拆账与历史趋势） | `read`；`own="colab_pool"`：仅正式池成员可见（待接受邀请人与非成员含非成员管理员一律回 403 防枚举）；`GET /api/colab/pools` 返回 `{pools, invitations}`（两类数据分离，纳入 `serve.CLI_READS`，`private, no-store`，备机回 409 `standby`）；每条池记录透出 `is_owner`/`role`（`"owner"\|"member"`）、`virtual`、`effective_targets`、`host_summary.active_cards_count`、五项 Drive 分级体检字段（`drive_scope_level`/`drive_share_ready`/`drive_setup_code`/`drive_checked_at`/`drive_share_protocol`）及非池主成员的本人 `my_drive`（在列表与详情处于 `shared` 时附服务端规范 `folder_id`/`webViewLink`/`can_fetch: null`）；池详情对池主返回完整状态（含 `lots`/`subscription`）、对其他成员仅返回明确共享摘要字段与 `drive_summary`；`/ledger` 返回万分之一 CU 整数守恒估算拆账；`/series` 按本地时间对齐时段，只计至查询时刻 |
+| `GET /api/colab/pools`、`GET /api/colab/pools/colab:<owner>`、`GET /api/colab/pools/colab:<owner>/ledger`、`GET /api/colab/pools/colab:<owner>/series?range=24h\|7d\|30d`（兼容 `?win=`）（统一 Colab 池列表、详情、按人 CU 拆账与历史趋势） | `read`；`own="colab_pool"`：仅正式池成员可见（待接受邀请人与非成员含非成员管理员一律回 403 防枚举）；`GET /api/colab/pools` 返回 `{pools, invitations}`（两类数据分离，纳入 `serve.CLI_READS`，`private, no-store`，备机回 409 `standby`）；每条池记录透出 `is_owner`/`role`（`"owner"\|"member"`）、`virtual`、`effective_targets`、`host_summary.active_cards_count`、七项 Drive 同步与共享体检字段（`sync_protocol`/`drive_sync_ready`/`drive_scope_level`/`drive_share_ready`/`drive_setup_code`/`drive_checked_at`/`drive_share_protocol`）、`effective_require_drive_sync` 及本人 `my_drive`（在列表与详情处于 `shared` 时附服务端规范 `folder_id`/`webViewLink`/`can_fetch: null`）；池详情对池主返回完整状态（含 `lots`/`subscription`）、对其他成员仅返回明确共享摘要字段与 `drive_summary`；`/ledger` 返回万分之一 CU 整数守恒估算拆账；`/series` 按本地时间对齐时段，只计至查询时刻 |
+| `GET /api/colab/pools/colab:<owner>/result?project=<id>&job_id=<整数>[&attempt_id=<尝试>]`（Colab 池本人任务交付定位与取回命令） | `read`；校验项目权限（`users.need_project`）、当前正式池成员（`need_pool_member`）与任务提交者为本人，成功响应 `Cache-Control: private, no-store`，返回 `{job_id, attempt_id, pool_id, drive_result}`；任务编号非法回 400，权限不符、已撤权、目录绑定已变更或无可见交付记录按鉴权回 403/404；前端严禁自拼 Drive URL |
 | `GET /api/colab/pools/colab:<owner>/members`（Colab 池成员管理三分区视图） | 浏览器会话（`account`），仅池主或同为本池正式成员且角色与实际作用域均为 `admin` 的管理员可读（`private, no-store`，纳入 `CLI_READS`）；单次快照事务返回 `{active, pending, revocations}`，**仅此管理接口返回其他正式成员的 Google 邮箱**，且不下发其他成员的 Drive 目录链接 |
 | `POST /api/colab/pools/colab:<owner>/(config\|members/add\|members/withdraw\|members/remove\|members/retry-share)`、`POST /api/colab/pools/colab:<owner>/members/(accept\|decline\|leave)`、`POST /api/colab/pools/colab:<owner>/drive`（Colab 池配置、邀请确认制成员管理与 Drive 按人摘要上报） | 仅主服务可写（`lease.need`）。池主写操作（`config`/`members/add`/`members/withdraw`/`members/remove`/`members/retry-share`）需 `project` 或浏览器会话（`own="colab_pool_owner"`；管理员仅可代改[成员权重](#colab-池成员权重与排队预估)）：`members/add`（`{user}`）发送待确认邀请并返回 `{ok, invite_id, pool_id, user, status: "pending"}`（不直接入池）；`members/withdraw`（`{invite_id}`）撤回邀请；`members/remove`（`{user}`）同事务取消待跑任务、停运行任务并登记 Drive 撤权意图；`members/retry-share`（`{user}`，含离池撤权失败用户）触发目录授权/撤权重试。受邀人/成员本人操作（`members/accept` `{invite_id, google_email?}`、`members/decline` `{invite_id}`、`members/leave` `{}`）严格要求浏览器账号会话（`account`，普通项目令牌不能代替确认），详见[邀请确认制与 Drive 自动共享](#colab-池成员邀请确认制google-邮箱与-drive-自动共享)。`drive` 走 `own="colab_pool"` |
 | `GET /api/colab/pools/colab:<owner>/host`、`POST /api/colab/pools/colab:<owner>/adopt`（Colab 池供给侧状态、托管/手工热卡与一键收编） | `host` 需 `read`（`provider` 附五项 Drive 体检字段）、`adopt` 需 `project` 或浏览器会话，均走 `own="colab_pool"`（池主与任意正式授权池成员可见可操作，非成员含非成员管理员回 403）；仅供给侧在线且已对账时允许收编本账号在线手工会话为池 `warm_idle` 热卡 |
@@ -223,7 +224,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 | 池主与成员共有（池顶层） | `provider_online`、`provider_status`、`provider_frozen`、`lease_frozen` | `provider_online` 为已对账可用布尔；`provider_status` 取 `online`/`stale`/`offline`/`reconciling`；`provider_frozen` 为自动离线冻结，`lease_frozen` 为切主冻结（可并存） |
 | 池主与成员共有（`provider_info` / `provider`） | `guard_version`、`sessions_complete`、`online`、`reconciled`、`last_seen` | 旧供给端缺省或 `guard_version=0` 时前端提示升级，不虚报保护已启用；详情池主另含 `last_valid_heartbeat_at`、`last_reconciled_at`、`recovery_gen`、`control_gen` |
 | 仅池主可见（池顶层） | `managed_unconfirmed`、`guarded_count`、`rescue_count`、`rescue_until`、`rescue_hard_until`、`supply_alert` | 按受管实例去重计数；两项截止为最早看板 Unix 秒或 `null`；`supply_alert` 取 `rescuing`/`release_unconfirmed`/`offline`/`stale`/`reconciling`/`null`；普通成员响应不含上述字段 |
-| 仅池主可见（`warm_cards[]`） | `guard_version`、`guard_state`、`result_state`、`guard_reason`、`rescue_started_at`、`rescue_until`、`rescue_hard_until` | 未知或缺少 `guard_version` 时不可展示为已启用离线看门狗保护；普通成员响应一律剥离 |
+| 仅池主可见（`warm_cards[]`） | `guard_version`、`guard_state`、`result_state`、`drive_stage`、`guard_reason`、`rescue_started_at`、`rescue_until`、`rescue_hard_until` | 未知或缺少 `guard_version` 时不可展示为已启用离线看门狗保护；`drive_stage` 展示供给端同步阶段（`preparing`/`ready`/`running`/`pushing_ckpt`/`finalizing`/`pushing_out`/`confirmed`/`rescuing`/`expired`），普通成员响应一律剥离 |
 
 ### Colab 池成员邀请确认制、Google 邮箱与 Drive 自动共享
 
@@ -241,6 +242,43 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
   - `POST /api/colab/provider/heartbeat` 携带五项能力字段：`drive_scope_level`（`"full"|"app_only"|"none"`）、`drive_share_ready`（bool）、`drive_setup_code`（白名单体检码）、`drive_checked_at`（Unix 秒，0 表示未知）与 `drive_share_protocol`（`0|1`，旧供给端为 0）。`app_only`（`drive.file`）即可执行本机受控目录自动共享与网页取回，`full` 支持本机跨账号 CLI 双向同步；默认复用 Colab 登录仅限本机目录共享/撤权与体检，远端 VM 同步（`labmon colab drive pull/push-ckpt/push-out` 及 `require_drive_sync`）须显式指定独立 Drive-only `rclone` 远端（`--remote`），与 `require_drive_sync` 独立。
   - 看板租约主节点接收有效心跳后按池串行投递（优先撤权、空闲零写），发件箱不存邮箱、出队实时组装 `binding_id`/`generation`/`user`/`google_email`/`folder_id`/`permission_id`/`managed_permission`/`fresh_only`/`previous_attempt`/`reconcile_only`；供给端用独立后台线程串行执行权限操作（仅管理 `<pool_root>/users/<成员>/`，分页核对权限后再建 `user/writer` 防重复发信，只删托管权限），看板先提交数据库再确认发件箱，迟到授权若期望已变自动补撤。
   - `drive_share.state` 取 `needs_email`、`waiting_provider`、`waiting_setup`、`grant_pending`、`granting`、`shared`、`grant_failed`、`revoke_pending`、`revoking`、`revoke_failed`、`revoked`。脱敏错误码白名单：`network`、`rate_limit`、`recipient_invalid`、`policy`、`binding_conflict`、`permission_conflict`、`external_access`（托管已撤但仍存在外部/继承访问来源）、`scope_unknown`、`scope_insufficient`、`login_required`、`setup_required`、`unknown`；体检码另含 `ready`、`pending`、`upgrade_required`、`no_project`、`api_disabled`、`project_denied`、`scan_incomplete`、`enable_pending`、`dependencies_missing`、`quota_denied`。
+
+### Colab 池全自动三段 Drive 同步、行尾提示与本人交付投影
+
+- **行尾同步提示与 `queue_add` 返回**：Colab 池队列行尾（`#` 注释，复用 `worker.pure.job_body` 边界）新增 `drive=<相对子目录>`、`drive=none` 与 `pull=none`：
+  - 未指定且供给端具备自动同步（`drive_sync_ready=true`）且本人目录已共享：自动预拉 `<本人目录>/projects/<project_id>/`、运行中按 `.sync_token` 自动增量回传断点、结束后自动回传产物与完整日志（确认项目目录不存在时按空输入启动）；
+  - `pull=none`：跳过开跑前输入与历史断点拉取，保留断点与最终回传；
+  - `drive=none`：优先级最高，完全关闭本次三段同步与交付等待；
+  - `drive=<相对子目录>`：相对于本人个人目录，严格拦截空值、重复键、绝对路径、远端前缀、反斜杠、`..`/`.` 段、重复分隔符与非法 `pull` 值（回 400）；
+  - `POST /api/queue/add` 对 Colab 池新增返回 `job_ids`（任务名到数字 `job_id` 映射）；冷启与热卡复用统一注入共享下载缓存 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`。
+- **心跳协议与排队/热卡状态**：
+  - `POST /api/colab/provider/heartbeat` 扩展 `sync_protocol`（`0|1`）、`drive_sync_ready`（仅 `sync_protocol=1`、`drive_share_ready=true`、`drive_scope_level="full"` 且供给端明确就绪时为 `true`）、`owner_folder_id` 与 `sync_receipts[]`，响应返回 `sync_assignments[]`；`effective_require_drive_sync` 在共享就绪、自动同步就绪或配置 `require_drive_sync=true` 时生效。
+  - 可见排队预览行可带 `drive_stage="preparing"` 与 `drive_block_reason`（`invalid_drive`、`drive_auth_upgrade_required`、`drive_binding_pending`、`drive_not_ready`）；他人匿名行剥离上述明细。
+- **本人交付投影（`drive_result`）与 `waits.py` 交付等待**：
+  - 队列列表行（`GET /api/queue/ls`）、按查看者裁剪的项目快照 `jobs[]`、`/api/wait` `jobs[]` 与 `GET /api/colab/pools/<pool_id>/result` 共用同一 `drive_result` 结构：
+    ```json
+    {
+      "job_id": 17,
+      "attempt_id": "att-1",
+      "pool_id": "colab:demo",
+      "drive_result": {
+        "state": "confirmed",
+        "confirmed_at": 1796000000,
+        "relative_dir": "projects/sample/runs/17",
+        "folder_id": "demo-folder",
+        "webViewLink": "https://drive.google.com/drive/folders/demo-folder",
+        "generation": "g1",
+        "run_id": "demo-instance",
+        "fetch_command": "labmon colab drive fetch colab:demo --project sample --job 17 --attempt-id att-1 --dst ./results"
+      }
+    }
+    ```
+  - `drive_result.state` 取 `off`、`preparing`、`running`、`pushing_ckpt`、`finalizing`、`pushing_out`、`rescuing`、`expired`、`not_started`、`confirmed`；异常态附 `error_code`（默认 `prepare_failed` / `result_unconfirmed` / `drive_auth_expired` 等）。
+  - **严格按查看者与绑定裁剪**：仅任务提交者本人且仍为当前正式池成员、目录绑定及代次一致且 `state === "confirmed"` 时，才附带 `relative_dir`/`folder_id`/`webViewLink`/`generation`/`run_id`/`fetch_command`；其他有权查看任务的成员或管理员最多可见状态、时间或错误码；公共快照与等待游标绝不写入目录链接，`/api/wait` 去重键区分用户、项目与池/绑定签名。
+  - `labmon wait --job` 独立保留计算状态 `st`（`done`/`failed`/`voided` 均可交付成功）：计算结束但交付处于 `preparing`/`pushing_ckpt`/`finalizing`/`pushing_out`/`rescuing` 时 `final=false` 继续等待；确认交付后直接打印 `fetch_command` 与 `webViewLink`；交付 `expired` 退出码返回 `1`；定向告警仅发给本人（`drive:<attempt_id>:<rescuing|expired>`）。
+- **成员本机 AI 优先推拉 CLI（看板零文件中转）**：
+  - `labmon colab drive push <pool_id> --project <id> <目录或包> [--drive <相对子目录>] [--remote <名称>] [--json]`：经看板定位本人目录后从本机直传 Drive，默认规整为轻量源码包 `source.tar.gz`（跳过 `.git`/venv/缓存/密钥/大数据集与权重，限 5 万文件 / 100 MiB）；
+  - `labmon colab drive fetch <pool_id> --project <id> --job <整数> [--attempt-id <尝试>] --dst <目录> [--remote <名称>] [--json]`：核对目录、任务、尝试、实例与清单代次后取回 `output/` 与根下 `<任务名>.log`（未指定尝试查本人最新尝试，未确认不回退旧结果）。跨账号 `app_only` 无法保证可见性时提示切本人 `full` 授权 `--remote`、桌面端或次级网页链接。
 
 ## 立即采集
 

@@ -3433,6 +3433,281 @@ def overview_colab_invite():
     return d
 
 
+def overview_colab_auto_sync():
+    """#1219：Colab 池供给端全自动三段 Drive 同步、同步就绪/未就绪、排队阻塞原因、热卡多阶段（正常上传不误报抢救）与成员 AI 推拉预览。"""
+    d = overview_colab_invite()
+    pools = d["colab_pools"]
+    p_boss = copy.deepcopy(pools[0])
+    p_boss.update({
+        "label": "Boss 全自动同步池",
+        "sync_protocol": 1,
+        "drive_sync_ready": True,
+        "drive_share_ready": True,
+        "drive_scope_level": "full",
+        "drive_setup_code": "ready",
+        "drive_share_protocol": 1,
+        "effective_require_drive_sync": True,
+        "rescue_count": 1,
+        "supply_alert": "rescuing",
+        "rescue_until": NOW + 900,
+        "rescue_hard_until": NOW + 1200,
+        "provider_info": {
+            **(p_boss.get("provider_info") or {}),
+            "sync_protocol": 1, "drive_sync_ready": True, "drive_share_ready": True,
+            "drive_scope_level": "full", "drive_setup_code": "ready", "drive_share_protocol": 1,
+            "guard_version": 1, "sessions_complete": True, "online": True, "reconciled": True,
+        },
+        "warm_cards_count": 4,
+        "warm_cards": [
+            {
+                "host_id": "colab-l4-prep", "instance_id": "inst-sync-prep", "session_name": "pool-boss-prep",
+                "accel": "L4", "high_mem": False, "state": "start_pending", "reuse_count": 2,
+                "project": "proj-b", "jobs_name": "colab.txt", "job_name": "train_prep", "submitted_by": "boss",
+                "attempt_id": "att-sync-prep", "started_at": NOW - 40, "cu_rate": 4.82,
+                "guard_version": 1, "guard_state": "active", "result_state": "unknown", "drive_stage": "preparing",
+            },
+            {
+                "host_id": "colab-a100-ckpt", "instance_id": "inst-sync-ckpt", "session_name": "pool-boss-ckpt",
+                "accel": "A100", "high_mem": True, "state": "busy", "reuse_count": 3,
+                "project": "proj-b", "jobs_name": "colab.txt", "job_name": "train_ckpt", "submitted_by": "boss",
+                "attempt_id": "att-sync-ckpt", "started_at": NOW - 2400, "cu_rate": 11.77,
+                "timeout_min": 240, "max_cu": 25.0, "est_cu": 7.8,
+                "guard_version": 1, "guard_state": "active", "result_state": "pending", "drive_stage": "pushing_ckpt",
+            },
+            {
+                "host_id": "colab-l4-out", "instance_id": "inst-sync-out", "session_name": "pool-boss-out",
+                "accel": "L4", "high_mem": False, "state": "busy", "reuse_count": 1,
+                "project": "proj-a", "jobs_name": "colab.txt", "job_name": "train_pushing", "submitted_by": "amy",
+                "attempt_id": "att-sync-out", "started_at": NOW - 1500, "cu_rate": 4.82,
+                "guard_version": 1, "guard_state": "active", "result_state": "pending", "drive_stage": "pushing_out",
+            },
+            {
+                "host_id": "colab-t4-res", "instance_id": "inst-sync-res", "session_name": "pool-boss-res",
+                "accel": "T4", "high_mem": False, "state": "busy", "reuse_count": 1,
+                "project": "proj-b", "jobs_name": "colab.txt", "job_name": "train_rescue", "submitted_by": "boss",
+                "attempt_id": "att-sync-res", "started_at": NOW - 3200, "cu_rate": 1.96,
+                "guard_version": 1, "guard_state": "rescuing", "result_state": "failed", "drive_stage": "rescuing",
+                "guard_reason": "drive_auth_expired", "rescue_started_at": NOW - 600,
+                "rescue_until": NOW + 900, "rescue_hard_until": NOW + 1200,
+            },
+        ],
+        "waiting_total": 6,
+        "waiting": [
+            {
+                "job_id": 201, "project": "proj-b", "queue": "colab.txt", "name": "train_prep_q", "user": "boss",
+                "status": "queued", "state": "queued", "locked": True, "pool_id": "colab:boss", "pool_label": "Boss 全自动同步池",
+                "pool_rank": 1, "accel": "L4", "gpu_n": 1, "since": NOW - 90,
+                "drive_stage": "preparing", "why": "正在准备本次输入与断点",
+            },
+            {
+                "job_id": 202, "project": "proj-a", "queue": "colab.txt", "name": "eval_bind_wait", "user": "amy",
+                "status": "queued", "state": "queued", "locked": False, "pool_id": "colab:boss", "pool_label": "Boss 全自动同步池",
+                "pool_rank": 2, "eta_state": "blocked", "accel": "T4", "gpu_n": 1, "since": NOW - 300,
+                "drive_block_reason": "drive_binding_pending", "why": "请检查供给端完整 Drive 授权与本人目录绑定",
+            },
+            {
+                "job_id": 203, "project": "proj-b", "queue": "colab.txt", "name": "bad_hint_job", "user": "boss",
+                "status": "queued", "state": "queued", "locked": False, "pool_id": "colab:boss", "pool_label": "Boss 全自动同步池",
+                "pool_rank": 3, "eta_state": "blocked", "accel": "CPU", "gpu_n": 0, "since": NOW - 240,
+                "drive_block_reason": "invalid_drive",
+            },
+            {
+                "job_id": 204, "project": "proj-b", "queue": "colab.txt", "name": "need_full_auth", "user": "boss",
+                "status": "queued", "state": "queued", "locked": False, "pool_id": "colab:boss", "pool_label": "Boss 全自动同步池",
+                "pool_rank": 4, "eta_state": "blocked", "accel": "L4", "gpu_n": 1, "since": NOW - 180,
+                "drive_block_reason": "drive_auth_upgrade_required",
+            },
+            {
+                "job_id": 205, "project": "proj-b", "queue": "colab.txt", "name": "wait_sync_recover", "user": "boss",
+                "status": "queued", "state": "queued", "locked": False, "pool_id": "colab:boss", "pool_label": "Boss 全自动同步池",
+                "pool_rank": 5, "eta_state": "blocked", "accel": "L4", "gpu_n": 1, "since": NOW - 120,
+                "drive_block_reason": "drive_not_ready",
+            },
+            {
+                "job_id": 206, "project": None, "queue": None, "name": None, "user": "bob",
+                "status": "queued", "state": "queued", "locked": False, "pool_id": "colab:boss", "pool_label": "Boss 全自动同步池",
+                "pool_rank": 6, "eta_state": "blocked", "accel": "T4", "gpu_n": 1, "since": NOW - 60,
+                "why": "暂未满足调度条件",
+            },
+        ],
+    })
+
+    p_owner_partial = copy.deepcopy(pools[1])
+    p_owner_partial.update({
+        "pool_id": "colab:boss-app",
+        "owner": "boss",
+        "label": "Boss 仅共享未开自动同步池",
+        "is_owner": True,
+        "members": ["boss", "amy"],
+        "sync_protocol": 1,
+        "drive_sync_ready": False,
+        "drive_share_ready": True,
+        "drive_scope_level": "app_only",
+        "drive_setup_code": "ready",
+        "drive_share_protocol": 1,
+        "provider_online": True,
+        "provider_status": "online",
+        "provider_info": {
+            "online": True, "reconciled": True, "last_seen": NOW - 20, "configured": True,
+            "guard_version": 1, "sessions_complete": True,
+            "sync_protocol": 1, "drive_sync_ready": False, "drive_share_ready": True,
+            "drive_scope_level": "app_only", "drive_setup_code": "ready", "drive_share_protocol": 1,
+        },
+    })
+
+    p_member_ready = copy.deepcopy(pools[3])
+    p_member_ready.update({
+        "pool_id": "colab:carol",
+        "owner": "carol",
+        "label": "Carol 自动同步共享池",
+        "is_owner": False,
+        "members": ["carol", "boss", "amy"],
+        "sync_protocol": 1,
+        "drive_sync_ready": True,
+        "drive_share_ready": True,
+        "drive_scope_level": "full",
+        "drive_setup_code": "ready",
+        "drive_share_protocol": 1,
+        "effective_require_drive_sync": True,
+        "provider_info": {
+            "online": True, "reconciled": True, "last_seen": NOW - 15,
+            "guard_version": 1, "sessions_complete": True,
+            "sync_protocol": 1, "drive_sync_ready": True, "drive_share_ready": True,
+            "drive_scope_level": "full", "drive_setup_code": "ready", "drive_share_protocol": 1,
+        },
+        "my_drive": {
+            "state": "shared", "can_fetch": None, "error_code": None, "updated_at": NOW - 300,
+            "folder_id": "fld-carol-sync-1",
+            "webViewLink": "https://drive.google.com/drive/folders/fld-carol-sync-1",
+        },
+    })
+
+    d["colab_pools"] = [p_boss, p_owner_partial, p_member_ready]
+    d["colab_invitation_count"] = 0
+    d["_colab_invitations"] = []
+    d["_colab_series"] = {
+        p["pool_id"]: {rk: colab_pool_series(p["pool_id"], rk, members=tuple(p["members"]), now=NOW) for rk in ("24h", "7d", "30d")}
+        for p in d["colab_pools"]
+    }
+    return d
+
+
+def project_colab_auto_sync():
+    """#1219：项目页 Colab 池任务 drive_result 全状态、AI 优先复制取回命令、失败可交付与非本人/撤权脱敏快照。"""
+    d = project_ephemeral()
+    pool_id = "colab:boss"
+    lane_id = f"{pool_id}:colab.txt"
+    d["hosts"] = [
+        {
+            "id": pool_id, "label": "Boss 全自动同步池", "pool": True, "ephemeral": True,
+            "colab_pool": pool_id, "type": "colab_pool", "ok": True, "error": None,
+            "stale": False, "last_ok": NOW - 10, "returned": None, "gpus": [], "mounts": [], "checks": [],
+        },
+        *d["hosts"],
+    ]
+    d["lanes"] = [
+        {
+            "id": lane_id, "label": "colab.txt", "host": pool_id, "type": "colab_pool",
+            "root": "/tmp/labmon/colab", "queue": "colab.txt", "pool": True, "shared": pool_id,
+            "managed": True, "alive": True, "missing": False, "stale": False, "started": True,
+            "paused": None, "waiting": None, "dep": None, "par": 4, "running_n": 3,
+            "bad": {}, "cycles": [], "holding": False, "has_hold": False, "prep": False, "overrun": False,
+            "consumers": [], "total": 11, "done": 5, "failed": 3, "unfinished": 3, "no_gpu": 1, "eta_ts": None,
+        },
+        *d["lanes"],
+    ]
+    d["groups"] = [
+        {"id": "train_", "label": "train_", "color": "#2563eb", "total": 11, "done": 5, "running": 3, "queued": 0, "failed": 3, "eta_ts": NOW + 2400, "ratios": []},
+        *d["groups"],
+    ]
+    d["jobs"] = [
+        {
+            "id": "train_ok", "job_id": 101, "attempt_id": "att-101", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "done", "hold": False,
+            "start_ts": NOW - 3600, "end_ts": NOW - 1800, "actual_min": 30.0, "est_min": 30.0, "dur_min": 30.0,
+            "rc": 0, "last_line": "epoch 20/20 acc=0.942",
+            "drive_result": {
+                "state": "confirmed", "confirmed_at": NOW - 1780, "relative_dir": "projects/proj-b/runs/101",
+                "folder_id": "fld-run-101", "webViewLink": "https://drive.google.com/drive/folders/fld-run-101",
+                "generation": "g1", "run_id": "inst-101",
+                "fetch_command": "labmon colab drive fetch colab:boss --project proj-b --job 101 --attempt-id att-101 --dst ./results",
+            },
+        },
+        {
+            "id": "train_fail_logged", "job_id": 102, "attempt_id": "att-102", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "failed", "hold": False,
+            "start_ts": NOW - 3000, "end_ts": NOW - 2100, "actual_min": 15.0, "est_min": 30.0, "dur_min": 30.0,
+            "rc": 1, "last_line": "RuntimeError: CUDA out of memory",
+            "drive_result": {
+                "state": "confirmed", "confirmed_at": NOW - 2080, "relative_dir": "projects/proj-b/runs/102",
+                "folder_id": "fld-run-102", "webViewLink": "https://drive.google.com/drive/folders/fld-run-102",
+                "generation": "g1", "run_id": "inst-102",
+                "fetch_command": "labmon colab drive fetch colab:boss --project proj-b --job 102 --attempt-id att-102 --dst ./results",
+            },
+        },
+        {
+            "id": "train_pushing", "job_id": 103, "attempt_id": "att-103", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "running", "hold": False,
+            "start_ts": NOW - 1500, "elapsed_min": 25.0, "est_min": 30.0, "dur_min": 30.0,
+            "eta_ts": NOW + 300, "remaining_min": 5.0, "eta_source": "估时", "last_line": "saving final outputs",
+            "drive_result": {"state": "pushing_out"},
+        },
+        {
+            "id": "train_ckpt", "job_id": 104, "attempt_id": "att-104", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "running", "hold": False,
+            "start_ts": NOW - 1200, "elapsed_min": 20.0, "est_min": 60.0, "dur_min": 60.0,
+            "eta_ts": NOW + 2400, "remaining_min": 40.0, "eta_source": "进度", "progress": [20, 60],
+            "drive_result": {"state": "pushing_ckpt"},
+        },
+        {
+            "id": "train_prep", "job_id": 105, "attempt_id": "att-105", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "running", "hold": False,
+            "start_ts": NOW - 60, "elapsed_min": 1.0, "est_min": 40.0, "dur_min": 40.0,
+            "eta_ts": NOW + 2340, "remaining_min": 39.0, "eta_source": "估时",
+            "drive_result": {"state": "preparing"},
+        },
+        {
+            "id": "train_rescue", "job_id": 106, "attempt_id": "att-106", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "failed", "hold": False,
+            "start_ts": NOW - 2400, "end_ts": NOW - 900, "actual_min": 25.0, "rc": 0,
+            "drive_result": {"state": "rescuing", "error_code": "drive_auth_expired"},
+        },
+        {
+            "id": "train_expired", "job_id": 107, "attempt_id": "att-107", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "done", "hold": False,
+            "start_ts": NOW - 7200, "end_ts": NOW - 4800, "actual_min": 40.0, "rc": 0,
+            "drive_result": {"state": "expired", "error_code": "result_unconfirmed"},
+        },
+        {
+            "id": "train_not_started", "job_id": 108, "attempt_id": "att-108", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "failed", "hold": False,
+            "start_ts": NOW - 500, "end_ts": NOW - 480, "actual_min": 0.3, "rc": 125,
+            "drive_result": {"state": "not_started", "error_code": "prepare_failed"},
+        },
+        {
+            "id": "train_off", "job_id": 109, "attempt_id": "att-109", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "done", "hold": False,
+            "start_ts": NOW - 1100, "end_ts": NOW - 1050, "actual_min": 0.8, "rc": 0, "gpu_n": 0,
+            "last_line": "42",
+            "drive_result": {"state": "off"},
+        },
+        {
+            "id": "train_redacted", "job_id": 110, "attempt_id": "att-110", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "done", "hold": False,
+            "start_ts": NOW - 5000, "end_ts": NOW - 4000, "actual_min": 16.7, "rc": 0,
+            "drive_result": {"state": "confirmed", "confirmed_at": NOW - 3990},
+        },
+        {
+            "id": "train_legacy", "job_id": 111, "attempt_id": "att-111", "pool_id": pool_id,
+            "lane": lane_id, "host": pool_id, "group": "train_", "status": "done", "hold": False,
+            "start_ts": NOW - 9000, "end_ts": NOW - 8200, "actual_min": 13.3, "rc": 0,
+            "last_line": "legacy run done",
+        },
+        *d["jobs"],
+    ]
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -3440,6 +3715,7 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
          "overview_colab": overview_colab, "overview_colab_guard": overview_colab_guard, "overview_colab_invite": overview_colab_invite,
+         "overview_colab_auto_sync": overview_colab_auto_sync, "project_colab_auto_sync": project_colab_auto_sync,
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,
