@@ -836,16 +836,12 @@ export interface GrabTarget {
 }
 
 export interface GrabSettings {
-  min_min: number;
-  max_min: number;
+  interval_s: number;
   default_wait_h: number | null;
 }
 
 export interface ColabGrabSettings {
-  min_s: number;
-  max_s: number;
-  min_min: number;
-  max_min: number;
+  interval_s: number;
   default_wait_h: number | null;
 }
 
@@ -900,8 +896,7 @@ export interface GrabEditRequest {
   force_stop?: boolean;
   continue_upgrade?: boolean;
   note?: string | null;
-  min_min?: number;
-  max_min?: number;
+  interval_s?: number;
   settings_rev?: number;
 }
 

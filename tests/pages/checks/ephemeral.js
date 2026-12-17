@@ -1453,7 +1453,8 @@ module.exports = function register(ctx) {
     const hHome = page(C1, "#/");
     has(hHome, "已暂停", "总览 .hpool-strip 应区分显示「已暂停」");
     run(C1, 'D.colab_pools[0].grab_attention = null; nav("#/colab/edit/colab%3Aalice")');
-    has(el(C1, "drwp").innerHTML, "抢卡设置", "编辑抽屉应提供常驻且名实一致的「抢卡设置」入口");
+    ok(!el(C1, "drwp").innerHTML.includes('>抢卡设置</button>'), "#1254 编辑抽屉基础配置不再重复渲染「抢卡设置」按钮（已外提至池卡顶栏）");
+    has(page(C1, "#/colab"), 'data-drw="#/colab/grab/colab%3Aalice">抢卡设置</button>', "池主池卡顶栏应常驻外提「抢卡设置」按钮");
     // P2 #1（扩容为 2 人共享池）：手工实例依然留在 colab:alice，绝不因加成员消失
     run(C1, 'closeDrw(); D.colab_pools[0].members = ["alice", "bob"]; D.colab_pools[0].shared = true;');
     const hShared = page(C1, "#/colab");
@@ -1717,7 +1718,8 @@ module.exports = function register(ctx) {
     run(C, 'popToggle("menu:colab-pool-more", "colab:boss", {route: location.hash}); render(false);');
     const hPoolMore = el(C, "view").innerHTML;
     has(hPoolMore, 'data-cp-act="sync-provider"', "池主「更多 ▾」菜单应提供「立即同步余额与会话」一键刷新入口");
-    has(hPoolMore, "抢卡设置", "池主「更多 ▾」菜单应提供「抢卡设置」入口");
+    const morePopM = hPoolMore.match(/<div class="popmenu"[^>]*>[\s\S]*?<\/div>\s*<\/div>/)?.[0] || "";
+    ok(!morePopM.includes("抢卡设置"), "#1254 池主「更多 ▾」菜单不得重复收纳已外提的「抢卡设置」项");
     run(C, 'popClose(); render(false);');
     // 展开 popMenu「更多 ▾」：显示带 danger 的「立即释卡（省 CU）」菜单项
     run(C, 'popToggle("menu:colab-warm-more", "colab:boss:labmon-pool-boss-02", {route: location.hash}); render(false);');
@@ -1812,9 +1814,9 @@ module.exports = function register(ctx) {
     has(hDrwCancelPop, "确认取消本次申请", "抽屉确认框按钮文案应明确");
     await run(C, 'colabGrabAct("cancel", "cg-wait-1", "1")');
     ok(calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/cancel").length === cancelCountBefore + 1, "抽屉确认后应请求 /grab/cancel");
-    run(C, 'CGRAB.cfg = {min_min: "2", max_min: "6", default_wait_h: "24"};');
+    run(C, 'CGRAB.cfg = {interval_s: "120", default_wait_h: "24"};');
     await run(C, 'colabGrabAct("save-cfg", "")');
-    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.min_min === 2 && b?.max_min === 6 && b?.default_wait_h === 24), "抽屉调频应发 /grab/settings");
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/grab/settings" && b?.interval_s === 120 && b?.default_wait_h === 24), "抽屉调频应发 /grab/settings");
 
     // 5. 共享成员只读视角：可见抢卡进度与倒计时，无任何写按钮（无立即试抢/暂停/恢复/取消/立即释卡/同步余额）
     const memSnap = JSON.parse(JSON.stringify(snap));
@@ -1840,7 +1842,7 @@ module.exports = function register(ctx) {
     const rlUntil = snap.generated + 300;
     snap.colab_pools[0].grab_progress.rate_limit_until = rlUntil;
     snap._colab_host["colab:boss"].grab.rate_limit_until = rlUntil;
-    snap._colab_host["colab:boss"].grab.settings = {min_min: 3, max_min: 7, default_wait_h: null};
+    snap._colab_host["colab:boss"].grab.settings = {interval_s: 180, default_wait_h: null};
     const calls = [];
     const fakeFetch = async (u, o) => {
       const body = o?.body ? JSON.parse(o.body) : null;
@@ -1850,8 +1852,7 @@ module.exports = function register(ctx) {
       }
       if (u === "api/colab/pools/colab:boss/grab/settings") {
         snap._colab_host["colab:boss"].grab.settings = {
-          min_min: body.min_min,
-          max_min: body.max_min,
+          interval_s: body.interval_s,
           default_wait_h: body.default_wait_h === 0 ? null : body.default_wait_h,
         };
         return {ok: true, status: 200, json: async () => ({ok: true, settings: snap._colab_host["colab:boss"].grab.settings})};
@@ -1884,20 +1885,20 @@ module.exports = function register(ctx) {
     ok(actsUnrec[0]?.id === "try_now" && actsUnrec[0]?.disabled === true && actsUnrec[0]?.reason === "本机供给端尚未完成启动核对",
       "供给端未完成启动核对时共享动作规格应禁用立即试抢");
 
-    // 2. default_wait_h 三态回显（null -> "0"、undefined/缺失 -> "0"、24 -> "24"）与保存保留 null
-    const cfgNull = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: null}}})');
-    const cfgUndef = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7}}})');
+    // 2. default_wait_h 三态回显（null -> "0"、undefined/缺失 -> "0"、24 -> "24"）与保存保留 null（同时兼容旧快照 min_min 回退）
+    const cfgNull = run(C, 'colabGrabSyncCfg({grab: {settings: {interval_s: 180, default_wait_h: null}}})');
+    const cfgUndef = run(C, 'colabGrabSyncCfg({grab: {settings: {interval_s: 180}}})');
     const cfgExpUndef = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: undefined}}})');
-    const cfgNum = run(C, 'colabGrabSyncCfg({grab: {settings: {min_min: 3, max_min: 7, default_wait_h: 24}}})');
+    const cfgNum = run(C, 'colabGrabSyncCfg({grab: {settings: {interval_s: 180, default_wait_h: 24}}})');
     ok(cfgNull.default_wait_h === "0", "显式 default_wait_h: null 必须回显为 \"0\"（不限守候）");
-    ok(cfgUndef.default_wait_h === "0" && cfgExpUndef.default_wait_h === "0", "缺失/undefined default_wait_h 应默认回显 \"0\"（不限守候）");
+    ok(cfgUndef.default_wait_h === "0" && cfgExpUndef.default_wait_h === "0" && cfgExpUndef.interval_s === "180", "缺失/undefined default_wait_h 应默认回显 \"0\" 且旧 min_min 兼容回退 180s");
     ok(cfgNum.default_wait_h === "24", "正整数 default_wait_h: 24 应回显为 \"24\"");
     has(hDrw, 'data-cgrabf="default_wait_h" value="0"', "抽屉打开时 default_wait_h: null 应回显 value=\"0\"");
-    // 池主只调 min_min 保存时，default_wait_h 仍序列化为 null（不静默改回 48）
-    run(C, 'CGRAB.cfg.min_min = "4";');
+    // 池主只调 interval_s 保存时，default_wait_h 仍序列化为 null（不静默改回 48）
+    run(C, 'CGRAB.cfg.interval_s = "240";');
     await run(C, 'colabGrabAct("save-cfg", "")');
     const savedCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
-    ok(!!savedCall && savedCall[1]?.min_min === 4 && savedCall[1]?.max_min === 7 && savedCall[1]?.default_wait_h === null,
+    ok(!!savedCall && savedCall[1]?.interval_s === 240 && savedCall[1]?.default_wait_h === null,
       "仅调巡检间隔保存时必须保留 default_wait_h: null，不得静默改回 48");
     ok(run(C, 'CGRAB.cfg.default_wait_h') === "0", "保存后重载抽屉仍应回显 default_wait_h: \"0\"");
   });
@@ -2215,7 +2216,7 @@ module.exports = function register(ctx) {
         return {ok: true, status: 200, json: async () => ({
           pool_id: "colab:boss", is_owner: true, targets: [{accel: "A100", high_mem: true}],
           provider: {online: true, reconciled: true, configured: true},
-          grab: {explicit_targets: false, settings: {min_min: 3, max_min: 7, default_wait_h: null}, tasks: [], history: []},
+          grab: {explicit_targets: false, settings: {interval_s: 30, default_wait_h: null}, tasks: [], history: []},
         })};
       }
       if (u === "api/users") {
@@ -2419,7 +2420,7 @@ module.exports = function register(ctx) {
         return {ok: true, status: 200, json: async () => ({
           pool_id: "colab:boss", is_owner: true, targets: [{accel: "A100", high_mem: true}],
           provider: {online: true, reconciled: true, configured: true},
-          grab: {explicit_targets: false, settings: {min_min: 3, max_min: 7, default_wait_h: null}, tasks: [], history: []},
+          grab: {explicit_targets: false, settings: {interval_s: 30, default_wait_h: null}, tasks: [], history: []},
         })};
       }
       if (u === "api/users") return {ok: true, status: 200, json: async () => ({users: [{name: "boss"}, {name: "amy"}, {name: "bob"}]})};
@@ -3164,10 +3165,10 @@ module.exports = function register(ctx) {
       entry: "lan", entry_name: "内网", own: [], hosts: [], pools: [], tokens: [], scopes: ["read", "project"],
     };
 
-    // 1. 池卡顶栏按钮严格克制（池主仅「设置 + 更多 ▾」2 按钮；成员仅「复制给 AI 使用此池 + 更多 ▾」2 按钮）+ 名实一致 + 去黑话
+    // 1. 池卡顶栏按钮克制（池主外提「抢卡设置 + 设置 + 更多 ▾」3 按钮；成员「复制给 AI 使用此池 + 更多 ▾」<=2 按钮）+ 名实一致 + 去黑话
     const COwn = mkCtx(ovSrc, structuredClone(ovSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
       if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(ovSnap.colab_pools), invitations: []})};
-      if (u.endsWith("/host")) return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [], grab: {tasks: [], history: [], settings: {min_min: 3, max_min: 7, default_wait_h: null}}})};
+      if (u.endsWith("/host")) return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [], grab: {tasks: [], history: [], settings: {interval_s: 30, default_wait_h: null}}})};
       return {ok: true, status: 200, json: async () => ({ok: true})};
     }, me: bossMe});
     COwn.RR = RR;
@@ -3180,10 +3181,18 @@ module.exports = function register(ctx) {
       "界面文案不得暴露工程/算法黑话");
     const topActBlocks = [...hOwn.matchAll(/<span class="colab-top-acts">([\s\S]*?)<\/span>/g)].map(m => m[1]);
     ok(topActBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有统一 .colab-top-acts 容器，实际 ${topActBlocks.length}`);
-    for (const blk of topActBlocks) {
+    ovSnap.colab_pools.forEach((poolItem, idx) => {
+      const blk = topActBlocks[idx];
       const btnCnt = (blk.match(/<button\b/g) || []).length;
-      ok(btnCnt <= 2, `池卡顶栏按钮数须严格 <= 2，实际 ${btnCnt}：${blk}`);
-    }
+      const limit = poolItem.is_owner ? 3 : 2;
+      ok(btnCnt <= limit, `池卡顶栏按钮数须 <= ${limit}，实际 ${btnCnt}：${blk}`);
+      if (poolItem.is_owner) {
+        ok(blk.indexOf(">抢卡设置<") >= 0 && blk.indexOf(">设置<") > blk.indexOf(">抢卡设置<") && blk.indexOf("更多") > blk.indexOf(">设置<"),
+          `池主池卡顶栏须按 [抢卡设置] [设置] [更多 ▾] 排布：${blk}`);
+      } else {
+        ok(!blk.includes(">抢卡设置<"), `非池主成员池卡顶栏不得外提「抢卡设置」：${blk}`);
+      }
+    });
     const topHdBlocks = [...hOwn.matchAll(/<div class="chd wrap pool-top-hd">([\s\S]*?)<\/div>/g)].map(m => m[1]);
     ok(topHdBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有 .pool-top-hd`);
     for (const hd of topHdBlocks) {
@@ -3621,16 +3630,16 @@ module.exports = function register(ctx) {
     ok(!/\.colab-role-(?:card|grid)\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
       ".colab-role-card 与 .colab-role-grid 不得使用像素 flex-basis");
   });
-  ta("overview", "#1241 Colab 自动抢卡设置：双端点非线性时间轴（30秒–60分）、指针拖拽、键盘微调与 30 秒保存", async () => {
+  ta("overview", "#1254 Colab 自动抢卡设置：单端点非线性时间轴（15秒–60分）、指针拖拽、键盘微调、15秒保存与14秒拒收", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
-    snap._colab_host["colab:boss"].grab.settings = {min_s: 30, max_s: 300, min_min: 0.5, max_min: 5, default_wait_h: null};
+    snap._colab_host["colab:boss"].grab.settings = {interval_s: 30, default_wait_h: null};
     const calls = [];
     const fakeFetch = async (u, o) => {
       const body = o?.body ? JSON.parse(o.body) : null;
       calls.push([u, body]);
       if (u === "api/colab/pools/colab:boss/host") return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:boss"])};
       if (u === "api/colab/pools/colab:boss/grab/settings") {
-        snap._colab_host["colab:boss"].grab.settings = {min_s: body.min_s, max_s: body.max_s, min_min: body.min_min, max_min: body.max_min, default_wait_h: body.default_wait_h};
+        snap._colab_host["colab:boss"].grab.settings = {interval_s: body.interval_s, default_wait_h: body.default_wait_h};
         return {ok: true, status: 200, json: async () => ({ok: true, settings: snap._colab_host["colab:boss"].grab.settings})};
       }
       if (u === "overview.json" || u.startsWith("overview.json?")) return {ok: true, status: 200, json: async () => structuredClone(snap)};
@@ -3642,13 +3651,15 @@ module.exports = function register(ctx) {
     run(C, 'nav("#/colab/grab/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const h = el(C, "drwp").innerHTML;
-    clean(h, "#1241 Colab 自动抢卡时间轴抽屉");
-    has(h, 'data-ax="colab-grab"', "应渲染共用时间轴组件");
-    has(h, "30 秒 — 5 分", "新默认应显示 30 秒 — 5 分");
-    for (const lbl of ["30秒", "1分", "2分", "5分", "10分", "30分", "60分"]) has(h, `>${lbl}<`, "应渲染非线性刻度：" + lbl);
-    has(h, 'min="0.5" max="60" step="any" data-cgrabf="min_min" value="0.5"');
+    clean(h, "#1254 Colab 自动抢卡单端点时间轴抽屉");
+    has(h, 'data-ax="colab-grab"', "应渲染共用单端点时间轴组件");
+    has(h, "30 秒", "默认应显示 30 秒");
+    has(h, "默认 30 秒，最低 15 秒（再低可能触发官方限流）", "应展示清晰限流提示");
+    for (const lbl of ["15秒", "30秒", "1分", "5分", "15分", "60分"]) has(h, `>${lbl}<`, "应渲染非线性刻度：" + lbl);
+    has(h, 'min="15" max="3600" step="1" data-cgrabf="interval_s" value="30"');
+    ok(!h.includes('data-cgrabf="min_min"') && !h.includes('data-cgrabf="max_min"'), "不得残留旧双端点分钟输入框");
 
-    // 模拟 Pointer 拖拽左端点到 1 分（1/6 宽度）与右端点到 10 分（4/6 宽度），再测试 Escape 还原与键盘微调
+    // 模拟 Pointer 拖拽单端点到 1 分（2/5 宽度 = 240px），再测试 Escape 还原、键盘 Home 回到 15 秒与 PageUp 跳至 30 秒
     const dragRes = run(C, `(() => {
       const mkNode = (attrs = {}) => {
         const n = document.createElement("div");
@@ -3660,68 +3671,57 @@ module.exports = function register(ctx) {
       const track = mkNode({"data-ax-track": ""});
       const fill = mkNode({"data-ax-fill": ""});
       const valEl = mkNode({"data-ax-val": ""});
-      const tLo = mkNode({"data-ax-thumb": "lo"});
-      const tHi = mkNode({"data-ax-thumb": "hi"});
-      const map = {"[data-ax-track]": track, "[data-ax-fill]": fill, "[data-ax-val]": valEl, '[data-ax-thumb="lo"]': tLo, '[data-ax-thumb="hi"]': tHi};
+      const tVal = mkNode({"data-ax-thumb": "val"});
+      const map = {"[data-ax-track]": track, "[data-ax-fill]": fill, "[data-ax-val]": valEl, '[data-ax-thumb="val"]': tVal};
       root.querySelector = s => map[s] || null;
-      const attachClosest = (el, selfSel) => {
-        el.closest = s => (s === "[data-ax]" ? root : s === "[data-ax-track]" ? track : s === selfSel ? el : null);
-      };
-      attachClosest(tLo, "[data-ax-thumb]"); attachClosest(tHi, "[data-ax-thumb]");
+      tVal.closest = s => (s === "[data-ax]" ? root : s === "[data-ax-track]" ? track : s === "[data-ax-thumb]" ? tVal : null);
       track.closest = s => (s === "[data-ax]" ? root : s === "[data-ax-track]" ? track : null);
       const fireEv = (type, target, extra = {}) => {
         let stop = false;
         const ev = {type, target, pointerId: 1, button: 0, preventDefault() {}, stopImmediatePropagation() { stop = true; }, ...extra};
         for (const cap of [true, false]) for (const l of document.on[type] || []) if (l.cap === cap && !stop) l.fn(ev);
       };
-      // 1) 拖左端点到 100px（1/6 -> 60s = 1分）
-      fireEv("pointerdown", tLo, {clientX: 0});
+      // 1) 拖单端点到 240px（2/5 -> 60s = 1 分钟）
+      fireEv("pointerdown", tVal, {clientX: 120});
       const dragging = editing();
-      fireEv("pointermove", tLo, {clientX: 100});
-      fireEv("pointerup", tLo, {clientX: 100});
-      const afterLo = {...CGRAB.cfg, text: valEl.textContent};
-      // 2) 拖右端点到 400px（4/6 -> 600s = 10分），但按 Escape 取消应还原为 5 分
-      fireEv("pointerdown", tHi, {clientX: 300});
-      fireEv("pointermove", tHi, {clientX: 400});
-      fireEv("keydown", tHi, {key: "Escape"});
+      fireEv("pointermove", tVal, {clientX: 240});
+      fireEv("pointerup", tVal, {clientX: 240});
+      const afterDrag = {...CGRAB.cfg, text: valEl.textContent};
+      // 2) 拖到 480px（4/5 -> 900s = 15 分钟）后按 Escape 取消应还原为 60s
+      fireEv("pointerdown", tVal, {clientX: 240});
+      fireEv("pointermove", tVal, {clientX: 480});
+      fireEv("keydown", tVal, {key: "Escape"});
       const afterEsc = {...CGRAB.cfg};
-      // 3) 键盘在左端点按 Home 回到 30 秒，右端点按 PageUp 跳到 10 分
-      fireEv("keydown", tLo, {key: "Home"});
-      fireEv("keydown", tHi, {key: "PageUp"});
-      const afterKey = {...CGRAB.cfg, text: valEl.textContent};
-      return {dragging, afterLo, afterEsc, afterKey, idleAfter: editing()};
+      // 3) 键盘按 Home 回到 15 秒
+      fireEv("keydown", tVal, {key: "Home"});
+      const afterHome = {...CGRAB.cfg, text: valEl.textContent};
+      return {dragging, afterDrag, afterEsc, afterHome, idleAfter: editing()};
     })()`);
     ok(dragRes.dragging === true && dragRes.idleAfter === false, "拖拽期间 editing() 应置真防刷新，松手恢复");
-    ok(dragRes.afterLo.min_s === 60 && dragRes.afterLo.min_min === "1" && dragRes.afterLo.text === "1 分 — 5 分", "拖左端点应同步状态与读数：" + JSON.stringify(dragRes.afterLo));
-    ok(dragRes.afterEsc.max_s === 300 && dragRes.afterEsc.max_min === "5", "Escape 取消应恢复原值：" + JSON.stringify(dragRes.afterEsc));
-    ok(dragRes.afterKey.min_s === 30 && dragRes.afterKey.max_s === 600 && dragRes.afterKey.text === "30 秒 — 10 分", "键盘微调应精确步进：" + JSON.stringify(dragRes.afterKey));
+    ok(dragRes.afterDrag.interval_s === "60" && dragRes.afterDrag.text === "1 分钟", "拖动单端点应同步状态与读数：" + JSON.stringify(dragRes.afterDrag));
+    ok(dragRes.afterEsc.interval_s === "60", "Escape 取消应恢复原值：" + JSON.stringify(dragRes.afterEsc));
+    ok(dragRes.afterHome.interval_s === "15" && dragRes.afterHome.text === "15 秒", "Home 键应跳至最低 15 秒：" + JSON.stringify(dragRes.afterHome));
 
-    // 保存提交 30 秒（min_s=30, min_min=0.5）与 10 分（max_s=600, max_min=10）
+    // 保存提交 15 秒（interval_s=15）
     await run(C, 'colabGrabAct("save-cfg", "")');
-    const saved = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
-    ok(!!saved && saved[1]?.min_s === 30 && saved[1]?.max_s === 600 && saved[1]?.min_min === 0.5 && saved[1]?.max_min === 10 && saved[1]?.default_wait_h === null,
-      "保存应提交 30 秒与 10 分并保留无限守候：" + JSON.stringify(saved));
+    const saved15 = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
+    ok(!!saved15 && saved15[1]?.interval_s === 15 && saved15[1]?.default_wait_h === null && !("min_s" in saved15[1]) && !("min_min" in saved15[1]),
+      "保存应提交单一 interval_s=15 并保留无限守候：" + JSON.stringify(saved15));
 
-    // R1 P2 回归：拖动/按键落到 40 秒、50 秒、70 秒等非 30 秒整数倍时，不得因 4 位小数往返舍入被拒保存
-    run(C, 'colabGrabApplyAxis(null, 40, 70);');
+    // 手输 45 秒保存成功
+    run(C, 'colabGrabInput({dataset: {cgrabf: "interval_s"}, value: "45"});');
     await run(C, 'colabGrabAct("save-cfg", "")');
-    const saved40 = calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/settings").at(-1);
-    ok(!!saved40 && saved40[1]?.min_s === 40 && saved40[1]?.max_s === 70 && saved40[1]?.min_min === 0.6667 && saved40[1]?.max_min === 1.1667 && !run(C, "CGRAB.err"),
-      "40 秒 / 70 秒应以权威整数秒成功保存且零报错：" + JSON.stringify(saved40) + " err=" + run(C, "CGRAB.err"));
-    // 手动输入 0.8333（50 秒）同样可保存；输入非整数秒 0.51 应被拦截
-    run(C, 'colabGrabInput({dataset: {cgrabf: "min_min"}, value: "0.8333"});');
-    await run(C, 'colabGrabAct("save-cfg", "")');
-    const saved50 = calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/settings").at(-1);
-    ok(!!saved50 && saved50[1]?.min_s === 50 && !run(C, "CGRAB.err"), "手输 0.8333 分钟应精确解析并保存为 50 秒：" + JSON.stringify(saved50));
+    const saved45 = calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/settings").at(-1);
+    ok(!!saved45 && saved45[1]?.interval_s === 45 && !run(C, "CGRAB.err"), "手输 45 秒应精确保存：" + JSON.stringify(saved45));
 
-    // 非法 < 30 秒（如 0.2 分）或非整数秒（如 0.51 分）前端应立即拦截不发请求
+    // 非法 < 15 秒（如 14）或小数（如 15.5）前端应立即拦截不发请求
     const cntBefore = calls.length;
-    run(C, 'CGRAB.cfg.min_min = "0.2";');
+    run(C, 'CGRAB.cfg.interval_s = "14";');
     await run(C, 'colabGrabAct("save-cfg", "")');
-    ok(calls.length === cntBefore && String(run(C, "CGRAB.err") || "").includes("0.5–60"), "小于 0.5 分钟应拦截并报中文错误");
-    run(C, 'CGRAB.cfg.min_min = "0.51"; CGRAB.cfg.min_dirty = true;');
+    ok(calls.length === cntBefore && String(run(C, "CGRAB.err") || "").includes("15–3600"), "小于 15 秒应拦截并报中文错误");
+    run(C, 'CGRAB.cfg.interval_s = "15.5";');
     await run(C, 'colabGrabAct("save-cfg", "")');
-    ok(calls.length === cntBefore && String(run(C, "CGRAB.err") || "").includes("0.5–60"), "非整数秒 0.51 分钟应拦截不发请求");
+    ok(calls.length === cntBefore && String(run(C, "CGRAB.err") || "").includes("15–3600"), "非整数秒 15.5 应拦截不发请求");
   });
 
   ta("overview", "#1248 Colab 端到端走查 8 处体验精修：空壳池屏蔽与底部折叠入口、多池锚点、双主按钮/双反馈条去重、返回按钮、术语统一、副行间距/就地保存轻提示与告警胶囊去复读", async () => {
@@ -3866,7 +3866,7 @@ module.exports = function register(ctx) {
     const CBoss = mkCtx(ovSrc, editSnap, {hash: "#/colab", filename: "overview.js", fetch: async (u, o) => {
       if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(editSnap)};
       if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(editSnap.colab_pools), invitations: []})};
-      if (u.endsWith("/host")) return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [], grab: {tasks: [], history: [], settings: {min_s: 30, max_s: 300, min_min: 0.5, max_min: 5, default_wait_h: null}}})};
+      if (u.endsWith("/host")) return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [], grab: {tasks: [], history: [], settings: {interval_s: 30, default_wait_h: null}}})};
       if (u.endsWith("/members")) return {ok: true, status: 200, json: async () => structuredClone(editSnap._colab_members["colab:boss"])};
       if (u.endsWith("/config") && o?.method === "POST") return {ok: true, status: 200, json: async () => ({ok: true})};
       if (u.endsWith("/grab/settings") && o?.method === "POST") return {ok: true, status: 200, json: async () => ({ok: true})};
@@ -3911,8 +3911,8 @@ module.exports = function register(ctx) {
     ok(!hGrabDrw.includes("返回编辑 Colab"), "抢卡设置抽屉不得再出现过长截断的「返回编辑 Colab...」");
     await run(CBoss, 'colabGrabAct("save-cfg", "")');
     await new Promise(r => setTimeout(r, 15));
-    has(el(CBoss, "drwp").innerHTML, "已保存自动抢卡巡检节奏");
-    ok(!el(CBoss, "view").innerHTML.includes("已更新自动抢卡巡检节奏"), "抢卡抽屉展示反馈条时，背景主页面不得重复渲染 CMSG");
+    has(el(CBoss, "drwp").innerHTML, "已保存自动抢卡巡检间隔");
+    ok(!el(CBoss, "view").innerHTML.includes("已更新自动抢卡巡检间隔"), "抢卡抽屉展示反馈条时，背景主页面不得重复渲染 CMSG");
 
     // 6 + 7b + 7c. 零池文案、无障碍命名与就地保存邮箱后同行绿字轻提示（无全宽灰底 .rn-state 大条）
     const zeroOnlySnap = {...structuredClone(snapOneReal), colab_pools: [structuredClone(shellZoe)]};

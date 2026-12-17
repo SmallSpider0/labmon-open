@@ -21,8 +21,7 @@ const GRAB_ATT_SET = new Set(["needs_reconcile", "cleanup_failed", "tripped"]);
 const GRAB_TERM_SET = new Set(["done", "cancelled", "expired"]);
 const GRAB_OP_KINDS = new Set(["grab", "grab_reconcile", "grab_resolve"]);
 const GRAB_MAX_TARGETS = 5;
-const GRAB_MIN_INTERVAL = 1;
-const GRAB_MAX_INTERVAL = 60;
+const GRAB_DEFAULT_INTERVAL_S = 60;
 const GRAB_MIN_WAIT_H = 1;
 const GRAB_MAX_WAIT_H = 720;
 const GRAB_MIN_PRIO = 0;
@@ -447,8 +446,7 @@ function grabCurSettings() {
     ? (s.default_wait_h == null ? 0 : Number(s.default_wait_h))
     : 48;
   return {
-    min_min: s.min_min ?? 1,
-    max_min: s.max_min ?? 5,
+    interval_s: grabIntervalNormSec(s, GRAB_DEFAULT_INTERVAL_S),
     default_wait_h: dw,
   };
 }
@@ -485,22 +483,17 @@ function grabCheckWaitHours(raw, infinite) {
   return r.err ? {val: null, err: `守候时长须为 ${GRAB_MIN_WAIT_H}–${GRAB_MAX_WAIT_H} 小时，或开启无限守候`} : r;
 }
 
-function grabCheckPollRange(minRaw, maxRaw) {
-  const bad = [], errs = [];
-  const rMin = grabParseIntInRange(minRaw, "最短巡检间隔", GRAB_MIN_INTERVAL, GRAB_MAX_INTERVAL);
-  if (rMin.err) { bad.push("min_min"); errs.push(rMin.err); }
-  const rMax = grabParseIntInRange(maxRaw, "最长巡检间隔", GRAB_MIN_INTERVAL, GRAB_MAX_INTERVAL);
-  if (rMax.err) { bad.push("max_min"); errs.push(rMax.err); }
-  if (rMin.val != null && rMax.val != null && rMin.val > rMax.val) {
-    bad.push("min_min", "max_min");
-    errs.push("最短巡检间隔不能大于最长巡检间隔");
+function grabCheckPollSec(raw) {
+  const sec = grabIntervalParseSec(raw);
+  if (!Number.isFinite(sec)) {
+    return {sec: null, bad: ["interval_s"], errs: [`巡检间隔须为 ${GRAB_INTERVAL_MIN_S}–${GRAB_INTERVAL_MAX_S} 的整数秒（15 秒 – 60 分钟）`]};
   }
-  return {minM: rMin.val, maxM: rMax.val, bad, errs};
+  return {sec, bad: [], errs: []};
 }
 
 function grabCheckCfg() {
   const cur = grabCurSettings(), dr = grabCfgDraft();
-  const {minM, maxM, bad, errs} = grabCheckPollRange(dr.min_min, dr.max_min);
+  const {sec, bad, errs} = grabCheckPollSec(dr.interval_s);
   const dwRaw = String(dr.default_wait_h ?? "").trim();
   let dw = null;
   if (dwRaw === "" || dwRaw === "0") {
@@ -511,12 +504,12 @@ function grabCheckCfg() {
     else dw = rDw.val;
   }
   const curDw = cur.default_wait_h == null ? 0 : Number(cur.default_wait_h);
-  const changed = minM !== Number(cur.min_min) || maxM !== Number(cur.max_min) || dw !== curDw;
+  const changed = sec !== Number(cur.interval_s) || dw !== curDw;
   const v = grabView();
   return {
     bad, errs,
     body: !bad.length && changed ? {
-      min_min: minM, max_min: maxM, default_wait_h: dw,
+      interval_s: sec, default_wait_h: dw,
       rev: v?.rev,
       ...(v?.settings_rev != null ? {settings_rev: v.settings_rev} : {}),
     } : null,
@@ -528,10 +521,77 @@ function grabSyncCfgUi() {
   const hint = document.querySelector("[data-grab-cfghint]");
   if (hint) { hint.textContent = errs.join("；"); hint.hidden = !errs.length; }
   document.querySelector('[data-grab="cfg-save"]')?.toggleAttribute("disabled", !body || GRAB.cfgBusy || !canOps());
-  for (const k of ["min_min", "max_min", "default_wait_h"]) {
+  document.querySelector('[data-grab="cfg-reset"]')?.toggleAttribute("disabled", !GRAB.cfgDraft || GRAB.cfgBusy || !canOps());
+  for (const k of ["interval_s", "default_wait_h"]) {
     document.getElementById("grab-cfg-" + k)?.setAttribute("aria-invalid", String(bad.includes(k)));
   }
+  const sec = grabIntervalParseSec(grabCfgDraft().interval_s);
+  if (Number.isFinite(sec)) {
+    syncAxisSingle(document.querySelector?.('[data-ax="fleet-grab"]'), sec);
+  }
 }
+
+function grabApplyCfgAxis(sec) {
+  grabEnsureCfgDraft();
+  GRAB.cfgDraft.interval_s = String(sec);
+  GRAB.cfgErr = null;
+  const inEl = /** @type {HTMLInputElement | null} */ (document.getElementById("grab-cfg-interval_s"));
+  if (inEl && inEl.value !== String(sec)) inEl.value = String(sec);
+  grabSyncCfgUi();
+}
+
+function grabApplyEditAxis(sec) {
+  const E = GRAB.edit;
+  if (!E || E.busy) return;
+  E.interval_s = String(sec);
+  const cur = grabCurSettings();
+  E.pollChanged = String(sec) !== String(cur.interval_s);
+  E.advOpen = true;
+  E.err = null;
+  const inEl = /** @type {HTMLInputElement | null} */ (document.getElementById("ge-interval"));
+  if (inEl && inEl.value !== String(sec)) inEl.value = String(sec);
+  grabSyncEditUi();
+}
+
+bindAxisSlider("fleet-grab", {
+  read() {
+    if (!canOps() || GRAB.cfgBusy) return null;
+    const dr = grabCfgDraft();
+    const cur = grabCurSettings();
+    const sec = grabIntervalParseSec(dr.interval_s);
+    return {
+      mode: "single",
+      stops: GRAB_INTERVAL_STOPS,
+      val: Number.isFinite(sec) ? sec : cur.interval_s,
+      snap: grabIntervalSnapSec,
+      step: grabIntervalStepSec,
+      disabled: !canOps() || GRAB.cfgBusy,
+      formatVal: axisFmtSec,
+    };
+  },
+  preview(_root, ch) { grabApplyCfgAxis(ch.val); },
+  commit(_root, ch) { grabApplyCfgAxis(ch.val); },
+});
+
+bindAxisSlider("fleet-grab-edit", {
+  read() {
+    const E = GRAB.edit;
+    if (!E || E.busy || !canOps()) return null;
+    const cur = grabCurSettings();
+    const sec = grabIntervalParseSec(E.interval_s);
+    return {
+      mode: "single",
+      stops: GRAB_INTERVAL_STOPS,
+      val: Number.isFinite(sec) ? sec : cur.interval_s,
+      snap: grabIntervalSnapSec,
+      step: grabIntervalStepSec,
+      disabled: !canOps() || E.busy,
+      formatVal: axisFmtSec,
+    };
+  },
+  preview(_root, ch) { grabApplyEditAxis(ch.val); },
+  commit(_root, ch) { grabApplyEditAxis(ch.val); },
+});
 
 /* ---------- 目标池候选、规格选项与多档位校验（创建向导与卡片编辑共用唯一实现） ---------- */
 
@@ -838,7 +898,7 @@ async function grabAct(act, d = {}) {
       const j = await grabPost("settings", body);
       if (j.grab) grabApplyView(j.grab);
       GRAB.cfgDraft = null;
-      GRAB.cfgMsg = `已保存：每 ${j.settings?.min_min ?? body.min_min}–${j.settings?.max_min ?? body.max_min} 分钟随机巡检`;
+      GRAB.cfgMsg = `已保存：每 ${axisFmtSec(j.settings?.interval_s ?? body.interval_s)} 固定巡检`;
     } catch (e) {
       GRAB.cfgErr = e.message || String(e);
     }
@@ -934,8 +994,7 @@ function grabInitEdit(t) {
     force_stop: !!t.force_ack,
     continue_upgrade: !!t.continue_upgrade,
     note: String(t.note || ""),
-    min_min: String(curSet.min_min),
-    max_min: String(curSet.max_min),
+    interval_s: String(curSet.interval_s),
     pollChanged: false,
     advOpen: false,
     busy: false,
@@ -953,13 +1012,14 @@ function grabEditValidate(E = GRAB.edit) {
   if (pChk.err) return pChk.err;
   const wChk = grabCheckWaitHours(E.wait_h, E.infinite);
   if (wChk.err) return wChk.err;
-  const pollChk = grabCheckPollRange(E.min_min, E.max_min);
+  const pollChk = grabCheckPollSec(E.interval_s);
   if (pollChk.errs.length) return pollChk.errs[0];
   return "";
 }
 
 function grabEditAdvSummary(E) {
-  const parts = [`巡检 ${E.min_min || "—"}–${E.max_min || "—"} 分`];
+  const sec = grabIntervalParseSec(E.interval_s);
+  const parts = [`巡检 ${Number.isFinite(sec) ? axisFmtSec(sec) : "—"}`];
   if (E.mode === "migrate") parts.push(E.force_stop ? "允许强停" : "不强停在跑实验");
   if ((E.targets || []).length > 1) parts.push(E.continue_upgrade ? "命中次优后继续" : "命中即停");
   const note = String(E.note || "").trim();
@@ -971,7 +1031,8 @@ function grabSyncEditUi() {
   const E = GRAB.edit;
   if (!E) return;
   const err = grabEditValidate(E);
-  const pollErr = grabCheckPollRange(E.min_min, E.max_min).errs.length > 0;
+  const pollChk = grabCheckPollSec(E.interval_s);
+  const pollErr = pollChk.errs.length > 0;
   if (pollErr) E.advOpen = true;
   const fold = document.querySelector("details[data-geadv]");
   if (fold && (E.advOpen || pollErr)) fold.open = true;
@@ -980,6 +1041,9 @@ function grabSyncEditUi() {
   const hint = document.querySelector("[data-grab-edithint]");
   if (hint) { hint.textContent = err; hint.hidden = !err; }
   document.querySelector('[data-grab="edit-save"]')?.toggleAttribute("disabled", !!err || E.busy || !canOps());
+  if (pollChk.sec != null) {
+    syncAxisSingle(document.querySelector?.('[data-ax="fleet-grab-edit"]'), pollChk.sec);
+  }
 }
 
 function grabEditPayload(E = GRAB.edit) {
@@ -997,8 +1061,7 @@ function grabEditPayload(E = GRAB.edit) {
   if (E.mode === "migrate") body.force_stop = !!E.force_stop;
   if (E.waitChanged) body.max_wait_h = E.infinite ? 0 : Number(E.wait_h);
   if (E.pollChanged) {
-    body.min_min = Number(E.min_min);
-    body.max_min = Number(E.max_min);
+    body.interval_s = Number(E.interval_s);
     if (E.settings_rev != null) body.settings_rev = Number(E.settings_rev);
   }
   return body;
@@ -1119,10 +1182,10 @@ function grabEditInput(el, evType) {
   if (k === "force_stop") { E.force_stop = !!el.checked; E.advOpen = true; return grabSyncEditUi(); }
   if (k === "continue_upgrade") { E.continue_upgrade = !!el.checked; E.advOpen = true; return grabSyncEditUi(); }
   if (k === "note") { E.note = el.value; E.advOpen = true; return grabSyncEditUi(); }
-  if (k === "min_min" || k === "max_min") {
-    E[k] = el.value;
+  if (k === "interval_s") {
+    E.interval_s = el.value;
     const cur = grabCurSettings();
-    E.pollChanged = String(E.min_min).trim() !== String(cur.min_min) || String(E.max_min).trim() !== String(cur.max_min);
+    E.pollChanged = String(E.interval_s).trim() !== String(cur.interval_s);
     E.advOpen = true;
     return grabSyncEditUi();
   }
@@ -1187,7 +1250,16 @@ function grabSettingsHtml(v) {
   ].filter(Boolean).join("") : "";
   const numFld = (k, label, lo, hi, tipTxt = "") => `<label for="grab-cfg-${k}" ${tipTxt ? tip(tipTxt) : ""}>${label}<input id="grab-cfg-${k}" class="fld-in ao-in" type="number" inputmode="numeric" min="${lo}" max="${hi}" step="1" data-grab-cfg="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${bad.includes(k)}"${dis}></label>`;
   const cfgOpen = !!(GRAB.cfgOpen || GRAB.cfgDraft || GRAB.cfgErr || GRAB.cfgMsg);
-  const cfgSum = `检查间隔：${cur.min_min}–${cur.max_min} 分钟 · 点击调整自动检查（默认守候 ${cur.default_wait_h ? cur.default_wait_h + "h" : "无限"}）`;
+  const cfgSum = `检查间隔：${axisFmtSec(cur.interval_s)} · 点击调整自动检查（默认守候 ${cur.default_wait_h ? cur.default_wait_h + "h" : "无限"}）`;
+  const axSec = grabIntervalParseSec(dr.interval_s);
+  const axisHtml = renderGrabIntervalAxis({
+    kind: "fleet-grab",
+    id: "fgrab-ax",
+    val: Number.isFinite(axSec) ? axSec : cur.interval_s,
+    headerLeft: "固定巡检间隔",
+    ariaLabel: "目标池自动抢卡固定巡检间隔调节",
+    disabled: !ops || GRAB.cfgBusy,
+  });
   return `<section class="ao-sec grab-bar-sec" id="grab-settings">
     <div class="grab-status-bar">
       <div class="ao-tags">
@@ -1202,10 +1274,11 @@ function grabSettingsHtml(v) {
     <details class="dfold grab-cfg-fold" data-grabcfgfold${cfgOpen ? " open" : ""}>
       <summary class="sm">${esc(cfgSum)}</summary>
       <div class="sm mut" style="margin-top:6px">多任务共享单轮一次池查询，无守候任务时零巡检、零平台请求 · ${esc(lcTxt)}</div>
-      <div class="ao-gd-bar" style="margin-top:8px">
+      ${axisHtml}
+      <div class="sm mut grab-axis-note">默认 1 分钟，最低 15 秒（再低可能触发平台限流）</div>
+      <div class="ao-gd-bar" style="margin-top:4px">
         <div class="ao-grid">
-          ${numFld("min_min", "最短间隔（分钟）", 1, 60, "每次巡检后随机等待的最小分钟数（1–60）")}
-          ${numFld("max_min", "最长间隔（分钟）", 1, 60, "每次巡检后随机等待的最大分钟数（1–60，与最短相等即固定间隔）")}
+          ${numFld("interval_s", "巡检间隔（秒）", GRAB_INTERVAL_MIN_S, GRAB_INTERVAL_MAX_S, "每次巡检后的固定等待秒数（15–3600）")}
           ${numFld("default_wait_h", "默认守候（小时，0=无限）", 0, 720, "新建任务缺省守候时长；填 0 表示无限守候")}
         </div>
         ${ops ? `<div class="ao-gd-acts"><button type="button" class="btn" data-grab="cfg-reset" ${!GRAB.cfgDraft || GRAB.cfgBusy ? "disabled" : ""}>重置</button><button type="button" class="btn pri" data-grab="cfg-save" ${!body || GRAB.cfgBusy ? "disabled" : ""}>${GRAB.cfgBusy ? "保存中…" : "保存巡检设置"}</button></div>` : ""}
@@ -1460,8 +1533,18 @@ function grabEditFormHtml(t) {
     `<button type="button" class="wq${!E.infinite && Number(E.wait_h) === h ? " on" : ""}" data-grab="edit-wait" data-val="${h}"${dis}>${lbl}</button>`
   ).join("") + `<button type="button" class="wq${E.infinite ? " on" : ""}" data-grab="edit-wait" data-val="inf"${dis}>无限</button>`;
   const err = grabEditValidate(E);
-  const pollErr = grabCheckPollRange(E.min_min, E.max_min).errs.length > 0;
+  const pollChk = grabCheckPollSec(E.interval_s);
+  const pollErr = pollChk.errs.length > 0;
   const advOpen = !!(E.advOpen || pollErr);
+  const edAxSec = pollChk.sec != null ? pollChk.sec : grabCurSettings().interval_s;
+  const edAxisHtml = renderGrabIntervalAxis({
+    kind: "fleet-grab-edit",
+    id: `fgrab-ed-ax-${t.id}`,
+    val: edAxSec,
+    headerLeft: "队列巡检间隔",
+    ariaLabel: "任务编辑队列巡检间隔调节",
+    disabled: !!dis,
+  });
   const conflictHtml = (E.conflict || E.stale)
     ? `<div class="rn-err" role="alert">检测到任务或队列巡检设置已在别处更新（当前草稿未覆盖最新版本号）。<button type="button" class="btn mini-btn" data-grab="edit-reload" style="margin-left:8px">重新载入最新配置</button></div>`
     : "";
@@ -1497,11 +1580,12 @@ function grabEditFormHtml(t) {
           <input id="ge-note" class="fld-in" type="text" maxlength="200" placeholder="例如：等 8 卡空闲再切、已和持有人确认" data-ge="note" value="${esc(E.note)}"${dis}>
         </label>
         <div class="grab-edit-poll">
-          <span class="sm"><b>队列巡检间隔</b></span>
-          <input id="ge-min" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="60" step="1" aria-label="最短巡检间隔（分钟）" data-ge="min_min" value="${esc(E.min_min)}"${dis}>
-          <span class="sm mut">–</span>
-          <input id="ge-max" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="60" step="1" aria-label="最长巡检间隔（分钟）" data-ge="max_min" value="${esc(E.max_min)}"${dis}>
-          <span class="sm mut">分钟 · 全队列共享单次查询，修改后立即生效</span>
+          ${edAxisHtml}
+          <div class="grab-edit-poll-row">
+            <label class="sm" for="ge-interval">巡检间隔（秒）</label>
+            <input id="ge-interval" class="fld-in ao-in" type="number" inputmode="numeric" min="15" max="3600" step="1" aria-label="固定巡检间隔（秒）" data-ge="interval_s" value="${esc(E.interval_s)}"${dis}>
+            <span class="sm mut">秒 · 全队列共享单次查询，最低 15 秒（再低可能触发平台限流）</span>
+          </div>
         </div>
       </div>
     </details>

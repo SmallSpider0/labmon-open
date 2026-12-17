@@ -277,15 +277,18 @@ class FleetGrabValidationTest(_GrabBase):
         self.assertEqual(same["id"], task["id"])
         with self.assertRaises(FG.GrabError):
             FG.create_task(cfg, {"request_id": "req-1", "mode": "migrate", "sid": "22-15151", "target_pool": POOL_PRIV}, account="boss", t=T0 + 6)
-        # 设置边界校验
-        with self.assertRaises(FG.GrabError):
-            FG.update_settings({"min_min": 0, "max_min": 5}, t=T0)
-        with self.assertRaises(FG.GrabError):
-            FG.update_settings({"min_min": 10, "max_min": 5}, t=T0)
-        with self.assertRaises(FG.GrabError):
-            FG.update_settings({"min_min": True, "max_min": 5}, t=T0)
-        saved = FG.update_settings({"min_min": 2, "max_min": 6, "default_wait_h": 0}, account="boss", t=T0)
-        self.assertEqual(saved, {"min_min": 2, "max_min": 6, "default_wait_h": None})
+        # 设置边界校验：默认 60s、15s 通过、14s/3601s/bool 拒收、固定步进无随机、历史 min_min 只读兼容
+        self.assertEqual(FG.DEFAULT_SETTINGS, {"interval_s": 60, "default_wait_h": 48})
+        for bad in ({"interval_s": 14}, {"interval_s": 3601}, {"interval_s": True}, {"interval_s": 15.5}):
+            with self.assertRaises(FG.GrabError):
+                FG.update_settings(bad, t=T0)
+        saved_min = FG.update_settings({"interval_s": 15}, account="boss", t=T0)
+        self.assertEqual(saved_min, {"interval_s": 15, "default_wait_h": 48})
+        saved = FG.update_settings({"interval_s": 120, "default_wait_h": 0}, account="boss", t=T0)
+        self.assertEqual(saved, {"interval_s": 120, "default_wait_h": None})
+        self.assertEqual(FG.next_check_at(T0, saved), round(T0 + 120))
+        self.assertEqual(FG.normalize_grab_settings({"min_min": 3, "max_min": 7, "default_wait_h": 24}), {"interval_s": 180, "default_wait_h": 24})
+        self.assertEqual(FG.normalize_grab_settings({"min_min": 0.1}), {"interval_s": 15, "default_wait_h": 48})
 
     def test_reject_ineligible_sources_and_multi_role_and_dup_sid(self):
         cfg = self._cfg(extra_servers=[
@@ -1608,26 +1611,26 @@ class FleetGrabEditTest(_GrabBase):
         t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0, rng=random.Random(1))
         st0 = FG.load_state()
         old_next, old_set = st0["next_check_at"], dict(st0["settings"])
-        # 1. 不传 min_min/max_min 时不改动全局设置与 next_check_at
+        # 1. 不传 interval_s 时不改动全局设置与 next_check_at
         r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"], "priority": 8}, account="boss", t=T0 + 50, rng=random.Random(2))
         st1 = FG.load_state()
         self.assertEqual((st1["settings"], st1["next_check_at"]), (old_set, old_next))
         self.assertEqual(r1["rev"], st1["rev"])
-        # 2. 同时修改 min_min/max_min 原子更新 settings 并自 now 重算 next_check_at
+        # 2. 同时修改 interval_s 原子更新 settings 并自 now 按固定间隔重算 next_check_at（零随机）
         t_adj = T0 + 120
-        r2 = FG.edit_task(cfg, {"id": t1["id"], "rev": r1["task"]["rev"], "min_min": 2, "max_min": 4, "note": "加速轮询"}, account="boss", t=t_adj, rng=random.Random(3))
+        r2 = FG.edit_task(cfg, {"id": t1["id"], "rev": r1["task"]["rev"], "interval_s": 120, "note": "加速轮询"}, account="boss", t=t_adj, rng=random.Random(3))
         st2 = FG.load_state()
-        self.assertEqual((r2["settings"]["min_min"], r2["settings"]["max_min"]), (2, 4))
+        self.assertEqual(r2["settings"]["interval_s"], 120)
         self.assertEqual(st2["settings"]["default_wait_h"], old_set["default_wait_h"])
-        self.assertTrue(round(t_adj) + 120 <= st2["next_check_at"] <= round(t_adj) + 240)
-        self.assertIn("2–4 分钟", r2["msg"])
-        # 3. 非法 min_min > max_min 拒绝（400）且不落半写
+        self.assertEqual(st2["next_check_at"], round(t_adj) + 120)
+        self.assertIn("2 分钟", r2["msg"])
+        # 3. 非法 interval_s (< 15s) 拒绝（400）且不落半写
         with self.assertRaises(FG.GrabError) as cm:
-            FG.edit_task(cfg, {"id": t1["id"], "rev": r2["task"]["rev"], "priority": 99, "min_min": 10, "max_min": 3}, account="boss", t=t_adj + 10)
+            FG.edit_task(cfg, {"id": t1["id"], "rev": r2["task"]["rev"], "priority": 99, "interval_s": 14}, account="boss", t=t_adj + 10)
         self.assertEqual(cm.exception.code, 400)
         st3 = FG.load_state()
         self.assertEqual(next(x for x in st3["tasks"] if x["id"] == t1["id"])["priority"], 8)
-        self.assertEqual((st3["settings"]["min_min"], st3["settings"]["max_min"]), (2, 4))
+        self.assertEqual(st3["settings"]["interval_s"], 120)
 
     def test_edit_rejects_exec_attention_terminal_rev_and_invalid_spec(self):
         cfg = self._cfg(public_max=4, private_max=4)
@@ -1692,18 +1695,18 @@ class FleetGrabEditTest(_GrabBase):
             self.assertEqual(cm_r.exception.code, 400, bad_rev)
         # 2. 双编辑器共享 settings_rev 乐观锁防互盖 + update_settings 同步校验
         srev0 = FG.load_state()["settings_rev"]
-        r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"], "min_min": 2, "max_min": 4, "settings_rev": srev0}, account="boss", t=T0 + 10)
+        r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"], "interval_s": 120, "settings_rev": srev0}, account="boss", t=T0 + 10)
         self.assertEqual(r1["settings_rev"], srev0 + 1)
         with self.assertRaises(FG.GrabError) as cm_s1:
-            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "min_min": 5, "max_min": 10, "settings_rev": srev0}, account="boss", t=T0 + 12)
+            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "interval_s": 300, "settings_rev": srev0}, account="boss", t=T0 + 12)
         self.assertEqual(cm_s1.exception.code, 409)
         with self.assertRaises(FG.GrabError) as cm_s2:
-            FG.update_settings({"min_min": 3, "max_min": 6, "settings_rev": srev0}, account="boss", t=T0 + 14)
+            FG.update_settings({"interval_s": 180, "settings_rev": srev0}, account="boss", t=T0 + 14)
         self.assertEqual(cm_s2.exception.code, 409)
         # 3. 反向原子性：合法巡检间隔 + 非法任务目标池 -> 整笔回滚，settings/settings_rev/next_check_at 不变
         st_before = FG.load_state()
         with self.assertRaises(FG.GrabError) as cm_atom:
-            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "target_pool": "pool-nope", "min_min": 1, "max_min": 2, "settings_rev": st_before["settings_rev"]}, account="boss", t=T0 + 20)
+            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "target_pool": "pool-nope", "interval_s": 60, "settings_rev": st_before["settings_rev"]}, account="boss", t=T0 + 20)
         self.assertEqual(cm_atom.exception.code, 400)
         st_after = FG.load_state()
         self.assertEqual((st_after["settings"], st_after["settings_rev"], st_after["next_check_at"]),
@@ -1738,7 +1741,7 @@ class FleetGrabEditTest(_GrabBase):
     def test_poll_writeback_preserves_concurrent_settings_and_pause_resume_recalc(self):
         cfg = self._cfg(public_max=4, private_max=4)
         cli = self._login(T0)
-        FG.update_settings({"min_min": 30, "max_min": 40}, account="boss", t=T0)
+        FG.update_settings({"interval_s": 1800}, account="boss", t=T0)
         t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0, rng=random.Random(1))
         FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 2000)))
         orig_pools = cli.pools
@@ -1747,7 +1750,7 @@ class FleetGrabEditTest(_GrabBase):
         def _pools_with_concurrent_edit():
             res = orig_pools()
             cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
-            FG.edit_task(cfg, {"id": t1["id"], "rev": cur["rev"], "min_min": 1, "max_min": 2, "settings_rev": FG.load_state()["settings_rev"]},
+            FG.edit_task(cfg, {"id": t1["id"], "rev": cur["rev"], "interval_s": 60, "settings_rev": FG.load_state()["settings_rev"]},
                          account="boss", t=T0 + 2001, rng=random.Random(2))
             edited_next.append(int(FG.load_state()["next_check_at"]))
             return res
@@ -1757,16 +1760,15 @@ class FleetGrabEditTest(_GrabBase):
         cli.pools = orig_pools
         self.assertEqual(FG.load_state()["next_check_at"], edited_next[0])
 
-        # 全局错与全暂停改间隔后再恢复：暂停清空 next_check_at，恢复按新区间 [10, 12] 重算
+        # 全局错与全暂停改间隔后再恢复：暂停清空 next_check_at，恢复按新固定间隔 600s 重算
         cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
         p1 = FG.pause_task(t1["id"], rev=cur["rev"], account="boss", t=T0 + 2100)
         self.assertIsNone(FG.load_state()["next_check_at"])
-        FG.edit_task(cfg, {"id": t1["id"], "rev": p1["rev"], "min_min": 10, "max_min": 12, "settings_rev": FG.load_state()["settings_rev"]}, account="boss", t=T0 + 2110)
+        FG.edit_task(cfg, {"id": t1["id"], "rev": p1["rev"], "interval_s": 600, "settings_rev": FG.load_state()["settings_rev"]}, account="boss", t=T0 + 2110)
         self.assertIsNone(FG.load_state()["next_check_at"])
         cur2 = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
         FG.resume_task(cfg, t1["id"], rev=cur2["rev"], account="boss", t=T0 + 2120, rng=random.Random(4))
-        nxt_resumed = FG.load_state()["next_check_at"]
-        self.assertTrue(round(T0 + 2120) + 600 <= nxt_resumed <= round(T0 + 2120) + 720)
+        self.assertEqual(FG.load_state()["next_check_at"], round(T0 + 2120) + 600)
 
     def test_target_change_clears_error_backoff_idempotent_running_and_preview_exclude(self):
         cfg = self._cfg(public_max=4, private_max=4)

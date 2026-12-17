@@ -21,6 +21,7 @@ from . import sharing
 from .guard import guard_view, provider_health
 from .model import (
     DEFAULT_CONCURRENCY_MODE, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
+    normalize_colab_grab_settings,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
     _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
@@ -310,7 +311,7 @@ def _pool_has_custom_config(
         return True
     if grab.get("targets"):
         return True
-    gset = grab.get("settings") if isinstance(grab.get("settings"), Mapping) else {}
+    gset = normalize_colab_grab_settings(grab.get("settings"))
     return int(grab.get("settings_rev") or 0) > 0 or any(gset.get(k) != v for k, v in GRAB_DEFAULT_SETTINGS.items())
 
 

@@ -8165,7 +8165,7 @@ def auto_grab_tick(
                 return out
 
         poll_settings_rev = int(st.get("settings_rev") or 0)
-        next_at = FG.next_random_check_at(now, st["settings"], rng=rng)
+        next_at = FG.next_check_at(now, st["settings"])
         try:
             rows = cli.pools()
         except P.AuthError as exc:

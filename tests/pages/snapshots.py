@@ -2753,7 +2753,7 @@ def overview_grab() -> dict:
     ]
     grab_view = {
         "schema": 1, "rev": 15, "settings_rev": 2, "server_time": NOW,
-        "settings": {"min_min": 1, "max_min": 5, "default_wait_h": 48},
+        "settings": {"interval_s": 60, "default_wait_h": 48},
         "lease_owner": "lan-primary", "next_check_at": NOW + 185, "countdown_s": 185,
         "last_check": {"t": NOW - 95, "result": "no_capacity", "note": "共享轻巡检：pool-private 暂满"},
         "error_streak": 0,
@@ -2979,7 +2979,7 @@ def overview_colab():
             "grab_progress": {
                 "active": True,
                 "lease_frozen": False,
-                "settings": {"min_min": 3, "max_min": 7, "default_wait_h": 48},
+                "settings": {"interval_s": 30, "default_wait_h": 48},
                 "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}],
                 "next_check_at": NOW + 185,
                 "rate_limit_until": None,
@@ -3139,7 +3139,7 @@ def overview_colab():
             "grab_summary": {"waiting": 0, "submitting": 0, "paused": 0, "attention": 0},
             "grab_attention": None,
             "grab_progress": {
-                "active": False, "lease_frozen": False, "settings": {"min_min": 3, "max_min": 7, "default_wait_h": None},
+                "active": False, "lease_frozen": False, "settings": {"interval_s": 30, "default_wait_h": None},
                 "targets": [{"accel": "T4", "high_mem": False}, {"accel": "L4", "high_mem": False}],
                 "next_check_at": None, "rate_limit_until": None, "rate_limit_streak": 0,
                 "tier_cool": {}, "last_check": None, "tasks": [], "history_count": 0,
@@ -3209,7 +3209,7 @@ def overview_colab():
             "grab_summary": {"waiting": 1, "submitting": 0, "paused": 0, "attention": 0},
             "grab_attention": None,
             "grab_progress": {
-                "active": True, "lease_frozen": False, "settings": {"min_min": 3, "max_min": 7, "default_wait_h": None},
+                "active": True, "lease_frozen": False, "settings": {"interval_s": 30, "default_wait_h": None},
                 "targets": [{"accel": "L4", "high_mem": False}, {"accel": "T4", "high_mem": False}],
                 "next_check_at": None, "rate_limit_until": None, "rate_limit_streak": 0,
                 "tier_cool": {}, "last_check": {"t": NOW - 20, "accel": "L4", "tier": 1},
@@ -3247,7 +3247,7 @@ def overview_colab():
             "provider": {"online": True, "reconciled": True, "configured": True, "last_seen": NOW - 12},
             "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}],
             "grab": {
-                "settings": {"min_min": 3, "max_min": 7, "default_wait_h": 48},
+                "settings": {"interval_s": 30, "default_wait_h": 48},
                 "next_check_at": NOW + 185,
                 "tasks": [
                     {
@@ -3362,7 +3362,7 @@ def overview_colab_guard():
         "warm_cards": [],
         "warm_cards_count": 0,
         "grab_attention": None,
-        "grab_progress": {"active": False, "lease_frozen": False, "settings": {"min_min": 3, "max_min": 7, "default_wait_h": None}, "targets": [], "next_check_at": None, "rate_limit_until": None, "rate_limit_streak": 0, "tier_cool": {}, "last_check": None, "tasks": [], "history_count": 0},
+        "grab_progress": {"active": False, "lease_frozen": False, "settings": {"interval_s": 30, "default_wait_h": None}, "targets": [], "next_check_at": None, "rate_limit_until": None, "rate_limit_streak": 0, "tier_cool": {}, "last_check": None, "tasks": [], "history_count": 0},
     })
 
     p_member_off = copy.deepcopy(base_carol)
@@ -3396,7 +3396,7 @@ def overview_colab_guard():
             "targets": [{"accel": "A100", "high_mem": True}],
             "grab": {
                 "lease_frozen": False,
-                "settings": {"min_min": 3, "max_min": 7, "default_wait_h": None},
+                "settings": {"interval_s": 30, "default_wait_h": None},
                 "next_check_at": None,
                 "tasks": [{"id": "cg-r-1", "status": "waiting", "job_name": "next_job", "accel": "A100", "try_count": 1}],
                 "history": [],
@@ -3407,7 +3407,7 @@ def overview_colab_guard():
             "provider_online": False, "provider_status": "offline", "provider_frozen": True, "lease_frozen": False,
             "provider": {"online": False, "reconciled": False, "last_seen": NOW - 300, "guard_version": 1, "sessions_complete": True},
             "targets": [{"accel": "L4", "high_mem": False}],
-            "grab": {"lease_frozen": False, "settings": {"min_min": 3, "max_min": 7, "default_wait_h": None}, "next_check_at": None, "tasks": [], "history": []},
+            "grab": {"lease_frozen": False, "settings": {"interval_s": 30, "default_wait_h": None}, "next_check_at": None, "tasks": [], "history": []},
         },
     }
     return d

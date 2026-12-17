@@ -1785,14 +1785,14 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- 目标池自动抢卡 -->
   <div class="algo" id="a-grab">
     <h3>目标池自动抢卡与多档位阶梯升级</h3>
-    <p class="prose">目标池满卡时可挂多档位抢卡任务（最多 5 档优先级，支持跨池迁移或空位补开）。多任务共享低频随机巡检、按序顺延探测、首命中先开后停；命中次优档闭环后可自动续挂更优档位直至命中首选或到期。</p>
+    <p class="prose">目标池满卡时可挂多档位抢卡任务（最多 5 档优先级，支持跨池迁移或空位补开）。多任务共享低频固定巡检、按序顺延探测、首命中先开后停；命中次优档闭环后可自动续挂更优档位直至命中首选或到期。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 220" role="img" aria-label="目标池自动抢卡五步流程：1 到 60 分钟可调随机检查共享一次池查询并按最多 5 档顺序顺延检查（守候、暂停或出错暂停的任务可在线编辑目标与检查间隔）、核实单规格足卡零排队与按档净配额、先提交新作业并验证运行与 SSH 登记保活、再次核对旧机身份与强停授权后停止旧机退役、命中首档完结或命中次优档闭环后自动续挂更优档位，结果未明或停旧失败立即自动停用交人工核对与善后">
+        <svg viewBox="0 0 760 220" role="img" aria-label="目标池自动抢卡五步流程：15 秒到 60 分钟可调固定检查共享一次池查询并按最多 5 档顺序顺延检查（守候、暂停或出错暂停的任务可在线编辑目标与检查间隔）、核实单规格足卡零排队与按档净配额、先提交新作业并验证运行与 SSH 登记保活、再次核对旧机身份与强停授权后停止旧机退役、命中首档完结或命中次优档闭环后自动续挂更优档位，结果未明或停旧失败立即自动停用交人工核对与善后">
           <defs><marker id="a20" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
           <text class="m" x="20" y="22">多档位按序探测、在线可调、先开后停与阶梯升级主流程（无待抢任务时零巡检、零平台请求）</text>
           <rect class="node-p" x="20" y="38" width="124" height="72" rx="6"/>
-          <text class="t" x="30" y="62">多档按序巡检</text><text class="s" x="30" y="82">1–60 分可调</text><text class="s" x="30" y="98">静止态可在线改</text>
+          <text class="t" x="30" y="62">多档按序巡检</text><text class="s" x="30" y="82">15秒–60分固定</text><text class="s" x="30" y="98">静止态可在线改</text>
           <rect class="node-p" x="158" y="38" width="136" height="72" rx="6"/>
           <text class="t" x="168" y="62">严格准入核对</text><text class="s" x="168" y="82">单规格足卡零排队</text><text class="s" x="168" y="98">按档算净配额</text>
           <rect class="node-r" x="308" y="38" width="148" height="72" rx="6"/>
@@ -1919,7 +1919,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>供给端同步就绪后自动完成开跑前拉取、运行中断点增量回传与结束后产物和完整日志交付；成员本机用 <code>drive push</code> 仅传轻量源码，大资产在 VM 内直接下载落盘 Drive，结束后优先执行 <code>wait</code> 或页面给出的 <code>drive fetch</code> 命令取回。</li>
         <li>供给端失联满 3 分钟会自动冻结新派单并向有计费卡的池主推送提醒；正常上传产物不报抢救，仅回传失败或超时进入 25 分钟限时抢救窗，抢救期间勿删目录或强行释卡，本机彻底断网时由实例独立兜底止损。</li>
         <li>成员收到邀请后在「Colab 池」确认本人 Google 邮箱即可入池排队，供给端自动共享个人 Drive 目录；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接与取回命令仅对有效成员本人可见。</li>
-        <li>在侧栏「Colab 池」独立页查余额、有效并发、Drive 同步就绪状态、排队阻塞原因、抢卡进度、单价与预算余量；池主可在时间轴调节 30 秒起巡检节奏、一键同步余额与会话、立即试抢或释放空闲热卡，若仍提示释卡待确认，请核对对应会话是否还在计费。</li>
+        <li>在侧栏「Colab 池」独立页查余额、有效并发、Drive 同步就绪状态、排队阻塞原因、抢卡进度、单价与预算余量；池主可在池头直接点「抢卡设置」按单端点时间轴调节 15 秒起固定巡检间隔（默认 30 秒）、一键同步余额与会话、立即试抢或释放空闲热卡，若仍提示释卡待确认，请核对对应会话是否还在计费。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>
