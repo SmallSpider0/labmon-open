@@ -831,6 +831,7 @@ function hostWorkSec(h, {srv = null} = {}) {
       const gList = (j.gpus || []).map(x => gpuIdx[x] ?? x).join(",");
       const ph = ephemeralPhaseBadge(j);
       const ex = j.excl ? `<span class="badge b-ok">独占${j.excl === "host" ? "整机" : "卡"}</span>` : "";
+      const ltBtn = jobLogTailBtn({...j, h}, {cls: "dw-lt"});
       const meta = [
         gList ? `卡 ${gList}` : "",
         u.vram != null ? `显存 ${mb2gs(u.vram)} GiB` : "",
@@ -838,7 +839,7 @@ function hostWorkSec(h, {srv = null} = {}) {
         j.t0 ? `已跑 ${dur(now - j.t0)}` : "",
         e ? (e.rem < 0 ? `超时 ${dur(-e.rem)}` : `预计 ${tsHM(e.ts)} 完`) : "",
       ].filter(Boolean).join(" · ");
-      items.push(`<div class="dw"><div class="row wrap"><span class="badge b-ok">在跑</span>${pn}<b>${esc(j.name || j.id || "任务")}</b>${ex}${ph}</div>${meta ? `<div class="sm mut">${esc(meta)}</div>` : ""}</div>`);
+      items.push(`<div class="dw"><div class="row wrap"><span class="badge b-ok">在跑</span>${pn}<b>${esc(j.name || j.id || "任务")}</b>${ex}${ph}${ltBtn ? `<span class="sp"></span>${ltBtn}` : ""}</div>${meta ? `<div class="sm mut">${esc(meta)}</div>` : ""}</div>`);
     }
   }
   for (const w of wait) {
@@ -1434,7 +1435,7 @@ function dBackLabel(hash) {
   if (d.k === "new") return "开新的";
   if (d.k === "colabedit") return "设置";
   if (d.k === "colabgrab") return "抢卡设置";
-  if (d.k === "logtail") return "任务尾日志";
+  if (d.k === "logtail") return "任务日志";
   if (d.k === "arch") return "已归档";
   if (d.k === "homecust") return "自定义总览";
   if (d.k === "kpi") {

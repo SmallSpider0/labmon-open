@@ -1182,6 +1182,20 @@ pool = "pool-pub"
         self.assertIn("64px minmax(140px, max-content)", src)
         self.assertIn("64px minmax(136px, max-content)", src)
 
+    def test_log_icon_entries_contract(self):
+        """#1303 静态契约：双页统一终端图标按钮样式、窄屏 .jr 4 列网格且前端无旧「尾日志」文案残留。"""
+        for name in ("overview", "page"):
+            src = self.html[name]
+            self.assertIn(".lt-ib {", src, f"{name} 缺紧凑终端图标按钮样式")
+            self.assertIn(".logtail-btn.lt-lbl {", src, f"{name} 缺底栏文字日志按钮样式")
+            self.assertNotIn("任务尾日志", src, f"{name} 仍残留「任务尾日志」")
+            self.assertNotIn("已复制尾日志", src, f"{name} 仍残留「已复制尾日志」")
+            self.assertNotIn("读取尾日志超时", src, f"{name} 仍残留「读取尾日志超时」")
+            self.assertNotIn("正在读取任务尾日志", src, f"{name} 仍残留「正在读取任务尾日志」")
+        self.assertIn(".jr { grid-template-columns: minmax(0, 1fr) 40px minmax(0, auto) 22px;", self.html["page"])
+        self.assertIn(".j-nm-row {", self.html["overview"])
+        self.assertIn(".dw-lt {", self.html["overview"])
+
     def test_mobile_nav_closes_on_desktop_resize(self):
         """#1125：窄屏内 resize 不误关移动端弹层，横屏跨过 860px 断点时自动关闭 #projpop 与 #more 并清状态。"""
         ov = S.overview()

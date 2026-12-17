@@ -828,7 +828,7 @@ module.exports = function register(ctx) {
     ok(run(C, 'ephemeralSpec({ephemeral: true, id: "colab-x", accel: "A100"})') === "A100", "没有 spec 退回 accel");
     ok(run(C, 'ephemeralSpec({ephemeral: true, id: "kg-1"})') === "未知规格", "缺规格的写未知规格");
     // 顶栏：在线实例照常列，已关闭的不列；CU/hr 不再另写
-    const top = run(C, 'topline().replace(alertBox(D.alerts, SS.get("agal", false)), "")');     // 告警框里照样写离线的那台，不算
+    const top = run(C, 'topline().replace(alertBox(D.alerts, SS.get("agal", false), {itemSuffix: pageAlertLogTailBtn}), "")');     // 告警框里照样写离线的那台，不算
     has(top, "Colab T4 #1");
     for (const x of ["Colab L4 离线", "Colab L4 已释放", ">约 1.96 CU/hr<"]) ok(!top.includes(x), "项目页顶栏不应再有：" + x);
     // 时间线：同一实例同时跑 3 条分 3 道、车道名写「并行 3/3」（par=1 时写「同时 3 个」）；排队的那条画在后面

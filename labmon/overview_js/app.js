@@ -651,7 +651,7 @@ document.addEventListener("click", e => {
     const act = ltActEl.dataset.ltAct;
     if (act === "refresh") { logTailRefreshWork(); return; }
     if (act === "copy" && WLT.data?.text) {
-      copyText(WLT.data.text).then(ok => { if (ok) flashTip(e, "已复制尾日志", ltActEl); });
+      copyText(WLT.data.text).then(ok => { if (ok) flashTip(e, "已复制任务日志", ltActEl); });
       return;
     }
   }
@@ -965,7 +965,7 @@ document.addEventListener("click", e => {
   const rg = e.target.closest?.("[data-range]");
   if (rg) { RANGE = +rg.dataset.range; ST.set("range", RANGE); render(false); return; }
   const jr = e.target.closest?.("tr[data-job]");
-  if (jr && !e.target.closest("a") && !selecting()) {
+  if (jr && !e.target.closest("a, button") && !selecting()) {
     const k = jr.dataset.job;
     OPEN.has(k) ? OPEN.delete(k) : OPEN.add(k);
     ST.set("open", [...OPEN].slice(-20)); render(false); return;

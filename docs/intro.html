@@ -492,7 +492,7 @@ html { scroll-behavior: smooth; }
     <ul>
       <li><b>邀请确认、纯 Python 云盘授权与双角色 AI 引导</b>：管理员在看板配一次团队桌面 OAuth 客户端，池主与成员运行 <code>labmon colab drive-login</code> 即可零外部依赖一步打通目录自动共享、全自动三段同步与本机推拉（个人凭据 0600 留本机，有托管卡时自动防空闲休眠）；邀请成员后由对方本人在看板确认 Google 邮箱即可入池排队并自动创建共享个人目录，成员 AI 运行 <code>labmon colab pools --json</code> 自动发现目录，离池自动撤权并保留历史结果。</li>
       <li><b>离线 3 分钟冻结、定向提醒与独立兜底</b>：池主供给端失联满 3 分钟自动冻结新派单并向池主推送计费提醒（重连核对后自动解除），普通成员仅见暂停与排队保留；Google 凭据永不离池主本机，本机彻底断网后实例上的独立保护会接力止损，且绝不触碰未纳管的个人手工会话。</li>
-      <li><b>先保结果、再确认释卡</b>：长任务建议每 25 分钟上传断点，结束经池主本机配置的独立云盘同步授权确认最终结果落盘后再复用或释卡（绝不向远端实例下发宽权限 Colab 登录令牌）；同步失败进入限时抢救窗（常规 25 分钟、硬窗 30 分钟），保留实例暂停复用并提醒池主补传，停单保卡与释卡须二次确认并留存尾日志。</li>
+      <li><b>先保结果、再确认释卡</b>：长任务建议每 25 分钟上传断点，结束经池主本机配置的独立云盘同步授权确认最终结果落盘后再复用或释卡（绝不向远端实例下发宽权限 Colab 登录令牌）；同步失败进入限时抢救窗（常规 25 分钟、硬窗 30 分钟），保留实例暂停复用并提醒池主补传，停单保卡与释卡须二次确认并留存日志快照。</li>
     </ul>
   </div>
   <figure>
@@ -528,7 +528,7 @@ html { scroll-behavior: smooth; }
         <text class="t" x="494" y="48">结果交付与抢救</text>
         <text class="s" x="466" y="74">AI 自动发现目录或网页取回</text>
         <text class="s" x="466" y="96">同步失败留 25m 抢救窗</text>
-        <text class="s" x="466" y="118">尾日志留存与 22h 预警</text>
+        <text class="s" x="466" y="118">日志快照留存与 22h 预警</text>
 
         <path class="edge" d="M646,81 H674" marker-end="url(#ac1)"/>
 
@@ -1905,7 +1905,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="t" x="576" y="42">统一视图与控制</text>
           <text class="s" x="576" y="66">· 待接受邀请与本人目录</text>
           <text class="s" x="576" y="88">· 权重排位、同步阻塞与抢卡</text>
-          <text class="s" x="576" y="110">· 三段同步进度与尾日志</text>
+          <text class="s" x="576" y="110">· 三段同步进度与实时日志</text>
           <text class="s" x="576" y="132">· AI 取回命令与网页直链</text>
           <text class="s" x="576" y="154">· 完整 labmon queue *</text>
           <text class="s" x="576" y="176">· labmon wait 交付确认唤醒</text>

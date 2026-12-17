@@ -1546,7 +1546,7 @@ function checkUiPlainLanguage(ctx) {
 }
 
 function registerSvgAndFilterMenu(ctx) {
-  const {ok, t, ta, has, findStretchedSvgIssues, checkNoStretchSvg, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, OVU, OVUM, OVUP, OVMG, OVMGU, PJ, PJE, PJS, PJMG, RR, RRE, EVN, EVE, ROUTES, ADMIN_ME, USER_ME, mkCtx, ovCtx, pjCtx, accCtx, app, el, fire, vm, page, once, run} = ctx;
+  const {J, clone, ok, t, ta, has, findStretchedSvgIssues, checkNoStretchSvg, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, OVU, OVUM, OVUP, OVMG, OVMGU, PJ, PJE, PJS, PJMG, RR, RRE, EVN, EVE, ROUTES, ADMIN_ME, USER_ME, mkCtx, ovCtx, pjCtx, accCtx, app, el, fire, vm, page, once, run} = ctx;
   t("common", "全局 SVG 防拉伸门禁（#1162）：反例自测 + 全路由全快照动态渲染零违例 + 存储走势末端圆点 HTML 定位", () => {
     // 1. 反例自测：必须精准拦截 <text>/<tspan>/<circle>/<ellipse> 与漏写 non-scaling-stroke 的描边元素
     const badCases = [
@@ -2099,7 +2099,7 @@ function registerSvgAndFilterMenu(ctx) {
     ok(aborts === 1 && timers.size === 0 && cleared >= 1, `客户端超时应触发 abort 并清理定时器：aborts=${aborts} rem=${timers.size}`);
     ok(run(C, "WLT.loading === false && WLT._ac === null"), "超时后应解除 loading 并释放 _ac");
     const hTimeout = run(C, "logTailRenderBody(WLT)");
-    has(hTimeout, "读取尾日志超时，请稍后点「刷新」重试", "应展示清晰中文超时提示");
+    has(hTimeout, "读取实时日志超时，请稍后点「刷新」重试", "应展示清晰中文超时提示");
     ok(!hTimeout.includes('data-lt-act="refresh" disabled'), "超时后应恢复「刷新」按钮可点击");
     mode = "504";
     await run(C, "logTailRefreshWork()");
@@ -2347,5 +2347,129 @@ function registerSvgAndFilterMenu(ctx) {
     run(F, 'themeSave({mode: "dark"})');
     ok(popWrites === 1 && modeNodes[3].attrs["aria-checked"] === "true" && modeNodes[1].attrs["aria-checked"] === "false" && schedNode._removed === true,
       "切模式应原地更新 aria-checked 并收起时段区而不重写 innerHTML");
+  });
+
+  t("common", "#1303 全站任务日志终端图标统一、去「尾日志」文案、项目页与工作台/主机抽屉高频直达入口与脱敏权限边界", () => {
+    once("logTermIcon"); once("logTailBtn");
+    // 1. 统一终端图标与双模式（紧凑图标模式 vs 文字模式）及无「尾日志」残留
+    const C = mkCtx(ovSrc, clone(OV), {hash: "#/", filename: "overview.js", me: ADMIN_ME});
+    C.RR = RR;
+    const iconBtn = run(C, 'logTailBtn({project: "proj-a", host: "srv-a", jobs: "jobs.txt", job: "exp1"})');
+    has(iconBtn, 'class="lt-ib logtail-btn"', "默认应渲染紧凑终端图标按钮 .lt-ib");
+    has(iconBtn, 'viewBox="0 0 24 24"', "应内含 24x24 线性终端图标 SVG");
+    has(iconBtn, 'data-tip="查看实时日志"', "悬停提示应统一为「查看实时日志」");
+    has(iconBtn, 'aria-label="查看任务 exp1 实时日志"', "aria-label 应写清任务名");
+    ok(!iconBtn.includes("尾日志") && !iconBtn.includes("<span>日志</span>"), "默认紧凑图标模式不应输出文字");
+    const lblBtn = run(C, 'logTailBtn({project: "proj-a", host: "srv-a", jobs: "jobs.txt", job: "exp1"}, {withLabel: true})');
+    has(lblBtn, 'class="btn mini-btn logtail-btn lt-lbl"', "文字模式应保持 mini-btn 齐平样式");
+    has(lblBtn, 'viewBox="0 0 24 24"', "文字模式也应带终端图标 SVG");
+    has(lblBtn, "<span>日志</span>", "文字模式应显示「日志」两字");
+    ok(run(C, 'logTailBtn({project: "proj-a", host: "srv-a", jobs: "", job: "exp1"}) === ""'), "缺 jobs 字段不得渲染按钮");
+
+    // 2. 抽屉/弹窗标题与状态标去「尾日志」（在线：实时 · 最近 1000 行；离线：结束快照）
+    const bodyLive = run(C, 'logTailRenderBody({q: {project: "proj-a", host: "srv-a", jobs: "jobs.txt", job: "exp1"}, loading: false, data: {text: "step 1", online: true, live: true, offline: false, source: "live", lines: 1}, err: null, autoScroll: true})');
+    has(bodyLive, "实时 · 最近 1000 行", "在线日志应显示「实时 · 最近 1000 行」状态标");
+    ok(!bodyLive.includes("尾日志"), "在线日志正文不得残留「尾日志」");
+    const bodySnap = run(C, 'logTailRenderBody({q: {project: "proj-a", host: "srv-a", jobs: "jobs.txt", job: "exp1"}, loading: false, data: {text: "done", online: false, live: false, offline: true, source: "sqlite_cache", lines: 1}, err: null, autoScroll: true})');
+    has(bodySnap, "结束快照", "离线快照应显示「结束快照」状态标");
+    ok(!bodySnap.includes("尾日志"), "离线快照正文不得残留「尾日志」");
+    const bodyLoad = run(C, 'logTailRenderBody({q: {project: "proj-a", host: "srv-a", jobs: "jobs.txt", job: "exp1"}, loading: true, data: null, err: null})');
+    has(bodyLoad, "正在读取任务日志…", "加载态应去「尾日志」");
+    ok(run(C, 'dBackLabel("#/log-tail?project=proj-a") === "任务日志"'), "抽屉返回名称应为「任务日志」");
+
+    // 3. 总览页运行中表（行内直达不展开行 + 展开底栏带文字 + 他人脱敏行/无权行不渲染）
+    const hHome = page(C, "#/");
+    has(hHome, 'class="lt-ib logtail-btn j-lt"', "总览运行中表行内应挂紧凑终端图标按钮");
+    const rowHtml = run(C, '(() => { const h = D.hosts[0], j = {...h.status.running[0], h}; return jobsTable([j, {...j, other: true, project: "", name: "secret"}], true); })()');
+    const [ownTr, anonTr] = rowHtml.split('<tr class="job job-anon">');
+    has(ownTr, 'data-logtail="1"', "本人/管理员运行中行应有直达日志图标");
+    ok(!anonTr.includes("data-logtail"), "他人脱敏行严禁渲染日志按钮");
+    // 点击运行中行内图标按钮：阻止触发展开 OPEN，直接导航至 #/log-tail 抽屉
+    const btnEl = {
+      dataset: {logtail: "1", ltProject: "proj-a", ltHost: "srv-a", ltJobs: "a.txt", ltJob: "run_a"},
+      closest(s) {
+        if (s === "[data-logtail]") return this;
+        if (s === "tr[data-job]") return {dataset: {job: "srv-a|/r|a.txt|run_a"}};
+        return null;
+      },
+    };
+    run(C, "OPEN.clear()");
+    fire(C, "click", btnEl);
+    ok(run(C, "OPEN.size === 0"), "点运行中行内终端图标不得触发展开/收起详情行");
+    ok(C.location.hash.startsWith("#/log-tail?"), "点终端图标应直接打开 #/log-tail 抽屉，实际：" + C.location.hash);
+    has(el(C, "drwp").innerHTML, "任务日志 · run_a", "工作台日志抽屉标题应为「任务日志 · <job>」");
+    ok(!el(C, "drwp").innerHTML.includes("任务尾日志"), "抽屉标题不得残留「任务尾日志」");
+    const detHtml = run(C, '(() => { const h = D.hosts[0]; return jobDetail({...h.status.running[0], h}); })()');
+    has(detHtml, 'class="btn mini-btn logtail-btn lt-lbl"', "运行中展开详情底栏应渲染带图标与「日志」文字的按钮");
+    // 普通用户无权项目行不渲染日志按钮
+    const CU = mkCtx(ovSrc, clone(OV), {hash: "#/", filename: "overview.js", me: {...USER_ME, own: ["proj-only-me"]}});
+    CU.RR = RR;
+    const uRow = run(CU, '(() => { const h = D.hosts[0]; return jobsTable([{...h.status.running[0], h, project: "proj-other", link: "proj-other", other: false}], true); })()');
+    ok(!uRow.includes("data-logtail"), "普通用户无权查看的其他项目行不得渲染日志按钮");
+
+    // 4. 主机详情抽屉「在跑什么」行尾直达入口 + 抽屉切换返回体验
+    run(C, 'closeDrw(); nav("#/host-drw/srv-a")');
+    const hHostDrw = el(C, "drwp").innerHTML;
+    has(hHostDrw, 'class="lt-ib logtail-btn dw-lt"', "主机详情抽屉「在跑什么」本人任务应有行尾终端图标按钮");
+    const anonWork = run(C, 'hostWorkSec({...D.hosts[0], status: {...D.hosts[0].status, running: [{...D.hosts[0].status.running[0], other: true, project: ""}], waiting: []}})');
+    ok(!anonWork.includes("data-logtail"), "主机抽屉他人脱敏在跑任务严禁渲染日志按钮");
+    fire(C, "click", btnEl);
+    ok(C.location.hash.startsWith("#/log-tail?") && run(C, 'DSTACK[DSTACK.length - 1] === "#/host-drw/srv-a"'),
+      "从主机抽屉切到日志抽屉应自动把原主机抽屉压入 DSTACK");
+    has(el(C, "drwp").innerHTML, "data-dback", "日志抽屉顶部应呈现返回原主机抽屉按钮");
+    fire(C, "click", {closest: s => s === "[data-dback]" ? {} : null});
+    ok(C.location.hash === "#/host-drw/srv-a" && run(C, "WLT === null"), "点返回应回到原主机抽屉并清理 WLT");
+
+    // 5. 算力池 GPU 槽位（紧凑图标）与 Colab 在线实例底栏（图标 +「日志」）
+    const snapColab = J("overview_colab.json");
+    const CC = mkCtx(ovSrc, clone(snapColab), {hash: "#/colab", filename: "overview.js", me: ADMIN_ME});
+    CC.RR = RR;
+    const hColab = page(CC, "#/colab");
+    has(hColab, 'class="btn mini-btn logtail-btn lt-lbl"', "Colab 在线实例底栏应显示终端图标 +「日志」文字按钮");
+    const hPool = page(C, "#/pool");
+    if (hPool.includes("ps-lt")) has(hPool, 'class="lt-ib logtail-btn ps-lt"', "算力池 GPU 槽位卡应使用紧凑终端图标按钮");
+
+    // 6. 项目独立页：紧凑视图 .jr、详细视图 4 状态、顶部失败/无进度告警项、任务明细表与日志弹窗
+    const pjSnap = clone(PJ);
+    const runJ = pjSnap.jobs.find(j => j.status === "running");
+    const failJ = pjSnap.jobs.find(j => j.status === "failed");
+    pjSnap.alerts = [
+      ...(pjSnap.alerts || []),
+      ...(failJ ? [{key: `failed:${failJ.id}`, to: "user", msg: `任务失败：${failJ.id}`}] : []),
+      ...(runJ ? [{key: `noprogress:${runJ.id}:${Math.floor(runJ.start_ts || 1700000000)}:1h`, to: "agent", msg: `任务 ${runJ.id} 无进度`}] : []),
+      {key: "disk_low:srv-a", to: "user", msg: "共享盘空间不足"},
+    ];
+    const P1 = pjCtx(pjSnap, EVN);
+    const pHtml = app(P1);
+    has(pHtml, 'class="lt-ib logtail-btn al-lt"', "项目页顶部失败/无进度告警项应附直达日志图标按钮");
+    ok(!pHtml.includes('共享盘空间不足 <button'), "非任务告警项不得误附日志按钮");
+    has(pHtml, 'class="lt-ib logtail-btn ri-lt"', "项目页运行中详细视图标题行应有终端图标按钮");
+    // 验证详细视图 4 种状态（普通、已挂起、暂停中、临时实例准备中）与紧凑视图 .jr
+    const riAll = run(P1, `(() => {
+      const j = D.jobs.find(x => x.status === "running");
+      const l = D.lanes.find(x => x.id === j.lane);
+      return [
+        runItem(j, l),
+        runItem({...j, suspended: true, log_mtime: NOW - 60}, l),
+        runItem({...j, hold: true, elapsed_min: 10}, l),
+        runItem({...j, phase: "staging"}, l),
+        runCompact([j]),
+      ];
+    })()`);
+    for (let i = 0; i < 4; i++) has(riAll[i], 'class="lt-ib logtail-btn ri-lt"', `runItem 分支 #${i} 应含终端图标按钮`);
+    has(riAll[1], 'class="sm nw" style="color:var(--warn);font-weight:600">⏸ 已挂起</span>', "已挂起前缀标签应带 nw 防折行");
+    has(riAll[2], 'class="sm nw" style="color:var(--warn);font-weight:600">⏸ 暂停中</span>', "暂停中前缀标签应带 nw 防折行");
+    const waitHtml = run(C, '(() => { const h = D.hosts[0]; return waitTaskCell({...h.status.waiting[0], h}); })()');
+    has(waitHtml, '<div class="w-task"><div class="w-task-main">', "等待表 .w-task 应拆出 .w-task-main 避免长任务名把终端图标挤到第二行");
+    has(riAll[4], 'class="lt-ib logtail-btn jr-lt"', "runCompact .jr 行最右侧应含紧凑终端图标按钮");
+    ok(!riAll[4].includes("尾日志"), "项目页紧凑视图不得残留「尾日志」");
+    // 点击项目页日志按钮打开弹窗且标题为「任务日志 · <job>」
+    const pgBtn = {
+      dataset: {logtail: "1", ltProject: pjSnap.id, ltHost: "srv-a", ltJobs: "a.txt", ltJob: runJ.id},
+      closest: s => s === "[data-logtail]" ? pgBtn : null,
+    };
+    fire(P1, "click", pgBtn);
+    ok(run(P1, 'KPI_OPEN === "__logtail__"'), "点击项目页终端图标应打开日志弹窗");
+    ok(el(P1, "kpi-modal-t").textContent === `任务日志 · ${runJ.id}`, "项目页日志弹窗标题应为「任务日志 · <job>」");
   });
 }

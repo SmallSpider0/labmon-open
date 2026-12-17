@@ -1758,16 +1758,8 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
       const utilTxt = c.utilV != null ? c.util : "—";
       const ubar = segBar([{w: uPct, bg: c.bg}], {cls: "bar ps-bar ps-bar-u"});
       const vbar = segBar([{w: c.vPct, bg: c.bg, op: 0.52}], {cls: "bar ps-bar"});
-      const ltBtn = c.kind === "run" && c.job?.project && c.job?.name && !isOtherJob(c.job) && visibleProject(c.job.project)
-        ? logTailBtn({
-          project: c.job.project,
-          host: logTailHostForJob(c.job, eh || h, D?.regs),
-          jobs: c.job.queue || "",
-          job: c.job.name,
-          attempt_id: c.job.attempt_id || "",
-          root: c.job.root || "",
-          artifact_dir: c.job.artifact_dir || "",
-        }, {label: "日志", cls: "btn mini-btn logtail-btn ps-lt"})
+      const ltBtn = c.kind === "run" && c.job?.project && c.job?.name && visibleProject(c.job.project)
+        ? jobLogTailBtn(c.job, {hostObj: eh || h, cls: "ps-lt"})
         : "";
       return `<div class="pslot ${cls}"${sty}${grpAttr} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span>${mgBadge}${ltBtn}</div><div class="ps-bars"><div class="ps-brow"><span class="ps-blbl">算</span>${ubar}<span class="ps-bval num">${utilTxt}</span></div><div class="ps-brow"><span class="ps-blbl">存</span>${vbar}<span class="ps-bval num">${memTxt}</span></div></div></div>`;
     }).join("")}</div>`;
