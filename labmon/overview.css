@@ -1025,6 +1025,12 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pool-multi-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 7px 12px; margin-bottom: 10px; border-radius: 9px;
                   border: 1px solid var(--line); background: var(--card); color: var(--muted); min-width: 0; }
 .pool-multi-bar b { color: var(--fg); font-weight: 600; }
+.pool-multi-jumps { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-left: auto; min-width: 0; max-width: 100%; }
+.pool-multi-jump { appearance: none; font: inherit; font-size: 12px; line-height: 1.3; color: var(--fg); background: var(--soft); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: border-color .14s, color .14s, background-color .14s; }
+.pool-multi-jump:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (hover: hover) and (pointer: fine) {
+  .pool-multi-jump:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--card)); }
+}
 .pool-card > .chd, .pool-top-hd { min-width: 0; }
 .pool-top { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); margin-bottom: 10px; min-width: 0; }
 .pool-top-hd { margin-bottom: 0; gap: 5px 8px; }
@@ -2931,6 +2937,7 @@ body.more-open { overflow: hidden; }
 .colab-cap-probe.is-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); color: var(--warn); }
 /* #1184/#1229 Colab 双角色等高分流、极简分步上手清单与轻量状态横幅（参考 Vercel/Linear/Modal/GitHub，单层细线分隔，零盒套盒、零虚线框、零像素 flex-basis） */
 .colab-top-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.colab-pool-sub { display: block; line-height: 1.55; overflow-wrap: anywhere; }
 .colab-sub-status { font-weight: 500; }
 .colab-sub-status.is-ok { color: var(--ok); }
 .colab-sub-status.is-warn { color: var(--warn); }
@@ -3017,7 +3024,14 @@ body.more-open { overflow: hidden; }
   overflow-wrap: anywhere;
 }
 .colab-ge-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; }
+.colab-ge-saved { color: var(--ok); font-weight: 500; white-space: nowrap; }
 .colab-ge-ro { margin-top: 4px; }
+.colab-shell-teaser { margin-top: 10px; padding: 11px 14px; background: color-mix(in srgb, var(--soft) 55%, var(--card)); }
+.colab-shell-teaser-hd { align-items: center; gap: 4px 8px; margin-bottom: 0; }
+.colab-shell-teaser-ico { display: inline-flex; align-items: center; color: var(--muted); flex: none; }
+.colab-shell-teaser-ico .ico { width: 15px; height: 15px; }
+.colab-shell-teaser-body { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); animation: colabGuideIn .16s ease-out; }
+@media (prefers-reduced-motion: reduce) { .colab-shell-teaser-body { animation: none; } }
 .colab-mydrive-acts .colab-ge-form { margin-top: 0; }
 .colab-mydrive-acts .colab-ge-in { flex: 1 1 180px; max-width: 240px; min-height: 26px; padding: 2px 8px; font-size: 12.5px; }
 .colab-mydrive-acts .colab-ge-form .btn.mini-btn { min-height: 26px; }
@@ -3107,6 +3121,7 @@ body.more-open { overflow: hidden; }
   .colab-leave-row > .pop-w, .colab-leave-row > .btn { justify-self: end; }
   .colab-ob-step { grid-template-columns: 20px minmax(0, 1fr); }
   .colab-ob-acts { grid-column: 2; justify-content: flex-start; margin-top: 2px; }
+  .pool-multi-jumps { margin-left: 0; width: 100%; }
 }
 @media (max-width: 480px) {
   .colab-adv-num-grid, .colab-grab-cfg { grid-template-columns: minmax(0, 1fr); }

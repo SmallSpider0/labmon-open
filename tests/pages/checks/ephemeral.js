@@ -1551,7 +1551,7 @@ module.exports = function register(ctx) {
     clean(hOff, "#1184 池主未连入 #/colab");
     has(hOff, 'data-colab-onboard="colab:boss"', "池主未连入供给端时应展示上手清单");
     has(hOff, "池主上手进度");
-    has(hOff, "复制给 AI 自动配好");
+    has(hOff, "复制给 AI 自动接入");
     has(hOff, "不用 AI，手动命令");
     has(hOff, "labmon update");
     has(hOff, "labmon colab drive-setup --pool colab:boss --json");
@@ -2822,7 +2822,7 @@ module.exports = function register(ctx) {
     has(hEdit, "外部访问提醒", "external_access 应显式提示存在其他访问");
     ok(!/data-[a-z-]+="[^"]*@example\.test/.test(hEdit) && !/title="[^"]*@example\.test/.test(hEdit),
        "邮箱绝不可写入 data-* 属性或 title 提示");
-    has(hEdit, "待确认");
+    has(hEdit, "待接受");
     const wUsers = run(C, 'colabWeightRows(CED, D.colab_pools.find(x => x.pool_id === "colab:boss"), "boss").rows.map(r => r.user)');
     ok(!wUsers.includes("helen") && wUsers.includes("amy") && wUsers.includes("bob"),
        "权重编辑草稿只能包含正式成员，绝不含 pending 邀请：" + JSON.stringify(wUsers));
@@ -3677,5 +3677,254 @@ module.exports = function register(ctx) {
     run(C, 'CGRAB.cfg.min_min = "0.51"; CGRAB.cfg.min_dirty = true;');
     await run(C, 'colabGrabAct("save-cfg", "")');
     ok(calls.length === cntBefore && String(run(C, "CGRAB.err") || "").includes("0.5–60"), "非整数秒 0.51 分钟应拦截不发请求");
+  });
+
+  ta("overview", "#1248 Colab 端到端走查 8 处体验精修：空壳池屏蔽与底部折叠入口、多池锚点、双主按钮/双反馈条去重、返回按钮、术语统一、副行间距/就地保存轻提示与告警胶囊去复读", async () => {
+    const ovSnap = JSON.parse(JSON.stringify(J("overview_colab_auto_sync.json")));
+    const now = ovSnap.generated;
+    const zoeMe = {
+      name: "zoe", role: "user", role_name: "普通用户", account: true, admin: false, write: true, ops: false,
+      entry: "lan", entry_name: "内网", own: [], hosts: [], pools: [], tokens: [], scopes: ["read", "project"],
+    };
+    const shellZoe = {
+      pool_id: "colab:zoe", owner: "zoe", label: "zoe 的 Colab 池",
+      members: ["zoe"], member_weights: {zoe: 1.0}, member_cu_7d: {zoe: 0.0},
+      shared: false, is_owner: true, concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5,
+      gpu_order: [], high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 300,
+      require_drive_sync: null, effective_require_drive_sync: false, has_custom_config: false,
+      job_counts: {queued: 0, running: 0, stopping: 0, done: 0, failed: 0, verify: 0},
+      active_leases: 0, warm_cards_count: 0, warm_cards: [], manual_online: [], adoptable_sessions: [],
+      waiting: [], waiting_total: 0, balance: null, rate: null, active: null, updated: null,
+      cu_summary: {total_cu: 0, by_user: {}, rows: []}, lots: [], subscription: null, expire_at: null,
+      provider_online: false, provider_status: "stale", provider_frozen: false, lease_frozen: false,
+      drive_share_protocol: 0, drive_setup_code: "upgrade_required", drive_share_ready: false,
+      provider_info: {online: false, reconciled: false, last_seen: null, configured: false, drive_share_protocol: 0},
+      grab_progress: {active: false, tasks: []}, grab_attention: null, pending_invites_count: 0,
+    };
+    const sharedBoss = {
+      ...structuredClone(ovSnap.colab_pools[0]),
+      pool_id: "colab:boss", owner: "boss", label: "Boss 共享池",
+      is_owner: false, shared: true, members: ["boss", "zoe"],
+      concurrency_mode: "auto", max_concurrent: 2, effective_cap: 2,
+      balance: 60, rate: 0,
+      member_stats: [{user: "boss", role: "owner", cu_total: 12, running: 0, queued: 0}, {user: "zoe", role: "member", cu_total: 0, running: 0, queued: 0}],
+      cu_summary: {total_cu: 12, by_user: {boss: 12}, rows: []},
+      waiting: [], waiting_total: 0, warm_cards: [], warm_cards_count: 0,
+      my_drive: {state: "shared", folder_id: "fld-zoe-b", webViewLink: "https://drive.google.com/drive/folders/fld-zoe-b"},
+    };
+    const sharedAmy = {
+      ...structuredClone(sharedBoss),
+      pool_id: "colab:amy", owner: "amy", label: "Amy 共享池",
+      members: ["amy", "zoe"], max_concurrent: 3, effective_cap: 3, balance: 40,
+      member_stats: [{user: "amy", role: "owner", cu_total: 5, running: 0, queued: 0}, {user: "zoe", role: "member", cu_total: 2, running: 0, queued: 0}],
+      cu_summary: {total_cu: 7, by_user: {amy: 5, zoe: 2}, rows: []},
+      my_drive: {state: "shared", folder_id: "fld-zoe-a", webViewLink: "https://drive.google.com/drive/folders/fld-zoe-a"},
+    };
+
+    // 1 + 3. 已入池成员 + 未激活个人空壳池（shellZoe 排首位）：首屏只出真实共享池、不计空壳容量、底部收口折叠接入入口，且同卡去重双蓝色主按钮
+    const snapOneReal = {
+      ...structuredClone(ovSnap),
+      hosts: [], projects: [], pool: null, fleet: null,
+      colab_pools: [structuredClone(shellZoe), structuredClone(sharedBoss)],
+      colab_invitation_count: 0, _colab_invitations: [],
+    };
+    const CMem = mkCtx(ovSrc, structuredClone(snapOneReal), {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(snapOneReal)};
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(snapOneReal.colab_pools), invitations: []})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: zoeMe});
+    CMem.RR = RR;
+    page(CMem, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    ok(run(CMem, 'colabIsUnactivatedShell(D.colab_pools[0], [])') === true, "未激活个人空壳池应被 colabIsUnactivatedShell 识别");
+    ok(run(CMem, 'colabIsUnactivatedShell(D.colab_pools[1], [])') === false, "他人共享池绝不能判为空壳池");
+    ok(run(CMem, 'colabIsUnactivatedShell(D.colab_pools[0], [{host: {id: "h1"}, wc: null, id: "h1"}])') === false, "有活跃主机时不误判为空壳池");
+    ok(run(CMem, 'colabIsUnactivatedShell({...D.colab_pools[0], has_custom_config: true}, [])') === false, "保存过自定义配置的个人池不误判为空壳池");
+
+    const hOneReal = el(CMem, "view").innerHTML;
+    clean(hOneReal, "#1248 已入池成员屏蔽未激活空壳池");
+    has(hOneReal, 'data-colab-pool="colab:boss"', "真实共享池应置顶渲染");
+    ok(!hOneReal.includes('data-colab-pool="colab:zoe"'), "未激活空壳个人池绝不得渲染为池卡霸占首屏");
+    ok(!hOneReal.includes("池主上手进度") && !hOneReal.includes("待升级供给端"), "已入池成员首屏不得被未激活空壳的池主进度或待升级标签干扰");
+    ok(!hOneReal.includes("pool-multi-bar"), "仅 1 个真实池时不得因未激活空壳而渲染多池汇总条");
+    has(hOneReal, 'data-colab-shell-teaser="colab:zoe" data-expanded="0"', "底部应渲染默认收起的轻巧接入入口");
+    has(hOneReal, "想把自己的 Colab 也接进看板？");
+    has(hOneReal, "展开接入步骤 ▾");
+    ok(hOneReal.indexOf('data-colab-pool="colab:boss"') < hOneReal.indexOf('data-colab-shell-teaser="colab:zoe"'), "接入自己 Colab 折叠条必须位于所有真实池卡之后");
+
+    // 3. 成员清单展示且步骤 3 未完成时，全卡仅出现 1 个「复制给 AI 使用此池」主按钮（顶栏 .colab-top-acts 不重复渲染）
+    const bossActs0 = hOneReal.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/)?.[1] || "";
+    ok(!bossActs0.includes("复制给 AI 使用此池"), "成员上手清单步骤 3 展示主按钮时，池卡顶栏不得重复渲染同名蓝色主按钮：" + bossActs0);
+    const aiBtnCnt0 = (hOneReal.match(/复制给 AI 使用此池/g) || []).length;
+    ok(aiBtnCnt0 === 1, `成员上手清单未完成时整卡应恰有 1 个「复制给 AI 使用此池」主按钮，实际 ${aiBtnCnt0}`);
+    const aiAttrCnt0 = (hOneReal.match(/data-colab-member-ai="colab:boss"/g) || []).length;
+    ok(aiAttrCnt0 === 1, `整卡 data-colab-member-ai 应恰有 1 处，实际 ${aiAttrCnt0}`);
+
+    // 成员跑过首单清单自动收起后，池卡顶栏恢复「复制给 AI 使用此池」主按钮
+    run(CMem, 'D.colab_pools[1].member_stats[1].cu_total = 1.5; render(false);');
+    const hDoneMem = el(CMem, "view").innerHTML;
+    ok(!hDoneMem.includes('data-colab-checklist="member"'), "成员跑过首单后清单应收起");
+    const bossActsDone = hDoneMem.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/)?.[1] || "";
+    has(bossActsDone, "复制给 AI 使用此池", "清单收起后池卡顶栏必须恢复「复制给 AI 使用此池」主按钮");
+    ok((hDoneMem.match(/复制给 AI 使用此池/g) || []).length === 1, "清单收起后整卡仍恰有 1 个「复制给 AI 使用此池」按钮");
+
+    // 展开/收起底部「接入自己的 Colab」同源 4 步清单
+    run(CMem, 'colabPoolAct("shell-guide-toggle")');
+    const hTeaserOpen = el(CMem, "view").innerHTML;
+    clean(hTeaserOpen, "#1248 展开底部接入自己 Colab 步骤");
+    has(hTeaserOpen, 'data-colab-shell-teaser="colab:zoe" data-expanded="1"');
+    has(hTeaserOpen, 'data-colab-shell-steps="colab:zoe"');
+    has(hTeaserOpen, "复制给 AI 自动接入");
+    has(hTeaserOpen, "收起步骤 ▴");
+    run(CMem, 'colabPoolAct("shell-guide-toggle")');
+    ok(!el(CMem, "view").innerHTML.includes('data-colab-shell-steps="colab:zoe"'), "再次点击应收起底部接入步骤");
+
+    // 2. 多池（2 个真实池 + 1 个未激活空壳）：汇总条只统计真实池（2 池、总上限 2+3=5），并附轻量池锚点芯片跳转
+    run(CMem, `D.colab_pools.push(${JSON.stringify(sharedAmy)}); render(false);`);
+    const hMulti = el(CMem, "view").innerHTML;
+    clean(hMulti, "#1248 多池汇总条与池锚点跳转");
+    has(hMulti, "共 2 个 Colab 池", "多池汇总条池数必须排除未激活空壳池");
+    has(hMulti, "活跃 <b>0/5</b> 张", "多池总上限必须仅统计真实池 2+3=5（排除空壳默认 5 张）");
+    has(hMulti, "余额合计 <b>100.0 CU</b>", "多池余额合计应为 60+40=100 CU");
+    has(hMulti, 'class="pool-multi-jumps"');
+    has(hMulti, 'data-cp-act="jump-pool" data-cpid="colab:boss"');
+    has(hMulti, 'data-cp-act="jump-pool" data-cpid="colab:amy"');
+    ok(!hMulti.includes('data-cp-act="jump-pool" data-cpid="colab:zoe"'), "未激活空壳池不得出现在多池锚点里");
+    const jumped = run(CMem, `(() => {
+      let scrolled = null;
+      const origQsa = document.querySelectorAll;
+      document.querySelectorAll = sel => sel === "[data-colab-pool]"
+        ? [{getAttribute: k => k === "data-colab-pool" ? "colab:amy" : null, scrollIntoView: o => { scrolled = o; }}]
+        : [];
+      try { colabPoolAct("jump-pool", {cpid: "colab:amy"}); return scrolled; }
+      finally { document.querySelectorAll = origQsa; }
+    })()`);
+    ok(jumped && jumped.behavior === "smooth", "点击多池锚点应平滑滚动到对应池卡：" + JSON.stringify(jumped));
+
+    // 7a. 池卡副行使用 .colab-pool-sub（display:block 消除 flex gap 空白）
+    has(hMulti, 'class="pool-top-sub colab-pool-sub sm mut"', "Colab 池卡副行应挂 .colab-pool-sub 消除异常空白");
+
+    // 4 + 5 + 6. 抽屉反馈条防背景重复、返回设置不截断、术语待接受与池主行无未设邮箱
+    const bossMe = {...ADMIN_ME, name: "boss", account: true};
+    const editSnap = structuredClone(ovSnap);
+    editSnap._colab_members = {
+      "colab:boss": {
+        active: [
+          {user: "boss", role: "owner", google_email: null, drive_share: null},
+          {user: "amy", role: "member", google_email: "amy@example.test", drive_share: {state: "shared"}},
+          {user: "bob", role: "member", google_email: null, drive_share: {state: "needs_email"}},
+        ],
+        pending: [{user: "helen", invite_id: "inv-801", invited_at: now - 120, status: "pending"}],
+        revocations: [],
+      },
+    };
+    const CBoss = mkCtx(ovSrc, editSnap, {hash: "#/colab", filename: "overview.js", fetch: async (u, o) => {
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(editSnap)};
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(editSnap.colab_pools), invitations: []})};
+      if (u.endsWith("/host")) return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [], grab: {tasks: [], history: [], settings: {min_s: 30, max_s: 300, min_min: 0.5, max_min: 5, default_wait_h: null}}})};
+      if (u.endsWith("/members")) return {ok: true, status: 200, json: async () => structuredClone(editSnap._colab_members["colab:boss"])};
+      if (u.endsWith("/config") && o?.method === "POST") return {ok: true, status: 200, json: async () => ({ok: true})};
+      if (u.endsWith("/grab/settings") && o?.method === "POST") return {ok: true, status: 200, json: async () => ({ok: true})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: bossMe});
+    CBoss.RR = RR;
+    page(CBoss, "#/colab");
+    run(CBoss, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 25));
+    const hEditDrw = el(CBoss, "drwp").innerHTML;
+    clean(hEditDrw, "#1248 池主编辑抽屉术语与池主行");
+    has(hEditDrw, "待接受邀请");
+    has(hEditDrw, ">待接受<");
+    has(hEditDrw, "待接受 1");
+    has(hEditDrw, "已发出待接受邀请的账号已锁定");
+    ok(!hEditDrw.includes("待确认"), "池主编辑抽屉成员与邀请区不得残留「待确认」术语");
+    ok(run(CBoss, 'colabInviteLockedBadges(CED).helen') === "待接受", "邀请选择器锁定标签应统一为「待接受」");
+    const ownerRow = hEditDrw.match(/data-colab-active-member="boss"[\s\S]*?<\/div>\s*<\/div>/)?.[0] || "";
+    has(ownerRow, "池主", "池主正式成员行应展示池主标签");
+    ok(!ownerRow.includes("未设邮箱"), "池主正式成员行不得显示误导性的「未设邮箱」：" + ownerRow);
+    const bobRow = hEditDrw.match(/data-colab-active-member="bob"[\s\S]*?<\/div>\s*<\/div>/)?.[0] || "";
+    has(bobRow, "未设邮箱", "非池主无邮箱成员行仍应如实显示「未设邮箱」");
+
+    // 4. 在编辑抽屉保存配置：抽屉内展示反馈条，但背景主页面 #view 不重复渲染 .rn-state；关闭抽屉后背景正常展示
+    run(CBoss, 'CED.form.label = "Boss 新名";');
+    await run(CBoss, 'colabEditAct("save")');
+    await new Promise(r => setTimeout(r, 15));
+    has(el(CBoss, "drwp").innerHTML, "已保存 Colab 池配置", "编辑抽屉内部应展示保存反馈");
+    ok(!el(CBoss, "view").innerHTML.includes("已保存 Colab 池配置"), "抽屉打开且已展示反馈条时，背景主页面不得重复渲染同一条操作提示");
+    run(CBoss, 'closeDrw()');
+    has(el(CBoss, "view").innerHTML, "已保存 Colab 池配置", "关闭抽屉后主页面应正常展示有效反馈条");
+
+    // 5. 从编辑池抽屉跳进抢卡设置抽屉：左上角返回按钮为简洁「返回设置」（不截断），且保存抢卡设置同样不双条反馈
+    run(CBoss, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    run(CBoss, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 20));
+    ok(run(CBoss, 'dBackLabel("#/colab/edit/colab%3Aboss")') === "设置", "编辑 Colab 池抽屉的返回标签应为简洁的「设置」");
+    const hGrabDrw = el(CBoss, "drwp").innerHTML;
+    clean(hGrabDrw, "#1248 抢卡抽屉返回设置");
+    has(hGrabDrw, ">返回设置<", "抢卡设置抽屉左上角应显示完整「返回设置」");
+    ok(!hGrabDrw.includes("返回编辑 Colab"), "抢卡设置抽屉不得再出现过长截断的「返回编辑 Colab...」");
+    await run(CBoss, 'colabGrabAct("save-cfg", "")');
+    await new Promise(r => setTimeout(r, 15));
+    has(el(CBoss, "drwp").innerHTML, "已保存自动抢卡巡检节奏");
+    ok(!el(CBoss, "view").innerHTML.includes("已更新自动抢卡巡检节奏"), "抢卡抽屉展示反馈条时，背景主页面不得重复渲染 CMSG");
+
+    // 6 + 7b + 7c. 零池文案、无障碍命名与就地保存邮箱后同行绿字轻提示（无全宽灰底 .rn-state 大条）
+    const zeroOnlySnap = {...structuredClone(snapOneReal), colab_pools: [structuredClone(shellZoe)]};
+    let zoeGe = null;
+    const CZero = mkCtx(ovSrc, zeroOnlySnap, {hash: "#/colab", filename: "overview.js", fetch: async (u, o) => {
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(zeroOnlySnap)};
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [structuredClone(shellZoe)], invitations: []})};
+      if (u === "api/account/google-email" && o?.method === "POST") {
+        zoeGe = JSON.parse(o.body || "{}").google_email || null;
+        return {ok: true, status: 200, json: async () => ({ok: true, google_email: zoeGe, revision: 1, affected_pools: 0})};
+      }
+      if (u === "api/account/google-email") return {ok: true, status: 200, json: async () => ({ok: true, google_email: zoeGe, revision: zoeGe ? 1 : 0})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: zoeMe});
+    CZero.RR = RR;
+    page(CZero, "#/colab");
+    await new Promise(r => setTimeout(r, 15));
+    const hZeroCards = el(CZero, "view").innerHTML;
+    has(hZeroCards, 'aria-label="用别人共享的 Colab（展开或收起步骤）"');
+    has(hZeroCards, 'aria-label="接入自己的 Colab（展开或收起步骤）"');
+    run(CZero, 'colabPoolAct("guide-role", {role: "member"})');
+    const hZeroMem = el(CZero, "view").innerHTML;
+    has(hZeroMem, "入池后自动同步进度");
+    has(hZeroMem, "请池主在池「设置」里邀请你");
+    ok(!hZeroMem.includes("入池后自动切入池卡继续打勾") && !hZeroMem.includes("请这人在池「设置」里邀请你"), "零池成员步骤文案不得残留生硬旧表述");
+    run(CZero, 'colabGuideEmailInput({dataset: {colabGeIn: "guide"}, value: "zoe@example.test"})');
+    await run(CZero, 'colabGuideEmailSave("guide")');
+    await new Promise(r => setTimeout(r, 15));
+    const hGeSaved = el(CZero, "view").innerHTML;
+    has(hGeSaved, 'class="colab-ge-saved sm">已保存</span>', "就地保存邮箱后应在徽章同行右侧轻巧显示绿字「已保存」");
+    ok(!hGeSaved.includes('<div class="rn-state">已保存 Google 邮箱</div>'), "已绑定态不得再渲染占满全宽的灰底「已保存 Google 邮箱」大条");
+
+    // 8. 供给端告警条标题与状态胶囊绝不复读（全分支校验）
+    const bannerCases = [
+      ["rescuing", {pool_id: "colab:p1", is_owner: true, provider_online: false, provider_frozen: true, supply_alert: "rescuing", rescue_count: 1, rescue_until: now + 600}],
+      ["release_unconfirmed", {pool_id: "colab:p2", is_owner: true, provider_online: true, supply_alert: "release_unconfirmed", managed_unconfirmed: 1}],
+      ["offline_risk", {pool_id: "colab:p3", is_owner: true, provider_online: false, provider_frozen: true, supply_alert: "offline", managed_unconfirmed: 2}],
+      ["reconciling", {pool_id: "colab:p4", is_owner: true, provider_online: false, provider_status: "reconciling", supply_alert: "reconciling"}],
+      ["offline_frozen_owner", {pool_id: "colab:p5", is_owner: true, provider_online: false, provider_frozen: true, managed_unconfirmed: 0}],
+      ["offline_frozen_member", {pool_id: "colab:p6", is_owner: false, provider_online: false, provider_frozen: true}],
+      ["stale", {pool_id: "colab:p7", is_owner: true, provider_online: false, provider_status: "stale", provider_info: {configured: true, last_seen: now - 150}}],
+      ["offline_member", {pool_id: "colab:p8", is_owner: false, provider_online: false, provider_status: "offline", provider_info: {configured: true, last_seen: now - 200}}],
+    ];
+    for (const [name, pCase] of bannerCases) {
+      const bh = run(CBoss, `colabSupplyBanner(${JSON.stringify(pCase)}, ${now})`);
+      const m = bh.match(/<div class="colab-supply-hd">\s*<b>([^<]+)<\/b>\s*<span class="badge [^"]+">([^<]+)<\/span>/);
+      ok(!!m, `${name} 应渲染供给告警横幅头：${bh}`);
+      const [, titleTxt, badgeTxt] = m;
+      ok(titleTxt !== badgeTxt && !titleTxt.includes(badgeTxt) && !badgeTxt.includes(titleTxt),
+        `${name} 横幅标题「${titleTxt}」与状态胶囊「${badgeTxt}」不得复读`);
+    }
+
+    // CSS 回归检查
+    const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(ovCss, ".colab-pool-sub { display: block;");
+    has(ovCss, ".colab-ge-saved { color: var(--ok);");
+    has(ovCss, ".pool-multi-jumps {");
+    has(ovCss, ".colab-shell-teaser {");
   });
 };

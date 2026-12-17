@@ -22,6 +22,8 @@ let COLAB_GRAB_CLOCK = null;
 const COLAB_LIVE = {user: null, invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null, snapCount: null};
 /** 零池双路径引导卡当前展开的角色（null=默认收起，"member"|"owner"=展开对应分步骤清单）。 @type {"member" | "owner" | null} */
 let COLAB_GUIDE_ROLE = null;
+/** 已入池用户页面底部「接入自己的 Colab」折叠入口展开态（默认收起，随 colabClearSensitive 重置）。 */
+let COLAB_SHELL_GUIDE_OPEN = false;
 /** 就地 Google 邮箱微表单状态（供零池引导卡与池内成员清单共用，退登/切号随 colabClearSensitive 清空）。 @type {{editingKey: string | null, drafts: Record<string, string>, touched: Record<string, boolean>}} */
 const COLAB_GE_INLINE = {editingKey: null, drafts: {}, touched: {}};
 
@@ -204,6 +206,7 @@ function colabClearSensitive() {
   COLAB_LIVE.busyKey = null;
   COLAB_LIVE.snapCount = null;
   COLAB_GUIDE_ROLE = null;
+  COLAB_SHELL_GUIDE_OPEN = false;
   COLAB_GE_INLINE.editingKey = null;
   COLAB_GE_INLINE.drafts = {};
   COLAB_GE_INLINE.touched = {};
@@ -466,6 +469,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
     kind: "ok",
     level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("ok"),
     label: "本机供给端在线",
+    bannerBadge: "",
     title: "本机供给端在线",
     message: "",
     extra: "",
@@ -518,6 +522,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
       kind: "release_unconfirmed",
       level: "bad",
       label: "释放待确认",
+      bannerBadge: "计费风险",
       title: "实例释放尚未确认，仍可能计费",
       message: msg,
       extra: extraParts.join("；"),
@@ -540,6 +545,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
       kind: "offline_risk",
       level: "bad",
       label: "供给端离线",
+      bannerBadge: "计费风险",
       title: "供给端离线超过 3 分钟",
       message: `仍有 ${managedUnconfirmed} 张托管卡可能计费，已暂停新派单。恢复供给端连接后会自动核对。`,
       extra: offExtra.join("；"),
@@ -570,6 +576,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
       kind: "reconciling",
       level: "warn",
       label: "正在核对会话",
+      bannerBadge: "核对中",
       title: "供给端已重新连接，正在核对会话",
       message: isOwner
         ? "完成会话核对后会自动恢复新派单，期间暂停新申请。"
@@ -585,6 +592,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
       kind: "offline_frozen",
       level: "warn",
       label: isOwner ? "供给端离线（已冻结）" : "供给端暂时离线",
+      bannerBadge: isOwner ? "已自动冻结" : "暂停派单",
       title: isOwner ? "供给端离线超过 3 分钟" : "供给端暂时离线",
       message: isOwner
         ? "当前无计费中托管卡，已自动冻结新派单；恢复供给端连接并核对后自动解除。"
@@ -600,6 +608,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
       kind: "stale",
       level: "warn",
       label: "连接短暂异常",
+      bannerBadge: "暂缓派单",
       title: "供给端连接短暂异常",
       message: isOwner
         ? "已暂缓新派单，正在等待供给端恢复连接；在跑任务不受影响。"
@@ -616,6 +625,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
         kind: "offline_member",
         level: "warn",
         label: "供给端暂时离线",
+        bannerBadge: "暂停派单",
         title: "供给端暂时离线",
         message: "新任务暂停派发，当前排队记录已保留。",
         attention: false,
@@ -647,6 +657,7 @@ function colabSupplyBanner(pool, now = (D?.generated || Date.now() / 1000), opts
   const sm = colabSupplyMeta(pool, now);
   if (!sm.showBanner) return "";
   const badgeCls = sm.level === "bad" ? "b-bad" : "b-warn";
+  const badgeTxt = sm.bannerBadge || sm.label;
   const cdHtml = sm.kind === "rescuing" && sm.until != null
     ? `<span class="colab-supply-cd sm num" data-cgrab-cd="${esc(String(sm.until))}" data-cgrab-lbl="剩余抢救">${esc(colabGrabCountdownText("剩余抢救", sm.until, now))}</span>`
     : "";
@@ -654,7 +665,7 @@ function colabSupplyBanner(pool, now = (D?.generated || Date.now() / 1000), opts
   return `<div class="colab-supply-banner is-${sm.level}" data-colab-supply="${esc(pool?.pool_id || "")}" data-supply-kind="${esc(sm.kind)}">
     <div class="colab-supply-hd">
       <b>${esc(sm.title)}</b>
-      <span class="badge ${badgeCls} tag-sm">${esc(sm.label)}</span>
+      <span class="badge ${badgeCls} tag-sm">${esc(badgeTxt)}</span>
       ${helpTip("colab_guard")}
       ${cdHtml}
     </div>
@@ -2709,6 +2720,18 @@ function colabPoolIsUsable(p) {
 }
 
 /**
+ * 判定 Colab 池是否为后端为当前用户预建、尚未激活的个人空壳池（唯一实现，供 #/colab 零池分流与多池空壳屏蔽共用）。
+ * 复用 colabPoolIsUsable，并附加 liveEntries 兜底确保有活跃会话时不误判。
+ * @param {any} p
+ * @param {Array<{host: any, wc: any, id: string}>} [liveEntries]
+ */
+function colabIsUnactivatedShell(p, liveEntries = []) {
+  if (!p || !p.is_owner) return false;
+  if (Array.isArray(liveEntries) && liveEntries.length > 0) return false;
+  return !colabPoolIsUsable(p);
+}
+
+/**
  * 判定 Colab 池是否已有使用记录（用于池主 4 步上手清单第 4 步自动打勾与收起）。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
@@ -2797,13 +2820,21 @@ function colabInlineGoogleEmail(scopeKey, opts = {}) {
     : "";
   const needAttr = opts.needEmailPid ? ` data-colab-need-email="${esc(opts.needEmailPid)}"` : "";
   if (knownGe && !isEditing) {
+    const savedMsg = typeof ACC !== "undefined" && ACC.msg?.k === msgKey ? String(ACC.msg.m || "") : "";
+    const savedInline = savedMsg
+      ? `<span class="colab-ge-saved sm">${esc(/同步更新/.test(savedMsg) ? "已保存，正在同步目录" : "已保存")}</span>`
+      : "";
+    const errInline = typeof ACC !== "undefined" && ACC.err?.k === msgKey
+      ? `<div class="rn-err">${esc(ACC.err.m)}</div>`
+      : "";
     return `<div class="colab-ge-wrap" data-colab-ge-box="${esc(scopeKey)}" data-colab-ge-state="bound"${needAttr}>
       <div class="colab-ge-bound">
         <span class="colab-ge-pill"><span class="colab-ge-dot" aria-hidden="true"></span>已绑定 <code class="sm">${esc(knownGe)}</code></span>
         ${opts.boundText ? `<span class="sm mut">${esc(opts.boundText)}</span>` : ""}
         <button type="button" class="btn mini-btn" data-cp-act="ge-edit" data-ge-key="${esc(scopeKey)}"${!canWrite || busy ? " disabled" : ""}${!canWrite ? ` ${tip("离线预览为只读，在线看板可直接修改")}` : ""}>修改</button>
+        ${savedInline}
       </div>
-      ${lineHtml}
+      ${errInline}
     </div>`;
   }
   const draftVal = COLAB_GE_INLINE.touched[scopeKey]
@@ -2884,7 +2915,7 @@ function colabOwnerSteps(pid, p, opts = {}) {
         : `个人池 <code>${esc(pid)}</code> 将在接通本机供给端后自动创建并激活，无需手动建池。`)
     : `已创建 <code>${esc(pid)}</code>，可随时在「设置」调整卡型顺位与上限。`;
 
-  const s2Label = isEmptyGuide ? "复制给 AI 自动接入" : "复制给 AI 自动配好";
+  const s2Label = "复制给 AI 自动接入";
   const s2Acts = step2Ok
     ? ""
     : `<button type="button" class="btn pri mini-btn" data-copy="${esc(ownerPrompt)}">${s2Label}</button>`;
@@ -2988,7 +3019,7 @@ function colabEmptyGuide(pid, shellPool = null) {
           ? (step1Ok
               ? `你已有 <b>${invCnt}</b> 份待接受邀请，点上方「接受邀请」即可加入并自动共享个人目录。`
               : "在页面顶部「待接受的 Colab 池邀请」点「接受邀请」并确认邮箱，即可立即获得算力资格。")
-          : "告知池主你的看板账号名，请这人在池「设置」里邀请你；收到邀请后会出现在本页顶部。",
+          : "告知池主你的看板账号名，请池主在池「设置」里邀请你；收到邀请后会出现在本页顶部。",
         acts: invCnt > 0 && step1Ok
           ? `<button type="button" class="btn pri mini-btn" data-cp-act="focus-invites">去上方接受邀请 ↑</button>`
           : "",
@@ -3008,7 +3039,7 @@ function colabEmptyGuide(pid, shellPool = null) {
         <b class="colab-guide-panel-title">用别人共享的 Colab</b>
         <span class="sm mut num">${doneN} / 3</span>
         <span class="sp"></span>
-        <span class="sm mut colab-guide-panel-hint">入池后自动切入池卡继续打勾</span>
+        <span class="sm mut colab-guide-panel-hint">入池后自动同步进度</span>
         <button type="button" class="btn mini-btn" data-cp-act="guide-role" data-role="none">收起</button>
       </div>
       ${colabRenderSteps(memSteps)}
@@ -3035,7 +3066,7 @@ function colabEmptyGuide(pid, shellPool = null) {
       <span class="sm mut colab-empty-sub">选一种方式点开查看步骤（两种方式互不冲突）</span>
     </div>
     <div class="colab-role-grid">
-      <button type="button" class="colab-role-card${memOpen ? " is-active" : ""}" data-colab-role="member" data-cp-act="guide-role" data-role="member" aria-expanded="${memOpen}">
+      <button type="button" class="colab-role-card${memOpen ? " is-active" : ""}" data-colab-role="member" data-cp-act="guide-role" data-role="member" aria-expanded="${memOpen}" aria-label="用别人共享的 Colab（展开或收起步骤）">
         <span class="colab-role-top">
           <span class="colab-role-ico" aria-hidden="true">${icon("users")}</span>
           ${memMeta}
@@ -3054,7 +3085,7 @@ function colabEmptyGuide(pid, shellPool = null) {
           <span class="colab-role-act">${memOpen ? "收起步骤 ▴" : "展开步骤 ▾"}</span>
         </span>
       </button>
-      <button type="button" class="colab-role-card${ownOpen ? " is-active" : ""}" data-colab-role="owner" data-cp-act="guide-role" data-role="owner" aria-expanded="${ownOpen}">
+      <button type="button" class="colab-role-card${ownOpen ? " is-active" : ""}" data-colab-role="owner" data-cp-act="guide-role" data-role="owner" aria-expanded="${ownOpen}" aria-label="接入自己的 Colab（展开或收起步骤）">
         <span class="colab-role-top">
           <span class="colab-role-ico" aria-hidden="true">${icon("cloud")}</span>
           ${ownMeta}
@@ -3075,6 +3106,27 @@ function colabEmptyGuide(pid, shellPool = null) {
       </button>
     </div>
     ${panelHtml}
+  </section>`;
+}
+
+/**
+ * 已入池用户的底部轻巧折叠入口：屏蔽未激活个人空壳大卡后，仍提供同源 4 步接入自己 Colab 的收口入口。
+ * @param {any} shellPool
+ */
+function colabShellTeaserSec(shellPool) {
+  if (!shellPool) return "";
+  const pid = shellPool.pool_id || `colab:${shellPool.owner || ME?.name || "me"}`;
+  const open = !!COLAB_SHELL_GUIDE_OPEN;
+  const own = open ? colabOwnerSteps(pid, shellPool, {isEmptyGuide: true}) : null;
+  return `<section class="card colab-shell-teaser" data-colab-shell-teaser="${esc(pid)}" data-expanded="${open ? "1" : "0"}">
+    <div class="chd wrap colab-shell-teaser-hd">
+      <span class="colab-shell-teaser-ico" aria-hidden="true">${icon("cloud")}</span>
+      <b>想把自己的 Colab 也接进看板？</b>
+      <span class="sm mut">已预留 <code>${esc(pid)}</code>，接通本机供给端后即可自用或邀队友共享</span>
+      <span class="sp"></span>
+      <button type="button" class="btn mini-btn" data-cp-act="shell-guide-toggle" aria-expanded="${open}">${open ? "收起步骤 ▴" : "展开接入步骤 ▾"}</button>
+    </div>
+    ${open && own ? `<div class="colab-shell-teaser-body" data-colab-shell-steps="${esc(pid)}">${colabRenderSteps(own.steps)}</div>` : ""}
   </section>`;
 }
 
@@ -3158,7 +3210,7 @@ function colabMemberChecklistSec(p, liveEntries) {
     : "复制一句发给实验 AI，即可自动推轻量代码、排队并在结束后取回结果。";
   const s3Acts = step3Ok
     ? ""
-    : `<button type="button" class="btn ${step1Ok ? "pri " : ""}mini-btn" data-copy="${esc(colabMemberOnboardPrompt(p))}">复制给 AI 使用此池</button>`;
+    : `<button type="button" class="btn ${step1Ok ? "pri " : ""}mini-btn" data-copy="${esc(colabMemberOnboardPrompt(p))}" data-colab-member-ai="${esc(pid)}">复制给 AI 使用此池</button>`;
 
   const steps = [
     {n: 1, ok: step1Ok, title: "确认 Google 邮箱入池", desc: esc(s1Desc), acts: "", extra: s1Extra},
@@ -3176,10 +3228,12 @@ function colabMemberChecklistSec(p, liveEntries) {
 }
 
 /**
- * 池卡顶栏操作区唯一渲染（严格克制：池主「设置 + 更多 ▾」，成员「复制给 AI 使用此池 + 更多 ▾」）。
+ * 池卡顶栏操作区唯一渲染（严格克制：池主「设置 + 更多 ▾」，成员「复制给 AI 使用此池 + 更多 ▾」；
+ * 若成员上手清单正在展示且步骤 3 已提供同名主按钮，则隐去顶栏重复按钮避免同卡双蓝色主 CTA 打架）。
  * @param {any} p
+ * @param {{hideMemberAi?: boolean}} [opts]
  */
-function colabPoolHeaderActs(p) {
+function colabPoolHeaderActs(p, opts = {}) {
   const shared = colabIsShared(p);
   const pid = p.pool_id;
   if (p.is_owner) {
@@ -3240,6 +3294,7 @@ function colabPoolHeaderActs(p) {
     items,
     {subPops},
   );
+  if (opts.hideMemberAi) return moreBtn;
   return `<button type="button" class="btn mini-btn pri" data-copy="${esc(colabMemberOnboardPrompt(p))}" data-colab-member-ai="${esc(pid)}">复制给 AI 使用此池</button>${moreBtn}`;
 }
 
@@ -3545,8 +3600,13 @@ function colabPoolCard(p, hostsById, now) {
   const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
   const balTxt = p.balance != null ? `剩 ${g1(p.balance)} CU` : "未同步 CU";
   const rateTxt = !stale && p.rate != null && p.rate > 0 ? ` · ${g1(p.rate)}/h` : (stale ? " · 数据已过时" : "");
+  // 分角色实时分步上手清单（全完/跑过首单自动收起；展示时合并云盘与供给引导，杜绝重复条与双蓝色主按钮）
+  const checklistHtml = p.is_owner
+    ? colabOwnerChecklistSec(p, liveEntries, now)
+    : colabMemberChecklistSec(p, liveEntries);
+  const hideMemberAi = !p.is_owner && !!checklistHtml && !colabMemberHasActivity(p, liveEntries);
   const topRightStat = `${balTxt}${rateTxt} · 活跃 ${liveEntries.length} / ${effCap} 张`;
-  const topActsHtml = colabPoolHeaderActs(p);
+  const topActsHtml = colabPoolHeaderActs(p, {hideMemberAi});
 
   const sm = colabSupplyMeta(p, now);
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
@@ -3563,14 +3623,10 @@ function colabPoolCard(p, hostsById, now) {
   if (sm.upgradeHint && p.is_owner) subParts.push(`<span class="colab-exp-warn">${esc(sm.upgradeHint)}</span>`);
   if (stale) subParts.push(p.provider_online ? `余额数据已过时` : `数据已过时 · 运行 <code>labmon colab sync</code> 刷新`);
   if (exp) subParts.push(`<span class="colab-exp-${esc(exp.level || "ok")}">${esc(exp.text)}</span>`);
-  const subHtml = `<div class="pool-top-sub sm mut">${subParts.join(" · ")}</div>`;
+  const subHtml = `<div class="pool-top-sub colab-pool-sub sm mut">${subParts.join(" · ")}</div>`;
 
   // 供给健康 / 离线冻结 / 结果抢救高优横幅（优先级高于普通冷却与抢卡面板）
   const supplyBannerHtml = colabSupplyBanner(p, now, {surface: "card"});
-  // 分角色实时分步上手清单（全完/跑过首单自动收起；展示时合并云盘与供给引导，杜绝重复条）
-  const checklistHtml = p.is_owner
-    ? colabOwnerChecklistSec(p, liveEntries, now)
-    : colabMemberChecklistSec(p, liveEntries);
   const driveStripHtml = checklistHtml
     ? ""
     : (p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p));
@@ -3607,7 +3663,7 @@ function colabPoolCard(p, hostsById, now) {
   </div>`;
 }
 
-/** 顶层一级页 #/colab（顶部展示待接受邀请；零池清晰分流；单池直出主卡；多池复用 .pool-multi-bar 汇总条）。 */
+/** 顶层一级页 #/colab（顶部展示待接受邀请；零池清晰分流；已入池时屏蔽未激活空壳个人池并在底部提供折叠接入入口；多池复用 .pool-multi-bar 汇总条与池锚点）。 */
 function colabPage() {
   colabHistClear();
   if (LIVE && ME?.name) colabEnsureLive(false);
@@ -3616,10 +3672,22 @@ function colabPage() {
   /** @type {Map<string, any>} */
   const hostsById = new Map();
   for (const h of /** @type {any[]} */ (D.hosts || [])) hostsById.set(h.id, h);
-  const msg = CMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
+  const curDrw = route().drw;
+  const hideBgMsg = (curDrw?.k === "colabedit" && !!(CED?.note || CED?.err))
+    || (curDrw?.k === "colabgrab" && !!(CGRAB?.note || CGRAB?.err));
+  const msg = CMSG && !hideBgMsg ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
   const invSec = colabInvitationsSec();
-  const shellPool = pools.length === 1 && !colabPoolIsUsable(pools[0]) ? pools[0] : null;
-  if (!pools.length || shellPool) {
+  /** @type {any[]} */
+  const realPools = [];
+  /** @type {any[]} */
+  const shellPools = [];
+  for (const p of pools) {
+    const liveEntries = colabPoolLiveEntries(p, hostsById);
+    if (colabIsUnactivatedShell(p, liveEntries)) shellPools.push(p);
+    else realPools.push(p);
+  }
+  const shellPool = shellPools[0] || null;
+  if (!realPools.length) {
     colabGrabClockStop();
     if (LIVE && ME?.account && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
       accLoad("googleEmail");
@@ -3629,20 +3697,24 @@ function colabPage() {
     return msg + invSec + colabEmptyGuide(pid, shellPool);
   }
   let s = msg + invSec;
-  if (pools.some(p => !!p?.is_owner && colabIsShared(p))) {
+  if (realPools.some(p => !!p?.is_owner && colabIsShared(p))) {
     s += pushRecommendBanner({
       scene: "colab_shared_owner",
       reason: "你开启了多人共享 Colab 池；配置手机推送后，供给端离线、实例异常释卡或抢卡需人工恢复时会第一时间通知你。",
     });
   }
-  if (pools.length > 1) {
-    const totSlots = pools.reduce((a, p) => a + colabPoolLiveEntries(p, hostsById).length, 0);
-    const totMax = pools.reduce((a, p) => a + colabEffectiveCap(p), 0);
-    const totQ = pools.reduce((a, p) => a + (p.waiting_total ?? p.job_counts?.queued ?? 0), 0);
-    const totBal = pools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
-    s += `<div class="pool-multi-bar sm num"><b>共 ${pools.length} 个 Colab 池</b>${helpTip("colab_overview")}<span class="mut">·</span><span>活跃 <b>${totSlots}/${totMax}</b> 张</span><span class="mut">·</span><span>排队 <b>${totQ}</b></span><span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span></div>`;
+  if (realPools.length > 1) {
+    const totSlots = realPools.reduce((a, p) => a + colabPoolLiveEntries(p, hostsById).length, 0);
+    const totMax = realPools.reduce((a, p) => a + colabEffectiveCap(p), 0);
+    const totQ = realPools.reduce((a, p) => a + (p.waiting_total ?? p.job_counts?.queued ?? 0), 0);
+    const totBal = realPools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
+    const jumpBtns = realPools.map(p =>
+      `<button type="button" class="pool-multi-jump" data-cp-act="jump-pool" data-cpid="${esc(p.pool_id)}" aria-label="跳转到 ${esc(p.label || p.pool_id)}">${esc(p.label || p.pool_id)}</button>`
+    ).join("");
+    s += `<div class="pool-multi-bar sm num"><b>共 ${realPools.length} 个 Colab 池</b>${helpTip("colab_overview")}<span class="mut">·</span><span>活跃 <b>${totSlots}/${totMax}</b> 张</span><span class="mut">·</span><span>排队 <b>${totQ}</b></span><span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span><div class="pool-multi-jumps" aria-label="快速跳转到 Colab 池">${jumpBtns}</div></div>`;
   }
-  for (const p of pools) s += colabPoolCard(p, hostsById, now);
+  for (const p of realPools) s += colabPoolCard(p, hostsById, now);
+  if (shellPool) s += colabShellTeaserSec(shellPool);
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return s;
 }
@@ -3786,7 +3858,7 @@ async function colabLoadHostView(st) {
   if (CED === st) { st.hostLoading = false; render(false); }
 }
 
-/** 按需加载池成员管理三分区（正式成员 + 待确认邀请 + 离池撤权；仅池主与同池授权管理员调用）。 @param {any} st */
+/** 按需加载池成员管理三分区（正式成员 + 待接受邀请 + 离池撤权；仅池主与同池授权管理员调用）。 @param {any} st */
 async function colabLoadMembers(st) {
   if (!st || !LIVE || !ME?.account) return;
   const reqId = ++st.membersReqId;
@@ -3834,13 +3906,13 @@ async function colabLoadMembers(st) {
   }
 }
 
-/** 构造邀请选择器中的锁定标签（已发出待确认邀请的账号禁用，防止重复提交）。 @param {any} st */
+/** 构造邀请选择器中的锁定标签（已发出待接受邀请的账号禁用，防止重复提交）。 @param {any} st */
 function colabInviteLockedBadges(st) {
   /** @type {Record<string, string>} */
   const map = {};
   for (const inv of st?.pendingInvites || []) {
     const low = String(inv?.user || "").trim().toLowerCase();
-    if (low) map[low] = "待确认";
+    if (low) map[low] = "待接受";
   }
   return map;
 }
@@ -3856,7 +3928,7 @@ function colabCanEdit(pid) {
   return p ? !!p.is_owner : !LIVE || pid.toLowerCase() === `colab:${ME?.name}`.toLowerCase();
 }
 /**
- * 统一解析编辑抽屉当前正式成员权重行与均分状态（严禁把待确认邀请或邀请草稿计入权重）。
+ * 统一解析编辑抽屉当前正式成员权重行与均分状态（严禁把待接受邀请或邀请草稿计入权重）。
  * @param {any} st
  * @param {any} p
  * @param {string} owner
@@ -4022,7 +4094,7 @@ function colabEditCapSec(st, p, isOwner, dis, now) {
 }
 
 /**
- * 渲染编辑/详情抽屉中的「成员与邀请管理」三分区（正式成员 / 待确认邀请 / 离池撤权进度 + 邀请选择器）。
+ * 渲染编辑/详情抽屉中的「成员与邀请管理」三分区（正式成员 / 待接受邀请 / 离池撤权进度 + 邀请选择器）。
  * 严守脱敏边界：邮箱仅在池主或授权管理员的管理视图以纯文本展示，不放 data-* 属性或悬停提示；普通成员仅见成员名单与本人状态。
  * @param {any} st
  * @param {any} p
@@ -4079,7 +4151,9 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
     const u = String(m.user || "");
     const isOwnRow = m.role === "owner" || u.toLowerCase() === owner.toLowerCase();
     const rowBusy = !!st.memberBusy?.[u];
-    const emailTxt = m.google_email ? `<span class="colab-mem-email mono sm">${esc(m.google_email)}</span>` : `<span class="sm mut">未设邮箱</span>`;
+    const emailTxt = m.google_email
+      ? `<span class="colab-mem-email mono sm">${esc(m.google_email)}</span>`
+      : (isOwnRow ? "" : `<span class="sm mut">未设邮箱</span>`);
     let shareHtml = "";
     let retryBtn = "";
     if (!isOwnRow && m.drive_share) {
@@ -4108,7 +4182,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
   }).join("");
 
   const pendHtml = pendList.length ? `<div class="colab-mem-sub" data-colab-pending-sec="1">
-    <div class="colab-mem-sub-hd"><b class="sm">待确认邀请</b><span class="badge b-acc tag-sm num">${pendList.length}</span><span class="sm mut">接受前不授予算力资格、不计入公平权重</span></div>
+    <div class="colab-mem-sub-hd"><b class="sm">待接受邀请</b><span class="badge b-acc tag-sm num">${pendList.length}</span><span class="sm mut">接受前不授予算力资格、不计入公平权重</span></div>
     <div class="colab-mem-list">${pendList.map(inv => {
       const u = String(inv.user || "");
       const iid = String(inv.invite_id || "");
@@ -4123,7 +4197,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
           )
         : "";
       return `<div class="colab-mem-row" data-colab-pending-invite="${esc(iid)}">
-        <div class="colab-mem-info"><div class="colab-mem-top"><b>${esc(u)}</b><span class="badge b-acc tag-sm">待确认</span><span class="sm mut">邀请于 ${inv.invited_at ? esc(tsNear(inv.invited_at)) : "刚刚"}</span></div></div>
+        <div class="colab-mem-info"><div class="colab-mem-top"><b>${esc(u)}</b><span class="badge b-acc tag-sm">待接受</span><span class="sm mut">邀请于 ${inv.invited_at ? esc(tsNear(inv.invited_at)) : "刚刚"}</span></div></div>
         ${wdBtn ? `<div class="colab-mem-acts">${wdBtn}</div>` : ""}
       </div>`;
     }).join("")}</div>
@@ -4160,7 +4234,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
     })}
     <div class="row wrap" style="margin-top:8px;gap:8px;align-items:center">
       <button type="button" class="btn pri mini-btn" data-ced="send-invites"${!canWrite || !(st.inviteDraft || []).length ? " disabled" : ""}>${st.busy ? "发送中…" : `发送邀请${(st.inviteDraft || []).length ? `（${st.inviteDraft.length} 人）` : ""}`}</button>
-      <span class="sm mut">已发出待确认邀请的账号已锁定，防止重复发送。</span>
+      <span class="sm mut">已发出待接受邀请的账号已锁定，防止重复发送。</span>
     </div>
   </div>` : `<div class="sm mut" style="margin-top:8px">管理员可只读查看正式成员邮箱与 Drive 共享状态，并调整下方成员调度权重；邀请、撤回、移出与重试共享仅池主可操作。</div>`;
 
@@ -4171,7 +4245,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
       : "";
 
   return `<section class="card" data-colab-members-sec="1">
-    <div class="chd wrap"><b>成员与邀请管理</b>${helpTip("colab_invite_drive")}<span class="badge ${activeCount > 1 ? "b-acc" : "b-mute"}">${activeCount > 1 ? `正式成员 ${activeCount} 人` : "当前单人池"}</span>${pendList.length ? `<span class="badge b-acc tag-sm">待确认 ${pendList.length}</span>` : ""}${revList.length ? `<span class="badge b-warn tag-sm">撤权 ${revList.length}</span>` : ""}</div>
+    <div class="chd wrap"><b>成员与邀请管理</b>${helpTip("colab_invite_drive")}<span class="badge ${activeCount > 1 ? "b-acc" : "b-mute"}">${activeCount > 1 ? `正式成员 ${activeCount} 人` : "当前单人池"}</span>${pendList.length ? `<span class="badge b-acc tag-sm">待接受 ${pendList.length}</span>` : ""}${revList.length ? `<span class="badge b-warn tag-sm">撤权 ${revList.length}</span>` : ""}</div>
     ${loadLine}
     <div class="colab-mem-sub" data-colab-active-sec="1">
       <div class="colab-mem-sub-hd"><b class="sm">正式成员</b><span class="sm mut num">${activeCount} 人 · 享有算力资格与公平权重</span></div>
@@ -5286,6 +5360,18 @@ async function colabPoolAct(act, d = {}) {
     const r = d.role === "member" || d.role === "owner" ? d.role : null;
     COLAB_GUIDE_ROLE = !r || COLAB_GUIDE_ROLE === r ? null : r;
     render(false);
+    return;
+  }
+  if (act === "shell-guide-toggle") {
+    COLAB_SHELL_GUIDE_OPEN = !COLAB_SHELL_GUIDE_OPEN;
+    render(false);
+    return;
+  }
+  if (act === "jump-pool" && d.cpid) {
+    const targetPid = String(d.cpid);
+    const cards = typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll("[data-colab-pool]")) : [];
+    const card = cards.find(el => el.getAttribute?.("data-colab-pool") === targetPid);
+    if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({behavior: "smooth", block: "start"});
     return;
   }
   if (act === "focus-invites") {

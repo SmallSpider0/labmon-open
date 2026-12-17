@@ -1354,8 +1354,8 @@ function dBackLabel(hash) {
   if (d.k === "grab") return "自动抢卡";
   if (d.k === "renew") return "批量续租";
   if (d.k === "new") return "开新的";
-  if (d.k === "colabedit") return "编辑 Colab 池";
-  if (d.k === "colabgrab") return "Colab 自动抢卡";
+  if (d.k === "colabedit") return "设置";
+  if (d.k === "colabgrab") return "抢卡设置";
   if (d.k === "logtail") return "任务尾日志";
   if (d.k === "arch") return "已归档";
   if (d.k === "homecust") return "自定义总览";
