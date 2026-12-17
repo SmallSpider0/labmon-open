@@ -5701,7 +5701,17 @@ function colabDriveOauthInput(el) {
   else if (k === "client_id") COLAB_OAUTH.clientId = el.value;
   else if (k === "client_secret") COLAB_OAUTH.clientSecret = el.value;
   else if (k === "app_name") COLAB_OAUTH.appName = el.value;
-  COLAB_OAUTH.err = null;
+  if (COLAB_OAUTH.err) colabDriveOauthFormError(null);
+}
+
+/** @param {string | null} message */
+function colabDriveOauthFormError(message) {
+  COLAB_OAUTH.err = message;
+  const alert = document.getElementById("coauth-error");
+  if (alert) {
+    alert.textContent = message || "";
+    alert.hidden = !message;
+  }
 }
 
 /** @type {FileReader | null} */
@@ -5720,8 +5730,7 @@ function colabDriveOauthPickFile(file) {
   if (!file || DKEY !== "colaboauth:" || COLAB_OAUTH.busy) return;
   oauthReader = null;
   if (file.size > 65536) {
-    COLAB_OAUTH.err = "所选 JSON 文件过大（须不超过 64 KiB）";
-    render(false);
+    colabDriveOauthFormError("所选 JSON 文件过大（须不超过 64 KiB）");
     return;
   }
   const reader = oauthReader = new FileReader();
@@ -5729,14 +5738,15 @@ function colabDriveOauthPickFile(file) {
     if (oauthReader !== reader) return;
     oauthReader = null;
     COLAB_OAUTH.rawJson = String(reader.result || "");
-    COLAB_OAUTH.err = null;
-    render(false);
+    // 编辑中 render(false) 会延后，直接更新当前文本框，保留焦点。
+    const box = /** @type {HTMLTextAreaElement | null} */ (document.getElementById("coauth-json"));
+    if (box) box.value = COLAB_OAUTH.rawJson;
+    colabDriveOauthFormError(null);
   };
   reader.onerror = () => {
     if (oauthReader !== reader) return;
     oauthReader = null;
-    COLAB_OAUTH.err = "读取本地 JSON 文件失败";
-    render(false);
+    colabDriveOauthFormError("读取本地 JSON 文件失败");
   };
   reader.readAsText(file, "utf-8");
 }
@@ -5818,7 +5828,7 @@ function colabDriveOauthDrawer() {
     <div class="aform" data-colab-oauth-form="1">
       ${fields}
       <label>应用名（可选）<input class="ain" maxlength="80" data-coauth="app_name" value="${esc(st.appName)}" placeholder="如 LabMon Drive"${dis}></label>
-      ${st.err ? `<div role="alert" class="rn-err">${esc(st.err)}</div>` : ""}
+      <div id="coauth-error" role="alert" class="rn-err"${st.err ? "" : " hidden"}>${esc(st.err)}</div>
       <button type="button" class="btn pri" data-cp-act="oauth-save"${dis}>${st.busy ? "处理中…" : "保存配置"}</button>
     </div>
     <details class="dfold"><summary>如何获取 Google Cloud 桌面应用 JSON？</summary>

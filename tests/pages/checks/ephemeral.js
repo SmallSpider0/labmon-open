@@ -3371,23 +3371,44 @@ module.exports = function register(ctx) {
     has(el(COauthAdmin, "view").innerHTML, 'data-configured="0"');
     openOauth();
     ok(!oauthPane().includes("oauth-clear") && !oauthPane().includes("coauth-summary"), "未配置无清除动作与摘要");
-    const dropTarget = {dataset: {coauth: "raw_json"}};
+    const dropTarget = Object.assign(el(COauthAdmin, "coauth-json"), {
+      tagName: "TEXTAREA", dataset: {coauth: "raw_json"},
+      closest(selector) { return selector.includes("textarea") ? this : null; },
+    });
     const dropFile = file => ctx.fire(COauthAdmin, "drop", dropTarget, {dataTransfer: {types: ["Files"], files: [file]}});
-    dropFile({size: 65537});
-    has(oauthPane(), "64 KiB");
+    has(oauthPane(), 'id="coauth-error"');
     COauthAdmin.FileReader = class { readAsText(file) { this.result = file.content; this.onload(); } };
     const content = JSON.stringify({installed: {client_id: "demo", client_secret: "sample"}});
-    dropFile({size: content.length, content});
-    ok(run(COauthAdmin, "COLAB_OAUTH.rawJson") === content, "拖入文件填入 JSON");
-    await oauthAct("save");
-    ok(oauthBody.raw_json === content && !("client_secret" in oauthBody), "JSON 模式仅提交导入内容与应用名");
+    const checkFocusedImport = async (load, source) => {
+      const doc = COauthAdmin.document;
+      doc.activeElement = dropTarget;
+      dropTarget.value = "旧内容";
+      ctx.fire(COauthAdmin, "input", dropTarget);
+      ok(run(COauthAdmin, "selecting()"), "文本框聚焦时阻止整页刷新");
+      const alert = el(COauthAdmin, "coauth-error");
+      dropFile({size: 65537});
+      ok(!alert.hidden && alert.textContent.includes("64 KiB") && dropTarget.value === "旧内容", "超限时立即提示并保留原文");
+      load();
+      ok(dropTarget.value === content && doc.activeElement === dropTarget, source + "后聚焦框立即显示新 JSON");
+      ok(run(COauthAdmin, "COLAB_OAUTH.rawJson") === content, source + "同步草稿");
+      ok(alert.hidden && !alert.textContent, "导入成功清除旧错误");
+      dropTarget.value = dropTarget.value.replace("demo", "demo2");
+      ctx.fire(COauthAdmin, "input", dropTarget);
+      const edited = content.replace("demo", "demo2");
+      ok(run(COauthAdmin, "COLAB_OAUTH.rawJson") === edited, "继续编辑以导入内容为准");
+      doc.activeElement = doc.body;
+      oauthBody = null;
+      await oauthAct("save");
+      ok(oauthBody.raw_json === edited && !("client_secret" in oauthBody), source + "后保存编辑过的 JSON");
+    };
+    await checkFocusedImport(() => dropFile({size: content.length, content}), "拖入文件");
     ok(run(COauthAdmin, "!DKEY && !COLAB_OAUTH.rawJson && !colabDriveOauthAdminBar()"), "保存成功自动关闭并撤掉提示条");
     has(el(COauthAdmin, "top").innerHTML, 'data-colab-oauth-btn="1"');
     openOauth();
     has(oauthPane(), "104517…nt.com");
     const pick = () => ctx.fire(COauthAdmin, "change", {dataset: {coauthFile: "1"}, files: [{content, size: content.length}]});
-    pick();
-    ok(run(COauthAdmin, "COLAB_OAUTH.rawJson") === content, "选择文件与拖入文件共用读取逻辑");
+    await checkFocusedImport(pick, "选择文件");
+    openOauth();
     let finishRead;
     COauthAdmin.FileReader = class { readAsText(file) { this.result = file.content; finishRead = () => this.onload(); } };
     pick();
