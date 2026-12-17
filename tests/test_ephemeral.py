@@ -2334,6 +2334,19 @@ class EphemeralGpuMetricsTest(MediumTest):
         self.addCleanup(p_started.stop)
         _reg_project("proj-a", "boss", "项目 A")
 
+    def test_smi_failure_keeps_slots_until_successful_empty_read(self):
+        result = subprocess.CompletedProcess([], 0, "0, GPU-demo, Tesla T4, 60, 20, 15000, 55, 90, 120")
+        samples = [result, subprocess.TimeoutExpired("nvidia-smi", 8), subprocess.CompletedProcess([], 1),
+                   subprocess.CompletedProcess([], 0, "")]
+        with mock.patch.object(LE.subprocess, "run", side_effect=samples):
+            tr = LE.EphemeralTracker(url="https://example.invalid", token="demo", project="proj-a", job="demo")
+            for _ in range(2):
+                tr._sample_once()
+                card = tr.build_payload(closing=False)["gpus"][0]
+                self.assertEqual((card["index"], card["name"], card["mem_total"], card["util"]), (0, "Tesla T4", 15000, None))
+            tr._sample_once()
+            self.assertEqual(tr.build_payload(closing=False)["gpus"], [])
+
     def test_client_sliding_window_and_finish_freeze(self):
         """客户端 10s 滑窗计算真实 m10/h1/cov 与运行期均值/峰值；finish() 冻结退出前统计，绝不被退出后 0.0 覆盖。"""
         sent: list[dict] = []

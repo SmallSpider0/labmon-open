@@ -22,12 +22,6 @@ from tests import _repo_scan as SCAN
 REPO = Path(__file__).resolve().parent.parent
 LABMON_DIR = REPO / "labmon"
 
-# 仅豁免“确属纯跨进程文件锁、且路径变量名不含 lock 字样”的 open()（精准到文件与上下文表达式）
-_LOCK_OPEN_WHITELIST: frozenset[tuple[str, str]] = frozenset({
-    ("labmon/labmon_agent.py", "open(self._path, 'a+')"),
-    ("labmon/worker/ops.py", "open(self._path, 'a+')"),
-})
-
 
 def _is_proc_expr(expr: str) -> bool:
     return "/proc/" in expr or "PROC" in expr
@@ -80,7 +74,6 @@ class TestUtf8EncodingGuard(MediumTest):
 
     def test_labmon_no_unencoded_text_io(self) -> None:
         violations: list[str] = []
-        used_whitelist: set[tuple[str, str]] = set()
         for _py_file, rel in SCAN.iter_files(REPO, "labmon", (".py",)):
             tree = SCAN.parse_ast(REPO, rel)
             for node in ast.walk(tree):
@@ -104,10 +97,6 @@ class TestUtf8EncodingGuard(MediumTest):
                     continue
                 if (is_builtin_open or (isinstance(func, ast.Attribute) and func.attr == "open")) and _is_lock_expr(target_expr):
                     continue
-                key = (rel, call_src)
-                if key in _LOCK_OPEN_WHITELIST:
-                    used_whitelist.add(key)
-                    continue
                 violations.append(f"{rel}:{node.lineno}: {call_src}")
 
         self.assertEqual(
@@ -115,8 +104,6 @@ class TestUtf8EncodingGuard(MediumTest):
             [],
             "发现未显式指定 encoding=\"utf-8\" 的文本读写调用，在 Windows GBK 环境下会导致 UnicodeDecodeError：\n" + "\n".join(violations),
         )
-        # 防止白名单残留已删除或已修改的过期条目
-        self.assertEqual(used_whitelist, _LOCK_OPEN_WHITELIST, "编码守卫白名单存在已失效条目，请及时清理")
 
 
 @contextlib.contextmanager

@@ -1402,6 +1402,11 @@ def gpu_shares(jobs, gpus):
     return out
 
 
+def admission_info(info: dict) -> dict:
+    """状态中的旧卡仅供展示，未标记过期的卡表直接用于准入。"""
+    return dict(info, gpus=[]) if info.get("gpus_stale") else info
+
+
 def gpu_model(info):
     return (info.get("gpus") or [{}])[0].get("name")
 

@@ -2772,7 +2772,7 @@ def room_run_snap(st, t_ref):
     jobs = [y for y in raw_jobs if y["t1"] is None or y["t1"] > t_ref]
     uid_to_c = {}
     uid_to_i = {}
-    for g in (st.get("info") or {}).get("gpus") or ():
+    for g in _P.admission_info(st.get("info") or {}).get("gpus") or ():
         if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None:
             uid_to_c[g["uuid"]] = "c%d" % g["i"]
             uid_to_i[g["uuid"]] = g["i"]

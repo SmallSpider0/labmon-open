@@ -829,6 +829,12 @@ def _project_probe_sig(probe: dict | None, spec: dict) -> tuple:
     return (tuple(q_sigs), tuple(c_sigs))
 
 
+def _gpu_count(status: dict | None) -> int:
+    info = (status or {}).get("info")
+    cards = info.get("gpus") if isinstance(info, dict) else None
+    return len(cards) if isinstance(cards, list) else 0
+
+
 def sync_wakes(
     prev: dict | None,
     status: dict | None,
@@ -843,7 +849,7 @@ def sync_wakes(
     """计算 POST /api/agent/sync 应唤醒的采集线程集合（唯一实现，#542）。
     返回 (wake_overview, wake_projects)：
     - 例行 15s 心跳仅 GPU/显存/温度/loadavg/cgroup/时间戳/日志行等高频指标变化时返回 (False, set())；
-    - 仅在离线恢复、首次收到探针、events/usage 新增、worker status 运行/队列/停用态变化、
+    - 仅在离线恢复、首次收到探针、卡数变化、events/usage 新增、worker status 运行/队列/停用态变化、
       或某项目关心的 probe 队列/检查非指标状态跃迁时精确唤醒 overview 与对应项目。"""
     proj_ids = set(probe_specs.keys())
     prev_dict = prev if isinstance(prev, dict) else None
@@ -857,7 +863,7 @@ def sync_wakes(
 
     run_diff = _status_running_sig(prev_st) ^ _status_running_sig(status)
     q_diff = _status_queues_sig(prev_st) ^ _status_queues_sig(status)
-    if run_diff or q_diff:
+    if run_diff or q_diff or _gpu_count(prev_st) != _gpu_count(status):
         wake_overview = True
 
     if not proj_ids:
@@ -1103,13 +1109,18 @@ class _AgentSync:
         # 1. status：整份内容哈希（含 t，防 STALE_S 误判）与上次落盘一致才复用；缺基线或失配保留旧落盘并要求下一轮全量
         prev_st = prev_disk.get("status") if (prev_disk is not None and isinstance(prev_disk.get("status"), dict)) else None
         self.status_reused = False
-        if self.status_unchanged_req:
+        read_failed = self.raw_status is None and self.status_error and not self.stopped and self.worker_alive is not False
+        if self.status_unchanged_req or read_failed:
             base_st_sha = None
             if prev_st is not None:
                 cached = cast(dict, prev_disk).get("status_sha") if trusted else None
                 base_st_sha = cached if isinstance(cached, str) and cached else sync_content_hash(prev_st)
             self.status, self.status_sha = prev_st, base_st_sha
-            if base_st_sha is not None and self.client_status_sha == base_st_sha:
+            if read_failed:
+                # 未读出文件时立即补发仍会失败，清掉确认，让下次正常心跳带全量。
+                self.need_full_status = False
+                ch.status_verified = False
+            elif base_st_sha is not None and self.client_status_sha == base_st_sha:
                 self.status_reused = True
                 self.need_full_status = not ch.status_verified   # 服务端重启后首次：当轮复用落盘防闪烁，下一轮全量校准
             else:
@@ -1427,7 +1438,7 @@ def sync(
         "put_sig": put_sig,
         "worker_bundle_sha": _bundle_sha(),
         "commands": cmds,
-        "status_sha": report.status_sha,
+        "status_sha": None if report.status_error else report.status_sha,
         "probe_sha": report.probe_sha,
         "probe_queue_shas": report.probe_queue_shas,
         "need_full_status": report.need_full_status,

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import calendar
+import functools
 from collections import OrderedDict
 import datetime
 from .worker.osutil import file_lock
@@ -250,6 +251,18 @@ _CLOUD_REMOTE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}:")
 _DRIVE_MOUNT_PREFIXES = ("/content/drive", "/gdrive")
 
 
+def cu_spec_key(spec: str) -> str:
+    """计费查询复用推模式型号识别，保留多卡数量与高内存档。"""
+    from .labmon_ephemeral import detect_accel
+    base = spec.removesuffix(HIGH_RAM_SUFFIX).strip()
+    if not base:
+        return ""
+    count = re.match(r"^(\d+x)\s*", base, re.I)
+    name = base[count.end():] if count else base
+    short = detect_accel([{"name": spec_of(name)}])
+    return (count.group(1).lower() if count else "") + short + (HIGH_RAM_SUFFIX if spec.endswith(HIGH_RAM_SUFFIX) else "")
+
+
 def effective_cu_rate(hd: dict | None, *, spec_rates: dict[str, float] | None = None) -> tuple[float | None, str]:
     """解析临时实例的有效 CU/hr 速率与展示说明（唯一实现，#690 S7 / #726）：
     1. 实例上报的 cu_rate（经 _valid_cu_rate 校验 > 0）；
@@ -264,7 +277,10 @@ def effective_cu_rate(hd: dict | None, *, spec_rates: dict[str, float] | None = 
         accel = rec_accel(hd)
         spec = spec_of(accel, rec_mem_gb(hd)) if accel else ""
     if spec and spec_rates:
-        sr = _valid_cu_rate(spec_rates.get(spec))
+        key = cu_spec_key(spec)
+        sr = _valid_cu_rate(spec_rates.get(key)) or _valid_cu_rate(spec_rates.get(spec))
+        if sr is None and not spec.endswith(HIGH_RAM_SUFFIX) and rec_mem_gb(hd) is None and not hd.get("spec"):
+            sr = _valid_cu_rate(spec_rates.get(key + HIGH_RAM_SUFFIX))
         if sr is not None:
             return sr, f"约 {sr:g} CU/hr"
     label = spec or rec_accel(hd)
@@ -1288,6 +1304,8 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
                          t: float) -> tuple[list[dict], dict | None, int | None, float | None, list[dict]]:
     # 从真实 worker status.json 同步 GPU / 内存 / CPU 与在跑任务摘要，供 running_for_project / duplicate_jobs / colab_budget / 超时结转共用
     gpus = list(rec.get("gpus") or [])
+    if not gpus and status is None and meta.get("gpus"):
+        gpus = _norm_gpus(meta["gpus"], hid)
     mem = rec.get("mem")
     cpu_count = rec.get("cpu_count")
     cpu_pct = rec.get("cpu_pct")
@@ -2605,15 +2623,13 @@ def _single_job_use(
     }
 
 
-def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_phase: str | None,
-                 gpus: list, prog: dict, proj_ids: set[str], t: float) -> dict:
-    """构造推模式主机的精简状态与任务推演。"""
-    _, i2u, _ = _gpu_idx_map(rec)
+def _push_info(rec: dict, gpus: list, started_at: float | None) -> dict:
+    """推模式与临时 Agent 首份状态到达前共用的资源视图。"""
     mem = rec.get("mem")
     cpu_pct = rec.get("cpu_pct")
     nproc = rec.get("cpu_count")
     cpu_used = round(cpu_pct / 100.0 * (nproc or 1), 2) if cpu_pct is not None else None
-    info = {
+    return {
         "gpus": [{
             "i": g["index"], "uuid": g["uuid"], "name": g["name"],
             "total": g["mem_total"], "used": g["mem_used"],
@@ -2626,6 +2642,13 @@ def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_ph
         "started": started_at,
         "press": {"thr": None, "psi": None, "nfs": None, "disk": None},
     }
+
+
+def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_phase: str | None,
+                 gpus: list, prog: dict, proj_ids: set[str], t: float) -> dict:
+    """构造推模式主机的精简状态与任务推演。"""
+    _, i2u, _ = _gpu_idx_map(rec)
+    info = _push_info(rec, gpus, started_at)
     root = _root_for(hid)
     running_rows = []
     plan_jobs = []
@@ -2640,7 +2663,7 @@ def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_ph
             g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
             sh_host, sh_gpu = _legacy_shared_flags(j, clean_jobs, rec["last_seen"])
             use = _single_job_use(
-                j, gpus=gpus, cpu_used=cpu_used, mem=mem, t=rec["last_seen"],
+                j, gpus=gpus, cpu_used=info["cpu_used"], mem=rec.get("mem"), t=rec["last_seen"],
                 shared_host=sh_host, shared_gpu=sh_gpu,
             )
             running_rows.append({
@@ -2715,6 +2738,24 @@ def _append_agent_regs(out_regs: list[dict], hid: str, pid: str, h_cfg: Mapping[
         })
 
 
+def _overview_cu_rates(records: list[dict], t: float) -> dict[str, float | None]:
+    """仅给在线卡片补单价，每池查一次账本，估价不写回实例与用量。"""
+    from .colab_pool.billing import _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate
+    missing = [r for r in records if r["state"] == "online" and not _valid_cu_rate(r.get("cu_rate")) and rec_accel(r)]
+    if not missing:
+        return {}
+    specs = spec_cu_rates(t)
+    pools: dict[str, dict[str, float]] = {}
+    rates: dict[str, float | None] = {}
+    with DB.colab_read_conn() as conn:
+        for rec in missing:
+            pool = rec.get("colab_pool") or rec.get("personal_pool") or ""
+            if pool and pool not in pools:
+                pools[pool] = _pool_observed_cu_rates_in_conn(conn, pool)
+            rates[rec["host_id"]] = _resolve_running_cu_rate(ep_rec=rec, pool_obs_rates=pools.get(pool), spec_rates=specs)[0]
+    return rates
+
+
 def overview_hosts(
     projects: list[dict],
     prog: dict,
@@ -2738,7 +2779,9 @@ def overview_hosts(
     out: list[dict] = []
     ended: list[dict] = []
     sd = state_dir()
-    for rec in tick(t):
+    records = tick(t)
+    rates = _overview_cu_rates(records, t)
+    for rec in records:
         hid, pid = rec["host_id"], rec["project"]
         if rec["state"] != "online":
             down_t = float(rec.get("down_at") or rec.get("last_seen") or 0)
@@ -2758,6 +2801,9 @@ def overview_hosts(
             raw_ag, err_ag = AG.fetch_overview(h_cfg, put=put_map, t=t)
             entry = O._host_entry(h_cfg, raw_ag, err_ag, False, None, sd, t)
             O._annotate(entry, h_cfg, projects, prog, colors, t)
+            # 只补展示资源，不把启动中的 worker 判为在线，也不生成虚拟任务。
+            if entry.get("status") is None and rec.get("gpus") and not entry.get("stopped") and entry.get("worker_alive") is not False:
+                entry["status"] = {"info": _push_info(rec, rec["gpus"], started_at)}
             entry.update({
                 "ephemeral": True,
                 "transport": "agent",
@@ -2768,7 +2814,7 @@ def overview_hosts(
                 "ttl_end": ttl_end(started_at),
                 "accel": rec.get("accel"),
                 "spec": rec_spec(rec),
-                "cu_rate": rec.get("cu_rate"),
+                "cu_rate": rates.get(hid, rec.get("cu_rate")),
                 "released": False,
                 "releasing": False,
                 "release_reason": None,
@@ -2796,7 +2842,7 @@ def overview_hosts(
             "id": hid, "label": rec.get("label") or hid, "ephemeral": True,
             "project": pid, "instance_id": rec["instance_id"],
             "started_at": started_at, "ttl_end": ttl_end(started_at),
-            "accel": rec.get("accel"), "spec": rec_spec(rec), "cu_rate": rec.get("cu_rate"),
+            "accel": rec.get("accel"), "spec": rec_spec(rec), "cu_rate": rates.get(hid, rec.get("cu_rate")),
             "released": False, "releasing": False, "release_reason": None,
             "grace_until": rec.get("grace_until"),
             "phase": eff_phase,
@@ -3677,16 +3723,25 @@ def colab_view(user: str) -> dict | None:
 def spec_cu_rates(t: float, days: int = SPEC_RATE_DAYS) -> dict[str, float]:
     """各规格最近观测到的 CU/hr（colab_budget 估排队任务用，#700）：最近 days 天 usage 里带 cu_rate 的 Colab 行，同规格取结束最晚的那条。
     只是 Google 的计价，不带项目与人，所以不按看的人筛。"""
+    since = t - days * 86400
+    best = _latest_spec_rates(DB.usage_sig(), math.floor(since / 86400) * 86400)
+    return {sp: rate for sp, (end, rate) in best.items() if end >= since}
+
+
+@functools.lru_cache(maxsize=2)
+def _latest_spec_rates(sig: DB.CacheSignature, since: int) -> dict[str, tuple[float, float]]:
+    """按用量版本与起始日复用扫描结果，调用方再按秒裁剪滑窗。"""
     best: dict[str, tuple[float, float]] = {}
-    for _hid, r in DB.query_usage(ephemeral_only=True, ephemeral_queue=EPHEMERAL_QUEUE, since_t=t - days * 86400):
+    for _hid, r in DB.query_usage(ephemeral_only=True, ephemeral_queue=EPHEMERAL_QUEUE, since_t=since):
         rate, e = _valid_cu_rate(r.get("cu_rate")), r.get("t")
         if not rate or isinstance(e, bool) or not isinstance(e, (int, float)):
             continue
         mem = r.get("mem_gb")
         sp = spec_of(r.get("accel"), mem if isinstance(mem, (int, float)) and not isinstance(mem, bool) else None)
-        if sp not in best or e >= best[sp][0]:
+        sp = cu_spec_key(sp)
+        if sp != SPEC_UNKNOWN and (sp not in best or e >= best[sp][0]):
             best[sp] = (float(e), rate)
-    return {sp: v[1] for sp, v in best.items()}
+    return best
 
 
 def _day_end(date_s: str | None) -> float | None:
@@ -3863,7 +3918,7 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
             r = _valid_cu_rate(h.get("cu_rate"))
             if not r and rates:
                 by_spec = spec_cu_rates(t) if by_spec is None else by_spec
-                r = by_spec.get(h.get("spec") or spec_of(h.get("accel")))
+                r, _ = effective_cu_rate(h, spec_rates=by_spec)
             if r:
                 queued_cu += max(0.0, ph["end"] - ph["run"]) / 3600 * r
                 unknown_items.extend(ph["unk"])

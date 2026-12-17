@@ -1787,11 +1787,18 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         → 各卡利用率窗口（util_window）→ 逐任务量用量（measure）→ labmon 之外的用量、作废、借来主机的几项判定 → 内存闸门事件（mem_events）。"""
         t = _C.time.time()
         self.gp_ok = False                        # 这一轮的 GPU 进程量全了没有（量完各任务才置）：显存让出只信量全了的轮（vram_release，#582）
-        gpus = _M.gpu_table(mps_vram_gb=self._mps_vram_gb)
+        gpus = _M.sample_gpu_table(self._mps_vram_gb)
+        # 仅采样失败时保留展示卡，连续失败沿用上一次成功结果。
+        stale = gpus is None
+        if stale and not self.info.get("gpus_stale"):
+            self._status_gpus = [dict(g, util=None) for g in self.info.get("gpus") or ()]
+        gpus = gpus or []
         self.ext = self.ext_jobs(queues)
         apps, apps_ok = _M.gpu_procs(with_ok=True)
         gp, procs, jobs, mine = self._classify_gp(apps)
         h = _M.host_info(gpus, _C.DATA_ROOT)
+        if stale:
+            h["gpus_stale"] = True
         h["press"] = self.press(t)
         self.slow = h["press"]["nfs"] if (h["press"]["nfs"] or {}).get("slow") else None
         if h["cpu_ns"] is not None:
@@ -2987,9 +2994,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         hits = [round(t) for t in self.ka_hits if t > now - _K.FIGHT_S]   # 近 FIGHT_S 秒保活被拉起的时刻（kafight，重启后 load_prev 找回）
         wait_gpu = sorted(_S.wait_gpu_projs(waiting))
         prog_by = {(p, n): m for (p, _), vs in _S.run_tot(self.running.values(), self.eta, self.eta_t, self.eta_prog).items() for n, m in vs}
+        info = dict(self.info, gpus=getattr(self, "_status_gpus", [])) if self.info.get("gpus_stale") else self.info
         _bid = _C.boot_id()
         _C.write(self.p.status, json.dumps({
-            "t": _C.time.time(), "mono_t": round(_C.time.monotonic(), 3), **({"boot_id": _bid} if _bid else {}), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": self.info, "gpu_procs": self.gprocs,
+            "t": _C.time.time(), "mono_t": round(_C.time.monotonic(), 3), **({"boot_id": _bid} if _bid else {}), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": info, "gpu_procs": self.gprocs,
             "gate": {"on": self.gate, "at": _C.GATE},
             "disk_gate": self.disk_gate if (self.local_home() or (self.disk_gate or {}).get("on") or (self.disk_gate or {}).get("stop_gb") or (self.disk_gate or {}).get("quota_gb")) else None,
             "limits": limits, "overrides": self.ovr, "local": self.local, "storage": self.storage,

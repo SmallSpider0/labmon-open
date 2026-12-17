@@ -565,7 +565,7 @@ def read_pid(p):
 def flock(path, *, required=False):
     """同一文件读改写的互斥（锁在旁边的 .lock 上，write 是整体替换、锁不能加在文件自己上；跨平台经 osutil.lock_file）：
     overrides.json 被命令行 override add/rm 与 worker（到期清理、pause --now 记 applied）同时改，events.jsonl 启动时截断与随时追加。"""
-    with open(path + ".lock", "a+") as f:
+    with open(path + ".lock", "a+", encoding="utf-8") as f:
         tok = None
         try:
             tok = _OS.lock_file(f)
@@ -762,7 +762,7 @@ def boot_id():
 def pstart(pid):
     """进程启动时刻（Linux 为时钟滴答，Windows/macOS 无 /proc 回退为整型 epoch 秒）：认 PID 有没有被复用；读不到为 None。"""
     try:
-        with open(os.path.join(PROC, str(pid), "stat")) as f:
+        with open(os.path.join(PROC, str(pid), "stat"), encoding="utf-8") as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, IndexError, ValueError):
         pass
@@ -786,7 +786,7 @@ def started_at(pid):
     macOS/BSD 无 /proc 时：pid == 1 优先读 `sysctl -n kern.boottime`，其余回退 `pstart(pid)`（epoch 秒）；读不到为 None。
     容器/主机启动时刻（host_info 取 PID 1）、保活进程什么时候起来的（ka_groups）共用。"""
     try:
-        with open(os.path.join(PROC, str(pid), "stat")) as f:
+        with open(os.path.join(PROC, str(pid), "stat"), encoding="utf-8") as f:
             t = int(f.read().rsplit(")", 1)[1].split()[19])
         btime = int(next(ln.split()[1] for ln in (read(os.path.join(PROC, "stat"), "") or "").splitlines() if ln.startswith("btime")))
         return btime + t / _OS.clk_tck()

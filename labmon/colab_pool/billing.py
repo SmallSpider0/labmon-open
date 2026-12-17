@@ -727,12 +727,14 @@ def _positive_finite_float(val: object) -> float | None:
 
 
 def _canon_accel_key(accel: object) -> str | None:
-    s = str(accel or "").strip()
+    from .. import ephemeral as EP
+    s = EP.cu_spec_key(str(accel or "").strip())
     return _ACCEL_CANON.get(s.lower(), s.upper()) if s else None
 
 
 def _obs_rates_from_ep_map(ep_by_hid: Mapping[str, Mapping[str, Any]] | None) -> dict[str, float]:
     """从在线临时实例映射提取按规范化加速器分桶的实测 CU/h 单价。"""
+    from .. import ephemeral as EP
     obs: dict[str, float] = {}
     if not ep_by_hid:
         return obs
@@ -742,7 +744,7 @@ def _obs_rates_from_ep_map(ep_by_hid: Mapping[str, Mapping[str, Any]] | None) ->
         st = erec.get("state")
         if st is not None and str(st) != "online":
             continue
-        ck = _canon_accel_key(erec.get("accel"))
+        ck = _canon_accel_key(EP.rec_accel(erec))
         rt = _positive_finite_float(erec.get("cu_rate"))
         if ck and rt is not None:
             obs[ck] = rt
@@ -804,19 +806,26 @@ def _resolve_running_cu_rate(
     instance_id: object = None,
     card_accel: object = None,
     pool_obs_rates: Mapping[str, float] | None = None,
+    spec_rates: dict[str, float] | None = None,
 ) -> tuple[float | None, str]:
     """解析运行期/热卡唯一有效单价 CU/h（budgets 止损与 views 主卡共用）：
-    优先级：实例实时实测 -> attempt 已确认 live 单价 -> 池同规格实测（在线/账本）-> attempt 初始估价/rate_delta。"""
+    优先级：实例实时实测 -> attempt 已确认 live 单价 -> 池同规格实测（在线/账本）-> 可选的同规格用量观测 -> attempt 初始估价/rate_delta。"""
+    from .. import ephemeral as EP
     am = att_meta if isinstance(att_meta, Mapping) else {}
     ep_r = ep_rec if isinstance(ep_rec, Mapping) else {}
     iid_s = str(instance_id or "").strip()
     ep_online = ep_r.get("state") is None or str(ep_r.get("state")) == "online"
     ep_match = ep_online and (not iid_s or not ep_r.get("instance_id") or str(ep_r.get("instance_id")) == iid_s)
-    eff_acc = str(am.get("accel") or (ep_r.get("accel") if ep_match else None) or card_accel or "").strip() or None
+    eff_acc = str(am.get("accel") or (EP.rec_accel(ep_r) if ep_match else None) or card_accel or "").strip() or None
     eff_acc_k = _canon_accel_key(eff_acc)
     live_ok = _positive_finite_float(ep_r.get("cu_rate")) if ep_match else None
     stored_live = _positive_finite_float(am.get("cu_rate")) if am.get("cu_rate_source") == "live" else None
     obs_rt = _positive_finite_float(pool_obs_rates.get(eff_acc_k)) if (pool_obs_rates and eff_acc_k) else None
+    if not (live_ok or stored_live or obs_rt) and spec_rates and eff_acc_k:
+        hd = {"accel": eff_acc_k, "mem": ep_r.get("mem") if ep_match else None}
+        obs_rt, _ = EP.effective_cu_rate(hd, spec_rates=spec_rates)
+        if obs_rt is not None:
+            return obs_rt, "spec_observed"
     meta_rt = _positive_finite_float(am.get("cu_rate"))
     meta_delta = _positive_finite_float(am.get("rate_delta"))
     return _resolve_effective_cu_rate(
@@ -901,7 +910,7 @@ def _resolve_effective_cu_rate(
     if isinstance(rate_delta, (int, float)) and not isinstance(rate_delta, bool) and math.isfinite(float(rate_delta)) and float(rate_delta) > 0:
         if accel:
             eff_specs.setdefault(str(accel), float(rate_delta))
-            eff_specs.setdefault(_ACCEL_CANON.get(str(accel).strip().lower(), str(accel).strip().upper()), float(rate_delta))
+            eff_specs.setdefault(_canon_accel_key(accel) or str(accel), float(rate_delta))
         else:
             return float(rate_delta), "spec_observed"
     r, _ = EP.effective_cu_rate(hd, spec_rates=eff_specs or None)

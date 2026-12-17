@@ -63,7 +63,7 @@ class _ListLock:
         if parent:
             os.makedirs(parent, exist_ok=True)
         try:
-            self._fh = open(self._path, "a+")
+            self._fh = open(self._path, "a+", encoding="utf-8")
             self._tok = _OS.lock_file(self._fh)
         except OSError as e:
             if self._fh is not None:

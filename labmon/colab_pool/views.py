@@ -1084,6 +1084,7 @@ def _warm_card_guard_metrics(
     default_max_cu: float | None,
     led_by_aid: Mapping[str, float],
     ep_by_hid: Mapping[str, Mapping[str, Any]] | None,
+    spec_rates: dict[str, float],
     pool_obs_rates: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """计算单张热卡的估算单价 CU/h 与运行期预算/超时保护余量（直接复用 billing 运行期预算唯一实现）。"""
@@ -1107,6 +1108,8 @@ def _warm_card_guard_metrics(
             default_max_cu=default_max_cu,
         )
         cu_r = ev["cu_rate"]
+        if cu_r is None:
+            cu_r, _ = _resolve_running_cu_rate(att_meta=att_meta, ep_rec=ep_r, instance_id=iid, card_accel=card_accel, spec_rates=spec_rates)
         timeout_min = ev["timeout_min"]
         max_cu = ev["max_cu"]
         est_cu_v = ev["est_cu"]
@@ -1123,7 +1126,7 @@ def _warm_card_guard_metrics(
         ep_rec=ep_r,
         instance_id=iid,
         card_accel=card_accel,
-        pool_obs_rates=pool_obs_rates,
+        pool_obs_rates=pool_obs_rates, spec_rates=spec_rates,
     )
     return {
         "cu_rate": round(cu_r, 2) if (cu_r is not None and cu_r > 0) else None,
@@ -1145,6 +1148,8 @@ def _pool_warm_cards_preview(
     idle_release_s: int | None = None,
     ep_by_hid: Mapping[str, Mapping[str, Any]] | None = None,
     obs_rates_by_accel: Mapping[str, float] | None = None,
+    pool_obs: dict[str, float] | None = None,
+    spec_rates: dict[str, float] | None = None,
     is_owner_view: bool = False,
 ) -> list[dict[str, Any]]:
     """提取在线/预热/运行中的热卡只读摘要列表（按真实 warm_cards 字段并关联 colab_attempts/账本补全单价与保护余量）。"""
@@ -1161,8 +1166,14 @@ def _pool_warm_cards_preview(
         eff_ep_by_hid, eff_obs_rates = _live_budget_rates(cur_now)
     else:
         eff_ep_by_hid = ep_by_hid or {}
-        eff_obs_rates = obs_rates_by_accel if obs_rates_by_accel is not None else _obs_rates_from_ep_map(eff_ep_by_hid)
-    pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, eff_obs_rates)
+        eff_obs_rates = obs_rates_by_accel if obs_rates_by_accel is not None else {}
+        if pool_obs is None and obs_rates_by_accel is None:
+            eff_obs_rates = _obs_rates_from_ep_map(eff_ep_by_hid)
+    if pool_obs is None:
+        pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, eff_obs_rates)
+    if spec_rates is None:
+        from .. import ephemeral as EP
+        spec_rates = EP.spec_cu_rates(cur_now)
     att_by_id = _card_attempts(conn, pid, raw_cards)
     led_by_aid: dict[str, float] = {}
     reuse_by_inst: dict[str, int] = {}
@@ -1228,7 +1239,7 @@ def _pool_warm_cards_preview(
             c, st=st, is_idle=is_idle, pj=pj, att=att, aid=aid, hid=hid, iid=iid,
             started_at=started_at, cur_now=cur_now,
             default_timeout_min=default_timeout_min, default_max_cu=default_max_cu,
-            led_by_aid=led_by_aid, ep_by_hid=eff_ep_by_hid, pool_obs_rates=pool_obs,
+            led_by_aid=led_by_aid, ep_by_hid=eff_ep_by_hid, pool_obs_rates=pool_obs, spec_rates=spec_rates,
         )
         out.append({
             "host_id": hid,
@@ -1878,6 +1889,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     now = util.now()
     ep_recs = EP._load_all_cached()
     ep_by_hid, obs_rates_by_accel = _live_budget_rates(now)
+    specs = EP.spec_cu_rates(now) if pools else {}
     lease_map = active_pool_hosts_map(t=now)
     out: list[dict[str, Any]] = []
     with DB.colab_read_conn() as conn:
@@ -1890,6 +1902,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             if not isinstance(hsum, Mapping):
                 hsum = pool_host_summary(pid, pstate=raw_ps, t=now, is_viewer_owner=is_own)
             waiting, waiting_total, queued_by_user = _pool_waiting_preview(conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid)
+            pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, obs_rates_by_accel)
             warm_cards = _pool_warm_cards_preview(
                 conn, pid, grab,
                 now=now,
@@ -1897,7 +1910,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 default_max_cu=p.get("default_max_cu"),
                 idle_release_s=p.get("idle_release_s"),
                 ep_by_hid=ep_by_hid,
-                obs_rates_by_accel=obs_rates_by_accel, is_owner_view=is_own,
+                pool_obs=pool_obs, spec_rates=specs, is_owner_view=is_own,
             )
             eff_targets = _pool_effective_targets(p, grab)
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
@@ -1937,7 +1950,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                             "label": rec.get("label") or ehid,
                             "accel": rec.get("accel"),
                             "spec": EP.rec_spec(rec),
-                            "cu_rate": rec.get("cu_rate"),
+                            "cu_rate": _resolve_running_cu_rate(ep_rec=rec, pool_obs_rates=pool_obs, spec_rates=specs)[0],
                             "started_at": rec.get("started_at") or rec.get("first_seen"),
                         })
                 else:
