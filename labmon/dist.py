@@ -22,7 +22,9 @@ import functools
 import hashlib
 import io
 import json
+import ntpath
 import os
+import posixpath
 import re
 import shutil
 import ssl
@@ -34,7 +36,7 @@ import threading
 import time
 import tomllib
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, BinaryIO, Iterator, Literal, NamedTuple, cast, overload
 from urllib.parse import quote, unquote, urlsplit
 
@@ -303,7 +305,7 @@ def _data_root() -> Path:
 
 def _venv_root(pkg: Path) -> Path | None:
     """从包目录（HERE）反推所属 versions/<commit> 目录，兼容 POSIX 与 Windows venv 布局。"""
-    p = pkg.resolve()
+    p = _clean_path(pkg.resolve())
     for idx in (2, 3):
         if len(p.parents) > idx and (p.parents[idx] / "ready").exists():
             return p.parents[idx]
@@ -331,18 +333,107 @@ def _swap(link: Path, target: Path) -> None:
     pending = link.with_name(f".{link.name}.next")
     pending.unlink(missing_ok=True)
     pending.symlink_to(target, target_is_directory=target.is_dir())
-    pending.replace(link)
+    try:
+        pending.replace(link)
+    except OSError:
+        pending.unlink(missing_ok=True)
+        raise
 
 
 MANAGED_SKILL_MARK = ".labmon-managed"
 WIN_TARGET_MARK = ".labmon-target"
 
 
+def strip_win_long_prefix(raw: str) -> str:
+    """剥离 Windows 扩展长路径前缀：\\\\?\\UNC\\ / \\??\\UNC\\ -> \\\\，\\\\?\\<盘符>: / \\??\\<盘符>: -> <盘符>:；其余原样返回。"""
+    if len(raw) >= 8 and raw[:8].upper() in ("\\\\?\\UNC\\", "\\??\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if len(raw) >= 6 and raw[:4] in ("\\\\?\\", "\\??\\") and raw[4].isalpha() and raw[5] == ":":
+        return raw[4:]
+    return raw
+
+
+def _is_win_like(*paths: PurePath | str, win: bool | None = None) -> bool:
+    if win is not None:
+        return win
+    return _is_win() or any(isinstance(p, PureWindowsPath) for p in paths)
+
+
+def _clean_path(p: Path) -> Path:
+    s = str(p)
+    cleaned = strip_win_long_prefix(s)
+    return p if cleaned == s else Path(cleaned)
+
+
+def normalize_link_target(link: PurePath, raw_target: str | PurePath, *, win: bool | None = None) -> str:
+    """把 readlink 读到的链接目标规范为可展示、可比对的路径字符串：
+    剥离 Windows \\\\?\\ / \\\\?\\UNC\\ 前缀；相对目标按 link.parent 展开并做路径规整。"""
+    use_win = _is_win_like(link, raw_target, win=win)
+    cleaned = strip_win_long_prefix(str(raw_target))
+    parent = strip_win_long_prefix(str(link.parent))
+    if use_win:
+        return ntpath.normpath(ntpath.join(parent, cleaned))
+    return posixpath.normpath(posixpath.join(parent, cleaned))
+
+
+def _norm_path_key(path: PurePath | str, *, win: bool) -> str:
+    cleaned = strip_win_long_prefix(str(path))
+    if win:
+        return ntpath.normcase(ntpath.normpath(cleaned))
+    return posixpath.normpath(cleaned)
+
+
+def same_path(a: PurePath | str, b: PurePath | str, *, win: bool | None = None) -> bool:
+    """判定两个逻辑路径是否等价：剥离 Windows 扩展长路径前缀，Windows 下经大小写与斜杠规整，POSIX 下按词法规整。"""
+    use_win = _is_win_like(a, b, win=win)
+    return _norm_path_key(a, win=use_win) == _norm_path_key(b, win=use_win)
+
+
+def probe_link_target(path: Path) -> tuple[Literal["symlink", "junction"] | None, str | None, OSError | None]:
+    """统一探测路径是否为符号链接或 Windows NTFS Junction，并返回规范化后的目标路径字符串。
+    返回值：(kind, target, err)：
+    - kind 为 "symlink" / "junction" 时表示链接，err 非 None 说明读取目标失败；
+    - kind 为 None 且 err 非 None 说明探测 is_symlink 本身失败；
+    - kind 为 None 且 err 为 None 说明不是链接。"""
+    is_link, err = _probe(path, "is_symlink")
+    if err is not None:
+        return None, None, err
+    if is_link:
+        try:
+            raw = os.readlink(path)
+        except OSError as read_err:
+            return "symlink", None, read_err
+        return "symlink", normalize_link_target(path, raw), None
+    if not _is_win():
+        return None, None, None
+    isjunc_fn = getattr(os.path, "isjunction", None)
+    known_junction = False
+    if callable(isjunc_fn):
+        try:
+            known_junction = bool(isjunc_fn(path))
+        except OSError:
+            known_junction = False
+    try:
+        raw = os.readlink(path)
+    except OSError as read_err:
+        if known_junction:
+            return "junction", None, read_err
+        return None, None, None
+    return "junction", normalize_link_target(path, raw), None
+
+
+def is_junction(path: Path) -> bool:
+    """判断路径是否为 Windows NTFS Junction（目录联接点）：复用 probe_link_target，兼容 Python 3.11 无 os.path.isjunction。"""
+    kind, _, _ = probe_link_target(path)
+    return kind == "junction"
+
+
 def path_entry_points_to_fixed(path_entry: Path, fixed: Path) -> bool:
-    """判定 PATH 入口是否已指向固定命令入口：Windows 下两者本就是同一路径，POSIX 下须为指向 fixed 的软链。"""
-    if path_entry == fixed:
+    """判定 PATH 入口是否已指向固定命令入口：逻辑路径等价，或链接（软链/NTFS Junction）规范化目标指向 fixed。"""
+    if same_path(path_entry, fixed):
         return True
-    return path_entry.is_symlink() and path_entry.readlink() == fixed
+    kind, target, err = probe_link_target(path_entry)
+    return kind is not None and err is None and target is not None and same_path(target, fixed)
 
 
 def _win_fixed_entry(bin_dir: Path) -> Path | None:
@@ -443,19 +534,19 @@ def updated_executable(inst: Installed, commit: str) -> Path:
 def resolve_fixed(fixed: Path) -> Path:
     """解析固定命令入口对应的实际可执行文件（POSIX 软链 / Windows 原生 .exe 或回退 .cmd 统一返回 versions/<commit>/{bin,Scripts}/labmon）。"""
     if fixed.is_symlink():
-        return fixed.resolve()
+        return _clean_path(fixed.resolve())
     if fixed.suffix.lower() == ".exe" and fixed.is_file():
         mark = fixed.parent / WIN_TARGET_MARK
         if mark.is_file():
             raw = mark.read_text(encoding="utf-8", errors="ignore").strip()
             if raw:
-                return Path(raw).resolve()
+                return _clean_path(Path(strip_win_long_prefix(raw)).resolve())
     if fixed.suffix.lower() == ".cmd" and fixed.is_file():
         text = fixed.read_text(encoding="utf-8", errors="ignore")
         m = re.search(r'"([^"]+(?:labmon(?:\.exe)?))"', text, re.IGNORECASE)
         if m:
-            return Path(m.group(1)).resolve()
-    return fixed.resolve()
+            return _clean_path(Path(strip_win_long_prefix(m.group(1))).resolve())
+    return _clean_path(fixed.resolve())
 
 
 def _managed_sig(src: Path) -> str:
@@ -508,16 +599,21 @@ def _materialize_refs(dst: Path, src: Path) -> None:
 
 
 def _sync_dir(dst: Path, src: Path) -> None:
-    """尽量原子软链 dst -> src；Windows 无目录软链权限时安全回退为受托管目录复制（带 .labmon-managed 签名与 _refs 文档）。"""
+    """尽量原子软链 dst -> src；Windows 无法原子替换已有目录/联接点时先安全移除再试软链，无软链权限时回退受托管目录复制。"""
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         _swap(dst, src)
     except OSError:
         if not _is_win():
             raise
-        sig = _managed_sig(src)
         if os.path.lexists(dst):
             _remove_path(dst)
+        try:
+            dst.symlink_to(src, target_is_directory=src.is_dir())
+            return
+        except OSError:
+            pass
+        sig = _managed_sig(src)
         shutil.copytree(src, dst)
         _materialize_refs(dst, src)
         (dst / MANAGED_SKILL_MARK).write_text(sig + "\n", encoding="utf-8")
@@ -539,17 +635,11 @@ def _os_err(err: OSError) -> str:
 if TYPE_CHECKING:
     _PathTest = Literal["exists", "is_dir", "is_file", "is_symlink"]
 
-    @overload
-    def _probe(path: Path, attr: _PathTest) -> tuple[bool, None] | tuple[None, OSError]: ...
 
-    @overload
-    def _probe(path: Path, attr: Literal["readlink"]) -> tuple[Path, None] | tuple[None, OSError]: ...
-
-
-def _probe(path: Path, attr: _PathTest | Literal["readlink"]) -> tuple[bool | Path, None] | tuple[None, OSError]:
-    """安全调用 Path 探测方法（exists/is_dir/is_file/is_symlink/readlink），捕获 Windows WinError 448/1920 或 EACCES 等 OSError。"""
+def _probe(path: Path, attr: _PathTest) -> tuple[bool, None] | tuple[None, OSError]:
+    """安全调用 Path 探测方法（exists/is_dir/is_file/is_symlink），捕获 Windows WinError 448/1920 或 EACCES 等 OSError。"""
     try:
-        return getattr(path, attr)(), None
+        return bool(getattr(path, attr)()), None
     except OSError as err:
         return None, err
 
@@ -580,7 +670,11 @@ def _skill_entries() -> list[Path]:
 
 
 def _remove_path(p: Path) -> None:
-    if _path_is(p, "is_symlink") or not _path_is(p, "is_dir"):
+    """安全移除路径：Windows NTFS Junction 仅用 os.rmdir 摘除联接点本身（绝不递归删目标目录），symlink/普通文件用 unlink，普通目录用 shutil.rmtree。"""
+    kind, _, _ = probe_link_target(p)
+    if kind == "junction":
+        os.rmdir(p)
+    elif kind == "symlink" or not _path_is(p, "is_dir"):
         p.unlink()
     else:
         shutil.rmtree(p)
@@ -592,26 +686,25 @@ def _entry_state(path: Path, fixed: Path | None) -> dict:
     if not os.path.lexists(path):
         st = "no_skill" if (is_fixed and installed() and not _path_is(skill_of(HERE) / "SKILL.md", "is_file")) else "missing"
         return {"path": str(path), "status": st, "target": None}
-    is_link, err = _probe(path, "is_symlink")
-    if err is not None:
+    kind, target, err = probe_link_target(path)
+    if kind is None and err is not None:
         return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err)}
-    if is_link:
-        target, err = _probe(path, "readlink")
-        if err is not None:
-            return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err)}
+    if kind is not None:
+        if err is not None or target is None:
+            return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err) if err is not None else "无法读取链接目标"}
         exists, err = _probe(path, "exists")
         if err is not None:
-            return {"path": str(path), "status": "broken", "target": str(target), "error": _os_err(err)}
+            return {"path": str(path), "status": "broken", "target": target, "error": _os_err(err)}
         if not exists:
-            return {"path": str(path), "status": "broken", "target": str(target)}
-        if not is_fixed and target != fixed:
-            return {"path": str(path), "status": "stale_copy", "target": str(target)}
+            return {"path": str(path), "status": "broken", "target": target}
+        if not is_fixed and fixed is not None and not same_path(target, fixed):
+            return {"path": str(path), "status": "stale_copy", "target": target}
         has_skill, err = _probe(path / "SKILL.md", "is_file")
         if err is not None:
-            return {"path": str(path), "status": "broken", "target": str(target), "error": _os_err(err)}
+            return {"path": str(path), "status": "broken", "target": target, "error": _os_err(err)}
         if not has_skill:
-            return {"path": str(path), "status": "no_skill", "target": str(target)}
-        return {"path": str(path), "status": "ok", "target": str(target)}
+            return {"path": str(path), "status": "no_skill", "target": target}
+        return {"path": str(path), "status": "ok", "target": target}
     is_dir, err = _probe(path, "is_dir")
     if err is not None:
         return {"path": str(path), "status": "broken", "target": None, "error": _os_err(err)}
@@ -703,10 +796,10 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
     if not _path_is(src / "SKILL.md", "is_file"):
         return []
     fixed = skill_entry()
-    fixed_link, err = _probe(fixed, "is_symlink")
-    if err is not None:
+    fixed_kind, fixed_target, err = probe_link_target(fixed)
+    if fixed_kind is None and err is not None:
         return [f"skill 固定入口 {fixed} 检查失败（{_os_err(err)}）"]
-    if os.path.lexists(fixed) and not fixed_link:
+    if os.path.lexists(fixed) and fixed_kind is None:
         fixed_dir, dir_err = _probe(fixed, "is_dir")
         if dir_err is not None and not force:
             return [f"告警：skill 固定入口 {fixed} 无法访问（{_os_err(dir_err)}），没有更新；请检查装入点或权限，或运行 labmon update --force-skill（或 labmon skill sync --force）尝试覆盖"]
@@ -717,21 +810,23 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
             _remove_path(fixed)
         except OSError as err:
             return [f"skill 固定入口 {fixed} 没能覆盖（{_os_err(err)}）"]
-    try:
-        fixed.parent.mkdir(parents=True, exist_ok=True)
-        _sync_dir(fixed, src)
-    except OSError as err:
-        return [f"skill 固定入口 {fixed} 没能更新（{_os_err(err)}）"]
+    fixed_ready = (fixed_kind is not None and err is None and fixed_target is not None
+                   and same_path(fixed_target, src) and _path_is(fixed, "exists"))
+    if not fixed_ready:
+        try:
+            fixed.parent.mkdir(parents=True, exist_ok=True)
+            _sync_dir(fixed, src)
+        except OSError as err:
+            return [f"skill 固定入口 {fixed} 没能更新（{_os_err(err)}）"]
     entries, notes = _skill_entries(), []
     for e in entries:
-        is_link, link_err = _probe(e, "is_symlink")
-        if link_err is not None:
-            notes.append(f"告警：{e} 检查失败（{_os_err(link_err)}），已跳过")
+        kind, target, target_err = probe_link_target(e)
+        if kind is None and target_err is not None:
+            notes.append(f"告警：{e} 检查失败（{_os_err(target_err)}），已跳过")
             continue
-        if is_link:
-            target, target_err = _probe(e, "readlink")
+        if kind is not None:
             exists, exists_err = _probe(e, "exists")
-            if target_err is None and target == fixed and exists_err is None and exists:
+            if target_err is None and target is not None and same_path(target, fixed) and exists_err is None and exists:
                 continue
             if target_err is not None or exists_err is not None or not exists:          # 断链或目标不可访问：默认自动修复
                 if target_err is not None:
@@ -806,7 +901,7 @@ def ensure_skill(*, force: bool = False) -> list[str]:
             cur = _venv_root(HERE)
             if cur is None:
                 return []
-            if resolve_fixed(fixed_entry()).parent.parent != cur:
+            if not same_path(resolve_fixed(fixed_entry()).parent.parent, cur):
                 return []
             return _link_skill(skill_of(HERE), force=force)
     except (OSError, IndexError):
@@ -871,13 +966,24 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
     return Installed(fixed, short_path, skill, notes)
 
 
-def _version_dir(p: Path, versions: Path) -> str | None:
+def _version_dir(p: PurePath, versions: PurePath) -> str | None:
     """p（入口软链，或包目录）落在 versions/<提交>/ 下的哪一版；不在下面为 None。"""
     try:
-        rel = p.resolve().relative_to(versions.resolve())
-    except (OSError, ValueError):
+        rp: PurePath = p.resolve() if isinstance(p, Path) else p
+        rv: PurePath = versions.resolve() if isinstance(versions, Path) else versions
+    except OSError:
         return None
-    return rel.parts[0] if rel.parts else None
+    if _is_win_like(rp, rv):
+        p_parts = PureWindowsPath(ntpath.normpath(strip_win_long_prefix(str(rp)))).parts
+        v_parts = PureWindowsPath(ntpath.normpath(strip_win_long_prefix(str(rv)))).parts
+        if len(p_parts) <= len(v_parts) or any(ntpath.normcase(a) != ntpath.normcase(b) for a, b in zip(p_parts, v_parts)):
+            return None
+        return p_parts[len(v_parts)]
+    p_parts = PurePosixPath(posixpath.normpath(strip_win_long_prefix(str(rp)))).parts
+    v_parts = PurePosixPath(posixpath.normpath(strip_win_long_prefix(str(rv)))).parts
+    if len(p_parts) <= len(v_parts) or p_parts[:len(v_parts)] != v_parts:
+        return None
+    return p_parts[len(v_parts)]
 
 
 _HOLD = None
@@ -919,7 +1025,7 @@ def _prune(versions: Path, keep: set[str | None]) -> None:
     keep：这次装的、切换前命令入口指着的、skill 入口指着的、当前进程这版；此外有进程持着 ready 共享锁的（hold_version：还在跑的旧 wait）也留着，
     试着加排它锁加上了才删（删的时候持着，起来的进程加不上共享锁）。没有 ready 的是装到一半断了的，一并删。"""
     for d in versions.iterdir():
-        if not d.is_dir() or d.is_symlink() or d.name in keep:
+        if not d.is_dir() or d.is_symlink() or is_junction(d) or d.name in keep:
             continue
         try:
             fh = open(d / "ready", "rb")

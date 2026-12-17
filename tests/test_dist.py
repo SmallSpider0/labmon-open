@@ -1,4 +1,5 @@
 """看板客户端分发与安装的离线测试。"""
+import errno
 import io
 import os
 import shutil
@@ -11,12 +12,12 @@ import tomllib
 import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import no_git_env, skip_on_windows  # noqa: E402
-from tests.sizes import LargeTest, check_requires  # noqa: E402
+from tests.sizes import LargeTest, SmallTest, check_requires  # noqa: E402
 from labmon import dist  # noqa: E402
 
 
@@ -1619,3 +1620,214 @@ raise SystemExit(main(["host", "list"]))
             fb_hint = dist.skill_problem_hint()
         self.assertTrue(any("体检失败" in line and "无法遍历不受信任的装入点" in line for line in fb_lines))
         self.assertIn("无法遍历不受信任的装入点", fb_hint)
+
+
+class WinLinkNormalizationTest(SmallTest):
+    """#1299：Windows 长路径前缀（\\\\?\\ / \\\\?\\UNC\\）、相对软链与 NTFS Junction 的统一识别与安全移除。"""
+
+    def test_strip_prefix_normalize_and_same_path(self):
+        fixed_w = PureWindowsPath(r"C:\Users\Alice\AppData\Local\labmon\skills\lab-experiments")
+        link_w = PureWindowsPath(r"C:\Users\Alice\.claude\skills\lab-experiments")
+        unc_w = PureWindowsPath(r"\\Server\Share\labmon\skills\lab-experiments")
+
+        self.assertEqual(dist.strip_win_long_prefix(r"\\?\C:\Users\Alice\dir"), r"C:\Users\Alice\dir")
+        self.assertEqual(dist.strip_win_long_prefix(r"\??\d:\foo"), r"d:\foo")
+        self.assertEqual(dist.strip_win_long_prefix(r"\\?\UNC\Server\Share\dir"), r"\\Server\Share\dir")
+        self.assertEqual(dist.strip_win_long_prefix(r"\??\unc\Server\Share\dir"), r"\\Server\Share\dir")
+        vol = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\foo"
+        self.assertEqual(dist.strip_win_long_prefix(vol), vol)
+
+        norm_drive = dist.normalize_link_target(link_w, r"\\?\c:\users\alice\AppData\Local\labmon\skills\lab-experiments")
+        self.assertFalse(norm_drive.startswith(r"\\?"))
+        self.assertTrue(dist.same_path(norm_drive, fixed_w))
+
+        norm_unc = dist.normalize_link_target(link_w, r"\\?\UNC\server\share\labmon\skills\lab-experiments\\")
+        self.assertEqual(norm_unc, r"\\server\share\labmon\skills\lab-experiments")
+        self.assertTrue(dist.same_path(norm_unc, unc_w))
+
+        norm_rel = dist.normalize_link_target(link_w, r"..\..\AppData\Local\labmon\skills\lab-experiments")
+        self.assertTrue(dist.same_path(norm_rel, fixed_w))
+        self.assertFalse(dist.same_path("/tmp/A/b", "/tmp/a/b", win=False))
+        self.assertTrue(dist.same_path("/tmp/A/x/../b/", "/tmp/A/b", win=False))
+
+        ver = "a" * 40
+        v_dir = PureWindowsPath(r"c:/users/alice/appdata/local/labmon/versions")
+        exe_p = PureWindowsPath(rf"\\?\C:\Users\Alice\AppData\Local\labmon\versions\{ver}\Scripts\labmon.exe")
+        self.assertEqual(dist._version_dir(exe_p, v_dir), ver)
+        self.assertIsNone(dist._version_dir(PureWindowsPath(r"C:\Users\Alice\other\versions2\abc"), v_dir))
+
+    def test_entry_state_win_extended_prefix_unc_and_relative_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fixed = root / "fixed"
+            fixed.mkdir()
+            (fixed / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
+            link = root / "clients" / ".claude" / "skills" / "lab-experiments"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(os.path.relpath(fixed, link.parent))
+
+            # POSIX 相对软链：自动按 link.parent 展开并与 fixed 判定等价
+            st_rel = dist._entry_state(link, fixed)
+            self.assertEqual(st_rel["status"], "ok")
+
+            # Windows 软链：os.readlink 返回 \\?\C:\... 与 \\?\UNC\... 均正常识别且展示 target 剥离 \\?\
+            win_fixed = PureWindowsPath(r"C:\Users\Alice\AppData\Local\labmon\skills\lab-experiments")
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os, "readlink", return_value=r"\\?\c:\users\alice\AppData\Local\labmon\skills\lab-experiments"):
+                st_win = dist._entry_state(link, win_fixed)  # type: ignore[arg-type]
+            self.assertEqual(st_win["status"], "ok")
+            self.assertEqual(st_win["target"], r"c:\users\alice\AppData\Local\labmon\skills\lab-experiments")
+
+            unc_fixed = PureWindowsPath(r"\\Filesrv\Lab\labmon\skills\lab-experiments")
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os, "readlink", return_value=r"\\?\UNC\filesrv\lab\labmon\skills\lab-experiments"):
+                st_unc = dist._entry_state(link, unc_fixed)  # type: ignore[arg-type]
+            self.assertEqual(st_unc["status"], "ok")
+            self.assertEqual(st_unc["target"], r"\\filesrv\lab\labmon\skills\lab-experiments")
+
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os, "readlink", return_value=r"\\?\C:\Other\lab-experiments"):
+                st_ext = dist._entry_state(link, win_fixed)  # type: ignore[arg-type]
+            self.assertEqual(st_ext["status"], "stale_copy")
+            self.assertEqual(st_ext["target"], r"C:\Other\lab-experiments")
+
+    def test_win_junction_matching_fixed_ok(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, data = root / "home", root / "data"
+            src = root / "src"
+            src.mkdir()
+            (src / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
+            fixed = data / "labmon" / "skills" / "lab-experiments"
+            fixed.parent.mkdir(parents=True)
+            fixed.symlink_to(src)
+            junc = home / ".claude" / "skills" / "lab-experiments"
+            junc.mkdir(parents=True)
+            (junc / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
+            orig_readlink = os.readlink
+
+            def fake_readlink_match(p):
+                return str(fixed) if Path(p) == junc else orig_readlink(p)
+
+            # Python 3.11 路径（无 os.path.isjunction）：靠 os.readlink 兜底识别指向 fixed 的 NTFS Junction
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os.path, "isjunction", None, create=True), \
+                    patch.object(os, "readlink", side_effect=fake_readlink_match), \
+                    patch.object(Path, "home", return_value=home), \
+                    patch.dict(os.environ, {"XDG_DATA_HOME": str(data)}):
+                self.assertTrue(dist.is_junction(junc))
+                st_ok = dist._entry_state(junc, fixed)
+                self.assertEqual(st_ok["status"], "ok")
+                self.assertFalse((st_ok["target"] or "").startswith(r"\\?"))
+                self.assertEqual(dist._link_skill(src), [])
+
+    def test_win_external_junction_force_overwrite_uses_rmdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, data = root / "home", root / "data"
+            src = root / "src"
+            src.mkdir()
+            (src / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
+            fixed = data / "labmon" / "skills" / "lab-experiments"
+            fixed.parent.mkdir(parents=True)
+            fixed.symlink_to(src)
+            junc = home / ".claude" / "skills" / "lab-experiments"
+            junc.mkdir(parents=True)
+            (junc / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
+            other = root / "external_skill"
+            other.mkdir()
+            (other / "precious.txt").write_text("keep-me", encoding="utf-8")
+            orig_readlink, real_rmdir = os.readlink, os.rmdir
+            rmdir_calls: list[Path] = []
+
+            def fake_rmdir(p):
+                rmdir_calls.append(Path(p))
+                if Path(p) == junc:
+                    (junc / "SKILL.md").unlink(missing_ok=True)
+                real_rmdir(p)
+
+            def fake_readlink_ext(p):
+                return str(other) if Path(p) == junc else orig_readlink(p)
+
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os.path, "isjunction", side_effect=lambda p: Path(p) == junc, create=True), \
+                    patch.object(os, "readlink", side_effect=fake_readlink_ext), \
+                    patch.object(os, "rmdir", side_effect=fake_rmdir), \
+                    patch.object(shutil, "rmtree", side_effect=AssertionError("绝不能对 Junction 调用 shutil.rmtree")), \
+                    patch.object(Path, "home", return_value=home), \
+                    patch.dict(os.environ, {"XDG_DATA_HOME": str(data)}):
+                self.assertEqual(dist._entry_state(junc, fixed)["status"], "stale_copy")
+                warn = dist._link_skill(src, force=False)
+                self.assertTrue(any("已有" in n and "没改" in n for n in warn))
+                forced = dist._link_skill(src, force=True)
+                self.assertIn(junc, rmdir_calls)
+                self.assertTrue(any("已强制覆盖" in n for n in forced))
+                self.assertTrue((other / "precious.txt").is_file())
+
+    def test_remove_path_junction_uses_rmdir_never_rmtree(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            junc = root / "junc_dir"
+            junc.mkdir()
+            (junc / "inside.txt").write_text("do-not-recurse", encoding="utf-8")
+            plain = root / "plain_dir"
+            plain.mkdir()
+            (plain / "f.txt").write_text("plain", encoding="utf-8")
+            removed: list[Path] = []
+
+            def fake_readlink(p):
+                if Path(p) == junc:
+                    return r"\\?\C:\target\dir"
+                raise OSError(errno.EINVAL, "not a link")
+
+            # Python 3.11 兜底与断链 Junction（is_dir=False）均走 os.rmdir，不走 shutil.rmtree / unlink
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os.path, "isjunction", None, create=True), \
+                    patch.object(os, "readlink", side_effect=fake_readlink), \
+                    patch.object(os, "rmdir", side_effect=lambda p: removed.append(Path(p))), \
+                    patch.object(shutil, "rmtree", side_effect=AssertionError("Junction 禁止走 rmtree")):
+                dist._remove_path(junc)
+                with patch.object(Path, "is_dir", return_value=False):
+                    dist._remove_path(junc)
+            self.assertEqual(removed, [junc, junc])
+            self.assertTrue((junc / "inside.txt").is_file())
+
+            # 普通目录仍正常走 shutil.rmtree
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os.path, "isjunction", return_value=False, create=True), \
+                    patch.object(os, "readlink", side_effect=OSError(errno.EINVAL, "not a link")):
+                dist._remove_path(plain)
+            self.assertFalse(plain.exists())
+
+    def test_path_entry_points_to_fixed_and_ensure_skill_win_prefix(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fixed = root / "bin" / "labmon"
+            fixed.parent.mkdir(parents=True)
+            fixed.write_text("bin", encoding="utf-8")
+            entry = root / "path" / "labmon"
+            entry.parent.mkdir(parents=True)
+            entry.symlink_to(os.path.relpath(fixed, entry.parent))
+            self.assertTrue(dist.path_entry_points_to_fixed(entry, fixed))
+
+            win_fixed = PureWindowsPath(r"C:\Users\Alice\AppData\Local\labmon\bin\labmon.exe")
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os, "readlink", return_value=r"\\?\c:\users\alice\AppData\Local\labmon\bin\labmon.exe"):
+                self.assertTrue(dist.path_entry_points_to_fixed(entry, win_fixed))  # type: ignore[arg-type]
+            with patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(os, "readlink", return_value=r"\\?\UNC\srv\share\labmon.exe"):
+                self.assertTrue(dist.path_entry_points_to_fixed(entry, PureWindowsPath(r"\\SRV\Share\labmon.exe")))  # type: ignore[arg-type]
+                self.assertFalse(dist.path_entry_points_to_fixed(entry, win_fixed))  # type: ignore[arg-type]
+
+            # ensure_skill 在 Windows 下遇到 resolve_fixed 与 _venv_root 大小写/\\?\ 差异时仍正确触发 _link_skill
+            v_root = PureWindowsPath(r"C:\Users\Alice\AppData\Local\labmon\versions\aaaa")
+            exe_with_prefix = PureWindowsPath(r"\\?\c:\users\alice\appdata\local\labmon\versions\aaaa\Scripts\labmon.exe")
+            with patch.object(dist, "installed", return_value=True), \
+                    patch.object(dist, "_is_win", return_value=True), \
+                    patch.object(dist, "_data_root", return_value=root), \
+                    patch.object(dist, "_venv_root", return_value=v_root), \
+                    patch.object(dist, "_win_fixed_entry", return_value=fixed), \
+                    patch.object(dist, "resolve_fixed", return_value=exe_with_prefix), \
+                    patch.object(dist, "_link_skill", return_value=["ok"]) as link_mock:
+                self.assertEqual(dist.ensure_skill(), ["ok"])
+                link_mock.assert_called_once()
