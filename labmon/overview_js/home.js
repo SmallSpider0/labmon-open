@@ -2223,7 +2223,7 @@ const OCC_PLAN_STEPS_H = [36, 84, 168];
 let TLH = null, TL_POOL = "";
 let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null, planComplete: false};
 let OCC_PLAN = {
-  chunks: [], untilH: 0, until: 0, more: false, end: null, gen: null,
+  chunks: [], untilH: 0, until: 0, more: false, end: null, gen: null, dataGen: null,
   inflightH: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null,
   merged: null, mergedBase: null, mergedKey: "",
 };
@@ -2252,7 +2252,8 @@ function occCoveredPlanH() {
   }
   return baseH;
 }
-function occNeedPlanH() {
+// 纯标量计算当前视图所需的未来推演小时数（严禁调用 tlRange()/tlOccItems()/occSource()，杜绝数据源选择重入递归，#1253）
+function occNeedPlanH(range = null) {
   const baseH = occBasePlanHours();
   if (!Number.isFinite(baseH)) return baseH;
   const now = finiteNum(D.generated);
@@ -2260,16 +2261,21 @@ function occNeedPlanH() {
   const mode = TL.cfg ? TL.cfg.get("tl", "near") : ST.get("ovtl", "near");
   if (!TL.v && mode === "all") return Infinity;
   let t0 = now, t1 = now;
-  if (TL.v) {
+  if (range && typeof range.t0 === "number" && typeof range.t1 === "number") {
+    t0 = range.t0;
+    t1 = range.t1;
+  } else if (TL.v) {
     t0 = now + TL.v.a;
     t1 = now + TL.v.b;
   } else if (mode === "day" || mode === "week") {
     const win = TL_WIN[mode];
     t0 = now + win[1] * 3600;
     t1 = now + win[2] * 3600;
+  } else if (typeof TL.fw === "number" && TL.fw > 0) {
+    t0 = now - TL_FIT.now * TL.fw;
+    t1 = now + (1 - TL_FIT.now) * TL.fw;
   } else {
-    const r = tlRange();
-    t0 = r.t0; t1 = r.t1;
+    return baseH;
   }
   const margin = Math.max(3600, (t1 - t0) * 0.25);
   const aheadH = Math.ceil((t1 + margin - now) / 3600);
@@ -2373,9 +2379,10 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
   const sameGen = OCC_PLAN.gen === gen && OCC_PLAN.chunks.length > 0 && OCC_PLAN.untilH > baseH;
   const fromH = sameGen ? OCC_PLAN.untilH : baseH;
   if (sameGen && fromH >= reqH) return Promise.resolve(false);
-  const qs = Number.isFinite(reqH)
-    ? `plan_only=1&plan_from_h=${fromH}&plan_until_h=${reqH}`
-    : `plan_only=1&plan_from_h=${fromH}`;
+  const mkQs = (fh, uh) => Number.isFinite(uh)
+    ? `plan_only=1&plan_from_h=${fh}&plan_until_h=${uh}`
+    : `plan_only=1&plan_from_h=${fh}`;
+  const qs = mkQs(fromH, reqH);
   const key = `occ-plan:${fromH}:${Number.isFinite(reqH) ? reqH : "all"}`;
   if (!sameGen) etagClear(key);
   const seq = ++OCC_PLAN.req;
@@ -2392,17 +2399,32 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
         OCC_PLAN.errGen = null;
         return hadHint;
       }
-      const body = res.body || {};
-      const chunkFrom = finiteNum(body.plan_from) ?? ((finiteNum(D.generated) || 0) + fromH * 3600);
+      let body = res.body || {};
+      let effFromH = fromH;
+      let appendMode = sameGen;
+      const respGen = body.generated ?? null;
+      // 跨代次防护：增量续拉若服务端快照已推进，绝不将新代次后段拼到旧代次前段，直接从 baseH 重拉单一完整代次
+      if (appendMode && respGen != null && OCC_PLAN.dataGen != null && respGen !== OCC_PLAN.dataGen) {
+        const fullKey = `occ-plan:${baseH}:${Number.isFinite(reqH) ? reqH : "all"}`;
+        etagClear(fullKey);
+        const r2 = await etagFetch(`api/overview/occ.json?${mkQs(baseH, reqH)}`, fullKey, {retry: true});
+        if (seq !== OCC_PLAN.req) return false;
+        body = r2.body || {};
+        effFromH = baseH;
+        appendMode = false;
+      }
+      const effGen = body.generated ?? respGen ?? gen;
+      const chunkFrom = finiteNum(body.plan_from) ?? ((finiteNum(effGen) ?? finiteNum(D.generated) ?? 0) + effFromH * 3600);
       const chunkUntil = finiteNum(body.plan_until) ?? Infinity;
       const chunk = {from: chunkFrom, until: chunkUntil, occ: body.occ || {}};
-      OCC_PLAN.chunks = sameGen ? [...OCC_PLAN.chunks, chunk] : [chunk];
+      OCC_PLAN.chunks = appendMode ? [...OCC_PLAN.chunks, chunk] : [chunk];
       OCC_PLAN.more = !!body.plan_more;
       OCC_PLAN.untilH = OCC_PLAN.more && Number.isFinite(reqH) ? reqH : Infinity;
       OCC_PLAN.until = OCC_PLAN.more ? chunkUntil : Infinity;
       const pe = finiteNum(body.plan_end);
       if (pe != null) OCC_PLAN.end = pe;
       OCC_PLAN.gen = gen;
+      OCC_PLAN.dataGen = effGen;
       OCC_PLAN.err = null;
       OCC_PLAN.errGen = null;
       OCC_PLAN.merged = null;
@@ -2420,7 +2442,7 @@ function loadOverviewOccPlan(targetH = Infinity, {force = false} = {}) {
   OCC_PLAN.prom = p;
   return p;
 }
-function ensureOverviewOcc() {
+function ensureOverviewOcc(range = null) {
   if (!LIVE || !TLH) return;     // 拖着往前或往后看超出首屏覆盖窗时立刻按需拉取（#650/#1253），不等松手
   const gen = D.generated;
   const base = D.occ_days;
@@ -2437,7 +2459,7 @@ function ensureOverviewOcc() {
   }
   const baseH = occBasePlanHours();
   if (Number.isFinite(baseH)) {
-    const needH = occNeedPlanH();
+    const needH = occNeedPlanH(range);
     if (needH > occCoveredPlanH()
         && !(OCC_PLAN.err && OCC_PLAN.errGen === gen)
         && !(OCC_PLAN.prom && OCC_PLAN.inflightH >= needH && OCC_PLAN.reqGen === gen)) {
@@ -2471,7 +2493,6 @@ function tlPoolWaitRowObj(p, sep, grp, inWin) {
 function drawTimeline() {
   const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
   tlBind(box); tlFrame();
-  ensureOverviewOcc();
   const {pGroups, showPoolFilter, grpKey, pool, visHs, hostRows, canHideIdle, hideIdle} = tlVisibleState(TLH.hs, TLH.showHost);
   TL_POOL = pool;
   const visPools = TLH.showHost ? tlVisiblePools(showPoolFilter ? TL_POOL : "") : [];
@@ -2479,7 +2500,8 @@ function drawTimeline() {
   const placedPools = new Set();
   const lastIdxByPool = new Map();
   visHs.forEach((h, idx) => { if (h.pool_id) lastIdxByPool.set(h.pool_id, idx); });
-  const {t0, t1} = tlRange(), rows = [], used = new Set();
+  const range = tlRange(), {t0, t1} = range, rows = [], used = new Set();
+  ensureOverviewOcc(range);
   const tlLegendKey = x => {
     if (x.other || !x.p) {
       const p = otherPersonName(x);
@@ -2789,12 +2811,22 @@ function poolQueueView(p) {
   if (!st) {
     return {items: baseItems, total: baseTotal, hasMore: baseTrunc, loading: false, err: null, needSync: false};
   }
-  if (!baseTrunc && !st.loading) {
+  const gen = D.generated;
+  const stNewer = !!(st.fullFromZero && st.dataGen != null && gen != null && st.dataGen > gen);
+  if (!baseTrunc && !st.loading && !stNewer) {
     delete POOL_Q_MORE[pid];
     return {items: baseItems, total: baseTotal, hasMore: false, loading: false, err: null, needSync: false};
   }
-  const gen = D.generated;
-  if (st.gen === gen) {
+  if (st.fullFromZero) {
+    // 跨代次重建后的整段列表已从 offset=0 覆盖首屏，直接整体替换旧 D 首屏，严禁拼接旧代次前 120 条
+    const items = st.items;
+    const total = Math.max(st.total || 0, items.length);
+    const hasMore = items.length < total && (st.hasMore !== false);
+    const upToDate = st.dataGen === gen || st.snapGen === gen || (st.dataGen != null && gen != null && st.dataGen >= gen);
+    const needSync = !upToDate && LIVE && st.wantCount > baseItems.length && !st.loading && st.syncErrGen !== gen;
+    return {items, total, hasMore, loading: !!st.loading, err: st.err || null, needSync};
+  }
+  if (st.snapGen === gen) {
     const items = st.items.length ? [...baseItems, ...st.items] : baseItems;
     const total = Math.max(st.total || baseTotal, items.length);
     const hasMore = items.length < total && (st.hasMore !== false);
@@ -2820,6 +2852,41 @@ function _mergePoolQueueMeta(body) {
   }
 }
 
+// 从 offset=0 严格按同一快照代次拉齐 [0, targetCount) 完整列表（批次间发生代次变化最多重建 1 次，绝不跨代次拼接，#1253）
+async function _fetchPoolQueueFromZero(pid, targetCount, seq, st, fallbackTotal, maxRebuild = 1) {
+  for (let attempt = 0; attempt <= maxRebuild; attempt++) {
+    const collected = [];
+    let curOff = 0;
+    let total = fallbackTotal;
+    let hasMore = false;
+    let batchGen = null;
+    let genDrift = false;
+    while (collected.length < targetCount) {
+      const lim = Math.min(500, targetCount - collected.length);
+      const key = `pq:${pid}:0:${curOff}:${lim}`;
+      etagClear(key);
+      const res = await etagFetch(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${curOff}&limit=${lim}`, key, {retry: true});
+      if (seq !== st.req) return null;
+      const body = res.body || {};
+      _mergePoolQueueMeta(body);
+      const rg = body.generated ?? null;
+      if (batchGen == null) batchGen = rg;
+      else if (rg != null && rg !== batchGen) { genDrift = true; break; }
+      const got = Array.isArray(body.items) ? body.items : [];
+      for (const row of got) collected.push(row);
+      const tot = Number(body.total);
+      if (Number.isFinite(tot) && tot >= 0) total = tot;
+      hasMore = !!body.has_more;
+      if (!got.length || !hasMore) break;
+      curOff += got.length;
+    }
+    if (!genDrift) {
+      return {items: collected, total, hasMore, dataGen: batchGen, fullFromZero: true};
+    }
+  }
+  throw new Error("排队快照更新中，请稍后重试");
+}
+
 function loadPoolQueueMore(pid, {foldKey = "", sync = false} = {}) {
   if (!LIVE || !pid) return Promise.resolve(false);
   const p = (D.pool?.pools || []).find(x => x && x.id === pid);
@@ -2829,65 +2896,77 @@ function loadPoolQueueMore(pid, {foldKey = "", sync = false} = {}) {
   const gen = D.generated;
   let st = POOL_Q_MORE[pid];
   if (!st) {
-    st = POOL_Q_MORE[pid] = {items: [], total: Number(p.queue?.items_total) || baseLen, hasMore: true, gen, wantCount: baseLen, loading: false, err: null, req: 0, prom: null, syncErrGen: null};
+    st = POOL_Q_MORE[pid] = {
+      items: [], fullFromZero: false, dataGen: gen, snapGen: gen,
+      total: Number(p.queue?.items_total) || baseLen, hasMore: true,
+      wantCount: baseLen, loading: false, err: null, req: 0, prom: null, syncErrGen: null,
+    };
   }
   if (foldKey && !sync) {
     const f = ST.get("cardOpen", {});
     f["tk:" + foldKey] = true;
     ST.set("cardOpen", f);
   }
-  if (st.loading && st.prom && (sync || st.gen === gen)) return st.prom;
+  if (st.loading && st.prom && (sync || st.snapGen === gen)) return st.prom;
   const seq = ++st.req;
   st.loading = true;
   st.err = null;
   if (!sync) render(false);
   const prom = (async () => {
     try {
-      const sameGen = !sync && st.gen === gen;
-      if (sameGen) {
-        const offset = baseLen + st.items.length;
+      const curShown = st.items.length ? (st.fullFromZero ? st.items.length : baseLen + st.items.length) : baseLen;
+      const curDataGen = st.items.length ? (st.dataGen ?? gen) : gen;
+      const targetCount = sync
+        ? Math.max(baseLen + POOL_Q_PAGE, st.wantCount || baseLen + POOL_Q_PAGE)
+        : Math.max(st.wantCount || baseLen, curShown + POOL_Q_PAGE);
+      if (!sync) st.wantCount = targetCount;
+      const canAppend = !sync && (st.fullFromZero || st.snapGen === gen);
+      if (canAppend) {
+        const offset = curShown;
         const limit = POOL_Q_PAGE;
-        st.wantCount = Math.max(st.wantCount || baseLen, offset + limit);
         const key = `pq:${pid}:${offset}:${limit}`;
         const res = await etagFetch(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${offset}&limit=${limit}`, key, {retry: true});
         if (seq !== st.req) return false;
+        if (res.notModified) {
+          st.snapGen = gen;
+          st.syncErrGen = null;
+          return true;
+        }
         const body = res.body || {};
+        const respGen = body.generated ?? null;
+        if (respGen != null && curDataGen != null && respGen !== curDataGen) {
+          // 服务端快照已更新：绝不将新快照 offset 拼到旧列表末尾，改为从 offset=0 整段拉齐最新代次
+          const rebuilt = await _fetchPoolQueueFromZero(pid, targetCount, seq, st, Number(body.total) || baseLen);
+          if (!rebuilt || seq !== st.req) return false;
+          st.items = rebuilt.items;
+          st.fullFromZero = true;
+          st.dataGen = rebuilt.dataGen ?? respGen;
+          st.snapGen = gen;
+          st.total = rebuilt.total;
+          st.hasMore = rebuilt.hasMore;
+          st.syncErrGen = null;
+          return true;
+        }
         _mergePoolQueueMeta(body);
         const got = Array.isArray(body.items) ? body.items : [];
         if (got.length) st.items = [...st.items, ...got];
         const tot = Number(body.total);
         if (Number.isFinite(tot) && tot >= 0) st.total = tot;
         st.hasMore = !!body.has_more;
-        st.gen = gen;
+        st.dataGen = respGen ?? curDataGen;
+        st.snapGen = gen;
         st.syncErrGen = null;
         return true;
       }
-      // 跨快照静默刷新或首次从头续拉：拉取 [baseLen, wantCount) 区间保持已展开条数不塌缩
-      const targetExtra = Math.max(POOL_Q_PAGE, (st.wantCount || baseLen + POOL_Q_PAGE) - baseLen);
-      const collected = [];
-      let curOff = baseLen;
-      let total = Number(p.queue?.items_total) || baseLen;
-      let hasMore = false;
-      while (collected.length < targetExtra) {
-        const lim = Math.min(500, targetExtra - collected.length);
-        const key = `pq:${pid}:${curOff}:${lim}`;
-        etagClear(key);
-        const res = await etagFetch(`api/pool/${encodeURIComponent(pid)}/queue.json?offset=${curOff}&limit=${lim}`, key, {retry: true});
-        if (seq !== st.req) return false;
-        const body = res.body || {};
-        _mergePoolQueueMeta(body);
-        const got = Array.isArray(body.items) ? body.items : [];
-        for (const row of got) collected.push(row);
-        const tot = Number(body.total);
-        if (Number.isFinite(tot) && tot >= 0) total = tot;
-        hasMore = !!body.has_more;
-        if (!got.length || !hasMore) break;
-        curOff += got.length;
-      }
-      st.items = collected;
-      st.total = total;
-      st.hasMore = hasMore;
-      st.gen = gen;
+      // 跨快照静默刷新：从 offset=0 拉齐同代次 [0, targetCount)，保证与最新快照完全一致且不塌缩
+      const rebuilt = await _fetchPoolQueueFromZero(pid, targetCount, seq, st, Number(p.queue?.items_total) || baseLen);
+      if (!rebuilt || seq !== st.req) return false;
+      st.items = rebuilt.items;
+      st.fullFromZero = true;
+      st.dataGen = rebuilt.dataGen ?? gen;
+      st.snapGen = gen;
+      st.total = rebuilt.total;
+      st.hasMore = rebuilt.hasMore;
       st.syncErrGen = null;
       return true;
     } catch (e) {

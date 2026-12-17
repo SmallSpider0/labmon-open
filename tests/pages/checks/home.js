@@ -3144,4 +3144,111 @@ module.exports = function register(ctx) {
     ok(reqs.some(u => u.includes("api/overview/occ.json?plan_only=1")), "应通过扩展后的 api/overview/occ.json 流式拉取未来推演");
     ok(reqs.some(u => u.includes("api/pool/shared/queue.json?offset=120&limit=120")), "应通过 api/pool/<id>/queue.json 分页拉取等待表");
   });
+
+  t("overview", "#1253 R1 回归：跨代次近景 occSource 零递归 & 分页跨代次不拼接不漏项", async () => {
+    const S = clone(OV);
+    S.occ_days = 2;
+    S.occ_plan_until = NOW + 12 * H;
+    S.occ_plan_more = true;
+    S.occ_plan_end = NOW + 29 * H;
+    S.occ = {
+      "srv-a": [{p: "proj-a", n: "near_0", t0: NOW + 1800, t1: NOW + 16 * H, g: [0], st: "plan", pool_plan: true}],
+      "pool:shared": [],
+    };
+    const mkRow = (i, r) => ({
+      kind: "queue", project: "proj-a", name: `q_job_${i}`, root: "/data/p", queue: "jobs/s.txt",
+      host: null, est_host: "srv-a", shared: "shared", backlog: true, gpu_n: 1,
+      state: "backlog", why: "排队中", start: NOW + 600 + i * 300, pool_rank: r,
+    });
+    const initItems = Array.from({length: 120}, (_, i) => mkRow(i, i + 1));
+    S.pool = {
+      pools: [{
+        id: "shared", host_id: "pool:shared", label: "共有池", exclusive: false,
+        gpus: 8, free_gpus: 0, sched_free_gpus: 0, max_free_gpus: 0, online: 2, total: 2, running: 8, queued: 262,
+        hosts: [{id: "srv-a", label: "srv-a", online: true, gpus: 4, free_gpus: 0}],
+        queue: {lists: 1, claims: {"srv-a": 1}, backlog: 262, items: initItems, items_total: 262, items_truncated: true},
+      }],
+    };
+    const C = accCtx(S, ADMIN_ME, "#/");
+    run(C, `
+      globalThis.__OCC_GEN = D.generated;
+      globalThis.__Q_GEN = D.generated + 10;
+      globalThis.__Q_CALLS = [];
+      globalThis.__OCC_CALLS = [];
+      etagFetch = async (url) => {
+        if (url.startsWith("api/overview/occ.json")) {
+          globalThis.__OCC_CALLS.push(url);
+          const g = globalThis.__OCC_GEN;
+          return {
+            notModified: false,
+            body: {
+              occ: {"srv-a": [{p: "proj-a", n: "far_g_" + g, t0: g + 14 * 3600, t1: g + 16 * 3600, g: [0], st: "plan", pool_plan: true}]},
+              generated: g, plan_only: true, plan_from: g + 12 * 3600, plan_until: g + 36 * 3600,
+              plan_more: false, plan_end: g + 29 * 3600,
+            },
+          };
+        }
+        if (url.startsWith("api/pool/shared/queue.json")) {
+          globalThis.__Q_CALLS.push(url);
+          const mOff = /offset=(\\d+)/.exec(url), mLim = /limit=(\\d+)/.exec(url);
+          const off = mOff ? Number(mOff[1]) : 0, lim = mLim ? Number(mLim[1]) : 120;
+          // 服务端新代次：任务 0 已开跑离队，新队列为 q_job_1 .. q_job_261（共 261 条）
+          const total = 261, page = [];
+          for (let k = off; k < Math.min(total, off + lim); k++) {
+            const jobId = k + 1;
+            page.push({
+              kind: "queue", project: "proj-a", name: "q_job_" + jobId, root: "/data/p", queue: "jobs/s.txt",
+              host: null, est_host: "srv-a", shared: "shared", backlog: true, gpu_n: 1,
+              state: "backlog", why: "排队中", start: globalThis.__Q_GEN + 600 + jobId * 300, pool_rank: k + 1,
+            });
+          }
+          return {notModified: false, body: {pool_id: "shared", items: page, total, offset: off, limit: lim, has_more: off + page.length < total, generated: globalThis.__Q_GEN}};
+        }
+        return {notModified: false, body: {}};
+      };
+    `);
+    // 1) P1 复现：已加载未来分段后轮询推进 D.generated，未拖动近景模式调用 occSource()/tlRange()/drawTimeline() 必须零递归且触发新代次刷新
+    await run(C, `loadOverviewOccPlan(36)`);
+    const p1Res = run(C, `(() => {
+      TL.v = null;
+      TL.cfg.set("tl", "near");
+      D.generated += 60;
+      D.occ_plan_until = D.generated + 12 * 3600;
+      globalThis.__OCC_GEN = D.generated;
+      TL.fw = 24 * 3600;
+      const src = occSource();
+      const rng = tlRange();
+      drawTimeline();
+      return {ok: !!src && rng.t1 > rng.t0, hasInflight: OCC_PLAN.inflightH > 0 || OCC_PLAN.gen === D.generated};
+    })()`);
+    ok(p1Res.ok, "跨代次未拖动近景模式调用 occSource/tlRange/drawTimeline 绝不得发生 RangeError 栈溢出");
+    await run(C, `OCC_PLAN.prom || Promise.resolve()`);
+    const p1Fresh = run(C, `occOf("srv-a").some(x => x.n === "far_g_" + D.generated)`);
+    ok(p1Fresh, "跨代次刷新后应异步拉回并替换最新代次的未来推演分段");
+
+    // 2) P2 复现：首屏 D.generated 为旧代次 (0..119)，点击加载更多时服务端已推进 (1..261)，必须从 offset=0 重拉新代次且零漏项、零过期任务 0
+    await run(C, `loadPoolQueueMore("shared", {foldKey: "w:p:shared"})`);
+    const p2Mid = run(C, `(() => {
+      const v = poolQueueView(D.pool.pools[0]);
+      const names = v.items.map(x => x.name);
+      return {
+        n: names.length, total: v.total, hasMore: v.hasMore,
+        hasZero: names.includes("q_job_0"), has120: names.includes("q_job_120"),
+        first: names[0], last: names[names.length - 1], calls: [...globalThis.__Q_CALLS],
+      };
+    })()`);
+    ok(p2Mid.n === 240 && p2Mid.total === 261 && p2Mid.hasMore === true, "代次漂移重建后应准确展示新代次前 240/261 条：" + JSON.stringify(p2Mid));
+    ok(!p2Mid.hasZero && p2Mid.has120 && p2Mid.first === "q_job_1" && p2Mid.last === "q_job_240", "绝不得保留过期任务 0 或漏掉任务 120：" + JSON.stringify(p2Mid));
+    ok(p2Mid.calls.some(u => u.includes("offset=0&limit=240")), "检测到跨代次偏移后应从 offset=0 拉齐最新快照：" + JSON.stringify(p2Mid.calls));
+
+    // 继续加载最后一页（同新代次，直接追加 241..261）
+    await run(C, `loadPoolQueueMore("shared", {foldKey: "w:p:shared"})`);
+    const p2End = run(C, `(() => {
+      const v = poolQueueView(D.pool.pools[0]);
+      const names = v.items.map(x => x.name);
+      return {n: names.length, uniq: new Set(names).size, hasMore: v.hasMore, first: names[0], last: names[names.length - 1], hasZero: names.includes("q_job_0"), has120: names.includes("q_job_120")};
+    })()`);
+    ok(p2End.n === 261 && p2End.uniq === 261 && !p2End.hasMore && !p2End.hasZero && p2End.has120 && p2End.first === "q_job_1" && p2End.last === "q_job_261",
+      "连续翻到底应严格呈现新代次 1..261 完整无漏列表：" + JSON.stringify(p2End));
+  });
 };
