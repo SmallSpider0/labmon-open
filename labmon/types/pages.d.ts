@@ -83,6 +83,7 @@ declare global {
     kind: string;
     level: "ok" | "warn" | "bad" | "mute";
     label: string;
+    bannerBadge: string;
     title: string;
     message: string;
     extra: string;
@@ -162,6 +163,7 @@ declare global {
   function colabInvitationCount(): number;
   function colabInvitationsList(): any[];
   function colabPoolIsUsable(p: any): boolean;
+  function colabIsUnactivatedShell(p: any, liveEntries?: any[]): boolean;
   function colabClearSensitive(): void;
   function colabClearPoolCache(pid: string): void;
   function colabSnapInvitationCount(): number | null;
