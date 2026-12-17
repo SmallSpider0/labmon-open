@@ -1444,7 +1444,7 @@ function colabStatItems(c, nowSec) {
 // Colab 自动三段 Drive 同步：排队阻塞原因、热卡同步阶段与任务级交付投影唯一实现（工作台 #/colab 与项目页共用）
 const COLAB_DRIVE_BLOCK_META = {
   invalid_drive:               {label: "同步参数无效", tone: "bad",  text: "行尾 drive=/pull= 参数不合法，请检查后重新提交"},
-  drive_auth_upgrade_required: {label: "需完整授权",   tone: "warn", text: "供给端需完整 Drive 授权（独立 Drive-only rclone 远端）才能自动同步"},
+  drive_auth_upgrade_required: {label: "需完整授权",   tone: "warn", text: "需要池主配好独立云盘同步授权后才能自动同步"},
   drive_binding_pending:       {label: "待目录共享",   tone: "warn", text: "等待个人 Drive 目录共享就绪后自动启动"},
   drive_not_ready:             {label: "等同步恢复",   tone: "warn", text: "等待池主供给端自动同步能力恢复"},
 };
@@ -1486,7 +1486,7 @@ const COLAB_DRIVE_RESULT_ERR = {
   invalid_input:               "项目输入包不合法或存在路径冲突，请检查后重传",
   result_unconfirmed:          "产物与完整日志尚未确认交付",
   drive_auth_expired:          "Drive 短期授权已过期，恢复供给端后可自动续签补传",
-  drive_auth_upgrade_required: "供给端缺少完整 Drive 授权或独立 Drive-only rclone 远端",
+  drive_auth_upgrade_required: "池主供给端尚未配好独立云盘同步授权",
   missing_target:              "缺少已登记的交付目标",
   runtime_limit:               "持续失联已达运行止损上限",
   release_failed:              "远端释卡尚未确认",

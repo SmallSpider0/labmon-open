@@ -402,8 +402,11 @@ function colabPoolDriveSec(pool, opts = {}) {
       <div class="colab-drive-body">${innerHtml}</div>
     </details>`;
   };
+  const isOwner = !!pool?.is_owner;
   if (!hasSync) {
-    const emptyInner = `<div class="sm mut">尚未同步本池 Google Drive 空间摘要。池主在本机运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 即可同步按人占用、公共资产与回收站用量。</div>`;
+    const emptyInner = isOwner
+      ? `<div class="sm mut">尚未同步本池 Google Drive 空间摘要。可在「设置 → 本机供给端与 Drive 体检」复制给 AI 处理，或在本机运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 同步。</div>`
+      : `<div class="sm mut">池主尚未同步本池 Google Drive 空间摘要。</div>`;
     return fold ? wrapFold(emptyInner, `<span class="badge b-mute">未同步</span>`, false) : emptyInner;
   }
   const denom = total > 0 ? total : Math.max(used, 0);
@@ -468,31 +471,40 @@ function colabPoolDriveSec(pool, opts = {}) {
   if (shrinkScale < 1) {
     banners.push({
       kind: "note",
-      html: `最新实时额度已用 <b>${fmtGb(used)} GiB</b>（活跃 ${fmtGb(live)} GiB），低于上次目录扫描合计（${fmtGb(scanLiveSum)} GiB，可能近期删除过文件）；进度条已按最新占比缩放，运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 可刷新按人明细。`,
+      html: isOwner
+        ? `最新实时额度已用 <b>${fmtGb(used)} GiB</b>（活跃 ${fmtGb(live)} GiB），低于上次目录扫描合计（${fmtGb(scanLiveSum)} GiB，可能近期删除过文件）；进度条已按最新占比缩放，运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 可刷新按人明细。`
+        : `最新实时额度已用 <b>${fmtGb(used)} GiB</b>，低于上次目录扫描合计；进度条已按最新占比缩放，待池主刷新目录扫描后更新明细。`,
     });
   }
   if (truncated) {
     banners.push({
       kind: "warn",
-      html: `本次目录扫描达到单次预算上限，以下为截断后的部分统计结果；清理冗余小文件后重新同步可获完整占比。`,
+      html: `本次目录扫描达到单次预算上限，以下为部分统计结果；清理冗余小文件后重新同步可获完整占比。`,
     });
   }
   if (exMembers.length) {
     const listTxt = exMembers.map(u => `<b>${esc(u.name)}</b>（<code>users/${esc(u.name)}/</code>，${fmtGb(u.gb)} GiB）`).join("、");
     banners.push({
       kind: "warn",
-      html: `<div class="colab-drive-ex">检测到已移出本池的成员残留目录：${listTxt}。如需回收 Drive 空间，可由池主确认备份后在 Google Drive 中清理对应目录。</div>`,
+      html: `<div class="colab-drive-ex">检测到已移出本池的成员残留目录：${listTxt}。如需回收空间，可由池主确认备份后在 Google Drive 中清理对应目录。</div>`,
     });
   }
   if (trashAlert) {
+    const trashActs = isOwner
+      ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="labmon colab drive-cleanup">复制清空命令</button></div>`
+      : "";
     banners.push({
       kind: high ? "bad" : "warn",
-      html: `回收站占用 <b>${fmtGb(trash)} GiB</b>，清空 Drive 回收站可立即释放空间。<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="labmon colab drive-cleanup">复制清空命令</button></div>`,
+      html: isOwner
+        ? `回收站占用 <b>${fmtGb(trash)} GiB</b>，清空 Drive 回收站可立即释放空间。${trashActs}`
+        : `回收站占用 <b>${fmtGb(trash)} GiB</b>，可联系池主清空 Drive 回收站释放空间。`,
     });
   } else if (high) {
     banners.push({
       kind: usedPct >= 95 ? "bad" : "warn",
-      html: `总盘已用 <b>${usedPct}%</b>（仅剩 ${fmtGb(free)} GiB），建议清理旧产物或清空回收站。`,
+      html: isOwner
+        ? `总盘已用 <b>${usedPct}%</b>（仅剩 ${fmtGb(free)} GiB），建议清理旧产物或清空回收站。`
+        : `总盘已用 <b>${usedPct}%</b>（仅剩 ${fmtGb(free)} GiB），建议清理不再需要的旧产物或提醒池主清理。`,
     });
   }
   const inner = storageOverviewCard({
@@ -508,10 +520,12 @@ function colabPoolDriveSec(pool, opts = {}) {
     ],
     barHtml: storageBar(segs, {warnPct: total > 0 ? 85 : null, warnTip: "使用率超过 85% 提醒清理 Google Drive 或清空回收站", legend}),
     banners,
-    breakdownTitle: bkRows.length ? "按成员与公共目录占用分布（与共享盘同款视觉口径）" : "",
+    breakdownTitle: bkRows.length ? "按成员与公共目录占用分布" : "",
     breakdownCols: [["归属 / 目录", false], ["占用", false], ["占比", true]],
     breakdownRows: bkRows,
-    footHtml: `池主可在本机运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 刷新分布；成员仅对本人 <code>users/&lt;账号&gt;/</code> 与公共 <code>shared/</code> 可见。`,
+    footHtml: isOwner
+      ? `池主可在本机运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 刷新分布；成员仅对本人 <code>users/&lt;账号&gt;/</code> 与公共 <code>shared/</code> 可见。`
+      : `成员仅对本人 <code>users/&lt;账号&gt;/</code> 与公共 <code>shared/</code> 可见，清空回收站与清理离池目录由池主执行。`,
   });
   if (!fold) return inner;
   const pctBadge = total > 0 ? `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"}">已用 ${usedPct}%</span>` : `<span class="badge b-mute">已用 ${fmtGb(used)} GiB</span>`;

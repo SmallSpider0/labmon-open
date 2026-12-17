@@ -2871,15 +2871,27 @@ body.more-open { overflow: hidden; }
 .colab-cap-desc { flex: 1 1 auto; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
 .colab-cap-probe { padding: 6px 8px; border-radius: 6px; border: 1px dashed var(--line); background: var(--card); line-height: 1.4; overflow-wrap: anywhere; }
 .colab-cap-probe.is-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); color: var(--warn); }
-/* #1184 Colab 池主 AI 接入引导卡与手动 3 步折叠（宽窄屏零溢出） */
+/* #1184/#1229 Colab 双角色分流、实时分步上手清单与手动命令折叠（CSS Grid 零像素 flex-basis，宽窄屏零溢出） */
+.colab-top-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .colab-onboard-box { margin: 10px 0 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); }
 .colab-onboard-box .account-ai-pre { background: var(--card); border: 1px solid var(--line); }
-.colab-onboard-hd { margin-bottom: 6px; }
-.colab-manual-fold { margin-top: 2px; }
+.colab-onboard-hd { margin-bottom: 8px; }
+.colab-ob-extra { margin-top: 6px; }
+.colab-role-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 10px; margin-top: 8px; align-items: start; }
+.colab-role-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--soft); min-width: 0; }
+.colab-role-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.colab-role-desc { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
+.colab-role-note { padding: 8px 10px; border: 1px dashed var(--line); border-radius: 7px; background: var(--card); line-height: 1.5; }
+.colab-role-note.is-acc { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, var(--card)); color: var(--fg); }
+.colab-role-acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.colab-manual-fold { margin-top: 4px; }
 .colab-manual-body { margin-top: 8px; }
 .colab-manual-ol { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; line-height: 1.5; }
 .colab-manual-ol li { overflow-wrap: anywhere; }
 .colab-manual-ol code, .storage-note-cmd code { word-break: break-all; }
+.colab-drive-setup-bar { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.colab-drive-setup-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.colab-manual-inline { padding-top: 4px; border-top: 1px dashed var(--line); }
 /* #1216 Colab 成员邀请卡、本人 Drive 目录状态条、抽屉三分区成员管理与手机端长邮箱换行 */
 .colab-inv-sec { margin-bottom: 12px; border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
 .colab-inv-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
@@ -2922,6 +2934,7 @@ body.more-open { overflow: hidden; }
 .logtail-note { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); }
 .logtail-foot { text-align: right; }
 @media (max-width: 760px) {
+  .colab-role-grid { grid-template-columns: minmax(0, 1fr); }
   .colab-pool-card .pres-row { grid-template-columns: 36px minmax(44px, 1fr) minmax(0, auto); gap: 6px; }
   .colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
   .colab-pool-card .pres-val { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.3; }
