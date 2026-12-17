@@ -1571,17 +1571,17 @@ svg text { font-size: 11px; fill: var(--muted); }
 .rhy .tk { height: 9px; border-bottom: 1px solid var(--line); background: repeating-linear-gradient(90deg, var(--accent) 0 2px, transparent 2px var(--st)) 0 100% / 100% 7px repeat-x; }
 .rhy .tk.r { background: repeating-linear-gradient(90deg, var(--muted) 0 2px, transparent 2px var(--st)) 0 100% / 100% 5px repeat-x; }
 .rhy .ax { grid-column: 2; display: flex; justify-content: space-between; }
-/* 全站唯一共用可拖动时间轴组件（common.js: renderAxisSlider / bindAxisSlider，#1241）：零盒套盒、细轨道 + 高亮段 + 圆形可拖端点 */
-.ax { display: flex; flex-direction: column; gap: 4px; width: 100%; min-width: 0; margin: 2px 0 8px; }
+/* 全站唯一共用可拖动时间轴组件（common.js: renderAxisSlider / bindAxisSlider，#1241）：零盒套盒、细轨道 + 高亮段 + 圆形可拖端点；专属根类 .ax-ctl 不污染 .rhy .ax */
+.ax-ctl { display: flex; flex-direction: column; gap: 4px; width: 100%; min-width: 0; margin: 2px 0 8px; }
 .ax-hd { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .ax-lbl { font-size: 12px; font-weight: 550; color: var(--fg); }
 .ax-val { font-size: 12.5px; font-weight: 600; color: var(--accent); white-space: nowrap; }
 .ax-wrap { position: relative; padding: 0 9px; }
 .ax-track { position: relative; height: 28px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
-.ax.is-dis .ax-track { cursor: default; }
+.ax-ctl.is-dis .ax-track { cursor: default; }
 .ax-rail { position: absolute; left: 0; right: 0; top: 50%; height: 4px; transform: translateY(-50%); border-radius: 999px; background: color-mix(in srgb, var(--line) 88%, var(--soft)); }
 .ax-fill { position: absolute; top: 50%; height: 4px; transform: translateY(-50%); border-radius: 999px; background: var(--accent); pointer-events: none; transition: left .08s ease, width .08s ease; }
-.ax.is-dragging .ax-fill, .ax.is-dragging .ax-thumb { transition: none; }
+.ax-ctl.is-dragging .ax-fill, .ax-ctl.is-dragging .ax-thumb { transition: none; }
 .ax-thumb { position: absolute; top: 50%; width: 16px; height: 16px; padding: 0; border-radius: 50%; border: 2px solid var(--accent); background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .2); transform: translate(-50%, -50%); cursor: grab; touch-action: none; -webkit-touch-callout: none; z-index: 2; transition: transform .12s ease, box-shadow .12s ease, left .08s ease; }
 .ax-thumb::after { content: ""; position: absolute; inset: -9px; border-radius: 50%; }
 .ax-thumb:hover:not(:disabled) { transform: translate(-50%, -50%) scale(1.12); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent), 0 1px 4px rgba(0, 0, 0, .22); }
@@ -1589,7 +1589,7 @@ svg text { font-size: 11px; fill: var(--muted); }
 .ax-thumb.is-top { z-index: 4; }
 .ax-thumb.is-dragging { cursor: grabbing; transform: translate(-50%, -50%) scale(1.16); box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 24%, transparent), 0 2px 6px rgba(0, 0, 0, .26); z-index: 6; }
 .ax-thumb:disabled { cursor: default; border-color: var(--faint); background: var(--soft); box-shadow: none; }
-.ax.is-dis .ax-fill { background: var(--faint); }
+.ax-ctl.is-dis .ax-fill { background: var(--faint); }
 .ax-ticks { position: relative; height: 16px; margin: 0 9px; }
 .ax-tick { position: absolute; top: 0; transform: translateX(-50%); font-size: 10.5px; line-height: 1.2; color: var(--muted); white-space: nowrap; }
 .ax-tick.is-first { transform: translateX(0); }

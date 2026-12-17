@@ -732,6 +732,8 @@ GRAB_429_CAP_S = 900.0
 GRAB_MAX_TARGETS = 8
 GRAB_MIN_INTERVAL_S = 30
 GRAB_MAX_INTERVAL_S = 3600
+# 4 位小数分钟投影（round(s / 60, 4)）往返换算为秒的最大理论舍入误差为 0.5e-4 * 60 = 0.003 秒
+_GRAB_MIN_ROUNDTRIP_TOL_S = 0.003 + 1e-9
 GRAB_DEFAULT_SETTINGS: dict[str, int | float | None] = {
     "min_s": GRAB_MIN_INTERVAL_S,
     "max_s": 300,
@@ -822,7 +824,7 @@ def _parse_colab_min_to_s_strict(val: object, name: str) -> int:
     if not math.isfinite(f):
         raise ColabPoolError(400, f"{name}须为 0.5–60 之间的数字")
     sec = round(f * 60)
-    if abs(f * 60 - sec) > 1e-4:
+    if abs(f * 60 - sec) > _GRAB_MIN_ROUNDTRIP_TOL_S:
         raise ColabPoolError(400, f"{name}换算后须精确到整数秒（收到 {val}）")
     if sec < GRAB_MIN_INTERVAL_S or sec > GRAB_MAX_INTERVAL_S:
         raise ColabPoolError(400, f"{name}须在 0.5–60 分钟（{GRAB_MIN_INTERVAL_S}–{GRAB_MAX_INTERVAL_S} 秒）之间（收到 {val}）")

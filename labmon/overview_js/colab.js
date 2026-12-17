@@ -4659,6 +4659,8 @@ function colabGrabStepSec(val, dir, big) {
     : (val < 1800 || (val === 1800 && dir < 0)) ? 60 : 300;
   return Math.max(30, Math.min(3600, val + dir * step));
 }
+/** 与后端 model._GRAB_MIN_ROUNDTRIP_TOL_S 对齐的 4 位小数分钟往返容差（0.5e-4 * 60 = 0.003 秒）。 */
+const COLAB_GRAB_MIN_TOL_S = 0.003 + 1e-9;
 /** @param {any} raw @returns {number} */
 function colabGrabParseMinToSec(raw) {
   const str = String(raw ?? "").trim();
@@ -4666,15 +4668,40 @@ function colabGrabParseMinToSec(raw) {
   const n = Number(str);
   if (!Number.isFinite(n)) return NaN;
   const sec = Math.round(n * 60);
-  if (Math.abs(n * 60 - sec) > 1e-4) return NaN;
+  if (Math.abs(n * 60 - sec) > COLAB_GRAB_MIN_TOL_S) return NaN;
   if (sec < 30 || sec > 3600) return NaN;
   return sec;
+}
+/**
+ * 统一解析草稿中的最小/最大巡检秒数（唯一实现）：
+ * 时间轴拖动或服务端同步时以权威整数秒 min_s/max_s 为准（杜绝 40s/50s 等往返舍入失真）；
+ * 仅当用户在数字框手输修改或外部直接覆写 min_min/max_min 时解析分钟串。
+ * @param {any} cfg
+ * @param {"min" | "max"} side
+ * @returns {number}
+ */
+function colabGrabResolveSideSec(cfg, side) {
+  const secKey = side === "min" ? "min_s" : "max_s";
+  const minKey = side === "min" ? "min_min" : "max_min";
+  const dirtyKey = side === "min" ? "min_dirty" : "max_dirty";
+  const authSec = cfg?.[secKey];
+  const minStr = String(cfg?.[minKey] ?? "").trim();
+  if (
+    !cfg?.[dirtyKey]
+    && Number.isInteger(authSec)
+    && authSec >= 30
+    && authSec <= 3600
+    && (minStr === "" || minStr === axisSecToMinStr(authSec))
+  ) {
+    return authSec;
+  }
+  return colabGrabParseMinToSec(minStr);
 }
 /** @param {number} minS @param {number} maxS @returns {string} */
 function colabGrabRangeText(minS, maxS) {
   return minS === maxS ? axisFmtSec(minS) : `${axisFmtSec(minS)} — ${axisFmtSec(maxS)}`;
 }
-/** @type {{pid: string, loading: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: {min_s: number, max_s: number, min_min: string, max_min: string, default_wait_h: string} | null} | null} */
+/** @type {{pid: string, loading: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: {min_s: number, max_s: number, min_min: string, max_min: string, default_wait_h: string, min_dirty?: boolean, max_dirty?: boolean} | null} | null} */
 let CGRAB = null;
 function colabGrabLeave() { CGRAB = null; colabGrabClockSync(); }
 /** @param {any} data */
@@ -4699,12 +4726,14 @@ function colabGrabSyncCfg(data) {
     min_min: axisSecToMinStr(minS),
     max_min: axisSecToMinStr(maxS),
     default_wait_h: String(Number.isFinite(dw) ? dw : 0),
+    min_dirty: false,
+    max_dirty: false,
   };
 }
 /** @param {any} cfg @returns {{lo: number, hi: number}} */
 function colabGrabCfgSecs(cfg) {
-  const mn = colabGrabParseMinToSec(cfg?.min_min);
-  const mx = colabGrabParseMinToSec(cfg?.max_min);
+  const mn = colabGrabResolveSideSec(cfg, "min");
+  const mx = colabGrabResolveSideSec(cfg, "max");
   const lo = Number.isFinite(mn) ? mn : (Number.isFinite(cfg?.min_s) ? cfg.min_s : COLAB_GRAB_DEFAULT_SETTINGS.min_s);
   const hi = Math.max(lo, Number.isFinite(mx) ? mx : (Number.isFinite(cfg?.max_s) ? cfg.max_s : COLAB_GRAB_DEFAULT_SETTINGS.max_s));
   return {lo, hi};
@@ -4717,6 +4746,8 @@ function colabGrabApplyAxis(root, lo, hi) {
   CGRAB.cfg.max_s = hi;
   CGRAB.cfg.min_min = axisSecToMinStr(lo);
   CGRAB.cfg.max_min = axisSecToMinStr(hi);
+  CGRAB.cfg.min_dirty = false;
+  CGRAB.cfg.max_dirty = false;
   CGRAB.err = null;
   const card = root?.closest?.(".card") || document.getElementById("drwp");
   const inMin = /** @type {HTMLInputElement | null} */ (card?.querySelector?.('input[data-cgrabf="min_min"]'));
@@ -4785,8 +4816,10 @@ function colabGrabInput(el) {
   CGRAB.cfg[k] = el.value;
   CGRAB.err = null;
   if (k === "min_min" || k === "max_min") {
-    const mn = colabGrabParseMinToSec(CGRAB.cfg.min_min);
-    const mx = colabGrabParseMinToSec(CGRAB.cfg.max_min);
+    if (k === "min_min") CGRAB.cfg.min_dirty = true;
+    else CGRAB.cfg.max_dirty = true;
+    const mn = colabGrabResolveSideSec(CGRAB.cfg, "min");
+    const mx = colabGrabResolveSideSec(CGRAB.cfg, "max");
     if (Number.isFinite(mn)) CGRAB.cfg.min_s = mn;
     if (Number.isFinite(mx)) CGRAB.cfg.max_s = mx;
     if (Number.isFinite(mn) && Number.isFinite(mx) && mn <= mx) {
@@ -4812,8 +4845,8 @@ async function colabGrabAct(action, tid, yes = "") {
   try {
     if (action === "save-cfg") {
       const c = st.cfg || colabGrabSyncCfg(st.data);
-      const minS = colabGrabParseMinToSec(c.min_min);
-      const maxS = colabGrabParseMinToSec(c.max_min);
+      const minS = colabGrabResolveSideSec(c, "min");
+      const maxS = colabGrabResolveSideSec(c, "max");
       const whStr = String(c.default_wait_h ?? "").trim();
       const wh = whStr === "" ? 0 : (/^\d+$/.test(whStr) ? Number(whStr) : NaN);
       if (!Number.isFinite(minS) || !Number.isFinite(maxS) || minS < 30 || maxS > 3600 || minS > maxS) {
@@ -4925,12 +4958,12 @@ function colabGrabDrawer(pid) {
     <div class="colab-grab-cfg">
       <label class="colab-num-field">
         <span class="colab-field-lbl">最小间隔（分）</span>
-        <input class="ain" type="number" min="0.5" max="60" step="0.5" data-cgrabf="min_min" value="${esc(cfg.min_min)}"${disCfg}>
+        <input class="ain" type="number" min="0.5" max="60" step="any" data-cgrabf="min_min" value="${esc(cfg.min_min)}"${disCfg}>
         <span class="colab-field-hint">0.5–60（0.5 = 30 秒）</span>
       </label>
       <label class="colab-num-field">
         <span class="colab-field-lbl">最大间隔（分）</span>
-        <input class="ain" type="number" min="0.5" max="60" step="0.5" data-cgrabf="max_min" value="${esc(cfg.max_min)}"${disCfg}>
+        <input class="ain" type="number" min="0.5" max="60" step="any" data-cgrabf="max_min" value="${esc(cfg.max_min)}"${disCfg}>
         <span class="colab-field-hint">随机间隔上限</span>
       </label>
       <label class="colab-num-field">

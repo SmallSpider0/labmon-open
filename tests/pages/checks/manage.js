@@ -977,6 +977,20 @@ module.exports = function register(ctx) {
     has(roSc, 'data-ax="proj-markers"');
     has(roSc, "is-dis", "只读模式下里程碑时间轴应标为禁用态");
     ok(!roSc.includes("can-add"), "只读模式下绝不可开放点击空白处新增里程碑");
+
+    // R1 P2 回归：夏令时跳时/回拨日（春季 2026-03-07 +1d/+7d，秋季 2026-11-01 -1d/-7d）纯日历步进不跳日不卡死
+    const dstRes = run(O, `(() => {
+      const s0 = cfTs("2026-03-07"), s1 = cfMarkerStepDay(s0, 1, "2026-03-07"), s7 = cfMarkerStepDay(s0, 7, "2026-03-07");
+      const f0 = cfTs("2026-11-01"), f1 = cfMarkerStepDay(f0, -1, "2026-11-01"), f7 = cfMarkerStepDay(f0, -7, "2026-11-01");
+      const hm0 = cfTs("2026-03-07 12:00"), hm1 = cfMarkerStepDay(hm0, 1, "2026-03-07 12:00");
+      return {
+        s1: cfDayStr(s1), s7: cfDayStr(s7), f1: cfDayStr(f1), f7: cfDayStr(f7),
+        hm1: cfDate({ts: hm1}),
+      };
+    })()`);
+    ok(dstRes.s1 === "2026-03-08" && dstRes.s7 === "2026-03-14", "春季夏令时步进必须精确落日：" + JSON.stringify(dstRes));
+    ok(dstRes.f1 === "2026-10-31" && dstRes.f7 === "2026-10-25", "秋季夏令时回退必须精确落日：" + JSON.stringify(dstRes));
+    ok(dstRes.hm1 === "2026-03-08 12:00", "带时刻里程碑跨夏令时步进应保留原时刻：" + JSON.stringify(dstRes));
     run(O, "CFE = Object.create(null)");
   });
 };

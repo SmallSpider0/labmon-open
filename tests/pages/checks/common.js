@@ -1913,6 +1913,8 @@ function registerSvgAndFilterMenu(ctx) {
     ok(r.fmt.join("|") === "30 秒|1 分|1 分 30 秒|5 分|0.5|5", "时长格式化与分钟串转换应准确：" + r.fmt.join("|"));
     ctx.clean(r.hRange, "#1241 range 时间轴渲染");
     ctx.clean(r.hPts, "#1241 points 时间轴渲染");
+    has(r.hRange, 'class="ax-ctl ax-range"');
+    has(r.hPts, 'class="ax-ctl ax-points"');
     has(r.hRange, 'role="slider"'); has(r.hRange, 'aria-valuetext="30 秒"'); has(r.hRange, 'aria-valuetext="5 分"');
     has(r.hRange, "30 秒 — 5 分"); has(r.hRange, 'data-ax-fill');
     has(r.hPts, 'data-ax-now'); has(r.hPts, "is-gone"); has(r.hPts, "can-add");
@@ -1923,5 +1925,8 @@ function registerSvgAndFilterMenu(ctx) {
     has(r.hPts, 'data-ax-auto-lbl="1"', "未命名节点应标 data-ax-auto-lbl");
     has(ovHtml, ".ax-now span { position: absolute; top: 35px;", "「现在」标签应放轨道下方底带，与上方节点名称自然分离");
     has(ovHtml, ".ax-pt.ax-pt-hi .ax-pt-lbl { bottom: 34px;", "2 级错层上浮标样式应就位");
+    has(ovHtml, ".rhy .ax { grid-column: 2; display: flex; justify-content: space-between; }", "原有 cfRhythm .rhy .ax 横向样式应保持完整");
+    has(ovHtml, ".ax-ctl { display: flex; flex-direction: column;", "新时间轴样式应绑定专属 .ax-ctl 根类");
+    ok(!/(?:^|\n)\.ax\s*(?:\{|\.is-)/.test(ovHtml), "绝不可存在全局裸 .ax 选择器覆盖 .rhy .ax");
   });
 }

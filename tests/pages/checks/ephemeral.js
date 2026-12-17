@@ -3462,7 +3462,7 @@ module.exports = function register(ctx) {
     has(h, 'data-ax="colab-grab"', "应渲染共用时间轴组件");
     has(h, "30 秒 — 5 分", "新默认应显示 30 秒 — 5 分");
     for (const lbl of ["30秒", "1分", "2分", "5分", "10分", "30分", "60分"]) has(h, `>${lbl}<`, "应渲染非线性刻度：" + lbl);
-    has(h, 'min="0.5" max="60" step="0.5" data-cgrabf="min_min" value="0.5"');
+    has(h, 'min="0.5" max="60" step="any" data-cgrabf="min_min" value="0.5"');
 
     // 模拟 Pointer 拖拽左端点到 1 分（1/6 宽度）与右端点到 10 分（4/6 宽度），再测试 Escape 还原与键盘微调
     const dragRes = run(C, `(() => {
@@ -3518,10 +3518,25 @@ module.exports = function register(ctx) {
     ok(!!saved && saved[1]?.min_s === 30 && saved[1]?.max_s === 600 && saved[1]?.min_min === 0.5 && saved[1]?.max_min === 10 && saved[1]?.default_wait_h === null,
       "保存应提交 30 秒与 10 分并保留无限守候：" + JSON.stringify(saved));
 
-    // 非法 < 30 秒（如 0.2 分）前端应立即拦截不发请求
+    // R1 P2 回归：拖动/按键落到 40 秒、50 秒、70 秒等非 30 秒整数倍时，不得因 4 位小数往返舍入被拒保存
+    run(C, 'colabGrabApplyAxis(null, 40, 70);');
+    await run(C, 'colabGrabAct("save-cfg", "")');
+    const saved40 = calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/settings").at(-1);
+    ok(!!saved40 && saved40[1]?.min_s === 40 && saved40[1]?.max_s === 70 && saved40[1]?.min_min === 0.6667 && saved40[1]?.max_min === 1.1667 && !run(C, "CGRAB.err"),
+      "40 秒 / 70 秒应以权威整数秒成功保存且零报错：" + JSON.stringify(saved40) + " err=" + run(C, "CGRAB.err"));
+    // 手动输入 0.8333（50 秒）同样可保存；输入非整数秒 0.51 应被拦截
+    run(C, 'colabGrabInput({dataset: {cgrabf: "min_min"}, value: "0.8333"});');
+    await run(C, 'colabGrabAct("save-cfg", "")');
+    const saved50 = calls.filter(([u]) => u === "api/colab/pools/colab:boss/grab/settings").at(-1);
+    ok(!!saved50 && saved50[1]?.min_s === 50 && !run(C, "CGRAB.err"), "手输 0.8333 分钟应精确解析并保存为 50 秒：" + JSON.stringify(saved50));
+
+    // 非法 < 30 秒（如 0.2 分）或非整数秒（如 0.51 分）前端应立即拦截不发请求
     const cntBefore = calls.length;
     run(C, 'CGRAB.cfg.min_min = "0.2";');
     await run(C, 'colabGrabAct("save-cfg", "")');
     ok(calls.length === cntBefore && String(run(C, "CGRAB.err") || "").includes("0.5–60"), "小于 0.5 分钟应拦截并报中文错误");
+    run(C, 'CGRAB.cfg.min_min = "0.51"; CGRAB.cfg.min_dirty = true;');
+    await run(C, 'colabGrabAct("save-cfg", "")');
+    ok(calls.length === cntBefore && String(run(C, "CGRAB.err") || "").includes("0.5–60"), "非整数秒 0.51 分钟应拦截不发请求");
   });
 };

@@ -3949,17 +3949,18 @@ function axisPctToScale(pct, stops, snap) {
  * @param {number} val
  * @param {number} dir
  * @param {readonly number[]} stops
- * @param {number | ((v: number, d: number, big: boolean) => number)} [step]
+ * @param {number | ((v: number, d: number, big: boolean, key?: string) => number)} [step]
  * @param {boolean} [big]
+ * @param {string} [key]
  * @returns {number}
  */
-function axisStepVal(val, dir, stops, step, big = false) {
+function axisStepVal(val, dir, stops, step, big = false, key = "") {
   const n = Array.isArray(stops) ? stops.length : 0;
   if (n < 2) return val;
   const lo = stops[0], hi = stops[n - 1];
   let next = val;
   if (typeof step === "function") {
-    next = step(val, dir, big);
+    next = step(val, dir, big, key);
   } else if (big && n > 2) {
     if (dir > 0) next = stops.find(x => x > val) ?? hi;
     else next = [...stops].reverse().find(x => x < val) ?? lo;
@@ -4081,7 +4082,7 @@ function renderAxisSlider(opts) {
       }).join("")}</div>`
     : "";
 
-  return `<div class="ax ax-${mode}${dis ? " is-dis" : ""}${extraCls}" data-ax="${esc(kind)}" data-ax-id="${esc(id)}"${metaAttrs} role="group" aria-label="${esc(ariaLabel)}">${hd}${inner}${ticksHtml}</div>`;
+  return `<div class="ax-ctl ax-${mode}${dis ? " is-dis" : ""}${extraCls}" data-ax="${esc(kind)}" data-ax-id="${esc(id)}"${metaAttrs} role="group" aria-label="${esc(ariaLabel)}">${hd}${inner}${ticksHtml}</div>`;
 }
 
 /** @type {Record<string, any>} */
@@ -4331,7 +4332,7 @@ document.addEventListener("keydown", e => {
   else {
     const dir = (keyName === "ArrowRight" || keyName === "ArrowUp" || keyName === "PageUp") ? 1 : -1;
     const big = keyName === "PageUp" || keyName === "PageDown";
-    nextVal = axisStepVal(curVal, dir, cfg.stops, cfg.step, big);
+    nextVal = axisStepVal(curVal, dir, cfg.stops, cfg.step, big, hKey);
   }
   nextVal = Math.max(loBound, Math.min(hiBound, nextVal));
   e.preventDefault?.();

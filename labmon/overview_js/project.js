@@ -540,11 +540,23 @@ function cfRhythm(X) {
 }
 // 里程碑：复用 common.js 唯一可拖动时间轴（points 模式：已过变灰、「现在」红竖线、拖动圆点改日期、点空白处新增）+ 下方明细行联动
 const cfDayStr = t => { const d = new Date(1000 * t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+// 纯本地日历日加减（取中午 12:00 防夏令时 02:00 跳变导致跳日或原地不动）
+const cfDayAdd = (dayStr, deltaDays) => {
+  const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(dayStr || ""));
+  if (!m) return dayStr;
+  const d = new Date(+m[1], +m[2] - 1, +m[3] + deltaDays, 12, 0, 0);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
 const cfMarkerWithDay = (m, day) => { const [, hm = ""] = String(m?.date || "").split(" "); return day + (hm ? " " + hm : ""); };
 const cfMarkerSnapTs = (ts, baseDate = "") => {
   const day = cfDayStr(ts);
   const full = cfMarkerWithDay({date: baseDate}, day);
   return cfTs(full) ?? ts;
+};
+const cfMarkerStepDay = (val, deltaDays, baseDate = "") => {
+  const day = cfDayAdd(cfDayStr(val), deltaDays);
+  const full = cfMarkerWithDay({date: baseDate}, day);
+  return cfTs(full) ?? val;
 };
 function cfMarkerSpan(ms, now) {
   if (!ms.length) return {lo: now - 3 * 86400, hi: now + 30 * 86400};
@@ -978,7 +990,7 @@ async function cfgAct(act, pid) {
   }
   else if (a === "up" || a === "down") { const j = a === "up" ? i - 1 : i + 1; if (v.groups[j]) [v.groups[i], v.groups[j]] = [v.groups[j], v.groups[i]]; }
   else if (a === "mdel") v.markers.splice(i, 1);
-  else if (a === "madd") { const d = new Date(1000 * (D.generated + 7 * 86400)); v.markers.push({date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, label: ""}); }
+  else if (a === "madd") v.markers.push({date: cfDayAdd(cfDayStr(D.generated), 7), label: ""});
   else if (a === "diff") E.show = !E.show;
   else if (a === "reset") { delete CFE[pid]; for (const ck of [...CF_CUSTOM]) if (ck.startsWith(pid + ":")) CF_CUSTOM.delete(ck); }
   else if (a === "save") {
@@ -1058,7 +1070,7 @@ bindAxisSlider("proj-markers", {
       stops: [lo, hi],
       points: ms.map(m => ({key: String(m.i), val: m.t})),
       snap: ts => cfMarkerSnapTs(ts),
-      step: 86400,
+      step: (val, dir, big, key) => cfMarkerStepDay(val, dir * (big ? 7 : 1), X.v.markers[+key]?.date || ""),
       allowAdd: X.write,
       disabled: !X.write,
       formatPoint(key, val) {

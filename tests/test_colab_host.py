@@ -536,14 +536,21 @@ class ColabGrabStateMachineTest(MediumTest):
         CLP.ensure_pool("nova", t=T0)
         self.assertFalse(CLP.get_pool("colab:nova", for_viewer=nova)["has_custom_config"])
 
-        # 支持 30 秒（min_s=30 或 min_min=0.5）与自定义秒级区间
+        # 支持 30 秒（min_s=30 或 min_min=0.5）、自定义秒级区间及 40s/50s/70s 非 30s 倍数往返
         s1 = CLP.update_colab_grab_settings(pid, {"min_s": 30, "max_s": 90}, who=alice, t=T0 + 1)["settings"]
         self.assertEqual(s1, {"min_s": 30, "max_s": 90, "min_min": 0.5, "max_min": 1.5, "default_wait_h": None})
         s2 = CLP.update_colab_grab_settings(pid, {"min_min": 0.5, "max_min": 2}, who=alice, t=T0 + 2)["settings"]
         self.assertEqual(s2, {"min_s": 30, "max_s": 120, "min_min": 0.5, "max_min": 2, "default_wait_h": None})
+        s3 = CLP.update_colab_grab_settings(pid, {"min_s": 40, "max_s": 70}, who=alice, t=T0 + 2.2)["settings"]
+        self.assertEqual(s3, {"min_s": 40, "max_s": 70, "min_min": 0.6667, "max_min": 1.1667, "default_wait_h": None})
+        s4 = CLP.update_colab_grab_settings(pid, dict(s3), who=alice, t=T0 + 2.4)["settings"]
+        self.assertEqual(s4, s3)
+        s5 = CLP.update_colab_grab_settings(pid, {"min_min": 0.8333, "max_min": 1.1667}, who=alice, t=T0 + 2.6)["settings"]
+        self.assertEqual(s5["min_s"], 50)
+        self.assertEqual(s5["max_s"], 70)
 
-        # 非法值拦截：< 30s、> 3600s、min > max、秒与分钟矛盾
-        for bad in ({"min_s": 29}, {"min_min": 0.25}, {"max_s": 3601}, {"min_s": 120, "max_s": 60}, {"min_s": 30, "min_min": 1}):
+        # 非法值拦截：< 30s、> 3600s、min > max、非整秒小数、秒与分钟矛盾
+        for bad in ({"min_s": 29}, {"min_min": 0.25}, {"min_min": 0.51}, {"max_s": 3601}, {"min_s": 120, "max_s": 60}, {"min_s": 30, "min_min": 1}):
             with self.assertRaises(CLP.ColabPoolError) as cm:
                 CLP.update_colab_grab_settings(pid, bad, who=alice, t=T0 + 3)
             self.assertEqual(cm.exception.code, 400)
