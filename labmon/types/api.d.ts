@@ -22,6 +22,10 @@ interface HostDisplay {
   label: string;
   pool_id?: string | null;
   pool_label?: string | null;
+  all_users?: boolean;
+  weight_pool?: string | null;
+  weight_pool_label?: string | null;
+  member_weights?: Readonly<Record<string, number>>;
   caps?: HostCaps;
   unsupported?: Readonly<Record<string, string>>;
   tags?: readonly {k: string; text: string; tip?: string}[];

@@ -36,7 +36,7 @@ from . import lan as L
 from . import store as DB
 from . import workerctl as W
 from .config import (DOMAIN, HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
-                     host_owner, host_users, is_admin_private_host, is_entry, is_other_private_host, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
+                     host_allows_user, host_owner, is_admin_private_host, is_entry, is_other_private_host, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import file_sig, load_json, save_json, snapshot, state_dir, state_root, write_atomic
@@ -290,7 +290,7 @@ def _actor_can_host(h: dict, actor: Actor | None) -> bool:
         return not is_other_private_host(h, None) or is_admin_private_host(h)
     if actor.role == "admin":
         return not is_other_private_host(h, actor)
-    return actor.name.lower() in host_users(h)
+    return host_allows_user(h, actor.name)
 
 
 def _actor_can_pool(pool_id: str, actor: Actor | None, pm: dict[str, dict]) -> bool:
@@ -407,7 +407,7 @@ def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | Non
     for hid, h in act_by_id.items():
         if not _is_direct_borrow(h):
             continue
-        if actor is not None and actor.role != "admin" and actor.name.lower() not in host_users(h):
+        if actor is not None and actor.role != "admin" and not host_allows_user(h, actor.name):
             continue
         bfor = (h.get("borrow") or {}).get("for")
         if bfor and pid not in bfor:
@@ -641,7 +641,7 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None
                             raise ConfigError(f"主机 {s} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），请改选算力池 {POOL_PREFIX}{ep['id']}")
                     else:
                         if who is not None and who.role != "admin":
-                            if who.name.lower() not in host_users(h):
+                            if not host_allows_user(h, who.name):
                                 raise ConfigError(f"主机 {s} 没开给你用，不能加入项目可用算力")
                         elif is_other_private_host(h, who):
                             # 管理员不能新增他人个人私有主机（#236/#479）

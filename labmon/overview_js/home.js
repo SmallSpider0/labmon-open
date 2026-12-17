@@ -464,6 +464,17 @@ function hostCard(h, opts = {}) {
       if (wda?.kind === "gate") notes.push(it("db", `<b style="color:var(--bad)">磁盘闸门已触发</b> <span class="mut">${esc(wda.dg.why || "已暂停放新任务")}</span>`));
       if (h.pool_id) notes.push(it("zap", `共有算力池 <a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
         h.pool_exclusive ? "这台主机归属独占共有算力池，请经算力池统一提交任务" : "这台主机归属开放共有算力池，既可经算力池提交也可直投单台"));
+      if (isLoc && c.tenancy === "public" && !(LIVE && ME && !ME.admin)) {
+        const meta = typeof standaloneMetaOf === "function" ? standaloneMetaOf(h.id) : null;
+        const isAllUsers = Array.isArray(meta?.users) ? meta.users.includes("*") : !!h.all_users;
+        if (isAllUsers) {
+          notes.push(it("users", `实验室公共固定机 <span class="mut">· 全组成员（含后续新增）</span>`));
+        }
+        const ws = hostWeightSummary(h, meta);
+        if (ws.wp || ws.hasCustom) {
+          notes.push(it("sliders", `${[ws.anchorBadge, ws.chipsHtml || `<span class="mut">全员均分（×1）</span>`].filter(Boolean).join(" ")} <span class="mut">· 本机历史用量独立统计，不与共有算力池互串</span>`));
+        }
+      }
       if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`
         + (BMSG?.id === h.id ? `<span class="mut">（${esc(BMSG.msg)}）</span>` : ""),
         h.borrow.swap ? "如需修改借用约定，请联系管理员调整" : ""));

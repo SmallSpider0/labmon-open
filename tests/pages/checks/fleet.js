@@ -838,6 +838,7 @@ module.exports = function register(ctx) {
     ok(!/data-pl="delgo"[^>]*disabled/.test(el(A, "drwp").innerHTML), "勾选强制删除后确认按钮应可点");
     await run(A, `poolAct("delgo", {})`);
     const removed = run(A, "POSTED[1]");
+    ok(run(A, 'PM === null && POP?.k !== "pl-del"'), "删池成功后应退出编辑并关闭确认浮层");
     ok(removed && removed[0] === "api/pools/remove" && removed[1].id === "shared" && removed[1].force === true, "删除载荷不对：" + JSON.stringify(removed));
 
     // 5. 恶意字符串在候选主机名、worker_home、成员名、user_root_prefix 与 fleet_servers 中全部转义

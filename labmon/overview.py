@@ -53,7 +53,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, eta_by_progress, write_page
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -1083,6 +1083,12 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                 sh["pool_hosts"] = sorted(str(x) for x in hp["hosts"])   # 池的份额只算池成员主机（#683）
                 if pw_by_pool.get(hp["id"]):
                     sh["person_weight"] = dict(pw_by_pool[hp["id"]])
+        elif standalone and is_public_standalone(h):
+            sa_mw = host_member_weights(h, pool_map)
+            if sa_mw:
+                sa_pw = F.pool_person_weights(sa_mw, fcfg)
+                if sa_pw:
+                    sh["person_weight"] = sa_pw
         allowed = _host_allowed_projects(h)
         if allowed is not None:
             # 个人主机与受白名单约束的公共固定独立机：eta.json 与 sched.json 仅保留获准项目，并随 sched.json 下发 allowed_projects 硬隔离
@@ -1189,6 +1195,19 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
     if standalone:
         e.update({"cpu_quota": h.get("cpu_quota"), "mem_quota_gb": h.get("mem_quota_gb"), "vram_quota_gb": h.get("vram_quota_gb"),
                   "mps_vram_gb": h.get("mps_vram_gb"), "allow_shared_gpu": bool(h.get("allow_shared_gpu"))})
+        if is_public_standalone(h):
+            if "*" in host_users(h):
+                e["all_users"] = True
+            wp = host_weight_pool(h)
+            if wp:
+                if pool_map is None:
+                    e["weight_pool"] = wp
+                elif wp in pool_map:
+                    e["weight_pool"] = wp
+                    e["weight_pool_label"] = str(pool_map[wp].get("label") or wp)
+            eff_mw = host_member_weights(h, pool_map)
+            if eff_mw:
+                e["member_weights"] = dict(eff_mw)
     if lan_off and prev:
         carried = {k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "clock_skew", "stopped", "series", "dep_last")}
         e = cast(CP.HostEntry, {**e, **carried})
@@ -1464,15 +1483,9 @@ def _build_sched_ctx(projects: list[dict], t: float) -> tuple[dict, dict, dict, 
     return sw, pm_init, fcfg, people
 
 
-def push_host_sched(h: dict, *, ssh_fn: _SSH | None = None, timeout: int = 20) -> tuple[bool, str]:
-    """立即计算并将单台主机的最新 sched.json（含 allowed_projects / owner_projects）同步落盘到目标机（#481）：
-    确保撤回共享/授权并勾选强停时，worker 在处理 kills.json 之前已读到新白名单，绝不因释放槽位误放行被撤回者的后续排队任务。"""
-    t = time.time()
+def _write_host_sched(h: dict, sh: dict, *, ssh_fn: _SSH | None = None, timeout: int = 20) -> tuple[bool, str]:
+    """将已算好的单台主机 sched.json 立即同步落盘到目标机（push_host_sched 与 sync_sched_now 共用唯一实现）。"""
     hid = str(h["id"])
-    sw, pm_init, fcfg, _ = _build_sched_ctx([], t)
-    old = snapshot()
-    _, put_for = _to_worker([], t, sw, old, pool_map=pm_init, fcfg=fcfg)
-    sh = put_for(h)["sched.json"]
     if ssh_fn is None and host_caps(h).link == "agent":
         ok, err = AG.push_put_now(h, {"sched.json": sh}, timeout=float(timeout))
         if ok:
@@ -1501,6 +1514,50 @@ def push_host_sched(h: dict, *, ssh_fn: _SSH | None = None, timeout: int = 20) -
         return True, ""
     except OSError as e:
         return False, str(e)
+
+
+def push_host_sched(h: dict, *, ssh_fn: _SSH | None = None, timeout: int = 20) -> tuple[bool, str]:
+    """立即计算并将单台主机的最新 sched.json（含 allowed_projects / owner_projects / person_weight）同步落盘到目标机（#481/#1260）：
+    确保撤回共享/授权并勾选强停时，worker 在处理 kills.json 之前已读到新白名单，绝不因释放槽位误放行被撤回者的后续排队任务。"""
+    hid = str(h["id"])
+    res = sync_sched_now([h], ssh_fn=ssh_fn, timeout=timeout, clear=False)
+    return res.get(hid, (False, "主机不可同步"))
+
+
+def anchored_standalone_hosts(pid: str, hosts: Iterable[dict] | None = None) -> list[dict]:
+    """返回全部锚定了共有算力池 pid 权重的在用公共固定独立主机（唯一实现，#1260）。"""
+    want = str(pid or "").strip()
+    if not want:
+        return []
+    src = active_hosts() if hosts is None else hosts
+    return [h for h in src if not h.get("returned") and host_weight_pool(h) == want]
+
+
+def sync_sched_now(hosts: Iterable[dict], *, ssh_fn: _SSH | None = None, timeout: int = 20, clear: bool = True) -> dict[str, tuple[bool, str]]:
+    """批量立即下发最新 sched.json 到指定在用主机集合（唯一实现，#1260）：
+    复用 _build_sched_ctx + _to_worker + _write_host_sched，供公共固定机保存权重、撤回共享与算力池权重双向联动共用。"""
+    targets: list[dict] = []
+    seen: set[str] = set()
+    for h in hosts:
+        hid = str((h or {}).get("id") or "")
+        if not hid or hid in seen or h.get("returned"):
+            continue
+        seen.add(hid)
+        targets.append(h)
+    if not targets:
+        return {}
+    t = time.time()
+    sw, pm_init, fcfg, _ = _build_sched_ctx([], t)
+    old = snapshot()
+    _, put_for = _to_worker([], t, sw, old, pool_map=pm_init, fcfg=fcfg)
+    results: dict[str, tuple[bool, str]] = {}
+    for h in targets:
+        hid = str(h["id"])
+        if clear:
+            clear_sent(hid)
+        sh = put_for(h)["sched.json"]
+        results[hid] = _write_host_sched(h, sh, ssh_fn=ssh_fn, timeout=timeout)
+    return results
 
 
 def _gather_hosts(hcfg: dict, put: _Put, use_ssh: bool, old: dict, t: float) -> tuple[dict[str, dict], dict[str, dict], L._LanState, _Readings] | None:

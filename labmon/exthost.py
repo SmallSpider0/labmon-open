@@ -31,10 +31,11 @@ from . import records as RC
 from . import users as U
 from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
-    STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, check_user_root_prefix,
-    edit_host, fmt_time, host_defaults, host_kind, host_owner, host_platform, host_shared_users,
-    host_ssh_key, host_transport, host_users, is_personal_host, parse_time, remove_host,
-    server as server_conf, shell_path, user_hosts,
+    STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, PoolWeightUpdate, active_hosts, add_host,
+    check_member_weights, check_user_root_prefix, edit_host, fmt_time, host_defaults, host_kind,
+    host_member_weights, host_owner, host_platform, host_shared_users, host_ssh_key, host_transport,
+    host_allows_user, host_users, host_weight_pool, is_personal_host, is_public_standalone, parse_time, pools,
+    remove_host, server as server_conf, shell_path, user_hosts, weight_users,
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
@@ -270,11 +271,11 @@ def _norm_bool_flag(data: dict, key: str, *, default: bool = False) -> bool:
 
 
 def _norm_users_field(raw_u: object, owner: str | None) -> list[str] | None:
-    """校验并规范化外部主机 users 字段（机主共享与管理员公共固定机共用，唯一实现，#481）：
+    """校验并规范化外部主机 users 字段（机主共享与管理员公共固定机共用，唯一实现，#481/#1260）：
     - 支持 None、逗号分隔字符串（兼容中文逗号）或账号名列表；
-    - 每个候选账号须存在于账号库并规范化为账号库大小写（允许管理员与普通用户作为共享对象）；
-    - 个人主机（owner 非空）：自动保留机主本人在首位并剔除重复（含机主自身时不重复；传空串/空列表即清空共享只留 [owner]）；
-    - 公共固定机（owner 为空）：返回规范化去重列表，空列表返回 None。"""
+    - 公共固定机（owner 为空）允许 "*" 表示全组成员（含后续新增），自动归一为 ["*"]；
+    - 个人主机（owner 非空）严禁 "*"，自动保留机主本人在首位并剔除重复；
+    - 每个显式候选账号须存在于账号库并规范化为账号库大小写（允许管理员与普通用户作为共享对象）。"""
     if raw_u is None:
         items: list[str] = []
     elif isinstance(raw_u, str):
@@ -283,6 +284,10 @@ def _norm_users_field(raw_u: object, owner: str | None) -> list[str] | None:
         items = [str(x).strip() for x in raw_u if str(x or "").strip()]
     else:
         raise U.Denied(400, "users 要是账号名列表")
+    if "*" in items:
+        if owner:
+            raise U.Denied(400, "个人独立主机不支持使用通配符 \"*\" 授权全组成员，请指定具体共享成员")
+        return ["*"]
     out: list[str] = []
     seen: set[str] = set()
     if owner:
@@ -439,8 +444,75 @@ def _norm_worker_mode(data: dict, existing: dict | None, tr: str) -> str | None:
     return worker_mode
 
 
-def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> dict:
-    """校验并规范化外部主机字段（新增与修改共用）。"""
+def _norm_weight_policy(
+    data: dict, existing: dict | None, hid: str, owner: str | None, users: list[str] | None, is_admin: bool,
+) -> tuple[str | None, dict[str, int | float] | None, PoolWeightUpdate | None]:
+    """校验并规范化公共固定独立主机的权重配置（锚定算力池 weight_pool 或本机 member_weights，#1260）：
+    - 非管理员与个人主机（owner 非空）拒绝配置 weight_pool 与 member_weights；
+    - 锚定共有算力池模式（weight_pool 非空）：校验目标池存在，本机不落盘重复副本；仅有效权重变化时返回 pool_mw_update 供双向写回目标池；
+    - 本机独立权重模式（weight_pool 为空）：复用 check_member_weights 并按授权成员+管理员过滤。"""
+    has_wp_val = "weight_pool" in data and data.get("weight_pool") not in (None, "")
+    has_mw_val = "member_weights" in data and data.get("member_weights") not in (None, {})
+    if not is_admin:
+        if has_wp_val or has_mw_val:
+            raise U.Denied(403, "仅管理员可配置公共固定独立主机的成员调度权重或锚定算力池")
+        return None, None, None
+    if owner:
+        if has_wp_val:
+            raise U.Denied(400, "个人独立主机不支持锚定算力池权重（weight_pool），机主项目默认非抢占优先")
+        if has_mw_val:
+            raise U.Denied(400, "个人独立主机不支持配置成员调度权重（member_weights），机主项目默认非抢占优先")
+        return None, None, None
+    old_wp = host_weight_pool(existing)
+    if "weight_pool" in data:
+        raw_wp = data.get("weight_pool")
+        if raw_wp is None or (isinstance(raw_wp, str) and not raw_wp.strip()):
+            wp = None
+        elif isinstance(raw_wp, str):
+            wp = raw_wp.strip()
+        else:
+            raise U.Denied(400, "weight_pool 要写算力池 ID 字符串")
+    else:
+        wp = old_wp
+    try:
+        pm = pools() if wp or old_wp else {}
+    except ConfigError:
+        pm = {}
+    if wp and wp not in pm:
+        if "weight_pool" in data:
+            raise U.Denied(400, f"找不到要锚定的共有算力池：{wp}")
+        wp = None
+    if wp:
+        if "member_weights" in data and data.get("member_weights") is not None:
+            try:
+                checked_mw = check_member_weights(data.get("member_weights"), f"算力池 {wp}")
+            except ConfigError as e:
+                raise U.Denied(400, str(e)) from e
+            current = pm[wp]["member_weights"]
+            if checked_mw == current:
+                return wp, None, None
+            allowed_pool = weight_users(pm[wp]["members"])
+            filtered = {k: v for k, v in checked_mw.items() if k in allowed_pool}
+            if filtered != current:
+                return wp, None, (wp, filtered)
+        return wp, None, None
+    if existing and old_wp in pm and "member_weights" not in data:
+        # 同时调整授权时，按新名单继承池权重，与删池自动解锚共用生效视图。
+        return None, host_member_weights({**existing, "users": users}, pm) or None, None
+    allowed = weight_users([u.lower() for u in users or []])
+    if "member_weights" in data:
+        try:
+            checked_mw = check_member_weights(data.get("member_weights"), f"主机 {hid}")
+        except ConfigError as e:
+            raise U.Denied(400, str(e)) from e
+    else:
+        checked_mw = host_member_weights(existing, pm)
+    filtered = {k: v for k, v in checked_mw.items() if k in allowed}
+    return None, filtered or None, None
+
+
+def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | None = None) -> tuple[dict, PoolWeightUpdate | None]:
+    """校验并规范化外部主机字段（新增与修改共用），返回 (entry, pool_mw_update)。"""
     _reject_private_key_upload(data)
     is_admin = who.role == "admin"
     hid = str(existing["id"]) if existing else str(data.get("id") or "").strip().lower()
@@ -450,6 +522,9 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
 
     tr, ssh, port, pk, sh, ssh_key = _norm_connection(data, existing, hid, is_admin)
     owner, users = _norm_owner_users(data, existing, who, is_admin)
+    weight_pool, member_weights, pool_mw_update = _norm_weight_policy(data, existing, hid, owner, users, is_admin)
+    if pool_mw_update is not None and (entry_kind != "lan" or not U.can_ops(who, entry_kind)):
+        raise U.Denied(403, "仅内网管理员可修改共有算力池成员权重")
 
     label_in = data["label"] if "label" in data else (existing.get("label") if existing else hid)
     label = str(label_in or "").strip() or hid
@@ -509,7 +584,9 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
         "mps_vram_gb": mps_vram_gb,
         "allow_shared_gpu": True if allow_shared_gpu else None,
         "allow_outside_root": True if allow_outside_root else None,
-    }
+        "weight_pool": weight_pool,
+        "member_weights": member_weights,
+    }, pool_mw_update
 
 
 def _host_view(h: dict, key_info: dict | None = None) -> dict:
@@ -553,6 +630,16 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
         "allow_outside_root": bool(d.get("allow_outside_root")),
         "ssh_key_fp": info.get("fingerprint") if info else None,
     }
+    if is_public_standalone(d):
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = {}
+        wp = host_weight_pool(d)
+        wp_cfg = pm.get(wp) if wp else None
+        out["weight_pool"] = wp if wp_cfg else None
+        out["weight_pool_label"] = str(wp_cfg.get("label") or wp) if wp_cfg else None
+        out["member_weights"] = dict(host_member_weights(d, pm))
     if tr == "agent":
         out["agent"] = AG.host_runtime_view(d["id"])
     return out
@@ -563,7 +650,24 @@ def _user_ext_count(username: str) -> int:
     return sum(1 for h in user_hosts() if U.is_external_host(h) and (str(h.get("owner") or "").strip().lower() == low))
 
 
-def add_external(data: dict, who: U.Ident, *, base_url: str | None = None) -> dict:
+def _pool_sync_targets(pid: str, *, exclude_id: str | None = None) -> list[dict]:
+    """收集需要随共有算力池 pid 权重变更同步下发 sched.json 的在用主机（池内主机 + 其他锚定本池的公共固定独立机）。"""
+    from . import overview as OV
+    try:
+        pm = pools()
+    except ConfigError:
+        pm = {}
+    pcfg = pm.get(pid) or {}
+    want_ids = {str(x) for x in (pcfg.get("active_hosts") or [])}
+    act = active_hosts()
+    out = [h for h in act if str(h.get("id")) in want_ids and str(h.get("id")) != exclude_id]
+    for ah in OV.anchored_standalone_hosts(pid, act):
+        if str(ah.get("id")) != exclude_id:
+            out.append(ah)
+    return out
+
+
+def add_external(data: dict, who: U.Ident, *, entry_kind: str = "", base_url: str | None = None, ssh_fn: SshRunner | None = None) -> dict:
     """新增外部主机（过 lease.need 与 HOSTS_LOCK）；SSH 托管模式生成专用 Ed25519 公钥，Agent 模式颁发绑定单台主机的受限令牌。"""
     LS.need()
     with HOSTS_LOCK:
@@ -571,7 +675,7 @@ def add_external(data: dict, who: U.Ident, *, base_url: str | None = None) -> di
             n = _user_ext_count(who.name)
             if n >= U.USER_EXT_HOSTS:
                 raise U.Denied(409, f"你名下已有 {n} 台外部主机（上限 {U.USER_EXT_HOSTS} 台）：删掉不用的再加")
-        entry = _norm_fields(data, who)
+        entry, pool_mw_update = _norm_fields(data, who, entry_kind=entry_kind)
         hid = entry["id"]
         is_ag = entry.get("transport") == "agent"
         created_key = False
@@ -587,13 +691,16 @@ def add_external(data: dict, who: U.Ident, *, base_url: str | None = None) -> di
                 raise U.Denied(409, str(e)) from e
         try:
             where = "出站 Agent" if is_ag else f"{entry.get('ssh') or '本机'}:{entry.get('port') or 22}"
-            add_host(entry, f"{who.name} 添加了外部主机 {hid}（{where}）")
+            add_host(entry, f"{who.name} 添加了外部主机 {hid}（{where}）", pool_update=pool_mw_update)
         except ConfigError as e:
             if created_key:
                 PF.del_ssh_key(entry.get("owner"), hid)
             raise U.Denied(409, str(e)) from e
         if is_ag:
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
+    if pool_mw_update is not None:
+        from . import overview as OV
+        OV.sync_sched_now(_pool_sync_targets(pool_mw_update[0], exclude_id=hid), ssh_fn=ssh_fn)
     out = {
         "host": _host_view(entry, key_info),
         "pubkey": key_info["pubkey"] if key_info else None,
@@ -787,16 +894,18 @@ def _handle_revoked_users(hid: str, revoked: list[str], who: U.Ident, *,
     return out
 
 
-def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = None,
+def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", base_url: str | None = None,
                   snap: dict | None = None, ssh_fn: SshRunner | None = None) -> dict:
     """修改外部主机配置；改 ssh/port 自动断开旧 ControlMaster 并清旧 known_hosts；切换 transport 同步处理 SSH 密钥与 Agent 令牌；
-    变更共享/授权名单时立即刷新 sched.json，撤回共享默认温和收尾并经 records.tell 通知受影响项目，显式 force_stop_revoked 时受控终止被撤回者在跑任务。"""
+    变更共享/授权名单或成员权重/锚定算力池时立即刷新 sched.json（锚定模式下同步写回目标算力池并联动刷新池主机与其他锚定机）；
+    撤回共享默认温和收尾并经 records.tell 通知受影响项目，显式 force_stop_revoked 时受控终止被撤回者在跑任务。"""
     LS.need()
     force_stop = _norm_bool_flag(data, "force_stop_revoked", default=False)
     revoked: list[str] = []
+    weights_changed = False
     with HOSTS_LOCK:
         old = U.need_external_host(who, hid)
-        new = _norm_fields(data, who, existing=old)
+        new, pool_mw_update = _norm_fields(data, who, entry_kind=entry_kind, existing=old)
         old_ag = CP.host_caps(old).link == "agent"
         new_ag = new.get("transport") == "agent"
         old_managed = (not old_ag) and bool(old.get("ssh")) and host_ssh_key(old) == "managed"
@@ -805,15 +914,15 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
         dir_changed = (old.get("data_root") or "") != (new.get("data_root") or "") or (old.get("worker_home") or "") != (new.get("worker_home") or "")
         owner_changed = (old.get("owner") or "") != (new.get("owner") or "")
         old_other = set(host_shared_users(old)) if is_personal_host(old) else set(host_users(old))
-        new_other = set(host_shared_users(new)) if is_personal_host(new) else set(host_users(new))
-        new_owner_low = host_owner(new)
-        new_is_pers = is_personal_host(new)
-        admin_lows = set() if new_is_pers else {a.lower() for a in U.admins()}
-        revoked = sorted(
-            u for u in (old_other - new_other)
-            if u and u != "*" and u.lower() != new_owner_low and u.lower() not in admin_lows
-        )
+        if "*" in old_other and "*" not in host_users(new):
+            old_other = {k.lower() for k in (U._read().get("users") or {})}
+        admin_lows = set() if is_personal_host(new) else {a.lower() for a in U.admins()}
+        revoked = sorted(u for u in old_other if u != "*" and u not in admin_lows and not host_allows_user(new, u))
         users_changed = (set(host_users(old)) != set(host_users(new))) or owner_changed
+        weights_changed = (
+            (host_weight_pool(old) != host_weight_pool(new))
+            or ((old.get("member_weights") or {}) != (new.get("member_weights") or {}))
+        )
         key_info = None
         if new_managed:
             try:
@@ -822,10 +931,10 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
                 raise U.Denied(409, str(e)) from e
         updates = {k: v for k, v in new.items() if k != "id"}
         try:
-            edit_host(hid, updates, f"{who.name} 修改了外部主机 {hid} 的配置")
+            edit_host(hid, updates, f"{who.name} 修改了外部主机 {hid} 的配置", pool_update=pool_mw_update)
         except ConfigError as e:
             raise U.Denied(409, str(e)) from e
-        if conn_changed or dir_changed or owner_changed or users_changed:
+        if conn_changed or dir_changed or owner_changed or users_changed or weights_changed or pool_mw_update is not None:
             from . import overview as OV
             OV.clear_sent(hid)
         if (not old_ag) and (conn_changed or owner_changed or (old_managed and not new_managed)):
@@ -841,17 +950,26 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
             # 切入 Agent 或变更归属时立即吊销旧令牌并颁发新令牌，防止旧持有人继续访问新主人配置
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
     revoked_summary = None
+    saved_host = next((host_defaults(h) for h in user_hosts() if str(h.get("id")) == hid), host_defaults(new))
     if revoked:
         from . import overview as OV
         # 必须先将更新后的 sched.json（收紧 allowed_projects）同步落盘到目标机，再发送任何受控终止请求，
         # 防止 worker 强停当前任务腾出槽位后按旧白名单立即放行被撤回者的后续排队任务（#481）
-        saved_host = next((h for h in user_hosts() if str(h.get("id")) == hid), new)
         sched_ok, sched_err = OV.push_host_sched(saved_host, ssh_fn=ssh_fn)
         revoked_summary = _handle_revoked_users(
             hid, revoked, who, force_stop=force_stop, snap=snap, ssh_fn=ssh_fn,
             sched_synced=sched_ok, sched_err=sched_err,
         )
+    if weights_changed or pool_mw_update is not None:
+        from . import overview as OV
+        sync_list: list[dict] = [] if revoked else [saved_host]
+        if pool_mw_update is not None:
+            sync_list.extend(_pool_sync_targets(pool_mw_update[0], exclude_id=hid))
+        if sync_list:
+            OV.sync_sched_now(sync_list, ssh_fn=ssh_fn)
     msg_parts = [f"已更新外部主机 {hid}"]
+    if pool_mw_update is not None:
+        msg_parts.append(f"已同步更新锚定算力池 {pool_mw_update[0]} 的成员权重")
     if agent_tok:
         msg_parts.append("已自动颁发新 Agent 令牌，请复制保存")
     if revoked_summary:

@@ -1615,7 +1615,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
           <rect class="node-r" x="520" y="32" width="220" height="58" rx="6"/>
           <text class="t" x="534" y="54">统一调度 / 轮换 / 销毁</text>
-          <text class="s" x="534" y="74">支持指定成员共享</text>
+          <text class="s" x="534" y="74">全员授权与按人权重</text>
 
           <text class="t" x="255" y="66" text-anchor="middle">或</text>
           <path class="edge" d="M490,61 H518" marker-end="url(#ae1)"/>
@@ -1659,7 +1659,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>独立主机可限制 CPU、内存和显存。桌面程序占用显卡时会暂停向这张卡派新任务。</li>
         <li>原生 Windows 可以用 <code>install-worker-task.ps1</code> 常驻。Apple Silicon 上的 MPS 任务默认独占逻辑卡。</li>
         <li>本地工作盘默认剩余不到 20 GiB 时提醒，不到 10 GiB 时暂停接新。预览清理只针对缓存，保留项目目录。</li>
-        <li>共享给指定成员后，已有公共目录只读。新增内容放进独立子目录，撤回默认等在跑任务结束。</li>
+        <li>个人机可共享给指定成员（机主优先）；公共固定机支持全组成员授权与按人权重（可锚定共有池双向联动），且本机历史用量独立统计。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md">worker.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#原生-windows-worker-常驻计划任务不依赖-wsl2">deploy.md「原生 Windows Worker 常驻计划任务」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">workbench.md</a></p>
     </div></details>

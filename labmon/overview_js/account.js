@@ -1612,28 +1612,179 @@ function userPickerAct(act, key) {
   }
 }
 
-let EXT = null;   // {id, mode, isNew, origNew, visit, loading, busy, testing, form, origShared, userActivity, revokeConfirm, pickQ, key, agentTok, agentInfo, agentGuide, agentRT, test, msg, err, forceDel, advOpen}
+let EXT = null;   // {id, mode, isNew, origNew, visit, loading, busy, testing, form, origShared, origAllMembers, userActivity, revokeConfirm, pickQ, key, agentTok, agentInfo, agentGuide, agentRT, test, msg, err, forceDel, advOpen}
 function extLeave() { if (POP?.k === "ext-del") popClose(); EXT = null; }
 function extSharedFromHost(h) {
   const raw = Array.isArray(h?.users) ? h.users.map(x => String(x).trim()).filter(Boolean) : [];
   const ownerLow = String(h?.owner || "").trim().toLowerCase();
   const out = [], seen = new Set();
   for (const u of raw) {
+    if (u === "*") continue;
     const low = u.toLowerCase();
     if (ownerLow && low === ownerLow) continue;
     if (!seen.has(low)) { out.push(u); seen.add(low); }
   }
   return out;
 }
+function extPoolById(pid) {
+  if (!pid) return null;
+  return (D.pool?.pools || []).find(p => p && p.id === pid) || null;
+}
+// 判断公共固定机的 member_weights 是否代表完整锚定池权重（未受指定成员名单裁剪，与后端 config.host_member_weights 一致）
+function extHostHasFullPoolWeights(h) {
+  if (!h) return false;
+  if (h.all_users) return true;
+  if (!Array.isArray(h.users)) return false;
+  const us = h.users.map(u => String(u || "").trim()).filter(Boolean);
+  return !us.length || us.includes("*");
+}
+// 按受限主机授权名单 + 管理员过滤池权重（与后端 config.weight_users 一致）
+function extFilterHostWeights(mw, users) {
+  const norm = extNormWeights(mw);
+  const us = Array.isArray(users) ? users.map(u => String(u || "").trim().toLowerCase()).filter(Boolean) : [];
+  if (!us.length || us.includes("*")) return norm;
+  const allowed = new Set(us);
+  for (const a of extAccountsSplit().admins) allowed.add(a.name.toLowerCase());
+  const out = {};
+  for (const [k, v] of Object.entries(norm)) if (allowed.has(k)) out[k] = v;
+  return out;
+}
+function extSyncPoolWeights(h) {
+  const wp = h?.weight_pool ? String(h.weight_pool) : "";
+  if (!wp || !h?.member_weights || typeof h.member_weights !== "object") return;
+  // 仅允许完整池权重（池保存/锚定保存提交的完整权重/全员公共机）写回 D.pool，严禁拿受限主机裁剪子集覆盖整池
+  if (!h.full && !extHostHasFullPoolWeights(h)) return;
+  const norm = extNormWeights(h.member_weights);
+  const wpObj = extPoolById(wp);
+  if (wpObj) wpObj.member_weights = {...norm};
+  const isEmpty = !Object.keys(norm).length;
+  for (const dh of D.hosts || []) {
+    if (!dh || dh.weight_pool !== wp) continue;
+    if (extHostHasFullPoolWeights(dh) || isEmpty) dh.member_weights = {...norm};
+    else if (Array.isArray(dh.users)) dh.member_weights = extFilterHostWeights(norm, dh.users);
+  }
+}
+function extNormWeights(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const n = Number(v);
+    if (k && Number.isFinite(n) && n > 0 && n <= 1000 && Math.abs(n - 1) >= 1e-9) out[String(k).toLowerCase()] = +(n.toFixed(3));
+  }
+  return out;
+}
+function extAccountsSplit() {
+  const cands = extCandsList() || [];
+  const candByLow = new Map(cands.map(c => [String(c.name || "").toLowerCase(), c]));
+  const rawAccs = Array.isArray(D.accounts) && D.accounts.length ? D.accounts : null;
+  const users = [], admins = [], seen = new Set();
+  if (rawAccs) {
+    for (const a of rawAccs) {
+      const nm = String(a?.name || "").trim(), low = nm.toLowerCase();
+      if (!nm || seen.has(low)) continue;
+      seen.add(low);
+      const c = candByLow.get(low);
+      const item = {name: nm, person: a.person || c?.person || null, avatar_v: c?.avatar_v || null, role: a.role === "admin" ? "admin" : "user"};
+      (item.role === "admin" ? admins : users).push(item);
+    }
+  } else {
+    const meLow = ME?.admin ? String(ME.name || "").toLowerCase() : "";
+    for (const c of cands) {
+      const nm = String(c?.name || "").trim(), low = nm.toLowerCase();
+      if (!nm || seen.has(low)) continue;
+      seen.add(low);
+      const isA = !!meLow && low === meLow;
+      const item = {name: nm, person: c.person || null, avatar_v: c.avatar_v || null, role: isA ? "admin" : "user"};
+      (isA ? admins : users).push(item);
+    }
+  }
+  return {users, admins};
+}
+function extWeightItems(f) {
+  const {users, admins} = extAccountsSplit();
+  const byLow = new Map();
+  for (const u of users) byLow.set(u.name.toLowerCase(), {user: u.name.toLowerCase(), raw: u.name, name: u.person || u.name, admin: false});
+  for (const a of admins) byLow.set(a.name.toLowerCase(), {user: a.name.toLowerCase(), raw: a.name, name: a.person || a.name, admin: true});
+  const list = [], seen = new Set();
+  const add = low => {
+    if (!low || seen.has(low)) return;
+    seen.add(low);
+    const meta = byLow.get(low) || {user: low, raw: low, name: low, admin: false};
+    const w = f.weights?.[low] > 0 ? f.weights[low] : 1;
+    list.push({...meta, weight: w});
+  };
+  const wpObj = f.weight_pool ? extPoolById(f.weight_pool) : null;
+  if (wpObj) {
+    const pMems = Array.isArray(wpObj.members) ? wpObj.members.map(x => String(x).toLowerCase()) : [];
+    if (pMems.includes("*")) for (const u of users) add(u.name.toLowerCase());
+    else for (const m of pMems) add(m);
+  } else if (f.allMembers) {
+    for (const u of users) add(u.name.toLowerCase());
+  } else {
+    for (const m of f.users || []) add(String(m).toLowerCase());
+  }
+  for (const a of admins) {
+    const low = a.name.toLowerCase();
+    if (f.weightAdmins?.has(low) || (f.weights?.[low] > 0 && Math.abs(f.weights[low] - 1) >= 1e-9)) add(low);
+  }
+  if (wpObj) {
+    for (const k of Object.keys(f.weights || {})) add(k);
+  }
+  const tot = list.reduce((acc, r) => acc + r.weight, 0);
+  for (const r of list) r.pct = tot > 0 ? +(100 * r.weight / tot).toFixed(1) : 0;
+  return list;
+}
+function extWeightSet(user, w) {
+  if (!EXT) return;
+  const low = String(user || "").toLowerCase(), n = +(Number(w).toFixed(3));
+  if (!low || !Number.isFinite(n) || n <= 0 || n > 1000) return;
+  if (Math.abs(n - 1) < 1e-9) delete EXT.form.weights[low];
+  else EXT.form.weights[low] = n;
+  EXT.form.weightsDirty = true;
+  EXT.formTouched = true;
+  EXT.err = null;
+  render(false);
+}
+function extWCancel() {
+  if (!EXT?.form?.editW) return;
+  EXT.form.editW = null;
+  render(false);
+}
+function extWCommit(user, raw) {
+  if (!EXT?.form?.editW || EXT.form.editW.user !== user) return;
+  EXT.form.editW = null;
+  const s = String(raw ?? "").trim().replace(/^[×xX]\s*/, "");
+  if (!s) return render(false);
+  const v = Number(s);
+  if (!Number.isFinite(v) || v <= 0 || v > 1000) {
+    EXT.err = "成员调度权重要写 0 到 1000 之间的正数";
+    return render(false);
+  }
+  extWeightSet(user, v);
+}
 function extDefaultForm(h = null) {
   const isAdm = !!ME?.admin;
   const owner = h ? (h.owner || "") : (isAdm ? "" : (ME?.name || ""));
   const host_mode = owner ? "personal" : "public";
+  const rawU = Array.isArray(h?.users) ? h.users.map(x => String(x).trim()).filter(Boolean) : [];
+  const allMembers = host_mode === "public" && (!h ? true : (!!h.all_users || rawU.includes("*")));
+  const wpRaw = host_mode === "public" && h?.weight_pool ? String(h.weight_pool) : "";
+  const wpObj = wpRaw ? extPoolById(wpRaw) : null;
+  const weight_pool = wpObj ? wpRaw : "";
+  const hasHostW = h?.member_weights != null && typeof h.member_weights === "object";
+  // 锚定模式始终以目标池自身完整 member_weights 初始化，防止受限主机的过滤子集丢失池内其他成员权重
+  const srcW = host_mode === "public"
+    ? (wpObj ? (wpObj.member_weights || {}) : (hasHostW ? h.member_weights : {}))
+    : {};
+  const weights = extNormWeights(srcW);
+  const admSet = new Set(extAccountsSplit().admins.map(a => a.name.toLowerCase()));
+  const weightAdmins = new Set(Object.keys(weights).filter(k => admSet.has(k)));
   return {
     id: h?.id || "", label: h?.label || "", transport: h?.transport || "ssh",
     ssh: h?.ssh || "", port: h?.port != null ? String(h.port) : "22",
     platform_kind: h?.platform_kind || "other", ssh_key: h?.ssh_key_mode || (isAdm && h && !h.ssh ? "system" : "managed"),
-    host_mode, owner, users: extSharedFromHost(h),
+    host_mode, owner, allMembers, users: allMembers ? [] : extSharedFromHost(h),
+    weight_pool, weights, weightAdmins, editW: null, weightsDirty: false,
     lease_until: h?.lease_until || "", data_root: h?.data_root || "~/.local/share/labmon/work",
     python: h?.python || "python3",
     disk_warn_gb: h?.disk_warn_gb != null ? String(h.disk_warn_gb) : "20",
@@ -1656,8 +1807,10 @@ async function extLoad(id) {
     if (EXT !== st || st.visit !== visit) return;
     const h = (j.hosts || []).find(x => x.id === id);
     if (!h) { st.err = `找不到外部主机 ${id}（或无权访问）`; st.loading = false; return render(false); }
+    if (extHostHasFullPoolWeights(h)) extSyncPoolWeights({weight_pool: h.weight_pool, member_weights: h.member_weights, full: true});
     st.form = extDefaultForm(h);
     st.origShared = [...st.form.users];
+    st.origAllMembers = !!st.form.allMembers;
     st.userActivity = h.user_activity || {};
     st.revokeConfirm = null;
     st.fp = h.ssh_key_fp || null;
@@ -1695,6 +1848,15 @@ function extSyncManualDefaults(st) {
     f.platform_kind = "none";
   }
 }
+function extApplyAnchorPool(f, pid) {
+  const wpObj = extPoolById(pid);
+  f.weight_pool = wpObj ? wpObj.id : "";
+  f.weights = extNormWeights(wpObj?.member_weights || {});
+  const admSet = new Set(extAccountsSplit().admins.map(a => a.name.toLowerCase()));
+  f.weightAdmins = new Set(Object.keys(f.weights).filter(k => admSet.has(k)));
+  f.editW = null;
+  f.weightsDirty = false;
+}
 function extSegAct(k, val) {
   if (!EXT || EXT.busy || EXT.loading) return;
   if (k === "ai_group") {
@@ -1715,11 +1877,33 @@ function extSegAct(k, val) {
     f.host_mode = val === "personal" ? "personal" : "public";
     if (f.host_mode === "public") {
       f.owner = "";
+      if (!wasPublic && EXT.isNew && !(f.users || []).length) f.allMembers = true;
       if (!wasPublic && f.allow_outside_root) f.allow_outside_root = false;
     } else {
       f.owner = f.owner || ME.name || "";
+      f.allMembers = false;
+      f.weight_pool = "";
+      f.weights = {};
+      f.weightAdmins = new Set();
+      f.editW = null;
+      f.weightsDirty = false;
       const oLow = f.owner.toLowerCase();
       f.users = (f.users || []).filter(u => String(u).toLowerCase() !== oLow);
+    }
+    return render(false);
+  }
+  if (k === "user_scope" && ME?.admin && f.host_mode === "public") {
+    f.allMembers = val === "all";
+    return render(false);
+  }
+  if (k === "weight_mode" && ME?.admin && f.host_mode === "public") {
+    if (val === "pool") {
+      const firstPool = (D.pool?.pools || [])[0]?.id || "";
+      if (firstPool) extApplyAnchorPool(f, f.weight_pool || firstPool);
+    } else {
+      f.weight_pool = "";
+      f.editW = null;
+      f.weightsDirty = true;
     }
     return render(false);
   }
@@ -1729,13 +1913,23 @@ function extSegAct(k, val) {
 function extRevokedInfo(st) {
   if (!st || st.isNew) return {revoked: [], running: 0, queued: 0, queues: 0, byUser: []};
   const f = st.form;
+  if (f.host_mode === "public" && f.allMembers) return {revoked: [], running: 0, queued: 0, queues: 0, byUser: []};
   const curSet = new Set((f.users || []).map(u => String(u).toLowerCase()));
   const newOwnerLow = f.host_mode === "personal" ? String(f.owner || ME?.name || "").trim().toLowerCase() : "";
-  const revoked = (st.origShared || []).filter(u => {
-    const low = String(u).toLowerCase();
-    return low && low !== newOwnerLow && !curSet.has(low);
-  });
   const actMap = st.userActivity || {};
+  let origList = st.origShared || [];
+  if (st.origAllMembers) {
+    const admLows = new Set(extAccountsSplit().admins.map(a => a.name.toLowerCase()));
+    const names = new Set([
+      ...extAccountsSplit().users.map(u => u.name),
+      ...Object.keys(actMap).filter(u => !admLows.has(String(u).toLowerCase())),
+    ]);
+    origList = [...names];
+  }
+  const revoked = origList.filter(u => {
+    const low = String(u).toLowerCase();
+    return low && low !== "*" && low !== newOwnerLow && !curSet.has(low);
+  });
   let running = 0, queued = 0, queues = 0;
   const byUser = [];
   for (const u of revoked) {
@@ -1747,12 +1941,75 @@ function extRevokedInfo(st) {
   }
   return {revoked, running, queued, queues, byUser};
 }
+function extPublicMemRowsHtml(st, dis) {
+  if (!(Array.isArray(D.accounts) && D.accounts.length) && extCandsList() === null) {
+    if (EXT_CANDS.err) {
+      return `<div class="rn-err">加载成员列表失败：${esc(EXT_CANDS.err)} <button type="button" class="lnk" data-upick-act="reload">重试</button></div>`;
+    }
+    return `<div class="empty">${EXT_CANDS.load ? "正在加载成员列表…" : "暂无成员数据"}</div>`;
+  }
+  const f = st.form, {users} = extAccountsSplit();
+  const q = String(st.pickQ?.users || "").trim().toLowerCase();
+  const knownLow = new Set(users.map(u => u.name.toLowerCase()));
+  const selSet = new Set((f.users || []).map(x => String(x).toLowerCase()));
+  const items = [...users];
+  for (const m of f.users || []) {
+    const low = String(m || "").toLowerCase();
+    if (!low || low === "*" || knownLow.has(low)) continue;
+    knownLow.add(low);
+    items.push({name: m, person: null, avatar_v: null, role: "user", unknown: true});
+  }
+  const filtered = (!f.allMembers && q)
+    ? items.filter(u => u.name.toLowerCase().includes(q) || (u.person && u.person.toLowerCase().includes(q)))
+    : items;
+  const wRows = extWeightItems(f);
+  const wByUser = new Map(wRows.map((r, i) => [r.user, {...r, idx: i}]));
+  const totW = wRows.reduce((a, r) => a + r.weight, 0);
+  const hostGpus = ((D.hosts || []).find(x => x.id === st.id)?.status?.info?.gpus || []).length;
+  const can = LIVE && ME && ME.admin && canOps();
+  return filtered.map(u => {
+    const low = u.name.toLowerCase(), ck = f.allMembers || selSet.has(low), lock = !!dis || f.allMembers;
+    const wr = ck ? wByUser.get(low) : null;
+    const avIn = avatarInner(u.name);
+    const c = wr ? poolMemColor(wr.name, wr.idx) : "var(--muted)";
+    const av = u.avatar_v && !avIn.has
+      ? `<span class="fav sm has-av" style="--pc:${esc(c)}" aria-hidden="true"><img class="av-img" src="${esc(avatarUrl(u.name, u.avatar_v))}" alt=""></span>`
+      : `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(u.person || u.name))}</span>`;
+    return `<div class="pl-row pl-mem-row${f.allMembers ? " all-on" : ""}">
+      <label class="pl-lbl${f.allMembers ? " mut" : ""}"><input type="checkbox" data-extf="ext_mem" data-v="${esc(u.name)}"${ck ? " checked" : ""}${lock ? " disabled" : ""}>
+      ${av}<span class="pl-m"><span class="pl-t"><b>${esc(u.person || u.name)}</b>${u.person && u.person !== u.name ? `<span class="sm mut">${esc(u.name)}</span>` : ""}${u.unknown ? `<span class="badge b-warn">账号不存在</span>` : ""}</span></span></label>
+      ${wr ? memberWeightCapHtml(wr, {totW, gpus: hostGpus, editW: f.editW, can: !!can, busy: st.busy, dataAttr: "data-ext", winAttr: "data-extwin"}) : ""}</div>`;
+  }).join("") || `<div class="empty">${q ? "没有匹配的成员" : "还没有已开通的普通用户账号（可在「人员与账号」开通）。"}</div>`;
+}
+function extSearchInput(el) {
+  if (!EXT) return;
+  EXT.pickQ.users = el.value;
+  const box = document.getElementById("ext-pub-memlist");
+  if (box) box.innerHTML = extPublicMemRowsHtml(EXT, EXT.busy || EXT.loading ? "disabled" : "");
+}
 function extInput(el, ev) {
   if (!EXT) return;
   const k = el.dataset.extf;
   if (k === "forceDel") { EXT.forceDel = !!el.checked; return render(false); }
   if (k === "forceStopRevoked") {
     if (EXT.revokeConfirm) EXT.revokeConfirm.forceStop = !!el.checked;
+    return render(false);
+  }
+  if (k === "weight_pool") {
+    EXT.formTouched = true;
+    extApplyAnchorPool(EXT.form, el.value);
+    return render(false);
+  }
+  if (k === "ext_mem") {
+    const nm = String(el.dataset.v || "").trim(), low = nm.toLowerCase();
+    if (!nm) return;
+    EXT.formTouched = true;
+    EXT.revokeConfirm = null;
+    const cur = Array.isArray(EXT.form.users) ? [...EXT.form.users] : [];
+    const idx = cur.findIndex(x => String(x).toLowerCase() === low);
+    if (el.checked && idx < 0) cur.push(nm);
+    else if (!el.checked && idx >= 0) cur.splice(idx, 1);
+    EXT.form.users = cur;
     return render(false);
   }
   EXT.formTouched = true;
@@ -1762,6 +2019,70 @@ function extInput(el, ev) {
 async function extAct(act, d = {}) {
   if (!EXT || EXT.busy) return;
   const st = EXT, visit = st.visit, f = st.form;
+  if (act === "pwe" && d.v) {
+    if (f.weight_pool && !canPoolManage()) return;
+    const low = String(d.v).toLowerCase(), cur = f.weights?.[low] > 0 ? f.weights[low] : 1;
+    f.editW = {user: low, val: wtxt(cur)};
+    render(false);
+    const escU = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(low) : low;
+    const inp = document.querySelector?.(`input[data-extwin="${escU}"]`);
+    if (inp) { inp.focus?.(); inp.select?.(); }
+    return;
+  }
+  if ((act === "pwd" || act === "pwu") && d.v) {
+    if (f.weight_pool && !canPoolManage()) return;
+    const low = String(d.v).toLowerCase(), cur = f.weights?.[low] > 0 ? f.weights[low] : 1;
+    f.editW = null;
+    const to = wStep(cur, act === "pwd" ? -1 : 1);
+    if (to != null) extWeightSet(low, to);
+    return;
+  }
+  if (act === "pwreset") {
+    if (f.weight_pool && !canPoolManage()) return;
+    f.editW = null;
+    f.weights = {};
+    f.weightsDirty = true;
+    st.formTouched = true;
+    st.err = null;
+    return render(false);
+  }
+  if (act === "pwaddadm" && d.v) {
+    if (f.weight_pool && !canPoolManage()) return;
+    f.weightAdmins.add(String(d.v).toLowerCase());
+    st.formTouched = true;
+    return render(false);
+  }
+  if (act === "pwrmadm" && d.v) {
+    if (f.weight_pool && !canPoolManage()) return;
+    const low = String(d.v).toLowerCase();
+    f.weightAdmins.delete(low);
+    delete f.weights[low];
+    if (f.editW?.user === low) f.editW = null;
+    f.weightsDirty = true;
+    st.formTouched = true;
+    return render(false);
+  }
+  if (act === "mem_all") {
+    const {users} = extAccountsSplit();
+    const q = String(st.pickQ?.users || "").trim().toLowerCase();
+    const cur = Array.isArray(f.users) ? [...f.users] : [];
+    const seen = new Set(cur.map(x => String(x).toLowerCase()));
+    for (const u of users) {
+      if (q && !u.name.toLowerCase().includes(q) && !(u.person && u.person.toLowerCase().includes(q))) continue;
+      const low = u.name.toLowerCase();
+      if (!seen.has(low)) { cur.push(u.name); seen.add(low); }
+    }
+    f.users = cur;
+    st.formTouched = true;
+    st.revokeConfirm = null;
+    return render(false);
+  }
+  if (act === "mem_clear") {
+    f.users = [];
+    st.formTouched = true;
+    st.revokeConfirm = null;
+    return render(false);
+  }
   if (act === "delask") { popToggle("ext-del", st.id); st.err = null; return render(false); }
   if (act === "save-cancel") { st.revokeConfirm = null; return render(false); }
   if (act === "save" || act === "save-confirm") {
@@ -1775,12 +2096,27 @@ async function extAct(act, d = {}) {
       }
     }
     const isAg = f.transport === "agent";
-    const ownerVal = ME?.admin ? (f.host_mode === "personal" ? (f.owner || ME.name || "").trim() : "") : (ME?.name || "");
-    const usersVal = Array.isArray(f.users) ? f.users.filter(Boolean) : [];
-    if (ME?.admin && f.host_mode === "personal" && !ownerVal) {
+    const isPub = !!ME?.admin && f.host_mode === "public";
+    const ownerVal = ME?.admin ? (isPub ? "" : (f.owner || ME.name || "").trim()) : (ME?.name || "");
+    const usersVal = isPub
+      ? (f.allMembers ? ["*"] : (Array.isArray(f.users) ? f.users.filter(u => u && u !== "*") : []))
+      : (Array.isArray(f.users) ? f.users.filter(u => u && u !== "*") : []);
+    if (ME?.admin && !isPub && !ownerVal) {
       st.err = "请先为个人私有主机选择一位机主账号";
       if (st.isNew) st.manualOpen = true;
       return render(false);
+    }
+    const weightFields = {};
+    if (isPub) {
+      const wp = (f.weight_pool || "").trim();
+      weightFields.weight_pool = wp || null;
+      if (!wp || f.weightsDirty) {
+        const mw = {};
+        for (const r of extWeightItems(f)) {
+          if (Math.abs(r.weight - 1) >= 1e-9) mw[r.user] = r.weight;
+        }
+        weightFields.member_weights = mw;
+      }
     }
     const body = {
       ...(st.isNew ? {id: (f.id || "").trim()} : {}),
@@ -1794,6 +2130,7 @@ async function extAct(act, d = {}) {
       platform_kind: f.platform_kind || (isAg ? "none" : "other"),
       ...(ME?.admin ? {owner: ownerVal} : {}),
       users: usersVal,
+      ...weightFields,
       ...(confirmed && st.revokeConfirm?.forceStop ? {force_stop_revoked: true} : {}),
       lease_until: (f.lease_until || "").trim() || null,
       data_root: (f.data_root || "").trim() || "~/.local/share/labmon/work",
@@ -1820,8 +2157,24 @@ async function extAct(act, d = {}) {
       st.isNew = false; st.id = j.host?.id || st.id;
       st.revokeConfirm = null;
       if (j.host) {
+        if (j.host.weight_pool && "member_weights" in weightFields) {
+          extSyncPoolWeights({weight_pool: j.host.weight_pool, member_weights: weightFields.member_weights, full: true});
+        } else if (extHostHasFullPoolWeights(j.host)) {
+          extSyncPoolWeights({weight_pool: j.host.weight_pool, member_weights: j.host.member_weights, full: true});
+        }
+        const snapH = (D.hosts || []).find(x => x && x.id === j.host.id);
+        if (snapH) {
+          snapH.weight_pool = isPub ? (j.host.weight_pool ?? null) : null;
+          snapH.weight_pool_label = isPub ? (j.host.weight_pool_label ?? null) : null;
+          snapH.all_users = isPub && Array.isArray(j.host.users) && j.host.users.includes("*");
+          if (!isPub) snapH.member_weights = {};
+          else if (j.host.member_weights && typeof j.host.member_weights === "object") {
+            snapH.member_weights = extNormWeights(j.host.member_weights);
+          }
+        }
         st.form = extDefaultForm({...j.host, ssh_key_mode: j.host.ssh_key});
         st.origShared = [...st.form.users];
+        st.origAllMembers = !!st.form.allMembers;
       }
       if (j.pubkey) { st.key = {pubkey: j.pubkey, fingerprint: j.fingerprint, auth_cmd: j.auth_cmd}; st.keyFresh = true; }
       if (j.agent_token) { st.agentTok = j.agent_token; st.keyFresh = true; }
@@ -1829,7 +2182,7 @@ async function extAct(act, d = {}) {
       if (j.agent_guide) st.agentGuide = j.agent_guide;
       if (j.host?.agent) st.agentRT = j.host.agent;
       st.msg = j.msg || "已保存";
-      if (typeof STANDALONE_META !== "undefined") STANDALONE_META.at = 0;
+      if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
       if (ME?.admin) collectNow(true); else poll();
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); if (st.isNew) st.manualOpen = true; } }
     if (EXT === st && st.visit === visit) { st.busy = false; render(false); }
@@ -1887,7 +2240,7 @@ async function extAct(act, d = {}) {
       if (EXT === st && st.visit === visit) {
         const onDeleted = BG?.kind === "host" && BG.id === st.id;
         extLeave();
-        if (typeof STANDALONE_META !== "undefined") STANDALONE_META.at = 0;
+        if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         if (ME?.admin) collectNow(true); else poll();
         if (onDeleted) { BG = null; return nav("#/"); }
         return closeDrw();
@@ -1914,13 +2267,87 @@ function extRevokeConfirmBox(st, dis) {
     </div>
   </div>`;
 }
+function extPublicAuthWeightHtml(st, dis, can) {
+  const f = st.form, pools = D.pool?.pools || [], {admins} = extAccountsSplit();
+  const wpObj = f.weight_pool ? extPoolById(f.weight_pool) : null;
+  const isAnchored = !!wpObj;
+  const wRows = extWeightItems(f);
+  const wByUser = new Map(wRows.map((r, i) => [r.user, {...r, idx: i}]));
+  const totW = wRows.reduce((a, r) => a + r.weight, 0);
+  const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9);
+  const hostGpus = ((D.hosts || []).find(x => x.id === st.id)?.status?.info?.gpus || []).length;
+  const scopeSeg = `<div class="field ext-span"><span>授权使用成员</span><div class="seg form-seg" role="radiogroup" aria-label="授权使用成员">
+      <button type="button" role="radio" aria-checked="${!!f.allMembers}" class="${f.allMembers ? "on" : ""}" data-extseg="user_scope" data-val="all" ${dis}>全组成员（含后续新增）</button>
+      <button type="button" role="radio" aria-checked="${!f.allMembers}" class="${!f.allMembers ? "on" : ""}" data-extseg="user_scope" data-val="pick" ${dis}>仅指定成员</button>
+    </div><div class="sm mut">${f.allMembers
+      ? "允许所有已开通及后续新注册成员使用本机（与共有算力池 <code>*</code> 口径一致）。"
+      : "仅勾选的成员可在工作台与命令行使用本机（管理员默认可用；留空则仅管理员）。"}</div></div>`;
+  const anchoredPickHtml = isAnchored && !f.allMembers
+    ? `<div class="field ext-span"><span>指定可使用本机的成员</span>
+        ${renderUserPicker({key: "users", mode: "multi", selected: f.users, query: st.pickQ.users, disabled: !!dis, emptyText: "没有匹配的成员"})}</div>` : "";
+  const poolSel = isAnchored && pools.length > 1
+    ? `<select class="ain sm-sel" data-extf="weight_pool" aria-label="选择要锚定的共有算力池" ${dis}>${pools.map(p => `<option value="${esc(p.id)}"${p.id === wpObj.id ? " selected" : ""}>${esc(p.label || p.id)}</option>`).join("")}</select>` : "";
+  const modeSeg = pools.length
+    ? `<div class="ext-w-bar"><div class="seg form-seg" role="radiogroup" aria-label="成员权重来源">
+        <button type="button" role="radio" aria-checked="${isAnchored}" class="${isAnchored ? "on" : ""}" data-extseg="weight_mode" data-val="pool" ${dis}>锚定算力池权重</button>
+        <button type="button" role="radio" aria-checked="${!isAnchored}" class="${!isAnchored ? "on" : ""}" data-extseg="weight_mode" data-val="local" ${dis}>本机独立权重</button>
+      </div>${poolSel}</div>` : "";
+  const canEditW = isAnchored ? (can && canPoolManage()) : can;
+  const resetBtn = canEditW && wRows.length
+    ? `<button type="button" class="btn mini-btn" data-ext="pwreset"${st.busy || !anyCustomW ? " disabled" : ""} ${tip(anyCustomW ? (isAnchored ? "将所锚定算力池的全部成员权重重置为 ×1（均分）" : "将本机全部成员权重重置为 ×1（均分）") : "当前已全部均分")}>恢复均分</button>` : "";
+  const notice = isAnchored
+    ? `<div class="rn-state" style="margin-bottom:8px">已锚定「<b>${esc(wpObj.label || wpObj.id)}</b>」成员权重：${canPoolManage()
+      ? "在此修改会同步更新该算力池（在算力池修改也会同步生效到本机）"
+      : "当前为公网入口，仅可查看或切换锚定关系，修改算力池权重请从内网入口操作"}；本机历史用量仍独立统计，不与算力池互串</div>`
+    : `<div class="sm mut" style="margin-bottom:6px">仅作用于本机按人公平调度；本机历史用量独立统计，不与共有算力池互串（省略或 ×1 为均分，按「竞争期用量 ÷ 权重」排序）。</div>`;
+  const barHtml = wRows.length
+    ? poolWeightBar(wRows, hostGpus, {id: "extwbar", formulaTip: "按人公平公式：本机竞争期用量 ÷ 权重，越小越先放行；本机历史用量独立统计，不与共有算力池互串"})
+    : "";
+  const admWeightRows = wRows.filter(r => r.admin).map((r, i) => {
+    const idx = wByUser.get(r.user)?.idx ?? i;
+    const c = poolMemColor(r.name, idx), avIn = avatarInner(r.raw || r.user);
+    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
+    return `<div class="pl-row pl-mem-row">
+      <span class="pl-lbl">${av}<span class="pl-m"><span class="pl-t"><b>${esc(r.name)}</b>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}<span class="badge b-mute">管理员</span></span></span></span>
+      <span class="pw-inline">${memberWeightCapHtml(r, {totW, gpus: hostGpus, editW: f.editW, can: !!canEditW, busy: st.busy, dataAttr: "data-ext", winAttr: "data-extwin"})}${canEditW ? `<button type="button" class="btn mini-btn" data-ext="pwrmadm" data-v="${esc(r.user)}"${dis} ${tip("移除管理员自定义权重并恢复默认 ×1")}>移除</button>` : ""}</span></div>`;
+  }).join("");
+  const adminsLeft = admins.filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
+  const admAddHtml = canEditW && adminsLeft.length
+    ? `<div class="pw-adms">${adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-ext="pwaddadm" data-v="${esc(a.name.toLowerCase())}"${dis}>+ 为管理员 ${esc(a.person || a.name)} 设权重</button>`).join("")}</div>` : "";
+  let listHtml = "";
+  if (isAnchored) {
+    const normalRows = wRows.filter(r => !r.admin).map((r, i) => {
+      const idx = wByUser.get(r.user)?.idx ?? i;
+      const c = poolMemColor(r.name, idx), avIn = avatarInner(r.raw || r.user);
+      const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
+      return `<div class="pl-row pl-mem-row all-on">
+        <span class="pl-lbl">${av}<span class="pl-m"><span class="pl-t"><b>${esc(r.name)}</b>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}</span></span></span>
+        ${memberWeightCapHtml(r, {totW, gpus: hostGpus, editW: f.editW, can: !!canEditW, busy: st.busy, dataAttr: "data-ext", winAttr: "data-extwin"})}</div>`;
+    }).join("");
+    listHtml = `<div class="pl-list">${normalRows || `<div class="empty">该算力池还没有普通用户成员。</div>`}${admWeightRows}</div>${admAddHtml}`;
+  } else {
+    const searchBar = !f.allMembers
+      ? `<div class="upick-bar" style="margin-bottom:6px">
+          <input class="ain upick-q" type="search" data-extq="users" value="${esc(st.pickQ?.users || "")}" placeholder="按账号或姓名筛选…" autocomplete="off" ${dis}>
+          <span class="sm mut">已选 ${(f.users || []).length} 人</span>
+          <button type="button" class="btn mini-btn" data-ext="mem_all" ${dis}>全选</button>
+          <button type="button" class="btn mini-btn" data-ext="mem_clear" ${dis || !(f.users || []).length ? "disabled" : ""}>清空</button>
+        </div>` : "";
+    listHtml = `${searchBar}<div class="pl-list" id="ext-pub-memlist">${extPublicMemRowsHtml(st, dis)}</div>${admWeightRows ? `<div class="pl-list">${admWeightRows}</div>` : ""}${admAddHtml}`;
+  }
+  const weightSec = `<div class="field ext-span" style="margin-top:4px">
+      <div class="ext-w-hd"><b>成员调度权重</b>${helpTip("pool_weight")}<span class="sp"></span>${resetBtn}</div>
+      ${modeSeg}${notice}${barHtml}${listHtml}
+    </div>`;
+  return `${scopeSeg}${anchoredPickHtml}${weightSec}`;
+}
 function extHostDrawer(id, mode = "") {
   const isNew = !id;
   if (!EXT || (isNew ? !EXT.isNew && EXT.origNew !== true : EXT.id !== id)) {
     const snapH = !isNew ? (D.hosts || []).find(x => x.id === id) : null;
     const initForm = extDefaultForm(snapH);
     EXT = {id, mode: mode || "", isNew, origNew: isNew, visit: Date.now(), loading: false, busy: false, testing: false,
-      form: initForm, origShared: [...initForm.users], userActivity: snapH?.user_activity || {}, revokeConfirm: null,
+      form: initForm, origShared: [...initForm.users], origAllMembers: !!initForm.allMembers, userActivity: snapH?.user_activity || {}, revokeConfirm: null,
       pickQ: {owner: "", users: ""},
       key: null, agentTok: null, agentInfo: null, agentGuide: null, agentRT: null,
       test: null, msg: null, err: null, forceDel: false, advOpen: false, shareOpen: false, keyOpen: false, keyFresh: false,
@@ -1938,22 +2365,20 @@ function extHostDrawer(id, mode = "") {
   const effOwner = isPersonal ? (f.owner || ME?.name || "") : "";
   const inp = (k, label, ph = "", extra = "", cls = "") => `<label${cls ? ` class="${cls}"` : ""}>${label}<input class="ain" data-extf="${k}" value="${esc(f[k] ?? "")}" placeholder="${esc(ph)}" autocomplete="off" ${extra} ${dis}></label>`;
 
-  // 归属与可视化成员选择区块（管理员公共/私有二选一 + 带头像芯片选人；普通用户直选共享成员）
+  // 归属与可视化成员选择区块（管理员公共/私有二选一；公共固定机复用算力池同款全员/指定 + 锚定/独立成员权重 UI；个人机走芯片共享）
   const ownerSec = ME?.admin
     ? `<div class="field ext-span"><span>主机归属</span><div class="seg form-seg" role="radiogroup" aria-label="主机归属">
         <button type="button" role="radio" aria-checked="${!isPersonal}" class="${!isPersonal ? "on" : ""}" data-extseg="host_mode" data-val="public" ${dis}>实验室公共固定机</button>
         <button type="button" role="radio" aria-checked="${isPersonal}" class="${isPersonal ? "on" : ""}" data-extseg="host_mode" data-val="personal" ${dis}>个人私有主机</button>
-      </div><div class="sm mut">${!isPersonal ? "归属实验室公共固定机（由管理员统一管理），可在下方勾选授权使用成员" : "归属指定机主本人管理（支持再共享给其他成员，有空资源时机主项目非抢占优先）"}</div></div>
+      </div><div class="sm mut">${!isPersonal ? "归属实验室公共固定机（由管理员统一管理），支持全员授权与按人公平调度权重" : "归属指定机主本人管理（支持再共享给其他成员，有空资源时机主项目非抢占优先）"}</div></div>
       ${isPersonal ? `<div class="field ext-span"><span>选择机主</span>${renderUserPicker({key: "owner", mode: "single", selected: effOwner, query: st.pickQ.owner, disabled: !!dis, emptyText: "没有匹配的账号"})}</div>` : ""}`
     : `<div class="sm mut ext-span">归属：<b>${esc(ME?.name || "本人")}</b>（个人主机，最多 3 台；可在下方选择共享给指定成员）</div>`;
 
-  const sharePickerTitle = isPersonal ? "共享给其他成员（可选）" : "授权使用成员（可选）";
-  const sharePickerHint = isPersonal
-    ? "留空为纯个人私有；被共享成员（含管理员）仅可用本人项目与目录围栏，无主机管理权；有空资源时机主项目非抢占优先。撤回共享默认温和收尾。"
-    : "勾选后对应成员可在工作台与命令行使用这台实验室公共固定机（留空则仅管理员可用或按人员页分配）。";
-  const sharePickerHtml = `<div class="field ext-span"><span>${sharePickerTitle}</span>
-      ${renderUserPicker({key: "users", mode: "multi", selected: f.users, exclude: isPersonal ? effOwner : "", query: st.pickQ.users, disabled: !!dis, emptyText: isPersonal ? "暂无其他可共享成员" : "没有匹配的成员"})}
-      <div class="sm mut">${sharePickerHint}</div></div>`;
+  const sharePickerHtml = isPersonal
+    ? `<div class="field ext-span"><span>共享给其他成员（可选）</span>
+        ${renderUserPicker({key: "users", mode: "multi", selected: f.users, exclude: effOwner, query: st.pickQ.users, disabled: !!dis, emptyText: "暂无其他可共享成员"})}
+        <div class="sm mut">留空为纯个人私有；被共享成员（含管理员）仅可用本人项目与目录围栏，无主机管理权；有空资源时机主项目非抢占优先。撤回共享默认温和收尾。</div></div>`
+    : extPublicAuthWeightHtml(st, dis, can);
 
   const agentCard = isAg ? (st.agentTok || st.agentInfo ? `<div class="secret" role="status">
       <div class="row wrap"><b>客户端直连令牌（免开 SSH）</b>
@@ -2006,13 +2431,17 @@ function extHostDrawer(id, mode = "") {
       </div></div>` : ""}`}
     </div>${keyCard}`;
   const shareFormHtml = `<div class="aform ext-grid">${ownerSec}${sharePickerHtml}</div>`;
-  const shareTitle = isPersonal ? "归属与共享成员" : "归属与授权成员";
+  const shareTitle = isPersonal ? "归属与共享成员" : "归属、授权成员与调度权重";
   const shareSec = dSec(shareTitle, shareFormHtml,
     isShareMode ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(st.id))}">完整主机配置</button>` : "");
   const shareCnt = (f.users || []).length;
+  const wpSumObj = !isPersonal && f.weight_pool ? extPoolById(f.weight_pool) : null;
+  const customWCnt = !isPersonal ? extWeightItems(f).filter(r => Math.abs(r.weight - 1) >= 1e-9).length : 0;
+  const pubMemTxt = f.allMembers ? "全组成员可用" : (shareCnt ? `已授权 ${shareCnt} 人` : "仅管理员");
+  const pubWTxt = wpSumObj ? ` · 权重锚定「${wpSumObj.label || wpSumObj.id}」` : (customWCnt ? ` · ${customWCnt} 人自定义权重` : "");
   const shareSummary = isPersonal
     ? `机主 ${effOwner || "本人"} · ${shareCnt ? `已共享给 ${shareCnt} 人` : "仅本人使用"}`
-    : `实验室公共固定机 · ${shareCnt ? `已授权 ${shareCnt} 人` : "仅管理员"}`;
+    : `实验室公共固定机 · ${pubMemTxt}${pubWTxt}`;
   const shareFoldSec = `<section class="card"><details class="dfold ext-share-fold" data-extshare${st.shareOpen || st.revokeConfirm ? " open" : ""}>
       <summary><b>${shareTitle}</b><span class="sm mut">（${esc(shareSummary)}）</span></summary>
       <div class="aform ext-grid" style="margin-top:8px">${ownerSec}${sharePickerHtml}</div>
@@ -2312,8 +2741,10 @@ function accountSections(u, L) {
   const pick = L.hosts || [], open = pk("hosts");
   const hostHint = L.hosts_error ? "主机清单暂不可用" : "主机清单里没有可分配的主机";
   const edit = adm ? "" : popConfirm(b("hosts", "mini-btn", "分配主机", !pick.length, !pick.length ? hostHint : ""),
-    open, open ? `<div class="rg-tos">${pick.map(h => `<label class="rg-to"><input type="checkbox" data-achost="${esc(h.id)}"${POP.sel.has(h.id) ? " checked" : ""}>
-      <b>${esc(h.label)}</b><span class="sm mut">${esc(h.id)}${h.returned ? " · 已归还" : ""}</span></label>`).join("")}</div>${err}` : "",
+    open, open ? `<div class="rg-tos">${pick.map(h => h.all_users
+      ? `<label class="rg-to mut"><input type="checkbox" checked disabled><b>${esc(h.label)}</b><span class="sm mut">${esc(h.id)} · 全组成员（请在主机配置修改）</span></label>`
+      : `<label class="rg-to"><input type="checkbox" data-achost="${esc(h.id)}"${POP.sel.has(h.id) ? " checked" : ""}><b>${esc(h.label)}</b><span class="sm mut">${esc(h.id)}${h.returned ? " · 已归还" : ""}</span></label>`
+    ).join("")}</div>${err}` : "",
     accGo("hostsgo", u.name, "保存"), true);
   const ownerOpts = `<option value="">归管理员（无特定主人）</option>` + (L.users || []).map(x => `<option value="${esc(x.name)}"${x.name === u.name ? " selected" : ""}>${esc(x.name)}${x.role === "admin" ? "（管理员）" : ""}</option>`).join("");
   const projects = (u.projects || []).map(id => {
