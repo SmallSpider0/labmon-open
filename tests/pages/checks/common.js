@@ -7,8 +7,14 @@ module.exports = function register(ctx) {
   /* ---------- 语法：与 node --check 同一件事（vm.Script 只编译不执行） ---------- */
   t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
   t("syntax", "page.html 的脚本能编译", () => new vm.Script(pgSrc, {filename: "page.js"}));
-  t("syntax", "渲染出的页面各只有一个 <script>（数据里的 </script> 已转义）", () => {
-    ok((ovHtml.match(/<script/g) || []).length === 1 && (pgHtml.match(/<script/g) || []).length === 1);
+  t("syntax", "渲染出的页面各只有 1 个防闪白 <script id=\"theme-init\"> 与 1 个主 <script>（数据里的 </script> 已转义）", () => {
+    for (const [name, html] of [["overview.html", ovHtml], ["page.html", pgHtml]]) {
+      ok((html.match(/<script\b/g) || []).length === 2, `${name} 应恰有 2 个 <script>`);
+      const m = html.match(/<script id="theme-init">([\s\S]*?)<\/script>/);
+      ok(!!m, `${name} 缺少 <script id="theme-init">`);
+      new vm.Script(m[1], {filename: `${name}:theme-init`});
+      ok(html.indexOf('<script id="theme-init">') < html.indexOf("<style>"), `${name} 防闪白脚本必须位于 <style> 之前`);
+    }
   });
   t("syntax", "总览双视角指标网格样式（k3/k4 与窄屏 2×2 / k3 末卡跨两列及 .kh 明细）", () => {
     ok(/\.kpis\.k3 \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); \}/.test(ovHtml), "缺 .kpis.k3");
@@ -1540,7 +1546,7 @@ function checkUiPlainLanguage(ctx) {
 }
 
 function registerSvgAndFilterMenu(ctx) {
-  const {ok, t, ta, has, findStretchedSvgIssues, checkNoStretchSvg, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, OVU, OVUM, OVUP, OVMG, OVMGU, PJ, PJE, PJS, PJMG, RR, RRE, EVN, EVE, ROUTES, ADMIN_ME, USER_ME, mkCtx, ovCtx, pjCtx, accCtx, app, page, once, run} = ctx;
+  const {ok, t, ta, has, findStretchedSvgIssues, checkNoStretchSvg, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, OVU, OVUM, OVUP, OVMG, OVMGU, PJ, PJE, PJS, PJMG, RR, RRE, EVN, EVE, ROUTES, ADMIN_ME, USER_ME, mkCtx, ovCtx, pjCtx, accCtx, app, el, fire, vm, page, once, run} = ctx;
   t("common", "全局 SVG 防拉伸门禁（#1162）：反例自测 + 全路由全快照动态渲染零违例 + 存储走势末端圆点 HTML 定位", () => {
     // 1. 反例自测：必须精准拦截 <text>/<tspan>/<circle>/<ellipse> 与漏写 non-scaling-stroke 的描边元素
     const badCases = [
@@ -2140,5 +2146,132 @@ function registerSvgAndFilterMenu(ctx) {
     ok(run(PJ_C, 'KPI_OPEN === "__logtail__" && PG_LT?.loading === true'), "项目页打开尾日志应发起请求");
     run(PJ_C, "closeKpi()");
     ok(pgAborts === 1 && run(PJ_C, "PG_LT === null") && pgTimers.size === 0, "项目页 closeKpi 应立即 abort 取消请求并清理定时器");
+  });
+
+  t("common", "#1293 唯一主题控制器：平台默认、4 档切换、跨午夜/非跨午夜定时、FOUC 脚本、无 JS 降级、双页共享与 help.js 联动", () => {
+    // 1. 双页 CSS 统一由 :root[data-theme="dark"] 驱动，并保留无 JS 降级，零裸 @media :root {
+    for (const [name, html] of [["overview.html", ovHtml], ["page.html", pgHtml]]) {
+      has(html, ':root[data-theme="dark"]', `${name} 缺少 :root[data-theme="dark"]`);
+      has(html, ':root:not([data-theme="light"])', `${name} 缺少无 JS 降级选择器`);
+      ok(!/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{/.test(html), `${name} 存在裸 prefers-color-scheme :root 规则`);
+    }
+
+    // 2. 平台开箱默认（macOS/iOS/Android -> system；Windows/Linux -> schedule）与 20:00/10:00 判定
+    const C = mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js", me: ADMIN_ME});
+    ok(run(C, 'themeDefaultMode("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)", "MacIntel") === "system"'), "macOS 应默认 system");
+    ok(run(C, 'themeDefaultMode("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)", "iPhone") === "system"'), "iOS 应默认 system");
+    ok(run(C, 'themeDefaultMode("Mozilla/5.0 (Linux; Android 14)", "Linux armv8l") === "system"'), "Android 应默认 system");
+    ok(run(C, 'themeDefaultMode("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Win32") === "schedule"'), "Windows 应默认 schedule");
+    ok(run(C, 'themeDefaultMode("Mozilla/5.0 (X11; Linux x86_64)", "Linux x86_64") === "schedule"'), "Linux 桌面应默认 schedule");
+    // Windows 20:00 -> dark，10:00 -> light
+    const winCfg = run(C, 'themeRead("Mozilla/5.0 (Windows NT 10.0)", "Win32")');
+    ok(winCfg.mode === "schedule" && winCfg.explicit === false && winCfg.darkStart === 19 && winCfg.darkEnd === 7, "Windows 默认应为 19:00-07:00 未显式定时");
+    ok(run(C, 'themeResolve({mode: "schedule", darkStart: 19, darkEnd: 7}, {now: new Date(2026, 5, 1, 20, 0)}) === "dark"'), "默认定时 20:00 应判 dark");
+    ok(run(C, 'themeResolve({mode: "schedule", darkStart: 19, darkEnd: 7}, {now: new Date(2026, 5, 1, 10, 0)}) === "light"'), "默认定时 10:00 应判 light");
+    ok(run(C, 'themeResolve({mode: "schedule", darkStart: 19, darkEnd: 7}, {now: new Date(2026, 5, 1, 6, 59)}) === "dark"'), "跨午夜 06:59 应判 dark");
+    ok(run(C, 'themeResolve({mode: "schedule", darkStart: 19, darkEnd: 7}, {now: new Date(2026, 5, 1, 7, 0)}) === "light"'), "跨午夜 07:00 应判 light");
+    // 自定义非跨午夜区间 1 -> 6
+    ok(run(C, 'themeScheduleDark(3, 1, 6) === true && themeScheduleDark(1, 1, 6) === true && themeScheduleDark(0, 1, 6) === false && themeScheduleDark(6, 1, 6) === false && themeScheduleDark(20, 1, 6) === false'), "非跨午夜 1->6 区间判定有误");
+    // 相等区间安全回退浅色
+    ok(run(C, 'themeScheduleDark(12, 8, 8) === false'), "起止相同时应回退浅色");
+    // macOS 跟随系统深浅
+    ok(run(C, 'themeResolve({mode: "system"}, {prefersDark: true}) === "dark" && themeResolve({mode: "system"}, {prefersDark: false}) === "light"'), "system 模式应严格跟随系统深浅");
+
+    // 3. 容错解析损坏 localStorage，未手选浮层标「默认」
+    run(C, 'localStorage.setItem("labmon_theme", "{broken-json")');
+    ok(run(C, 'themeRead("Mozilla/5.0 (Windows NT 10.0)", "Win32").explicit === false'), "损坏 JSON 不得抛错且应回退默认");
+    run(C, 'localStorage.removeItem("labmon_theme"); themeApply();');
+    const popDef = run(C, "themePopHtml()");
+    has(popDef, '<span class="theme-def">默认</span>', "未手选时浮层应在默认项旁标注「默认」");
+    has(popDef, 'data-theme-h="start"', "选中昼夜定时时应展开起止小时选择器");
+
+    // 4. 手动切换 dark/light 覆盖生效、更新 data-theme / colorScheme / theme-color 并联动 help.js Shadow DOM
+    const fakeMeta = {attrs: {name: "theme-color", content: "#f4f5f7"}, setAttribute(k, v) { this.attrs[k] = String(v); }};
+    const fakeShadow = {isConnected: true, attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }};
+    C.document.querySelectorAll = sel => sel === 'meta[name="theme-color"]' ? [fakeMeta] : [];
+    const shadows = run(C, "HELP_SHADOWS");
+    shadows.clear();
+    shadows.add(fakeShadow);
+    run(C, 'themeSave({mode: "dark"})');
+    ok(C.document.documentElement.dataset.theme === "dark" && C.document.documentElement.style.colorScheme === "dark", "切 dark 应设置 data-theme 与 colorScheme");
+    ok(fakeMeta.attrs.content === "#121519", "切 dark 应同步更新 meta theme-color 为 #121519");
+    ok(fakeShadow.attrs["data-theme"] === "dark", "切 dark 应联动同步 help.js 内嵌 Shadow DOM");
+    run(C, 'themeSave({mode: "light"})');
+    ok(C.document.documentElement.dataset.theme === "light" && C.document.documentElement.style.colorScheme === "light", "切 light 应覆盖为浅色");
+    ok(fakeMeta.attrs.content === "#f4f5f7", "切 light 应同步更新 meta theme-color 为 #f4f5f7");
+    ok(fakeShadow.attrs["data-theme"] === "light", "切 light 应联动同步 help.js 内嵌 Shadow DOM");
+    ok(!run(C, "themePopHtml()").includes('class="theme-def"'), "手动选择后不应再标「默认」");
+    ok(!run(C, "themePopHtml()").includes('data-theme-h="start"'), "非昼夜定时模式应收起小时选择器");
+
+    // 5. 交互：打开浮层、选定小时、Esc 关闭与点击外部关闭
+    const fakeBtn = {
+      isConnected: true, attrs: {"data-theme-btn": "side"},
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      classList: {toggle() {}, remove() {}},
+      getBoundingClientRect() { return {left: 0, right: 200, top: 600, bottom: 636}; },
+      focus() { this._focused = true; },
+      closest(s) { return s === "[data-theme-btn]" ? this : null; },
+    };
+    ctx.fire(C, "click", fakeBtn);
+    ok(run(C, "!!THEME_POP") && !C.document.getElementById("theme-pop").hidden, "点击主题按钮应弹出浮层");
+    ctx.fire(C, "change", {getAttribute: k => k === "data-theme-h" ? "start" : null, value: "21"});
+    ctx.fire(C, "change", {getAttribute: k => k === "data-theme-h" ? "end" : null, value: "6"});
+    const saved = JSON.parse(C.localStorage.getItem("labmon_theme"));
+    ok(saved.mode === "schedule" && saved.darkStart === 21 && saved.darkEnd === 6, "调整起止小时应立即持久化");
+    ctx.fire(C, "keydown", C.document.body, {key: "Escape"});
+    ok(run(C, "!THEME_POP") && C.document.getElementById("theme-pop").hidden && fakeBtn._focused === true, "按 Esc 应关闭浮层并归还焦点");
+    // 点击浮层外部应关闭浮层
+    ctx.fire(C, "click", fakeBtn);
+    ok(run(C, "!!THEME_POP"), "再次点击应重新打开浮层");
+    ctx.fire(C, "click", {closest: () => null});
+    ok(run(C, "!THEME_POP") && C.document.getElementById("theme-pop").hidden, "点击外部应关闭浮层");
+
+    // 6. 双页共享：工作台侧栏底部、窄屏「更多」顶部与项目详情页顶栏（含离线静态页）均渲染统一按钮
+    const sideHtml = run(C, "side(route())");
+    has(sideHtml, 'data-theme-btn="side"', "工作台侧栏底部应包含主题切换按钮");
+    const moreHtml = run(C, "morePanel(route())");
+    has(moreHtml, 'data-theme-btn="more"', "窄屏「更多」面板顶部应包含主题切换按钮");
+    const P1 = mkCtx(pgSrc, PJ, {filename: "page.js", me: ADMIN_ME});
+    has(el(P1, "app").innerHTML, 'data-theme-btn="bar"', "独立项目页顶栏应包含主题切换按钮");
+    const POff = mkCtx(pgSrc, PJ, {filename: "page.js", protocol: "file:", me: null});
+    has(el(POff, "app").innerHTML, 'data-theme-btn="bar"', "离线静态项目页顶栏也应包含主题切换按钮");
+    // 同浏览器 storage 事件跨页同步
+    P1.localStorage.setItem("labmon_theme", JSON.stringify({mode: "dark", darkStart: 19, darkEnd: 7}));
+    for (const fn of P1.winOn.storage || []) fn({key: "labmon_theme"});
+    ok(P1.document.documentElement.dataset.theme === "dark", "storage 事件应实时同步项目页主题");
+
+    // 7. FOUC Guard 内联脚本在 CSS 加载前正确落定 data-theme / colorScheme / theme-color
+    const initCode = ovHtml.match(/<script id="theme-init">([\s\S]*?)<\/script>/)[1];
+    const runInit = ({ua, platform, stored, hour, prefersDark}) => {
+      const meta = {content: "#f4f5f7", setAttribute(k, v) { if (k === "content") this.content = v; }};
+      const root = {dataset: {}, style: {}};
+      const sto = new Map();
+      if (stored != null) sto.set("labmon_theme", stored);
+      const RealDate = Date;
+      class FakeDate extends RealDate {
+        constructor(...a) { if (a.length) super(...a); else super(2026, 5, 1, hour, 0, 0); }
+      }
+      const box = {
+        document: {documentElement: root, querySelectorAll: () => [meta]},
+        localStorage: {getItem: k => sto.has(k) ? sto.get(k) : null},
+        navigator: {userAgent: ua, platform},
+        matchMedia: () => ({matches: !!prefersDark}),
+        Date: FakeDate,
+      };
+      box.window = box;
+      vm.runInNewContext(initCode, box);
+      return {theme: root.dataset.theme, scheme: root.style.colorScheme, meta: meta.content};
+    };
+    const rWinNight = runInit({ua: "Windows NT 10.0", platform: "Win32", stored: null, hour: 20, prefersDark: false});
+    ok(rWinNight.theme === "dark" && rWinNight.scheme === "dark" && rWinNight.meta === "#121519", "FOUC 脚本：Windows 20:00 应首屏即深色");
+    const rWinDay = runInit({ua: "Windows NT 10.0", platform: "Win32", stored: null, hour: 10, prefersDark: true});
+    ok(rWinDay.theme === "light" && rWinDay.scheme === "light" && rWinDay.meta === "#f4f5f7", "FOUC 脚本：Windows 10:00 应首屏即浅色");
+    const rMacDark = runInit({ua: "Macintosh; Intel Mac OS X", platform: "MacIntel", stored: null, hour: 10, prefersDark: true});
+    ok(rMacDark.theme === "dark" && rMacDark.meta === "#121519", "FOUC 脚本：macOS 深色系统应首屏即深色");
+    const rExplicit = runInit({ua: "Macintosh", platform: "MacIntel", stored: JSON.stringify({mode: "light", darkStart: 19, darkEnd: 7}), hour: 22, prefersDark: true});
+    ok(rExplicit.theme === "light" && rExplicit.meta === "#f4f5f7", "FOUC 脚本：手动 light 应覆盖系统深色");
+    const rBroken = runInit({ua: "Windows NT 10.0", platform: "Win32", stored: "{bad", hour: 21, prefersDark: false});
+    ok(rBroken.theme === "dark", "FOUC 脚本：损坏 JSON 应容错回退平台默认");
   });
 }
