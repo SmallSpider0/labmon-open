@@ -1,4 +1,7 @@
-"""Colab CLI 回溯、错误摘要与幂等重试的离线回归。"""
+"""Colab CLI 回溯、错误摘要、版本检测与幂等重试的离线回归。"""
+import sys
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 from labmon import colab_cli as CC
@@ -40,3 +43,222 @@ class ColabTracebackTest(SmallTest):
         self.assertEqual(CC.strip_traceback_frames(trace), "[colab] stopping\nRuntimeError: session not found")
         self.assertEqual(CC.classify_error(trace, command="stop"), "reclaimed")
         self.assertEqual(CC.failure_summary(trace), "会话已回收或不存在")
+
+
+class ColabCliVersionTest(SmallTest):
+    """#1193：google-colab-cli 版本解析、更新横幅提取、元数据/命令探测与温和提示离线单测。"""
+
+    def test_parse_version_and_status_variants(self) -> None:
+        self.assertEqual(CC.MIN_COLAB_CLI_VERSION, (0, 8, 0))
+        self.assertIsNone(CC.parse_colab_cli_version(""))
+        self.assertIsNone(CC.parse_colab_cli_version("no version here"))
+        self.assertEqual(CC.parse_colab_cli_version("v0.8.1")[0], "0.8.1")
+        self.assertEqual(CC.parse_colab_cli_version("colab 0.8.0rc1")[0], "0.8.0rc1")
+
+        old = CC.colab_cli_status("0.7.9", checked_at=1000)
+        self.assertTrue(old["outdated"] and not old["update_available"] and old["min_version"] == "0.8.0")
+        pre = CC.colab_cli_status("0.8.0rc1", checked_at=1000)
+        self.assertTrue(pre["outdated"])
+        ok_v = CC.colab_cli_status("0.8.0", checked_at=1000)
+        self.assertFalse(ok_v["outdated"] or ok_v["update_available"])
+        self.assertIsNone(CC.format_colab_cli_hint(ok_v))
+
+        upd = CC.colab_cli_status("0.8.1", latest="0.8.2", checked_at=1000)
+        self.assertFalse(upd["outdated"])
+        self.assertTrue(upd["update_available"])
+        self.assertEqual(upd["latest"], "0.8.2")
+        self.assertIn("0.8.1 -> 0.8.2", CC.format_colab_cli_hint(upd) or "")
+        self.assertIn(CC.COLAB_CLI_UPGRADE_CMD, CC.format_colab_cli_hint(old) or "")
+
+        # 升级后 latest <= version 自动清掉旧新版提醒；伪造布尔值会被 normalize 重算
+        upgraded = CC.normalize_colab_cli_info({"version": "0.8.2", "latest": "0.8.2", "outdated": True, "update_available": True})
+        self.assertFalse(upgraded["outdated"] or upgraded["update_available"])
+        self.assertIsNone(upgraded["latest"])
+
+    def test_extract_update_notice_and_probe(self) -> None:
+        self.assertEqual(CC.extract_update_notice("\x1b[33mA new version of Colab CLI is available: v0.8.1 -> v0.8.2\x1b[0m"), ("0.8.1", "0.8.2"))
+        self.assertEqual(CC.extract_update_notice("[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"), ("0.8.0", "0.8.1"))
+        self.assertEqual(CC.extract_update_notice("A new version of colab-cli is available: 0.8.3\n"), (None, "0.8.3"))
+        self.assertEqual(CC.extract_update_notice("[colab] No active sessions found on server."), (None, None))
+
+        runner = mock.Mock(return_value=(0, "[colab] A new version of Colab CLI is available: 0.8.2 (current: 0.8.1)\ncolab 0.8.1\n", ""))
+        self.assertEqual(CC.probe_colab_cli_version("colab", runner=runner), ("0.8.1", "0.8.2"))
+
+        with tempfile.TemporaryDirectory() as td:
+            venv = Path(td) / "venv"
+            py = venv / "bin" / "python3"
+            py.parent.mkdir(parents=True)
+            py.write_text("", encoding="utf-8")
+            cli = venv / "bin" / "colab"
+            cli.write_text(f"#!{py}\n", encoding="utf-8")
+            meta = venv / "lib" / "python3.11" / "site-packages" / "google_colab_cli-0.7.8.dist-info" / "METADATA"
+            meta.parent.mkdir(parents=True)
+            meta.write_text("Name: google-colab-cli\nVersion: 0.7.8\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), ("0.7.8", None))
+
+    def test_sibling_venvs_sharing_base_python_symlink_never_cross_read(self) -> None:
+        """#1193 R1 P2：两个 venv 共享同一底层 Python 软链时，必须按环境前缀隔离，绝不误读当前进程 env_a 版本。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_py = root / "base_python3"
+            base_py.write_text("", encoding="utf-8")
+
+            env_a = root / "env_a"
+            env_b = root / "env_b"
+            cur_xy = f"{sys.version_info.major}.{sys.version_info.minor}"
+            for env, ver in ((env_a, "0.8.2"), (env_b, "0.7.8")):
+                (env / "bin").mkdir(parents=True)
+                (env / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+                (env / "bin" / "python3").symlink_to(base_py)
+                meta = env / "lib" / f"python{cur_xy}" / "site-packages" / f"google_colab_cli-{ver}.dist-info" / "METADATA"
+                meta.parent.mkdir(parents=True)
+                meta.write_text(f"Name: google-colab-cli\nVersion: {ver}\n", encoding="utf-8")
+
+            cli_b = env_b / "bin" / "colab"
+            cli_b.write_text(f"#!{env_b / 'bin' / 'python3'}\n", encoding="utf-8")
+            cli_a = env_a / "bin" / "colab"
+            cli_a.write_text(f"#!{env_a / 'bin' / 'python3'}\n", encoding="utf-8")
+
+            # env_a 与 env_b 的 bin/python3 均软链到同一 base_py；当前进程位于 env_a 且 importlib.metadata 报 0.8.2
+            with mock.patch.object(CC.sys, "executable", str(env_a / "bin" / "python3")), \
+                 mock.patch.object(CC.sys, "prefix", str(env_a)), \
+                 mock.patch.object(CC.importlib.metadata, "version", return_value="0.8.2"):
+                self.assertEqual(CC.probe_colab_cli_version(str(cli_b), allow_exec=False), ("0.7.8", None))
+                self.assertEqual(CC.probe_colab_cli_version(str(cli_a), allow_exec=False), ("0.8.2", None))
+
+                # 即使 env_b 缺少 .dist-info，也绝不可回退误读 env_a 的 importlib.metadata
+                env_c = root / "env_c"
+                (env_c / "bin").mkdir(parents=True)
+                (env_c / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+                (env_c / "bin" / "python3").symlink_to(base_py)
+                cli_c = env_c / "bin" / "colab"
+                cli_c.write_text(f"#!{env_c / 'bin' / 'python3'}\n", encoding="utf-8")
+                self.assertEqual(CC.probe_colab_cli_version(str(cli_c), allow_exec=False), (None, None))
+
+                # 同前缀 env_a 在缺少 .dist-info（如 editable 安装）时允许回退当前进程 importlib.metadata
+                env_d = root / "env_d"
+                (env_d / "bin").mkdir(parents=True)
+                (env_d / "bin" / "python3").symlink_to(base_py)
+                cli_d = env_d / "bin" / "colab"
+                cli_d.write_text(f"#!{env_d / 'bin' / 'python3'}\n", encoding="utf-8")
+                with mock.patch.object(CC.sys, "prefix", str(env_d)):
+                    self.assertEqual(CC.probe_colab_cli_version(str(cli_d), allow_exec=False), ("0.8.2", None))
+
+    def test_multi_python_prefix_picks_entry_interpreter_or_falls_back(self) -> None:
+        """#1193 R2 P2：同前缀并存多个 pythonX.Y 目录时仅读入口解释器对应版本，歧义或冲突时回退命令探测。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pref = root / "pref"
+            (pref / "bin").mkdir(parents=True)
+            for py_xy, ver in (("3.10", "0.7.8"), ("3.12", "0.8.2")):
+                meta = pref / "lib" / f"python{py_xy}" / "site-packages" / f"google_colab_cli-{ver}.dist-info" / "METADATA"
+                meta.parent.mkdir(parents=True)
+                meta.write_text(f"Name: google-colab-cli\nVersion: {ver}\n", encoding="utf-8")
+
+            # 1) shebang 显式指向 python3.12 -> 精准读 0.8.2，绝不盲取排序首项 python3.10 的 0.7.8
+            py312 = pref / "bin" / "python3.12"
+            py312.write_text("", encoding="utf-8")
+            cli = pref / "bin" / "colab"
+            cli.write_text(f"#!{py312}\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), ("0.8.2", None))
+
+            # 2) shebang 为 python3 软链指向 python3.12 -> 精准读 0.8.2
+            py3 = pref / "bin" / "python3"
+            py3.symlink_to(py312)
+            cli.write_text(f"#!{py3}\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), ("0.8.2", None))
+
+            # 3) 入口解释器名不含版本且无 pyvenv.cfg，但前缀下存在多个 python* 目录 -> 歧义返回 None 并回退 --version
+            py_plain = pref / "bin" / "python_plain"
+            py_plain.write_text("", encoding="utf-8")
+            cli.write_text(f"#!{py_plain}\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), (None, None))
+            with mock.patch.object(CC, "transport", return_value=(0, "colab 0.8.2\n", "")) as tr:
+                self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=True), ("0.8.2", None))
+                tr.assert_called_once()
+
+            # 4) pyvenv.cfg 标明 version = 3.12.4 时可无歧义定位 0.8.2
+            (pref / "pyvenv.cfg").write_text("version = 3.12.4\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), ("0.8.2", None))
+
+            # 5) 同一 python3.12 site-packages 残留双份矛盾 dist-info -> 歧义返回 None 回退命令探测
+            dup = pref / "lib" / "python3.12" / "site-packages" / "google_colab_cli-0.7.9.dist-info" / "METADATA"
+            dup.parent.mkdir(parents=True)
+            dup.write_text("Name: google-colab-cli\nVersion: 0.7.9\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), (None, None))
+
+            # 6) 同前缀但不同 Python 版本（进程 cur_xy vs 入口 other_xy 无 dist-info）绝不回退读进程 importlib.metadata
+            other_xy = f"3.{max(13, sys.version_info.minor + 1)}"
+            py_other = pref / "bin" / f"python{other_xy}"
+            py_other.write_text("", encoding="utf-8")
+            cli.write_text(f"#!{py_other}\n", encoding="utf-8")
+            with mock.patch.object(CC.sys, "prefix", str(pref)), \
+                 mock.patch.object(CC.importlib.metadata, "version", return_value="0.7.5"):
+                self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), (None, None))
+
+    def test_symlink_to_isolated_venv_never_reads_symlink_dir_stale_pkg(self) -> None:
+        """#1193 复核阻塞 2：pipx 风格软链指向隔离 venv 时绝不串读软链存放目录残留旧包。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_pref = root / "local"
+            stale_meta = local_pref / "lib" / "python3.12" / "site-packages" / "google_colab_cli-0.7.5.dist-info" / "METADATA"
+            stale_meta.parent.mkdir(parents=True)
+            stale_meta.write_text("Name: google-colab-cli\nVersion: 0.7.5\n", encoding="utf-8")
+            (local_pref / "bin").mkdir(parents=True)
+
+            venv = root / "venvs" / "colab"
+            (venv / "bin").mkdir(parents=True)
+            (venv / "pyvenv.cfg").write_text("version = 3.12.4\n", encoding="utf-8")
+            py = venv / "bin" / "python3.12"
+            py.write_text("", encoding="utf-8")
+            target_cli = venv / "bin" / "colab"
+            target_cli.write_text(f"#!{py}\n", encoding="utf-8")
+            link_cli = local_pref / "bin" / "colab"
+            link_cli.symlink_to(target_cli)
+
+            # 1) 目标 venv 无 dist-info（如 editable）时绝不串读 local_pref 的 0.7.5，回退 --version
+            self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=False), (None, None))
+            with mock.patch.object(CC, "transport", return_value=(0, "colab 0.8.2\n", "")) as tr:
+                self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=True), ("0.8.2", None))
+                tr.assert_called_once()
+
+            # 2) 目标 venv 装有 0.8.2 时精准返回 0.8.2
+            good_meta = venv / "lib" / "python3.12" / "site-packages" / "google_colab_cli-0.8.2.dist-info" / "METADATA"
+            good_meta.parent.mkdir(parents=True)
+            good_meta.write_text("Name: google-colab-cli\nVersion: 0.8.2\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=False), ("0.8.2", None))
+
+    def test_non_explicit_env_shell_binary_and_dist_packages_conflict_fail_closed(self) -> None:
+        """#1193 复核阻塞 1/3 + dist-packages 冲突：env/shell/二进制入口与双目录冲突均严格 fail-closed 回退 --version。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pref = root / "pref"
+            (pref / "bin").mkdir(parents=True)
+            m_site = pref / "lib" / "python3.12" / "site-packages" / "google_colab_cli-0.8.2.dist-info" / "METADATA"
+            m_site.parent.mkdir(parents=True)
+            m_site.write_text("Name: google-colab-cli\nVersion: 0.8.2\n", encoding="utf-8")
+
+            cli_env = pref / "bin" / "colab_env"
+            cli_env.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            cli_sh = pref / "bin" / "colab_sh"
+            cli_sh.write_text("#!/bin/sh\nexec python3 -m colab\n", encoding="utf-8")
+            cli_bin = pref / "bin" / "colab_bin"
+            cli_bin.write_bytes(b"\x7fELF\x02\x01\x01\x00binary-launcher")
+
+            with mock.patch.object(CC.sys, "prefix", str(pref)), \
+                 mock.patch.object(CC.importlib.metadata, "version", return_value="0.7.5"):
+                for entry in (cli_env, cli_sh, cli_bin):
+                    self.assertEqual(CC.probe_colab_cli_version(str(entry), allow_exec=False), (None, None))
+                with mock.patch.object(CC, "transport", return_value=(0, "colab 0.8.2\n", "")) as tr:
+                    self.assertEqual(CC.probe_colab_cli_version(str(cli_env), allow_exec=True), ("0.8.2", None))
+                    tr.assert_called_once()
+
+            # lib/python3/dist-packages 与 lib/python3.12/site-packages 版本冲突时 fail-closed 返回 None
+            m_dist = pref / "lib" / "python3" / "dist-packages" / "google_colab_cli-0.7.8.dist-info" / "METADATA"
+            m_dist.parent.mkdir(parents=True)
+            m_dist.write_text("Name: google-colab-cli\nVersion: 0.7.8\n", encoding="utf-8")
+            py312 = pref / "bin" / "python3.12"
+            py312.write_text("", encoding="utf-8")
+            cli_py = pref / "bin" / "colab_py"
+            cli_py.write_text(f"#!{py312}\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(cli_py), allow_exec=False), (None, None))

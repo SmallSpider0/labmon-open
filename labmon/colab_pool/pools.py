@@ -348,6 +348,7 @@ def _row_to_pool(
     host_summary = pool_host_summary(str(pid), pstate=synced_ps, t=now, is_viewer_owner=is_viewer_owner)
     if not is_viewer_owner:
         host_summary["provider_info"].pop("configured", None)
+        host_summary["provider_info"].pop("colab_cli", None)
     lease_cnt = conn.execute(
         "SELECT COUNT(*) FROM colab_leases WHERE pool_id = ? "
         "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
@@ -1088,17 +1089,20 @@ def pool_host_summary(
         }
         for s in adoptable
     ]
+    prov_info: dict[str, Any] = {
+        **sharing.capabilities(pstat),
+        "guard_version": pstat.get("guard_version") or 0,
+        "sessions_complete": bool(pstat.get("sessions_complete")),
+        "online": bool(pstat["online"]),
+        "reconciled": bool(pstat["reconciled"]),
+        "last_seen": pstat.get("last_seen"),
+        "configured": bool(pstat.get("configured")),
+    }
+    if is_viewer_owner and isinstance(pstat.get("colab_cli"), Mapping):
+        prov_info["colab_cli"] = dict(pstat["colab_cli"])
     return {
         **guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_viewer_owner),
-        "provider_info": {
-            **sharing.capabilities(pstat),
-            "guard_version": pstat.get("guard_version") or 0,
-            "sessions_complete": bool(pstat.get("sessions_complete")),
-            "online": bool(pstat["online"]),
-            "reconciled": bool(pstat["reconciled"]),
-            "last_seen": pstat.get("last_seen"),
-            "configured": bool(pstat.get("configured")),
-        },
+        "provider_info": prov_info,
         "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") == "warm_idle"),
         "active_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") in WARM_CARD_ACTIVE_STATES),
         "adoptable_sessions_count": len(adoptable_items),

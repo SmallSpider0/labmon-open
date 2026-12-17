@@ -664,8 +664,12 @@ def _advance_supply_alert(pid, grab, status, now):
         notice = rescue_notice(card)
         if notice:
             notices.append(notice)
-    grab["supply"] = {"status": summary["provider_status"], "alerted": alerted,
-                      "version": status.get("guard_version") or 0}
+    cli = status.get("colab_cli")
+    supply = {"status": summary["provider_status"], "alerted": alerted,
+              "version": status.get("guard_version") or 0}
+    if isinstance(cli, Mapping) and (cli.get("version") or cli.get("latest")):
+        supply["cli"] = f"{cli.get('version') or ''}|{cli.get('latest') or ''}|{int(bool(cli.get('outdated')))}|{int(bool(cli.get('update_available')))}"
+    grab["supply"] = supply
     return bool(notices or previous != grab["supply"]), notices
 
 

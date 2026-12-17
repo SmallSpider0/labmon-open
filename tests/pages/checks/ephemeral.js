@@ -3971,5 +3971,79 @@ module.exports = function register(ctx) {
     has(ovCss, ".colab-ge-saved { color: var(--ok);");
     has(ovCss, ".pool-multi-jumps {");
     has(ovCss, ".colab-shell-teaser {");
+    has(ovCss, ".colab-mydrive-bar.is-acc {");
+  });
+  ta("overview", "#1193 Colab 供给侧 google-colab-cli 温和升级提示：仅池主可见、不触红点、共享成员不渲染", async () => {
+    const now = OVEPH.generated;
+    const basePool = {
+      pool_id: "colab:alice", owner: "alice", label: "Alice 共享池",
+      members: ["alice", "bob"], shared: true, is_owner: true,
+      max_concurrent: 2, effective_cap: 2, concurrency_mode: "auto",
+      gpu_order: ["L4"], high_mem: false, default_timeout_min: 180, default_max_cu: null, idle_release_s: 300,
+      queues_count: 1, job_counts: {queued: 0, running: 0, stopping: 0, done: 2, failed: 0, verify: 0},
+      active_leases: 0, balance: 80, rate: 0, active: 0, updated: now - 30, sync_stale: false,
+      provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+      drive_share_protocol: 1, sync_protocol: 1, drive_scope_level: "full",
+      drive_share_ready: true, drive_sync_ready: true, drive_setup_code: "ready", drive_checked_at: now - 30,
+      provider_info: {
+        online: true, reconciled: true, configured: true, guard_version: 1, sessions_complete: true, last_seen: now - 10,
+        colab_cli: {version: "0.7.9", latest: "0.8.2", min_version: "0.8.0", outdated: true, update_available: true, checked_at: now - 30},
+      },
+      warm_cards_count: 0, warm_cards: [], manual_online: [], adoptable_sessions_count: 0, adoptable_sessions: [],
+      grab_summary: {waiting: 0, submitting: 0, paused: 0, attention: 0}, grab_attention: null, grab_progress: null,
+      waiting: [], waiting_total: 0, member_stats: [{user: "alice", role: "owner", cu_total: 1, running: 0, queued: 0}],
+      drive_summary: {shared: 0, by_user: {}, trash: 0}, cu_summary: {total_cu: 1, by_user: {alice: {total: 1}}, rows: []},
+    };
+    const mkSnap = pool => ({
+      ...structuredClone(OVEPH), hosts: [], ephemeral_ended: [], colab_invitation_count: 0,
+      colab_pools: [structuredClone(pool)],
+    });
+    const meOwner = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "public", entry_name: "公网", own: [], hosts: [], scopes: ["read", "project"], token_scopes: ["read", "project"]};
+    const meMember = {...meOwner, name: "bob"};
+
+    // 1. 池主旧版（<0.8.0）：温和提示 + 一键复制升级命令，不标红，不触发侧边栏红点
+    const COld = mkCtx(ovSrc, mkSnap(basePool), {hash: "#/colab", filename: "overview.js", me: meOwner});
+    COld.RR = RR;
+    const hOld = page(COld, "#/colab");
+    clean(hOld, "#1193 池主旧版 CLI 提示");
+    has(hOld, 'data-colab-cli-hint="colab:alice" data-cli-kind="outdated"');
+    has(hOld, "CLI 建议升级");
+    has(hOld, "当前 0.7.9，最低要求 0.8.0，已有新版 0.8.2");
+    has(hOld, 'data-copy="pip install -U google-colab-cli"');
+    ok(!hOld.includes('data-colab-cli-hint="colab:alice" data-cli-kind="outdated"') || !hOld.includes("colab-cli-hint is-bad"), "CLI 升级提示不得标红");
+    ok(run(COld, "colabNavAlerts()") === 0, "google-colab-cli 升级提示绝不可触发侧边栏红点");
+
+    // 2. 池主检测到新版（0.8.1 -> 0.8.2）：中性蓝色温和提示，同样不触发红点
+    const updPool = structuredClone(basePool);
+    updPool.provider_info.colab_cli = {version: "0.8.1", latest: "0.8.2", min_version: "0.8.0", outdated: false, update_available: true, checked_at: now - 10};
+    const CUpd = mkCtx(ovSrc, mkSnap(updPool), {hash: "#/colab", filename: "overview.js", me: meOwner});
+    CUpd.RR = RR;
+    const hUpd = page(CUpd, "#/colab");
+    has(hUpd, 'class="colab-mydrive-bar colab-cli-hint is-acc" data-colab-cli-hint="colab:alice" data-cli-kind="update"');
+    has(hUpd, "0.8.1 → 0.8.2");
+    has(hUpd, 'data-copy="pip install -U google-colab-cli"');
+    ok(run(CUpd, "colabNavAlerts()") === 0, "新版 CLI 提示绝不可触发侧边栏红点");
+
+    // 3. 池主已是最新：不渲染提示条
+    const okPool = structuredClone(basePool);
+    okPool.provider_info.colab_cli = {version: "0.8.2", latest: null, min_version: "0.8.0", outdated: false, update_available: false, checked_at: now - 10};
+    const COk = mkCtx(ovSrc, mkSnap(okPool), {hash: "#/colab", filename: "overview.js", me: meOwner});
+    COk.RR = RR;
+    ok(!page(COk, "#/colab").includes("data-colab-cli-hint"), "最新版不应渲染 CLI 升级提示");
+
+    // 4. 非池主共享成员：即使脏数据带入 colab_cli，前端也绝不渲染
+    const memPool = structuredClone(basePool);
+    memPool.is_owner = false;
+    const CMem = mkCtx(ovSrc, mkSnap(memPool), {hash: "#/colab", filename: "overview.js", me: meMember});
+    CMem.RR = RR;
+    const hMem = page(CMem, "#/colab");
+    ok(!hMem.includes("data-colab-cli-hint"), "非池主共享成员绝不可渲染 CLI 升级提示");
+    ok(!hMem.includes("pip install -U google-colab-cli"), "非池主共享成员页面绝不可出现 CLI 升级命令");
+    ok(run(CMem, `colabCliVersionMeta(${JSON.stringify(memPool)}) === null`), "非池主 colabCliVersionMeta 必须返回 null");
+
+    // 5. 池主接入提示词写明 >= 0.8.0 及升级方式
+    const ownerPrompt = run(COld, 'colabOwnerOnboardPrompt("colab:alice", D.colab_pools[0])');
+    has(ownerPrompt, ">= 0.8.0");
+    has(ownerPrompt, "pip install -U google-colab-cli");
   });
 };

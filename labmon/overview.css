@@ -3062,8 +3062,12 @@ body.more-open { overflow: hidden; }
 .colab-inv-form { min-width: min(300px, 84vw); }
 .colab-mydrive-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 8px 0 10px; padding: 7px 10px; border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: 7px; background: transparent; min-width: 0; }
 .colab-mydrive-bar.is-ok { border-left-color: var(--ok); background: color-mix(in srgb, var(--ok) 4%, var(--card)); }
+.colab-mydrive-bar.is-acc { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 4%, var(--card)); }
 .colab-mydrive-bar.is-warn { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn) 5%, var(--card)); }
 .colab-mydrive-bar.is-bad { border-left-color: var(--bad); background: color-mix(in srgb, var(--bad) 5%, var(--card)); }
+.colab-cli-hint-txt { overflow-wrap: anywhere; }
+.colab-cli-hint-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
+.colab-cli-hint-acts code { overflow-wrap: anywhere; }
 .colab-strip-lbl { font-weight: 600; white-space: nowrap; }
 .colab-strip-lbl.is-ok { color: var(--ok); }
 .colab-strip-lbl.is-warn { color: var(--warn); }
