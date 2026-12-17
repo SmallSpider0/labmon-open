@@ -2877,4 +2877,214 @@ module.exports = function register(ctx) {
     ok(orphanRes.tips.includes("Bob · 1.0 GiB") && orphanRes.tips.includes("他人占用 · 4.0 GiB") && orphanRes.hasAnonOther,
       "孤儿匿名进程应完整保留为他人占用并触发图例：" + JSON.stringify(orphanRes));
   });
+
+  t("overview", "#1238 普通用户「可用算力」四态副文案、悬停提示与明细抽屉三项指标", () => {
+    const UME = {...USER_ME, own: ["proj-a"], hosts: ["ph-1"], pools: ["pool:gpu-pool"]};
+    const mkSnap = ({schedFree, maxFree, queued = 5, gpus, running, room = null, lanes = [], nextFreeTs = null, maxCardFreeMb = null}) => {
+      const S = clone(OV);
+      S.projects = [S.projects[0]];
+      S.fleet = null; S.disk = {df: {total: 1000, free: 500}, alerts: []};
+      S.hosts = [{
+        id: "ph-1", label: "池机 1", pool_id: "gpu-pool", pool_label: "A100 池", worker_up: true,
+        status: {
+          info: {gpus, mem: {used: 16, limit: 128}},
+          running,
+          waiting: [],
+          ...(room ? {room} : {}),
+          plan: {t: NOW, lanes},
+        },
+      }];
+      S.pool = {
+        pools: [{
+          id: "gpu-pool", host_id: "pool:gpu-pool", label: "A100 池", exclusive: true,
+          gpus: gpus.length, free_gpus: schedFree, sched_free_gpus: schedFree, max_free_gpus: maxFree,
+          online: 1, total: 1, running: running.length, queued,
+          ...(nextFreeTs != null ? {next_free_ts: nextFreeTs} : {}),
+          ...(maxCardFreeMb != null ? {max_card_free_mb: maxCardFreeMb} : {}),
+          queue: {lists: 1, backlog: queued, items_total: queued, items: []},
+          my_stat: {gpus: 0, running: 0, queued: 0, weight: 1, deserved_all: 1, deserved_active: 1},
+          hosts: [{id: "ph-1", online: true, drain: false, returned: false, gpus: gpus.length, free_gpus: schedFree}],
+        }],
+      };
+      return S;
+    };
+    const g2 = [
+      {i: 0, uuid: "g0", used: 10240, total: 40960, util: 55},
+      {i: 1, uuid: "g1", used: 12288, total: 40960, util: 45},
+    ];
+    // 1) 有整卡空闲：保持单机连空，tooltip 顺带补可拼卡余量，抽屉展示此刻有空与清队参考
+    const sFree = mkSnap({
+      schedFree: 1, maxFree: 1,
+      gpus: [{i: 0, uuid: "g0", used: 12288, total: 40960, util: 50}, {i: 1, uuid: "g1", used: 0, total: 40960, util: 0}],
+      running: [{other: true, person: "Bob", gpus: ["g0"], t0: NOW - 600, t1: NOW + 1800}],
+      lanes: [{other: true, end: NOW + 6 * H, jobs: [{other: true, run: true, t1: NOW + 1800}]}],
+    });
+    const cFree = accCtx(sFree, UME, "#/");
+    const hFree = page(cFree, "#/");
+    clean(hFree, "#1238 有整卡空闲");
+    has(hFree, "可立跑 1<small> 卡</small>");
+    has(hFree, "单机连空 1 卡 · 全池排队 5");
+    has(tips(hFree), "可拼卡余量：1 卡可拼，最高剩 28.0 GiB");
+    const dFree = drw(cFree, "#/kpi/compute");
+    clean(dFree, "#1238 有空卡抽屉");
+    has(dFree, 'class="kpi-sum k3"');
+    has(dFree, "此刻有空"); has(dFree, "全池推演清队参考"); has(dFree, "不代表需等清空才能开跑");
+
+    // 2) 满卡有推演 + 可拼卡：g0 拼跑两任务(+20m/+90m -> 整卡 +90m)、g1 单任务(+30m) -> 最快空卡 +30m
+    const sBoth = mkSnap({
+      schedFree: 0, maxFree: 0, gpus: g2,
+      running: [
+        {other: true, person: "Bob", gpus: ["g0"], t0: NOW - 600, t1: NOW + 1200},
+        {other: true, person: "Carol", gpus: ["g0"], t0: NOW - 300, t1: NOW + 5400},
+        {other: true, person: "Dave", gpus: ["g1"], t0: NOW - 900, t1: NOW + 1800},
+      ],
+      lanes: [{other: true, end: NOW + 6 * H, jobs: [{other: true, run: true, t1: NOW + 5400}]}],
+    });
+    const cBoth = accCtx(sBoth, UME, "#/");
+    const hBoth = page(cBoth, "#/");
+    clean(hBoth, "#1238 满卡有推演+可拼卡");
+    has(hBoth, "最快约 30 分钟后空卡 · 2 卡可拼（最高剩 30G）");
+    ok(!hBoth.includes("单机连空 0 卡"), "满卡卡片不得残留无信息的单机连空 0 卡");
+    const tBoth = tips(hBoth);
+    has(tBoth, `最快预计空卡：${run(cBoth, `ts(${NOW + 1800})`)}（约 30 分钟后）`);
+    has(tBoth, "可拼卡余量：2 卡可拼，最高剩 30.0 GiB");
+    const dBoth = drw(cBoth, "#/kpi/compute");
+    clean(dBoth, "#1238 满卡有推演+可拼卡抽屉");
+    has(dBoth, run(cBoth, `tsNear(${NOW + 1800})`), "抽屉应展示最快预计空卡时刻");
+    has(dBoth, "约 30 分钟后腾卡");
+    has(dBoth, "2<small> 卡</small>"); has(dBoth, "最高剩 30.0 GiB");
+    has(dBoth, run(cBoth, `tsNear(${NOW + 6 * H})`), "抽屉应展示全池推演清队参考时刻");
+    has(dBoth, "仅反映已推演队列最晚结束，不代表需等清空才能开跑");
+
+    // 3) 满卡仅推演（剩余显存 < 4 GiB 不可拼）
+    const sNextOnly = mkSnap({
+      schedFree: 0, maxFree: 0,
+      gpus: [{i: 0, uuid: "g0", used: 38000, total: 40960, util: 90}],
+      running: [{other: true, person: "Bob", gpus: ["g0"], t0: NOW - 600, t1: NOW + 1800}],
+    });
+    const cNextOnly = accCtx(sNextOnly, UME, "#/");
+    const hNextOnly = page(cNextOnly, "#/");
+    clean(hNextOnly, "#1238 满卡仅推演");
+    has(hNextOnly, "最快约 30 分钟后空卡 · 全池排队 5");
+    has(drw(cNextOnly, "#/kpi/compute"), "暂无可拼");
+
+    // 4) 满卡仅可拼卡（无 ETA 推演）与均无回退
+    const sShareOnly = mkSnap({
+      schedFree: 0, maxFree: 0,
+      gpus: [{i: 0, uuid: "g0", used: 20480, total: 40960, util: 40}],
+      running: [{other: true, person: "Bob", gpus: ["g0"], t0: NOW - 600}],
+    });
+    const cShareOnly = accCtx(sShareOnly, UME, "#/");
+    const hShareOnly = page(cShareOnly, "#/");
+    clean(hShareOnly, "#1238 满卡仅可拼卡");
+    has(hShareOnly, "1 卡可拼（最高剩 20G） · 全池排队 5");
+    has(drw(cShareOnly, "#/kpi/compute"), "暂无推演");
+
+    const sNone = mkSnap({
+      schedFree: 0, maxFree: 0,
+      gpus: [{i: 0, uuid: "g0", used: 39000, total: 40960, util: 95}],
+      running: [{other: true, person: "Bob", gpus: ["g0"], t0: NOW - 600}],
+    });
+    const hNone = page(accCtx(sNone, UME, "#/"), "#/");
+    clean(hNone, "#1238 满卡无推演无可拼");
+    has(hNone, `<div class="s">全池排队 5</div>`);
+  });
+
+  t("overview", "#1238 poolComputeAvailability 边界：独占/整机独占/留卡/暂停/停放/prep/room.gpus 与后端权威优先", () => {
+    const UME = {...USER_ME, own: ["proj-a"], hosts: ["h-ok", "h-hostx", "h-drain", "h-off"], pools: ["pool:p1"]};
+    const S = clone(OV);
+    S.projects = [S.projects[0]];
+    S.fleet = null; S.disk = {df: {total: 1000, free: 500}, alerts: []};
+    S.hosts = [
+      {
+        id: "h-ok", label: "正常池机", pool_id: "p1", pool_label: "P1", worker_up: true,
+        status: {
+          info: {gpus: [
+            {i: 0, uuid: "g-excl-job", used: 4096, total: 40960, util: 30},
+            {i: 1, uuid: "g-excl-card", exclusive: true, used: 4096, total: 40960, util: 30},
+            {i: 2, uuid: "g-hold", used: 4096, total: 40960, util: 30},
+            {i: 3, uuid: "g-owner", used: 4096, total: 40960, util: 30},
+            {i: 4, uuid: "g-room0", used: 4096, total: 40960, util: 30},
+            {i: 5, uuid: "g-mps", backend: "mps", used: 4096, total: 40960, util: 30},
+            {i: 6, uuid: "g-good", used: 10240, total: 40960, util: 50},
+            {i: 7, uuid: "g-prep", used: 38000, total: 40960, util: 50},
+          ], mem: {used: 16, limit: 128}},
+          room: {
+            owner: ["g-owner"],
+            hold_summary: [{kind: "excl", cards: ["g-hold"], card_indices: [2], label: "排空留卡"}],
+            gpus: {"g-room0": 2048, "g-good": 18432},
+          },
+          running: [
+            {other: true, person: "Bob", gpus: ["g-excl-job"], excl: "gpu", t0: NOW - 300, t1: NOW + 900},
+            {other: true, person: "Bob", gpus: ["g-excl-card"], t0: NOW - 300, t1: NOW + 1500},
+            {other: true, person: "Bob", gpus: ["g-hold"], t0: NOW - 300, t1: NOW + 600},
+            {other: true, person: "Bob", gpus: ["g-owner"], t0: NOW - 300, t1: NOW + 600},
+            {other: true, person: "Bob", gpus: ["g-room0"], t0: NOW - 300},
+            {other: true, person: "Bob", gpus: ["g-mps"], t0: NOW - 300, t1: NOW + 2400},
+            // g-good 上拼跑 2 任务且第 2 条缺 ETA -> 该卡不胡编 nextFreeTs，但仍可拼（room.gpus=18432）
+            {other: true, person: "Bob", gpus: ["g-good"], t0: NOW - 300, t1: NOW + 300},
+            {other: true, person: "Carol", gpus: ["g-good"], t0: NOW - 200},
+            // g-prep 属于本人 prep 车道：即使带 est_min 也须跳过，且不得误伤同机他人正常卡
+            {project: "proj-a", name: "p1", gpus: ["g-prep"], t0: NOW - 60, est_min: 2},
+          ],
+          waiting: [],
+          plan: {t: NOW, lanes: [
+            {project: "proj-a", prep: true, end: NOW + 99 * H, jobs: [{name: "p1", run: true, t1: NOW + 99 * H}]},
+            {other: true, end: NOW + 4 * H, jobs: [{other: true, run: true, t1: NOW + 4 * H}]},
+          ]},
+        },
+      },
+      {
+        id: "h-hostx", label: "整机独占机", pool_id: "p1", pool_label: "P1", worker_up: true,
+        status: {
+          info: {gpus: [{i: 0, uuid: "gx0", used: 4096, total: 40960, util: 20}, {i: 1, uuid: "gx1", used: 0, total: 40960, util: 0}], mem: {used: 8, limit: 64}},
+          running: [{other: true, person: "Bob", gpus: ["gx0"], excl: "host", t0: NOW - 300, t1: NOW + 3600}],
+          waiting: [],
+        },
+      },
+      {
+        id: "h-drain", label: "停放机", pool_id: "p1", pool_label: "P1", worker_up: true,
+        status: {
+          info: {gpus: [{i: 0, uuid: "gd0", used: 4096, total: 40960, util: 20}], mem: {used: 8, limit: 64}},
+          overrides: [{kind: "drain"}],
+          running: [{other: true, person: "Bob", gpus: ["gd0"], t0: NOW - 300, t1: NOW + 120}],
+          waiting: [],
+        },
+      },
+      {
+        id: "h-off", label: "离线机", pool_id: "p1", pool_label: "P1", worker_up: false, error: "离线",
+        status: {
+          info: {gpus: [{i: 0, uuid: "go0", used: 4096, total: 40960, util: 20}], mem: {used: 8, limit: 64}},
+          running: [{other: true, person: "Bob", gpus: ["go0"], t0: NOW - 300, t1: NOW + 60}],
+          waiting: [],
+        },
+      },
+    ];
+    S.pool = {
+      pools: [{
+        id: "p1", host_id: "pool:p1", label: "P1", exclusive: true,
+        gpus: 9, free_gpus: 0, sched_free_gpus: 0, max_free_gpus: 0, online: 3, total: 4, running: 10, queued: 3,
+        queue: {lists: 1, backlog: 3, items_total: 3, items: []},
+        my_stat: {gpus: 0, running: 0, queued: 0, weight: 1, deserved_all: 2, deserved_active: 2},
+        hosts: [
+          {id: "h-ok", online: true, drain: false, returned: false, gpus: 7, free_gpus: 0},
+          {id: "h-hostx", online: true, drain: false, returned: false, gpus: 2, free_gpus: 0},
+          {id: "h-drain", online: true, drain: true, returned: false, gpus: 1, free_gpus: 0},
+          {id: "h-off", online: false, drain: false, returned: false, gpus: 1, free_gpus: 0},
+        ],
+      }],
+    };
+    const C = accCtx(S, UME, "#/");
+    const pa = run(C, "homeKpiData().poolAvail");
+    ok(pa.shareableCards === 1, "仅 g-good 可拼，独占/整机独占/留卡/暂停/MPS/room<4G/停放/离线均须排除：" + JSON.stringify(pa));
+    ok(pa.maxFreeVramMb === 18432, "可拼显存须优先采用 room.gpus 记账 18432 而非物理 30720：" + pa.maxFreeVramMb);
+    ok(pa.nextFreeTs === NOW + 900, "停放/离线/留卡/暂停/含未知任务的 g-good 不计入，最快空卡应取 g-excl-job(+900s)：" + (pa.nextFreeTs - NOW));
+    ok(pa.poolDrainTs === NOW + 4 * H, "全池推演清队参考须跳过 prep 车道并取有效车道最大值：" + (pa.poolDrainTs - NOW));
+
+    // 后端权威 next_free_ts 优先采用
+    const S2 = clone(S);
+    S2.pool.pools[0].next_free_ts = NOW + 1200;
+    const pa2 = run(accCtx(S2, UME, "#/"), "homeKpiData().poolAvail");
+    ok(pa2.nextFreeTs === NOW + 1200, "存在后端权威 next_free_ts 时应优先采用：" + (pa2.nextFreeTs - NOW));
+  });
 };
