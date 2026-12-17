@@ -1466,12 +1466,17 @@ def _update_token_meta(hid: str, meta: dict, *, token_hash: str | None = None) -
 
 
 def wake_pollers() -> None:
-    """服务端停机/重启前唤醒所有在途 /api/agent/poll 长轮询（#526）。"""
+    """服务端停机/重启前唤醒所有在途 /api/agent/poll 与供给侧长轮询（#526/#1228）。"""
     with _HUB_LOCK:
         chans = list(_HUBS.values())
     for ch in chans:
         with ch.cond:
             ch.cond.notify_all()
+    with _PROV_HUB_LOCK:
+        pchans = list(_PROV_HUBS.values())
+    for pch in pchans:
+        with pch.cond:
+            pch.cond.notify_all()
 
 
 def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "",

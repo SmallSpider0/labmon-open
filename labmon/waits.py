@@ -192,9 +192,9 @@ def commit_delivery(
         if isinstance(pnw, dict) and pnw.get("key") in keep:
             upd.pop("pending_no_work", None)
         save_json(sf, upd)
-    if rid and result is not None:
-        with _RID_LOCK:
-            _RIDS[rid] = (t, result)
+        if rid and result is not None:
+            with _RID_LOCK:
+                _RIDS[rid] = (t, result)
 
 
 def state_file(out: Path) -> Path:
@@ -1559,8 +1559,28 @@ class AccountBusy(Busy):
 _SLOTS = threading.BoundedSemaphore(SLOTS)
 _HELD: dict[str, int] = {}                     # 账号 → 此刻挂着几个（只记限了数的普通账号）
 _ACTIVE: dict[str, int] = {}                   # 项目 id → 当前进程内在途且已通过排他认领的 wait 长轮询数（is_active / gone_since 读）
+_COMMITTING: dict[str, int] = {}               # 项目 id → 已通过 _wait 准备写出并提交 reported/_RIDS 的在途投递数（#1228）
 _RIDS: dict[str, tuple[float, WaitResult]] = {}      # 请求号 → (回话的时刻, 回话)
 _RID_LOCK = threading.Lock()
+_COMMIT_COND = threading.Condition(_RID_LOCK)  # 与 _RID_LOCK 共用同一互斥锁；仅在未持 PJ._reg_locked() 时等待，严格保持单向锁序
+
+
+def wake_commit_waiters() -> None:
+    """服务端停机/重启前立即唤醒等待投递提交屏障的 /api/wait 请求（#1228）。"""
+    with _COMMIT_COND:
+        _COMMIT_COND.notify_all()
+
+
+def _wait_committing(pid: str, stop_ev: threading.Event | None, timeout: float = 5.0) -> None:
+    """在已持 _COMMIT_COND（_RID_LOCK）时小步等待同项目在途提交完成；同时响应 wake_commit_waiters() 与独立 stop_ev。"""
+    if _COMMITTING.get(pid, 0) <= 0:
+        return
+    deadline = time.monotonic() + timeout
+    while _COMMITTING.get(pid, 0) > 0 and not (stop_ev is not None and stop_ev.is_set()):
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        _COMMIT_COND.wait(timeout=min(rem, 0.05))
 
 
 def _sig(out: Path, w: JobWatch | None) -> tuple[Any, ...]:
@@ -1585,9 +1605,12 @@ def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | No
     项目没登记抛 projects.Refused(404)；挂着的满了抛 Busy；account（普通账号的名字，管理员不传）同时挂着的已满 ACCOUNT_SLOTS 个抛 AccountBusy。rid 见模块说明。"""
     if stop_ev is not None and stop_ev.is_set():
         raise Busy("看板服务正在重启，请稍后重试")
-    now = util.now()
     cached_res: WaitResult | None = None
-    with _RID_LOCK:
+    with _COMMIT_COND:
+        _wait_committing(pid, stop_ev, timeout=5.0)
+        if stop_ev is not None and stop_ev.is_set():
+            raise Busy("看板服务正在重启，请稍后重试")
+        now = util.now()
         for rk in [rk for rk, (t, _) in _RIDS.items() if t < now - RID_KEEP_S]:
             del _RIDS[rk]
         if rid and rid in _RIDS:
@@ -1602,40 +1625,51 @@ def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | No
             on_deliver(cached_res)
         return cached_res
     defer = on_deliver is not None
+    committing = [False]
     try:
-        PJ.require(pid)
-        if not _SLOTS.acquire(blocking=False):
-            raise Busy(f"看板上同时挂着的 labmon wait 已有 {SLOTS} 个，稍后再来")
         try:
-            r, pending_keys, cur_keys, sf = _wait(
-                pid, names or [], watch, max(0.0, min(float(hold or 0), HOLD_MAX)),
-                extra or {}, overview, session, take, who, wid, stop_ev=stop_ev, defer_commit=defer,
-            )
+            PJ.require(pid)
+            if not _SLOTS.acquire(blocking=False):
+                raise Busy(f"看板上同时挂着的 labmon wait 已有 {SLOTS} 个，稍后再来")
+            try:
+                r, pending_keys, cur_keys, sf = _wait(
+                    pid, names or [], watch, max(0.0, min(float(hold or 0), HOLD_MAX)),
+                    extra or {}, overview, session, take, who, wid, stop_ev=stop_ev, defer_commit=defer,
+                    rid=rid, committing=committing,
+                )
+            finally:
+                _SLOTS.release()
         finally:
-            _SLOTS.release()
+            if account:
+                with _RID_LOCK:
+                    _HELD[account] -= 1
+                    if not _HELD[account]:
+                        del _HELD[account]
+        if on_deliver is not None:
+            on_deliver(r)
+            if pending_keys:
+                commit_delivery(pid, sf, pending_keys, cur_keys, rid=rid, result=r)
+            elif rid:
+                with _RID_LOCK:
+                    _RIDS[rid] = (util.now(), r)
     finally:
-        if account:
-            with _RID_LOCK:
-                _HELD[account] -= 1
-                if not _HELD[account]:
-                    del _HELD[account]
-    if on_deliver is not None:
-        on_deliver(r)
-        if pending_keys:
-            commit_delivery(pid, sf, pending_keys, cur_keys, rid=rid, result=r)
-        elif rid:
-            with _RID_LOCK:
-                _RIDS[rid] = (util.now(), r)
-    elif rid:
-        with _RID_LOCK:
-            _RIDS[rid] = (util.now(), r)
+        if committing[0]:
+            with _COMMIT_COND:
+                n = _COMMITTING.get(pid, 0) - 1
+                if n > 0:
+                    _COMMITTING[pid] = n
+                else:
+                    _COMMITTING.pop(pid, None)
+                _COMMIT_COND.notify_all()
     return r
 
 
 def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: float, extra: _Alerts, overview: Path | None,
           session: str | None = None, take: bool = False, who: str | None = None, wid: str | None = None,
           stop_ev: threading.Event | None = None,
-          defer_commit: bool = False) -> tuple[WaitResult, list[str], set[str], Path]:
+          defer_commit: bool = False,
+          rid: str | None = None,
+          committing: list[bool] | None = None) -> tuple[WaitResult, list[str], set[str], Path]:
     with PJ._reg_locked():
         PJ.require(pid)
         cfg = PJ.load_cfg(pid)
@@ -1671,13 +1705,20 @@ def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: flo
                         cfg, out, sf, overview, {**(w.stale if w else {}), **extra},
                         commit=not defer_commit, out_current=cur_keys, viewer=who,
                     )
-                new = {k: m for k, m in raw_new.items() if k not in w.void_keys} if w else raw_new     # 等的任务的 void: 只在任务那段写
-                done = bool(st) and all(x["final"] for x in st.values())
-                if new or done or mono_now >= mono_end:
-                    pending = [k for k in raw_new if k != "archived"] if (defer_commit and raw_new) else []
-                    res: WaitResult = {"new": new, "jobs": [{"name": w.name(k), **x} for k, x in st.items()] if w else [],
-                                       "watch": w.state() if w else None, "done": done}
-                    return res, pending, cur_keys, sf
+                    new = {k: m for k, m in raw_new.items() if k not in w.void_keys} if w else raw_new     # 等的任务的 void: 只在任务那段写
+                    done = bool(st) and all(x["final"] for x in st.values())
+                    if new or done or mono_now >= mono_end:
+                        pending = [k for k in raw_new if k != "archived"] if (defer_commit and raw_new) else []
+                        res: WaitResult = {"new": new, "jobs": [{"name": w.name(k), **x} for k, x in st.items()] if w else [],
+                                           "watch": w.state() if w else None, "done": done}
+                        if defer_commit and (pending or rid) and committing is not None:
+                            with _RID_LOCK:
+                                _COMMITTING[pid] = _COMMITTING.get(pid, 0) + 1
+                                committing[0] = True
+                        elif not defer_commit and rid:
+                            with _RID_LOCK:
+                                _RIDS[rid] = (util.now(), res)
+                        return res, pending, cur_keys, sf
                 if defer_commit and raw_new:
                     commit_delivery(pid, sf, [k for k in raw_new if k != "archived"], cur_keys)
             nap.wait(min(1.0, max(0.0, mono_end - mono_now)))

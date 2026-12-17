@@ -1192,8 +1192,9 @@ class Server(_BoardHTTPServer):
         C.ui_version()                       # 预热前端资源与版本指纹缓存（与 HTML meta 共用 collect._asset_bundle，#559）
 
     def begin_shutdown(self) -> None:
-        """标记服务开始停机，立即唤醒所有在途长轮询（/api/wait、/api/agent/poll，#526）。"""
+        """标记服务开始停机，立即唤醒所有在途长轮询（/api/wait、/api/agent/poll，#526/#1228）。"""
         self.shutdown_ev.set()
+        WT.wake_commit_waiters()
         AG.wake_pollers()
 
     def shutdown(self) -> None:
