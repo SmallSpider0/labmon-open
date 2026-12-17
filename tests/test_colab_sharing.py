@@ -404,3 +404,33 @@ class SharingTest(MediumTest):
                                          generation=g_cmd["payload"]["generation"], ok=False, error_code="recipient_invalid"), now=300)
         with store.colab_read_conn() as conn:
             self.assertIsNone(sharing._one(conn, "pool_id=? AND user=?", (self.pid, "gamma"))["next_retry_at"])
+
+    def test_unconnected_vs_legacy_provider_capabilities(self):
+        """#1283：从未接入供给端的新池不误标 upgrade_required，曾接入过的旧版心跳（即使后续离线）仍标待升级。"""
+        alpha_id = users.Ident("alpha", "user", frozenset(["read"]), "cookie", "session")
+        beta_id = users.Ident("beta", "user", frozenset(["read"]), "cookie", "session")
+        self.join("beta")
+
+        def view_pool(who):
+            return next(p for p in pool.overview_pools_for_user(who) if p["pool_id"] == self.pid)
+
+        # 1. 从未连入过供给端：setup_required 且无旧版 guard_version，绝不误挂 upgrade_required
+        p_new = view_pool(alpha_id)
+        self.assertEqual(p_new["drive_setup_code"], "setup_required")
+        self.assertIsNone(p_new["provider_info"]["last_seen"])
+        self.assertIsNone(p_new["provider_info"]["guard_version"])
+        self.assertEqual(view_pool(beta_id)["drive_setup_code"], "setup_required")
+
+        # 2. 收到旧版心跳（无 drive_share_protocol=1 与 guard_version）后：标记 upgrade_required 与 guard_version=0
+        pool.handle_provider_heartbeat(self.pid, dict(sessions=[], reconciled=True), provider_id="legacy", t=1000.0)
+        p_leg = view_pool(alpha_id)
+        self.assertEqual(p_leg["drive_setup_code"], "upgrade_required")
+        self.assertEqual(p_leg["drive_share_protocol"], 0)
+        self.assertEqual(p_leg["provider_info"]["guard_version"], 0)
+        self.assertEqual(p_leg["provider_info"]["last_seen"], 1000.0)
+
+        # 3. 该旧版供给端随后离线：last_seen 仍在，依然准确识别为 upgrade_required
+        pstat_off = agent.provider_status(self.pid, t=2000.0)
+        self.assertFalse(pstat_off["online"])
+        self.assertEqual(pstat_off["drive_setup_code"], "upgrade_required")
+        self.assertEqual(pool.pool_host_summary(self.pid, t=2000.0)["provider_info"]["drive_setup_code"], "upgrade_required")

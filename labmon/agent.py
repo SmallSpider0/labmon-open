@@ -2813,7 +2813,7 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
             "reconciled": False,
             "control_gen": 0,
             "colab_cli": None,
-            **_sharing.capabilities({}),
+            **_sharing.capabilities({}, connected=False),
             "drive_available": False,
             "inflight_ops": [],
             "sessions_ok": False,

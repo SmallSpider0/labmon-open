@@ -1810,21 +1810,22 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
     memRowHtml = `<div class="prc-cpu-row" ${tip(mTip.join("\n"))}><span class="prc-cpu-lbl">内存</span>${segBar(poolMemSegs(mem, true, segColor), {cls: "bar prc-cpu-bar"})}<span class="prc-cpu-val num">${g1(mem.used)}/${g1(mem.lim)} G</span></div>`;
   }
   const cpuHtml = cpuRowHtml || memRowHtml ? `<div class="prc-cpu">${cpuRowHtml}${memRowHtml}${cpuTagsHtml}</div>` : "";
-  let footL = `<span class="sm mut">${esc(h.id)}</span>`;
+  let footL = `<span class="prc-ft-l sm mut" title="${esc(h.id)}">${esc(h.id)}</span>`;
   if (h.online) {
     if (cpu && cpu.cpuJobN > 0) {
-      footL = `<span class="sm mut num">GPU ${cpu.gpuJobN} · CPU ${cpu.cpuJobN} · 排队 ${h.queued}</span>`;
+      footL = `<span class="prc-ft-l sm mut num">GPU ${cpu.gpuJobN} · CPU ${cpu.cpuJobN} · 排队 ${h.queued}</span>`;
     } else if (cpu && cpu.gpuJobN > 0) {
-      footL = `<span class="sm mut num">GPU ${cpu.gpuJobN} · 排队 ${h.queued}</span>`;
+      footL = `<span class="prc-ft-l sm mut num">GPU ${cpu.gpuJobN} · 排队 ${h.queued}</span>`;
     } else if (cpu) {
-      footL = `<span class="sm mut num">运行 0 · 排队 ${h.queued}</span>`;
+      footL = `<span class="prc-ft-l sm mut num">运行 0 · 排队 ${h.queued}</span>`;
     } else {
-      footL = `<span class="sm mut num">运行 ${h.running} · 排队 ${h.queued}</span>`;
+      footL = `<span class="prc-ft-l sm mut num">运行 ${h.running} · 排队 ${h.queued}</span>`;
     }
   }
   const footR = h.lease_end ? `<span class="sm nw">${leaseHtml(h.lease_end, "租期")}</span>` : "";
+  const hostTitle = h.label || h.id;
   return `<div class="prc${!h.online || h.returned ? " off" : ""}${isWide ? " prc-wide" : ""}"${goAttr}>
-    <div class="prc-hd"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm">${esc(h.label || h.id)}</b>${specTxt ? `<span class="prc-sp num">${esc(specTxt)}</span>` : ""}<span class="sp"></span>${stBadge}${etaTag}</div>
+    <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(hostTitle)}">${esc(hostTitle)}</b></span><span class="prc-meta">${specTxt ? `<span class="prc-sp num">${esc(specTxt)}</span>` : ""}${stBadge}${etaTag}</span></div>
     ${slotsHtml}${cpuHtml}
     <div class="prc-ft">${footL}${footR}</div></div>`;
 }

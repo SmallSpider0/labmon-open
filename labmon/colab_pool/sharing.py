@@ -20,7 +20,20 @@ SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "a
 FIELDS = ("sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
 
 
-def capabilities(raw):
+def capabilities(raw, *, connected=None):
+    # 区分「从未接入供给端」与「曾接入的旧版待升级」：未连入过时不误标 upgrade_required
+    unconnected = connected is False or (
+        connected is None
+        and "last_seen" in raw
+        and raw.get("last_seen") is None
+        and not raw.get("online")
+        and raw.get("drive_share_protocol") != 1
+        and raw.get("drive_checked_at") in (None, 0)
+        and raw.get("drive_setup_code") in (None, "", "setup_required")
+    )
+    if unconnected:
+        return dict(sync_protocol=0, drive_sync_ready=False, drive_share_protocol=0, drive_scope_level="none",
+                    drive_setup_code="setup_required", drive_share_ready=False, drive_checked_at=0)
     protocol = int(raw.get("drive_share_protocol") == 1)
     scope = raw.get("drive_scope_level")
     level = scope if protocol and scope in ("full", "app_only") else "none"

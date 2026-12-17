@@ -811,11 +811,11 @@ function homePoolStrip() {
     return `<a class="hp-item hp-colab" href="#/colab">${icon("cloud")}<b>${esc(cp.label)}</b>${modeTag}${attTag}<span class="num">${balTxt}</span>${bar}<span class="sm mut nw">活跃 ${liveN}/${effCap} 张${qN ? ` · 排队 <b>${qN}</b>` : ""}</span></a>`;
   });
   const moreLink = ps.length && cps.length
-    ? `<span class="hp-more-grp nw"><a class="sm hp-more" href="#/pool">算力池 →</a><span class="mut"> · </span><a class="sm hp-more" href="#/colab">Colab 池 →</a></span>`
+    ? `<span class="hp-more-grp nw"><a class="sm hp-more" href="#/pool">算力池 →</a><span class="mut"> · </span><a class="sm hp-more" href="#/colab">Colab池 →</a></span>`
     : cps.length
-    ? `<a class="sm nw hp-more" href="#/colab">Colab 池详情 →</a>`
+    ? `<a class="sm nw hp-more" href="#/colab">Colab池详情 →</a>`
     : `<a class="sm nw hp-more" href="#/pool">算力池详情 →</a>`;
-  return `<div class="hpool-strip"><span class="hp-lbl sm mut nw">${ps.length ? "算力池" : "Colab 池"}${ps.length ? helpTip("pool_mode") : helpTip("colab_cu")}</span><div class="hp-items">${[...poolItems, ...colabItems].join("")}</div>${moreLink}</div>`;
+  return `<div class="hpool-strip"><span class="hp-lbl sm mut nw">${ps.length ? "算力池" : "Colab池"}${ps.length ? helpTip("pool_mode") : helpTip("colab_cu")}</span><div class="hp-items">${[...poolItems, ...colabItems].join("")}</div>${moreLink}</div>`;
 }
 // 总览前置「项目与调度」融合卡（#789）：合并原总览 schedCard(true) 与底部项目表，单人单项目且默认权重时自动收起份额对比条
 function projectsSchedCard() {

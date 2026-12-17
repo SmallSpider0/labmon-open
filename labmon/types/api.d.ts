@@ -445,7 +445,7 @@ export interface ColabPoolProviderInfo {
   readonly last_seen?: number | null;
   readonly configured?: boolean;
   readonly colab_cli?: ColabCliVersionInfo | null;
-  readonly guard_version?: number;
+  readonly guard_version?: number | null;
   readonly sessions_complete?: boolean;
   readonly age_s?: number | null;
   readonly drive_available?: boolean;
@@ -454,7 +454,7 @@ export interface ColabPoolProviderInfo {
   readonly drive_scope_level?: ColabDriveScopeLevel;
   readonly drive_share_ready?: boolean;
   readonly drive_setup_code?: string;
-  readonly drive_checked_at?: number;
+  readonly drive_checked_at?: number | null;
   readonly drive_share_protocol?: 0 | 1 | number;
   readonly host_label?: string | null;
   readonly version?: string | null;
@@ -603,7 +603,7 @@ export interface ColabPoolItem {
   drive_scope_level?: ColabDriveScopeLevel;
   drive_share_ready?: boolean;
   drive_setup_code?: string;
-  drive_checked_at?: number;
+  drive_checked_at?: number | null;
   drive_share_protocol?: 0 | 1 | number;
   my_drive?: ColabDriveShareView | null;
   provider_info?: ColabPoolProviderInfo | null;

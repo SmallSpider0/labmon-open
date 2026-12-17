@@ -1414,9 +1414,13 @@ function colabExpireInfo(expireAt, nowSec, lot) {
   if (days <= 3) return {text: `${what}${days} 天后到期（${expireAt}）`, level: "warn", tip: tipText};
   return {text: lot ? `${what}${expireAt} 到期（剩 ${days} 天）` : `到期 ${expireAt}（剩 ${days} 天）`, level: null, tip: tipText};
 }
-// 个人 Colab 同步快照过时提示（#520）：判定只在服务端 ephemeral.colab_sync_stale（告警 ephemeral_unmonitored 同一口径，#676），
-// 这里只读快照里的 c.sync_stale（{reason: "ended" | "age", age_s}）拼悬停文字；已归零的静止快照服务端不标过时
-function colabSyncStale(c) {
+/**
+ * 个人 Colab 同步快照过时提示（#520/#1283）：判定只在服务端 ephemeral.colab_sync_stale，
+ * 这里只读快照里的 c.sync_stale 拼悬停文字；受管 Colab 池按角色与供给端状态分流，不向成员展示 labmon colab sync。
+ * @param {any} c
+ * @param {{managed?: boolean, isOwner?: boolean, providerOnline?: boolean}} [opts]
+ */
+function colabSyncStale(c, opts = {}) {
   const ss = c?.sync_stale;
   if (!ss || c.updated == null) return null;
   const upd = Number(c.updated);
@@ -1425,9 +1429,16 @@ function colabSyncStale(c) {
     c.active != null ? `活跃 ${c.active} 台` : "",
   ].filter(Boolean).join("，");
   const reason = ss.reason === "ended" ? "ended" : "age";
+  const actionHint = opts.managed
+    ? (opts.isOwner === false
+      ? "等待池主供给端同步"
+      : (opts.providerOnline ? "可点击「立即同步」或等待本机供给端自动刷新" : "恢复本机供给端后自动刷新"))
+    : (reason === "ended"
+      ? "运行 labmon colab sync 刷新（如浏览器另开独立运行时以实际为准）"
+      : "运行 labmon colab sync 刷新真实余额与速率");
   const tipText = reason === "ended"
-    ? `上次同步于 ${tsNear(upd)}${hist ? `（当时记录：${hist}）` : ""}，此后 Colab 实例已结束且当前无在线实例；运行 labmon colab sync 刷新（如浏览器另开独立运行时以实际为准）`
-    : `上次同步于 ${tsNear(upd)}（已过 ${dur(Number(ss.age_s) || 0)}${hist ? `，当时记录：${hist}` : ""}）；运行 labmon colab sync 刷新真实余额与速率`;
+    ? `上次同步于 ${tsNear(upd)}${hist ? `（当时记录：${hist}）` : ""}，此后 Colab 实例已结束且当前无在线实例；${actionHint}`
+    : `上次同步于 ${tsNear(upd)}（已过 ${dur(Number(ss.age_s) || 0)}${hist ? `，当时记录：${hist}` : ""}）；${actionHint}`;
   return {stale: true, reason, tip: tipText};
 }
 // 个人 Colab 当前应展示的到期信息（唯一实现，#700、#775）：优先服务端批次账 next_lot，其次受 pre_open 门控的手填 expire_at

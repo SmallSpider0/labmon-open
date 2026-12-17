@@ -52,7 +52,7 @@ class HelpDocsRatchetTest(SmallTest):
         links = re.findall(r'\["([^"]+)",\s*"(#/[^"]*)"\]', self.help)
         routes = {"总览": "#/", "主机": "#/hosts", "算力池": "#/pool", "共享盘": "#/disk",
                   "记录": "#/log", "人员与账号": "#/people", "我的账号": "#/me",
-                  "平台服务器": "#/hosts/scm", "独立主机": "#/hosts/custom", "Colab 池": "#/colab"}
+                  "平台服务器": "#/hosts/scm", "独立主机": "#/hosts/custom", "Colab池": "#/colab"}
         names = {(name, route) for name, route in links if route in routes.values()}
         self.assertEqual(names, set(routes.items()))
         self.assertCountEqual(re.findall(r'([^<>]+?) <code>(#/[a-z/]*)</code>', self.board), names)

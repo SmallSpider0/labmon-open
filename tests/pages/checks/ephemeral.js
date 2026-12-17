@@ -2090,27 +2090,27 @@ module.exports = function register(ctx) {
     ok(cdTierZero === "冷却已结束，即将试抢", "档位冷却归零应显示「冷却已结束，即将试抢」：" + cdTierZero);
     ok(cdNextZero === "下次试抢：即将执行", "下次试抢归零应保持「下次试抢：即将执行」：" + cdNextZero);
   });
-  t("overview", "#1208 侧边栏与页内导航「Colab 池」改名、默认守候不限回显与 412 冷却 30s 倒计时对齐", () => {
+  t("overview", "#1208/#1283 侧边栏与页内导航「Colab池」统一、默认守候不限回显与 412 冷却 30s 倒计时对齐", () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
     const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
     const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", me: bossMe});
     C.RR = RR;
 
-    // 1. 侧边栏、窄屏底栏、页面标题、面包屑、总览跳转与旧路由重定向均统一为「Colab 池」且无「Colab 池池」
+    // 1. 侧边栏、窄屏底栏、页面标题、面包屑、总览跳转与旧路由重定向均统一为「Colab池」且无「Colab池池」
     const sideHtml = el(C, "side").innerHTML;
     has(sideHtml, 'href="#/colab"');
-    has(sideHtml, ">Colab 池<", "侧边栏入口名称应改为「Colab 池」");
-    ok(!sideHtml.includes("Colab 池池"), "不得误改出「Colab 池池」");
+    has(sideHtml, ">Colab池<", "侧边栏入口名称应统一为「Colab池」");
+    ok(!sideHtml.includes("Colab池池") && !sideHtml.includes("Colab 池池"), "不得误改出重字");
     const hColab = page(C, "#/colab");
-    clean(hColab, "#1208 Colab 池页");
-    ok(run(C, 'TOP_TITLE') === "Colab 池", "页标题 TOP_TITLE 应为「Colab 池」");
-    ok(run(C, 'tabbarCatalog(route()).find(x => x.id === "colab")?.tbLabel') === "Colab 池", "窄屏底栏标签应为「Colab 池」");
+    clean(hColab, "#1208 Colab池页");
+    ok(run(C, 'TOP_TITLE') === "Colab池", "页标题 TOP_TITLE 应为「Colab池」");
+    ok(run(C, 'tabbarCatalog(route()).find(x => x.id === "colab")?.tbLabel') === "Colab池", "窄屏底栏标签应为「Colab池」");
     const crumbs = run(C, 'hostBackCrumbs(D.hosts.find(isEphemeralHost) || {id: "colab-t4-01", ephemeral: true, caps: {source: "ephemeral"}})');
-    ok(crumbs?.[0]?.label === "Colab 池" && crumbs?.[0]?.href === "#/colab", "临时主机面包屑应指向「Colab 池」(#/colab)");
+    ok(crumbs?.[0]?.label === "Colab池" && crumbs?.[0]?.href === "#/colab", "临时主机面包屑应指向「Colab池」(#/colab)");
     const hHome = page(C, "#/");
-    has(hHome, 'href="#/colab">Colab 池', "总览算力池条跳转链接应显示「Colab 池」");
+    has(hHome, 'href="#/colab">Colab池', "总览算力池条跳转链接应显示「Colab池」");
     page(C, "#/hosts/colab");
-    ok(C.location.hash === "#/colab" && run(C, 'route().kind === "colab" && TOP_TITLE === "Colab 池"'), "旧路由 #/hosts/colab 仍应重定向至 #/colab 且页标题为「Colab 池」");
+    ok(C.location.hash === "#/colab" && run(C, 'route().kind === "colab" && TOP_TITLE === "Colab池"'), "旧路由 #/hosts/colab 仍应重定向至 #/colab 且页标题为「Colab池」");
 
     // 2. 无 settings 字段时 colabGrabProgressOf 与 colabGrabSyncCfg 均默认无限守候（null / "0"）
     ok(run(C, 'colabGrabProgressOf({}).settings.default_wait_h === null'), "降级 grab_progress 的默认守候应为 null");
@@ -4045,5 +4045,141 @@ module.exports = function register(ctx) {
     const ownerPrompt = run(COld, 'colabOwnerOnboardPrompt("colab:alice", D.colab_pools[0])');
     has(ownerPrompt, ">= 0.8.0");
     has(ownerPrompt, "pip install -U google-colab-cli");
+  });
+
+  t("overview", "#1283 在线实例卡片对齐结构、池主待升级黄色横幅、从未接入不误标、非池主隐藏升级黄标与清理旧 colab sync 文案", () => {
+    const now = OVEPH.generated || 1760000000;
+    const meOwner = {name: "alice", role: "user", role_name: "普通用户", account: true, admin: false, write: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project"]};
+    const meMember = {...meOwner, name: "bob"};
+    const meAdminMember = {name: "admin1", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+
+    const mkPool = overrides => ({
+      pool_id: "colab:alice", owner: "alice", label: "Alice 共享池",
+      members: ["alice", "bob", "admin1"], shared: true, is_owner: true,
+      concurrency_mode: "auto", max_concurrent: 4, effective_cap: 4,
+      detected_cap: 2, gpu_order: ["A100", "L4"], high_mem: false,
+      default_timeout_min: 360, idle_release_s: 300, has_custom_config: true,
+      balance: 82.5, rate: 1.5, active: 1, updated: now - 3600,
+      sync_stale: {reason: "age", age_s: 3600},
+      provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+      drive_share_protocol: 0, sync_protocol: 0, drive_scope_level: "none",
+      drive_share_ready: false, drive_sync_ready: false, drive_setup_code: "upgrade_required", drive_checked_at: now - 60,
+      provider_info: {
+        online: true, reconciled: true, configured: true, guard_version: 0, sessions_complete: true, last_seen: now - 60,
+        drive_share_protocol: 0, sync_protocol: 0, drive_scope_level: "none",
+        drive_share_ready: false, drive_sync_ready: false, drive_setup_code: "upgrade_required", drive_checked_at: now - 60,
+      },
+      warm_cards_count: 1,
+      warm_cards: [{
+        host_id: "colab-very-long-instance-id-9876543210",
+        session_name: "colab-very-long-session-title-a100-hm-01",
+        accel: "A100", high_mem: true, state: "busy", reuse_count: 3,
+        project: "proj-a", jobs_name: "jobs.txt", job_name: "exp_long", attempt_id: "att-1",
+        cu_rate: 11.77, guard_version: 1, started_at: now - 600, timeout_min: 120,
+      }],
+      adoptable_sessions: [{name: "manual-long-colab-session-name-02", accel: "T4", high_mem: false, host_id: "colab-man-02"}],
+      waiting: [], waiting_total: 0, job_counts: {queued: 0, running: 1, done: 2, failed: 0},
+      member_stats: [{user: "alice", role: "owner", cu_total: 12, running: 1, queued: 0}, {user: "bob", role: "member", cu_total: 4, running: 0, queued: 0}],
+      drive_summary: {shared: 0, by_user: {}, trash: 0}, cu_summary: {total_cu: 16, by_user: {alice: {total: 12}, bob: {total: 4}}, rows: []},
+      ...overrides,
+    });
+    const mkSnap = pool => ({
+      ...structuredClone(OVEPH),
+      hosts: [{
+        id: "colab-very-long-instance-id-9876543210", label: "colab-very-long-session-title-a100-hm-01",
+        ephemeral: true, kind: "colab", colab_pool: "colab:alice", worker_up: true, ok: true,
+        status: {info: {gpus: [{name: "NVIDIA A100-SXM4-40GB", util: 88, used: 24576, total: 40960}], mem: {used: 18, limit: 83}, nproc: 12, cpu_used: 4.5}},
+      }],
+      ephemeral_ended: [], colab_invitation_count: 0,
+      colab_pools: [structuredClone(pool)],
+    });
+
+    // 1. 池主在线旧版待升级：展示醒目黄色操作横幅（含 AI 自动升级 + 手动折叠）且不回弹 4 步新手清单，不重复出 colabDriveSetupStrip
+    const COwnOn = mkCtx(ovSrc, mkSnap(mkPool({})), {hash: "#/colab", filename: "overview.js", me: meOwner});
+    COwnOn.RR = RR;
+    const hOwnOn = page(COwnOn, "#/colab");
+    clean(hOwnOn, "#1283 池主在线旧版供给端");
+    has(hOwnOn, 'class="colab-supply-banner is-warn colab-upgrade-banner" data-colab-upgrade-banner="colab:alice"');
+    has(hOwnOn, "复制给 AI 自动升级");
+    has(hOwnOn, "不用 AI，手动升级命令");
+    has(hOwnOn, "labmon update");
+    has(hOwnOn, "labmon colab host install --pool colab:alice");
+    ok(!hOwnOn.includes('data-colab-checklist="owner"'), "旧版待升级老池不应回弹 4 步新手清单");
+    ok(!hOwnOn.includes('data-colab-drive-setup="colab:alice"'), "已展示黄色升级横幅时不得重复渲染 colabDriveSetupStrip");
+    const upPrompt = run(COwnOn, 'colabOwnerDrivePrompt("colab:alice", D.colab_pools[0])');
+    has(upPrompt, "labmon update", "AI 升级提示词必须包含 labmon update");
+    has(upPrompt, "labmon colab host install --pool colab:alice", "AI 升级提示词必须包含重装常驻守护命令");
+
+    // 2. 在线 Colab 实例卡片排版结构：.prc-title 包圆点与带 title 全称的 .prc-nm，右侧 .prc-meta，底栏 .prc-ft-l + .prc-acts
+    has(hOwnOn, '<span class="prc-title"><span class="cdot"');
+    has(hOwnOn, '<b class="prc-nm" title="colab-very-long-session-title-a100-hm-01">');
+    has(hOwnOn, '</span><span class="prc-meta"><span class="prc-sp num">');
+    has(hOwnOn, '<span class="prc-ft-l sm mut" title="colab-very-long-instance-id-9876543210">');
+    has(hOwnOn, '<b class="prc-nm" title="manual-long-colab-session-name-02">manual-long-colab-session-name-02</b>');
+    // 同步核对共有算力池同款 .prc 卡片结构
+    const CPool = mkCtx(ovSrc, structuredClone(OV), {hash: "#/pool", filename: "overview.js", me: meAdminMember});
+    CPool.RR = RR;
+    const hPool = page(CPool, "#/pool");
+    has(hPool, '<span class="prc-title"><span class="cdot"', "共有算力池同款 .prc 卡片也应使用 .prc-title 包装圆点与标题");
+    has(hPool, '<span class="prc-meta">', "共有算力池同款 .prc 卡片右侧规格与状态应使用 .prc-meta");
+
+    // 3. 池主离线旧版待升级（含仅 guard_version=0 场景）：离线时依然展示黄色升级横幅，余额过时提示改自动刷新且不含 labmon colab sync
+    const offLegacy = mkPool({
+      provider_online: false, provider_status: "offline",
+      provider_info: {
+        online: false, reconciled: false, configured: true, guard_version: 0, sessions_complete: false, last_seen: now - 900,
+        drive_share_protocol: 1, sync_protocol: 1, drive_scope_level: "full",
+        drive_share_ready: true, drive_sync_ready: true, drive_setup_code: "ready", drive_checked_at: now - 900,
+      },
+      drive_share_protocol: 1, sync_protocol: 1, drive_scope_level: "full",
+      drive_share_ready: true, drive_sync_ready: true, drive_setup_code: "ready", drive_checked_at: now - 900,
+    });
+    const COwnOff = mkCtx(ovSrc, mkSnap(offLegacy), {hash: "#/colab", filename: "overview.js", me: meOwner});
+    COwnOff.RR = RR;
+    const hOwnOff = page(COwnOff, "#/colab");
+    clean(hOwnOff, "#1283 池主离线旧版 guard_version=0");
+    has(hOwnOff, 'data-colab-upgrade-banner="colab:alice"', "供给端离线且 guard_version<1 时仍必须展示黄色升级横幅");
+    has(hOwnOff, "复制给 AI 自动升级");
+    has(hOwnOff, "余额数据已过时 · 恢复本机供给端后自动刷新");
+    ok(!hOwnOff.includes("运行 <code>labmon colab sync</code> 刷新"), "池主受管池离线过时不应再展示旧 labmon colab sync 刷新文案");
+
+    // 4. 从未接入供给端的新池（!provider_online && !last_seen && 无旧版 guard_version）：不误挂「待升级供给端」黄标与升级横幅
+    const neverConnPool = mkPool({
+      provider_online: false, provider_status: "offline",
+      drive_share_protocol: 0, drive_setup_code: "upgrade_required", drive_checked_at: 0,
+      provider_info: {online: false, reconciled: false, configured: false, last_seen: null, guard_version: null, drive_share_protocol: 0, drive_setup_code: "upgrade_required", drive_checked_at: 0},
+      warm_cards: [], warm_cards_count: 0, adoptable_sessions: [],
+    });
+    const CNever = mkCtx(ovSrc, mkSnap(neverConnPool), {hash: "#/colab", filename: "overview.js", me: meOwner});
+    CNever.RR = RR;
+    const hNever = page(CNever, "#/colab");
+    clean(hNever, "#1283 从未接入供给端的新池");
+    ok(!hNever.includes("待升级供给端"), "从未接入供给端的新池绝不可误挂「待升级供给端」黄标");
+    ok(!hNever.includes("data-colab-upgrade-banner"), "从未接入供给端的新池绝不可展示待升级横幅");
+
+    // 5. 普通成员与非池主管理员：隐藏顶栏「待升级供给端」黄标与升级按钮，副行保留无害只读说明，彻底隐藏 labmon colab sync
+    for (const [label, viewer] of [["普通成员", meMember], ["非池主管理员", meAdminMember]]) {
+      const memViewPool = mkPool({
+        is_owner: false, provider_online: false, provider_status: "offline",
+        balance: null, updated: now - 3600,
+      });
+      const CM = mkCtx(ovSrc, mkSnap(memViewPool), {hash: "#/colab", filename: "overview.js", me: viewer});
+      CM.RR = RR;
+      const hM = page(CM, "#/colab");
+      clean(hM, `#1283 ${label}只读隔离`);
+      ok(!hM.includes(">待升级供给端<"), `${label}顶栏不得展示「待升级供给端」技术黄标`);
+      ok(!hM.includes("data-colab-upgrade-banner"), `${label}不得展示池主黄色升级横幅`);
+      ok(!hM.includes("复制给 AI 自动升级"), `${label}不得展示升级按钮`);
+      has(hM, "池主供给端待升级（不影响算力排队）", `${label}副行应保留清晰无害的只读说明`);
+      has(hM, "余额数据已过时（等待池主供给端同步）", `${label}过时余额应提示等待池主供给端同步`);
+      ok(!hM.includes("labmon colab sync"), `${label}页面绝不可出现 labmon colab sync 命令`);
+    }
+
+    // 6. CSS 规则门禁：.prc-title / .prc-ft margin-top:auto / .prc-acts flex:none / [data-colab-pool] scroll-margin-top
+    const css = require("fs").readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(css, ".prc-title { display: inline-flex; align-items: center;");
+    has(css, ".prc-ft { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto;");
+    has(css, ".prc-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; flex-wrap: wrap; flex: none; }");
+    has(css, "[data-colab-pool] { scroll-margin-top:");
   });
 };

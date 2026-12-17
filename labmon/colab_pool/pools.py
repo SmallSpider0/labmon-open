@@ -1090,9 +1090,10 @@ def pool_host_summary(
         }
         for s in adoptable
     ]
+    seen_provider = bool(pstat.get("online")) or pstat.get("last_seen") is not None
     prov_info: dict[str, Any] = {
         **sharing.capabilities(pstat),
-        "guard_version": pstat.get("guard_version") or 0,
+        "guard_version": (pstat.get("guard_version") or 0) if seen_provider else pstat.get("guard_version"),
         "sessions_complete": bool(pstat.get("sessions_complete")),
         "online": bool(pstat["online"]),
         "reconciled": bool(pstat["reconciled"]),

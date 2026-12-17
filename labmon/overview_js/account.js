@@ -1145,9 +1145,11 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     const step2Line = isSyncOnly
       ? `2. 完成本机纯 Python Google Drive 登录：运行 \`labmon colab drive-login\` 完成 Drive-only 授权（无需安装外部同步工具；本机未配客户端时会自动拉取看板团队配置，个人凭据仅 0600 保存在本机绝不上传看板）。提示我：首次浏览器授权如出现 Google 未验证应用警告，点左下角「高级 → 转至应用（不安全）→ 继续」即可，仅首次需要，后续长期免重复确认。${AI_QA_TOOL_HINT}`
       : `2. 完成本机纯 Python Google Drive 登录并体检：先运行 \`labmon colab drive-login\` 完成 Drive-only 授权（本机未配客户端时自动拉取看板团队桌面 OAuth 配置；若两端均未配置，提醒管理员在看板 \`#/colab\` 顶部配置一次或用 \`--client-file\` 导入自建桌面 JSON），再运行 \`${driveSetupCmd}\` 验证目录共享与全自动同步一次就绪。提示我：首次浏览器授权如出现 Google 未验证应用警告，点左下角「高级 → 转至应用（不安全）→ 继续」即可，仅首次需要，后续长期免重复确认。${AI_QA_TOOL_HINT}`;
-    const step3Line = isSyncOnly
-      ? `3. 体检并重启守护核验：运行 \`${driveSetupCmd}\` 确认 \`drive_share_ready: true\` 且 \`drive_sync_ready: true\`，再运行 \`labmon colab host install --pool ${pid}\` 更新常驻守护并用 \`labmon colab host status --pool ${pid} --json\` 验证；随后可顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新空间分布。`
-      : `3. 核验守护与空间分布：确认 \`drive_share_ready: true\` 与 \`drive_sync_ready: true\` 后，运行 \`labmon colab host status --pool ${pid} --json\` 核验常驻守护，并顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新云盘空间分布。`;
+    const step3Line = isUpgrade
+      ? `3. 重装常驻守护并核验：运行 \`labmon colab host install --pool ${pid}\` 重装本机常驻守护使新版生效，再运行 \`labmon colab host status --pool ${pid} --json\` 确认守护在线且 \`drive_share_ready: true\` 与 \`drive_sync_ready: true\`，并顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新云盘空间分布。`
+      : isSyncOnly
+        ? `3. 体检并重启守护核验：运行 \`${driveSetupCmd}\` 确认 \`drive_share_ready: true\` 且 \`drive_sync_ready: true\`，再运行 \`labmon colab host install --pool ${pid}\` 更新常驻守护并用 \`labmon colab host status --pool ${pid} --json\` 验证；随后可顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新空间分布。`
+        : `3. 核验守护与空间分布：确认 \`drive_share_ready: true\` 与 \`drive_sync_ready: true\` 后，运行 \`labmon colab host status --pool ${pid} --json\` 核验常驻守护，并顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新云盘空间分布。`;
     return [
       goalLine,
       "",
