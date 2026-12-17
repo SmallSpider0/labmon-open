@@ -10,7 +10,7 @@ import sys
 from . import common as _C
 from . import osutil as _OS
 from . import queue as _Q
-from .pure import file_sig, mem_unevictable, proc_tree
+from .pure import file_sig, gpu_shares, mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
 _RANK_OOM_RE = re.compile(
@@ -991,6 +991,33 @@ def job_sus(j, now):
     return min(wall, max(0.0, float((j.get("use") or {}).get("sus_s") or 0.0)))
 
 
+def resume_use(old, t0, status_t):
+    """接管保留积分和已确认的挂起秒数，重新观测挂起。旧状态缺卡秒时仅衔接一次。"""
+    u = dict(old.get("use") or {})
+    u.pop("sus_on", None)
+    if old.get("hold") or _C.is_hold(old.get("name")):
+        u["gpu_s"] = 0.0
+    elif "gpu_s" not in u and old.get("gpu_s") is not None and status_t is not None:
+        u.update(gpu_s=old["gpu_s"], gpu_t=status_t)
+    elif "gpu_s" not in u and old.get("cards") is not None:
+        t = u.get("t", status_t or t0)
+        u.update(gpu_s=old["cards"] * max(0, t - t0 - u.get("sus_s", 0)), gpu_t=t)
+        if u.get("c_spans"):
+            u["c_gpu_s"] = min(u["gpu_s"], old["cards"] * sum(b - a for a, b in u["c_spans"]))
+    elif "gpu_s" not in u:
+        u["gpu_t"] = t0 + u.get("sus_s", 0)
+    return u
+
+
+def gpu_seconds(j, t, cards):
+    """采样与最后不足一轮的尾段共用，时间回拨不重复累加。"""
+    u = j.get("use") or {}
+    start = u.get("gpu_t")
+    if start is None:
+        start = u.get("t", t) if "gpu_s" in u else j.get("t0", t) + u.get("sus_s", 0)
+    return u.get("gpu_s", 0.0) + cards * max(0, t - start)
+
+
 def card_conc(j, on, jobs):
     """此刻任务 j 所用的卡 on（非空）上平均几条 labmon 任务（含自己；jobs 里的占位任务不算，按对象去重，多卡取各卡平均）。
     measure 按它累计按时间加权的 conc（用量行同名字段，duration 挑记录比的就是它），Worker.k_of 在还没量到 conc 时按它回退（#67、#86）。"""
@@ -1160,7 +1187,16 @@ class MeasureMixin:
                       **({"ka": self.bka[k]} if k in self.bka else {})}
         return out
 
-    def measure(self, j, pids, procs, gp, util, ovram, jobs, t, unacct=None, mps_cards=(), gp_ok=True):
+    def gpu_sample(self, t, jobs=None, only=None):
+        """同一轮先量完全部任务，再按本轮显存、挂起状态统一分摊，避免受遍历顺序影响。"""
+        jobs = self.running.values() if jobs is None else jobs
+        shares = gpu_shares(jobs, self.info.get("gpus") or ())
+        for j in jobs if only is None else only:
+            u = j.setdefault("use", {})
+            u.update(gpu_s=gpu_seconds(j, t, shares[id(j)]), gpu_t=max(t, u.get("gpu_t", t)))
+        return shares
+
+    def measure(self, j, pids, procs, gp, util, ovram, jobs, t, unacct=None, mps_cards=(), gp_ok=True, batch=False):
         """量一个任务这一轮的用量（写进 j["use"]）：内存（PSS 之和）与峰值、核数与累计 CPU、读写（进程树 /proc/<pid>/io 之和：此刻 MiB/s、
         累计字节 rd_b / wr_b）、核数与读写的 1 分钟峰值（PEAK_WIN 秒一个窗口）、近 CPU_WARM_S 内各 1 分钟窗口的核数 pks [[窗口结束时刻, 核数]]
         与从何时起量它的 pk0（CPU 记账的回收按它们，cpu_warm、Worker.acct）、同卡并行数 conc、显存（按卡）与峰值、所用卡的平均利用率，
@@ -1274,6 +1310,8 @@ class MeasureMixin:
         card, host = (sum(_C.intruders(s, on, jobs, gp, None, j, unacct=unacct), []) for s in ("gpu", "host"))
         u["with_host"] = sorted(set(u.get("with_host", [])) | set(host))[:8]
         u["with_gpu"] = sorted(set(u.get("with_gpu", [])) | set(card))[:8]
+        if not batch:
+            self.gpu_sample(t, jobs, only=(j,))
         return on
 
     def mem_events(self, m, t=None, started=None):

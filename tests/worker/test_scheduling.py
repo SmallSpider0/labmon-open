@@ -2207,10 +2207,11 @@ class ContendedCspansTest(UnitBase, MediumTest):
 class ContendedShortJobTest(UnitBase, LargeTest):
     def test_contended_short_job_finishes_before_next_tick(self):
         """#797 P2 回归：竞争态下 start()/grant() 放行的短 GPU 任务在下一轮 tick 前完成，usage_rec 仍准确补齐非空 c_spans；独用态为 []。"""
+        self.hosts.freeze(round(self.hosts.now()))
         root = Path(self.tmp.name) / "short_q"
         (root / "state").mkdir(parents=True, exist_ok=True)
         (root / "logs").mkdir(parents=True, exist_ok=True)
-        (root / "jobs.txt").write_text("short_c\tpython3 -c 'pass'\n")
+        (root / "jobs.txt").write_text("short_c\tpython3 -c 'pass'\n", encoding="utf-8")
         q = {"key": "q_short", "root": str(root), "jobs": "jobs.txt", "state": str(root / "state"),
              "logs": str(root / "logs"), "project": "pa", "stop": "kill", "gpus": None, "env": None}
         gpu = {"i": 0, "uuid": "GPU-0", "name": "fake", "total": 46068.0, "free": 45000.0}
@@ -2227,7 +2228,10 @@ class ContendedShortJobTest(UnitBase, LargeTest):
         self.hosts.advance(2.0)
         rec = self.w.usage_rec(self.w.running[k], "0", None, False)
         self.assertTrue(rec["c_spans"], "竞争态放行的短任务未跨 tick 也必须记入非空 c_spans")
-        self.assertGreater(rec["c_spans"][0][1], rec["c_spans"][0][0])
+        self.assertEqual(rec["c_spans"], [[rec["t0"], rec["t0"] + 2]])
+        share = 40 * 1024 / gpu["total"]
+        self.assertAlmostEqual(rec["gpu_s"], 2 * share)
+        self.assertEqual(rec["c_gpu_s"], rec["gpu_s"])
         self.w.running.clear()
         # 2) 竞争态下 grant() 放行的短单元任务同样初始化 c_on 并记入 c_spans
         os.makedirs(self.m.SLOTS, exist_ok=True)
@@ -2236,20 +2240,21 @@ class ContendedShortJobTest(UnitBase, LargeTest):
                   "est": {"vram": 40.0, "ram": 1.0, "cpus": 1, "cpu_src": "提示值"}}
         self.w.grant(r_slot, [gpu])
         self.assertTrue(self.w.running["slot:sc"]["use"].get("c_on"))
-        self.w.running["slot:sc"]["t0"] -= 5.0
-        self.w.running["slot:sc"]["use"]["c_t"] -= 5.0
+        self.hosts.advance(5.0)  # 推进同一时钟，让竞争区间和卡秒都覆盖放行后的完整尾段。
         rec_s = self.w.usage_rec(self.w.running["slot:sc"], "0", None, False)
-        self.assertTrue(rec_s["c_spans"])
-        self.assertGreaterEqual(rec_s["c_spans"][0][1] - rec_s["c_spans"][0][0], 4)
+        self.assertEqual(rec_s["c_spans"], [[rec_s["t0"], rec_s["t0"] + 5]])
+        self.assertAlmostEqual(rec_s["gpu_s"], 5 * share)
+        self.assertEqual(rec_s["c_gpu_s"], rec_s["gpu_s"])
         self.w.running.clear()
         # 3) 独用非竞争态下放行的同款短任务写 c_spans: []
         self.w._contended = False
         self.w.grant(dict(r_slot, key="slot:solo", id="solo"), [gpu])
         self.assertFalse(self.w.running["slot:solo"]["use"].get("c_on"))
-        self.w.running["slot:solo"]["t0"] -= 5.0
-        self.w.running["slot:solo"]["use"]["c_t"] -= 5.0
+        self.hosts.advance(5.0)
         rec_solo = self.w.usage_rec(self.w.running["slot:solo"], "0", None, False)
         self.assertEqual(rec_solo["c_spans"], [])
+        self.assertEqual(rec_solo["gpu_s"], rec_s["gpu_s"])
+        self.assertEqual(rec_solo.get("c_gpu_s", 0), 0)
 
 
 class RamEstAndAdmitPerfTest(UnitBase, MediumTest):

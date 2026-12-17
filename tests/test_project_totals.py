@@ -44,7 +44,7 @@ def _mk_project(base, pid):
 class UsageRowTotalsCalcTest(SmallTest):
     def test_finished_row_plan_a_and_legacy_fallbacks(self):
         t0, t1 = 1795000000.0, 1795007200.0
-        # 拼卡新行：优先 cards、min/60、cpu_s/3600
+        # 旧行缺 gpu_s 时使用 cards、min/60、cpu_s/3600
         r_new = {"p": "p1", "n": "train_a", "s": t0, "t": t1, "min": 90.0, "cards": 0.5,
                  "ngpu": 1, "gpu": "NVIDIA A100", "cpu_s": 7200.0, "cores_mean": 1.0}
         got = DB.usage_row_totals(r_new)
@@ -86,7 +86,7 @@ class UsageRowTotalsCalcTest(SmallTest):
         now = 1795003600.0
         t0 = now - 3600.0
         info = {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "RTX 4090", "total": 24576}]}
-        # 优先 cards、扣 sus_s、取 cpu_s
+        # 旧状态缺 gpu_s 时用 cards、扣 sus_s、取 cpu_s
         j1 = {"project": "p1", "name": "run_a", "t0": t0, "gpus": ["GPU-0"], "cards": 0.5,
               "use": {"sus_s": 1800.0, "cpu_s": 3600.0}}
         proj, gpu, gh, ch, jobs, gs, cs = DB.running_job_totals(j1, info, now)[0]
@@ -259,7 +259,8 @@ class ProjectTotalsIntegrationTest(MediumTest):
         w.cpus_for = lambda j: 4
         j = {"t0": 1795000000.0, "kind": "queue", "q": {"root": "/r", "jobs": "q.txt"}, "project": "p1",
              "name": "t1", "gpus": ["GPU-0"], "est": {"vram": 40.0}, "use": {"cpu_s": 5400.0, "wall_s": 1800.0, "sus_s": 60.0}}
-        rec = w.usage_rec(j, "0", None, False)
+        rec = w.usage_rec(j, "0", None, False, now=j["t0"] + 1860)
+        self.assertEqual(rec["gpu_s"], 900)
         self.assertAlmostEqual(rec["cards"], 0.5, places=3)
         self.assertEqual(rec["cpu_s"], 5400.0)
         self.assertEqual(rec["cores_mean"], 3.0)
@@ -337,8 +338,7 @@ class ProjectTotalsIntegrationTest(MediumTest):
         j1 = {"t0": s1, "kind": "queue", "q": {"root": "/r", "jobs": "q.txt"}, "project": "p-mc",
               "name": "mc1", "gpus": ["GPU-A", "GPU-L"], "excl": "gpu",
               "use": {"cpu_s": 14400.0, "wall_s": 3600.0}}
-        rec1 = w.usage_rec(j1, "0", None, False)
-        rec1["t1"], rec1["min"] = s1 + 3600.0, 60.0
+        rec1 = w.usage_rec(j1, "0", None, False, now=s1 + 3600.0)
         self.assertEqual(rec1["gpu"], "NVIDIA A100")
         self.assertEqual(rec1["gpu_models"], {"NVIDIA A100": 1, "NVIDIA L40": 1})
         OV._keep_usage(self.tmp / "overview", "h-mix2", [rec1], s1 + 3610.0, {"GPU-A": 0, "GPU-L": 1})
@@ -386,8 +386,7 @@ class ProjectTotalsIntegrationTest(MediumTest):
         # 完成落库：usage_rec 写出 gpu_models={"NVIDIA A100": 2, "NVIDIA L40": 1}
         j = {"t0": now - 3600.0, "kind": "queue", "q": {"root": "/r", "jobs": "q.txt"}, "project": "p-eh",
              "name": "eh1", "gpus": [], "excl": "host", "use": {"cpu_s": 7200.0, "wall_s": 3600.0}}
-        rec = w.usage_rec(j, "0", None, False)
-        rec["t1"], rec["min"] = now, 60.0
+        rec = w.usage_rec(j, "0", None, False, now=now)
         self.assertEqual(rec["cards"], 3.0)
         self.assertEqual(rec["gpu_models"], {"NVIDIA A100": 2, "NVIDIA L40": 1})
         OV._keep_usage(self.tmp / "overview", "h-excl", [rec], now + 10, {"G0": 0, "G1": 1, "G2": 2})

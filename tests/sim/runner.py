@@ -211,8 +211,7 @@ class SimContext:
                 stop=q.get("stop", "boundary"),
                 attempt=att,
             )
-            w.running[k] = job_rec
-            w._init_cspan(job_rec)
+            w._add_running(job_rec, new=True)
             est_min = float(r.get("est_min") or 2.0)
             dur_s = max(60.0, round(est_min * 60.0 * self.rng.uniform(0.6, 1.1)))
             rc_str = "1" if (q["project"], r["name"]) in self.fail_jobs else "0"

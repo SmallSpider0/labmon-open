@@ -3700,20 +3700,30 @@ MINE_WIN_S = 86400
 
 def gpu_mine(pid: str, hids: list[str], glob_snap: dict, t: float) -> dict | None:
     """这个项目近 MINE_WIN_S 秒的平均 GPU 利用率（#51）：各任务所用卡的平均利用率（worker 的 util_mean：跑完的取工作台存的用量记录的 u，
-    在跑的取全局快照 running[].use，worker 不在时只算到状态最后写的时刻），按 卡数 × 落在窗口里的秒数 加权。同卡有别的任务时 util_mean 是整卡合计。
+    在跑的取全局快照 running[].use，worker 不在时只算到状态最后写的时刻），按累计卡秒在窗口内的时间比例加权，旧行依次回退 cards 和用卡张数。同卡有别的任务时 util_mean 是整卡合计。
     返回 {util 平均 %, card_s 卡·秒, n 任务数}；窗口里没有用卡的任务为 None。"""
     t0, acc, w, n = t - MINE_WIN_S, 0.0, 0.0, 0
     # 按 (主机, 任务, 开始时刻) 认一次运行：刚跑完的用量行已写、状态里还在 running 时只算一遍，用量行盖过在跑的（#54 审查）。
     # 在跑的算到现在；worker 不在（状态过期）的只算到状态最后写的时刻，停机后的时间不算
-    one = {(e["id"], j.get("root"), j.get("queue"), j.get("name"), round(j.get("t0") or 0)): (len(j.get("gpus") or []), j.get("t0"), t if e.get("worker_up", True) else e["status"].get("t"),
+    one = {(e["id"], j.get("root"), j.get("queue"), j.get("name"), round(j.get("t0") or 0)): (j, j.get("t0"), t if e.get("worker_up", True) else e["status"].get("t"),
                                                            (j.get("use") or {}).get("util_mean"))
            for e in glob_snap.get("hosts", []) if e["id"] in hids for j in (e.get("status") or {}).get("running") or [] if j.get("project") == pid}
-    one.update({(h, r.get("root"), r.get("queue"), r.get("n"), round(r.get("s") or 0)): (len(r.get("g") or []), r.get("s"), r.get("t"), r.get("u"))
+    one.update({(h, r.get("root"), r.get("queue"), r.get("n"), round(r.get("s") or 0)): (r, r.get("s"), r.get("t"), r.get("u"))
                 for h, r in DB.query_usage(hosts=hids, project=pid, since_t=t0)})
-    for k, s0, s1, u in one.values():
-        d = min(s1 or 0, t) - max(s0 or 0, t0)
-        if k and u is not None and d > 0:
-            acc, w, n = acc + u * k * d, w + k * d, n + 1
+    for row, s0, s1, u in one.values():
+        if u is None or s0 is None or s1 is None:
+            continue
+        d = min(s1, t) - max(s0, t0)
+        if d <= 0:
+            continue
+        seconds = DB.measured_gpu_seconds(row)
+        if seconds is not None:
+            weight = seconds * d / (s1 - s0)
+        else:
+            cards = row.get("cards")
+            weight = d * (cards if cards is not None else len(row.get("gpus") or row.get("g") or []))
+        if weight > 0:
+            acc, w, n = acc + u * weight, w + weight, n + 1
     return {"util": round(acc / w, 1), "card_s": round(w), "n": n} if w else None
 
 

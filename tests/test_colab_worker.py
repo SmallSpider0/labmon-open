@@ -226,6 +226,13 @@ class TestZipappStripSource(SmallTest):
                 for s in must_out:
                     self.assertNotIn(s, out)
 
+    def test_separator_preserves_literals_and_debug_expression(self):
+        src = "a, b = 1, 2\ns = f'{(a, b)=}, keep'\nv = (a,  'x, y',\n b)\n"
+        packed = W._strip_py_source(src)
+        self.assertIn("a,b", packed)
+        self.assertEqual(ast.dump(ast.parse(src)), ast.dump(ast.parse(packed)))
+        self.assertEqual(src.count("\n"), packed.count("\n"))
+
     def test_strip_py_source_preserves_runtime_traceback_lineno(self):
         src = (
             "#!/usr/bin/env python3\n"

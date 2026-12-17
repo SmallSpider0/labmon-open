@@ -554,7 +554,7 @@ function kpiUsageCard(map) {
   map.usage = {
     id: "usage",
     title: "累计用量",
-    help: "永久累计（含在跑实时增量，不受 30 天明细淘汰影响）。拼卡按显存占比估算 GPU 卡·时，跳过暂停等待、保活与代收记录；CPU 核·时仅计实测核·时，历史旧行缺实测值时不按峰值伪造。",
+    help: usageAccountingText() + "CPU 核·时只计实测值，不按峰值伪造。",
     body: ovHtml + detailHtml,
   };
   return kpiCardHtml("usage", "累计用量", valHtml, multiBar, subHtml, kpiTipText(projTotalsTip(D.totals)));

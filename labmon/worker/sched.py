@@ -71,14 +71,40 @@ def charge_hours(cards, dur_min):
     return max(0.0, c * max(0.0, d) / 60.0)
 
 
+def run_row(j, cards, end, now):
+    """保留 share.run 的前五项，采过样的任务追加卡秒、积分截止与竞争卡秒。"""
+    u = j.get("use") or {}
+    cs = u.get("c_spans", j.get("c_spans")) or []
+    row = (j.get("project"), cards, j["t0"] if "gpu_s" in u else round(j["t0"]), end, cs)
+    return row + (_M.gpu_seconds(j, now, cards), now, u.get("c_gpu_s")) if "gpu_s" in u else row
+
+
+def run_parts(row):
+    """新在跑行拆成已计量段与预计段，后者才按瞬时卡数预记。旧四、五元组保持原义。"""
+    p, n, a, b = row[:4]
+    if len(row) >= 7:
+        seconds, end = row[5:7]
+        if end > a:
+            yield p, seconds / (end - a), a, end
+            a = end
+    yield p, n, a, b
+
+
+def _competition(spans, n, seconds):
+    """竞争切片按竞争期卡秒折算，缺计量值的旧行沿用原卡数。"""
+    valid = [(s[0], s[1]) for s in spans if isinstance(s, (tuple, list)) and len(s) == 2 and s[1] > s[0]]
+    if seconds is not None and valid:
+        n = seconds / sum(b - a for a, b in valid)
+    return [(n, a, b) for a, b in valid]
+
+
 def usage(rows, t, hl, base=None, default_min=0.0):
     """各项目衰减后的 GPU 用量（卡·时）：rows [(项目, 卡数, 开始, 结束[, …])]，t 之前跑的部分按半衰期 hl（秒）衰减；
     结束在 t 之后的（在跑的、刚放行的）把预计还要跑的整段照记（开跑先记一笔，免得几台主机同时偏向同一个项目）；
     结束为 None 的按 t + default_min × 60 预记未来段（缺省 0 只记已跑的，公平份额在跑任务传 DEFAULT_CHARGE_MIN，#797）。
     base 给了时在它（各项目已算好的用量，如 DecayAcc.value）上接着加。"""
     k, out = math.log(2) / hl, dict(base or {})
-    for row in rows:
-        p, n, a, b = row[:4]
+    for p, n, a, b in (part for row in rows for part in run_parts(row)):
         if not p:
             continue
         b = t + default_min * 60.0 if b is None else b
@@ -96,20 +122,19 @@ def usage_cuse(runs, t, hl, base=None, contended=False, default_min=0.0):
     crows = []
     for row in runs:
         p, n, a, b = row[:4]
-        if not p or not n:
+        if not p:
             continue
         cs = row[4] if len(row) > 4 else None
         if isinstance(cs, list):
-            for seg in cs:
-                if isinstance(seg, (list, tuple)) and len(seg) == 2:
-                    s, e = seg[0], min(seg[1], t)
-                    if e > s:
-                        crows.append((p, n, s, e))
+            avg = row[5] / (row[6] - a) if len(row) >= 7 and row[6] > a else n
+            for rate, s, e in _competition(cs, avg, row[7] if len(row) >= 8 else None):
+                if t > s:
+                    crows.append((p, rate, s, min(e, t)))
         else:
             e = t if b is None else min(b, t)
             if e > a:
                 crows.append((p, n, a, e))
-        if contended:
+        if contended and n:
             b_eff = t + default_min * 60.0 if b is None else b
             s_fut = max(a, t)
             if b_eff > s_fut:
@@ -2533,6 +2558,7 @@ class SchedMixin:
         防 PID 映射不上把还在卡上的当成离卡）；不是独占、占位任务；不在借来的主机上（回卡会挤到对方）、不是 Windows 或 MPS（量不到单进程显存）；
         同类历史允许（vram_tail_ok）。回卡（measure 记的 v_back 涨了）：这一类本 worker 里不再让出（vback_keys，用量行要等那一行收尾才写）；这一行之前让出过的，
         给同卡在跑的各任务（含它自己）的 use 记 vback（同项目记任务名，别的项目只记 True），这些任务之后 CUDA OOM 按被挤掉重排、不抬同类估计（squeezed_by），并记一条事件。"""
+        getattr(self, "gpu_sample")(t)  # 按本轮实测和变更前的让卡状态一起结算，包含查询失败时收回让卡。
         if not self.gp_ok:                    # 这一轮 GPU 进程没查成（或 sample 出错）：vram_by 是空的、未归因也是旧的，让出的先收回、回到保守记账；
             for j in self.running.values():   # 记住让出过（_vrel0），查成的那一轮若认出回卡照样标同卡任务
                 if j.get("vrel"):
@@ -2646,6 +2672,7 @@ class SchedMixin:
         info = {g["uuid"]: g for g in self.info.get("gpus") or []}
         if gpus is None:
             gpus = [(g["i"], g["uuid"], g["free"]) for g in info.values()]
+        shares = self.live_cards()
         seen, jobs = {}, []                   # seen：我们在跑任务在各卡上实测的显存。nvidia-smi 的空闲已经扣了它，记账在 jobs 里再扣，卡的 free 先加回去
         for j in self.running.values():
             a, vb = self.acct(j, detail=True, now=now), (j.get("use") or {}).get("vram_by") or {}
@@ -2661,7 +2688,7 @@ class SchedMixin:
                          **({"ram_no_shrink": True} if ram_job_oom_locked(j, m) else {}),
                          **({"util": float(j_util)} if _num_ok(j_util) and j_util > 0 else {}),
                          **({"vrel": j["vrel"]} if j.get("vrel") else {}),
-                         "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": ju, "cards": self.job_cards(j), "gang": j.get("gang"),
+                         "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": ju, "cards": shares[id(j)], "gang": j.get("gang"),
                          "c_spans": [list(s) for s in (ju.get("c_spans") or ())]})
         ks = self.ka_stuck()
         u2i = {u: g["i"] for u, g in info.items() if g.get("i") is not None}
@@ -3037,9 +3064,13 @@ class SchedMixin:
         """这台主机上一个任务占几张卡（card_share；卡的总显存取这台最小的那张）。"""
         return _P.host_cards(self.info, ngpu, vram_gib, excl)
 
+    def live_cards(self):
+        return _P.gpu_shares(getattr(self, "running", {}).values(), getattr(self, "info", {}).get("gpus") or ())
+
     def job_cards(self, j):
-        """运行中任务占几张卡（cards）：按所用的卡数、显存估计值与独占算。份额、快照与用量记录共用。"""
-        return self.cards(len(j["gpus"]), (j.get("est") or {}).get("vram") or 0.0, j.get("excl"))
+        """运行中的任务与同卡任务一起分摊。"""
+        jobs = getattr(self, "running", {}).values()
+        return _P.gpu_shares(jobs if any(o is j for o in jobs) else [j], getattr(self, "info", {}).get("gpus") or ())[id(j)]
 
     def peer_every(self, pol=None):
         """跨主机状态重读周期（秒，#797）：共有算力池成员收紧至 PEER_EVERY_POOL（15s），池外维持 PEER_EVERY（60s）。"""
@@ -3068,7 +3099,8 @@ class SchedMixin:
         组装本机/同口径在跑非占位 GPU 任务与排队要卡项目后委托唯一纯函数 contended_from 判定。"""
         sc = pol.get("pool_hosts")
         sc_set = None if sc is None else set(sc)
-        runs = [(j["project"], self.job_cards(j)) for j in self.running.values()
+        shares = self.live_cards()
+        runs = [(j["project"], shares[id(j)]) for j in self.running.values()
                 if j.get("project") and not _C.is_hold(j["name"])]
         for h, rows in (self.peer_by or {}).items():
             if sc_set is not None and h not in sc_set:
@@ -3079,17 +3111,25 @@ class SchedMixin:
     def update_cspans(self, now, contended):
         """按本轮竞争态推进本机所有在跑非占位 GPU 任务的动态竞争切片 use["c_spans"]（#797）：
         连续竞争轮次经 pure.merge_spans 自动合并，非竞争轮次暂停追加；重启停机超过 STATUS_STALE_S 的空白期不补记。"""
-        for j in self.running.values():
-            if _C.is_hold(j["name"]) or self.job_cards(j) <= 0:
-                continue
-            u = j.setdefault("use", {})
-            t_prev = u.get("c_t")
-            if t_prev is None:
-                t_prev = j["t0"]
-            if contended and now > t_prev and now - t_prev <= _C.STATUS_STALE_S:
-                u["c_spans"] = _P.merge_spans(u.get("c_spans"), t_prev, now)
-            u["c_t"] = now
-            u["c_on"] = bool(contended)
+        shares = getattr(self, "gpu_sample")(now)
+        for j in getattr(self, "running", {}).values():
+            u = j["use"]
+            self.charge_competition(u, j["t0"], now, shares[id(j)], contended, u["gpu_s"])
+
+    @staticmethod
+    def charge_competition(u, start, now, cards, contended, gpu_s):
+        # 离卡与挂起也要推进游标，回卡后不能把空白期补进竞争段。
+        prev = u.get("c_t", start)
+        # 本轮刚让卡时瞬时份额已为零，仍须入账让卡前结清的增量。
+        if contended and (cards or gpu_s > u.get("c_base", gpu_s)) and 0 < now - prev <= _C.STATUS_STALE_S:
+            spans = u.get("c_spans") or []
+            if "c_gpu_s" not in u:
+                u["c_gpu_s"] = cards * sum(b - a for a, b in spans)
+            # 同轮收尾可能改变同卡人数，取两次积分的差值，避免按最后一条独占整段。
+            base = u.get("c_base", max(0.0, gpu_s - cards * (now - prev)))
+            u["c_gpu_s"] = min(gpu_s, u["c_gpu_s"] + max(0.0, gpu_s - base))
+            u["c_spans"] = _P.merge_spans(spans, prev, now)
+        u.update(c_t=now, c_on=bool(cards and contended), c_base=gpu_s)
 
     def share_pair(self, now, pol, contended=False):
         """项目层全量与人层竞争期两份衰减 GPU 用量 (use, cuse)（卡·时，#797）：
@@ -3138,15 +3178,21 @@ class SchedMixin:
             if x.get("shared_hist") or (hs is not None and x.get("host") not in hs):
                 continue
             # 只认记了 project 的行（看板的项目 id）：没记的旧行按目录名猜出来的与项目 id 对不上，不计入份额
-            n, p = x.get("cards"), x.get("project")
-            if n and p and x.get("t1"):                # 30 天前结束的不算（DecayAcc 的窗口，滑出的取值时减掉）
-                acc.add(p, n, x["t0"], x["t1"], now)
-                if "c_spans" in x and isinstance(x["c_spans"], list):
-                    for seg in x["c_spans"]:
-                        if isinstance(seg, (list, tuple)) and len(seg) == 2 and seg[1] > seg[0]:
-                            cacc.add(p, n, seg[0], seg[1], now)
+            p, start, end = x.get("project"), x.get("t0"), x.get("t1")
+            if not p or start is None or not end:
+                continue
+            n = x.get("cards")
+            if x.get("gpu_s") is not None:
+                if start >= end:
+                    start = end - 1  # 亚秒任务的整数起止可能相同。
+                n = x["gpu_s"] / (end - start)
+            if n:
+                acc.add(p, n, start, end, now)
+                if isinstance(x.get("c_spans"), list):
+                    for rate, a, b in _competition(x["c_spans"], n, x.get("c_gpu_s")):
+                        cacc.add(p, rate, a, b, now)
                 else:
-                    cacc.add(p, n, x["t0"], x["t1"], now)
+                    cacc.add(p, n, start, end, now)
         return acc.value(now), cacc.value(now)
 
     def hist_use(self, now, hl, hosts=None):
@@ -3162,18 +3208,17 @@ class SchedMixin:
         return (h.since(*at[1]) if at is not None and at[0] is h else None), (h, (h.v, h.base))
 
     def own_runs(self, now):
-        """本机在跑的任务 [(项目, 卡数, 开始, 预计结束, c_spans)]：算用量，也写进状态的 share.run 给别的主机（#797）。
+        """本机在跑的任务 [(项目, 瞬时卡数, 开始, 预计结束, c_spans[, gpu_s, 截止, c_gpu_s])]：算用量，也写进状态的 share.run 给别的主机（#797）。
         无估时且用卡（cards > 0）的在跑任务预计结束按 now + DEFAULT_CHARGE_MIN × 60 保守预记，不改 run_end() 的 None 契约。"""
-        out = []
+        out, shares = [], self.live_cards()
         for j in self.running.values():
             if _C.is_hold(j["name"]):
                 continue
-            cards = round(self.job_cards(j), 3)
+            cards = shares[id(j)]
             end = self.run_end(j, now)
             if end is None:
                 end = now + _C.DEFAULT_CHARGE_MIN * 60.0 if cards > 0 else now
-            cs = [list(s) for s in ((j.get("use") or {}).get("c_spans") or ())]
-            out.append((j.get("project"), cards, round(j["t0"]), round(end), cs))
+            out.append(run_row(j, cards, round(end), now))
         return out
 
     def peers(self, now, every=None):

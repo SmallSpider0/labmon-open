@@ -1363,13 +1363,43 @@ def effective_excl(ngpu, excl=None, share_gpu=False):
 
 
 def card_share(ngpu, vram, excl, card, ncards):
-    """一个任务占几张卡（公平份额按它记 GPU 用量）：独占卡算整卡，独占整机算这台全部的卡，同卡并行的按显存估计值（GiB）
+    """未放行任务的预记卡数（旧状态也用它回退）：独占卡算整卡，独占整机算这台全部的卡，同卡并行的按显存估计值（GiB）
     占卡总显存（card，GiB；不知道卡显存或未写 vram= 导致 vram<=0 时算整卡，#889）的比例；不用卡的为 0。"""
     if excl == "host":
         return float(max(ngpu, ncards))
     if not ngpu:
         return 0.0
     return float(ngpu) if excl == "gpu" or not card or not vram or vram <= 0 else ngpu * min(1.0, vram / card)
+
+
+def gpu_shares(jobs, gpus):
+    """以任务对象 id 为键，逐卡分摊后合计。估值用 GiB，实测与卡容量用 MiB。"""
+    totals = {g["uuid"]: g.get("total") or 0 for g in gpus}
+    by_card, out = {}, {}
+    for j in jobs:
+        key, u = id(j), j.get("use") or {}
+        out[key] = 0.0
+        if j.get("hold") or is_hold(j.get("name")) or j.get("ext") or u.get("sus_on") or j.get("vrel"):
+            continue
+        ex = j.get("excl")
+        cards = j.get("gpus") or ()
+        est = ((j.get("est") or {}).get("vram") or 0) * 1024
+        vb = u.get("vram_by") or {}
+        if not vb and cards and est <= 0:
+            est = (u.get("vram") or 0) / len(cards)
+        exclusive = ex in ("gpu", "host")
+        for card in (totals or cards) if ex == "host" else cards:
+            total = totals.get(card)
+            mb = est if est > 0 else vb.get(card, 0)
+            share = mb / total if mb > 0 and total else 0.0
+            by_card.setdefault(card, []).append((key, 1.0 if exclusive else share, not exclusive))
+    for rows in by_card.values():
+        k = sum(shared for _, _, shared in rows)
+        weights = [(key, n or 1.0 / k) for key, n, _ in rows]
+        scale = max(1.0, sum(n for _, n in weights))
+        for key, n in weights:
+            out[key] += n / scale
+    return out
 
 
 def gpu_model(info):
@@ -2262,6 +2292,8 @@ def merge_spans(spans, a, b):
     """合并一个竞争期时间切片 [a, b]（epoch 秒，整数取整）进有序不重叠区间表 [[s, e], ...]（#797）。
     只保留 b > a 的有效区间；与相邻或重叠区间（间隔 <= 1 秒，容忍四舍五入抖动）自动合并，返回新列表。"""
     s, e = round(a), round(b)
+    if b > a and s == e:  # 亚秒竞争段保留一秒微片，空列表专指无债。
+        s = e - 1
     out = [list(x) for x in (spans or ()) if isinstance(x, (list, tuple)) and len(x) == 2 and x[1] > x[0]]
     if e <= s:
         return out
