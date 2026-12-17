@@ -618,6 +618,44 @@ class ColabGrabStateMachineTest(MediumTest):
         finally:
             FG.clear_grab_wake_hook()
 
+    def test_1254_r2_concurrent_colab_grab_tick_dispatches_once(self) -> None:
+        """#1254 R2 熔断同模式回归：双线程在 T0+15 并发调用 colab_grab_tick，仅原子下发 1 条 new 指令。"""
+        import threading
+
+        pid, alice, _ = _seed_pool_env(self)
+        CLP.update_colab_grab_settings(pid, {"interval_s": 15}, who=alice, t=T0)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_15s_conc | python train.py", alice, t=T0)
+        # 首枪置为次轮等待态（try_count=1, next_check_at=T0+15）
+        CLP.colab_grab_tick(pid, t=T0)
+        with DB.colab_write_tx("prep-conc-15s") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+            ps = json.loads(row[0])
+            ps["grab"]["tasks"][0].update(status="waiting", try_count=1, attempt=None, next_retry_at=None)
+            ps["grab"]["next_check_at"] = round(T0 + 15)
+            ps["grab"]["pending_outbox"] = []
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
+        AG.provider_poll(pid, timeout=0.0, t=T0 + 1)
+
+        barrier = threading.Barrier(2)
+        dispatched: list[str] = []
+        dlock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait(timeout=2.0)
+            res = CLP.colab_grab_tick(pid, t=T0 + 15)
+            ops = (res.get("pools") or {}).get(pid, {}).get("dispatched") or []
+            with dlock:
+                dispatched.extend(x["op_id"] for x in ops)
+
+        t1, t2 = threading.Thread(target=_worker), threading.Thread(target=_worker)
+        t1.start(); t2.start()
+        t1.join(timeout=5.0); t2.join(timeout=5.0)
+        self.assertEqual(len(dispatched), 1)
+        v = CLP.get_pool_host_view(pid, who=alice, t=T0 + 15)["grab"]
+        self.assertEqual(v["next_check_at"], round(T0 + 30))
+        polled = AG.provider_poll(pid, timeout=0.0, t=T0 + 15)["commands"]
+        self.assertEqual([op["op_id"] for op in polled if op.get("op") == "new"], dispatched)
+
 
 class ColabHostDaemonAndAuthTest(MediumTest):
     """供给侧本机守护重启先对账、幂等防重开、白名单越权 403、多成员权限与令牌隔离单测。"""

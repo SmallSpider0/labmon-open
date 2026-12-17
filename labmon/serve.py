@@ -1095,7 +1095,7 @@ class _GrabScheduler:
 
     IDLE_WAIT_S = 30.0
     MIN_RETRY_S = 5.0
-    MIN_WAIT_S = 0.2
+    MIN_WAIT_S = 0.02
 
     def __init__(
         self,
@@ -1146,7 +1146,7 @@ class _GrabScheduler:
                     continue
                 if due is None:
                     continue
-                if due <= now + 0.05:
+                if due <= now:
                     try:
                         tick_fn(now)
                     except Exception as exc:  # noqa: BLE001 — 单次节拍异常不终止调度线程
@@ -1158,7 +1158,7 @@ class _GrabScheduler:
                         next_due = None
                     if next_due is not None:
                         rem = next_due - after
-                        waits.append(max(self._min_retry_s, rem) if rem <= 0.05 else max(self.MIN_WAIT_S, rem))
+                        waits.append(self._min_retry_s if rem <= 0.0 else max(self.MIN_WAIT_S, rem))
                 else:
                     waits.append(max(self.MIN_WAIT_S, due - now))
         return min(waits) if waits else self._idle_wait_s

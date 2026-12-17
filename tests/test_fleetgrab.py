@@ -1857,6 +1857,62 @@ class FleetGrabEditTest(_GrabBase):
         finally:
             FG.clear_grab_wake_hook(sched.wake.set)
 
+    def test_1254_r2_concurrent_auto_grab_tick_calls_pools_once(self):
+        """#1254 R2 熔断回归：双线程在 T0+15 并发进入 auto_grab_tick，以及锁外读旧态后入锁前被推进，pools() 均严格最多 1 次。"""
+        from contextlib import contextmanager
+        import threading
+
+        cfg = self._cfg(public_max=4, private_max=4)
+        self.plat.specs["p-pub-a"][0]["quantityAvailable"] = 0
+        cli = self._login(T0)
+        FG.update_settings({"interval_s": 15}, account="boss", t=T0)
+        FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        self.assertEqual(FG.load_state()["next_check_at"], round(T0 + 15))
+
+        # 场景 A：双线程并发进入 auto_grab_tick（线程 1 持锁调 pools 时放行线程 2 尝试并入）
+        entered = threading.Event()
+        release = threading.Event()
+        pool_calls = 0
+        orig_pools = cli.pools
+
+        def _slow_pools():
+            nonlocal pool_calls
+            pool_calls += 1
+            entered.set()
+            release.wait(timeout=2.0)
+            return orig_pools()
+
+        cli.pools = _slow_pools
+        t1 = threading.Thread(target=lambda: FO.auto_grab_tick(cfg, hosts=[], t=T0 + 15, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None))
+        t1.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 15, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None)
+        release.set()
+        t1.join(timeout=2.0)
+        self.assertEqual(pool_calls, 1)
+        self.assertEqual(FG.load_state()["next_check_at"], round(T0 + 30))
+
+        # 场景 B：模拟锁外读完旧态后、进入 _platform_slot 前 next_check_at 已被推进至 T0+45，锁内二次校验必拦下
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 30)))
+        orig_slot = FO._platform_slot
+        advanced = False
+
+        @contextmanager
+        def _advancing_slot(*a, **kw):
+            nonlocal advanced
+            if not advanced:
+                advanced = True
+                FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 45)))
+            with orig_slot(*a, **kw) as c:
+                yield c
+
+        pool_calls = 0
+        cli.pools = lambda: (_ for _ in ()).throw(AssertionError("锁内二次校验未拦截过期读态"))
+        with mock.patch.object(FO, "_platform_slot", side_effect=_advancing_slot):
+            FO.auto_grab_tick(cfg, hosts=[], t=T0 + 30, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None)
+        self.assertTrue(advanced)
+        self.assertEqual(pool_calls, 0)
+
 
 if __name__ == "__main__":
     import unittest
