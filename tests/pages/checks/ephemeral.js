@@ -1689,6 +1689,32 @@ module.exports = function register(ctx) {
     await new Promise(resolve => setTimeout(resolve, 0));
     ok(reads.join() === "overview.json,overview.json,api/colab/pools/colab:boss/host", "只在进度变化时读取一次本地详情：" + reads);
     ok(run(C, 'CGRAB.data.grab && CGRAB.cfg.interval_s === "123" && PENDING'), "已刷新任务数据并保留编辑草稿");
+    let release, hosts = 0;
+    const fetchSnap = C.fetch;
+    C.fetch = async u => {
+      if (u === "overview.json") return fetchSnap(u);
+      const version = ++hosts;
+      const body = new Promise(resolve => { release = () => resolve({...host, version}); });
+      return {ok:true, status:200, json: () => body};
+    };
+    const progress = snap.colab_pools.find(p => p.pool_id === "colab:boss").grab_progress;
+    for (let i = 0; i < 3; i++) {
+      progress.next_check_at++;
+      await run(C, "poll(undefined, true)");
+    }
+    ok(hosts === 1, "读取中多次进度变化不得并发请求");
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    ok(hosts === 2, "在途进度变化应合并补读一次");
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    ok(hosts === 2 && run(C, 'CGRAB.data.version === 2 && CGRAB.cfg.interval_s === "123"'), "补读应用最新详情且不覆盖草稿");
+    const last = run(C, 'colabGrabLoad(CGRAB.pid, true)');
+    await run(C, 'colabGrabLoad(CGRAB.pid, true)');
+    run(C, "colabGrabLeave()");
+    release();
+    await last;
+    ok(hosts === 3 && run(C, "CGRAB === null"), "关闭后不得补读或重开抽屉");
   });
   ta("overview", "#1190 编辑抽屉高级策略分层排版、主卡自动抢卡进度直显与热卡/供给端高频动作", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));

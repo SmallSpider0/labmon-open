@@ -2998,6 +2998,54 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
 
 function registerFleetGrab(ctx) {
   const {fs, path, ok, ta, clean, has, ovSrc, mkCtx, OVU, run, ADMIN_ME, el, drw, page, OWNER_ME, accCtx, J} = ctx;
+  ta("overview", "SCM 强制刷新合并在途需求，离开后取消补读", async () => {
+    const F = mkCtx(ovSrc, J("overview_grab.json"), {hash:"#/hosts/scm", filename:"overview.js", me:ADMIN_ME});
+    let release, calls = 0;
+    F.fetch = () => new Promise(resolve => {
+      calls++;
+      release = () => resolve({status:304});
+    });
+    for (const leave of [false, true]) {
+      const n = calls;
+      const first = run(F, "grabLoad(true)");
+      await run(F, "grabLoad(true)");
+      await run(F, "grabLoad(true)");
+      ok(calls === n + 1, "强制刷新不得并发");
+      if (leave) run(F, "grabLeave()");
+      release();
+      await first;
+      ok(calls === n + (leave ? 1 : 2), "仅未离开时合并补读一次");
+      release();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      ok(!run(F, "GRAB.loading"), "补读结束释放锁");
+    }
+  });
+  ta("overview", "抢卡响应体挂起时截止读取并恢复常规概览轮询", async () => {
+    const F = mkCtx(ovSrc, J("overview_grab.json"), {hash:"#/hosts/scm", filename:"overview.js", me:ADMIN_ME});
+    const timers = new Map();
+    F.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+    F.clearTimeout = fn => timers.delete(fn);
+    let polls = 0;
+    for (const code of ["poll(undefined, true)", "grabLoad(true)", 'colabGrabLoad("colab:boss")']) {
+      let signal;
+      F.fetch = async (u, opts) => ({ok:true, status:200, json: () => new Promise((_, reject) => {
+        signal = opts.signal;
+        signal?.addEventListener("abort", () => reject(new Error("中止")));
+      })});
+      const pending = run(F, code);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const deadline = [...timers.keys()].find(fn => timers.get(fn) === 15000);
+      ok(signal && deadline, "读取响应体时仍需保留截止计时：" + code);
+      if (code.startsWith("poll")) ok(run(F, "grabPollPending"), "到期补读期间暂停常规轮询");
+      deadline();
+      await pending;
+      ok(signal.aborted && !timers.has(deadline), "超时取消请求并清理计时器");
+      ok(run(F, "!grabPollPending && !overviewReads && !GRAB.loading && !CGRAB?.loading"), "超时释放读取锁");
+    }
+    F.fetch = async u => { if (u === "overview.json") polls++; return {status:304}; };
+    ctx.fire(F, "visibilitychange", F.document);
+    ok(polls === 1, "超时后切回页面应恢复常规概览轮询");
+  });
   ta("overview", "SCM 与 Colab 抢卡到期补读、退避和换轮", async () => {
     // 复用真实秒钟回调与条件请求，独立推进虚拟时间，不修改宿主 Date。
     let sec = 0, tick, response = null;

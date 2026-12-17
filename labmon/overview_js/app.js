@@ -1077,7 +1077,11 @@ async function poll(signal, grabOnly = false) {
   const annSnap = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]);
   const drawerProgress = colabDrawerProgress();
   let unchanged = false;
-  if (grabOnly) grabPollPending = true;
+  const deadline = grabOnly ? grabReadDeadline() : null;
+  if (deadline) {
+    signal = deadline.signal;
+    grabPollPending = true;
+  }
   overviewReads++;
   try {
     const res = await etagFetch("overview.json", "overview.json", {signal});
@@ -1108,6 +1112,7 @@ async function poll(signal, grabOnly = false) {
     }
   } catch (e) { if (signal?.aborted) return; OFFLINE = pollNet(e, poll); }
   finally {
+    deadline?.clear();
     overviewReads--;
     if (grabOnly) grabPollPending = false;
   }

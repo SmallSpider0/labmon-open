@@ -38,6 +38,7 @@ declare global {
   function poll(signal?: any, grabOnly?: boolean): any;
   let overviewReads: number;
   let PENDING: boolean;
+  function grabReadDeadline(): {signal: AbortSignal, clear: () => void};
   function grabFollowClock(): (due?: boolean, busy?: boolean) => boolean;
   function jobsOf(h: any): any[];
   function isOtherJob(j: any): boolean;

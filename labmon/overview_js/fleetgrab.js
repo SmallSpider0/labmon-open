@@ -39,12 +39,20 @@ const GRAB_TPL_LABEL = {
 
 const GRAB_FAIL_BACKOFF_MS = 15000;
 
+// etagFetch 在 api 返回后才解析响应体，截止计时需持续到整次读取结束。
+function grabReadDeadline() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  return {signal: ctrl.signal, clear: () => clearTimeout(timer)};
+}
+
 let GRAB = {
   data: null,
   at: 0,
   retryAfter: 0,
   offset: 0,
   loading: false,
+  pendingReload: false,
   busy: false,
   err: null,
   msg: null,
@@ -339,13 +347,19 @@ function grabSyncEditWithView(data = grabView()) {
 }
 
 async function grabLoad(force = false, follow = false) {
-  if (!LIVE || !ME?.admin || GRAB.loading) return;
+  if (!LIVE || !ME?.admin) return;
+  if (GRAB.loading) {
+    if (force) GRAB.pendingReload = true;
+    return;
+  }
   const nowMs = Date.now();
   if (!force && ((GRAB.retryAfter && nowMs < GRAB.retryAfter) || (GRAB.at && nowMs - GRAB.at < 25000))) return;
+  const deadline = grabReadDeadline();
   GRAB.loading = true;
+  GRAB.pendingReload = false;
   let changed = false;
   try {
-    const res = await etagFetch("fleet/grab.json", "fleet/grab.json", {retry: !follow});
+    const res = await etagFetch("fleet/grab.json", "fleet/grab.json", {retry: !follow, signal: deadline.signal});
     if (!res.notModified && res.body) {
       grabApplyView(res.body, follow);
       changed = true;
@@ -360,10 +374,13 @@ async function grabLoad(force = false, follow = false) {
     GRAB.retryAfter = failAt + GRAB_FAIL_BACKOFF_MS;
     GRAB.err = "读取自动抢卡状态失败：" + (e.message || e);
     changed = true;
+  } finally {
+    deadline.clear();
+    GRAB.loading = false;
   }
-  GRAB.loading = false;
   if (changed) render(false);
   grabClockSync();
+  if (GRAB.pendingReload) grabLoad(true);
 }
 
 function grabPollIfDue() {
@@ -382,6 +399,7 @@ function grabPollIfDue() {
 }
 
 function grabLeave() {
+  GRAB.pendingReload = false;
   grabClockStop();
   GRAB.routeInit = null;
   if (!GRAB.edit?.busy) GRAB.edit = null;

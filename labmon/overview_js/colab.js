@@ -5036,7 +5036,7 @@ async function colabEditAct(act, d = {}) {
 /* ---------- Colab 自动抢卡调频、状态与记录抽屉（#/colab/grab/<pool_id>，复用 common.js 单端点时间轴） ---------- */
 const COLAB_GRAB_MAX_TARGETS = 8;
 const COLAB_GRAB_DEFAULT_SETTINGS = {interval_s: 30, default_wait_h: null};
-/** @type {{pid: string, loading: boolean, refreshing?: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: ReturnType<typeof colabGrabSyncCfg> | null} | null} */
+/** @type {{pid: string, loading: boolean, refreshing?: boolean, pendingReload?: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: ReturnType<typeof colabGrabSyncCfg> | null} | null} */
 let CGRAB = null;
 function colabGrabLeave() { CGRAB = null; colabGrabClockSync(); }
 // /host 返回生效值。只有没有显式档位、也没有旧池回退时，默认 T4 才表示未限定。
@@ -5104,6 +5104,12 @@ bindAxisSlider("colab-grab", {
 function colabDrawerProgress() {
   return CGRAB && JSON.stringify(colabPoolsList().find(p => p.pool_id === CGRAB.pid)?.grab_progress);
 }
+function colabGrabDrain(st) {
+  if (CGRAB === st && st.pendingReload && !st.loading && !st.refreshing && !st.busy) {
+    st.pendingReload = false;
+    colabGrabLoad(st.pid, true);
+  }
+}
 /** @param {string} pid */
 async function colabGrabLoad(pid, background = false) {
   if (!CGRAB || CGRAB.pid !== pid) {
@@ -5120,12 +5126,17 @@ async function colabGrabLoad(pid, background = false) {
   if (!LIVE) { st.loading = false; return; }
   const before = st.data;
   if (background) {
-    if (st.refreshing || st.loading || st.busy) return;
+    if (st.refreshing || st.loading || st.busy) {
+      st.pendingReload = true;
+      return;
+    }
     st.refreshing = true;
   } else { st.loading = true; st.err = null; }
+  st.pendingReload = false;
+  const deadline = grabReadDeadline();
   try {
-    const r = await api(colabPoolApi(pid, "/host"), {cache: "no-store"});
-    const j = await r.json().catch(() => ({}));
+    const r = await api(colabPoolApi(pid, "/host"), {cache: "no-store"}, {signal: deadline.signal});
+    const j = await r.json();
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     if (background && (st.busy || st.loading || st.data !== before)) return;
     if (CGRAB === st) {
@@ -5136,9 +5147,12 @@ async function colabGrabLoad(pid, background = false) {
     if (background) return;
     if (CGRAB === st) st.err = colabFriendlyErr(e?.message || e, "读取抢卡状态失败");
   } finally {
+    deadline.clear();
     if (background) st.refreshing = false;
+    else st.loading = false;
+    colabGrabDrain(st);
   }
-  if (CGRAB === st) { st.loading = false; render(false); }
+  if (CGRAB === st) render(false);
 }
 /** @param {HTMLInputElement} el */
 function colabGrabInput(el) {
@@ -5218,7 +5232,7 @@ async function colabGrabAct(action, tid, yes = "") {
   } catch (e) {
     if (CGRAB === st) st.err = colabFriendlyErr(e?.message || e, "更新抢卡状态失败");
   }
-  if (CGRAB === st) { st.busy = false; render(false); }
+  if (CGRAB === st) { st.busy = false; colabGrabDrain(st); render(false); }
 }
 function colabGrabTargetEditor(list, dis) {
   const rows = list.map((t, i) => {
