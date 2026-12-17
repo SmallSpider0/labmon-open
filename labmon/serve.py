@@ -4567,6 +4567,18 @@ class Handler(BaseHTTPRequestHandler):
         result = A.crash_hold(who, target, _strings(body, "hosts"), _str_field(body, "id"), act.endswith("/extend"))
         self._cli_done(who, f"{act} {target}", result)
 
+    def _api_target_override(self, act: str, body: dict, who: U.Ident) -> None:
+        target = body.get("target")
+        pause = act == "override/target-pause"
+        fields = {"target", "until", "allow_projects", "reason"} if pause else {"target"}
+        if not isinstance(target, str) or not target or set(body) - fields:
+            raise U.Denied(400, "请指定目标，只可附带到期时间、放行项目和原因")
+        reason = _report_text(body, "reason", "暂停原因", 200) if body.get("reason") != "" else ""
+        result = A.target_override(who, target, pause, _number(body, "until"),
+                                   _strings(body, "allow_projects"), reason or "")
+        self.board.overview.wake.set()
+        self._cli_done(who, f"{act} {target}", result)
+
     def _api_override(self, act: str, body: dict, who: U.Ident) -> None:
         verb = act[len("override/"):]
         now = body.get("now", False)
@@ -5503,6 +5515,7 @@ ROUTES = [
     _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_patch_external_host"),
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_delete_external_host"),
     _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host", handler="_api_hosts_external_act"),
+    _R("POST", r"/api/override/target-(pause|resume)", "admin", admin=True, lan=True, handler="_api_target_override"),
     _R("POST", r"/api/override/crash-hold/(extend|release)", "project", own="override", handler="_api_crash_hold"),
     _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override", handler="_api_override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
     _R("POST", r"/api/override/(drain|undrain)", ("admin", "project", U.ACCOUNT), own="drain", handler="_api_override"),

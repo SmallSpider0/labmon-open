@@ -381,6 +381,7 @@ class DepsMixin:
         等它的任务的等待原因据此写清。"""
         marks, todo, seen, gl = {}, [], set(), {}
         smarks = getattr(self, "sleep_marks", None) or {}
+        ovr = getattr(self, "ovr", ()) or ()
         for q in queues:
             if q.get("sleeping"):                 # 休眠队列无待办，不读状态目录；转休眠时的标记快照合入 marks（#164）
                 for n, v in (smarks.get(q["key"]) or {}).items():
@@ -400,11 +401,12 @@ class DepsMixin:
             ms = ms or set()
             # 待核验的行（#581）：依赖照样按还会跑认，但项目方重试之前不会开跑，推演不排它（rows_left 的 skip_verify）；另列出来
             verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]
+            hit = (_P.override_hit(ovr, q["project"], _C.time.time(), kinds=("pause", "target_pause"), shared=q.get("shared"))
+                   or _P.override_hit(ovr, q["project"], None, kinds=("drain",)))
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
-                  "held": "paused" if "paused" in ms else (_P.override_hit(self.ovr, q["project"], None, kinds=("pause",))
-                                                           or _P.override_hit(self.ovr, q["project"], None, kinds=("drain",)) or {}).get("kind")}
+                  "held": "paused" if "paused" in ms else _P.override_code(hit)}
             m_done, m_failed, _ = _P.list_dep_marks(
                 [n for n, _ in c[1]],
                 {f[:-5] for f in ms if f.endswith(".done")},
@@ -878,7 +880,7 @@ class DepsMixin:
     def dep_note(self, k, project):
         """还会跑、眼下却不会动的被等任务的说明（等待原因里写）：所在清单暂停、drain，或在 worker 不在的主机上、或看板依赖状态已过期；照常在排的为 None。"""
         host, age, held = self.dep_where.get(k, (None, 0, None))
-        why = [{"paused": "所在清单暂停中", "pause": "所在项目暂停中", "drain": "所在主机 drain 中"}.get(held, held)] if held else []
+        why = [{"paused": "所在清单暂停中", "pause": "所在项目暂停中", "pool_pause": "管理员已暂停放行", "drain": "所在主机 drain 中"}.get(held, held)] if held else []
         stale_age = (getattr(self, "dep_board_stale", None) or {}).get(k)
         if stale_age is not None:
             why.append("看板依赖状态已 %d 分钟未更新" % max(1, int(stale_age / 60)))

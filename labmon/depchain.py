@@ -124,7 +124,7 @@ def dep_chain_wakes(hosts: list[dict], t: float, *,
         guest_stuck_flag = bool(g.get("stuck"))
         for ln in st.get("todo") or []:
             proj, root, queue = ln.get("project"), ln.get("root"), ln.get("queue")
-            if not proj or not root or not queue or ln.get("held") in ("paused", "pause"):
+            if not proj or not root or not queue or ln.get("held") in ("paused", "pause", "pool_pause"):
                 continue
             lkey = (root, queue)
             # 算力池共享清单（#581）不当成被这一台挡住的上游：还没认领的行池内别的成员照样认领；冻结的行（所在主机失联）要项目方确认后显式重试，

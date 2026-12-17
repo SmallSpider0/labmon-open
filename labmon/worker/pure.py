@@ -1501,10 +1501,41 @@ def cut_block(t, cut, minutes):
     return t >= at or (not allow if minutes is None else not fits_before(t, minutes, at, 1))
 
 
-def override_hit(overrides, project, now, minutes=None, *, kinds=None, guest_block=None):
+def target_pause_view(rule, own):
+    """仅向本人展示授权项目。原因里提及未授权白名单项目时隐藏整段原因。"""
+    allowed = [p for p in rule["allow_projects"] if p in own]
+    reason = rule.get("reason") or ""
+    if any(p in reason for p in rule["allow_projects"] if p not in own):
+        reason = "原因已隐藏"
+    visible = {k: rule[k] for k in ("kind", "scope", "target", "until", "claim_only") if k in rule}
+    return dict(visible, allow_projects=allowed, allowed_for_me=bool(allowed), reason=reason, by=None)
+
+
+def target_pause_hit(overrides, project, now, shared=None):
+    """同一台可能同时受池与主机暂停约束。无限期优先，否则返回最晚解除的限制。"""
+    return max((o for o in overrides if o.get("kind") == "target_pause"
+                and (not o.get("claim_only") or o["claim_only"] == shared)
+                and (not o.get("until") or now is None or o["until"] > now)
+                and project not in o["allow_projects"]),
+               key=lambda o: o.get("until") or float("inf"), default=None)
+
+
+def override_code(hit):
+    """指令命中后在 waiting 与 todo 中使用同一阻塞码。"""
+    if hit:
+        return "pool_pause" if hit["kind"] == "target_pause" else hit["kind"]
+
+
+def override_hit(overrides, project, now, minutes=None, *, kinds=None, guest_block=None, shared=None,
+                 skip_deadline=False, forecast=False):
     """返回首条阻挡指令。保留不同指令间的位置，截止之间按时刻、严格者优先；now=None 跳过截止（占位）。"""
-    if now is not None:
-        overrides = tuple(overrides)  # 截止排序与逐条判定要读同一组指令
+    overrides = tuple(overrides)
+    if not kinds or "target_pause" in kinds:
+        hit = target_pause_hit(overrides, project, now, shared)
+        if hit and not (forecast and hit.get("until")):
+            return hit
+    if skip_deadline:
+        now = None
     deadlines = None
     for o in overrides:
         k = o.get("kind")
@@ -2520,7 +2551,7 @@ def other_load(st, project):
         p = item.get("project")
         if _match_proj(p, project):
             continue
-        if item.get("held") in ("paused", "pause"):
+        if item.get("held") in ("paused", "pause", "pool_pause"):
             paused_lanes.add((p, item.get("root"), item.get("queue")))
             continue
         if pool_backlog(item):                    # 共享清单的积压不算哪一台的（在跑的已按 running 计）
@@ -2568,7 +2599,7 @@ def other_load(st, project):
         if not isinstance(w, dict):
             continue
         p, n = w.get("project"), w.get("name")
-        if not n or _match_proj(p, project) or w.get("held") in ("paused", "pause") or is_hold(n):
+        if not n or _match_proj(p, project) or w.get("held") in ("paused", "pause", "pool_pause") or is_hold(n):
             continue
         if (p, w.get("root"), w.get("queue")) in paused_lanes:
             continue
@@ -3225,7 +3256,7 @@ def wait_state(w):
     why = str(w.get("why") or "")
     if held == "deadline" or code == "cut" or "截止前跑不完" in why or "前跑不完" in why:
         return "lease"
-    if held in ("pause", "paused", "drain", "guest") or "已暂停" in why or "不放新任务" in why or "停止放行" in why:
+    if held in ("pause", "pool_pause", "paused", "drain", "guest") or "已暂停" in why or "不放新任务" in why or "停止放行" in why:
         return "paused"
     if dep == "wait" or w.get("wait") or "等依赖" in why or (why.startswith("等 ") and ("跑完" in why or "跑成功" in why or ("/" in why and not why.startswith("等 /")))):
         return "dep"

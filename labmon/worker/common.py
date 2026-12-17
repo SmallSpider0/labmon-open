@@ -1143,7 +1143,7 @@ def deadline_name(o):
 
 def sched_ovr(path, now=None):
     """看板写来的 sched.json 里项目级的暂停、优先（主机清单的 [sched.pause]、[sched.focus]，所有主机生效，#96）与
-    外租短租主机的租期截止（lease_deadline，#421）→ 同名的临时指令；
+    池或主机的暂停（target_pause）、外租短租主机的租期截止（lease_deadline，#421）→ 同名的临时指令；
     到期的跳过（看板没开、没来得及重写时照样到期）。准入、推演与状态的 overrides 都按 self.ovr 认，和这台单独下的一样。"""
     try:
         d = json.loads(read(path, "{}") or "{}")
@@ -1152,6 +1152,8 @@ def sched_ovr(path, now=None):
     now = time.time() if now is None else now
     out = [{"kind": k, "target": str(p), "until": u, "global": True}
            for k in ("pause", "focus") for p, u in sorted((d.get(k) or {}).items()) if not u or u > now]
+    out.extend(dict(r, kind="target_pause") for r in (d.get("target_pause") or {}).values()
+               if r.get("until") is None or r["until"] > now)
     dl = d.get("lease_deadline")
     if isinstance(dl, (int, float)) and not isinstance(dl, bool) and dl > 0:
         out.append({"kind": "deadline", "target": "lease", "at": float(dl), "until": None})
@@ -1159,6 +1161,9 @@ def sched_ovr(path, now=None):
 
 
 def ovr_text(o):
+    if o["kind"] == "target_pause":
+        scope = "算力池" if o["scope"] == "pool" else "主机"
+        return scope + "已由管理员暂停放行" + ("至 " + now_str(o["until"])[11:16] if o.get("until") else "")
     if o["kind"] == "deadline":
         return "%s %s：之前跑不完的不放行" % (deadline_name(o), now_str(o.get("at") or 0)[5:16])
     if o["kind"] == "guest":

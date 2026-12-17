@@ -38,6 +38,8 @@
     labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
     labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；--force 收回共享清单里所在主机失联的认领行）
     labmon crash-hold extend|release <项目> --host id --id 预约标识  延长或释放修复缓冲期
+    labmon pool pause <pool:id|主机> [--minutes N | --until TS] [--allow 项目1,项目2] [--reason 原因]  管理员暂停新放行
+    labmon pool resume <pool:id|主机>  提前恢复
     labmon pause|resume|focus|unfocus <项目> [--host id] [--until 11-10|+3h] [--now]  临时指令（项目的不带 --host 记在主机清单、所有主机生效；--now 只用于 pause）
     labmon drain|undrain <主机> [--until …]                  这台主机不再放行新任务（要 admin 令牌）
     labmon project list [--json]                          列出工作台可见项目（含已归档）
@@ -639,6 +641,28 @@ def parse_until(s: str | None) -> float | None:
     except ConfigError as e:
         raise SystemExit(f"[labmon] {e}")
     return ts
+
+
+def cmd_pool(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon pool", description="内网管理员暂停或恢复池、主机的新任务放行")
+    sub = ap.add_subparsers(dest="action", required=True)
+    pause = sub.add_parser("pause")
+    for parser in (pause, sub.add_parser("resume")):
+        parser.add_argument("target", help="pool、pool:<池 id> 或主机 id")
+    timer = pause.add_mutually_exclusive_group()
+    timer.add_argument("--minutes", type=int, help="暂停分钟数")
+    timer.add_argument("--until", help="到期 Unix 秒或时间，如 +3h")
+    pause.add_argument("--allow", default="", help="仅放行这些项目，多个用逗号分隔")
+    pause.add_argument("--reason", default="", help="公开的暂停原因")
+    a = ap.parse_args(argv)
+    body = {"target": a.target}
+    if a.action == "pause":
+        if a.minutes is not None and a.minutes <= 0:
+            ap.error("分钟数要大于零")
+        end = f"+{a.minutes}m" if a.minutes else a.until
+        until = float(end) if end and re.fullmatch(r"\d+(?:\.\d+)?", end) else parse_until(end)
+        body.update(until=until, allow_projects=[p.strip() for p in a.allow.split(",") if p.strip()], reason=a.reason)
+    return client.run("POST", f"/api/override/target-{a.action}", body, admin=True, ap=ap)
 
 
 def cmd_override(argv: list[str]) -> int:
@@ -1594,9 +1618,9 @@ def _main_parser() -> argparse.ArgumentParser:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help="显示当前客户端版本并退出")
     # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
-    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "project", "fleet", "notify", "tell", "hostcheck", *OVR, "borrow", "user",
+    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "pool", "project", "fleet", "notify", "tell", "hostcheck", *OVR, "borrow", "user",
                                     "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", *READS],
-                    help="见下面的用法；pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
+                    help="见下面的用法；pool / pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
                                                "archive", "push", "pull"],
                     help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
@@ -1780,6 +1804,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv in (["--version"], ["-V"]):
         print(f"labmon {dist.version()}")
         return 0
+    if argv[:1] == ["pool"]:
+        return cmd_pool(argv[1:])
     if argv[:1] == ["crash-hold"]:
         ap = argparse.ArgumentParser(prog="labmon crash-hold", description="延长一次或提前释放修复缓冲期")
         ap.add_argument("action", choices=("extend", "release"))

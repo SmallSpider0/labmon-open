@@ -886,6 +886,7 @@ def hold_until(S, cards, t, *, request=None):
 
 # 放不了的原因：同一个判定两种说法。真放行写全（给看板的等待表与事件），推演只要一句短的（plan 里 stuck 的“一直排不上，…”）。
 WHY = {
+    "pool_pause": ("%(note)s", "%(note)s"),
     "nofit_ram": ("放不下（要的比容器内存还大）",
                   "放不下：要内存 %(ram).0f GiB（%(src)s，另留 %(margin).0f），这台容器上限 %(limit).0f GiB%(taken)s，labmon 的任务全停也不够；换内存大的主机或拆小"),
     "nofit_gpu_count": ("放不下（GPU 卡数不足：要 %(ngpu)d 张，只有 %(count)d 张）",
@@ -1196,6 +1197,10 @@ def _place(x, S, t, pre=None):
     w = lambda code, **kw: why_of(S, code, **kw)
     S["code"] = None
     S["flex"] = None
+    if S.get("target_pause"):
+        pause = _P.target_pause_hit(S["target_pause"], x.get("project"), t, x.get("shared"))
+        if pause:
+            return None, w("pool_pause", note=_C.ovr_text(pause)), False
     if x["hold"]:
         return [], None, False
     eff_excl = _P.effective_excl(x.get("ngpu"), x.get("excl"), x.get("share_gpu"))
@@ -2476,14 +2481,17 @@ def cut_source(d):
     return d and "%s；%s" % (d["cut_src"], d["src"])
 
 
-def override_reason(overrides, r, now, kinds, dur=(None, None), block=None):
+def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, forecast=False):
     """给纯判定命中的指令补上说明；真放行与 fit 只在时长、时钟和瞬态退让的来源上有别。"""
     d, why = dur
     project = r.get("project")
-    o = _P.override_hit(overrides, project, None if _C.is_hold(r.get("name")) else now, d, kinds=kinds, guest_block=block)
+    o = _P.override_hit(overrides, project, now, d, kinds=kinds, guest_block=block, forecast=forecast,
+                        shared=(r.get("q") or {}).get("shared"), skip_deadline=_C.is_hold(r.get("name")))
     if not o:
         return None
-    k = o["kind"]
+    k = _P.override_code(o)
+    if k == "pool_pause":
+        return k, _C.ovr_text(o)
     if k == "drain":
         return k, "主机 drain 中（%s）" % _C.ovr_text(o)
     if k == "pause":
@@ -2500,6 +2508,8 @@ def override_reason(overrides, r, now, kinds, dur=(None, None), block=None):
 
 
 class SchedMixin:
+    ovr: list
+
     def local_home(self):
         """当前 worker 是否运行在本机独立盘模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
         return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
@@ -2787,6 +2797,7 @@ class SchedMixin:
                 "unacct": block_unacct, "unacct_info": {u: unacct[u] for u in unacct_busy},
                 "who": "对方" if self.guest() else "labmon 之外的进程", "kept": self.held(), "guest": bool(self.guest()), "cut": None, "brief": False,
                 # 成组（#180）：gholds 就是 gang_hold 本身（place 在里面留、放、让）；gangs 组里何时能一起开跑（gang_sync 的 gsim）；gfirst 这一轮最早放得下的时刻（推演里用）
+                "target_pause": [o for o in (getattr(self, "ovr", ()) or ()) if o["kind"] == "target_pause"],
                 "gholds": self.gang_hold, "gangs": self.gsim, "gfirst": {}}
 
     def model(self):

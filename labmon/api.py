@@ -27,7 +27,7 @@ from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
 from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
-from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, host_weight_pool, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_public_standalone, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
+from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, host_weight_pool, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_public_standalone, own_hosts, pool_host_id, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, set_target_pause, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .probe import par_dead_dep_stall
 
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 else:
     from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 
+from .worker.common import ovr_text
 from .worker.pure import DOMAIN, is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
 from .records import EVENT_KINDS, log_events, project_rows
 from .state import load_json, snapshot
@@ -757,6 +758,37 @@ def crash_hold(who: U.Ident, project: str, hosts: list[str], ident: str, extend:
     out = Out()
     (out.err if result["rc"] else out.p)(result["out"].strip())
     return out.done(result["rc"])
+
+
+def target_override(who: U.Ident, target: str, pause: bool, until: float | None,
+                    allow_projects: list[str], reason: str) -> dict:
+    """管理员按目标更新调度指令，锁内复核权限与主租约，池成员在每轮下发时展开。"""
+    with HOSTS_LOCK:
+        U.recheck(who, "admin", admin=True)
+        LS.need("修改算力池或主机暂停")
+        try:
+            pool = resolve_pool(target, who=who)
+            if pool:
+                target = pool["host_id"]
+            elif target not in {h["id"] for h in user_hosts()}:
+                raise ConfigError("请指定已登记的主机或算力池入口")
+            snap = snapshot()
+            for hid in pool["hosts"] if pool else [target]:
+                U.need_host_manage(who, hid)
+                if why := U.check_host_feature(hid, "target_pause", who=who, snap=snap):
+                    raise ConfigError(why)
+            if not pause and (allow_projects or until is not None or reason):
+                raise ConfigError("恢复放行只需指定目标")
+            for pid in set(allow_projects):
+                if bad := unknown_project(pid, require=True):
+                    raise ConfigError(bad)
+            msg = set_target_pause(target, "add" if pause else "rm", until=until, by=who.name,
+                                   allow_projects=allow_projects, reason=reason)
+        except ConfigError as e:
+            raise U.Denied(400, str(e)) from e
+    o = Out()
+    o.p(f"[labmon] {msg}，随下一轮调度设置下发")
+    return o.done(0)
 
 
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
@@ -1624,7 +1656,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
     排队的预计开始、最近失败、计划项、此刻的告警。glob：看的人能看的全局快照（users.view 过的），取各主机的保活与 CPU 配额（worker 状态，ka_lines、cpu_line）；
     raw_glob：可选未裁剪全局快照，仅用于按 r['project'] == pid 提取本项目自身在跑任务的实时 CPU 核数（解决删池/退池后无单机权限的普通用户漏显核数，绝不暴露他项或未授权主机信息）。
     viewer：看的人的账号；是项目主人本人时才写「Colab 额度」段（ephemeral.colab_budget，#700；与 my_colab 只本人可见同口径）。
-    快照还没有：rc 0、一句话；已归档的另写那句（projects.archived_msg）。data 是项目快照原样（没有为 None）。"""
+    快照还没有：rc 0、一句话；已归档的另写那句（projects.archived_msg）。data 是附加可见目标暂停的项目快照（没有为 None）。"""
     now = time.time() if now is None else now
     o = Out()
     gone = PJ.archived_msg(pid)
@@ -1651,6 +1683,23 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
     o.p(head)
     if (snap.get("lan") or {}).get("ok") is False:
         o.p("  看板那台此刻不在内网：数据是离开前的")
+    if glob is not None:
+        requested = {h["id"] for h in snap.get("hosts") or []}
+        targets = set(requested)
+        for h in glob.get("hosts") or []:
+            if h.get("pool_id"):
+                key = pool_host_id(h["pool_id"])
+                if key in requested:
+                    targets.add(h["id"])
+                if h["id"] in requested:
+                    targets.add(key)
+        pauses = {k: r for k, r in (glob.get("target_pause") or {}).items() if k in targets}
+        snap = dict(snap, target_pause=pauses)
+        for rule in pauses.values():
+            text = ovr_text(dict(rule, kind="target_pause"))
+            note = f"（{rule['reason']}）" if rule.get("reason") else ""
+            allowed = "本项目在放行名单中" if pid in rule["allow_projects"] else "本项目暂缓"
+            o.p(f"  {rule['target']}：{text}{note}，{allowed}")
     _status_hosts(o, pid, snap, glob)
     cb = EP.colab_budget(pid, snap, now) if viewer and viewer == U.owner_of(pid) else None
     if cb:

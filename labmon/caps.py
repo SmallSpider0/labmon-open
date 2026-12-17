@@ -1001,6 +1001,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "按项目或主机下发 pause / focus / drain 调度指令",
         _check_pause,
     ),
+    "target_pause": FeatureSpec(
+        "管理员暂停放行",
+        "按主机或所属算力池暂停新任务，可指定放行项目",
+        lambda c, rt: (False, "临时实例不接收常驻主机调度设置") if c.source == "ephemeral" else _check_pause(c, rt),
+    ),
     "crash_hold": FeatureSpec(
         "修复缓冲期",
         "在失败主机延长或提前释放多卡、整机独占任务的修复预约",

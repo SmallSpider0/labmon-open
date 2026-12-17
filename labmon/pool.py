@@ -26,9 +26,9 @@ from . import users as U
 from . import util
 from .records import tell
 from .state import load_json, read_rows_since, save_json, snapshot, state_dir
-from .worker.common import CLAIM_CAP, DOMAIN_CAP
+from .worker.common import CLAIM_CAP, DOMAIN_CAP, ovr_text
 from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
-from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
+from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, admission_info, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, same_list, shared_wait_tier, target_pause_hit, wait_state, waiting_gpu_n  # noqa: F401
 
 if TYPE_CHECKING:
     _GpuSegment = tuple[float, float, str, float]  # 起止秒、成员键、等效卡数
@@ -1130,6 +1130,7 @@ class _PoolQueueIndex:
         self.skip_pn_all: set[tuple[str, str]] = set()
         self.skip_pn_nopk: set[tuple[str, str]] = set()
         self.skip_pkn: set[tuple[str, str, str]] = set()
+        self.resume_rule: dict[tuple[str, str], dict] = {}
         self.todo_held_seen: dict[tuple[str, str], list[str | None]] = {}
         self.pool_host_set = set(self.pool_hosts)
         self._scan_hosts(pid, by_host)
@@ -1194,6 +1195,12 @@ class _PoolQueueIndex:
                 if pk:
                     self.shared_pks.add(pk)
                 h_raw = ln.get("held")
+                if h_raw == "pool_pause":
+                    # 同一车道有多个消费者，显示最早可能恢复的那台，单台仍须满足全部限制。
+                    rule = target_pause_hit(st.get("overrides") or (), p, st.get("t"), pid)
+                    old = self.resume_rule.get((p, pk))
+                    if rule and (not old or (rule.get("until") or math.inf) < (old.get("until") or math.inf)):
+                        self.resume_rule[p, pk] = rule
                 self.todo_held_seen.setdefault((p, pk), []).append(str(h_raw) if h_raw else None)
                 for n in list(ln.get("frozen") or ()) + list(ln.get("verify") or ()):
                     sn = str(n)
@@ -1212,7 +1219,7 @@ class _PoolQueueIndex:
         if "paused" in vals:
             return "paused"
         if all(vals):
-            for pref in ("pause", "drain", "deadline"):
+            for pref in ("pause", "pool_pause", "drain", "deadline"):
                 if pref in vals:
                     return pref
             return vals[0]
@@ -1224,11 +1231,13 @@ class _PoolQueueIndex:
         return (p, n) in self.run_pn_all or (p, n) in self.skip_pn_all
 
 
-def _held_why(held_v: str) -> str:
+def _held_why(held_v: str, rule: dict | None) -> str:
     if held_v == "paused":
         return "清单已暂停（状态目录有 paused），恢复后继续认领"
     if held_v == "pause":
         return "项目已暂停，恢复后继续认领"
+    if held_v == "pool_pause":
+        return ovr_text(rule) if rule else "管理员已暂停放行，恢复后继续认领"
     if held_v == "deadline":
         return "临近截止时间，暂不放行新任务"
     return "池内节点均已暂停放行，恢复后继续认领"
@@ -1469,7 +1478,7 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
     # 单机/局部指令（pause / drain / guest / deadline）不得在池内仍有其他未受阻活跃消费者时误提升为全池暂停
     rep_held = rep.get("held")
     local_only_held = (
-        rep_held in ("pause", "drain", "guest", "deadline")
+        rep_held in ("pause", "pool_pause", "drain", "guest", "deadline")
         and (p, pk) in index.todo_held_seen
         and index._pool_lane_held(p, pk) is None
     )
@@ -1492,11 +1501,13 @@ def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_sh
     else:
         st_code = wait_state(rep)
         why_txt = str(rep.get("why") or "")
+        if rep_held == "pool_pause" and (p, pk) in index.resume_rule:
+            why_txt = ovr_text(index.resume_rule[p, pk])
         item_held = rep_held
         item_dep = rep.get("dep")
         is_bl = False
     nofit_reason = None
-    if item_held not in ("paused", "pause", "drain", "deadline") and not item_dep and not (False if local_only_held else bool(rep.get("miss"))):
+    if item_held not in ("paused", "pause", "pool_pause", "drain", "deadline") and not item_dep and not (False if local_only_held else bool(rep.get("miss"))):
         nr, nr_why = _classify_gpu_nofit(gpu_n, p or rep.get("project"))
         if nr is not None:
             nofit_reason = nr
@@ -1550,7 +1561,7 @@ def _append_planned_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared:
         nofit_reason = None
         if held_v:
             st_code = wait_state({"held": held_v})
-            why_txt = _held_why(held_v)
+            why_txt = _held_why(held_v, index.resume_rule.get((p, pk)))
             is_bl = False
         else:
             st_code = "dep" if has_wait else "backlog"
@@ -1584,7 +1595,7 @@ def _append_planned_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared:
             **({"nofit_reason": nofit_reason} if nofit_reason else {}),
             "why": why_txt,
             "since": None,
-            "start": None if (held_v or nofit_reason) else pinfo.get("t0"),
+            "start": None if (held_v and held_v != "pool_pause" or nofit_reason) else pinfo.get("t0"),
             **({"hold": True} if (pinfo.get("hold") or is_hold(n)) else {}),
             **({"stuck": lane_stuck[(p, pk)]} if (p, pk) in lane_stuck else {}),
             "_ord": pinfo.get("order", 10**9),
@@ -1610,7 +1621,7 @@ def _append_todo_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared: se
                 todo_seq += 1
                 if held_v:
                     st_code = wait_state({"held": held_v})
-                    why_txt = _held_why(held_v)
+                    why_txt = _held_why(held_v, index.resume_rule.get((p, pk)))
                     is_bl = False
                 else:
                     st_code = "backlog"
