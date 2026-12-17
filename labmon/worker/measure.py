@@ -256,9 +256,10 @@ def accel_env(env, gpus, accel=None):
     return env
 
 
-def gpu_table(mps_vram_gb=None, mem=None):
+def gpu_table(mps_vram_gb=None, mem=None, *, distinguish_error=False):
     """各卡：序号、UUID、型号、总/已用/空闲显存（MB）、利用率（%）、可选 backend（如 "mps"）。
     测试时用 LABMON_GPUS="uuid:free_mb[:total_mb[:util[:backend]]],…" 代替 nvidia-smi。
+    distinguish_error 开启时查询失败返回 None，成功无卡返回空表。
     无 nvidia-smi 且处于 Apple Silicon macOS POSIX 回退模式时，暴露单逻辑 MPS 卡（#114）。"""
     fake = os.environ.get("LABMON_GPUS")
     if fake is not None:
@@ -275,15 +276,16 @@ def gpu_table(mps_vram_gb=None, mem=None):
                 row["backend"] = backend
             out.append(row)
         return out
+    raw, ok = smi("gpu", "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu", with_ok=True)
     rows = [{"i": int(r[0]), "uuid": r[1], "name": r[2], "total": num(r[3], 0.0), "used": num(r[4], 0.0),
              "free": num(r[5], 0.0), "util": num(r[6])}
-            for r in smi("gpu", "index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu")]
+            for r in raw if r[0].isdigit()]
     if rows:
-        return rows
+        return rows if not distinguish_error or (ok and len(rows) == len(raw)) else None
     if os.environ.get("LABMON_NO_MPS") != "1" and _C.posix_fallback_ok() and is_apple_silicon():
         g = mps_gpu(mem=mem, limit_gb=mps_vram_gb)
         return [g] if g else []
-    return []
+    return None if distinguish_error and (not ok or raw) else []
 
 
 def query_gpus(mps_vram_gb=None):

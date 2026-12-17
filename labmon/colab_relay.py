@@ -388,7 +388,9 @@ class _RemoteSampler:
         self._data = data
         self._cpu_pct = self._cpu.sample(now_mono=data.get("mono"), raw=data.get("cpu") or {})
 
-    def gpus(self) -> list[dict[str, Any]]:
+    def gpus(self) -> list[dict[str, Any]] | None:
+        if self._data.get("gpus") is None:
+            return None
         return [dict(g) for g in self._data.get("gpus") or [] if isinstance(g, dict)]
 
     def cpu_pct(self) -> float | None:

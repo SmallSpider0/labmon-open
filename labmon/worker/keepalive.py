@@ -316,7 +316,7 @@ def held_locks(pid):
     OFD 锁不属于单个进程（PID 写 -1），按它开着的文件（PROC/<pid>/fd）认；在等的（"->"）与租约不算。读不到 PROC/locks 为 None。
     PID 是读这个 /proc 的 PID 命名空间里的（Linux 4.9 起按命名空间过滤），worker 与看门狗在同一个容器里，对得上。"""
     try:
-        with open(os.path.join(_C.PROC, "locks")) as f:
+        with open(os.path.join(_C.PROC, "locks"), encoding="utf-8") as f:
             lines = f.read().splitlines()
     except OSError:
         return None

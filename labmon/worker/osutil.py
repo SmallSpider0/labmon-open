@@ -1433,11 +1433,11 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     ) % (safe_name, ps_utf8_head, exe_ps, _ps_single_quote(inner_ps1), _ps_single_quote(outer_ps1), rc_ps)
     written = []
     try:
-        with open(inner_ps1, "w", encoding="utf-8-sig", newline="\n") as f:
-            f.write(inner_ps)
+        with open(inner_ps1, "wb") as f:
+            f.write(inner_ps.encode("utf-8-sig"))
         written.append(inner_ps1)
-        with open(outer_ps1, "w", encoding="utf-8-sig", newline="\n") as f:
-            f.write(outer_ps)
+        with open(outer_ps1, "wb") as f:
+            f.write(outer_ps.encode("utf-8-sig"))
         written.append(outer_ps1)
     except BaseException:
         cleanup_job_files(written)

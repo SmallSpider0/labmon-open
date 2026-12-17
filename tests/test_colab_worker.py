@@ -307,6 +307,21 @@ class TestZipappBundleFullAudit(MediumTest):
         self.assertEqual(tb_o, tb_z)
 
 
+class TestInitialAgentGpu(MediumTest):
+    def test_preissued_first_sync_sends_cards_with_explicit_accel(self):
+        root = FX.isolated(self)
+        ag = LA.EphemeralAgent(["https://example.invalid"], "proj-a", "colab-demo", "",
+                               agent_token="demo", worker_dir=str(root), accel="A100", started_at=100)
+        gpu = {"uuid": "GPU-demo", "index": 0, "name": "NVIDIA A100-SXM4-40GB", "mem_total": 40000}
+        with mock.patch.object(LA, "_detect_local_gpus", return_value=([gpu], gpu["name"])), \
+                mock.patch.object(ag.http, "request", return_value=(401, {})) as request, redirect_stderr(io.StringIO()):
+            self.assertEqual(ag.run_ephemeral(), 2)
+        body = request.call_args.kwargs["body"]
+        self.assertIsNone(body["status"])
+        self.assertEqual(body["ephemeral_meta"]["gpus"], [gpu])
+        self.assertEqual(body["ephemeral_meta"]["accel"], "A100")
+
+
 class TestColabWorkerEndToEnd(LargeTest):
     """2. 完整端到端本地闭环：注册 → 统一 worker → par=/after=/$LABMON_PROJ → AgentLink+ops → 自动释放与吊销令牌。"""
 

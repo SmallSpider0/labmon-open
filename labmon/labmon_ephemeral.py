@@ -201,8 +201,8 @@ def check_drive_mount(drive_root: Optional[str], *, allow_unmounted: bool = Fals
         )
 
 
-def collect_gpus() -> List[Dict[str, Any]]:
-    """调用 nvidia-smi 采集 GPU 状态；无 GPU 运行时返回 []。"""
+def collect_gpus() -> Optional[List[Dict[str, Any]]]:
+    """成功无卡返回空表，查询失败返回 None，交由跟踪器沿用上次卡槽。"""
     cmd = [
         "nvidia-smi",
         "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
@@ -211,9 +211,9 @@ def collect_gpus() -> List[Dict[str, Any]]:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
     if r.returncode != 0:
-        return []
+        return None
 
     def _f(s: str) -> Optional[float]:
         s = s.strip()
@@ -227,12 +227,14 @@ def collect_gpus() -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for line in r.stdout.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 6:
+        if not line.strip():
             continue
+        if len(parts) < 6:
+            return None
         try:
             idx = int(parts[0])
         except ValueError:
-            continue
+            return None
         out.append({
             "index": idx,
             "uuid": parts[1] or "GPU-{}".format(idx),
@@ -431,7 +433,7 @@ class LocalSampler:
     def __init__(self) -> None:
         self._cpu = _CpuSampler()
 
-    def gpus(self) -> List[Dict[str, Any]]:
+    def gpus(self) -> Optional[List[Dict[str, Any]]]:
         return collect_gpus()
 
     def cpu_pct(self) -> Optional[float]:
@@ -562,7 +564,7 @@ def detect_accel(gpus: List[Dict[str, Any]], env: Optional[Dict[str, str]] = Non
             ("T4", "T4"),
             ("P100", "P100"),
         ):
-            if pat in upper:
+            if re.search(r"\b" + pat + r"\b", upper):
                 return "{}x{}".format(len(gpus), short) if len(gpus) > 1 else short
         clean = raw.replace("NVIDIA ", "").replace("Tesla ", "").strip()[:28] or "GPU"
         return "{}x{}".format(len(gpus), clean) if len(gpus) > 1 else clean
@@ -1096,7 +1098,7 @@ class EphemeralTracker:
         self.degraded_budget = max(0.1, float(degraded_budget))
         self.degraded_lock_wait = max(0.0, float(degraded_lock_wait))
         self._sampler = LocalSampler() if sampler is None else sampler
-        init_gpus = self._sampler.gpus()
+        init_gpus = self._sampler.gpus() or []
         self.accel = (accel or "").strip()[:32] or detect_accel(init_gpus)
         self.host_id = host_id or default_host_id(init_gpus, self.accel)
         self.instance_id = instance_id or ("run-" + secrets.token_hex(4))
@@ -1134,7 +1136,7 @@ class EphemeralTracker:
         self._warned: set = set()
         # 10 秒高频轻采滑窗与运行期累计统计（均在 _lock 下维护；finish() 时冻结）
         self._bwin: Dict[str, List[Tuple[float, float]]] = {}
-        self._last_gpus: List[Dict[str, Any]] = []
+        self._last_gpus: List[Dict[str, Any]] = init_gpus
         self._last_cpu_pct: Optional[float] = None
         self._last_mem: Optional[Dict[str, float]] = None
         self._last_sample_t: Optional[float] = None
@@ -1243,6 +1245,8 @@ class EphemeralTracker:
         with self._lock:
             if self._finished and not (allow_grace and self._grace_until is not None):
                 return
+            if gpus is None:
+                gpus = [dict(g, util=None, temp=None, power=None) for g in self._last_gpus]
             self._last_gpus = [dict(g) for g in gpus]
             self._last_cpu_pct = cpu_pct
             self._last_mem = dict(mem) if mem is not None else None
@@ -2465,7 +2469,7 @@ def relay_probe(args: Dict[str, Any]) -> Dict[str, Any]:
     gpus = collect_gpus()
     if first:
         out["started_at"] = detect_started_at(now)
-        out["accel"] = detect_accel(gpus)
+        out["accel"] = detect_accel(gpus or [])
         boot_id = detect_boot_id()
         if boot_id:
             out["boot_id"] = boot_id

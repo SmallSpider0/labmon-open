@@ -37,6 +37,24 @@ class UsageTest(SmallTest):
         if pss_kb is not None:
             (d / "smaps").write_text(f"Rss: {pss_kb * 2} kB\nPss: {pss_kb} kB\nPss: {pss_kb} kB\n")
 
+    def test_failed_gpu_query_preserves_display_only(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_GPUS="A:39000:40000:55"), Hosts(Path(td)) as hosts:
+            w = hosts.worker("t")
+
+            def cards():
+                w.tick([], False)
+                return json.loads(Path(w.p.status).read_text(encoding="utf-8"))["info"]["gpus"]
+
+            before = cards()[0]
+            self.assertEqual(before["util"], 55)
+            with mock.patch.dict(os.environ, LABMON_NO_MPS="1", LABMON_GPU_APPS=""):
+                del os.environ["LABMON_GPUS"]
+                with mock.patch.object(hosts.m.measure, "smi", return_value=([], False)):
+                    self.assertEqual(cards(), [dict(before, util=None)])
+                    self.assertEqual(w.info["gpus"], [])
+                with mock.patch.object(hosts.m.measure, "smi", return_value=([], True)):
+                    self.assertEqual(cards(), [])
+
     def test_gpu_now_preserves_four_card_barrier(self):
         """采样后才上卡的子进程不能打破四卡留位，真正外来进程仍使预约让路。"""
         with tempfile.TemporaryDirectory() as td, Hosts(Path(td), LABMON_PROC=td) as hosts:

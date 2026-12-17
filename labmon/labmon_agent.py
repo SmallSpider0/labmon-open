@@ -298,7 +298,7 @@ class _FileLock:
         if parent:
             os.makedirs(parent, exist_ok=True)
         # 与 worker/common.py 的 flock() 同口径使用 "a+"，避免截断或触发 Windows 并发写共享冲突
-        self._fh = open(self._path, "a+")
+        self._fh = open(self._path, "a+", encoding="utf-8")
         try:
             osutil = _load_worker_osutil(self._worker_home)
             if osutil is not None:
@@ -1264,8 +1264,7 @@ class LabmonAgent:
             try:
                 with open(st_path, "r", encoding="utf-8") as fh:
                     raw = fh.read().strip()
-                if raw:
-                    status = json.loads(raw)
+                status = json.loads(raw)
             except (OSError, ValueError):
                 status_error = "status.json 解析不了"
         stopped = None
@@ -2063,9 +2062,12 @@ def _detect_local_gpus() -> Tuple[List[Dict[str, Any]], str]:
             idx = int(parts[0])
             tot = float(parts[3])
             used = float(parts[4])
-            util = float(parts[5])
         except ValueError:
             continue
+        try:
+            util = float(parts[5])
+        except ValueError:
+            util = None
         gpus.append({
             "index": idx,
             "uuid": parts[1],
@@ -2282,6 +2284,7 @@ class EphemeralAgent(LabmonAgent):
             wp_st = _load_worker_pure(wh, require="detect_started_at")
             self.started_at = float(wp_st.detect_started_at(now=float(clock()))) if wp_st is not None else float(clock())
         self.accel = accel
+        self._initial_gpus: List[Dict[str, Any]] = []
         self.cu_rate = cu_rate
         self.drive_root = _expand(drive_root) if drive_root else None
         self.artifact_dir = artifact_dir
@@ -3245,7 +3248,12 @@ class EphemeralAgent(LabmonAgent):
 
     def _extra_sync_fields(self, *, status: Optional[dict] = None, probe: Optional[dict] = None) -> Dict[str, Any]:
         self._refresh_phase(status=status, probe=probe)
-        return {"ephemeral_meta": self._build_ephemeral_meta()}
+        meta = self._build_ephemeral_meta()
+        if status is not None:
+            self._initial_gpus = []
+        elif self._initial_gpus:
+            meta["gpus"] = self._initial_gpus
+        return {"ephemeral_meta": meta}
 
     def _resolve_job_logs_dir(self, root: str, jobs_rel: str) -> str:
         """从清单旁 .env 解析 QUEUE_LOGS（与 probe.py 同口径），供未跑 probe 时直接读取任务日志 PHASE。"""
@@ -3841,10 +3849,9 @@ class EphemeralAgent(LabmonAgent):
         pre_registered = self._registered
         self.register()
         if pre_registered:
+            self._initial_gpus, auto_accel = _detect_local_gpus()
             if not self.accel:
-                _, auto_accel = _detect_local_gpus()
-                if auto_accel:
-                    self.accel = auto_accel
+                self.accel = auto_accel
             if not self._init_put:
                 # 预颁发 --agent-token（含本机自动预换与显式传入）跳过 register() 时，
                 # 必须先完成首次同步拿到服务端完整 sched.json（含项目 pause 等设置），
@@ -3899,6 +3906,13 @@ class EphemeralAgent(LabmonAgent):
             self.start_local_worker()
             t_poll = threading.Thread(target=self._poll_loop, name="ephemeral-agent-poll", daemon=True)
             t_poll.start()
+            # worker 异步写首份状态，最多等两秒，停止信号可随时打断。
+            status_path = os.path.join(self._host_dir(), "status.json")
+            for _ in range(20):
+                if os.path.isfile(status_path):
+                    break
+                if self._remote_stop.is_set() or self._stop.wait(0.1):
+                    return 0
             backoff = 2.0
             try:
                 ok, code = self.sync_once()
@@ -4957,8 +4971,8 @@ def _install_service(args: argparse.Namespace) -> int:
         _stop_win_agent(hid, task_name, worker_home=eff_wh)
         tmp_xml = os.path.join(log_dir, ".task-%s.%d.xml" % (hid, os.getpid()))
         try:
-            with open(tmp_xml, "w", encoding="utf-16") as xfh:
-                xfh.write(xml_text)
+            with open(tmp_xml, "wb") as xfh:
+                xfh.write(xml_text.encode("utf-16"))
             rc_cr, out_cr, err_cr = _run_win_cmd(["schtasks", "/Create", "/TN", task_name, "/XML", tmp_xml, "/F"], timeout=30)
             if rc_cr != 0:
                 detail = (err_cr or out_cr).strip()

@@ -70,7 +70,7 @@ def slot_main(argv):
                        ngpu=ok.get("ngpu", len(ok.get("gpus", []))), master_port=ok.get("master_port"))   # 旧 worker 的 .ok 不带 cpus/ngpu/master_port 时向后兼容
             if ok.get("adj"):                     # 借来的主机：撞容器内存上限时内核先杀我们的
                 try:
-                    with open("/proc/self/oom_score_adj", "w") as f:
+                    with open("/proc/self/oom_score_adj", "w", encoding="utf-8") as f:
                         f.write(str(ok["adj"]))
                 except OSError:
                     pass

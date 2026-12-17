@@ -1988,6 +1988,73 @@ class ColabSeriesBoundaryTest(MediumTest):
     def series(self, now=T0):
         return CLP.colab_pool_series("colab:alice", who=self.alice, t=now)
 
+    def test_initial_gpu_and_status_read_gap(self):
+        hid = "colab-sample"
+        EP.register_agent({"host_id": hid, "instance_id": "i-demo", "project": "proj-a"}, who="alice", t=T0)
+        gpu = {"index": 0, "uuid": "GPU-demo", "name": "NVIDIA L4", "mem_total": 22000, "mem_used": 40}
+
+        def view():
+            return EP.overview_hosts([{"id": "proj-a"}], {}, {}, T0 + 8)[0][0]
+
+        with mock.patch.object(AG, "_bundle_sha", return_value=None):
+            AG.sync(hid, {"status": None, "ephemeral_meta": {"gpus": [gpu]}}, t=T0)
+            first = view()
+            card = first["status"]["info"]["gpus"][0]
+            self.assertEqual((card["name"], card["free"]), ("NVIDIA L4", 21960))
+            self.assertFalse(first.get("worker_up"))
+            st = fixtures.fake_status(host=hid, t=T0 + 1)
+            AG.sync(hid, {"status": st}, t=T0 + 1)
+            st["info"]["gpus"] = [dict(card, util=42)]
+            self.assertTrue(AG.sync(hid, {"status": st}, t=T0 + 2)[1])
+            st["info"]["gpus"][0]["util"] = 52
+            self.assertFalse(AG.sync(hid, {"status": st}, t=T0 + 3)[1])
+            gap = {"status": None, "status_error": "状态读取失败"}
+            resp, _, _ = AG.sync(hid, gap, t=T0 + 4)
+            self.assertFalse(resp["need_full_status"])
+            self.assertIsNone(resp["status_sha"])
+            preserved = view()
+            self.assertEqual(preserved["status"]["info"]["gpus"][0]["util"], 52)
+            self.assertEqual(preserved["status"]["t"], T0 + 1)
+            self.assertEqual(preserved["status_error"], gap["status_error"])
+            AG.sync(hid, dict(gap, worker_alive=False), t=T0 + 5)
+            self.assertIsNone(view()["status"])
+            AG.sync(hid, {"status": st}, t=T0 + 6)
+            AG.sync(hid, dict(gap, stopped="已停机"), t=T0 + 7)
+            self.assertIsNone(view()["status"])
+
+    def test_observed_rates_for_manual_and_warm_cards(self):
+        from labmon.colab_pool.billing import _canon_accel_key
+        full = "NVIDIA A100-SXM4-40GB"
+        for name, key in [(full, "A100"), ("NVIDIA L4", "L4"), ("Tesla T4", "T4"), ("NVIDIA L40S", "L40S")]:
+            self.assertEqual(_canon_accel_key(name), key)
+        EP.push({"host_id": "colab-test", "instance_id": "i-1", "project": "proj-a", "accel": full,
+                 "gpus": [{"name": full, "mem_total": 40000}], "jobs": []}, who="alice", t=T0)
+        grab = {"warm_cards": {
+            "s": {"host_id": "vm-one", "state": "warm_idle", "accel": full},
+            "t": {"host_id": "vm-two", "state": "busy", "accel": full},
+        }}
+
+        def rates():
+            host = EP.overview_hosts([{"id": "proj-a"}], {}, {}, T0)[0][0]
+            with mock.patch("labmon.util.now", return_value=T0):
+                pool = next(p for p in CLP.overview_pools_for_user(self.alice) if p["pool_id"] == "colab:alice")
+            with DB.colab_read_conn() as conn:
+                warm = CLP._pool_warm_cards_preview(conn, "colab:alice", grab, now=T0)
+            return [host["cu_rate"], pool["manual_online"][0]["cu_rate"], *(w["cu_rate"] for w in warm)]
+
+        def observe(name, rate, end):
+            row = fixtures.usage_row(name, "proj-a", end - 300, end, eph=1, accel=name, cu_rate=rate, t=end)
+            DB.keep_usage("vm-history", [row], t=T0)
+
+        observe("L4", 4.1, T0 - 60)
+        observe("A100", 9.1, T0 - 31 * 86400)
+        self.assertEqual(rates(), [None] * 4)
+        observe("A100", 11.6, T0 - 300)
+        self.assertEqual(rates(), [11.6] * 4)
+        observe(full, 12.3, T0 - 120)
+        self.assertEqual(rates(), [12.3] * 4)
+        self.assertIsNone(EP._load_all_cached()[0].get("cu_rate"))
+
     def test_snapshot_and_usage_end_at_observation_time(self) -> None:
         EP.push({
             "host_id": "colab-live", "instance_id": "i-live", "project": "proj-a", "accel": "T4",
@@ -2481,7 +2548,7 @@ class ColabSeriesBoundaryTest(MediumTest):
             conn.execute(
                 "INSERT INTO colab_attempts(attempt_id, pool_id, project, jobs_name, job_name, host_id, submitted_by, status, start_ts, end_ts, meta_json) "
                 "VALUES ('att-hist', 'colab:alice', 'proj-a', 'jobs.txt', 'j_old', 'vm-old', 'alice', 'done', ?, ?, ?)",
-                (T0 - 7200, T0 - 3600, json.dumps({"accel": "A100"})),
+                (T0 - 7200, T0 - 3600, json.dumps({"accel": "NVIDIA A100-SXM4-40GB"})),
             )
             conn.execute(
                 "INSERT INTO colab_cu_ledger(pool_id, t0, t1, kind, user, project, job_name, attempt_id, host_id, cu, weight, rate_est, estimated, meta_json) "
