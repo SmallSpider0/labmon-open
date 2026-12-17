@@ -157,7 +157,7 @@ html { scroll-behavior: smooth; }
   <p class="prose">第 2–4 档都走这条路，差别在第 2、3 步停不停（<a href="#tiers">分档见下</a>）。一个<b>工作单元</b>对应一个 worktree、一个分支、一个 PR：工作单元是一个 Issue，或第 2 档攒下来的一批。外部/组内合作开发者走<b>仅提 PR + 过 Codex 审查</b>路径（做到第 5–6 步 CI 全绿与意见清盘即可，不自行合并与部署），详见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>。</p>
   <figure>
     <div class="frame">
-      <svg class="flow-wide" viewBox="0 0 960 406" role="img" aria-label="八步流程及 2 轮返工熔断：开 Issue 并定档、设计说明或根因加改法、维护者定（只等必须等的）、worktree 实现、PR 与 CI、Codex 审查（没审成时独立兜底；熔断后双侧停手，清盘、全量测试、按优先级四选一复核或拆单）、squash 合并、按批部署并核对">
+      <svg class="flow-wide" viewBox="0 0 960 420" role="img" aria-label="八步流程及 2 轮返工熔断：开 Issue 并定档、设计说明或根因加改法、维护者定（只等必须等的）、worktree 实现、PR 与 CI、Codex 审查（没审成时独立兜底；初审不算复审，R2 遇危险信号即停，正常收敛态连续两轮复审未清或返工达 3 次停；熔断后双侧停手，清盘、全量测试、按优先级四选一复核或拆单）、squash 合并、按批部署并核对">
         <defs>
           <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="ahb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head back" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -218,15 +218,16 @@ html { scroll-behavior: smooth; }
         <text class="lbl" x="470" y="162">CI 红、审查有意见：同模式全仓扫查后回到实现</text>
         <!-- 2 轮返工熔断 -->
         <g>
-          <rect class="node" x="500" y="332" width="440" height="62" rx="6" style="stroke:var(--human);stroke-width:1.6"/>
-          <rect class="tab-human" x="500" y="332" width="6" height="62" rx="2"/>
-          <text class="t" x="518" y="356" style="fill:var(--human)">2 轮返工熔断（双侧硬停）</text>
-          <text class="s" x="518" y="378">复盘、全仓清盘、全量测试 → 按优先级四选一复核或拆单 → 再推送</text>
+          <rect class="node" x="500" y="332" width="440" height="78" rx="6" style="stroke:var(--human);stroke-width:1.6"/>
+          <rect class="tab-human" x="500" y="332" width="6" height="78" rx="2"/>
+          <text class="t" x="518" y="354" style="fill:var(--human)">2 轮返工熔断（双侧硬停）</text>
+          <text class="s" x="518" y="375">R2 遇危险信号即停；正常收敛态给满 R2/R3 两轮复审或返工 ≥ 3 次停</text>
+          <text class="s" x="518" y="394">复盘、全仓清盘、全量测试 → 按优先级四选一复核或拆单 → 再推送</text>
         </g>
         <path class="edge back" d="M600,306 V330" marker-end="url(#ahb)"/>
-        <path class="edge back" d="M940,363 H952 V72 H942" marker-end="url(#ahb)"/>
+        <path class="edge back" d="M940,371 H952 V72 H942" marker-end="url(#ahb)"/>
       </svg>
-      <svg class="flow-narrow" viewBox="0 0 360 784" role="img" aria-label="八步流程与 2 轮返工熔断，自上而下">
+      <svg class="flow-narrow" viewBox="0 0 360 802" role="img" aria-label="八步流程与 2 轮返工熔断，自上而下">
         <defs>
           <marker id="ahn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="ahnb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head back" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -247,10 +248,11 @@ html { scroll-behavior: smooth; }
           <text class="n" x="24" y="548">7</text><text class="t" x="40" y="549">squash 合并</text><text class="s" x="24" y="572">分支保护；仓库管理员 --admin 合并</text></g>
         <g><rect class="node" x="8" y="610" width="290" height="62" rx="6"/><rect class="tab-agent" x="8" y="610" width="6" height="62" rx="2"/>
           <text class="n" x="24" y="634">8</text><text class="t" x="40" y="635">按批部署、核对</text><text class="s" x="24" y="658">约 2 小时一批；急修、严重 bug 当场</text></g>
-        <g><rect class="node" x="8" y="696" width="344" height="76" rx="6" style="stroke:var(--human);stroke-width:1.6"/><rect class="tab-human" x="8" y="696" width="6" height="76" rx="2"/>
-          <text class="t" x="24" y="720" style="fill:var(--human)">2 轮返工熔断（双侧硬停）</text>
-          <text class="s" x="24" y="742">总控拦截请审，实现者复盘、全仓清盘、全量测试</text>
-          <text class="s" x="24" y="760">按优先级四选一复核或拆单后再推送</text></g>
+        <g><rect class="node" x="8" y="696" width="344" height="94" rx="6" style="stroke:var(--human);stroke-width:1.6"/><rect class="tab-human" x="8" y="696" width="6" height="94" rx="2"/>
+          <text class="t" x="24" y="718" style="fill:var(--human)">2 轮返工熔断（双侧硬停）</text>
+          <text class="s" x="24" y="739">R2 遇危险信号即停；R2+R3 复审未清或返工 ≥ 3 次停</text>
+          <text class="s" x="24" y="758">总控拦截请审，实现者复盘、全仓清盘、全量测试</text>
+          <text class="s" x="24" y="777">按优先级四选一复核或拆单后再推送</text></g>
         <path class="edge" d="M153,70 V92" marker-end="url(#ahn)"/>
         <path class="edge" d="M153,156 V178" marker-end="url(#ahn)"/>
         <path class="edge" d="M153,242 V264" marker-end="url(#ahn)"/>
@@ -266,7 +268,7 @@ html { scroll-behavior: smooth; }
     <div class="who" aria-label="颜色表示谁在做">
       <span class="w-main">总控会话</span><span class="w-agent">子 agent</span><span class="w-human">维护者 / 熔断拦截</span><span class="w-ci">CI、Codex 与机器</span>
     </div>
-    <figcaption>虚线：CI 失败或审查有意见，回到第 4 步。收到任意 P1/P2 审查意见后禁止只修单点就 push：必须提炼错误模式（Class of Bug），全仓 <code>/usr/bin/grep</code> 清盘所有同类调用点、同类分支与同类文档一次修齐并补失败测试，在复审说明中写明检索模式与已清盘范围。触发<b>「2 轮返工熔断」</b>（连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次未收敛）时执行<b>双侧硬停</b>：总控硬拦截禁止继续点状 push 请审，实现者必须立刻停手提交「前两轮为何漏掉整类问题」根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试（非仅子集），再按<a href="#review-options">独立复核顺序</a>处理。未触发熔断时，Codex 的意见由还在前台等审查的实现者当场修，推上去待 CI 绿后自动触发复审（只做无冲突变基、<code>git range-diff</code> 显示改动不变的免重审，CI 绿即可合并，并在 PR 上写明；手工解过冲突或改动变了的照旧等复审）；已经停下来的，一两处的小阻塞按<a href="#roles">角色表</a>派新的小修 agent。</figcaption>
+    <figcaption>虚线：CI 失败或审查有意见，回到第 4 步。收到任意 P1/P2 审查意见后禁止只修单点就 push：必须提炼错误模式（Class of Bug），全仓 <code>/usr/bin/grep</code> 清盘所有同类调用点、同类分支与同类文档一次修齐并补失败测试，在复审说明中写明检索模式与已清盘范围。触发<b>「2 轮返工熔断」</b>时执行<b>双侧硬停</b>（初审 R1 不算复审）：① <b>正常收敛态</b>（R2 仅剩少量非同类、非返工引入的新 P2）允许修完推 R3，到真正连续 2 轮复审（R2 与 R3）仍未清零或累计返工提交 ≥ 3 次未收敛才熔断；② <b>危险信号提前熔断</b>（R2 出现上轮修复引入的新 P0/P1、与 R1 同类/同模式缺陷，或第 1–2 档小 PR 仍有 P1 逻辑缺陷）则 R2 即停、绝不带病推 R3。熔断后总控硬拦截禁止继续点状 push 请审，实现者必须立刻停手提交根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试（非仅子集），再按<a href="#review-options">独立复核顺序</a>处理。未触发熔断时，Codex 的意见由还在前台等审查的实现者当场修，推上去待 CI 绿后自动触发复审（只做无冲突变基、<code>git range-diff</code> 显示改动不变的免重审，CI 绿即可合并，并在 PR 上写明；手工解过冲突或改动变了的照旧等复审）；已经停下来的，一两处的小阻塞按<a href="#roles">角色表</a>派新的小修 agent。</figcaption>
   </figure>
 
   <p class="prose"><b>主动推进与清晰沟通。</b>先核根因、现有实现与 skill 分工，沿使用流程检查连带影响；有依据就继续做到验收。第 3–4 档新功能、核心机制/架构演进、调度/推演算法、异构算力/存储、权限协作或重要交互设计，动手前须先参考成熟开源项目与业界实践，写清借鉴与取舍并守范围门槛（不盲目照搬重型依赖）。回复直接说行动、结果与实际影响。实验准备仍由实验会话沿 SSH 与共享盘流程负责；跨职责扩展先说明必要性并取得维护者确认；brief 与审查共同核对是否重复平台化会话职责。效率优先，先评估步骤与重复 I/O 成本，不新增源码快照、源码哈希或服务器代码版本管理。主会话、子 agent 和续接会话共同读取 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#沟通与主动推进">同一规则</a>，交接保留目标、决定、证据与剩余工作。</p>
@@ -356,7 +358,7 @@ html { scroll-behavior: smooth; }
     <li>工作单元：Issue #N[, #M]（第 X 档）；worktree 与分支名。</li>
     <li>做到哪个检查点：设计说明贴了 / PR 开了、CI 绿、审查请了 / 合并。</li>
     <li>目标能力档位（必要时注明本地选型或回退原因）；“用中文回复与汇报”。总控已知、已排除的东西（有才写）。</li>
-    <li><b>2 轮返工熔断标配</b>：写明“连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛时，立刻停手提交根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试并报总控，禁止继续点状 push。清盘后按<a href="#review-options">优先级四选一</a>复核或拆单，再推送”。</li>
+    <li><b>2 轮返工熔断标配</b>：写明“初审（R1）不算复审。正常收敛态（R2 仅剩少量非同类、非返工引入的新 P2）可修完推 R3，到真正连续 2 轮复审（R2 与 R3）仍未清零或累计返工提交 ≥ 3 次未收敛才熔断；但 R2 只要出现上轮修复引入的新 P0/P1、与 R1 同类/同模式缺陷或第 1–2 档小 PR 仍有 P1 逻辑缺陷即刻提前熔断，绝不带病推 R3。触发后立刻停手交根因复盘 + 按切面全仓 <code>/usr/bin/grep</code> 清盘表 + 本地全量测试并报总控，按<a href="#review-options">优先级四选一</a>复核或拆单后再推送”。</li>
     <li><b>测试防膨胀与巨型函数条件先拆标配</b>（#897 / #1094）：日常用 <code>tests/run.py --size small,medium</code>、提交前跑全量与 <code>tests/run.py sim</code>；新测试继承三尺寸基类、单方法 ≤ 60 行、过 <code>tests/test_suite_ratchet.py</code>；向 <code>labmon/</code> &gt;200 行高嵌套/多职责核心逻辑函数新增实质逻辑（新增分支/状态或改动 ≥ 20 行）先做纯拆分提交再改功能（排除 <code>tests/</code> 夹具、静态配置/路由表与纯数据装配；≤ 20 行且不增嵌套局部小修免拆；拆分增加透传与跳转时在 PR 写一句理由）。</li>
     <li><b>浏览器验收红线标配。</b>编码子代理与 CLI 代理严禁调用本机或无头浏览器。视觉验收由总控通过内置浏览器或安排人工完成。</li>
     <li>一句事先同意的事（子 agent 不再请示）；<code>gh issue create</code> 后紧接着 <code>issue_watch.py mark N</code>。</li>

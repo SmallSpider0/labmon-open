@@ -52,7 +52,7 @@ labmon：实验室 GPU 服务器实验调度与监控工具，含看板（`labmo
 
 - **请审纪律**：协作者（`OWNER`/`MEMBER`/`COLLABORATOR`）非 Draft PR 由 `.github/workflows/codex-auto-review.yml` 在 `checks` 全绿后自动发单行 `@codex review`（同 `head_sha` 去重；半成品开 Draft）；编码 agent 与合作者不再常规手发，CI 绿后前台等结果。仅未自动触发、外部 PR 或限额恢复时，才单发一条仅含 `@codex review` 的评论（正文与普通评论禁写带 `@` 的 codex 字样）。无冲突变基且 `git range-diff` 不变可免重审。
 - **同模式全仓扫查**：P1/P2 属实禁只修单点就 push；须提炼错误模式，全仓 `/usr/bin/grep` 清盘同类点并补失败测试，复审写清检索模式与范围。不属实写依据，不降需求不关测试。
-- **2 轮返工熔断（双侧硬红线）**：连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次未收敛时，总控**硬拦截**；实现者停手交根因复盘 + `/usr/bin/grep` 全仓清盘表 + **本地全量测试**，再按[独立复核四选一](docs/dev-workflow.md#完整审查清单与兜底审查流程)（不依赖本地 Codex CLI）完成后再推。编码 brief 必含本规则。
+- **2 轮返工熔断（双侧硬红线）**：初审（R1）不算复审，分两档触发——①**正常收敛态**：R2 仅剩少量非同类、非返工引入的新 P2 时可修完推 R3，到真正连续 2 轮复审（R2 与 R3）仍未清零或累计返工提交 ≥ 3 次未收敛才熔断；②**危险信号提前熔断（R2 即停）**：R2 出现上轮修复引入的新 P0/P1、与 R1 同类/同模式缺陷，或第 1–2 档小 PR 仍有 P1 逻辑缺陷，绝不带病推 R3。触发后总控**硬拦截**，实现者停手交根因复盘 + `/usr/bin/grep` 全仓清盘表 + **本地全量测试**，再按[独立复核四选一](docs/dev-workflow.md#完整审查清单与兜底审查流程)（不依赖本地 Codex CLI）完成后再推。编码 brief 必含本规则。
 - **合并与清理**：`main` 启分支保护（PR + 1 Approve + `tests (3.11)` / `tests (3.12)` / `worker-py38` 全绿）。审过、意见清、CI 绿后，管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（fork 不带 `--delete-branch`），回收 worktree 并查同批冲突。
 - **8 项审查清单**：先例调研与 17 维影响/性能、唯一实现表（另读 `docs/concepts.md`）、同提交删旧、文档五件套与图文同更/删旧控长、测试与先拆、硬约束、PR 正文、能力棘轮；详目见 [`docs/dev-workflow.md`](docs/dev-workflow.md#审查清单18-条)。
 
