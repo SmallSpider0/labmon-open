@@ -1122,6 +1122,45 @@ function homeKpiLeaseRow(h, selfView) {
   return {h, soon: meta.soon, autoOn: meta.autoQuiet, badge: meta.badge, blk: meta.note};
 }
 
+const POOL_SHARE_MIN_MB = 4096;   // 算力池可拼卡门槛（与后端 pool.SHAREABLE_MIN_MB 同口径：4 GiB）
+
+// 所属算力池可用性汇总（唯一实现，#1238）：总览普通用户「可用算力」KPI 卡与明细抽屉共用，零漂移。
+// 全部指标唯一权威消费后端 labmon/pool.py（_pool_next_free_ts / _pool_card_free_stats / _pool_drain_stats）经 _USER_POOL_KEYS 投影的字段：
+// - nextFreeTs：各池有效 next_free_ts（> now）的最小值，显式 null 严格保留未知；
+// - shareableCards / maxFreeVramMb：各池在跑可拼卡张数之和与最高单卡可分配余量（含后端可控保活回收显存，门槛 ≥ 4 GiB）；
+// - poolDrainTs / poolDrainPrep：各池有效推演清队参考（含他人未认领共享清单推演）的最大值与 prep 标记，仅作明细抽屉辅助参考。
+function poolComputeAvailability(poolViews, now) {
+  const nextCands = [];
+  let shareableCards = 0, maxFreeVramMb = null, poolDrainTs = null, poolDrainPrep = false;
+  const byPool = new Map();
+  for (const {p, u} of poolViews || []) {
+    const pNextFreeTs = u.nextFreeTs != null && u.nextFreeTs > now ? u.nextFreeTs : null;
+    if (pNextFreeTs != null) nextCands.push(pNextFreeTs);
+    const pShareCards = typeof p?.shareable_cards === "number" && Number.isFinite(p.shareable_cards) && p.shareable_cards > 0
+      ? Math.floor(p.shareable_cards) : 0;
+    const rawShareMb = typeof p?.shareable_max_free_mb === "number" && Number.isFinite(p.shareable_max_free_mb) && p.shareable_max_free_mb >= POOL_SHARE_MIN_MB
+      ? Math.floor(p.shareable_max_free_mb) : null;
+    const pMaxFreeMb = pShareCards > 0 ? rawShareMb : null;
+    const effShareCards = pMaxFreeMb != null ? pShareCards : 0;
+    if (effShareCards > 0) {
+      shareableCards += effShareCards;
+      if (maxFreeVramMb == null || pMaxFreeMb > maxFreeVramMb) maxFreeVramMb = pMaxFreeMb;
+    }
+    const pDrainTs = typeof p?.drain_ts === "number" && Number.isFinite(p.drain_ts) && p.drain_ts > now ? p.drain_ts : null;
+    if (pDrainTs != null && (poolDrainTs == null || pDrainTs > poolDrainTs)) poolDrainTs = pDrainTs;
+    if (p?.drain_prep) poolDrainPrep = true;
+    byPool.set(p.id, {nextFreeTs: pNextFreeTs, shareableCards: effShareCards, maxFreeVramMb: pMaxFreeMb});
+  }
+  return {
+    nextFreeTs: nextCands.length ? Math.min(...nextCands) : null,
+    shareableCards,
+    maxFreeVramMb,
+    poolDrainTs,
+    poolDrainPrep,
+    byPool,
+  };
+}
+
 // 总览 KPI 方案 A 双视角唯一数据构造（卡片与右侧明细抽屉共用，零漂移）
 function homeKpiData() {
   const selfView = !!(LIVE && ME && !ME.admin);
@@ -1153,6 +1192,9 @@ function homeKpiData() {
   const poolMaxFree = poolViews.reduce((m, x) => Math.max(m, x.u.maxFree), 0);
   const poolQueued = poolViews.reduce((s, x) => s + x.u.poolQueued, 0);
   const usePoolCompute = selfView && pools.length > 0 && (poolTotalGpus > 0 || totalGpus === 0);
+  const poolAvail = usePoolCompute
+    ? poolComputeAvailability(poolViews, now)
+    : {nextFreeTs: null, shareableCards: 0, maxFreeVramMb: null, poolDrainTs: null, poolDrainPrep: false, byPool: new Map()};
   const allJobs = allHosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
   const waitMeta = homeWaitingData(allHosts), allw = waitMeta.items;
   const allWaits = allw.filter(isWaitTask), allBlocked = allw.filter(isBlockedQueue);
@@ -1228,7 +1270,7 @@ function homeKpiData() {
   const canJumpTasks = !(homeOnboardState().show && !allHosts.length && !(D.projects || []).length && !pools.length);
   const base = {
     selfView, now, allHosts, hostsUp, hostRows, gu, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
-    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute,
+    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail,
     allJobs, waitMeta, allw, jobs, waits, blocked, waitTotal, waitOmitted, waitTruncUnknown,
     fin, prepAll, last, mk, projWorkRows, extraWorkRows, canJumpTasks,
     leaseHosts, myLeaseHosts: selfView ? leaseHosts : [], leaseSummary, quotaSummary, alerts,
@@ -1241,7 +1283,7 @@ const canOpenKpiDrawer = id => !!id && homeKpiValidIds().has(id);
 
 function homeKpiBuildCards(kd) {
   const {selfView, now, allHosts, hostsUp, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
-    pools, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute,
+    pools, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail,
     jobs, blocked, waitTotal, waitTruncUnknown, prepAll, last, mk, leaseHosts, quotaSummary, alerts} = kd;
   const workSub = last
     ? `预计 ${tsNear(last.t1)} 跑完（剩 ${dur(last.t1 - now)}）`
@@ -1298,12 +1340,35 @@ function homeKpiBuildCards(kd) {
     : totalGpus > 0 ? `空 ${freeGpus}<small> / ${totalGpus} 卡</small>`
     : allHosts.length ? `${hostsUp}<small> / ${allHosts.length} 台在线</small>` : `0<small> 台主机</small>`;
   const uCompWarn = usePoolCompute ? poolSchedFree === 0 : (totalGpus > 0 && freeGpus === 0);
+  const {nextFreeTs, shareableCards, maxFreeVramMb} = poolAvail;
+  const shareGib = shareableCards > 0 && maxFreeVramMb != null && maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(maxFreeVramMb / 1024) : 0;
+  const nextShort = nextFreeTs ? `最快约 ${dur(nextFreeTs - now)}后空卡` : "";
+  const shareShort = shareGib > 0 ? `${shareableCards} 卡可拼（最高剩 ${shareGib}G）` : "";
   const uCompSub = usePoolCompute
-    ? `单机连空 ${poolMaxFree} 卡 · 全池排队 ${poolQueued}`
+    ? (poolSchedFree > 0
+      ? `单机连空 ${poolMaxFree} 卡 · 全池排队 ${poolQueued}`
+      : nextShort && shareShort ? `${nextShort} · ${shareShort}`
+      : nextShort ? `${nextShort} · 全池排队 ${poolQueued}`
+      : shareShort ? `${shareShort} · 全池排队 ${poolQueued}`
+      : `全池排队 ${poolQueued}`)
     : totalGpus > 0 ? `显存 ${vramPct ?? "—"}% · 算力 ${U.v != null ? U.big : "—"}`
     : (allHosts.length ? `无 GPU 主机 · 在线 ${hostsUp} 台` : "暂无可用主机");
+  const shareTipLine = shareGib > 0
+    ? `可拼卡余量：${shareableCards} 卡可拼，最高剩 ${floorGibText(maxFreeVramMb)} GiB`
+    : "可拼卡余量：暂无可拼";
   const uCompTip = usePoolCompute
-    ? `所属算力池可立跑 ${poolSchedFree} / ${poolTotalGpus} 卡，单机最大连空 ${poolMaxFree} 卡，全池排队 ${poolQueued}\n点击查看明细`
+    ? (poolSchedFree > 0
+      ? [
+        `所属算力池可立跑 ${poolSchedFree} / ${poolTotalGpus} 卡，单机最大连空 ${poolMaxFree} 卡，全池排队 ${poolQueued}`,
+        shareGib > 0 ? shareTipLine : "",
+        "点击查看明细",
+      ].filter(Boolean).join("\n")
+      : [
+        `所属算力池可立跑 0 / ${poolTotalGpus} 卡，全池排队 ${poolQueued}`,
+        `最快预计空卡：${nextFreeTs ? `${ts(nextFreeTs)}（约 ${dur(nextFreeTs - now)}后）` : "暂无推演"}`,
+        shareTipLine,
+        "点击查看明细",
+      ].join("\n"))
     : [totalGpus > 0 ? `空闲 ${freeGpus} / ${totalGpus} 张 GPU · 显存 ${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : `在线主机 ${hostsUp} / ${allHosts.length} 台`, U.v != null ? U.tip : "", "点击查看明细"].filter(Boolean).join("\n");
   cards.push({id: "compute", title: "可用算力", valHtml: uCompVal, valStyle: uCompWarn ? "color:var(--warn)" : "", subHtml: uCompSub, tip: uCompTip});
   cards.push({id: "work", title: "我的运行 / 排队", valHtml: `${jobs.length}<small> 跑</small> / ${waitTotal}<small> 等</small>`, subHtml: esc(workSub), tip: workTip});
@@ -1346,7 +1411,7 @@ function homeKpiCards(kd, curDrw) {
 }
 
 // 总览 KPI 右侧明细抽屉（#/kpi/<id>，复用站内唯一 drawer 框架；s 字段统一自动 esc 防 XSS）
-const kpiSumGrid = items => `<div class="kpi-sum">${items.map(x => `<div class="kpi-stat"><div class="ks-k">${esc(x.k)}</div><div class="ks-v num"${x.style ? ` style="${x.style}"` : ""}>${x.v}</div>${x.s ? `<div class="ks-s sm mut">${esc(x.s)}</div>` : ""}</div>`).join("")}</div>`;
+const kpiSumGrid = (items, cls = "") => `<div class="kpi-sum${cls ? ` ${cls}` : ""}">${items.map(x => `<div class="kpi-stat"${x.tip ? ` ${tip(x.tip)}` : ""}><div class="ks-k">${esc(x.k)}</div><div class="ks-v num"${x.style ? ` style="${x.style}"` : ""}>${x.v}</div>${x.s ? `<div class="ks-s sm mut">${esc(x.s)}</div>` : ""}</div>`).join("")}</div>`;
 
 function kpiLeaseListHtml(rows) {
   if (!rows.length) return `<div class="empty">当前没有带固定租期的主机。</div>`;
@@ -1356,15 +1421,43 @@ function kpiLeaseListHtml(rows) {
 }
 
 function kpiComputeDrawer(kd) {
-  const {selfView, allHosts, hostsUp, hostRows, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
-    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute} = kd;
+  const {selfView, now, allHosts, hostsUp, hostRows, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
+    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail} = kd;
+  const {nextFreeTs, shareableCards, maxFreeVramMb, poolDrainTs, poolDrainPrep, byPool} = poolAvail;
+  const shareGib = shareableCards > 0 && maxFreeVramMb != null && maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(maxFreeVramMb / 1024) : 0;
   const sub = usePoolCompute
-    ? `所属算力池可立跑 ${poolSchedFree}/${poolTotalGpus} 卡 · 单机连空 ${poolMaxFree} 卡`
+    ? (poolSchedFree > 0
+      ? `所属算力池可立跑 ${poolSchedFree}/${poolTotalGpus} 卡 · 单机连空 ${poolMaxFree} 卡`
+      : `所属算力池可立跑 0/${poolTotalGpus} 卡${nextFreeTs ? ` · 最快约 ${dur(nextFreeTs - now)}后空卡` : ""}${shareGib > 0 ? ` · ${shareableCards} 卡可拼` : ""}`)
     : `在线 ${hostsUp}/${allHosts.length} 台${totalGpus ? ` · 共 ${totalGpus} 张 GPU` : ""}`;
   const stats = usePoolCompute
     ? [
-      {k: "可立跑空卡", v: `${poolSchedFree}<small> / ${poolTotalGpus}</small>`, style: poolSchedFree === 0 ? "color:var(--warn)" : "", s: `单机连空 ${poolMaxFree} 卡`},
+      {k: "可立跑空卡", v: `${poolSchedFree}<small> / ${poolTotalGpus}</small>`, style: poolSchedFree === 0 ? "color:var(--warn)" : "", s: poolSchedFree > 0 ? `单机连空 ${poolMaxFree} 卡` : "当前整卡全满"},
+      {
+        k: "最快预计空卡",
+        v: poolSchedFree > 0 ? "此刻有空" : nextFreeTs ? tsNear(nextFreeTs) : "—",
+        s: poolSchedFree > 0 ? `已有 ${poolSchedFree} 卡可立跑` : nextFreeTs ? `约 ${dur(nextFreeTs - now)}后腾卡` : "暂无推演",
+        tip: poolSchedFree > 0
+          ? `当前所属算力池已有 ${poolSchedFree} 张整卡可直接开跑`
+          : nextFreeTs
+            ? `全池在线可调度忙卡中，预计最早于 ${ts(nextFreeTs)}（约 ${dur(nextFreeTs - now)}后）腾出整卡`
+            : "当前忙卡缺少有效结束推演，暂无法估算最快空卡时刻",
+      },
+      {
+        k: "可拼卡余量",
+        v: shareGib > 0 ? `${shareableCards}<small> 卡</small>` : "—",
+        s: shareGib > 0 ? `最高剩 ${floorGibText(maxFreeVramMb)} GiB` : "暂无可拼",
+        tip: shareGib > 0
+          ? `当前有 ${shareableCards} 张非独占在跑卡剩余显存 ≥ 4 GiB，最高单卡剩约 ${floorGibText(maxFreeVramMb)} GiB（不含独占卡、整机独占与留卡排空）`
+          : "当前无非独占、未锁卡且剩余显存 ≥ 4 GiB 的在跑卡",
+      },
       {k: "全池排队", v: `${poolQueued}<small> 个</small>`, s: `${pools.length} 个算力池`},
+      {
+        k: "全池推演清队参考",
+        v: poolDrainTs ? tsNear(poolDrainTs) : "—",
+        s: poolDrainTs ? `剩 ${dur(poolDrainTs - now)}${poolDrainPrep ? " · 另有待推演" : ""}` : poolDrainPrep ? PREP_END : "暂无队列推演",
+        tip: "仅反映所属算力池已推演队列的最晚结束时刻，用作拥挤度参考，不代表需等清空才能开跑",
+      },
       {k: "可见在线主机", v: `${hostsUp}<small> / ${allHosts.length}</small>`, s: totalGpus ? `显存 ${vramPct ?? "—"}%` : "无 GPU 主机"},
     ]
     : [
@@ -1373,15 +1466,26 @@ function kpiComputeDrawer(kd) {
       {k: "平均算力", v: U.v != null ? U.big : "—", s: U.v != null ? `${U.span || "利用率"}均值` : "暂无采样"},
       {k: "在线主机", v: `${hostsUp}<small> / ${allHosts.length}</small>`, s: "worker 在线台数"},
     ];
-  let body = kpiSumGrid(stats);
+  let body = kpiSumGrid(stats, usePoolCompute ? "k3" : "");
+  if (usePoolCompute) {
+    body += `<div class="kdrw-note sm mut">全池推演清队参考仅反映已推演队列最晚结束，不代表需等清空才能开跑；可拼卡余量仅计非独占、未锁卡且余量 ≥ 4 GiB 的在跑卡。</div>`;
+  }
   if (poolViews.length) {
     const pHtml = `<div class="kdrw-list">` + poolViews.map(({p, u}) => {
       const modeTag = p.exclusive ? `<span class="badge b-mute tag-sm">独占</span>` : `<span class="badge b-ok tag-sm">开放</span>`;
       const right = selfView
         ? `可立跑 <b>${u.schedFreeGpus}</b>/${u.totalGpus} 卡`
         : `空 <b>${u.freeGpus}</b>/${u.totalGpus} 卡${u.schedFreeGpus < u.freeGpus ? `（可调度 ${u.schedFreeGpus}）` : ""}`;
+      const pa = byPool.get(p.id);
+      const pShareGib = pa?.shareableCards > 0 && pa?.maxFreeVramMb != null && pa.maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(pa.maxFreeVramMb / 1024) : 0;
+      const pLead = !u.totalGpus ? "当前无在线 GPU"
+        : u.schedFreeGpus > 0 ? `单机连空 ${u.maxFree} 卡`
+        : [
+          pa?.nextFreeTs ? `最快约 ${dur(pa.nextFreeTs - now)}后空卡` : "",
+          pShareGib > 0 ? `${pa.shareableCards} 卡可拼（最高剩 ${pShareGib}G）` : "",
+        ].filter(Boolean).join(" · ") || "当前满载";
       const subParts = selfView
-        ? [u.totalGpus ? `单机连空 ${u.maxFree} 卡` : "当前无在线 GPU", u.hasStat ? `我的在用 ${gpuNum(u.myGpus)} 卡` : "", u.otherGpus > 0 ? `他人占用 ${gpuNum(u.otherGpus)} 卡` : "", `全池排队 ${u.poolQueued}`].filter(Boolean)
+        ? [pLead, u.hasStat ? `我的在用 ${gpuNum(u.myGpus)} 卡` : "", u.otherGpus > 0 ? `他人占用 ${gpuNum(u.otherGpus)} 卡` : "", `全池排队 ${u.poolQueued}`].filter(Boolean)
         : [`在线 ${p.online}/${p.total} 台`, `单机连空 ${u.maxFree} 卡`, `排队 ${u.poolQueued}`];
       return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><b>${esc(p.label || p.id)}</b>${modeTag}</span><span class="kdrw-val num">${right}</span></div>`
         + `<div class="kdrw-sub sm mut">${esc(subParts.join(" · "))}</div></div>`;

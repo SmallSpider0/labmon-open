@@ -165,7 +165,11 @@ export interface PoolItem {
   }[];
   gpu_models?: readonly {name: string; total_mb: number; count: number}[];
   max_card_free_mb?: number | null;
+  shareable_cards?: number;
+  shareable_max_free_mb?: number | null;
   next_free_ts?: number | null;
+  drain_ts?: number | null;
+  drain_prep?: boolean;
   util_24h?: number | null;
   util_24h_cov?: number;
   running: number;

@@ -589,15 +589,18 @@ def _free_gpu_count(st: dict, fl: dict | None = None) -> int:
     return free_n
 
 
-def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
-    """一台在线非 drain 主机所有可调度卡（含空闲卡与非独占拼卡）的最大单卡可用显存（MiB，向下取整，#1151）。
+SHAREABLE_MIN_MB = 4096  # 在跑可拼卡最低可分配显存门槛（4 GiB，与前端 POOL_SHARE_MIN_MB 同口径）
+
+
+def _host_sched_free_cards(st: dict, fl: dict | None = None) -> list[tuple[bool, int]]:
+    """列举一台在线非 drain 主机所有可调度卡的 (is_busy, avail_mb)（_card_sched_free_mb 与 _pool_card_free_stats 共用唯一实现，#1151/#1238）。
     与 _free_gpu_count 共用 _host_gpu_card_flags，优先采用 worker 权威记账 room.gpus（已扣减在跑任务显存记账、keep 与 vram_cap），
     并复用 worker.keepalive.ka_reclaim_vram 加回放行前可由 worker 停止的保活显存（受物理总显存扣 keep/unacct 与 vram_cap 封顶）；
-    排除整机独占、独占卡、已占 MPS 卡、留卡排空、owner/unacct 与卡住的保活；无法证实余量时保守跳过返回 None。"""
+    排除整机独占、独占卡、已占 MPS 卡、留卡排空、owner/unacct 与卡住的保活；在跑卡无法证实余量时保守跳过。"""
     fl = _host_gpu_card_flags(st) if fl is None else fl
     gs = fl["gs"]
     if not gs or fl["hold_all"] or fl["host_excl_run"]:
-        return None
+        return []
     hard_u, hard_idx = fl["hard_u"], fl["hard_idx"]
     busy_u, excl_u = fl["busy_u"], fl["excl_u"]
     room_raw = st.get("room")
@@ -620,7 +623,7 @@ def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
                 if mb is not None and mb > 0:
                     uu_p = str(proc["uuid"])
                     ka_nonrec[uu_p] = ka_nonrec.get(uu_p, 0.0) + mb
-    best: int | None = None
+    cards: list[tuple[bool, int]] = []
     for pos, g in enumerate(gs):
         if not isinstance(g, dict):
             continue
@@ -631,7 +634,7 @@ def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
         if _card_ka_stuck(g, pos, fl["gpu_busy"], fl["ka_stuck"]):
             continue
         is_busy = bool(uu and uu in busy_u)
-        if is_busy and (uu in excl_u or g.get("backend") == "mps"):
+        if is_busy and (uu in excl_u or g.get("backend") == "mps" or g.get("exclusive") or g.get("excl")):
             continue
         tot = _num_or_none(g.get("total"))
         cap_v = _num_or_none(room_cap.get(uu)) if (has_room and uu) else None
@@ -661,10 +664,14 @@ def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
             avail_f = max(0.0, eff_tot - max(0.0, keep_v or 0.0) - max(0.0, unacct_v or 0.0) - ka_nonrec.get(uu, 0.0))
         else:
             continue
-        avail = max(0, int(math.floor(avail_f)))
-        if best is None or avail > best:
-            best = avail
-    return best
+        cards.append((is_busy, max(0, int(math.floor(avail_f)))))
+    return cards
+
+
+def _card_sched_free_mb(st: dict, fl: dict | None = None) -> int | None:
+    """一台在线非 drain 主机所有可调度卡（含空闲卡与非独占拼卡）的最大单卡可用显存（MiB，向下取整，#1151）。"""
+    vals = [mb for _, mb in _host_sched_free_cards(st, fl=fl)]
+    return max(vals) if vals else None
 
 
 def _pool_gpu_models(pcfg: dict, by_host: dict[str, dict], hviews: list[dict]) -> list[dict]:
@@ -698,11 +705,17 @@ def _pool_gpu_models(pcfg: dict, by_host: dict[str, dict], hviews: list[dict]) -
     return rows
 
 
-def _pool_max_card_free_mb(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
-                           flags_by_host: dict[str, dict] | None = None) -> int | None:
-    """计算池内在线、未归还、非 drain 成员主机上可调度卡的最大单卡可用显存（MiB，#1151）。"""
+def _pool_card_free_stats(
+    pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
+    flags_by_host: dict[str, dict] | None = None,
+) -> tuple[int | None, int, int | None]:
+    """统计池内在线、未归还、非 drain 成员主机的单卡最大可用显存与在跑可拼卡余量（唯一实现，#1151/#1238）：
+    返回 (max_card_free_mb, shareable_cards, shareable_max_free_mb)；
+    复用 _host_sched_free_cards（含可回收保活显存），在跑可拼卡要求非独占/未锁卡且余量 >= SHAREABLE_MIN_MB（4 GiB）。"""
     sched_ids = {str(h["id"]) for h in hviews if h.get("online") and not h.get("returned") and not h.get("drain")}
-    best: int | None = None
+    best_all: int | None = None
+    share_n = 0
+    best_share: int | None = None
     for hid in pcfg.get("hosts") or []:
         hid_s = str(hid)
         if hid_s not in sched_ids:
@@ -710,10 +723,21 @@ def _pool_max_card_free_mb(pcfg: dict, by_host: dict[str, dict], hviews: list[di
         st = (by_host.get(hid_s) or {}).get("status")
         if not isinstance(st, dict):
             continue
-        v = _card_sched_free_mb(st, fl=flags_by_host.get(hid_s) if flags_by_host is not None else None)
-        if v is not None and (best is None or v > best):
-            best = v
-    return best
+        fl = flags_by_host.get(hid_s) if flags_by_host is not None else None
+        for is_busy, avail in _host_sched_free_cards(st, fl=fl):
+            if best_all is None or avail > best_all:
+                best_all = avail
+            if is_busy and avail >= SHAREABLE_MIN_MB:
+                share_n += 1
+                if best_share is None or avail > best_share:
+                    best_share = avail
+    return best_all, share_n, best_share
+
+
+def _pool_max_card_free_mb(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
+                           flags_by_host: dict[str, dict] | None = None) -> int | None:
+    """计算池内在线、未归还、非 drain 成员主机上可调度卡的最大单卡可用显存（MiB，#1151）。"""
+    return _pool_card_free_stats(pcfg, by_host, hviews, flags_by_host=flags_by_host)[0]
 
 
 def _build_host_eta_index(
@@ -864,6 +888,69 @@ def _pool_next_free_ts(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
             if ok and etas:
                 cands.append(max(etas))
     return int(math.ceil(min(cands))) if cands else None
+
+
+def _pool_drain_stats(
+    pid: str, pcfg: dict, by_host: dict[str, dict], hviews: list[dict], t: float,
+    *, regs: list[dict] | tuple[dict, ...] = (),
+) -> tuple[int | None, bool]:
+    """计算池级推演清队参考时刻与 prep 标记（唯一实现，#1238）：
+    合并 (1) 池内在线未归还成员主机的非 proxy、非 prep 推演车道（含本机直投与本机在跑，排除他池未认领积压）
+    与 (2) 经 _PoolQueueIndex + _pool_queue_plan 收集的完整未截断本池共享清单积压推演（含他人未认领共享队列与同盘代理推演机），
+    向上取整严格晚于 t；仅作明细抽屉整体拥挤度参考，零泄露他人项目或任务明细。"""
+    online_ids = {str(h["id"]) for h in hviews if h.get("online") and not h.get("returned")}
+    max_t1: float | None = None
+    drain_prep = False
+    for hid in pcfg.get("hosts") or []:
+        hid_s = str(hid)
+        if hid_s not in online_ids:
+            continue
+        st = (by_host.get(hid_s) or {}).get("status")
+        if not isinstance(st, dict):
+            continue
+        plan = st.get("plan")
+        lanes = plan.get("lanes") if isinstance(plan, dict) else None
+        for ln in (lanes if isinstance(lanes, list) else ()):
+            if not isinstance(ln, dict) or ln.get("proxy"):
+                continue
+            shared = ln.get("shared")
+            is_shared = bool(shared)
+            other_pool_shared = bool(shared and shared != pid)
+            if ln.get("prep"):
+                if not other_pool_shared:
+                    drain_prep = True
+                continue
+            jobs = ln.get("jobs")
+            if isinstance(jobs, list) and jobs:
+                for j in jobs:
+                    if not isinstance(j, dict) or U.job_is_hold(j):
+                        continue
+                    if is_shared and not j.get("run"):
+                        continue
+                    tv = _num_or_none(j.get("t1"))
+                    if tv is not None and tv > t and (max_t1 is None or tv > max_t1):
+                        max_t1 = tv
+            elif not is_shared:
+                ev = _num_or_none(ln.get("end"))
+                if ev is not None and ev > t and (max_t1 is None or ev > max_t1):
+                    max_t1 = ev
+    index = _PoolQueueIndex(pid, pcfg, list(regs), by_host)
+    ordered_consumers, plan_shared, _, _ = _pool_queue_plan(index, by_host)
+    prep_lanes: set[tuple[str, str]] = set()
+    for _, st in ordered_consumers:
+        for ln in (st.get("plan") or {}).get("lanes") or ():
+            if isinstance(ln, dict) and ln.get("shared") == pid and ln.get("prep"):
+                drain_prep = True
+                prep_lanes.add((str(ln.get("project") or ""), _list_pk(ln.get("root"), ln.get("queue"))))
+    for (p, pk, n), v in plan_shared.items():
+        if v.get("hold") or is_hold(n) or (p, pk) in prep_lanes:
+            continue
+        if index._is_skipped(p, pk, n) or index._pool_lane_held(p, pk):
+            continue
+        tv = v.get("t1")
+        if tv is not None and tv > t and (max_t1 is None or tv > max_t1):
+            max_t1 = tv
+    return (int(math.ceil(max_t1)) if max_t1 is not None else None), drain_prep
 
 
 def _pool_util_24h(pcfg: dict, by_host: dict[str, dict], hviews: list[dict]) -> tuple[float | None, int]:
@@ -2276,8 +2363,11 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             users_map=users_map, links=links, fcfg=fcfg, owner_cache=owner_cache,
         )
         gpu_models = _pool_gpu_models(pcfg, by_host, hviews)
-        max_card_free_mb = _pool_max_card_free_mb(pcfg, by_host, hviews, flags_by_host=flags_by_host)
+        max_card_free_mb, shareable_cards, shareable_max_free_mb = _pool_card_free_stats(
+            pcfg, by_host, hviews, flags_by_host=flags_by_host,
+        )
         next_free_ts = _pool_next_free_ts(pcfg, by_host, hviews, t, flags_by_host=flags_by_host) if gstats["sched_free_gpus"] == 0 else None
+        drain_ts, drain_prep = _pool_drain_stats(pid, pcfg, by_host, hviews, t, regs=regs)
         util_24h, util_24h_cov = _pool_util_24h(pcfg, by_host, hviews)
         out_pools.append({
             "id": pid,
@@ -2304,7 +2394,11 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "gpu_specs": gstats["gpu_specs"],
             "gpu_models": gpu_models,
             "max_card_free_mb": max_card_free_mb,
+            "shareable_cards": shareable_cards,
+            "shareable_max_free_mb": shareable_max_free_mb,
             "next_free_ts": next_free_ts,
+            "drain_ts": drain_ts,
+            "drain_prep": drain_prep,
             "util_24h": util_24h,
             "util_24h_cov": util_24h_cov,
             "running": sum(h["running"] for h in hviews if h["online"]),
@@ -2731,7 +2825,8 @@ _USER_POOL_KEYS: tuple[str, ...] = (
     "id", "host_id", "label", "exclusive", "auto_renew",
     "hosts", "online", "total", "gpus", "free_gpus", "sched_free_gpus",
     "max_free_gpus", "gpu_specs", "gpu_models", "max_card_free_mb",
-    "next_free_ts", "util_24h", "util_24h_cov", "running", "queued",
+    "shareable_cards", "shareable_max_free_mb",
+    "next_free_ts", "drain_ts", "drain_prep", "util_24h", "util_24h_cov", "running", "queued",
     "active_w", "total_w", "contended", "crank_n", "hl_h",
 )
 
