@@ -1067,14 +1067,22 @@ function syncAvatarFromSnap() {
     if (ACC.me) ACC.me = {...ACC.me, avatar_v: nextV};
   }
 }
-async function poll(signal) {
+let overviewReads = 0, grabPollPending = false;
+async function poll(signal, grabOnly = false) {
   if (TL.d && !signal) return;                            // 拖动期间跳过定时刷新，立即采集仍取回新数据
   const gen = D.generated, was = OFFLINE, me = ME, archived = JSON.stringify(D.archived);
   const myColab = JSON.stringify(D.my_colab ?? null), colabPools = JSON.stringify(D.colab_pools ?? null), avatars = JSON.stringify(D.avatars ?? null);
   const colabInvCnt = typeof D.colab_invitation_count === "number" ? D.colab_invitation_count : null;
   const repSum = JSON.stringify(D.reports_summary ?? null);
   const annSnap = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]);
+  const drawerProgress = colabDrawerProgress();
   let unchanged = false;
+  const deadline = grabOnly ? grabReadDeadline() : null;
+  if (deadline) {
+    signal = deadline.signal;
+    grabPollPending = true;
+  }
+  overviewReads++;
   try {
     const res = await etagFetch("overview.json", "overview.json", {signal});
     OFFLINE = pollNet(null);
@@ -1103,8 +1111,16 @@ async function poll(signal) {
       if (FKEEP) { if (D.generated < FKEEP.t) D.fleet = FKEEP.fleet; else FKEEP = null; }
     }
   } catch (e) { if (signal?.aborted) return; OFFLINE = pollNet(e, poll); }
-  mePushRefreshIfDue();
-  grabPollIfDue();
+  finally {
+    deadline?.clear();
+    overviewReads--;
+    if (grabOnly) grabPollPending = false;
+  }
+  if (CGRAB && !OFFLINE && drawerProgress !== colabDrawerProgress()) colabGrabLoad(CGRAB.pid, true);
+  if (!grabOnly) {
+    mePushRefreshIfDue();
+    grabPollIfDue();
+  }
   if (unchanged) {
     if (OFFLINE !== was || PENDING) render(false);
     return;
@@ -1138,7 +1154,8 @@ if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);
 if (LIVE && fops().op?.active) pollOps();
 if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                  // 平台操作途中刷新了页面：接着看进度
-if (LIVE) visPoll(poll, 15000);
+// 补读在途时跳过重叠的定时概览请求，保留用户操作后的主动刷新。
+if (LIVE) visPoll(() => { if (!grabPollPending) poll(); }, 15000);
 else setTimeout(() => location.reload(), 60000);
 let LAST_VP = homeViewportKind();
 window.addEventListener("resize", () => {

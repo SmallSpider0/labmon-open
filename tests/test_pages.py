@@ -1299,8 +1299,26 @@ class PreviewTest(SmallTest):
     def setUp(self):
         isolated(self, lan="on")
 
+    # 各组独立构建，避免全部预览累计占用一个 small 用例的时限。新增场景自动进基础组。
+    _projects = ("many", "overdue", "longq", "moved", "deps", "par10")
+    _pools = ("shared", "scale", "multigpu", "pool_timeline", "pool_backlog")
+    _hosts = ("ephemeral", "profiles", "grab", "colab", "colab_invite", "colab_auto_sync")
+
     def test_build_writes_pages_and_json(self):
-        for kind in preview.KINDS:
+        grouped = self._projects + self._pools + self._hosts
+        self._check_preview_files(k for k in preview.KINDS if k not in grouped)
+
+    def test_build_project_files(self):
+        self._check_preview_files(self._projects)
+
+    def test_build_pool_files(self):
+        self._check_preview_files(self._pools)
+
+    def test_build_host_files(self):
+        self._check_preview_files(self._hosts)
+
+    def _check_preview_files(self, kinds):
+        for kind in kinds:
             with self.subTest(kind), tempfile.TemporaryDirectory() as d:
                 ids = preview.build(Path(d), kind)
                 self.assertTrue(ids)

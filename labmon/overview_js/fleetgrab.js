@@ -39,12 +39,20 @@ const GRAB_TPL_LABEL = {
 
 const GRAB_FAIL_BACKOFF_MS = 15000;
 
+// etagFetch 在 api 返回后才解析响应体，截止计时需持续到整次读取结束。
+function grabReadDeadline() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  return {signal: ctrl.signal, clear: () => clearTimeout(timer)};
+}
+
 let GRAB = {
   data: null,
   at: 0,
   retryAfter: 0,
   offset: 0,
   loading: false,
+  pendingReload: false,
   busy: false,
   err: null,
   msg: null,
@@ -249,13 +257,32 @@ function grabCountdownText(v = grabView()) {
   return m > 0 ? `${m} 分 ${r < 10 ? "0" + r : r} 秒` : `${r} 秒`;
 }
 
+// 复用秒钟，按实际时间限次补读。到顶后保留计数，直到下一轮才重新计时。
+function grabFollowClock() {
+  const delays = [2, 3, 5, 8, 12, 12];
+  let attempt = 0, next = 0;
+  return (due = false, busy = false) => {
+    if (!due) { attempt = next = 0; return false; }
+    if (document.hidden || attempt >= delays.length) return false;
+    const now = Date.now();
+    if (!next) next = now + delays[attempt] * 1000;
+    if (busy || now < next) return false;
+    next = now + (delays[++attempt] || 0) * 1000;
+    return true;
+  };
+}
+const grabFollow = grabFollowClock();
+
 function grabClockSync() {
   const open = DKEY?.startsWith("grab:") && LIVE && (grabView()?.summary?.waiting || 0) > 0;
+  if (!open || grabCountdownSec() !== 0 || GRAB.retryAfter) grabFollow();
   if (open && !GRAB_CLOCK) {
     GRAB_CLOCK = setInterval(() => {
       const el = document.querySelector("[data-grab-cd]");
-      if (!el || !DKEY?.startsWith("grab:")) { grabClockStop(); return; }
+      if (!el || !LIVE || !DKEY?.startsWith("grab:") || grabCountdownSec() == null) { grabClockStop(); return; }
       el.textContent = "下次巡检：" + grabCountdownText();
+      const due = ME?.admin && grabCountdownSec() === 0 && Date.now() >= GRAB.retryAfter;
+      if (grabFollow(due, GRAB.loading)) return grabLoad(true, true);
     }, 1000);
   } else if (!open && GRAB_CLOCK) {
     grabClockStop();
@@ -263,10 +290,11 @@ function grabClockSync() {
 }
 
 function grabClockStop() {
+  grabFollow();
   if (GRAB_CLOCK) { clearInterval(GRAB_CLOCK); GRAB_CLOCK = null; }
 }
 
-function grabApplyView(data) {
+function grabApplyView(data, follow = false) {
   if (!data || typeof data !== "object") return;
   GRAB.data = data;
   GRAB.at = Date.now();
@@ -274,7 +302,8 @@ function grabApplyView(data) {
   if (typeof data.server_time === "number" && Number.isFinite(data.server_time)) {
     GRAB.offset = data.server_time - Date.now() / 1000;
   }
-  if (GWIZ?.open) {
+  // 到期补读不改向导草稿，也不连带触发预览。
+  if (!follow && GWIZ?.open) {
     if (!GWIZ.waitTouched) {
       const defH = grabCurSettings().default_wait_h;
       GWIZ.wait_h = defH === 0 ? 48 : defH;
@@ -317,16 +346,22 @@ function grabSyncEditWithView(data = grabView()) {
   E.stale = !!(taskStale || pollStale);
 }
 
-async function grabLoad(force = false) {
-  if (!LIVE || !ME?.admin || GRAB.loading) return;
+async function grabLoad(force = false, follow = false) {
+  if (!LIVE || !ME?.admin) return;
+  if (GRAB.loading) {
+    if (force) GRAB.pendingReload = true;
+    return;
+  }
   const nowMs = Date.now();
   if (!force && ((GRAB.retryAfter && nowMs < GRAB.retryAfter) || (GRAB.at && nowMs - GRAB.at < 25000))) return;
+  const deadline = grabReadDeadline();
   GRAB.loading = true;
+  GRAB.pendingReload = false;
   let changed = false;
   try {
-    const res = await etagFetch("fleet/grab.json", "fleet/grab.json", {retry: true});
+    const res = await etagFetch("fleet/grab.json", "fleet/grab.json", {retry: !follow, signal: deadline.signal});
     if (!res.notModified && res.body) {
-      grabApplyView(res.body);
+      grabApplyView(res.body, follow);
       changed = true;
     } else {
       GRAB.at = Date.now();
@@ -339,10 +374,13 @@ async function grabLoad(force = false) {
     GRAB.retryAfter = failAt + GRAB_FAIL_BACKOFF_MS;
     GRAB.err = "读取自动抢卡状态失败：" + (e.message || e);
     changed = true;
+  } finally {
+    deadline.clear();
+    GRAB.loading = false;
   }
-  GRAB.loading = false;
   if (changed) render(false);
   grabClockSync();
+  if (GRAB.pendingReload) grabLoad(true);
 }
 
 function grabPollIfDue() {
@@ -361,6 +399,7 @@ function grabPollIfDue() {
 }
 
 function grabLeave() {
+  GRAB.pendingReload = false;
   grabClockStop();
   GRAB.routeInit = null;
   if (!GRAB.edit?.busy) GRAB.edit = null;
