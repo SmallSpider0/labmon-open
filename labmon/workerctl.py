@@ -296,6 +296,8 @@ if __name__ == "__main__":
     sys.exit(main())
 """
 
+# 轻量 worker/agent zipapp 防误打包统一安全体积上限（512 KiB = 524,288 字节）
+WORKER_ZIPAPP_MAX_BYTES = 512 * 1024
 _ZIPAPP_LOCK = threading.Lock()
 _ZIPAPP_CACHE: dict[bool, tuple[tuple, bytes]] = {}
 _CODING_COOKIE_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)")

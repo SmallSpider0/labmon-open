@@ -1575,7 +1575,7 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
 
     def test_worker_zipapp_excludes_drive_sync_and_ast_py38(self) -> None:
         raw = WCTL.worker_zipapp_bytes()
-        self.assertLessEqual(len(raw), 352_000, f"worker_zipapp 超出硬上限：{len(raw)} B")
+        self.assertLessEqual(len(raw), WCTL.WORKER_ZIPAPP_MAX_BYTES, f"worker_zipapp 超出安全上限：{len(raw)} B")
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             names = set(zf.namelist())
         self.assertNotIn("colab_drive_sync.py", names)

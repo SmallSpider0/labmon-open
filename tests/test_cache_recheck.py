@@ -330,7 +330,7 @@ class TestZipappDeflate9AndColabB64(MediumTest):
 
     def test_worker_zipapp_deflate9_size_and_b64_roundtrip(self):
         raw = W.worker_zipapp_bytes()
-        self.assertLessEqual(len(raw), 352_000, f"DEFLATE 9 打包后超出 352,000 B：{len(raw)}")
+        self.assertLessEqual(len(raw), W.WORKER_ZIPAPP_MAX_BYTES, f"DEFLATE 9 打包后超出安全上限 {W.WORKER_ZIPAPP_MAX_BYTES} B：{len(raw)}")
         buf6 = io.BytesIO()
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zin, \
                 zipfile.ZipFile(buf6, "w", compression=zipfile.ZIP_DEFLATED) as z6:

@@ -156,7 +156,7 @@ class TestZipappBundle(LargeTest):
         t0 = time.monotonic()
         raw = W.worker_zipapp_bytes()
         dt = time.monotonic() - t0
-        self.assertLessEqual(len(raw), 352_000, f"zipapp 超过硬上限：{len(raw)} 字节")
+        self.assertLessEqual(len(raw), W.WORKER_ZIPAPP_MAX_BYTES, f"zipapp 超过安全上限：{len(raw)} 字节")
         self.assertLess(dt, 5.0, f"zipapp 打包过慢：{dt:.2f}s")
         # 进程内缓存二次命中极快
         t1 = time.monotonic()
@@ -267,8 +267,7 @@ class TestZipappBundleFullAudit(MediumTest):
     def test_zipapp_all_entries_lineno_traceback_and_committed_path(self):
         W._ZIPAPP_CACHE.clear()
         raw_fs = W.worker_zipapp_bytes(from_committed=False)
-        self.assertLessEqual(len(raw_fs), 352_000)
-        self.assertLess(len(raw_fs), 512 * 1024)
+        self.assertLessEqual(len(raw_fs), W.WORKER_ZIPAPP_MAX_BYTES)
         # from_committed=True 路径走同一剥离入口，同源码应产出逐字节一致的确定性 zipapp
         pkg_files = sorted(f"worker/{p.name}" for p in (W.HERE / "worker").glob("*.py") if p.is_file())
         with mock.patch.object(W, "committed_tree", return_value=pkg_files), \

@@ -807,7 +807,7 @@ class HeterogeneousPoolEndToEndTest(UnitBase, MediumTest):
         self.assertEqual(len(out), 56)
         self.assertLess(dt, 3.0, f"4+2+1 混池 56 任务推演耗时异常：{dt:.3f}s")
         zbytes = len(WCTL.worker_zipapp_bytes())
-        self.assertLess(zbytes, 512 * 1024, f"worker zipapp 超出 512 KiB 上限：{zbytes}")
+        self.assertLessEqual(zbytes, WCTL.WORKER_ZIPAPP_MAX_BYTES, f"worker zipapp 超出 512 KiB 安全上限：{zbytes}")
 
 
 class PreReviewSweepRegressionTest(UnitBase, SmallTest):
