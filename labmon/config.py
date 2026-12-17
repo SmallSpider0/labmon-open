@@ -181,40 +181,54 @@ def resolve_person_colors(
     existing_colors: Mapping[str, Any] | None = None,
     *,
     aliases: Mapping[str, str] | None = None,
+    visible_accounts: Iterable[str] = (),
     reserved_colors: Iterable[str] = (),
 ) -> dict[str, str]:
     """全站唯一无碰撞人员配色表算法（#1251）：
-    - 先对与查看者无关的全组规范基线人名池做确定性两阶段分配：
+    - 先对与查看者无关的全组规范基线人名池做确定性两阶段分配（base_people 为规范人员身份，绝不经 aliases 二次转义）：
       1) existing_colors（如共享盘 disk.colors）中的历史旧色板自动迁入新唯一 12 色，保留首个不冲突且不撞 reserved_colors（手填项目色）的合法高饱和色；
       2) 其余人按大小写不敏感字典序优先挑选 PALETTE 中未用且与已用/手填色感知色距 >= COLOR_NEAR_DE 的高对比色（12 人以内严格 0 碰撞）；
-    - aliases 可把账号名映射到绑定的规范人员名，使其共享同色且不双占槽位；
-    - 最终严格按 visible_people 白名单裁剪返回，绝不泄露任何不可见成员。"""
-    vis_set: set[str] = set()
-    for p in visible_people:
-        if isinstance(p, str):
-            s = p.strip()
-            if s:
-                vis_set.add(s)
-    if not vis_set:
+    - aliases 仅用于账号别名归并：若某账号名与已知规范人员名忽略大小写重名，规范人员名绝不被转义且在输出键中永远优先；
+    - visible_accounts 为明确来自账号字段的可见账号名，归并至绑定人员同色且绝不覆盖同名规范人员键；
+    - 最终严格按 visible_people ∪ visible_accounts 白名单裁剪返回，绝不泄露任何不可见成员。"""
+    vis_people = {s for p in visible_people if isinstance(p, str) and (s := p.strip())}
+    vis_accts = {s for a in visible_accounts if isinstance(a, str) and (s := a.strip())}
+    if not vis_people and not vis_accts:
         return {}
-    alias_cf: dict[str, str] = {}
+
+    raw_alias_cf: dict[str, str] = {}
     for k, v in (aliases or {}).items():
         if isinstance(k, str) and isinstance(v, str):
             ks, vs = k.strip(), v.strip()
             if ks and vs:
-                alias_cf[ks.casefold()] = vs
+                raw_alias_cf[ks.casefold()] = vs
 
-    def _canon_key(name: str) -> str:
-        return alias_cf.get(name.casefold(), name).casefold()
+    # 1. 建立规范人员池（base_people 与 aliases 目标人员均视为规范身份，绝不再次套用 aliases 转义）
+    canon_pool: dict[str, str] = {}
+    base_clean = sorted({s for x in base_people if isinstance(x, str) and (s := x.strip())}, key=lambda n: (n.casefold(), n))
+    for s in base_clean:
+        canon_pool.setdefault(s.casefold(), s)
+    for target in sorted(set(raw_alias_cf.values()), key=lambda n: (n.casefold(), n)):
+        canon_pool.setdefault(target.casefold(), target)
+    known_canon_cf = set(canon_pool.keys())
+    # 仅不与已知规范人员重名的别名可安全用于未显式标注身份的键
+    safe_alias_cf = {kcf: vs for kcf, vs in raw_alias_cf.items() if kcf not in known_canon_cf or kcf == vs.casefold()}
+
+    def _person_canon_key(name: str) -> str:
+        cf = name.casefold()
+        if cf in known_canon_cf:
+            return cf
+        return safe_alias_cf.get(cf, name).casefold()
+
+    for s in sorted(vis_people, key=lambda n: (n.casefold(), n)):
+        cf = s.casefold()
+        c = s if cf in known_canon_cf else safe_alias_cf.get(cf, s)
+        canon_pool.setdefault(c.casefold(), c)
+    for a in sorted(vis_accts, key=lambda n: (n.casefold(), n)):
+        target = raw_alias_cf.get(a.casefold(), a)
+        canon_pool.setdefault(target.casefold(), target)
 
     reserved_set = {c for raw in reserved_colors if (c := _vivid_hex_color(raw))}
-    canon_pool: dict[str, str] = {}
-    for src in (base_people, vis_set):
-        cleaned = sorted({s for x in src if isinstance(x, str) and (s := x.strip())}, key=lambda n: (n.casefold(), n))
-        for s in cleaned:
-            c = alias_cf.get(s.casefold(), s)
-            canon_pool.setdefault(c.casefold(), c)
-
     existing_by_cf: dict[str, str] = {}
     if isinstance(existing_colors, Mapping):
         items = sorted(
@@ -227,7 +241,7 @@ def resolve_person_colors(
                 if not col:
                     continue
                 kcf = k.casefold()
-                ccf = _canon_key(k)
+                ccf = _person_canon_key(k)
                 if (kcf != ccf) != is_alias_pass:
                     continue
                 existing_by_cf.setdefault(ccf, col)
@@ -255,10 +269,14 @@ def resolve_person_colors(
         used_colors.add(picked)
         counts[picked] = counts.get(picked, 0) + 1
 
-    return {
-        v: canon_color[_canon_key(v)]
-        for v in sorted(vis_set, key=lambda n: (n.casefold(), n))
-    }
+    # 规范人员键优先输出，明确账号键仅在键名不冲突时补充，绝不覆盖同名规范人员主色
+    out: dict[str, str] = {}
+    for v in sorted(vis_people, key=lambda n: (n.casefold(), n)):
+        out[v] = canon_color[_person_canon_key(v)]
+    for a in sorted(vis_accts, key=lambda n: (n.casefold(), n)):
+        if a not in out:
+            out[a] = canon_color[raw_alias_cf.get(a.casefold(), a).casefold()]
+    return {k: out[k] for k in sorted(out, key=lambda n: (n.casefold(), n))}
 
 
 def resolve_project_colors(
@@ -273,13 +291,15 @@ def resolve_project_colors(
     2) 未手填 color 且归属某成员的第 1 个活跃项目，直接继承该成员唯一主色 person_colors[person]（未与手填色撞色/近色时）；
     3) 同一成员第 2 个及以后默认色项目，或无主默认色项目，从唯一 12 色 PALETTE 优先挑选既不撞已用项目色、也不撞全部成员主色且 Lab ΔE >= COLOR_NEAR_DE 的高对比色；
     4) 历史非活跃项目迁出旧灰并保留于返回字典。"""
+    pcols_exact: dict[str, str] = {}
     pcols_cf: dict[str, str] = {}
     for name, raw in (person_colors or {}).items():
-        if isinstance(name, str) and name.strip():
+        if isinstance(name, str) and (ns := name.strip()):
             col = migrate_palette_color(raw)
             if col:
-                pcols_cf[name.strip().casefold()] = col
-    all_person_cols = set(pcols_cf.values())
+                pcols_exact[ns] = col
+                pcols_cf.setdefault(ns.casefold(), col)
+    all_person_cols = set(pcols_exact.values())
 
     active_rows: list[Mapping[str, Any]] = []
     seen_ids: set[str] = set()
@@ -315,8 +335,9 @@ def resolve_project_colors(
     for p in default_rows:
         pid = str(p["id"])
         raw_person = (project_people or {}).get(pid) or p.get("person")
-        pcf = raw_person.strip().casefold() if isinstance(raw_person, str) and raw_person.strip() else ""
-        pcol = pcols_cf.get(pcf) if pcf else None
+        ps = raw_person.strip() if isinstance(raw_person, str) and raw_person.strip() else ""
+        pcf = ps.casefold()
+        pcol = (pcols_exact.get(ps) or pcols_cf.get(pcf)) if ps else None
         if (
             pcol
             and pcf not in anchored_people

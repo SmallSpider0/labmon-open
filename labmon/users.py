@@ -3971,25 +3971,26 @@ def _collect_host_people(hosts: Any, target: set[str]) -> None:
                     _add_person_name(target, pos.get("behind_person"))
 
 
-def _collect_view_people(out: Mapping[str, Any]) -> set[str]:
-    """从已投影脱敏的视图响应中收集全部合法可见的白名单人名（绝不读取原始未裁剪快照）。"""
-    vis: set[str] = set()
-    _collect_host_people(out.get("hosts"), vis)
-    _collect_occ_people(out.get("occ"), vis)
+def _collect_view_people(out: Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    """从已投影脱敏的视图响应中分别收集合法可见的白名单规范人员名与账号名（绝不读取原始未裁剪快照，也不把规范人名与账号名混为一谈）。"""
+    vis_people: set[str] = set()
+    vis_accounts: set[str] = set()
+    _collect_host_people(out.get("hosts"), vis_people)
+    _collect_occ_people(out.get("occ"), vis_people)
     pmeta = out.get("proj_meta")
     if isinstance(pmeta, Mapping):
         for m in pmeta.values():
             if isinstance(m, Mapping):
-                _add_person_name(vis, m.get("person"))
+                _add_person_name(vis_people, m.get("person"))
     for acc_row in out.get("accounts") or ():
         if isinstance(acc_row, Mapping):
-            _add_person_name(vis, acc_row.get("person"))
-            _add_person_name(vis, acc_row.get("name"))
+            _add_person_name(vis_people, acc_row.get("person"))
+            _add_person_name(vis_accounts, acc_row.get("name"))
     sched_obj = out.get("sched")
     if isinstance(sched_obj, Mapping):
         for p in sched_obj.get("projects") or ():
             if isinstance(p, Mapping):
-                _add_person_name(vis, p.get("person"))
+                _add_person_name(vis_people, p.get("person"))
     pool_obj = out.get("pool")
     if isinstance(pool_obj, Mapping):
         for p in pool_obj.get("pools") or ():
@@ -3997,73 +3998,73 @@ def _collect_view_people(out: Mapping[str, Any]) -> set[str]:
                 continue
             for r in p.get("user_stats") or ():
                 if isinstance(r, Mapping):
-                    _add_person_name(vis, r.get("name"))
-                    _add_person_name(vis, r.get("user"))
+                    _add_person_name(vis_people, r.get("name"))
+                    _add_person_name(vis_accounts, r.get("user"))
             for m in p.get("members") or ():
-                _add_person_name(vis, m)
+                _add_person_name(vis_accounts, m)
             mw = p.get("member_weights")
             if isinstance(mw, Mapping):
                 for k in mw:
-                    _add_person_name(vis, k)
+                    _add_person_name(vis_accounts, k)
             q = p.get("queue")
             if isinstance(q, Mapping):
                 for w in q.get("items") or ():
                     if isinstance(w, Mapping):
-                        _add_person_name(vis, w.get("person"))
+                        _add_person_name(vis_people, w.get("person"))
                         pos = w.get("pos")
                         if isinstance(pos, Mapping):
-                            _add_person_name(vis, pos.get("behind_person"))
+                            _add_person_name(vis_people, pos.get("behind_person"))
     for cp in out.get("colab_pools") or ():
         if not isinstance(cp, Mapping):
             continue
-        _add_person_name(vis, cp.get("owner"))
+        _add_person_name(vis_accounts, cp.get("owner"))
         for m in cp.get("members") or ():
-            _add_person_name(vis, m)
+            _add_person_name(vis_accounts, m)
         for ms in cp.get("member_stats") or ():
             if isinstance(ms, Mapping):
-                _add_person_name(vis, ms.get("user"))
+                _add_person_name(vis_accounts, ms.get("user"))
         cmw = cp.get("member_weights")
         if isinstance(cmw, Mapping):
             for k in cmw:
-                _add_person_name(vis, k)
+                _add_person_name(vis_accounts, k)
         ds = cp.get("drive_summary")
         if isinstance(ds, Mapping):
             for u in ds.get("by_user") or ():
                 if isinstance(u, Mapping):
-                    _add_person_name(vis, u.get("name"))
-                    _add_person_name(vis, u.get("user"))
+                    _add_person_name(vis_accounts, u.get("user"))
+                    _add_person_name(vis_accounts, u.get("name"))
     dk = out.get("disk")
     if isinstance(dk, Mapping):
-        _add_person_name(vis, dk.get("person"))
+        _add_person_name(vis_people, dk.get("person"))
         for o in dk.get("owners") or ():
             if isinstance(o, Mapping) and o.get("person") and not o.get("public"):
-                _add_person_name(vis, o.get("name"))
+                _add_person_name(vis_people, o.get("name"))
         for bp in dk.get("by_person") or ():
             if isinstance(bp, Mapping):
-                _add_person_name(vis, bp.get("name"))
+                _add_person_name(vis_people, bp.get("name"))
         dk_cols = dk.get("colors")
         if isinstance(dk_cols, Mapping):
             for k in dk_cols:
-                _add_person_name(vis, k)
+                _add_person_name(vis_people, k)
     fl = out.get("fleet")
     if isinstance(fl, Mapping):
         for s in fl.get("servers") or ():
             if isinstance(s, Mapping):
-                _add_person_name(vis, s.get("holder"))
+                _add_person_name(vis_people, s.get("holder"))
                 b = s.get("borrow")
                 if isinstance(b, Mapping):
-                    _add_person_name(vis, b.get("by"))
+                    _add_person_name(vis_people, b.get("by"))
         fl_people = fl.get("people")
         if isinstance(fl_people, list):
             for fp in fl_people:
                 if isinstance(fp, Mapping):
-                    _add_person_name(vis, fp.get("name"))
+                    _add_person_name(vis_people, fp.get("name"))
                 else:
-                    _add_person_name(vis, fp)
+                    _add_person_name(vis_people, fp)
         elif isinstance(fl_people, Mapping):
             for k in fl_people:
-                _add_person_name(vis, k)
-    return vis
+                _add_person_name(vis_people, k)
+    return vis_people, vis_accounts
 
 
 def _base_people_context(
@@ -4092,6 +4093,7 @@ def _base_people_context(
             aliases[acct] = person
         else:
             _add_person_name(base, acct)
+    alias_cf = {k.casefold(): v for k, v in aliases.items()}
     existing: Mapping[str, Any] | None = disk_colors if isinstance(disk_colors, Mapping) else None
     if isinstance(existing, Mapping):
         for k in existing:
@@ -4109,8 +4111,12 @@ def _base_people_context(
                 mc = p.get("color")
                 if isinstance(mc, str) and mc.strip():
                     reserved.append(mc.strip())
-        for name in _collect_view_people(snap):
+        snap_people, snap_accounts = _collect_view_people(snap)
+        for name in snap_people:
             _add_person_name(base, name)
+        for acct in snap_accounts:
+            target = alias_cf.get(acct.casefold(), acct)
+            _add_person_name(base, target)
     return base, aliases, existing, reserved
 
 
@@ -4128,13 +4134,21 @@ def resolve_all_person_colors(
     return resolve_person_colors(base, base, existing_colors=existing, aliases=aliases, reserved_colors=reserved)
 
 
-def _build_person_colors(snap: Mapping[str, Any] | None, visible_people: Iterable[str]) -> dict[str, str]:
-    """基于全组稳定基线池计算无碰撞人员配色，并严格按 visible_people 白名单裁剪返回（零泄露）。"""
-    vis = {s for p in visible_people if isinstance(p, str) and (s := p.strip()) and s not in ("公共", "*", "其他成员", "他人", "其他/已退池")}
-    if not vis:
+def _build_person_colors(
+    snap: Mapping[str, Any] | None,
+    visible_people: Iterable[str],
+    visible_accounts: Iterable[str] = (),
+) -> dict[str, str]:
+    """基于全组稳定基线池计算无碰撞人员配色，并严格按 visible_people / visible_accounts 白名单裁剪返回（零泄露）。"""
+    skip = ("公共", "*", "其他成员", "他人", "其他/已退池")
+    vis_p = {s for p in visible_people if isinstance(p, str) and (s := p.strip()) and s not in skip}
+    vis_a = {s for a in visible_accounts if isinstance(a, str) and (s := a.strip()) and s not in skip}
+    if not vis_p and not vis_a:
         return {}
     base, aliases, existing, reserved = _base_people_context(snap)
-    return resolve_person_colors(base, vis, existing_colors=existing, aliases=aliases, reserved_colors=reserved)
+    return resolve_person_colors(
+        base, vis_p, existing_colors=existing, aliases=aliases, visible_accounts=vis_a, reserved_colors=reserved,
+    )
 
 
 def _sync_view_disk_colors(out: dict[str, Any], pcols: Mapping[str, str]) -> None:
@@ -4150,14 +4164,15 @@ def _sync_view_disk_colors(out: dict[str, Any], pcols: Mapping[str, str]) -> Non
 def _attach_series_person_colors(snap: Mapping[str, Any] | None, res: dict | None) -> dict | None:
     if not isinstance(res, dict):
         return res
-    vis: set[str] = set()
+    vis_p: set[str] = set()
+    vis_a: set[str] = set()
     usage = res.get("usage")
     if isinstance(usage, Mapping):
         for m in usage.get("members") or ():
             if isinstance(m, Mapping) and not m.get("other"):
-                _add_person_name(vis, m.get("label"))
-                _add_person_name(vis, m.get("key"))
-    res["person_colors"] = _build_person_colors(snap, vis)
+                _add_person_name(vis_p, m.get("label"))
+                _add_person_name(vis_a, m.get("key"))
+    res["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
     return res
 
 
@@ -4660,7 +4675,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["colab_invitation_count"] = len(CLP.invitations(who))
         out["reports_summary"] = rep_summary
         out = attach_history(out, who)
-        out["person_colors"] = _build_person_colors(snap, _collect_view_people(out))
+        vis_p, vis_a = _collect_view_people(out)
+        out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
         _sync_view_disk_colors(out, out["person_colors"])
         return out
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
@@ -4725,7 +4741,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["colab_invitation_count"] = len(CLP.invitations(who))
     out["reports_summary"] = rep_summary
     out = attach_history(out, who)
-    out["person_colors"] = _build_person_colors(snap, _collect_view_people(out))
+    vis_p, vis_a = _collect_view_people(out)
+    out["person_colors"] = _build_person_colors(snap, vis_p, vis_a)
     _sync_view_disk_colors(out, out["person_colors"])
     return out
 

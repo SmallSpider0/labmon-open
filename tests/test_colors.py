@@ -104,6 +104,36 @@ class TestColors(SmallTest):
             for j in range(i + 1, len(all_active)):
                 self.assertGreaterEqual(K.color_lab_distance(c1, all_active[j]), K.COLOR_NEAR_DE)
 
+    def test_resolve_person_colors_canonical_person_never_aliased_to_other(self) -> None:
+        # PR #1256 R1 Codex P2 回归：规范人员 Alice 与另一人账号 alice->Bob 忽略大小写重名时，绝不可把 Alice 转义成 Bob
+        aliases = {"alice": "Bob", "other": "Alice"}
+        pair = K.resolve_person_colors(["Alice", "Bob"], ["Alice", "Bob"], aliases=aliases)
+        self.assertEqual(set(pair), {"Alice", "Bob"})
+        self.assertNotEqual(pair["Alice"], pair["Bob"])
+        # 共享盘 existing_colors["Alice"] 归规范人员 Alice，绝不误归给 Bob
+        with_disk = K.resolve_person_colors(
+            ["Alice", "Bob"], ["Alice", "Bob"], existing_colors={"Alice": "#139C6E"},
+            aliases=aliases, visible_accounts=["alice", "other"],
+        )
+        self.assertEqual(with_disk["Alice"], "#139C6E")
+        self.assertNotEqual(with_disk["Bob"], "#139C6E")
+        self.assertEqual(with_disk["other"], with_disk["Alice"])
+        self.assertEqual(with_disk["alice"], with_disk["Bob"])
+        # 极端同名（规范人员就是全小写 alice，账号 alice 绑 Bob）：规范人员键永远优先，绝不被同名账号覆盖
+        exact_same = K.resolve_person_colors(
+            ["alice", "Bob"], ["alice", "Bob"], aliases={"alice": "Bob", "other": "alice"},
+            visible_accounts=["alice", "other"],
+        )
+        self.assertNotEqual(exact_same["alice"], exact_same["Bob"])
+        self.assertEqual(exact_same["other"], exact_same["alice"])
+        # 同模式核查 resolve_project_colors：精确键 Alice 优先，不被小写账号键 alice 覆盖
+        proj_res = K.resolve_project_colors(
+            [{"id": "p_alice", "color": None}],
+            {"Alice": with_disk["Alice"], "alice": with_disk["alice"]},
+            project_people={"p_alice": "Alice"},
+        )
+        self.assertEqual(proj_res["p_alice"], with_disk["Alice"])
+
     def test_validate_project_color_valid_and_reject_gray(self) -> None:
         self.assertEqual(K.validate_project_color("#1d9e75"), "#1D9E75")
         self.assertEqual(K.validate_project_color("  #2563eb "), "#2563EB")

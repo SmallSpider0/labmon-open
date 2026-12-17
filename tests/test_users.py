@@ -3891,6 +3891,48 @@ class CollaborationViewTest(UsersBase, SmallTest):
         self.assertNotIn("GhostX", ev_view["person_colors"])
         self.assertNotIn("sec-", json.dumps(ev_view))
 
+    def test_person_colors_account_colliding_with_other_person_name(self):
+        from labmon import config as CF, fleet as F
+        # PR #1256 R1 Codex P2 上游集成回归：账号 alice 绑定 Bob、账号 other 绑定 Alice
+        all_users = {
+            "amy": {"role": "user", "fleet_person": "Amy"},
+            "boss": {"role": "admin", "fleet_person": "Boss"},
+            "alice": {"role": "user", "fleet_person": "Bob"},
+            "other": {"role": "user", "fleet_person": "Alice"},
+        }
+        owner_map = {"mine": "amy", "sec-alice-p": "other", "sec-bob-p": "alice"}
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": all_users}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owner_map.get(p)))
+        self.enterContext(mock.patch.object(F, "registered_people", return_value={"Amy": {}, "Boss": {}, "Alice": {}, "Bob": {}}))
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["node"], "active_hosts": ["node"],
+                     "members": ["amy", "alice", "other"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        self.enterContext(mock.patch.object(CF, "pools", return_value=pm))
+        snap = self.snapshot({"running": [
+            {**self.job, "project": "sec-alice-p", "name": "sec-ja"},
+            {**self.job, "project": "sec-bob-p", "name": "sec-jb"},
+        ]})
+        snap["hosts"][0]["pool_id"] = "p1"
+        snap["disk"] = {"colors": {"Alice": "#139C6E"}, "owners": [{"name": "Alice", "person": True, "b": 1}]}
+        snap["pool"] = {"pools": [{
+            "id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": [{"id": "node", "online": True}],
+            "members": ["amy", "alice", "other"],
+            "user_stats": [
+                {"user": "amy", "name": "Amy", "gpus": 0, "running": 0, "queued": 0, "active": False},
+                {"user": "other", "name": "Alice", "gpus": 1, "running": 1, "queued": 0, "active": True},
+                {"user": "alice", "name": "Bob", "gpus": 1, "running": 1, "queued": 0, "active": True},
+            ],
+        }]}
+        boss = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "adm-k")
+        uv = U.view(self.who, snap, self.acc)
+        av = U.view(boss, snap)
+        self.assertEqual(uv["person_colors"]["Alice"], "#139C6E")
+        self.assertEqual(av["person_colors"]["Alice"], "#139C6E")
+        self.assertEqual(uv["person_colors"]["Bob"], av["person_colors"]["Bob"])
+        self.assertNotEqual(uv["person_colors"]["Alice"], uv["person_colors"]["Bob"])
+        self.assertEqual(av["person_colors"]["other"], av["person_colors"]["Alice"])
+        self.assertEqual(av["person_colors"]["alice"], av["person_colors"]["Bob"])
+        self.assertEqual(av["disk"]["colors"]["Alice"], "#139C6E")
+
 
 if __name__ == "__main__":
     unittest.main()
