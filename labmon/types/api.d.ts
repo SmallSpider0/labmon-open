@@ -32,6 +32,7 @@ interface WorkerJob {
   person?: string | null;
   t1?: number;
   prog_pct?: number;
+  prog_steps?: readonly [number, number];
   t0?: number | null;
   run?: boolean;
   pos?: {
@@ -64,6 +65,7 @@ export interface HostEntry extends HostDisplay {
     running?: readonly WorkerJob[];
     external?: readonly WorkerJob[];
     waiting?: readonly (WorkerJob & {state?: string; why?: string})[];
+    gpu_procs?: readonly {uuid?: string; mb?: number; owner?: string; person?: string | null; job?: string; project?: string; pid?: number; hpid?: number; comm?: string; ka?: boolean; t0?: number}[];
   } | null;
 }
 

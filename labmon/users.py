@@ -2002,9 +2002,18 @@ class _RunTimes:
         return self.starts.get((*pn, row.get("t0")), self.unique.get(pn, row.get("t1")))
 
 
+def _norm_prog_num(v: int | float) -> int | float:
+    """规范化进度纯数值：整数保持 int，有限小数保留合理精度，绝不透出字符串或布尔。"""
+    if type(v) is int:
+        return v
+    fv = float(v)
+    return int(fv) if fv.is_integer() else round(fv, 4)
+
+
 def _anon_job(j: dict, person=None, eta=None) -> dict:
-    """将非本人项目的 running/external 条目脱敏为匿名资源占位（#442）：
-    保留卡位、资源用量、记账（含显存让出时刻 vrel）、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
+    """将非本人项目的 running/external 条目脱敏为匿名资源占位（#442/#1187/#1235）：
+    保留卡位、资源用量、记账（含显存让出时刻 vrel）、起跑时刻、纯数值进度（prog_steps/prog_pct）与独占/占位标记，
+    彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 与 prog 文本/单位等明细。"""
     u = j["use"] if isinstance(j.get("use"), dict) else {}
     clean_u = {k: u[k] for k in _ANON_USE_KEYS if _fin(u.get(k))}
     gpus = list(j.get("gpus") or [])
@@ -2034,6 +2043,8 @@ def _anon_job(j: dict, person=None, eta=None) -> dict:
         done, total = progress[:2]
         if _fin(done) and _fin(total) and total > 0:
             out["prog_pct"] = int(min(1, max(0, done / total)) * 100 + 0.5)
+            if done >= 0:
+                out["prog_steps"] = [_norm_prog_num(done), _norm_prog_num(total)]
     return out
 
 
@@ -3094,10 +3105,17 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     _clean_restricted_fields(nh, own_set, admin=admin)
     if not isinstance(st, dict):
         return cast(HostView, nh)
+    people_res = people or _ProjectPeople({})
     _clean_restricted_jobs(nst, st, own_set, own_run_names, own_all_names, raw_run, raw_ext, vis_hosts, vis_pools,
-                           people or _ProjectPeople({}), h.get("id"), times or _RunTimes(st))
+                           people_res, h.get("id"), times or _RunTimes(st))
     _clean_restricted_resources(nst, st, own_set)
     if isinstance(st.get("gpu_procs"), list):
+        other_jobs_all = [j for j in raw_run + raw_ext if j.get("project") not in own_set]
+        other_by_pid = {j["pid"]: j for j in other_jobs_all if j.get("pid") is not None}
+        other_by_name: dict[str, list[dict]] = {}
+        for j in other_jobs_all:
+            if j.get("name"):
+                other_by_name.setdefault(j["name"], []).append(j)
         clean_gp = []
         for p in st["gpu_procs"]:
             if not isinstance(p, dict):
@@ -3114,7 +3132,16 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
                 if is_own:
                     clean_gp.append(p)
                 else:
-                    clean_gp.append({"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other_job"})
+                    matched_j = other_by_pid.get(p.get("pid")) if p.get("pid") is not None else None
+                    if matched_j is None and not proj and jname and len(other_by_name.get(jname) or ()) == 1:
+                        matched_j = other_by_name[jname][0]
+                    gp_proj = proj or (matched_j.get("project") if matched_j else None)
+                    gp_shared = matched_j.get("shared") if matched_j else None
+                    gp_person = people_res.person(gp_proj, h.get("id"), gp_shared) if gp_proj else None
+                    item = {"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other_job"}
+                    if gp_person:
+                        item["person"] = gp_person
+                    clean_gp.append(item)
             else:
                 item = {"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other"}
                 if p.get("ka"):
@@ -3140,8 +3167,8 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
 
 def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, people=None, times=None,
               keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None) -> dict:
-    """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
-    - keep_others=False（普通用户缺省）：本人项目条目原样保留；非本人项目条目仅保留时间区间、卡位与状态供时间线画占位，
+    """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550/#1187/#1235，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
+    - keep_others=False（普通用户缺省）：本人项目条目原样保留；非本人项目条目保留时间区间、卡位、状态与协作可见成员名 person（无法解析时为 None），
       将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。
     - keep_others=True 或集合（仅命中的公共/算力池主机）：保留各人各项目的真实色块、项目名与任务名；未命中的他人个人共享机继续脱敏。
     since 非空时裁剪掉已结束且 t1 < since 的历史条目，始终保留在跑（run）、推演（plan）与无 t1 的条目。"""
@@ -3954,6 +3981,9 @@ class _ProjectPeople:
 
     def __init__(self, snap: dict, pool_map: dict | None = None):
         self.projects = {p["id"]: p for p in snap.get("projects") or [] if isinstance(p, dict) and p.get("id")}
+        for p in snap.get("archived") or ():
+            if isinstance(p, dict) and p.get("id"):
+                self.projects.setdefault(p["id"], p)
         self.sched = {p["id"]: p["person"] for p in (snap.get("sched") or {}).get("projects") or []
                       if isinstance(p, dict) and p.get("id") and p.get("person")}
         self.users = _read()["users"]

@@ -239,8 +239,10 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     orig_cmem = snap.get("_colab_members")
     orig_gemail = snap.get("_google_email")
     orig_qlogs = snap.get("_queue_logs")
+    raw_snap = snap
     with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
         acc = U.access(ident, snap) if ident.role != "admin" else None
+        ev_people = U._ProjectPeople(raw_snap, pm_mock) if ident.role != "admin" else None
         snap, me = U.view(ident, snap, acc), U.me(ident, entry)
         listing = U.listing(directory=True) if ident.role == "admin" else None
         if listing is not None:
@@ -348,7 +350,7 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             (out / "api" / "pools" / "options.json").write_text(json.dumps(_preview_pool_options(kind, snap, listing), ensure_ascii=False), encoding="utf-8")
     (out / "login.html").write_text(C.render_page("login.html", {"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
                                                                  "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
-    return snap, me, acc
+    return snap, me, acc, ev_people
 
 
 def _write_fleet_people(out: Path, snap: dict) -> None:
@@ -367,7 +369,7 @@ def _write_fleet_people(out: Path, snap: dict) -> None:
             (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False), encoding="utf-8")
 
 
-def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None) -> list[str]:
+def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None, occ_people=None) -> list[str]:
     """渲染各项目页 HTML、snapshot.json 与 events.json，返回本人项目 id 列表（管理员预览另写出 proj_meta 中的成员项目页供调度表点击验收，#1142）。"""
     import re
     from labmon import users as U
@@ -389,7 +391,7 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
         (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
         ev_data = ev()
         if own_projs is not None:
-            ev_data = {**ev_data, "occ": U.clean_occ(ev_data.get("occ"), own_projs)}
+            ev_data = {**ev_data, "occ": U.clean_occ(ev_data.get("occ"), own_projs, people=occ_people)}
         (d / "events.json").write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
         written.add(pid)
 
@@ -417,9 +419,9 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     ov, pj, rec, ev = (getattr(S, n) for n in KINDS[kind])
     snap = ov()
     out.mkdir(parents=True, exist_ok=True)
-    me, acc = None, None
+    me, acc, ev_people = None, None, None
     if who:
-        snap, me, acc = _write_who_assets(out, kind, snap, who, C, S)
+        snap, me, acc, ev_people = _write_who_assets(out, kind, snap, who, C, S)
     if not who or who[0].role == "admin":
         _write_fleet_people(out, snap)
         gv = ((snap.get("fleet") or {}).get("ops") or {}).get("grab_view")
@@ -495,7 +497,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         qdir = out / "api" / "queue"
         qdir.mkdir(parents=True, exist_ok=True)
         (qdir / "logs.json").write_text(json.dumps(qlogs, ensure_ascii=False), encoding="utf-8")
-    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs)
+    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs, occ_people=ev_people)
 
 
 class Handler(SimpleHTTPRequestHandler):

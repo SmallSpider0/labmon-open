@@ -2749,4 +2749,87 @@ module.exports = function register(ctx) {
       "by_person 他人条目必须严格只读，绝不可点开目录抽屉或作为 owner 目录：" + bpBlock);
     has(diskHtml, "owner_dir", "本人目录明细仍按原样展示");
   });
+
+  t("overview", "#1235 普通用户全站他人占用成员稳定配色与在跑明文进度 done/total", () => {
+    const S = clone(OVUP);
+    const h0 = S.hosts[0];
+    const g0 = h0.status.info.gpus[0], g1 = h0.status.info.gpus[1] || {i: 1, uuid: "GPU-1235-1", name: "SimGPU-48G", used: 12000, total: 49152, util: 40};
+    h0.status.info.gpus = [g0, g1];
+    h0.status.running = [
+      {other: true, person: "Bob", project: null, name: null, kind: "queue", gpus: [g0.uuid], gpu_n: 1,
+        t0: NOW - 1800, t1: NOW + 1800, prog_steps: [150, 300], prog_pct: 50, hold: false,
+        use: {vram: 10240, vram_by: {[g0.uuid]: 10240}, ram: 12, cores: 6}, acct: {ram: 16, cpu: 8, vram: 12288}},
+      {other: true, person: "Carol", project: null, name: null, kind: "queue", gpus: [g1.uuid], gpu_n: 1,
+        t0: NOW - 900, t1: NOW + 2700, prog_pct: 42, hold: false,
+        use: {vram: 6144, vram_by: {[g1.uuid]: 6144}, ram: 8, cores: 4}, acct: {ram: 8, cpu: 4, vram: 6144}},
+      {other: true, person: null, project: null, name: null, kind: "queue", gpus: [], gpu_n: 0,
+        t0: NOW - 600, t1: NOW + 1200, hold: false, use: {ram: 2, cores: 1}},
+    ];
+    h0.status.gpu_procs = [
+      {uuid: g0.uuid, mb: 10240, owner: "other_job", person: "Bob"},
+      {uuid: g1.uuid, mb: 6144, owner: "other_job", person: "Carol"},
+      {uuid: g0.uuid, mb: 2048, owner: "other"},
+    ];
+    h0.status.waiting = [
+      {other: true, person: "Bob", project: null, name: null, gpu_n: 1, pos: {n: 1}, state: "vram", since: NOW - 300},
+      {other: true, person: null, project: null, name: null, gpu_n: 1, pos: {n: 2}, state: "vram", since: NOW - 100},
+    ];
+    S.occ[h0.id] = [
+      {other: true, person: "Bob", p: null, n: "他人占用", lane: null, st: "done", g: [0], t0: NOW - 5400, t1: NOW - 2400},
+      {other: true, person: "Bob", p: null, n: "他人占用", lane: null, st: "run", g: [0], t0: NOW - 1800, t1: NOW + 1800},
+      {other: true, person: "Carol", p: null, n: "他人占用", lane: null, st: "plan", g: [1], t0: NOW + 300, t1: NOW + 3600},
+      {other: true, person: null, p: null, n: "他人占用", lane: null, st: "done", g: [1], t0: NOW - 3600, t1: NOW - 1800},
+    ];
+    const U = accCtx(S, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
+    const bobCol = run(U, `personColor("Bob")`), carolCol = run(U, `personColor("Carol")`);
+    ok(bobCol.startsWith("#") && carolCol.startsWith("#"), "personColor 应返回确定性色板色：" + bobCol + "," + carolCol);
+    ok(run(U, `personColor("Bob") === poolMemColor("Bob")`), "personColor 与 poolMemColor 应为同一实现");
+
+    // 1) 总览时间线、顶部图例与主机行小卡格
+    const homeHtml = page(U, "#/");
+    clean(homeHtml, "#1235 普通用户总览");
+    const tlSvg = el(U, "tlbox").innerHTML;
+    const tlLeg = el(U, "tllegend").innerHTML;
+    has(tlSvg, `fill="${bobCol}"`, "时间线中 Bob 的历史与在跑条应按成员色实色绘制");
+    has(tlSvg, `fill="${carolCol}"`, "时间线中 Carol 的排队条应按成员色绘制");
+    has(tlSvg, 'fill="url(#hatch)"', "无 person 的真正匿名占用仍应保留灰斜纹");
+    has(tlLeg, `background:${bobCol}`, "时间线图例应展示 Bob 成员色圆点");
+    has(tlLeg, `background:${carolCol}`, "时间线图例应展示 Carol 成员色圆点");
+    has(tlLeg, "tl-oth-leg", "存在无名匿名占用时图例仍展示灰斜纹他人占用");
+    has(homeHtml, `st-other_proj" style="--sc:${bobCol}"`, "总览主机行小卡格应按 Bob 成员色着色");
+    has(homeHtml, "[Bob]", "总览主机行逐卡提示应展示队友名而非写死他人占用");
+
+    // 2) 运行中明文进度 150/300 + 成员色进度条 + 缺 prog_steps 回落 prog_pct% + 排队成员色点
+    has(homeHtml, `style="background:${bobCol}"></span> <span>Bob</span>`, "projCell 应以成员色圆点渲染 Bob");
+    has(homeHtml, ">150/300</span>", "运行中表他人带 prog_steps 时应直接展示明文 150/300");
+    has(homeHtml, `background:${bobCol}`, "Bob 的在跑进度条应填充 Bob 成员色");
+    has(homeHtml, ">42%</span>", "缺 prog_steps 时应回落 prog_pct% 展示");
+    has(homeHtml, `style="background:${bobCol}"></span><span>Bob · 排队</span>`, "排队表应以成员色圆点渲染 Bob");
+
+    // 3) 主机页显存 / 内存 / CPU 分段条与底部图例
+    const hostHtml = page(U, `#/host/${h0.id}`);
+    clean(hostHtml, "#1235 普通用户主机页资源条");
+    const hostTips = tips(hostHtml);
+    has(hostTips, "Bob · 10.0 GiB", "显存分段条悬停应写明 Bob · 用量");
+    has(hostTips, "Carol · 6.0 GiB", "显存分段条悬停应写明 Carol · 用量");
+    has(hostTips, "Bob · 12.0 GiB", "内存分段条悬停应写明 Bob · 用量");
+    has(hostTips, "Bob · 6.0 核", "CPU 分段条悬停应写明 Bob · 核数");
+    has(hostHtml, `<span><span class="dot" style="background:${bobCol}"></span>Bob</span>`, "资源卡图例应展示 Bob 成员色点");
+    has(hostHtml, `<span><span class="dot" style="background:${carolCol}"></span>Carol</span>`, "资源卡图例应展示 Carol 成员色点");
+
+    // 4) 主机抽屉 GPU 卡格与「在跑什么」明文进度
+    const hDrw = drw(U, `#/host-drw/${h0.id}`);
+    clean(hDrw, "#1235 主机详情抽屉");
+    has(hDrw, `style="background:${bobCol}"></span> <span>Bob</span>`, "主机抽屉 GPU 卡格应展示队友名与成员色点");
+    has(hDrw, "进度 150/300", "主机抽屉在跑什么应优先展示明文进度 150/300");
+    has(hDrw, "进度 42%", "主机抽屉缺 prog_steps 时应回落进度 42%");
+
+    // 5) 非 selfView KPI 明细中他人任务按队友名分项并着成员色
+    const kpiExtra = run(U, `(() => { const k = homeKpiData(); return k.extraWorkRows; })()`);
+    ok(Array.isArray(kpiExtra), "homeKpiData 应正常返回 extraWorkRows");
+    const adminExtra = accCtx(S, {...OWNER_ME, name: "boss", admin: true});
+    const extraRows = run(adminExtra, `homeKpiData().extraWorkRows`);
+    ok(extraRows.some(r => r.lbl === "Bob" && r.bg === bobCol), "extraWorkRows 应按队友名分项并附成员色：" + JSON.stringify(extraRows));
+    ok(extraRows.some(r => r.lbl === "他人占用" && r.bg === "var(--faint)"), "无 person 项仍归他人占用中性灰：" + JSON.stringify(extraRows));
+  });
 };

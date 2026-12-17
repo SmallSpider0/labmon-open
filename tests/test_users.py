@@ -3670,6 +3670,78 @@ class CollaborationViewTest(UsersBase, SmallTest):
         self.assertEqual((pos["behind_person"], pos["behind_gpu_n"], pos["behind_until"]), ("Bob", 2, T0 + 90))
         self.assertNotIn("secret-", json.dumps(v))
 
+    def test_prog_steps_and_zero_leak(self):
+        cases = (
+            ([150, 300, "secret-epoch"], [150, 300], 50),
+            ([0, 100], [0, 100], 0),
+            ([1.5, 4.0], [1.5, 4], 38),
+            ([2, 1], [2, 1], 100),
+            ([-1, 4], None, 0),
+            ([1, 0], None, None),
+            ([True, 3], None, None),
+            ([float("nan"), 10], None, None),
+        )
+        for progress, exp_steps, exp_pct in cases:
+            with self.subTest(progress=progress):
+                prog = {"progress": progress, "unit": "secret-unit", "text": "secret-text", "line": "secret-line"}
+                snap = self.snapshot({"running": [{**self.job, "prog": prog}]})
+                for lite in (True, False):
+                    v = U.view(self.who, snap, self.acc, lite=lite)
+                    row = v["hosts"][0]["status"]["running"][0]
+                    self.assertEqual(row.get("prog_steps"), exp_steps)
+                    self.assertEqual(row.get("prog_pct"), exp_pct)
+                    self.assertNotIn("secret-", json.dumps(v))
+
+    def test_history_occ_and_archived_person_zero_leak(self):
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: {
+            "secret-id": "bob", "secret-arch": "bob", "mine": "amy"}.get(p)))
+        self.enterContext(mock.patch.object(U, "user_hosts", return_value=[{"id": "node", "ssh": "root@192.0.2.1", "users": ["amy"]}]))
+        snap = self.snapshot({})
+        snap["archived"] = [{"id": "secret-arch", "title": "secret-arch-title", "owner": "bob"}]
+        snap["occ"] = {"node": [
+            {"p": "secret-id", "n": "secret-done", "lane": "secret-lane", "t0": T0 - 3600, "t1": T0 - 1800, "g": [0], "st": "done", "after": [["secret-id", "secret-pre"]]},
+            {"p": "secret-arch", "n": "secret-old", "lane": "secret-old-lane", "t0": T0 - 7200, "t1": T0 - 5400, "g": [1], "st": "failed"},
+            {"p": None, "n": "secret-ext-proc", "lane": None, "t0": T0 - 1200, "t1": T0 - 600, "g": [0], "st": "done"},
+        ]}
+        for lite in (True, False):
+            v = U.view(self.who, snap, self.acc, lite=lite)
+            rows = v["occ"]["node"]
+            self.assertEqual([r["person"] for r in rows], ["Bob", "Bob", None])
+            self.assertTrue(all(r["other"] and r["p"] is None and r["n"] == "他人占用" and r["lane"] is None and "after" not in r for r in rows))
+            self.assertNotIn("secret-", json.dumps(v))
+        self.assertEqual(U.view_occ(self.who, snap, acc=self.acc)["occ"]["node"], U.view(self.who, snap, self.acc)["occ"]["node"])
+        ev = U.project_events_view(self.who, {"events": {}, "occ": snap["occ"], "colors": {"mine": "#111", "secret-id": "#222"}}, snap, snap["hosts"])
+        self.assertEqual([r["person"] for r in ev["occ"]["node"]], ["Bob", "Bob", None])
+        self.assertNotIn("secret-", json.dumps(ev))
+
+    def test_gpu_procs_other_job_person_zero_leak(self):
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": {
+            "amy": {"role": "user", "fleet_person": "Amy"},
+            "bob": {"role": "user", "fleet_person": "Bob"},
+            "carol": {"role": "user", "fleet_person": "Carol"},
+        }}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: {
+            "secret-id": "bob", "secret-carol": "carol", "mine": "amy"}.get(p)))
+        carol_job = {**self.job, "project": "secret-carol", "name": "secret-carol-task", "pid": 55501}
+        snap = self.snapshot({
+            "running": [self.job, carol_job, {"project": "mine", "name": "my-run", "pid": 111}],
+            "gpu_procs": [
+                {"uuid": "g0", "mb": 8000, "owner": "job", "project": "secret-id", "job": "secret-task", "pid": 9876543},
+                {"uuid": "g0", "mb": 4000, "owner": "job", "job": "secret-carol-task", "pid": 55501},
+                {"uuid": "g0", "mb": 2000, "owner": "job", "project": "unknown-proj", "job": "secret-anon", "pid": 777},
+                {"uuid": "g0", "mb": 1000, "owner": "other", "comm": "secret-bin", "pid": 888},
+            ],
+        })
+        v = U.view(self.who, snap, self.acc)
+        gps = v["hosts"][0]["status"]["gpu_procs"]
+        self.assertEqual([(p["owner"], p.get("person"), p["mb"]) for p in gps], [
+            ("other_job", "Bob", 8000),
+            ("other_job", "Carol", 4000),
+            ("other_job", None, 2000),
+            ("other", None, 1000),
+        ])
+        self.assertNotIn("secret-", json.dumps(v))
+
 
 if __name__ == "__main__":
     unittest.main()

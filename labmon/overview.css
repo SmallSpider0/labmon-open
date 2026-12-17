@@ -501,7 +501,7 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .hc-gstrip.hrow-gstrip { height: 4px; }
 .hc-gdot { flex: 1 1 0; min-width: 3px; border-radius: 2px; background: color-mix(in srgb, var(--ok) 26%, var(--soft)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 45%, transparent); }
 .hc-gdot.st-run { background: var(--sc, var(--accent)); box-shadow: none; }
-.hc-gdot.st-other_proj { background: var(--faint); box-shadow: none; }
+.hc-gdot.st-other_proj { background: var(--sc, var(--faint)); box-shadow: none; }
 .hc-gdot.st-hold { background: color-mix(in srgb, var(--warn) 38%, var(--card)); background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--warn) 65%, transparent) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 60%, transparent); }
 .hc-gdot.st-ext { background: var(--muted); background-image: repeating-linear-gradient(135deg, rgba(255,255,255,.35) 0 2px, transparent 2px 4px); box-shadow: none; }
 .hc-gdot.st-ka { background: color-mix(in srgb, var(--muted) 32%, var(--soft)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 45%, transparent); }
@@ -1209,8 +1209,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
          padding: 5px 7px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); overflow: hidden; }
 .pslot.run { border-color: color-mix(in srgb, var(--sc) 42%, var(--line)); border-left: 3px solid var(--sc);
              background: color-mix(in srgb, var(--sc) 7%, var(--card)); }
-.pslot.other { --sc: var(--faint); border-color: color-mix(in srgb, var(--faint) 40%, var(--line)); border-left: 3px solid var(--faint);
-               background: color-mix(in srgb, var(--faint) 8%, var(--card)); }
+.pslot.other { --sc: var(--faint); border-color: color-mix(in srgb, var(--sc) 40%, var(--line)); border-left: 3px solid var(--sc);
+               background: color-mix(in srgb, var(--sc) 8%, var(--card)); }
 .pslot.ext { --sc: var(--muted); border-color: color-mix(in srgb, var(--muted) 42%, var(--line));
              background-color: var(--soft); background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--muted) 14%, transparent) 0 4px, transparent 4px 8px); }
 .pslot.free { border: 1px dashed color-mix(in srgb, var(--ok) 48%, var(--line)); background: color-mix(in srgb, var(--ok) 6%, var(--card)); }
@@ -1226,6 +1226,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .ps-nm { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pslot.free .ps-nm { color: var(--ok); font-weight: 500; }
 .pslot.other .ps-nm, .pslot.ext .ps-nm { color: var(--muted); font-weight: 500; }
+.pslot.other.named .ps-nm { color: var(--fg); font-weight: 600; }
 .ps-bars { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .ps-brow { display: grid; grid-template-columns: 11px minmax(0, 1fr) 46px; align-items: center; gap: 4px; min-width: 0; }
 .ps-blbl { font-size: 9.5px; line-height: 1; color: var(--faint); font-weight: 600; }
