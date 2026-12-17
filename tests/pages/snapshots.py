@@ -2486,6 +2486,124 @@ def overview_pool_timeline_user() -> dict:
     return d
 
 
+def overview_pool_backlog() -> dict:
+    """#1253：大积压共有算力池合成场景（260+ 多成员短任务 + 排位靠前的 4 卡独占晚开跑任务，覆盖 0~30h 推演视界，零真实隐私）。"""
+    from labmon import overview as OV
+    from labmon import pool as PO
+
+    d = copy.deepcopy(overview_pool_timeline())
+    # 确保两台池成员机各具 4 张 GPU，便于展示 4 卡独占与多成员短任务混跑
+    for hid in ("srv-a", "srv-b"):
+        he = next((h for h in d["hosts"] if h.get("id") == hid), None)
+        if not he:
+            continue
+        he["pool_id"] = "shared"
+        he["pool_label"] = "共有池"
+        he["worker_up"] = True
+        he["error"] = None
+        st = he.setdefault("status", {})
+        st["t"] = NOW
+        st["shared_pools"] = ["shared"]
+        st.setdefault("info", {})["gpus"] = [
+            {"i": i, "uuid": f"GPU-{hid}-{i}", "name": "A100-80G", "total": 81920, "used": 12288 if i == 0 else 512, "util": 45 if i == 0 else 0}
+            for i in range(4)
+        ]
+
+    d.setdefault("colors", {}).update({"proj-a": "#2563eb", "proj-b": "#16a34a", "proj-member": "#d97706"})
+    d.setdefault("proj_meta", {}).update({
+        "proj-a": {"title": "Alpha 4卡模型", "person": "OWNER"},
+        "proj-b": {"title": "Beta 批量短评测", "person": "BOSS"},
+        "proj-member": {"title": "Member 消融扫描", "person": "PERSON3"},
+    })
+
+    # 构造 260 条短任务（横跨 0~28h，0~12h 约 140 条、12~28h 约 120 条）+ 2 条高排位 4 卡独占任务 + 1 条远期池待领任务
+    short_b_jobs: list[dict] = []
+    short_m_jobs: list[dict] = []
+    for i in range(260):
+        t0 = NOW + 600 + i * 380  # 0.17h ~ 27.6h
+        t1 = t0 + 900             # 15 分钟短任务
+        target_h = "srv-a" if (i % 2 == 0) else "srv-b"
+        card_i = i % 4
+        if i % 3 == 2:
+            short_m_jobs.append({"name": f"scan_{i:03d}", "t0": t0, "t1": t1, "host": target_h, "gpus": [card_i], "gpu_n": 1})
+        else:
+            short_b_jobs.append({"name": f"eval_{i:03d}", "t0": t0, "t1": t1, "host": target_h, "gpus": [card_i], "gpu_n": 1})
+
+    vip_jobs = [
+        {"name": "vip_4gpu_excl", "t0": NOW + int(2.5 * H), "t1": NOW + int(5.5 * H),
+         "host": "srv-b", "gpus": [0, 1, 2, 3], "gpu_n": 4, "excl": "host"},
+        {"name": "vip_late_4gpu", "t0": NOW + 15 * H, "t1": NOW + 18 * H,
+         "host": "srv-a", "gpus": [0, 1, 2, 3], "gpu_n": 4, "excl": "host"},
+    ]
+    far_pool_jobs = [
+        {"name": "pool_far_2gpu", "t0": NOW + 26 * H, "t1": NOW + 29 * H,
+         "host": None, "gpus": [], "gpu_n": 2},
+    ]
+
+    sl = [
+        {"pool": "shared", "fc": True, "project": "proj-a", "root": "/data/me/proj-a/ps", "jobs": "jobs/vip.txt", "empty": False},
+        {"pool": "shared", "fc": True, "project": "proj-b", "root": "/data/other/proj-b/ps", "jobs": "jobs/evals.txt", "empty": False},
+        {"pool": "shared", "fc": True, "project": "proj-member", "root": "/data/other/proj-member/ps", "jobs": "jobs/scans.txt", "empty": False},
+    ]
+    h_a = next(h for h in d["hosts"] if h["id"] == "srv-a")
+    h_b = next(h for h in d["hosts"] if h["id"] == "srv-b")
+    h_a["status"]["shared_lists"] = copy.deepcopy(sl)
+    h_b["status"]["shared_lists"] = [{**x, "fc": False} for x in sl]
+    h_a["status"]["plan"] = {
+        "t": NOW,
+        "lanes": [
+            {"kind": "queue", "project": "proj-a", "root": "/data/me/proj-a/ps", "queue": "jobs/vip.txt", "shared": "shared", "jobs": vip_jobs},
+            {"kind": "queue", "project": "proj-b", "root": "/data/other/proj-b/ps", "queue": "jobs/evals.txt", "shared": "shared", "jobs": short_b_jobs},
+            {"kind": "queue", "project": "proj-member", "root": "/data/other/proj-member/ps", "queue": "jobs/scans.txt", "shared": "shared", "jobs": short_m_jobs + far_pool_jobs},
+        ],
+    }
+    h_b["status"]["plan"] = {"t": NOW, "lanes": []}
+    h_a["status"]["waiting"] = [
+        {
+            "kind": "queue", "project": "proj-a", "name": "vip_4gpu_excl", "root": "/data/me/proj-a/ps",
+            "queue": "jobs/vip.txt", "shared": "shared", "gpu_n": 4, "excl": "host",
+            "state": "excl", "why": "等待 4 张卡腾空以独占整机", "since": NOW - 45 * 60,
+            "start": NOW + int(2.5 * H), "pos": {"n": 1, "barrier": True, "until": NOW + int(2.5 * H)},
+        },
+        {
+            "kind": "queue", "project": "proj-a", "name": "vip_late_4gpu", "root": "/data/me/proj-a/ps",
+            "queue": "jobs/vip.txt", "shared": "shared", "gpu_n": 4, "excl": "host",
+            "state": "fair", "why": "按公平份额等待下一波 4 卡腾空", "since": NOW - 30 * 60,
+            "start": NOW + 15 * H, "pos": {"n": 2, "barrier": False},
+        },
+    ]
+    h_b["status"]["waiting"] = []
+
+    by_host = {h["id"]: h for h in d["hosts"] if isinstance(h, dict) and h.get("id")}
+    p0 = d["pool"]["pools"][0]
+    p0["id"] = "shared"
+    p0["host_id"] = "pool:shared"
+    p0["label"] = "共有池"
+    p0["gpus"] = 8
+    p0["members"] = ["amy", "bob"]
+    for ph in p0.get("hosts") or []:
+        ph["gpus"] = 4
+        ph["online"] = True
+        ph["returned"] = False
+    pcfg = {"id": "shared", "host_id": "pool:shared", "label": "共有池", "hosts": ["srv-a", "srv-b"], "members": ["amy", "bob"], "exclusive": False}
+    q_items, q_total = PO._pool_queue_items("shared", pcfg, by_host, d.get("regs") or [], hviews=p0.get("hosts"), now=NOW)
+    p0["queue"] = {
+        "lists": 3, "claims": {"srv-a": 1, "srv-b": 1}, "backlog": q_total,
+        "queued_total": q_total, "items": q_items, "items_total": q_total,
+        "items_truncated": q_total > len(q_items),
+    }
+
+    # 用真实 overview._pool_occupancy 补齐完整无截断的未来推演 occ（保留原有历史与在跑条目）
+    base_occ = {
+        hid: [r for r in (rows or []) if not r.get("pool_plan")]
+        for hid, rows in (d.get("occ") or {}).items()
+        if hid != "pool"
+    }
+    OV._pool_occupancy(base_occ, d["hosts"], {"shared"}, {}, True)
+    d["occ"] = base_occ
+    return d
+
+
 def overview_grab() -> dict:
     """#1098/#1108/#1137：目标池自动抢卡离线合成快照（多档位 waiting P0 跨池迁移、超长目标池名守候胶囊、多规格池标题、cleanup_failed 双机并存、tripped 熔断、needs_reconcile 待核对与历史）。"""
     d = copy.deepcopy(overview())

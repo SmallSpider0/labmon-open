@@ -203,6 +203,7 @@ _RECORDS_CACHE_MAX = 24
 _EVENTS_RESP_CACHE_MAX = 32
 _HOST_SERIES_CACHE_MAX = 48
 _POOL_SERIES_CACHE_MAX = 32
+_POOL_QUEUE_CACHE_MAX = 32
 _OVERVIEW_OCC_CACHE_MAX = 24
 _DISK_DETAIL_CACHE_MAX = 16
 # 预打包响应：(raw_or_none, gz_or_none, etag_raw, etag_gz_or_none)；>= GZIP_MIN_BYTES 时仅常驻 gz 省 ~88% 内存（#530）
@@ -217,6 +218,7 @@ _EVENTS_RESP_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 # 按需总览重字段只读响应缓存（#528/#530/#1153）：单机 24h 曲线、算力池 24h/7d 曲线、总览 7 天 occ、共享盘明细与趋势
 _HOST_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _POOL_SERIES_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
+_POOL_QUEUE_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _OVERVIEW_OCC_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _DISK_DETAIL_CACHE: OrderedDict[tuple, tuple[tuple, _Packed]] = OrderedDict()
 _INTRO_HTML_PATH = Path(__file__).resolve().parent.parent / "docs" / "intro.html"
@@ -2796,6 +2798,7 @@ class Handler(BaseHTTPRequestHandler):
         f = state_dir() / "snapshot.json"
         r = self._matched_route
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        plan_only = (q.get("plan_only") or "").strip().lower() in ("1", "true", "yes")
         days: float = 7.0
         if "days" in q:
             try:
@@ -2804,17 +2807,60 @@ class Handler(BaseHTTPRequestHandler):
                     days = max(1.0, min(7.0, d))
             except (ValueError, TypeError):
                 pass
-        days_key = round(days, 3)
+        days_key: float | int = 0 if plan_only else round(days, 3)
+
+        def _parse_float(key: str) -> float | None:
+            raw_v = q.get(key)
+            if raw_v is None:
+                return None
+            try:
+                fv = float(raw_v)
+                return fv if math.isfinite(fv) else None
+            except (ValueError, TypeError):
+                return None
+
+        raw_fh = _parse_float("plan_from_h")
+        raw_uh = _parse_float("plan_until_h")
+        raw_ft = _parse_float("plan_from")
+        raw_ut = _parse_float("plan_until")
+
+        def _plan_bucket(snap_obj: dict | None) -> tuple[int | None, int | None, float | None, float | None]:
+            now_t = U._occ_now(snap_obj)
+            fh: int | None = None
+            if raw_fh is not None:
+                fh = max(0, min(720, int(math.floor(raw_fh))))
+            elif raw_ft is not None:
+                fh = max(0, min(720, int(math.floor((raw_ft - now_t) / 3600.0))))
+            uh: int | None = None
+            if raw_uh is not None:
+                if 0 < raw_uh <= 720:
+                    uh = int(math.ceil(raw_uh))
+            elif raw_ut is not None:
+                dh = (raw_ut - now_t) / 3600.0
+                if dh <= 720:
+                    uh = max((fh or 0) + 1, int(math.ceil(dh)))
+            if fh is not None and uh is not None and uh <= fh:
+                uh = fh + 1
+            eff_from = (now_t + fh * 3600.0) if fh is not None else None
+            eff_until = (now_t + uh * 3600.0) if uh is not None else None
+            return fh, uh, eff_from, eff_until
 
         def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
             snap_sig = file_sig(f)
             if snap_sig is None:
                 return None
             vis_lkey, ver = _vis_cache_parts(u, snap_sig)
-            return (vis_lkey, days_key), ver
+            snap_obj = snapshot() if (raw_ft is not None or raw_ut is not None) else None
+            fh, uh, _, _ = _plan_bucket(snap_obj)
+            return (vis_lkey, days_key, plan_only, fh, uh), ver
 
         def _build(u: U.Ident) -> _Packed:
-            raw = json.dumps(U.view_occ(u, snapshot(), days=days), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            snap_obj = snapshot()
+            _, _, eff_from, eff_until = _plan_bucket(snap_obj)
+            raw = json.dumps(
+                U.view_occ(u, snap_obj, days=days, plan_only=plan_only, plan_from=eff_from, plan_until=eff_until),
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")
             return _pack_response(raw)
 
         packed, _ = _ver_cache_load(
@@ -2911,6 +2957,76 @@ class Handler(BaseHTTPRequestHandler):
 
         packed, _ = _ver_cache_load(
             _POOL_SERIES_CACHE, _POOL_SERIES_CACHE_MAX, who, _parts, _build,
+            need=r.scope if r else "read", admin=bool(r and r.admin),
+        )
+        if packed is None:
+            if missing_snap:
+                return self._send(503, "{}", "application/json")
+            return self._json(404, {"error": "没有这个算力池或无权查看"})
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
+
+    def _get_pool_queue(self, who: U.Ident, path: str) -> None:
+        pm_m = POOL_QUEUE_PATH.fullmatch(path)
+        if not pm_m:
+            return self._get_not_found(path)
+        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+        def _int_param(name: str, default: int, lo: int, hi: int | None = None) -> tuple[int | None, str | None]:
+            raw_list = qs.get(name)
+            if raw_list is None:
+                return default, None
+            if len(raw_list) != 1:
+                return None, f"{name} 参数不合法"
+            s = raw_list[0].strip()
+            if not s:
+                return default, None
+            try:
+                v = int(s)
+            except ValueError:
+                return None, f"{name} 必须为整数"
+            if v < lo:
+                return None, f"{name} 不能小于 {lo}"
+            if hi is not None:
+                v = min(v, hi)
+            return v, None
+
+        offset, off_err = _int_param("offset", 0, 0)
+        if off_err is not None or offset is None:
+            return self._json(400, {"error": off_err or "offset 参数不合法"})
+        limit, lim_err = _int_param("limit", PO.POOL_QUEUE_ITEMS_MAX, 1, PO.POOL_QUEUE_PAGE_LIMIT_MAX)
+        if lim_err is not None or limit is None:
+            return self._json(400, {"error": lim_err or "limit 参数不合法"})
+        proj_flt = ((qs.get("project") or [""])[0]).strip()[:128] or None
+        mem_flt = ((qs.get("member") or [""])[0]).strip()[:128] or None
+
+        f = state_dir() / "snapshot.json"
+        if file_sig(f) is None:
+            return self._send(503, "{}", "application/json")
+        r = self._matched_route
+        pid = unquote(pm_m[1])
+        missing_snap = False
+
+        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
+            nonlocal missing_snap
+            snap_sig = file_sig(f)
+            if snap_sig is None:
+                missing_snap = True
+                return None
+            vis_lkey, vis_ver = _vis_cache_parts(u, snap_sig)
+            return (vis_lkey, pid, offset, limit, proj_flt or "", (mem_flt or "").lower()), vis_ver
+
+        def _build(u: U.Ident) -> _Packed | None:
+            data = U.view_pool_queue(
+                u, snapshot(), pid, offset=offset, limit=limit,
+                project=proj_flt, member=mem_flt,
+            )
+            if data is None:
+                return None
+            raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return _pack_response(raw)
+
+        packed, _ = _ver_cache_load(
+            _POOL_QUEUE_CACHE, _POOL_QUEUE_CACHE_MAX, who, _parts, _build,
             need=r.scope if r else "read", admin=bool(r and r.admin),
         )
         if packed is None:
@@ -5085,6 +5201,7 @@ def _queue_job_names(body: dict) -> list[str] | None:
     return jnames
 HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 资源曲线按需只读接口（#528）：GET，复用 users._view_scope 权限隔离
 POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
+POOL_QUEUE_PATH = re.compile(r"/api/pool/([^/]+)/queue\.json")                  # 算力池等待表分页按需只读接口（#1253）：GET，复用 pool.user_pools 与 users._waiting_rows 权限脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
 CLI_READS = re.compile(r"/api/(hosts|projects|disk|account/google-email|colab/invitations|colab/drive-oauth-client|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
@@ -5272,6 +5389,7 @@ ROUTES = [
     _R("GET", r"/api/overview/occ\.json", "read", handler="_get_overview_occ"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
     _R("GET", HOST_SERIES_PATH.pattern, "read", handler="_get_host_series"),                       # 单机 24h 资源曲线按需只读接口（#528，复走 users.view_host_series）
     _R("GET", POOL_SERIES_PATH.pattern, "read", handler="_get_pool_series"),                       # 算力池 24h/7d 历史曲线与成员占用按需只读接口（#1153，复走 users.view_pool_series）
+    _R("GET", POOL_QUEUE_PATH.pattern, "read", handler="_get_pool_queue"),                         # 算力池等待表按需分页只读接口（#1253，复走 users.view_pool_queue）
     _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path", handler="_get_project_read"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new", handler="_put_project_config"),     # 推项目配置（#161）：第一次推的人是主人（#167）

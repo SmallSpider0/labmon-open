@@ -1311,6 +1311,33 @@ class PreviewTest(SmallTest):
                     from labmon import store as _store
                     _store.close_all()
 
+    def test_build_pool_backlog_streaming_admin_and_user(self):
+        """#1253：preview.py --kind pool_backlog 支持管理员与普通用户双视角，写出首屏轻量视窗与按需流式全量数据且普通用户零泄露。"""
+        from tests import fixtures
+        for who in ("admin", "user"):
+            with self.subTest(who):
+                tmp = fixtures.isolated(self)
+                out = tmp / "site"
+                ids = preview.build(out, "pool_backlog", preview.accounts(who))
+                self.assertTrue(ids)
+                ov = json.loads((out / "overview.json").read_text(encoding="utf-8"))
+                self.assertTrue(ov.get("occ_plan_more"))
+                self.assertGreater(ov.get("occ_plan_end") or 0, ov.get("occ_plan_until") or 0)
+                full_occ = json.loads((out / "api" / "overview" / "occ_full.json").read_text(encoding="utf-8"))
+                q_all = json.loads((out / "api" / "pool" / "shared" / "queue_all.json").read_text(encoding="utf-8"))
+                self.assertEqual(q_all["total"], 263)
+                if who == "admin":
+                    all_names = {r["n"] for rows in full_occ["occ"].values() for r in rows if r.get("st") == "plan"}
+                    self.assertIn("vip_4gpu_excl", all_names)
+                    self.assertIn("vip_late_4gpu", all_names)
+                    self.assertIn("pool_far_2gpu", all_names)
+                else:
+                    raw_txt = json.dumps(q_all, ensure_ascii=False) + json.dumps(full_occ, ensure_ascii=False)
+                    self.assertNotIn("eval_000", raw_txt)
+                    self.assertNotIn("scan_002", raw_txt)
+                    self.assertNotIn("pool_far_2gpu", raw_txt)
+                    self.assertIn("vip_4gpu_excl", raw_txt)
+
     def test_main_removes_tmp_dir(self):
         """Ctrl-C 正常退出、端口被占给一句中文提示退出，临时目录都删掉；SIGTERM、SIGHUP 都接住；环境变量只在 main 里改。"""
         made = []

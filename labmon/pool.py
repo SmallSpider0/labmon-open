@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import heapq
 import math
 import posixpath
 from pathlib import Path
@@ -42,7 +41,8 @@ if TYPE_CHECKING:
     _Classifier = Callable[[int | None, str | None], tuple[str | None, str | None]]
 
 POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、借来的、领域的自用主机，may_claim）连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
-POOL_QUEUE_ITEMS_MAX = 120     # 单池快照 queue.items 最多保留的排队明细行数（兜底防止万行积压撑爆 HTTP 载荷，超限时附 items_total 与 items_truncated，#859）
+POOL_QUEUE_ITEMS_MAX = 120     # 单池快照 queue.items 首屏保留的排队明细行数（保护 /overview.json 轮询热路径体积，后续经 /api/pool/<id>/queue.json 流式分页加载，#859/#1253）
+POOL_QUEUE_PAGE_LIMIT_MAX = 500  # /api/pool/<id>/queue.json 单次分页上限（#1253）
 UTIL_24H_MIN_COV_S = 3600      # 池级近 24h 平均 GPU 利用率最低采样覆盖门槛（1 小时，避免新机显示假 0%，#1151）
 POOL_SERIES_RANGES: dict[str, tuple[int, int]] = {"24h": (600, 144), "7d": (3600, 168)}  # 算力池历史曲线时间窗：(桶宽秒, 桶数)（#1153）
 POOL_SERIES_TOP_GPU = 6        # 管理员成员历史占用 GPU 口径最多实名展示的 Top 成员数，其余归「其余合并」（#1153）
@@ -1359,13 +1359,17 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _P
 
 
 def timeline_plan(pid: str, by_host: _Hosts):
-    """与池队列共用选主、去重和已认领过滤。只取最近一批有效时段，避免万行清单撑大总览。"""
+    """与池队列共用选主、去重和已认领过滤，按预计开跑时刻输出 worker 推演视界内全部有效时段（#1253 取消 120 条硬上限，视图层按时间视窗流式下发）。"""
     index = _PoolQueueIndex(pid, {}, [], by_host)
     _, plan, _, _ = _pool_queue_plan(index, by_host)
-    rows = ((v["t0"], v["order"], p, n, v) for (p, pk, n), v in plan.items()
-            if v["t0"] is not None and v["t1"] is not None and v["t1"] > v["t0"]
-            and not is_hold(n) and not index._is_skipped(p, pk, n) and not index._pool_lane_held(p, pk))
-    for _, _, p, n, v in heapq.nsmallest(POOL_QUEUE_ITEMS_MAX, rows):
+    rows = [
+        (v["t0"], v["order"], p, n, v)
+        for (p, pk, n), v in plan.items()
+        if v["t0"] is not None and v["t1"] is not None and v["t1"] > v["t0"]
+        and not is_hold(n) and not index._is_skipped(p, pk, n) and not index._pool_lane_held(p, pk)
+    ]
+    rows.sort(key=lambda r: (r[0], r[1]))
+    for _, _, p, n, v in rows:
         yield p, n, v
 
 
@@ -1635,7 +1639,7 @@ def _append_todo_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared: se
                 })
 
 
-def _rank_pool_items(items: list[dict]) -> tuple[list[dict], int]:
+def _rank_pool_items(items: list[dict], *, limit: int | None = POOL_QUEUE_ITEMS_MAX) -> tuple[list[dict], int]:
     # 6. 统一 4 档稳定排序：已排位（屏障优先 → pos.n）→ 积压有推演时刻 → 其余积压/等待 → 阻塞/异常/暂停
     def _sort_key(x: dict) -> tuple[float, float, float, _Tie] | tuple[int, int, float, float, _Tie] | tuple[int, int, int, float, float, _Tie]:
         stc = x.get("state") or "other"
@@ -1656,7 +1660,8 @@ def _rank_pool_items(items: list[dict]) -> tuple[list[dict], int]:
     total_n = len(items)
     rank = 0
     out_items: list[dict] = []
-    for x in items[:POOL_QUEUE_ITEMS_MAX]:
+    sliced = items if limit is None else items[:max(0, limit)]
+    for x in sliced:
         x.pop("_ord", None)
         stc = x.get("state") or "other"
         if x.get("pos") is not None or stc not in _WAIT_BLOCKED_STATES:
@@ -1666,6 +1671,36 @@ def _rank_pool_items(items: list[dict]) -> tuple[list[dict], int]:
             x["pool_rank"] = None
         out_items.append(x)
     return out_items, total_n
+
+
+def pool_queue_all(pid: str, pcfg: dict, snap: dict) -> list[dict]:
+    """基于快照构建共有算力池 pid 的完整未截断、已去重且带连续 pool_rank 的排队明细（唯一实现，供 /api/pool/<id>/queue.json 分页复用，#1253）。"""
+    by_host = {
+        str(h["id"]): h
+        for h in (snap.get("hosts") or [])
+        if isinstance(h, dict) and h.get("id")
+    }
+    raw_regs = snap.get("regs")
+    regs: list[dict] = [r for r in raw_regs if isinstance(r, dict)] if isinstance(raw_regs, list) else []
+    p_snap = next(
+        (p for p in ((snap.get("pool") or {}).get("pools") or []) if isinstance(p, dict) and p.get("id") == pid),
+        None,
+    )
+    hviews = p_snap.get("hosts") if isinstance(p_snap, dict) and isinstance(p_snap.get("hosts"), list) else None
+    gen = snap.get("generated")
+    now = float(gen) if isinstance(gen, (int, float)) and not isinstance(gen, bool) and math.isfinite(gen) else None
+    raw_items = _collect_pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=now)
+    if raw_items:
+        ranked, _ = _rank_pool_items(raw_items, limit=None)
+        return ranked
+    # 离线纯静态测试夹具可能仅在 snap["pool"] 预置 queue.items 而无 hosts[].status；无任何池主机状态时安全回退
+    pool_hosts = pcfg.get("hosts") or []
+    has_any_status = any(isinstance((by_host.get(str(hid)) or {}).get("status"), dict) for hid in pool_hosts)
+    if not has_any_status and isinstance(p_snap, dict):
+        q_items = (p_snap.get("queue") or {}).get("items")
+        if isinstance(q_items, list):
+            return [dict(x) for x in q_items if isinstance(x, dict)]
+    return []
 
 
 def _collect_pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,

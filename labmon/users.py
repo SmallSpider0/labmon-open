@@ -2348,6 +2348,7 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
 
 VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
 VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（完整 7 天经 /api/overview/occ.json 按需拉取，#528）
+VIEW_LITE_OCC_PLAN_HOURS = 12  # HTTP 轻量化总览视图默认内联未来 12 小时全量推演（更远未来经 /api/overview/occ.json 按视窗流式拉取，#1253）
 
 
 class HostView(CP.HostDisplayFields, total=False):
@@ -3166,17 +3167,26 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
 
 
 def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, people=None, times=None,
-              keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None) -> dict:
-    """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550/#1187/#1235，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
+              keep_others: bool | set[str] | frozenset[str] = False, exclude_projs: set[str] | None = None,
+              plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
+              pin_plans: set[tuple[str | None, str | None]] | None = None, meta: dict | None = None) -> dict:
+    """时间线占卡/纯 CPU 占用投影的唯一实现（#442/#528/#550/#1187/#1235/#1253，/overview.json、/api/overview/occ.json 与 /p/<id>/events.json 共用）：
     - keep_others=False（普通用户缺省）：本人项目条目原样保留；非本人项目条目保留时间区间、卡位、状态与协作可见成员名 person（无法解析时为 None），
       将 p/n/lane 脱敏为 None/「他人占用」/None 并剥离 after 等依赖明细，绝不泄露他人项目/任务/车道名。
     - keep_others=True 或集合（仅命中的公共/算力池主机）：保留各人各项目的真实色块、项目名与任务名；未命中的他人个人共享机继续脱敏。
-    since 非空时裁剪掉已结束且 t1 < since 的历史条目，始终保留在跑（run）、推演（plan）与无 t1 的条目。"""
+    - since 非空时裁剪掉已结束且 t1 < since 的历史条目，始终保留在跑（run）、推演（plan）与无 t1 的条目；
+    - plan_from / plan_until / plan_only 控制未来推演（st == "plan"）按严格左闭右开时间窗 [plan_from, plan_until) 流式投影，
+      pin_plans 保底保留等待表首屏有预计时刻的任务（标 pinned=True），meta 精确汇总当前可见范围内的 plan_more 与 plan_end。"""
     if not isinstance(occ, dict):
+        if meta is not None:
+            meta["plan_more"] = False
+            meta["plan_end"] = None
         return {}
     own = set(own_projects or ())
     keep_set = keep_others if isinstance(keep_others, (set, frozenset)) else None
     out: dict = {}
+    plan_more = False
+    plan_end: float | None = None
     for hid, rows in occ.items():
         if not isinstance(rows, list):
             continue
@@ -3185,20 +3195,45 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, peo
         for r in rows:
             if not isinstance(r, dict):
                 continue
-            if since is not None:
-                st = r.get("st")
-                t1 = r.get("t1")
+            st = r.get("st")
+            t0 = r.get("t0")
+            t1 = r.get("t1")
+            is_plan = (st == "plan")
+            if plan_only and not is_plan:
+                continue
+            is_pinned = False
+            if is_plan:
+                if isinstance(t1, (int, float)) and not isinstance(t1, bool) and math.isfinite(t1):
+                    ft1 = float(t1)
+                    if plan_end is None or ft1 > plan_end:
+                        plan_end = ft1
+                t0_val = float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) and math.isfinite(t0) else None
+                if plan_from is not None and t0_val is not None and t0_val < plan_from:
+                    continue
+                if plan_until is not None and t0_val is not None and t0_val >= plan_until:
+                    if not plan_only and plan_from is None and pin_plans and (r.get("p"), r.get("n")) in pin_plans:
+                        is_pinned = True
+                    else:
+                        plan_more = True
+                        continue
+            elif since is not None:
                 if st not in ("run", "plan") and t1 is not None:
-                    if not (isinstance(t1, (int, float)) and not isinstance(t1, bool) and t1 >= since):
+                    if not (isinstance(t1, (int, float)) and not isinstance(t1, bool) and math.isfinite(t1) and float(t1) >= since):
                         continue
             if keep_this and not (exclude_projs and (not r.get("p") or r["p"] in exclude_projs)):
-                cleaned.append(dict(r))
+                item = dict(r)
+                if is_pinned:
+                    item["pinned"] = True
+                cleaned.append(item)
             elif r.get("p") in own:
-                cleaned.append(_clean_dependencies(r, own))
+                item = _clean_dependencies(r, own)
+                if is_pinned:
+                    item["pinned"] = True
+                cleaned.append(item)
             else:
                 timing = (times or {}).get(hid)
                 eta = timing.occ(r) if timing and r.get("st") == "run" else r.get("t1")
-                cleaned.append({
+                item = {
                     "person": people.person(r.get("p"), hid) if people else None,
                     "p": None,
                     "n": "他人占用",
@@ -3210,8 +3245,15 @@ def clean_occ(occ: dict | None, own_projects, *, since: float | None = None, peo
                     **({"pool_plan": True} if r.get("pool_plan") else {}),
                     **({"gpu_n": r["gpu_n"]} if r.get("pool_plan") and type(r.get("gpu_n")) is int else {}),
                     "other": True,
-                })
-        out[hid] = cleaned
+                }
+                if is_pinned:
+                    item["pinned"] = True
+                cleaned.append(item)
+        if not plan_only or cleaned:
+            out[hid] = cleaned
+    if meta is not None:
+        meta["plan_more"] = plan_more
+        meta["plan_end"] = plan_end
     return out
 
 
@@ -3747,11 +3789,39 @@ def _clean_admin_wake(wake: list | None, adm_projs: set[str], hidden: set[str], 
     return out
 
 
+def _occ_now(snap: dict | None) -> float:
+    """按快照 generated 提取确定性基准时刻（同快照 ETag 一致）。"""
+    gen = (snap or {}).get("generated")
+    return float(gen) if isinstance(gen, (int, float)) and not isinstance(gen, bool) and math.isfinite(gen) else time.time()
+
+
 def _occ_since(snap: dict | None, days: float) -> float:
     """按快照 generated 计算 occ 时间窗起点，保证同一快照与同一 days 产物与 ETag 确定一致（#528）。"""
-    gen = (snap or {}).get("generated")
-    now = float(gen) if isinstance(gen, (int, float)) and not isinstance(gen, bool) and math.isfinite(gen) else time.time()
-    return now - float(days) * 86400.0
+    return _occ_now(snap) - float(days) * 86400.0
+
+
+def _occ_pin_plans(snap: dict | None, vis_hosts: set[str], vis_pools: set[str] | frozenset[str] | None = None) -> set[tuple[str | None, str | None]]:
+    """收集等待表首屏（可见池 queue.items 与可见主机 waiting 已排位项）中有预计开跑时刻的 (project, name) 保底集合，
+    防止高排位晚开跑任务因超出首屏未来时间窗而被隐藏（#1253）。"""
+    pins: set[tuple[str | None, str | None]] = set()
+    if not isinstance(snap, dict):
+        return pins
+    pool_filter = set(vis_pools) if vis_pools is not None else None
+    for p in (snap.get("pool") or {}).get("pools") or []:
+        if not isinstance(p, dict):
+            continue
+        if pool_filter is not None and p.get("id") not in pool_filter:
+            continue
+        for w in (p.get("queue") or {}).get("items") or []:
+            if isinstance(w, dict) and w.get("name") and _fin(w.get("start")) and not w.get("hold"):
+                pins.add((w.get("project"), str(w["name"])))
+    for h in snap.get("hosts") or []:
+        if not isinstance(h, dict) or str(h.get("id") or "") not in vis_hosts:
+            continue
+        for w in ((h.get("status") or {}).get("waiting") or []):
+            if isinstance(w, dict) and w.get("name") and isinstance(w.get("pos"), dict) and _fin(w.get("start")) and not w.get("hold"):
+                pins.add((w.get("project"), str(w["name"])))
+    return pins
 
 
 def _view_scope(who: Ident, snap: dict | None, acc: Access | None = None) -> tuple[set[str], set[str], set[str], Access | None, set[str]]:
@@ -3898,10 +3968,15 @@ def _visible_pools(who: Ident) -> dict:
         return {}
 
 
-def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None, people=None, times=None):
+def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=None, people=None, times=None,
+                  plan_from: float | None = None, plan_until: float | None = None, plan_only: bool = False,
+                  pin_plans: set[tuple[str | None, str | None]] | None = None, meta: dict | None = None):
     """内联与按需共用。池待领虚拟行按池成员资格授权，不从某台可见主机反推。"""
     raw = snap.get("occ")
     if not isinstance(raw, dict):
+        if meta is not None:
+            meta["plan_more"] = False
+            meta["plan_end"] = None
         return {}
     slots = {p["host_id"] for p in (snap.get("pool") or {}).get("pools") or []
              if is_pool_id(p.get("host_id")) and (detail is not None or p.get("id") in (pools or ()))}
@@ -3910,13 +3985,20 @@ def _overview_occ(snap, own, hosts, since, *, pools=None, detail=None, exclude=N
         people = people or _ProjectPeople(snap, pools)
         if times is None:
             times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in visible}
-    return clean_occ(visible, own, since=since, people=people, times=times, keep_others=detail | slots if detail is not None else False,
-                     exclude_projs=exclude)
+    return clean_occ(
+        visible, own, since=since, people=people, times=times,
+        keep_others=detail | slots if detail is not None else False,
+        exclude_projs=exclude, plan_from=plan_from, plan_until=plan_until,
+        plan_only=plan_only, pin_plans=pin_plans, meta=meta,
+    )
 
 
-def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None = None) -> dict:
-    """总览时间线占用按需投影（GET /api/overview/occ.json?days=N，#528/#550）：
-    days 钳位 [1, 7]，复用 _view_scope 与 clean_occ 同口径投影（管理员仅对公共/算力池/本人主机保留他人项目明细，他人个人共享机与普通用户脱敏）。"""
+def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None = None, *,
+             plan_only: bool = False, plan_from: float | None = None, plan_until: float | None = None) -> dict:
+    """总览时间线占用按需投影（GET /api/overview/occ.json，#528/#550/#1253）：
+    - 默认（plan_only=False）：days 钳位 [1, 7]，复用 _view_scope 与 clean_occ 同口径投影历史 + 在跑 + 未来推演（默认全量未来，也可传 plan_until）；
+    - plan_only=True：仅流式返回 [plan_from, plan_until) 区间内的未来推演增量片段（零重复传输历史，无条数上限）；
+    - 返回附带 plan_more 与 plan_end（严格按当前查看者可见主机/池计算）。"""
     try:
         d = float(days)
         if not math.isfinite(d):
@@ -3925,17 +4007,153 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
         d = 7.0
     d = max(1.0, min(7.0, d))
     days_out: int | float = int(d) if d == int(d) else round(d, 3)
+    pf = float(plan_from) if isinstance(plan_from, (int, float)) and not isinstance(plan_from, bool) and math.isfinite(plan_from) else None
+    pu = float(plan_until) if isinstance(plan_until, (int, float)) and not isinstance(plan_until, bool) and math.isfinite(plan_until) else None
     if not snap:
-        return {"occ": {}, "days": days_out, "generated": None}
+        base_out: dict = {"occ": {}, "generated": None, "plan_more": False, "plan_end": None}
+        if plan_only:
+            base_out["plan_only"] = True
+        else:
+            base_out["days"] = days_out
+        if pf is not None:
+            base_out["plan_from"] = pf
+        if pu is not None:
+            base_out["plan_until"] = pu
+        return base_out
     own_projs, vis_hosts, occ_hosts, _, _ = _view_scope(who, snap, acc)
-    since = _occ_since(snap, d)
+    since = None if plan_only else _occ_since(snap, d)
+    meta: dict = {}
     if who.role == "admin":
         detail = _admin_detail_hosts(who, snap, vis_hosts)
-        cleaned = _overview_occ(snap, own_projs, occ_hosts, since, detail=detail,
-                                exclude=_admin_private_projects(snap, own_projs, detail))
+        cleaned = _overview_occ(
+            snap, own_projs, occ_hosts, since, detail=detail,
+            exclude=_admin_private_projects(snap, own_projs, detail),
+            plan_from=pf, plan_until=pu, plan_only=plan_only, meta=meta,
+        )
     else:
-        cleaned = _overview_occ(snap, own_projs, occ_hosts, since, pools=_visible_pools(who))
-    return {"occ": cleaned, "days": days_out, "generated": snap.get("generated")}
+        cleaned = _overview_occ(
+            snap, own_projs, occ_hosts, since, pools=_visible_pools(who),
+            plan_from=pf, plan_until=pu, plan_only=plan_only, meta=meta,
+        )
+    res: dict = {
+        "occ": cleaned,
+        "generated": snap.get("generated"),
+        "plan_more": bool(meta.get("plan_more")),
+        "plan_end": meta.get("plan_end"),
+    }
+    if plan_only:
+        res["plan_only"] = True
+    else:
+        res["days"] = days_out
+    if pf is not None:
+        res["plan_from"] = pf
+    if pu is not None:
+        res["plan_until"] = pu
+    return res
+
+
+def view_pool_queue(
+    who: Ident,
+    snap: dict | None,
+    pid: str,
+    *,
+    offset: int = 0,
+    limit: int | None = None,
+    project: str | None = None,
+    member: str | None = None,
+    acc: Access | None = None,
+) -> dict | None:
+    """共有算力池等待表按需分页投影（GET /api/pool/<id>/queue.json，#1253）：
+    - 复用 pool.user_pools(who) 唯一池可见性判定，不可见或池不存在返回 None（路由层回 404 防枚举）；
+    - 复用 pool.pool_queue_all 唯一排序与连续 pool_rank，以及 overview.strip_paused_stuck 暂停去噪；
+    - 严格先经管理员 _enrich_waiting_row 或普通用户 _waiting_rows/_anon_waiting 脱敏投影，再执行可选 project/member 筛选，零越权侧信道；
+    - 管理员视角按需补齐本页项目 colors 与 proj_meta（普通用户绝不下发他人元数据）。"""
+    from . import config as CF
+    from . import overview as OV
+    from . import pool as PO
+
+    if not isinstance(snap, dict) or not pid:
+        return None
+    sp_root = snap.get("pool")
+    if isinstance(sp_root, dict) and sp_root.get("error"):
+        return None
+    try:
+        pm = CF.pools()
+    except ConfigError:
+        return None
+    pcfg = pm.get(pid)
+    if pcfg is None:
+        return None
+    is_admin = (who.role == "admin")
+    allowed_pools: dict[str, dict]
+    if is_admin:
+        allowed_pools = pm
+    else:
+        allowed_pools = PO.user_pools(who, pm)
+        if pid not in allowed_pools:
+            return None
+
+    eff_offset = max(0, int(offset))
+    eff_limit = PO.POOL_QUEUE_ITEMS_MAX if limit is None else max(1, min(PO.POOL_QUEUE_PAGE_LIMIT_MAX, int(limit)))
+    proj_flt = str(project).strip() if project else None
+    mem_flt = str(member).strip().lower() if member else None
+
+    raw_items = PO.pool_queue_all(pid, pcfg, snap)
+    raw_hosts = snap.get("hosts") if isinstance(snap.get("hosts"), list) else ()
+    raw_sched = snap.get("sched") if isinstance(snap.get("sched"), dict) else None
+    tmp_pool = {"pools": [{"id": pid, "queue": {"items": raw_items}}]}
+    _, cleaned_pool = OV.strip_paused_stuck([], sched_data=raw_sched, pool_data=tmp_pool, ref_hosts=raw_hosts)
+    items_src = (cleaned_pool or tmp_pool)["pools"][0]["queue"]["items"]
+
+    if is_admin:
+        projected = [_enrich_waiting_row(w) for w in items_src if isinstance(w, dict)]
+        people = _ProjectPeople(snap, pm) if mem_flt else None
+        if proj_flt:
+            projected = [w for w in projected if str(w.get("project") or "") == proj_flt]
+        if mem_flt and people is not None:
+            def _adm_mem_ok(w: dict) -> bool:
+                p_lbl = people.person(w.get("project"), w.get("host") or w.get("est_host"), w.get("shared") or pid, admin=True)
+                return bool(p_lbl and str(p_lbl).strip().lower() == mem_flt)
+            projected = [w for w in projected if _adm_mem_ok(w)]
+    else:
+        eff_acc = acc if acc is not None else access(who, snap)
+        people = _ProjectPeople(snap, allowed_pools)
+        projected = _waiting_rows(items_src, eff_acc.projects, people, None, eff_acc.hosts, set(allowed_pools), shared=pid)
+        if proj_flt:
+            projected = [w for w in projected if not w.get("other") and str(w.get("project") or "") == proj_flt]
+        if mem_flt:
+            self_person, p_err = person_of(who.name)
+            self_names = {who.name.strip().lower()}
+            if self_person and not p_err:
+                self_names.add(str(self_person).strip().lower())
+            def _usr_mem_ok(w: dict) -> bool:
+                if w.get("other"):
+                    return bool(w.get("person") and str(w["person"]).strip().lower() == mem_flt)
+                return mem_flt in self_names
+            projected = [w for w in projected if _usr_mem_ok(w)]
+
+    total = len(projected)
+    page = projected[eff_offset : eff_offset + eff_limit]
+    has_more = (eff_offset + len(page)) < total
+    out: dict = {
+        "pool_id": pid,
+        "items": page,
+        "total": total,
+        "offset": eff_offset,
+        "limit": eff_limit,
+        "has_more": has_more,
+        "generated": snap.get("generated"),
+    }
+    if is_admin and page:
+        own_projs, vis_hosts, _, _, _ = _view_scope(who, snap, acc)
+        detail = _admin_detail_hosts(who, snap, vis_hosts)
+        excl = _admin_private_projects(snap, own_projs, detail)
+        page_pids = {str(w["project"]) for w in page if w.get("project")} - excl
+        if page_pids:
+            if isinstance(snap.get("colors"), dict):
+                out["colors"] = {k: v for k, v in snap["colors"].items() if k in page_pids}
+            out["proj_meta"] = _admin_proj_meta(snap, page_pids)
+    return out
 
 
 def _collect_view_projects(out: dict, base: set[str], *, raw_occ: dict | None = None) -> set[str]:
@@ -4098,10 +4316,20 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
         ]
     raw_detail_occ: dict | None = None
     if isinstance(snap.get("occ"), dict):
-        raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in detail_hosts}
-        out["occ"] = _overview_occ(snap, adm_projs, vis_hosts, occ_since, detail=detail_hosts, exclude=exclude_projs)
+        raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in detail_hosts or is_pool_id(k)}
+        occ_plan_until = (_occ_now(snap) + VIEW_LITE_OCC_PLAN_HOURS * 3600.0) if lite else None
+        pin_plans = _occ_pin_plans(snap, vis_hosts) if lite else None
+        occ_meta: dict = {}
+        out["occ"] = _overview_occ(
+            snap, adm_projs, vis_hosts, occ_since, detail=detail_hosts, exclude=exclude_projs,
+            plan_until=occ_plan_until, pin_plans=pin_plans, meta=occ_meta,
+        )
         if lite:
             out["occ_days"] = VIEW_LITE_OCC_DAYS
+            out["occ_plan_until"] = occ_plan_until
+            out["occ_plan_more"] = bool(occ_meta.get("plan_more"))
+            if occ_meta.get("plan_end") is not None:
+                out["occ_plan_end"] = occ_meta["plan_end"]
             _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
     if "sched" in snap:
         out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=True,
@@ -4214,9 +4442,19 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                    and (x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or []))]
     occ = snap.get("occ")
     if isinstance(occ, dict):
-        out["occ"] = _overview_occ(snap, acc.projects, acc.hosts, occ_since, pools=u_pools, people=people, times=times)
+        occ_plan_until = (_occ_now(snap) + VIEW_LITE_OCC_PLAN_HOURS * 3600.0) if lite else None
+        pin_plans = _occ_pin_plans(snap, acc.hosts, my_pool_ids) if lite else None
+        occ_meta: dict = {}
+        out["occ"] = _overview_occ(
+            snap, acc.projects, acc.hosts, occ_since, pools=u_pools, people=people, times=times,
+            plan_until=occ_plan_until, pin_plans=pin_plans, meta=occ_meta,
+        )
         if lite:
             out["occ_days"] = VIEW_LITE_OCC_DAYS
+            out["occ_plan_until"] = occ_plan_until
+            out["occ_plan_more"] = bool(occ_meta.get("plan_more"))
+            if occ_meta.get("plan_end") is not None:
+                out["occ_plan_end"] = occ_meta["plan_end"]
             _mark_omitted_cpu_occ(out["hosts"], occ, out["occ"])
     else:
         out["occ"] = {}
