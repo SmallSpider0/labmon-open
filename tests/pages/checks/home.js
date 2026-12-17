@@ -2883,6 +2883,30 @@ module.exports = function register(ctx) {
     })()`);
     ok(orphanRes.tips.includes("Bob · 1.0 GiB") && orphanRes.tips.includes("他人占用 · 4.0 GiB") && orphanRes.hasAnonOther,
       "孤儿匿名进程应完整保留为他人占用并触发图例：" + JSON.stringify(orphanRes));
+
+    // 7) #1251 5 名短名队友消费后端 D.person_colors 零碰撞（时间线、图例、在跑进度条全覆盖）
+    const S5 = clone(OVUP);
+    const h5 = S5.hosts[0];
+    const g5 = h5.status.info.gpus[0];
+    const five = ["AA1", "BB2", "CC3", "DD4", "EE5"];
+    S5.person_colors = {AA1: "#2E7DD1", BB2: "#E06D2B", CC3: "#7C5CE0", DD4: "#169C72", EE5: "#D44A86"};
+    h5.status.running = five.map((p, i) => ({
+      other: true, person: p, project: null, name: null, kind: "queue", gpus: [g5.uuid], gpu_n: 1,
+      t0: NOW - 1800, t1: NOW + 1800, prog_pct: 30 + i * 10, hold: false,
+      use: {vram: 4096, vram_by: {[g5.uuid]: 4096}, ram: 4, cores: 2},
+    }));
+    S5.occ[h5.id] = five.map((p, i) => ({
+      other: true, person: p, p: null, n: "他人占用", lane: null, st: "run", g: [0], t0: NOW - 1800 + i * 60, t1: NOW + 1800,
+    }));
+    const U5 = accCtx(S5, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
+    const h5Html = page(U5, "#/");
+    const leg5 = el(U5, "tllegend").innerHTML;
+    const svg5 = el(U5, "tlbox").innerHTML;
+    for (const [nm, col] of Object.entries(S5.person_colors)) {
+      has(leg5, `background:${col}`, `5 人图例应直接使用后端下发色 ${nm}:${col}`);
+      has(svg5, `fill="${col}"`, `5 人时间线应直接使用后端下发色 ${nm}:${col}`);
+      has(h5Html, `background:${col}`, `5 人在跑进度条与圆点应直接使用后端下发色 ${nm}:${col}`);
+    }
   });
 
   t("overview", "#1238 普通用户「可用算力」四态副文案、悬停提示与明细抽屉三项指标（后端权威投影）", () => {

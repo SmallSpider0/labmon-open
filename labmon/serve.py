@@ -1128,7 +1128,12 @@ def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = 
     else:
         occ = O.occupancy(vis_hosts, ov.get("projects", []), since, skip=proj.id, cpu=True)
     ev = {"events": project_host_events(proj.id, ev_hosts, since, carry_since=carry_since), "occ": occ, "colors": ov.get("colors") or {}}
-    return U.project_events_view(who, ev, ov, ps.get("hosts", [])) if who is not None else ev
+    if who is not None:
+        return U.project_events_view(who, ev, ov, ps.get("hosts", []))
+    vis_people: set[str] = set()
+    U._collect_occ_people(occ, vis_people)
+    ev["person_colors"] = U._build_person_colors(ov, vis_people)
+    return ev
 
 
 def board_urls(conf: dict | None, *, lan_secure: bool = False) -> dict:

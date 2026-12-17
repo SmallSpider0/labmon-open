@@ -3829,8 +3829,20 @@ def project_colab_auto_sync():
     return d
 
 
+def _member_colors_palette():
+    """#1251：经后端唯一算法 resolve_person_colors / resolve_project_colors 协同生成 member_colors 预览色表（零旧色硬编码）。"""
+    from labmon import config as CF
+
+    base_people = ["BOSS", "Carol", "ME", "OWNER", "PERSON3"]
+    pcols = CF.resolve_person_colors(base_people, base_people)
+    proj_rows = [{"id": "proj-a"}, {"id": "proj-b"}, {"id": "proj-member"}, {"id": "proj-carol"}]
+    proj_people = {"proj-a": "OWNER", "proj-b": "BOSS", "proj-member": "PERSON3", "proj-carol": "Carol"}
+    proj_cols = CF.resolve_project_colors(proj_rows, pcols, project_people=proj_people)
+    return pcols, proj_cols
+
+
 def overview_member_colors():
-    """#1235：普通用户全站他人占用按成员稳定配色 + 在跑明文进度 done/total + 无名灰斜纹对照合成预览快照。"""
+    """#1235/#1251：普通用户与管理员双视角全站成员唯一高对比配色 + 项目锚定所属人主色 + 在跑明文进度 done/total + 无名灰斜纹对照合成预览快照。"""
     import copy
     d = copy.deepcopy(overview())
     h0 = d["hosts"][0]
@@ -3902,8 +3914,9 @@ def overview_member_colors():
         {"p": None, "n": "外部进程", "lane": None, "t0": NOW - 10 * H, "t1": NOW - 8 * H, "g": [1], "st": "done"},
         {"p": "proj-unowned", "n": "unowned_cpu_1", "lane": None, "t0": NOW - 35 * 60, "t1": NOW + 85 * 60, "g": [], "st": "run"},
     ]
-    d["colors"]["proj-member"] = "#1D9E75"
-    d["colors"]["proj-carol"] = "#D85A30"
+    pcols, proj_cols = _member_colors_palette()
+    d["disk"]["colors"] = {k: pcols[k] for k in ("ME", "OWNER", "PERSON3")}
+    d["colors"] = dict(proj_cols)
     d["projects"].extend([
         {"id": "proj-member", "title": "Gamma 成员实验", "owner": "bob", "generated": NOW, "alerts": 0, "lanes": []},
         {"id": "proj-carol", "title": "Delta 评测实验", "owner": "carol", "generated": NOW, "alerts": 0, "lanes": []},
@@ -3923,8 +3936,27 @@ def overview_member_colors():
     return d
 
 
+def project_member_colors():
+    """#1251：项目页使用唯一 12 色高对比色板，主组锚定项目主色、其余计划项自动避开同屏成员色。"""
+    import copy
+    from labmon import config as CF
+
+    ps = copy.deepcopy(project())
+    pcols, proj_cols = _member_colors_palette()
+    main_col = proj_cols["proj-a"]
+    ps["project_color"] = main_col
+    used = set(pcols.values()) | {main_col}
+    extra_cols = [c for c in CF.PALETTE if c not in used]
+    for idx, g in enumerate(ps.get("groups") or []):
+        if idx == 0:
+            g["color"] = main_col
+        else:
+            g["color"] = extra_cols[(idx - 1) % len(extra_cols)]
+    return ps
+
+
 def project_events_member_colors():
-    """#1235：项目页同机队友成员配色 + 无名灰斜纹对照事件与占用快照。"""
+    """#1235/#1251：项目页同机队友成员配色 + 无名灰斜纹对照事件与占用快照（复用后端唯一色表）。"""
     import copy
     ev = copy.deepcopy(project_events())
     ev["occ"]["srv-a"] = [
@@ -3933,8 +3965,8 @@ def project_events_member_colors():
         {"p": "proj-carol", "n": "carol_eval_s3", "lane": "评估", "t0": NOW + 2 * H, "t1": NOW + 4 * H, "g": [1], "st": "plan"},
         {"p": None, "n": "外部进程", "lane": None, "t0": NOW - 10 * H, "t1": NOW - 8 * H, "g": [1], "st": "done"},
     ]
-    ev["colors"]["proj-member"] = "#1D9E75"
-    ev["colors"]["proj-carol"] = "#D85A30"
+    _, proj_cols = _member_colors_palette()
+    ev["colors"] = dict(proj_cols)
     return ev
 
 
@@ -3949,4 +3981,4 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,
-         "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "events_member_colors": project_events_member_colors}
+         "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors}

@@ -1338,6 +1338,55 @@ class PreviewTest(SmallTest):
                     self.assertNotIn("pool_far_2gpu", raw_txt)
                     self.assertIn("vip_4gpu_excl", raw_txt)
 
+    def test_build_member_colors_dual_view_strict_consistency_and_no_near_pairs(self):
+        """#1251 双视角回归：member_colors 在普通用户/管理员 × 总览/算力池/项目页/共享盘跨页同人 100% 同色，同屏零撞色且无近色对。"""
+        from labmon import config as CF
+
+        built = {}
+        for who in ("user", "admin"):
+            with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
+                try:
+                    out = Path(d, "site")
+                    preview.build(out, "member_colors", preview.accounts(who))
+                    built[who] = {
+                        "ov": json.loads(Path(out, "overview.json").read_text(encoding="utf-8")),
+                        "ps": json.loads(Path(out, "p", "proj-a", "snapshot.json").read_text(encoding="utf-8")),
+                        "ev": json.loads(Path(out, "p", "proj-a", "events.json").read_text(encoding="utf-8")),
+                    }
+                finally:
+                    from labmon import store as _store
+                    _store.close_all()
+        u_ov, u_ps, u_ev = built["user"]["ov"], built["user"]["ps"], built["user"]["ev"]
+        a_ov, a_ps, a_ev = built["admin"]["ov"], built["admin"]["ps"], built["admin"]["ev"]
+        # 1) 同一人跨视角（普通用户 vs 管理员）与跨页（总览 / 算力池 / 项目页 / 共享盘）严格同色
+        for nm in ("OWNER", "PERSON3", "Carol"):
+            self.assertEqual(u_ov["person_colors"][nm], a_ov["person_colors"][nm], f"{nm} 双视角人色不一致")
+            self.assertIn(u_ov["person_colors"][nm], CF.PALETTE)
+        for nm in ("PERSON3", "Carol"):
+            self.assertEqual(u_ev["person_colors"][nm], u_ov["person_colors"][nm], f"{nm} 普通用户项目页与总览不一致")
+        for nm, col in (a_ov.get("disk") or {}).get("colors", {}).items():
+            if nm in a_ov["person_colors"]:
+                self.assertEqual(col, a_ov["person_colors"][nm], f"{nm} 共享盘色与人主色不一致")
+        # 2) 一人一项目默认锚定所属人主色，且项目页主组 alpha_ 与项目主色一致
+        self.assertEqual(u_ov["colors"]["proj-a"], u_ov["person_colors"]["OWNER"])
+        self.assertEqual(u_ps["project_color"], u_ov["person_colors"]["OWNER"])
+        self.assertEqual(u_ps["groups"][0]["color"], u_ov["person_colors"]["OWNER"])
+        self.assertEqual(a_ps["project_color"], a_ov["person_colors"]["OWNER"])
+        self.assertEqual(a_ov["colors"]["proj-member"], a_ov["person_colors"]["PERSON3"])
+        self.assertEqual(a_ov["colors"]["proj-carol"], a_ov["person_colors"]["Carol"])
+        self.assertEqual(a_ev["colors"]["proj-member"], a_ov["person_colors"]["PERSON3"])
+        self.assertEqual(a_ev["colors"]["proj-carol"], a_ov["person_colors"]["Carol"])
+        # 3) 管理员总览全部项目与普通用户总览全部主体、项目页主组+队友两两互异且 Lab ΔE >= 25.0（无近色对）
+        for label, cols in (
+            ("管理员总览", [a_ov["colors"][k] for k in ("proj-a", "proj-b", "proj-member", "proj-carol")]),
+            ("普通用户总览", [u_ov["colors"]["proj-a"], u_ov["person_colors"]["PERSON3"], u_ov["person_colors"]["Carol"]]),
+            ("普通用户项目页", [u_ps["groups"][0]["color"], u_ev["person_colors"]["PERSON3"], u_ev["person_colors"]["Carol"]]),
+        ):
+            self.assertEqual(len(set(cols)), len(cols), f"{label} 存在撞色：{cols}")
+            for i, c1 in enumerate(cols):
+                for j in range(i + 1, len(cols)):
+                    self.assertGreaterEqual(CF.color_lab_distance(c1, cols[j]), 25.0, f"{label} 近色对：{c1} vs {cols[j]}")
+
     def test_main_removes_tmp_dir(self):
         """Ctrl-C 正常退出、端口被占给一句中文提示退出，临时目录都删掉；SIGTERM、SIGHUP 都接住；环境变量只在 main 里改。"""
         made = []
@@ -1395,7 +1444,7 @@ class BarAlignCssTest(SmallTest):
         self.assertIsNotNone(m_self)
         self.assertIn("margin: 0 -6px", m_self.group(1))
         self.assertIn("padding: 4px 6px", m_self.group(1))
-        self.assertIn("box-shadow: inset 3px 0 0 var(--accent)", m_self.group(1))
+        self.assertIn("box-shadow: inset 3px 0 0 var(--pc, var(--accent))", m_self.group(1))
         m_who = re.search(r"^\.pm-who\s*\{([^}]+)\}", css, re.M)
         self.assertIsNotNone(m_who)
         self.assertIn("overflow: hidden", m_who.group(1))

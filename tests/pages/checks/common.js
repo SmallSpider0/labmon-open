@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {vm, W, J, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, mkCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
+  const {vm, W, J, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, NOW, clone, mkCtx, pjCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
 
   /* ---------- 语法：与 node --check 同一件事（vm.Script 只编译不执行） ---------- */
   t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
@@ -290,6 +290,77 @@ module.exports = function register(ctx) {
     // 离线 file:// 与未登录静默
     const F = mkCtx(ovSrc, OV, {filename: "overview.js", protocol: "file:", me: null});
     ok(run(F, 'pushRecommendBanner({scene: "offline", reason: "离线不展示"})') === "", "离线 file:// 必须静默");
+  });
+  t("common", "#1251 全站 12 色高对比色板、person_colors 优先消费与离线/旧快照无碰撞兜底", () => {
+    once("personColor");
+    once("buildPersonColorFallback");
+    // 1) MEMBER_PALETTE 为 12 色高对比无重复纯彩
+    const pal = run(O, "MEMBER_PALETTE");
+    ok(Array.isArray(pal) && pal.length === 12 && new Set(pal.map(c => c.toUpperCase())).size === 12, "MEMBER_PALETTE 应为 12 个互异纯彩色：" + JSON.stringify(pal));
+    // 2) 优先消费 D.person_colors / OCC_FULL.person_colors / EV.person_colors
+    const S1 = clone(OVU);
+    S1.person_colors = {AA1: "#2E7DD1", BB2: "#E06D2B", CC3: "#7C5CE0", DD4: "#169C72", EE5: "#D44A86"};
+    const C1 = mkCtx(ovSrc, S1, {filename: "overview.js", me: USER_ME});
+    ok(run(C1, `personColor("AA1") === "#2E7DD1" && personColor("EE5") === "#D44A86"`), "personColor 应优先消费 D.person_colors");
+    run(C1, `OCC_FULL.person_colors = {Hist9: "#C78A16"};`);
+    ok(run(C1, `personColor("Hist9") === "#C78A16"`), "personColor 应消费按需 OCC_FULL.person_colors");
+    const P1 = pjCtx(PJ, {events: {}, occ: {}, colors: {}, person_colors: {Bob: "#B84A39", Dave: "#0C8FA8"}});
+    ok(run(P1, `personColor("Bob") === "#B84A39" && personColor("Dave") === "#0C8FA8"`), "项目页 personColor 应优先消费 EV.person_colors");
+    // 3) 无 person_colors 旧快照下：多组 5 名短名成员零撞色（含快照收集与单点动态探测两种路径）
+    for (const group of [
+      ["AA1", "BB2", "CC3", "DD4", "EE5"],
+      ["LX1", "MY2", "NZ3", "OA4", "PB5"],
+      ["Z01", "Z02", "Z03", "Z04", "Z05", "Z06", "Z07", "Z08"],
+    ]) {
+      const S2 = clone(OVU);
+      delete S2.person_colors;
+      S2.disk = null;
+      S2.occ = {[S2.hosts[0].id]: group.map((p, i) => ({other: true, person: p, p: null, n: "他人占用", g: [i % 2], st: "done", t0: NOW - 3600, t1: NOW - 1800}))};
+      const C2 = mkCtx(ovSrc, S2, {filename: "overview.js", me: USER_ME});
+      const cols = run(C2, `${JSON.stringify(group)}.map(n => personColor(n))`);
+      ok(new Set(cols).size === group.length, `无 person_colors 快照下 ${group.join(",")} 不得撞同色：` + JSON.stringify(cols));
+      // 单点空快照探测同样零碰撞且重复调用稳定
+      const C3 = mkCtx(ovSrc, {...S2, occ: {}, hosts: [], pool: null, sched: null}, {filename: "overview.js", me: USER_ME});
+      const dynCols1 = run(C3, `${JSON.stringify(group)}.map(n => personColor(n))`);
+      const dynCols2 = run(C3, `${JSON.stringify(group)}.map(n => personColor(n))`);
+      ok(new Set(dynCols1).size === group.length && JSON.stringify(dynCols1) === JSON.stringify(dynCols2),
+        `空快照动态兜底 ${group.join(",")} 应零撞色且稳定：` + JSON.stringify(dynCols1));
+    }
+    // 4) buildPersonColorFallback 冲突迁移、旧色板迁移与旧灰排除
+    const fb = run(O, `buildPersonColorFallback(["M1", "M2", "M3", "M4"], {M1: "#1D9E75", M2: "#139C6E", M3: "#888780", M4: "#D85A30"})`);
+    ok(fb.M1 === "#139C6E" && fb.M2 !== "#139C6E" && fb.M3 !== "#888780" && fb.M4 === "#E86A17" && new Set([fb.M1, fb.M2, fb.M3, fb.M4]).size === 4,
+      "buildPersonColorFallback 应将旧色迁入新 12 色、修复同色冲突并迁出旧灰：" + JSON.stringify(fb));
+    // 5) 管理员算力池实时资源水位条（显存/CPU/内存）与顶部成员条统一走所属人主色，不与项目色分裂
+    const PA = clone(OV);
+    PA.person_colors = {OWNER: "#139C6E", PERSON3: "#E86A17"};
+    PA.colors = {"proj-a": "#7C4DFF", "proj-member": "#D83A84"};
+    PA.proj_meta = {"proj-a": {title: "Alpha", person: "OWNER"}};
+    const CA = accCtx(PA, ADMIN_ME, "#/pool");
+    const poolHtml = page(CA, "#/pool");
+    const ownerCol = run(CA, `poolMemColor("OWNER")`);
+    has(poolHtml, `background-color:${ownerCol}`, "管理员算力池页实时显存/CPU/内存水位条应与顶部 OWNER 人色严格一致");
+    ok(!poolHtml.includes("background-color:#7C4DFF"), "管理员算力池水位条不得回退与人色脱节的项目色");
+    // 6) 普通用户算力池：顶部「我的在用」条与图例、成员实时用量 .pm-row.is-self 高亮/进度条、机架卡槽均统一消费本人主色（绝不混入蓝色 var(--accent)）
+    const PU = clone(OVU);
+    PU.person_colors = {OWNER: "#139C6E", PERSON3: "#D83A84", Carol: "#E86A17"};
+    PU.colors = {"proj-a": "#139C6E"};
+    PU.pool = {
+      pools: [{
+        id: "shared", host_id: "pool", label: "共有算力池", exclusive: false, gpus: 2, free_gpus: 0, sched_free_gpus: 0, online: 1, total: 1, running: 2, queued: 1,
+        hosts: [{id: PU.hosts[0].id, label: PU.hosts[0].label, online: true, gpus: 2, free_gpus: 0, running: 2, queued: 1}],
+        my_stat: {gpus: 1, running: 1, queued: 0, weight: 1, deserved_all: 0.7, active: true},
+        user_stats: [
+          {self: true, user: "amy", name: "OWNER", gpus: 1.0, running: 1, queued: 0, weight: 1, deserved: 0.7, active: true},
+          {other: true, name: "PERSON3", gpus: 1.0, running: 1, queued: 1, weight: 1, deserved: 0.7, active: true},
+        ],
+      }],
+    };
+    const CU = accCtx(PU, {...USER_ME, name: "amy", fleet_person: "OWNER", pools: ["pool"], pool_member: true}, "#/pool");
+    const uPoolHtml = page(CU, "#/pool");
+    has(uPoolHtml, `style="background:#139C6E"></i>我的在用`, "普通用户算力池顶部图例「我的在用」应使用本人主色");
+    has(uPoolHtml, `class="pm-row is-self" style="--pc:#139C6E"`, "普通用户成员实时用量本人行左侧高亮应使用本人主色");
+    ok(!uPoolHtml.includes("background-color:var(--accent)") && !uPoolHtml.includes("background:var(--accent)"),
+      "普通用户算力池有本人主色时不得回退写死的 var(--accent)");
   });
 
   ta("overview", "权重胶囊（#143、#280）：连点不锁按钮并 350ms 防抖合并、立即联动应得份额、不强制整页 collect、旧回包不覆盖新值、失败优雅回滚、支持内联输入自定义权重", async () => {
@@ -1928,5 +1999,36 @@ function registerSvgAndFilterMenu(ctx) {
     has(ovHtml, ".rhy .ax { grid-column: 2; display: flex; justify-content: space-between; }", "原有 cfRhythm .rhy .ax 横向样式应保持完整");
     has(ovHtml, ".ax-ctl { display: flex; flex-direction: column;", "新时间轴样式应绑定专属 .ax-ctl 根类");
     ok(!/(?:^|\n)\.ax\s*(?:\{|\.is-)/.test(ovHtml), "绝不可存在全局裸 .ax 选择器覆盖 .rhy .ax");
+  });
+  t("common", "#1251 无 person_colors 的离线旧快照：D.disk.colors 经防碰撞兜底消解，personColor/knownPersonColor/DKC/pfav/diskByPersonCard 绝不迁撞", () => {
+    const legacy = JSON.parse(JSON.stringify(OV));
+    delete legacy.person_colors;
+    legacy.disk = {
+      ...(legacy.disk || {}),
+      colors: {Alice: "#378ADD", Bob: "#2563EB"},
+      person: "Bob",
+      owners: [
+        {name: "Alice", person: true, public: false, b: 10e9},
+        {name: "Bob", person: true, public: false, b: 8e9},
+        {name: "stray_dir", person: false, public: false, b: 1e9},
+      ],
+      by_person: [{name: "Alice", b: 10e9}, {name: "Bob", b: 8e9}],
+      df: {total: 100e9, used: 20e9, free: 80e9},
+    };
+    const C = ovCtx(legacy, RR, "#/disk");
+    const r = run(C, `(() => {
+      const pa = personColor("Alice"), pb = personColor("Bob");
+      const ka = knownPersonColor("Alice"), kb = knownPersonColor("Bob"), ks = knownPersonColor("stray_dir");
+      const da = DKC("Alice"), db = DKC("Bob"), ds = DKC("stray_dir");
+      const fa = pfav("Alice"), fb = pfav("Bob");
+      const card = diskByPersonCard(D.disk, {name: "Bob", public: false});
+      return {pa, pb, ka, kb, ks, da, db, ds, fa, fb, card};
+    })()`);
+    ok(r.pa && r.pb && r.pa !== r.pb, `旧共享盘 #378ADD 与 #2563EB 迁移后必须消解碰撞：Alice=${r.pa} Bob=${r.pb}`);
+    ok(r.ka === r.pa && r.kb === r.pb && r.ks === null, `knownPersonColor 应返回消解后同源色且未认领目录返回 null：${JSON.stringify(r)}`);
+    ok(r.da === r.pa && r.db === r.pb && r.ds === "var(--muted)", `DKC 应复用消解后颜色且未认领目录退回 var(--muted)：${JSON.stringify(r)}`);
+    has(r.fa, `--pc:${r.pa}`, "pfav(Alice) 应使用消解后的 Alice 主色");
+    has(r.fb, `--pc:${r.pb}`, "pfav(Bob) 应使用消解后的 Bob 主色");
+    has(r.card, `background:${r.pb}`, "diskByPersonCard 本人行应使用消解后的 Bob 主色而非撞色");
   });
 }

@@ -2084,15 +2084,290 @@ function occTimeText(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
   const end = occEnd(x, now), t0 = typeof x?.t0 === "number" && Number.isFinite(x.t0) ? x.t0 : end;
   return `${ts(t0)} → 至今（已跑 ${dur(Math.max(0, end - t0))}，暂无预计结束）`;
 }
-// 全站唯一成员稳定配色（#455、#1110、#1235）：时间线、表格、资源条、GPU 卡格、算力池/Colab 池与共享盘共用同源色板与确定性哈希；
-// 优先复用共享盘 D.disk.colors 同名颜色，其余按人名哈希落 8 色饱和高对比色板（深浅色均清晰可读）；无成员名时回退中性灰
-const MEMBER_PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#0E8A9B"];
+// 全站唯一成员稳定无碰撞配色（#455、#1110、#1235、#1251）：与 config.py:PALETTE 严格同源 12 色感知高对比序列（全两两 Lab ΔE >= 26.7、前 8 色 >= 30.8、
+// 前 11 色仅 1 个绿色，避开警示红与低饱和中性灰）；优先消费后端下发的脱敏无碰撞 person_colors，离线/旧快照走与后端同源的两阶段无碰撞兜底分配
+const MEMBER_PALETTE = [
+  "#2563EB", "#E86A17", "#7C4DFF", "#139C6E", "#D83A84", "#C8920A",
+  "#0694B3", "#8D5524", "#B832C9", "#3B5298", "#E07A9A", "#6B8E23",
+];
+/** @type {Record<string, string>} 可删（2027-06-01 后可删）：旧色板到当前唯一 12 色板的 1:1 迁移映射，防离线旧快照新旧色混打近色 */
+const _LEGACY_PALETTE_MAP = {
+  "#7F77DD": "#7C4DFF", "#1D9E75": "#139C6E", "#D85A30": "#E86A17", "#378ADD": "#2563EB",
+  "#D4537E": "#D83A84", "#BA7517": "#8D5524", "#639922": "#6B8E23", "#0F9D9A": "#0694B3",
+  "#0E8A9B": "#0694B3", "#9B5DE5": "#B832C9", "#C89B14": "#C8920A", "#E05A6D": "#E07A9A",
+  "#2E7DD1": "#2563EB", "#E06D2B": "#E86A17", "#7C5CE0": "#7C4DFF", "#169C72": "#139C6E",
+  "#D44A86": "#D83A84", "#C78A16": "#C8920A", "#0C8FA8": "#0694B3", "#B84A39": "#8D5524",
+  "#4F5BD5": "#3B5298", "#9A6324": "#8D5524", "#A948B8": "#B832C9",
+};
+const _PERSON_SKIP_NAMES = new Set(["公共", "*", "其他成员", "他人", "其他/已退池"]);
+const _PERSON_FB_CACHE = {
+  d: /** @type {any} */ (null),
+  ev: /** @type {any} */ (null),
+  occ: /** @type {any} */ (null),
+  pc: /** @type {any} */ (null),
+  diskColors: /** @type {any} */ (null),
+  /** @type {Record<string, string>} */ map: {},
+  /** @type {Set<string>} */ reserved: new Set(),
+  /** @type {Map<string, string>} */ dyn: new Map(),
+};
+/** @param {unknown} val @returns {string | null} */
+function _vividHexColor(val) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!/^#[0-9a-fA-F]{6}$/.test(s)) return null;
+  const up = s.toUpperCase();
+  if (up === "#888780") return null;
+  const r = parseInt(up.slice(1, 3), 16), g = parseInt(up.slice(3, 5), 16), b = parseInt(up.slice(5, 7), 16);
+  return Math.max(r, g, b) - Math.min(r, g, b) >= 28 ? up : null;
+}
+/** @param {unknown} val @returns {string | null} */
+function _migratePaletteHex(val) {
+  const col = _vividHexColor(val);
+  return col ? (_LEGACY_PALETTE_MAP[col] || col) : null;
+}
+/** @param {string} a @param {string} b */
+function _cmpPersonName(a, b) {
+  const al = a.toLowerCase(), bl = b.toLowerCase();
+  return al < bl ? -1 : al > bl ? 1 : a < b ? -1 : a > b ? 1 : 0;
+}
+/**
+ * 离线/旧快照无碰撞人员配色表（与后端 config.resolve_person_colors 同源两阶段算法，#1251）：
+ * 1) existing 中旧色板迁入唯一 12 色，保留按字典序首个未冲突的高饱和色；2) 其余按确定性顺序优先取 MEMBER_PALETTE 未用色（12 人内 0 碰撞）。
+ * @param {Iterable<string>} names
+ * @param {Record<string, string> | null} [existing]
+ * @param {Iterable<string>} [reserved]
+ * @returns {Record<string, string>}
+ */
+function buildPersonColorFallback(names, existing = null, reserved = []) {
+  /** @type {Set<string>} */
+  const pool = new Set();
+  for (const raw of names || []) {
+    const s = typeof raw === "string" ? raw.trim() : String(raw || "").trim();
+    if (s && !_PERSON_SKIP_NAMES.has(s)) pool.add(s);
+  }
+  /** @type {Set<string>} */
+  const resSet = new Set();
+  for (const raw of reserved || []) {
+    const col = _migratePaletteHex(raw);
+    if (col) resSet.add(col);
+  }
+  /** @type {Map<string, string>} */
+  const exByCf = new Map();
+  if (existing && typeof existing === "object") {
+    for (const k of Object.keys(existing).sort(_cmpPersonName)) {
+      const ks = k.trim();
+      if (!ks || _PERSON_SKIP_NAMES.has(ks)) continue;
+      const col = _migratePaletteHex(existing[k]);
+      if (col && !exByCf.has(ks.toLowerCase())) exByCf.set(ks.toLowerCase(), col);
+      pool.add(ks);
+    }
+  }
+  const ordered = [...pool].sort(_cmpPersonName);
+  /** @type {Map<string, string>} */
+  const cfColor = new Map();
+  /** @type {Set<string>} */
+  const used = new Set();
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const c of resSet) counts.set(c, 1);
+  const bump = (/** @type {string} */ col) => { used.add(col); counts.set(col, (counts.get(col) || 0) + 1); };
+  for (const nm of ordered) {
+    const cf = nm.toLowerCase();
+    if (cfColor.has(cf)) continue;
+    const ec = exByCf.get(cf);
+    if (ec && !used.has(ec) && !resSet.has(ec)) { cfColor.set(cf, ec); bump(ec); }
+  }
+  for (const nm of ordered) {
+    const cf = nm.toLowerCase();
+    if (cfColor.has(cf)) continue;
+    let picked = MEMBER_PALETTE.find(c => !used.has(c) && !resSet.has(c)) || MEMBER_PALETTE.find(c => !used.has(c));
+    if (!picked) {
+      picked = MEMBER_PALETTE[0];
+      let best = counts.get(picked) || 0;
+      for (const c of MEMBER_PALETTE) {
+        const n = counts.get(c) || 0;
+        if (n < best) { best = n; picked = c; }
+      }
+    }
+    cfColor.set(cf, picked);
+    bump(picked);
+  }
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const nm of ordered) out[nm] = cfColor.get(nm.toLowerCase()) || MEMBER_PALETTE[0];
+  return out;
+}
+/** @param {Set<string>} target @param {unknown} val */
+function _addSnapPerson(target, val) {
+  if (typeof val === "string") {
+    const s = val.trim();
+    if (s && !_PERSON_SKIP_NAMES.has(s)) target.add(s);
+  }
+}
+/** @param {Set<string>} target @param {any} occ */
+function _collectOccPeopleJs(target, occ) {
+  if (!occ || typeof occ !== "object") return;
+  for (const rows of Object.values(occ)) {
+    if (!Array.isArray(rows)) continue;
+    for (const r of rows) _addSnapPerson(target, r?.person);
+  }
+}
+/** @param {string} s @returns {string | null} */
+function _parentPersonColor(s) {
+  try {
+    const pw = typeof window !== "undefined" && window.parent && window.parent !== window ? /** @type {any} */ (window.parent) : null;
+    const c = pw?.D?.person_colors?.[s] || (typeof pw?.knownPersonColor === "function" ? pw.knownPersonColor(s) : null);
+    return typeof c === "string" && c ? c : null;
+  } catch (e) {
+    return null;
+  }
+}
+/** @returns {typeof _PERSON_FB_CACHE} */
+function _ensurePersonFallbackCache() {
+  const dRef = typeof D !== "undefined" ? D : null;
+  const evRef = typeof EV !== "undefined" ? EV : null;
+  const occRef = typeof OCC_FULL !== "undefined" ? OCC_FULL?.occ || null : null;
+  const pcRef = dRef?.person_colors || null;
+  const dkRef = dRef?.disk?.colors || null;
+  if (_PERSON_FB_CACHE.d === dRef && _PERSON_FB_CACHE.ev === evRef && _PERSON_FB_CACHE.occ === occRef
+      && _PERSON_FB_CACHE.pc === pcRef && _PERSON_FB_CACHE.diskColors === dkRef) {
+    return _PERSON_FB_CACHE;
+  }
+  /** @type {Set<string>} */
+  const names = new Set();
+  /** @type {Record<string, string>} */
+  const existing = {};
+  /** @type {Set<string>} */
+  const reserved = new Set();
+  const addExisting = (/** @type {any} */ src) => {
+    if (!src || typeof src !== "object") return;
+    for (const [k, v] of Object.entries(src)) {
+      if (typeof v === "string" && !existing[k]) existing[k] = v;
+    }
+  };
+  addExisting(pcRef);
+  if (typeof OCC_FULL !== "undefined") addExisting(OCC_FULL?.person_colors);
+  addExisting(evRef?.person_colors);
+  addExisting(dkRef);
+  if (dRef && typeof dRef === "object") {
+    // 项目单页（有 schema/groups）在离线兜底时避开本页项目主色与计划项组色，防近色/撞色
+    if (dRef.schema != null) {
+      const pc = _migratePaletteHex(dRef.project_color);
+      if (pc) reserved.add(pc);
+      for (const g of Array.isArray(dRef.groups) ? dRef.groups : []) {
+        const gc = _migratePaletteHex(g?.color);
+        if (gc) reserved.add(gc);
+      }
+    }
+    for (const h of Array.isArray(dRef.hosts) ? dRef.hosts : []) {
+      _addSnapPerson(names, h?.holder);
+      _addSnapPerson(names, h?.borrow?.by);
+      const st = h?.status;
+      if (st && typeof st === "object") {
+        for (const k of ["running", "external", "waiting", "plan", "gpu_procs"]) {
+          for (const row of Array.isArray(st[k]) ? st[k] : []) {
+            _addSnapPerson(names, row?.person);
+            _addSnapPerson(names, row?.pos?.behind_person);
+          }
+        }
+      }
+    }
+    _collectOccPeopleJs(names, dRef.occ);
+    if (dRef.proj_meta && typeof dRef.proj_meta === "object") {
+      for (const m of Object.values(dRef.proj_meta)) _addSnapPerson(names, /** @type {any} */ (m)?.person);
+    }
+    for (const p of Array.isArray(dRef.sched?.projects) ? dRef.sched.projects : []) _addSnapPerson(names, p?.person);
+    for (const p of Array.isArray(dRef.pool?.pools) ? dRef.pool.pools : []) {
+      for (const r of Array.isArray(p?.user_stats) ? p.user_stats : []) { _addSnapPerson(names, r?.name); _addSnapPerson(names, r?.user); }
+      for (const m of Array.isArray(p?.members) ? p.members : []) _addSnapPerson(names, m);
+      for (const w of Array.isArray(p?.queue?.items) ? p.queue.items : []) {
+        _addSnapPerson(names, w?.person);
+        _addSnapPerson(names, w?.pos?.behind_person);
+      }
+    }
+    for (const cp of Array.isArray(dRef.colab_pools) ? dRef.colab_pools : []) {
+      _addSnapPerson(names, cp?.owner);
+      for (const m of Array.isArray(cp?.members) ? cp.members : []) _addSnapPerson(names, m);
+      for (const ms of Array.isArray(cp?.member_stats) ? cp.member_stats : []) _addSnapPerson(names, ms?.user);
+    }
+    if (dRef.disk && typeof dRef.disk === "object") {
+      _addSnapPerson(names, dRef.disk.person);
+      for (const o of Array.isArray(dRef.disk.owners) ? dRef.disk.owners : []) {
+        if (o?.person && !o?.public) _addSnapPerson(names, o?.name);
+      }
+      for (const bp of Array.isArray(dRef.disk.by_person) ? dRef.disk.by_person : []) _addSnapPerson(names, bp?.name);
+    }
+    for (const s of Array.isArray(dRef.fleet?.servers) ? dRef.fleet.servers : []) {
+      _addSnapPerson(names, s?.holder);
+      _addSnapPerson(names, s?.borrow?.by);
+    }
+  }
+  _collectOccPeopleJs(names, occRef);
+  _collectOccPeopleJs(names, evRef?.occ);
+  _PERSON_FB_CACHE.d = dRef;
+  _PERSON_FB_CACHE.ev = evRef;
+  _PERSON_FB_CACHE.occ = occRef;
+  _PERSON_FB_CACHE.pc = pcRef;
+  _PERSON_FB_CACHE.diskColors = dkRef;
+  _PERSON_FB_CACHE.reserved = reserved;
+  _PERSON_FB_CACHE.map = buildPersonColorFallback(names, existing, reserved);
+  _PERSON_FB_CACHE.dyn = new Map();
+  return _PERSON_FB_CACHE;
+}
+/**
+ * 查询已登记人员的确定性配色（不含未登记陌生名的动态兜底，供头像、共享盘目录等未认领项需回退中性灰/默认色的场景复用，#1251）。
+ * 无 person_colors 的离线旧快照统一让 D.disk.colors 经 buildPersonColorFallback 完成迁移与防碰撞消解后再返回，彻底避免旧色迁撞。
+ * @param {unknown} name
+ * @returns {string | null}
+ */
+function knownPersonColor(name) {
+  const s = typeof name === "string" ? name.trim() : String(name || "").trim();
+  if (!s) return null;
+  if (typeof D !== "undefined" && D?.person_colors?.[s]) return D.person_colors[s];
+  if (typeof OCC_FULL !== "undefined" && OCC_FULL?.person_colors?.[s]) return OCC_FULL.person_colors[s];
+  if (typeof OCC_PLAN !== "undefined" && OCC_PLAN?.person_colors?.[s]) return OCC_PLAN.person_colors[s];
+  if (typeof EV !== "undefined" && EV?.person_colors?.[s]) return EV.person_colors[s];
+  const pCol = _parentPersonColor(s);
+  if (pCol) return pCol;
+  if (typeof D !== "undefined" && D?.disk?.colors?.[s]) {
+    const cache = _ensurePersonFallbackCache();
+    return cache.map[s] || _migratePaletteHex(D.disk.colors[s]) || D.disk.colors[s];
+  }
+  return null;
+}
 function personColor(name, idx = 0) {
   const s = typeof name === "string" ? name.trim() : String(name || "").trim();
-  if (s && typeof D !== "undefined" && D?.disk?.colors?.[s]) return D.disk.colors[s];
+  if (!s) return MEMBER_PALETTE[Math.max(0, Number(idx) || 0) % MEMBER_PALETTE.length];
+  const known = knownPersonColor(s);
+  if (known) return known;
+  const cache = _ensurePersonFallbackCache();
+  if (cache.map[s]) return cache.map[s];
+  const low = s.toLowerCase();
+  if (cache.dyn.has(low)) return /** @type {string} */ (cache.dyn.get(low));
+  // 独立单点兜底：按确定性哈希首选槽线性探测未用色（避开本页保留色），12 人以内绝不撞同色
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-  return MEMBER_PALETTE[(s ? h : Math.max(0, Number(idx) || 0)) % MEMBER_PALETTE.length];
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const c of cache.reserved) counts.set(c, (counts.get(c) || 0) + 1);
+  for (const c of Object.values(cache.map)) counts.set(c, (counts.get(c) || 0) + 1);
+  for (const c of cache.dyn.values()) counts.set(c, (counts.get(c) || 0) + 1);
+  const start = h % MEMBER_PALETTE.length;
+  let picked = "";
+  for (let step = 0; step < MEMBER_PALETTE.length; step++) {
+    const cand = MEMBER_PALETTE[(start + step) % MEMBER_PALETTE.length];
+    if (!counts.has(cand)) { picked = cand; break; }
+  }
+  if (!picked) {
+    picked = MEMBER_PALETTE[start];
+    let best = counts.get(picked) || 0;
+    for (let step = 0; step < MEMBER_PALETTE.length; step++) {
+      const cand = MEMBER_PALETTE[(start + step) % MEMBER_PALETTE.length];
+      const n = counts.get(cand) || 0;
+      if (n < best) { best = n; picked = cand; }
+    }
+  }
+  cache.dyn.set(low, picked);
+  return picked;
 }
 function poolMemColor(name, idx = 0) {
   return personColor(name, idx);

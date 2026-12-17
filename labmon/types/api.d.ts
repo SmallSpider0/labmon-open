@@ -639,6 +639,7 @@ export interface OverviewSnap {
   archived?: readonly ArchivedProject[];
   sched?: SchedSnap | null;
   colors: Readonly<Record<string, string>>;
+  person_colors?: Readonly<Record<string, string>>;
   notices: readonly string[];
   regs: readonly {host: string; queues: readonly {project?: string | null}[] | null}[];
   lan: {ok: boolean; since: number | null};
@@ -663,6 +664,13 @@ export interface ProjectSnap {
   alerts: readonly {key: string; to: string; msg: string; page?: string}[];
   totals?: ProjectTotals;
   thresholds: {stale_s: number};
+}
+
+export interface ProjectEvents {
+  events: Readonly<Record<string, readonly Record<string, unknown>[]>>;
+  occ: Readonly<Record<string, readonly Record<string, unknown>[]>>;
+  colors: Readonly<Record<string, string>>;
+  person_colors?: Readonly<Record<string, string>>;
 }
 
 export interface LaneSnap {

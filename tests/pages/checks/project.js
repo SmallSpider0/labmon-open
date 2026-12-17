@@ -984,8 +984,8 @@ function registerProjectMultiHost259(ctx) {
     const g2 = k2.find(c => c.includes("GPU 利用率")), c2 = k2.find(c => c.includes("CPU 占用"));
     has(g2, 'background:var(--accent)"></span> node-1', "2 台模式 GPU 卡 node-1 用 CC[0]");
     has(c2, 'background:var(--accent)"></span> node-1', "2 台模式 CPU 卡 node-1 与 GPU 卡同色");
-    has(g2, 'background:#1D9E75"></span> node-2', "2 台模式 GPU 卡 node-2 用 CC[1]");
-    has(c2, 'background:#1D9E75"></span> node-2', "2 台模式 CPU 卡 node-2 与 GPU 卡同色");
+    has(g2, 'background:#E86A17"></span> node-2', "2 台模式 GPU 卡 node-2 用 CC[1]");
+    has(c2, 'background:#E86A17"></span> node-2', "2 台模式 CPU 卡 node-2 与 GPU 卡同色");
 
     // 5. 时间线轻量主机筛选（#259/#1162：≤2 台不显示；3–5 台直接内联胶囊；≥6 台切单层自绘单选弹出面板，无原生 <select>）
     run(A, "drawTimeline()");
@@ -1083,12 +1083,14 @@ function registerProjectScaleAndDetails(ctx) {
         ],
       },
       colors: {"proj-a": "#378ADD"},
+      person_colors: {Bob: "#E06D2B", Dave: "#7C5CE0"},
     };
     const C = pjCtx(PJ, anonEv);
     run(C, "drawTimeline()");
     const tl = el(C, "tlbox").innerHTML;
     clean(tl, "项目页脱敏 othersRow 时间线");
     const bobCol = run(C, `personColor("Bob")`), daveCol = run(C, `personColor("Dave")`);
+    ok(bobCol === "#E06D2B" && daveCol === "#7C5CE0", "项目页应优先消费 EV.person_colors：" + bobCol + "," + daveCol);
     has(tl, `fill="${bobCol}"`, "项目页 othersRow 有 person 的历史与在跑条应按成员稳定色渲染");
     has(tl, `fill="${daveCol}"`, "项目页 othersRow 中 Dave 应按其成员稳定色渲染");
     has(tl, 'fill="url(#hatch)"', "项目页 othersRow 无 person 的匿名条仍保留中性灰斜纹");

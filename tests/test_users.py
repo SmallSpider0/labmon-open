@@ -788,8 +788,9 @@ class ViewTest(UsersBase, SmallTest):
                          "alerts": [{"key": "low"}, {"key": "soon"}, {"key": "burst:zz"}, {"key": "x"}]}}
         v = U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))
         self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "regs", "occ",
-                                  "colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access",
+                                  "colors", "person_colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access",
                                   "ephemeral_ended", "colab_pools", "colab_invitation_count", "reports_summary"})
+        self.assertNotIn("某人", v["person_colors"])
         self.assertEqual(v["colab_invitation_count"], 0)
         self.assertEqual(v["reports_summary"], {"pending": 0, "total": 0})
         self.assertEqual([p["pool_id"] for p in v["colab_pools"]], ["colab:amy"])
@@ -919,7 +920,7 @@ class ViewTest(UsersBase, SmallTest):
         self.assertIsNone(v0["pool"])                                        # PR 1 清理旧借用池后安全降级为 None
         # 共享盘：总盘 + 本人 OWNER + 只读公共分组，屏蔽他人、names/owners_set/now
         self.assertEqual([o["name"] for o in v0["disk"]["owners"]], ["OWNER", "公共"])
-        self.assertEqual(v0["disk"]["colors"], {"OWNER": "#1D9E75"})
+        self.assertEqual(v0["disk"]["colors"], {"OWNER": "#139C6E"})
         self.assertEqual([a["key"] for a in v0["disk"]["alerts"]], ["low", "burst:OWNER", "over:owner"])
         for forbidden in ("names", "owners_set", "now"):
             self.assertNotIn(forbidden, v0["disk"])
@@ -3822,6 +3823,115 @@ class CollaborationViewTest(UsersBase, SmallTest):
         self.assertEqual([r["person"] for r in v["occ"]["node"]], ["Boss", None, None])
         self.assertNotIn("secret-", json.dumps(v))
         self.assertNotIn("boss2", json.dumps(v))
+
+    def test_view_person_colors_distinct_consistent_and_zero_leak(self):
+        from labmon import config as CF, fleet as F
+        members = [("u1", "AA1"), ("u2", "BB2"), ("u3", "CC3"), ("u4", "DD4"), ("u5", "EE5"), ("u6", "FF6")]
+        hidden_members = [("u7", "HiddenG"), ("u8", "HiddenH")]
+        all_users = {"amy": {"role": "user", "fleet_person": "Amy"}, "boss": {"role": "admin", "fleet_person": "Boss"}}
+        all_users.update({u: {"role": "user", "fleet_person": p} for u, p in members + hidden_members})
+        owner_map = {"mine": "amy", **{f"sec-{u}": u for u, _ in members}}
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": all_users}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owner_map.get(p)))
+        self.enterContext(mock.patch.object(F, "registered_people", return_value={p: {} for _, p in members + hidden_members}))
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["node"], "active_hosts": ["node"],
+                     "members": ["amy", *(u for u, _ in members)], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        self.enterContext(mock.patch.object(CF, "pools", return_value=pm))
+        snap = self.snapshot({"running": [{**self.job, "project": f"sec-{u}", "name": f"sec-j-{u}"} for u, _ in members]})
+        snap["hosts"][0]["pool_id"] = "p1"
+        snap["disk"] = {"colors": {"AA1": "#169C72", "BB2": "#169C72", "HiddenG": "#2E7DD1"}, "owners": []}
+        snap_before = json.dumps(snap, sort_keys=True)
+        boss = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "adm-k")
+        # 双序：先普通用户后管理员，再先管理员后普通用户，颜色 100% 一致且零泄露、不改原 snap
+        uv1 = U.view(self.who, snap, self.acc)
+        av1 = U.view(boss, snap)
+        av2 = U.view(boss, snap)
+        uv2 = U.view(self.who, snap, self.acc)
+        self.assertEqual(json.dumps(snap, sort_keys=True), snap_before)
+        expected_vis = {p for _, p in members}
+        self.assertTrue(expected_vis <= set(uv1["person_colors"]))
+        self.assertEqual(len({uv1["person_colors"][p] for p in expected_vis}), len(expected_vis))
+        for p in expected_vis:
+            self.assertEqual(uv1["person_colors"][p], av1["person_colors"][p])
+            self.assertEqual(uv2["person_colors"][p], av2["person_colors"][p])
+        for _, hp in hidden_members:
+            self.assertNotIn(hp, uv1["person_colors"])
+            self.assertNotIn(hp, json.dumps(uv1))
+
+    def test_project_events_and_view_occ_person_colors_no_leak(self):
+        from labmon import config as CF, fleet as F
+        members = [("u1", "AA1"), ("u2", "BB2"), ("u3", "CC3"), ("u4", "DD4"), ("u5", "EE5")]
+        all_users = {"amy": {"role": "user", "fleet_person": "Amy"}, "boss": {"role": "admin", "fleet_person": "Boss"},
+                     "ghost": {"role": "user", "fleet_person": "GhostX"}}
+        all_users.update({u: {"role": "user", "fleet_person": p} for u, p in members})
+        owner_map = {"mine": "amy", "sec-ghost": "ghost", **{f"sec-{u}": u for u, _ in members}}
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": all_users}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owner_map.get(p)))
+        self.enterContext(mock.patch.object(F, "registered_people", return_value={"Amy": {}, "GhostX": {}, **{p: {} for _, p in members}}))
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["node"], "active_hosts": ["node"],
+                     "members": ["amy", *(u for u, _ in members)], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        self.enterContext(mock.patch.object(CF, "pools", return_value=pm))
+        snap = self.snapshot({"running": []})
+        snap["hosts"][0]["pool_id"] = "p1"
+        occ_rows = [{"p": f"sec-{u}", "n": f"sec-t-{u}", "t0": T0 - 200, "t1": T0 - 100, "g": [i], "st": "done"} for i, (u, _) in enumerate(members)]
+        occ_rows.append({"p": "sec-ghost", "n": "sec-t-ghost", "t0": T0 - 200, "t1": T0 - 100, "g": [5], "st": "done"})
+        snap["occ"] = {"node": occ_rows}
+        self.enterContext(mock.patch.object(U, "access", return_value=self.acc))
+        ev_raw = {"events": {"node": []}, "occ": {"node": occ_rows}, "colors": {"mine": "#2E7DD1", "sec-u1": "#E06D2B"}}
+        ev_view = U.project_events_view(self.who, ev_raw, snap, [{"id": "node"}])
+        occ_view = U.view_occ(self.who, snap, days=7, acc=self.acc)
+        ov_view = U.view(self.who, snap, self.acc)
+        vis_set = {p for _, p in members}
+        self.assertEqual(set(ev_view["person_colors"]), vis_set)
+        self.assertEqual(set(occ_view["person_colors"]), vis_set)
+        self.assertEqual(len(set(ev_view["person_colors"].values())), len(members))
+        for p in vis_set:
+            self.assertEqual(ev_view["person_colors"][p], ov_view["person_colors"][p])
+            self.assertEqual(occ_view["person_colors"][p], ov_view["person_colors"][p])
+        self.assertNotIn("GhostX", ev_view["person_colors"])
+        self.assertNotIn("sec-", json.dumps(ev_view))
+
+    def test_person_colors_account_colliding_with_other_person_name(self):
+        from labmon import config as CF, fleet as F
+        # PR #1256 R1 Codex P2 上游集成回归：账号 alice 绑定 Bob、账号 other 绑定 Alice
+        all_users = {
+            "amy": {"role": "user", "fleet_person": "Amy"},
+            "boss": {"role": "admin", "fleet_person": "Boss"},
+            "alice": {"role": "user", "fleet_person": "Bob"},
+            "other": {"role": "user", "fleet_person": "Alice"},
+        }
+        owner_map = {"mine": "amy", "sec-alice-p": "other", "sec-bob-p": "alice"}
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": all_users}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owner_map.get(p)))
+        self.enterContext(mock.patch.object(F, "registered_people", return_value={"Amy": {}, "Boss": {}, "Alice": {}, "Bob": {}}))
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["node"], "active_hosts": ["node"],
+                     "members": ["amy", "alice", "other"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        self.enterContext(mock.patch.object(CF, "pools", return_value=pm))
+        snap = self.snapshot({"running": [
+            {**self.job, "project": "sec-alice-p", "name": "sec-ja"},
+            {**self.job, "project": "sec-bob-p", "name": "sec-jb"},
+        ]})
+        snap["hosts"][0]["pool_id"] = "p1"
+        snap["disk"] = {"colors": {"Alice": "#139C6E"}, "owners": [{"name": "Alice", "person": True, "b": 1}]}
+        snap["pool"] = {"pools": [{
+            "id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": [{"id": "node", "online": True}],
+            "members": ["amy", "alice", "other"],
+            "user_stats": [
+                {"user": "amy", "name": "Amy", "gpus": 0, "running": 0, "queued": 0, "active": False},
+                {"user": "other", "name": "Alice", "gpus": 1, "running": 1, "queued": 0, "active": True},
+                {"user": "alice", "name": "Bob", "gpus": 1, "running": 1, "queued": 0, "active": True},
+            ],
+        }]}
+        boss = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "adm-k")
+        uv = U.view(self.who, snap, self.acc)
+        av = U.view(boss, snap)
+        self.assertEqual(uv["person_colors"]["Alice"], "#139C6E")
+        self.assertEqual(av["person_colors"]["Alice"], "#139C6E")
+        self.assertEqual(uv["person_colors"]["Bob"], av["person_colors"]["Bob"])
+        self.assertNotEqual(uv["person_colors"]["Alice"], uv["person_colors"]["Bob"])
+        self.assertEqual(av["person_colors"]["other"], av["person_colors"]["Alice"])
+        self.assertEqual(av["person_colors"]["alice"], av["person_colors"]["Bob"])
+        self.assertEqual(av["disk"]["colors"]["Alice"], "#139C6E")
 
 
 if __name__ == "__main__":

@@ -67,11 +67,22 @@ if TYPE_CHECKING:
         code: str
         why: str
 
-# 计划项（分组）、项目、共享盘上各人的配色顺序（12 色纯彩，中性灰保留给他人占用/外部任务）；配置里写 color 可覆盖
+# 计划项（分组）、项目、全站成员与共享盘的唯一 12 色感知高对比配色顺序（参考 Tableau 10 / Okabe-Ito 并按 CIELAB 拉开感知色距，
+# 全 12 色两两 Lab ΔE >= 26.7、前 8 色 >= 30.8、前 11 色仅 1 个绿色，避开警示红与低饱和中性灰，中性灰保留给无归属匿名/外部任务；
+# 须与 common.js:MEMBER_PALETTE 保持完全一致）；配置里写 color 可覆盖
 PALETTE = [
-    "#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922",
-    "#0F9D9A", "#9B5DE5", "#2563EB", "#C89B14", "#E05A6D",
+    "#2563EB", "#E86A17", "#7C4DFF", "#139C6E", "#D83A84", "#C8920A",
+    "#0694B3", "#8D5524", "#B832C9", "#3B5298", "#E07A9A", "#6B8E23",
 ]
+LEGACY_PALETTE_MAP = {  # 可删（2027-06-01 后可删）：旧 12 色/8 色自动色板到新唯一 12 色板的 1:1 迁移映射，杜绝历史落盘旧色与新色同屏混打近色
+    "#7F77DD": "#7C4DFF", "#1D9E75": "#139C6E", "#D85A30": "#E86A17", "#378ADD": "#2563EB",
+    "#D4537E": "#D83A84", "#BA7517": "#8D5524", "#639922": "#6B8E23", "#0F9D9A": "#0694B3",
+    "#0E8A9B": "#0694B3", "#9B5DE5": "#B832C9", "#C89B14": "#C8920A", "#E05A6D": "#E07A9A",
+    "#2E7DD1": "#2563EB", "#E06D2B": "#E86A17", "#7C5CE0": "#7C4DFF", "#169C72": "#139C6E",
+    "#D44A86": "#D83A84", "#C78A16": "#C8920A", "#0C8FA8": "#0694B3", "#B84A39": "#8D5524",
+    "#4F5BD5": "#3B5298", "#9A6324": "#8D5524", "#A948B8": "#B832C9",
+}
+COLOR_NEAR_DE = 20.0           # CIELAB ΔE76 近色避让阈值：自动分配色优先与已用色/手填色保持至少此感知色距
 LEGACY_GRAY_COLOR = "#888780"  # 可删（2027-06-01 后可删）：旧 8 色调色板第 8 色中性灰，用于读取历史 colors.json 时自动迁出
 COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
 GRAY_CHROMA_MIN = 28           # RGB 极差（max - min）低于此值判为低饱和中性灰，保留给他人占用/外部任务
@@ -92,15 +103,277 @@ def is_legacy_gray(val: object) -> bool:
     return isinstance(val, str) and val.strip().upper() == LEGACY_GRAY_COLOR
 
 
+def _vivid_hex_color(val: object) -> str | None:
+    """校验并返回合法的高饱和 6 位大写 #RRGGBB；非合法色值、历史旧灰或低饱和中性灰返回 None。"""
+    s = val.strip() if isinstance(val, str) else ""
+    if not COLOR_RE.fullmatch(s) or is_legacy_gray(s):
+        return None
+    r, g, b = int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)
+    if max(r, g, b) - min(r, g, b) < GRAY_CHROMA_MIN:
+        return None
+    return s.upper()
+
+
+def migrate_palette_color(val: object) -> str | None:
+    """将历史自动色板颜色无损迁入当前唯一 12 色 PALETTE；非旧色板的合法高饱和自定义色原样保留，旧灰/非法返回 None。"""
+    col = _vivid_hex_color(val)
+    if not col:
+        return None
+    return LEGACY_PALETTE_MAP.get(col, col)
+
+
+def _hex_to_lab(col: str) -> tuple[float, float, float]:
+    """6 位 #RRGGBB → D65 CIELAB (L*, a*, b*)。"""
+    r, g, b = int(col[1:3], 16) / 255.0, int(col[3:5], 16) / 255.0, int(col[5:7], 16) / 255.0
+    lr, lg, lb = ((((c + 0.055) / 1.055) ** 2.4) if c > 0.04045 else (c / 12.92) for c in (r, g, b))
+    x = (lr * 0.4124564 + lg * 0.3575761 + lb * 0.1804375) / 0.95047
+    y = lr * 0.2126729 + lg * 0.7151522 + lb * 0.0721750
+    z = (lr * 0.0193339 + lg * 0.1191920 + lb * 0.9503041) / 1.08883
+    fx, fy, fz = ((t ** (1.0 / 3.0)) if t > 0.008856 else (7.787 * t + 16.0 / 116.0) for t in (x, y, z))
+    return 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
+
+
+def color_lab_distance(c1: str, c2: str) -> float:
+    """计算两个 #RRGGBB 颜色的感知色距（CIELAB ΔE76，全站唯一感知色距实现，#1251）。"""
+    l1, a1, b1 = _hex_to_lab(c1)
+    l2, a2, b2 = _hex_to_lab(c2)
+    return math.sqrt((l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2)
+
+
+def _min_lab_distance(cand: str, refs: Iterable[str]) -> float:
+    best = math.inf
+    for ref in refs:
+        d = color_lab_distance(cand, ref)
+        if d < best:
+            best = d
+    return best
+
+
+def _pick_distinct_palette_color(avoid: set[str], counts: Mapping[str, int]) -> str:
+    """从 PALETTE 中挑选最佳不撞色/不近色：优先未用且与 avoid 最小 Lab ΔE >= COLOR_NEAR_DE 的首个色；
+    其次挑与 avoid 最小 ΔE 最大的未用色；12 色全满时挑使用次数最少的色（同次数按 PALETTE 顺序稳定选择）。"""
+    valid_refs = [c for c in avoid if COLOR_RE.fullmatch(c)]
+    free = [c for c in PALETTE if c not in avoid]
+    if free:
+        if not valid_refs:
+            return free[0]
+        for c in free:
+            if _min_lab_distance(c, valid_refs) >= COLOR_NEAR_DE:
+                return c
+        return max(free, key=lambda c: _min_lab_distance(c, valid_refs))
+    return min(PALETTE, key=lambda c: (counts.get(c, 0), -_min_lab_distance(c, valid_refs) if valid_refs else 0.0))
+
+
 def validate_project_color(val: object, field: str = "color") -> str:
     """校验项目顶层主色（monitor.toml 的 color）：须为合法 6 位 #RRGGBB 且非低饱和中性灰（中性灰保留给他人占用/外部任务）。"""
     s = str(val).strip() if isinstance(val, str) else ""
     if not COLOR_RE.fullmatch(s):
         raise ConfigError(f"项目颜色要写成 #rrggbb：{val!r}", field)
-    r, g, b = int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)
-    if max(r, g, b) - min(r, g, b) < GRAY_CHROMA_MIN:
+    vivid = _vivid_hex_color(s)
+    if not vivid:
         raise ConfigError(f"项目颜色 {s} 过于接近中性灰（中性灰保留给他人占用/外部任务），请改用饱和彩色", field)
-    return s.upper()
+    return vivid
+
+
+def resolve_person_colors(
+    base_people: Iterable[str],
+    visible_people: Iterable[str],
+    existing_colors: Mapping[str, Any] | None = None,
+    *,
+    aliases: Mapping[str, str] | None = None,
+    visible_accounts: Iterable[str] = (),
+    reserved_colors: Iterable[str] = (),
+) -> dict[str, str]:
+    """全站唯一无碰撞人员配色表算法（#1251）：
+    - 先对与查看者无关的全组规范基线人名池做确定性两阶段分配（base_people 为规范人员身份，绝不经 aliases 二次转义）：
+      1) existing_colors（如共享盘 disk.colors）中的历史旧色板自动迁入新唯一 12 色，保留首个不冲突且不撞 reserved_colors（手填项目色）的合法高饱和色；
+      2) 其余人按大小写不敏感字典序优先挑选 PALETTE 中未用且与已用/手填色感知色距 >= COLOR_NEAR_DE 的高对比色（12 人以内严格 0 碰撞）；
+    - aliases 仅用于账号别名归并：若某账号名与已知规范人员名忽略大小写重名，规范人员名绝不被转义且在输出键中永远优先；
+    - visible_accounts 为明确来自账号字段的可见账号名，归并至绑定人员同色且绝不覆盖同名规范人员键；
+    - 最终严格按 visible_people ∪ visible_accounts 白名单裁剪返回，绝不泄露任何不可见成员。"""
+    vis_people = {s for p in visible_people if isinstance(p, str) and (s := p.strip())}
+    vis_accts = {s for a in visible_accounts if isinstance(a, str) and (s := a.strip())}
+    if not vis_people and not vis_accts:
+        return {}
+
+    raw_alias_cf: dict[str, str] = {}
+    for k, v in (aliases or {}).items():
+        if isinstance(k, str) and isinstance(v, str):
+            ks, vs = k.strip(), v.strip()
+            if ks and vs:
+                raw_alias_cf[ks.casefold()] = vs
+
+    # 1. 建立规范人员池（base_people 与 aliases 目标人员均视为规范身份，绝不再次套用 aliases 转义）
+    canon_pool: dict[str, str] = {}
+    base_clean = sorted({s for x in base_people if isinstance(x, str) and (s := x.strip())}, key=lambda n: (n.casefold(), n))
+    for s in base_clean:
+        canon_pool.setdefault(s.casefold(), s)
+    for target in sorted(set(raw_alias_cf.values()), key=lambda n: (n.casefold(), n)):
+        canon_pool.setdefault(target.casefold(), target)
+    known_canon_cf = set(canon_pool.keys())
+    # 仅不与已知规范人员重名的别名可安全用于未显式标注身份的键
+    safe_alias_cf = {kcf: vs for kcf, vs in raw_alias_cf.items() if kcf not in known_canon_cf or kcf == vs.casefold()}
+
+    def _person_canon_key(name: str) -> str:
+        cf = name.casefold()
+        if cf in known_canon_cf:
+            return cf
+        return safe_alias_cf.get(cf, name).casefold()
+
+    for s in sorted(vis_people, key=lambda n: (n.casefold(), n)):
+        cf = s.casefold()
+        c = s if cf in known_canon_cf else safe_alias_cf.get(cf, s)
+        canon_pool.setdefault(c.casefold(), c)
+    for a in sorted(vis_accts, key=lambda n: (n.casefold(), n)):
+        target = raw_alias_cf.get(a.casefold(), a)
+        canon_pool.setdefault(target.casefold(), target)
+
+    reserved_set = {c for raw in reserved_colors if (c := _vivid_hex_color(raw))}
+    existing_by_cf: dict[str, str] = {}
+    if isinstance(existing_colors, Mapping):
+        items = sorted(
+            ((k.strip(), v) for k, v in existing_colors.items() if isinstance(k, str) and k.strip() and k.strip() != "公共"),
+            key=lambda kv: (kv[0].casefold(), kv[0]),
+        )
+        for is_alias_pass in (False, True):
+            for k, v in items:
+                col = migrate_palette_color(v)
+                if not col:
+                    continue
+                kcf = k.casefold()
+                ccf = _person_canon_key(k)
+                if (kcf != ccf) != is_alias_pass:
+                    continue
+                existing_by_cf.setdefault(ccf, col)
+
+    ordered_cf = sorted(canon_pool.keys(), key=lambda cf: (cf, canon_pool[cf]))
+    canon_color: dict[str, str] = {}
+    used_colors: set[str] = set()
+    counts: dict[str, int] = {c: 1 for c in reserved_set}
+    for cf in ordered_cf:
+        ec = existing_by_cf.get(cf)
+        if not ec or ec in used_colors or ec in reserved_set:
+            continue
+        if reserved_set and _min_lab_distance(ec, reserved_set) < COLOR_NEAR_DE:
+            continue
+        if used_colors and _min_lab_distance(ec, used_colors) < COLOR_NEAR_DE:
+            continue
+        canon_color[cf] = ec
+        used_colors.add(ec)
+        counts[ec] = counts.get(ec, 0) + 1
+    for cf in ordered_cf:
+        if cf in canon_color:
+            continue
+        picked = _pick_distinct_palette_color(used_colors | reserved_set, counts)
+        canon_color[cf] = picked
+        used_colors.add(picked)
+        counts[picked] = counts.get(picked, 0) + 1
+
+    # 规范人员键优先输出，明确账号键仅在键名不冲突时补充，绝不覆盖同名规范人员主色
+    out: dict[str, str] = {}
+    for v in sorted(vis_people, key=lambda n: (n.casefold(), n)):
+        out[v] = canon_color[_person_canon_key(v)]
+    for a in sorted(vis_accts, key=lambda n: (n.casefold(), n)):
+        if a not in out:
+            out[a] = canon_color[raw_alias_cf.get(a.casefold(), a).casefold()]
+    return {k: out[k] for k in sorted(out, key=lambda n: (n.casefold(), n))}
+
+
+def resolve_project_colors(
+    projects: Iterable[Mapping[str, Any]],
+    person_colors: Mapping[str, str] | None = None,
+    existing_colors: Mapping[str, Any] | None = None,
+    *,
+    project_people: Mapping[str, str | None] | None = None,
+) -> dict[str, str]:
+    """全站唯一项目色协调算法（#1251）：
+    1) 手填 color（monitor.toml 显式配置的合法非灰颜色）原样保留，并计入已占用色；
+    2) 未手填 color 且归属某成员的第 1 个活跃项目，直接继承该成员唯一主色 person_colors[person]（未与手填色撞色/近色时）；
+    3) 同一成员第 2 个及以后默认色项目，或无主默认色项目，从唯一 12 色 PALETTE 优先挑选既不撞已用项目色、也不撞全部成员主色且 Lab ΔE >= COLOR_NEAR_DE 的高对比色；
+    4) 历史非活跃项目迁出旧灰并保留于返回字典。"""
+    pcols_exact: dict[str, str] = {}
+    pcols_cf: dict[str, str] = {}
+    for name, raw in (person_colors or {}).items():
+        if isinstance(name, str) and (ns := name.strip()):
+            col = migrate_palette_color(raw)
+            if col:
+                pcols_exact[ns] = col
+                pcols_cf.setdefault(ns.casefold(), col)
+    all_person_cols = set(pcols_exact.values())
+
+    active_rows: list[Mapping[str, Any]] = []
+    seen_ids: set[str] = set()
+    for p in projects:
+        pid = p.get("id")
+        if isinstance(pid, str) and pid and pid not in seen_ids:
+            seen_ids.add(pid)
+            active_rows.append(p)
+
+    out: dict[str, str] = {}
+    used: set[str] = set()
+    counts: dict[str, int] = {}
+
+    def _assign(pid: str, col: str) -> None:
+        out[pid] = col
+        used.add(col)
+        counts[col] = counts.get(col, 0) + 1
+
+    # 1. 手填项目主色优先锁定
+    default_rows: list[Mapping[str, Any]] = []
+    for p in active_rows:
+        pid = str(p["id"])
+        raw_manual = p.get("color")
+        manual = _vivid_hex_color(raw_manual)
+        if manual:
+            _assign(pid, manual)
+        else:
+            default_rows.append(p)
+
+    # 2. 归属某成员的首个默认色项目直接锚定该成员主色（保证一人一项目跨视角/跨页 100% 同色）
+    anchored_people: set[str] = set()
+    remaining_rows: list[Mapping[str, Any]] = []
+    for p in default_rows:
+        pid = str(p["id"])
+        raw_person = (project_people or {}).get(pid) or p.get("person")
+        ps = raw_person.strip() if isinstance(raw_person, str) and raw_person.strip() else ""
+        pcf = ps.casefold()
+        pcol = (pcols_exact.get(ps) or pcols_cf.get(pcf)) if ps else None
+        if (
+            pcol
+            and pcf not in anchored_people
+            and pcol not in used
+            and (not used or _min_lab_distance(pcol, used) >= COLOR_NEAR_DE)
+        ):
+            anchored_people.add(pcf)
+            _assign(pid, pcol)
+        else:
+            remaining_rows.append(p)
+
+    # 3. 成员第 2 个及以后默认色项目、无主默认色项目：避开所有已用项目色与全部成员主色
+    for p in remaining_rows:
+        pid = str(p["id"])
+        avoid_full = used | all_person_cols
+        ex = migrate_palette_color((existing_colors or {}).get(pid))
+        if (
+            ex
+            and ex in PALETTE
+            and ex not in avoid_full
+            and (not avoid_full or _min_lab_distance(ex, avoid_full) >= COLOR_NEAR_DE)
+        ):
+            _assign(pid, ex)
+            continue
+        if any(c not in avoid_full for c in PALETTE):
+            _assign(pid, _pick_distinct_palette_color(avoid_full, counts))
+        else:
+            _assign(pid, _pick_distinct_palette_color(used, counts))
+
+    # 4. 保留历史非活跃项目色（同时迁出旧灰）
+    for pid, raw in (existing_colors or {}).items():
+        if not isinstance(pid, str) or not pid or pid in out:
+            continue
+        mig = migrate_palette_color(raw)
+        out[pid] = mig if mig else _pick_distinct_palette_color(used | all_person_cols, counts)
+    return out
 
 
 def pick_color(
