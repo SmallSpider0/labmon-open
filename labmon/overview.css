@@ -3246,13 +3246,13 @@ body.more-open { overflow: hidden; }
 .arch-reg-item code { overflow-wrap: anywhere; }
 .arch-skip-item { font-size: 12px; line-height: 1.45; color: var(--warn); overflow-wrap: anywhere; }
 .arch-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-/* 管理员团队 Google Drive OAuth 客户端紧凑配置栏（#1239） */
+/* 管理员团队 Google Drive OAuth 客户端配置栏与顶栏二级按钮（#1239、#1315） */
 .colab-oauth-bar { padding: 10px 14px; margin-bottom: 12px; }
 .colab-oauth-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .colab-oauth-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .colab-oauth-form { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .colab-oauth-tabs { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
-.colab-oauth-tabs .btn.on { background: color-mix(in srgb, var(--accent) 14%, var(--card)); border-color: var(--accent); color: var(--accent); }
+.colab-oauth-tabs .btn.on, .colab-oauth-top-btn.on { background: color-mix(in srgb, var(--accent) 14%, var(--card)); border-color: var(--accent); color: var(--accent); }
 .colab-oauth-fields { display: flex; flex-direction: column; gap: 6px; }
 .colab-oauth-ta { width: 100%; min-height: 82px; font-size: 12px; resize: vertical; }
 .colab-oauth-row { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; align-items: center; }
