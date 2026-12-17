@@ -263,7 +263,7 @@ class DriveAuthProvider:
     """本机 Google Drive 短寿命 access_token 提供者（零 refresh_token 出本机）。
 
     特性：
-    - 缺省复用 Colab 登录，显式远端才读 rclone 环境和配置；
+    - 缺省复用 Colab 登录（仅限本机目录共享/撤权、体检与 `--local` 本机操作；`export_vm_auth` 拒绝向远端 VM 下发宽权限 Colab 登录令牌，远端 VM 同步须显式指定独立 Drive-only `rclone` 远端）；
     - 按真实到期时间与 min_ttl_s 校验复用，绝不伪造有效期，绝不返回过期令牌；
     - 真 Singleflight：普通刷新与并发强制刷新均共享同一在途刷新结果与失败；
     - 有自配 `client_id` + `client_secret` + `refresh_token` 时直刷 Google OAuth2 token 端点；
@@ -1342,7 +1342,11 @@ def sync_remote_push_out(
 
 def _add_common_drive_args(ap: argparse.ArgumentParser) -> None:
     CL.add_colab_args(ap)
-    ap.add_argument("--remote", default=None, help="本机 rclone Drive 远端名（省略时复用 Colab 登录）")
+    ap.add_argument(
+        "--remote",
+        default=None,
+        help="本机独立 Drive-only rclone 远端名（远端 VM 同步必填，绝不向 VM 下发 Colab 登录令牌；仅 --local 本机操作省略时复用 Colab 登录）",
+    )
     ap.add_argument("--root-folder-id", default="", help="可选：覆盖 Drive 根目录文件夹 ID（用于访问原生共享文件夹）")
     ap.add_argument("--pool-root", default="", help="可选：共享池 Drive 根目录（与 --user 成对启用双端路径围栏）")
     ap.add_argument("--user", default="", help="可选：成员用户名（与 --pool-root 成对启用双端路径围栏）")

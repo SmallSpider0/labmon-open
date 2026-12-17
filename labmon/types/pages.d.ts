@@ -123,6 +123,9 @@ declare global {
   function colabInvitationCount(): number;
   function colabInvitationsList(): any[];
   function colabClearSensitive(): void;
+  function colabClearPoolCache(pid: string): void;
+  function colabSnapInvitationCount(): number | null;
+  function colabSyncInvitationsFromSnap(prevSnapCount?: number | null): void;
   function colabEnsureLive(force?: boolean): Promise<void>;
   function colabInvAcceptSubmit(pid: string, iid: string): Promise<void>;
   function colabInviteLockedBadges(st: any): Record<string, string>;

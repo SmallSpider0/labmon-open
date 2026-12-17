@@ -18,8 +18,8 @@ const COLAB_SYNCING = {};      // pid -> 正在触发供给端即时同步
 const COLAB_GRAB_BUSY = {};    // pid -> 正在执行主卡抢卡写操作
 /** @type {any} */
 let COLAB_GRAB_CLOCK = null;
-/** @type {{user: string | null, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null}} */
-const COLAB_LIVE = {user: null, invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null};
+/** @type {{user: string | null, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null, snapCount: number | null}} */
+const COLAB_LIVE = {user: null, invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null, snapCount: null};
 
 // Colab Drive 共享与体检白名单错误码唯一中文映射（严禁渲染底层异常或 OAuth 原文）
 const COLAB_DRIVE_ERROR_TEXT = {
@@ -183,6 +183,7 @@ function colabClearSensitive() {
   COLAB_LIVE.err = null;
   COLAB_LIVE.at = 0;
   COLAB_LIVE.busyKey = null;
+  COLAB_LIVE.snapCount = null;
   if (typeof CED !== "undefined" && CED) colabEditLeave();
   if (typeof CGRAB !== "undefined" && CGRAB) colabGrabLeave();
   for (const k of Object.keys(COLAB_SER)) delete COLAB_SER[k];
@@ -202,22 +203,71 @@ function colabClearPoolCache(pid) {
   delete COLAB_HIST_UI[pid];
 }
 
+/** 读取 `/overview.json` 快照中的待接受邀请数（未提供时返回 null）。 */
+function colabSnapInvitationCount() {
+  return typeof D?.colab_invitation_count === "number" && Number.isFinite(D.colab_invitation_count)
+    ? Math.max(0, Math.floor(D.colab_invitation_count))
+    : null;
+}
+
+/**
+ * `/overview.json` 快照更新后同步邀请缓存与导航红点：
+ * - 无论当前是否在 `#/colab`，只要快照邀请数变化或与实时缓存不一致，立即作废陈旧 `COLAB_LIVE.invitations`；
+ * - 若当前正处于 `#/colab` 则立即强制重拉实时列表；若在其他页面则让 `colabInvitationCount()` 立即采用最新快照数，
+ *   并在用户切回 `#/colab` 时跳过 15 秒节流立刻重新拉取。
+ * @param {number | null} [prevSnapCount]
+ */
+function colabSyncInvitationsFromSnap(prevSnapCount = null) {
+  if (!LIVE || !ME?.name) return;
+  const nextSnap = colabSnapInvitationCount();
+  if (nextSnap === null) return;
+  const liveActive = COLAB_LIVE.user === ME.name && Array.isArray(COLAB_LIVE.invitations);
+  const changedFromPrev = prevSnapCount !== null && nextSnap !== prevSnapCount;
+  const divergedFromLive = liveActive && (COLAB_LIVE.snapCount !== nextSnap || COLAB_LIVE.invitations.length !== nextSnap);
+  if (!changedFromPrev && !divergedFromLive) return;
+  COLAB_LIVE.invitations = null;
+  COLAB_LIVE.loaded = false;
+  COLAB_LIVE.at = 0;
+  COLAB_LIVE.snapCount = nextSnap;
+  if (route().kind === "colab") colabEnsureLive(true);
+}
+
+/** 本地接受/拒绝邀请成功后即时同步内存列表与快照计数，避免等待 poll 期间旧快照倒退闪烁。 @param {string} iid */
+function colabDropLocalInvitation(iid) {
+  if (Array.isArray(COLAB_LIVE.invitations)) {
+    COLAB_LIVE.invitations = COLAB_LIVE.invitations.filter(x => String(x?.invite_id) !== iid);
+    const n = COLAB_LIVE.invitations.length;
+    if (D && typeof D.colab_invitation_count === "number") D.colab_invitation_count = n;
+    COLAB_LIVE.snapCount = n;
+  } else if (D && typeof D.colab_invitation_count === "number") {
+    const n = Math.max(0, Math.floor(D.colab_invitation_count) - 1);
+    D.colab_invitation_count = n;
+    COLAB_LIVE.snapCount = n;
+  }
+}
+
 /** 获取当前用户待接受邀请列表（优先实时拉取，离线回退 D._colab_invitations）。 */
 function colabInvitationsList() {
   if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && Array.isArray(COLAB_LIVE.invitations)) {
     return COLAB_LIVE.invitations;
   }
-  if (Array.isArray(D?._colab_invitations)) return D._colab_invitations;
+  if (!LIVE && Array.isArray(D?._colab_invitations)) return D._colab_invitations;
+  if (Array.isArray(D?._colab_invitations) && colabSnapInvitationCount() === null) return D._colab_invitations;
   return [];
 }
 
-/** 获取当前用户待接受邀请数量（用于导航红点与提示）。 */
+/** 获取当前用户待接受邀请数量（用于导航红点与提示；若快照计数已变动则立即以最新快照为准，不被旧缓存遮蔽）。 */
 function colabInvitationCount() {
+  const snapCnt = colabSnapInvitationCount();
   if (LIVE && ME?.name && COLAB_LIVE.user === ME.name && Array.isArray(COLAB_LIVE.invitations)) {
-    return COLAB_LIVE.invitations.length;
+    if (snapCnt === null || COLAB_LIVE.snapCount === snapCnt) {
+      return COLAB_LIVE.invitations.length;
+    }
+    return snapCnt;
   }
+  if (snapCnt !== null) return snapCnt;
   if (Array.isArray(D?._colab_invitations)) return D._colab_invitations.length;
-  return Math.max(0, Number(D?.colab_invitation_count) || 0);
+  return 0;
 }
 
 /** 获取非池主成员当前池的本人 Drive 共享状态（合并 /api/colab/pools 返回的链接）。 @param {any} p */
@@ -238,11 +288,14 @@ async function colabEnsureLive(force = false) {
     COLAB_LIVE.myDriveByPool = {};
     COLAB_LIVE.loaded = false;
     COLAB_LIVE.at = 0;
+    COLAB_LIVE.snapCount = null;
   }
   const now = Date.now();
+  const snapCnt = colabSnapInvitationCount();
   if (!force) {
     if (COLAB_LIVE.loading && COLAB_LIVE.user === reqUser) return;
-    if ((COLAB_LIVE.loaded || COLAB_LIVE.at > 0) && COLAB_LIVE.user === reqUser && now - COLAB_LIVE.at < 15000) return;
+    const snapFresh = snapCnt === null || COLAB_LIVE.snapCount === snapCnt;
+    if ((COLAB_LIVE.loaded || COLAB_LIVE.at > 0) && COLAB_LIVE.user === reqUser && snapFresh && now - COLAB_LIVE.at < 15000) return;
   }
   const reqId = ++COLAB_LIVE.reqId;
   COLAB_LIVE.user = reqUser;
@@ -259,6 +312,9 @@ async function colabEnsureLive(force = false) {
     }
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     COLAB_LIVE.invitations = Array.isArray(j.invitations) ? j.invitations : [];
+    const liveN = COLAB_LIVE.invitations.length;
+    if (D && typeof D.colab_invitation_count === "number") D.colab_invitation_count = liveN;
+    COLAB_LIVE.snapCount = liveN;
     if (Array.isArray(j.pools)) {
       /** @type {Record<string, any>} */
       const map = {};
@@ -274,6 +330,7 @@ async function colabEnsureLive(force = false) {
     if (COLAB_LIVE.reqId !== reqId || ME?.name !== reqUser) return;
     COLAB_LIVE.err = colabFriendlyErr(e?.message || e, "读取邀请与目录状态失败");
     COLAB_LIVE.at = Date.now();
+    COLAB_LIVE.snapCount = snapCnt;
   }
   if (COLAB_LIVE.reqId === reqId && ME?.name === reqUser) {
     COLAB_LIVE.loading = false;
@@ -2408,7 +2465,7 @@ function colabOnboardCard(pid, p = null, opts = {}) {
       </div>
       <ol class="colab-manual-ol sm">
         <li><code>${esc(manualSteps[0])}</code> <span class="mut">更新命令行与 skill</span></li>
-        <li><code>${esc(manualSteps[1])}</code> <span class="mut">自动发现可用 GCP 配额项目并体检 Drive 共享（默认零 rclone，未就绪也不阻断算力）</span></li>
+        <li><code>${esc(manualSteps[1])}</code> <span class="mut">自动发现可用 GCP 配额项目并体检本机 Drive 目录共享（默认免装 rclone，未就绪不阻断算力；远端 VM 同步须另配独立 Drive-only rclone 远端）</span></li>
         <li><code>${esc(manualSteps[2])}</code> <span class="mut">领取受限供给端令牌并 0600 落盘</span></li>
         <li><code>${esc(manualSteps[3])}</code> <span class="mut">安装本机常驻守护（随后跑 <code>labmon colab host status --pool ${esc(pid)} --json</code> 验证）</span></li>
       </ol>
@@ -3516,7 +3573,7 @@ function colabEditDrawer(pid) {
         showNever: true,
       })}</div>
     </details>
-    <div class="sm mut" style="margin-top:8px">Drive 共享分级体检（默认零 rclone）：</div>
+    <div class="sm mut" style="margin-top:8px">本机 Drive 目录共享分级体检（默认免装 rclone；远端 VM 同步须另配独立 Drive-only rclone 远端）：</div>
     <div class="storage-note-cmd" style="margin-top:4px"><code>${esc(driveSetupCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(driveSetupCmd)}">复制体检命令</button></div>
     <div class="sm mut" style="margin-top:6px">常驻守护安装（推荐）：</div>
     <div class="storage-note-cmd" style="margin-top:4px"><code>${esc(installCmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(installCmd)}">复制常驻命令</button></div>
@@ -4271,6 +4328,7 @@ async function colabInvAcceptSubmit(pid, iid) {
   try {
     await colabPost(colabPoolApi(pid, "/members/accept"), {invite_id: iid, google_email: rawEmail}, "接受邀请");
     popClose();
+    colabDropLocalInvitation(iid);
     if (typeof accLoad === "function") accLoad("googleEmail");
     cmsg(`已加入 ${invObj?.label || pid}，立即具备算力使用资格，个人 Drive 目录正在自动共享`);
     await colabEnsureLive(true);
@@ -4321,6 +4379,7 @@ async function colabPoolAct(act, d = {}) {
     render(false);
     try {
       await colabPost(colabPoolApi(pid, "/members/decline"), {invite_id: iid}, "拒绝邀请");
+      colabDropLocalInvitation(iid);
       cmsg("已拒绝该 Colab 池邀请");
       await colabEnsureLive(true);
       poll();

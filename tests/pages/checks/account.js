@@ -2058,6 +2058,8 @@ function registerAccountActions(ctx) {
       "Google Drive",
       "labmon_pool",
       "labmon colab drive-setup --pool colab:alice --pool-root labmon_pool --json",
+      "独立 Drive-only `rclone` 远端",
+      "--remote <独立rclone远端名>",
       "app_only",
       "full",
       "--enable",

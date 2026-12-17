@@ -94,7 +94,7 @@ labmon server restore <备份>              # 从冷备恢复成这台的看板�
 labmon secret set|rm platform [--user 账号]   # 在看板服务那台机器上放（或删）平台密码：macOS 钥匙串，Linux 600 权限的文件（docs/deploy.md）
 
 labmon colab pools [--json]                                  # 列出本人可用 Colab 池、待接受邀请与本人共享目录（folder_id / 链接）
-labmon colab drive-setup --pool colab:<池主> [--project P --enable] [--json]   # 默认零 rclone 复用 Colab 登录自动发现 GCP 配额项目并分级体检 Drive 共享（app_only / full）
+labmon colab drive-setup --pool colab:<池主> [--project P --enable] [--json]   # 默认零 rclone 复用 Colab 登录，自动发现 GCP 配额项目并分级体检本机 Drive 目录共享（app_only / full；远端 VM 同步须另配独立 Drive-only rclone 远端 --remote）
 labmon colab host token --pool colab:<池主> --save | install | status | run    # 统一 Colab 池供给侧本机常驻守护（零明文领令牌、自动抢卡与 Drive 目录授权）
 labmon colab drive pull --local --pool colab:<池主> --src <相对路径> --dst <本地目录>   # 按本人共享目录自动拉取结果（跨账号 CLI 需 full 授权；app_only 可网页取回）
 labmon colab launch -s <会话> worker|attach <参数>   # 应急手工 Colab（skills/lab-experiments/colab.md）：worker 下发轻量 zipapp 运行统一 labmon/worker/；attach 补挂已有单进程；-- <命令> 为裸启动（接 relay）

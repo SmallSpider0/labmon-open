@@ -1629,6 +1629,20 @@ class ConcurrencyAndAgentHandshakeTest(MediumTest):
                     self.assertEqual(CD.drive_cli(["push-out", "--dst-remote", "pool/out"], auth_provider=prov), 0)
             self.assertEqual([x["p"]["attempt_id"] for x in seen], ["att-rem-1", "att-rem-2", ""])
 
+    def test_drive_cli_help_distinguishes_remote_vm_rclone_from_local_reuse(self) -> None:
+        """P2 #1225：pull/push-ckpt/push-out 的 --remote 帮助文案须明确远端 VM 同步须显式独立 rclone 远端。"""
+        import argparse
+        ap = CD.build_drive_parser()
+        sub_actions = [a for a in ap._actions if isinstance(a, argparse._SubParsersAction)]
+        self.assertTrue(sub_actions)
+        choices = sub_actions[0].choices
+        for sub_name in ("pull", "push-ckpt", "push-out"):
+            h = choices[sub_name].format_help()
+            self.assertIn("--remote", h)
+            self.assertIn("远端 VM 同步必填", h, sub_name)
+            self.assertIn("--local", h, sub_name)
+            self.assertNotIn("（省略时复用 Colab 登录）", h, sub_name)
+
 
 class Py38RuntimeAndStubTest(LargeTest):
     """真实 python3.8 编译与核心协议运行 + 远端 stub 实际执行校验。"""

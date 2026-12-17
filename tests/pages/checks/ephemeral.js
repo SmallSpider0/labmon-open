@@ -2914,6 +2914,72 @@ module.exports = function register(ctx) {
     has(ovCss, ".colab-mem-row { display: grid; grid-template-columns: minmax(0, 1fr) auto;");
     has(ovCss, "@media (max-width: 640px) {\n  .colab-inv-row, .colab-mem-row, .colab-leave-row { grid-template-columns: minmax(0, 1fr);");
 
+    // 8c. P2 #1225 回归：离开 #/colab 后 /overview.json 推送邀请数变化须立即同步红点与缓存失效，切回 #/colab 立刻重新拉取，接受/拒绝后不倒退
+    let snapInv = 0;
+    let liveInvs = [];
+    let livePoolsCalls = 0;
+    const invSyncSnap = JSON.parse(JSON.stringify(J("overview_colab_invite.json")));
+    invSyncSnap.colab_pools = [];
+    invSyncSnap.colab_invitation_count = 0;
+    invSyncSnap.access = {own: ["proj-a"], hosts: [], pools: []};
+    delete invSyncSnap._colab_invitations;
+    const CSync = mkCtx(ovSrc, invSyncSnap, {hash: "#/colab", filename: "overview.js", fetch: async (u, o) => {
+      const m = (o && o.method) || "GET";
+      if (u === "overview.json") {
+        const next = structuredClone(invSyncSnap);
+        next.generated += 10 + livePoolsCalls;
+        next.colab_invitation_count = snapInv;
+        return {ok: true, status: 200, headers: new Map(), json: async () => next};
+      }
+      if (u === "api/colab/pools") {
+        livePoolsCalls += 1;
+        return {ok: true, status: 200, json: async () => ({ok: true, pools: [], invitations: structuredClone(liveInvs)})};
+      }
+      if (u === "api/colab/pools/colab:dave/members/accept" && m === "POST") {
+        liveInvs = [];
+        snapInv = 0;
+        return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:dave"})};
+      }
+      if (u === "api/account/google-email") return {ok: true, status: 200, json: async () => ({ok: true, google_email: "amy@example.test", revision: 1})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: amyMe});
+    CSync.RR = RR;
+    page(CSync, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    ok(run(CSync, "colabInvitationCount()") === 0 && livePoolsCalls === 1, "首次访问 #/colab 缓存 invitations=[]");
+    // 切到总览页，服务端推新邀请 colab_invitation_count=1
+    page(CSync, "#/");
+    snapInv = 1;
+    liveInvs = [{invite_id: "inv-sync-1", pool_id: "colab:dave", label: "Dave 同步测试池", invited_at: snap.generated, status: "pending"}];
+    await run(CSync, "poll()");
+    const nav1 = run(CSync, 'navModel({kind: "home"}).top.find(x => x.k === "colab")');
+    ok(run(CSync, "colabInvitationCount()") === 1 && nav1?.bad === 1 && nav1?.sub.includes("1 份邀请"),
+       "离开 #/colab 后快照新增邀请必须立刻点亮导航红点：" + JSON.stringify(nav1));
+    ok(run(CSync, "COLAB_LIVE.invitations === null"), "非 #/colab 页收到邀请数变化应立即清空陈旧缓存");
+    // 邀请被池主撤回：快照变为 0 -> 红点立刻消失
+    snapInv = 0;
+    liveInvs = [];
+    await run(CSync, "poll()");
+    const nav0 = run(CSync, 'navModel({kind: "home"}).top.find(x => x.k === "colab")');
+    ok(run(CSync, "colabInvitationCount()") === 0 && nav0?.bad === 0,
+       "离开 #/colab 后快照撤回邀请必须立刻消除导航红点：" + JSON.stringify(nav0));
+    // 再推 1 条新邀请后切回 #/colab：不得展示陈旧空缓存，必须立即触发新鲜拉取
+    snapInv = 1;
+    liveInvs = [{invite_id: "inv-sync-2", pool_id: "colab:dave", label: "Dave 同步测试池", invited_at: snap.generated, status: "pending"}];
+    await run(CSync, "poll()");
+    const callsBeforeBack = livePoolsCalls;
+    page(CSync, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    ok(livePoolsCalls > callsBeforeBack, "切回 #/colab 必须触发新鲜拉取，不得沿用 15 秒陈旧空缓存");
+    has(el(CSync, "view").innerHTML, "Dave 同步测试池", "切回 #/colab 后应立即渲染最新邀请");
+    // 在 #/colab 接受邀请后，计数与列表立刻清零且不被旧快照倒退
+    await run(CSync, 'colabPoolAct("inv-accept-open", {cpid: "colab:dave", iid: "inv-sync-2"})');
+    run(CSync, 'POP.draft.ge = "amy@example.test"');
+    await run(CSync, 'colabInvAcceptSubmit("colab:dave", "inv-sync-2")');
+    await new Promise(r => setTimeout(r, 20));
+    ok(run(CSync, "colabInvitationCount()") === 0 && run(CSync, "colabInvitationsList().length") === 0,
+       "接受邀请后计数与列表应立即归零且不被旧快照倒退");
+
     run(C, 'colabClearSensitive();');
     ok(run(C, 'COLAB_LIVE.invitations === null && Object.keys(COLAB_LIVE.myDriveByPool).length === 0 && CED === null'),
        "colabClearSensitive 必须彻底清空邀请、my_drive 与编辑抽屉缓存");
