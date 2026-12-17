@@ -807,6 +807,8 @@ class ColabHostDaemon:
         self._background_jobs = 0
         self._poll_busy = False
         self._retry_update_at = 0.0
+        self._update_thread: threading.Thread | None = None
+        self._update_ready: tuple[str, dist.Installed] | None = None
         self.clock = clock
         self.sleep = sleep
         self.stop_ev = threading.Event()
@@ -848,43 +850,65 @@ class ColabHostDaemon:
                 and not self.auto_sync.active and not self.state.inflight_items()
                 and not self.state.pending_ack_items() and not self.state.pending_ack_items(drive=True))
 
+    def _update_failed(self, commit: str, stage: str, exc: Exception) -> None:
+        # 安装器已登记安装失败。网络与切换错误只记类别，不把入口或凭据写入冷却文件。
+        reason = f"供给端{stage}失败（{type(exc).__name__}）"
+        try:
+            if not dist.failed_wait(commit):
+                dist.note_failure(commit, dist.Unavailable(reason))
+        except OSError:
+            _host_log("自动升级冷却记录不可写，按进程内间隔重试")
+        _host_log(f"labmon {dist.short(commit)} {reason}，冷却后重试")
+
+    def _install_update(self, commit: str) -> None:
+        """独立安装，不占用心跳、保活与保护巡检的锁。只有主循环能切换进程。"""
+        try:
+            if self.stop_ev.is_set() or dist.failed_wait(commit):
+                return
+            source = self.transport.token, self.transport.update_servers()
+            got, inst = CL.install_update(commit, auto=True, source=source)
+            if inst is not None and not self.stop_ev.is_set():
+                self._update_ready = got, inst
+        except Exception as exc:
+            self._update_failed(commit, "下载或安装", exc)
+
     def _try_update(self, response: Mapping[str, Any]) -> None:
-        """只由主线程在空闲心跳末尾调用。此时持有心跳锁，不会并发提交新同步。"""
+        """主循环在完整心跳末尾串行调度，安装线程结束后才读取结果。"""
         commit = response.get("commit")
         if (self._instance is None or response.get("ok") is not True or not response.get("reconcile_accepted", True)
                 or response.get("duplicate_sample") or response.get("stale_sample")
                 or response.get("client_status") not in ("outdated", "below_minimum")
                 or not isinstance(commit, str) or not config.COMMIT_RE.fullmatch(commit)
-                or not dist.installed() or commit == dist.version() or time.monotonic() < self._retry_update_at):
+                or not dist.installed() or commit == dist.version() or not self._update_idle()
+                or (self._update_thread and self._update_thread.is_alive())):
             return
-        with self._work_gate, self.auto_sync.lock:
-            if not self._update_idle():
+        if self._update_ready is None or self._update_ready[0] != commit:
+            if time.monotonic() < self._retry_update_at:
                 return
             self._retry_update_at = time.monotonic() + CL.UPDATE_RETRY_S
-            stage = "检查冷却"
+            self._update_ready = None
+            thread = threading.Thread(target=self._install_update, args=(commit,), name="colab-update", daemon=True)
             try:
-                if dist.failed_wait(commit):
+                thread.start()
+                self._update_thread = thread
+            except RuntimeError as exc:
+                self._update_failed(commit, "启动安装线程", exc)
+            return
+
+        # 安装期间照常接单。只在目标仍匹配、且没有新工作时封住入口切换。
+        try:
+            with self._work_gate, self.auto_sync.lock:
+                if not self._update_idle():
                     return
-                stage = "下载或安装"
-                source = self.transport.token, self.transport.update_servers()
-                got, inst = CL.install_update(commit, auto=True, source=source)
-                if inst is None or self.stop_ev.is_set():
-                    return
-                stage = "切换入口"
-                executable = dist.updated_executable(inst, got)
+                _, inst = self._update_ready
+                self._update_ready = None
+                executable = dist.updated_executable(inst, commit)
                 self.inhibitor.close()
-                _host_log(f"已安装 labmon {dist.short(got)}，正在切换供给端")
+                _host_log(f"已安装 labmon {dist.short(commit)}，正在切换供给端")
                 if not self.stop_ev.is_set():
                     self._restart(inst, executable, self._instance)
-            except Exception as exc:
-                # 安装器已登记安装失败。网络与切换错误只记类别，不把入口或凭据写入冷却文件。
-                reason = f"供给端{stage}失败（{type(exc).__name__}）"
-                try:
-                    if not dist.failed_wait(commit):
-                        dist.note_failure(commit, dist.Unavailable(reason))
-                except OSError:
-                    _host_log("自动升级冷却记录不可写，按进程内间隔重试")
-                _host_log(f"labmon {dist.short(commit)} {reason}，冷却后重试")
+        except Exception as exc:
+            self._update_failed(commit, "切换入口", exc)
 
     def _restart(self, inst: dist.Installed, executable: Path, instance: contextlib.ExitStack) -> None:
         args = list(sys.argv[1:])
@@ -1250,9 +1274,9 @@ class ColabHostDaemon:
                             self._pending_drive_summary = None
                     if isinstance(resp.get("pool_members"), list):
                         self._pool_members = [str(m) for m in resp["pool_members"] if m]
-                if check_update and body["sessions_complete"]:
-                    self._try_update(resp)
-            return code, resp
+        if check_update and code == 200 and body["sessions_complete"]:
+            self._try_update(resp)
+        return code, resp
 
     def reconcile_on_startup(self) -> dict[str, Any]:
         """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`（采样时刻即刻固化，执行过停卡等变更则强制重采新快照，P0-V03/P1-V10）。"""
@@ -2301,6 +2325,9 @@ class ColabHostDaemon:
         finally:
             self.stop_ev.set()
             self._stats_wake.set()
+            # 安装可能还在等跨进程锁。限时回收，慢安装不能拖住 SIGTERM 退出。
+            if self._update_thread is not None:
+                self._update_thread.join(timeout=2)
             if supervisor.is_alive():
                 supervisor.join(timeout=2)
             self.auto_sync.pool.shutdown(wait=False, cancel_futures=True)

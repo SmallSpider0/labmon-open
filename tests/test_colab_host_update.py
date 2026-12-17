@@ -5,6 +5,8 @@ import contextlib
 import io
 import os
 import plistlib
+import signal
+import threading
 from email.message import Message
 from types import SimpleNamespace
 from unittest import mock
@@ -89,6 +91,95 @@ class HostUpdateTest(MediumTest):
     def heartbeat(self):
         return self.daemon.send_heartbeat(sessions=[], check_update=True)
 
+    def slow_install(self):
+        started, release = threading.Event(), threading.Event()
+
+        def install(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("合成安装未放行")
+            return NEW, self.inst
+
+        update = self.enterContext(mock.patch.object(client, "install_update", side_effect=install))
+        self.addCleanup(release.set)
+        return started, release, update
+
+    def test_slow_install_keeps_background_loops_running(self):
+        d = self.daemon
+        started, release, update = self.slow_install()
+        self.heartbeat()
+        try:
+            self.assertTrue(started.wait(2))
+            for lock in (d._hb_lock, d._work_gate, d.auto_sync.lock):
+                self.assertTrue(lock.acquire(timeout=0.5))
+                lock.release()
+            with (mock.patch.object(d.stop_ev, "wait", side_effect=[False, True] * 3),
+                  mock.patch.object(d.transport, "request", wraps=d.transport.request) as send,
+                  mock.patch.object(d, "keepalive_due_sessions") as keep,
+                  mock.patch.object(d.recovery, "observe_clocks", return_value=False) as guard,
+                  mock.patch.object(host.socket, "if_nameindex", return_value=[])):
+                d._heartbeat_loop()
+                d._keepalive_loop()
+                d._guard_loop()
+                send.assert_called_once()
+                keep.assert_called_once()
+                guard.assert_called_once()
+            d._retry_update_at = 0
+            self.heartbeat()
+            update.assert_called_once()
+        finally:
+            release.set()
+            self.wait_install()
+
+    def test_busy_after_install_reuses_ready_version(self):
+        d = self.daemon
+        started, release, update = self.slow_install()
+        with mock.patch.object(d, "_restart") as restart:
+            self.heartbeat()
+            self.assertTrue(started.wait(2))
+            with d._background():
+                release.set()
+                self.wait_install()
+                self.heartbeat()
+                restart.assert_not_called()
+            self.reply["commit"] = "c" * 40
+            self.heartbeat()
+            restart.assert_not_called()
+            self.reply["commit"] = NEW
+            self.heartbeat()
+            restart.assert_called_once_with(self.inst, self.exe, d._instance)
+            update.assert_called_once()
+
+    def test_sigterm_during_install_discards_result(self):
+        d = self.daemon
+        started, release, update = self.slow_install()
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def stop_in_poll():
+            self.heartbeat()
+            self.assertTrue(started.wait(2))
+            self.assertTrue(d._update_thread.daemon)
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertIsNot(handler, previous)
+            handler(signal.SIGTERM, None)
+            release.set()
+
+        with (mock.patch.object(d, "poll_once", side_effect=stop_in_poll),
+              mock.patch.object(d, "_drive_loop"), mock.patch.object(d, "_stats_loop"),
+              mock.patch.object(d, "_restart") as restart):
+            self.assertEqual(d.run_forever(), 0)
+            self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+            self.assertFalse(d._update_thread.is_alive())
+            self.assertIsNone(d._update_ready)
+            restart.assert_not_called()
+            update.assert_called_once()
+
+    def wait_install(self):
+        thread = self.daemon._update_thread
+        if thread:
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+
     def test_download_and_posix_exec(self):
         response = io.BytesIO(b"wheel")
         response.headers = Message()
@@ -100,6 +191,8 @@ class HostUpdateTest(MediumTest):
               mock.patch.object(dist, "_is_win", return_value=False),
               mock.patch.object(os, "execve") as execute):
             opener.return_value.open.return_value = response
+            self.heartbeat()
+            self.wait_install()
             self.heartbeat()
             req = opener.return_value.open.call_args.args[0]
             self.assertEqual(req.full_url, "https://board.invalid/base/api/client/wheel")
@@ -129,6 +222,7 @@ class HostUpdateTest(MediumTest):
             update.assert_not_called()
             self.heartbeat()
             self.heartbeat()
+            self.wait_install()
             update.assert_called_once_with(NEW, auto=True, source=mock.ANY)
 
     def test_source_unknown_stale_and_cooldown(self):
@@ -147,6 +241,7 @@ class HostUpdateTest(MediumTest):
             self.reply.pop("reconcile_accepted")
             dist.note_failure(NEW, OSError("合成失败"))
             self.heartbeat()
+            self.wait_install()
             update.assert_not_called()
 
     def test_windows_close_before_spawn_and_relock_on_failure(self):
@@ -161,6 +256,8 @@ class HostUpdateTest(MediumTest):
               mock.patch.object(client, "install_update", return_value=(NEW, self.inst)),
               mock.patch.object(host.subprocess, "Popen", side_effect=spawn) as start):
             self.heartbeat()
+            self.wait_install()
+            self.heartbeat()
             start.assert_called_once()
         self.assertIn("OSError", dist.failed_wait(NEW))
         self.assertFalse(self.daemon.stop_ev.is_set())
@@ -173,6 +270,8 @@ class HostUpdateTest(MediumTest):
               mock.patch.object(dist, "_is_win", return_value=True),
               mock.patch.object(client, "install_update", return_value=(NEW, self.inst)),
               mock.patch.object(host.subprocess, "Popen") as start):
+            self.heartbeat()
+            self.wait_install()
             self.heartbeat()
         self.assertEqual(start.call_args.args[0], [str(self.exe), *self.argv])
         self.assertEqual(start.call_args.kwargs["env"]["LABMON_COLAB_HOST_TOKEN"], "lmcp_synthetic")
@@ -218,6 +317,8 @@ class HostUpdateTest(MediumTest):
               mock.patch.object(client, "install_update", return_value=(NEW, self.inst)),
               mock.patch.object(os, "execve", side_effect=OSError("合成失败")) as execute):
             self.heartbeat()
+            self.wait_install()
+            self.heartbeat()
             execute.assert_called_once()
             self.assertFalse(self.daemon.stop_ev.is_set())
             self.assertFalse(self.lock.closed)
@@ -233,6 +334,7 @@ class HostUpdateTest(MediumTest):
         with mock.patch.object(client, "opener") as opener, mock.patch.object(dist, "install_wheel") as install:
             opener.return_value.open.return_value = response
             self.heartbeat()
+            self.wait_install()
         install.assert_not_called()
         self.assertIsNotNone(dist.failed_wait(NEW))
         self.assertFalse(self.daemon.stop_ev.is_set())
@@ -246,6 +348,8 @@ class HostUpdateTest(MediumTest):
 
         def request(base, method, path, body, timeout):
             if method == "GET":
+                if len(polls) == 2:
+                    self.wait_install()
                 polls.append(path)
                 if len(polls) == 1:
                     return 200, dict(ok=True, commands=[{"op_id": "ping-1", "op": "ping"}])
