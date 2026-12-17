@@ -2787,6 +2787,76 @@ const seg = (w, bg, t = "", label = "", cls = "") => ({w, bg, tip: t, label, cls
 // 该卡此刻是否因外部（如宿主机）活跃占卡暂停放新任务（仅读 worker 写进 room.unacct 的判定，页面不另写门槛）
 const unacctPaused = (h, g) => (h.status?.room?.unacct || []).includes(g.uuid);
 
+function splitOtherCardVram(otherJobProcs, cardOtherJobs, gpuUuid) {
+  const byPerson = new Map();
+  let anonMb = 0, unattrMb = 0;
+  for (const p of otherJobProcs) {
+    const mb = Math.max(0, Number(p.mb || 0));
+    const who = otherPersonName(p);
+    if (who) byPerson.set(who, (byPerson.get(who) || 0) + mb);
+    else unattrMb += mb;
+  }
+  if (!(unattrMb > 0)) return {byPerson, anonMb};
+  if (!cardOtherJobs.length) return {byPerson, anonMb: anonMb + unattrMb};
+
+  const hasAttributedProc = byPerson.size > 0;
+  const namedEst = new Map(), namedCnt = new Map();
+  let anonEst = 0, anonCnt = 0;
+  for (const j of cardOtherJobs) {
+    const vb = finiteNum(j.use?.vram_by?.[gpuUuid]);
+    const ng = Math.max(1, (j.gpus || []).length);
+    const raw = Number(j.use?.vram || 0) / ng;
+    const est = vb != null && vb > 0 ? vb : (Number.isFinite(raw) && raw > 0 ? raw : 0);
+    const who = otherPersonName(j);
+    if (who) {
+      namedEst.set(who, (namedEst.get(who) || 0) + est);
+      namedCnt.set(who, (namedCnt.get(who) || 0) + 1);
+    } else {
+      anonEst += est;
+      anonCnt += 1;
+    }
+  }
+  if (!hasAttributedProc) {
+    // 兼容老快照（gpu_procs 均未带 person）：按本卡他人任务显存估计（缺省按任务数均分）分摊
+    const estSum = [...namedEst.values()].reduce((a, v) => a + v, 0) + anonEst;
+    const useEst = estSum > 0;
+    const denom = useEst ? estSum : cardOtherJobs.length;
+    for (const [who, cnt] of namedCnt.entries()) {
+      const wt = useEst ? (namedEst.get(who) || 0) : cnt;
+      if (wt > 0) byPerson.set(who, (byPerson.get(who) || 0) + unattrMb * wt / denom);
+    }
+    const aWt = useEst ? anonEst : anonCnt;
+    if (aWt > 0) anonMb += unattrMb * aWt / denom;
+    return {byPerson, anonMb};
+  }
+  // 新快照已存在具名 gpu_procs：仅按各具名成员尚未被具名进程覆盖的正缺口分摊，绝不将匿名显存重复加到已归属成员头上
+  const namedGap = new Map();
+  let namedGapSum = 0;
+  for (const [who, est] of namedEst.entries()) {
+    const gap = Math.max(0, est - (byPerson.get(who) || 0));
+    if (gap > 0) {
+      namedGap.set(who, gap);
+      namedGapSum += gap;
+    }
+  }
+  if (namedGapSum > 0) {
+    const totGap = namedGapSum + anonEst;
+    const scale = totGap > 0 ? Math.min(1, unattrMb / totGap) : 0;
+    let usedForNamed = 0;
+    for (const [who, gap] of namedGap.entries()) {
+      const add = gap * scale;
+      if (add > 0) {
+        byPerson.set(who, (byPerson.get(who) || 0) + add);
+        usedForNamed += add;
+      }
+    }
+    anonMb += Math.max(0, unattrMb - usedForNamed);
+  } else {
+    anonMb += unattrMb;
+  }
+  return {byPerson, anonMb};
+}
+
 function gpuSegs(h, g) {
   // 实测条只画实际占用（各任务实测＋labmon 之外的进程＋不可见的外部占卡显存差额）；记账预留用竖标（acct-mark）标在记账位置
   const procs = h.status.gpu_procs || [], jobs = jobsOf(h), mine = procs.filter(p => p.uuid === g.uuid);
@@ -2829,33 +2899,14 @@ function gpuSegs(h, g) {
     };
     const otherJobProcs = mine.filter(p => p.owner === "other_job");
     const cardOtherJobs = jobs.filter(x => isOtherJob(x) && (x.gpus || []).includes(g.uuid));
-    const otherMbByPerson = new Map();
-    let otherAnonMb = 0, unattrOtherProcMb = 0;
-    for (const p of otherJobProcs) {
-      const who = otherPersonName(p);
-      if (who) otherMbByPerson.set(who, (otherMbByPerson.get(who) || 0) + (p.mb || 0));
-      else unattrOtherProcMb += (p.mb || 0);
-    }
-    if (unattrOtherProcMb > 0) {
-      if (cardOtherJobs.length) {
-        const wts = cardOtherJobs.map(j => {
-          const vb = finiteNum(j.use?.vram_by?.[g.uuid]);
-          if (vb != null && vb > 0) return vb;
-          const ng = Math.max(1, (j.gpus || []).length);
-          const raw = Number(j.use?.vram || 0) / ng;
-          return Number.isFinite(raw) && raw > 0 ? raw : 0;
-        });
-        const useWt = wts.some(x => x > 0), ws = useWt ? wts : cardOtherJobs.map(() => 1);
-        const wSum = ws.reduce((a, x) => a + x, 0);
-        cardOtherJobs.forEach((j, idx) => {
-          const share = wSum > 0 ? unattrOtherProcMb * ws[idx] / wSum : 0;
-          const who = otherPersonName(j);
-          if (who) otherMbByPerson.set(who, (otherMbByPerson.get(who) || 0) + share);
-          else otherAnonMb += share;
-        });
-      } else {
-        otherAnonMb += unattrOtherProcMb;
-      }
+    const {byPerson: otherMbByPerson, anonMb: initAnonMb} = splitOtherCardVram(otherJobProcs, cardOtherJobs, g.uuid);
+    let otherAnonMb = initAnonMb;
+    const cardOtherNamedCnt = new Map();
+    let cardOtherAnonCnt = 0;
+    for (const j of cardOtherJobs) {
+      const who = otherPersonName(j);
+      if (who) cardOtherNamedCnt.set(who, (cardOtherNamedCnt.get(who) || 0) + 1);
+      else cardOtherAnonCnt += 1;
     }
     const otherResvByPerson = new Map();
     let otherResvAnon = 0;
@@ -2864,16 +2915,16 @@ function gpuSegs(h, g) {
         if ((j.gpus || []).includes(g.uuid)) {
           const vb = j.use?.vram_by;
           const vbOther = vb ? finiteNum(vb[g.uuid]) : null;
+          const who = otherPersonName(j);
           if (!otherJobProcs.length && vbOther != null && vbOther > 0) {
             accounted += vbOther;
-            const who = otherPersonName(j);
             if (who) otherMbByPerson.set(who, (otherMbByPerson.get(who) || 0) + vbOther);
             else otherAnonMb += vbOther;
           }
           const omb = vbOther != null ? vbOther
-            : (otherJobProcs.reduce((a, p) => a + p.mb, 0) / Math.max(1, cardOtherJobs.length));
+            : who ? ((otherMbByPerson.get(who) || 0) / Math.max(1, cardOtherNamedCnt.get(who) || 1))
+            : (otherAnonMb / Math.max(1, cardOtherAnonCnt));
           const rMb = cardResvMb(j, omb);
-          const who = otherPersonName(j);
           if (who) otherResvByPerson.set(who, (otherResvByPerson.get(who) || 0) + rMb);
           else otherResvAnon += rMb;
         }
@@ -2935,7 +2986,8 @@ function gpuSegs(h, g) {
   const acctMb = g.used + resvSum, acctPct = g.total ? Math.min(100, 100 * acctMb / g.total) : 0;
   const mark = resvSum > 0 && acctPct > sumW
     ? `<b class="acct-mark" style="left:${acctPct}%" ${tip(`记账位置 ${mb2g(acctMb)} / ${mb2g(g.total)} GiB（含预留 ${mb2g(resvSum)} GiB）\n${resvLines.join("\n")}`)}></b>` : "";
-  return {segs, mark};
+  const hasAnonOther = segs.some(x => x.label === "他人占用");
+  return {segs, mark, hasAnonOther};
 }
 
 // 一台主机内存的拆分（唯一实现，主机页 memSegs 与算力池 poolMemState 共用，#662）：
@@ -2994,7 +3046,8 @@ function memSegs(h) {
   const acctRam = anon + resvSum, acctPct = m.limit ? Math.min(100, 100 * acctRam / m.limit) : 0;
   const mark = resvSum > 0 && acctPct > sumW
     ? `<b class="acct-mark" style="left:${acctPct}%" ${tip(`记账位置（按放行口径，不含页缓存）${g1(acctRam)} / ${g1(m.limit)} GiB（含预留 ${g1(resvSum)} GiB）\n${resvLines.join("\n")}`)}></b>` : "";
-  return {segs, mark};
+  const hasAnonOther = segs.some(x => x.label === "他人占用");
+  return {segs, mark, hasAnonOther};
 }
 
 // 小曲线：每种资源一条；鼠标移上去，同组（同一台主机）的小曲线一起显示十字线，提示里给那一刻的全部数值
@@ -3068,7 +3121,7 @@ function resCard(h) {
   const row = (l, bar, v, spk, lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
   const big = (segs, marks = "") => segBar(segs, {cls: "bar big", marks});
   const hCards = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
-  let s = "";
+  let s = "", hasGpuAnonOther = false;
   gs.forEach((g, k) => {
     const isMps = g.backend === "mps", room = st.room?.gpus?.[g.uuid], nm = gs.length > 1 ? `GPU ${g.i} ` : "GPU ";
     const up = unacctPaused(h, g), umb = g.unacct_mb || 0;
@@ -3086,6 +3139,7 @@ function resCard(h) {
         + (umb >= 512 ? `<span class="mut" ${tip(`外部（如宿主机）未归因显存约 ${mb2g(umb)} GiB，已从可放显存扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`)}>外部占 ${mb2g(umb)} GiB</span>` : "")
         + ownerBadge + hostExclBadge + holdBadge + kaBadge;
     const gsBar = gpuSegs(h, g);
+    if (gsBar.hasAnonOther) hasGpuAnonOther = true;
     s += row(nm + (isMps ? "显存（MPS）" : "显存"), big(gsBar.segs, gsBar.mark), `${mb2g(g.used)} / ${mb2g(g.total)} GiB${uNote}`,
       sp(r => r.gpu?.[k] ? 100 * r.gpu[k][0] / r.gpu[k][1] : null), `GPU ${g.i}：${g.name || ""}${isMps ? "\nApple Silicon 统一内存保守估算，默认单卡互斥" : ""}`);
     const U = utilText(gpuBusy(h, g.i), g.util);      // 吃满程度（只有保活时按 0，#51）：条、数与小曲线都是近 10 分钟平均（小曲线是 series 卡的第 4 项，#665）
@@ -3225,7 +3279,7 @@ function resCard(h) {
   const otherJobsH = jobsOf(h).filter(isOtherJob);
   const otherGpsH = (st.gpu_procs || []).filter(p => p.owner === "other_job");
   const otherPeople = [...new Set([...otherJobsH, ...otherGpsH].map(otherPersonName).filter(Boolean))];
-  const hasAnonOther = otherJobsH.some(j => !otherPersonName(j)) || (otherGpsH.some(p => !otherPersonName(p)) && !otherPeople.length);
+  const hasAnonOther = hasGpuAnonOther || otherJobsH.some(j => !otherPersonName(j));
   const hasScratch = Object.values(sg.local || {}).some(v => v?.scratch);
   const lg = `<div class="legend">${ps.map(p => `<span><span class="dot" style="background:${color(p)}"></span>${esc(p)}</span>`).join("")}
     ${otherPeople.map(who => `<span><span class="dot" style="background:${personColor(who)}"></span>${esc(who)}</span>`).join("")}

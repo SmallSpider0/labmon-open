@@ -2832,5 +2832,49 @@ module.exports = function register(ctx) {
     const extraRows = run(adminExtra, `homeKpiData().extraWorkRows`);
     ok(extraRows.some(r => r.lbl === "Bob" && r.bg === bobCol), "extraWorkRows 应按队友名分项并附成员色：" + JSON.stringify(extraRows));
     ok(extraRows.some(r => r.lbl === "他人占用" && r.bg === "var(--faint)"), "无 person 项仍归他人占用中性灰：" + JSON.stringify(extraRows));
+
+    // 6) #1235 Codex R1 P2 回归：同卡具名进程 + 匿名进程不重复分摊（Bob 1G + 匿名 4G），且兼容全无 person 老快照分摊
+    const S2 = clone(OVUP);
+    const mh = S2.hosts[0];
+    const mg0 = mh.status.info.gpus[0], mg1 = mh.status.info.gpus[1] || {i: 1, uuid: "GPU-1235-r1", name: "SimGPU-48G", used: 10240, total: 49152, util: 50};
+    mg0.used = 5120; mg1.used = 10240;
+    mh.status.info.gpus = [mg0, mg1];
+    mh.status.running = [
+      {other: true, person: "Bob", project: null, name: null, kind: "queue", gpus: [mg0.uuid], gpu_n: 1,
+        t0: NOW - 1200, t1: NOW + 1200, hold: false, use: {vram: 1024, vram_by: {[mg0.uuid]: 1024}, ram: 4, cores: 2}},
+      {other: true, person: null, project: null, name: null, kind: "queue", gpus: [mg0.uuid], gpu_n: 1,
+        t0: NOW - 1200, t1: NOW + 1200, hold: false, use: {vram: 4096, vram_by: {[mg0.uuid]: 4096}, ram: 8, cores: 4}},
+      {other: true, person: "Bob", project: null, name: null, kind: "queue", gpus: [mg1.uuid], gpu_n: 1,
+        t0: NOW - 1200, t1: NOW + 1200, hold: false, use: {vram: 6144, vram_by: {[mg1.uuid]: 6144}, ram: 4, cores: 2}},
+      {other: true, person: "Carol", project: null, name: null, kind: "queue", gpus: [mg1.uuid], gpu_n: 1,
+        t0: NOW - 1200, t1: NOW + 1200, hold: false, use: {vram: 4096, vram_by: {[mg1.uuid]: 4096}, ram: 4, cores: 2}},
+    ];
+    mh.status.gpu_procs = [
+      {uuid: mg0.uuid, mb: 1024, owner: "other_job", person: "Bob"},
+      {uuid: mg0.uuid, mb: 4096, owner: "other_job"},
+      {uuid: mg1.uuid, mb: 10240, owner: "other_job"},
+    ];
+    const U2 = accCtx(S2, {...OWNER_ME, name: "amy", admin: false, pools: ["pool"], pool_member: true});
+    const h2Html = page(U2, `#/host/${mh.id}`);
+    clean(h2Html, "#1235 Codex R1 P2 混合具名与匿名显存主机页");
+    const h2Tips = tips(h2Html);
+    has(h2Tips, "Bob · 1.0 GiB", "同卡已归属的 Bob 1 GiB 绝不得叠加匿名进程显存：" + h2Tips);
+    has(h2Tips, "他人占用 · 4.0 GiB", "同卡匿名进程 4 GiB 应完整保留在他人占用段：" + h2Tips);
+    ok(!h2Tips.includes("Bob · 1.8 GiB") && !h2Tips.includes("他人占用 · 3.2 GiB"), "绝不得将匿名显存错摊给已归属成员：" + h2Tips);
+    has(h2Tips, "Bob · 6.0 GiB", "老快照全无 person 进程时仍应按任务显存权重分摊给 Bob：" + h2Tips);
+    has(h2Tips, "Carol · 4.0 GiB", "老快照全无 person 进程时仍应按任务显存权重分摊给 Carol：" + h2Tips);
+    // 孤儿匿名进程（无对应匿名 running 任务）仍保留他人占用段并露出灰色图例
+    const orphanRes = run(U2, `(() => {
+      const h = D.hosts[0];
+      const g = h.status.info.gpus[0];
+      const hOrph = {...h, status: {...h.status, running: [h.status.running[0]], gpu_procs: [
+        {uuid: g.uuid, mb: 1024, owner: "other_job", person: "Bob"},
+        {uuid: g.uuid, mb: 4096, owner: "other_job"},
+      ]}};
+      const bar = gpuSegs(hOrph, g);
+      return {tips: bar.segs.map(s => s.tip), hasAnonOther: bar.hasAnonOther};
+    })()`);
+    ok(orphanRes.tips.includes("Bob · 1.0 GiB") && orphanRes.tips.includes("他人占用 · 4.0 GiB") && orphanRes.hasAnonOther,
+      "孤儿匿名进程应完整保留为他人占用并触发图例：" + JSON.stringify(orphanRes));
   });
 };
