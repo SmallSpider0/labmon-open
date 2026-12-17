@@ -272,7 +272,7 @@ jobs:
     # （str.removeprefix 等）要执行到才报错，这里抓不到，写 worker 与探针时自己避开
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    container: python:3.8-slim
+    container: public.ecr.aws/docker/library/python:3.8-slim
     steps:
       - uses: actions/checkout@v5
       - name: Python 3.8 编译并导入
