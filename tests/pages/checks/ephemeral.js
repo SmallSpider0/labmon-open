@@ -1630,7 +1630,7 @@ module.exports = function register(ctx) {
     ok(!hMemDrw.includes("colab host token") && !hMemDrw.includes("colab host install") && !hMemDrw.includes("生成供给端令牌"),
       "非池主成员池详情抽屉严守脱敏边界，绝不展示池主令牌或供给端安装步骤");
 
-    // 4. 空池态（无任何 Colab 池与旧 my_colab）：极简等高双角色分流「用别人共享的 Colab」与「接入自己的 Colab」+ 恶意字符转义安全
+    // 4. 空池态（无任何 Colab 池与旧 my_colab）：对称双路径选项卡，点开后展开分步骤清单 + 恶意字符转义安全
     const emptySnap = JSON.parse(JSON.stringify(snap));
     emptySnap.colab_pools = [];
     delete emptySnap.my_colab;
@@ -1640,10 +1640,17 @@ module.exports = function register(ctx) {
     const hEmpty = page(CEmpty, "#/colab");
     clean(hEmpty, "#1184 空池态 #/colab");
     has(hEmpty, 'data-colab-onboard="colab:amy"');
+    has(hEmpty, 'data-colab-role="member"');
+    has(hEmpty, 'data-colab-role="owner"');
     has(hEmpty, "用别人共享的 Colab");
     has(hEmpty, "接入自己的 Colab");
-    has(hEmpty, "复制给 AI 自动接入");
-    has(hEmpty, "labmon colab host token --pool colab:amy --save");
+    ok(!hEmpty.includes('data-colab-guide-panel='), "空池态默认展示两张对称选项卡，未点开时不展开步骤面板");
+    run(CEmpty, 'colabPoolAct("guide-role", {role: "owner"})');
+    const hEmptyOwn = el(CEmpty, "view").innerHTML;
+    clean(hEmptyOwn, "#1184 空池态展开池主步骤");
+    has(hEmptyOwn, 'data-colab-guide-panel="owner"');
+    has(hEmptyOwn, "复制给 AI 自动接入");
+    has(hEmptyOwn, "labmon colab host token --pool colab:amy --save");
 
     const evilSnap = JSON.parse(JSON.stringify(offSnap));
     evilSnap.colab_pools[0].label = "池" + BAD;
@@ -2751,9 +2758,11 @@ module.exports = function register(ctx) {
     has(hMain, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应渲染次级安全 Drive 网页直链");
     has(hMain, "labmon colab pools --json", "shared 态应提示 AI 自动发现共享目录");
     has(hMain, 'data-colab-mydrive="colab:frank"');
-    has(hMain, "#/me", "needs_email 态应引导前往账号页补邮箱");
+    has(hMain, 'data-colab-ge-in="mem:colab:frank"', "needs_email 态应提供就地 Google 邮箱输入框而非硬跳账号页");
     has(hMain, 'data-colab-mydrive="colab:grace"');
+    has(hMain, 'data-colab-ge-in="mem-fix:colab:grace"', "grant_failed(recipient_invalid) 应提供就地更新邮箱输入框");
     has(hMain, "邮箱无效或未关联可用 Google 账号", "grant_failed(recipient_invalid) 应展示脱敏可读原因");
+    ok(!hMain.includes("去填 Google 邮箱"), "池内成员清单不再渲染硬跳 #/me 的「去填 Google 邮箱」链接");
 
     const extMeta = run(C, 'colabDriveShareMeta({state: "revoked", error_code: "external_access"})');
     ok(extMeta.badge === "外部访问提醒" && extMeta.text.includes("其他访问来源") && !extMeta.text.includes("全部访问均已取消"),
@@ -3260,8 +3269,8 @@ module.exports = function register(ctx) {
       "非池主成员视角必须隐藏「打开 Drive 回收站 / 复制清空命令」写操作按钮");
     has(memberDriveHtml, "联系池主清空 Drive 回收站");
 
-    // 4. 分角色实时上手清单：
-    // 4a. 零池空态清晰分流（用别人共享的 Colab vs 分享自己的 Colab）+ 承接待确认邀请
+    // 4. 分角色实时上手清单（#1229 + #1245 双选项卡 → 点开放大展开同源分步骤实时打勾清单）：
+    // 4a. 零池空态且已有待接受邀请（invCnt > 0）：顶部展示邀请卡，下方双选项卡默认保持紧凑收起，点开 member 不重复出填邮箱框
     const zeroSnap = {
       ...structuredClone(ovSnap),
       hosts: [], projects: [], pool: null, fleet: null,
@@ -3270,25 +3279,57 @@ module.exports = function register(ctx) {
     };
     const CZero = mkCtx(ovSrc, structuredClone(zeroSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
       if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [], invitations: zeroSnap._colab_invitations})};
+      if (u === "api/account/google-email") return {ok: true, status: 200, json: async () => ({ok: true, google_email: null, revision: 0})};
       return {ok: true, status: 200, json: async () => ({ok: true})};
     }, me: newUserMe});
     CZero.RR = RR;
     page(CZero, "#/colab");
     await new Promise(r => setTimeout(r, 20));
     const hZero = el(CZero, "view").innerHTML;
-    clean(hZero, "#1229 零池空态双角色分流");
+    clean(hZero, "#1245 零池空态（有待接受邀请）默认收起双选卡");
     has(hZero, 'data-colab-empty-guide="1"');
     has(hZero, 'data-help="colab_overview"');
     has(hZero, 'data-help="colab_invite_drive"');
+    has(hZero, 'data-colab-role="member"');
+    has(hZero, 'data-colab-role="owner"');
     has(hZero, "用别人共享的 Colab");
     has(hZero, "接入自己的 Colab");
-    has(hZero, "复制给 AI 自动接入");
     has(hZero, "本机不用安装任何工具");
     has(hZero, "待接受的 Colab 池邀请");
-    ok(!hZero.includes("免安装") && !hZero.includes("AI 优先") && !hZero.includes("SSH 私钥") && !hZero.includes("先改池设置") && !hZero.includes("按你的使用方式选一项"),
-      "零池分流卡须极简克制，严禁出现多余药丸、无关 SSH 声明与冗余按钮");
+    has(hZero, "有 1 份邀请待接受");
+    ok(!hZero.includes('data-colab-guide-panel='), "存在待接受邀请时下方双选项卡默认保持收起，不与顶部邀请卡抢焦点");
+    ok(!hZero.includes("去填 Google 邮箱") && !hZero.includes("SSH 私钥") && !hZero.includes("先改池设置"),
+      "零池分流卡不得出现硬跳 #/me 的去填邮箱按钮、无关 SSH 声明或多余设置按钮");
+    // 手动点开「用别人共享的 Colab」：因 invCnt > 0 且未绑邮箱，不重复渲染就地填邮箱输入框，而是引导点上方「接受邀请」一步完成
+    run(CZero, 'colabPoolAct("guide-role", {role: "member"})');
+    const hZeroMem = el(CZero, "view").innerHTML;
+    clean(hZeroMem, "#1245 有待接受邀请时展开成员步骤");
+    has(hZeroMem, 'data-colab-guide-panel="member"');
+    has(hZeroMem, "点上方「接受邀请」填入 Google 邮箱即可一步完成绑定并加入");
+    has(hZeroMem, "去上方接受邀请 ↑");
+    ok(!hZeroMem.includes('data-colab-ge-in='), "已有待接受邀请且未绑邮箱时，点开成员步骤不得重复渲染就地填邮箱输入框");
+    // 切换点开「接入自己的 Colab」：展开 4 步同源清单 + 两个水平对齐的折叠项（manualFold 不附带 .colab-manual-fold）
+    run(CZero, 'colabPoolAct("guide-role", {role: "owner"})');
+    const hZeroOwn = el(CZero, "view").innerHTML;
+    clean(hZeroOwn, "#1245 零池展开池主 4 步清单");
+    has(hZeroOwn, 'data-colab-guide-panel="owner"');
+    has(hZeroOwn, ">0 / 4<");
+    has(hZeroOwn, "启用个人 Colab 池");
+    has(hZeroOwn, "接通本机供给端");
+    has(hZeroOwn, "云盘共享与自动同步就绪");
+    has(hZeroOwn, "跑第一条实验或邀队友");
+    has(hZeroOwn, "复制给 AI 自动接入");
+    has(hZeroOwn, "预览指令");
+    has(hZeroOwn, "不用 AI，手动命令");
+    ok(/<\/div>\s*<div class="colab-ob-acts">[\s\S]*?<\/div>\s*<div class="colab-ob-extra">/.test(hZeroOwn),
+      ".colab-ob-extra 必须提升为 .colab-ob-step 直接子元素以跨满步骤内容全宽");
+    ok(!/class="[^"]*colab-manual-fold[^"]*colab-lite-fold|class="[^"]*colab-lite-fold[^"]*colab-manual-fold/.test(hZeroOwn),
+      "同排折叠项 manualFold 不得同时附带 colab-manual-fold 与 colab-lite-fold 导致上下错位");
+    // 再次点 owner 收起面板
+    run(CZero, 'colabPoolAct("guide-role", {role: "owner"})');
+    ok(!el(CZero, "view").innerHTML.includes('data-colab-guide-panel='), "再次点击已展开选项卡应平滑收起");
 
-    // 4a-2. 后端预建未激活空壳个人池（normal --as empty 真实形态）：必须直接展示极简双角色分流卡，绝不展示冷冰冰的「待升级供给端」空壳池卡
+    // 4a-2. 无邀请空壳个人池（normal --as empty 真实形态，invCnt === 0）：默认对称双选卡，点开 member 就地填写/修改 Google 邮箱（POST /api/account/google-email）
     const shellSnap = {
       ...structuredClone(zeroSnap),
       colab_invitation_count: 0,
@@ -3311,8 +3352,16 @@ module.exports = function register(ctx) {
     };
     const carolMe = {...newUserMe, name: "carol"};
     let carolGe = null;
-    const CShell = mkCtx(ovSrc, structuredClone(shellSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
+    const geCalls = [];
+    const CShell = mkCtx(ovSrc, structuredClone(shellSnap), {hash: "#/colab", filename: "overview.js", fetch: async (u, o) => {
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => structuredClone(shellSnap)};
       if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(shellSnap.colab_pools), invitations: []})};
+      if (u === "api/account/google-email" && o?.method === "POST") {
+        const body = JSON.parse(o.body || "{}");
+        geCalls.push(body);
+        carolGe = body.google_email || null;
+        return {ok: true, status: 200, json: async () => ({ok: true, google_email: carolGe, revision: 1, affected_pools: 0})};
+      }
       if (u === "api/account/google-email") return {ok: true, status: 200, json: async () => ({ok: true, google_email: carolGe, revision: carolGe ? 1 : 0})};
       return {ok: true, status: 200, json: async () => ({ok: true})};
     }, me: carolMe});
@@ -3320,23 +3369,58 @@ module.exports = function register(ctx) {
     page(CShell, "#/colab");
     await new Promise(r => setTimeout(r, 20));
     const hShell = el(CShell, "view").innerHTML;
-    clean(hShell, "#1229 预建未激活空壳个人池双角色分流");
-    has(hShell, 'data-colab-empty-guide="1"', "仅含未激活空壳个人池时必须展示双角色分流卡");
+    clean(hShell, "#1245 预建未激活空壳个人池双路径选项卡");
+    has(hShell, 'data-colab-empty-guide="1"', "仅含未激活空壳个人池时必须展示双路径引导卡");
+    has(hShell, 'data-colab-role="member"');
+    has(hShell, 'data-colab-role="owner"');
     has(hShell, "用别人共享的 Colab");
     has(hShell, "接入自己的 Colab");
-    has(hShell, "去填 Google 邮箱", "未绑邮箱时左栏底部仅留轻量次级入口「去填 Google 邮箱」");
-    has(hShell, "复制给 AI 自动接入");
-    has(hShell, "预览指令");
-    has(hShell, "不用 AI，手动命令");
-    ok(!hShell.includes("待升级供给端") && !hShell.includes('class="card pool-card colab-pool-card"') && !hShell.includes("先改池设置") && !hShell.includes("SSH 私钥"),
-      "未激活空壳个人池不得展示空壳池卡、多余设置按钮或无关 SSH 声明");
-    // 已绑定 Google 邮箱时左栏仅显安静绑定提示，零多余按钮
-    carolGe = "carol@example.test";
-    await run(CShell, 'accLoad("googleEmail")');
+    ok(!hShell.includes("去填 Google 邮箱") && !hShell.includes("待升级供给端") && !hShell.includes('class="card pool-card colab-pool-card"') && !hShell.includes("先改池设置") && !hShell.includes("SSH 私钥"),
+      "未激活空壳个人池不得展示硬跳去填邮箱链接、空壳池卡、多余设置按钮或无关 SSH 声明");
+    // 点开「用别人共享的 Colab」：未绑邮箱时步骤 1 渲染就地内联输入框 + 「保存邮箱」主按钮
+    run(CShell, 'colabPoolAct("guide-role", {role: "member"})');
+    const hShellMem = el(CShell, "view").innerHTML;
+    clean(hShellMem, "#1245 无邀请展开成员 3 步（未绑邮箱）");
+    has(hShellMem, 'data-colab-guide-panel="member"');
+    has(hShellMem, ">0 / 3<");
+    has(hShellMem, 'data-colab-ge-in="guide"', "未绑邮箱时步骤 1 应渲染就地内联 Google 邮箱输入框");
+    has(hShellMem, 'data-cp-act="ge-save"', "未绑邮箱时应提供就地保存邮箱主按钮");
+    has(hShellMem, "保存邮箱");
+    ok(!hShellMem.includes('href="#/me"'), "成员步骤 1 就地填邮箱不得出现硬跳 #/me 的链接");
+    // 空输入提交：拦截不发请求并显示校验提示
+    await run(CShell, 'colabGuideEmailSave("guide")');
+    ok(geCalls.length === 0, "空邮箱提交不应发 POST api/account/google-email");
+    has(el(CShell, "view").innerHTML, "请填写有效的 Google 邮箱");
+    // 填写合法邮箱并提交：复用唯一 POST api/account/google-email，同步 ACC.googleEmail 并立刻打绿勾 ✓
+    run(CShell, 'colabGuideEmailInput({dataset: {colabGeIn: "guide"}, value: "carol@example.test"})');
+    await run(CShell, 'colabGuideEmailSave("guide")');
+    await new Promise(r => setTimeout(r, 20));
+    ok(geCalls.length === 1 && geCalls[0].google_email === "carol@example.test", "就地保存必须调用 POST api/account/google-email");
+    ok(run(CShell, 'ACC.googleEmail?.google_email === "carol@example.test" && accGoogleEmail() === "carol@example.test"'),
+      "就地保存后必须同步 ACC.googleEmail 状态与 accGoogleEmail()");
     const hShellBound = el(CShell, "view").innerHTML;
+    clean(hShellBound, "#1245 就地保存邮箱后实时打绿勾");
+    has(hShellBound, ">1 / 3<", "保存邮箱后步骤 1 应立即打绿勾 ✓");
+    has(hShellBound, 'data-colab-ge-state="bound"');
     has(hShellBound, "已绑定");
     has(hShellBound, "carol@example.test");
-    ok(!hShellBound.includes("去填 Google 邮箱"), "已绑定 Google 邮箱时左栏不重复显示填邮箱按钮");
+    has(hShellBound, 'data-cp-act="ge-edit"', "已绑定态应提供就地「修改」次按钮");
+    ok(!hShellBound.includes("去填 Google 邮箱"), "已绑定态不得出现去填 Google 邮箱链接");
+    // 点击「修改」展开编辑态，再点「取消」恢复已绑定微标
+    run(CShell, 'colabPoolAct("ge-edit", {geKey: "guide"})');
+    const hShellEdit = el(CShell, "view").innerHTML;
+    has(hShellEdit, 'data-colab-ge-state="edit"');
+    has(hShellEdit, 'data-cp-act="ge-cancel"', "修改态应提供取消按钮");
+    run(CShell, 'colabPoolAct("ge-cancel", {geKey: "guide"})');
+    has(el(CShell, "view").innerHTML, 'data-colab-ge-state="bound"', "取消修改后应回到已绑定微标态");
+    // 切换展开池主 4 步：已预建空壳池步骤 1 打勾（进度 1 / 4）且含预览指令与手动命令
+    run(CShell, 'colabPoolAct("guide-role", {role: "owner"})');
+    const hShellOwn = el(CShell, "view").innerHTML;
+    has(hShellOwn, 'data-colab-guide-panel="owner"');
+    has(hShellOwn, ">1 / 4<", "存在后端预建空壳个人池时步骤 1 应如实标为已完成");
+    has(hShellOwn, "复制给 AI 自动接入");
+    has(hShellOwn, "预览指令");
+    has(hShellOwn, "不用 AI，手动命令");
     // 池主仅发出待确认邀请（尚未接通供给端、无任务无余额）时，由后端投影 pending_invites_count 保持可用，正常展示池卡与设置撤回入口
     run(CShell, 'D.colab_pools[0].pending_invites_count = 1; render(false);');
     ok(run(CShell, 'colabPoolIsUsable(D.colab_pools[0])') === true, "仅含 pending_invites_count > 0 的个人池必须判定为可用");
@@ -3369,6 +3453,24 @@ module.exports = function register(ctx) {
     const hActivated = el(CShell, "view").innerHTML;
     has(hActivated, 'class="card pool-card colab-pool-card"', "接通供给端后必须自动切入完整池卡");
     ok(!hActivated.includes('data-colab-empty-guide="1"'), "激活后应退出空态双角色分流卡");
+
+    // 4a-2b. 离线静态预览态（!LIVE）：点开选项卡正常展开，未绑邮箱时就地表单友好禁用并提示只读，已绑邮箱时展示已绑定微标且修改按钮禁用
+    const offSnap = structuredClone(shellSnap);
+    delete offSnap._google_email;
+    const COffline = mkCtx(ovSrc, offSnap, {hash: "#/colab", filename: "overview.js", protocol: "file:"});
+    COffline.RR = RR;
+    page(COffline, "#/colab");
+    run(COffline, 'colabPoolAct("guide-role", {role: "member"})');
+    const hOffMem = el(COffline, "view").innerHTML;
+    clean(hOffMem, "#1245 离线只读态展开成员步骤");
+    has(hOffMem, 'data-colab-ge-in="guide"');
+    has(hOffMem, "离线预览为只读");
+    const offSaved = await run(COffline, 'colabGuideEmailSave("guide")');
+    ok(offSaved === false, "离线只读态调用 colabGuideEmailSave 应友好返回 false");
+    run(COffline, 'D._google_email = "carol@example.test"; render(false);');
+    const hOffBound = el(COffline, "view").innerHTML;
+    has(hOffBound, 'data-colab-ge-state="bound"', "离线快照带 _google_email 时应展示已绑定微标");
+    has(hOffBound, "carol@example.test");
 
     // 4a-3. 去黑话回归：面向用户文案剥离裸 HTTP 状态码（412/429/400）与内部档位键 :hm/:std
     const friendly412 = run(COwn, 'colabFriendlyErr("档位 A100:hm 满卡/无余量（412），冷却后顺延/重试")');
@@ -3409,6 +3511,37 @@ module.exports = function register(ctx) {
     ok(!hMemDone.includes('data-colab-checklist="member"'), "成员跑过首单后 3 步上手清单必须自动收起");
     has(hMemDone, 'data-colab-mydrive="colab:carol"', "清单收起后保留极简目录状态条");
 
+    // 4b-2. 池内已入池但缺邮箱（needs_email）：复用就地内联 Google 邮箱表单，直接 POST api/account/google-email，不硬跳 #/me
+    const needEmailPool = {
+      ...structuredClone(newMemPool),
+      my_drive: {state: "needs_email", error_code: "needs_email", folder_id: null, webViewLink: null},
+    };
+    const memGePosts = [];
+    const CMemNeedGe = mkCtx(ovSrc, {...structuredClone(memSnap), colab_pools: [needEmailPool]}, {hash: "#/colab", filename: "overview.js", fetch: async (u, o) => {
+      if (u.startsWith("overview.json")) return {ok: true, status: 200, json: async () => ({...structuredClone(memSnap), colab_pools: [needEmailPool]})};
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: [needEmailPool], invitations: []})};
+      if (u === "api/account/google-email" && o?.method === "POST") {
+        const body = JSON.parse(o.body || "{}");
+        memGePosts.push(body);
+        return {ok: true, status: 200, json: async () => ({ok: true, google_email: body.google_email, revision: 2, affected_pools: 1})};
+      }
+      if (u === "api/account/google-email") return {ok: true, status: 200, json: async () => ({ok: true, google_email: memGePosts.at(-1)?.google_email || null, revision: memGePosts.length ? 2 : 0})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: newUserMe});
+    CMemNeedGe.RR = RR;
+    page(CMemNeedGe, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    const hMemNeed = el(CMemNeedGe, "view").innerHTML;
+    clean(hMemNeed, "#1245 池内成员清单就地补填 Google 邮箱");
+    has(hMemNeed, 'data-colab-checklist="member"');
+    has(hMemNeed, 'data-colab-need-email="colab:carol"');
+    has(hMemNeed, 'data-colab-ge-in="mem:colab:carol"');
+    ok(!hMemNeed.includes("去填 Google 邮箱"), "池内缺邮箱步骤 1 不得再出现硬跳 #/me 的去填 Google 邮箱链接");
+    run(CMemNeedGe, 'colabGuideEmailInput({dataset: {colabGeIn: "mem:colab:carol"}, value: "zoe@example.test"})');
+    await run(CMemNeedGe, 'colabGuideEmailSave("mem:colab:carol")');
+    ok(memGePosts.length === 1 && memGePosts[0].google_email === "zoe@example.test",
+      "池内成员清单就地提交必须复用 POST api/account/google-email");
+
     // 5. 首页新用户首屏联动（homeOnboardCard 第 1 步）：
     // 5a. 仅有待确认 Colab 池邀请：不误报“你的账号还没有能用的主机”，给主按钮「前往 Colab 池」
     const hHomeInv = page(CZero, "#/");
@@ -3431,13 +3564,17 @@ module.exports = function register(ctx) {
     ok(run(CMemNew, 'colabPoolIsUsable({pool_id: "colab:zoe", is_owner: true, provider_online: true})') === true,
       "供给端在线的个人池应判定为可用算力");
 
-    // 6. 窄屏布局防空白：新增 .colab-role-grid / .colab-role-col 严禁像素 flex-basis，且去掉盒套盒/虚线框
+    // 6. 窄屏布局防空白 & 同排折叠项对齐：.colab-role-grid / .colab-role-card 严禁像素 flex-basis，且 .colab-role-links > details 统一 margin: 0
     const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
-    has(ovCss, ".colab-role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }");
-    has(ovCss, ".colab-role-col { display: flex; flex-direction: column; justify-content: space-between;");
-    has(ovCss, ".colab-role-grid { grid-template-columns: minmax(0, 1fr); }");
-    ok(!/\.colab-role-(?:col|grid)\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
-      ".colab-role-col 与 .colab-role-grid 不得使用像素 flex-basis");
+    has(ovCss, ".colab-role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }");
+    has(ovCss, ".colab-role-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }");
+    has(ovCss, ".colab-ob-extra { grid-column: 2 / -1;");
+    has(ovCss, ".colab-role-links > details { margin: 0; }");
+    has(ovCss, ".colab-role-links > details[open] { flex: 1 0 100%; width: 100%; }");
+    ok(ovCss.indexOf(".colab-manual-fold {") < ovCss.indexOf(".colab-lite-fold {"),
+      ".colab-lite-fold 必须定义在 .colab-manual-fold 之后，防 margin-top 覆盖错位");
+    ok(!/\.colab-role-(?:card|grid)\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
+      ".colab-role-card 与 .colab-role-grid 不得使用像素 flex-basis");
   });
   ta("overview", "#1241 Colab 自动抢卡设置：双端点非线性时间轴（30秒–60分）、指针拖拽、键盘微调与 30 秒保存", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
