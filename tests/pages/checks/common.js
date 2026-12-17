@@ -8,10 +8,12 @@ module.exports = function register(ctx) {
   t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
   t("syntax", "page.html 的脚本能编译", () => new vm.Script(pgSrc, {filename: "page.js"}));
   t("syntax", "渲染出的页面各只有 1 个防闪白 <script id=\"theme-init\"> 与 1 个主 <script>（数据里的 </script> 已转义）", () => {
-    for (const [name, html] of [["overview.html", ovHtml], ["page.html", pgHtml]]) {
+    for (const [name, html] of [["overview.html", ovHtml], ["page.html", pgHtml], ["login.html", ctx.lgHtml]]) {
       ok((html.match(/<script\b/g) || []).length === 2, `${name} 应恰有 2 个 <script>`);
       const m = html.match(/<script id="theme-init">([\s\S]*?)<\/script>/);
       ok(!!m, `${name} 缺少 <script id="theme-init">`);
+      has(ovHtml, m[0], name + " 须与工作台共用一致的首屏脚本");
+      ok(/html, body \{[^}]*background: var\(--bg\)/.test(html), name + " 根节点与正文须使用主题底色");
       new vm.Script(m[1], {filename: `${name}:theme-init`});
       ok(html.indexOf('<script id="theme-init">') < html.indexOf("<style>"), `${name} 防闪白脚本必须位于 <style> 之前`);
     }
@@ -2194,10 +2196,12 @@ function registerSvgAndFilterMenu(ctx) {
     shadows.add(fakeShadow);
     run(C, 'themeSave({mode: "dark"})');
     ok(C.document.documentElement.dataset.theme === "dark" && C.document.documentElement.style.colorScheme === "dark", "切 dark 应设置 data-theme 与 colorScheme");
+    ok(C.document.documentElement.style.backgroundColor === "#121519", "主题切换须同步根底色 #121519");
     ok(fakeMeta.attrs.content === "#121519", "切 dark 应同步更新 meta theme-color 为 #121519");
     ok(fakeShadow.attrs["data-theme"] === "dark", "切 dark 应联动同步 help.js 内嵌 Shadow DOM");
     run(C, 'themeSave({mode: "light"})');
     ok(C.document.documentElement.dataset.theme === "light" && C.document.documentElement.style.colorScheme === "light", "切 light 应覆盖为浅色");
+    ok(C.document.documentElement.style.backgroundColor === "#f4f5f7", "主题切换须同步根底色 #f4f5f7");
     ok(fakeMeta.attrs.content === "#f4f5f7", "切 light 应同步更新 meta theme-color 为 #f4f5f7");
     ok(fakeShadow.attrs["data-theme"] === "light", "切 light 应联动同步 help.js 内嵌 Shadow DOM");
     ok(!run(C, "themePopHtml()").includes('class="theme-def"'), "手动选择后不应再标「默认」");
@@ -2265,7 +2269,10 @@ function registerSvgAndFilterMenu(ctx) {
 
     // 7. FOUC Guard 内联脚本在 CSS 加载前正确落定 data-theme / colorScheme / theme-color
     const initCode = ovHtml.match(/<script id="theme-init">([\s\S]*?)<\/script>/)[1];
-    const runInit = ({ua, platform, stored, hour, prefersDark}) => {
+    const intro = require("fs").readFileSync(require("path").join(__dirname, "../../../docs/intro.html"), "utf8");
+    has(intro.split("<style>")[0], initCode.replaceAll("#121519", "#11161c").replaceAll("#f4f5f7", "#f2f4f6"),
+        "独立介绍页须在样式前按相同规则应用介绍页底色");
+    const runInit = ({ua, platform, stored, hour, prefersDark, blocked}) => {
       const meta = {content: "#f4f5f7", setAttribute(k, v) { if (k === "content") this.content = v; }};
       const root = {dataset: {}, style: {}};
       const sto = new Map();
@@ -2282,11 +2289,14 @@ function registerSvgAndFilterMenu(ctx) {
         Date: FakeDate,
       };
       box.window = box;
+      if (blocked) box.localStorage.getItem = () => { throw new Error("存储不可用"); };
       vm.runInNewContext(initCode, box);
+      ok(root.style.backgroundColor === meta.content, "首帧根底色须与地址栏颜色一致");
       return {theme: root.dataset.theme, scheme: root.style.colorScheme, meta: meta.content};
     };
     const rWinNight = runInit({ua: "Windows NT 10.0", platform: "Win32", stored: null, hour: 20, prefersDark: false});
     ok(rWinNight.theme === "dark" && rWinNight.scheme === "dark" && rWinNight.meta === "#121519", "FOUC 脚本：Windows 20:00 应首屏即深色");
+    ok(runInit({platform: "Win32", hour: 20, blocked: true}).theme === "dark", "禁用存储仍须应用平台默认定时主题");
     const rWinDay = runInit({ua: "Windows NT 10.0", platform: "Win32", stored: null, hour: 10, prefersDark: true});
     ok(rWinDay.theme === "light" && rWinDay.scheme === "light" && rWinDay.meta === "#f4f5f7", "FOUC 脚本：Windows 10:00 应首屏即浅色");
     const rMacDark = runInit({ua: "Macintosh; Intel Mac OS X", platform: "MacIntel", stored: null, hour: 10, prefersDark: true});

@@ -19,8 +19,8 @@
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
-html, body { height: 100%; overflow-x: clip; }
-body { margin: 0; background: var(--bg); color: var(--fg); display: flex;
+html, body { background: var(--bg); height: 100%; overflow-x: clip; }
+body { margin: 0; color: var(--fg); display: flex;
        font: 13px/1.45 -apple-system, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif; }
 a { color: var(--accent); text-decoration: none; }
 a, button, summary, [role="button"], [tabindex], [data-go], [data-drw], [data-job], [data-pfold], [data-rtab] { -webkit-tap-highlight-color: transparent; }
@@ -121,8 +121,9 @@ body.mini .sfoot .nav { width: 40px; }
 .crumb-lnk:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .crumb-sep { color: var(--faint); font-size: 12px; user-select: none; }
 #view { padding: 14px 20px 30px; min-width: 0; }
-#frames { flex: 1; display: flex; }
-#frames iframe { border: 0; width: 100%; flex: 1; min-height: calc(100vh - 50px); background: var(--bg); }
+#frames { flex: 1; display: flex; background: var(--bg); }
+#frames iframe.frame-loading { opacity: 0; pointer-events: none; }
+#frames iframe { color-scheme: inherit; border: 0; width: 100%; flex: 1; min-height: calc(100vh - 50px); background: var(--bg); }
 #view[hidden], #frames[hidden], #frames iframe[hidden] { display: none; }
 
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; margin-top: 12px; }

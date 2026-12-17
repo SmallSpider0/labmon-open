@@ -84,6 +84,14 @@ class DriveOAuthParseAndDiscoveryTest(SmallTest):
         self.tmp = fixtures.mkdtemp(self, prefix="labmon-doauth-")
         DO.invalidate_board_client_cache()
 
+    def test_callback_theme(self) -> None:
+        for ok, color in ((True, "#4cc38a"), (False, "#ff6b6b")):
+            page = DO._callback_html("授权", "结果", ok=ok).decode()
+            self.assertIn("color-scheme:light dark", page)
+            dark = page.split("@media (prefers-color-scheme: dark)", 1)[1]
+            self.assertIn("background:#121519;color:#e6e8ec", dark)
+            self.assertIn("h1{color:" + color + "}", dark)
+
     def test_parse_installed_flat_and_reject_invalid(self) -> None:
         installed = {
             "installed": {

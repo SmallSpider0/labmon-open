@@ -3,6 +3,7 @@
 <title>labmon 介绍</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="description" content="labmon 是什么、各部分怎么配合、看板上各块的意思、日常怎么用，以及准入、保底 CPU 核、放行顺序、推演、依赖、成组起跑、估时、借用、共有型算力池、普通用户与组员机自动接入、外部独立机（Linux/WSL2/原生 Windows/macOS MPS）、Colab 临时主机、保活、续租、掉线判定这些关键机制的图解。">
+<script id="theme-init">(function(){try{var d=document.documentElement,r=null,c=null;try{r=localStorage.getItem("labmon_theme");}catch(z){}if(r){try{c=JSON.parse(r);}catch(y){c=r;}}var m=c&&typeof c==="object"&&!Array.isArray(c)?c.mode:typeof c==="string"?c:"",s=c&&typeof c==="object"&&Number.isInteger(c.darkStart)&&c.darkStart>=0&&c.darkStart<=23?c.darkStart:19,e=c&&typeof c==="object"&&Number.isInteger(c.darkEnd)&&c.darkEnd>=0&&c.darkEnd<=23?c.darkEnd:7;if(!/^(system|schedule|light|dark)$/.test(m))m=/Mac|iPhone|iPad|iPod|Android/i.test((navigator.userAgent||"")+" "+(navigator.platform||""))?"system":"schedule";var h=new Date().getHours(),k=m==="dark"||(m==="system"?!!(window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches):m==="schedule"?(s>e?h>=s||h<e:s<e?h>=s&&h<e:false):false),t=k?"dark":"light",bg=k?"#11161c":"#f2f4f6";d.dataset.theme=t;d.style.colorScheme=t;d.style.backgroundColor=bg;var ms=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<ms.length;i++)ms[i].setAttribute("content",bg);}catch(x){}})();</script>
 <style>
 /* 布局：正文一栏约 44rem，图与表放宽到 64rem。和 docs/workflow.html 同一套底色与字体（同一项目的两页）。
    图里的颜色按“这是谁的”分：labmon 的任务（蓝）、在跑 / 放行（青）、labmon 之外与对方（琥珀，斜纹）、平台（紫）、出问题（红）。 */
