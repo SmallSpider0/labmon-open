@@ -138,6 +138,21 @@ def log_events(evs: list[_Event], t: float | None = None, *,
     DB.append_events(rows, keep_s=EVENT_KEEP_S, t=t, kind_keep_s=kind_keep_s)
 
 
+def retry_audit(write: Callable, event: _Event) -> dict:
+    """重跑已提交。审计库不可写时保留可补录的事件，同时把告警随成功回执返回。"""
+    try:
+        write([event])
+    except Exception as exc:
+        from .service import log
+        warning = "重跑已生效，审计写入失败，请核对服务日志补录"
+        try:
+            log(f"{warning}（{type(exc).__name__}）{json.dumps(event, ensure_ascii=False)}")
+        except OSError:
+            warning = "重跑已生效，审计和服务日志写入失败，请保留本次回执"
+        return {"audit_warning": warning}
+    return {}
+
+
 REPORT_DAY = 30       # 普通账号 24 小时内最多交几份问题报告（#18）：长度另有上限（serve._report_text），连同保留一年，一个人撑不大 events 表
 REPORT_KINDS = ("bug", "friction", "idea")
 # 问题报告处置回执的状态（#379、#657，唯一定义）：键、页面文字、徽标色调，按生命周期排（页面下拉同序；common.js 的 REPORT_TRIAGE_META 由

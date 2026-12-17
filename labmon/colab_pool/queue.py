@@ -9,7 +9,7 @@ from .. import fleetgrab as FG
 from .. import projects as PJ
 from .. import store as DB
 from .. import util
-from ..records import log_events
+from ..records import log_events, retry_audit
 from ..state import load_json
 from ..worker import ops as WOPS
 from ..worker import pure as WP
@@ -1269,12 +1269,16 @@ def queue_retry(
                 if open_a is not None:
                     raise ColabPoolError(409, f"任务 {r['name']} 的旧尝试 {open_a[0]} 仍为 {open_a[1]}，禁止重跑")
 
-            retried = [r["name"] for r in target_rows]
-            retried_set = set(retried)
+            # 在清空旧尝试的同一事务中留取告警身份。冷卡准备失败或排队时撤权只有结束时间。
+            retried_attempts = {
+                r["name"]: {"attempt_id": r["attempt_id"], "end_ts": r["end_ts"]}
+                for r in target_rows
+            }
+            retried = list(retried_attempts)
             if retried:
                 # 事务内按真实 par 检查重跑后完整任务集是否成环或并行死锁
                 after_rows = [
-                    (r["name"], r["line"], "queued" if r["name"] in retried_set else r["status"])
+                    (r["name"], r["line"], "queued" if r["name"] in retried_attempts else r["status"])
                     for r in existing
                 ]
                 cyc = _check_queue_cycle(project, par, after_rows)
@@ -1296,14 +1300,15 @@ def queue_retry(
         f"{actor} 重跑了 {pid} 的 {nj} 中 {len(retried)} 条任务：{'、'.join(retried[:5])}"
         if retried else f"{pid} 的 {nj} 中没有可重跑的失败任务"
     )
+    audit = {}
     if retried:
-        log_events([{
+        audit = retry_audit(log_events, {
             "kind": "queue_edit", "host": pid, "project": project,
             "action": "retry", "jobs": retried, "actor": actor, "queue": f"{qroot}/{nj}", "msg": msg,
-        }])
+        })
     return {
-        "ok": True, "host": pid, "root": qroot, "jobs": nj, "project": project,
-        "retried": retried, "backend": "colab_pool",
+        **audit, "ok": True, "host": pid, "root": qroot, "jobs": nj, "project": project,
+        "retried": retried, "retried_attempts": retried_attempts, "backend": "colab_pool",
         "out": f"[labmon] {msg}\n",
     }
 

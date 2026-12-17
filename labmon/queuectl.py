@@ -23,11 +23,12 @@ from . import state as ST
 from . import users as U
 from . import waits as WA
 from . import workerctl as W
-from .records import log_events
+from .records import log_events, retry_audit
 from .state import snapshot
 from .util import now
 from .worker import common as WC
 from .worker import ops as WOPS
+from .worker import osutil as WOS
 from .worker import pure as WP
 from .worker import queue as WQ
 
@@ -363,10 +364,7 @@ def build_env_text(jobs: str, base_env: str | None = None, *,
     state_rel = state_dir or f"results/_queue_{stem}"
     logs_rel = logs_dir or f"results/_logs_{stem}"
     if base_env:
-        old_st_m = re.search(r'^(?:export\s+)?QUEUE_STATE=("[^"]*"|\'[^\']*\'|\S+)', base_env, re.M)
-        old_lg_m = re.search(r'^(?:export\s+)?QUEUE_LOGS=("[^"]*"|\'[^\']*\'|\S+)', base_env, re.M)
-        old_st = old_st_m.group(1).strip("\"'") if old_st_m else None
-        old_lg = old_lg_m.group(1).strip("\"'") if old_lg_m else None
+        old_st, old_lg = WOS.queue_dirs("", base_env)
         if old_st and WP.path_key(old_st) == WP.path_key(state_rel):
             state_rel = f"{state_rel}_new"
         if old_lg and WP.path_key(old_lg) == WP.path_key(logs_rel):
@@ -1180,7 +1178,14 @@ def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.S
                 if timeout <= 0:
                     break
             return lk.op(op, spec, ssh_fn=ssh_fn, timeout=timeout, clock=clock)
+        except (OSError, UnicodeError) as e:
+            if op != "queue_retry":
+                raise
+            raise QueueError(502, "重跑回执读取失败，操作可能已生效，请先核对清单", maybe=True) from e
         except LK.LinkTransportError as e:
+            # 重跑会消费失败标记。断连后第二台可能清掉刚产生的新失败。
+            if op == "queue_retry":
+                raise QueueError(502, f"{e.msg}，重跑结果不明，请先核对清单", maybe=True) from e
             last_err = e.msg
             continue
         except LK.LinkError as e:
@@ -1506,8 +1511,8 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
     - 在远端清单 flock 内校验任务在清单中、未运行、未 .done 且存在 .failed 或待核验 .verify（all_failed=True 时只扫全表 .failed）；
     - force=True（只配具体任务名，#581）：算力池共享清单里所在主机失联满 POOL_DOWN_S 或已归还（不在 pool.live_hosts）的认领行，
       在锁内删掉它在 current 里那一行收回重排，旧 owner 回来时核不到自己的行、结果作废（attempt 隔离），另记 retry_force 审计；
-    - 复用 _check_cycle 复核恢复待跑后的依赖无环；
-    - 删除 .failed / .verify（及旧 .rc），随后 os.utime 触碰清单文件唤醒休眠队列并记审计日志。"""
+    - 复用 worker.ops.check_cycle 复核恢复待跑后的依赖无环；
+    - 预留代次并唤醒，原子移走 .failed、清理 .verify 及旧 .rc，退出时再次唤醒，成功后记审计。"""
     try:
         LS.need("修改队列清单")
     except CF.ConfigError as e:
@@ -1553,8 +1558,8 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
         **force_args,
     }, ssh_fn=ssh_fn, who=who)
 
-    retried = list(res.get("retried") or [])
-    forced = [f for f in res.get("forced") or [] if isinstance(f, dict)]
+    retried = res["retried"]
+    forced = res.get("forced", [])
     actor = who.name if who else "system"
     if not retried:
         msg = f"{target['host']} 的 {target['jobs']} 当前没有可重跑的失败任务"
@@ -1567,14 +1572,15 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
            + (f" 等 {len(retried)} 条" if len(retried) > 5 else ""))
     if forced:                                 # 收回的认领行另写清楚从哪台、第几次认领收回，那台留没留下退出码
         msg += "；其中收回失联主机上的认领行：" + _forced_details(forced)
-    log_events([{
+    audit = retry_audit(log_events, {
         "kind": "queue_edit", "host": target["host"], "project": project,
         "action": "retry_force" if forced else "retry", "actor": actor, "queue": f"{target['root']}/{target['jobs']}",
         "jobs": retried, "msg": msg, **({"forced": forced} if forced else {}),
-    }])
+    })
     return {
-        "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
-        "project": project, "retried": retried, "all_failed": bool(all_failed), "forced": forced,
+        **audit, "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
+        **{k: res[k] for k in ("state_dir", "previous_mtimes") if k in res},
+        "project": project, "retried": retried, "retry_seq": res["retry_seq"], "state_id": res["state_id"], "initial_ids": res.get("initial_ids", {}), "all_failed": bool(all_failed), "forced": forced,
         "out": f"[labmon] {msg}\n",
     }
 
@@ -1852,7 +1858,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
               before: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """同项目跨清单安全挪行（如把被挡住的行挪进共享清单）与同清单内原子重排（#400）：
     - 当源/目标指向同一清单（或同共享盘文件）时，走单次远端 flock 原子重排（worker.ops queue_reorder）：
-      核对未运行/未结束、--before 锚点与未完成依赖护栏、过 _check_cycle（含 par_window_blocks）后原子落盘并记审计；
+      核对未运行/未结束、--before 锚点与未完成依赖护栏、过 worker.ops.check_cycle（含 par_window_blocks）后原子落盘并记审计；
     - 跨清单时：
       1. 校验源/目标同项目归属、权限与路径围栏；
       2. 在源清单锁内预检并抽取原行，核对均未跑/未结束；若指定 before 且被迁行带未完 after=/afterany= 依赖则硬拒 400（复用 #291 口径）；

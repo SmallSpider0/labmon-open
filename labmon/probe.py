@@ -324,7 +324,7 @@ class _ProcSnapshot:
             if not d.isdigit():
                 continue
             try:
-                with open("/proc/%s/stat" % d) as f:
+                with open("/proc/%s/stat" % d, encoding="utf-8") as f:
                     rest = f.read().rsplit(")", 1)[1].split()
                 pid = int(d)
                 parents[pid] = int(rest[1])
@@ -496,6 +496,239 @@ def _fs_skew(qlog):
     return sk if 5 < abs(sk) < 86400 else 0.0
 
 
+# 以下由 tools/sync_probe.py 从 worker/osutil.py 生成，请勿手改
+def is_windows():
+    """当前环境是否是原生 Windows；单测可用 LABMON_OS=windows|linux|darwin 覆盖。"""
+    ov = os.environ.get("LABMON_OS")
+    if ov:
+        return ov.lower() in ("windows", "win32", "nt")
+    return os.name == "nt" or sys.platform == "win32"
+
+
+_DOTENV_KEY_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+_VAR_EXP_RE = re.compile(r"(?<!\\)(?:\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _env_get(env, key, *, case_insensitive=False, key_map=None):
+    if not case_insensitive:
+        return env.get(key)
+    if key_map is not None:
+        real = key_map.get(key.lower())
+        return env.get(real) if real is not None else None
+    lk = key.lower()
+    for k, v in env.items():
+        if k.lower() == lk:
+            return v
+    return None
+
+
+def _env_set(env, key, val, *, case_insensitive=False, key_map=None):
+    if not case_insensitive:
+        env[key] = val
+        return key
+    lk = key.lower()
+    if key_map is not None:
+        real = key_map.get(lk)
+        if real is None:
+            real = key
+            key_map[lk] = real
+        env[real] = val
+        return real
+    for k in list(env):
+        if k.lower() == lk:
+            env[k] = val
+            return k
+    env[key] = val
+    return key
+
+
+def merge_env(base_env, overrides=None, *, case_insensitive=None):
+    """跨平台环境变量规范合并（唯一实现）：
+    - Windows（或 case_insensitive=True）：按大小写不敏感匹配已有键名（如保留既有 Path 避免同时出现 Path 与 PATH）；
+    - POSIX（或 case_insensitive=False）：严格大小写敏感合并。"""
+    ci = is_windows() if case_insensitive is None else bool(case_insensitive)
+    if not ci:
+        out = dict(base_env or {})
+        if overrides:
+            out.update(overrides)
+        return out
+    out, km = {}, {}
+    for src in (base_env, overrides):
+        if not src:
+            continue
+        for k, v in src.items():
+            _env_set(out, k, v, case_insensitive=True, key_map=km)
+    return out
+
+
+def _expand_dotenv_vars(val, env, *, case_insensitive=False, key_map=None):
+    def repl(m):
+        k = m.group(1) or m.group(3)
+        default = m.group(2)
+        v = _env_get(env, k, case_insensitive=case_insensitive, key_map=key_map)
+        if v is None or (default is not None and v == ""):
+            return default if default is not None else ""
+        return v
+    return _VAR_EXP_RE.sub(repl, val)
+
+
+def parse_dotenv(text, base_env=None, *, case_insensitive=None):
+    """纯 Python 解析 .env 文件正文（唯一实现，不依赖 bash，兼容 Python 3.8+）：
+    - 兼容 UTF-8 BOM、CRLF (\\r\\n)、空行、# 注释行、可选 `export ` 前缀；
+    - 支持单引号字面量 `'...'`、双引号 `\"...\"`（含 \\n/\\r/\\t/\\\"/\\\\/\\$ 转义与 $VAR/${VAR}/${VAR:-def} 展开）、
+      无引号值（剥离空白后行尾 ` # 注释` 并展开变量）；
+    - Windows（或 case_insensitive=True）下变量展开与合并按大小写不敏感匹配已有键（避免 Path 与 PATH 双键冲突）；
+    - 返回合并后的变量字典（若 base_env 为 None 则只返回本文件解析出的键值）。"""
+    ci = is_windows() if case_insensitive is None else bool(case_insensitive)
+    env = merge_env(base_env, case_insensitive=ci) if base_env is not None else {}
+    env_keys = {k.lower(): k for k in env} if ci else None
+    parsed = {}
+    parsed_keys = {} if ci else None
+    if not text:
+        return env if base_env is not None else parsed
+    raw = text.lstrip("\ufeff")
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = _DOTENV_KEY_RE.match(s)
+        if not m:
+            continue
+        key, rhs = m.group(1), m.group(2).strip()
+        if not rhs:
+            val = ""
+        elif rhs[0] == "'":
+            end = rhs.find("'", 1)
+            val = rhs[1:end] if end != -1 else rhs[1:]
+        elif rhs[0] == '"':
+            buf, i, n = [], 1, len(rhs)
+            while i < n:
+                ch = rhs[i]
+                if ch == "\\" and i + 1 < n:
+                    nxt = rhs[i + 1]
+                    esc = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "\\$"}.get(nxt)
+                    if esc is not None:
+                        buf.append(esc)
+                    else:
+                        buf.append("\\" + nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    break
+                buf.append(ch)
+                i += 1
+            val = _expand_dotenv_vars("".join(buf), env, case_insensitive=ci, key_map=env_keys).replace("\\$", "$")
+        else:
+            # 去掉未转义的行尾空白后 # 注释
+            cm = re.search(r"\s+#", rhs)
+            if cm:
+                rhs = rhs[:cm.start()].rstrip()
+            val = _expand_dotenv_vars(rhs, env, case_insensitive=ci, key_map=env_keys)
+        _env_set(parsed, key, val, case_insensitive=ci, key_map=parsed_keys)
+        _env_set(env, key, val, case_insensitive=ci, key_map=env_keys)
+    return env if base_env is not None else parsed
+
+
+def queue_dirs(root, text, state="results/_queue", logs="results/_logs"):
+    """清单操作、调度器与只读探针共用目录解析，包含变量展开及相对路径。"""
+    env = parse_dotenv(text, case_insensitive=os.name == "nt")
+
+    def path(key, default):
+        return os.path.join(os.path.expanduser(root), os.path.expanduser(env.get(key, "").strip() or default))
+
+    return path("QUEUE_STATE", state), path("QUEUE_LOGS", logs)
+
+
+RETRY_FILE = ".labmon-retries.json"
+RELEASE_PREFIX = ".labmon-released-"
+
+
+def valid_state_id(value, *, directory=None):
+    return (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{24}(-[0-9a-f]{32})?", value) is not None
+            and (directory is None or (valid_state_id(directory) and value[:24] == directory[:24])))
+
+
+def released_name(versions, job):
+    """原子改名同时解除 .failed 阻挡并留下本代放行凭据，避免依赖可复用的文件号与时间。"""
+    import hashlib
+    token = hashlib.sha256(job.encode()).hexdigest()
+    return "%s%s-%d-%s" % (RELEASE_PREFIX, versions["state_id"], versions["jobs"][job], token)
+
+
+def retry_versions(state):
+    """版本文件按目录独立计数。文件创建前用目录身份，首次写入另配独立序号空间。"""
+    import hashlib
+    import json
+    try:
+        with open(os.path.join(state, RETRY_FILE), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        data = {"seq": 0, "jobs": {}}
+    if (not isinstance(data, dict) or type(data.get("seq")) is not int or data["seq"] < 0
+            or not isinstance(data.get("jobs"), dict)
+            or any(type(n) is not int or not 0 < n <= data["seq"] for n in data["jobs"].values())):
+        raise ValueError("重跑代次损坏")
+    pending = data.get("pending", {})
+    if not isinstance(pending, dict) or any(
+        job not in data["jobs"] or not isinstance(old, list) or len(old) != 2
+        or not isinstance(old[0], list) or len(old[0]) != 3 or any(type(n) is not int for n in old[0])
+        or type(old[1]) is not int or not 0 <= old[1] < data["jobs"][job] for job, old in pending.items()
+    ):
+        raise ValueError("重跑中间记录损坏")
+    if "state_id" not in data:
+        try:
+            st = os.stat(state)
+        except FileNotFoundError:
+            return data
+        identity = (os.path.normcase(os.path.realpath(state)), st.st_ino, getattr(st, "st_birthtime", None))
+        data["state_id"] = hashlib.sha256(repr(identity).encode()).hexdigest()[:24]
+        if identity[-1] is None:
+            data["marker_identity"] = True
+    if not valid_state_id(data["state_id"]):
+        raise ValueError("重跑目录标识损坏")
+    initial = data.get("initial_ids", {})
+    if not isinstance(initial, dict) or any(job not in data["jobs"] or not valid_state_id(value, directory=data["state_id"])
+                                            for job, value in initial.items()):
+        raise ValueError("重跑初始标记身份损坏")
+    # 批量重跑可只放行部分行。探针前后两次读取均复核凭据，未改名的行继续按原标记识别。
+    for job in list(pending):
+        try:
+            os.lstat(os.path.join(state, released_name(data, job)))
+        except FileNotFoundError:
+            continue
+        del pending[job]
+    return data
+
+
+def failure_signature(st):
+    """未完成清理时，只给原文件保留旧代次，重建的同秒标记属于新代。"""
+    # chmod、chown 会改 ctime。只用文件号、可用的出生时刻和标记写入时刻。
+    birth = getattr(st, "st_birthtime_ns", None)
+    if birth is None:
+        birth = int(getattr(st, "st_birthtime", 0) * 1000000000)
+    return [st.st_ino, birth, st.st_mtime_ns]
+
+
+def initial_failure_id(versions, marker):
+    """目录无创建时刻时，零代按原标记辨认。目录本身的 ctime 会被旁行写入改变。"""
+    import hashlib
+    base = versions["state_id"].partition("-")[0]
+    if not versions.get("marker_identity"):
+        return base
+    identity = (base, failure_signature(marker))
+    return base + "-" + hashlib.sha256(repr(identity).encode()).hexdigest()[:32]
+
+
+def failure_seq(versions, job, st):
+    pending = versions.get("pending", {}).get(job)
+    if pending and pending[0] == failure_signature(st):
+        return pending[1]
+    return versions["jobs"].get(job, 0)
+# 探针共享段结束
+
+_retry_versions = retry_versions
+
+
 def queue_gpu_queue(q, proc=None):
     """文件标记式队列（labmon worker，或 A1 原来的 scripts/gpu_queue.sh）：
 
@@ -526,16 +759,12 @@ def queue_gpu_queue(q, proc=None):
                     "lock_pid": None, "lock_alive": False, "paused": None, "activity": q.get("done_act"),
                     "current": [], "log_tail": [], "readonly_done": True}
     envf = os.path.join(root, re.sub(r"\.txt$", ".env", q["jobs"]))
-    env_raw = read(envf, None)
-    env_ok = env_raw is not None or not os.path.exists(envf)
-    env_txt = env_raw or ""
-
-    def env(key, default):
-        m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, env_txt, re.M)
-        return os.path.join(root, os.path.expanduser((m.group(1) if m else default).strip("\"'")))
-
-    state = env("QUEUE_STATE", q.get("state", "results/_queue"))
-    logs = env("QUEUE_LOGS", q.get("logs", "results/_logs"))
+    try:
+        with open(envf, encoding="utf-8", errors="replace") as fh:
+            env_raw = fh.read()
+    except FileNotFoundError:
+        env_raw = ""
+    state, logs = queue_dirs(root, env_raw, q.get("state", "results/_queue"), q.get("logs", "results/_logs"))
     out = {"jobs": [], "marks": {}, "state_dir": state, "logs_dir": logs, "worker": q.get("worker")}   # worker 在管这条队列时为 {"wait": 等待原因或 None}
     qlog = os.path.join(state, "queue.log")
     skew = _fs_skew(qlog)
@@ -552,8 +781,34 @@ def queue_gpu_queue(q, proc=None):
     pf = os.path.join(state, "paused")
     out["paused"] = (read(pf, "") or "有意暂停")[:200] if os.path.exists(pf) else None
     # .verify：算力池共享队列里退出结果未知、等项目方重试的行（#581，worker.pure.VERIFY_EXT；探针不 import 本包，另写一份）
-    for f in glob.glob(os.path.join(state, "*.done")) + glob.glob(os.path.join(state, "*.failed")) + glob.glob(os.path.join(state, "*.verify")):
-        out["marks"][os.path.basename(f)] = mtime(f)
+    # 代次与标记必须来自同一轮观测。读到一半发生重跑就舍弃本车道，下一轮重采。
+    versions = _retry_versions(state)
+    out["retry_seq"] = versions["seq"]
+    out["state_id"] = versions.get("state_id")
+    out["failures"] = {}
+    if versions.get("marker_identity"):
+        out["marker_identity"] = True
+    # glob 在目录不可读时会静默返回空，不能据此确认失败已消失。
+    try:
+        names = os.listdir(state)
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        if not name.endswith((".done", ".failed", ".verify")):
+            continue
+        marker = os.stat(os.path.join(state, name))
+        raw = marker.st_mtime
+        out["marks"][name] = raw - skew
+        if name.endswith(".failed"):
+            job = name[:-len(".failed")]
+            seq = failure_seq(versions, job, marker)
+            out["failures"][job] = {"mtime": raw, "seq": seq}
+            if versions.get("marker_identity"):
+                initial = versions.get("initial_ids", {}).get(job) if seq else initial_failure_id(versions, marker)
+                if initial:
+                    out.setdefault("initial_ids", {})[job] = initial
+    if versions != _retry_versions(state):
+        raise OSError("读取失败标记时清单发生重跑")
     # 最近一次活动（队列日志、锁、当前任务、完成标记的最晚修改时间）；从没启动过为 None
     ts = [mtime(os.path.join(state, f)) for f in ("queue.log", "lock", "current")
           if os.path.exists(os.path.join(state, f))] + list(out["marks"].values())
@@ -621,7 +876,7 @@ def queue_gpu_queue(q, proc=None):
             name, cmd = line.split("|", 1)
             m = est_re.search(cmd)
             out["jobs"].append({"name": name.strip(), "est_min": float(m.group(1)) if m else None, "cmd": cmd.strip()})
-        if ro and jsig is not None and env_ok:
+        if ro and jsig is not None:
             try:
                 st2 = os.stat(jpath)
                 if [st2.st_ino, st2.st_mtime_ns, st2.st_size] == jsig:

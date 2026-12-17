@@ -4029,8 +4029,8 @@ class TestEphemeralFailGrace(MediumTest):
         self.assertEqual(len(mid_snap), 1)
         snap = mid_snap[0]
         alerts = {a["key"]: a for a in snap["alerts"]}
-        self.assertIn("failed:train_bug", alerts)
-        self.assertIn("失败保修窗", alerts["failed:train_bug"]["msg"])
+        failed = next(a for k, a in alerts.items() if k.startswith("failed:train_bug:"))
+        self.assertIn("失败保修窗", failed["msg"])
         h_snap = next(h for h in snap["hosts"] if h["id"] == "colab-fg-tmo")
         self.assertTrue(h_snap["ok"])
         self.assertIsNotNone(h_snap["grace_until"])

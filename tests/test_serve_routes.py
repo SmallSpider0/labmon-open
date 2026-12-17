@@ -580,7 +580,7 @@ class ServeApiMatrixTest(MediumTest):
             mock.patch.object(S.QCTL, "set_par", return_value={"old_par": 1, "par": 2}),
             mock.patch.object(S.QCTL, "new_queue", return_value={"host": "h1", "jobs": "q.txt", "par": 1}),
             mock.patch.object(S.QCTL, "kill_job", return_value={"host": "h1", "job": "j1", "pid": 1, "requeue": False}),
-            mock.patch.object(S.QCTL, "retry_jobs", return_value={"retried": ["j1"], "all_failed": False}),
+            mock.patch.object(S.QCTL, "retry_jobs", return_value={"retried": ["j1"], "retry_seq": 1, "state_id": "test-state", "all_failed": False}),
             mock.patch.object(S, "report", return_value="R-001"),
             mock.patch.object(S, "triage_report", return_value={"status": "triaged"}),
             mock.patch.object(S, "advance_reports", return_value={"advanced": [], "pending": 0, "stale": 0}),

@@ -34,6 +34,7 @@ from . import agent as AG
 from . import caps as CP
 from . import disk as DK
 from . import ephemeral as EP
+from . import failures as F
 from . import fleetops as FO
 from . import lan as L
 from . import lease as LS
@@ -47,7 +48,7 @@ from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effect
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
-from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
+from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
 from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
@@ -280,8 +281,9 @@ def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
     else:
         cmd = [host.get("python_local") or sys.executable, "-", arg]
     try:
-        with open(HERE / "probe.py", encoding="utf-8") as src:
-            r = (L.ssh_run if host["ssh"] else subprocess.run)(cmd, stdin=src, capture_output=True, text=True, timeout=120)
+        r = (L.ssh_run if host["ssh"] else subprocess.run)(
+            cmd, input=(HERE / "probe.py").read_text(encoding="utf-8"), capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=120)
     except subprocess.TimeoutExpired:
         return None, "探针超时"
     except OSError as e:
@@ -339,6 +341,8 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
             row["_raw_deps"] = {"deps": h["deps"], "deps_any": h["deps_any"]}
         if f"{name}.done" in marks or f"{name}.failed" in marks:
             row["status"] = "done" if f"{name}.done" in marks else "failed"
+            if row["status"] == "failed":
+                row["failure_mtime"] = F.marker_time(raw, name)
             row["end_ts"] = lj.get("end") or marks.get(f"{name}.done") or marks.get(f"{name}.failed")
             row["start_ts"] = lj.get("start") if lj.get("start") and lj["start"] <= row["end_ts"] else None
             if row["status"] == "failed" and lj.get("rc") in (130, 137, 143):
@@ -716,6 +720,8 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
     _no_work(cfg, snap, glob_snap, quiet, t)
     state.pop("idle_regs", None)                     # #164 已改由 worker 自动休眠，删除旧 idle_regs: 状态字段
     _storage(cfg, snap, glob_snap, t)
+    if lan is not None and not lan["ok"]:
+        snap["lan"] = lan
     _wait_gone(cfg, snap, out_dir, t, glob_snap=glob_snap)
     snap["totals"] = DB.project_usage_totals(
         projects=[cfg["id"]],
@@ -1470,6 +1476,7 @@ def _project_colab_pool_lanes(cfg: dict, snap: dict, work: dict, t: float, *, ep
         work["hcfg"].setdefault(ph["id"], ph)
     snap["lanes"].extend(cp_lanes)
     snap["jobs"].extend(cp_jobs)
+    add_pool_failures(snap, pid)
     for j in cp_jobs:
         if j["status"] == "running":
             work["running"].add(f"{j['lane']}/{j['id']}")
@@ -1711,6 +1718,35 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
     return exec_host
 
 
+def _failure_alert(j: dict, lane: dict, key: str, where: str, pid: str, *, detail: str | None = None, tail: str = "") -> dict:
+    """物理机和原生池共用失败提示，保留车道归属供物化去重与成员裁剪。"""
+    name = j["id"]
+    host = lane["host"]
+    if detail is None:
+        queue = lane.get("queue") or "<清单>"
+        detail = f"；要重跑请执行 labmon queue retry {host} {queue} --project {pid} --job {name}"
+    reason = f"任务被终止（退出码 {j['killed']}）" if j.get("killed") else "任务失败"
+    return alert(key, "agent", f"{reason}：{name}（{where}）{detail}{tail}") | {
+        "host": host, "lane": lane["id"], "job": name,
+    }
+
+
+def add_pool_failures(snap: dict, pid: str) -> None:
+    """物化归并完成后按可见的原生尝试补告警，重建成员视图时保留已有升级状态。"""
+    lanes = {ln["id"]: ln for ln in snap["lanes"] if ln.get("type") == "colab_pool"}
+    if not lanes:
+        return
+    alerts = snap.setdefault("alerts", [])
+    seen = {a.get("key") for a in alerts}
+    for j in snap["jobs"]:
+        lane = lanes.get(j.get("lane"))
+        if lane and j.get("status") == "failed":
+            key = F.alert_key(j, lane, {})
+            if key not in seen:
+                alerts.append(_failure_alert(j, lane, key, lane["id"], pid) | {"pool_id": lane["host"]})
+                seen.add(key)
+
+
 def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict],
               t: float, where: str, host_ok: bool, hp: dict | None, plans: dict,
               host_art: str | None, host_is_eph: bool, host_storage: list[dict] | None) -> None:
@@ -1723,6 +1759,9 @@ def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dic
         j["host"] = away                           # 运行中的这一格在哪台跑（#100）：车道仍按登记，项目页把它画到那台、标「在 X 上跑完」
     j["hold"] = is_hold(j["id"])
     j["group"] = None if j["hold"] else _group_of(j["id"], cfg["groups"], cfg["auto_groups"])
+    if j["status"] == "failed":
+        raw = ((hp or {}).get("queues") or {}).get(q["id"]) or {}
+        failed_key = F.alert_key(j, lane, raw)
     exec_host = _enrich_job_gpu(j, ng, q, lane, cfg["id"], work, plan=plans.get(j["id"]))
     _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok, exec_host=exec_host)
     if j["status"] == "failed":
@@ -1744,17 +1783,10 @@ def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dic
                 tail = f"；产物目录 {art_text}"
             else:
                 tail = ""
-            alerts.append(alert(f"failed:{j['id']}", "agent",
-                                f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{grace_s}{tail}" if j.get("killed")
-                                else f"任务失败：{j['id']}（{where}）{why}{grace_s}{tail}"))
+            alerts.append(_failure_alert(j, lane, failed_key, where, cfg["id"], detail=why + grace_s + tail))
         else:
-            q_host = lane.get("host") or q.get("host") or "<主机|pool>"
-            q_file = lane.get("queue") or q.get("jobs") or "<清单>"
-            redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
             art_tail = f"；产物目录 {EP.artifact_vol_text(art, host_storage)}" if (host_is_eph and art) else ""
-            alerts.append(alert(f"failed:{j['id']}", "agent",
-                                f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}{art_tail}" if j.get("killed")
-                                else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
+            alerts.append(_failure_alert(j, lane, failed_key, where, cfg["id"], tail=art_tail))
 
 
 def _job_needs_gpu(j: Mapping[str, Any]) -> bool:
@@ -1847,6 +1879,11 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     tz_off = (hp or {}).get("tz_offset")
     raw_in = dict(raw, tz_offset=tz_off) if (tz_off is not None and raw.get("tz_offset") is None) else raw
     info, jobs = QUEUE_PARSERS[q["type"]](raw_in, t)
+    if (hp or {}).get("sync_cached"):
+        lane["sync_cached"] = True
+    for field in ("retry_seq", "state_id", "initial_ids", "marker_identity", "jobs_err"):
+        if field in raw:
+            lane[field] = raw[field]
     if raw.get("fs_skew"):
         info["fs_skew"] = raw["fs_skew"]
     lane.update(info)
@@ -3719,7 +3756,7 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
     1. wait_dup:<项目>（to=user）：另一会话尝试挂 wait 被拦下，1 小时内且 holder 仍在时照旧提示；
     2. 正常在跑无异常时不再产生红色未挂告警与定时手机推送，仅在快照写只读状态 wait_gone_since
        （仅当曾挂过 wait、存在真实非暂停活跃任务且满 WAIT_GONE_S 无活跃 wait 时置值，供前端温和灰标展示）；
-    3. 通过 waits.sync_collect_state 原子同步状态：清理已从新鲜快照消失的 EACH_TIME 告警、暂存未领走的 pending_no_work；
+    3. 通过 waits.sync_collect_state 暂存未领走的 pending_no_work，失败清账在快照发布之后；
     4. 当项目曾挂过 wait 且此刻无活跃 wait（满 waits.WAIT_ALERT_GRACE_S）时，将尚未被会话领走（waits.alert_delivered 为 False）的告警升级：
        - 全暂停项目压制非 no_work 噪音升级，但有效未送达的 no_work（含上一批短暂跑空后新任务已开始的情形）仍单独兜底升级；
        - no_work:<起点> 升为 to="both"（标 wait_escalated=True），page 明确提示实验已跑完但 AI 会话未收到；
@@ -3734,18 +3771,16 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
                                     f"另一会话（{'账号 ' + cast(str, r['a']) + '，' if r.get('a') else ''}{fmt_time(r['t'])}）尝试挂 labmon wait 被拦，"
                                     "要切过去就在那边跑 labmon wait --take"))
     no_work_alert = next((a for a in snap["alerts"] if str(a.get("key") or "").startswith("no_work:")), None)
-    lan_off = isinstance(snap.get("lan"), Mapping) and snap["lan"].get("ok") is False
-    can_prune = not lan_off and not any(ln.get("stale") or ln.get("missing") for ln in snap.get("lanes") or [])
     cur_keys = {str(a.get("key") or "") for a in snap["alerts"] if a.get("key")}
     st, active = WT.sync_collect_state(
         pid, out_dir,
-        current_keys=cur_keys,
-        can_prune_each_time=can_prune,
         no_work_alert=no_work_alert,
         no_work_since=snap.get("no_work_since"),
         no_work_wake_s=NO_WORK_WAKE_S,
         t=t,
     )
+    # 用同一套规则预判升级，不把构建中的快照写进送达记录。
+    WT.reconcile_snapshot(out_dir, st, snap, prune=False)
     pnw = st.get("pending_no_work")
     if no_work_alert is None and isinstance(pnw, dict):
         pnw_key = str(pnw.get("key") or "")
@@ -4821,6 +4856,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
     LS.need("采集")
     out_dir = Path(out_dir or PJ.out_dir(cfg["id"])).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
+    from . import waits as WT
     glob_snap = snapshot()                             # 工作台上一轮的全局快照：本项目的登记（车道按它）、借来的主机、同机别的项目
     now = time.time()
     ephs = EP.project_hosts(cfg["id"], now, hide_s=cfg["hide_done_hours"] * 3600)
@@ -4903,10 +4939,13 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
     lan, probes = L.gather(live, lambda h: run_probe(cfg, h) if (use_ssh or not h["ssh"]) else (None, "未连接（--no-ssh）"),
                            lambda k: use_ssh and LK.needs_lan(live[k])) if live else ({"ok": True, "since": None}, {})     # 本机不在内网：不连，也不算探针失败
     active_agent_hids: set[str] = set()
+    verify = None
     for h in cfg["hosts"]:
         if not h["returned"] and not h.get("pool") and caps_by_id[h["id"]].link == "agent":
             active_agent_hids.add(h["id"])
-            probes[h["id"]] = AG.probe_for_project(cfg, h, now)
+            if verify is None:
+                verify = bool((cached_json(WT.state_file(out_dir), {}) or {}).get("failure_verify"))
+            probes[h["id"]] = AG.probe_for_project(cfg, h, now, verify_failures=True) if verify else AG.probe_for_project(cfg, h, now)
     AG.unregister_project(str(cfg["id"]), keep_hids=active_agent_hids)
     probes.update({h["id"]: (None, "已归还") for h in cfg["hosts"] if h["returned"]})     # 不再连接
     probes.update({h["id"]: (None, POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})
@@ -4931,8 +4970,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
             return True
 
         snap["alerts"] = [a for a in snap["alerts"] if _keep_offline(a)]
-        snap["lan"] = lan
-    save_json(out_dir / "snapshot.json", snap)
+    WT.publish_snapshot(out_dir, snap)
     if write_html:
         render(snap, out_dir)
     return snap

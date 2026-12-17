@@ -737,6 +737,12 @@ class Project(_Collector):
           推送记录持久化于 wait_state.json.escalated_pushed（按 PUSH_AGAIN_S 清理），跨重启防重推且首轮晚于宽限不永久吞推送。"""
         t = time.time() if t is None else t
         raw = [x for x in alerts if not C.is_host_link_down(x) and x.get("to") != "agent"]
+        # 原生池的归属可能在采集后变化。无主项目的管理员兜底也不能收到私人池明细。
+        private = any(CLP.is_colab_pool_id(x.get("pool_id")) for x in raw)
+        account = U.account(U.owner_of(self.id)) if private else None
+        if private:
+            allowed = CLP.user_pool_ids(account["name"]) if account else set()
+            raw = [x for x in raw if CLP.target_allowed(x.get("pool_id"), allowed)]
         cur = [(x["key"], x.get("page") or x["msg"], bool(x.get("wait_escalated")), x) for x in raw]
         first = self.pushed is None
         seen = {k: v for k, v in (self.pushed or {}).items() if v > t - PUSH_AGAIN_S}
@@ -763,8 +769,8 @@ class Project(_Collector):
                     wkey = k
                 if WT.alert_delivered(st, wkey, t):
                     continue
-                next_seen[k] = t
-                if k in seen or k in esc_pushed:
+                if k in seen or WT.F.canonical(st, k) in esc_pushed:
+                    next_seen[k] = t
                     continue
                 new_msgs.append(m)
                 new_esc_keys.append(k)
@@ -772,16 +778,22 @@ class Project(_Collector):
                 next_seen[k] = t
                 if not first and k not in seen:
                     new_msgs.append(m)
+        # 升级消息在通知成功后才进入进程内去重，发送失败或没有收件人时仍可重试。
         self.pushed = next_seen
         if not new_msgs:
             return []
-        a = U.account(U.owner_of(self.id))
-        to = [a["name"]] if a else U.admins()
+        if not private:
+            account = U.account(U.owner_of(self.id))
+        to = [account["name"]] if account else U.admins()
         if not to:
             return []
-        notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new_msgs], to=to, cat="project_alert")
+        thread = notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new_msgs], to=to, cat="project_alert")
         if new_esc_keys:
+            # 返回线程表示通知已受理；后台网络结果由通知审计记录。未投递的升级消息仍可重试。
+            if thread is None:
+                return []
             WT.record_escalated_pushed(self.id, self.out, new_esc_keys, t, PUSH_AGAIN_S)
+            self.pushed.update(dict.fromkeys(new_esc_keys, t))
         return new_msgs
 
     def snapshot(self) -> dict | None:
@@ -816,6 +828,24 @@ def start_migrate() -> threading.Thread | None:
     return th
 
 
+def _project_alert_summary(alerts: list[dict]) -> dict:
+    """池告警按池单列，等查看者权限确定后再合入摘要，避免撤权后从纯文本泄露。"""
+    public, private = [], {}
+    for item in alerts:
+        if item.get("to") == "agent":
+            continue
+        if CLP.is_colab_pool_id(item.get("pool_id")):
+            private.setdefault(item["pool_id"], []).append(item)
+        else:
+            public.append(item)
+    visible = [a for a in public if not C.is_host_link_down(a)]
+    visible.sort(key=lambda a: not a["key"].startswith("no_work:"))
+    summary: dict = {"alerts": len(public), "alert_msgs": C.user_alerts(visible)[:8]}
+    if private:
+        summary["pool_alerts"] = {pool: (len(items), C.user_alerts(items)[:8]) for pool, items in private.items()}
+    return summary
+
+
 class Overview(_Collector):
     """全局调度页：一个线程定时读各在用主机的 worker 状态。"""
 
@@ -835,13 +865,7 @@ class Overview(_Collector):
             out.append({"id": p.id, "title": s.get("title") or p.cfg.get("title") or p.id,
                         "color": p.cfg.get("color"),
                         "owner": U.owner_of(p.id),       # 项目主人（#167；为空、账号已删的归管理员）：「管理」抽屉的「主人」一行
-                        # 给用户的告警（C.user_alerts：只给实验会话的不算，#142）；工作台总览列出、算进告警数，连不上工作台自己报，不重复；
-                        # 截取前 8 条摘要前优先保留未送达 no_work 跑完提醒，避免被大量失败告警截断（#1146）
-                        "alerts": len(C.user_alerts(s.get("alerts", []))),
-                        "alert_msgs": C.user_alerts(
-                            [x for x in s.get("alerts", []) if not C.is_host_link_down(x) and str(x.get("key") or "").startswith("no_work:")]
-                            + [x for x in s.get("alerts", []) if not C.is_host_link_down(x) and not str(x.get("key") or "").startswith("no_work:")]
-                        )[:8],
+                        **_project_alert_summary(s.get("alerts", [])),
                         "generated": s.get("generated"),
                         "no_work_since": s.get("no_work_since"),
                         "wait_gone_since": s.get("wait_gone_since"),
@@ -2401,6 +2425,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         path = urlsplit(self.path).path
         enc = (self.headers.get("Content-Encoding") or "").strip().lower()
+        hook = LK.unique_reply_fields if path == "/api/agent/ack" else None
         if path in ("/api/agent/sync", "/api/agent/ack") and enc == "gzip":
             limit = AG.SYNC_MAX_BYTES if path == "/api/agent/sync" else AG.ACK_MAX_BYTES
             if n > limit:
@@ -2419,14 +2444,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "gzip 请求体损坏或格式无效"})
                 return None
             try:
-                body = json.loads(raw)
-            except (ValueError, OverflowError):
+                body = json.loads(raw, object_pairs_hook=hook)
+            except (ValueError, OverflowError, RecursionError):
                 body = None
         else:
             try:
                 raw = self.rfile.read(n) if n else b"{}"
-                body = json.loads(raw) if not n or len(raw) == n else None
-            except (ValueError, OverflowError):
+                body = json.loads(raw, object_pairs_hook=hook) if not n or len(raw) == n else None
+            except (ValueError, OverflowError, RecursionError):
                 body = None
         if not isinstance(body, dict):
             self._json(400, {"error": "请求体不是 JSON 对象"})
@@ -3164,7 +3189,7 @@ class Handler(BaseHTTPRequestHandler):
                 snap=snapshot(),
             )
         except QCTL.QueueError as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **({"maybe": True} if x.maybe else {})})
         return self._json(200, out)
 
     def _get_queue_log(self, who: U.Ident, path: str) -> None:
@@ -3186,7 +3211,7 @@ class Handler(BaseHTTPRequestHandler):
                 snap=snapshot(),
             )
         except QCTL.QueueError as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **({"maybe": True} if x.maybe else {})})
         return self._json(200, out)
 
     def _get_project_config(self, who: U.Ident, path: str) -> None:
@@ -3781,7 +3806,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return getattr(self, r.handler)(act, body, who)
         except QCTL.QueueError as x:
-            return self._json(x.code, {"error": x.msg})
+            return self._json(x.code, {"error": x.msg, **({"maybe": True} if x.maybe else {})})
         except EP.EphemeralError as x:
             return self._json(x.code, {"error": x.msg})
         except CLP.ColabPoolError as x:
@@ -4429,12 +4454,30 @@ class Handler(BaseHTTPRequestHandler):
     def _api_queue_retry(self, act: str, body: dict, who: U.Ident) -> None:
         jnames = _queue_job_names(body)
         proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
-        res = QCTL.retry_jobs(
-            who, proj.strip(), host.strip(), jobs.strip(),
-            jnames, all_failed=bool(body.get("all_failed")), force=_queue_bool(body, "force"),
-            root=_str_field(body, "root").strip() or None, snap=snapshot(),
-        )
-        self.board.overview.wake.set()
+        p = self.board.projects.get(proj.strip())
+        try:
+            res = QCTL.retry_jobs(
+                who, proj.strip(), host.strip(), jobs.strip(),
+                jnames, all_failed=_queue_bool(body, "all_failed"), force=_queue_bool(body, "force"),
+                root=_str_field(body, "root").strip() or None, snap=snapshot(),
+            )
+        except QCTL.QueueError as e:
+            # 远端可能已放行部分任务。没有确切回执时只能唤醒采集，由探针确认。
+            if e.maybe or e.code == 503:
+                if p:
+                    p.wake.set()
+                self.board.overview.wake.set()
+            raise
+        try:
+            if p and res.get("retried"):
+                WT.reset_retried(p.out, res)
+        except (OSError, ValueError):
+            # 重跑已经提交。保留成功回执和旧账本，采集恢复后再按真实尝试对账。
+            res["state_warning"] = "重跑已生效，告警记录未能更新，请检查项目状态文件，勿重复提交"
+        finally:
+            if p and res.get("retried"):
+                p.wake.set()
+            self.board.overview.wake.set()
         log(f"队列 API（{who.name}）：retry {proj} {host}:{jobs} {len(res.get('retried') or [])} all_failed={bool(res.get('all_failed'))}"
             + (f" force={len(res.get('forced') or [])}" if res.get("forced") else ""))
         return self._json(200, res)

@@ -237,16 +237,29 @@ class SshAgentOpsParityTest(LargeTest):
             {"root": str(s_root), "jobs": "q.txt", "project": "pa", "names": ["j_ver"]},
             {"root": str(a_root), "jobs": "q.txt", "project": "pa", "names": ["j_ver"]},
         )
+        ssh_id, agent_id = s_rt1.pop("state_id"), a_rt1.pop("state_id")
+        self.assertNotEqual(ssh_id, agent_id)
+        for result, state in ((s_rt1, s_st), (a_rt1, a_st)):
+            self.assertEqual(result.pop("state_dir"), str(state))
+            self.assertEqual(result["previous_mtimes"], {})
         self.assertEqual(s_rt1, a_rt1)
         self.assertEqual(s_rt1["retried"], ["j_ver"])
         self.assertFalse((s_st / "j_ver.verify").exists())
         self.assertFalse((a_st / "j_ver.verify").exists())
 
+        mtimes = {st: (st / "j_fail.failed").stat().st_mtime for st in (s_st, a_st)}
         s_rt2, a_rt2 = self._run_both(
             ssh_lk, ag, "queue_retry",
             {"root": str(s_root), "jobs": "q.txt", "project": "pa", "all_failed": True},
             {"root": str(a_root), "jobs": "q.txt", "project": "pa", "all_failed": True},
         )
+        self.assertEqual((s_rt2.pop("state_id"), a_rt2.pop("state_id")), (ssh_id, agent_id))
+        for result, state in ((s_rt2, s_st), (a_rt2, a_st)):
+            self.assertEqual(result.pop("state_dir"), str(state))
+            self.assertEqual(result.pop("previous_mtimes"), {"j_fail": mtimes[state]})
+            initial = result.pop("initial_ids")
+            if initial:
+                self.assertEqual(list(initial), ["j_fail"])
         self.assertEqual(s_rt2, a_rt2)
         self.assertEqual(s_rt2["retried"], ["j_fail"])
 
@@ -459,6 +472,24 @@ class QueueTransportTest(MediumTest):
         self.assertTrue(WOPS.op_job_log(self.spec)["ok"])
         self.assertEqual(WOPS.op_job_log(dict(self.spec, job="unknown"))["code"], 403)
 
+    def test_ssh_streams_cannot_form_bundle_reply(self):
+        completed = subprocess.CompletedProcess([], 0, '{"need_bun', 'dle":true}')
+        with mock.patch.object(W.subprocess, "run", return_value=completed) as run:
+            with self.assertRaises(LK.LinkError) as err:
+                self.link.op("queue_retry", dict(self.spec, all_failed=True))
+            self.assertTrue(err.exception.maybe)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
+
+    def test_unreadable_ssh_output_never_retries(self):
+        for error in (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "回执损坏"), OSError("管道中断")):
+            run = mock.Mock(side_effect=error)
+            with self.assertRaises(LK.LinkError) as err:
+                self.link.op("queue_retry", self.spec, ssh_fn=run)
+            self.assertEqual(err.exception.code, 502)
+            self.assertTrue(err.exception.maybe)
+            run.assert_called_once()
+
     def test_legacy_ssh_side_effect(self):
         def local_sh(host, cmd, stdin):
             return 0, '{"ok":true}'
@@ -480,6 +511,26 @@ class QueueTransportTest(MediumTest):
             self.link.op("queue_add", self.spec, ssh_fn=run)
         run.assert_called_once()
         self.assertIn("timeout", run.call_args.kwargs)
+
+    def test_retry_agent_ack_preserves_contradictions(self):
+        channel = AG._HostChan()
+        link = LK.link_for(dict(id="node", transport="agent", standalone=True))
+        success = dict(ok=True, rc=0, data=dict(ok=True, retried=[]))
+        with mock.patch.object(AG, "_chan", return_value=channel), mock.patch.object(AG.LS, "need"), \
+                mock.patch.object(AG, "require_current_bundle", return_value=None), mock.patch.object(AG, "dispatch") as dispatch:
+            for reply in (dict(success, error="失败"), dict(success, error=False), dict(success, rc=False),
+                          dict(success, ok=1), dict(success, rc=None), success):
+                with self.subTest(reply=reply):
+                    pc = AG._PendingCmd("cmd", "queue_retry", {}, 0, mock.Mock())
+                    channel.inflight["cmd"] = pc
+                    self.assertTrue(AG.ack("node", dict(reply, cmd_id="cmd"))["matched"])
+                    dispatch.return_value = pc.result
+                    if reply is success:
+                        self.assertEqual(link.op("queue_retry", dict(all_failed=True)), success["data"])
+                    else:
+                        with self.assertRaises(LK.LinkError) as cm:
+                            link.op("queue_retry", dict(all_failed=True))
+                        self.assertEqual((cm.exception.code, cm.exception.maybe), (502, True))
 
     def test_timeout_includes_bundle_retry(self):
         clock = FrozenClock(0)

@@ -88,6 +88,7 @@ from . import fleet as F
 from . import fleetops as FO
 from . import fleetview as FV
 from . import lease
+from .link import RETRY_UNCERTAIN, valid_retry_success
 from . import maint as MT
 from . import announcements as AN, util
 from . import projects as PJ
@@ -1498,6 +1499,9 @@ def _queue_output(a: argparse.Namespace, r: dict | int, field: str = "out") -> i
         print(json.dumps(r, ensure_ascii=False, indent=2))
     else:
         sys.stdout.write(r.get(field) or "")
+        for warning in ("audit_warning", "state_warning"):
+            if r.get(warning):
+                print(f"[labmon] {r[warning]}", file=sys.stderr)
     return 0
 
 
@@ -1593,6 +1597,9 @@ def cmd_queue(argv: list[str]) -> int:
             **({"root": a.root} if a.root else {}),
         }
         r = _call("POST", "/api/queue/retry", body)
+        if isinstance(r, dict) and not valid_retry_success(body, r, http=True):
+            print(f"[labmon] {RETRY_UNCERTAIN}", file=sys.stderr)
+            return 3
         return _queue_output(a, r)
 
     if a.sub == "log":

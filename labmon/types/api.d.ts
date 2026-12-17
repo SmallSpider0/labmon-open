@@ -718,6 +718,12 @@ export interface LaneSnap {
   label: string;
   type: "gpu_queue" | "ephemeral" | "colab_pool";
   queue?: string | null;
+  state_id?: string | null;
+  retry_seq?: number;
+  marker_identity?: boolean;
+  initial_ids?: Record<string, string>;
+  jobs_err?: boolean;
+  sync_cached?: boolean;
   stale: boolean;
   alive: boolean;
   missing?: boolean;
@@ -748,6 +754,7 @@ export interface JobSnap {
   gpus?: readonly number[];
   start_ts?: number | null;
   end_ts?: number | null;
+  failure_mtime?: number | null;
   dur_min?: number | null;
   eta_ts?: number | null;
   eta_hi?: number | null;

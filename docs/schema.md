@@ -44,6 +44,12 @@
 
   "lanes": [{                                   // 一条车道 = 一条清单（支持 # labmon: par=N 并行窗口）；临时主机为 type="ephemeral"，Colab 池原生队列为 type="colab_pool"
     "id": "r9_a6000", "label": "车道 2", "host": "29", "type": "gpu_queue",
+    "state_id": "0123456789abcdef01234567-0123456789abcdef0123456789abcdef", // 可选，文件队列状态目录的生命周期标识
+    "marker_identity": true,                     // 可选，目录缺少创建时刻，零代按标记身份区分
+    "initial_ids": {},                           // 可选，任务名到零代标识的映射
+    "retry_seq": 3,                             // 可选，该目录已预留的重跑序号。失败键取目标行的实际代次
+    "jobs_err": false,                          // 可选，清单正文读取失败时为 true
+    "sync_cached": true,                        // 可选，Agent 同步缓存可能早于即时探针，同代缺席不清账
     "alive": true, "pid": 6341, "missing": false, "stale": false, "started": true,
     "paused": null,                              // 暂停原因；非空时 eta_ts 为 null
     "managed": true, "waiting": null,            // worker 在管；waiting 为等待原因
@@ -75,6 +81,7 @@
     "verify": false, "frozen": false,            // 共享清单待核验行(.verify) / 认领主机失联满 10 分钟冻结行
     "est_min": 216, "dur_min": 170, "dur_src": "同类近 3 次 实际/估时 ×0.79",
     "start_ts": 1793775456, "end_ts": null,
+    "failure_mtime": null,                       // 文件失败标记时刻，旧探针为校时还原值，独立于日志 end_ts
     "actual_min": null, "elapsed_min": 13.9, "remaining_min": 541.7,
     "progress": [50, 2000], "eta_source": "近期速度|进度|进度（停了一阵）|进度（按历史校验）|估时（进度刚开始）|剩余按已用的 20%（进度刚开始）|估时（…）|<dur_src>|已超估时|无估时",
     "overrun_min": null, "rate_per_min": 4.2, "speed": [[1793777311, 4.18]],

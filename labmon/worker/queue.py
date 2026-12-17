@@ -188,17 +188,8 @@ def load_queue(reg, *, read_env=True):
         env_raw = _C.read(envf, None)
         env_ok = env_raw is not None or not os.path.exists(envf)
         env_txt = env_raw or ""
-        parsed_env = _OS.parse_dotenv(env_txt)
-
-        def env(key, default):
-            val = parsed_env.get(key)
-            if not val:
-                m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, env_txt, re.M)
-                val = (m.group(1) if m else default).strip("\"'")
-            return os.path.join(root, os.path.expanduser(val))
-
         ev = envf if os.path.exists(envf) else None
-        st, lg = env("QUEUE_STATE", "results/_queue"), env("QUEUE_LOGS", "results/_logs")
+        st, lg = _OS.queue_dirs(root, env_txt)
     else:
         ev, st, lg, env_ok = None, None, None, True
     return {"key": reg["_slug"], "root": root, "jobs": jobs, "jobs_path": os.path.join(root, jobs),

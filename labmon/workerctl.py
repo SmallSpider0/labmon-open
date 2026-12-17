@@ -651,8 +651,10 @@ def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None) -> 
             return 255, str(e)
     else:
         cmd = ["bash", "-c", remote]     # 没有 ssh：本机（测试用）
-    r = (L.ssh_run if h.get("ssh") else subprocess.run)(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
-    return r.returncode, r.stdout + r.stderr
+    r = (L.ssh_run if h.get("ssh") else subprocess.run)(cmd, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+    # 两条流都可能在行中间截断，不能拼出一条原本不存在的协议回执。
+    sep = "\n" if r.stdout and r.stderr and not r.stdout.endswith("\n") else ""
+    return r.returncode, r.stdout + sep + r.stderr
 
 
 def _timed_ssh(timeout: float | None):
@@ -1324,7 +1326,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
             f'case "$o" in\n'
             f'  "worker：运行中 PID $old"|"worker：运行中 PID $old"[!0-9]*) '
             f"echo '---- worker.log 末尾'; tail -n 12 {log}; "
-            f'echo "---- 旧 worker（PID $old）{START_WAIT_S} 秒内没交接给新 worker（新 worker 等它做完这一轮退出）"; exit 3;;\n'
+            f'echo "---- 旧 worker（PID ${{old}}）{START_WAIT_S} 秒内没交接给新 worker（新 worker 等它做完这一轮退出）"; exit 3;;\n'
             f"  worker：运行中*) ;;\n"
             f"  *) echo '---- worker.log 末尾'; tail -n 12 {log}; exit 3;;\n"
             f"esac"

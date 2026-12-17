@@ -460,11 +460,13 @@ class WaitGoneTest(IdleCheckTest):
         # 1) 车道 stale 时不误清 reported
         s_stale = {"lanes": [{"id": "q1", "unfinished": 1, "paused": None, "stale": True}], "jobs": [], "no_work_since": None, "alerts": []}
         C._wait_gone(cfg, s_stale, self.d / "out", now)
+        WT.publish_snapshot(self.d / "out", s_stale)
         self.assertIn("failed:j1", json.loads(WT.state_file(self.d / "out").read_text())["reported"])
         # 2) 新鲜快照确认 failed:j1 消失：清理 reported 中的 failed:j1，但保留 gpu_idle 的 REWAKE_S 冷却
         s_ok = {"lanes": [{"id": "q1", "unfinished": 1, "paused": None}], "jobs": [{"id": "j1", "lane": "q1", "status": "running"}],
                 "no_work_since": None, "alerts": []}
         C._wait_gone(cfg, s_ok, self.d / "out", now + 60)
+        WT.publish_snapshot(self.d / "out", s_ok)
         self.assertNotIn("failed:j1", json.loads(WT.state_file(self.d / "out").read_text())["reported"])
         # 3) 再次失败：failed:j1 立即升级，gpu_idle 仍在 REWAKE_S 静默内不升级；重挂 wait_check 收到 failed:j1
         s_fail = {**s_ok, "alerts": [C.alert("failed:j1", "agent", "二次失败"), C.alert("gpu_idle:h:1", "agent", "空转")]}
@@ -781,7 +783,7 @@ class RegLanesTest(Base):
         snap = C.collect(cfg)
         (ln,) = snap["lanes"]
         self.assertEqual((ln["id"], ln["total"], ln["done"], ln["failed"]), ("kept", 2, 1, 1))
-        self.assertTrue(any(a["key"] == "failed:kept_1" for a in snap["alerts"]))
+        self.assertTrue(any(a["key"].startswith("failed:kept_1:q:") and ":r0:m:" in a["key"] and ":t:" in a["key"] for a in snap["alerts"]))
 
     def test_returned_read_error_not_cached_as_done_sig(self):
         # 第二轮主审意见 #2：已归还主机代读清单时，stat 成功但正文读取临时失败，不得缓存 done_sig；

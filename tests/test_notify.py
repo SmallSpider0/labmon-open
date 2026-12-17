@@ -1378,6 +1378,34 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         v_adm = self.U.view(ident_boss, {"generated": t_slot + 240, "lan": {"ok": True}, **snap_slot_down})
         self.assertNotIn("host_active_projects", v_adm)
 
+    def test_real_notify_requires_accepted_thread_before_escalation_receipt(self):
+        from labmon import deploy as DP, serve as SV, waits as WT
+        from labmon.state import load_json, save_json
+
+        self.PJ.put_config("demo", 'id = "demo"\n', {}, None, owner="amy", by="test", ops=True)
+        project = SV.Project("demo")
+        sf = WT.state_file(project.out)
+        save_json(sf, {"wait_t": 1000})
+        key = "failed:job:q:demo:r1:t:100"
+        alert = {"key": key, "msg": "任务失败", "to": "both", "wait_escalated": True}
+        self.assertIs(SV.notify, S.notify)
+        with mock.patch.dict(DP.RUNNING, started=1000):
+            with mock.patch.object(LS, "primary", return_value=False):
+                self.assertEqual(project.push_owner([alert], t=2000), [])
+            with mock.patch.object(S, "user_push", return_value=None):
+                self.assertEqual(project.push_owner([alert], t=2001), [])
+            with mock.patch.object(S, "user_push", return_value={"push": "ntfy", "mute": ["project_alert"]}):
+                self.assertEqual(project.push_owner([alert], t=2002), [])
+            self.assertFalse(load_json(sf, {}).get("escalated_pushed"))
+            self.assertFalse(project.pushed)
+            self.assertFalse(self.reqs)
+            received = threading.Event()
+            with mock.patch.object(S, "_push_all", side_effect=lambda *args: received.set()):
+                self.assertEqual(project.push_owner([alert], t=2003), ["任务失败"])
+                self.assertTrue(received.wait(3))
+            self.assertEqual(load_json(sf, {})["escalated_pushed"], {key: 2003})
+            self.assertEqual(SV.Project("demo").push_owner([alert], t=2004), [])
+
     def test_unattached_wait_escalation_and_push_owner(self):
         """#1146 方案 A：正常在跑无异常不推手机；未挂 wait 时未领走 agent/no_work 立即升级推人，both 附注不双推。"""
         from labmon import collect as C
@@ -1391,7 +1419,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         sf = WT.state_file(out)
         sf.parent.mkdir(parents=True, exist_ok=True)
         sf.write_text(json.dumps({"reported": [], "last": {}, "t": now - 3600, "wait_t": now - 3600}))
-        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs))), \
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs)) or threading.Thread()), \
                 mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
             p = SV.Project("p-amy")
             p.push_owner([], t=now - 60)                                         # 首轮基线
@@ -1469,7 +1497,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         nw1 = f"no_work:{round(now - 20)}"
         nw2 = f"no_work:{round(now + 400)}"
         sent: list[list[str]] = []
-        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs))), \
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs)) or threading.Thread()), \
                 mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
             p1 = SV.Project("p-rst")
             # 1) 重启首轮晚于宽限（pushed=None）：常规 disk 保持首轮静默，未推过的升级 no_work 照推并落盘

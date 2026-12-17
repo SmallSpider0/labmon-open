@@ -23,7 +23,7 @@ from labmon import service as SV
 from labmon import store as DB
 from labmon import users as U
 from labmon import waits as WT
-from labmon.state import save_json, state_dir, write_atomic
+from labmon.state import load_json, save_json, state_dir, write_atomic
 from tests.fixtures import join_colab_pool
 from tests import fixtures
 from tests.sizes import MediumTest, SmallTest
@@ -297,6 +297,129 @@ class ColabPoolZeroVmQueueAndProjectionTest(MediumTest):
         ret = QCTL.retry_jobs(alice, "proj-a", "colab:alice", "q1.txt", all_failed=True)
         self.assertEqual(ret["retried"], ["s0"])
 
+    def test_retry_committed_before_audit_error(self):
+        import sqlite3
+        from labmon.colab_pool import queue
+
+        alice = _ident("alice")
+        args = (alice, "proj-a", "colab:alice", "q.txt")
+        QCTL.new_queue(*args)
+        QCTL.add_jobs(*args, ["task | echo 1"])
+        att = CLP.record_attempt_start("colab:alice", "proj-a", "q.txt", "task", host_id="vm-1", instance_id="i-1", t=T0)
+        CLP.record_attempt_finish(att["attempt_id"], status="failed", rc=1, t=T0 + 1)
+        with mock.patch("labmon.service.log") as log, mock.patch.object(queue, "log_events", side_effect=sqlite3.OperationalError("忙")):
+            result = QCTL.retry_jobs(*args, all_failed=True)
+        log.assert_called_once()
+        self.assertTrue(result["audit_warning"])
+        self.assertEqual(result["retried"], ["task"])
+        self.assertEqual(result["retried_attempts"], {"task": {"attempt_id": att["attempt_id"], "end_ts": T0 + 1}})
+        self.assertTrue(QCTL.LK.valid_retry_success({"all_failed": True}, result, http=True))
+        empty = QCTL.retry_jobs(*args, all_failed=True)
+        self.assertEqual((empty["retried"], empty["retried_attempts"]), ([], {}))
+        self.assertTrue(QCTL.LK.valid_retry_success({"all_failed": True}, empty, http=True))
+
+    def test_native_retry_retires_only_the_previous_attempt(self):
+        actor, pid, pool, jobs = args = (_ident("alice"), "proj-a", "colab:alice", "q.txt")
+        cfg, out = CF.load(PJ.cfg_file(pid)), PJ.out_dir(pid)
+        sf = WT.state_file(out)
+        QCTL.new_queue(*args)
+        QCTL.add_jobs(*args, ["task | echo 1"])
+
+        def fail(t):
+            att = CLP.record_attempt_start(pool, pid, jobs, "task", host_id="vm", t=t)
+            CLP.record_attempt_finish(att["attempt_id"], status="failed", rc=1, t=t + 1)
+            snap = CL.build(cfg, {}, out, t=t + 2)
+            WT.publish_snapshot(out, snap)
+            key, = [a["key"] for a in snap["alerts"] if a.get("pool_id") == pool]
+            return key
+
+        def poll():
+            res = WT.wait_check(cfg, out, sf, viewer=actor.name)
+            return [key for key in res if key.startswith("failed:")]
+
+        def both(key, t):
+            self.assertEqual(poll(), [key])
+            WT.record_escalated_pushed(pid, out, [key], t, 3600)
+
+        a = fail(T0)
+        handler = mock.Mock()
+        project = S.Project(pid)
+        handler.board.projects = {pid: project}
+        body = dict(project=pid, host=pool, jobs=jobs, names=["task"])
+        with mock.patch.object(S, "log"):
+            S.Handler._api_queue_retry(handler, "", body, actor)
+        self.assertEqual(handler._json.call_args.args[0], 200)
+        self.assertTrue(project.wake.is_set())
+        self.assertEqual(poll(), [], "重跑已成功，快照仍是旧失败时不能领取")
+        WT.commit_delivery(pid, sf, [a])
+        WT.record_escalated_pushed(pid, out, [a], T0 + 3, 3600)
+        for field in ("reported", "escalated_pushed"):
+            self.assertNotIn(a, load_json(sf, {})[field])
+        b = fail(T0 + 10)
+        both(b, T0 + 13)
+        save_json(sf, dict(load_json(sf, {}), failure_verify=True))
+        receipt = QCTL.retry_jobs(*args, ["task"])
+        WT.reset_retried(out, receipt)
+        for field in ("reported", "escalated_pushed"):
+            self.assertFalse({a, b}.intersection(load_json(sf, {})[field]))
+        self.assertEqual(poll(), [], "回收历史后仍须挡住重跑前的快照")
+        c = fail(T0 + 20)
+        both(c, T0 + 23)
+        WT.reset_retried(out, receipt)
+        for field in ("reported", "escalated_pushed"):
+            self.assertIn(c, load_json(sf, {})[field])
+        self.assertEqual(poll(), [])
+
+    def test_retry_cancelled_queue_row_without_attempt(self):
+        alice, pool, pid = _ident("alice"), "colab:alice", "proj-b"
+        CLP.ensure_pool("alice", t=T0)
+        join_colab_pool(pool, "bob", who=alice, t=T0)
+        args = (_ident("bob"), pid, pool, "q.txt")
+        QCTL.new_queue(*args)
+        QCTL.add_jobs(*args, ["trial | echo 1"])
+        cfg, out = CF.load(PJ.cfg_file(pid)), PJ.out_dir(pid)
+        sf = WT.state_file(out)
+        for t in (T0 + 0.25, T0 + 0.75):
+            CLP.remove_member(pool, "bob", who=alice, t=t)
+            join_colab_pool(pool, "bob", who=alice, t=t + 0.1)
+            snap = CL.build(cfg, {}, out, t=t + 0.2)
+            WT.publish_snapshot(out, snap)
+            key, = [a["key"] for a in snap["alerts"] if a.get("pool_id") == pool]
+            self.assertIn(key, WT.wait_check(cfg, out, sf, viewer="bob", commit=False))
+            result = QCTL.retry_jobs(*args, all_failed=True)
+            self.assertEqual(result["retried_attempts"], {"trial": {"attempt_id": None, "end_ts": t}})
+            self.assertTrue(QCTL.LK.valid_retry_success({"all_failed": True}, result, http=True))
+            WT.reset_retried(out, result)
+            self.assertNotIn(key, WT.wait_check(cfg, out, sf, viewer="bob"))
+
+    def test_active_pool_failures_do_not_count_as_history(self):
+        actor, pid, pool, jobs = args = (_ident("alice"), "proj-a", "colab:alice", "q.txt")
+        cfg, out = CF.load(PJ.cfg_file(pid)), PJ.out_dir(pid)
+        QCTL.new_queue(*args)
+        names = ["a", "b", "c"]
+        QCTL.add_jobs(*args, [f"{name} | echo 1" for name in names])
+        for i, name in enumerate(names):
+            att = CLP.record_attempt_start(pool, pid, jobs, name, host_id="vm", t=T0 + i * 2)
+            CLP.record_attempt_finish(att["attempt_id"], status="failed", rc=1, t=T0 + i * 2 + 1)
+        with mock.patch.object(CL.F, "_HISTORY_LIMIT", 2):
+            snap = CL.build(cfg, {}, out, t=T0 + 10)
+            keys = {a["key"] for a in snap["alerts"] if a.get("pool_id") == pool}
+            self.assertEqual(len(keys), len(names))
+            WT.publish_snapshot(out, snap)
+            for expected in (keys, set(), set()):
+                res = WT.wait_check(cfg, out, WT.state_file(out), viewer=actor.name)
+                self.assertEqual(keys.intersection(res), expected)
+            with mock.patch.object(U, "owner_of", return_value=None):
+                hidden = CL.build(cfg, {}, out, t=T0 + 11)
+            self.assertFalse(hidden["lanes"])
+            WT.publish_snapshot(out, hidden)
+            res = WT.wait_check(cfg, out, WT.state_file(out), viewer=actor.name)
+            self.assertFalse(keys.intersection(res), "无主项目的预生成快照不包含成员池，不能据此淘汰已领取的尝试")
+            WT.publish_snapshot(out, snap)
+            WT.reset_retried(out, QCTL.retry_jobs(*args, all_failed=True))
+            res = WT.wait_check(cfg, out, WT.state_file(out), viewer=actor.name)
+            self.assertFalse(keys.intersection(res), "批量重跑触发历史回收时，旧快照不能重新证明旧失败")
+
     def test_unsupported_gang_env_from_and_cross_backend_move_rejected(self) -> None:
         alice = _ident("alice")
         with self.assertRaises(QCTL.QueueError) as c_ef:
@@ -315,6 +438,80 @@ class ColabPoolZeroVmQueueAndProjectionTest(MediumTest):
         with self.assertRaises(QCTL.QueueError) as c_mv:
             QCTL.move_jobs(alice, "proj-a", "colab:alice", "q.txt", "h1", "jobs.txt", ["j1"])
         self.assertEqual(c_mv.exception.code, 400)
+
+    def test_native_failure_without_vm_and_with_materialized_copy(self):
+        actor, pool, pid, hid = _ident("alice"), "colab:alice", "proj-a", "vm-demo"
+        cfg, out = CF.load(PJ.cfg_file(pid)), PJ.out_dir(pid)
+        QCTL.new_queue(actor, pid, pool, "jobs.txt")
+        QCTL.add_jobs(actor, pid, pool, "jobs.txt", ["trial | echo 1"])
+        for i in range(2):
+            aid = CLP.record_attempt_start(pool, pid, "jobs.txt", "trial", host_id=hid, instance_id="vm1", t=T0 + i * 10)["attempt_id"]
+            CLP.record_attempt_finish(aid, status="failed", rc=1, t=T0 + i * 10 + 2)
+            snap = CL.build(cfg, {}, out, t=T0 + i * 10 + 3)
+            lane, = snap["lanes"]
+            row, = snap["jobs"]
+            self.assertEqual((lane["failed"], row["attempt_id"]), (1, aid))
+            key = CL.F.alert_key(row, lane, {})
+            self.assertEqual([a["key"] for a in snap["alerts"] if a["key"].startswith("failed:")], [key])
+            WT.publish_snapshot(out, snap)
+            def poll(user):
+                result = WT.wait_check(cfg, out, WT.state_file(out), state_dir() / "overview.json", viewer=user)
+                return [k for k in result if k.startswith("failed:")]
+            self.assertEqual(poll("bob"), [])
+            self.assertEqual(poll("alice"), [key])
+            self.assertEqual(poll("alice"), [])
+            if not i:
+                QCTL.retry_jobs(actor, pid, pool, "jobs.txt", ["trial"])
+                # 未能提交重跑回执时，数据库回读的重新排队状态也能回收上一尝试。
+                queued = CL.build(cfg, {}, out, t=T0 + 4)
+                self.assertEqual(queued["jobs"][0]["status"], "queued")
+                WT.publish_snapshot(out, queued)
+                self.assertNotIn(key, load_json(WT.state_file(out), {})["reported"])
+        rec = {"host_id": hid, "project": pid, "instance_id": "vm1", "colab_pool": pool, "state": "online"}
+        host = EP._agent_host_cfg(rec)
+        q = dict(id="q", host=hid, root=f"/tmp/labmon/leases/{aid}/work", jobs="jobs.txt", type="gpu_queue",
+                 discover=False, reg=True, reg_live=True, hide_done_hours=24, read_via=None, label="")
+        raw = {"jobs": [{"name": "trial"}], "marks": {"trial.failed": T0 + 12}}
+        probe = {"t": T0 + 13, "queues": {"q": raw}, "gpus": [], "mounts": [], "checks": []}
+        snap = CL.build(dict(cfg, hosts=[host], queues=[q]), {hid: (probe, None)}, out, t=T0 + 13, ephs=[rec])
+        self.assertEqual([a["key"] for a in snap["alerts"] if a["key"].startswith("failed:")], [key])
+        WT.publish_snapshot(out, snap)
+        self.assertEqual(poll("alice"), [])
+
+    def test_failure_visibility_after_revocation_and_view_rebuild(self):
+        alice, pool, pid = _ident("alice"), "colab:alice", "proj-b"
+        CLP.ensure_pool("alice", t=T0)
+        join_colab_pool(pool, "bob", who=alice, t=T0)
+        QCTL.new_queue(_ident("bob"), pid, pool, "q.txt")
+        QCTL.add_jobs(_ident("bob"), pid, pool, "q.txt", ["trial | echo 1"])
+        aid = CLP.record_attempt_start(pool, pid, "q.txt", "trial", host_id="vm", t=T0)["attempt_id"]
+        CLP.record_attempt_finish(aid, status="failed", rc=1, t=T0 + 1)
+        cfg, out = CF.load(PJ.cfg_file(pid)), PJ.out_dir(pid)
+        snap = CL.build(cfg, {}, out, t=T0 + 2)
+        failure, = [a for a in snap["alerts"] if a.get("pool_id") == pool]
+        summary = S._project_alert_summary([dict(failure, to="both")])
+        visible = U._clean_proj_compute(summary, my_colab_pools={pool})
+        self.assertEqual(visible["alert_msgs"], [failure["msg"]])
+        self.assertEqual(visible["alerts"], 1)
+        CLP.remove_member(pool, "bob", who=alice, t=T0 + 3)
+        self.assertEqual(U._clean_proj_compute(summary, my_colab_pools=set()), {"alerts": 0, "alert_msgs": []})
+        self.assertNotIn(failure, CLP.filter_project_snapshot_for_viewer(snap, "bob")["alerts"])
+        project = S.Project(pid)
+        project.pushed = {}
+        with mock.patch.object(S, "notify") as send:
+            self.assertEqual(project.push_owner([dict(failure, to="both")]), [])
+            send.assert_not_called()
+        rebuilt = CLP.filter_project_snapshot_for_viewer(dict(snap, hosts=[], lanes=[], jobs=[], alerts=[]), "alice")
+        self.assertEqual([a["key"] for a in rebuilt["alerts"] if a.get("pool_id")], [failure["key"]])
+        # 回收历史后，预生成快照按项目所有者裁剪，另一个成员仍可通过池视图领取。
+        sf = WT.state_file(out)
+        save_json(sf, {"failure_verify": True})
+        hidden = CL.build(cfg, {}, out, t=T0 + 4)
+        self.assertFalse(hidden["lanes"])
+        WT.publish_snapshot(out, hidden)
+        for viewer, expected in (("bob", []), ("alice", [failure["key"]]), ("bob", []), ("alice", [])):
+            res = WT.wait_check(cfg, out, sf, viewer=viewer)
+            self.assertEqual([k for k in res if k.startswith("failed:")], expected)
 
     def test_collect_projection_privacy_and_no_duplicate_materialized_lane(self) -> None:
         alice, bob = _ident("alice"), _ident("bob")

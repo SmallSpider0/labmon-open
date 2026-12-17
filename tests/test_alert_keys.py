@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import unittest
 from pathlib import Path
@@ -24,15 +26,18 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
+from labmon import agent as AG, labmon_agent as LA, probe as PR  # noqa: E402
+from labmon.worker import ops as OPS, queue as WQ  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import ephemeral as EP  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import serve as SV  # noqa: E402
 from labmon.health import DOWN_S  # noqa: E402
-from labmon.state import save_json, state_dir  # noqa: E402
+from labmon import waits as WT, projects as PJ  # noqa: E402
+from labmon.state import load_json, save_json, state_dir  # noqa: E402
 from tests import _repo_scan as SCAN  # noqa: E402
 from tests.sizes import LargeTest, MediumTest  # noqa: E402
-from tests.fixtures import isolated  # noqa: E402
+from tests.fixtures import NO_HOSTS, isolated, register  # noqa: E402
 
 
 class AlertKeysUnificationTest(MediumTest):
@@ -581,6 +586,1659 @@ class LockDeadAlertTest(MediumTest):
         als = [a for a in s4["alerts"] if a["key"].startswith("lock_dead:")]
         self.assertEqual([a["key"] for a in als], ["lock_dead:l_pool"])
         self.assertNotIn("PID None", als[0]["msg"])
+
+
+class FailureEventTest(MediumTest):
+    def setUp(self):
+        self.d = isolated(self, lan="on", hosts_toml=NO_HOSTS)
+        path = self.d / "m.toml"
+        path.write_text('id = "demo"\n', encoding="utf-8")
+        self.pid = register(path)
+        self.out = PJ.out_dir(self.pid)
+        self.sf = WT.state_file(self.out)
+        self.cfg = PJ.load_cfg(self.pid)
+        self.host = {"id": "node", "label": "测试机", "returned": False, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        self.q = {"id": "q", "host": "node", "name": "测试", "type": "gpu_queue",
+                  "root": "/demo", "jobs": "jobs.txt", "discover": False}
+
+        self.seq = 0
+
+    def publish(self, mark=100, aid=None, *, log=False, stale=False, offline=False, observed=None, now=None, other=False):
+        now = time.time() if now is None else now
+        seq = self.seq if observed is None else observed
+        raw = {"retry_seq": seq, "failures": {"task": {"seq": seq, "mtime": mark}},
+               "jobs": [{"name": "task", "attempt_id": aid}], "marks": {"task.failed": mark},
+               "log_tail": ["2025-01-01 00:00:00Z 失败 task"] if log else []}
+        cfg = dict(self.cfg, hosts=[self.host], queues=[self.q])
+        probes = {"node": ({"queues": {"q": raw}, "t": now, "gpus": []}, None)}
+        if other:
+            cfg["queues"].append(dict(self.q, id="other", jobs="second.txt"))
+            probes["node"][0]["queues"]["other"] = dict(raw, retry_seq=0, failures={"task": {"seq": 0, "mtime": mark}})
+        if offline:
+            probes["node"] = (None, "离线")
+        if stale:
+            cfg["hosts"].append(dict(self.host, id="other"))
+            cfg["queues"].append(dict(self.q, host="other", id="other"))
+            probes["other"] = (None, "离线")
+        snap = C.build(cfg, probes, self.out, {"ok": True}, {}, t=now)
+        if stale:
+            self.assertTrue(any(lane.get("stale") for lane in snap["lanes"]))
+        WT.publish_snapshot(self.out, snap)
+        self.failures = [a for a in snap["alerts"] if a["key"].startswith("failed:")]
+        return self.failures[0]
+
+    def poll(self, **kwargs):
+        result = WT.wait(self.pid, on_deliver=lambda _: None, **kwargs)
+        return [k for k in result["new"] if k.startswith("failed:")]
+
+    def remote(self):
+        self.seq += 1
+        return dict(self.q, ok=True, retried=["task"], retry_seq=self.seq)
+
+    def retry(self, before_reset=None):
+        handler = mock.Mock()
+        project = SV.Project(self.pid)
+        project.wake = mock.Mock()
+        handler.board.projects = {self.pid: project}
+        body = dict(project=self.pid, host="node", jobs="jobs.txt", all_failed=True)
+
+        def remote_retry(*args, **kwargs):
+            res = self.remote()
+            if before_reset:
+                before_reset()
+            return res
+
+        with mock.patch.object(SV.QCTL, "retry_jobs", side_effect=remote_retry), mock.patch.object(SV, "log"):
+            SV.Handler._api_queue_retry(handler, "", body, mock.Mock())
+        project.wake.set.assert_called_once_with()
+
+    def test_attempt_delivered_before_retry_reset(self):
+        first = self.publish(aid="a")["key"]
+        self.assertEqual(self.poll(), [first])
+        def collect_and_deliver():
+            self.second = self.publish(aid="b")["key"]
+            self.assertTrue(self.second.endswith(":a:b"))
+            self.assertEqual(self.poll(), [self.second])
+
+        self.retry(collect_and_deliver)
+        self.assertEqual(self.publish(aid="b")["key"], self.second)
+        self.assertEqual(self.poll(), [])
+
+    def test_changed_time_delivered_before_reset(self):
+        first = self.publish()["key"]
+        self.assertTrue(first.endswith(":t:100"))
+        self.assertEqual(self.poll(), [first])
+
+        def collect_and_deliver():
+            self.second = self.publish(101)["key"]
+            self.assertTrue(self.second.endswith(":t:101"))
+            self.assertEqual(self.poll(), [self.second])
+
+        self.retry(collect_and_deliver)
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.publish(101)["key"], self.second)
+        self.assertEqual(self.poll(), [])
+
+    def test_identical_mark_already_delivered_during_retry(self):
+        for mark in (None, 100):
+            first = self.publish(mark)["key"]
+
+            def collect_and_deliver():
+                self.second = self.publish(mark)["key"]
+                self.assertNotEqual(first, self.second)
+                self.assertEqual(self.poll(), [self.second])
+
+            self.retry(collect_and_deliver)
+            self.assertEqual(self.poll(), [])
+            self.assertEqual(self.publish(mark)["key"], self.second)
+            self.assertEqual(self.poll(), [])
+
+    def test_repeated_collisions_then_changed_time(self):
+        for mark in (100, None):
+            previous = self.publish(mark)["key"]
+            self.assertEqual(self.poll(), [previous])
+            for _ in range(2):
+                def collect_and_poll():
+                    self.assertEqual(self.publish(mark, observed=self.seq - 1)["key"], previous)
+                    self.assertEqual(self.poll(), [])
+
+                self.retry(collect_and_poll)
+                self.assertEqual(self.poll(), [])
+                current = self.publish(mark)["key"]
+                self.assertNotEqual(current, previous)
+                self.assertEqual(self.poll(), [current])
+                self.assertEqual(self.poll(), [])
+                previous = current
+        self.retry()
+        latest = self.publish(101)["key"]
+        self.assertTrue(latest.endswith(":t:101"))
+        self.assertEqual(self.poll(), [latest])
+        self.assertEqual(self.poll(), [])
+
+    def test_bare_key_is_not_an_upgrade_wildcard(self):
+        first = self.publish(None)["key"]
+        self.assertEqual(self.poll(), [first])
+        second = self.publish(101)["key"]
+        self.assertEqual(self.poll(), [second])
+        self.assertEqual(self.poll(), [])
+
+    def test_old_snapshot_polled_during_retry(self):
+        first = self.publish(None)["key"]
+        self.retry(lambda: self.assertEqual(self.poll(), [first]))
+        second = self.publish(None)["key"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.poll(), [second])
+        self.assertEqual(self.poll(), [])
+
+    def test_same_key_reappears_and_is_delivered_during_retry(self):
+        first = self.publish(None)["key"]
+        self.assertEqual(self.poll(), [first])
+
+        def disappear_then_fail():
+            WT.publish_snapshot(self.out, {"alerts": []})
+            self.second = self.publish(None)["key"]
+            self.assertEqual(self.poll(), [self.second])
+
+        self.retry(disappear_then_fail)
+        self.assertEqual(self.publish(None)["key"], self.second)
+        self.assertEqual(self.poll(), [])
+
+    def test_late_old_commit_cannot_erase_new_receipt(self):
+        first = self.publish()["key"]
+        self.retry()
+        second = self.publish(101)["key"]
+        self.assertEqual(self.poll(), [second])
+        WT.commit_delivery(self.pid, self.sf, [first], [first])
+        self.assertEqual(self.poll(), [])
+
+    def test_changed_time_pushed_before_retry_reset(self):
+        first = self.publish()["key"]
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"wait_t": old, "escalated_pushed": {first: old}})
+
+        def collect_and_push():
+            self.second = self.publish(101)
+            self.assertTrue(SV.Project(self.pid).push_owner([self.second]))
+
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify") as send:
+            self.retry(collect_and_push)
+            WT.record_escalated_pushed(self.pid, self.out, [first], time.time(), SV.PUSH_AGAIN_S)
+            self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), [self.second["key"]])
+            self.assertEqual(SV.Project(self.pid).push_owner([self.publish(101)]), [])
+            send.assert_called_once()
+        self.assertEqual(self.poll(), [self.second["key"]])
+
+    def test_response_commits_after_changed_time_reset(self):
+        first = self.publish()["key"]
+        self.assertEqual(self.poll(), [first])
+        receipt = self.remote()
+        second = self.publish(101)["key"]
+        result = WT.wait(self.pid, on_deliver=lambda _: WT.reset_retried(self.out, receipt))
+        self.assertIn(second, result["new"])
+        self.assertEqual(self.publish(101)["key"], second)
+        self.assertEqual(self.poll(), [])
+
+    def test_identical_mark_response_crosses_reset(self):
+        for mark in (100, None):
+            with self.subTest(mark=mark):
+                first = self.publish(mark)["key"]
+                receipt = self.remote()
+                key = self.publish(mark)["key"]
+                self.assertNotEqual(first, key)
+                result = WT.wait(self.pid, on_deliver=lambda _: WT.reset_retried(self.out, receipt))
+                self.assertIn(key, result["new"])
+                self.assertEqual(self.poll(), [])
+                self.publish(mark)
+                self.assertEqual(self.poll(), [])
+
+    def test_old_response_does_not_claim_later_snapshot(self):
+        first = self.publish(None)["key"]
+
+        def deliver_old():
+            result = WT.wait(self.pid, on_deliver=lambda _: self.publish(None))
+            self.assertIn(first, result["new"])
+
+        self.retry(deliver_old)
+        second = self.publish(None)["key"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.poll(), [second])
+        self.assertEqual(self.poll(), [])
+
+    def test_retry_rejects_only_previous_attempt(self):
+        first = self.publish(aid="a")["key"]
+        self.assertEqual(self.poll(), [first])
+        self.retry()
+        self.assertNotIn(first, load_json(self.sf, {})["reported"])
+        WT.commit_delivery(self.pid, self.sf, [first])
+        self.assertNotIn(first, load_json(self.sf, {})["reported"])
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.publish(offline=True)["key"], first)
+        self.assertEqual(self.poll(), [])
+        second = self.publish(aid="b")["key"]
+        self.assertEqual(self.poll(), [second])
+        self.assertEqual(self.poll(), [])
+
+    def test_attempt_pushed_before_retry_reset(self):
+        first = self.publish(aid="a")["key"]
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"wait_t": old, "escalated_pushed": {first: old}})
+
+        def collect_and_push():
+            self.second = self.publish(aid="b")
+            self.assertTrue(SV.Project(self.pid).push_owner([self.second]))
+
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify") as send:
+            self.retry(collect_and_push)
+            WT.record_escalated_pushed(self.pid, self.out, [first], time.time(), SV.PUSH_AGAIN_S)
+            self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), [self.second["key"]])
+            self.assertEqual(SV.Project(self.pid).push_owner([self.publish(aid="b")]), [])
+            send.assert_called_once()
+        self.assertEqual(self.poll(), [self.second["key"]])
+
+    def test_retry_during_wait(self):
+        first = self.publish()["key"]
+        self.assertEqual(self.poll(), [first])
+        nap = mock.Mock()
+        nap.is_set.return_value = False
+
+        def retry_and_fail(_):
+            self.retry()
+            self.assertNotIn(first, load_json(self.sf, {})["reported"])
+            self.assertFalse(WT.wait_check(self.cfg, self.out, self.sf))
+            self.second = self.publish(101, stale=True)["key"]
+
+        nap.wait.side_effect = retry_and_fail
+        result = self.poll(hold=5, stop_ev=nap)
+        nap.wait.assert_called_once()
+        self.assertNotEqual(first, self.second)
+        self.assertEqual(result, [self.second])
+        self.assertEqual(self.poll(), [])
+
+    def legacy_snapshot(self):
+        save_json(self.out / "snapshot.json", {
+            "generated": time.time(), "lanes": [dict(self.q, queue=self.q["jobs"])],
+            "jobs": [{"id": "task", "lane": "q", "status": "failed", "end_ts": 100}],
+            "alerts": [C.alert("failed:task", "agent", "旧失败")],
+        })
+
+    def test_upgrade_and_log_rotation(self):
+        self.legacy_snapshot()
+        save_json(self.sf, {"reported": ["failed:task"]})
+        first = self.publish(log=True, stale=True)["key"]
+        self.assertNotEqual(first, "failed:task")
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.publish()["key"], first)
+        self.assertEqual(self.poll(), [])
+        second = self.publish(102, stale=True)["key"]
+        self.assertEqual(self.poll(), [second])
+
+    def test_attempt_and_escalation(self):
+        first = self.publish(aid="a")["key"]
+        self.assertEqual(self.poll(), [first])
+        self.assertEqual(self.publish(101, "a")["key"], first)
+        self.assertEqual(self.poll(), [])
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"wait_t": old, "reported": [first]})
+        with mock.patch.dict(WT.DP.RUNNING, started=old):
+            second = self.publish(101, "b", stale=True)
+        self.assertTrue(second.get("wait_escalated"))
+        self.assertEqual(self.poll(), [second["key"]])
+
+    def test_cached_probe_cannot_consume_retry(self):
+        first = self.publish()["key"]
+        self.assertEqual(self.poll(), [first])
+        self.retry()
+        self.assertEqual(self.publish(offline=True)["key"], first)
+        self.assertEqual(self.poll(), [])
+        second = self.publish()["key"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.poll(), [second])
+        self.assertEqual(self.publish(offline=True)["key"], second)
+        self.assertEqual(self.poll(), [])
+
+    def test_escalated_push_across_upgrade_and_retry(self):
+        self.legacy_snapshot()
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"wait_t": old, "escalated_pushed": {"failed:task": old}})
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify") as send:
+            project = SV.Project(self.pid)
+            first = self.publish()
+            self.assertEqual(project.push_owner([first]), [])
+            self.retry()
+            second = self.publish()
+            self.assertTrue(project.push_owner([second]))
+            self.assertEqual(SV.Project(self.pid).push_owner([self.publish()]), [])
+            send.assert_called_once()
+
+    def test_retry_without_timestamp(self):
+        first = self.publish(None, log=True)["key"]
+        self.assertTrue(first.endswith(":r0"))
+        save_json(self.sf, {"reported": [first, "failed:task:old", "failed:task2", "disk:x"]})
+        self.retry()
+        self.assertEqual(load_json(self.sf, {})["reported"], ["failed:task2", "disk:x"])
+        self.assertEqual(self.poll(), [])
+        second = self.publish(None)["key"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.poll(), [second])
+        self.assertEqual(self.publish(None)["key"], second)
+        self.assertEqual(self.poll(), [])
+
+    def test_offline_republish_during_retry_then_real_collision(self):
+        for mark in (None, 100):
+            first = self.publish(mark)["key"]
+
+            def cached_delivery():
+                self.assertEqual(self.publish(offline=True)["key"], first)
+                self.assertEqual(self.poll(), [first])
+
+            self.retry(cached_delivery)
+            self.assertEqual(self.poll(), [])
+            fresh = self.publish(mark)["key"]
+            self.assertNotEqual(first, fresh)
+            self.assertEqual(self.poll(), [fresh])
+            self.assertEqual(self.poll(), [])
+
+    def test_agent_ack_wakes_sync_first(self):
+        agent = mock.Mock()
+        agent.execute_op.return_value = {"ok": True, "data": self.remote()}
+        calls = []
+        agent._wake_sync.set.side_effect = lambda: calls.append("sync")
+        agent.http.request.side_effect = lambda *a, **kw: calls.append(kw["body"]["data"]["retry_seq"])
+        LA.LabmonAgent._handle_and_ack(agent, {"cmd_id": "command", "op": "queue_retry"})
+        self.assertEqual(calls, ["sync", 1])
+
+    def test_online_agent_old_probe_after_ack_and_sync_wake(self):
+        cfg = dict(self.cfg, hosts=[self.host], queues=[dict(self.q, read_via=None)])
+        now = time.time()
+        spec = C.probe_spec(cfg, self.host)
+
+        def sample(seq):
+            raw = {"jobs": [{"name": "task"}], "marks": {"task.failed": 100}, "retry_seq": seq,
+                   "failures": {"task": {"seq": seq, "mtime": 100}}}
+            return {"t": now, "gpus": [], "queues": {"q": raw}}
+
+        def collect(probe):
+            st = {"last_sync": now, "probe": probe}
+            with mock.patch.object(AG, "_load_state", return_value=st), mock.patch.object(AG, "register_probe_spec"):
+                result = AG.probe_for_project(cfg, self.host, now)
+            snap = C.build(cfg, {"node": result}, self.out, {"ok": True}, {}, t=now)
+            self.assertFalse(snap["lanes"][0]["stale"])
+            WT.publish_snapshot(self.out, snap)
+            return next(a["key"] for a in snap["alerts"] if a["key"].startswith("failed:"))
+
+        old = collect(sample(0))
+        self.assertEqual(self.poll(), [old])
+        self.retry()
+        self.assertEqual(collect(sample(0)), old)
+        self.assertEqual(self.poll(), [])
+        prev = {"probe": sample(0)}
+        args = ([], [], {self.pid: spec}, False)
+        self.assertEqual(AG.sync_wakes(prev, None, sample(0), *args), (False, set()))
+        self.assertEqual(AG.sync_wakes(prev, None, sample(1), *args), (False, {self.pid}))
+        current = collect(sample(1))
+        self.assertNotEqual(old, current)
+        self.assertEqual(self.poll(), [current])
+        collect(sample(0))
+        self.assertEqual(self.poll(), [])
+        collect(sample(1))
+        self.assertEqual(self.poll(), [])
+
+    def test_old_push_during_retry_cannot_suppress_fresh_failure(self):
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"wait_t": old})
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify") as send:
+            project = SV.Project(self.pid)
+            for mark in (100, None):
+                first = self.publish(mark)
+                self.retry(lambda: self.assertTrue(project.push_owner([first])))
+                self.assertEqual(project.push_owner([first]), [])
+                fresh = self.publish(mark)
+                self.assertTrue(project.push_owner([fresh]))
+                self.assertEqual(SV.Project(self.pid).push_owner([fresh]), [])
+            self.assertEqual(send.call_count, 4)
+
+    def test_push_receipt_crossing_reset_on_identical_failure(self):
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"wait_t": old})
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify") as send:
+            for mark in (100, None):
+                first = self.publish(mark)
+                receipt = self.remote()
+                current = self.publish(mark)
+                send.side_effect = lambda *a, **kw: WT.reset_retried(self.out, receipt) or threading.Thread()
+                self.assertTrue(SV.Project(self.pid).push_owner([current]))
+                WT.record_escalated_pushed(self.pid, self.out, [first["key"]], time.time(), SV.PUSH_AGAIN_S)
+                self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), [current["key"]])
+                self.assertEqual(SV.Project(self.pid).push_owner([self.publish(mark)]), [])
+            self.assertEqual(send.call_count, 2)
+
+    def test_legacy_both_channels_never_bind_first_new_failure(self):
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        legacy = {"wait_t": old, "reported": ["failed:task"], "escalated_pushed": {"failed:task": old}}
+        save_json(self.sf, legacy)
+        WT.publish_snapshot(self.out, {"alerts": [C.alert("failed:task", "agent", "旧失败")]})
+        receipt = self.remote()
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify") as send:
+            new = self.publish(101)
+            self.assertTrue(SV.Project(self.pid).push_owner([new]))
+            self.assertEqual(self.poll(), [new["key"]])
+            WT.reset_retried(self.out, receipt)
+            self.assertEqual(self.poll(), [])
+            st = load_json(self.sf, {})
+            self.assertEqual(list(st["escalated_pushed"]), [new["key"]])
+            self.assertFalse(st.get("failure_migrations"))
+            send.assert_called_once()
+
+    def test_migration_before_remote_change_is_retired(self):
+        self.legacy_snapshot()
+        save_json(self.sf, {"reported": ["failed:task"], "escalated_pushed": {"failed:task": time.time()}})
+        key = self.publish()["key"]
+        self.assertCountEqual(load_json(self.sf, {})["failure_migrations"][key], ["reported", "escalated_pushed"])
+        self.assertEqual(self.poll(), [])
+        self.retry()
+        st = load_json(self.sf, {})
+        for field in ("failure_migrations", "reported", "escalated_pushed"):
+            self.assertFalse(st[field])
+        fresh = self.publish()["key"]
+        self.assertEqual(self.poll(), [fresh])
+
+    def test_snapshot_lags_all_failed_before_worker_lock(self):
+        WT.publish_snapshot(self.out, {"alerts": []})
+
+        def in_flight():
+            old = self.publish(observed=0)["key"]
+            self.assertEqual(self.poll(), [old])
+
+        self.retry(in_flight)
+        self.assertEqual(self.poll(), [])
+        fresh = self.publish()["key"]
+        self.assertEqual(self.poll(), [fresh])
+        self.assertEqual(self.poll(), [])
+
+    def test_generated_equal_and_reversed_before_or_inside_commit(self):
+        now = time.time()
+        for delta in (0, -1):
+            for cross in (False, True):
+                for mark in (100, None):
+                    first = self.publish(mark, now=now)["key"]
+                    receipt = self.remote()
+                    fresh = self.publish(mark, now=now + delta)["key"]
+                    self.assertNotEqual(first, fresh)
+                    if cross:
+                        result = WT.wait(self.pid, on_deliver=lambda _: WT.reset_retried(self.out, receipt))
+                        self.assertIn(fresh, result["new"])
+                    else:
+                        self.assertEqual(self.poll(), [fresh])
+                        WT.reset_retried(self.out, receipt)
+                    self.assertEqual(self.poll(), [])
+                    self.publish(mark, now=now)
+                    self.assertEqual(self.poll(), [])
+
+    def test_two_retries_reverse_acks_and_delayed_receipts(self):
+        self.publish(100)
+        r1 = self.remote()
+        one = self.publish(101)["key"]
+        self.assertEqual(self.poll(), [one])
+        r2 = self.remote()
+        WT.reset_retried(self.out, r2)
+        two = self.publish(101)["key"]
+        self.assertEqual(self.poll(), [two])
+        WT.record_escalated_pushed(self.pid, self.out, [two], time.time(), SV.PUSH_AGAIN_S)
+        WT.reset_retried(self.out, r1)
+        WT.commit_delivery(self.pid, self.sf, [one], [one])
+        WT.record_escalated_pushed(self.pid, self.out, [one], time.time(), SV.PUSH_AGAIN_S)
+        st = load_json(self.sf, {})
+        self.assertEqual(list(st["retry_epochs"].values()), [2])
+        self.assertEqual([k for k in st["reported"] if k.startswith("failed:")], [two])
+        self.assertEqual(list(st["escalated_pushed"]), [two])
+        self.assertEqual(self.publish(101)["key"], two)
+        self.assertEqual(self.poll(), [])
+
+    def test_same_named_jobs_in_two_queues(self):
+        self.publish(other=True)
+        first, second = [a["key"] for a in self.failures]
+        self.assertNotEqual(first, second)
+        self.assertCountEqual(self.poll(), [first, second])
+        WT.record_escalated_pushed(self.pid, self.out, [first, second], time.time(), SV.PUSH_AGAIN_S)
+        self.retry()
+        self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), [second])
+        replacement = self.publish(other=True)["key"]
+        self.assertEqual(self.failures[1]["key"], second)
+        self.assertEqual(self.poll(), [replacement])
+        self.assertEqual(self.poll(), [])
+
+    def disk_queue(self):
+        self.q.update(root=str(self.d), read_via=None)
+        (self.d / "jobs.txt").write_text("task|echo\nother|echo\n", encoding="utf-8")
+        state = self.d / "results" / "_queue"
+        state.mkdir(parents=True)
+        marker = state / "task.failed"
+        marker.touch()
+        return marker
+
+    def disk_alert(self, raw):
+        cfg = dict(self.cfg, hosts=[self.host], queues=[self.q])
+        probes = {"node": ({"queues": {"q": raw}, "t": time.time(), "gpus": []}, None)}
+        snap = C.build(cfg, probes, self.out, {"ok": True}, {})
+        WT.publish_snapshot(self.out, snap)
+        return next(a["key"] for a in snap["alerts"] if a["key"].startswith("failed:task:"))
+
+    def test_retry_lock_and_probe_share_exact_generation(self):
+        marker = self.disk_queue()
+        cfg = dict(self.q, project=self.pid, all_failed=True)
+        first = self.disk_alert(PR.queue_gpu_queue(self.q))
+        self.assertEqual(self.poll(), [first])
+        for seq in (1, 2):
+            response = OPS.run_op("queue_retry", cfg)
+            self.assertEqual(response["retried"], ["task"])
+            self.assertEqual(response["retry_seq"], seq)
+            self.assertFalse(marker.exists())
+            marker.touch()
+            raw = PR.queue_gpu_queue(self.q)
+            self.assertEqual(raw["failures"]["task"]["seq"], seq)
+            key = self.disk_alert(raw)
+            self.assertEqual(self.poll(), [key])
+            WT.reset_retried(self.out, dict(self.q, **response))
+            self.assertEqual(self.poll(), [])
+            self.assertEqual(self.disk_alert(PR.queue_gpu_queue(self.q)), key)
+            self.assertEqual(self.poll(), [])
+
+    def test_probe_drops_torn_generation(self):
+        self.disk_queue()
+        versions = [{"seq": n, "jobs": {"task": n}} for n in (1, 2)]
+        with mock.patch.object(PR, "_retry_versions", side_effect=versions), self.assertRaises(OSError):
+            PR.queue_gpu_queue(self.q)
+
+    def test_raw_marker_survives_shared_log_skew(self):
+        marker = self.disk_queue()
+        PR.os.utime(marker, (110.35, 110.35))
+        with mock.patch.object(PR, "_fs_skew", side_effect=[10.3, 10.7]):
+            raw1 = PR.queue_gpu_queue(self.q)
+            raw2 = PR.queue_gpu_queue(self.q)
+        self.assertEqual([int(r["marks"]["task.failed"]) for r in (raw1, raw2)], [100, 99])
+        first = self.disk_alert(raw1)
+        self.assertTrue(first.endswith(":t:110"))
+        self.assertEqual(self.poll(), [first])
+        self.assertEqual(self.disk_alert(raw2), first)
+        self.assertEqual(self.poll(), [])
+
+    def test_no_reclaim_between_build_publish_and_prune(self):
+        for aid in (None, "native"):
+            key = self.publish(aid=aid)["key"]
+            self.assertEqual(self.poll(), [key])
+            snap = {"alerts": [], "lanes": [dict(self.q, queue=self.q["jobs"])],
+                    "jobs": [{"id": "task", "lane": "q", "status": "done"}], "generated": time.time()}
+            C._wait_gone(self.cfg, snap, self.out, time.time())
+            self.assertIn(key, load_json(self.sf, {})["reported"])
+            self.assertEqual(self.poll(), [])
+            with mock.patch.object(WT, "save_json", side_effect=OSError), self.assertRaises(OSError):
+                WT.publish_snapshot(self.out, snap)
+            self.assertEqual(self.poll(), [])
+            WT.publish_snapshot(self.out, snap)
+            self.assertNotIn(key, load_json(self.sf, {})["reported"])
+            self.assertEqual(self.poll(), [])
+
+    def test_missing_lane_preserved_on_empty_and_deferred_poll(self):
+        key = self.publish()["key"]
+        self.assertEqual(self.poll(), [key])
+        for alerts in ([], [C.alert("disk:other", "agent", "另一个告警")]):
+            snap = {"alerts": alerts, "lanes": [{"id": "q", "missing": True}], "generated": time.time()}
+            WT.publish_snapshot(self.out, snap)
+            self.assertEqual(self.poll(), [])
+            self.assertIn(key, load_json(self.sf, {})["reported"])
+            self.assertEqual(self.publish()["key"], key)
+            self.assertEqual(self.poll(), [])
+
+    def test_agent_with_old_bundle_does_not_modify_queue(self):
+        host = dict(self.host, transport="agent", standalone=True, data_root=str(self.d))
+        with mock.patch.object(AG, "_bundle_sha", return_value="current"), mock.patch.object(AG, "_load_state", return_value={}), mock.patch.object(AG, "dispatch") as dispatch:
+            with self.assertRaises(C.LK.LinkError) as err:
+                C.LK.link_for(host).op("queue_retry", self.q)
+        self.assertEqual(err.exception.code, 409)
+        dispatch.assert_not_called()
+
+    def test_retry_io_error_never_advances_observed_generation(self):
+        marker = self.disk_queue()
+        cfg = dict(self.q, project=self.pid, all_failed=True)
+        replace = OPS._OS.atomic_replace
+
+        def fail_release(src, dst):
+            if Path(src) == marker:
+                raise PermissionError
+            replace(src, dst)
+
+        with mock.patch.object(OPS._OS, "atomic_replace", side_effect=fail_release):
+            self.assertEqual(OPS.run_op("queue_retry", cfg)["code"], 503)
+        self.assertTrue(marker.exists())
+        self.assertEqual(PR.queue_gpu_queue(self.q)["failures"]["task"]["seq"], 0)
+        state = marker.parent / ".labmon-retries.json"
+        self.assertIn("task", load_json(state, {})["pending"])
+        state.write_text("{", encoding="utf-8")
+        self.assertEqual(OPS.run_op("queue_retry", cfg)["code"], 503)
+        self.assertTrue(marker.exists())
+        with self.assertRaises(ValueError):
+            PR.queue_gpu_queue(self.q)
+
+    def test_same_queue_retry_does_not_advance_other_jobs(self):
+        marker = self.disk_queue()
+        (marker.parent / "other.failed").touch()
+        cfg = dict(self.q, project=self.pid, names=["task"])
+        for seq in (1, 2):
+            self.assertEqual(OPS.run_op("queue_retry", cfg)["retry_seq"], seq)
+            marker.touch()
+            raw = PR.queue_gpu_queue(self.q)
+            self.assertEqual(raw["failures"]["task"]["seq"], seq)
+            self.assertEqual(raw["failures"]["other"]["seq"], 0)
+        self.assertEqual(OPS.run_op("queue_retry", dict(cfg, names=["other"]))["retry_seq"], 3)
+        self.assertEqual(PR.queue_gpu_queue(self.q)["failures"]["task"]["seq"], 2)
+
+    def test_notify_failure_is_not_a_receipt(self):
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"wait_t": old})
+        project = SV.Project(self.pid)
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify") as send:
+            alert = self.publish()
+            send.side_effect = [OSError, None, threading.Thread()]
+            with self.assertRaises(OSError):
+                project.push_owner([alert])
+            self.assertEqual(project.push_owner([alert]), [])
+            self.assertFalse(load_json(self.sf, {}).get("escalated_pushed"))
+            self.assertTrue(project.push_owner([alert]))
+            self.assertEqual(project.push_owner([alert]), [])
+            self.assertEqual(send.call_count, 3)
+
+    def test_bare_receipt_requires_matching_prior_failure(self):
+        for source in ("无证据", "另一清单", "不同标记"):
+            with self.subTest(source=source):
+                self.legacy_snapshot()
+                prior = load_json(self.out / "snapshot.json", {})
+                if source == "无证据":
+                    prior = {}
+                elif source == "另一清单":
+                    prior["lanes"][0]["queue"] = "other.txt"
+                else:
+                    prior["jobs"][0]["end_ts"] = 99
+                save_json(self.out / "snapshot.json", prior)
+                save_json(self.sf, {"reported": ["failed:task"], "escalated_pushed": {"failed:task": time.time()}})
+                key = self.publish()["key"]
+                # 另一清单暂时没有展开，不能凭相同车道编号清掉它的旧回执。
+                self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), ["failed:task"] if source == "另一清单" else [])
+                self.assertEqual(self.poll(), [key])
+
+    def test_missing_original_lane_does_not_transfer_bare_receipt(self):
+        self.legacy_snapshot()
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"reported": ["failed:task"], "escalated_pushed": {"failed:task": old}, "wait_t": old})
+        other = dict(self.q, id="b", jobs="b.txt", read_via=None)
+        cfg = dict(self.cfg, hosts=[self.host], queues=[dict(self.q, read_via=None), other])
+        raw = {"jobs": [{"name": "task"}], "marks": {"task.failed": 100}}
+        probes = {"node": ({"queues": {"b": raw}, "t": time.time(), "gpus": []}, None)}
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify"):
+            snap = C.build(cfg, probes, self.out, {"ok": True}, {})
+            self.assertTrue(snap["lanes"][0]["missing"])
+            WT.publish_snapshot(self.out, snap)
+            fail = next(a for a in snap["alerts"] if a["key"].startswith("failed:"))
+            self.assertTrue(SV.Project(self.pid).push_owner([fail]))
+            self.assertEqual(self.poll(), [fail["key"]])
+
+    def test_pool_retry_revokes_bare_keys_without_claiming_native_attempt(self):
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        bare = {"reported": ["failed:task"], "escalated_pushed": {"failed:task": old}, "wait_t": old}
+        handler = mock.Mock()
+        project = SV.Project(self.pid)
+        handler.board.projects = {self.pid: project}
+        body = dict(project=self.pid, host="pool", jobs="jobs.txt", all_failed=True)
+        result = dict(backend="colab_pool", retried=["task"])
+        raw = {"online": True, "jobs": [{"id": "task", "status": "failed", "attempt_id": "B"}]}
+        lane, rows = C.parse_ephemeral_queue(raw, time.time())
+        lane.update(self.q, ephemeral=True)
+        key = C.F.alert_key(rows[0], lane, raw)
+        self.assertTrue(key.endswith(":a:B"))
+        with mock.patch.object(SV.QCTL, "retry_jobs", return_value=result), mock.patch.object(SV, "log"):
+            save_json(self.sf, bare)
+            SV.Handler._api_queue_retry(handler, "", body, mock.Mock())
+            st = load_json(self.sf, {})
+            self.assertFalse(st["reported"] or st["escalated_pushed"])
+            self.assertTrue(project.wake.is_set())
+        # 即使重跑回执尚未返回，裸键也不能阻止原生尝试的投递。
+        save_json(self.sf, bare)
+        snap = {"lanes": [lane], "no_work_since": old, "jobs": rows, "alerts": [C.alert(key, "agent", "原生尝试失败")], "generated": time.time()}
+        with mock.patch.dict(WT.DP.RUNNING, started=old), mock.patch.object(SV.U, "admins", return_value=["demo"]), mock.patch.object(SV, "notify"):
+            C._wait_gone(self.cfg, snap, self.out, time.time())
+            WT.publish_snapshot(self.out, snap)
+            self.assertTrue(project.push_owner(snap["alerts"]))
+            self.assertEqual(self.poll(), [key])
+            WT.reset_retried(self.out, result)
+            self.assertEqual(self.poll(), [])
+
+    def test_failed_batch_releases_only_versioned_rows(self):
+        marker = self.disk_queue()
+        other = marker.with_name("other.failed")
+        other.touch()
+        cfg = dict(self.q, project=self.pid, all_failed=True)
+        real = OPS._OS.atomic_replace
+        rows = [("task", {}), ("other", {})]
+        for path in (marker, other):
+            PR.os.utime(path, (110, 110))
+        self.disk_alert(PR.queue_gpu_queue(self.q))
+        self.assertEqual(len(self.poll()), 2)
+
+        def fail_second(src, dst):
+            if Path(src) == marker:
+                raise PermissionError
+            real(src, dst)
+
+        sig = OPS._P.file_sig(self.d / "jobs.txt")
+        with mock.patch.object(OPS._OS, "atomic_replace", side_effect=fail_second):
+            self.assertEqual(OPS.run_op("queue_retry", cfg)["code"], 503)
+        self.assertNotEqual(sig, OPS._P.file_sig(self.d / "jobs.txt"))
+        self.assertEqual(WQ.rows_left(marker.parent, rows)[1], [("other", {})])
+        other.touch()
+        PR.os.utime(other, (110, 110))
+        raw = PR.queue_gpu_queue(self.q)
+        self.assertEqual([raw["failures"][j]["seq"] for j, _ in rows], [0, 1])
+        self.disk_alert(raw)
+        new = self.poll()
+        self.assertEqual(len(new), 1)
+        self.assertTrue(new[0].startswith("failed:other:"))
+        self.assertEqual(OPS.run_op("queue_retry", cfg)["retry_seq"], 2)
+
+    def test_retry_replace_interruption_and_same_second_refailure(self):
+        marker = self.disk_queue()
+        cfg = dict(self.q, project=self.pid, all_failed=True)
+        replace = OPS._OS.atomic_replace
+        with mock.patch.object(OPS._OS, "atomic_replace", side_effect=PermissionError):
+            self.assertEqual(OPS.run_op("queue_retry", cfg)["code"], 503)
+        self.assertTrue(marker.exists())
+        self.assertEqual(WQ.rows_left(marker.parent, [("task", {})])[1], [])
+        PR.os.utime(marker, (110, 110))
+        self.disk_alert(PR.queue_gpu_queue(self.q))
+        self.assertEqual(len(self.poll()), 1)
+
+        def stop_after_remove(src, dst):
+            if not marker.exists():
+                raise PermissionError
+            replace(src, dst)
+
+        sig = OPS._P.file_sig(self.d / "jobs.txt")
+        with mock.patch.object(OPS._OS, "atomic_replace", side_effect=stop_after_remove):
+            self.assertEqual(OPS.run_op("queue_retry", cfg)["code"], 503)
+        self.assertFalse(marker.exists())
+        self.assertEqual(OPS.run_op("queue_retry", cfg)["retried"], [])
+        self.assertNotEqual(sig, OPS._P.file_sig(self.d / "jobs.txt"))
+        marker.touch()
+        PR.os.utime(marker, (110, 110))
+        current = self.disk_alert(PR.queue_gpu_queue(self.q))
+        self.assertEqual(self.poll(), [current])
+        with mock.patch.object(OPS, "_remove_marks", side_effect=SystemExit), self.assertRaises(SystemExit):
+            OPS.run_op("queue_retry", cfg)
+        self.assertEqual(self.disk_alert(PR.queue_gpu_queue(self.q)), current)
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(OPS.run_op("queue_retry", cfg)["retry_seq"], 3)
+
+    def test_interrupted_after_release_before_final_replace(self):
+        marker = self.disk_queue()
+        cfg = dict(self.q, project=self.pid, names=["task"])
+        PR.os.utime(marker, (110, 110))
+        key = self.disk_alert(PR.queue_gpu_queue(self.q))
+        self.assertEqual(self.poll(), [key])
+        replace = OPS._OS.atomic_replace
+
+        def interrupted(src, dst):
+            replace(src, dst)
+            if Path(src) == marker:
+                raise SystemExit
+
+        with mock.patch.object(OPS._OS, "atomic_replace", side_effect=interrupted), self.assertRaises(SystemExit):
+            OPS.run_op("queue_retry", cfg)
+        self.assertFalse(marker.exists())
+        marker.touch()
+        PR.os.utime(marker, (110, 110))
+        raw = PR.queue_gpu_queue(self.q)
+        self.assertEqual(raw["failures"]["task"]["seq"], 1)
+        fresh = self.disk_alert(raw)
+        self.assertNotEqual(key, fresh)
+        self.assertEqual(self.poll(), [fresh])
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(OPS.run_op("queue_retry", cfg)["retry_seq"], 2)
+
+    def test_pool_retry_preserves_real_receipt_in_other_channel(self):
+        key = self.publish(aid="B")["key"]
+        save_json(self.sf, {"reported": [key], "escalated_pushed": {key: 1}, "failure_migrations": {key: ["escalated_pushed"]}})
+        WT.reset_retried(self.out, dict(backend="colab_pool", retried=["task"]))
+        st = load_json(self.sf, {})
+        self.assertEqual(st["reported"], [key])
+        self.assertFalse(st["failure_migrations"] or st["escalated_pushed"])
+
+    def test_directory_switch_rebuild_and_old_probe_replay(self):
+        marker = self.disk_queue()
+        cfg = dict(self.q, project=self.pid, all_failed=True)
+        for seq in (1, 2):
+            res = OPS.run_op("queue_retry", cfg)
+            self.assertEqual(res["retry_seq"], seq)
+            marker.touch()
+            raw = PR.queue_gpu_queue(self.q)
+            self.assertEqual(res["state_id"], raw["state_id"])
+            key = self.disk_alert(raw)
+            self.assertEqual(self.poll(), [key])
+        (self.d / "jobs.env").write_text('BASE="output"\nexport QUEUE_STATE="${BASE}/q"\nQUEUE_LOGS=$BASE/logs\n', encoding="utf-8")
+        state = self.d / "output" / "q"
+        for n in range(2):
+            state.mkdir(parents=True)
+            new = state / "task.failed"
+            new.touch()
+            PR.os.utime(new, (201, 201))
+            sample = PR.queue_gpu_queue(self.q)
+            self.assertEqual(sample["retry_seq"], 0)
+            self.assertEqual(sample["state_dir"], str(state))
+            self.assertEqual(WQ.load_queue(dict(cfg, _slug="q"))["state"], str(state))
+            self.assertEqual(OPS._queue_dirs(str(self.d), "jobs.txt"), (str(state), sample["logs_dir"]))
+            first = self.disk_alert(sample)
+            self.assertEqual(self.poll(), [first])
+            result = OPS.run_op("queue_retry", cfg)
+            self.assertEqual(result["retry_seq"], 1)
+            WT.reset_retried(self.out, dict(self.q, **result))
+            new.touch()
+            PR.os.utime(new, (201, 201))
+            second = self.disk_alert(PR.queue_gpu_queue(self.q))
+            self.assertEqual(self.poll(), [second])
+            self.disk_alert(raw)
+            self.assertEqual(self.poll(), [])
+            WT.reset_retried(self.out, dict(self.q, **res))
+            self.assertEqual(self.disk_alert(PR.queue_gpu_queue(self.q)), second)
+            self.assertEqual(self.poll(), [])
+            state.rename(state.with_name(f"prior{n}"))
+
+    def test_wait_state_read_error_never_replaces_history(self):
+        self.seq = 2
+        key = self.publish()["key"]
+        self.poll()
+        WT.record_escalated_pushed(self.pid, self.out, [key], time.time(), SV.PUSH_AGAIN_S)
+        st = load_json(self.sf, {})
+        save_json(self.sf, dict(st, holder={"s": "existing"}))
+        original = self.sf.read_bytes()
+        stale = dict(self.q, retried=["task"], retry_seq=1)
+        snap = load_json(self.out / "snapshot.json", {})
+        snap["alerts"][0]["key"] = key.replace(":r2:", ":r1:")
+        read = Path.read_text
+
+        def unavailable(path, **kw):
+            if path == self.sf:
+                raise OSError
+            return read(path, **kw)
+
+        for write in (lambda: WT.publish_snapshot(self.out, snap), lambda: WT.reset_retried(self.out, stale),
+                      lambda: WT.commit_delivery(self.pid, self.sf, [key]), lambda: self.poll(session="x"),
+                      lambda: WT.record_escalated_pushed(self.pid, self.out, [key], time.time(), SV.PUSH_AGAIN_S),
+                      lambda: WT.sync_collect_state(self.pid, self.out, no_work_alert=None, no_work_since=None, no_work_wake_s=1, t=time.time())):
+            with mock.patch.object(Path, "read_text", unavailable), self.assertRaises(OSError):
+                write()
+            self.assertEqual(self.sf.read_bytes(), original)
+        self.assertEqual(self.poll(), [])
+        for broken in ("{", "[]"):
+            self.sf.write_text(broken, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                WT.publish_snapshot(self.out, snap)
+            self.assertEqual(self.sf.read_text(encoding="utf-8"), broken)
+
+    def test_probe_now_then_older_online_sync_same_generation(self):
+        cfg = dict(self.cfg, hosts=[self.host], queues=[dict(self.q, read_via=None), dict(self.q, id="b", jobs="b.txt", read_via=None)])
+        now = time.time()
+        pending = {"jobs": [{"name": "task"}], "retry_seq": 1, "marks": {}}
+        failed = dict(pending, marks={"task.failed": 110}, failures={"task": {"seq": 1, "mtime": 110}})
+        probe = {"queues": {"q": failed, "b": pending}, "t": now, "gpus": []}
+        state = {"last_sync": now, "probe": dict(probe, queues={"q": pending})}
+        with mock.patch.object(AG, "_load_state", return_value=state), mock.patch.object(AG, "register_probe_spec"), \
+                mock.patch.object(AG, "dispatch", return_value={"ok": True, "data": probe}) as dispatch:
+            for i, sample in enumerate([pending, dict(pending, jobs=[]), failed, failed]):
+                result = AG.probe_for_project(cfg, self.host, now)
+                snap = C.build(cfg, {"node": result}, self.out, {"ok": True}, {}, t=now)
+                WT.publish_snapshot(self.out, snap)
+                self.assertEqual(len(self.poll()), int(i == 0))
+                state["probe"] = dict(probe, queues={"q": sample, "b": pending})
+            dispatch.assert_called_once()
+
+    def test_jobs_read_error_or_entire_lane_missing_keeps_receipts(self):
+        self.disk_queue()
+        for seq in (0, 1):
+            raw = PR.queue_gpu_queue(self.q)
+            raw["retry_seq"] = raw["failures"]["task"]["seq"] = seq
+            key = self.disk_alert(raw)
+            self.assertEqual(self.poll(), [key])
+            WT.record_escalated_pushed(self.pid, self.out, [key], time.time(), SV.PUSH_AGAIN_S)
+            unreadable = dict(raw, jobs=[], jobs_err=True)
+            cfg = dict(self.cfg, hosts=[self.host], queues=[self.q])
+            snap = C.build(cfg, {"node": ({"queues": {"q": unreadable}, "t": time.time(), "gpus": []}, None)}, self.out, {"ok": True}, {})
+            self.assertTrue(snap["lanes"][0]["jobs_err"])
+            for observation in (snap, dict(snap, lanes=[])):
+                WT.publish_snapshot(self.out, observation)
+                self.assertEqual(self.poll(), [])
+                self.assertIn(key, load_json(self.sf, {})["escalated_pushed"])
+                self.disk_alert(raw)
+                self.assertEqual(self.poll(), [])
+
+    def test_concurrent_wait_claim_and_broken_response(self):
+        for broken in (False, True):
+            key = self.publish(110 + int(broken))["key"]
+            gate = threading.Barrier(2)
+            in_flight, release = threading.Event(), threading.Event()
+            sig, wait_commit = WT._sig, WT._wait_committing
+            waiting = threading.Event()
+
+            def observe(pid, *args, **kwargs):
+                if WT._COMMITTING.get(pid):
+                    waiting.set()
+                return wait_commit(pid, *args, **kwargs)
+
+            def together(*args):
+                gate.wait(3)
+                return sig(*args)
+
+            def send(result):
+                if key in result["new"] and not in_flight.is_set():
+                    in_flight.set()
+                    release.wait(3)
+                    if broken:
+                        raise BrokenPipeError
+
+            with mock.patch.object(WT, "_sig", side_effect=together), mock.patch.object(WT, "_wait_committing", observe), ThreadPoolExecutor(2) as pool:
+                futures = [pool.submit(WT.wait, self.pid, session="same", wid=f"{broken}-{i}", on_deliver=send) for i in range(2)]
+                try:
+                    self.assertTrue(in_flight.wait(3))
+                    self.assertTrue(waiting.wait(3))
+                    self.assertEqual(WT._COMMITTING.get(self.pid), 1)
+                finally:
+                    release.set()
+                delivered, errors = [], []
+                for future in futures:
+                    try:
+                        delivered.append(key in future.result(timeout=5)["new"])
+                    except BrokenPipeError:
+                        errors.append(True)
+                self.assertEqual(sum(delivered), 1)
+                self.assertEqual(len(errors), int(broken))
+                self.assertNotIn(self.pid, WT._COMMITTING)
+            self.assertEqual(self.poll(), [])
+
+    def test_old_skew_threshold_and_probe_upgrade(self):
+        marker = self.disk_queue()
+        PR.os.utime(marker, (110.35, 110.35))
+        with mock.patch.object(PR, "_fs_skew", side_effect=[10.3, 10.7, 0]):
+            probes = [PR.queue_gpu_queue(self.q) for _ in range(3)]
+        old = [{k: v for k, v in raw.items() if k not in ("failures", "state_id", "retry_seq")} for raw in probes]
+        for i, sample in enumerate([*old, probes[0], old[1], probes[2], old[2]]):
+            key = self.disk_alert(sample)
+            self.assertTrue(key.endswith(":t:110"))
+            self.assertEqual(self.poll(), [key] if i == 0 else [])
+
+    def test_pre_upgrade_skew_receipt_needs_matching_marker(self):
+        marker = self.disk_queue()
+        PR.os.utime(marker, (110.35, 110.35))
+        raw = PR.queue_gpu_queue(self.q)
+        for ts in (100.05, 99.05):
+            old = C.F.alert_key({"id": "task"}, self.q, {})
+            lane = dict(self.q, queue="jobs.txt", fs_skew=10.3, state_dir=raw["state_dir"])
+            save_json(self.out / "snapshot.json", {"lanes": [lane], "alerts": [C.alert(old, "agent", "旧失败")],
+                      "jobs": [{"id": "task", "status": "failed", "lane": "q", "end_ts": ts}]})
+            save_json(self.sf, {"reported": [old], "escalated_pushed": {old: time.time()}})
+            key = self.disk_alert(raw)
+            self.assertEqual(self.poll(), [] if ts == 100.05 else [key])
+            self.assertEqual(key in load_json(self.sf, {})["escalated_pushed"], ts == 100.05)
+
+    def test_migration_stress_and_per_channel_expiry(self):
+        lane = dict(self.q, queue="jobs.txt")
+        names = [f"job{i}" for i in range(1000)]
+        bare = ["failed:" + name for name in names]
+        st = {"reported": bare[:], "escalated_pushed": dict.fromkeys(bare, 1)}
+        rows = [{"id": name, "lane": "q", "status": "failed", "end_ts": 100} for name in names]
+        prior = {"alerts": [{"key": k} for k in bare], "lanes": [lane], "jobs": rows}
+        current = dict(prior, alerts=[{"key": C.F.alert_key(row, lane, {})} for row in rows])
+        C.F.reconcile(st, current, previous=prior)
+        self.assertEqual(len(st["failure_migrations"]), len(bare))
+        C.F.reconcile(st, {"alerts": [], "lanes": [lane], "jobs": []})
+        for field in ("failure_migrations", "reported", "escalated_pushed"):
+            self.assertFalse(st[field])
+
+    def test_incomplete_probe_or_version_write_wakes_without_guessing(self):
+        key = self.publish()["key"]
+        self.assertEqual(self.poll(), [key])
+        project = SV.Project(self.pid)
+        handler = mock.Mock()
+        handler.board.projects = {self.pid: project}
+        for code in (502, 503):
+            project.wake.clear()
+            err = SV.QCTL.QueueError(code, "未确认", maybe=code == 502)
+            with mock.patch.object(SV.QCTL, "retry_jobs", side_effect=err), self.assertRaises(SV.QCTL.QueueError):
+                SV.Handler._api_queue_retry(handler, "", dict(project=self.pid, host="node", jobs="jobs.txt", all_failed=True), mock.Mock())
+            self.assertTrue(project.wake.is_set())
+            self.assertIn(key, load_json(self.sf, {})["reported"])
+        self.disk_queue()
+        with mock.patch.object(PR.os, "listdir", side_effect=PermissionError), self.assertRaises(PermissionError):
+            PR.queue_gpu_queue(self.q)
+
+    def test_reused_inode_without_birthtime_after_retry(self):
+        marker = self.disk_queue()
+        state = marker.parent
+        real_stat = PR.os.stat
+
+        def stat(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if str(path) == str(state):
+                fields = list(result)
+                fields[1] = 17
+                return PR.os.stat_result(fields)
+            return result
+
+        cfg = dict(self.q, project=self.pid, names=["task"])
+        with mock.patch.object(PR.os, "stat", side_effect=stat):
+            for mark in (100, 999, 999):
+                state.mkdir(exist_ok=True)
+                marker.touch()
+                PR.os.utime(marker, (mark, mark))
+                sample = PR.queue_gpu_queue(self.q)
+                self.assertTrue(sample["marker_identity"])
+                key = self.disk_alert(sample)
+                self.assertEqual(self.poll(), [key])
+                marker.with_name("other.failed").touch()
+                OPS.run_op("queue_retry", dict(cfg, names=["other"]))
+                self.assertEqual(self.disk_alert(PR.queue_gpu_queue(self.q)), key)
+                self.assertEqual(self.poll(), [])
+                WT.reset_retried(self.out, dict(self.q, **OPS.run_op("queue_retry", cfg)))
+                self.assertNotIn(key, load_json(self.sf, {})["reported"])
+                self.disk_alert(sample)
+                self.assertEqual(self.poll(), [])
+                state.rename(state.with_name("old" + str(len(list(state.parent.iterdir())))))
+
+    def old_sample(self, directory="A", job="task", mark=100):
+        return {"jobs": [{"name": job}], "marks": {job + ".failed": mark}, "state_dir": directory}
+
+    def observe(self, raw, *, cached=False):
+        cfg = dict(self.cfg, hosts=[self.host], queues=[dict(self.q, read_via=None)])
+        hp = dict(t=time.time(), queues={"q": raw}, gpus=[], sync_cached=cached)
+        snap = C.build(cfg, {"node": (hp, None)}, self.out, {"ok": True}, {})
+        WT.publish_snapshot(self.out, snap)
+        return [a["key"] for a in snap["alerts"] if a["key"].startswith("failed:")]
+
+    def both(self, keys):
+        self.assertEqual(self.poll(), keys)
+        WT.record_escalated_pushed(self.pid, self.out, keys, time.time(), SV.PUSH_AGAIN_S)
+
+    def test_legacy_directory_precision_and_sync_matrix(self):
+        for cached in (False, True):
+            for directory, before, after in (("B", 100, 100), ("A", 100.02, 100.98), ("A", 100, 100.9)):
+                with self.subTest(cached=cached, directory=directory, before=before):
+                    save_json(self.sf, {})
+                    self.both(self.observe(self.old_sample(mark=before), cached=cached))
+                    second = self.old_sample(directory, mark=after)
+                    self.both(self.observe(second, cached=cached))
+                    final = self.observe(dict(second, state_id="a" * 24), cached=cached)
+                    self.assertEqual(self.poll(), [])
+                    self.assertIn(final[0], load_json(self.sf, {})["escalated_pushed"])
+            for retry in (True, False):
+                save_json(self.sf, {})
+                first = self.old_sample()
+                if not retry:
+                    first["state_id"] = "b" * 24
+                self.observe(first, cached=cached)
+                if retry:
+                    WT.reset_retried(self.out, dict(self.q, retried=["task"], retry_seq=1, state_id="a" * 24,
+                                                   state_dir="A", previous_mtimes={"task": 100}))
+                    self.assertEqual(self.poll(), [])
+                else:
+                    self.assertEqual(len(self.poll()), 1)
+                self.both(self.observe(self.old_sample("B"), cached=True))
+
+    def test_unhashed_time_key_still_checks_source(self):
+        key = f"failed:task:q:{C.F.queue_scope(self.q)}:r0:t:100"
+        for directory, mark in (("B", 100), ("A", 100.9)):
+            old = dict(lanes=[dict(self.q, state_dir="A")], alerts=[C.alert(key, "agent", "失败")],
+                       jobs=[dict(id="task", status="failed", lane="q", failure_mtime=100)], generated=time.time())
+            save_json(self.out / "snapshot.json", old)
+            save_json(self.sf, {"reported": [key], "escalated_pushed": {key: 1}})
+            current = dict(old, lanes=[dict(old["lanes"][0], state_dir=directory)],
+                           jobs=[dict(old["jobs"][0], failure_mtime=mark)])
+            WT.publish_snapshot(self.out, current)
+            self.assertFalse(load_json(self.sf, {})["escalated_pushed"])
+            self.assertEqual(self.poll(), [key])
+            self.assertEqual(self.poll(), [])
+
+    def test_cached_directory_switch_ignores_other_clock(self):
+        self.both(self.observe(self.old_sample("A", mark=200)))
+        self.both(self.observe(self.old_sample("B", mark=100), cached=True))
+        self.observe(self.old_sample("A", mark=200), cached=True)
+        self.assertEqual(self.poll(), [])
+
+    def test_cached_rebuilt_directory_has_independent_clock(self):
+        for a, b in ((0, 0), (2, 1)):
+            save_json(self.sf, {})
+            def sample(state, seq, ts):
+                return dict(self.old_sample(mark=ts), retry_seq=seq, state_id=state,
+                            failures={"task": {"seq": seq, "mtime": ts}})
+            self.both(self.observe(sample("a" * 24, a, 200)))
+            current = sample("b" * 24, b, 100)
+            keys = self.observe(current, cached=True)
+            self.both(keys)
+            self.observe(current)
+            self.assertEqual(self.poll(), [])
+            self.assertIn(keys[0], load_json(self.sf, {})["escalated_pushed"])
+
+    def test_fresh_observation_can_correct_uncertain_cache_order(self):
+        # 旧格式没有身份，只有即时探针能区分回拨后重建的目录和旧缓存。
+        self.both(self.observe(self.old_sample(mark=200)))
+        rebuilt = dict(self.old_sample(mark=100), state_id="b" * 24)
+        self.observe(rebuilt, cached=True)
+        self.assertEqual(self.poll(), [])
+        self.both(self.observe(rebuilt))
+        self.observe(rebuilt, cached=True)
+        self.assertEqual(self.poll(), [])
+
+    def test_agent_sync_legacy_clock_and_upgrade(self):
+        cfg = dict(self.cfg, hosts=[self.host], queues=[dict(self.q, read_via=None)])
+        for immediate in (True, False):
+            save_json(self.sf, {})
+            for i, skew in enumerate((10.34, 10.36, 0, 0)):
+                raw = dict(self.old_sample(mark=110.01 - skew), fs_skew=round(skew, 1))
+                if i == 3:
+                    raw.update(state_id="b" * 24, failures={"task": {"seq": 0, "mtime": 110.01}})
+                now = time.time()
+                probe = dict(t=now, queues={"q": raw}, gpus=[])
+                state = dict(last_sync=now, probe=None if immediate else probe)
+                with mock.patch.object(AG, "_load_state", return_value=state), mock.patch.object(AG, "register_probe_spec"), \
+                        mock.patch.object(AG, "dispatch", return_value=dict(ok=True, data=probe)) as dispatch:
+                    result = AG.probe_for_project(cfg, self.host, now)
+                self.assertEqual(dispatch.call_count, int(immediate))
+                snap = C.build(cfg, {"node": result}, self.out, {"ok": True}, {})
+                WT.publish_snapshot(self.out, snap)
+                self.assertEqual(len(self.poll()), int(i == 0))
+
+    def test_late_delivery_matches_only_same_marker(self):
+        for bare in (True, False):
+            for mark in (100, 100.9):
+                save_json(self.sf, {})
+                if bare:
+                    self.legacy_snapshot()
+                    prev = load_json(self.out / "snapshot.json", {})
+                    prev["lanes"][0]["state_dir"] = "A"
+                    prev["jobs"][0]["failure_mtime"] = 100
+                    save_json(self.out / "snapshot.json", prev)
+                else:
+                    self.observe(self.old_sample(), cached=True)
+                    prev = load_json(self.out / "snapshot.json", {})
+                old = WT._new_alerts(self.sf, {a["key"]: a for a in prev["alerts"]}, commit=False, snap=prev)
+                self.assertEqual(len(old), 1)
+                new = self.observe(dict(self.old_sample(mark=mark), state_id="a" * 24), cached=True)
+                WT.commit_delivery(self.pid, self.sf, old)
+                WT.record_escalated_pushed(self.pid, self.out, old, time.time(), SV.PUSH_AGAIN_S)
+                self.assertEqual(self.poll(), [] if mark == 100 else new)
+                self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), new if mark == 100 else [])
+
+    def test_cache_multihop_and_retirement(self):
+        for native in (True, False):
+            save_json(self.sf, {})
+            def sample(t):
+                row = dict(name="task", attempt_id=str(t)) if native else dict(name="task")
+                return dict(self.old_sample(mark=t), jobs=[row], retry_seq=1, failures={"task": {"seq": 1, "mtime": t}})
+            for t in (100, 200, 300):
+                self.both(self.observe(sample(t), cached=not native))
+            self.observe(sample(100), cached=True)
+            self.assertEqual(self.poll(), [])
+            self.observe(dict(sample(300), jobs=[], marks={}, failures={}))
+            for t in (100, 200, 300):
+                self.observe(sample(t), cached=True)
+                self.assertEqual(self.poll(), [])
+            self.assertFalse(load_json(self.sf, {}).get("reported"))
+
+    def test_other_manifest_same_name_and_reused_lane(self):
+        for backend in ("colab_pool", "worker"):
+            save_json(self.sf, {})
+            self.legacy_snapshot()
+            self.both(["failed:task"])
+            other = dict(self.q, jobs="second.txt")
+            WT.reset_retried(self.out, dict(other, backend=backend, retried=["task"], retry_seq=1))
+            WT.publish_snapshot(self.out, dict(lanes=[other], jobs=[], alerts=[]))
+            for field in ("reported", "escalated_pushed"):
+                self.assertIn("failed:task", load_json(self.sf, {})[field])
+            key = self.publish()["key"]
+            self.assertEqual(self.poll(), [])
+            self.assertIn(key, load_json(self.sf, {})["escalated_pushed"])
+
+    def test_same_epoch_initial_evidence_after_incomplete_sample(self):
+        base = "a" * 24
+        initial = {"task": base + "-" + "b" * 32}
+        state = base + "-" + "c" * 32
+        for claimed in (True, False):
+            save_json(self.sf, {})
+            old = self.observe(dict(self.old_sample(), state_id=base, initial_ids=initial))
+            if claimed:
+                self.both(old)
+            previous = load_json(self.out / "snapshot.json", {})
+            lane = dict(self.q, state_id=state, retry_seq=1, jobs_err=True)
+            raw = dict(lane, failures={"task": {"seq": 1, "mtime": 100}})
+            key = C.F.alert_key({"id": "task"}, lane, raw)
+            WT.publish_snapshot(self.out, dict(lanes=[lane], alerts=[C.alert(key, "agent", "失败")]))
+            WT.reset_retried(self.out, dict(lane, retried=["task"], initial_ids=initial))
+            self.assertNotIn(old[0], load_json(self.sf, {}).get("reported", []))
+            self.assertEqual(WT._new_alerts(self.sf, {old[0]: "旧"}, snap=previous), [])
+
+    def test_publish_recovers_each_write_boundary(self):
+        path = self.out / "snapshot.json"
+        self.observe(dict(self.old_sample(), state_id="a" * 24))
+        new = load_json(path, {})
+        key = next(a["key"] for a in new["alerts"] if a["key"].startswith("failed:"))
+        for bare in (True, False):
+            for stop in (1, 2, 3):
+                save_json(self.sf, {})
+                old = "failed:task" if bare else self.observe(self.old_sample())[0]
+                prior = dict(new, lanes=[dict(self.q, state_dir="A")], alerts=[C.alert(old, "agent", "旧失败")])
+                save_json(path, prior)
+                save_json(self.sf, {"reported": [old], "escalated_pushed": {old: 1}})
+                writes = []
+
+                def interrupt(p, obj):
+                    writes.append(p)
+                    if len(writes) == stop:
+                        raise OSError("中断")
+                    save_json(p, obj)
+
+                with mock.patch.object(WT, "save_json", side_effect=interrupt), self.assertRaises(OSError):
+                    WT.publish_snapshot(self.out, new)
+                self.assertEqual(writes, [self.sf, path, self.sf][:stop])
+                self.assertEqual(self.poll(), [])
+                WT.publish_snapshot(self.out, new)
+                for field in ("reported", "escalated_pushed"):
+                    self.assertEqual(list(load_json(self.sf, {})[field]), [key])
+
+    def test_cache_reverse_fraction_and_format(self):
+        for seq, state, legacy in ((0, None, False), (0, "a" * 24, False), (1, "a" * 24, False),
+                                   (0, "a" * 24, True), (1, "a" * 24, True)):
+            save_json(self.sf, {})
+            def sample(t):
+                return dict(self.old_sample(mark=t), state_id=state, retry_seq=seq,
+                            failures={"task": {"seq": seq, "mtime": t}})
+            key = self.observe(sample(100.98))
+            self.observe(self.old_sample(mark=100.02) if legacy else sample(100.02), cached=True)
+            self.assertEqual(self.poll(), [])
+            self.both(self.observe(sample(100.98)))
+            self.assertEqual(self.poll(), [])
+            self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), key)
+
+    def test_late_directory_and_marker_receipt(self):
+        for cached in (False, True):
+            for directory, stamp in (("B", 100), ("A", 100.9)):
+                save_json(self.sf, {})
+                self.both(self.observe(self.old_sample()))
+                new = self.observe(self.old_sample(directory, mark=stamp), cached=cached)
+                WT.reset_retried(self.out, dict(self.q, retried=["task"], retry_seq=1, state_id="a" * 24,
+                                               state_dir="A", previous_mtimes={"task": 100}))
+                self.both(new)
+                self.observe(self.old_sample(directory, mark=stamp), cached=cached)
+                self.assertEqual(self.poll(), [])
+
+    def test_online_agent_without_lan_after_compaction(self):
+        save_json(self.sf, {"failure_verify": True})
+        cfg = dict(self.cfg, hosts=[dict(self.host, transport="agent")], queues=[dict(self.q, read_via=None)])
+        raw = dict(self.old_sample(), retry_seq=1, failures={"task": {"seq": 1, "mtime": 100}})
+        hp = dict(t=time.time(), queues={"q": raw}, gpus=[])
+        snap = C.build(cfg, {"node": (hp, None)}, self.out, {"ok": False}, {})
+        self.assertTrue(snap["hosts"][0]["ok"])
+        WT.publish_snapshot(self.out, snap)
+        self.assertEqual(len(self.poll()), 1)
+        self.assertEqual(self.poll(), [])
+
+    def test_log_second_with_unrelated_lane_missing(self):
+        for t in (99.95, 100, 100.25, 100.98, 101):
+            save_json(self.sf, {})
+            raw = dict(self.old_sample(mark=t), log_tail=["1970-01-01 00:01:40Z 失败 task"])
+            self.observe(raw)
+            prior = load_json(self.out / "snapshot.json", {})
+            prior["jobs"][0].pop("failure_mtime")
+            self.assertEqual(prior["jobs"][0]["end_ts"], 100)
+            prior["alerts"] = [C.alert("failed:task", "agent", "旧失败")]
+            prior["lanes"].append(dict(self.q, id="missing", jobs="missing.txt", missing=True))
+            save_json(self.out / "snapshot.json", prior)
+            save_json(self.sf, {"reported": ["failed:task"], "escalated_pushed": {"failed:task": 1}})
+            new = self.observe(dict(raw, state_id="a" * 24))
+            self.assertEqual(self.poll(), [] if t < 101 else new)
+            self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), new if t < 101 else [])
+
+    def test_first_cross_format_cache_after_retirement(self):
+        for retry in (False, True):
+            for reverse in (False, True):
+                save_json(self.sf, {})
+                before, after = self.old_sample(), dict(self.old_sample(), state_id="a" * 24)
+                if reverse:
+                    before, after = after, before
+                self.both(self.observe(before))
+                if retry:
+                    WT.reset_retried(self.out, dict(self.q, retried=["task"], retry_seq=1, state_id="a" * 24,
+                                                   state_dir="A", previous_mtimes={"task": 100}))
+                else:
+                    self.observe(dict(before, jobs=[], marks={}))
+                self.observe(after, cached=True)
+                self.assertEqual(self.poll(), [])
+                self.assertFalse(load_json(self.sf, {})["escalated_pushed"])
+                self.both(self.observe(self.old_sample("B"), cached=True))
+
+    def test_vanished_bare_response_both_channels(self):
+        self.legacy_snapshot()
+        prev = load_json(self.out / "snapshot.json", {})
+        stale = WT._new_alerts(self.sf, {"failed:task": "旧失败"}, commit=False, snap=prev)
+        self.assertEqual(stale, ["failed:task"])
+        self.publish()
+        self.observe(dict(self.old_sample(None), jobs=[], marks={}))
+        WT.commit_delivery(self.pid, self.sf, stale)
+        WT.record_escalated_pushed(self.pid, self.out, stale, time.time(), SV.PUSH_AGAIN_S)
+        st = load_json(self.sf, {})
+        self.assertFalse(st["reported"] or st["escalated_pushed"])
+
+    def test_empty_publish_interrupted_before_wait_state(self):
+        raw = dict(self.old_sample(), state_id="a" * 24)
+        self.observe(raw)
+        empty = dict(raw, jobs=[], marks={})
+        written = []
+        def interrupt(path, obj):
+            if written and path == self.sf:
+                raise OSError("快照已写入")
+            save_json(path, obj)
+            if path.name == "snapshot.json":
+                written.append(path)
+        with mock.patch.object(WT, "save_json", side_effect=interrupt), self.assertRaises(OSError):
+            self.observe(empty)
+        self.assertTrue(written)
+        self.observe(raw, cached=True)
+        self.assertEqual(self.poll(), [])
+
+    def test_pending_disappearance_precedes_receipts_and_retry(self):
+        for action in ("wait", "push", "retry"):
+            save_json(self.sf, {})
+            raw = dict(self.old_sample(), state_id="a" * 24)
+            keys = self.observe(raw)
+            st = load_json(self.sf, {})
+            self.observe(dict(raw, jobs=[], marks={}))
+            save_json(self.sf, dict(st, failure_pending=True))
+            if action == "wait":
+                WT.commit_delivery(self.pid, self.sf, keys)
+            elif action == "push":
+                WT.record_escalated_pushed(self.pid, self.out, keys, time.time(), SV.PUSH_AGAIN_S)
+            else:
+                WT.reset_retried(self.out, dict(self.q, retried=["other"], retry_seq=1, state_id="b" * 24))
+            recovered = load_json(self.sf, {})
+            self.assertNotIn("failure_pending", recovered)
+            self.assertFalse(recovered.get("reported") or recovered.get("escalated_pushed"))
+            self.observe(raw, cached=True)
+            self.assertEqual(self.poll(), [])
+
+    def test_actual_limit_and_member_only_heads(self):
+        # 即便只有成员视图补建原生车道，也不能让已离场清单的头随轮询次数增长。
+        limit = C.F._HISTORY_LIMIT
+        st = {}
+        for i in range(limit + 1):
+            scope = f"{i:024x}"
+            event = C.F.Event("task", scope, 0)
+            key = event.target + ":r0:a:try"
+            st.setdefault("failure_heads", {})[event.target] = dict(key=key, pool=True)
+            for field in ("failure_retired", "retry_epochs", "failure_aliases"):
+                st.setdefault(field, {})[scope] = scope if field == "failure_aliases" else 1
+        C.F.reconcile(st, {"alerts": [], "lanes": []}, stored_lanes=set())
+        self.assertTrue(st["failure_verify"])
+        for field in ("failure_heads", "failure_retired", "retry_epochs", "failure_aliases"):
+            self.assertLessEqual(len(st[field]), limit, field)
+
+    def test_compact_every_history_index(self):
+        with mock.patch.object(C.F, "_HISTORY_LIMIT", 4):
+            for i in range(8):
+                self.observe(dict(self.old_sample(mark=90.01 + i / 1000), fs_skew=10))
+            self.assertLessEqual(len(load_json(self.sf, {})["failure_aliases"]), 4)
+            for i in range(8):
+                raw = dict(self.old_sample(str(i)), state_id=f"{i:024x}", retry_seq=1,
+                           failures={"task": {"seq": 1, "mtime": 100}})
+                self.both(self.observe(raw))
+            self.assertEqual(self.poll(), [])
+            st = load_json(self.sf, {})
+            self.assertTrue(st["failure_verify"])
+            for field in ("failure_aliases", "failure_heads", "retry_epochs", "failure_retired", "failure_evidence"):
+                self.assertLessEqual(len(st.get(field, {})), 4, field)
+
+    def test_history_compaction_requires_fresh_confirmation(self):
+        with mock.patch.object(C.F, "_HISTORY_LIMIT", 2):
+            for name in ("a", "b", "c", "d"):
+                self.both(self.observe(self.old_sample(job=name)))
+            self.observe(dict(self.old_sample(), jobs=[], marks={}))
+        st = load_json(self.sf, {})
+        self.assertTrue(st["failure_verify"])
+        for field in ("failure_heads", "failure_aliases", "failure_evidence", "failure_retired"):
+            self.assertFalse(st.get(field))
+        self.observe(self.old_sample(job="a"), cached=True)
+        self.assertEqual(self.poll(), [])
+        cfg = dict(self.cfg, hosts=[self.host], queues=[dict(self.q, read_via=None)])
+        now = time.time()
+        old = dict(t=now, queues={"q": self.old_sample(job="a")})
+        fresh = dict(old, queues={"q": self.old_sample(job="new")})
+        with mock.patch.object(AG, "_load_state", return_value=dict(probe=old, last_sync=now)), \
+                mock.patch.object(AG, "register_probe_spec"), mock.patch.object(AG, "dispatch", return_value=dict(ok=True, data=fresh)) as probe:
+            result = AG.probe_for_project(cfg, self.host, now, verify_failures=True)
+        probe.assert_called_once()
+        WT.publish_snapshot(self.out, C.build(cfg, {"node": result}, self.out, {"ok": True}, {}))
+        self.assertTrue(self.poll()[0].startswith("failed:new:"))
+
+    def test_metadata_changes_keep_original_pending_attempt(self):
+        from types import SimpleNamespace
+
+        before, after = [SimpleNamespace(st_ino=12, st_ctime_ns=c, st_mtime_ns=100) for c in (1, 2)]
+        versions = dict(marker_identity=True, state_id="a" * 24, jobs={"task": 1},
+                        pending={"task": [OPS._OS.failure_signature(before), 0]})
+        for impl in (OPS._OS, PR):
+            self.assertEqual(impl.initial_failure_id(versions, before), impl.initial_failure_id(versions, after))
+            self.assertEqual(impl.failure_seq(versions, "task", after), 0)
+
+    def test_offline_build_uses_final_lan_before_escalation(self):
+        cfg = dict(self.cfg, hosts=[self.host], queues=[dict(self.q, read_via=None)])
+        hp = dict(t=time.time(), queues={"q": self.old_sample()}, gpus=[])
+        with mock.patch.object(WT, "reconcile_snapshot", wraps=WT.reconcile_snapshot) as check:
+            snap = C.build(cfg, {"node": (hp, None)}, self.out, {"ok": False}, {})
+        self.assertEqual(snap["lan"], {"ok": False})
+        self.assertEqual(check.call_args.args[2]["lan"], snap["lan"])
+        WT.publish_snapshot(self.out, snap)
+        self.assertFalse(load_json(self.sf, {}).get("failure_heads"))
+
+    def test_upgrade_checks_directory_even_for_timed_key(self):
+        for directory in ("A", "B", None):
+            save_json(self.sf, {})
+            self.both(self.observe(self.old_sample(directory)))
+            new = self.observe(dict(self.old_sample(), state_id="a" * 24))
+            self.assertEqual(self.poll(), [] if directory == "A" else new)
+            self.assertEqual(set(load_json(self.sf, {})["escalated_pushed"]), set(new if directory == "A" else []))
+
+    def test_new_source_and_retry_only_affect_that_job(self):
+        raw = self.old_sample()
+        new = dict(raw, state_id="a" * 24)
+        self.both(self.observe(new))
+        self.both(self.observe(self.old_sample(job="other")))
+        save_json(self.sf, {})
+        keys = self.observe(raw)
+        self.both(keys)
+        WT.reset_retried(self.out, dict(self.q, retried=["other"], retry_seq=1, state_id="a" * 24))
+        for field in ("reported", "escalated_pushed"):
+            self.assertEqual(list(load_json(self.sf, {})[field]), keys)
+        upgraded = self.observe(new)
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), upgraded)
+        self.observe(raw, cached=True)
+        self.assertEqual(self.poll(), [])
+        self.both(self.observe(self.old_sample(mark=201)))
+
+    def test_cached_replay_after_replacement_and_removal(self):
+        def sample(t):
+            return dict(self.old_sample(mark=t), retry_seq=1, failures={"task": {"seq": 1, "mtime": t}})
+        for with_id in (False, True):
+            save_json(self.sf, {})
+            current, old = sample(100), sample(90)
+            if with_id:
+                current["state_id"] = old["state_id"] = "a" * 24
+            self.both(self.observe(current))
+            for _ in range(2):
+                self.observe(old, cached=True)
+                self.assertEqual(self.poll(), [])
+                self.observe(current)
+                self.assertEqual(self.poll(), [])
+            self.observe(dict(current, jobs=[], marks={}, failures={}))
+            self.assertFalse(load_json(self.sf, {})["reported"])
+            self.observe(current, cached=True)
+            self.assertEqual(self.poll(), [])
+            second = dict(current, retry_seq=2, failures={"task": {"seq": 2, "mtime": 100}})
+            self.both(self.observe(second, cached=True))
+            self.observe(dict(second, jobs=[], marks={}, failures={}))
+            self.observe(second, cached=True)
+            self.assertEqual(self.poll(), [])
+
+    def test_cache_first_receipt_cannot_return_after_confirmed_removal(self):
+        raw = dict(self.old_sample(), retry_seq=1, failures={"task": {"seq": 1, "mtime": 100}})
+        self.both(self.observe(raw, cached=True))
+        self.observe(dict(raw, jobs=[], marks={}, failures={}))
+        self.observe(raw, cached=True)
+        self.assertEqual(self.poll(), [])
+        self.assertFalse(load_json(self.sf, {})["escalated_pushed"])
+
+    def test_bare_receipts_survive_partial_wildcard_expansion(self):
+        self.legacy_snapshot()
+        prior = load_json(self.out / "snapshot.json", {})
+        self.both(["failed:task"])
+        for _ in range(2):
+            other = dict(self.q, id="b", queue="b.txt")
+            WT.publish_snapshot(self.out, dict(generated=time.time(), lanes=[other], jobs=[], alerts=[]))
+            self.assertEqual(self.poll(), [])
+            for field in ("reported", "escalated_pushed"):
+                self.assertIn("failed:task", load_json(self.sf, {})[field])
+        WT.publish_snapshot(self.out, prior)
+        self.assertEqual(self.poll(), [])
+        self.publish()
+        self.assertEqual(self.poll(), [])
+
+    def test_skew_rounding_on_both_sides_of_second(self):
+        for mark in (109.99, 110.01, 110.35):
+            save_json(self.sf, {})
+            for i, skew in enumerate((10.34, 10.36, 0, 10.34)):
+                sample = dict(self.old_sample(mark=mark - skew), fs_skew=round(skew, 1))
+                keys = self.observe(sample)
+                if not i:
+                    self.both(keys)
+                else:
+                    self.assertEqual(self.poll(), [])
+            new = self.observe(dict(self.old_sample(mark=mark), failures={"task": {"seq": 0, "mtime": mark}}, state_id="b" * 24))
+            self.assertEqual(self.poll(), [])
+            self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), new)
+            for skew in (10.34, 10.36, 0):
+                self.observe(dict(self.old_sample(mark=mark - skew), fs_skew=round(skew, 1)))
+                self.assertEqual(self.poll(), [])
+
+    def test_legacy_log_end_is_not_marker_time(self):
+        raw = dict(self.old_sample(), log_tail=["1970-01-01 00:01:41Z 失败 task"])
+        self.observe(raw)
+        prior = load_json(self.out / "snapshot.json", {})
+        self.assertEqual(prior["jobs"][0]["end_ts"], 101)
+        prior["alerts"] = [C.alert("failed:task", "agent", "旧失败")]
+        for current in (self.old_sample(), raw):
+            save_json(self.out / "snapshot.json", prior)
+            save_json(self.sf, {"reported": ["failed:task"], "escalated_pushed": {"failed:task": 1}})
+            new = self.observe(dict(current, state_id="a" * 24))
+            self.assertEqual(self.poll(), [])
+            self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), new)
+            prior["jobs"][0].pop("failure_mtime", None)
+
+    def test_timed_key_from_snapshot_before_marker_field(self):
+        # 老快照只留下截断后的时间键和来自日志的结束秒，真实标记可能在整秒另一侧。
+        for actual, same in ((110.01, True), (110.35, False)):
+            save_json(self.sf, {})
+            self.both(self.observe(dict(self.old_sample(mark=110.01 - 10.34), fs_skew=10.3)))
+            prior = load_json(self.out / "snapshot.json", {})
+            prior["jobs"][0].pop("failure_mtime")
+            prior["jobs"][0]["end_ts"] = 101
+            save_json(self.out / "snapshot.json", prior)
+            new = self.observe(dict(self.old_sample(mark=actual), state_id="a" * 24))
+            self.assertEqual(self.poll(), [] if same else new)
+            self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), new if same else [])
+
+    def test_snapshot_read_failure_preserves_both_files(self):
+        path = self.out / "snapshot.json"
+        read = Path.read_text
+        for timed in (False, True):
+            save_json(self.sf, {})
+            key = self.observe(self.old_sample())[0] if timed else "failed:task"
+            if not timed:
+                self.legacy_snapshot()
+            self.both([key])
+            before = [p.read_bytes() for p in (self.sf, path)]
+            snap = load_json(path, {})
+            for bad in (OSError(), "{", "[]"):
+                def broken(p, *args, **kwargs):
+                    if p != path:
+                        return read(p, *args, **kwargs)
+                    if isinstance(bad, OSError):
+                        raise bad
+                    return bad
+
+                with mock.patch.object(Path, "read_text", broken), self.assertRaises((OSError, ValueError)):
+                    WT.publish_snapshot(self.out, dict(snap, generated=42))
+                self.assertEqual([p.read_bytes() for p in (self.sf, path)], before)
+
+    def test_upgrade_does_not_escalate_migrated_receipt(self):
+        self.legacy_snapshot()
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"reported": ["failed:task"], "wait_t": old})
+        with mock.patch.dict(WT.DP.RUNNING, started=old):
+            fail = self.publish()
+        self.assertEqual(fail["to"], "agent")
+        self.assertFalse(fail.get("wait_escalated") or fail.get("page"))
+        self.assertEqual(self.poll(), [])
+
+    def test_native_cached_replacement_and_late_ack(self):
+        raw = self.old_sample()
+        old = self.observe(dict(raw, jobs=[dict(name="task", attempt_id="A")]))
+        self.both(old)
+        new = self.observe(dict(raw, jobs=[dict(name="task", attempt_id="B")]))
+        self.both(new)
+        self.observe(dict(raw, jobs=[dict(name="task", attempt_id="A")]), cached=True)
+        self.assertEqual(self.poll(), [])
+        WT.commit_delivery(self.pid, self.sf, old)
+        self.assertEqual(load_json(self.sf, {})["reported"], new)
+
+    def test_upgrade_across_unexpanded_lane_uses_saved_evidence(self):
+        self.legacy_snapshot()
+        save_json(self.sf, {"reported": ["failed:task"], "escalated_pushed": {"failed:task": 1}})
+        for _ in range(2):
+            ln = dict(self.q, id="b", queue="b.txt")
+            WT.publish_snapshot(self.out, dict(generated=time.time(), lanes=[ln], jobs=[], alerts=[]))
+            self.assertEqual(self.poll(), [])
+        key = self.publish()["key"]
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(list(load_json(self.sf, {})["escalated_pushed"]), [key])
+        self.assertFalse(load_json(self.sf, {}).get("failure_evidence"))
+
+    def test_release_between_build_and_publish_cancels_escalation(self):
+        old = time.time() - WT.WAIT_ALERT_GRACE_S - 60
+        save_json(self.sf, {"wait_t": old})
+        with mock.patch.dict(WT.DP.RUNNING, started=old):
+            first = self.publish()
+            self.assertTrue(first.get("wait_escalated"))
+            snap = load_json(self.out / "snapshot.json", {})
+            WT.commit_delivery(self.pid, self.sf, [first["key"]])
+            WT.publish_snapshot(self.out, snap)
+        current = next(a for a in snap["alerts"] if a["key"] == first["key"])
+        self.assertEqual(current["to"], "agent")
+        self.assertNotIn("wait_escalated", current)
+        self.assertNotIn("page", current)
+
+    def test_migration_sources_follow_both_receipts(self):
+        self.legacy_snapshot()
+        save_json(self.sf, {"reported": ["failed:task"], "escalated_pushed": {"failed:task": 1}})
+        key = self.publish()["key"]
+        WT.record_escalated_pushed(self.pid, self.out, ["other"], time.time(), SV.PUSH_AGAIN_S)
+        self.assertEqual(load_json(self.sf, {})["failure_migrations"], {key: ["reported"]})
+        WT.publish_snapshot(self.out, {"alerts": [], "lanes": [dict(self.q, queue="jobs.txt")], "jobs": []})
+        self.assertFalse(load_json(self.sf, {}).get("failure_migrations"))
+        save_json(self.sf, {"escalated_pushed": {"failed:task": 1}})
+        WT.publish_snapshot(self.out, {"alerts": [], "lanes": [dict(self.q, queue="jobs.txt")], "jobs": []})
+        self.assertFalse(load_json(self.sf, {}).get("escalated_pushed"))
 
 
 class AlertSourceTest(LargeTest):

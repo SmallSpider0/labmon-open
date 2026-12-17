@@ -537,7 +537,7 @@ def require_current_bundle(hid: str, feature: str) -> str | None:
     """
     want = _bundle_sha()
     if not want:
-        return None
+        return f"无法核对 Agent 主机 {hid} 的 worker 包版本，暂不支持 {feature}"
     st = _load_state(hid) or {}
     meta = cast(dict, st.get("meta")) if isinstance(st.get("meta"), dict) else {}
     got = meta.get("worker_sha")
@@ -770,6 +770,10 @@ def _status_queues_sig(st: dict | None) -> set[tuple]:
     }
 
 
+def _failed_keys(marks: dict) -> tuple:
+    return tuple(sorted(k for k in marks if isinstance(k, str) and k.endswith(".failed")))
+
+
 def _probe_queue_state_sig(qv: dict | None) -> tuple | None:
     """提取单条队列探针结果中的非指标离散状态签名（忽略进度行、日志尾部、活动时间戳与推演 plan/dur）。"""
     if not isinstance(qv, dict):
@@ -781,7 +785,7 @@ def _probe_queue_state_sig(qv: dict | None) -> tuple | None:
     ))
     marks = cast(dict, qv.get("marks")) if isinstance(qv.get("marks"), dict) else {}
     done_keys = tuple(sorted(k for k in marks if isinstance(k, str) and k.endswith(".done")))
-    failed_keys = tuple(sorted(k for k in marks if isinstance(k, str) and k.endswith(".failed")))
+    failed_keys = _failed_keys(marks)
     jobs = tuple(
         str(j.get("name"))
         for j in (qv.get("jobs") or [])
@@ -799,6 +803,10 @@ def _probe_queue_state_sig(qv: dict | None) -> tuple | None:
         cur,
         done_keys,
         failed_keys,
+        qv.get("state_id"),
+        qv.get("initial_ids"),
+        qv.get("retry_seq"),
+        qv.get("failures"),
         jobs,
         qv.get("paused"),
         bool(qv.get("lock_alive")),
@@ -1595,6 +1603,9 @@ def ack(hid: str, body: dict, *, instance_id: str | None = None) -> dict:
             raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
         pc = ch.inflight.pop(cid, None)
         if pc is not None:
+            if pc.op == "queue_retry":
+                # 保留原始类型与缺字段，交给传输层统一核验。
+                res.update(ok=body.get("ok"), rc=body.get("rc"), error=body.get("error"))
             pc.result = res
             pc.done.set()
             return {"ok": True, "matched": True}
@@ -1692,7 +1703,7 @@ def fetch_overview(h: dict, put: dict | None = None, t: float | None = None) -> 
     return st, None
 
 
-def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[dict | None, str | None]:
+def probe_for_project(cfg: dict, host: dict, now: float | None = None, *, verify_failures: bool = False) -> tuple[dict | None, str | None]:
     """供 collect.py 调用：登记本项目探针规格并取回 Agent 上报的探针结果（缺失目标队列且在线时触发即时探针）。"""
     from . import collect as C
     now = time.time() if now is None else now
@@ -1725,15 +1736,8 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
             if _find_probe_check(p_cs, c) is None:
                 need_now = True
                 break
-    if need_now:
-        res = dispatch(hid, "probe_now", {"spec": spec}, timeout=20.0, need_primary=False)
-        if res.get("ok") and isinstance(res.get("data"), dict):
-            return res["data"], None
-        if probe is None:
-            return None, res.get("error") or "客户端暂未上报状态数据"
-
     # 只回映当前项目 spec 声明的队列与检查，按本项目自己的 id 索引，不混入其他项目的结果
-    out = dict(cast(dict, probe))
+    # 同步缓存可能早于上次即时采样。同代任务暂时缺席时不能据此撤销已确认的失败。
     mapped_q: dict = {}
     for q in spec.get("queues") or []:
         qid = q.get("id")
@@ -1749,6 +1753,18 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         found = _find_probe_queue(p_qs, q)
         if found is not None:
             mapped_q[qid] = found
+    # 已回收历史时，仅本项目命中失败标记才需要即时复核。
+    if verify_failures and any(q.get("failures") or _failed_keys(q.get("marks") or {}) for q in mapped_q.values()):
+        need_now = True
+    if need_now:
+        res = dispatch(hid, "probe_now", {"spec": spec}, timeout=20.0, need_primary=False)
+        if res.get("ok") and isinstance(res.get("data"), dict):
+            return res["data"], None
+        if probe is None:
+            return None, res.get("error") or "客户端暂未上报状态数据"
+
+    out = dict(cast(dict, probe))
+    out["sync_cached"] = True
     out["queues"] = mapped_q
     mapped_c: list[dict] = []
     for c in want_cs:
