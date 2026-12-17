@@ -255,6 +255,16 @@ class Link(ABC):
         """执行一项结构化远端操作；操作不受支持时统一抛 UnsupportedOpError。"""
 
 
+def _accepts_ssh_timeout(run: _SSH) -> bool:
+    # Mock 会把参数转交给 side_effect。只在调用前检查签名，避免因回调内部报错重放写操作。
+    effect = getattr(run, "side_effect", None)
+    try:
+        inspect.signature(effect if callable(effect) else run).bind_partial(timeout=0)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 class SSHLink(Link):
     """SSH 长连接通道（及无 ssh 地址的本地测试桩）。"""
 
@@ -297,7 +307,7 @@ class SSHLink(Link):
             f"done; else cat >/dev/null; exit 1; fi"
         )
         run = ssh_fn or W.ssh
-        if ssh_fn is None:
+        if ssh_fn is None and _accepts_ssh_timeout(run):
             rc, out = cast("_TimedSSH", run)(self.host, remote, stdin=stdin_data, timeout=timeout)
         else:
             rc, out = run(self.host, remote, stdin=stdin_data)
@@ -313,12 +323,8 @@ class SSHLink(Link):
         limit = 30.0 if timeout is None else timeout
         if name in WOPS.OPS_NAMES:
             deadline = clock() + limit
-            # 注入的旧夹具只接收 stdin，支持 timeout 的回调也要传递剩余时间。
             run = ssh_fn or W.ssh
-            timed = ssh_fn is None or any(
-                p.name == "timeout" or p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in inspect.signature(run).parameters.values()
-            )
+            timed = _accepts_ssh_timeout(run)
             for retry in (False, True):
                 cmd, stdin_data = build_ssh_ops_invocation(self.host, name, spec, with_bundle=retry)
                 remaining = deadline - clock()

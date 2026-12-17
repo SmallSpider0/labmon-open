@@ -459,6 +459,28 @@ class QueueTransportTest(MediumTest):
         self.assertTrue(WOPS.op_job_log(self.spec)["ok"])
         self.assertEqual(WOPS.op_job_log(dict(self.spec, job="unknown"))["code"], 403)
 
+    def test_legacy_ssh_side_effect(self):
+        def local_sh(host, cmd, stdin):
+            return 0, '{"ok":true}'
+
+        with mock.patch.object(W, "ssh", side_effect=local_sh) as run:
+            self.assertTrue(self.link.op("queue_par", self.spec)["ok"])
+            run.assert_called_once()
+            self.assertNotIn("timeout", run.call_args.kwargs)
+        injected = mock.Mock(side_effect=local_sh)
+        self.assertTrue(self.link.op("job_log", self.spec, ssh_fn=injected)["ok"])
+        injected.assert_called_once()
+
+    def test_ssh_internal_type_error_does_not_replay(self):
+        def local_sh(host, cmd, stdin, **kwargs):
+            raise TypeError("回调内部错误")
+
+        run = mock.Mock(side_effect=local_sh)
+        with self.assertRaisesRegex(TypeError, "回调内部错误"):
+            self.link.op("queue_add", self.spec, ssh_fn=run)
+        run.assert_called_once()
+        self.assertIn("timeout", run.call_args.kwargs)
+
     def test_timeout_includes_bundle_retry(self):
         clock = FrozenClock(0)
 
