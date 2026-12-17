@@ -75,6 +75,7 @@ class PrePrCheckSmallTest(SmallTest):
                 hosts_path=root / "hosts.toml",
                 home_dir=home,
             )
+            self.assertEqual(env["LABMON_FAKE_DISK_FREE_GB"], "200")
             self.assertEqual(env["LABMON_NO_NOTIFY"], "1")
             self.assertEqual(env["LABMON_NO_KEYCHAIN"], "1")
             self.assertEqual(env["LABMON_LAN"], "off")
@@ -85,6 +86,22 @@ class PrePrCheckSmallTest(SmallTest):
             self.assertIn(str(home / ".local" / "bin"), path_parts)
             self.assertTrue(any("hash_py" in p for p in path_parts))
             self.assertTrue(any("hash_ts" in p for p in path_parts))
+
+    def test_pre_pr_extends_shared_isolation_only_with_tool_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, _, base = _setup_fake_toolchain(root)
+            base["LABMON_FAKE_DISK_FREE_GB"] = ""
+            paths = {"state_dir": root / "state", "hosts_path": root / "hosts.toml"}
+            expected = runner._make_isolated_env(base, **paths)
+            with mock.patch.object(runner, "_make_isolated_env", wraps=runner._make_isolated_env) as build:
+                actual = runner.build_pre_pr_env(base, **paths, home_dir=home)
+            build.assert_called_once()
+            self.assertEqual(actual, {**expected, "LABMON_REQUIRE_TSC": "1", "PATH": actual["PATH"]})
+            self.assertEqual(actual["LABMON_FAKE_DISK_FREE_GB"], "")
+            self.assertEqual(actual["PYTHONUNBUFFERED"], "1")
+            self.assertEqual(actual["LABMON_STATE"], str(paths["state_dir"]))
+            self.assertEqual(actual["LABMON_HOSTS"], str(paths["hosts_path"]))
 
     def test_build_pre_pr_steps_modes_and_command_order(self) -> None:
         with tempfile.TemporaryDirectory() as td:

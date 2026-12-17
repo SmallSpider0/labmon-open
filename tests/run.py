@@ -345,6 +345,33 @@ def _merge_disabled_resources(existing_raw: str, extra: Sequence[str]) -> str:
     return ",".join(merged)
 
 
+def _make_isolated_env(
+    base_env: Mapping[str, str],
+    *,
+    state_dir: Path,
+    hosts_path: str | Path,
+    disable_resources: Sequence[str] = (),
+    overrides_only: bool = False,
+) -> dict[str, str]:
+    """子进程使用完整环境，当前进程只需临时覆盖隔离相关变量。"""
+    env = {
+        "LABMON_STATE": str(state_dir),
+        "LABMON_HOSTS": str(hosts_path),
+        "LABMON_NO_NOTIFY": "1",
+        "LABMON_NO_KEYCHAIN": "1",
+        "LABMON_LAN": "off",
+        "LABMON_NO_HOSTCHECK": "1",
+        "LABMON_FAKE_DISK_FREE_GB": base_env.get("LABMON_FAKE_DISK_FREE_GB", "200"),
+    }
+    if disable_resources:
+        env[DISABLE_RESOURCES_ENV] = _merge_disabled_resources(
+            base_env.get(DISABLE_RESOURCES_ENV, ""), disable_resources,
+        )
+    if overrides_only:
+        return env
+    return {**base_env, **env, "PYTHONUNBUFFERED": "1"}
+
+
 @contextlib.contextmanager
 def isolated_test_env(
     disable_resources: Sequence[str] = (),
@@ -358,17 +385,6 @@ def isolated_test_env(
     当显式传入 state_dir 或处于并行分片子进程（LABMON_TEST_SHARD_ISOLATED=1）时，
     尊重父进程指定的隔离状态目录与 hosts 路径，不再覆写为新的临时目录。
     """
-    managed_keys = (
-        "LABMON_STATE",
-        "LABMON_HOSTS",
-        "LABMON_NO_NOTIFY",
-        "LABMON_NO_KEYCHAIN",
-        "LABMON_LAN",
-        "LABMON_NO_HOSTCHECK",
-        "LABMON_FAKE_DISK_FREE_GB",
-        DISABLE_RESOURCES_ENV,
-    )
-    saved = {k: os.environ.get(k) for k in managed_keys}
     in_shard = bool(respect_shard_env and os.environ.get(SHARD_ISOLATED_ENV) == "1")
     external_state = state_dir if state_dir is not None else (os.environ.get("LABMON_STATE") if in_shard else None)
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -386,19 +402,13 @@ def isolated_test_env(
     else:
         resolved_hosts = NO_HOSTS_PATH
 
+    overrides = _make_isolated_env(
+        os.environ, state_dir=state_path, hosts_path=resolved_hosts,
+        disable_resources=disable_resources, overrides_only=True,
+    )
+    saved = {k: os.environ.get(k) for k in (*overrides, DISABLE_RESOURCES_ENV)}
     try:
-        os.environ["LABMON_STATE"] = str(state_path)
-        os.environ["LABMON_HOSTS"] = resolved_hosts
-        os.environ["LABMON_NO_NOTIFY"] = "1"
-        os.environ["LABMON_NO_KEYCHAIN"] = "1"
-        os.environ["LABMON_LAN"] = "off"
-        os.environ["LABMON_NO_HOSTCHECK"] = "1"
-        os.environ.setdefault("LABMON_FAKE_DISK_FREE_GB", "200")
-        if disable_resources:
-            os.environ[DISABLE_RESOURCES_ENV] = _merge_disabled_resources(
-                os.environ.get(DISABLE_RESOURCES_ENV, ""),
-                disable_resources,
-            )
+        os.environ.update(overrides)
         yield state_path
     finally:
         store_mod = sys.modules.get("labmon.store")
@@ -1032,24 +1042,13 @@ def _build_shard_env(
     tmp_dir: Path,
     disable_resources: Sequence[str],
 ) -> dict[str, str]:
-    env = dict(os.environ)
+    env = _make_isolated_env(
+        os.environ, state_dir=state_dir, hosts_path=hosts_file, disable_resources=disable_resources,
+    )
     env[SHARD_ISOLATED_ENV] = "1"
-    env["LABMON_STATE"] = str(state_dir)
-    env["LABMON_HOSTS"] = str(hosts_file)
-    env["LABMON_NO_NOTIFY"] = "1"
-    env["LABMON_NO_KEYCHAIN"] = "1"
-    env["LABMON_LAN"] = "off"
-    env["LABMON_NO_HOSTCHECK"] = "1"
-    env.setdefault("LABMON_FAKE_DISK_FREE_GB", "200")
     env["TMPDIR"] = str(tmp_dir)
     env["TEMP"] = str(tmp_dir)
     env["TMP"] = str(tmp_dir)
-    env["PYTHONUNBUFFERED"] = "1"
-    if disable_resources:
-        env[DISABLE_RESOURCES_ENV] = _merge_disabled_resources(
-            env.get(DISABLE_RESOURCES_ENV, ""),
-            disable_resources,
-        )
     return env
 
 
@@ -1963,16 +1962,10 @@ def build_pre_pr_env(
     home_dir: Path | None = None,
 ) -> dict[str, str]:
     """构造 pre-pr 门禁统一离线安全隔离环境（含 LABMON_REQUIRE_TSC=1 与本机工具后备 PATH）。"""
-    env = dict(os.environ if base_env is None else base_env)
-    env["LABMON_STATE"] = str(state_dir)
-    env["LABMON_HOSTS"] = str(hosts_path)
-    env["LABMON_NO_NOTIFY"] = "1"
-    env["LABMON_NO_KEYCHAIN"] = "1"
-    env["LABMON_LAN"] = "off"
-    env["LABMON_NO_HOSTCHECK"] = "1"
+    env = _make_isolated_env(
+        os.environ if base_env is None else base_env, state_dir=state_dir, hosts_path=hosts_path,
+    )
     env["LABMON_REQUIRE_TSC"] = "1"
-    env.setdefault("LABMON_FAKE_DISK_FREE_GB", "200")
-    env["PYTHONUNBUFFERED"] = "1"
     cur_path = env.get("PATH", "")
     extra_bins = _discover_local_tool_bin_dirs(cur_path, home_dir=home_dir)
     if extra_bins:
