@@ -1289,14 +1289,18 @@ class Server(_BoardHTTPServer):
     def begin_shutdown(self) -> None:
         """标记服务开始停机，立即唤醒所有在途长轮询与抢卡调度线程（/api/wait、/api/agent/poll、_GrabScheduler，#526/#1228/#1254）。"""
         self.shutdown_ev.set()
-        self.grab_sched.wake.set()
+        grab_sched = getattr(self, "grab_sched", None)
+        if grab_sched is not None:
+            grab_sched.wake.set()
         WT.wake_commit_waiters()
         AG.wake_pollers()
 
     def shutdown(self) -> None:
         self.begin_shutdown()
         FO.clear_wake_hook(self.overview.wake.set)
-        FG.clear_grab_wake_hook(self.grab_sched.wake.set)
+        grab_sched = getattr(self, "grab_sched", None)
+        if grab_sched is not None:
+            FG.clear_grab_wake_hook(grab_sched.wake.set)
         super().shutdown()
 
     def sync(self) -> list[str]:
