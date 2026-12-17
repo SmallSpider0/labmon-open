@@ -1,6 +1,7 @@
 """Colab 自动同步从签租到交付的离线回归。"""
 import io
 import json
+import sys
 import tarfile
 import time
 import tempfile
@@ -870,6 +871,100 @@ class PoolFlow(MediumTest):
         res = DP.results(self.proj, self.member, pool=self.pid, job_id=job["job_id"])
         self.assertEqual(res[job["attempt_id"]]["drive_result"]["state"], "expired")
 
+    def test_auto_sync_cleanup_race_warm_idle_and_reuse_second_job(self):
+        from labmon import labmon_agent
+        _, job = self.prepared()
+        aid, iid, lid = job["attempt_id"], job["instance_id"], job["lease_id"]
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        self.now += 3
+        CLP.record_attempt_finish(aid, status="done", rc=0, t=self.now)
+        self.transaction(lambda conn, g, c: leases._mark_card_resetting_in_tx(conn, c, hid=self.name, now=self.now))
+        rjob, = self.exchange()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gdir, ldir = root / "guard" / iid, root / "leases" / aid
+        ckpt, work = ldir / "ckpt", ldir / "work"
+        for d in (gdir, ckpt, work, root / "agent/labmon"):
+            d.mkdir(parents=True, exist_ok=True)
+        (ckpt / ".sync_token").write_text("tok1", encoding="utf-8")
+        (ckpt / ".sync_state.json").write_text(json.dumps(dict(
+            stage="ok", run_id=iid, attempt_id=aid, final_ok=True, committed_token="tok1", final_token="tok1",
+            last_gen="g1", final_gen="g1", receipt=dict(generation="gen1", folder_id="private-folder", job_id=rjob["job_id"]),
+        )), encoding="utf-8")
+        G.publish_guard_state(gdir, dict(
+            instance_id=iid, attempt_id=aid, lease_id=lid, lease_gen=rjob["lease_gen"], vm_launch_op_id=rjob["vm_launch_op_id"],
+            host_id=self.name, worker_home=str(root / "agent/labmon"), ckpt_dir=str(ckpt), idle_release_s=120,
+            sync_mode="auto", require_drive_sync=True, guard_version=1, guard_state="active", compute_state="ended", result_state="pending",
+        ))
+        verified, = self.exchange(dict(rjob, state="verified", folder_id="private-folder", generation="gen1", final_gen="g1"))
+        self.assertTrue(verified["verified"])
+        self.assertTrue(G.update_control(gdir, dict(G.read_guard_state(gdir), drive_action="accept",
+                        final_gen="g1", generation="gen1", folder_id="private-folder"), 50.0))
+        ag = G.guarded_class(labmon_agent.EphemeralAgent, gdir)(
+            urls=["https://board.invalid"], project=self.proj, host_id=self.name, token="", agent_token="合成",
+            instance_id=iid, colab_pool=self.pid, lease_id=lid, attempt_id=aid, lease_gen=rjob["lease_gen"],
+            worker_dir=str(root / "agent"), worker_home=str(root / "agent/labmon"), leases_root=str(root / "leases"),
+            ckpt_dir=str(ckpt), work_dir=str(work), lease_dir=str(ldir), require_drive_sync=True,
+            is_cpu_only=True, mono_clock=lambda: 60.0, started_at=1.0,
+        )
+        ag._worker_running = lambda: False  # type: ignore[method-assign]
+        ag._op_override = lambda _p: {"ok": True}  # type: ignore[method-assign]
+        ag._active_lease = dict(lease_id=lid, attempt_id=aid, lease_gen=rjob["lease_gen"], project=self.proj,
+                                work_dir=str(work), ckpt_dir=str(ckpt), lease_dir=str(ldir), is_cpu_only=True, require_drive_sync=True)
+        orig_clean = ag._cleanup_lease_dir
+        def _clean_with_watchdog_race(ld, work_dir=None):
+            res = orig_clean(ld, work_dir=work_dir)
+            G.claim_release(gdir, G.identity(G.read_guard_state(gdir)), now_mono=65.0)
+            return res
+        ag._cleanup_lease_dir = _clean_with_watchdog_race  # type: ignore[method-assign]
+        with patch.dict(sys.modules, labmon_agent=labmon_agent):
+            ag._run_pool_lease_reset(dict(lease_id=lid, attempt_id=aid, gen=rjob["lease_gen"], release=False))
+            G.claim_release(gdir, G.identity(G.read_guard_state(gdir)), now_mono=70.0)
+            pl = ag._build_ephemeral_meta()["pool_lease"]
+        self.assertEqual((pl["warm_state"], pl["stage"], pl["result_state"], pl["drive_stage"]),
+                         ("warm_idle", "cleaned", "confirmed", "confirmed"))
+        leases._reconcile_pool_lease_sync(self.pid, self.name, iid, {"pool_lease": pl}, self.now + 5)
+        self.assertEqual(self.result_state(rjob), "confirmed")
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+        # 立即承接第 2 条热复用任务
+        res2 = self.reserve("clone")
+        self.assertTrue(res2["bound"])
+        self.assertEqual(self.exchange()[0]["previous_gen"], rjob["lease_gen"])
+
+    def test_board_confirmed_monotonic_and_unconfirmed_release_hold(self):
+        _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        self.now += 3
+        CLP.record_attempt_finish(job["attempt_id"], status="done", rc=0, t=self.now)
+        self.transaction(lambda conn, g, c: leases._mark_card_resetting_in_tx(conn, c, hid=self.name, now=self.now))
+        rjob, = self.exchange()
+        # 1) 未确认交付时即使 Agent 上报 ws="releasing", drained=True 也禁止提前转 releasing 或误写 agent_drained
+        out_rel = self.report(rjob, warm_state="releasing", stage="cleaned", drained=True, result_state="pending", drive_stage="finalizing")
+        self.assertFalse(out_rel.get("drained_releasing"))
+        self.assertEqual(self.saved_card()["state"], "resetting")
+        self.assertFalse(self.saved_card().get("agent_drained"))
+        # 2) 看板侧对已 confirmed 的热卡收到迟到 pending/rescuing 心跳绝不倒退或重入抢救，且清理残留 RESCUE_KEYS 并恢复 warm_idle
+        card = dict(sync_mode="auto", state="resetting", result_state="confirmed", drive_stage="confirmed",
+                    guard_state="idle", guard_version=1, drive_verified="proof")
+        guard.reconcile_guard_report_in_tx(
+            card, dict(stage="exited", result_state="pending", drive_stage="rescuing",
+                       guard_state="rescuing", guard_reason="result_unconfirmed", rescue_hard_rem_s=1200),
+            now=self.now,
+        )
+        self.assertEqual((card["result_state"], card["drive_stage"], card["guard_state"]), ("confirmed", "confirmed", "idle"))
+        self.assertFalse(any(k in card for k in guard.RESCUE_KEYS))
+        self.assertEqual(guard.result_release_decision(card, now=self.now), "allow")
+        self.assertFalse(guard.enter_result_rescue(card, now=self.now, reason="result_unconfirmed"))
+        # 即使已有残留 RESCUE_KEYS，再收同代 cleaned+confirmed 也能清净并经 _reconcile_pool_lease_sync 转回 warm_idle
+        self.transaction(lambda conn, g, c: c.update(
+            result_state="confirmed", drive_stage="confirmed", drive_verified="proof", guard_state="idle",
+            sync_failed=True, rescue_started_at=self.now - 10, rescue_hard_until=self.now + 1790,
+        ))
+        out_clean = self.report(rjob, warm_state="warm_idle", stage="cleaned", guard_state="idle",
+                                result_state="confirmed", drive_stage="confirmed")
+        self.assertFalse(out_clean.get("sync_failed_held"))
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+        self.assertFalse(any(k in self.saved_card() for k in guard.RESCUE_KEYS))
+
 
 class ManagedSession(MediumTest):
     """只替换 VM 执行边界与网络，走真实原生授权、供给端重启、独立脚本和 guard 控制。"""
@@ -1111,3 +1206,89 @@ class ManagedSession(MediumTest):
         with self.assertRaises(DS.DriveSyncError):
             self.step()
         self.assertFalse((self.root / "leases").exists())
+
+    def test_confirmed_monotonic_across_lease_cleanup_race(self):
+        from labmon import labmon_agent
+        self.launch()
+        self.end(0)
+        st0 = G.read_guard_state(self.guard)
+        st0.update(host_id="demo", worker_home=str(self.root / "agent/labmon"))
+        G.publish_guard_state(self.guard, st0)
+        cls = G.guarded_class(labmon_agent.EphemeralAgent, self.guard)
+        ag = cls(urls=["https://board.invalid"], project="proj", host_id="demo", token="", agent_token="合成",
+                 instance_id="vm", colab_pool="colab:alpha", lease_id="lease", attempt_id="att-1", lease_gen=1,
+                 worker_dir=str(self.root / "agent"), worker_home=str(self.root / "agent/labmon"),
+                 leases_root=str(self.root / "leases"), ckpt_dir=str(self.ckpt), mono_clock=lambda: 100.0, started_at=1.0)
+        ag._lease_stage = "exited"
+        ag._active_lease = dict(lease_id="lease", attempt_id="att-1", lease_gen=1, project="proj")
+        self.enterContext(patch.dict(sys.modules, labmon_agent=labmon_agent))
+        self.assertEqual(ag._wait_drive_sync_converged("att-1", strict_aid=True), (True, ""))
+        self.assertEqual(G.read_guard_state(self.guard)["result_state"], "confirmed")
+        # 复现 P0 竞态：先删 .sync_state.json，再在 cleaned=True 写入前后并发跑看门狗巡检与迟到控制
+        for fn in (".sync_state.json", ".sync_token"):
+            (self.ckpt / fn).unlink(missing_ok=True)
+        for t in (105.0, 300.0):
+            self.assertFalse(G.claim_release(self.guard, G.identity(G.read_guard_state(self.guard)), now_mono=t))
+            cur = G.read_guard_state(self.guard)
+            self.assertEqual((cur["result_state"], cur["drive_stage"], cur["guard_state"]), ("confirmed", "confirmed", "idle"))
+        self.assertFalse(G.update_control(self.guard, dict(G.read_guard_state(self.guard), drive_action="failed"), 305.0))
+        # 验证 _cleanup_lease_dir 在真正删除目录前已持锁原子持久化 cleaned=True 与 result_state="confirmed"
+        seen_before_rm = {}
+        orig_rm = labmon_agent.EphemeralAgent._cleanup_lease_dir
+        def _probe_rm(agent_self, ldir, work_dir=None):
+            seen_before_rm.update(G.read_guard_state(self.guard))
+            return orig_rm(agent_self, ldir, work_dir=work_dir)
+        with patch.object(labmon_agent.EphemeralAgent, "_cleanup_lease_dir", _probe_rm):
+            self.assertEqual(ag._cleanup_lease_dir(str(self.lease), work_dir=str(self.lease / "work")), (True, ""))
+        self.assertTrue(seen_before_rm.get("cleaned"))
+        self.assertEqual(seen_before_rm.get("result_state"), "confirmed")
+        self.assertFalse(G.claim_release(self.guard, G.identity(G.read_guard_state(self.guard)), now_mono=310.0))
+        self.assertEqual(G.read_guard_state(self.guard)["result_state"], "confirmed")
+        # 仅在绑定新租约时重置 result_state
+        st_new = G.read_guard_state(self.guard)
+        G._bind(st_new, dict(self.job, attempt_id="att-2", lease_id="lease-2", lease_gen=2, ckpt_dir=str(self.ckpt)), 320.0)
+        self.assertEqual(st_new["result_state"], "unknown")
+
+    def test_guarded_unconfirmed_blocks_early_exit(self):
+        from labmon import labmon_agent
+        self.launch()
+        cls = G.guarded_class(labmon_agent.EphemeralAgent, self.guard)
+        now = [500.0]
+        ag = cls(urls=["https://board.invalid"], project="proj", host_id="demo", token="", agent_token="合成",
+                 instance_id="vm", colab_pool="colab:alpha", lease_id="lease", attempt_id="att-1", lease_gen=1,
+                 worker_dir=str(self.root / "agent"), worker_home=str(self.root / "agent/labmon"),
+                 leases_root=str(self.root / "leases"), ckpt_dir=str(self.ckpt), idle_release_s=60.0,
+                 mono_clock=lambda: now[0], started_at=1.0)
+        st = G.read_guard_state(self.guard)
+        st.update(host_id="demo", worker_home=str(self.root / "agent/labmon"),
+                  compute_state="ended", result_state="pending", guard_state="rescuing", rescue_started=100.0)
+        G.publish_guard_state(self.guard, st)
+        self.enterContext(patch.dict(sys.modules, labmon_agent=labmon_agent))
+        ag._last_lease_identity = dict(lease_id="lease", attempt_id="att-1", lease_gen=1, project="proj")
+        # 1) 未确认/抢救期间不得被 idle_deadline 或 release_confirm_deadline 提前切 releasing / 退出，且拒删目录
+        ag._warm_state, ag._idle_deadline, ag._release_confirm_deadline = "warm_idle", 100.0, 200.0
+        self.assertFalse(ag._check_pool_deadlines())
+        self.assertEqual(ag._warm_state, "warm_idle")
+        self.assertFalse(ag._cleanup_lease_dir(str(self.lease), work_dir=str(self.lease / "work"))[0])
+        self.assertTrue(self.lease.is_dir())
+        # 2) _build_ephemeral_meta 在未确认态不得把 guard_state="rescuing" 覆写回 "idle"
+        ag._lease_stage = "cleaned"
+        pl = ag._build_ephemeral_meta()["pool_lease"]
+        self.assertEqual(pl["guard_state"], "rescuing")
+        self.assertEqual(G.read_guard_state(self.guard)["guard_state"], "rescuing")
+        # 3) busy 态任务超时不受影响
+        ag._warm_state, ag._task_deadline, ag._release_confirm_deadline = "busy", 100.0, None
+        ag._active_lease = dict(lease_id="lease", attempt_id="att-1", lease_gen=1, project="proj")
+        self.assertFalse(ag._check_pool_deadlines())
+        self.assertEqual(ag._warm_state, "resetting")
+        # 4) 确认交付且过 idle_release_s 后恢复正常释卡
+        st = G.read_guard_state(self.guard)
+        st.update(result_state="confirmed", guard_state="idle")
+        G.publish_guard_state(self.guard, st)
+        ag._warm_state, ag._idle_deadline, ag._release_confirm_deadline = "warm_idle", 100.0, None
+        ag._managed_release = True
+        self.assertFalse(ag._check_pool_deadlines())
+        self.assertEqual(ag._warm_state, "releasing")
+        ag.stop()
+        with ag._lease_cv:
+            ag._lease_cv.notify_all()

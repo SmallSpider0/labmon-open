@@ -211,7 +211,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
   - 有效心跳 `≤ 120s`（`PROVIDER_STALE_S`）视为在线；超过 `120s` 暂停普通新派发（`stale`）；达到 `180s`（`PROVIDER_OFFLINE_FREEZE_S`）进入供给端自动离线冻结（`provider_frozen: true`），冻结所有新派单入口（冷启、热复用、立即试抢、收编接单与发件箱物化延后），不阻断停止、对账与结果补传；仅新鲜且完整的重连对账（`sessions_complete: true`）自动解除供给端冻结，重复旧样本不刷新有效心跳时间。主备切换冻结 `lease_frozen` 保持独立，须人工核实解冻。
   - 离线满 180s 且本池存在仍可能计费的托管卡（`managed_unconfirmed > 0`）时，事务内登记唯一事件并在事务外定向推送给池主（`service.notify(..., to=[owner], cat="host_lease")`），按离线周期、单代抢救与单次释放分别去重，无活跃托管卡不推手机。
   - 本机守护半断网止损参数：`labmon colab host run / install --offline-stop-s <秒>`（默认 `1500` 秒 / 25 分钟）；持续失联运行硬上限默认 `3600` 秒（已有更早 `timeout_min` / CU 预算 / 24h 上限优先）。
-  - 独立 VM 看门狗（`colab_vm_guard.py`，按 SHA-256 原子下发至实例临时目录，不进 worker zipapp）：正常空闲兜底释放阈值为 `idle_release_s + 120s`（`idle_release_s=0` 仍保留 120 秒兜底）；同步失败或结果未确认进入结果抢救，固定 `rescue_started_at`（后续报告只可缩短不顺延），常规抢救窗 `1500s`（25 分钟）、失联硬窗 `1800s`（30 分钟）。
+  - 独立 VM 看门狗（`colab_vm_guard.py`，按 SHA-256 原子下发至实例临时目录，不进 worker zipapp）：正常空闲兜底释放阈值为 `idle_release_s + 120s`（`idle_release_s=0` 仍保留 120 秒兜底）；同步失败或结果未确认进入结果抢救，固定 `rescue_started_at`（后续报告只可缩短不顺延），常规抢救窗 `1500s`（25 分钟）、失联硬窗 `1800s`（30 分钟）。同代租约一旦进入 `result_state="confirmed"` 即双端单调锁定（仅绑定新租约重置），清理租约目录前先持锁原子持久化终态与 `cleaned=True`（未确认拒绝删目录），且交付未确认或抢救窗内阻断 Agent 提前空闲/释卡超时退出。
 
 - **内部协议增量（白名单可选字段，向后兼容旧客户端）**：
   - `POST /api/colab/provider/heartbeat` 请求新增：`guard_version`（int，首版 `1`）、`recovery_gen`（int）、`sessions_complete`（bool，超过 64 条或身份有重复/歧义时为 `false`）、`guard_events`（单次最多 16 条未确认自主止损摘要，服务端保留最近 128 个去重编号，不含凭据/路径/原始异常，不参与 CU 记账）；`sessions[]` 新增 `origin_op_id`、`local_busy`、`guard_state`、`attempt_id`、`lease_gen`。响应新增 `reconcile_accepted`（bool）与 `accepted_guard_event_ids`（list）。
