@@ -67,7 +67,20 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，同共享�
 - **退出与重试**：退出码写 `<名称>.rc`，成功留 `.done`，失败或信号终止（130/137/143）留 `.failed` 并跳过；修复后经 `labmon queue retry` 在清单锁内清 `.failed`/`.verify`/`.rc` 并唤醒队列。
 - **受控人工终止**：`labmon queue kill <host|pool> <job> [--requeue]` 写 `hosts/<主机>/kills.json`；worker 核对身份后向进程组发 `SIGTERM`，宽限 10 秒后发 `SIGKILL` 清孤儿子进程；默认写 `.failed` 防死循环重拉，带 `--requeue` 则按作废重排。
 - **跑空自动休眠**：清单连续空满 2 天（`IDLE_REG_S`，无在跑与待办且未暂停）自动转休眠（`sleeping: true`），休眠期间只用文件签名检查清单是否变化，不再扫 `.env` 与状态目录；清单变动或重新登记立即唤醒。
-- **日志与加速后端**：`<名称>.log` 追加写，每次开跑先写 `===== 时刻 labmon 开始（GPU …）=====` 分隔行；看板、进度与 OOM 检测只看本次分隔行之后，且界面展示折叠本次已逐字出现过的重复套话行。启动任务统一导出 `CUDA_VISIBLE_DEVICES` 与 `LABMON_ACCEL`（`cuda` / `mps` / `cpu`）。
+- **日志与加速后端**：`<名称>.log` 追加写，每次开跑先写 `===== 时刻 labmon 开始（GPU …）=====` 分隔行；看板、进度与 OOM 检测只看本次分隔行之后，且界面展示折叠本次已逐字出现过的重复套话行。清单与 `slot` 统一导出 `LABMON_ACCEL`（`cuda` / `mps` / `cpu`）及下述绑卡变量。
+
+### GPU 绑卡与整数卡号
+
+NVIDIA 任务默认按分配顺序设置 `CUDA_VISIBLE_DEVICES=GPU-<UUID>,…`。CUDA 默认的 `FASTEST_FIRST` 枚举顺序可能与 `nvidia-smi` 不同，异构机上直接传整数可能跑到别人的卡。UUID 能指定物理卡，worker 重启缺少旧状态时也能据此接管。
+
+普通 NVIDIA 物理卡同时导出 `LABMON_GPU_INDICES`，按 `nvidia-smi` 的 index 升序与 UUID 逐项对应。单卡可以是 `0`，两卡可以是 `0,2`。整机独占也只列实际分配的卡。纯 CPU、Apple MPS、MIG、其他非 NVIDIA 后端或任一卡缺少有效序号时，整个变量为空。清单加载 `.env` 后会恢复这个值。
+
+- **一行任务拆子进程**时，按逗号拆原始 `CUDA_VISIBLE_DEVICES`，逐个把完整 UUID 传给对应子进程。进程继承整组绑定时，使用逻辑号 `0..N-1`。例如物理卡 `0,2` 在进程内是 `cuda:0` 和 `cuda:1`。
+- **只接受整数的框架**（如 vLLM 0.8.5 的部分路径用 `int()` 解析卡号）才需转换。在任务所在容器运行 `nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv`，确认按 PCI 总线排序后从 0 开始的 CUDA 序号与 NVML index 一致，且各序号对应分配的 UUID。若容器重编号、顺序不符或无法确认，保留 UUID。核对通过后仅对该命令设置：
+
+```bash
+test -n "$LABMON_GPU_INDICES" && CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$LABMON_GPU_INDICES" python infer.py
+```
 
 ### 共享队列
 
@@ -258,7 +271,7 @@ worker 每轮（10 秒）现读主机容量与各任务 PSS 内存、核数、�
 
 ## 单元申请
 
-自带监督进程、单元间有依赖的实验框架可不写清单，在每个单元命令前加前缀阻塞申请，放行后设好 `CUDA_VISIBLE_DEVICES` 再 `exec` 原命令（进程号与退出码不变，退出即释放名额）：
+自带监督进程、单元间有依赖的实验框架可不写清单，在每个单元命令前加前缀阻塞申请，放行后设好[绑卡变量](#gpu-绑卡与整数卡号)再 `exec` 原命令（进程号与退出码不变，退出即释放名额）：
 
 ```bash
 python3 <worker_home>/labmon_worker.py slot --host <主机> --project <id> --name <单元名> --ram 30 --vram 4 [--gpus 1] [--tag heavy] [--exclusive gpu|host|none] [--cpus N] [--io heavy|light] [--est-min 分钟] [--stop term] [--log 路径] [--timeout 秒] -- <原命令…>

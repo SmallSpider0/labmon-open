@@ -47,6 +47,70 @@ class _FourGpuBase(UnitBase):
 
 
 class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
+    def test_gpu_indices_from_smi(self):
+        # 故意倒序且不连续，验证使用采样序号而非列表下标或逻辑卡号。
+        rows = [[str(i), "GPU-%d" % i, "A100", "40000", "0", "40000", "0", "Disabled"] for i in (2, 0)]
+        with mock.patch.dict(os.environ), mock.patch.object(self.m, "smi", return_value=(rows, True)):
+            os.environ.pop("LABMON_GPUS", None)
+            self.w.info["gpus"] = self.m.gpu_table()
+        for n, excl, uuids, indices in [(1, "gpu", "GPU-0", "0"), (2, "host", "GPU-0,GPU-2", "0,2")]:
+            req = self.req(ngpu=n, excl=excl, vram=1)
+            cards = self.w.place(req, self.w.snapshot({}), launch=lambda r, cards: cards)
+            self.assertIsInstance(cards, list)
+            env = self.m.accel_env({"LABMON_GPU_INDICES": "9"}, cards)
+            self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["LABMON_GPU_INDICES"]), (uuids, indices))
+
+    def test_mig_parent_and_legacy_smi(self):
+        row = "2, GPU-a, A100, 40000, 0, 40000, 0"
+        enabled = subprocess.CompletedProcess([], 0, row + ", Enabled", "")
+        legacy = subprocess.CompletedProcess([], 1, 'Field "mig.mode.current" is not a valid field to query.', "")
+        with mock.patch.dict(os.environ), mock.patch.object(self.m.osutil, "find_nvidia_smi", return_value="nvidia-smi"), \
+                mock.patch.object(subprocess, "run", side_effect=[enabled, legacy, subprocess.CompletedProcess([], 0, row, "")]) as run:
+            os.environ.pop("LABMON_GPUS", None)
+            for expected in ("", "2"):
+                self.w.info["gpus"] = self.m.gpu_table()
+                cards = self.w.snapshot({})["cards"]
+                env = self.m.accel_env({}, cards)
+                self.assertEqual((env["CUDA_VISIBLE_DEVICES"], env["LABMON_GPU_INDICES"]), ("GPU-a", expected))
+            self.assertIn("mig.mode.current", run.call_args_list[0].args[0][1])
+            self.assertNotIn("mig.mode.current", run.call_args.args[0][1])
+
+    def test_gpu_indices_clear(self):
+        gpu = {"i": 2, "uuid": "GPU-a"}
+        for cards in ([], ["GPU-a"], [{"i": 0, "uuid": "mps-0", "backend": "mps"}],
+                      [{"i": 0, "uuid": "MIG-GPU-a/1/0"}], [gpu, {"i": 1, "uuid": "MIG-b"}],
+                      [gpu, {"uuid": "GPU-b"}], [dict(gpu, i=-1)], [dict(gpu, backend="metal")]):
+            with self.subTest(cards=cards):
+                env = self.m.accel_env({"LABMON_GPU_INDICES": "9"}, cards)
+                self.assertEqual(env["LABMON_GPU_INDICES"], "")
+
+    def test_gpu_indices_survive_dotenv(self):
+        self._set_4gpu()
+        ef = self.d / "q.env"
+        ef.write_text("labmon_gpu_indices=9\n", encoding="utf-8")
+        osutil = self.m.osutil
+        with mock.patch.object(osutil, "is_windows", return_value=True), mock.patch.object(osutil, "win_shell_kind", return_value="cmd"):
+            for cards, expected in (([], ""), (self.w.info["gpus"][::2], "0,2")):
+                env = self.m.accel_env({}, cards)
+                _, child, _ = osutil.build_job_command("j", "train", str(ef), str(self.d / "j.rc"), env=env)
+                self.assertEqual(child["LABMON_GPU_INDICES"], expected)
+
+    def test_slot_gpu_indices(self):
+        # 固定时钟让真实 grant 与申请方共用同一个交换文件，仅拦下进程替换和端口分配。
+        self._set_4gpu()
+        req = self.req(ngpu=2, vram=1)
+        req["id"] = "%d-%d" % (os.getpid(), self.hosts.now())
+        Path(self.m.SLOTS).mkdir(exist_ok=True)
+        with mock.patch.object(self.w, "_alloc_master_port", return_value=30001):
+            self.w.grant(req, self.w.info["gpus"][::2])
+        with mock.patch.dict(os.environ, LABMON_GPU_INDICES="9"), mock.patch.object(signal, "signal"), \
+                mock.patch.object(self.m.osutil, "is_windows", return_value=False), \
+                mock.patch.object(os, "execvp", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.m.slot_main(["--host", "t", "--project", "p", "--name", "u", "--gpus", "2", "--", "train"])
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "GPU-c0,GPU-c2")
+            self.assertEqual(os.environ["LABMON_GPU_INDICES"], "0,2")
+
     def test_p0_1_keepalive_bubble_never_starts_on_assigned_cards(self):
         """项 1 必测：gpus=4 运行中超过 2*KA_CHECK_S 仅 GPU 0 有 compute-app 时，GPU 1–3 绝不起保活；且 ext/整机 excl_hold 均硬排除。"""
         self._set_4gpu()
