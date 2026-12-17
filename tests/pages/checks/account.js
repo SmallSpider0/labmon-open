@@ -209,7 +209,8 @@ module.exports = function register(ctx) {
       run(lanU, 'ME = {...ME, tokens: [{id: "t1", name: "cli"}]}; ACC.me = ME;');
       const home852s2 = page(lanU, "#/");
       has(home852s2, dualStr, "步骤 2 完成后步骤 4 登记项目提示词应带双入口");
-      has(home852s2, "复制给 AI 开始上手", "步骤 2 完成后步骤 4 应展示登记项目主按钮");
+      has(home852s2, "复制给 AI 登记项目", "步骤 2 完成后步骤 4 应展示登记项目主按钮");
+      has(home852s2, 'data-drw="#/project/new"', "步骤 4 次按钮应直接打开新建项目指引抽屉");
       run(lanU, 'ME = {...ME, tokens: []}; ACC.me = ME;');
       const exactGuide = run(lanU, `setupGuideText("amy", undefined, {board: {lan: "${lan852}", public: "${pub852}", public_exact: true, has_ca: true}})`);
       has(exactGuide, `${lan852}/login?setup&name=amy`);
@@ -281,7 +282,7 @@ module.exports = function register(ctx) {
     }
     ok(g655.includes(run(U, "ONBOARD.never")), "精简接入指引应复用 ONBOARD.never");
     ok(qs.includes(run(U, "ONBOARD.account")) && qs.includes(run(U, "ONBOARD.hosts")), "帮助快速上手缺要向管理员拿的账号或主机");
-    has(h, run(U, "esc(ONBOARD.never)"));
+    ok(!h.includes("ob-never"), "无 SSH 主机时首页引导不应误挂 SSH 私钥安全声明");
     for (const inner of ["入口机", "pool[:", "共享盘"]) ok(!qs.includes(inner), "帮助快速上手不应写内部细节：" + inner);
   });
 
@@ -952,9 +953,10 @@ module.exports = function register(ctx) {
     const popHtml = page(A, "#/host/ext-1");
     clean(popHtml, "工作盘清理预览弹窗");
     has(popHtml, "可清理 2 项，共 1.5 GiB");
-    has(popHtml, "清空范围：此主机全部项目的 <code>.tmp/{cache,jobs}</code>");
+    has(popHtml, "清空范围：此主机全部项目的临时缓存与单任务临时目录");
     has(popHtml, "删除后不可恢复");
-    has(popHtml, "绝不触碰 <code>projects/</code>");
+    has(popHtml, "绝不触碰项目产物与日志");
+    ok(!popHtml.includes(".tmp/{cache,jobs}"), "清理预览弹窗不应暴露内部 .tmp/{cache,jobs} 路径");
     has(popHtml, 'type="checkbox" data-pack');
     ok(/data-wclean="go"[^>]*disabled/.test(popHtml), "未勾选风险确认时确认按钮应禁用");
     ok(JSON.stringify(calls[0]) === JSON.stringify(["api/worker/clean", {host: "ext-1", dry_run: true}]), "预览请求参数不对：" + JSON.stringify(calls[0]));
@@ -987,7 +989,7 @@ module.exports = function register(ctx) {
     const uPop = run(U, `workDiskBlock(D.hosts.find(h => h.id === "ext-1").work_disk, D.hosts.find(h => h.id === "ext-1"))`);
     ok(!uPop.includes("<select"), "普通用户选项目不应使用下拉框");
     has(uPop, 'class="seg form-seg"'); has(uPop, 'data-wclean="proj"'); has(uPop, 'data-p="proj-a"'); has(uPop, 'data-p="proj-b"');
-    has(uPop, "清空范围：项目 <code>proj-a</code> 的 <code>.tmp/{cache,jobs}</code>");
+    has(uPop, "清空范围：项目 <code>proj-a</code> 的临时缓存与单任务临时目录");
     ok(JSON.stringify(uCalls[0]) === JSON.stringify(["api/worker/clean", {host: "ext-1", project: "proj-a", dry_run: true}]), "普通用户应带 project：" + JSON.stringify(uCalls[0]));
     const roUser = {...userMe, write: false, scopes: ["read"]};
     const RO = mkCtx(ovSrc, S, {hash: "#/host/ext-1", filename: "overview.js", me: roUser});
@@ -1154,8 +1156,8 @@ module.exports = function register(ctx) {
     const homeH = page(EU, "#/");
     clean(homeH, "#352 empty home guide");
     has(homeH, "开始使用", "无项目普通用户首页应显示开始使用引导");
-    has(homeH, "不用 AI，手动安装", "空首页引导应直达我的账号手动安装");
-    has(homeH, "复制给 AI 的上手指令", "空首页引导应可一键复制给 AI 的上手指令");
+    has(homeH, 'data-drw="#/project/new"', "步骤 2 完成后空首页步骤 4 次按钮应直达新建项目指引");
+    has(homeH, "复制给 AI 登记项目", "步骤 2 完成后空首页步骤 4 应可一键复制登记项目提示词");
     has(homeH, "设置手机推送", "空首页引导应提供设置手机推送入口");
     // #825：4 步实时进度清单（含共有池与目录围栏摘要）
     const pMe = {
@@ -1565,7 +1567,9 @@ module.exports = function register(ctx) {
     // 2. 接入主机抽屉（#/ext/new）：2 个主选项（默认个人电脑，不显示子选项）、Colab 改为轻提示、无旧 6 场景残留、原有手动表单默认收起
     const extNew = drw(A, "#/ext/new");
     clean(extNew, "#754 #/ext/new AI 优先抽屉");
-    has(extNew, "让 AI 帮你接入主机（推荐）");
+    has(extNew, "让 AI 帮你接入主机");
+    ok(!extNew.includes("AI 优先") && !extNew.includes("让 AI 帮你接入主机（推荐）"), "#1234 接入主机抽屉不应再含 AI 优先绿药丸或多余（推荐）");
+    ok(!extNew.includes("ai-never"), "#1234 个人电脑直连模式不应误挂 SSH 私钥安全声明");
     has(extNew, "复制给 AI 的接入提示词");
     has(extNew, 'data-extseg="ai_group" data-val="personal"');
     has(extNew, 'data-extseg="ai_group" data-val="server"');
@@ -1616,8 +1620,8 @@ module.exports = function register(ctx) {
     const h0 = page(U0, "#/");
     clean(h0, "#756 0 项目首页单卡引导");
     has(h0, "开始使用");
-    has(h0, "复制给 AI 开始上手");
-    has(h0, 'href="#/me">不用 AI，手动安装</a>');
+    has(h0, "复制给 AI 登记项目");
+    has(h0, 'data-drw="#/project/new">新建项目指引</button>');
     has(h0, 'href="#/me/push">设置手机推送</a>');
     ok(!h0.includes("第 2 步：接入更多主机"), "新普通用户首屏不应再出现第 2 步接入更多主机");
     ok(!h0.includes('class="card guide-mini"'), "总览页底不应再出现重复的快速指引折叠条");
@@ -1644,7 +1648,9 @@ module.exports = function register(ctx) {
     clean(npDrw, "#736 #/project/new 轻量引导抽屉");
     has(npDrw, '<span class="fc-n"><b>新项目</b>');
     ok(!npDrw.includes("<b>+ 新项目</b>"), "新项目抽屉左侧已有 plus 图标，标题不应出现重复双加号");
-    has(npDrw, "让 AI 帮你登记新项目（推荐）");
+    has(npDrw, "让 AI 帮你登记新项目");
+    ok(!npDrw.includes("AI 优先") && !npDrw.includes("让 AI 帮你登记新项目（推荐）") && !npDrw.includes("ai-never"),
+      "#1234 新建项目抽屉不应含 AI 优先药丸、多余（推荐）或无关 SSH 私钥声明");
     has(npDrw, "复制给 AI 的登记项目提示词");
     has(npDrw, "不在网页手动建项目");
     has(npDrw, "labmon project init &lt;主机|pool|pool:&lt;id&gt;&gt; &lt;项目名&gt;");
@@ -2192,5 +2198,46 @@ function registerAccountActions(ctx) {
       "accClearSensitive 必须彻底清空跨账号邮箱缓存");
     // 清理 accPost 的 60s 提示定时器避免拖慢测试退出
     run(A, 'clearTimeout(ACC.mt)');
+  });
+
+  t("auth", "#1234 非 Colab 页面 UI 去 AI 味、去套娃、去无 SSH 私钥误挂、修正引导断链与凭据条拆分", () => {
+    const A = accCtx(OV, ADMIN_ME);
+    // 1. 接入主机抽屉：个人电脑隐藏 ai-never、外部服务器保留 ai-never；新增态去外层 .card 套娃改用 .ext-subsec；编辑态平实副标题与凭据条拆行
+    const extPers = drw(A, "#/ext/new");
+    ok(!extPers.includes("ai-never") && !extPers.includes("ext-manual-card") && extPers.includes('class="ext-subsec"'),
+      "新增态个人电脑应隐藏 SSH 私钥声明且手动区去掉外层 .card 套娃");
+    run(A, 'extSegAct("ai_group", "server")');
+    has(el(A, "drwp").innerHTML, "ai-never", "外部服务器模式应保留 SSH 私钥安全提醒");
+    run(A, 'EXT.isNew = false; EXT.id = "ag1"; EXT.form.transport = "agent"; EXT.agentTok = "lma_demo"; EXT.agentGuide = {install_cmd: "sh a", win_install_cmd: "ps b"}; render(false);');
+    const extAg = el(A, "drwp").innerHTML;
+    ok(!extAg.includes("独立工作盘 · 客户端直连 · 免开 SSH") && extAg.includes('class="secret-sub-hd"'),
+      "Agent 编辑态应改为平实副标题且凭据条按钮拆至各子块标题旁");
+    // 2. 我的账号「账号与安装」：标题统一为「安装与上手」，去「推荐」绿药丸；无 SSH 隐藏 ai-never，有 SSH 保留
+    const uNoSsh = accCtx({...OVU, projects: []}, {...OWNER_ME, own: [], tokens: [], ssh_setup: false});
+    run(uNoSsh, "ACC.at.me = 1");
+    const meNoSsh = page(uNoSsh, "#/me");
+    has(meNoSsh, "<b>安装与上手</b>");
+    ok(!meNoSsh.includes('<span class="badge b-ok">推荐</span>') && !meNoSsh.includes("ai-never"),
+      "无 SSH 账号安装卡应去推荐药丸与无关 SSH 私钥提示");
+    const uWithSsh = accCtx({...OVU, projects: []}, {...OWNER_ME, own: [], tokens: [], ssh_setup: true, ssh_hosts: [{id: "srv-a", label: "A", ssh: "root@192.0.2.1", port: 22}]});
+    run(uWithSsh, "ACC.at.me = 1");
+    has(page(uWithSsh, "#/me"), "ai-never", "开启 ssh_setup 且有 SSH 主机时安装卡应保留 SSH 安全提醒");
+    has(page(uWithSsh, "#/"), "ob-never", "开启 ssh_setup 且有 SSH 主机时首页上手卡应保留 SSH 安全提醒");
+    // 3. 平台服务器普通用户空态：移除指向不存在右上角按钮的文案，直接提供 data-drw="#/ext/new"
+    const uScmEmpty = accCtx({...OVU, fleet: {servers: [], mine: []}}, {...OWNER_ME, write: true});
+    const scmEmpty = page(uScmEmpty, "#/hosts/scm");
+    ok(!scmEmpty.includes("点右上角"), "平台服务器空态不应再指向不存在的右上角按钮");
+    has(scmEmpty, 'data-drw="#/ext/new"', "平台服务器空态应直接提供接入主机入口");
+    // 4. 管理抽屉与提示收敛底层术语（零 boot.json / [[fleet.servers]] / lan=True / rclone about / .hcust-lock 虚线盒）
+    const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    const lockCss = (ovCss.match(/\.hcust-lock\s*\{[^}]*\}/) || [""])[0];
+    ok(!lockCss.includes("dashed") && !lockCss.includes("background: var(--soft)"), "#1234 .hcust-lock 应去除灰底与虚线框");
+    for (const f of ["fleetops.js", "storage.js", "sched.js"]) {
+      const src = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview_js/" + f), "utf8");
+      const noComments = src.replace(/^\s*\/\/.*$/gm, "");
+      for (const jargon of ["boot.json", "[[fleet.servers]]", "lan=True", "rclone about", ".tmp/{cache,jobs}"]) {
+        ok(!noComments.includes(jargon), `#1234 ${f} 面向用户文案不得残留底层术语：${jargon}`);
+      }
+    }
   });
 }

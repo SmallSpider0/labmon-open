@@ -748,12 +748,15 @@ module.exports = function register(ctx) {
     has(drwNew, '<footer class="dft">');
     has(drwNew, "已归属「另一个池」"); has(drwNew, "独立主机不共享集群 worker_home");
     has(drwNew, "管理员默认有权使用所有算力池"); has(drwNew, "全部普通用户");
-    // #330 / #434：明确区分 worker_home 与 user_root_prefix，分节展示组内服务器并提供一键登记/撤回常驻按钮
+    // #330 / #434 / #1234：通俗区分共享调度目录与成员项目目录范围，不向用户裸露 hosts.toml / worker_home / user_root_prefix 内部键名
     ok(!drwNew.includes("已锁定共享目录"), "不应再出现易混淆的「已锁定共享目录」文案");
-    ok(!drwNew.includes("请先在 hosts.toml 登记为常驻"), "旧静态提示文案应已移除");
-    has(drwNew, "池内调度元数据目录"); has(drwNew, "user_root_prefix"); has(drwNew, "{user}"); has(drwNew, "{person}"); has(drwNew, "{disk_dir}");
+    ok(!drwNew.includes("请先在 hosts.toml 登记为常驻") && !drwNew.includes("hosts.toml"), "算力池抽屉不应暴露 hosts.toml 文件名");
+    has(drwNew, "共享调度目录"); has(drwNew, "成员项目目录范围"); has(drwNew, "{user}"); has(drwNew, "{person}"); has(drwNew, "{disk_dir}");
+    has(drwNew, 'data-help="pool_edit"', "算力池抽屉应挂载 pool_edit 问号指引");
+    has(drwNew, 'data-help="pool_mode"', "算力池抽屉提交模式应挂载 pool_mode 问号指引");
+    has(drwNew, 'data-help="pool_weight"', "算力池抽屉成员权重应挂载 pool_weight 问号指引");
     ok(/id="plurpwarn"[^>]*display:none/.test(drwNew), "#800：未选普通成员时不应显示多人池目录围栏提醒");
-    has(drwNew, "可选调度主机"); has(drwNew, 'class="dfold pl-fleet" data-plfold="fleet"'); has(drwNew, "<b>从组内服务器登记常驻（2 台）</b>");
+    has(drwNew, "可选常驻调度主机"); has(drwNew, 'class="dfold pl-fleet" data-plfold="fleet"'); has(drwNew, "<b>从组内服务器登记常驻（2 台）</b>");
     has(drwNew, 'class="dfold pl-adv" data-plfold="adv"', "优雅自动续租与目录围栏应默认折叠进高级设置");
     has(drwNew, "借用中，不可入池"); ok(!drwNew.includes("已关机"), "入池候选里不该再有已关机的组内服务器（#632）");
     has(drwNew, 'data-pl="promask" data-v="srv-d"');
@@ -761,7 +764,7 @@ module.exports = function register(ctx) {
     has(drwNew, 'data-dem="ask" data-id="srv-c" data-where="pool"', "源自组内且未入池空闲主机应出现撤回常驻按钮");
     has(tips(drwNew), "主机上仍有 1 个在跑任务，暂不可撤回常驻");
     has(drwNew, 'href="#/hosts/scm/srv/srv-d"'); has(drwNew, 'href="#/hosts/scm"');
-    has(drwNew, "检测到多个不同");
+    has(drwNew, "检测到多个共享调度目录不一致");
     // #434：测试「登记为常驻」二次确认勾选与提交后刷新 options，以及「撤回常驻」流程
     run(A, `poolAct("promask", {v: "srv-d"})`);
     const drwProm = el(A, "drwp").innerHTML;
@@ -805,7 +808,7 @@ module.exports = function register(ctx) {
     const afterPick = el(A, "drwp").innerHTML;
     clean(afterPick, "#240/#330 选机后异域主机标灰");
     ok(!afterPick.includes('data-pl="smode"') && !afterPick.includes("调度方式"), "#671 PR4a：池只用共享队列，抽屉没有调度方式开关");
-    has(afterPick, "worker_home 不同"); has(afterPick, "池调度目录");
+    has(afterPick, "共享调度目录不同"); has(afterPick, "共享调度目录：");
     ok(!afterPick.includes("已锁定共享目录"), "选机后也不应出现「已锁定共享目录」");
     await run(A, `poolAct("save", {})`);
     const saved = run(A, "POSTED[0]");

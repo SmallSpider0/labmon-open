@@ -382,7 +382,7 @@ function platformFaultSubPop(x) {
     go: () => `<button class="btn pri" data-fop="platform-fault-save" data-kind="${mark ? "1" : "0"}" ${POP?.busy ? "disabled" : ""}>${title}</button>`,
   };
 }
-const RMSTOPPED_TIP = "从 hosts.toml 移除这台已确认停机服务器的登记，不发平台停机请求；保留开机模板与历史曲线";
+const RMSTOPPED_TIP = "移除这台已确认停机服务器的看板登记，不向平台发停机请求；保留开机模板与历史曲线";
 const canRemoveStopped = x => !!(canOps() && x && !x.mine && x.can_remove);
 function removeStoppedSubPop(x, where = "drw") {
   if (!canRemoveStopped(x)) return null;
@@ -391,7 +391,7 @@ function removeStoppedSubPop(x, where = "drw") {
     open: popIs("rmstopped", key),
     keep: false,
     body: () => `<b>移除 ${esc(x.holder)}（${id}）的登记？</b>`
-      + `<div class="rn-note">仅删除 <code>hosts.toml</code> 中的服务器登记与失联卡片，不向平台发停机请求；保留 <code>boot.json</code> 开机模板与历史用量曲线，之后可在对应资源池点「+ 开新的」重新开机。</div>`
+      + `<div class="rn-note">仅移除看板中的服务器登记与失联卡片，不向平台发停机请求；保留开机模板与历史用量曲线，之后可在对应资源池点「+ 开新的」重新开机。</div>`
       + (POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""),
     go: () => `<button type="button" class="btn pri dz" data-fop="rmstopped-go" data-id="${id}" ${POP?.busy || fops().op?.active ? "disabled" : ""}>${POP?.busy ? "移除中…" : "确认移除登记"}</button>`,
   };
@@ -1424,14 +1424,14 @@ async function adoptUnlistedAct(jid) {
 }
 function registerPop(row) {
   const jid = String(row.id || ""), open = popIs("register", jid), dis = fops().op?.active ? "disabled" : "";
-  const btn = `<button type="button" class="btn mini-btn pri" id="freg-${esc(jid)}" data-fop="register-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该未登记运行中作业一键登记为组内服务器（写入 [[fleet.servers]] 与开机参数，不安装 worker）")}>登记组内</button>`;
+  const btn = `<button type="button" class="btn mini-btn pri" id="freg-${esc(jid)}" data-fop="register-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该未登记运行中作业一键登记为组内服务器并记录开机参数（不安装 worker）")}>登记组内</button>`;
   if (!open) return popConfirm(btn, false);
   const dr = POP.draft || {holder: row.suggested_holder || "", id: row.suggested_id || ""};
   const ppl = Object.keys(fops().people || {}).sort(byName);
   const listId = `freg-people-${esc(jid)}`;
   const body = `<div class="adopt-pop">
     <b>登记作业 ${esc(row.name)} 为组内服务器？</b>
-    <div class="rn-note">将写入组内服务器清单（<code>[[fleet.servers]]</code>）与开机参数，不安装、不拉起 worker；看板随后自动采集检查状态。</div>
+    <div class="rn-note">将加入组内服务器列表并记录开机参数，不安装、不拉起 worker；看板随后自动采集检查状态。</div>
     <div class="kv"><span>资源池</span><span>${esc(row.pool || "—")}</span><span>连接</span><span>${unlistedConnHtml(row)}</span>${row.gpu ? `<span>GPU</span><span>${esc(row.gpu)} 卡</span>` : ""}</div>
     <div class="pform">
       <label class="freg-lbl" for="freg-holder">持有人</label>
@@ -1485,7 +1485,7 @@ function unlistedCard() {
       r.suggested_id ? `ID ${r.suggested_id}` : "",
       r.gpu ? `${r.gpu} 卡` : "", r.image ? String(r.image).split("/").pop() : ""].filter(Boolean).join(" · ");
     const act = elg.ok ? `<div class="u-acts">${registerPop(r)}${adoptPop(r, elg)}</div>`
-      : `<span class="sm mut" ${tip(elg.reason === "仅限内网入口登记/纳管" ? "登记组内服务器与纳管自用主机仅限内网入口操作（服务端 lan=True 强校验）" : elg.reason)}>${esc(elg.reason)}</span>`;
+      : `<span class="sm mut" ${tip(elg.reason === "仅限内网入口登记/纳管" ? "登记组内服务器与纳管自用主机仅限在实验室局域网入口操作" : elg.reason)}>${esc(elg.reason)}</span>`;
     return `<tr>
       <td class="nw"><b>${esc(r.name || "—")}</b><div class="sm mut">${r.created ? esc(fcr(r.created)) + " 创建" : ""}${r.left ? ` · 剩 ${esc(r.left)}` : ""}</div></td>
       <td class="sm nw">${esc(r.pool || "—")}</td>

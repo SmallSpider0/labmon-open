@@ -23,6 +23,14 @@ const PAGE_HELP_TIPS = {
       "若任务开头加载久还没打步数，会暂用同类历史或清单估时；悬停或点开行看具体估算来源，多任务时可切紧凑视图。",
     ],
   },
+  p_resources: {
+    title: "主机资源曲线与存储统计",
+    def: "展示主机近期 GPU、显存、CPU 与内存整机曲线，含同机其他项目。",
+    pts: [
+      "可切换 6 小时或 24 小时窗口，悬停折线查看具体时刻与各卡占用。",
+      "上方徽标显示主机在线与租期状态，底部汇总本项目共享盘或工作盘占用。",
+    ],
+  },
 };
 helpTipConfig({tips: PAGE_HELP_TIPS});
 helpTipBind();
@@ -45,7 +53,7 @@ const laneKind = l => l.returned ? "returned" : l.paused ? "paused" : l.holding 
 const laneState = l => ({
   returned: () => `主机已归还（${ts(l.returned)}）` + (l.read_via ? `，经 ${l.read_via} 读共享盘` : l.frozen_at ? `，显示归还前 ${ts(l.frozen_at)} 的状态` : "") + (l.unfinished ? `，还有 ${l.unfinished} 个任务没跑完` : ""),
   paused: () => "已暂停：" + l.paused,
-  holding: () => D.jobs.some(j => j.lane === l.id && j.suspended) ? "任务被挂起（SIGSTOP，kill -CONT 恢复）" : "暂停中（等条件放行）",
+  holding: () => D.jobs.some(j => j.lane === l.id && j.suspended) ? "任务进程已被系统挂起（需在目标机恢复运行）" : "暂停中（等条件放行）",
   alive: () => "队列在跑（PID " + l.pid + "）",
   waiting: () => "等待中：" + l.waiting + (l.stuck ? "；推演不出何时轮到：" + l.stuck : ""),
   unstarted: () => "未启动",
@@ -2147,7 +2155,7 @@ function runningCard() {
 }
 // 运行中卡详细视图的一条在跑任务
 function runItem(j, l) {
-  if (j.suspended) return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n进程被 SIGSTOP 挂起，kill -CONT 恢复\n日志最后更新 ${ts(j.log_mtime)}` + (j.last_line ? "\n" + j.last_line : ""))}>
+  if (j.suspended) return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n进程已被系统挂起，需在目标机恢复运行\n日志最后更新 ${ts(j.log_mtime)}` + (j.last_line ? "\n" + j.last_line : ""))}>
     <div class="row"><span class="sm" style="color:var(--warn);font-weight:600">⏸ 已挂起</span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
       <span class="sm nw">${j.progress ? j.progress[0] + "/" + j.progress[1] : ""} · 停在 ${tsNear(j.log_mtime)}</span></div>
     ${segBar([{w: jobFrac(j) * 100, bg: "var(--muted)"}], {cls: "meter", style: "margin:4px 0 0"})}</div>`;
@@ -2202,7 +2210,7 @@ function runCompact(run) {
       + (jVd?.tip ? `\n${jVd.tip}` : "")
       + (!inPrep && j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
       + (!inPrep && sp.length >= 2 ? `\n速度 现在 ${f1(j.rate_per_min, 1)} · 近 ${dur(NOW - sp[0][0])} 均 ${f1(avg(sp.map(p => p[1])), 1)} 步/分` : "")
-      + (inPrep ? "" : j.hold ? holdLine(j) || "\n等条件放行" : j.suspended ? "\n进程被 SIGSTOP 挂起，kill -CONT 恢复" : j.eta_source ? `\n预计结束 ${ts(j.eta_ts)}（依据：${j.eta_source}）` : "")
+      + (inPrep ? "" : j.hold ? holdLine(j) || "\n等条件放行" : j.suspended ? "\n进程已被系统挂起，需在目标机恢复运行" : j.eta_source ? `\n预计结束 ${ts(j.eta_ts)}（依据：${j.eta_source}）` : "")
       + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "")
       + (j.last_line ? "\n" + j.last_line : "");
     const right = inPrep ? `<span style="color:var(--warn)">${esc(ph.label)} · 暂不推演</span>` : j.hold ? `<span style="color:var(--warn)">⏸ 已等 ${dur(j.elapsed_min * 60)}</span>` : j.suspended ? `<span style="color:var(--warn)">⏸ 挂起 · 停在 ${tsNear(j.log_mtime)}</span>`
@@ -2322,7 +2330,7 @@ function resourcesCardInner() {
     const head = `<span class="cdot" style="background:${st.dot}" ${tip(st.tip)}></span> ${esc(h.label)} ${hostStateBadge(h, NOW)}${tagsHtml ? " " + tagsHtml : ""}${outOfScopeBadge(h)}${exHtml ? ` <span class="sm mut">· ${exHtml}</span>` : ""}${h.stale ? ` <span class="sm${opL ? " mut" : ""}"${opL ? "" : ' style="color:var(--bad)"'}>（显示 ${ts(h.last_ok)} 的数据）</span>` : ""}`;
     out.push(block(head, chips, tiles.length ? tiles : [`<div class="sm mut">没有数据</div>`], h.pool_label || ""));
   }
-  return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span><span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>
+  return `<div class="card" id="res-sec" style="margin-top:10px"><div class="row"><span class="hd">资源</span>${helpTip("p_resources")}<span class="sm mut hide-sm">整台主机的数字，含同机别的项目与 labmon 之外的进程</span><span class="sp"></span>
     <div class="seg">${[6, 24].map(v => `<button data-rw="${v}" class="${v === hrs ? "on" : ""}">${v} 小时</button>`).join("")}</div></div>
     ${out.length ? out.join("") : `<div class="sm mut" style="margin-top:8px">当前可用算力范围内暂无活跃主机。</div>`}</div>`;
 }

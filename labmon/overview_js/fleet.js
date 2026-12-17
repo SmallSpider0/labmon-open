@@ -1199,7 +1199,8 @@ function hostsScmTab() {
   const F = D.fleet, r = route();
   if (LIVE && ME && !ME.admin) {
     if (!F || F.error || !(F.servers.length + F.mine.length)) {
-      return `<div class="card">${hostsEmptyState("你名下当前没有持有的平台服务器", "可在「全部」查看已授权主机，或点右上角接入个人电脑/外部服务器。", [
+      return `<div class="card">${hostsEmptyState("你名下当前没有持有的平台服务器", "可在「全部」查看已授权主机，或直接接入个人电脑与外部服务器。", [
+        canAddHost() ? `<button type="button" class="btn pri mini-btn" data-drw="#/ext/new">+ 接入主机</button>` : "",
         `<a class="btn mini-btn" href="#/hosts">查看全部主机</a>`,
         D.disk?.df ? `<a class="btn mini-btn" href="#/disk">查看共享盘</a>` : "",
       ])}</div>`;
@@ -1258,7 +1259,7 @@ function hostsScmTab() {
     ${canOps() ? `<button class="btn" data-drw="${DH.renew()}" ${act} ${tip("选几台一起续租：只登录一次，逐台停旧作业、提交新作业、等运行，再 ssh 上去开保活")}>${icon("hourglass")}续租</button>` : opsNote()}
     ${grabOpsLink()}
     ${scmMoreMenu()}</div>
-    ${pools.map(poolGroup).join("") || hostsEmptyState("[fleet] 里还没有服务器")} ${fLegend()}</div>`;
+    ${pools.map(poolGroup).join("") || hostsEmptyState("当前还没有登记的平台服务器")} ${fLegend()}</div>`;
   s += unlistedCard();
   if (F.unknown.length) s += `<div class="card"><div class="chd"><b>未识别的 GPU 进程</b><span class="sm mut">显卡上有这些进程，但在这台的容器里找不到（多半是同一宿主机上别的容器在用这张卡）</span></div><div class="scroll"><table>
     <tr><th>服务器</th><th>负载</th><th class="r">显存</th><th>目录</th></tr>${F.unknown.map(w => `<tr class="link" tabindex="0" data-drw="${esc(DH.srv(w.id))}"><td class="nw"><b>${esc(w.holder)}</b> <span class="mut sm">${esc(w.id)}</span></td>
@@ -1808,7 +1809,7 @@ function srvDrawer(id) {
     ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
     ["上次探测", x.last ? `<span ${tip(isManagedScmSrv(x) ? "worker 最近一次写状态的时刻（常驻主机每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span ${x.platform_fault || x.platform_stopped ? 'class="mut"' : 'style="color:var(--bad)"'}>${esc(x.error)}</span>` : ""}` : "还没探过"],
     ["保活守护", `${esc(guardText(x))}${wk || selfView ? "" : ` <a href="${DH.auto()}">设置</a>`}`]);
-  if (x.mine) kv.push(["调度接入", "已在主机清单 [[hosts]] 单独配置"]);
+  if (x.mine) kv.push(["调度接入", "已在常驻调度主机清单中单独配置"]);
   else if (x.manage) kv.push(["调度接入", `<span class="row wrap" style="gap:6px;align-items:center"><span>${esc(x.manage.why)}</span>${managePop(x, "drw")}${fleetDemotePop(x.id, {where: "srv", showPoolLink: true, showWhy: true})}</span>`]);
   const manNote = (MAN.id === id && MAN.where === "drw" ? (MAN.msg ? `<div class="rn-state">${esc(MAN.msg)}</div>` : MAN.err && !popIs("fman-drw", id) ? `<div class="rn-err">${esc(MAN.err)}</div>` : "") : "")
     + fleetDemoteFeedback(id, "srv");
