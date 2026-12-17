@@ -19,6 +19,9 @@ declare global {
   function closeDrw(): void;
   function accLoad(k: string): Promise<void>;
   function accClearSensitive(): void;
+  function accGoogleEmail(): string;
+  function accSaveGoogleEmail(rawEmail: string | null, opts?: {msgKey?: string; errKey?: string; allowEmptyClearHint?: boolean; onSuccess?: (j: any) => void}): Promise<boolean>;
+  function accLine(k: string): string;
   let DKEY: string | null;
   let MORE: boolean;
   let PROJ_POP: boolean;
@@ -165,6 +168,9 @@ declare global {
   function colabSyncInvitationsFromSnap(prevSnapCount?: number | null): void;
   function colabEnsureLive(force?: boolean): Promise<void>;
   function colabInvAcceptSubmit(pid: string, iid: string): Promise<void>;
+  function colabGuideEmailInput(el: HTMLInputElement): void;
+  function colabGuideEmailSave(scopeKey: string, inputEl?: HTMLInputElement | null): Promise<boolean>;
+  function colabPoolAct(act: string, d?: Record<string, any>): Promise<any>;
   function colabInviteLockedBadges(st: any): Record<string, string>;
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;

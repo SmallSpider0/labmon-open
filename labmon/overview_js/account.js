@@ -40,6 +40,64 @@ const accLan = () => ME?.entry === "lan";
 // 账号列表读不了的那句：公网入口的提示不标红、不给重试
 const accErr = (e, retry = true) => !e ? "" : e === ACC_LAN ? `<p class="sm mut">${esc(e)}</p>`
   : `<p class="rn-err">${esc(e)}${retry ? ' <button class="lnk" data-acc="reload">重试</button>' : ""}</p>`;
+/** 读取当前登录用户已知 Google 邮箱（在线读 ACC.googleEmail，离线预览读 D._google_email；全站唯一实现）。 */
+function accGoogleEmail() {
+  if (LIVE) {
+    return (ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email)
+      ? String(ACC.googleEmail.google_email).trim()
+      : "";
+  }
+  return typeof D?._google_email === "string" ? D._google_email.trim() : "";
+}
+/**
+ * 保存或清空本人 Google 邮箱（POST /api/account/google-email，全站唯一实现，供 #/me 与 #/colab 就地表单共用）。
+ * @param {string | null} rawEmail 传入 null 表示清空；传入字符串表示设置或修改
+ * @param {{msgKey?: string, errKey?: string, allowEmptyClearHint?: boolean, onSuccess?: (j: any) => void}} [opts]
+ */
+async function accSaveGoogleEmail(rawEmail, opts = {}) {
+  const msgKey = opts.msgKey || "gemail";
+  const errKey = opts.errKey || (POP ? "pop" : msgKey);
+  if (!LIVE || !ME?.account) {
+    ACC.err = {k: errKey, m: "离线预览或未登录状态为只读，请登录后在线保存 Google 邮箱"};
+    render(false);
+    return false;
+  }
+  if (ACC.busy) return false;
+  const isClear = rawEmail === null;
+  let payload = null;
+  if (!isClear) {
+    const raw = String(rawEmail ?? "").trim();
+    if (!raw) {
+      const hasCur = !!accGoogleEmail();
+      ACC.err = {
+        k: errKey,
+        m: opts.allowEmptyClearHint && hasCur
+          ? "请填写新的 Google 邮箱；如需清空，请点右侧「清空」按钮确认"
+          : "请填写有效的 Google 邮箱",
+      };
+      render(false);
+      return false;
+    }
+    payload = raw;
+  }
+  let saved = false;
+  await accPost("account/google-email", {google_email: payload}, msgKey, "googleEmail", j => {
+    saved = true;
+    ACC.googleEmail = {google_email: j.google_email || null, revision: Number(j.revision || 0)};
+    ACC.googleEmailUser = ME?.name || null;
+    const aff = Number(j.affected_pools || 0);
+    ACC.msg = {
+      k: msgKey,
+      m: isClear
+        ? (aff > 0 ? `已清空 Google 邮箱，正在撤销 ${aff} 个 Colab 池的托管共享（算力资格与历史文件保留）` : "已清空 Google 邮箱")
+        : (aff > 0 ? `已保存 Google 邮箱，正在同步更新 ${aff} 个 Colab 池的目录共享` : "已保存 Google 邮箱"),
+    };
+    if (typeof colabEnsureLive === "function") colabEnsureLive(true);
+    opts.onSuccess?.(j);
+    poll();
+  });
+  return saved;
+}
 function accSyncGoogleEmailInputs(ge) {
   if (!ge || !POP) return;
   if ((POP.k === "colab-inv-accept" || POP.k === "acc-gemail") && !POP.touched) {
@@ -199,7 +257,7 @@ async function accAct(act, d = {}) {
   if (act === "reload") return accLoad("users");
   if (act === "gemail-reload") return accLoad("googleEmail");
   if (act === "open-gemail") {
-    const curGe = (ACC.googleEmailUser === ME?.name ? ACC.googleEmail?.google_email : "") || "";
+    const curGe = accGoogleEmail();
     popToggle("acc-gemail", ME.name, {route: location.hash, trigger: "open-gemail", draft: {ge: curGe}});
     ACC.show = ACC.err = ACC.msg = null;
     FFOCUS = POP ? "acge" : "open-gemail";
@@ -208,30 +266,11 @@ async function accAct(act, d = {}) {
   if (act === "gemail" && popIs("acc-gemail", ME.name)) {
     document.activeElement?.blur();
     const raw = String(POP.draft?.ge ?? v("acge")).trim();
-    if (!raw) {
-      const hasCur = !!(ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email);
-      ACC.err = {k: "pop", m: hasCur ? "请填写新的 Google 邮箱；如需清空，请点右侧「清空」按钮确认" : "请填写有效的 Google 邮箱"};
-      return render(false);
-    }
-    return accPost("account/google-email", {google_email: raw}, "gemail", "googleEmail", j => {
-      ACC.googleEmail = {google_email: j.google_email || null, revision: Number(j.revision || 0)};
-      ACC.googleEmailUser = ME?.name || null;
-      const aff = Number(j.affected_pools || 0);
-      ACC.msg = {k: "gemail", m: aff > 0 ? `已保存 Google 邮箱，正在同步更新 ${aff} 个 Colab 池的目录共享` : "已保存 Google 邮箱"};
-      if (typeof colabEnsureLive === "function") colabEnsureLive(true);
-      poll();
-    });
+    return accSaveGoogleEmail(raw, {msgKey: "gemail", errKey: "pop", allowEmptyClearHint: true});
   }
   if (act === "gemail-rm") { popToggle("acc-gemailrm", ME.name); ACC.err = null; return render(false); }
   if (act === "gemail-rmgo" && popIs("acc-gemailrm", ME.name)) {
-    return accPost("account/google-email", {google_email: null}, "gemail", "googleEmail", j => {
-      ACC.googleEmail = {google_email: null, revision: Number(j.revision || 0)};
-      ACC.googleEmailUser = ME?.name || null;
-      const aff = Number(j.affected_pools || 0);
-      ACC.msg = {k: "gemail", m: aff > 0 ? `已清空 Google 邮箱，正在撤销 ${aff} 个 Colab 池的托管共享（算力资格与历史文件保留）` : "已清空 Google 邮箱"};
-      if (typeof colabEnsureLive === "function") colabEnsureLive(true);
-      poll();
-    });
+    return accSaveGoogleEmail(null, {msgKey: "gemail", errKey: "pop"});
   }
   if (act === "open-onboard") {
     popToggle("acc-onboard", n, {route: location.hash, trigger: "open-onboard",

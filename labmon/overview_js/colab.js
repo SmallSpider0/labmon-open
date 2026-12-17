@@ -20,6 +20,10 @@ const COLAB_GRAB_BUSY = {};    // pid -> 正在执行主卡抢卡写操作
 let COLAB_GRAB_CLOCK = null;
 /** @type {{user: string | null, invitations: any[] | null, myDriveByPool: Record<string, any>, loading: boolean, loaded: boolean, err: string | null, at: number, reqId: number, busyKey: string | null, snapCount: number | null}} */
 const COLAB_LIVE = {user: null, invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null, snapCount: null};
+/** 零池双路径引导卡当前展开的角色（null=默认收起，"member"|"owner"=展开对应分步骤清单）。 @type {"member" | "owner" | null} */
+let COLAB_GUIDE_ROLE = null;
+/** 就地 Google 邮箱微表单状态（供零池引导卡与池内成员清单共用，退登/切号随 colabClearSensitive 清空）。 @type {{editingKey: string | null, drafts: Record<string, string>, touched: Record<string, boolean>}} */
+const COLAB_GE_INLINE = {editingKey: null, drafts: {}, touched: {}};
 
 // Colab Drive 共享与体检白名单错误码唯一中文映射（严禁渲染底层异常或 OAuth 原文）
 const COLAB_DRIVE_ERROR_TEXT = {
@@ -199,6 +203,10 @@ function colabClearSensitive() {
   COLAB_LIVE.at = 0;
   COLAB_LIVE.busyKey = null;
   COLAB_LIVE.snapCount = null;
+  COLAB_GUIDE_ROLE = null;
+  COLAB_GE_INLINE.editingKey = null;
+  COLAB_GE_INLINE.drafts = {};
+  COLAB_GE_INLINE.touched = {};
   if (typeof CED !== "undefined" && CED) colabEditLeave();
   if (typeof CGRAB !== "undefined" && CGRAB) colabGrabLeave();
   for (const k of Object.keys(COLAB_SER)) delete COLAB_SER[k];
@@ -2545,7 +2553,7 @@ function colabOwnerManualFold(pid, opts = {}) {
   const debugLine = opts.includeDebug
     ? `<div class="sm mut" style="margin-top:8px">前台调试运行：</div><div class="storage-note-cmd" style="margin-top:4px"><code>${esc(`labmon colab host run --pool ${pid}`)}</code><button type="button" class="btn mini-btn" data-copy="${esc(`labmon colab host run --pool ${pid}`)}">复制调试命令</button></div>`
     : "";
-  const cls = opts.cls ? `dfold colab-manual-fold ${opts.cls}` : "dfold colab-manual-fold";
+  const cls = opts.cls ? `dfold ${opts.cls}` : "dfold colab-manual-fold";
   return `<details class="${cls}"${opts.open ? " open" : ""}>
     <summary class="sm mut">${esc(opts.summary || "不用 AI，手动命令")}</summary>
     <div class="colab-manual-body">
@@ -2743,62 +2751,335 @@ function colabMemberHasActivity(p, liveEntries) {
 }
 
 /**
- * 零池空态（或仅剩后端预建未激活空壳个人池时）双角色分流引导卡：
- * 单层白卡 + 两列等高细线分隔，零盒套盒、零虚线框、零多余药丸、零无关 SSH 声明。
+ * Colab 上手分步骤列表唯一渲染器（复用首页同款 .ob-mark / .colab-ob-list / .colab-ob-step，供零池展开清单、池主 4 步清单与成员 3 步清单共用）。
+ * @param {Array<{n: number, ok?: boolean, locked?: boolean, title: string, desc: string, acts?: string, extra?: string, badge?: {cls: string, text: string} | null}>} steps
+ */
+function colabRenderSteps(steps) {
+  const rowsHtml = steps.map(s => {
+    const tagHtml = !s.ok && s.badge && s.badge.cls === "b-warn"
+      ? `<span class="colab-step-warn sm">${esc(s.badge.text)}</span>`
+      : (!s.ok && s.badge && s.badge.cls === "b-acc"
+        ? `<span class="badge b-acc tag-sm">${esc(s.badge.text)}</span>`
+        : "");
+    return `<div class="colab-ob-step${s.ok ? " done" : ""}${s.locked ? " locked" : ""}" data-colab-step="${s.n}">
+    <span class="ob-mark" aria-hidden="true">${s.ok ? "✓" : s.n}</span>
+    <div class="colab-ob-body">
+      <div class="colab-ob-title"><b>${esc(s.title)}</b>${tagHtml}</div>
+      <div class="colab-ob-desc sm mut">${s.desc}</div>
+    </div>
+    ${s.acts ? `<div class="colab-ob-acts">${s.acts}</div>` : ""}
+    ${s.extra || ""}
+  </div>`;
+  }).join("");
+  return `<div class="colab-ob-list">${rowsHtml}</div>`;
+}
+
+/** 生成就地 Google 邮箱输入框 DOM id。 @param {string} scopeKey */
+function colabGeInputId(scopeKey) {
+  return `colab-ge-in-${String(scopeKey || "guide").replace(/[^a-zA-Z0-9_-]+/g, "-")}`;
+}
+
+/**
+ * 唯一就地填写/修改本人 Google 邮箱微表单（复用 account.js 的 accGoogleEmail / accSaveGoogleEmail，
+ * 供零池引导卡成员步骤 1、池内成员清单与目录提示条共用，不再硬跳 #/me）。
+ * @param {string} scopeKey
+ * @param {{forceEdit?: boolean, placeholder?: string, saveLabel?: string, boundText?: string, needEmailPid?: string}} [opts]
+ */
+function colabInlineGoogleEmail(scopeKey, opts = {}) {
+  const knownGe = typeof accGoogleEmail === "function" ? accGoogleEmail() : "";
+  const canWrite = !!(LIVE && ME?.account);
+  const busy = !!(typeof ACC !== "undefined" && ACC.busy);
+  const isEditing = !knownGe || !!opts.forceEdit || COLAB_GE_INLINE.editingKey === scopeKey;
+  const msgKey = `colab-ge:${scopeKey}`;
+  const lineHtml = typeof accLine === "function" ? accLine(msgKey) : "";
+  const loadErr = typeof ACC !== "undefined" && ACC.loadError?.googleEmail
+    ? `<div class="rn-err">${esc(ACC.loadError.googleEmail)} <button type="button" class="lnk" data-acc="gemail-reload">重试</button></div>`
+    : "";
+  const needAttr = opts.needEmailPid ? ` data-colab-need-email="${esc(opts.needEmailPid)}"` : "";
+  if (knownGe && !isEditing) {
+    return `<div class="colab-ge-wrap" data-colab-ge-box="${esc(scopeKey)}" data-colab-ge-state="bound"${needAttr}>
+      <div class="colab-ge-bound">
+        <span class="colab-ge-pill"><span class="colab-ge-dot" aria-hidden="true"></span>已绑定 <code class="sm">${esc(knownGe)}</code></span>
+        ${opts.boundText ? `<span class="sm mut">${esc(opts.boundText)}</span>` : ""}
+        <button type="button" class="btn mini-btn" data-cp-act="ge-edit" data-ge-key="${esc(scopeKey)}"${!canWrite || busy ? " disabled" : ""}${!canWrite ? ` ${tip("离线预览为只读，在线看板可直接修改")}` : ""}>修改</button>
+      </div>
+      ${lineHtml}
+    </div>`;
+  }
+  const draftVal = COLAB_GE_INLINE.touched[scopeKey]
+    ? (COLAB_GE_INLINE.drafts[scopeKey] ?? "")
+    : (COLAB_GE_INLINE.drafts[scopeKey] ?? knownGe ?? "");
+  const inputId = colabGeInputId(scopeKey);
+  const cancelBtn = knownGe && !opts.forceEdit
+    ? `<button type="button" class="btn mini-btn" data-cp-act="ge-cancel" data-ge-key="${esc(scopeKey)}"${busy ? " disabled" : ""}>取消</button>`
+    : "";
+  const roHint = !canWrite ? `<div class="sm mut colab-ge-ro">离线预览为只读，在线看板可直接保存。</div>` : "";
+  return `<div class="colab-ge-wrap" data-colab-ge-box="${esc(scopeKey)}" data-colab-ge-state="edit"${needAttr}>
+    <div class="colab-ge-form">
+      <input class="ain colab-ge-in" id="${esc(inputId)}" type="email" inputmode="email" autocomplete="email"
+        data-colab-ge-in="${esc(scopeKey)}" value="${esc(draftVal)}"
+        placeholder="${esc(opts.placeholder || "name@gmail.com")}"
+        aria-label="Google 邮箱"${!canWrite || busy ? " disabled" : ""}>
+      <button type="button" class="btn pri mini-btn colab-ge-save" data-cp-act="ge-save" data-ge-key="${esc(scopeKey)}"${!canWrite || busy ? " disabled" : ""}${!canWrite ? ` ${tip("离线预览为只读，在线看板可直接保存")}` : ""}>${busy ? "保存中…" : esc(opts.saveLabel || "保存邮箱")}</button>
+      ${cancelBtn}
+    </div>
+    ${roHint}${loadErr}${lineHtml}
+  </div>`;
+}
+
+/** 记录就地 Google 邮箱输入草稿（输入时不强制重绘以免打断输入法）。 @param {HTMLInputElement} el */
+function colabGuideEmailInput(el) {
+  const k = el?.dataset?.colabGeIn;
+  if (!k) return;
+  COLAB_GE_INLINE.drafts[k] = el.value;
+  COLAB_GE_INLINE.touched[k] = true;
+  if (typeof ACC !== "undefined" && ACC.err?.k === `colab-ge:${k}`) ACC.err = null;
+}
+
+/** 提交就地 Google 邮箱表单（唯一委托 accSaveGoogleEmail）。 @param {string} scopeKey @param {HTMLInputElement | null} [inputEl] */
+async function colabGuideEmailSave(scopeKey, inputEl = null) {
+  const k = String(scopeKey || "guide");
+  const el = inputEl || /** @type {HTMLInputElement | null} */ (document.getElementById(colabGeInputId(k)));
+  const raw = String(COLAB_GE_INLINE.touched[k] ? (COLAB_GE_INLINE.drafts[k] ?? "") : (el?.value ?? COLAB_GE_INLINE.drafts[k] ?? "")).trim();
+  if (typeof accSaveGoogleEmail !== "function") return false;
+  return accSaveGoogleEmail(raw, {
+    msgKey: `colab-ge:${k}`,
+    errKey: `colab-ge:${k}`,
+    onSuccess: () => {
+      if (COLAB_GE_INLINE.editingKey === k) COLAB_GE_INLINE.editingKey = null;
+      delete COLAB_GE_INLINE.drafts[k];
+      delete COLAB_GE_INLINE.touched[k];
+    },
+  });
+}
+
+/**
+ * 池主 4 步实时打勾清单步骤构造唯一实现（零池引导卡展开与池内上手清单同源）。
+ * @param {string} pid
+ * @param {any} p
+ * @param {{liveEntries?: Array<{host: any, wc: any, id: string}>, isEmptyGuide?: boolean}} [opts]
+ */
+function colabOwnerSteps(pid, p, opts = {}) {
+  const isEmptyGuide = !!opts.isEmptyGuide;
+  const liveEntries = opts.liveEntries || [];
+  const ds = p ? colabDriveSetupMeta(p) : {known: false, ready: false, syncProtocol: null, autoSyncReady: false, label: ""};
+  const step1Ok = isEmptyGuide ? !!p : !p?._legacy_fallback;
+  const step2Ok = !isEmptyGuide && !!p?.provider_online;
+  const step3Ok = !isEmptyGuide && (ds.known ? (ds.autoSyncReady || (ds.ready && ds.syncProtocol !== 1)) : step2Ok);
+  const step4Ok = !isEmptyGuide && colabPoolHasActivity(p, liveEntries);
+
+  const ownerPrompt = colabOwnerOnboardPrompt(pid, p);
+  const previewFold = `<details class="dfold colab-lite-fold">
+    <summary class="sm mut">预览指令</summary>
+    <div class="colab-lite-body">
+      <p class="sm mut colab-lite-safe">指令不含令牌与账号凭据。</p>
+      <pre class="account-ai-pre">${esc(ownerPrompt)}</pre>
+    </div>
+  </details>`;
+  const manualFold = colabOwnerManualFold(pid, {summary: "不用 AI，手动命令", cls: "colab-lite-fold"});
+
+  const s1Desc = isEmptyGuide
+    ? (p
+        ? `已预建个人池 <code>${esc(pid)}</code>，接通本机供给端后自动激活，可随时在「设置」调整卡型顺位与上限。`
+        : `个人池 <code>${esc(pid)}</code> 将在接通本机供给端后自动创建并激活，无需手动建池。`)
+    : `已创建 <code>${esc(pid)}</code>，可随时在「设置」调整卡型顺位与上限。`;
+
+  const s2Label = isEmptyGuide ? "复制给 AI 自动接入" : "复制给 AI 自动配好";
+  const s2Acts = step2Ok
+    ? ""
+    : `<button type="button" class="btn pri mini-btn" data-copy="${esc(ownerPrompt)}">${s2Label}</button>`;
+  const s2Extra = step2Ok
+    ? ""
+    : `<div class="colab-ob-extra"><div class="colab-role-links">${previewFold}${manualFold}</div></div>`;
+
+  const s3Locked = isEmptyGuide || (!step2Ok && !step3Ok);
+  const s3SyncOnly = !isEmptyGuide && step2Ok && ds.ready && ds.syncProtocol === 1 && !ds.autoSyncReady;
+  const s3Badge = step3Ok ? {cls: "b-ok", text: "已完成"}
+    : s3SyncOnly ? {cls: "b-warn", text: "自动同步待配置"}
+    : {cls: "b-mute", text: "待完成"};
+  const s3Desc = step3Ok
+    ? (ds.autoSyncReady ? "云盘自动同步已就绪，开跑前自动拉输入，结束后自动回传产物与日志。" : "云盘目录共享已就绪。")
+    : s3Locked
+      ? "接通本机供给端后即可一键体检云盘共享与自动同步（未配好也不影响先排队跑实验）。"
+      : `${ds.ready ? "本机目录共享已就绪；补齐独立云盘同步授权后可开启全自动同步。" : (ds.label || "检查本机云盘共享配置。")} 算力排队不受影响。`;
+  const drivePrompt = !isEmptyGuide && p ? colabOwnerDrivePrompt(pid, p) : "";
+  const s3Acts = step3Ok || s3Locked
+    ? ""
+    : `<button type="button" class="btn pri mini-btn" data-copy="${esc(drivePrompt)}" data-colab-drive-ai="${esc(pid)}">复制给 AI 自动处理</button>`;
+  const s3Extra = step3Ok || s3Locked
+    ? ""
+    : `<div class="colab-ob-extra">${colabDriveManualFold(pid, ds)}</div>`;
+
+  const s4Locked = isEmptyGuide;
+  const pushNeed = !isEmptyGuide && colabIsShared(p) && isPushConfigured((typeof ACC !== "undefined" && ACC.me) || ME) === false;
+  const s4Desc = step4Ok
+    ? (pushNeed ? "已投入使用；建议顺手配好手机推送，掉线或异常时第一时间提醒。" : "池已投入使用。")
+    : (isEmptyGuide
+        ? "激活池后向本池提交第一条实验任务，或在「设置」里邀请队友一起共享使用。"
+        : "向本池提交第一条实验任务，或在「设置」里邀请队友一起共享使用。");
+  const s4Acts = isEmptyGuide
+    ? ""
+    : (step4Ok
+        ? (pushNeed ? `<a class="btn mini-btn" href="#/me/push">配手机推送</a>` : "")
+        : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">邀请队友</button>`);
+
+  const steps = [
+    {n: 1, ok: step1Ok, title: "启用个人 Colab 池", desc: s1Desc, acts: "", extra: "", badge: null},
+    {n: 2, ok: step2Ok, title: "接通本机供给端", desc: step2Ok ? "本机供给端已在线，有任务时自动开卡并防休眠。" : "复制提示词发给 AI，自动完成安装、Google 登录与常驻守护（Google 凭据只留本机）。", acts: s2Acts, extra: s2Extra, badge: null},
+    {n: 3, ok: step3Ok, locked: s3Locked, title: "云盘共享与自动同步就绪", desc: esc(s3Desc), acts: s3Acts, extra: s3Extra, badge: s3Badge},
+    {n: 4, ok: step4Ok, locked: s4Locked, title: "跑第一条实验或邀队友", desc: esc(s4Desc), acts: s4Acts, extra: "", badge: null},
+  ];
+  const doneN = steps.filter(s => s.ok).length;
+  return {steps, doneN, allDone: step1Ok && step2Ok && step3Ok && step4Ok};
+}
+
+/**
+ * 零池空态（或仅剩后端预建未激活空壳个人池时）双路径选项卡引导：
+ * 上方两张对称选项卡片，点击任一张在下方平滑放大展开对应角色分步骤实时打勾清单；
+ * 若已有待接受邀请（invCnt > 0），默认保持紧凑收起不与顶部邀请卡抢焦点，点开成员路径也不重复渲染填邮箱框。
  * @param {string} pid
  * @param {any} [shellPool]
  */
 function colabEmptyGuide(pid, shellPool = null) {
   const invCnt = colabInvitationCount();
-  const prompt = colabOwnerOnboardPrompt(pid, shellPool);
-  const knownGe = LIVE
-    ? ((typeof ACC !== "undefined" && ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email)
-        ? String(ACC.googleEmail.google_email).trim()
-        : "")
-    : (typeof D?._google_email === "string" && D._google_email.trim() ? D._google_email.trim() : "");
-  const memberFoot = invCnt > 0
-    ? `<div class="colab-role-status sm">已有 <b>${invCnt}</b> 份待接受邀请，点上方「接受邀请」即可加入。</div>`
-    : knownGe
-      ? `<div class="colab-role-status sm mut">已绑定 <code class="sm">${esc(knownGe)}</code>，等池主邀请即可。</div>`
-      : `<div class="colab-role-acts"><a class="btn mini-btn" href="#/me">去填 Google 邮箱</a></div>`;
-  const previewFold = `<details class="dfold colab-lite-fold">
-    <summary class="sm mut">预览指令</summary>
-    <div class="colab-lite-body">
-      <p class="sm mut colab-lite-safe">指令不含令牌与账号凭据。</p>
-      <pre class="account-ai-pre">${esc(prompt)}</pre>
-    </div>
-  </details>`;
-  const manualFold = colabOwnerManualFold(pid, {summary: "不用 AI，手动命令", cls: "colab-lite-fold"});
-  return `<section class="card colab-empty-guide" data-colab-empty-guide="1" data-colab-onboard="${esc(pid)}">
+  const knownGe = typeof accGoogleEmail === "function" ? accGoogleEmail() : "";
+  const activeRole = COLAB_GUIDE_ROLE === "member" || COLAB_GUIDE_ROLE === "owner" ? COLAB_GUIDE_ROLE : null;
+  const memOpen = activeRole === "member";
+  const ownOpen = activeRole === "owner";
+
+  const memMeta = invCnt > 0
+    ? `<span class="badge b-acc tag-sm">有 ${invCnt} 份邀请待接受</span>`
+    : (knownGe
+        ? `<span class="colab-role-meta sm num is-ok">3 步 · 已完成 1 / 3</span>`
+        : `<span class="colab-role-meta sm">3 步 · 免安装</span>`);
+  const ownMeta = `<span class="colab-role-meta sm">4 步 · 本机供给</span>`;
+
+  const memHint = invCnt > 0
+    ? `已有 ${invCnt} 份待接受邀请`
+    : (knownGe ? `已绑 ${knownGe}` : "第 1 步：绑定 Google 邮箱");
+  const ownHint = shellPool ? `已预建 ${pid}，待连供给端` : `池 ID：${pid}`;
+
+  let panelHtml = "";
+  if (activeRole === "member") {
+    const step1Ok = !!knownGe;
+    const memSteps = [
+      {
+        n: 1,
+        ok: step1Ok,
+        title: "绑定 Google 邮箱",
+        desc: step1Ok
+          ? (invCnt > 0 ? "已绑定本人 Google 邮箱，接受上方邀请时会自动预填。" : "已绑定本人 Google 邮箱，入池后将自动创建并共享你的个人云盘目录。")
+          : (invCnt > 0
+              ? `你已有 <b>${invCnt}</b> 份待接受邀请，点上方「接受邀请」填入 Google 邮箱即可一步完成绑定并加入。`
+              : "填写本人 Google 邮箱，用于入池后自动接收个人云盘目录共享（随时可修改）。"),
+        acts: !step1Ok && invCnt > 0
+          ? `<button type="button" class="btn pri mini-btn" data-cp-act="focus-invites">去上方接受邀请 ↑</button>`
+          : "",
+        extra: (invCnt === 0 || step1Ok)
+          ? `<div class="colab-ob-extra">${colabInlineGoogleEmail("guide", {boundText: invCnt > 0 ? "接受邀请时自动预填" : "等待池主邀请即可"})}</div>`
+          : "",
+      },
+      {
+        n: 2,
+        ok: false,
+        title: "接受池主邀请",
+        badge: invCnt > 0 ? {cls: "b-acc", text: `${invCnt} 份待接受`} : null,
+        desc: invCnt > 0
+          ? (step1Ok
+              ? `你已有 <b>${invCnt}</b> 份待接受邀请，点上方「接受邀请」即可加入并自动共享个人目录。`
+              : "在页面顶部「待接受的 Colab 池邀请」点「接受邀请」并确认邮箱，即可立即获得算力资格。")
+          : "告知池主你的看板账号名，请这人在池「设置」里邀请你；收到邀请后会出现在本页顶部。",
+        acts: invCnt > 0 && step1Ok
+          ? `<button type="button" class="btn pri mini-btn" data-cp-act="focus-invites">去上方接受邀请 ↑</button>`
+          : "",
+      },
+      {
+        n: 3,
+        ok: false,
+        locked: true,
+        title: "用 AI 排队跑实验",
+        desc: "入池后本页自动切到对应 Colab 池卡片，复制一句给实验 AI 即可自动发现本池、排队跑实验并取回云盘结果。",
+      },
+    ];
+    const doneN = memSteps.filter(s => s.ok).length;
+    panelHtml = `<div class="colab-guide-panel" data-colab-guide-panel="member">
+      <div class="chd wrap colab-guide-panel-hd">
+        <span class="colab-guide-panel-ico" aria-hidden="true">${icon("users")}</span>
+        <b class="colab-guide-panel-title">用别人共享的 Colab</b>
+        <span class="sm mut num">${doneN} / 3</span>
+        <span class="sp"></span>
+        <span class="sm mut colab-guide-panel-hint">入池后自动切入池卡继续打勾</span>
+        <button type="button" class="btn mini-btn" data-cp-act="guide-role" data-role="none">收起</button>
+      </div>
+      ${colabRenderSteps(memSteps)}
+    </div>`;
+  } else if (activeRole === "owner") {
+    const own = colabOwnerSteps(pid, shellPool, {isEmptyGuide: true});
+    panelHtml = `<div class="colab-guide-panel" data-colab-guide-panel="owner">
+      <div class="chd wrap colab-guide-panel-hd">
+        <span class="colab-guide-panel-ico" aria-hidden="true">${icon("cloud")}</span>
+        <b class="colab-guide-panel-title">接入自己的 Colab</b>
+        <span class="sm mut num">${own.doneN} / 4</span>
+        <span class="sp"></span>
+        <span class="sm mut colab-guide-panel-hint">接通供给端后自动激活池卡</span>
+        <button type="button" class="btn mini-btn" data-cp-act="guide-role" data-role="none">收起</button>
+      </div>
+      ${colabRenderSteps(own.steps)}
+    </div>`;
+  }
+
+  return `<section class="card colab-empty-guide" data-colab-empty-guide="1" data-colab-onboard="${esc(pid)}" data-colab-guide-role="${esc(activeRole || "")}">
     <div class="chd wrap colab-empty-hd">
       <b>开始使用 Colab 池</b>${helpTip("colab_overview")}
+      <span class="sp"></span>
+      <span class="sm mut colab-empty-sub">选一种方式点开查看步骤（两种方式互不冲突）</span>
     </div>
     <div class="colab-role-grid">
-      <div class="colab-role-col" data-colab-role="member">
-        <div class="colab-role-head">
-          <div class="colab-role-title">用别人共享的 Colab</div>
-          <p class="sm mut colab-role-desc">让池主邀请你并确认 Google 邮箱即可排队跑实验，本机不用安装任何工具。</p>
-        </div>
-        <div class="colab-role-foot">${memberFoot}</div>
-      </div>
-      <div class="colab-role-col" data-colab-role="owner">
-        <div class="colab-role-head">
-          <div class="colab-role-title">接入自己的 Colab</div>
-          <p class="sm mut colab-role-desc">把本机 Google Colab 算力池接进看板，自己排队用或邀队友共享。</p>
-        </div>
-        <div class="colab-role-foot">
-          <div class="colab-role-acts">
-            <button type="button" class="btn pri mini-btn" data-copy="${esc(prompt)}">复制给 AI 自动接入</button>
-          </div>
-          <div class="colab-role-links">${previewFold}${manualFold}</div>
-        </div>
-      </div>
+      <button type="button" class="colab-role-card${memOpen ? " is-active" : ""}" data-colab-role="member" data-cp-act="guide-role" data-role="member" aria-expanded="${memOpen}">
+        <span class="colab-role-top">
+          <span class="colab-role-ico" aria-hidden="true">${icon("users")}</span>
+          ${memMeta}
+        </span>
+        <span class="colab-role-head">
+          <span class="colab-role-title">用别人共享的 Colab</span>
+          <span class="sm mut colab-role-desc">让池主邀请你并确认 Google 邮箱即可排队跑实验，本机不用安装任何工具。</span>
+        </span>
+        <ul class="colab-role-pts">
+          <li>就地填好 Google 邮箱即可等待邀请</li>
+          <li>个人云盘目录由池主供给端自动共享</li>
+          <li>适合直接使用队友共享池的成员</li>
+        </ul>
+        <span class="colab-role-cta">
+          <span class="sm mut colab-role-hint">${esc(memHint)}</span>
+          <span class="colab-role-act">${memOpen ? "收起步骤 ▴" : "展开步骤 ▾"}</span>
+        </span>
+      </button>
+      <button type="button" class="colab-role-card${ownOpen ? " is-active" : ""}" data-colab-role="owner" data-cp-act="guide-role" data-role="owner" aria-expanded="${ownOpen}">
+        <span class="colab-role-top">
+          <span class="colab-role-ico" aria-hidden="true">${icon("cloud")}</span>
+          ${ownMeta}
+        </span>
+        <span class="colab-role-head">
+          <span class="colab-role-title">接入自己的 Colab</span>
+          <span class="sm mut colab-role-desc">把自己的 Colab 算力池接进看板，自用排队或邀队友共享。</span>
+        </span>
+        <ul class="colab-role-pts">
+          <li>复制指令给 AI 装好本机常驻守护</li>
+          <li>Google 凭据只留本机，不上传看板</li>
+          <li>适合自用或邀队友共享的 Colab 池主</li>
+        </ul>
+        <span class="colab-role-cta">
+          <span class="sm mut colab-role-hint">${esc(ownHint)}</span>
+          <span class="colab-role-act">${ownOpen ? "收起步骤 ▴" : "展开步骤 ▾"}</span>
+        </span>
+      </button>
     </div>
+    ${panelHtml}
   </section>`;
 }
 
 /**
- * 池主实时打勾 4 步上手清单（复用首页 .ob-list/.ob-step，零新增后端接口，4 步全完自动收起）。
+ * 池主实时打勾 4 步上手清单（复用 colabOwnerSteps 与 colabRenderSteps，零新增后端接口，4 步全完自动收起）。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
  * @param {number} now
@@ -2808,82 +3089,21 @@ function colabOwnerChecklistSec(p, liveEntries, now) {
   const sm = colabSupplyMeta(p, now);
   // 正在展示离线风险/抢救/核对等高优告警横幅时，不抢占顶部空间
   if (sm.showBanner) return "";
-  const ds = colabDriveSetupMeta(p);
-  const step1Ok = !p._legacy_fallback;
-  const step2Ok = !!p.provider_online;
-  const step3Ok = ds.known ? (ds.autoSyncReady || (ds.ready && ds.syncProtocol !== 1)) : step2Ok;
-  const step4Ok = colabPoolHasActivity(p, liveEntries);
-  if (step1Ok && step2Ok && step3Ok && step4Ok) return "";
-
-  const doneN = [step1Ok, step2Ok, step3Ok, step4Ok].filter(Boolean).length;
   const pid = p.pool_id;
-  const ownerPrompt = colabOwnerOnboardPrompt(pid, p);
-  const drivePrompt = colabOwnerDrivePrompt(pid, p);
-
-  const s2Acts = step2Ok
-    ? ""
-    : `<button type="button" class="btn pri mini-btn" data-copy="${esc(ownerPrompt)}">复制给 AI 自动配好</button>`;
-  const s2Extra = step2Ok
-    ? ""
-    : `<div class="colab-ob-extra">${colabOwnerManualFold(pid)}</div>`;
-
-  const s3Locked = !step2Ok && !step3Ok;
-  const s3SyncOnly = step2Ok && ds.ready && ds.syncProtocol === 1 && !ds.autoSyncReady;
-  const s3Badge = step3Ok ? {cls: "b-ok", text: "已完成"}
-    : s3SyncOnly ? {cls: "b-warn", text: "自动同步待配置"}
-    : {cls: "b-mute", text: "待完成"};
-  const s3Desc = step3Ok
-    ? (ds.autoSyncReady ? "云盘自动同步已就绪，开跑前自动拉输入，结束后自动回传产物与日志。" : "云盘目录共享已就绪。")
-    : s3Locked
-      ? "接通本机供给端后即可一键体检云盘共享与自动同步（未配好也不影响先排队跑实验）。"
-      : `${ds.ready ? "本机目录共享已就绪；补齐独立云盘同步授权后可开启全自动同步。" : (ds.label || "检查本机云盘共享配置。")} 算力排队不受影响。`;
-  const s3Acts = step3Ok || s3Locked
-    ? ""
-    : `<button type="button" class="btn pri mini-btn" data-copy="${esc(drivePrompt)}" data-colab-drive-ai="${esc(pid)}">复制给 AI 自动处理</button>`;
-  const s3Extra = step3Ok || s3Locked
-    ? ""
-    : `<div class="colab-ob-extra">${colabDriveManualFold(pid, ds)}</div>`;
-
-  const pushNeed = colabIsShared(p) && isPushConfigured((typeof ACC !== "undefined" && ACC.me) || ME) === false;
-  const s4Desc = step4Ok
-    ? (pushNeed ? "已投入使用；建议顺手配好手机推送，掉线或异常时第一时间提醒。" : "池已投入使用。")
-    : "向本池提交第一条实验任务，或在「设置」里邀请队友一起共享使用。";
-  const s4Acts = step4Ok
-    ? (pushNeed ? `<a class="btn mini-btn" href="#/me/push">配手机推送</a>` : "")
-    : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">邀请队友</button>`;
-
-  const steps = [
-    {n: 1, ok: step1Ok, title: "启用个人 Colab 池", desc: `已创建 <code>${esc(pid)}</code>，可随时在「设置」调整卡型顺位与上限。`, acts: "", extra: "", badge: null},
-    {n: 2, ok: step2Ok, title: "接通本机供给端", desc: step2Ok ? "本机供给端已在线，有任务时自动开卡并防休眠。" : "复制提示词发给 AI，自动完成安装、Google 登录与常驻守护（Google 凭据只留本机）。", acts: s2Acts, extra: s2Extra, badge: null},
-    {n: 3, ok: step3Ok, locked: s3Locked, title: "云盘共享与自动同步就绪", desc: esc(s3Desc), acts: s3Acts, extra: s3Extra, badge: s3Badge},
-    {n: 4, ok: step4Ok, title: "跑第一条实验或邀队友", desc: esc(s4Desc), acts: s4Acts, extra: "", badge: null},
-  ];
-  const rowsHtml = steps.map(s => {
-    const warnTag = !s.ok && s.badge && s.badge.cls === "b-warn"
-      ? `<span class="colab-step-warn sm">${esc(s.badge.text)}</span>`
-      : "";
-    return `<div class="colab-ob-step${s.ok ? " done" : ""}${s.locked ? " locked" : ""}">
-    <span class="ob-mark" aria-hidden="true">${s.ok ? "✓" : s.n}</span>
-    <div class="colab-ob-body">
-      <div class="colab-ob-title"><b>${esc(s.title)}</b>${warnTag}</div>
-      <div class="colab-ob-desc sm mut">${s.desc}</div>
-      ${s.extra}
-    </div>
-    ${s.acts ? `<div class="colab-ob-acts">${s.acts}</div>` : ""}
-  </div>`;
-  }).join("");
+  const {steps, doneN, allDone} = colabOwnerSteps(pid, p, {liveEntries, isEmptyGuide: false});
+  if (allDone) return "";
   return `<div class="colab-onboard-box" data-colab-onboard="${esc(pid)}" data-colab-checklist="owner">
     <div class="chd wrap colab-onboard-hd">
       <b>池主上手进度</b>${helpTip("colab_overview")}<span class="sm mut num">进度 ${doneN} / 4</span>
       <span class="sp"></span>
       <span class="sm mut">全部完成后自动收起</span>
     </div>
-    <div class="colab-ob-list">${rowsHtml}</div>
+    ${colabRenderSteps(steps)}
   </div>`;
 }
 
 /**
- * 新入池成员极简 3 步上手清单（跑过首单且目录正常后自动收起，零新增后端接口）。
+ * 新入池成员极简 3 步上手清单（跑过首单且目录正常后自动收起，复用就地 Google 邮箱表单与唯一步骤渲染器）。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
  */
@@ -2903,14 +3123,21 @@ function colabMemberChecklistSec(p, liveEntries) {
   if (step1Ok && step2Ok && step3Ok) return "";
   const doneN = [step1Ok, step2Ok, step3Ok].filter(Boolean).length;
   const pid = p.pool_id;
+  const needFixEmail = dm?.state === "grant_failed" && dm?.errorCode === "recipient_invalid";
+  if ((!step1Ok || needFixEmail) && LIVE && ME?.account && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
+    accLoad("googleEmail");
+  }
 
   const s1Desc = step1Ok
     ? "已确认 Google 邮箱入池，当前可直接使用本池算力。"
     : "请先补充本人 Google 邮箱，才能自动创建并共享你的个人云盘目录。";
-  const s1Acts = step1Ok ? "" : `<a class="btn pri mini-btn" href="#/me" data-colab-need-email="${esc(pid)}">去填 Google 邮箱</a>`;
+  const s1Extra = step1Ok
+    ? ""
+    : `<div class="colab-ob-extra">${colabInlineGoogleEmail(`mem:${pid}`, {forceEdit: true, saveLabel: "保存邮箱", needEmailPid: pid})}</div>`;
 
   let s2Desc = "等待池主供给端自动共享个人云盘目录（算力可先排队）。";
   let s2Acts = "";
+  let s2Extra = "";
   if (dm) {
     if (step2Ok) {
       s2Desc = "个人共享目录已就绪，实验 AI 会自动发现目录并同步结果。";
@@ -2919,7 +3146,9 @@ function colabMemberChecklistSec(p, liveEntries) {
       }
     } else if (dm.state === "grant_failed") {
       s2Desc = dm.reason ? `目录共享失败：${dm.reason}` : "目录共享失败，请核对邮箱或联系池主重试。";
-      if (dm.errorCode === "recipient_invalid") s2Acts = `<a class="btn pri mini-btn" href="#/me">检查我的邮箱</a>`;
+      if (needFixEmail) {
+        s2Extra = `<div class="colab-ob-extra">${colabInlineGoogleEmail(`mem-fix:${pid}`, {forceEdit: true, saveLabel: "更新邮箱"})}</div>`;
+      }
     } else {
       s2Desc = dm.reason ? `${dm.text}（${dm.reason}）` : `${dm.text}，算力排队不受影响。`;
     }
@@ -2932,25 +3161,17 @@ function colabMemberChecklistSec(p, liveEntries) {
     : `<button type="button" class="btn ${step1Ok ? "pri " : ""}mini-btn" data-copy="${esc(colabMemberOnboardPrompt(p))}">复制给 AI 使用此池</button>`;
 
   const steps = [
-    {n: 1, ok: step1Ok, title: "确认 Google 邮箱入池", desc: esc(s1Desc), acts: s1Acts},
-    {n: 2, ok: step2Ok, title: "个人共享目录就绪", desc: esc(s2Desc), acts: s2Acts},
+    {n: 1, ok: step1Ok, title: "确认 Google 邮箱入池", desc: esc(s1Desc), acts: "", extra: s1Extra},
+    {n: 2, ok: step2Ok, title: "个人共享目录就绪", desc: esc(s2Desc), acts: s2Acts, extra: s2Extra},
     {n: 3, ok: step3Ok, title: "发给实验 AI 跑第一条实验", desc: esc(s3Desc), acts: s3Acts},
   ];
-  const rowsHtml = steps.map(s => `<div class="colab-ob-step${s.ok ? " done" : ""}">
-    <span class="ob-mark" aria-hidden="true">${s.ok ? "✓" : s.n}</span>
-    <div class="colab-ob-body">
-      <div class="colab-ob-title"><b>${esc(s.title)}</b></div>
-      <div class="colab-ob-desc sm mut">${s.desc}</div>
-    </div>
-    ${s.acts ? `<div class="colab-ob-acts">${s.acts}</div>` : ""}
-  </div>`).join("");
   return `<div class="colab-onboard-box" data-colab-checklist="member" data-colab-mydrive="${esc(pid)}" data-share-state="${esc(dm?.state || "")}">
     <div class="chd wrap colab-onboard-hd">
       <b>成员上手进度</b>${helpTip("colab_invite_drive")}<span class="sm mut num">进度 ${doneN} / 3</span>
       <span class="sp"></span>
       <span class="sm mut">跑过首单自动收起</span>
     </div>
-    <div class="colab-ob-list">${rowsHtml}</div>
+    ${colabRenderSteps(steps)}
   </div>`;
 }
 
@@ -3146,9 +3367,7 @@ function colabInvitationsSec() {
     : "";
   if (!list.length) return loadErr;
   const canAct = !LIVE || !!ME?.account;
-  const knownGe = (typeof ACC !== "undefined" && ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email)
-    ? String(ACC.googleEmail.google_email)
-    : "";
+  const knownGe = typeof accGoogleEmail === "function" ? accGoogleEmail() : "";
   const rows = list.map(inv => {
     const iid = String(inv.invite_id || "");
     const pid = String(inv.pool_id || "");
@@ -3216,9 +3435,9 @@ function colabMyDriveStrip(p) {
       actHtml = `<a class="btn mini-btn" href="${esc(dm.webViewLink)}" target="_blank" rel="noopener noreferrer" data-colab-drive-link="${esc(p.pool_id)}">打开 Drive ↗</a>`;
     }
   } else if (dm.needsEmail) {
-    actHtml = `<a class="btn mini-btn pri" href="#/me" data-colab-need-email="${esc(p.pool_id)}">去填 Google 邮箱</a>`;
+    actHtml = colabInlineGoogleEmail(`strip:${p.pool_id}`, {forceEdit: true, saveLabel: "保存邮箱", needEmailPid: p.pool_id});
   } else if (dm.state === "grant_failed" && dm.errorCode === "recipient_invalid") {
-    actHtml = `<a class="btn mini-btn pri" href="#/me">检查我的邮箱</a>`;
+    actHtml = colabInlineGoogleEmail(`strip-fix:${p.pool_id}`, {forceEdit: true, saveLabel: "更新邮箱"});
   }
   return `<div class="colab-mydrive-bar is-${dm.level}" data-colab-mydrive="${esc(p.pool_id)}" data-share-state="${esc(dm.state)}">
     <span class="colab-strip-lbl is-${dm.level} sm">${esc(dm.badge)}</span>
@@ -5063,6 +5282,39 @@ async function colabInvAcceptSubmit(pid, iid) {
  * @param {Record<string, any>} [d]
  */
 async function colabPoolAct(act, d = {}) {
+  if (act === "guide-role") {
+    const r = d.role === "member" || d.role === "owner" ? d.role : null;
+    COLAB_GUIDE_ROLE = !r || COLAB_GUIDE_ROLE === r ? null : r;
+    render(false);
+    return;
+  }
+  if (act === "focus-invites") {
+    const sec = document.querySelector('[data-colab-inv-sec="1"]');
+    if (sec && typeof sec.scrollIntoView === "function") sec.scrollIntoView({behavior: "smooth", block: "nearest"});
+    return;
+  }
+  if (act === "ge-edit") {
+    const k = String(d.geKey || "guide");
+    COLAB_GE_INLINE.editingKey = k;
+    COLAB_GE_INLINE.drafts[k] = typeof accGoogleEmail === "function" ? accGoogleEmail() : "";
+    COLAB_GE_INLINE.touched[k] = false;
+    if (typeof ACC !== "undefined") { ACC.err = null; ACC.msg = null; }
+    FFOCUS = colabGeInputId(k);
+    render(false);
+    return;
+  }
+  if (act === "ge-cancel") {
+    const k = String(d.geKey || "guide");
+    if (COLAB_GE_INLINE.editingKey === k) COLAB_GE_INLINE.editingKey = null;
+    delete COLAB_GE_INLINE.drafts[k];
+    delete COLAB_GE_INLINE.touched[k];
+    if (typeof ACC !== "undefined" && ACC.err?.k === `colab-ge:${k}`) ACC.err = null;
+    render(false);
+    return;
+  }
+  if (act === "ge-save") {
+    return colabGuideEmailSave(String(d.geKey || "guide"));
+  }
   if (!LIVE) return;
   const pid = d.cpid || "";
   if (act === "inv-reload") {
@@ -5071,9 +5323,7 @@ async function colabPoolAct(act, d = {}) {
   if (act === "inv-accept-open") {
     if (!ME?.account || !d.iid) return;
     const iid = String(d.iid);
-    const knownGe = (typeof ACC !== "undefined" && ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email)
-      ? String(ACC.googleEmail.google_email)
-      : "";
+    const knownGe = typeof accGoogleEmail === "function" ? accGoogleEmail() : "";
     popToggle("colab-inv-accept", iid, {route: location.hash, pid, draft: {ge: knownGe}, touched: false, err: null});
     if (POP && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
       accLoad("googleEmail");

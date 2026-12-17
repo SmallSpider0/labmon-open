@@ -424,6 +424,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.cedf && e.target.type !== "checkbox") colabEditInput(e.target);
   if (e.target.dataset?.cedw) colabEditWeightInput(e.target, false);
   if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
+  if (e.target.dataset?.colabGeIn) colabGuideEmailInput(e.target);
   if (e.target.dataset?.sesstime) sessInput(e.target, "input");
   if (e.target.dataset?.pushf && POP?.k === "acc-push") pushDraftInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) {
@@ -529,6 +530,19 @@ document.addEventListener("keydown", e => {
     if (cf && typeof colabInvAcceptSubmit === "function") {
       e.preventDefault();
       colabInvAcceptSubmit(cf.dataset.cpid, cf.dataset.iid);
+      return;
+    }
+  }
+  if (e.target?.dataset?.colabGeIn) {
+    const k = e.target.dataset.colabGeIn;
+    if (e.key === "Enter" && !e.isComposing && typeof colabGuideEmailSave === "function") {
+      e.preventDefault();
+      colabGuideEmailSave(k, e.target);
+      return;
+    }
+    if (e.key === "Escape" && typeof colabPoolAct === "function") {
+      e.preventDefault();
+      colabPoolAct("ge-cancel", {geKey: k});
       return;
     }
   }

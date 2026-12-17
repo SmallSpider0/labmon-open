@@ -2949,26 +2949,88 @@ body.more-open { overflow: hidden; }
 .colab-ob-desc { margin-top: 1px; line-height: 1.45; overflow-wrap: anywhere; }
 .colab-ob-acts { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .colab-step-warn { color: var(--warn); font-weight: 600; }
-.colab-ob-extra { margin-top: 4px; }
-.colab-empty-guide { padding: 14px 18px 16px; }
-.colab-empty-hd { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
-.colab-role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
-.colab-role-col { display: flex; flex-direction: column; justify-content: space-between; gap: 14px; min-width: 0; }
-.colab-role-col:first-child { padding-right: 20px; }
-.colab-role-col + .colab-role-col { padding-left: 20px; border-left: 1px solid var(--line); }
+.colab-ob-extra { grid-column: 2 / -1; margin-top: 2px; min-width: 0; }
+.colab-empty-guide { padding: 16px 18px 18px; }
+.colab-empty-hd { margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); align-items: baseline; gap: 4px 8px; }
+.colab-empty-sub { line-height: 1.4; }
+.colab-role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
+.colab-role-card {
+  appearance: none; font: inherit; color: inherit; text-align: left;
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; width: 100%;
+  padding: 15px 16px 14px; border: 1px solid var(--line); border-radius: 10px;
+  background: color-mix(in srgb, var(--soft) 52%, var(--card));
+  cursor: pointer; transition: border-color .15s, background-color .15s, box-shadow .15s;
+}
+.colab-role-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.colab-role-card.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 4.5%, var(--card));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+@media (hover: hover) and (pointer: fine) {
+  .colab-role-card:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--card); }
+  .colab-role-card.is-active:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--card)); }
+}
+.colab-role-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.colab-role-ico {
+  width: 32px; height: 32px; border-radius: 8px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--card); border: 1px solid var(--line); color: var(--accent);
+}
+.colab-role-ico .ico { width: 17px; height: 17px; }
+.colab-role-card.is-active .colab-role-ico {
+  background: color-mix(in srgb, var(--accent) 14%, var(--card));
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+.colab-role-meta { color: var(--muted); white-space: nowrap; }
+.colab-role-meta.is-ok { color: var(--ok); font-weight: 500; }
 .colab-role-head { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.colab-role-title { font-size: 13.5px; font-weight: 600; color: var(--fg); line-height: 1.35; }
+.colab-role-title { font-size: 14.5px; font-weight: 600; color: var(--fg); line-height: 1.35; }
 .colab-role-desc { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
-.colab-role-foot { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.colab-role-status { line-height: 1.5; overflow-wrap: anywhere; }
-.colab-role-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.colab-role-links { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 14px; min-width: 0; }
-.colab-lite-fold { margin-top: 0; }
+.colab-role-pts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.colab-role-pts li { position: relative; padding-left: 13px; font-size: 12.5px; line-height: 1.45; color: var(--fg); opacity: .88; overflow-wrap: anywhere; }
+.colab-role-pts li::before { content: ""; position: absolute; left: 2px; top: 7px; width: 4px; height: 4px; border-radius: 50%; background: var(--faint); }
+.colab-role-card.is-active .colab-role-pts li::before { background: var(--accent); }
+.colab-role-cta {
+  margin-top: auto; padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+}
+.colab-role-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.colab-role-act { font-size: 12.5px; font-weight: 600; color: var(--accent); white-space: nowrap; flex: none; }
+@keyframes colabGuideIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+.colab-guide-panel { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); animation: colabGuideIn .16s ease-out; }
+@media (prefers-reduced-motion: reduce) { .colab-guide-panel { animation: none; } }
+.colab-guide-panel-hd { margin-bottom: 6px; align-items: center; gap: 4px 8px; }
+.colab-guide-panel-title { min-width: 0; }
+.colab-guide-panel-ico { display: inline-flex; align-items: center; color: var(--accent); flex: none; }
+.colab-guide-panel-ico .ico { width: 16px; height: 16px; }
+.colab-ge-wrap { min-width: 0; }
+.colab-ge-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; min-width: 0; }
+.colab-ge-in { flex: 1 1 210px; max-width: 300px; min-width: 0; min-height: 30px; padding: 3px 10px; font-size: 13px; }
+.colab-ge-save, .colab-ge-form .btn.mini-btn { min-height: 30px; }
+.colab-ge-bound { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; min-width: 0; }
+.colab-ge-pill {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 3px 10px; border-radius: 7px; font-size: 12.5px; color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 9%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--ok) 32%, var(--line));
+  overflow-wrap: anywhere;
+}
+.colab-ge-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; }
+.colab-ge-ro { margin-top: 4px; }
+.colab-mydrive-acts .colab-ge-form { margin-top: 0; }
+.colab-mydrive-acts .colab-ge-in { flex: 1 1 180px; max-width: 240px; min-height: 26px; padding: 2px 8px; font-size: 12.5px; }
+.colab-mydrive-acts .colab-ge-form .btn.mini-btn { min-height: 26px; }
+.colab-role-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; min-width: 0; margin-top: 4px; }
+.colab-role-links > details { margin: 0; }
+.colab-role-links > details[open] { flex: 1 0 100%; width: 100%; }
+.colab-role-links > details > summary { margin: 0; padding: 2px 0; line-height: 1.4; font-size: 12px; font-weight: 500; color: var(--muted); }
+.colab-manual-fold { margin-top: 4px; }
+.colab-lite-fold { margin: 0; }
 .colab-lite-fold[open] { flex: 1 0 100%; width: 100%; }
-.colab-lite-fold > summary { font-size: 12px; color: var(--muted); }
+.colab-lite-fold > summary { margin: 0; padding: 2px 0; line-height: 1.4; font-size: 12px; font-weight: 500; color: var(--muted); }
 .colab-lite-body { margin-top: 6px; }
 .colab-lite-safe { margin: 0 0 6px; }
-.colab-manual-fold { margin-top: 4px; }
 .colab-manual-body { margin-top: 8px; }
 .colab-manual-ol { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; line-height: 1.5; }
 .colab-manual-ol li { overflow-wrap: anywhere; }
@@ -3025,9 +3087,9 @@ body.more-open { overflow: hidden; }
 .logtail-foot { text-align: right; }
 @media (max-width: 760px) {
   .colab-empty-guide { padding: 12px 14px 14px; }
-  .colab-role-grid { grid-template-columns: minmax(0, 1fr); }
-  .colab-role-col:first-child { padding-right: 0; padding-bottom: 14px; }
-  .colab-role-col + .colab-role-col { padding-left: 0; padding-top: 14px; border-left: 0; border-top: 1px solid var(--line); }
+  .colab-role-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .colab-role-card { padding: 12px 14px; }
+  .colab-guide-panel-hint { display: none; }
   .colab-pool-card .pres-row { grid-template-columns: 36px minmax(44px, 1fr) minmax(0, auto); gap: 6px; }
   .colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
   .colab-pool-card .pres-val { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.3; }
@@ -3056,7 +3118,9 @@ body.more-open { overflow: hidden; }
   .colab-cap-in-lbl { flex: 0 0 auto; min-width: 0; }
   .colab-cap-desc { flex: 0 0 auto; }
   .colab-cap-in-lbl .ain { font-size: 16px; min-height: 36px; }
-  .colab-inv-form .ain, #acge { font-size: 16px; min-height: 36px; }
+  .colab-inv-form .ain, #acge, .colab-ge-in { font-size: 16px; min-height: 36px; }
+  .colab-ge-in { max-width: none; }
+  .colab-ge-form .btn.mini-btn { min-height: 36px; }
 }
 /* #1194 已归档项目抽屉：紧凑高密度列表 + 即时检索与分段排序（容器禁 overflow:hidden 防裁切 popConfirm） */
 .arch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 10px; }
