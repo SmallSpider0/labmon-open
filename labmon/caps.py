@@ -1107,6 +1107,10 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "Colab 池自动同步", "受管租约按供给端能力、成员绑定和本次计划执行",
         lambda c, rt: FEATURE_NEEDS["colab_warm_reuse"].check(c, rt),
     ),
+    "colab_pool_admission": FeatureSpec(
+        "Colab 池寿命与 CU 准入", "按物理卡寿命、池余额和成员近七天用量检查新申请与派单",
+        lambda c, rt: FEATURE_NEEDS["colab_warm_reuse"].check(c, rt),
+    ),
     "colab_vm_slots": FeatureSpec(
         "Colab 池任务槽位隔离", "仅受管实例上报槽位协议后可用，调度仍按单任务派发",
         lambda c, rt: FEATURE_NEEDS["colab_warm_reuse"].check(c, rt),

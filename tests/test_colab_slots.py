@@ -210,6 +210,64 @@ class Packing(_SlotFixture, MediumTest):
         item = next(p for p in views.overview_pools_for_user(self.member) if p["pool_id"] == self.pid)
         self.assertEqual(item["pack_policy"], "same_user")
 
+    def test_cu_limits_api_and_owner_only(self):
+        from labmon import serve
+        from unittest.mock import Mock
+        handler = object.__new__(serve.Handler)
+        handler.server = Mock()
+        path = "colab/pools/" + self.pid + "/config"
+        for key in model.POOL_CU_LIMITS:
+            self.assertIsNone(views.get_pool_host_view(self.pid, who=self.member)[key])
+            for bad in (-1, "5", True, float("nan"), float("inf")):
+                with self.assertRaises(model.ColabPoolError) as raised:
+                    self.config(**{key: bad})
+                self.assertEqual(raised.exception.code, 400)
+            with self.assertRaises(model.ColabPoolError) as raised:
+                handler._api_colab_pool_config(path, {key: 5}, self.member)
+            self.assertEqual(raised.exception.code, 403)
+            with patch.object(handler, "_json") as respond:
+                handler._api_colab_pool_config(path, {key: 8.5}, self.owner)
+            self.assertEqual(respond.call_args.args[1]["pool"][key], 8.5)
+            pool.save_provider_state(self.owner.name, {key: 1}, t=self.now)
+            self.assertEqual(views.get_pool_host_view(self.pid, who=self.member)[key], 8.5)
+            self.assertIsNone(self.config(**{key: None})[key])
+            self.assertIsNone(self.config(**{key: 0})[key])
+
+    def test_lifetime_blocks_packing_by_history_and_drain(self):
+        self.change_card(lambda db, state, vm: vm.update(born_at=self.now-21*3600))
+        self.sample_room()
+        jid = self.add_job(self.third, "proj-c", "vram=4")
+        overview._keep_usage(overview.state_dir(), "demo", [
+            dict(project="proj-c", name="more", t0=self.now-10860, t1=self.now-60, rc="0", min=180,
+                 kind="queue", vram_peak=4096, gpu="A100")], self.now, {})
+        with self.assertRaises(model.ColabPoolError):
+            self.dispatch(jid)
+        self.change_card(lambda db, state, vm: vm.update(born_at=self.now-22*3600))
+        with self.assertRaises(model.ColabPoolError):
+            self.dispatch()
+        self.assertEqual(len(self.view()["slots"]), 1)
+
+    def test_budget_tightened_during_slot_preparation(self):
+        slot = self.append_slot()
+        ephemeral.save_colab(self.owner.name, {"balance": 10, "updated": self.now}, t=self.now)
+        self.config(min_balance_cu=6)
+        ok, reason = leases._verify_start_dispatch_preconditions(
+            self.pid, self.hid, self.iid, self.lid, "second", self.second, "proj-b", slot["gen"], self.now+1, "check")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "budget")
+        self.config(min_balance_cu=None)
+        self.start_request(slot)
+
+    def test_reserved_balance_prevents_new_slot_only(self):
+        self.sample_room()
+        ephemeral.save_colab(self.owner.name, {"balance": 10, "updated": self.now}, t=self.now)
+        self.config(min_balance_cu=6)
+        with self.assertRaisesRegex(model.ColabPoolError, "已预留 5"):
+            self.dispatch()
+        self.assertEqual(self.view()["state"], "busy")
+        self.config(min_balance_cu=5)
+        self.assertTrue(self.dispatch()["confirmed_running"])
+
     def test_policy_and_exclusive_requests(self):
         self.sample_room()
         local = self.add_job(self.owner, "proj-a", "vram=4")

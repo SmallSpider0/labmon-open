@@ -1025,6 +1025,9 @@ class ColabHostDaemon:
             item = dict(s)
             loc = m_map.get(item["name"])
             if loc:
+                # 只沿用同一端点的开卡记录，收编后的进程启动时间不能代表 VM 出生时间。
+                if loc.get("endpoint") and loc["endpoint"] == item.get("endpoint") and not loc.get("adopted"):
+                    item.setdefault("started_at", loc.get("started_at"))
                 item["adopted"] = bool(loc.get("adopted"))
                 item["host_id"] = loc.get("host_id")
                 item["instance_id"] = loc.get("instance_id")

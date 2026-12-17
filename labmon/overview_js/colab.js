@@ -876,6 +876,7 @@ function colabWaitStateMeta(x) {
   }
   if (x?.locked) return {code: "launching", label: "启动预留", tone: "warn", why: x.lock_reason || x.why || "任务正在启动预留中，即将上卡"};
   if (x?.status === "launching") return {code: "launching", label: "申请中", tone: "warn", why: x.why || "正在申请新 Colab 实例"};
+  if (!x?.other && x?.budget_block_reason) return {code: "budget", label: "预算暂停", tone: "bad", why: x.budget_block_reason};
   if (x?.eta_state === "blocked") return {code: "blocked", label: "受阻", tone: "mute", why: x.why || "暂未满足调度条件"};
   if (x?.eta_state === "waiting_grab") return {code: "waiting_grab", label: "排队中", tone: "info", why: x.why || "当前无可用兼容热卡，等待自动抢卡或成员释放热卡"};
   if (x?.eta_state === "estimated") return {code: "estimated", label: "排队中", tone: "info", why: x.why || "已按现有热卡顺延排期"};
@@ -899,11 +900,30 @@ function colabWaitingRankHtml(x) {
 }
 
 /**
+ * @param {ColabDeadline & {other?: boolean}} x
+ */
+function colabDeadlineHtml(x) {
+  if (!x || x.other) return "";
+  const parts = [];
+  if (x.budget_block_reason) parts.push(`<span class="bad">${esc(x.budget_block_reason)}</span>`);
+  if (x.lifetime_warning) parts.push(`<span class="warn">${esc(x.lifetime_warning)}</span>`);
+  if (x.est_switch_ts) parts.push(`<span class="warn">${esc(ts(x.est_switch_ts))} 预计换卡</span>`);
+  if (x.est_cu != null && !x.budget_block_reason) {
+    const cost = `预计 ${g1(x.est_cu)} CU`;
+    parts.push(x.budget_ddl && x.available_cu != null
+      ? `<span class="bad">预算不足 · ${cost}，可用 ${g1(x.available_cu)} CU</span>`
+      : `<span class="mut">${cost}</span>`);
+  }
+  return parts.length ? `<span class="colab-deadline">${parts.join("")}</span>` : "";
+}
+
+/**
  * Colab 池排队行预计开跑/结束列唯一渲染（严格区分 preparing / drive_block / locked / estimated / waiting_grab / blocked）。
  * @param {any} x
  * @param {number} now
  */
 function colabWaitingEtaCell(x, now) {
+  const risk = colabDeadlineHtml(x);
   if (x?.drive_stage === "preparing") {
     return `<td class="sm nw num" ${tip(x.why || "正在准备本次输入与断点，完成后自动启动")}><span class="badge b-acc tag-sm">准备输入中</span></td>`;
   }
@@ -914,6 +934,7 @@ function colabWaitingEtaCell(x, now) {
   if (x?.locked) {
     return `<td class="sm nw num" ${tip(x.lock_reason || "任务正在启动预留中，即将上卡")}><span class="badge b-warn tag-sm">即将上卡</span></td>`;
   }
+  if (!x?.other && x?.budget_block_reason) return `<td class="sm num">${risk}</td>`;
   if (x?.eta_state === "estimated" && typeof x.est_start_ts === "number" && Number.isFinite(x.est_start_ts)) {
     const sameDay = (a, b) => new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
     const sTs = x.est_start_ts;
@@ -925,17 +946,17 @@ function colabWaitingEtaCell(x, now) {
     const accHtml = x.est_accel ? `<span class="mut colab-eta-acc"> · ${esc(x.est_accel)}</span>` : "";
     const tips = [
       `预计开始：${x.eta_rough ? "约 " : ""}${ts(sTs)}`,
-      eTs != null ? `预计结束：${x.eta_rough ? "约 " : ""}${ts(eTs)}` : "预计结束：未知时长（未设估时，按有效超时为后续顺延）",
+      eTs != null ? `预计结束：${x.eta_rough ? "约 " : ""}${ts(eTs)}` : "预计结束时间暂不确定",
       x.est_slot_host_id || x.est_accel ? `预计槽位：${[x.est_accel, x.est_slot_host_id].filter(Boolean).join(" · ")}` : "",
       x.eta_rough ? "粗估提示：本单或前序任务无精确估时/已超估，时间仅供参考" : "",
     ].filter(Boolean);
-    return `<td class="sm nw num colab-eta-cell" ${tip(tips.join("\n"))}><span>${esc(rangeTxt)}</span>${accHtml}</td>`;
+    return `<td class="sm nw num colab-eta-cell" ${tip(tips.join("\n"))}><span>${esc(rangeTxt)}</span>${accHtml}${risk}</td>`;
   }
   if (x?.eta_state === "waiting_grab") {
-    return `<td class="sm nw num" ${tip("当前无可用兼容热卡，待自动抢卡或热卡空闲后重新推算")}><span class="badge b-acc tag-sm">等抢卡</span></td>`;
+    return `<td class="sm nw num" ${tip("当前无可用兼容热卡，待自动抢卡或热卡空闲后重新推算")}><span class="badge b-acc tag-sm">等抢卡</span>${risk}</td>`;
   }
   if (x?.eta_state === "blocked") {
-    return `<td class="sm nw num" ${tip(x.why || "暂未满足调度条件")}><span class="mut">暂不推演</span></td>`;
+    return `<td class="sm nw num" ${tip(x.why || "暂未满足调度条件")}><span class="mut">暂不推演</span>${risk}</td>`;
   }
   return `<td class="sm nw num"><span class="mut">—</span></td>`;
 }
@@ -2259,6 +2280,7 @@ function colabRackSlots(p, hid, slots) {
     return `<div class="colab-slot"><div class="colab-slot-info">
         <b title="${esc(title)}">${esc(title)}</b>
         <span class="sm mut num">${esc(state + prog)} · ${esc(mem)}</span>
+        ${visible ? colabDeadlineHtml(s) : ""}
       </div>${actions ? `<span class="prc-acts">${actions.ltBtn}${actions.stopKeepBtn}</span>` : ""}</div>`;
   }).join("")}</div>`;
 }
@@ -2371,6 +2393,15 @@ function colabRacksSec(p, liveEntries, now) {
     }
     // 运行中热卡：直接展示估算单价 CU/h 与 max_cu / timeout_min 保护余量；空闲热卡展示参考单价与空闲自动释卡余量；池主附加实例离线兜底与抢救状态
     const guardParts = [];
+    if (wc?.budget_block_reason) guardParts.push(`<span class="colab-guard-item is-warn">暂停新单 · ${esc(wc.budget_block_reason)}</span>`);
+    if (!shared && wc?.slots?.length) {
+      const risk = colabDeadlineHtml(wc.slots[0]);
+      if (risk) guardParts.push(risk);
+    }
+    if (wc?.card_deadline) {
+      const hint = wc.draining ? "临期排空 · 不再接单 · 收尾截止" : "收尾截止";
+      guardParts.push(`<span class="colab-guard-item${wc.draining ? " is-warn" : ""}">${hint} ${esc(ts(wc.card_deadline))}</span>`);
+    }
     const cuRate = typeof wc?.cu_rate === "number" && Number.isFinite(wc.cu_rate) && wc.cu_rate > 0
       ? wc.cu_rate
       : (typeof h?.cu_rate === "number" && Number.isFinite(h.cu_rate) && h.cu_rate > 0 ? h.cu_rate : null);
@@ -2417,7 +2448,7 @@ function colabRacksSec(p, liveEntries, now) {
         const remMin = Math.max(0, Math.round(tmMin - elMin));
         guardParts.push(`<span class="colab-guard-item${tmRatio >= 0.85 ? " is-warn" : ""}" ${tip(`单任务超时保护：已运行 ${elMin} 分钟，上限 ${Math.round(tmMin)} 分钟，剩余约 ${remMin} 分钟`)}>时长 <b>${elMin}/${Math.round(tmMin)}</b> 分</span>`);
       }
-    } else if (wc?.idle_since && (wc?.idle_release_s ?? p.idle_release_s) != null) {
+    } else if (!wc?.draining && wc?.idle_since && (wc?.idle_release_s ?? p.idle_release_s) != null) {
       const limS = Number(wc.idle_release_s ?? p.idle_release_s);
       const idleS = Math.max(0, Math.round(now - Number(wc.idle_since)));
       if (limS > 0) {
@@ -2794,7 +2825,7 @@ function colabPoolIsUsable(p) {
     || (typeof p.max_concurrent === "number" && p.max_concurrent !== COLAB_POOL_DEFAULTS.max_concurrent)
     || (typeof p.default_timeout_min === "number" && p.default_timeout_min !== COLAB_POOL_DEFAULTS.default_timeout_min)
     || (typeof p.idle_release_s === "number" && p.idle_release_s !== COLAB_POOL_DEFAULTS.idle_release_s)
-    || p.default_max_cu != null
+    || p.default_max_cu != null || p.min_balance_cu > 0 || p.member_cu_limit > 0
     || colabHasFallback(p)
     || typeof p.require_drive_sync === "boolean"
     || !!(defaultLabel && cleanLabel && cleanLabel !== defaultLabel);
@@ -4020,6 +4051,8 @@ function colabEditInit(pid) {
     pack_policy: p.pack_policy ?? COLAB_POOL_DEFAULTS.pack_policy,
     max_concurrent: String(p.max_concurrent ?? (initMode === "auto" ? 5 : 1)),
     default_timeout_min: String(p.default_timeout_min ?? 360),
+    min_balance_cu: String(p.min_balance_cu ?? ""),
+    member_cu_limit: String(p.member_cu_limit ?? ""),
     default_max_cu: p.default_max_cu != null ? String(p.default_max_cu) : "",
     idle_release_s: String(p.idle_release_s ?? 300),
     require_drive_sync: effDriveSync,
@@ -4479,6 +4512,11 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
   </section>`;
 }
 
+const COLAB_CU_LIMITS = [
+  ["min_balance_cu", "低余额保护线（CU）", "扣除并发预留后低于此值，暂停新抢卡和派单"],
+  ["member_cu_limit", "成员 CU 上限（CU）", "每人近 7 天用量达到上限，只暂停这人的新单"],
+];
+
 /** @param {string} pid */
 function colabEditDrawer(pid) {
   if (!CED || CED.pid !== pid) colabEditInit(pid);
@@ -4529,6 +4567,12 @@ function colabEditDrawer(pid) {
               <input class="ain" type="number" min="0" max="3600" step="30" data-cedf="idle_release_s" value="${esc(f.idle_release_s)}" placeholder="默认 300"${dis}>
               <span class="colab-field-hint">0–3600，0 立即释卡</span>
             </label>
+            ${COLAB_CU_LIMITS.map(([key, label, hint]) => `<label class="colab-num-field">
+              <span class="colab-field-lbl">${label}</span>
+              ${isOwner ? `<input class="ain" type="number" min="0" step="any" data-cedf="${key}" value="${esc(f[key])}" placeholder="非负数，留空不限"${dis}>`
+                : `<b>${f[key] ? esc(f[key]) + " CU" : "不限"}</b>`}
+              <span class="colab-field-hint">${hint}</span>
+            </label>`).join("")}
           </div>
         </div>
         <div class="colab-adv-sec colab-adv-toggles">
@@ -4791,6 +4835,11 @@ function colabValidateEditForm(st) {
 
   /** @type {Record<string, any>} */
   const cfgPatch = {};
+  for (const [key, label] of COLAB_CU_LIMITS) {
+    const val = String(f[key] ?? "").trim();
+    if (!Number.isFinite(Number(val)) || Number(val) < 0) return {err: label + "须为非负数，留空不限"};
+    if (val !== String(orig[key] ?? "")) cfgPatch[key] = Number(val) || null;
+  }
   if (labelStr !== String(orig.label || "").trim()) cfgPatch.label = labelStr;
   if (f.pack_policy !== orig.pack_policy) cfgPatch.pack_policy = f.pack_policy;
   if (capMode !== orig.concurrency_mode) cfgPatch.concurrency_mode = capMode;

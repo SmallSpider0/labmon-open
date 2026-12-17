@@ -509,7 +509,7 @@ def _absorb_waiting_jobs_in_tx(
             # card 预约成功后立即进入 launching 或 start_pending；异构卡不兼容时必须 continue 继续匹配后续热卡
             qjob = _next_queued_job_in_conn(
                 conn, pid, grab=grab, exclude_job_ids=bound_jids,
-                include_inflight_grabs=False, board_jobs=board_jobs, card=card, now=now,
+                include_inflight_grabs=False, board_jobs=board_jobs, card=card, now=now, history=history,
             )
             if qjob is None:
                 continue
@@ -528,7 +528,7 @@ def _absorb_waiting_jobs_in_tx(
             if has_warm_exec:
                 # 在线热卡直接复用同一物理 VM 与 instance_id，走事务内原子预约 + 事务外 pool_lease_start
                 res_b = _reserve_online_warm_card_reuse_in_tx(
-                    conn, pid, card, qjob, grab, now, ep_host=ep_h, board_jobs=board_jobs,
+                    conn, pid, card, qjob, grab, now, ep_host=ep_h, board_jobs=board_jobs, history=history,
                 )
                 if res_b.get("bound"):
                     bound_jids.add(int(qjob["job_id"]))
@@ -602,7 +602,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     if _inspect_orphaned_and_idle_cards_in_tx(
         conn, pid, owner, idle_s, grab, now,
         prov_online=prov_online,
-        events=events, board_jobs=board_jobs,
+        events=events, board_jobs=board_jobs, history=history,
         pending_bindings=pending_bindings,
         pending_finish_recs=pending_finish_recs,
         pending_lease_starts=pending_lease_starts,
@@ -744,7 +744,9 @@ def _plan_new(
         # 队列计划已批量核算准入，最终只为选中的档位复核预留。
         def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
         _, max_cu = _effective_job_limits(job["hints"] if job else {}, default_timeout_min=def_tm, default_max_cu=def_cu)
-        ok, reserved, _ = _reserve_cu_check_in_conn(conn, pid, max_cu, now, grab=grab)
+        ok, reserved, _ = _reserve_cu_check_in_conn(
+            conn, pid, max_cu, now, grab=grab, submitted_by=(job or cand).get("submitted_by") or colab_pool_owner(pid) or "",
+        )
         if ok:
             decision.choice = cand, tier, chosen, max_cu, reserved
             decision.next_check = now
@@ -1330,7 +1332,7 @@ def _handle_launch_worker_ack(
                     }
                     _save_grab_in_tx(conn, pid, pstate, grab, now)
                 else:
-                    out = _commit_launching_card_running_in_tx(conn, pid, owner, eff_sname, card, grab, op_id, now)
+                    out = _commit_launching_card_running_in_tx(conn, pid, owner, eff_sname, card, grab, op_id, now, ep_rec)
                     _save_grab_in_tx(conn, pid, pstate, grab, now)
                     if out.get("launched"):
                         sync_bind_info = (hid, iid, out.get("job_id"), out.get("attempt_id"), out.get("job_name"))
@@ -1815,6 +1817,7 @@ def adopt_manual_session(
     if is_pool_dispatch_frozen(pid, t=now):
         raise ColabPoolError(409, f"Colab 池 {pid} 因主备切换已整池冻结，请先核实并解冻后再收编手工热卡")
 
+    history = packing_history(pid, now)
     board_jobs = _prefetch_board_deps_for_pool(pid, now)
     absorbed_job: dict[str, Any] | None = None
     already_adopted = False
@@ -1873,6 +1876,7 @@ def adopt_manual_session(
                 "state": "warm_idle",
                 "adopted": True,
                 "adopted_by": actor,
+                "born_at": live_sess.get("born_at"),
                 "created_at": round(now, 3),
                 "first_idle_at": round(now, 3),
                 "idle_since": round(now, 3),
@@ -1887,7 +1891,7 @@ def adopt_manual_session(
 
             if _session_matches_targets(card, targets) and not grab.get("lease_frozen"):
                 qjob = _next_queued_job_in_conn(
-                    conn, pid, grab=grab, include_inflight_grabs=False, board_jobs=board_jobs, card=card, now=now,
+                    conn, pid, grab=grab, include_inflight_grabs=False, board_jobs=board_jobs, card=card, now=now, history=history,
                 )
                 if qjob is not None:
                     res_b = _reserve_warm_card_launch_in_tx(conn, pid, card, qjob, grab, now)

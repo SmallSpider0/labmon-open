@@ -18,6 +18,8 @@ from .model import (
     _sessions_snapshot_trustworthy, _update_mem_watermark, _write_provider_state_in_tx, canonical_pool_id,
     colab_pool_owner, is_pool_owned_session,
 )
+from .billing import _reserve_cu_check_in_conn
+from .schedule import card_born_at, fits_lifetime
 from .pools import _POOL_SELECT, _pool_grab
 
 
@@ -403,6 +405,40 @@ def _can_start_prepared(pid, card):
                         (pid, card["job_id"], card["project"], card["submitted_by"])).fetchone())
 
 
+def _new_task(grab, oid):
+    """只允许尚未取消、等待原申请投递的意图。"""
+    if oid in (grab.get("pending_cancels") or ()):
+        return None
+    for task in grab["tasks"]:
+        attempt = _mapping_or_empty(task.get("attempt"))
+        if task.get("status") != "submitting" or attempt.get("op_id") != oid:
+            continue
+        cancelled = task.get("cancel_requested") and task.get("cancel_op_id") in (None, "", oid)
+        if not cancelled and not attempt.get("cancel_requested"):
+            return task
+    return None
+
+
+def _provider_admitted(pid, now, ps, user, defer, *, job_id=None, card=None):
+    """从预约到实际投递间可能刷新余额或调整上限。已有预留只计一次。"""
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return False
+        if isinstance(job_id, int) and not conn.execute(
+            "SELECT 1 FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued'", (pid, job_id)
+        ).fetchone():
+            return False
+        ok, _, _ = _reserve_cu_check_in_conn(conn, pid, None, now, ps=ps, submitted_by=user or colab_pool_owner(pid) or "")
+    if ok and card:
+        pending = _mapping_or_empty(card.get("pending_job"))
+        ok = fits_lifetime(pending, card, now, fresh=bool(pending.get("fresh")))
+    if ok:
+        return True
+    if defer:
+        raise DispatchFrozen
+    return False
+
+
 def materialize_provider_command(
     pool_id: str,
     cmd: Mapping[str, Any],
@@ -438,7 +474,8 @@ def materialize_provider_command(
         row = _provider_row(conn, pid) if conn is not None else None
     if row is None:
         return None
-    grab = _norm_colab_grab(_json_loads_dict(row[0]).get("grab"))
+    ps = _json_loads_dict(row[0])
+    grab = _norm_colab_grab(ps.get("grab"))
     oid = str(cmd.get("op_id") or "").strip()
     if op == "stop":
         sname = str(payload.get("session_name") or "").strip()
@@ -461,35 +498,10 @@ def materialize_provider_command(
     if grab.get("lease_frozen"):
         return None
     if op == "new":
-        # 双重保险：若对应抢卡任务已复位 waiting/cancelled/done、当前尝试已被取消、该 op_id 已作废，
-        # 或对应的 job_id 已被在线热卡接手不再处于 queued，绝不再下发旧 new
-        if oid in set(grab.get("pending_cancels") or []):
-            return None
-        active_match = False
-        matched_jid: int | None = None
-        for tk in grab.get("tasks") or []:
-            if not (isinstance(tk, Mapping) and str(tk.get("status") or "") == "submitting"):
-                continue
-            att_m = tk.get("attempt") if isinstance(tk.get("attempt"), Mapping) else None
-            if att_m is None or str(att_m.get("op_id") or "") != oid:
-                continue
-            att_cancelled = bool(att_m.get("cancel_requested")) or (
-                bool(tk.get("cancel_requested"))
-                and (not tk.get("cancel_op_id") or str(tk.get("cancel_op_id") or "") == oid)
-            )
-            if not att_cancelled:
-                active_match = True
-                if isinstance(tk.get("job_id"), int):
-                    matched_jid = int(tk["job_id"])
-                break
-        if not active_match:
-            return None
-        if matched_jid is not None:
-            with DB.colab_read_conn() as jconn:
-                jr = jconn.execute("SELECT status FROM colab_jobs WHERE job_id = ?", (matched_jid,)).fetchone() if jconn is not None else None
-            if jr is None or str(jr[0]) != "queued":
-                return None
-        return out
+        task = _new_task(grab, oid)
+        if task and _provider_admitted(pid, now, ps, task.get("submitted_by"), defer_frozen, job_id=task.get("job_id")):
+            return out
+        return None
 
     # op == "launch_worker"：仅在对应热卡仍处于 launching 且 op_id 精确匹配时才在内存签发临时 agent_token 并绑定 expected_launch_op_id（铁律 2 / P0-Q04）
     sname = str(payload.get("session_name") or "").strip()
@@ -501,6 +513,8 @@ def materialize_provider_command(
     if not is_pool_owned_session(sname, grab, pool_id=pid) or (iid and str(card.get("instance_id") or "") != iid):
         return None
 
+    if not _provider_admitted(pid, now, ps, card.get("submitted_by"), defer_frozen, card=card):
+        return None
     if card.get("sync_mode") == "auto" and not _can_start_prepared(pid, card):
         return None
     from .. import ephemeral as EP
@@ -519,6 +533,7 @@ def materialize_provider_command(
                 "label": f"{sname} ({accel})",
                 "accel": accel,
                 "colab_pool": pid,
+                "started_at": card_born_at(card),
                 "materialized_job": str(payload.get("job_name") or ""),
                 "expected_launch_op_id": oid,
                 "data_root": pl_data_root,

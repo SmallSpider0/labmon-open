@@ -71,7 +71,19 @@ declare global {
   const POOL_Q_MORE: Record<string, any>;
   let OCC_PLAN: any;
   type ColabPackPolicy = "pool" | "same_user" | "off";
-  interface ColabSlot {
+  interface ColabDeadline {
+    min_balance_cu?: number | null;
+    member_cu_limit?: number | null;
+    card_deadline?: number | null;
+    draining?: boolean;
+    lifetime_warning?: string;
+    est_switch_ts?: number;
+    budget_block_reason?: string;
+    est_cu?: number;
+    available_cu?: number | null;
+    budget_ddl?: boolean;
+  }
+  interface ColabSlot extends Pick<ColabDeadline, "lifetime_warning" | "budget_block_reason"> {
     owner?: string;
     state: string;
     project?: string | null;

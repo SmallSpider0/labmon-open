@@ -19,7 +19,7 @@ from ..worker import pure as WP
 from . import drive_plan as DP
 from .guard import delivery_deadline, enter_result_rescue, result_release_decision
 from .billing import (
-    physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
+    available_cu, physical_occupancy, record_compute_end, _effective_job_limits, _pool_balance_cu_in_conn, _pool_defaults_in_conn, _reconcile_attempt_cu_in_tx,
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
 )
 from .model import (
@@ -31,7 +31,7 @@ from .model import (
     _provider_sample_baseline, _provider_row, _queue_outbox_in_tx, canonical_pool_id, log_snapshot, colab_pool_id,
     colab_pool_owner, is_colab_pool_id, is_managed_session_name, is_pool_owned_session,
 )
-from .schedule import _job_matches_card, _rank_and_forecast, _Forecast
+from .schedule import estimate_job, _job_matches_card, _rank_and_forecast, _Forecast
 from .pools import _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
 
 
@@ -460,7 +460,7 @@ def record_attempt_start(
             eff_tm, max_cu_v = _effective_job_limits(j_hints, default_timeout_min=def_tm, default_max_cu=def_cu)
             # 写事务内重新核对提交者当前仍是池成员（防止撤权后继续领跑）
             _require_member_in_tx(conn, pid, sub)
-            cu_ok, res_cu, cu_why = _reserve_cu_check_in_conn(conn, pid, max_cu_v, now, exclude_attempt_id=aid)
+            cu_ok, res_cu, cu_why = _reserve_cu_check_in_conn(conn, pid, max_cu_v, now, submitted_by=sub, exclude_attempt_id=aid)
             if not cu_ok:
                 raise ColabPoolError(409, cu_why)
             if eff_tm is not None:
@@ -1447,6 +1447,7 @@ def _job_schedulable_in_conn(
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     card: Mapping[str, Any] | None = None,
+    history=None,
     check_cu_budget: bool = True,
     now: float | None = None,
 ) -> dict[str, Any] | None:
@@ -1473,23 +1474,23 @@ def _job_schedulable_in_conn(
         return None
     if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
         return None
-    if not _job_matches_card(job, card):
+    estimate_job(job, history)
+    if not _job_matches_card(job, card, util.now() if now is None else now):
         return None
     if check_cu_budget:
         def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
         _, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
-        if max_cu is not None:
-            excl_tids = set(exclude_task_ids)
-            if exclude_task_id:
-                excl_tids.add(exclude_task_id)
-            if not include_inflight_grabs and grab is not None:
-                excl_tids |= _replaceable_grab_task_ids_for_job(pid, grab, job_id, exclude_task_ids=excl_tids)
-            ok_cu, _, _ = _reserve_cu_check_in_conn(
-                conn, pid, max_cu, util.now() if now is None else float(now),
-                grab=grab, exclude_task_ids=excl_tids,
-            )
-            if not ok_cu:
-                return None
+        excl_tids = set(exclude_task_ids)
+        if exclude_task_id:
+            excl_tids.add(exclude_task_id)
+        if not include_inflight_grabs and grab is not None:
+            excl_tids |= _replaceable_grab_task_ids_for_job(pid, grab, job_id, exclude_task_ids=excl_tids)
+        ok_cu, _, _ = _reserve_cu_check_in_conn(
+            conn, pid, max_cu, util.now() if now is None else float(now),
+            submitted_by=job["submitted_by"], grab=grab, exclude_task_ids=excl_tids,
+        )
+        if not ok_cu:
+            return None
     q_busy = _queue_busy_counts_in_conn(
         conn, pid, grab,
         include_inflight_grabs=include_inflight_grabs,
@@ -1513,6 +1514,8 @@ def _next_queued_job_in_conn(
     exclude_task_id: str | None = None,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     card: Mapping[str, Any] | None = None,
+    history=None,
+    fresh: bool = False,
     check_cu_budget: bool = True,
     now: float | None = None,
     targets: list[dict[str, Any]] | None = None,
@@ -1520,7 +1523,7 @@ def _next_queued_job_in_conn(
     """真实选单只取统一排位中的首个可运行候选。"""
     plan = _queue_plan_in_conn(
         conn, pid, grab=grab, exclude_job_ids=exclude_job_ids, include_inflight_grabs=include_inflight_grabs,
-        exclude_task_id=exclude_task_id, board_jobs=board_jobs, card=card, check_cu_budget=check_cu_budget, now=now, targets=targets,
+        exclude_task_id=exclude_task_id, board_jobs=board_jobs, card=card, history=history, fresh=fresh, check_cu_budget=check_cu_budget, now=now, targets=targets,
     )
     return plan[0] if plan else None
 
@@ -1535,6 +1538,8 @@ def _queue_plan_in_conn(
     exclude_task_id: str | None = None,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     card: Mapping[str, Any] | None = None,
+    history=None,
+    fresh: bool = False,
     check_cu_budget: bool = True,
     now: float | None = None,
     held_cu: float = 0.0,
@@ -1605,19 +1610,27 @@ def _queue_plan_in_conn(
         job = _row_to_sched_job(r, pid)
         jid, qid, project = job["job_id"], job["queue_id"], job["project"]
         user = job["submitted_by"].lower()
+        estimate_job(job, history)
         timeout, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
         eligible = (
             drive_plan.plan_for(job, policy) is not None and jid not in excl and user in weights and project not in archived
             and (forecast is not None or q_busy.get(qid, 0) < job["par"])
-            and _job_matches_card(job, card)
+            and _job_matches_card(job, card, eff_now, fresh=fresh)
             and (targets is None or any(_job_matches_card(job, t) for t in targets))
             and _deps_satisfied_for_job(qid, project, job["hints"], by_q, by_proj, board_jobs=board_jobs)
         )
-        if eligible and check_cu_budget and max_cu is not None:
-            eligible, _, _ = _reserve_cu_check_in_conn(
-                conn, pid, max_cu, eff_now, balance_cu=bal_cu, held_cu=held_cu,
-                reserved_cu=max(0.0, res_cu - self_grab_cu_by_jid.get(jid, 0.0)),
+        if check_cu_budget and (eligible or forecast is not None):
+            reserved = max(0.0, res_cu - self_grab_cu_by_jid.get(jid, 0.0))
+            used = usage.get(user, 0.0)
+            ok, _, why = _reserve_cu_check_in_conn(
+                conn, pid, max_cu, eff_now, ps=ps, submitted_by=user, used_cu=used,
+                balance_cu=bal_cu, held_cu=held_cu, reserved_cu=reserved,
             )
+            if not ok:
+                eligible = False
+                job["budget_block_reason"] = why
+            if forecast is not None:
+                job["available_cu"] = available_cu(ps, bal_cu, reserved, used)
         if eligible or forecast is not None or include_blocked:
             job.update(eligible=eligible, timeout_min=timeout, member_weight=weights.get(user, 1.0),
                        member_cu_7d=usage.get(user, 0.0), last_host=r[13], attempt_id=r[14], gpu_n=r[15])

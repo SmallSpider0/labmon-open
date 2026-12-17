@@ -16,7 +16,80 @@ from .guard import supply_blocked
 from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
-def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) -> bool:
+FINISH_BUFFER_S = 30 * 60
+COLD_START_S = 5 * 60
+
+
+def session_born_at(session, now):
+    """只接受供给侧可确认的物理起点，忽略无效或未来时间。"""
+    for key in ("born_at", "started_at"):
+        ts = _positive_finite_float(session.get(key))
+        if ts is not None and ts <= now:
+            return ts
+    return None
+
+
+def card_born_at(card):
+    """手工卡建档只代表收编，只有自动申请的存量卡可沿用建档时间。"""
+    return card.get("born_at") or card.get("started_at") or (None if card.get("adopted") else card.get("created_at"))
+
+
+def refine_adopted_birth(card, born):
+    """只向前修正收编卡的起点，排除 Agent 注册时补写的当前时间。"""
+    limit = card_born_at(card) or card.get("created_at")
+    if card.get("adopted") and born and limit and born < limit:
+        card["born_at"] = born
+        return True
+    return False
+
+
+def _card_end(card):
+    from .. import ephemeral as EP
+    return EP.ttl_end(card_born_at(card))
+
+
+def card_deadline(card: Mapping[str, Any]) -> float | None:
+    """收尾截止与临期排空使用相同的物理寿命终点。"""
+    end = _card_end(card)
+    return end - FINISH_BUFFER_S if end is not None else None
+
+
+def draining(card, now):
+    from .. import ephemeral as EP
+    end = _card_end(card)
+    return end is not None and end - now <= EP.TTL_WARN_LEFT_S
+
+
+def _continuous_minutes():
+    from .. import ephemeral as EP
+    return (EP.MAX_RUN_S - FINISH_BUFFER_S) / 60
+
+
+def estimate_job(job, history):
+    """显式估时优先，未声明时仅借用 worker 同项目同类成功历史。"""
+    if not job.get("est_min") and history and history[0]:
+        d = WS.duration(history[0], dict(job["hints"], name=job["job_name"], project=job["project"]))
+        if d and d.get("same"):
+            job["est_min"] = d["min"]
+    limit = _continuous_minutes()
+    if (job.get("est_min") or 0) > limit:
+        job["lifetime_warning"] = f"超过单卡 {limit / 60:g} 小时，可能中途需换卡或超时"
+
+
+def fits_lifetime(job, card, start, *, fresh=False):
+    deadline = card_deadline(card)
+    if deadline is None:
+        # 手工卡没有可验证的剩余窗口，不能承诺任何正估时。
+        return not (card.get("adopted") and job.get("est_min"))
+    # 超长任务仅允许新申请的首单尝试，避免不断申请又退回。
+    minutes = job.get("est_min") or 0
+    return not draining(card, start) and (
+        round(start + minutes * 60, 3) <= deadline or fresh and minutes > _continuous_minutes()
+    )
+
+
+def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
+                      now: float | None = None, *, fresh: bool = False) -> bool:
     """统一校验待跑任务与目标 Colab 卡的 CPU/GPU 类型、GPU 数量、型号与 high_mem 要求（#1171 / P1-M）。"""
     hints = _mapping_or_empty(job.get("hints"))
     if hints.get("gpu_conflict"):
@@ -50,21 +123,23 @@ def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) ->
         return False
     if hints.get("high_mem") is True and not bool(card.get("high_mem")):
         return False
-    return True
+    return now is None or fits_lifetime(job, card, now, fresh=fresh)
 
 
 def packing_history(pid, now):
-    """写锁外批量取同类峰值。无共卡需求时不读用量索引。"""
+    """写锁外批量取同类耗时与资源峰值。"""
     from .. import store
     from ..worker_history import resource_history
     with store.colab_read_conn() as conn:
         if conn is None:
             return None
-        jobs = conn.execute("SELECT DISTINCT project,status FROM colab_jobs WHERE pool_id=? "
+        jobs = conn.execute("SELECT DISTINCT project,status,est_min IS NULL FROM colab_jobs WHERE pool_id=? "
                             "AND status IN ('queued','running')", (pid,)).fetchall()
-    if len({s for _, s in jobs}) < 2:
+    if not any(s == "queued" for _, s, _ in jobs):
         return None
-    return resource_history("", {p for p, _ in jobs}, now)
+    if not any(s == "running" or missing for _, s, missing in jobs):
+        return None
+    return resource_history("", {p for p, _, _ in jobs}, now)
 
 
 def _pack_request(job, history):
@@ -242,6 +317,7 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
                 ep = {}
             # 型号未知的活跃尝试只参与并发释放，无法确认匹配档位。
             cards[hid] = dict(info, host_id=hid, state="busy", instance_id=iid, attempt_id=aid,
+                              born_at=ep.get("started_at") or info.get("born_at"),
                               accel=info.get("accel") or ep.get("accel"),
                               high_mem=info.get("high_mem") or ep.get("high_mem", False))
     if not cards:
@@ -280,10 +356,13 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
                      card.get("assigned_at") or card.get("started_at") or now,
                      pending.get("est_min") or card.get("est_min"), pending)]
         ends = []
+        deadline = card_deadline(card)
         for _, aid, qid, start, minutes, info in rows:
             live = next((j for j in ep.get("jobs", ()) if aid and j.get("attempt_id") == aid), {})
             eta = progress.get((hid, aid)) or live.get("eta_ts") or (card.get("eta_ts") if len(rows) == 1 else None)
             estimate = _running_end(now, start, minutes or live.get("est_min"), eta, info.get("timeout_min"))
+            if deadline is not None and estimate[0] > deadline:
+                estimate = (max(now, deadline), True)
             ends.append(estimate)
             if qid is not None and (hid in running or state in ("launching", "start_pending")):
                 forecast.queue_ends.setdefault(qid, []).append(estimate)
@@ -307,20 +386,30 @@ def _assign_slot(job: dict[str, Any], forecast: _Forecast, queue: _Releases) -> 
         return
     ready = max(queue[0][0], forecast.pool[0][0])
     rough = queue[0][1] or forecast.pool[0][1]
-    # 清单串行时优先续用刚释放的卡。全池并发受限时优先已空闲的卡。
+    # 先比较含冷启动的开跑时刻，同刻优先免换卡，再按清单串行情况选卡。
     serial = queue[0][0] > forecast.pool[0][0]
-    slot = min(compatible, key=lambda s: (max(ready, s.available), -s.available if serial else s.available))
-    start = max(ready, slot.available)
+
+    def placement(s):
+        earliest = max(ready, s.available)
+        switch = not fits_lifetime(job, s.card, earliest)
+        return earliest + (COLD_START_S if switch else 0), switch, -s.available if serial else s.available
+
+    slot = min(compatible, key=placement)
+    start, switch, _ = placement(slot)
+    if switch:
+        job["est_switch_ts"] = start - COLD_START_S
+        slot.card = dict(slot.card, born_at=start, host_id=None, instance_id=None)
     estimate = _positive_finite_float(job["est_min"])
     slot.available, fallback = _running_end(start, start, estimate, None, job["timeout_min"])
-    if fallback:
-        estimate = None
-    slot.rough = rough or slot.rough or estimate is None
+    deadline = card_deadline(slot.card)
+    if deadline is not None and slot.available > deadline:
+        slot.available, fallback = deadline, True
+    slot.rough = rough or slot.rough or fallback or switch
     _reserve_window(queue, start, slot)
     _reserve_window(forecast.pool, start, slot)
     accel = slot.card.get("accel") or "CPU"
-    job.update(eta_state="estimated", est_start_ts=start, est_end_ts=slot.available if estimate else None,
-               est_slot_host_id=slot.card.get("host_id"), est_accel=accel,
+    job.update(eta_state="estimated", est_start_ts=start, est_end_ts=None if fallback else slot.available,
+               est_slot_host_id=slot.card.get("host_id"), est_instance_id=slot.card.get("instance_id"), est_accel=accel,
                eta_rough=slot.rough)
 
 

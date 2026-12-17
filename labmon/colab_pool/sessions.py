@@ -10,7 +10,9 @@ from .. import lease as LS
 from ..state import load_json
 from . import drive_plan as DP
 
+from .schedule import draining, fits_lifetime, _job_matches_card, refine_adopted_birth, session_born_at
 from .attempts import (
+    _queue_plan_in_conn,
     may_have_started, settle_unstarted, start_excluded, _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
 )
 from .leases import (
@@ -62,7 +64,9 @@ def _merge_live_sessions(
         owned = is_pool_owned_session(sname, grab, pool_id=pid)
         acc = _ACCEL_CANON.get(str(s.get("accel") or "CPU").strip().lower(), str(s.get("accel") or "CPU"))
         hm = bool(s.get("high_mem"))
+        born = session_born_at(s, now)
         live_list.append({
+            "born_at": born,
             "name": sname,
             "endpoint": str(s.get("endpoint") or ""),
             "accel": acc,
@@ -82,6 +86,7 @@ def _merge_live_sessions(
                 cur["identity_conflict"] = True
                 changed = True
                 continue
+            changed |= refine_adopted_birth(cur, born)
             ep_s = str(s.get("endpoint") or cur.get("endpoint") or "")
             if cur.get("endpoint") != ep_s or cur.get("accel") != acc or bool(cur.get("high_mem")) != hm:
                 cur["endpoint"], cur["accel"], cur["high_mem"] = ep_s, acc, hm
@@ -297,7 +302,7 @@ class _Inspection:
     now: float
     prov_online: bool
     events: list[dict[str, Any]]
-    board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None
+    idle_candidates: list[dict[str, Any]]
     pending_bindings: list[tuple[str, str | None, int | None, str | None, str | None]] | None
     pending_finish_recs: list[tuple[str, str | None, dict[str, Any]]] | None
     pending_lease_starts: list[dict[str, Any]] | None
@@ -483,7 +488,7 @@ def _inspect_launching_in_tx(
     ep_rec = load_json(EP._file(hid), None) if hid else None
     if _ephemeral_matches_launch_card(ep_rec, card):
         lop = str(card.get("launch_op_id") or f"sync-{hid}")
-        com = _commit_launching_card_running_in_tx(conn, check.pid, check.owner, sname, card, check.grab, lop, check.now)
+        com = _commit_launching_card_running_in_tx(conn, check.pid, check.owner, sname, card, check.grab, lop, check.now, ep_rec)
         if com.get("launched"):
             if check.pending_bindings is not None:
                 check.pending_bindings.append((hid, iid, com.get("job_id"), com.get("attempt_id"), com.get("job_name")))
@@ -564,9 +569,13 @@ def _inspect_busy_or_idle_in_tx(
     # 3) 检测 warm_idle 空闲超时释放（无匹配此卡的待跑可调度任务且空闲超过 idle_release_s）
     if reason is None and st == "warm_idle":
         idle_since = card.get("idle_since")
-        if isinstance(idle_since, (int, float)) and check.idle_release_s >= 0 and (check.now - float(idle_since)) >= float(check.idle_release_s):
-            if _next_queued_job_in_conn(conn, check.pid, grab=check.grab, board_jobs=check.board_jobs, card=card, now=check.now) is None:
-                reason = f"热卡 {sname} 空闲满 {check.idle_release_s} 秒且无兼容待跑任务，自动释放止损"
+        compatible = [j for j in check.idle_candidates if _job_matches_card(j, card)]
+        if draining(card, check.now):
+            reason = "热卡已进入临期排空窗口，空闲自动释放"
+        elif compatible and not any(fits_lifetime(j, card, check.now) for j in compatible):
+            reason = "热卡剩余寿命不足以跑完待派任务，空闲自动释放"
+        elif not compatible and isinstance(idle_since, (int, float)) and 0 <= check.idle_release_s <= check.now - idle_since:
+            reason = f"热卡 {sname} 空闲满 {check.idle_release_s} 秒且无兼容待跑任务，自动释放止损"
 
     if (reason is not None and card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed"
             and "delivery_until" not in card):
@@ -627,6 +636,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     prov_online: bool = True,
     events: list[dict[str, Any]],
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    history=None,
     pending_bindings: list[tuple[str, str | None, int | None, str | None, str | None]] | None = None,
     pending_finish_recs: list[tuple[str, str | None, dict[str, Any]]] | None = None,
     pending_lease_starts: list[dict[str, Any]] | None = None,
@@ -636,13 +646,16 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     launching 强凭证补交与超时收敛、401 失联空卡与空闲超时托管热卡。"""
 
     from .sync import inspect_delivery
-    check = _Inspection(
-        pid, owner, idle_release_s, grab, now, prov_online, events, board_jobs,
-        pending_bindings, pending_finish_recs, pending_lease_starts, pending_lease_resets,
-    )
     warm = grab.get("warm_cards") or {}
     changed, _ = _ensure_lease_owner_checked_in_tx(grab, LS.ident(), now, pid=pid, owner=owner, events=events)
     changed |= bool(consume_terminals(conn, pid, grab, now, events=events))
+    candidates = []
+    if any(c.get("state") == "warm_idle" for c in warm.values()):
+        candidates = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, history=history)
+    check = _Inspection(
+        pid, owner, idle_release_s, grab, now, prov_online, events, candidates,
+        pending_bindings, pending_finish_recs, pending_lease_starts, pending_lease_resets,
+    )
     for sname, card in list(warm.items()):
         if not isinstance(card, dict) or not is_pool_owned_session(sname, grab, pool_id=pid):
             continue
@@ -788,6 +801,7 @@ def _reconcile_task_with_sessions_in_tx(
             "high_mem": hm,
             "state": "warm_idle",
             "adopted": False,
+            "born_at": att.get("first_delivered_at") or att.get("submit_at") or round(now, 3),
             "created_at": round(now, 3),
             "first_idle_at": round(now, 3),
             "idle_since": round(now, 3),
@@ -911,11 +925,11 @@ def _converge_allocated_session_in_tx(
     tid = str(task.get("id") or "")
     # 抢卡期间队列可能重排，分配到卡后按同一规则选当前首个兼容任务。
     selected = _next_queued_job_in_conn(
-        conn, pid, grab=grab, exclude_task_id=tid, board_jobs=board_jobs, card=card, now=now,
+        conn, pid, grab=grab, exclude_task_id=tid, board_jobs=board_jobs, card=card, now=now, fresh=True,
         exclude_job_ids={orig_jid} if cancel_req and isinstance(orig_jid, int) else set(),
     )
     if selected is not None:
-        bound = _reserve_warm_card_launch_in_tx(conn, pid, card, selected, grab, now, exclude_task_ids={tid})
+        bound = _reserve_warm_card_launch_in_tx(conn, pid, card, selected, grab, now, exclude_task_ids={tid}, fresh=True)
         if bound.get("bound"):
             reassigned = selected["job_id"] != orig_jid
             task.update(status="done", done_at=ts, updated_at=ts, rev=int(task.get("rev") or 0) + 1,

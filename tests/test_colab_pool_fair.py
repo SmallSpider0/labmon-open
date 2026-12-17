@@ -276,6 +276,201 @@ class ColabFairScheduleTest(MediumTest):
                 if actor == other or phase == "busy":
                     self.assertNotIn("pending_job", card)
 
+    def aged_card(self, hours):
+        hid = "labmon-pool-aged"
+        _register_online_pool_card(hid, "aged", now=self.now)
+        with DB.colab_write_tx("模拟托管实例已运行时长") as conn:
+            raw = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()
+            ps = json.loads(raw[0])
+            ps["grab"]["warm_cards"][hid]["created_at"] = self.now - hours * 3600
+            conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), self.pid))
+        return hid
+
+    def adopt(self, **timing):
+        session = dict(name="manual", endpoint="ep-manual", accel="L4", **timing)
+        CP.handle_provider_heartbeat(self.pid, dict(_sample(self.now+1), reconciled=True, sessions=[session]),
+                                     provider_id="p1", t=self.now+1)
+        return CP.adopt_manual_session(self.pid, "manual", who=self.owner, t=self.now+2)
+
+    def test_adopt_old_card_keeps_physical_start(self):
+        self.add(True, "short | echo ok # est_min=5")
+        born = self.now - 22*3600
+        result = self.adopt(started_at=born)
+        self.assertEqual(result["card"]["born_at"], born)
+        self.assertIsNone(result["absorbed"])
+        self.assertTrue(self.overview()["warm_cards"][0]["draining"])
+
+    def test_adopt_unknown_age_skips_estimated_job(self):
+        self.add(True, "long | echo ok # est_min=600")
+        result = self.adopt()
+        self.assertIsNone(result["card"]["born_at"])
+        self.assertIsNone(result["absorbed"])
+        self.assertIsNone(self.overview()["warm_cards"][0]["card_deadline"])
+        self.assertEqual(self.overview()["waiting"][0]["name"], "long")
+
+    def test_adopt_later_heartbeat_only_shortens_lifetime(self):
+        from labmon import colab_host as host
+        daemon = host.ColabHostDaemon(pool_id=self.pid, urls=["https://board.invalid"], token="test",
+                                      state_path=self.tmp / "host_state.json")
+        self.adopt()
+        raw = dict(name="manual", endpoint="ep-manual", accel="L4")
+        for delta, hours in ((3, 21), (4, 1)):
+            daemon.state.note_managed_session("manual", dict(endpoint="ep-manual", started_at=self.now-hours*3600))
+            sessions = daemon._enrich_sessions([raw])
+            t = self.now+delta
+            CP.handle_provider_heartbeat(self.pid, dict(_sample(t), reconciled=True, sessions=sessions),
+                                         provider_id="p1", t=t)
+            self.assertEqual(self.overview()["warm_cards"][0]["card_deadline"], self.now+9000)
+        self.assertIsNone(daemon._enrich_sessions([dict(raw, endpoint="other")])[0].get("started_at"))
+
+    def test_adopt_agent_supplies_earlier_boot(self):
+        from labmon import agent
+        self.add(True, "probe | echo ok")
+        self.assertIsNotNone(self.adopt()["absorbed"])
+        cmd, = agent.provider_poll(self.pid, timeout=0, t=self.now+3)["commands"]
+        pl = cmd["payload"]
+        EP.sync_agent_state(pl["host_id"], instance_id=pl["instance_id"], t=self.now+4,
+                            status={"running": []}, meta={"started_at": self.now-22*3600})
+        self.assertTrue(self.overview()["warm_cards"][0]["draining"])
+
+    def test_launch_rechecks_estimate_after_reservation(self):
+        from labmon import agent
+        self.add(True, "exact | echo ok # est_min=150")
+        result = self.adopt(born_at=self.now+2-21*3600)
+        self.assertEqual(result["absorbed"]["job_name"], "exact")
+        poll = agent.provider_poll(self.pid, timeout=0, t=self.now+62)
+        self.assertNotIn("launch_worker", [c["op"] for c in poll["commands"]])
+        with DB.colab_read_conn() as conn:
+            row = conn.execute("SELECT status FROM colab_jobs WHERE job_id=?", (result["absorbed"]["job_id"],)).fetchone()
+            self.assertEqual(row[0], "queued")
+        self.assertEqual(self.overview()["warm_cards"][0]["state"], "launching")
+        t = result["card"]["launch_deadline"] + 1
+        agent.provider_record_heartbeat(self.pid, dict(_sample(t), reconciled=True, sessions=[]), provider_id="p1", t=t)
+        CP.colab_grab_tick(self.pid, t=t)
+        self.assertEqual(self.overview()["warm_cards"][0]["state"], "releasing")
+        self.assertEqual(self.overview()["waiting"][0]["name"], "exact")
+
+    def test_lifetime_releases_incompatible_idle_card_then_grabs(self):
+        CP.update_pool_config(self.pid, {"max_concurrent": 2}, who=self.owner)
+        self.aged_card(21)
+        self.add(True, "long | echo ok # est_min=160")
+        tick = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]
+        card = CP.get_pool_host_view(self.pid, who=self.owner, t=self.now)["warm_cards"][0]
+        self.assertEqual(card["state"], "releasing")
+        self.assertEqual(card["card_deadline"], self.now + 9000)
+        self.assertFalse(tick.get("absorbed"))
+        self.assertEqual(len(tick["dispatched"]), 1)
+
+    def test_drain_at_22h_even_without_estimate(self):
+        self.aged_card(22)
+        self.add(True, "unknown | echo ok")
+        self.assertTrue(self.overview()["warm_cards"][0]["draining"])
+        CP.colab_grab_tick(self.pid, t=self.now)
+        self.assertEqual(self.overview()["warm_cards"][0]["state"], "releasing")
+
+    def test_forecast_boundary_and_single_cold_start(self):
+        from labmon.colab_pool import schedule
+        hid = self.aged_card(21)
+        self.add(True, "exact | echo ok # est_min=150", "next | echo ok # est_min=15", "last | echo ok # est_min=30")
+        with DB.colab_read_conn() as conn:
+            raw = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()
+            rows, _, _ = CP._pool_waiting_preview(conn, self.pid, "测试", json.loads(raw[0])["grab"],
+                                                   now=self.now, viewer=self.owner)
+        first, second, third = rows
+        self.assertEqual((first["est_slot_host_id"], first["est_end_ts"]), (hid, self.now+9000))
+        self.assertEqual(second["est_switch_ts"], first["est_end_ts"])
+        self.assertEqual(second["est_start_ts"], first["est_end_ts"]+schedule.COLD_START_S)
+        self.assertIsNone(second["est_slot_host_id"])
+        self.assertEqual(third["est_start_ts"], second["est_end_ts"])
+        self.assertNotIn("est_switch_ts", third)
+
+    def test_oversize_warns_without_grab_loop(self):
+        self.add(False, "long | echo ok # est_min=1411")
+        self.assertIn("超时", self.overview()["waiting"][0]["lifetime_warning"])
+        op = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"][0]
+        result = CP.handle_grab_new_result(self.pid, op["op_id"], {
+            "ok": True, "session_name": op["session_name"], "accel": op["accel"], "high_mem": True,
+        }, t=self.now+1)
+        self.assertEqual(result["action"], "launched")
+        self.assertIn("超时", self.overview()["warm_cards"][0]["slots"][0]["lifetime_warning"])
+        self.assertEqual(len(_poll_and_sync_online(self.pid, self.now+2)), 1)
+
+    def test_floor_stops_grab_and_reuse_without_max_cu(self):
+        self.add(True, "new | echo ok # est_min=10")
+        EP.save_colab("alice", {"balance": 7, "updated": self.now}, t=self.now)
+        CP.update_pool_config(self.pid, {"min_balance_cu": 8}, who=self.owner)
+        self.assertFalse(CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid].get("dispatched"))
+        hid = self.aged_card(1)
+        row = self.overview()["waiting"][0]
+        self.assertEqual(row["eta_state"], "blocked")
+        with self.assertRaisesRegex(CP.ColabPoolError, "保护线"):
+            CP.dispatch_pool_lease_start(self.pid, hid, row["job_id"], t=self.now)
+        for text in ("余额 7", "已预留 0", "保护线 8"):
+            self.assertIn(text, row["why"])
+        CP.colab_grab_tick(self.pid, t=self.now+1)
+        card = self.overview()["warm_cards"][0]
+        self.assertEqual(card["state"], "warm_idle")
+        self.assertIn("低余额保护线", card["budget_block_reason"])
+        CP.update_pool_config(self.pid, {"min_balance_cu": 7}, who=self.owner)
+        self.assertEqual(self.overview()["waiting"][0]["eta_state"], "estimated")
+
+    def test_floor_rechecked_before_provider_delivery(self):
+        from labmon import agent
+        self.add(True, "new | echo ok # max_cu=3")
+        EP.save_colab("alice", {"balance": 10, "updated": self.now}, t=self.now)
+        op = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"][0]
+        CP.update_pool_config(self.pid, {"min_balance_cu": 8}, who=self.owner)
+        poll = agent.provider_poll(self.pid, timeout=0, t=self.now+1)
+        self.assertFalse([c for c in poll["commands"] if c["op"] == "new"])
+        CP.update_pool_config(self.pid, {"min_balance_cu": 7}, who=self.owner)
+        poll = agent.provider_poll(self.pid, timeout=0, t=self.now+2)
+        self.assertIn(op["op_id"], [c["op_id"] for c in poll["commands"]])
+
+    def test_forecast_cost_uses_reservations_and_floor_without_hard_stop(self):
+        CP.update_pool_config(self.pid, {"min_balance_cu": 5, "max_concurrent": 2}, who=self.owner)
+        EP.save_colab("alice", {"balance": 20, "updated": self.now}, t=self.now)
+        self.add(True, "live | echo ok # max_cu=5")
+        CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "live", host_id="busy", t=self.now)
+        self.aged_card(1)
+        self.add(False, "estimate | echo ok # est_min=60", "explicit | echo ok # max_cu=3 est_min=60")
+        estimate, explicit = self.overview()["waiting"]
+        self.assertEqual((estimate["available_cu"], estimate["est_cu"]), (10, 11.77))
+        self.assertTrue(estimate["budget_ddl"])
+        self.assertEqual(estimate["eta_state"], "estimated")
+        self.assertNotIn("est_cu", explicit)
+        self.assertNotIn("budget_ddl", explicit)
+
+    def test_member_limit_isolated_and_estimated_budget_private(self):
+        self.charge()
+        CP.update_pool_config(self.pid, {"member_cu_limit": 4}, who=self.owner)
+        self.aged_card(1)
+        self.add(True, "blocked | echo ok # est_min=15")
+        self.add(False, "other | echo ok # est_min=60")
+        allowed, blocked = self.overview()["waiting"]
+        self.assertEqual((allowed["name"], allowed["available_cu"]), ("other", 2))
+        self.assertEqual(allowed["est_cu"], 11.77)
+        self.assertTrue(allowed["budget_ddl"])
+        self.assertEqual(blocked["eta_state"], "blocked")
+        self.assertIn("成员 CU 上限", blocked["why"])
+        hidden = self.overview(self.member)["waiting"][1]
+        for k in ("available_cu", "est_cu", "budget_ddl", "budget_block_reason"):
+            self.assertNotIn(k, hidden)
+        self.assertNotIn("上限", hidden["why"])
+        with self.assertRaises(CP.ColabPoolError):
+            CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "blocked", host_id="other-vm", t=self.now)
+        tick = CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]
+        self.assertEqual(tick["absorbed"][0]["job_id"], allowed["job_id"])
+
+    def test_member_at_limit_cannot_trigger_grab(self):
+        self.charge()
+        CP.update_pool_config(self.pid, {"member_cu_limit": 3.5}, who=self.owner)
+        self.add(True, "held | echo ok")
+        self.assertFalse(CP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid].get("dispatched"))
+        self.add(False, "next | echo ok")
+        tick = CP.colab_grab_tick(self.pid, t=self.now+1)["pools"][self.pid]
+        self.assertEqual(len(tick["dispatched"]), 1)
+        self.assertEqual(self.overview()["waiting"][0]["user"], "bob")
+
     def test_idle_old_tier_requires_grab(self) -> None:
         CP.handle_provider_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
         _register_online_pool_card("labmon-pool-old", "old", accel="T4", now=self.now)

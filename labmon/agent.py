@@ -2698,6 +2698,7 @@ def provider_record_heartbeat(
     pid, _ = _norm_provider_pool_id(pool_id)
     now = util.now() if t is None else float(t)
     sessions_ok = bool(body.get("sessions_ok", True))
+    from .colab_pool.schedule import session_born_at
     raw_sessions = body.get("sessions")
     sessions: list[dict[str, Any]] = []
     has_ambiguous = bool(body.get("sessions_ambiguous", False))
@@ -2710,6 +2711,7 @@ def provider_record_heartbeat(
                 continue
             sessions.append({
                 "name": sname[:80],
+                "born_at": session_born_at(item, now),
                 "endpoint": str(item.get("endpoint") or "")[:120],
                 "accel": str(item.get("accel") or "CPU")[:32],
                 "high_mem": bool(item.get("high_mem")),
