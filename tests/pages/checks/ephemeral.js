@@ -3123,5 +3123,7 @@ module.exports = function register(ctx) {
     const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
     ok(!/\.cdr-[a-z-]+\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(pgCss) && !/\.cdr-[a-z-]+\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
        ".cdr-* 不得使用像素 flex-basis，防窄屏纵向留白");
+    has(ovCss, ".colab-pool-card .ph-leg-scroll { flex-wrap: wrap; overflow-x: visible; }",
+        "窄屏 640px 下 Colab 池趋势图图例行必须允许折行，防止 375px 右溢出");
   });
 };

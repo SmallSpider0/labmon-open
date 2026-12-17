@@ -1156,8 +1156,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
   .ph-foot { flex-wrap: wrap; min-height: 0; }
   .ph-foot .ph-stat { white-space: normal; }
   .ph-leg-scroll { flex-wrap: wrap; overflow-x: visible; }
-  .colab-pool-card .ph-foot { flex-wrap: nowrap; min-height: 26px; }
-  .colab-pool-card .ph-leg-scroll { flex-wrap: nowrap; overflow-x: auto; }
+  .colab-pool-card .ph-foot { flex-wrap: wrap; min-height: 0; }
+  .colab-pool-card .ph-leg-scroll { flex-wrap: wrap; overflow-x: visible; }
   .ph-u-ctrl { margin-left: auto; }
 }
 .pm-idle-note { padding: 4px 0 2px; }
