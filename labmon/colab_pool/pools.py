@@ -20,7 +20,7 @@ from ..state import file_sig, load_json
 from . import sharing
 from .guard import guard_view, provider_health
 from .model import (
-    DEFAULT_CONCURRENCY_MODE, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
+    DEFAULT_CONCURRENCY_MODE, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
     _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
@@ -279,6 +279,41 @@ def _visible_ledger(ledger: dict[str, Any], viewer: Actor | str | None) -> dict[
     return ledger
 
 
+def _pool_has_custom_config(
+    owner: str,
+    label: str,
+    max_c: int,
+    gpu_order: Sequence[str],
+    high_mem: bool,
+    def_to: int,
+    def_cu: float | None,
+    idle_s: int,
+    raw_ps: Mapping[str, Any],
+    grab: Mapping[str, Any],
+) -> bool:
+    """判定池主是否保存过任意非默认策略（供总览与前端唯一区分未激活空壳个人池）。"""
+    default_label = f"{_canonical_user(owner)} 的 Colab 池"
+    clean_label = str(label or "").strip()
+    if clean_label and clean_label != default_label:
+        return True
+    if grab.get("concurrency_mode") != DEFAULT_CONCURRENCY_MODE:
+        return True
+    if int(max_c) != DEFAULT_MAX_CONCURRENT:
+        return True
+    if list(gpu_order) or bool(high_mem):
+        return True
+    if int(def_to) != DEFAULT_TIMEOUT_MIN or def_cu is not None or int(idle_s) != DEFAULT_IDLE_RELEASE_S:
+        return True
+    if isinstance(raw_ps.get("require_drive_sync"), bool):
+        return True
+    if isinstance(raw_ps.get("member_weights"), Mapping) and bool(raw_ps["member_weights"]):
+        return True
+    if grab.get("targets"):
+        return True
+    gset = grab.get("settings") if isinstance(grab.get("settings"), Mapping) else {}
+    return int(grab.get("settings_rev") or 0) > 0 or any(gset.get(k) != v for k, v in GRAB_DEFAULT_SETTINGS.items())
+
+
 def _row_to_pool(
     conn: sqlite3.Connection,
     row: tuple[Any, ...],
@@ -334,7 +369,7 @@ def _row_to_pool(
         "members_ver": int(mver or 1),
         "shared": len(members) >= 2,
         **_concurrency_summary(int(max_c), grab),
-        "gpu_order": [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)],
+        "gpu_order": (gpu_order := [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)]),
         "high_mem": bool(high_mem),
         "effective_targets": eff_targets,
         "default_timeout_min": int(def_to),
@@ -359,6 +394,17 @@ def _row_to_pool(
         "created_at": float(created_at),
         "updated_at": float(updated_at),
     }
+    if is_viewer_owner:
+        inv_cnt = (
+            conn.execute("SELECT COUNT(*) FROM colab_pool_invites WHERE pool_id = ?", (pid,)).fetchone()
+            if DB._has_table(conn, "colab_pool_invites")
+            else None
+        )
+        out["pending_invites_count"] = int(inv_cnt[0]) if inv_cnt else 0
+        out["has_custom_config"] = _pool_has_custom_config(
+            str(owner), str(label or ""), int(max_c), gpu_order, bool(high_mem),
+            int(def_to), float(def_cu) if def_cu is not None else None, int(idle_s), raw_ps, grab,
+        )
     if include_ledger:
         out["cu_summary"] = _visible_ledger(_cu_ledger_in_conn(conn, str(pid), limit=50), for_viewer)
     return out
@@ -414,6 +460,8 @@ def _virtual_default_pool(
         "queues_count": 0,
         "job_counts": {"queued": 0, "running": 0, "stopping": 0, "done": 0, "failed": 0, "verify": 0},
         "active_leases": 0,
+        "pending_invites_count": 0,
+        "has_custom_config": False,
         "created_at": 0.0,
         "updated_at": 0.0,
     }

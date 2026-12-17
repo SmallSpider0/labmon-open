@@ -158,6 +158,7 @@ declare global {
   };
   function colabInvitationCount(): number;
   function colabInvitationsList(): any[];
+  function colabPoolIsUsable(p: any): boolean;
   function colabClearSensitive(): void;
   function colabClearPoolCache(pid: string): void;
   function colabSnapInvitationCount(): number | null;

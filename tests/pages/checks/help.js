@@ -236,6 +236,23 @@ module.exports = function register(ctx) {
     has(homeHtml, 'data-help="home_hosts"', "总览页主机卡片应包含 home_hosts 微提示");
     has(homeHtml, 'data-help="home_tl"', "总览页任务卡应包含 home_tl 微提示");
 
+    // #1229：全部 10 项 Colab 问号指引均能正常点开浮层并关联深读图文（colab）
+    const colabKeys = [
+      "colab_overview", "colab_invite_drive", "colab_auto_sync", "colab_queue_grab",
+      "colab_guard", "colab_policy", "colab_cu", "colab_drive", "colab_instances", "colab_usage",
+    ];
+    for (const ck of colabKeys) {
+      run(C, `(() => {
+        const btn = {dataset: {help: ${JSON.stringify(ck)}}, attrs: {}, setAttribute(a, v) { this.attrs[a] = String(v); }, getAttribute(a) { return this.attrs[a]; }};
+        helpTipToggle(btn);
+      })()`);
+      const popH = run(C, 'document.getElementById("htip").innerHTML');
+      ok(run(C, 'document.getElementById("htip").hidden') === false, `${ck} 问号气泡应正常展开`);
+      has(popH, 'href="#/help/standalone"', `${ck} 应指向接入与 Colab 帮助章节`);
+      has(popH, 'data-help-deep="colab"', `${ck} 应联动展开 colab 图文指南`);
+      run(C, "helpTipClose()");
+    }
+
     // 项目页（page.html）复用 common.js 微提示引擎，能正常渲染与点击开关
     const P = pjCtx(PJ, EVN);
     const appHtml = P.document.getElementById("app").innerHTML;

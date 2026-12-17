@@ -951,25 +951,35 @@ function homeHostsCard(opts = {}) {
   return `<div class="card"><div class="chd wrap"><b>主机概况</b>${helpTip("home_hosts")}${sumTxt}<span class="sp"></span>${modeSeg}<a class="sm nw" href="#/hosts">全部主机 →</a></div>`
     + homePoolStrip() + bodyHtml + endedFold + `</div>`;
 }
-// 首页是否需要展示普通用户「开始使用」4 步进度清单（唯一判定：home() 与 poll 定时刷新 /api/me 共用，#825）
+// 首页是否需要展示普通用户「开始使用」4 步进度清单（唯一判定：home() 与 poll 定时刷新 /api/me 共用，#825、#1229）
 function homeOnboardState() {
   const myPoolList = D.pool?.pools || [];
   const inAnyPool = !!(ME?.pools?.length || myPoolList.length);
   const poolActiveN = myPoolList.reduce((a, p) => a + (p.total ?? p.hosts?.length ?? 0), 0);
   const poolAllReturned = inAnyPool && myPoolList.length > 0 && poolActiveN === 0;
-  const noHost = !myHosts().length && !hasPoolCompute();      // 确实没有可用主机且不在任何有主机的共有池才提（#15、#212、#224）
-  const show = !!(LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned)));
-  return {show, noHost, poolAllReturned};
+  const mc = D.my_colab || (typeof ACC !== "undefined" && ACC.me?.colab) || ME?.colab;
+  const rawColabPools = Array.isArray(D.colab_pools) && D.colab_pools.length
+    ? D.colab_pools
+    : ((typeof colabHasData === "function" && colabHasData(mc) && typeof colabPoolsList === "function") ? colabPoolsList() : []);
+  const colabPools = typeof colabPoolIsUsable === "function"
+    ? rawColabPools.filter(colabPoolIsUsable)
+    : rawColabPools;
+  const colabPoolN = colabPools.length;
+  const colabInvN = typeof colabInvitationCount === "function" ? colabInvitationCount() : 0;
+  const hasColabCompute = colabPoolN > 0;
+  const noHost = !myHosts().length && !hasPoolCompute() && !hasColabCompute;      // 确实没有可用主机、共有池或 Colab 池才提（#15、#212、#224、#1229）
+  const show = !!(LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned && !hasColabCompute)));
+  return {show, noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute};
 }
 const showHomeOnboard = () => homeOnboardState().show;
-// 首页新用户实时 4 步上手进度清单（#825）：复用 /api/me（ME）与当前快照（D），不加额外后端请求
-function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
+// 首页新用户实时 4 步上手进度清单（#825、#1229）：复用 /api/me（ME）与当前快照（D），不加额外后端请求
+function homeOnboardCard({noHost, poolAllReturned, colabPoolN = 0, colabInvN = 0, hasColabCompute = false, fleetN, optOutN}) {
   const M = (typeof ACC !== "undefined" && ACC.me) || ME;
   const urls = guideBoardUrls(null, {me: M});
   const prefSsh = mySshHosts(M).preferred;
   const setupPrompt = aiOnboardPrompt(urls.primary, M?.entry, {hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl, sshHost: prefSsh});
   const projPrompt = aiOnboardPrompt(urls.primary, M?.entry, {kind: "project", hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
-  const step1Ok = !noHost && !(!myHosts().length && poolAllReturned);
+  const step1Ok = !noHost && !(!myHosts().length && poolAllReturned && !hasColabCompute);
   const tokN = Array.isArray(M?.tokens) ? M.tokens.length : 0;
   const step2Ok = tokN > 0;
   const pushCfg = M?.push || {};
@@ -978,7 +988,7 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
   const step4Ok = projN > 0;
   const doneN = [step1Ok, step2Ok, step3Ok, step4Ok].filter(Boolean).length;
 
-  // 步骤 1：算力已分配（含已分共有池与目录围栏摘要）
+  // 步骤 1：算力已分配（含已分共有池、目录围栏与 Colab 池/邀请摘要）
   const poolInfos = Array.isArray(M?.pool_info) && M.pool_info.length
     ? M.pool_info
     : (D.pool?.pools || []).map(p => ({host_id: p.host_id || (p.id === "pool" ? "pool" : `pool:${p.id}`), label: p.label || p.id, user_root: null}));
@@ -994,10 +1004,17 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
         return p.user_root ? `${nm}，目录围栏 <code>${esc(p.user_root)}</code>` : nm;
       }).join("；"));
     }
+    if (colabPoolN > 0) bits.push(`可用 Colab 池 ${colabPoolN} 个`);
+    if (colabInvN > 0) bits.push(`另有 ${colabInvN} 份待接受的 Colab 池邀请`);
     s1Desc = bits.join(" · ") || "已分配可用算力。";
-    s1Acts = `<a class="btn mini-btn" href="#/hosts">查看算力</a>`;
+    const actBtns = [];
+    if (mh.length || poolInfos.length) actBtns.push(`<a class="btn mini-btn" href="#/hosts">查看算力</a>`);
+    if (colabPoolN > 0 || colabInvN > 0) actBtns.push(`<a class="btn mini-btn" href="#/colab">前往 Colab 池</a>`);
+    s1Acts = actBtns.join(" ") || `<a class="btn mini-btn" href="#/hosts">查看算力</a>`;
   } else {
-    s1Desc = !myHosts().length && poolAllReturned
+    s1Desc = colabInvN > 0
+      ? `你有 ${colabInvN} 份待接受的 Colab 池邀请：前往<a href="#/colab">Colab 池</a>确认 Google 邮箱即可直接使用算力；也可请管理员${esc(ONBOARD.hosts)}。`
+      : !myHosts().length && poolAllReturned
       ? `你所属的共有算力池当前暂无在用主机（池内主机均已归还或暂未上线）：可在<a href="#/pool">算力池</a>查看状态，或联系管理员补充池内主机。`
       : optOutN
       ? `你名下有 ${optOutN} 台服务器当前处于仅监控状态：可在<a href="#/hosts/scm">平台服务器</a>一键重新接入本人调度，也可请管理员分配其他主机或加入共有算力池。`
@@ -1005,6 +1022,7 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
       ? `你名下有 ${fleetN} 台组内服务器（当前暂未接入调度，可在<a href="#/hosts/scm">平台服务器</a>查看）：开机并空闲后会自动接入本人调度，也可请管理员分配主机或加入共有算力池。`
       : `你的账号还没有能用的主机：请管理员${esc(ONBOARD.hosts)}。`;
     s1Acts = [
+      colabInvN > 0 ? `<a class="btn pri mini-btn" href="#/colab">前往 Colab 池</a>` : "",
       poolAllReturned ? `<a class="btn mini-btn" href="#/pool">查看算力池</a>` : "",
       fleetN ? `<a class="btn mini-btn" href="#/hosts/scm">前往平台服务器</a>` : "",
       M?.write ? `<button type="button" class="btn mini-btn" data-drw="#/ext/new">接入主机</button>` : "",
@@ -1552,10 +1570,10 @@ function homeReportNotice(selfView) {
 }
 
 function home(opts = {}) {
-  const {show: showOb, noHost, poolAllReturned} = homeOnboardState();
+  const {show: showOb, noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute} = homeOnboardState();
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
   const optOutN = fleetSrvs.filter(s => s.manage?.opt_out).length;
-  const intro = showOb ? homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) : "";
+  const intro = showOb ? homeOnboardCard({noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute, fleetN, optOutN}) : "";
   const kd = homeKpiData();
   const {allJobs, allw, waitMeta, alerts} = kd;
   let alertsHtml = "";

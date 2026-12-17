@@ -234,7 +234,7 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
   - `POST /api/colab/pools/<pid>/members/accept`（`{invite_id, google_email?}`，已有邮箱可省、首次必填）在账号互斥与单个 SQLite 写事务内校验邀请归属、规范化保存邮箱、消费邀请、写入正式成员、递增 `members_ver` 并登记本池及受邮箱修改影响池的授权意图；任一步失败整笔回滚。
   - 改邮箱按所有正式成员池先撤旧再授新；清空邮箱仅撤销托管 Drive 权限，保留算力资格与历史文件。退出（`leave`）、移出（`remove`）与删号统一走 `_revoke_member_in_tx`，立即失效看板资格并持久化撤权意图（供给端离线期间保留直至确认完成），不删除历史结果文件。存在未清理托管权限或在途操作时阻断删除池主账号。
 - **权限边界与投影隔离**：
-  - `/overview.json` 顶层新增 `colab_invitation_count`（待接受邀请数）；`colab_pools[]` 仅含正式所属池，其 `my_drive` 仅含 `{state, error_code, can_retry}` 摘要、不含目录链接。
+  - `/overview.json` 顶层新增 `colab_invitation_count`（待接受邀请数）；`colab_pools[]` 仅含正式所属池，其 `my_drive` 仅含 `{state, error_code, can_retry}` 摘要、不含目录链接；仅池主视角附带 `pending_invites_count`（本池待确认邀请整数计数）与 `has_custom_config`（是否保存过任意非默认池配置或抢卡策略，布尔值），非池主视角均剥离（`/api/colab/pools` 与 `/api/colab/pools/<pid>` 同口径）。
   - `GET /api/colab/pools` 与 `GET /api/colab/pools/<pid>` 在非池主成员 `my_drive.state === "shared"` 时附加规范 `folder_id`、`webViewLink`（严格校验 `https://drive.google.com/drive/folders/<id>`）与 `can_fetch: null`。
   - 仅 `GET /api/colab/pools/<pid>/members` 向池主及同池授权管理员（角色与实际作用域均为 `admin`）返回其他正式成员邮箱（`active[]`），且不下发他人目录链接；`pending[]` 不含邮箱，`revocations[]` 不展示完整历史邮箱。
   - 失败响应读 `error`：`400` 参数或邮箱非法、`401` 未登录、`403` 无权限或资格失效、`404` 账号不存在、`409` 已入池/邀请已结束/不可重试/池主不可退出/备机 `standby`。

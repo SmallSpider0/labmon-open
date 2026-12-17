@@ -302,3 +302,63 @@ class SharingTest(MediumTest):
         self.assertEqual(handler._get_colab_pool(member, detail)[0], 403)
         self.assertNotIn("webViewLink", str(handler._get_colab_pools(member, "")))
         self.assertEqual(self.poll()[0]["op"], "drive_revoke")
+
+    def test_pending_invites_count_projection(self):
+        """池主在总览与池列表真实投影待确认邀请数，非池主（含管理员成员）绝不泄露该字段。"""
+        alpha_id = users.Ident("alpha", "user", frozenset(["read"]), "cookie", "session")
+        gamma_id = users.Ident("gamma", "admin", frozenset(["read", "admin"]), "cookie", "session")
+        delta_id = users.Ident("delta", "user", frozenset(["read"]), "cookie", "session")
+
+        def by_id(rows, pid):
+            return next(p for p in rows if p["pool_id"] == pid)
+
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 0)
+        self.assertEqual(by_id(pool.list_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 0)
+        self.assertEqual(by_id(pool.overview_pools_for_user(delta_id), "colab:delta")["pending_invites_count"], 0)
+
+        iid = self.invite("beta")
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 1)
+        self.assertEqual(by_id(pool.list_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 1)
+
+        self.join("gamma")
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 1)
+        self.assertNotIn("pending_invites_count", by_id(pool.overview_pools_for_user(gamma_id), self.pid))
+        self.assertNotIn("pending_invites_count", by_id(pool.list_pools_for_user(gamma_id), self.pid))
+        self.assertNotIn("pending_invites_count", pool.get_pool(self.pid, for_viewer=gamma_id))
+
+        pool.withdraw_invite(self.pid, iid, who="alpha")
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 0)
+
+    def test_has_custom_config_projection(self):
+        """池主保存任意非默认并发/保护/抢卡策略后均由后端唯一投影 has_custom_config，非池主剥离。"""
+        alpha_id = users.Ident("alpha", "user", frozenset(["read"]), "cookie", "session")
+        gamma_id = users.Ident("gamma", "admin", frozenset(["read", "admin"]), "cookie", "session")
+        delta_id = users.Ident("delta", "user", frozenset(["read"]), "cookie", "session")
+
+        def mine():
+            return next(p for p in pool.overview_pools_for_user(alpha_id) if p["pool_id"] == self.pid)
+
+        self.assertFalse(mine()["has_custom_config"])
+        self.assertFalse(next(p for p in pool.overview_pools_for_user(delta_id) if p["pool_id"] == "colab:delta")["has_custom_config"])
+
+        cases = [
+            ({"concurrency_mode": "manual"}, {"concurrency_mode": "auto"}),
+            ({"max_concurrent": 1}, {"max_concurrent": 5}),
+            ({"default_timeout_min": 60}, {"default_timeout_min": 360}),
+            ({"idle_release_s": 0}, {"idle_release_s": 300}),
+            ({"label": "我的训练池"}, {"label": ""}),
+            ({"require_drive_sync": False}, None),
+        ]
+        for patch, reset in cases:
+            pool.update_pool_config(self.pid, patch, who=alpha_id)
+            self.assertTrue(mine()["has_custom_config"], f"保存 {patch!r} 后应投影 has_custom_config=True")
+            if reset is not None:
+                pool.update_pool_config(self.pid, reset, who=alpha_id)
+                self.assertFalse(mine()["has_custom_config"], f"还原 {reset!r} 后应回到 has_custom_config=False")
+
+        self.join("gamma")
+        self.assertNotIn("has_custom_config", next(p for p in pool.overview_pools_for_user(gamma_id) if p["pool_id"] == self.pid))
+        self.assertNotIn("has_custom_config", pool.get_pool(self.pid, for_viewer=gamma_id))
+
+        pool.update_colab_grab_settings("colab:delta", {"min_min": 3}, who=delta_id)
+        self.assertTrue(next(p for p in pool.overview_pools_for_user(delta_id) if p["pool_id"] == "colab:delta")["has_custom_config"])
