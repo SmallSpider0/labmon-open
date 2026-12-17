@@ -692,13 +692,13 @@ function navModel(r) {
   const cbBal = cbPools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
   const cbHasBal = cbPools.some(p => typeof p.balance === "number");
   const cbInvTxt = cbInv ? `${cbInv} 个待接受邀请` : "";
-  top.push({k: "colab", href: "#/colab", ico: icon("cloud"), label: "Colab 池", ab: "Colab 池", on: r.kind === "colab", bad: cbN,
+  top.push({k: "colab", href: "#/colab", ico: icon("cloud"), label: "Colab池", ab: "Colab池", on: r.kind === "colab", bad: cbN,
     full: cbPools.length
-      ? `Colab 池：${cbPools.length} 个池，在线 ${cbLive} 台${cbHasBal ? `，剩 ${g1(cbBal)} CU` : ""}${cbInvTxt ? `，${cbInvTxt}` : ""}${cbN > cbInv ? `，${cbN - cbInv} 条提醒` : ""}`
-      : (cbInvTxt ? `Colab 池：${cbInvTxt}` : "Colab 池：个人与互信共享 Colab 池"),
+      ? `Colab池：${cbPools.length} 个池，在线 ${cbLive} 台${cbHasBal ? `，剩 ${g1(cbBal)} CU` : ""}${cbInvTxt ? `，${cbInvTxt}` : ""}${cbN > cbInv ? `，${cbN - cbInv} 条提醒` : ""}`
+      : (cbInvTxt ? `Colab池：${cbInvTxt}` : "Colab池：个人与互信共享 Colab池"),
     sub: cbInvTxt
       ? (cbPools.length ? `${cbInv} 份邀请 · ${cbPools.length} 个池` : cbInvTxt)
-      : (cbPools.length ? `${cbPools.length} 个池 · 在线 ${cbLive} 台${cbHasBal ? ` · ${g1(cbBal)} CU` : ""}` : "个人 / 共享 Colab 池")});
+      : (cbPools.length ? `${cbPools.length} 个池 · 在线 ${cbLive} 台${cbHasBal ? ` · ${g1(cbBal)} CU` : ""}` : "个人 / 共享 Colab池")});
   if (D.disk?.df || D.disk?.error) {
     const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : "读取失败";
     top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "共享盘", ab: "共享盘", on: r.kind === "disk", bad: dkN,
@@ -831,7 +831,7 @@ function tabbarCatalog(r, nm = navModel(r)) {
   const pool = top.find(x => x.k === "pool");
   if (pool) push("pool", "常用功能", {...pool, tbLabel: "算力池"});
   const colab = top.find(x => x.k === "colab");
-  if (colab) push("colab", "常用功能", {...colab, tbLabel: "Colab 池"});
+  if (colab) push("colab", "常用功能", {...colab, tbLabel: "Colab池"});
   const disk = top.find(x => x.k === "disk");
   if (disk) push("disk", "常用功能", {...disk, tbLabel: "共享盘"});
   if (me) push("me", "常用功能", {...me, label: "我的账号", tbLabel: "我的"});
@@ -1006,7 +1006,7 @@ document.body.classList.toggle("mini", ST.get("mini", false));
 let LAST_HOSTS_TAB = "";
 const HOST_TAB_LABELS = {all: "全部", scm: "平台服务器", custom: "独立主机"};
 function hostBackCrumbs(h) {
-  if (h && isEphemeralHost(h)) return [{label: "Colab 池", href: "#/colab"}];
+  if (h && isEphemeralHost(h)) return [{label: "Colab池", href: "#/colab"}];
   const out = [{label: "主机", href: "#/hosts"}];
   let sub = "";
   if (h && isLocalDiskHost(h) && (LAST_HOSTS_TAB === "custom" || !LAST_HOSTS_TAB)) sub = "custom";
@@ -1047,7 +1047,7 @@ function topbar(r) {
     title = "算力池";
     extra = poolNewBtn("mini-btn pri");
   } else if (r.kind === "colab") {
-    title = "Colab 池";
+    title = "Colab池";
   } else if (r.kind === "disk") {
     title = "共享盘";
   } else if (r.kind === "people") {

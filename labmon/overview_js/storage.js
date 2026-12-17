@@ -1238,7 +1238,7 @@ function ephEndedSec(es, where, title = true) {
 // 旧的主机地址（#/host/<已结束实例>）与抽屉已结束态共用
 function ephEndedCard(e, where = "host") {
   const isDrw = where === "host-drw";
-  const foot = `<div class="sm mut" style="margin-top:6px">再要卡请重新申请；这次的用量记在 <a href="#/colab">Colab 池</a>。${isDrw ? "" : ` <a href="#/colab">返回 Colab 池</a>`}</div>`;
+  const foot = `<div class="sm mut" style="margin-top:6px">再要卡请重新申请；这次的用量记在 <a href="#/colab">Colab池</a>。${isDrw ? "" : ` <a href="#/colab">返回 Colab池</a>`}</div>`;
   const hd = e?.releasing
     ? `<b>这台临时实例释卡待确认</b><span class="sm mut">实例可能仍在计费，请先核实已停止</span>`
     : `<b>这台临时实例已结束</b><span class="sm mut">关掉的实例开不回来，不再作为主机显示</span>`;

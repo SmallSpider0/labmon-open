@@ -126,6 +126,13 @@ declare global {
     upgradeRequired: boolean;
     checkedAt: number;
   };
+  function colabProviderUpgradeState(pool: any, driveMeta?: ReturnType<typeof colabDriveSetupMeta>): {
+    needed: boolean;
+    driveUpgrade: boolean;
+    guardUpgrade: boolean;
+    online: boolean;
+  };
+  function colabProviderUpgradeBanner(pool: any, ds?: ReturnType<typeof colabDriveSetupMeta>): string;
   function colabDriveBlockMeta(reason: string | null | undefined): {
     code: string;
     label: string;

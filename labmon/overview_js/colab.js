@@ -97,8 +97,22 @@ function colabDriveSetupMeta(pool) {
   const ready = (pool?.drive_share_ready ?? info?.drive_share_ready) === true && protocol === 1 && scope !== "none";
   const autoSyncReady = ready && scope === "full" && syncProtocol === 1
     && (pool?.drive_sync_ready ?? info?.drive_sync_ready) === true;
-  const code = String(pool?.drive_setup_code ?? info?.drive_setup_code ?? (protocol === 0 ? "upgrade_required" : (ready ? "ready" : "unknown")));
+  const rawCode = String(pool?.drive_setup_code ?? info?.drive_setup_code ?? "");
   const checkedAt = Number(pool?.drive_checked_at ?? info?.drive_checked_at ?? 0) || 0;
+  // 区分「从未接入供给端」与「曾接入的旧版待升级」：未在线、无 last_seen 且无旧版 guard_version 时绝不误挂「待升级供给端」
+  const providerOnline = pool?.provider_online === true || info?.online === true;
+  const hasKnownOffline = pool?.provider_online === false || info?.online === false;
+  const lastSeen = info && typeof info.last_seen === "number" && Number.isFinite(info.last_seen) ? info.last_seen : null;
+  const hasLegacyGuard = !!(info && typeof info.guard_version === "number" && Number.isFinite(info.guard_version) && info.guard_version < 1);
+  const neverConnected = !providerOnline && hasKnownOffline && lastSeen === null && !hasLegacyGuard && !checkedAt;
+  if (neverConnected && (protocol === 0 || rawCode === "upgrade_required" || rawCode === "setup_required" || !rawCode)) {
+    return {
+      known: false, ready: false, protocol: null, syncProtocol: null, autoSyncReady: false, scope: "none", code: "",
+      level: /** @type {"ok" | "warn" | "bad" | "mute"} */ ("mute"),
+      badge: "", label: "", canBidirectional: false, upgradeRequired: false, checkedAt: 0,
+    };
+  }
+  const code = rawCode || (protocol === 0 ? "upgrade_required" : (ready ? "ready" : "unknown"));
   if (protocol === 0 || code === "upgrade_required") {
     return {
       known: true, ready: false, protocol: 0, syncProtocol, autoSyncReady: false, scope: "none", code: "upgrade_required",
@@ -143,6 +157,22 @@ function colabDriveSetupMeta(pool) {
     label: colabDriveErrorText(code),
     canBidirectional: false, upgradeRequired: false, checkedAt,
   };
+}
+
+/**
+ * 统一判定 Colab 池本机供给端是否属于「曾接入的旧版待升级」（排除从未接入的新池；顶栏、黄色升级横幅、4 步清单避让与抽屉共用唯一实现）。
+ * @param {any} pool
+ * @param {ReturnType<typeof colabDriveSetupMeta>} [driveMeta]
+ */
+function colabProviderUpgradeState(pool, driveMeta = colabDriveSetupMeta(pool)) {
+  const info = pool?.provider_info || pool?.provider || null;
+  const online = pool?.provider_online === true || info?.online === true;
+  const lastSeen = info && typeof info.last_seen === "number" && Number.isFinite(info.last_seen) ? info.last_seen : null;
+  const hasLegacyGuard = !!(info && typeof info.guard_version === "number" && Number.isFinite(info.guard_version) && info.guard_version < 1);
+  const seenBefore = online || lastSeen !== null || hasLegacyGuard;
+  const driveUpgrade = !!driveMeta?.upgradeRequired;
+  const guardUpgrade = seenBefore && hasLegacyGuard;
+  return {needed: driveUpgrade || guardUpgrade, driveUpgrade, guardUpgrade, online};
 }
 
 /**
@@ -2125,7 +2155,10 @@ function colabCompactResBars(p, liveEntries, now) {
   const vPct = vTot > 0 ? Math.min(100, Math.round(100 * vUsed / vTot)) : 0;
   const mPct = mTot > 0 ? Math.min(100, Math.round(100 * mUsed / mTot)) : 0;
   const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
-  const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
+  const stale = colabSyncStale(
+    {updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active},
+    {managed: !p._legacy_fallback, isOwner: !!p.is_owner, providerOnline: !!p.provider_online},
+  );
   const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
   const nextLot = p.next_lot || (Array.isArray(p.lots) ? p.lots[0] : null) || null;
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
@@ -2135,8 +2168,18 @@ function colabCompactResBars(p, liveEntries, now) {
   const cuShort = bal != null
     ? `${g1(bal)} CU${rate ? ` · ${g1(rate)}/h` : ""}${stale ? " · 已过时" : (nextLot?.exp_date ? ` · ${nextLot.exp_date}到期` : "")}`
     : "未同步";
+  const unsyncedCuTip = !p.is_owner
+    ? "尚未同步 CU 余额（等待池主供给端同步）"
+    : p._legacy_fallback
+      ? "尚未同步 CU 余额（运行 labmon colab sync）"
+      : (p.provider_online ? "尚未同步 CU 余额（可点击「立即同步」）" : "尚未同步 CU 余额（接通本机供给端后自动刷新）");
+  const unsyncedCuHtml = !p.is_owner
+    ? "未同步（等待池主供给端同步）"
+    : p._legacy_fallback
+      ? "未同步（运行 <code>labmon colab sync</code>）"
+      : (p.provider_online ? "未同步（可点击「立即同步」）" : "未同步（接通本机供给端后自动刷新）");
   const cuTipParts = [
-    bal != null ? `当前余额：${g1(bal)} CU` : "尚未同步 CU 余额（运行 labmon colab sync）",
+    bal != null ? `当前余额：${g1(bal)} CU` : unsyncedCuTip,
     rate ? `消耗速率：${g1(rate)} CU/h` : "",
     stale ? stale.tip : "",
     exp ? exp.text : "",
@@ -2149,7 +2192,7 @@ function colabCompactResBars(p, liveEntries, now) {
     : `<div class="pres-row pres-row-msg"><span class="pres-lbl">内存</span><span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无池内运行任务"}</span></div>`;
   const cuRow = bal != null
     ? `<div class="pres-row" ${cuTipParts.length ? tip(cuTipParts.join("\n")) : ""}><span class="pres-lbl">CU</span>${segBar([{w: cuPct, bg: cuLow ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num${cuLow ? " bad" : ""}">${esc(cuShort)}</span></div>`
-    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">CU</span><span class="sm mut">未同步（运行 <code>labmon colab sync</code>）</span></div>`;
+    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">CU</span><span class="sm mut">${unsyncedCuHtml}</span></div>`;
   const syncing = !!COLAB_SYNCING[p.pool_id];
   const needSyncBtn = !!(p.is_owner && p.provider_online && (stale || bal == null || syncing));
   const canSync = !!(needSyncBtn && LIVE && ME?.write !== false && !syncing);
@@ -2333,13 +2376,14 @@ function colabRacksSec(p, liveEntries, now) {
     const guardHtml = guardParts.length ? `<div class="colab-card-guard sm num">${guardParts.join('<span class="mut">·</span>')}</div>` : "";
     const cardDrHtml = typeof colabDriveResultHtml === "function" && curJ?.drive_result ? colabDriveResultHtml(curJ, {compact: true}) : "";
     const dotBg = (isRescuing || isDriveExpired) ? "var(--bad)" : (h ? hostDot(h) : (wc?.state === "releasing" || wc?.state === "draining_release" ? "var(--warn)" : "var(--ok)"));
+    const ftLeftTxt = qUser ? `使用人：${qUser}` : hid;
     cards.push(`<div class="prc">
-      <div class="prc-hd"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm">${esc(label)}</b><span class="prc-sp num">${esc(specTxt)}</span><span class="sp"></span>${reuseBadge}${stBadge}</div>
+      <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm" title="${esc(label)}">${esc(label)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span>${reuseBadge}${stBadge}</span></div>
       ${slotHtml}
       ${resRows.length ? `<div class="prc-cpu">${resRows.join("")}</div>` : ""}
       ${guardHtml}
       ${cardDrHtml}
-      <div class="prc-ft"><span class="sm mut">${esc(qUser ? `使用人：${qUser}` : hid)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>
+      <div class="prc-ft"><span class="prc-ft-l sm mut" title="${esc(ftLeftTxt)}">${esc(ftLeftTxt)}</span><span class="prc-acts">${ltBtn}${stopKeepBtn}${relBtn}</span></div>
     </div>`);
   }
   const sm = colabSupplyMeta(p, now);
@@ -2350,9 +2394,9 @@ function colabRacksSec(p, liveEntries, now) {
       ? `<button type="button" class="btn mini-btn pri" data-cp-act="adopt" data-cpid="${esc(p.pool_id)}" data-sname="${esc(s.name)}" data-hid="${esc(s.host_id || "")}" data-iid="${esc(s.instance_id || "")}"${adoptDis}>收编</button>`
       : "";
     cards.push(`<div class="prc">
-      <div class="prc-hd"><span class="cdot" style="background:var(--muted)"></span><b class="prc-nm">${esc(s.name)}</b><span class="prc-sp num">${esc(specTxt)}</span><span class="sp"></span><span class="badge b-mute tag-sm">手工会话</span></div>
+      <div class="prc-hd"><span class="prc-title"><span class="cdot" style="background:var(--muted)"></span><b class="prc-nm" title="${esc(s.name)}">${esc(s.name)}</b></span><span class="prc-meta"><span class="prc-sp num">${esc(specTxt)}</span><span class="badge b-mute tag-sm">手工会话</span></span></div>
       <div class="pslots c2"><div class="pslot ext"><div class="ps-top"><span class="ps-id num">#1</span><span class="ps-nm">外部</span></div><div class="ps-hsub sm mut">手动开启的 Colab 会话，可一键收编入池复用</div></div></div>
-      <div class="prc-ft"><span class="sm mut">未纳管外部会话</span><span class="prc-acts">${adoptBtn}</span></div>
+      <div class="prc-ft"><span class="prc-ft-l sm mut" title="未纳管外部会话">未纳管外部会话</span><span class="prc-acts">${adoptBtn}</span></div>
     </div>`);
   }
   const fKey = `colab-racks:${p.pool_id}`;
@@ -2537,6 +2581,7 @@ function colabMemberOnboardPrompt(p) {
 function colabOwnerDrivePrompt(pid, p = null) {
   const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
   const {poolRoot, driveShareReady, autoSyncReady, setupMeta} = colabPoolDriveMeta(p);
+  const up = colabProviderUpgradeState(p, setupMeta);
   return aiOnboardPrompt(urls.primary, ME?.entry, {
     kind: "colab_drive_setup",
     poolId: pid,
@@ -2544,7 +2589,7 @@ function colabOwnerDrivePrompt(pid, p = null) {
     poolRoot,
     shareReady: driveShareReady,
     autoSyncReady,
-    upgradeRequired: !!setupMeta?.upgradeRequired,
+    upgradeRequired: up.needed,
     hasCa: urls.hasCa,
     lanUrl: urls.lanUrl,
     publicUrl: urls.pubUrl,
@@ -3146,8 +3191,9 @@ function colabShellTeaserSec(shellPool) {
 function colabOwnerChecklistSec(p, liveEntries, now) {
   if (!p?.is_owner) return "";
   const sm = colabSupplyMeta(p, now);
-  // 正在展示离线风险/抢救/核对等高优告警横幅时，不抢占顶部空间
+  // 正在展示离线风险/抢救/核对等高优告警横幅，或老供给端需直接展示紧凑黄色升级横幅时，不回弹 4 步新手清单
   if (sm.showBanner) return "";
+  if (colabProviderUpgradeState(p).needed) return "";
   const pid = p.pool_id;
   const {steps, doneN, allDone} = colabOwnerSteps(pid, p, {liveEntries, isEmptyGuide: false});
   if (allDone) return "";
@@ -3571,12 +3617,44 @@ function colabCliVersionStrip(pool) {
 }
 
 /**
+ * 池主旧版供给端待升级醒目黄色操作横幅（无论供给端当前是否在线均展示，复用 .colab-supply-banner.is-warn 与 AI/手动升级入口）。
+ * 非池主成员与从未接入供给端的新池一律返回空串。
+ * @param {any} p
+ * @param {ReturnType<typeof colabDriveSetupMeta>} [ds]
+ */
+function colabProviderUpgradeBanner(p, ds = colabDriveSetupMeta(p)) {
+  if (!p?.is_owner) return "";
+  const up = colabProviderUpgradeState(p, ds);
+  if (!up.needed) return "";
+  const aiPrompt = colabOwnerDrivePrompt(p.pool_id, p);
+  const featTxt = up.driveUpgrade && up.guardUpgrade
+    ? "自动目录共享、三段同步与离线兜底保护"
+    : up.driveUpgrade
+      ? "自动目录共享与云盘三段同步"
+      : "按需防休眠与断网兜底保护";
+  const offNote = up.online ? "；算力排队不受影响。" : "，升级重装后守护将自动重连上线；算力排队不受影响。";
+  const msgTxt = `当前本机供给端版本较旧，请升级命令行并重装常驻守护以启用${featTxt}${offNote}`;
+  return `<div class="colab-supply-banner is-warn colab-upgrade-banner" data-colab-upgrade-banner="${esc(p.pool_id)}">
+    <div class="colab-supply-hd">
+      <b>本机供给端版本较旧，需要升级</b>
+      <span class="badge b-warn tag-sm">待升级供给端</span>
+      ${helpTip("colab_auto_sync")}
+      <span class="sp"></span>
+      <button type="button" class="btn mini-btn pri" data-copy="${esc(aiPrompt)}" data-colab-upgrade-ai="${esc(p.pool_id)}">复制给 AI 自动升级</button>
+    </div>
+    <div class="colab-supply-msg sm">${esc(msgTxt)}</div>
+    ${colabDriveManualFold(p.pool_id, {...ds, upgradeRequired: true}, {cls: "colab-manual-inline", summary: "不用 AI，手动升级命令"})}
+  </div>`;
+}
+
+/**
  * 池主本机供给端在线但云盘共享或自动同步尚未就绪时的紧凑提示条（AI 提示词优先 + 折叠手动命令，不影响算力排队）。
  * @param {any} p
  */
 function colabDriveSetupStrip(p) {
   if (!p?.is_owner || !p.provider_online) return "";
   const ds = colabDriveSetupMeta(p);
+  if (colabProviderUpgradeState(p, ds).needed) return "";
   if (!ds.known || ds.autoSyncReady) return "";
   if (ds.ready && ds.syncProtocol !== 1) return "";
   const aiPrompt = colabOwnerDrivePrompt(p.pool_id, p);
@@ -3657,13 +3735,20 @@ function colabPoolCard(p, hostsById, now) {
 
   const modeTxt = shared ? `多人共享 · ${p.members.length} 人` : "单人池";
   const driveSetup = colabDriveSetupMeta(p);
-  const driveNeedsTop = driveSetup.known && !driveSetup.ready;
-  // 顶栏严格仅留 1 个最关键标识（异常/未就绪云盘优先，否则展示池类型），次级状态安静归入副行，杜绝药丸堆砌
-  const topKeyTag = driveNeedsTop
-    ? `<span class="badge b-${driveSetup.level} tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`
-    : `<span class="badge ${shared ? "b-acc" : "b-mute"} tag-sm">${esc(modeTxt)}</span>`;
+  const upgradeSt = colabProviderUpgradeState(p, driveSetup);
+  const ownerUpgradeTop = !!p.is_owner && upgradeSt.needed;
+  const driveNeedsTop = !!p.is_owner && (ownerUpgradeTop || (driveSetup.known && !driveSetup.ready));
+  // 顶栏严格仅留 1 个最关键标识（池主待升级/未就绪云盘优先；普通成员/非池主管理员不展示不可操作的技术黄标，安静展示池类型）
+  const topKeyTag = ownerUpgradeTop
+    ? `<span class="badge b-warn tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.upgradeRequired ? driveSetup.label : "本机供给端版本较旧，建议升级以启用按需防休眠与断网兜底保护")}>待升级供给端</span>`
+    : driveNeedsTop
+      ? `<span class="badge b-${driveSetup.level} tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`
+      : `<span class="badge ${shared ? "b-acc" : "b-mute"} tag-sm">${esc(modeTxt)}</span>`;
   const gpuOrder = Array.isArray(p.gpu_order) && p.gpu_order.length ? p.gpu_order.join(" → ") : "";
-  const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
+  const stale = colabSyncStale(
+    {updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active},
+    {managed: !p._legacy_fallback, isOwner: !!p.is_owner, providerOnline: !!p.provider_online},
+  );
   const balTxt = p.balance != null ? `剩 ${g1(p.balance)} CU` : "未同步 CU";
   const rateTxt = !stale && p.rate != null && p.rate > 0 ? ` · ${g1(p.rate)}/h` : (stale ? " · 数据已过时" : "");
   // 分角色实时分步上手清单（全完/跑过首单自动收起；展示时合并云盘与供给引导，杜绝重复条与双蓝色主按钮）
@@ -3679,20 +3764,33 @@ function colabPoolCard(p, hostsById, now) {
   const capCls = capInfo.tone === "warn" ? " is-warn" : capInfo.tone === "acc" ? " is-acc" : "";
   const subParts = [];
   if (driveNeedsTop) subParts.push(esc(modeTxt));
-  else if (driveSetup.known) {
+  else if (!p.is_owner && upgradeSt.needed) {
+    subParts.push(`<span class="colab-sub-status is-mute">池主供给端待升级（不影响算力排队）</span>`);
+  } else if (!p.is_owner && driveSetup.known && !driveSetup.ready) {
+    subParts.push(`<span class="colab-sub-status is-mute">云盘共享待池主配置</span>`);
+  } else if (driveSetup.known) {
     subParts.push(`<span class="colab-sub-status is-${driveSetup.level}" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`);
   }
   subParts.push(`<span class="colab-cap-hint${capCls}" data-colab-cap="${esc(p.pool_id)}" ${tip(capInfo.tip)}>${esc(capInfo.text)}</span>`);
   if (gpuOrder || p.high_mem) subParts.push(esc(`${gpuOrder || "默认卡型"}${p.high_mem ? " · 高内存" : ""}`));
   if (shared) subParts.push(`成员：${p.members.map(esc).join("、")}`);
   if (sm.kind !== "ok") subParts.push(esc(sm.label));
-  if (sm.upgradeHint && p.is_owner) subParts.push(`<span class="colab-exp-warn">${esc(sm.upgradeHint)}</span>`);
-  if (stale) subParts.push(p.provider_online ? `余额数据已过时` : `数据已过时 · 运行 <code>labmon colab sync</code> 刷新`);
+  if (sm.upgradeHint && p.is_owner && !ownerUpgradeTop) subParts.push(`<span class="colab-exp-warn">${esc(sm.upgradeHint)}</span>`);
+  if (stale) {
+    subParts.push(
+      !p.is_owner
+        ? "余额数据已过时（等待池主供给端同步）"
+        : p._legacy_fallback
+          ? `数据已过时 · 运行 <code>labmon colab sync</code> 刷新`
+          : (p.provider_online ? "余额数据已过时" : "余额数据已过时 · 恢复本机供给端后自动刷新"),
+    );
+  }
   if (exp) subParts.push(`<span class="colab-exp-${esc(exp.level || "ok")}">${esc(exp.text)}</span>`);
   const subHtml = `<div class="pool-top-sub colab-pool-sub sm mut">${subParts.join(" · ")}</div>`;
 
-  // 供给健康 / 离线冻结 / 结果抢救高优横幅（优先级高于普通冷却与抢卡面板）
+  // 供给健康 / 离线冻结 / 结果抢救高优横幅，以及池主旧版供给端黄色操作横幅（绝不被新手清单吞掉）
   const supplyBannerHtml = colabSupplyBanner(p, now, {surface: "card"});
+  const upgradeBannerHtml = p.is_owner ? colabProviderUpgradeBanner(p, driveSetup) : "";
   const driveStripHtml = checklistHtml
     ? ""
     : (p.is_owner ? colabDriveSetupStrip(p) : colabMyDriveStrip(p));
@@ -3719,6 +3817,7 @@ function colabPoolCard(p, hostsById, now) {
       ${slimBarHtml}
     </div>
     ${supplyBannerHtml}
+    ${upgradeBannerHtml}
     ${driveStripHtml}
     ${cliHintHtml}
     ${grabPanelHtml}
@@ -4446,13 +4545,14 @@ function colabEditDrawer(pid) {
   };
   const provMeta = colabSupplyMeta(provPool, now);
   const provDriveMeta = colabDriveSetupMeta(provPool);
+  const provUp = colabProviderUpgradeState(provPool, provDriveMeta);
   const provBadgeCls = provMeta.level === "ok" ? "b-ok" : (provMeta.level === "bad" ? "b-bad" : (provMeta.level === "warn" ? "b-warn" : "b-mute"));
   const provConfigured = !!(st.hostView?.provider?.configured ?? p?.provider_info?.configured);
   const actionDis = st.hostLoading ? " disabled" : dis;
   const tokenBtn = (act, label) => colabConfirmBtn(JSON.stringify([act, pid]), `data-ced="${act}"${actionDis}`, label,
     "旧令牌将立即失效，本机供给端需要新令牌才能继续连接。");
   const ownerAiPrompt = isOwner
-    ? (provPool.provider_online && provDriveMeta.known && !provDriveMeta.autoSyncReady
+    ? (provUp.needed || (provPool.provider_online && provDriveMeta.known && !provDriveMeta.autoSyncReady)
         ? colabOwnerDrivePrompt(pid, provPool)
         : colabOwnerOnboardPrompt(pid, provPool))
     : "";

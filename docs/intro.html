@@ -818,7 +818,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <li>记录不连贯时搜「事件缺口」，查看文件轮转或跳过损坏行的原因。</li>
     </ol></figcaption>
   </figure>
-  <p class="routes"><span>平台服务器 <code>#/hosts/scm</code></span><span>独立主机 <code>#/hosts/custom</code></span><span>Colab 池 <code>#/colab</code></span></p>
+  <p class="routes"><span>平台服务器 <code>#/hosts/scm</code></span><span>独立主机 <code>#/hosts/custom</code></span><span>Colab池 <code>#/colab</code></span></p>
   <p class="routes"><span>我的账号 <code>#/me</code></span><span>人员与账号 <code>#/people</code>（管理员）</span></p>
   <p class="src">细节：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">docs/workbench.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#页面">fleet.md「页面」</a></p>
 </section>
@@ -1920,8 +1920,8 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机；看板不中转源码、断点与产物文件。</li>
         <li>供给端同步就绪后自动完成开跑前拉取、运行中断点增量回传与结束后产物和完整日志交付；成员本机用 <code>drive push</code> 仅传轻量源码，大资产在 VM 内直接下载落盘 Drive，结束后优先执行 <code>wait</code> 或页面给出的 <code>drive fetch</code> 命令取回。</li>
         <li>供给端失联满 3 分钟会自动冻结新派单并向有计费卡的池主推送提醒；正常上传产物不报抢救，仅回传失败或超时进入 25 分钟限时抢救窗，抢救期间勿删目录或强行释卡，本机彻底断网时由实例独立兜底止损。</li>
-        <li>成员收到邀请后在「Colab 池」确认本人 Google 邮箱即可入池排队，供给端自动共享个人 Drive 目录；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接与取回命令仅对有效成员本人可见。</li>
-        <li>在侧栏「Colab 池」独立页查余额、有效并发、Drive 同步就绪状态、排队阻塞原因、抢卡进度、单价与预算余量；池主可在池头直接点「抢卡设置」按单端点时间轴调节 15 秒起固定巡检间隔（默认 30 秒）、一键同步余额与会话、立即试抢或释放空闲热卡，若仍提示释卡待确认，请核对对应会话是否还在计费。</li>
+        <li>成员收到邀请后在「Colab池」确认本人 Google 邮箱即可入池排队，供给端自动共享个人 Drive 目录；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接与取回命令仅对有效成员本人可见。</li>
+        <li>在侧栏「Colab池」独立页查余额、有效并发、Drive 同步就绪状态、排队阻塞原因、抢卡进度、单价与预算余量；池主可在池头直接点「抢卡设置」按单端点时间轴调节 15 秒起固定巡检间隔（默认 30 秒）、一键同步余额与会话、立即试抢或释放空闲热卡，若仍提示释卡待确认，请核对对应会话是否还在计费。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>
