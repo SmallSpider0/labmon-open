@@ -1907,28 +1907,32 @@ def _lock_dead_alert(q: dict, lane: dict, where: str, unfinished: int) -> dict:
     return alert(key, "agent", msg)
 
 
-def _shared_pool_relaunching(q: dict, sv: dict, work: dict, t: float) -> bool:
-    """判断共享队列所属池是否有成员主机刚经 overview.relaunch 成功拉起 worker（处于 SHARED_DEAD_GRACE_S 宽限窗内，#1265）。"""
+def _shared_pool_relaunching(q: dict, sv: dict, work: dict, t: float) -> float | None:
+    """返回共享队列所属池成员主机在 SHARED_DEAD_GRACE_S 宽限窗内经 overview.relaunch 成功拉起的最新时间戳，无则返回 None（#1265）。"""
     relaunch_map = work.get("relaunch")
     if relaunch_map is None:
         raw = load_json(state_dir() / "relaunch.json", {})
         relaunch_map = raw if isinstance(raw, dict) else {}
         work["relaunch"] = relaunch_map
     if not relaunch_map:
-        return False
+        return None
     pid = q.get("reg_shared")
     cands: set[str] = set(sv.get("consumers") or ())
     pm = work.get("pool_map") or {}
     if pid and pid in pm:
         cands.update(str(h) for h in (pm[pid].get("hosts") or ()) if h)
+    latest: float | None = None
     for hid in cands:
         rec = relaunch_map.get(hid)
         if not isinstance(rec, dict) or rec.get("rc") != 0:
             continue
         rt = rec.get("t")
-        if isinstance(rt, (int, float)) and not isinstance(rt, bool) and 0 <= t - float(rt) < SHARED_DEAD_GRACE_S:
-            return True
-    return False
+        if isinstance(rt, (int, float)) and not isinstance(rt, bool):
+            rt_f = float(rt)
+            # overview.relaunch 以 round(time.time()) 落盘，允许至多 5 秒并发/取整超前
+            if -5.0 <= t - rt_f < SHARED_DEAD_GRACE_S and (latest is None or rt_f > latest):
+                latest = rt_f
+    return latest
 
 
 def _shared_lock_dead_suppressed(
@@ -1944,9 +1948,9 @@ def _shared_lock_dead_suppressed(
 ) -> bool:
     """共享队列 lock_dead 去抖状态机（#1265）：
     - 池内有在线 worker（sv['up']）或因非成员阻挡托管（lane['managed']）时清零不可达计时，并记录是否处于新鲜在线态（sv['fresh_up']）；
-    - 从新鲜在线态或刚经 overview.relaunch 成功拉起进入不可达时，连续至少 2 轮且持续满 SHARED_DEAD_GRACE_S 才报 lock_dead，
-      避免 worker 升级/拉起或单轮瞬时不可达误报；
-    - 从未在线或已退化为 worker_slow（状态已超 STALE_S 过期）后进程消失的共享队列不进入去抖，及时告警。"""
+    - 从新鲜在线态进入不可达，或失联期间发生更新的 overview.relaunch 成功拉起（latest_rt > rec['relaunch_t']）时，
+      均按 SHARED_DEAD_GRACE_S 宽限（连续至少 2 轮且满窗）再报 lock_dead；同一次拉起仅记一次，超窗仍未上线照报；
+    - 从未在线且无新拉起，或已退化为 worker_slow（状态已超 STALE_S 过期）后进程消失的共享队列不进入去抖，及时告警。"""
     sdead = work.setdefault("shared_dead", {})
     qid = q["id"]
     rec = sdead.get(qid)
@@ -1967,6 +1971,14 @@ def _shared_lock_dead_suppressed(
             rec.pop("down_since", None)
             rec.pop("down_n", None)
         return False
+    prev_rt = rec.get("relaunch_t")
+    prev_rt_f = float(prev_rt) if isinstance(prev_rt, (int, float)) and not isinstance(prev_rt, bool) else 0.0
+    latest_rt = _shared_pool_relaunching(q, sv, work, t)
+    if latest_rt is not None and latest_rt > prev_rt_f:
+        rec["relaunch_t"] = latest_rt
+        rec["down_since"] = min(latest_rt, t)
+        rec["down_n"] = 1
+        return True
     down_since = rec.get("down_since")
     if isinstance(down_since, (int, float)) and not isinstance(down_since, bool):
         since = float(down_since)
@@ -1985,7 +1997,7 @@ def _shared_lock_dead_suppressed(
         and not isinstance(fresh_t, bool)
         and 0 <= t - float(fresh_t) <= fresh_win
     )
-    if recently_fresh or _shared_pool_relaunching(q, sv, work, t):
+    if recently_fresh:
         rec["down_since"] = t
         rec["down_n"] = 1
         return True

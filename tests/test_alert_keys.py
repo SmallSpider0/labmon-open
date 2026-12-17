@@ -554,6 +554,34 @@ class LockDeadAlertTest(MediumTest):
         sr2 = C.build(cfg_r, probes_r, out_r, lan_ok, glob_down, t=t0 + C.SHARED_DEAD_GRACE_S + 5)
         self.assertEqual([a["key"] for a in sr2["alerts"] if a["key"].startswith("lock_dead:")], ["lock_dead:l_pool"])
 
+    def test_shared_queue_mid_outage_relaunch_extends_once_without_reset_loop(self):
+        """#1265 Codex R1 P2：已进入失联去抖期间发生新的 relaunch 成功，宽限窗从拉起时刻顺延一次；同一次拉起超 120s 仍照报。"""
+        t0 = 1_796_030_000.0
+        (self.d / "hosts.toml").write_text('[pools.p1]\nlabel = "算力池 P1"\nhosts = ["h1"]\n', encoding="utf-8")
+        cfg, probes, glob_up = self._shared_setup(t0, pid="p-sh-mid")
+        out_dir = self.d / "out_sh_mid"
+        glob_down = {"hosts": [{"id": "h1", "label": "成员机 1", "worker_up": False, "worker_slow": False, "status": {
+            "t": t0 - 300, "caps": ["shq1", "shq2"], "shared_pools": ["p1"], "shared_scope": {"p1": None},
+        }}]}
+        lan_ok = {"ok": True, "since": None}
+        # t0 在线 -> t0+60 首次失联进入去抖
+        C.build(cfg, probes, out_dir, lan_ok, glob_up, t=t0)
+        s1 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=t0 + 60)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s1["alerts"]))
+        # t0+170 成员机经 overview.relaunch 成功拉起 -> t0+180（虽距原失联已满 120s，但刚拉起仅 10s）不误报
+        relaunch_t = t0 + 170
+        save_json(state_dir() / "relaunch.json", {"h1": {"t": relaunch_t, "rc": 0, "err": ""}})
+        s2 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=t0 + 180)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s2["alerts"]))
+        # t0+240（距同一次拉起 70s < 120s）：仍在本次拉起宽限窗内，且绝不重复重置 down_since
+        s3 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=t0 + 240)
+        self.assertFalse(any(a["key"].startswith("lock_dead:") for a in s3["alerts"]))
+        # t0+290（距同一次拉起恰好满 120s）：未恢复上线，必须照报 lock_dead（未因反复读同一 relaunch.json 无限延期）
+        s4 = C.build(cfg, probes, out_dir, lan_ok, glob_down, t=relaunch_t + C.SHARED_DEAD_GRACE_S)
+        als = [a for a in s4["alerts"] if a["key"].startswith("lock_dead:")]
+        self.assertEqual([a["key"] for a in als], ["lock_dead:l_pool"])
+        self.assertNotIn("PID None", als[0]["msg"])
+
 
 class AlertSourceTest(LargeTest):
     def test_no_legacy_alert_keys_in_labmon_source(self):
