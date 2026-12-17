@@ -1625,11 +1625,12 @@ module.exports = function register(ctx) {
     const hMemDrw = el(CMem, "drwp").innerHTML;
     clean(hMemDrw, "#1184 共享池成员池详情抽屉");
     has(hMemDrw, "让 AI 使用此共享池");
-    has(hMemDrw, "AI 自动发现");
+    has(hMemDrw, "复制给 AI 使用此池");
+    ok(!hMemDrw.includes("AI 自动发现") && !hMemDrw.includes("SSH 私钥"), "成员抽屉不应堆多余药丸或无关 SSH 私钥免责声明");
     ok(!hMemDrw.includes("colab host token") && !hMemDrw.includes("colab host install") && !hMemDrw.includes("生成供给端令牌"),
       "非池主成员池详情抽屉严守脱敏边界，绝不展示池主令牌或供给端安装步骤");
 
-    // 4. 空池态（无任何 Colab 池与旧 my_colab）：清晰分流「用别人共享的 Colab」与「分享自己的 Colab」+ 恶意字符转义安全
+    // 4. 空池态（无任何 Colab 池与旧 my_colab）：极简等高双角色分流「用别人共享的 Colab」与「接入自己的 Colab」+ 恶意字符转义安全
     const emptySnap = JSON.parse(JSON.stringify(snap));
     emptySnap.colab_pools = [];
     delete emptySnap.my_colab;
@@ -1640,7 +1641,8 @@ module.exports = function register(ctx) {
     clean(hEmpty, "#1184 空池态 #/colab");
     has(hEmpty, 'data-colab-onboard="colab:amy"');
     has(hEmpty, "用别人共享的 Colab");
-    has(hEmpty, "分享自己的 Colab");
+    has(hEmpty, "接入自己的 Colab");
+    has(hEmpty, "复制给 AI 自动接入");
     has(hEmpty, "labmon colab host token --pool colab:amy --save");
 
     const evilSnap = JSON.parse(JSON.stringify(offSnap));
@@ -3171,6 +3173,12 @@ module.exports = function register(ctx) {
       const btnCnt = (blk.match(/<button\b/g) || []).length;
       ok(btnCnt <= 2, `池卡顶栏按钮数须严格 <= 2，实际 ${btnCnt}：${blk}`);
     }
+    const topHdBlocks = [...hOwn.matchAll(/<div class="chd wrap pool-top-hd">([\s\S]*?)<\/div>/g)].map(m => m[1]);
+    ok(topHdBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有 .pool-top-hd`);
+    for (const hd of topHdBlocks) {
+      const badgeCnt = (hd.match(/class="badge\b/g) || []).length;
+      ok(badgeCnt <= 1, `池卡顶栏最多保留 1 个核心状态标识（防药丸堆砌），实际 ${badgeCnt}：${hd}`);
+    }
     // 池主正常新鲜态左栏不裸露同步按钮
     const bossCard = hOwn.slice(hOwn.indexOf('data-colab-pool="colab:boss"'), hOwn.indexOf('data-colab-pool="colab:amy"'));
     ok(!bossCard.includes('class="btn mini-btn colab-sync-btn"'), "正常新鲜态左栏不应裸露同步按钮");
@@ -3182,6 +3190,7 @@ module.exports = function register(ctx) {
     has(hEdit, 'data-colab-prov-sec="1"');
     has(hEdit, "复制给 AI 自动处理");
     has(hEdit, "不用 AI，手动命令与令牌管理");
+    ok(!hEdit.includes("SSH 私钥"), "Colab 编辑抽屉不应出现无关的 SSH 私钥免责声明");
     has(hEdit, 'data-help="colab_guard"');
     has(hEdit, 'data-help="colab_auto_sync"');
     has(hEdit, 'data-help="colab_policy"');
@@ -3246,11 +3255,14 @@ module.exports = function register(ctx) {
     has(hZero, 'data-help="colab_overview"');
     has(hZero, 'data-help="colab_invite_drive"');
     has(hZero, "用别人共享的 Colab");
-    has(hZero, "分享自己的 Colab");
-    has(hZero, "不用安装任何 Colab 工具");
+    has(hZero, "接入自己的 Colab");
+    has(hZero, "复制给 AI 自动接入");
+    has(hZero, "本机不用安装任何工具");
     has(hZero, "待接受的 Colab 池邀请");
+    ok(!hZero.includes("免安装") && !hZero.includes("AI 优先") && !hZero.includes("SSH 私钥") && !hZero.includes("先改池设置") && !hZero.includes("按你的使用方式选一项"),
+      "零池分流卡须极简克制，严禁出现多余药丸、无关 SSH 声明与冗余按钮");
 
-    // 4a-2. 后端预建未激活空壳个人池（normal --as empty 真实形态）：必须直接展示双角色分流卡，绝不展示冷冰冰的「待升级供给端」空壳池卡
+    // 4a-2. 后端预建未激活空壳个人池（normal --as empty 真实形态）：必须直接展示极简双角色分流卡，绝不展示冷冰冰的「待升级供给端」空壳池卡
     const shellSnap = {
       ...structuredClone(zeroSnap),
       colab_invitation_count: 0,
@@ -3272,8 +3284,10 @@ module.exports = function register(ctx) {
       }],
     };
     const carolMe = {...newUserMe, name: "carol"};
+    let carolGe = null;
     const CShell = mkCtx(ovSrc, structuredClone(shellSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
       if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(shellSnap.colab_pools), invitations: []})};
+      if (u === "api/account/google-email") return {ok: true, status: 200, json: async () => ({ok: true, google_email: carolGe, revision: carolGe ? 1 : 0})};
       return {ok: true, status: 200, json: async () => ({ok: true})};
     }, me: carolMe});
     CShell.RR = RR;
@@ -3283,11 +3297,20 @@ module.exports = function register(ctx) {
     clean(hShell, "#1229 预建未激活空壳个人池双角色分流");
     has(hShell, 'data-colab-empty-guide="1"', "仅含未激活空壳个人池时必须展示双角色分流卡");
     has(hShell, "用别人共享的 Colab");
-    has(hShell, "分享自己的 Colab");
-    has(hShell, "先改池设置", "空壳个人池右列应提供「先改池设置」次级入口直达编辑抽屉");
-    has(hShell, 'data-drw="#/colab/edit/colab%3Acarol"');
-    ok(!hShell.includes("待升级供给端") && !hShell.includes('class="card pool-card colab-pool-card"'),
-      "未激活空壳个人池不得误展示冷冰冰的单人空壳池卡或「待升级供给端」");
+    has(hShell, "接入自己的 Colab");
+    has(hShell, "去填 Google 邮箱", "未绑邮箱时左栏底部仅留轻量次级入口「去填 Google 邮箱」");
+    has(hShell, "复制给 AI 自动接入");
+    has(hShell, "预览指令");
+    has(hShell, "不用 AI，手动命令");
+    ok(!hShell.includes("待升级供给端") && !hShell.includes('class="card pool-card colab-pool-card"') && !hShell.includes("先改池设置") && !hShell.includes("SSH 私钥"),
+      "未激活空壳个人池不得展示空壳池卡、多余设置按钮或无关 SSH 声明");
+    // 已绑定 Google 邮箱时左栏仅显安静绑定提示，零多余按钮
+    carolGe = "carol@example.test";
+    await run(CShell, 'accLoad("googleEmail")');
+    const hShellBound = el(CShell, "view").innerHTML;
+    has(hShellBound, "已绑定");
+    has(hShellBound, "carol@example.test");
+    ok(!hShellBound.includes("去填 Google 邮箱"), "已绑定 Google 邮箱时左栏不重复显示填邮箱按钮");
     // 一旦接通供给端、开启共享或产生任务/余额，即自动切入完整池卡（含池主上手清单）
     run(CShell, 'D.colab_pools[0].provider_online = true; D.colab_pools[0].provider_info.configured = true; render(false);');
     const hActivated = el(CShell, "view").innerHTML;
@@ -3355,11 +3378,12 @@ module.exports = function register(ctx) {
     ok(run(CMemNew, 'colabPoolIsUsable({pool_id: "colab:zoe", is_owner: true, provider_online: true})') === true,
       "供给端在线的个人池应判定为可用算力");
 
-    // 6. 窄屏布局防空白：新增 .colab-role-grid / .colab-role-card 严禁像素 flex-basis
+    // 6. 窄屏布局防空白：新增 .colab-role-grid / .colab-role-col 严禁像素 flex-basis，且去掉盒套盒/虚线框
     const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
-    has(ovCss, ".colab-role-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);");
+    has(ovCss, ".colab-role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }");
+    has(ovCss, ".colab-role-col { display: flex; flex-direction: column; justify-content: space-between;");
     has(ovCss, ".colab-role-grid { grid-template-columns: minmax(0, 1fr); }");
-    ok(!/\.colab-role-(?:card|grid)\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
-      ".colab-role-card 与 .colab-role-grid 不得使用像素 flex-basis");
+    ok(!/\.colab-role-(?:col|grid)\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
+      ".colab-role-col 与 .colab-role-grid 不得使用像素 flex-basis");
   });
 };

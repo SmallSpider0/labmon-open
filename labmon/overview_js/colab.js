@@ -2532,7 +2532,7 @@ function colabOwnerDrivePrompt(pid, p = null) {
 /**
  * 池主手动 CLI 命令折叠框唯一实现（零池引导、池主上手清单与编辑抽屉共用，默认折叠）。
  * @param {string} pid
- * @param {{summary?: string, includeDebug?: boolean, extraHtml?: string, open?: boolean}} [opts]
+ * @param {{summary?: string, includeDebug?: boolean, extraHtml?: string, open?: boolean, cls?: string}} [opts]
  */
 function colabOwnerManualFold(pid, opts = {}) {
   const manualSteps = [
@@ -2545,7 +2545,8 @@ function colabOwnerManualFold(pid, opts = {}) {
   const debugLine = opts.includeDebug
     ? `<div class="sm mut" style="margin-top:8px">前台调试运行：</div><div class="storage-note-cmd" style="margin-top:4px"><code>${esc(`labmon colab host run --pool ${pid}`)}</code><button type="button" class="btn mini-btn" data-copy="${esc(`labmon colab host run --pool ${pid}`)}">复制调试命令</button></div>`
     : "";
-  return `<details class="dfold colab-manual-fold"${opts.open ? " open" : ""}>
+  const cls = opts.cls ? `dfold colab-manual-fold ${opts.cls}` : "dfold colab-manual-fold";
+  return `<details class="${cls}"${opts.open ? " open" : ""}>
     <summary class="sm mut">${esc(opts.summary || "不用 AI，手动命令")}</summary>
     <div class="colab-manual-body">
       <div class="row wrap" style="justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
@@ -2670,44 +2671,55 @@ function colabMemberHasActivity(p, liveEntries) {
 }
 
 /**
- * 零池空态（或仅剩后端预建未激活空壳个人池时）双角色分流引导卡（清晰区分「用别人共享的 Colab」与「分享自己的 Colab」）。
+ * 零池空态（或仅剩后端预建未激活空壳个人池时）双角色分流引导卡：
+ * 单层白卡 + 两列等高细线分隔，零盒套盒、零虚线框、零多余药丸、零无关 SSH 声明。
  * @param {string} pid
  * @param {any} [shellPool]
  */
 function colabEmptyGuide(pid, shellPool = null) {
   const invCnt = colabInvitationCount();
   const prompt = colabOwnerOnboardPrompt(pid, shellPool);
-  const initBtn = LIVE && ME
-    ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">${shellPool ? "先改池设置" : "配置个人 Colab 池"}</button>`
-    : "";
-  const memberHint = invCnt > 0
-    ? `<div class="colab-role-note is-acc sm">你有 <b>${invCnt}</b> 份待接受邀请，点上方「接受邀请」并确认 Google 邮箱即可直接排队。</div>`
-    : `<div class="colab-role-note sm mut">等待池主邀请即可；也可以先去「我的账号」提前填好 Google 邮箱，接受邀请时会自动带出。</div>
-       <div class="colab-role-acts"><a class="btn mini-btn" href="#/me">前往我的账号</a></div>`;
-  const ownerBox = aiPromptBox({
-    prompt,
-    copyLabel: "复制给 AI 自动配好",
-    previewLabel: "预览发给 AI 的接入指令（不含明文令牌或凭据）",
-    previewOpen: false,
-    showNever: true,
-    footHtml: colabOwnerManualFold(pid),
-  });
+  const knownGe = LIVE
+    ? ((typeof ACC !== "undefined" && ACC.googleEmailUser === ME?.name && ACC.googleEmail?.google_email)
+        ? String(ACC.googleEmail.google_email).trim()
+        : "")
+    : (typeof D?._google_email === "string" && D._google_email.trim() ? D._google_email.trim() : "");
+  const memberFoot = invCnt > 0
+    ? `<div class="colab-role-status sm">已有 <b>${invCnt}</b> 份待接受邀请，点上方「接受邀请」即可加入。</div>`
+    : knownGe
+      ? `<div class="colab-role-status sm mut">已绑定 <code class="sm">${esc(knownGe)}</code>，等池主邀请即可。</div>`
+      : `<div class="colab-role-acts"><a class="btn mini-btn" href="#/me">去填 Google 邮箱</a></div>`;
+  const previewFold = `<details class="dfold colab-lite-fold">
+    <summary class="sm mut">预览指令</summary>
+    <div class="colab-lite-body">
+      <p class="sm mut colab-lite-safe">指令不含令牌与账号凭据。</p>
+      <pre class="account-ai-pre">${esc(prompt)}</pre>
+    </div>
+  </details>`;
+  const manualFold = colabOwnerManualFold(pid, {summary: "不用 AI，手动命令", cls: "colab-lite-fold"});
   return `<section class="card colab-empty-guide" data-colab-empty-guide="1" data-colab-onboard="${esc(pid)}">
-    <div class="chd wrap">
+    <div class="chd wrap colab-empty-hd">
       <b>开始使用 Colab 池</b>${helpTip("colab_overview")}
-      <span class="sp"></span>
-      <span class="sm mut">按你的使用方式选一项</span>
     </div>
     <div class="colab-role-grid">
-      <div class="colab-role-card" data-colab-role="member">
-        <div class="colab-role-hd"><b>用别人共享的 Colab</b><span class="badge b-mute tag-sm">免安装</span></div>
-        <p class="sm mut colab-role-desc">让池主在看板邀请你，确认本人 Google 邮箱就能直接排队跑实验、自动共享个人云盘目录，<b>不用安装任何 Colab 工具</b>。</p>
-        ${memberHint}
+      <div class="colab-role-col" data-colab-role="member">
+        <div class="colab-role-head">
+          <div class="colab-role-title">用别人共享的 Colab</div>
+          <p class="sm mut colab-role-desc">让池主邀请你并确认 Google 邮箱即可排队跑实验，本机不用安装任何工具。</p>
+        </div>
+        <div class="colab-role-foot">${memberFoot}</div>
       </div>
-      <div class="colab-role-card" data-colab-role="owner">
-        <div class="colab-role-hd"><b>分享自己的 Colab</b><span class="badge b-ok tag-sm">AI 优先</span><span class="sp"></span>${initBtn}</div>
-        <p class="sm mut colab-role-desc">把自己的 Google Colab 账号接成个人 Colab 算力池，可自己排队用，也能随时邀请队友共享。把下面提示词发给 AI 即可自动配好。</p>
-        ${ownerBox}
+      <div class="colab-role-col" data-colab-role="owner">
+        <div class="colab-role-head">
+          <div class="colab-role-title">接入自己的 Colab</div>
+          <p class="sm mut colab-role-desc">把本机 Google Colab 算力池接进看板，自己排队用或邀队友共享。</p>
+        </div>
+        <div class="colab-role-foot">
+          <div class="colab-role-acts">
+            <button type="button" class="btn pri mini-btn" data-copy="${esc(prompt)}">复制给 AI 自动接入</button>
+          </div>
+          <div class="colab-role-links">${previewFold}${manualFold}</div>
+        </div>
       </div>
     </div>
   </section>`;
@@ -2776,25 +2788,26 @@ function colabOwnerChecklistSec(p, liveEntries, now) {
     {n: 4, ok: step4Ok, title: "跑第一条实验或邀队友", desc: esc(s4Desc), acts: s4Acts, extra: "", badge: null},
   ];
   const rowsHtml = steps.map(s => {
-    const bCls = s.badge ? s.badge.cls : (s.ok ? "b-ok" : "b-mute");
-    const bTxt = s.badge ? s.badge.text : (s.ok ? "已完成" : "待完成");
-    return `<div class="ob-step${s.ok ? " done" : ""}${s.locked ? " locked" : ""}">
+    const warnTag = !s.ok && s.badge && s.badge.cls === "b-warn"
+      ? `<span class="colab-step-warn sm">${esc(s.badge.text)}</span>`
+      : "";
+    return `<div class="colab-ob-step${s.ok ? " done" : ""}${s.locked ? " locked" : ""}">
     <span class="ob-mark" aria-hidden="true">${s.ok ? "✓" : s.n}</span>
-    <div class="ob-body">
-      <div class="ob-title"><b>${esc(s.title)}</b><span class="badge ${bCls}">${esc(bTxt)}</span></div>
-      <div class="ob-desc sm">${s.desc}</div>
+    <div class="colab-ob-body">
+      <div class="colab-ob-title"><b>${esc(s.title)}</b>${warnTag}</div>
+      <div class="colab-ob-desc sm mut">${s.desc}</div>
       ${s.extra}
     </div>
-    ${s.acts ? `<div class="ob-acts row wrap">${s.acts}</div>` : ""}
+    ${s.acts ? `<div class="colab-ob-acts">${s.acts}</div>` : ""}
   </div>`;
   }).join("");
   return `<div class="colab-onboard-box" data-colab-onboard="${esc(pid)}" data-colab-checklist="owner">
     <div class="chd wrap colab-onboard-hd">
-      <b>池主上手进度</b>${helpTip("colab_overview")}<span class="badge b-mute num">进度 ${doneN} / 4</span>
+      <b>池主上手进度</b>${helpTip("colab_overview")}<span class="sm mut num">进度 ${doneN} / 4</span>
       <span class="sp"></span>
       <span class="sm mut">全部完成后自动收起</span>
     </div>
-    <div class="ob-list">${rowsHtml}</div>
+    <div class="colab-ob-list">${rowsHtml}</div>
   </div>`;
 }
 
@@ -2852,21 +2865,21 @@ function colabMemberChecklistSec(p, liveEntries) {
     {n: 2, ok: step2Ok, title: "个人共享目录就绪", desc: esc(s2Desc), acts: s2Acts},
     {n: 3, ok: step3Ok, title: "发给实验 AI 跑第一条实验", desc: esc(s3Desc), acts: s3Acts},
   ];
-  const rowsHtml = steps.map(s => `<div class="ob-step${s.ok ? " done" : ""}">
+  const rowsHtml = steps.map(s => `<div class="colab-ob-step${s.ok ? " done" : ""}">
     <span class="ob-mark" aria-hidden="true">${s.ok ? "✓" : s.n}</span>
-    <div class="ob-body">
-      <div class="ob-title"><b>${esc(s.title)}</b><span class="badge ${s.ok ? "b-ok" : "b-mute"}">${s.ok ? "已完成" : "待完成"}</span></div>
-      <div class="ob-desc sm">${s.desc}</div>
+    <div class="colab-ob-body">
+      <div class="colab-ob-title"><b>${esc(s.title)}</b></div>
+      <div class="colab-ob-desc sm mut">${s.desc}</div>
     </div>
-    ${s.acts ? `<div class="ob-acts row wrap">${s.acts}</div>` : ""}
+    ${s.acts ? `<div class="colab-ob-acts">${s.acts}</div>` : ""}
   </div>`).join("");
   return `<div class="colab-onboard-box" data-colab-checklist="member" data-colab-mydrive="${esc(pid)}" data-share-state="${esc(dm?.state || "")}">
     <div class="chd wrap colab-onboard-hd">
-      <b>成员上手进度</b>${helpTip("colab_invite_drive")}<span class="badge b-mute num">进度 ${doneN} / 3</span>
+      <b>成员上手进度</b>${helpTip("colab_invite_drive")}<span class="sm mut num">进度 ${doneN} / 3</span>
       <span class="sp"></span>
       <span class="sm mut">跑过首单自动收起</span>
     </div>
-    <div class="ob-list">${rowsHtml}</div>
+    <div class="colab-ob-list">${rowsHtml}</div>
   </div>`;
 }
 
@@ -3137,9 +3150,9 @@ function colabMyDriveStrip(p) {
     actHtml = `<a class="btn mini-btn pri" href="#/me">检查我的邮箱</a>`;
   }
   return `<div class="colab-mydrive-bar is-${dm.level}" data-colab-mydrive="${esc(p.pool_id)}" data-share-state="${esc(dm.state)}">
-    <span class="badge ${bCls} tag-sm">${esc(dm.badge)}</span>
+    <span class="colab-strip-lbl is-${dm.level} sm">${esc(dm.badge)}</span>
     ${helpTip("colab_auto_sync")}
-    <span class="sm">${esc(descTxt)}</span>
+    <span class="sm mut">${esc(descTxt)}</span>
     ${reasonHtml}
     <span class="sp"></span>
     ${actHtml ? `<span class="colab-mydrive-acts">${actHtml}</span>` : ""}
@@ -3164,14 +3177,13 @@ function colabDriveSetupStrip(p) {
   const level = isSyncOnly ? "warn" : ds.level;
   const setupCode = isSyncOnly ? "sync_not_ready" : ds.code;
   const desc = isSyncOnly
-    ? "本机目录共享已就绪；补齐独立云盘同步授权后即可开启全自动同步"
+    ? "本机目录共享已就绪；补齐独立云盘同步授权后可开启全自动同步"
     : ds.label;
   return `<div class="colab-mydrive-bar colab-drive-setup-bar is-${level}" data-colab-drive-setup="${esc(p.pool_id)}" data-setup-code="${esc(setupCode)}">
     <div class="colab-drive-setup-top">
-      <span class="badge b-${level} tag-sm">${esc(badge)}</span>
+      <span class="colab-strip-lbl is-${level} sm">${esc(badge)}</span>
       ${helpTip("colab_auto_sync")}
-      <span class="sm">${esc(desc)}</span>
-      <span class="sm mut">· 算力排队不受影响</span>
+      <span class="sm mut">${esc(desc)} · 算力排队不受影响</span>
       <span class="sp"></span>
       <span class="colab-mydrive-acts"><button type="button" class="btn mini-btn pri" data-copy="${esc(aiPrompt)}" data-colab-drive-ai="${esc(p.pool_id)}">复制给 AI 自动处理</button></span>
     </div>
@@ -3238,13 +3250,13 @@ function colabPoolCard(p, hostsById, now) {
   if (extCnt > 0) segs.push({w: 100 * extCnt / barDenom, bg: "var(--muted)", cls: "hatch", tip: `外部手工会话：${extCnt} 台（可一键收编）`});
   const slimBarHtml = `<div class="pool-slim-bar">${segBar(segs, {cls: "bar sm"})}</div>`;
 
-  const modeTag = shared
-    ? `<span class="badge b-acc">多人共享 · ${p.members.length} 人</span>`
-    : `<span class="badge b-mute">单人池</span>`;
+  const modeTxt = shared ? `多人共享 · ${p.members.length} 人` : "单人池";
   const driveSetup = colabDriveSetupMeta(p);
-  const driveTag = driveSetup.known
+  const driveNeedsTop = driveSetup.known && !driveSetup.ready;
+  // 顶栏严格仅留 1 个最关键标识（异常/未就绪云盘优先，否则展示池类型），次级状态安静归入副行，杜绝药丸堆砌
+  const topKeyTag = driveNeedsTop
     ? `<span class="badge b-${driveSetup.level} tag-sm" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`
-    : "";
+    : `<span class="badge ${shared ? "b-acc" : "b-mute"} tag-sm">${esc(modeTxt)}</span>`;
   const gpuOrder = Array.isArray(p.gpu_order) && p.gpu_order.length ? p.gpu_order.join(" → ") : "";
   const stale = colabSyncStale({updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active});
   const balTxt = p.balance != null ? `剩 ${g1(p.balance)} CU` : "未同步 CU";
@@ -3255,9 +3267,12 @@ function colabPoolCard(p, hostsById, now) {
   const sm = colabSupplyMeta(p, now);
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const capCls = capInfo.tone === "warn" ? " is-warn" : capInfo.tone === "acc" ? " is-acc" : "";
-  const subParts = [
-    `<span class="colab-cap-hint${capCls}" data-colab-cap="${esc(p.pool_id)}" ${tip(capInfo.tip)}>${esc(capInfo.text)}</span>`,
-  ];
+  const subParts = [];
+  if (driveNeedsTop) subParts.push(esc(modeTxt));
+  else if (driveSetup.known) {
+    subParts.push(`<span class="colab-sub-status is-${driveSetup.level}" data-colab-drive-badge="${esc(p.pool_id)}" ${tip(driveSetup.label)}>${esc(driveSetup.badge)}</span>`);
+  }
+  subParts.push(`<span class="colab-cap-hint${capCls}" data-colab-cap="${esc(p.pool_id)}" ${tip(capInfo.tip)}>${esc(capInfo.text)}</span>`);
   if (gpuOrder || p.high_mem) subParts.push(esc(`${gpuOrder || "默认卡型"}${p.high_mem ? " · 高内存" : ""}`));
   if (shared) subParts.push(`成员：${p.members.map(esc).join("、")}`);
   if (sm.kind !== "ok") subParts.push(esc(sm.label));
@@ -3289,7 +3304,7 @@ function colabPoolCard(p, hostsById, now) {
   return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <b>${esc(p.label)}</b><code class="sm">${esc(p.pool_id)}</code>${modeTag}${driveTag}${helpTip("colab_cu")}
+        <b>${esc(p.label)}</b><code class="sm">${esc(p.pool_id)}</code>${topKeyTag}${helpTip("colab_cu")}
         <span class="sp"></span>
         <span class="sm mut num">${esc(topRightStat)}</span><span class="colab-top-acts">${topActsHtml}</span>
       </div>
@@ -3322,6 +3337,9 @@ function colabPage() {
   const shellPool = pools.length === 1 && !colabPoolIsUsable(pools[0]) ? pools[0] : null;
   if (!pools.length || shellPool) {
     colabGrabClockStop();
+    if (LIVE && ME?.account && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
+      accLoad("googleEmail");
+    }
     const owner = shellPool?.owner || ME?.name || "me";
     const pid = shellPool?.pool_id || `colab:${owner}`;
     return msg + invSec + colabEmptyGuide(pid, shellPool);
@@ -4020,7 +4038,7 @@ function colabEditDrawer(pid) {
       copyLabel: "复制给 AI 自动处理",
       previewLabel: "预览发给 AI 的处理指令（不含明文令牌或凭据）",
       previewOpen: false,
-      showNever: true,
+      showNever: false,
       footHtml: colabOwnerManualFold(pid, {
         summary: "不用 AI，手动命令与令牌管理",
         includeDebug: true,
@@ -4034,11 +4052,11 @@ function colabEditDrawer(pid) {
   const memberAiSec = !isOwner && p ? dSec("让 AI 使用此共享池", aiPromptBox({
     prompt: colabMemberOnboardPrompt(p),
     copyLabel: "复制给 AI 使用此池",
-    previewLabel: "预览发给 AI 的使用指令（自动发现本池与个人共享目录）",
+    previewLabel: "预览发给 AI 的使用指令（不含令牌与账号凭据）",
     desc: "你是本共享池成员，不用装任何 Colab 工具；确认本人 Google 邮箱后，把提示词发给实验 AI 即可自动发现本池与个人共享目录并排队取回结果。",
     previewOpen: false,
-    showNever: true,
-  }), `<span class="badge b-ok">AI 自动发现</span>`) : "";
+    showNever: false,
+  })) : "";
 
   const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
   const noteHtml = st.note ? `<div class="rn-state">${esc(st.note)}</div>` : "";
