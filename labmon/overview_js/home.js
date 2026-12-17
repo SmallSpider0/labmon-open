@@ -2535,6 +2535,169 @@ function tlPoolWaitRowObj(p, sep, grp, inWin) {
     draw: (y, hh, c) => poolWaitRow(p, xs, lay, y, hh, c),
     lab: (y, hh, c) => poolWaitLab(p, xs, y, hh, c)};
 }
+const TL_FOCUS = {locked: null, hover: null, skipHover: null};
+const tlActiveFocusKey = () => TL_FOCUS.hover || TL_FOCUS.locked || null;
+// 本人项目与占用条唯一判定（总览时间线结构强调与图例本人置顶共用，#1255）：
+// 仅在登录态（LIVE && ME）下生效，离线静态只读快照不误标本人；
+// 普通用户优先消费后端下发的 ME.own，管理员依托 _view_admin 已投影的 D.projects / D.archived 并核对 owner。
+function isSelfProject(pid) {
+  if (!pid || !LIVE || !ME) return false;
+  const meLow = String(ME.name || "").toLowerCase();
+  if (!ME.admin) {
+    if (Array.isArray(ME.own)) return ME.own.includes(pid);
+    const p = (D.projects || []).find(x => x.id === pid) || (D.archived || []).find(x => x.id === pid);
+    return !!p && (!p.owner || String(p.owner).toLowerCase() === meLow);
+  }
+  const p = (D.projects || []).find(x => x.id === pid) || (D.archived || []).find(x => x.id === pid);
+  if (p) return !p.owner || String(p.owner).toLowerCase() === meLow;
+  return Array.isArray(ME.own) && ME.own.includes(pid);
+}
+const isSelfOcc = x => !!(x && !x.other && x.p && isSelfProject(x.p));
+function tlLegendKey(x) {
+  if (x.other || !x.p) {
+    const p = otherPersonName(x);
+    return p ? `__person__:${p}` : "__other__";
+  }
+  return x.p;
+}
+function tlLegendOrder(keys) {
+  const ownIdx = new Map((D.projects || []).map((p, i) => [p.id, i]));
+  const origIdx = new Map(keys.map((k, i) => [k, i]));
+  const rank = k => (k === "__other__" ? 2 : isSelfProject(k) ? 0 : 1);
+  return [...keys].sort((a, b) => {
+    const ra = rank(a), rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    if (ra === 0) {
+      const ia = ownIdx.has(a) ? ownIdx.get(a) : 1e9;
+      const ib = ownIdx.has(b) ? ownIdx.get(b) : 1e9;
+      if (ia !== ib) return ia - ib;
+    }
+    return (origIdx.get(a) ?? 0) - (origIdx.get(b) ?? 0);
+  });
+}
+function tlLegendLabel(k) {
+  if (k === "__other__") return "他人占用";
+  if (k.startsWith("__person__:")) return k.slice("__person__:".length);
+  const ownP = (D.projects || []).find(p => p.id === k);
+  const meta = !ownP ? D.proj_meta?.[k] : null;
+  if (ownP) return ownP.title || k;
+  if (meta) return meta.person ? `${meta.person} · ${meta.title || k}` : (meta.title || k);
+  return k;
+}
+function tlLegendTip(k, locked) {
+  const tail = locked ? "（已锁定聚焦，再次点击、点空白或按 Esc 取消）" : "（悬停高亮，点击锁定聚焦）";
+  if (k === "__other__") return `他人占用${tail}`;
+  if (k.startsWith("__person__:")) return `${k.slice("__person__:".length)}${tail}`;
+  return `${k} · ${isSelfProject(k) ? "本人项目" : "项目"}${tail}`;
+}
+function tlLegendHtml(ordered) {
+  const active = tlActiveFocusKey();
+  return ordered.map(k => {
+    const self = k !== "__other__" && !k.startsWith("__person__:") && isSelfProject(k);
+    const locked = TL_FOCUS.locked === k, on = active === k, dim = !!active && !on;
+    const cls = `tl-leg-btn${self ? " self" : ""}${locked ? " locked" : ""}${on ? " on" : ""}${dim ? " dim" : ""}`;
+    let inner = "";
+    if (k === "__other__") {
+      inner = `<span class="tl-oth-leg">${tlSw(jobBar("done", false, 0, 1, 22, 10, "var(--muted)", 0, "", true))}</span><span>他人占用</span>`;
+    } else if (k.startsWith("__person__:")) {
+      const nm = k.slice("__person__:".length);
+      inner = `<span class="dot" style="background:${personColor(nm)}"></span><span>${esc(nm)}</span>`;
+    } else {
+      inner = `<span class="dot" style="background:${color(k)}"></span><span>${esc(tlLegendLabel(k))}</span>${self ? `<span class="tl-me-tag">我</span>` : ""}`;
+    }
+    return `<button type="button" class="${cls}" data-tlf="${esc(k)}" aria-pressed="${locked ? "true" : "false"}" ${tip(tlLegendTip(k, locked))}>${inner}</button>`;
+  }).join("");
+}
+function tlApplyFocus({fromDraw = false} = {}) {
+  const active = tlActiveFocusKey();
+  const box = document.getElementById("tlbox");
+  if (box) {
+    box.classList.toggle("tl-focusing", !!active);
+    if (active) box.setAttribute("data-tl-focus", active);
+    else box.removeAttribute("data-tl-focus");
+    for (const el of box.querySelectorAll?.(".tl-occ") || []) {
+      const fk = el.getAttribute("data-tlk");
+      let hit = false;
+      if (active) {
+        if (fk != null) hit = fk === active;
+        else {
+          const raw = el.getAttribute("data-tlks");
+          if (raw) {
+            try { hit = JSON.parse(raw).includes(active); } catch (e) { hit = false; }
+          }
+        }
+      }
+      el.classList.toggle("tl-dim", !!active && !hit);
+      el.classList.toggle("tl-hit", !!active && hit);
+    }
+  }
+  const lg = document.getElementById("tllegend");
+  if (lg) {
+    for (const btn of lg.querySelectorAll?.("[data-tlf]") || []) {
+      const k = btn.dataset.tlf || "";
+      const locked = TL_FOCUS.locked === k, on = active === k;
+      btn.classList.toggle("locked", locked);
+      btn.classList.toggle("on", on);
+      btn.classList.toggle("dim", !!active && !on);
+      btn.setAttribute("aria-pressed", locked ? "true" : "false");
+      btn.setAttribute("data-tip", tlLegendTip(k, locked));
+    }
+  }
+  if (!fromDraw && !MORPH_OK && TLH) drawTimeline();
+}
+function tlHoverFocus(key) {
+  const nxt = key || null;
+  if (TL_FOCUS.hover === nxt) return;
+  TL_FOCUS.hover = nxt;
+  tlApplyFocus();
+}
+function tlToggleFocus(key) {
+  if (!key) return;
+  if (TL_FOCUS.locked === key) {
+    TL_FOCUS.locked = null;
+    TL_FOCUS.hover = null;
+    TL_FOCUS.skipHover = key;
+  } else {
+    TL_FOCUS.locked = key;
+    TL_FOCUS.skipHover = null;
+  }
+  tlApplyFocus();
+}
+function tlClearFocus() {
+  if (!TL_FOCUS.locked && !TL_FOCUS.hover) return false;
+  TL_FOCUS.locked = null;
+  TL_FOCUS.hover = null;
+  TL_FOCUS.skipHover = null;
+  tlApplyFocus();
+  return true;
+}
+function tlBindLegend(lg) {
+  if (!lg || lg._tlfBind) return;
+  lg._tlfBind = 1;
+  lg.addEventListener("pointerover", e => {
+    if (e.pointerType === "touch") return;
+    const btn = e.target?.closest?.("[data-tlf]");
+    if (!btn) return;
+    const k = btn.dataset.tlf || "";
+    if (!k || TL_FOCUS.skipHover === k) return;
+    TL_FOCUS.skipHover = null;
+    if (TL_FOCUS.hover !== k) tlHoverFocus(k);
+  });
+  lg.addEventListener("pointerout", e => {
+    if (e.pointerType === "touch") return;
+    const btn = e.target?.closest?.("[data-tlf]");
+    if (!btn) return;
+    const nextBtn = e.relatedTarget?.closest?.("[data-tlf]");
+    if (nextBtn === btn) return;
+    if (TL_FOCUS.skipHover === (btn.dataset.tlf || "")) TL_FOCUS.skipHover = null;
+    if (!nextBtn && TL_FOCUS.hover != null) tlHoverFocus(null);
+  });
+  lg.addEventListener("pointerleave", e => {
+    if (e.pointerType === "touch") return;
+    TL_FOCUS.skipHover = null;
+    if (TL_FOCUS.hover != null) tlHoverFocus(null);
+  });
+}
 function drawTimeline() {
   const box = document.getElementById("tlbox"); if (!box?.clientWidth || !TLH) return;
   tlBind(box); tlFrame();
@@ -2547,13 +2710,6 @@ function drawTimeline() {
   visHs.forEach((h, idx) => { if (h.pool_id) lastIdxByPool.set(h.pool_id, idx); });
   const range = tlRange(), {t0, t1} = range, rows = [], used = new Set();
   ensureOverviewOcc(range);
-  const tlLegendKey = x => {
-    if (x.other || !x.p) {
-      const p = otherPersonName(x);
-      return p ? `__person__:${p}` : "__other__";
-    }
-    return x.p;
-  };
   const inWin = xs => { let on = false; for (const x of xs) if (occEnd(x, D.generated) > t0 && x.t0 < t1) { on = true; used.add(tlLegendKey(x)); } return on; };
   let idleCount = 0, hiddenIdle = 0;
   const grp = TLH.showHost;
@@ -2585,6 +2741,10 @@ function drawTimeline() {
   });
   for (const p of visPools) {
     if (!placedPools.has(p.id)) rows.push(tlPoolWaitRowObj(p, sep && rows.length > 0, grp, inWin));
+  }
+  if (!tlBusy()) {
+    if (TL_FOCUS.locked && !used.has(TL_FOCUS.locked)) TL_FOCUS.locked = null;
+    if (TL_FOCUS.hover && !used.has(TL_FOCUS.hover)) TL_FOCUS.hover = null;
   }
   const ctl = document.getElementById("tlctl");
   if (ctl) {
@@ -2624,21 +2784,26 @@ function drawTimeline() {
     ? `<div class="empty">当前时间段共 ${hiddenIdle} 张空闲卡已隐藏，<button type="button" class="lnk" data-tlidle>点此展开</button></div>`
     : !rows.length && hasOmittedCpu
     ? `<div class="empty">${OCC_FULL.inflight > 0 ? "正在加载近 7 天历史…" : OCC_FULL.err ? "7 天历史取不到" : "近 48 小时无任务记录，切换「7 天」或「全部」可查看更早历史。"}</div>` : "";
-  const firstKey = [...used].find(p => p !== "__other__");
+  const orderedUsed = tlLegendOrder([...used]);
+  const firstKey = orderedUsed.find(p => p !== "__other__");
   const firstCol = !firstKey ? "var(--faint)"
     : firstKey.startsWith("__person__:") ? personColor(firstKey.slice("__person__:".length)) : color(firstKey);
+  const firstSelfKey = orderedUsed.find(p => p !== "__other__" && !p.startsWith("__person__:") && isSelfProject(p));
+  const selfCol = firstSelfKey ? color(firstSelfKey) : firstCol;
   tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more,
-    items: () => [...occItems(firstCol), expiryLegend()]});
+    items: () => [...occItems(firstCol, "", selfCol), expiryLegend()]});
   const lg = document.getElementById("tllegend");
-  const lgh = [...used].map(p => {
-    if (p === "__other__") return `<span class="nw tl-oth-leg">${tlSw(jobBar("done", false, 0, 1, 22, 10, "var(--muted)", 0, "", true))} 他人占用</span>`;
-    if (p.startsWith("__person__:")) {
-      const nm = p.slice("__person__:".length);
-      return `<span class="nw tl-person-leg"><span class="dot" style="background:${personColor(nm)}"></span> ${esc(nm)}</span>`;
+  if (lg) {
+    tlBindLegend(lg);
+    if (MORPH_OK) {
+      const sig = orderedUsed.map(k => `${k}:${k === "__other__" ? "" : k.startsWith("__person__:") ? personColor(k.slice("__person__:".length)) : `${color(k)}:${tlLegendLabel(k)}:${isSelfProject(k) ? 1 : 0}`}`).join("|");
+      if (lg._tlsig !== sig) { lg.innerHTML = tlLegendHtml(orderedUsed); lg._tlsig = sig; }
+    } else {
+      const lgh = tlLegendHtml(orderedUsed);
+      if (lg._tlh !== lgh) lg.innerHTML = lg._tlh = lgh;
     }
-    return projName(p, {always: true});
-  }).join(" &nbsp;");     // 只列这段时间图上有的
-  if (lg && lg._tlh !== lgh) lg.innerHTML = lg._tlh = lgh;
+  }
+  tlApplyFocus({fromDraw: true});
 }
 // 一台主机的占用按卡拆好、各自分道（#650）：只随数据（occOf 给的数组）变，拖动、缩放每帧不再重拆重排。分道按全部任务排，不随视图变（#143）
 const OCC_ROWS = new WeakMap();
@@ -2677,6 +2842,7 @@ function poolWaitGpuDesc(x) {
 function poolWaitRow(p, xs, lay, y, hh, c) {
   let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
   s += occBars(xs, y, hh, c, {layout: lay, color: proj => proj ? color(proj) : "var(--faint)",
+    isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: tlActiveFocusKey(),
     label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
     text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
       + `\n算力池待领（预计） · ${occTimeText(x, D.generated)}· ${poolWaitGpuDesc(x)}`});
@@ -2696,7 +2862,9 @@ function cardLab(h, g, y, hh, c, isFirst = true) {
 // 一张卡一行的绘图区：中线、占用条、租期到期线、临时主机参考释放线（时间线的 draw；c 可能是左右多画的范围，#650）
 function cardRow(h, g, xs, lay, y, hh, c) {
   let s = `<rect x="${c.L}" y="${y + hh / 2 - .5}" width="${c.PW}" height="1" fill="var(--line)"/>`;
-  s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)", label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
+  s += occBars(xs, y, hh, c, {layout: lay, color: p => p ? color(p) : "var(--faint)",
+    isSelf: isSelfOcc, focusKey: tlLegendKey, activeFocus: tlActiveFocusKey(),
+    label: x => x.other || !x.p ? otherJobLabel(x) : (x.n || ""),
     text: x => (x.other || !x.p ? otherJobLabel(x) : `${projName(x.p, {always: true, plain: true})}${x.lane ? x.lane + " · " : ""}${x.n || ""}`)
       + `\n${occState(x)} · ${occTimeText(x, D.generated)}· ${x.g?.length ? "卡 " + x.g.join(",") : "纯 CPU"}`
       + (x.after ? `\n等 ${afterText(x.after)} 跑完才轮到` : "")});

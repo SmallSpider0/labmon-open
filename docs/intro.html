@@ -306,7 +306,7 @@ html { scroll-behavior: smooth; }
   </figure>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心纯彩块为已完成，青色块为运行中，红竖线为现在时刻，淡色实线块为单机排队，淡色虚线块为共享清单池预计，灰斜纹为暂停等待或无归属占用，反向红斜纹加红框与叉号为失败，琥珀斜纹加虚线框与停号为被终止或停下重排，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
+      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心纯彩块为已完成，青色块为运行中，红竖线为现在时刻，淡色实线块为单机排队，淡色虚线块为共享清单池预计（本人任务左端带实色竖杠），灰斜纹为暂停等待或无归属占用，反向红斜纹加红框与叉号为失败，琥珀斜纹加虚线框与停号为被终止或停下重排，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
         <defs>
           <pattern id="qhat" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
             <rect width="6" height="6" fill="var(--muted)" fill-opacity=".14"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2" stroke-opacity=".55"/>
@@ -329,8 +329,10 @@ html { scroll-behavior: smooth; }
         <text class="lbl-b" x="164" y="16">现在</text>
 
         <rect class="f-lab2" x="222" y="38" width="56" height="28" rx="4"/>
+        <rect x="222" y="38" width="3" height="28" rx="1.5" fill="var(--lab)"/>
         <text x="236" y="56">排队</text>
         <rect class="f-lab2" x="284" y="38" width="64" height="28" rx="4" stroke="var(--lab)" stroke-dasharray="3 2"/>
+        <rect x="284" y="38" width="3" height="28" rx="1.5" fill="var(--lab)"/>
         <text x="296" y="56">池预计</text>
 
         <rect fill="url(#qhat)" stroke="var(--muted)" stroke-width="1" x="356" y="38" width="88" height="28" rx="4"/>
@@ -362,7 +364,7 @@ html { scroll-behavior: smooth; }
         <text class="s" x="452" y="102">红/琥珀斜纹 = 失败/停下</text>
       </svg>
     </div>
-    <figcaption>看板总览与项目页的时间线都用这套图例：项目与队友均按纯彩区分，灰斜纹仅用于暂停等待或无归属占用，反向红斜纹 ✕ 与琥珀斜纹 ⊘ 明确区分失败与被终止/停下重排；拖动或切换更长窗口会自动按视窗流式加载全部未来推演。</figcaption>
+    <figcaption>看板总览与项目页的时间线都用这套图例：项目与队友均按纯彩区分，本人任务条左端带实色竖杠且图例置顶标「我」（悬停预览、点击锁定聚焦，不淡化默认态他人任务）；灰斜纹仅用于暂停等待或无归属占用，反向红斜纹 ✕ 与琥珀斜纹 ⊘ 明确区分失败与被终止/停下重排；拖动或切换更长窗口会自动按视窗流式加载全部未来推演。</figcaption>
   </figure>
 </section>
 

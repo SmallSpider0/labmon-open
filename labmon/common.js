@@ -2038,8 +2038,8 @@ function projectColorDot(color) {
   const safe = /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(c) || /^var\(--[a-z0-9-]+\)$/i.test(c) ? c : "";
   return safe ? `<span class="pcol-dot" style="background:${esc(safe)}" ${tip("项目主色（与总览一致）")} aria-hidden="true"></span>` : "";
 }
-// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）
-function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false)) {
+// 任务条（图例的样例也用它，保证和图上一样）。st：done / running / queued / pool_plan / failed / stopped；hold 占位任务画斜纹；other 为 true 时画无归属中性灰斜纹，为成员名字符串时自动取成员稳定色实色绘制；frac 运行中填色到哪；a 附加属性（class、提示）；self 为 true 时对正常态任务条施加本人轻量结构强调（左端满饱和 3px 实色竖杠 + 更清晰轮廓，不降他人透明度，#1255）
+function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {boolean | string} */ (false), self = false) {
   if (hold) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatch)" stroke="${st === "running" ? "var(--fg)" : "var(--muted)"}"
     stroke-width="${st === "running" ? 1.3 : 1}" stroke-dasharray="${st === "queued" || st === "pool_plan" ? "3 2" : "none"}" ${a}/>`;
   if (other === true) {
@@ -2067,11 +2067,16 @@ function jobBar(st, hold, x, y, w, h, c, frac = 0, a = "", other = /** @type {bo
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="url(#hatchw)"/>${bar}
       <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--warn)" stroke-width="1.3" stroke-dasharray="4 2" ${a}/>`;
   }
-  if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity=".28"/>
-    <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>
-    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-width="1.3" ${a}/>`;
-  if (st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity=".14" stroke="${c}" stroke-opacity=".8" stroke-dasharray="3 2" ${a}/>`;
-  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${st === "queued" ? .2 : .85}" ${st === "queued" ? `stroke="${c}" stroke-opacity=".55"` : ""} ${a}/>`;
+  const sw = self ? Math.min(3, Math.max(0, w)) : 0;
+  const srx = sw > 0 ? Math.min(1.5, sw / 2) : 0;
+  const selfBar = sw > 0 ? `<rect class="tl-self-bar" x="${x}" y="${y}" width="${sw}" height="${h}" rx="${srx}" fill="${c}" style="pointer-events:none"/>` : "";
+  const selfGap = sw >= 2.5 && w >= 6 ? `<rect class="tl-self-gap" x="${x + sw}" y="${y + 1}" width="1" height="${Math.max(1, h - 2)}" fill="var(--card)" fill-opacity=".68" style="pointer-events:none"/>` : "";
+  if (st === "running") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? ".34" : ".28"}"/>
+    <rect x="${x}" y="${y}" width="${Math.min(w, Math.max(2, w * frac))}" height="${h}" rx="3" fill="${c}"/>${selfBar}${selfGap}
+    <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="transparent" stroke="var(--fg)" stroke-width="${self ? 1.5 : 1.3}" ${a}/>`;
+  if (st === "pool_plan") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? ".22" : ".14"}" stroke="${c}" stroke-opacity="${self ? ".95" : ".8"}"${self ? ` stroke-width="1.2"` : ""} stroke-dasharray="3 2" ${a}/>${selfBar}`;
+  if (st === "queued") return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="${self ? 0.28 : 0.2}" stroke="${c}" stroke-opacity="${self ? ".9" : ".55"}"${self ? ` stroke-width="1.2"` : ""} ${a}/>${selfBar}`;
+  return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" fill-opacity="0.85"${self ? ` stroke="var(--fg)" stroke-opacity=".45" stroke-width="1.1"` : ""} ${a}/>${selfBar}${selfGap}`;
 }
 // 重叠的条分到几道（先开始的先占道；同起点按结束时间与名字稳定排序），各条写上道号 k；返回道数。按全部任务调用，道号不随视图平移跳动（#143）
 function occEnd(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
@@ -2654,8 +2659,9 @@ function reportTriageHtml(tr, {showPending = false} = {}) {
     + (tr.note ? `<span class="rr-tn">${esc(tr.note)}</span>` : "")
     + (who ? `<span class="sm mut nw">${who}</span>` : "");
 }
-// 占用条的图例条目（接进 tlShow 的 items）；pre 是说明前缀
-const occItems = (c, pre = "") => [
+// 占用条的图例条目（接进 tlShow 的 items）；pre 是说明前缀；selfCol 可选用于展示本人任务左端实色竖杠样例
+const occItems = (c, pre = "", selfCol = null) => [
+  ["occ_self", pre + "本人", tlSw(jobBar("queued", false, 0, 1, 22, 10, selfCol || c, 0, "", false, true)), pre + "本人任务（左端满饱和实色竖杠与清晰轮廓标出，他人保持原样清晰）"],
   ["occ_done", pre + "已跑", tlSw(jobBar("done", false, 0, 1, 22, 10, c))],
   ["occ_run", pre + "在跑", tlSw(jobBar("running", false, 0, 1, 22, 10, c, .45)), pre + "在跑（填色到现在，右端是预计结束）"],
   ["occ_plan", pre + "排队", tlSw(jobBar("queued", false, 0, 1, 22, 10, c)), pre + "排队（worker 按放行规则推演，同机各项目一起排）"],
@@ -2665,6 +2671,8 @@ const occItems = (c, pre = "") => [
 function occBars(items, y, h, c, o) {
   const lay = o.layout || {n: Math.max(1, ...items.map(x => (x.k || 0) + 1)), over: false};
   const pad = lay.pad ?? 4, th = (h - pad) / lay.n, bh = Math.max(4, th - 1), now = TL.cfg.now();
+  const hasSelf = typeof o.isSelf === "function", hasFocus = typeof o.focusKey === "function";
+  const activeFocus = o.activeFocus || null;
   const drawOne = (x, k) => {
     const endT = occEnd(x, now);
     const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(endT) - xa - 1), yy = y + pad / 2 + k * th;
@@ -2672,21 +2680,28 @@ function occBars(items, y, h, c, o) {
     const isOther = !!(x.other || !x.p);
     const otherPerson = isOther ? otherPersonName(x) : "";
     const anonHatch = isOther && !otherPerson;
+    const isSelf = !anonHatch && hasSelf && !!o.isSelf(x);
     const st = isPoolPlan ? "pool_plan" : (OCC_BAR[x.st] || "done");
-    if (c.vwin(x.t0, endT)) c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
+    if (c.vwin(x.t0, endT)) {
+      c.seen.add(isPoolPlan ? "occ_pool_plan" : "occ_" + x.st);
+      if (isSelf) c.seen.add("occ_self");
+    }
     const barCol = x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)"
       : isOther ? (otherPerson ? personColor(otherPerson) : "var(--muted)") : o.color(x.p);
     let r = jobBar(st, false, xa, yy, w, bh, barCol,
-      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), anonHatch);
+      st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)), anonHatch, isSelf);
     if (w > 56 && th >= 11.5) {
       const alertBar = !anonHatch && (st === "failed" || st === "stopped");
-      const padL = alertBar ? 6 : 4;
+      const padL = alertBar ? 6 : isSelf ? 7 : 4;
       const stPre = !anonHatch ? (x.st === "failed" ? "✕ " : x.st === "stop" ? "⊘ " : "") : "";
       const rawPre = o.pre ? o.pre(x) : "";
       const pre = stPre || rawPre ? stPre + rawPre : true;
       r += `<text x="${xa + padL}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${!anonHatch && st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - padL - 4, pre))}</text>`;
     }
-    return r;
+    if (!hasFocus) return r;
+    const fk = String(o.focusKey(x) || "");
+    const cls = `tl-occ${isSelf ? " tl-self" : ""}${activeFocus ? (fk === activeFocus ? " tl-hit" : " tl-dim") : ""}`;
+    return `<g class="${cls}" data-tlk="${esc(fk)}">${r}</g>`;
   };
   let s = "";
   const over = [];
@@ -2699,8 +2714,15 @@ function occBars(items, y, h, c, o) {
     const yy = y + pad / 2 + (lay.n - 1) * th;
     for (const m of tlOverflow(over, c, 1)) {
       if (m.items.length === 1) s += drawOne(m.items[0], lay.n - 1);
-      else s += tlMoreBar(m.xa, yy, Math.max(1.5, m.xe - m.xa), bh,
-        m.items.map(x => `${o.pre ? o.pre(x) : x.p ? x.p + " " : ""}${o.label(x)}（${occState(x)} · ${tsHM(x.t0)}→${typeof x.t1 === "number" && Number.isFinite(x.t1) ? tsHM(x.t1) : "至今"}）`));
+      else {
+        const mb = tlMoreBar(m.xa, yy, Math.max(1.5, m.xe - m.xa), bh,
+          m.items.map(x => `${o.pre ? o.pre(x) : x.p ? x.p + " " : ""}${o.label(x)}（${occState(x)} · ${tsHM(x.t0)}→${typeof x.t1 === "number" && Number.isFinite(x.t1) ? tsHM(x.t1) : "至今"}）`));
+        if (hasFocus) {
+          const fks = [...new Set(m.items.map(x => String(o.focusKey(x) || "")).filter(Boolean))];
+          const cls = `tl-occ tl-occ-more${activeFocus ? (fks.includes(activeFocus) ? " tl-hit" : " tl-dim") : ""}`;
+          s += `<g class="${cls}" data-tlks="${esc(JSON.stringify(fks))}">${mb}</g>`;
+        } else s += mb;
+      }
     }
   }
   return s;
