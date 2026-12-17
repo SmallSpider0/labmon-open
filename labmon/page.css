@@ -369,8 +369,8 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .cdr-cmd { flex: 1 0 100%; padding: 3px 6px; border-radius: 6px; background: var(--soft); color: var(--fg); overflow-wrap: anywhere; }
 /* 全站浅深主题切换按钮与轻浮层选单（#1293，共用 common.js 唯一引擎） */
 .ico { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.theme-btn { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-.theme-btn .theme-ico { width: 15px; height: 15px; }
+.btn.theme-btn { display: inline-flex; align-items: center; justify-content: center; align-self: center; width: 28px; height: 28px; padding: 0; }
+.theme-btn .theme-ico { width: 17px; height: 17px; }
 .theme-btn.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
 .theme-pop { position: fixed; z-index: 110; width: 248px; max-width: calc(100vw - 20px); background: var(--card); color: var(--fg);
              border: 1px solid var(--line); border-radius: 10px; padding: 8px; box-shadow: 0 10px 28px rgba(15, 23, 42, .20);

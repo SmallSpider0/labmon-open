@@ -4956,12 +4956,12 @@ const THEME_STO = mkStore("", localStorage);
 const THEME_DEFAULT_START = 19;
 const THEME_DEFAULT_END = 7;
 const THEME_COLORS = Object.freeze({light: "#f4f5f7", dark: "#121519"});
-/** @type {readonly {id: "system" | "schedule" | "light" | "dark", label: string, short: string, desc: string}[]} */
+/** @type {readonly {id: "system" | "schedule" | "light" | "dark", label: string, desc: string}[]} */
 const THEME_MODES = Object.freeze([
-  {id: "system", label: "跟随系统", short: "系统", desc: "随操作系统浅深切换"},
-  {id: "schedule", label: "昼夜定时", short: "定时", desc: ""},
-  {id: "light", label: "浅色", short: "浅色", desc: "始终使用浅色界面"},
-  {id: "dark", label: "深色", short: "深色", desc: "始终使用深色界面"},
+  {id: "system", label: "跟随系统", desc: "随操作系统浅深切换"},
+  {id: "schedule", label: "昼夜定时", desc: ""},
+  {id: "light", label: "浅色", desc: "始终使用浅色界面"},
+  {id: "dark", label: "深色", desc: "始终使用深色界面"},
 ]);
 const THEME_MODE_SET = new Set(["system", "schedule", "light", "dark"]);
 const THEME_ICONS = Object.freeze({
@@ -5087,14 +5087,12 @@ function themeIcon(mode) {
 }
 
 /**
- * @param {{mode: string, darkStart: number, darkEnd: number}} cfg
+ * @param {string} mode
  * @param {"dark" | "light"} eff
  */
-function themeDescText(cfg, eff) {
-  const effTxt = eff === "dark" ? "当前深色" : "当前浅色";
-  if (cfg.mode === "schedule") return `外观：昼夜定时（${themeFmtHour(cfg.darkStart)}–${themeFmtHour(cfg.darkEnd)}，${effTxt}）`;
-  if (cfg.mode === "system") return `外观：跟随系统（${effTxt}）`;
-  return `外观：${cfg.mode === "dark" ? "深色" : "浅色"}`;
+function themeDescText(mode, eff) {
+  const suffix = mode === eff ? "" : `（${themeModeInfo(eff).label}）`;
+  return `外观：${themeModeInfo(mode).label}${suffix}`;
 }
 
 function themeState() {
@@ -5188,21 +5186,17 @@ function themeSave(patch) {
 function themeSync() { return themeApply(); }
 
 /**
- * 全站唯一主题切换按钮渲染（侧栏底部 variant="side"；窄屏「更多」顶部 variant="more"；项目页顶栏 variant="bar"）。
+ * 全站唯一主题切换按钮渲染（侧栏底部 variant="side"；窄屏「更多」底部 variant="more"；项目页顶栏 variant="bar"）。
  * @param {{variant?: "side" | "more" | "bar"}} [opts]
  * @returns {string}
  */
 function themeToggleBtn(opts) {
   const variant = opts?.variant === "side" ? "side" : (opts?.variant === "more" ? "more" : "bar");
   const {cfg, eff} = themeState();
-  const info = themeModeInfo(cfg.mode);
-  const open = !!(THEME_POP && THEME_POP.variant === variant);
-  const label = themeDescText(cfg, eff);
-  if (variant === "side") {
-    return `<button type="button" class="nav theme-nav${open ? " on" : ""}" data-theme-btn="side" data-theme-cur="${cfg.mode}" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label)}" ${tip(label)}>${themeIcon(cfg.mode)}<span class="lbl">外观</span><span class="theme-cur">${esc(info.short)}</span><span class="ab">外观</span></button>`;
-  }
-  const btnCls = variant === "more" ? "btn mini-btn theme-btn" : "btn theme-btn";
-  return `<button type="button" class="${btnCls}${open ? " on" : ""}" data-theme-btn="${variant}" data-theme-cur="${cfg.mode}" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label)}" ${tip(label)}>${themeIcon(cfg.mode)}<span class="theme-lbl">${esc(info.short)}</span></button>`;
+  const open = THEME_POP?.variant === variant;
+  const label = esc(themeDescText(cfg.mode, eff));
+  const cls = variant === "bar" ? "btn" : "ib";
+  return `<button type="button" class="${cls} theme-btn${open ? " on" : ""}" data-theme-btn="${variant}" data-theme-cur="${eff}" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${label}" title="${label}">${themeIcon(eff)}</button>`;
 }
 
 /** 构造「深色时段」小时选择区的 HTML 字符串。
@@ -5319,23 +5313,18 @@ function themePopEl() {
 /** 同步页面上所有主题触发按钮（模式未变时不重写 innerHTML）。 */
 function themeSyncBtns() {
   const {cfg, eff} = themeState();
-  const info = themeModeInfo(cfg.mode);
-  const label = themeDescText(cfg, eff);
+  const label = themeDescText(cfg.mode, eff);
   try {
     for (const btn of document.querySelectorAll?.("[data-theme-btn]") || []) {
       const variant = btn.getAttribute("data-theme-btn") || "bar";
       const open = !!(THEME_POP && THEME_POP.variant === variant);
       btn.setAttribute("aria-expanded", String(open));
       btn.setAttribute("aria-label", label);
-      btn.setAttribute("data-tip", label);
+      btn.setAttribute("title", label);
       btn.classList?.toggle("on", open);
-      if (btn.getAttribute("data-theme-cur") !== cfg.mode) {
-        btn.setAttribute("data-theme-cur", cfg.mode);
-        if (variant === "side") {
-          btn.innerHTML = `${themeIcon(cfg.mode)}<span class="lbl">外观</span><span class="theme-cur">${esc(info.short)}</span><span class="ab">外观</span>`;
-        } else {
-          btn.innerHTML = `${themeIcon(cfg.mode)}<span class="theme-lbl">${esc(info.short)}</span>`;
-        }
+      if (btn.getAttribute("data-theme-cur") !== eff) {
+        btn.setAttribute("data-theme-cur", eff);
+        btn.innerHTML = themeIcon(eff);
       }
     }
   } catch (e) {}

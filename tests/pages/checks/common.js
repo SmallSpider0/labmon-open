@@ -2227,11 +2227,33 @@ function registerSvgAndFilterMenu(ctx) {
     ctx.fire(C, "click", {closest: () => null});
     ok(run(C, "!THEME_POP") && C.document.getElementById("theme-pop").hidden, "点击外部应关闭浮层");
 
-    // 6. 双页共享：工作台侧栏底部、窄屏「更多」顶部与项目详情页顶栏（含离线静态页）均渲染统一按钮
+    // 模式不变时，系统偏好和定时边界也要同步更新图标和无障碍名称。
+    const buttons = ["side", "more", "bar"].map(variant => ({...fakeBtn, attrs: {"data-theme-btn": variant}}));
+    const queryAll = C.document.querySelectorAll;
+    C.document.querySelectorAll = sel => sel === "[data-theme-btn]" ? buttons : queryAll(sel);
+    for (const [mode, name] of [["system", "跟随系统"], ["schedule", "昼夜定时"]]) {
+      run(C, `themeSave({mode: "${mode}"})`);
+      for (const dark of [true, false]) {
+        run(C, `themeApply({prefersDark: ${dark}, now: new Date(2026, 0, 1, ${dark ? 23 : 12})})`);
+        const label = `外观：${name}（${dark ? "深色" : "浅色"}）`;
+        for (const btn of buttons) {
+          ok(btn.innerHTML === run(C, dark ? 'themeIcon("dark")' : 'themeIcon("light")'), "入口只显示实际生效的太阳或月亮");
+          ok(btn.attrs.title === label && btn.attrs["aria-label"] === label, "入口提示应同步所选模式和实际明暗");
+        }
+      }
+    }
+    C.document.querySelectorAll = queryAll;
+
+    // 6. 账号链接与主题按钮并列，点图标不会触发账号导航。
     const sideHtml = run(C, "side(route())");
     has(sideHtml, 'data-theme-btn="side"', "工作台侧栏底部应包含主题切换按钮");
     const moreHtml = run(C, "morePanel(route())");
-    has(moreHtml, 'data-theme-btn="more"', "窄屏「更多」面板顶部应包含主题切换按钮");
+    has(moreHtml, 'data-theme-btn="more"', "窄屏「更多」面板底部应包含主题切换按钮");
+    for (const html of [sideHtml, moreHtml]) {
+      ok(/class="account-row[^"]*"><a [^>]*href="#\/me"[^>]*>[\s\S]*?<\/a><button [^>]*data-theme-btn=/.test(html), "账号行内主题按钮应独立于账号链接");
+      ok(html.split('href="#/me"').length === 2 && html.split("data-theme-btn=").length === 2, "账号与主题入口各保留一个");
+      has(html, 'title="外观：昼夜定时（浅色）">' + run(C, 'themeIcon("light")') + '</button>', "初次渲染应只显示太阳");
+    }
     const P1 = mkCtx(pgSrc, PJ, {filename: "page.js", me: ADMIN_ME});
     has(el(P1, "app").innerHTML, 'data-theme-btn="bar"', "独立项目页顶栏应包含主题切换按钮");
     const POff = mkCtx(pgSrc, PJ, {filename: "page.js", protocol: "file:", me: null});
@@ -2319,7 +2341,7 @@ function registerSvgAndFilterMenu(ctx) {
       : null;
     popEl.querySelectorAll = s => s === "[data-theme-mode]" ? modeNodes : [];
     const trigBtn = {
-      isConnected: true, attrs: {"data-theme-btn": "side", "data-theme-cur": "schedule"},
+      isConnected: true, attrs: {"data-theme-btn": "side", "data-theme-cur": "light"},
       getAttribute(k) { return this.attrs[k] ?? null; },
       setAttribute(k, v) { this.attrs[k] = String(v); },
       classList: {toggle() {}, remove() {}},
