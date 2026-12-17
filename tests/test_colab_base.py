@@ -474,8 +474,11 @@ class ReleaseTest(MediumTest):
     def test_worker_adopt_and_periodic_sync_config(self):
         # T14: worker adopt 接管保留 attempt_id
         from labmon.worker import core as WC
-        src = Path(WC.__file__).read_text(encoding="utf-8")
-        self.assertIn('if old.get("attempt_id"):', src)
+        worker = WC.Worker.__new__(WC.Worker)
+        worker.qenv = lambda _: {"LABMON_ATTEMPT_ID": "new"}
+        q = {"env": "env"}
+        self.assertEqual(worker._queue_attempt_id(q, {"attempt_id": "old"}), "old")
+        self.assertEqual(worker._queue_attempt_id(q, {}), "new")
         # T22: PeriodicSync 透传 colab_config
         seen: list[str | None] = []
         with mock.patch.object(EP, "sync_colab_usage", side_effect=lambda **kw: seen.append(kw.get("colab_config")) or 0):

@@ -1158,6 +1158,11 @@ def normalize_hold(name, h):
     return dict(h, ngpu=0, excl=None, share_gpu=False, gang=None, gn=None, **({"gpus": []} if "gpus" in h else {}))
 
 
+def usage_result(row):
+    """转记、重排和作废行只计用量，不能给当前尝试结转结果。"""
+    return isinstance(row, dict) and not any(row.get(k) for k in ("proxy", "requeued", "void", "fenced"))
+
+
 def usage_unknown(row):
     """明确未知的运行结果不能作为 afterany 的结束证据。"""
     return any(row.get(k) == "unknown" for k in ("st", "status", "rc"))

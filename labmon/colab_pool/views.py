@@ -19,12 +19,12 @@ from .attempts import _occupied_pool_slots_in_conn, _is_cpu_only_hints, _prefetc
 from .grab import _try_count, _visible_next_check
 from .schedule import _forecast_slots, _ordered_intents, _running_end
 from .billing import (
-    _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
+    _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
     _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
 )
 from .guard import guard_view, provider_health, RESCUE_KEYS
 from .model import (
-    ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
+    card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
     is_pool_owned_session, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, target_allowed,
@@ -207,9 +207,10 @@ def _project_consumers_in_conn(
 ) -> tuple[dict[str, list[str]], set[Any], dict[str, Mapping[str, Any]]]:
     """按实例和尝试身份关联物化任务，排除已换实例的旧租约。"""
     active_leases = conn.execute(
-        "SELECT l.pool_id, l.host_id, l.job_id, l.attempt_id, l.instance_id, a.job_name "
-        "FROM colab_leases l LEFT JOIN colab_attempts a ON l.attempt_id = a.attempt_id "
-        "WHERE l.project = ? AND (l.state = 'releasing' OR (l.state = 'active' AND (l.expires_at IS NULL OR l.expires_at > ?)))",
+        "SELECT l.pool_id, l.host_id, COALESCE(a.job_id,l.job_id), COALESCE(a.attempt_id,l.attempt_id), l.instance_id, a.job_name "
+        "FROM colab_leases l LEFT JOIN colab_attempts a ON l.host_id=a.host_id AND l.pool_id=a.pool_id "
+        "AND (a.attempt_id=l.attempt_id OR (a.instance_id IS l.instance_id AND a.status IN ('running', 'stopping'))) "
+        "WHERE COALESCE(a.project,l.project) = ? AND (l.state = 'releasing' OR (l.state = 'active' AND (l.expires_at IS NULL OR l.expires_at > ?)))",
         (pid, t),
     ).fetchall()
     # 活跃消费者严格仅取 active/releasing 租约；物化去重目标独立查询 colab_attempts（含租约已释放的终态尝试及时间窗）
@@ -1094,7 +1095,7 @@ def _warm_card_guard_metrics(
     card_accel = c.get("accel")
     if not is_idle and st in ("busy", "running", "stopping", "start_pending"):
         ev = _eval_running_cu_budget(
-            att_meta=att_meta,
+            att_meta=att_meta, charged_s=att.get("charged_s") if att else None,
             att_hints=att_hints,
             fallback_meta=pj,
             ep_rec=ep_r,
@@ -1102,7 +1103,7 @@ def _warm_card_guard_metrics(
             card_accel=card_accel,
             pool_obs_rates=pool_obs_rates,
             start_ts=(att["start_ts"] if att and att.get("start_ts") is not None else started_at),
-            now=cur_now,
+            now=min(cur_now, att["end_ts"]) if att and att.get("end_ts") is not None else cur_now,
             ledger_cu=(led_by_aid.get(aid, 0.0) if aid else 0.0),
             default_timeout_min=default_timeout_min,
             default_max_cu=default_max_cu,
@@ -1135,6 +1136,21 @@ def _warm_card_guard_metrics(
         "est_cu": None,
         "elapsed_s": None,
     }
+
+
+def _slot_summary(card, attempts):
+    slots = []
+    for c in card_slots(card):
+        aid = _card_attempt_id(c)
+        if not aid or c.get("state") == "warm_idle":
+            continue
+        att = attempts.get(aid, {})
+        meta = att.get("meta", {})
+        slots.append(dict(attempt_id=aid, job_id=att.get("job_id") or c.get("job_id"),
+                          owner=_card_submitter(c, attempts), state=c.get("state") if c.get("state") != "busy" else att.get("status", "running"),
+                          started_at=att.get("start_ts") or c.get("assigned_at"),
+                          **slot_resources({**att.get("hints", {}), **meta})))
+    return dict(slots=slots, **{"reserved_" + key: sum(s[key] for s in slots) for key in ("vram_gb", "ram_gb", "cpus")})
 
 
 def _pool_warm_cards_preview(
@@ -1175,6 +1191,11 @@ def _pool_warm_cards_preview(
         from .. import ephemeral as EP
         spec_rates = EP.spec_cu_rates(cur_now)
     att_by_id = _card_attempts(conn, pid, raw_cards)
+    starts = [a["start_ts"] for a in att_by_id.values() if a["meta"].get("shared")]
+    if conn and starts:
+        for key, seconds in _shared_seconds(conn, pid, min(starts), cur_now).items():
+            if key in att_by_id:
+                att_by_id[key]["charged_s"] = seconds
     led_by_aid: dict[str, float] = {}
     reuse_by_inst: dict[str, int] = {}
     reuse_by_host: dict[str, int] = {}
@@ -1251,6 +1272,7 @@ def _pool_warm_cards_preview(
             "high_mem": bool(c.get("high_mem")),
             "state": st,
             "reuse_count": rc_val,
+            **_slot_summary(c, att_by_id),
             "project": proj,
             "jobs_name": jobs_n,
             "job_name": job_n,
@@ -1399,9 +1421,10 @@ def _pool_member_stats(
     by_user = (cu_summary or {}).get("by_user") or {}
     run_cnt: dict[str, int] = {}
     for wc in warm_cards:
-        u = (_card_submitter(wc) or "").lower()
-        if u and wc.get("state") in ("busy", "running", "start_pending", "launching"):
-            run_cnt[u] = run_cnt.get(u, 0) + 1
+        users = {(s.get("owner") or "").lower() for s in wc.get("slots", [])}
+        for u in users or {(_card_submitter(wc) or "").lower()}:
+            if u and wc.get("state") in ("busy", "running", "start_pending", "launching"):
+                run_cnt[u] = run_cnt.get(u, 0) + 1
     cu_by_low: dict[str, float] = {}
     for uk, uv in by_user.items():
         if isinstance(uv, Mapping):
@@ -1523,7 +1546,7 @@ def _pool_manual_colab_recs(
 
 def _pool_gpu_sources(
     owner: str, start: float, now: float, managed: list[tuple[Any, ...]], foreign: list[tuple[Any, ...]],
-) -> tuple[_SeriesSpans, _SeriesSpans, dict[str, dict], list[tuple[str, dict]]]:
+) -> tuple[dict[str, list[tuple[float, float, float]]], _SeriesSpans, dict[str, dict], list[tuple[str, dict]]]:
     """时长、主机采样、任务用量和实时兜底共用同一归属。优先按执行记录计时，独立租约和手工任务仅补缺口。"""
     from .. import ephemeral as EP
     from .. import users as U
@@ -1533,10 +1556,11 @@ def _pool_gpu_sources(
         excluded.setdefault(hid, []).append((lo, hi))
     recs, rec_windows = _pool_manual_colab_recs(owner, start, now, excluded)
     windows: _SeriesSpans = {}
-    by_user: _SeriesSpans = {}
+    by_user: dict[str, list[tuple[float, float, float]]] = {}
+    shared = {}
     attempts: dict[str, tuple[str, float, float]] = {}
     occupied: _SeriesSpans = {}
-    for lo, hi, user, meta, lease_meta, hints, hid, aid in managed:
+    for lo, hi, user, meta, lease_meta, hints, hid, aid, iid in managed:
         hi = min(now, hi) if hi is not None else now
         lo = max(start, lo)
         if any(_is_cpu_only_hints(_json_loads_dict(x)) for x in (meta, lease_meta, hints)):
@@ -1550,14 +1574,24 @@ def _pool_gpu_sources(
         seen = occupied.setdefault(hid, []) if hid else []
         if hi <= lo:
             continue
+        info = _json_loads_dict(meta)
+        if aid and info.get("shared"):
+            shared.setdefault((hid, iid), []).append((lo, hi, user or owner, _slot_vram(info)))
+            seen.append((lo, hi))
+            continue
         spans = by_user.setdefault(user or owner, [])
         # SQL 各自按开始时间排序。连续复用同一热卡时直接追加，仅重叠或补旧租约才需扣减。
         if not seen or lo >= seen[-1][1]:
-            spans.append((lo, hi))
+            spans.append((lo, hi, 1.0))
             seen.append((lo, hi))
         else:
-            spans.extend(_subtract_spans([(lo, hi)], seen))
+            spans.extend((a, b, 1.0) for a, b in _subtract_spans([(lo, hi)], seen))
             occupied[hid] = _merge_spans([*seen, (lo, hi)])
+
+    for (hid, _), rows in shared.items():
+        occupied[hid] = _merge_spans(occupied[hid])
+        for lo, hi, user, seconds, _ in _vm_segments(rows):
+            by_user.setdefault(user, []).append((lo, hi, seconds / (hi - lo)))
 
     manual: _SeriesSpans = {}
     for hid, rec in recs.items():
@@ -1607,7 +1641,7 @@ def _pool_gpu_sources(
         usage.append((hid, row))
 
     for hid, spans in manual.items():
-        by_user.setdefault(owner, []).extend(_subtract_spans(spans, [*occupied.get(hid, ()), *excluded.get(hid, ())]))
+        by_user.setdefault(owner, []).extend((a, b, 1.0) for a, b in _subtract_spans(spans, [*occupied.get(hid, ()), *excluded.get(hid, ())]))
     for hid, blocked in excluded.items():
         if hid in windows:
             windows[hid] = _subtract_spans(windows[hid], blocked)
@@ -1701,7 +1735,7 @@ def _load_series_rows(
                 "SELECT a.start_ts, a.end_ts, a.submitted_by, a.meta_json, "
                 "(SELECT l.meta_json FROM colab_leases l WHERE l.pool_id = a.pool_id AND l.attempt_id = a.attempt_id "
                 "ORDER BY l.heartbeat_at DESC, l.acquired_at DESC, l.lease_id DESC LIMIT 1), "
-                "j.hints_json, a.host_id, a.attempt_id "
+                "j.hints_json, a.host_id, a.attempt_id, a.instance_id "
                 "FROM colab_attempts a LEFT JOIN colab_jobs j ON j.job_id = a.job_id "
                 "WHERE a.pool_id = ? AND a.start_ts <= ? AND (a.end_ts IS NULL OR a.end_ts >= ?) "
                 "ORDER BY a.start_ts, a.attempt_id",
@@ -1709,7 +1743,7 @@ def _load_series_rows(
             ).fetchall()
             lease_rows = conn.execute(
                 "SELECT acquired_at, COALESCE(released_at, CASE WHEN state='active' THEN expires_at END), "
-                "holder, meta_json, NULL, NULL, host_id, NULL FROM colab_leases "
+                "holder, meta_json, NULL, NULL, host_id, NULL, instance_id FROM colab_leases "
                 "WHERE pool_id = ? AND (attempt_id IS NULL OR attempt_id = '') "
                 "AND acquired_at <= ? AND (released_at IS NULL OR released_at >= ?) ORDER BY acquired_at, lease_id",
                 (pid, now, start_ts),
@@ -1781,11 +1815,11 @@ def colab_pool_series(
         uname = member_low_map.get(user.lower(), user)
         user_cu.setdefault(uname, [0.0] * n_slots)
         hours = user_gh.setdefault(uname, [0.0] * n_slots)
-        for lo, hi in spans:
+        for lo, hi, share in spans:
             first = int((lo - start_ts) // step_s)
             last = int((hi - start_ts) // step_s)
             for i in range(first, last + 1):
-                hours[i] += _overlap_s(lo, hi, ts_list[i], ts_list[i] + step_s) / 3600
+                hours[i] += share * _overlap_s(lo, hi, ts_list[i], ts_list[i] + step_s) / 3600
 
     gpu_vals, vram_vals = _pool_series_gpu_vram(start_ts, now, step_s, n_slots, windows, recs, usage)
     cu_vals: list[float | None] = [round(cu_tot[i], 3) if has_cu_slot[i] else None for i in range(n_slots)]
@@ -1859,17 +1893,26 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
                      attempts: Mapping[str, Mapping[str, Any]] | None = None) -> None:
     for task in grab["tasks"]:
         if str(task.get("submitted_by") or "").lower() != viewer.lower():
-            for key in ("job_name", "project", "jobs_name", "last_err", "last_note", "reason"):
+            for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason"):
                 task.pop(key, None)
     for card in cards:
         submitter = _card_submitter(card, attempts)
         if submitter:
             card["submitted_by"] = submitter
-        if not submitter or submitter.lower() != viewer.lower():
-            for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
-                card[key] = None
-            for key in ("pending_job", "start_op_payload", "last_err", "last_note"):
-                card.pop(key, None)
+        for item in [card, *card.get("slots", [])]:
+            for key in (*RESCUE_KEYS, "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version",
+                        "drive_stage", "drive_verified", "sync_mode", "delivery_until", "cancel_prepare", "append_cancel",
+                        "start_op_payload", "start_requests", "start_binding", "pending_job", "cleaned_attempt_id",
+                        "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "sync_protocol"):
+                item.pop(key, None)
+            owner = submitter if item is card else item.get("owner")
+            if not owner or owner.lower() != viewer.lower():
+                for key in ("attempt_id", "job_id", "reset_attempt_id", "lease_id",
+                            "reset_lease_id", "last_err", "last_note", "release_reason", "reconcile_reason", "last_launch_error"):
+                    item.pop(key, None)
+                for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
+                    if item is card or key in item:
+                        item[key] = None
 
 
 def _overview_provider_state(conn: sqlite3.Connection | None, pool: Mapping[str, Any], is_own: bool) -> dict[str, Any]:
@@ -2073,9 +2116,16 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         targets = _pool_effective_targets(row, grab)
         if row:
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, targets, now, row[3], pstat["online"] and pstat["reconciled"])
+        cards = list(grab["warm_cards"].values())
+        attempts = _card_attempts(conn, pid, cards)
+        for card in cards:
+            card.update(_slot_summary(card, attempts))
+        summary = guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_own)
+        for card in cards:
+            card.pop("slot_states", None)
+            card.pop("slot_batch", None)
         if not is_own:
-            cards = list(grab["warm_cards"].values())
-            _hide_other_jobs(cards, grab, _actor_name(who) or "", _card_attempts(conn, pid, cards))
+            _hide_other_jobs(cards, grab, _actor_name(who) or "", attempts)
     sessions = pstat.get("sessions") or []
     adoptable = [
         {
@@ -2092,15 +2142,10 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
     active_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") not in FG.TERMINAL_STATUSES]
     history_tasks = [copy.deepcopy(x) for x in grab["tasks"] if x.get("status") in FG.TERMINAL_STATUSES]
     history_tasks.sort(key=lambda x: x.get("done_at") or x.get("updated_at") or 0, reverse=True)
-    summary = guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_own)
     keys = ["online", "reconciled", "last_seen", "age_s", "sessions_complete", "guard_version", "drive_available", *sharing.FIELDS]
     if is_own:
         keys.extend(("token", "configured", "host_label", "version", "os", "sessions_ok", "sessions_ambiguous", "sessions_error", "unnamed_session_count",
                      "last_valid_heartbeat_at", "last_reconciled_at", "recovery_gen", "control_gen", "colab_cli"))
-    else:
-        for card in grab["warm_cards"].values():
-            for key in (*RESCUE_KEYS, "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version"):
-                card.pop(key, None)
     provider_view = {k: pstat.get(k) for k in keys}
     if is_own:
         provider_view["sessions"] = [{k: s.get(k) for k in ("name", "status", "accel", "high_mem", "managed", "adopted")} for s in sessions]

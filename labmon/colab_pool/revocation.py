@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING, Any, Sequence
 from .. import lease as LS, store as DB, util
 from ..records import log_events
 from . import sharing, sync
-from .leases import _mark_card_resetting_in_tx
-from .model import (ColabPoolError, USER_ID_RE, _actor_name, _canonical_user, _card_attempts, _card_submitter,
+from .attempts import stopping_lease
+from .leases import _mark_card_resetting_in_tx, may_have_started, settle_unstarted
+from .model import (slot_items, ColabPoolError, USER_ID_RE, _actor_name, _canonical_user, _card_attempts, _card_submitter,
                     _find_legacy_file, _save_grab_in_tx, colab_pool_id, colab_pool_owner)
 from .pools import (_POOL_SELECT, _ensure_pool_row_in_tx, _pool_grab, _pool_unfinished_reason_in_conn,
                     _require_member_in_tx, _row_to_pool, ensure_migrated, is_owner, need_pool_member, need_pool_owner)
@@ -78,11 +79,7 @@ def _revoke_member_in_tx(
                 "UPDATE colab_attempts SET status = 'stopping' WHERE attempt_id = ? AND status = 'running'",
                 (str(aid),),
             )
-            conn.execute(
-                "UPDATE colab_leases SET state = 'releasing', heartbeat_at = ? "
-                "WHERE attempt_id = ? AND state = 'active'",
-                (now, str(aid)),
-            )
+            stopping_lease(conn, aid, now)
         if lhost:
             stop_targets.append((str(lhost), str(inst_id) if inst_id else None, str(aid) if aid else None))
     # 若被移除成员有处于 start_pending 的已预约热卡，未发启动时撤销准备，已发启动时重置
@@ -93,7 +90,19 @@ def _revoke_member_in_tx(
         grab_changed_rm = (pstate_rm.get("member_weights") or {}).pop(target_lower, None) is not None
         cards = (grab_rm.get("warm_cards") or {}).values()
         attempts = _card_attempts(conn, pool_id, cards)
-        for card in cards:
+        for name, card in list(slot_items(grab_rm)):
+            vm = grab_rm["warm_cards"][name]
+            if card.get("attempt_id") in revoked_aids and settle_unstarted(conn, vm, card, now):
+                stop_targets = [t for t in stop_targets if t[2] not in revoked_aids or t[0] != vm["host_id"]]
+                grab_changed_rm = True
+                continue
+            if card.get("shared_slot") and card.get("attempt_id") in revoked_aids:
+                # 共享实例禁止整机 want_stop，巡检按此槽身份重派 reset。
+                stop_targets = [t for t in stop_targets if t[2] != card["attempt_id"]]
+                if may_have_started(card):
+                    _mark_card_resetting_in_tx(conn, card, hid=card["host_id"], now=now)
+                    grab_changed_rm = True
+                continue
             if not isinstance(card, dict) or card.get("state") != "start_pending":
                 continue
             c_aid = str(card.get("attempt_id") or "")

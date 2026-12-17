@@ -34,7 +34,59 @@ def read_guard_state(root):
     return json.loads((root / "guard.json").read_text(encoding="utf-8"))
 
 
+def guard_slots(state):
+    """同一把锁下持久化所有槽的交付证据，旧实例沿用根记录。"""
+    return list(state["slot_states"].values()) if state.get("slot_states") else [state]
+
+
+def guard_slot(state, aid):
+    if state.get("slot_states"):
+        return state["slot_states"].get(aid, {})
+    return state
+
+
+def _append_slot(vm, payload, now):
+    for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen"):
+        vm.pop(key, None)
+    if not vm.get("slot_states"):
+        first = dict(vm, shared=True)
+        vm["slot_states"] = {first["attempt_id"]: first}
+    slot = {k: vm[k] for k in ("instance_id", "host_id", "worker_home", "vm_launch_op_id",
+                                "guard_version", "idle_release_s", "board_seen")}
+    slot["shared"] = True
+    _bind(slot, payload, now)
+    vm["slot_states"][slot["attempt_id"]] = slot
+
+
+def _project_slots(vm):
+    slots = guard_slots(vm)
+    pending = [s for s in slots if not s.get("cleaned")]
+    # 末槽清理后沿用其身份接下一租约。仍有邻槽时不对外声明整机空闲。
+    if not pending:
+        last = vm["slot_states"].get(vm.pop("last_cleaned", None)) or max(slots, key=lambda s: s.get("cleaned_at", 0))
+        last["board_seen"] = vm["board_seen"]
+        for key in ("guard_pid", "agent_pid", "agent_starttime", "release_claimed", "provider_claim_until",
+                    "prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares"):
+            if key in vm:
+                last[key] = vm[key]
+        last["cleaned_ids"] = list(vm["slot_states"])
+        last["cleaned_roots"] = [_work_dir(slot) for slot in slots]
+        last["stop_groups"] = [job for slot in slots for job in slot.get("stop_groups", [])]
+        vm.clear()
+        vm.update(last)
+        vm.pop("shared", None)
+        return
+    first = pending[0]
+    for key in (*IDENTITY, "project", "submitted_by", "ckpt_dir", "require_drive_sync", "sync_mode",
+                "compute_state", "guard_state", "result_state"):
+        vm[key] = first.get(key)
+    if vm.get("release_claimed"):
+        vm["guard_state"] = "fallback" if vm.get("guard_reason") == "release_failed" else "releasing"
+
+
 def publish_guard_state(root, state):
+    if state.get("slot_states"):
+        _project_slots(state)
     tmp = root / "guard.tmp"
     tmp.write_text(json.dumps(state), encoding="utf-8")
     tmp.replace(root / "guard.json")
@@ -114,61 +166,52 @@ def _reader(state):
     return obj
 
 
-def _terminal_usage(path, state):
-    if state.get("terminal"):
-        return True
-    try:
-        with path.open("rb") as stream:
-            stream.seek(state.get("cursor", 0))
-            for line in stream:
-                if not line.endswith(b"\n"):
-                    break
-                state["cursor"] = stream.tell()
-                row = json.loads(line)
-                if row.get("attempt_id") == state["attempt_id"] and "rc" in row and row.get("t1"):
-                    state["terminal"] = True
-                    return True
-    except (OSError, ValueError):
-        pass
-    return False
+def _work_dir(state):
+    return os.path.join(os.path.dirname(state["ckpt_dir"]), "work")
 
 
-def _compute_still_live(reader, state):
-    """stop 只通知 worker 退出，旧快照可能永久保留。复核本机 worker 与本代任务组。"""
-    from worker import common, osutil
-    if common.alive(common.read_pid(os.path.join(reader._host_dir(), "worker.pid")), ("labmon_worker",)):
-        return True
-    # worker 退出后再取最后一份快照，避免漏掉停机期间刚登记的任务。
-    for job in (reader._read_status_local() or {}).get("running", []):
-        pid = job.get("pid")
-        if job.get("attempt_id") != state["attempt_id"] or not isinstance(pid, int) or pid <= 1:
-            return True
-        start = common.pstart(pid)
-        if start is not None and job.get("pstart") and start != job["pstart"]:
-            continue
-        if osutil.is_pgrp_alive(pid):
-            return True
-    return False
+def _vm_compute_state(vm, reader, status):
+    """整机放行需同时核对所有进程组、等待项、清单快照与实时登记。"""
+    import labmon_agent as agent
+    slots = guard_slots(vm)
+    retired = set(vm.get("cleaned_roots", ()))
+    retired.update(_work_dir(s) for s in slots if s.get("cleaned") or s.get("withdrawn_at") is not None)
+    if not agent._valid_slot_status(status):
+        return "unknown"
+    if not reader._vm_queues_clear(status, retired):
+        return "running"
+    online = reader._worker_running()
+    if vm.get("forced_end") and not vm.get("cleaned") and not vm.get("slot_states") and online:
+        return "running"
+    return agent._slot_compute_state(
+        status, vm["attempt_id"], shared=False, work_dir=_work_dir(vm), worker_alive=online,
+        terminal=True, retired=retired, cleaned_ids=vm.get("cleaned_ids") or vm.get("slot_states", ()),
+        groups=[job for slot in slots for job in slot.get("stop_groups", ())])
 
 
 def inspect_attempt(state):
+    import labmon_agent as agent
     reader = _reader(state)
-    if state.get("forced_end"):
-        if _compute_still_live(reader, state):
-            return "running", "unknown"
-        return "ended", state["result_state"] if state.get("cleaned") else delivery(state, reader)
     status = reader._read_status_local()
-    if status and (status.get("running") or status.get("waiting")):
-        return "running", "unknown"
-    if state.get("cleaned"):
-        return "ended", state["result_state"]
-    if state.get("drain_confirmed"):
-        return "ended", delivery(state, reader)
-    if not status or not _terminal_usage(Path(reader._host_dir()) / "usage.jsonl", state):
-        return "unknown", "unknown"
-    if reader._inspect_live_queues(status)[0] or any(not q.get("empty") for q in status.get("queues", [])):
-        return "running", "unknown"
-    return "ended", delivery(state, reader)
+    cleaned = state.get("cleaned")
+    shared = state.get("shared")
+    terminal = cleaned or state.get("drain_confirmed") or agent._terminal_usage(Path(reader._host_dir()) / "usage.jsonl", state)
+    if not cleaned and (terminal or state.get("forced_end") or state.get("withdrawn_at") is not None):
+        jobs = agent._slot_evidence(status if agent._valid_slot_status(status) else {}, state["attempt_id"], state, _work_dir(state))
+        if not reader._remember_slot_groups(jobs, state.setdefault("stop_groups", []), state["attempt_id"]):
+            return "unknown", "unknown"
+    if shared:
+        compute = agent._slot_compute_state(
+            status, state["attempt_id"], shared=True, work_dir=_work_dir(state), worker_alive=reader._worker_running(),
+            terminal=terminal, withdrawn_at=state.get("withdrawn_at"), groups=state.get("stop_groups", ()),
+            retired={_work_dir(state)} if cleaned else ())
+    elif not terminal and not state.get("forced_end"):
+        compute = "running" if status and (status.get("running") or status.get("waiting")) else "unknown"
+    else:
+        compute = _vm_compute_state(state, reader, status)
+    if compute != "ended":
+        return compute, state["result_state"] if cleaned else "unknown"
+    return "ended", state["result_state"] if cleaned else delivery(state, reader)
 
 
 def decide_release(state, evidence, *, now_mono):
@@ -210,14 +253,26 @@ def claim_release(root, expected, *, now_mono, inspect=inspect_attempt, immediat
         state = read_guard_state(root)
         if identity(state) != expected or state.get("release_claimed") or now_mono < state.get("prepare_until", 0):
             return False
-        before = state.copy()
-        evidence = inspect(state)
-        due = decide_release(state, evidence, now_mono=now_mono)
-        if due or (immediate and evidence[0] == "ended" and evidence[1] in ("confirmed", "not_required")):
+        ready = True
+        changed = False
+        for slot in guard_slots(state):
+            before = dict(slot, stop_groups=list(slot.get("stop_groups", []))) if "stop_groups" in slot else slot.copy()
+            try:
+                evidence = inspect(slot)
+            except (OSError, ValueError):
+                evidence = ("unknown", "unknown")
+            due = decide_release(slot, evidence, now_mono=now_mono)
+            ready &= due or (immediate and evidence[0] == "ended" and evidence[1] in ("confirmed", "not_required"))
+            changed |= slot != before
+        if ready and state.get("slot_states") and inspect is inspect_attempt:
+            # 逐槽判定只覆盖已知任务，抢占整机释放权前再检查无法归属的进程与等待项。
+            reader = _reader(state)
+            ready = _vm_compute_state(state, reader, reader._read_status_local()) == "ended"
+        if ready:
             state.update(release_claimed=True, guard_state="releasing")
             if immediate:
                 state["provider_claim_until"] = now_mono + 60
-        if state != before:
+        if changed or ready:
             publish_guard_state(root, state)
         return bool(state.get("release_claimed"))
 
@@ -243,40 +298,53 @@ def unassign_current_runtime(*, timeout=5.0):
 def stop_owned_compute(state):
     import labmon_agent as agent
     reader = _reader(state)
-    status = reader._read_status_local() or {}
-    jobs = status.get("running", [])
-    for row in jobs:
-        if row.get("attempt_id") != state["attempt_id"] or not row.get("pstart"):
+    status = reader._read_status_local()
+    shared = state.get("shared")
+    if shared:
+        state["withdrawn_at"] = reader._withdraw_slot(_work_dir(state), state.get("withdrawn_at"))
+        if not agent._valid_slot_status(status):
             return False
+        jobs = agent._slot_evidence(status, state["attempt_id"], state, _work_dir(state))
+        return reader._stop_slot_groups(jobs, state.setdefault("stop_groups", []), aid=state["attempt_id"])
+    if status is not None and not agent._valid_slot_status(status):
+        return False
     script = Path(reader.worker_home) / "labmon_worker.py"
     env = dict(os.environ, LABMON_HOME=reader.worker_home, LABMON_DATA_ROOT=str(script.parent.parent))
     env.pop("TBE_RUNTIME_ADDR", None)
     cmd = [sys.executable, str(script)]
-    if jobs:
+    if status and status.get("running"):
         subprocess.run(cmd + ["override", "add", "drain", "--host", reader.host_id], timeout=20, env=env)
-    for row in jobs:
-        if not agent._kill_pgrp(row["pid"], pstart=row["pstart"], worker_home=reader.worker_home):
-            return False
+    slots = {s["attempt_id"]: s for s in guard_slots(state) if not s.get("cleaned")}
+    if not reader._stop_vm_groups(status or {}, slots):
+        return False
     # 使用该实例独立目录的 worker 停止入口，让 worker 自行收回保活。
     return subprocess.run(cmd + ["stop", "--host", reader.host_id], timeout=20, env=env).returncode == 0
 
 
 def _check_runtime_limit(root, now):
+    # 与接单、清理共用文件锁。停止命令返回前不允许更换实例或绑定下一租约。
     with locked(root):
-        state = read_guard_state(root)
-        if state.get("release_claimed") or state.get("compute_state") == "ended":
+        vm = read_guard_state(root)
+        if vm.get("release_claimed"):
             return
-        if now < min(state["board_seen"] + 3600, state.get("task_limit", float("inf"))):
-            return
-        state["stop_requested"] = True
-        state["guard_reason"] = "runtime_limit"
-        publish_guard_state(root, state)
-    if stop_owned_compute(state):
-        with locked(root):
-            cur = read_guard_state(root)
-            if identity(cur) == identity(state):
-                cur["forced_end"] = True
-                publish_guard_state(root, cur)
+        for slot in guard_slots(vm):
+            if slot.get("compute_state") == "ended" or slot.get("cleaned"):
+                continue
+            if now < min(vm["board_seen"] + 3600, slot.get("task_limit", float("inf"))):
+                continue
+            slot.update(stop_requested=True, guard_reason="runtime_limit")
+            publish_guard_state(root, vm)
+            current = read_guard_state(root)
+            if current.get("release_claimed") or identity(guard_slot(current, slot["attempt_id"])) != identity(slot):
+                return
+            try:
+                if stop_owned_compute(slot):
+                    slot["forced_end"] = True
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # 即使本次停止失败，进程证据也随本槽保留。
+                pass
+            finally:
+                publish_guard_state(root, vm)
 
 
 def _release_runtime(root, wait=time.sleep):
@@ -289,10 +357,13 @@ def _release_runtime(root, wait=time.sleep):
         state = read_guard_state(root)
         state.update(guard_state="fallback", guard_reason="release_failed")
         publish_guard_state(root, state)
-    stop_owned_compute(state)
+        try:
+            stop_owned_compute(state)
+        finally:
+            publish_guard_state(root, state)
 
 
-def _cancel_prepare(root, state, aid):
+def _cancel_prepare(root, state, aid, gen):
     """持有看门狗锁，等独立同步进程退出后才确认撤销。同一物理代次拒绝迟到的旧请求。"""
     import fcntl
     if not aid or state.get("prepare") not in (None, aid):
@@ -305,35 +376,74 @@ def _cancel_prepare(root, state, aid):
             return False
         state.pop("prepare", None)
         state.pop("prepare_until", None)
-        cancelled = state.setdefault("cancelled_prepares", [])
-        if aid not in cancelled:
-            cancelled.append(aid)
+        state.pop("prepare_append", None)
+        state.pop("prepare_gen", None)
+        cancelled = state.setdefault("cancelled_prepares", {})
+        if isinstance(cancelled, list):
+            # 存量单槽只记录尝试号，保留原来的迟到拦截。此代结束后由 _bind 清空。
+            cancelled = state["cancelled_prepares"] = dict.fromkeys(cancelled)
+        cancelled[aid] = gen
         publish_guard_state(root, state)
         return True
+
+
+def _stop_blocks_start(vm):
+    """未清理的止损槽阻止接单。末槽强停后，须再次核实整机才撤销旧代门禁。"""
+    if any(s.get("stop_requested") and not s.get("cleaned") for s in guard_slots(vm)):
+        return True
+    if not vm.get("slot_states") and vm.get("stop_requested"):
+        if vm.get("guard_state") != "idle" or inspect_attempt(vm)[0] != "ended":
+            return True
+        vm.pop("stop_requested", None)
+    return False
 
 
 def update_control(root, request, now):
     """接管必须命中启动身份和当前租约。仅在常规抢救窗内登记，绝不滚动延长硬窗。"""
     with locked(root):
-        state = read_guard_state(root)
-        if (identity(state) != identity(request) or state.get("vm_launch_op_id") != request.get("vm_launch_op_id")
+        vm = read_guard_state(root)
+        state = guard_slot(vm, request.get("attempt_id"))
+        if (vm.get("release_claimed") or identity(state) != identity(request) or state.get("vm_launch_op_id") != request.get("vm_launch_op_id")
                 or state.get("release_claimed")):
             return False
         cancel = request.get("drive_action") == "cancel_prepare"
-        if request.get("prepare") or cancel:
-            if (not state.get("cleaned") or state.get("guard_state") != "idle"
-                    or request.get("next_gen") != state["lease_gen"]+1 or state.get("stop_requested")):
+        if cancel and request.get("append_slot"):
+            # 首槽可能已换代或清理。控制身份仍须命中当前实例，撤销依据是原准备编号与代次。
+            aid = request.get("cancel_attempt_id")
+            gen = request.get("next_gen")
+            cancelled = vm.get("cancelled_prepares", {})
+            if not aid or type(gen) is not int or gen <= 0 or aid in {s["attempt_id"] for s in guard_slots(vm)}:
                 return False
-            if state.get("compute_state") != "ended":
+            if aid in cancelled:
+                return isinstance(cancelled, dict) and cancelled[aid] == gen
+            if vm.get("prepare") and (not vm.get("prepare_append") or vm.get("prepare_gen") != gen):
+                return False
+            # 撤销也可能先于准备到达。持锁记住原尝试，随后到达的准备不得重新占用实例。
+            return _cancel_prepare(root, vm, aid, gen)
+        if request.get("prepare") or cancel:
+            if _stop_blocks_start(vm):
+                return False
+            append = bool(request.get("append_slot"))
+            if append:
+                live = [s for s in guard_slots(vm) if not s.get("cleaned")]
+                if (not live or any(s.get("lease_id") != request.get("lease_id")
+                                    or s.get("compute_state") not in ("starting", "running") for s in live)
+                        or request.get("next_gen") != max(s["lease_gen"] for s in live)+1
+                        or request.get("prepare") in {s["attempt_id"] for s in guard_slots(vm)}):
+                    return False
+                state = vm
+            elif (vm.get("slot_states") or not state.get("cleaned") or state.get("guard_state") != "idle"
+                  or request.get("next_gen") != state["lease_gen"]+1
+                  or state.get("compute_state") != "ended"):
                 return False
             if cancel:
-                return _cancel_prepare(root, state, request.get("cancel_attempt_id"))
+                return _cancel_prepare(root, state, request.get("cancel_attempt_id"), request["next_gen"])
             if request["prepare"] in state.get("cancelled_prepares", ()):
                 return False
             if state.get("prepare") != request["prepare"]:
                 if now < state.get("prepare_until", 0):
                     return False
-                state.update(prepare=request["prepare"], prepare_until=now+420)
+                state.update(prepare=request["prepare"], prepare_until=now+420, prepare_append=append, prepare_gen=request["next_gen"])
         elif request.get("drive_action"):
             if state.get("sync_mode") != "auto" or state.get("cleaned") or state.get("result_state") == "confirmed":
                 return False
@@ -379,7 +489,7 @@ def update_control(root, request, now):
                 state["guard_reason"] = "result_unconfirmed"
         else:
             return False
-        publish_guard_state(root, state)
+        publish_guard_state(root, vm)
         return True
 
 
@@ -416,15 +526,16 @@ def guard_loop(root):
 
 
 def _bind(state, payload, now):
-    for key in ("prepare", "prepare_until", "cancelled_prepares", "autonomous_timeout", "drive_error", "drive_stage", "delivery_accepted", "progress_until"):
+    for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares", "autonomous_timeout", "drive_error", "drive_stage", "delivery_accepted", "progress_until"):
         state.pop(key, None)
     state.update(sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
                  lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",
                  compute_state="starting", result_state="unknown", require_drive_sync=bool(payload.get("require_drive_sync")),
-                 project=payload.get("project"), submitted_by=payload.get("submitted_by"),
+                 project=payload.get("project"), submitted_by=payload.get("submitted_by"), jobs_name=payload.get("jobs_name"),
                  idle_release_s=payload.get("idle_release_s", state.get("idle_release_s", 0)),
                  ckpt_dir=payload["ckpt_dir"])
-    for key in ("cleaned", "drain_confirmed", "idle_since", "rescue_started", "guard_reason", "task_limit", "terminal", "cursor", "takeover_until"):
+    for key in ("forced_end", "stop_requested", "stop_groups", "withdrawn_at", "cleaned_ids", "cleaned_roots",
+                "cleaned", "drain_confirmed", "idle_since", "rescue_started", "guard_reason", "task_limit", "terminal", "cursor", "takeover_until"):
         state.pop(key, None)
     if payload.get("task_deadline_s"):
         state["task_limit"] = now + payload["task_deadline_s"]
@@ -435,69 +546,118 @@ def guarded_class(base, root):
         def _enqueue_pool_op(self, op, p):
             with self._lease_cv, locked(root):
                 state = read_guard_state(root)
-                if state.get("release_claimed") or state.get("stop_requested") or state["instance_id"] != self.instance_id:
+                if (state.get("release_claimed") or state["instance_id"] != self.instance_id
+                        or (op == "pool_lease_start" and _stop_blocks_start(state))):
                     return {"ok": False, "rc": 2, "error": "实例已进入止损释放，禁止接单"}
-                old = self._active_lease or self._pending_lease or self._last_lease_identity or {}
-                if state["lease_gen"] != self._lease_gen or any(
+                vm = state
+                aid = p.get("attempt_id")
+                if op == "pool_lease_reset":
+                    state = guard_slot(vm, aid)
+                    old = self._active_slots.get(aid) or self._completed_slots.get(aid) or self._last_lease_identity or {}
+                    if not self._active_slots and p.get("release") and not (
+                            state.get("cleaned") and state.get("compute_state") == "ended"
+                            and state.get("result_state") in ("not_required", "confirmed")):
+                        return {"ok": False, "rc": 2, "error": "缺少本代清理或交付证明"}
+                else:
+                    old = self._active_lease or self._last_lease_identity or {}
+                if not state or state["lease_gen"] != old.get("lease_gen", self._lease_gen) or any(
                     old.get(k) and old[k] != state[k] for k in ("lease_id", "attempt_id")
                 ):
                     return {"ok": False, "rc": 2, "error": "看门狗租约代次不匹配"}
-                if (op == "pool_lease_start" and p.get("sync_mode") == "auto" and p["gen"] > self._lease_gen
-                        and (state.get("prepare") != p["attempt_id"] or self._mono() >= state.get("prepare_until", 0))):
+                if (op == "pool_lease_start" and p.get("sync_mode") == "auto" and aid not in self._slot_ops
+                        and (bool(state.get("prepare_append")) != bool(p.get("append_slot")) or state.get("prepare") != p["attempt_id"]
+                             or state.get("prepare_gen") != p.get("gen") or self._mono() >= state.get("prepare_until", 0))):
                     return {"ok": False, "rc": 2, "error": "本代输入尚未准备"}
                 ack = super()._enqueue_pool_op(op, dict(p, sync_wait=False))
                 if ack.get("ok") and not ack["data"].get("idempotent"):
                     if op == "pool_lease_start":
-                        _bind(state, dict(p, ckpt_dir=os.path.join(self._safe_lease_dir(p["attempt_id"]), "ckpt")), self._mono())
+                        bind = _append_slot if p.get("append_slot") else _bind
+                        bind(vm, dict(p, ckpt_dir=os.path.join(self._safe_lease_dir(aid), "ckpt")), self._mono())
                     else:
-                        state.update(lease_gen=p["gen"], compute_state="resetting")
+                        state.update(lease_gen=p["gen"], compute_state="ended" if state.get("cleaned") else "resetting")
                         if p.get("autonomous_timeout"):
                             state["autonomous_timeout"] = True
-                    publish_guard_state(root, state)
+                    publish_guard_state(root, vm)
                 return ack
 
-        def _cleanup_lease_dir(self, ldir, work_dir=None):
-            marked_cleaned = False
-            expected = None
+        def _register_lease_queue(self, aid, *args):
+            with locked(root):
+                vm = read_guard_state(root)
+                slot = guard_slot(vm, aid)
+                if vm.get("release_claimed") or slot.get("attempt_id") != aid or slot.get("stop_requested"):
+                    raise RuntimeError("租约已停止，禁止再次登记")
+                return super()._register_lease_queue(aid, *args)
+
+        def _remember_slot_groups(self, jobs, groups, aid):
+            # 看门狗与 Agent 同一份持久化证据，进程重启或另一端先读到空快照也不能绕过。
+            with locked(root):
+                vm = read_guard_state(root)
+                slot = guard_slot(vm, aid)
+                if slot.get("attempt_id") != aid or slot.get("cleaned"):
+                    return False
+                for group in slot.get("stop_groups", []):
+                    if group not in groups:
+                        groups.append(group)
+                valid = super()._remember_slot_groups(jobs, groups, aid)
+                if groups != slot.get("stop_groups", []):
+                    slot["stop_groups"] = groups
+                    publish_guard_state(root, vm)
+                return valid
+
+        def _cleanup_lease_dir(self, ldir, work_dir=None, *, expected):
+            aid = os.path.basename(ldir)
             with self._lease_cv, locked(root):
-                state = read_guard_state(root)
-                al = self._active_lease or self._pending_lease or self._last_lease_identity or {}
-                cur = (self.instance_id, al.get("attempt_id"), al.get("lease_id"), self._lease_gen)
-                if identity(state) == cur and not state.get("release_claimed"):
-                    result = "confirmed" if state.get("result_state") == "confirmed" else delivery(state, _reader(state))
-                    if result not in ("confirmed", "not_required"):
-                        return False, "交付状态未确认，拒绝清理租约目录"
-                    state["drain_confirmed"] = True
-                    decide_release(state, ("ended", result), now_mono=self._mono())
-                    state["cleaned"] = True
-                    publish_guard_state(root, state)
-                    marked_cleaned = True
-                    expected = cur
-            ok, err = super()._cleanup_lease_dir(ldir, work_dir=work_dir)
-            if not ok and marked_cleaned:
-                with self._lease_cv, locked(root):
-                    state = read_guard_state(root)
-                    if identity(state) == expected and not state.get("release_claimed"):
-                        state.pop("cleaned", None)
-                        publish_guard_state(root, state)
-            return ok, err
+                vm = read_guard_state(root)
+                state = guard_slot(vm, aid)
+                al = self._active_slots.get(aid) or {}
+                cur = (self.instance_id, al.get("attempt_id"), al.get("lease_id"), al.get("lease_gen"))
+                if expected != cur or identity(state) != expected or vm.get("release_claimed"):
+                    return False, "租约已变化，拒绝清理"
+                if any(group not in al.get("stop_groups", []) for group in state.get("stop_groups", [])):
+                    return False, "看门狗发现新的进程组，须重新核实退出"
+                result = "confirmed" if state.get("result_state") == "confirmed" else delivery(state, _reader(state))
+                if result not in ("confirmed", "not_required"):
+                    return False, "交付状态未确认，拒绝清理租约目录"
+                if vm.get("slot_states"):
+                    vm["last_cleaned"] = aid
+                state.update(drain_confirmed=True, cleaned=True, cleaned_at=self._mono())
+                decide_release(state, ("ended", result), now_mono=self._mono())
+                if state.get("shared"):
+                    al["guard_report"] = guard_report(state, self._mono())
+                publish_guard_state(root, vm)
+                # 从清理授权到真实删除共用文件锁，其他进程不能在中途切换代次。
+                ok, err = super()._cleanup_lease_dir(ldir, work_dir=work_dir)
+                if not ok:
+                    guard_slot(vm, aid).pop("cleaned", None)
+                elif not state.get("stop_requested"):
+                    return ok, err
+                elif vm.get("slot_states"):
+                    state.pop("stop_requested", None)
+                elif _stop_blocks_start(vm):
+                    return False, "止损后整机尚未排空，禁止复用"
+                publish_guard_state(root, vm)
+                return ok, err
 
         def _build_ephemeral_meta(self):
             with self._lease_cv, locked(root):
                 meta = super()._build_ephemeral_meta()
                 pl = meta["pool_lease"]
-                state = read_guard_state(root)
-                if identity(pl) == identity(state):
+                vm = read_guard_state(root)
+                changed = False
+                for item in [pl] + pl.get("active_slots", []) + pl.get("completed_slots", []):
+                    state = guard_slot(vm, item.get("attempt_id"))
+                    if identity(item) != identity(state):
+                        continue
                     before = state.copy()
                     if state.get("autonomous_timeout"):
-                        pl.update(autonomous_timeout=True, prev_gen=state["lease_gen"]-1)
-                    if pl["stage"] == "start_failed" and pl.get("start_safe") and not state.get("release_claimed"):
+                        item.update(autonomous_timeout=True, prev_gen=state["lease_gen"]-1)
+                    if item.get("stage") == "start_failed" and item.get("start_safe") and not state.get("release_claimed"):
                         state.update(cleaned=True, compute_state="ended", result_state="not_required", guard_state="idle")
                         state.setdefault("idle_since", self._mono())
-                    if pl["stage"] == "sync_failed" and not state.get("release_claimed") and state.get("sync_mode") != "auto":
+                    if item.get("stage") == "sync_failed" and not state.get("release_claimed") and state.get("sync_mode") != "auto":
                         state["drain_confirmed"] = True
                         decide_release(state, ("ended", "failed"), now_mono=self._mono())
-                    if pl["stage"] == "cleaned" and not state.get("release_claimed"):
+                    if item.get("stage") == "cleaned" and not state.get("release_claimed"):
                         if state.get("result_state") == "unknown" and not state.get("require_drive_sync"):
                             state["result_state"] = "not_required"
                         state["cleaned"] = True
@@ -509,9 +669,10 @@ def guarded_class(base, root):
                             if state.get("sync_mode") == "auto" and state.get("result_state") == "confirmed":
                                 state["drive_stage"] = "confirmed"
                             state.setdefault("idle_since", self._mono())
-                    if state != before:
-                        publish_guard_state(root, state)
-                    pl.update(guard_report(state, self._mono()))
+                    changed |= state != before
+                    item.update(guard_report(state, self._mono()))
+                if changed:
+                    publish_guard_state(root, vm)
                 return meta
 
         def _check_pool_deadlines(self):
@@ -539,26 +700,30 @@ def guarded_class(base, root):
             return super()._on_sync_response(resp)
 
         def _wait_drive_sync_converged(self, expected_aid="", strict_aid=False):
-            current = read_guard_state(root)
+            current = guard_slot(read_guard_state(root), expected_aid)
             if current.get("sync_mode") == "off" and (not expected_aid or expected_aid == current["attempt_id"]):
                 return True, ""
-            if current.get("sync_mode") == "auto" and expected_aid and self._lease_stage != "exited":
+            if current.get("sync_mode") == "auto" and expected_aid and self._active_slots.get(expected_aid, {}).get("stage", self._lease_stage) != "exited":
                 return False, "任务进程尚未确认退出"
             if not expected_aid:
                 return super()._wait_drive_sync_converged(expected_aid, strict_aid)
             while True:
                 with locked(root):
-                    state = read_guard_state(root)
-                    if state["attempt_id"] != expected_aid or state.get("release_claimed"):
+                    vm = read_guard_state(root)
+                    state = guard_slot(vm, expected_aid)
+                    if state.get("attempt_id") != expected_aid or vm.get("release_claimed"):
                         return False, "本代已结束"
                     state["drain_confirmed"] = True
                     state["require_drive_sync"] = True
                     result = delivery(state, _reader(state))
                     expired = decide_release(state, ("ended", result), now_mono=self._mono())
-                    publish_guard_state(root, state)
+                    publish_guard_state(root, vm)
                 self._wake_sync.set()
                 if result == "confirmed":
                     return True, ""
+                if not expired and len(self._active_slots) > 1:
+                    # 同步在供给端继续，让出执行器处理邻槽的停止与超时。
+                    return None, ""
                 if expired or self._stop.wait(5):
                     return False, "本代交付未确认"
 

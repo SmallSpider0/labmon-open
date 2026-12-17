@@ -11,7 +11,7 @@ from .. import store as DB
 from .. import util
 
 from .model import (
-    INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, LEASE_ACTIVE_STATES, USER_ID_RE,
+    INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, USER_ID_RE,
     _ACCEL_CANON, _UNSET_BAL, _canonical_user, _cu_grant_tol, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _norm_colab_grab, _provider_row, _sync_pstate_drive_views, _write_provider_state_in_tx, colab_pool_id,
     normalize_drive_summary,
@@ -85,21 +85,35 @@ def _estimate_uncovered_tail_cu(
     return round(max(0.0, float(prev_provisional or 0.0) - max(0.0, ledger_cu)), 4)
 
 
-def _clear_covered_provisional_in_tx(conn: sqlite3.Connection, pid: str, covered_until: float) -> None:
-    """余额有效推进至 covered_until（含零差额或零分摊采样）时，统一清零已被覆盖的已结束 attempt 尾段暂估占用。"""
+def _shared_balance_through(conn, pid):
+    """重放旧窗口和单次结转都只认真实余额采样，不能用费率刷新时刻代替。"""
+    row = _provider_row(conn, pid)
+    through = _json_loads_dict(row[0]).get("balance_updated") if row else None
+    return through if type(through) in (int, float) else None
+
+
+def _refresh_provisional_in_tx(conn: sqlite3.Connection, pid: str, covered_until: float) -> None:
+    """零差额和零分摊也推进覆盖边界。已结案共享槽的未覆盖部分按新水位重新切段。"""
     rows = conn.execute(
-        "SELECT attempt_id, meta_json FROM colab_attempts "
+        "SELECT attempt_id, meta_json, end_ts FROM colab_attempts "
         "WHERE pool_id = ? AND status IN ('done', 'failed', 'killed', 'unknown') "
-        "AND end_ts IS NOT NULL AND end_ts <= ?",
-        (pid, covered_until + 1e-3),
+        "AND end_ts IS NOT NULL AND start_ts < ?",
+        (pid, covered_until),
     ).fetchall()
-    for aid_c, mraw_c in rows:
+    partial = []
+    for aid_c, mraw_c, end in rows:
         am_c = _json_loads_dict(mraw_c)
+        if end > covered_until + 1e-3:
+            if am_c.get("shared"):
+                partial.append(aid_c)
+            continue
         if am_c.get("cu_estimated") is True or float(am_c.get("provisional_cu") or 0.0) > 0.0:
             am_c["cu_estimated"] = False
             am_c["provisional_cu"] = 0.0
             am_c["reconciled_at"] = round(covered_until, 3)
             conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am_c), str(aid_c)))
+    if partial:
+        _refresh_settled_attempts_in_tx(conn, [], [], covered_until, covered_until, previous_aids=partial)
 
 
 _Instance = tuple[str, str]
@@ -116,6 +130,55 @@ class _CuWindow:
     online: set[_Instance] = field(default_factory=set)
     rates: dict[_Instance, float] = field(default_factory=dict)
     lease_rates: dict[_Instance, float | None] = field(default_factory=dict)
+
+
+def _slot_vram(meta):
+    return _positive_finite_float(meta.get("vram_gb") or meta.get("reserved_vram_gb"))
+
+
+def _vm_segments(rows):
+    """同刻先退后入。每段各槽只分一台 VM 的秒数，末槽取余量。"""
+    events = [(t, entering, i) for i, (lo, hi, *_) in enumerate(rows)
+              for t, entering in ((lo, True), (hi, False))]
+    active = {}
+    prev = 0.0
+    for t, entering, i in sorted(events):
+        if active and t > prev:
+            values = list(active.values())
+            sizes = [vram for _, vram in values]
+            if not all(size and size > 0 for size in sizes):
+                sizes = [1.0] * len(values)
+            total = math.fsum(sizes)
+            left = t - prev
+            for j, ((key, _), size) in enumerate(zip(values, sizes)):
+                seconds = left if j == len(values)-1 else (t - prev) * (size / total)
+                yield prev, t, key, seconds, len(values)
+                left -= seconds
+        if entering:
+            active[i] = rows[i][2:]
+        else:
+            del active[i]
+        prev = t
+
+
+def _shared_seconds(conn, pid, start, end):
+    """批量计算拼卡尝试的等效独占秒数，供预算、暂估和视图共用。"""
+    groups = {}
+    for aid, hid, iid, lo, hi, raw in conn.execute(
+        "SELECT attempt_id,host_id,instance_id,start_ts,end_ts,meta_json FROM colab_attempts "
+        "WHERE pool_id=? AND start_ts<? AND (end_ts IS NULL OR end_ts>?)", (pid, end, start)
+    ):
+        meta = _json_loads_dict(raw)
+        if not meta.get("shared"):
+            continue
+        span = max(start, lo), min(end, hi if hi is not None else end)
+        if span[0] < span[1]:
+            groups.setdefault((hid, iid), []).append((*span, aid, _slot_vram(meta)))
+    seconds = {}
+    for rows in groups.values():
+        for _, _, aid, dt, _ in _vm_segments(rows):
+            seconds[aid] = seconds.get(aid, 0.0) + dt
+    return seconds
 
 
 def _add_job_weights(
@@ -140,6 +203,7 @@ def _add_job_weights(
         if hid and isinstance(cr, (int, float)) and not isinstance(cr, bool) and cr > 0:
             window.rates[(hid, riid)] = float(cr)
 
+    groups: dict[_Instance, list] = {}
     for aid, proj, jname, hid, aiid, sub_by, st0, st1, mjson in att_rows:
         s0 = float(st0)
         s1 = float(st1) if st1 is not None else t1
@@ -150,19 +214,14 @@ def _add_job_weights(
         hs = str(hid or "")
         iid_s = str(aiid or "")
         ikey = (hs, iid_s)
-        rate_w = None
-        for rk in ("rate_delta", "cu_rate"):
-            rv = meta.get(rk)
-            if isinstance(rv, (int, float)) and not isinstance(rv, bool) and math.isfinite(float(rv)) and rv > 0:
-                rate_w = float(rv)
-                break
-        if rate_w is None and hs:
-            rate_w = window.rates.get(ikey)
-        eff_rate = rate_w if rate_w is not None else 1.0
-        w = (ov / 3600.0) * eff_rate
+        rate_w = (_positive_finite_float(meta.get("rate_delta")) or _positive_finite_float(meta.get("cu_rate"))
+                  or window.rates.get(ikey))
+        span = (max(t0, s0), min(t1, s1))
+        # 缺主机身份的旧记录不能互相吞并。
+        groups.setdefault(ikey if hs else ("", str(aid)), []).append(
+            (*span, len(window.buckets), _slot_vram(meta)))
         user_attr = str(sub_by or owner)
         if hs:
-            span = (max(t0, s0), min(t1, s1))
             window.job_spans.setdefault(ikey, []).append(span)
             window.covered.setdefault(ikey, []).append(span)
             if st1 is None or float(st1) >= t1:
@@ -174,9 +233,19 @@ def _add_job_weights(
             "job_name": str(jname or "") or None,
             "attempt_id": str(aid),
             "host_id": hs or None,
-            "weight": w,
+            "weight": 0.0,
             "rate_est": rate_w,
         })
+
+    for key, rows in groups.items():
+        if key in window.job_spans:
+            window.job_spans[key] = _merge_spans(window.job_spans[key])
+        # 重叠段优先用实例实测值，缺测取本机已知费率。独跑保留原有逐尝试口径。
+        shared_rate = window.rates.get(key) or max(window.buckets[i]["rate_est"] or 0 for _, _, i, _ in rows) or 1.0
+        for _, _, idx, seconds, count in _vm_segments(rows):
+            bucket = window.buckets[idx]
+            rate = shared_rate if count > 1 else (bucket["rate_est"] or 1.0)
+            bucket["weight"] += (seconds / 3600.0) * rate
 
 
 def _add_idle_weights(
@@ -188,12 +257,12 @@ def _add_idle_weights(
     window: _CuWindow,
 ) -> None:
     lease_rows = conn.execute(
-        "SELECT host_id, instance_id, acquired_at, released_at, expires_at, state, meta_json FROM colab_leases "
+        "SELECT host_id, instance_id, acquired_at, released_at, expires_at, meta_json FROM colab_leases "
         "WHERE pool_id = ? AND acquired_at < ? AND (released_at IS NULL OR released_at > ?)",
         (pool_id, t1, t0),
     ).fetchall()
     lease_spans_by_inst: dict[tuple[str, str], list[tuple[float, float]]] = {}
-    for lhid, liid, acq, rel, exp_at, lstate, lmjson in lease_rows:
+    for lhid, liid, acq, rel, exp_at, lmjson in lease_rows:
         hid_s = str(lhid)
         liid_s = str(liid or "")
         lkey = (hid_s, liid_s)
@@ -208,8 +277,7 @@ def _add_idle_weights(
         if ls1 <= ls0:
             continue
         still_active_at_t1 = (
-            lstate in LEASE_ACTIVE_STATES
-            and rel is None
+            (rel is None or float(rel) > t1)
             and (exp_at is None or float(exp_at) > t1)
         )
         if still_active_at_t1:
@@ -224,7 +292,7 @@ def _add_idle_weights(
     for lkey, lspans in lease_spans_by_inst.items():
         hid_s, liid_s = lkey
         merged_lease = _merge_spans(lspans)
-        merged_job = _merge_spans(window.job_spans.get(lkey) or ())
+        merged_job = window.job_spans.get(lkey, [])
         total_lease_s = sum(b - a for a, b in merged_lease)
         busy_s = sum(_overlap_s(la, lb, ja, jb) for la, lb in merged_lease for ja, jb in merged_job)
         idle_s = max(0.0, total_lease_s - busy_s)
@@ -348,9 +416,11 @@ def _refresh_settled_attempts_in_tx(
     allocated: list[float],
     t0: float,
     t1: float,
+    *, previous_aids: Sequence[str] = (),
 ) -> None:
     # 余额差分实际落账后，按单次 GROUP BY 批量刷新关联 attempt 的对账进度（仅账本覆盖过 end_ts 才清暂估，未覆盖尾段保留 provisional_cu）
-    settled_aids = sorted({str(b["attempt_id"]) for b, cu_val in zip(buckets, allocated) if cu_val > 0 and b.get("attempt_id")})
+    settled_aids = sorted(set(previous_aids) | {
+        str(b["attempt_id"]) for b, cu_val in zip(buckets, allocated) if cu_val > 0 and b.get("attempt_id")})
     if not settled_aids:
         return
     rate_by_aid = {
@@ -371,14 +441,25 @@ def _refresh_settled_attempts_in_tx(
         f"SELECT attempt_id, status, start_ts, end_ts, meta_json FROM colab_attempts WHERE attempt_id IN ({ph})",
         settled_aids,
     ).fetchall()
+    # 旧窗口重放会改写同池其他实例的分摊，尾段仍从最新余额水位开始。
+    through = t1
+    shared_ends = [r[3] for r in att_rows_s if r[3] is not None and _json_loads_dict(r[4]).get("shared")]
+    tails = {}
+    if shared_ends:
+        pid = conn.execute("SELECT pool_id FROM colab_attempts WHERE attempt_id=?", (settled_aids[0],)).fetchone()[0]
+        through = max(t1, _shared_balance_through(conn, pid) or t1)
+        if max(shared_ends) > through:
+            tails = _shared_seconds(conn, pid, through, max(shared_ends))
     for aid_s, a_st, st0, st1, am_raw in att_rows_s:
         aid_k = str(aid_s)
         tot_cu, led_max_t1 = led_totals.get(aid_k, (0.0, None))
         am = _json_loads_dict(am_raw)
         am["reconciled_cu"] = tot_cu
-        am["reconciled_at"] = round(t1, 3)
+        if am.get("shared") and st1 is not None:
+            led_max_t1 = max(through, led_max_t1 or through)
+        am["reconciled_at"] = round(through if am.get("shared") else t1, 3)
         if st1 is not None and str(a_st) in ("done", "failed", "killed", "unknown"):
-            s0 = float(st0 or t0)
+            s0 = float(st0 if st0 is not None else t0)
             s1 = max(s0, float(st1))
             if led_max_t1 is not None and led_max_t1 >= s1 - 1e-3:
                 am["cu_estimated"] = False
@@ -386,6 +467,8 @@ def _refresh_settled_attempts_in_tx(
             else:
                 am["cu_estimated"] = True
                 r_v = am.get("cu_rate") or am.get("rate_delta") or rate_by_aid.get(aid_k)
+                if aid_k in tails and r_v and s1 > max(s0, through):
+                    r_v *= tails[aid_k] / (s1 - max(s0, through))
                 am["provisional_cu"] = _estimate_uncovered_tail_cu(
                     s0, s1, tot_cu, led_max_t1, rate=r_v, prev_provisional=float(am.get("provisional_cu") or 0.0),
                 )
@@ -407,6 +490,7 @@ def _settle_cu_delta_in_tx(
     delta_cu: float,
     active_count: int | None,
     active_recs: Sequence[Mapping[str, Any]],
+    previous_aids: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """按余额差分与区间实测权重将 delta_cu 以万分之一 CU 整数守恒拆账至 colab_cu_ledger（不写 usage 表）。"""
     if round(delta_cu * CU_UNIT_SCALE) <= 0 or t1 <= t0:
@@ -427,6 +511,11 @@ def _settle_cu_delta_in_tx(
     # 5. 万分之一 CU 整数单位 + 最大余数法严守恒分配
     allocated = _allocate_cu_units(delta_cu, [b["weight"] for b in buckets])
 
+    # 每窗只在第一条分录存一次重算输入。保留计费字段，不复制原始实例记录。
+    fields = ("host_id", "instance_id", "cu_rate", "started_at", "created_at", "ended_at", "down_at",
+              "state", "billing_kind", "colab_pool", "project")
+    sample = dict(owner=owner, active_count=active_count,
+                  active_recs=[{k: r[k] for k in fields if k in r} for r in active_recs])
     inserted: list[dict[str, Any]] = []
     for b, cu_val in zip(buckets, allocated):
         if cu_val <= 0:
@@ -438,12 +527,60 @@ def _settle_cu_delta_in_tx(
             (
                 pool_id, round(t0, 3), round(t1, 3), b["kind"], b["user"],
                 b["project"], b["job_name"], b["attempt_id"], b["host_id"],
-                cu_val, round(b["weight"], 6), b["rate_est"], _json_dumps({"note": CU_LEDGER_NOTE}),
+                cu_val, round(b["weight"], 6), b["rate_est"], _json_dumps(dict(note=CU_LEDGER_NOTE, sample=sample) if not inserted else dict(note=CU_LEDGER_NOTE)),
             ),
         )
         inserted.append({**b, "cu": cu_val, "t0": round(t0, 3), "t1": round(t1, 3), "estimated": True})
-    _refresh_settled_attempts_in_tx(conn, buckets, allocated, t0, t1)
+    _refresh_settled_attempts_in_tx(conn, buckets, allocated, t0, t1, previous_aids=previous_aids)
     return inserted
+
+
+def _replay_windows(conn, pid, cutoff, previous):
+    """只重分受影响的原余额窗口。总额按整数取回，不再次扣余额或推进 FIFO。"""
+    windows = conn.execute(
+        "SELECT t0,t1,SUM(CAST(ROUND(cu*?) AS INTEGER)),MIN(id) FROM colab_cu_ledger "
+        "WHERE pool_id=? AND t1>? AND (? IS NULL OR t0<?) GROUP BY t0,t1 ORDER BY t1",
+        (CU_UNIT_SCALE, pid, cutoff, previous, previous)).fetchall()
+    for lo, hi, units, first in windows:
+        raw = conn.execute("SELECT meta_json FROM colab_cu_ledger WHERE id=?", (first,)).fetchone()[0]
+        sample = _json_loads_dict(raw).get("sample")
+        if not sample:
+            # 旧账没有原始在线采样，不能拿当前机器列表追溯。旧窗口全部早于活动尝试后可删。
+            continue
+        key = (pid, lo, hi)
+        where = " WHERE pool_id=? AND t0=? AND t1=?"
+        # 原分录中变为零分摊的尝试也须重算累计金额。
+        previous_aids = [r[0] for r in conn.execute("SELECT attempt_id FROM colab_cu_ledger"+where, key) if r[0]]
+        conn.execute("DELETE FROM colab_cu_ledger"+where, key)
+        _settle_cu_delta_in_tx(conn, pid, t0=lo, t1=hi, delta_cu=units/CU_UNIT_SCALE,
+                               previous_aids=previous_aids, **sample)
+
+
+def record_compute_end(conn, aid, now, *, end_ts=None, unexecuted=False, correction=False):
+    """唯一计算截止。校准时刻必须落在预约和接收之间，后续清理和重复回执只能维持或缩短区间。"""
+    row = conn.execute("SELECT pool_id,start_ts,end_ts FROM colab_attempts WHERE attempt_id=?", (aid,)).fetchone()
+    if not row:
+        return now
+    pid, start, previous = row
+    valid = type(end_ts) in (int, float) and start <= end_ts <= now
+    if correction and (not valid or previous is None or previous <= end_ts):
+        return None
+    cutoff = start if unexecuted else (end_ts if valid else max(now, start))
+    if previous is not None and (previous <= cutoff or not (valid or unexecuted)):
+        return previous
+    conn.execute("UPDATE colab_attempts SET end_ts=? WHERE attempt_id=?", (cutoff, aid))
+    if correction:
+        conn.execute("UPDATE colab_jobs SET end_ts=? WHERE current_attempt_id=? AND end_ts IS NOT NULL", (cutoff, aid))
+    _replay_windows(conn, pid, cutoff, previous)
+    # 即使没有一笔余额分录，缩短区间也会改变同机已结案邻槽的未采样权重。
+    neighbors = conn.execute(
+        "SELECT b.attempt_id FROM colab_attempts a JOIN colab_attempts b ON b.pool_id=a.pool_id "
+        "AND b.host_id=a.host_id AND b.instance_id IS a.instance_id WHERE a.attempt_id=? "
+        "AND b.attempt_id<>a.attempt_id AND b.end_ts>? AND (? IS NULL OR b.start_ts<?) "
+        "AND b.status NOT IN ('running','stopping')", (aid, cutoff, previous, previous)).fetchall()
+    for (other,) in neighbors:
+        _reconcile_attempt_cu_in_tx(conn, other, now=now)
+    return cutoff
 
 
 def _merge_provider_metrics(
@@ -620,7 +757,7 @@ def save_provider_state(
                 active_recs=combined_recs,
             )
         if balance_settled:
-            _clear_covered_provisional_in_tx(conn, pid, req_t)
+            _refresh_provisional_in_tx(conn, pid, req_t)
         DB.colab_bump_gen(conn, kind="balance")
     return synced_ps
 
@@ -847,6 +984,7 @@ def _eval_running_cu_budget(
     start_ts: object = None,
     now: float,
     ledger_cu: float = 0.0,
+    charged_s: float | None = None,
     default_timeout_min: int | float | None = None,
     default_max_cu: float | None = None,
 ) -> dict[str, Any]:
@@ -860,6 +998,8 @@ def _eval_running_cu_budget(
         card_accel=card_accel,
         pool_obs_rates=pool_obs_rates,
     )
+    if charged_s is not None and cu_r and isinstance(start_ts, (int, float)) and now > start_ts:
+        cu_r *= charged_s / (now - start_ts)
     eff_tm, eff_cu = _effective_job_limits(
         att_hints, default_timeout_min=default_timeout_min, default_max_cu=default_max_cu,
     )
@@ -964,6 +1104,15 @@ def _pool_balance_cu_in_conn(conn: sqlite3.Connection, pid: str, *, ps: Mapping[
     return None
 
 
+def physical_occupancy(conn, pid, now):
+    """容量与预算共用占用集合。租约到期后，未结案尝试仍按同机最大额度占用。"""
+    return conn.execute(
+        "SELECT host_id,attempt_id,meta_json FROM colab_leases WHERE pool_id=? "
+        "AND (state='releasing' OR (state='active' AND (expires_at IS NULL OR expires_at>?))) "
+        "UNION ALL SELECT host_id,attempt_id,meta_json FROM colab_attempts "
+        "WHERE pool_id=? AND status IN ('running','stopping')", (pid, now, pid))
+
+
 def _reserved_cu_in_conn(
     conn: sqlite3.Connection,
     pid: str,
@@ -974,19 +1123,15 @@ def _reserved_cu_in_conn(
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
 ) -> float:
     """汇总当前池内所有并发预留 CU（活跃/释放中租约 + 在途抢卡任务 new 预留，P1-08）。"""
-    rows = conn.execute(
-        "SELECT attempt_id, meta_json FROM colab_leases WHERE pool_id = ? "
-        "AND (state = 'releasing' OR (state = 'active' AND (expires_at IS NULL OR expires_at > ?)))",
-        (pid, now),
-    ).fetchall()
-    total = 0.0
-    for aid, mjson in rows:
-        if exclude_attempt_id and aid and str(aid) == exclude_attempt_id:
+    held: dict[str, float] = {}
+    for host, aid, raw in physical_occupancy(conn, pid, now):
+        if exclude_attempt_id and aid == exclude_attempt_id:
             continue
-        meta = _json_loads_dict(mjson)
-        rcu = meta.get("reserved_cu")
-        if isinstance(rcu, (int, float)) and not isinstance(rcu, bool) and math.isfinite(float(rcu)) and float(rcu) > 0.0:
-            total += float(rcu)
+        value = _positive_finite_float(_json_loads_dict(raw).get("reserved_cu"))
+        if value:
+            key = str(host or aid)
+            held[key] = max(held.get(key, 0.0), value)
+    total = sum(held.values())
     eff_grab = grab
     bal_updated: float | None = None
     has_balance = False
@@ -1054,11 +1199,19 @@ def _reserve_cu_check_in_conn(
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
     balance_cu: Any = _UNSET_BAL,
     reserved_cu: float | None = None,
+    lease_id: str | None = None,
 ) -> tuple[bool, float, str]:
     """分配/绑定/抢卡前做并发 CU 余额预留防超订（支持候选筛选单次预取防 N+1 查询，#1171 / P1-08 / P2-02）。"""
     if max_cu is None or max_cu <= 0.0:
         return True, 0.0, ""
     need = round(float(max_cu), 4)
+    if lease_id:
+        row = conn.execute("SELECT meta_json FROM colab_leases WHERE pool_id=? AND lease_id=? "
+                           "AND state='active' AND (expires_at IS NULL OR expires_at>?)", (pid, lease_id, now)).fetchone()
+        if not row:
+            return False, 0.0, "原物理租约已失效"
+        held = float(_json_loads_dict(row[0]).get("reserved_cu") or 0.0)
+        need = round(max(0.0, need - held), 4)
     bal = _pool_balance_cu_in_conn(conn, pid) if balance_cu is _UNSET_BAL else balance_cu
     if bal is not None:
         reserved = (
@@ -1091,8 +1244,8 @@ def _reconcile_attempt_cu_in_tx(
         return {}
     pid, proj, jname, hid, sub, st0, st1, mjson = row
     meta = _json_loads_dict(mjson)
-    s0 = float(st0 or now)
-    s1 = max(s0, float(st1 or now))
+    s0 = float(st0)
+    s1 = max(s0, float(st1 if st1 is not None else now))
     led_row = conn.execute(
         "SELECT COALESCE(SUM(cu), 0.0), MAX(t1) FROM colab_cu_ledger WHERE attempt_id = ?",
         (attempt_id,),
@@ -1101,16 +1254,26 @@ def _reconcile_attempt_cu_in_tx(
     ledger_t1 = float(led_row[1]) if (led_row and led_row[1] is not None) else None
     rate = meta.get("cu_rate") or meta.get("rate_delta")
     rate_f = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and float(rate) > 0 else None
+    if meta.get("shared"):
+        # 零分摊的采样不会产生该尝试的分录，真实余额水位仍是已覆盖边界。
+        through = _shared_balance_through(conn, pid)
+        if through is not None and through > s0:
+            ledger_t1 = max(ledger_t1 or s0, through)
+    if meta.get("shared") and rate_f and s1 > s0:
+        tail_start = max(s0, ledger_t1 or s0)
+        if s1 > tail_start:
+            seconds = _shared_seconds(conn, pid, tail_start, s1)
+            rate_f *= seconds.get(attempt_id, 0.0) / (s1 - tail_start)
     est_cu = round(((s1 - s0) / 3600.0) * rate_f, 4) if rate_f else 0.0
     if isinstance(actual_cu, (int, float)) and not isinstance(actual_cu, bool) and math.isfinite(float(actual_cu)) and float(actual_cu) >= 0:
         reconciled = round(float(actual_cu), 4)
         provisional_tail = 0.0
         estimated_flag = False
-    elif ledger_cu > 0.0 and ledger_t1 is not None and ledger_t1 >= s1 - 1e-3:
+    elif s1 == s0 or (ledger_t1 is not None and ledger_t1 >= s1 - 1e-3):
         reconciled = round(ledger_cu, 4)
         provisional_tail = 0.0
         estimated_flag = False
-    elif ledger_cu > 0.0:
+    elif ledger_cu > 0.0 or ledger_t1 is not None:
         # P1-H / P2：复用唯一尾段暂估函数，确保「先部分到账再结束」与「先结束再部分到账」口径 100% 一致
         reconciled = round(ledger_cu, 4)
         provisional_tail = _estimate_uncovered_tail_cu(
@@ -1122,7 +1285,7 @@ def _reconcile_attempt_cu_in_tx(
         provisional_tail = est_cu
         estimated_flag = True
     reserved = float(meta.get("reserved_cu") or 0.0)
-    if reconciled > 0.0 or reserved > 0.0 or meta.get("max_cu"):
+    if reconciled > 0.0 or reserved > 0.0 or meta.get("max_cu") or "reconciled_cu" in meta:
         meta["provisional_cu"] = provisional_tail
         meta["reconciled_cu"] = reconciled
         meta["cu_estimated"] = estimated_flag

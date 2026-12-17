@@ -2568,11 +2568,19 @@ def guard_status(args):
             state = module["read_guard_state"](root)
         finally:
             sys.path.pop(0)
-    sync = module["drive_status"](state) if args.get("inspect_drive") and "drive_status" in module else {}
-    sync["sync_mode"] = state.get("sync_mode")
-    return dict(accepted=accepted, **sync, **{k: state.get(k) for k in ("instance_id", "attempt_id", "lease_id", "lease_gen", "vm_launch_op_id",
-                                     "guard_version", "compute_state", "result_state", "guard_state", "release_claimed",
-                                     "guard_pid", "agent_pid", "agent_starttime", "project", "submitted_by", "require_drive_sync")})
+    fields = ("instance_id", "attempt_id", "lease_id", "lease_gen", "vm_launch_op_id", "guard_version", "compute_state",
+              "result_state", "guard_state", "release_claimed", "guard_pid", "agent_pid", "agent_starttime", "project",
+              "submitted_by", "require_drive_sync", "sync_mode")
+    slots = state.get("slot_states") or {}
+    target = slots.get(args.get("attempt_id")) if args.get("inspect_drive") else None
+    if target:
+        state = dict(state, **target)
+    reply = {k: state.get(k) for k in fields}
+    if args.get("inspect_drive") and "drive_status" in module:
+        reply.update(module["drive_status"](state))
+    if slots:
+        reply["slots"] = [{k: slot.get(k) for k in fields} for slot in slots.values() if not slot.get("cleaned")]
+    return dict(reply, accepted=accepted)
 
 
 def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:

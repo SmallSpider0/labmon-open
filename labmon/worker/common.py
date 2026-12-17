@@ -555,10 +555,16 @@ def write_queue_stop(root, mode, text):
             raise
 
 
-def read_pid(p):
+def read_pid(p, *, strict=False):
     """lock、worker.pid、保活登记里的 PID；没有文件或写坏了（不是数字）当作没有，返回 0。"""
-    s = read(p, "") or ""
-    return int(s) if s.isdigit() else 0
+    s = read(p, None, strict=strict)
+    if s is None:
+        return 0
+    if s.isdigit() and int(s) > 0:
+        return int(s)
+    if strict:
+        raise ValueError("PID 文件损坏")
+    return 0
 
 
 @contextlib.contextmanager
@@ -615,8 +621,10 @@ def cmdline(pid):
         return None
 
 
-def alive(pid, match):
+def alive(pid, match, *, strict=False):
     c = cmdline(pid) if pid else None
+    if strict and pid and not c and _OS.is_pid_alive(pid, treat_zombie_dead=True):
+        return None
     return c is not None and any(m in c for m in match)
 
 

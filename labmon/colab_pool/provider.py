@@ -10,9 +10,9 @@ from .. import util
 from ..records import log_events
 
 from .guard import guard_view, provider_health, supply_blocked, rescue_notice, result_release_decision
-from .attempts import _occupied_identities, _enter_releasing_in_tx, confirm_instance_stopped
+from .attempts import may_have_started, _occupied_identities, _enter_releasing_in_tx, confirm_instance_stopped
 from .model import (
-    GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
+    card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
     _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
     _sessions_snapshot_trustworthy, _update_mem_watermark, _write_provider_state_in_tx, canonical_pool_id,
@@ -199,12 +199,14 @@ def _rollback_launch_reservation(
 
 
 def _has_active_lease_switch_work(grab: Mapping[str, Any]) -> bool:
-    """判断池内是否存在需在切主时冻结的在途意图、launching/start_pending 预约卡或未刷出的开卡/启动指令（P1-R04 / P1-C）。"""
+    """切主时冻结在途意图和启动结果未明的槽。已确认运行的槽可继续执行。"""
     for t in grab.get("tasks") or []:
         if isinstance(t, Mapping) and str(t.get("status") or "") not in FG.TERMINAL_STATUSES:
             return True
     for c in (grab.get("warm_cards") or {}).values():
-        if isinstance(c, Mapping) and str(c.get("state") or "") in ("launching", "start_pending"):
+        if isinstance(c, Mapping) and (c.get("state") in ("launching", "start_pending") or any(
+                slot.get("state") == "launching" or (slot.get("state") != "busy" and may_have_started(slot))
+                for slot in card_slots(c))):
             return True
     for item in grab.get("pending_outbox") or []:
         if isinstance(item, Mapping) and str(item.get("op") or "") in ("new", "launch_worker"):
@@ -352,15 +354,16 @@ def flush_pool_side_effects(pool_id: str, *, t: float | None = None) -> dict[str
         if not hid:
             done_clean_keys.add((hid, iid))
             continue
+        stopped_at = rec.get("created_at", now)
         try:
             if iid:
                 try:
                     # strict_read=True 区分「文件已不存在」与「读取/写入 IO 失败」，绝不吞读错误清补偿
-                    EP.confirm_managed_release(hid, iid, force_undrained=True, strict_read=True, t=now)
+                    EP.confirm_managed_release(hid, iid, force_undrained=True, strict_read=True, t=stopped_at)
                 except EP.EphemeralError as ee:
                     if ee.code != 404:
                         raise
-            confirm_instance_stopped(hid, iid, strict_read=True, t=now)
+            confirm_instance_stopped(hid, iid, strict_read=True, t=stopped_at)
             AG.revoke_token(hid, instance_id=iid)
             done_clean_keys.add((hid, iid))
         except Exception:  # noqa: BLE001 — 收尾失败保留在 pending_cleanups，下轮重试杜绝永久占槽
@@ -660,7 +663,7 @@ def _advance_supply_alert(pid, grab, status, now):
     if health.offline_frozen and count and not alerted:
         notices.append(f"Colab 供给端离线，仍有 {count} 张托管卡可能计费。已暂停新派单，请恢复连接并核对任务及结果。")
         alerted = True
-    for card in grab["warm_cards"].values():
+    for _, card in slot_items(grab):
         notice = rescue_notice(card)
         if notice:
             notices.append(notice)

@@ -165,10 +165,10 @@ def queue_state_conflict(queue, host, directories):
     return None
 
 
-def reg_lock(*, required=False):
+def reg_lock(*, required=False, home=None):
     """登记归属的锁（共享盘上同一个 HOME 下的 hosts/registry.lock，各主机共用，#95）：worker add 查、写、比、删登记，与 Worker.start
     核登记还在、没有 current 到写下 current，都在它里面。搬登记与开跑因此不会交错：搬过去的那台要么看得到原主机刚写的 current，要么原主机看得到登记已搬走。"""
-    hosts = os.path.join(_C.HOME, "hosts")
+    hosts = os.path.join(home or _C.HOME, "hosts")
     os.makedirs(hosts, exist_ok=True)
     return _C.flock(os.path.join(hosts, "registry"), required=required)
 
@@ -413,6 +413,11 @@ def is_orphan_claim(host, q, cur, peer_st):
     if not st or (st.get("t") or 0) < (t0 or 0) + 60 or _P.consumes(st, q.get("shared"), q.get("project")):
         return False
     return not any(j.get("name") == name and _P.same_list(q, j.get("root"), j.get("queue")) for j in st.get("running") or [])
+
+
+def launch_intent(root):
+    """单槽独立工作目录内的启动凭据。登记锁覆盖创建、拉起和 current 交接。"""
+    return os.path.join(root, ".labmon-launching")
 
 
 def read_current(state, strict=False):

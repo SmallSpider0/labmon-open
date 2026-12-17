@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from unittest.mock import MagicMock, patch
 import zipfile
 
@@ -116,6 +117,64 @@ class VmTest(MediumTest):
         self.assertTrue(guard.claim_release(self.root, guard.identity(cur), **args))
         self.assertFalse(agent._enqueue_pool_op("pool_lease_start", start)["ok"])
 
+    def test_stop_holds_binding_lock_through_worker_command(self):
+        if os.name != "posix":
+            self.skipTest("需要文件锁")
+        import fcntl
+        state = dict(self.state, board_seen=0)
+        guard.publish_guard_state(self.root, state)
+        order = []
+        entered = threading.Event()
+
+        def bind():
+            entered.set()
+            with guard.locked(self.root):
+                current = guard.read_guard_state(self.root)
+                current.update(cleaned=True, guard_state="idle")
+                self.assertFalse(guard._stop_blocks_start(current))
+                guard._bind(current, dict(attempt_id="c", lease_id="other", gen=3, ckpt_dir="c"), 3601)
+                guard.publish_guard_state(self.root, current)
+                order.append("绑定")
+
+        thread = threading.Thread(target=bind)
+
+        def stop(cmd, **kwargs):
+            self.assertIn("stop", cmd)
+            thread.start()
+            self.assertTrue(entered.wait(2))
+            with (self.root/"guard.lock").open("r", encoding="utf-8") as handle:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(guard.identity(guard.read_guard_state(self.root)), guard.identity(state))
+            order.append("停止")
+            return MagicMock(returncode=0)
+
+        with patch.object(guard.subprocess, "run", side_effect=stop), patch.object(
+                guard, "inspect_attempt", return_value=("ended", "not_required")):
+            guard._check_runtime_limit(self.root, 3600)
+            thread.join(2)
+        self.assertEqual(order, ["停止", "绑定"])
+        self.assertEqual(guard.read_guard_state(self.root)["attempt_id"], "c")
+
+    def test_missing_birth_survives_guard_reload_and_empty_status(self):
+        folder = self.root/"hosts/demo"
+        folder.mkdir(parents=True)
+        guard.publish_guard_state(self.root, dict(self.state, shared=True, board_seen=0))
+        write_atomic(folder/"status.json", '{"running":[{"pid":42,"attempt_id":"a"}]}')
+        with patch.object(labmon_agent, "_kill_pgrp") as signal_group, patch.object(
+                osutil, "is_pgrp_alive", return_value=True) as live, patch.object(common, "alive", return_value=False):
+            guard._check_runtime_limit(self.root, 3600)
+            write_atomic(folder/"status.json", '{"running":[]}')
+            guard._check_runtime_limit(self.root, 3610)
+            cur = guard.read_guard_state(self.root)
+            self.assertEqual(cur["stop_groups"], [dict(pid=42, attempt_id="a", pstart=None)])
+            self.assertFalse(cur.get("forced_end"))
+            self.assertEqual(guard.inspect_attempt(cur)[0], "running")
+            live.assert_called_with(42)
+            live.return_value = False
+            self.assertEqual(guard.inspect_attempt(cur)[0], "ended")
+            signal_group.assert_not_called()
+
     def test_local_usage_terminal(self):
         root = self.root / "hosts" / "demo"
         root.mkdir(parents=True)
@@ -154,6 +213,232 @@ class VmTest(MediumTest):
                     self.assertEqual((current["result_state"], current["rescue_started"]), ("pending", 3601))
                     self.assertEqual(current["guard_state"], "releasing" if t == 5401 else "rescuing")
                 self.assertEqual(guard.inspect_attempt(dict(current, require_drive_sync=False)), ("ended", "not_required"))
+
+    def test_shared_forced_stop_rechecks_each_group_before_vm_release(self):
+        root = self.root / "hosts" / "demo"
+        root.mkdir(parents=True)
+        jobs = [dict(attempt_id=aid, pid=pid, pstart=7) for aid, pid in (("a", 42), ("b", 43))]
+        write_atomic(root / "status.json", json.dumps({"running": jobs}))
+        vm = dict(self.state, board_seen=0, task_limit=100, require_drive_sync=True)
+        guard._append_slot(vm, dict(attempt_id="b", lease_id="lease", gen=2, ckpt_dir=str(self.root / "b")), 1)
+        guard.publish_guard_state(self.root, vm)
+        expected = guard.identity(vm)
+        live = {42, 43}
+        with patch.dict(sys.modules, worker=worker), patch.object(common, "alive", return_value=False), \
+                patch.object(common, "pstart", return_value=7), \
+                patch.object(osutil, "is_pgrp_alive", side_effect=live.__contains__), \
+                patch.object(labmon_agent, "_kill_pgrp", return_value=True) as stop:
+            guard._check_runtime_limit(self.root, 100)
+            stop.assert_called_once_with(42, pstart=7, worker_home=str(self.root))
+            a, b = guard.guard_slots(guard.read_guard_state(self.root))
+            self.assertTrue(a["forced_end"])
+            self.assertFalse(b.get("forced_end"))
+            self.assertEqual(guard.inspect_attempt(a), ("running", "unknown"))
+            live.remove(42)
+            self.assertFalse(guard.claim_release(self.root, expected, now_mono=101))
+            a, b = guard.guard_slots(guard.read_guard_state(self.root))
+            self.assertEqual((a["compute_state"], a["result_state"], a.get("rescue_started")), ("ended", "pending", 101))
+            self.assertEqual(b["compute_state"], "running")
+
+            # 看板失联满一小时，首槽抢救期已过，末槽残留进程组仍须阻止整机释放。
+            guard._check_runtime_limit(self.root, 3600)
+            stop.assert_called_with(43, pstart=7, worker_home=str(self.root))
+            self.assertFalse(guard.claim_release(self.root, expected, now_mono=3600))
+            b = guard.guard_slot(guard.read_guard_state(self.root), "b")
+            self.assertTrue(b["forced_end"])
+            self.assertEqual(guard.inspect_attempt(b), ("running", "unknown"))
+            live.clear()
+            for t in (3601, 3720, 3721):
+                self.assertEqual(guard.claim_release(self.root, expected, now_mono=t), t == 3721)
+            self.assertTrue(guard.read_guard_state(self.root)["release_claimed"])
+
+    def test_requeued_usage_and_live_queues_prevent_release_after_folding(self):
+        folder = self.root / "hosts/demo"
+        (folder/"queues").mkdir(parents=True)
+        vm = dict(self.state, board_seen=0)
+        guard._append_slot(vm, dict(attempt_id="b", lease_id="lease", gen=2, ckpt_dir=str(self.root/"b/ckpt")), 1)
+        a, b = guard.guard_slots(vm)
+        a.update(cleaned=True, result_state="not_required")
+        status = dict(running=[], waiting=[], queues=[dict(root=str(self.root), jobs="jobs.txt", empty=False)])
+        write_atomic(folder/"status.json", json.dumps(status))
+        rows = [dict(attempt_id="b", rc=0, t1=1, **{k: True}) for k in ("requeued", "void", "proxy", "fenced")]
+        write_atomic(folder/"usage.jsonl", "".join(json.dumps(row)+"\n" for row in rows))
+        self.assertNotEqual(guard.inspect_attempt(b)[0], "ended")
+        guard.publish_guard_state(self.root, vm)
+        self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=2, immediate=True))
+        write_atomic(folder/"usage.jsonl", "".join(json.dumps(row)+"\n" for row in rows) +
+                     '{"attempt_id":"b","t1":2,"rc":0}\n')
+        self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=3, immediate=True))
+        b.update(cleaned=True, result_state="not_required")
+        vm["last_cleaned"] = "b"
+        guard.publish_guard_state(self.root, vm)
+        self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=3, immediate=True))
+        retry = dict(status["queues"][0], root=str(self.root/"b/work"))
+        write_atomic(folder/"status.json", json.dumps(dict(status, queues=[retry])))
+        self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=3, immediate=True))
+        write_atomic(folder/"status.json", '{"running":[],"queues":[]}')
+        write_atomic(folder/"queues/other.json", json.dumps(status["queues"][0]))
+        write_atomic(self.root/"jobs.txt", "again|echo ok\n")
+        self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=4, immediate=True))
+
+    def test_each_nonterminal_row_is_ignored_and_late_result_is_read(self):
+        path = self.root/"usage.jsonl"
+        row = dict(attempt_id="a", rc=0, t1=1)
+        with path.open("w", encoding="utf-8") as stream:
+            for flag in ("requeued", "void", "proxy", "fenced"):
+                stream.write(json.dumps(dict(row, **{flag: True}))+"\n")
+                stream.flush()
+                self.assertFalse(labmon_agent._terminal_usage(path, self.state))
+            stream.write(json.dumps(dict(row, rc="unknown"))+"\n")
+            stream.flush()
+            self.assertFalse(labmon_agent._terminal_usage(path, self.state))
+            stream.write(json.dumps(row)+"\n")
+        self.assertTrue(labmon_agent._terminal_usage(path, self.state))
+
+    def test_guard_and_agent_reject_missing_identity_and_unknown_worker(self):
+        folder = self.root/"hosts/demo"
+        folder.mkdir(parents=True)
+        job = dict(attempt_id="a", pid=42)
+        state = dict(self.state, shared=True)
+        write_atomic(folder/"status.json", json.dumps(dict(running=[job])))
+        with patch.object(labmon_agent, "_kill_pgrp") as kill:
+            self.assertFalse(guard.stop_owned_compute(state))
+            kill.assert_not_called()
+        write_atomic(folder/"status.json", '{"running":[],"t":1}')
+        write_atomic(folder/"worker.pid", "42")
+        with patch.object(common, "cmdline", return_value=None), patch.object(osutil, "is_pid_alive", return_value=True):
+            self.assertIsNone(guard._reader(state)._worker_running())
+            self.assertEqual(guard.inspect_attempt(state)[0], "unknown")
+        with patch.object(common, "cmdline", side_effect=OSError()):
+            self.assertEqual(guard.inspect_attempt(state)[0], "unknown")
+
+    def test_waiting_identity_and_freshness(self):
+        root = str(self.root)
+        now = time.time()
+
+        def inspect(row, stamp, shared=True):
+            return labmon_agent._slot_compute_state(dict(running=[], waiting=[row], t=stamp, settled_through=time.monotonic()), "a", shared=shared,
+                                                    work_dir=root, worker_alive=True, withdrawn_at=time.monotonic()-20)
+
+        for age in (3600, 8000, 16000):
+            self.assertEqual(inspect(dict(root=root), now-age), "unknown")
+            self.assertEqual(inspect({}, now-age), "running")
+        self.assertEqual(inspect(dict(root=root), now), "running")
+        self.assertEqual(inspect(dict(root=root, held="drain"), now, False), "ended")
+        self.assertEqual(inspect(dict(root=root, held="pause"), now, False), "running")
+        self.assertEqual(inspect(dict(attempt_id="b", held="drain"), now, False), "running")
+
+    def test_stale_withdrawn_wait_and_forced_cleanup_reopen_prepare(self):
+        folder = self.root / "hosts/demo"
+        folder.mkdir(parents=True)
+        vm = dict(self.state, board_seen=0)
+        guard._append_slot(vm, dict(attempt_id="b", lease_id="lease", gen=2, ckpt_dir=str(self.root/"b/ckpt")), 1)
+        a, b = guard.guard_slots(vm)
+        a.update(cleaned=True, result_state="not_required")
+        b.update(stop_requested=True, forced_end=True, withdrawn_at=10)
+        status = dict(t=1, running=[], waiting=[dict(root=str(self.root/"b/work"))])
+        write_atomic(folder/"status.json", json.dumps(status))
+        with patch.object(common, "alive", return_value=True):
+            self.assertEqual(guard.inspect_attempt(b)[0], "unknown")
+            write_atomic(folder/"status.json", json.dumps(dict(t=time.time(), settled_through=time.monotonic(), running=[])))
+            self.assertEqual(guard.inspect_attempt(b), ("ended", "not_required"))
+            b.update(cleaned=True, compute_state="ended", guard_state="idle", result_state="not_required")
+            vm["last_cleaned"] = "b"
+            guard.publish_guard_state(self.root, vm)
+            self.assertTrue(guard.update_control(self.root, dict(vm, prepare="next", next_gen=3), 11))
+            self.assertNotIn("stop_requested", guard.read_guard_state(self.root))
+
+    def test_shared_forced_stop_allows_live_worker_to_report_terminal(self):
+        root = self.root / "hosts" / "demo"
+        root.mkdir(parents=True)
+        state = dict(self.state, shared=True, forced_end=True)
+        write_atomic(root / "status.json", '{"running":[{"attempt_id":"b"}]}')
+        with patch.dict(sys.modules, worker=worker), patch.object(common, "alive", return_value=True):
+            self.assertEqual(guard.inspect_attempt(state), ("unknown", "unknown"))
+            write_atomic(root / "usage.jsonl", '{"attempt_id":"a","rc":1,"t1":123}\n')
+            self.assertEqual(guard.inspect_attempt(state), ("ended", "not_required"))
+
+    def test_cleaned_last_forced_slot_still_checks_entire_vm(self):
+        folder = self.root / "hosts/demo"
+        folder.mkdir(parents=True)
+        vm = dict(self.state, board_seen=0)
+        guard._append_slot(vm, dict(attempt_id="b", lease_id="lease", gen=2, ckpt_dir=str(self.root/"b")), 1)
+        for slot in guard.guard_slots(vm):
+            slot.update(cleaned=True, compute_state="ended", drain_confirmed=True, result_state="not_required")
+        vm["last_cleaned"] = "b"
+        vm["slot_states"]["b"]["forced_end"] = True
+        guard.publish_guard_state(self.root, vm)
+        self.assertNotIn("slot_states", vm)
+        with patch.dict(sys.modules, worker=worker), patch.object(common, "alive", return_value=True), \
+                patch.object(common, "pstart", return_value=7), patch.object(osutil, "is_pgrp_alive") as live:
+            for aid, alive, ready in (("other", False, False), ("a", True, False), ("b", True, False), ("b", False, True)):
+                live.return_value = alive
+                write_atomic(folder/"status.json", json.dumps(dict(t=1, running=[dict(attempt_id=aid, pid=42, pstart=7)])))
+                self.assertEqual(guard.claim_release(self.root, guard.identity(vm), now_mono=8000, immediate=True), ready)
+
+    def test_empty_slot_withdraws_registration_and_requires_exit_evidence(self):
+        folder = self.root / "hosts/demo"
+        (folder/"queues").mkdir(parents=True)
+        vm = dict(self.state, board_seen=0, cleaned=True, result_state="not_required", compute_state="ended")
+        guard._append_slot(vm, dict(attempt_id="b", lease_id="lease", gen=2, ckpt_dir=str(self.root/"b/ckpt")), 1)
+        guard.publish_guard_state(self.root, vm)
+        reg = folder/"queues/b.json"
+        write_atomic(reg, json.dumps(dict(root=str(self.root/"b/work"))))
+        with patch.dict(sys.modules, worker=worker), patch.object(common, "alive", return_value=True) as alive:
+            guard._check_runtime_limit(self.root, 3600)
+            self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=3600, immediate=True))
+            waiting = dict(root=str(self.root/"b/work"), name="task")
+            write_atomic(folder/"status.json", json.dumps(dict(running=[], waiting=[waiting])))
+            guard._check_runtime_limit(self.root, 3610)
+            self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=3610, immediate=True))
+            alive.return_value = False
+            guard._check_runtime_limit(self.root, 3620)
+            self.assertFalse(reg.exists())
+            self.assertFalse(guard.claim_release(self.root, guard.identity(vm), now_mono=3620))
+            self.assertTrue(guard.claim_release(self.root, guard.identity(vm), now_mono=3740))
+
+    def test_forced_slot_stale_worker_and_restart_keep_process_evidence(self):
+        folder = self.root / "hosts/demo"
+        folder.mkdir(parents=True)
+        job = dict(attempt_id="a", pid=42, pstart=7)
+        write_atomic(folder/"status.json", json.dumps(dict(t=1, running=[job])))
+        vm = dict(self.state, board_seen=0, shared=True)
+        guard.publish_guard_state(self.root, vm)
+        with patch.dict(sys.modules, worker=worker), patch.object(common, "alive", return_value=True), \
+                patch.object(common, "pstart", return_value=7), patch.object(osutil, "is_pgrp_alive") as live, \
+                patch.object(labmon_agent, "_kill_pgrp", return_value=True):
+            guard._check_runtime_limit(self.root, 3600)
+            cur = guard.read_guard_state(self.root)
+            live.return_value = False
+            write_atomic(folder/"status.json", json.dumps(dict(t=time.time(), running=[job])))
+            self.assertEqual(guard.inspect_attempt(cur)[0], "running")
+            write_atomic(folder/"status.json", json.dumps(dict(t=1, running=[job])))
+            write_atomic(folder/"usage.jsonl", '{"attempt_id":"a","rc":1,"t1":123}\n')
+            self.assertEqual(guard.inspect_attempt(dict(cur))[0], "unknown")
+            (folder/"usage.jsonl").unlink()
+            write_atomic(folder/"status.json", '{"running":[],"waiting":[]}')
+            live.return_value = True
+            self.assertEqual(guard.inspect_attempt(cur)[0], "running")
+            live.return_value = False
+            self.assertEqual(guard.inspect_attempt(cur)[0], "unknown")
+            write_atomic(folder/"status.json", json.dumps(dict(t=time.time(), settled_through=time.monotonic(), running=[])))
+            self.assertEqual(guard.inspect_attempt(cur), ("ended", "not_required"))
+
+    def test_empty_slot_needs_post_withdrawal_snapshot_or_stopped_worker(self):
+        folder = self.root / "hosts/demo"
+        folder.mkdir(parents=True)
+        vm = dict(self.state, board_seen=0, shared=True)
+        guard.publish_guard_state(self.root, vm)
+        with patch.object(common, "alive", return_value=True):
+            write_atomic(folder/"status.json", '{"running":[],"t":1}')
+            guard._check_runtime_limit(self.root, 3600)
+            cur = guard.read_guard_state(self.root)
+            self.assertEqual(guard.inspect_attempt(cur)[0], "unknown")
+            for status in (dict(running=None), dict(running=[dict(pid=99)]), dict(running=[], waiting=[{}])):
+                write_atomic(folder/"status.json", json.dumps(dict(status, t=time.time())))
+                self.assertNotEqual(guard.inspect_attempt(cur)[0], "ended")
+            write_atomic(folder/"status.json", json.dumps(dict(t=time.time(), settled_through=time.monotonic(), running=[], waiting=[])))
+            self.assertEqual(guard.inspect_attempt(cur), ("ended", "not_required"))
 
     def test_only_registered_push_can_resume(self):
         status = dict(self.state, project="demo", submitted_by="alice")

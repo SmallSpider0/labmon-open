@@ -21,7 +21,7 @@ from .schedule import _ordered_intents
 from .attempts import (
     _grab_already_delivered, _enter_releasing_in_tx, _expire_stale_leases_in_tx, _job_matches_card, _queue_plan_in_conn,
     _next_queued_job_in_conn, _occupied_pool_slots_in_conn, _online_pool_agent_host,
-    _prefetch_board_deps_for_pool, _record_attempt_finish_in_tx, _set_attempt_kill_stage_in_tx,
+    _prefetch_board_deps_for_pool,
 )
 from .billing import _effective_job_limits, _pool_defaults_in_conn, _pstate_balance_hwm_t, _reserve_cu_check_in_conn
 from .budgets import check_cu_budgets
@@ -583,6 +583,8 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             changed = True
     if _expire_pending_grabs(pid, grab, now, ts, prov_online):
         changed = True
+    if _expire_stale_leases_in_tx(conn, pid, now, grab=grab):
+        changed = True
     if _inspect_orphaned_and_idle_cards_in_tx(
         conn, pid, owner, idle_s, grab, now,
         prov_online=prov_online,
@@ -594,7 +596,6 @@ def _tick_pool_timeouts_and_absorb_in_tx(
     ):
         changed = True
 
-    _expire_stale_leases_in_tx(conn, pid, now)
     bound_jids, absorbed = _absorb_waiting_jobs_in_tx(conn, pid, grab, now, prov_online, targets, board_jobs, pending_lease_starts, pool_res)
     if absorbed:
         changed = True
@@ -1420,10 +1421,7 @@ def _handle_stop_ack(
                         if isinstance(card, Mapping):
                             hid = hid or str(card.get("host_id") or "")
                             iid = iid or (str(card.get("instance_id") or "") or None)
-                            rel_aid = str(card.get("reset_attempt_id") or card.get("attempt_id") or "").strip()
-                            if rel_aid and conn.execute("SELECT 1 FROM colab_attempts WHERE attempt_id = ?", (rel_aid,)).fetchone() is not None:
-                                _record_attempt_finish_in_tx(conn, rel_aid, status="killed", rc=143, now=now)
-                                _set_attempt_kill_stage_in_tx(conn, rel_aid, "released", release=True, now=now)
+                            # 移除热卡时已结转全部槽，补偿只需完成外部收尾。
                             if cur_stop_op and cur_stop_op != op_id:
                                 _queue_cancel_in_tx(grab, cur_stop_op)
                         if hid:

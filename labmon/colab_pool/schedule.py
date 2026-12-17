@@ -12,7 +12,7 @@ from ..worker import pure as WP
 from ..worker.common import WAIT_CAP_S
 from .billing import _positive_finite_float
 from .guard import supply_blocked
-from .model import effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
+from .model import card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
 def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None) -> bool:
@@ -107,12 +107,13 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
     for hid, iid, aid, qid, start, minutes, meta in conn.execute(
         "SELECT a.host_id, a.instance_id, a.attempt_id, j.queue_id, a.start_ts, j.est_min, a.meta_json "
         "FROM colab_attempts a JOIN colab_jobs j ON j.current_attempt_id = a.attempt_id "
-        "JOIN colab_leases l ON l.attempt_id = a.attempt_id "
+        "JOIN colab_leases l ON l.host_id=a.host_id AND l.pool_id=a.pool_id "
+        "AND (l.attempt_id=a.attempt_id OR l.instance_id=a.instance_id) "
         "WHERE a.pool_id = ? AND a.status = 'running' AND l.state = 'active' AND (l.expires_at IS NULL OR l.expires_at > ?)",
         (pid, now),
     ):
         info = _json_loads_dict(meta)
-        running[hid] = (iid, aid, qid, start, minutes, info)
+        running.setdefault(hid, []).append((iid, aid, qid, start, minutes, info))
         if hid not in cards:
             ep = online.get(hid) or {}
             if ep.get("instance_id") != iid:
@@ -130,7 +131,7 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
         for row in (host.get("status") or {}).get("running") or () if row.get("attempt_id")
     }
     for hid, card in cards.items():
-        if card.get("sync_failed") or card.get("guard_state") in ("rescuing", "releasing", "fallback"):
+        if any(c.get("sync_failed") or c.get("guard_state") in ("rescuing", "releasing", "fallback") for c in card_slots(card)):
             continue
         reusable = _session_matches_targets(card, targets)
         state = card.get("state")
@@ -144,24 +145,30 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
         if state not in WARM_CARD_ACTIVE_STATES:
             continue
         pending = _mapping_or_empty(card.get("pending_job"))
-        if hid in running:
-            iid, aid, qid, start, minutes, info = running[hid]
-            if card.get("attempt_id") not in (None, aid) or card.get("instance_id") not in (None, iid):
+        rows = running.get(hid)
+        if rows:
+            aids = {r[1] for r in rows}
+            if (any(c.get("attempt_id") not in aids | {None} for c in card_slots(card))
+                    or any(card.get("instance_id") not in (None, r[0]) for r in rows)):
                 continue
         else:
-            aid = card.get("attempt_id")
-            qid = pending.get("queue_id")
-            start = card.get("assigned_at") or card.get("started_at") or now
-            minutes = pending.get("est_min") or card.get("est_min")
-            info = pending
-        live = next((j for j in ep.get("jobs", ()) if aid and j.get("attempt_id") == aid), {})
-        eta = progress.get((hid, aid)) or live.get("eta_ts") or card.get("eta_ts")
-        end, rough = _running_end(now, start, minutes or live.get("est_min"), eta, info.get("timeout_min"))
-        # 旧档位的卡仍释放原有并发。孤立的 busy 快照没有对应租约，不得替在途抢卡释放名额。
+            if card.get("slot_states"):
+                continue
+            rows = [(None, card.get("attempt_id"), pending.get("queue_id"),
+                     card.get("assigned_at") or card.get("started_at") or now,
+                     pending.get("est_min") or card.get("est_min"), pending)]
+        ends = []
+        for _, aid, qid, start, minutes, info in rows:
+            live = next((j for j in ep.get("jobs", ()) if aid and j.get("attempt_id") == aid), {})
+            eta = progress.get((hid, aid)) or live.get("eta_ts") or (card.get("eta_ts") if len(rows) == 1 else None)
+            estimate = _running_end(now, start, minutes or live.get("est_min"), eta, info.get("timeout_min"))
+            ends.append(estimate)
+            if qid is not None and (hid in running or state in ("launching", "start_pending")):
+                forecast.queue_ends.setdefault(qid, []).append(estimate)
+        # 清单逐单还名额，整机等最后一槽。孤立的 busy 快照不得释放在途抢卡名额。
+        end, rough = max(ends)
         if hid in running or state in ("launching", "start_pending"):
             forecast.pool.append((end, rough))
-            if qid is not None:
-                forecast.queue_ends.setdefault(qid, []).append((end, rough))
         if reusable:
             forecast.slots.append(_Slot(card, end, rough))
     forecast.pool = _release_window(effective_cap(configured, grab) - occupied, forecast.pool, now)

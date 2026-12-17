@@ -152,6 +152,7 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 | `task_env` 统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED / 硬件自省） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
 | `colab_drive_share` Colab 池个人目录授权 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_drive_sync` Colab 池自动同步 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `colab_vm_slots` Colab 池任务槽位隔离 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_runtime_guard` Colab 池独立看门狗 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_warm_reuse` Colab 池互信热卡连续复用 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `gpu_idle_tight` 按 CU 速率收紧 GPU 空转告警 | — | — | — | — | — | — | — | — | — | ✓ | ✓ | ✓ |

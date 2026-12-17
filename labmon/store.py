@@ -92,6 +92,7 @@ class StoreStats(TypedDict):
 
 
 SCHEMA_VERSION = 6
+_ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
 DB_NAME = "labmon.db"
@@ -549,6 +550,7 @@ _SCHEMA_STEPS = {
         "CREATE INDEX IF NOT EXISTS idx_colab_attempts_job ON colab_attempts(job_id, start_ts DESC)",
         "CREATE INDEX IF NOT EXISTS idx_colab_attempts_proj_name ON colab_attempts(project, job_name, start_ts DESC)",
         "CREATE INDEX IF NOT EXISTS idx_colab_attempts_pool_time ON colab_attempts(pool_id, start_ts, end_ts)",
+        _ACTIVE_VM_INDEX,
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_colab_attempts_job_active ON colab_attempts(job_id) WHERE job_id IS NOT NULL AND status IN ('running', 'stopping')",
         """
         CREATE TABLE IF NOT EXISTS colab_leases (
@@ -1324,6 +1326,8 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
         # 存量 v5 库幂等补建 colab_cu_ledger(attempt_id) 索引（P2-D），不破坏旧 schema 兼容性
         if lease.primary() and _has_table(conn, "colab_cu_ledger"):
             conn.execute("CREATE INDEX IF NOT EXISTS idx_colab_cu_ledger_attempt ON colab_cu_ledger(attempt_id)")
+        if lease.primary() and _has_table(conn, "colab_attempts"):
+            conn.execute(_ACTIVE_VM_INDEX)
         return True
 
     # lease.set_marker / decide 在转备后仍要写本机审计。空目录仅建审计所需的 v1 基线，既有库不升级。
@@ -1333,6 +1337,8 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
     for step in range(version + 1, target + 1):
         for stmt in _SCHEMA_STEPS[step]:
             conn.execute(stmt)
+    if version == 5 and target >= 6 and _has_table(conn, "colab_attempts"):
+        conn.execute(_ACTIVE_VM_INDEX)
     if version < 3 <= target:
         if not _has_usage_settled(conn):
             conn.execute("ALTER TABLE usage ADD COLUMN settled INTEGER NOT NULL DEFAULT 0")

@@ -1715,20 +1715,28 @@ class ColabHostDaemon:
                 return
             updates = {k: status[k] for k in ("attempt_id", "lease_gen", "lease_id") if k in status}
             self.state.note_managed_session(name, dict(updates, last_guard_state=status.get("guard_state")))
-            if status.get("sync_mode") in ("auto", "off") or status.get("guard_state") != "rescuing" or not self.reconciled:
-                return
-            with self._stats_lock:
-                members = tuple(self._pool_members)
-            data = CD.pending_push(self.colab_config, name, status, self.pool_root, members)
-            current = {**local, **status}
-            if not data:
-                self._vm_status(name, current, missing_target=True)
-                return
-            provider = self.drive_auth or CD.DriveAuthProvider(clock=self.clock, sleep=self.sleep)
-            if not self._vm_status(name, current, takeover=True).get("accepted"):
-                return
-            CD.sync_remote_push_out(**data, auth_provider=provider, colab_config=self.colab_config,
-                                    colab_bin=self.colab_bin, server=name, runner=self.runner, timeout=90)
+            for slot in status.get("slots") or [status]:
+                try:
+                    self._rescue_slot(name, local, slot)
+                except (OSError, CR.ProbeError, CD.DriveAuthError, CD.CDS.DriveSyncError):
+                    if not status.get("slots"):
+                        raise
+
+    def _rescue_slot(self, name, local, status):
+        if status.get("sync_mode") in ("auto", "off") or status.get("guard_state") != "rescuing" or not self.reconciled:
+            return
+        with self._stats_lock:
+            members = tuple(self._pool_members)
+        data = CD.pending_push(self.colab_config, name, status, self.pool_root, members)
+        current = {**local, **status}
+        if not data:
+            self._vm_status(name, current, missing_target=True)
+            return
+        provider = self.drive_auth or CD.DriveAuthProvider(clock=self.clock, sleep=self.sleep)
+        if not self._vm_status(name, current, takeover=True).get("accepted"):
+            return
+        CD.sync_remote_push_out(**data, auth_provider=provider, colab_config=self.colab_config,
+                                colab_bin=self.colab_bin, server=name, runner=self.runner, timeout=90)
 
     def _verified_stop(self, sname, payload, *, generation=None):
         failure = {"ok": False, "confirmed": False, "session_name": sname, "error_kind": "probe_error"}
@@ -1833,19 +1841,21 @@ class ColabHostDaemon:
             status = self._vm_status(name, local)
             now = time.monotonic()
             self.watchdog.observe_google(ok=True, mono=now)
-            action = self.watchdog.decide(status, now=now)
+            actions = [(slot, self.watchdog.decide(slot, now=now)) for slot in status.get("slots") or [status]]
             if not self._still_offline(generation):
                 return
-            if action == "finish_then_stop" and not local.get("finish_then_stop"):
+            if any(a == "finish_then_stop" for _, a in actions) and not local.get("finish_then_stop"):
                 self.state.note_managed_session(name, {"finish_then_stop": True})
-            if action == "limit":
-                reply = self._vm_status(name, {**local, **status}, limit=True)
+            for slot, action in actions:
+                if action != "limit":
+                    continue
+                reply = self._vm_status(name, {**local, **slot}, limit=True)
                 if reply.get("accepted"):
                     self.state.guard_events(add={
-                        "event_id": f"limit-{status['instance_id']}-{status['lease_gen']}", "kind": "runtime_limit",
-                        **{k: status[k] for k in ("instance_id", "attempt_id", "lease_gen")},
+                        "event_id": f"limit-{slot['instance_id']}-{slot['attempt_id']}-{slot['lease_gen']}", "kind": "runtime_limit",
+                        **{k: slot[k] for k in ("instance_id", "attempt_id", "lease_gen")},
                     })
-            if action != "stop":
+            if any(a != "stop" for _, a in actions):
                 return
             res = self._verified_stop(name, status, generation=generation)
             confirmed = bool(res.get("confirmed"))
