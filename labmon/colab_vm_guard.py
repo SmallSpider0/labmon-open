@@ -53,9 +53,11 @@ def guard_report(state, now):
 
 
 def delivery(state, reader):
-    """借用原 Agent 零等待的交付判断；发现标记后即使文件丢失也不能降级。"""
+    """借用原 Agent 零等待的交付判断；同代已确认或发现标记后即使文件丢失也不能降级。"""
     if state.get("sync_mode") == "off":
         return "not_required"
+    if state.get("result_state") == "confirmed":
+        return "confirmed"
     ckpt = Path(reader.ckpt_dir)
     required = state.get("require_drive_sync") or any((ckpt / f).exists() for f in (".sync_state.json", ".sync_token"))
     if not required:
@@ -171,6 +173,8 @@ def inspect_attempt(state):
 
 def decide_release(state, evidence, *, now_mono):
     compute, result = evidence
+    if state.get("result_state") == "confirmed":
+        result = "confirmed"
     state.update(compute_state=compute, result_state=result)
     if compute != "ended":
         state.pop("idle_since", None)
@@ -194,7 +198,8 @@ def decide_release(state, evidence, *, now_mono):
         start = state.setdefault("rescue_started", now_mono)
         return now_mono >= start + RESULT_RESCUE_HARD_S and now_mono >= state.get("takeover_until", 0)
     state["guard_state"] = "idle"
-    state.pop("guard_reason", None)
+    for key in ("guard_reason", "rescue_started", "takeover_until"):
+        state.pop(key, None)
     start = state.setdefault("idle_since", now_mono)
     return now_mono >= max(start + state["idle_release_s"] + 120, state.get("prepare_until", 0))
 
@@ -330,7 +335,7 @@ def update_control(root, request, now):
                     return False
                 state.update(prepare=request["prepare"], prepare_until=now+420)
         elif request.get("drive_action"):
-            if state.get("sync_mode") != "auto" or state.get("cleaned"):
+            if state.get("sync_mode") != "auto" or state.get("cleaned") or state.get("result_state") == "confirmed":
                 return False
             if now >= state.get("rescue_started", float("inf")) + RESULT_RESCUE_HARD_S:
                 return False
@@ -451,12 +456,39 @@ def guarded_class(base, root):
                     publish_guard_state(root, state)
                 return ack
 
+        def _cleanup_lease_dir(self, ldir, work_dir=None):
+            marked_cleaned = False
+            expected = None
+            with self._lease_cv, locked(root):
+                state = read_guard_state(root)
+                al = self._active_lease or self._pending_lease or self._last_lease_identity or {}
+                cur = (self.instance_id, al.get("attempt_id"), al.get("lease_id"), self._lease_gen)
+                if identity(state) == cur and not state.get("release_claimed"):
+                    result = "confirmed" if state.get("result_state") == "confirmed" else delivery(state, _reader(state))
+                    if result not in ("confirmed", "not_required"):
+                        return False, "交付状态未确认，拒绝清理租约目录"
+                    state["drain_confirmed"] = True
+                    decide_release(state, ("ended", result), now_mono=self._mono())
+                    state["cleaned"] = True
+                    publish_guard_state(root, state)
+                    marked_cleaned = True
+                    expected = cur
+            ok, err = super()._cleanup_lease_dir(ldir, work_dir=work_dir)
+            if not ok and marked_cleaned:
+                with self._lease_cv, locked(root):
+                    state = read_guard_state(root)
+                    if identity(state) == expected and not state.get("release_claimed"):
+                        state.pop("cleaned", None)
+                        publish_guard_state(root, state)
+            return ok, err
+
         def _build_ephemeral_meta(self):
             with self._lease_cv, locked(root):
                 meta = super()._build_ephemeral_meta()
                 pl = meta["pool_lease"]
                 state = read_guard_state(root)
                 if identity(pl) == identity(state):
+                    before = state.copy()
                     if state.get("autonomous_timeout"):
                         pl.update(autonomous_timeout=True, prev_gen=state["lease_gen"]-1)
                     if pl["stage"] == "start_failed" and pl.get("start_safe") and not state.get("release_claimed"):
@@ -466,18 +498,35 @@ def guarded_class(base, root):
                         state["drain_confirmed"] = True
                         decide_release(state, ("ended", "failed"), now_mono=self._mono())
                     if pl["stage"] == "cleaned" and not state.get("release_claimed"):
-                        state.update(cleaned=True, compute_state="ended", guard_state="idle")
-                        state.setdefault("idle_since", self._mono())
-                        if state["result_state"] == "unknown" and not state["require_drive_sync"]:
+                        if state.get("result_state") == "unknown" and not state.get("require_drive_sync"):
                             state["result_state"] = "not_required"
-                    publish_guard_state(root, state)
+                        state["cleaned"] = True
+                        state["compute_state"] = "ended"
+                        if state.get("result_state") in ("confirmed", "not_required"):
+                            state["guard_state"] = "idle"
+                            if state.get("sync_mode") == "auto" and state.get("result_state") == "confirmed":
+                                state["drive_stage"] = "confirmed"
+                            state.setdefault("idle_since", self._mono())
+                    if state != before:
+                        publish_guard_state(root, state)
                     pl.update(guard_report(state, self._mono()))
                 return meta
 
         def _check_pool_deadlines(self):
             with self._lease_cv:
-                if self._warm_state == "warm_idle" and self._mono() < read_guard_state(root).get("prepare_until", 0):
-                    return False
+                state = read_guard_state(root)
+                if not state.get("release_claimed"):
+                    if self._warm_state == "warm_idle" and self._mono() < state.get("prepare_until", 0):
+                        return False
+                    unconfirmed = (
+                        state.get("guard_state") == "rescuing"
+                        or (
+                            (state.get("sync_mode") == "auto" or state.get("require_drive_sync"))
+                            and state.get("result_state") not in ("confirmed", "not_required")
+                        )
+                    )
+                    if self._warm_state != "busy" and unconfirmed:
+                        return False
             return super()._check_pool_deadlines()
 
         def _on_sync_response(self, resp):

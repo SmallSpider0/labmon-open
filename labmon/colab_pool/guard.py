@@ -123,6 +123,10 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
     fields = guard_fields(report)
     remaining = fields.pop("rescue_hard_rem_s", None)
     fields.pop("rescue_rem_s", None)
+    if card.get("result_state") == "confirmed":
+        fields.pop("result_state", None)
+        if card.get("sync_mode") == "auto":
+            fields["drive_stage"] = "confirmed"
     if card.get("sync_mode") == "auto":
         if remaining is not None:
             card["delivery_until"] = min(card.get("delivery_until", float("inf")), now + remaining)

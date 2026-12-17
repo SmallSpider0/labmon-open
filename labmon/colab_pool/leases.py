@@ -1256,7 +1256,9 @@ def _reconcile_pool_lease_sync(
             changed = changed or blocked
         elif ws == "releasing":
             # 显式释卡或空机超时须等匹配当前租约四元组的 Agent 上报 drained=True 后才允许 Provider 物化/执行 colab stop
-            if drained and card.get("state") != "releasing":
+            if drained and card.get("state") != "releasing" and not (
+                card.get("sync_mode") == "auto" and result_release_decision(card, now=now) == "hold"
+            ):
                 if pl_aid:
                     _record_attempt_finish_in_tx(conn, pl_aid, status="killed", rc=143, now=now)
                     # 仅当该 attempt 带真实停止意图时推进 cleaned，自然结束后的空闲释卡绝不误写 kill_stage
