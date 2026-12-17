@@ -2481,8 +2481,9 @@ function registerSvgAndFilterMenu(ctx) {
     for (let i = 0; i < 4; i++) has(riAll[i], 'class="lt-ib logtail-btn ri-lt"', `runItem 分支 #${i} 应含终端图标按钮`);
     has(riAll[1], 'class="sm nw" style="color:var(--warn);font-weight:600">⏸ 已挂起</span>', "已挂起前缀标签应带 nw 防折行");
     has(riAll[2], 'class="sm nw" style="color:var(--warn);font-weight:600">⏸ 暂停中</span>', "暂停中前缀标签应带 nw 防折行");
-    const waitHtml = run(C, '(() => { const h = D.hosts[0]; return waitTaskCell({...h.status.waiting[0], h}); })()');
-    has(waitHtml, '<div class="w-task"><div class="w-task-main">', "等待表 .w-task 应拆出 .w-task-main 避免长任务名把终端图标挤到第二行");
+    const waitHtml = run(C, '(() => { const h = D.hosts[0]; return waitingTable([{...h.status.waiting[0], ...h.status.running[0], h}], true); })()');
+    has(waitHtml, '<div class="w-task"><div class="w-task-main">', "等待表应渲染任务单元格");
+    ok(!waitHtml.includes("data-logtail"), "等待表即使有完整日志参数也不应显示日志按钮");
     has(riAll[4], 'class="lt-ib logtail-btn jr-lt"', "runCompact .jr 行最右侧应含紧凑终端图标按钮");
     ok(!riAll[4].includes("尾日志"), "项目页紧凑视图不得残留「尾日志」");
     // 点击项目页日志按钮打开弹窗且标题为「任务日志 · <job>」
