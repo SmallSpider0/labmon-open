@@ -302,3 +302,29 @@ class SharingTest(MediumTest):
         self.assertEqual(handler._get_colab_pool(member, detail)[0], 403)
         self.assertNotIn("webViewLink", str(handler._get_colab_pools(member, "")))
         self.assertEqual(self.poll()[0]["op"], "drive_revoke")
+
+    def test_pending_invites_count_projection(self):
+        """池主在总览与池列表真实投影待确认邀请数，非池主（含管理员成员）绝不泄露该字段。"""
+        alpha_id = users.Ident("alpha", "user", frozenset(["read"]), "cookie", "session")
+        gamma_id = users.Ident("gamma", "admin", frozenset(["read", "admin"]), "cookie", "session")
+        delta_id = users.Ident("delta", "user", frozenset(["read"]), "cookie", "session")
+
+        def by_id(rows, pid):
+            return next(p for p in rows if p["pool_id"] == pid)
+
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 0)
+        self.assertEqual(by_id(pool.list_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 0)
+        self.assertEqual(by_id(pool.overview_pools_for_user(delta_id), "colab:delta")["pending_invites_count"], 0)
+
+        iid = self.invite("beta")
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 1)
+        self.assertEqual(by_id(pool.list_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 1)
+
+        self.join("gamma")
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 1)
+        self.assertNotIn("pending_invites_count", by_id(pool.overview_pools_for_user(gamma_id), self.pid))
+        self.assertNotIn("pending_invites_count", by_id(pool.list_pools_for_user(gamma_id), self.pid))
+        self.assertNotIn("pending_invites_count", pool.get_pool(self.pid, for_viewer=gamma_id))
+
+        pool.withdraw_invite(self.pid, iid, who="alpha")
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 0)

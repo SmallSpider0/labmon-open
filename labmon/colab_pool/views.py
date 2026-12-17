@@ -2012,6 +2012,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "member_stats": member_stats,
             }
             if is_own:
+                item["pending_invites_count"] = int(p.get("pending_invites_count") or 0)
                 item["lots"] = lots
                 item["next_lot"] = next_lot
                 item["pre_open"] = pre_open

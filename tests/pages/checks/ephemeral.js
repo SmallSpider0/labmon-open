@@ -3311,6 +3311,17 @@ module.exports = function register(ctx) {
     has(hShellBound, "已绑定");
     has(hShellBound, "carol@example.test");
     ok(!hShellBound.includes("去填 Google 邮箱"), "已绑定 Google 邮箱时左栏不重复显示填邮箱按钮");
+    // 池主仅发出待确认邀请（尚未接通供给端、无任务无余额）时，由后端投影 pending_invites_count 保持可用，正常展示池卡与设置撤回入口
+    run(CShell, 'D.colab_pools[0].pending_invites_count = 1; render(false);');
+    ok(run(CShell, 'colabPoolIsUsable(D.colab_pools[0])') === true, "仅含 pending_invites_count > 0 的个人池必须判定为可用");
+    const hPendingInv = el(CShell, "view").innerHTML;
+    has(hPendingInv, 'class="card pool-card colab-pool-card"', "有待确认发出邀请时必须保留完整池卡与设置入口");
+    has(hPendingInv, 'data-drw="#/colab/edit/colab%3Acarol"', "有待确认发出邀请时必须可直达池设置撤回邀请");
+    ok(!hPendingInv.includes('data-colab-empty-guide="1"'), "有待确认发出邀请时不得跌回空态双角色分流卡");
+    // 撤回邀请（pending_invites_count 归 0）后回到空态双角色分流卡
+    run(CShell, 'D.colab_pools[0].pending_invites_count = 0; render(false);');
+    ok(run(CShell, 'colabPoolIsUsable(D.colab_pools[0])') === false, "撤回待确认邀请且无其他激活痕迹时应回到空壳判定");
+    has(el(CShell, "view").innerHTML, 'data-colab-empty-guide="1"', "撤回待确认邀请后应回到空态双角色分流卡");
     // 一旦接通供给端、开启共享或产生任务/余额，即自动切入完整池卡（含池主上手清单）
     run(CShell, 'D.colab_pools[0].provider_online = true; D.colab_pools[0].provider_info.configured = true; render(false);');
     const hActivated = el(CShell, "view").innerHTML;

@@ -537,6 +537,7 @@ export interface ColabPoolItem {
   members_ver?: number;
   shared: boolean;
   is_owner: boolean;
+  pending_invites_count?: number;
   member_weights?: Readonly<Record<string, number>>;
   member_cu_7d?: Readonly<Record<string, number>>;
   concurrency_mode?: ColabConcurrencyMode;

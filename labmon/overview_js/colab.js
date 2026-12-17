@@ -2573,7 +2573,7 @@ function colabOwnerManualFold(pid, opts = {}) {
 function colabPoolIsUsable(p) {
   if (!p) return false;
   if (!p.is_owner) return true;
-  const pi = p.provider_info || p.provider || null;
+  const pi = p.provider_info || null;
   const jc = p.job_counts || {};
   const hasJobs = Number(jc.queued || 0) > 0
     || Number(jc.running || 0) > 0
@@ -2608,8 +2608,7 @@ function colabPoolIsUsable(p) {
     || Number(p.rescue_count || 0) > 0
     || Number(p.managed_unconfirmed || 0) > 0
   );
-  const hasInvites = Number(p.pending_invites_count || 0) > 0
-    || (Array.isArray(p.pending_invites) && p.pending_invites.length > 0);
+  const hasInvites = Number(p.pending_invites_count || 0) > 0;
   return !!(
     p.provider_online
     || pi?.configured

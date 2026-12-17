@@ -359,6 +359,13 @@ def _row_to_pool(
         "created_at": float(created_at),
         "updated_at": float(updated_at),
     }
+    if is_viewer_owner:
+        inv_cnt = (
+            conn.execute("SELECT COUNT(*) FROM colab_pool_invites WHERE pool_id = ?", (pid,)).fetchone()
+            if DB._has_table(conn, "colab_pool_invites")
+            else None
+        )
+        out["pending_invites_count"] = int(inv_cnt[0]) if inv_cnt else 0
     if include_ledger:
         out["cu_summary"] = _visible_ledger(_cu_ledger_in_conn(conn, str(pid), limit=50), for_viewer)
     return out
@@ -414,6 +421,7 @@ def _virtual_default_pool(
         "queues_count": 0,
         "job_counts": {"queued": 0, "running": 0, "stopping": 0, "done": 0, "failed": 0, "verify": 0},
         "active_leases": 0,
+        "pending_invites_count": 0,
         "created_at": 0.0,
         "updated_at": 0.0,
     }
