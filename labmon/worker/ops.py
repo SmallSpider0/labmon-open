@@ -128,19 +128,21 @@ def _safe_join(root, rel):
     return res[0] if res else None
 
 
-def _env_var(root, jobs, key, default):
-    """读取清单配套 .env 中的变量（复用 worker.osutil.parse_dotenv）。"""
-    env_rel = re.sub(r"\.txt$", ".env", jobs)
-    envf = _safe_join(root, env_rel)
-    txt = ""
+def _queue_dirs(root, jobs):
+    """一次解析清单环境，返回状态目录与日志目录。"""
+    env = {}
+    envf = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
     if envf and os.path.isfile(envf):
         try:
-            with open(envf, "r", encoding="utf-8", errors="replace") as fh:
-                txt = fh.read()
+            with open(envf, encoding="utf-8", errors="replace") as fh:
+                env = _OS.parse_dotenv(fh.read())
         except OSError:
-            txt = ""
-    rel = (_OS.parse_dotenv(txt).get(key) or "").strip() if txt else ""
-    return os.path.join(os.path.expanduser(root), os.path.expanduser(rel or default))
+            pass
+
+    def path(key, default):
+        return os.path.join(os.path.expanduser(root), os.path.expanduser(env.get(key, "").strip() or default))
+
+    return path("QUEUE_STATE", "results/_queue"), path("QUEUE_LOGS", "results/_logs")
 
 
 def _soft(err, strict):
@@ -213,7 +215,7 @@ def _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, peer_queu
         if not isinstance(item, (list, tuple)) or len(item) < 3:
             continue
         qp, pr, pj = item[0], item[1], item[2]
-        p_cur, p_done, p_failed = _read_state(_env_var(pr, pj, "QUEUE_STATE", "results/_queue"))
+        p_cur, p_done, p_failed = _read_state(_queue_dirs(pr, pj)[0])
         p_names = []
         pjp = _safe_join(pr, pj)
         if pjp and os.path.isfile(pjp):
@@ -338,7 +340,7 @@ def op_queue_ls(cfg, **_ctx):
         except OSError as e:
             out.append({"root": root, "jobs": jobs, "error": str(e), "rows": [], "par": 1})
             continue
-        st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+        st_dir = _queue_dirs(root, jobs)[0]
         cur, done, failed = _read_state(st_dir)
         claims, verify = _read_claims(st_dir)
         par = _P.list_par(txt)
@@ -374,7 +376,7 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+        st_dir = _queue_dirs(root, jobs)[0]
         cur, done, failed, _cl, _vf = _locked_state(st_dir)
         parsed = _P.parse_job_lines(txt)
         existing = {nm for _, nm, _, _ in parsed} | cur
@@ -539,7 +541,7 @@ def op_queue_rm(cfg, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+        st_dir = _queue_dirs(root, jobs)[0]
         cur, done, _failed, claims, _vf = _locked_state(st_dir)
         direct_busy = [n for n in names if n in cur]
         if not force and direct_busy and not cascade_after:
@@ -628,7 +630,7 @@ def op_queue_retry(cfg, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+        st_dir = _queue_dirs(root, jobs)[0]
         cur, done, failed, claims, verify = _locked_state(st_dir)
         parsed = _P.parse_job_lines(txt)
         present_order = list(dict.fromkeys(nm for _, nm, _, _ in parsed))
@@ -688,7 +690,7 @@ def op_queue_extract(cfg, *, allow_shared=True, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+        st_dir = _queue_dirs(root, jobs)[0]
         cur, done, failed, _cl, verify = _locked_state(st_dir)
         busy = [n for n in names if n in cur]
         if busy:
@@ -745,7 +747,7 @@ def op_queue_reorder(cfg, **_ctx):
     with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+        st_dir = _queue_dirs(root, jobs)[0]
         cur, done, failed, _cl, _vf = _locked_state(st_dir)
         busy = [n for n in names if n in cur]
         if busy:
@@ -830,7 +832,7 @@ def op_queue_par(cfg, **_ctx):
             txt = fh.read()
         old_par = _P.list_par(txt)
         new_txt = rewrite_par_header(txt, par)
-        st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+        st_dir = _queue_dirs(root, jobs)[0]
         cur, done, failed, _cl, _vf = _locked_state(st_dir)
         cyc = check_cycle(new_txt, project, done, failed, cur)
         if cyc:
@@ -1001,11 +1003,10 @@ def op_job_log(cfg, *, default_data_root=None, **_ctx):
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % jobs)
 
-    allowed_jobs = set()
+    allowed_jobs = {}
     try:
         with open(jp, "r", encoding="utf-8", errors="replace") as jfh:
-            for _, nm, _, _ in _P.parse_job_lines(jfh.read()):
-                allowed_jobs.add(nm)
+            allowed_jobs = dict(_P.parse_jobs(jfh.read()))
     except OSError:
         pass
 
@@ -1037,14 +1038,13 @@ def op_job_log(cfg, *, default_data_root=None, **_ctx):
                 pass
         return False
 
-    st_dir = os.path.realpath(_env_var(root_real, jobs, "QUEUE_STATE", "results/_queue"))
-    if _dir_allowed(st_dir) and os.path.isdir(st_dir):
-        cur_j, done_j, fail_j = _read_state(st_dir)
-        allowed_jobs |= cur_j | done_j | fail_j
+    state, logs = _queue_dirs(root_real, jobs)
     if job not in allowed_jobs:
-        return _err(403, "任务 %s 不属于清单 %s，拒绝读取日志" % (job, jobs))
+        state = os.path.realpath(state)
+        if not _dir_allowed(state) or not any(job in names for names in _read_state(state)):
+            return _err(403, "任务 %s 不属于清单 %s，拒绝读取日志" % (job, jobs))
 
-    logs_dir = os.path.realpath(_env_var(root_real, jobs, "QUEUE_LOGS", "results/_logs"))
+    logs_dir = os.path.realpath(logs)
     if not _dir_allowed(logs_dir):
         return _err(403, "QUEUE_LOGS 越出队列目录边界")
     lf = os.path.realpath(os.path.join(logs_dir, job + ".log"))

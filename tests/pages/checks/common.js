@@ -1537,7 +1537,7 @@ function checkUiPlainLanguage(ctx) {
 }
 
 function registerSvgAndFilterMenu(ctx) {
-  const {ok, t, has, findStretchedSvgIssues, checkNoStretchSvg, ovHtml, pgHtml, OV, OVE, OVS, OVU, OVUM, OVUP, OVMG, OVMGU, PJ, PJE, PJS, PJMG, RR, RRE, EVN, EVE, ROUTES, ADMIN_ME, USER_ME, ovCtx, pjCtx, accCtx, app, page, once, run} = ctx;
+  const {ok, t, ta, has, findStretchedSvgIssues, checkNoStretchSvg, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVE, OVS, OVU, OVUM, OVUP, OVMG, OVMGU, PJ, PJE, PJS, PJMG, RR, RRE, EVN, EVE, ROUTES, ADMIN_ME, USER_ME, mkCtx, ovCtx, pjCtx, accCtx, app, page, once, run} = ctx;
   t("common", "全局 SVG 防拉伸门禁（#1162）：反例自测 + 全路由全快照动态渲染零违例 + 存储走势末端圆点 HTML 定位", () => {
     // 1. 反例自测：必须精准拦截 <text>/<tspan>/<circle>/<ellipse> 与漏写 non-scaling-stroke 的描边元素
     const badCases = [
@@ -2060,5 +2060,82 @@ function registerSvgAndFilterMenu(ctx) {
     has(r.fa, `--pc:${r.pa}`, "pfav(Alice) 应使用消解后的 Alice 主色");
     has(r.fb, `--pc:${r.pb}`, "pfav(Bob) 应使用消解后的 Bob 主色");
     has(r.card, `background:${r.pb}`, "diskByPersonCard 本人行应使用消解后的 Bob 主色而非撞色");
+  });
+  ta("common", "#1271 尾日志单次超时解除 loading 恢复刷新按钮，服务端 504/502 透出具体中文原因且不泄漏定时器", async () => {
+    const C = mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js", me: ADMIN_ME});
+    C.RR = RR;
+    const timers = new Map();
+    let tid = 0, cleared = 0, aborts = 0, mode = "hang";
+    C.setTimeout = (fn, ms) => { const id = ++tid; timers.set(id, {fn, ms}); return id; };
+    C.clearTimeout = id => { if (timers.delete(id)) cleared++; };
+    C.fetch = (_u, opt) => {
+      if (mode === "hang") {
+        return new Promise((_res, rej) => {
+          opt?.signal?.addEventListener?.("abort", () => { aborts++; rej(Object.assign(new Error("aborted"), {name: "AbortError"})); });
+        });
+      }
+      if (mode === "504") {
+        return Promise.resolve({ok: false, status: 504, json: async () => ({error: "读取任务尾日志超时，已超过 20 秒总预算"})});
+      }
+      return Promise.resolve({ok: false, status: 502, json: async () => ({error: "同盘在线主机均不可达"})});
+    };
+    const q = {project: "proj-a", host: "h1", jobs: "jobs.txt", job: "exp1"};
+    run(C, `WLT = {key: logTailKey(${JSON.stringify(q)}), q: ${JSON.stringify(q)}, loading: false, data: null, err: null, autoScroll: true, fetchedAt: null, reqId: 0, _ac: null};`);
+    const p1 = run(C, "logTailRefreshWork()");
+    const t25 = [...timers.values()].find(x => x.ms === 25000);
+    ok(!!t25 && run(C, "WLT.loading === true"), "尾日志请求应设 25000ms 超时并进入 loading");
+    has(run(C, "logTailRenderBody(WLT)"), 'data-lt-act="refresh" disabled', "loading 期间刷新按钮应禁用");
+    t25.fn();
+    await p1;
+    ok(aborts === 1 && timers.size === 0 && cleared >= 1, `客户端超时应触发 abort 并清理定时器：aborts=${aborts} rem=${timers.size}`);
+    ok(run(C, "WLT.loading === false && WLT._ac === null"), "超时后应解除 loading 并释放 _ac");
+    const hTimeout = run(C, "logTailRenderBody(WLT)");
+    has(hTimeout, "读取尾日志超时，请稍后点「刷新」重试", "应展示清晰中文超时提示");
+    ok(!hTimeout.includes('data-lt-act="refresh" disabled'), "超时后应恢复「刷新」按钮可点击");
+    mode = "504";
+    await run(C, "logTailRefreshWork()");
+    const h504 = run(C, "logTailRenderBody(WLT)");
+    has(h504, "读取任务尾日志超时，已超过 20 秒总预算", "服务端 504 应透出具体中文原因");
+    ok(!h504.includes('data-lt-act="refresh" disabled') && timers.size === 0, "504 后应恢复刷新按钮且无残留定时器");
+    mode = "502";
+    await run(C, "logTailRefreshWork()");
+    has(run(C, "logTailRenderBody(WLT)"), "同盘在线主机均不可达", "服务端 502 应透出具体中文原因");
+  });
+  ta("common", "#1271 尾日志重刷、切换任务、关闭抽屉与项目页 closeKpi 立即 abort 取消旧请求并丢弃迟到响应", async () => {
+    const C = mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js", me: ADMIN_ME});
+    C.RR = RR;
+    const timers = new Map(), resolvers = [];
+    let tid = 0, aborts = 0;
+    C.setTimeout = (fn, ms) => { const id = ++tid; timers.set(id, {fn, ms}); return id; };
+    C.clearTimeout = id => { timers.delete(id); };
+    C.fetch = (_u, opt) => new Promise(resolve => {
+      opt?.signal?.addEventListener?.("abort", () => { aborts++; });
+      resolvers.push(resolve);
+    });
+    const q1 = {project: "proj-a", host: "h1", jobs: "jobs.txt", job: "job1"};
+    const q2 = {project: "proj-a", host: "h1", jobs: "jobs.txt", job: "job2"};
+    run(C, `WLT = {key: logTailKey(${JSON.stringify(q1)}), q: ${JSON.stringify(q1)}, loading: false, data: null, err: null, autoScroll: true, fetchedAt: null, reqId: 0, _ac: null};`);
+    const p1 = run(C, "logTailRefreshWork()");
+    const p2 = run(C, "logTailRefreshWork()");
+    ok(aborts === 1, "重刷应立即 abort 取消上一条在途请求");
+    resolvers[0]({ok: true, status: 200, json: async () => ({text: "old-stale"})});
+    await p1;
+    ok(run(C, "WLT.loading === true && WLT.err === null && WLT.data === null"), "主动取消的迟到响应须静默丢弃");
+    run(C, `logTailDrawer(${JSON.stringify(new URLSearchParams(q2).toString())})`);
+    ok(aborts === 2, "切换不同任务应立即 abort 取消旧任务在途请求");
+    resolvers[1]({ok: true, status: 200, json: async () => ({text: "job1-late"})});
+    await p2;
+    ok(run(C, 'WLT.q.job === "job2" && WLT.err === null && WLT.data === null'), "切换任务后旧任务迟到响应不得污染新任务");
+    run(C, "logTailLeave()");
+    ok(run(C, "WLT === null") && timers.size === 0, "关闭工作台抽屉应取消在途请求且不泄漏定时器");
+    const PJ_C = mkCtx(pgSrc, PJ, {filename: "page.js", me: ADMIN_ME});
+    let pgAborts = 0, pgTimers = new Map(), pgTid = 0;
+    PJ_C.setTimeout = (fn, ms) => { const id = ++pgTid; pgTimers.set(id, {fn, ms}); return id; };
+    PJ_C.clearTimeout = id => { pgTimers.delete(id); };
+    PJ_C.fetch = (_u, opt) => new Promise(() => { opt?.signal?.addEventListener?.("abort", () => { pgAborts++; }); });
+    run(PJ_C, `openPageLogTail(${JSON.stringify(q1)})`);
+    ok(run(PJ_C, 'KPI_OPEN === "__logtail__" && PG_LT?.loading === true'), "项目页打开尾日志应发起请求");
+    run(PJ_C, "closeKpi()");
+    ok(pgAborts === 1 && run(PJ_C, "PG_LT === null") && pgTimers.size === 0, "项目页 closeKpi 应立即 abort 取消请求并清理定时器");
   });
 }

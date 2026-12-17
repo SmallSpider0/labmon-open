@@ -3789,9 +3789,12 @@ function colabPage() {
 }
 
 /* ---------- 工作台全站统一「任务实时尾日志」右侧抽屉（#/log-tail?...） ---------- */
-/** @type {{key: string, q: any, loading: boolean, data: any, err: string | null, autoScroll: boolean, fetchedAt: number | null, reqId: number} | null} */
+/** @type {{key: string, q: any, loading: boolean, data: any, err: string | null, autoScroll: boolean, fetchedAt: number | null, reqId: number, _ac?: AbortController | null} | null} */
 let WLT = null;
-function logTailLeave() { WLT = null; }
+function logTailLeave() {
+  logTailAbort(WLT);
+  WLT = null;
+}
 /** @param {Record<string, any>} q */
 function logTailOpenHash(q) {
   const n = logTailNorm(q);
@@ -3810,7 +3813,8 @@ function logTailDrawer(rawQuery) {
   const q = logTailNorm(qs);
   const key = logTailKey(q);
   if (!WLT || WLT.key !== key) {
-    WLT = {key, q, loading: true, data: null, err: null, autoScroll: true, fetchedAt: null, reqId: 0};
+    logTailAbort(WLT);
+    WLT = {key, q, loading: true, data: null, err: null, autoScroll: true, fetchedAt: null, reqId: 0, _ac: null};
     const opened = WLT;
     Promise.resolve().then(() => { if (WLT === opened) logTailRefreshWork(); });
   }

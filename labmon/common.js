@@ -210,7 +210,7 @@ const netText = (how = "down") => "看板服务连不上，可能正在重启" +
 let UI_WRITES = 0;                         // 在途非 GET/HEAD 写请求计数（防自动刷新打断写提交，#559）
 const apiDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
 /**
- * @typedef {{retry?: boolean, onWait?: (i: number) => void, signal?: AbortSignal,
+ * @typedef {{retry?: boolean, onWait?: (i: number) => void, signal?: AbortSignal, timeoutMs?: number,
  *   delay?: (ms: number) => Promise<unknown>}} ApiOptions
  * @typedef {{ok: boolean, status: number, body: unknown}} JsonResult
  */
@@ -233,17 +233,30 @@ const apiDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
  * @param {RequestInit} [opt]
  * @param {ApiOptions & {json?: boolean}} [how]
  */
-async function api(url, opt = {}, {retry = false, onWait, json = false, signal, delay = apiDelay} = {}) {
+async function api(url, opt = {}, {retry = false, onWait, json = false, signal, timeoutMs = 0, delay = apiDelay} = {}) {
   const isWrite = !!opt?.method && !/^(GET|HEAD)$/i.test(opt.method);
   if (isWrite) UI_WRITES++;
+  const useTimeout = Number(timeoutMs) > 0 && typeof AbortController === "function";
+  const ac = useTimeout ? new AbortController() : null;
+  let timedOut = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let timer = null;
+  const onParentAbort = () => { ac?.abort(); };
+  if (ac) {
+    if (signal?.aborted) ac.abort();
+    else signal?.addEventListener?.("abort", onParentAbort, {once: true});
+    timer = setTimeout(() => { timedOut = true; ac.abort(); }, Number(timeoutMs));
+  }
+  const reqSignal = ac ? ac.signal : signal;
   let r;
   try {
     for (let i = 0; ; i++) {
       try {
-        r = await fetch(url, signal ? {...opt, signal} : opt);
+        r = await fetch(url, reqSignal ? {...opt, signal: reqSignal} : opt);
         break;
       } catch (e) {
-        if (signal?.aborted) throw e;
+        if (timedOut && !signal?.aborted) throw Object.assign(new Error("请求超时"), {name: "TimeoutError", timeout: true});
+        if (signal?.aborted || reqSignal?.aborted) throw e;
         if (e?.name !== "TypeError") throw e;                   // HTTP 错误码照常返回
         if (!retry || i >= NET_WAIT.length) throw Object.assign(new Error(netText(retry ? "gave" : opt.method === "POST" ? "write" : "down")), {down: true});
         onWait?.(i);
@@ -253,10 +266,13 @@ async function api(url, opt = {}, {retry = false, onWait, json = false, signal, 
     if (!json) return r;
     try { return {ok: r.ok, status: r.status, body: await r.json()}; }
     catch (e) {
+      if (timedOut && !signal?.aborted) throw Object.assign(new Error("请求超时"), {name: "TimeoutError", timeout: true});
       if (e?.name === "TypeError") throw Object.assign(new Error(netText(opt.method === "POST" ? "write" : "down")), {down: true, responseLost: true});
       throw e;
     }
   } finally {
+    if (timer != null) clearTimeout(timer);
+    if (ac && signal) signal.removeEventListener?.("abort", onParentAbort);
     if (isWrite) {
       UI_WRITES = Math.max(0, UI_WRITES - 1);
       if (!UI_WRITES && typeof uiReloadSchedule === "function" && UI_PENDING) uiReloadSchedule();
@@ -4074,10 +4090,23 @@ function _normLogTailResp(j, n) {
     updated_at: j.updated_at || j.log_mtime || Date.now() / 1000,
   };
 }
+const LOG_TAIL_TIMEOUT_MS = 25000;
+const LOG_TAIL_TIMEOUT_MSG = "读取尾日志超时，请稍后点「刷新」重试";
+/**
+ * 取消尾日志状态对象上的在途请求。
+ * @param {any} st
+ */
+function logTailAbort(st) {
+  if (!st?._ac) return;
+  const ac = st._ac;
+  st._ac = null;
+  try { ac.abort(); } catch (e) {}
+}
 /**
  * 发起一次任务尾日志拉取（离线优先读合成夹具 _queue_logs，在线走 GET /api/queue/log）。
+ * 单次拉取默认 25 秒超时（给后端 20 秒总预算留 5 秒网络余量），支持外部 signal 主动取消并清理定时器。
  * @param {Record<string, any>} q
- * @param {{apiPrefix?: string, lines?: number}} [opts]
+ * @param {{apiPrefix?: string, lines?: number, signal?: AbortSignal, timeoutMs?: number}} [opts]
  */
 async function logTailFetch(q, opts = {}) {
   const n = logTailNorm(q);
@@ -4095,27 +4124,88 @@ async function logTailFetch(q, opts = {}) {
     return {ok: false, offline: true, online: false, error: "离线预览模式下未包含该任务的实时尾日志"};
   }
   const url = logTailUrl(n, opts.apiPrefix || "", opts.lines || 1000);
-  const r = await api(url, {cache: "no-store"});
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const errMsg = j.error || `读取失败（HTTP ${r.status}）`;
-    return {ok: false, status: r.status, online: false, offline: r.status === 404 || r.status === 410, error: errMsg, artifact_dir: j.artifact_dir || n.artifact_dir || ""};
+  const timeoutMs = opts.timeoutMs === undefined ? LOG_TAIL_TIMEOUT_MS : Number(opts.timeoutMs) || 0;
+  const parentSig = opts.signal || null;
+  if (parentSig?.aborted) return {ok: false, aborted: true};
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  let timedOut = false;
+  let userAborted = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let timer = null;
+  /** @type {((err: any) => void) | null} */
+  let abortReject = null;
+  const abortPromise = new Promise((_, rej) => { abortReject = rej; });
+  const finishAbort = (isTimeout) => {
+    if (isTimeout) {
+      if (userAborted) return;
+      timedOut = true;
+    } else {
+      userAborted = true;
+    }
+    if (timer != null) { clearTimeout(timer); timer = null; }
+    try { ac?.abort(); } catch (e) {}
+    if (abortReject) {
+      const rej = abortReject;
+      abortReject = null;
+      rej(isTimeout
+        ? Object.assign(new Error(LOG_TAIL_TIMEOUT_MSG), {name: "TimeoutError", timeout: true})
+        : Object.assign(new Error("aborted"), {name: "AbortError", aborted: true}));
+    }
+  };
+  const onParentAbort = () => finishAbort(false);
+  if (parentSig) parentSig.addEventListener?.("abort", onParentAbort, {once: true});
+  if (timeoutMs > 0) timer = setTimeout(() => finishAbort(true), timeoutMs);
+  const work = (async () => {
+    const r = await api(url, {cache: "no-store"}, ac ? {signal: ac.signal} : {});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const errMsg = j.error || `读取失败（HTTP ${r.status}）`;
+      return {ok: false, status: r.status, online: false, offline: r.status === 404 || r.status === 410, error: errMsg, artifact_dir: j.artifact_dir || n.artifact_dir || ""};
+    }
+    return _normLogTailResp(j, n);
+  })();
+  work.catch(() => {});
+  try {
+    return await Promise.race([work, abortPromise]);
+  } catch (e) {
+    if (userAborted || parentSig?.aborted || e?.aborted || e?.name === "AbortError") {
+      return {ok: false, aborted: true};
+    }
+    if (timedOut || e?.timeout || e?.name === "TimeoutError") {
+      return {ok: false, timeout: true, online: false, error: LOG_TAIL_TIMEOUT_MSG};
+    }
+    throw e;
+  } finally {
+    abortReject = null;
+    if (timer != null) clearTimeout(timer);
+    if (parentSig) parentSig.removeEventListener?.("abort", onParentAbort);
   }
-  return _normLogTailResp(j, n);
 }
-// 工作台和项目页共用请求序号与抽屉身份。关闭、切任务或后发请求都使旧响应失效。
-async function logTailRefresh(st, current, paint, apiPrefix = "") {
+// 工作台和项目页共用请求序号、AbortController 与抽屉身份。关闭、切任务或后发请求都立即取消旧请求并丢弃迟到响应。
+async function logTailRefresh(st, current, paint, apiPrefix = "", opts = {}) {
+  logTailAbort(st);
   const rid = ++st.reqId;
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  st._ac = ac;
   st.loading = true;
   st.err = null;
   paint();
   let res;
   try {
-    res = await logTailFetch(st.q, {apiPrefix});
+    res = await logTailFetch(st.q, {
+      apiPrefix,
+      lines: opts.lines,
+      signal: ac?.signal,
+      timeoutMs: opts.timeoutMs,
+    });
   } catch (e) {
-    res = {ok: false, error: e?.message || "读取尾日志失败"};
+    if (ac?.signal?.aborted || e?.aborted || e?.name === "AbortError") res = {ok: false, aborted: true};
+    else if (e?.timeout || e?.name === "TimeoutError") res = {ok: false, timeout: true, online: false, error: LOG_TAIL_TIMEOUT_MSG};
+    else res = {ok: false, error: e?.message || "读取尾日志失败"};
+  } finally {
+    if (st._ac === ac) st._ac = null;
   }
-  if (!current() || st.reqId !== rid) return;
+  if (res?.aborted || !current() || st.reqId !== rid) return;
   st.loading = false;
   st.fetchedAt = Date.now() / 1000;
   st.data = res.ok || res.offline ? res : null;

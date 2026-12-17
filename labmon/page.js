@@ -1079,7 +1079,8 @@ function openPageLogTail(q, triggerEl = null) {
   const n = logTailNorm(q);
   if (!n.project || !n.host || !n.jobs || !n.job) return;
   hideTip();
-  PG_LT = {q: n, loading: true, data: null, err: null, autoScroll: true, fetchedAt: null, reqId: (PG_LT?.reqId || 0) + 1};
+  logTailAbort(PG_LT);
+  PG_LT = {q: n, loading: true, data: null, err: null, autoScroll: true, fetchedAt: null, reqId: (PG_LT?.reqId || 0) + 1, _ac: null};
   KPI_OPEN = "__logtail__";
   KPI_TRIGGER = triggerEl || document.activeElement;
   renderKpiModal(false);
@@ -1125,6 +1126,7 @@ function openKpi(id, triggerEl = null) {
   if (!KPI_MAP[id]) return;
   hideTip();
   if (KPI_OPEN === id) { closeKpi(); return; }
+  logTailAbort(PG_LT);
   PG_LT = null;
   KPI_OPEN = id;
   KPI_TRIGGER = triggerEl || document.querySelector?.(`.kpi[data-kpi="${id}"]`) || document.activeElement;
@@ -1136,6 +1138,7 @@ function closeKpi() {
   const prev = KPI_OPEN, trig = KPI_TRIGGER;
   KPI_OPEN = null;
   KPI_TRIGGER = null;
+  logTailAbort(PG_LT);
   PG_LT = null;
   setAppInert(false);
   bindKpiViewport(false);

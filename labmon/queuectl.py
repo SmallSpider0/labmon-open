@@ -10,7 +10,7 @@ import re
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Literal, Protocol, cast, overload
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, overload
 
 from . import agent as AG
 from . import caps as CP
@@ -43,7 +43,7 @@ _QUEUE_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 class QueueError(Exception):
-    """队列受控操作拒绝或失败：code 为 HTTP 状态码（400/403/404/409/502），msg 为中文说明。"""
+    """队列受控操作拒绝或失败：code 为 HTTP 状态码（400/403/404/409/502/504），msg 为中文说明。"""
 
     def __init__(self, code: int, msg: str, *, maybe: bool = False) -> None:
         super().__init__(msg)
@@ -619,7 +619,8 @@ def _reg_pool_id(reg_host: str, q: dict) -> str | None:
 
 
 def pool_running_hosts(project: str | None, pid: str, snap: dict | None = None, *,
-                       exclude: set[str] | None = None, who: U.Ident | None = None) -> list[str]:
+                       exclude: set[str] | None = None, who: U.Ident | None = None,
+                       log: dict | None = None) -> list[str]:
     """返回全局快照中此刻正在运行（可选限定项目 project）且共享来源 shared == pid 的物理宿主机 id 列表（去重保序，唯一实现，#902）。
     用于共有算力池成员机退池收尾、同共享盘借用机代领、已移除算力池/移出成员的孤儿任务受控终止、暂停/恢复定位与 _snap_running_names 在跑防删判定。"""
     if not pid:
@@ -639,6 +640,8 @@ def pool_running_hosts(project: str | None, pid: str, snap: dict | None = None, 
         st = e.get("status") or {}
         if any(
             isinstance(j, dict) and j.get("shared") == pid and (project is None or j.get("project") == project)
+            and (log is None or (j.get("name") == log["job"] and WP.same_list(
+                {"root": j.get("root"), "jobs": j.get("queue")}, log["root"], log["jobs"])))
             for j in st.get("running") or ()
         ):
             seen.add(eh)
@@ -1152,28 +1155,40 @@ def _dep_status_context(
     }
 
 
-def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.SshRunner | None = None, who: U.Ident | None = None) -> dict:
-    """经统一传输适配层 link_for(cand).op(...) 执行远端受控队列原子操作（唯一实现 worker/ops.py，#690 U6 / #725）。"""
+def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.SshRunner | None = None,
+                who: U.Ident | None = None, snap: dict | None = None, priority: dict[str, int] | None = None,
+                clock: Callable[[], float] = time.monotonic) -> dict:
+    """只读列表和日志每组候选共用 20 秒，单台含补传至多 12 秒。"""
+    deadline = clock() + 20.0 if op in ("queue_ls", "job_log") else None
     try:
-        cands = W.via_candidates(hid, home, fallback_peers=True, who=who)
+        cands = W.via_candidates(hid, home, fallback_peers=True, who=who, snap=snap, priority=priority)
     except CF.ConfigError as e:
         raise QueueError(409, str(e)) from e
     last_err = ""
     # 前一台连接断了（LinkTransportError）再换下一台：断在远端已执行之后的话，下一台看到的是做过之后的清单，
     # 它给的拒绝不能当成“明确没做”，带上 maybe 交给调用方按内容核（move_jobs 的 _apply）；报错文字照常，交互操作再补一句提醒
     def refused(code: int, msg: str) -> QueueError:
-        if not last_err:
+        if not last_err or deadline is not None:
             return QueueError(code, msg)
         return QueueError(code, f"{msg}（先前经 {last_err.split('：')[0]} 的那次连接中途断开，可能已经做成，请先核对清单）", maybe=True)
     for cand in cands:
         lk = LK.SSHLink(cand, CP.host_caps(cand)) if ssh_fn is not None else LK.link_for(cand)
         try:
-            return lk.op(op, spec, ssh_fn=ssh_fn)
+            timeout = None
+            if deadline is not None:
+                timeout = min(12.0, deadline - clock())
+                if timeout <= 0:
+                    break
+            return lk.op(op, spec, ssh_fn=ssh_fn, timeout=timeout, clock=clock)
         except LK.LinkTransportError as e:
             last_err = e.msg
             continue
         except LK.LinkError as e:
+            if e.maybe:
+                raise QueueError(e.code, e.msg, maybe=True) from e
             raise refused(e.code, e.msg) from e
+    if deadline is not None and clock() >= deadline:
+        raise QueueError(504, "读取队列或日志超时（总计 20 秒），请稍后重试")
     raise QueueError(502, f"无法连接目标主机或代办主机：{last_err or hid}")
 
 
@@ -2820,6 +2835,7 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
         )
     if host and not CF.is_entry(host) and (why := U.check_host_feature(host, "job_log", who=who, snap=snap)):
         raise QueueError(400, why)
+    snap = snapshot() if snap is None else snap
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap, allow_orphan=True)
     log_spec: dict = {
         "root": target["root"], "jobs": target["jobs"], "job": job_name,
@@ -2830,7 +2846,14 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
         _, _, slug = external_run_dirs(str(hc["data_root"]), project, target["root"], target["jobs"])
         log_spec["data_root"] = str(hc["data_root"])
         log_spec["ext_run_rel"] = f"runs/{project}/{slug}"
-    res = _run_remote(target["host"], target["home"], "job_log", log_spec, ssh_fn=ssh_fn, who=who)
+    priority = None
+    if WP.is_pool_id(target["host"]):
+        pool = pool_for_target(target["host"], who=who) or {}
+        priority = {str(h): 1 for h in pool.get("hosts") or ()}
+        running = pool_running_hosts(project, target["pool"], snap, log=log_spec)
+        priority.update(dict.fromkeys(running, 0))
+    res = _run_remote(target["host"], target["home"], "job_log", log_spec, ssh_fn=ssh_fn, who=who,
+                      snap=snap, priority=priority)
     out_lines = cast(list[str], res.get("lines")) if isinstance(res.get("lines"), list) else []
     return {
         "ok": True,

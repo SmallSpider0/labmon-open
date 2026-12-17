@@ -29,6 +29,8 @@ from labmon import link as LK
 from labmon import overview as O
 from labmon import projects as PJ
 from labmon import queuectl as QCTL
+from labmon import workerctl as W
+from labmon.util import FrozenClock
 from labmon.worker import ops as WOPS
 
 _WORKER_DIR = Path(__file__).resolve().parent.parent / "labmon" / "worker"
@@ -389,6 +391,20 @@ class SshAgentOpsParityTest(LargeTest):
         self.assertIn("PROGRESS 1/2", s_lg["lines"])
 
 
+    def test_real_zipapp_hit(self):
+        wh, _, root, _ = _setup_queue_workspace(self.tmp / "archive")
+        link = LK.link_for({"id": "node", "python": sys.executable, "worker_home": str(wh)})
+        spec = {"root": str(root), "jobs": "q.txt", "job": "j_done"}
+        (wh / "labmon_worker.py").write_bytes(W.worker_zipapp_bytes())
+        run = mock.Mock(wraps=_local_ssh_exec)
+        result = link.op("job_log", spec, ssh_fn=run)
+        self.assertIn("line1", result["lines"])
+        run.assert_called_once()
+        payload = run.call_args.kwargs["stdin"]
+        self.assertNotIn("bundle", json.loads(payload))
+        self.assertLess(len(payload.encode()), 1024)
+        self.assertEqual(os.listdir(wh), ["labmon_worker.py"])
+
     def test_ssh_uses_deployed_worker_ops_when_sha_matches(self):
         """远端 worker_home/worker/{pure,osutil,ops}.py 摘要一致时，无需解压 bundle 即可直接执行。"""
         s_wh, s_dr, s_root, _ = _setup_queue_workspace(self.tmp / "deployed")
@@ -397,10 +413,8 @@ class SshAgentOpsParityTest(LargeTest):
         cmd, payload = LK.build_ssh_ops_invocation(
             host, "queue_ls", {"items": [{"root": str(s_root), "jobs": "q.txt"}]},
         )
-        # 故意清掉 payload 里的 bundle 字段：如果走回退分支必报 KeyError/TypeError，以此证明命中了已部署磁盘模块
-        obj = json.loads(payload)
-        obj["bundle"] = ""
-        rc, out = _local_ssh_exec(host, cmd, stdin=json.dumps(obj, ensure_ascii=False))
+        self.assertNotIn("bundle", json.loads(payload))
+        rc, out = _local_ssh_exec(host, cmd, stdin=payload)
         self.assertEqual(rc, 0, out)
         res = json.loads(out.strip().splitlines()[-1])
         self.assertTrue(res["ok"])
@@ -417,11 +431,94 @@ class SshAgentOpsParityTest(LargeTest):
 
         host = {"id": "h1", "ssh": "u@192.0.2.10", "worker_home": str(s_wh), "python": sys.executable}
         lk = LK.link_for(host)
-        res = lk.op("queue_ls", {"items": [{"root": str(s_root), "jobs": "q.txt"}]}, ssh_fn=_local_ssh_exec)
+        run = mock.Mock(wraps=_local_ssh_exec)
+        res = lk.op("queue_ls", {"items": [{"root": str(s_root), "jobs": "q.txt"}]}, ssh_fn=run)
+        first, second = [json.loads(c.kwargs["stdin"]) for c in run.call_args_list]
+        self.assertTrue(second.pop("bundle"))
+        self.assertEqual(first, second)
         self.assertTrue(res["ok"])
         self.assertEqual(len(res["items"]), 1)
         after_files = sorted(str(p.relative_to(self.tmp / "stale")) for p in (self.tmp / "stale").rglob("*"))
         self.assertEqual(before_files, after_files)
+
+
+class QueueTransportTest(MediumTest):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.wh, _, self.root, self.state = _setup_queue_workspace(Path(tmp.name))
+        self.link = LK.link_for({"id": "node", "python": sys.executable, "worker_home": str(self.wh)})
+        self.spec = {"root": str(self.root), "jobs": "q.txt", "job": "j_done"}
+
+    def test_log_reads_env_once_and_skips_state_when_listed(self):
+        with mock.patch("builtins.open", wraps=open) as files, mock.patch.object(os, "listdir") as scan:
+            self.assertTrue(WOPS.op_job_log(self.spec)["ok"])
+            scan.assert_not_called()
+            self.assertEqual(sum(str(c.args[0]).endswith(".env") for c in files.call_args_list), 1)
+        (self.root / "q.txt").write_text("", encoding="utf-8")
+        self.assertTrue(WOPS.op_job_log(self.spec)["ok"])
+        self.assertEqual(WOPS.op_job_log(dict(self.spec, job="unknown"))["code"], 403)
+
+    def test_legacy_ssh_side_effect(self):
+        def local_sh(host, cmd, stdin):
+            return 0, '{"ok":true}'
+
+        with mock.patch.object(W, "ssh", side_effect=local_sh) as run:
+            self.assertTrue(self.link.op("queue_par", self.spec)["ok"])
+            run.assert_called_once()
+            self.assertNotIn("timeout", run.call_args.kwargs)
+        injected = mock.Mock(side_effect=local_sh)
+        self.assertTrue(self.link.op("job_log", self.spec, ssh_fn=injected)["ok"])
+        injected.assert_called_once()
+
+    def test_ssh_internal_type_error_does_not_replay(self):
+        def local_sh(host, cmd, stdin, **kwargs):
+            raise TypeError("回调内部错误")
+
+        run = mock.Mock(side_effect=local_sh)
+        with self.assertRaisesRegex(TypeError, "回调内部错误"):
+            self.link.op("queue_add", self.spec, ssh_fn=run)
+        run.assert_called_once()
+        self.assertIn("timeout", run.call_args.kwargs)
+
+    def test_timeout_includes_bundle_retry(self):
+        clock = FrozenClock(0)
+
+        def ssh(host, cmd, *, stdin, timeout):
+            clock.advance(4)
+            return (0, '{"ok":true}') if "bundle" in json.loads(stdin) else (0, '{"need_bundle":true}')
+
+        for timeout in (None, 6.0, 45.0):
+            budget = timeout or 30.0
+            with mock.patch.object(W, "ssh", side_effect=ssh) as run:
+                self.link.op("job_log", self.spec, timeout=timeout, clock=clock.time)
+                self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [budget, budget - 4])
+        with mock.patch.object(W, "ssh", side_effect=ssh) as run:
+            with self.assertRaises(LK.LinkTransportError):
+                self.link.op("job_log", self.spec, timeout=4, clock=clock.time)
+            run.assert_called_once()
+
+    def test_read_budget_stops_before_third_host(self):
+        clock = FrozenClock(0)
+
+        def ssh(host, cmd, *, stdin, timeout):
+            clock.advance(timeout)
+            raise subprocess.TimeoutExpired("ssh", timeout)
+
+        for op in ("queue_ls", "job_log"):
+            with mock.patch.object(W, "via_candidates", return_value=[{"id": "node"}] * 3), mock.patch.object(W, "ssh", side_effect=ssh) as run:
+                with self.assertRaisesRegex(QCTL.QueueError, "超时") as err:
+                    QCTL._run_remote("node", None, op, {}, clock=clock.time)
+                self.assertEqual(err.exception.code, 504)
+                self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [12, 8])
+
+    def test_write_timeout_does_not_replay(self):
+        with mock.patch.object(W, "via_candidates", return_value=[{"id": "node"}] * 2), mock.patch.object(W, "ssh") as run:
+            run.side_effect = subprocess.TimeoutExpired("ssh", 30)
+            with self.assertRaises(QCTL.QueueError) as err:
+                QCTL._run_remote("node", None, "queue_add", {})
+            self.assertTrue(err.exception.maybe)
+            run.assert_called_once()
 
 
 class LinkProfilesMatrixTest(MediumTest):

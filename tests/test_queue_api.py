@@ -1346,7 +1346,7 @@ class QueueOpsAndServerTest(LargeTest):
                 "root": str(amy_alias), "jobs": "queues/hijack.txt",
                 "jobs_text": "", "env_text": "",
                 "data_root": str(pub_root), "user_fence": amy_fence, "user_fence_child": True,
-            },
+            }, with_bundle=True,
         )
         r_sym = subprocess.run(["bash", "-c", cmd_sym], input=stdin_sym, capture_output=True, text=True)
         self.assertNotEqual(r_sym.returncode, 0)
@@ -2424,7 +2424,7 @@ class SharedQueueCtlTest(LargeTest):
 
         def ssh(h, remote, stdin="", timeout=None):
             rc, out = self._ssh(h, remote, stdin=stdin, timeout=timeout)
-            if '"cut": true' in stdin and n["cut"] == 0:
+            if '"cut": true' in stdin and 'need_bundle' not in out and n["cut"] == 0:
                 n["cut"] += 1
                 return 255, "Connection reset by peer"
             return rc, out
@@ -3476,6 +3476,27 @@ class OrphanAndDrainingPoolTest(LargeTest):
             self.assertEqual(CP.host_caps(hd, pool_map=pm), CP.caps_of_entry(entry))
             entries.append(entry)
         return entries
+
+    def test_log_prefers_online_runner_then_pool_then_peers(self):
+        job = dict(project="pa", shared="g", name="j_run", root=str(self.pa_root), queue="q_old.txt")
+        entries = self._build_entries({
+            "h2": {"running": [dict(job, queue="other.txt")]},
+            "h3": {"running": [job]},
+        })
+        reg = dict(root=job["root"], jobs=job["queue"], project="pa", shared="g")
+        snap = {"hosts": entries, "regs": [{"host": "pool:g", "queues": [reg]}]}
+        calls = []
+
+        def ssh(host, cmd, stdin=""):
+            calls.append(host["id"])
+            return (0, '{"ok":true,"lines":[]}') if host["id"] == "h2" else (255, "断开")
+
+        for online, expected in [(True, ["h3", "h1", "h2"]), (False, ["h1", "h2"])]:
+            next(e for e in entries if e["id"] == "h3")["worker_up"] = online
+            calls.clear()
+            result = QCTL.read_job_log(self.amy, "pa", "pool:g", job["queue"], job["name"], snap=snap, ssh_fn=ssh)
+            self.assertEqual(result["host"], "pool:g")
+            self.assertEqual(calls, expected)
 
     def test_kill_pool_ex_member_draining_and_isolation(self):
         """#902：正常池退池成员机（含 active_hosts 为空、成员机迁入新池带不同围栏）的共享收尾任务可被 queue kill，同机非该池任务严格隔离。"""

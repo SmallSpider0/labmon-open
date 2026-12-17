@@ -670,4 +670,5 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
   - `GET /api/agent/poll?timeout=25&put_sig=<sig>`：轻量长轮询，看板有控制指令或下发文件更新时立即唤醒客户端，保证网页与 CLI 控制低延迟送达。
   - `POST /api/agent/ack`（上限 512 KiB，支持 `Content-Encoding: gzip` 流式限额解压）：回报单条白名单指令的结构化结果，唤醒看板侧同步等待的 API/CLI 调用。
   - `GET /api/agent/bundle`：复用 `workerctl.worker_bundle()` 与 `committed("probe.py")` 返回当前 `main` 已提交版本的压缩包与 SHA-256，供客户端原子更新本地 `labmon_worker.py`、`worker/`、`ka.sh` 与 `probe.py`。
+- **远端只读队列的等待时间**。`GET /api/queue/ls` 每个主机或共享目录分组、`GET /api/queue/log` 每次远端读取各有 20 秒预算，单台最多 12 秒（含 SSH 补传）。总预算耗尽返回 504。多个分组依次读取，整次列表请求可能超过 20 秒。共享池日志优先经任务所在的在线机读取，再试池内、同盘其他在线机，响应中的 `host` 仍为登记入口。Colab 池沿用独立读取流程。
 - **受限任务日志查看**：`GET /api/queue/log?project=<id>&host=<hid>&jobs=<清单>&job=<任务名>[&root=<目录>][&lines=200][&attempt_id=<尝试ID>]`（`read` 作用域，`own="queue"`，备用回 409），通过 `queuectl.read_job_log` 校验项目权限、目标队列已登记（含已删孤儿池的本项目残留登记收尾）与 `realpath` 路径围栏后返回日志尾部（最多 64 KiB / 1000 行；Colab 池严格按 `jobs + attempt_id` 定位，当前租约实时读取 `source="live"`，完结、切单或离线时读本次脱敏快照 `source="sqlite_cache"`（最多 200 行、16 KiB），无快照返回 `source="offline"`，`offline_notice` 说明来源），支持 SSH、Agent 与 Colab 池三通道，CLI 入口为 `labmon queue log [--attempt-id <ID>]`。

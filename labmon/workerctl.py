@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 import base64
 import bisect
+from functools import partial
 import io
 import json
 import re
@@ -73,16 +74,17 @@ def host_conf(hid: str) -> dict:
     return h
 
 
-def _rank_online(cands: list[dict]) -> list[dict]:
-    """按全局快照把在线且 worker 运行中的候选主机排前（稳定排序）。"""
-    snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
-    if snap_hosts:
-        cands.sort(key=lambda h: 0 if (snap_hosts.get(str(h["id"])) and not snap_hosts[str(h["id"])].get("error")
-                                       and snap_hosts[str(h["id"])].get("worker_up")) else 1)
+def _rank_online(cands: list[dict], snap: dict | None = None, priority: dict[str, int] | None = None) -> list[dict]:
+    """仅在在线且 worker 运行中的候选间应用优先级，其余保持原序。"""
+    snap = snapshot() if snap is None else snap
+    online = {str(e.get("id")) for e in (snap or {}).get("hosts") or [] if not e.get("error") and e.get("worker_up")}
+    ranks = priority or {}
+    cands.sort(key=lambda h: ranks.get(str(h["id"]), 2) if str(h["id"]) in online else 3)
     return cands
 
 
-def via_candidates(hid: str, home: str | _HomeKey | None = None, *, fallback_peers: bool = False, who: _Ident | None = None) -> list[dict]:
+def via_candidates(hid: str, home: str | _HomeKey | None = None, *, fallback_peers: bool = False, who: _Ident | None = None,
+                   snap: dict | None = None, priority: dict[str, int] | None = None) -> list[dict]:
     """返回可代办 hid 登记/共享盘操作的主机候选列表（在线且 worker 运行中的排最前，供 via、run_out、project_init 与 queuectl 共用）：
     - 在用主机返回它自己；当 fallback_peers=True 且为非独立共享盘主机时，将同 worker_home 其余在用非独立主机按在线健康排前作为 rc==255 备选
       （严格排除他人个人私有主机，对普通用户还须满足 users.may_host 权限边界）；
@@ -130,7 +132,7 @@ def via_candidates(hid: str, home: str | _HomeKey | None = None, *, fallback_pee
     if not cands:
         show = key[-1] if isinstance(key, tuple) else (key or "不知道在哪")
         raise ConfigError(f"{hid} 已不在用，又没有与它共用 worker 目录（{show}）的在用主机：它的登记现在动不了")
-    return _rank_online(cands)
+    return _rank_online(cands, snap, priority)
 
 
 def via(hid: str, home: str | _HomeKey | None = None) -> dict:
@@ -642,6 +644,11 @@ def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None) -> 
     return r.returncode, r.stdout + r.stderr
 
 
+def _timed_ssh(timeout: float | None):
+    """适配层显式限定时长，直接调用者沿用原命令签名。"""
+    return ssh if timeout is None else partial(ssh, timeout=timeout)
+
+
 def _ssh_hint(h: dict) -> str:
     """格式化一条主机用于传代码提示的 SSH 目标写法。"""
     s = h.get("ssh")
@@ -651,7 +658,7 @@ def _ssh_hint(h: dict) -> str:
     return f"{s}（端口 {port}）" if port and int(port) != 22 else str(s)
 
 
-def project_init(hid: str, name: str | None, *, who: _Ident | None = None) -> tuple[int, str]:
+def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeout: float | None = None) -> tuple[int, str]:
     """一条连接：建规范目录（和 projects/<名称>/），更新根目录 README，列出现有的环境、数据集与权重。返回 (退出码, 输出)。
     - 支持共有算力池入口 pool / pool:<id>（按 resolve_pool(..., who=who) 解析，经 via_candidates 优先选池内在线健康机，SSH 255 回退同池下一台）；
     - 独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README；
@@ -683,6 +690,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None) -> tu
         pcfg = host_pool(hid)
         cands = [h]
 
+    run = _timed_ssh(timeout)
     res_sp = " ".join(PUBLIC_RES_DIRS)
     res_brace = "{" + ",".join(PUBLIC_RES_DIRS) + "}"
     h0 = cands[0]
@@ -715,7 +723,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None) -> tu
                       f"cat > README.md.new && mv README.md.new README.md && "
                       f"for d in {res_sp}; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
                       f" && echo {shlex.quote(done_msg)}")
-            return ssh(h0, remote, committed("data_root_standalone_readme.md"))
+            return run(h0, remote, committed("data_root_standalone_readme.md"))
         rel_base = proj_rel or "projects"
         rel_q = "/".join(shlex.quote(seg) for seg in rel_base.split("/"))
         proj = (f"{rel_q}/{shlex.quote(name)}/code {rel_q}/{shlex.quote(name)}/queues {rel_q}/{shlex.quote(name)}/runs"
@@ -728,7 +736,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None) -> tu
                   f"cat > README.md.new && mv README.md.new README.md && "
                   f"for d in {res_sp}; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
                   + (f" && echo {shlex.quote(done_msg)}" if done_msg else ""))
-        return ssh(h0, remote, committed("data_root_standalone_readme.md"))
+        return run(h0, remote, committed("data_root_standalone_readme.md"))
 
     def _shared_public_root(hc: dict) -> str | None:
         sh = hc.get("shared")
@@ -772,7 +780,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None) -> tu
                 f"echo {shlex.quote(done_msg)}"
                 + tip_cmd
             )
-            return ssh(hc, remote)
+            return run(hc, remote)
         proj = f"projects/{shlex.quote(name)}" if name else "projects"
         done_msg = f"已建 {root}/projects/{name}/" if name else (f"项目目录：{root}/projects/" if (want_pool or pcfg) else "")
         remote = (
@@ -782,7 +790,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None) -> tu
             + (f" && echo {shlex.quote(done_msg)}" if done_msg else "")
             + tip_cmd
         )
-        return ssh(hc, remote, committed("data_root_readme.md"))
+        return run(hc, remote, committed("data_root_readme.md"))
 
     last_rc, last_out = 255, ""
     for hc in cands:
@@ -796,7 +804,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None) -> tu
 
 def override_each(action: str, kind: str, target: str | None, hosts: list[str], until: float | None = None, now: bool = False,
                   at: float | None = None, keep: dict | None = None, once: bool = False, by: str | None = None, expect_by: str | None = None,
-                  pool: str | None = None, host_pools: dict[str, str] | None = None) -> list[dict]:
+                  pool: str | None = None, host_pools: dict[str, str] | None = None, timeout: float | None = None) -> list[dict]:
     """在各主机的 worker 目录写只给这几台的临时指令（overrides.json），worker 下一轮生效。项目级的暂停、优先（所有主机）不经这里，
     记在主机清单（config.set_sched_ovr）。keep：guest 指令给对方留的量（borrow.reserve_for）；once：pause --now 停完就删（暂停由全局的那条挡）。
     by：谁下的（看板账号名，记进那条的 by，#27）；expect_by：worker 在锁里核对那台已有的同目标指令是这个账号下的（或没有），不是就不改、退出码 2
@@ -818,7 +826,7 @@ def override_each(action: str, kind: str, target: str | None, hosts: list[str], 
             + (f" --keep {shlex.quote(json.dumps(keep))}" if keep else "") + (" --once" if once else "") \
             + (f" --by {shlex.quote(by)}" if by else "") + (f" --expect-by {shlex.quote(expect_by)}" if expect_by is not None else "") \
             + (f" --pool {shlex.quote(hp)}" if hp else "")
-        rc, text = ssh(h, f"{w} {' '.join(shlex.quote(x) for x in args)}{extra} --host {shlex.quote(hid)}")
+        rc, text = _timed_ssh(timeout)(h, f"{w} {' '.join(shlex.quote(x) for x in args)}{extra} --host {shlex.quote(hid)}")
         out.append({"host": hid, "rc": rc, "out": text})
     return out
 
@@ -1020,13 +1028,14 @@ def clear_stopped(hid: str, *, home: str | None = None, skip: Iterable[str] = ()
 
 
 def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = False, skip: Iterable[str] = (),
-                    ssh_fn: _RunSSH | None = None, target: dict | None = None, clear_queues: dict | None = None) -> tuple[bool, str]:
+                    ssh_fn: _RunSSH | None = None, target: dict | None = None, clear_queues: dict | None = None,
+                    timeout: float | None = None) -> tuple[bool, str]:
     """清理共享盘上 hosts/<hid>/overrides.json：借用归还连不上目标机时删整份（borrow_only=False）；
     换人或开机接成自用主机时只清遗留借用指令 guest 与 target=borrow 的 deadline（borrow_only=True，保留其它主机级指令）。
     clear_queues 非空时在同一条 ssh 中顺带清理 hosts/<hid>/queues 遗留登记与旧 sched.json（#224，一条连接不加额外 ssh）。
     代办候选统一经 _cleanup_candidates 选择，连不上（rc == 255）顺延试下一台。返回 (是否清理成功, 说明或原因)，不抛错阻塞归还与开机。"""
     LS.need("清理临时指令")
-    run = ssh_fn or ssh
+    run = ssh_fn or _timed_ssh(timeout)
     cands, home, err = _cleanup_candidates(hid, home=home, skip=skip, target=target)
     if err or not home:
         return False, err or f"不知道 {hid} 的 worker 目录"
@@ -1138,7 +1147,7 @@ def _reset_hist_cmd(home: str, project: str, tag: str | None = None, name: str |
 
 
 def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name: str | None = None,
-               all_tags: bool = False, ssh_fn: _RunSSH | None = None) -> list[dict]:
+               all_tags: bool = False, ssh_fn: _RunSSH | None = None, timeout: float | None = None) -> list[dict]:
     """向目标主机所在的 worker_home 原子写入历史峰值水印（#300/#784）：
     - 按 config.home_key 分组去重，同一共享盘只写一次；独立主机各自独立写入；
     - 组内优先挑全局快照里在线且 worker 运行中的主机，SSH 不可达（rc == 255）顺延试下一台；
@@ -1151,7 +1160,7 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
         raise ValueError("reset_hist 的 all_tags 与 tag / name 互斥")
     if not all_tags and not tg and not nm:
         raise ValueError("reset_hist 必须指定 tag、name 或 all_tags")
-    run = ssh_fn or ssh
+    run = ssh_fn or _timed_ssh(timeout)
     snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
     groups: dict[tuple, list[dict]] = {}
     for raw in hosts:
@@ -1244,6 +1253,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     """worker 的部署拉起、停、看状态、登记队列：返回 (退出码, 输出)。add 登记到这台（别的主机上同一条清单的登记搬过来，页面上的「搬到…」就是它）；
     rm 对已归还或 SSH 失联的共享盘主机经共用 worker_home 的在用主机代办（via；home 同 via）；算力池（pool）的 add、rm 都经 via 代办。备用的看板服务上只许看（status、fit），改 worker 的到主那台做（#163）。"""
     who = cast("_Ident | None", opts.pop("who", None))
+    run = _timed_ssh(cast("float | None", opts.pop("timeout", None)))
     if sub == "add":
         try:
             queue_stop_path(opts.get("stop"))
@@ -1354,7 +1364,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
                 + old_pid +
                 f"{w} run --host {hq} --replace --daemon{sh}{sa}\n" + check
             )
-        rc, out = ssh(h, remote, b64)
+        rc, out = run(h, remote, b64)
         dirty = subprocess.run(["git", "-C", str(HERE), "diff", "--quiet", DEPLOY_REF, "--", "labmon_worker.py", "worker", "ka.sh"]).returncode
         return rc, (f"（工作区的 labmon_worker.py、worker/ 或 ka.sh 与 {DEPLOY_REF} 上的不同，部署的是 {DEPLOY_REF} 上已提交的版本）\n" if dirty and deploy != "if_missing" else "") + out
     extra = " ".join(shlex.quote(a) for a in args) + (f" --gpus {shlex.quote(gpus)}" if gpus else "")
@@ -1374,7 +1384,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
             cmd = f"{_wcmd(cand)} stop {extra} --host {hq}; rc=$?; if [ $rc -eq 0 ]; then mkdir -p {hd} && printf 'manual:%s\\n' \"$(date '+%F %T')\" > {sf}; fi; exit $rc"
         else:
             cmd = f"{_wcmd(cand)} {'ls' if sub == 'status' else sub} {extra} --host {hq}"   # 位置参数要在 --host 前
-        rc, out = ssh(cand, cmd)
+        rc, out = run(cand, cmd)
         if rc != 255:
             break
     if opts.get("expect_project") and rc != 0 and "unrecognized arguments: --expect-project" in out:
