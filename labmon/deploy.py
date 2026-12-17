@@ -28,7 +28,7 @@ from . import service as S
 
 ROOT = Path(__file__).resolve().parent.parent      # 看板服务跑的那份 checkout
 BRANCH = "main"
-DOCS = ("docs/", "skills/", ".github/", "tests/", "tools/", ".claude/")    # 加上 *.md：看板服务与 worker 都不 import 它们，改了不用重启
+DOCS = ("docs/", "skills/", ".github/", "tests/", "tools/")    # 加上 *.md：看板服务与 worker 都不 import 它们，改了不用重启
 WORKER = "labmon/labmon_worker.py"
 WORKER_DIR = "labmon/worker/"
 CLI_FILES = (

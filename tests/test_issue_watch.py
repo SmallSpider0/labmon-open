@@ -369,45 +369,6 @@ class GhTest(SmallTest):
             self.assertEqual([x["number"] for x in IW.gh_issues()], [3])
 
 
-@unittest.skipIf(sys.platform == "win32", "wait_hint.sh 为 POSIX shell hook")
-class WaitHintHookTest(LargeTest):
-    """SessionStart hook：启动、续接、压缩之后查本机等待在不在跑，只读进程表（#658）。pgrep 打桩，不看本机真进程。"""
-    ROOT = _P.parent.parent
-
-    def hook(self):
-        hooks = json.loads((self.ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]["SessionStart"]
-        found = [h["command"] for e in hooks for h in e["hooks"] if "wait_hint.sh" in h["command"]]
-        self.assertEqual(len(found), 1)
-        matcher = next(e["matcher"] for e in hooks for h in e["hooks"] if "wait_hint.sh" in h["command"])
-        for src in ("startup", "resume", "compact"):
-            self.assertRegex(src, f"^(?:{matcher})$")
-        return found[0]
-
-    def run_hook(self, pgrep: str | None) -> str:
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "sh").symlink_to("/bin/sh")       # PATH 只放 sh 与打桩的 pgrep：不看本机真进程
-            if pgrep is not None:
-                stub = Path(d) / "pgrep"
-                stub.write_text("#!/bin/sh\n" + pgrep + "\n")
-                stub.chmod(0o755)
-            env = {"PATH": d, "CLAUDE_PROJECT_DIR": str(self.ROOT)}
-            r = subprocess.run(["/bin/sh", "-c", self.hook()], env=env, capture_output=True, text=True, timeout=10)
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
-        return r.stdout
-
-    def test_not_running_says_how_to_rehang(self):
-        out = self.run_hook("exit 1")
-        self.assertIn("没有 tools/issue_watch.py wait 在跑", out)
-        self.assertIn("python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token", out)
-
-    def test_running_names_pids(self):
-        out = self.run_hook("[ \"$1\" = -f ] && [ \"$2\" = '^[^ ]*python[^ ]* .*issue_watch[.]py wait' ] && echo 4242 && echo 4343")
-        self.assertIn("在跑（进程 4242 4343）", out)
-
-    def test_no_pgrep(self):
-        self.assertIn("查不了", self.run_hook(None))
-
-
 class StatePathTest(SmallTest):
     def test_state_file_uses_labmon_state_root(self):
         """状态根目录只在 labmon.state 解析一处（AGENTS.md「一个概念只有一处实现」）。"""

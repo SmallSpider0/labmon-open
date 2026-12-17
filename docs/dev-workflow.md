@@ -29,7 +29,7 @@
   - 设计说明（第 3、4 档）按 [docs/interactions.md](interactions.md) 写，贴在 Issue 评论里（动笔前先按[「先参考现有成熟项目设计」](interactions.md#先参考现有成熟项目设计)调研成熟开源项目与业界实践，写清“查了哪些、借鉴什么、不照搬什么及理由”，既不闭门造车也不盲目照搬重型依赖）；第 2 档只写“根因 + 改法”。里面的问题按[三类](#事先同意的事与要等维护者的事)标明：自己定、按推荐先做、必须等。只有“必须等”的停在设计检查点，等维护者定了再写那部分代码。问法：一个问题一句话，推荐项放第一位；一批的问题合在一条评论里。
 - **主 checkout 只放 `main`**：不在里面切分支、不改代码、不留未提交的改动，它只用来部署。直接提交 main 的小修（含急修）也在 worktree 里改，推到 `origin main` 后随下一批部署落到主 checkout（pull 是部署的一部分）。11-07 几批修复共用一个工作区，借用流程把改到一半的 worker 传上服务器，启动就崩（23df73d）。公开仓库的分支规则由维护者设置；无论平台设置如何，合并前均须遵守本节规则与 CI。
 - **实验会话报问题**：用 `labmon report` 提交给看板（现象、证据、主机、时刻），不直接改 main、不绕开（[SKILL「主动提报 labmon 问题与改进建议」](../skills/lab-experiments/SKILL.md#主动提报-labmon-问题与改进建议)）。开发 agent 接手时先自己核实证据（复现，或查 worker 状态、日志、代码），实验会话的判断只当线索：它曾把看门狗的归属判断错，错误前提写进了 SKILL（f460888 更正）。
-- **`workflow` 标签**：改的是工作流本身：`AGENTS.md`、`CONTRIBUTING.md`、`docs/dev-workflow.md`、`docs/interactions.md`、`.github/`、客户端配置（如 `.claude/settings.json`）与 `docs/workflow.html`。
+- **`workflow` 标签**：改的是工作流本身：`AGENTS.md`、`CONTRIBUTING.md`、`docs/dev-workflow.md`、`docs/interactions.md`、`.github/`、客户端工作流配置与 `docs/workflow.html`。
 
 ---
 
@@ -115,7 +115,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
 
 ### 总控的等待、按需只读分诊与报告生命周期
 
-**总控的等待**（2026-11-09 维护者定，Issue #44；Issue #58 改成总控自己挂，不再另起值守会话）：总控在后台挂一个常驻等待，不靠转告也知道有新 Issue（如实验会话开的 `from-experiment`）与新报告。续接、应用重启后后台命令断了，总控重新挂上；若客户端支持会话启动钩子，可挂 `tools/wait_hint.sh`（只读本机进程表、不连网）提醒总控检查等待是否在跑。
+**总控的等待**（2026-11-09 维护者定，Issue #44；Issue #58 改成总控自己挂，不再另起值守会话）：总控在后台挂一个常驻等待，不靠转告也知道有新 Issue（如实验会话开的 `from-experiment`）与新报告。续接、应用重启后后台命令断了，总控重新挂上。
 
 - 在主 checkout 里后台跑 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，用安装好的 `labmon` 和[报告令牌](api.md#问题报告)。输出不重定向。脚本每 5 分钟查仓库 Issue 与看板报告，任一路网络类失败不影响另一条，连续失败满 1 小时才往 stderr 提示；因新条目退出时，还在失败的那一路另在 stderr 说一句失败了多久。首次运行把现有 Issue 记为已见，首次看到的待处理报告照报。没见过但已关的 Issue（#658）及已处置的报告（#708）直接记为已见、不报，停久了或换机重挂只报还开着的 Issue 与待处理报告。两路的已见列表分别落盘。它还每轮把“以 completed 关闭”的单号交给看板（幂等，事后归并到已关单的报告下一轮也能推进），关联这些单号的报告自动变成已修复（见下面「报告生命周期」）。
 - 看板不认报告令牌（无效、过期、吊销、作用域不够、令牌文件读不了；`labmon report --list` 退出码 4）时不重试：脚本打完本轮新条目，往 stderr 说原因与重建办法，**退出码 3**。总控按下一条不重挂，请维护者按 [docs/api.md「问题报告」](api.md#问题报告) 重建令牌（令牌由维护者建），其间可先去掉 `--reports-token` 只挂 Issue 这一路。

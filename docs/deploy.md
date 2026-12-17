@@ -82,7 +82,7 @@ C=(--cacert ~/.config/labmon/ca.crt -H "Authorization: Bearer $(cat ~/.config/la
    python3 -c 'import base64,json,sys; print(json.dumps({"bundle": base64.b64encode(open(sys.argv[1],"rb").read()).decode()}))' /tmp/labmon-deploy.bundle > /tmp/labmon-deploy.json
    curl -s "${C[@]}" -X POST -H 'Content-Type: application/json' --data-binary @/tmp/labmon-deploy.json "$URL/api/admin/deploy"
    ```
-3. 重启服务。只动了文档、测试或工具时不重启：改的文件全在 `*.md`、`docs/`、`skills/`、`.github/`、`tests/`、`tools/`、`.claude/` 里才算（`deploy.is_doc`；看板服务与 worker 都不 import 这些；`labmon/*.html`、`labmon/*.js` 与 `labmon/overview_js/*.js` 是页面模板，不算）。
+3. 重启服务。只动了文档、测试或工具时不重启：改的文件全在 `*.md`、`docs/`、`skills/`、`.github/`、`tests/`、`tools/` 里才算（`deploy.is_doc`；看板服务与 worker 都不 import 这些；`labmon/*.html`、`labmon/*.js` 与 `labmon/overview_js/*.js` 是页面模板，不算）。
    这时第 3、4 步跳过，第 1、6、7 步照做（核对清单里“快照时刻晚于第 4、5 步”这条不用看），在部署报告里写明。
    远端模式由服务端自己重启（等平台操作做完再交给 systemd）：等 `curl -s "${C[@]}" "$URL/api/me"` 的 `commit` 是新提交、`started` 变了。本机模式：`git diff --stat ORIG_HEAD HEAD` 看改了哪些文件，要重启的 `labmon service restart`。
 4. `curl -s "${C[@]}" -X POST -H 'Content-Type: application/json' -d '{}' "$URL/collect?fresh"` 两次（看板只认带 JSON 类型与登录态的 POST）。页面在采集时才按模板重新生成；带 `fresh` 才不被 10 秒的节流挡掉，等请求之后开始的那一轮做完。
