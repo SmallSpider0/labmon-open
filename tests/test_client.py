@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import importlib.util
 import io
 import json
@@ -462,8 +463,8 @@ class CallTest(_Base):
 class SessionIdTest(SmallTest):
     def test_env_then_ancestor_skipping_shells(self):
         # 会话标识（#142）：环境变量优先；没有就从父进程往上跳过 shell 与包装，取第一个别的祖先；只发哈希、同一祖先一样
-        tree = {10: (9, "zsh", "t10"), 9: (8, "-bash", "t9"), 8: (1, "claude", "t8"), 20: (8, "nohup", "t20")}
-        with mock.patch.dict(os.environ, {"LABMON_SESSION": "", "CLAUDE_CODE_SESSION_ID": ""}), mock.patch.object(client, "_proc", tree.get):
+        tree = {10: (7, "labmon", "t10"), 7: (9, "zsh", "t7"), 9: (8, "-bash", "t9"), 8: (1, "claude", "t8"), 20: (8, "nohup", "t20")}
+        with mock.patch.object(os, "name", "posix"), mock.patch.dict(os.environ, dict.fromkeys(client.SESSION_ENV, "")), mock.patch.object(client, "_proc", tree.get):
             with mock.patch.object(client.os, "getppid", return_value=10):
                 a = client.session_id()
             with mock.patch.object(client.os, "getppid", return_value=20):
@@ -478,6 +479,111 @@ class SessionIdTest(SmallTest):
         self.assertEqual(len(a), 16)
         self.assertIsNone(none)
         self.assertNotIn(c, (a, d))
+
+
+class WindowsSessionTest(SmallTest):
+    def setUp(self):
+        self.tree = {10: (11, "CMD.EXE"), 11: (12, "PowerShell.exe"), 12: (20, "pwsh.exe"),
+                     20: (1, "Terminal.exe"), 21: (1, "Terminal.exe")}
+        self.starts = {pid: (1 << 56) + pid for pid in self.tree}
+        self.kernel = k = mock.Mock()
+        self.snap = (1 << 33) + 1
+        k.CreateToolhelp32Snapshot.return_value = self.snap
+        k.OpenProcess.side_effect = lambda rights, inherit, pid: self.snap + pid if pid in self.starts else None
+        k.GetProcessTimes.side_effect = self.times
+        k.Process32FirstW.side_effect = k.Process32NextW.side_effect = self.entry
+
+    def entry(self, handle, ptr):
+        row = next(self.rows, None)
+        if row is None:
+            return False
+        pe = ptr._obj
+        self.assertEqual(pe.dwSize, ctypes.sizeof(pe))
+        pe.th32ProcessID, (pe.th32ParentProcessID, pe.szExeFile) = row
+        return True
+
+    def times(self, handle, created, *unused):
+        stamp = self.starts[handle.value - self.snap]
+        created._obj.dwHighDateTime, created._obj.dwLowDateTime = divmod(stamp, 1 << 32)
+        return True
+
+    def session(self, parent):
+        self.rows = iter({99: (parent, "python.exe"), **self.tree}.items())
+        self.kernel.reset_mock()
+        with mock.patch.object(client, "os", environ={}, spec=os) as system, \
+             mock.patch.object(ctypes, "WinDLL", create=True, return_value=self.kernel):
+            system.name = "nt"
+            system.getpid.return_value = 99
+            system.getppid.side_effect = AssertionError("应复用进程快照")
+            return client.session_id()
+
+    def test_explicit_session_skips_snapshot(self):
+        with mock.patch.object(client, "os", environ={"LABMON_SESSION": "demo"}) as system, \
+             mock.patch.object(client.osutil, "win_proc_tree") as snapshot:
+            system.name = "nt"
+            self.assertTrue(client.session_id())
+            snapshot.assert_not_called()
+            system.getppid.assert_not_called()
+
+    def test_launcher_session_tracks_terminal(self):
+        self.tree.update({30: (10, "labmon.exe"), 31: (10, "LABMON.EXE"),
+                          32: (13, "labmon.exe"), 13: (21, "pwsh.exe")})
+        self.starts.update({pid: (1 << 56) + pid for pid in (30, 31, 32, 13)})
+        first = self.session(30)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, self.session(31))
+        self.assertEqual(first, self.session(10))
+        other = self.session(32)
+        self.assertIsNotNone(other)
+        self.assertNotEqual(first, other)
+
+    def test_one_snapshot_per_walk(self):
+        sid = self.session(10)
+        self.assertRegex(sid, r"^[0-9a-f]{16}$")
+        k = self.kernel
+        k.CreateToolhelp32Snapshot.assert_called_once_with(2, 0)
+        self.assertIs(k.CreateToolhelp32Snapshot.restype, ctypes.c_void_p)
+        self.assertIs(k.OpenProcess.restype, ctypes.c_void_p)
+        self.assertEqual([c.args[0].value - self.snap for c in k.CloseHandle.call_args_list], [0, 10, 11, 12, 20])
+        k.K32GetProcessMemoryInfo.assert_not_called()
+        for shell in ("bash", "sh", "zsh", "wsl", "conhost"):
+            self.tree[10] = (20, shell + ".exe")
+            self.assertEqual(self.session(10), sid)
+        self.starts[20] += 1
+        self.assertNotEqual(self.session(20), sid)
+        self.starts[20] += (1 << 32) - 1
+        self.assertNotEqual(self.session(20), sid)
+
+    def test_failed_queries_and_cycle(self):
+        k = self.kernel
+        self.tree[12] = (10, "pwsh.exe")
+        self.assertIsNone(self.session(10))
+        self.assertEqual(k.OpenProcess.call_count, 3)
+        del self.starts[20]
+        self.assertIsNone(self.session(20))
+        self.assertEqual([c.args[0].value for c in k.CloseHandle.call_args_list], [self.snap])
+        k.GetProcessTimes.side_effect = None
+        k.GetProcessTimes.return_value = False
+        self.assertIsNone(self.session(21))
+        self.assertEqual([c.args[0].value for c in k.CloseHandle.call_args_list], [self.snap, self.snap + 21])
+        k.CreateToolhelp32Snapshot.return_value = ctypes.c_void_p(-1).value
+        self.assertIsNone(self.session(21))
+        k.CloseHandle.assert_not_called()
+
+    def test_wait_claim(self):
+        first, again, other = self.session(10), self.session(12), self.session(21)
+        self.assertEqual(first, again)
+        self.assertNotEqual(first, other)
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / "wait_state.json"
+            W._claim("demo", sf, first, "a", False, False, 100, "old")
+            with self.assertRaisesRegex(PJ.Refused, "另一个会话") as refused:
+                W._claim("demo", sf, other, "a", False, False, 101, "other")
+            self.assertEqual(refused.exception.code, 409)
+            W._claim("demo", sf, again, "a", False, False, 102, "new")
+            with self.assertRaisesRegex(PJ.Refused, "新 wait 接替") as replaced:
+                W._claim("demo", sf, first, "a", False, True, 103, "old")
+            self.assertEqual(replaced.exception.code, 409)
 
 
 class WaitCommitConcurrencyTest(MediumTest):

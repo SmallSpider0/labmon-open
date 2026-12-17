@@ -665,6 +665,16 @@ class DotenvAndCommandWrapTest(MediumTest):
 
 
 class Win32SamplingAndWorkerTest(MediumTest):
+    def test_light_tree_and_creation_time_match_full_scan(self):
+        k32 = _FakeKernel32()
+        with mock.patch.object(k32, "OpenProcess", side_effect=AssertionError("轻量枚举不打开进程")):
+            tree = OS.win_proc_tree(k32)
+        self.assertEqual(tree[1001], (1000, "python.exe"))
+        row = OS.win_scan_procs(k32, k32)[1001]
+        self.assertEqual((row["ppid"], row["comm"]), tree[1001])
+        self.assertEqual(row["start"], OS.win_proc_start_ft(1001, k32))
+        self.assertEqual(OS.win_proc_start(1001, k32), 1730000101)
+
     def test_win32_host_info_procs_cpu_and_no_ka_bypass(self):
         k32 = _FakeKernel32()
         with tempfile.TemporaryDirectory() as td, \
