@@ -2990,6 +2990,66 @@ class UnnamedSessionsTest(MediumTest):
                 self.assertFalse(self.daemon.handle_command(cmd)["ok"])
         self.assertEqual(len(self.calls), 2)
 
+    def _manual_launch(self, adopted=True):
+        self.live = [("manual", "ep")]
+        payload = dict(session_name="manual", endpoint="ep", guard_version=1, adopted=adopted,
+                       host_id="host", instance_id="vm", project="proj-a", agent_token="fake-agent-token")
+        return dict(op_id="launch", op="launch_worker", payload=payload)
+
+    def test_first_adoption_lost_reply(self):
+        cmd = self._manual_launch()
+        status = dict(guard_version=1, instance_id="vm", vm_launch_op_id="launch", agent_pid=42, agent_starttime=123)
+        with mock.patch.object(CR, "exec_remote", side_effect=[CR.ProbeError("瞬断"), status, {"alive": True}]) as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["status"], "probe_error")
+            self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+            self.assertNotIn("manual", self.daemon.state.managed_sessions())
+            result, = self.daemon.reconcile_on_startup()["reconciled_ops"]
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["pid"], 42)
+            self.assertEqual([c.args[2] for c in remote.call_args_list], ["launch_detached", "guard_status", "launch_check"])
+            self.assertEqual(remote.call_args.args[3]["starttime"], 123)
+        info = self.daemon.state.managed_sessions()["manual"]
+        self.assertTrue(info["adopted"])
+        self.assertEqual((info["remote_pid"], info["launch_op_id"]), (42, "launch"))
+        self.assertIsNone(self.daemon.state.get_inflight("launch"))
+
+    def test_manual_launch_requires_persisted_adoption(self):
+        cmd = self._manual_launch(adopted=False)
+        with mock.patch.object(CR, "exec_remote") as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["error_kind"], "forbidden")
+            self.daemon.state.mark_inflight("old", dict(op="launch_worker", session_name="manual",
+                                                       instance_id="vm", guard_version=1, remote_pid=42))
+            retry = dict(self._manual_launch(), op_id="old")
+            self.assertEqual(self.daemon.handle_command(retry)["status"], "probe_error")
+            remote.assert_not_called()
+        self.assertNotIn("manual", self.daemon.state.managed_sessions())
+
+    def test_failed_adoption_does_not_grant_ownership(self):
+        cmd = self._manual_launch()
+        status = dict(guard_version=1, instance_id="vm", vm_launch_op_id="retry", agent_pid=42, agent_starttime=123)
+        with mock.patch.object(CR, "exec_remote", side_effect=[{"error": "未启动"}, CR.ProbeError("瞬断"), status, {"alive": False}]):
+            self.assertFalse(self.daemon.handle_command(cmd)["ok"])
+            self.assertIsNone(self.daemon.state.get_inflight("launch"))
+            self.assertNotIn("manual", self.daemon.state.managed_sessions())
+            cmd["op_id"] = "retry"
+            self.assertEqual(self.daemon.handle_command(cmd)["status"], "probe_error")
+            self.assertEqual(self.daemon.handle_command(cmd)["error_kind"], "lost")
+        self.assertIsNone(self.daemon.state.get_inflight("retry"))
+        self.assertNotIn("manual", self.daemon.state.managed_sessions())
+
+    def test_stop_revokes_pending_adoption(self):
+        cmd = self._manual_launch()
+        with mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("瞬断")) as remote:
+            self.assertEqual(self.daemon.handle_command(cmd)["status"], "probe_error")
+            self.live = [("other", "ep2")]
+            stop = dict(op_id="stop", op="stop", payload=cmd["payload"])
+            self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
+            self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+            self.live.append(("manual", "replacement"))
+            self.assertFalse(self.daemon.handle_command(cmd)["ok"])
+            remote.assert_called_once()
+        self.assertNotIn("manual", self.daemon.state.managed_sessions())
+
     def test_ambiguous_startup_preserves_inflight(self):
         for op in ("new", "stop", "launch_worker"):
             self.daemon.state.mark_inflight(op, dict(op=op, session_name=self.name))

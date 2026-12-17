@@ -93,6 +93,10 @@ def _valid_remote_pid(raw: object) -> int | None:
     return None
 
 
+def _has_adoption(local: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool:
+    return local.get("adopted") is True or incoming.get("adopted") is True
+
+
 def _inflight_remote_proc(
     loc: Mapping[str, Any] | None,
     rec: Mapping[str, Any] | None,
@@ -566,8 +570,13 @@ class ProviderLocalState:
 
     def drop_managed_session(self, session_name: str) -> None:
         with self._lock:
-            if session_name in self.data["managed_sessions"]:
-                self.data["managed_sessions"].pop(session_name, None)
+            changed = self.data["managed_sessions"].pop(session_name, None) is not None
+            # 停卡可能早于首次启动对账。撤销收编凭证，仍保留在途记录防止重投再次启动。
+            for rec in self.data["inflight_ops"].values():
+                if rec.get("op") == "launch_worker" and rec.get("session_name") == session_name and rec.get("adopted"):
+                    del rec["adopted"]
+                    changed = True
+            if changed:
                 self._save_unlocked()
 
     def guard_events(self, *, add=None, accepted=()):
@@ -1003,7 +1012,7 @@ class ColabHostDaemon:
         for k in ("origin_op_id", "endpoint", "instance_id"):
             if local.get(k) and incoming.get(k) and local[k] != incoming[k]:
                 return False
-        if local.get("adopted") or incoming.get("adopted") is True:
+        if _has_adoption(local, incoming):
             return True
         return bool(CLP.is_managed_session_name(session_name, owner=CLP.colab_pool_owner(self.pool_id))
                     and (local.get("origin_op_id") or (local.get("instance_id") and local.get("launch_op_id"))))
@@ -1343,8 +1352,10 @@ class ColabHostDaemon:
             elif op == "launch_worker":
                 hid = str(rec.get("host_id") or "")
                 iid = str(rec.get("instance_id") or "")
+                # 同批较早的停卡可能已撤销收编。
+                rec = self.state.get_inflight(op_id) or {}
                 loc = self.state.managed_sessions().get(sname) or {}
-                valid_pid, eff_st = self._recover_launch(op_id, sname, loc, rec)
+                valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec)
                 default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
                 log_p = str(rec.get("log") or default_log)
                 alive_remote = False
@@ -1374,7 +1385,7 @@ class ColabHostDaemon:
                 if alive_remote:
                     eff_pid = _valid_remote_pid(chk.get("pid")) or valid_pid or 0
                     if eff_pid > 1:
-                        self.state.note_managed_session(sname, {"remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
+                        self.state.note_managed_session(sname, {**recovered, "remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
                     ack_body = {
                         "op_id": op_id, "op": "launch_worker", "ok": True, "reconciled": True,
                         "online": online_remote, "session_name": sname, "host_id": hid, "instance_id": iid,
@@ -1644,10 +1655,11 @@ class ColabHostDaemon:
             remote_args["guard"] = CR.guard_payload(dict(payload, worker_home=worker_home, ckpt_dir=ckpt_dir), op_id)
         if seed_files:
             remote_args["seed_files"] = seed_files
-        # 发起远端启动前先持久化 in-flight 记录，重启对账时查 launch_check 防重复拉起第二份进程（P1-N04）
+        # 首次收编先随本次启动落盘，回执丢失时可核验归属，明确失败则随在途记录清除。
+        adopted = _has_adoption(self.state.managed_sessions().get(sname, {}), payload)
         self.state.mark_inflight(op_id, {
             "op": "launch_worker", "session_name": sname, "host_id": hid, "instance_id": iid,
-            "log": log_path, "started_at": round(self.clock(), 3),
+            "log": log_path, "started_at": round(self.clock(), 3), "adopted": adopted,
             **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint")},
         })
         _host_log(f"启动远端统一 Agent：op_id={op_id}")
@@ -1672,7 +1684,7 @@ class ColabHostDaemon:
             "managed": CLP.is_managed_session_name(sname, owner=CLP.colab_pool_owner(self.pool_id)),
             **{k: payload.get(k) for k in ("lease_gen", "lease_id", "endpoint", "project", "submitted_by")},
             **{k: started.get(k) for k in ("guard_version", "guard_pid", "guard_starttime")},
-            "adopted": bool(payload.get("adopted")),
+            "adopted": adopted,
             "host_id": hid or None,
             "instance_id": iid or None,
             "launch_op_id": op_id,
@@ -1762,7 +1774,7 @@ class ColabHostDaemon:
             if generation is not None and not self._still_offline(generation):
                 return failure
             return stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config,
-                                      expected_endpoint=endpoint, adopted=bool(local.get("adopted") or payload.get("adopted")),
+                                      expected_endpoint=endpoint, adopted=_has_adoption(local, payload),
                                       deadline=deadline, wait=self.sleep, on_notice=self._note_cli_update_notice)
 
     def _still_offline(self, generation):
@@ -2181,20 +2193,19 @@ class ColabHostDaemon:
     def _recover_launch(self, op_id, name, local, rec):
         # 旧在途记录可能只有本池创建的名称和进程号，个人名称仍须有收编凭证。
         if not (self._is_owned_locally(name, rec) or CLP.is_managed_session_name(name, owner=CLP.colab_pool_owner(self.pool_id))):
-            return None, None
+            return None, None, {}
         pid, stamp = _inflight_remote_proc(local, rec, rec.get("instance_id"))
         if pid or not rec.get("guard_version"):
-            return pid, stamp
+            return pid, stamp, {}
         try:
             status = self._vm_status(name, dict(rec, launch_op_id=op_id))
         except CR.ProbeError:
-            return None, None
+            return None, None, {}
         pid = _valid_remote_pid(status.get("agent_pid"))
         if pid and status.get("agent_starttime"):
-            self.state.note_managed_session(name, dict(rec, remote_pid=pid, remote_starttime=status["agent_starttime"],
-                                                       launch_op_id=op_id))
-            return pid, status["agent_starttime"]
-        return None, None
+            # 等 launch_check 确认存活后再写入托管表，避免失败的启动留下收编凭证。
+            return pid, status["agent_starttime"], dict(rec, remote_starttime=status["agent_starttime"], launch_op_id=op_id)
+        return None, None, {}
 
     def _probe_inflight_launch_worker(self, op_id: str, rec: Mapping[str, Any]) -> tuple[dict[str, Any], bool, bool]:
         """对已在本地 inflight_ops 中的 launch_worker 重投执行只读 launch_check 探测，绝不盲目二次启动，也绝不拿 PID 1 冒充 Agent 存活（P1-Q04/Codex R2-P2）。"""
@@ -2202,7 +2213,7 @@ class ColabHostDaemon:
         hid = str(rec.get("host_id") or "")
         iid = str(rec.get("instance_id") or "")
         loc = self.state.managed_sessions().get(sname) or {}
-        valid_pid, eff_st = self._recover_launch(op_id, sname, loc, rec)
+        valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec)
         if valid_pid is None:
             return (
                 {"op_id": op_id, "op": "launch_worker", "ok": False, "reconciled": True, "status": "probe_error",
@@ -2235,7 +2246,7 @@ class ColabHostDaemon:
             )
         if chk.get("alive") or chk.get("online"):
             eff_pid = _valid_remote_pid(chk.get("pid")) or valid_pid
-            self.state.note_managed_session(sname, {"remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
+            self.state.note_managed_session(sname, {**recovered, "remote_pid": eff_pid, "host_id": hid or None, "instance_id": iid or None})
             return (
                 {"op_id": op_id, "op": "launch_worker", "ok": True, "reconciled": True, "online": bool(chk.get("online")),
                  "session_name": sname, "host_id": hid, "instance_id": iid, "pid": eff_pid},
