@@ -148,7 +148,7 @@ module.exports = function register(ctx) {
     ok((upBar.match(/class="tb\b/g) || []).length === 4, "普通用户有池默认底栏应为 3 主 + 1 更多共 4 格");
     const upMore = run(UP, "morePanel(route())");
     has(upMore, 'href="#/disk"', "普通用户「更多」快捷格应直达共享盘");
-    has(upMore, 'href="#/me"', "普通用户「更多」快捷格应直达我的账号");
+    has(upMore, 'href="#/me"', "普通用户「更多」底部账号行应直达我的账号");
     has(upMore, 'href="#/hosts"', "普通用户「更多」快捷格应直达主机");
 
     const U = accCtx(OVU, OWNER_ME, "#/");
@@ -407,7 +407,7 @@ module.exports = function register(ctx) {
     clean(m0, "#766/#775/#1121 手机更多面板（折叠态）");
     has(m0, 'class="mquick"', "「更多」菜单顶部应渲染紧凑横栏 .mquick");
     has(m0, 'href="#/disk"');
-    has(m0, 'href="#/me"', "管理员默认底栏去掉「我的」后应在「更多」顶部快捷网格直达");
+    has(m0, 'href="#/me"', "管理员默认底栏去掉「我的」后应在「更多」底部账号行直达");
     has(m0, 'href="#/people"', "不在底栏的「人员与账号」应直达顶部快捷网格");
     has(m0, 'href="#/log"', "不在底栏的「记录」应直达顶部快捷网格");
     has(m0, 'href="#/help"');

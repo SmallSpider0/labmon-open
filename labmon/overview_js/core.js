@@ -647,7 +647,7 @@ function setIcon(n) {
 // 导航（宽屏的侧栏、窄屏的底栏与「更多」面板同用这一份，#775）：
 // 顶层核心区：总览（#/）、主机（#/hosts）、算力池（#/pool）、共享盘（#/disk，管理员与普通用户入口完全一致）；
 // 折叠列表区：主机（末尾 + 接入主机）、项目（末尾 + 新项目）；底部管理区：人员与账号（#/people，仅管理员）、记录（#/log）；
-// me 是「我的账号」（侧栏底部、「更多」顶部快捷栏；file:// 打开时没有）
+// me 是「我的账号」（侧栏底部、「更多」底部；file:// 打开时没有）
 // 每项 {href, ico, label, on, bad（告警数）, full（悬停全名）, ab（收起时的简写）, sub（「更多」里的一行说明）}
 const canAddHost = () => !LIVE || !!(ME && (ME.admin ? canOps() : ME.write));
 // 问题报告摘要唯一读取（#1186）：总览轻提示等共用；后端按当前登录者严格隔离计数
@@ -808,7 +808,7 @@ function side(r, nm = navModel(r)) {
     g.id === "host" ? hostBody(g) : g.items.map(item).join("") || `<div class="nav" style="cursor:default;color:var(--side-mut)"><span class="lbl">${g.empty}</span></div>`);
   const helpItem = {href: "#/help", ico: icon("help"), label: "使用说明", ab: "说明", on: r.drw?.k === "help", cls: "help-nav",
     full: "使用说明：查看当前角色对应的功能与流程指南"};
-  s += `<div class="sfoot">${me ? item(me) : ""}${themeToggleBtn({variant: "side"})}${item(helpItem)}</div>`;
+  s += `<div class="sfoot"><div class="account-row">${me ? item(me) : ""}${themeToggleBtn({variant: "side"})}</div>${item(helpItem)}</div>`;
   return s;
 }
 // 窄屏可编辑底栏（#448、#766、#1121）：管理员默认 4 主 + 更多（总览·项目·主机·算力池），普通用户默认 3 主 + 更多（总览·项目·算力池，无池回退主机；去掉共享盘与我的）；支持 1–4 项本地自定义（TABBAR_VER=2 存量旧布局一次性切回新默认）、项目浮层与长按编辑
@@ -975,7 +975,6 @@ function morePanel(r, nm = navModel(r)) {
     top.find(x => x.k === "disk"),
     top.find(x => x.k === "pool"),
     top.find(x => x.k === "hosts"),
-    me ? {...me, label: "我的账号", sub: me.sub || "我的账号"} : null,
     manageItems.find(x => x.k === "people"),
     manageItems.find(x => x.k === "announce"),
     manageItems.find(x => x.k === "log"),
@@ -1007,9 +1006,10 @@ function morePanel(r, nm = navModel(r)) {
     return grp(g.name, g.items.flatMap(x => [row(x), ...(x.subs || []).map(([label, href, ico]) => row({label, href, ico, on: location.hash === href}))]));
   };
   const restTop = top.filter(x => !quickKeys.has(x.k) && !inBar.has(x.k));
-  return `<div class="mhd"><b>全部</b><div class="mhd-acts">${themeToggleBtn({variant: "more"})}<button type="button" class="btn mini-btn" data-tb="edit">编辑底栏</button><button class="ib" data-more aria-label="收起">${icon("x")}</button></div></div>`
+  return `<div class="mhd"><b>全部</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="edit">编辑底栏</button><button class="ib" data-more aria-label="收起">${icon("x")}</button></div></div>`
     + quickBar
-    + grp("工作台", restTop.map(row)) + secs.map(renderSec).join("");
+    + grp("工作台", restTop.map(row)) + secs.map(renderSec).join("")
+    + `<div class="account-row mcard">${me ? row(me) : ""}${themeToggleBtn({variant: "more"})}</div>`;
 }
 document.body.classList.toggle("mini", ST.get("mini", false));
 
