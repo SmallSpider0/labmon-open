@@ -94,3 +94,50 @@ class ColabCliVersionTest(SmallTest):
             meta.parent.mkdir(parents=True)
             meta.write_text("Name: google-colab-cli\nVersion: 0.7.8\n", encoding="utf-8")
             self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), ("0.7.8", None))
+
+    def test_sibling_venvs_sharing_base_python_symlink_never_cross_read(self) -> None:
+        """#1193 R1 P2：两个 venv 共享同一底层 Python 软链时，必须按环境前缀隔离，绝不误读当前进程 env_a 版本。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_py = root / "base_python3"
+            base_py.write_text("", encoding="utf-8")
+
+            env_a = root / "env_a"
+            env_b = root / "env_b"
+            for env, ver in ((env_a, "0.8.2"), (env_b, "0.7.8")):
+                (env / "bin").mkdir(parents=True)
+                (env / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+                (env / "bin" / "python3").symlink_to(base_py)
+                meta = env / "lib" / "python3.11" / "site-packages" / f"google_colab_cli-{ver}.dist-info" / "METADATA"
+                meta.parent.mkdir(parents=True)
+                meta.write_text(f"Name: google-colab-cli\nVersion: {ver}\n", encoding="utf-8")
+
+            cli_b = env_b / "bin" / "colab"
+            cli_b.write_text(f"#!{env_b / 'bin' / 'python3'}\n", encoding="utf-8")
+            cli_a = env_a / "bin" / "colab"
+            cli_a.write_text(f"#!{env_a / 'bin' / 'python3'}\n", encoding="utf-8")
+
+            # env_a 与 env_b 的 bin/python3 均软链到同一 base_py；当前进程位于 env_a 且 importlib.metadata 报 0.8.2
+            with mock.patch.object(CC.sys, "executable", str(env_a / "bin" / "python3")), \
+                 mock.patch.object(CC.sys, "prefix", str(env_a)), \
+                 mock.patch.object(CC.importlib.metadata, "version", return_value="0.8.2"):
+                self.assertEqual(CC.probe_colab_cli_version(str(cli_b), allow_exec=False), ("0.7.8", None))
+                self.assertEqual(CC.probe_colab_cli_version(str(cli_a), allow_exec=False), ("0.8.2", None))
+
+                # 即使 env_b 缺少 .dist-info，也绝不可回退误读 env_a 的 importlib.metadata
+                env_c = root / "env_c"
+                (env_c / "bin").mkdir(parents=True)
+                (env_c / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+                (env_c / "bin" / "python3").symlink_to(base_py)
+                cli_c = env_c / "bin" / "colab"
+                cli_c.write_text(f"#!{env_c / 'bin' / 'python3'}\n", encoding="utf-8")
+                self.assertEqual(CC.probe_colab_cli_version(str(cli_c), allow_exec=False), (None, None))
+
+                # 同前缀 env_a 在缺少 .dist-info（如 editable 安装）时允许回退当前进程 importlib.metadata
+                env_d = root / "env_d"
+                (env_d / "bin").mkdir(parents=True)
+                (env_d / "bin" / "python3").symlink_to(base_py)
+                cli_d = env_d / "bin" / "colab"
+                cli_d.write_text(f"#!{env_d / 'bin' / 'python3'}\n", encoding="utf-8")
+                with mock.patch.object(CC.sys, "prefix", str(env_d)):
+                    self.assertEqual(CC.probe_colab_cli_version(str(cli_d), allow_exec=False), ("0.8.2", None))
