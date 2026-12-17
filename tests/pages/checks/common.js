@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {vm, W, J, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, mkCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
+  const {vm, W, J, R, ok, t, ta, has, ovSrc, pgSrc, ovHtml, pgHtml, OV, OVU, PJ, RR, NOW, clone, mkCtx, pjCtx, run, fire, ADMIN_ME, USER_ME, ovCtx, accCtx, el, app, drw, focusText, clickOn, page, once, O, P} = ctx;
 
   /* ---------- 语法：与 node --check 同一件事（vm.Script 只编译不执行） ---------- */
   t("syntax", "overview.html 的脚本能编译", () => new vm.Script(ovSrc, {filename: "overview.js"}));
@@ -290,6 +290,46 @@ module.exports = function register(ctx) {
     // 离线 file:// 与未登录静默
     const F = mkCtx(ovSrc, OV, {filename: "overview.js", protocol: "file:", me: null});
     ok(run(F, 'pushRecommendBanner({scene: "offline", reason: "离线不展示"})') === "", "离线 file:// 必须静默");
+  });
+  t("common", "#1251 全站 12 色高对比色板、person_colors 优先消费与离线/旧快照无碰撞兜底", () => {
+    once("personColor");
+    once("buildPersonColorFallback");
+    // 1) MEMBER_PALETTE 为 12 色高对比无重复纯彩
+    const pal = run(O, "MEMBER_PALETTE");
+    ok(Array.isArray(pal) && pal.length === 12 && new Set(pal.map(c => c.toUpperCase())).size === 12, "MEMBER_PALETTE 应为 12 个互异纯彩色：" + JSON.stringify(pal));
+    // 2) 优先消费 D.person_colors / OCC_FULL.person_colors / EV.person_colors
+    const S1 = clone(OVU);
+    S1.person_colors = {AA1: "#2E7DD1", BB2: "#E06D2B", CC3: "#7C5CE0", DD4: "#169C72", EE5: "#D44A86"};
+    const C1 = mkCtx(ovSrc, S1, {filename: "overview.js", me: USER_ME});
+    ok(run(C1, `personColor("AA1") === "#2E7DD1" && personColor("EE5") === "#D44A86"`), "personColor 应优先消费 D.person_colors");
+    run(C1, `OCC_FULL.person_colors = {Hist9: "#C78A16"};`);
+    ok(run(C1, `personColor("Hist9") === "#C78A16"`), "personColor 应消费按需 OCC_FULL.person_colors");
+    const P1 = pjCtx(PJ, {events: {}, occ: {}, colors: {}, person_colors: {Bob: "#B84A39", Dave: "#0C8FA8"}});
+    ok(run(P1, `personColor("Bob") === "#B84A39" && personColor("Dave") === "#0C8FA8"`), "项目页 personColor 应优先消费 EV.person_colors");
+    // 3) 无 person_colors 旧快照下：多组 5 名短名成员零撞色（含快照收集与单点动态探测两种路径）
+    for (const group of [
+      ["AA1", "BB2", "CC3", "DD4", "EE5"],
+      ["LX1", "MY2", "NZ3", "OA4", "PB5"],
+      ["Z01", "Z02", "Z03", "Z04", "Z05", "Z06", "Z07", "Z08"],
+    ]) {
+      const S2 = clone(OVU);
+      delete S2.person_colors;
+      S2.disk = null;
+      S2.occ = {[S2.hosts[0].id]: group.map((p, i) => ({other: true, person: p, p: null, n: "他人占用", g: [i % 2], st: "done", t0: NOW - 3600, t1: NOW - 1800}))};
+      const C2 = mkCtx(ovSrc, S2, {filename: "overview.js", me: USER_ME});
+      const cols = run(C2, `${JSON.stringify(group)}.map(n => personColor(n))`);
+      ok(new Set(cols).size === group.length, `无 person_colors 快照下 ${group.join(",")} 不得撞同色：` + JSON.stringify(cols));
+      // 单点空快照探测同样零碰撞且重复调用稳定
+      const C3 = mkCtx(ovSrc, {...S2, occ: {}, hosts: [], pool: null, sched: null}, {filename: "overview.js", me: USER_ME});
+      const dynCols1 = run(C3, `${JSON.stringify(group)}.map(n => personColor(n))`);
+      const dynCols2 = run(C3, `${JSON.stringify(group)}.map(n => personColor(n))`);
+      ok(new Set(dynCols1).size === group.length && JSON.stringify(dynCols1) === JSON.stringify(dynCols2),
+        `空快照动态兜底 ${group.join(",")} 应零撞色且稳定：` + JSON.stringify(dynCols1));
+    }
+    // 4) buildPersonColorFallback 冲突迁移与旧灰排除
+    const fb = run(O, `buildPersonColorFallback(["M1", "M2", "M3"], {M1: "#169C72", M2: "#169C72", M3: "#888780"})`);
+    ok(fb.M1 === "#169C72" && fb.M2 !== "#169C72" && fb.M3 !== "#888780" && new Set([fb.M1, fb.M2, fb.M3]).size === 3,
+      "buildPersonColorFallback 应修复同色冲突并迁出旧灰：" + JSON.stringify(fb));
   });
 
   ta("overview", "权重胶囊（#143、#280）：连点不锁按钮并 350ms 防抖合并、立即联动应得份额、不强制整页 collect、旧回包不覆盖新值、失败优雅回滚、支持内联输入自定义权重", async () => {

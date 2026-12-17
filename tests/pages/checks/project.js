@@ -1083,12 +1083,14 @@ function registerProjectScaleAndDetails(ctx) {
         ],
       },
       colors: {"proj-a": "#378ADD"},
+      person_colors: {Bob: "#E06D2B", Dave: "#7C5CE0"},
     };
     const C = pjCtx(PJ, anonEv);
     run(C, "drawTimeline()");
     const tl = el(C, "tlbox").innerHTML;
     clean(tl, "项目页脱敏 othersRow 时间线");
     const bobCol = run(C, `personColor("Bob")`), daveCol = run(C, `personColor("Dave")`);
+    ok(bobCol === "#E06D2B" && daveCol === "#7C5CE0", "项目页应优先消费 EV.person_colors：" + bobCol + "," + daveCol);
     has(tl, `fill="${bobCol}"`, "项目页 othersRow 有 person 的历史与在跑条应按成员稳定色渲染");
     has(tl, `fill="${daveCol}"`, "项目页 othersRow 中 Dave 应按其成员稳定色渲染");
     has(tl, 'fill="url(#hatch)"', "项目页 othersRow 无 person 的匿名条仍保留中性灰斜纹");

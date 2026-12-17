@@ -21,13 +21,46 @@ class TestColors(SmallTest):
     def test_palette_12_pure_colors_and_no_gray(self) -> None:
         self.assertEqual(len(K.PALETTE), 12)
         self.assertEqual(
-            K.PALETTE[:7],
-            ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922"],
+            K.PALETTE,
+            [
+                "#2E7DD1", "#E06D2B", "#7C5CE0", "#169C72", "#D44A86", "#C78A16",
+                "#0C8FA8", "#B84A39", "#4F5BD5", "#9A6324", "#A948B8", "#6B8E23",
+            ],
         )
         self.assertNotIn(K.LEGACY_GRAY_COLOR, [c.upper() for c in K.PALETTE])
         self.assertEqual(len({c.upper() for c in K.PALETTE}), 12)
         for col in K.PALETTE:
             self.assertEqual(K.validate_project_color(col), col.upper())
+
+    def test_palette_matches_common_js_member_palette(self) -> None:
+        import re
+        js_path = Path(__file__).resolve().parent.parent / "labmon" / "common.js"
+        text = js_path.read_text(encoding="utf-8")
+        m = re.search(r"const MEMBER_PALETTE\s*=\s*\[(.*?)\];", text, re.S)
+        self.assertIsNotNone(m, "common.js 必须声明 MEMBER_PALETTE")
+        js_colors = [c.upper() for c in re.findall(r"#[0-9a-fA-F]{6}", m.group(1))]
+        self.assertEqual(js_colors, [c.upper() for c in K.PALETTE])
+
+    def test_resolve_person_colors_distinct_conflict_alias_and_whitelist(self) -> None:
+        people_12 = [f"Mem{i:02d}" for i in range(1, 13)]
+        existing = {"Mem01": "#169C72", "Mem02": "#169C72", "Mem03": "#888780", "公共": "#999999"}
+        full = K.resolve_person_colors(people_12, people_12, existing_colors=existing)
+        self.assertEqual(len(full), 12)
+        self.assertEqual(full["Mem01"], "#169C72")
+        self.assertNotEqual(full["Mem02"], "#169C72")
+        self.assertNotEqual(full["Mem03"], K.LEGACY_GRAY_COLOR)
+        self.assertEqual(len(set(full.values())), 12)
+        # 严格按 visible_people 白名单裁剪，且与基线全集颜色一致、输入顺序无关
+        sub = K.resolve_person_colors(reversed(people_12), ["Mem05", "Mem02"], existing_colors=existing)
+        self.assertEqual(set(sub.keys()), {"Mem02", "Mem05"})
+        self.assertEqual(sub["Mem02"], full["Mem02"])
+        self.assertEqual(sub["Mem05"], full["Mem05"])
+        # 别名（账号→人员）共享同色且不双占槽位；13 人均衡回绕
+        aliased = K.resolve_person_colors(
+            people_12, ["Mem01", "acct_m1", "Mem13"], existing_colors=existing, aliases={"acct_m1": "Mem01"}
+        )
+        self.assertEqual(aliased["acct_m1"], aliased["Mem01"])
+        self.assertIn(aliased["Mem13"], K.PALETTE)
 
     def test_validate_project_color_valid_and_reject_gray(self) -> None:
         self.assertEqual(K.validate_project_color("#1d9e75"), "#1D9E75")

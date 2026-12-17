@@ -1149,7 +1149,7 @@ function closeKpi() {
 
 /* ---------- 时间线（GPU 利用率、主机事件带、车道；可拖动、缩放） ---------- */
 const GAP_S = 600;
-let EV = {events: {}, occ: {}, colors: {}};   // 经 serve 打开时取 events.json：主机 30 天事件、同机别的项目的占用与配色（本项目的存储在快照的 storage）
+let EV = {events: {}, occ: {}, colors: {}, person_colors: {}};   // 经 serve 打开时取 events.json：主机 30 天事件、同机别的项目的占用、项目色与脱敏无碰撞人员色（本项目的存储在快照的 storage）
 const evs = h => EV.events?.[h] || [];
 tlInit({get: (k, d) => LS.get(k, d), set: (k, v) => LS.set(k, v), now: () => NOW, draw: () => drawTimeline(),
   all: () => { const js = D.jobs, t0s = [...js.map(jobT0).filter(Boolean), ...(D.attempts || []).map(x => x.t0)]; return tlSpan(t0s, t0s.length ? [...js.map(barT1).filter(Boolean), ...(D.hosts || []).map(h => expiryOf(h, NOW)?.t).filter(Boolean)] : []); },

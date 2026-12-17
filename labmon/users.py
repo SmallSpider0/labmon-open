@@ -35,14 +35,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from typing import Any, Mapping, cast
+from typing import Any, Iterable, Mapping, cast
 
 from . import caps as CP
 from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
 from . import store as DB
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
@@ -1896,8 +1896,11 @@ def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[di
     color_projs = set(own)
     if acc is None:
         color_projs.update(str(r["p"]) for rows in occ.values() for r in rows if r.get("p"))
+    vis_people: set[str] = set()
+    _collect_occ_people(occ, vis_people)
     return {"events": events, "occ": occ,
-            "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs}}
+            "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
+            "person_colors": _build_person_colors(scope_snap, vis_people)}
 
 
 # 普通用户的全局快照只取这些（#17、#211）：VIEW_KEYS 原样给，下面 view 里再按 access 与本人绑定过滤几项；不在白名单里的（以后新加的字段也一样）不给。
@@ -3923,6 +3926,200 @@ def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None
     return {"id": shid, "series": list(ser) if isinstance(ser, list) else [], "generated": snap.get("generated")}
 
 
+def _add_person_name(target: set[str], val: Any) -> None:
+    """将合法非空成员名加入集合（排除共享盘「公共」与通用匿名占位词）。"""
+    if isinstance(val, str):
+        s = val.strip()
+        if s and s not in ("公共", "*", "其他成员", "他人", "其他/已退池"):
+            target.add(s)
+
+
+def _collect_occ_people(occ: Mapping[str, Any] | None, target: set[str]) -> None:
+    if not isinstance(occ, Mapping):
+        return
+    for rows in occ.values():
+        if not isinstance(rows, list):
+            continue
+        for r in rows:
+            if isinstance(r, Mapping):
+                _add_person_name(target, r.get("person"))
+
+
+def _collect_host_people(hosts: Any, target: set[str]) -> None:
+    if not isinstance(hosts, list):
+        return
+    for h in hosts:
+        if not isinstance(h, Mapping):
+            continue
+        _add_person_name(target, h.get("holder"))
+        b = h.get("borrow")
+        if isinstance(b, Mapping):
+            _add_person_name(target, b.get("by"))
+        st = h.get("status")
+        if not isinstance(st, Mapping):
+            continue
+        for key in ("running", "external", "waiting", "plan", "gpu_procs"):
+            rows = st.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                _add_person_name(target, row.get("person"))
+                pos = row.get("pos")
+                if isinstance(pos, Mapping):
+                    _add_person_name(target, pos.get("behind_person"))
+
+
+def _collect_view_people(out: Mapping[str, Any]) -> set[str]:
+    """从已投影脱敏的视图响应中收集全部合法可见的白名单人名（绝不读取原始未裁剪快照）。"""
+    vis: set[str] = set()
+    _collect_host_people(out.get("hosts"), vis)
+    _collect_occ_people(out.get("occ"), vis)
+    pmeta = out.get("proj_meta")
+    if isinstance(pmeta, Mapping):
+        for m in pmeta.values():
+            if isinstance(m, Mapping):
+                _add_person_name(vis, m.get("person"))
+    for acc_row in out.get("accounts") or ():
+        if isinstance(acc_row, Mapping):
+            _add_person_name(vis, acc_row.get("person"))
+            _add_person_name(vis, acc_row.get("name"))
+    sched_obj = out.get("sched")
+    if isinstance(sched_obj, Mapping):
+        for p in sched_obj.get("projects") or ():
+            if isinstance(p, Mapping):
+                _add_person_name(vis, p.get("person"))
+    pool_obj = out.get("pool")
+    if isinstance(pool_obj, Mapping):
+        for p in pool_obj.get("pools") or ():
+            if not isinstance(p, Mapping):
+                continue
+            for r in p.get("user_stats") or ():
+                if isinstance(r, Mapping):
+                    _add_person_name(vis, r.get("name"))
+                    _add_person_name(vis, r.get("user"))
+            for m in p.get("members") or ():
+                _add_person_name(vis, m)
+            mw = p.get("member_weights")
+            if isinstance(mw, Mapping):
+                for k in mw:
+                    _add_person_name(vis, k)
+            q = p.get("queue")
+            if isinstance(q, Mapping):
+                for w in q.get("items") or ():
+                    if isinstance(w, Mapping):
+                        _add_person_name(vis, w.get("person"))
+                        pos = w.get("pos")
+                        if isinstance(pos, Mapping):
+                            _add_person_name(vis, pos.get("behind_person"))
+    for cp in out.get("colab_pools") or ():
+        if not isinstance(cp, Mapping):
+            continue
+        _add_person_name(vis, cp.get("owner"))
+        for m in cp.get("members") or ():
+            _add_person_name(vis, m)
+        for ms in cp.get("member_stats") or ():
+            if isinstance(ms, Mapping):
+                _add_person_name(vis, ms.get("user"))
+        cmw = cp.get("member_weights")
+        if isinstance(cmw, Mapping):
+            for k in cmw:
+                _add_person_name(vis, k)
+        ds = cp.get("drive_summary")
+        if isinstance(ds, Mapping):
+            for u in ds.get("by_user") or ():
+                if isinstance(u, Mapping):
+                    _add_person_name(vis, u.get("name"))
+                    _add_person_name(vis, u.get("user"))
+    dk = out.get("disk")
+    if isinstance(dk, Mapping):
+        _add_person_name(vis, dk.get("person"))
+        for o in dk.get("owners") or ():
+            if isinstance(o, Mapping) and o.get("person") and not o.get("public"):
+                _add_person_name(vis, o.get("name"))
+        for bp in dk.get("by_person") or ():
+            if isinstance(bp, Mapping):
+                _add_person_name(vis, bp.get("name"))
+        dk_cols = dk.get("colors")
+        if isinstance(dk_cols, Mapping):
+            for k in dk_cols:
+                _add_person_name(vis, k)
+    fl = out.get("fleet")
+    if isinstance(fl, Mapping):
+        for s in fl.get("servers") or ():
+            if isinstance(s, Mapping):
+                _add_person_name(vis, s.get("holder"))
+                b = s.get("borrow")
+                if isinstance(b, Mapping):
+                    _add_person_name(vis, b.get("by"))
+        fl_people = fl.get("people")
+        if isinstance(fl_people, list):
+            for fp in fl_people:
+                if isinstance(fp, Mapping):
+                    _add_person_name(vis, fp.get("name"))
+                else:
+                    _add_person_name(vis, fp)
+        elif isinstance(fl_people, Mapping):
+            for k in fl_people:
+                _add_person_name(vis, k)
+    return vis
+
+
+def _base_people_context(snap: Mapping[str, Any] | None) -> tuple[set[str], dict[str, str], Mapping[str, Any] | None]:
+    """构造与查看者无关的全组稳定规范基线人名池、账号→人员别名表与共享盘已有色（唯一实现，#1251）。"""
+    from . import fleet as F
+
+    base: set[str] = set()
+    aliases: dict[str, str] = {}
+    for name in F.registered_people():
+        _add_person_name(base, name)
+    users_dict = _read()["users"]
+    links = people_of(users_dict)
+    for acct in users_dict:
+        person, err = links.get(acct, (None, None))
+        if person and not err:
+            _add_person_name(base, person)
+            aliases[acct] = person
+        else:
+            _add_person_name(base, acct)
+    existing: Mapping[str, Any] | None = None
+    if isinstance(snap, Mapping):
+        dk = snap.get("disk")
+        if isinstance(dk, Mapping):
+            raw_cols = dk.get("colors")
+            if isinstance(raw_cols, Mapping):
+                existing = raw_cols
+                for k in raw_cols:
+                    _add_person_name(base, k)
+        for name in _collect_view_people(snap):
+            _add_person_name(base, name)
+    return base, aliases, existing
+
+
+def _build_person_colors(snap: Mapping[str, Any] | None, visible_people: Iterable[str]) -> dict[str, str]:
+    """基于全组稳定基线池计算无碰撞人员配色，并严格按 visible_people 白名单裁剪返回（零泄露）。"""
+    vis = {s for p in visible_people if isinstance(p, str) and (s := p.strip()) and s not in ("公共", "*", "其他成员", "他人", "其他/已退池")}
+    if not vis:
+        return {}
+    base, aliases, existing = _base_people_context(snap)
+    return resolve_person_colors(base, vis, existing_colors=existing, aliases=aliases)
+
+
+def _attach_series_person_colors(snap: Mapping[str, Any] | None, res: dict | None) -> dict | None:
+    if not isinstance(res, dict):
+        return res
+    vis: set[str] = set()
+    usage = res.get("usage")
+    if isinstance(usage, Mapping):
+        for m in usage.get("members") or ():
+            if isinstance(m, Mapping) and not m.get("other"):
+                _add_person_name(vis, m.get("label"))
+                _add_person_name(vis, m.get("key"))
+    res["person_colors"] = _build_person_colors(snap, vis)
+    return res
+
+
 def view_pool_series(
     who: Ident,
     snap: dict | None,
@@ -3950,14 +4147,16 @@ def view_pool_series(
     if pcfg is None:
         return None
     if who.role == "admin":
-        return PO.pool_series(pid, snap, range_key=range_key, is_admin=True, own_projs=None, pcfg=pcfg)
+        res = PO.pool_series(pid, snap, range_key=range_key, is_admin=True, own_projs=None, pcfg=pcfg)
+        return _attach_series_person_colors(snap, res)
     allowed = PO.user_pools(who, pm)
     if pid not in allowed:
         return None
     eff_acc = acc if acc is not None else access(who, snap)
     cfg_hosts = pcfg.get("active_hosts", pcfg.get("hosts") or [])
     scoped = {**pcfg, "active_hosts": [h for h in cfg_hosts if h in eff_acc.hosts and h not in eff_acc.hidden]}
-    return PO.pool_series(pid, snap, range_key=range_key, is_admin=False, own_projs=eff_acc.projects, pcfg=scoped)
+    res = PO.pool_series(pid, snap, range_key=range_key, is_admin=False, own_projs=eff_acc.projects, pcfg=scoped)
+    return _attach_series_person_colors(snap, res)
 
 
 def _visible_pools(who: Ident) -> dict:
@@ -4010,7 +4209,7 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     pf = float(plan_from) if isinstance(plan_from, (int, float)) and not isinstance(plan_from, bool) and math.isfinite(plan_from) else None
     pu = float(plan_until) if isinstance(plan_until, (int, float)) and not isinstance(plan_until, bool) and math.isfinite(plan_until) else None
     if not snap:
-        base_out: dict = {"occ": {}, "generated": None, "plan_more": False, "plan_end": None}
+        base_out: dict = {"occ": {}, "generated": None, "plan_more": False, "plan_end": None, "person_colors": {}}
         if plan_only:
             base_out["plan_only"] = True
         else:
@@ -4035,11 +4234,14 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
             snap, own_projs, occ_hosts, since, pools=_visible_pools(who),
             plan_from=pf, plan_until=pu, plan_only=plan_only, meta=meta,
         )
+    vis_people: set[str] = set()
+    _collect_occ_people(cleaned, vis_people)
     res: dict = {
         "occ": cleaned,
         "generated": snap.get("generated"),
         "plan_more": bool(meta.get("plan_more")),
         "plan_end": meta.get("plan_end"),
+        "person_colors": _build_person_colors(snap, vis_people),
     }
     if plan_only:
         res["plan_only"] = True
@@ -4416,7 +4618,9 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                 out["pool"] = out_pool
         out["colab_invitation_count"] = len(CLP.invitations(who))
         out["reports_summary"] = rep_summary
-        return attach_history(out, who)
+        out = attach_history(out, who)
+        out["person_colors"] = _build_person_colors(snap, _collect_view_people(out))
+        return out
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
@@ -4478,7 +4682,9 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["colab_pools"] = colab_pools
     out["colab_invitation_count"] = len(CLP.invitations(who))
     out["reports_summary"] = rep_summary
-    return attach_history(out, who)
+    out = attach_history(out, who)
+    out["person_colors"] = _build_person_colors(snap, _collect_view_people(out))
+    return out
 
 
 def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None = None) -> list[dict]:

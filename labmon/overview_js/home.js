@@ -2221,7 +2221,7 @@ const tkMore = (k, f, cols, what, link = "") => !f.hid ? "" : `<tr class="m-empt
 const isCpuOcc = x => !x.g || !x.g.length;
 const OCC_PLAN_STEPS_H = [36, 84, 168];
 let TLH = null, TL_POOL = "";
-let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null, planComplete: false};
+let OCC_FULL = {occ: null, days: 0, gen: null, inflight: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null, planComplete: false, person_colors: null};
 let OCC_PLAN = {
   chunks: [], untilH: 0, until: 0, more: false, end: null, gen: null, dataGen: null,
   inflightH: 0, req: 0, reqGen: null, prom: null, err: null, errGen: null,
@@ -2350,6 +2350,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
         return hadHint;
       }
       OCC_FULL.occ = res.body?.occ || {};
+      OCC_FULL.person_colors = res.body?.person_colors || null;
       OCC_FULL.days = res.body?.days || reqDays;
       OCC_FULL.planComplete = res.body?.plan_more === false;
       OCC_FULL.gen = gen;

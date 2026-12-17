@@ -79,7 +79,7 @@ async function loadDiskDetail() {
   }
   if (changed && diskDetailVisible()) render(false);
 }
-const DKC = n => n === "公共" ? "var(--pub)" : D.disk?.colors?.[n] || "var(--muted)";
+const DKC = n => n === "公共" ? "var(--pub)" : D.person_colors?.[n] || D.disk?.colors?.[n] || "var(--muted)";
 const diskDirName = d => d === "." ? "根目录文件" : d + "/";
 const diskPubDirsText = (dirs, max = 4) => {
   const xs = (dirs || []).map(diskDirName);
@@ -772,7 +772,7 @@ function diskByPersonCard(K, me) {
   const totB = K?.df?.total > 0 ? K.df.total : 0;
   const rows = list.map((r, idx) => {
     const isSelf = !!((K.person && r.name === K.person) || (me && !me.public && r.name === me.name));
-    const col = isSelf ? (D.disk?.colors?.[r.name] || "var(--accent)") : poolMemColor(r.name, idx);
+    const col = isSelf ? (D.person_colors?.[r.name] || D.disk?.colors?.[r.name] || "var(--accent)") : poolMemColor(r.name, idx);
     const pct = totB > 0 ? `${Math.round(100 * r.b / totB)}%` : "—";
     const meBadge = isSelf ? ` <span class="badge b-ok pm-me">你</span>` : "";
     return `<tr${isSelf ? ' class="dk-bp-self"' : ""}><td><i class="dot" style="background:${esc(col)}"></i> <b>${esc(r.name)}</b>${meBadge}</td>`

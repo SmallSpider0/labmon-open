@@ -67,10 +67,11 @@ if TYPE_CHECKING:
         code: str
         why: str
 
-# 计划项（分组）、项目、共享盘上各人的配色顺序（12 色纯彩，中性灰保留给他人占用/外部任务）；配置里写 color 可覆盖
+# 计划项（分组）、项目、全站成员与共享盘的唯一 12 色感知高对比配色顺序（参考 Tableau 10 / Okabe-Ito 拉开色相，前 11 色仅 1 个绿色，
+# 避开警示红与低饱和中性灰，中性灰保留给无归属匿名/外部任务；须与 common.js:MEMBER_PALETTE 保持完全一致）；配置里写 color 可覆盖
 PALETTE = [
-    "#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922",
-    "#0F9D9A", "#9B5DE5", "#2563EB", "#C89B14", "#E05A6D",
+    "#2E7DD1", "#E06D2B", "#7C5CE0", "#169C72", "#D44A86", "#C78A16",
+    "#0C8FA8", "#B84A39", "#4F5BD5", "#9A6324", "#A948B8", "#6B8E23",
 ]
 LEGACY_GRAY_COLOR = "#888780"  # 可删（2027-06-01 后可删）：旧 8 色调色板第 8 色中性灰，用于读取历史 colors.json 时自动迁出
 COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
@@ -92,15 +93,107 @@ def is_legacy_gray(val: object) -> bool:
     return isinstance(val, str) and val.strip().upper() == LEGACY_GRAY_COLOR
 
 
+def _vivid_hex_color(val: object) -> str | None:
+    """校验并返回合法的高饱和 6 位大写 #RRGGBB；非合法色值、历史旧灰或低饱和中性灰返回 None。"""
+    s = val.strip() if isinstance(val, str) else ""
+    if not COLOR_RE.fullmatch(s) or is_legacy_gray(s):
+        return None
+    r, g, b = int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)
+    if max(r, g, b) - min(r, g, b) < GRAY_CHROMA_MIN:
+        return None
+    return s.upper()
+
+
 def validate_project_color(val: object, field: str = "color") -> str:
     """校验项目顶层主色（monitor.toml 的 color）：须为合法 6 位 #RRGGBB 且非低饱和中性灰（中性灰保留给他人占用/外部任务）。"""
     s = str(val).strip() if isinstance(val, str) else ""
     if not COLOR_RE.fullmatch(s):
         raise ConfigError(f"项目颜色要写成 #rrggbb：{val!r}", field)
-    r, g, b = int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)
-    if max(r, g, b) - min(r, g, b) < GRAY_CHROMA_MIN:
+    vivid = _vivid_hex_color(s)
+    if not vivid:
         raise ConfigError(f"项目颜色 {s} 过于接近中性灰（中性灰保留给他人占用/外部任务），请改用饱和彩色", field)
-    return s.upper()
+    return vivid
+
+
+def resolve_person_colors(
+    base_people: Iterable[str],
+    visible_people: Iterable[str],
+    existing_colors: Mapping[str, Any] | None = None,
+    *,
+    aliases: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """全站唯一无碰撞人员配色表算法（#1251）：
+    - 先对与查看者无关的全组规范基线人名池做确定性两阶段分配：
+      1) 保留 existing_colors（如共享盘 disk.colors）中首个未冲突且非灰的合法高饱和颜色；若历史上有两人同色，后者迁至未用色；
+      2) 其余人按大小写不敏感字典序优先挑选 PALETTE 中未用色（12 人以内严格 0 碰撞；超 12 人选当前计数最少色）；
+    - aliases 可把账号名映射到绑定的规范人员名，使其共享同色且不双占槽位；
+    - 最终严格按 visible_people 白名单裁剪返回，绝不泄露任何不可见成员。"""
+    vis_set: set[str] = set()
+    for p in visible_people:
+        if isinstance(p, str):
+            s = p.strip()
+            if s:
+                vis_set.add(s)
+    if not vis_set:
+        return {}
+    alias_cf: dict[str, str] = {}
+    for k, v in (aliases or {}).items():
+        if isinstance(k, str) and isinstance(v, str):
+            ks, vs = k.strip(), v.strip()
+            if ks and vs:
+                alias_cf[ks.casefold()] = vs
+
+    def _canon_key(name: str) -> str:
+        return alias_cf.get(name.casefold(), name).casefold()
+
+    canon_pool: dict[str, str] = {}
+    for src in (base_people, vis_set):
+        cleaned = sorted({s for x in src if isinstance(x, str) and (s := x.strip())}, key=lambda n: (n.casefold(), n))
+        for s in cleaned:
+            c = alias_cf.get(s.casefold(), s)
+            canon_pool.setdefault(c.casefold(), c)
+
+    existing_by_cf: dict[str, str] = {}
+    if isinstance(existing_colors, Mapping):
+        items = sorted(
+            ((k.strip(), v) for k, v in existing_colors.items() if isinstance(k, str) and k.strip() and k.strip() != "公共"),
+            key=lambda kv: (kv[0].casefold(), kv[0]),
+        )
+        # 优先匹配规范名本身，其次再接受别名键的已有色
+        for is_alias_pass in (False, True):
+            for k, v in items:
+                col = _vivid_hex_color(v)
+                if not col:
+                    continue
+                kcf = k.casefold()
+                ccf = _canon_key(k)
+                if (kcf != ccf) != is_alias_pass:
+                    continue
+                existing_by_cf.setdefault(ccf, col)
+
+    ordered_cf = sorted(canon_pool.keys(), key=lambda cf: (cf, canon_pool[cf]))
+    canon_color: dict[str, str] = {}
+    used_colors: set[str] = set()
+    counts: dict[str, int] = {}
+    for cf in ordered_cf:
+        ec = existing_by_cf.get(cf)
+        if ec and ec not in used_colors:
+            canon_color[cf] = ec
+            used_colors.add(ec)
+            counts[ec] = counts.get(ec, 0) + 1
+    for cf in ordered_cf:
+        if cf in canon_color:
+            continue
+        free = [c for c in PALETTE if c not in used_colors]
+        picked = free[0] if free else min(PALETTE, key=lambda c: counts.get(c, 0))
+        canon_color[cf] = picked
+        used_colors.add(picked)
+        counts[picked] = counts.get(picked, 0) + 1
+
+    return {
+        v: canon_color[_canon_key(v)]
+        for v in sorted(vis_set, key=lambda n: (n.casefold(), n))
+    }
 
 
 def pick_color(

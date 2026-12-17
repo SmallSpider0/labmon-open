@@ -1578,7 +1578,8 @@ function poolHistUsageSvg(p, ser, st, adminView) {
       const vals = Array.isArray(m[met]) ? m[met] : [];
       const tot = Number(met === "cpu" ? m.cpu_h : m.gpu_h) || 0;
       if (tot <= 0 && !vals.some(v => v > 0)) return;
-      const col = m.other ? "var(--faint)" : poolMemColor(m.label || m.key, idx);
+      const lbl = m.label || m.key;
+      const col = m.other ? "var(--faint)" : (ser.person_colors?.[lbl] || ser.person_colors?.[m.key] || poolMemColor(lbl, idx));
       series.push({key: m.key, label: m.label || m.key, vals, tot, color: col, fill: col, hatch: !!m.other});
     });
   } else if (uObj.scope === "user") {
@@ -1602,7 +1603,7 @@ function poolHistUsageSvg(p, ser, st, adminView) {
         for (let i = 0; i < vals.length && i < len; i++) memSumVals[i] += Number(vals[i]) || 0;
         if (tot <= 0 && !vals.some(v => v > 0)) return;
         const lbl = String(m?.label || "其他成员");
-        const col = poolMemColor(lbl, idx);
+        const col = ser.person_colors?.[lbl] || poolMemColor(lbl, idx);
         series.push({key: `m:${idx}`, label: lbl, vals, tot, color: col, fill: col, hatch: false});
       });
       // others 已包含 members，仅将超出 members 之和的余量（未绑定或已退池历史）单独画出，绝不双算（#1187）

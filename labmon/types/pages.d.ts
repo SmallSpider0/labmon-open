@@ -1,9 +1,11 @@
 // 模板注入的全局值。登录页没有快照，项目页没有工作台登记表。
-import type {MeResp, OverviewSnap, ProjectSnap} from "./api";
+import type {MeResp, OverviewSnap, ProjectEvents, ProjectSnap} from "./api";
 
 declare global {
   let ME: MeResp | null;
-  let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs">> & Record<string, any>;
+  let D: Partial<Pick<OverviewSnap | ProjectSnap, "generated" | "hosts"> & Pick<OverviewSnap, "regs" | "person_colors">> & Record<string, any>;
+  let EV: ProjectEvents & Record<string, any>;
+  let OCC_FULL: {occ: any; days: number; gen: any; inflight: number; req: number; reqGen: any; prom: any; err: any; errGen: any; person_colors?: Readonly<Record<string, string>> | null};
 
   // 工作台脚本提供的自动刷新互斥状态与跨脚本共用助手，其他页面由 typeof 守卫。
   const SWB: Map<string, {timer?: number; post?: boolean}>;
@@ -39,6 +41,7 @@ declare global {
   function mb2g(x: any): string;
   function color(p: any): string;
   function hostDot(h: any): string;
+  function buildPersonColorFallback(names: Iterable<string>, existing?: Record<string, string> | null): Record<string, string>;
   function personColor(name: string, idx?: number): string;
   function otherPersonColor(x: any, fallback?: string): string;
   function otherProgSteps(j: any): [number, number] | null;
