@@ -267,6 +267,7 @@ function canOpenDrawer(r) {
   if (k === "logtail") return logTailVisible(logTailNorm(Object.fromEntries(new URLSearchParams(r.drw.id))));
   if (k === "kpi") return canOpenKpiDrawer(r.drw.id);
   if (k === "proj" || k === "arch" || k === "newproj" || k === "homecust" || k === "ext" || k === "host" || k === "help") return true;
+  if (k === "announce") return canAnnounceManage();
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
@@ -289,6 +290,7 @@ function drawer(r) {
     if (k.startsWith("colabgrab:") || CGRAB) colabGrabLeave();
     if (k.startsWith("logtail:") || WLT) logTailLeave();
     if (k === "arch:") archLeave();
+    if (k === "announce:" || ANN_DRW) announceLeave();
     pane.querySelector(".secret")?.remove();
     DKEY = null; DLAST = ""; DSTACK = [];
     hideTip(); helpTipClose();
@@ -312,8 +314,9 @@ function drawer(r) {
   if (!keepDraft && ((DKEY?.startsWith("colabgrab:") && (d.k !== "colabgrab" || DKEY !== key)) || (CGRAB && d.k !== "colabgrab"))) colabGrabLeave();
   if (!keepDraft && ((DKEY?.startsWith("logtail:") && (d.k !== "logtail" || DKEY !== key)) || (WLT && d.k !== "logtail"))) logTailLeave();
   if (!keepDraft && DKEY === "arch:" && d.k !== "arch") archLeave();
+  if (!keepDraft && (DKEY === "announce:" || ANN_DRW) && d.k !== "announce") announceLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colabedit" ? colabEditDrawer(d.id) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colabedit" ? colabEditDrawer(d.id) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
@@ -390,6 +393,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
   if ("adopt" in d && ADOPT) { ADOPT.sel[d.adopt] = t.checked; return render(false); }    // 接上卡的勾选
   if ("extf" in d) return extInput(t, "change");
+  if ("annf" in d) return announceInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
   if ("cedf" in d) return colabEditInput(t);
   if ("cedw" in d) return colabEditWeightInput(t, true);
@@ -427,6 +431,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.extf && e.target.type !== "checkbox") extInput(e.target, "input");
   if (e.target.dataset?.upickQ) userPickerSearch(e.target);
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
+  if (e.target.dataset?.annf && e.target.type !== "checkbox") announceInput(e.target, "input");
   if (e.target.dataset?.cedf && e.target.type !== "checkbox") colabEditInput(e.target);
   if (e.target.dataset?.cedw) colabEditWeightInput(e.target, false);
   if (e.target.dataset?.cgrabf) colabGrabInput(e.target);
@@ -496,6 +501,7 @@ document.addEventListener("toggle", e => {
   if (e.target.matches?.("details[data-aofold]")) { const k = e.target.dataset.aofold; if (k) AO_FOLDS[k] = e.target.open; }
   if (e.target.matches?.("details[data-grabhist]")) { if (GRAB.histOpen !== e.target.open) { GRAB.histOpen = e.target.open; render(false); } }
   if (e.target.matches?.("details[data-grabcfgfold]")) GRAB.cfgOpen = e.target.open;
+  if (e.target.id === "ann-adv" && ANN_DRW) ANN_DRW.form.advOpen = e.target.open;
   if (e.target.matches?.("details[data-gwadv]") && GWIZ) GWIZ.advOpen = e.target.open;
   if (e.target.matches?.("details[data-geadv]") && GRAB.edit) GRAB.edit.advOpen = e.target.open;
   if (e.target.matches?.("details.rk-more") && POP) POP.more = e.target.open;          // 弹窗里「细节」的开合（riskMore）
@@ -847,6 +853,10 @@ document.addEventListener("click", e => {
   if (pj) { if (!pj.disabled) pjAct(pj.dataset.pj, pj.dataset.p); return; }
   const arch = e.target.closest?.("[data-arch]");
   if (arch) { if (!arch.disabled) archAct(arch.dataset.arch, arch.dataset); return; }
+  const annTpl = e.target.closest?.("[data-ann-tpl]");
+  if (annTpl) { if (!annTpl.disabled) announceApplyTemplate(annTpl.dataset.annTpl); return; }
+  const annAct = e.target.closest?.("[data-ann-act]");
+  if (annAct) { if (!annAct.disabled) announceAct(annAct.dataset.annAct, annAct.dataset); return; }
   const cfb = e.target.closest?.("[data-cfb]");
   if (cfb) { if (!cfb.disabled) cfgAct(cfb.dataset.cfb, cfb.dataset.p); return; }
   const rgb = e.target.closest?.("[data-reg]");
@@ -1038,6 +1048,7 @@ async function poll(signal) {
   const myColab = JSON.stringify(D.my_colab ?? null), colabPools = JSON.stringify(D.colab_pools ?? null), avatars = JSON.stringify(D.avatars ?? null);
   const colabInvCnt = typeof D.colab_invitation_count === "number" ? D.colab_invitation_count : null;
   const repSum = JSON.stringify(D.reports_summary ?? null);
+  const annSnap = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]);
   let unchanged = false;
   try {
     const res = await etagFetch("overview.json", "overview.json", {signal});
@@ -1076,7 +1087,8 @@ async function poll(signal) {
   const nextInvCnt = typeof D.colab_invitation_count === "number" ? D.colab_invitation_count : null;
   const invChanged = nextInvCnt !== colabInvCnt;
   if (typeof colabSyncInvitationsFromSnap === "function") colabSyncInvitationsFromSnap(colabInvCnt);
-  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
+  const annChanged = JSON.stringify([D.announcements ?? null, D.announcements_all ?? null]) !== annSnap;
+  if (D.generated !== gen || JSON.stringify(D.archived) !== archived || JSON.stringify(D.my_colab ?? null) !== myColab || JSON.stringify(D.colab_pools ?? null) !== colabPools || invChanged || JSON.stringify(D.avatars ?? null) !== avatars || JSON.stringify(D.reports_summary ?? null) !== repSum || annChanged || OFFLINE !== was || ME !== me || PENDING) render(false);     // PENDING：上一次被挡住没画（选区放久了也照画，见 editing）
 }
 // fresh：刚改了配置或状态（保活守护、共享盘归属、预备续租），跳过两次立即采集的最短间隔，免得拿回改之前的快照
 async function collectNow(fresh) {
@@ -1096,6 +1108,7 @@ async function collectNow(fresh) {
     return poll(signal);
   });
 }
+announceBind(() => { if (setTop(topbar(route()))) tipCheck(); });
 if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);
 if (LIVE && fops().op?.active) pollOps();

@@ -4,6 +4,26 @@
 实现：账号、会话、令牌与作用域在 `labmon/users.py`；每条路由要什么权限只在 `serve.ROUTES` 里写，请求的身份和作用域经 `serve.Handler._allow` → `users.check` 核对，项目、主机与登记的对象权限经 `serve.Handler._own` 核对。
 路由的全表（带请求体）在 `labmon/serve.py` 文件头部注释；防跨站的那几样（`Host`、JSON 类型、`Sec-Fetch-Site`）见 [workbench.md「防跨站请求」](workbench.md#防跨站请求)，先于登录查。
 
+## 全站公告
+
+登录后用 `read` 读取。总览与独立项目页的 JSON、首屏数据都带 `announcements`，只有管理员另有 `announcements_all`。后者按创建时间倒序列出未撤下的全部手工公告，含定时和已到期项。系统公告由服务端实时合成，不进管理列表。
+
+| 方法与路径 | 请求与响应 |
+|---|---|
+| `GET /api/announcements` | 返回 `{announcements}`，管理员另有 `all`，对应页面的 `announcements_all` |
+| `POST /api/announcements` | 必填 `body`，可选 `level/title/starts_at/ends_at/scope/link/dismissible/notify` |
+| `POST /api/announcements/update` | `id` 加要修改的字段，保留创建人和创建时间，不接受 `notify` |
+| `POST /api/announcements/remove` | `{"id":"…"}`，立即撤下并取消待推送 |
+
+写入仅限内网主节点，要求管理员身份和 `admin` 作用域，成功返回 `{ok:true,id}`。字段错误 400、权限不足 403、公网写入或找不到手工公告 404、备用节点或状态文件损坏 409。公告保存在 `state_dir()/announcements.json`，到期自动从生效列表消失。
+
+- 正文 1–500 字，标题最多 80 字，均为纯文本。可选链接最多 2048 字，支持 `#/…`、单斜线开头的站内路径和 HTTP(S) 地址。范围默认为 `all`，也可填 `pool:<id>`（默认池为 `pool:pool`）或 `host:<id>`。限定范围仅该目标的可见用户和管理员可见。普通用户收不到 `by`。
+- 时间为 Unix 秒，`starts_at` 默认立即，生效区间为左闭右开。`info`（默认）和 `warn` 默认可关闭，`ends_at` 为空表示长期有效。`urgent` 强制不可关，必须设置到期，距开始最多 24 小时。
+- 生效列表含 `id/level/title/body/starts_at/ends_at/scope/link/created_at/dismissible/source`。按 `urgent > warn > info` 排序，同级系统优先，手工按创建时间倒序。`manual` 为手工公告。`maint` 和 `target_pause` 均为不可关的 `warn`，开始时间为空、创建时间为 0。维护随计划结束撤下，暂停随总览采集反映暂停或恢复，到期无须等待采集。系统横幅不带放行名单、原因或下达人。
+- 发布时 `notify:true` 按可见范围向账号推送，沿用 `project_alert` 通道与个人静音设置。即时推送间隔不足 60 秒返回 429，整次发布未写入。定时公告在生效后的主节点采集轮次按当时权限推送，每分钟最多一条，过期不补发。已交给通知通道的消息不重试。
+- `labmon announce add --level warn --body "共享盘清理" --starts +1h --duration 4h --scope pool:lab --notify`。可选 `--title`、`--link`。时长可选 `1h/4h/24h/3d`，与 `--ends` 互斥，时刻写法同 `--until`。`labmon announce ls [--all] [--json]` 查看，`labmon announce rm <id>` 撤下。
+- `status/check/wait` 的业务响应另带 `announcements`，不改 `data` 或退出码。CLI 将 `warn/urgent` 提示写到标准错误，在本机状态根目录 `announcement_seen.json` 按 ID 去重。`--json` 不提示也不记已读。
+
 ## 两个入口
 
 | 入口 | 怎么开 | 绑在哪 | 能做的 |

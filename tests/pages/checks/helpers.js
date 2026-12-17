@@ -9,7 +9,7 @@ const ROUTES = [
   "#/", "#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab", "#/pool", "#/disk", "#/people", "#/host/srv-a", "#/host/srv-b", "#/host/没有的主机", "#/log", "#/log?host=srv-a&cat=op&q=x",
   "#/hosts/scm/srv/srv-a", "#/hosts/scm/srv/srv-b", "#/hosts/scm/srv/srv-d", "#/hosts/scm/srv/srv-e", "#/hosts/scm/srv/srv-g", "#/hosts/scm/srv/gone",
   "#/people/OWNER", "#/people/ME", "#/people/NEWBIE", "#/people/GONE", "#/people/+", "#/hosts/scm/new/pool-public", "#/hosts/scm/auto", "#/hosts/scm/auto",
-  "#/hosts/scm/srv/srv-h", "#/hosts/scm/renew", "#/hosts/scm/renew/srv-d", "#/p/proj-a", "#/p/proj-a/manage", "#/p/proj-b/manage", "#/p/没有的项目/manage", "#/archived", "#/project/new", "#/ext/new",
+  "#/hosts/scm/srv/srv-h", "#/hosts/scm/renew", "#/hosts/scm/renew/srv-d", "#/p/proj-a", "#/p/proj-a/manage", "#/p/proj-b/manage", "#/p/没有的项目/manage", "#/archived", "#/announcements", "#/project/new", "#/ext/new",
   "#/kpi/compute", "#/kpi/work", "#/kpi/lease", "#/kpi/alerts",
 ];
 const TABS = ["done", "events", "ovr", "queues", "deps", "lw", "log"];

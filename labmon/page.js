@@ -2758,6 +2758,7 @@ function render() {
   }
   const lanes = D.lanes.length > 0, tables = MORPH_OK ? new Map() : null;
   patchSections(app, {
+    ann: EMBED ? "" : announceBannerHtml(D.announcements, {snap: D, inProjectPage: true}),
     top: topline(),
     kpi: chartSection("", kpis),
     tl: lanes ? timelineCard() : "",
@@ -3114,7 +3115,7 @@ function ensureEvents() {
 }
 async function poll(signal) {
   if (!frameVisible()) return;
-  const was = OFFLINE, gen = NOW;
+  const was = OFFLINE, gen = NOW, annSnap = JSON.stringify(D?.announcements ?? null);
   let unchanged = false;
   try {
     const res = await etagFetch("snapshot.json", "snapshot.json", {signal});
@@ -3125,8 +3126,9 @@ async function poll(signal) {
   } catch (e) { if (signal?.aborted) return; OFFLINE = pollNet(e, poll); }
   if (NOW !== gen || OFFLINE !== was) tellTop();
   const hasNew = !unchanged && NOW !== gen;
+  const annChanged = !unchanged && JSON.stringify(D?.announcements ?? null) !== annSnap;
   const evMiss = !EVOK && !OFFLINE;                  // 上次事件没取到、这次连上了：补取
-  if (!TL.d && (hasNew || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000)) redraw();
+  if (!TL.d && (hasNew || annChanged || OFFLINE !== was || PENDING || Date.now() - lastDraw > 60000)) redraw();
   // 异步刷新 events.json，到达后仅局部 drawTimeline()，不再串行 await 阻塞快照 UI 更新（#519）
   // 立即采集完成时，即使快照返回 304，时间线也可能有新事件。
   if (signal) etagClear("events.json");
@@ -3139,6 +3141,7 @@ function collectNow(fresh) {
 // 嵌在看板里：看板顶栏显示这里的更新时间、采集中与连不上的提示（经 embedState 取），立即采集也由看板调 collectNow
 function embedState() { return {now: NOW, offline: OFFLINE, busy: BUSY}; }
 function tellTop() { if (EMBED) try { parent.frameChanged?.(); } catch (e) {} }
+announceBind(() => rerender());
 function first() { render(); window.scrollTo(0, SS.get("scroll", 0)); tellTop(); }
 if (LIVE) { first(); POLL_CTL = visPoll(poll, 15000, frameVisible); loadEvents().then(onEventsLoaded); }      // 首屏同步渲染不等待 events.json（存储已在快照 storage 中，#509），到达后仅局部重绘时间线
 else { first(); setTimeout(() => { saveView(); location.reload(); }, (D?.refresh || 60) * 1000); }

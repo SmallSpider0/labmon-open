@@ -145,7 +145,7 @@ class AsyncCollectTest(MediumTest):
         key = "/p/demo/snapshot.json"
         code, headers, body = _http_req(self.port, key, tok=self.owner)
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body), self.proj.snapshot())
+        self.assertEqual(json.loads(body), {**self.proj.snapshot(), "announcements": []})
         code, _, body = _http_req(self.port, key, tok=self.owner, headers={"If-None-Match": headers["etag"]})
         self.assertEqual((code, body), (304, b""))
 

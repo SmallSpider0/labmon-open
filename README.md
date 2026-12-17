@@ -66,6 +66,9 @@ labmon update                           # 从看板下载当前版本并更新�
 labmon login                            # 登录并为本机签发项目令牌。--admin 申请 1 小时的管理员令牌
 labmon check   -c monitor.toml [--probe]   # 看板校验配置并输出紧凑摘要（--probe 打印完整探针规格 JSON）
 labmon status | disk | records          # 分别查项目进度、磁盘和记录。加 --json 输出原始数据
+labmon announce ls [--all] [--json]    # 默认看生效公告，管理员加 --all 看全部手工公告
+labmon announce add --level warn --body "今晚清理共享盘" --duration 4h --scope pool:lab  # 内网管理员
+labmon announce rm <id>                 # 内网管理员提前撤下手工公告
 labmon collect -c monitor.toml          # 命令行等待采集结果。网页「立即采集」在后台运行，完成后自动刷新
 labmon render  -c monitor.toml          # 看板那台机器上：只用上次的 snapshot.json 重新渲染页面（改页面时用）
 labmon project list [--json]           # 查工作台可见项目的 ID、标题、归属和状态，含已归档项目
@@ -143,6 +146,7 @@ labmon/users.py         看板的账号、会话与令牌：口令哈希、登�
 labmon/deploy.py        看板服务收部署（快进只放 main 的 checkout、按改动等平台操作做完再重启）、在跑哪个提交；部署脚本与它共用的判断（is_doc、日志 Traceback）
 labmon/service.py       用 launchd（macOS）或 systemd（Linux）托管 serve（service install）；服务日志的一行 log；系统通知 notify（macOS 弹窗、推到手机）
 labmon/push.py          推到手机（Bark、ntfy）：读推送配置、个人地址白名单校验、推一条；只用标准库，TX 上的看门狗拷它用
+labmon/announcements.py 手工公告、维护与暂停横幅、定时推送和命令行提示（见 docs/api.md）
 labmon/maint.py         看板服务的计划维护（labmon server maint）：/healthz、体检与总览小卡读它
 labmon/projects.py      项目的登记（状态根的 projects/<id>/：配置、done_when 的文件、输出目录；推 put_config、取 get_config、页面上改 set_config）与归档、恢复
 labmon/projsync.py      项目目录里的 monitor.toml 与看板上那份同步：labmon project push|pull、labmon wait 每轮的 sync

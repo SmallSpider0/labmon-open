@@ -89,6 +89,7 @@ from . import fleetops as FO
 from . import fleetview as FV
 from . import lease
 from . import maint as MT
+from . import announcements as AN, util
 from . import projects as PJ
 from . import projsync as PS
 from . import service as S
@@ -626,14 +627,14 @@ def cmd_secret(argv: list[str]) -> int:
     return 0
 
 
-def parse_until(s: str | None) -> float | None:
+def parse_until(s: str | None, *, base: float | None = None) -> float | None:
     """命令行写的到期时刻（借用的约定、临时指令的到期）：MM-DD（当天结束）、MM-DD HH:MM、YYYY-MM-DD[ HH:MM]、今天 / 明天 / 后天 HH:MM、
     只写 HH:MM（今天；以上经 config.parse_time，不写年份的早于现在半年以上才算明年：12 月底写 01-05）、+30m、+3h、+2d。已经过去的拒绝。"""
     if not s:
         return None
     s = s.strip()
     m = re.fullmatch(r"\+(\d+(?:\.\d+)?)([mhd])", s)
-    ts = time.time() + float(m[1]) * {"m": 60, "h": 3600, "d": 86400}[m[2]] if m else parse_time(s, future=True, rel=True)
+    ts = (time.time() if base is None else base) + float(m[1]) * {"m": 60, "h": 3600, "d": 86400}[m[2]] if m else parse_time(s, future=True, rel=True)
     if ts is None:
         raise SystemExit(f"[labmon] 看不懂到期时间：{s}（用 11-10、11-10 18:00、明天 18:00、+30m、+3h 或 +2d）")
     try:
@@ -886,6 +887,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
                 client._LAST_SERVER = None
                 res = client.call("POST", "/api/wait", {"project": b["id"], "jobs": jobs or [], "watch": watch, "hold": 0 if first else HOLD_MAX,
                                                         "extra": extra, "rid": rid, "session": sess, "wid": wid, "take": take}, timeout=HOLD_MAX + 20, patience=0, idem=True)
+                AN.hint(res)
                 wait_srv = client._LAST_SERVER
         except client.Failed as e:
             if e.code == client.CLIENT_OUTDATED:
@@ -981,6 +983,7 @@ def cmd_check(cfg_path: str, probe: bool = False) -> int:
         except client.Unreachable as e:
             print(f"[labmon] {e}", file=sys.stderr)
             return 2
+        AN.hint(r)
         sys.stdout.write(r.get("out") or "")
         try:
             print(f"[labmon] {PS.say(PS.status(cfg_path), cfg_path)}")
@@ -1280,6 +1283,56 @@ def cmd_colab(argv: list[str]) -> int:
             max_probe_fails=a.max_probe_fails,
         )
     return 2
+
+
+def cmd_announce(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon announce", description="查看或管理全站公告")
+    subs = ap.add_subparsers(dest="action", required=True)
+    add = subs.add_parser("add", help="发布手工公告")
+    add.add_argument("--level", choices=AN.LEVELS, default="info")
+    add.add_argument("--body", required=True)
+    add.add_argument("--title", default="")
+    add.add_argument("--scope", default="all")
+    add.add_argument("--link", default="")
+    add.add_argument("--notify", action="store_true")
+    add.add_argument("--starts")
+    end = add.add_mutually_exclusive_group()
+    end.add_argument("--ends")
+    end.add_argument("--duration", choices=("1h", "4h", "24h", "3d"))
+    ls = subs.add_parser("ls", help="查看当前公告")
+    ls.add_argument("--all", action="store_true", help="管理员查看全部手工公告")
+    ls.add_argument("--json", action="store_true")
+    subs.add_parser("rm", help="撤下手工公告").add_argument("id")
+    a = ap.parse_args(argv)
+    path = "/api/announcements"
+    if a.action == "ls":
+        result = _call("GET", path, admin=a.all)
+        if isinstance(result, int):
+            return result
+        if a.all and "all" not in result:
+            print("[labmon] 只有管理员能查看全部公告", file=sys.stderr)
+            return 3
+        rows = result["all" if a.all else "announcements"]
+        if a.json:
+            print(json.dumps(rows, ensure_ascii=False))
+        else:
+            for row in rows:
+                since = fmt_time(row["starts_at"]) if row.get("starts_at") is not None else "生效中"
+                until = fmt_time(row["ends_at"]) if row.get("ends_at") is not None else "长期"
+                print(row["id"], row["level"], row["scope"], f"{since} 至 {until}", row["title"], row["body"], row.get("link") or "")
+        return 0
+    if a.action == "rm":
+        result = _call("POST", path + "/remove", {"id": a.id}, admin=True)
+    else:
+        start = parse_until(a.starts) or util.now()
+        until = parse_until("+" + a.duration, base=start) if a.duration else parse_until(a.ends)
+        body = dict(level=a.level, title=a.title, body=a.body, starts_at=start, ends_at=until,
+                    scope=a.scope, link=a.link, notify=a.notify)
+        result = _call("POST", path, body, admin=True)
+    if isinstance(result, int):
+        return result
+    print(result["id"])
+    return 0
 
 
 def cmd_read(argv: list[str]) -> int:
@@ -1617,8 +1670,8 @@ def _main_parser() -> argparse.ArgumentParser:
     ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help="显示当前客户端版本并退出")
     # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
     ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "pool", "project", "fleet", "notify", "tell", "hostcheck", *OVR, "borrow", "user",
-                                    "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", *READS],
-                    help="见下面的用法；pool / pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
+                                    "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", "announce", *READS],
+                    help="见下面的用法；pool / pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / announce / status / disk / records 各有自己的 --help")
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
                                                "archive", "push", "pull"],
                     help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
@@ -1812,6 +1865,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument("--id", required=True, help="labmon wait 或 worker status 提示的预约 id")
         a = ap.parse_args(argv[1:])
         return client.run("POST", f"/api/override/crash-hold/{a.action}", {"target": a.target, "hosts": [a.host], "id": a.id}, ap=ap)
+    if argv[:1] == ["announce"]:
+        return cmd_announce(argv[1:])
     if argv[:1] and argv[0] in OVR:
         return cmd_override(argv)
     if argv[:2] == ["project", "list"]:

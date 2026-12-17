@@ -19,6 +19,8 @@
     GET  /login             登录页（不要登录；已登录的直接回 next）
     GET  /healthz           探活（不要登录，#165）：只回 {ok, primary, last_collect, maint_until}，给 TX 的看门狗
     POST /api/login {"name", "password"}、/api/setup {"name", "code", "password"}（用设置码设口令）、/api/logout：成功种、清会话 Cookie
+    GET  /api/announcements 当前可见公告，管理员另有全部手工公告
+    POST /api/announcements 发布；/update 修改、/remove 撤下（内网管理员，主节点）
     GET  /api/me            我是谁：名字、角色、作用域、入口、能不能做平台操作（ops）与写操作（write）；浏览器会话另有自己的会话与令牌
     POST /api/password {"old", "new"}、/api/tokens/add {"name", "scopes", "never_expire"?}（回原文，只这一次）、/api/revoke {"id"}（自己的会话或令牌）：只认浏览器会话
     GET  /api/users、POST /api/users/add {"name", "person", "admin", "ssh_setup"?}（person 是已登记的组内人员；回设置码）、role {"name", "admin"}、
@@ -132,6 +134,7 @@ from . import hostcheck as HC
 from . import lan as L
 from . import lease as LS
 from . import link as LK
+from . import announcements as AN
 from . import maint as MT
 from . import colabpool as CLP
 from . import drive_oauth as DO
@@ -305,6 +308,7 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
     lkey = (str(sd), str(hf), who.name, who.role)
     ver = (
         snap_sig,
+        AN.cache_sig(),
         file_sig(hf),
         file_sig(U.path()),
         file_sig(PJ._file()),
@@ -427,6 +431,8 @@ def _proj_snap_entry(
         return None
     v_sig = CLP.viewer_pools_sig(viewer) if viewer is not None else ()
     full_sig: tuple[Any, ...] = (psig, v_sig)
+    if viewer is not None:
+        full_sig += (_vis_cache_parts(viewer), AN.cache_sig())
     pkey = f"{f}::{(viewer.name, viewer.role) if viewer is not None else '*'}"
     hit = _lru_get(_PROJ_SNAP_CACHE, pkey)
     if hit is not None and hit[0] == full_sig:
@@ -443,6 +449,8 @@ def _proj_snap_entry(
         if isinstance(parsed, dict):
             if viewer is not None:
                 parsed = CLP.filter_project_snapshot_for_viewer(parsed, viewer)
+                parsed.pop("announcements_all", None)
+                parsed.update(AN.announcements_view(viewer, _now()))
                 out_raw = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             snap_title = parsed.get("title") or None
             hosts = tuple(str(h["id"]) for h in parsed.get("hosts", []) if isinstance(h, dict) and h.get("id"))
@@ -918,6 +926,10 @@ class Overview(_Collector):
                             snap=snap, user_groups=snap.get("user_notice_groups") or {})
             for msg in snap["notices"] + auto_msgs + O.relaunch(snap):   # 容器重启后自动拉起 worker（主机清单 worker = "auto"）
                 log("全局页：" + msg)
+            try:
+                AN.push_due()
+            except (ConfigError, OSError):
+                log("定时公告推送未完成，请检查公告文件和主备状态")
             trouble("工作台", None)
         except Exception:  # noqa: BLE001 — 服务不因一次采集出错退出
             trouble("工作台", traceback.format_exc())
@@ -3413,7 +3425,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         if what == "status":
             raw_snap = snapshot()
-            return self._json(200, A.status(pid, U.view(who, raw_snap), viewer=who.name, raw_glob=raw_snap))
+            view = U.view(who, raw_snap)
+            result = A.status(pid, view, viewer=who.name, raw_glob=raw_snap)
+            return self._json(200, {**result, **A.announcement_fields(who, view or None)})
         if what == "disk":
             return self._json(200, A.disk(pid))
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -4094,6 +4108,15 @@ class Handler(BaseHTTPRequestHandler):
         log(f"部署通知（{who.name}）：{out['msg']}")
         return self._json(200, out)
 
+    def _get_announcements(self, who: U.Ident, path: str) -> None:
+        data = AN.announcements_view(who, _now())
+        if "announcements_all" in data:
+            data["all"] = data.pop("announcements_all")
+        return self._json(200, data)
+
+    def _api_announcements(self, act: str, body: dict, who: U.Ident) -> None:
+        return self._json(200, AN.change(who, act.partition("/")[2] or "add", body))
+
     def _api_admin_tell(self, act: str, body: dict, who: U.Ident) -> None:
         LS.need("向实验会话发送提醒")
         project = body.get("project")
@@ -4511,7 +4534,7 @@ class Handler(BaseHTTPRequestHandler):
             extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
             b_urls = self._board_urls_info()
             pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}
-            self._json(200, {**res, "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill})
+            self._json(200, {**res, **A.announcement_fields(who), "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill})
             self.wfile.flush()
 
         try:
@@ -4542,7 +4565,7 @@ class Handler(BaseHTTPRequestHandler):
         may = lambda hid: U.may_host(who, hid)
         running = DP.RUNNING["commit"]
         extra_skill = {"skill_changes": changes} if (changes := self._client_skill_changes(running)) else {}
-        return self._json(200, {**A.check(unquote(m[1]), _str_field(body, "text"), may, probe=bool(body.get("probe"))), "commit": running, **extra_skill})   # 在跑的提交：命令行与自己的不同时提示 labmon update（#167）
+        return self._json(200, {**A.announcement_fields(who), **A.check(unquote(m[1]), _str_field(body, "text"), may, probe=bool(body.get("probe"))), "commit": running, **extra_skill})   # 在跑的提交：命令行与自己的不同时提示 labmon update（#167）
 
     def _api_worker(self, act: str, body: dict, who: U.Ident) -> None:
         sub = act[len("worker/"):]
@@ -5495,6 +5518,8 @@ ROUTES = [
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True, handler="_get_admin_backup"),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_api_admin_deploy"),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口
     _R("POST", r"/api/deploy/tell", "deploy", admin=True, lan=True, handler="_api_deploy_tell"),   # 部署验收通过后经 records.tell 通知活跃实验会话（#275）
+    _R("GET", r"/api/announcements", "read", handler="_get_announcements"),
+    _R("POST", r"/api/announcements(?:/update|/remove)?", "admin", admin=True, lan=True, handler="_api_announcements"),
     _R("POST", r"/api/admin/tell", "admin", admin=True, handler="_api_admin_tell"),                # 管理员定向提醒指定项目的实验会话（#1196）
     _R("POST", r"/api/worker/start", ("deploy", "project", U.ACCOUNT), own="worker_ctrl", handler="_api_worker"),  # 拉起 worker（#483）：管理员限内网+deploy，普通用户限本人名下外部主机（不限入口）
     # 命令行（#162，api.py）：会改整台主机、借卡、改主机清单在用不在用的要 admin 令牌（实验会话的 project 令牌做不了，交给用户）；本人外部主机可自助启停限流（#483）

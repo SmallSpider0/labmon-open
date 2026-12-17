@@ -808,6 +808,17 @@ def overview_evil() -> dict:
                    "bad": None, "home": "/data/" + BAD, "say": "主是 " + BAD}          # 备用（服务租约，#163）：各页顶上的横幅
     d["pool"]["pools"][0].update(label="池" + BAD, members=["员" + BAD])
     d["pool"]["pools"][0]["hosts"][0]["label"] = "机" + BAD
+    evil_ann = {
+        "id": "ann-" + BAD, "by": "人" + BAD, "created_at": NOW - 60, "starts_at": NOW - 60, "ends_at": NOW + H,
+        "level": "warn", "title": "题" + BAD, "body": "文" + BAD, "link": "javascript:alert(1)//" + BAD,
+        "scope": "host:srv-a", "dismissible": True,
+    }
+    d["announcements"] = [
+        {**evil_ann, "source": "manual"},
+        {"id": "maint:all:" + BAD, "source": "maint", "level": "warn", "title": "维" + BAD, "body": "护" + BAD,
+         "starts_at": None, "ends_at": NOW + H, "scope": "all", "link": "", "created_at": 0, "dismissible": False},
+    ]
+    d["announcements_all"] = [evil_ann]
     return d
 
 
@@ -1026,6 +1037,11 @@ def project_evil() -> dict:
     d["storage"]["dirs"][0]["name"] = "目录" + BAD
     d["storage"]["roots"] = ["/data/share/" + BAD]
     d["storage"]["jobs"][0].update(name="写" + BAD, top=[["顶" + BAD, 6.9e9]])
+    d["announcements"] = [{
+        "id": "ann-" + BAD, "source": "manual", "created_at": NOW - 60, "starts_at": NOW - 60, "ends_at": NOW + H,
+        "level": "urgent", "title": "急" + BAD, "body": "告" + BAD, "link": "javascript:alert(1)//" + BAD,
+        "scope": "all", "dismissible": False,
+    }]
     return d
 
 
@@ -3971,6 +3987,40 @@ def project_events_member_colors():
     return ev
 
 
+def overview_announcements() -> dict:
+    """#1291：全站公告多级别横幅、系统暂停联动与三态管理抽屉离线合成快照。"""
+    d = copy.deepcopy(overview())
+    d["target_pause"] = {"pool": {"scope": "pool", "target": "pool", "until": None, "reason": "池维护排空", "by": "boss", "allow_projects": ["proj-a"]}}
+    d["announcements"] = [
+        {"id": "ann-u1", "source": "manual", "by": "boss", "created_at": NOW - 120, "starts_at": NOW - 120, "ends_at": NOW + 4 * H,
+         "level": "urgent", "title": "机房电力检修", "body": "今晚 22:00 起机房短时切换供电，请提前保存断点。", "link": "#/hosts", "scope": "all", "dismissible": False},
+        {"id": "target_pause:pool:pool:None", "source": "target_pause", "created_at": 0, "starts_at": None, "ends_at": None,
+         "level": "warn", "title": "算力池暂停", "body": "pool 已暂停放行新任务，获准项目除外。", "link": "", "scope": "pool:pool", "dismissible": False},
+        {"id": "ann-w1", "source": "manual", "by": "boss", "created_at": NOW - 300, "starts_at": NOW - 300, "ends_at": NOW + 24 * H,
+         "level": "warn", "title": "共享盘清理", "body": "请移走不再使用的临时数据目录。", "link": "#/disk", "scope": "pool:pool", "dismissible": True},
+        {"id": "ann-i1", "source": "manual", "by": "boss", "created_at": NOW - 600, "starts_at": NOW - 600, "ends_at": None,
+         "level": "info", "title": "新功能通知", "body": "全站公告与四档浅深外观已上线，使用方法见帮助。", "link": "#/help", "scope": "all", "dismissible": True},
+    ]
+    d["announcements_all"] = [
+        {k: v for k, v in d["announcements"][0].items() if k != "source"},
+        {"id": "ann-s1", "by": "boss", "created_at": NOW - 180, "starts_at": NOW + 2 * H, "ends_at": NOW + 6 * H,
+         "level": "warn", "title": "计划维护预告", "body": "看板将短暂重启升级，不影响在跑实验。", "link": "", "scope": "all", "dismissible": True},
+        {k: v for k, v in d["announcements"][2].items() if k != "source"},
+        {k: v for k, v in d["announcements"][3].items() if k != "source"},
+        {"id": "ann-e1", "by": "boss", "created_at": NOW - 12 * H, "starts_at": NOW - 8 * H, "ends_at": NOW - 2 * H,
+         "level": "info", "title": "昨日维护已完成", "body": "服务已恢复正常采集。", "link": "", "scope": "all", "dismissible": True},
+    ]
+    return d
+
+
+def project_announcements() -> dict:
+    """#1291：独立项目页同步展示顶栏公告横幅合成快照。"""
+    d = copy.deepcopy(project())
+    ov = overview_announcements()
+    d["announcements"] = [{k: v for k, v in r.items() if k != "by"} for r in ov["announcements"]]
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -3982,4 +4032,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,
-         "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors}
+         "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors,
+         "overview_announcements": overview_announcements, "project_announcements": project_announcements}

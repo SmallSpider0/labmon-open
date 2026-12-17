@@ -404,6 +404,9 @@ def run(method: str, path: str, body: dict[str, Any] | None = None, *, admin: bo
         return 2
     if r.get("usage") and ap is not None:
         ap.error(r["usage"])
+    if not as_json and r.get("announcements"):
+        from .announcements import hint
+        hint(r)
     sys.stdout.write(json.dumps(r.get("data"), ensure_ascii=False, indent=1) + "\n" if as_json else r.get("out") or "")
     sys.stdout.flush()
     sys.stderr.write(r.get("err") or "")
