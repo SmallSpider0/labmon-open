@@ -369,6 +369,9 @@ class PoolFlow(MediumTest):
         self.assertFalse(self.exchange(dict(job, state="ready", cwd_rel=".")))
         self.assertFalse(self.transaction(lambda conn, g, c: DP.valid_start(conn, self.pid, c)))
 
+        self.transaction(lambda conn, g, c: sync.inspect_delivery(conn, self.pid, c, self.now))
+        self.assert_cancelled(job)
+
     def report(self, job, **fields):
         pl = {k: job[k] for k in G.IDENTITY}
         pl.update(guard_version=1, sync_protocol=1, **fields)
@@ -394,12 +397,87 @@ class PoolFlow(MediumTest):
         self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "warm_idle")
         self.assertEqual(self.result_state(job), "not_started")
 
+        self.reserve("clone")
+        self.assertEqual(self.exchange()[0]["previous_gen"], job["lease_gen"])
+
+    def test_budget_before_start(self):
+        from labmon.colab_pool import budgets
+        self.reserve()
+        job, = self.exchange()
+        cand = dict(job, host_id=self.name, max_cu=1, est_cu=1)
+        _, gen, _ = budgets._claim_budget_stop(cand, self.now)
+        self.assertEqual(gen, 0)
+        self.assert_cancelled(job)
+        self.assertEqual(self.result_state(job), "not_started")
+
+    def cancel_on_vm(self, cancel):
+        from labmon import colab_relay, labmon_ephemeral
+        from labmon.colab_auto_sync import AutoSync
+        from labmon.colab_host import ColabHostDaemon
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "guard" / cancel["instance_id"]
+        root.mkdir(parents=True)
+        script = root / "guard.py"
+        script.write_bytes(Path(G.__file__).read_bytes())
+        prev = dict(instance_id=cancel["instance_id"], vm_launch_op_id=cancel["vm_launch_op_id"],
+                    lease_gen=cancel["previous_gen"], lease_id="prev", attempt_id="prev", guard_version=1,
+                    cleaned=True, guard_state="idle", compute_state="ended")
+        G.publish_guard_state(root, prev)
+        old = dict(prev, prepare=cancel["attempt_id"], next_gen=cancel["lease_gen"])
+        origin = time.monotonic() - 20
+        self.assertTrue(G.update_control(root, old, origin+10))
+        local = dict(instance_id=prev["instance_id"], launch_op_id=prev["vm_launch_op_id"])
+        host = SimpleNamespace(colab_bin="", runner=None, colab_config=None, sleep=None)
+        host.state = SimpleNamespace(managed_sessions=lambda: {self.name: local},
+                                     note_managed_session=lambda name, fields: local.update(fields))
+        host._vm_status = ColabHostDaemon._vm_status.__get__(host)
+        engine = AutoSync(host)
+        self.addCleanup(engine.pool.shutdown)
+        def remote(runner, binary, entry, args, **kwargs):
+            self.assertEqual(entry, "guard_status")
+            return labmon_ephemeral.guard_status(args)
+        with patch.object(labmon_ephemeral, "_guard_script", return_value=str(script)), \
+                patch.object(colab_relay, "exec_remote", side_effect=remote):
+            engine.step(cancel)
+            engine.step(cancel)
+        self.assertTrue(G.update_control(root, dict(old, prepare="next"), origin+20))
+        return engine.receipts()[0]
+
+    def assert_cancelled(self, job):
+        self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "reconcile_hold")
+        self.hb["drive_sync_ready"] = False
+        cancel, = self.exchange()
+        self.assertEqual(cancel["drive_stage"], "cancel_prepare")
+        self.assertEqual(cancel["attempt_id"], job["attempt_id"])
+        self.assertNotIn("folder_id", cancel)
+        self.hb["sessions_ambiguous"] = True
+        self.assertFalse(self.exchange())
+        self.hb["sessions_ambiguous"] = False
+        self.assertEqual(self.exchange(), [cancel])
+        ack = self.cancel_on_vm(cancel)
+        self.assertEqual(ack["state"], "prepare_cancelled")
+        self.assertEqual(self.exchange(dict(ack, lease_id="stale")), [cancel])
+        self.assertFalse(self.exchange(ack))
+        self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "warm_idle")
+        self.hb["drive_sync_ready"] = True
+
     def test_rejected_before_execution(self):
         res, job = self.prepared()
         leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now,
             dispatch_fn=lambda *a, **kw: dict(ok=False, rc=2, data=dict(unexecuted=True)))
-        self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "warm_idle")
+        self.assert_cancelled(job)
         self.assertEqual(self.result_state(job), "not_started")
+        self.reserve("clone")
+        self.assertEqual(self.exchange()[0]["previous_gen"], job["previous_gen"])
+
+    def test_invalid_input_reuse(self):
+        self.reserve()
+        job, = self.exchange()
+        self.exchange(dict(job, state="invalid_input"))
+        self.transaction(lambda conn, g, c: sync.inspect_delivery(conn, self.pid, c, self.now))
+        self.assert_cancelled(job)
+        self.now += 10
+        self.reserve("clone")
+        self.assertEqual(self.exchange()[0]["remaining_s"], 300)
 
     def test_missing_start_proof(self):
         _, job = self.prepared()
@@ -603,11 +681,12 @@ class PoolFlow(MediumTest):
 
     def test_stop_before_start(self):
         self.reserve()
+        job, = self.exchange()
         result = CLP.queue_kill(self.member, self.proj, self.pid, "train", t=self.now,
                                 dispatch_fn=lambda *a: self.fail("不能重置上一单"))
         self.assertTrue(result["confirmed"])
         self.assertEqual(result["status"], "killed")
-        self.assertFalse(self.exchange())
+        self.assert_cancelled(job)
 
     def test_heartbeat(self):
         self.reserve(hot=False)
@@ -631,11 +710,13 @@ class PoolFlow(MediumTest):
             self.now += 301
             def invalidate(conn, grab, card):
                 self.assertTrue(sync.inspect_delivery(conn, self.pid, card, self.now))
-                self.assertEqual(card["state"], "warm_idle")
+                self.assertEqual(card["state"], "reconcile_hold" if hot else "warm_idle")
                 self.assertFalse(grab["pending_outbox"])
                 row = conn.execute("SELECT status FROM colab_jobs WHERE job_id=?", (job["job_id"],)).fetchone()
                 self.assertEqual(row[0], "failed")
             self.transaction(invalidate)
+            if hot:
+                self.assert_cancelled(job)
             AG.provider_record_heartbeat(self.pid, dict(self.hb, sample_id="恢复"), provider_id="p1", t=self.now)
 
     def test_timeout_rescue(self):
@@ -771,9 +852,54 @@ class ManagedSession(MediumTest):
         self.end(7)
         self.assertEqual(self.actions, ["prepare", "push_ckpt", "push_ckpt", "push_out"])
 
+    def test_cancel_guard(self):
+        import fcntl
+        prev = dict(instance_id="vm", vm_launch_op_id="launch", lease_gen=2, lease_id="prev", attempt_id="att-0",
+                    cleaned=True, guard_state="idle", compute_state="ended")
+        G.publish_guard_state(self.guard, prev)
+        self.host.state.note_managed_session(self.name, dict(launch_op_id="launch", instance_id="vm"))
+        old = dict(prev, prepare="att-1", next_gen=3)
+        new = dict(old, prepare="att-2")
+        self.assertTrue(G.update_control(self.guard, old, 10))
+        self.assertFalse(G.update_control(self.guard, new, 20))
+        self.assertFalse(G.update_control(self.guard, new, 320))
+        self.job.update(previous_gen=2, lease_gen=3, drive_stage="cancel_prepare")
+        with patch.object(self.host, "_vm_status", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+            self.step()
+        self.assertFalse(self.engine.receipts())
+        with (self.root / "drive-vm.lock").open("a", encoding="utf-8") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            self.step()
+            self.assertFalse(self.engine.receipts())
+            self.assertEqual(G.read_guard_state(self.guard)["prepare"], "att-1")
+        self.restart()
+        self.step()
+        self.assertEqual(self.engine.receipts()[0]["state"], "prepare_cancelled")
+        self.assertFalse(G.update_control(self.guard, old, 20))
+        self.assertTrue(G.update_control(self.guard, new, 20))
+        self.step()
+        self.assertEqual(G.read_guard_state(self.guard)["prepare"], "att-2")
+        self.assertFalse(G.update_control(self.guard, dict(old, prepare="att-3"), 21))
+
+    def test_bound_prepare(self):
+        state = dict(instance_id="vm", vm_launch_op_id="launch", lease_gen=2, lease_id="prev", attempt_id="att-0",
+                     cleaned=True, guard_state="idle", compute_state="ended")
+        G.publish_guard_state(self.guard, state)
+        self.assertTrue(G.update_control(self.guard, dict(state, prepare="att-1", next_gen=3), 10))
+        state = G.read_guard_state(self.guard)
+        G._bind(state, dict(self.job, lease_gen=3, ckpt_dir="ckpt"), 11)
+        self.assertNotIn("prepare", state)
+        self.assertNotIn("prepare_until", state)
+        G.publish_guard_state(self.guard, state)
+        cancel = dict(state, drive_action="cancel_prepare", cancel_attempt_id="att-1", next_gen=4)
+        self.assertFalse(G.update_control(self.guard, cancel, 12))
+        state.update(cleaned=True, guard_state="idle", compute_state="ended")
+        G.publish_guard_state(self.guard, state)
+        self.assertTrue(G.update_control(self.guard, dict(state, prepare="att-2", next_gen=4), 20))
+
     def test_hot_skip_and_stop(self):
         state = dict(instance_id="vm", vm_launch_op_id="launch", lease_gen=2, lease_id="prev", attempt_id="att-0",
-                     cleaned=True, guard_state="idle")
+                     cleaned=True, guard_state="idle", compute_state="ended")
         G.publish_guard_state(self.guard, state)
         self.host.state.note_managed_session(self.name, dict(launch_op_id="launch", instance_id="vm"))
         self.job.update(pull=False, previous_gen=2, lease_gen=3)
@@ -806,7 +932,7 @@ class ManagedSession(MediumTest):
         (self.ckpt / "data").write_bytes(b"123")
         self.step()
         state = G.read_guard_state(self.guard)
-        state.update(lease_gen=2, guard_state="idle", cleaned=True)
+        state.update(lease_gen=2, guard_state="idle", cleaned=True, compute_state="ended")
         G.publish_guard_state(self.guard, state)
         self.job.update(attempt_id="att-2", lease_id="new", drive_stage="preparing", previous_gen=2, lease_gen=3)
         self.launch()

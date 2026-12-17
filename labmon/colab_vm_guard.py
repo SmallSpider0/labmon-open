@@ -287,6 +287,26 @@ def _release_runtime(root, wait=time.sleep):
     stop_owned_compute(state)
 
 
+def _cancel_prepare(root, state, aid):
+    """持有看门狗锁，等独立同步进程退出后才确认撤销。同一物理代次拒绝迟到的旧请求。"""
+    import fcntl
+    if not aid or state.get("prepare") not in (None, aid):
+        return False
+    path = root.parent.parent / ("drive-" + state["instance_id"] + ".lock")
+    with path.open("a", encoding="utf-8") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        state.pop("prepare", None)
+        state.pop("prepare_until", None)
+        cancelled = state.setdefault("cancelled_prepares", [])
+        if aid not in cancelled:
+            cancelled.append(aid)
+        publish_guard_state(root, state)
+        return True
+
+
 def update_control(root, request, now):
     """接管必须命中启动身份和当前租约。仅在常规抢救窗内登记，绝不滚动延长硬窗。"""
     with locked(root):
@@ -294,9 +314,16 @@ def update_control(root, request, now):
         if (identity(state) != identity(request) or state.get("vm_launch_op_id") != request.get("vm_launch_op_id")
                 or state.get("release_claimed")):
             return False
-        if request.get("prepare"):
+        cancel = request.get("drive_action") == "cancel_prepare"
+        if request.get("prepare") or cancel:
             if (not state.get("cleaned") or state.get("guard_state") != "idle"
                     or request.get("next_gen") != state["lease_gen"]+1 or state.get("stop_requested")):
+                return False
+            if state.get("compute_state") != "ended":
+                return False
+            if cancel:
+                return _cancel_prepare(root, state, request.get("cancel_attempt_id"))
+            if request["prepare"] in state.get("cancelled_prepares", ()):
                 return False
             if state.get("prepare") != request["prepare"]:
                 if now < state.get("prepare_until", 0):
@@ -384,7 +411,7 @@ def guard_loop(root):
 
 
 def _bind(state, payload, now):
-    for key in ("prepare", "prepare_until", "autonomous_timeout", "drive_error", "drive_stage", "delivery_accepted", "progress_until"):
+    for key in ("prepare", "prepare_until", "cancelled_prepares", "autonomous_timeout", "drive_error", "drive_stage", "delivery_accepted", "progress_until"):
         state.pop(key, None)
     state.update(sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
                  lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",

@@ -110,19 +110,47 @@ def _verified(conn, card, receipt, now):
     return True
 
 
+def rollback_prepare(card):
+    """保留待撤销身份，恢复物理代次。未收到 VM 确认前禁止调度。"""
+    card.update(state="reconcile_hold", hold_from="cancel_prepare", reconcile_reason="等待实例确认撤销输入准备",
+                cancel_prepare={k: card.get(k) for k in _KEYS}, lease_gen=card["lease_gen"]-1,
+                lease_id=card.get("previous_lease_id"), result_state="not_required")
+
+
+def _exchange_cancel(pid, name, card, receipts, jobs, now):
+    pending = card["cancel_prepare"]
+    if (not pending["vm_launch_op_id"] or pending["vm_launch_op_id"] != card.get("vm_launch_op_id")
+            or pending["instance_id"] != card.get("instance_id") or pending["lease_gen"] != card["lease_gen"]+1):
+        return False
+    if any(isinstance(r, dict) and r.get("state") == "prepare_cancelled"
+           and all(r.get(k) == pending[k] for k in _KEYS) for r in receipts):
+        for key in ("hold_from", "reconcile_reason", "cancel_prepare"):
+            card.pop(key, None)
+        card.update(state="warm_idle", idle_since=now, warm_agent_ready=True)
+        return True
+    jobs.append(dict(pending, pool_id=pid, mode="auto", drive_stage="cancel_prepare", session_name=name,
+                     previous_gen=card["lease_gen"], endpoint=card.get("endpoint"),
+                     origin_op_id=card.get("origin_op_id"), adopted=card.get("adopted")))
+    return False
+
+
 def exchange(conn, pid, grab, hb, body, now, jobs):
     if not hb.get("sync_protocol") or grab.get("lease_frozen") or hb.get("sessions_ambiguous"):
         return False
     if hb.get("drive_share_ready"):
         _owner_binding(conn, pid, body.get("owner_folder_id"), now)
-    if not hb.get("drive_sync_ready"):
-        return False
-    shares = DP.bindings(conn, pid)
+    shares = DP.bindings(conn, pid) if hb.get("drive_sync_ready") else None
     receipts = body.get("sync_receipts")
     receipts = receipts[:16] if isinstance(receipts, list) else []
     changed = False
     for name, card in grab["warm_cards"].items():
         if not is_pool_owned_session(name, grab, pool_id=pid) or card.get("missing_count"):
+            continue
+        if card["state"] == "reconcile_hold" and card.get("hold_from") == "cancel_prepare":
+            if not card.get("identity_conflict"):
+                changed |= _exchange_cancel(pid, name, card, receipts, jobs, now)
+            continue
+        if shares is None:
             continue
         job = _assignment(conn, pid, card, shares, now)
         if not job:
@@ -168,7 +196,7 @@ def cancel_preparation(conn, card, now, *, stopped=False):
                                      rc=143 if stopped else 125, last_line=msg, now=now)
 
         mark_not_started(conn, card, now)
-        card.update(lease_gen=card["lease_gen"]-1, lease_id=card.get("previous_lease_id"))
+        rollback_prepare(card)
     else:
         conn.execute("UPDATE colab_leases SET state='released', released_at=? WHERE lease_id=? AND state='active'",
                      (now, card["lease_id"]))
@@ -179,7 +207,9 @@ def cancel_preparation(conn, card, now, *, stopped=False):
     DP.clear(card)
     for key in ("start_op_payload", "start_deadline", "pending_job", "launch_op_id", "launch_deadline"):
         card.pop(key, None)
-    card.update(state="warm_idle", job_id=None, attempt_id=None, idle_since=now, result_state="not_required",
+    if not hot:
+        card["state"] = "warm_idle"
+    card.update(job_id=None, attempt_id=None, idle_since=now, result_state="not_required",
                 last_launch_error=msg, warm_agent_ready=hot)
     DB.colab_bump_gen(conn)
 

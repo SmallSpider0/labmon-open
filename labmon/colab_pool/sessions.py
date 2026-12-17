@@ -622,7 +622,7 @@ def _inspect_orphaned_and_idle_cards_in_tx(
 
         if st != "releasing" and inspect_delivery(conn, pid, card, now):
             changed = True
-            if card.get("state") == "warm_idle":
+            if card.get("state") == "warm_idle" or card.get("hold_from") == "cancel_prepare":
                 events.append(dict(kind="grab", host=pid, project=card["project"], msg=card["last_launch_error"]))
                 continue
         if card.get("sync_failed") and st != "releasing" and (

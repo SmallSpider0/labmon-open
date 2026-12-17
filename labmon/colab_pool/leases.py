@@ -1606,11 +1606,12 @@ def _reject_start_ack(start: _StartIdentity, now: float, ack: Mapping[str, Any])
                     if isinstance(c, dict) and c.get("state") == "start_pending" and _card_matches_pool_lease_identity(c, hid=start.hid, iid=start.iid, pl_aid=start.aid, pl_lid=start.lid, pl_gen=start.lease_gen):
                         card_hit = True
                         if c.get("sync_mode") == "auto":
-                            from .sync import mark_not_started
+                            from .sync import mark_not_started, rollback_prepare
                             mark_not_started(conn, c, now)
-                            c.update(lease_id=c.get("previous_lease_id"), lease_gen=start.lease_gen-1)
+                            rollback_prepare(c)
+                        else:
+                            c["state"] = "warm_idle"
                         DP.clear(c)
-                        c["state"] = "warm_idle"
                         c["job_id"] = None
                         c["attempt_id"] = None
                         c.pop("start_op_payload", None)

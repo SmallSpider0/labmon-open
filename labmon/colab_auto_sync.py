@@ -52,7 +52,9 @@ class AutoSync:
             self.current = allowed
             for name, here in local.items():
                 receipt = here.get("sync_receipt")
-                if receipt and name in allowed and (allowed[name]["attempt_id"] != receipt["attempt_id"]
+                if receipt and receipt["state"] == "prepare_cancelled" and name not in allowed:
+                    host.state.note_managed_session(name, {"sync_receipt": None})
+                elif receipt and name in allowed and (allowed[name]["attempt_id"] != receipt["attempt_id"]
                         or receipt["lease_gen"] != allowed[name]["lease_gen"]
                         or receipt["state"] == "ready" and allowed[name]["drive_stage"] != "preparing"
                         or receipt["state"] == "verified" and allowed[name].get("verified") == self.proof(receipt)):
@@ -76,6 +78,7 @@ class AutoSync:
         now = self.current.get(job["session_name"])
         return (self.host.reconciled and not self.host.stop_ev.is_set() and now is not None
                 and time.monotonic() < now["deadline"]
+                and (now["drive_stage"] == "cancel_prepare") == (job["drive_stage"] == "cancel_prepare")
                 and (now["drive_stage"] == "preparing") == (job["drive_stage"] == "preparing")
                 and all(now.get(k) == job.get(k) for k in (*IDENTITY, "vm_launch_op_id", "binding_id",
                                                            "binding_generation", "folder_id", "relative_dir", "job_id")))
@@ -94,7 +97,7 @@ class AutoSync:
             if (job["drive_stage"] == "preparing" and self._authorized(job)
                     and isinstance(exc, DS.DriveSyncError) and exc.kind in ("manifest", "binding_conflict", "conflict", "io", "fence")):
                 self._receipt(job, "invalid_input")
-            if self._authorized(job) and job["drive_stage"] != "preparing":
+            if self._authorized(job) and job["drive_stage"] not in ("preparing", "cancel_prepare"):
                 reason = "drive_auth_expired" if isinstance(exc, CD.DriveAuthError) else "result_unconfirmed"
                 try:
                     with CC.session_guard(self.host.colab_config, name, deadline=time.monotonic()+10):
@@ -119,15 +122,21 @@ class AutoSync:
         host = self.host
         name = job["session_name"]
         local = host.state.managed_sessions().get(name, {})
-        if job["drive_stage"] == "preparing":
-            if (local.get("sync_receipt") or {}).get("attempt_id") == job["attempt_id"]:
+        cancel = job["drive_stage"] == "cancel_prepare"
+        if cancel or job["drive_stage"] == "preparing":
+            if not cancel and (local.get("sync_receipt") or {}).get("attempt_id") == job["attempt_id"]:
                 return
-            if "previous_gen" in job:
+            if cancel or "previous_gen" in job:
                 prev = host._vm_status(name, local)
                 if prev.get("lease_gen") != job["previous_gen"] or prev.get("guard_state") != "idle":
                     return
-                ack = host._vm_status(name, dict(local, **prev), prepare=job["attempt_id"], next_gen=job["lease_gen"])
+                control = (dict(drive_action="cancel_prepare", cancel_attempt_id=job["attempt_id"])
+                           if cancel else dict(prepare=job["attempt_id"]))
+                ack = host._vm_status(name, dict(local, **prev), next_gen=job["lease_gen"], **control)
                 if not ack.get("accepted"):
+                    return
+                if cancel:
+                    self._receipt(job, "prepare_cancelled")
                     return
             ready = self._transfer(job, "prepare")
             if ready.get("marker") == "SYNC_IN_OK":

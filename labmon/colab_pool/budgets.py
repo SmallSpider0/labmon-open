@@ -174,6 +174,11 @@ def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool
                     and (not iid or not c.get("instance_id") or str(c["instance_id"]) == iid)
                     and str(c.get("attempt_id") or c.get("reset_attempt_id") or "") in ("", aid)
                 ):
+                    if c.get("state") == "start_pending" and c.get("drive_stage") == "preparing":
+                        from .sync import cancel_preparation
+                        cancel_preparation(conn, c, now, stopped=True)
+                        _save_grab_in_tx(conn, pid, pstate, grab, now)
+                        return lid, 0, first_trigger
                     if c.get("reset_attempt_id") == aid and isinstance(c.get("reset_gen"), int):
                         reset_gen = int(c["reset_gen"])
                     else:
@@ -310,6 +315,9 @@ def check_cu_budgets(
                 "msg": f"Colab 池 {pid} 任务 {cand['job_name']} 估算消耗 {cand['est_cu']:.2f} CU 接近上限 max_cu={cand['max_cu']:.2f}，触发预算保护提前止损（保卡停单）",
             }], now)
 
+        if not reset_gen:
+            triggered.append({**cand, "kill_ok": True, "stage": "not_started", "status": "killed"})
+            continue
         ack_ok, cleaned_now, err_s = _dispatch_budget_stop(cand, now, lid, reset_gen, dispatch_fn, stop_fn)
 
         if ack_ok:
