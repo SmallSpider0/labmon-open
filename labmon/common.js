@@ -22,9 +22,10 @@ const SEL_HOLD = 60000;
 document.addEventListener("selectionchange", () => { SEL_T = Date.now(); });
 // 能打字的控件（输入框、文本框、下拉框；勾选框、单选、按钮类的 input 不算）：el 在它里面就返回它，否则 null
 const typingEl = el => { const a = el?.closest?.("input,textarea,select,[contenteditable]"); return a && !/^(checkbox|radio|button|submit|reset|image|file|range|color)$/.test(a.type) ? a : null; };
+let AXIS_DRAG = null;
 function editing(...ids) {
   const s = getSelection();
-  return !!SORT?.on || !!typingEl(document.activeElement)
+  return !!SORT?.on || !!AXIS_DRAG?.on || !!typingEl(document.activeElement)
     || !!s && !s.isCollapsed && Date.now() - SEL_T < SEL_HOLD && ids.some(id => document.getElementById(id)?.contains(s.anchorNode));
 }
 // 点了不能打字的地方（按钮、勾选框、文字）：先让焦点所在的能打字控件失焦，与 Chrome 按下鼠标时一样。
@@ -3872,3 +3873,429 @@ document.addEventListener("click", e => {
   btn.closest?.("[data-push-rec]")?.remove?.();
   if (typeof render === "function") render(false);
 });
+
+/* ---------- 全站唯一共用可拖动时间轴组件（#1241，range 双端点 + points 多节点，零外部依赖） ----------
+   Pointer Events（鼠标/触屏统一 + setPointerCapture）与 WAI-ARIA 键盘无障碍（role="slider"）。
+   拖拽期间 AXIS_DRAG.on 为真，editing() 阻断定时重绘防冲毁 DOM；只原地更新手柄/高亮条并调用 preview，松手后调 commit。 */
+
+/**
+ * 将秒数格式化为清晰中文（如 30 秒、1 分、1 分 30 秒、5 分、60 分）。
+ * @param {number} s
+ * @returns {string}
+ */
+function axisFmtSec(s) {
+  const n = Math.max(0, Math.round(Number(s) || 0));
+  if (n < 60) return `${n} 秒`;
+  const m = Math.floor(n / 60), r = n % 60;
+  return r ? `${m} 分 ${r} 秒` : `${m} 分`;
+}
+
+/**
+ * 秒数转干净的分钟数值串（整分输出整数，非整分最多 4 位小数，如 30 -> "0.5"、300 -> "5"）。
+ * @param {number} s
+ * @returns {string}
+ */
+function axisSecToMinStr(s) {
+  const n = Math.round(Number(s) || 0);
+  return n % 60 === 0 ? String(n / 60) : String(Math.round((n / 60) * 10000) / 10000);
+}
+
+/**
+ * 分段非线性（或 2 点线性）刻度映射：数值 → [0, 100] 百分比位置（与 axisPctToScale 严格互逆）。
+ * @param {number} val
+ * @param {readonly number[]} stops
+ * @returns {number}
+ */
+function axisScaleToPct(val, stops) {
+  const n = Array.isArray(stops) ? stops.length : 0;
+  if (n < 2) return 0;
+  const v = Number(val);
+  if (!Number.isFinite(v) || v <= stops[0]) return 0;
+  if (v >= stops[n - 1]) return 100;
+  for (let i = 0; i < n - 1; i++) {
+    const a = stops[i], b = stops[i + 1];
+    if (v <= b) {
+      const seg = b > a ? (v - a) / (b - a) : 0;
+      return ((i + seg) / (n - 1)) * 100;
+    }
+  }
+  return 100;
+}
+
+/**
+ * 分段非线性（或 2 点线性）刻度反映射：[0, 100] 百分比位置 → 数值（可选固定 step 或吸附函数）。
+ * @param {number} pct
+ * @param {readonly number[]} stops
+ * @param {number | ((v: number) => number)} [snap]
+ * @returns {number}
+ */
+function axisPctToScale(pct, stops, snap) {
+  const n = Array.isArray(stops) ? stops.length : 0;
+  if (n < 2) return 0;
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  const pos = (p / 100) * (n - 1);
+  const idx = Math.min(n - 2, Math.floor(pos));
+  const frac = pos - idx;
+  const raw = stops[idx] + frac * (stops[idx + 1] - stops[idx]);
+  const lo = stops[0], hi = stops[n - 1];
+  let out = raw;
+  if (typeof snap === "function") out = snap(raw);
+  else if (typeof snap === "number" && snap > 0) out = Math.round((raw - lo) / snap) * snap + lo;
+  return Math.max(lo, Math.min(hi, out));
+}
+
+/**
+ * 键盘微调步进计算（支持自定义步进函数、固定数值步进或主刻度跳转）。
+ * @param {number} val
+ * @param {number} dir
+ * @param {readonly number[]} stops
+ * @param {number | ((v: number, d: number, big: boolean) => number)} [step]
+ * @param {boolean} [big]
+ * @returns {number}
+ */
+function axisStepVal(val, dir, stops, step, big = false) {
+  const n = Array.isArray(stops) ? stops.length : 0;
+  if (n < 2) return val;
+  const lo = stops[0], hi = stops[n - 1];
+  let next = val;
+  if (typeof step === "function") {
+    next = step(val, dir, big);
+  } else if (big && n > 2) {
+    if (dir > 0) next = stops.find(x => x > val) ?? hi;
+    else next = [...stops].reverse().find(x => x < val) ?? lo;
+  } else if (typeof step === "number" && step > 0) {
+    next = val + dir * step * (big ? 7 : 1);
+  } else if (dir > 0) {
+    next = stops.find(x => x > val) ?? hi;
+  } else {
+    next = [...stops].reverse().find(x => x < val) ?? lo;
+  }
+  return Math.max(lo, Math.min(hi, next));
+}
+
+/**
+ * 渲染全站唯一共用可拖动时间轴 HTML（mode: "range" 双端点区间 | "points" 多节点）。
+ * @param {Record<string, any>} opts
+ * @returns {string}
+ */
+function renderAxisSlider(opts) {
+  const kind = String(opts?.kind || "").trim();
+  const id = String(opts?.id || kind || "ax").trim();
+  const mode = opts?.mode === "points" ? "points" : "range";
+  const stops = Array.isArray(opts?.stops) && opts.stops.length >= 2
+    ? opts.stops.map(Number)
+    : [Number(opts?.min ?? 0), Number(opts?.max ?? 100)];
+  const min = stops[0], max = stops[stops.length - 1];
+  const dis = !!opts?.disabled;
+  const extraCls = opts?.cls ? " " + esc(opts.cls) : "";
+  const ariaLabel = String(opts?.ariaLabel || "时间轴调节");
+  const metaAttrs = opts?.meta && typeof opts.meta === "object"
+    ? Object.entries(opts.meta).filter(([, v]) => v != null && v !== "").map(([k, v]) => ` data-${esc(k)}="${esc(v)}"`).join("")
+    : "";
+  const P = v => Number(axisScaleToPct(v, stops).toFixed(3));
+  const hd = (opts?.headerLeft || opts?.headerRight)
+    ? `<div class="ax-hd">${opts.headerLeft ? `<span class="ax-lbl">${esc(opts.headerLeft)}</span>` : ""}<span class="sp"></span>${opts.headerRight != null ? `<span class="ax-val num" data-ax-val>${esc(opts.headerRight)}</span>` : ""}</div>`
+    : "";
+
+  let inner = "";
+  if (mode === "range") {
+    const lo = Math.max(min, Math.min(max, Number(opts?.lo ?? min)));
+    const hi = Math.max(lo, Math.min(max, Number(opts?.hi ?? max)));
+    const loP = P(lo), hiP = P(hi);
+    const loText = String(opts?.loText ?? lo), hiText = String(opts?.hiText ?? hi);
+    const loLabel = String(opts?.loLabel || "最小值"), hiLabel = String(opts?.hiLabel || "最大值");
+    const disAttr = dis ? " disabled" : "";
+    const tab = dis ? -1 : 0;
+    const loTop = lo === hi && loP > 50 ? " is-top" : "";
+    const hiTop = lo === hi && loP <= 50 ? " is-top" : "";
+    inner = `<div class="ax-wrap">`
+      + `<div class="ax-track" data-ax-track>`
+      + `<div class="ax-rail"></div>`
+      + `<div class="ax-fill" data-ax-fill style="left:${loP}%;width:${Math.max(0, hiP - loP).toFixed(3)}%"></div>`
+      + `<button type="button" class="ax-thumb ax-thumb-lo${loTop}" data-ax-thumb="lo" role="slider" tabindex="${tab}" aria-label="${esc(loLabel)}" aria-valuemin="${min}" aria-valuemax="${hi}" aria-valuenow="${lo}" aria-valuetext="${esc(loText)}" style="left:${loP}%"${disAttr}></button>`
+      + `<button type="button" class="ax-thumb ax-thumb-hi${hiTop}" data-ax-thumb="hi" role="slider" tabindex="${tab}" aria-label="${esc(hiLabel)}" aria-valuemin="${lo}" aria-valuemax="${max}" aria-valuenow="${hi}" aria-valuetext="${esc(hiText)}" style="left:${hiP}%"${disAttr}></button>`
+      + `</div></div>`;
+  } else {
+    const pts = Array.isArray(opts?.points) ? opts.points : [];
+    const sorted = pts.map((pt, ord) => ({...pt, _p: P(pt.val), _ord: ord})).sort((a, b) => a._p - b._p || a._ord - b._ord);
+    let lastShown = -99;
+    const showSet = new Set();
+    for (const pt of sorted) {
+      if (pt._p - lastShown >= 15) { showSet.add(String(pt.key)); lastShown = pt._p; }
+    }
+    const hasNow = typeof opts?.nowVal === "number" && Number.isFinite(opts.nowVal);
+    const nowP = hasNow ? P(opts.nowVal) : 0;
+    const nowHtml = hasNow
+      ? `<div class="ax-past" data-ax-past style="width:${nowP}%"></div><div class="ax-now" data-ax-now style="left:${nowP}%"><span>现在</span></div>`
+      : "";
+    const disAttr = dis ? " disabled" : "";
+    const tab = dis ? -1 : 0;
+    const ptsHtml = sorted.map(pt => {
+      const k = String(pt.key);
+      const compact = showSet.has(k) ? "" : " is-compact";
+      const gone = pt.gone ? " is-gone" : "";
+      const tipAttr = pt.tip ? " " + tip(pt.tip) : "";
+      return `<button type="button" class="ax-thumb ax-pt${gone}${compact}" data-ax-thumb="${esc(k)}" role="slider" tabindex="${tab}" aria-label="${esc(pt.ariaLabel || pt.label || pt.sub || k)}" aria-valuemin="${min}" aria-valuemax="${max}" aria-valuenow="${pt.val}" aria-valuetext="${esc(pt.valText || pt.sub || "")}" style="left:${pt._p}%"${tipAttr}${disAttr}>`
+        + `<span class="ax-pt-lbl" data-ax-plbl>${esc(pt.label || pt.sub || "")}</span>`
+        + `<i class="ax-pt-dot" aria-hidden="true"></i>`
+        + `<em class="ax-pt-sub num" data-ax-psub>${esc(pt.sub || "")}</em>`
+        + `</button>`;
+    }).join("");
+    const addCls = opts?.allowAdd && !dis ? " can-add" : "";
+    inner = `<div class="ax-wrap ax-wrap-pts">`
+      + `<div class="ax-track${addCls}" data-ax-track${opts?.allowAdd && !dis ? ` ${tip("点击时间轴空白处可在对应日期新增里程碑")}` : ""}>`
+      + `<div class="ax-rail"></div>${nowHtml}${ptsHtml}`
+      + `</div></div>`;
+  }
+
+  const ticks = Array.isArray(opts?.ticks) ? opts.ticks : [];
+  const ticksHtml = ticks.length
+    ? `<div class="ax-ticks">${ticks.map((tk, i) => {
+        const tp = typeof tk.pct === "number" ? tk.pct : P(tk.val);
+        const edge = i === 0 ? " is-first" : i === ticks.length - 1 ? " is-last" : "";
+        return `<span class="ax-tick num${edge}" style="left:${Number(tp.toFixed(3))}%">${esc(tk.label)}</span>`;
+      }).join("")}</div>`
+    : "";
+
+  return `<div class="ax ax-${mode}${dis ? " is-dis" : ""}${extraCls}" data-ax="${esc(kind)}" data-ax-id="${esc(id)}"${metaAttrs} role="group" aria-label="${esc(ariaLabel)}">${hd}${inner}${ticksHtml}</div>`;
+}
+
+/** @type {Record<string, any>} */
+const AXIS_HANDLERS = Object.create(null);
+/**
+ * 注册可拖动时间轴交互处理器（同 sortBind 委托范式：按 data-ax 类别名路由，重绘后自动持续生效）。
+ * @param {string} kind
+ * @param {{read: (root: Element) => any, preview?: (root: Element, ch: any) => void, commit?: (root: Element, ch: any) => void, addAt?: (root: Element, val: number, cfg: any) => void}} handler
+ */
+function bindAxisSlider(kind, handler) {
+  if (kind && handler) AXIS_HANDLERS[kind] = handler;
+}
+
+/** @param {number} x @param {{left: number, width: number}} rect */
+function _axisClientPct(x, rect) {
+  if (!(rect?.width > 0)) return 0;
+  return Math.max(0, Math.min(100, ((x - rect.left) / rect.width) * 100));
+}
+
+/** @param {any} cfg */
+function _axisSnapState(cfg) {
+  if (cfg.mode === "range") return {lo: Number(cfg.lo), hi: Number(cfg.hi)};
+  const vals = Object.create(null);
+  for (const pt of cfg.points || []) vals[String(pt.key)] = Number(pt.val);
+  return {vals};
+}
+
+/** @param {Element} root @param {any} cfg @param {any} state @param {string} activeKey */
+function _axisPaint(root, cfg, state, activeKey) {
+  const stops = cfg.stops;
+  const P = v => Number(axisScaleToPct(v, stops).toFixed(3));
+  if (cfg.mode === "range") {
+    const lo = state.lo, hi = state.hi;
+    const loP = P(lo), hiP = P(hi);
+    const fill = /** @type {HTMLElement | null} */ (root.querySelector?.("[data-ax-fill]"));
+    if (fill) { fill.style.left = `${loP}%`; fill.style.width = `${Math.max(0, hiP - loP).toFixed(3)}%`; }
+    const tLo = /** @type {HTMLElement | null} */ (root.querySelector?.('[data-ax-thumb="lo"]'));
+    const tHi = /** @type {HTMLElement | null} */ (root.querySelector?.('[data-ax-thumb="hi"]'));
+    const loTxt = typeof cfg.formatVal === "function" ? cfg.formatVal(lo) : String(lo);
+    const hiTxt = typeof cfg.formatVal === "function" ? cfg.formatVal(hi) : String(hi);
+    if (tLo) {
+      tLo.style.left = `${loP}%`;
+      tLo.setAttribute("aria-valuenow", String(lo));
+      tLo.setAttribute("aria-valuemax", String(hi));
+      tLo.setAttribute("aria-valuetext", loTxt);
+      tLo.classList.toggle("is-top", activeKey === "lo" || (lo === hi && loP > 50));
+    }
+    if (tHi) {
+      tHi.style.left = `${hiP}%`;
+      tHi.setAttribute("aria-valuenow", String(hi));
+      tHi.setAttribute("aria-valuemin", String(lo));
+      tHi.setAttribute("aria-valuetext", hiTxt);
+      tHi.classList.toggle("is-top", activeKey === "hi" || (lo === hi && loP <= 50));
+    }
+    const valEl = /** @type {HTMLElement | null} */ (root.querySelector?.("[data-ax-val]"));
+    if (valEl && typeof cfg.formatRange === "function") valEl.textContent = cfg.formatRange(lo, hi);
+  } else {
+    const val = state.vals[activeKey];
+    const th = /** @type {HTMLElement | null} */ (root.querySelector?.(`[data-ax-thumb="${CSS.escape ? CSS.escape(activeKey) : activeKey}"]`));
+    if (th && Number.isFinite(val)) {
+      th.style.left = `${P(val)}%`;
+      th.setAttribute("aria-valuenow", String(val));
+      const info = typeof cfg.formatPoint === "function" ? cfg.formatPoint(activeKey, val) : null;
+      if (info?.valText) th.setAttribute("aria-valuetext", info.valText);
+      if (typeof info?.gone === "boolean") th.classList.toggle("is-gone", info.gone);
+      const subEl = /** @type {HTMLElement | null} */ (th.querySelector?.("[data-ax-psub]"));
+      if (subEl && info?.sub != null) subEl.textContent = info.sub;
+    }
+  }
+}
+
+/** @param {any} Dg @param {number} val */
+function _axisApplyVal(Dg, val) {
+  const {cfg, cur} = Dg;
+  if (cfg.mode === "range") {
+    const prevLo = cur.lo, prevHi = cur.hi;
+    if (Dg.key === "lo") cur.lo = Math.max(cfg.stops[0], Math.min(cur.hi, val));
+    else cur.hi = Math.min(cfg.stops[cfg.stops.length - 1], Math.max(cur.lo, val));
+    if (cur.lo === prevLo && cur.hi === prevHi) return false;
+    _axisPaint(Dg.root, cfg, cur, Dg.key);
+    Dg.handler.preview?.(Dg.root, {mode: "range", key: Dg.key, lo: cur.lo, hi: cur.hi, cfg});
+    return true;
+  }
+  const prev = cur.vals[Dg.key];
+  const nv = Math.max(cfg.stops[0], Math.min(cfg.stops[cfg.stops.length - 1], val));
+  if (nv === prev) return false;
+  cur.vals[Dg.key] = nv;
+  _axisPaint(Dg.root, cfg, cur, Dg.key);
+  Dg.handler.preview?.(Dg.root, {mode: "points", key: Dg.key, val: nv, cfg});
+  return true;
+}
+
+/** @param {boolean} ok */
+function _axisFinish(ok) {
+  const Dg = AXIS_DRAG;
+  if (!Dg) return;
+  AXIS_DRAG = null;
+  try { Dg.thumb?.releasePointerCapture?.(Dg.id); } catch (err) {}
+  Dg.root.classList.remove("is-dragging");
+  Dg.thumb?.classList.remove("is-dragging");
+  document.body.classList.remove("axis-dragging");
+  if (!ok) {
+    _axisPaint(Dg.root, Dg.cfg, Dg.init, Dg.key);
+    if (Dg.cfg.mode === "range") Dg.handler.preview?.(Dg.root, {mode: "range", key: Dg.key, lo: Dg.init.lo, hi: Dg.init.hi, cfg: Dg.cfg, cancelled: true});
+    else Dg.handler.preview?.(Dg.root, {mode: "points", key: Dg.key, val: Dg.init.vals[Dg.key], cfg: Dg.cfg, cancelled: true});
+    return;
+  }
+  if (Dg.cfg.mode === "range") {
+    if (Dg.cur.lo !== Dg.init.lo || Dg.cur.hi !== Dg.init.hi || Dg.jumped) {
+      Dg.handler.commit?.(Dg.root, {mode: "range", key: Dg.key, lo: Dg.cur.lo, hi: Dg.cur.hi, cfg: Dg.cfg});
+    }
+  } else if (Dg.cur.vals[Dg.key] !== Dg.init.vals[Dg.key]) {
+    Dg.handler.commit?.(Dg.root, {mode: "points", key: Dg.key, val: Dg.cur.vals[Dg.key], cfg: Dg.cfg});
+  }
+}
+
+document.addEventListener("pointerdown", e => {
+  if (SORT || AXIS_DRAG || e.button > 0) return;
+  const tgt = /** @type {Element | null} */ (e.target);
+  const root = tgt?.closest?.("[data-ax]");
+  if (!root) return;
+  const kind = root.getAttribute("data-ax") || "";
+  const handler = AXIS_HANDLERS[kind];
+  if (!handler) return;
+  const cfg = handler.read?.(root);
+  if (!cfg || cfg.disabled) return;
+  const track = root.querySelector?.("[data-ax-track]");
+  const rect = track?.getBoundingClientRect?.();
+  if (!track || !(rect?.width > 0)) return;
+  let thumb = /** @type {HTMLElement | null} */ (tgt?.closest?.("[data-ax-thumb]"));
+  let key = thumb ? String(thumb.getAttribute("data-ax-thumb") || "") : "";
+  let jumped = false;
+
+  if (!thumb) {
+    if (!tgt?.closest?.("[data-ax-track]")) return;
+    const pct = _axisClientPct(e.clientX, rect);
+    const val = axisPctToScale(pct, cfg.stops, cfg.snap);
+    if (cfg.mode === "points") {
+      if (cfg.allowAdd && typeof handler.addAt === "function") {
+        e.preventDefault?.();
+        typingEl(document.activeElement)?.blur?.();
+        handler.addAt(root, val, cfg);
+      }
+      return;
+    }
+    const loP = axisScaleToPct(cfg.lo, cfg.stops), hiP = axisScaleToPct(cfg.hi, cfg.stops);
+    key = cfg.lo === cfg.hi ? (pct < loP ? "lo" : "hi") : (Math.abs(pct - loP) <= Math.abs(pct - hiP) ? "lo" : "hi");
+    thumb = /** @type {HTMLElement | null} */ (root.querySelector?.(`[data-ax-thumb="${key}"]`));
+    if (!thumb) return;
+    jumped = true;
+  }
+
+  e.preventDefault?.();
+  typingEl(document.activeElement)?.blur?.();
+  if (typeof hideTip === "function") hideTip();
+  const init = _axisSnapState(cfg);
+  const cur = _axisSnapState(cfg);
+  AXIS_DRAG = {
+    on: true, root, track, thumb, handler, cfg, key, id: e.pointerId, startX: e.clientX, rect, init, cur,
+    tied: !jumped && cfg.mode === "range" && cfg.lo === cfg.hi, jumped,
+  };
+  root.classList.add("is-dragging");
+  thumb.classList.add("is-dragging");
+  document.body.classList.add("axis-dragging");
+  try { thumb.setPointerCapture?.(e.pointerId); } catch (err) {}
+  if (jumped) {
+    const pct = _axisClientPct(e.clientX, rect);
+    _axisApplyVal(AXIS_DRAG, axisPctToScale(pct, cfg.stops, cfg.snap));
+  }
+});
+
+document.addEventListener("pointermove", e => {
+  const Dg = AXIS_DRAG;
+  if (!Dg || e.pointerId !== Dg.id) return;
+  if (!Dg.root.isConnected) return _axisFinish(false);
+  if (Dg.tied && Math.abs(e.clientX - Dg.startX) >= 3) {
+    const want = e.clientX > Dg.startX
+      ? (Dg.cur.hi < Dg.cfg.stops[Dg.cfg.stops.length - 1] ? "hi" : "lo")
+      : (Dg.cur.lo > Dg.cfg.stops[0] ? "lo" : "hi");
+    if (want !== Dg.key) {
+      const nextThumb = /** @type {HTMLElement | null} */ (Dg.root.querySelector?.(`[data-ax-thumb="${want}"]`));
+      if (nextThumb) {
+        Dg.thumb?.classList.remove("is-dragging");
+        Dg.thumb = nextThumb;
+        Dg.key = want;
+        Dg.thumb.classList.add("is-dragging");
+      }
+    }
+    Dg.tied = false;
+  }
+  e.preventDefault?.();
+  const pct = _axisClientPct(e.clientX, Dg.rect);
+  _axisApplyVal(Dg, axisPctToScale(pct, Dg.cfg.stops, Dg.cfg.snap));
+});
+
+document.addEventListener("pointerup", e => { if (AXIS_DRAG && e.pointerId === AXIS_DRAG.id) _axisFinish(true); });
+document.addEventListener("pointercancel", e => { if (AXIS_DRAG && e.pointerId === AXIS_DRAG.id) _axisFinish(false); });
+
+document.addEventListener("keydown", e => {
+  if (AXIS_DRAG?.on && e.key === "Escape") {
+    e.preventDefault?.();
+    e.stopImmediatePropagation?.();
+    _axisFinish(false);
+    return;
+  }
+  const tgt = /** @type {Element | null} */ (e.target);
+  const thumb = tgt?.closest?.("[data-ax-thumb]");
+  const root = thumb?.closest?.("[data-ax]");
+  if (!thumb || !root) return;
+  const keyName = e.key;
+  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(keyName)) return;
+  const handler = AXIS_HANDLERS[root.getAttribute("data-ax") || ""];
+  const cfg = handler?.read?.(root);
+  if (!cfg || cfg.disabled) return;
+  const hKey = String(thumb.getAttribute("data-ax-thumb") || "");
+  const state = _axisSnapState(cfg);
+  const loBound = cfg.mode === "range" ? (hKey === "hi" ? state.lo : cfg.stops[0]) : cfg.stops[0];
+  const hiBound = cfg.mode === "range" ? (hKey === "lo" ? state.hi : cfg.stops[cfg.stops.length - 1]) : cfg.stops[cfg.stops.length - 1];
+  const curVal = cfg.mode === "range" ? (hKey === "lo" ? state.lo : state.hi) : state.vals[hKey];
+  if (!Number.isFinite(curVal)) return;
+  let nextVal = curVal;
+  if (keyName === "Home") nextVal = loBound;
+  else if (keyName === "End") nextVal = hiBound;
+  else {
+    const dir = (keyName === "ArrowRight" || keyName === "ArrowUp" || keyName === "PageUp") ? 1 : -1;
+    const big = keyName === "PageUp" || keyName === "PageDown";
+    nextVal = axisStepVal(curVal, dir, cfg.stops, cfg.step, big);
+  }
+  nextVal = Math.max(loBound, Math.min(hiBound, nextVal));
+  e.preventDefault?.();
+  if (nextVal === curVal) return;
+  if (cfg.mode === "range") {
+    if (hKey === "lo") state.lo = nextVal; else state.hi = nextVal;
+    _axisPaint(root, cfg, state, hKey);
+    handler.commit?.(root, {mode: "range", key: hKey, lo: state.lo, hi: state.hi, cfg, viaKey: true});
+  } else {
+    state.vals[hKey] = nextVal;
+    _axisPaint(root, cfg, state, hKey);
+    handler.commit?.(root, {mode: "points", key: hKey, val: nextVal, cfg, viaKey: true});
+  }
+}, true);

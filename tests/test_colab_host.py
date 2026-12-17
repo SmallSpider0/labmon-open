@@ -519,6 +519,55 @@ class ColabGrabStateMachineTest(MediumTest):
         v = CLP.get_pool_host_view(pid, who=alice, t=T0 + 7)["grab"]
         self.assertEqual(v["next_check_at"], round(T0 + 33))
 
+    def test_1241_colab_grab_30s_settings_validation_and_scm_isolation(self) -> None:
+        """#1241：Colab 池默认 [30s, 300s] + 无限守候、支持 30 秒校验与 has_custom_config，SCM 仍守 1 分钟红线。"""
+        self.assertEqual(CLP.GRAB_MIN_INTERVAL_S, 30)
+        self.assertEqual(CLP.GRAB_DEFAULT_SETTINGS, {"min_s": 30, "max_s": 300, "min_min": 0.5, "max_min": 5, "default_wait_h": None})
+        with self.assertRaises(FG.GrabError):
+            FG.validate_settings({"min_min": 0.5, "max_min": 5})
+
+        pid, alice, _ = _seed_pool_env(self)
+        s0 = CLP.get_pool_host_view(pid, who=alice, t=T0)["grab"]["settings"]
+        self.assertEqual(s0, CLP.GRAB_DEFAULT_SETTINGS)
+
+        # 未显式保存过任何配置的空壳池 has_custom_config 为 False
+        fixtures.add_account("nova", "user", t=T0)
+        nova = _ident("nova")
+        CLP.ensure_pool("nova", t=T0)
+        self.assertFalse(CLP.get_pool("colab:nova", for_viewer=nova)["has_custom_config"])
+
+        # 支持 30 秒（min_s=30 或 min_min=0.5）与自定义秒级区间
+        s1 = CLP.update_colab_grab_settings(pid, {"min_s": 30, "max_s": 90}, who=alice, t=T0 + 1)["settings"]
+        self.assertEqual(s1, {"min_s": 30, "max_s": 90, "min_min": 0.5, "max_min": 1.5, "default_wait_h": None})
+        s2 = CLP.update_colab_grab_settings(pid, {"min_min": 0.5, "max_min": 2}, who=alice, t=T0 + 2)["settings"]
+        self.assertEqual(s2, {"min_s": 30, "max_s": 120, "min_min": 0.5, "max_min": 2, "default_wait_h": None})
+
+        # 非法值拦截：< 30s、> 3600s、min > max、秒与分钟矛盾
+        for bad in ({"min_s": 29}, {"min_min": 0.25}, {"max_s": 3601}, {"min_s": 120, "max_s": 60}, {"min_s": 30, "min_min": 1}):
+            with self.assertRaises(CLP.ColabPoolError) as cm:
+                CLP.update_colab_grab_settings(pid, bad, who=alice, t=T0 + 3)
+            self.assertEqual(cm.exception.code, 400)
+
+    def test_1241_colab_grab_30s_schedule_and_legacy_compat(self) -> None:
+        """#1241：历史纯分钟落盘无缝还原；30 秒区间调度不被 SCM 60 秒下限截断。"""
+        legacy = CLP.normalize_colab_grab_settings({"min_min": 3, "max_min": 7, "default_wait_h": None})
+        self.assertEqual(legacy, {"min_s": 180, "max_s": 420, "min_min": 3, "max_min": 7, "default_wait_h": None})
+        norm_grab = CLP._norm_colab_grab({"settings": {"min_min": 2, "max_min": 6, "default_wait_h": 12}})
+        self.assertEqual(norm_grab["settings"], {"min_s": 120, "max_s": 360, "min_min": 2, "max_min": 6, "default_wait_h": 12})
+
+        rng = random.Random(7)
+        for _ in range(10):
+            nxt = CLP.next_colab_random_check_at(T0, {"min_s": 30, "max_s": 45}, rng=rng)
+            self.assertGreaterEqual(nxt, round(T0 + 30))
+            self.assertLessEqual(nxt, round(T0 + 45))
+
+        pid, alice, _ = _seed_pool_env(self)
+        CLP.update_colab_grab_settings(pid, {"min_s": 30, "max_s": 30}, who=alice, t=T0)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_30s | python train.py", alice, t=T0)
+        CLP.colab_grab_tick(pid, t=T0, rng=random.Random(11))
+        v = CLP.get_pool_host_view(pid, who=alice, t=T0)["grab"]
+        self.assertEqual(v["next_check_at"], round(T0 + 30))
+
 
 class ColabHostDaemonAndAuthTest(MediumTest):
     """供给侧本机守护重启先对账、幂等防重开、白名单越权 403、多成员权限与令牌隔离单测。"""

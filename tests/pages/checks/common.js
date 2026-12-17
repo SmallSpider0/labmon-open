@@ -1880,4 +1880,40 @@ function registerSvgAndFilterMenu(ctx) {
     ok(keepRes.afterEv.pending === true && keepRes.afterEv.tlCalls === 0, "展开 tlhost 时 loadEvents 回调应置 PENDING 暂缓重绘：" + JSON.stringify(keepRes.afterEv));
     ok(keepRes.afterClose.fmenu === null && keepRes.afterClose.pending === false && keepRes.afterClose.rerCalls === 1, "关闭菜单后应消化 PENDING 补绘：" + JSON.stringify(keepRes.afterClose));
   });
+  t("common", "#1241 全站唯一可拖动时间轴组件（axisScaleToPct/axisPctToScale/renderAxisSlider range & points）", () => {
+    const C = ovCtx(OV, RR);
+    const r = run(C, `(() => {
+      const stops = [30, 60, 120, 300, 600, 1800, 3600];
+      const pcts = stops.map(v => axisScaleToPct(v, stops));
+      const back = pcts.map(p => Math.round(axisPctToScale(p, stops)));
+      const mid45 = axisScaleToPct(45, stops);
+      const back45 = Math.round(axisPctToScale(mid45, stops));
+      const hRange = renderAxisSlider({
+        kind: "demo-r", id: "demo-r", mode: "range", stops, lo: 30, hi: 300,
+        loLabel: "最小间隔", hiLabel: "最大间隔", loText: axisFmtSec(30), hiText: axisFmtSec(300),
+        headerLeft: "巡检随机间隔", headerRight: "30 秒 — 5 分",
+        ticks: stops.map(v => ({val: v, label: axisFmtSec(v)})),
+      });
+      const hPts = renderAxisSlider({
+        kind: "demo-p", id: "demo-p", mode: "points", stops: [1000, 2000], nowVal: 1400, allowAdd: true,
+        points: [
+          {key: "0", val: 1200, label: "已过节点", sub: "11-01", gone: true, valText: "2026-11-01"},
+          {key: "1", val: 1800, label: "截止日", sub: "11-10", gone: false, valText: "2026-11-10"},
+        ],
+      });
+      return {
+        pcts, back, mid45, back45, hRange, hPts,
+        fmt: [axisFmtSec(30), axisFmtSec(60), axisFmtSec(90), axisFmtSec(300), axisSecToMinStr(30), axisSecToMinStr(300)],
+      };
+    })()`);
+    ok(r.back.join(",") === "30,60,120,300,600,1800,3600", "非线性刻度映射与反映射必须严格互逆：" + r.back.join(","));
+    ok(Math.abs(r.pcts[1] - 100 / 6) < 0.01 && Math.abs(r.pcts[3] - 50) < 0.01, "主刻度应等距排布：" + JSON.stringify(r.pcts));
+    ok(r.back45 === 45 && Math.abs(r.mid45 - 100 / 12) < 0.01, "段内线性插值 45 秒应精确互逆：" + r.mid45 + "/" + r.back45);
+    ok(r.fmt.join("|") === "30 秒|1 分|1 分 30 秒|5 分|0.5|5", "时长格式化与分钟串转换应准确：" + r.fmt.join("|"));
+    ctx.clean(r.hRange, "#1241 range 时间轴渲染");
+    ctx.clean(r.hPts, "#1241 points 时间轴渲染");
+    has(r.hRange, 'role="slider"'); has(r.hRange, 'aria-valuetext="30 秒"'); has(r.hRange, 'aria-valuetext="5 分"');
+    has(r.hRange, "30 秒 — 5 分"); has(r.hRange, 'data-ax-fill');
+    has(r.hPts, 'data-ax-now'); has(r.hPts, "is-gone"); has(r.hPts, "can-add");
+  });
 }

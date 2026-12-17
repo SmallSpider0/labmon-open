@@ -124,7 +124,7 @@ module.exports = function register(ctx) {
     has(sc, 'data-cf="auto_groups" data-p="proj-a" checked');
     // 里程碑：日期框 + 可不填的时刻框 + 名字；告警：数字嵌在句子里，日志静默关着时置灰
     has(sc, 'type="date" data-cf="md:0" data-p="proj-a" value="2026-11-07"'); has(sc, 'type="time" data-cf="mt:0" data-p="proj-a" value=""'); has(sc, 'data-cf="mt:1" data-p="proj-a" value="12:00"');
-    has(sc, 'data-cf="ml:1" data-p="proj-a" value="投稿截止"'); has(sc, 'class="mtl"');
+    has(sc, 'data-cf="ml:1" data-p="proj-a" value="投稿截止"'); has(sc, 'data-ax="proj-markers"');
     has(sc, 'data-cf="a:gpu_idle_util" data-p="proj-a" value="5"'); has(sc, "关着：不报"); ok(!/data-cf="logon"[^>]*checked/.test(sc), "log_silent_min 为 0 时开关该关着");
     has(sc, '<div class="cf-save" data-cfv="save"></div>', "没改动时保存条该空着"); ok(!sc.includes("锁定了采集间隔"), "没定死间隔的不该提示");
     // 启动参数定了间隔的：那一行整排置灰、写明；日志静默开着
@@ -307,7 +307,7 @@ module.exports = function register(ctx) {
     // Codex 审查 #136：文件里不带年份的里程碑（load 经 parse_time 认得）按 cfg 带的 ts 填日期框，改别的里程碑不被它挡住，提交时补上年份
     const M0 = run(O, "JSON.stringify(D.projects[0].cfg.markers)");
     run(O, `D.projects[0].cfg.markers[0] = {date: "11-07", label: "开题", ts: new Date(2026, 10, 7, 23, 59, 59).getTime() / 1000}`);
-    f = cfSec(drw(O, "#/p/proj-a/manage")); has(f, 'type="date" data-cf="md:0" data-p="proj-a" value="2026-11-07"'); has(f, 'data-cf="mt:0" data-p="proj-a" value=""'); has(f, "<em>11-07</em>");
+    f = cfSec(drw(O, "#/p/proj-a/manage")); has(f, 'type="date" data-cf="md:0" data-p="proj-a" value="2026-11-07"'); has(f, 'data-cf="mt:0" data-p="proj-a" value=""'); has(f, ">11-07</em>");
     cfIn(O, "ml:1", "截稿"); f = cfSec(drw(O, "#/p/proj-a/manage")); ok(!f.includes("要选日期"), "不带年份的里程碑被当成没选日期");
     run(O, `SF = []; cfgAct("save", "proj-a")`);
     ok(JSON.stringify(run(O, "SF[0][1].set")) === JSON.stringify({markers: [{date: "2026-11-07", label: "开题"}, {date: "2026-11-13 12:00", label: "截稿"}]}), JSON.stringify(run(O, "SF")));
@@ -894,5 +894,62 @@ module.exports = function register(ctx) {
     ok(!run(U, 'visibleProject("proj-member")'), "普通用户对他人项目 visibleProject 必须为 false");
     const denyHtml = page(U, "#/p/proj-member");
     has(denyHtml, "看板上没有这个项目，或你的账号无权查看");
+  });
+  t("manage", "#1241 项目配置里程碑升级为共用可拖动时间轴（points 模式拖拽改日期保留时刻、键盘微调、点空白新增与只读拦截）", () => {
+    run(O, "CFE = Object.create(null); CFMSG = null");
+    const sc = cfSec(drw(O, "#/p/proj-a/manage"));
+    clean(sc, "#1241 项目里程碑可拖动时间轴");
+    has(sc, 'data-ax="proj-markers"'); has(sc, 'data-ax-now'); has(sc, 'data-ax-thumb="0"'); has(sc, 'data-ax-thumb="1"');
+    has(sc, "can-add", "可写项目应支持点击时间轴空白处快速新增里程碑");
+
+    const res = run(O, `(() => {
+      const m0 = D.projects[0].cfg.markers[0], m1 = D.projects[0].cfg.markers[1];
+      const orig1 = cfDate(m1);
+      const lo = cfTs("2026-11-01"), hi = cfTs("2026-11-21");
+      const mkNode = (attrs = {}) => {
+        const n = document.createElement("div");
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+        n.getBoundingClientRect = () => ({left: 0, top: 0, width: 400, height: 56, right: 400, bottom: 56});
+        return n;
+      };
+      const root = mkNode({"data-ax": "proj-markers", "data-p": "proj-a", "data-lo": String(lo), "data-hi": String(hi)});
+      const track = mkNode({"data-ax-track": ""});
+      const t1 = mkNode({"data-ax-thumb": "1"});
+      root.querySelector = s => (s === "[data-ax-track]" ? track : s === '[data-ax-thumb="1"]' ? t1 : null);
+      t1.closest = s => (s === "[data-ax]" ? root : s === "[data-ax-track]" ? track : s === "[data-ax-thumb]" ? t1 : null);
+      track.closest = s => (s === "[data-ax]" ? root : s === "[data-ax-track]" ? track : null);
+      const fireEv = (type, target, extra = {}) => {
+        let stop = false;
+        const ev = {type, target, pointerId: 2, button: 0, preventDefault() {}, stopImmediatePropagation() { stop = true; }, ...extra};
+        for (const cap of [true, false]) for (const l of document.on[type] || []) if (l.cap === cap && !stop) l.fn(ev);
+      };
+      // 1) 将带 12:00 时刻的第 2 个里程碑（原 2026-11-15 12:00）拖到 50% 处（2026-11-11）并保留 12:00
+      fireEv("pointerdown", t1, {clientX: 280});
+      fireEv("pointermove", t1, {clientX: 200});
+      fireEv("pointerup", t1, {clientX: 200});
+      const afterDrag = CFE["proj-a"]?.v?.markers?.[1]?.date;
+      // 2) 键盘在里程碑 1 按 ArrowRight 推进 1 天（仍保留 12:00）
+      fireEv("keydown", t1, {key: "ArrowRight"});
+      const afterKey = CFE["proj-a"]?.v?.markers?.[1]?.date;
+      // 3) 点击轨道空白处（75% -> 2026-11-16）快速新增一个里程碑
+      const nBefore = CFE["proj-a"]?.v?.markers?.length;
+      fireEv("pointerdown", track, {clientX: 300});
+      const nAfter = CFE["proj-a"]?.v?.markers?.length;
+      const addedDate = CFE["proj-a"]?.v?.markers?.[nAfter - 1]?.date;
+      return {orig1, afterDrag, afterKey, nBefore, nAfter, addedDate};
+    })()`);
+    ok(res.orig1.endsWith(" 12:00"), "基线里程碑 1 应带 12:00 时刻：" + res.orig1);
+    ok(res.afterDrag === "2026-11-11 12:00", "拖拽改日期必须按天吸附并保留原有时刻：" + res.afterDrag);
+    ok(res.afterKey === "2026-11-12 12:00", "键盘 ArrowRight 应推进 1 天并保留时刻：" + res.afterKey);
+    ok(res.nAfter === res.nBefore + 1 && res.addedDate === "2026-11-16", "点击轨道空白处应在对应日期新增里程碑：" + JSON.stringify(res));
+
+    // 只读态：渲染禁用态、无 can-add 且点击/拖拽不写入草稿
+    const RO = mkCtx(ovSrc, OV, {filename: "overview.js", protocol: "file:"});
+    RO.RR = RR;
+    const roSc = cfSec(drw(RO, "#/p/proj-a/manage"));
+    has(roSc, 'data-ax="proj-markers"');
+    has(roSc, "is-dis", "只读模式下里程碑时间轴应标为禁用态");
+    ok(!roSc.includes("can-add"), "只读模式下绝不可开放点击空白处新增里程碑");
+    run(O, "CFE = Object.create(null)");
   });
 };

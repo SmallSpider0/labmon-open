@@ -3437,4 +3437,91 @@ module.exports = function register(ctx) {
     ok(!/\.colab-role-(?:col|grid)\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
       ".colab-role-col 与 .colab-role-grid 不得使用像素 flex-basis");
   });
+  ta("overview", "#1241 Colab 自动抢卡设置：双端点非线性时间轴（30秒–60分）、指针拖拽、键盘微调与 30 秒保存", async () => {
+    const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
+    snap._colab_host["colab:boss"].grab.settings = {min_s: 30, max_s: 300, min_min: 0.5, max_min: 5, default_wait_h: null};
+    const calls = [];
+    const fakeFetch = async (u, o) => {
+      const body = o?.body ? JSON.parse(o.body) : null;
+      calls.push([u, body]);
+      if (u === "api/colab/pools/colab:boss/host") return {ok: true, status: 200, json: async () => structuredClone(snap._colab_host["colab:boss"])};
+      if (u === "api/colab/pools/colab:boss/grab/settings") {
+        snap._colab_host["colab:boss"].grab.settings = {min_s: body.min_s, max_s: body.max_s, min_min: body.min_min, max_min: body.max_min, default_wait_h: body.default_wait_h};
+        return {ok: true, status: 200, json: async () => ({ok: true, settings: snap._colab_host["colab:boss"].grab.settings})};
+      }
+      if (u === "overview.json" || u.startsWith("overview.json?")) return {ok: true, status: 200, json: async () => structuredClone(snap)};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js", fetch: fakeFetch, me: bossMe});
+    C.RR = RR;
+    run(C, 'nav("#/colab/grab/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
+    const h = el(C, "drwp").innerHTML;
+    clean(h, "#1241 Colab 自动抢卡时间轴抽屉");
+    has(h, 'data-ax="colab-grab"', "应渲染共用时间轴组件");
+    has(h, "30 秒 — 5 分", "新默认应显示 30 秒 — 5 分");
+    for (const lbl of ["30秒", "1分", "2分", "5分", "10分", "30分", "60分"]) has(h, `>${lbl}<`, "应渲染非线性刻度：" + lbl);
+    has(h, 'min="0.5" max="60" step="0.5" data-cgrabf="min_min" value="0.5"');
+
+    // 模拟 Pointer 拖拽左端点到 1 分（1/6 宽度）与右端点到 10 分（4/6 宽度），再测试 Escape 还原与键盘微调
+    const dragRes = run(C, `(() => {
+      const mkNode = (attrs = {}) => {
+        const n = document.createElement("div");
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+        n.getBoundingClientRect = () => ({left: 0, top: 0, width: 600, height: 28, right: 600, bottom: 28});
+        return n;
+      };
+      const root = mkNode({"data-ax": "colab-grab", "data-pid": "colab:boss"});
+      const track = mkNode({"data-ax-track": ""});
+      const fill = mkNode({"data-ax-fill": ""});
+      const valEl = mkNode({"data-ax-val": ""});
+      const tLo = mkNode({"data-ax-thumb": "lo"});
+      const tHi = mkNode({"data-ax-thumb": "hi"});
+      const map = {"[data-ax-track]": track, "[data-ax-fill]": fill, "[data-ax-val]": valEl, '[data-ax-thumb="lo"]': tLo, '[data-ax-thumb="hi"]': tHi};
+      root.querySelector = s => map[s] || null;
+      const attachClosest = (el, selfSel) => {
+        el.closest = s => (s === "[data-ax]" ? root : s === "[data-ax-track]" ? track : s === selfSel ? el : null);
+      };
+      attachClosest(tLo, "[data-ax-thumb]"); attachClosest(tHi, "[data-ax-thumb]");
+      track.closest = s => (s === "[data-ax]" ? root : s === "[data-ax-track]" ? track : null);
+      const fireEv = (type, target, extra = {}) => {
+        let stop = false;
+        const ev = {type, target, pointerId: 1, button: 0, preventDefault() {}, stopImmediatePropagation() { stop = true; }, ...extra};
+        for (const cap of [true, false]) for (const l of document.on[type] || []) if (l.cap === cap && !stop) l.fn(ev);
+      };
+      // 1) 拖左端点到 100px（1/6 -> 60s = 1分）
+      fireEv("pointerdown", tLo, {clientX: 0});
+      const dragging = editing();
+      fireEv("pointermove", tLo, {clientX: 100});
+      fireEv("pointerup", tLo, {clientX: 100});
+      const afterLo = {...CGRAB.cfg, text: valEl.textContent};
+      // 2) 拖右端点到 400px（4/6 -> 600s = 10分），但按 Escape 取消应还原为 5 分
+      fireEv("pointerdown", tHi, {clientX: 300});
+      fireEv("pointermove", tHi, {clientX: 400});
+      fireEv("keydown", tHi, {key: "Escape"});
+      const afterEsc = {...CGRAB.cfg};
+      // 3) 键盘在左端点按 Home 回到 30 秒，右端点按 PageUp 跳到 10 分
+      fireEv("keydown", tLo, {key: "Home"});
+      fireEv("keydown", tHi, {key: "PageUp"});
+      const afterKey = {...CGRAB.cfg, text: valEl.textContent};
+      return {dragging, afterLo, afterEsc, afterKey, idleAfter: editing()};
+    })()`);
+    ok(dragRes.dragging === true && dragRes.idleAfter === false, "拖拽期间 editing() 应置真防刷新，松手恢复");
+    ok(dragRes.afterLo.min_s === 60 && dragRes.afterLo.min_min === "1" && dragRes.afterLo.text === "1 分 — 5 分", "拖左端点应同步状态与读数：" + JSON.stringify(dragRes.afterLo));
+    ok(dragRes.afterEsc.max_s === 300 && dragRes.afterEsc.max_min === "5", "Escape 取消应恢复原值：" + JSON.stringify(dragRes.afterEsc));
+    ok(dragRes.afterKey.min_s === 30 && dragRes.afterKey.max_s === 600 && dragRes.afterKey.text === "30 秒 — 10 分", "键盘微调应精确步进：" + JSON.stringify(dragRes.afterKey));
+
+    // 保存提交 30 秒（min_s=30, min_min=0.5）与 10 分（max_s=600, max_min=10）
+    await run(C, 'colabGrabAct("save-cfg", "")');
+    const saved = calls.find(([u]) => u === "api/colab/pools/colab:boss/grab/settings");
+    ok(!!saved && saved[1]?.min_s === 30 && saved[1]?.max_s === 600 && saved[1]?.min_min === 0.5 && saved[1]?.max_min === 10 && saved[1]?.default_wait_h === null,
+      "保存应提交 30 秒与 10 分并保留无限守候：" + JSON.stringify(saved));
+
+    // 非法 < 30 秒（如 0.2 分）前端应立即拦截不发请求
+    const cntBefore = calls.length;
+    run(C, 'CGRAB.cfg.min_min = "0.2";');
+    await run(C, 'colabGrabAct("save-cfg", "")');
+    ok(calls.length === cntBefore && String(run(C, "CGRAB.err") || "").includes("0.5–60"), "小于 0.5 分钟应拦截并报中文错误");
+  });
 };

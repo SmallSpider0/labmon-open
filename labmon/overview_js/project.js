@@ -538,17 +538,68 @@ function cfRhythm(X) {
   return `<div class="rhy" data-cfv="rhy" ${tip(`采集：每 ${dur(iv)} 读一次各主机与日志；刷新：打开的项目页每 ${dur(rf)} 重画一次`)}><span>采集</span>${tk(iv, "")}<span>刷新</span>${tk(rf, " r")}`
     + `<div class="ax"><span>0</span><span>${cfDur("", W / 2)}</span><span>${cfDur("", W)}</span></div></div>`;
 }
-// 里程碑：小时间轴（已过变灰、现在一根线）+ 每行日期、可选的时刻、名字、还有多久、×
+// 里程碑：复用 common.js 唯一可拖动时间轴（points 模式：已过变灰、「现在」红竖线、拖动圆点改日期、点空白处新增）+ 下方明细行联动
+const cfDayStr = t => { const d = new Date(1000 * t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const cfMarkerWithDay = (m, day) => { const [, hm = ""] = String(m?.date || "").split(" "); return day + (hm ? " " + hm : ""); };
+const cfMarkerSnapTs = (ts, baseDate = "") => {
+  const day = cfDayStr(ts);
+  const full = cfMarkerWithDay({date: baseDate}, day);
+  return cfTs(full) ?? ts;
+};
+function cfMarkerSpan(ms, now) {
+  if (!ms.length) return {lo: now - 3 * 86400, hi: now + 30 * 86400};
+  const xs = ms.map(m => m.t).concat(now);
+  const minT = Math.min(...xs), maxT = Math.max(...xs);
+  const span = Math.max(14 * 86400, maxT - minT);
+  const padS = Math.max(3 * 86400, Math.round(span * 0.15));
+  return {lo: minT - padS, hi: maxT + padS};
+}
+function cfMarkerSyncRowDom(pid, idx, dateStr, now) {
+  const sec = document.getElementById("cfgsec");
+  if (!sec?.querySelector) return;
+  const row = sec.querySelector(`.mk-row[data-f="m:${idx}"]`);
+  if (!row) return;
+  const [d] = dateStr.split(" ");
+  const dtIn = /** @type {HTMLInputElement | null} */ (row.querySelector(`input[data-cf="md:${idx}"]`));
+  if (dtIn && dtIn.value !== d) dtIn.value = d;
+  const t = cfTs(dateStr);
+  row.classList.toggle("gone", t != null && t < now);
+  const mw = row.querySelector(`[data-cfv="mw:${idx}"]`);
+  if (mw) mw.textContent = t == null ? "" : t < now ? "已过" : `还有 ${cfDur("", t - now)}`;
+}
 function cfMarkers(X) {
-  const now = D.generated, ms = X.v.markers.map(m => ({...m, t: cfTs(m.date)})).filter(m => m.t != null);
+  const now = D.generated;
+  const ms = X.v.markers.map((m, i) => ({...m, i, t: cfTs(m.date)})).filter(m => m.t != null);
   let track = `<div class="sm mut cf-none">没有里程碑：项目页的时间线上不画竖线。</div>`;
-  if (ms.length) {
-    const xs = ms.map(m => m.t).concat(now), lo = Math.min(...xs) - 2 * 86400, hi = Math.max(...xs) + 2 * 86400, P = t => (100 * (t - lo) / (hi - lo)).toFixed(2);
-    let last = -99;
-    track = `<div class="mtl"><div class="ln"></div><div class="past" style="width:${P(now)}%"></div>` + ms.sort((a, b) => a.t - b.t).map(m => {
-      const x = +P(m.t), show = x - last >= 16; if (show) last = x;      // 挨得太近的名字不写在轴上（悬停看）
-      return `<div class="mk${m.t < now ? " gone" : ""}" style="left:${x}%" ${tip(`${m.label || m.date}：${m.date}`)}>${show ? `<span>${esc(m.label || m.date)}</span>` : ""}<i></i><em>${esc(m.date.slice(5, 10))}</em></div>`;
-    }).join("") + `<div class="now" style="left:${P(now)}%"><span>现在</span></div></div>`;
+  if (ms.length || X.write) {
+    const {lo, hi} = cfMarkerSpan(ms, now);
+    const sameYear = new Date(1000 * lo).getFullYear() === new Date(1000 * hi).getFullYear();
+    const fmtEdge = t => { const s = cfDayStr(t); return sameYear ? s.slice(5, 10) : s.slice(0, 7); };
+    const pts = ms.map(m => ({
+      key: String(m.i),
+      val: m.t,
+      label: m.label || m.date.slice(5, 10),
+      sub: m.date.slice(5, 10),
+      gone: m.t < now,
+      ariaLabel: `里程碑 ${m.label || m.date}`,
+      valText: m.date,
+      tip: `${m.label || m.date}：${m.date}${X.write ? "（左右拖动可改日期）" : ""}`,
+    }));
+    track = renderAxisSlider({
+      kind: "proj-markers",
+      id: `pmk-ax-${X.p.id}`,
+      mode: "points",
+      stops: [lo, hi],
+      nowVal: now,
+      points: pts,
+      ticks: [{val: lo, label: fmtEdge(lo)}, {val: hi, label: fmtEdge(hi)}],
+      allowAdd: X.write,
+      disabled: !X.write,
+      headerLeft: ms.length ? (X.write ? "拖动圆点改日期 · 点空白处新增" : "里程碑时间轴") : "点击时间轴空白处可快速添加里程碑",
+      headerRight: ms.length ? `${ms.length} 个` : "",
+      ariaLabel: "项目里程碑时间轴",
+      meta: {p: X.p.id, lo: Math.round(lo), hi: Math.round(hi)},
+    });
   }
   const lmax = X.S.label?.max ?? 40;
   const rows = X.v.markers.map((m, i) => {
@@ -984,3 +1035,62 @@ sortBind({handle: ".gp-hd[data-sort]", row: ".gp-row[data-gi]", cover: ".cf-save
   if (from !== to && p?.cfg && canWrite(p.id)) { const gs = cfgEdit(p).v.groups, [x] = gs.splice(from, 1); gs.splice(to, 0, x); }
   if (from !== to || PENDING) render(false);
 }});
+// 项目里程碑拖动改日期与点击轴空白处快速新增（common.js 的 bindAxisSlider，points 模式）
+bindAxisSlider("proj-markers", {
+  read(root) {
+    const pid = root.getAttribute("data-p") || "";
+    const p = D.projects.find(x => x.id === pid);
+    if (!p?.cfg) return null;
+    const X = cfgCtx(p);
+    const ms = X.v.markers.map((m, i) => ({...m, i, t: cfTs(m.date)})).filter(m => m.t != null);
+    const span = cfMarkerSpan(ms, D.generated);
+    const attrLo = Number(root.getAttribute("data-lo")), attrHi = Number(root.getAttribute("data-hi"));
+    const lo = Number.isFinite(attrLo) && Number.isFinite(attrHi) && attrHi > attrLo ? attrLo : span.lo;
+    const hi = Number.isFinite(attrLo) && Number.isFinite(attrHi) && attrHi > attrLo ? attrHi : span.hi;
+    return {
+      mode: "points",
+      pid,
+      stops: [lo, hi],
+      points: ms.map(m => ({key: String(m.i), val: m.t})),
+      snap: ts => cfMarkerSnapTs(ts),
+      step: 86400,
+      allowAdd: X.write,
+      disabled: !X.write,
+      formatPoint(key, val) {
+        const m = X.v.markers[+key];
+        const day = cfDayStr(val);
+        const full = cfMarkerWithDay(m, day);
+        const t = cfTs(full) ?? val;
+        return {sub: day.slice(5, 10), valText: full, gone: t < D.generated};
+      },
+    };
+  },
+  preview(root, ch) {
+    const p = D.projects.find(x => x.id === ch.cfg.pid);
+    const i = +ch.key;
+    const m = p?.cfg ? (CFE[p.id]?.v || cfgDraft(p.cfg, p)).markers[i] : null;
+    if (!m) return;
+    const full = ch.cancelled ? m.date : cfMarkerWithDay(m, cfDayStr(ch.val));
+    cfMarkerSyncRowDom(ch.cfg.pid, i, full, D.generated);
+  },
+  commit(root, ch) {
+    const p = D.projects.find(x => x.id === ch.cfg.pid);
+    if (!p?.cfg || !canWrite(p.id)) return;
+    const E = cfgEdit(p), i = +ch.key, m = E.v.markers[i];
+    if (!m) return;
+    E.err = E.field = null; CFMSG = null;
+    m.date = cfMarkerWithDay(m, cfDayStr(ch.val));
+    render(false);
+    if (ch.viaKey) {
+      document.querySelector?.(`#cfgsec [data-ax="proj-markers"] [data-ax-thumb="${i}"]`)?.focus?.({preventScroll: true});
+    }
+  },
+  addAt(root, val, cfg) {
+    const p = D.projects.find(x => x.id === cfg.pid);
+    if (!p?.cfg || !canWrite(p.id)) return;
+    const E = cfgEdit(p);
+    E.err = E.field = null; CFMSG = null;
+    E.v.markers.push({date: cfDayStr(val), label: ""});
+    render(false);
+  },
+});
