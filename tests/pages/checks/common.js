@@ -2471,5 +2471,52 @@ function registerSvgAndFilterMenu(ctx) {
     fire(P1, "click", pgBtn);
     ok(run(P1, 'KPI_OPEN === "__logtail__"'), "点击项目页终端图标应打开日志弹窗");
     ok(el(P1, "kpi-modal-t").textContent === `任务日志 · ${runJ.id}`, "项目页日志弹窗标题应为「任务日志 · <job>」");
+
+    // 7. Codex R1 P2 回归：跨车道同名运行/静默/失败/核验告警按 start_ts、attempt_id、车道名精确消歧；有歧义时不盲选第一个
+    const dupSnap = clone(PJ);
+    dupSnap.hosts = [
+      {id: "srv-a", label: "主卡机A", ok: true},
+      {id: "srv-b", label: "主卡机B", ok: true},
+    ];
+    dupSnap.lanes = [
+      {id: "lane-a", host: "srv-a", label: "车道A", queue: "qa.txt", root: "/r"},
+      {id: "lane-b", host: "srv-b", label: "车道B", queue: "qb.txt", root: "/r"},
+      {id: "pool:p1:lane-c", host: "srv-b", label: "共享车道C", queue: "qc.txt", root: "/r", shared: "pool:p1"},
+    ];
+    dupSnap.jobs = [
+      {id: "same_run", lane: "lane-a", host: "srv-a", status: "running", start_ts: 1700001111.4, attempt_id: "att-a"},
+      {id: "same_run", lane: "lane-b", host: "srv-b", status: "running", start_ts: 1700002222.8, attempt_id: "att-b"},
+      {id: "tie_run", lane: "lane-a", host: "srv-a", status: "running", start_ts: 1700003333},
+      {id: "tie_run", lane: "lane-b", host: "srv-b", status: "running", start_ts: 1700003333},
+      {id: "same_fail", lane: "lane-a", host: "srv-a", status: "failed", start_ts: 1700004000},
+      {id: "same_fail", lane: "lane-b", host: "srv-b", status: "failed", start_ts: 1700005000},
+      {id: "ver_j", lane: "pool:p1:lane-c", host: "srv-b", status: "queued", verify: true},
+    ];
+    const PD = pjCtx(dupSnap, EVN);
+    // log_silent 消息不含车道名，必须按 start_ts 精确指向 lane-b（srv-b / qb.txt），而非盲选第一个 lane-a
+    const bSilent = run(PD, 'pageAlertLogTailBtn({key: "log_silent:same_run:1700002222:1h", to: "agent", msg: "任务 same_run 的日志已 60 分钟没更新"})');
+    has(bSilent, 'data-lt-host="srv-b"', "log_silent 应按 start_ts 命中 lane-b 主机 srv-b");
+    has(bSilent, 'data-lt-jobs="qb.txt"', "log_silent 应按 start_ts 命中 lane-b 清单 qb.txt");
+    // 过时 start_ts 不得误连到另一条正在运行的同名任务
+    ok(run(PD, 'pageAlertLogTailBtn({key: "noprogress:same_run:1700009999:1h", to: "agent", msg: "任务 same_run（主卡机A 车道A）无进度"}) === ""'),
+      "不匹配的旧 start_ts 不得误连到其他运行实例");
+    // 无 start_ts 且消息无车道名的 log_silent 存在多个候选：必须返回空串，绝不盲选第一个
+    ok(run(PD, 'pageAlertLogTailBtn({key: "log_silent:same_run", to: "agent", msg: "任务 same_run 的日志已 30 分钟没更新"}) === ""'),
+      "无 start_ts 且无法消歧的多候选 log_silent 不得盲选第一个");
+    // 同秒开跑且消息无车道名：仍存在 2 个候选，不得盲选第一个
+    ok(run(PD, 'pageAlertLogTailBtn({key: "log_silent:tie_run:1700003333", to: "agent", msg: "任务 tie_run 的日志已 30 分钟没更新"}) === ""'),
+      "同秒开跑且无车道名消歧的多候选告警不得盲选第一个");
+    // 同秒开跑但 noprogress 消息带了后端格式（主卡机B 车道B）→ 可唯一消歧到 lane-b
+    const bTieMsg = run(PD, 'pageAlertLogTailBtn({key: "noprogress:tie_run:1700003333:2h", to: "agent", msg: "任务 tie_run（主卡机B 车道B）已跑 2h"})');
+    has(bTieMsg, 'data-lt-host="srv-b"', "同秒开跑带消息车道名应唯一消歧到 srv-b");
+    // 同名失败任务：带（主卡机B 车道B）或 retry 目标可唯一消歧；无消歧信息时不盲选第一个
+    const bFailMsg = run(PD, 'pageAlertLogTailBtn({key: "failed:same_fail", to: "agent", msg: "任务失败：same_fail（主卡机B 车道B）；要重跑请执行 labmon queue retry srv-b qb.txt --project p --job same_fail"})');
+    has(bFailMsg, 'data-lt-host="srv-b"', "同名失败告警应按消息车道名与 retry 目标唯一命中 srv-b");
+    ok(run(PD, 'pageAlertLogTailBtn({key: "failed:same_fail", to: "agent", msg: "任务失败：same_fail"}) === ""'),
+      "同名失败告警缺少车道消歧信息时不得盲选第一个");
+    // 含冒号的 lane.id 的 verify 告警应准确拆出 lane.id 与 jobId 并指向逻辑池宿主
+    const bVerify = run(PD, `pageAlertLogTailBtn({key: "verify:${dupSnap.id}:pool:p1:lane-c:ver_j", to: "agent", msg: "共享清单 qc.txt 的 ver_j 上次中断"})`);
+    has(bVerify, 'data-lt-host="pool:p1"', "含冒号 lane.id 的 verify 告警应精确命中共享池车道");
+    has(bVerify, 'data-lt-job="ver_j"', "verify 告警应保留正确任务名 ver_j");
   });
 }

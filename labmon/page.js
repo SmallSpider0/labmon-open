@@ -1092,6 +1092,7 @@ function pageJobLogTailBtn(j, l = null, opts = {}) {
   }, opts);
 }
 // 项目页顶部告警项关联具体任务时附直达日志图标按钮（失败 / 无进度 / 日志静默 / 核验告警，#1303）
+// 严格按 start_ts、attempt_id、laneId 与告警消息中的车道/重试目标消歧；候选不唯一时绝不盲选第一个。
 function pageAlertLogTailBtn(a) {
   if (!a || typeof a !== "object") return "";
   if (a.job && (a.queue || a.jobs) && a.host) {
@@ -1108,29 +1109,70 @@ function pageAlertLogTailBtn(a) {
   const key = String(a.key || "");
   const jobs = Array.isArray(D.jobs) ? D.jobs : [];
   if (!key || !jobs.length) return "";
-  const pickJob = (jobId, wantStatus, laneId = "") => {
-    if (!jobId) return null;
-    const cands = jobs.filter(j => j.id === jobId && (!laneId || j.lane === laneId));
-    if (!cands.length) return null;
-    if (cands.length === 1) return cands[0];
-    const msg = String(a.page ?? a.msg ?? "");
-    return cands.find(j => {
-      if (wantStatus && j.status !== wantStatus) return false;
-      const ln = D.lanes.find(x => x.id === j.lane) || {id: j.lane, host: j.host};
-      return msg.includes(laneName(ln, D.hosts));
-    }) || cands.find(j => !wantStatus || j.status === wantStatus)
-      || cands[0];
+  const lanes = Array.isArray(D.lanes) ? D.lanes : [];
+  const laneById = id => lanes.find(x => x.id === id) || null;
+  const msg = String(a.page ?? a.msg ?? "");
+  const aAttempt = String(a.attempt_id || "").trim();
+  const aLane = String(a.lane || "").trim();
+  const aStart = a.start_ts != null && a.start_ts !== "" && Number.isFinite(Number(a.start_ts)) ? Math.trunc(Number(a.start_ts)) : null;
+
+  const matchMsgLane = j => {
+    if (!msg) return false;
+    const ln = laneById(j.lane) || {id: j.lane, host: j.host, label: ""};
+    const h = hostOf(ln.host || j.host);
+    const whereFull = h?.label && ln.label ? `${h.label} ${ln.label}` : "";
+    if (whereFull && msg.includes(`（${whereFull}）`)) return true;
+    const dispName = laneName(ln, D.hosts);
+    if (dispName && msg.includes(`（${dispName}）`)) return true;
+    const qHost = ln.host || j.host || "";
+    const qFile = ln.queue || ln.jobs || j.queue || "";
+    if (qHost && qFile && msg.includes(`labmon queue retry ${qHost} ${qFile} `)) return true;
+    return false;
   };
+
+  const pickUnique = (jobId, {wantStatus = "", laneId = "", startTs = null} = {}) => {
+    if (!jobId) return null;
+    const effLane = laneId || aLane;
+    const effStart = startTs != null ? startTs : aStart;
+    let cands = jobs.filter(j => j.id === jobId && (!effLane || j.lane === effLane));
+    if (wantStatus) cands = cands.filter(j => j.status === wantStatus);
+    if (aAttempt) cands = cands.filter(j => String(j.attempt_id || "") === aAttempt);
+    if (effStart != null) cands = cands.filter(j => j.start_ts != null && Math.trunc(Number(j.start_ts)) === effStart);
+    if (cands.length === 1) return cands[0];
+    if (cands.length <= 1) return null;
+    const byMsg = cands.filter(matchMsgLane);
+    return byMsg.length === 1 ? byMsg[0] : null;
+  };
+
   let hit = null;
   if (key.startsWith("failed:")) {
-    hit = pickJob(key.slice(7), "failed");
+    hit = pickUnique(key.slice(7), {wantStatus: "failed"});
   } else if (key.startsWith("noprogress:") || key.startsWith("log_silent:")) {
     const rest = key.slice(key.indexOf(":") + 1);
-    const stripped = rest.replace(/:(?:1h|2h|4h|8h)$/, "").replace(/:\d{9,}$/, "");
-    hit = pickJob(rest, "running") || pickJob(stripped, "running");
+    const noTier = rest.replace(/:(?:1h|2h|4h|8h)$/, "");
+    const mTs = noTier.match(/:(\d{9,})$/);
+    if (mTs) {
+      hit = pickUnique(noTier.slice(0, mTs.index), {wantStatus: "running", startTs: Number(mTs[1])});
+    }
+    if (!hit) {
+      hit = pickUnique(noTier, {wantStatus: "running"});
+    }
   } else if (key.startsWith("verify:")) {
-    const parts = key.split(":");
-    if (parts.length >= 4) hit = pickJob(parts.slice(3).join(":"), "", parts[2]) || pickJob(parts.slice(3).join(":"), "");
+    const projId = String(D.id || D.project || "");
+    const prefix = projId ? `verify:${projId}:` : "";
+    const tail = prefix && key.startsWith(prefix) ? key.slice(prefix.length) : key.split(":").slice(2).join(":");
+    // 按已知车道 ID 前缀匹配，兼容含冒号的 lane.id（如 ephemeral:colab-t4-01 / pool:a100:q1）
+    const laneHits = lanes
+      .filter(ln => ln?.id && tail.startsWith(`${ln.id}:`))
+      .sort((x, y) => y.id.length - x.id.length);
+    for (const ln of laneHits) {
+      const h = pickUnique(tail.slice(ln.id.length + 1), {laneId: ln.id});
+      if (h) { hit = h; break; }
+    }
+    if (!hit && !laneHits.length) {
+      const parts = key.split(":");
+      if (parts.length === 4) hit = pickUnique(parts[3], {laneId: parts[2]});
+    }
   }
   return hit ? pageJobLogTailBtn(hit, null, {cls: "al-lt"}) : "";
 }
