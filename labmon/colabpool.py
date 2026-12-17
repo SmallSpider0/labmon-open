@@ -27,7 +27,7 @@ from .records import log_events
 from .state import file_sig, load_json, read_rows_since, state_dir
 from .worker import ops as WOPS
 from .worker import pure as WP
-from .colab_pool import model, pools, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab
+from .colab_pool import model, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab
 
 from .colab_pool.model import (
     COLAB_POOL_PREFIX, USER_ID_RE, COLAB_POOL_RE, DEFAULT_MAX_CONCURRENT, MAX_CONCURRENT_LIMIT,
@@ -42,11 +42,12 @@ from .colab_pool.model import (
     GRAB_STOP_ALERT_STREAK, GRAB_LAUNCH_FAIL_TRIP,
 )
 from .colab_pool.pools import (
-    accept_invite, decline_invite, withdraw_invite, invitations, leave_pool, retry_share,
+    accept_invite, decline_invite, withdraw_invite, invitations, retry_share,
     ensure_migrated, ensure_pool, get_pool, is_owner, is_member, need_pool_member, need_pool_owner, user_pool_ids,
-    list_pools_for_user, can_manage_weights, update_pool_config, add_member, remove_member, user_delete_block_reason,
-    remove_user_memberships, get_provider_state, save_drive_summary, cu_ledger, pool_host_summary,
+    list_pools_for_user, can_manage_weights, update_pool_config, add_member, user_delete_block_reason,
+    get_provider_state, save_drive_summary, cu_ledger, pool_host_summary,
 )
+from .colab_pool.revocation import leave_pool, remove_member, remove_user_memberships
 from .colab_pool.billing import save_provider_state, record_ended_instance
 from .colab_pool.attempts import (
     record_attempt_start, record_attempt_finish, confirm_instance_stopped, acquire_lease, release_lease,
@@ -178,8 +179,8 @@ _empty_cu_ledger = pools._empty_cu_ledger
 _virtual_default_pool = pools._virtual_default_pool
 _is_member_in_conn = pools._is_member_in_conn
 _require_member_in_tx = pools._require_member_in_tx
-_revoke_member_in_tx = pools._revoke_member_in_tx
-_notify_stop_targets = pools._notify_stop_targets
+_revoke_member_in_tx = revocation._revoke_member_in_tx
+_notify_stop_targets = revocation._notify_stop_targets
 _pool_unfinished_reason_in_conn = pools._pool_unfinished_reason_in_conn
 _cu_ledger_in_conn = pools._cu_ledger_in_conn
 _overlap_s = billing._overlap_s
@@ -280,7 +281,7 @@ _handle_keepalive_ack = grab._handle_keepalive_ack
 
 
 # 与 worker 门面一致，覆盖与恢复旧入口时也更新持有同一绑定的子模块。
-_MODULES = (model, pools, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab,)
+_MODULES = (model, pools, revocation, billing, schedule, attempts, provider, budgets, queue, leases, views, sessions, grab,)
 
 
 class _Facade(_types.ModuleType):

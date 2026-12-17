@@ -928,10 +928,9 @@ def _prepare_card_stop_in_tx(
                 from .sync import cancel_preparation
                 cancel_preparation(conn, card, now, stopped=True)
                 if release:
-                    _enter_releasing_in_tx(target.pid, p_owner, sname, card, grab, now,
-                                           reason="准备期间取消并释卡", events=rel_events)
+                    card.update(release_after_cancel=True, release_reason="准备期间取消并释卡")
                 _save_grab_in_tx(conn, target.pid, pstate, grab, now)
-                return 0, release
+                return 0, False
             DP.start_delivery(card, now)
             already_stopping_same = (
                 card.get("state") in ("resetting", "draining_release", "releasing")
@@ -1210,7 +1209,7 @@ def queue_kill(
         flush_pool_side_effects(pid, t=now)
 
     # 阶段 2：优先派发 pool_lease_reset；保卡模式通道不可用严禁静默升级为整机 want_stop
-    if ep_host_pre and aid and stop_host:
+    if reset_gen and ep_host_pre and aid and stop_host:
         save_before_stop(pid, stop_host, stop_inst, aid, now)
     if reset_gen:
         confirmed, stage, keep_card_cleaned, release_drained_now = _dispatch_kill(

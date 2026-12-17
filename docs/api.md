@@ -253,7 +253,7 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
   - `POST /api/queue/add` 对 Colab 池新增返回 `job_ids`（任务名到数字 `job_id` 映射）；冷启与热卡复用统一注入共享下载缓存 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`。
 - **心跳协议与排队/热卡状态**：
   - `POST /api/colab/provider/heartbeat` 扩展 `sync_protocol`（`0|1`）、`drive_sync_ready`（仅 `sync_protocol=1`、`drive_share_ready=true`、`drive_scope_level="full"` 且供给端明确就绪时为 `true`）、`owner_folder_id` 与 `sync_receipts[]`，响应返回 `sync_assignments[]`；`effective_require_drive_sync` 在共享就绪、自动同步就绪或配置 `require_drive_sync=true` 时生效。
-  - 热卡准备取消、失败或启动明确拒收后，卡进入 `reconcile_hold`。心跳下发 `drive_stage="cancel_prepare"`，不含文件计划，撤权后仍可清理。供给端确认 VM 已撤销预约后回报 `state="prepare_cancelled"`。实例、启动操作、租约、代次、任务与尝试全部匹配才恢复 `warm_idle`。断连期间下一单不计准备时间。
+  - 热卡准备取消、失败或启动明确拒收后，卡进入 `reconcile_hold`。心跳下发 `drive_stage="cancel_prepare"`，不含文件计划，撤权后仍可清理。供给端确认 VM 已撤销预约后回报 `state="prepare_cancelled"`。实例、启动操作、租约、代次、任务与尝试全部匹配后，已申请释卡的直接转入 `releasing`，其余恢复 `warm_idle`。断连期间下一单不计准备时间。
   - 可见排队预览行可带 `drive_stage="preparing"` 与 `drive_block_reason`（`invalid_drive`、`drive_auth_upgrade_required`、`drive_binding_pending`、`drive_not_ready`）；他人匿名行剥离上述明细。
 - **本人交付投影（`drive_result`）与 `waits.py` 交付等待**：
   - 队列列表行（`GET /api/queue/ls`）、按查看者裁剪的总览 `hosts[].done` 与 `ephemeral_ended[].done`、项目快照 `jobs[]`、`/api/wait` `jobs[]` 与 `GET /api/colab/pools/<pool_id>/result` 共用同一 `drive_result` 结构：

@@ -1089,7 +1089,7 @@ def handle_provider_heartbeat(
                 )
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
                 from . import sync
-                rec_changed |= sync.exchange(conn, pid, grab, hb_rec, body, now, assignments)
+                rec_changed |= sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events)
                 if hb_inflight and hb_has_id:
                     hb_cur_base = _norm_provider_baseline({"boot_id": hb_boot, "sample_seq": hb_sseq, "observed_at": hb_obs})
                     for gt in grab["tasks"]:

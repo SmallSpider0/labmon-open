@@ -9,6 +9,7 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
+from . import drive_plan as DP
 from .queue import save_before_stop
 from .attempts import _online_pool_agent_host, _set_attempt_kill_stage_in_tx, record_attempt_finish
 from .billing import (
@@ -179,6 +180,7 @@ def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool
                         cancel_preparation(conn, c, now, stopped=True)
                         _save_grab_in_tx(conn, pid, pstate, grab, now)
                         return lid, 0, first_trigger
+                    DP.start_delivery(c, now)
                     if c.get("reset_attempt_id") == aid and isinstance(c.get("reset_gen"), int):
                         reset_gen = int(c["reset_gen"])
                     else:

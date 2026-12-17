@@ -12,6 +12,10 @@ from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS
 from .colab_vm_guard import IDENTITY
 
 
+def _same_stage(current, job):
+    return current is not None and all(current.get(k) == job.get(k) for k in (*IDENTITY, "verified", "drive_stage"))
+
+
 class AutoSync:
     def __init__(self, host):
         self.host = host
@@ -46,9 +50,7 @@ class AutoSync:
             allowed[name] = dict(job, deadline=time.monotonic()+job.get("remaining_s", 1800))
         with self.lock:
             self.retry = {name: value for name, value in self.retry.items()
-                          if name in allowed and name in self.current
-                          and all(allowed[name].get(k) == self.current[name].get(k)
-                                  for k in (*IDENTITY, "verified", "drive_stage"))}
+                          if name in allowed and _same_stage(self.current.get(name), allowed[name])}
             self.current = allowed
             for name, here in local.items():
                 receipt = here.get("sync_receipt")
@@ -107,8 +109,12 @@ class AutoSync:
         finally:
             with self.lock:
                 self.active.discard(name)
-                count = min(5, self.retry.get(name, (0, 0))[0]+1) if failed else 0
-                self.retry[name] = count, time.monotonic() + (30 if not count else (5, 15, 30, 60, 120)[count-1]*random.uniform(.9, 1.1))
+                if _same_stage(self.current.get(name), job):
+                    count = min(5, self.retry.get(name, (0, 0))[0]+1) if failed else 0
+                    delay = (5, 15, 30, 60, 120)[count-1]*random.uniform(.9, 1.1) if count else 30
+                    self.retry[name] = count, time.monotonic() + delay
+                else:
+                    self.retry.pop(name, None)
 
     @staticmethod
     def _identity(job):

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from labmon import agent as AG, colabpool as CLP, projects as PJ, serve, store as DB, users as U, waits
 from labmon import colab_drive as CD, colab_drive_sync as DS, colab_vm_guard as G, workerctl
-from labmon.colab_pool import drive_plan as DP, leases, model, queue, sync
+from labmon.colab_pool import budgets, drive_plan as DP, guard, leases, model, queue, sessions, sync
 from tests.sizes import SmallTest, MediumTest
 from tests.test_colab_drive import FakeDriveState, _make_drive_opener
 from tests.test_colab_warm_reuse import _register_online_pool_card, _setup_pool_env
@@ -235,6 +235,9 @@ class PoolFlow(MediumTest):
     now = 1796000000.
 
     def setUp(self):
+        self.setup_pool()
+
+    def setup_pool(self):
         _, self.owner, self.member, self.other, _ = _setup_pool_env(self, now=self.now)
         self.rec = _register_online_pool_card(self.name, "inst-1", now=self.now)
         self.hb = dict(sessions=[], sample_id="同步", observed_at=self.now+1, sync_protocol=1, drive_sync_ready=True,
@@ -401,7 +404,6 @@ class PoolFlow(MediumTest):
         self.assertEqual(self.exchange()[0]["previous_gen"], job["lease_gen"])
 
     def test_budget_before_start(self):
-        from labmon.colab_pool import budgets
         self.reserve()
         job, = self.exchange()
         cand = dict(job, host_id=self.name, max_cu=1, est_cu=1)
@@ -410,21 +412,27 @@ class PoolFlow(MediumTest):
         self.assert_cancelled(job)
         self.assertEqual(self.result_state(job), "not_started")
 
-    def cancel_on_vm(self, cancel):
-        from labmon import colab_relay, labmon_ephemeral
-        from labmon.colab_auto_sync import AutoSync
-        from labmon.colab_host import ColabHostDaemon
+    def reserve_on_vm(self, cancel):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "guard" / cancel["instance_id"]
         root.mkdir(parents=True)
         script = root / "guard.py"
         script.write_bytes(Path(G.__file__).read_bytes())
         prev = dict(instance_id=cancel["instance_id"], vm_launch_op_id=cancel["vm_launch_op_id"],
                     lease_gen=cancel["previous_gen"], lease_id="prev", attempt_id="prev", guard_version=1,
-                    cleaned=True, guard_state="idle", compute_state="ended")
+                    cleaned=True, guard_state="idle", compute_state="ended", idle_release_s=600)
         G.publish_guard_state(root, prev)
         old = dict(prev, prepare=cancel["attempt_id"], next_gen=cancel["lease_gen"])
         origin = time.monotonic() - 20
         self.assertTrue(G.update_control(root, old, origin+10))
+        self.assertGreater(G.read_guard_state(root)["prepare_until"], time.monotonic())
+        return root, prev, old, origin
+
+    def cancel_on_vm(self, cancel, reservation=None):
+        from labmon import colab_relay, labmon_ephemeral
+        from labmon.colab_auto_sync import AutoSync
+        from labmon.colab_host import ColabHostDaemon
+        root, prev, old, origin = reservation or self.reserve_on_vm(cancel)
+        script = root / "guard.py"
         local = dict(instance_id=prev["instance_id"], launch_op_id=prev["vm_launch_op_id"])
         host = SimpleNamespace(colab_bin="", runner=None, colab_config=None, sleep=None)
         host.state = SimpleNamespace(managed_sessions=lambda: {self.name: local},
@@ -439,6 +447,8 @@ class PoolFlow(MediumTest):
                 patch.object(colab_relay, "exec_remote", side_effect=remote):
             engine.step(cancel)
             engine.step(cancel)
+        if reservation:
+            return engine.receipts()[0]
         self.assertTrue(G.update_control(root, dict(old, prepare="next"), origin+20))
         return engine.receipts()[0]
 
@@ -492,7 +502,6 @@ class PoolFlow(MediumTest):
         self.assertEqual(self.transaction(lambda conn, g, c: c["attempt_id"]), job["attempt_id"])
 
     def test_budget_cleanup_keeps_delivery(self):
-        from labmon.colab_pool import budgets
         _, job = self.prepared()
         self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
         aid = job["attempt_id"]
@@ -501,8 +510,27 @@ class PoolFlow(MediumTest):
         self.assertEqual(self.transaction(lambda conn, g, c: c["attempt_id"]), aid)
         self.assertNotEqual(self.result_state(job), "not_started")
 
+    def test_reset_during_preparation(self):
+        self.reserve()
+        job, = self.exchange()
+        def reset(conn, grab, card):
+            leases._mark_card_resetting_in_tx(conn, card, hid=self.name, now=self.now)
+            self.assertTrue(sync.inspect_delivery(conn, self.pid, card, self.now))
+        self.transaction(reset)
+        card = self.saved_card()
+        self.assertEqual(card["vm_launch_op_id"], job["vm_launch_op_id"])
+        self.assertNotIn("reset_gen", card)
+        self.assertEqual(card["cancel_prepare"]["lease_gen"], job["lease_gen"])
+        self.assert_cancelled(job)
+
+    def test_lost_preparing(self):
+        self.reserve()
+        job, = self.exchange()
+        self.transaction(lambda conn, grab, card: sync.record_lost(conn, card, self.now))
+        self.assertEqual(self.result_state(job), "not_started")
+        self.assertFalse(DP.delivery_alerts(self.proj, self.member.name))
+
     def test_missing_session_delivery(self):
-        from labmon.colab_pool import sessions
         _, job = self.prepared()
         def missing(conn, grab, card):
             for seq in (1, 2):
@@ -679,6 +707,110 @@ class PoolFlow(MediumTest):
         self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
         self.assertNotIn(b"private-folder", read(self.member))
 
+    def saved_card(self):
+        with DB.colab_write_tx("核对落库身份") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()
+            return json.loads(row[0])["grab"]["warm_cards"][self.name]
+
+    def test_revoke_preparing(self):
+        for action in ("remove", "leave", "delete"):
+            with self.subTest(action=action), patch("labmon.ephemeral.request_stop_for_attempt") as stop:
+                if action != "remove":
+                    self.setup_pool()
+                self.reserve()
+                job, = self.exchange()
+                if action == "remove":
+                    CLP.remove_member(self.pid, self.member.name, who=self.owner, t=self.now)
+                elif action == "leave":
+                    CLP.leave_pool(self.pid, who=self.member)
+                else:
+                    CLP.remove_user_memberships(self.member.name)
+                stop.assert_not_called()
+                card = self.saved_card()
+                self.assertEqual(card["vm_launch_op_id"], job["vm_launch_op_id"])
+                self.assertEqual(card["lease_gen"], job["previous_gen"])
+                with DB.colab_write_tx("核对未执行终态") as conn:
+                    row = conn.execute("""SELECT j.status,a.status,l.state,a.meta_json FROM colab_attempts a
+                        JOIN colab_jobs j ON j.job_id=a.job_id JOIN colab_leases l ON l.attempt_id=a.attempt_id
+                        WHERE a.attempt_id=?""", (job["attempt_id"],)).fetchone()
+                    self.assertEqual(tuple(row[:3]), ("killed", "killed", "released"))
+                    self.assertEqual(json.loads(row[3])["drive_result"]["state"], "not_started")
+                self.assert_cancelled(job)
+
+    def test_release_preparing(self):
+        self.reserve()
+        job, = self.exchange()
+        reservation = self.reserve_on_vm(job)
+        CLP.queue_kill(self.member, self.proj, self.pid, "train", release=True, t=self.now,
+                       dispatch_fn=lambda *a: self.fail("未启动不能重置"))
+        card = self.saved_card()
+        self.assertEqual(card["state"], "reconcile_hold")
+        self.assertNotIn("stop_op_id", card)
+        cancel, = self.exchange()
+        self.assertEqual(cancel["drive_stage"], "cancel_prepare")
+        self.assertEqual(cancel["attempt_id"], job["attempt_id"])
+        ack = self.cancel_on_vm(cancel, reservation)
+        root, prev, _, _ = reservation
+        self.assertEqual(self.exchange(dict(ack, lease_id="old")), [cancel])
+        self.assertFalse(self.exchange(ack))
+        card = self.saved_card()
+        self.assertEqual(card["state"], "releasing")
+        self.assertTrue(card["stop_op_id"])
+        self.assertNotIn("release_after_cancel", card)
+        self.assertTrue(G.claim_release(root, G.identity(prev), now_mono=time.monotonic(), immediate=True,
+                                        inspect=lambda state: ("ended", "not_required")))
+
+    def inspect_cards(self, now):
+        return self.transaction(lambda conn, grab, card: sessions._inspect_orphaned_and_idle_cards_in_tx(
+            conn, self.pid, self.owner.name, -1, grab, now, events=[]))
+
+    def assert_delivery_expires(self, job):
+        end = self.now + 1800
+        card = self.saved_card()
+        self.assertEqual(card.get("delivery_until"), end)
+        self.inspect_cards(end-1)
+        self.assertEqual(self.saved_card()["state"], card["state"])
+        self.assertEqual(guard.result_release_decision(card, now=end), "force_expired")
+        self.assertTrue(self.inspect_cards(end))
+        self.assertEqual(self.saved_card()["state"], "releasing")
+        with DB.colab_write_tx("核对交付超时") as conn:
+            meta, = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id=?", (job["attempt_id"],)).fetchone()
+            self.assertEqual(json.loads(meta)["drive_result"]["state"], "expired")
+
+    def test_reset_delivery_deadline(self):
+        for action in ("budget", "remove"):
+            with self.subTest(action=action):
+                if action == "remove":
+                    self.setup_pool()
+                _, job = self.prepared()
+                if action == "budget":
+                    self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+                    budgets._claim_budget_stop(dict(job, host_id=self.name, max_cu=1, est_cu=1), self.now)
+                else:
+                    with patch("labmon.ephemeral.request_stop_for_attempt"):
+                        CLP.remove_member(self.pid, self.member.name, who=self.owner, t=self.now)
+                card = self.saved_card()
+                self.assertEqual(card["state"], "resetting")
+                self.assert_delivery_expires(job)
+                del card["delivery_until"]
+                for state in ("resetting", "draining_release"):
+                    self.assertEqual(guard.result_release_decision(dict(card, state=state), now=self.now+1800), "force_expired")
+
+    def test_busy_delivery_deadline(self):
+        for reason in ("down", "401", "want_stop"):
+            with self.subTest(reason=reason):
+                if reason != "down":
+                    self.setup_pool()
+                _, job = self.prepared()
+                self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+                self.now += model.GRAB_LAUNCH_GRACE_S + 1
+                rec = dict(instance_id=job["instance_id"], state=reason, want_stop=reason == "want_stop")
+                with patch.object(sessions, "load_json", return_value=rec), patch.object(
+                        AG, "token_info", return_value=None if reason == "401" else {}):
+                    self.assertTrue(self.inspect_cards(self.now))
+                    self.assertEqual(self.saved_card()["state"], "busy")
+                    self.assert_delivery_expires(job)
+
     def test_stop_before_start(self):
         self.reserve()
         job, = self.exchange()
@@ -851,6 +983,19 @@ class ManagedSession(MediumTest):
         (self.ckpt / ".sync_token").write_bytes(b"two")
         self.end(7)
         self.assertEqual(self.actions, ["prepare", "push_ckpt", "push_ckpt", "push_out"])
+
+    def test_cancel_during_prepare_work(self):
+        from contextlib import nullcontext
+        self.host.reconciled = True
+        job = dict(self.job, deadline=time.monotonic()+60)
+        self.engine.current[self.name] = job
+        def cancel(current):
+            self.engine.current[self.name] = dict(current, drive_stage="cancel_prepare")
+        with patch("labmon.colab_cli.session_guard", return_value=nullcontext()), patch.object(
+                self.engine, "step", side_effect=cancel) as step:
+            self.engine._work(self.name, job)
+            step.assert_called_once_with(job)
+        self.assertNotIn(self.name, self.engine.retry)
 
     def test_cancel_guard(self):
         import fcntl

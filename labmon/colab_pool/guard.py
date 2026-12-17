@@ -85,6 +85,14 @@ def enter_result_rescue(card: dict[str, Any], *, now: float, reason: str, remain
     return first
 
 
+def delivery_deadline(card: Mapping[str, Any]) -> float:
+    if "delivery_until" in card:
+        return card["delivery_until"]
+    if card.get("state") in ("resetting", "draining_release") and card.get("reset_since") is not None:
+        return float(card["reset_since"]) + RESULT_RESCUE_HARD_S
+    return float("inf")
+
+
 def result_release_decision(card: Mapping[str, Any], *, now: float, takeover_confirmed: bool = False) -> str:
     if card.get("identity_conflict"):
         return "hold"
@@ -93,7 +101,7 @@ def result_release_decision(card: Mapping[str, Any], *, now: float, takeover_con
             return "force_expired"
         return "hold"
     if card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed":
-        if now >= card.get("delivery_until", float("inf")):
+        if now >= delivery_deadline(card):
             return "force_expired"
         return "hold"
     if card.get("guard_version") and card.get("state") in ("busy", "start_pending") and (

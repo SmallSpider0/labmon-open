@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from ..state import load_json
+from . import drive_plan as DP
 
 from .attempts import (
     _occupied_identities, _occupied_pool_slots_in_conn, _enter_releasing_in_tx, _next_queued_job_in_conn, _online_pool_agent_host,
@@ -21,7 +22,7 @@ from .model import (
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
     _record_session_cap, _same_sample_stream, _update_mem_watermark, is_managed_session_name, is_pool_owned_session,
 )
-from .guard import RESULT_RESCUE_HARD_S, supply_blocked, result_release_decision, enter_result_rescue
+from .guard import delivery_deadline, supply_blocked, result_release_decision, enter_result_rescue
 from .provider import _advance_sample_watermark_in_tx, _sample_fresh_for_destructive
 
 
@@ -318,7 +319,7 @@ class _Inspection:
 
 def _awaiting_result(card, now):
     return (card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed"
-            and now < card.get("delivery_until", float(card.get("reset_since") or now) + RESULT_RESCUE_HARD_S))
+            and now < delivery_deadline(card))
 
 
 def _inspect_draining_in_tx(
@@ -581,6 +582,10 @@ def _inspect_busy_or_idle_in_tx(
             if _next_queued_job_in_conn(conn, check.pid, grab=check.grab, board_jobs=check.board_jobs, card=card, now=check.now) is None:
                 reason = f"热卡 {sname} 空闲满 {check.idle_release_s} 秒且无兼容待跑任务，自动释放止损"
 
+    if (reason is not None and card.get("sync_mode") == "auto" and card.get("result_state") != "confirmed"
+            and "delivery_until" not in card):
+        DP.start_delivery(card, check.now)
+        changed = True
     if reason is not None and result_release_decision(card, now=check.now) != "hold":
         _enter_releasing_in_tx(check.pid, check.owner, sname, card, check.grab, check.now, reason=reason, events=check.events)
         changed = True

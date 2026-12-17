@@ -7,7 +7,8 @@ import secrets
 from .. import store as DB
 from ..colab_drive_sync import DriveSyncError, delivery_proof
 from . import drive_plan as DP
-from .attempts import _is_project_archived, _update_attempt_meta_in_tx
+from .guard import delivery_deadline
+from .attempts import _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
 from .model import (GRAB_LAUNCH_GRACE_S, ColabPoolError, _json_loads_dict, _queue_outbox_in_tx,
                     colab_pool_owner, is_pool_owned_session)
 from .pools import _is_member_in_conn
@@ -53,7 +54,7 @@ def _assignment(conn, pid, card, shares, now):
                 return None
         elif card["state"] != "start_pending" or row[1] != "running" or row[2] != card["attempt_id"]:
             return None
-    elif card["state"] == "launching" or now >= card.get("delivery_until", float("inf")):
+    elif card["state"] == "launching" or now >= delivery_deadline(card):
         return None
     keys = _KEYS + ("session_name", "submitted_by", "project", "job_name", "jobs_name", "origin_op_id",
                     "endpoint", "adopted", "assigned_at")
@@ -117,7 +118,7 @@ def rollback_prepare(card):
                 lease_id=card.get("previous_lease_id"), result_state="not_required")
 
 
-def _exchange_cancel(pid, name, card, receipts, jobs, now):
+def _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events):
     pending = card["cancel_prepare"]
     if (not pending["vm_launch_op_id"] or pending["vm_launch_op_id"] != card.get("vm_launch_op_id")
             or pending["instance_id"] != card.get("instance_id") or pending["lease_gen"] != card["lease_gen"]+1):
@@ -126,7 +127,11 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now):
            and all(r.get(k) == pending[k] for k in _KEYS) for r in receipts):
         for key in ("hold_from", "reconcile_reason", "cancel_prepare"):
             card.pop(key, None)
-        card.update(state="warm_idle", idle_since=now, warm_agent_ready=True)
+        if card.pop("release_after_cancel", False):
+            _enter_releasing_in_tx(pid, colab_pool_owner(pid), name, card, grab, now,
+                                   reason=card.pop("release_reason"), events=events if events is not None else [])
+        else:
+            card.update(state="warm_idle", idle_since=now, warm_agent_ready=True)
         return True
     jobs.append(dict(pending, pool_id=pid, mode="auto", drive_stage="cancel_prepare", session_name=name,
                      previous_gen=card["lease_gen"], endpoint=card.get("endpoint"),
@@ -134,7 +139,7 @@ def _exchange_cancel(pid, name, card, receipts, jobs, now):
     return False
 
 
-def exchange(conn, pid, grab, hb, body, now, jobs):
+def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
     if not hb.get("sync_protocol") or grab.get("lease_frozen") or hb.get("sessions_ambiguous"):
         return False
     if hb.get("drive_share_ready"):
@@ -148,7 +153,7 @@ def exchange(conn, pid, grab, hb, body, now, jobs):
             continue
         if card["state"] == "reconcile_hold" and card.get("hold_from") == "cancel_prepare":
             if not card.get("identity_conflict"):
-                changed |= _exchange_cancel(pid, name, card, receipts, jobs, now)
+                changed |= _exchange_cancel(pid, name, card, receipts, jobs, now, grab, events)
             continue
         if shares is None:
             continue
@@ -189,9 +194,14 @@ def cancel_preparation(conn, card, now, *, stopped=False):
     """尚未投递启动。结束本次预约，恢复物理实例原代次，不向上一单发 reset。"""
     from .attempts import _record_attempt_finish_in_tx
     msg = "启动前已取消" if stopped else "输入准备失败或超时，请检查授权、目录绑定与项目包"
-    hot = card["state"] == "start_pending"
+    hot = card["state"] != "launching"
     if hot:
         aid = card["attempt_id"]
+        # 撤权已误写重置代次时，先还原准备预约的代次。
+        if card.get("reset_attempt_id") == aid and card.get("reset_gen") == card["lease_gen"]:
+            card["lease_gen"] -= 1
+            for key in ("reset_attempt_id", "reset_lease_id", "reset_gen", "reset_release", "reset_since"):
+                card.pop(key, None)
         _record_attempt_finish_in_tx(conn, aid, status="killed" if stopped else "failed",
                                      rc=143 if stopped else 125, last_line=msg, now=now)
 
@@ -221,7 +231,8 @@ def inspect_delivery(conn, pid, card, now):
         if card.get("prepare_failed") or not _assignment(conn, pid, card, DP.bindings(conn, pid), now):
             cancel_preparation(conn, card, now)
             return True
-    elif now >= card.get("delivery_until", float("inf")) and card.get("drive_stage") not in ("expired", "confirmed"):
+    elif now >= delivery_deadline(card) and card.get("drive_stage") not in ("expired", "confirmed"):
+        card["delivery_until"] = delivery_deadline(card)
         card["drive_stage"] = "expired"
         record_stage(conn, card, now)
         return True
@@ -231,7 +242,10 @@ def inspect_delivery(conn, pid, card, now):
 def record_lost(conn, card, now):
     """实例已确认消失，未双确认的交付无法再推进。"""
     if isinstance(card, dict) and card.get("sync_mode") == "auto":
-        record_stage(conn, dict(card, drive_stage="expired"), now)
+        if card.get("drive_stage") == "preparing":
+            mark_not_started(conn, card, now)
+        else:
+            record_stage(conn, dict(card, drive_stage="expired"), now)
 
 
 def record_stage(conn, card, now):
@@ -240,7 +254,7 @@ def record_stage(conn, card, now):
         return
     if card.get("result_state") == "confirmed" and card.get("drive_verified"):
         state = "confirmed"
-    elif card.get("drive_stage") == "expired" or now >= card.get("delivery_until", float("inf")):
+    elif card.get("drive_stage") == "expired" or now >= delivery_deadline(card):
         state = "expired"
     elif card.get("sync_failed"):
         state = "rescuing"
