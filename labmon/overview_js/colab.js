@@ -1472,7 +1472,18 @@ function colabWarmReleaseSpec(p, wc, hid, label) {
 }
 
 /**
- * 将后端错误消息温和包装为面向用户的中文表达，避免透出底层实现词。
+ * 将内部档位键（如 `A100:hm` / `L4:std`）格式化为面向用户的中文规格名。
+ * @param {string} k
+ */
+function colabTierKeyLabel(k) {
+  const s = String(k || "").trim();
+  const m = s.match(/^([A-Za-z0-9_-]+):(hm|std)$/);
+  if (!m) return s;
+  return m[2] === "hm" ? `${m[1]} 高内存` : m[1];
+}
+
+/**
+ * 将后端错误消息温和包装为面向用户的中文表达，避免透出底层实现词与裸 HTTP 状态码。
  * @param {any} raw
  * @param {string} [fallback]
  * @returns {string}
@@ -1487,7 +1498,12 @@ function colabFriendlyErr(raw, fallback = "操作失败，请稍后重试") {
     .replace(/\boutbox\b/gi, "待下发队列")
     .replace(/探针/g, "状态检查")
     .replace(/看门狗/g, "超时与预算保护")
-    .replace(/租约/g, "卡槽占用");
+    .replace(/租约/g, "卡槽占用")
+    .replace(/\b([A-Za-z0-9_-]+):hm\b/g, "$1 高内存")
+    .replace(/\b([A-Za-z0-9_-]+):std\b/g, "$1")
+    .replace(/\s*[（(]\s*(?:HTTP\s*)?(?:412|429|400)\s*[）)]/gi, "")
+    .replace(/满卡\/无余量/g, "暂时满卡")
+    .replace(/冷却后顺延\/重试/g, "稍后自动顺延重试");
 }
 
 /** 归一化 Colab 池列表：优先读 D.colab_pools，旧离线快照自动从 D.my_colab 适配为单人池。 */
@@ -2549,22 +2565,64 @@ function colabOwnerManualFold(pid, opts = {}) {
 }
 
 /**
- * 判定 Colab 池是否属于「已可用算力」（唯一实现，供首页首屏联动与 Colab 页共用）：
- * 区分后端为新账号默认预建的未配置空壳个人池，与真实可用/已加入的共享池。
+ * 判定 Colab 池是否属于「已激活/可用算力」（唯一实现，供首页首屏联动与 #/colab 空壳分流共用）：
+ * 区分后端为新账号默认预建的未激活空壳个人池，与真实可用/已配置/已加入的共享池。
  * @param {any} p
  */
 function colabPoolIsUsable(p) {
   if (!p) return false;
   if (!p.is_owner) return true;
   const pi = p.provider_info || p.provider || null;
+  const jc = p.job_counts || {};
+  const hasJobs = Number(jc.queued || 0) > 0
+    || Number(jc.running || 0) > 0
+    || Number(jc.stopping || 0) > 0
+    || Number(jc.done || 0) > 0
+    || Number(jc.failed || 0) > 0
+    || Number(jc.verify || 0) > 0
+    || Number(p.waiting_total || 0) > 0
+    || (Array.isArray(p.waiting) && p.waiting.length > 0);
+  const dr = p.drive || null;
+  const ds = p.drive_summary || null;
+  const hasDriveData = !!(
+    (dr && (dr.total_gb != null || dr.used_gb != null || dr.trash_gb != null || dr.free_gb != null || dr.updated_at != null))
+    || (ds && (ds.at != null || Number(ds.shared || 0) > 0 || Number(ds.trash || 0) > 0 || (ds.by_user && Object.keys(ds.by_user).length > 0)))
+    || p.drive_share_ready === true
+    || p.drive_sync_ready === true
+  );
+  const hasCuOrSub = p.balance != null
+    || Number(p.cu_summary?.total_cu || 0) > 0
+    || !!p.subscription
+    || !!p.expire_at
+    || (Array.isArray(p.lots) && p.lots.length > 0);
+  const hasManualCfg = (Array.isArray(p.gpu_order) && p.gpu_order.length > 0)
+    || !!p.high_mem
+    || p.require_drive_sync === true
+    || p.default_max_cu != null;
+  const hasGrabOrAlerts = !!(
+    p.grab_progress?.active
+    || p.grab_attention
+    || p.lease_frozen
+    || p.provider_frozen
+    || Number(p.rescue_count || 0) > 0
+    || Number(p.managed_unconfirmed || 0) > 0
+  );
+  const hasInvites = Number(p.pending_invites_count || 0) > 0
+    || (Array.isArray(p.pending_invites) && p.pending_invites.length > 0);
   return !!(
     p.provider_online
     || pi?.configured
     || pi?.last_seen != null
-    || p.balance != null
     || Number(p.active_leases || 0) > 0
     || Number(p.warm_cards_count || 0) > 0
     || (Array.isArray(p.manual_online) && p.manual_online.length > 0)
+    || (Array.isArray(p.adoptable_sessions) && p.adoptable_sessions.length > 0)
+    || hasJobs
+    || hasDriveData
+    || hasCuOrSub
+    || hasManualCfg
+    || hasGrabOrAlerts
+    || hasInvites
     || colabIsShared(p)
   );
 }
@@ -2612,14 +2670,15 @@ function colabMemberHasActivity(p, liveEntries) {
 }
 
 /**
- * 零池空态双角色分流引导卡（清晰区分「用别人共享的 Colab」与「分享自己的 Colab」）。
+ * 零池空态（或仅剩后端预建未激活空壳个人池时）双角色分流引导卡（清晰区分「用别人共享的 Colab」与「分享自己的 Colab」）。
  * @param {string} pid
+ * @param {any} [shellPool]
  */
-function colabEmptyGuide(pid) {
+function colabEmptyGuide(pid, shellPool = null) {
   const invCnt = colabInvitationCount();
-  const prompt = colabOwnerOnboardPrompt(pid, null);
+  const prompt = colabOwnerOnboardPrompt(pid, shellPool);
   const initBtn = LIVE && ME
-    ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">配置个人 Colab 池</button>`
+    ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">${shellPool ? "先改池设置" : "配置个人 Colab 池"}</button>`
     : "";
   const memberHint = invCnt > 0
     ? `<div class="colab-role-note is-acc sm">你有 <b>${invCnt}</b> 份待接受邀请，点上方「接受邀请」并确认 Google 邮箱即可直接排队。</div>`
@@ -2920,7 +2979,7 @@ function colabGrabProgressSec(p, now) {
       : `<span class="colab-grab-cd sm">${esc(nextInfo.text)}</span>`)
     : "";
   const coolHtml = coolEntries.length
-    ? `<div class="colab-grab-cool sm mut">档位冷却：${coolEntries.map(([k, u]) => `${esc(k)}（剩 ${esc(colabGrabCountdownStr(Number(u) - now))}，${esc(tsHM(Number(u)))} 解除）`).join(" · ")}</div>`
+    ? `<div class="colab-grab-cool sm mut">档位冷却：${coolEntries.map(([k, u]) => `${esc(colabTierKeyLabel(k))}（剩 ${esc(colabGrabCountdownStr(Number(u) - now))}，${esc(tsHM(Number(u)))} 解除）`).join(" · ")}</div>`
     : "";
   const unfreezeBtn = gp.lease_frozen && canWriteGrab
     ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}>解除冻结</button>`
@@ -3260,11 +3319,12 @@ function colabPage() {
   for (const h of /** @type {any[]} */ (D.hosts || [])) hostsById.set(h.id, h);
   const msg = CMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
   const invSec = colabInvitationsSec();
-  if (!pools.length) {
+  const shellPool = pools.length === 1 && !colabPoolIsUsable(pools[0]) ? pools[0] : null;
+  if (!pools.length || shellPool) {
     colabGrabClockStop();
-    const owner = ME?.name || "me";
-    const pid = `colab:${owner}`;
-    return msg + invSec + colabEmptyGuide(pid);
+    const owner = shellPool?.owner || ME?.name || "me";
+    const pid = shellPool?.pool_id || `colab:${owner}`;
+    return msg + invSec + colabEmptyGuide(pid, shellPool);
   }
   let s = msg + invSec;
   if (pools.some(p => !!p?.is_owner && colabIsShared(p))) {

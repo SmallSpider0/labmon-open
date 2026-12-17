@@ -1143,7 +1143,8 @@ module.exports = function register(ctx) {
     const colabPageH = page(U, "#/hosts/colab");
     has(colabPageH, "colab:amy", "Colab 独立子页应正常渲染");
     ok(!colabPageH.includes("开启总览摘要") && !colabPageH.includes("也不替你抢卡"), "Colab 独立子页已移除手动开关与旧版冗余说明");
-    has(colabPageH, "池主上手进度", "未连入本机供给端时应展示池主实时上手进度清单");
+    has(colabPageH, "开始使用 Colab 池", "后端预建未激活空壳个人池时应展示双角色分流引导卡");
+    has(colabPageH, "用别人共享的 Colab", "空壳个人池应先分清用他人共享与分享自己");
     has(colabPageH, "复制给 AI 自动配好", "未连入本机供给端时应优先提供 AI 提示词入口");
 
     // 4. 普通用户无项目空首页引导卡片

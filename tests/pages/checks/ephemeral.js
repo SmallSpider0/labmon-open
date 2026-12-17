@@ -3250,6 +3250,58 @@ module.exports = function register(ctx) {
     has(hZero, "不用安装任何 Colab 工具");
     has(hZero, "待接受的 Colab 池邀请");
 
+    // 4a-2. 后端预建未激活空壳个人池（normal --as empty 真实形态）：必须直接展示双角色分流卡，绝不展示冷冰冰的「待升级供给端」空壳池卡
+    const shellSnap = {
+      ...structuredClone(zeroSnap),
+      colab_invitation_count: 0,
+      _colab_invitations: [],
+      colab_pools: [{
+        pool_id: "colab:carol", owner: "carol", label: "carol 的 Colab 池",
+        members: ["carol"], member_weights: {carol: 1.0}, member_cu_7d: {carol: 0.0},
+        shared: false, is_owner: true, concurrency_mode: "auto", max_concurrent: 5, effective_cap: 5,
+        gpu_order: [], high_mem: false, default_timeout_min: 360, default_max_cu: null, idle_release_s: 300,
+        require_drive_sync: null, effective_require_drive_sync: false,
+        job_counts: {queued: 0, running: 0, stopping: 0, done: 0, failed: 0, verify: 0},
+        active_leases: 0, warm_cards_count: 0, warm_cards: [], manual_online: [], adoptable_sessions: [],
+        waiting: [], waiting_total: 0, balance: null, rate: null, active: null, updated: null,
+        cu_summary: {total_cu: 0, by_user: {}, rows: []}, lots: [], subscription: null, expire_at: null,
+        provider_online: false, provider_status: "stale", provider_frozen: false, lease_frozen: false,
+        drive_share_protocol: 0, drive_setup_code: "upgrade_required", drive_share_ready: false,
+        provider_info: {online: false, reconciled: false, last_seen: null, configured: false, drive_share_protocol: 0},
+        grab_progress: {active: false, tasks: []}, grab_attention: null,
+      }],
+    };
+    const carolMe = {...newUserMe, name: "carol"};
+    const CShell = mkCtx(ovSrc, structuredClone(shellSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
+      if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(shellSnap.colab_pools), invitations: []})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }, me: carolMe});
+    CShell.RR = RR;
+    page(CShell, "#/colab");
+    await new Promise(r => setTimeout(r, 20));
+    const hShell = el(CShell, "view").innerHTML;
+    clean(hShell, "#1229 预建未激活空壳个人池双角色分流");
+    has(hShell, 'data-colab-empty-guide="1"', "仅含未激活空壳个人池时必须展示双角色分流卡");
+    has(hShell, "用别人共享的 Colab");
+    has(hShell, "分享自己的 Colab");
+    has(hShell, "先改池设置", "空壳个人池右列应提供「先改池设置」次级入口直达编辑抽屉");
+    has(hShell, 'data-drw="#/colab/edit/colab%3Acarol"');
+    ok(!hShell.includes("待升级供给端") && !hShell.includes('class="card pool-card colab-pool-card"'),
+      "未激活空壳个人池不得误展示冷冰冰的单人空壳池卡或「待升级供给端」");
+    // 一旦接通供给端、开启共享或产生任务/余额，即自动切入完整池卡（含池主上手清单）
+    run(CShell, 'D.colab_pools[0].provider_online = true; D.colab_pools[0].provider_info.configured = true; render(false);');
+    const hActivated = el(CShell, "view").innerHTML;
+    has(hActivated, 'class="card pool-card colab-pool-card"', "接通供给端后必须自动切入完整池卡");
+    ok(!hActivated.includes('data-colab-empty-guide="1"'), "激活后应退出空态双角色分流卡");
+
+    // 4a-3. 去黑话回归：面向用户文案剥离裸 HTTP 状态码（412/429/400）与内部档位键 :hm/:std
+    const friendly412 = run(COwn, 'colabFriendlyErr("档位 A100:hm 满卡/无余量（412），冷却后顺延/重试")');
+    ok(!friendly412.includes("412") && !friendly412.includes(":hm") && friendly412.includes("A100 高内存") && friendly412.includes("暂时满卡"),
+      "面向用户的抢卡说明不得透出裸 412 状态码或 :hm 内部键：" + friendly412);
+    const colabMain = page(mkCtx(ovSrc, structuredClone(J("overview_colab.json")), {hash: "#/colab", filename: "overview.js", me: bossMe}), "#/colab");
+    ok(!colabMain.includes("（412）") && !colabMain.includes("(412)") && !colabMain.includes("A100:hm"),
+      "主卡抢卡进度区与冷却行不得展示裸 412 或 A100:hm");
+
     // 4b. 新入池成员极简 3 步清单（未跑过首单展示，跑过首单自动收起）
     const newMemPool = {
       ...structuredClone(ovSnap.colab_pools[2]),
