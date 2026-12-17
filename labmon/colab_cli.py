@@ -199,28 +199,122 @@ def _resolve_colab_exe(colab_bin: str | None) -> Path | None:
     return local_bin if local_bin.is_file() else None
 
 
-def _version_from_dist_info(prefix: Path) -> str | None:
-    patterns = (
-        "lib/python*/site-packages/google_colab_cli-*.dist-info/METADATA",
-        "lib/python*/dist-packages/google_colab_cli-*.dist-info/METADATA",
-        "lib64/python*/site-packages/google_colab_cli-*.dist-info/METADATA",
-        "Lib/site-packages/google_colab_cli-*.dist-info/METADATA",
-    )
-    for pat in patterns:
-        for meta in sorted(prefix.glob(pat)):
-            try:
-                with open(meta, encoding="utf-8", errors="replace") as fh:
-                    for ln in fh:
-                        if ln.startswith("Version:"):
-                            parsed = parse_colab_cli_version(ln.split(":", 1)[1].strip())
-                            if parsed:
-                                return parsed[0]
-                            break
-                        if not ln.strip():
-                            break
-            except OSError:
-                continue
+_PY_XY_RE = re.compile(r"^python(\d+\.\d+)(?:t|d|m)?(?:\.exe)?$", re.I)
+_PYVENV_VER_RE = re.compile(r"^\s*version(?:_info)?\s*=\s*(\d+\.\d+)\b", re.I)
+
+
+def _read_dist_info_version(meta: Path) -> str | None:
+    try:
+        with open(meta, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith("Version:"):
+                    parsed = parse_colab_cli_version(ln.split(":", 1)[1].strip())
+                    return parsed[0] if parsed else None
+                if not ln.strip():
+                    break
+    except OSError:
+        return None
     return None
+
+
+def _python_xy_from_name(name: str) -> str | None:
+    m = _PY_XY_RE.match(name)
+    return m.group(1) if m else None
+
+
+def _python_xy_from_pyvenv(prefix: Path) -> str | None:
+    cfg = prefix / "pyvenv.cfg"
+    if not cfg.is_file():
+        return None
+    try:
+        with open(cfg, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                m = _PYVENV_VER_RE.match(ln)
+                if m:
+                    return m.group(1)
+    except OSError:
+        return None
+    return None
+
+
+def _python_xy_for_interp(interp: Path | None, prefix: Path) -> str | None:
+    """确定入口解释器实际对应的 Python X.Y 版本（绝不借底层路径读其他前缀的包）。"""
+    if interp is not None:
+        xy = _python_xy_from_name(interp.name)
+        if xy:
+            return xy
+        try:
+            real_name = Path(os.path.realpath(str(interp))).name
+        except OSError:
+            real_name = ""
+        xy = _python_xy_from_name(real_name)
+        if xy:
+            return xy
+    xy = _python_xy_from_pyvenv(prefix)
+    if xy:
+        return xy
+    if interp is not None:
+        try:
+            if os.path.realpath(str(interp)) == os.path.realpath(sys.executable):
+                return f"{sys.version_info.major}.{sys.version_info.minor}"
+        except OSError:
+            pass
+    return None
+
+
+def _scan_pkg_dirs_for_colab_cli(pkg_dirs: Sequence[Path]) -> tuple[str | None, bool]:
+    """扫描已确定的包目录列表；命中唯一版本返回 (ver, False)，命中多个矛盾版本返回 (None, True)。"""
+    versions: set[str] = set()
+    seen_dirs: set[str] = set()
+    for pdir in pkg_dirs:
+        if not pdir.is_dir():
+            continue
+        dkey = _norm_prefix_dir(pdir)
+        if dkey in seen_dirs:
+            continue
+        seen_dirs.add(dkey)
+        for pat in ("google_colab_cli-*.dist-info/METADATA", "google-colab-cli-*.dist-info/METADATA"):
+            for meta in sorted(pdir.glob(pat)):
+                ver = _read_dist_info_version(meta)
+                if ver:
+                    versions.add(ver)
+    if len(versions) == 1:
+        return next(iter(versions)), False
+    if len(versions) > 1:
+        return None, True
+    return None, False
+
+
+def _version_from_dist_info(prefix: Path, py_xy: str | None) -> tuple[str | None, bool]:
+    """严格按入口解释器的 Python X.Y 扫描前缀下的包目录；多版本目录或元数据冲突时返回 (None, True) 回退命令探测。"""
+    if py_xy:
+        pkg_dirs = [
+            prefix / "lib" / f"python{py_xy}" / "site-packages",
+            prefix / "lib" / f"python{py_xy}" / "dist-packages",
+            prefix / "lib64" / f"python{py_xy}" / "site-packages",
+            prefix / "Lib" / "site-packages",
+        ]
+        if py_xy.startswith("3."):
+            pkg_dirs.append(prefix / "lib" / "python3" / "dist-packages")
+        return _scan_pkg_dirs_for_colab_cli(pkg_dirs)
+
+    # 未能确定 X.Y 时，仅当该前缀下至多存在 1 个 Python 版本目录才允许读取，防止多版本并存盲取首个旧目录。
+    py_ver_dirs: dict[str, Path] = {}
+    for lib_dir in ("lib", "lib64"):
+        root = prefix / lib_dir
+        if not root.is_dir():
+            continue
+        for cand in sorted(root.glob("python*")):
+            if not cand.is_dir():
+                continue
+            if (cand / "site-packages").is_dir() or (cand / "dist-packages").is_dir():
+                py_ver_dirs[_norm_prefix_dir(cand)] = cand
+    if len(py_ver_dirs) > 1:
+        return None, True
+    pkg_dirs = [prefix / "Lib" / "site-packages"]
+    for only_dir in py_ver_dirs.values():
+        pkg_dirs.extend((only_dir / "site-packages", only_dir / "dist-packages"))
+    return _scan_pkg_dirs_for_colab_cli(pkg_dirs)
 
 
 def _norm_prefix_dir(prefix: Path) -> str:
@@ -231,8 +325,8 @@ def _norm_prefix_dir(prefix: Path) -> str:
         return os.path.abspath(str(prefix))
 
 
-def _shebang_python_prefix(exe: Path) -> tuple[Path | None, bool]:
-    """解析入口脚本 shebang 指向的 Python 环境前缀；返回 (prefix, is_explicit_path)。"""
+def _shebang_python(exe: Path) -> tuple[Path | None, bool]:
+    """解析入口脚本 shebang 指向的 Python 解释器绝对路径（不解开 bin/python 软链）；返回 (interp, is_explicit)。"""
     try:
         with open(exe, "rb") as fh:
             first = fh.readline(256)
@@ -244,31 +338,38 @@ def _shebang_python_prefix(exe: Path) -> tuple[Path | None, bool]:
     if not parts:
         return None, False
     if Path(parts[0]).name == "env" and len(parts) >= 2:
-        which_py = shutil.which(parts[1])
+        idx = 1
+        while idx < len(parts) and parts[idx].startswith("-"):
+            idx += 1
+        if idx >= len(parts):
+            return None, False
+        which_py = shutil.which(parts[idx])
         if which_py and "python" in Path(which_py).name.lower():
-            return Path(os.path.abspath(which_py)).parent.parent, False
+            return Path(os.path.abspath(which_py)), False
         return None, False
     if "python" in Path(parts[0]).name.lower():
-        return Path(os.path.abspath(parts[0])).parent.parent, True
+        return Path(os.path.abspath(parts[0])), True
     return None, False
 
 
 def _metadata_version_for_bin(colab_bin: str | None) -> str | None:
-    """优先从 colab 入口脚本所属 Python 环境前缀的 .dist-info 读取版本，绝不因共享底层解释器软链误读当前进程环境。"""
+    """优先从 colab 入口脚本所属 Python 环境与对应 X.Y 包目录读取版本；存在前缀或版本歧义时返回 None 回退命令探测。"""
     exe = _resolve_colab_exe(colab_bin)
     if exe is not None:
-        shebang_prefix, explicit_shebang = _shebang_python_prefix(exe)
+        interp, explicit_shebang = _shebang_python(exe)
+        shebang_prefix = interp.parent.parent if interp is not None else None
         exe_abs_prefix = Path(os.path.abspath(str(exe))).parent.parent
         try:
             exe_real_prefix = Path(os.path.realpath(str(exe))).parent.parent
         except OSError:
             exe_real_prefix = exe_abs_prefix
         primary_prefix = shebang_prefix if (explicit_shebang and shebang_prefix is not None) else exe_real_prefix
+        shebang_is_venv = bool(shebang_prefix is not None and (shebang_prefix / "pyvenv.cfg").is_file())
         raw_candidates: list[Path] = []
-        if explicit_shebang and shebang_prefix is not None:
+        if explicit_shebang and shebang_prefix is not None and (shebang_is_venv or _norm_prefix_dir(shebang_prefix) == _norm_prefix_dir(exe_real_prefix)):
             raw_candidates.append(shebang_prefix)
         raw_candidates.extend((exe_real_prefix, exe_abs_prefix))
-        if not explicit_shebang and shebang_prefix is not None and not (exe_real_prefix / "pyvenv.cfg").is_file():
+        if shebang_prefix is not None and (explicit_shebang or not (exe_real_prefix / "pyvenv.cfg").is_file()):
             raw_candidates.append(shebang_prefix)
         seen: set[str] = set()
         for cand in raw_candidates:
@@ -276,10 +377,15 @@ def _metadata_version_for_bin(colab_bin: str | None) -> str | None:
             if key in seen:
                 continue
             seen.add(key)
-            ver = _version_from_dist_info(cand)
+            py_xy = _python_xy_for_interp(interp, cand)
+            ver, ambiguous = _version_from_dist_info(cand, py_xy)
+            if ambiguous:
+                return None
             if ver:
                 return ver
-        if _norm_prefix_dir(primary_prefix) == _norm_prefix_dir(Path(sys.prefix)):
+        primary_xy = _python_xy_for_interp(interp, primary_prefix)
+        cur_xy = f"{sys.version_info.major}.{sys.version_info.minor}"
+        if _norm_prefix_dir(primary_prefix) == _norm_prefix_dir(Path(sys.prefix)) and primary_xy == cur_xy:
             try:
                 parsed = parse_colab_cli_version(importlib.metadata.version("google-colab-cli"))
                 if parsed:
