@@ -592,6 +592,55 @@ class WaitCommitConcurrencyTest(MediumTest):
         self.assertEqual((r2["new"], len(delivered), W._COMMITTING), ({"a1": "一"}, 1, {}))
         self.assertEqual(W.wait("p1", hold=0, rid="r2")["new"], {"a1": "一"})
 
+    def test_shutdown_wakes_commit_barrier_waiters(self):
+        # 停机唤醒回归（#1228 P2）：卡住提交屏障时，独立 stop_ev 与 Server.begin_shutdown() 均须在 <0.5s 内唤醒并抛 Busy。
+        import types
+        from labmon import serve as SV
+
+        in_commit, release = threading.Event(), threading.Event()
+        orig_commit = W.commit_delivery
+
+        def gated_commit(*a, **kw):
+            if not in_commit.is_set():
+                in_commit.set()
+                release.wait(6.0)
+            return orig_commit(*a, **kw)
+
+        def blocked_wait(rid: str, stop_ev: threading.Event, started: threading.Event):
+            started.set()
+            return W.wait("p1", hold=0, rid=rid, stop_ev=stop_ev, on_deliver=lambda _r: None)
+
+        with mock.patch.object(W, "commit_delivery", gated_commit), ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(W.wait, "p1", hold=0, rid="r1", on_deliver=lambda _r: None)
+            self.assertTrue(in_commit.wait(5), "首个 wait 未进入 commit_delivery")
+            try:
+                # 1) 独立 stop_ev（未调 wake_commit_waiters）：小步有界等待仍迅速抛 Busy
+                ev1, s1 = threading.Event(), threading.Event()
+                f2 = pool.submit(blocked_wait, "r2", ev1, s1)
+                self.assertTrue(s1.wait(5))
+                with self.assertRaises(TimeoutError):
+                    f2.result(timeout=0.05)
+                t0 = time.monotonic()
+                ev1.set()
+                with self.assertRaises(W.Busy):
+                    f2.result(timeout=1.0)
+                self.assertLess(time.monotonic() - t0, 0.5)
+                # 2) Server.begin_shutdown() 联动 wake_commit_waiters()：立即唤醒抛 Busy
+                ev2, s2 = threading.Event(), threading.Event()
+                f3 = pool.submit(blocked_wait, "r3", ev2, s2)
+                self.assertTrue(s2.wait(5))
+                with self.assertRaises(TimeoutError):
+                    f3.result(timeout=0.05)
+                t1 = time.monotonic()
+                SV.Server.begin_shutdown(types.SimpleNamespace(shutdown_ev=ev2))
+                with self.assertRaises(W.Busy):
+                    f3.result(timeout=1.0)
+                self.assertLess(time.monotonic() - t1, 0.5)
+            finally:
+                release.set()
+            self.assertEqual(f1.result(timeout=5)["new"], {"a1": "一"})
+        self.assertEqual(W._COMMITTING, {})
+
 
 class BoardTest(_Base):
     """经临时看板服务（fixtures.board）。"""

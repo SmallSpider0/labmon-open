@@ -1565,6 +1565,24 @@ _RID_LOCK = threading.Lock()
 _COMMIT_COND = threading.Condition(_RID_LOCK)  # 与 _RID_LOCK 共用同一互斥锁；仅在未持 PJ._reg_locked() 时等待，严格保持单向锁序
 
 
+def wake_commit_waiters() -> None:
+    """服务端停机/重启前立即唤醒等待投递提交屏障的 /api/wait 请求（#1228）。"""
+    with _COMMIT_COND:
+        _COMMIT_COND.notify_all()
+
+
+def _wait_committing(pid: str, stop_ev: threading.Event | None, timeout: float = 5.0) -> None:
+    """在已持 _COMMIT_COND（_RID_LOCK）时小步等待同项目在途提交完成；同时响应 wake_commit_waiters() 与独立 stop_ev。"""
+    if _COMMITTING.get(pid, 0) <= 0:
+        return
+    deadline = time.monotonic() + timeout
+    while _COMMITTING.get(pid, 0) > 0 and not (stop_ev is not None and stop_ev.is_set()):
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        _COMMIT_COND.wait(timeout=min(rem, 0.05))
+
+
 def _sig(out: Path, w: JobWatch | None) -> tuple[Any, ...]:
     """判告警要读的文件的修改时刻与 Colab 池队列/成员版本（不含余额噪声，成员变化即时失效重判，P1-04/P2-08）。"""
     from . import colabpool as CLP
@@ -1589,11 +1607,7 @@ def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | No
         raise Busy("看板服务正在重启，请稍后重试")
     cached_res: WaitResult | None = None
     with _COMMIT_COND:
-        if _COMMITTING.get(pid, 0) > 0:
-            _COMMIT_COND.wait_for(
-                lambda: _COMMITTING.get(pid, 0) == 0 or (stop_ev is not None and stop_ev.is_set()),
-                timeout=5.0,
-            )
+        _wait_committing(pid, stop_ev, timeout=5.0)
         if stop_ev is not None and stop_ev.is_set():
             raise Busy("看板服务正在重启，请稍后重试")
         now = util.now()
