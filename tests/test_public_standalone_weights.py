@@ -112,6 +112,80 @@ class PublicStandaloneWeightsIntegrationTest(MediumTest):
     def setUp(self):
         self.root = isolated(self, lan="on")
 
+    def test_public_admin_can_bind_but_cannot_write_pool(self):
+        boss, _, _ = _seed_env(self.root, pub_extra='users = ["alice"]\nweight_pool = "p1"\n')
+        U.set_public_ops("boss", True, "boss")
+        handler = mock.Mock(entry="public")
+        handler._req_base_url.return_value = None
+        path = "/api/hosts/external/pub-sa"
+        self.assertTrue(S.Handler._own_ext_host(handler, S.route_of("PATCH", path), path, boss))
+        before = CF.hosts_file().read_bytes()
+        body = {"id": "extra", "transport": "agent", "weight_pool": "p1", "member_weights": {"alice": 3}}
+        with mock.patch.object(OV, "sync_sched_now") as sync:
+            with self.assertRaises(U.Denied) as err:
+                S.Handler._api_hosts_external_add(handler, "", body, boss)
+            self.assertEqual(err.exception.code, 403)
+            for weights in ({"alice": 3}, {}):
+                handler._json.reset_mock()
+                handler._body.return_value = {"member_weights": weights}
+                S.Handler._edit_external_req(handler, path, boss)
+                handler._json.assert_called_with(403, {"error": "仅内网管理员可修改共有算力池成员权重"})
+            self.assertEqual(CF.hosts_file().read_bytes(), before)
+            sync.assert_not_called()
+            handler._body.return_value = {"label": "新名称", "member_weights": {"alice": 2, "bob": 0.5}}
+            S.Handler._edit_external_req(handler, path, boss)
+            self.assertEqual(handler._json.call_args.args[0], 200)
+            sync.assert_not_called()
+            for target in (None, "p1"):
+                handler._body.return_value = {"weight_pool": target}
+                S.Handler._edit_external_req(handler, path, boss)
+                self.assertEqual(handler._json.call_args.args[0], 200)
+                self.assertEqual(handler._json.call_args.args[1]["host"].get("weight_pool"), target)
+            del body["member_weights"]
+            S.Handler._api_hosts_external_add(handler, "", body, boss)
+            self.assertEqual(handler._json.call_args.args[0], 201)
+            self.assertEqual(CF.pools()["p1"]["member_weights"], {"alice": 2, "bob": 0.5})
+
+    def test_lan_add_commits_host_and_pool_once(self):
+        boss, _, _ = _seed_env(self.root)
+        handler = mock.Mock(entry="lan")
+        handler._req_base_url.return_value = None
+        body = {"id": "extra", "transport": "agent", "weight_pool": "p1", "member_weights": {"alice": 3}}
+        with mock.patch.object(CF, "write_atomic", wraps=CF.write_atomic) as write, mock.patch.object(OV, "sync_sched_now") as sync:
+            S.Handler._api_hosts_external_add(handler, "", body, boss)
+        self.assertEqual(handler._json.call_args.args[0], 201)
+        self.assertEqual([c.args[0] for c in write.call_args_list].count(CF.hosts_file()), 1)
+        self.assertEqual(CF.pools()["p1"]["member_weights"], {"alice": 3})
+        self.assertEqual(next(h for h in CF.user_hosts() if h["id"] == "extra")["weight_pool"], "p1")
+        sync.assert_called_once()
+
+    def test_expand_to_all_keeps_running_member(self):
+        boss, _, _ = _seed_env(self.root, pub_extra='users = ["alice"]\n')
+        snap = {"hosts": [{"id": "pub-sa", "status": {"running": [{"project": "p-alice", "name": "j1"}]}}]}
+        with mock.patch.object(OV, "push_host_sched", return_value=(True, None)), \
+             mock.patch("labmon.queuectl.kill_job") as kill, mock.patch.object(RC, "tell") as tell:
+            out = EH.edit_external("pub-sa", {"users": ["*"], "force_stop_revoked": True}, boss, snap=snap)
+        self.assertEqual(out.get("revoked_summary", {}).get("revoked", []), [])
+        kill.assert_not_called()
+        tell.assert_not_called()
+
+    def test_edit_multiline_users_keeps_pool_unchanged(self):
+        boss, _, _ = _seed_env(self.root, pub_extra='users = [\n  "alice",\n]\nweight_pool = "p1"\n')
+        before = CF.hosts_file().read_bytes()
+        with self.assertRaises(U.Denied) as err:
+            EH.edit_external("pub-sa", {"users": ["bob"], "member_weights": {"bob": 3}}, boss, entry_kind="lan")
+        self.assertEqual(err.exception.code, 409)
+        self.assertEqual(CF.hosts_file().read_bytes(), before)
+
+    def test_add_validates_pool_before_writing_host(self):
+        boss, _, _ = _seed_env(self.root)
+        before = CF.hosts_file().read_bytes()
+        data = {"id": "extra", "transport": "agent", "weight_pool": "p1", "member_weights": {"alice": 3}}
+        with mock.patch.object(CF, "_check_pools_toml", side_effect=CF.ConfigError("池校验失败")), self.assertRaises(U.Denied) as err:
+            EH.add_external(data, boss, entry_kind="lan")
+        self.assertEqual(err.exception.code, 409)
+        self.assertEqual(CF.hosts_file().read_bytes(), before)
+
     def test_worker_admit_person_weight_and_isolated_history(self):
         _, _, _ = _seed_env(self.root, with_pool=False, pub_extra='users = ["*"]\nmember_weights = { alice = 2, bob = 0.5 }\n')
         cfg = next(h for h in CF.all_hosts() if h["id"] == "pub-sa")
@@ -169,7 +243,7 @@ class PublicStandaloneWeightsIntegrationTest(MediumTest):
         self.assertEqual(pushed[-1][1]["person_weight"], F.pool_person_weights({"alice": 3}, fcfg))
         # 3. 公共独立机侧（锚定模式）修改权重 → 双向写回 p1，且同时刷新 pub-sa 与 srv-pool，本机不落盘重复副本
         pushed.clear()
-        res = EH.edit_external("pub-sa", {"weight_pool": "p1", "member_weights": {"alice": 4, "bob": 0.25}}, boss, ssh_fn=fake_ssh)
+        res = EH.edit_external("pub-sa", {"weight_pool": "p1", "member_weights": {"alice": 4, "bob": 0.25}}, boss, entry_kind="lan", ssh_fn=fake_ssh)
         self.assertEqual(CF.pools()["p1"]["member_weights"], {"alice": 4, "bob": 0.25})
         raw_sa = next(h for h in CF.user_hosts() if h["id"] == "pub-sa")
         self.assertEqual(raw_sa.get("weight_pool"), "p1")

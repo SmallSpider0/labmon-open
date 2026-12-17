@@ -2930,6 +2930,7 @@ async function poolAct(act, d) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (PM === st && st.visit === visit) {
+        if (typeof extSyncPoolWeights === "function") extSyncPoolWeights({weight_pool: payload.id, member_weights: mw});
         poolLeave();
         poolMsg(j.msg || "已保存算力池配置");
         closeDrw();
@@ -2949,6 +2950,7 @@ async function poolAct(act, d) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (PM === st && st.visit === visit) {
+        if (typeof extSyncPoolWeights === "function") extSyncPoolWeights({weight_pool: payload.id, member_weights: mw});
         poolLeave();
         poolMsg(j.msg || "已删除算力池");
         closeDrw();

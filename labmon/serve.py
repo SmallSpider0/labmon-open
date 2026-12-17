@@ -3644,7 +3644,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         hid = unquote(em[1])
         try:
-            out = EH.edit_external(hid, body, who, base_url=self._req_base_url())
+            out = EH.edit_external(hid, body, who, entry_kind=self.entry, base_url=self._req_base_url())
         except U.Denied as x:
             self._json(x.code, {"error": x.msg})
             return True
@@ -4047,7 +4047,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, AG.ack(who.host_id, body, instance_id=who.instance_id))
 
     def _api_hosts_external_add(self, act: str, body: dict, who: U.Ident) -> None:
-        out = EH.add_external(body, who, base_url=self._req_base_url())
+        out = EH.add_external(body, who, entry_kind=self.entry, base_url=self._req_base_url())
         self.board.overview.wake_dirty()
         log(f"外部主机：{who.name} 添加了 {out['host']['id']}")
         return self._json(201, out)

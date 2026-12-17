@@ -1904,7 +1904,7 @@ function registerRenewAlertTier(ctx) {
       reqs.push([m, url, body]);
       if (url === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: [{name: "alice", person: "Alice"}, {name: "bob", person: "Bob"}, {name: "boss", person: "Boss"}]})};
       if (url === "api/hosts") return {ok: true, status: 200, json: async () => ({hosts: [{...pubHost, users: ["*"]}]})};
-      if (url.startsWith("api/hosts/external")) return {ok: true, status: 200, json: async () => ({host: {...pubHost, users: body?.users || ["*"], weight_pool: body?.weight_pool ?? null, member_weights: body?.member_weights || {}}, msg: "已保存"})};
+      if (url.startsWith("api/hosts/external")) return {ok: true, status: 200, json: async () => ({host: {...pubHost, users: body?.users || ["*"], weight_pool: body?.weight_pool ?? null, member_weights: body?.member_weights ?? pubHost.member_weights}, msg: "已保存"})};
       return {ok: true, status: 200, json: async () => S};
     };
     const A = mkCtx(ctx.ovSrc, S, {filename: "overview.js", me: ADMIN_ME, live: true, fetch: mockFetch});
@@ -1947,7 +1947,7 @@ function registerRenewAlertTier(ctx) {
     clean(hdAdm, "#1260 管理员主机抽屉");
     has(hdAdm, "全组成员（含后续新增）");
     has(hdAdm, "权重锚定：演示共有池");
-    has(hdAdm, "Alice ×2");
+    has(hdAdm, "Alice ×3");
     has(hdAdm, "本机历史用量独立统计，不与共有算力池互串");
     const hpAdm = page(A, "#/host/pub-sa");
     clean(hpAdm, "#1260 管理员主机页");
@@ -1963,5 +1963,50 @@ function registerRenewAlertTier(ctx) {
     const accSecHtml = run(A, '(() => { popToggle("acc-hosts", "alice"); POP.sel = new Set(["pub-sa"]); const u = {name: "alice", role: "user", person: "Alice", hosts: ["pub-sa"], projects: [], sessions: [], tokens: []}; return accountSections(u, {users: [u], admins: 1, roles: {admin: "管理员", user: "普通用户"}, hosts: [{id: "pub-sa", label: "实验室固定机", all_users: true}]}); })()');
     has(accSecHtml, "全组成员（请在主机配置修改）");
     has(accSecHtml, "checked disabled");
+  });
+
+  ta("overview", "#1260 锚定池保存权重优先响应新值不回弹，公网非内网只读提示", async () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    S.accounts = [{name: "boss", person: "Boss", role: "admin"}, {name: "alice", person: "Alice", role: "user"}, {name: "bob", person: "Bob", role: "user"}];
+    S.pool = {pools: [{id: "p1", host_id: "pool:p1", label: "演示共有池", exclusive: true, members: ["*"], member_weights: {alice: 2}, hosts: [], online: 1, total: 1, gpus: 4, free_gpus: 2, running: 0, queued: 0, queue: {lists: 0, claims: 0, backlog: 0}}]};
+    const pubHost = {
+      id: "pub-sa", label: "实验室固定机", transport: "ssh", platform_kind: "none", share: "private", standalone: true,
+      host_kind: "public", shared_count: 0, owner: null, all_users: true, users: ["*"], weight_pool: "p1", weight_pool_label: "演示共有池",
+      member_weights: {alice: 2}, worker_up: true, done: [], log: [],
+      caps: {source: "hosts", link: "ssh", ops: ["fetch", "put"], runner: "worker", home: ["local", "pub-sa"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "public", keepalive: "none", pool: null},
+      status: {t: NOW, info: {nproc: 16, gpus: [{i: 0, uuid: "g0", name: "RTX 4090", used: 0, total: 24576, util: 0}], mem: {used: 4, limit: 64}}, running: [], waiting: [], external: [], queues: [], todo: [], overrides: [], voided: []},
+    };
+    S.hosts = [pubHost, ...(S.hosts || [])];
+    const reqs = [];
+    const mockFetch = async (url, opt) => {
+      const m = (opt && opt.method) || "GET", body = opt && opt.body ? JSON.parse(opt.body) : null;
+      reqs.push([m, url, body]);
+      if (url === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: [{name: "alice", person: "Alice"}, {name: "bob", person: "Bob"}, {name: "boss", person: "Boss"}]})};
+      if (url === "api/hosts") return {ok: true, status: 200, json: async () => ({hosts: [pubHost]})};
+      if (url.startsWith("api/hosts/external/pub-sa")) return {ok: true, status: 200, json: async () => ({host: {...pubHost, member_weights: body?.member_weights ?? {alice: 4}}, msg: "已保存"})};
+      return {ok: true, status: 200, json: async () => S};
+    };
+    const A = mkCtx(ctx.ovSrc, S, {filename: "overview.js", me: ADMIN_ME, live: true, fetch: mockFetch});
+    A.RR = RR;
+    page(A, "#/ext/pub-sa");
+    await new Promise(r => setTimeout(r, 10));
+    run(A, 'extWeightSet("alice", 4)');
+    await run(A, 'extAct("save")');
+    ok(run(A, "EXT.form.weights.alice === 4"), "保存后重建的 EXT.form 应立刻保留响应中的 Alice ×4 而非被旧 D.pool 覆盖回 ×2");
+    ok(run(A, "D.pool.pools[0].member_weights.alice === 4"), "保存后应同步刷新内存 D.pool 中的锚定池权重缓存");
+    reqs.length = 0;
+    run(A, 'extWeightSet("bob", 2)');
+    await run(A, 'extAct("save")');
+    const patch2 = reqs.find(([m, u]) => m === "PATCH" && u === "api/hosts/external/pub-sa");
+    ok(patch2 && patch2[2].member_weights?.alice === 4 && patch2[2].member_weights?.bob === 2, "再改 Bob 保存时仍应保留 Alice ×4 绝不回弹");
+    const APub = mkCtx(ctx.ovSrc, S, {filename: "overview.js", me: {...ADMIN_ME, entry: "public", entry_name: "公网入口", ops: true}, live: true, fetch: mockFetch});
+    APub.RR = RR;
+    page(APub, "#/ext/pub-sa");
+    await new Promise(r => setTimeout(r, 10));
+    const pubHtml = el(APub, "drwp").innerHTML;
+    clean(pubHtml, "#1260 公网入口锚定池只读提示");
+    has(pubHtml, "当前为公网入口，仅可查看或切换锚定关系，修改算力池权重请从内网入口操作");
+    run(APub, 'extAct("pwu", {v: "alice"})');
+    ok(run(APub, "EXT.form.weights.alice === 2 && !EXT.form.weightsDirty"), "公网入口锚定态下不得改动算力池权重");
   });
 }

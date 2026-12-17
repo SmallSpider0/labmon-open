@@ -2118,6 +2118,15 @@ def _last_pool_end(lines: list[str]) -> int:
     return end if end is not None else len(lines)
 
 
+def weight_users(members: list[str]) -> set[str]:
+    """可设置权重的账号为授权成员和管理员，全员授权时取全部账号。"""
+    from .users import _read
+    accounts = _read().get("users") or {}
+    if "*" in members:
+        return {k.lower() for k in accounts}
+    return set(members) | {k.lower() for k, u in accounts.items() if u.get("role") == "admin"}
+
+
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
               exclusive: bool = True, user_root_prefix: object = _UNSET, member_weights: object = _UNSET, auto_renew: object = _UNSET,
@@ -2126,7 +2135,7 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
     单机单池互斥、禁独立机/借用机/本机入池、可选 user_root_prefix 路径校验、可选 member_weights 校验与归一化）并校验显式成员账号存在；
     编辑已有池且仍有未完成清单时禁止切换到另一共享域。返回 {"pool", "changed", "msg"}。"""
-    from .users import _read as _read_users, account as _account
+    from .users import account as _account
     pid = str(pid or "").strip()
     if not POOL_ID_RE.fullmatch(pid):
         raise ConfigError("算力池 ID 不合法：须字母开头，仅含字母、数字、_ 或 -，最多 32 位")
@@ -2167,10 +2176,7 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
             norm_urp = user_root_prefix.strip() or None
         else:
             raise ConfigError("成员项目目录围栏 user_root_prefix 要是字符串")
-    users_map = _read_users().get("users") or {}
-    all_accts = {k.lower() for k in users_map}
-    admin_accts = {k.lower() for k, u in users_map.items() if u.get("role") == "admin"}
-    allowed_weight_users = all_accts if norm_members == ["*"] else (set(norm_members) | admin_accts)
+    allowed_weight_users = weight_users(norm_members)
     p = hosts_file()
     raw = _read_toml(p) if p.exists() else {}
     raw_pools = raw.get("pools")
@@ -2258,51 +2264,22 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     return {"pool": saved, "changed": True, "msg": f"已{action}算力池「{saved['label']}」（{saved['host_id']}）{extra}"}
 
 
-@_hosts_edit
-def set_pool_member_weights(pid: str, member_weights: dict | None, *, by: str = "看板") -> dict:
-    """原子更新共有算力池 [pools.<pid>] 的 member_weights（供公共固定独立机锚定算力池双向联动写回共用，唯一实现，#1260）：
-    复用 check_member_weights 与 save_pool 同口径成员范围过滤；仅改 member_weights 键，不动池主机/成员/围栏等其他配置。
-    返回 {"pool", "changed"}。"""
-    from .users import _read as _read_users
-    pid = str(pid or "").strip()
-    if not pid:
-        raise ConfigError("请指定要更新权重的算力池 ID")
-    p = hosts_file()
-    if not p.exists():
-        raise ConfigError(f"找不到算力池 {pid}")
-    raw = _read_toml(p)
-    raw_pools = raw.get("pools")
-    if not isinstance(raw_pools, dict) or pid not in raw_pools:
-        raise ConfigError(f"找不到算力池 {pid}")
-    checked_mw = check_member_weights(member_weights, f"算力池 {pid}")
-    users_map = _read_users().get("users") or {}
-    if users_map:
-        all_accts = {k.lower() for k in users_map}
-        admin_accts = {k.lower() for k, u in users_map.items() if u.get("role") == "admin"}
-        raw_m = (raw_pools.get(pid) or {}).get("members") or []
-        norm_m = [str(x).strip().lower() for x in raw_m if str(x).strip()] if isinstance(raw_m, list) else []
-        allowed_weight_users = all_accts if "*" in norm_m else (set(norm_m) | admin_accts)
-        norm_mw = {k: v for k, v in checked_mw.items() if k in allowed_weight_users} or None
-    else:
-        norm_mw = checked_mw or None
-    old_text = p.read_text(encoding="utf-8")
-    lines = old_text.splitlines(keepends=True)
-    bl = _find_pool_block(lines, pid)
-    if not bl:
-        raise ConfigError(f"{p} 里的算力池 {pid} 写成了内联表，请改写成 [pools.{pid}] 段后再编辑权重")
-    s, end, _ = bl[0]
-    body = _strip_pool_subtable(lines[s + 1:end], pid, "member_weights")
-    new_lines = lines[:s + 1] + _set_keys(body, {"member_weights": norm_mw}, p) + lines[end:]
-    new_text = "".join(new_lines)
-    parsed = _check_pools_toml(new_text)
-    saved = pools(parsed)[pid]
-    if new_text == old_text:
-        return {"pool": saved, "changed": False}
-    mw_saved = saved.get("member_weights") or {}
-    mw_txt = "、".join(f"{k}×{v:g}" for k, v in sorted(mw_saved.items())) if mw_saved else "全员均分"
-    why = f"{by} 同步更新共有算力池「{saved['label']}」（{saved['host_id']}）成员权重：{mw_txt}"
-    _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
-    return {"pool": saved, "changed": True}
+PoolWeightUpdate = tuple[str, dict[str, int | float]]
+
+
+def _write_host(p: Path, lines: list[str], hid: str, why: str, pool_update: PoolWeightUpdate | None) -> Path:
+    """在同一份候选文本中合并主机和锚定池修改，全部校验通过后只写一次。"""
+    if pool_update is not None:
+        pid, weights = pool_update
+        blocks = _find_pool_block(lines, pid)
+        if not blocks:
+            raise ConfigError(f"{p} 里的算力池 {pid} 请改写成 [pools.{pid}] 段后再编辑权重")
+        start, end, _ = blocks[0]
+        body = _strip_pool_subtable(lines[start + 1:end], pid, "member_weights")
+        lines[start + 1:end] = _set_keys(body, {"member_weights": weights or None}, p)
+        why += f"，同步更新共有算力池 {pid} 成员权重"
+    check = _check_pools_toml if pool_update is not None else _check_hosts_toml
+    return _write_checked(p, "".join(lines), why, {"host": hid, "hosts": None}, check=check)
 
 
 @_hosts_edit
@@ -2902,7 +2879,7 @@ def _check_hosts_toml(text: str) -> dict:
 
 
 @_hosts_edit
-def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False) -> Path:
+def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False, pool_update: PoolWeightUpdate | None = None) -> Path:
     """在用户级主机清单追加一块 [[hosts]]（外部主机与组内服务器登记常驻的唯一落盘入口），跳过值为 None 的键，全文件过 _check_hosts_toml 后原子写入。
     allow_fleet_id=True 仅用于将 [[fleet.servers]] 登记为同 id 常驻 [[hosts]]（#434）；外部主机保持默认 False 拦截重名。"""
     p = hosts_file()
@@ -2920,11 +2897,11 @@ def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False) -> Path:
     row = {k: v for k, v in entry.items() if v is not None}
     updated = _append_blocks(lines, "[[hosts]]", [row])
     p.parent.mkdir(parents=True, exist_ok=True)
-    return _write_checked(p, "".join(updated), why, {"host": hid, "hosts": None}, check=_check_hosts_toml)
+    return _write_host(p, updated, hid, why, pool_update)
 
 
 @_hosts_edit
-def edit_host(hid: str, updates: dict, why: str) -> Path:
+def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdate | None = None) -> Path:
     """修改用户级主机清单里指定 [[hosts]] 块的顶层键（值为 None 删掉该行），保留注释与其他块，过 _check_hosts_toml 后原子写入。"""
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
@@ -2935,7 +2912,7 @@ def edit_host(hid: str, updates: dict, why: str) -> Path:
         if "member_weights" in updates:
             body = _strip_host_subtable(body, "member_weights")
         block = _set_keys(body, updates, p)
-        return _write_checked(p, "".join(lines[:s + 1] + block + lines[end:]), why, {"host": hid, "hosts": None}, check=_check_hosts_toml)
+        return _write_host(p, lines[:s + 1] + block + lines[end:], hid, why, pool_update)
     raise ConfigError(f"主机清单里没有主机 {hid}")
 
 
