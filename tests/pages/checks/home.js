@@ -3251,4 +3251,97 @@ module.exports = function register(ctx) {
     ok(p2End.n === 261 && p2End.uniq === 261 && !p2End.hasMore && !p2End.hasZero && p2End.has120 && p2End.first === "q_job_1" && p2End.last === "q_job_261",
       "连续翻到底应严格呈现新代次 1..261 完整无漏列表：" + JSON.stringify(p2End));
   });
+
+  t("overview", "#1259 未接个人本机轻量引导条：0 台个人机普通用户可见、暂不提醒持久化隐藏、拥有个人机/管理员/只读/离线不展示、零算力新用户首屏与空态不重复堆叠", () => {
+    ok(defs(ovSrc, "personalHostHintBanner").length === 1 && defs(ovSrc, "hasOwnPersonalHost").length === 1,
+      "personalHostHintBanner 与 hasOwnPersonalHost 应仅定义一次");
+    // 1) 普通用户（有写权限、已有项目与公共主机、名下 0 台个人独立主机）在总览与主机页可见建议条，且不抢占高优先告警位
+    const S = clone(OV);
+    S.hosts = [clone(OV.hosts[0])];
+    S.hosts[0].standalone = false;
+    S.hosts[0].owner = null;
+    S.hosts[0].host_kind = "public";
+    S.projects = [clone(OV.projects[0])];
+    const U0 = accCtx(S, OWNER_ME, "#/");
+    const hHome = page(U0, "#/");
+    clean(hHome, "#1259 总览未接本机引导条");
+    has(hHome, 'data-personal-host-hint="home"', "0 台个人机普通用户总览应展示轻量建议条");
+    has(hHome, "复制给 AI 自动接入本机", "应展示复制给 AI 自动接入本机主按钮");
+    has(hHome, 'data-drw="#/ext/new"', "应提供直达接入主机抽屉链接");
+    has(hHome, 'data-personal-hint-dismiss="home"', "应提供暂不提醒关闭按钮");
+    has(hHome, "目标机器是我的个人电脑", "复制提示词应复用 aiOnboardPrompt personal 场景");
+    const alIdx = hHome.indexOf('id="home-alerts"'), hintIdx = hHome.indexOf('data-personal-host-hint="home"');
+    if (alIdx >= 0) ok(alIdx < hintIdx, "轻量建议条严禁抢占高优先告警位");
+
+    const hHosts = page(U0, "#/hosts");
+    clean(hHosts, "#1259 主机页未接本机引导条");
+    has(hHosts, 'data-personal-host-hint="hosts"', "有非个人主机时主机页应展示轻量建议条");
+    ok(!page(U0, "#/hosts/custom").includes('data-personal-host-hint='), "独立主机空态已有 + 接入主机引导，不得重复堆叠");
+
+    // 2) 点击「暂不提醒」立即隐藏并写入本地 ST 持久化，刷新不重弹，不同账号互不干扰，禁用 localStorage 时内存兜底有效
+    const disBtn = {
+      dataset: {personalHintDismiss: "home"}, tagName: "BUTTON",
+      closest: q => q === "[data-personal-hint-dismiss]" ? disBtn : null,
+    };
+    fire(U0, "click", disBtn);
+    ok(!el(U0, "view").innerHTML.includes("data-personal-host-hint="), "点击暂不提醒后当前视图应立即隐藏");
+    const savedVal = U0.localStorage.getItem("labmon:personalHostHintDismissed:amy");
+    ok(savedVal === "1", "应按账号持久化到 ST，实际：" + String(savedVal));
+    const U0Reload = accCtx(S, OWNER_ME, "#/");
+    U0Reload.localStorage.setItem("labmon:personalHostHintDismissed:amy", savedVal);
+    ok(!page(U0Reload, "#/").includes("data-personal-host-hint="), "刷新后总览应保持隐藏");
+    ok(!page(U0Reload, "#/hosts").includes("data-personal-host-hint="), "刷新后主机页也应保持隐藏");
+    const bobMe = {...OWNER_ME, name: "bob"};
+    const UBob = accCtx(S, bobMe, "#/");
+    UBob.localStorage.setItem("labmon:personalHostHintDismissed:amy", savedVal);
+    has(page(UBob, "#/"), 'data-personal-host-hint="home"', "不同账号的暂不提醒状态应相互隔离");
+    const UIncog = accCtx(S, OWNER_ME, "#/");
+    UIncog.localStorage.setItem = () => { throw new Error("blocked"); };
+    UIncog.localStorage.getItem = () => { throw new Error("blocked"); };
+    has(page(UIncog, "#/"), 'data-personal-host-hint="home"', "禁用 storage 初次仍应可见");
+    fire(UIncog, "click", disBtn);
+    ok(!page(UIncog, "#/").includes("data-personal-host-hint="), "禁用 storage 时点击暂不提醒内存兜底也应保持隐藏");
+
+    // 3) 仅被别人共享了个人独立机（isOtherPersonalStandalone）仍视作本人 0 台个人本机；接入本人个人机后自动永久消失
+    const SOther = clone(S);
+    SOther.hosts.push({
+      ...clone(OV.hosts[0]), id: "peer-mac", label: "队友 Mac", standalone: true,
+      owner: "bob", host_kind: "owner_shared",
+      caps: {...(OV.hosts[0].caps || {}), source: "hosts", link: "agent", home: ["local", "peer-mac"], tenancy: "owner_shared"},
+    });
+    const UOther = accCtx(SOther, OWNER_ME, "#/");
+    has(page(UOther, "#/"), 'data-personal-host-hint="home"', "仅有他人共享个人机时仍应提示接入自己的个人电脑");
+    has(page(UOther, "#/hosts/custom"), 'data-personal-host-hint="custom"', "独立主机页仅有他人机时应展示轻量建议条");
+
+    const SOwn = clone(S);
+    SOwn.hosts.push({
+      ...clone(OV.hosts[0]), id: "amy-mac", label: "我的 Mac", standalone: true,
+      owner: "AMY", host_kind: "personal",
+      caps: {...(OV.hosts[0].caps || {}), source: "hosts", link: "agent", home: ["local", "amy-mac"], tenancy: "personal"},
+    });
+    const UOwn = accCtx(SOwn, OWNER_ME, "#/");
+    ok(!page(UOwn, "#/").includes("data-personal-host-hint="), "拥有个人独立主机后总览建议条应自动永久消失");
+    ok(!page(UOwn, "#/hosts").includes("data-personal-host-hint="), "拥有个人独立主机后主机页建议条应自动永久消失");
+
+    // 4) 管理员、只读普通用户、离线静态快照一律不展示
+    ok(!page(accCtx(S, ADMIN_ME, "#/"), "#/").includes("data-personal-host-hint="), "管理员不展示个人本机建议条");
+    ok(!page(accCtx(S, ADMIN_ME, "#/hosts"), "#/hosts").includes("data-personal-host-hint="), "管理员主机页不展示");
+    ok(!page(accCtx(S, USER_ME, "#/"), "#/").includes("data-personal-host-hint="), "只读普通用户无接入权限，不展示");
+    ok(!page(ovCtx(S, RR), "#/").includes("data-personal-host-hint="), "离线静态快照不展示");
+
+    // 5) 零算力新用户首屏引导态（以及新手「开始使用」引导态）不重复堆叠
+    const SZero = clone(OVE);
+    SZero.hosts = []; SZero.projects = []; SZero.pool = {pools: []};
+    const zeroMe = {...OWNER_ME, hosts: [], pools: [], own: []};
+    const UZero = accCtx(SZero, zeroMe, "#/");
+    const hZeroHome = page(UZero, "#/");
+    has(hZeroHome, "开始使用", "零算力新用户首屏应展示开始使用引导卡");
+    ok(!hZeroHome.includes("data-personal-host-hint="), "零算力新用户首屏不得重复堆叠个人本机建议条");
+    ok(!page(UZero, "#/hosts").includes("data-personal-host-hint="), "零算力新用户主机页空态不得重复堆叠建议条");
+    const SOnboard = clone(S);
+    SOnboard.projects = [];
+    const UOnboard = accCtx(SOnboard, {...OWNER_ME, own: []}, "#/");
+    has(page(UOnboard, "#/"), "开始使用", "无项目新手总览应展示开始使用引导卡");
+    ok(!page(UOnboard, "#/").includes("data-personal-host-hint="), "总览展示开始使用引导卡时不得重复堆叠个人本机建议条");
+  });
 };

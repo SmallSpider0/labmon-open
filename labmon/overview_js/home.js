@@ -1674,6 +1674,45 @@ function homeReportNotice(selfView) {
   return `<div class="home-rpt-note" id="home-report-notice" role="status">${icon("flag")}<span class="hrn-txt">有 <b>${pending}</b> 份待处理问题报告</span><a class="hrn-go" href="#/log?view=report&pending=1">去查看 →</a></div>`;
 }
 
+// 普通用户未接个人独立主机时的轻量引导条（唯一实现，#1259）：复用 storage.js isOwnStandalone、account.js aiOnboardPrompt 与 .push-rec-bar 样式；
+// 仅已登录且有写权限、名下 0 台个人独立主机的普通用户可见（管理员、只读账号、离线快照、已有任意个人本机、点击「暂不提醒」或总览新手首屏态均静默）
+const PERSONAL_HINT_MEM = new Set();
+const personalHostHintKey = () => `personalHostHintDismissed:${String(ME?.name || "").toLowerCase()}`;
+const hasOwnPersonalHost = () => (D.hosts || []).some(isOwnStandalone);
+function personalHostHintDismissed() {
+  const k = personalHostHintKey();
+  return PERSONAL_HINT_MEM.has(k) || !!ST.get(k, false);
+}
+function dismissPersonalHostHint() {
+  const k = personalHostHintKey();
+  PERSONAL_HINT_MEM.add(k);
+  ST.set(k, 1);
+}
+function personalHostHintBanner(scene = "home", {checkOnboard = false} = {}) {
+  if (!LIVE || !ME || ME.admin || !canAddHost()) return "";
+  if (hasOwnPersonalHost() || personalHostHintDismissed()) return "";
+  if (checkOnboard && showHomeOnboard()) return "";
+  const M = (typeof ACC !== "undefined" && ACC.me) || ME;
+  const urls = guideBoardUrls(null, {me: M});
+  const prompt = aiOnboardPrompt(urls.primary, M?.entry, {
+    kind: "host",
+    scene: "personal",
+    hasCa: urls.hasCa,
+    lanUrl: urls.lanUrl,
+    publicUrl: urls.pubUrl,
+  });
+  return `<div class="push-rec-bar personal-host-hint" role="status" data-personal-host-hint="${esc(scene)}">`
+    + `<div class="push-rec-body">`
+    + `<span class="push-rec-title">把个人电脑也接进 labmon</span>`
+    + `<span class="push-rec-reason">Mac / 独显 PC / 台式机都可接：数据预处理、出图、轻评测与小模型实验可直接分流到本机，不用全挤在算力池排队。</span>`
+    + ` <a class="lnk nw" href="#/ext/new" data-drw="#/ext/new">+ 接入主机</a>`
+    + `</div>`
+    + `<div class="push-rec-acts">`
+    + `<button type="button" class="btn pri mini-btn" data-copy="${esc(prompt)}" data-personal-hint-copy="${esc(scene)}">复制给 AI 自动接入本机</button>`
+    + `<button type="button" class="btn mini-btn" data-personal-hint-dismiss="${esc(scene)}">暂不提醒</button>`
+    + `</div></div>`;
+}
+
 function home(opts = {}) {
   const {show: showOb, noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute} = homeOnboardState();
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
@@ -1728,15 +1767,17 @@ function home(opts = {}) {
   const activeOrder = order.filter(id => !hidden.has(id));
   const svcAlertHtml = homeModAllowed("svc") && hidden.has("svc") ? svcHiddenAlertBar() : "";
   const safetyHtml = baseSafetyHtml + svcAlertHtml;
+  const personalHintHtml = !showOb ? personalHostHintBanner("home", {checkOnboard: true}) : "";
+  const topSlotHtml = safetyHtml + personalHintHtml;
   const alertsAfterKpi = activeOrder[0] === "kpi";
-  let s = intro + (safetyHtml && !alertsAfterKpi ? safetyHtml : "");
+  let s = intro + (topSlotHtml && !alertsAfterKpi ? topSlotHtml : "");
   let shownMods = 0;
   for (const id of activeOrder) {
     const body = renderMod[id]();
     if (!body) continue;
     shownMods++;
     s += `<section class="home-mod" id="hmod-${id}" data-hmod="${id}">${body}</section>`;
-    if (id === "kpi" && safetyHtml && alertsAfterKpi) s += safetyHtml;
+    if (id === "kpi" && topSlotHtml && alertsAfterKpi) s += topSlotHtml;
   }
   if (!shownMods) {
     s += `<div class="card home-all-hidden"><div class="empty">当前端已隐藏全部总览模块。<div class="row wrap" style="justify-content:center;gap:8px;margin-top:8px"><button type="button" class="btn pri mini-btn" data-drw="${esc(DH.homeCustom())}">自定义总览</button><button type="button" class="btn mini-btn" data-hact="reset-prefs">恢复本端默认</button></div></div></div>`;

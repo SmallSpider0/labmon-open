@@ -1116,6 +1116,7 @@ function hostsAllTab() {
     const flRows = fal.map(a => `<div>⚠ ${flLbl}：${esc(a)}</div>`);
     s += `<div class="alerts">${al.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}${flRows.join("")}</div>`;
   }
+  if (mainHosts.length) s += personalHostHintBanner("hosts");
   const sharedDk = sharedParts(), curDrw = route().drw;
   const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = ST.get("tblPoolFold", {});
   const hostWallHtml = !mainHosts.length ? "" : !hasPoolGrp
@@ -1177,6 +1178,7 @@ function hostsCustomTab() {
   ]) : "";
   if (customAl.length) s += `<div class="alerts">${customAl.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}</div>`;
   if (STANDALONE_META.err) s += `<div class="rn-err" style="margin-bottom:10px">读取独立主机配置失败：${esc(STANDALONE_META.err)}</div>`;
+  if (list.length) s += personalHostHintBanner("custom");
   const wall = list.length
     ? `<div class="hwall custom-wall">${list.map(h => hostCard(h, {mode: "custom", where: "custom", curDrw, meta: STANDALONE_META.byId[h.id] || null})).join("")}</div>`
     : hostsEmptyState(
