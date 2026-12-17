@@ -9,6 +9,7 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
+from . import drive_plan as DP
 from .queue import save_before_stop
 from .attempts import _online_pool_agent_host, _set_attempt_kill_stage_in_tx, record_attempt_finish
 from .billing import (
@@ -174,6 +175,12 @@ def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool
                     and (not iid or not c.get("instance_id") or str(c["instance_id"]) == iid)
                     and str(c.get("attempt_id") or c.get("reset_attempt_id") or "") in ("", aid)
                 ):
+                    if c.get("state") == "start_pending" and c.get("drive_stage") == "preparing":
+                        from .sync import cancel_preparation
+                        cancel_preparation(conn, c, now, stopped=True)
+                        _save_grab_in_tx(conn, pid, pstate, grab, now)
+                        return lid, 0, first_trigger
+                    DP.start_delivery(c, now)
                     if c.get("reset_attempt_id") == aid and isinstance(c.get("reset_gen"), int):
                         reset_gen = int(c["reset_gen"])
                     else:
@@ -234,13 +241,16 @@ def _dispatch_budget_stop(
     return ack_ok, cleaned_now, err_s
 
 
-def _record_budget_ack(cand: dict[str, Any], now: float, cleaned_now: bool) -> None:
+def _record_budget_ack(cand: dict[str, Any], now: float, cleaned_now: bool) -> bool:
     pid, aid = cand["pool_id"], cand["attempt_id"]
     hid = cand["host_id"]
     with DB.colab_write_tx("记录预算止损受理与完成状态") as conn:
         ar2 = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (aid,)).fetchone()
         if ar2 is not None:
             am2 = _json_loads_dict(ar2[0])
+            # 自动同步仍须等看门狗和供给端双确认，由租约对账统一解绑。
+            if (am2.get("drive_plan") or {}).get("mode") == "auto":
+                cleaned_now = False
             am2["budget_stop_accepted"] = True
             if cleaned_now:
                 am2["budget_stop_confirmed"] = True
@@ -264,6 +274,7 @@ def _record_budget_ack(cand: dict[str, Any], now: float, cleaned_now: bool) -> N
                         c["idle_since"] = round(now, 3)
                         _save_grab_in_tx(conn, pid, pstate, grab, now)
                         break
+    return cleaned_now
 
 
 def check_cu_budgets(
@@ -306,10 +317,13 @@ def check_cu_budgets(
                 "msg": f"Colab 池 {pid} 任务 {cand['job_name']} 估算消耗 {cand['est_cu']:.2f} CU 接近上限 max_cu={cand['max_cu']:.2f}，触发预算保护提前止损（保卡停单）",
             }], now)
 
+        if not reset_gen:
+            triggered.append({**cand, "kill_ok": True, "stage": "not_started", "status": "killed"})
+            continue
         ack_ok, cleaned_now, err_s = _dispatch_budget_stop(cand, now, lid, reset_gen, dispatch_fn, stop_fn)
 
         if ack_ok:
-            _record_budget_ack(cand, now, cleaned_now)
+            cleaned_now = _record_budget_ack(cand, now, cleaned_now)
             triggered.append({**cand, "kill_ok": True, "stage": "cleaned" if cleaned_now else "accepted", "status": "killed" if cleaned_now else "stopping"})
         else:
             triggered.append({**cand, "kill_ok": False, "error": err_s})

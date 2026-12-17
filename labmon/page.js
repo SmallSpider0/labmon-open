@@ -2144,8 +2144,11 @@ function runItem(j, l) {
   const vd = multiGpu ? vramDistInfo(j, jHostGpus) : null;
   const vdHtml = multiGpu ? vramDistHtml(j, jHostGpus) : "";
   const mgRow = vdHtml ? `<div class="j-mg-row">${vdHtml}</div>` : "";
-  return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已用 ${dur(j.elapsed_min * 60)}\n预计结束依据：${j.eta_source}` + (j.gpus?.length ? `\n占用：${gpuIndexText(j, jHostGpus)}` : "") + (vd?.tip ? `\n${vd.tip}` : "") + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
-    <div class="row"><span class="dot" style="background:${gcolor(j.group)}"></span><span class="mono ell">${esc(j.id)}</span>${gpuTag}<span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
+  const drMeta = typeof colabDriveResultMeta === "function" ? colabDriveResultMeta(j.drive_result) : null;
+  const drRunBadge = drMeta && drMeta.state !== "running" && drMeta.state !== "off"
+    ? ` <span class="badge b-${drMeta.level} tag-sm" data-cdr-state="${esc(drMeta.state)}" ${tip(drMeta.errorText ? `${drMeta.text}\n原因：${drMeta.errorText}` : drMeta.text)}>${esc(drMeta.badge)}</span>` : "";
+  return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已用 ${dur(j.elapsed_min * 60)}\n预计结束依据：${j.eta_source}` + (j.gpus?.length ? `\n占用：${gpuIndexText(j, jHostGpus)}` : "") + (vd?.tip ? `\n${vd.tip}` : "") + (drMeta ? `\nDrive 同步：${drMeta.badge}（${drMeta.text}）` : "") + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
+    <div class="row"><span class="dot" style="background:${gcolor(j.group)}"></span><span class="mono ell">${esc(j.id)}</span>${gpuTag}${drRunBadge}<span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
       <span class="sm nw">${j.overrun_min ? `<span style="color:var(--warn)">超估时 <b>+${dur(j.overrun_min * 60)}</b></span> · 估 ${dur(j.dur_min * 60)}` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`}</span></div>
     <div class="row" style="margin-top:4px">${segBar([{w: f * 100, bg: gcolor(j.group), cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "flex:1;min-width:40px;margin:0"})}
       <span class="sm num nw" style="min-width:92px;flex:none;text-align:right">${j.progress ? `${j.progress[0]}/${j.progress[1]}` : j.overrun_min ? "超估时" : Math.round(f * 100) + "% 估"}</span></div>
@@ -2386,6 +2389,12 @@ function jobOutCell(j) {
     const dep = j.after?.length ? j.after : j.wait?.length ? j.wait : null;   // 写了的依赖只取还没满足的（#587）
     if (dep) return {txt: "等 " + afterText(dep, D.id), tip: "等 " + afterText(dep, D.id, 99) + " 跑完", cls: "mut"};
   }
+  const drMeta = typeof colabDriveResultMeta === "function" ? colabDriveResultMeta(j.drive_result) : null;
+  if (!j.last_line && drMeta && drMeta.state !== "running") {
+    const txt = drMeta.errorText ? `${drMeta.badge} · ${drMeta.errorText}` : drMeta.text;
+    const cls = drMeta.level === "bad" ? "jdet-err" : "mut";
+    return {txt, tip: txt, cls};
+  }
   return {txt: j.last_line || "", tip: j.last_line || "", cls: "mut"};
 }
 function jobDetailsBody(filt, gf, q, tables) {
@@ -2421,7 +2430,8 @@ function jobDetailsBody(filt, gf, q, tables) {
           root: l.root || "",
           artifact_dir: j.artifact_dir || "",
         });
-        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
+        const drHtml = typeof colabDriveResultHtml === "function" ? colabDriveResultHtml(j, {compact: true}) : "";
+        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${ltBtn ? ` ${ltBtn}` : ""}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${drHtml}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
         <td>${badge(...stOf(j))}${prog}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r">${est}</td><td class="r">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>
         <td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`; }).join("")}
       ${pager}</table>`;
@@ -2755,6 +2765,19 @@ document.addEventListener("click", e => {
   if (ltOpen) {
     const q = logTailFromEl(ltOpen);
     if (q) openPageLogTail(q, ltOpen);
+    return;
+  }
+  const cpEl = e.target.closest?.("[data-copy]");
+  if (cpEl) {
+    const orig = cpEl.dataset.copyLabel || cpEl.textContent;
+    cpEl.dataset.copyLabel = orig;
+    copyText(cpEl.dataset.copy).then(ok => {
+      if (ok) {
+        cpEl.textContent = "已复制";
+        flashTip(e, "已复制到剪贴板", cpEl);
+        setTimeout(() => { cpEl.textContent = orig; }, 1500);
+      }
+    });
     return;
   }
   const ltActEl = e.target.closest?.("[data-lt-act]");

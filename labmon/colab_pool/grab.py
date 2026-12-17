@@ -560,7 +560,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             boot_id=str(pstat.get("boot_id") or "") or None,
             observed_at=pstat.get("observed_at"),
             has_sample_identity=bool(pstat.get("has_sample_identity")),
-            from_reconciled=bool(pstat.get("reconciled", True)),
+            from_reconciled=bool(pstat.get("reconciled", True)), conn=conn,
         )
         if sync_changed:
             changed = True
@@ -1051,6 +1051,7 @@ def handle_provider_heartbeat(
         pass
     usage_saved, drive_saved = _save_heartbeat_metrics(pid, owner, now, body)
 
+    assignments: list[dict[str, Any]] = []
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
     sessions_ok = bool(hb_rec.get("sessions_ok", True))
@@ -1084,9 +1085,11 @@ def handle_provider_heartbeat(
                     observed_at=hb_obs,
                     has_sample_identity=hb_has_id,
                     from_reconciled=bool(hb_rec.get("reconciled", True)),
-                    defer_watermark=True, orphan_context=(conn, hb_inflight, events),
+                    defer_watermark=True, conn=conn, orphan_context=(hb_inflight, events),
                 )
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
+                from . import sync
+                rec_changed |= sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events)
                 if hb_inflight and hb_has_id:
                     hb_cur_base = _norm_provider_baseline({"boot_id": hb_boot, "sample_seq": hb_sseq, "observed_at": hb_obs})
                     for gt in grab["tasks"]:
@@ -1153,11 +1156,18 @@ def handle_provider_heartbeat(
         "drive_saved": drive_saved,
         "reconciled": reconciled_results,
         "reconcile_accepted": bool(hb_rec.get("reconciled")),
-        "accepted_guard_event_ids": accepted,
+        "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
         "tick": (tick_out.get("pools") or {}).get(pid),
         "pool_members": list(pool["members"]) if pool else [owner],
         "idle_release_s": int(pool["idle_release_s"]) if pool else DEFAULT_IDLE_RELEASE_S,
     }
+
+
+def _remove_warm_card(conn, grab, name, now):
+    from .sync import record_lost
+    card = grab.get("warm_cards", {}).pop(name, None)
+    record_lost(conn, card, now)
+    return card
 
 
 def _handle_launch_worker_ack(
@@ -1266,7 +1276,7 @@ def _handle_launch_worker_ack(
                     )
                     revoke_pair = (hid, iid)
                 if err_kind == "reclaimed":
-                    grab.get("warm_cards", {}).pop(eff_sname, None)
+                    _remove_warm_card(conn, grab, eff_sname, now)
                     grab.get("adopted_sessions", {}).pop(eff_sname, None)
                     _queue_cleanup_in_tx(grab, hid, iid, now)
                     out["action"] = "reclaimed_cleaned"
@@ -1337,7 +1347,7 @@ def _handle_stop_ack(
                     ):
                         out["ignored_instance_mismatch"] = True
                     else:
-                        card = grab.get("warm_cards", {}).pop(sname, None)
+                        card = _remove_warm_card(conn, grab, sname, now)
                         grab.get("adopted_sessions", {}).pop(sname, None)
                         _mark_session_stopped_in_tx(grab, sname, now, pid=pid, stop_base=_ack_provider_baseline(pid, grab, body))
                         if isinstance(card, Mapping):
@@ -1449,7 +1459,7 @@ def _handle_keepalive_ack(pid: str, op_id: str, body: Mapping[str, Any], now: fl
                 card["last_probe_error_at"] = round(now, 3)
                 out["action"] = "probe_retry"
             elif ka_status == "reclaimed":
-                popped = grab.get("warm_cards", {}).pop(sname, None)
+                popped = _remove_warm_card(conn, grab, sname, now)
                 grab.get("adopted_sessions", {}).pop(sname, None)
                 _mark_session_stopped_in_tx(grab, sname, now, pid=pid, stop_base=_ack_provider_baseline(pid, grab, body))
                 if isinstance(popped, dict):
@@ -1631,7 +1641,7 @@ def handle_provider_ack(
                         observed_at=ack_obs_at,
                         has_sample_identity=ack_has_sid,
                         from_reconciled=bool(pstat_cur.get("reconciled", True)),
-                        defer_watermark=True,
+                        defer_watermark=True, conn=conn,
                     )
                     for gt in grab["tasks"]:
                         if gt.get("status") == "needs_reconcile" or (

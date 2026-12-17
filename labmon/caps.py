@@ -1089,6 +1089,10 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "Colab 池个人目录授权", "由池主供给端按实际授权范围执行",
         lambda c, rt: (True, "") if c.tenancy == "colab_pool" else (False, "仅适用于 Colab 池"),
     ),
+    "colab_drive_sync": FeatureSpec(
+        "Colab 池自动同步", "受管租约按供给端能力、成员绑定和本次计划执行",
+        lambda c, rt: FEATURE_NEEDS["colab_warm_reuse"].check(c, rt),
+    ),
     "colab_runtime_guard": FeatureSpec(
         "Colab 池独立看门狗",
         "托管实例按租约代次保护结果并限时释放，实际启用以实例上报为准",

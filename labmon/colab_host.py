@@ -740,6 +740,8 @@ class ColabHostDaemon:
         self.transport.on_result = self._observe_board
         self.drive_auth = drive_auth
         self.sharing = DriveSetup(self.pool_id, remote=drive_remote, root=pool_root, provider=drive_auth, colab_bin=colab_bin)
+        from .colab_auto_sync import AutoSync
+        self.auto_sync = AutoSync(self)
         self._drive_queue = queue.Queue(maxsize=1)
         self._drive_busy = threading.Lock()
         self.clock = clock
@@ -995,7 +997,9 @@ class ColabHostDaemon:
                 "guard_events": self.state.guard_events(),
                 "sessions_complete": bool(eff_ok and not _has_ambiguous_sessions(sessions)),
                 "control_gen": self.state.control_gen(),
-                **self.sharing.report,
+                **self.sharing.report, "sync_protocol": 1,
+                "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
+                "sync_receipts": self.auto_sync.receipts(),
                 "drive_available": bool(self.drive_auth is not None or self.drive_remote),
                 "inflight_ops": [k for k, _ in self.state.inflight_items()],
                 "sessions_ok": eff_ok,
@@ -1015,6 +1019,8 @@ class ColabHostDaemon:
                 body["drive_summary"] = drive_sum
             code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
             if code == 200:
+                if not (resp.get("duplicate_sample") or resp.get("stale_sample")):
+                    self.auto_sync.reconcile(resp.get("sync_assignments", []) if body["sessions_complete"] else [], sessions)
                 self.state.guard_events(accepted=resp.get("accepted_guard_event_ids") or ())
                 # P2-1 + Codex R3-P2：仅在服务端显式返回 True 且缓存版本仍匹配本次发送快照时才清除，防误删并发新采样
                 u_ok = resp.get("usage_saved") is True
@@ -1188,6 +1194,8 @@ class ColabHostDaemon:
                                and not (response.get("duplicate_sample") or response.get("stale_sample"))
                                and hb_ok and not _has_ambiguous_sessions(hb_sessions)
                                and generation == self.recovery.generation and not self.state.pending_ack_items())
+        if self.reconciled:
+            self.auto_sync.reconcile(response.get("sync_assignments", []), hb_sessions)
         return {"ok": self.reconciled, "sessions": sessions, "reconciled_ops": reconciled_ops}
 
     def _exec_new(self, op_id: str, payload: Mapping[str, Any], control_gen: int | None) -> dict[str, Any]:
@@ -1291,6 +1299,8 @@ class ColabHostDaemon:
         out_dir = str(payload.get("out_dir") or f"{work_dir}/out").strip()
         ckpt_dir = str(payload.get("ckpt_dir") or f"{work_dir}/checkpoints").strip()
         if payload.get("pool_id"):
+            from .colab_pool import drive_plan
+            env["PIP_CACHE_DIR"] = drive_plan.PIP_CACHE
             env["LABMON_COLAB_POOL"] = str(payload["pool_id"])
             env["LABMON_HIGH_MEM"] = "1" if payload.get("high_mem") else "0"
             env["LABMON_WORK_DIR"] = work_dir
@@ -1346,6 +1356,8 @@ class ColabHostDaemon:
                 from .worker import pure as WP
                 line = WP.inject_tail_hint(line, "timeout_min", f"{float(tm_eff):g}")
             seed_files[jobs_file] = line + "\n"
+            if payload.get("pool_id") and payload.get("lease_dir"):
+                seed_files[re.sub(r"\.txt$", ".env", jobs_file)] = drive_plan.queue_env(work_dir)
 
         # 安全守卫：绝不让短寿命令牌进入 argv / seed_files / log 等非 env 参数
         public_blob = "\n".join([*argv_remote, *seed_files.keys(), *seed_files.values(), str(payload.get("cwd") or "/content")])
@@ -1427,7 +1439,7 @@ class ColabHostDaemon:
                 return
             updates = {k: status[k] for k in ("attempt_id", "lease_gen", "lease_id") if k in status}
             self.state.note_managed_session(name, dict(updates, last_guard_state=status.get("guard_state")))
-            if status.get("guard_state") != "rescuing" or not self.reconciled:
+            if status.get("sync_mode") in ("auto", "off") or status.get("guard_state") != "rescuing" or not self.reconciled:
                 return
             with self._stats_lock:
                 members = tuple(self._pool_members)
@@ -1966,7 +1978,7 @@ class ColabHostDaemon:
             try:
                 self.keepalive_due_sessions()
                 for name, local in self.state.managed_sessions().items():
-                    if local.get("guard_version") == 1 and self._is_owned_locally(name):
+                    if name not in self.auto_sync.current and local.get("guard_version") == 1 and self._is_owned_locally(name):
                         try:
                             self._check_delivery(name, local)
                         except (CR.ProbeError, OSError, CD.DriveAuthError, CD.CDS.DriveSyncError):
@@ -2049,6 +2061,7 @@ class ColabHostDaemon:
             self._stats_wake.set()
             if supervisor.is_alive():
                 supervisor.join(timeout=2)
+            self.auto_sync.pool.shutdown(wait=False, cancel_futures=True)
             self.inhibitor.close()
             if hb_thread is not None:
                 hb_thread.join(timeout=2.0)

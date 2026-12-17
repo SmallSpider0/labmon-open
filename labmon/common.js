@@ -1440,6 +1440,155 @@ function colabStatItems(c, nowSec) {
     c.updated ? `<span class="mut">更新于 ${tsNear(c.updated)}</span>` : "",
   ].filter(Boolean);
 }
+
+// Colab 自动三段 Drive 同步：排队阻塞原因、热卡同步阶段与任务级交付投影唯一实现（工作台 #/colab 与项目页共用）
+const COLAB_DRIVE_BLOCK_META = {
+  invalid_drive:               {label: "同步参数无效", tone: "bad",  text: "行尾 drive=/pull= 参数不合法，请检查后重新提交"},
+  drive_auth_upgrade_required: {label: "需完整授权",   tone: "warn", text: "供给端需完整 Drive 授权（独立 Drive-only rclone 远端）才能自动同步"},
+  drive_binding_pending:       {label: "待目录共享",   tone: "warn", text: "等待个人 Drive 目录共享就绪后自动启动"},
+  drive_not_ready:             {label: "等同步恢复",   tone: "warn", text: "等待池主供给端自动同步能力恢复"},
+};
+
+/** @param {string | null | undefined} reason */
+function colabDriveBlockMeta(reason) {
+  const k = String(reason || "").trim();
+  if (!k) return null;
+  if (Object.prototype.hasOwnProperty.call(COLAB_DRIVE_BLOCK_META, k)) {
+    const m = COLAB_DRIVE_BLOCK_META[k];
+    return {code: k, label: m.label, text: m.text, tone: /** @type {"warn" | "bad" | "mute"} */ (m.tone)};
+  }
+  return {code: k, label: "同步受阻", text: "请检查供给端完整 Drive 授权与本人目录绑定", tone: /** @type {"warn" | "bad" | "mute"} */ ("warn")};
+}
+
+const COLAB_DRIVE_STAGE_META = {
+  preparing:    {label: "准备输入中", tone: "acc",  waiting: true,  tip: "供给端正在拉取输入源码与历史断点，准备完成后自动启动"},
+  ready:        {label: "输入已就绪", tone: "ok",   waiting: true,  tip: "输入与断点已准备完成，等待下发启动（非最终产物交付）"},
+  running:      {label: "运行中",     tone: "acc",  waiting: true,  tip: "自动同步已就绪，运行期将按变化自动增量回传断点"},
+  pushing_ckpt: {label: "保存断点中", tone: "acc",  waiting: true,  tip: "正在自动增量回传本代断点"},
+  finalizing:   {label: "收尾校验中", tone: "acc",  waiting: true,  tip: "计算已结束，正在补齐断点并校验产物清单"},
+  pushing_out:  {label: "上传产物中", tone: "acc",  waiting: true,  tip: "正在回传产物与完整日志（正常收尾，请稍候）"},
+  confirmed:    {label: "产物已交付", tone: "ok",   waiting: false, tip: "产物与完整日志已确认落盘 Drive"},
+  rescuing:     {label: "结果抢救中", tone: "bad",  waiting: true,  tip: "回传失败或进度超时，已暂停复用并正在自动重试"},
+  expired:      {label: "交付未确认", tone: "bad",  waiting: false, tip: "抢救窗口到期，产物与完整日志未确认"},
+  not_started:  {label: "准备未启动", tone: "warn", waiting: false, tip: "输入准备未完成，任务未启动计算"},
+};
+
+/** @param {string | null | undefined} stage */
+function colabDriveStageMeta(stage) {
+  const k = String(stage || "").trim();
+  if (!k || !Object.prototype.hasOwnProperty.call(COLAB_DRIVE_STAGE_META, k)) return null;
+  const m = COLAB_DRIVE_STAGE_META[k];
+  return {code: k, label: m.label, tone: /** @type {"ok" | "warn" | "bad" | "mute" | "acc"} */ (m.tone), tip: m.tip, waiting: m.waiting};
+}
+
+const COLAB_DRIVE_RESULT_ERR = {
+  prepare_failed:              "输入准备失败或超时，请检查授权、目录绑定与项目包",
+  invalid_input:               "项目输入包不合法或存在路径冲突，请检查后重传",
+  result_unconfirmed:          "产物与完整日志尚未确认交付",
+  drive_auth_expired:          "Drive 短期授权已过期，恢复供给端后可自动续签补传",
+  drive_auth_upgrade_required: "供给端缺少完整 Drive 授权或独立 Drive-only rclone 远端",
+  missing_target:              "缺少已登记的交付目标",
+  runtime_limit:               "持续失联已达运行止损上限",
+  release_failed:              "远端释卡尚未确认",
+  network:                     "网络连接异常，稍后自动重试",
+  rate_limit:                  "触发 Google Drive 限流，稍后自动重试",
+  scope_insufficient:          "当前 Drive 授权范围不足",
+};
+
+/**
+ * 解析任务级 drive_result 投影（工作台历史与项目页共用唯一实现）。
+ * 严禁自行拼接 Drive URL：仅消费后端按查看者权限裁剪后返回的 webViewLink 与 fetch_command。
+ * @param {any} dr
+ */
+function colabDriveResultMeta(dr) {
+  if (!dr || typeof dr !== "object") return null;
+  const st = String(dr.state || "").trim();
+  if (!st) return null;
+  const errCode = dr.error_code ? String(dr.error_code).trim() : null;
+  const errorText = errCode
+    ? (Object.prototype.hasOwnProperty.call(COLAB_DRIVE_RESULT_ERR, errCode) ? COLAB_DRIVE_RESULT_ERR[errCode] : "同步异常，请稍后重试或检查供给端")
+    : "";
+  const confirmedAt = typeof dr.confirmed_at === "number" && Number.isFinite(dr.confirmed_at) && dr.confirmed_at > 0 ? dr.confirmed_at : null;
+  const relativeDir = typeof dr.relative_dir === "string" && dr.relative_dir.trim() ? dr.relative_dir.trim() : null;
+  const folderId = typeof dr.folder_id === "string" && dr.folder_id.trim() ? dr.folder_id.trim() : null;
+  const rawLink = typeof dr.webViewLink === "string" ? dr.webViewLink.trim() : "";
+  const webViewLink = st === "confirmed" && /^https:\/\/drive\.google\.com\//i.test(rawLink) ? rawLink : null;
+  const rawCmd = typeof dr.fetch_command === "string" ? dr.fetch_command.trim() : "";
+  const fetchCommand = st === "confirmed" && rawCmd ? rawCmd : null;
+  const generation = typeof dr.generation === "string" && dr.generation.trim() ? dr.generation.trim() : null;
+  const runId = typeof dr.run_id === "string" && dr.run_id.trim() ? dr.run_id.trim() : null;
+  const map = {
+    off:          {level: "mute", badge: "已关同步",   text: "本次关闭 Drive 自动同步，计算结束即完成等待", waiting: false},
+    preparing:    {level: "acc",  badge: "准备输入中", text: "准备输入和断点，尚未启动计算", waiting: true},
+    running:      {level: "acc",  badge: "自动同步",   text: "运行中，将自动保存断点与回传产物", waiting: true},
+    pushing_ckpt: {level: "acc",  badge: "保存断点中", text: "正在自动增量回传断点", waiting: true},
+    finalizing:   {level: "acc",  badge: "收尾中",     text: "计算已结束，正在校验并收尾产物与完整日志", waiting: true},
+    pushing_out:  {level: "acc",  badge: "上传产物中", text: "正在上传产物与完整日志，暂时无需操作", waiting: true},
+    rescuing:     {level: "bad",  badge: "交付抢救中", text: "回传失败或进度超时，供给端正在自动重试", waiting: true},
+    expired:      {level: "bad",  badge: "交付未确认", text: "抢救窗口到期，产物与完整日志未确认", waiting: false},
+    not_started:  {level: "warn", badge: "准备未启动", text: "准备未完成，任务未执行", waiting: false},
+    confirmed:    {level: "ok",   badge: "产物已交付", text: "产物与完整日志已确认交付", waiting: false},
+  };
+  const base = Object.prototype.hasOwnProperty.call(map, st)
+    ? map[st]
+    : {level: "mute", badge: st, text: "同步状态更新中", waiting: false};
+  return {
+    state: st,
+    level: /** @type {"ok" | "warn" | "bad" | "mute" | "acc"} */ (base.level),
+    badge: base.badge,
+    text: base.text,
+    waiting: base.waiting,
+    errorCode: errCode,
+    errorText,
+    confirmedAt,
+    relativeDir,
+    folderId,
+    webViewLink,
+    fetchCommand,
+    generation,
+    runId,
+    hasActions: !!(fetchCommand || webViewLink),
+  };
+}
+
+/**
+ * 渲染任务级 Drive 交付状态与本人 AI 优先取回入口（优先复制 fetch_command，次级打开 Drive 网页直链）。
+ * 非本人、已撤权、换号或普通旧记录后端不返回链接/命令，此处绝不渲染取回按钮。
+ * @param {any} j
+ * @param {{compact?: boolean, showCmdText?: boolean}} [opts]
+ */
+function colabDriveResultHtml(j, opts = {}) {
+  const m = colabDriveResultMeta(j?.drive_result);
+  if (!m) return "";
+  const compact = opts.compact !== false;
+  // 运行中普通稳态在紧凑任务表里不喧宾夺主；有实际同步动作或终态时显式展示
+  if (compact && m.state === "running") return "";
+  const tipLines = [m.text];
+  if (m.confirmedAt) tipLines.push(`确认于 ${ts(m.confirmedAt)}`);
+  if (m.relativeDir) tipLines.push(`目录：${m.relativeDir}`);
+  if (m.errorText) tipLines.push(`原因：${m.errorText}`);
+  else if (m.errorCode) tipLines.push(`状态码：${m.errorCode}`);
+  const bCls = `b-${m.level}`;
+  const badgeHtml = `<span class="badge ${bCls} tag-sm cdr-badge" data-cdr-state="${esc(m.state)}" ${tip(tipLines.join("\n"))}>${esc(m.badge)}</span>`;
+  const noteParts = [];
+  if (m.state === "confirmed" && m.confirmedAt) noteParts.push(tsNear(m.confirmedAt));
+  if ((m.state === "rescuing" || m.state === "expired" || m.state === "not_started") && (m.errorText || m.errorCode)) {
+    noteParts.push(m.errorText || m.errorCode);
+  }
+  const noteHtml = noteParts.length ? `<span class="sm mut cdr-note">${esc(noteParts.join(" · "))}</span>` : "";
+  const keyAttr = esc(String(j?.job_id ?? j?.id ?? ""));
+  const copyBtn = m.fetchCommand
+    ? `<button type="button" class="btn mini-btn pri cdr-copy" data-copy="${esc(m.fetchCommand)}" data-cdr-fetch="${keyAttr}" ${tip(`优先复制给实验 AI 取回产物与完整日志：\n${m.fetchCommand}`)}>复制给 AI 取回</button>`
+    : "";
+  const webBtn = m.webViewLink
+    ? `<a class="btn mini-btn cdr-link" href="${esc(m.webViewLink)}" target="_blank" rel="noopener noreferrer" data-cdr-web="${keyAttr}" ${tip("人工查看或应急下载本次任务 Drive 目录")}>打开 Drive</a>`
+    : "";
+  const actsHtml = (copyBtn || webBtn) ? `<span class="cdr-acts">${copyBtn}${webBtn}</span>` : "";
+  const cmdPreview = opts.showCmdText && m.fetchCommand
+    ? `<div class="cdr-cmd sm mono">${esc(m.fetchCommand)}</div>`
+    : "";
+  return `<div class="cdr-box${compact ? " is-compact" : ""}" data-cdr="${keyAttr}" data-cdr-state="${esc(m.state)}">${badgeHtml}${noteHtml}${actsHtml}${cmdPreview}</div>`;
+}
 // 车道名：车道的 label（采集时按主机编号的“车道 N”，接可选的用途），后面接清单名（清单文件名去掉扩展名，#47：登记多了好认），
 // 页面上有几台真主机时前面加主机短名。lane {host: 主机 id, label, queue?: 清单路径}，hosts 是页面上的主机表；laneLabel 不带主机（时间线行挂在主机表头下面）。
 // 算力池（#89）不是主机、不算进“几台”：池里的共享车道总写「算力池」在前，免得和真主机的“车道 1”混在一起

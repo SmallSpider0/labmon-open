@@ -2688,8 +2688,9 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const stuck = !anon && !isColab && !x.start ? (x.stuck || stuckWhy(x)) : null;
     const staleNote = x.stale ? "主机 worker 状态已过期（显示最后已知等待状态）" : "";
     const bd = !anon && x.pos ? behindDesc(x.pos, pname) : "";
-    const bdLine = bd ? `让位：${bd}` : "";
-    const bdTip = bdLine ? `${bdLine}${x.pos?.behind_until != null ? "（预计放行时间仅供参考，不保证准点）" : ""}` : "";
+    const dbm = !anon && isColab && typeof colabDriveBlockMeta === "function" ? colabDriveBlockMeta(x.drive_block_reason) : null;
+    const bdLine = bd ? `让位：${bd}` : (dbm ? dbm.text : "");
+    const bdTip = bd ? `让位：${bd}${x.pos?.behind_until != null ? "（预计放行时间仅供参考，不保证准点）" : ""}` : (dbm ? `同步阻塞：${dbm.text}` : "");
     const stWhy = anon
       ? [sm.why, staleNote].filter(Boolean).join("\n")
       : [bdTip, (x.why && (!bdLine || !x.why.includes("让位："))) ? x.why : (!bdTip ? sm.why : ""), stuck ? `推演：${stuck}` : "", staleNote].filter(Boolean).join("\n");
@@ -2746,9 +2747,10 @@ function doneTable(d, showHost) {
     const vramCell = multiCardPk
       ? `<td class="r" ${tip(`单卡峰值 ${mb2gs(r.vram_card_peak)} GiB · 全任务合计峰值 ${mb2gs(r.vram_peak)} GiB（${rGpuN} 卡）`)}>${esc(mb2gs(r.vram_card_peak))}<span class="mut"> 单卡</span></td>`
       : `<td class="r">${esc(mb2gs(r.vram_peak))}</td>`;
+    const drHtml = typeof colabDriveResultHtml === "function" && r.drive_result ? colabDriveResultHtml(r, {compact: true}) : "";
     return `<tr><td class="sm nw">${ts(r.t1)}</td><td>${projCell(r)}</td><td>${esc(r.name)}${rGpuN > 1 ? ` <span class="badge b-mute tag-sm num">${rGpuN}卡</span>` : ""}${r.excl ? ` <span class="badge b-mute">独占</span>` : ""}</td>
       ${showHost ? `<td class="nw">${esc(r.hostText || hostShort(r.h))}</td>` : ""}<td class="r">${r.min} 分钟</td>
-      <td>${r.kind === "slot" ? `<span class="badge b-mute">单元结束</span>` : (r.st === "unknown" || r.rc === "unknown") ? `<span class="badge b-warn">结果待确认</span>` : r.rc === "0" ? `<span class="badge b-ok">完成</span>` : `<span class="badge b-bad">失败 ${esc(r.rc ?? "")}</span>`}</td>
+      <td>${r.kind === "slot" ? `<span class="badge b-mute">单元结束</span>` : (r.st === "unknown" || r.rc === "unknown") ? `<span class="badge b-warn">结果待确认</span>` : r.rc === "0" ? `<span class="badge b-ok">完成</span>` : `<span class="badge b-bad">失败 ${esc(r.rc ?? "")}</span>`}${drHtml}</td>
       ${vramCell}<td class="r">${esc(g1s(r.ram_peak))}</td><td class="r" ${ioText(r) ? tip(ioText(r)) : ""}>${esc(g1s(r.cores_mean))}</td><td>${alone}</td></tr>`;
   }).join("") + `</table></div>`;
 }

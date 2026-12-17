@@ -54,6 +54,9 @@ class _JobCore(TypedDict):
 
 
 class JobState(TypedDict):
+    job_id: NotRequired[int]
+    attempt_id: NotRequired[str]
+    drive_result: NotRequired[dict[str, Any]]
     st: _JobStatus | Literal["voided"]
     text: str
 
@@ -527,6 +530,9 @@ def wait_check(
         a["key"]: a["msg"] for a in (snap or {}).get("alerts", [])
         if a.get("to") != "user" and _dep_cycle_lid(a, cycle_lids) is None
     }   # 只给用户的（常驻主机 host_down:）不叫醒会话，labmon status 照列（#88、#715）；与 cycle_lanes 同一车道的 dep:...:cycle 精确归一到 cycle_wake_key 去重
+    if viewer:
+        from .colab_pool.drive_plan import delivery_alerts
+        current.update(delivery_alerts(pid, viewer))
     current.update(cycle_lanes)
     hosts = {h["id"] for h in (snap or {}).get("hosts", [])}     # 本项目的主机（与 serve.proj_events 同一口径）：登记所在的都算，车道跑完收起了也算（#117）
     current.update(_wakes(pid, hosts, overview))
@@ -1397,7 +1403,7 @@ class JobWatch:
             self.live = {key(s) for s in st.get("live") or []}
             self.live_g = {key(s): float(g) for s, g in (st.get("live_g") or {}).items()}
             self.streak = {key(s): (v[0], set(v[1])) for s, v in (st.get("streak") or {}).items()}
-            self.final = {key(s): v for s, v in (st.get("final") or {}).items()}
+            self.final = {key(s): {"st": v["st"], "text": v["text"]} for s, v in (st.get("final") or {}).items()}
             self.voids0 = None if st.get("voids0") is None else set(st["voids0"])
             self.void_keys = set(st.get("void_keys") or [])
         return self
@@ -1504,7 +1510,7 @@ class JobWatch:
             relevant = [(h, r) for h, r in rows if (r.get("p"), r.get("n")) == k and (aid or (r.get("t") or 0) > seen_g - LIVE_SLACK_S)]
             if aid is None:
                 core = _job_state_core(snap, k[1], relevant, attempt_id=None, norm_ts=norm_fn)
-                if core["st"] in ("running", "queued", "blocked", "unknown"):
+                if core["st"] in ("running", "queued", "blocked", "unknown") or (core["job"] or {}).get("job_id"):
                     src = core["job"] or (core["row"][1] if core["row"] else {})
                     if bound := DB.row_attempt_id(src):
                         self.attempts[k] = aid = bound
@@ -1516,7 +1522,7 @@ class JobWatch:
                 v_pools = CLP.user_pool_ids(self.viewer) if self.viewer else None
                 _, _, att_map = CLP.waits_project_snapshot_overlay(k[0], viewer_pools=v_pools, attempt_id=aid)
                 att_hit = att_map.get(aid)
-                if att_hit and att_hit.get("status") in ("done", "failed"):
+                if att_hit and att_hit.get("id") == k[1] and att_hit.get("status") in ("done", "failed"):
                     ast = str(att_hit["status"])
                     rc_s = f"（rc={att_hit['rc']}）" if att_hit.get("rc") is not None else ""
                     st = cur[k] = cast(JobState, {
@@ -1545,7 +1551,39 @@ class JobWatch:
                 self.final[k] = st
             else:
                 cur[k] = cast(JobState, dict(st, text="还在确认（快照里已是这样，等下一轮采集）：" + st["text"]))
-        return {k: cast(_WatchedJob, dict(self.final[k], final=True) if k in self.final else dict(cur[k], final=False)) for k in self.keys}
+        return self._delivery(cur)
+
+    def _delivery(self, cur):
+        """计算终态独立保留，交付进度和本人链接每次重新投影，不进入游标。"""
+        from .colab_pool import drive_plan
+        by_project = {}
+        for project, _ in self.keys:
+            if project not in by_project:
+                attempts = {}
+                for (p, name), aid in self.attempts.items():
+                    if p == project:
+                        attempts.setdefault(aid, set()).add(name)
+                by_project[project] = drive_plan.results(project, self.viewer, attempts=attempts)
+        out = {}
+        for k in self.keys:
+            final = k in self.final
+            row = cast(JobState, dict(self.final[k] if final else cur[k]))
+            info = by_project[k[0]].get(self.attempts.get(k))
+            if info and row["st"] in ("done", "failed", "voided", "running"):
+                row.update(info)
+                result = info["drive_result"]
+                if row["st"] != "running":
+                    final = not drive_plan.waiting(result)
+                    if not final:
+                        self.final.pop(k, None)
+                        self.live.add(k)
+                        row["text"] += "，产物交付正在抢救" if result["state"] == "rescuing" else "，正在回传产物与完整日志"
+                    elif result["state"] == "expired":
+                        row["text"] += "，交付窗口到期，产物与日志未确认"
+                    else:
+                        self.final[k] = {"st": row["st"], "text": row["text"]}
+            out[k] = cast(_WatchedJob, dict(row, final=final))
+        return out
 
 
 class Busy(Exception):
@@ -1605,6 +1643,9 @@ def wait(pid: str, names: list[str] | None = None, watch: Mapping[str, Any] | No
     项目没登记抛 projects.Refused(404)；挂着的满了抛 Busy；account（普通账号的名字，管理员不传）同时挂着的已满 ACCOUNT_SLOTS 个抛 AccountBusy。rid 见模块说明。"""
     if stop_ev is not None and stop_ev.is_set():
         raise Busy("看板服务正在重启，请稍后重试")
+    if who and rid:
+        from .colab_pool.views import viewer_pools_sig
+        rid = repr((rid, who, pid, viewer_pools_sig(who)))
     cached_res: WaitResult | None = None
     with _COMMIT_COND:
         _wait_committing(pid, stop_ev, timeout=5.0)

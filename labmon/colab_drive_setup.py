@@ -159,6 +159,7 @@ class DriveSetup:
         self.provider = provider
         self.colab_bin = colab_bin
         self.auth = auth
+        self.runtime = None
         self.client = None
         self.folder_id = ""
         self.users_id = ""
@@ -212,15 +213,19 @@ class DriveSetup:
             if not caps.get("canShare") or not caps.get("canAddChildren"):
                 _fail("policy")
             client.list_permissions(users)
-            config = dict(schema=1, pool_id=self.pid, backend="rclone" if remote else "colab", remote=remote,
+            owner = self.pid.split(":", 1)[1]
+            owner_id = client.strict_folder(users, owner, bound=cfg.get("owner_id", ""))
+            config = dict(owner_id=owner_id, schema=1, pool_id=self.pid, backend="rclone" if remote else "colab", remote=remote,
                           auth=mode, quota_project=quota, pool_root=root, root_folder_id=folder, users_id=users, identity=identity)
             if config != cfg:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 write_atomic(self.path, json.dumps(config, ensure_ascii=False), mode=0o600)
             self.client, self.users_id, self.folder_id = client, users, folder
-            report.update(drive_setup_code="ready", drive_share_ready=True)
+            self.runtime = (provider, config)
+            report.update(drive_setup_code="ready", drive_share_ready=True, sync_protocol=1,
+                          drive_sync_ready=provider.managed_scope() and auth["expires_at"] - provider._clock() <= 3700)
         except Exception as exc:
-            self.client = None
+            self.client = self.runtime = None
             report["drive_setup_code"] = classify(exc)
         report["drive_checked_at"] = round(util.now())
         self.report = capabilities(report)
@@ -249,7 +254,8 @@ class DriveSetup:
             meta = client.get_folder_capabilities(fid)
             if meta.get("parents") != [self.users_id] or meta.get("name") != user or not meta["capabilities"].get("canShare"):
                 _fail("binding_conflict")
-            ack.update(folder_id=fid, webViewLink="https://drive.google.com/drive/folders/"+fid)
+            from .colab_pool.drive_plan import web_link
+            ack.update(folder_id=fid, webViewLink=web_link(fid))
             if grant:
                 ack.update(client.ensure_user_writer(fid, email, started=bool(started),
                            before_create=lambda: state.drive_attempt(oid, fid), reconcile_only=payload.get("reconcile_only")))

@@ -4124,6 +4124,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
       共享盘经 disk.person_storage；服务器经 _self_fleet；共有池经 pool.summary；调度卡经 _clean_sched）。"""
     if not snap:
         return snap
+    from .colab_pool.drive_plan import attach_history
     from . import colabpool as CLP
     from . import ephemeral as EP
     from . import overview as OV
@@ -4151,7 +4152,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                 out["pool"] = out_pool
         out["colab_invitation_count"] = len(CLP.invitations(who))
         out["reports_summary"] = rep_summary
-        return out
+        return attach_history(out, who)
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)
@@ -4203,7 +4204,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["colab_pools"] = colab_pools
     out["colab_invitation_count"] = len(CLP.invitations(who))
     out["reports_summary"] = rep_summary
-    return out
+    return attach_history(out, who)
 
 
 def visible_ephemeral(who: Ident | None, snap: dict | None, project: str | None = None) -> list[dict]:

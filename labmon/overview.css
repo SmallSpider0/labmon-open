@@ -1156,8 +1156,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
   .ph-foot { flex-wrap: wrap; min-height: 0; }
   .ph-foot .ph-stat { white-space: normal; }
   .ph-leg-scroll { flex-wrap: wrap; overflow-x: visible; }
-  .colab-pool-card .ph-foot { flex-wrap: nowrap; min-height: 26px; }
-  .colab-pool-card .ph-leg-scroll { flex-wrap: nowrap; overflow-x: auto; }
+  .colab-pool-card .ph-foot { flex-wrap: wrap; min-height: 0; }
+  .colab-pool-card .ph-leg-scroll { flex-wrap: wrap; overflow-x: visible; }
   .ph-u-ctrl { margin-left: auto; }
 }
 .pm-idle-note { padding: 4px 0 2px; }
@@ -2825,6 +2825,7 @@ body.more-open { overflow: hidden; }
 .colab-card-guard { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 4px 8px; border-radius: 6px; background: var(--soft); color: var(--muted); }
 .colab-guard-item b { color: var(--fg); font-weight: 600; }
 .colab-guard-item.is-ok, .colab-guard-item.is-ok b { color: var(--ok); }
+.colab-guard-item.is-acc, .colab-guard-item.is-acc b { color: var(--accent); }
 .colab-guard-item.is-warn, .colab-guard-item.is-warn b { color: var(--warn); }
 .colab-guard-item.is-bad, .colab-guard-item.is-bad b { color: var(--bad); }
 .colab-supply-banner { margin: 8px 0 10px; padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--line)); border-radius: 9px; background: color-mix(in srgb, var(--warn) 7%, var(--card)); display: flex; flex-direction: column; gap: 4px; }
@@ -2891,6 +2892,11 @@ body.more-open { overflow: hidden; }
 .colab-mydrive-bar.is-ok { border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); background: color-mix(in srgb, var(--ok) 7%, var(--card)); }
 .colab-mydrive-bar.is-warn { border-color: color-mix(in srgb, var(--warn) 42%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, var(--card)); }
 .colab-mydrive-bar.is-bad { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); background: color-mix(in srgb, var(--bad) 8%, var(--card)); }
+/* Colab 任务级 Drive 交付状态与本人 AI 优先取回入口（#1219） */
+.cdr-box { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; margin-top: 4px; font-family: inherit; white-space: normal; }
+.cdr-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.cdr-note { overflow-wrap: anywhere; }
+.cdr-cmd { flex: 1 0 100%; padding: 3px 6px; border-radius: 6px; background: var(--soft); color: var(--fg); overflow-wrap: anywhere; }
 .colab-mydrive-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .colab-mem-sub { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .colab-mem-sub:first-of-type { margin-top: 4px; padding-top: 0; border-top: 0; }

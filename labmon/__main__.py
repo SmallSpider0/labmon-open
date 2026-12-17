@@ -693,6 +693,12 @@ def _jobs_tally(st: list[dict]) -> str:
 
 def _print_wait_jobs(st: list[dict], shown_st: dict[str, str | None], *, first: bool = False, done: bool = False) -> dict[str, str | None]:
     """打印 wait --job 的任务状态：任务数 <= 5 逐行打印；> 5 时打单行汇总并按场景只逐行列变动或异常项。"""
+    for item in st:
+        result = item.get("drive_result") or {}
+        if result.get("fetch_command") and not first:
+            print(f"  {item['name']} 的产物与完整日志已交付（任务 {item['job_id']}）", flush=True)
+            print("  " + result["fetch_command"], flush=True)
+            print("  " + result["webViewLink"], flush=True)
     if len(st) <= WAIT_JOB_BRIEF_N:
         if first:
             print(f"[labmon] 同时等 {len(st)} 个任务跑完（问看板）：", flush=True)
@@ -929,6 +935,8 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
             shown_st = _print_wait_jobs(st, shown_st, done=done)
         if new or not done:                            # 有新告警照旧 1：告警已记成报过，退出码不能让人以为不用处理
             return 1
+        if any((x.get("drive_result") or {}).get("state") == "expired" for x in st):
+            return 1
         return 0 if all(x["st"] == "done" for x in st) else JOB_BAD_RC
 
 
@@ -1148,7 +1156,7 @@ def cmd_colab(argv: list[str]) -> int:
                    help="经短 colab exec 在远端脱离 kernel 启动统一 worker 或 attach 补挂并核对心跳上线（或 -- 裸启动给 relay 用）")
     sub.add_parser("drive-setup", add_help=False, help="发现并体检 Drive 共享配置")
     sub.add_parser("drive", add_help=False,
-                   help="纯 Python Google Drive v3 同步与 4-Pass Seqlock 断点协议（pull / push-ckpt / push-out，零 refresh_token 出本机）")
+                   help="本人项目直传与结果取回（push / fetch），以及显式同步（pull / push-ckpt / push-out）")
     sub.add_parser("host", add_help=False,
                    help="Colab 池供给侧本机常驻守护（install / uninstall / status / run / token，OAuth 凭据永不离本机）")
     pp = sub.add_parser("pools", help="只读列出本人有权访问的全部可用 Colab 池（状态、CU 余额、热卡/并发、排队数与生效 GPU 档位）")

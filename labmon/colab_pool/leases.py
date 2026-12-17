@@ -14,6 +14,7 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
+from . import drive_plan as DP
 from .attempts import (
     _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
     _extract_ephemeral_job_log, _save_tail_in_tx, _sync_lease_scope_aid, _grab_already_delivered, _is_project_archived, _job_matches_card,
@@ -26,7 +27,7 @@ from .billing import (
 )
 from .model import (
     _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
-    _new_host_id_for_session, _norm_colab_grab, _pool_requires_drive_sync_in_conn, _provider_row,
+    _new_host_id_for_session, _norm_colab_grab, _provider_row,
     _queue_cancel_in_tx, _queue_outbox_in_tx, _record_processed_op, _save_grab_in_tx, canonical_pool_id,
     colab_pool_owner, is_colab_pool_id, lease_work_dir, is_pool_owned_session,
 )
@@ -149,6 +150,7 @@ def _reserve_launch_slot_in_tx(
     _add_lease_limits(res_meta_d, cu_r, launch.timeout_min, launch.max_cu)
     if res_cu > 0.0:
         res_meta_d["reserved_cu"] = res_cu
+    res_meta_d["drive_plan"] = job["drive_plan"]
     res_meta = _json_dumps(res_meta_d)
     if reuse_lid is not None:
         lid = reuse_lid
@@ -181,55 +183,49 @@ def _enqueue_worker_launch_in_tx(
     data_root = f"/tmp/labmon/{launch.hid}/{launch.iid}"
     jobs_name = str(job["jobs_name"] or "jobs.txt").strip().lstrip("/")
     is_cpu_job = int((job.get("hints") or {}).get("ngpu", 1) or 0) == 0 or str(card.get("accel") or "CPU").strip().upper() == "CPU"
-    # 冷启同样携带 lease_dir 与 require_drive_sync，与热复用共用统一目录与同步契约
-    req_drive = _pool_requires_drive_sync_in_conn(conn, launch.pid)
-    card["require_drive_sync"] = req_drive
-    card["result_state"] = "unknown"
+    payload = {
+        "pool_id": launch.pid,
+        "guard_version": 1,
+        "origin_op_id": card.get("origin_op_id"),
+        "endpoint": card.get("endpoint"),
+        "session_name": launch.sname,
+        "host_id": launch.hid,
+        "instance_id": launch.iid,
+        "lease_id": lid,
+        "lease_gen": init_gen,
+        "lease_dir": f"/tmp/labmon/leases/{launch.aid}",
+        "require_drive_sync": card["require_drive_sync"], "sync_mode": card["sync_mode"],
+        "project": job["project"],
+        "jobs_name": job["jobs_name"],
+        "job_name": job["job_name"],
+        "job_id": launch.jid,
+        "attempt_id": launch.aid,
+        "cmd": job["cmd"],
+        "line": job["line"],
+        "par": int(job.get("par") or 1),
+        "accel": str(card.get("accel") or "CPU"),
+        "high_mem": bool(card.get("high_mem")),
+        "idle_release_s": int(idle_s),
+        "submitted_by": launch.submitted_by,
+        "adopted": bool(card.get("adopted")),
+        "data_root": data_root,
+        "worker_home": f"{data_root}/labmon",
+        "local_dir": f"{data_root}/local",
+        # 统一冷启首单与热复用单的租约目录布局（/tmp/labmon/leases/<attempt_id>/{work,out,ckpt}），复位清理目录与实际工作目录严格一致
+        "root": lease_work_dir(launch.aid),
+        "work_dir": lease_work_dir(launch.aid),
+        "out_dir": f"/tmp/labmon/leases/{launch.aid}/out",
+        "ckpt_dir": f"/tmp/labmon/leases/{launch.aid}/ckpt",
+        "jobs_file": f"{lease_work_dir(launch.aid)}/{jobs_name}",
+        "is_cpu_only": is_cpu_job,
+        **({"timeout_min": launch.timeout_min, "task_deadline_s": round(float(launch.timeout_min) * 60.0 + 30.0, 1)} if launch.timeout_min is not None else {}),
+        **({"max_cu": launch.max_cu} if launch.max_cu is not None else {}),
+    }
+    if card["sync_mode"] == "auto":
+        card["prepared_launch"] = payload
+        return
     grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
-    _queue_outbox_in_tx(
-        grab,
-        "launch_worker",
-        {
-            "pool_id": launch.pid,
-            "guard_version": 1,
-            "origin_op_id": card.get("origin_op_id"),
-            "endpoint": card.get("endpoint"),
-            "session_name": launch.sname,
-            "host_id": launch.hid,
-            "instance_id": launch.iid,
-            "lease_id": lid,
-            "lease_gen": init_gen,
-            "lease_dir": f"/tmp/labmon/leases/{launch.aid}",
-            "require_drive_sync": req_drive,
-            "project": job["project"],
-            "jobs_name": job["jobs_name"],
-            "job_name": job["job_name"],
-            "job_id": launch.jid,
-            "attempt_id": launch.aid,
-            "cmd": job["cmd"],
-            "line": job["line"],
-            "par": int(job.get("par") or 1),
-            "accel": str(card.get("accel") or "CPU"),
-            "high_mem": bool(card.get("high_mem")),
-            "idle_release_s": int(idle_s),
-            "submitted_by": launch.submitted_by,
-            "adopted": bool(card.get("adopted")),
-            "data_root": data_root,
-            "worker_home": f"{data_root}/labmon",
-            "local_dir": f"{data_root}/local",
-            # 统一冷启首单与热复用单的租约目录布局（/tmp/labmon/leases/<attempt_id>/{work,out,ckpt}），复位清理目录与实际工作目录严格一致
-            "root": lease_work_dir(launch.aid),
-            "work_dir": lease_work_dir(launch.aid),
-            "out_dir": f"/tmp/labmon/leases/{launch.aid}/out",
-            "ckpt_dir": f"/tmp/labmon/leases/{launch.aid}/ckpt",
-            "jobs_file": f"{lease_work_dir(launch.aid)}/{jobs_name}",
-            "is_cpu_only": is_cpu_job,
-            **({"timeout_min": launch.timeout_min, "task_deadline_s": round(float(launch.timeout_min) * 60.0 + 30.0, 1)} if launch.timeout_min is not None else {}),
-            **({"max_cu": launch.max_cu} if launch.max_cu is not None else {}),
-        },
-        launch.op_id,
-        now,
-    )
+    _queue_outbox_in_tx(grab, "launch_worker", payload, launch.op_id, now)
 
 
 def _reserve_warm_card_launch_in_tx(
@@ -293,6 +289,10 @@ def _reserve_warm_card_launch_in_tx(
         return {"bound": False, "budget_blocked": True, "reason": cu_why}
 
     op_id = f"launch-{secrets.token_hex(6)}"
+    plan = DP.plan_for(job, DP.policy(conn, pid, now))
+    if plan is None:
+        return {"bound": False, "reason": job["drive_block_reason"]}
+    job["drive_plan"] = plan
     launch = _Launch(pid, sname, hid, iid, aid, jid, sub, op_id, eff_tm, max_cu_v)
     lid = _reserve_launch_slot_in_tx(conn, launch, card, now, job, res_cu, reuse_lid)
 
@@ -338,6 +338,7 @@ def _reserve_warm_card_launch_in_tx(
 
     _absorb_grabs_in_tx(grab, now, replaced_tasks, sname, unpolled_replaceable, online=False)
 
+    DP.reserve(card, plan, now, hot=False)
     _enqueue_worker_launch_in_tx(conn, launch, grab, card, now, job, lid, init_gen, idle_s)
     return {
         "bound": True,
@@ -436,6 +437,10 @@ def _bind_launched_attempt_in_tx(
     _add_lease_limits(att_meta_d, cu_r, eff_tm, max_cu_v)
     if max_cu_v is not None:
         att_meta_d["reserved_cu"] = round(max_cu_v, 4)
+    if reuse_lid:
+        raw = conn.execute("SELECT meta_json FROM colab_leases WHERE lease_id=?", (reuse_lid,)).fetchone()
+        if raw and (plan := _json_loads_dict(raw[0]).get("drive_plan")):
+            att_meta_d["drive_plan"] = plan
     active_meta = _json_dumps(att_meta_d)
     lid = _bind_active_attempt_in_tx(conn, attempt, now, active_meta, reuse_lid, None)
     return lid
@@ -455,6 +460,8 @@ def _commit_launching_card_running_in_tx(
     ts = round(now)
     hid = str(card.get("host_id") or "")
     iid = str(card.get("instance_id") or "") or None
+    if card.get("drive_stage") == "preparing":
+        return {"launched": False, "aborted": True, "reason": "尚未完成输入准备"}
     pj = card.get("pending_job") if isinstance(card.get("pending_job"), Mapping) else None
     if not isinstance(pj, Mapping) or not isinstance(pj.get("job_id"), int):
         return {"launched": False, "aborted": True, "reason": "缺少启动预留任务信息", "session_name": sname}
@@ -474,6 +481,8 @@ def _commit_launching_card_running_in_tx(
     if existing_att is not None:
         lrow = conn.execute("SELECT lease_id FROM colab_leases WHERE attempt_id = ? LIMIT 1", (aid,)).fetchone()
         card["state"] = "busy"
+        if card.get("sync_mode") == "auto":
+            card["drive_stage"] = "running"
         card["submitted_by"] = existing_att[0] or sub
         card["attempt_id"] = aid
         # 进入 busy 时保留完整三元组 (instance_id, launch_op_id, attempt_id) 供保活强绑定校验
@@ -547,6 +556,8 @@ def _commit_launching_card_running_in_tx(
     lid = _bind_launched_attempt_in_tx(conn, attempt, card, now, sname, op_id, pj, eff_tm, max_cu_v, reuse_lid)
 
     card["state"] = "busy"
+    if card.get("sync_mode") == "auto":
+        card["drive_stage"] = "running"
     card["submitted_by"] = sub
     card["attempt_id"] = aid
     card["lease_id"] = lid
@@ -663,6 +674,7 @@ def _mark_card_resetting_in_tx(
         if lr is not None:
             r_lid = str(lr[0])
     r_lid = r_lid or f"lease-{r_aid or hid}"
+    DP.start_delivery(card, now)
     card["state"] = "resetting"
     card["lease_gen"] = r_gen
     card["reset_attempt_id"] = r_aid
@@ -1012,6 +1024,7 @@ def _finish_autonomous_timeout_in_tx(
             conn.execute("UPDATE colab_attempts SET status = 'stopping', meta_json = ? WHERE attempt_id = ?", (_json_dumps(am_to), pl_aid))
             _set_attempt_kill_stage_in_tx(conn, pl_aid, "accepted", release=False, now=report.now)
             _record_attempt_finish_in_tx(conn, pl_aid, status="killed", rc=124, log_text=tail, now=report.now)
+    DP.start_delivery(report.card, report.now)
     report.card["lease_gen"] = pl_gen
     report.card["reset_attempt_id"] = pl_aid
     report.card["reset_lease_id"] = pl_lid
@@ -1051,6 +1064,9 @@ def _reconcile_start_failure_in_tx(
                     "WHERE job_id = ? AND current_attempt_id = ? AND status IN ('running', 'stopping')",
                     (report.now, int(report.card["job_id"]), pl_aid),
                 )
+        from .sync import mark_not_started
+        mark_not_started(conn, report.card, report.now)
+        DP.clear(report.card)
         fc = int(report.card.get("start_fail_count") or 0) + 1
         report.card["start_fail_count"] = fc
         report.card.pop("start_op_payload", None)
@@ -1127,6 +1143,7 @@ def _finish_cleaned_lease_in_tx(conn: sqlite3.Connection, report: _LeaseReport, 
         _update_attempt_meta_in_tx(conn, pl_aid, _mark_budget_stop_confirmed)
         _set_attempt_kill_stage_in_tx(conn, pl_aid, "cleaned", now=report.now)
     report.card["state"] = "warm_idle"
+    DP.clear(report.card)
     report.card["warm_agent_ready"] = True
     report.card["agent_launched"] = True
     report.card["job_id"] = None
@@ -1166,7 +1183,7 @@ def _reconcile_pool_lease_sync(
     drained = bool(rec.get("drained") or pl.get("drained"))
     auto_timeout = bool(pl.get("autonomous_timeout"))
     timeout_tail = capture_attempt_tail(pid, hid, iid, pl_aid, now) if auto_timeout and stage != "cleaned" else None
-    start_safe = pl.get("start_safe") is not False
+    start_safe = pl.get("start_safe") is True
     events: list[dict[str, Any]] = []
     out: dict[str, Any] = {"warm_state": ws, "stage": stage}
     need_flush = False
@@ -1197,6 +1214,9 @@ def _reconcile_pool_lease_sync(
         if card.get("state") == "releasing":
             return out
         changed = reconcile_guard_report_in_tx(card, pl, now=now)
+        if changed:
+            from .sync import record_stage
+            record_stage(conn, card, now)
 
         _sync_attempt_paths_in_tx(conn, pl_aid, pl_wd, pl_jn)
         # 推进持久化停止阶段（仅对存在停止意图的 attempt 推进）
@@ -1295,16 +1315,18 @@ def _reuse_attempt_meta_in_tx(
     cu_r, cu_src = _resolve_effective_cu_rate(accel, cu_rate=(ep_host.get("cu_rate") if ep_host else None))
     lease_gen = int(card.get("lease_gen") or 0) + 1
     work_dir = lease_work_dir(aid)
-    req_drive = _pool_requires_drive_sync_in_conn(conn, pid)
+    req_drive = sched_job["drive_plan"]["mode"] in ("auto", "legacy")
     att_meta: dict[str, Any] = {
         "accel": accel,
         "cu_rate_source": cu_src,
         "lease_gen": lease_gen,
         "work_dir": work_dir,
         "jobs_name": sched_job["jobs_name"],
-        "warm_reuse": True,
+        "warm_reuse": True, "drive_plan": sched_job["drive_plan"],
         "require_drive_sync": req_drive,
     }
+    if sched_job["drive_plan"]["mode"] == "auto":
+        att_meta["drive_result"] = dict(version=1, state="preparing")
     _add_lease_limits(att_meta, cu_r, eff_tm, max_cu_v)
     if res_cu > 0.0:
         att_meta["reserved_cu"] = res_cu
@@ -1371,6 +1393,10 @@ def _reserve_online_warm_card_reuse_in_tx(
     except ColabPoolError as exc:
         return {"bound": False, "capacity_full": True, "reason": exc.msg}
 
+    plan = DP.plan_for(sched_job, DP.policy(conn, pid, now))
+    if plan is None or (plan["mode"] in ("auto", "off") and card.get("sync_protocol") != 1):
+        return {"bound": False, "reason": "同步准备需要已升级的受管实例"}
+    sched_job["drive_plan"] = plan
     if not _claim_queued_job_in_tx(conn, aid, hid, jid, now):
         return {"bound": False, "reason": "任务状态并发变更"}
 
@@ -1394,13 +1420,16 @@ def _reserve_online_warm_card_reuse_in_tx(
         "job_name": jname,
         "line": sched_job["line"],
         "cmd": sched_job["cmd"],
-        "high_mem": hm,
+        "high_mem": hm, "sync_mode": plan["mode"],
         "idle_release_s": int(idle_s),
         "allowed_projects": [proj],
         "is_cpu_only": is_cpu,
         "require_drive_sync": req_drive,
         **({"timeout_min": eff_tm, "task_deadline_s": round(float(eff_tm) * 60.0 + 30.0, 1)} if eff_tm is not None else {}),
     }
+    DP.materialize(payload)
+    if plan["mode"] == "auto":
+        card["previous_lease_id"] = card.get("lease_id")
     card.update(
         state="start_pending",
         lease_id=lid,
@@ -1418,6 +1447,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         start_deadline=round(now + 120.0, 3),
         start_op_payload=payload,
     )
+    DP.reserve(card, plan, now, hot=True)
     DB.colab_bump_gen(conn)
     return {
         "bound": True,
@@ -1469,6 +1499,10 @@ def _verify_start_dispatch_preconditions(
                 and is_pool_owned_session(c.get("session_name"), grab, pool_id=pid)
                 and _card_matches_pool_lease_identity(c, hid=hid, iid=iid, pl_aid=aid, pl_lid=lid, pl_gen=lease_gen)
             ):
+                if c.get("sync_mode") == "auto" and c.get("drive_stage") != "ready":
+                    return False, "preparing" if c.get("drive_stage") == "preparing" else "awaiting_reconcile"
+                if not DP.valid_start(rconn, pid, c):
+                    return False, "binding_revoked"
                 card_ok = True
                 break
         if not card_ok:
@@ -1571,7 +1605,13 @@ def _reject_start_ack(start: _StartIdentity, now: float, ack: Mapping[str, Any])
                 for c in (grab.get("warm_cards") or {}).values():
                     if isinstance(c, dict) and c.get("state") == "start_pending" and _card_matches_pool_lease_identity(c, hid=start.hid, iid=start.iid, pl_aid=start.aid, pl_lid=start.lid, pl_gen=start.lease_gen):
                         card_hit = True
-                        c["state"] = "warm_idle"
+                        if c.get("sync_mode") == "auto":
+                            from .sync import mark_not_started, rollback_prepare
+                            mark_not_started(conn, c, now)
+                            rollback_prepare(c)
+                        else:
+                            c["state"] = "warm_idle"
+                        DP.clear(c)
                         c["job_id"] = None
                         c["attempt_id"] = None
                         c.pop("start_op_payload", None)
@@ -1641,7 +1681,10 @@ def _dispatch_reserved_pool_lease_start(
 
     pre_ok, pre_why = _verify_start_dispatch_preconditions(pid, hid, iid, lid, aid, jid, proj, lease_gen, now)
     if not pre_ok:
-        if pre_why in ("frozen", "standby"):
+        # 自动同步卡的启动回执可能已丢，派发后失权也须等远端证明未执行。
+        if pre_why in ("frozen", "standby", "preparing", "awaiting_reconcile", "binding_revoked") or (
+            payload.get("sync_mode") == "auto" and pre_why in ("member_revoked", "project_archived")
+        ):
             return {"ok": False, "deferred_frozen": True, "reason": pre_why, "attempt_id": aid}
         if pre_why in ("member_revoked", "project_archived"):
             with DB.colab_write_tx("作废已失权的 Colab 热卡待启动预约") as conn:

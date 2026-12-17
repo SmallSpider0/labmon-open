@@ -1858,19 +1858,19 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- Colab 临时主机 -->
   <div class="algo" id="a-ephemeral">
     <h3>Colab 算力池与个人额度</h3>
-    <p class="prose">临时实例用个人额度，不占实验室份额。正式实验首选统一 Colab 池（池主本机 <code>labmon colab host</code> 按需自动抢卡并托管个人 Drive 目录自动共享与撤权，成员在看板确认 Google 邮箱接受邀请后立即排队）；应急手工模式仍兼容 <code>launch worker</code> / <code>attach</code> / <code>relay</code>。</p>
+    <p class="prose">临时实例用个人额度，不占实验室份额。正式实验首选统一 Colab 池：池主本机 <code>labmon colab host</code> 自动抢卡、共享个人 Drive 目录并执行三段自动同步，成员 AI 用 <code>drive push</code>、<code>queue add</code>、<code>wait</code>、<code>drive fetch</code> 闭环跑实验；应急手工模式仍兼容 <code>launch worker</code> / <code>attach</code> / <code>relay</code>。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：主力走统一 Colab 池，由池主本机 colab host 体检 Drive 分级授权、自动共享与撤权个人目录、有托管卡时按需防休眠、自动探测并发并下发统一 worker 与独立结果优先保护，断网后实例自动兜底止损；兼容通道为应急手工 launch worker、attach 上报与内网 relay；产物存 Google Drive，看板在侧栏 Colab 池独立页负责成员邀请确认、邮箱隔离、离线 3 分钟自动冻结、池主定向推送、结果抢救倒计时、24h 提醒、CU 拆账与 labmon wait 唤醒">
+        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：主力走统一 Colab 池，池主本机 colab host 体检 Drive 授权、自动共享与撤权个人目录、全自动执行开跑前拉取、运行中断点增量与结束后产物回传、按需防休眠、自动探测并发并下发统一 worker 与独立看门狗；成员 AI 经 drive push 与 drive fetch 闭环推拉，看板不中转文件，负责成员邀请确认、邮箱隔离、离线 3 分钟自动冻结、结果交付确认、CU 拆账与 labmon wait 唤醒">
           <defs>
             <marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a13r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
           <rect class="node-k" x="18" y="18" width="222" height="92" rx="6"/>
           <text class="t" x="32" y="42">主力：统一 Colab 池</text>
-          <text class="s" x="32" y="62">按需防休眠 · 自动探测并发</text>
-          <text class="s" x="32" y="80">统一 worker · 成员邀请确认</text>
-          <text class="s" x="32" y="98">结果优先抢救 · 断网独立止损</text>
+          <text class="s" x="32" y="62">自动三段同步 · 自动探测并发</text>
+          <text class="s" x="32" y="80">统一 worker · 按需防休眠</text>
+          <text class="s" x="32" y="98">交付确认放行 · 断网独立止损</text>
 
           <rect class="node-o" x="18" y="120" width="222" height="54" rx="6"/>
           <text class="t" x="32" y="142">兼容：手工 / attach / relay</text>
@@ -1878,7 +1878,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
           <rect class="band" x="18" y="184" width="222" height="44" rx="6"/>
           <text class="t" x="32" y="204">Google Drive 云盘</text>
-          <text class="s" x="32" y="220">个人目录自动共享与离池撤权</text>
+          <text class="s" x="32" y="220">成员直传 push / fetch · 看板不中转</text>
 
           <rect class="node-k" x="316" y="18" width="214" height="210" rx="6"/>
           <text class="t" x="330" y="42">看板</text>
@@ -1888,17 +1888,17 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="330" y="124">· 预换 25h 单机单项目临时令牌</text>
           <text class="s" x="330" y="144">· 24h 琥珀参考线与 22h 提醒</text>
           <text class="s" x="330" y="164">· 按 CU 费率提醒空转与拆账</text>
-          <text class="s" x="330" y="184">· 结果抢救保护 / 释卡确权</text>
+          <text class="s" x="330" y="184">· 交付确认 / 抢救窗与释卡确权</text>
           <text class="s" x="330" y="204">· 汇总近期成员用量与趋势</text>
 
           <rect class="node-r" x="562" y="18" width="180" height="210" rx="6"/>
           <text class="t" x="576" y="42">统一视图与控制</text>
           <text class="s" x="576" y="66">· 待接受邀请与本人目录</text>
-          <text class="s" x="576" y="88">· 权重排位、现卡预计与抢卡</text>
-          <text class="s" x="576" y="110">· 冻结状态、抢救窗与尾日志</text>
-          <text class="s" x="576" y="132">· Drive 分级体检与重试</text>
+          <text class="s" x="576" y="88">· 权重排位、同步阻塞与抢卡</text>
+          <text class="s" x="576" y="110">· 三段同步进度与尾日志</text>
+          <text class="s" x="576" y="132">· AI 取回命令与网页直链</text>
           <text class="s" x="576" y="154">· 完整 labmon queue *</text>
-          <text class="s" x="576" y="176">· labmon wait --job 唤醒</text>
+          <text class="s" x="576" y="176">· labmon wait 交付确认唤醒</text>
           <text class="s" x="576" y="198">· 池主风险与成员视图隔离</text>
 
           <path class="edge-r" d="M240,64 H314" marker-end="url(#a13r)" marker-start="url(#a13r)"/>
@@ -1915,11 +1915,11 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </figure>
     <details><summary>临时实例何时需要处理？</summary><div class="in">
       <ul>
-        <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机。</li>
-        <li>长任务建议每 25 分钟上传断点；满 22 小时或预计跨过 24 小时参考线时，尽快把结果同步到 Drive。</li>
-        <li>供给端失联满 3 分钟会自动冻结新派单并向有计费卡的池主推送提醒；同步失败会保留实例进入 25 分钟限时抢救窗，抢救期间勿删目录或强行释卡，本机彻底断网时由实例独立兜底止损。</li>
-        <li>成员收到邀请后在「Colab 池」确认本人 Google 邮箱即可入池排队，供给端会自动创建并共享个人 Drive 目录；离池或清空邮箱自动撤销托管授权并保留历史结果，池主可在编辑抽屉按需重试失败项。</li>
-        <li>在侧栏「Colab 池」独立页查余额、有效并发、Drive 分级体检状态、抢卡进度、单价与预算余量；池主可一键同步余额与会话、立即试抢或释放空闲热卡，若仍提示释卡待确认，请核对对应会话是否还在计费。</li>
+        <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机；看板不中转源码、断点与产物文件。</li>
+        <li>供给端同步就绪后自动完成开跑前拉取、运行中断点增量回传与结束后产物和完整日志交付；成员本机用 <code>drive push</code> 仅传轻量源码，大资产在 VM 内直接下载落盘 Drive，结束后优先执行 <code>wait</code> 或页面给出的 <code>drive fetch</code> 命令取回。</li>
+        <li>供给端失联满 3 分钟会自动冻结新派单并向有计费卡的池主推送提醒；正常上传产物不报抢救，仅回传失败或超时进入 25 分钟限时抢救窗，抢救期间勿删目录或强行释卡，本机彻底断网时由实例独立兜底止损。</li>
+        <li>成员收到邀请后在「Colab 池」确认本人 Google 邮箱即可入池排队，供给端自动共享个人 Drive 目录；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接与取回命令仅对有效成员本人可见。</li>
+        <li>在侧栏「Colab 池」独立页查余额、有效并发、Drive 同步就绪状态、排队阻塞原因、抢卡进度、单价与预算余量；池主可一键同步余额与会话、立即试抢或释放空闲热卡，若仍提示释卡待确认，请核对对应会话是否还在计费。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>

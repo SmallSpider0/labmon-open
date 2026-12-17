@@ -2551,7 +2551,7 @@ def guard_status(args):
     if state.get("vm_launch_op_id") != args.get("vm_launch_op_id"):
         return {"error": "启动身份不匹配"}
     accepted = False
-    if any(args.get(key) for key in ("limit", "takeover", "missing_target")):
+    if any(args.get(key) for key in ("limit", "takeover", "missing_target", "prepare", "drive_action")):
         accepted = module["update_control"](root, args, time.monotonic())
         state = module["read_guard_state"](root)
     if args.get("claim"):
@@ -2564,7 +2564,9 @@ def guard_status(args):
             state = module["read_guard_state"](root)
         finally:
             sys.path.pop(0)
-    return dict(accepted=accepted, **{k: state.get(k) for k in ("instance_id", "attempt_id", "lease_id", "lease_gen", "vm_launch_op_id",
+    sync = module["drive_status"](state) if args.get("inspect_drive") and "drive_status" in module else {}
+    sync["sync_mode"] = state.get("sync_mode")
+    return dict(accepted=accepted, **sync, **{k: state.get(k) for k in ("instance_id", "attempt_id", "lease_id", "lease_gen", "vm_launch_op_id",
                                      "guard_version", "compute_state", "result_state", "guard_state", "release_claimed",
                                      "guard_pid", "agent_pid", "agent_starttime", "project", "submitted_by", "require_drive_sync")})
 

@@ -1216,6 +1216,8 @@ def _launching_queue_counts(grab: Mapping[str, Any]) -> dict[int, int]:
 
 def _pool_requires_drive_sync_from_ps(ps: Mapping[str, Any]) -> bool:
     """从 provider_state 判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（唯一实现）。"""
+    if ps.get("drive_share_ready") or ps.get("drive_sync_ready"):
+        return True
     if isinstance(ps.get("require_drive_sync"), bool):
         return bool(ps["require_drive_sync"])
     if ps.get("drive_sync") is True:
@@ -1231,12 +1233,15 @@ def _pool_requires_drive_sync_from_ps(ps: Mapping[str, Any]) -> bool:
     return False
 
 
-def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str) -> bool:
-    """判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（接通池配置 require_drive_sync 与真实 Drive 同步字段，P0-D）。"""
-    row = _provider_row(conn, pid)
-    if row is None:
-        return False
-    return _pool_requires_drive_sync_from_ps(_json_loads_dict(row[0]))
+def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str, *, ps=None, status=None) -> bool:
+    """SQLite 提供池配置，运行能力来自供给端最近一次有效心跳。"""
+    if status is None:
+        from .. import agent
+        status = agent.provider_status(pid)
+    if ps is None:
+        row = _provider_row(conn, pid)
+        ps = _json_loads_dict(row[0]) if row else {}
+    return _pool_requires_drive_sync_from_ps({**ps, **status})
 
 
 def _card_attempt_id(card: Mapping[str, Any]) -> str:

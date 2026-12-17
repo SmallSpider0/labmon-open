@@ -13,6 +13,7 @@ from ..state import load_json
 from ..worker import ops as WOPS
 from ..worker import pure as WP
 
+from . import drive_plan as DP
 from .attempts import (
     _build_kill_stages, _enter_releasing_in_tx, _online_pool_agent_host, _require_project_active,
     _save_tail_in_tx, _set_attempt_kill_stage_in_tx, record_attempt_finish,
@@ -52,6 +53,7 @@ def _parse_and_validate_line(line: str, *, lineno: int | None = None) -> dict[st
         )
         if job.get(k) is not None
     }
+    hints.update(DP.hints(parsed["cmd"]))
     return {"name": parsed["name"], "cmd": parsed["cmd"], "line": parsed["line"], "hints": hints}
 
 
@@ -264,7 +266,7 @@ def queue_ls(
                     st_disp = "verify"
                     counts["verify"] += 1
                 rows_out.append({
-                    "lineno": idx,
+                    "lineno": idx, "job_id": jr["job_id"],
                     "name": jr["name"],
                     "line": jr["line"],
                     "raw": jr["line"],
@@ -288,6 +290,7 @@ def queue_ls(
                 "counts": counts,
                 "rows": rows_out,
             })
+        DP.attach([r for q in out for r in q["rows"]], project, who)
         return out
 
 
@@ -410,7 +413,7 @@ def queue_add(
     }])
     return {
         "ok": True, "host": pid, "root": qroot, "jobs": nj, "project": project,
-        "added": added, "before": before_name, "total": total, "backend": "colab_pool",
+        "job_ids": dict(zip(added, new_ids)), "added": added, "before": before_name, "total": total, "backend": "colab_pool",
         "out": f"[labmon] {msg}\n",
     }
 
@@ -921,6 +924,14 @@ def _prepare_card_stop_in_tx(
             c_aid = str(card.get("attempt_id") or card.get("reset_attempt_id") or "").strip()
             if target.aid and c_aid and c_aid != target.aid:
                 continue
+            if card.get("drive_stage") == "preparing" and card.get("state") == "start_pending":
+                from .sync import cancel_preparation
+                cancel_preparation(conn, card, now, stopped=True)
+                if release:
+                    card.update(release_after_cancel=True, release_reason="准备期间取消并释卡")
+                _save_grab_in_tx(conn, target.pid, pstate, grab, now)
+                return 0, False
+            DP.start_delivery(card, now)
             already_stopping_same = (
                 card.get("state") in ("resetting", "draining_release", "releasing")
                 and (not target.aid or str(card.get("reset_attempt_id") or "") == target.aid)
@@ -1123,6 +1134,7 @@ def _finish_card_stop(target: _StopTarget, now: float, reset_gen: int) -> None:
                     and (not target.instance or not card.get("instance_id") or str(card["instance_id"]) == target.instance)
                     and str(card.get("reset_attempt_id") or card.get("attempt_id") or "") == target.aid
                     and int(card.get("lease_gen") or 0) == reset_gen
+                    and card.get("sync_mode") != "auto"
                     and card.get("state") in ("busy", "resetting")
                 ):
                     card["state"] = "warm_idle"
@@ -1197,9 +1209,13 @@ def queue_kill(
         flush_pool_side_effects(pid, t=now)
 
     # 阶段 2：优先派发 pool_lease_reset；保卡模式通道不可用严禁静默升级为整机 want_stop
-    if ep_host_pre and aid and stop_host:
+    if reset_gen and ep_host_pre and aid and stop_host:
         save_before_stop(pid, stop_host, stop_inst, aid, now)
-    confirmed, stage, keep_card_cleaned, release_drained_now = _dispatch_kill(target, now, release, lease_id, reset_gen, dispatch_fn, stop_fn, ep_host_pre)
+    if reset_gen:
+        confirmed, stage, keep_card_cleaned, release_drained_now = _dispatch_kill(
+            target, now, release, lease_id, reset_gen, dispatch_fn, stop_fn, ep_host_pre)
+    else:
+        confirmed, stage, keep_card_cleaned, release_drained_now = True, "cleaned", False, False
 
     # 若 release=True 且同步 reset 已当场完成排空，此时才推进 draining_release -> releasing 下发 Provider stop
     if release_drained_now and stop_host:
