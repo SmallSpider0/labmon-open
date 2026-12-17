@@ -503,12 +503,26 @@ function poolGroup([p, priv]) {
 }
 // 独立主机元数据缓存（LIVE 下按需读 GET /api/hosts 补齐管理员可见的 users 与连接配置，供 hostDrawer「细节」与编辑抽屉使用）
 const standaloneHosts = () => (D.hosts || []).filter(isLocalDiskHost);
-const STANDALONE_META = {byId: {}, at: 0, load: false, err: null};
+const STANDALONE_META = {byId: {}, at: 0, load: false, err: null, gen: 0};
 const STANDALONE_META_TTL_MS = 60000;
 let SWK_MSG = null, SWK_ERR = null, SWK_T = 0;
+// 独立主机元数据唯一失效与读取入口（#1260）：失效时同步清 byId / at / ETag 并推进 gen，防旧缓存或飞行中旧响应残留展示
+function standaloneMetaInvalidate() {
+  STANDALONE_META.gen += 1;
+  STANDALONE_META.byId = {};
+  STANDALONE_META.at = 0;
+  STANDALONE_META.load = false;
+  STANDALONE_META.err = null;
+  if (typeof etagClear === "function") etagClear("api/hosts");
+}
+function standaloneMetaOf(id) {
+  return (id && STANDALONE_META.at > 0 && STANDALONE_META.byId[id]) || null;
+}
 function standaloneLeave(r) {
   const keepMeta = r.drw?.k === "host" || (r.kind === "hosts" && r.tab === "custom");
-  if (!keepMeta) STANDALONE_META.at = 0;
+  if (!keepMeta && (STANDALONE_META.at || STANDALONE_META.load || STANDALONE_META.err || Object.keys(STANDALONE_META.byId).length)) {
+    standaloneMetaInvalidate();
+  }
   const keepPop = r.kind === "home" || r.kind === "host" || r.kind === "hosts" || r.drw?.k === "host";
   if (!keepPop && POP?.k === "swk-stop") popClose();
 }
@@ -518,11 +532,13 @@ function standaloneMetaNeed() {
 }
 async function standaloneLoad() {
   if (STANDALONE_META.load || !LIVE || !ME) return;
+  const gen = STANDALONE_META.gen;
   STANDALONE_META.load = true;
   STANDALONE_META.at = Date.now();
   let unchanged = false;
   try {
     const res = await etagFetch("api/hosts", "api/hosts", {retry: true});
+    if (gen !== STANDALONE_META.gen) return;
     if (res.notModified) {
       unchanged = true;
       STANDALONE_META.err = null;
@@ -532,7 +548,11 @@ async function standaloneLoad() {
       STANDALONE_META.byId = byId;
       STANDALONE_META.err = null;
     }
-  } catch (e) { STANDALONE_META.err = e.message || String(e); }
+  } catch (e) {
+    if (gen !== STANDALONE_META.gen) return;
+    STANDALONE_META.err = e.message || String(e);
+  }
+  if (gen !== STANDALONE_META.gen) return;
   STANDALONE_META.load = false;
   if (!unchanged) render(false);
 }
@@ -856,10 +876,33 @@ function hostCapsSec(h) {
 // 只留一条统一分支：概况固定「状态 / 标签 / 到期 / 盘 / 归属与共享」，底层接入方式、平台、机主、防卡顿上限、实例号统一折进「细节」折叠
 // 公共固定独立机权重与锚定算力池展示唯一摘要（hostDrawer 与 hostCard 共用，#1260）
 function hostWeightSummary(h, meta) {
-  const wp = meta?.weight_pool ?? h?.weight_pool ?? null;
-  const poolObj = wp ? (D.pool?.pools || []).find(p => p && p.id === wp) : null;
-  const wpLabel = poolObj?.label || meta?.weight_pool_label || h?.weight_pool_label || wp || null;
-  const rawMw = poolObj?.member_weights || (meta?.member_weights && Object.keys(meta.member_weights).length ? meta.member_weights : h?.member_weights) || null;
+  const rawWp = meta && "weight_pool" in meta ? (meta.weight_pool || null) : (h?.weight_pool || null);
+  const hasPools = Array.isArray(D.pool?.pools);
+  const poolObj = rawWp && hasPools ? (D.pool.pools.find(p => p && p.id === rawWp) || null) : null;
+  // 仅当 wp 仍存在于 D.pool.pools（或 D.pool 未加载）时展示锚定徽标，避免已删池残留展示
+  const wp = rawWp && (!hasPools || poolObj) ? rawWp : null;
+  const wpLabel = wp ? (poolObj?.label || meta?.weight_pool_label || h?.weight_pool_label || wp) : null;
+  // meta 刚刷新为 {}（恢复均分）时以 != null 为准，不因 length === 0 回退到旧 h.member_weights
+  const hostMw = meta?.member_weights != null ? meta.member_weights : (h?.member_weights ?? null);
+  const hasMetaUsers = !!(meta && (Array.isArray(meta.users) || "all_users" in meta));
+  const fullPoolView = typeof extHostHasFullPoolWeights === "function"
+    ? extHostHasFullPoolWeights(hasMetaUsers ? meta : h)
+    : !!(hasMetaUsers ? (meta.all_users || (Array.isArray(meta.users) && (!meta.users.length || meta.users.includes("*")))) : h?.all_users);
+  let rawMw = null;
+  if (wp && poolObj?.member_weights != null) {
+    if (fullPoolView) {
+      rawMw = poolObj.member_weights;
+    } else if (!Object.keys(poolObj.member_weights).length) {
+      rawMw = {};
+    } else {
+      const uList = Array.isArray(meta?.users) ? meta.users : (Array.isArray(h?.users) ? h.users : null);
+      rawMw = uList && typeof extFilterHostWeights === "function"
+        ? extFilterHostWeights(poolObj.member_weights, uList)
+        : hostMw;
+    }
+  } else {
+    rawMw = hostMw;
+  }
   const entries = [];
   if (rawMw && typeof rawMw === "object") {
     for (const [k, v] of Object.entries(rawMw)) {
@@ -889,7 +932,7 @@ function hostDrawer(id) {
   const selfView = LIVE && ME && !ME.admin, isAdm = !LIVE || !!ME?.admin;
   const info = h.status?.info || {}, run = jobsOf(h), wait = h.status?.waiting || [];
   if (isLoc) standaloneMetaNeed();
-  const meta = isLoc ? (STANDALONE_META.byId[h.id] || null) : null;
+  const meta = isLoc ? standaloneMetaOf(h.id) : null;
   const srv = !isEph && !isLoc ? srvForHost(h) : null;
   const canSrv = !!(srv && (!selfView || !h.pool_id));
 
@@ -933,7 +976,7 @@ function hostDrawer(id) {
     }
   } else {
     const rawUsers = isAdm && Array.isArray(meta?.users) ? meta.users : null;
-    const isAllUsers = isAdm && (!!h.all_users || !!(rawUsers && rawUsers.includes("*")));
+    const isAllUsers = isAdm && (rawUsers ? rawUsers.includes("*") : !!h.all_users);
     ownerVal = isLoc
       ? `实验室公共机${isAllUsers ? ` <span class="sm mut">· 授权：全组成员（含后续新增）</span>` : rawUsers ? ` <span class="sm mut">· 授权：${rawUsers.length ? rawUsers.map(esc).join("、") : "仅管理员"}</span>` : ""}`
       : `实验室集群主机`;
@@ -1213,7 +1256,7 @@ function hostsCustomTab() {
   if (STANDALONE_META.err) s += `<div class="rn-err" style="margin-bottom:10px">读取独立主机配置失败：${esc(STANDALONE_META.err)}</div>`;
   if (list.length) s += personalHostHintBanner("custom");
   const wall = list.length
-    ? `<div class="hwall custom-wall">${list.map(h => hostCard(h, {mode: "custom", where: "custom", curDrw, meta: STANDALONE_META.byId[h.id] || null})).join("")}</div>`
+    ? `<div class="hwall custom-wall">${list.map(h => hostCard(h, {mode: "custom", where: "custom", curDrw, meta: standaloneMetaOf(h.id)})).join("")}</div>`
     : hostsEmptyState(
       "尚未接入独立主机",
       "支持接入个人电脑（推荐客户端直连，无需开放 SSH 端口）与外部固定/短租 GPU 服务器（零私钥 SSH），集中管理在线状态、防卡顿上限与按人共享。",

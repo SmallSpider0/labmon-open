@@ -1959,7 +1959,7 @@ function registerRenewAlertTier(ctx) {
     ok(!hdUsr.includes("权重锚定") && !hdUsr.includes("Alice ×2"), "普通用户主机抽屉绝不泄露成员权重或锚定池名");
     // 3. 删除算力池确认浮层提示锚定的公共固定机，且账号页「分配主机」对 all_users 主机标示全组成员并禁用单人取消
     const pdDel = run(A, '(() => { popToggle("pl-del", "p1"); return poolDrawer("p1"); })()');
-    has(pdDel, "当前锚定了本池权重；删除后将自动解除锚定并保留原权重为本机独立权重");
+    has(pdDel, "当前锚定了本池权重；删除后将自动解除锚定，本机沿用删除前生效的池权重，均分时清除旧本机权重");
     const accSecHtml = run(A, '(() => { popToggle("acc-hosts", "alice"); POP.sel = new Set(["pub-sa"]); const u = {name: "alice", role: "user", person: "Alice", hosts: ["pub-sa"], projects: [], sessions: [], tokens: []}; return accountSections(u, {users: [u], admins: 1, roles: {admin: "管理员", user: "普通用户"}, hosts: [{id: "pub-sa", label: "实验室固定机", all_users: true}]}); })()');
     has(accSecHtml, "全组成员（请在主机配置修改）");
     has(accSecHtml, "checked disabled");
@@ -2008,5 +2008,126 @@ function registerRenewAlertTier(ctx) {
     has(pubHtml, "当前为公网入口，仅可查看或切换锚定关系，修改算力池权重请从内网入口操作");
     run(APub, 'extAct("pwu", {v: "alice"})');
     ok(run(APub, "EXT.form.weights.alice === 2 && !EXT.form.weightsDirty"), "公网入口锚定态下不得改动算力池权重");
+  });
+
+  ta("overview", "#1260 STANDALONE_META 失效清空、已删池不残留与空权重不回弹", async () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    S.accounts = [{name: "boss", person: "Boss", role: "admin"}, {name: "alice", person: "Alice", role: "user"}, {name: "bob", person: "Bob", role: "user"}];
+    S.pool = {pools: [{id: "p1", host_id: "pool:p1", label: "演示共有池", exclusive: true, members: ["*"], member_weights: {alice: 2}, hosts: ["srv-a"], online: 1, total: 1, gpus: 4, free_gpus: 2, running: 0, queued: 0, queue: {lists: 0, claims: 0, backlog: 0}}]};
+    const pubHost = {
+      id: "pub-sa", label: "实验室固定机", transport: "ssh", platform_kind: "none", share: "private", standalone: true,
+      host_kind: "public", shared_count: 0, owner: null, all_users: true, users: ["*"], weight_pool: "p1", weight_pool_label: "演示共有池",
+      member_weights: {alice: 2}, worker_up: true, done: [], log: [],
+      caps: {source: "hosts", link: "ssh", ops: ["fetch", "put"], runner: "worker", home: ["local", "pub-sa"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "public", keepalive: "none", pool: null},
+      status: {t: NOW, info: {nproc: 16, gpus: [{i: 0, uuid: "g0", name: "RTX 4090", used: 0, total: 24576, util: 0}], mem: {used: 4, limit: 64}}, running: [], waiting: [], external: [], queues: [], todo: [], overrides: [], voided: []},
+    };
+    S.hosts = [pubHost, ...(S.hosts || [])];
+    const poolCalls = [];
+    const mockFetch = async (url, opt) => {
+      const body = opt && opt.body ? JSON.parse(opt.body) : null;
+      if (url === "api/pools/save" || url === "api/pools/remove") poolCalls.push(url);
+      if (url === "api/hosts") return {ok: true, status: 200, json: async () => ({hosts: [{...pubHost, users: ["*"], weight_pool: "p1", weight_pool_label: "演示共有池", member_weights: {alice: 2}}]})};
+      if (url === "api/pools/options") return {ok: true, status: 200, json: async () => ({pools: [{id: "p1", label: "演示共有池", hosts: ["srv-a"], members: ["*"], member_weights: {alice: 2}, exclusive: true}], hosts: [{id: "srv-a", label: "srv-a", worker_home: "/root/data1/labmon", pool_id: "p1"}], users: [{name: "alice", person: "Alice"}, {name: "bob", person: "Bob"}]})};
+      if (url === "api/pools/save") return {ok: true, status: 200, json: async () => ({msg: "已保存"})};
+      if (url === "api/pools/remove") return {ok: true, status: 200, json: async () => ({msg: "已删除"})};
+      if (url.startsWith("api/hosts/external/pub-sa")) return {ok: true, status: 200, json: async () => ({host: {...pubHost, users: body?.users || ["*"], weight_pool: null, weight_pool_label: null, member_weights: {}}, msg: "已保存"})};
+      return {ok: true, status: 200, json: async () => S};
+    };
+    const A = mkCtx(ctx.ovSrc, S, {filename: "overview.js", me: ADMIN_ME, live: true, fetch: mockFetch});
+    A.RR = RR;
+    // 1. 打开主机抽屉加载 STANDALONE_META 后，切到单机页 #/host/pub-sa 触发 standaloneLeave，必须同步清空 byId 与 at
+    drw(A, "#/host-drw/pub-sa");
+    await new Promise(r => setTimeout(r, 10));
+    ok(run(A, 'STANDALONE_META.at > 0 && !!STANDALONE_META.byId["pub-sa"]'), "抽屉加载后 STANDALONE_META 应缓存独立机元数据");
+    run(A, 'D.pool.pools = []; D.hosts[0].weight_pool = null; D.hosts[0].weight_pool_label = null; D.hosts[0].all_users = false;');
+    const hpAfter = page(A, "#/host/pub-sa");
+    clean(hpAfter, "#1260 删池后单机页不残留旧 STANDALONE_META");
+    ok(run(A, 'STANDALONE_META.at === 0 && Object.keys(STANDALONE_META.byId).length === 0 && standaloneMetaOf("pub-sa") === null'), "离开抽屉切到单机页后 STANDALONE_META 必须清空 byId 与 at");
+    ok(!hpAfter.includes("权重锚定") && !hpAfter.includes("全组成员（含后续新增）"), "单机页不得读已失效的旧 STANDALONE_META 残留已删池或旧全组成员");
+    // 2. poolAct("save") 与 poolAct("delgo") 均须使 STANDALONE_META 失效清空 byId
+    run(A, 'D.pool.pools = [{id: "p1", host_id: "pool:p1", label: "演示共有池", exclusive: true, members: ["*"], member_weights: {alice: 2}, hosts: ["srv-a"]}];');
+    page(A, "#/pool/edit/p1");
+    await new Promise(r => setTimeout(r, 10));
+    run(A, 'STANDALONE_META.byId = {"pub-sa": {id: "pub-sa", weight_pool: "p1", member_weights: {alice: 2}}}; STANDALONE_META.at = Date.now();');
+    await run(A, 'poolAct("save", {})');
+    ok(poolCalls.includes("api/pools/save"), "应提交 api/pools/save");
+    ok(run(A, 'STANDALONE_META.at === 0 && Object.keys(STANDALONE_META.byId).length === 0'), "poolAct(save) 后必须清空 STANDALONE_META.byId 与 at");
+    page(A, "#/pool/edit/p1");
+    await new Promise(r => setTimeout(r, 10));
+    run(A, 'STANDALONE_META.byId = {"pub-sa": {id: "pub-sa", weight_pool: "p1", member_weights: {alice: 2}}}; STANDALONE_META.at = Date.now();');
+    await run(A, 'poolAct("delgo", {})');
+    ok(poolCalls.includes("api/pools/remove"), "应提交 api/pools/remove");
+    ok(run(A, 'STANDALONE_META.at === 0 && Object.keys(STANDALONE_META.byId).length === 0'), "poolAct(delgo) 后必须清空 STANDALONE_META.byId 与 at");
+    // 3. hostWeightSummary：meta.member_weights = {} 不回弹到旧 h.member_weights；已删池不展示锚定徽标，D.pool 未加载时保留
+    ok(run(A, '(() => { const ws = hostWeightSummary({id: "pub-sa", weight_pool: null, member_weights: {alice: 2}}, {weight_pool: null, member_weights: {}}); return !ws.hasCustom && ws.entries.length === 0 && !ws.wp; })()'),
+      "meta.member_weights 为 {}（恢复均分）时不得回弹到旧 h.member_weights");
+    ok(run(A, '(() => { D.pool = {pools: []}; const ws = hostWeightSummary({id: "pub-sa", weight_pool: "p1", weight_pool_label: "演示共有池", member_weights: {alice: 2}}, null); return ws.wp === null && ws.anchorBadge === "" && ws.hasCustom; })()'),
+      "D.pool 已加载且不含该池时不得展示已删池锚定徽标");
+    ok(run(A, '(() => { D.pool = null; const ws = hostWeightSummary({id: "pub-sa", weight_pool: "p1", weight_pool_label: "演示共有池", member_weights: {alice: 2}}, null); return ws.wp === "p1" && ws.anchorBadge.includes("演示共有池"); })()'),
+      "D.pool 尚未加载时应保留锚定徽标展示");
+  });
+
+  ta("overview", "#1260 受限锚定公共机编辑与保存不丢整池非授权成员权重", async () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    S.accounts = [
+      {name: "boss", person: "Boss", role: "admin"},
+      {name: "alice", person: "Alice", role: "user"},
+      {name: "bob", person: "Bob", role: "user"},
+      {name: "carol", person: "Carol", role: "user"},
+    ];
+    S.pool = {pools: [{id: "p1", host_id: "pool:p1", label: "演示共有池", exclusive: true, members: ["*"], member_weights: {alice: 2, bob: 3, carol: 4}, hosts: [], online: 1, total: 1, gpus: 4, free_gpus: 2, running: 0, queued: 0, queue: {lists: 0, claims: 0, backlog: 0}}]};
+    // 后端 host_member_weights 对受限主机 pub-sub（仅授权 alice）只返回生效子集 {alice: 2}
+    const subHost = {
+      id: "pub-sub", label: "受限公共固定机", transport: "ssh", platform_kind: "none", share: "private", standalone: true,
+      host_kind: "public", shared_count: 1, owner: null, all_users: false, users: ["alice"], weight_pool: "p1", weight_pool_label: "演示共有池",
+      member_weights: {alice: 2}, worker_up: true, done: [], log: [],
+      caps: {source: "hosts", link: "ssh", ops: ["fetch", "put"], runner: "worker", home: ["local", "pub-sub"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "public", keepalive: "none", pool: null},
+      status: {t: NOW, info: {nproc: 16, gpus: [{i: 0, uuid: "g0", name: "RTX 4090", used: 0, total: 24576, util: 0}], mem: {used: 4, limit: 64}}, running: [], waiting: [], external: [], queues: [], todo: [], overrides: [], voided: []},
+    };
+    S.hosts = [{...subHost, users: undefined}, ...(S.hosts || [])];
+    const reqs = [];
+    const mockFetch = async (url, opt) => {
+      const m = (opt && opt.method) || "GET", body = opt && opt.body ? JSON.parse(opt.body) : null;
+      reqs.push([m, url, body]);
+      if (url === "api/hosts/external/candidates") return {ok: true, status: 200, json: async () => ({candidates: [{name: "alice", person: "Alice"}, {name: "bob", person: "Bob"}, {name: "carol", person: "Carol"}, {name: "boss", person: "Boss"}]})};
+      if (url === "api/hosts") return {ok: true, status: 200, json: async () => ({hosts: [subHost]})};
+      if (url.startsWith("api/hosts/external/pub-sub")) {
+        // 模拟后端 _host_view：写回整池后对受限主机只回传按 alice 过滤后的子集
+        const filt = body?.member_weights?.alice ? {alice: body.member_weights.alice} : {alice: 2};
+        return {ok: true, status: 200, json: async () => ({host: {...subHost, member_weights: filt}, msg: "已保存"})};
+      }
+      return {ok: true, status: 200, json: async () => S};
+    };
+    const A = mkCtx(ctx.ovSrc, S, {filename: "overview.js", me: ADMIN_ME, live: true, fetch: mockFetch});
+    A.RR = RR;
+    page(A, "#/ext/pub-sub");
+    await new Promise(r => setTimeout(r, 10));
+    ok(run(A, "D.pool.pools[0].member_weights.bob === 3 && D.pool.pools[0].member_weights.carol === 4"),
+      "加载受限锚定主机绝不能用过滤子集覆写 D.pool 中的整池权重");
+    ok(run(A, "EXT.form.weights.alice === 2 && EXT.form.weights.bob === 3 && EXT.form.weights.carol === 4"),
+      "受限锚定主机表单初始化必须使用目标池完整 member_weights");
+    // 修改 alice 权重并保存：请求必须带完整池权重（含非授权成员 bob/carol）
+    reqs.length = 0;
+    run(A, 'extWeightSet("alice", 5)');
+    await run(A, 'extAct("save")');
+    const p1 = reqs.find(([m, u]) => m === "PATCH" && u === "api/hosts/external/pub-sub");
+    ok(p1 && p1[2].member_weights?.alice === 5 && p1[2].member_weights?.bob === 3 && p1[2].member_weights?.carol === 4,
+      "受限锚定机保存权重时必须保留整池非授权成员权重：" + JSON.stringify(p1 && p1[2]));
+    ok(run(A, "D.pool.pools[0].member_weights.alice === 5 && D.pool.pools[0].member_weights.bob === 3 && D.pool.pools[0].member_weights.carol === 4"),
+      "保存后 D.pool 缓存应保留完整整池权重而非被受限响应子集裁剪");
+    ok(run(A, "EXT.form.weights.alice === 5 && EXT.form.weights.bob === 3 && EXT.form.weights.carol === 4"),
+      "保存后重建表单仍应保留完整整池权重");
+    ok(run(A, 'STANDALONE_META.at === 0 && Object.keys(STANDALONE_META.byId).length === 0'),
+      "extAct(save) 后必须清空 STANDALONE_META");
+    // 展示侧：受限主机摘要只展示本机授权生效的 Alice ×5，不展示未授权的 Bob/Carol
+    ok(run(A, '(() => { const ws = hostWeightSummary(D.hosts[0], null); return ws.entries.length === 1 && ws.entries[0].user === "alice" && ws.entries[0].w === 5; })()'),
+      "受限主机权重摘要应仅展示本机生效的授权成员权重");
+    // 二次修改非授权成员 carol 并保存：alice/bob/carol 完整保留
+    reqs.length = 0;
+    run(A, 'extWeightSet("carol", 6)');
+    await run(A, 'extAct("save")');
+    const p2 = reqs.find(([m, u]) => m === "PATCH" && u === "api/hosts/external/pub-sub");
+    ok(p2 && p2[2].member_weights?.alice === 5 && p2[2].member_weights?.bob === 3 && p2[2].member_weights?.carol === 6,
+      "二次保存时整池所有成员权重均不得丢失：" + JSON.stringify(p2 && p2[2]));
   });
 }

@@ -465,8 +465,9 @@ function hostCard(h, opts = {}) {
       if (h.pool_id) notes.push(it("zap", `共有算力池 <a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
         h.pool_exclusive ? "这台主机归属独占共有算力池，请经算力池统一提交任务" : "这台主机归属开放共有算力池，既可经算力池提交也可直投单台"));
       if (isLoc && c.tenancy === "public" && !(LIVE && ME && !ME.admin)) {
-        const meta = typeof STANDALONE_META !== "undefined" ? (STANDALONE_META.byId[h.id] || null) : null;
-        if (h.all_users || (Array.isArray(meta?.users) && meta.users.includes("*"))) {
+        const meta = typeof standaloneMetaOf === "function" ? standaloneMetaOf(h.id) : null;
+        const isAllUsers = Array.isArray(meta?.users) ? meta.users.includes("*") : !!h.all_users;
+        if (isAllUsers) {
           notes.push(it("users", `实验室公共固定机 <span class="mut">· 全组成员（含后续新增）</span>`));
         }
         const ws = hostWeightSummary(h, meta);

@@ -2768,7 +2768,7 @@ function poolDrawer(id) {
     <label class="sm pop-ck"><input type="checkbox" data-plf="forceDel"${f.forceDel ? " checked" : ""}${st.busy ? " disabled" : ""}> 强制删除（不中断已在主机上运行的任务，在跑的行原样跑完）</label></div>` : "";
   const anchoredHs = !isNew ? (D.hosts || []).filter(h => h?.weight_pool === id) : [];
   const anchorWarn = anchoredHs.length
-    ? `<div class="sm mut" style="margin-top:6px">公共固定机 ${anchoredHs.map(h => `<b>${esc(h.label || h.id)}</b>`).join("、")} 当前锚定了本池权重；删除后将自动解除锚定并保留原权重为本机独立权重。</div>` : "";
+    ? `<div class="sm mut" style="margin-top:6px">公共固定机 ${anchoredHs.map(h => `<b>${esc(h.label || h.id)}</b>`).join("、")} 当前锚定了本池权重；删除后将自动解除锚定，本机沿用删除前生效的池权重，均分时清除旧本机权重。</div>` : "";
   const delPop = !isNew && can ? popConfirm(
     `<button class="btn danger" type="button" data-pl="delask"${st.busy ? " disabled" : ""}>删除算力池</button>`,
     delOpen,
@@ -2930,7 +2930,8 @@ async function poolAct(act, d) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (PM === st && st.visit === visit) {
-        if (typeof extSyncPoolWeights === "function") extSyncPoolWeights({weight_pool: payload.id, member_weights: mw});
+        if (typeof extSyncPoolWeights === "function") extSyncPoolWeights({weight_pool: payload.id, member_weights: mw, full: true});
+        if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         poolLeave();
         poolMsg(j.msg || "已保存算力池配置");
         closeDrw();
@@ -2950,7 +2951,8 @@ async function poolAct(act, d) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (PM === st && st.visit === visit) {
-        if (typeof extSyncPoolWeights === "function") extSyncPoolWeights({weight_pool: payload.id, member_weights: mw});
+        if (Array.isArray(D.pool?.pools)) D.pool.pools = D.pool.pools.filter(p => p && p.id !== st.id);
+        if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         poolLeave();
         poolMsg(j.msg || "已删除算力池");
         closeDrw();

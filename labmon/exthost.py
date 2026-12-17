@@ -463,6 +463,7 @@ def _norm_weight_policy(
         if has_mw_val:
             raise U.Denied(400, "个人独立主机不支持配置成员调度权重（member_weights），机主项目默认非抢占优先")
         return None, None, None
+    old_wp = host_weight_pool(existing)
     if "weight_pool" in data:
         raw_wp = data.get("weight_pool")
         if raw_wp is None or (isinstance(raw_wp, str) and not raw_wp.strip()):
@@ -472,9 +473,9 @@ def _norm_weight_policy(
         else:
             raise U.Denied(400, "weight_pool 要写算力池 ID 字符串")
     else:
-        wp = host_weight_pool(existing) if existing else None
+        wp = old_wp
     try:
-        pm = pools() if wp else {}
+        pm = pools() if wp or old_wp else {}
     except ConfigError:
         pm = {}
     if wp and wp not in pm:
@@ -495,22 +496,19 @@ def _norm_weight_policy(
             if filtered != current:
                 return wp, None, (wp, filtered)
         return wp, None, None
+    if existing and old_wp in pm and "member_weights" not in data:
+        # 同时调整授权时，按新名单继承池权重，与删池自动解锚共用生效视图。
+        return None, host_member_weights({**existing, "users": users}, pm) or None, None
     allowed = weight_users([u.lower() for u in users or []])
     if "member_weights" in data:
         try:
             checked_mw = check_member_weights(data.get("member_weights"), f"主机 {hid}")
         except ConfigError as e:
             raise U.Denied(400, str(e)) from e
-        checked_mw = {k: v for k, v in checked_mw.items() if k in allowed}
-        return None, checked_mw or None, None
-    if existing and isinstance(existing.get("member_weights"), dict) and existing["member_weights"]:
-        try:
-            prev_mw = check_member_weights(existing["member_weights"], f"主机 {hid}")
-        except ConfigError:
-            prev_mw = {}
-        prev_mw = {k: v for k, v in prev_mw.items() if k in allowed}
-        return None, prev_mw or None, None
-    return None, None, None
+    else:
+        checked_mw = host_member_weights(existing, pm)
+    filtered = {k: v for k, v in checked_mw.items() if k in allowed}
+    return None, filtered or None, None
 
 
 def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | None = None) -> tuple[dict, PoolWeightUpdate | None]:

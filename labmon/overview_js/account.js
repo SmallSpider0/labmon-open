@@ -1630,14 +1630,38 @@ function extPoolById(pid) {
   if (!pid) return null;
   return (D.pool?.pools || []).find(p => p && p.id === pid) || null;
 }
+// 判断公共固定机的 member_weights 是否代表完整锚定池权重（未受指定成员名单裁剪，与后端 config.host_member_weights 一致）
+function extHostHasFullPoolWeights(h) {
+  if (!h) return false;
+  if (h.all_users) return true;
+  if (!Array.isArray(h.users)) return false;
+  const us = h.users.map(u => String(u || "").trim()).filter(Boolean);
+  return !us.length || us.includes("*");
+}
+// 按受限主机授权名单 + 管理员过滤池权重（与后端 config.weight_users 一致）
+function extFilterHostWeights(mw, users) {
+  const norm = extNormWeights(mw);
+  const us = Array.isArray(users) ? users.map(u => String(u || "").trim().toLowerCase()).filter(Boolean) : [];
+  if (!us.length || us.includes("*")) return norm;
+  const allowed = new Set(us);
+  for (const a of extAccountsSplit().admins) allowed.add(a.name.toLowerCase());
+  const out = {};
+  for (const [k, v] of Object.entries(norm)) if (allowed.has(k)) out[k] = v;
+  return out;
+}
 function extSyncPoolWeights(h) {
   const wp = h?.weight_pool ? String(h.weight_pool) : "";
   if (!wp || !h?.member_weights || typeof h.member_weights !== "object") return;
+  // 仅允许完整池权重（池保存/锚定保存提交的完整权重/全员公共机）写回 D.pool，严禁拿受限主机裁剪子集覆盖整池
+  if (!h.full && !extHostHasFullPoolWeights(h)) return;
   const norm = extNormWeights(h.member_weights);
   const wpObj = extPoolById(wp);
   if (wpObj) wpObj.member_weights = {...norm};
+  const isEmpty = !Object.keys(norm).length;
   for (const dh of D.hosts || []) {
-    if (dh && dh.weight_pool === wp) dh.member_weights = {...norm};
+    if (!dh || dh.weight_pool !== wp) continue;
+    if (extHostHasFullPoolWeights(dh) || isEmpty) dh.member_weights = {...norm};
+    else if (Array.isArray(dh.users)) dh.member_weights = extFilterHostWeights(norm, dh.users);
   }
 }
 function extNormWeights(raw) {
@@ -1748,7 +1772,10 @@ function extDefaultForm(h = null) {
   const wpObj = wpRaw ? extPoolById(wpRaw) : null;
   const weight_pool = wpObj ? wpRaw : "";
   const hasHostW = h?.member_weights != null && typeof h.member_weights === "object";
-  const srcW = host_mode === "public" ? (hasHostW ? h.member_weights : (wpObj?.member_weights || {})) : {};
+  // 锚定模式始终以目标池自身完整 member_weights 初始化，防止受限主机的过滤子集丢失池内其他成员权重
+  const srcW = host_mode === "public"
+    ? (wpObj ? (wpObj.member_weights || {}) : (hasHostW ? h.member_weights : {}))
+    : {};
   const weights = extNormWeights(srcW);
   const admSet = new Set(extAccountsSplit().admins.map(a => a.name.toLowerCase()));
   const weightAdmins = new Set(Object.keys(weights).filter(k => admSet.has(k)));
@@ -1780,7 +1807,7 @@ async function extLoad(id) {
     if (EXT !== st || st.visit !== visit) return;
     const h = (j.hosts || []).find(x => x.id === id);
     if (!h) { st.err = `找不到外部主机 ${id}（或无权访问）`; st.loading = false; return render(false); }
-    extSyncPoolWeights(h);
+    if (extHostHasFullPoolWeights(h)) extSyncPoolWeights({weight_pool: h.weight_pool, member_weights: h.member_weights, full: true});
     st.form = extDefaultForm(h);
     st.origShared = [...st.form.users];
     st.origAllMembers = !!st.form.allMembers;
@@ -2130,7 +2157,21 @@ async function extAct(act, d = {}) {
       st.isNew = false; st.id = j.host?.id || st.id;
       st.revokeConfirm = null;
       if (j.host) {
-        extSyncPoolWeights(j.host);
+        if (j.host.weight_pool && "member_weights" in weightFields) {
+          extSyncPoolWeights({weight_pool: j.host.weight_pool, member_weights: weightFields.member_weights, full: true});
+        } else if (extHostHasFullPoolWeights(j.host)) {
+          extSyncPoolWeights({weight_pool: j.host.weight_pool, member_weights: j.host.member_weights, full: true});
+        }
+        const snapH = (D.hosts || []).find(x => x && x.id === j.host.id);
+        if (snapH) {
+          snapH.weight_pool = isPub ? (j.host.weight_pool ?? null) : null;
+          snapH.weight_pool_label = isPub ? (j.host.weight_pool_label ?? null) : null;
+          snapH.all_users = isPub && Array.isArray(j.host.users) && j.host.users.includes("*");
+          if (!isPub) snapH.member_weights = {};
+          else if (j.host.member_weights && typeof j.host.member_weights === "object") {
+            snapH.member_weights = extNormWeights(j.host.member_weights);
+          }
+        }
         st.form = extDefaultForm({...j.host, ssh_key_mode: j.host.ssh_key});
         st.origShared = [...st.form.users];
         st.origAllMembers = !!st.form.allMembers;
@@ -2141,7 +2182,7 @@ async function extAct(act, d = {}) {
       if (j.agent_guide) st.agentGuide = j.agent_guide;
       if (j.host?.agent) st.agentRT = j.host.agent;
       st.msg = j.msg || "已保存";
-      if (typeof STANDALONE_META !== "undefined") STANDALONE_META.at = 0;
+      if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
       if (ME?.admin) collectNow(true); else poll();
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); if (st.isNew) st.manualOpen = true; } }
     if (EXT === st && st.visit === visit) { st.busy = false; render(false); }
@@ -2199,7 +2240,7 @@ async function extAct(act, d = {}) {
       if (EXT === st && st.visit === visit) {
         const onDeleted = BG?.kind === "host" && BG.id === st.id;
         extLeave();
-        if (typeof STANDALONE_META !== "undefined") STANDALONE_META.at = 0;
+        if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         if (ME?.admin) collectNow(true); else poll();
         if (onDeleted) { BG = null; return nav("#/"); }
         return closeDrw();
@@ -2395,7 +2436,7 @@ function extHostDrawer(id, mode = "") {
     isShareMode ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(st.id))}">完整主机配置</button>` : "");
   const shareCnt = (f.users || []).length;
   const wpSumObj = !isPersonal && f.weight_pool ? extPoolById(f.weight_pool) : null;
-  const customWCnt = !isPersonal ? Object.keys(f.weights || {}).length : 0;
+  const customWCnt = !isPersonal ? extWeightItems(f).filter(r => Math.abs(r.weight - 1) >= 1e-9).length : 0;
   const pubMemTxt = f.allMembers ? "全组成员可用" : (shareCnt ? `已授权 ${shareCnt} 人` : "仅管理员");
   const pubWTxt = wpSumObj ? ` · 权重锚定「${wpSumObj.label || wpSumObj.id}」` : (customWCnt ? ` · ${customWCnt} 人自定义权重` : "");
   const shareSummary = isPersonal

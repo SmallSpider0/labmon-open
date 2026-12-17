@@ -70,6 +70,74 @@ class PublicStandaloneWeightsSmallTest(SmallTest):
     def setUp(self):
         self.root = isolated(self, lan="on")
 
+    def _seed_stale_weights(self, user="*"):
+        boss, _, _ = _seed_env(
+            self.root, pub_extra=f'users = ["{user}"]\nweight_pool = "p1"\nmember_weights = {{ alice = 9 }}\n',
+        )
+        return boss
+
+    def _check_pool_removal(self, expected):
+        before = next(h for h in CF.user_hosts() if h["id"] == "pub-sa")
+        self.assertEqual(before["member_weights"], {"alice": 9})
+        self.assertEqual(CF.host_member_weights(before, CF.pools()), expected)
+        msg = CF.remove_pool("p1", by="boss")
+        after = next(h for h in CF.user_hosts() if h["id"] == "pub-sa")
+        self.assertNotIn("weight_pool", after)
+        self.assertEqual(CF.host_member_weights(after, CF.pools()), expected)
+        if expected:
+            self.assertEqual(after["member_weights"], expected)
+        else:
+            self.assertNotIn("member_weights", after)
+        self.assertIn("pub-sa", msg)
+        self.assertIn("删除前生效的池权重" if expected else "均分", msg)
+
+    def test_remove_pool_overwrites_stale_local_weights(self):
+        self._seed_stale_weights()
+        self._check_pool_removal({"alice": 2.0, "bob": 0.5})
+
+    def test_remove_equal_pool_clears_stale_local_weights(self):
+        self._seed_stale_weights()
+        CF.save_pool("p1", label="演示共有池", hosts=["srv-pool"], members=["*"], member_weights={}, by="boss")
+        self._check_pool_removal({})
+
+    def test_remove_pool_keeps_only_authorized_weights(self):
+        self._seed_stale_weights("alice")
+        self._check_pool_removal({"alice": 2})
+
+    def test_remove_pool_without_authorized_weights_restores_equal_share(self):
+        self._seed_stale_weights("alice")
+        CF.save_pool("p1", hosts=["srv-pool"], members=["*"], member_weights={"bob": 0.5}, by="boss")
+        self._check_pool_removal({})
+
+    def test_unbind_uses_updated_authorization(self):
+        boss = self._seed_stale_weights("alice")
+        with mock.patch.object(OV, "push_host_sched", return_value=(True, None)):
+            EH.edit_external("pub-sa", {"weight_pool": None, "users": ["bob"]}, boss, entry_kind="lan")
+        after = next(h for h in CF.user_hosts() if h["id"] == "pub-sa")
+        self.assertNotIn("weight_pool", after)
+        self.assertEqual(after["member_weights"], {"bob": 0.5})
+
+    def test_unbind_without_weights_keeps_effective_weights(self):
+        boss = self._seed_stale_weights()
+        with mock.patch.object(OV, "sync_sched_now"):
+            EH.edit_external("pub-sa", {"weight_pool": None}, boss, entry_kind="lan")
+        after = next(h for h in CF.user_hosts() if h["id"] == "pub-sa")
+        self.assertNotIn("weight_pool", after)
+        self.assertEqual(after["member_weights"], {"alice": 2.0, "bob": 0.5})
+
+    def test_bind_clears_local_subtable_and_explicit_unbind_can_reset(self):
+        boss, _, _ = _seed_env(self.root, pub_extra='users = ["*"]\n[hosts.member_weights]\nalice = 9\n')
+        with mock.patch.object(OV, "sync_sched_now"):
+            EH.edit_external("pub-sa", {"weight_pool": "p1"}, boss, entry_kind="lan")
+            bound = next(h for h in CF.user_hosts() if h["id"] == "pub-sa")
+            self.assertEqual(bound["weight_pool"], "p1")
+            self.assertNotIn("member_weights", bound)
+            EH.edit_external("pub-sa", {"weight_pool": None, "member_weights": {}}, boss, entry_kind="lan")
+        after = next(h for h in CF.user_hosts() if h["id"] == "pub-sa")
+        self.assertNotIn("weight_pool", after)
+        self.assertNotIn("member_weights", after)
+        self.assertEqual(CF.pools()["p1"]["member_weights"], {"alice": 2, "bob": 0.5})
+
     def test_local_weights_to_worker_snapshot_equivalence_and_user_redaction(self):
         boss, alice, _ = _seed_env(
             self.root, with_pool=False,
@@ -156,7 +224,9 @@ class PublicStandaloneWeightsIntegrationTest(MediumTest):
         self.assertEqual(handler._json.call_args.args[0], 201)
         self.assertEqual([c.args[0] for c in write.call_args_list].count(CF.hosts_file()), 1)
         self.assertEqual(CF.pools()["p1"]["member_weights"], {"alice": 3})
-        self.assertEqual(next(h for h in CF.user_hosts() if h["id"] == "extra")["weight_pool"], "p1")
+        added = next(h for h in CF.user_hosts() if h["id"] == "extra")
+        self.assertEqual(added["weight_pool"], "p1")
+        self.assertNotIn("member_weights", added)
         sync.assert_called_once()
 
     def test_expand_to_all_keeps_running_member(self):
@@ -251,7 +321,7 @@ class PublicStandaloneWeightsIntegrationTest(MediumTest):
         self.assertEqual({hid for hid, _ in pushed}, {"pub-sa", "srv-pool"})
         self.assertEqual(res["host"]["weight_pool"], "p1")
         self.assertEqual(res["host"]["member_weights"], {"alice": 4, "bob": 0.25})
-        # 4. 删除被锚定算力池 → 安全解除锚定并保留原权重为本机独立权重，hosts.toml 不崩
+        # 4. 删池后本机沿用删除前生效的池权重
         rm_msg = CF.remove_pool("p1", by="boss")
         self.assertIn("pub-sa", rm_msg)
         after = next(h for h in CF.all_hosts() if h["id"] == "pub-sa")

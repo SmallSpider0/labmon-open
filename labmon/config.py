@@ -1607,7 +1607,7 @@ def host_weight_pool(h: Mapping[str, Any] | None) -> str | None:
 def host_member_weights(h: Mapping[str, Any] | None, pool_map: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, int | float]:
     """公共固定独立主机当前生效的按人成员权重 {账号: 权重}（唯一实现，#1260）：
     - 仅对 is_public_standalone(h) 生效，个人机与非独立机返回 {}；
-    - 若配置了 weight_pool 且该共有池存在于 pool_map，实时读取 pool_map[wp]["member_weights"]；
+    - 若配置了 weight_pool 且该共有池存在于 pool_map，实时读取池权重，有指定名单时仅保留授权成员和管理员；
     - 否则回退读取本机 h["member_weights"]（自动兼容缺失/已删算力池）。"""
     if not h or not is_public_standalone(h):
         return {}
@@ -1616,7 +1616,12 @@ def host_member_weights(h: Mapping[str, Any] | None, pool_map: Mapping[str, Mapp
         pcfg = pool_map.get(wp)
         if isinstance(pcfg, Mapping):
             raw = pcfg.get("member_weights")
-            return dict(raw) if isinstance(raw, Mapping) else {}
+            weights = dict(raw) if isinstance(raw, Mapping) else {}
+            members = host_users(h)
+            if not members or "*" in members:
+                return weights
+            allowed = weight_users(members)
+            return {k: v for k, v in weights.items() if k in allowed}
     raw_mw = h.get("member_weights")
     if not isinstance(raw_mw, Mapping) or not raw_mw:
         return {}
@@ -2286,7 +2291,7 @@ def _write_host(p: Path, lines: list[str], hid: str, why: str, pool_update: Pool
 def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict | None = None) -> str:
     """管理员删除共有型算力池 [pools.<id>]（#240/#1260，唯一落盘入口）：
     默认拦截共享队列里还有清单的算力池；force=True 时移除段落（不中断已在主机上运行的任务）；
-    同时自动解除所有 weight_pool == pid 的公共固定独立机锚定，并把原池非空 member_weights 保留为本机独立权重，防配置损坏或权重突失。"""
+    同时自动解除所有 weight_pool == pid 的公共固定独立机锚定，本机沿用删除前生效的池权重，均分时清除旧兜底。"""
     from .pool import pool_activity
     pid = str(pid or "").strip()
     if not pid:
@@ -2315,9 +2320,7 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
         s -= 1
     sep = ["\n"] if s > 0 and end < len(lines) and lines[end].strip() else []
     lines = lines[:s] + sep + lines[end:]
-    # 同步解除锚定本池的公共固定独立机（#1260），保留删除前生效的非空成员权重为本机独立权重
     raw_hosts = {str(h.get("id")): h for h in (raw.get("hosts") or []) if isinstance(h, dict) and h.get("id")}
-    pool_mw = dict((pcfg or {}).get("member_weights") or {})
     unanchored: list[str] = []
     for hs, hend, hid in reversed(_blocks(lines, "[[hosts]]")):
         if not hid:
@@ -2326,11 +2329,13 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
         if not rh or str(rh.get("weight_pool") or "").strip() != pid:
             continue
         upd: dict = {"weight_pool": None}
-        if is_public_standalone(rh) and pool_mw and not rh.get("member_weights"):
-            upd["member_weights"] = pool_mw
         body = lines[hs + 1:hend]
-        if "member_weights" in upd:
+        if is_public_standalone(rh):
+            upd["member_weights"] = host_member_weights(rh, pm) or None
             body = _strip_host_subtable(body, "member_weights")
+            if pcfg:
+                result = "沿用删除前生效的池权重" if upd["member_weights"] else "继续均分"
+                hid = f"{hid}（{result}）"
         lines = lines[:hs + 1] + _set_keys(body, upd, p) + lines[hend:]
         unanchored.append(hid)
     unanchored.sort()
@@ -2340,10 +2345,9 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
     why = f"{by} 删除了共有算力池「{label}」（{phid}）" + ("（强制）" if force and act["lists"] else "")
     _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
     tail = (f"（在跑的任务不受中断、照常跑完；池里残留的清单可用 labmon worker rm {phid} ROOT JOBS 清理）" if act["lists"] else "")
-    anchor_note = (
-        f"；已解除 {'、'.join(unanchored)} 的权重锚定" + ("并保留原权重为本机独立权重" if pool_mw else "")
-        if unanchored else ""
-    )
+    anchor_note = ""
+    if unanchored:
+        anchor_note = f"；已解除 {'、'.join(unanchored)} 的权重锚定"
     return f"已删除算力池「{label}」（{phid}）{tail}{anchor_note}"
 
 
