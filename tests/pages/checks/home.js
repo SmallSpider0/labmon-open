@@ -3492,5 +3492,20 @@ module.exports = function register(ctx) {
     has(el(CM, "tlbox").innerHTML, 'class="tl-occ tl-occ-more tl-dim"', "不含聚焦目标的聚合条应淡化为 tl-dim");
     run(CM, 'TL_FOCUS.locked = "__other__"; drawTimeline()');
     ok(run(CM, "TL_FOCUS.locked === null"), "不存在于图例的锁定目标应在重绘时被自动清除");
+
+    // 7) 图例名称解析复用唯一 projName：覆盖普通项目、归档项目、proj_meta 回退、人员键与匿名占用，且均无尾部多余空格
+    const SL = clone(SA);
+    SL.archived = [{id: "proj-arch", title: "归档旧实验", owner: "admin", t: NOW - 86400}];
+    SL.proj_meta = {
+      ...SL.proj_meta,
+      "proj-meta-only": {title: "协作实验"},
+    };
+    const CL = accCtx(SL, ADMIN_ME, "#/");
+    const labels = run(CL, '({own: tlLegendLabel("proj-b"), arch: tlLegendLabel("proj-arch"), metaP: tlLegendLabel("proj-a"), metaOnly: tlLegendLabel("proj-meta-only"), fallback: tlLegendLabel("proj-ghost"), person: tlLegendLabel("__person__:PERSON3"), other: tlLegendLabel("__other__")})');
+    ok(labels.own === (SL.projects[0].title || "proj-b") && labels.own === run(CL, 'projName("proj-b", {always: true, plain: true}).trim()'), "普通项目图例名应复用 projName：" + JSON.stringify(labels));
+    ok(labels.arch === "归档旧实验" && run(CL, 'projName("proj-arch", {always: true, plain: true})') === "归档旧实验 ", "归档项目应由唯一 projName 命中 D.archived 并去尾空格：" + JSON.stringify(labels));
+    ok(labels.metaP === "OWNER · Alpha 实验" && labels.metaOnly === "协作实验" && labels.fallback === "proj-ghost", "proj_meta 与未知 ID 回退应与 projName 一致：" + JSON.stringify(labels));
+    ok(labels.person === "PERSON3" && labels.other === "他人占用", "人员键与匿名占用应走图例专用分支：" + JSON.stringify(labels));
+    ok(Object.values(labels).every(v => v === v.trim()), "图例标签不得残留尾部多余空格：" + JSON.stringify(labels));
   });
 };

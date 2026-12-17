@@ -335,9 +335,9 @@ const myHosts = () => [...new Set([...(ME?.hosts || []), ...D.hosts.map(h => h.i
 const hasPoolCompute = () => !!(ME?.pools?.length || (D.pool?.pools || []).some(p => (p.total ?? p.hosts?.length ?? 0) > 0));
 const visibleProject = id => !!id && (!LIVE || D.projects.some(p => p.id === id) || (!!ME?.admin && !!D.proj_meta?.[id]));
 const projName = (id, {always = false, plain = false} = {}) => {
-  const ownP = id ? D.projects.find(p => p.id === id) : null;
+  const ownP = id ? (D.projects || []).find(p => p.id === id) || (D.archived || []).find(p => p.id === id) : null;
   const meta = !ownP && id ? D.proj_meta?.[id] : null;
-  if (!id || (!always && !meta && D.projects.length < 2 && (!LIVE || ME?.admin))) return "";
+  if (!id || (!always && !meta && (D.projects || []).length < 2 && (!LIVE || ME?.admin))) return "";
   const t = ownP ? (ownP.title || id)
     : meta ? (meta.person ? `${meta.person} · ${meta.title || id}` : (meta.title || id))
     : id;
@@ -2578,11 +2578,7 @@ function tlLegendOrder(keys) {
 function tlLegendLabel(k) {
   if (k === "__other__") return "他人占用";
   if (k.startsWith("__person__:")) return k.slice("__person__:".length);
-  const ownP = (D.projects || []).find(p => p.id === k);
-  const meta = !ownP ? D.proj_meta?.[k] : null;
-  if (ownP) return ownP.title || k;
-  if (meta) return meta.person ? `${meta.person} · ${meta.title || k}` : (meta.title || k);
-  return k;
+  return projName(k, {always: true, plain: true}).trim();
 }
 function tlLegendTip(k, locked) {
   const tail = locked ? "（已锁定聚焦，再次点击、点空白或按 Esc 取消）" : "（悬停高亮，点击锁定聚焦）";
