@@ -2908,7 +2908,7 @@ function etaOf(j) {
   return null;
 }
 
-// 工作台统一构造任务日志终端图标按钮（运行中表行内/展开底栏、等待表、主机抽屉与算力池槽位共用唯一实现，#1303）
+// 工作台统一构造任务日志终端图标按钮（运行中表行内/展开底栏、主机抽屉与算力池槽位共用唯一实现，#1303）
 function jobLogTailBtn(j, opts = {}) {
   if (!j || isOtherJob(j)) return "";
   const project = String(j.project || j.link || "").trim();
@@ -3362,7 +3362,6 @@ function waitTaskCell(x, opts = {}) {
   const pHtml = pLbl
     ? (pLink ? `<a class="w-proj sm" href="#/p/${encodeURIComponent(pLink)}">${esc(pLbl)}</a>` : `<span class="w-proj sm mut">${esc(pLbl)}</span>`)
     : "";
-  const ltBtn = jobLogTailBtn(x);
   const canCpAct = !!(x.colab_actions && x.project && x.queue && x.name && typeof canControlPoolJob === "function" && canControlPoolJob(x));
   let cpBtns = "";
   if (canCpAct) {
@@ -3376,7 +3375,7 @@ function waitTaskCell(x, opts = {}) {
       `data-cp-act="q-rm" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-jid="${esc(x.job_id)}"${locked ? " disabled" : ""}${lockTip ? ` ${lockTip}` : ""}`, "取消", `取消排队任务 ${x.project} / ${x.name}，将从清单中移除。`);
     cpBtns = `<span class="w-acts"><button type="button" class="btn mini-btn" data-cp-act="q-top" data-cpid="${esc(x.pool_id)}" data-proj="${esc(x.project)}" data-jobs="${esc(x.queue)}" data-job="${esc(x.name)}" data-before="${esc(firstBefore)}"${topDis ? " disabled" : ""}${topTip ? ` ${topTip}` : ""}>置顶</button>${cancel}</span>`;
   }
-  return `<td ${tp}><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${cpBtns}</div>${ltBtn}</div></td>`;
+  return `<td ${tp}><div class="w-task"><div class="w-task-main"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}${cpBtns}</div></div></td>`;
 }
 
 function waitingTable(w, showHost, foldOrOpts = false) {
