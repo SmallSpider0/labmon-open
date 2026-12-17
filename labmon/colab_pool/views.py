@@ -5,7 +5,7 @@ import copy
 import math
 import re
 import sqlite3
-from typing import TYPE_CHECKING, Any, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from .. import fleetgrab as FG
 from .. import projects as PJ
@@ -24,10 +24,10 @@ from .billing import (
 )
 from .guard import guard_view, provider_health, RESCUE_KEYS
 from .model import (
-    ColabPoolError, GRAB_DEFAULT_SETTINGS, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
+    ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    is_pool_owned_session, lease_work_dir, normalize_colab_targets, target_allowed,
+    is_pool_owned_session, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, target_allowed,
 )
 from .pools import (
     _POOL_SELECT, can_manage_weights, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
@@ -1315,18 +1315,13 @@ def _grab_progress_view(
             "updated_at": t.get("updated_at"),
             "submit_sent": sent,
         })
-    raw_set = _mapping_or_empty(grab.get("settings"))
     last_chk = grab.get("last_check") if isinstance(grab.get("last_check"), Mapping) else None
     is_active = bool(tasks_out or frozen or rl_val is not None or tier_cool or has_reconcile_block)
     return {
         "active": is_active,
         "lease_frozen": frozen,
         "has_reconcile_block": has_reconcile_block,
-        "settings": {
-            "min_min": int(raw_set.get("min_min") or cast(int, GRAB_DEFAULT_SETTINGS["min_min"])),
-            "max_min": int(raw_set.get("max_min") or cast(int, GRAB_DEFAULT_SETTINGS["max_min"])),
-            "default_wait_h": raw_set.get("default_wait_h", GRAB_DEFAULT_SETTINGS["default_wait_h"]),
-        },
+        "settings": normalize_colab_grab_settings(grab.get("settings")),
         "targets": eff_targets,
         "next_check_at": nxt_val,
         "rate_limit_until": rl_val,

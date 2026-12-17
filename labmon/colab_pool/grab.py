@@ -38,7 +38,8 @@ from .model import (
     _pool_effective_targets, _provider_row, _provider_sample_baseline, _queue_cancel_in_tx,
     _queue_cleanup_in_tx, _queue_outbox_in_tx, _record_processed_op, _refresh_unsubmitted_task_targets,
     _save_grab_in_tx, _session_matches_targets, _update_mem_watermark, canonical_pool_id, colab_pool_owner,
-    colab_tier_key, is_managed_session_name, is_pool_owned_session, normalize_colab_targets,
+    colab_tier_key, is_managed_session_name, is_pool_owned_session, next_colab_random_check_at,
+    normalize_colab_targets, validate_colab_grab_settings,
 )
 from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _pool_grab, _require_member_in_tx, ensure_migrated, get_pool,
@@ -94,6 +95,23 @@ def _parse_cooling_until(skip_why: str | None) -> float | None:
     return None
 
 
+def _ensure_colab_waiting_next_check(
+    grab: dict[str, Any],
+    now: float,
+    *,
+    rng: random.Random | None = None,
+    force_recalc: bool = False,
+) -> int | None:
+    """按 Colab 池 [min_s, max_s] 维护 next_check_at（无 waiting 清零；支持最短 30 秒间隔）。"""
+    has_waiting = any(x.get("status") == "waiting" for x in grab.get("tasks") or [])
+    if not has_waiting:
+        grab["next_check_at"] = None
+        return None
+    if force_recalc or not isinstance(grab.get("next_check_at"), (int, float)):
+        grab["next_check_at"] = next_colab_random_check_at(now, grab.get("settings") or GRAB_DEFAULT_SETTINGS, rng=rng)
+    return int(grab["next_check_at"])
+
+
 def _schedule_colab_next_check(
     grab: dict[str, Any],
     pool_targets: Sequence[dict[str, Any]],
@@ -104,15 +122,15 @@ def _schedule_colab_next_check(
     immediate_if_ready: bool = False,
 ) -> int | None:
     """统一维护 Colab 池 next_check_at（唯一实现）：
-    - 无未过期 waiting 任务时交 ensure_waiting_next_check 清理或维持；
-    - 全可用档位均处于 412 冷却时对齐最早冷却到期时刻，不被 1–5 分钟随机巡检窗拉长；
-    - 仍有未冷却可用档位时，immediate_if_ready=True 立即顺延（round(now)），否则按巡检区间排期。"""
+    - 无未过期 waiting 任务时交 _ensure_colab_waiting_next_check 清理或维持；
+    - 全可用档位均处于 412 冷却时对齐最早冷却到期时刻，不被随机巡检窗拉长；
+    - 仍有未冷却可用档位时，immediate_if_ready=True 立即顺延（round(now)），否则按 Colab 秒级巡检区间排期。"""
     waiting = [
         x for x in (grab.get("tasks") or [])
         if x.get("status") == "waiting" and not FG.is_expired(x, now)
     ]
     if not waiting:
-        return FG.ensure_waiting_next_check(grab, now, rng=rng, force_recalc=force_recalc)
+        return _ensure_colab_waiting_next_check(grab, now, rng=rng, force_recalc=force_recalc)
     has_ready = False
     cool_untils: list[float] = []
     for t in waiting:
@@ -132,7 +150,7 @@ def _schedule_colab_next_check(
         nxt = round(now)
         grab["next_check_at"] = nxt
         return nxt
-    return FG.ensure_waiting_next_check(grab, now, rng=rng, force_recalc=force_recalc)
+    return _ensure_colab_waiting_next_check(grab, now, rng=rng, force_recalc=force_recalc)
 
 
 def _mark_refused_grab(att: dict[str, Any], task: dict[str, Any], ts: int) -> None:
@@ -810,7 +828,7 @@ def _tick_pool_dispatch_new_in_tx(
     cand["updated_at"] = ts
     cand["rev"] = int(cand.get("rev") or 0) + 1
     grab["last_check"] = {"t": ts, "dispatched": op_id, "tier": tier_i, "accel": chosen["accel"]}
-    grab["next_check_at"] = FG.next_random_check_at(now, grab["settings"], rng=rng)
+    grab["next_check_at"] = next_colab_random_check_at(now, grab["settings"], rng=rng)
     _queue_outbox_in_tx(
         grab,
         "new",
@@ -1854,11 +1872,8 @@ def update_colab_grab_settings(
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
         pstate, grab = _pool_grab(row)
-        if any(k in body for k in ("min_min", "max_min", "default_wait_h")):
-            try:
-                grab["settings"] = FG.validate_settings(dict(body), grab.get("settings") or GRAB_DEFAULT_SETTINGS)
-            except FG.GrabError as exc:
-                raise ColabPoolError(exc.code, str(exc)) from None
+        if any(k in body for k in ("min_s", "max_s", "min_min", "max_min", "default_wait_h")):
+            grab["settings"] = validate_colab_grab_settings(dict(body), grab.get("settings") or GRAB_DEFAULT_SETTINGS)
             grab["settings_rev"] = int(grab.get("settings_rev") or 0) + 1
             _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, rng=rng, force_recalc=True)
         if "targets" in body:

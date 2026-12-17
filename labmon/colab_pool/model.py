@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import random
 import re
 import secrets
 import sqlite3
@@ -729,10 +730,160 @@ GRAB_412_COOL_S = 30
 GRAB_429_BASE_S = 60.0
 GRAB_429_CAP_S = 900.0
 GRAB_MAX_TARGETS = 8
-GRAB_DEFAULT_SETTINGS: dict[str, int | None] = {
-    **FG.DEFAULT_SETTINGS,
+GRAB_MIN_INTERVAL_S = 30
+GRAB_MAX_INTERVAL_S = 3600
+# 4 位小数分钟投影（round(s / 60, 4)）往返换算为秒的最大理论舍入误差为 0.5e-4 * 60 = 0.003 秒
+_GRAB_MIN_ROUNDTRIP_TOL_S = 0.003 + 1e-9
+GRAB_DEFAULT_SETTINGS: dict[str, int | float | None] = {
+    "min_s": GRAB_MIN_INTERVAL_S,
+    "max_s": 300,
+    "min_min": 0.5,
+    "max_min": 5,
     "default_wait_h": None,
 }
+
+
+def _sec_to_min_val(sec: int) -> int | float:
+    return sec // 60 if sec % 60 == 0 else round(sec / 60, 4)
+
+
+def _fmt_interval_s(sec: int) -> str:
+    if sec < 60:
+        return f"{sec} 秒"
+    if sec % 60 == 0:
+        return f"{sec // 60} 分钟"
+    return f"{sec // 60} 分 {sec % 60} 秒"
+
+
+def _coerce_interval_s(raw: Mapping[str, Any], sec_key: str, min_key: str, default_s: int) -> int:
+    val_s = raw.get(sec_key)
+    if isinstance(val_s, (int, float)) and not isinstance(val_s, bool) and math.isfinite(float(val_s)) and float(val_s) > 0:
+        sec = round(float(val_s))
+    else:
+        val_m = raw.get(min_key)
+        if isinstance(val_m, (int, float)) and not isinstance(val_m, bool) and math.isfinite(float(val_m)) and float(val_m) > 0:
+            sec = round(float(val_m) * 60)
+        else:
+            sec = default_s
+    return max(GRAB_MIN_INTERVAL_S, min(GRAB_MAX_INTERVAL_S, sec))
+
+
+def normalize_colab_grab_settings(raw: object) -> dict[str, int | float | None]:
+    """Colab 池抢卡巡检配置唯一读规范化（权威整数秒 min_s/max_s + 兼容投影 min_min/max_min，兼容历史纯分钟落盘）。"""
+    m = raw if isinstance(raw, Mapping) else {}
+    min_s = _coerce_interval_s(m, "min_s", "min_min", cast(int, GRAB_DEFAULT_SETTINGS["min_s"]))
+    max_s = _coerce_interval_s(m, "max_s", "max_min", cast(int, GRAB_DEFAULT_SETTINGS["max_s"]))
+    if max_s < min_s:
+        max_s = min_s
+    raw_dw = m.get("default_wait_h", GRAB_DEFAULT_SETTINGS["default_wait_h"])
+    default_wait_h: int | None
+    if raw_dw is None or raw_dw == "" or isinstance(raw_dw, bool):
+        default_wait_h = None
+    elif isinstance(raw_dw, int) and FG.MIN_WAIT_H <= raw_dw <= FG.MAX_WAIT_H:
+        default_wait_h = raw_dw
+    elif isinstance(raw_dw, str) and raw_dw.strip().isdigit():
+        dw_n = int(raw_dw.strip())
+        default_wait_h = dw_n if FG.MIN_WAIT_H <= dw_n <= FG.MAX_WAIT_H else None
+    else:
+        default_wait_h = None
+    return {
+        "min_s": min_s,
+        "max_s": max_s,
+        "min_min": _sec_to_min_val(min_s),
+        "max_min": _sec_to_min_val(max_s),
+        "default_wait_h": default_wait_h,
+    }
+
+
+def _parse_colab_sec_strict(val: object, name: str) -> int:
+    if isinstance(val, bool) or val is None:
+        raise ColabPoolError(400, f"{name}须为 {GRAB_MIN_INTERVAL_S}–{GRAB_MAX_INTERVAL_S} 的整数秒")
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str) and val.strip().lstrip("+-").isdigit():
+        n = int(val.strip())
+    else:
+        raise ColabPoolError(400, f"{name}须为 {GRAB_MIN_INTERVAL_S}–{GRAB_MAX_INTERVAL_S} 的整数秒")
+    if n < GRAB_MIN_INTERVAL_S or n > GRAB_MAX_INTERVAL_S:
+        raise ColabPoolError(400, f"{name}须在 {GRAB_MIN_INTERVAL_S}–{GRAB_MAX_INTERVAL_S} 秒之间（收到 {n}）")
+    return n
+
+
+def _parse_colab_min_to_s_strict(val: object, name: str) -> int:
+    if isinstance(val, bool) or val is None:
+        raise ColabPoolError(400, f"{name}须为 0.5–60 之间的数字")
+    if isinstance(val, (int, float)):
+        f = float(val)
+    elif isinstance(val, str) and val.strip():
+        try:
+            f = float(val.strip())
+        except ValueError:
+            raise ColabPoolError(400, f"{name}须为 0.5–60 之间的数字") from None
+    else:
+        raise ColabPoolError(400, f"{name}须为 0.5–60 之间的数字")
+    if not math.isfinite(f):
+        raise ColabPoolError(400, f"{name}须为 0.5–60 之间的数字")
+    sec = round(f * 60)
+    if abs(f * 60 - sec) > _GRAB_MIN_ROUNDTRIP_TOL_S:
+        raise ColabPoolError(400, f"{name}换算后须精确到整数秒（收到 {val}）")
+    if sec < GRAB_MIN_INTERVAL_S or sec > GRAB_MAX_INTERVAL_S:
+        raise ColabPoolError(400, f"{name}须在 0.5–60 分钟（{GRAB_MIN_INTERVAL_S}–{GRAB_MAX_INTERVAL_S} 秒）之间（收到 {val}）")
+    return sec
+
+
+def _resolve_colab_interval_s(raw: Mapping[str, Any], sec_key: str, min_key: str, label: str, cur_s: int) -> int:
+    has_s, has_m = sec_key in raw, min_key in raw
+    if not has_s and not has_m:
+        return cur_s
+    sec_s = _parse_colab_sec_strict(raw[sec_key], f"{label}（秒）") if has_s else None
+    sec_m = _parse_colab_min_to_s_strict(raw[min_key], f"{label}（分钟）") if has_m else None
+    if sec_s is not None and sec_m is not None and sec_s != sec_m:
+        raise ColabPoolError(400, f"{label}同时传入的 {sec_key}（{sec_s} 秒）与 {min_key}（{sec_m} 秒）不一致")
+    return sec_s if sec_s is not None else cast(int, sec_m)
+
+
+def validate_colab_grab_settings(
+    raw: Mapping[str, Any],
+    current: Mapping[str, Any] | None = None,
+) -> dict[str, int | float | None]:
+    """Colab 池抢卡巡检配置唯一写校验（30s <= min_s <= max_s <= 3600s；同步兼容 min_min/max_min 与 default_wait_h）。"""
+    cur = normalize_colab_grab_settings(current)
+    min_s = _resolve_colab_interval_s(raw, "min_s", "min_min", "最短巡检间隔", cast(int, cur["min_s"]))
+    max_s = _resolve_colab_interval_s(raw, "max_s", "max_min", "最长巡检间隔", cast(int, cur["max_s"]))
+    if min_s > max_s:
+        raise ColabPoolError(400, f"最短巡检间隔（{_fmt_interval_s(min_s)}）不能大于最长巡检间隔（{_fmt_interval_s(max_s)}）")
+    if "default_wait_h" in raw:
+        dw = raw["default_wait_h"]
+        if dw is None or dw == "" or (not isinstance(dw, bool) and str(dw).strip() == "0"):
+            default_wait_h: int | None = None
+        else:
+            try:
+                default_wait_h = FG._parse_int_strict(dw, "默认守候时长（小时）", FG.MIN_WAIT_H, FG.MAX_WAIT_H)
+            except FG.GrabError as exc:
+                raise ColabPoolError(exc.code, str(exc)) from None
+    else:
+        default_wait_h = cast(int | None, cur.get("default_wait_h"))
+    return {
+        "min_s": min_s,
+        "max_s": max_s,
+        "min_min": _sec_to_min_val(min_s),
+        "max_min": _sec_to_min_val(max_s),
+        "default_wait_h": default_wait_h,
+    }
+
+
+def next_colab_random_check_at(
+    now: float,
+    settings: Mapping[str, Any],
+    *,
+    rng: random.Random | None = None,
+) -> int:
+    """按 Colab 池 [min_s, max_s] 秒级区间抽取下次随机巡检时刻（绝不被 SCM 1 分钟下限截断）。"""
+    norm = normalize_colab_grab_settings(settings)
+    lo = cast(int, norm["min_s"])
+    hi = max(lo, cast(int, norm["max_s"]))
+    gen = rng if rng is not None else random
+    return round(now + (lo if lo == hi else gen.uniform(lo, hi)))
 
 
 def managed_session_prefix(owner: str) -> str:
@@ -945,11 +1096,7 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st["settings_rev"] = int(raw.get("settings_rev") or 0)
     raw_set = raw.get("settings")
     if isinstance(raw_set, Mapping):
-        st["settings"] = {
-            "min_min": int(raw_set.get("min_min") or cast(int, GRAB_DEFAULT_SETTINGS["min_min"])),
-            "max_min": int(raw_set.get("max_min") or cast(int, GRAB_DEFAULT_SETTINGS["max_min"])),
-            "default_wait_h": raw_set.get("default_wait_h", GRAB_DEFAULT_SETTINGS["default_wait_h"]),
-        }
+        st["settings"] = normalize_colab_grab_settings(raw_set)
     st["lease_owner"] = raw.get("lease_owner")
     st["lease_frozen"] = bool(raw.get("lease_frozen"))
     st["control_gen"] = int(raw.get("control_gen") or 0)

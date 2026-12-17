@@ -823,6 +823,14 @@ export interface GrabSettings {
   default_wait_h: number | null;
 }
 
+export interface ColabGrabSettings {
+  min_s: number;
+  max_s: number;
+  min_min: number;
+  max_min: number;
+  default_wait_h: number | null;
+}
+
 export interface GrabTask {
   id: string;
   rev: number;

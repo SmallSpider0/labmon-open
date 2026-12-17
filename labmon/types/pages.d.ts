@@ -168,6 +168,13 @@ declare global {
   function colabInviteLockedBadges(st: any): Record<string, string>;
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;
+  function axisFmtSec(s: number): string;
+  function axisSecToMinStr(s: number): string;
+  function axisScaleToPct(val: number, stops: readonly number[]): number;
+  function axisPctToScale(pct: number, stops: readonly number[], snap?: number | ((v: number) => number)): number;
+  function axisStepVal(val: number, dir: number, stops: readonly number[], step?: number | ((v: number, d: number, big: boolean, key?: string) => number), big?: boolean, key?: string): number;
+  function renderAxisSlider(opts: Record<string, any>): string;
+  function bindAxisSlider(kind: string, handler: Record<string, any>): void;
   function canControlPoolJob(item: any, pool?: any): boolean;
   function canReadPoolJobLog(item: any): boolean;
   function colabLotsHtml(C: any, now: number): string;
