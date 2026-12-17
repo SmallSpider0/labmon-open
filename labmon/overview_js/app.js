@@ -131,11 +131,32 @@ function frameFit() {
   FIT = {f, doc, ro: new f.contentWindow.ResizeObserver(fit)};
   FIT.ro.observe(b); fit();
 }
+// 新建和子页整页重载时遮住空白画布。切回缓存的项目不重新遮挡。
+function frameBindLoad(f) {
+  let timer;
+  const show = () => {
+    clearTimeout(timer);
+    f.classList.remove("frame-loading");
+  };
+  const hide = () => {
+    f.classList.add("frame-loading");
+    timer = setTimeout(show, 2500);
+  };
+  hide();
+  f.addEventListener("error", show);
+  f.addEventListener("load", () => {
+    themeSyncFrame(f);
+    // 进入浏览器前进后退缓存时文档仍保留，恢复时不会再触发 load。
+    try { f.contentWindow?.addEventListener("pagehide", e => { if (!e.persisted) hide(); }); } catch (e) {}
+    try { frameFit(); } finally { show(); }
+  });
+}
 function syncFrameActive(activeFrame) {
   const frames = document.getElementById("frames");
   if (!frames) return;
   for (const x of frames.children) {
     const vis = x === activeFrame;
+    if (vis && x.hidden) themeSyncFrame(x);
     x.hidden = !vis;
     try { x.contentWindow?.setActive?.(vis); } catch (e) {}
   }
@@ -205,8 +226,8 @@ function render(how) {
     let f = frameEl(r.id);
     if (!f) {
       f = document.createElement("iframe");
+      frameBindLoad(f);
       f.src = `p/${encodeURIComponent(r.id)}/`; f.title = pname(r.id) || r.id; f.dataset.p = r.id;
-      f.addEventListener("load", frameFit);               // 载入（含页面自己刷新）后换了 document：重新量高
       frames.append(f);
     }
     const back = f.hidden || frames.hidden;

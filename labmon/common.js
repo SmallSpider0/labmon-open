@@ -5124,6 +5124,11 @@ function themeApplyMeta(eff) {
   } catch (e) {}
 }
 
+/** @param {HTMLIFrameElement} f */
+function themeSyncFrame(f) {
+  try { f.contentWindow?.themeSync?.(); } catch (e) {}
+}
+
 /**
  * 同步当前主题到根节点、theme-color、帮助内嵌 Shadow DOM、同源 iframe 与定时检查器。
  * @param {{now?: Date | number, prefersDark?: boolean, skipFrames?: boolean}} [opts]
@@ -5137,18 +5142,19 @@ function themeApply(opts) {
   if (root) {
     if (root.dataset) root.dataset.theme = eff;
     root.setAttribute?.("data-theme", eff);
-    if (root.style) root.style.colorScheme = eff;
+    if (root.style) {
+      root.style.colorScheme = eff;
+      root.style.backgroundColor = THEME_COLORS[eff];
+    }
   }
   themeApplyMeta(eff);
   if (typeof helpSyncDeepThemes === "function") {
     try { helpSyncDeepThemes(); } catch (e) {}
   }
   if (!opts?.skipFrames) {
-    try {
-      for (const f of document.querySelectorAll?.("#frames iframe") || []) {
-        /** @type {HTMLIFrameElement} */ (f).contentWindow?.themeSync?.();
-      }
-    } catch (e) {}
+    for (const f of document.querySelectorAll?.("#frames iframe") || []) {
+      themeSyncFrame(/** @type {HTMLIFrameElement} */ (f));
+    }
   }
   if (cfg.mode === "schedule" && !document.hidden) {
     if (!THEME_TICK) {

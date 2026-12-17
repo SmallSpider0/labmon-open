@@ -601,12 +601,15 @@ def refresh_access_token(
 
 
 def _callback_html(title: str, body: str, *, ok: bool) -> bytes:
-    color = "#15803d" if ok else "#b91c1c"
+    color, dark = ("#15803d", "#4cc38a") if ok else ("#b91c1c", "#ff6b6b")
     page = (
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
         f"<title>{html.escape(title)}</title>"
-        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#1f2937}"
-        f"h1{{font-size:20px;color:{color}}}p{{line-height:1.6;color:#4b5563}}</style></head>"
+        "<style>:root{color-scheme:light dark;background:#f4f5f7;color:#1f2937}"
+        "body{font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:64px auto;padding:0 20px}"
+        f"h1{{font-size:20px;color:{color}}}p{{line-height:1.6}}"
+        "@media (prefers-color-scheme: dark){:root{background:#121519;color:#e6e8ec}"
+        f"h1{{color:{dark}}}}}</style></head>"
         f"<body><h1>{html.escape(title)}</h1><p>{html.escape(body)}</p></body></html>"
     )
     return page.encode("utf-8")

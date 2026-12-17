@@ -309,7 +309,38 @@ module.exports = function register(ctx) {
     ok(run(C, `__fb.style.height`) === "", "离开项目页：iframe 交还 CSS 定高");
     run(C, `__fa.contentWindow.location.href = "about:blank"; FRAME = "proj-b"; frameFit()`);
     ok(run(C, `__fa.style.height`) === "", "iframe 还没载入（about:blank）不量，等 load");
-    has(ovHtml, `f.addEventListener("load", frameFit)`, "新建项目页 iframe 时须在 load 后重新量高");
+  });
+
+  t("mobile", "项目帧新建与重载先同步主题并量高，再显示，异常也能恢复", () => {
+    const C = ovCtx(OV, RR);
+    let timeout, hide;
+    C.setTimeout = (fn, ms) => { if (ms === 2500) timeout = fn; };
+    run(C, 'location.hash = "#/p/proj-b"; render(true)');
+    const f = el(C, "frames").children[0], loading = () => f.classList.contains("frame-loading");
+    ok(loading(), "新帧须先遮挡");
+    has(ovHtml, "#frames iframe.frame-loading { opacity: 0; pointer-events: none;", "加载中须隐藏且禁用点击");
+    const order = [];
+    f.contentWindow = {
+      themeSync() { order.push("主题" + loading()); },
+      addEventListener(type, fn) { if (type === "pagehide") hide = fn; },
+    };
+    C.frameFit = () => order.push("量高" + loading());
+    f.on.load[0]();
+    ok(order.join() === "主题true,量高true" && !loading(), "加载时须先同步、量高再显示");
+    hide({persisted: true});
+    ok(!loading(), "恢复前进后退缓存时不能等一个不会触发的 load");
+    f.hidden = true;
+    C.cachedFrame = f;
+    run(C, "syncFrameActive(cachedFrame)");
+    ok(!f.hidden && !loading() && order[2] === "主题false", "切回已加载项目须同步主题且不遮挡");
+    hide({persisted: false});
+    ok(loading(), "子文档重载须再次遮挡");
+    f.on.error[0]();
+    ok(!loading(), "出错须解除遮挡");
+    f.on.load[0]();
+    hide({persisted: false});
+    timeout();
+    ok(!loading(), "超时须解除遮挡");
   });
 
   // 嵌在窄屏工作台里的项目页：悬停提示按外层窗口里露出来的那段放，不放到屏幕外
