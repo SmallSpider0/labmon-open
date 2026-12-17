@@ -1132,11 +1132,11 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         import subprocess, sys
         from labmon import link as LK
         h_ssh = {"id": "ssh-log", "python": sys.executable, "worker_home": ""}
-        cmd_d, in_d = LK.build_ssh_ops_invocation(h_ssh, "job_log", {"root": str(shared_root), "jobs": "queues/alice.txt", "job": "b1"})
+        cmd_d, in_d = LK.build_ssh_ops_invocation(h_ssh, "job_log", {"root": str(shared_root), "jobs": "queues/alice.txt", "job": "b1"}, with_bundle=True)
         p_deny = subprocess.run(["bash", "-c", cmd_d], input=in_d, capture_output=True, text=True)
         self.assertNotEqual(p_deny.returncode, 0)
         self.assertEqual(json.loads(p_deny.stdout.strip())["code"], 403)
-        cmd_o, in_o = LK.build_ssh_ops_invocation(h_ssh, "job_log", {"root": str(shared_root), "jobs": "queues/alice.txt", "job": "a1"})
+        cmd_o, in_o = LK.build_ssh_ops_invocation(h_ssh, "job_log", {"root": str(shared_root), "jobs": "queues/alice.txt", "job": "a1"}, with_bundle=True)
         p_ok = subprocess.run(["bash", "-c", cmd_o], input=in_o, capture_output=True, text=True)
         self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
 

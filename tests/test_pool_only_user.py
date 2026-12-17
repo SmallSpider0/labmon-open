@@ -826,7 +826,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
                 "root": str(team_dir), "jobs": "q1.txt", "jobs_text": "", "env_text": "QUEUE_STATE=.s\nQUEUE_LOGS=.l\n",
                 "data_root": solo_dr, "user_root_prefix": tmpl_lower,
                 "user_fence": str(self.d / "ext_team" / "alice"), "user_fence_child": False,
-            },
+            }, with_bundle=True,
         )
         proc = subprocess.run(["bash", "-c", cmd_new], input=stdin_new, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

@@ -6,7 +6,7 @@
 - 操作不在 `caps.ops` 时统一调用 `caps.supports(caps, f"queue_ops:{op}")` 返回自然中文不支持原因，
   不再在各调用处手写报错；
 - SSH 与 Agent 两条通道的远端队列/日志操作严格走同一份 `labmon/worker/ops.py`：
-  - SSH 端优先加载目标机已部署且摘要匹配的 `<worker_home>/worker/ops.py`，未部署或版本旧时
+  - SSH 端优先加载目标机已部署且摘要匹配的 zipapp 或散装 worker 模块，未部署或版本旧时
     以看板同源 `worker/{pure,osutil,ops}.py` 压缩包经 stdin 在远端内存加载执行（绝不手写第二份源码，不写远端临时文件）；
   - Agent 端经白名单结构化指令 `agent.dispatch` 转发给目标机 `labmon_agent.py`，后者经 `_load_worker_ops` 加载同一模块；
 - 内网依赖归属收口到 `link.needs_lan` / `needs_lan(h)` / `ensure_lan(h)`：仅远程 SSH 主机需要内网，Agent 与 Push 不需要。
@@ -19,12 +19,14 @@ import inspect
 import json
 import re
 import shlex
+import subprocess
 import threading
+import time
 import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Callable, Protocol, TypedDict, Unpack, cast
 
 from . import caps as CP
 from . import lan as L
@@ -34,7 +36,7 @@ from .worker import osutil as WOS
 from .worker import pure as WP
 
 if TYPE_CHECKING:
-    # 沿 caps 已有的配置引用复用注入回调。只有默认的 workerctl.ssh 接收 timeout。
+    # 沿 caps 已有的配置引用复用注入回调。兼容只接收 stdin 的回调。
     _SSH = CP.CF.SshRunner
 
     class _FetchOptions(TypedDict, total=False):
@@ -48,6 +50,7 @@ if TYPE_CHECKING:
         ssh_fn: _SSH | None
 
     class _OpOptions(TypedDict, total=False):
+        clock: Callable[[], float]
         timeout: float | None
         need_primary: bool | None
         ssh_fn: _SSH | None
@@ -59,44 +62,56 @@ _PUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _READONLY_OPS = frozenset({"queue_ls", "queue_read_env", "job_log", "ping", "probe_now", "project_worker_state"})
 
 # 远端单源 worker/ops.py 引导脚本（Python 3.8+ 纯标准库，绝不包含任何队列业务实现）
-_SSH_OPS_BOOTSTRAP = (
-    "import base64,hashlib,importlib.util,json,os,sys,types,zlib\n"
-    "req=json.loads(sys.stdin.read())\n"
-    "wh=os.path.expanduser(req.get('wh') or '')\n"
-    "sha=req.get('sha') or ''\n"
-    "ops=None\n"
-    "if wh:\n"
-    " wd=os.path.join(wh,'worker')\n"
-    " fs=[os.path.join(wd,n+'.py') for n in ('pure','osutil','ops')]\n"
-    " if all(os.path.isfile(p) for p in fs):\n"
-    "  try:\n"
-    "   h=hashlib.sha256()\n"
-    "   for p in fs:\n"
-    "    with open(p,'rb') as fh:h.update(fh.read())\n"
-    "   if h.hexdigest()[:16]==sha:\n"
-    "    pkg=types.ModuleType('_lm_ops_pkg');pkg.__path__=[wd];sys.modules['_lm_ops_pkg']=pkg\n"
-    "    for nm,fp in zip(('pure','osutil','ops'),fs):\n"
-    "     sp=importlib.util.spec_from_file_location('_lm_ops_pkg.'+nm,fp)\n"
-    "     m=importlib.util.module_from_spec(sp);sys.modules['_lm_ops_pkg.'+nm]=m\n"
-    "     sp.loader.exec_module(m);setattr(pkg,nm,m)\n"
-    "    ops=sys.modules['_lm_ops_pkg.ops']\n"
-    "  except Exception:ops=None\n"
-    "if ops is None:\n"
-    " srcs=json.loads(zlib.decompress(base64.b64decode(req['bundle'])).decode('utf-8'))\n"
-    " pkg=types.ModuleType('_lm_ops_pkg');pkg.__path__=[];sys.modules['_lm_ops_pkg']=pkg\n"
-    " for nm in ('pure','osutil','ops'):\n"
-    "  m=types.ModuleType('_lm_ops_pkg.'+nm);m.__package__='_lm_ops_pkg'\n"
-    "  sys.modules['_lm_ops_pkg.'+nm]=m\n"
-    "  exec(compile(srcs[nm],'<labmon-worker-%s>'%nm,'exec'),m.__dict__)\n"
-    "  setattr(pkg,nm,m)\n"
-    " ops=sys.modules['_lm_ops_pkg.ops']\n"
-    "res=ops.run_op(req['op'],req.get('spec') or {},allow_shared=bool(req.get('allow_shared',True)))\n"
-    "print(json.dumps(res,ensure_ascii=False))\n"
-    "sys.exit(0 if res.get('ok') else 2)\n"
-)
+_SSH_OPS_BOOTSTRAP = """
+import hashlib,json,os,sys,types,zipimport
+req=json.load(sys.stdin)
+wh=os.path.expanduser(req.get('wh') or '')
+names=('pure','osutil','ops')
+pkg=types.ModuleType('worker')
+sys.modules['worker']=pkg
+pkg.__path__=[]
+if 'bundle' in req:
+    import base64,zlib
+    srcs=json.loads(zlib.decompress(base64.b64decode(req['bundle'])))
+    for nm in names:
+        m=types.ModuleType('worker.'+nm)
+        m.__package__='worker'
+        sys.modules[m.__name__]=m
+        exec(compile(srcs[nm],'<labmon-worker-%s>'%nm,'exec'),m.__dict__)
+        setattr(pkg,nm,m)
+else:
+    def deployed():
+        if not wh:
+            return
+        archive=os.path.join(wh,'labmon_worker.py')
+        wd=os.path.join(wh,'worker')
+        for path in (archive,wd):
+            try:
+                z=zipimport.zipimporter(path) if path==archive else None
+                h=hashlib.sha256()
+                for name in names:
+                    if z:
+                        h.update(z.get_data('worker/'+name+'.py'))
+                    else:
+                        with open(os.path.join(wd,name+'.py'),'rb') as f:
+                            h.update(f.read())
+                if h.hexdigest()[:16] in (req['sha'],req['packed_sha']):
+                    return os.path.join(path,'worker') if z else wd
+            except (OSError,ImportError):
+                continue
+    path=deployed()
+    if not path:
+        print(json.dumps({'need_bundle':True}))
+        sys.exit(0)
+    pkg.__path__=[path]
+    import worker.ops
+res=pkg.ops.run_op(req['op'],req.get('spec') or {},allow_shared=req.get('allow_shared',True))
+print(json.dumps(res,ensure_ascii=False))
+sys.exit(0 if res.get('ok') else 2)
+"""
 
 _BUNDLE_LOCK = threading.Lock()
-_BUNDLE_CACHE: tuple[tuple[tuple[int, int, int] | None, ...], str, str] | None = None
+_BUNDLE_CACHE: tuple[tuple[tuple[int, int, int] | None, ...], str, str, str] | None = None
 
 
 def _mod_source_bytes(mod: ModuleType) -> bytes:
@@ -106,14 +121,14 @@ def _mod_source_bytes(mod: ModuleType) -> bytes:
     return inspect.getsource(mod).encode("utf-8")
 
 
-def _ops_source_bundle() -> tuple[str, str]:
+def _ops_source_bundle() -> tuple[str, str, str]:
     """按文件签名进程内缓存同源 worker/{pure,osutil,ops}.py 压缩载荷与 16 位 SHA-256 摘要。"""
     global _BUNDLE_CACHE
     mods = (WP, WOS, WOPS)
     sig = tuple(WP.file_sig(getattr(m, "__file__", "") or "") for m in mods)
     with _BUNDLE_LOCK:
         if _BUNDLE_CACHE is not None and _BUNDLE_CACHE[0] == sig:
-            return _BUNDLE_CACHE[1], _BUNDLE_CACHE[2]
+            return _BUNDLE_CACHE[1:]
     raw_bytes = [_mod_source_bytes(m) for m in mods]
     h = hashlib.sha256()
     for b in raw_bytes:
@@ -123,12 +138,15 @@ def _ops_source_bundle() -> tuple[str, str]:
         nm: b.decode("utf-8")
         for nm, b in zip(("pure", "osutil", "ops"), raw_bytes)
     }
+    # zipapp 打包会精简源码，解包后的散装文件也可能是这一版。
+    from .workerctl import _strip_py_source
+    packed_sha = hashlib.sha256("".join(_strip_py_source(src) for src in srcs.values()).encode("utf-8")).hexdigest()[:16]
     packed = base64.b64encode(
         zlib.compress(json.dumps(srcs, ensure_ascii=False).encode("utf-8"), 6)
     ).decode("ascii")
     with _BUNDLE_LOCK:
-        _BUNDLE_CACHE = (sig, sha, packed)
-    return sha, packed
+        _BUNDLE_CACHE = (sig, sha, packed_sha, packed)
+    return sha, packed_sha, packed
 
 
 def build_ssh_ops_invocation(
@@ -137,23 +155,37 @@ def build_ssh_ops_invocation(
     spec: dict | None = None,
     *,
     allow_shared: bool = True,
+    with_bundle: bool = False,
 ) -> tuple[str, str]:
     """构造单次 SSH 执行 worker/ops.py 的 (远端命令, stdin JSON 载荷)。"""
-    sha, bundle = _ops_source_bundle()
+    sha, packed_sha, bundle = _ops_source_bundle()
     py = str(host.get("python") or "python3")
-    cmd = f"{shlex.quote(py)} -c {shlex.quote(_SSH_OPS_BOOTSTRAP)}"
+    cmd = f"{shlex.quote(py)} -B -c {shlex.quote(_SSH_OPS_BOOTSTRAP)}"
     payload = json.dumps(
         {
             "op": op,
             "spec": spec or {},
             "wh": host.get("worker_home") or "",
             "sha": sha,
-            "bundle": bundle,
+            "packed_sha": packed_sha,
+            **({"bundle": bundle} if with_bundle else {}),
             "allow_shared": bool(allow_shared),
         },
         ensure_ascii=False,
     )
     return cmd, payload
+
+
+def _ssh_reply(out: str) -> dict | None:
+    for line in reversed(out.splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and ("ok" in data or "error" in data or data == {"need_bundle": True}):
+                return data
+    return None
 
 
 class LinkError(Exception):
@@ -273,30 +305,41 @@ class SSHLink(Link):
             return True, ""
         return False, (out or "").strip() or f"SSH 写入控制文件失败（退出码 {rc}）"
 
-    def op(self, name: str, payload: dict | None = None, *, timeout: float | None = None, ssh_fn: _SSH | None = None, **_kw: object) -> dict:
+    def op(self, name: str, payload: dict | None = None, *, timeout: float | None = None, ssh_fn: _SSH | None = None,
+           clock: Callable[[], float] = time.monotonic, **_kw: object) -> dict:
         self._require_op(name)
         spec = payload or {}
+        from . import workerctl as W
+        limit = 30.0 if timeout is None else timeout
         if name in WOPS.OPS_NAMES:
-            from . import workerctl as W
-            cmd, stdin_data = build_ssh_ops_invocation(self.host, name, spec, allow_shared=True)
+            deadline = clock() + limit
+            # 注入的旧夹具只接收 stdin，支持 timeout 的回调也要传递剩余时间。
             run = ssh_fn or W.ssh
-            if ssh_fn is None and timeout is not None:
-                rc, out = cast("_TimedSSH", run)(self.host, cmd, stdin=stdin_data, timeout=timeout)
-            else:
-                rc, out = run(self.host, cmd, stdin=stdin_data)
-            if rc == 255:
-                raise LinkTransportError(f"{self.host.get('id')}：{(out or '').strip() or 'SSH 连接失败'}")
-            parsed = None
-            for ln in reversed((out or "").splitlines()):
-                ln = ln.strip()
-                if ln.startswith("{"):
-                    try:
-                        d = json.loads(ln)
-                        if isinstance(d, dict) and ("ok" in d or "error" in d):
-                            parsed = d
-                            break
-                    except ValueError:
-                        pass
+            timed = ssh_fn is None or any(
+                p.name == "timeout" or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in inspect.signature(run).parameters.values()
+            )
+            for retry in (False, True):
+                cmd, stdin_data = build_ssh_ops_invocation(self.host, name, spec, with_bundle=retry)
+                remaining = deadline - clock()
+                try:
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(name, 0)
+                    if timed:
+                        rc, out = cast("_TimedSSH", run)(self.host, cmd, stdin=stdin_data, timeout=remaining)
+                    else:
+                        rc, out = run(self.host, cmd, stdin=stdin_data)
+                except subprocess.TimeoutExpired as e:
+                    msg = f"{self.host.get('id')}：SSH 操作超时"
+                    if name in _READONLY_OPS:
+                        raise LinkTransportError(msg) from e
+                    raise LinkError(504, msg + "，请先核对清单", maybe=True) from e
+                if rc == 255:
+                    raise LinkTransportError(f"{self.host.get('id')}：{(out or '').strip() or 'SSH 连接失败'}")
+                parsed = _ssh_reply(out)
+                # 仅在远端明确尚未执行业务时补传，禁止重放结果不明的写入。
+                if retry or rc or parsed != {"need_bundle": True}:
+                    break
             if parsed is not None:
                 if parsed.get("ok"):
                     return parsed
@@ -304,14 +347,13 @@ class SSHLink(Link):
                 raise LinkError(code, str(parsed.get("error") or (out or "").strip() or f"远端执行失败（退出码 {rc}）"))
             raise LinkError(502, f"远端执行失败（{self.host.get('id')}，退出码 {rc}）：{(out or '').strip()[:300]}")
 
-        from . import workerctl as W
         hid = str(self.host.get("id") or "")
         if name == "clear_stopped":
             ok, msg = W.clear_stopped(
                 hid,
                 home=spec.get("worker_home") or self.host.get("worker_home"),
                 target=self.host,
-                ssh_fn=ssh_fn,
+                ssh_fn=ssh_fn, timeout=15.0 if timeout is None else limit,
             )
             return {"ok": ok, "rc": 0 if ok else 1, "out": msg, **({} if ok else {"error": msg})}
         if name == "clear_overrides":
@@ -321,7 +363,7 @@ class SSHLink(Link):
                 borrow_only=bool(spec.get("borrow_only")),
                 clear_queues=spec.get("clear_queues"),
                 target=self.host,
-                ssh_fn=ssh_fn,
+                ssh_fn=ssh_fn, timeout=limit,
             )
             return {"ok": ok, "rc": 0 if ok else 1, "out": msg, **({} if ok else {"error": msg})}
         if name == "reset_hist":
@@ -331,7 +373,7 @@ class SSHLink(Link):
                 tag=spec.get("tag"),
                 name=spec.get("name"),
                 all_tags=bool(spec.get("all_tags")),
-                ssh_fn=ssh_fn,
+                ssh_fn=ssh_fn, timeout=limit,
             )
             r0 = rs[0] if rs else {"rc": 1, "out": "重置失败"}
             return {"ok": r0.get("rc") == 0, "rc": int(r0.get("rc", 1)), "out": r0.get("out") or "", "data": r0}
@@ -341,7 +383,7 @@ class SSHLink(Link):
                 str(spec.get("kind") or ""),
                 spec.get("target"),
                 [hid],
-                until=spec.get("until"),
+                timeout=limit, until=spec.get("until"),
                 now=bool(spec.get("now")),
                 at=spec.get("at"),
                 keep=spec.get("keep"),
@@ -353,13 +395,14 @@ class SSHLink(Link):
             r0 = rs[0] if rs else {"rc": 1, "out": "下发失败"}
             return {"ok": r0.get("rc") == 0, "rc": int(r0.get("rc", 1)), "out": r0.get("out") or ""}
         if name == "project_init":
-            rc, out = W.project_init(hid, spec.get("name"), who=spec.get("who"))
+            rc, out = W.project_init(hid, spec.get("name"), who=spec.get("who"), timeout=limit)
             return {"ok": rc == 0, "rc": rc, "out": out}
         if name in ("worker_start", "worker_stop", "worker_cmd"):
             sub = "start" if name == "worker_start" else ("stop" if name == "worker_stop" else str(spec.get("sub") or "status"))
             opts = dict(spec.get("opts") or {})
             if name == "worker_start" and "deploy" in spec:
                 opts["deploy"] = spec["deploy"]
+            opts["timeout"] = limit
             rc, out = W.run_out(sub, hid, list(spec.get("args") or []), gpus=spec.get("gpus"), **opts)
             return {"ok": rc == 0, "rc": rc, "out": out}
         raise UnsupportedOpError(name, f"SSHLink 尚未直接封装操作 {name}")
