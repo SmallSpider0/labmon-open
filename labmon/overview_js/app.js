@@ -778,6 +778,13 @@ document.addEventListener("click", e => {
     });
     return;
   }
+  const phd = e.target.closest?.("[data-personal-hint-dismiss]");
+  if (phd) {
+    dismissPersonalHostHint();
+    phd.closest?.("[data-personal-host-hint]")?.remove?.();
+    render(false);
+    return;
+  }
   const wp = e.target.closest?.("[data-wp]");
   if (wp && FWIZ) { FWIZ = {...FWIZ, person: wp.dataset.wp, err: null}; wizPreview(); return; }
   const ws = e.target.closest?.("[data-ws]");
