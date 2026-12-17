@@ -4083,6 +4083,8 @@ class PoolSeriesTest(SmallTest):
         DB.keep_usage("h1", u_rows, t=now)
         runs = [{"project": "p-alice", "name": "j_run", "t0": now - 1800, "gpus": ["G1-0"], "cards": 1.0, "use": {"cpu_s": 3600.0}}]
         snap = self._mk_snap(now, running=runs)
+        # 无超额时仍与累计量一致，给同时在跑的三卡任务留足容量。
+        snap["hosts"][0]["status"]["info"]["gpus"].append({"i": 2, "uuid": "G1-2"})
         um = {"boss": {"role": "admin"}, "alice": {"role": "user", "fleet_person": "Alice"}, "bob": {"role": "user", "fleet_person": "Bob"}}
         owners = {"p-alice": "alice", "p-bob": "bob"}
         with mock.patch.object(U, "_read", return_value={"users": um}), \
@@ -4112,6 +4114,147 @@ class PoolSeriesTest(SmallTest):
         raw_u = json.dumps(usr, ensure_ascii=False)
         for secret in ("Bob", "bob", "p-bob", "p-alice"):
             self.assertNotIn(secret, raw_u)
+
+    def _usage_views(self, snap):
+        users = {k: {"role": "user", "fleet_person": k.upper()} for k in ("alice", "bob", "c", "d")}
+        cfg = {**CF.pools()["p1"], "members": ["alice", "bob"]}
+        with mock.patch.object(U, "_read", return_value={"users": users}), \
+                mock.patch.object(U, "owner_of", side_effect=lambda p, *_: p.removeprefix("p-")), \
+                mock.patch.object(CF, "pools", return_value={"p1": cfg}):
+            adm = P.pool_series("p1", snap, range_key="24h", is_admin=True, pcfg=cfg)
+            self.assertEqual(adm, P.pool_series("p1", snap, range_key="24h", is_admin=True))
+            usr = U.view_pool_series(U.Ident("alice", "user", frozenset({"read"}), "session", ""), snap, "p1",
+                                     acc=U.Access({"p-alice"}, set(), {"h1", "h2"}))
+        return {m["key"]: m for m in adm["usage"]["members"]}, usr["usage"]
+
+    def test_four_cards_shared_by_uuid_and_slot(self):
+        from labmon import overview
+        _, sd = self._setup_pool_env()
+        now = 1795200000
+        # 换过容器，旧 UUID 的落库序号仍与在跑卡一致。峰值显存不参与分配。
+        overview._keep_usage(sd, "h1", [
+            {"project": "p-alice", "name": "a", "t0": now - 600, "t1": now, "cards": 1,
+             "gpus": ["old"], "vram_peak": 900},
+            {"project": "p-d", "name": "two", "t0": now - 600, "t1": now, "cards": 2,
+             "gpus": ["G1-1", "G1-2"]},
+        ], now, {"old": 0, "G1-1": 1, "G1-2": 2})
+        snap = self._mk_snap(now, running=[
+            {"project": "p-" + k, "name": k, "t0": now - 600, "gpus": ["G1-0"], "use": {"vram_peak": 50}}
+            for k in ("bob", "c")])
+        snap["hosts"][0]["status"]["info"]["gpus"].append({"i": 2, "uuid": "G1-2"})
+        snap["hosts"][1]["status"]["running"] = [
+            {"project": "p-d", "name": "single", "t0": now - 600, "gpus": ["G2-0"]}]
+        adm, usr = self._usage_views(snap)
+        self.assertEqual(sorted(m["gpu"][-1] for m in adm.values()), [0.3, 0.3, 0.4, 3.0])
+        for col in zip(*(m["gpu"] for m in adm.values())):
+            self.assertLessEqual(sum(col), 4)
+        self.assertEqual(usr["mine"]["gpu"][-1] + usr["others"]["gpu"][-1], 4)
+        self.assertEqual(len(usr["members"]), 1)
+        mine = usr["mine"]["gpu"][-1]
+        peer = usr["members"][0]["gpu"][-1]
+        rest = round(usr["others"]["gpu"][-1] - peer, 1)
+        self.assertIn(rest, (3.3, 3.4))
+        self.assertEqual(sum(round(x * 10) for x in (mine, peer, rest)), 40)
+
+    def test_suspended_usage_matches_totals(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000
+        done = {"p": "p-alice", "n": "a", "s": now - 3600, "t": now, "cards": 1, "gi": [0], "sus": 1800}
+        live = {"project": "p-bob", "name": "b", "t0": now - 3600, "cards": 1,
+                "gpus": ["G1-1"], "sus_s": 1800, "suspended": True}
+        DB.keep_usage("h1", [done], t=now)
+        snap = self._mk_snap(now, running=[live])
+        adm, _ = self._usage_views(snap)
+        for key, totals in (("alice", DB.usage_row_totals(done)),
+                            ("bob", DB.running_job_totals(live, {}, now))):
+            with self.subTest(key=key):
+                self.assertEqual(sum(r[2] for r in totals), 0.5)
+                self.assertEqual(adm[key]["gpu_h"], 0.5)
+                self.assertEqual(adm[key]["gpu"][-6:], [0.5] * 6)
+
+        # 同卡叠加一张整卡，按 1:2 分摊，逐桶均不超过一张。
+        snap["hosts"][0]["status"]["running"].append(
+            {"project": "p-c", "name": "c", "t0": now - 3600, "cards": 1, "gpus": ["G1-0"]})
+        adm, _ = self._usage_views(snap)
+        self.assertEqual((adm["alice"]["gpu_h"], adm["c"]["gpu_h"]), (0.33, 0.67))
+        for a, c in zip(adm["alice"]["gpu"], adm["c"]["gpu"]):
+            self.assertLessEqual(a + c, 1)
+
+    def test_suspended_usage_without_slots_and_release_tail(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000
+        # 缺卡号时仍按有效时长折算，显式 min 优先，不再扣 sus。
+        done = {"s": now - 3600, "t": now, "min": 30, "sus": 600, "ngpu": 1}
+        DB.keep_usage("h1", [
+            dict(done, p="p-alice", n="a", cards=1),
+            dict(done, p="p-bob", n="b", v_tail=30),
+        ], t=now)
+        live = {"t0": now - 3600, "use": {"sus_s": 1800}, "gpu_n": 1}
+        snap = self._mk_snap(now, running=[
+            dict(live, project="p-c", name="c", cards=1, vrel=now - 1800),
+            dict(live, project="p-d", name="d"),
+        ])
+        adm, _ = self._usage_views(snap)
+        for key in ("alice", "bob", "c", "d"):
+            with self.subTest(key=key):
+                released = key in ("bob", "c")
+                self.assertEqual(adm[key]["gpu_h"], 0.25 if released else 0.5)
+                self.assertEqual(adm[key]["gpu"][-6:], [0.5] * 3 + [0 if released else 0.5] * 3)
+
+    def test_release_tail_and_cpu(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000
+        DB.keep_usage("h1", [
+            {"p": "p-alice", "n": "a", "s": now - 1200, "t": now, "gi": [0], "v_tail": 10, "cores_mean": 1.23},
+            {"p": "p-bob", "n": "b", "s": now - 1200, "t": now, "gi": [1], "v_tail": 10, "v_back": 1},
+        ], t=now)
+        snap = self._mk_snap(now, running=[
+            {"project": "p-c", "name": "c", "t0": now - 600, "gpus": ["G1-0"], "vrel": now - 300},
+            {"project": "p-d", "name": "d", "t0": now - 300, "gpus": ["G1-0"], "cards": 0.4}])
+        adm, _ = self._usage_views(snap)
+        self.assertEqual(adm["alice"]["gpu"][-2:], [1, 0])
+        self.assertEqual(adm["alice"]["cpu"][-2:], [1.23, 1.23])
+        self.assertEqual(adm["bob"]["gpu"][-2:], [1, 1])
+        self.assertEqual(adm["c"]["gpu"][-1], 0.5)
+        self.assertEqual(adm["d"]["gpu"][-1], 0.2)
+
+    def test_partial_overlap_and_missing_slots(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000
+        DB.keep_usage("h1", [
+            {"p": "p-alice", "n": "a", "s": now - 1200, "t": now, "gi": [0], "conc": 2},
+            {"p": "p-bob", "n": "b", "s": now - 960, "t": now - 600, "g": ["G1-0"], "cards": 1},
+            {"p": "p-c", "n": "c", "s": now - 600, "t": now - 300, "cards": 2},
+        ], t=now)
+        adm, usr = self._usage_views(self._mk_snap(now))
+        # 前桶六分钟同卡 1:2，后桶半程整机兜底缩放至 2 卡，剩余半程独跑半卡。
+        self.assertEqual(adm["alice"]["gpu"][-2], 0.4)
+        self.assertEqual(adm["bob"]["gpu"][-2], 0.4)
+        self.assertEqual(adm["c"]["gpu"][-1], 0.8)
+        self.assertEqual(adm["c"]["gpu_h"], 0.13)
+        self.assertEqual(usr["others"]["gpu"][-2:], [0.4, 0.8])
+
+    def test_offline_capacity_and_admin_grouping(self):
+        from labmon import store as DB
+        self._setup_pool_env()
+        now = 1795200000
+        DB.keep_usage("h1", [
+            {"p": f"p-m{i}", "n": f"j{i}", "s": now - 600, "t": now, "cards": 1}
+            for i in range(8)
+        ], t=now)
+        snap = self._mk_snap(now, h1_ser=[{"t": now - 60, "gpu": [[0, 1], [0, 1]]}])
+        snap["hosts"][0]["status"] = None
+        snap["pool"]["pools"][0]["hosts"][0]["gpus"] = 0
+        adm, usr = self._usage_views(snap)
+        self.assertTrue(adm["__others__"]["other"])
+        self.assertEqual(adm["__others__"]["gpu"][-1], 0.5)
+        self.assertEqual(sum(round(m["gpu"][-1] * 10) for m in adm.values()), 20)
+        self.assertEqual(usr["others"]["gpu"][-1], 2)
+        self.assertEqual(usr["members"], [])
 
     def test_snapshot_fallback(self):
         self._setup_pool_env()
