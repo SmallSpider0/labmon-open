@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import posixpath
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Collection, cast
 
@@ -30,6 +31,8 @@ from .worker.keepalive import ka_card_stuck, ka_reclaim_vram
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, _fin, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pick_share, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
 
 if TYPE_CHECKING:
+    _GpuSegment = tuple[float, float, str, float]  # 起止秒、成员键、等效卡数
+    _UsageBucket = tuple[str, list[float], list[float]]  # 显示名、卡秒、核秒
     _Scope = Callable[[str], dict]
     _Stop = Callable[[dict, str], tuple[int, str]]
     _Hosts = dict[str, dict]
@@ -1814,13 +1817,14 @@ def _norm_weight_num(w: float) -> int | float:
     return int(round(w)) if abs(w - round(w)) < 1e-9 else round(w, 3)
 
 
-def _alloc_rounded_gpus(raw_map: dict[str, float]) -> dict[str, float]:
-    """将多人同卡精确浮点占卡按 0.01 卡最大余额法舍入，保证总和恒等物理占卡数、绝不突破物理卡总数。"""
-    tot_units = int(round(sum(max(0.0, v) for v in raw_map.values()) * 100.0))
+def _alloc_rounded_gpus(raw_map: dict[str, float], *, decimals: int = 2) -> dict[str, float]:
+    """按最大余额法分配已封顶的占卡合计，实时份额保留两位，历史曲线保留一位。"""
+    scale = 10 ** decimals
+    tot_units = round(math.fsum(max(0.0, v) for v in raw_map.values()) * scale)
     floors: dict[str, int] = {}
     rems: list[tuple[float, str]] = []
     for k, v in raw_map.items():
-        scaled = max(0.0, v) * 100.0
+        scaled = max(0.0, v) * scale
         fl = int(math.floor(scaled + 1e-9))
         floors[k] = fl
         rems.append((scaled - fl, k))
@@ -1834,7 +1838,7 @@ def _alloc_rounded_gpus(raw_map: dict[str, float]) -> dict[str, float]:
         for _, k in rems[:-rem_units]:
             if floors[k] > 0:
                 floors[k] -= 1
-    return {k: round(u / 100.0, 2) for k, u in floors.items()}
+    return {k: round(u / scale, decimals) for k, u in floors.items()}
 
 
 def _attach_pool_fair_ranks(
@@ -3007,7 +3011,7 @@ def _aggregate_pool_metrics(
     bucket_s: int,
     n_buckets: int,
     ts_list: list[int],
-) -> tuple[dict, dict, int]:
+) -> tuple[dict, dict, int, dict[str, int]]:
     """聚合池内成员主机 4 维实测历史曲线（先单机单桶平均、再跨机汇总，空桶用 None 断线不伪造 0）。"""
     # 按桶累计：每桶记录各主机聚合结果，避免不同主机采样密度差异造成加权偏斜
     gpu_card_vals: list[list[float]] = [[] for _ in range(n_buckets)]
@@ -3022,6 +3026,7 @@ def _aggregate_pool_metrics(
     mem_tot_sum: list[float] = [0.0] * n_buckets
     mem_has: list[bool] = [False] * n_buckets
     hosts_seen: list[set[str]] = [set() for _ in range(n_buckets)]
+    sampled_cards: dict[str, int] = {}
     end_limit = min(float(start_ts + n_buckets * bucket_s), now_cap)
 
     for hid in host_ids:
@@ -3053,6 +3058,7 @@ def _aggregate_pool_metrics(
             for r in brows:
                 gs = r.get("gpu")
                 if isinstance(gs, list) and gs:
+                    sampled_cards[hid] = len(gs)
                     ru, rt = 0.0, 0.0
                     has_vt = False
                     for pos, g in enumerate(gs):
@@ -3210,49 +3216,72 @@ def _aggregate_pool_metrics(
             "peak_ts": m_pk_ts,
         },
     }
-    return metrics, summary_obj, covered
+    return metrics, summary_obj, covered, sampled_cards
 
 
-def _overlap_add(
-    gpu_arr: list[float],
-    cpu_arr: list[float],
-    seg_s: float,
-    seg_e: float,
-    card_rate: float,
-    core_rate: float,
-    start_ts: int,
-    bucket_s: int,
-    n_buckets: int,
-    now_cap: float,
-) -> None:
-    """将单段任务 [seg_s, seg_e] 按重叠秒数精准切分并累加进各时间桶的 (卡·秒, 核·秒)。"""
-    lo = max(float(start_ts), seg_s)
-    hi = min(now_cap, seg_e)
-    if hi <= lo:
-        return
-    i0 = max(0, int((lo - start_ts) // bucket_s))
-    i1 = min(n_buckets - 1, int((hi - start_ts - 1e-9) // bucket_s))
-    for i in range(i0, i1 + 1):
-        b0 = float(start_ts + i * bucket_s)
-        b1 = b0 + bucket_s
-        ov = min(hi, b1) - max(lo, b0)
-        if ov > 0.0:
-            if card_rate > 0.0:
-                gpu_arr[i] += card_rate * ov
-            if core_rate > 0.0:
-                cpu_arr[i] += core_rate * ov
+def _overlap_add(arr: list[float], lo: float, hi: float, rate: float, start_ts: int, bucket_s: int) -> None:
+    """将窗口内单段占用按重叠秒数切分，累计卡秒或核秒。"""
+    for i in range(int((lo - start_ts) // bucket_s), math.ceil((hi - start_ts) / bucket_s)):
+        b0 = start_ts + i * bucket_s
+        arr[i] += rate * (min(hi, b0 + bucket_s) - max(lo, b0))
 
 
-def _pack_usage_series(gpu_s: list[float], cpu_s: list[float], eff_s: list[float]) -> dict:
-    n = len(eff_s)
-    gpu_avg = [round(gpu_s[i] / eff_s[i], 2) if eff_s[i] > 0.0 and gpu_s[i] > 0.0 else 0.0 for i in range(n)]
-    cpu_avg = [round(cpu_s[i] / eff_s[i], 2) if eff_s[i] > 0.0 and cpu_s[i] > 0.0 else 0.0 for i in range(n)]
+def _pool_host_gpu_meta(host: dict, fallback_count: int) -> tuple[dict[str, int], int]:
+    """优先读当前物理卡，离线时依次取池摘要、窗口内最近的卡列表。"""
+    info = (host.get("status") or {}).get("info") or {}
+    gpus = info.get("gpus")
+    if isinstance(gpus, list):
+        return {g["uuid"]: g.get("i", i) for i, g in enumerate(gpus) if g.get("uuid")}, len(gpus)
+    return {}, fallback_count
+
+
+def _sweep_gpu_segments(segments: list[_GpuSegment], cap: int) -> Iterator[_GpuSegment]:
+    """按事件切开重叠区间。同卡超额按基础占比分摊，缺卡号时复用同一扫描封顶整机。"""
+    events = [(t, entering, i) for i, (lo, hi, _, _) in enumerate(segments)
+              for t, entering in ((lo, True), (hi, False))]
+    active: dict[int, tuple[str, float]] = {}
+    prev = 0.0
+    for t, entering, i in sorted(events):
+        if t > prev and active:
+            total = math.fsum(rate for _, rate in active.values())
+            scale = cap / total if total > cap else 1.0
+            for key, rate in active.values():
+                yield prev, t, key, rate * scale
+        if entering:
+            active[i] = segments[i][2], segments[i][3]
+        else:
+            del active[i]
+        prev = t
+
+
+def _host_gpu_segments(slots: dict[int | str | None, list[_GpuSegment]], cap: int) -> Iterator[_GpuSegment]:
+    """卡槽明确时直接逐卡积分；整机占位或新旧卡号混用时再按主机容量分摊。"""
+    mapped = (seg for slot, rows in slots.items() if slot is not None for seg in _sweep_gpu_segments(rows, 1))
+    if None in slots or len(slots) > cap:
+        yield from _sweep_gpu_segments([*mapped, *slots.get(None, [])], cap)
+    else:
+        yield from mapped
+
+
+def _pack_usage_series(gpu_s: list[float], cpu_s: list[float], eff_s: list[float], gpu: list[float]) -> dict:
+    """累计量用未舍入的积分，CPU 保留原有精度。"""
     return {
         "gpu_h": round(sum(gpu_s) / 3600.0, 2),
         "cpu_h": round(sum(cpu_s) / 3600.0, 2),
-        "gpu": gpu_avg,
-        "cpu": cpu_avg,
+        "gpu": gpu,
+        "cpu": [round(v / dt, 2) if dt else 0.0 for v, dt in zip(cpu_s, eff_s)],
     }
+
+
+def _round_usage_buckets(buckets: dict[str, _UsageBucket], eff_s: list[float]) -> dict[str, list[float]]:
+    """各展示项只参与一次分配，普通视角的他人合计再从分配结果相加。"""
+    out = {k: [0.0] * len(eff_s) for k in buckets}
+    for i, dt in enumerate(eff_s):
+        if dt:
+            raw = {k: gs[i] / dt for k, (_, gs, _) in buckets.items() if gs[i] > 0}
+            for k, v in _alloc_rounded_gpus(raw, decimals=1).items():
+                out[k][i] = v
+    return out
 
 
 def _aggregate_pool_usage(
@@ -3267,12 +3296,10 @@ def _aggregate_pool_usage(
     is_admin: bool,
     own_projs: set[str] | None,
     cfg: dict,
+    counts: dict[str, int],
 ) -> dict:
-    """复用 store.usage_row_totals / running_job_totals 聚合算力池成员/个人历史占用分布（#1153）：
-    - 自动跳过保活与 proxy=True 代收记录，与项目累计用量 100% 同口径；
-    - 管理员视角返回 Top-N 实名 + 「其余合并」；
-    - 普通成员沿用本人、他人合计，同时提供同池成员曲线。退池者和无归属的历史只参与合计。"""
-    buckets: dict[str, tuple[str, list[float], list[float]]] = {}
+    """按物理卡积分成员历史占用。任务过滤、去重、占核与缺失份额复用项目累计用量口径。"""
+    buckets: dict[str, _UsageBucket] = {}
     from . import fleet as F
     try:
         fcfg = F.conf()
@@ -3293,10 +3320,17 @@ def _aggregate_pool_usage(
 
     own_set = own_projs or set()
 
-    def _target(proj: str) -> tuple[list[float], list[float]] | None:
+    meta = {hid: _pool_host_gpu_meta(by_host.get(hid) or {}, counts.get(hid, 0)) for hid in host_ids}
+    segments: dict[str, dict[int | str | None, list[_GpuSegment]]] = {hid: {} for hid in host_ids}
+
+    def add(hid: str, row: Mapping, tots: list[DB._TotalsRow], start: float, end: float, gpu_end: float) -> None:
+        lo, hi = max(start, start_ts), min(end, now_cap)
+        if not tots or hi <= lo:
+            return
+        proj = tots[0][0]
         info = resolve_member(proj)
         if info is None:
-            return None
+            return
         ukey, disp, _, _ = info
         if not is_admin:
             if proj in own_set:
@@ -3307,20 +3341,31 @@ def _aggregate_pool_usage(
         if entry is None:
             entry = (disp, [0.0] * n_buckets, [0.0] * n_buckets)
             buckets[ukey] = entry
-        return entry[1], entry[2]
+        wall_h = (end - start) / 3600
+        cpu_h = sum(r[3] for r in tots)
+        if cpu_h:
+            _overlap_add(entry[2], lo, hi, cpu_h / wall_h, start_ts, bucket_s)
+        hi = min(hi, gpu_end)
+        gpu_h = sum(r[2] for r in tots)
+        uuid_idx, cap = meta[hid]
+        if hi <= lo or not gpu_h or not cap:
+            return
+        cards = _num_or_none(row.get("cards"))
+        if cards is None or cards < 0:
+            cards = gpu_h / wall_h
+        uuids = row.get("g") or row.get("gpus") or ()
+        slots = set(row.get("gi") or (uuid_idx.get(u, u) for u in uuids))
+        ngpu = max(row.get("ngpu") or 0, len(uuids), len(slots))
+        # 整机独占的卡数可超过任务实际绑定的卡数；卡号不全时也按主机总量处理。
+        if not slots or len(slots) < ngpu or row.get("excl") == "host" or (cards > len(slots) and cards >= cap):
+            segments[hid].setdefault(None, []).append((lo, hi, ukey, cards))
+        else:
+            rate = min(1.0, cards / ngpu)
+            for slot in slots:
+                segments[hid].setdefault(slot, []).append((lo, hi, ukey, rate))
 
     if host_ids:
-        for _, row in DB.query_usage(hosts=host_ids, since_t=float(start_ts)):
-            if not isinstance(row, dict):
-                continue
-            tots = DB.usage_row_totals(row)
-            if not tots:
-                continue
-            proj = tots[0][0]
-            gpu_h = sum(r[2] for r in tots)
-            cpu_h = sum(r[3] for r in tots)
-            if gpu_h <= 0.0 and cpu_h <= 0.0:
-                continue
+        for hid, row in DB.query_usage(hosts=host_ids, since_t=float(start_ts)):
             s_val = _num_or_none(row.get("s") if row.get("s") is not None else row.get("t0"))
             t_val = _num_or_none(row.get("t") if row.get("t") is not None else row.get("t1"))
             if s_val is None and t_val is not None:
@@ -3329,50 +3374,50 @@ def _aggregate_pool_usage(
                     s_val = t_val - min_v * 60.0
             if s_val is None or t_val is None or t_val <= s_val:
                 continue
-            wall_h = (t_val - s_val) / 3600.0
-            tgt = _target(proj)
-            if tgt is None:
-                continue
-            _overlap_add(tgt[0], tgt[1], s_val, t_val, gpu_h / wall_h, cpu_h / wall_h, start_ts, bucket_s, n_buckets, now_cap)
+            tail = _num_or_none(row.get("v_tail")) or 0
+            release = t_val - tail * 60
+            gpu_end = release if tail > 0 and not row.get("v_back") and release > s_val else t_val
+            add(hid, row, DB.usage_row_totals(row), s_val, t_val, gpu_end)
 
-    # 复用 store.iter_active_running_jobs（统一过滤 returned/error/worker_up=False、以 status.t 截止并复用 _finished_run_index 去重，与项目累计用量 100% 同口径）
-    pool_host_entries = [by_host[hid] for hid in host_ids if hid in by_host]
-    for _, j, info_h, host_now, accel in DB.iter_active_running_jobs(pool_host_entries, now_cap):
-        eff_end = min(host_now, now_cap)
+    entries = [by_host[hid] for hid in host_ids if hid in by_host]
+    for hid, j, info_h, host_now, accel in DB.iter_active_running_jobs(entries, now_cap):
+        end = min(host_now, now_cap)
         t0 = _num_or_none(j.get("t0"))
-        if t0 is None or eff_end <= t0:
+        if t0 is None or end <= t0:
             continue
-        tots = DB.running_job_totals(j, info_h, eff_end, accel=accel)
-        if not tots:
-            continue
-        proj = tots[0][0]
-        gpu_h = sum(r[2] for r in tots)
-        cpu_h = sum(r[3] for r in tots)
-        if gpu_h <= 0.0 and cpu_h <= 0.0:
-            continue
-        wall_h = (eff_end - t0) / 3600.0
-        tgt = _target(proj)
-        if tgt is None:
-            continue
-        _overlap_add(tgt[0], tgt[1], t0, eff_end, gpu_h / wall_h, cpu_h / wall_h, start_ts, bucket_s, n_buckets, now_cap)
+        vrel = _num_or_none(j.get("vrel"))
+        gpu_end = min(end, vrel) if vrel and vrel > t0 else end
+        add(hid, j, DB.running_job_totals(j, info_h, end, accel=accel), t0, end, gpu_end)
 
+    for hid, slots in segments.items():
+        for lo, hi, key, rate in _host_gpu_segments(slots, meta[hid][1]):
+            _overlap_add(buckets[key][1], lo, hi, rate, start_ts, bucket_s)
+    return _usage_view(buckets, eff_s, is_admin)
+
+
+def _usage_view(buckets: dict[str, _UsageBucket], eff_s: list[float], is_admin: bool) -> dict:
+    """管理员合并长尾后分配，普通用户将已分配的实名成员与匿名余量汇总为 others。"""
+    n_buckets = len(eff_s)
     if not is_admin:
         zero = [0.0] * n_buckets
+        rounded = _round_usage_buckets(buckets, eff_s)
         _, my_g, my_c = buckets.pop("", ("我的", zero, zero))
-        other_g = [sum(col, 0.0) for col in zip(*(v[1] for v in buckets.values()))] or zero
-        other_c = [sum(col, 0.0) for col in zip(*(v[2] for v in buckets.values()))] or zero
-        members = [{"label": label, **_pack_usage_series(gs, cs, eff_s)}
-                   for k, (label, gs, cs) in buckets.items() if k != "*"]
+        mine = _pack_usage_series(my_g, my_c, eff_s, rounded.pop("", zero))
+        other_g = [math.fsum(col) for col in zip(*(v[1] for v in buckets.values()))] or zero
+        other_c = [math.fsum(col) for col in zip(*(v[2] for v in buckets.values()))] or zero
+        other_gpu = [round(math.fsum(col), 1) for col in zip(*rounded.values())] or zero
+        members = [{"label": label, **_pack_usage_series(gs, cs, eff_s, rounded[k])}
+                   for k, (label, gs, cs) in buckets.items() if k != "*" and (any(gs) or any(cs))]
         members.sort(key=lambda r: (-r["gpu_h"], -r["cpu_h"], r["label"]))
-        return {"scope": "user", "mine": _pack_usage_series(my_g, my_c, eff_s),
-                "others": _pack_usage_series(other_g, other_c, eff_s), "members": members}
+        return {"scope": "user", "mine": mine, "others": _pack_usage_series(other_g, other_c, eff_s, other_gpu),
+                "members": members}
 
     # 管理员视角：按 GPU 累计为主序（再补 CPU Top），超多人归入「其余合并」
     active_items: list[tuple[str, str, list[float], list[float], float, float]] = []
     for ukey, (disp, gs_arr, cs_arr) in buckets.items():
         gh_tot = sum(gs_arr) / 3600.0
         ch_tot = sum(cs_arr) / 3600.0
-        if gh_tot > 1e-6 or ch_tot > 1e-6:
+        if gh_tot > 0 or ch_tot > 0:
             active_items.append((ukey, disp, gs_arr, cs_arr, gh_tot, ch_tot))
     active_items.sort(key=lambda x: (-x[4], -x[5], x[1], x[0]))
     top_gpu_keys = {x[0] for x in active_items[:POOL_SERIES_TOP_GPU]}
@@ -3381,13 +3426,15 @@ def _aggregate_pool_usage(
     keep_keys = top_gpu_keys | top_cpu_keys
     kept = [x for x in active_items if x[0] in keep_keys]
     rest = [x for x in active_items if x[0] not in keep_keys]
-    members_out: list[dict] = []
-    for ukey, disp, gs_arr, cs_arr, _, _ in kept:
-        members_out.append({"key": ukey, "label": disp, **_pack_usage_series(gs_arr, cs_arr, eff_s)})
+    shown = {k: buckets[k] for k, *_ in kept}
     if rest:
         oth_g = [sum(x[2][i] for x in rest) for i in range(n_buckets)]
         oth_c = [sum(x[3][i] for x in rest) for i in range(n_buckets)]
-        members_out.append({"key": "__others__", "label": "其余合并", "other": True, **_pack_usage_series(oth_g, oth_c, eff_s)})
+        shown["__others__"] = ("其余合并", oth_g, oth_c)
+    rounded = _round_usage_buckets(shown, eff_s)
+    members_out = [{"key": k, "label": label, **({"other": True} if k == "__others__" else {}),
+                    **_pack_usage_series(gs, cs, eff_s, rounded[k])}
+                   for k, (label, gs, cs) in shown.items()]
     return {"scope": "admin", "members": members_out}
 
 
@@ -3438,10 +3485,12 @@ def pool_series(
     gen_val = _num_or_none(snap.get("generated"))
     now = gen_val if gen_val is not None else util.now()
     bucket_s, n_buckets, start_ts, now_cap, end_ts, ts_list, eff_s = _pool_series_window(now, range_key)
-    metrics, summary_obj, covered = _aggregate_pool_metrics(host_ids, by_host, start_ts, now_cap, bucket_s, n_buckets, ts_list)
+    metrics, summary_obj, covered, counts = _aggregate_pool_metrics(host_ids, by_host, start_ts, now_cap, bucket_s, n_buckets, ts_list)
+    # 离线摘要的 0 可能只是缺少状态，此时保留实测卡数；明确的空卡列表由主机状态裁定。
+    counts.update({h["id"]: h["gpus"] for h in (sp or {}).get("hosts") or () if isinstance(h, dict) and h.get("id") and h.get("gpus")})
     usage_obj = _aggregate_pool_usage(
         host_ids, by_host, start_ts, bucket_s, n_buckets, eff_s, now_cap,
-        is_admin=is_admin, own_projs=own_projs, cfg=pcfg or {},
+        is_admin=is_admin, own_projs=own_projs, cfg=pcfg or {}, counts=counts,
     )
     return {
         "id": pid,

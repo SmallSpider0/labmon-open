@@ -1634,7 +1634,7 @@ function poolHistUsageSvg(p, ser, st, adminView) {
     if (st.focus) st.focus = null;
     return {
       svg: `<div class="ph-empty sm mut">近 ${st.range === "7d" ? "7 天" : "24 小时"}暂无${met === "cpu" ? " CPU 占核" : " GPU 占卡"}历史记录</div>`,
-      foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">与累计用量同口径</span><span class="sp"></span>${ctrlHtml}</div>`,
+      foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">按时段显示平均占用</span><span class="sp"></span>${ctrlHtml}</div>`,
     };
   }
   if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
@@ -1699,7 +1699,7 @@ function poolHistPanel(p, adminView) {
       : (LIVE ? "正在准备历史曲线…" : "离线模式未包含历史曲线");
     bodyHtml = `<div class="ph-svg-wrap"><div class="ph-empty sm mut">${emptyMsg}</div></div>`;
     footHtml = st.tab === "usage"
-      ? `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${busy ? "正在加载占用分布…" : "与累计用量同口径"}</span><span class="sp"></span>${poolHistUsageCtrl(p, st)}</div>`
+      ? `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${busy ? "正在加载占用分布…" : "按时段显示平均占用"}</span><span class="sp"></span>${poolHistUsageCtrl(p, st)}</div>`
       : `<div class="ph-foot sm mut"><span class="ph-stat">${busy ? "正在加载历史曲线…" : ""}</span></div>`;
   }
   return `<div class="pool-hist-panel" data-ph-pool="${esc(p.id)}"><div class="ph-hd"><div class="ph-tabs" role="tablist" aria-label="历史用量维度">${tabBtns}</div><span class="sp"></span><div class="ph-rngs" role="group" aria-label="历史时间范围">${rngBtns}</div></div>${errNote}${bodyHtml}${footHtml}</div>`;

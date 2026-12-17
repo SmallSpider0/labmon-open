@@ -754,7 +754,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>算力池 <code>#/pool</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="顶部状态带与超薄卡位总览条，中间宽屏左右双栏：左栏为成员实时用量、竞争顺位与三行紧凑水位，右栏默认展示24小时和7天成员占用堆叠图（可点图例独看单人）与四维历史曲线，底部为默认折叠的每卡明细与公平份额调度表">
+    <svg viewBox="0 0 328 164" role="img" aria-label="顶部状态带与超薄卡位总览条，中间宽屏左右双栏：左栏为成员实时用量、竞争顺位与三行紧凑水位，右栏默认展示按物理卡封顶的24小时和7天成员占用堆叠图（可点图例独看单人）与四维历史曲线，底部为默认折叠的每卡明细与公平份额调度表">
       <text class="pin" x="16" y="21">①</text><text x="40" y="20">4×A6000 · 近24h 68%</text>
       <rect class="band" x="16" y="27" width="298" height="7" rx="3.5"/><rect class="f-run" x="16" y="27" width="126" height="7" rx="3.5"/><rect class="f-oth" x="142" y="27" width="54" height="7" rx="3.5"/><rect class="f-lab2" x="196" y="27" width="84" height="7" rx="3.5"/>
       <rect class="node" x="16" y="42" width="154" height="70" rx="5"/>
@@ -765,14 +765,14 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <rect class="node-k" x="178" y="42" width="136" height="70" rx="5"/>
       <text class="pin" x="186" y="57">③</text><text x="204" y="56">24h/7天历史趋势</text>
       <path class="shade" d="M188 100V88l24 -12 22 7 24 -16 24 8 22 -11v36Z"/><path class="fit" d="M188 88l24 -12 22 7 24 -16 24 8 22 -11"/>
-      <text class="s" x="188" y="109">成员 · GPU · 显存 · CPU</text>
+      <path class="cut" d="M188 63H304"/><text class="s" x="188" y="109">成员占卡 · 最多 4 卡</text>
       <rect class="f-oth2" x="16" y="120" width="298" height="34" rx="6"/>
       <text class="pin" x="24" y="141">④</text><text x="44" y="140">排队 · 每卡明细 ▸ · 公平份额调度表</text>
     </svg>
     <figcaption><ol>
       <li>顶部融合规格、近24h利用率与超薄卡位总览条。</li>
       <li>左栏看可用算力、成员顺位与显存/CPU/内存紧凑水位条。</li>
-      <li>右栏默认看成员占用，点图例可独看单人并切四维曲线。</li>
+      <li>右栏按物理卡分摊拼卡、让卡即停计。点图例独看单人，或切四维曲线。</li>
       <li>每卡明细默认折叠按池记忆，下方直达公平份额调度表。</li>
     </ol></figcaption>
   </figure>
