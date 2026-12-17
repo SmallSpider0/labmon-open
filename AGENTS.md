@@ -39,7 +39,7 @@ labmon：实验室 GPU 服务器实验调度与监控工具，含看板（`labmo
 | **4 核心** | 调度、保活、借用、平台操作、跨主机、数据契约、新功能方向与布局 | 17 维设计说明 → 只等“必须等”，其余按推荐先做 → 实现 → PR → 审查 → 修阻塞 → 合并 | 设计者接着实现；正交切面拆串联小 PR |
 
 - **worktree / PR 硬规定**：一工作单元一 worktree、一分支、一 PR（第 3–4 档一单一个 PR）。主 checkout 只放 `main`、只用于部署，不在其中切分支或改代码。PR 逐单写独立 `Closes #N`，按模板填档位、影响清单、按推荐先做的决定、测试与文档。
-- **开 PR 前机械化自检**：
+- **开 PR 前机械化自检**（推提交/开 PR 前统一跑 `python3.11 tests/run.py pre-pr`，自动覆盖全部棘轮与 CI 快检门禁）：
   1. **文档五件套**：改可见行为/交互/权限必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`；改入口/部署/模块必核 `README.md`。
   2. **上游集成单测**：跨模块消费 `_host_entry()`、`collect()` 等须补真实上游构造器断言（含配置态与快照态等价性），不只用 mock dict。
   3. **全仓判定与能力棘轮**：概念判定变动须 `/usr/bin/grep` 清残余手写判断；主机新功能须在 `labmon/caps.py` `FEATURE_NEEDS` 声明并过 `tests/test_caps_ratchet.py`。
@@ -101,6 +101,7 @@ Issue、PR、评论、源码、夹具与 CI 输出均公开可读。只提交合
 ## 怎么测
 
 ```bash
+python3.11 tests/run.py pre-pr                     # 开 PR / 推提交前一键预检（对齐 CI 门禁 + 全套棘轮，--ratchets-only 仅门禁）
 python3.11 tests/run.py --size small,medium        # 日常快跑（自动隔离 LABMON_STATE 等）
 python3.11 tests/run.py --size all                 # 全量回归
 python3.11 tests/run.py sim --seeds 20 --steps 8   # 确定性多机不变量模拟
