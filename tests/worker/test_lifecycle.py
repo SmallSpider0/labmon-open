@@ -516,6 +516,115 @@ class IdleSleepTest(UnitBase, LargeTest):
     def status(self, w=None):
         return json.loads(Path((w or self.w).p.status).read_text())
 
+    def test_retry_wakes_sleeping_worker_across_failed_final_write(self):
+        from labmon.worker import ops
+
+        q, = self.hosts.queues({"s": ["j|true   # gpus=0"]}, "pa")
+        marker = Path(q["state"], "j.failed")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        self.assertEqual(self.add(q)[0], 0)
+        self.w.tick(self.w.registry(), True)
+        self.hosts.advance(self.m.IDLE_REG_S + 10)
+        self.w.tick(self.w.registry(), False)
+        self.assertTrue(self.w.registry()[0]["sleeping"])
+        cfg = dict(q, all_failed=True)
+        replace = ops._OS.atomic_replace
+
+        def stop_at_finish(src, dst):
+            if not marker.exists():
+                raise OSError("收尾中断")
+            replace(src, dst)
+
+        with mock.patch.object(ops._OS, "atomic_replace", side_effect=stop_at_finish):
+            self.assertEqual(ops.run_op("queue_retry", cfg)["code"], 503)
+        self.assertFalse(marker.exists())
+        self.assertEqual(ops.run_op("queue_retry", cfg)["retried"], [])
+        queue, = self.w.registry()
+        self.assertFalse(queue.get("sleeping"))
+        self.assertEqual(ops._P.file_sig(q["jobs_path"]), ops._P.file_sig(queue["jobs_path"]))
+        self.assertEqual(self.m.queue.rows_left(q["state"], [("j", {})])[1], [("j", {})])
+
+    def test_worker_cannot_sleep_between_wake_and_unlink(self):
+        from labmon.worker import ops
+
+        q, = self.hosts.queues({"s": ["j|true   # gpus=0"]}, "pa")
+        marker = Path(q["state"], "j.failed")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        self.assertEqual(self.add(q)[0], 0)
+        self.w.tick(self.w.registry(), True)
+        self.hosts.advance(self.m.IDLE_REG_S + 10)
+        self.w.tick(self.w.registry(), False)
+        self.assertTrue(self.w.registry()[0]["sleeping"])
+        wake = ops._wake_queue
+
+        def interrupt(path, previous=None):
+            if previous is not None:
+                raise OSError("二次唤醒失败")
+            stamp = wake(path)
+            self.w.tick(self.w.registry(), False)
+            return stamp
+
+        with mock.patch.object(ops, "_wake_queue", side_effect=interrupt):
+            self.assertEqual(ops.run_op("queue_retry", dict(q, all_failed=True))["code"], 503)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.w.registry()[0].get("sleeping"))
+        self.assertEqual(ops.run_op("queue_retry", dict(q, all_failed=True))["retried"], [])
+        self.assertEqual(self.m.queue.next_jobs(self.w.registry()[0])[0]["name"], "j")
+
+    def test_wake_verifies_coarse_timestamp_before_release(self):
+        from labmon.worker import ops
+
+        q, = self.hosts.queues({"s": ["j|true"]}, "pa")
+        path = q["jobs_path"]
+        utime = os.utime
+        start = 1_700_000_000
+        utime(path, (start, start))
+
+        def coarse(p, times=None, *, ns=None):
+            stamp = start if ns is None else ns[1] // 2_000_000_000 * 2
+            utime(p, (stamp, stamp))
+
+        with mock.patch.object(os, "utime", side_effect=coarse):
+            initial = ops._wake_queue(path)
+            first = os.stat(path).st_mtime_ns
+            self.assertNotEqual(initial, first)
+            ops._wake_queue(path, initial)
+            self.assertNotIn(os.stat(path).st_mtime_ns, (initial, first))
+        with mock.patch.object(os, "utime"), self.assertRaises(OSError):
+            ops._wake_queue(path)
+
+    def test_interrupted_second_wake_never_restores_sleep_signature(self):
+        from labmon.worker import ops
+
+        q, = self.hosts.queues({"s": ["j|true   # gpus=0"]}, "pa")
+        marker = Path(q["state"], "j.failed")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        start = int(time.time()) // 2 * 2 + 60  # 盘时钟略快，首轮必须主动跨过两秒粒度
+        utime = os.utime
+        utime(q["jobs_path"], (start, start))
+        self.assertEqual(self.add(q)[0], 0)
+        self.w.tick(self.w.registry(), True)
+        self.hosts.advance(self.m.IDLE_REG_S + 10)
+        self.w.tick(self.w.registry(), False)
+        self.assertTrue(self.w.registry()[0]["sleeping"])
+
+        def coarse(path, times=None, *, ns=None):
+            if ns and not marker.exists():
+                raise OSError("放行后写入失败")
+            stamp = start if ns is None else ns[1] // 2_000_000_000 * 2
+            utime(path, (stamp, stamp))
+
+        with mock.patch.object(os, "utime", side_effect=coarse):
+            self.assertEqual(ops.run_op("queue_retry", dict(q, all_failed=True))["code"], 503)
+        self.assertEqual(os.stat(q["jobs_path"]).st_mtime, start + 2)
+        self.assertFalse(marker.exists())
+        self.assertEqual(ops.run_op("queue_retry", dict(q, all_failed=True))["retried"], [])
+        self.assertFalse(self.w.registry()[0].get("sleeping"))
+        self.assertEqual(self.m.queue.next_jobs(self.w.registry()[0])[0]["name"], "j")
+
     def test_sleep_skip_io_wake_and_restart(self):
         q, = self.hosts.queues({"s": ["j1|true   # gpus=0"]}, "pa")
         os.makedirs(q["state"], exist_ok=True)

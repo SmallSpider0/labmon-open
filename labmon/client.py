@@ -7,7 +7,7 @@
     admin.token（同上）                                    labmon login --admin 建的 admin 令牌（默认 1 小时，内网可加 --never-expire 长期有效）：要管理员的命令先用它
 
 重试：做两遍也没事的请求（读、长轮询）连不上（含 502/503/504）就退避重试（1、2、4…最多 15 秒一次），直到 patience 秒；会改东西的只在请求根本没送到
-（连接被拒、找不到主机、502/503）时重试，回话断在半路的不重试、照实报“不知道做成没有”。备用的看板服务（#163）回 409 standby：没做，接着试下一个地址。
+（连接被拒、找不到主机）时重试，回话断在半路的不重试、照实报“不知道做成没有”。备用的看板服务（#163）回 409 standby：没做，接着试下一个地址。
 几个地址都不通抛 Unreachable。
 令牌只放在 Authorization 头里，不打印、不进地址。
 每个请求带 X-Labmon-Client: <这份命令行的提交>（HEADER，dist.version，#167）：看板据此说“该 labmon update 了”，#199 的最低客户端版本也按它认。
@@ -38,6 +38,7 @@ from urllib.parse import quote, urlsplit
 
 from . import config
 from . import dist
+from .link import unique_reply_fields
 from .state import write_atomic
 from .worker import osutil
 
@@ -52,7 +53,6 @@ if TYPE_CHECKING:
 PATIENCE = 15        # 一次性命令连不上最多再试这么久（秒），之后退出码 2
 UPDATE_RETRY_S = 300  # wait 与供给端自动更新的尝试间隔
 BACKOFF_MAX = 15     # 退避最长一次
-NOT_SENT = (502, 503)          # 网关说后端不在、服务说忙：请求没进到看板的处理，会改东西的也能重试
 RETRY = (502, 503, 504)        # 做两遍也没事的请求：这几个都重试
 ADMIN_HINT = "这类事要管理员在内网入口做（看板页面上，或 labmon login --admin 后再跑）"
 HEADER = config.CLIENT_HEADER
@@ -276,21 +276,26 @@ def _once(srv: _Server, method: str, path: str, body: dict[str, Any] | None, hea
         data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode()
     req = urllib.request.Request(srv["url"] + path, data=data, method=method, headers=hd)
     try:
-        with (op or opener(srv["ctx"])).open(req, timeout=timeout) as r:
+        # 跳转后的建连失败不能证明原写请求未送达。登录流程显式传入自己的 opener。
+        handlers = (_NoRedirect(),) if data is not None else ()
+        with (op or opener(srv["ctx"], *handlers)).open(req, timeout=timeout) as r:
             raw, code, rh = r.read(), r.status, r.headers
     except urllib.error.HTTPError as e:
         code, rh = e.code, e.headers or {}
         try:
             raw = e.read()
-        except (http.client.HTTPException, OSError):    # 错误的回话体没收全：状态码已经拿到，照它处理（502/503 退避重试），只是没有原因那句
+        except (http.client.HTTPException, OSError):    # 错误的回话体没收全：状态码已经拿到，照它处理（仅幂等请求退避重试），只是没有原因那句
             raw = b""
-    except urllib.error.URLError as e:                 # 连接、握手、发送时出的错：请求没送到
-        raise _Down(False, str(e.reason)) from e
+    except urllib.error.URLError as e:
+        # urllib 也会包装发送请求体时的断连。只有明确的建连前失败允许重发写请求。
+        unsent = isinstance(e.reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError))
+        raise _Down(not unsent, str(e.reason)) from e
     except (http.client.HTTPException, OSError) as e:  # 发出去之后等回话时断了、超时了
         raise _Down(True, repr(e)) from e
     try:
-        js = json.loads(raw) if raw else None
-    except ValueError:
+        hook = unique_reply_fields if code == 409 or path == "/api/queue/retry" else None
+        js = json.loads(raw, object_pairs_hook=hook) if raw else None
+    except (ValueError, RecursionError):
         js = None
     return code, js, rh
 
@@ -367,18 +372,24 @@ def call(method: str, path: str, body: dict[str, Any] | None = None, *, admin: b
                     raise Unreachable(f"请求发到了 {s['url']}，回话断在半路（{d.why}）：不知道做成没有，看一眼再决定要不要重做", lost=True) from d
                 why[s["url"]] = d.why
                 continue
-            if code == 409 and isinstance(js, dict) and js.get("standby"):     # 备用的看板服务（#163）：没做、照下一个地址试（会改东西的也行）
+            # 只有明确的备用回执证明本次未执行。混有业务字段时，写操作不得换地址重发。
+            if (code == 409 and isinstance(js, dict) and js.get("standby") is True
+                    and (idem or (js.keys() <= {"standby", "error"} and isinstance(js.get("error", ""), str)))):
                 why[s["url"]] = f"备用：{js.get('error')}"
                 standby = standby or js
                 continue
-            if code in (RETRY if idem else NOT_SENT):
+            if idem and code in RETRY:
                 why[s["url"]] = f"HTTP {code}" + (f"：{js.get('error')}" if isinstance(js, dict) and js.get("error") else "")
                 continue
             if 200 <= code < 300:
                 _LAST_SERVER = s["url"]
                 _maybe_stale_hint(rh)
                 return js if isinstance(js, dict) else {}
-            msg = cast(str, js.get("error")) if isinstance(js, dict) and js.get("error") else f"HTTP {code}"
+            detail = js.get("error") if isinstance(js, dict) else None
+            msg = detail if isinstance(detail, str) and detail else f"HTTP {code}"
+            uncertain = 300 <= code < 400 or code in RETRY or (code == 409 and (not isinstance(js, dict) or "standby" in js))
+            if not idem and uncertain and "核对" not in msg:
+                msg += "，操作可能已生效，请先核对结果"
             if code == 401 and token_path is None and auth_token is None:
                 msg += "；" + login_hint(admin)
             raise Failed(code, msg, js if isinstance(js, dict) else None)

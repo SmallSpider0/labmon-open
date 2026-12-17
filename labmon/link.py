@@ -17,6 +17,7 @@ import base64
 import hashlib
 import inspect
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -176,16 +177,32 @@ def build_ssh_ops_invocation(
     return cmd, payload
 
 
+def unique_reply_fields(pairs: list[tuple[str, object]]) -> dict:
+    """写操作回执出现同名字段时，禁止用最后一个值覆盖前面的执行证据。"""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("回执字段重复")
+    return result
+
+
 def _ssh_reply(out: str) -> dict | None:
-    for line in reversed(out.splitlines()):
-        if line.strip().startswith("{"):
-            try:
-                data = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(data, dict) and ("ok" in data or "error" in data or data == {"need_bundle": True}):
-                return data
-    return None
+    """SSH 合并标准输出和诊断。只认一条协议回执，补包要求整个输出都是未执行证明。"""
+    reply = None
+    for line in out.split("\n"):
+        if not line.lstrip().startswith("{"):
+            continue
+        if reply is not None:
+            return None
+        try:
+            reply = json.loads(line, object_pairs_hook=unique_reply_fields)
+        except (ValueError, RecursionError):
+            return None
+        if "need_bundle" in reply:
+            if len(reply) != 1 or reply["need_bundle"] is not True or out.strip() != line.strip():
+                return None
+        elif "ok" not in reply and "error" not in reply:
+            return None
+    return reply
 
 
 class LinkError(Exception):
@@ -196,6 +213,76 @@ class LinkError(Exception):
         self.code = int(code)
         self.msg = str(msg)
         self.maybe = bool(maybe)
+
+
+def _valid_retry_identity(spec: dict, data: dict, names: set[str], http: bool) -> bool:
+    """文件清单核对目录、代次和原标记。旧看板和原生池都不返回文件代次。"""
+    file_fields = {"retry_seq", "state_id", "initial_ids", "state_dir", "previous_mtimes"}
+    if "retried_attempts" in data:
+        attempts = data["retried_attempts"]
+        if (not http or data.get("backend") != "colab_pool" or file_fields.intersection(data)
+                or not isinstance(attempts, dict) or attempts.keys() != names):
+            return False
+        for item in attempts.values():
+            if not isinstance(item, dict) or "attempt_id" not in item or "end_ts" not in item:
+                return False
+            attempt, end = item["attempt_id"], item["end_ts"]
+            if attempt is not None and (not isinstance(attempt, str) or not attempt.strip()):
+                return False
+            if end is not None and type(end) is not int and not (type(end) is float and math.isfinite(end)):
+                return False
+        return True
+    if not file_fields.intersection(data):
+        return http or not names
+    state, seq, initial = data.get("state_id"), data.get("retry_seq"), data.get("initial_ids", {})
+    if (not names or data.get("backend") == "colab_pool" or not WOS.valid_state_id(state) or type(seq) is not int or seq <= 0
+            or not isinstance(initial, dict) or not initial.keys() <= names
+            or not all(WOS.valid_state_id(value, directory=state) for value in initial.values())):
+        return False
+    directory, times = data.get("state_dir"), data.get("previous_mtimes")
+    return (isinstance(directory, str) and bool(directory.strip()) and isinstance(times, dict)
+            and times.keys() <= names and (not spec.get("all_failed") or times.keys() == names)
+            and all(type(t) is float and math.isfinite(t) for t in times.values()))
+
+
+def valid_retry_success(spec: dict, data: dict, *, http: bool = False) -> bool:
+    """SSH、Agent 和 CLI 共同核对提交结果与原请求。"""
+    code = data.get("code")
+    if (data.get("ok") is not True or data.get("error") not in (None, "") or data.get("maybe") or data.get("standby")
+            or (code is not None and (type(code) is not int or code != 200)) or "need_bundle" in data):
+        return False
+    if http and (not isinstance(data.get("out"), str) or not data["out"].strip()):
+        return False
+    names, forced = data.get("retried"), data.get("forced", [])
+    if not isinstance(names, list) or not all(isinstance(n, str) and n and n not in (".", "..") and not WP.NAME_RE.search(n) for n in names):
+        return False
+    targets = set(names)
+    return (len(targets) == len(names)
+            and (bool(spec.get("all_failed")) or targets == {n.strip() for n in spec.get("names") or []})
+            and ("all_failed" not in data or data["all_failed"] is bool(spec.get("all_failed")))
+            and isinstance(forced, list) and (not forced or bool(spec.get("force")))
+            and all(isinstance(f, dict) and f.get("name") in names for f in forced)
+            and _valid_retry_identity(spec, data, targets, http))
+
+
+RETRY_UNCERTAIN = "重跑回执不完整或矛盾，操作可能已生效，请先核对清单"
+
+
+def _retry_receipt(spec: dict, data: object, rc: object, ok: object, error: object = None) -> dict:
+    """两种传输只解包。退出码、状态、目标集合和代次须共同证明同一次提交。"""
+    unknown = LinkError(502, RETRY_UNCERTAIN, maybe=True)
+    if not isinstance(data, dict) or type(rc) is not int or type(ok) is not bool or data.get("ok") is not ok:
+        raise unknown
+    if not ok:
+        code = data.get("code")
+        if (rc != 2 or type(code) is not int or not 400 <= code < 600
+                or not isinstance(data.get("error"), str) or not data["error"].strip()
+                or data.keys() - {"ok", "code", "error"}):
+            raise unknown
+        raise LinkError(code, data["error"], maybe=code >= 500)
+    if rc != 0 or error not in (None, "") or not valid_retry_success(spec, data):
+        raise unknown
+    return data
 
 
 class UnsupportedOpError(LinkError):
@@ -340,12 +427,18 @@ class SSHLink(Link):
                     if name in _READONLY_OPS:
                         raise LinkTransportError(msg) from e
                     raise LinkError(504, msg + "，请先核对清单", maybe=True) from e
+                except (UnicodeError, OSError) as e:
+                    if name != "queue_retry":
+                        raise
+                    raise LinkError(502, RETRY_UNCERTAIN, maybe=True) from e
                 if rc == 255:
                     raise LinkTransportError(f"{self.host.get('id')}：{(out or '').strip() or 'SSH 连接失败'}")
                 parsed = _ssh_reply(out)
                 # 仅在远端明确尚未执行业务时补传，禁止重放结果不明的写入。
-                if retry or rc or parsed != {"need_bundle": True}:
+                if retry or type(rc) is not int or rc != 0 or parsed is None or "need_bundle" not in parsed:
                     break
+            if name == "queue_retry":
+                return _retry_receipt(spec, parsed, rc, rc == 0)
             if parsed is not None:
                 if parsed.get("ok"):
                     return parsed
@@ -449,7 +542,11 @@ class AgentLink(Link):
                 raise LinkError(e.code, e.msg) from e
         from . import agent as AG
         hid = str(self.host["id"])
-        if name == "queue_rm":
+        if name == "queue_retry":
+            why = AG.require_current_bundle(hid, "带失败代次的重跑")
+            if why:
+                raise LinkError(409, why)
+        elif name == "queue_rm":
             spec = payload or {}
             if spec.get("dry_run") or spec.get("cascade_after"):
                 feat = "--dry-run 预览" if spec.get("dry_run") else "--cascade-after 级联移除"
@@ -467,12 +564,15 @@ class AgentLink(Link):
         )
         need_p = (name not in _READONLY_OPS) if need_primary is None else bool(need_primary)
         res = AG.dispatch(hid, name, payload or {}, timeout=eff_timeout, need_primary=need_p)
+        if name == "queue_retry":
+            reply = res if isinstance(res, dict) else {}
+            return _retry_receipt(payload or {}, reply.get("data"), reply.get("rc"), reply.get("ok"), reply.get("error"))
         if name in WOPS.OPS_NAMES:
             if res.get("ok") and isinstance(res.get("data"), dict):
                 return res["data"]
             data = cast(dict, res.get("data")) if isinstance(res.get("data"), dict) else {}
             err = data.get("error") or res.get("error") or res.get("out") or f"Agent 主机 {hid} 执行 {name} 失败"
-            if res.get("rc") == 255 and not data.get("code"):
+            if res.get("rc") == 255 and type(data.get("code")) is not int:
                 raise LinkTransportError(str(err))
             code = int(data.get("code") or (502 if res.get("rc") == 255 else 400))
             raise LinkError(code, str(err))

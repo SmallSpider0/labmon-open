@@ -9,7 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import collect, probe
+from labmon import collect, labmon_agent, probe
+from labmon.worker import ops, osutil
 from tests.sizes import SmallTest
 
 
@@ -18,6 +19,84 @@ class ProbeIOTest(SmallTest):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.queue = {"root": str(self.root), "jobs": "q.txt", "state": ".", "logs": "."}
         (self.root / "q.txt").write_text("j|echo ok\n", encoding="utf-8")
+
+    def test_probe_stdin_is_utf8_for_local_and_ssh(self):
+        def run(cmd, *, input, **kwargs):
+            source = input.encode(kwargs.get("encoding", "ascii"))
+            self.assertEqual(source, Path(probe.__file__).read_text(encoding="utf-8").encode("utf-8"))
+            compile(source, "probe.py", "exec")
+            return SimpleNamespace(returncode=0, stdout='{"ok":true}')
+
+        with mock.patch.object(collect, "probe_spec", return_value={}), \
+                mock.patch.object(collect.L, "host_ssh_argv", return_value=["ssh"]), \
+                mock.patch.object(collect.L, "ssh_run", side_effect=run), \
+                mock.patch.object(collect.subprocess, "run", side_effect=run):
+            for ssh in (None, "node"):
+                with self.subTest(ssh=ssh):
+                    self.assertEqual(collect.run_probe({}, dict(ssh=ssh, python="python")), ({"ok": True}, None))
+
+    def test_phase_log_directory_matches_probe(self):
+        (self.root / "q.env").write_text('BASE="my logs"\nexport QUEUE_LOGS="${BASE}/输出"\n', encoding="utf-8")
+        agent = labmon_agent.EphemeralAgent.__new__(labmon_agent.EphemeralAgent)
+        agent.worker_home = str(self.root)
+        logs = agent._resolve_job_logs_dir(str(self.root), "q.txt")
+        self.assertEqual(logs, probe.queue_gpu_queue(self.queue)["logs_dir"])
+        self.assertEqual(logs, str(self.root / "my logs" / "输出"))
+
+    def test_initial_queue_replaces_expanded_stale_directories(self):
+        root = self.root / "project"
+        root.mkdir()
+        (root / "q.txt").write_text("j|echo ok\n", encoding="utf-8")
+        env = root / "q.env"
+        env.write_text(f'BASE="{self.root / "old"}/runs/p/queue"\nQUEUE_STATE=$BASE/state\nQUEUE_LOGS=$BASE/logs\n',
+                       encoding="utf-8")
+        agent = labmon_agent.EphemeralAgent.__new__(labmon_agent.EphemeralAgent)
+        agent.jobs_file = str(root / "q.txt")
+        agent.root_dir = agent.par = None
+        agent.worker_home = agent.data_root = str(self.root / "new")
+        agent.project = "p"
+        agent._prepare_initial_queue()
+        for directory in osutil.queue_dirs(str(root), env.read_text(encoding="utf-8")):
+            self.assertTrue(Path(directory).is_relative_to(agent.data_root))
+            self.assertTrue(Path(directory).is_dir())
+
+    def test_retry_reuses_inode_and_time_after_interruption(self):
+        marker = self.root / "j.failed"
+        marker.touch()
+        (self.root / "q.env").write_text("QUEUE_STATE=.\n", encoding="utf-8")
+        cfg = dict(self.queue, project="p", all_failed=True)
+        replace, stat = osutil.atomic_replace, os.stat
+
+        def interrupt(src, dst):
+            if not marker.exists():
+                raise OSError("版本收尾中断")
+            replace(src, dst)
+
+        def reused(path, *args, **kwargs):
+            result = stat(path, *args, **kwargs)
+            if Path(path) == marker:
+                return SimpleNamespace(st_ino=12, st_mtime=100, st_mtime_ns=100_000_000_000)
+            return result
+
+        with mock.patch.object(os, "stat", side_effect=reused):
+            with mock.patch.object(osutil, "atomic_replace", side_effect=interrupt):
+                self.assertEqual(ops.run_op("queue_retry", cfg)["code"], 503)
+            self.assertFalse(marker.exists())
+            marker.touch()
+            self.assertEqual(probe.queue_gpu_queue(self.queue)["failures"]["j"]["seq"], 1)
+            self.assertEqual(osutil.failure_seq(osutil.retry_versions(str(self.root)), "j", os.stat(marker)), 1)
+            result = ops.run_op("queue_retry", cfg)
+            self.assertEqual(result["retry_seq"], 2)
+            self.assertEqual(result["previous_mtimes"], {"j": 100})
+            self.assertEqual(result["state_dir"], probe.queue_gpu_queue(self.queue)["state_dir"])
+            self.assertEqual(list(self.root.glob(".labmon-released-*")), [])
+
+    def test_retry_rejects_foreign_initial_id(self):
+        versions = dict(state_id="a" * 24, seq=1, jobs={"j": 1}, initial_ids={"j": "b" * 24})
+        (self.root / osutil.RETRY_FILE).write_text(json.dumps(versions), encoding="utf-8")
+        for impl in (osutil, probe):
+            with self.assertRaises(ValueError):
+                impl.retry_versions(str(self.root))
 
     def test_tail_boundaries(self):
         path = self.root / "j.log"
@@ -136,7 +215,7 @@ class ProbeIOTest(SmallTest):
     def test_proc_lazy_and_unavailable(self):
         current = self.root / "current"
         fake_os = self._fake_proc()
-        fake_os.listdir.side_effect = PermissionError
+        fake_os.proc_listdir.side_effect = PermissionError
         with mock.patch.object(probe, "os", fake_os):
             current.write_text("j 10 2026-01-01 00:00:00 other\n")
             away, = probe.queue_gpu_queue(dict(self.queue, me="here"))["current"]
@@ -144,10 +223,10 @@ class ProbeIOTest(SmallTest):
             self.assertIsNone(away["stopped"])
             current.write_text("j 10\nk 11\n")
             probe.queue_gpu_queue(dict(self.queue, readonly=True))
-            fake_os.listdir.assert_not_called()
+            fake_os.proc_listdir.assert_not_called()
             local = probe.queue_gpu_queue(self.queue)["current"]
             self.assertEqual([c["stopped"] for c in local], [None, None])
-            fake_os.listdir.assert_called_once_with("/proc")
+            fake_os.proc_listdir.assert_called_once_with("/proc")
 
     def test_proc_once_per_main(self):
         queues = []
@@ -165,7 +244,7 @@ class ProbeIOTest(SmallTest):
         fake_os = self._fake_proc()
         for state in ("T", "S"):
             reads.clear()
-            fake_os.listdir.reset_mock()
+            fake_os.proc_listdir.reset_mock()
             gpu = "0, A, 0, 0, 100, 40, 50, 90, GPU-0"
             apps = "1, 10, GPU-0\n1, 20, GPU-1"
             with mock.patch.object(probe, "os", fake_os), mock.patch.object(probe, "cgroup", return_value={}), \
@@ -182,7 +261,7 @@ class ProbeIOTest(SmallTest):
             rows = [c for q in result["queues"].values() for c in q["current"]]
             self.assertEqual(len(rows), 128)
             self.assertEqual([c["stopped"] for c in rows], [state == "T"] + [False] * 127)
-            fake_os.listdir.assert_called_once_with("/proc")
+            fake_os.proc_listdir.assert_called_once_with("/proc")
             self.assertEqual(reads, {"stat": 1024, "cmdline": 1})
 
     @staticmethod
@@ -191,7 +270,9 @@ class ProbeIOTest(SmallTest):
         fake.name = "posix"
         fake.path = SimpleNamespace(**vars(os.path))
         fake.path.exists = lambda p: str(p).startswith("/proc/") or os.path.exists(p)
-        fake.listdir = mock.Mock(return_value=["self"] + list(map(str, range(1, 1025))))
+        # 只模拟进程表，状态标记使用临时目录的真实枚举与异常。
+        fake.proc_listdir = mock.Mock(return_value=["self"] + list(map(str, range(1, 1025))))
+        fake.listdir = lambda path: fake.proc_listdir(path) if path == "/proc" else os.listdir(path)
         return fake
 
     @staticmethod

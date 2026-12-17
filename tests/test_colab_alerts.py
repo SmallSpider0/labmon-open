@@ -252,7 +252,7 @@ class ColabAlertsTest(_ColabFixture, MediumTest):
             artifact_dir="/content/work/runs/job_exp_loc", started_at=T0 - 23 * 3600, t=T0,
         )
         snap2 = _build_with_ephemeral(cfg, out_dir, "colab-fail-loc", t=T0)
-        fail_a = next(a for a in snap2["alerts"] if a["key"] == "failed:job_fail_loc")
+        fail_a = next(a for a in snap2["alerts"] if a["key"].startswith("failed:job_fail_loc:q:") and ":r0:m:" in a["key"] and a["key"].endswith(f":t:{int(T0)}"))
         self.assertIn("容器本地盘", fail_a["msg"])
         self.assertNotIn("ckpt/latest.pt 续跑", fail_a["msg"])
 

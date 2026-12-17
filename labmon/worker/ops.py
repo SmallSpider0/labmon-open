@@ -10,6 +10,7 @@ import json
 import os
 import re
 import threading
+import time
 
 from . import osutil as _OS
 from . import pure as _P
@@ -41,9 +42,14 @@ def _write_atomic(path, text):
     if parent:
         os.makedirs(parent, exist_ok=True)
     tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    _OS.atomic_replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        _OS.atomic_replace(tmp, path)
+    except OSError:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 class _ListLock:
@@ -130,19 +136,17 @@ def _safe_join(root, rel):
 
 def _queue_dirs(root, jobs):
     """一次解析清单环境，返回状态目录与日志目录。"""
-    env = {}
     envf = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
-    if envf and os.path.isfile(envf):
-        try:
-            with open(envf, encoding="utf-8", errors="replace") as fh:
-                env = _OS.parse_dotenv(fh.read())
-        except OSError:
-            pass
-
-    def path(key, default):
-        return os.path.join(os.path.expanduser(root), os.path.expanduser(env.get(key, "").strip() or default))
-
-    return path("QUEUE_STATE", "results/_queue"), path("QUEUE_LOGS", "results/_logs")
+    if not envf:
+        raise _OpError(400, "清单环境文件路径越界")
+    try:
+        with open(envf, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        text = ""
+    except OSError as e:
+        raise _OpError(503, "清单环境文件不可读") from e
+    return _OS.queue_dirs(root, text)
 
 
 def _soft(err, strict):
@@ -434,7 +438,7 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
     }
 
 
-def _list_removable_marks(st_dir, targets, *, shared=False, keep_names=(), cur=()):
+def _list_removable_marks(st_dir, targets, *, shared=False, keep_names=(), cur=(), entries=None):
     """枚举目标任务在状态目录中可清理的残留标记文件名（仅 .rc / .a<N>.rc / .failed / .verify，绝不动 .done）。
 
     op_queue_rm（真删与 --dry-run）与 op_queue_retry 共用唯一实现（#871）。
@@ -445,12 +449,13 @@ def _list_removable_marks(st_dir, targets, *, shared=False, keep_names=(), cur=(
       避免清单中同时存在 train 与 train.a1 时误删 train.a1.rc。
     """
     tset = set(targets or ())
-    if not tset or not st_dir or not os.path.isdir(st_dir):
+    if not tset or not st_dir:
         return []
-    try:
-        entries = os.listdir(st_dir)
-    except OSError:
-        return []
+    if entries is None:
+        try:
+            entries = os.listdir(st_dir)
+        except OSError:
+            return []
     is_shared = bool(shared) or ("attempts.json" in entries)
     protected = set(keep_names or ()) | set(cur or ())
     found = []
@@ -473,15 +478,19 @@ def _list_removable_marks(st_dir, targets, *, shared=False, keep_names=(), cur=(
     return found
 
 
-def _remove_marks(st_dir, mark_files):
+def _remove_marks(st_dir, mark_files, *, strict=False, releases=None):
     """按安全顺序删除状态标记：先删 .rc / .a<N>.rc，后删 .failed / .verify（绝不动 .done）。"""
     rcs = [fn for fn in mark_files if fn.endswith(".rc")]
     others = [fn for fn in mark_files if not fn.endswith(".rc")]
     for fn in rcs + others:
+        src = os.path.join(st_dir, fn)
+        if releases and fn in releases:
+            _OS.atomic_replace(src, os.path.join(st_dir, releases[fn]))
+            continue
         try:
-            os.remove(os.path.join(st_dir, fn))
-        except (FileNotFoundError, OSError):
-            pass
+            os.remove(src)
+        except OSError as e:
+            _soft(e, strict)
 
 
 def _is_shared_claim(claim, shared):
@@ -616,6 +625,62 @@ def op_queue_rm(cfg, **_ctx):
     }
 
 
+def _wake_queue(jp, previous=None):
+    """两次触碰都只向前写，避免低精度盘上第二次触碰中断时恢复休眠签名。"""
+    st = os.stat(jp)
+    floor = max(st.st_mtime_ns, previous or 0)
+    for delta in (1, 1000000000, 2000000000, 4000000000):
+        os.utime(jp, ns=(st.st_atime_ns, max(time.time_ns(), floor + delta)))
+        if os.stat(jp).st_mtime_ns > floor:
+            return st.st_mtime_ns
+    raise OSError("无法改变清单签名")
+
+
+def _retry_locked(jp, st_dir, targets, present, cur, cur_after, shared):
+    """先原子预留本批代次，再解除任何调度阻挡。中断时探针和下次重跑按原文件身份恢复。"""
+    path = os.path.join(st_dir, _OS.RETRY_FILE)
+    versions = _OS.retry_versions(st_dir)
+    if not versions["seq"]:
+        versions["state_id"] += "-" + os.urandom(16).hex()
+    seq = versions["seq"] + 1
+    entries = os.listdir(st_dir)
+    marks = _list_removable_marks(st_dir, targets, shared=shared, keep_names=present - set(targets), cur=cur_after,
+                                  entries=entries)
+    stale = _OS.released_marks(versions, entries)
+    pending = versions.setdefault("pending", {})
+    previous_mtimes = {}
+    for fn in marks:
+        if fn.endswith(".failed"):
+            job = fn[:-len(".failed")]
+            st = os.stat(os.path.join(st_dir, fn))
+            previous_mtimes[job] = st.st_mtime
+            old = _OS.failure_seq(versions, job, st)
+            pending[job] = [_OS.failure_signature(st), old]
+            if not old and versions.get("marker_identity"):
+                versions.setdefault("initial_ids", {})[job] = _OS.initial_failure_id(versions, st)
+    versions["jobs"].update(dict.fromkeys(targets, seq))
+    versions["seq"] = seq
+    releases = {job + ".failed": _OS.released_name(versions, job) for job in previous_mtimes}
+    _write_atomic(path, json.dumps(versions, ensure_ascii=False))
+    # 预留成功后先唤醒再放行，触碰失败不删标记。即使进程在删除中途退出也已有唤醒信号。
+    previous = _wake_queue(jp)
+    try:
+        _drop_current(st_dir, cur - cur_after)
+        _remove_marks(st_dir, marks, strict=True, releases=releases)
+    finally:
+        # 混版期再通知只监听清单的旧 worker。新版在清单锁内复核休眠，不依赖这次触碰。
+        _wake_queue(jp, previous)
+    for job in targets:
+        pending.pop(job, None)
+    if not pending:
+        del versions["pending"]
+    _write_atomic(path, json.dumps(versions, ensure_ascii=False))
+    # 版本已确认才可删放行凭据。清理中断时由下次成功重跑一并回收。
+    _remove_marks(st_dir, stale + list(releases.values()))
+    initial = versions.get("initial_ids", {})
+    return seq, versions["state_id"], {n: initial[n] for n in targets if n in initial}, previous_mtimes
+
+
 def op_queue_retry(cfg, **_ctx):
     root, jobs, project = cfg["root"], cfg["jobs"], cfg["project"]
     names = list(cfg.get("names") or ())
@@ -666,16 +731,13 @@ def op_queue_retry(cfg, **_ctx):
         cyc = check_cycle(txt, project, done, new_failed, cur_after)
         if cyc:
             return _err(400, "恢复待跑后依赖成环，已拒绝重跑：%s" % cyc)
-        _drop_current(st_dir, cur - cur_after)
-        _remove_marks(
-            st_dir,
-            _list_removable_marks(st_dir, targets, shared=shared, keep_names=present - set(targets), cur=cur_after),
-        )
-        st0 = os.stat(jp)
-        os.utime(jp, None)
-        if os.stat(jp).st_mtime_ns == st0.st_mtime_ns:
-            os.utime(jp, ns=(st0.st_atime_ns, st0.st_mtime_ns + 1000000000))
-    return {"ok": True, "retried": targets, "all_failed": all_failed, "forced": forced}
+        try:
+            seq, state_id, initial, previous_mtimes = _retry_locked(jp, st_dir, targets, present, cur, cur_after, shared)
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            raise _OpError(503, "重跑未全部完成，请核对清单后重试") from e
+    return {"ok": True, "retried": targets, "retry_seq": seq, "state_id": state_id, "initial_ids": initial,
+            "state_dir": st_dir, "previous_mtimes": previous_mtimes,
+            "all_failed": all_failed, "forced": forced}
 
 
 def op_queue_extract(cfg, *, allow_shared=True, **_ctx):

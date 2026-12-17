@@ -3377,6 +3377,10 @@ def _clean_proj_compute(p: dict, *, hidden: set[str] | None = None, acc: Access 
 
     if blocked or mcp is not None:
         p = dict(p)
+        for pool, (count, messages) in p.pop("pool_alerts", {}).items():
+            if CLP.target_allowed(pool, mcp):
+                p["alerts"] += count
+                p["alert_msgs"] = (p["alert_msgs"] + messages)[:8]
         for key in ("lanes", "quiet"):
             if isinstance(p.get(key), list):
                 p[key] = [

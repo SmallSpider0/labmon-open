@@ -222,12 +222,14 @@ class CallTest(_Base):
         self.assertIn("连不上看板服务（试过 http://127.0.0.1:", str(e.exception))
 
     def test_write_not_retried_after_sent(self):
-        # 会改东西的：503（没进到处理）重试；发出去之后回话断了不重试，照实报不知道做成没有
-        url, hits = self.fake([(503, {}), (200, {"rc": 0})])
-        self.servers(url)
-        with mock.patch.object(client.time, "sleep", lambda s: None):
-            self.assertEqual(client.call("POST", "/api/x", {"a": 1}), {"rc": 0})
-        self.assertEqual([h[3] for h in hits], [b'{"a": 1}'] * 2)
+        # 即使没有业务错误正文，也不能从网关状态推断写操作未执行。
+        for code in (502, 503, 504):
+            url, hits = self.fake([(code, {}), (200, {"rc": 0})])
+            self.servers(url)
+            with self.assertRaises(client.Failed) as e:
+                client.call("POST", "/api/x", {"a": 1})
+            self.assertEqual(e.exception.code, code)
+            self.assertEqual([h[3] for h in hits], [b'{"a": 1}'])
         url, hits = self.fake([None, (200, {"rc": 0})])
         self.servers(url)
         with mock.patch.object(client.time, "sleep", lambda s: None), self.assertRaises(client.Unreachable) as e:

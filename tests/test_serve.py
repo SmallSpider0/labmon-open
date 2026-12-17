@@ -3887,11 +3887,17 @@ class WaitTest(SmallTest):
             cfg = load(d / "m.toml")
             sf = d / "wait_state.json"
 
-            def wait(*alerts):
-                save_json(d / "snapshot.json", {"generated": time.time(), "alerts": [{"key": k, "to": to, "msg": k} for k, to in alerts]})
+            def wait(*alerts, missing=False):
+                # 旧裸键只有在完整采集确认消失时才清账。缺车道时保留上次回执。
+                lanes = [] if missing else [{"id": "q", "host": "node", "jobs": "q.txt"}]
+                jobs = [{"lane": "q", "id": "j", "status": "failed"}] if ("failed:j", "agent") in alerts else []
+                save_json(d / "snapshot.json", {"generated": time.time(), "lanes": lanes, "jobs": jobs,
+                                                "alerts": [{"key": k, "to": to, "msg": k} for k, to in alerts]})
                 return sorted(wait_check(cfg, d, sf, d / "overview.json"))
             self.assertEqual(wait(("host_down:a", "user"), ("disk:x", "both"), ("no_work", "agent"), ("failed:j", "agent")),
                              ["disk:x", "failed:j", "no_work"])
+            self.assertEqual(wait(("no_work", "agent"), missing=True), [])
+            self.assertEqual(wait(("no_work", "agent"), ("failed:j", "agent")), [])
             self.assertEqual(wait(("host_down:a", "user"), ("no_work", "agent")), [])               # disk、failed 消失；no_work 还在
             self.assertEqual(wait(("disk:x", "both"), ("no_work", "agent"), ("failed:j", "agent")), ["failed:j"])   # disk 6 小时内回来：不报
             st = json.loads(sf.read_text())
@@ -4284,6 +4290,23 @@ class ParseUntilTest(SmallTest):
 
 
 class HandleErrorTest(SmallTest):
+    def test_agent_ack_rejects_duplicate_fields(self):
+        import gzip
+        import io
+
+        for raw, valid in ((b'{"ok":false,"ok":true}', False), (b'{"data":{"retried":["j"],"retried":[]}}', False),
+                           (b'{"ok":true,"data":{"retried":["j"]}}', True)):
+            for enc, body in (("", raw), ("gzip", gzip.compress(raw))):
+                with self.subTest(raw=raw, enc=enc):
+                    handler = mock.Mock(_got=False, path="/api/agent/ack", rfile=io.BytesIO(body))
+                    handler.headers = {"Content-Length": str(len(body)), "Content-Encoding": enc}
+                    if valid:
+                        self.assertEqual(Handler._body(handler), json.loads(raw))
+                        handler._json.assert_not_called()
+                    else:
+                        self.assertIsNone(Handler._body(handler))
+                        self.assertEqual(handler._json.call_args.args[0], 400)
+
     def test_client_disconnect_not_logged(self):
         # 浏览器关页面时断开连接：不往日志里写 traceback；别的异常照常写
         import contextlib

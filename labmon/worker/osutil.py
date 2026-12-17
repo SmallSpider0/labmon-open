@@ -1135,6 +1135,7 @@ def reap_children(procs_map=None):
 
 
 # ---------- 纯 Python .env 解析与 Windows 命令包装 ----------
+# 探针共享段开始
 _DOTENV_KEY_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 _VAR_EXP_RE = re.compile(r"(?<!\\)(?:\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*))")
 
@@ -1257,6 +1258,116 @@ def parse_dotenv(text, base_env=None, *, case_insensitive=None):
         _env_set(parsed, key, val, case_insensitive=ci, key_map=parsed_keys)
         _env_set(env, key, val, case_insensitive=ci, key_map=env_keys)
     return env if base_env is not None else parsed
+
+
+def queue_dirs(root, text, state="results/_queue", logs="results/_logs"):
+    """清单操作、调度器与只读探针共用目录解析，包含变量展开及相对路径。"""
+    env = parse_dotenv(text, case_insensitive=os.name == "nt")
+
+    def path(key, default):
+        return os.path.join(os.path.expanduser(root), os.path.expanduser(env.get(key, "").strip() or default))
+
+    return path("QUEUE_STATE", state), path("QUEUE_LOGS", logs)
+
+
+RETRY_FILE = ".labmon-retries.json"
+RELEASE_PREFIX = ".labmon-released-"
+
+
+def valid_state_id(value, *, directory=None):
+    return (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{24}(-[0-9a-f]{32})?", value) is not None
+            and (directory is None or (valid_state_id(directory) and value[:24] == directory[:24])))
+
+
+def released_name(versions, job):
+    """原子改名同时解除 .failed 阻挡并留下本代放行凭据，避免依赖可复用的文件号与时间。"""
+    import hashlib
+    token = hashlib.sha256(job.encode()).hexdigest()
+    return "%s%s-%d-%s" % (RELEASE_PREFIX, versions["state_id"], versions["jobs"][job], token)
+
+
+def retry_versions(state):
+    """版本文件按目录独立计数。文件创建前用目录身份，首次写入另配独立序号空间。"""
+    import hashlib
+    import json
+    try:
+        with open(os.path.join(state, RETRY_FILE), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        data = {"seq": 0, "jobs": {}}
+    if (not isinstance(data, dict) or type(data.get("seq")) is not int or data["seq"] < 0
+            or not isinstance(data.get("jobs"), dict)
+            or any(type(n) is not int or not 0 < n <= data["seq"] for n in data["jobs"].values())):
+        raise ValueError("重跑代次损坏")
+    pending = data.get("pending", {})
+    if not isinstance(pending, dict) or any(
+        job not in data["jobs"] or not isinstance(old, list) or len(old) != 2
+        or not isinstance(old[0], list) or len(old[0]) != 3 or any(type(n) is not int for n in old[0])
+        or type(old[1]) is not int or not 0 <= old[1] < data["jobs"][job] for job, old in pending.items()
+    ):
+        raise ValueError("重跑中间记录损坏")
+    if "state_id" not in data:
+        try:
+            st = os.stat(state)
+        except FileNotFoundError:
+            return data
+        identity = (os.path.normcase(os.path.realpath(state)), st.st_ino, getattr(st, "st_birthtime", None))
+        data["state_id"] = hashlib.sha256(repr(identity).encode()).hexdigest()[:24]
+        if identity[-1] is None:
+            data["marker_identity"] = True
+    if not valid_state_id(data["state_id"]):
+        raise ValueError("重跑目录标识损坏")
+    initial = data.get("initial_ids", {})
+    if not isinstance(initial, dict) or any(job not in data["jobs"] or not valid_state_id(value, directory=data["state_id"])
+                                            for job, value in initial.items()):
+        raise ValueError("重跑初始标记身份损坏")
+    # 批量重跑可只放行部分行。探针前后两次读取均复核凭据，未改名的行继续按原标记识别。
+    for job in list(pending):
+        try:
+            os.lstat(os.path.join(state, released_name(data, job)))
+        except FileNotFoundError:
+            continue
+        del pending[job]
+    return data
+
+
+def failure_signature(st):
+    """未完成清理时，只给原文件保留旧代次，重建的同秒标记属于新代。"""
+    # chmod、chown 会改 ctime。只用文件号、可用的出生时刻和标记写入时刻。
+    birth = getattr(st, "st_birthtime_ns", None)
+    if birth is None:
+        birth = int(getattr(st, "st_birthtime", 0) * 1000000000)
+    return [st.st_ino, birth, st.st_mtime_ns]
+
+
+def initial_failure_id(versions, marker):
+    """目录无创建时刻时，零代按原标记辨认。目录本身的 ctime 会被旁行写入改变。"""
+    import hashlib
+    base = versions["state_id"].partition("-")[0]
+    if not versions.get("marker_identity"):
+        return base
+    identity = (base, failure_signature(marker))
+    return base + "-" + hashlib.sha256(repr(identity).encode()).hexdigest()[:32]
+
+
+def failure_seq(versions, job, st):
+    pending = versions.get("pending", {}).get(job)
+    if pending and pending[0] == failure_signature(st):
+        return pending[1]
+    return versions["jobs"].get(job, 0)
+# 探针共享段结束
+
+
+def released_marks(versions, entries):
+    """仅回收本目录旧批次的凭据，复用清单操作已有的目录枚举。"""
+    prefix = RELEASE_PREFIX + versions["state_id"] + "-"
+    old = []
+    for name in entries:
+        if name.startswith(prefix):
+            m = re.fullmatch(r"([1-9][0-9]*)-[0-9a-f]{64}", name[len(prefix):])
+            if m and int(m.group(1)) <= versions["seq"]:
+                old.append(name)
+    return old
 
 
 def inject_py_path(env, *, cwd=None):

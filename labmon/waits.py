@@ -11,7 +11,9 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+import copy
 import threading
 import time
 from pathlib import Path
@@ -20,12 +22,13 @@ from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 from . import caps as CP
 from . import deploy as DP
 from . import ephemeral as EP
+from . import failures as F
 from . import projects as PJ
 from . import store as DB
 from . import util
 from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
 from .probe import par_dead_dep_stall
-from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
+from .state import cached_json, file_sig, load_json, load_json_strict, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP
 from .worker.pure import CRASH_PREFIX, DEAD_DEPS, DEP_STALE_S, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, dedup_lane_replicas, job_key, lane_authority_rank, lane_file_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
@@ -125,16 +128,67 @@ ACCOUNT_SLOTS = 8     # 一个普通账号同时最多挂几个（#18）：一�
 RID_KEEP_S = 120      # 请求号记多久
 REWAKE_S = 6 * 3600   # 报过的告警消失后这么久内再出现不再叫醒（#88：门槛两侧来回、清单回池重新计时、主机掉线又回来，会话不用再读一遍）；
                       # 同一处的第二件事靠 key 带“这一次”（开跑时刻、PID、归还时刻、借用起点、指令时刻、这一段的起点，#129）分开，不在这里另判
-EACH_TIME = ("failed:",)      # 每次出现都是新的一次、不受 REWAKE_S 挡：删了 .failed 重跑又失败，会话要再处理
+EACH_TIME = (F.PREFIX,)      # 每次出现都是新的一次、不受 REWAKE_S 挡：删了 .failed 重跑又失败，会话要再处理
 WAIT_GONE_S = 15 * 60         # 曾挂过 wait 但这么久无活跃监听：项目页显示温和「未挂会话」灰标（#1146）；等这个项目的会话这么久没来就让出（#142）
 WAIT_ALERT_GRACE_S = 3 * 60   # 告警升级宽限（#1146）：无在途长轮询且 max(wait_t, started) 满此宽限，未领走的会话告警（含 no_work）立即升级提醒项目主人
 DUP_SHOW_S = 3600             # 别的会话被拦下后，这么久内给用户一条 wait_dup（#142）
 OLD_WID_MAX = 32              # 同一会话里已被新普通 wait 接替的旧实例标识最多留这么多条（#165）
 
 
+def _recover_snapshot(sf: Path, st: dict, *, remember: bool = False) -> bool:
+    """中断后先按实际落盘的完整快照对账，再接受新回执或按成员权限投影。"""
+    pending = st.pop("failure_pending", False)
+    if not pending and not (remember and F.needs_evidence(st)):
+        return False
+    previous = load_json_strict(sf.parent.parent / "snapshot.json", {})
+    if pending:
+        F.reconcile(st, previous)
+        return True
+    return F.remember(st, previous)
+
+
+def reset_retried(out: Path, result: dict) -> None:
+    """按清单锁内实际重跑的目标和序号作废旧回执，晚到的操作不覆盖新观测。"""
+    sf = state_file(out)
+    with PJ._reg_locked():
+        st = load_json_strict(sf, {})
+        recovered = _recover_snapshot(sf, st, remember=True)
+        if F.retried(st, result) or recovered:
+            save_json(sf, st)
+
+
+def reconcile_snapshot(out: Path, st: dict, snap: dict, *, prune: bool) -> bool:
+    """升级预判与正式发布读取相同的迁移证据。旧文件不可读时禁止覆盖。"""
+    recovered = _recover_snapshot(state_file(out), st, remember=True)
+    # 两文件不能同时替换。变更前保留旧证据和未完成标志，恢复时以实际落盘快照为准。
+    before = copy.deepcopy(st) if prune else None
+    changed = F.reconcile(st, snap, prune=prune)
+    if before is not None and changed:
+        save_json(state_file(out), dict(before, failure_pending=True))
+    return changed or recovered
+
+
+def publish_snapshot(out: Path, snap: dict) -> None:
+    """与 wait 占用同一登记锁。发布失败保留旧账，发布成功才允许按完整快照清账。"""
+    sf = state_file(out)
+    with PJ._reg_locked():
+        st = load_json_strict(sf, {})
+        path = out / "snapshot.json"
+        changed = reconcile_snapshot(out, st, snap, prune=True)
+        # 构建与发布之间仍可能有会话完成领取，以锁内最终账本纠正升级。
+        for a in snap.get("alerts", []):
+            if a.get("wait_escalated") and a["key"].startswith(F.PREFIX) and alert_delivered(st, a["key"], util.now()):
+                a["to"] = "agent"
+                a.pop("wait_escalated")
+                a.pop("page", None)
+        save_json(path, snap)
+        if changed:
+            save_json(sf, st)
+
+
 def alert_delivered(st: Mapping[str, Any], key: str, t: float) -> bool:
     """这条告警是否已被 wait 领走（仍在 reported 中，或非 EACH_TIME 且仍在 REWAKE_S 静默期内；与 _new_alerts 同一口径）。"""
-    if key in (st.get("reported") or ()):
+    if F.obsolete(st, key) or F.canonical(st, key) in (st.get("reported") or ()):
         return True
     if key.startswith(EACH_TIME):
         return False
@@ -142,22 +196,26 @@ def alert_delivered(st: Mapping[str, Any], key: str, t: float) -> bool:
     return isinstance(last_t, (int, float)) and not isinstance(last_t, bool) and t - last_t < REWAKE_S
 
 
-def _new_alerts(sf: Path, current: _Alerts, t: float | None = None, *, commit: bool = True) -> list[str]:
+def _new_alerts(sf: Path, current: _Alerts, t: float | None = None, *, commit: bool = True, snap: Mapping[str, Any] | None = None,
+                stored_lanes: set[str] | None = None) -> list[str]:
     """与已报的告警比，返回新出现的 key 并记账（wait_state.json：reported 是此刻还在、报过的；last 是报过的各 key 最后一次在场的时刻）。
     条件消失的告警从 reported 去掉，REWAKE_S 内再出现（last 里还在）不再报、照样记成报过；过了 REWAKE_S 再出现才再报（#88）。EACH_TIME 的消失再出现照报。
     commit=False 且存在新告警时仅推进 wait_t，暂不写入 reported/last，待 HTTP 响应写出成功后再由 commit_delivery 提交（#1146）。"""
     t = util.now() if t is None else t
-    st = load_json(sf, {})
-    if not isinstance(st, dict):
-        st = {}
+    st = load_json_strict(sf, {})
+    _recover_snapshot(sf, st)
+    if snap is not None:
+        F.reconcile(st, snap, stored_lanes=stored_lanes)
+    current = {k: v for k, v in current.items() if not F.obsolete(st, k)}
     new = [k for k in current if not alert_delivered(st, k, t)]
     if not commit and new:
         save_json(sf, {**st, "t": t, "wait_t": t})
         return new
     last = {k: v for k, v in (st.get("last") or {}).items() if t - v < REWAKE_S}
-    reported = set(st.get("reported", [])) & set(current)
-    keep = reported | set(current)                    # 此刻在场的都算报过：新报的与 REWAKE_S 内再出现的
-    last.update({k: t for k in keep})
+    keep = {k for k in st.get("reported", []) if k.startswith(EACH_TIME)}
+    keep.update(k for k in current if not k.startswith(EACH_TIME))
+    keep.update(F.receipts(st, new, "reported"))
+    last.update({k: t for k in keep if not k.startswith(EACH_TIME)})
     upd = {**st, "reported": sorted(keep), "last": last, "t": t, "wait_t": t}     # wait_t 只在这里写（wait_check 判一次）：gone_since / unattached_since 看它；holder、refused（_claim）照留
     pnw = upd.get("pending_no_work")
     if isinstance(pnw, dict) and pnw.get("key") in keep:
@@ -180,16 +238,17 @@ def commit_delivery(
     t = util.now() if t is None else t
     deliv = {str(k) for k in delivered if k}
     with PJ._reg_locked():
-        raw = load_json(sf, {})
-        st = raw if isinstance(raw, dict) else {}
+        st = load_json_strict(sf, {})
+        _recover_snapshot(sf, st)
         last = {k: v for k, v in (st.get("last") or {}).items() if t - v < REWAKE_S}
+        # 回执只确认本次送出的事件。是否消失由 reconcile 在读取完整快照时判定。
+        deliv = F.receipts(st, deliv, "reported")
         rep = set(st.get("reported", []))
         if current_keys is not None:
-            cur = {str(k) for k in current_keys if k}
-            keep = (rep & cur) | cur | deliv | {k for k in rep if k.startswith("page:")}
-        else:
-            keep = rep | deliv
-        last.update({k: t for k in keep})
+            rep = {k for k in rep if k.startswith(("page:", *EACH_TIME))}
+            rep.update(k for k in current_keys if k and not k.startswith(EACH_TIME))
+        keep = rep | deliv
+        last.update({k: t for k in keep if not k.startswith(EACH_TIME)})
         upd = {**st, "reported": sorted(keep), "last": last, "t": t, "wait_t": t}
         pnw = upd.get("pending_no_work")
         if isinstance(pnw, dict) and pnw.get("key") in keep:
@@ -214,8 +273,7 @@ def is_active(pid: str) -> bool:
 def read_wait_snapshot(pid: str, out: Path) -> tuple[dict[str, Any], bool]:
     """在统一锁序（PJ._reg_locked -> _RID_LOCK）下原子读取项目 wait_state.json 与当前活跃长轮询状态（#1146）。"""
     with PJ._reg_locked():
-        raw = load_json(state_file(out), {})
-        st = raw if isinstance(raw, dict) else {}
+        st = load_json_strict(state_file(out), {})
         active = is_active(pid)
     return st, active
 
@@ -224,29 +282,17 @@ def sync_collect_state(
     pid: str,
     out: Path,
     *,
-    current_keys: set[str],
-    can_prune_each_time: bool,
     no_work_alert: Mapping[str, Any] | None,
     no_work_since: float | None,
     no_work_wake_s: float,
     t: float,
 ) -> tuple[dict[str, Any], bool]:
-    """采集侧在统一锁序下同步 wait_state.json 并原子返回 (state, active)（#1146）：
-    1. 采集确认某 EACH_TIME（如 failed:）告警已从新鲜快照消失时，从 reported 清理，防断联期间“消失再复现”被误当已领走；
-    2. 维护 pending_no_work：曾挂过 wait 的项目跑空但尚未被领走时暂存待送达跑空事件，防止宽限期内新任务开始吞掉上一批跑完提醒；
-       已被领走或超 no_work_wake_s 自动清理。"""
+    """采集构建时只维护上一批跑空提醒，失败记录等快照发布成功后再同步。"""
     sf = state_file(out)
     with PJ._reg_locked():
-        raw = load_json(sf, {})
-        st = dict(raw) if isinstance(raw, dict) else {}
+        st = load_json_strict(sf, {})
         active = is_active(pid)
         changed = False
-        if can_prune_each_time and st.get("reported"):
-            old_rep = list(st.get("reported") or [])
-            new_rep = [k for k in old_rep if not (str(k).startswith(EACH_TIME) and k not in current_keys)]
-            if new_rep != old_rep:
-                st["reported"] = new_rep
-                changed = True
         has_wait_hist = isinstance(st.get("wait_t"), (int, float)) and not isinstance(st.get("wait_t"), bool)
         pnw = st.get("pending_no_work")
         if pnw is not None:
@@ -287,12 +333,12 @@ def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, 
         return
     sf = state_file(out)
     with PJ._reg_locked():
-        raw = load_json(sf, {})
-        st = dict(raw) if isinstance(raw, dict) else {}
+        st = load_json_strict(sf, {})
+        _recover_snapshot(sf, st)
         kept = load_escalated_pushed(st, t, keep_s)
-        for k in ks:
-            kept[k] = float(t)
         st["escalated_pushed"] = kept
+        for k in F.receipts(st, ks, "escalated_pushed"):
+            kept[k] = float(t)
         save_json(sf, st)
 
 
@@ -315,7 +361,7 @@ def gone_since(
         return None
     if active is True or (active is None and pid and is_active(pid)):
         return None
-    data = load_json(state_file(out), {}) if st is None else st
+    data = load_json_strict(state_file(out), {}) if st is None else st
     last = data.get("wait_t")
     if not isinstance(last, (int, float)) or isinstance(last, bool):
         return None
@@ -349,7 +395,7 @@ def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mi
     wid 为空（wait --job 或不带 wid 的旧客户端）保留原有 w/wt/old，不挡也不踢。调用方持着登记锁。"""
     if not sess:
         return
-    st = load_json(sf, {})
+    st = load_json_strict(sf, {})
     h = st.get("holder") or {}
     alive = t - (h.get("t") or 0) < WAIT_GONE_S
     if h.get("s") and h["s"] != sess and alive and not take:
@@ -388,7 +434,7 @@ def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mi
 def dup_refused(out: Path, t: float | None = None) -> _Refusal | None:
     """别的会话想挂 wait 被拦下了（#142，_claim 记的 refused）：DUP_SHOW_S 内、holder 还在时返回 {a: 被拦的账号, t: 时刻}，否则 None。"""
     t = util.now() if t is None else t
-    st = load_json(state_file(out), {})
+    st = load_json_strict(state_file(out), {})
     r, h = st.get("refused") or {}, st.get("holder") or {}
     if not r.get("t") or t - r["t"] >= DUP_SHOW_S or t - (h.get("t") or 0) >= WAIT_GONE_S:
         return None
@@ -411,7 +457,7 @@ def check_told(cfg: DB.JsonRow, sf: Path, overview: Path | None = None, *, remem
     """labmon check 末尾列的：项目已归档的那句，与 wait 还没报过的页面上的改动（wake 里 page: 开头的，records.tell 写的，#121）。
     列出的记进 wait 的已报列表（只加不删，别的告警的记账不动），之后 wait 不重报。"""
     gone = PJ.archived_msg(cfg["id"])
-    st = load_json(sf, {})
+    st = load_json_strict(sf, {})
     seen = set(st.get("reported", []))
     new = {k: m for k, m in _wakes(cfg["id"], None, overview).items() if k.startswith("page:") and k not in seen}
     if new and remember:
@@ -527,6 +573,7 @@ def wait_check(
     if gone:                                          # 已归档：每次都报、不记账（会话再跑 wait 也立刻知道），不报 collector_stale
         return {"archived": gone}
     snap = load_json(out / "snapshot.json", None)
+    stored_lanes = {ln["id"] for ln in (snap or {}).get("lanes", []) if "id" in ln}
     if snap is not None and viewer:
         from . import colabpool as CLP
         snap = CLP.filter_project_snapshot_for_viewer(snap, viewer)
@@ -548,7 +595,7 @@ def wait_check(
         current["collector_stale"] = stale
     if out_current is not None:
         out_current.update(current)
-    return {k: current[k] for k in _new_alerts(sf, current, commit=commit)}
+    return {k: current[k] for k in _new_alerts(sf, current, commit=commit, snap=snap, stored_lanes=stored_lanes)}
 
 
 def _fresh_live(snap: DB.JsonRow | None, name: str) -> bool:
@@ -1627,6 +1674,22 @@ def _wait_committing(pid: str, stop_ev: threading.Event | None, timeout: float =
         _COMMIT_COND.wait(timeout=min(rem, 0.05))
 
 
+@contextmanager
+def _claim_window(pid: str, stop_ev: threading.Event | None) -> Iterator[None]:
+    """在登记锁内复核在途响应，保持到本次领取登记完成。等前次响应时放开登记锁。"""
+    while True:
+        with PJ._reg_locked():
+            with _RID_LOCK:
+                pending = _COMMITTING.get(pid)
+            if not pending:
+                yield
+                return
+        with _COMMIT_COND:
+            _wait_committing(pid, stop_ev)
+            if _COMMITTING.get(pid) or (stop_ev is not None and stop_ev.is_set()):
+                raise Busy("上一次等待响应尚未提交或服务正在重启，请稍后重试")
+
+
 def _sig(out: Path, w: JobWatch | None) -> tuple[Any, ...]:
     """判告警要读的文件的修改时刻与 Colab 池队列/成员版本（不含余额噪声，成员变化即时失效重判，P1-04/P2-08）。"""
     from . import colabpool as CLP
@@ -1735,11 +1798,14 @@ def _wait(pid: str, names: list[str], watch: Mapping[str, Any] | None, hold: flo
             s = _sig(out, w)
             if s != sig or last_mono is None or mono_now - last_mono >= POLL_S or mono_now >= mono_end:
                 sig, last_mono = s, mono_now
-                now = util.now()
                 st: dict[_JobKey, _WatchedJob] = w.check() if w else {}
                 cur_keys: set[str] = set()
-                with PJ._reg_locked():
+                with _claim_window(pid, stop_ev):
+                    now = util.now()
                     PJ.require(pid)
+                    with _RID_LOCK:
+                        if rid and rid in _RIDS:
+                            return _RIDS[rid][1], [], set(), sf
                     if PJ.meta(pid) != registration:
                         raise PJ.Refused(409, f"项目 {pid} 的登记已变化，请重新运行 labmon wait")
                     _claim(pid, sf, session, who, take and not mine, mine, now, plain_wid)    # 别的会话在等、或本会话已被新普通 wait 接替就挡下，不领告警（#142、#165）

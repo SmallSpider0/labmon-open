@@ -1399,6 +1399,9 @@ class LabmonAgent:
         if not cid:
             return
         res = self.execute_op(op, payload)
+        # 写操作先唤醒同步，回执网络阻塞时也能采到新代次。两条链路允许乱序到达。
+        if op not in ("ping", "probe_now", "queue_ls", "queue_read_env", "job_log", "project_worker_state"):
+            self._wake_sync.set()
         ack_body = {
             "cmd_id": cid,
             "ok": bool(res.get("ok")),
@@ -1411,8 +1414,6 @@ class LabmonAgent:
             self.http.request("POST", "/api/agent/ack", body=ack_body, timeout=20.0)
         except Exception as e:  # noqa: BLE001
             _log("回报指令 %s(%s) 回执失败：%s" % (op, cid[:8], e))
-        if op not in ("ping", "probe_now", "queue_ls", "queue_read_env", "job_log", "project_worker_state"):
-            self._wake_sync.set()
 
     def _exec_worker_op(self, op: str, payload: dict) -> dict:
         """经唯一实现 worker/ops.py 执行队列编辑与受限日志操作（#690 U6 / #725）；未同步最新包时 fail-closed。"""
@@ -3561,19 +3562,22 @@ class EphemeralAgent(LabmonAgent):
         if storage.get("projects"):
             storage["projects"] = {k: p for k, p in storage["projects"].items() if p not in retired}
 
-    def _resolve_job_logs_dir(self, root: str, jobs_rel: str) -> str:
+    def _resolve_job_logs_dir(self, root: str, jobs_rel: str) -> Optional[str]:
         """从清单旁 .env 解析 QUEUE_LOGS（与 probe.py 同口径），供未跑 probe 时直接读取任务日志 PHASE。"""
+        osutil = _load_worker_osutil(self.worker_home)
+        if not hasattr(osutil, "queue_dirs"):
+            return None
         env_rel = re.sub(r"\.txt$", ".env", jobs_rel)
         ep = os.path.join(root, env_rel)
         env_txt = ""
         try:
             with open(ep, "r", encoding="utf-8", errors="replace") as fh:
                 env_txt = fh.read()
-        except OSError:
+        except FileNotFoundError:
             pass
-        m = re.search(r'^(?:export\s+)?QUEUE_LOGS=("[^"]*"|\'[^\']*\'|\S+)', env_txt, re.M)
-        raw = (m.group(1) if m else "results/_logs").strip("\"'")
-        return os.path.join(root, os.path.expanduser(raw))
+        except OSError:
+            return None
+        return osutil.queue_dirs(root, env_txt)[1]
 
     def _refresh_phase(self, *, status: Optional[dict] = None, probe: Optional[dict] = None) -> None:
         """从在跑任务日志汇总当前实例级 phase（#786）：
@@ -3607,7 +3611,7 @@ class EphemeralAgent(LabmonAgent):
                     phases.append("running")
                     continue
                 ldir = self._resolve_job_logs_dir(root, qrel)
-                ph = self._read_cached_log_phase(wp, os.path.join(ldir, name + ".log"))
+                ph = self._read_cached_log_phase(wp, os.path.join(ldir, name + ".log")) if ldir else None
                 phases.append(ph or "running")
         self._phase = wp.aggregate_phases(phases)
 
@@ -3756,12 +3760,13 @@ class EphemeralAgent(LabmonAgent):
                 # 防止默认落回 Drive FUSE 引发文件锁失败，同时完整保留用户自定义变量（#739）；
                 # 以及兼容先前未带标记自动生成的外置运行目录
                 runs_seg = "/runs/%s/" % self.project
-                for key in ("QUEUE_STATE", "QUEUE_LOGS"):
-                    m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, old_env, re.M)
-                    if not m:
+                osutil = _load_worker_osutil(self.worker_home)
+                if not hasattr(osutil, "queue_dirs"):
+                    raise RuntimeError("缺少 worker/osutil.py（queue_dirs），无法核对清单运行目录")
+                for val in osutil.queue_dirs("", old_env, state="", logs=""):
+                    if not val:
                         need_rewrite = True
                         break
-                    val = m.group(1).strip().strip("\"'")
                     if wp.is_abs_path(val) and runs_seg in wp.norm_path(val) and not wp.path_under(val, root) and not wp.path_under(val, self.data_root):
                         need_rewrite = True
                         break

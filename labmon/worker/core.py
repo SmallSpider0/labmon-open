@@ -2590,6 +2590,18 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         out.update({n: "failed" for n in m_failed})
         return out
 
+    def _sleep_snapshot(self, q, rows, signature):
+        """与重跑共用清单短锁。抢不到锁留到下轮，拿到后重查放行条件，避免缓存清理前的空队列。"""
+        try:
+            with _OS.file_lock(q["jobs_path"] + ".lock", nonblocking=True):
+                if _P.file_sig(q["jobs_path"]) != signature:
+                    return None
+                if _Q.next_jobs(q, rows=rows) or not q.get("_state_ok"):
+                    return None
+                return self._mark_snapshot(q["state"], rows)
+        except OSError:
+            return None
+
     def _emit_qend(self, q):
         """队列确认跑空时的唯一结束边沿（普通队列 requests 与共享清单 shared_round 共用，#943）：
         仅对本机曾经历过活动的队列（q["key"] in self.active）写 qlog、发 qend 事件、移出 self.active，
@@ -2697,8 +2709,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 else:
                     ent["rsig"] = q.get("_rsig")
                 q["empty_since"] = round(ent["since"])
-                if now - ent["since"] >= _P.IDLE_REG_S and q.get("_env_ok", True) and jsig0 is not None and _P.file_sig(q["jobs_path"]) == jsig0:
-                    sm = self._mark_snapshot(q["state"], rows)
+                if now - ent["since"] >= _P.IDLE_REG_S and q.get("_env_ok", True) and jsig0 is not None:
+                    sm = self._sleep_snapshot(q, rows, jsig0)
                     if sm is not None:
                         ent["sig"] = jsig0
                         ent["sleep"] = True

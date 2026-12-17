@@ -24,6 +24,53 @@ from labmon.config import ConfigError, load, parse_time  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 
 
+class StandaloneProbeTest(LargeTest):
+    def test_generation_rejects_missing_duplicate_or_reversed_boundaries(self):
+        from tools import sync_probe as sync
+        read_text = Path.read_text
+        src = sync.ROOT / "worker/osutil.py"
+        for path, begin, end in ((src, "# 探针共享段开始", sync.END), (sync.PROBE, sync.BEGIN, sync.END),
+                                 (src, "def is_windows():", "def win_probe_ok(proc_dir=None):")):
+            original = path.read_text(encoding="utf-8")
+            left, _, tail = original.partition(begin)
+            middle, _, right = tail.partition(end)
+            reverse = left + end + middle + begin + right
+            for bad in (original.replace(begin, ""), original.replace(end, ""), original + begin,
+                        original + end, reverse, original.replace(end, end + "旧标记"), original.replace(begin, "前缀" + begin)):
+                with mock.patch.object(Path, "read_text", lambda p, **kw: bad if p == path else read_text(p, **kw)):
+                    with self.assertRaises(ValueError):
+                        sync.render()
+
+    def test_single_file_and_stdin_share_worker_generation(self):
+        """探针脱离仓库运行时仍解析变量展开、失败标记和重跑代次。"""
+        import base64
+        import subprocess
+        from tools import sync_probe
+
+        source = sync_probe.PROBE.read_text(encoding="utf-8")
+        self.assertEqual(source, sync_probe.render(), "请运行 python3 tools/sync_probe.py 同步探针")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "probe.py"
+            script.write_text(source, encoding="utf-8")
+            (root / "q.txt").write_text("j|echo ok\n", encoding="utf-8")
+            (root / "q.env").write_text("BASE=custom\nQUEUE_STATE=$BASE/state\n", encoding="utf-8")
+            state = root / "custom/state"
+            state.mkdir(parents=True)
+            (state / "j.failed").touch()
+            (state / P.RETRY_FILE).write_text('{"seq":2,"jobs":{"j":1}}', encoding="utf-8")
+            q = {"id": "q", "type": "gpu_queue", "root": tmp, "jobs": "q.txt"}
+            arg = base64.b64encode(json.dumps({"queues": [q]}).encode()).decode()
+            for entry in ("-", str(script)):
+                with self.subTest(entry=entry):
+                    result = subprocess.run([sys.executable, "-IS", entry, arg], cwd=tmp, input=source,
+                                            text=True, encoding="utf-8", capture_output=True, timeout=20, check=True)
+                    out = json.loads(result.stdout)
+                    self.assertFalse(out["errors"])
+                    self.assertEqual(out["queues"]["q"]["retry_seq"], 2)
+                    self.assertEqual(out["queues"]["q"]["failures"]["j"]["seq"], 1)
+
+
 class LocalQueueTest(LargeTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -600,7 +647,7 @@ class LocalQueueTest(LargeTest):
         jl = root / "jobs" / "q.txt"
         jl.write_text("x_hold|sleep 1   # est_min=60\n" + jl.read_text() + "k_job|echo\n")
         (root / "state" / "k_job.failed").write_text("")
-        with open(root / "state" / "queue.log", "a") as f:
+        with open(root / "state" / "queue.log", "a", encoding="utf-8") as f:
             f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} 开始 k_job\n{dt.datetime.now():%Y-%m-%d %H:%M:%S} 失败 k_job（退出码 143，见 x）\n")
         snap = C.collect(load(write_config(self.d, root, out)))
         jobs = {j["id"]: j for j in snap["jobs"]}
@@ -609,7 +656,7 @@ class LocalQueueTest(LargeTest):
         self.assertIsNone(hold["group"])
         self.assertTrue(snap["lanes"][0]["has_hold"])
         self.assertEqual(jobs["k_job"]["killed"], 143)
-        fa = next(a for a in snap["alerts"] if a["key"] == "failed:k_job")
+        fa = next(a for a in snap["alerts"] if a["key"].startswith("failed:k_job:q:") and ":r0:m:" in a["key"] and ":t:" in a["key"])
         msg = fa["msg"]
         self.assertIn("被终止", msg)
         self.assertIn("labmon queue retry here jobs/q.txt --project out --job k_job", msg)

@@ -150,9 +150,10 @@ labmon/announcements.py 手工公告、维护与暂停横幅、定时推送和�
 labmon/maint.py         看板服务的计划维护（labmon server maint）：/healthz、体检与总览小卡读它
 labmon/projects.py      项目的登记（状态根的 projects/<id>/：配置、done_when 的文件、输出目录；推 put_config、取 get_config、页面上改 set_config）与归档、恢复
 labmon/projsync.py      项目目录里的 monitor.toml 与看板上那份同步：labmon project push|pull、labmon wait 每轮的 sync
-labmon/client.py        命令行经看板接口做事：入口回退、令牌、登录与更新
+labmon/client.py        命令行入口、令牌、登录与更新。重跑回执异常时停止重发，先核对清单
 labmon/dist.py          从 main 的已提交文件生成客户端 wheel 与安装脚本
 labmon/api.py           命令行那几条命令（借卡、归还、临时指令、worker、project init、check；只读的 project list、status、disk、records）在看板服务这边的做法，回 {rc, out, err}
+labmon/failures.py      失败尝试、重跑代次、旧键迁移、历史回收与两渠道回执
 labmon/waits.py         labmon wait 在看板这边：新告警与全局消息、按名字认任务、长轮询 /api/wait
 labmon/lease.py         服务租约：每个 worker_home 下一份，只有主动 worker 的输入、平台与组内服务器、发通知；备用只读租约（labmon server lease）
 labmon/backup.py        冷备与恢复：打包状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出）与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 验库后恢复并兼容旧纯 JSONL 冷备自动迁移

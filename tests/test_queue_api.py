@@ -189,6 +189,11 @@ class QueueValidationTest(LargeTest):
             finally:
                 WC.HOME = old_home
 
+    def test_env_from_expanded_directories_do_not_collide(self):
+        base = 'BASE=results\nQUEUE_STATE=$BASE/_queue_demo\nexport QUEUE_LOGS="${BASE}/_logs_demo"\n'
+        _, state, logs = QCTL.build_env_text("demo.txt", base)
+        self.assertEqual((state, logs), ("results/_queue_demo_new", "results/_logs_demo_new"))
+
     def test_validate_par_new_name_and_env_builder(self):
         """#336：par 范围校验、头部重写、新清单名校验与 .env 隔离生成。"""
         self.assertEqual(QCTL.validate_par(1), 1)
@@ -613,7 +618,7 @@ class QueueOpsAndServerTest(LargeTest):
         self.assertEqual(lines_ok, ["j1", "j_fail", "t_ok_after", "t_ok_any", "t1"])
 
     def _assert_reorder_deadlocks(self, amy):
-        # 8. 重排引入串行逆序依赖（u1 被置尾排到等它的 d1 后面）-> _check_cycle 拒绝 400、不落盘
+        # 8. 重排引入串行逆序依赖（u1 被置尾排到等它的 d1 后面）-> worker.ops.check_cycle 拒绝 400、不落盘
         (self.pa_root / "q2.txt").write_text("u1 | echo u1\nd1 | echo d1  # after=u1\n")
         q2_serial = (self.pa_root / "q2.txt").read_text()
         with self.assertRaises(QCTL.QueueError) as cm:
@@ -1760,6 +1765,91 @@ class QueueOpsAndServerTest(LargeTest):
 class QueueCliTest(SmallTest):
     """本机 CLI 参数解析测试（labmon queue ls|add|rm|move）。"""
 
+    def _retry_http(self, status, raw, *args):
+        resp = mock.MagicMock(status=status, headers={})
+        resp.read.return_value = raw
+        op = mock.MagicMock()
+        op.open.return_value.__enter__.return_value = resp
+        with mock.patch.object(CLI.client, "token", return_value=None), \
+                mock.patch.object(CLI.client.dist, "version", return_value="test"), \
+                mock.patch.object(CLI.client, "servers", return_value=[dict(url="https://example.invalid", ctx=None)] * 2), \
+                mock.patch.object(CLI.client, "opener", return_value=op), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc = CLI.cmd_queue(["retry", "29", "q.txt", "--project", "pa", *args])
+        op.open.assert_called_once()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_retry_http_requires_success_receipt(self):
+        old = dict(ok=True, out="重跑完成\n", retried=["j"])
+        incomplete = dict(old, retry_seq=1, state_id="a" * 24)
+        current = dict(incomplete, state_dir="/s", previous_mtimes={"j": 1.0})
+        pool = dict(old, backend="colab_pool", retried_attempts={"j": dict(attempt_id=None, end_ts=None)})
+        invalid = [dict(old, ok=1), dict(old, error="失败"), dict(old, maybe=True), dict(old, out=""),
+                   dict(old, retried=["x"]), dict(old, retried=[]), dict(old, retried=["j", "j"]),
+                   dict(current, retry_seq=None), dict(current, initial_ids={"j": "b" * 24}),
+                   incomplete, dict(incomplete, previous_mtimes={"j": 1.0}), dict(pool, retried_attempts={}),
+                   dict(pool, retried_attempts={"j": dict(attempt_id=None, end_ts=True)})]
+        for raw in (b"", b"bad", b"[]", b"{}", b'{"ok":false,"ok":true,"retried":["j"],"out":"ok"}',
+                    *(json.dumps(d).encode() for d in invalid)):
+            with self.subTest(raw=raw):
+                rc, out, err = self._retry_http(200, raw, "--job", "j", "--json")
+                self.assertEqual((rc, out), (3, ""))
+                self.assertIn("核对清单", err)
+        for reply in (old, current, pool, dict(pool, retried_attempts={"j": dict(attempt_id="a", end_ts=100)})):
+            self.assertEqual(self._retry_http(200, json.dumps(reply).encode(), "--job", " j "), (0, old["out"], ""))
+        empty = dict(old, retried=[], out="没有失败任务\n")
+        self.assertEqual(self._retry_http(200, json.dumps(empty).encode(), "--all-failed"), (0, empty["out"], ""))
+
+    def test_retry_ambiguous_standby_never_redispatches(self):
+        for raw in (b'{"standby":1}', b'{"standby":false,"standby":true}', b'{"standby":true,"maybe":true}',
+                    b'{"standby":true,"ok":true,"retried":["j"]}'):
+            with self.subTest(raw=raw):
+                code, _, err = self._retry_http(409, raw, "--job", "j")
+                self.assertEqual(code, 3)
+                self.assertIn("核对", err)
+
+    def test_retry_redirect_cannot_replay_after_followup_connection_failure(self):
+        from email.message import Message
+        import urllib.request
+        import urllib.error
+
+        for status in (301, 302, 303, 307, 308):
+            seen = []
+            def respond(req):
+                seen.append(req.get_method())
+                if req.get_method() != "POST":
+                    raise urllib.error.URLError(ConnectionRefusedError())
+                headers = Message()
+                headers["Location"] = "/other"
+                res = urllib.response.addinfourl(io.BytesIO(b""), headers, req.full_url, status)
+                res.msg = "跳转"
+                return res
+            servers = [dict(url="http://example.invalid", ctx=None)] * 2
+            with mock.patch.object(CLI.client, "servers", return_value=servers), \
+                    mock.patch.object(CLI.client, "token", return_value=None), \
+                    mock.patch.object(CLI.client.dist, "version", return_value="test"), \
+                    mock.patch.object(urllib.request.HTTPHandler, "http_open", side_effect=respond):
+                with self.assertRaisesRegex(CLI.client.Failed, "核对"):
+                    CLI.client.call("POST", "/api/queue/retry", {"names": ["j"]}, patience=0)
+            self.assertEqual(seen, ["POST"])
+
+    def test_retry_requires_boolean_all_failed(self):
+        for flag in ("false", "true", 1, []):
+            with mock.patch.object(SV.QCTL, "retry_jobs", return_value={}) as retry:
+                with self.assertRaises(U.Denied):
+                    SV.Handler._api_queue_retry(mock.Mock(), "", dict(project="p", host="h", jobs="q", all_failed=flag), mock.Mock())
+                retry.assert_not_called()
+
+    def test_retry_real_standby_can_fail_over(self):
+        replies = [(409, dict(standby=True, error="备用"), {}), (200, dict(ok=True, retried=[], out="空\n"), {})]
+        with mock.patch.object(CLI.client, "token", return_value=None), \
+                mock.patch.object(CLI.client, "servers", return_value=[{"url": "a"}, {"url": "b"}]), \
+                mock.patch.object(CLI.client, "_once", side_effect=replies) as call, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(CLI.cmd_queue(["retry", "29", "q.txt", "--project", "pa", "--all-failed"]), 0)
+        self.assertEqual(out.getvalue(), "空\n")
+        self.assertEqual([c.args[0]["url"] for c in call.call_args_list], ["a", "b"])
+
     def test_parse_queue_target(self):
         self.assertEqual(CLI.parse_queue_target("29:jobs.txt"), ("29", "jobs.txt"))
         self.assertEqual(CLI.parse_queue_target("29:sub/jobs.txt"), ("29", "sub/jobs.txt"))
@@ -1775,6 +1865,8 @@ class QueueCliTest(SmallTest):
 
         def fake_call(method, path, body=None, **_kw):
             calls.append((method, path, body))
+            if path == "/api/queue/retry":
+                return {"ok": True, "out": "OK\n", "retried": body.get("names", [])}
             return {"ok": True, "out": "OK\n"}
 
         with mock.patch.object(CLI, "_call", side_effect=fake_call):
@@ -1938,6 +2030,29 @@ class QueueRetryTest(LargeTest):
             os.environ["LABMON_HOSTS"] = self.prev_hosts
         self.td.cleanup()
 
+    def test_committed_retry_preserves_receipt_after_local_state_error(self):
+        body = dict(project="pa", host="h1", jobs="q1.txt", names=["j_fail1"])
+        for error in (OSError("只读"), ValueError("历史损坏")):
+            handler, project = mock.Mock(), mock.Mock()
+            handler.board.projects = {"pa": project}
+            result = dict(ok=True, retried=["j_fail1"], out="已重跑\n", audit_warning="请补录")
+            with mock.patch.object(SV.QCTL, "retry_jobs", return_value=result) as retry, \
+                    mock.patch.object(SV.WT, "reset_retried", side_effect=error), mock.patch.object(SV, "log"):
+                SV.Handler._api_queue_retry(handler, "", body, self.amy)
+            retry.assert_called_once()
+            project.wake.set.assert_called_once()
+            handler.board.overview.wake.set.assert_called_once()
+            code, data = handler._json.call_args.args
+            self.assertEqual(code, 200)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["audit_warning"], "请补录")
+            self.assertIn("已生效", data["state_warning"])
+            with mock.patch.object(CLI.client, "call", return_value=data), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err, mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(CLI.cmd_queue(["retry", "h1", "q1.txt", "--project", "pa", "--job", "j_fail1"]), 0)
+                self.assertIn(data["state_warning"], err.getvalue())
+                self.assertIn("请补录", err.getvalue())
+
     def test_retry_ssh_single_and_utime_wakeup(self):
         # 模拟休眠 3 天的清单文件，重跑后删 .failed/.rc 且 mtime 变化以唤醒 worker
         # 同时验证 .env 使用 `export QUEUE_STATE=...` 时 SSH 路径复用唯一 parse_dotenv 解析
@@ -2038,10 +2153,156 @@ class QueueRetryTest(LargeTest):
         self.assertIn("依赖成环", cm.exception.msg)
         self.assertTrue((self.st_dir / "j_a.failed").exists())
 
+    def test_retry_ambiguous_result_never_redispatches_and_wakes(self):
+        from labmon import agent as AG
+        handler = mock.Mock()
+        project = mock.Mock()
+        handler.board.projects = {"pa": project}
+        ssh = dict(id="h1", ssh="fake", worker_home=str(self.work_home))
+        agent = dict(id="ag1", transport="agent", standalone=True, data_root=str(self.root))
+        for via, result in ((ssh, (255, "中断")), (ssh, (0, "{")), (ssh, ConnectionError()),
+                            (agent, {"rc": 255, "error": "超时"}),
+                            (agent, {"rc": 1, "data": None})):
+            handler.reset_mock()
+            project.reset_mock()
+            body = dict(project="pa", host=via["id"], jobs="q1.txt", all_failed=True)
+            candidates = [ssh, dict(ssh, id="peer")] if via is ssh else [agent]
+            with self.subTest(result=result), mock.patch.object(SV, "snapshot", return_value=self.snap), \
+                    mock.patch.object(QCTL.W, "via_candidates", return_value=candidates), \
+                    mock.patch.object(QCTL.W, "ssh", side_effect=[result, (0, '{"ok":true,"retried":[]}')]) as run, \
+                    mock.patch.object(AG, "require_current_bundle", return_value=None), \
+                    mock.patch.object(AG, "dispatch", return_value=result) as dispatch:
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    SV.Handler._api_queue_retry(handler, "", body, self.amy)
+                self.assertEqual((cm.exception.code, cm.exception.maybe), (502, True))
+                self.assertEqual(run.call_count + dispatch.call_count, 1)
+                handler._json.assert_not_called()
+                handler.board.overview.wake.set.assert_called_once()
+                project.wake.set.assert_called_once()
+
+    def test_retry_cli_dispatch_once(self):
+        import sqlite3
+        from labmon import agent as AG
+        from types import SimpleNamespace
+
+        ssh = dict(id="h1", ssh="fake", worker_home=str(self.work_home))
+        agent = dict(id="ag1", transport="agent", standalone=True, data_root=str(self.root))
+        partial = dict(ok=False, code=503, error="部分放行")
+        incomplete = dict(ok=True, retried=["j_fail1"], retry_seq=1, state_id="a" * 24)
+        done = dict(incomplete, state_dir=str(self.st_dir), previous_mtimes={"j_fail1": 1.0})
+        wrong_dir = dict(done, initial_ids={"j_fail1": "b" * 24})
+        need = '{"need_bundle":true}'
+        for host, reply, code in (
+            (ssh, (255, ""), 502), (ssh, (2, json.dumps(partial)), 503),
+            (ssh, subprocess.TimeoutExpired("ssh", 1), 504), (ssh, (0, json.dumps(done)), 200),
+            (ssh, (0, json.dumps(incomplete)), 502), (agent, dict(ok=True, rc=0, data=incomplete), 502),
+            (agent, dict(ok=True, rc=0, data=dict(done, previous_mtimes={})), 502),
+            (ssh, (0, json.dumps(done) + "\n" + need), 502), (ssh, (0, need + "\n" + json.dumps(done)), 502),
+            (ssh, (0, need + "\n" + need), 502), (ssh, (0, '{"need_bundle":1}'), 502),
+            (ssh, (0, '{"need_bundle":false,"need_bundle":true}'), 502), (ssh, (0, json.dumps(wrong_dir)), 502),
+            (agent, dict(ok=True, rc=0, data=wrong_dir), 502),
+            (agent, dict(ok=True, rc=0, error="失败", data=dict(ok=True, retried=[])), 502),
+            (agent, dict(ok=False, rc=255), 502), (agent, dict(ok=True, rc=2, data=partial), 502),
+            (agent, dict(ok=True, rc=0, data=partial), 502), (agent, dict(ok=True, rc=2, data=done), 502),
+            (agent, dict(ok=False, rc=2, data=partial), 503), (agent, dict(ok=True, rc=0, data=done), 200),
+        ):
+            h = mock.Mock()
+            h._matched_route = SimpleNamespace(handler="_api_queue_retry")
+            h._api_queue_retry = SV.Handler._api_queue_retry.__get__(h)
+            project = mock.Mock()
+            h.board.projects = {"pa": project}
+            h._json.side_effect = lambda status, data: (status, data, {})
+
+            def request(server, method, path, body, *_):
+                h._body.return_value = body
+                return SV.Handler._api(h, path, self.amy)
+
+            with self.subTest(reply=reply), mock.patch("labmon.service.log"), mock.patch.object(SV, "snapshot", return_value=self.snap), \
+                    mock.patch.object(QCTL.W, "via_candidates", return_value=[host, ssh]), \
+                    mock.patch.object(QCTL.W, "ssh", side_effect=[reply, (0, json.dumps(done))]) as run, \
+                    mock.patch.object(AG, "require_current_bundle", return_value=None), \
+                    mock.patch.object(AG, "dispatch", return_value=reply) as dispatch, \
+                    mock.patch.object(QCTL, "log_events", side_effect=sqlite3.OperationalError("忙")), \
+                    mock.patch.object(SV.WT, "reset_retried") as reset, \
+                    mock.patch.object(CLI.client, "token", return_value=""), \
+                    mock.patch.object(CLI.client, "servers", return_value=[{"url": "a"}, {"url": "b"}]), \
+                    mock.patch.object(CLI.client, "_once", side_effect=request) as http:
+                rc = CLI.cmd_queue(["retry", host["id"], "q1.txt", "--project", "pa", "--all-failed"])
+                self.assertEqual((http.call_count, run.call_count + dispatch.call_count), (1, 1))
+                status, data = h._json.call_args.args
+                self.assertEqual((status, rc), (code, 0 if code == 200 else 3))
+                self.assertTrue(data["audit_warning" if code == 200 else "maybe"])
+                self.assertEqual(reset.call_count, int(code == 200))
+                project.wake.set.assert_called_once()
+                h.board.overview.wake.set.assert_called_once()
+
+    def test_cli_lost_reply_does_not_consume_immediate_refailure(self):
+        from types import SimpleNamespace
+        from labmon.worker import osutil
+
+        handler = mock.Mock()
+        handler._matched_route = SimpleNamespace(handler="_api_queue_retry")
+        handler._api_queue_retry = SV.Handler._api_queue_retry.__get__(handler)
+        handler._json.side_effect = lambda code, data: (code, data, {})
+        marker = self.st_dir / "j_fail1.failed"
+        submitted = []
+
+        def local(host, remote, stdin="", timeout=None):
+            rc, out = self._ssh(host, remote, stdin, timeout)
+            reply = json.loads(out)
+            if reply.get("need_bundle"):
+                return rc, out
+            self.assertEqual(rc, 0, out)
+            submitted.append(reply["retry_seq"])
+            marker.touch()
+            return 255, "回执丢失"
+
+        def request(server, method, path, body, *_):
+            handler._body.return_value = body
+            return SV.Handler._api(handler, path, self.amy)
+
+        with mock.patch.object(SV, "snapshot", return_value=self.snap), \
+                mock.patch.object(QCTL.W, "ssh", side_effect=local), \
+                mock.patch.object(CLI.client, "token", return_value=""), \
+                mock.patch.object(CLI.client, "servers", return_value=[{"url": "a"}, {"url": "b"}]), \
+                mock.patch.object(CLI.client, "_once", side_effect=request) as http:
+            rc = CLI.cmd_queue(["retry", "h1", "q1.txt", "--project", "pa", "--all-failed"])
+        self.assertEqual((rc, http.call_count, submitted), (3, 1, [1]))
+        self.assertTrue(marker.exists())
+        self.assertEqual(osutil.retry_versions(self.st_dir)["jobs"]["j_fail1"], 1)
+
+    def test_retry_agent_missing_bundle_or_invalid_receipt(self):
+        from labmon import agent as AG
+
+        def retry():
+            return QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_fail1"], snap=self.snap)
+
+        with mock.patch.object(AG, "_bundle_sha", return_value=None), mock.patch.object(AG, "dispatch") as dispatch:
+            with self.assertRaises(QCTL.QueueError) as cm:
+                retry()
+            self.assertEqual(cm.exception.code, 409)
+            dispatch.assert_not_called()
+        valid = dict(ok=True, retried=["j_fail1"], state_id="a" * 24, retry_seq=1,
+                     state_dir=str(self.st_dir), previous_mtimes={"j_fail1": 1.0})
+        with mock.patch.object(AG, "_bundle_sha", return_value="bundle"), \
+                mock.patch.object(AG, "_load_state", return_value={"meta": {"worker_sha": "bundle"}}), \
+                mock.patch.object(AG, "dispatch") as dispatch:
+            for data in ({"ok": True, "retried": ["j_fail1"]}, dict(valid, retry_seq=True), dict(valid, retry_seq=-1),
+                         dict(valid, state_id=None), dict(valid, retried="j_fail1"), dict(valid, retried=["wrong"]),
+                         dict(valid, state_dir=""), dict(valid, previous_mtimes={"wrong": 1.0}),
+                         dict(valid, previous_mtimes={"j_fail1": float("nan")}), dict(valid, previous_mtimes={"j_fail1": True})):
+                dispatch.return_value = {"ok": True, "rc": 0, "data": data}
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    retry()
+                self.assertEqual(cm.exception.code, 502)
+                self.assertTrue(cm.exception.maybe)
+        self.assertTrue((self.st_dir / "j_fail1.failed").exists())
+
     def test_retry_agent_host_dispatch(self):
-        # 出站 HTTPS Agent 主机：真实执行 LabmonAgent._op_queue_retry（兼容 Windows/Linux 文件锁与路径）
+        # 出站 HTTPS Agent 主机：真实执行 LabmonAgent.execute_op（兼容 Windows/Linux 文件锁与路径）
         from labmon import agent as AG
         from labmon import labmon_agent as LA
+        from labmon.worker import osutil
 
         ag_wh = Path(str(self.work_home) + "_ag")
         (ag_wh / "worker").mkdir(parents=True, exist_ok=True)
@@ -2065,18 +2326,26 @@ class QueueRetryTest(LargeTest):
             return ag.execute_op(op, spec)
 
         removed_order = []
-        real_remove = os.remove
+        real_remove, real_replace = os.remove, os.replace
+
+        def track_replace(src, dst):
+            if os.path.basename(src).endswith(".failed"):
+                removed_order.append(os.path.basename(src))
+            return real_replace(src, dst)
 
         def track_remove(path):
             removed_order.append(os.path.basename(path))
             return real_remove(path)
 
-        with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch), \
+        with mock.patch.object(AG, "require_current_bundle", return_value=None), \
+             mock.patch.object(AG, "dispatch", side_effect=fake_dispatch), \
+             mock.patch.object(LA.os, "replace", side_effect=track_replace), \
              mock.patch.object(LA.os, "remove", side_effect=track_remove):
             res = QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_fail1"], snap=self.snap)
             self.assertTrue(res["ok"])
             self.assertEqual(res["retried"], ["j_fail1"])
-            self.assertEqual(removed_order, ["j_fail1.rc", "j_fail1.failed"])
+            release = osutil.released_name(osutil.retry_versions(self.st_dir), "j_fail1")
+            self.assertEqual(removed_order, ["j_fail1.rc", "j_fail1.failed", release])
             self.assertFalse((self.st_dir / "j_fail1.failed").exists())
             self.assertFalse((self.st_dir / "j_fail1.rc").exists())
             self.assertNotEqual(WP.file_sig(str(self.q_file)), sig_before)
@@ -2187,7 +2456,7 @@ class QueueRetryTest(LargeTest):
             }
         }
         C._lane(q_norm, cfg, snap_out, raw_norm, work, now)
-        failed_alerts = [a for a in snap_out["alerts"] if a["key"] == "failed:j1"]
+        failed_alerts = [a for a in snap_out["alerts"] if a["key"].startswith("failed:j1:q:") and ":r0:m:" in a["key"] and a["key"].endswith(f":t:{int(now - 10)}")]
         self.assertEqual(len(failed_alerts), 1)
         self.assertIn("labmon queue retry pool:gpu sub/jobs.txt --project pa --job j1", failed_alerts[0]["msg"])
 
@@ -2205,7 +2474,7 @@ class QueueRetryTest(LargeTest):
         }
         with mock.patch.dict(C.QUEUE_PARSERS, {"ephemeral": lambda raw, t: (raw["lane"], list(raw["jobs"]))}):
             C._lane(q_eph, cfg, snap_out, raw_eph, work, now)
-        eph_alerts = [a for a in snap_out["alerts"] if a["key"] == "failed:je"]
+        eph_alerts = [a for a in snap_out["alerts"] if a["key"].startswith("failed:je:q:") and a["key"].endswith(":r0")]
         self.assertEqual(len(eph_alerts), 1)
         self.assertIn("产物目录 /drive/run1", eph_alerts[0]["msg"])
         self.assertNotIn("labmon queue retry", eph_alerts[0]["msg"])

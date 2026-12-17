@@ -173,6 +173,9 @@ def strip_materialized_lanes(
                      and (ln.get("host"), ln.get("root")) in lease_roots)
     if dropped_keys or drop_lids:
         snap["jobs"] = kept_jobs
+        if "alerts" in snap:
+            snap["alerts"] = [a for a in snap["alerts"]
+                              if f"{a.get('lane')}/{a.get('job')}" not in dropped_keys]
         kept_lanes = [ln for ln in (snap.get("lanes") or ()) if str(ln.get("id") or "") not in drop_lids]
         snap["lanes"] = kept_lanes
         if "attempts" in snap:
@@ -714,7 +717,7 @@ def _filter_pool_alerts_and_events(
                     return False
             return True
 
-        out["alerts"] = [al for al in snap["alerts"] if _alert_allowed(al)]
+        out["alerts"] = [al for al in out["alerts"] if _alert_allowed(al)]
 
     if isinstance(snap.get("events"), list):
         out["events"] = [
@@ -767,6 +770,9 @@ def filter_project_snapshot_for_viewer(snap: dict[str, Any], viewer: Actor | str
     _filter_budget_for_viewer(viewer, allowed, snap, out, added_pool_data, proj_id)
 
     _filter_pool_alerts_and_events(snap, allowed, hidden_hids, hidden_lids, out)
+    if added_pool_data and proj_id:
+        from .. import collect as CL
+        CL.add_pool_failures(out, str(proj_id))
 
     # 8. 若有池被隐藏或补建，重算 summary 及派生项目状态（groups、no_work_since、跑空告警、all_done_ts）
     if hidden_lids or hidden_hids or added_pool_data:
