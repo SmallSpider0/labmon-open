@@ -4620,8 +4620,16 @@ def scan_drive_breakdown(
 ) -> dict | None:
     """方案 D 门控扫描执行器（纯 Python Drive v3，唯一实现，#712/#1239）：
     优先全盘 list_tree_entries（独立短超时与条目上限）；超时或条目超限时自动降级仅扫 labmon/ 并标 scope='labmon_only'；
-    失败返回 None，由调用方静默沿用上次缓存。"""
-    entries, err = client.list_tree_entries(max_entries=max_entries, timeout_s=timeout)
+    认证刷新异常、网络错误或扫描失败一律返回 None，由调用方保留已读额度并沿用上次缓存，绝不阻断 CU 上传。"""
+    from . import colab_drive as CD
+    from . import colab_drive_sync as CDS
+
+    try:
+        entries, err = client.list_tree_entries(max_entries=max_entries, timeout_s=timeout)
+    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
+        if not quiet:
+            print(f"[labmon] Google Drive 占用扫描失败（{CDS.redact_secrets(str(exc), ())}），沿用上次缓存", file=sys.stderr)
+        return None
     pool_kw: dict[str, Any] = {}
     if pool_root:
         pool_kw["pool_root"] = pool_root
@@ -4632,7 +4640,12 @@ def scan_drive_breakdown(
             entries, scope="full", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes, **pool_kw,
         )
     if err in ("timeout", "too_large") or (err is None and entries is not None and len(entries) > max_entries):
-        sub_entries, sub_err = client.list_tree_entries(["labmon"], max_entries=max_entries, timeout_s=timeout)
+        try:
+            sub_entries, sub_err = client.list_tree_entries(["labmon"], max_entries=max_entries, timeout_s=timeout)
+        except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
+            if not quiet:
+                print(f"[labmon] Google Drive 降级扫描失败（{CDS.redact_secrets(str(exc), ())}），沿用上次缓存", file=sys.stderr)
+            return None
         if sub_err is None and sub_entries is not None and len(sub_entries) <= max_entries:
             return aggregate_drive_entries(
                 sub_entries, scope="labmon_only", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes, **pool_kw,
@@ -4734,10 +4747,15 @@ def read_drive_quota(
             scan_kw["pool_root"] = norm_pool_root
         if pool_members is not None:
             scan_kw["pool_members"] = pool_members
-        scan_res = scan_drive_breakdown(
-            client, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
-            timeout=scan_timeout, max_entries=max_entries, quiet=quiet, **scan_kw,
-        )
+        try:
+            scan_res = scan_drive_breakdown(
+                client, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
+                timeout=scan_timeout, max_entries=max_entries, quiet=quiet, **scan_kw,
+            )
+        except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
+            if not quiet:
+                print(f"[labmon] Google Drive 占用扫描失败：{provider.redact(str(exc))}，沿用上次缓存", file=sys.stderr)
+            scan_res = None
         if scan_res is not None:
             cache_all[cache_key] = {
                 "live_bytes": live_b,
@@ -4788,7 +4806,7 @@ def drive_cleanup_cli(
             opener=opener or provider._opener or CD._LocalDriveOpener(provider),
         )
         client.empty_trash()
-    except (CD.DriveAuthError, CDS.DriveSyncError) as exc:
+    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
         print(f"[labmon] 清空 Google Drive 回收站失败：{provider.redact(str(exc))}", file=sys.stderr)
         return 3
     print("[labmon] 已清空 Google Drive 回收站，正在同步最新额度…")

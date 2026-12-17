@@ -6,8 +6,10 @@ import http.client
 import io
 import json
 import os
+import re
 import stat
 import threading
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -516,3 +518,76 @@ class PurePythonDriveOpsTest(MediumTest):
         self.assertIsNone(res2)
         self.assertEqual(err2, "timeout")
         self.assertEqual(sleeps, [])
+
+    def test_scan_401_refresh_auth_error_keeps_quota_cache_and_cu_sync(self) -> None:
+        from labmon import state as ST
+        # 1. 预置一条历史 Drive 占用扫描缓存
+        cache_p = EP._drive_cache_file()
+        cache_p.parent.mkdir(parents=True, exist_ok=True)
+        ST.save_json(cache_p, {
+            "drive": {
+                "live_bytes": 100,
+                "scanned_at": 1_899_000_000.0,
+                "pool_root": "",
+                "scan": {"at": 1_899_000_000.0, "scope": "full", "projects": {"demo": 1.25}, "shared": {}, "other_drive_gb": 0.5, "trashed_gb": 0.1},
+            }
+        })
+        # 2. /about 200 成功，随后 /files 401 且强制刷新抛 DriveAuthError(token_expired)
+        calls = [0]
+
+        def _cred_src():
+            calls[0] += 1
+            if calls[0] == 1:
+                return {"access_token": "ya29.member-1", "expires_at": 1_900_000_000.0, "scope": DO.DRIVE_SCOPE}
+            raise colab_drive.DriveAuthError(DO.INVALID_GRANT_GUIDE, code="token_expired")
+
+        prov = colab_drive.DriveAuthProvider(credential_source=_cred_src, opener=self.opener, clock=lambda: 1_899_990_000.0)
+        self.fake.faults.append(lambda m, u, h, b: (401, b'{"error":"revoked"}', {}) if "/files" in u else None)
+        self.fake.add_file("root", "live.bin", b"x" * 1024)
+        q = EP.read_drive_quota(auth_provider=prov, opener=self.opener, scan=True, quiet=True)
+        self.assertIsNotNone(q)
+        self.assertEqual(q["total_gb"], 15.0)
+        self.assertEqual(q["scan"]["projects"]["demo"], 1.25)
+
+        # 3. 串联 sync_colab_usage：扫描期 401 刷新失败绝不阻断 CU 摘要上传
+        calls[0] = 0
+        prov2 = colab_drive.DriveAuthProvider(credential_source=_cred_src, opener=self.opener, clock=lambda: 1_899_990_000.0)
+        posted: list[dict] = []
+        fake_proc = types.SimpleNamespace(returncode=0, stdout="Current balance: 88.5 CU\nUsage rate: 2.0 CU/hr\nActive assignments: 1\n", stderr="")
+        with patch.object(EP, "find_colab_bin", return_value="/fake/colab"), \
+             patch.object(EP.CC, "run", return_value=fake_proc), \
+             patch.object(colab_drive, "has_local_drive_auth", return_value=True), \
+             patch.object(colab_drive, "DriveAuthProvider", return_value=prov2), \
+             patch("labmon.client.call", side_effect=lambda m, p, body=None, **kw: posted.append(body) or {"ok": True, "online_count": 1}):
+            rc = EP.sync_colab_usage(quiet_drive=True, scan_drive=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["balance"], 88.5)
+        self.assertEqual(posted[0]["drive"]["scan"]["projects"]["demo"], 1.25)
+
+    def test_repo_colab_drive_cli_examples_parse_against_real_argparse(self) -> None:
+        # 1. 验证 drive pull 拒绝 --project、接受 --src；drive fetch 接受 --project
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                colab_drive.drive_cli(["pull", "--local", "--pool", "colab:boss", "--project", "demo", "--dst", "./out"])
+        # 2. 扫描前端/文档/skill 中所有 `labmon colab drive <subcmd>` 示例命令的选项均真实受支持
+        known_flags = {
+            "ls": {"--project", "--path", "--json"},
+            "push": {"--project", "--json", "--drive"},
+            "fetch": {"--project", "--job", "--attempt-id", "--dst", "--json"},
+            "pull": {"--colab-bin", "--colab-config", "--session", "--server", "--root-folder-id", "--pool-root",
+                     "--user", "--run-id", "--local", "--workers", "--timeout", "--pool", "--src", "--dst",
+                     "--ckpt-remote", "--ckpt-dir", "--extract"},
+            "push-ckpt": {"--colab-bin", "--colab-config", "--session", "--server", "--root-folder-id", "--pool-root",
+                          "--user", "--run-id", "--local", "--workers", "--timeout", "--ckpt-dir", "--dst-remote", "--allow-shared-write"},
+            "push-out": {"--colab-bin", "--colab-config", "--session", "--server", "--root-folder-id", "--pool-root",
+                         "--user", "--run-id", "--local", "--workers", "--timeout", "--dst-remote", "--base-dir",
+                         "--out-dir", "--log", "--ckpt-dir", "--attempt-id", "--allow-shared-write"},
+        }
+        pat = re.compile(r"labmon colab drive (push-ckpt|push-out|ls|push|fetch|pull)\b([^\n`\"']*)")
+        for rel in ("labmon/overview_js/account.js", "labmon/overview_js/colab.js", "README.md", "docs/api.md", "skills/lab-experiments/colab.md"):
+            text = (fixtures.ROOT / rel).read_text(encoding="utf-8")
+            for m in pat.finditer(text):
+                sub, tail = m.group(1), re.split(r"[；;|）)），,]", m.group(2))[0]
+                for flag in re.findall(r"--[a-z][a-z0-9-]*", tail):
+                    self.assertIn(flag, known_flags[sub], f"{rel} 中的 `labmon colab drive {sub}` 使用了不支持的参数 {flag}")

@@ -2118,7 +2118,7 @@ function registerAccountActions(ctx) {
       "labmon colab drive fetch colab:boss --project <proj>",
       "PIP_CACHE_DIR=/tmp/labmon/pip-cache",
       "python3 -m venv --system-site-packages .venv",
-      "labmon colab drive pull --local --pool colab:boss",
+      "labmon colab drive pull --local --pool colab:boss --src projects/<proj>/<子目录> --dst ./results",
       "labmon queue new colab:boss jobs.txt --project <proj>",
       "labmon queue add colab:boss jobs.txt --project <proj>",
       "labmon_pool/users/amy/projects/<proj>/",
@@ -2127,6 +2127,7 @@ function registerAccountActions(ctx) {
       ok(memDrive.includes(kw), "colab_member 成员提示词缺少关键内容：" + kw);
     }
     ok(!memDrive.includes("无需 Google 账号"), "成员提示词绝不可再含过时「无需 Google 账号」说法");
+    ok(!memDrive.includes("drive pull --local --pool colab:boss --project"), "drive pull 绝不可出现不支持的 --project 参数");
     for (const leak of ["colab host token", "colab host install", "colab host status", "colab login", "lmcp_", "Bearer "]) {
       ok(!memDrive.includes(leak), "colab_member 成员提示词绝不可透出池主供给端或凭据步骤：" + leak);
     }
