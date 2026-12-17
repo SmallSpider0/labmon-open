@@ -463,7 +463,7 @@ class CallTest(_Base):
 class SessionIdTest(SmallTest):
     def test_env_then_ancestor_skipping_shells(self):
         # 会话标识（#142）：环境变量优先；没有就从父进程往上跳过 shell 与包装，取第一个别的祖先；只发哈希、同一祖先一样
-        tree = {10: (9, "zsh", "t10"), 9: (8, "-bash", "t9"), 8: (1, "claude", "t8"), 20: (8, "nohup", "t20")}
+        tree = {10: (7, "labmon", "t10"), 7: (9, "zsh", "t7"), 9: (8, "-bash", "t9"), 8: (1, "claude", "t8"), 20: (8, "nohup", "t20")}
         with mock.patch.object(os, "name", "posix"), mock.patch.dict(os.environ, dict.fromkeys(client.SESSION_ENV, "")), mock.patch.object(client, "_proc", tree.get):
             with mock.patch.object(client.os, "getppid", return_value=10):
                 a = client.session_id()
@@ -503,7 +503,7 @@ class WindowsSessionTest(SmallTest):
         return True
 
     def times(self, handle, created, *unused):
-        stamp = self.starts[handle - self.snap]
+        stamp = self.starts[handle.value - self.snap]
         created._obj.dwHighDateTime, created._obj.dwLowDateTime = divmod(stamp, 1 << 32)
         return True
 
@@ -519,11 +519,23 @@ class WindowsSessionTest(SmallTest):
 
     def test_explicit_session_skips_snapshot(self):
         with mock.patch.object(client, "os", environ={"LABMON_SESSION": "demo"}) as system, \
-             mock.patch.object(client, "_win_snapshot") as snapshot:
+             mock.patch.object(client.osutil, "win_proc_tree") as snapshot:
             system.name = "nt"
             self.assertTrue(client.session_id())
             snapshot.assert_not_called()
             system.getppid.assert_not_called()
+
+    def test_launcher_session_tracks_terminal(self):
+        self.tree.update({30: (10, "labmon.exe"), 31: (10, "LABMON.EXE"),
+                          32: (13, "labmon.exe"), 13: (21, "pwsh.exe")})
+        self.starts.update({pid: (1 << 56) + pid for pid in (30, 31, 32, 13)})
+        first = self.session(30)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, self.session(31))
+        self.assertEqual(first, self.session(10))
+        other = self.session(32)
+        self.assertIsNotNone(other)
+        self.assertNotEqual(first, other)
 
     def test_one_snapshot_per_walk(self):
         sid = self.session(10)
@@ -532,11 +544,14 @@ class WindowsSessionTest(SmallTest):
         k.CreateToolhelp32Snapshot.assert_called_once_with(2, 0)
         self.assertIs(k.CreateToolhelp32Snapshot.restype, ctypes.c_void_p)
         self.assertIs(k.OpenProcess.restype, ctypes.c_void_p)
-        self.assertEqual(k.CloseHandle.call_args_list, [mock.call(self.snap + n) for n in (0, 10, 11, 12, 20)])
+        self.assertEqual([c.args[0].value - self.snap for c in k.CloseHandle.call_args_list], [0, 10, 11, 12, 20])
+        k.K32GetProcessMemoryInfo.assert_not_called()
         for shell in ("bash", "sh", "zsh", "wsl", "conhost"):
             self.tree[10] = (20, shell + ".exe")
             self.assertEqual(self.session(10), sid)
-        self.starts[20] += 1 << 32
+        self.starts[20] += 1
+        self.assertNotEqual(self.session(20), sid)
+        self.starts[20] += (1 << 32) - 1
         self.assertNotEqual(self.session(20), sid)
 
     def test_failed_queries_and_cycle(self):
@@ -546,11 +561,11 @@ class WindowsSessionTest(SmallTest):
         self.assertEqual(k.OpenProcess.call_count, 3)
         del self.starts[20]
         self.assertIsNone(self.session(20))
-        k.CloseHandle.assert_called_once_with(self.snap)
+        self.assertEqual([c.args[0].value for c in k.CloseHandle.call_args_list], [self.snap])
         k.GetProcessTimes.side_effect = None
         k.GetProcessTimes.return_value = False
         self.assertIsNone(self.session(21))
-        self.assertEqual(k.CloseHandle.call_args_list, [mock.call(self.snap), mock.call(self.snap + 21)])
+        self.assertEqual([c.args[0].value for c in k.CloseHandle.call_args_list], [self.snap, self.snap + 21])
         k.CreateToolhelp32Snapshot.return_value = ctypes.c_void_p(-1).value
         self.assertIsNone(self.session(21))
         k.CloseHandle.assert_not_called()

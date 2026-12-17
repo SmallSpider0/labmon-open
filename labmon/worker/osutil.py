@@ -266,6 +266,16 @@ _WIN_DLL_CACHE = {}
 def _configure_kernel32(k32):
     """为 kernel32 进程句柄相关 API 显式声明 argtypes/restype（含 c_void_p 防 64 位句柄截断）。"""
     try:
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        for step in (k32.Process32FirstW, k32.Process32NextW):
+            step.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+            step.restype = ctypes.c_int
+        k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(FILETIME)] * 4
+        k32.GetProcessTimes.restype = ctypes.c_int
+    except AttributeError:
+        pass
+    try:
         k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
         k32.OpenProcess.restype = ctypes.c_void_p
     except AttributeError:
@@ -1582,8 +1592,16 @@ def win_boot_time(now=None, k32=None):
     return t - ms / 1000.0
 
 
-def win_proc_start(pid, k32=None):
-    """Win32 GetProcessTimes 获取进程创建时刻（整型 epoch 秒）；读不到返回 None。"""
+def _win_proc_times(k32, h):
+    """同一次查询返回创建时刻与累计 CPU 时间，单位均为 100 纳秒。"""
+    ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+    if not k32.GetProcessTimes(ctypes.c_void_p(h), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+        return None, 0
+    return _ft_u64(ct) or None, _ft_u64(kt) + _ft_u64(ut)
+
+
+def win_proc_start_ft(pid, k32=None):
+    """返回进程创建时刻的原始 FILETIME，读不到返回 None。"""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     k32 = _win_dll("kernel32") if k32 is None else k32
@@ -1593,15 +1611,17 @@ def win_proc_start(pid, k32=None):
     if not h:
         return None
     try:
-        ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
-        if not k32.GetProcessTimes(ctypes.c_void_p(h), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
-            return None
-        v = _ft_u64(ct)
-        if v <= _FILETIME_EPOCH_DIFF:
-            return None
-        return int((v - _FILETIME_EPOCH_DIFF) // 10000000)
+        return _win_proc_times(k32, h)[0]
     finally:
         k32.CloseHandle(ctypes.c_void_p(h))
+
+
+def win_proc_start(pid, k32=None):
+    """返回整型 epoch 秒，读不到返回 None。"""
+    v = win_proc_start_ft(pid, k32)
+    if v is None or v <= _FILETIME_EPOCH_DIFF:
+        return None
+    return (v - _FILETIME_EPOCH_DIFF) // 10000000
 
 
 def _win_proc_metrics(pid, k32, psapi):
@@ -1611,12 +1631,8 @@ def _win_proc_metrics(pid, k32, psapi):
         return 0, 0, None
     ticks, rss, start_u64 = 0, 0, None
     try:
-        ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
-        if k32.GetProcessTimes(ctypes.c_void_p(h), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
-            ticks = (_ft_u64(kt) + _ft_u64(ut)) // 100000
-            cv = _ft_u64(ct)
-            if cv > 0:
-                start_u64 = cv
+        start_u64, cpu = _win_proc_times(k32, h)
+        ticks = cpu // 100000
         mem_fn = getattr(k32, "K32GetProcessMemoryInfo", None) or (getattr(psapi, "GetProcessMemoryInfo", None) if psapi is not None else None)
         if mem_fn is not None:
             pmc = PROCESS_MEMORY_COUNTERS()
@@ -1630,14 +1646,11 @@ def _win_proc_metrics(pid, k32, psapi):
     return ticks, rss, start_u64
 
 
-def win_scan_procs(k32=None, psapi=None):
-    """Win32 CreateToolhelp32Snapshot + GetProcessTimes + GetProcessMemoryInfo 采集全机进程表，
-    返回与 measure.scan_procs 同形字典：{pid: {comm, state, ppid, pgid, sid, ticks, hpid, rss, start}}。"""
+def win_proc_tree(k32=None):
+    """轻量快照，按 PID 返回 (父 PID, 原始可执行文件名)，不打开各进程。"""
     k32 = _win_dll("kernel32") if k32 is None else k32
     if k32 is None:
         return {}
-    if psapi is None:
-        psapi = _win_dll("psapi")
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == INVALID_HANDLE_VALUE:
         return {}
@@ -1651,14 +1664,28 @@ def win_scan_procs(k32=None, psapi=None):
             if pid > 0:
                 ppid = int(pe.th32ParentProcessID)
                 comm = str(pe.szExeFile or "")
-                ticks, rss, start_u64 = _win_proc_metrics(pid, k32, psapi)
-                out[pid] = {
-                    "comm": comm, "state": "R", "ppid": ppid, "pgid": pid, "sid": None,
-                    "ticks": ticks, "hpid": pid, "rss": rss, "start": start_u64,
-                }
+                out[pid] = (ppid, comm)
             ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
     finally:
         k32.CloseHandle(ctypes.c_void_p(snap))
+    return out
+
+
+def win_scan_procs(k32=None, psapi=None):
+    """Win32 CreateToolhelp32Snapshot + GetProcessTimes + GetProcessMemoryInfo 采集全机进程表，
+    返回与 measure.scan_procs 同形字典：{pid: {comm, state, ppid, pgid, sid, ticks, hpid, rss, start}}。"""
+    k32 = _win_dll("kernel32") if k32 is None else k32
+    if k32 is None:
+        return {}
+    if psapi is None:
+        psapi = _win_dll("psapi")
+    out = {}
+    for pid, (ppid, comm) in win_proc_tree(k32).items():
+        ticks, rss, start_u64 = _win_proc_metrics(pid, k32, psapi)
+        out[pid] = {
+            "comm": comm, "state": "R", "ppid": ppid, "pgid": pid, "sid": None,
+            "ticks": ticks, "hpid": pid, "rss": rss, "start": start_u64,
+        }
     return out
 
 

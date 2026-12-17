@@ -16,7 +16,6 @@ labmon update（update）：从看板取与它同一版本的 wheel 装上（GET
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import getpass
 import hashlib
 import http.client
@@ -68,65 +67,25 @@ CLIENT_OUTDATED_RC = 5
 CLIENT_OUTDATED_REASON = "client_outdated"
 
 
-SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "tcsh", "csh", "login", "env", "nohup", "timeout", "setsid", "sudo", "su", "script", "xargs", "time"}
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "tcsh", "csh", "login", "env", "nohup", "timeout", "setsid", "sudo", "su", "script", "xargs", "time", "labmon"}
 _WIN_SHELLS = SHELLS | {"cmd", "powershell", "pwsh", "wsl", "conhost"}
 SESSION_ENV = ("LABMON_SESSION", "CLAUDE_CODE_SESSION_ID")     # 依次取：自己指定的、Claude Code 给命令的会话号
 
 
-_WinSnapshot = tuple[Any, dict[int, tuple[int, str]]]
-
-
-def _win_snapshot() -> _WinSnapshot:
-    """每次会话判定只枚举一次，启动时刻留给祖先链按需查询。"""
-    # 单独加载，避免改动 worker 共用的 DLL 函数签名。
-    k = ctypes.WinDLL("kernel32")
-    handle, dword, boolean = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
-    k.CreateToolhelp32Snapshot.argtypes = [dword, dword]
-    k.CreateToolhelp32Snapshot.restype = handle
-    for step in (k.Process32FirstW, k.Process32NextW):
-        step.argtypes = [handle, ctypes.POINTER(osutil.PROCESSENTRY32W)]
-        step.restype = boolean
-    k.OpenProcess.argtypes = [dword, boolean, dword]
-    k.OpenProcess.restype = handle
-    k.GetProcessTimes.argtypes = [handle] + [ctypes.POINTER(osutil.FILETIME)] * 4
-    k.GetProcessTimes.restype = boolean
-    k.CloseHandle.argtypes = [handle]
-    k.CloseHandle.restype = boolean
-
-    tree = {}
-    snap = k.CreateToolhelp32Snapshot(osutil.TH32CS_SNAPPROCESS, 0)
-    if not snap or snap == osutil.INVALID_HANDLE_VALUE:
-        return k, tree
-    try:
-        entry = osutil.PROCESSENTRY32W()
-        entry.dwSize = ctypes.sizeof(entry)
-        ok = k.Process32FirstW(snap, ctypes.byref(entry))
-        while ok:
-            tree[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile.lower().removesuffix(".exe"))
-            ok = k.Process32NextW(snap, ctypes.byref(entry))
-    finally:
-        k.CloseHandle(snap)
-    return k, tree
+_WinSnapshot = dict[int, tuple[int, str]]
 
 
 def _proc(pid: int, snapshot: _WinSnapshot | None = None) -> tuple[int, str, str] | None:
     """返回父进程、命令名、启动时刻，读不到为 None。Windows 查快照，Linux 读 /proc，其余问 ps。"""
     if os.name == "nt":
-        k, tree = snapshot or _win_snapshot()
+        tree = osutil.win_proc_tree() if snapshot is None else snapshot
         if pid not in tree:
             return None
-        h = k.OpenProcess(osutil.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not h:
-            return None
-        try:
-            created, exited, kernel, user = (osutil.FILETIME() for _ in range(4))
-            if not k.GetProcessTimes(h, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)):
-                return None
-            return (*tree[pid], str(osutil._ft_u64(created)))
-        finally:
-            k.CloseHandle(h)
+        ppid, exe = tree[pid]
+        start = osutil.win_proc_start_ft(pid)
+        return (ppid, exe.lower().removesuffix(".exe"), str(start)) if start is not None else None
     try:
-        st = Path(f"/proc/{pid}/stat").read_text()
+        st = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
         name, rest = st[st.index("(") + 1:st.rindex(")")], st[st.rindex(")") + 2:].split()
         return int(rest[1]), name, rest[19]
     except (OSError, ValueError, IndexError):
@@ -140,10 +99,10 @@ def _proc(pid: int, snapshot: _WinSnapshot | None = None) -> tuple[int, str, str
 
 def _session_ancestor() -> str | None:
     """跳过短命的 shell 与包装进程，取第一个会话宿主。"""
-    snapshot = _win_snapshot() if os.name == "nt" else None
+    snapshot = osutil.win_proc_tree() if os.name == "nt" else None
     # Windows 直接从快照找父进程，避免 getppid 再枚举一遍。
-    pid = snapshot[1].get(os.getpid(), (0, ""))[0] if snapshot else os.getppid()
-    shells = _WIN_SHELLS if snapshot else SHELLS
+    pid = snapshot.get(os.getpid(), (0, ""))[0] if snapshot is not None else os.getppid()
+    shells = _WIN_SHELLS if snapshot is not None else SHELLS
     seen = set()
     for _ in range(12):
         if pid <= 1 or pid in seen:
