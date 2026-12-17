@@ -35,7 +35,10 @@ declare global {
   const PHKG: Record<string, any>;
   function render(mode?: any): void;
   function route(h?: string, bg?: any): any;
-  function poll(signal?: any): any;
+  function poll(signal?: any, grabOnly?: boolean): any;
+  let overviewReads: number;
+  let PENDING: boolean;
+  function grabFollowClock(): (due?: boolean, busy?: boolean) => boolean;
   function jobsOf(h: any): any[];
   function isOtherJob(j: any): boolean;
   function g1(x: any): string;

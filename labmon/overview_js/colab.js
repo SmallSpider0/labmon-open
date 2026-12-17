@@ -1433,7 +1433,9 @@ function colabGrabNextInfo(gp, now, pool = null) {
   return null;
 }
 
+const colabGrabFollow = grabFollowClock();
 function colabGrabClockStop() {
+  colabGrabFollow();
   if (COLAB_GRAB_CLOCK) { clearInterval(COLAB_GRAB_CLOCK); COLAB_GRAB_CLOCK = null; }
 }
 
@@ -1447,12 +1449,15 @@ function colabGrabClockSync() {
       const els = document.querySelectorAll("[data-cgrab-cd]");
       if (!els.length) { colabGrabClockStop(); return; }
       const nowSec = Date.now() / 1000;
+      let due = false;
       els.forEach(el => {
         const at = Number(el.getAttribute("data-cgrab-cd"));
         const lbl = el.getAttribute("data-cgrab-lbl") || "下次试抢";
+        if (el.hasAttribute("data-cgrab-wait") && Math.round(at - nowSec) <= 0) due = true;
         if (!Number.isFinite(at) || at <= 0) return;
         el.textContent = colabGrabCountdownText(lbl, at, nowSec);
       });
+      if (colabGrabFollow(due && !OFFLINE, overviewReads > 0 || PENDING || !!TL.d)) return poll(undefined, true);
     }, 1000);
   } else if (!hasEls && COLAB_GRAB_CLOCK) {
     colabGrabClockStop();
@@ -3395,10 +3400,12 @@ function colabGrabProgressSec(p, now) {
     : inRateLimit ? "限流冷却"
     : (hasSessionCap ? "账号并发已满" : `${gp.tasks.length || 1} 项活跃`);
   const targetTxt = colabGrabTargetsText(gp.targets);
+  // 首枪就绪也要启用秒钟，保留原文案。抢救窗与无任务的冷却不触发补读。
+  const waiting = gp.tasks.some(t => t?.status === "waiting") && p.provider_online !== false;
+  const timed = nextInfo?.targetAt || nextInfo?.kind === "immediate";
+  const clock = timed ? ` data-cgrab-cd="${esc(String(nextInfo.targetAt ?? 0))}" data-cgrab-lbl="${esc(nextInfo.label)}"${waiting ? " data-cgrab-wait" : ""}` : "";
   const cdHtml = nextInfo
-    ? (nextInfo.targetAt
-      ? `<span class="colab-grab-cd sm num" data-cgrab-cd="${esc(String(nextInfo.targetAt))}" data-cgrab-lbl="${esc(nextInfo.label)}">${esc(nextInfo.text)}</span>`
-      : `<span class="colab-grab-cd sm">${esc(nextInfo.text)}</span>`)
+    ? `<span class="colab-grab-cd sm${nextInfo.targetAt ? " num" : ""}"${clock}>${esc(nextInfo.text)}</span>`
     : "";
   const coolHtml = coolEntries.length
     ? `<div class="colab-grab-cool sm mut">档位冷却：${coolEntries.map(([k, u]) => `${esc(colabTierKeyLabel(k))}（剩 ${esc(colabGrabCountdownStr(Number(u) - now))}，${esc(tsHM(Number(u)))} 解除）`).join(" · ")}</div>`
@@ -5029,7 +5036,7 @@ async function colabEditAct(act, d = {}) {
 /* ---------- Colab 自动抢卡调频、状态与记录抽屉（#/colab/grab/<pool_id>，复用 common.js 单端点时间轴） ---------- */
 const COLAB_GRAB_MAX_TARGETS = 8;
 const COLAB_GRAB_DEFAULT_SETTINGS = {interval_s: 30, default_wait_h: null};
-/** @type {{pid: string, loading: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: ReturnType<typeof colabGrabSyncCfg> | null} | null} */
+/** @type {{pid: string, loading: boolean, refreshing?: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: ReturnType<typeof colabGrabSyncCfg> | null} | null} */
 let CGRAB = null;
 function colabGrabLeave() { CGRAB = null; colabGrabClockSync(); }
 // /host 返回生效值。只有没有显式档位、也没有旧池回退时，默认 T4 才表示未限定。
@@ -5093,8 +5100,12 @@ bindAxisSlider("colab-grab", {
   preview(root, ch) { colabGrabApplyAxis(root, ch.val); },
   commit(root, ch) { colabGrabApplyAxis(root, ch.val); },
 });
+// 概览进度变化时补读本地任务与历史。操作、切池或关闭后丢弃旧响应。
+function colabDrawerProgress() {
+  return CGRAB && JSON.stringify(colabPoolsList().find(p => p.pool_id === CGRAB.pid)?.grab_progress);
+}
 /** @param {string} pid */
-async function colabGrabLoad(pid) {
+async function colabGrabLoad(pid, background = false) {
   if (!CGRAB || CGRAB.pid !== pid) {
     const pre = D?._colab_host?.[pid] || null;
     CGRAB = {pid, loading: !pre, busy: false, err: null, note: null, data: pre, cfg: pre ? colabGrabSyncCfg(pre) : null};
@@ -5107,17 +5118,25 @@ async function colabGrabLoad(pid) {
     return;
   }
   if (!LIVE) { st.loading = false; return; }
-  st.loading = true; st.err = null;
+  const before = st.data;
+  if (background) {
+    if (st.refreshing || st.loading || st.busy) return;
+    st.refreshing = true;
+  } else { st.loading = true; st.err = null; }
   try {
     const r = await api(colabPoolApi(pid, "/host"), {cache: "no-store"});
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    if (background && (st.busy || st.loading || st.data !== before)) return;
     if (CGRAB === st) {
       st.data = j;
-      st.cfg = colabGrabSyncCfg(j);
+      if (!background) st.cfg = colabGrabSyncCfg(j);
     }
   } catch (e) {
+    if (background) return;
     if (CGRAB === st) st.err = colabFriendlyErr(e?.message || e, "读取抢卡状态失败");
+  } finally {
+    if (background) st.refreshing = false;
   }
   if (CGRAB === st) { st.loading = false; render(false); }
 }

@@ -2998,6 +2998,61 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
 
 function registerFleetGrab(ctx) {
   const {fs, path, ok, ta, clean, has, ovSrc, mkCtx, OVU, run, ADMIN_ME, el, drw, page, OWNER_ME, accCtx, J} = ctx;
+  ta("overview", "SCM 与 Colab 抢卡到期补读、退避和换轮", async () => {
+    // 复用真实秒钟回调与条件请求，独立推进虚拟时间，不修改宿主 Date。
+    let sec = 0, tick, response = null;
+    const reads = [];
+    const F = mkCtx(ovSrc, J("overview_grab.json"), {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME});
+    F.Date = class extends Date { static now() { return (10000 + sec) * 1000; } };
+    F.setInterval = fn => { tick = fn; return 1; };
+    F.fetch = async u => {
+      reads.push([u, sec]);
+      return {ok: !!response, status: response ? 200 : 304, json: async () => response};
+    };
+    const cd = {};
+    const query = F.document.querySelector;
+    F.document.querySelector = sel => sel === "[data-grab-cd]" ? cd : query.call(F.document, sel);
+    run(F, 'DKEY = "grab:"; grabApplyView({summary:{waiting:1}, server_time:10000, next_check_at:10001}); grabClockSync()');
+    for (; sec <= 60; sec++) await tick();
+    ok(JSON.stringify(reads.map(x => x[1])) === "[3,6,11,19,31,43]" && reads.every(x => x[0] === "fleet/grab.json"),
+      "归零后只有限次退避补读本地抢卡状态：" + JSON.stringify(reads));
+    run(F, 'grabLeave(); grabClockSync()');
+    await tick();
+    sec += 2;
+    F.document.hidden = true;
+    await tick();
+    ok(reads.length === 6, "隐藏页不得补读");
+    F.document.hidden = false;
+    F.document.activeElement = {closest: () => ({type:"text"})};
+    response = {summary:{waiting:1}, server_time:10063, next_check_at:10090};
+    await tick();
+    ok(run(F, "PENDING"), "编辑中只更新数据，延后重绘");
+    F.document.activeElement = null;
+    run(F, "PENDING = false");
+    sec += 5;
+    await tick();
+    ok(reads.length === 7 && cd.textContent.includes("22 秒"), "重开后新一轮恢复倒计时并停拉");
+    sec = 90;
+    await tick();
+    run(F, 'GRAB.data.summary.waiting = 0; grabClockSync()');
+    sec += 3;
+    await tick();
+    ok(reads.length === 7 && run(F, "GRAB_CLOCK === null"), "无待抢立即停止秒钟并清除补读");
+    run(F, 'grabLeave(); DKEY = null; location.hash = "#/colab"');
+    const node = {getAttribute: k => k === "data-cgrab-cd" ? "0" : "首枪就绪", hasAttribute: k => k === "data-cgrab-wait"};
+    F.document.querySelector = () => node;
+    F.document.querySelectorAll = () => [node];
+    response = null;
+    run(F, "colabGrabClockSync()");
+    for (; sec <= 99; sec++) await tick();
+    ok(JSON.stringify(reads.slice(7)) === '[["overview.json",95],["overview.json",98]]', "首枪与普通倒计时共用退避，只补读概览：" + JSON.stringify(reads));
+    node.getAttribute = k => k === "data-cgrab-cd" ? "10200" : "下次试抢";
+    sec += 8;
+    await tick();
+    ok(reads.length === 9 && node.textContent.includes("下次试抢"), "下轮试抢恢复倒计时");
+    run(F, "colabGrabClockStop()");
+  });
+
   ta("overview", "目标池自动抢卡：工具栏入口、卡片标记、优先级 0、向导、善后确认与公网只读隔离（#1098）", async () => {
     // 0. 宽屏/窄屏向导下拉框与输入框占满列宽及窄屏节头防竖排样式契约
     const ovCss = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");

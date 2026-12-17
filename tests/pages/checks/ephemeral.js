@@ -1671,6 +1671,25 @@ module.exports = function register(ctx) {
     CEvil.RR = RR;
     clean(page(CEvil, "#/colab"), "#1184 恶意字段转义");
   });
+  ta("overview", "Colab 概览进度变化才补读打开的抢卡抽屉，保留调频草稿", async () => {
+    const snap = structuredClone(J("overview_colab.json"));
+    const host = snap._colab_host["colab:boss"];
+    delete snap._colab_host;
+    const reads = [];
+    const C = mkCtx(ovSrc, snap, {hash:"#/colab", filename:"overview.js", me:ADMIN_ME});
+    C.fetch = async u => {
+      reads.push(u);
+      return {ok:true, status:200, json:async () => structuredClone(u === "overview.json" ? snap : host)};
+    };
+    run(C, 'CGRAB = {pid:"colab:boss", data:{is_owner:true}, cfg:{interval_s:"123"}}');
+    C.document.activeElement = {closest: () => ({type:"text"})};
+    await run(C, "poll(undefined, true)");
+    snap.colab_pools.find(p => p.pool_id === "colab:boss").grab_progress.next_check_at = snap.generated + 123;
+    await run(C, "poll(undefined, true)");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    ok(reads.join() === "overview.json,overview.json,api/colab/pools/colab:boss/host", "只在进度变化时读取一次本地详情：" + reads);
+    ok(run(C, 'CGRAB.data.grab && CGRAB.cfg.interval_s === "123" && PENDING'), "已刷新任务数据并保留编辑草稿");
+  });
   ta("overview", "#1190 编辑抽屉高级策略分层排版、主卡自动抢卡进度直显与热卡/供给端高频动作", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
     const calls = [];
@@ -2476,6 +2495,10 @@ module.exports = function register(ctx) {
     }, {provider_online: true});
     ok(rImm?.kind === "immediate" && rImm?.targetAt === null && rImm?.text === "即将立即申请",
       "try_count=0 且后端返回当前时刻时应直出「即将立即申请」且无假倒计时：" + JSON.stringify(rImm));
+    const immHtml = run(C, `colabGrabProgressSec({pool_id:"colab:boss", provider_online:true,
+      grab_progress:{next_check_at:${now}, tasks:[{id:"t-new",status:"waiting",try_count:0}]}}, ${now})`);
+    has(immHtml, 'data-cgrab-cd="0"', "首枪就绪也应挂到秒钟");
+    has(immHtml, "data-cgrab-wait", "首枪就绪应补读概览");
     const rNoWait = nextOf({
       targets: baseT, next_check_at: now + 300,
       tasks: [{id: "t-p", status: "paused", try_count: 1, next_retry_at: null}],
