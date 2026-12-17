@@ -23,14 +23,23 @@ class TestColors(SmallTest):
         self.assertEqual(
             K.PALETTE,
             [
-                "#2E7DD1", "#E06D2B", "#7C5CE0", "#169C72", "#D44A86", "#C78A16",
-                "#0C8FA8", "#B84A39", "#4F5BD5", "#9A6324", "#A948B8", "#6B8E23",
+                "#2563EB", "#E86A17", "#7C4DFF", "#139C6E", "#D83A84", "#C8920A",
+                "#0694B3", "#8D5524", "#B832C9", "#3B5298", "#E07A9A", "#6B8E23",
             ],
         )
         self.assertNotIn(K.LEGACY_GRAY_COLOR, [c.upper() for c in K.PALETTE])
         self.assertEqual(len({c.upper() for c in K.PALETTE}), 12)
         for col in K.PALETTE:
             self.assertEqual(K.validate_project_color(col), col.upper())
+            for bad_red in ("#DC2626", "#EF4444", "#E24B4A"):
+                self.assertGreaterEqual(K.color_lab_distance(col, bad_red), 28.0, f"{col} 与警示红 {bad_red} 过近")
+        # 12 色两两感知色距（CIELAB ΔE）全部 >= 25.0，前 8 色全部 >= 30.0，绝无近色对
+        for i, c1 in enumerate(K.PALETTE):
+            for j in range(i + 1, len(K.PALETTE)):
+                d = K.color_lab_distance(c1, K.PALETTE[j])
+                self.assertGreaterEqual(d, 25.0, f"色板近色对：[{i}]{c1} vs [{j}]{K.PALETTE[j]} dE={d:.1f}")
+                if i < 8 and j < 8:
+                    self.assertGreaterEqual(d, 30.0, f"前 8 色近色对：[{i}]{c1} vs [{j}]{K.PALETTE[j]} dE={d:.1f}")
 
     def test_palette_matches_common_js_member_palette(self) -> None:
         import re
@@ -43,11 +52,13 @@ class TestColors(SmallTest):
 
     def test_resolve_person_colors_distinct_conflict_alias_and_whitelist(self) -> None:
         people_12 = [f"Mem{i:02d}" for i in range(1, 13)]
-        existing = {"Mem01": "#169C72", "Mem02": "#169C72", "Mem03": "#888780", "公共": "#999999"}
+        existing = {"Mem01": "#1D9E75", "Mem02": "#139C6E", "Mem03": "#888780", "Mem04": "#D85A30", "公共": "#999999"}
         full = K.resolve_person_colors(people_12, people_12, existing_colors=existing)
         self.assertEqual(len(full), 12)
-        self.assertEqual(full["Mem01"], "#169C72")
-        self.assertNotEqual(full["Mem02"], "#169C72")
+        # 旧色板 #1D9E75 迁移为新 #139C6E，Mem02 同色冲突自动迁入未用色；#D85A30 迁入新 #E86A17
+        self.assertEqual(full["Mem01"], "#139C6E")
+        self.assertNotEqual(full["Mem02"], "#139C6E")
+        self.assertEqual(full["Mem04"], "#E86A17")
         self.assertNotEqual(full["Mem03"], K.LEGACY_GRAY_COLOR)
         self.assertEqual(len(set(full.values())), 12)
         # 严格按 visible_people 白名单裁剪，且与基线全集颜色一致、输入顺序无关
@@ -61,6 +72,37 @@ class TestColors(SmallTest):
         )
         self.assertEqual(aliased["acct_m1"], aliased["Mem01"])
         self.assertIn(aliased["Mem13"], K.PALETTE)
+
+    def test_resolve_project_colors_anchors_owner_and_avoids_manual_and_near(self) -> None:
+        # 手填自定义色保留并计入已占色，后续成员主色与默认项目色均主动避开手填色及其近色
+        manual_col = "#2260E0"  # 接近 PALETTE[0] #2563EB（Lab dE < 10）
+        people = ["Alice", "Bob", "Carol"]
+        pcols = K.resolve_person_colors(people, people, reserved_colors=[manual_col])
+        for nm, col in pcols.items():
+            self.assertGreaterEqual(K.color_lab_distance(col, manual_col), K.COLOR_NEAR_DE, f"{nm} 应避开手填色近色")
+        projs = [
+            {"id": "p_manual", "color": manual_col},
+            {"id": "p_alice_1", "color": None},
+            {"id": "p_alice_2", "color": None},
+            {"id": "p_bob_1", "color": None},
+            {"id": "p_carol_1", "color": None},
+            {"id": "p_unowned", "color": None},
+        ]
+        proj_people = {"p_alice_1": "Alice", "p_alice_2": "Alice", "p_bob_1": "Bob", "p_carol_1": "Carol"}
+        res = K.resolve_project_colors(projs, pcols, project_people=proj_people)
+        self.assertEqual(res["p_manual"], manual_col)
+        # 每人首个默认色项目严格继承该人主色
+        self.assertEqual(res["p_alice_1"], pcols["Alice"])
+        self.assertEqual(res["p_bob_1"], pcols["Bob"])
+        self.assertEqual(res["p_carol_1"], pcols["Carol"])
+        # Alice 第 2 个项目与无主项目既不撞任何成员主色，也不与同屏项目撞色/近色
+        all_active = [res[p["id"]] for p in projs]
+        self.assertEqual(len(set(all_active)), len(projs))
+        self.assertNotIn(res["p_alice_2"], pcols.values())
+        self.assertNotIn(res["p_unowned"], pcols.values())
+        for i, c1 in enumerate(all_active):
+            for j in range(i + 1, len(all_active)):
+                self.assertGreaterEqual(K.color_lab_distance(c1, all_active[j]), K.COLOR_NEAR_DE)
 
     def test_validate_project_color_valid_and_reject_gray(self) -> None:
         self.assertEqual(K.validate_project_color("#1d9e75"), "#1D9E75")

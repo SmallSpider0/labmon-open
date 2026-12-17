@@ -61,7 +61,7 @@ const laneState = l => ({
   gone: () => "队列进程不在，排队任务没有预计时间",
   done: () => "已跑完"})[laneKind(l)]();
 let GROUPS = Object.fromEntries((D?.groups || []).map(g => [g.id, g]));
-const gcolor = id => GROUPS[id]?.color || D.project_color || "#7F77DD";
+const gcolor = id => GROUPS[id]?.color || D.project_color || MEMBER_PALETTE[0];
 const badge = (t, c) => `<span class="badge ${c}">${esc(t)}</span>`;
 let JOBS_BY_LANE = new Map(), ATT_BY_LANE = new Map();
 const byLane = xs => {
@@ -259,7 +259,7 @@ const runFrac = j => { const a = jobT0(j), e = jobT1(j); return a != null && e >
 // 各类任务的 实际/估时（worker 的 duration 给的依据；依据里没写比值的补上）
 const ratioText = x => `${x.cls}：${x.src}${x.src.includes("×") ? "" : `，约 ×${f1(x.k, 2)}`}`;
 // 多主机/多卡调色板（唯一实现，#259）：GPU、显存、CPU 与单机资源小图共用
-const CC = ["var(--accent)", "#1D9E75", "#D85A30", "#7F77DD", "#D4537E", "#BA7517", "#639922", "#0F9D9A"];
+const CC = ["var(--accent)", ...MEMBER_PALETTE.slice(1, 8)];
 // 按 host 预建历史索引（#259）：初始化与 setData 时重建，消除重复全表扫描 D.history
 let HIST_MAP = new Map();
 function rebuildHist(d) {

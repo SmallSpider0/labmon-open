@@ -984,8 +984,8 @@ function registerProjectMultiHost259(ctx) {
     const g2 = k2.find(c => c.includes("GPU 利用率")), c2 = k2.find(c => c.includes("CPU 占用"));
     has(g2, 'background:var(--accent)"></span> node-1', "2 台模式 GPU 卡 node-1 用 CC[0]");
     has(c2, 'background:var(--accent)"></span> node-1', "2 台模式 CPU 卡 node-1 与 GPU 卡同色");
-    has(g2, 'background:#1D9E75"></span> node-2', "2 台模式 GPU 卡 node-2 用 CC[1]");
-    has(c2, 'background:#1D9E75"></span> node-2', "2 台模式 CPU 卡 node-2 与 GPU 卡同色");
+    has(g2, 'background:#E86A17"></span> node-2', "2 台模式 GPU 卡 node-2 用 CC[1]");
+    has(c2, 'background:#E86A17"></span> node-2', "2 台模式 CPU 卡 node-2 与 GPU 卡同色");
 
     // 5. 时间线轻量主机筛选（#259/#1162：≤2 台不显示；3–5 台直接内联胶囊；≥6 台切单层自绘单选弹出面板，无原生 <select>）
     run(A, "drawTimeline()");

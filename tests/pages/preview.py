@@ -55,7 +55,7 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
          "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events"),     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
-         "member_colors": ("overview_member_colors", "project", "records", "project_events_member_colors")}     # #1235：普通用户全站成员稳定配色、明文进度 done/total 与无名灰斜纹对照预览
+         "member_colors": ("overview_member_colors", "project_member_colors", "records", "project_events_member_colors")}     # #1235/#1251：双视角全站成员唯一高对比配色、项目锚定人主色、明文进度与无名灰斜纹对照预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -245,7 +245,6 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     use_lite = kind in ("lite", "pool_backlog")
     with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
         acc = U.access(ident, snap) if ident.role != "admin" else None
-        ev_people = U._ProjectPeople(raw_snap, pm_mock) if ident.role != "admin" else None
         snap, me = U.view(ident, snap, acc, lite=use_lite), U.me(ident, entry)
         if use_lite:
             ov_api = out / "api" / "overview"
@@ -364,7 +363,7 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             (out / "api" / "pools" / "options.json").write_text(json.dumps(_preview_pool_options(kind, snap, listing), ensure_ascii=False), encoding="utf-8")
     (out / "login.html").write_text(C.render_page("login.html", {"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
                                                                  "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
-    return snap, me, acc, ev_people
+    return snap, me, acc, (raw_snap, hosts, pm_mock)
 
 
 def _write_fleet_people(out: Path, snap: dict) -> None:
@@ -383,10 +382,11 @@ def _write_fleet_people(out: Path, snap: dict) -> None:
             (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False), encoding="utf-8")
 
 
-def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None, occ_people=None) -> list[str]:
+def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: set[str] | None = None, who=None, ev_ctx=None) -> list[str]:
     """渲染各项目页 HTML、snapshot.json 与 events.json，返回本人项目 id 列表（管理员预览另写出 proj_meta 中的成员项目页供调度表点击验收，#1142）。"""
     import re
-    from labmon import users as U
+    from unittest.mock import patch
+    from labmon import config as CF, users as U
 
     ids = []
     written: set[str] = set()
@@ -398,14 +398,20 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
         ps = {**pj(), "id": pid, "title": title or pid}
         if totals is not None:
             ps["totals"] = totals
-        if not ps.get("project_color") and colors.get(pid):
+        if colors.get(pid):
             ps["project_color"] = colors[pid]
         C.write_page("page.html", ps, d / "index.html", title=ps["title"])
         fill(d / "index.html")
         (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
         ev_data = ev()
-        if own_projs is not None:
-            ev_data = {**ev_data, "occ": U.clean_occ(ev_data.get("occ"), own_projs, people=occ_people)}
+        if who is not None and ev_ctx is not None:
+            raw_snap, hosts, pm_mock = ev_ctx
+            with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
+                ev_data = U.project_events_view(who[0], ev_data, raw_snap, ps.get("hosts", []))
+        else:
+            vis_people: set[str] = set()
+            U._collect_occ_people(ev_data.get("occ"), vis_people)
+            ev_data = {**ev_data, "person_colors": U._build_person_colors(snap, vis_people)}
         (d / "events.json").write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
         written.add(pid)
 
@@ -433,9 +439,9 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     ov, pj, rec, ev = (getattr(S, n) for n in KINDS[kind])
     snap = ov()
     out.mkdir(parents=True, exist_ok=True)
-    me, acc, ev_people = None, None, None
+    me, acc, ev_ctx = None, None, None
     if who:
-        snap, me, acc, ev_people = _write_who_assets(out, kind, snap, who, C, S)
+        snap, me, acc, ev_ctx = _write_who_assets(out, kind, snap, who, C, S)
     if not who or who[0].role == "admin":
         _write_fleet_people(out, snap)
         gv = ((snap.get("fleet") or {}).get("ops") or {}).get("grab_view")
@@ -475,6 +481,13 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         nh = max(1, int(p.get("total") or len(p.get("hosts") or ()) or 2))
         for rk in ("24h", "7d"):
             ser = S.pool_series(str(p["id"]), rk, admin=is_adm, now=snap.get("generated") or S.NOW, gpus=ng, hosts_total=nh)
+            if isinstance(snap.get("person_colors"), dict):
+                ser_vis = {
+                    str(m.get("label") or m.get("key") or "").strip()
+                    for m in ((ser.get("usage") or {}).get("members") or ())
+                    if isinstance(m, dict) and not m.get("other")
+                }
+                ser["person_colors"] = {k: v for k, v in snap["person_colors"].items() if k in ser_vis}
             (pdir / f"series_{rk}.json").write_text(json.dumps(ser, ensure_ascii=False), encoding="utf-8")
     # 为所有可见 Colab 池写出 24h / 7d / 30d 趋势、供给端视图、成员管理、邀请与账号邮箱（#1173 / #1216 离线零 404 预览）
     cser_map = snap.get("_colab_series") or {}
@@ -511,7 +524,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         qdir = out / "api" / "queue"
         qdir.mkdir(parents=True, exist_ok=True)
         (qdir / "logs.json").write_text(json.dumps(qlogs, ensure_ascii=False), encoding="utf-8")
-    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs, occ_people=ev_people)
+    return _write_project_pages(out, snap, pj, ev, fill, C, own_projs=own_projs, who=who, ev_ctx=ev_ctx)
 
 
 class Handler(SimpleHTTPRequestHandler):

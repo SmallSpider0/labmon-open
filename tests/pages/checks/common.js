@@ -326,10 +326,20 @@ module.exports = function register(ctx) {
       ok(new Set(dynCols1).size === group.length && JSON.stringify(dynCols1) === JSON.stringify(dynCols2),
         `空快照动态兜底 ${group.join(",")} 应零撞色且稳定：` + JSON.stringify(dynCols1));
     }
-    // 4) buildPersonColorFallback 冲突迁移与旧灰排除
-    const fb = run(O, `buildPersonColorFallback(["M1", "M2", "M3"], {M1: "#169C72", M2: "#169C72", M3: "#888780"})`);
-    ok(fb.M1 === "#169C72" && fb.M2 !== "#169C72" && fb.M3 !== "#888780" && new Set([fb.M1, fb.M2, fb.M3]).size === 3,
-      "buildPersonColorFallback 应修复同色冲突并迁出旧灰：" + JSON.stringify(fb));
+    // 4) buildPersonColorFallback 冲突迁移、旧色板迁移与旧灰排除
+    const fb = run(O, `buildPersonColorFallback(["M1", "M2", "M3", "M4"], {M1: "#1D9E75", M2: "#139C6E", M3: "#888780", M4: "#D85A30"})`);
+    ok(fb.M1 === "#139C6E" && fb.M2 !== "#139C6E" && fb.M3 !== "#888780" && fb.M4 === "#E86A17" && new Set([fb.M1, fb.M2, fb.M3, fb.M4]).size === 4,
+      "buildPersonColorFallback 应将旧色迁入新 12 色、修复同色冲突并迁出旧灰：" + JSON.stringify(fb));
+    // 5) 管理员算力池实时资源水位条（显存/CPU/内存）与顶部成员条统一走所属人主色，不与项目色分裂
+    const PA = clone(OV);
+    PA.person_colors = {OWNER: "#139C6E", PERSON3: "#E86A17"};
+    PA.colors = {"proj-a": "#7C4DFF", "proj-member": "#D83A84"};
+    PA.proj_meta = {"proj-a": {title: "Alpha", person: "OWNER"}};
+    const CA = accCtx(PA, ADMIN_ME, "#/pool");
+    const poolHtml = page(CA, "#/pool");
+    const ownerCol = run(CA, `poolMemColor("OWNER")`);
+    has(poolHtml, `background-color:${ownerCol}`, "管理员算力池页实时显存/CPU/内存水位条应与顶部 OWNER 人色严格一致");
+    ok(!poolHtml.includes("background-color:#7C4DFF"), "管理员算力池水位条不得回退与人色脱节的项目色");
   });
 
   ta("overview", "权重胶囊（#143、#280）：连点不锁按钮并 350ms 防抖合并、立即联动应得份额、不强制整页 collect、旧回包不覆盖新值、失败优雅回滚、支持内联输入自定义权重", async () => {

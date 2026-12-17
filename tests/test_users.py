@@ -920,7 +920,7 @@ class ViewTest(UsersBase, SmallTest):
         self.assertIsNone(v0["pool"])                                        # PR 1 清理旧借用池后安全降级为 None
         # 共享盘：总盘 + 本人 OWNER + 只读公共分组，屏蔽他人、names/owners_set/now
         self.assertEqual([o["name"] for o in v0["disk"]["owners"]], ["OWNER", "公共"])
-        self.assertEqual(v0["disk"]["colors"], {"OWNER": "#1D9E75"})
+        self.assertEqual(v0["disk"]["colors"], {"OWNER": "#139C6E"})
         self.assertEqual([a["key"] for a in v0["disk"]["alerts"]], ["low", "burst:OWNER", "over:owner"])
         for forbidden in ("names", "owners_set", "now"):
             self.assertNotIn(forbidden, v0["disk"])

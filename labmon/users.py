@@ -1900,7 +1900,7 @@ def project_events_view(who: Ident, ev: dict, snap: dict, project_hosts: list[di
     _collect_occ_people(occ, vis_people)
     return {"events": events, "occ": occ,
             "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
-            "person_colors": _build_person_colors(scope_snap, vis_people)}
+            "person_colors": _build_person_colors(snap, vis_people)}
 
 
 # 普通用户的全局快照只取这些（#17、#211）：VIEW_KEYS 原样给，下面 view 里再按 access 与本人绑定过滤几项；不在白名单里的（以后新加的字段也一样）不给。
@@ -4066,13 +4066,22 @@ def _collect_view_people(out: Mapping[str, Any]) -> set[str]:
     return vis
 
 
-def _base_people_context(snap: Mapping[str, Any] | None) -> tuple[set[str], dict[str, str], Mapping[str, Any] | None]:
-    """构造与查看者无关的全组稳定规范基线人名池、账号→人员别名表与共享盘已有色（唯一实现，#1251）。"""
+def _base_people_context(
+    snap: Mapping[str, Any] | None = None,
+    *,
+    disk_colors: Mapping[str, Any] | None = None,
+    extra_people: Iterable[str] = (),
+    reserved_colors: Iterable[str] = (),
+) -> tuple[set[str], dict[str, str], Mapping[str, Any] | None, list[str]]:
+    """构造与查看者无关的全组稳定规范基线人名池、账号→人员别名表、共享盘已有色与手填项目占用色（唯一实现，#1251）。"""
     from . import fleet as F
 
     base: set[str] = set()
     aliases: dict[str, str] = {}
+    reserved: list[str] = [c for c in reserved_colors if isinstance(c, str) and c.strip()]
     for name in F.registered_people():
+        _add_person_name(base, name)
+    for name in extra_people:
         _add_person_name(base, name)
     users_dict = _read()["users"]
     links = people_of(users_dict)
@@ -4083,18 +4092,40 @@ def _base_people_context(snap: Mapping[str, Any] | None) -> tuple[set[str], dict
             aliases[acct] = person
         else:
             _add_person_name(base, acct)
-    existing: Mapping[str, Any] | None = None
+    existing: Mapping[str, Any] | None = disk_colors if isinstance(disk_colors, Mapping) else None
+    if isinstance(existing, Mapping):
+        for k in existing:
+            _add_person_name(base, k)
     if isinstance(snap, Mapping):
         dk = snap.get("disk")
-        if isinstance(dk, Mapping):
+        if existing is None and isinstance(dk, Mapping):
             raw_cols = dk.get("colors")
             if isinstance(raw_cols, Mapping):
                 existing = raw_cols
                 for k in raw_cols:
                     _add_person_name(base, k)
+        for p in snap.get("projects") or ():
+            if isinstance(p, Mapping):
+                mc = p.get("color")
+                if isinstance(mc, str) and mc.strip():
+                    reserved.append(mc.strip())
         for name in _collect_view_people(snap):
             _add_person_name(base, name)
-    return base, aliases, existing
+    return base, aliases, existing, reserved
+
+
+def resolve_all_person_colors(
+    *,
+    snap: Mapping[str, Any] | None = None,
+    disk_colors: Mapping[str, Any] | None = None,
+    extra_people: Iterable[str] = (),
+    reserved_colors: Iterable[str] = (),
+) -> dict[str, str]:
+    """供 overview.collect 等内部全组协调使用的全量人员主色表（绝不直接下发普通用户，视图下发必须走 _build_person_colors 裁剪）。"""
+    base, aliases, existing, reserved = _base_people_context(
+        snap, disk_colors=disk_colors, extra_people=extra_people, reserved_colors=reserved_colors,
+    )
+    return resolve_person_colors(base, base, existing_colors=existing, aliases=aliases, reserved_colors=reserved)
 
 
 def _build_person_colors(snap: Mapping[str, Any] | None, visible_people: Iterable[str]) -> dict[str, str]:
@@ -4102,8 +4133,18 @@ def _build_person_colors(snap: Mapping[str, Any] | None, visible_people: Iterabl
     vis = {s for p in visible_people if isinstance(p, str) and (s := p.strip()) and s not in ("公共", "*", "其他成员", "他人", "其他/已退池")}
     if not vis:
         return {}
-    base, aliases, existing = _base_people_context(snap)
-    return resolve_person_colors(base, vis, existing_colors=existing, aliases=aliases)
+    base, aliases, existing, reserved = _base_people_context(snap)
+    return resolve_person_colors(base, vis, existing_colors=existing, aliases=aliases, reserved_colors=reserved)
+
+
+def _sync_view_disk_colors(out: dict[str, Any], pcols: Mapping[str, str]) -> None:
+    """将视图中已可见的 disk.colors 条目同步为 person_colors 同源色（拷贝新 dict，绝不原地改共享 snap）。"""
+    dk = out.get("disk")
+    if not isinstance(dk, dict) or not isinstance(dk.get("colors"), dict) or not pcols:
+        return
+    synced = {k: pcols.get(k, v) for k, v in dk["colors"].items()}
+    if synced != dk["colors"]:
+        out["disk"] = {**dk, "colors": synced}
 
 
 def _attach_series_person_colors(snap: Mapping[str, Any] | None, res: dict | None) -> dict | None:
@@ -4620,6 +4661,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["reports_summary"] = rep_summary
         out = attach_history(out, who)
         out["person_colors"] = _build_person_colors(snap, _collect_view_people(out))
+        _sync_view_disk_colors(out, out["person_colors"])
         return out
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
@@ -4684,6 +4726,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out["reports_summary"] = rep_summary
     out = attach_history(out, who)
     out["person_colors"] = _build_person_colors(snap, _collect_view_people(out))
+    _sync_view_disk_colors(out, out["person_colors"])
     return out
 
 

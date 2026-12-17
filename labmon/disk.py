@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import bisect
 from collections import OrderedDict
-from collections.abc import Callable, Container, Iterable, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 import copy
 import json
 import math
@@ -28,7 +28,7 @@ from typing import Literal, TypedDict, cast
 from . import caps as CP
 from . import fleet as F
 from . import store as DB
-from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, pick_color, pools
+from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, pools, resolve_person_colors
 from .records import log_events
 from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, state_root
 from .worker import pure as WP
@@ -1160,7 +1160,9 @@ def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None
             return copy.deepcopy(hit[1])
     v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=False, regs=regs)
     st = load_json(_f("state.json"), {})
-    v["colors"] = dict(st.get("colors") or {})
+    raw_cols = st.get("colors") or {}
+    person_names = [o["name"] for o in v["owners"] if o.get("person")]
+    v["colors"] = _sync_disk_colors(raw_cols, person_names)
     if _view_sig(hosts, t, cfg, df, regs=regs) == ver:
         with _VIEW_CACHE_LOCK:
             _VIEW_CACHE[lkey] = (ver, v)
@@ -1168,6 +1170,18 @@ def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None
             while len(_VIEW_CACHE) > _VIEW_CACHE_MAX:
                 _VIEW_CACHE.popitem(last=False)
     return copy.deepcopy(v)
+
+
+def _sync_disk_colors(raw_cols: Mapping[str, str], person_names: Iterable[str]) -> dict[str, str]:
+    """将共享盘人员配色统一收口到全站唯一 12 色无碰撞算法（自动迁出历史旧色板与旧灰，未认领目录不分配）。"""
+    vis = {str(n).strip() for n in person_names if isinstance(n, str) and str(n).strip()}
+    for k in raw_cols:
+        if isinstance(k, str) and k.strip() and k.strip() != PUBLIC:
+            vis.add(k.strip())
+    if not vis:
+        return {}
+    base = set(F.registered_people()) | vis
+    return resolve_person_colors(base, vis, existing_colors=raw_cols)
 
 
 def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None,
@@ -1183,11 +1197,11 @@ def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | No
         return None, []
     v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=True, regs=regs)
     st = load_json(_f("state.json"), {})
-    cols, k = st.setdefault("colors", {}), len(st.get("colors") or {})
-    for o in v["owners"]:                          # 只给名单里的人定颜色；对不上人的目录在页面上画灰色，免得和人撞色
-        if o["person"]:
-            pick_color(cols, o["name"])
-    if len(cols) > k:
+    raw_cols = st.get("colors") or {}
+    person_names = [o["name"] for o in v["owners"] if o["person"]]
+    cols = _sync_disk_colors(raw_cols, person_names)
+    if cols != raw_cols:
+        st["colors"] = cols
         save_json(_f("state.json"), st)
     v["colors"] = cols
     msgs = _alerts(v, t, per_user=per_user)

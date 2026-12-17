@@ -53,7 +53,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, eta_by_progress, write_page
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -1262,19 +1262,23 @@ def _active_color_list(colors: Mapping[str, str], active_ids: Iterable[str], exc
     return out
 
 
-def _sync_project_colors(colors: dict[str, str], projects: list[dict]) -> list[str]:
-    """同步项目顶层自定义主色、迁出历史旧中性灰，并为当前活跃项目避撞色分配颜色。返回活跃项目 ID 列表。"""
+def _sync_project_colors(
+    colors: dict[str, str],
+    projects: list[dict],
+    *,
+    person_colors: Mapping[str, str] | None = None,
+    project_people: Mapping[str, str | None] | None = None,
+) -> list[str]:
+    """同步项目顶层自定义主色、按成员首项目锚定人主色、迁出历史旧色/旧灰并避撞色（复用 config.resolve_project_colors 唯一实现）。返回活跃项目 ID 列表。"""
     active_ids = [p["id"] for p in projects if p.get("id")]
-    for p in projects:
-        pid, col = p.get("id"), p.get("color")
-        if pid and isinstance(col, str) and col and not is_legacy_gray(col):
-            colors[pid] = col
-    for pid in active_ids:
-        if pid not in colors or is_legacy_gray(colors.get(pid)):
-            pick_color(colors, pid, active=_active_color_list(colors, active_ids, exclude=pid))
-    for pid in list(colors):
-        if is_legacy_gray(colors.get(pid)):
-            pick_color(colors, pid, active=_active_color_list(colors, active_ids, exclude=pid))
+    resolved = resolve_project_colors(
+        projects,
+        person_colors=person_colors,
+        existing_colors=colors,
+        project_people=project_people,
+    )
+    colors.clear()
+    colors.update(resolved)
     return active_ids
 
 
@@ -1571,9 +1575,17 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     from . import colabpool as CLP
     CLP.ensure_migrated()
     colors = load_json(sd / "colors.json", {})
-    active_ids = _sync_project_colors(colors, projects)
     # 按人的公平份额（#23）：各项目算在谁名下（含已归档的：它们的用量还在半衰期里），随 sched.json 发给 worker（owner：人员名的短哈希）
     sw, pm_init, fcfg, people = _build_sched_ctx(projects, t)
+    manual_cols = [p["color"] for p in projects if isinstance(p.get("color"), str) and p.get("color")]
+    disk_colors = (load_json(DK._f("state.json"), {}) or {}).get("colors") or {}
+    person_colors = U.resolve_all_person_colors(
+        disk_colors=disk_colors,
+        extra_people=(n for n in people.values() if n and n != F.ADMIN_PERSON),
+        reserved_colors=manual_cols,
+    )
+    proj_people = {pid: n for pid, n in people.items() if n and n != F.ADMIN_PERSON}
+    active_ids = _sync_project_colors(colors, projects, person_colors=person_colors, project_people=proj_people)
     old = snapshot()                                  # 上一轮的全局快照：不在内网时沿用各台的状态；独立机历史筛选登记项目
     prog, put = _to_worker(projects, t, sw, old, pool_map=pm_init, fcfg=fcfg)
     hcfg = {h["id"]: h for h in active_hosts()}

@@ -41,7 +41,7 @@ declare global {
   function mb2g(x: any): string;
   function color(p: any): string;
   function hostDot(h: any): string;
-  function buildPersonColorFallback(names: Iterable<string>, existing?: Record<string, string> | null): Record<string, string>;
+  function buildPersonColorFallback(names: Iterable<string>, existing?: Record<string, string> | null, reserved?: Iterable<string>): Record<string, string>;
   function personColor(name: string, idx?: number): string;
   function otherPersonColor(x: any, fallback?: string): string;
   function otherProgSteps(j: any): [number, number] | null;
