@@ -2273,5 +2273,79 @@ function registerSvgAndFilterMenu(ctx) {
     ok(rExplicit.theme === "light" && rExplicit.meta === "#f4f5f7", "FOUC 脚本：手动 light 应覆盖系统深色");
     const rBroken = runInit({ua: "Windows NT 10.0", platform: "Win32", stored: "{bad", hour: 21, prefersDark: false});
     ok(rBroken.theme === "dark", "FOUC 脚本：损坏 JSON 应容错回退平台默认");
+
+    // 8. 焦点保持回归（Codex R1 P2）：键盘调整深色时段 <select> 与 60s 定时复检期间仅原地更新，绝不重写 innerHTML 销毁已聚焦控件
+    const F = mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js", me: ADMIN_ME});
+    run(F, 'localStorage.setItem("labmon_theme", JSON.stringify({mode: "schedule", darkStart: 19, darkEnd: 7})); themeApply();');
+    const mkNode = (attrs = {}) => ({
+      attrs: {...attrs}, textContent: "", value: "", hidden: false, children: [],
+      _cls: new Set(),
+      classList: {
+        toggle(c, on) { (on ?? !this._p._cls.has(c)) ? this._p._cls.add(c) : this._p._cls.delete(c); },
+        contains(c) { return this._p._cls.has(c); },
+      },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      appendChild(x) { this.children.push(x); x._parent = this; return x; },
+      remove() { this._removed = true; if (this._parent) this._parent.children = this._parent.children.filter(c => c !== this); },
+      querySelector() { return null; },
+    });
+    const bindCls = n => { n.classList._p = n; return n; };
+    const stNode = bindCls(mkNode());
+    const startSel = bindCls(mkNode({"data-theme-h": "start"})); startSel.value = "19";
+    const endSel = bindCls(mkNode({"data-theme-h": "end"})); endSel.value = "7";
+    const schedNode = bindCls(mkNode({"data-theme-sched": ""}));
+    schedNode.querySelector = s => s === '[data-theme-h="start"]' ? startSel : (s === '[data-theme-h="end"]' ? endSel : null);
+    const modeNodes = ["system", "schedule", "light", "dark"].map(m => {
+      const opt = bindCls(mkNode({"data-theme-mode": m}));
+      const ck = bindCls(mkNode({"data-theme-ck": ""}));
+      const sub = bindCls(mkNode({"data-theme-sub": ""}));
+      const hd = bindCls(mkNode());
+      opt.querySelector = s => s === "[data-theme-ck]" ? ck : (s === "[data-theme-sub]" ? sub : (s === ".theme-opt-hd" ? hd : null));
+      opt._ck = ck; opt._sub = sub; opt._hd = hd;
+      return opt;
+    });
+    const optsWrap = bindCls(mkNode({"data-theme-opts": ""}));
+    let popWrites = 0, rawPopHtml = "", hasSched = true;
+    const popEl = F.document.getElementById("theme-pop");
+    Object.defineProperty(popEl, "innerHTML", {
+      get() { return rawPopHtml; },
+      set(v) { popWrites++; rawPopHtml = String(v); },
+      configurable: true,
+    });
+    popEl.querySelector = s => s === "[data-theme-opts]" ? (popWrites > 0 ? optsWrap : null)
+      : s === "[data-theme-st]" ? stNode
+      : s === "[data-theme-sched]" ? (hasSched && !schedNode._removed ? schedNode : null)
+      : null;
+    popEl.querySelectorAll = s => s === "[data-theme-mode]" ? modeNodes : [];
+    const trigBtn = {
+      isConnected: true, attrs: {"data-theme-btn": "side", "data-theme-cur": "schedule"},
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      classList: {toggle() {}, remove() {}},
+      getBoundingClientRect() { return {left: 0, right: 200, top: 600, bottom: 636}; },
+      closest(s) { return s === "[data-theme-btn]" ? this : null; },
+    };
+    ctx.fire(F, "click", trigBtn);
+    ok(popWrites === 1, `首次打开浮层应只写 1 次 innerHTML，实际 ${popWrites}`);
+    // 模拟键盘聚焦在开始小时 <select> 上并修改小时 + 触发定时复检
+    F.document.activeElement = startSel;
+    startSel.value = "21";
+    ctx.fire(F, "change", startSel);
+    run(F, "themeSync()");
+    ok(popWrites === 1, `键盘调整 <select> 与 60s 定时复检绝不得重写 #theme-pop innerHTML，实际 ${popWrites}`);
+    ok(F.document.activeElement === startSel && popEl.querySelector('[data-theme-sched]').querySelector('[data-theme-h="start"]') === startSel,
+      "原地同步后聚焦中的 <select> 必须是同一 DOM 节点且焦点不丢");
+    ok(modeNodes[1]._sub.textContent === "21:00–07:00 深色" && modeNodes[1].attrs["aria-checked"] === "true",
+      "定时副文案与单选选中态应原地更新：" + modeNodes[1]._sub.textContent);
+    // 另一标签页同步修改结束小时为 6，未销毁节点且原地更新 endSel.value
+    F.localStorage.setItem("labmon_theme", JSON.stringify({mode: "schedule", darkStart: 21, darkEnd: 6}));
+    for (const fn of F.winOn.storage || []) fn({key: "labmon_theme"});
+    ok(popWrites === 1 && endSel.value === "6" && modeNodes[1]._sub.textContent === "21:00–06:00 深色",
+      "跨标签页同步小时变更应原地更新 <select>.value 且不重写 innerHTML");
+    // 切到 dark 模式应原地更新单选态并移除时段区，不重写 #theme-pop innerHTML
+    run(F, 'themeSave({mode: "dark"})');
+    ok(popWrites === 1 && modeNodes[3].attrs["aria-checked"] === "true" && modeNodes[1].attrs["aria-checked"] === "false" && schedNode._removed === true,
+      "切模式应原地更新 aria-checked 并收起时段区而不重写 innerHTML");
   });
 }

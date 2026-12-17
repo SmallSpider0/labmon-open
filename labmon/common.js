@@ -5162,10 +5162,23 @@ function themeToggleBtn(opts) {
   const open = !!(THEME_POP && THEME_POP.variant === variant);
   const label = themeDescText(cfg, eff);
   if (variant === "side") {
-    return `<button type="button" class="nav theme-nav${open ? " on" : ""}" data-theme-btn="side" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label)}" ${tip(label)}>${themeIcon(cfg.mode)}<span class="lbl">外观</span><span class="theme-cur">${esc(info.short)}</span><span class="ab">外观</span></button>`;
+    return `<button type="button" class="nav theme-nav${open ? " on" : ""}" data-theme-btn="side" data-theme-cur="${cfg.mode}" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label)}" ${tip(label)}>${themeIcon(cfg.mode)}<span class="lbl">外观</span><span class="theme-cur">${esc(info.short)}</span><span class="ab">外观</span></button>`;
   }
   const btnCls = variant === "more" ? "btn mini-btn theme-btn" : "btn theme-btn";
-  return `<button type="button" class="${btnCls}${open ? " on" : ""}" data-theme-btn="${variant}" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label)}" ${tip(label)}>${themeIcon(cfg.mode)}<span class="theme-lbl">${esc(info.short)}</span></button>`;
+  return `<button type="button" class="${btnCls}${open ? " on" : ""}" data-theme-btn="${variant}" data-theme-cur="${cfg.mode}" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label)}" ${tip(label)}>${themeIcon(cfg.mode)}<span class="theme-lbl">${esc(info.short)}</span></button>`;
+}
+
+/** 构造「深色时段」小时选择区的 HTML 字符串。
+ * @param {number} darkStart
+ * @param {number} darkEnd
+ */
+function themeSchedHtml(darkStart, darkEnd) {
+  const hourOpts = curH => Array.from({length: 24}, (_, h) =>
+    `<option value="${h}"${h === curH ? " selected" : ""}>${themeFmtHour(h)}</option>`).join("");
+  return `<div class="theme-sched" data-theme-sched><span class="theme-sched-lbl">深色时段</span>`
+    + `<select class="theme-sel" data-theme-h="start" aria-label="深色开始时间">${hourOpts(darkStart)}</select>`
+    + `<span class="theme-sched-to">至</span>`
+    + `<select class="theme-sel" data-theme-h="end" aria-label="深色结束时间">${hourOpts(darkEnd)}</select></div>`;
 }
 
 /** 渲染主题浮层选单内容。 */
@@ -5178,21 +5191,77 @@ function themePopHtml() {
     const sub = m.id === "schedule" ? `${themeFmtHour(cfg.darkStart)}–${themeFmtHour(cfg.darkEnd)} 深色` : m.desc;
     return `<button type="button" class="theme-opt${on ? " on" : ""}" role="radio" aria-checked="${on}" data-theme-mode="${m.id}">`
       + `<span class="theme-opt-ico">${themeIcon(m.id)}</span>`
-      + `<span class="theme-opt-txt"><span class="theme-opt-hd"><b>${esc(m.label)}</b>${isDef ? '<span class="theme-def">默认</span>' : ""}</span><span class="theme-opt-sub">${esc(sub)}</span></span>`
-      + `<span class="theme-opt-ck" aria-hidden="true">${on ? "✓" : ""}</span>`
+      + `<span class="theme-opt-txt"><span class="theme-opt-hd"><b>${esc(m.label)}</b>${isDef ? '<span class="theme-def">默认</span>' : ""}</span><span class="theme-opt-sub" data-theme-sub>${esc(sub)}</span></span>`
+      + `<span class="theme-opt-ck" data-theme-ck aria-hidden="true">${on ? "✓" : ""}</span>`
       + `</button>`;
   }).join("");
-  const hourOpts = curH => Array.from({length: 24}, (_, h) =>
-    `<option value="${h}"${h === curH ? " selected" : ""}>${themeFmtHour(h)}</option>`).join("");
-  const schedHtml = cfg.mode === "schedule"
-    ? `<div class="theme-sched"><span class="theme-sched-lbl">深色时段</span>`
-      + `<select class="theme-sel" data-theme-h="start" aria-label="深色开始时间">${hourOpts(cfg.darkStart)}</select>`
-      + `<span class="theme-sched-to">至</span>`
-      + `<select class="theme-sel" data-theme-h="end" aria-label="深色结束时间">${hourOpts(cfg.darkEnd)}</select></div>`
-    : "";
-  return `<div class="theme-pop-hd"><b>外观主题</b><span class="theme-pop-st">${esc(effLabel)}</span></div>`
-    + `<div class="theme-opts" role="radiogroup" aria-label="主题模式">${optsHtml}</div>`
+  const schedHtml = cfg.mode === "schedule" ? themeSchedHtml(cfg.darkStart, cfg.darkEnd) : "";
+  return `<div class="theme-pop-hd"><b>外观主题</b><span class="theme-pop-st" data-theme-st>${esc(effLabel)}</span></div>`
+    + `<div class="theme-opts" data-theme-opts role="radiogroup" aria-label="主题模式">${optsHtml}</div>`
     + schedHtml;
+}
+
+/**
+ * 原地同步已打开的 #theme-pop 控件状态，避免 innerHTML 整块重建销毁已聚焦的 <select> 或按钮（#1293）。
+ * @param {HTMLElement} el
+ * @param {{mode: "system" | "schedule" | "light" | "dark", darkStart: number, darkEnd: number, explicit: boolean, defaultMode: "system" | "schedule"}} cfg
+ * @param {"dark" | "light"} eff
+ */
+function themePopPatch(el, cfg, eff) {
+  const optsWrap = el.querySelector?.("[data-theme-opts]");
+  if (!optsWrap) {
+    el.innerHTML = themePopHtml();
+    return;
+  }
+  const stEl = el.querySelector?.("[data-theme-st]");
+  const effLabel = eff === "dark" ? "当前深色" : "当前浅色";
+  if (stEl && stEl.textContent !== effLabel) stEl.textContent = effLabel;
+  for (const opt of el.querySelectorAll?.("[data-theme-mode]") || []) {
+    const mode = opt.getAttribute("data-theme-mode") || "";
+    const on = cfg.mode === mode;
+    const isDef = !cfg.explicit && cfg.defaultMode === mode;
+    opt.classList?.toggle("on", on);
+    opt.setAttribute("aria-checked", String(on));
+    const ck = opt.querySelector?.("[data-theme-ck]");
+    const ckTxt = on ? "✓" : "";
+    if (ck && ck.textContent !== ckTxt) ck.textContent = ckTxt;
+    const defEl = opt.querySelector?.(".theme-def");
+    if (isDef && !defEl) {
+      const hd = opt.querySelector?.(".theme-opt-hd");
+      if (hd && typeof document.createElement === "function") {
+        const sp = document.createElement("span");
+        sp.className = "theme-def";
+        sp.textContent = "默认";
+        hd.appendChild(sp);
+      }
+    } else if (!isDef && defEl) {
+      defEl.remove?.();
+    }
+    if (mode === "schedule") {
+      const subEl = opt.querySelector?.("[data-theme-sub]");
+      const subTxt = `${themeFmtHour(cfg.darkStart)}–${themeFmtHour(cfg.darkEnd)} 深色`;
+      if (subEl && subEl.textContent !== subTxt) subEl.textContent = subTxt;
+    }
+  }
+  const schedEl = /** @type {HTMLElement | null} */ (el.querySelector?.("[data-theme-sched]") || null);
+  if (cfg.mode === "schedule") {
+    if (schedEl) {
+      schedEl.hidden = false;
+      const sSel = /** @type {HTMLSelectElement | null} */ (schedEl.querySelector?.('[data-theme-h="start"]') || null);
+      const eSel = /** @type {HTMLSelectElement | null} */ (schedEl.querySelector?.('[data-theme-h="end"]') || null);
+      const sVal = String(cfg.darkStart);
+      const eVal = String(cfg.darkEnd);
+      if (sSel && String(sSel.value) !== sVal) sSel.value = sVal;
+      if (eSel && String(eSel.value) !== eVal) eSel.value = eVal;
+    } else if (typeof document.createElement === "function") {
+      const wrap = document.createElement("div");
+      wrap.innerHTML = themeSchedHtml(cfg.darkStart, cfg.darkEnd);
+      const node = wrap.firstElementChild;
+      if (node) el.appendChild(node);
+    }
+  } else if (schedEl) {
+    schedEl.remove?.();
+  }
 }
 
 /** @returns {HTMLElement | null} */
@@ -5210,8 +5279,8 @@ function themePopEl() {
   return el;
 }
 
-/** 同步页面上所有主题触发按钮与已打开的主题浮层。 */
-function themeSyncUi() {
+/** 同步页面上所有主题触发按钮（模式未变时不重写 innerHTML）。 */
+function themeSyncBtns() {
   const {cfg, eff} = themeState();
   const info = themeModeInfo(cfg.mode);
   const label = themeDescText(cfg, eff);
@@ -5223,17 +5292,26 @@ function themeSyncUi() {
       btn.setAttribute("aria-label", label);
       btn.setAttribute("data-tip", label);
       btn.classList?.toggle("on", open);
-      if (variant === "side") {
-        btn.innerHTML = `${themeIcon(cfg.mode)}<span class="lbl">外观</span><span class="theme-cur">${esc(info.short)}</span><span class="ab">外观</span>`;
-      } else {
-        btn.innerHTML = `${themeIcon(cfg.mode)}<span class="theme-lbl">${esc(info.short)}</span>`;
+      if (btn.getAttribute("data-theme-cur") !== cfg.mode) {
+        btn.setAttribute("data-theme-cur", cfg.mode);
+        if (variant === "side") {
+          btn.innerHTML = `${themeIcon(cfg.mode)}<span class="lbl">外观</span><span class="theme-cur">${esc(info.short)}</span><span class="ab">外观</span>`;
+        } else {
+          btn.innerHTML = `${themeIcon(cfg.mode)}<span class="theme-lbl">${esc(info.short)}</span>`;
+        }
       }
     }
   } catch (e) {}
+}
+
+/** 同步页面上所有主题触发按钮与已打开的主题浮层。 */
+function themeSyncUi() {
+  const {cfg, eff} = themeState();
+  themeSyncBtns();
   if (THEME_POP) {
     const el = themePopEl();
     if (el && !el.hidden) {
-      el.innerHTML = themePopHtml();
+      themePopPatch(el, cfg, eff);
       themePopPlace();
     }
   }
@@ -5314,7 +5392,7 @@ function themePopOpen(btn) {
   THEME_POP = {btn, variant};
   el.innerHTML = themePopHtml();
   el.hidden = false;
-  themeSyncUi();
+  themeSyncBtns();
   themePopPlace();
 }
 
