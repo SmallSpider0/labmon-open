@@ -561,24 +561,22 @@ class PurePythonDriveOpsTest(MediumTest):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 colab_drive.drive_cli(["pull", "--local", "--pool", "colab:boss", "--project", "demo", "--dst", "./out"])
-        # 2. 扫描前端/文档/README/skill 中所有 `labmon colab drive*` 示例命令的选项均真实受支持
+        # 2. 直接从真实 argparse 解析器提取各子命令合法选项，校验前端/文档/README/skill 示例零漂移
+        drive_subparsers = next(
+            act.choices for act in colab_drive.build_drive_parser()._actions if getattr(act, "choices", None)
+        )
         known_flags = {
             "drive-login": {"--client-file", "--no-browser", "--logout", "--status", "--timeout", "--json"},
             "drive-status": {"--client-file", "--no-browser", "--logout", "--status", "--timeout", "--json"},
             "drive-setup": {"--pool", "--pool-root", "--json"},
             "drive-cleanup": {"--colab-bin"},
-            "ls": {"--project", "--path", "--json"},
-            "push": {"--project", "--json", "--drive"},
-            "fetch": {"--project", "--job", "--attempt-id", "--dst", "--json"},
-            "pull": {"--colab-bin", "--colab-config", "--session", "--server", "--root-folder-id", "--pool-root",
-                     "--user", "--run-id", "--local", "--workers", "--timeout", "--pool", "--src", "--dst",
-                     "--ckpt-remote", "--ckpt-dir", "--extract"},
-            "push-ckpt": {"--colab-bin", "--colab-config", "--session", "--server", "--root-folder-id", "--pool-root",
-                          "--user", "--run-id", "--local", "--workers", "--timeout", "--ckpt-dir", "--dst-remote", "--allow-shared-write"},
-            "push-out": {"--colab-bin", "--colab-config", "--session", "--server", "--root-folder-id", "--pool-root",
-                         "--user", "--run-id", "--local", "--workers", "--timeout", "--dst-remote", "--base-dir",
-                         "--out-dir", "--log", "--ckpt-dir", "--attempt-id", "--allow-shared-write"},
+            **{
+                name: {opt for act in sp._actions for opt in act.option_strings if opt.startswith("--")}
+                for name, sp in drive_subparsers.items()
+            },
         }
+        self.assertIn("--ckpt-remote", known_flags["push-ckpt"])
+        self.assertNotIn("--dst-remote", known_flags["push-ckpt"])
         pat = re.compile(r"labmon colab (?:(drive-login|drive-status|drive-setup|drive-cleanup)|drive (push-ckpt|push-out|ls|push|fetch|pull))\b([^\n`\"']*)")
         for rel in ("labmon/overview_js/account.js", "labmon/overview_js/colab.js", "README.md", "docs/api.md", "docs/workbench.md", "skills/lab-experiments/colab.md"):
             text = (fixtures.ROOT / rel).read_text(encoding="utf-8")
