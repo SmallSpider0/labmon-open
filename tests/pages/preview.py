@@ -53,7 +53,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "grab": ("overview_grab", "project", "records", "project_events"),     # #1098：目标池自动抢卡抽屉、待善后双机并存、熔断与卡片标记预览
          "colab": ("overview_colab", "project_ephemeral", "records", "project_events"),     # #1173：统一 Colab 独立页（单人/3人多人池、趋势过滤、离池Drive残留、尾日志抽屉）预览
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
-         "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events")}     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
+         "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events"),     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
+         "member_colors": ("overview_member_colors", "project", "records", "project_events_member_colors")}     # #1235：普通用户全站成员稳定配色、明文进度 done/total 与无名灰斜纹对照预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -96,7 +97,7 @@ def _accounts(U, who: str):
     from labmon import fleetboot as FB
     raw = {}
     for name, role, pw in (("boss", "admin", True), ("amy", "user", True), ("bob", "user", True), ("carol", "user", who == "empty")):
-        person = {"amy": "OWNER", "bob": "PERSON3"}.get(name, name)
+        person = {"amy": "OWNER", "bob": "PERSON3", "carol": "Carol", "boss": "BOSS"}.get(name, name)
         FB.set_person(person, create=True, roster_only=True)
         code = U.add(name, role, "本机命令行" if name == "boss" else "boss", person=person)
         if pw:
@@ -116,7 +117,7 @@ def _accounts(U, who: str):
     from labmon import projects as PJ
     from labmon.state import save_json
     # 管理员日常只看本人与无主项目（users.admin_projects，#479），proj-b / proj-older 归 boss，--as admin/public 才有项目页与已归档项目可看
-    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-member", "bob"), ("proj-old", "amy"), ("proj-older", "boss")):
+    for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-member", "bob"), ("proj-carol", "carol"), ("proj-old", "amy"), ("proj-older", "boss")):
         f = PJ.cfg_file(pid)
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(f'[project]\nid = "{pid}"\n', encoding="utf-8")

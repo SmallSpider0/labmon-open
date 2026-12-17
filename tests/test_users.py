@@ -3742,6 +3742,32 @@ class CollaborationViewTest(UsersBase, SmallTest):
         ])
         self.assertNotIn("secret-", json.dumps(v))
 
+    def test_pool_admin_owner_visible_to_pool_member_and_unbound_blocked(self):
+        from labmon import config as CF
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": {
+            "amy": {"role": "user", "fleet_person": "Amy"},
+            "boss": {"role": "admin", "fleet_person": "Boss"},
+            "boss2": {"role": "admin"},
+            "dave": {"role": "user", "fleet_person": "Dave"},
+        }}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: {
+            "secret-adm": "boss", "secret-adm2": "boss2", "secret-out": "dave", "mine": "amy"}.get(p)))
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["node"], "active_hosts": ["node"],
+                     "members": ["amy"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        self.enterContext(mock.patch.object(CF, "pools", return_value=pm))
+        snap = self.snapshot({"running": [
+            {**self.job, "project": "secret-adm", "name": "secret-a1"},
+            {**self.job, "project": "secret-adm2", "name": "secret-a2"},
+            {**self.job, "project": "secret-out", "name": "secret-o1"},
+        ]})
+        snap["hosts"][0]["pool_id"] = "p1"
+        v = U.view(self.who, snap, self.acc)
+        runs = v["hosts"][0]["status"]["running"]
+        self.assertEqual([r["person"] for r in runs], ["Boss", None, None])
+        self.assertEqual([r["person"] for r in v["occ"]["node"]], ["Boss", None, None])
+        self.assertNotIn("secret-", json.dumps(v))
+        self.assertNotIn("boss2", json.dumps(v))
+
 
 if __name__ == "__main__":
     unittest.main()

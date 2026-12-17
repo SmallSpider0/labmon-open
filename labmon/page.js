@@ -1429,7 +1429,7 @@ const tickLine = (x, y, h, k = "") => `<line x1="${x}" x2="${x}" y1="${y}" y2="$
 const attemptMark = (x, y, n, a = "") => `<g ${a}><circle cx="${x}" cy="${y}" r="6" fill="var(--bad)" stroke="var(--card)" stroke-width="1.5"/>`
   + `<text x="${x}" y="${y + 3.5}" text-anchor="middle" style="font-size:${n > 9 ? 8 : 9.5}px;font-weight:700;fill:#fff;pointer-events:none">${n > 1 ? n : "!"}</text></g>`;
 // 时间线下方图例的条目（tlShow 只列图上出现了的；样例用图上第一个组的颜色；第 4 项详述放入悬停）
-function tlItems(c) {
+function tlItems(c, occCol = "var(--faint)") {
   const sw = tlSw;
   return [
     ["done", "完成", sw(jobBar("done", false, 0, 1, 22, 10, c))],
@@ -1442,7 +1442,7 @@ function tlItems(c) {
     ["dep", "依赖", sw(`<path d="M1 2H5V7H16V9" fill="none" stroke="var(--fg)" stroke-opacity=".4" stroke-dasharray="2 2"/><path d="M13 8L16 12L19 8Z" fill="var(--fg)" fill-opacity=".5"/>`),
       "依赖（after=）：跨车道的从等的任务结束连到它开始，同车道的、能经别的依赖推出来的不画；悬停（触屏点一下）任务看它的整条上下游"],
     ["gap", "空档", sw(`<line x1="0" x2="22" y1="6" y2="6" stroke="var(--faint)" stroke-dasharray="2 3"/>`), "空档（标原因；往后的写推演里在等谁）"],
-    ...occItems("var(--faint)", "他项"),
+    ...occItems(occCol, "他项"),
     ["util", "GPU 利用率", sw(`<path d="M0 11L5 4L10 6L15 2L22 7L22 12L0 12Z" fill="var(--accent)" fill-opacity=".13"/><path d="M0 11L5 4L10 6L15 2L22 7" fill="none" stroke="var(--accent)" stroke-opacity=".7"/>`),
       "整机 GPU 利用率（蓝底蓝线：近 10 分钟平均，保活按 0 算，0–100%）"],
     ["cpu", "CPU 占用（青绿线）", sw(`<path d="M0 9L5 6L10 7L15 3L22 5" fill="none" stroke="var(--cpu)" stroke-width="1.5"/>`),
@@ -1547,7 +1547,7 @@ function drawTimeline() {
   box.classList.toggle("nodep", !depShow);
   const B = tlBuf(), {t0, t1} = B, win = (a, b) => a != null && b != null && b > t0 && a < t1;     // B.bt0、B.bt1：这一帧画的范围（拖着平移时左右多画，#650）
   const hasShared = D.lanes.some(splitByHost), mode = tlMode();
-  const showAll = LS.get("tlall", false), rows = [], used = new Set();
+  const showAll = LS.get("tlall", false), rows = [], used = new Set(), usedOcc = new Set();
   const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
   const {allShown, hidden, hiddenDoneIds} = timelineShownHosts(t0, t1, {mode, showAll, foldDone});
   // 主机数 ≥ 3 台时提供轻量主机筛选（3–5 台直接内联胶囊，≥ 6 台切自绘单选弹出面板，#259、#1162）
@@ -1571,6 +1571,14 @@ function drawTimeline() {
     const ev = tlLockFlag(`ev:${h.id}`, hb.iv.some(x => win(x.t0, x.t1)) || hb.ticks.some(x => x.t >= t0 && x.t <= t1));     // 看的这段有事件：表头底边加一条色带
     rows.push({key: `host:${h.id}`, h: ev ? 36 : 22, sep: true, draw: (y, hh, c) => hostRow(h, hb, ev, y, hh, c), lab: (y, hh, c) => hostLab(h, ev, y, hh, c)});
     if (ocHas) {
+      for (const x of visOc) {
+        if (ocOth(x)) {
+          const pn = otherPersonName(x);
+          usedOcc.add(pn ? `__person__:${pn}` : "__other__");
+        } else if (x.p) {
+          usedOcc.add(x.p);
+        }
+      }
       const ocLay = ocPack(h.id, bufOc);
       rows.push({key: `occ:${h.id}`, h: ocLay.h, draw: (y, hh, c) => othersRow(h, bufOc, ocLay, y, hh, c), lab: (y, hh, c) => othersLab(h, visOc, allOc, y, hh, c)});
     }
@@ -1595,10 +1603,26 @@ function drawTimeline() {
       return 26 + 7 * Math.min(4, multi ? gsOf(l).length : 0) + Math.max(textW(laneLabel(l) + laneTail(l, two)), two ? textW(parTag(l)) * 0.85 : 0);
     })]));
   const pre = timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges});
-  tlShow(box, rows, {markers: D.markers, more, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]))});
+  const firstOccKey = [...usedOcc].find(k => k !== "__other__");
+  const firstOccCol = !firstOccKey ? "var(--faint)"
+    : firstOccKey.startsWith("__person__:") ? personColor(firstOccKey.slice("__person__:".length))
+    : (EV.colors?.[firstOccKey] || "var(--faint)");
+  tlShow(box, rows, {markers: D.markers, more, under: (c, band) => depLines(c, band, edges), lw, pre, items: () => tlItems(gcolor([...used][0]), firstOccCol)});
   if (FMENU === "tlhost") placeOpenFilterMenu();
   const lg = document.getElementById("tllegend");
-  if (lg) { const h = D.groups.filter(g => used.has(g.id)).map(g => `<span class="nw"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</span>`).join(" &nbsp;"); if (lg._tlh !== h) lg.innerHTML = lg._tlh = h; }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
+  if (lg) {
+    const grpParts = D.groups.filter(g => used.has(g.id)).map(g => `<span class="nw"><span class="dot" style="background:${g.color}"></span> ${esc(g.label)}</span>`);
+    const occParts = [...usedOcc].map(k => {
+      if (k === "__other__") return `<span class="nw tl-oth-leg">${tlSw(jobBar("done", false, 0, 1, 22, 10, "var(--muted)", 0, "", true))} 他人占用</span>`;
+      if (k.startsWith("__person__:")) {
+        const nm = k.slice("__person__:".length);
+        return `<span class="nw tl-person-leg"><span class="dot" style="background:${personColor(nm)}"></span> ${esc(nm)}</span>`;
+      }
+      return `<span class="nw"><span class="dot" style="background:${EV.colors?.[k] || "var(--faint)"}"></span> ${esc(k)}</span>`;
+    });
+    const h = [...grpParts, ...occParts].join(" &nbsp;");
+    if (lg._tlh !== h) lg.innerHTML = lg._tlh = h;
+  }   // 只列这段时间图上有的；拖着时每帧都调，没变不写
   ensureEvents();
 }
 function timelineControls({hasShared, mode, hostFilterOn, allShown, hostRunning, hf, depShow, edges}) {

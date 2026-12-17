@@ -3708,6 +3708,115 @@ def project_colab_auto_sync():
     return d
 
 
+def overview_member_colors():
+    """#1235：普通用户全站他人占用按成员稳定配色 + 在跑明文进度 done/total + 无名灰斜纹对照合成预览快照。"""
+    import copy
+    d = copy.deepcopy(overview())
+    h0 = d["hosts"][0]
+    h0["pool_id"] = "shared"
+    h0["pool_label"] = "共有算力池"
+    st = h0["status"]
+    gpus = st["info"]["gpus"]
+    g0, g1 = gpus[0], gpus[1]
+    g0["used"] = 29716.0
+    g1["used"] = 20480.0
+    g1["util"] = 78
+
+    bob_run = {
+        "kind": "queue", "queue": "jobs/member.txt", "root": "/data/bob/proj-member", "project": "proj-member",
+        "name": "member_train_s1", "pid": 2091, "gpus": [g1["uuid"]], "tag": None, "hold": False, "excl": None,
+        "cmd": "python train.py --member", "est_min": 360, "cpus": 6, "io": "light",
+        "est": {"vram": 18.0, "ram": 16.0, "cpus": 6, "src": "同类近 5 次", "ram_src": "同类近 5 次", "cpu_src": "同类近 5 次"},
+        "use": {"vram": 18432.0, "vram_peak": 19200.0, "vram_by": {g1["uuid"]: 18432.0}, "ram": 14.5, "ram_peak": 16.0, "cores": 6.0, "cores_peak": 6.4, "nproc": 8},
+        "acct": {"vram": 20480.0, "ram": 18.0, "cpu": 6},
+        "prog": {"progress": [150, 300], "eta_ts": NOW + 3 * H, "eta_source": "近期速度", "rate_per_min": 1.2, "dur_min": 360.0},
+        "link": "proj-member", "t0": NOW - 2 * H,
+    }
+    carol_run = {
+        "kind": "queue", "queue": "jobs/carol.txt", "root": "/data/carol/proj-carol", "project": "proj-carol",
+        "name": "carol_eval_s2", "pid": 2092, "gpus": [g0["uuid"]], "tag": None, "hold": False, "excl": None,
+        "cmd": "python eval.py --carol", "est_min": 180, "cpus": 3, "io": "light",
+        "est": {"vram": 9.0, "ram": 8.0, "cpus": 3, "src": "同类近 5 次", "ram_src": "同类近 5 次", "cpu_src": "同类近 5 次"},
+        "use": {"vram": 9216.0, "vram_peak": 9600.0, "vram_by": {g0["uuid"]: 9216.0}, "ram": 6.5, "ram_peak": 7.2, "cores": 3.0, "cores_peak": 3.4, "nproc": 4},
+        "acct": {"vram": 10240.0, "ram": 8.0, "cpu": 3},
+        "prog": {"progress": [84, 200], "eta_ts": NOW + 90 * 60, "eta_source": "近期速度", "rate_per_min": 1.5, "dur_min": 180.0},
+        "link": "proj-carol", "t0": NOW - 70 * 60,
+    }
+    anon_run = {
+        "kind": "queue", "queue": "jobs/unowned.txt", "root": "/data/tmp/proj-unowned", "project": "proj-unowned",
+        "name": "unowned_cpu_1", "pid": 2093, "gpus": [], "tag": None, "hold": False, "excl": None,
+        "cmd": "python prep.py", "est_min": 120, "cpus": 2, "io": None,
+        "use": {"vram": 0.0, "ram": 2.5, "ram_peak": 3.0, "cores": 1.5, "cores_peak": 2.0, "nproc": 2},
+        "acct": {"vram": 0.0, "ram": 3.0, "cpu": 2},
+        "link": "proj-unowned", "t0": NOW - 35 * 60,
+    }
+    own_runs = [j for j in st["running"] if j.get("project") == "proj-a"]
+    st["running"] = own_runs + [bob_run, carol_run, anon_run]
+    st["gpu_procs"] = [
+        {"hpid": 1001, "pid": 2001, "mb": 20500.0, "uuid": g0["uuid"], "comm": "python", "owner": "job", "project": "proj-a", "job": "alpha_train_s1"},
+        {"hpid": 1092, "pid": 2092, "mb": 9216.0, "uuid": g0["uuid"], "comm": "python", "owner": "job", "project": "proj-carol", "job": "carol_eval_s2"},
+        {"hpid": 1091, "pid": 2091, "mb": 18432.0, "uuid": g1["uuid"], "comm": "python", "owner": "job", "project": "proj-member", "job": "member_train_s1"},
+        {"hpid": 1099, "pid": 2099, "mb": 1800.0, "uuid": g1["uuid"], "comm": "manual_py", "owner": "other"},
+    ]
+    st["waiting"] = [
+        st["waiting"][0],
+        {"kind": "queue", "queue": "jobs/member.txt", "root": "/data/bob/proj-member", "project": "proj-member",
+         "name": "member_train_s2", "gpu_n": 1, "state": "vram", "why": "显存不够", "since": NOW - 25 * 60, "start": NOW + 3 * H,
+         "pos": {"n": 1, "barrier": True, "until": NOW + 3 * H}},
+        {"kind": "queue", "queue": "jobs/carol.txt", "root": "/data/carol/proj-carol", "project": "proj-carol",
+         "name": "carol_eval_s3", "gpu_n": 1, "state": "fair", "why": "等待公平份额轮次", "since": NOW - 15 * 60, "start": NOW + 4 * H,
+         "pos": {"n": 2, "barrier": False}},
+        {"kind": "queue", "queue": "jobs/unowned.txt", "root": "/data/tmp/proj-unowned", "project": "proj-unowned",
+         "name": "unowned_wait_1", "gpu_n": 1, "state": "vram", "why": "显存不够", "since": NOW - 10 * 60, "start": None,
+         "pos": {"n": 3, "barrier": False}},
+    ]
+    d["occ"]["srv-a"] = [
+        {"p": "proj-a", "n": "alpha_train_s0", "lane": "A · 训练", "t0": NOW - 8 * H, "t1": NOW - 4 * H, "g": [0], "st": "done"},
+        {"p": "proj-a", "n": "alpha_train_s1", "lane": "A · 训练", "t0": NOW - 2 * H, "t1": NOW + 9 * H, "g": [0], "st": "run"},
+        {"p": "proj-member", "n": "member_train_s0", "lane": "成员训练", "t0": NOW - 7 * H, "t1": NOW - 3 * H, "g": [1], "st": "done"},
+        {"p": "proj-member", "n": "member_train_s1", "lane": "成员训练", "t0": NOW - 2 * H, "t1": NOW + 3 * H, "g": [1], "st": "run"},
+        {"p": "proj-carol", "n": "carol_eval_s1", "lane": "评估", "t0": NOW - 5 * H, "t1": NOW - 3 * H, "g": [0], "st": "done"},
+        {"p": "proj-carol", "n": "carol_eval_s2", "lane": "评估", "t0": NOW - 70 * 60, "t1": NOW + 90 * 60, "g": [0], "st": "run"},
+        {"p": "proj-carol", "n": "carol_eval_s3", "lane": "评估", "t0": NOW + 3 * H, "t1": NOW + 5 * H, "g": [1], "st": "plan"},
+        {"p": None, "n": "外部进程", "lane": None, "t0": NOW - 10 * H, "t1": NOW - 8 * H, "g": [1], "st": "done"},
+        {"p": "proj-unowned", "n": "unowned_cpu_1", "lane": None, "t0": NOW - 35 * 60, "t1": NOW + 85 * 60, "g": [], "st": "run"},
+    ]
+    d["colors"]["proj-member"] = "#1D9E75"
+    d["colors"]["proj-carol"] = "#D85A30"
+    d["projects"].extend([
+        {"id": "proj-member", "title": "Gamma 成员实验", "owner": "bob", "generated": NOW, "alerts": 0, "lanes": []},
+        {"id": "proj-carol", "title": "Delta 评测实验", "owner": "carol", "generated": NOW, "alerts": 0, "lanes": []},
+    ])
+    d["sched"]["projects"].extend([
+        {"id": "proj-member", "person": "PERSON3", "pk": "pk-bob", "puse": 14.2, "pw": 1, "w": 1, "use": 14.2, "cards": 1.0, "queued": 1, "waiting": 1, "wait_avg": 8.0, "wait_n": 2, "focus": None, "paused": None, "crank": 2},
+        {"id": "proj-carol", "person": "Carol", "pk": "pk-carol", "puse": 6.8, "pw": 1, "w": 1, "use": 6.8, "cards": 0.5, "queued": 1, "waiting": 1, "wait_avg": 5.0, "wait_n": 1, "focus": None, "paused": None, "crank": 1},
+    ])
+    p0 = d["pool"]["pools"][0]
+    p0["members"] = ["amy", "bob", "carol"]
+    p0["member_weights"] = {"amy": 1, "bob": 1, "carol": 1}
+    p0["user_stats"] = [
+        {"user": "amy", "name": "OWNER", "pk": "pk-amy", "gpus": 0.5, "running": 2, "queued": 1, "weight": 1, "deserved": 0.7, "active": True, "puse": 18.9, "crank": 3},
+        {"user": "bob", "name": "PERSON3", "pk": "pk-bob", "gpus": 1.0, "running": 1, "queued": 1, "weight": 1, "deserved": 0.7, "active": True, "puse": 14.2, "crank": 2},
+        {"user": "carol", "name": "Carol", "pk": "pk-carol", "gpus": 0.5, "running": 1, "queued": 1, "weight": 1, "deserved": 0.7, "active": True, "puse": 6.8, "crank": 1},
+    ]
+    return d
+
+
+def project_events_member_colors():
+    """#1235：项目页同机队友成员配色 + 无名灰斜纹对照事件与占用快照。"""
+    import copy
+    ev = copy.deepcopy(project_events())
+    ev["occ"]["srv-a"] = [
+        {"p": "proj-member", "n": "member_train_s0", "lane": "成员训练", "t0": NOW - 7 * H, "t1": NOW - 3 * H, "g": [1], "st": "done"},
+        {"p": "proj-member", "n": "member_train_s1", "lane": "成员训练", "t0": NOW - 2 * H, "t1": NOW + 3 * H, "g": [1], "st": "run"},
+        {"p": "proj-carol", "n": "carol_eval_s3", "lane": "评估", "t0": NOW + 2 * H, "t1": NOW + 4 * H, "g": [1], "st": "plan"},
+        {"p": None, "n": "外部进程", "lane": None, "t0": NOW - 10 * H, "t1": NOW - 8 * H, "g": [1], "st": "done"},
+    ]
+    ev["colors"]["proj-member"] = "#1D9E75"
+    ev["colors"]["proj-carol"] = "#D85A30"
+    return ev
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -3719,4 +3828,4 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,
-         "overview_grab": overview_grab}
+         "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "events_member_colors": project_events_member_colors}

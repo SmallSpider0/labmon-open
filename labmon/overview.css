@@ -1321,8 +1321,8 @@ tr.link { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 tr.open td { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 @media (hover: hover) and (pointer: fine) { tr.link:hover td { background: color-mix(in srgb, var(--accent) 7%, transparent); } }
 tr.link td:first-child { position: relative; }
-tr.job td:first-child::before { content: "▸"; position: absolute; left: -1px; color: var(--faint); font-size: 10px; top: 50%; transform: translateY(-50%); }
-tr.job.open td:first-child::before { content: "▾"; }
+tr.job:not(.job-anon) td:first-child::before { content: "▸"; position: absolute; left: -1px; color: var(--faint); font-size: 10px; top: 50%; transform: translateY(-50%); }
+tr.job:not(.job-anon).open td:first-child::before { content: "▾"; }
 tr.detail > td { background: color-mix(in srgb, var(--accent) 3%, var(--card)); padding: 8px 12px 10px; }
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 12px; font-size: 12px; }
 .kv > span:nth-child(odd) { color: var(--muted); white-space: nowrap; }
@@ -1897,9 +1897,10 @@ html.drw-on { overflow: hidden; }
 #drw .dku.wdt tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 #drw .dku.lwt td, #drw .dku.lwt th, #drw .dku.wdt td, #drw .dku.wdt th { min-width: 0; padding-left: 4px; padding-right: 4px; overflow-wrap: anywhere; }
 #drw .jobtbl tr.job { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px 6px; padding: 7px 2px 7px 14px; border-bottom: 1px solid var(--line); align-items: start; position: relative; }
+#drw .jobtbl tr.job.job-anon { padding-left: 2px; }
 #drw .jobtbl tr.job:last-child { border-bottom: 0; }
 #drw .jobtbl tr.job td:first-child { position: static; }
-#drw .jobtbl tr.job td:first-child::before { left: 2px; top: 10px; transform: none; }
+#drw .jobtbl tr.job:not(.job-anon) td:first-child::before { left: 2px; top: 10px; transform: none; }
 #drw .jobtbl tr.job > td:nth-child(1) { grid-column: span 2; order: 1; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(3) { grid-column: span 2; order: 2; justify-self: end; }
 #drw .jobtbl tr.job > td:nth-child(2) { grid-column: 1 / -1; order: 3; font-weight: 600; }
@@ -2451,9 +2452,10 @@ body.more-open { overflow: hidden; }
 
   /* 运行中任务表 + 展开详情行（全宽，不随表格溢出）；4 项短资源指标（GPU/显存/内存/核）同行 4 列紧凑排布 */
   .jobtbl tr.job { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px 6px; padding: 7px 2px 7px 14px; border-bottom: 1px solid var(--line); align-items: start; position: relative; }
+  .jobtbl tr.job.job-anon { padding-left: 2px; }
   .jobtbl tr.job:last-child { border-bottom: 0; }
   .jobtbl tr.job td:first-child { position: static; }
-  .jobtbl tr.job td:first-child::before { left: 2px; top: 10px; transform: none; }
+  .jobtbl tr.job:not(.job-anon) td:first-child::before { left: 2px; top: 10px; transform: none; }
   .jobtbl tr.job > td:nth-child(1) { grid-column: span 2; order: 1; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(3) { grid-column: span 2; order: 2; justify-self: end; }
   .jobtbl tr.job > td:nth-child(2) { grid-column: 1 / -1; order: 3; font-weight: 600; }

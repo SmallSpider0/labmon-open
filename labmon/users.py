@@ -4008,16 +4008,22 @@ class _ProjectPeople:
         pool = shared if isinstance(shared, str) and shared != DOMAIN else self.host_pool.get(hid) or pool_id_of(hid)
         if pool:
             cfg = self.pools.get(pool)
-            if not cfg or not owner or not _pool_member_account(owner, cfg):
+            if not cfg or not owner or not _pool_member_account(owner, cfg, self.users):
                 return None
         if not owner or not label or label.startswith("账号 ") or (label == owner and not self.links.get(account or "", (None, None))[0]):
             return None
         return label
 
 
-def _pool_member_account(account: str, cfg: dict) -> bool:
+def _pool_member_account(account: str, cfg: dict, users_map: dict | None = None) -> bool:
     members = cfg.get("members") or ()
-    return "*" in members or account.lower() in members
+    if "*" in members or account.lower() in members:
+        return True
+    if users_map:
+        ak = _key(users_map, account)
+        if ak and (users_map.get(ak) or {}).get("role") == "admin":
+            return True
+    return False
 
 
 def _admin_proj_meta(snap: dict, pids: set[str]) -> dict[str, dict]:

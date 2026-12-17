@@ -2799,7 +2799,8 @@ module.exports = function register(ctx) {
     has(homeHtml, `st-other_proj" style="--sc:${bobCol}"`, "总览主机行小卡格应按 Bob 成员色着色");
     has(homeHtml, "[Bob]", "总览主机行逐卡提示应展示队友名而非写死他人占用");
 
-    // 2) 运行中明文进度 150/300 + 成员色进度条 + 缺 prog_steps 回落 prog_pct% + 排队成员色点
+    // 2) 运行中明文进度 150/300 + 成员色进度条 + 缺 prog_steps 回落 prog_pct% + 排队成员色点 + 窄屏卡片行 class="job job-anon"
+    has(homeHtml, '<tr class="job job-anon">', "他人运行行应复用 tr.job 窄屏网格布局且标记 job-anon 不可展开");
     has(homeHtml, `style="background:${bobCol}"></span> <span>Bob</span>`, "projCell 应以成员色圆点渲染 Bob");
     has(homeHtml, ">150/300</span>", "运行中表他人带 prog_steps 时应直接展示明文 150/300");
     has(homeHtml, `background:${bobCol}`, "Bob 的在跑进度条应填充 Bob 成员色");
