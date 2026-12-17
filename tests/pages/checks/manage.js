@@ -931,17 +931,44 @@ module.exports = function register(ctx) {
       // 2) 键盘在里程碑 1 按 ArrowRight 推进 1 天（仍保留 12:00）
       fireEv("keydown", t1, {key: "ArrowRight"});
       const afterKey = CFE["proj-a"]?.v?.markers?.[1]?.date;
-      // 3) 点击轨道空白处（75% -> 2026-11-16）快速新增一个里程碑
+      // 3) 点击轨道空白处（75% -> 2026-11-16）快速新增一个未命名里程碑，再拖动它验证松手前 ax-pt-lbl 与 ax-pt-sub 同步刷新
       const nBefore = CFE["proj-a"]?.v?.markers?.length;
       fireEv("pointerdown", track, {clientX: 300});
       const nAfter = CFE["proj-a"]?.v?.markers?.length;
-      const addedDate = CFE["proj-a"]?.v?.markers?.[nAfter - 1]?.date;
-      return {orig1, afterDrag, afterKey, nBefore, nAfter, addedDate};
+      const newIdx = nAfter - 1;
+      const addedDate = CFE["proj-a"]?.v?.markers?.[newIdx]?.date;
+      const tNew = mkNode({"data-ax-thumb": String(newIdx), "data-ax-auto-lbl": "1"});
+      const newLbl = mkNode({"data-ax-plbl": ""}); newLbl.textContent = "11-16";
+      const newSub = mkNode({"data-ax-psub": ""}); newSub.textContent = "11-16";
+      const t1Lbl = mkNode({"data-ax-plbl": ""}); t1Lbl.textContent = "投稿截止";
+      const t1Sub = mkNode({"data-ax-psub": ""}); t1Sub.textContent = "11-12";
+      tNew.querySelector = s => (s === "[data-ax-plbl]" ? newLbl : s === "[data-ax-psub]" ? newSub : null);
+      t1.querySelector = s => (s === "[data-ax-plbl]" ? t1Lbl : s === "[data-ax-psub]" ? t1Sub : null);
+      tNew.closest = s => (s === "[data-ax]" ? root : s === "[data-ax-track]" ? track : s === "[data-ax-thumb]" ? tNew : null);
+      const wrapEl = mkNode({"data-ax-wrap": ""});
+      root.querySelector = s => (
+        s === "[data-ax-track]" ? track
+        : s === "[data-ax-wrap]" ? wrapEl
+        : s === '[data-ax-thumb="1"]' ? t1
+        : s === '[data-ax-thumb="' + newIdx + '"]' ? tNew : null
+      );
+      fireEv("pointerdown", tNew, {clientX: 300});
+      fireEv("pointermove", tNew, {clientX: 260}); // 65% -> 2026-11-14
+      const midAutoLbl = newLbl.textContent, midAutoSub = newSub.textContent;
+      fireEv("pointerup", tNew, {clientX: 260});
+      // 已命名里程碑拖拽期间保留自定义名不被日期覆写
+      fireEv("pointerdown", t1, {clientX: 220});
+      fireEv("pointermove", t1, {clientX: 240});
+      const namedLbl = t1Lbl.textContent, namedSub = t1Sub.textContent;
+      fireEv("pointerup", t1, {clientX: 240});
+      return {orig1, afterDrag, afterKey, nBefore, nAfter, addedDate, midAutoLbl, midAutoSub, namedLbl, namedSub};
     })()`);
     ok(res.orig1.endsWith(" 12:00"), "基线里程碑 1 应带 12:00 时刻：" + res.orig1);
     ok(res.afterDrag === "2026-11-11 12:00", "拖拽改日期必须按天吸附并保留原有时刻：" + res.afterDrag);
     ok(res.afterKey === "2026-11-12 12:00", "键盘 ArrowRight 应推进 1 天并保留时刻：" + res.afterKey);
     ok(res.nAfter === res.nBefore + 1 && res.addedDate === "2026-11-16", "点击轨道空白处应在对应日期新增里程碑：" + JSON.stringify(res));
+    ok(res.midAutoLbl === "11-14" && res.midAutoSub === "11-14", "未命名里程碑拖拽期间 ax-pt-lbl 应与 ax-pt-sub 实时同步：" + JSON.stringify(res));
+    ok(res.namedLbl === "投稿截止" && res.namedSub === "11-13", "已命名里程碑拖拽期间应保留自定义名称：" + JSON.stringify(res));
 
     // 只读态：渲染禁用态、无 can-add 且点击/拖拽不写入草稿
     const RO = mkCtx(ovSrc, OV, {filename: "overview.js", protocol: "file:"});

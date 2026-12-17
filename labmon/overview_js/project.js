@@ -575,16 +575,21 @@ function cfMarkers(X) {
     const {lo, hi} = cfMarkerSpan(ms, now);
     const sameYear = new Date(1000 * lo).getFullYear() === new Date(1000 * hi).getFullYear();
     const fmtEdge = t => { const s = cfDayStr(t); return sameYear ? s.slice(5, 10) : s.slice(0, 7); };
-    const pts = ms.map(m => ({
-      key: String(m.i),
-      val: m.t,
-      label: m.label || m.date.slice(5, 10),
-      sub: m.date.slice(5, 10),
-      gone: m.t < now,
-      ariaLabel: `里程碑 ${m.label || m.date}`,
-      valText: m.date,
-      tip: `${m.label || m.date}：${m.date}${X.write ? "（左右拖动可改日期）" : ""}`,
-    }));
+    const pts = ms.map(m => {
+      const customLbl = String(m.label || "").trim();
+      const shortDay = m.date.slice(5, 10);
+      return {
+        key: String(m.i),
+        val: m.t,
+        label: customLbl || shortDay,
+        autoLabel: !customLbl,
+        sub: shortDay,
+        gone: m.t < now,
+        ariaLabel: `里程碑 ${customLbl || m.date}`,
+        valText: m.date,
+        tip: `${customLbl || m.date}：${m.date}${X.write ? "（左右拖动可改日期）" : ""}`,
+      };
+    });
     track = renderAxisSlider({
       kind: "proj-markers",
       id: `pmk-ax-${X.p.id}`,
@@ -1059,9 +1064,16 @@ bindAxisSlider("proj-markers", {
       formatPoint(key, val) {
         const m = X.v.markers[+key];
         const day = cfDayStr(val);
+        const shortDay = day.slice(5, 10);
         const full = cfMarkerWithDay(m, day);
         const t = cfTs(full) ?? val;
-        return {sub: day.slice(5, 10), valText: full, gone: t < D.generated};
+        const customLbl = String(m?.label || "").trim();
+        return {
+          sub: shortDay,
+          ...(customLbl ? {} : {label: shortDay}),
+          valText: full,
+          gone: t < D.generated,
+        };
       },
     };
   },

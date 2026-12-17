@@ -1897,8 +1897,9 @@ function registerSvgAndFilterMenu(ctx) {
       const hPts = renderAxisSlider({
         kind: "demo-p", id: "demo-p", mode: "points", stops: [1000, 2000], nowVal: 1400, allowAdd: true,
         points: [
-          {key: "0", val: 1200, label: "已过节点", sub: "11-01", gone: true, valText: "2026-11-01"},
-          {key: "1", val: 1800, label: "截止日", sub: "11-10", gone: false, valText: "2026-11-10"},
+          {key: "0", val: 1100, label: "已过节点", sub: "11-01", gone: true, valText: "2026-11-01"},
+          {key: "1", val: 1200, label: "相邻节点", sub: "11-03", gone: true, valText: "2026-11-03"},
+          {key: "2", val: 1920, label: "11-10", autoLabel: true, sub: "11-10", gone: false, valText: "2026-11-10"},
         ],
       });
       return {
@@ -1915,5 +1916,12 @@ function registerSvgAndFilterMenu(ctx) {
     has(r.hRange, 'role="slider"'); has(r.hRange, 'aria-valuetext="30 秒"'); has(r.hRange, 'aria-valuetext="5 分"');
     has(r.hRange, "30 秒 — 5 分"); has(r.hRange, 'data-ax-fill');
     has(r.hPts, 'data-ax-now'); has(r.hPts, "is-gone"); has(r.hPts, "can-add");
+    has(r.hPts, "has-hi", "近距离多节点应开启 2 级错层防叠字");
+    has(r.hPts, "ax-pt-hi", "近距离次节点应错高到上层");
+    has(r.hPts, "is-edge-l", "靠左边缘节点应右对齐防溢出");
+    has(r.hPts, "is-edge-r", "靠右边缘节点应左对齐防溢出");
+    has(r.hPts, 'data-ax-auto-lbl="1"', "未命名节点应标 data-ax-auto-lbl");
+    has(ovHtml, ".ax-now span { position: absolute; top: 35px;", "「现在」标签应放轨道下方底带，与上方节点名称自然分离");
+    has(ovHtml, ".ax-pt.ax-pt-hi .ax-pt-lbl { bottom: 34px;", "2 级错层上浮标样式应就位");
   });
 }

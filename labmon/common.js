@@ -3974,6 +3974,29 @@ function axisStepVal(val, dir, stops, step, big = false) {
 }
 
 /**
+ * 计算 points 模式各节点名称浮标的 2 级错层（lane: 0 贴轨 / 1 上错层 / -1 极密折叠）与边缘对齐标记，
+ * 供渲染与拖拽实时重排共用唯一算法，杜绝窄屏与近距离节点叠字溢出。
+ * @param {Array<{key: string, p: number}>} items
+ * @param {number} [gap]
+ * @returns {{lanes: Record<string, {lane: number, edge: string}>, hasHi: boolean}}
+ */
+function _axisPointLanes(items, gap = 22) {
+  const sorted = [...items].sort((a, b) => a.p - b.p || String(a.key).localeCompare(String(b.key)));
+  const last = [-99, -99];
+  /** @type {Record<string, {lane: number, edge: string}>} */
+  const lanes = Object.create(null);
+  let hasHi = false;
+  for (const it of sorted) {
+    let lane = -1;
+    if (it.p - last[0] >= gap) { lane = 0; last[0] = it.p; }
+    else if (it.p - last[1] >= gap) { lane = 1; last[1] = it.p; hasHi = true; }
+    const edge = it.p < 14 ? "l" : it.p > 86 ? "r" : "";
+    lanes[String(it.key)] = {lane, edge};
+  }
+  return {lanes, hasHi};
+}
+
+/**
  * 渲染全站唯一共用可拖动时间轴 HTML（mode: "range" 双端点区间 | "points" 多节点）。
  * @param {Record<string, any>} opts
  * @returns {string}
@@ -4018,31 +4041,32 @@ function renderAxisSlider(opts) {
   } else {
     const pts = Array.isArray(opts?.points) ? opts.points : [];
     const sorted = pts.map((pt, ord) => ({...pt, _p: P(pt.val), _ord: ord})).sort((a, b) => a._p - b._p || a._ord - b._ord);
-    let lastShown = -99;
-    const showSet = new Set();
-    for (const pt of sorted) {
-      if (pt._p - lastShown >= 15) { showSet.add(String(pt.key)); lastShown = pt._p; }
-    }
+    const {lanes, hasHi} = _axisPointLanes(sorted.map(pt => ({key: String(pt.key), p: pt._p})));
     const hasNow = typeof opts?.nowVal === "number" && Number.isFinite(opts.nowVal);
     const nowP = hasNow ? P(opts.nowVal) : 0;
+    const nowEdge = nowP < 10 ? " is-edge-l" : nowP > 90 ? " is-edge-r" : "";
     const nowHtml = hasNow
-      ? `<div class="ax-past" data-ax-past style="width:${nowP}%"></div><div class="ax-now" data-ax-now style="left:${nowP}%"><span>现在</span></div>`
+      ? `<div class="ax-past" data-ax-past style="width:${nowP}%"></div><div class="ax-now${nowEdge}" data-ax-now style="left:${nowP}%"><span>现在</span></div>`
       : "";
     const disAttr = dis ? " disabled" : "";
     const tab = dis ? -1 : 0;
     const ptsHtml = sorted.map(pt => {
       const k = String(pt.key);
-      const compact = showSet.has(k) ? "" : " is-compact";
+      const lay = lanes[k] || {lane: 0, edge: ""};
+      const hiCls = lay.lane === 1 ? " ax-pt-hi" : "";
+      const compact = lay.lane < 0 ? " is-compact" : "";
+      const edgeCls = lay.edge ? ` is-edge-${lay.edge}` : "";
       const gone = pt.gone ? " is-gone" : "";
+      const autoAttr = pt.autoLabel ? ' data-ax-auto-lbl="1"' : "";
       const tipAttr = pt.tip ? " " + tip(pt.tip) : "";
-      return `<button type="button" class="ax-thumb ax-pt${gone}${compact}" data-ax-thumb="${esc(k)}" role="slider" tabindex="${tab}" aria-label="${esc(pt.ariaLabel || pt.label || pt.sub || k)}" aria-valuemin="${min}" aria-valuemax="${max}" aria-valuenow="${pt.val}" aria-valuetext="${esc(pt.valText || pt.sub || "")}" style="left:${pt._p}%"${tipAttr}${disAttr}>`
+      return `<button type="button" class="ax-thumb ax-pt${gone}${hiCls}${compact}${edgeCls}" data-ax-thumb="${esc(k)}"${autoAttr} role="slider" tabindex="${tab}" aria-label="${esc(pt.ariaLabel || pt.label || pt.sub || k)}" aria-valuemin="${min}" aria-valuemax="${max}" aria-valuenow="${pt.val}" aria-valuetext="${esc(pt.valText || pt.sub || "")}" style="left:${pt._p}%"${tipAttr}${disAttr}>`
         + `<span class="ax-pt-lbl" data-ax-plbl>${esc(pt.label || pt.sub || "")}</span>`
         + `<i class="ax-pt-dot" aria-hidden="true"></i>`
         + `<em class="ax-pt-sub num" data-ax-psub>${esc(pt.sub || "")}</em>`
         + `</button>`;
     }).join("");
     const addCls = opts?.allowAdd && !dis ? " can-add" : "";
-    inner = `<div class="ax-wrap ax-wrap-pts">`
+    inner = `<div class="ax-wrap ax-wrap-pts${hasHi ? " has-hi" : ""}" data-ax-wrap>`
       + `<div class="ax-track${addCls}" data-ax-track${opts?.allowAdd && !dis ? ` ${tip("点击时间轴空白处可在对应日期新增里程碑")}` : ""}>`
       + `<div class="ax-rail"></div>${nowHtml}${ptsHtml}`
       + `</div></div>`;
@@ -4125,6 +4149,29 @@ function _axisPaint(root, cfg, state, activeKey) {
       if (typeof info?.gone === "boolean") th.classList.toggle("is-gone", info.gone);
       const subEl = /** @type {HTMLElement | null} */ (th.querySelector?.("[data-ax-psub]"));
       if (subEl && info?.sub != null) subEl.textContent = info.sub;
+      const lblEl = /** @type {HTMLElement | null} */ (th.querySelector?.("[data-ax-plbl]"));
+      if (lblEl && (info?.label != null || th.getAttribute("data-ax-auto-lbl") === "1")) {
+        const nextLbl = info?.label != null ? info.label : info?.sub;
+        if (nextLbl != null) lblEl.textContent = nextLbl;
+      }
+      // 实时重算所有节点错层与边缘对齐，拖动经过其他节点时保持零叠字
+      const items = Object.entries(state.vals || {})
+        .filter(([, v]) => Number.isFinite(Number(v)))
+        .map(([k, v]) => ({key: k, p: P(Number(v))}));
+      if (items.length) {
+        const {lanes, hasHi} = _axisPointLanes(items);
+        const wrap = /** @type {HTMLElement | null} */ (root.querySelector?.("[data-ax-wrap]"));
+        wrap?.classList?.toggle("has-hi", hasHi);
+        for (const it of items) {
+          const el = /** @type {HTMLElement | null} */ (root.querySelector?.(`[data-ax-thumb="${CSS.escape ? CSS.escape(it.key) : it.key}"]`));
+          const lay = lanes[it.key];
+          if (!el || !lay) continue;
+          el.classList.toggle("ax-pt-hi", lay.lane === 1);
+          el.classList.toggle("is-compact", lay.lane < 0);
+          el.classList.toggle("is-edge-l", lay.edge === "l");
+          el.classList.toggle("is-edge-r", lay.edge === "r");
+        }
+      }
     }
   }
 }

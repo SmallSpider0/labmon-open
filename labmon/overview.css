@@ -1594,12 +1594,18 @@ svg text { font-size: 11px; fill: var(--muted); }
 .ax-tick { position: absolute; top: 0; transform: translateX(-50%); font-size: 10.5px; line-height: 1.2; color: var(--muted); white-space: nowrap; }
 .ax-tick.is-first { transform: translateX(0); }
 .ax-tick.is-last { transform: translateX(-100%); }
-/* points 多节点模式（项目里程碑）：上方名称浮标 + 居中圆点 + 下方短日期 + 「现在」红竖线 */
-.ax-wrap-pts .ax-track { height: 56px; }
+/* points 多节点模式（项目里程碑）：上方 2 级错层名称浮标 + 中线圆点 + 下方短日期 + 底部独立「现在」红竖线标 */
+.ax-wrap-pts { --ax-y: 34px; }
+.ax-wrap-pts.has-hi { --ax-y: 52px; }
+.ax-wrap-pts .ax-track { height: 74px; }
+.ax-wrap-pts.has-hi .ax-track { height: 92px; }
 .ax-wrap-pts .ax-track.can-add { cursor: copy; }
+.ax-wrap-pts .ax-rail, .ax-wrap-pts .ax-past, .ax-wrap-pts .ax-pt { top: var(--ax-y); }
 .ax-past { position: absolute; left: 0; top: 50%; height: 4px; transform: translateY(-50%); border-radius: 999px 0 0 999px; background: color-mix(in srgb, var(--faint) 68%, transparent); pointer-events: none; }
-.ax-now { position: absolute; top: 14px; width: 2px; height: 28px; transform: translateX(-50%); background: var(--bad); border-radius: 1px; pointer-events: none; z-index: 1; }
-.ax-now span { position: absolute; top: -15px; left: 50%; transform: translateX(-50%); font-size: 10px; font-weight: 600; color: var(--bad); white-space: nowrap; }
+.ax-now { position: absolute; top: calc(var(--ax-y) - 9px); width: 2px; height: 34px; transform: translateX(-50%); background: var(--bad); border-radius: 1px; pointer-events: none; z-index: 1; }
+.ax-now span { position: absolute; top: 35px; left: 50%; transform: translateX(-50%); font-size: 10px; font-weight: 600; line-height: 1.15; color: var(--bad); white-space: nowrap; }
+.ax-now.is-edge-l span { left: 0; transform: translateX(0); }
+.ax-now.is-edge-r span { left: auto; right: 0; transform: translateX(0); }
 .ax-pt { width: auto; height: auto; border: 0; background: transparent; box-shadow: none; display: inline-flex; flex-direction: column; align-items: center; }
 .ax-pt::after { inset: -8px -10px; }
 .ax-pt .ax-pt-dot { display: block; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--accent); background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .2); transition: transform .12s ease, box-shadow .12s ease, border-color .12s ease; }
@@ -1609,11 +1615,17 @@ svg text { font-size: 11px; fill: var(--muted); }
 .ax-pt:focus-visible .ax-pt-dot { transform: scale(1.16); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 26%, transparent), 0 1px 4px rgba(0, 0, 0, .22); }
 .ax-pt.is-dragging .ax-pt-dot { transform: scale(1.22); box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 24%, transparent), 0 2px 6px rgba(0, 0, 0, .26); }
 .ax-pt.is-gone:hover:not(:disabled) .ax-pt-dot, .ax-pt.is-gone.is-dragging .ax-pt-dot { box-shadow: 0 0 0 4px color-mix(in srgb, var(--faint) 28%, transparent); }
-.ax-pt-lbl { position: absolute; bottom: 18px; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 1.2; color: var(--fg); padding: 1px 4px; border-radius: 4px; background: color-mix(in srgb, var(--card) 88%, transparent); pointer-events: none; }
+.ax-pt-lbl { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 1.25; color: var(--fg); padding: 1px 4px; border-radius: 4px; background: color-mix(in srgb, var(--card) 92%, transparent); pointer-events: none; }
+.ax-pt.ax-pt-hi .ax-pt-lbl { bottom: 34px; }
+.ax-pt.ax-pt-hi::before { content: ""; position: absolute; bottom: 14px; left: 50%; width: 1px; height: 20px; transform: translateX(-50%); background: color-mix(in srgb, var(--line) 85%, transparent); pointer-events: none; }
+.ax-pt.is-edge-l .ax-pt-lbl { left: -4px; transform: translateX(0); }
+.ax-pt.is-edge-r .ax-pt-lbl { left: auto; right: -4px; transform: translateX(0); }
 .ax-pt.is-gone .ax-pt-lbl { color: var(--muted); }
 .ax-pt.is-compact .ax-pt-lbl { opacity: 0; pointer-events: none; transition: opacity .12s ease; }
 .ax-pt.is-compact:hover .ax-pt-lbl, .ax-pt.is-compact:focus-visible .ax-pt-lbl, .ax-pt.is-compact.is-dragging .ax-pt-lbl { opacity: 1; z-index: 6; }
-.ax-pt-sub { position: absolute; top: 17px; font-size: 10px; font-style: normal; line-height: 1.2; color: var(--muted); white-space: nowrap; pointer-events: none; }
+.ax-pt-sub { position: absolute; top: 15px; left: 50%; transform: translateX(-50%); font-size: 10px; font-style: normal; line-height: 1.15; color: var(--muted); white-space: nowrap; pointer-events: none; }
+.ax-pt.is-edge-l .ax-pt-sub { left: -4px; transform: translateX(0); }
+.ax-pt.is-edge-r .ax-pt-sub { left: auto; right: -4px; transform: translateX(0); }
 .ax-pt.is-dragging .ax-pt-sub, .ax-pt:hover .ax-pt-sub { color: var(--fg); }
 body.axis-dragging, body.axis-dragging * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
 .colab-grab-axis { margin: 8px 0 10px; }
