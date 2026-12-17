@@ -39,6 +39,7 @@ labmon：实验室 GPU 服务器实验调度与监控工具，含看板（`labmo
 | **4 核心** | 调度、保活、借用、平台操作、跨主机、数据契约、新功能方向与布局 | 17 维设计说明 → 只等“必须等”，其余按推荐先做 → 实现 → PR → 审查 → 修阻塞 → 合并 | 设计者接着实现；正交切面拆串联小 PR |
 
 - **worktree / PR 硬规定**：一工作单元一 worktree、一分支、一 PR（第 3–4 档一单一个 PR）。主 checkout 只放 `main`、只用于部署，不在其中切分支或改代码。PR 逐单写独立 `Closes #N`，按模板填档位、影响清单、按推荐先做的决定、测试与文档。
+- **单 PR 范围**。第 1–2 档返修发现系统欠账时，先以最小改动修齐原需求并验证后合入，架构扩展另开 follow-up PR。
 - **开 PR 前机械化自检**（推提交/开 PR 前统一跑 `python3.11 tests/run.py pre-pr`，自动覆盖全部棘轮与 CI 快检门禁）：
   1. **文档五件套**：改可见行为/交互/权限必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`；改入口/部署/模块必核 `README.md`。
   2. **上游集成单测**：跨模块消费 `_host_entry()`、`collect()` 等须补真实上游构造器断言（含配置态与快照态等价性），不只用 mock dict。
@@ -51,9 +52,10 @@ labmon：实验室 GPU 服务器实验调度与监控工具，含看板（`labmo
 先核范围门槛。各档 PR（含纯文档）主审交 GitHub Codex；约 30 分钟无结果或失败时，总控派全新子 agent 按[完整审查清单](docs/dev-workflow.md#完整审查清单与兜底审查流程)兜底。
 
 - **请审纪律**：协作者（`OWNER`/`MEMBER`/`COLLABORATOR`）非 Draft PR 由 `.github/workflows/codex-auto-review.yml` 在 `checks` 全绿后自动发单行 `@codex review`（同 `head_sha` 去重；半成品开 Draft）；编码 agent 与合作者不再常规手发，CI 绿后前台等结果。仅未自动触发、外部 PR 或限额恢复时，才单发一条仅含 `@codex review` 的评论（正文与普通评论禁写带 `@` 的 codex 字样）。无冲突变基且 `git range-diff` 不变可免重审。
-- **同模式全仓扫查**：P1/P2 属实禁只修单点就 push；须提炼错误模式，全仓 `/usr/bin/grep` 清盘同类点并补失败测试，复审写清检索模式与范围。不属实写依据，不降需求不关测试。
-- **2 轮返工熔断（双侧硬红线）**：初审（R1）不算复审，分两档触发——①**正常收敛态**：R2 仅剩少量非同类、非返工引入的新 P2 时可修完推 R3，到真正连续 2 轮复审（R2 与 R3）仍未清零或累计返工提交 ≥ 3 次未收敛才熔断；②**危险信号提前熔断（R2 即停）**：R2 出现上轮修复引入的新 P0/P1、与 R1 同类/同模式缺陷，或第 1–2 档小 PR 仍有 P1 逻辑缺陷，绝不带病推 R3。触发后总控**硬拦截**，实现者停手交根因复盘 + `/usr/bin/grep` 全仓清盘表 + **本地全量测试**，再按[独立复核四选一](docs/dev-workflow.md#完整审查清单与兜底审查流程)（不依赖本地 Codex CLI）完成后再推。编码 brief 必含本规则。
-- **合并与清理**：`main` 启分支保护（PR + 1 Approve + `tests (3.11)` / `tests (3.12)` / `worker-py38` 全绿）。审过、意见清、CI 绿后，管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（fork 不带 `--delete-branch`），回收 worktree 并查同批冲突。
+- **同模式全仓扫查**。P1/P2 属实先用 `/usr/bin/grep` 全仓排查同模式调用、分支与文档。当前 PR 修复时须修齐同类问题并补失败测试，复审写明检索模式与范围。不属实写依据，不降需求不关测试。
+- **线上 Codex**。初审 R1 发现高价值、低成本的真实 P2，修完推送复审 R2。极冷门的合成场景、过度防御建议，或 R2 已无 P0 和真实业务 P1 时剩余的非同类 P2，逐条在 PR 评论说明依据及结论（不属实、过度防御不做、已拆 follow-up），无需为此推 R3。
+- **返工熔断**。仅在 P0 或真实业务 P1 屡次未清、返工引入新 P0/P1，或连续多轮复现同模式缺陷时熔断。纯非同类 P2 不触发熔断。总控拦截推送，实现者停手交根因复盘、全仓清盘表和本地全量测试结果，按[四选一流程](docs/dev-workflow.md#完整审查清单与兜底审查流程)处理。本地独立复核（红队）达到 0 P0 + 0 真实可触发业务 P1 即可推到 GitHub，交 CI 和线上 Codex 终审。高度合成或极低概率的理论 P2 不反复返修，有价值的另开 follow-up Issue，否则记录不做过度防御的理由。编码 brief 须写明熔断条件、双侧停手步骤、红队放行门槛及线上 P2 处置。
+- **合并与清理**：`main` 启分支保护（PR + 1 Approve + `tests (3.11)` / `tests (3.12)` / `worker-py38` 全绿）。审过且 CI 全绿、0 P0、0 真实业务 P1、意见已逐条回应后，管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（fork 不带 `--delete-branch`），回收 worktree 并查同批冲突。
 - **8 项审查清单**：先例调研与 17 维影响/性能、唯一实现表（另读 `docs/concepts.md`）、同提交删旧、文档五件套与图文同更/删旧控长、测试与先拆、硬约束、PR 正文、能力棘轮；详目见 [`docs/dev-workflow.md`](docs/dev-workflow.md#审查清单18-条)。
 
 ## 一个概念只有一处实现（硬约束）
@@ -96,7 +98,7 @@ Issue、PR、评论、源码、夹具与 CI 输出均公开可读。只提交合
 - **总控会话**（主 checkout）：只开单、定档合批、派工、转达批复（脱敏贴 Issue）、看简报与清已合并 PR 栏；不读整份代码、不改代码、不部署（第 0 档急修例外）。
 - **等待与只读分诊**：后台挂 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`；新报告与外部 Issue 先派按需只读 Triage 子代理查重、核实、过范围门槛并落台账；`gh issue create` 后紧接 `issue_watch.py mark N`。
 - **部署与兜底**：部署 agent 不在 worktree 派；兜底审查用全新子 agent（不给实现者结论）。
-- **能力档位、brief 模板（含 2 轮熔断标配）、交接与二级操作**：见 [`docs/dev-workflow.md`](docs/dev-workflow.md#谁做什么子-agent-怎么派)与[`页面二级操作规范`](docs/dev-workflow.md#页面二级操作规范)（个人客户端的模型名与配额路由由维护者在本地私有配置维护，不入公开仓库）。
+- **能力档位、brief 模板（含 返工熔断规则）、交接与二级操作**：见 [`docs/dev-workflow.md`](docs/dev-workflow.md#谁做什么子-agent-怎么派)与[`页面二级操作规范`](docs/dev-workflow.md#页面二级操作规范)（个人客户端的模型名与配额路由由维护者在本地私有配置维护，不入公开仓库）。
 
 ## 怎么测
 
