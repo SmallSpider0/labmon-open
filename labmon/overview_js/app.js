@@ -163,7 +163,7 @@ function render(how) {
       return render(how);
     }
   }
-  if (r.drw?.k === "kpi" && !canOpenKpiDrawer(r.drw.id)) {
+  if (["kpi", "colaboauth"].includes(r.drw?.k) && !canOpenDrawer(r)) {
     const target = pageHref(r);
     dStackPrune();
     history.replaceState(withBg(history.state || {}, parsePage(target)), "", target);
@@ -262,6 +262,7 @@ function clearNewWizIfLeaving(nextDrw) {
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
+  if (k === "colaboauth") return ME?.role === "admin";
   if (k === "colabedit") return colabPoolVisible(r.drw.id) || colabCanEdit(r.drw.id);
   if (k === "colabgrab") return colabPoolVisible(r.drw.id);
   if (k === "logtail") return logTailVisible(logTailNorm(Object.fromEntries(new URLSearchParams(r.drw.id))));
@@ -277,6 +278,7 @@ function canOpenDrawer(r) {
 function drawer(r) {
   const el = document.getElementById("drw"), pane = document.getElementById("drwp"), d = canOpenDrawer(r) ? r.drw : null;
   clearNewWizIfLeaving(d);
+  if (DKEY === "colaboauth:" && d?.k !== "colaboauth") colabDriveOauthLeave();
   if (!d) {
     if (!DKEY) return;
     const k = DKEY, back = pane.contains(document.activeElement) || document.activeElement === document.body;
@@ -316,7 +318,7 @@ function drawer(r) {
   if (!keepDraft && DKEY === "arch:" && d.k !== "arch") archLeave();
   if (!keepDraft && (DKEY === "announce:" || ANN_DRW) && d.k !== "announce") announceLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colabedit" ? colabEditDrawer(d.id) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;
@@ -341,6 +343,8 @@ function drawer(r) {
   }
   DKEY = key;
 }
+document.addEventListener("dragover", colabDriveOauthDrop);
+document.addEventListener("drop", colabDriveOauthDrop);
 document.addEventListener("selectionchange", () => { if (PENDING && !selecting()) render(false); });
 document.addEventListener("focusout", e => {
   if (e.target?.dataset?.win && WED?.pid === e.target.dataset.win) {

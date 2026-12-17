@@ -3246,21 +3246,19 @@ body.more-open { overflow: hidden; }
 .arch-reg-item code { overflow-wrap: anywhere; }
 .arch-skip-item { font-size: 12px; line-height: 1.45; color: var(--warn); overflow-wrap: anywhere; }
 .arch-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-/* 管理员团队 Google Drive OAuth 客户端配置栏与顶栏二级按钮（#1239、#1315） */
-.colab-oauth-bar { padding: 10px 14px; margin-bottom: 12px; }
-.colab-oauth-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.colab-oauth-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.colab-oauth-form { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
-.colab-oauth-tabs { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
-.colab-oauth-tabs .btn.on, .colab-oauth-top-btn.on { background: color-mix(in srgb, var(--accent) 14%, var(--card)); border-color: var(--accent); color: var(--accent); }
-.colab-oauth-fields { display: flex; flex-direction: column; gap: 6px; }
-.colab-oauth-ta { width: 100%; min-height: 82px; font-size: 12px; resize: vertical; }
-.colab-oauth-row { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; align-items: center; }
-.colab-oauth-row .ain { width: 100%; min-width: 0; }
-.colab-oauth-guide { margin: 8px 0 0; padding-left: 18px; line-height: 1.55; }
+/* 团队 Drive 设置沿用抽屉、分段控件和表单的主题色。 */
+.coauth > * { flex: none; min-width: 0; overflow-wrap: anywhere; }
+.coauth-summary { display: grid; gap: 6px; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 7%, var(--card)); }
+.coauth-summary code { color: var(--muted); white-space: normal; }
+.coauth .aform { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.coauth textarea.ain { resize: vertical; min-height: 96px; padding: 9px 10px; line-height: 1.5; }
+.coauth .seg.form-seg { padding: 3px; border-radius: 12px; background: var(--soft); }
+.coauth .seg.form-seg button { border: 0; border-radius: 9px; }
+.coauth .seg.form-seg button.on { background: var(--card); box-shadow: 0 1px 3px var(--line); }
+.coauth ol { margin: 8px 0 0; padding-left: 20px; line-height: 1.6; }
+.coauth-danger { padding-top: 14px; border-top: 1px solid var(--line); }
 @media (max-width: 680px) {
-  .colab-oauth-row { grid-template-columns: minmax(0, 1fr); gap: 4px; align-items: stretch; }
-  .colab-oauth-row .ain { width: 100%; font-size: 16px; min-height: 36px; }
+  .coauth .ain { font-size: 16px; }
 }
 @media (max-width: 720px) {
   .arch-bar { flex-direction: column; align-items: stretch; }

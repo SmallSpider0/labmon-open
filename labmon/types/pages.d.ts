@@ -194,6 +194,9 @@ declare global {
   function colabInviteLockedBadges(st: any): Record<string, string>;
   function colabGrabInput(el: HTMLInputElement): void;
   function colabGrabClockStop(): void;
+  function colabDriveOauthDrawer(): string;
+  function colabDriveOauthLeave(): void;
+  function colabDriveOauthDrop(e: DragEvent): void;
   function colabDriveOauthReset(): void;
   function colabDriveOauthInfo(): any;
   function colabDriveOauthTopBtn(): string;
