@@ -192,3 +192,70 @@ class ColabCliVersionTest(SmallTest):
             with mock.patch.object(CC.sys, "prefix", str(pref)), \
                  mock.patch.object(CC.importlib.metadata, "version", return_value="0.7.5"):
                 self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), (None, None))
+
+    def test_symlink_to_isolated_venv_never_reads_symlink_dir_stale_pkg(self) -> None:
+        """#1193 复核阻塞 2：pipx 风格软链指向隔离 venv 时绝不串读软链存放目录残留旧包。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_pref = root / "local"
+            stale_meta = local_pref / "lib" / "python3.12" / "site-packages" / "google_colab_cli-0.7.5.dist-info" / "METADATA"
+            stale_meta.parent.mkdir(parents=True)
+            stale_meta.write_text("Name: google-colab-cli\nVersion: 0.7.5\n", encoding="utf-8")
+            (local_pref / "bin").mkdir(parents=True)
+
+            venv = root / "venvs" / "colab"
+            (venv / "bin").mkdir(parents=True)
+            (venv / "pyvenv.cfg").write_text("version = 3.12.4\n", encoding="utf-8")
+            py = venv / "bin" / "python3.12"
+            py.write_text("", encoding="utf-8")
+            target_cli = venv / "bin" / "colab"
+            target_cli.write_text(f"#!{py}\n", encoding="utf-8")
+            link_cli = local_pref / "bin" / "colab"
+            link_cli.symlink_to(target_cli)
+
+            # 1) 目标 venv 无 dist-info（如 editable）时绝不串读 local_pref 的 0.7.5，回退 --version
+            self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=False), (None, None))
+            with mock.patch.object(CC, "transport", return_value=(0, "colab 0.8.2\n", "")) as tr:
+                self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=True), ("0.8.2", None))
+                tr.assert_called_once()
+
+            # 2) 目标 venv 装有 0.8.2 时精准返回 0.8.2
+            good_meta = venv / "lib" / "python3.12" / "site-packages" / "google_colab_cli-0.8.2.dist-info" / "METADATA"
+            good_meta.parent.mkdir(parents=True)
+            good_meta.write_text("Name: google-colab-cli\nVersion: 0.8.2\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(link_cli), allow_exec=False), ("0.8.2", None))
+
+    def test_non_explicit_env_shell_binary_and_dist_packages_conflict_fail_closed(self) -> None:
+        """#1193 复核阻塞 1/3 + dist-packages 冲突：env/shell/二进制入口与双目录冲突均严格 fail-closed 回退 --version。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pref = root / "pref"
+            (pref / "bin").mkdir(parents=True)
+            m_site = pref / "lib" / "python3.12" / "site-packages" / "google_colab_cli-0.8.2.dist-info" / "METADATA"
+            m_site.parent.mkdir(parents=True)
+            m_site.write_text("Name: google-colab-cli\nVersion: 0.8.2\n", encoding="utf-8")
+
+            cli_env = pref / "bin" / "colab_env"
+            cli_env.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            cli_sh = pref / "bin" / "colab_sh"
+            cli_sh.write_text("#!/bin/sh\nexec python3 -m colab\n", encoding="utf-8")
+            cli_bin = pref / "bin" / "colab_bin"
+            cli_bin.write_bytes(b"\x7fELF\x02\x01\x01\x00binary-launcher")
+
+            with mock.patch.object(CC.sys, "prefix", str(pref)), \
+                 mock.patch.object(CC.importlib.metadata, "version", return_value="0.7.5"):
+                for entry in (cli_env, cli_sh, cli_bin):
+                    self.assertEqual(CC.probe_colab_cli_version(str(entry), allow_exec=False), (None, None))
+                with mock.patch.object(CC, "transport", return_value=(0, "colab 0.8.2\n", "")) as tr:
+                    self.assertEqual(CC.probe_colab_cli_version(str(cli_env), allow_exec=True), ("0.8.2", None))
+                    tr.assert_called_once()
+
+            # lib/python3/dist-packages 与 lib/python3.12/site-packages 版本冲突时 fail-closed 返回 None
+            m_dist = pref / "lib" / "python3" / "dist-packages" / "google_colab_cli-0.7.8.dist-info" / "METADATA"
+            m_dist.parent.mkdir(parents=True)
+            m_dist.write_text("Name: google-colab-cli\nVersion: 0.7.8\n", encoding="utf-8")
+            py312 = pref / "bin" / "python3.12"
+            py312.write_text("", encoding="utf-8")
+            cli_py = pref / "bin" / "colab_py"
+            cli_py.write_text(f"#!{py312}\n", encoding="utf-8")
+            self.assertEqual(CC.probe_colab_cli_version(str(cli_py), allow_exec=False), (None, None))

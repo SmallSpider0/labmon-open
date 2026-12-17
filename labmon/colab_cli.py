@@ -325,52 +325,44 @@ def _norm_prefix_dir(prefix: Path) -> str:
         return os.path.abspath(str(prefix))
 
 
-def _shebang_python(exe: Path) -> tuple[Path | None, bool]:
-    """解析入口脚本 shebang 指向的 Python 解释器绝对路径（不解开 bin/python 软链）；返回 (interp, is_explicit)。"""
+def _shebang_python(exe: Path) -> Path | None:
+    """仅解析显式绝对路径的 Python 解释器 shebang（不解开 bin/python 软链）；env/shell/二进制入口一律返回 None。"""
     try:
         with open(exe, "rb") as fh:
             first = fh.readline(256)
     except OSError:
-        return None, False
+        return None
     if not first.startswith(b"#!"):
-        return None, False
+        return None
     parts = first[2:].decode("utf-8", "replace").strip().split()
     if not parts:
-        return None, False
-    if Path(parts[0]).name == "env" and len(parts) >= 2:
-        idx = 1
-        while idx < len(parts) and parts[idx].startswith("-"):
-            idx += 1
-        if idx >= len(parts):
-            return None, False
-        which_py = shutil.which(parts[idx])
-        if which_py and "python" in Path(which_py).name.lower():
-            return Path(os.path.abspath(which_py)), False
-        return None, False
-    if "python" in Path(parts[0]).name.lower():
-        return Path(os.path.abspath(parts[0])), True
-    return None, False
+        return None
+    raw_interp = parts[0]
+    if not os.path.isabs(raw_interp):
+        return None
+    name_low = Path(raw_interp).name.lower()
+    if name_low == "env" or "python" not in name_low:
+        return None
+    return Path(os.path.abspath(raw_interp))
 
 
 def _metadata_version_for_bin(colab_bin: str | None) -> str | None:
-    """优先从 colab 入口脚本所属 Python 环境与对应 X.Y 包目录读取版本；存在前缀或版本歧义时返回 None 回退命令探测。"""
+    """严格白名单读取入口脚本所属 Python 环境与对应 X.Y 包目录的元数据；非显式 Python 入口或存在歧义一律返回 None 回退命令探测。"""
     exe = _resolve_colab_exe(colab_bin)
     if exe is not None:
-        interp, explicit_shebang = _shebang_python(exe)
-        shebang_prefix = interp.parent.parent if interp is not None else None
-        exe_abs_prefix = Path(os.path.abspath(str(exe))).parent.parent
-        try:
-            exe_real_prefix = Path(os.path.realpath(str(exe))).parent.parent
-        except OSError:
-            exe_real_prefix = exe_abs_prefix
-        primary_prefix = shebang_prefix if (explicit_shebang and shebang_prefix is not None) else exe_real_prefix
-        shebang_is_venv = bool(shebang_prefix is not None and (shebang_prefix / "pyvenv.cfg").is_file())
-        raw_candidates: list[Path] = []
-        if explicit_shebang and shebang_prefix is not None and (shebang_is_venv or _norm_prefix_dir(shebang_prefix) == _norm_prefix_dir(exe_real_prefix)):
-            raw_candidates.append(shebang_prefix)
-        raw_candidates.extend((exe_real_prefix, exe_abs_prefix))
-        if shebang_prefix is not None and (explicit_shebang or not (exe_real_prefix / "pyvenv.cfg").is_file()):
-            raw_candidates.append(shebang_prefix)
+        interp = _shebang_python(exe)
+        if interp is None:
+            return None
+        shebang_prefix = interp.parent.parent
+        shebang_is_venv = (shebang_prefix / "pyvenv.cfg").is_file()
+        if shebang_is_venv:
+            raw_candidates = [shebang_prefix]
+        else:
+            try:
+                exe_real_prefix = Path(os.path.realpath(str(exe))).parent.parent
+            except OSError:
+                exe_real_prefix = shebang_prefix
+            raw_candidates = [exe_real_prefix, shebang_prefix]
         seen: set[str] = set()
         for cand in raw_candidates:
             key = _norm_prefix_dir(cand)
@@ -383,9 +375,9 @@ def _metadata_version_for_bin(colab_bin: str | None) -> str | None:
                 return None
             if ver:
                 return ver
-        primary_xy = _python_xy_for_interp(interp, primary_prefix)
+        primary_xy = _python_xy_for_interp(interp, shebang_prefix)
         cur_xy = f"{sys.version_info.major}.{sys.version_info.minor}"
-        if _norm_prefix_dir(primary_prefix) == _norm_prefix_dir(Path(sys.prefix)) and primary_xy == cur_xy:
+        if _norm_prefix_dir(shebang_prefix) == _norm_prefix_dir(Path(sys.prefix)) and primary_xy == cur_xy:
             try:
                 parsed = parse_colab_cli_version(importlib.metadata.version("google-colab-cli"))
                 if parsed:
