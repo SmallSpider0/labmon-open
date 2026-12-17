@@ -3368,4 +3368,144 @@ module.exports = function register(ctx) {
     has(page(UOnboard, "#/"), "开始使用", "无项目新手总览应展示开始使用引导卡");
     ok(!page(UOnboard, "#/").includes("data-personal-host-hint="), "总览展示开始使用引导卡时不得重复堆叠个人本机建议条");
   });
+
+  t("overview", "#1255 总览时间线本人任务结构强调、图例本人置顶标「我」与悬停/点击聚焦（双视角）", () => {
+    // 1) 普通用户视角：本人多项目置顶标「我」、4 种正常态均渲染左侧 3px 实色竖杠（极窄条做宽度防溢出）、他人原样不淡化
+    const SU = clone(ctx.J("overview_user.json"));
+    SU.projects.push({...SU.projects[0], id: "proj-a2", title: "Alpha-2 副实验", owner: "amy"});
+    SU.colors = {...SU.colors, "proj-a": "#2563EB", "proj-a2": "#0694B3"};
+    SU.person_colors = {...(SU.person_colors || {}), PERSON3: "#E86A17", Carol: "#7C4DFF"};
+    SU.occ = {
+      "srv-a": [
+        {p: null, other: true, person: "PERSON3", n: "他人占用", st: "done", g: [0], t0: NOW - 4 * H, t1: NOW - 2 * H},
+        {p: null, other: true, person: "PERSON3", n: "他人占用", st: "plan", g: [0], t0: NOW + 1 * H, t1: NOW + 3 * H},
+        {p: null, other: true, person: null, n: "他人占用", st: "done", g: [1], t0: NOW - 3 * H, t1: NOW - 1 * H},
+        {p: "proj-a", n: "me_done", st: "done", g: [0], t0: NOW - 2 * H, t1: NOW - 1 * H},
+        {p: "proj-a", n: "me_run", st: "run", g: [0], t0: NOW - 30 * 60, t1: NOW + 90 * 60},
+        {p: "proj-a", n: "me_plan", st: "plan", g: [1], t0: NOW + 30 * 60, t1: NOW + 2 * H},
+        {p: "proj-a2", n: "me_pool", st: "plan", pool_plan: true, g: [1], t0: NOW + 2 * H, t1: NOW + 4 * H},
+      ],
+    };
+    const CU = accCtx(SU, {name: "amy", role: "user", admin: false, own: ["proj-a", "proj-a2"], hosts: ["srv-a"]}, "#/");
+    run(CU, "render(true); drawTimeline()");
+    const svgU = el(CU, "tlbox").innerHTML, legU = el(CU, "tllegend").innerHTML;
+    ok(!el(CU, "tlbox").classList.contains("tl-focusing"), "默认非聚焦态不应开启 tl-focusing");
+    ok(!svgU.includes("tl-dim"), "默认非聚焦态绝不对他人任务条施加 tl-dim 淡化");
+    ok((svgU.match(/class="tl-self-bar"/g) || []).length === 4, "本人已跑/在跑/排队/池预计 4 条均应画左端实色竖杠");
+    // 他人条本身不含 tl-self-bar
+    const otherGrp = svgU.match(/<g class="tl-occ" data-tlk="__person__:PERSON3">[\s\S]*?<\/g>/g) || [];
+    ok(otherGrp.length === 2 && otherGrp.every(g => !g.includes("tl-self-bar")), "他人任务条保持原样清晰且绝不加本人竖杠");
+    // 极窄条宽保护：w=2 时 width="2" rx="1" 不溢出且不画间隙线
+    const narrowSelf = run(CU, 'jobBar("queued", false, 10, 4, 2, 12, "#2563EB", 0, "", false, true)');
+    has(narrowSelf, 'class="tl-self-bar" x="10" y="4" width="2" height="12" rx="1"', "极窄本人条竖杠应做 Math.min(3, w) 与圆角保护");
+    ok(!narrowSelf.includes("tl-self-gap"), "极窄条不应画右侧分隔隙");
+    // 图例：本人多项目全部置顶并标「我」，__other__ 置底，全部为 <button type="button" aria-pressed="false">
+    const legKeys = [...legU.matchAll(/data-tlf="([^"]+)"/g)].map(m => m[1]);
+    ok(legKeys[0] === "proj-a" && legKeys[1] === "proj-a2" && legKeys.at(-1) === "__other__", "本人多项目应固定置顶且无归属他人占用置底：" + JSON.stringify(legKeys));
+    ok((legU.match(/class="tl-me-tag">我</g) || []).length === 2, "本人每个项目图例都应轻标「我」");
+    ok(legU.includes('<button type="button" class="tl-leg-btn self" data-tlf="proj-a" aria-pressed="false"'), "图例项应使用可访问 button 与 aria-pressed");
+
+    // 2) 悬停临时高亮 + 触屏忽略 + 移出恢复
+    const lgEl = el(CU, "tllegend");
+    const mkBtn = k => ({dataset: {tlf: k}, closest(s) { return s.includes("data-tlf") || s === "#tllegend" ? this : null; }});
+    const bMe = mkBtn("proj-a"), bOther = mkBtn("__person__:PERSON3");
+    for (const fn of lgEl.on.pointerover || []) fn({pointerType: "touch", target: bMe});
+    ok(run(CU, "TL_FOCUS.hover === null"), "触屏 pointerover 不应误触发悬停高亮");
+    for (const fn of lgEl.on.pointerover || []) fn({pointerType: "mouse", target: bMe});
+    ok(run(CU, 'TL_FOCUS.hover === "proj-a"') && el(CU, "tlbox").classList.contains("tl-focusing"), "鼠标悬停图例项应临时进入聚焦态");
+    has(el(CU, "tlbox").innerHTML, 'class="tl-occ tl-self tl-hit" data-tlk="proj-a"', "悬停目标本人条应标记 tl-hit");
+    has(el(CU, "tlbox").innerHTML, 'class="tl-occ tl-dim" data-tlk="__person__:PERSON3"', "悬停时非目标他人条应标记 tl-dim 淡化");
+    for (const fn of lgEl.on.pointerleave || []) fn({pointerType: "mouse"});
+    ok(run(CU, "TL_FOCUS.hover === null") && !el(CU, "tlbox").classList.contains("tl-focusing") && !el(CU, "tlbox").innerHTML.includes("tl-dim"),
+      "鼠标离开图例后应恢复默认无淡化态");
+
+    // 3) 点击锁定、切换目标、重绘保持锁定、再点/点空白/Esc 取消、目标消失自动清除
+    fire(CU, "click", bMe);
+    ok(run(CU, 'TL_FOCUS.locked === "proj-a"') && el(CU, "tllegend").innerHTML.includes('data-tlf="proj-a" aria-pressed="true"'), "点击图例项应锁定聚焦并置 aria-pressed=true");
+    // 切换点击另一项直接切换锁定目标
+    fire(CU, "click", bOther);
+    ok(run(CU, 'TL_FOCUS.locked === "__person__:PERSON3"'), "点击另一图例项应直接切换聚焦目标");
+    has(el(CU, "tlbox").innerHTML, 'class="tl-occ tl-hit" data-tlk="__person__:PERSON3"', "切换聚焦到队友后队友条应高亮");
+    has(el(CU, "tlbox").innerHTML, 'class="tl-occ tl-self tl-dim" data-tlk="proj-a"', "聚焦队友时本人非目标条也应淡化保留上下文");
+    // 轮询/重绘/切窗时保持已锁定状态不丢失
+    run(CU, "D.generated += 60; drawTimeline()");
+    ok(run(CU, 'TL_FOCUS.locked === "__person__:PERSON3"') && el(CU, "tlbox").classList.contains("tl-focusing"), "重绘与轮询刷新应保持已锁定的聚焦态");
+    // 再点同一项取消锁定
+    fire(CU, "click", bOther);
+    ok(run(CU, "TL_FOCUS.locked === null && TL_FOCUS.hover === null") && !el(CU, "tlbox").classList.contains("tl-focusing"), "再次点击同一图例项应取消锁定并立即恢复");
+    // 点击空白处取消锁定
+    fire(CU, "click", bMe);
+    ok(run(CU, 'TL_FOCUS.locked === "proj-a"'));
+    fire(CU, "click", {closest() { return null; }});
+    ok(run(CU, "TL_FOCUS.locked === null") && !el(CU, "tlbox").classList.contains("tl-focusing"), "点击空白处应取消锁定聚焦");
+    // 按 Escape 取消锁定
+    fire(CU, "click", bMe);
+    fire(CU, "keydown", {closest() { return null; }}, {key: "Escape"});
+    ok(run(CU, "TL_FOCUS.locked === null"), "按 Escape 应取消锁定聚焦");
+    // 锁定目标不再出现于当前时间窗图例时自动清除
+    fire(CU, "click", bOther);
+    run(CU, 'D.occ["srv-a"] = D.occ["srv-a"].filter(x => x.person !== "PERSON3"); drawTimeline()');
+    ok(run(CU, "TL_FOCUS.locked === null") && !el(CU, "tlbox").classList.contains("tl-focusing"), "锁定目标消失于图例后重绘应自动清除锁定态");
+
+    // 4) 管理员视角：仅本人项目（D.projects 中归本人/无主）标竖杠与「我」，公共/池主机他人项目（仅在 proj_meta）绝不误标
+    const SA = clone(OV);
+    SA.projects = [SA.projects.find(p => p.id === "proj-b")];
+    SA.proj_meta = {"proj-a": {title: "Alpha 实验", person: "OWNER"}, "proj-b": {title: "Beta 实验", person: "BOSS"}};
+    SA.occ = {
+      "srv-a": [
+        {p: "proj-a", n: "other_run", st: "run", g: [0], t0: NOW - H, t1: NOW + H},
+        {p: "proj-b", n: "boss_plan", st: "plan", g: [1], t0: NOW + 30 * 60, t1: NOW + 2 * H},
+      ],
+    };
+    const CA = accCtx(SA, ADMIN_ME, "#/");
+    run(CA, "render(true); drawTimeline()");
+    const svgA = el(CA, "tlbox").innerHTML, legA = el(CA, "tllegend").innerHTML;
+    const admKeys = [...legA.matchAll(/data-tlf="([^"]+)"/g)].map(m => m[1]);
+    ok(admKeys[0] === "proj-b" && admKeys[1] === "proj-a", "管理员视角本人项目应置顶于他人项目之前：" + JSON.stringify(admKeys));
+    ok((legA.match(/class="tl-me-tag">我</g) || []).length === 1, "管理员视角仅本人项目标「我」，他人项目不标");
+    has(svgA, 'class="tl-occ tl-self" data-tlk="proj-b"', "管理员本人项目条应标 tl-self 并画左端竖杠");
+    ok((svgA.match(/class="tl-self-bar"/g) || []).length === 1, "管理员视角他人项目条绝不画本人左端竖杠");
+
+    // 5) 离线只读静态快照（!LIVE, ME=null）：无登录身份，不误标本人
+    const CO = mkCtx(ovSrc, SA, {hash: "#/", protocol: "file:", me: null});
+    run(CO, "render(true); drawTimeline()");
+    ok(!el(CO, "tlbox").innerHTML.includes("tl-self-bar") && !el(CO, "tllegend").innerHTML.includes("tl-me-tag"), "离线静态快照无登录身份，不应误标本人");
+
+    // 6) 溢出聚合条（tl-occ-more）聚焦匹配：簇内含目标时 tl-hit，不含时 tl-dim
+    const SM = clone(SU);
+    SM.occ = {
+      "srv-a": [
+        ...Array.from({length: 7}, (_, i) => ({
+          p: null, other: true, person: "PERSON3", n: `o_${i}`, st: "done", g: [0], t0: NOW - 3 * H, t1: NOW - H,
+        })),
+        {p: "proj-a", n: "me_ov", st: "done", g: [0], t0: NOW - 3 * H + 60, t1: NOW - H},
+        ...Array.from({length: 7}, (_, i) => ({
+          p: null, other: true, person: "Carol", n: `c_${i}`, st: "done", g: [1], t0: NOW - 3 * H, t1: NOW - H,
+        })),
+      ],
+    };
+    const CM = accCtx(SM, {name: "amy", role: "user", admin: false, own: ["proj-a"], hosts: ["srv-a"]}, "#/");
+    run(CM, "render(true); drawTimeline()");
+    has(el(CM, "tlbox").innerHTML, "tl-occ-more", "超上限重叠条应生成 tl-occ-more 聚合条");
+    run(CM, 'tlToggleFocus("proj-a")');
+    has(el(CM, "tlbox").innerHTML, 'class="tl-occ tl-occ-more tl-hit"', "含聚焦目标的聚合条应保持 tl-hit");
+    has(el(CM, "tlbox").innerHTML, 'class="tl-occ tl-occ-more tl-dim"', "不含聚焦目标的聚合条应淡化为 tl-dim");
+    run(CM, 'TL_FOCUS.locked = "__other__"; drawTimeline()');
+    ok(run(CM, "TL_FOCUS.locked === null"), "不存在于图例的锁定目标应在重绘时被自动清除");
+
+    // 7) 图例名称解析复用唯一 projName：覆盖普通项目、归档项目、proj_meta 回退、人员键与匿名占用，且均无尾部多余空格
+    const SL = clone(SA);
+    SL.archived = [{id: "proj-arch", title: "归档旧实验", owner: "admin", t: NOW - 86400}];
+    SL.proj_meta = {
+      ...SL.proj_meta,
+      "proj-meta-only": {title: "协作实验"},
+    };
+    const CL = accCtx(SL, ADMIN_ME, "#/");
+    const labels = run(CL, '({own: tlLegendLabel("proj-b"), arch: tlLegendLabel("proj-arch"), metaP: tlLegendLabel("proj-a"), metaOnly: tlLegendLabel("proj-meta-only"), fallback: tlLegendLabel("proj-ghost"), person: tlLegendLabel("__person__:PERSON3"), other: tlLegendLabel("__other__")})');
+    ok(labels.own === (SL.projects[0].title || "proj-b") && labels.own === run(CL, 'projName("proj-b", {always: true, plain: true}).trim()'), "普通项目图例名应复用 projName：" + JSON.stringify(labels));
+    ok(labels.arch === "归档旧实验" && run(CL, 'projName("proj-arch", {always: true, plain: true})') === "归档旧实验 ", "归档项目应由唯一 projName 命中 D.archived 并去尾空格：" + JSON.stringify(labels));
+    ok(labels.metaP === "OWNER · Alpha 实验" && labels.metaOnly === "协作实验" && labels.fallback === "proj-ghost", "proj_meta 与未知 ID 回退应与 projName 一致：" + JSON.stringify(labels));
+    ok(labels.person === "PERSON3" && labels.other === "他人占用", "人员键与匿名占用应走图例专用分支：" + JSON.stringify(labels));
+    ok(Object.values(labels).every(v => v === v.trim()), "图例标签不得残留尾部多余空格：" + JSON.stringify(labels));
+  });
 };

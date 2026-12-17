@@ -437,8 +437,30 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .tl-stuck:empty { display: none; }
 .tl-stuck-ico { flex: none; }
 .tl-stuck-txt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#tllegend { margin: -2px 0 2px; }
-#tllegend .tl-oth-leg svg { display: inline-block; vertical-align: -2px; margin-right: 2px; }
+#tllegend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 0 0 6px; min-width: 0; }
+#tllegend:empty { display: none; }
+#tllegend .tl-leg-btn { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; padding: 2px 8px;
+                        border: 1px solid transparent; border-radius: 999px; background: transparent; color: var(--fg);
+                        font: inherit; font-size: 12px; line-height: 1.35; cursor: pointer; -webkit-tap-highlight-color: transparent;
+                        transition: background .12s ease, border-color .12s ease, opacity .12s ease; }
+#tllegend .tl-leg-btn > span:not(.dot):not(.tl-me-tag):not(.tl-oth-leg) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#tllegend .tl-leg-btn .dot { flex: none; }
+#tllegend .tl-leg-btn.self { background: color-mix(in srgb, var(--accent) 8%, var(--soft)); border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); font-weight: 600; }
+#tllegend .tl-leg-btn.on { background: color-mix(in srgb, var(--accent) 12%, var(--soft)); border-color: color-mix(in srgb, var(--accent) 48%, var(--line)); }
+#tllegend .tl-leg-btn.locked { background: color-mix(in srgb, var(--accent) 16%, var(--soft)); border-color: var(--accent); font-weight: 600; }
+#tllegend .tl-leg-btn.dim { opacity: .45; }
+#tllegend .tl-leg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#tllegend .tl-me-tag { display: inline-flex; align-items: center; flex: none; padding: 0 4px; border-radius: 999px; font-size: 10px; line-height: 15px; font-weight: 650;
+                       background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+#tllegend .tl-oth-leg { display: inline-flex; align-items: center; flex: none; }
+#tllegend .tl-oth-leg svg { display: block; }
+@media (hover: hover) and (pointer: fine) {
+  #tllegend .tl-leg-btn:hover { background: var(--soft); border-color: var(--line); }
+  #tllegend .tl-leg-btn.self:hover { background: color-mix(in srgb, var(--accent) 12%, var(--soft)); border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
+  #tllegend .tl-leg-btn.locked:hover { background: color-mix(in srgb, var(--accent) 18%, var(--soft)); border-color: var(--accent); }
+}
+#tlbox .tl-occ { transition: opacity .14s ease; }
+#tlbox.tl-focusing .tl-occ.tl-dim { opacity: .15; }
 #tlbox .tl-hbg { fill: transparent; transition: fill .12s ease; }
 #tlbox .tl-hgrp.alt .tl-hbg { fill: var(--tl-alt); }
 #tlbox .tl-hind { fill: var(--tl-ind); transition: fill .12s ease, opacity .12s ease; }

@@ -580,6 +580,10 @@ document.addEventListener("keydown", e => {
     if (e.key === "Escape") { e.preventDefault(); return inp ? e.target.blur() : closeDrw(); }
     if (!inp && (e.key === "ArrowLeft" || e.key === "ArrowRight")) { e.preventDefault(); return stepDrw(e.key === "ArrowLeft" ? -1 : 1); }
   }
+  if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && TL_FOCUS.locked && !typingEl(e.target)) {
+    e.preventDefault();
+    return tlClearFocus();
+  }
   if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[tabindex][data-pfold]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
@@ -600,6 +604,11 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-tlidle]")) { ST.set("tlIdle", !ST.get("tlIdle", true)); if (POP?.k === "menu:home-tasks-disp") popClose(); return render(false); }
   const tp = e.target.closest?.("[data-tlpool]");
   if (tp) { TL_POOL = tp.dataset.tlpool || ""; render(false); if (PENDING) drawTimeline(); return; }
+  const tlf = e.target.closest?.("#tllegend [data-tlf], [data-tlf]");
+  if (tlf) return tlToggleFocus(tlf.dataset.tlf || "");
+  if (TL_FOCUS.locked && !e.target.closest?.("#tllegend, #tlbar, #tlctl, #tlkey, .popw, #htip, [data-tlidle], [data-tlpool], [data-hact]")) {
+    tlClearFocus();
+  }
   const phTab = e.target.closest?.("[data-ph-tab]");
   if (phTab) return poolHistAct("tab", phTab.dataset.pid, phTab.dataset.phTab);
   const phRng = e.target.closest?.("[data-ph-range]");

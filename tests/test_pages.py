@@ -1582,5 +1582,33 @@ class FleetCardOverflowCssTest(SmallTest):
         self.assertRegex(css, re.compile(r"^\.hwall \.hc-hd\s*\{[^}]*margin-bottom:\s*auto", re.M))
 
 
+class TimelineSelfFocusCssTest(SmallTest):
+    """#1255：总览时间线本人结构强调、交互式图例换行无障碍与仅聚焦态淡化守卫。"""
+
+    def test_timeline_legend_and_focus_dim_css_rules(self):
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        m_leg = re.search(r"^#tllegend\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_leg)
+        self.assertIn("flex-wrap: wrap", m_leg.group(1))
+        m_btn = re.search(r"^#tllegend \.tl-leg-btn\s*\{([^}]+)\}", css, re.M)
+        self.assertIsNotNone(m_btn)
+        self.assertIn("max-width: 100%", m_btn.group(1))
+        self.assertRegex(css, r"#tllegend \.tl-leg-btn:focus-visible\s*\{[^}]*outline:")
+        self.assertRegex(css, r"#tllegend \.tl-me-tag\s*\{")
+        # 仅主动聚焦态（#tlbox.tl-focusing）淡化非目标条，默认态不对他人降透明
+        self.assertRegex(css, r"#tlbox\.tl-focusing \.tl-occ\.tl-dim\s*\{[^}]*opacity:\s*\.15")
+        self.assertNotRegex(css, r"^#tlbox \.tl-occ\.tl-dim\s*\{", re.M)
+
+    def test_timeline_self_focus_docs_synced(self):
+        help_js = (C.HERE / "overview_js" / "help.js").read_text(encoding="utf-8")
+        wb_md = (Path(ROOT) / "docs" / "workbench.md").read_text(encoding="utf-8")
+        intro_html = (Path(ROOT) / "docs" / "intro.html").read_text(encoding="utf-8")
+        self.assertIn("实色竖杠", help_js)
+        self.assertIn("置顶标「我」", help_js)
+        self.assertIn("满饱和 `3px` 实色竖杠", wb_md)
+        self.assertIn("固定置顶并轻标「我」", wb_md)
+        self.assertIn("左端带实色竖杠", intro_html)
+
+
 if __name__ == "__main__":
     unittest.main()
