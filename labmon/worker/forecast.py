@@ -1,6 +1,7 @@
 """worker 推演（sim_snapshot / simulate / forecast；算力池共享清单的积压 shared_room / backlog_sched）。"""
 import bisect
 import json
+import math
 import re
 import time as _time
 
@@ -860,6 +861,17 @@ def _fluid_cacc_rows(sim_cacc, rows, t, t_jump):
                 sim_cacc.add(p, n, s0, e_c, t_jump)
 
 
+def _resume_at(snapshot, lane, now):
+    """模拟时间轴上的解禁事件。无限期不产生可放行时刻，实际放行仍须重新准入。"""
+    rules = snapshot.get("target_pause")
+    if rules:
+        hit = _P.target_pause_hit(rules, lane["project"], now, lane.get("shared"))
+        if hit:
+            # 状态按整数秒输出，不能四舍五入到实际解除之前。
+            return math.ceil(hit["until"]) if hit.get("until") else float("inf")
+    return now
+
+
 class _SimRunner:
     """单机混合推演状态机（近景精确 DES + 远景流体批聚合，#920）。"""
 
@@ -868,6 +880,7 @@ class _SimRunner:
                  peer_runs=None, peer_wait=None, dead_deps=None, live_ram=None,
                  card_cap_until=None, reasons=None, live_out=None, _ext_adj=None, ext_reg=None, keep_owner=False):
         self.now, self.snap, self.queues, self.focus, self.cut = now, snap, queues, focus, cut
+        self.resume = {q["key"]: _resume_at(snap, q, now) for q in queues} if snap.get("target_pause") else {}
         self.horizon = _C.FORECAST_S if horizon is None else horizon
         self.pol = pol or _C.POLICY
         self.use0, self.ends, self.dead = use or {}, dict(ends or {}), dead
@@ -1183,6 +1196,8 @@ class _SimRunner:
             busy[y.get("lane") or y["key"]] = busy.get(y.get("lane") or y["key"], 0) + 1
         for q in self.queues:
             k = q["key"]
+            if self.resume and t < self.resume[k]:
+                continue
             par_q = q.get("par") or 1
             gu = q.get("gpar_until")
             gactive = gu is None or t < gu
@@ -1316,6 +1331,9 @@ class _SimRunner:
             k = q["key"]
             rem = [i for i in range(len(q["jobs"])) if i not in self.put[k] and i not in self.dead_idx[k]]
             if not rem or k in self.blocked or k in self.dead_blocked or k in self.gstuck:
+                continue
+            if self.resume and t < self.resume[k]:
+                t_mile = min(t_mile, self.resume[k])
                 continue
             gu = q.get("gpar_until")
             gactive = gu is None or t < gu
@@ -1564,6 +1582,7 @@ class _SimRunner:
         S, now, horizon = self.S, self.now, self.horizon
         ev0 = [_rel_t1(y) for y in S["jobs"] if _rel_t1(y) is not None]
         ev0.extend(h["until"] for h in _CR.active(S["holds"], now).values())
+        ev0.extend(self.resume.values())
         ev0 += [ev[0] for y in S["jobs"] for ev in (y.get("reclaim") or ()) if now < ev[0] < now + horizon]
         if S.get("_ext_reg") and now < S["_ext_reg"][0] < now + horizon:
             ev0.append(S["_ext_reg"][0])
@@ -2322,6 +2341,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             **({"model": model} if model else {}),
             **({"ext_n": ext_n} if ext_n else {}),
             **({"ext_reg": er_pub} if er_pub else {}),
+            **({"target_pause": S["target_pause"]} if S.get("target_pause") else {}),
             **({"cc": cc_map} if cc_map else {}),
             **({"cu": cu_map} if cu_map else {}),
             **({"keep": keep_map} if keep_map else {}),
@@ -2741,7 +2761,7 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
     raw_t = now if now is not None else st.get("t")
     t_ref = float(raw_t) if _fin(raw_t) and raw_t > 0 else 0.0
     overrides = [o for o in st.get("overrides") or () if isinstance(o, dict)]
-    if _P.override_hit(overrides, project, None):
+    if _P.override_hit(overrides, project, t_ref, shared=pid, skip_deadline=True):
         return False
     cut = _P.cutoff(o for o in overrides if _fin(o.get("at")) and o["at"] > 0)
     if cut:
@@ -2926,6 +2946,14 @@ class _BacklogRunner:
         self.has_repairs = any(v.repairs for v in self.H.values())
         self._init_lanes(all_lists, init_holds)
         self._bind_own_runs()
+        # 先绑定在跑任务，再按车道逐机恢复候选资格，单机暂停不能拖慢同池其他主机。
+        self.resume = []
+        if any(v and v.get("target_pause") for v in views.values()):
+            for s in self.st:
+                times = {h: _resume_at(views[h], s["L"], now) for h in s["hosts"]}
+                if any(at > now for at in times.values()):
+                    self.resume.append((s, times))
+                    self.ev.extend(times.values())
 
     @staticmethod
     def _pgate(L, cur_t):
@@ -3704,6 +3732,8 @@ class _BacklogRunner:
 
     def _tick(self, t, push):
         self._tick_advance(t, push)
+        for s, times in self.resume:
+            s["hosts"] = [h for h, at in times.items() if at <= t]
         if self.has_repairs:
             for v in self.H.values():
                 v.repairs = _CR.active(v.repairs, t)
@@ -3851,6 +3881,10 @@ class _BacklogRunner:
         if not FLUID_ENABLED or t - self.now < _C.FLUID_NEAR_S or self.launched_n < _C.FLUID_NEAR_EV:
             return None
         t_mile = float(self.now + self.horizon)
+        for _, times in self.resume:
+            for at in times.values():
+                if at > t:
+                    t_mile = min(t_mile, at)
         for V in self.H.values():
             if any(_rel_t1(y) is None or y.get("hold") or y.get("_uf_init") or "_cc_init" in y for y in V.jobs):
                 return None
@@ -4253,7 +4287,7 @@ def backlog_next(now, q, view):
         if r["hold"] or r.get("gang") or k in seen:
             continue
         seen.add(k)
-        o, _ = backlog_sched(now, [{"key": q["key"], "project": q["project"], "par": 1, "since": now, "run": [], "hosts": ["_"],
+        o, _ = backlog_sched(now, [{"key": q["key"], "project": q["project"], "shared": q.get("shared"), "par": 1, "since": now, "run": [], "hosts": ["_"],
                                     "jobs": [dict(r, deps=[], deps_any=[])]}], {"_": view}, use_priv=False)
         if o and (best is None or o[0]["t0"] < best):
             best = o[0]["t0"]
@@ -4345,6 +4379,7 @@ class ForecastMixin:
                 d_j = _S.duration(getattr(self, "hist", ()), r, self.model(), 1)
             cr = _S.dur_c_ref(d_j)
         return dict(self.job_spec(r["name"], r, r["est"], r["dur"], cut=r.get("cut"), c_ref=cr if cr is not None else 1.0), key=r["key"], project=r["project"],
+                    **({"shared": r["q"]["shared"]} if (r.get("q") or {}).get("shared") else {}),
                     **({"lane": _C.lane_key(r)} if _CR.match(self.excl_hold, r, _C.time.time()) else {}), allowed=r["q"]["gpus"] if r["kind"] == "queue" else None)
 
     def cutoff(self):
@@ -4426,10 +4461,10 @@ class ForecastMixin:
             return v
         return dict(v, est_t1=et, **({"model": pm} if pm and not v.get("model") else {}))
 
-    def _peer_reg_ok(self, h, proj):
+    def _peer_reg_ok(self, h, proj, shared):
         st = self.peer_st.get(h) or {}
         return not ((st.get("disk_gate") or {}).get("on") or (st.get("gate") or {}).get("on")
-                    or _P.override_hit((o for o in st.get("overrides") or () if isinstance(o, dict)), proj, None))
+                    or _P.override_hit((o for o in st.get("overrides") or () if isinstance(o, dict)), proj, None, shared=shared, forecast=True))
 
     def _make_room(self, sb, book, now, cut, oe, wait, er, lmap=None, priv_qs=None, priv_refs=None, card_cap=None, card_cap_until=None, live_ram=None):
         S = sim_snapshot(sb, cut, owner_extra=oe)
@@ -4520,7 +4555,7 @@ class ForecastMixin:
             if not (v["fc"] and x["jobs"]):
                 continue
             hosts = [h for h, p in speers[k].items() if h != self.host and (
-                p.get("take") or (((views.get(h) or {}).get("ext_reg") or [0, (), 0, 0, 0])[4] and self._peer_reg_ok(h, x["project"]))
+                p.get("take") or (((views.get(h) or {}).get("ext_reg") or [0, (), 0, 0, 0])[4] and self._peer_reg_ok(h, x["project"], v["pool"]))
             )] + ([self.host] if (v["take"] or k in reg_lanes) else [])
             own_run = [y for y in base["jobs"] if (y.get("lane") or y["key"]) == k]
             run = [(y["project"], y["name"], _rel_t1(y), 0.0 if y.get("hold") else float(y.get("cards") or 0.0), bool(y.get("est_end")))
@@ -4949,6 +4984,7 @@ class ForecastMixin:
                 elif lvl.get(k, 0) > 0:
                     par_lvl = lvl[k]
             qe = {"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "gpar": gpar,
+                  "shared": q.get("shared"),
                   **({"wpar": wpar} if wpar is not None else {}),
                   **({"gpar_until": gpar_until} if gpar_until is not None else {}),
                   **({"gpar_empty": True} if gpar_empty else {}),

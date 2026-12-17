@@ -263,18 +263,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         kinds 只看这几种（list_state 标清单暂停只看 pause、drain）。截止（续租、约定归还）不挡占位任务：它不占资源，
         续租、归还打断它也只是重开后接着等（推演里同样不挡，place 先放占位任务再看截止）。
         lasting：只看持久的挡法（截止、drain、pause、借来的主机只给别的项目用），跳过对方此刻超出预留（guest_block）：
-        推演（forecast 排除哪些队列）用它，此刻才有的原因推演不模拟（#25）；真放行看全部。"""
+        推演（forecast 排除哪些队列）用它，限时目标暂停交给解除事件，此刻才有的原因推演不模拟（#25）；真放行看全部。"""
         if not kinds:
             hit = _P.project_hit(self.allowed_projects(), r.get("project"))
             if hit:
                 return hit
-        if not self.ovr:
+        ovr = getattr(self, "ovr", ()) or ()
+        if not ovr:
             return None
         dur = (None, None)
-        if (not kinds or "deadline" in kinds) and not _C.is_hold(r.get("name")) and any(o["kind"] == "deadline" and o.get("at") for o in self.ovr):
+        if (not kinds or "deadline" in kinds) and not _C.is_hold(r.get("name")) and any(o["kind"] == "deadline" and o.get("at") for o in ovr):
             dur = self.req_dur(r, src=True, cut=True)
         block = self.guest_block() if not lasting and (not kinds or "guest" in kinds) and self.guest() else None
-        return _S.override_reason(self.ovr, r, _C.time.time(), kinds, dur, block)
+        return _S.override_reason(ovr, r, _C.time.time(), kinds, dur, block, forecast=lasting)
 
     def _arm_kill(self, j, requeue, actor, now, kind, *, mono_now=None):
         """登记终止/清理宽限状态（全仓唯一构造入口，stop_job/void_job/begin_kill 共用），供 poll_kills 在 KILL_GRACE_S 后自动升级 SIGKILL（#889/#1171）。"""
@@ -3150,7 +3151,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                          "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"),
                          "cpu_wait": w.get("cpu_wait"),          # 一直因 CPU 被挡满 CPU_ALERT_S 后写已挡了多少秒（note_waits），看板据此告警；没满为 None
                          "miss": bool(w.get("miss")),            # 缺本地文件又补不了（Worker.place 定的）：看板的提醒与主机页按它认
-                         "held": (w.get("held") or [None])[0],   # 挡住它的临时指令种类（drain、pause、deadline、guest）：看板据此标暂停
+                         "held": (w.get("held") or [None])[0],   # 挡住它的临时指令种类（drain、pause、pool_pause、deadline、guest）：看板据此标暂停
                          "dep": (w.get("dep") or [None])[0],     # 依赖没满足（dep_block）：wait 在等；failed 等的跑失败了、missing 找不到、cycle 成环，这三种看板出告警
                          **({"win_deadlock": True} if w.get("win_deadlock") else {}),   # 并行窗口死锁（#334 / #870）：明确区分固有环与整窗口卡死
                          "pos": w.get("pos"),                     # 排位（admit）：等待表的“排第几”与解释

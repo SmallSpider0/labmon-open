@@ -79,6 +79,8 @@ labmon worker start srv-a               # 部署并启动 worker。本人私有�
 labmon worker add srv-a ROOT JOBS --project <id>   # 登记一条队列；之后改清单即可
 labmon worker add pool[:<池id>] ROOT JOBS --project <id>  # 交给共有型算力池（单池写 pool，docs/fleet.md「算力池」）
 labmon worker status srv-a | fit srv-a 任务名… | fit srv-a ROOT JOBS --list --project P | limit srv-a heavy=2 | rm srv-a ROOT JOBS | stop srv-a   # 查状态、试排、限流、移除登记或停止
+labmon pool pause pool:lab --minutes 30 --allow proj-a --reason "腾空四卡"  # 内网管理员，省略 --allow 全拦，也可把池入口换成主机 ID
+labmon pool resume pool:lab                    # 提前恢复该目标，在跑任务不受影响
 labmon pause <项目> [--until 11-10] [--now] [--host srv-a] | resume | focus <项目> --until … | unfocus | drain srv-a | undrain srv-a   # 临时指令（项目的缺省所有主机；--until：11-10、11-10 18:30、明天 9:00、+30m、+3h）
 labmon project init srv-a [项目]           # 按共享盘目录规范建目录
 labmon project archive|restore <项目 id>  # 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回

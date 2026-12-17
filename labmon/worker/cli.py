@@ -311,7 +311,11 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
             lines.append("  临时指令 " + _C.ovr_text(o))
         else:
             okind = o.get("kind")
-            if okind in ("drain", "deadline"):
+            if okind == "target_pause":
+                rule = _P.target_pause_view(o, projs)
+                text = _C.ovr_text(rule) + ("（%s）" % rule["reason"] if rule["reason"] else "")
+                lines.append("  " + text + ("，放行：" + "、".join(rule["allow_projects"]) if rule["allowed_for_me"] else "，本人项目均暂缓"))
+            elif okind in ("drain", "deadline"):
                 lines.append("  临时指令 " + _C.ovr_text(o))
             elif okind in ("pause", "focus") and o.get("target") in projs:
                 lines.append("  临时指令 " + _C.ovr_text(o))

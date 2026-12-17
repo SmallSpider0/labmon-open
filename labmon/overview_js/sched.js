@@ -1,8 +1,14 @@
 /* ---------- 临时指令、调度设置与事件 ---------- */
-const OVR = {pause: "暂停", focus: "优先", drain: "drain 主机", deadline: "续租截止", guest: "借来的主机"};
+const OVR = {target_pause: "管理员已暂停放行", pause: "暂停", focus: "优先", drain: "drain 主机", deadline: "续租截止", guest: "借来的主机"};
 const UNDO = {pause: "resume", focus: "unfocus", drain: "undrain"};
 // 指令的目标：暂停、优先写项目（配色点 + 标题，悬停 id），借来的主机写只给哪些项目用
 function ovrTarget(o) {
+  if (o.kind === "target_pause") {
+    const allowed = o.allow_projects.map(p => esc(p)).join("、");
+    const note = allowed ? (o.allowed_for_me ? "本人获准项目" : "放行项目") + " " + allowed
+      : o.allowed_for_me === false ? "本人项目均暂缓" : "所有项目暂缓";
+    return `<b>${esc(o.target)}</b> · ${note}${o.reason ? "（" + esc(o.reason) + "）" : ""}`;
+  }
   return o.kind === "pause" || o.kind === "focus" || o.kind === "guest"
     ? o.target.split(",").filter(Boolean).map(id => `<b>${projName(id, {always: true}).trim()}</b>`).join("、") : `<b>${esc(o.target)}</b>`;
 }

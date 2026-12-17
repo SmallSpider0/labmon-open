@@ -45,7 +45,7 @@ from . import store as DB
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
@@ -2294,14 +2294,17 @@ def _anon_plan_lane(ln, person, times):
     return {"other": True, "project": None, "person": person, "jobs": jobs} if jobs else None
 
 
-def _clean_overrides(ovrs: list, own: set) -> list:
+def _clean_overrides(ovrs: list, own: set, vis_pools=None) -> list:
     """裁剪主机 overrides：保留主机级指令（drain/deadline）与本人 pause/focus；过滤他人 pause/focus；guest 仅留本人项目目标。"""
     out = []
     for o in ovrs:
         if not isinstance(o, dict):
             continue
         k = o.get("kind")
-        if k in ("pause", "focus"):
+        if k == "target_pause":
+            if _target_visible(o["target"], vis_pools, None):
+                out.append(target_pause_view(o, own))
+        elif k in ("pause", "focus"):
             if o.get("target") in own:
                 out.append(o)
         elif k == "guest":
@@ -2946,7 +2949,7 @@ def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set
         nst["room"] = _clean_room(st, own_set, show_others=False)
 
 
-def _clean_restricted_resources(nst: dict, st: dict, own_set: set) -> None:
+def _clean_restricted_resources(nst: dict, st: dict, own_set: set, vis_pools) -> None:
     """按项目裁剪限流、指令、用量与存储。"""
     if isinstance(st.get("throttle"), dict):
         th = dict(st["throttle"])
@@ -2954,7 +2957,7 @@ def _clean_restricted_resources(nst: dict, st: dict, own_set: set) -> None:
             th["over"] = [o for o in th["over"] if isinstance(o, dict) and o.get("project") in own_set]
         nst["throttle"] = th
     if isinstance(st.get("overrides"), list):
-        nst["overrides"] = _clean_overrides(st["overrides"], own_set)
+        nst["overrides"] = _clean_overrides(st["overrides"], own_set, vis_pools)
     if isinstance(st.get("local"), dict):
         loc = dict(st["local"])
         if isinstance(loc.get("jobs"), list):
@@ -3125,7 +3128,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     people_res = people or _ProjectPeople({})
     _clean_restricted_jobs(nst, st, own_set, own_run_names, own_all_names, raw_run, raw_ext, vis_hosts, vis_pools,
                            people_res, h.get("id"), times or _RunTimes(st))
-    _clean_restricted_resources(nst, st, own_set)
+    _clean_restricted_resources(nst, st, own_set, vis_pools)
     if isinstance(st.get("gpu_procs"), list):
         other_jobs_all = [j for j in raw_run + raw_ext if j.get("project") not in own_set]
         other_by_pid = {j["pid"]: j for j in other_jobs_all if j.get("pid") is not None}
@@ -4731,6 +4734,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     pool_view = pool_module.summary(snap.get("pool"), who)
 
     out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
+    out["target_pause"] = {k: r for k, r in (snap.get("target_pause") or {}).items() if is_pool_id(k) or k in vis_hosts}
     if av_map:
         out["avatars"] = av_map
     if my_colab is not None:
@@ -4879,6 +4883,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=u_pools, people=people)
     times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in vis_hosts}
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}
+    out["target_pause"] = {k: target_pause_view(r, acc.projects) for k, r in (snap.get("target_pause") or {}).items()
+                           if k in (my_pools if is_pool_id(k) else vis_hosts)}
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})

@@ -787,9 +787,10 @@ class ViewTest(UsersBase, SmallTest):
                                   "projects": {"p": {"b": 1, "jobs": []}, "q": {"b": 2, "jobs": [{"name": "别人的任务"}]}}},
                          "alerts": [{"key": "low"}, {"key": "soon"}, {"key": "burst:zz"}, {"key": "x"}]}}
         v = U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))
-        self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "regs", "occ",
+        self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "target_pause", "hosts", "projects", "archived", "regs", "occ",
                                   "colors", "person_colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access",
                                   "ephemeral_ended", "colab_pools", "colab_invitation_count", "reports_summary"})
+        self.assertEqual(v["target_pause"], {})
         self.assertNotIn("某人", v["person_colors"])
         self.assertEqual(v["colab_invitation_count"], 0)
         self.assertEqual(v["reports_summary"], {"pending": 0, "total": 0})

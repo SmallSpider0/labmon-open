@@ -1938,14 +1938,19 @@ def sched(t: float | None = None) -> dict:
     缺省值在 worker：half_life_h（项目之间比的 GPU 用量的半衰期，小时）、wait_cap_min（卡在资源上等这么久就不再被越过，只许回填）、
     [sched.weight] 各项目的权重（不写为 1）。不是正数的值不下发。
     [sched.pause]、[sched.focus] 是项目级的暂停与优先（所有主机，含之后加入的，#96）：一个项目一行，值是到期时刻（labmon 写的带年份）或 true（无期限），
-    下发成 {项目: 到期 epoch 秒 | None}；已到期的（t 缺省现在）与认不出的不下发。"""
+    下发成 {项目: 到期 epoch 秒 | None}；已到期的（t 缺省现在）与认不出的不下发。
+    [sched.target_pause] 按池入口或主机 ID 索引，由 overview._worker_pauses 选出每台的有效规则。"""
     hf = hosts_file()
     d = (_read_toml(hf).get("sched") or {}) if hf.exists() else {}
     ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
     w = {str(k): v for k, v in (d.get("weight") or {}).items() if ok(v)}
     out = {**{k: d[k] for k in ("half_life_h", "wait_cap_min") if ok(d.get(k))}, **({"weight": w} if w else {})}
+    now = time.time() if t is None else t
+    rules = {r["target"]: r for r in _target_pauses(d) if r["until"] is None or r["until"] > now}
+    if rules:
+        out["target_pause"] = rules
     for kind in SCHED_OVR:
-        o = {p: u for p, u in _sched_ovr(d, kind) if u is not False and (u is None or u > (time.time() if t is None else t))}
+        o = {p: u for p, u in _sched_ovr(d, kind) if u is not False and (u is None or u > now)}
         if o:
             out[kind] = o
     return out
@@ -1960,7 +1965,7 @@ def _sched_ovr(d: dict, kind: str) -> list[tuple[str, float | None | bool]]:
     return [(str(p), None if u is True else parse_time(u) or False) for p, u in (v.items() if isinstance(v, dict) else [])]
 
 
-def _sched_rows(lines: list[str], sec: str, key: str, val: float | str | None) -> list[str] | None:
+def _sched_rows(lines: list[str], sec: str, key: str, val: object) -> list[str] | None:
     """主机清单 [sched.<sec>] 里 key 这一行改成 val（None 删掉；没有这一段就加在文件末尾）后的各行；没变返回 None。"""
     b = _blocks(lines, f"[sched.{sec}]")
     if not b and any(re.match(r"\s*%s\s*=" % sec, l) for s, end, _ in _blocks(lines, "[sched]") for l in lines[s + 1:end]):
@@ -1975,16 +1980,31 @@ def _sched_rows(lines: list[str], sec: str, key: str, val: float | str | None) -
     return ("".join(lines) + ("\n" if lines and not lines[-1].endswith("\n") else "") + f"\n[sched.{sec}]\n{v}").splitlines(keepends=True)
 
 
-def _sched_set(sec: str, project: str, val: float | str | None, why: str, ev: dict | None = None, also: dict | None = None) -> bool:
+def _target_by_key(target: str) -> str:
+    """目标与项目可能同名，避免项目恢复误删管理员记录。"""
+    return "target:" + target
+
+
+def _drop_target_pause(lines: list[str], target: str) -> list[str]:
+    """随目标一起删除，避免下次同名建池或加机继承过时的限制。"""
+    if _blocks(lines, "[sched.target_pause]"):
+        for sec, key in (("target_pause", target), ("pause_by", _target_by_key(target))):
+            updated = _sched_rows(lines, sec, _toml_key(key), None)
+            if updated is not None:
+                lines = updated
+    return lines
+
+
+def _sched_set(sec: str, project: str, val: object, why: str, ev: dict | None = None, also: dict | None = None) -> bool:
     """改主机清单 [sched.<sec>] 里这个项目的一行（val 为 None 删掉；没有这一段就加在文件末尾）。权重、项目级暂停与优先共用。
     also：同一次写入里一起改的别的段 {段: 值}（暂停是谁下的 [sched.pause_by]，#16）。
     sec 那行改了返回 True；要删的本来就没有返回 False（also 的行变了照样写）。ev：记录里替换的字段（暂停、优先记成 override 种类，时间线据此画区间）。"""
-    key = project if re.fullmatch(r"[A-Za-z0-9_-]+", project) else json.dumps(project, ensure_ascii=False)
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     main, cur = False, lines
     for i, (s, v) in enumerate([(sec, val), *(also or {}).items()]):
-        new = _sched_rows(cur, s, key, v)
+        key = _target_by_key(project) if sec == "target_pause" and s == "pause_by" else project
+        new = _sched_rows(cur, s, _toml_key(key), v)
         if new is not None:
             cur, main = new, main or i == 0
     if cur is not lines:
@@ -2047,11 +2067,13 @@ def sched_ovr_text(kind: str, project: str, until: float | None) -> str:
     return f"{SCHED_OVR[kind]} {project}，" + (f"到 {fmt_time(until)}" if until else "无期限")
 
 
-def pause_by() -> dict[str, str]:
+def pause_by(d: dict | None = None) -> dict[str, str]:
     """项目级暂停是谁下的（#16）：主机清单 [sched.pause_by]，{项目: 账号名}；看板随 [sched.pause] 一起写、一起删，worker 不读。
     没有这一行的暂停（手写的、#16 之前下的）当管理员下的：普通用户撤不掉（users.need_pause）。"""
-    hf = hosts_file()
-    v = ((_read_toml(hf).get("sched") or {}) if hf.exists() else {}).get("pause_by")
+    if d is None:
+        hf = hosts_file()
+        d = (_read_toml(hf).get("sched") or {}) if hf.exists() else {}
+    v = d.get("pause_by")
     return {str(p): str(b) for p, b in v.items() if isinstance(b, str)} if isinstance(v, dict) else {}
 
 
@@ -2075,14 +2097,46 @@ def set_sched_ovr(kind: str, project: str, on: bool, until: float | None = None,
     return f"撤销 {project} 的{SCHED_OVR[kind]}：所有主机约 1 分钟内生效"
 
 
+def _target_pauses(d: dict) -> list[dict]:
+    """目标以池入口或主机 id 为键，作用域由键确定，保留秒级截止。"""
+    by = pause_by(d)
+    return [{"scope": "pool" if is_pool_id(k) else "host", "target": k, "until": v.get("until"),
+             "reason": v.get("reason", ""), "by": by.get(_target_by_key(k)), "allow_projects": v.get("allow_projects", [])}
+            for k, v in (d.get("target_pause") or {}).items()]
+
+
+@_hosts_edit
+def set_target_pause(target: str, act: str, *, until: float | None = None, by: str | None = None,
+                     allow_projects: list[str] | None = None, reason: str = "") -> str:
+    """沿用临时指令原子写与到期清理。审计记录不收录名单与自由文本。"""
+    value = None
+    if act == "add":
+        if until is not None:
+            try:
+                datetime.datetime.fromtimestamp(until)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise ConfigError("到期时间要用有效的 Unix 秒") from exc
+        check_future(until)
+        value = {"allow_projects": sorted(set(allow_projects or [])), "reason": reason, "until": until}
+    what = {"add": "暂停放行", "rm": "恢复放行", "expire": "暂停放行到期"}[act] + " " + target
+    if until:
+        what += "，到 " + fmt_time(until)
+    ev = {"kind": "override", "act": act, "okind": "target_pause", "target": target, "until": until, "detail": ""}
+    _sched_set("target_pause", target, value, what, ev, {"pause_by": by if value else None})
+    return what
+
+
 @_hosts_edit
 def expire_sched(t: float | None = None) -> list[str]:
-    """删掉主机清单里已到期的项目级暂停、优先（[sched.pause]、[sched.focus] 的行），各记一条到期记录；看板每轮采集调一次。
+    """删掉主机清单里已到期的目标暂停、项目暂停与优先，各记一条到期记录；看板每轮采集调一次。
     worker 自己也跳过过期的（看板没开时照样到期），这里只是清掉那行、记一笔。认不出的手写值不动（sched 不下发）。返回删了的说明。"""
     t = time.time() if t is None else t
     hf = hosts_file()
     d = (_read_toml(hf).get("sched") or {}) if hf.exists() else {}
     out = []
+    for r in _target_pauses(d):
+        if r["until"] is not None and r["until"] <= t:
+            out.append(set_target_pause(r["target"], "expire", until=r["until"]))
     for kind in SCHED_OVR:
         for p, u in _sched_ovr(d, kind):
             if u and u <= t:
@@ -2319,7 +2373,8 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
     while s > 0 and not lines[s - 1].strip():
         s -= 1
     sep = ["\n"] if s > 0 and end < len(lines) and lines[end].strip() else []
-    lines = lines[:s] + sep + lines[end:]
+    phid = (pcfg or {}).get("host_id") or (POOL if pid == POOL else f"{POOL_PREFIX}{pid}")
+    lines = _drop_target_pause(lines[:s] + sep + lines[end:], phid)
     raw_hosts = {str(h.get("id")): h for h in (raw.get("hosts") or []) if isinstance(h, dict) and h.get("id")}
     unanchored: list[str] = []
     for hs, hend, hid in reversed(_blocks(lines, "[[hosts]]")):
@@ -2341,7 +2396,6 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
     unanchored.sort()
     new_text = "".join(lines)
     label = (pcfg or {}).get("label") or pid
-    phid = (pcfg or {}).get("host_id") or (POOL if pid == POOL else f"{POOL_PREFIX}{pid}")
     why = f"{by} 删除了共有算力池「{label}」（{phid}）" + ("（强制）" if force and act["lists"] else "")
     _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
     tail = (f"（在跑的任务不受中断、照常跑完；池里残留的清单可用 labmon worker rm {phid} ROOT JOBS 清理）" if act["lists"] else "")
@@ -2813,7 +2867,9 @@ def _diff_note(old: str, new: str) -> tuple[str, list[str]]:
                 return bool(re.match(r"\[\[?[^\]]+\]\]?\s*(?:#.*)?$", s))
         return False
     def txt(ls: list[str]) -> str:
-        return " / ".join(x.strip() for x in ls if x.strip() and not x.strip().startswith("#"))[:160]
+        # 删池、删主机也会连带删除暂停规则，变更摘要不记录名单与原因。
+        return " / ".join("目标暂停设置" if "allow_projects =" in x else x.strip()
+                          for x in ls if x.strip() and not x.strip().startswith("#"))[:160]
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         x, y = txt(a[i1:i2]), txt(b[j1:j2])
         if op == "equal" or not (x or y):
@@ -2930,7 +2986,8 @@ def remove_host(hid: str, why: str) -> Path:
             continue
         while s > 0 and not lines[s - 1].strip():
             s -= 1
-        return _write_checked(p, "".join(lines[:s] + lines[end:]), why, {"host": hid, "hosts": None}, check=_check_hosts_toml)
+        lines = _drop_target_pause(lines[:s] + lines[end:], hid)
+        return _write_checked(p, "".join(lines), why, {"host": hid, "hosts": None}, check=_check_hosts_toml)
     raise ConfigError(f"主机清单里没有主机 {hid}")
 
 
@@ -2980,7 +3037,7 @@ def _set_keys(block: list[str], keys: dict, path: Path | None = None) -> list[st
             elif re.match(r"\s*%s\s*=\s*(\{|\[[^\]]*$)" % re.escape(k), head[i]):      # 内联表、跨行的数组：这里只改单行的值
                 raise ConfigError(f"{path or hosts_file()} 里 {k} 写成了内联表或多行数组，改成单行再试：{head[i].strip()}")
             # 旧值按整个 TOML 值认：基本字符串里的转义（\" 等）不算结尾，中间有空格的原生日期时间与单行内联表整个算（Codex 审查 #128）
-            m = cast(re.Match[str], re.match(r"""(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|\[[^\]]*\]|\{[^}]*\}|%s|[^\s#]+)(.*)$""" % (re.escape(k), TOML_DT), head[i].rstrip("\n")))
+            m = cast(re.Match[str], re.match(r"""(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|\[[^\]]*\]|\{(?:[^"}]|"(?:[^"\\]|\\.)*")*\}|%s|[^\s#]+)(.*)$""" % (re.escape(k), TOML_DT), head[i].rstrip("\n")))
             head[i] = f"{m.group(1)}{val}{m.group(3)}\n"
     return head + rest
 

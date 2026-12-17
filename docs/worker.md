@@ -288,10 +288,15 @@ labmon pause <项目> [--until 11-10] [--now]   # 停止放行新请求；--now 
 labmon resume <项目>
 labmon focus <项目> --until 11-17             # 同人项目内优先，不越过他人
 labmon unfocus <项目>
+labmon pool pause pool:lab --minutes 30 --allow proj-a,proj-b --reason "腾空四卡"
+labmon pool pause srv-a --until +1h --reason "硬件巡检"
+labmon pool resume pool:lab
 labmon drain <主机> [--until …]               # 主机停止放行新请求
 labmon undrain <主机>
 ```
 
+- **管理员暂停放行**。内网管理员用 `pool pause` 指定池入口或单机 ID，再次设置会替换该目标的规则。省略 `--allow` 会拦住所有新请求，包括新登记的清单、单元申请和占位任务。在跑任务自然结束，保活照常。放行名单只解除这一层限制，仍须符合主机权限、项目暂停、排空、截止和资源条件。多层同时生效时须逐层通过。
+- **生效与恢复**。看板将 `[sched.target_pause]` 中对应的指令随 `sched.json` 发给当前各成员，包括后来入池的主机。池成员连本机队列也受限，池外代领机只限制该池的清单。以各机 `status.overrides` 回报为准，离线或未升级的 worker 无法保证应用新设置。可指定正整数分钟或 `--until` 时间（也认 Unix 秒），缺省持续到管理员执行 `pool resume`。worker 自行判断到期。推演把到期列为事件，届时重新参与排序与准入，仍可能等待资源。
 - `--until` 支持日期时间（`11-10`、`11-10 18:30`、`明天 9:00`、`21:45`）或相对时长（`+30m`、`+3h`、`+2d`）。不带 `--host` 的 `pause --now` 会向各在线机发一次 `once` 停机并等待全局暂停送达（最多 30 分钟）。
 - 看板自动下发 `deadline`（预备续租截止、借用约定归还、外租短租机 `lease_until` 提前 15 分钟安全缓冲）与 `guest`（借用主机约束）。
 - 停法在登记时指定（`--stop`）：`boundary`（缺省，等本格跑完）、`term`（`SIGTERM`）、`file:<相对 ROOT 路径>`（校验不越出 ROOT）；被暂停停下的任务重排、不记失败。

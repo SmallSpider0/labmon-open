@@ -175,7 +175,7 @@ class FitHost:
                 if y != r["name"]]
 
     def project_hit(self, project):
-        return _P.project_hit(self.allowed, project) or _S.override_reason(self.ovr, {"project": project}, None, ("drain", "guest", "pause"))
+        return _P.project_hit(self.allowed, project) or _S.override_reason(self.ovr, {"project": project}, _C.time.time(), ("drain", "guest", "pause", "target_pause"))
 
     def blocked(self, project):
         """这台此刻不开新车道的整台原因：持有人限制项目、持久的临时指令挡住这个项目（drain、只给别的项目用、暂停，override_hit 的 lasting）、

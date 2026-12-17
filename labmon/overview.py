@@ -53,6 +53,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
+from .worker.pure import target_pause_hit, target_pause_view
 from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
@@ -1020,6 +1021,29 @@ def _worker_sched_limits(h: dict, sh: dict, *, standalone: bool, is_eph: bool) -
             sh["lease_deadline"] = dl + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
 
 
+def _worker_pauses(sh: dict, hid: str, claim: list[dict], allowed: set[str] | None) -> None:
+    """池成员整机生效。池外代领机只拦对应共享清单，受限主机只收到可用项目。"""
+    rules = sh.pop("target_pause", {})
+    if not rules:
+        return
+    sources = {c["pool"] for c in claim}
+    out = {}
+    for key, rule in rules.items():
+        pid = pool_id_of(key)
+        if pid and pid != sh.get("pool"):
+            if pid not in sources:
+                continue
+            rule = dict(rule, claim_only=pid)
+        elif not pid and key != hid:
+            continue
+        if allowed is not None:
+            rule = target_pause_view(rule, allowed)
+            rule.pop("allowed_for_me")
+        out[key] = rule
+    if out:
+        sh["target_pause"] = out
+
+
 def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = None, *,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
                board_deps: WA.DependencySnapshot | None = None) -> tuple[dict[tuple[str, str], dict], _Put]:
@@ -1126,6 +1150,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                     pw_eff = {k: round(v, 3) for k, v in eff.items() if abs(v - 1.0) >= 1e-9}
                     if pw_eff:
                         sh["person_weight"] = pw_eff
+        _worker_pauses(sh, h["id"], claim, allowed)
         _worker_sched_limits(h, sh, standalone=standalone, is_eph=is_eph)
         h_ver = [k for k in by_ver if k in h_jobs]
         eta_doc = {"t": round(t + _CLOCK.get(h["id"], 0)), "jobs": h_jobs, "prog": h_prog}
@@ -1732,7 +1757,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
             "ephemeral_ended": eph_ended,           # 刚结束的临时实例（#677）：关掉开不回来，不是主机；users.view 按项目权限过滤
             "fleet": fleet, "disk": disk, "pool": pool_data, "occ": occupancy(all_view_hosts, projects, t - KEEP_S),
-            "sched": sched_data,
+            "sched": sched_data, "target_pause": sw.get("target_pause", {}),
             "regs": regs,   # 登记的全局视图：项目「管理」抽屉的主机与队列
             # 各项目的摘要：页面要的字段只在 serve.Overview.proj_info 一处定，这里照带；running 只给 _to_worker 写 eta.json，不进快照（#139）；totals 统一按唯一口径附挂（#1128/#1131）
             "projects": [{**{k: v for k, v in p.items() if k != "running"},
@@ -2031,13 +2056,14 @@ def _host_consumes_pool(h: Mapping[str, Any], shared: str, project: str) -> bool
 
 def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
                  sw: Mapping[str, Any] | None = None,
-                 sched_data: Mapping[str, Any] | None = None) -> tuple[set[str], dict[str, set[str]]]:
-    """提取当前无期限主动 pause 覆盖生效态：(全主机无期限暂停项目集, {项目: 无期限暂停主机集})（#1200）。
+                 sched_data: Mapping[str, Any] | None = None) -> tuple[set[str], dict[str, set[str]], dict[str, list]]:
+    """提取当前无期限主动暂停覆盖生效态：(全主机无期限暂停项目集, {项目: 无期限暂停主机集}, {主机: 无期限目标暂停})（#1200）。
     - 带有限 until（即将自动恢复）或 once=True 的暂停不纳入，确保保留真实告警；
     - 离线/过期主机（worker_up=False / lan_off / status_error / stale / error / returned）快照不参与 overrides 与摘要回填，防止旧 global=True 重新声明全局暂停；
     - 当 sw 已传入（或 sched_data 已包含该项目摘要）时，以当前全局配置/摘要为准，不从主机旧 global=True 覆盖误提升。"""
     global_paused: set[str] = set()
     host_paused: dict[str, set[str]] = {}
+    target_rules: dict[str, list] = {}
     timed_host_paused: dict[str, set[str]] = {}
     once_host_paused: dict[str, set[str]] = {}
     offline_hosts: set[str] = set()
@@ -2065,7 +2091,11 @@ def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
         if not isinstance(st, Mapping):
             continue
         for o in st.get("overrides") or ():
-            if not isinstance(o, Mapping) or o.get("kind") != "pause":
+            if not isinstance(o, Mapping):
+                continue
+            if o.get("kind") == "target_pause" and not o.get("until"):
+                target_rules.setdefault(hid, []).append(o)
+            if o.get("kind") != "pause":
                 continue
             tgt = o.get("target")
             if not tgt:
@@ -2110,20 +2140,21 @@ def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
                     if by_map is not None and hid not in by_map:
                         continue
                     host_paused.setdefault(pid, set()).add(hid)
-    return global_paused, host_paused
+    return global_paused, host_paused, target_rules
 
 
 def _is_lane_indefinitely_paused(project: str, host_id: str, shared: str | None,
                                  root: object, queue: object,
                                  ref_hosts: Sequence[Mapping[str, Any]],
                                  global_paused: set[str],
-                                 host_paused: Mapping[str, set[str]]) -> bool:
+                                 host_paused: Mapping[str, set[str]], target_rules: Mapping[str, list]) -> bool:
     """判断某条车道/池排队项是否因主动无期限 pause 覆盖而被全部受影响在线主机挡住（#1200）。"""
     if not project:
         return False
     if project in global_paused:
         return True
-    hp = host_paused.get(project)
+    hp = set(host_paused.get(project, ()))
+    hp.update(hid for hid, rules in target_rules.items() if target_pause_hit(rules, project, None, shared))
     if not hp:
         return False
     if not shared:
@@ -2170,8 +2201,8 @@ def strip_paused_stuck(hosts: Sequence[Any], *,
     """剔除已被主动无期限 pause 挡住的项目在 status.plan.lanes 与 pool.pools[].queue.items 中的假 stuck（唯一实现，#1200）。
     按写时拷贝返回，不原地修改共享快照。"""
     src_hosts: Sequence[Mapping[str, Any]] = ref_hosts if ref_hosts is not None else hosts
-    global_paused, host_paused = _pause_index(src_hosts, sw=sw, sched_data=sched_data)
-    if not global_paused and not host_paused:
+    global_paused, host_paused, target_rules = _pause_index(src_hosts, sw=sw, sched_data=sched_data)
+    if not global_paused and not host_paused and not target_rules:
         return list(hosts), pool_data
     out_hosts: list[Any] = list(hosts)
     for idx, h in enumerate(out_hosts):
@@ -2191,7 +2222,7 @@ def strip_paused_stuck(hosts: Sequence[Any], *,
                 continue
             proj = str(ln.get("project") or "")
             sh = str(ln["shared"]) if isinstance(ln.get("shared"), str) and ln.get("shared") else None
-            if _is_lane_indefinitely_paused(proj, hid, sh, ln.get("root"), ln.get("queue"), src_hosts, global_paused, host_paused):
+            if _is_lane_indefinitely_paused(proj, hid, sh, ln.get("root"), ln.get("queue"), src_hosts, global_paused, host_paused, target_rules):
                 if new_lanes is None:
                     new_lanes = list(lanes)
                 new_lanes[li] = {**ln, "stuck": None}
@@ -2214,7 +2245,7 @@ def strip_paused_stuck(hosts: Sequence[Any], *,
                 if not isinstance(x, dict) or not is_paused_stuck_reason(x.get("stuck")):
                     continue
                 proj = str(x.get("project") or "")
-                if _is_lane_indefinitely_paused(proj, "", pid_pool or None, x.get("root"), x.get("queue"), src_hosts, global_paused, host_paused):
+                if _is_lane_indefinitely_paused(proj, "", pid_pool or None, x.get("root"), x.get("queue"), src_hosts, global_paused, host_paused, target_rules):
                     if new_items is None:
                         new_items = list(items)
                     new_items[ii] = {k: v for k, v in x.items() if k != "stuck"}
