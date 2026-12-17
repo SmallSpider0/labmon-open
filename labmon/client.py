@@ -16,6 +16,7 @@ labmon update（update）：从看板取与它同一版本的 wheel 装上（GET
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import getpass
 import hashlib
 import http.client
@@ -39,6 +40,7 @@ from urllib.parse import quote, urlsplit
 from . import config
 from . import dist
 from .state import write_atomic
+from .worker import osutil
 
 if TYPE_CHECKING:
     from argparse import ArgumentParser
@@ -67,11 +69,62 @@ CLIENT_OUTDATED_REASON = "client_outdated"
 
 
 SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "tcsh", "csh", "login", "env", "nohup", "timeout", "setsid", "sudo", "su", "script", "xargs", "time"}
+_WIN_SHELLS = SHELLS | {"cmd", "powershell", "pwsh", "wsl", "conhost"}
 SESSION_ENV = ("LABMON_SESSION", "CLAUDE_CODE_SESSION_ID")     # 依次取：自己指定的、Claude Code 给命令的会话号
 
 
-def _proc(pid: int) -> tuple[int, str, str] | None:
-    """(父进程, 命令名, 启动时刻的文字)；读不到为 None。Linux 读 /proc，别处问 ps（macOS 的 comm 是完整路径，取末段）。"""
+_WinSnapshot = tuple[Any, dict[int, tuple[int, str]]]
+
+
+def _win_snapshot() -> _WinSnapshot:
+    """每次会话判定只枚举一次，启动时刻留给祖先链按需查询。"""
+    # 单独加载，避免改动 worker 共用的 DLL 函数签名。
+    k = ctypes.WinDLL("kernel32")
+    handle, dword, boolean = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
+    k.CreateToolhelp32Snapshot.argtypes = [dword, dword]
+    k.CreateToolhelp32Snapshot.restype = handle
+    for step in (k.Process32FirstW, k.Process32NextW):
+        step.argtypes = [handle, ctypes.POINTER(osutil.PROCESSENTRY32W)]
+        step.restype = boolean
+    k.OpenProcess.argtypes = [dword, boolean, dword]
+    k.OpenProcess.restype = handle
+    k.GetProcessTimes.argtypes = [handle] + [ctypes.POINTER(osutil.FILETIME)] * 4
+    k.GetProcessTimes.restype = boolean
+    k.CloseHandle.argtypes = [handle]
+    k.CloseHandle.restype = boolean
+
+    tree = {}
+    snap = k.CreateToolhelp32Snapshot(osutil.TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == osutil.INVALID_HANDLE_VALUE:
+        return k, tree
+    try:
+        entry = osutil.PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = k.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            tree[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile.lower().removesuffix(".exe"))
+            ok = k.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k.CloseHandle(snap)
+    return k, tree
+
+
+def _proc(pid: int, snapshot: _WinSnapshot | None = None) -> tuple[int, str, str] | None:
+    """返回父进程、命令名、启动时刻，读不到为 None。Windows 查快照，Linux 读 /proc，其余问 ps。"""
+    if os.name == "nt":
+        k, tree = snapshot or _win_snapshot()
+        if pid not in tree:
+            return None
+        h = k.OpenProcess(osutil.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return None
+        try:
+            created, exited, kernel, user = (osutil.FILETIME() for _ in range(4))
+            if not k.GetProcessTimes(h, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)):
+                return None
+            return (*tree[pid], str(osutil._ft_u64(created)))
+        finally:
+            k.CloseHandle(h)
     try:
         st = Path(f"/proc/{pid}/stat").read_text()
         name, rest = st[st.index("(") + 1:st.rindex(")")], st[st.rindex(")") + 2:].split()
@@ -85,20 +138,31 @@ def _proc(pid: int) -> tuple[int, str, str] | None:
         return None
 
 
+def _session_ancestor() -> str | None:
+    """跳过短命的 shell 与包装进程，取第一个会话宿主。"""
+    snapshot = _win_snapshot() if os.name == "nt" else None
+    # Windows 直接从快照找父进程，避免 getppid 再枚举一遍。
+    pid = snapshot[1].get(os.getpid(), (0, ""))[0] if snapshot else os.getppid()
+    shells = _WIN_SHELLS if snapshot else SHELLS
+    seen = set()
+    for _ in range(12):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        p = _proc(pid, snapshot)
+        if p is None:
+            break
+        if p[1].lstrip("-") not in shells:
+            return f"proc:{socket.gethostname()}:{pid}:{p[2]}"
+        pid = p[0]
+    return None
+
+
 def session_id() -> str | None:
     """这条命令属于哪个会话（labmon wait 带给看板，一个项目只让一个会话等，#142）：只发 16 位哈希。
     依次取 SESSION_ENV；都没有时从父进程往上跳过 shell 与 nohup 之类的包装，取第一个别的祖先（Codex 的进程、用户的终端），
     按 (主机名, PID, 启动时刻) 算：同一会话每次重挂、自动更新后 exec 都一样，同时挂的 wait 与 wait --job 也一样。取不出为 None（看板不挡也不占）。"""
-    raw = next((f"env:{os.environ[k]}" for k in SESSION_ENV if os.environ.get(k)), None)
-    pid = os.getppid()
-    for _ in range(12) if raw is None else ():
-        p = _proc(pid)
-        if p is None or pid <= 1:
-            break
-        if p[1].lstrip("-") not in SHELLS:
-            raw = f"proc:{socket.gethostname()}:{pid}:{p[2]}"
-            break
-        pid = p[0]
+    raw = next((f"env:{os.environ[k]}" for k in SESSION_ENV if os.environ.get(k)), None) or _session_ancestor()
     return hashlib.sha256(raw.encode()).hexdigest()[:16] if raw else None
 
 
