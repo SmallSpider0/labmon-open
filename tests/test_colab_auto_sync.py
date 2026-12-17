@@ -942,10 +942,28 @@ class PoolFlow(MediumTest):
         self.assertFalse(out_rel.get("drained_releasing"))
         self.assertEqual(self.saved_card()["state"], "resetting")
         self.assertFalse(self.saved_card().get("agent_drained"))
-        # 2) 看板侧对已 confirmed 的热卡收到迟到 pending 心跳绝不倒退
-        card = dict(sync_mode="auto", state="resetting", result_state="confirmed", drive_stage="confirmed", drive_verified="proof")
-        guard.reconcile_guard_report_in_tx(card, dict(result_state="pending", drive_stage="finalizing", guard_state="active"), now=self.now)
-        self.assertEqual((card["result_state"], card["drive_stage"]), ("confirmed", "confirmed"))
+        # 2) 看板侧对已 confirmed 的热卡收到迟到 pending/rescuing 心跳绝不倒退或重入抢救，且清理残留 RESCUE_KEYS 并恢复 warm_idle
+        card = dict(sync_mode="auto", state="resetting", result_state="confirmed", drive_stage="confirmed",
+                    guard_state="idle", guard_version=1, drive_verified="proof")
+        guard.reconcile_guard_report_in_tx(
+            card, dict(stage="exited", result_state="pending", drive_stage="rescuing",
+                       guard_state="rescuing", guard_reason="result_unconfirmed", rescue_hard_rem_s=1200),
+            now=self.now,
+        )
+        self.assertEqual((card["result_state"], card["drive_stage"], card["guard_state"]), ("confirmed", "confirmed", "idle"))
+        self.assertFalse(any(k in card for k in guard.RESCUE_KEYS))
+        self.assertEqual(guard.result_release_decision(card, now=self.now), "allow")
+        self.assertFalse(guard.enter_result_rescue(card, now=self.now, reason="result_unconfirmed"))
+        # 即使已有残留 RESCUE_KEYS，再收同代 cleaned+confirmed 也能清净并经 _reconcile_pool_lease_sync 转回 warm_idle
+        self.transaction(lambda conn, g, c: c.update(
+            result_state="confirmed", drive_stage="confirmed", drive_verified="proof", guard_state="idle",
+            sync_failed=True, rescue_started_at=self.now - 10, rescue_hard_until=self.now + 1790,
+        ))
+        out_clean = self.report(rjob, warm_state="warm_idle", stage="cleaned", guard_state="idle",
+                                result_state="confirmed", drive_stage="confirmed")
+        self.assertFalse(out_clean.get("sync_failed_held"))
+        self.assertEqual(self.saved_card()["state"], "warm_idle")
+        self.assertFalse(any(k in self.saved_card() for k in guard.RESCUE_KEYS))
 
 
 class ManagedSession(MediumTest):

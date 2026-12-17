@@ -64,7 +64,7 @@ def guard_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def enter_result_rescue(card: dict[str, Any], *, now: float, reason: str, remaining_s: float | None = None) -> bool:
-    if card.get("state") == "releasing":
+    if card.get("state") == "releasing" or card.get("result_state") == "confirmed":
         return False
     first = card.get("rescue_started_at") is None
     start = card.setdefault("rescue_started_at", now)
@@ -123,25 +123,33 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
     fields = guard_fields(report)
     remaining = fields.pop("rescue_hard_rem_s", None)
     fields.pop("rescue_rem_s", None)
-    if card.get("result_state") == "confirmed":
-        fields.pop("result_state", None)
+    was_confirmed = card.get("result_state") == "confirmed"
+    if was_confirmed:
+        fields["result_state"] = "confirmed"
         if card.get("sync_mode") == "auto":
             fields["drive_stage"] = "confirmed"
-    if card.get("sync_mode") == "auto":
+    elif card.get("sync_mode") == "auto":
         if remaining is not None:
             card["delivery_until"] = min(card.get("delivery_until", float("inf")), now + remaining)
         if fields.get("result_state") == "confirmed" and not card.get("drive_verified"):
             fields["drive_stage"] = "finalizing"
             fields["result_state"] = "pending"
-        if fields.get("result_state") == "confirmed":
-            for key in RESCUE_KEYS:
-                card.pop(key, None)
+    effective_rs = fields.get("result_state") or card.get("result_state")
+    confirmed = effective_rs == "confirmed"
+    if confirmed:
+        if fields.get("guard_state") == "rescuing" or (
+            card.get("guard_state") == "idle" and fields.get("guard_state") == "active"
+        ):
+            fields.pop("guard_state", None)
+        fields.pop("guard_reason", None)
+        for key in RESCUE_KEYS:
+            card.pop(key, None)
     card.update(fields)
-    if report.get("stage") == "sync_failed" or fields.get("guard_state") == "rescuing":
+    if not confirmed and (report.get("stage") == "sync_failed" or fields.get("guard_state") == "rescuing"):
         enter_result_rescue(card, now=now, reason=fields.get("guard_reason", "result_unconfirmed"), remaining_s=remaining)
     elif report.get("stage") == "cleaned" and (
-        fields.get("result_state") == "confirmed" or not card.get("guard_version") or
-        (fields.get("result_state") == "not_required" and not card.get("require_drive_sync"))
+        confirmed or not card.get("guard_version") or
+        (effective_rs == "not_required" and not card.get("require_drive_sync"))
     ):
         for key in RESCUE_KEYS:
             card.pop(key, None)

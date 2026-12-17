@@ -504,6 +504,8 @@ def guarded_class(base, root):
                         state["compute_state"] = "ended"
                         if state.get("result_state") in ("confirmed", "not_required"):
                             state["guard_state"] = "idle"
+                            for key in ("guard_reason", "rescue_started", "takeover_until"):
+                                state.pop(key, None)
                             if state.get("sync_mode") == "auto" and state.get("result_state") == "confirmed":
                                 state["drive_stage"] = "confirmed"
                             state.setdefault("idle_since", self._mono())
