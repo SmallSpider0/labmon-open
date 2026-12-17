@@ -3651,7 +3651,7 @@ class Handler(BaseHTTPRequestHandler):
         except ConfigError as x:
             self._json(409, {"error": str(x)})
             return True
-        self.board.overview.wake.set()
+        self.board.overview.wake_dirty()
         log(f"外部主机：{who.name} 修改了 {hid}")
         self._json(200, out)
         return True
@@ -3934,6 +3934,17 @@ class Handler(BaseHTTPRequestHandler):
                         create=create, by=who.name, snap=snap, **extra_kw)
         if out.get("changed"):
             PO.tell_saved(out["pool"], create=create, old_pool=old_pm.get(pid), old_pools=old_pm, snap=snap)
+            old_mw = (old_pm.get(pid) or {}).get("member_weights") or {}
+            new_mw = (out.get("pool") or {}).get("member_weights") or {}
+            if old_mw != new_mw:
+                anchored = O.anchored_standalone_hosts(pid)
+                if anchored:
+                    snap_up = {str(e.get("id")): bool(e.get("worker_up")) for e in (snap or {}).get("hosts") or [] if e.get("id")}
+                    for ah in anchored:
+                        O.clear_sent(str(ah["id"]))
+                    online_anchored = [ah for ah in anchored if snap_up.get(str(ah["id"]), True)]
+                    if online_anchored:
+                        O.sync_sched_now(online_anchored)
         self.board.overview.wake_dirty()
         log(f"算力池：{out['msg']}（{who.name}）")
         return self._json(200, out)
@@ -3951,7 +3962,10 @@ class Handler(BaseHTTPRequestHandler):
         except ConfigError:
             old_pm = {}
         old_pool = old_pm.get(pid)
+        anchored_before = O.anchored_standalone_hosts(pid)
         msg = remove_pool(pid, force=force, by=who.name, snap=snap)
+        for ah in anchored_before:
+            O.clear_sent(str(ah["id"]))
         if old_pool:
             PO.tell_removed(old_pool, old_pools=old_pm)
         self.board.overview.wake_dirty()
@@ -4034,7 +4048,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_hosts_external_add(self, act: str, body: dict, who: U.Ident) -> None:
         out = EH.add_external(body, who, base_url=self._req_base_url())
-        self.board.overview.wake.set()
+        self.board.overview.wake_dirty()
         log(f"外部主机：{who.name} 添加了 {out['host']['id']}")
         return self._json(201, out)
 

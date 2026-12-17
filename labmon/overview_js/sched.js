@@ -2548,6 +2548,18 @@ function poolAdvSummary(f) {
   const urp = (f.user_root_prefix || "").trim();
   return `自动续租：${arTxt} · 目录围栏：${urp || "不限制"}`;
 }
+// 成员权重行尾胶囊（份额占比 + [−] ×w [+] 步进/直输），poolDrawer 与公共固定独立机 extHostDrawer 共用唯一实现（#1260）
+function memberWeightCapHtml(r, {totW = 0, gpus = 0, editW = null, can = true, busy = false, dataAttr = "data-pl", winAttr = "data-plwin"} = {}) {
+  const w = r.weight > 0 ? r.weight : 1, dis = !can || busy ? " disabled" : "";
+  const pctTxt = totW > 0 ? `${Math.round(100 * w / totW)}%` : "0%";
+  const est = gpus > 0 && totW > 0 ? ` · 约 ${(gpus * w / totW).toFixed(1)} 卡` : "";
+  const ed = editW?.user === r.user, dnTo = wStep(w, -1), upTo = wStep(w, 1);
+  const mid = ed
+    ? `<input type="text" inputmode="decimal" class="num win" ${winAttr}="${esc(r.user)}" value="${esc(editW.val)}" aria-label="${esc(r.name)} 的权重（0 到 1000）" autocomplete="off">`
+    : `<button type="button" class="num wval" ${dataAttr}="pwe" data-v="${esc(r.user)}" aria-label="输入 ${esc(r.name)} 权重"${dis} ${tip("点击直接输入自定义权重（0–1000，不含 0）")}>×${wtxt(w)}</button>`;
+  const cap = `<span class="flag wcap pw-cap"><button type="button" class="btn wb" ${dataAttr}="pwd" data-v="${esc(r.user)}" aria-label="调低权重"${!can || busy || dnTo == null ? " disabled" : ""} ${tip(dnTo == null ? "已是最低一档" : `调低到 ×${wtxt(dnTo)}`)}>−</button>${mid}<button type="button" class="btn wb" ${dataAttr}="pwu" data-v="${esc(r.user)}" aria-label="调高权重"${!can || busy || upTo == null ? " disabled" : ""} ${tip(upTo == null ? "已是最高一档" : `调高到 ×${wtxt(upTo)}`)}>+</button></span>`;
+  return `<span class="pw-inline"><span class="pw-share num" data-pw-share="${esc(r.user)}">${pctTxt}${est}</span>${cap}</span>`;
+}
 function poolDrawer(id) {
   const isNew = !id;
   if (!PM || PM.isNew !== isNew || PM.id !== id) {
@@ -2715,16 +2727,7 @@ function poolDrawer(id) {
   const adminsLeft = admins.filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
   const admAddHtml = can && !st.loading && adminsLeft.length
     ? `<div class="pw-adms">${adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-pl="pwaddadm" data-v="${esc(a.name.toLowerCase())}"${dis}>+ 为管理员 ${esc(a.fleet_person || a.name)} 设权重</button>`).join("")}</div>` : "";
-  const wCapHtml = r => {
-    const w = r.weight, pctTxt = totW > 0 ? `${Math.round(100 * w / totW)}%` : "0%";
-    const est = selGpus > 0 && totW > 0 ? ` · 约 ${(selGpus * w / totW).toFixed(1)} 卡` : "";
-    const ed = f.editW?.user === r.user, dnTo = wStep(w, -1), upTo = wStep(w, 1);
-    const mid = ed
-      ? `<input type="text" inputmode="decimal" class="num win" data-plwin="${esc(r.user)}" value="${esc(f.editW.val)}" aria-label="${esc(r.name)} 的权重（0 到 1000）" autocomplete="off">`
-      : `<button type="button" class="num wval" data-pl="pwe" data-v="${esc(r.user)}" aria-label="输入 ${esc(r.name)} 权重"${dis} ${tip("点击直接输入自定义权重（0–1000，不含 0）")}>×${wtxt(w)}</button>`;
-    const cap = `<span class="flag wcap pw-cap"><button type="button" class="btn wb" data-pl="pwd" data-v="${esc(r.user)}" aria-label="调低权重"${!can || st.busy || dnTo == null ? " disabled" : ""} ${tip(dnTo == null ? "已是最低一档" : `调低到 ×${wtxt(dnTo)}`)}>−</button>${mid}<button type="button" class="btn wb" data-pl="pwu" data-v="${esc(r.user)}" aria-label="调高权重"${!can || st.busy || upTo == null ? " disabled" : ""} ${tip(upTo == null ? "已是最高一档" : `调高到 ×${wtxt(upTo)}`)}>+</button></span>`;
-    return `<span class="pw-inline"><span class="pw-share num" data-pw-share="${esc(r.user)}">${pctTxt}${est}</span>${cap}</span>`;
-  };
+  const wCapHtml = r => memberWeightCapHtml(r, {totW, gpus: selGpus, editW: f.editW, can, busy: st.busy, dataAttr: "data-pl", winAttr: "data-plwin"});
   const memRows = userItems.map(u => {
     const low = u.name.toLowerCase(), ck = f.allMembers || f.members.has(low), lock = !can || st.busy || f.allMembers;
     const wr = ck ? wByUser.get(low) : null;
@@ -2763,11 +2766,14 @@ function poolDrawer(id) {
   const delOpen = !isNew && popIs("pl-del", id);
   const delWarn = hasAct ? `<div class="rk-need"><div>该算力池当前仍有 ${listsN} 条没跑完的清单。</div>
     <label class="sm pop-ck"><input type="checkbox" data-plf="forceDel"${f.forceDel ? " checked" : ""}${st.busy ? " disabled" : ""}> 强制删除（不中断已在主机上运行的任务，在跑的行原样跑完）</label></div>` : "";
+  const anchoredHs = !isNew ? (D.hosts || []).filter(h => h?.weight_pool === id) : [];
+  const anchorWarn = anchoredHs.length
+    ? `<div class="sm mut" style="margin-top:6px">公共固定机 ${anchoredHs.map(h => `<b>${esc(h.label || h.id)}</b>`).join("、")} 当前锚定了本池权重；删除后将自动解除锚定并保留原权重为本机独立权重。</div>` : "";
   const delPop = !isNew && can ? popConfirm(
     `<button class="btn danger" type="button" data-pl="delask"${st.busy ? " disabled" : ""}>删除算力池</button>`,
     delOpen,
     !delOpen ? "" : `<div class="rk-say"><b>删除算力池「${esc(curPool?.label || id)}」（<code>${esc(entryPreview)}</code>）</b>：将移除该算力池配置，不影响主机本身与已保存的实验数据。</div>
-      ${delWarn}${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
+      ${anchorWarn}${delWarn}${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
     `<button class="btn pri dz" type="button" data-pl="delgo"${st.busy || (hasAct && !f.forceDel) ? " disabled" : ""}>${st.busy ? "删除中…" : "确认删除"}</button>`,
     true
   ) : "";

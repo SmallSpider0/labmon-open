@@ -854,6 +854,29 @@ function hostCapsSec(h) {
 }
 // 统一主机右侧详情抽屉（#/host-drw/<id>，#690 U3a / U4）：
 // 只留一条统一分支：概况固定「状态 / 标签 / 到期 / 盘 / 归属与共享」，底层接入方式、平台、机主、防卡顿上限、实例号统一折进「细节」折叠
+// 公共固定独立机权重与锚定算力池展示唯一摘要（hostDrawer 与 hostCard 共用，#1260）
+function hostWeightSummary(h, meta) {
+  const wp = meta?.weight_pool ?? h?.weight_pool ?? null;
+  const poolObj = wp ? (D.pool?.pools || []).find(p => p && p.id === wp) : null;
+  const wpLabel = poolObj?.label || meta?.weight_pool_label || h?.weight_pool_label || wp || null;
+  const rawMw = poolObj?.member_weights || (meta?.member_weights && Object.keys(meta.member_weights).length ? meta.member_weights : h?.member_weights) || null;
+  const entries = [];
+  if (rawMw && typeof rawMw === "object") {
+    for (const [k, v] of Object.entries(rawMw)) {
+      const n = Number(v);
+      if (k && Number.isFinite(n) && n > 0 && Math.abs(n - 1) >= 1e-9) {
+        const acc = (D.accounts || []).find(a => String(a?.name || "").toLowerCase() === String(k).toLowerCase());
+        entries.push({user: k, name: acc?.person || k, w: n});
+      }
+    }
+  }
+  entries.sort((a, b) => b.w - a.w || a.name.localeCompare(b.name));
+  const anchorBadge = wp ? `<span class="badge b-ok">权重锚定：${esc(wpLabel)}</span>` : "";
+  const chipsHtml = entries.length
+    ? entries.map(x => `<span class="chip num">${esc(x.name)} ×${wtxt(x.w)}</span>`).join(" ")
+    : "";
+  return {wp, wpLabel, entries, hasCustom: entries.length > 0, anchorBadge, chipsHtml};
+}
 function hostDrawer(id) {
   const h = (D.hosts || []).find(x => x.id === id);
   if (!h) {
@@ -910,8 +933,9 @@ function hostDrawer(id) {
     }
   } else {
     const rawUsers = isAdm && Array.isArray(meta?.users) ? meta.users : null;
+    const isAllUsers = isAdm && (!!h.all_users || !!(rawUsers && rawUsers.includes("*")));
     ownerVal = isLoc
-      ? `实验室公共机${rawUsers ? ` <span class="sm mut">· 授权：${rawUsers.length ? rawUsers.map(esc).join("、") : "未单独指定"}</span>` : ""}`
+      ? `实验室公共机${isAllUsers ? ` <span class="sm mut">· 授权：全组成员（含后续新增）</span>` : rawUsers ? ` <span class="sm mut">· 授权：${rawUsers.length ? rawUsers.map(esc).join("、") : "仅管理员"}</span>` : ""}`
       : `实验室集群主机`;
   }
 
@@ -922,6 +946,15 @@ function hostDrawer(id) {
     ["盘", diskVal],
     ["归属与共享", ownerVal],
   ];
+  if (isAdm && isLoc && c.tenancy === "public") {
+    const ws = hostWeightSummary(h, meta);
+    const wVal = [
+      ws.anchorBadge,
+      ws.chipsHtml || `<span class="mut">全员均分（×1）</span>`,
+      `<span class="sm mut">· 本机历史用量独立统计，不与共有算力池互串</span>`,
+    ].filter(Boolean).join(" ");
+    kv.push(["成员权重", wVal]);
+  }
 
   // 2. 底层细节统一折进「细节」折叠（接入方式、平台、机主、防卡顿上限、实例号与速率余额）
   const detailKv = [];

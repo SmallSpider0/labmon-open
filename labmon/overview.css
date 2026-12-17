@@ -2226,6 +2226,11 @@ body.more-open { overflow: hidden; }
 .aform .rg-to input { margin-top: 3px; }
 .aform label.pop-ck { flex-direction: row; align-items: flex-start; gap: 6px; font-size: 12.5px; color: var(--fg); margin-top: 2px; }
 .aform label.pop-ck input { flex: none; margin-top: 3px; }
+.aform label.pl-lbl, .aform label.pl-row { flex-direction: row; align-items: center; gap: 8px; font-size: 13px; color: var(--fg); }
+.aform .pl-list .pl-row.mut .pl-lbl { color: var(--muted); }
+.ext-w-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 6px; }
+.ext-w-hd b { font-size: 12.5px; color: var(--fg); }
+.ext-w-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 6px; }
 .aform.acc-pop-form { grid-template-columns: minmax(0, 1fr); min-width: min(260px, 100%); }
 .aform.ext-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .ext-span { grid-column: 1 / -1; }

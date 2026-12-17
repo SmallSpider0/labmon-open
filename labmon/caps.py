@@ -104,6 +104,10 @@ class _HostTraits(_HostId, total=False):
     vram_quota_gb: float | None
     mps_vram_gb: float | None
     allow_shared_gpu: bool
+    all_users: bool
+    weight_pool: str | None
+    weight_pool_label: str | None
+    member_weights: dict[str, int | float]
     ephemeral: bool
     colab_pool: str | None
     personal_pool: str | None

@@ -144,7 +144,7 @@ def _returned_matches_shared(h: dict, pid: str, project: str | None, pool_map: d
     if not PJ._is_direct_borrow(h):
         return False
     actor = PJ._scope_actor(project) if project else None
-    if actor is not None and actor.role != "admin" and actor.name.lower() not in CF.host_users(h):
+    if actor is not None and actor.role != "admin" and not CF.host_allows_user(h, actor.name):
         return False
     bfor = set(bw.get("for") or ()) or None
     if bfor is not None and project and project not in bfor:

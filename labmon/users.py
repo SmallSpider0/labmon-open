@@ -42,7 +42,7 @@ from . import disk as DK
 from . import lease as LS
 from . import projects as PJ
 from . import store as DB
-from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
+from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
@@ -836,7 +836,7 @@ def accessible_ssh_hosts(who: Ident, *, hosts: list[dict] | None = None, pool_ma
             tier, tag, visible_pool = 1, "可用主机", None
         else:
             in_pool = hid in pool_host_ids or bool(hcaps.pool and hcaps.pool in u_pool_ids)
-            assigned = who_low in host_users(h)
+            assigned = host_allows_user(h, who.name)
             if not is_admin and not in_pool and not assigned:
                 continue
             visible_pool = hcaps.pool if (is_admin or (hcaps.pool and hcaps.pool in u_pool_ids)) else None
@@ -1282,7 +1282,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         ts = [_tok_view(h, r) for h, r in d["tokens"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
         setup_until = (u.get("setup") or {}).get("until")
         u_ident = Ident(name=k, role=u.get("role") or "user", scopes=frozenset(), via="", key="")
-        u_hosts = [str(h["id"]) for h in hs if not is_personal_host(h) and k.lower() in host_users(h)] if u.get("role") != "admin" else None
+        u_hosts = [str(h["id"]) for h in hs if not is_personal_host(h) and host_allows_user(h, k)] if u.get("role") != "admin" else None
         u_pools_map = PO.user_pools(u_ident, pm)
         root_prefixes: list[dict] = []
         if u.get("role") != "admin":
@@ -1329,7 +1329,8 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                     "root_prefixes": root_prefixes,
                     "projects": sorted(p for p, o in owners.items() if o == k),
                     "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
-    pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned"))}
+    pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned")),
+             **({"all_users": True} if is_public_standalone(h) and "*" in host_users(h) else {})}
             for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not is_personal_host(h)]
     active_ids = {str(h["id"]) for h in hs if h.get("id") and not h.get("returned")}
     pool_summary = {
@@ -1430,7 +1431,7 @@ def may_host(who: Ident, hid: str) -> bool:
         except ConfigError:
             return False
         return bool(p) and member(who, p["id"])
-    if any(str(h.get("id")) == str(hid) and who.name.lower() in host_users(h) for h in user_hosts()):
+    if any(str(h.get("id")) == str(hid) and host_allows_user(h, who.name) for h in user_hosts()):
         return True
     from . import ephemeral as EP
     eph = EP.active_agent_host(str(hid))
@@ -1472,10 +1473,9 @@ def access(who: Ident, snap: dict | None = None) -> Access:
     """普通用户的 Access（管理员不用它：调用方先看 role）。snap：全局快照（缺省现读），取他的项目有车道的主机；
     另并入其所属共有型算力池内的主机（供只读查看主机状态与队列）。"""
     from . import colabpool as CLP, pool as PO
-    me = who.name.lower()
     projects = set(visible_project_owners(who))
     configured = user_hosts()
-    allowed = {str(h["id"]) for h in configured if "id" in h and me in host_users(h)}
+    allowed = {str(h["id"]) for h in configured if "id" in h and host_allows_user(h, who.name)}
     pools = _visible_pools(who)
     pool_hosts = PO.user_pool_hosts(who, pools)
     mcp = CLP.user_pool_ids(who)
@@ -2823,7 +2823,9 @@ def _clean_room(st: dict, own_set: set[str], *, show_others: bool,
 
 
 def _clean_restricted_fields(nh: dict, own_set: set, *, admin: bool) -> None:
-    """裁剪成员和被共享管理员看到的工作盘、借用、续租与平台状态。"""
+    """裁剪成员和被共享管理员看到的工作盘、借用、续租、平台状态与公共固定机成员权重。"""
+    for _mk in ("all_users", "member_weights", "weight_pool", "weight_pool_label"):
+        nh.pop(_mk, None)
     if isinstance(nh.get("work_disk"), dict):
         nh["work_disk"] = _clean_work_disk(nh["work_disk"], own_set)
     if isinstance(nh.get("borrow"), dict):
@@ -3086,6 +3088,8 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
             nh["borrow"] = _clean_host_borrow(nh["borrow"], own_set, admin=True)
         if isinstance(nh.get("renew"), dict):
             nh["renew"] = dict(nh["renew"])
+        if isinstance(nh.get("member_weights"), dict):
+            nh["member_weights"] = dict(nh["member_weights"])
         if not isinstance(st, dict):
             return cast(HostView, nh)
         _clean_admin_status(nst, st, own_set, raw_run, raw_ext, exclude_projs)
@@ -4780,7 +4784,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     if users_dict:
         links = people_of(users_dict)
         out["accounts"] = [
-            {"name": k, "person": p if (p and not err) else None}
+            {"name": k, "person": p if (p and not err) else None, "role": (users_dict.get(k) or {}).get("role") or "user"}
             for k in sorted(users_dict, key=str.lower)
             for p, err in (links.get(k, (None, None)),)
         ]

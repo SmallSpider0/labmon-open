@@ -808,11 +808,36 @@ def host_defaults(h: dict) -> dict:
             raise ConfigError(f"主机 {hid} 的 {k} 要写 true 或 false，写的是 {h[k]!r}")
     if "owner" in h and h["owner"] is not None and (not isinstance(h["owner"], str) or not h["owner"].strip()):
         raise ConfigError(f"主机 {hid} 的 owner 要写非空账号名")
+    pub_sa = is_public_standalone({**h, "standalone": standalone})
+    raw_u = h.get("users")
+    has_star_user = isinstance(raw_u, list) and any(str(x).strip() == "*" for x in raw_u)
+    if has_star_user and is_personal_host({**h, "standalone": standalone}):
+        raise ConfigError(f"个人主机 {hid} 的 users 不能使用通配符 \"*\"")
+    raw_wp = h.get("weight_pool")
+    wp: str | None = None
+    if raw_wp is not None and raw_wp != "":
+        if not isinstance(raw_wp, str) or not raw_wp.strip():
+            raise ConfigError(f"主机 {hid} 的 weight_pool 要写非空算力池 ID")
+        if pub_sa:
+            wp = raw_wp.strip()
+    mw: dict[str, int | float] = {}
+    if pub_sa and h.get("member_weights") is not None:
+        mw = check_member_weights(h.get("member_weights"), f"主机 {hid}")
     urp = check_user_root_prefix(h.get("user_root_prefix"), f"主机 {hid} 的", allow_tilde=True)
     default_root = STANDALONE_DATA_ROOT if standalone else "/data/labmon"
     h = {"port": 22, "python": "python3", "data_root": default_root, **h}
     if urp is not None:
         h["user_root_prefix"] = urp
+    if has_star_user and pub_sa:
+        h["users"] = ["*"]
+    if wp:
+        h["weight_pool"] = wp
+    else:
+        h.pop("weight_pool", None)
+    if mw:
+        h["member_weights"] = mw
+    else:
+        h.pop("member_weights", None)
     h["id"] = hid
     h["transport"] = tr
     h["platform_kind"] = pk
@@ -1538,18 +1563,31 @@ def share_host(h: Mapping[str, Any] | None) -> bool:
 
 
 def host_users(h: Mapping[str, Any] | None) -> list[str]:
-    """主机清单里一台主机允许哪些普通用户用（主机项的 users = [...]，#167；外部机 owner 天然包含；管理员不用列）：账号名，小写去重；没写、写错类型的是空（只有管理员）。"""
+    """主机清单里一台主机允许哪些普通用户用（主机项的 users = [...]，#167/#1260；公共固定独立机允许 "*" 表示全组成员；外部机 owner 天然包含；管理员不用列）：账号名，小写去重；没写、写错类型的是空（只有管理员）。"""
     if not share_host(h):
         return []
     v = (h or {}).get("users")
     out = [str(x).strip().lower() for x in v if str(x).strip()] if isinstance(v, list) else []
+    if "*" in out:
+        if is_public_standalone(h):
+            return ["*"]
+        out = [x for x in out if x != "*"]
     owner = (h or {}).get("owner")
     if isinstance(owner, str) and owner.strip():
         out.append(owner.strip().lower())
     return list(dict.fromkeys(out))
 
 
-def is_public_standalone(h: dict | None) -> bool:
+def host_allows_user(h: Mapping[str, Any] | None, user: str | None) -> bool:
+    """判断账号 user 是否命中主机 h 的授权成员名单（含公共固定独立机 users = ["*"] 全组成员通配，唯一实现，#1260）。"""
+    low = str(user or "").strip().lower()
+    if not low:
+        return False
+    us = host_users(h)
+    return low in us or ("*" in us and is_public_standalone(h))
+
+
+def is_public_standalone(h: Mapping[str, Any] | None) -> bool:
     """判定是否为公共固定独立主机（唯一实现，#423/#481）：
     独立主机、非临时主机、非借用、非自动接入组员服务器，且 owner 留空（凡填了 owner 的独立机一律为个人独立主机）。
     配置态与 overview._host_entry() 快照态 100% 等价。"""
@@ -1558,12 +1596,43 @@ def is_public_standalone(h: dict | None) -> bool:
     return not host_owner(h)
 
 
+def host_weight_pool(h: Mapping[str, Any] | None) -> str | None:
+    """公共固定独立主机锚定的共有算力池 ID（唯一实现，#1260）；个人主机与非独立机返回 None。"""
+    if not h or not is_public_standalone(h):
+        return None
+    wp = h.get("weight_pool")
+    return wp.strip() if isinstance(wp, str) and wp.strip() else None
+
+
+def host_member_weights(h: Mapping[str, Any] | None, pool_map: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, int | float]:
+    """公共固定独立主机当前生效的按人成员权重 {账号: 权重}（唯一实现，#1260）：
+    - 仅对 is_public_standalone(h) 生效，个人机与非独立机返回 {}；
+    - 若配置了 weight_pool 且该共有池存在于 pool_map，实时读取 pool_map[wp]["member_weights"]；
+    - 否则回退读取本机 h["member_weights"]（自动兼容缺失/已删算力池）。"""
+    if not h or not is_public_standalone(h):
+        return {}
+    wp = host_weight_pool(h)
+    if wp and pool_map is not None:
+        pcfg = pool_map.get(wp)
+        if isinstance(pcfg, Mapping):
+            raw = pcfg.get("member_weights")
+            return dict(raw) if isinstance(raw, Mapping) else {}
+    raw_mw = h.get("member_weights")
+    if not isinstance(raw_mw, Mapping) or not raw_mw:
+        return {}
+    try:
+        return check_member_weights(dict(raw_mw), f"主机 {h.get('id', '?')}")
+    except ConfigError:
+        return {}
+
+
 @_hosts_edit
 def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = False) -> str:
-    """「人员与账号」里改一个普通用户能用哪些主机（#167/#479/#481）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
+    """「人员与账号」里改一个普通用户能用哪些主机（#167/#479/#481/#1260）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
     （去空了删掉这一行）。hosts 里不在主机清单的报错。
-    removing=False（常规公共主机分配）：禁止分配任何个人主机，且写回循环一律跳过 is_personal_host(rh)，防止管理员保存公共机分配时误删个人机主或共享授权；
-    removing=True（users.remove 删号清理）：照常清空 name 在所有主机（含他人共享的个人主机）中的 users 项。返回说明。"""
+    - 公共固定独立机配了 users = ["*"]（全组成员）时，单人分配与删号均保持 "*" 不变；
+    - removing=False（常规公共主机分配）：禁止分配任何个人主机，且写回循环一律跳过 is_personal_host(rh)，撤权时同步清理该机本机 member_weights 中的对应账号；
+    - removing=True（users.remove 删号清理）：清空 name 在所有主机（含他人共享个人机）中的 users 项，并同步清理公共固定机本机 member_weights 中的该账号。返回说明。"""
     p, low = hosts_file(), name.strip().lower()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     bl = _blocks(lines, "[[hosts]]")
@@ -1579,24 +1648,49 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
         priv = sorted(hid for hid in hosts if is_personal_host(raw.get(hid)))
         if priv:
             raise ConfigError(f"个人私有主机不能经账号主机分配修改（由机主独立管理共享）：{'、'.join(priv)}")
-    add, rm = [], []
+    add, rm, mw_rm = [], [], []
     for s, end, bid in reversed(bl):
         if not bid:
             continue
         rh = raw.get(bid, {})
         if not removing and is_personal_host(rh):
             continue
+        updates: dict = {}
         cur = [str(x) for x in rh.get("users") or []] if isinstance(rh.get("users"), list) else []
-        has = low in [x.strip().lower() for x in cur]
-        want = bid in hosts
-        if has == want:
+        cur_low = [x.strip().lower() for x in cur]
+        if "*" not in cur_low:
+            has = low in cur_low
+            want = bid in hosts
+            if has != want:
+                new = cur + [name] if want else [x for x in cur if x.strip().lower() != low]
+                (add if want else rm).append(bid)
+                updates["users"] = new or None
+        if isinstance(rh.get("member_weights"), dict) and (removing or bid in rm):
+            cur_mw = rh["member_weights"]
+            if any(str(k).strip().lower() == low for k in cur_mw):
+                kept: dict[str, int | float] = {}
+                for k, v in cur_mw.items():
+                    kl = str(k).strip().lower()
+                    if kl == low:
+                        continue
+                    nv = _norm_weight_val(v, f"主机 {bid} 中 {k} 的权重")
+                    if nv is not None:
+                        kept[kl] = nv
+                updates["member_weights"] = kept or None
+                mw_rm.append(bid)
+        if not updates:
             continue
-        new = cur + [name] if want else [x for x in cur if x.strip().lower() != low]
-        (add if want else rm).append(bid)
-        lines = lines[:s + 1] + _set_keys(lines[s + 1:end], {"users": new or None}) + lines[end:]
-    if not add and not rm:
+        body = lines[s + 1:end]
+        if "member_weights" in updates:
+            body = _strip_host_subtable(body, "member_weights")
+        lines = lines[:s + 1] + _set_keys(body, updates, p) + lines[end:]
+    if not add and not rm and not mw_rm:
         return f"{name} 能用的主机没有变"
-    what = "；".join(x for x in (f"能用 {'、'.join(sorted(add))}" if add else "", f"不再能用 {'、'.join(sorted(rm))}" if rm else "") if x)
+    what = "；".join(x for x in (
+        f"能用 {'、'.join(sorted(add))}" if add else "",
+        f"不再能用 {'、'.join(sorted(rm))}" if rm else "",
+        f"移除主机权重 {'、'.join(sorted(mw_rm))}" if mw_rm and not rm else "",
+    ) if x)
     _write_checked(p, "".join(lines), f"{by} 改了 {name} 能用的主机：{what}")
     return f"{name} {what}"
 
@@ -1608,15 +1702,8 @@ def _find_pool_block(lines: list[str], pid: str) -> list[tuple[int, int, str | N
             or _blocks(lines, f"[pools.'{pid}']"))
 
 
-def _strip_pool_subtable(block: list[str], pid: str, sub: str) -> list[str]:
-    """移除 [pools.<pid>] 块体内的 [pools.<pid>.<sub>] 子表（兼容引号写法），避免与顶层内联表冲突。"""
-    heads = {
-        f"[pools.{pid}.{sub}]",
-        f'[pools."{pid}".{sub}]',
-        f"[pools.'{pid}'.{sub}]",
-        f'[pools.{pid}."{sub}"]',
-        f'[pools."{pid}"."{sub}"]',
-    }
+def _strip_subtable(block: list[str], heads: set[str]) -> list[str]:
+    """移除块体内的指定子表头段，避免与顶层内联表冲突（pool 与 host 共用唯一实现）。"""
     out: list[str] = []
     skip = False
     for ln in block:
@@ -1631,6 +1718,26 @@ def _strip_pool_subtable(block: list[str], pid: str, sub: str) -> list[str]:
         if not skip:
             out.append(ln)
     return out
+
+
+def _strip_pool_subtable(block: list[str], pid: str, sub: str) -> list[str]:
+    """移除 [pools.<pid>] 块体内的 [pools.<pid>.<sub>] 子表（兼容引号写法），避免与顶层内联表冲突。"""
+    return _strip_subtable(block, {
+        f"[pools.{pid}.{sub}]",
+        f'[pools."{pid}".{sub}]',
+        f"[pools.'{pid}'.{sub}]",
+        f'[pools.{pid}."{sub}"]',
+        f'[pools."{pid}"."{sub}"]',
+    })
+
+
+def _strip_host_subtable(block: list[str], sub: str) -> list[str]:
+    """移除 [[hosts]] 块体内的 [hosts.<sub>] 子表（兼容引号写法），避免与顶层内联表冲突。"""
+    return _strip_subtable(block, {
+        f"[hosts.{sub}]",
+        f'[hosts."{sub}"]',
+        f"[hosts.'{sub}']",
+    })
 
 
 @_hosts_edit
@@ -2152,9 +2259,57 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
 
 
 @_hosts_edit
+def set_pool_member_weights(pid: str, member_weights: dict | None, *, by: str = "看板") -> dict:
+    """原子更新共有算力池 [pools.<pid>] 的 member_weights（供公共固定独立机锚定算力池双向联动写回共用，唯一实现，#1260）：
+    复用 check_member_weights 与 save_pool 同口径成员范围过滤；仅改 member_weights 键，不动池主机/成员/围栏等其他配置。
+    返回 {"pool", "changed"}。"""
+    from .users import _read as _read_users
+    pid = str(pid or "").strip()
+    if not pid:
+        raise ConfigError("请指定要更新权重的算力池 ID")
+    p = hosts_file()
+    if not p.exists():
+        raise ConfigError(f"找不到算力池 {pid}")
+    raw = _read_toml(p)
+    raw_pools = raw.get("pools")
+    if not isinstance(raw_pools, dict) or pid not in raw_pools:
+        raise ConfigError(f"找不到算力池 {pid}")
+    checked_mw = check_member_weights(member_weights, f"算力池 {pid}")
+    users_map = _read_users().get("users") or {}
+    if users_map:
+        all_accts = {k.lower() for k in users_map}
+        admin_accts = {k.lower() for k, u in users_map.items() if u.get("role") == "admin"}
+        raw_m = (raw_pools.get(pid) or {}).get("members") or []
+        norm_m = [str(x).strip().lower() for x in raw_m if str(x).strip()] if isinstance(raw_m, list) else []
+        allowed_weight_users = all_accts if "*" in norm_m else (set(norm_m) | admin_accts)
+        norm_mw = {k: v for k, v in checked_mw.items() if k in allowed_weight_users} or None
+    else:
+        norm_mw = checked_mw or None
+    old_text = p.read_text(encoding="utf-8")
+    lines = old_text.splitlines(keepends=True)
+    bl = _find_pool_block(lines, pid)
+    if not bl:
+        raise ConfigError(f"{p} 里的算力池 {pid} 写成了内联表，请改写成 [pools.{pid}] 段后再编辑权重")
+    s, end, _ = bl[0]
+    body = _strip_pool_subtable(lines[s + 1:end], pid, "member_weights")
+    new_lines = lines[:s + 1] + _set_keys(body, {"member_weights": norm_mw}, p) + lines[end:]
+    new_text = "".join(new_lines)
+    parsed = _check_pools_toml(new_text)
+    saved = pools(parsed)[pid]
+    if new_text == old_text:
+        return {"pool": saved, "changed": False}
+    mw_saved = saved.get("member_weights") or {}
+    mw_txt = "、".join(f"{k}×{v:g}" for k, v in sorted(mw_saved.items())) if mw_saved else "全员均分"
+    why = f"{by} 同步更新共有算力池「{saved['label']}」（{saved['host_id']}）成员权重：{mw_txt}"
+    _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
+    return {"pool": saved, "changed": True}
+
+
+@_hosts_edit
 def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict | None = None) -> str:
-    """管理员删除共有型算力池 [pools.<id>]（#240，唯一落盘入口）：
-    默认拦截共享队列里还有清单的算力池；force=True 时移除段落（不中断已在主机上运行的任务）。"""
+    """管理员删除共有型算力池 [pools.<id>]（#240/#1260，唯一落盘入口）：
+    默认拦截共享队列里还有清单的算力池；force=True 时移除段落（不中断已在主机上运行的任务）；
+    同时自动解除所有 weight_pool == pid 的公共固定独立机锚定，并把原池非空 member_weights 保留为本机独立权重，防配置损坏或权重突失。"""
     from .pool import pool_activity
     pid = str(pid or "").strip()
     if not pid:
@@ -2182,13 +2337,37 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
     while s > 0 and not lines[s - 1].strip():
         s -= 1
     sep = ["\n"] if s > 0 and end < len(lines) and lines[end].strip() else []
-    new_text = "".join(lines[:s] + sep + lines[end:])
+    lines = lines[:s] + sep + lines[end:]
+    # 同步解除锚定本池的公共固定独立机（#1260），保留删除前生效的非空成员权重为本机独立权重
+    raw_hosts = {str(h.get("id")): h for h in (raw.get("hosts") or []) if isinstance(h, dict) and h.get("id")}
+    pool_mw = dict((pcfg or {}).get("member_weights") or {})
+    unanchored: list[str] = []
+    for hs, hend, hid in reversed(_blocks(lines, "[[hosts]]")):
+        if not hid:
+            continue
+        rh = raw_hosts.get(hid)
+        if not rh or str(rh.get("weight_pool") or "").strip() != pid:
+            continue
+        upd: dict = {"weight_pool": None}
+        if is_public_standalone(rh) and pool_mw and not rh.get("member_weights"):
+            upd["member_weights"] = pool_mw
+        body = lines[hs + 1:hend]
+        if "member_weights" in upd:
+            body = _strip_host_subtable(body, "member_weights")
+        lines = lines[:hs + 1] + _set_keys(body, upd, p) + lines[hend:]
+        unanchored.append(hid)
+    unanchored.sort()
+    new_text = "".join(lines)
     label = (pcfg or {}).get("label") or pid
     phid = (pcfg or {}).get("host_id") or (POOL if pid == POOL else f"{POOL_PREFIX}{pid}")
     why = f"{by} 删除了共有算力池「{label}」（{phid}）" + ("（强制）" if force and act["lists"] else "")
     _write_checked(p, new_text, why, {"host": None, "hosts": None}, check=_check_pools_toml)
     tail = (f"（在跑的任务不受中断、照常跑完；池里残留的清单可用 labmon worker rm {phid} ROOT JOBS 清理）" if act["lists"] else "")
-    return f"已删除算力池「{label}」（{phid}）{tail}"
+    anchor_note = (
+        f"；已解除 {'、'.join(unanchored)} 的权重锚定" + ("并保留原权重为本机独立权重" if pool_mw else "")
+        if unanchored else ""
+    )
+    return f"已删除算力池「{label}」（{phid}）{tail}{anchor_note}"
 
 
 def pools(data: dict | None = None) -> dict[str, dict]:
@@ -2752,7 +2931,10 @@ def edit_host(hid: str, updates: dict, why: str) -> Path:
     for s, end, bid in _blocks(lines, "[[hosts]]"):
         if bid != hid:
             continue
-        block = _set_keys(lines[s + 1:end], updates, p)
+        body = lines[s + 1:end]
+        if "member_weights" in updates:
+            body = _strip_host_subtable(body, "member_weights")
+        block = _set_keys(body, updates, p)
         return _write_checked(p, "".join(lines[:s + 1] + block + lines[end:]), why, {"host": hid, "hosts": None}, check=_check_hosts_toml)
     raise ConfigError(f"主机清单里没有主机 {hid}")
 
