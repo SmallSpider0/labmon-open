@@ -218,6 +218,135 @@ class CollectTest(Tmp, SmallTest):
         self.assertEqual(a, [])
 
 
+class IdleProgressTest(Tmp, SmallTest):
+    def setUp(self):
+        super().setUp()
+        self.state = {"progress": {}, "segments": {}}
+        self.now = 1800000000
+        self.job = dict(lane="l", id="a", hold=False, start_ts=self.now - 3600, status="running")
+
+    def sample(self, step, dt=0, total=100):
+        self.job.update(progress=[step, total], log_mtime=self.now + dt)
+        C._progress_samples(self.state["progress"], self.state["segments"], self.job, self.now + dt)
+
+    def idle(self, dt=0, *, multi=False, extra=(), skew=None, status_only=False):
+        t = self.now + dt
+        cfg = {"id": "p", "hosts": [{"id": "h", "checks": []}], "alerts": {"gpu_idle_util": 5, "gpu_idle_min": 15}}
+        cards = ["G0", "G1", "G2"] if multi else ["G0"]
+        hd = dict(id="h", label="h", ok=True, gpus=[dict(index=i, uuid=u) for i, u in enumerate(cards)])
+        jobs = [self.job, *extra]
+        snap = dict(hosts=[hd], lanes=[dict(id="l", label="l", host="h", unfinished=len(jobs))], jobs=jobs, alerts=[])
+        hist = [dict(t=t-i, host="h", ok=True, busy=[0] * len(cards)) for i in range(0, 901, 60)][::-1]
+        running = [dict(project="p", name=j["id"], t0=j["start_ts"], gpus=cards[:2] if j is self.job else cards[2:]) for j in jobs]
+        glob = {"hosts": [{"id": "h", "status": {"running": running}}]} if multi else {}
+        if skew is not None:
+            entry = {"id": "h", "status": {"running": running, "t": t + skew}}
+            if not status_only:
+                entry["clock_skew"] = skew
+                entry["status"]["t"] -= 30  # worker 心跳可能早于采集，不能把心跳延迟算进偏差
+            entry["status"]["t"] -= 45
+            glob = {"generated": t - 45, "hosts": [entry]}
+        C._host_alerts(cfg, snap, self.state, hist, glob, t)
+        return [a["key"] for a in snap["alerts"] if a["key"].startswith("gpu_idle:")]
+
+    def test_remote_step_window(self):
+        for skew in (-120, 120):
+            for multi in (False, True):
+                for status_only in (False, True):
+                    with self.subTest(skew=skew, multi=multi, status_only=status_only):
+                        self.state = {"progress": {}, "segments": {}}
+                        for dt, step in ((-240, 1), (0, 2)):
+                            host_t = self.now + dt + skew
+                            cur = dict(name="a", alive=True, t0=self.now - 3600 + skew,
+                                       progress_line=f"PROGRESS {step}/100", log_mtime=host_t)
+                            _, jobs = C.parse_gpu_queue({"jobs": [{"name": "a"}], "current": [cur]}, self.now + dt)
+                            self.job = dict(jobs[0], lane="l", hold=False)
+                            C._progress_samples(self.state["progress"], self.state["segments"], self.job, host_t)
+                        self.assertEqual(self.state["segments"]["l/a"]["last_ts"], self.now + skew)
+                        for dt in (0, 899, 900):
+                            keys = self.idle(dt, multi=multi, skew=skew, status_only=status_only)
+                            self.assertEqual(bool(keys), dt == 900, dt)
+
+    def test_log_age_and_pause_follow_execution_host(self):
+        from labmon import api
+        for skew in (-120, 120):
+            job = dict(self.job, host="away", start_ts=self.now - 3600 + skew, log_mtime=self.now - 300 + skew,
+                       last_line="step", suspended=True)
+            glob = {"hosts": [{"id": "away", "clock_skew": skew}, {"id": "home", "clock_skew": -skew}]}
+            out = api.Out()
+            api._status_jobs(out, "p", {"jobs": [job]}, {"l": {"host": "home"}}, self.now, glob, None)
+            self.assertIn("日志 5 分钟前", "".join(out.o))
+            sr = C._suspend_track({}, "l/a", job, self.now, skew=skew)
+            self.assertEqual(sr["s"], 300)
+            self.assertEqual(sr["t"], self.now)
+
+    def test_progress_history_cooldown_uses_execution_clock(self):
+        for skew in (-120, 120):
+            end = self.now + skew
+            job = dict(self.job, host="away", start_ts=end - 3600, end_ts=end, actual_min=60, status="done")
+            for dt in (0, 1):
+                work = {"segs": {}, "wst": {"away": {"clock_skew": skew}}}
+                C._record_prog_hist(job, "l/a", "l", "车道", work, self.now + C.SKEW_ALERT_COOLDOWN_S + dt, True)
+                self.assertEqual(bool(work.get("skew_alerts")), dt == 0)
+
+    def test_step_expires_even_with_repeated_lines(self):
+        initial = self.idle()
+        self.assertTrue(initial)
+        self.sample(7, -240)
+        self.sample(7, -120)
+        self.assertEqual(self.idle(), initial)
+        self.sample(8)
+        self.assertFalse(self.idle())
+        self.sample(8, 899)
+        self.assertEqual(self.state["segments"]["l/a"]["last_ts"], self.now)
+        self.job.pop("progress")
+        self.assertFalse(self.idle(899))
+        stalled = self.idle(900)
+        self.assertTrue(stalled)
+        self.assertNotEqual(stalled, initial)
+
+    def test_segment_and_run_boundaries(self):
+        self.sample(0, -240)
+        self.sample(1)
+        self.assertFalse(self.idle())
+        self.sample(2, 10, total=200)
+        self.assertTrue(self.idle(10))
+        self.sample(3, 20, total=200)
+        self.assertFalse(self.idle(20))
+        self.sample(1, 30, total=200)
+        self.assertTrue(self.idle(30))
+        self.sample(2, 40, total=200)
+        self.assertTrue(self.idle(39))
+        self.assertFalse(self.idle(40))
+        self.job["start_ts"] = self.now + 41
+        self.sample(9, 50)
+        self.assertTrue(self.idle(50))
+
+    def test_no_false_step_from_backfill_or_missing_start(self):
+        self.sample(1, -240)
+        self.job["progress_backfilled"] = True
+        self.sample(2)
+        self.assertTrue(self.idle())
+        self.job.pop("progress_backfilled")
+        self.sample(3, 60)
+        self.assertFalse(self.idle(60))
+        self.job["start_ts"] = None
+        self.assertTrue(self.idle(60))
+
+    def test_progress_is_scoped_to_gpu_job(self):
+        self.sample(1, -240)
+        self.sample(2)
+        other = dict(self.job, id="b", progress=None)
+        self.assertTrue(self.idle(extra=[other]))
+        keys = self.idle(multi=True, extra=[other])
+        self.assertEqual(len(keys), 1)
+        self.assertIn(":b:", keys[0])
+        self.assertEqual(len(self.idle(900, multi=True, extra=[other])), 2)
+        self.assertFalse(self.idle(extra=[dict(other, gpu_n=0)]))
+        self.job["gpu_n"] = 0
+        self.assertTrue(self.idle())
+
+
 class UsageTest(Tmp, MediumTest):
     def test_gpu_mine(self):
         """本项目近 24 小时的平均利用率：跑完的取用量记录的 u、在跑的取 use.util_mean，按 卡数 × 落在窗口里的秒数 加权；别的项目、窗口外、没有 u 的不算。"""

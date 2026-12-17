@@ -832,7 +832,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <thead><tr><th>告警</th><th>给谁</th><th>意思</th><th>该怎么办</th></tr></thead>
       <tbody>
         <tr><td><code>failed:</code></td><td>会话</td><td>任务失败或被终止</td><td>看日志末尾，修好后用 <code>labmon queue retry</code> 重跑。</td></tr>
-        <tr><td><code>gpu_idle:</code></td><td>会话 / 临时实例两边</td><td>任务需要 GPU，绑定的卡却持续低载。多卡任务按整组判断。</td><td>查数据加载、依赖和日志。临时实例不用就及时释放。</td></tr>
+        <tr><td><code>gpu_idle:</code></td><td>会话 / 临时实例两边</td><td>常驻机持续低载且窗口内无步进。多卡按任务整组判，计费机有步进也报。</td><td>查日志和依赖。有步进时查 CPU 回退或 I/O 等待，闲置实例及时释放。</td></tr>
         <tr><td><code>host_down:</code></td><td>你 / 两边</td><td>常驻主机<a href="#a-down">掉线</a>，或临时主机失联且任务中断。</td><td>查网络和租期。临时实例先核对运行状态，避免重复提交。</td></tr>
         <tr><td><code>lock_dead:</code></td><td>会话</td><td>车道还有任务，队列进程不在</td><td>多半是容器重启；看记录页有没有“拉起”，没有就 <code>labmon worker start</code></td></tr>
         <tr><td><code>dep:</code></td><td>会话</td><td>队首的依赖等不来：等的失败了、找不到、成环</td><td>重跑被等的、改对名字、改清单顺序或删 <code>after=</code></td></tr>
@@ -1897,7 +1897,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="330" y="104">· 供给离线 3m 自动冻结与推送</text>
           <text class="s" x="330" y="124">· 预换 25h 单机单项目临时令牌</text>
           <text class="s" x="330" y="144">· 24h 琥珀参考线与 22h 提醒</text>
-          <text class="s" x="330" y="164">· 按 CU 费率提醒空转与拆账</text>
+          <text class="s" x="330" y="164">· CU 拆账与空转提醒（有进度也报）</text>
           <text class="s" x="330" y="184">· 交付确认 / 抢救窗与释卡确权</text>
           <text class="s" x="330" y="204">· 汇总近期成员用量与趋势</text>
 

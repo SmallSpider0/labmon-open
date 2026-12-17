@@ -32,7 +32,7 @@
 
 ## 车道与队首
 
-- `gpu_idle:<主机>:…`：检查车道或多卡任务是否因暂停、依赖、死锁或无任务空置。**按 CU/hr 计费的 Colab 临时实例**会按费率收紧空转窗口并同步推给用户（`PHASE postprocess` 豁免细则见 [colab.md](colab.md)）；确认卡住或无需继续时，核对产物落盘位置（容器本地盘需先同步 Drive）后立即 `labmon colab stop -s <会话>` 止损。
+- `gpu_idle:<主机>:…`：常驻机查停滞和依赖。多卡按任务整组判，窗口内同段 `PROGRESS` 步数增加可免报，首采或重复刷行不算。**按 CU/hr 计费的 Colab 临时实例**按费率收紧窗口并同步推给用户，有步进也报，先查 CPU 回退或 I/O 等待（`PHASE postprocess` 豁免细则见 [colab.md](colab.md)）；确认卡住或无需继续时，核对产物落盘位置（容器本地盘需先同步 Drive）后立即 `labmon colab stop -s <会话>` 止损。
 - `lock_dead:<车道>:…`：worker 进程丢失（常为容器重启）。查 `labmon records --host <主机>`，按需执行 `labmon worker start <主机>` 拉起。
 - `cpu:<车道>`：队首受 CPU 配额阻塞。提示“记账比实测多”时等回收；真不够则调小 `cpus=` 或换机，严禁填 `cpus=0`。
 - `dep:<车道>:…`：前置失败则修好后 `labmon queue retry`；成环或写错则修 `after=`。
