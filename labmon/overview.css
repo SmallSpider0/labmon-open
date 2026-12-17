@@ -904,8 +904,9 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .grab-edit-adv-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
 .grab-edit-note { display: flex; flex-direction: column; gap: 4px; }
 .grab-edit-note input.fld-in { width: 100%; }
-.grab-edit-poll { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 6px; border-top: 1px dashed var(--line); }
-.grab-edit-poll .ao-in { width: 64px; }
+.grab-edit-poll { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
+.grab-edit-poll-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.grab-edit-poll .ao-in { width: 84px; }
 .grab-edit-acts { gap: 6px; align-items: center; flex-wrap: wrap; }
 .grab-att-sec { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
 /* 平台操作确认的分层（#14，riskSay、riskNeed、riskMore）：一句结论 → 要勾才动的风险（琥珀框）→ 折起来的细节 */
@@ -1577,7 +1578,7 @@ svg text { font-size: 11px; fill: var(--muted); }
 .rhy .tk { height: 9px; border-bottom: 1px solid var(--line); background: repeating-linear-gradient(90deg, var(--accent) 0 2px, transparent 2px var(--st)) 0 100% / 100% 7px repeat-x; }
 .rhy .tk.r { background: repeating-linear-gradient(90deg, var(--muted) 0 2px, transparent 2px var(--st)) 0 100% / 100% 5px repeat-x; }
 .rhy .ax { grid-column: 2; display: flex; justify-content: space-between; }
-/* 全站唯一共用可拖动时间轴组件（common.js: renderAxisSlider / bindAxisSlider，#1241）：零盒套盒、细轨道 + 高亮段 + 圆形可拖端点；专属根类 .ax-ctl 不污染 .rhy .ax */
+/* 全站唯一共用可拖动时间轴组件（common.js: renderAxisSlider / bindAxisSlider，single 单端点 + points 多节点）：零盒套盒、细轨道 + 高亮段 + 圆形可拖端点；专属根类 .ax-ctl 不污染 .rhy .ax */
 .ax-ctl { display: flex; flex-direction: column; gap: 4px; width: 100%; min-width: 0; margin: 2px 0 8px; }
 .ax-hd { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .ax-lbl { font-size: 12px; font-weight: 550; color: var(--fg); }
@@ -1592,7 +1593,6 @@ svg text { font-size: 11px; fill: var(--muted); }
 .ax-thumb::after { content: ""; position: absolute; inset: -9px; border-radius: 50%; }
 .ax-thumb:hover:not(:disabled) { transform: translate(-50%, -50%) scale(1.12); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent), 0 1px 4px rgba(0, 0, 0, .22); }
 .ax-thumb:focus-visible { outline: none; transform: translate(-50%, -50%) scale(1.12); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 26%, transparent), 0 1px 4px rgba(0, 0, 0, .22); z-index: 5; }
-.ax-thumb.is-top { z-index: 4; }
 .ax-thumb.is-dragging { cursor: grabbing; transform: translate(-50%, -50%) scale(1.16); box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 24%, transparent), 0 2px 6px rgba(0, 0, 0, .26); z-index: 6; }
 .ax-thumb:disabled { cursor: default; border-color: var(--faint); background: var(--soft); box-shadow: none; }
 .ax-ctl.is-dis .ax-fill { background: var(--faint); }
@@ -1634,7 +1634,8 @@ svg text { font-size: 11px; fill: var(--muted); }
 .ax-pt.is-edge-r .ax-pt-sub { left: auto; right: -4px; transform: translateX(0); }
 .ax-pt.is-dragging .ax-pt-sub, .ax-pt:hover .ax-pt-sub { color: var(--fg); }
 body.axis-dragging, body.axis-dragging * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
-.colab-grab-axis { margin: 8px 0 10px; }
+.grab-axis { margin: 8px 0 4px; }
+.grab-axis-note { margin: 0 0 8px; }
 @media (max-width: 480px) {
   .ax-wrap { padding: 0 8px; }
   .ax-ticks { margin: 0 8px; }
@@ -2882,7 +2883,7 @@ body.more-open { overflow: hidden; }
 .colab-grab-task-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .colab-grab-task-note { overflow-wrap: anywhere; }
 .colab-grab-task-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.colab-grab-cfg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: start; margin-top: 6px; }
+.colab-grab-cfg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; margin-top: 6px; }
 .colab-grab-hist { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .colab-grab-hist-row { padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); display: flex; flex-direction: column; gap: 2px; }
 .colab-grab-hist-top { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
@@ -3113,8 +3114,8 @@ body.more-open { overflow: hidden; }
   .colab-pool-card .pres-val { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.3; }
   .colab-solo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .colab-solo-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
-  .colab-adv-num-grid, .colab-grab-cfg { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .colab-adv-num-grid > .colab-num-field:last-child, .colab-grab-cfg > .colab-num-field:last-child { grid-column: 1 / -1; }
+  .colab-adv-num-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .colab-adv-num-grid > .colab-num-field:last-child { grid-column: 1 / -1; }
   .colab-toggle-grid { grid-template-columns: minmax(0, 1fr); }
   .colab-pool-card .pres-hd { flex-wrap: wrap; row-gap: 4px; }
   .colab-sync-btn { margin-left: 0; }

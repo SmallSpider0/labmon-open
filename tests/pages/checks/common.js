@@ -1951,19 +1951,16 @@ function registerSvgAndFilterMenu(ctx) {
     ok(keepRes.afterEv.pending === true && keepRes.afterEv.tlCalls === 0, "展开 tlhost 时 loadEvents 回调应置 PENDING 暂缓重绘：" + JSON.stringify(keepRes.afterEv));
     ok(keepRes.afterClose.fmenu === null && keepRes.afterClose.pending === false && keepRes.afterClose.rerCalls === 1, "关闭菜单后应消化 PENDING 补绘：" + JSON.stringify(keepRes.afterClose));
   });
-  t("common", "#1241 全站唯一可拖动时间轴组件（axisScaleToPct/axisPctToScale/renderAxisSlider range & points）", () => {
+  t("common", "#1254 全站唯一可拖动时间轴组件（single 单端点 + points 多节点 + 共用抢卡间隔工具）", () => {
     const C = ovCtx(OV, RR);
     const r = run(C, `(() => {
-      const stops = [30, 60, 120, 300, 600, 1800, 3600];
+      const stops = GRAB_INTERVAL_STOPS;
       const pcts = stops.map(v => axisScaleToPct(v, stops));
       const back = pcts.map(p => Math.round(axisPctToScale(p, stops)));
       const mid45 = axisScaleToPct(45, stops);
       const back45 = Math.round(axisPctToScale(mid45, stops));
-      const hRange = renderAxisSlider({
-        kind: "demo-r", id: "demo-r", mode: "range", stops, lo: 30, hi: 300,
-        loLabel: "最小间隔", hiLabel: "最大间隔", loText: axisFmtSec(30), hiText: axisFmtSec(300),
-        headerLeft: "巡检随机间隔", headerRight: "30 秒 — 5 分",
-        ticks: stops.map(v => ({val: v, label: axisFmtSec(v)})),
+      const hSingle = renderGrabIntervalAxis({
+        kind: "demo-s", id: "demo-s", val: 30, headerLeft: "固定巡检间隔",
       });
       const hPts = renderAxisSlider({
         kind: "demo-p", id: "demo-p", mode: "points", stops: [1000, 2000], nowVal: 1400, allowAdd: true,
@@ -1974,20 +1971,32 @@ function registerSvgAndFilterMenu(ctx) {
         ],
       });
       return {
-        pcts, back, mid45, back45, hRange, hPts,
-        fmt: [axisFmtSec(30), axisFmtSec(60), axisFmtSec(90), axisFmtSec(300), axisSecToMinStr(30), axisSecToMinStr(300)],
+        pcts, back, mid45, back45, hSingle, hPts,
+        fmt: [axisFmtSec(15), axisFmtSec(30), axisFmtSec(60), axisFmtSec(90), axisFmtSec(300)],
+        norm: [
+          grabIntervalNormSec({interval_s: 45}, 30),
+          grabIntervalNormSec({min_s: 20}, 30),
+          grabIntervalNormSec({min_min: 2}, 30),
+          grabIntervalNormSec({min_s: 5}, 30),
+          grabIntervalNormSec({}, 60),
+        ],
+        parse: [grabIntervalParseSec("15"), grabIntervalParseSec("3600"), Number.isNaN(grabIntervalParseSec("14")), Number.isNaN(grabIntervalParseSec("15.5"))],
       };
     })()`);
-    ok(r.back.join(",") === "30,60,120,300,600,1800,3600", "非线性刻度映射与反映射必须严格互逆：" + r.back.join(","));
-    ok(Math.abs(r.pcts[1] - 100 / 6) < 0.01 && Math.abs(r.pcts[3] - 50) < 0.01, "主刻度应等距排布：" + JSON.stringify(r.pcts));
-    ok(r.back45 === 45 && Math.abs(r.mid45 - 100 / 12) < 0.01, "段内线性插值 45 秒应精确互逆：" + r.mid45 + "/" + r.back45);
-    ok(r.fmt.join("|") === "30 秒|1 分|1 分 30 秒|5 分|0.5|5", "时长格式化与分钟串转换应准确：" + r.fmt.join("|"));
-    ctx.clean(r.hRange, "#1241 range 时间轴渲染");
-    ctx.clean(r.hPts, "#1241 points 时间轴渲染");
-    has(r.hRange, 'class="ax-ctl ax-range"');
+    ok(r.back.join(",") === "15,30,60,300,900,3600", "非线性刻度映射与反映射必须严格互逆：" + r.back.join(","));
+    ok(Math.abs(r.pcts[1] - 20) < 0.01 && Math.abs(r.pcts[2] - 40) < 0.01, "主刻度应等距排布：" + JSON.stringify(r.pcts));
+    ok(r.back45 === 45 && Math.abs(r.mid45 - 30) < 0.01, "段内线性插值 45 秒应精确互逆：" + r.mid45 + "/" + r.back45);
+    ok(r.fmt.join("|") === "15 秒|30 秒|1 分钟|1 分 30 秒|5 分钟", "时长格式化应与后端同口径：" + r.fmt.join("|"));
+    ok(r.norm.join(",") === "45,20,120,15,60", "历史兼容归一化与下限钳位应准确：" + r.norm.join(","));
+    ok(r.parse.join(",") === "15,3600,true,true", "整数秒解析 15/3600 通过、14/小数拒收：" + r.parse.join(","));
+    ctx.clean(r.hSingle, "#1254 single 时间轴渲染");
+    ctx.clean(r.hPts, "#1254 points 时间轴渲染");
+    has(r.hSingle, 'class="ax-ctl ax-single grab-axis"');
+    has(r.hSingle, 'data-ax-thumb="val"');
+    ok(!r.hSingle.includes('data-ax-thumb="lo"') && !r.hSingle.includes('data-ax-thumb="hi"'), "双端点 range 分支应已彻底清理");
+    has(r.hSingle, 'role="slider"'); has(r.hSingle, 'aria-valuetext="30 秒"');
+    has(r.hSingle, 'data-ax-fill');
     has(r.hPts, 'class="ax-ctl ax-points"');
-    has(r.hRange, 'role="slider"'); has(r.hRange, 'aria-valuetext="30 秒"'); has(r.hRange, 'aria-valuetext="5 分"');
-    has(r.hRange, "30 秒 — 5 分"); has(r.hRange, 'data-ax-fill');
     has(r.hPts, 'data-ax-now'); has(r.hPts, "is-gone"); has(r.hPts, "can-add");
     has(r.hPts, "has-hi", "近距离多节点应开启 2 级错层防叠字");
     has(r.hPts, "ax-pt-hi", "近距离次节点应错高到上层");

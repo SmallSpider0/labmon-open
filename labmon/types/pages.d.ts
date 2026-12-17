@@ -191,11 +191,16 @@ declare global {
   function colabDriveOauthPickFile(file: File): void;
   function colabDriveOauthAdminBar(): string;
   function axisFmtSec(s: number): string;
-  function axisSecToMinStr(s: number): string;
+  function grabIntervalSnapSec(raw: number): number;
+  function grabIntervalStepSec(val: number, dir: number, big: boolean): number;
+  function grabIntervalNormSec(settings: any, fallbackS?: number): number;
+  function grabIntervalParseSec(raw: any): number;
   function axisScaleToPct(val: number, stops: readonly number[]): number;
   function axisPctToScale(pct: number, stops: readonly number[], snap?: number | ((v: number) => number)): number;
   function axisStepVal(val: number, dir: number, stops: readonly number[], step?: number | ((v: number, d: number, big: boolean, key?: string) => number), big?: boolean, key?: string): number;
   function renderAxisSlider(opts: Record<string, any>): string;
+  function renderGrabIntervalAxis(opts: Record<string, any>): string;
+  function syncAxisSingle(root: Element | null | undefined, val: number, stops?: readonly number[], formatVal?: (v: number) => string): void;
   function bindAxisSlider(kind: string, handler: Record<string, any>): void;
   function canControlPoolJob(item: any, pool?: any): boolean;
   function canReadPoolJobLog(item: any): boolean;

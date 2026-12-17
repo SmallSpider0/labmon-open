@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import copy
+import math
 import random
 import secrets
 from collections.abc import Container, Mapping, Sequence
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from . import caps as CAP
 from . import config as C
@@ -24,13 +25,13 @@ from .util import now as board_now
 STATE_FILE = "grab.json"
 SCHEMA_VERSION = 1
 
+MIN_INTERVAL_S = 15
+MAX_INTERVAL_S = 3600
+DEFAULT_INTERVAL_S = 60
 DEFAULT_SETTINGS: dict[str, int | None] = {
-    "min_min": 1,
-    "max_min": 5,
+    "interval_s": DEFAULT_INTERVAL_S,
     "default_wait_h": 48,
 }
-MIN_INTERVAL_MIN = 1
-MAX_INTERVAL_MIN = 60
 MIN_WAIT_H = 1
 MAX_WAIT_H = 720
 MIN_PRIORITY = 0
@@ -48,6 +49,31 @@ ACTIVE_EXEC_STATUSES = frozenset({"running", "submitting", "handoff", "retiring"
 ATTENTION_STATUSES = frozenset({"needs_reconcile", "cleanup_failed", "tripped"})
 NO_CANCEL_STATUSES = frozenset({"submitting", "handoff", "retiring", "needs_reconcile", "cleanup_failed"})
 RESERVED_STATUSES = frozenset({"running", "submitting", "handoff", "retiring", "needs_reconcile", "cleanup_failed"})
+
+_GRAB_WAKE_HOOK: Callable[[], None] | None = None
+
+
+def set_grab_wake_hook(fn: Callable[[], None] | None) -> None:
+    """由 serve.py 注册全站唯一抢卡到期唤醒回调（SCM 目标池与 Colab 池共用，#1254）。"""
+    global _GRAB_WAKE_HOOK
+    _GRAB_WAKE_HOOK = fn
+
+
+def clear_grab_wake_hook(fn: Callable[[], None] | None = None) -> None:
+    """清理已注册的抢卡到期唤醒回调（仅当匹配或 fn 为 None 时清理）。"""
+    global _GRAB_WAKE_HOOK
+    if fn is None or _GRAB_WAKE_HOOK is fn:
+        _GRAB_WAKE_HOOK = None
+
+
+def notify_grab_wake() -> None:
+    """抢卡任务或巡检间隔变化后立即唤醒独立抢卡调度器重算等待时长。"""
+    fn = _GRAB_WAKE_HOOK
+    if fn is not None:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001 — 唤醒回调异常绝不影响主流程
+            pass
 
 
 class GrabError(P.PlatformError):
@@ -235,11 +261,9 @@ def _normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     st["settings_rev"] = int(raw.get("settings_rev") or 0)
     raw_set = raw.get("settings")
     if isinstance(raw_set, dict):
-        st["settings"] = {
-            "min_min": int(raw_set.get("min_min") or DEFAULT_SETTINGS["min_min"]),
-            "max_min": int(raw_set.get("max_min") or DEFAULT_SETTINGS["max_min"]),
-            "default_wait_h": raw_set.get("default_wait_h", DEFAULT_SETTINGS["default_wait_h"]),
-        }
+        st["settings"] = normalize_grab_settings(
+            raw_set, default_interval_s=DEFAULT_INTERVAL_S, default_wait_h=DEFAULT_SETTINGS["default_wait_h"],
+        )
     st["lease_owner"] = raw.get("lease_owner")
     st["next_check_at"] = raw.get("next_check_at")
     st["last_check"] = raw.get("last_check") if isinstance(raw.get("last_check"), dict) else None
@@ -340,30 +364,125 @@ def _parse_rev_strict(val: object, name: str = "版本号 rev", *, required: boo
     return n
 
 
-def validate_settings(raw: dict[str, Any], current: dict[str, Any] | None = None) -> dict[str, int | None]:
-    """校验巡检随机区间与默认守候时长（1 <= min_min <= max_min <= 60；default_wait_h 为 0/None 或 1..720）。"""
-    cur = dict(DEFAULT_SETTINGS if current is None else current)
-    min_min = _parse_int_strict(raw["min_min"], "最短巡检间隔（分钟）", MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) if "min_min" in raw else int(cur["min_min"])
-    max_min = _parse_int_strict(raw["max_min"], "最长巡检间隔（分钟）", MIN_INTERVAL_MIN, MAX_INTERVAL_MIN) if "max_min" in raw else int(cur["max_min"])
-    if min_min > max_min:
-        raise GrabError(f"最短巡检间隔（{min_min} 分钟）不能大于最长巡检间隔（{max_min} 分钟）", code=400)
-    if "default_wait_h" in raw:
-        dw = raw["default_wait_h"]
-        if dw is None or dw == "" or (not isinstance(dw, bool) and str(dw).strip() == "0"):
-            default_wait_h: int | None = None
-        else:
-            default_wait_h = _parse_int_strict(dw, "默认守候时长（小时）", MIN_WAIT_H, MAX_WAIT_H)
+def fmt_interval_s(sec: int) -> str:
+    """全站唯一抢卡巡检间隔中文格式化（SCM 目标池与 Colab 池共用）。"""
+    n = max(0, int(sec))
+    if n < 60:
+        return f"{n} 秒"
+    if n % 60 == 0:
+        return f"{n // 60} 分钟"
+    return f"{n // 60} 分 {n % 60} 秒"
+
+
+def _positive_finite(val: object) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        if math.isfinite(f) and f > 0:
+            return f
+    return None
+
+
+def normalize_grab_settings(
+    raw: object,
+    *,
+    default_interval_s: int = DEFAULT_INTERVAL_S,
+    default_wait_h: int | None = 48,
+) -> dict[str, int | None]:
+    """全站唯一抢卡巡检配置读规范化（SCM 目标池与 Colab 池共用；权威单一固定整数秒 interval_s）。"""
+    m = raw if isinstance(raw, Mapping) else {}
+    v_int = _positive_finite(m.get("interval_s"))
+    if v_int is not None:
+        sec = round(v_int)
     else:
-        default_wait_h = cur.get("default_wait_h")
-    return {"min_min": min_min, "max_min": max_min, "default_wait_h": default_wait_h}
+        # 兼容历史落盘（无 interval_s 时单向只读回退 min_s / min_min）：存量状态均重存新格式并过冷备保留期后于 2027-06-01 后可删
+        v_min_s = _positive_finite(m.get("min_s"))
+        v_min_m = _positive_finite(m.get("min_min"))
+        if v_min_s is not None:
+            sec = round(v_min_s)
+        elif v_min_m is not None:
+            sec = round(v_min_m * 60)
+        else:
+            sec = default_interval_s
+    interval_s = max(MIN_INTERVAL_S, min(MAX_INTERVAL_S, sec))
+    if "default_wait_h" in m:
+        raw_dw = m.get("default_wait_h")
+        if raw_dw is None or raw_dw == "" or isinstance(raw_dw, bool):
+            dw: int | None = None
+        elif isinstance(raw_dw, int) and MIN_WAIT_H <= raw_dw <= MAX_WAIT_H:
+            dw = raw_dw
+        elif isinstance(raw_dw, str) and raw_dw.strip().isdigit():
+            dw_n = int(raw_dw.strip())
+            dw = dw_n if MIN_WAIT_H <= dw_n <= MAX_WAIT_H else None
+        else:
+            dw = None
+    else:
+        dw = default_wait_h
+    return {"interval_s": interval_s, "default_wait_h": dw}
 
 
-def next_random_check_at(now: float, settings: dict[str, Any], *, rng: random.Random | None = None) -> int:
-    """按 [min_min, max_min] 分钟区间抽取下次全局随机巡检时刻（绝对时间戳）。"""
-    lo = max(MIN_INTERVAL_MIN, int(settings.get("min_min") or DEFAULT_SETTINGS["min_min"])) * 60
-    hi = max(lo, int(settings.get("max_min") or DEFAULT_SETTINGS["max_min"]) * 60)
-    gen = rng if rng is not None else random
-    return round(now + (lo if lo == hi else gen.uniform(lo, hi)))
+def validate_grab_settings(
+    raw: Mapping[str, Any],
+    current: Mapping[str, Any] | None = None,
+    *,
+    default_interval_s: int = DEFAULT_INTERVAL_S,
+    default_wait_h: int | None = 48,
+) -> dict[str, int | None]:
+    """全站唯一抢卡巡检配置写校验（15 <= interval_s <= 3600 整数秒；default_wait_h 为 0/None 或 1..720）。"""
+    cur = normalize_grab_settings(current, default_interval_s=default_interval_s, default_wait_h=default_wait_h)
+    interval_s = (
+        _parse_int_strict(raw["interval_s"], "巡检间隔（秒）", MIN_INTERVAL_S, MAX_INTERVAL_S)
+        if "interval_s" in raw
+        else cast(int, cur["interval_s"])
+    )
+    if "default_wait_h" in raw:
+        dw_raw = raw["default_wait_h"]
+        if dw_raw is None or dw_raw == "" or (not isinstance(dw_raw, bool) and str(dw_raw).strip() == "0"):
+            dw: int | None = None
+        else:
+            dw = _parse_int_strict(dw_raw, "默认守候时长（小时）", MIN_WAIT_H, MAX_WAIT_H)
+    else:
+        dw = cur.get("default_wait_h")
+    return {"interval_s": interval_s, "default_wait_h": dw}
+
+
+def validate_settings(raw: dict[str, Any], current: dict[str, Any] | None = None) -> dict[str, int | None]:
+    """SCM 目标池抢卡配置写校验（复用全站唯一 validate_grab_settings，默认 60 秒 / 守候 48 小时）。"""
+    return validate_grab_settings(
+        raw, current, default_interval_s=DEFAULT_INTERVAL_S, default_wait_h=DEFAULT_SETTINGS["default_wait_h"],
+    )
+
+
+def next_check_at(
+    now: float,
+    settings: Mapping[str, Any],
+    *,
+    default_interval_s: int = DEFAULT_INTERVAL_S,
+) -> int:
+    """全站唯一抢卡下次巡检时刻计算：按固定 interval_s 整数秒推进（零随机抖动）。"""
+    norm = normalize_grab_settings(settings, default_interval_s=default_interval_s)
+    return round(now + cast(int, norm["interval_s"]))
+
+
+def next_due_at(now: float | None = None) -> float | None:
+    """只读计算 SCM 目标池自动抢卡下一次需要唤醒的绝对时间戳（无 waiting 任务时返回 None，零平台请求）。"""
+    cur = board_now() if now is None else float(now)
+    st = load_state(strict=False)
+    waiting = [x for x in (st.get("tasks") or []) if x.get("status") == "waiting"]
+    if not waiting:
+        return None
+    raw_nxt = st.get("next_check_at")
+    nxt = float(raw_nxt) if isinstance(raw_nxt, (int, float)) and not isinstance(raw_nxt, bool) else cur
+    cands: list[float] = []
+    for t in waiting:
+        nretry = t.get("next_retry_at")
+        if isinstance(nretry, (int, float)) and not isinstance(nretry, bool):
+            cands.append(max(nxt, float(nretry)))
+        else:
+            cands.append(nxt)
+        exp = t.get("expires_at")
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+            cands.append(float(exp))
+    return min(cands) if cands else nxt
 
 
 def ensure_waiting_next_check(
@@ -375,13 +494,14 @@ def ensure_waiting_next_check(
 ) -> int | None:
     """统一维护 next_check_at（create/resume/pause/edit/settings/upgrade 共用唯一实现）：
     - 无 waiting 任务时清零为 None（确保全暂停改间隔后再恢复必定按新间隔重算）；
-    - 有 waiting 任务且 force_recalc 或当前为空时，按最新 settings 从 now 重新抽取下次巡检时刻。"""
+    - 有 waiting 任务且 force_recalc 或当前为空时，按最新固定 interval_s 从 now 重算下次巡检时刻。"""
+    del rng
     has_waiting = any(x.get("status") == "waiting" for x in st.get("tasks") or [])
     if not has_waiting:
         st["next_check_at"] = None
         return None
     if force_recalc or not isinstance(st.get("next_check_at"), (int, float)):
-        st["next_check_at"] = next_random_check_at(now, st["settings"], rng=rng)
+        st["next_check_at"] = next_check_at(now, st["settings"])
     return int(st["next_check_at"])
 
 
@@ -395,13 +515,14 @@ def apply_poll_next_check(
 ) -> int | None:
     """巡检写回统一更新 next_check_at（成功/全局错/登录失效共用唯一实现）：
     若巡检期间用户并发编辑了巡检间隔（settings_rev 变化），保留并发重算的新节奏或按最新设置重算，绝不用旧 next_at 覆盖。"""
+    del rng
     has_waiting = any(x.get("status") == "waiting" for x in st.get("tasks") or [])
     if not has_waiting:
         st["next_check_at"] = None
         return None
     if expected_settings_rev is not None and int(st.get("settings_rev") or 0) != int(expected_settings_rev):
         if not isinstance(st.get("next_check_at"), (int, float)):
-            st["next_check_at"] = next_random_check_at(now, st["settings"], rng=rng)
+            st["next_check_at"] = next_check_at(now, st["settings"])
         return int(st["next_check_at"])
     st["next_check_at"] = next_at
     return int(next_at)
@@ -990,12 +1111,14 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
         ack_txt = "，已开启强停授权" if task.get("force_ack") else ""
         log_events([{"kind": "grab", "host": task.get("sid"), "who": account or task.get("holder"),
                      "msg": f"新建自动抢卡任务 {task['id']}：{src_txt}，{task['gpus']} 卡{ack_txt}"}], now)
+        notify_grab_wake()
     return task, created_flag
 
 
 def update_settings(body: dict[str, Any], *, account: str | None = None, t: float | None = None,
                     rng: random.Random | None = None) -> dict[str, Any]:
-    """热更新抢卡随机巡检区间与默认守候时长（不归零 next_check_at 防连刷）。"""
+    """热更新抢卡固定巡检间隔与默认守候时长（按上次巡检基准推进，不归零防连刷）。"""
+    del rng
     LS.need("修改自动抢卡设置")
     now = board_now() if t is None else t
 
@@ -1015,20 +1138,16 @@ def update_settings(body: dict[str, Any], *, account: str | None = None, t: floa
         if has_waiting:
             last_at = (st.get("last_check") or {}).get("t")
             base_t = float(last_at) if isinstance(last_at, (int, float)) else now
-            min_next = round(base_t + int(new_set["min_min"]) * 60)
-            max_next = round(base_t + int(new_set["max_min"]) * 60)
-            cur_next = st.get("next_check_at")
-            if not isinstance(cur_next, (int, float)):
-                st["next_check_at"] = next_random_check_at(now, new_set, rng=rng)
-            elif cur_next < min_next or cur_next > max_next:
-                st["next_check_at"] = max(min_next, min(max_next, next_random_check_at(base_t, new_set, rng=rng)))
+            st["next_check_at"] = next_check_at(base_t, new_set)
         else:
             st["next_check_at"] = None
         return copy.deepcopy(st["settings"])
 
     saved = edit_state(_mutate)
+    int_txt = fmt_interval_s(cast(int, saved["interval_s"]))
     log_events([{"kind": "grab", "who": account,
-                 "msg": f"更新自动抢卡设置：每 {saved['min_min']}–{saved['max_min']} 分钟随机巡检，默认守候 {saved['default_wait_h'] or '无限'} 小时"}], now)
+                 "msg": f"更新自动抢卡设置：每 {int_txt} 固定巡检，默认守候 {saved['default_wait_h'] or '无限'} 小时"}], now)
+    notify_grab_wake()
     return saved
 
 
@@ -1140,7 +1259,7 @@ def edit_task(
     now = board_now() if t is None else t
     ts = round(now)
     tid = str(body.get("id") or body.get("task_id") or "").strip()
-    has_poll = ("min_min" in body) or ("max_min" in body)
+    has_poll = "interval_s" in body
     has_note = "note" in body
     new_note: str | None = None
     if has_note:
@@ -1163,8 +1282,7 @@ def edit_task(
                 raise GrabError("抢卡巡检设置已被其他人更新，请刷新后重试", code=409)
         new_settings: dict[str, int | None] | None = None
         if has_poll:
-            poll_patch = {k: body[k] for k in ("min_min", "max_min") if k in body}
-            new_settings = validate_settings(poll_patch, st.get("settings"))
+            new_settings = validate_settings({"interval_s": body["interval_s"]}, st.get("settings"))
 
         merged, has_wait = _edit_task_merge_body(task, body)
         spec = validate_task_spec(
@@ -1214,7 +1332,7 @@ def edit_task(
 
         new_st_rev = int(st.get("rev") or 0) + 1
         new_srev = int(st.get("settings_rev") or 0)
-        poll_msg = f"（巡检间隔调整为 {st['settings']['min_min']}–{st['settings']['max_min']} 分钟）" if new_settings is not None else ""
+        poll_msg = f"（巡检间隔调整为 {fmt_interval_s(cast(int, st['settings']['interval_s']))}）" if new_settings is not None else ""
         return {
             "task": copy.deepcopy(task),
             "settings": copy.deepcopy(st["settings"]),
@@ -1227,9 +1345,10 @@ def edit_task(
     task_out = res["task"]
     route = format_targets_route(task_out)
     ack_txt = "，允许强停" if task_out.get("force_ack") else ""
-    poll_txt = f"，队列巡检 {res['settings']['min_min']}–{res['settings']['max_min']} 分钟" if has_poll else ""
+    poll_txt = f"，队列巡检每 {fmt_interval_s(cast(int, res['settings']['interval_s']))}" if has_poll else ""
     log_events([{"kind": "grab", "host": task_out.get("sid"), "who": account or task_out.get("holder"),
                  "msg": f"编辑自动抢卡任务 {task_out['id']}：目标 {route}，P{task_out['priority']}{ack_txt}{poll_txt}"}], now)
+    notify_grab_wake()
     return res
 
 
@@ -1308,6 +1427,7 @@ def resume_task(cfg: dict, task_id: str, *, rev: object = None, account: str | N
     task = edit_state(_mutate)
     log_events([{"kind": "grab", "host": task.get("sid"), "who": account or task.get("holder"),
                  "msg": f"恢复自动抢卡任务 {task['id']}"}], now)
+    notify_grab_wake()
     return task
 
 
@@ -1992,6 +2112,8 @@ def complete_task_and_maybe_upgrade(
     parent_out, child_out, note_out = edit_state(_mutate)
     if spawned_log:
         log_events(spawned_log, cur_now)
+    if child_out is not None:
+        notify_grab_wake()
     return parent_out, child_out, note_out
 
 

@@ -3235,7 +3235,7 @@ function colabMemberChecklistSec(p, liveEntries) {
 }
 
 /**
- * 池卡顶栏操作区唯一渲染（严格克制：池主「设置 + 更多 ▾」，成员「复制给 AI 使用此池 + 更多 ▾」；
+ * 池卡顶栏操作区唯一渲染（池主「抢卡设置 + 设置 + 更多 ▾」，成员「复制给 AI 使用此池 + 更多 ▾」；
  * 若成员上手清单正在展示且步骤 3 已提供同名主按钮，则隐去顶栏重复按钮避免同卡双蓝色主 CTA 打架）。
  * @param {any} p
  * @param {{hideMemberAi?: boolean}} [opts]
@@ -3247,7 +3247,6 @@ function colabPoolHeaderActs(p, opts = {}) {
     const syncing = !!COLAB_SYNCING[pid];
     const canSync = !!(LIVE && ME?.write !== false && p.provider_online && !syncing);
     const items = [
-      {label: "抢卡设置", sub: "调整巡检节奏与查看抢卡记录", ico: "zap", drw: DH.colabGrab(pid)},
       {
         label: syncing ? "同步中…" : "立即同步余额与会话",
         sub: p.provider_online ? "刷新余额与在线实例列表" : "本机供给端未连入",
@@ -3263,7 +3262,7 @@ function colabPoolHeaderActs(p, opts = {}) {
       },
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || pid} 更多操作`}, items);
-    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">设置</button>${moreBtn}`;
+    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">抢卡设置</button><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">设置</button>${moreBtn}`;
   }
   const canEditW = colabCanManageWeights(p) && shared;
   const myDrive = colabMyDriveOf(p);
@@ -3307,7 +3306,7 @@ function colabPoolHeaderActs(p, opts = {}) {
 
 /**
  * #/colab 主卡自动抢卡进度直显区：
- * - 无活跃抢卡、无冷却等待、无切主冻结时返回空串（零空噪声，抢卡设置入口统一收进池头「更多 ▾」菜单）；
+ * - 无活跃抢卡、无冷却等待、无切主冻结时返回空串（零空噪声，池主在池头直接点「抢卡设置」，成员在「更多 ▾」只读查看）；
  * - 有活跃抢卡、冷却等待或切主冻结时展开紧凑面板：目标档位、尝试次数、最近结果/失败原因、冷却倒计时与下次重试时刻；
  * - 池主直接控制（立即试抢 / 暂停 / 恢复 / 取消本次申请 / 解除冻结 / 抢卡设置）；共享成员只读可见，无写按钮。
  * @param {any} p
@@ -4358,7 +4357,7 @@ function colabEditDrawer(pid) {
     ? `<div class="colab-eff-targets sm"><span class="colab-eff-lbl mut">当前生效抢卡档位</span><div class="colab-eff-list">${effTargets.map((t, i) => `<span class="badge b-mute tag-sm num">${i + 1}. ${esc(t.accel || "GPU")}${t.high_mem ? "(高内存)" : ""}</span>`).join("")}</div></div>`
     : "";
 
-  const basicSec = `<section class="card"><div class="chd wrap"><b>基础配置</b><code class="sm">${esc(pid)}</code><span class="sp"></span><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">抢卡设置</button></div>
+  const basicSec = `<section class="card"><div class="chd wrap"><b>基础配置</b><code class="sm">${esc(pid)}</code></div>
     <div class="aform">
       <label>池显示名称<input class="ain" data-cedf="label" value="${esc(f.label)}" maxlength="60" autocomplete="off"${dis}></label>
     </div>
@@ -4992,132 +4991,36 @@ async function colabEditAct(act, d = {}) {
   }
 }
 
-/* ---------- Colab 自动抢卡调频、状态与记录抽屉（#/colab/grab/<pool_id>，复用 common.js 可拖动时间轴） ---------- */
-const COLAB_GRAB_DEFAULT_SETTINGS = {min_s: 30, max_s: 300, min_min: 0.5, max_min: 5, default_wait_h: null};
-const COLAB_GRAB_STOPS = [30, 60, 120, 300, 600, 1800, 3600];
-const COLAB_GRAB_TICKS = [
-  {val: 30, label: "30秒"},
-  {val: 60, label: "1分"},
-  {val: 120, label: "2分"},
-  {val: 300, label: "5分"},
-  {val: 600, label: "10分"},
-  {val: 1800, label: "30分"},
-  {val: 3600, label: "60分"},
-];
-/** @param {number} raw @returns {number} */
-function colabGrabSnapSec(raw) {
-  const v = Math.max(30, Math.min(3600, Number(raw) || 30));
-  if (v <= 120) return Math.max(30, Math.round(v / 10) * 10);
-  if (v <= 600) return Math.round(v / 30) * 30;
-  if (v <= 1800) return Math.round(v / 60) * 60;
-  return Math.round(v / 300) * 300;
-}
-/** @param {number} val @param {number} dir @param {boolean} big @returns {number} */
-function colabGrabStepSec(val, dir, big) {
-  if (big) {
-    if (dir > 0) return COLAB_GRAB_STOPS.find(x => x > val) ?? 3600;
-    return [...COLAB_GRAB_STOPS].reverse().find(x => x < val) ?? 30;
-  }
-  const step = (val < 120 || (val === 120 && dir < 0)) ? 10
-    : (val < 600 || (val === 600 && dir < 0)) ? 30
-    : (val < 1800 || (val === 1800 && dir < 0)) ? 60 : 300;
-  return Math.max(30, Math.min(3600, val + dir * step));
-}
-/** 与后端 model._GRAB_MIN_ROUNDTRIP_TOL_S 对齐的 4 位小数分钟往返容差（0.5e-4 * 60 = 0.003 秒）。 */
-const COLAB_GRAB_MIN_TOL_S = 0.003 + 1e-9;
-/** @param {any} raw @returns {number} */
-function colabGrabParseMinToSec(raw) {
-  const str = String(raw ?? "").trim();
-  if (!/^\d+(?:\.\d+)?$/.test(str)) return NaN;
-  const n = Number(str);
-  if (!Number.isFinite(n)) return NaN;
-  const sec = Math.round(n * 60);
-  if (Math.abs(n * 60 - sec) > COLAB_GRAB_MIN_TOL_S) return NaN;
-  if (sec < 30 || sec > 3600) return NaN;
-  return sec;
-}
-/**
- * 统一解析草稿中的最小/最大巡检秒数（唯一实现）：
- * 时间轴拖动或服务端同步时以权威整数秒 min_s/max_s 为准（杜绝 40s/50s 等往返舍入失真）；
- * 仅当用户在数字框手输修改或外部直接覆写 min_min/max_min 时解析分钟串。
- * @param {any} cfg
- * @param {"min" | "max"} side
- * @returns {number}
- */
-function colabGrabResolveSideSec(cfg, side) {
-  const secKey = side === "min" ? "min_s" : "max_s";
-  const minKey = side === "min" ? "min_min" : "max_min";
-  const dirtyKey = side === "min" ? "min_dirty" : "max_dirty";
-  const authSec = cfg?.[secKey];
-  const minStr = String(cfg?.[minKey] ?? "").trim();
-  if (
-    !cfg?.[dirtyKey]
-    && Number.isInteger(authSec)
-    && authSec >= 30
-    && authSec <= 3600
-    && (minStr === "" || minStr === axisSecToMinStr(authSec))
-  ) {
-    return authSec;
-  }
-  return colabGrabParseMinToSec(minStr);
-}
-/** @param {number} minS @param {number} maxS @returns {string} */
-function colabGrabRangeText(minS, maxS) {
-  return minS === maxS ? axisFmtSec(minS) : `${axisFmtSec(minS)} — ${axisFmtSec(maxS)}`;
-}
-/** @type {{pid: string, loading: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: {min_s: number, max_s: number, min_min: string, max_min: string, default_wait_h: string, min_dirty?: boolean, max_dirty?: boolean} | null} | null} */
+/* ---------- Colab 自动抢卡调频、状态与记录抽屉（#/colab/grab/<pool_id>，复用 common.js 单端点时间轴） ---------- */
+const COLAB_GRAB_DEFAULT_SETTINGS = {interval_s: 30, default_wait_h: null};
+/** @type {{pid: string, loading: boolean, busy: boolean, err: string | null, note: string | null, data: any, cfg: {interval_s: string, default_wait_h: string} | null} | null} */
 let CGRAB = null;
 function colabGrabLeave() { CGRAB = null; colabGrabClockSync(); }
 /** @param {any} data */
 function colabGrabSyncCfg(data) {
   const s = data?.grab?.settings || {};
-  const rawMinS = Number(s.min_s);
-  const rawMaxS = Number(s.max_s);
-  const rawMinM = Number(s.min_min);
-  const rawMaxM = Number(s.max_min);
-  const minS = Number.isFinite(rawMinS) && rawMinS >= 30
-    ? Math.max(30, Math.min(3600, Math.round(rawMinS)))
-    : (Number.isFinite(rawMinM) && rawMinM > 0 ? Math.max(30, Math.min(3600, Math.round(rawMinM * 60))) : COLAB_GRAB_DEFAULT_SETTINGS.min_s);
-  const maxS0 = Number.isFinite(rawMaxS) && rawMaxS >= 30
-    ? Math.max(30, Math.min(3600, Math.round(rawMaxS)))
-    : (Number.isFinite(rawMaxM) && rawMaxM > 0 ? Math.max(30, Math.min(3600, Math.round(rawMaxM * 60))) : COLAB_GRAB_DEFAULT_SETTINGS.max_s);
-  const maxS = Math.max(minS, maxS0);
+  const intervalS = grabIntervalNormSec(s, COLAB_GRAB_DEFAULT_SETTINGS.interval_s);
   const rawDw = s.default_wait_h;
   const dw = (rawDw === null || rawDw === undefined || rawDw === "") ? 0 : Number(rawDw);
   return {
-    min_s: minS,
-    max_s: maxS,
-    min_min: axisSecToMinStr(minS),
-    max_min: axisSecToMinStr(maxS),
+    interval_s: String(intervalS),
     default_wait_h: String(Number.isFinite(dw) ? dw : 0),
-    min_dirty: false,
-    max_dirty: false,
   };
 }
-/** @param {any} cfg @returns {{lo: number, hi: number}} */
-function colabGrabCfgSecs(cfg) {
-  const mn = colabGrabResolveSideSec(cfg, "min");
-  const mx = colabGrabResolveSideSec(cfg, "max");
-  const lo = Number.isFinite(mn) ? mn : (Number.isFinite(cfg?.min_s) ? cfg.min_s : COLAB_GRAB_DEFAULT_SETTINGS.min_s);
-  const hi = Math.max(lo, Number.isFinite(mx) ? mx : (Number.isFinite(cfg?.max_s) ? cfg.max_s : COLAB_GRAB_DEFAULT_SETTINGS.max_s));
-  return {lo, hi};
+/** @param {any} cfg @returns {number} */
+function colabGrabCfgSec(cfg) {
+  const parsed = grabIntervalParseSec(cfg?.interval_s);
+  return Number.isFinite(parsed) ? parsed : COLAB_GRAB_DEFAULT_SETTINGS.interval_s;
 }
-/** @param {Element | null} root @param {number} lo @param {number} hi */
-function colabGrabApplyAxis(root, lo, hi) {
+/** @param {Element | null} root @param {number} sec */
+function colabGrabApplyAxis(root, sec) {
   if (!CGRAB) return;
   if (!CGRAB.cfg) CGRAB.cfg = colabGrabSyncCfg(CGRAB.data);
-  CGRAB.cfg.min_s = lo;
-  CGRAB.cfg.max_s = hi;
-  CGRAB.cfg.min_min = axisSecToMinStr(lo);
-  CGRAB.cfg.max_min = axisSecToMinStr(hi);
-  CGRAB.cfg.min_dirty = false;
-  CGRAB.cfg.max_dirty = false;
+  CGRAB.cfg.interval_s = String(sec);
   CGRAB.err = null;
   const card = root?.closest?.(".card") || document.getElementById("drwp");
-  const inMin = /** @type {HTMLInputElement | null} */ (card?.querySelector?.('input[data-cgrabf="min_min"]'));
-  const inMax = /** @type {HTMLInputElement | null} */ (card?.querySelector?.('input[data-cgrabf="max_min"]'));
-  if (inMin && inMin.value !== CGRAB.cfg.min_min) inMin.value = CGRAB.cfg.min_min;
-  if (inMax && inMax.value !== CGRAB.cfg.max_min) inMax.value = CGRAB.cfg.max_min;
+  const inSec = /** @type {HTMLInputElement | null} */ (card?.querySelector?.('input[data-cgrabf="interval_s"]'));
+  if (inSec && inSec.value !== CGRAB.cfg.interval_s) inSec.value = CGRAB.cfg.interval_s;
 }
 bindAxisSlider("colab-grab", {
   read(root) {
@@ -5127,21 +5030,18 @@ bindAxisSlider("colab-grab", {
     const d = CGRAB.data, pSnap = colabPoolsList().find(x => x.pool_id === CGRAB.pid);
     const isOwner = !!(d?.is_owner ?? pSnap?.is_owner);
     const cfg = CGRAB.cfg || colabGrabSyncCfg(d);
-    const {lo, hi} = colabGrabCfgSecs(cfg);
     return {
-      mode: "range",
-      stops: COLAB_GRAB_STOPS,
-      lo,
-      hi,
-      snap: colabGrabSnapSec,
-      step: colabGrabStepSec,
+      mode: "single",
+      stops: GRAB_INTERVAL_STOPS,
+      val: colabGrabCfgSec(cfg),
+      snap: grabIntervalSnapSec,
+      step: grabIntervalStepSec,
       disabled: !(isOwner && LIVE && ME?.write !== false) || CGRAB.busy || CGRAB.loading,
       formatVal: axisFmtSec,
-      formatRange: colabGrabRangeText,
     };
   },
-  preview(root, ch) { colabGrabApplyAxis(root, ch.lo, ch.hi); },
-  commit(root, ch) { colabGrabApplyAxis(root, ch.lo, ch.hi); },
+  preview(root, ch) { colabGrabApplyAxis(root, ch.val); },
+  commit(root, ch) { colabGrabApplyAxis(root, ch.val); },
 });
 /** @param {string} pid */
 async function colabGrabLoad(pid) {
@@ -5179,20 +5079,11 @@ function colabGrabInput(el) {
   if (!CGRAB.cfg) CGRAB.cfg = colabGrabSyncCfg(CGRAB.data);
   CGRAB.cfg[k] = el.value;
   CGRAB.err = null;
-  if (k === "min_min" || k === "max_min") {
-    if (k === "min_min") CGRAB.cfg.min_dirty = true;
-    else CGRAB.cfg.max_dirty = true;
-    const mn = colabGrabResolveSideSec(CGRAB.cfg, "min");
-    const mx = colabGrabResolveSideSec(CGRAB.cfg, "max");
-    if (Number.isFinite(mn)) CGRAB.cfg.min_s = mn;
-    if (Number.isFinite(mx)) CGRAB.cfg.max_s = mx;
-    if (Number.isFinite(mn) && Number.isFinite(mx) && mn <= mx) {
+  if (k === "interval_s") {
+    const sec = grabIntervalParseSec(el.value);
+    if (Number.isFinite(sec)) {
       const root = el.closest?.(".card")?.querySelector?.('[data-ax="colab-grab"]') || document.querySelector?.('[data-ax="colab-grab"]');
-      if (root) {
-        _axisPaint(root, {
-          mode: "range", stops: COLAB_GRAB_STOPS, lo: mn, hi: mx, formatVal: axisFmtSec, formatRange: colabGrabRangeText,
-        }, {lo: mn, hi: mx}, k === "min_min" ? "lo" : "hi");
-      }
+      syncAxisSingle(root, sec);
     }
   }
 }
@@ -5209,25 +5100,22 @@ async function colabGrabAct(action, tid, yes = "") {
   try {
     if (action === "save-cfg") {
       const c = st.cfg || colabGrabSyncCfg(st.data);
-      const minS = colabGrabResolveSideSec(c, "min");
-      const maxS = colabGrabResolveSideSec(c, "max");
+      const sec = grabIntervalParseSec(c.interval_s);
       const whStr = String(c.default_wait_h ?? "").trim();
       const wh = whStr === "" ? 0 : (/^\d+$/.test(whStr) ? Number(whStr) : NaN);
-      if (!Number.isFinite(minS) || !Number.isFinite(maxS) || minS < 30 || maxS > 3600 || minS > maxS) {
-        throw new Error("巡检最小/最大间隔须在 0.5–60 分钟（30–3600 秒）内且最小不大于最大");
+      if (!Number.isFinite(sec)) {
+        throw new Error(`巡检间隔须为 ${GRAB_INTERVAL_MIN_S}–${GRAB_INTERVAL_MAX_S} 的整数秒（15 秒 – 60 分钟）`);
       }
       if (!Number.isInteger(wh) || wh < 0 || wh > 720) {
         throw new Error("默认守候时长须为 0–720 的整数小时（0 表示不限）");
       }
-      const mn = Number(axisSecToMinStr(minS));
-      const mx = Number(axisSecToMinStr(maxS));
       await colabPost(
         colabPoolApi(st.pid, "/grab/settings"),
-        {min_s: minS, max_s: maxS, min_min: mn, max_min: mx, default_wait_h: wh === 0 ? null : wh},
+        {interval_s: sec, default_wait_h: wh === 0 ? null : wh},
         "保存巡检频率",
       );
-      st.note = `已保存自动抢卡巡检节奏（${colabGrabRangeText(minS, maxS)}）`;
-      cmsg("已更新自动抢卡巡检节奏");
+      st.note = `已保存自动抢卡巡检间隔（${axisFmtSec(sec)}）`;
+      cmsg("已更新自动抢卡巡检间隔");
     } else {
       const isUnfreeze = action === "unfreeze";
       const suffix = isUnfreeze ? "/grab/settings" : `/grab/${encodeURIComponent(action)}`;
@@ -5295,40 +5183,26 @@ function colabGrabDrawer(pid) {
     ? `<div class="lanbar bad" style="margin-bottom:8px"><b>主备切换已冻结本池自动申请</b><span>${esc(frozenDesc)}</span><span class="sp"></span>${canWriteGrab ? `<button type="button" class="btn mini-btn pri" data-cgrab="unfreeze" data-tid=""${st.busy ? " disabled" : ""}>解除冻结</button>` : ""}</div>`
     : "";
   const cfg = st.cfg || colabGrabSyncCfg(d);
-  const {lo: axLo, hi: axHi} = colabGrabCfgSecs(cfg);
+  const axSec = colabGrabCfgSec(cfg);
   const disCfg = !canWriteGrab || st.busy || st.loading ? " disabled" : "";
-  const axisHtml = renderAxisSlider({
+  const axisHtml = renderGrabIntervalAxis({
     kind: "colab-grab",
     id: `cgrab-ax-${pid}`,
-    mode: "range",
-    stops: COLAB_GRAB_STOPS,
-    ticks: COLAB_GRAB_TICKS,
-    lo: axLo,
-    hi: axHi,
-    loLabel: "最小巡检间隔",
-    hiLabel: "最大巡检间隔",
-    loText: axisFmtSec(axLo),
-    hiText: axisFmtSec(axHi),
-    headerLeft: "巡检随机间隔",
-    headerRight: colabGrabRangeText(axLo, axHi),
+    val: axSec,
+    headerLeft: "固定巡检间隔",
+    ariaLabel: "Colab 自动抢卡固定巡检间隔调节",
     disabled: !!disCfg,
-    cls: "colab-grab-axis",
-    ariaLabel: "Colab 自动抢卡巡检随机间隔调节",
     meta: {pid},
   });
   const cfgSec = `<section class="card">
     <div class="chd wrap"><b>自动抢卡设置</b>${helpTip("colab_queue_grab")}<span class="sp"></span><span class="sm mut">${esc(colabGrabTargetsText(d?.targets || pSnap?.grab_progress?.targets))}</span></div>
     ${axisHtml}
+    <div class="sm mut grab-axis-note">默认 30 秒，最低 15 秒（再低可能触发官方限流）</div>
     <div class="colab-grab-cfg">
       <label class="colab-num-field">
-        <span class="colab-field-lbl">最小间隔（分）</span>
-        <input class="ain" type="number" min="0.5" max="60" step="any" data-cgrabf="min_min" value="${esc(cfg.min_min)}"${disCfg}>
-        <span class="colab-field-hint">0.5–60（0.5 = 30 秒）</span>
-      </label>
-      <label class="colab-num-field">
-        <span class="colab-field-lbl">最大间隔（分）</span>
-        <input class="ain" type="number" min="0.5" max="60" step="any" data-cgrabf="max_min" value="${esc(cfg.max_min)}"${disCfg}>
-        <span class="colab-field-hint">随机间隔上限</span>
+        <span class="colab-field-lbl">巡检间隔（秒）</span>
+        <input class="ain" type="number" inputmode="numeric" min="15" max="3600" step="1" data-cgrabf="interval_s" value="${esc(cfg.interval_s)}"${disCfg}>
+        <span class="colab-field-hint">15–3600 秒（可拖动时间轴或微调）</span>
       </label>
       <label class="colab-num-field">
         <span class="colab-field-lbl">默认守候（时）</span>

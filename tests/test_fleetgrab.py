@@ -16,7 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import fleet_cfg, isolated, make_token, post_req  # noqa: E402
 from test_fleetops import FleetPlat, REG, RUN  # noqa: E402
-from tests.sizes import MediumTest  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 from labmon import caps as CAP  # noqa: E402
 from labmon import fleet as F  # noqa: E402
@@ -165,6 +165,64 @@ class GrabPlat(FleetPlat):
         return super().api(method, path, q, body, hdr)
 
 
+class GrabSchedulerClockTest(SmallTest):
+    def setUp(self):
+        from labmon import util
+
+        self.clock = self.enterContext(util.freeze_clock(T0))
+        self.enterContext(mock.patch.object(SV.LS, "primary", return_value=True))
+
+    def test_slow_scm_checks_colab_with_current_time(self):
+        import threading
+
+        for elapsed, next_scm, ticks, wait in (
+            (20, T0 + 60, [T0 + 20], 40),
+            (10, T0 + 60, [], 5),
+            (20, T0, [T0 + 20], 5),
+            (13, T0, [], 2),
+        ):
+            with self.subTest(elapsed=elapsed, next_scm=next_scm):
+                self.clock.set(T0)
+                calls = []
+
+                def scm_tick(now):
+                    self.clock.advance(elapsed)
+                    return []
+
+                sched = SV._GrabScheduler(
+                    threading.Event(), now_fn=self.clock.time,
+                    scm_due_fn=mock.Mock(side_effect=[T0, next_scm]), scm_tick_fn=scm_tick,
+                    colab_due_fn=lambda now: None if calls else T0 + 15, colab_tick_fn=calls.append,
+                )
+                remaining = sched.step()
+                self.assertEqual(calls, ticks)
+                self.assertAlmostEqual(remaining, wait)
+
+    def test_colab_time_counts_toward_scm_deadline_and_retry(self):
+        import threading
+
+        for due, elapsed, wait in ((T0 + 15, 10, 5), (T0, 3, 2), (T0, 6, SV._GrabScheduler.MIN_WAIT_S)):
+            with self.subTest(due=due, elapsed=elapsed):
+                self.clock.set(T0)
+                sched = SV._GrabScheduler(
+                    threading.Event(), now_fn=self.clock.time,
+                    scm_due_fn=lambda now: due, scm_tick_fn=lambda now: [],
+                    colab_due_fn=mock.Mock(side_effect=[T0, None]),
+                    colab_tick_fn=lambda now: self.clock.advance(elapsed),
+                )
+                self.assertAlmostEqual(sched.step(), wait)
+
+    def test_auto_tick_resamples_after_relogin_unless_time_is_explicit(self):
+        for name in ("probe_session", "session_notices", "auto_renew_tick", "auto_recover_tick"):
+            self.enterContext(mock.patch.object(FO, name, return_value=[]))
+        self.enterContext(mock.patch.object(FO, "auto_relogin_tick", side_effect=lambda *a, **kw: self.clock.advance(20)))
+        with mock.patch.object(FO, "auto_grab_tick", return_value=[]) as grab:
+            FO.auto_tick(cfg={"enabled": True})
+            self.assertIsNone(grab.call_args.kwargs["t"])
+            FO.auto_tick(cfg={"enabled": True}, t=T0)
+            self.assertEqual(grab.call_args.kwargs["t"], T0)
+
+
 class _GrabBase(MediumTest):
     def setUp(self):
         self.d = isolated(self, lan="on").resolve()
@@ -277,15 +335,18 @@ class FleetGrabValidationTest(_GrabBase):
         self.assertEqual(same["id"], task["id"])
         with self.assertRaises(FG.GrabError):
             FG.create_task(cfg, {"request_id": "req-1", "mode": "migrate", "sid": "22-15151", "target_pool": POOL_PRIV}, account="boss", t=T0 + 6)
-        # 设置边界校验
-        with self.assertRaises(FG.GrabError):
-            FG.update_settings({"min_min": 0, "max_min": 5}, t=T0)
-        with self.assertRaises(FG.GrabError):
-            FG.update_settings({"min_min": 10, "max_min": 5}, t=T0)
-        with self.assertRaises(FG.GrabError):
-            FG.update_settings({"min_min": True, "max_min": 5}, t=T0)
-        saved = FG.update_settings({"min_min": 2, "max_min": 6, "default_wait_h": 0}, account="boss", t=T0)
-        self.assertEqual(saved, {"min_min": 2, "max_min": 6, "default_wait_h": None})
+        # 设置边界校验：默认 60s、15s 通过、14s/3601s/bool 拒收、固定步进无随机、历史 min_min 只读兼容
+        self.assertEqual(FG.DEFAULT_SETTINGS, {"interval_s": 60, "default_wait_h": 48})
+        for bad in ({"interval_s": 14}, {"interval_s": 3601}, {"interval_s": True}, {"interval_s": 15.5}):
+            with self.assertRaises(FG.GrabError):
+                FG.update_settings(bad, t=T0)
+        saved_min = FG.update_settings({"interval_s": 15}, account="boss", t=T0)
+        self.assertEqual(saved_min, {"interval_s": 15, "default_wait_h": 48})
+        saved = FG.update_settings({"interval_s": 120, "default_wait_h": 0}, account="boss", t=T0)
+        self.assertEqual(saved, {"interval_s": 120, "default_wait_h": None})
+        self.assertEqual(FG.next_check_at(T0, saved), round(T0 + 120))
+        self.assertEqual(FG.normalize_grab_settings({"min_min": 3, "max_min": 7, "default_wait_h": 24}), {"interval_s": 180, "default_wait_h": 24})
+        self.assertEqual(FG.normalize_grab_settings({"min_min": 0.1}), {"interval_s": 15, "default_wait_h": 48})
 
     def test_reject_ineligible_sources_and_multi_role_and_dup_sid(self):
         cfg = self._cfg(extra_servers=[
@@ -1608,26 +1669,26 @@ class FleetGrabEditTest(_GrabBase):
         t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0, rng=random.Random(1))
         st0 = FG.load_state()
         old_next, old_set = st0["next_check_at"], dict(st0["settings"])
-        # 1. 不传 min_min/max_min 时不改动全局设置与 next_check_at
+        # 1. 不传 interval_s 时不改动全局设置与 next_check_at
         r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"], "priority": 8}, account="boss", t=T0 + 50, rng=random.Random(2))
         st1 = FG.load_state()
         self.assertEqual((st1["settings"], st1["next_check_at"]), (old_set, old_next))
         self.assertEqual(r1["rev"], st1["rev"])
-        # 2. 同时修改 min_min/max_min 原子更新 settings 并自 now 重算 next_check_at
+        # 2. 同时修改 interval_s 原子更新 settings 并自 now 按固定间隔重算 next_check_at（零随机）
         t_adj = T0 + 120
-        r2 = FG.edit_task(cfg, {"id": t1["id"], "rev": r1["task"]["rev"], "min_min": 2, "max_min": 4, "note": "加速轮询"}, account="boss", t=t_adj, rng=random.Random(3))
+        r2 = FG.edit_task(cfg, {"id": t1["id"], "rev": r1["task"]["rev"], "interval_s": 120, "note": "加速轮询"}, account="boss", t=t_adj, rng=random.Random(3))
         st2 = FG.load_state()
-        self.assertEqual((r2["settings"]["min_min"], r2["settings"]["max_min"]), (2, 4))
+        self.assertEqual(r2["settings"]["interval_s"], 120)
         self.assertEqual(st2["settings"]["default_wait_h"], old_set["default_wait_h"])
-        self.assertTrue(round(t_adj) + 120 <= st2["next_check_at"] <= round(t_adj) + 240)
-        self.assertIn("2–4 分钟", r2["msg"])
-        # 3. 非法 min_min > max_min 拒绝（400）且不落半写
+        self.assertEqual(st2["next_check_at"], round(t_adj) + 120)
+        self.assertIn("2 分钟", r2["msg"])
+        # 3. 非法 interval_s (< 15s) 拒绝（400）且不落半写
         with self.assertRaises(FG.GrabError) as cm:
-            FG.edit_task(cfg, {"id": t1["id"], "rev": r2["task"]["rev"], "priority": 99, "min_min": 10, "max_min": 3}, account="boss", t=t_adj + 10)
+            FG.edit_task(cfg, {"id": t1["id"], "rev": r2["task"]["rev"], "priority": 99, "interval_s": 14}, account="boss", t=t_adj + 10)
         self.assertEqual(cm.exception.code, 400)
         st3 = FG.load_state()
         self.assertEqual(next(x for x in st3["tasks"] if x["id"] == t1["id"])["priority"], 8)
-        self.assertEqual((st3["settings"]["min_min"], st3["settings"]["max_min"]), (2, 4))
+        self.assertEqual(st3["settings"]["interval_s"], 120)
 
     def test_edit_rejects_exec_attention_terminal_rev_and_invalid_spec(self):
         cfg = self._cfg(public_max=4, private_max=4)
@@ -1692,18 +1753,18 @@ class FleetGrabEditTest(_GrabBase):
             self.assertEqual(cm_r.exception.code, 400, bad_rev)
         # 2. 双编辑器共享 settings_rev 乐观锁防互盖 + update_settings 同步校验
         srev0 = FG.load_state()["settings_rev"]
-        r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"], "min_min": 2, "max_min": 4, "settings_rev": srev0}, account="boss", t=T0 + 10)
+        r1 = FG.edit_task(cfg, {"id": t1["id"], "rev": t1["rev"], "interval_s": 120, "settings_rev": srev0}, account="boss", t=T0 + 10)
         self.assertEqual(r1["settings_rev"], srev0 + 1)
         with self.assertRaises(FG.GrabError) as cm_s1:
-            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "min_min": 5, "max_min": 10, "settings_rev": srev0}, account="boss", t=T0 + 12)
+            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "interval_s": 300, "settings_rev": srev0}, account="boss", t=T0 + 12)
         self.assertEqual(cm_s1.exception.code, 409)
         with self.assertRaises(FG.GrabError) as cm_s2:
-            FG.update_settings({"min_min": 3, "max_min": 6, "settings_rev": srev0}, account="boss", t=T0 + 14)
+            FG.update_settings({"interval_s": 180, "settings_rev": srev0}, account="boss", t=T0 + 14)
         self.assertEqual(cm_s2.exception.code, 409)
         # 3. 反向原子性：合法巡检间隔 + 非法任务目标池 -> 整笔回滚，settings/settings_rev/next_check_at 不变
         st_before = FG.load_state()
         with self.assertRaises(FG.GrabError) as cm_atom:
-            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "target_pool": "pool-nope", "min_min": 1, "max_min": 2, "settings_rev": st_before["settings_rev"]}, account="boss", t=T0 + 20)
+            FG.edit_task(cfg, {"id": t2["id"], "rev": t2["rev"], "target_pool": "pool-nope", "interval_s": 60, "settings_rev": st_before["settings_rev"]}, account="boss", t=T0 + 20)
         self.assertEqual(cm_atom.exception.code, 400)
         st_after = FG.load_state()
         self.assertEqual((st_after["settings"], st_after["settings_rev"], st_after["next_check_at"]),
@@ -1738,7 +1799,7 @@ class FleetGrabEditTest(_GrabBase):
     def test_poll_writeback_preserves_concurrent_settings_and_pause_resume_recalc(self):
         cfg = self._cfg(public_max=4, private_max=4)
         cli = self._login(T0)
-        FG.update_settings({"min_min": 30, "max_min": 40}, account="boss", t=T0)
+        FG.update_settings({"interval_s": 1800}, account="boss", t=T0)
         t1, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0, rng=random.Random(1))
         FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 2000)))
         orig_pools = cli.pools
@@ -1747,7 +1808,7 @@ class FleetGrabEditTest(_GrabBase):
         def _pools_with_concurrent_edit():
             res = orig_pools()
             cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
-            FG.edit_task(cfg, {"id": t1["id"], "rev": cur["rev"], "min_min": 1, "max_min": 2, "settings_rev": FG.load_state()["settings_rev"]},
+            FG.edit_task(cfg, {"id": t1["id"], "rev": cur["rev"], "interval_s": 60, "settings_rev": FG.load_state()["settings_rev"]},
                          account="boss", t=T0 + 2001, rng=random.Random(2))
             edited_next.append(int(FG.load_state()["next_check_at"]))
             return res
@@ -1757,16 +1818,15 @@ class FleetGrabEditTest(_GrabBase):
         cli.pools = orig_pools
         self.assertEqual(FG.load_state()["next_check_at"], edited_next[0])
 
-        # 全局错与全暂停改间隔后再恢复：暂停清空 next_check_at，恢复按新区间 [10, 12] 重算
+        # 全局错与全暂停改间隔后再恢复：暂停清空 next_check_at，恢复按新固定间隔 600s 重算
         cur = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
         p1 = FG.pause_task(t1["id"], rev=cur["rev"], account="boss", t=T0 + 2100)
         self.assertIsNone(FG.load_state()["next_check_at"])
-        FG.edit_task(cfg, {"id": t1["id"], "rev": p1["rev"], "min_min": 10, "max_min": 12, "settings_rev": FG.load_state()["settings_rev"]}, account="boss", t=T0 + 2110)
+        FG.edit_task(cfg, {"id": t1["id"], "rev": p1["rev"], "interval_s": 600, "settings_rev": FG.load_state()["settings_rev"]}, account="boss", t=T0 + 2110)
         self.assertIsNone(FG.load_state()["next_check_at"])
         cur2 = next(x for x in FG.load_state()["tasks"] if x["id"] == t1["id"])
         FG.resume_task(cfg, t1["id"], rev=cur2["rev"], account="boss", t=T0 + 2120, rng=random.Random(4))
-        nxt_resumed = FG.load_state()["next_check_at"]
-        self.assertTrue(round(T0 + 2120) + 600 <= nxt_resumed <= round(T0 + 2120) + 720)
+        self.assertEqual(FG.load_state()["next_check_at"], round(T0 + 2120) + 600)
 
     def test_target_change_clears_error_backoff_idempotent_running_and_preview_exclude(self):
         cfg = self._cfg(public_max=4, private_max=4)
@@ -1797,6 +1857,119 @@ class FleetGrabEditTest(_GrabBase):
         self.assertEqual(s["by_sid"]["23-15151"]["status"], "cleanup_failed")
         self.assertEqual(s["by_sid"]["23-15151"]["id"], t1["id"])
         self.assertNotIn("23-15999", s["by_sid"])
+
+    def test_1254_grab_scheduler_wakes_at_15s_and_idle_standby_safe(self):
+        """#1254 R2：SCM 抢卡设 15 秒时独立唤醒器精准到期执行，无任务/非主零请求，改配置立即重算且停机干净退出。"""
+        import threading
+        from labmon import serve as SV
+
+        cfg = self._cfg(public_max=4, private_max=4)
+        self.plat.specs["p-pub-a"][0]["quantityAvailable"] = 0
+        cli = self._login(T0)
+        ticks: list[float] = []
+        clock = [T0]
+        stop_ev = threading.Event()
+        sched = SV._GrabScheduler(
+            stop_ev,
+            now_fn=lambda: clock[0],
+            scm_tick_fn=lambda now: (ticks.append(now), FO.auto_grab_tick(cfg, hosts=[], t=now, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None))[1],
+            colab_due_fn=lambda _now: None,
+            idle_wait_s=30.0,
+            min_retry_s=2.0,
+        )
+        # 1. 无活跃守候任务：返回 30s 空闲等待，零平台请求
+        self.assertIsNone(FG.next_due_at(T0))
+        self.assertEqual(sched.step(), 30.0)
+        self.assertEqual(ticks, [])
+
+        # 2. 注册唤醒钩子；创建任务并修改为 15s 均触发唤醒事件并把等待缩短为 15s（绝不拉频 Overview 60s）
+        FG.set_grab_wake_hook(sched.wake.set)
+        try:
+            FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+            self.assertTrue(sched.wake.is_set())
+            sched.wake.clear()
+            self.assertAlmostEqual(sched.step(), 60.0, delta=0.5)
+            FG.update_settings({"interval_s": 15}, account="boss", t=T0)
+            self.assertTrue(sched.wake.is_set())
+            self.assertAlmostEqual(sched.step(), 15.0, delta=0.5)
+
+            # 3. 备节点（LS.primary=False）不执行巡检
+            with mock.patch.object(SV.LS, "primary", return_value=False):
+                clock[0] = T0 + 15
+                self.assertEqual(sched.step(), 30.0)
+                self.assertEqual(ticks, [])
+
+            # 4. 主节点推进至 T0+15 到期精准触发 auto_grab_tick，并把下次等待推进至下一轮 15s
+            wait_after = sched.step()
+            self.assertEqual(len(ticks), 1)
+            self.assertAlmostEqual(wait_after, 15.0, delta=0.5)
+            self.assertEqual(FG.load_state()["next_check_at"], round(T0 + 30))
+
+            # 5. 后台线程 loop 收到停机信号立即干净退出不泄漏
+            th = threading.Thread(target=sched.loop, daemon=True)
+            th.start()
+            stop_ev.set()
+            sched.wake.set()
+            th.join(timeout=2.0)
+            self.assertFalse(th.is_alive())
+        finally:
+            FG.clear_grab_wake_hook(sched.wake.set)
+
+    def test_1254_r2_concurrent_auto_grab_tick_calls_pools_once(self):
+        """#1254 R2 熔断回归：双线程在 T0+15 并发进入 auto_grab_tick，以及锁外读旧态后入锁前被推进，pools() 均严格最多 1 次。"""
+        from contextlib import contextmanager
+        import threading
+
+        cfg = self._cfg(public_max=4, private_max=4)
+        self.plat.specs["p-pub-a"][0]["quantityAvailable"] = 0
+        cli = self._login(T0)
+        FG.update_settings({"interval_s": 15}, account="boss", t=T0)
+        FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
+        self.assertEqual(FG.load_state()["next_check_at"], round(T0 + 15))
+
+        # 场景 A：双线程并发进入 auto_grab_tick（线程 1 持锁调 pools 时放行线程 2 尝试并入）
+        entered = threading.Event()
+        release = threading.Event()
+        pool_calls = 0
+        orig_pools = cli.pools
+
+        def _slow_pools():
+            nonlocal pool_calls
+            pool_calls += 1
+            entered.set()
+            release.wait(timeout=2.0)
+            return orig_pools()
+
+        cli.pools = _slow_pools
+        t1 = threading.Thread(target=lambda: FO.auto_grab_tick(cfg, hosts=[], t=T0 + 15, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None))
+        t1.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+        FO.auto_grab_tick(cfg, hosts=[], t=T0 + 15, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None)
+        release.set()
+        t1.join(timeout=2.0)
+        self.assertEqual(pool_calls, 1)
+        self.assertEqual(FG.load_state()["next_check_at"], round(T0 + 30))
+
+        # 场景 B：模拟锁外读完旧态后、进入 _platform_slot 前 next_check_at 已被推进至 T0+45，锁内二次校验必拦下
+        FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 30)))
+        orig_slot = FO._platform_slot
+        advanced = False
+
+        @contextmanager
+        def _advancing_slot(*a, **kw):
+            nonlocal advanced
+            if not advanced:
+                advanced = True
+                FG.edit_state(lambda d: d.update(next_check_at=round(T0 + 45)))
+            with orig_slot(*a, **kw) as c:
+                yield c
+
+        pool_calls = 0
+        cli.pools = lambda: (_ for _ in ()).throw(AssertionError("锁内二次校验未拦截过期读态"))
+        with mock.patch.object(FO, "_platform_slot", side_effect=_advancing_slot):
+            FO.auto_grab_tick(cfg, hosts=[], t=T0 + 30, client=cli, notify_fn=lambda m, **kw: None, human=lambda: None)
+        self.assertTrue(advanced)
+        self.assertEqual(pool_calls, 0)
 
 
 if __name__ == "__main__":

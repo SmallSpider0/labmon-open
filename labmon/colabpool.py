@@ -37,8 +37,8 @@ from .colab_pool.model import (
     ColabPoolError, is_colab_pool_entry, is_colab_pool_id, colab_pool_owner, colab_pool_id, canonical_pool_id,
     split_colab_target, target_allowed, is_pending_legacy_colab_file, normalize_drive_summary, VALID_COLAB_ACCELS,
     MANAGED_SESSION_PREFIX, GRAB_SUBMIT_TIMEOUT_S, GRAB_LAUNCH_GRACE_S, GRAB_412_COOL_S, GRAB_429_BASE_S,
-    PROBE_COOL_S, effective_cap, GRAB_429_CAP_S, GRAB_MAX_TARGETS, GRAB_MIN_INTERVAL_S, GRAB_MAX_INTERVAL_S,
-    GRAB_DEFAULT_SETTINGS, normalize_colab_grab_settings, validate_colab_grab_settings, next_colab_random_check_at,
+    PROBE_COOL_S, effective_cap, GRAB_429_CAP_S, GRAB_MAX_TARGETS, GRAB_MIN_INTERVAL_S, GRAB_DEFAULT_INTERVAL_S, GRAB_MAX_INTERVAL_S,
+    GRAB_DEFAULT_SETTINGS, normalize_colab_grab_settings, validate_colab_grab_settings, next_colab_check_at,
     is_managed_session_name, is_pool_owned_session, colab_tier_key,
     normalize_colab_targets, GRAB_PROCESSED_OPS_LIMIT, GRAB_STOP_RETRY_BASE_S, GRAB_STOP_RETRY_CAP_S,
     GRAB_STOP_ALERT_STREAK, GRAB_LAUNCH_FAIL_TRIP,
@@ -74,7 +74,7 @@ from .colab_pool.views import (
     viewer_pools_sig, colab_pools_sig, get_pool_host_view,
 )
 from .colab_pool.grab import (
-    handle_grab_new_result, colab_grab_tick, handle_provider_heartbeat, handle_provider_ack, adopt_manual_session,
+    handle_grab_new_result, colab_grab_tick, next_colab_grab_due_at, handle_provider_heartbeat, handle_provider_ack, adopt_manual_session,
     update_colab_grab_settings, control_colab_grab_task, release_warm_card, request_provider_sync,
 )
 
@@ -101,14 +101,14 @@ __all__ = (
     "COLAB_SERIES_RANGES", "colab_pool_series", "overview_pools_for_user", "viewer_pools_sig", "colab_pools_sig",
     "VALID_COLAB_ACCELS", "MANAGED_SESSION_PREFIX", "GRAB_SUBMIT_TIMEOUT_S", "GRAB_LAUNCH_GRACE_S",
     "PROBE_COOL_S", "effective_cap", "GRAB_412_COOL_S", "GRAB_429_BASE_S", "GRAB_429_CAP_S", "GRAB_MAX_TARGETS",
-    "GRAB_MIN_INTERVAL_S", "GRAB_MAX_INTERVAL_S", "GRAB_DEFAULT_SETTINGS", "normalize_colab_grab_settings",
-    "validate_colab_grab_settings", "next_colab_random_check_at", "is_managed_session_name",
+    "GRAB_MIN_INTERVAL_S", "GRAB_DEFAULT_INTERVAL_S", "GRAB_MAX_INTERVAL_S", "GRAB_DEFAULT_SETTINGS",
+    "normalize_colab_grab_settings", "validate_colab_grab_settings", "next_colab_check_at", "is_managed_session_name",
     "is_pool_owned_session", "colab_tier_key", "normalize_colab_targets", "GRAB_PROCESSED_OPS_LIMIT",
     "GRAB_STOP_RETRY_BASE_S", "GRAB_STOP_RETRY_CAP_S", "GRAB_STOP_ALERT_STREAK", "GRAB_LAUNCH_FAIL_TRIP",
     "colab_provider_health_tick", "DispatchFrozen", "is_pool_dispatch_frozen", "record_grab_op_delivered", "record_stop_op_delivered", "is_pool_lease_frozen", "flush_pool_side_effects",
     "materialize_provider_command", "on_ephemeral_agent_synced", "reconcile_pool_project_handover",
     "dispatch_pool_lease_start", "dispatch_pool_lease_reset", "check_cu_budgets", "handle_grab_new_result",
-    "colab_grab_tick", "handle_provider_heartbeat", "handle_provider_ack", "adopt_manual_session",
+    "colab_grab_tick", "next_colab_grab_due_at", "handle_provider_heartbeat", "handle_provider_ack", "adopt_manual_session",
     "update_colab_grab_settings", "control_colab_grab_task", "release_warm_card", "request_provider_sync",
     "pool_host_summary", "get_pool_host_view",
 )

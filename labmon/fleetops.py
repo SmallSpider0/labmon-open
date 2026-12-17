@@ -122,6 +122,7 @@ _PLATFORM_IDLE = threading.Condition(_RELOGIN_LOCK)
 _PLATFORM_BUSY = False
 _STARTING: set[threading.Thread] = set()  # op.json 发布到线程可判活之间，由 LOCK 保护
 _POOL_REFRESH_LOCK = threading.Lock()   # 防止并发刷新穿透 60s 冷却并发打平台（#328）
+_GRAB_TICK_LOCK = threading.Lock()      # 防止 Overview.once 与 _GrabScheduler 等多入口并发重入 auto_grab_tick 连刷平台（#1254）
 POOL_REFRESH_COOL_S = 60         # 资源池余量只读刷新的冷却节流（秒，#328）
 PROBE_INTERVAL_S = 5 * 3600      # 平台登录态低频探活间隔（4–6 小时，单次只读 pools()，失败即停不重试，#319）
 SESSION_WARN_S = 12 * 3600       # 缺省临期阈值（12 小时）：JWT 距到期 ≤ lead_h 时标为即将过期（expiring）并触发自动续登
@@ -167,13 +168,14 @@ def clear_wake_hook(fn: Callable[[], None] | None = None) -> None:
 
 
 def _trigger_wake() -> None:
-    """在状态落盘且 op 锁释放后通知工作台尽快开始下一轮采集与接力。"""
+    """在状态落盘且 op 锁释放后通知工作台尽快开始下一轮采集与接力，并同步唤醒独立抢卡调度器。"""
     fn = _WAKE_HOOK
     if fn is not None:
         try:
             fn()
         except Exception:  # noqa: BLE001 — 唤醒回调异常绝不影响主流程
             pass
+    FG.notify_grab_wake()
 _ACTIVE_COUNT_KEYS = ("waitingCount", "pendingCount", "queueCount", "startingCount", "creatingCount")
 _ACTIVE_STATUS = frozenset({"0", "1", "6",
                             "running", "pending", "queued", "queueing", "waiting", "starting", "creating", "scheduling",
@@ -8084,19 +8086,53 @@ def _grab_launch_selected(
             pass
 
 
+def _grab_ready_cands(now: float) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, int]] | None:
+    """读取 grab.json 并校验是否存在已到期的可探测 waiting 任务（外层剪枝与平台锁内二次校验共用唯一实现）。"""
+    st = FG.load_state(strict=True)
+    waiting = FG.sorted_waiting(st)
+    if not waiting:
+        return None
+    nxt = st.get("next_check_at")
+    if isinstance(nxt, (int, float)) and now < float(nxt):
+        return None
+    ready_cands = [x for x in waiting if not (x.get("next_retry_at") and now < float(x["next_retry_at"]))]
+    if not ready_cands:
+        return None
+    snap_revs = {x["id"]: int(x.get("rev") or 0) for x in ready_cands}
+    return st, ready_cands, snap_revs
+
+
 def auto_grab_tick(
     cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
     client: P.Client | None = None, start_fn: _Start | None = None,
     notify_fn: _Notify | None = None, rng: random.Random | None = None,
     pace: float = 1.0, human: Callable[[], None] | None = None,
 ) -> list[str]:
-    """目标池自动抢卡共享随机轻巡检（#1098/#1108）：
-    - 仅主租约节点、无在途 op、未准备重启时执行；
+    """目标池自动抢卡共享固定轻巡检（#1098/#1108/#1254）：
+    - 仅主租约节点、无在途 op、未准备重启时执行；全入口经 _GRAB_TICK_LOCK 非阻塞互斥并在 _platform_slot 内二次校验到期状态防连刷；
     - 无任何 waiting 任务（且无到期任务）时 0 开销返回，绝不发平台请求；
     - 主备切换检测到 lease_owner 变更时自动暂停活跃任务并告警，绝不双节点重提；
     - 多任务共享单轮 1 次 cli.pools()，按 targets 顺序逐档探测并复用同轮池规格快照（单轮最多精查 3 池、禁回查 pools()），首命中即执行。"""
     if not LS.primary():
         return []
+    if not _GRAB_TICK_LOCK.acquire(blocking=False):
+        return []
+    try:
+        return _auto_grab_tick_locked(
+            cfg=cfg, hosts=hosts, t=t, client=client, start_fn=start_fn,
+            notify_fn=notify_fn, rng=rng, pace=pace, human=human,
+        )
+    finally:
+        _GRAB_TICK_LOCK.release()
+
+
+def _auto_grab_tick_locked(
+    *,
+    cfg: dict | None = None, hosts: list[dict] | None = None, t: float | None = None,
+    client: P.Client | None = None, start_fn: _Start | None = None,
+    notify_fn: _Notify | None = None, rng: random.Random | None = None,
+    pace: float = 1.0, human: Callable[[], None] | None = None,
+) -> list[str]:
     cfg = cfg if cfg is not None else F.conf()
     if not cfg:
         return []
@@ -8128,18 +8164,8 @@ def auto_grab_tick(
         _grab_notify(exp_t, emsg, notify_fn=notify_fn)
         out.append(emsg)
 
-    st = FG.load_state(strict=True)
-    waiting = FG.sorted_waiting(st)
-    if not waiting:
+    if _grab_ready_cands(now) is None:
         return out
-    nxt = st.get("next_check_at")
-    if isinstance(nxt, (int, float)) and now < float(nxt):
-        return out
-
-    ready_cands = [x for x in waiting if not (x.get("next_retry_at") and now < float(x["next_retry_at"]))]
-    if not ready_cands:
-        return out
-    snap_revs = {x["id"]: int(x.get("rev") or 0) for x in ready_cands}
 
     sess = session(now, cfg)
     if not (sess["logged_in"] and sess["state"] != "expired") and client is None:
@@ -8154,6 +8180,11 @@ def auto_grab_tick(
     with _platform_slot() as claimed:
         if not claimed or op().get("active") or DP.restarting():
             return out
+        # 持平台锁后重读 grab.json 二次校验到期状态，防止锁外读旧态与并发行程叠加连刷平台（#1254）
+        fresh = _grab_ready_cands(now)
+        if fresh is None:
+            return out
+        st, ready_cands, snap_revs = fresh
         with LOCK:
             cur_cli, cur_at = SESS.get("cli"), SESS.get("at")
         cli = client or cur_cli
@@ -8165,7 +8196,7 @@ def auto_grab_tick(
                 return out
 
         poll_settings_rev = int(st.get("settings_rev") or 0)
-        next_at = FG.next_random_check_at(now, st["settings"], rng=rng)
+        next_at = FG.next_check_at(now, st["settings"])
         try:
             rows = cli.pools()
         except P.AuthError as exc:
@@ -8262,7 +8293,7 @@ def auto_grab_tick(
 
 
 def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | None = None) -> list[str]:
-    """主看板每轮全局采集后统一调一次：低频探活 → 自动续登 → 平台登录态节制告警 → 两段式自动续租 → 平台故障核对与拉起。"""
+    """主看板每轮全局采集后统一调一次：低频探活 → 自动续登 → 平台登录态节制告警 → 两段式自动续租 → 目标池抢卡 → 平台故障核对与拉起。"""
     if not LS.primary():
         return []
     if snap and not (snap.get("lan") or {}).get("ok", True):
@@ -8273,31 +8304,31 @@ def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | N
         return []
     if not cfg:
         return []
-    now = time.time() if t is None else t
+    # 探活和续登可能阻塞，未指定时间时让各步骤在执行时自行取时。
     hosts = (snap or {}).get("hosts")
     out: list[str] = []
     try:
-        probe_session(cfg, hosts=hosts, t=now)
+        probe_session(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台登录态探活出错：{x}")
     try:
-        auto_relogin_tick(cfg, hosts=hosts, t=now)
+        auto_relogin_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台自动续登出错：{x}")
     try:
-        out += session_notices(cfg, hosts=hosts, t=now)
+        out += session_notices(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台登录态提醒出错：{x}")
     try:
-        out += auto_renew_tick(cfg, hosts=hosts, t=now)
+        out += auto_renew_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"自动续租调度出错：{x}")
     try:
-        out += auto_grab_tick(cfg, hosts=hosts, t=now)
+        out += auto_grab_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"目标池自动抢卡调度出错：{x}")
     try:
-        out += auto_recover_tick(cfg, hosts=hosts, t=now)
+        out += auto_recover_tick(cfg, hosts=hosts, t=t)
     except Exception as x:  # noqa: BLE001
         log(f"平台故障核对与拉起调度出错：{x}")
     return out

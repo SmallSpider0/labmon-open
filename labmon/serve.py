@@ -1087,6 +1087,96 @@ class Fleet:
             log("组内服务器：" + m)
 
 
+class _GrabScheduler:
+    """全站唯一独立抢卡到期唤醒器（SCM 目标池 + Colab 池共用，#1254）：
+    仅在主租约节点且存在活跃待抢任务时按最早 next_check_at 精确 Event.wait 到期唤醒，
+    直接触发 FO.auto_grab_tick() / CLP.colab_grab_tick()，不拉频全站主机 SSH 采集；
+    无待抢任务或非主节点时零平台请求、零额外采集，停机时立即唤醒退出。"""
+
+    IDLE_WAIT_S = 30.0
+    MIN_RETRY_S = 5.0
+    MIN_WAIT_S = 0.02
+
+    def __init__(
+        self,
+        shutdown_ev: threading.Event,
+        *,
+        now_fn: Callable[[], float] | None = None,
+        scm_due_fn: Callable[[float], float | None] | None = None,
+        scm_tick_fn: Callable[[float], list[str]] | None = None,
+        colab_due_fn: Callable[[float], float | None] | None = None,
+        colab_tick_fn: Callable[[float], Any] | None = None,
+        idle_wait_s: float = IDLE_WAIT_S,
+        min_retry_s: float = MIN_RETRY_S,
+    ) -> None:
+        self.shutdown_ev = shutdown_ev
+        self.wake = threading.Event()
+        self._lock = threading.Lock()
+        self._now = now_fn or _now
+        self._scm_due_fn = scm_due_fn or FG.next_due_at
+        self._scm_tick_fn = scm_tick_fn or self._run_scm_tick
+        self._colab_due_fn = colab_due_fn or CLP.next_colab_grab_due_at
+        # 只在显式注入时钟时固定节拍时间，平时由 Colab 逐池取时。
+        self._colab_tick_fn = colab_tick_fn or (lambda now: CLP.colab_grab_tick(t=now if now_fn is not None else None))
+        self._idle_wait_s = max(0.05, float(idle_wait_s))
+        self._min_retry_s = max(0.05, float(min_retry_s))
+
+    @staticmethod
+    def _run_scm_tick(now: float) -> list[str]:
+        snap = snapshot()
+        if snap and not (snap.get("lan") or {}).get("ok", True):
+            return []
+        hosts = (snap or {}).get("hosts")
+        return FO.auto_grab_tick(hosts=hosts, t=now)
+
+    def step(self) -> float:
+        """执行单步判定与到期调度，返回下次建议等待秒数（无活跃任务返回 IDLE_WAIT_S）。"""
+        if not LS.primary():
+            return self._idle_wait_s
+        deadlines: list[float] = []
+        with self._lock:
+            for label, due_fn, tick_fn in (
+                ("SCM 目标池抢卡", self._scm_due_fn, self._scm_tick_fn),
+                ("Colab 池抢卡", self._colab_due_fn, self._colab_tick_fn),
+            ):
+                now = self._now()
+                try:
+                    due_at = due_fn(now)
+                except Exception as exc:  # noqa: BLE001 — 单侧查到期异常不阻断另一侧
+                    log(f"{label}到期检查失败：{exc!r}")
+                    continue
+                if due_at is None:
+                    continue
+                if due_at <= now:
+                    try:
+                        tick_fn(now)
+                    except Exception as exc:  # noqa: BLE001 — 单次节拍异常不终止调度线程
+                        log(f"{label}到期调度异常：{exc!r}")
+                    after = self._now()
+                    try:
+                        due_at = due_fn(after)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if due_at is None:
+                        continue
+                    if due_at <= after:
+                        due_at = after + self._min_retry_s
+                deadlines.append(due_at)
+        if not deadlines:
+            return self._idle_wait_s
+        # 两侧串行执行，后端耗时也计入另一侧的等待或退避。
+        end_now = self._now()
+        return max(self.MIN_WAIT_S, min(deadlines) - end_now)
+
+    def loop(self) -> None:
+        while not self.shutdown_ev.is_set():
+            self.wake.clear()
+            wait_s = self.step()
+            if self.shutdown_ev.is_set():
+                break
+            self.wake.wait(timeout=wait_s)
+
+
 def proj_events(proj: Project, days: int | float = 30, *, who: U.Ident | None = None) -> dict:
     """项目页时间线要的主机事件（30 天）、同机别的项目的占用（occupancy，已跑的、在跑的与推演的排队，含 GPU 与纯 CPU 任务，#244）与配色（本项目的存储在项目快照的 storage，#53）：
     主机按项目快照里的主机（monitor.toml 写的加上登记所在的，collect.lanes_cfg；他人 member_auto 主机不带入实时占用）。同机别的项目的事件（它的任务作废、被挤掉，对它的暂停、优先）不给：会画进本项目的事件带、被当成本项目空档的原因；
@@ -1197,17 +1287,25 @@ class Server(_BoardHTTPServer):
         self.interval = interval             # serve --interval（加上的项目同样按它）
         self.lock = threading.Lock()
         self.shutdown_ev = threading.Event() # 停机/重启信号：置位后立即唤醒在途长轮询并关闭 Keep-Alive（#526）
+        self.grab_sched = _GrabScheduler(self.shutdown_ev)
+        FG.set_grab_wake_hook(self.grab_sched.wake.set)
         C.ui_version()                       # 预热前端资源与版本指纹缓存（与 HTML meta 共用 collect._asset_bundle，#559）
 
     def begin_shutdown(self) -> None:
-        """标记服务开始停机，立即唤醒所有在途长轮询（/api/wait、/api/agent/poll，#526/#1228）。"""
+        """标记服务开始停机，立即唤醒所有在途长轮询与抢卡调度线程（/api/wait、/api/agent/poll、_GrabScheduler，#526/#1228/#1254）。"""
         self.shutdown_ev.set()
+        grab_sched = getattr(self, "grab_sched", None)
+        if grab_sched is not None:
+            grab_sched.wake.set()
         WT.wake_commit_waiters()
         AG.wake_pollers()
 
     def shutdown(self) -> None:
         self.begin_shutdown()
         FO.clear_wake_hook(self.overview.wake.set)
+        grab_sched = getattr(self, "grab_sched", None)
+        if grab_sched is not None:
+            FG.clear_grab_wake_hook(grab_sched.wake.set)
         super().shutdown()
 
     def sync(self) -> list[str]:
@@ -5526,6 +5624,7 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
 
     threading.Thread(target=supervise_supply, name="colab-supply", daemon=True).start()
     threading.Thread(target=srv.fleet.loop, name="fleet", daemon=True).start()
+    threading.Thread(target=srv.grab_sched.loop, name="grab-sched", daemon=True).start()
     if HC.enabled():                                  # 看板服务跑在 WSL 里：体检所在的 Windows 机（#166），计划维护期间不推（maint，#165）
         threading.Thread(target=HC.loop, name="hostcheck", daemon=True).start()
     if pub:

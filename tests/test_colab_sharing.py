@@ -360,7 +360,7 @@ class SharingTest(MediumTest):
         self.assertNotIn("has_custom_config", next(p for p in pool.overview_pools_for_user(gamma_id) if p["pool_id"] == self.pid))
         self.assertNotIn("has_custom_config", pool.get_pool(self.pid, for_viewer=gamma_id))
 
-        pool.update_colab_grab_settings("colab:delta", {"min_min": 3}, who=delta_id)
+        pool.update_colab_grab_settings("colab:delta", {"interval_s": 180}, who=delta_id)
         self.assertTrue(next(p for p in pool.overview_pools_for_user(delta_id) if p["pool_id"] == "colab:delta")["has_custom_config"])
 
     def test_token_expired_and_auth_errors_auto_retry_grant_and_revoke(self):

@@ -38,7 +38,7 @@ from .model import (
     _pool_effective_targets, _provider_row, _provider_sample_baseline, _queue_cancel_in_tx,
     _queue_cleanup_in_tx, _queue_outbox_in_tx, _record_processed_op, _refresh_unsubmitted_task_targets,
     _save_grab_in_tx, _session_matches_targets, _update_mem_watermark, canonical_pool_id, colab_pool_owner,
-    colab_tier_key, is_managed_session_name, is_pool_owned_session, next_colab_random_check_at,
+    colab_tier_key, is_managed_session_name, is_pool_owned_session, next_colab_check_at,
     normalize_colab_targets, validate_colab_grab_settings,
 )
 from .pools import (
@@ -99,16 +99,15 @@ def _ensure_colab_waiting_next_check(
     grab: dict[str, Any],
     now: float,
     *,
-    rng: random.Random | None = None,
     force_recalc: bool = False,
 ) -> int | None:
-    """按 Colab 池 [min_s, max_s] 维护 next_check_at（无 waiting 清零；支持最短 30 秒间隔）。"""
+    """按 Colab 池固定 interval_s 维护 next_check_at（无 waiting 清零；最低 15 秒、默认 30 秒）。"""
     has_waiting = any(x.get("status") == "waiting" for x in grab.get("tasks") or [])
     if not has_waiting:
         grab["next_check_at"] = None
         return None
     if force_recalc or not isinstance(grab.get("next_check_at"), (int, float)):
-        grab["next_check_at"] = next_colab_random_check_at(now, grab.get("settings") or GRAB_DEFAULT_SETTINGS, rng=rng)
+        grab["next_check_at"] = next_colab_check_at(now, grab.get("settings") or GRAB_DEFAULT_SETTINGS)
     return int(grab["next_check_at"])
 
 
@@ -117,20 +116,19 @@ def _schedule_colab_next_check(
     pool_targets: Sequence[dict[str, Any]],
     now: float,
     *,
-    rng: random.Random | None = None,
     force_recalc: bool = False,
     immediate_if_ready: bool = False,
 ) -> int | None:
     """统一维护 Colab 池 next_check_at（唯一实现）：
     - 无未过期 waiting 任务时交 _ensure_colab_waiting_next_check 清理或维持；
-    - 全可用档位均处于 412 冷却时对齐最早冷却到期时刻，不被随机巡检窗拉长；
-    - 仍有未冷却可用档位时，immediate_if_ready=True 立即顺延（round(now)），否则按 Colab 秒级巡检区间排期。"""
+    - 全可用档位均处于 412 冷却时对齐最早冷却到期时刻，不被固定巡检间隔拉长；
+    - 仍有未冷却可用档位时，immediate_if_ready=True 立即顺延（round(now)），否则按 Colab 固定 interval_s 排期。"""
     waiting = [
         x for x in (grab.get("tasks") or [])
         if x.get("status") == "waiting" and not FG.is_expired(x, now)
     ]
     if not waiting:
-        return _ensure_colab_waiting_next_check(grab, now, rng=rng, force_recalc=force_recalc)
+        return _ensure_colab_waiting_next_check(grab, now, force_recalc=force_recalc)
     has_ready = False
     cool_untils: list[float] = []
     for t in waiting:
@@ -150,7 +148,7 @@ def _schedule_colab_next_check(
         nxt = round(now)
         grab["next_check_at"] = nxt
         return nxt
-    return _ensure_colab_waiting_next_check(grab, now, rng=rng, force_recalc=force_recalc)
+    return _ensure_colab_waiting_next_check(grab, now, force_recalc=force_recalc)
 
 
 def _mark_refused_grab(att: dict[str, Any], task: dict[str, Any], ts: int) -> None:
@@ -240,7 +238,7 @@ def _apply_grab_failure(
         next_tier, _, _ = _select_next_colab_tier(task_targets, reply.grab, reply.now)
         _schedule_colab_next_check(
             reply.grab, pool_targets, reply.now,
-            rng=rng, force_recalc=True,
+            force_recalc=True,
             immediate_if_ready=(reply.task["status"] == "waiting"),
         )
         reply.out.update(action="cooled_412", next_tier=next_tier)
@@ -283,7 +281,7 @@ def _apply_grab_failure(
             )
         _schedule_colab_next_check(
             reply.grab, pool_targets, reply.now,
-            rng=rng, force_recalc=False,
+            force_recalc=False,
             immediate_if_ready=(reply.task["status"] == "waiting"),
         )
         reply.task["updated_at"] = ts
@@ -436,6 +434,7 @@ def handle_grab_new_result(
         log_events(events, now)
     if notify_msg is not None:
         _notify_colab_grab(notify_msg[0], notify_msg[1])
+    FG.notify_grab_wake()
     return out
 
 
@@ -756,6 +755,56 @@ def _visible_next_check(conn: sqlite3.Connection | None, pid: str, grab: Mapping
     return plan.next_check
 
 
+def next_colab_grab_due_at(now: float | None = None) -> float | None:
+    """只读计算全部 Colab 池自动抢卡最早需要唤醒的绝对时间戳（复用 _visible_next_check，零写锁零空转）。"""
+    cur = util.now() if now is None else float(now)
+    with DB.colab_read_conn() as conn:
+        if conn is None:
+            return None
+        rows = conn.execute(f"{_POOL_SELECT} ORDER BY pool_id ASC").fetchall()
+        if not rows:
+            return None
+        from .. import agent as AG
+        due_list: list[float] = []
+        for row in rows:
+            pid = str(row[0])
+            pstat = AG.provider_status(pid, t=cur)
+            if not (pstat["online"] and pstat["reconciled"]):
+                continue
+            _, grab = _pool_grab(row)
+            if grab.get("lease_frozen") or supply_blocked(pid, cur):
+                continue
+            targets = _pool_effective_targets(row, grab)
+            if any(t.get("status") == "waiting" for t in grab["tasks"]):
+                if any(t.get("status") == "waiting" and FG.is_expired(t, cur) for t in grab["tasks"]):
+                    due_list.append(cur)
+                    continue
+                nxt = _visible_next_check(conn, pid, grab, targets, cur, int(row[3]), True)
+                if nxt is not None:
+                    due_list.append(float(nxt))
+                continue
+            if any(t.get("status") == "needs_reconcile" for t in grab["tasks"]):
+                continue
+            if not conn.execute("SELECT 1 FROM colab_jobs WHERE pool_id = ? AND status = 'queued' LIMIT 1", (pid,)).fetchone():
+                continue
+            max_c = effective_cap(int(row[3]), grab, new_at=cur)
+            if _occupied_pool_slots_in_conn(conn, pid, grab, cur) >= max_c:
+                continue
+            sup_jids = {int(k) for k in (grab.get("suppressed_jobs") or {}) if str(k).isdigit()}
+            active_jids = {
+                int(t["job_id"]) for t in grab["tasks"]
+                if t.get("status") not in FG.TERMINAL_STATUSES and isinstance(t.get("job_id"), int)
+            }
+            board_jobs = _prefetch_board_deps_for_pool(pid, cur)
+            if _next_queued_job_in_conn(
+                conn, pid, grab=grab, targets=targets,
+                exclude_job_ids=active_jids | sup_jids, include_inflight_grabs=True,
+                board_jobs=board_jobs, now=cur,
+            ) is not None:
+                due_list.append(cur)
+        return min(due_list) if due_list else None
+
+
 def _tick_pool_dispatch_new_in_tx(
     conn: sqlite3.Connection,
     pid: str,
@@ -768,7 +817,6 @@ def _tick_pool_dispatch_new_in_tx(
     occupied: int,
     board_jobs: Mapping[tuple[str, str], Mapping[str, Any]] | None,
     now: float,
-    rng: random.Random | None,
     pool_res: dict[str, Any],
 ) -> bool:
     """单池抢卡节拍后半段：按当前公平排位派发，落库 submitting + op_id 并事务化登记 `new`（P1-08/P1-N07）。"""
@@ -778,7 +826,7 @@ def _tick_pool_dispatch_new_in_tx(
     prev = grab.get("next_check_at")
     if decision.skip:
         if not grab.get("lease_frozen") and any(t.get("status") == "waiting" for t in grab["tasks"]):
-            _schedule_colab_next_check(grab, targets, now, rng=rng)
+            _schedule_colab_next_check(grab, targets, now)
         return prev != grab.get("next_check_at")
     for cand in decision.cancel:
         cand.update(status="cancelled", done_at=ts, updated_at=ts, rev=cand["rev"] + 1,
@@ -828,7 +876,7 @@ def _tick_pool_dispatch_new_in_tx(
     cand["updated_at"] = ts
     cand["rev"] = int(cand.get("rev") or 0) + 1
     grab["last_check"] = {"t": ts, "dispatched": op_id, "tier": tier_i, "accel": chosen["accel"]}
-    grab["next_check_at"] = next_colab_random_check_at(now, grab["settings"], rng=rng)
+    grab["next_check_at"] = next_colab_check_at(now, grab["settings"])
     _queue_outbox_in_tx(
         grab,
         "new",
@@ -858,7 +906,6 @@ def colab_grab_tick(
     if not LS.primary():
         return {"ok": True, "skipped": "standby", "pools": {}}
     ensure_migrated()
-    now = util.now() if t is None else float(t)
     owner_node = LS.ident()
 
     with DB.colab_read_conn() as conn:
@@ -871,6 +918,7 @@ def colab_grab_tick(
     from .. import agent as AG
     results: dict[str, Any] = {}
     for pid in pids:
+        now = util.now() if t is None else float(t)
         pstat = AG.provider_status(pid, t=now)
         prov_online = bool(pstat["online"] and pstat["reconciled"])
         board_jobs = _prefetch_board_deps_for_pool(pid, now)
@@ -910,7 +958,7 @@ def colab_grab_tick(
             c2 = _tick_pool_dispatch_new_in_tx(
                 conn, pid, owner, max_c, targets, grab,
                 prov_online=prov_online, occupied=occupied,
-                board_jobs=board_jobs, now=now, rng=rng, pool_res=pool_res,
+                board_jobs=board_jobs, now=now, pool_res=pool_res,
             )
             if changed or c1 or c2:
                 _save_grab_in_tx(conn, pid, pstate, grab, now)
@@ -1164,7 +1212,8 @@ def handle_provider_heartbeat(
         if events:
             log_events(events, now)
 
-    tick_out = colab_grab_tick(pid, t=now, rng=rng)
+    tick_out = colab_grab_tick(pid, t=t, rng=rng)
+    FG.notify_grab_wake()
     pool = get_pool(pid, default_if_missing=True)
     return {
         "ok": True,
@@ -1407,6 +1456,7 @@ def _handle_stop_ack(
     flush_pool_side_effects(pid, t=now)
     if notify_msg is not None:
         _notify_colab_grab(notify_msg[0], notify_msg[1])
+    FG.notify_grab_wake()
     return out
 
 
@@ -1856,7 +1906,8 @@ def update_colab_grab_settings(
     t: float | None = None,
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
-    """池主更新 Colab 池自动抢卡巡检节奏 [min_min, max_min]、默认守候时长或有序 targets 档位。"""
+    """池主更新 Colab 池自动抢卡固定巡检间隔 interval_s、默认守候时长或有序 targets 档位。"""
+    del rng
     LS.need("更新 Colab 池抢卡配置")
     ensure_migrated()
     pid = need_pool_owner(pool_id, who)
@@ -1872,10 +1923,10 @@ def update_colab_grab_settings(
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
         pstate, grab = _pool_grab(row)
-        if any(k in body for k in ("min_s", "max_s", "min_min", "max_min", "default_wait_h")):
+        if any(k in body for k in ("interval_s", "default_wait_h")):
             grab["settings"] = validate_colab_grab_settings(dict(body), grab.get("settings") or GRAB_DEFAULT_SETTINGS)
             grab["settings_rev"] = int(grab.get("settings_rev") or 0) + 1
-            _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, rng=rng, force_recalc=True)
+            _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
         if "targets" in body:
             if body.get("targets") is None:
                 grab["targets"] = []
@@ -1917,6 +1968,7 @@ def update_colab_grab_settings(
                         g2["control_gen"] = new_max
                         _save_grab_in_tx(conn2, pid, ps2, g2, now)
     log_events([{"kind": "grab", "host": pid, "who": actor, "msg": f"{actor} 更新了 Colab 池 {pid} 的自动抢卡配置"}], now)
+    FG.notify_grab_wake()
     return {"ok": True, "pool_id": pid, **out}
 
 
@@ -2044,7 +2096,7 @@ def control_colab_grab_task(
             grab["error_streak"] = 0
             if isinstance(task.get("job_id"), int):
                 grab.get("suppressed_jobs", {}).pop(str(task["job_id"]), None)
-            _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, rng=rng, force_recalc=True)
+            _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
         elif action == "cancel":
             if st in FG.TERMINAL_STATUSES:
                 raise ColabPoolError(409, f"任务 {tid} 已结束（{st}）")
@@ -2087,7 +2139,7 @@ def control_colab_grab_task(
     flush_pool_side_effects(pid, t=now)
     tick_res: dict[str, Any] | None = None
     if action == "try_now":
-        tick_res = colab_grab_tick(pid, t=now, rng=rng)
+        tick_res = colab_grab_tick(pid, t=t, rng=rng)
         with DB.colab_read_conn() as rconn:
             r_row = rconn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone() if rconn is not None else None
         if r_row is not None:
@@ -2098,6 +2150,7 @@ def control_colab_grab_task(
     if action == "resume":
         _sync_resume_control_gen(pid, now)
     log_events([{"kind": "grab", "host": pid, "who": actor, "msg": f"{actor} 对 Colab 池 {pid} 抢卡任务 {tid} 执行 {action}"}], now)
+    FG.notify_grab_wake()
     out: dict[str, Any] = {"ok": True, "pool_id": pid, "task": task_copy}
     if tick_res is not None:
         out["dispatched"] = (tick_res.get("pools") or {}).get(pid, {}).get("dispatched") or []

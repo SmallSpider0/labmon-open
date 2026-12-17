@@ -3036,7 +3036,7 @@ function registerFleetGrab(ctx) {
       }
       if (u === "fleet/grab/settings") {
         return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({
-          settings: {min_min: body.min_min, max_min: body.max_min, default_wait_h: body.default_wait_h}, grab: gv,
+          settings: {interval_s: body.interval_s, default_wait_h: body.default_wait_h}, grab: gv,
         })};
       }
       if (u === "fleet/grab/priority") {
@@ -3048,8 +3048,8 @@ function registerFleetGrab(ctx) {
         }
         return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({
           task: {id: body.id, rev: (body.rev || 1) + 1, priority: body.priority, targets: body.targets},
-          settings: {min_min: body.min_min ?? 1, max_min: body.max_min ?? 5, default_wait_h: 48},
-          rev: 16, settings_rev: (body.settings_rev ?? 2) + (body.min_min != null ? 1 : 0),
+          settings: {interval_s: body.interval_s ?? 60, default_wait_h: 48},
+          rev: 16, settings_rev: (body.settings_rev ?? 2) + (body.interval_s != null ? 1 : 0),
           msg: `已保存任务 ${body.id} 配置`, grab: gv,
         })};
       }
@@ -3094,7 +3094,10 @@ function registerFleetGrab(ctx) {
     const gDrw = drw(A, "#/hosts/scm/grab");
     clean(gDrw, "#1098 自动抢卡抽屉");
     has(gDrw, 'class="grab-status-bar"', "抽屉顶部应渲染 1 行紧凑状态条");
-    has(gDrw, "检查间隔：1–5 分钟 · 点击调整自动检查", "检查参数表单应默认收进清晰提示点击调整自动检查的折叠摘要栏");
+    has(gDrw, "检查间隔：1 分钟 · 点击调整自动检查", "检查参数表单应默认收进清晰提示点击调整自动检查的折叠摘要栏");
+    has(gDrw, 'data-ax="fleet-grab"', "SCM 巡检设置应复用全站共用单端点时间轴");
+    has(gDrw, "最低 15 秒（再低可能触发平台限流）", "SCM 巡检设置应提示最低 15 秒防限流");
+    ok(!gDrw.includes("最短间隔") && !gDrw.includes("最长间隔"), "SCM 巡检设置不得再出现旧双输入框");
     ok(!/<details[^>]*data-grabcfgfold[^>]*\bopen\b/.test(gDrw), "巡检节奏设置折叠区默认必须处于关闭状态");
     has(gDrw, 'data-grab="edit-open"', "静止态任务卡片应渲染统一的「编辑」按钮");
     ok(!gDrw.includes("调优先级"), "卡片按钮组应升级为统一「编辑」，不再渲染孤立的「调优先级」按钮");
@@ -3198,7 +3201,7 @@ function registerFleetGrab(ctx) {
     // (3) P2：快捷进入向导时尚未加载 GRAB.data，异步 grabLoad 返回真实 default_wait_h（null 无限 / 72h）自动同步且不覆盖用户手改值
     const SSync = JSON.parse(JSON.stringify(SG));
     delete SSync.fleet.ops.grab_view;
-    let respSettings = {min_min: 1, max_min: 5, default_wait_h: null};
+    let respSettings = {interval_s: 60, default_wait_h: null};
     const SyncCtx = mkCtx(ovSrc, SSync, {hash: "#/hosts/scm", filename: "overview.js", me: ADMIN_ME, fetch: async (u) => {
       if (String(u).includes("fleet/grab.json")) return {ok: true, status: 200, headers: {get: () => null}, json: async () => ({...gv, settings: respSettings})};
       return {ok: false, status: 501, headers: {get: () => null}, json: async () => ({})};
@@ -3209,11 +3212,11 @@ function registerFleetGrab(ctx) {
     ok(run(SyncCtx, "GWIZ.infinite === false && Number(GWIZ.wait_h) === 48 && !GWIZ.waitTouched"), "异步数据未到达前向导先以缺省 48 小时打开");
     for (let step = 0; step < 10 && syncTimers.length; step++) await syncTimers.shift()();
     ok(run(SyncCtx, "GWIZ.infinite === true && !GWIZ.waitTouched"), "异步返回 default_wait_h=null 时未手改向导应同步为无限守候");
-    respSettings = {min_min: 1, max_min: 5, default_wait_h: 72};
+    respSettings = {interval_s: 60, default_wait_h: 72};
     await run(SyncCtx, "grabLoad(true)");
     ok(run(SyncCtx, "GWIZ.infinite === false && Number(GWIZ.wait_h) === 72"), "异步返回 default_wait_h=72 时未手改向导应同步为 72 小时");
     run(SyncCtx, 'grabAct("wiz-wait", {val: "24"})');
-    respSettings = {min_min: 1, max_min: 5, default_wait_h: 168};
+    respSettings = {interval_s: 60, default_wait_h: 168};
     await run(SyncCtx, "grabLoad(true)");
     ok(run(SyncCtx, "GWIZ.waitTouched === true && Number(GWIZ.wait_h) === 24"), "用户手工修改守候时长后异步加载绝不得覆盖");
 
@@ -3259,29 +3262,38 @@ function registerFleetGrab(ctx) {
     has(edHtml, 'data-ge="infinite"', "编辑表单应含无限守候开关");
     has(edHtml, 'data-geadv', "次级配置应收进可折叠 dfold 容器");
     ok(!/<details[^>]*data-geadv[^>]*\bopen\b/.test(edHtml), "次级配置折叠区默认必须处于关闭状态");
-    has(edHtml, "更多设置（巡检 1–5 分 · 不强停在跑实验 · 命中次优后继续）", "次级配置折叠摘要必须清晰回显当前巡检与策略摘要");
+    has(edHtml, "更多设置（巡检 1 分钟 · 不强停在跑实验 · 命中次优后继续）", "次级配置折叠摘要必须清晰回显当前巡检与策略摘要");
     has(edHtml, 'data-ge="force_stop"', "跨池迁移任务编辑表单应展示强停开关");
     has(edHtml, 'data-ge="continue_upgrade"', "多档任务编辑表单应展示命中次优档继续守候更优档开关");
-    has(edHtml, 'data-ge="min_min"', "编辑表单应含队列巡检间隔快捷输入");
-    has(edHtml, "全队列共享单次查询，修改后立即生效", "轮询间隔快捷区应标明全队列共享说明");
-    // 巡检区间校验出错自动展开折叠区，且 15s 轮询后仍保持展开态防反弹
-    run(A, 'GRAB.edit.advOpen = false; grabInput({dataset: {ge: "min_min"}, value: "10"}, "input"); render(false);');
-    ok(/<details[^>]*data-geadv[^>]*\bopen\b/.test(el(A, "drwp").innerHTML), "巡检区间校验出错时次级配置折叠区须自动展开");
-    run(A, 'grabInput({dataset: {ge: "min_min"}, value: "2"}, "input"); grabInput({dataset: {ge: "max_min"}, value: "4"}, "input");');
+    has(edHtml, 'data-ax="fleet-grab-edit"', "编辑表单应复用共用单端点时间轴");
+    has(edHtml, 'data-ge="interval_s"', "编辑表单应含单一固定巡检间隔秒数输入");
+    has(edHtml, "全队列共享单次查询，最低 15 秒", "轮询间隔快捷区应标明全队列共享与限流提示");
+    // 巡检间隔校验出错（14s）自动展开折叠区，且 15s 轮询后仍保持展开态防反弹
+    run(A, 'GRAB.edit.advOpen = false; grabInput({dataset: {ge: "interval_s"}, value: "14"}, "input"); render(false);');
+    ok(/<details[^>]*data-geadv[^>]*\bopen\b/.test(el(A, "drwp").innerHTML), "巡检间隔校验出错时次级配置折叠区须自动展开");
+    run(A, 'grabInput({dataset: {ge: "interval_s"}, value: "120"}, "input");');
     // 修改草稿 + 15s/30s 轮询 grabApplyView 防反弹校验（含 advOpen 展开态保持与摘要更新）
     run(A, 'grabAct("edit-tier-up", {idx: "1"}); grabInput({dataset: {ge: "priority"}, value: "12"}, "input"); grabInput({dataset: {ge: "force_stop"}, checked: true}, "change"); grabInput({dataset: {ge: "note"}, value: "草稿不丢"}, "input"); grabAct("edit-wait", {val: "72"});');
     run(A, 'grabApplyView(JSON.parse(JSON.stringify(D.fleet.ops.grab_view))); render(false);');
     const edAfterPoll = el(A, "drwp").innerHTML;
-    ok(run(A, 'GRAB.edit?.id === "g_wait0" && GRAB.edit.advOpen === true && GRAB.edit.priority === "12" && GRAB.edit.force_stop === true && GRAB.edit.note === "草稿不丢" && GRAB.edit.min_min === "2" && GRAB.edit.max_min === "4" && GRAB.edit.wait_h === "72" && GRAB.edit.targets[0].pool === "pool-backup"'), "轮询刷新 grabApplyView + render 不得覆盖草稿或合上已展开的折叠区");
+    ok(run(A, 'GRAB.edit?.id === "g_wait0" && GRAB.edit.advOpen === true && GRAB.edit.priority === "12" && GRAB.edit.force_stop === true && GRAB.edit.note === "草稿不丢" && GRAB.edit.interval_s === "120" && GRAB.edit.wait_h === "72" && GRAB.edit.targets[0].pool === "pool-backup"'), "轮询刷新 grabApplyView + render 不得覆盖草稿或合上已展开的折叠区");
     ok(/<details[^>]*data-geadv[^>]*\bopen\b/.test(edAfterPoll), "15s 轮询重绘后已展开的次级折叠区必须保持展开");
-    has(edAfterPoll, "更多设置（巡检 2–4 分 · 允许强停 · 命中次优后继续 · 备注：草稿不丢）", "折叠摘要应动态回显最新修改后的配置");
-    // 本地校验拦截非法 min_min > max_min
-    run(A, 'grabInput({dataset: {ge: "min_min"}, value: "10"}, "input")');
-    ok(run(A, 'grabEditValidate().includes("最短巡检间隔不能大于最长巡检间隔")'), "非法巡检区间须在提交前被实时校验拦截");
-    run(A, 'grabInput({dataset: {ge: "min_min"}, value: "2"}, "input")');
+    has(edAfterPoll, "更多设置（巡检 2 分钟 · 允许强停 · 命中次优后继续 · 备注：草稿不丢）", "折叠摘要应动态回显最新修改后的配置");
+    // 本地校验拦截非法 < 15 秒
+    run(A, 'grabInput({dataset: {ge: "interval_s"}, value: "14"}, "input")');
+    ok(run(A, 'grabEditValidate().includes("15–3600")'), "小于 15 秒巡检间隔须在提交前被实时校验拦截");
+    run(A, 'grabInput({dataset: {ge: "interval_s"}, value: "120"}, "input")');
     await run(A, 'grabAct("edit-save")');
     const edCall = calls.find(([u]) => u === "fleet/grab/edit");
-    ok(!!edCall && edCall[2].id === "g_wait0" && edCall[2].priority === 12 && edCall[2].force_stop === true && edCall[2].max_wait_h === 72 && edCall[2].min_min === 2 && edCall[2].max_min === 4 && edCall[2].settings_rev === 2 && edCall[2].note === "草稿不丢" && edCall[2].targets[0].pool === "pool-backup", "保存修改应携带完整变更与 settings_rev 提交 POST /fleet/grab/edit");
+    ok(!!edCall && edCall[2].id === "g_wait0" && edCall[2].priority === 12 && edCall[2].force_stop === true && edCall[2].max_wait_h === 72 && edCall[2].interval_s === 120 && edCall[2].settings_rev === 2 && edCall[2].note === "草稿不丢" && edCall[2].targets[0].pool === "pool-backup", "保存修改应携带完整变更与 interval_s / settings_rev 提交 POST /fleet/grab/edit");
+    // 顶部设置区：时间轴/输入框调 15 秒保存通过，14 秒拦截
+    run(A, 'grabApplyCfgAxis(15);');
+    await run(A, 'grabAct("cfg-save")');
+    const cfg15Call = calls.filter(([u]) => u === "fleet/grab/settings").at(-1);
+    ok(!!cfg15Call && cfg15Call[2]?.interval_s === 15, "SCM 顶部设置区应允许保存 15 秒固定间隔：" + JSON.stringify(cfg15Call));
+    run(A, 'grabInput({dataset: {grabCfg: "interval_s"}, value: "14"}, "input");');
+    ok(run(A, 'grabCheckCfg().body === null && grabCheckCfg().errs.length > 0'), "SCM 顶部设置区输入 14 秒应拦截");
+    run(A, 'grabAct("cfg-reset");');
     ok(run(A, "GRAB.edit === null"), "保存成功后应自动收起编辑表单");
     // tripped open 任务也可编辑，且不显示跨池强停开关；统一优先级范围 0–9999（向导与编辑同源）
     run(A, 'grabAct("edit-open", {id: "g_trip2"})');

@@ -446,7 +446,7 @@ class ColabGrabStateMachineTest(MediumTest):
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=t_later)["grab"]["tasks"][0]["status"], "submitting")
 
         # 仅改巡检间隔保留 None；显式设 24h 后新建任务 expires_at 生效；再设 0 存回 None
-        s_keep = CLP.update_colab_grab_settings(pid, {"min_min": 2, "max_min": 6}, who=alice, t=t_later + 10)["settings"]
+        s_keep = CLP.update_colab_grab_settings(pid, {"interval_s": 120}, who=alice, t=t_later + 10)["settings"]
         self.assertIsNone(s_keep["default_wait_h"])
         s_24 = CLP.update_colab_grab_settings(pid, {"default_wait_h": 24}, who=alice, t=t_later + 20)["settings"]
         self.assertEqual(s_24["default_wait_h"], 24)
@@ -464,7 +464,7 @@ class ColabGrabStateMachineTest(MediumTest):
         self.assertEqual(FG.POOL_COOL_S, 180)
         pid, alice, _ = _seed_pool_env(self)
         CLP.update_colab_grab_settings(
-            pid, {"min_min": 3, "max_min": 7, "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}]},
+            pid, {"interval_s": 180, "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}]},
             who=alice, t=T0,
         )
         _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_412 | python train.py", alice, t=T0)
@@ -506,7 +506,7 @@ class ColabGrabStateMachineTest(MediumTest):
         """#1208：首档 412 冷却后次档 400 无资格时，next_check_at 对齐剩余唯一可用档位解冷时刻。"""
         pid, alice, _ = _seed_pool_env(self)
         CLP.update_colab_grab_settings(
-            pid, {"min_min": 5, "max_min": 10, "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}]},
+            pid, {"interval_s": 300, "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}]},
             who=alice, t=T0,
         )
         _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_mix | python train.py", alice, t=T0)
@@ -519,12 +519,12 @@ class ColabGrabStateMachineTest(MediumTest):
         v = CLP.get_pool_host_view(pid, who=alice, t=T0 + 7)["grab"]
         self.assertEqual(v["next_check_at"], round(T0 + 33))
 
-    def test_1241_colab_grab_30s_settings_validation_and_scm_isolation(self) -> None:
-        """#1241：Colab 池默认 [30s, 300s] + 无限守候、支持 30 秒校验与 has_custom_config，SCM 仍守 1 分钟红线。"""
-        self.assertEqual(CLP.GRAB_MIN_INTERVAL_S, 30)
-        self.assertEqual(CLP.GRAB_DEFAULT_SETTINGS, {"min_s": 30, "max_s": 300, "min_min": 0.5, "max_min": 5, "default_wait_h": None})
-        with self.assertRaises(FG.GrabError):
-            FG.validate_settings({"min_min": 0.5, "max_min": 5})
+    def test_1254_colab_grab_single_interval_validation(self) -> None:
+        """#1254：Colab 池单一固定间隔默认 30s、下限 15s（14s 拒收）、上限 3600s，与 has_custom_config 一致。"""
+        self.assertEqual(CLP.GRAB_MIN_INTERVAL_S, 15)
+        self.assertEqual(CLP.GRAB_DEFAULT_INTERVAL_S, 30)
+        self.assertEqual(CLP.GRAB_DEFAULT_SETTINGS, {"interval_s": 30, "default_wait_h": None})
+        self.assertEqual(FG.DEFAULT_SETTINGS, {"interval_s": 60, "default_wait_h": 48})
 
         pid, alice, _ = _seed_pool_env(self)
         s0 = CLP.get_pool_host_view(pid, who=alice, t=T0)["grab"]["settings"]
@@ -536,44 +536,150 @@ class ColabGrabStateMachineTest(MediumTest):
         CLP.ensure_pool("nova", t=T0)
         self.assertFalse(CLP.get_pool("colab:nova", for_viewer=nova)["has_custom_config"])
 
-        # 支持 30 秒（min_s=30 或 min_min=0.5）、自定义秒级区间及 40s/50s/70s 非 30s 倍数往返
-        s1 = CLP.update_colab_grab_settings(pid, {"min_s": 30, "max_s": 90}, who=alice, t=T0 + 1)["settings"]
-        self.assertEqual(s1, {"min_s": 30, "max_s": 90, "min_min": 0.5, "max_min": 1.5, "default_wait_h": None})
-        s2 = CLP.update_colab_grab_settings(pid, {"min_min": 0.5, "max_min": 2}, who=alice, t=T0 + 2)["settings"]
-        self.assertEqual(s2, {"min_s": 30, "max_s": 120, "min_min": 0.5, "max_min": 2, "default_wait_h": None})
-        s3 = CLP.update_colab_grab_settings(pid, {"min_s": 40, "max_s": 70}, who=alice, t=T0 + 2.2)["settings"]
-        self.assertEqual(s3, {"min_s": 40, "max_s": 70, "min_min": 0.6667, "max_min": 1.1667, "default_wait_h": None})
-        s4 = CLP.update_colab_grab_settings(pid, dict(s3), who=alice, t=T0 + 2.4)["settings"]
-        self.assertEqual(s4, s3)
-        s5 = CLP.update_colab_grab_settings(pid, {"min_min": 0.8333, "max_min": 1.1667}, who=alice, t=T0 + 2.6)["settings"]
-        self.assertEqual(s5["min_s"], 50)
-        self.assertEqual(s5["max_s"], 70)
+        # 15s / 45s / 3600s 均通过并严格输出单一 interval_s
+        for sec in (15, 45, 3600):
+            saved = CLP.update_colab_grab_settings(pid, {"interval_s": sec}, who=alice, t=T0 + 1)["settings"]
+            self.assertEqual(saved, {"interval_s": sec, "default_wait_h": None})
 
-        # 非法值拦截：< 30s、> 3600s、min > max、非整秒小数、秒与分钟矛盾
-        for bad in ({"min_s": 29}, {"min_min": 0.25}, {"min_min": 0.51}, {"max_s": 3601}, {"min_s": 120, "max_s": 60}, {"min_s": 30, "min_min": 1}):
+        # 非法值拦截：14s、0、负数、3601s、布尔、浮点、非数字
+        for bad in ({"interval_s": 14}, {"interval_s": 0}, {"interval_s": -15}, {"interval_s": 3601}, {"interval_s": True}, {"interval_s": 15.5}, {"interval_s": "abc"}):
             with self.assertRaises(CLP.ColabPoolError) as cm:
                 CLP.update_colab_grab_settings(pid, bad, who=alice, t=T0 + 3)
             self.assertEqual(cm.exception.code, 400)
 
-    def test_1241_colab_grab_30s_schedule_and_legacy_compat(self) -> None:
-        """#1241：历史纯分钟落盘无缝还原；30 秒区间调度不被 SCM 60 秒下限截断。"""
-        legacy = CLP.normalize_colab_grab_settings({"min_min": 3, "max_min": 7, "default_wait_h": None})
-        self.assertEqual(legacy, {"min_s": 180, "max_s": 420, "min_min": 3, "max_min": 7, "default_wait_h": None})
+    def test_1254_colab_grab_fixed_schedule_and_legacy_compat(self) -> None:
+        """#1254：固定 interval_s 推进零随机抖动；历史落盘 min_s/min_min 单向只读回退并钳位至 [15, 3600]。"""
+        self.assertEqual(CLP.normalize_colab_grab_settings({"min_s": 25, "max_s": 90, "default_wait_h": None}), {"interval_s": 25, "default_wait_h": None})
+        self.assertEqual(CLP.normalize_colab_grab_settings({"min_min": 3, "max_min": 7, "default_wait_h": None}), {"interval_s": 180, "default_wait_h": None})
+        self.assertEqual(CLP.normalize_colab_grab_settings({"min_s": 5}), {"interval_s": 15, "default_wait_h": None})
         norm_grab = CLP._norm_colab_grab({"settings": {"min_min": 2, "max_min": 6, "default_wait_h": 12}})
-        self.assertEqual(norm_grab["settings"], {"min_s": 120, "max_s": 360, "min_min": 2, "max_min": 6, "default_wait_h": 12})
+        self.assertEqual(norm_grab["settings"], {"interval_s": 120, "default_wait_h": 12})
 
-        rng = random.Random(7)
+        # 固定步进无随机抖动
         for _ in range(10):
-            nxt = CLP.next_colab_random_check_at(T0, {"min_s": 30, "max_s": 45}, rng=rng)
-            self.assertGreaterEqual(nxt, round(T0 + 30))
-            self.assertLessEqual(nxt, round(T0 + 45))
+            self.assertEqual(CLP.next_colab_check_at(T0, {"interval_s": 15}), round(T0 + 15))
+            self.assertEqual(CLP.next_colab_check_at(T0, {"interval_s": 30}), round(T0 + 30))
 
         pid, alice, _ = _seed_pool_env(self)
-        CLP.update_colab_grab_settings(pid, {"min_s": 30, "max_s": 30}, who=alice, t=T0)
-        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_30s | python train.py", alice, t=T0)
+        CLP.update_colab_grab_settings(pid, {"interval_s": 15}, who=alice, t=T0)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_15s | python train.py", alice, t=T0)
         CLP.colab_grab_tick(pid, t=T0, rng=random.Random(11))
         v = CLP.get_pool_host_view(pid, who=alice, t=T0)["grab"]
+        self.assertEqual(v["next_check_at"], round(T0 + 15))
+
+    def test_1254_colab_grab_15s_scheduler_wake_without_heartbeat(self) -> None:
+        """#1254 R2：Colab 池设 15s 且无 30s 心跳/60s Fleet.tick 时，_GrabScheduler 按 next_check_at 精准唤醒下发。"""
+        import threading
+        from labmon import serve as SV
+
+        pid, alice, _ = _seed_pool_env(self)
+        wakes: list[int] = []
+        FG.set_grab_wake_hook(lambda: wakes.append(1))
+        try:
+            # 无任务时 next_colab_grab_due_at 为 None，零空转
+            self.assertIsNone(CLP.next_colab_grab_due_at(T0))
+            CLP.update_colab_grab_settings(pid, {"interval_s": 15}, who=alice, t=T0)
+            self.assertGreaterEqual(len(wakes), 1)
+            wakes.clear()
+
+            # 入队触发唤醒，且首枪任务立即可抢（due == T0）
+            _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_15s_sched | python train.py", alice, t=T0)
+            self.assertGreaterEqual(len(wakes), 1)
+            self.assertEqual(CLP.next_colab_grab_due_at(T0), T0)
+
+            # 首枪触发后模拟次轮等待（try_count=1 且 next_check_at=T0+15）：不发新心跳，仅靠 _GrabScheduler 推进
+            CLP.colab_grab_tick(pid, t=T0)
+            op1 = CLP.get_pool_host_view(pid, who=alice, t=T0)["grab"]["tasks"][0]["attempt"]["op_id"]
+            CLP.handle_grab_new_result(pid, op1, {"ok": False, "http_code": 500, "error_kind": "transient"}, t=T0 + 1)
+            # 构造非 412 冷却的 waiting 任务（try_count=1, next_check_at=T0+15）检验 15s 精准唤醒
+            with DB.colab_write_tx("test-15s-due") as conn:
+                row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+                ps = json.loads(row[0])
+                ps["grab"]["tasks"][0].update(status="waiting", try_count=1, attempt=None, next_retry_at=None)
+                ps["grab"]["next_check_at"] = round(T0 + 15)
+                conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
+
+            clock = [T0 + 5]
+            stop_ev = threading.Event()
+            dispatched: list[str] = []
+            sched = SV._GrabScheduler(
+                stop_ev,
+                now_fn=lambda: clock[0],
+                scm_due_fn=lambda _now: None,
+                colab_tick_fn=lambda now: dispatched.extend(x["op_id"] for x in (CLP.colab_grab_tick(pid, t=now)["pools"][pid]["dispatched"])),
+            )
+            # T0+5 时只等待 10s，不提前发单
+            self.assertAlmostEqual(sched.step(), 10.0, delta=0.5)
+            self.assertEqual(dispatched, [])
+            # T0+15 精准唤醒并派发新 op（期间无任何 30s 心跳或 60s Fleet.tick）
+            clock[0] = T0 + 15
+            sched.step()
+            self.assertEqual(len(dispatched), 1)
+        finally:
+            FG.clear_grab_wake_hook()
+
+    def test_scheduler_refreshes_clock_between_colab_pools(self) -> None:
+        import threading
+        from labmon import serve, util
+        from labmon.colab_pool import grab
+
+        first, _, _ = _seed_pool_env(self)
+        CLP.ensure_pool("bob", t=T0)
+        seen = {}
+        with util.freeze_clock(T0) as clock:
+            def budget(pid, *, t):
+                seen[pid] = t
+                clock.advance(10)
+                return {}
+
+            sched = serve._GrabScheduler(
+                threading.Event(), scm_due_fn=lambda now: None,
+                colab_due_fn=mock.Mock(side_effect=[T0, None]),
+            )
+            with mock.patch.object(grab, "check_cu_budgets", side_effect=budget):
+                sched.step()
+                self.assertEqual(seen, {first: T0, "colab:bob": T0 + 10})
+                seen.clear()
+                CLP.colab_grab_tick(t=T0)
+                self.assertEqual(seen, {first: T0, "colab:bob": T0})
+
+    def test_1254_r2_concurrent_colab_grab_tick_dispatches_once(self) -> None:
+        """#1254 R2 熔断同模式回归：双线程在 T0+15 并发调用 colab_grab_tick，仅原子下发 1 条 new 指令。"""
+        import threading
+
+        pid, alice, _ = _seed_pool_env(self)
+        CLP.update_colab_grab_settings(pid, {"interval_s": 15}, who=alice, t=T0)
+        _enqueue_pool_job(pid, "proj-a", "jobs.txt", "run_15s_conc | python train.py", alice, t=T0)
+        # 首枪置为次轮等待态（try_count=1, next_check_at=T0+15）
+        CLP.colab_grab_tick(pid, t=T0)
+        with DB.colab_write_tx("prep-conc-15s") as conn:
+            row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id = ?", (pid,)).fetchone()
+            ps = json.loads(row[0])
+            ps["grab"]["tasks"][0].update(status="waiting", try_count=1, attempt=None, next_retry_at=None)
+            ps["grab"]["next_check_at"] = round(T0 + 15)
+            ps["grab"]["pending_outbox"] = []
+            conn.execute("UPDATE colab_pools SET provider_state = ? WHERE pool_id = ?", (json.dumps(ps), pid))
+        AG.provider_poll(pid, timeout=0.0, t=T0 + 1)
+
+        barrier = threading.Barrier(2)
+        dispatched: list[str] = []
+        dlock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait(timeout=2.0)
+            res = CLP.colab_grab_tick(pid, t=T0 + 15)
+            ops = (res.get("pools") or {}).get(pid, {}).get("dispatched") or []
+            with dlock:
+                dispatched.extend(x["op_id"] for x in ops)
+
+        t1, t2 = threading.Thread(target=_worker), threading.Thread(target=_worker)
+        t1.start(); t2.start()
+        t1.join(timeout=5.0); t2.join(timeout=5.0)
+        self.assertEqual(len(dispatched), 1)
+        v = CLP.get_pool_host_view(pid, who=alice, t=T0 + 15)["grab"]
         self.assertEqual(v["next_check_at"], round(T0 + 30))
+        polled = AG.provider_poll(pid, timeout=0.0, t=T0 + 15)["commands"]
+        self.assertEqual([op["op_id"] for op in polled if op.get("op") == "new"], dispatched)
 
 
 class ColabHostDaemonAndAuthTest(MediumTest):
