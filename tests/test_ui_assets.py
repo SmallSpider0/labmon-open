@@ -197,6 +197,25 @@ class PageAssetsTest(SmallTest):
             self.assertNotIn(".lgsel", txt, f"{css} 不得残留 .lgsel")
             self.assertNotIn(".lgfilt-panel", txt, f"{css} 不得残留 .lgfilt-panel")
 
+    def test_theme_init_and_dark_css_alignment(self):
+        """#1293：三页模板共享完全一致的首屏防闪白脚本且位于样式之前，CSS 均由 data-theme 驱动并保留无 JS 降级。"""
+        inits = {}
+        for tpl in ("overview.html", "page.html", "login.html"):
+            raw = (C.HERE / tpl).read_text(encoding="utf-8")
+            m = re.search(r'<script id="theme-init">([\s\S]*?)</script>', raw)
+            self.assertIsNotNone(m, f"{tpl} 缺少 <script id=\"theme-init\">")
+            inits[tpl] = m.group(1)
+            self.assertLess(raw.index('<script id="theme-init">'), raw.index("<style>"), f"{tpl} 防闪白脚本应在样式前")
+            for mode in (None, "assets/") if tpl != "login.html" else (None,):
+                rendered = C.render_page(tpl, {}, asset_prefix=mode)
+                self.assertIn('<script id="theme-init">', rendered, f"{tpl} ({mode}) 丢失防闪白脚本")
+        self.assertEqual(len(set(inits.values())), 1, "三页防闪白脚本内容必须严格一致")
+        for rel in ("overview.css", "page.css", "login.html"):
+            txt = (C.HERE / rel).read_text(encoding="utf-8")
+            self.assertIn(':root[data-theme="dark"]', txt, f"{rel} 缺少 :root[data-theme=\"dark\"]")
+            self.assertIn(':root:not([data-theme="light"])', txt, f"{rel} 缺少无 JS 降级选择器")
+            self.assertIsNone(re.search(r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{", txt), f"{rel} 存在裸 :root 媒体查询")
+
 
 class PageVersionTest(MediumTest):
     def test_changed_sources_refresh_both_caches_and_header(self):

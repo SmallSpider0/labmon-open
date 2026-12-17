@@ -250,6 +250,7 @@ function drawNav(r = route(), nm = navModel(r)) {
 function closeMobileNav() {
   if (!PROJ_POP && !MORE) return false;
   PROJ_POP = false; MORE = false; MORE_EDIT = false; MORE_ERR = "";
+  if (THEME_POP?.variant === "more") themePopClose(false);
   drawNav();
   return true;
 }
@@ -683,7 +684,7 @@ document.addEventListener("click", e => {
   }
   if (PROJ_POP && e.target.closest?.("#projpop a")) { PROJ_POP = false; drawNav(); }
   if (e.target.closest?.("[data-mhosts]")) { e.preventDefault(); MORE_HOSTS_ALL = !MORE_HOSTS_ALL; return drawNav(); }
-  if (e.target.closest?.("[data-more]")) { e.preventDefault(); PROJ_POP = false; MORE = !MORE; if (!MORE) { MORE_EDIT = false; MORE_ERR = ""; } return drawNav(); }      // 窄屏底栏的「更多」
+  if (e.target.closest?.("[data-more]")) { e.preventDefault(); PROJ_POP = false; MORE = !MORE; if (!MORE) { MORE_EDIT = false; MORE_ERR = ""; if (THEME_POP?.variant === "more") themePopClose(false); } return drawNav(); }      // 窄屏底栏的「更多」
   if (MORE && e.target.closest?.("#tabbar a, #more a")) { MORE = false; MORE_EDIT = false; MORE_ERR = ""; drawNav(); }                  // 点了一项：收起面板（同一页不触发换页，这里先收）
   if (PROJ_POP && !e.target.closest?.("#projpop, [data-tbproj]")) { PROJ_POP = false; drawNav(); }
   if (e.target.closest?.("[data-dback]")) { dStackPrune(); const h = DSTACK.pop(); return h ? nav(h, false, {back: true}) : closeDrw(); }
@@ -780,7 +781,9 @@ document.addEventListener("click", e => {
   if (rb) { if (rb.disabled) return; rb.disabled = true; POP = null; return renewAct(rb.dataset.renew, rb.dataset.host, rb.dataset.t); }
   if (e.target.closest?.("[data-side]")) {
     document.body.classList.toggle("mini"); ST.set("mini", document.body.classList.contains("mini")); hideTip();
-    render(false); return;
+    render(false);
+    if (THEME_POP?.variant === "side") themePopPlace();
+    return;
   }
   const sec = e.target.closest?.("[data-sec]");
   if (sec && !document.body.classList.contains("mini")) {

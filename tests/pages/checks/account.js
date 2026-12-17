@@ -669,9 +669,9 @@ module.exports = function register(ctx) {
     await run(F, `fetch("x")`); ok(F.location.href.startsWith("file:"), "file:// 打开的不该跳");
   });
 
-  t("auth", "登录页：一个 <script>、能编译；有账号时是登录，名字口令带 autocomplete；没有账号时直接是设口令，写着怎么建第一个管理员", () => {
+  t("auth", "登录页：1 个防闪白脚本 + 1 个主 <script>、能编译；有账号时是登录，名字口令带 autocomplete；没有账号时直接是设口令，写着怎么建第一个管理员", () => {
     new vm.Script(lgSrc, {filename: "login.js"});
-    ok((lgHtml.match(/<script/g) || []).length === 1, "登录页不止一个 <script>");
+    ok((lgHtml.match(/<script\b/g) || []).length === 2 && lgHtml.includes('<script id="theme-init">'), "登录页应恰有 1 个防闪白脚本与 1 个主 <script>");
     const L = mkCtx(lgSrc, {empty: false, entry: "lan", entry_name: "内网入口", next: "p/proj-a/", pw_min: 8, lock_min: 15, fails: 5}, {filename: "login.js", hash: ""});
     let h = el(L, "app").innerHTML; clean(h, "登录页");
     has(h, 'autocomplete="username"'); has(h, 'autocomplete="current-password"'); has(h, "内网入口"); has(h, 'method="post"'); ok(!h.includes("labmon user add &lt;"), "有账号还写着建第一个");

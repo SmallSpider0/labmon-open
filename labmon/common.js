@@ -541,6 +541,7 @@ function uiFocusBusy() {
 }
 function uiReloadBusy() {
   if (uiFocusBusy() || !!SORT?.on || !!BUSY || UI_WRITES > 0) return true;
+  if (typeof THEME_POP !== "undefined" && !!THEME_POP) return true;
   if (typeof SWB !== "undefined") {
     for (const e of SWB.values()) if (e && (e.timer || e.post)) return true;
   }
@@ -4911,3 +4912,555 @@ document.addEventListener("keydown", e => {
     handler.commit?.(root, {mode: "points", key: hKey, val: nextVal, cfg, viaKey: true});
   }
 }, true);
+
+/* ---------- 全站唯一浅深主题控制器与切换浮层（#1293，工作台、项目页、登录页共用） ---------- */
+const THEME_STORAGE_KEY = "labmon_theme";
+const THEME_STO = mkStore("", localStorage);
+const THEME_DEFAULT_START = 19;
+const THEME_DEFAULT_END = 7;
+const THEME_COLORS = Object.freeze({light: "#f4f5f7", dark: "#121519"});
+/** @type {readonly {id: "system" | "schedule" | "light" | "dark", label: string, short: string, desc: string}[]} */
+const THEME_MODES = Object.freeze([
+  {id: "system", label: "跟随系统", short: "系统", desc: "随操作系统浅深切换"},
+  {id: "schedule", label: "昼夜定时", short: "定时", desc: ""},
+  {id: "light", label: "浅色", short: "浅色", desc: "始终使用浅色界面"},
+  {id: "dark", label: "深色", short: "深色", desc: "始终使用深色界面"},
+]);
+const THEME_MODE_SET = new Set(["system", "schedule", "light", "dark"]);
+const THEME_ICONS = Object.freeze({
+  system: '<path d="M3 5a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5zM7 20h10M9 16v4M15 16v4"/>',
+  schedule: '<path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0-18 0M12 7v5l3 3"/>',
+  light: '<path d="M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0M3 12h1M12 3v1M20 12h1M12 20v1M5.6 5.6l.7.7M18.4 5.6l-.7.7M17.7 17.7l.7.7M6.3 17.7l-.7.7"/>',
+  dark: '<path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1-8.313-12.454z"/>',
+});
+/** @type {{btn: HTMLElement, variant: string} | null} */
+let THEME_POP = null;
+/** @type {ReturnType<typeof setTimeout> | 0} */
+let THEME_TICK = 0;
+/** @type {{cfg: {mode: "system" | "schedule" | "light" | "dark", darkStart: number, darkEnd: number, explicit: boolean, defaultMode: "system" | "schedule"}, eff: "dark" | "light"} | null} */
+let THEME_CUR = null;
+
+/**
+ * 按平台返回开箱默认主题模式：macOS / iOS / Android 默认跟随系统，Windows / Linux 及其他桌面默认昼夜定时。
+ * @param {string} [ua]
+ * @param {string} [platform]
+ * @returns {"system" | "schedule"}
+ */
+function themeDefaultMode(ua, platform) {
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  const rawUa = ua !== undefined ? String(ua || "") : String(nav?.userAgent || "");
+  const rawPl = platform !== undefined ? String(platform || "") : String(nav?.platform || /** @type {any} */ (nav)?.userAgentData?.platform || "");
+  return /Mac|iPhone|iPad|iPod|Android/i.test(`${rawUa} ${rawPl}`) ? "system" : "schedule";
+}
+
+/**
+ * 规范化小时整数（0–23）。
+ * @param {unknown} v
+ * @param {number} fallback
+ * @returns {number}
+ */
+function themeNormHour(v, fallback) {
+  const n = typeof v === "string" && v.trim() === "" ? NaN : Number(v);
+  return Number.isInteger(n) && n >= 0 && n <= 23 ? n : fallback;
+}
+
+/**
+ * 判断给定本地小时是否落在深色定时区间（支持跨午夜如 19→7 与非跨午夜如 1→6）。
+ * @param {number} hour
+ * @param {number} start
+ * @param {number} end
+ * @returns {boolean}
+ */
+function themeScheduleDark(hour, start, end) {
+  const h = themeNormHour(hour, 0);
+  const s = themeNormHour(start, THEME_DEFAULT_START);
+  const e = themeNormHour(end, THEME_DEFAULT_END);
+  if (s > e) return h >= s || h < e;
+  if (s < e) return h >= s && h < e;
+  return false;
+}
+
+/** @returns {boolean} */
+function themeSystemDark() {
+  try { return !!window.matchMedia?.("(prefers-color-scheme: dark)")?.matches; } catch (e) { return false; }
+}
+
+/**
+ * 容错读取 localStorage["labmon_theme"]，返回完整主题配置与是否用户显式设置标记。
+ * @param {string} [ua]
+ * @param {string} [platform]
+ * @returns {{mode: "system" | "schedule" | "light" | "dark", darkStart: number, darkEnd: number, explicit: boolean, defaultMode: "system" | "schedule"}}
+ */
+function themeRead(ua, platform) {
+  const defaultMode = themeDefaultMode(ua, platform);
+  const parsed = THEME_STO.get(THEME_STORAGE_KEY, null);
+  if (typeof parsed === "string" && THEME_MODE_SET.has(parsed)) {
+    return {
+      mode: /** @type {"system" | "schedule" | "light" | "dark"} */ (parsed),
+      darkStart: THEME_DEFAULT_START,
+      darkEnd: THEME_DEFAULT_END,
+      explicit: true,
+      defaultMode,
+    };
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && THEME_MODE_SET.has(parsed.mode)) {
+    return {
+      mode: /** @type {"system" | "schedule" | "light" | "dark"} */ (parsed.mode),
+      darkStart: themeNormHour(parsed.darkStart, THEME_DEFAULT_START),
+      darkEnd: themeNormHour(parsed.darkEnd, THEME_DEFAULT_END),
+      explicit: true,
+      defaultMode,
+    };
+  }
+  return {mode: defaultMode, darkStart: THEME_DEFAULT_START, darkEnd: THEME_DEFAULT_END, explicit: false, defaultMode};
+}
+
+/**
+ * 解析当前配置对应的最终深浅色（"dark" | "light"）。
+ * @param {{mode: string, darkStart?: number, darkEnd?: number}} cfg
+ * @param {{now?: Date | number, prefersDark?: boolean}} [opts]
+ * @returns {"dark" | "light"}
+ */
+function themeResolve(cfg, opts) {
+  const m = cfg?.mode;
+  if (m === "dark") return "dark";
+  if (m === "light") return "light";
+  if (m === "system") {
+    const dark = opts && typeof opts.prefersDark === "boolean" ? opts.prefersDark : themeSystemDark();
+    return dark ? "dark" : "light";
+  }
+  const dt = opts?.now instanceof Date ? opts.now : (typeof opts?.now === "number" ? new Date(opts.now) : new Date());
+  const s = themeNormHour(cfg?.darkStart, THEME_DEFAULT_START);
+  const e = themeNormHour(cfg?.darkEnd, THEME_DEFAULT_END);
+  return themeScheduleDark(dt.getHours(), s, e) ? "dark" : "light";
+}
+
+/** @param {number} h */
+const themeFmtHour = h => `${pad(themeNormHour(h, 0))}:00`;
+
+/** @param {string} mode */
+function themeModeInfo(mode) {
+  return THEME_MODES.find(x => x.id === mode) || THEME_MODES[0];
+}
+
+/** @param {string} mode */
+function themeIcon(mode) {
+  const path = THEME_ICONS[/** @type {keyof typeof THEME_ICONS} */ (mode)] || THEME_ICONS.system;
+  return `<svg class="ico theme-ico" viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+}
+
+/**
+ * @param {{mode: string, darkStart: number, darkEnd: number}} cfg
+ * @param {"dark" | "light"} eff
+ */
+function themeDescText(cfg, eff) {
+  const effTxt = eff === "dark" ? "当前深色" : "当前浅色";
+  if (cfg.mode === "schedule") return `外观：昼夜定时（${themeFmtHour(cfg.darkStart)}–${themeFmtHour(cfg.darkEnd)}，${effTxt}）`;
+  if (cfg.mode === "system") return `外观：跟随系统（${effTxt}）`;
+  return `外观：${cfg.mode === "dark" ? "深色" : "浅色"}`;
+}
+
+function themeState() {
+  if (!THEME_CUR) {
+    const cfg = themeRead();
+    THEME_CUR = {cfg, eff: themeResolve(cfg)};
+  }
+  return THEME_CUR;
+}
+
+/** @returns {"dark" | "light"} */
+function themeEffective() { return themeState().eff; }
+
+/** @param {"dark" | "light"} eff */
+function themeApplyMeta(eff) {
+  const colorVal = THEME_COLORS[eff] || THEME_COLORS.light;
+  try {
+    const metas = [...(document.querySelectorAll?.('meta[name="theme-color"]') || [])];
+    if (metas.length) {
+      for (const m of metas) m.setAttribute("content", colorVal);
+      return;
+    }
+    if (document.head && typeof document.createElement === "function") {
+      const m = document.createElement("meta");
+      m.setAttribute("name", "theme-color");
+      m.setAttribute("content", colorVal);
+      document.head.appendChild(m);
+    }
+  } catch (e) {}
+}
+
+/**
+ * 同步当前主题到根节点、theme-color、帮助内嵌 Shadow DOM、同源 iframe 与定时检查器。
+ * @param {{now?: Date | number, prefersDark?: boolean, skipFrames?: boolean}} [opts]
+ * @returns {"dark" | "light"}
+ */
+function themeApply(opts) {
+  const cfg = themeRead();
+  const eff = themeResolve(cfg, opts);
+  THEME_CUR = {cfg, eff};
+  const root = document.documentElement;
+  if (root) {
+    if (root.dataset) root.dataset.theme = eff;
+    root.setAttribute?.("data-theme", eff);
+    if (root.style) root.style.colorScheme = eff;
+  }
+  themeApplyMeta(eff);
+  if (typeof helpSyncDeepThemes === "function") {
+    try { helpSyncDeepThemes(); } catch (e) {}
+  }
+  if (!opts?.skipFrames) {
+    try {
+      for (const f of document.querySelectorAll?.("#frames iframe") || []) {
+        /** @type {HTMLIFrameElement} */ (f).contentWindow?.themeSync?.();
+      }
+    } catch (e) {}
+  }
+  if (cfg.mode === "schedule" && !document.hidden) {
+    if (!THEME_TICK) {
+      THEME_TICK = setTimeout(() => {
+        THEME_TICK = 0;
+        if (!document.hidden) themeSync();
+      }, 60000);
+    }
+  } else if (THEME_TICK) {
+    clearTimeout(THEME_TICK);
+    THEME_TICK = 0;
+  }
+  themeSyncUi();
+  return eff;
+}
+
+/**
+ * 持久化主题设置并立即生效。
+ * @param {{mode?: "system" | "schedule" | "light" | "dark", darkStart?: number, darkEnd?: number}} patch
+ * @returns {"dark" | "light"}
+ */
+function themeSave(patch) {
+  const cur = themeRead();
+  const nextMode = patch?.mode && THEME_MODE_SET.has(patch.mode) ? patch.mode : cur.mode;
+  const next = {
+    mode: nextMode,
+    darkStart: themeNormHour(patch?.darkStart, cur.darkStart),
+    darkEnd: themeNormHour(patch?.darkEnd, cur.darkEnd),
+  };
+  THEME_STO.set(THEME_STORAGE_KEY, next);
+  return themeApply();
+}
+
+/** 重新读取本地设置并同步应用（供 storage / visibilitychange / 定时器 / 父页通知 iframe 调用）。 */
+function themeSync() { return themeApply(); }
+
+/**
+ * 全站唯一主题切换按钮渲染（侧栏底部 variant="side"；窄屏「更多」顶部 variant="more"；项目页顶栏 variant="bar"）。
+ * @param {{variant?: "side" | "more" | "bar"}} [opts]
+ * @returns {string}
+ */
+function themeToggleBtn(opts) {
+  const variant = opts?.variant === "side" ? "side" : (opts?.variant === "more" ? "more" : "bar");
+  const {cfg, eff} = themeState();
+  const info = themeModeInfo(cfg.mode);
+  const open = !!(THEME_POP && THEME_POP.variant === variant);
+  const label = themeDescText(cfg, eff);
+  if (variant === "side") {
+    return `<button type="button" class="nav theme-nav${open ? " on" : ""}" data-theme-btn="side" data-theme-cur="${cfg.mode}" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label)}" ${tip(label)}>${themeIcon(cfg.mode)}<span class="lbl">外观</span><span class="theme-cur">${esc(info.short)}</span><span class="ab">外观</span></button>`;
+  }
+  const btnCls = variant === "more" ? "btn mini-btn theme-btn" : "btn theme-btn";
+  return `<button type="button" class="${btnCls}${open ? " on" : ""}" data-theme-btn="${variant}" data-theme-cur="${cfg.mode}" aria-haspopup="dialog" aria-expanded="${open}" aria-label="${esc(label)}" ${tip(label)}>${themeIcon(cfg.mode)}<span class="theme-lbl">${esc(info.short)}</span></button>`;
+}
+
+/** 构造「深色时段」小时选择区的 HTML 字符串。
+ * @param {number} darkStart
+ * @param {number} darkEnd
+ */
+function themeSchedHtml(darkStart, darkEnd) {
+  const hourOpts = curH => Array.from({length: 24}, (_, h) =>
+    `<option value="${h}"${h === curH ? " selected" : ""}>${themeFmtHour(h)}</option>`).join("");
+  return `<div class="theme-sched" data-theme-sched><span class="theme-sched-lbl">深色时段</span>`
+    + `<select class="theme-sel" data-theme-h="start" aria-label="深色开始时间">${hourOpts(darkStart)}</select>`
+    + `<span class="theme-sched-to">至</span>`
+    + `<select class="theme-sel" data-theme-h="end" aria-label="深色结束时间">${hourOpts(darkEnd)}</select></div>`;
+}
+
+/** 渲染主题浮层选单内容。 */
+function themePopHtml() {
+  const {cfg, eff} = themeState();
+  const effLabel = eff === "dark" ? "当前深色" : "当前浅色";
+  const optsHtml = THEME_MODES.map(m => {
+    const on = cfg.mode === m.id;
+    const isDef = !cfg.explicit && cfg.defaultMode === m.id;
+    const sub = m.id === "schedule" ? `${themeFmtHour(cfg.darkStart)}–${themeFmtHour(cfg.darkEnd)} 深色` : m.desc;
+    return `<button type="button" class="theme-opt${on ? " on" : ""}" role="radio" aria-checked="${on}" data-theme-mode="${m.id}">`
+      + `<span class="theme-opt-ico">${themeIcon(m.id)}</span>`
+      + `<span class="theme-opt-txt"><span class="theme-opt-hd"><b>${esc(m.label)}</b>${isDef ? '<span class="theme-def">默认</span>' : ""}</span><span class="theme-opt-sub" data-theme-sub>${esc(sub)}</span></span>`
+      + `<span class="theme-opt-ck" data-theme-ck aria-hidden="true">${on ? "✓" : ""}</span>`
+      + `</button>`;
+  }).join("");
+  const schedHtml = cfg.mode === "schedule" ? themeSchedHtml(cfg.darkStart, cfg.darkEnd) : "";
+  return `<div class="theme-pop-hd"><b>外观主题</b><span class="theme-pop-st" data-theme-st>${esc(effLabel)}</span></div>`
+    + `<div class="theme-opts" data-theme-opts role="radiogroup" aria-label="主题模式">${optsHtml}</div>`
+    + schedHtml;
+}
+
+/**
+ * 原地同步已打开的 #theme-pop 控件状态，避免 innerHTML 整块重建销毁已聚焦的 <select> 或按钮（#1293）。
+ * @param {HTMLElement} el
+ * @param {{mode: "system" | "schedule" | "light" | "dark", darkStart: number, darkEnd: number, explicit: boolean, defaultMode: "system" | "schedule"}} cfg
+ * @param {"dark" | "light"} eff
+ */
+function themePopPatch(el, cfg, eff) {
+  const optsWrap = el.querySelector?.("[data-theme-opts]");
+  if (!optsWrap) {
+    el.innerHTML = themePopHtml();
+    return;
+  }
+  const stEl = el.querySelector?.("[data-theme-st]");
+  const effLabel = eff === "dark" ? "当前深色" : "当前浅色";
+  if (stEl && stEl.textContent !== effLabel) stEl.textContent = effLabel;
+  for (const opt of el.querySelectorAll?.("[data-theme-mode]") || []) {
+    const mode = opt.getAttribute("data-theme-mode") || "";
+    const on = cfg.mode === mode;
+    const isDef = !cfg.explicit && cfg.defaultMode === mode;
+    opt.classList?.toggle("on", on);
+    opt.setAttribute("aria-checked", String(on));
+    const ck = opt.querySelector?.("[data-theme-ck]");
+    const ckTxt = on ? "✓" : "";
+    if (ck && ck.textContent !== ckTxt) ck.textContent = ckTxt;
+    const defEl = opt.querySelector?.(".theme-def");
+    if (isDef && !defEl) {
+      const hd = opt.querySelector?.(".theme-opt-hd");
+      if (hd && typeof document.createElement === "function") {
+        const sp = document.createElement("span");
+        sp.className = "theme-def";
+        sp.textContent = "默认";
+        hd.appendChild(sp);
+      }
+    } else if (!isDef && defEl) {
+      defEl.remove?.();
+    }
+    if (mode === "schedule") {
+      const subEl = opt.querySelector?.("[data-theme-sub]");
+      const subTxt = `${themeFmtHour(cfg.darkStart)}–${themeFmtHour(cfg.darkEnd)} 深色`;
+      if (subEl && subEl.textContent !== subTxt) subEl.textContent = subTxt;
+    }
+  }
+  const schedEl = /** @type {HTMLElement | null} */ (el.querySelector?.("[data-theme-sched]") || null);
+  if (cfg.mode === "schedule") {
+    if (schedEl) {
+      schedEl.hidden = false;
+      const sSel = /** @type {HTMLSelectElement | null} */ (schedEl.querySelector?.('[data-theme-h="start"]') || null);
+      const eSel = /** @type {HTMLSelectElement | null} */ (schedEl.querySelector?.('[data-theme-h="end"]') || null);
+      const sVal = String(cfg.darkStart);
+      const eVal = String(cfg.darkEnd);
+      if (sSel && String(sSel.value) !== sVal) sSel.value = sVal;
+      if (eSel && String(eSel.value) !== eVal) eSel.value = eVal;
+    } else if (typeof document.createElement === "function") {
+      const wrap = document.createElement("div");
+      wrap.innerHTML = themeSchedHtml(cfg.darkStart, cfg.darkEnd);
+      const node = wrap.firstElementChild;
+      if (node) el.appendChild(node);
+    }
+  } else if (schedEl) {
+    schedEl.remove?.();
+  }
+}
+
+/** @returns {HTMLElement | null} */
+function themePopEl() {
+  let el = document.getElementById("theme-pop");
+  if (!el && document.body && typeof document.createElement === "function") {
+    el = document.createElement("div");
+    el.id = "theme-pop";
+    el.className = "theme-pop";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", "外观主题设置");
+    el.hidden = true;
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+/** 同步页面上所有主题触发按钮（模式未变时不重写 innerHTML）。 */
+function themeSyncBtns() {
+  const {cfg, eff} = themeState();
+  const info = themeModeInfo(cfg.mode);
+  const label = themeDescText(cfg, eff);
+  try {
+    for (const btn of document.querySelectorAll?.("[data-theme-btn]") || []) {
+      const variant = btn.getAttribute("data-theme-btn") || "bar";
+      const open = !!(THEME_POP && THEME_POP.variant === variant);
+      btn.setAttribute("aria-expanded", String(open));
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("data-tip", label);
+      btn.classList?.toggle("on", open);
+      if (btn.getAttribute("data-theme-cur") !== cfg.mode) {
+        btn.setAttribute("data-theme-cur", cfg.mode);
+        if (variant === "side") {
+          btn.innerHTML = `${themeIcon(cfg.mode)}<span class="lbl">外观</span><span class="theme-cur">${esc(info.short)}</span><span class="ab">外观</span>`;
+        } else {
+          btn.innerHTML = `${themeIcon(cfg.mode)}<span class="theme-lbl">${esc(info.short)}</span>`;
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+/** 同步页面上所有主题触发按钮与已打开的主题浮层。 */
+function themeSyncUi() {
+  const {cfg, eff} = themeState();
+  themeSyncBtns();
+  if (THEME_POP) {
+    const el = themePopEl();
+    if (el && !el.hidden) {
+      themePopPatch(el, cfg, eff);
+      themePopPlace();
+    }
+  }
+}
+
+/** @param {boolean} [refocus] */
+function themePopClose(refocus = false) {
+  const prev = THEME_POP;
+  THEME_POP = null;
+  const el = document.getElementById("theme-pop");
+  if (el) { el.hidden = true; el.innerHTML = ""; }
+  try {
+    for (const btn of document.querySelectorAll?.("[data-theme-btn]") || []) {
+      btn.setAttribute("aria-expanded", "false");
+      btn.classList?.remove("on");
+    }
+  } catch (e) {}
+  if (refocus && prev?.btn) {
+    const target = prev.btn.isConnected !== false ? prev.btn
+      : /** @type {HTMLElement | null} */ (document.querySelector?.(`[data-theme-btn="${prev.variant}"]`) || null);
+    target?.focus?.();
+  }
+}
+
+function themePopPlace() {
+  if (!THEME_POP) return;
+  const el = document.getElementById("theme-pop");
+  if (!el || el.hidden) return themePopClose(false);
+  let btn = THEME_POP.btn;
+  if (!btn || btn.isConnected === false) {
+    const found = /** @type {HTMLElement | null} */ (document.querySelector?.(`[data-theme-btn="${THEME_POP.variant}"]`) || null);
+    if (!found) return themePopClose(false);
+    btn = THEME_POP.btn = found;
+  }
+  const vw = window.innerWidth || 1280;
+  const [bTop, bBot] = viewBand();
+  const vt = bBot > bTop ? bTop : 0, vb = bBot > bTop ? bBot : (window.innerHeight || 900);
+  const pad = 10;
+  const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {left: 100, right: 160, top: 80, bottom: 112};
+  const w = el.offsetWidth || 248;
+  const h = el.offsetHeight || 220;
+  el.style.right = "";
+  el.style.bottom = "";
+  if (vw <= 520) {
+    const left = Math.max(pad, Math.min(vw - w - pad, r.right - w));
+    let top = r.bottom + 8;
+    if (top + h > vb - pad && r.top - h - 8 >= vt + pad) top = r.top - h - 8;
+    top = Math.max(vt + pad, Math.min(vb - h - pad, top));
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+    return;
+  }
+  let left, top;
+  if (THEME_POP.variant === "side") {
+    left = r.right + 8;
+    if (left + w > vw - pad) left = Math.max(pad, r.left - w - 8);
+    top = r.bottom - h;
+    if (top < vt + pad) top = vt + pad;
+    if (top + h > vb - pad) top = Math.max(vt + pad, vb - h - pad);
+  } else {
+    left = r.right - w;
+    if (left < pad) left = pad;
+    if (left + w > vw - pad) left = Math.max(pad, vw - w - pad);
+    top = r.bottom + 6;
+    if (top + h > vb - pad && r.top - h - 6 >= vt + pad) top = r.top - h - 6;
+    top = Math.max(vt + pad, Math.min(vb - h - pad, top));
+  }
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+}
+
+/** @param {HTMLElement} btn */
+function themePopOpen(btn) {
+  const el = themePopEl();
+  if (!el || !btn) return;
+  const variant = btn.getAttribute("data-theme-btn") || "bar";
+  if (typeof hideTip === "function") hideTip();
+  THEME_POP = {btn, variant};
+  el.innerHTML = themePopHtml();
+  el.hidden = false;
+  themeSyncBtns();
+  themePopPlace();
+}
+
+/** @param {HTMLElement} btn */
+function themePopToggle(btn) {
+  const variant = btn?.getAttribute?.("data-theme-btn") || "bar";
+  if (THEME_POP && (THEME_POP.btn === btn || THEME_POP.variant === variant)) return themePopClose(false);
+  themePopOpen(btn);
+}
+
+function themeInit() {
+  themeApply({skipFrames: true});
+  try {
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const onMq = () => { if (themeRead().mode === "system") themeApply(); };
+    if (mq?.addEventListener) mq.addEventListener("change", onMq);
+    else if (/** @type {any} */ (mq)?.addListener) /** @type {any} */ (mq).addListener(onMq);
+  } catch (e) {}
+  window.addEventListener("storage", e => {
+    if (!e || e.key === null || e.key === THEME_STORAGE_KEY) themeSync();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (THEME_TICK) { clearTimeout(THEME_TICK); THEME_TICK = 0; }
+    } else {
+      themeSync();
+    }
+  });
+  document.addEventListener("click", e => {
+    const target = /** @type {Element | null} */ (e.target);
+    const btn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-theme-btn]"));
+    if (btn) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      themePopToggle(btn);
+      return;
+    }
+    const opt = /** @type {HTMLElement | null} */ (target?.closest?.("[data-theme-mode]"));
+    if (opt) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      const mode = opt.getAttribute("data-theme-mode");
+      if (mode && THEME_MODE_SET.has(mode)) {
+        themeSave({mode: /** @type {"system" | "schedule" | "light" | "dark"} */ (mode)});
+        if (mode !== "schedule") themePopClose(false);
+      }
+      return;
+    }
+    if (THEME_POP && !target?.closest?.("#theme-pop")) themePopClose(false);
+  });
+  document.addEventListener("change", e => {
+    const target = /** @type {HTMLSelectElement | null} */ (e.target);
+    const which = target?.getAttribute?.("data-theme-h");
+    if (!which) return;
+    const h = themeNormHour(target.value, which === "start" ? THEME_DEFAULT_START : THEME_DEFAULT_END);
+    themeSave(which === "start" ? {mode: "schedule", darkStart: h} : {mode: "schedule", darkEnd: h});
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && THEME_POP) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      themePopClose(true);
+    }
+  });
+  window.addEventListener("resize", () => { if (THEME_POP) themePopPlace(); });
+  window.themeSync = themeSync;
+}
+themeInit();

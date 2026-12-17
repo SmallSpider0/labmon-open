@@ -220,10 +220,12 @@ declare global {
   function reportsSummary(): {pending: number; total: number};
   function logPending(f: any): boolean;
   function tokAdminOptSync(scope: string): void;
+  function helpSyncDeepThemes(): void;
   function icon(name: string): string;
   interface Window {
     uiVerSeen?: (version: string) => boolean;
     uiReloadBusy?: () => boolean;
+    themeSync?: () => "dark" | "light";
   }
   interface HTMLElement {
     _tlh?: string | null;

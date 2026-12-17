@@ -146,9 +146,10 @@ const HELP_SECTIONS = [
         ],
       },
       {
-        h: "手机通知、账号与更新",
+        h: "手机通知、外观与更新",
         items: [
           "去「我的账号 → 通知推送」配 Bark 或 ntfy，保存后点「测试推送」；Colab 池主建议开启主机掉线与租期推送，及时核对计费风险。",
+          "点侧栏底部「外观」（手机在「更多」顶部，独立项目页在顶栏）可切跟随系统、昼夜定时、浅色或深色；Windows/Linux 默认昼夜定时（19:00–07:00 深色，可自定起止小时）。",
           "「安全与令牌」可改口令或吊销登录。命令行提示版本过旧时运行 labmon update。",
         ],
       },
@@ -679,6 +680,7 @@ const HELP_SHADOWS = new Set();    // 已挂载的 ShadowRoot 内嵌容器（用
 function helpCurrentTheme() {
   const dt = document.documentElement?.dataset?.theme;
   if (dt === "dark" || dt === "light") return dt;
+  if (typeof themeEffective === "function") return themeEffective();
   try { return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light"; } catch (e) { return "light"; }
 }
 

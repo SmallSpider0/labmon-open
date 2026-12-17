@@ -461,8 +461,8 @@ function topline() {
     : `<span class="nw mut" ${tip("当前项目可用算力范围内暂无活跃主机，可在「管理 → 主机与队列 → 可用算力」配置")}>暂无可用主机</span>`;
   // 嵌在看板里：标题、更新时间、立即采集与连不上的提示都在看板顶栏上（看板经 embedState 取），这里只留主机与告警
   const title = `<div class="project-title">${LIVE ? '<a class="sm" href="../../" style="color:var(--accent);text-decoration:none">← 总览</a>' : ""}${projectColorDot(D.project_color)}<h1 ${tip(D.title)}>${esc(D.title)}</h1></div>`;
-  const actions = LIVE ? `<div class="project-actions">${canWrite(D.id) ? `<button class="btn" data-now ${BUSY ? "disabled" : ""}>立即采集</button>` : ""}
-    <a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/manage" style="text-decoration:none" ${tip("到工作台打开这个项目的「管理」抽屉：主机与队列、调度、项目配置")}>管理</a></div>` : "";
+  const actions = `<div class="project-actions">${themeToggleBtn({variant: "bar"})}${LIVE && canWrite(D.id) ? `<button class="btn" data-now ${BUSY ? "disabled" : ""}>立即采集</button>` : ""}${LIVE ? `
+    <a class="btn" href="../../#/p/${encodeURIComponent(D.id)}/manage" style="text-decoration:none" ${tip("到工作台打开这个项目的「管理」抽屉：主机与队列、调度、项目配置")}>管理</a>` : ""}</div>`;
   const update = `<span class="mut sm" style="${stale ? "color:var(--bad);font-weight:600" : ""}">${tsNear(NOW)} 更新${stale ? `（${Math.round(age / 60)} 分钟未更新）` : ""}</span>`;
   const alerts = al.length ? `<span class="sm" style="color:var(--bad);font-weight:600">⚠ ${al.length} 条告警</span>` : '<span class="sm" style="color:var(--ok)">✓ 无告警</span>';
   const meta = `<span class="sm">${hosts}</span> ${noWorkBadge(D.no_work_since)} ${waitGoneBadge(D.wait_gone_since, al.length > 0 || !!D.no_work_since)} ${alerts}`;
@@ -2945,7 +2945,7 @@ document.addEventListener("keydown", e => {
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.(".grow[data-gid]")) { e.preventDefault(); selectGroupFilter(e.target.dataset.gid); }
 });
 window.addEventListener("beforeunload", () => { bindKpiViewport(false); bindFilterMenuViewport(false); saveView(); });
-window.addEventListener("pagehide", () => { bindKpiViewport(false); closeFilterMenu(false); });
+window.addEventListener("pagehide", () => { bindKpiViewport(false); closeFilterMenu(false); themePopClose(false); });
 window.addEventListener("resize", () => { tlResize(); placeKpiModal(); placeOpenFilterMenu(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层与筛选浮层位置
 function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
 let lastDraw = Date.now(), lastPollOk = Date.now();
@@ -2963,6 +2963,7 @@ window.setActive = function setActive(on) {
     hideTip();
     if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
     if (FMENU) closeFilterMenu(false); else bindFilterMenuViewport(false);
+    themePopClose(false);
     return;
   }
   if (Date.now() - lastPollOk >= 15000) poll();
