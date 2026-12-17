@@ -4127,6 +4127,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, res)
 
     def _api_ephemeral_register(self, act: str, body: dict, who: U.Ident) -> None:
+        # 旧 CLI 预注册和远端旧 Agent 都不发 kind。托管池由 provider 在校验卡槽后直接注册，
+        # 公开请求中的 colab_pool 不能作为托管凭据。
+        kind = body.get("kind")
+        if not isinstance(kind, str) or kind.strip().lower() in ("", "colab") or body.get("colab_pool") is not None:
+            return self._json(410, {"error": EP.COLAB_LAUNCH_RETIRED, "code": "colab_launch_retired"})
         res, wake = EP.register_agent(body, who=who.name, who_role=who.role)
         pid = res.get("project")
         if wake:

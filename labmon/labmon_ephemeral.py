@@ -2,7 +2,7 @@
 """Google Colab 等无固定 SSH 算力节点的零依赖最薄推模式客户端与启动胶水（Python 3.8+ 标准库）。
 
 【已收薄（#690 C5 / #740）】
-Colab 命令行运行任务与批量队列统一走 C4 临时 Agent 模式（`labmon colab launch worker`，运行统一 `labmon/worker/`）。
+Colab 命令行运行任务与批量队列统一走 C4 临时 Agent 模式（`labmon queue new colab:<池主> jobs.txt`，运行统一 `labmon/worker/`）。
 本文件不再包含任何子进程/批量队列执行器、清单解析或跨进程多任务状态机，仅保留最薄兜底入口与胶水：
 1. Notebook 上下文管理器 `track()`（单任务进度、阶段与指标上报、远程停止、`fail_grace` 与 `unassign`）；
 2. 单进程补挂 `attach`（零中断补挂已在跑的外部进程，追读日志并响应远程停止）；
@@ -77,9 +77,9 @@ DEGRADED_FAIL_STREAK = 2
 DEGRADED_TIMEOUT_S = 2.0
 DEGRADED_BUDGET_S = 4.0
 DEGRADED_LOCK_WAIT_S = 1.5
-# 第一次收到看板 200 时打到标准错误的上线标记（#675）：`labmon colab launch` 经短 exec 在远端日志里找它，确认这台已在看板在线
+# 第一次收到看板 200 时打到标准错误的上线标记（#675）：供给端经短 exec 在远端日志里找它，确认这台已在看板在线
 ONLINE_MARK = "LABMON_ONLINE"
-LAUNCH_DIR = "/tmp/labmon"            # labmon colab launch 在远端放客户端与启动日志的目录（容器本地盘）
+LAUNCH_DIR = "/tmp/labmon"            # 供给端在远端放客户端与启动日志的目录（容器本地盘）
 LAUNCH_TAIL_BYTES = 2048
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 _INSTANCE_ID_BAD_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
@@ -745,7 +745,7 @@ _EMBEDDED_PURE_Z: Optional[str] = None  # 仅由服务端 GET /api/client/epheme
 def _load_worker_pure() -> Any:
     """加载共用纯模块 worker/pure.py（仅用于复用 detect_started_at 唯一实现，绝不复制第二份）：
     1. 包内导入时直接复用 labmon.worker.pure；
-    2. 远端单文件运行时加载同级 worker/pure.py（由 labmon colab launch 自动下发）或 pure.py；
+    2. 远端单文件运行时加载同级 worker/pure.py或 pure.py；
     3. 经 GET /api/client/ephemeral.py 下载的单文件版自带 _EMBEDDED_PURE_Z；
     4. 均不可得时 fail-closed 报错，不回退第二份手写实现。"""
     if __package__:
@@ -785,7 +785,7 @@ def _load_worker_pure() -> Any:
         _PURE_MOD_CACHE["_embedded"] = mod
         return mod
     raise RuntimeError(
-        "未找到共用纯模块 worker/pure.py：请用 `labmon colab launch` 启动（会自动随客户端下发）、"
+        "未找到共用纯模块 worker/pure.py，请"
         "经看板 GET /api/client/ephemeral.py 下载，或将 labmon/worker/pure.py 放到与 labmon_ephemeral.py 同级的 worker/pure.py"
     )
 
@@ -2576,7 +2576,7 @@ def guard_status(args):
 
 
 def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
-    """`labmon colab launch`（#675）在远端 kernel 里跑的一次启动：脱离 kernel（新会话）拉起命令，立刻返回，不等它跑完。
+    """供给端在远端 kernel 里跑的一次启动：脱离 kernel（新会话）拉起命令，立刻返回，不等它跑完。
 
     args：argv（命令；给了 client_path 时是 labmon_ephemeral 的子命令与参数）、log（标准输出与错误都写这里，覆盖）、cwd、
     env_path（一次性环境文件，读取后立即删除）、
@@ -2683,7 +2683,7 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def launch_check(args: Dict[str, Any]) -> Dict[str, Any]:
-    """`labmon colab launch` 核对上线与 `labmon colab keepalive` 保活（#675）在远端跑的一次短查：进程还在不在、日志里有没有上线标记。
+    """供给端核对上线与 `labmon colab keepalive` 保活（#675）在远端跑的一次短查：进程还在不在、日志里有没有上线标记。
 
     args：pid、starttime（缺省现读，回给本机记住防 PID 复用）、log 与上一次的 inode/offset（增量读新内容找 ONLINE_MARK）、tail（要不要带日志末尾）。
     返回 {alive, starttime, online, inode, offset, tail}；不写盘、不动进程。
@@ -2808,9 +2808,9 @@ def _add_common_args(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造 labmon_ephemeral.py 的最薄命令行解析器（仅保留单进程补挂 attach；执行任务统一走 `labmon colab launch worker`）。"""
+    """构造 labmon_ephemeral.py 的最薄命令行解析器（仅保留单进程补挂 attach；执行任务统一走 `labmon queue new colab:<池主> jobs.txt`）。"""
     ap = argparse.ArgumentParser(
-        description="labmon 推模式最薄临时客户端（仅保留单进程 attach 与 Notebook track()；运行队列统一用 `labmon colab launch worker`）"
+        description="labmon 推模式最薄临时客户端（仅保留单进程 attach 与 Notebook track()；运行队列统一用 `labmon queue new colab:<池主> jobs.txt`）"
     )
     sub = ap.add_subparsers(dest="sub", required=True)
 

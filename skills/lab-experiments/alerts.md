@@ -71,7 +71,7 @@
 - `borrow:<主机>:<时刻>`：借卡成功，可按需使用（同盘共享清单自动代领，调大 `par` 即可）。
 - `borrow_back:<主机>:…`：对方正在占用资源，暂不放新任务，在跑的照常跑完。
 - `borrow_done:<主机>:<时刻>`：借用已归还，将未完成任务迁至其他可用主机。
-- `ephemeral_unmonitored:<账号>:<时刻>`：Colab 活跃实例多于看板在线实例。核对各会话：本会话在跑用 `labmon colab launch -s <会话> attach` 补挂，不用立刻 `labmon colab stop -s <会话>` 止损，非本会话先问用户；处理完跑 `labmon colab sync`。
+- `ephemeral_unmonitored:<账号>:<时刻>`：Colab 活跃实例多于看板在线实例。核对各会话：本会话在跑用 `labmon colab relay -s <会话> --pid <PID> --project <项目> --job <任务>` 补挂，不用立刻 `labmon colab stop -s <会话>` 止损，非本会话先问用户；处理完跑 `labmon colab sync`。
 - `colab_budget:<账号>:<short|low|short+low>`：CU 撑不到在跑结束或余额偏低。先落 checkpoint 到 Drive、停加任务、看 `labmon status` 额度段通知用户充值或停不急实例，充值后 `labmon colab sync`。
 - `ephemeral_dup:<项目>:<任务>`：多台临时实例同时跑同一 `job_id`，立即停多余实例防互写覆盖。
 

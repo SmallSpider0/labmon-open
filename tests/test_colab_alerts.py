@@ -1,15 +1,12 @@
 """Colab 临时实例按 CU 速率收紧 gpu_idle 告警（S7）与产物落盘位置提示（S8）真实上游集成测试（#690 Q14 / #726）。"""
 from __future__ import annotations
 
-import contextlib
-import io
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from labmon import api as API
 from labmon import caps as CP
-from labmon import colab_launch as CL
 from labmon import collect as C
 from labmon import config as CF
 from labmon import ephemeral as EP
@@ -239,8 +236,8 @@ class ColabAlertsTest(_ColabFixture, MediumTest):
 
     # ---------------- S8：产物落盘位置提示 ----------------
 
-    def test_s8_waits_status_alerts_and_launch_hint(self):
-        """真实上游链路：done/failed 通知、host_down/host_expiring 告警、labmon status 与 launch 输出均区分本地盘 vs Drive。"""
+    def test_s8_waits_status_alerts(self):
+        """真实上游链路：done/failed 通知、host_down/host_expiring 告警、labmon status均区分本地盘 vs Drive。"""
         cfg, out_dir = _make_project(self.root)
         self._assert_completed_artifacts(cfg, out_dir)
         # 2. 本地盘任务失败与临期告警：不得误导去云盘续跑，应提醒本地盘易失
@@ -267,24 +264,6 @@ class ColabAlertsTest(_ColabFixture, MediumTest):
         self.assertEqual(st_fail_loc["st"], "failed")
         self.assertIn("容器本地盘", st_fail_loc["text"])
         self.assertNotIn("ckpt/latest.pt 续跑", st_fail_loc["text"])
-
-        # 3. labmon colab launch 输出产物落盘位置
-        buf = io.StringIO()
-        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
-             mock.patch.object(EP, "sync_colab_usage", return_value=0), \
-             mock.patch.object(CL, "_remote_env", return_value=({"LABMON_URL": "https://x", "LABMON_TOKEN": "tok"}, None)), \
-             mock.patch.object(CL.CR, "exec_remote", side_effect=[
-                 {"pid": 1234, "starttime": 100, "log": "/tmp/l.log"},
-                 {"alive": True, "online": True},
-             ]), \
-             contextlib.redirect_stdout(buf):
-            rc = CL.launch_cli(
-                ["attach", "--project", "proj-colab", "--host-id", "colab-loc-launch",
-                 "--job", "j1", "--pid", "1234", "--artifact-dir", "/content/work/runs/j1"],
-                sleep=lambda _s: None,
-            )
-        self.assertEqual(rc, 0)
-        self.assertIn("产物落盘：/content/work/runs/j1（容器本地盘", buf.getvalue())
 
     def _assert_completed_artifacts(self, cfg, out_dir):
         # 1. 本地盘任务完成与 Drive 任务完成

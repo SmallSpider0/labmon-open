@@ -3387,7 +3387,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         page_msg = (f"Colab 多出 {extra} 台未纳管（计费 {um['active']} 台，在线 {um['online']} 台，"
                     f"{fmt_time(um['since'])} 起），让会话补挂监控或 labmon colab stop 停掉")
         agent_msg = (f"{head}。在本机按各会话（-s）核对是哪台没上报：本会话开的、训练还在跑就用 "
-                     f"labmon colab launch -s <会话> attach --pid <PID> [--log <PATH>] 补挂（见 colab.md 步骤 5）；"
+                     f"{EP.COLAB_RELAY_HINT} 补挂；"
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
                      f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
         alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, page_msg))

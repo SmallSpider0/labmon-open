@@ -1779,7 +1779,7 @@ def adopt_manual_session(
     instance_id: str | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """将本账号在线手工 `colab launch` 热卡一键收编为池 `warm_idle` 热卡（防抢在途实例、幂等防覆盖、严守 effective_cap，P1-01/P1-02/P1-03）。"""
+    """将本账号已有的在线手工热卡一键收编为池 `warm_idle` 热卡（防抢在途实例、幂等防覆盖、严守 effective_cap，P1-01/P1-02/P1-03）。"""
     LS.need("收编手工 Colab 热卡")
     ensure_migrated()
     pid = need_pool_member(pool_id, who)

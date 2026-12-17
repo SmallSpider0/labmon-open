@@ -560,7 +560,7 @@ html { scroll-behavior: smooth; }
   <h2><span class="layer-tag">整体架构</span>各部分怎么配合</h2>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 920 556" role="img" aria-label="左侧为使用端与看板服务（实验会话、labmon serve 与管理员/普通用户浏览器）；右侧为实验室共享盘集群、外部独立主机（SSH 连接或客户端直连）、Colab 临时实例（主力 launch worker 客户端直连，备用 attach 主动上报与纯内网 colab relay）以及 SCM 平台">
+      <svg viewBox="0 0 920 556" role="img" aria-label="左侧为使用端与看板服务（实验会话、labmon serve 与管理员/普通用户浏览器）；右侧为实验室共享盘集群、外部独立主机（SSH 连接或客户端直连）、Colab 临时实例（托管池按需开卡，旧实例保活与收尾）以及 SCM 平台">
         <defs>
           <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="a1r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -629,9 +629,9 @@ html { scroll-behavior: smooth; }
 
         <rect class="node-c" x="710" y="362" width="194" height="96" rx="6"/>
         <text class="t" x="724" y="384">Colab 临时实例</text>
-        <text class="s" x="724" y="404">主力：launch worker</text>
+        <text class="s" x="724" y="404">托管池按需开卡</text>
         <text class="s" x="724" y="422">客户端直连实时通信</text>
-        <text class="s" x="724" y="440">补挂 attach / 内网 relay</text>
+        <text class="s" x="724" y="440">旧实例继续上报与收尾</text>
 
         <rect class="node-p" x="506" y="476" width="398" height="64" rx="6"/>
         <text class="t" x="522" y="500">SCM 平台</text>
@@ -1868,23 +1868,23 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- Colab 临时主机 -->
   <div class="algo" id="a-ephemeral">
     <h3>Colab 算力池与个人额度</h3>
-    <p class="prose">临时实例用个人额度，不占实验室份额。正式实验首选统一 Colab 池：池主本机 <code>labmon colab host</code> 自动抢卡、共享 Drive 目录并执行三段同步，Windows 登录时自动启动，看板安装版空闲时自动升级，成员 AI 用 <code>drive push</code>、<code>queue add</code>、<code>wait</code>、<code>drive fetch</code> 闭环跑实验；应急手工模式仍兼容 <code>launch worker</code> / <code>attach</code> / <code>relay</code>。</p>
+    <p class="prose">临时实例用个人额度，不占实验室份额。新开卡统一走托管 Colab 池：池主本机 <code>labmon colab host</code> 自动抢卡、共享 Drive 目录并执行三段同步，Windows 登录时自动启动，看板安装版空闲时自动升级，成员 AI 用 <code>drive push</code>、<code>queue add</code>、<code>wait</code>、<code>drive fetch</code> 闭环跑实验。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：主力走统一 Colab 池，池主本机 colab host 支持 Windows 登录自启与空闲升级、体检 Drive 授权、自动共享与撤权个人目录、全自动执行开跑前拉取、运行中断点增量与结束后产物回传、按需防休眠、自动探测并发并下发统一 worker 与独立看门狗；成员 AI 经 drive push 与 drive fetch 闭环推拉，看板不中转文件，负责成员邀请确认、邮箱隔离、离线 3 分钟自动冻结、结果交付确认、CU 拆账与 labmon wait 唤醒">
+        <svg viewBox="0 0 760 242" role="img" aria-label="Colab 算力池架构：新开卡走托管 Colab 池，池主本机 colab host 支持 Windows 登录自启与空闲升级、体检 Drive 授权、自动共享与撤权个人目录、全自动执行开跑前拉取、运行中断点增量与结束后产物回传、按需防休眠、自动探测并发并下发统一 worker 与独立看门狗；成员 AI 经 drive push 与 drive fetch 闭环推拉，看板不中转文件，负责成员邀请确认、邮箱隔离、离线 3 分钟自动冻结、结果交付确认、CU 拆账与 labmon wait 唤醒">
           <defs>
             <marker id="a13" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a13r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
           <rect class="node-k" x="18" y="18" width="222" height="92" rx="6"/>
-          <text class="t" x="32" y="42">主力：统一 Colab 池</text>
+          <text class="t" x="32" y="42">新开卡：托管 Colab 池</text>
           <text class="s" x="32" y="62">自动三段同步 · 自动探测并发</text>
           <text class="s" x="32" y="80">Windows 登录自启 · 空闲升级</text>
           <text class="s" x="32" y="98">交付确认放行 · 断网独立止损</text>
 
           <rect class="node-o" x="18" y="120" width="222" height="54" rx="6"/>
-          <text class="t" x="32" y="142">兼容：手工 / attach / relay</text>
-          <text class="s" x="32" y="162">应急 launch worker · 补挂与中继</text>
+          <text class="t" x="32" y="142">旧实例继续运行</text>
+          <text class="s" x="32" y="162">状态上报与日志 · 保活与收尾</text>
 
           <rect class="band" x="18" y="184" width="222" height="44" rx="6"/>
           <text class="t" x="32" y="204">Google Drive 云盘</text>
@@ -1921,7 +1921,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <path class="edge" d="M530,118 H560" marker-end="url(#a13)"/>
         </svg>
       </div>
-      <figcaption>应急单次调试可用 <code>launch worker</code>（支持一键收编入池），已有单进程可用 <code>attach</code>，纯内网可经本机 <code>labmon colab relay</code> 中继。</figcaption>
+      <figcaption>手动直连开卡已停用。池主更新后安装 <code>colab host</code> 守护，成员用 <code>queue new</code> 或 <code>queue add</code> 提交任务。已有实例可继续运行至结束。</figcaption>
     </figure>
     <details><summary>临时实例何时需要处理？</summary><div class="in">
       <ul>

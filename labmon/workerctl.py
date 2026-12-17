@@ -590,7 +590,7 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
     """将统一 worker 包（labmon_worker.py、worker/*.py、probe.py、labmon_agent.py、ka.sh）
     打包为纯标准库零依赖轻量 zipapp（唯一实现，#690 C4 / #739 / #958）。
 
-    - 缺省读取本包当前安装版本（与 labmon colab launch 一致，无需目标机或本机有 git）；
+    - 缺省读取本包当前安装版本（无需目标机或本机有 git）；
     - from_committed=True 时走 committed() / committed_tree() 仅取 DEPLOY_REF 上已提交版本；
     - 两条路径均在打包期对 `.py` 条目统一经 `_strip_py_source` 无损剥离 `#` 注释与 docstring 并严格保真行号，不改动仓库源码；
     - 产物可直接 `python3 <bundle.pyz> ephemeral ...` 或 `python3 <bundle.pyz> worker ...` 运行，

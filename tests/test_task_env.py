@@ -334,7 +334,7 @@ class EphemeralTaskEnvTest(SmallTest):
         ok_push, why_push = CP.supports(CP.caps_of_entry(CP.CAP_PROFILES["colab_ephemeral"].cfg), "task_env")
         self.assertTrue(ok_ag)
         self.assertFalse(ok_push)
-        self.assertIn("launch worker", why_push)
+        self.assertIn("queue new", why_push)
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

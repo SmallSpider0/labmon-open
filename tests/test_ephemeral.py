@@ -148,6 +148,55 @@ class EphemeralUnitTest(MediumTest):
         _reg_project("proj-a", "boss", "项目 A")
         _reg_project("proj-b", "bob", "项目 B")
 
+    def test_public_registration_rejects_old_cli_and_accepts_generic_agent(self):
+        from labmon import agent, colab_launch as CL, labmon_agent as LA, serve
+
+        handler = object.__new__(serve.Handler)
+        handler.server = mock.Mock(board=mock.Mock(projects={}))
+        handler._json = lambda status, data: (status, data)
+        who = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "demo")
+
+        def request(method, path, body, **kwargs):
+            self.assertEqual((method, path), ("POST", "/api/ephemeral/register"))
+            return handler._api_ephemeral_register("", body, who)
+
+        args = LA.build_ephemeral_parser().parse_args(["--project", "proj-a", "--host-id", "legacy"])
+        with mock.patch.object(CL.client, "call", return_value={}) as call:
+            CL._preregister_worker(args)
+        body = call.call_args.args[2]
+        for extra in ({}, {"kind": "colab"}, {"kind": " Colab ", "colab_pool": "colab:boss"},
+                      {"kind": "custom", "colab_pool": "colab:boss"}):
+            status, data = request("POST", "/api/ephemeral/register", {**body, **extra})
+            self.assertEqual((status, data["code"]), (410, "colab_launch_retired"))
+            self.assertEqual(data["error"], EP.COLAB_LAUNCH_RETIRED)
+            self.assertFalse(EP._file("legacy").exists())
+        # 模拟升级前已经注册的旧实例，拒绝同名新注册不能轮换其令牌。
+        old, _ = EP.register_agent(body, who="boss")
+        status, _ = request("POST", "/api/ephemeral/register", dict(body, instance_id="replacement"))
+        self.assertEqual(status, 410)
+        ident = agent.auth({"Authorization": "Bearer " + old["agent_token"]})
+        self.assertEqual(ident.instance_id, body["instance_id"])
+        sync = EP.sync_agent_state(ident.host_id, instance_id=ident.instance_id)
+        self.assertFalse(sync["want_stop"])
+        st, reg = request("POST", "/api/ephemeral/register", dict(body, host_id="custom", kind="custom"))
+        self.assertEqual(st, 200)
+        self.assertTrue(reg["agent_token"])
+        ag = LA.EphemeralAgent(["https://example.invalid"], "proj-a", "generic", "demo", worker_dir=self.tmp.name)
+        with mock.patch.object(ag.http, "request", side_effect=request), mock.patch.object(LA, "_detect_local_gpus", return_value=([], None)):
+            self.assertTrue(ag.register()["agent_token"])
+
+    def test_existing_unmanaged_colab_push_stop_cleanup(self):
+        t = 1_800_000_000.0
+        body = _sample_payload(client_t=t)
+        hid, iid = body["host_id"], body["instance_id"]
+        EP.push(body, who="boss", t=t)
+        EP.request_stop(hid, who="boss", instance_id=iid, t=t + 5)
+        hb, _ = EP.push(dict(body, client_t=t + 10), who="boss", t=t + 10)
+        self.assertEqual(hb["action"], "stop")
+        EP.push(_sample_payload(closing=True, jobs=[], client_t=t + 20), who="boss", t=t + 20)
+        EP.cleanup(hid, who="boss", instance_id=iid, owned_projects={"proj-a"}, t=t + 21)
+        self.assertFalse(EP._file(hid).exists())
+
     def test_push_validation_clamp_and_clock_calibration(self):
         t0 = 1_800_000_000.0
         # 客户端比服务端快 1 小时，服务端应自动校准时间戳并钳制 ttl_s
@@ -597,7 +646,7 @@ class EphemeralUnitTest(MediumTest):
         self.assertFalse(EP._file("colab-3").exists())
 
     def test_push_rejects_queued_and_legacy_disk_queued_stripped(self):
-        """#740（C5）：推模式不再支持排队队列（status='queued' 400 拒绝并提示 launch worker）；
+        """#740（C5）：推模式不再支持排队队列（status='queued' 400 拒绝并提示 queue new）；
         历史已落盘 JSON 若残留旧 queued/par/task_total，读盘静默滤除零幽灵排队。"""
         t0 = time.time() - 100.0
         with self.assertRaises(EP.EphemeralError) as cm:
@@ -607,7 +656,7 @@ class EphemeralUnitTest(MediumTest):
                 who="boss", t=t0,
             )
         self.assertEqual(cm.exception.code, 400)
-        self.assertIn("launch worker", str(cm.exception))
+        self.assertIn("queue new", str(cm.exception))
 
         # 模拟部署前落盘的旧格式记录（含 queued、par=2、task_total=3）
         legacy_rec = {
@@ -3504,7 +3553,7 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
         proc_keep.wait(timeout=2.0)
 
     def test_save_colab_online_count_and_sync_colab_usage_hint(self):
-        """#533：save_colab / POST /api/ephemeral/colab 返回只读 online_count（不落盘），sync_colab_usage 按需提示 attach。"""
+        """#533：save_colab / POST /api/ephemeral/colab 返回只读 online_count（不落盘），sync_colab_usage 按需提示 relay。"""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -3561,10 +3610,10 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
         self.assertEqual(code, 200)
         self.assertEqual(res_boss["online_count"], 0)
 
-        self._check_sync_attach_hint(root, base, amy_tok, _post)
+        self._check_sync_relay_hint(root, base, amy_tok, _post)
 
-    def _check_sync_attach_hint(self, root, base, amy_tok, _post):
-        # 2) CLI sync_colab_usage：active=1 > online_count=0 -> 追加一行 attach 补挂提示
+    def _check_sync_relay_hint(self, root, base, amy_tok, _post):
+        # 2) CLI sync_colab_usage：active=1 > online_count=0 -> 追加一行 relay 补挂提示
         client_toml = root / "client.toml"
         client_toml.write_text(f'[[servers]]\nurl = "{base}"\n')
 
@@ -3590,11 +3639,11 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
             self.assertEqual(rc1, 0)
             lines1 = [ln for ln in out1.getvalue().splitlines() if ln.strip()]
             self.assertEqual(len(lines1), 2)
-            self.assertIn("labmon colab launch [-s <会话>] attach --pid <PID> [--log <PATH>]", lines1[1])
+            self.assertIn("labmon colab relay -s <会话> --pid <PID> [--log <PATH>]", lines1[1])
             self.assertIn("1 台活跃 Colab 实例", lines1[1])
             self.assertIn("仅在线 0 台", lines1[1])
 
-            # 3) amy 上线 1 台临时主机后：active=1 <= online_count=1 -> 不打印 attach 提示
+            # 3) amy 上线 1 台临时主机后：active=1 <= online_count=1 -> 不打印 relay 提示
             code, _ = _post("/api/ephemeral/push", _sample_payload(host_id="colab-amy-1", project="proj-a"), amy_tok)
             self.assertEqual(code, 200)
             out2 = io.StringIO()
@@ -3603,7 +3652,7 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
             self.assertEqual(rc2, 0)
             lines2 = [ln for ln in out2.getvalue().splitlines() if ln.strip()]
             self.assertEqual(len(lines2), 1)
-            self.assertNotIn("attach", out2.getvalue())
+            self.assertNotIn("relay", out2.getvalue())
 
             # active=0 <= online_count=1 -> 同样不打印多余提示
             out3 = io.StringIO()
@@ -3611,7 +3660,7 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
                 rc3 = EP.sync_colab_usage(colab_bin=str(fake_a0))
             self.assertEqual(rc3, 0)
             self.assertEqual(len([ln for ln in out3.getvalue().splitlines() if ln.strip()]), 1)
-            self.assertNotIn("attach", out3.getvalue())
+            self.assertNotIn("relay", out3.getvalue())
 
             # active=2 > online_count=1 -> 再次提示补挂
             out4 = io.StringIO()
@@ -3620,7 +3669,7 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
             self.assertEqual(rc4, 0)
             lines4 = [ln for ln in out4.getvalue().splitlines() if ln.strip()]
             self.assertEqual(len(lines4), 2)
-            self.assertIn("labmon colab launch [-s <会话>] attach --pid <PID> [--log <PATH>]", lines4[1])
+            self.assertIn("labmon colab relay -s <会话> --pid <PID> [--log <PATH>]", lines4[1])
             self.assertIn("2 台活跃 Colab 实例", lines4[1])
             self.assertIn("仅在线 1 台", lines4[1])
 
@@ -4282,7 +4331,7 @@ class TestEphemeralUnmonitored676(MediumTest):
         self.assertEqual(al[key]["to"], "both")
         self.assertIn("计费 2 台", al[key]["page"])
         self.assertIn("在线 1 台", al[key]["page"])
-        self.assertIn("labmon colab launch -s <会话> attach", al[key]["msg"])
+        self.assertIn("labmon colab relay -s <会话>", al[key]["msg"])
         self.assertIn("labmon colab stop -s <会话>", al[key]["msg"])
         self.assertEqual(self._alerts("proj-b", t0 + 720), {})
         # 快照过时（满 30 分钟没再同步）不报

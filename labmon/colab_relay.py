@@ -50,7 +50,7 @@ DEFAULT_MAX_PROBE_FAILS = 10
 STOP_POLL_S = 1.0
 MAX_LOG_CHUNK_BYTES = 64 * 1024
 _RELAY_ENTRIES = ("relay_probe", "relay_signal")
-_REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check", "guard_status")      # 后两个给 labmon colab launch / keepalive（#675，colab_launch.py）
+_REMOTE_ENTRIES = _RELAY_ENTRIES + ("launch_detached", "launch_check", "guard_status")      # 供给端启动、保活与看门狗探测
 
 _default_runner = CC.transport
 
