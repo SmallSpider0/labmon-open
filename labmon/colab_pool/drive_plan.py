@@ -130,8 +130,14 @@ def valid_start(conn, pid, card):
     from .. import agent
     if card.get("drive_stage") != "ready" or not agent.provider_status(pid).get("drive_sync_ready"):
         return False
-    row = conn.execute("SELECT meta_json FROM colab_leases WHERE pool_id=? AND lease_id=? AND state='active'",
-                       (pid, card["lease_id"])).fetchone()
+    if card.get("state") == "launching":
+        row = conn.execute("SELECT meta_json FROM colab_leases WHERE pool_id=? AND lease_id=? AND state='active'",
+                           (pid, card["lease_id"])).fetchone()
+    else:
+        row = conn.execute("SELECT a.meta_json FROM colab_attempts a JOIN colab_leases l ON l.pool_id=a.pool_id "
+                           "AND l.host_id=a.host_id AND l.instance_id=a.instance_id WHERE l.pool_id=? AND l.lease_id=? "
+                           "AND l.state='active' AND a.attempt_id=? AND a.status='running'",
+                           (pid, card["lease_id"], card["attempt_id"])).fetchone()
     if not row:
         return False
     plan = _json_loads_dict(row[0]).get("drive_plan") or {}

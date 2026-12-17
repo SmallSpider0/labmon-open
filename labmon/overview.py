@@ -665,6 +665,7 @@ def _member_allowed_projects(acct: str | None) -> set[str]:
 
 def _host_allowed_projects(h: dict) -> set[str] | None:
     """独立主机与自动接入组员服务器（#224/#479/#481）允许下发历史/eta/sched 及放行的项目集合：
+    - 临时主机取当前实例已绑定的拼卡槽位项目，未拼卡时沿用单项目绑定。
     - 个人主机（个人独立主机或自动接入组员服务器）：
       - 自动接入组员服务器（member_auto）：仅限持有人本人名下项目；
       - 个人独立主机（含已共享给他人/管理员的个人机）：取机主本人与 host_users(h) 全部授权账号名下项目并集
@@ -675,6 +676,11 @@ def _host_allowed_projects(h: dict) -> set[str] | None:
     - 其他非独立公共主机（集群机、借用机）：返回 None（不限）。"""
     c = host_caps(h)
     if c.source == "ephemeral":
+        if h.get("colab_pool"):
+            from .colab_pool.leases import slot_projects
+            slots = slot_projects(h["colab_pool"], h.get("id"), h.get("instance_id"))
+            if slots is not None:
+                return slots
         pid = h.get("project")
         return {str(pid)} if pid else set()
     if is_personal_host(h):
@@ -822,7 +828,8 @@ def _hist_pick(hid: str, target_pids: set[str], t: float) -> list[tuple[str, dic
     return []
 
 
-def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = None) -> dict | None:
+def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = None, *,
+                  allowed: set[str] | None = None) -> dict | None:
     """为独立主机裁剪并拼装跨机同类历史载荷 hist_shared.json（唯一实现，#114）：
     只筛选该机已登记队列所属项目（尚无登记时取当前活跃项目）；若该机归属普通用户，强制按其名下项目过滤，绝不泄露他人项目历史。
     按 (project, tag, base_name, gpu) 每类留最近 RATIO_N 条、整份封顶 HIST_SHARED_MAX 条；仅含估时与峰值所需字段。
@@ -833,13 +840,14 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
         return None
     hid = str(h["id"])
     snap = snap or {}
-    allowed = _host_allowed_projects(h)
+    if allowed is None:
+        allowed = _host_allowed_projects(h)
     reg_pids = {q.get("project") for r in snap.get("regs") or [] if r.get("host") == hid for q in r.get("queues") or [] if q.get("project")}
     reg_pids.update(q.get("project") for e in snap.get("hosts") or [] if e.get("id") == hid
                     for q in (e.get("status") or {}).get("queues") or [] if q.get("project"))
     reg_pids.update(p["id"] for p in projects if any(ln.get("host") == hid for ln in p.get("lanes") or []))
-    if c.source == "ephemeral" and h.get("project"):
-        reg_pids.add(str(h["project"]))
+    if c.source == "ephemeral" and allowed:
+        reg_pids.update(allowed)
     target_pids = reg_pids or {p["id"] for p in projects}
     if allowed is not None:
         target_pids = target_pids & allowed
@@ -891,6 +899,7 @@ def _deps_board_payload(
     snap: dict | None = None,
     *,
     caps: CP.HostCaps | None = None,
+    allowed: set[str] | None = None,
 ) -> dict | None:
     """为目标主机裁剪并拼装看板中转跨主机依赖快照 deps_board.json（唯一实现，#690 X1 / #731）：
     - 按 host_caps(h).home 剔除同共享域任务（纯单共享盘集群零载荷零写盘；无共享盘主机接收全集群外部任务；共享盘主机接收独立/Agent/Colab/异域共享盘上游）；
@@ -906,7 +915,8 @@ def _deps_board_payload(
     all_jobs = board_deps.get("jobs") or {}
     all_lanes = board_deps.get("lanes") or []
 
-    allowed = _host_allowed_projects(h)
+    if allowed is None:
+        allowed = _host_allowed_projects(h)
     reg_pids: set[str] = {
         str(q["project"])
         for r in snap.get("regs") or []
@@ -914,6 +924,8 @@ def _deps_board_payload(
         for q in r.get("queues") or []
         if q.get("project")
     }
+    if c.source == "ephemeral" and allowed:
+        reg_pids.update(allowed)
     dep_pids: set[str] = set()
     dep_keys: set[tuple[str, str]] = set()
     for e in snap.get("hosts") or []:
@@ -1046,7 +1058,8 @@ def _worker_pauses(sh: dict, hid: str, claim: list[dict], allowed: set[str] | No
 
 def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = None, *,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
-               board_deps: WA.DependencySnapshot | None = None) -> tuple[dict[tuple[str, str], dict], _Put]:
+               board_deps: WA.DependencySnapshot | None = None,
+               slot_scope: set[str] | None = None, cached_eta: dict | None = None) -> tuple[dict[tuple[str, str], dict], _Put]:
     """给 worker 的文件（eta.json、sched.json、returned.json；独立机另带 hist_shared.json；overview.fetch 变了才写）：运行中任务的预计结束（项目看板按日志进度算的）给 worker 推演，
     整分钟取整，免得每轮都写。写的时刻 t 是 worker 拿来与任务开始时刻（服务器时钟）比的，按这台的时钟差换算（第一轮还不知道，按本机的）。
     returned.json 是主机清单里已归还的主机（host return，平台上关了机的自用主机也标成归还）：它们放行、认领着的行由别的主机代收（#25、#581）。
@@ -1059,6 +1072,11 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     jobs = {f"{p}|{j}": round(x["eta_ts"] / 60) * 60 for (p, j), x in prog.items() if x.get("eta_ts")}
     by_prog = sorted(f"{p}|{j}" for (p, j), x in prog.items() if x.get("eta_ts") and eta_by_progress(x.get("eta_source")))
     by_ver = sorted(f"{p}|{j}" for (p, j), x in prog.items() if x.get("eta_ts") and x.get("eta_verified"))
+    if cached_eta is not None:
+        # 同一主机的授权改变时沿用最近下发的进度与原采样时刻，仍走下方同一套项目过滤。
+        jobs = cached_eta.get("jobs", {})
+        by_prog = cached_eta.get("prog", [])
+        by_ver = cached_eta.get("verified", [])
     all_h = user_hosts()
     gone_ids = sorted({str(h["id"]) for h in all_h if h.get("returned")})
     gone = {"hosts": gone_ids}
@@ -1113,14 +1131,14 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                 sa_pw = F.pool_person_weights(sa_mw, fcfg)
                 if sa_pw:
                     sh["person_weight"] = sa_pw
-        allowed = _host_allowed_projects(h)
+        allowed = slot_scope if slot_scope is not None else _host_allowed_projects(h)
         if allowed is not None:
-            # 个人主机与受白名单约束的公共固定独立机：eta.json 与 sched.json 仅保留获准项目，并随 sched.json 下发 allowed_projects 硬隔离
+            # 受项目限制的主机：eta.json 与 sched.json 仅保留获准项目，并随 sched.json 下发 allowed_projects 硬隔离
             for k in ("weight", "pause", "focus", "owner"):
                 if isinstance(sh.get(k), dict):
                     sh[k] = {p: v for p, v in sh[k].items() if p in allowed}
             h_jobs = {k: v for k, v in jobs.items() if k.partition("|")[0] in allowed}
-            h_prog = [k for k in by_prog if k.partition("|")[0] in allowed]
+            h_prog = [k for k in by_prog if k in h_jobs]
             sh["allowed_projects"] = sorted(allowed)
         else:
             h_jobs, h_prog = jobs, by_prog
@@ -1153,19 +1171,32 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         _worker_pauses(sh, h["id"], claim, allowed)
         _worker_sched_limits(h, sh, standalone=standalone, is_eph=is_eph)
         h_ver = [k for k in by_ver if k in h_jobs]
-        eta_doc = {"t": round(t + _CLOCK.get(h["id"], 0)), "jobs": h_jobs, "prog": h_prog}
+        eta_t = (cached_eta or {}).get("t", round(t + _CLOCK.get(h["id"], 0)))
+        eta_doc = {"t": eta_t, "jobs": h_jobs, "prog": h_prog}
         if h_ver:
             eta_doc["verified"] = h_ver
         out = {"eta.json": eta_doc,
                "sched.json": sh, "returned.json": {"hosts": []} if standalone else gone}
-        hp = _hist_payload(h, projects, t, snap)
+        hp = _hist_payload(h, projects, t, snap, allowed=allowed)
         if hp is not None:
             out["hist_shared.json"] = hp
-        dp = _deps_board_payload(h, board_deps, projects, t, snap)
+        dp = _deps_board_payload(h, board_deps, projects, t, snap, allowed=allowed)
         if dp is not None:
             out["deps_board.json"] = dp
         return out
     return prog, for_host
+
+
+def slot_policy(h: dict, allowed: set[str], t: float, eta: dict | None = None) -> dict:
+    """槽位变更时立即按同一授权快照重建整套文件，覆盖远端可能留存的旧历史和依赖。"""
+    snap = snapshot()
+    projects = [p for p in (snap or {}).get("projects", []) if p["id"] in allowed]
+    sw, pm, cfg, _ = _build_sched_ctx(projects, t)
+    _, put = _to_worker(projects, t, sw, snap, pool_map=pm, fcfg=cfg, slot_scope=allowed, cached_eta=eta)
+    files = put(h)
+    files.setdefault("hist_shared.json", {"t": round(t), "rows": []})
+    files.setdefault("deps_board.json", encode_deps_board({}, [], t))
+    return files
 
 
 def _carry_dep_last(e: CP.HostEntry, prev: Mapping[str, Any] | None, t: float) -> None:

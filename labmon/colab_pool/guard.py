@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
-from .model import managed_unconfirmed_cards
+from .model import card_slots, managed_unconfirmed_cards
 
 PROVIDER_OFFLINE_FREEZE_S = 180
 GUARD_STATES = ("active", "idle", "rescuing", "releasing", "fallback")
@@ -75,8 +75,8 @@ def enter_result_rescue(card: dict[str, Any], *, now: float, reason: str, remain
     card.update(sync_failed=True, guard_reason=reason,
                 rescue_until=min(start + RESULT_RESCUE_S, hard - (RESULT_RESCUE_HARD_S - RESULT_RESCUE_S)),
                 rescue_hard_until=hard, release_deadline=hard, agent_drained=False)
-    if card.get("sync_mode") == "auto":
-        # 自动上传自行恢复，不能丢掉原有的保卡/释卡意图或提前跳过 reset。
+    if card.get("sync_mode") == "auto" or card.get("shared_slot"):
+        # 自动上传或共享槽位保留单槽重置意图，不能升级为整机排空。
         return first
     card["state"] = "draining_release"
     card.setdefault("reset_gen", card.get("lease_gen"))
@@ -96,6 +96,16 @@ def delivery_deadline(card: Mapping[str, Any]) -> float:
 def result_release_decision(card: Mapping[str, Any], *, now: float, takeover_confirmed: bool = False) -> str:
     if card.get("identity_conflict"):
         return "hold"
+    if card.get("slot_states"):
+        # 物理停卡与供给端投递终检共用逐槽证据。交付无需同步也不能证明邻槽已经退出。
+        expired = False
+        for slot in card_slots(card):
+            decision = result_release_decision(slot, now=now, takeover_confirmed=takeover_confirmed)
+            if decision == "force_expired":
+                expired = True
+            elif decision != "allow" or slot.get("compute_state") != "ended":
+                return "hold"
+        return "force_expired" if expired else "allow"
     if card.get("sync_failed") or card.get("rescue_started_at") is not None:
         if now >= card.get("rescue_hard_until", float("inf")) and not takeover_confirmed:
             return "force_expired"
@@ -121,6 +131,8 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
         return False
     before = card.copy()
     fields = guard_fields(report)
+    if report.get("stage") in ("exited", "sync_failed", "cleaned"):
+        fields["compute_state"] = "ended"
     remaining = fields.pop("rescue_hard_rem_s", None)
     fields.pop("rescue_rem_s", None)
     was_confirmed = card.get("result_state") == "confirmed"
@@ -174,10 +186,11 @@ def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, is_
                            "provider_status": reason or "online", "lease_frozen": bool(grab.get("lease_frozen"))}
     if is_owner:
         cards = managed_unconfirmed_cards(grab, pool_id=pid)
-        rescues = [c for c in cards if c.get("sync_failed") and c.get("state") != "releasing"]
+        rescues = [s for c in cards if c.get("state") != "releasing" for s in card_slots(c) if s.get("sync_failed")]
         releasing = any(c.get("state") == "releasing" for c in cards)
         out.update(rescue_hard_until=min((c["rescue_hard_until"] for c in rescues if c.get("rescue_hard_until")), default=None),
-                   managed_unconfirmed=len(cards), rescue_count=len(rescues),
+                   managed_unconfirmed=len(cards), rescue_count=sum(c.get("state") != "releasing" and
+                       any(s.get("sync_failed") for s in card_slots(c)) for c in cards),
                    rescue_until=min((c["rescue_until"] for c in rescues if c.get("rescue_until")), default=None),
                    supply_alert="rescuing" if rescues else "release_unconfirmed" if releasing else reason,
                    guarded_count=sum(c.get("guard_version") == 1 for c in cards))

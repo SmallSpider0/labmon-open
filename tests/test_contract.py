@@ -61,6 +61,26 @@ class ContractTest(LargeTest):
                       "pb": self.queue("pb", [f"b1|{gate(self.d)}   # vram=30 est_min=1"])}
         self.cfgs = {pid: self.project(pid) for pid in self.roots}
         self.worker = subprocess.Popen([sys.executable, str(WORKER), "run", "--host", "t", "--replace"], env=self.env)
+        if sys.platform == "darwin":
+            self._worker_command_fixture()
+
+    def _worker_command_fixture(self):
+        """沙箱禁用 ps 时，仅为本用例启动的 worker 提供真实启动参数，探针仍须核对锁 PID 和进程存活。"""
+        import shlex
+        from unittest.mock import patch
+        pid = self.worker.pid
+        try:
+            probe = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True)
+        except PermissionError:
+            pass
+        else:
+            if probe.returncode == 0:
+                return
+        ps = self.d / "ps"
+        args = shlex.quote(shlex.join(self.worker.args))
+        ps.write_text(f'#!/bin/sh\n[ "$*" = "-p {pid} -o args=" ] || exit 1\nprintf "%s\\n" {args}\n', encoding="utf-8")
+        ps.chmod(0o700)
+        self.enterContext(patch.dict(os.environ, PATH=str(self.d) + os.pathsep + os.environ["PATH"]))
 
     def tearDown(self):
         try:
@@ -117,6 +137,7 @@ class ContractTest(LargeTest):
         os.kill(self.worker.pid, signal.SIGSTOP)              # 冻住 worker：读的这几秒状态不变（任务进程照跑）
         try:
             st0 = self.status()
+            self.assertLessEqual(st0["settled_through"], time.monotonic())
             snaps, info, snap = self.chain()
         finally:
             os.kill(self.worker.pid, signal.SIGCONT)

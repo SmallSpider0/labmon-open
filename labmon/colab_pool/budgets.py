@@ -9,14 +9,14 @@ from .. import store as DB
 from .. import util
 from ..records import log_events
 
-from . import drive_plan as DP
-from .queue import save_before_stop
-from .attempts import _online_pool_agent_host, _set_attempt_kill_stage_in_tx, record_attempt_finish
+from .attempts import save_before_stop, _mark_card_resetting_in_tx, stopping_lease, _online_pool_agent_host
+from .leases import reconcile_reset_ack, settle_unstarted
 from .billing import (
+    _shared_seconds,
     _eval_running_cu_budget, _live_budget_rates, _pool_defaults_in_conn, _pool_observed_cu_rates_in_conn,
 )
 from .model import (
-    _json_dumps, _json_loads_dict, _mapping_or_empty, _norm_colab_grab, _provider_row,
+    slot_items, _json_dumps, _json_loads_dict, _mapping_or_empty, _norm_colab_grab, _provider_row,
     _save_grab_in_tx, canonical_pool_id, colab_pool_owner,
 )
 from .pools import _POOL_SELECT, _pool_grab, ensure_migrated
@@ -47,11 +47,13 @@ def _collect_budget_candidates(
         "SELECT a.attempt_id, a.job_id, a.project, a.jobs_name, a.job_name, a.host_id, a.instance_id, "
         "a.submitted_by, a.start_ts, a.status, a.meta_json, j.hints_json "
         "FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
-        "WHERE a.pool_id = ? AND a.status IN ('running', 'stopping')",
+        "WHERE a.pool_id = ? AND a.status IN ('running', 'stopping') AND (a.end_ts IS NULL OR a.status='stopping')",
         (pid,),
     ).fetchall()
     if not rows:
         return
+    starts = [r[8] for r in rows if _json_loads_dict(r[10]).get("shared")]
+    charged = _shared_seconds(conn, pid, min(starts), now) if starts else {}
     active_aids = [str(r[0]) for r in rows]
     ph_a = ",".join("?" for _ in active_aids)
     led_by_aid: dict[str, float] = {
@@ -67,7 +69,7 @@ def _collect_budget_candidates(
         am = _json_loads_dict(am_s)
         jh = _json_loads_dict(jh_s)
         if str(a_st) == "stopping":
-            if not am.get("budget_stopped") or am.get("budget_stop_confirmed"):
+            if not am.get("budget_stopped") or am.get("budget_stop_confirmed") or am.get("kill_release"):
                 continue
             max_cu_f = float(am.get("max_cu") or 0.0)
             est_cu = float(am.get("budget_est_cu") or 0.0)
@@ -82,7 +84,7 @@ def _collect_budget_candidates(
             continue
         hid_s = str(hid or "")
         ev = _eval_running_cu_budget(
-            att_meta=am,
+            att_meta=am, charged_s=charged.get(aid_s),
             att_hints=jh,
             ep_rec=ep_by_hid.get(hid_s),
             instance_id=iid,
@@ -136,7 +138,7 @@ def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool
             am["budget_stop_confirmed"] = False
             am["budget_est_cu"] = cand["est_cu"]
             am["max_cu"] = cand["max_cu"]
-            if cand.get("cu_rate") is not None:
+            if cand.get("cu_rate") is not None and not am.get("shared"):
                 am["cu_rate"] = cand["cu_rate"]
             am["budget_stopped_at"] = round(now, 3)
             am["kill_requested"] = True
@@ -155,44 +157,35 @@ def _claim_budget_stop(cand: dict[str, Any], now: float) -> tuple[str, int, bool
                     "WHERE job_id = ? AND current_attempt_id = ? AND status = 'running'",
                     (now, int(ar[2]), aid),
                 )
-            conn.execute(
-                "UPDATE colab_leases SET state = 'releasing', heartbeat_at = ? "
-                "WHERE attempt_id = ? AND state = 'active'",
-                (now, aid),
-            )
         else:
             return None
 
-        lr = conn.execute("SELECT lease_id FROM colab_leases WHERE attempt_id = ? LIMIT 1", (aid,)).fetchone()
-        lid = str(lr[0]) if lr is not None else f"lease-{aid}"
+        lid = stopping_lease(conn, aid, now) or f"lease-{aid}"
         prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         if prow is not None and hid:
             pstate, grab = _pool_grab(prow)
-            for c in (grab.get("warm_cards") or {}).values():
+            for name, c in slot_items(grab):
                 if (
                     isinstance(c, dict)
                     and str(c.get("host_id") or "") == hid
                     and (not iid or not c.get("instance_id") or str(c["instance_id"]) == iid)
                     and str(c.get("attempt_id") or c.get("reset_attempt_id") or "") in ("", aid)
                 ):
+                    if settle_unstarted(conn, grab["warm_cards"][name], c, now):
+                        _save_grab_in_tx(conn, pid, pstate, grab, now)
+                        return lid, 0, first_trigger
                     if c.get("state") == "start_pending" and c.get("drive_stage") == "preparing":
                         from .sync import cancel_preparation
                         cancel_preparation(conn, c, now, stopped=True)
                         _save_grab_in_tx(conn, pid, pstate, grab, now)
                         return lid, 0, first_trigger
-                    DP.start_delivery(c, now)
+                    if c.get("reset_release") or c.get("state") in ("draining_release", "releasing"):
+                        return None
+                    lid = c.get("reset_lease_id") or c.get("lease_id") or lid
                     if c.get("reset_attempt_id") == aid and isinstance(c.get("reset_gen"), int):
                         reset_gen = int(c["reset_gen"])
                     else:
-                        reset_gen = int(c.get("lease_gen") or 1) + 1
-                        c["lease_gen"] = reset_gen
-                        c["reset_attempt_id"] = aid
-                        c["reset_lease_id"] = lid
-                        c["reset_gen"] = reset_gen
-                        c["reset_release"] = False
-                        c["reset_since"] = round(now, 3)
-                    if c.get("state") not in ("releasing", "draining_release"):
-                        c["state"] = "resetting"
+                        reset_gen = _mark_card_resetting_in_tx(conn, c, hid=hid, now=now, aid=aid, lid=lid)["gen"]
                     _save_grab_in_tx(conn, pid, pstate, grab, now)
                     break
         DB.colab_bump_gen(conn)
@@ -233,48 +226,13 @@ def _dispatch_budget_stop(
         if isinstance(r_res, Mapping) and r_res.get("ok"):
             ack_ok = True
             rd = _mapping_or_empty(r_res.get("data"))
-            cleaned_now = str(rd.get("stage") or "") == "cleaned" and str(rd.get("warm_state") or "") == "warm_idle"
+            result = reconcile_reset_ack(hid, reset_payload, rd, util.now())
+            cleaned_now = aid in result.get("settled_stopping", ())
         else:
             err_s = str((r_res.get("error") if isinstance(r_res, Mapping) else None) or "预算止损派发未确认")
     except Exception as exc:  # noqa: BLE001
         err_s = str(exc)
     return ack_ok, cleaned_now, err_s
-
-
-def _record_budget_ack(cand: dict[str, Any], now: float, cleaned_now: bool) -> bool:
-    pid, aid = cand["pool_id"], cand["attempt_id"]
-    hid = cand["host_id"]
-    with DB.colab_write_tx("记录预算止损受理与完成状态") as conn:
-        ar2 = conn.execute("SELECT meta_json FROM colab_attempts WHERE attempt_id = ?", (aid,)).fetchone()
-        if ar2 is not None:
-            am2 = _json_loads_dict(ar2[0])
-            # 自动同步仍须等看门狗和供给端双确认，由租约对账统一解绑。
-            if (am2.get("drive_plan") or {}).get("mode") == "auto":
-                cleaned_now = False
-            am2["budget_stop_accepted"] = True
-            if cleaned_now:
-                am2["budget_stop_confirmed"] = True
-            conn.execute("UPDATE colab_attempts SET meta_json = ? WHERE attempt_id = ?", (_json_dumps(am2), aid))
-    if cleaned_now:
-        record_attempt_finish(aid, status="killed", rc=143, t=now)
-        with DB.colab_write_tx("预算止损同步收尾回收热卡") as conn:
-            _set_attempt_kill_stage_in_tx(conn, aid, "cleaned", release=False, now=now)
-            prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
-            if prow is not None and hid:
-                pstate, grab = _pool_grab(prow)
-                for c in (grab.get("warm_cards") or {}).values():
-                    if isinstance(c, dict) and str(c.get("host_id") or "") == hid and str(c.get("reset_attempt_id") or "") == aid:
-                        c["state"] = "warm_idle"
-                        c["warm_agent_ready"] = True
-                        c["job_id"] = None
-                        c["attempt_id"] = None
-                        c.pop("reset_attempt_id", None)
-                        c.pop("reset_lease_id", None)
-                        c.pop("reset_gen", None)
-                        c["idle_since"] = round(now, 3)
-                        _save_grab_in_tx(conn, pid, pstate, grab, now)
-                        break
-    return cleaned_now
 
 
 def check_cu_budgets(
@@ -323,7 +281,6 @@ def check_cu_budgets(
         ack_ok, cleaned_now, err_s = _dispatch_budget_stop(cand, now, lid, reset_gen, dispatch_fn, stop_fn)
 
         if ack_ok:
-            cleaned_now = _record_budget_ack(cand, now, cleaned_now)
             triggered.append({**cand, "kill_ok": True, "stage": "cleaned" if cleaned_now else "accepted", "status": "killed" if cleaned_now else "stopping"})
         else:
             triggered.append({**cand, "kill_ok": False, "error": err_s})

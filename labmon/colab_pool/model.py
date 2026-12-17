@@ -1001,6 +1001,8 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
         str(k): dict(v) for k, v in (raw.get("warm_cards") or {}).items()
         if isinstance(v, Mapping) and str(k).strip()
     } if isinstance(raw.get("warm_cards"), Mapping) else {}
+    for card in st["warm_cards"].values():
+        _restore_start_binding(card)
     st["adopted_sessions"] = {
         str(k): dict(v) for k, v in (raw.get("adopted_sessions") or {}).items()
         if isinstance(v, Mapping) and str(k).strip()
@@ -1220,6 +1222,9 @@ def _trim_colab_grab_tasks(grab: dict[str, Any]) -> None:
 
 
 def _save_grab_in_tx(conn: sqlite3.Connection, pid: str, pstate: dict[str, Any], grab: dict[str, Any], now: float) -> None:
+    for vm in (grab.get("warm_cards") or {}).values():
+        if isinstance(vm, dict) and vm.get("slot_states"):
+            project_vm_identity(vm)
     grab["rev"] = int(grab.get("rev") or 0) + 1
     _trim_colab_grab_tasks(grab)
     pstate["grab"] = grab
@@ -1301,19 +1306,102 @@ def _pool_requires_drive_sync_in_conn(conn: sqlite3.Connection, pid: str, *, ps=
     return _pool_requires_drive_sync_from_ps({**ps, **status})
 
 
+def slot_resources(hints):
+    """将原生清单资源声明固化为本次尝试的预留，历史行可从原清单读取。"""
+    return dict(vram_gb=hints.get("vram_gb", hints.get("vram")) or 0,
+                ram_gb=hints.get("ram_gb", hints.get("ram")) or 0,
+                cpus=hints.get("cpus") or 0, excl=hints.get("excl"))
+
+
+def _restore_start_binding(card):
+    """旧单槽预约全部结案后可删。只恢复原指令能核实的身份，投递结果保持未知。"""
+    payload = card.get("start_op_payload")
+    if (card.get("state") == "start_pending" and "start_binding" not in card and isinstance(payload, dict)
+            and not payload.get("append_slot") and card.get("job_id") and card.get("lease_gen")
+            and payload.get("gen") == card["lease_gen"]
+            and all(card.get(k) and card[k] == payload.get(k) for k in ("instance_id", "attempt_id", "lease_id", "project", "job_name"))):
+        card.update(start_binding=dict(gen=card["lease_gen"], append=False), start_requests={"prior": "unknown"})
+
+
+def card_slots(card):
+    """仅拼卡期间分离物理卡与各槽的控制状态。单槽沿用原卡对象，写事务原地更新。"""
+    return card.get("slot_states") or [card]
+
+
+def slot_items(grab):
+    for name, card in (grab.get("warm_cards") or {}).items():
+        for slot in card_slots(card):
+            yield name, slot
+
+
+# 物理供给采样与首次启动身份只在根记录维护，换首槽时只替换下列任务字段。
+_SLOT_FIELDS = """
+    attempt_id job_id job_name jobs_name project submitted_by assigned_at lease_gen state
+    sync_mode require_drive_sync result_state compute_state guard_state guard_reason drive_stage
+    drive_verified delivery_until sync_failed rescue_started_at rescue_until rescue_hard_until guard_alerted
+    reset_attempt_id reset_lease_id reset_gen execution_gen reset_release reset_since hold_from reconcile_reason
+    start_op_payload start_deadline start_accepted_at start_fail_count start_binding start_requests
+""".split()
+
+
+def project_vm_identity(vm):
+    """与看门狗一致，首个未清理槽代表物理卡。重置代次优先，整机状态独立维护。"""
+    first = card_slots(vm)[0]
+    for key in ("attempt_id", "lease_id", "lease_gen"):
+        reset = "reset_gen" if key == "lease_gen" else "reset_" + key
+        value = first.get(reset) or first.get(key)
+        if value is not None:
+            vm[key] = value
+        if first is not vm:
+            vm.pop(reset, None)
+    # 末槽先回执时，剩余槽仍要逐一对账，但整机停机只认已经核实的物理身份。
+    if vm.get("last_cleanup"):
+        return dict(vm["last_cleanup"])
+    return dict(attempt_id=vm.get("attempt_id") or vm.get("cleaned_attempt_id"),
+                lease_id=vm.get("lease_id"), lease_gen=vm.get("lease_gen"))
+
+
+def detach_stopped_slots(vm):
+    """撤销整机所有任务绑定，保留供给端核对物理停机所需的身份。"""
+    identity = project_vm_identity(vm)
+    for key in _SLOT_FIELDS:
+        vm.pop(key, None)
+    vm.pop("slot_states", None)
+    vm.pop("append_cancel", None)
+    vm.update(state="releasing", cleaned_attempt_id=identity["attempt_id"],
+              lease_id=identity["lease_id"], lease_gen=identity["lease_gen"])
+
+
+def remove_cleaned_slot(card, slot):
+    """非末槽退出。只剩一槽时恢复平铺表示，保留供给端最新物理状态。"""
+    remaining = card["slot_states"]
+    remaining.remove(slot)
+    if len(remaining) == 1 and (remaining[0].get("start_binding") or {}).get("append"):
+        remaining[0]["start_binding"]["previous"] = {
+            "lease_id": slot.get("lease_id"), "lease_gen": slot.get("lease_gen"), "cleaned_attempt_id": slot.get("attempt_id")}
+    for key in _SLOT_FIELDS:
+        if key in remaining[0]:
+            card[key] = remaining[0][key]
+        else:
+            card.pop(key, None)
+    if len(remaining) == 1:
+        card.pop("slot_states")
+    project_vm_identity(card)
+
+
 def _card_attempt_id(card: Mapping[str, Any]) -> str:
     return str(card.get("attempt_id") or _mapping_or_empty(card.get("pending_job")).get("attempt_id") or "").strip()
 
 
 def _card_attempts(conn: sqlite3.Connection | None, pid: str, cards: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     """按本池卡上记录的尝试批量取详情，供预览与成员归属判定共用。"""
-    aids = {aid for card in cards if (aid := _card_attempt_id(card))}
+    aids = {aid for vm in cards for card in card_slots(vm) if (aid := _card_attempt_id(card))}
     att_by_id: dict[str, dict[str, Any]] = {}
     if conn is None or not aids:
         return att_by_id
     qs = ",".join("?" for _ in aids)
     for r in conn.execute(
-        f"SELECT a.attempt_id, a.project, a.jobs_name, a.job_name, a.submitted_by, a.status, a.start_ts, a.meta_json, j.hints_json "
+        f"SELECT a.attempt_id, a.project, a.jobs_name, a.job_name, a.submitted_by, a.status, a.start_ts, a.meta_json, j.hints_json, a.job_id, a.end_ts "
         f"FROM colab_attempts a LEFT JOIN colab_jobs j ON a.job_id = j.job_id "
         f"WHERE a.pool_id = ? AND a.attempt_id IN ({qs})",
         [pid, *aids],
@@ -1329,7 +1417,7 @@ def _card_attempts(conn: sqlite3.Connection | None, pid: str, cards: Iterable[Ma
             "start_ts": float(r[6]) if r[6] is not None else None,
             "kill_stage": str(am.get("kill_stage") or "") or None,
             "meta": am,
-            "hints": jh,
+            "hints": jh, "job_id": r[9], "end_ts": r[10],
         }
     return att_by_id
 

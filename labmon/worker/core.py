@@ -41,7 +41,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.disk_gate = {"on": False, "why": None, "free_gb": None, "stop_gb": None, "quota_gb": None, "work_gb": None}
         self.running = {}     # 请求 key（run_key：串行清单是队列 key、并行清单是 队列 key|任务名；单元是 slot:<id>）→ 运行中的任务或单元
         self._win_jobs = {}   # Windows 运行中清单任务 pid → osutil.WinJob（可靠强杀整棵子进程树；退出前 detach 防误杀，#403）
-        self._procs = {}      # Windows Popen 引用表 pid → Popen（供 reap_children 及时回收句柄）
+        self._procs = {}      # 本进程启动的任务句柄，区分仍在运行与进程信息不可读
         self.cpu_aff = {}     # 运行中纯 CPU 任务 key → 绑定的逻辑核列表（Linux 未绑 cpuset 的 CFS 容器错峰绑核）
         self._aff_cursor = 0  # 纯 CPU 逻辑核槽位轮转游标
         self.par_t = {}       # 队列 key → 这条清单上次往上加行的时刻（并行清单两次加行至少隔 PAR_STEP_S，par_gate；补位不算，#176）
@@ -694,6 +694,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         picked.sort()
         return picked, (start + k) % n
 
+    def _queue_attempt_id(self, q, job):
+        """接管优先沿用落盘身份。新任务先取本槽队列环境，再取单任务进程环境。"""
+        if job.get("attempt_id"):
+            return job["attempt_id"]
+        env = self.qenv(q) if "env" in q else {}
+        return str((env or {}).get("LABMON_ATTEMPT_ID") or os.environ.get("LABMON_ATTEMPT_ID") or "").strip()
+
     def fail_unstarted(self, q, job, why, *, now=None):
         """未开跑任务的失败收尾唯一实现（供 start 启动异常与 deps.gang_doomed / gang_commit 共用）：
         写 .failed、qlog、failed 事件、0 分钟用量行（rc 为 null），成组任务同步写 gang_end("fail")。
@@ -721,7 +728,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.qlog(q, "%s 没记失败（%s）：共享清单的这一格已被收回、已被别的主机认领或已标完，或清单锁不上，按停下算" % (name, why))
         if hit:
             self.event("failed", "失败 %s（%s）" % (name, why), name=name, project=q["project"])
-        j = dict(job, kind="queue", q=q, project=q["project"],
+        j = dict(job, kind="queue", q=q, project=q["project"], attempt_id=self._queue_attempt_id(q, job),
                  t0=_C.time.time() if now is None else now,
                  gpus=[], use={}, est=None, excl=None, wait=job.get("wait"), void=None)
         if job.get("gang"):
@@ -834,6 +841,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 _C.write(os.path.join(st, "lock"), str(os.getpid()))
                 self.qlog(q, "队列启动 PID=%d 清单=%s（labmon worker）" % (os.getpid(), q["jobs"]))
                 self.active.add(q["key"])
+            att_id = self._queue_attempt_id(q, job)
+            if att_id:
+                job = dict(job, attempt_id=att_id)
+            intent = _Q.launch_intent(q["root"]) if att_id else None
+            if intent and os.path.lexists(intent):
+                return "上次启动未确认，等待核验", False
             rcf = _Q.rc_path(st, job["name"], att)
             if os.path.exists(rcf):
                 os.remove(rcf)
@@ -903,11 +916,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         g_lbl = ",".join("%d (MPS)" % c["i"] if c.get("backend") == "mps" else str(c["i"]) for c in gpus) or "无"
                         out.write("===== %s labmon 开始（GPU %s）=====\n" % (_C.now_str(), g_lbl))   # 分隔行，见 START_RE
                         out.flush()
+                        if intent:
+                            # 只能独占创建。即使在写入内容之前崩溃，空文件仍阻止重跑和清理。
+                            with open(intent, "x", encoding="utf-8") as marker:
+                                marker.write(att_id)
                         try:
                             pr = subprocess.Popen(args,
                                                   cwd=q["root"], env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                                   **popen_kw)
                         except OSError as e:
+                            if intent:
+                                os.unlink(intent)
                             out.write("===== %s labmon 启动失败：%s =====\n" % (_C.now_str(), e))
                             out.flush()
                             start_err, log_written = e, True
@@ -923,8 +942,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         wj.close()
                     _OS.cleanup_job_files(tmp_scripts)
                 else:
+                    self._procs[pr.pid] = pr
                     if _OS.is_windows():
-                        self._procs[pr.pid] = pr
                         if wj is not None:
                             try:
                                 if wj.assign(proc_handle=getattr(pr, "_handle", None), pid=pr.pid):
@@ -950,6 +969,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             blocked = self._confirm_start(q, job, st, att, pr, t0)
             if blocked is not None:
                 return blocked
+            if intent:
+                os.unlink(intent)
             self.par_note(q["key"], t0, 1)            # 往上加行的：加行门槛的间隔从这次开跑算；补位的不算（par_gate，#176）
         gtxt = "，".join("GPU %d %s" % (c["i"], c["uuid"]) for c in gpus)
         notes = ([gtxt] if gtxt else []) + ([job["flex"]] if job.get("flex") else []) + (["降优先级 nice +%d" % nice_inc] if nice_inc else []) + (["绑核 %d 个" % len(aff_cores)] if aff_cores else [])
@@ -958,13 +979,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.qlog(q, "提示 %s：%s" % (job["name"], shm_warn))
             self.event("worker", "%s：%s" % (job["name"], shm_warn), name=job["name"], project=q["project"])
         k = _Q.run_key(q, job["name"])
-        att_id = str((self.qenv(q) or {}).get("LABMON_ATTEMPT_ID") or env.get("LABMON_ATTEMPT_ID") or "").strip()
         self._add_running(dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, mono_t0=_C.time.monotonic(), mono_base=0.0,
                                       q=q, gpus=[c["uuid"] for c in gpus], use={},
                                       project=q["project"], stop=q["stop"], pstart=_C.pstart(pr.pid),
                                       oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")),
                                       tmp_scripts=list(tmp_scripts),
-                                      **({"attempt_id": att_id} if att_id else {}),
                                       **({"master_port": mport} if mport else {})), new=True)
         _CR.consume(self, job, t0)
         if aff_cores:
@@ -1146,6 +1165,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def alive_job(self, j):
         if j.get("kind") == "slot":
             return _C.cmdline(j["pid"]) is not None and (j.get("pstart") is None or _C.pstart(j["pid"]) == j["pstart"])
+        # 直接子进程的句柄可证明原进程仍在运行，避免 ps 不可用时误杀整个任务组。
+        child = self._procs.get(j["pid"])
+        if child is not None and child.poll() is None:
+            return True
         return _C.alive(j["pid"], ("labmon-job:" + j["name"],))
 
     def _finish_slot(self, j, name, ki, mins):
@@ -1407,7 +1430,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gpu_main = next(iter(gmc), self.model() if (j["gpus"] or (j.get("excl") == "host" and cards > 0)) else None)
         final = dict(u)
         self.charge_competition(final, j["t0"], now, live, u.get("c_on"), gpu_s)
-        return {"t0": j["t0"] if j.get("attempt_id") else round(j["t0"]), "t1": round(now), "min": round(wall / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # 起止时刻（epoch 秒）；min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
+        # 池尝试保留两端精度，极短任务取整结束时刻可能早于开始。
+        t0, t1 = (j["t0"], now) if j.get("attempt_id") else (round(j["t0"]), round(now))
+        return {"t0": t0, "t1": t1, "min": round(wall / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
                "root": j["q"]["root"] if j.get("q") else None, "queue": j["q"]["jobs"] if j.get("q") else None,
                **({"attempt_id": j["attempt_id"]} if j.get("attempt_id") else {}),
                "project": j.get("project"), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
@@ -1610,12 +1635,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                    **({"master_port": old["master_port"]} if old.get("master_port") else {}))
         if att:
             job["attempt"] = att
-        if old.get("attempt_id"):
-            job["attempt_id"] = old["attempt_id"]
-        elif q.get("env"):
-            env_aid = str((self.qenv(q) or {}).get("LABMON_ATTEMPT_ID") or "").strip()
-            if env_aid:
-                job["attempt_id"] = env_aid
+        env_aid = self._queue_attempt_id(q, old)
+        if env_aid:
+            job["attempt_id"] = env_aid
         if gone:
             job["state_gone"] = True
         job["excl"] = old.get("excl", job["excl"])
@@ -1961,6 +1983,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         这台手上已在跑的照样盯到跑完（running 不靠登记）。第一轮也先读一次别的主机（peers）再定。
         跑空满 IDLE_REG_S（2 天，#164）转休眠的登记：每轮只对清单文件做一次 file_sig（复用登记文件的 stat 判重登记），
         不读 .env、状态目录与标记；清单文件或登记文件一变立即醒来照常排。"""
+        # 在读第一条登记前取同机单调时钟。只有完整走完收尾、队列结束事件及准入的轮次才发布。
+        self.registry_mono = _C.time.monotonic()
         out, bad = [], []
         allowed = self.allowed_projects()
         seen_foreign = set()
@@ -3038,6 +3062,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         info = dict(self.info, gpus=getattr(self, "_status_gpus", [])) if self.info.get("gpus_stale") else self.info
         _bid = _C.boot_id()
         _C.write(self.p.status, json.dumps({
+            # 共享清单尚有待提交结果时，后续轮次还会补写事件和用量。
+            "settled_through": None if self.unsettled else getattr(self, "registry_mono", None),
             "t": _C.time.time(), "mono_t": round(_C.time.monotonic(), 3), **({"boot_id": _bid} if _bid else {}), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": info, "gpu_procs": self.gprocs,
             "gate": {"on": self.gate, "at": _C.GATE},
             "disk_gate": self.disk_gate if (self.local_home() or (self.disk_gate or {}).get("on") or (self.disk_gate or {}).get("stop_gb") or (self.disk_gate or {}).get("quota_gb")) else None,

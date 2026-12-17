@@ -1117,8 +1117,13 @@ def reap_children(procs_map=None):
     if not is_windows():
         if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
             try:
-                while os.waitpid(-1, os.WNOHANG)[0]:
-                    pass
+                while True:
+                    pid, status = os.waitpid(-1, os.WNOHANG)
+                    if not pid:
+                        break
+                    proc = procs_map.pop(pid, None) if procs_map else None
+                    if proc is not None:
+                        proc.returncode = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
             except ChildProcessError:
                 pass
         return

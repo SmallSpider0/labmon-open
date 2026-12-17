@@ -486,6 +486,26 @@ class PoolFlow(MediumTest):
         self.assertEqual(self.transaction(lambda conn, g, c: c["state"]), "warm_idle")
         self.hb["drive_sync_ready"] = True
 
+    def test_release_survives_late_refusal(self):
+        res, job = self.prepared()
+
+        def reject(*args, **kw):
+            CLP.queue_kill(self.member, self.proj, self.pid, "train", release=True, t=self.now+1,
+                           dispatch_fn=lambda *_: dict(ok=True, data=dict(stage="accepted")))
+            self.assertEqual(self.saved_card()["state"], "draining_release")
+            return dict(ok=False, rc=2, data=dict(unexecuted=True))
+
+        result = leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now, dispatch_fn=reject)
+        self.assertTrue(result["rolled_back"])
+        self.assertEqual(self.result_state(job), "not_started")
+        self.assertTrue(self.saved_card().get("release_after_cancel"))
+        cancel, = self.exchange()
+        self.assertEqual(cancel["drive_stage"], "cancel_prepare")
+        self.assertFalse(self.exchange(dict(cancel, state="prepare_cancelled")))
+        card = self.saved_card()
+        self.assertEqual(card["state"], "releasing")
+        self.assertTrue(card["stop_op_id"])
+
     def test_rejected_before_execution(self):
         res, job = self.prepared()
         leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now,
@@ -521,8 +541,9 @@ class PoolFlow(MediumTest):
         _, job = self.prepared()
         self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
         aid = job["attempt_id"]
-        self.transaction(lambda conn, g, c: c.update(state="resetting", reset_attempt_id=aid))
-        budgets._record_budget_ack(dict(pool_id=self.pid, attempt_id=aid, host_id=self.name), self.now, True)
+        lid, gen, _ = budgets._claim_budget_stop(dict(job, host_id=self.name, max_cu=1, est_cu=1), self.now)
+        payload = dict(pool_id=self.pid, attempt_id=aid, instance_id=job["instance_id"], lease_id=lid, gen=gen, release=False)
+        leases.reconcile_reset_ack(self.name, payload, dict(stage="cleaned", warm_state="warm_idle"), self.now)
         self.assertEqual(self.transaction(lambda conn, g, c: c["attempt_id"]), aid)
         self.assertNotEqual(self.result_state(job), "not_started")
 
@@ -548,6 +569,7 @@ class PoolFlow(MediumTest):
 
     def test_missing_session_delivery(self):
         _, job = self.prepared()
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
         def missing(conn, grab, card):
             for seq in (1, 2):
                 _, _, gone = sessions._sync_warm_cards_from_sessions(
@@ -798,11 +820,14 @@ class PoolFlow(MediumTest):
             with self.subTest(action=action):
                 if action == "remove":
                     self.setup_pool()
-                _, job = self.prepared()
+                res, job = self.prepared()
                 if action == "budget":
                     self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
                     budgets._claim_budget_stop(dict(job, host_id=self.name, max_cu=1, est_cu=1), self.now)
                 else:
+                    ack = leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now,
+                        dispatch_fn=lambda *_: dict(ok=True, data=dict(stage="accepted")))
+                    self.assertTrue(ack["ok"])
                     with patch("labmon.ephemeral.request_stop_for_attempt"):
                         CLP.remove_member(self.pid, self.member.name, who=self.owner, t=self.now)
                 card = self.saved_card()
@@ -926,8 +951,8 @@ class PoolFlow(MediumTest):
         ag._active_lease = dict(lease_id=lid, attempt_id=aid, lease_gen=rjob["lease_gen"], project=self.proj,
                                 work_dir=str(work), ckpt_dir=str(ckpt), lease_dir=str(ldir), is_cpu_only=True, require_drive_sync=True)
         orig_clean = ag._cleanup_lease_dir
-        def _clean_with_watchdog_race(ld, work_dir=None):
-            res = orig_clean(ld, work_dir=work_dir)
+        def _clean_with_watchdog_race(ld, work_dir=None, *, expected):
+            res = orig_clean(ld, work_dir=work_dir, expected=expected)
             G.claim_release(gdir, G.identity(G.read_guard_state(gdir)), now_mono=65.0)
             return res
         ag._cleanup_lease_dir = _clean_with_watchdog_race  # type: ignore[method-assign]
@@ -1254,7 +1279,7 @@ class ManagedSession(MediumTest):
             seen_before_rm.update(G.read_guard_state(self.guard))
             return orig_rm(agent_self, ldir, work_dir=work_dir)
         with patch.object(labmon_agent.EphemeralAgent, "_cleanup_lease_dir", _probe_rm):
-            self.assertEqual(ag._cleanup_lease_dir(str(self.lease), work_dir=str(self.lease / "work")), (True, ""))
+            self.assertEqual(ag._cleanup_lease_dir(str(self.lease), work_dir=str(self.lease / "work"), expected=("vm", "att-1", "lease", 1)), (True, ""))
         self.assertTrue(seen_before_rm.get("cleaned"))
         self.assertEqual(seen_before_rm.get("result_state"), "confirmed")
         self.assertFalse(G.claim_release(self.guard, G.identity(G.read_guard_state(self.guard)), now_mono=310.0))
@@ -1284,7 +1309,7 @@ class ManagedSession(MediumTest):
         ag._warm_state, ag._idle_deadline, ag._release_confirm_deadline = "warm_idle", 100.0, 200.0
         self.assertFalse(ag._check_pool_deadlines())
         self.assertEqual(ag._warm_state, "warm_idle")
-        self.assertFalse(ag._cleanup_lease_dir(str(self.lease), work_dir=str(self.lease / "work"))[0])
+        self.assertFalse(ag._cleanup_lease_dir(str(self.lease), work_dir=str(self.lease / "work"), expected=("vm", "att-1", "lease", 1))[0])
         self.assertTrue(self.lease.is_dir())
         # 2) _build_ephemeral_meta 在未确认态不得把 guard_state="rescuing" 覆写回 "idle"
         ag._lease_stage = "cleaned"

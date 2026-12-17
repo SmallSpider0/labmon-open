@@ -347,7 +347,7 @@ class TestEphemeralAgentWarmReuse(LargeTest):
             orig_ov = ag._op_override
             def _ov_refresh(p_ov):
                 res_ov = orig_ov(p_ov)
-                ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": [], "t": time.time()}))
+                ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()}))
                 return res_ov
             ag._op_override = _ov_refresh  # type: ignore[method-assign]
         return ag, base
@@ -573,6 +573,7 @@ class TestServerWarmReuseCuBudgetKillAndLog(MediumTest):
             )
         # 运行 29.5 分钟（12 CU/h * 29.5/60 = 5.9 CU >= 6.0 - 0.2 提前止损线）：看门狗自动触发保卡止损
         dispatched = []
+        FX.Clock(fixed=now + 29.5 * 60).install(self)
         wd = CLP.check_cu_budgets(
             "colab:alice",
             t=now + 29.5 * 60,
@@ -729,7 +730,7 @@ class TestRedteamP0Closures(LargeTest):
             Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
             orig_ov_e = ag._op_override
-            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time()})), orig_ov_e(p_ov))[1]  # type: ignore[method-assign]
+            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov_e(p_ov))[1]  # type: ignore[method-assign]
             seen_ops: list[tuple[str, dict]] = []
             def _route_op(op, payload=None, **_kw):
                 p = dict(payload or {})
@@ -799,7 +800,7 @@ class TestRedteamP0Closures(LargeTest):
             Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
             orig_ov_p3 = ag._op_override
-            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time()})), orig_ov_p3(p_ov))[1]  # type: ignore[method-assign]
+            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov_p3(p_ov))[1]  # type: ignore[method-assign]
             ag._wait_drive_sync_converged = lambda *_a, **_kw: (False, "断点上传 503")  # type: ignore[method-assign]
             try:
                 ag.execute_op("pool_lease_start", {"lease_id": "l-p3", "attempt_id": "att-p3", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "require_drive_sync": True, "sync_wait": True})
@@ -1100,7 +1101,7 @@ class TestRedteamR2AndRealE2EClosures(LargeTest):
             Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
             orig_ov_pd = ag._op_override
-            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time()})), orig_ov_pd(p_ov))[1]  # type: ignore[method-assign]
+            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov_pd(p_ov))[1]  # type: ignore[method-assign]
             try:
                 self.assertEqual(ag.execute_op("pool_lease_reset", {"lease_id": "l0", "attempt_id": "a0", "gen": 1})["rc"], 2)
                 self.assertEqual(ag.execute_op("pool_lease_start", {"instance_id": "wrong", "lease_id": "l1", "attempt_id": "a1", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1"})["rc"], 2)
@@ -1403,7 +1404,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
             ev_touch = threading.Event()
             def _delayed_touch():
                 ev_touch.wait(2.2)
-                ST.write_atomic(st_p, json.dumps({"running": [], "queues": [], "t": time.time()}))
+                ST.write_atomic(st_p, json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()}))
             th = threading.Thread(target=_delayed_touch, daemon=True)
             th.start()
             try:
@@ -1434,7 +1435,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
             Path(ag3._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag3._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
             orig_ov3 = ag3._op_override
-            ag3._op_override = lambda p_ov: (ST.write_atomic(Path(ag3._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time()})), orig_ov3(p_ov))[1]  # type: ignore[method-assign]
+            ag3._op_override = lambda p_ov: (ST.write_atomic(Path(ag3._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov3(p_ov))[1]  # type: ignore[method-assign]
             try:
                 sent_p: list[dict] = []
                 def _lose_ack(_h, _op, p):
@@ -1476,7 +1477,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
             hdir.mkdir(parents=True, exist_ok=True)
             ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": []}))
             orig_ov_r2 = ag._op_override
-            ag._op_override = lambda p_ov: (ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": [], "t": time.time()})), orig_ov_r2(p_ov))[1]  # type: ignore[method-assign]
+            ag._op_override = lambda p_ov: (ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov_r2(p_ov))[1]  # type: ignore[method-assign]
             ag.execute_op("pool_lease_start", {"instance_id": "inst-r2p1", "lease_id": "l-p1", "attempt_id": "att-p1", "gen": 1, "project": "proj-a", "job_name": "jp1", "line": "jp1|echo 1", "sync_wait": True})
             # 写入 250 条旧项目事件（超过单批上限 200 条）
             ev_lines = [json.dumps({"t": now + i, "kind": "info", "project": "proj-a", "msg": f"ev-{i}"}) for i in range(250)]

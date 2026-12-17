@@ -584,6 +584,12 @@ def has_put_file(hid: str, name: str) -> bool:
     return name in files
 
 
+def _put_signature(files: dict) -> str:
+    """对比签名时忽略各文件里的易变时间戳 t（与 overview._sig 同一口径）。"""
+    return sync_content_hash({k: ({fk: fv for fk, fv in v.items() if fk != "t"} if isinstance(v, dict) else v)
+                              for k, v in files.items()})
+
+
 def set_put(hid: str, put_files: dict | None) -> bool:
     """更新待下发给 Agent 的文件集（sched.json/eta.json/returned.json/hist_shared.json），变更时唤醒长轮询。"""
     if not put_files:
@@ -594,9 +600,7 @@ def set_put(hid: str, put_files: dict | None) -> bool:
             clean[k] = v
     if not clean:
         return False
-    # 对比签名时忽略各文件里的易变时间戳 t（与 overview._sig 同一口径）
-    norm = {k: ({fk: fv for fk, fv in v.items() if fk != "t"} if isinstance(v, dict) else v) for k, v in clean.items()}
-    sig = sync_content_hash(norm)
+    sig = _put_signature(clean)
     ch = _chan(hid)
     with ch.cond:
         if ch.put_sig == sig and _put_file(hid).is_file():
@@ -899,7 +903,7 @@ def sync_wakes(
     return wake_overview, wake_projects
 
 
-def _merged_probe_spec(hid: str, h: dict) -> dict:
+def _merged_probe_spec(hid: str, h: dict, allowed: set[str] | None = None) -> dict:
     """合并该主机上所有活跃项目登记的 probe_spec，供 Agent 本地一次运行 probe 满足全部项目（自动过滤已归档/已删项目）。"""
     from . import projects as PJ
     gone = PJ.archived()
@@ -907,11 +911,14 @@ def _merged_probe_spec(hid: str, h: dict) -> dict:
     with ch.cond:
         for pid in [k for k in ch.probe_specs if k in gone]:
             ch.probe_specs.pop(pid, None)
-        if CP.host_caps(h).source == "ephemeral":
-            bound_pid = str(h.get("project") or "")
-            specs = [sp for pid, sp in ch.probe_specs.items() if pid == bound_pid]
-        else:
-            specs = list(ch.probe_specs.values())
+        registered = dict(ch.probe_specs)
+    if registered and CP.host_caps(h).source == "ephemeral":
+        from . import overview as OV
+        if allowed is None:
+            allowed = OV._host_allowed_projects(h) or set()
+        specs = [sp for pid, sp in registered.items() if pid in allowed]
+    else:
+        specs = list(registered.values())
     mounts: list[str] = []
     checks_by_id: dict[str, dict] = {}
     queues_by_key: dict[tuple, dict] = {}
@@ -1004,32 +1011,45 @@ def _validate_ephemeral_payload(
     events: list[dict],
     usage: list[dict],
     regs: list[dict],
+    slot_projects: Mapping[str, str] | None = None,
 ) -> None:
-    """校验临时 Agent 上报的所有项目归属字段严格限定在令牌绑定的单项目 bound_pid 内（#739）：
+    """校验临时 Agent 上报的项目归属，仅受管多槽实例可使用服务端已核准的其他槽位项目。
     防止仅持有 proj-a 临时令牌的普通用户通过伪造 usage/events/regs/status 污染其他项目的统计、状态或跨主机依赖。"""
     if not bound_pid:
         raise U.Denied(403, f"临时主机 {hid} 未绑定有效项目，拒绝同步")
+    projects = {bound_pid} if slot_projects is None else set(slot_projects.values())
+    override_targets = projects | {""}
     for row in usage:
+        expected = bound_pid if slot_projects is None else slot_projects.get(str(row.get("attempt_id") or ""))
+        if not expected:
+            raise U.Denied(403, "用量记录缺少有效的槽位身份")
         p_main = row.get("project")
         p_short = row.get("p")
         if p_main is None and p_short is None:
             raise U.Denied(403, f"临时主机 {hid} 的用量记录缺少所属项目 {bound_pid}")
-        if p_main is not None and str(p_main).strip() != bound_pid:
+        if p_main is not None and str(p_main).strip() != expected:
             raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的用量记录")
-        if p_short is not None and str(p_short).strip() != bound_pid:
+        if p_short is not None and str(p_short).strip() != expected:
             raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的用量记录")
+        # 首项目临时记录、邻槽结转与用量入库必须在第一次分流前取得同一归属。
+        row["project"] = expected
     for row in events:
+        aid = row.get("attempt_id")
+        if slot_projects is not None and aid:
+            expected = slot_projects.get(str(aid))
+            if not expected or any(row.get(k) and row[k] != expected for k in ("project", "p")):
+                raise U.Denied(403, "事件记录与槽位身份不匹配")
         for pk in ("project", "p"):
             p_val = row.get(pk)
-            if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+            if p_val is not None and str(p_val).strip() not in projects and str(p_val).strip():
                 raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的事件记录")
         if row.get("kind") == "override" and row.get("okind") in ("pause", "focus"):
             t_val = row.get("target")
-            if t_val is not None and str(t_val).strip() not in ("", bound_pid):
+            if t_val is not None and str(t_val).strip() not in override_targets:
                 raise U.Denied(403, f"临时主机 {hid} 的调度覆盖事件仅限作用于所属项目 {bound_pid}")
     for row in regs:
         p_val = row.get("project")
-        if p_val is None or str(p_val).strip() != bound_pid:
+        if p_val is None or str(p_val).strip() not in projects:
             raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的队列登记")
     if isinstance(status, dict):
         for key in ("running", "waiting", "external", "queues", "todo", "voided", "missing_needs", "cpu_over"):
@@ -1040,7 +1060,9 @@ def _validate_ephemeral_payload(
                 if not isinstance(item, dict):
                     continue
                 p_val = item.get("project")
-                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                if key == "running" and slot_projects is not None and (not p_val or slot_projects.get(str(item.get("attempt_id") or "")) != p_val):
+                    raise U.Denied(403, "运行记录与槽位项目不匹配")
+                if p_val is not None and str(p_val).strip() not in projects and str(p_val).strip():
                     raise U.Denied(403, f"临时主机 {hid} 的状态仅限包含所属项目 {bound_pid} 的条目")
         if isinstance(status.get("overrides"), list):
             for ov in status["overrides"]:
@@ -1048,7 +1070,7 @@ def _validate_ephemeral_payload(
                     continue
                 if ov.get("kind") in ("pause", "focus"):
                     t_val = ov.get("target")
-                    if t_val is not None and str(t_val).strip() not in ("", bound_pid):
+                    if t_val is not None and str(t_val).strip() not in override_targets:
                         raise U.Denied(403, f"临时主机 {hid} 的调度覆盖状态仅限作用于所属项目 {bound_pid}")
         plan = status.get("plan")
         if isinstance(plan, dict) and isinstance(plan.get("lanes"), list):
@@ -1056,12 +1078,12 @@ def _validate_ephemeral_payload(
                 if not isinstance(ln, dict):
                     continue
                 p_val = ln.get("project")
-                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                if p_val is not None and str(p_val).strip() not in projects and str(p_val).strip():
                     raise U.Denied(403, f"临时主机 {hid} 的推演计划仅限包含所属项目 {bound_pid} 的条目")
         storage = status.get("storage")
         if isinstance(storage, dict) and isinstance(storage.get("projects"), dict):
             for p_val in storage["projects"].values():
-                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                if p_val is not None and str(p_val).strip() not in projects and str(p_val).strip():
                     raise U.Denied(403, f"临时主机 {hid} 的存储映射仅限包含所属项目 {bound_pid}")
 
 
@@ -1179,6 +1201,7 @@ class _AgentSync:
         hid, instance_id, t = self.hid, self.instance_id, self.t
         # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
         # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
+        slot_projects: dict[str, str] | None = None
         is_eph = CP.host_caps(h).source == "ephemeral"
         ephemeral_meta = body.get("ephemeral_meta") if (is_eph and isinstance(body.get("ephemeral_meta"), dict)) else None
         eph_res: dict | None = None
@@ -1187,7 +1210,12 @@ class _AgentSync:
             # P1-D：跨项目复用 ACK 丢失时，若池心跳携带的新租约已由服务端预约并经四元组核对，先条件切换绑定项目再校验 payload
             pl_meta = ephemeral_meta.get("pool_lease") if isinstance(ephemeral_meta, dict) else None
             pl_proj = str(pl_meta.get("project") or "").strip() if isinstance(pl_meta, dict) else ""
-            if h.get("colab_pool") and pl_proj and pl_proj != bound_pid:
+            from . import ephemeral as EP
+            if h.get("colab_pool"):
+                from .colab_pool.leases import verified_slot_projects
+                normalized = EP._norm_pool_lease_meta(pl_meta)
+                slot_projects = verified_slot_projects(h["colab_pool"], hid, instance_id, normalized)
+            if slot_projects is None and h.get("colab_pool") and pl_proj and pl_proj != bound_pid:
                 from . import colabpool as CLP
                 # P1-D：按事件/用量实际归属项目区分旧项目尾记录与新项目自身记录，避免新项目事件被误判为旧项目尾记录而 403 卡死游标
                 has_prev_tail = any(
@@ -1198,16 +1226,14 @@ class _AgentSync:
                     str(h["colab_pool"]), hid, instance_id, pl_meta,
                     has_prev_project_tail=has_prev_tail,
                 ):
-                    from . import ephemeral as EP
                     h = EP.active_agent_host(hid, t=t) or h
                     bound_pid = str(h.get("project") or pl_proj).strip()
-            # 落盘任何临时实例状态、事件与用量前，先严格核对载荷全部归属令牌绑定项目，防止跨项目污染（#739）
             _validate_ephemeral_payload(
                 hid, bound_pid, status=self.status, events=self.events, usage=self.usage, regs=self.regs,
+                slot_projects=slot_projects,
             )
             # 再在 ephemeral 锁内按 instance_id 原子核对并更新临时实例状态：
             # 若同名主机已被新实例接替，直接 401 拒绝，绝不写入旧实例的 events/usage/state 或吊销新令牌（#739）
-            from . import ephemeral as EP
             eph_res = EP.sync_agent_state(
                 hid,
                 status=self.status,
@@ -1221,6 +1247,9 @@ class _AgentSync:
             )
             if not eph_res or eph_res.get("stale_instance"):
                 raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，忽略过期同步")
+            pool_rec = eph_res.get("_pool_sync_rec")
+            if pool_rec and slot_projects:
+                EP.merge_slot_jobs(pool_rec, slot_projects, self.status, self.usage, ephemeral_meta or {}, t)
             if not eph_res.get("closing"):
                 h = EP.active_agent_host(hid, t=t) or h
         saved_usage = self.usage
@@ -1249,7 +1278,6 @@ class _AgentSync:
                     enriched_usage = []
                     for row in self.usage:
                         r2 = dict(row)
-                        r2["project"] = bound_pid
                         r2["eph"] = 1
                         if accel_v and not r2.get("accel"):
                             r2["accel"] = accel_v
@@ -1389,8 +1417,6 @@ def sync(
         # 同步更新令牌元数据中的 os / arch / agent_ver（仅变化时写盘；按 token_hash 精准更新避免误改新实例令牌）
         _update_token_meta(hid, report.clean_meta, token_hash=token_hash)
 
-        merged_spec = _merged_probe_spec(hid, h)
-
         with ch.cond:
             if eph_res and eph_res.get("closing"):
                 cmds = []
@@ -1398,10 +1424,6 @@ def sync(
                 cmds = list(ch.pending)
                 ch.pending.clear()
             probe_specs = dict(ch.probe_specs)
-
-        put_files, put_sig = ({}, "") if eph_res and eph_res.get("closing") else _load_put(hid)
-        client_put_sig = str(body.get("put_sig") or "")
-        send_put = put_files if (put_files and put_sig != client_put_sig) else None
 
         wake_overview, wake_projects = sync_wakes(
             prev, report.status, report.probe, report.events, report.usage, probe_specs, was_offline, stopped=report.stopped,
@@ -1415,7 +1437,9 @@ def sync(
         sc_rec = eph_res.pop("_stop_confirm", None)
         if ps_rec is not None:
             from . import colabpool as CLP
-            CLP.on_ephemeral_agent_synced(ps_rec, t=t)
+            result = CLP.on_ephemeral_agent_synced(ps_rec, t=t)
+            if result.get("skipped") == "standby":
+                raise U.Denied(409, "切主期间未确认池任务结转，请重传")
         if sc_rec is not None:
             from . import colabpool as CLP
             CLP.confirm_instance_stopped(sc_rec[0], sc_rec[1], t=sc_rec[2])
@@ -1428,6 +1452,25 @@ def sync(
         if eph_res.get("closing") and not eph_res.get("releasing"):
             EP.finalize_closed_agent(hid, instance_id=instance_id, token_hash=token_hash)
 
+    # cleaned 可能在上面的回调中切换首槽或撤销最后一项授权。探针与文件共用提交后的绑定。
+    closing = bool(eph_res and eph_res.get("closing"))
+    allowed = set() if closing else None
+    if is_eph and h.get("colab_pool") and not closing:
+        from . import ephemeral as EP
+        from .colab_pool.leases import slot_projects
+        h = EP.active_agent_host(hid, t=t) or h
+        if ch.closed or (instance_id and h.get("instance_id") != instance_id):
+            raise U.Denied(401, "临时实例已更换，拒绝下发策略")
+        allowed = slot_projects(h["colab_pool"], hid, h.get("instance_id"))
+    merged_spec = _merged_probe_spec(hid, h, allowed)
+    put_files, put_sig = ({}, "") if closing else _load_put(hid)
+    if not closing and allowed is not None and (put_files.get("sched.json") or {}).get("allowed_projects") != sorted(allowed):
+        from . import overview as OV
+        put_files = OV.slot_policy(h, allowed, t, put_files.get("eta.json"))
+        set_put(hid, put_files)
+        put_sig = _put_signature(put_files)
+        wake_overview = True
+    send_put = put_files if put_files and put_sig != body.get("put_sig") else None
     resp = {
         "ok": True,
         "server_time": round(t, 3),

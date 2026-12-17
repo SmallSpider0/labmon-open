@@ -16,19 +16,20 @@ from ..worker import pure as WP
 
 from . import drive_plan as DP
 from .attempts import (
-    _build_kill_stages, _enter_releasing_in_tx, _online_pool_agent_host, _require_project_active,
-    _save_tail_in_tx, _set_attempt_kill_stage_in_tx, record_attempt_finish,
+    _mark_card_resetting_in_tx, stopping_lease, _build_kill_stages, _enter_releasing_in_tx, _online_pool_agent_host, _require_project_active,
+    _LogSource, _read_live_tail, save_before_stop, _set_attempt_kill_stage_in_tx, record_attempt_finish,
 )
 from .model import (
-    ColabPoolError, KILL_STAGE_LABELS, LOG_MAX_BYTES, LOG_MAX_LINES, _actor_name, _blank_colab_grab,
+    slot_items, ColabPoolError, KILL_STAGE_LABELS, LOG_MAX_BYTES, LOG_MAX_LINES, _actor_name, _blank_colab_grab,
     _canonical_user, _json_dumps, _json_loads_dict, _launching_job_ids, _mapping_or_empty, _max_batch_lines,
     _norm_colab_grab, _provider_row, _save_grab_in_tx, _truncate_utf8_tail, colab_pool_owner,
-    SNAPSHOT_BYTES, SNAPSHOT_CUT, SNAPSHOT_LINES, clean_log, lease_work_dir, log_snapshot, split_colab_target,
+    SNAPSHOT_CUT, clean_log, split_colab_target,
 )
 from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _is_member_in_conn, _pool_grab, _require_member_in_tx,
     ensure_migrated, need_pool_member, user_pool_ids,
 )
+from .leases import reconcile_reset_ack, settle_start_stop
 from .provider import flush_pool_side_effects
 
 if TYPE_CHECKING:
@@ -883,22 +884,12 @@ def _mark_stopping_in_tx(
         (1 if eff_requeue else 0, now, target.job_id),
     )
     if target.aid:
-        lrow = conn.execute(
-            "SELECT lease_id FROM colab_leases WHERE attempt_id = ? AND state IN ('active', 'releasing') LIMIT 1",
-            (target.aid,),
-        ).fetchone()
-        if lrow is not None:
-            lease_id = str(lrow[0])
+        lease_id = stopping_lease(conn, target.aid, now)
         conn.execute(
             "UPDATE colab_attempts SET status = 'stopping' WHERE attempt_id = ? AND status = 'running'",
             (target.aid,),
         )
         stop_op_id = _set_attempt_kill_stage_in_tx(conn, target.aid, "accepted", release=eff_release, stop_op_id=stop_op_id, now=now)
-        conn.execute(
-            "UPDATE colab_leases SET state = 'releasing', heartbeat_at = ? "
-            "WHERE attempt_id = ? AND state = 'active'",
-            (now, target.aid),
-        )
     return eff_release, eff_requeue, lease_id, stop_op_id
 
 
@@ -910,7 +901,7 @@ def _prepare_card_stop_in_tx(
     lease_id: str | None,
     has_live_agent: bool,
     rel_events: list[dict[str, Any]],
-) -> tuple[int, bool]:
+) -> tuple[str | None, int, bool]:
     """相同停止意图沿用重置代次，显式释卡先排空，离线时登记异常释卡。"""
     reset_gen = 1
     need_flush_release = False
@@ -918,7 +909,7 @@ def _prepare_card_stop_in_tx(
     if prow is not None:
         p_owner = str(prow[1])
         pstate, grab = _pool_grab(prow)
-        for sname, card in (grab.get("warm_cards") or {}).items():
+        for sname, card in slot_items(grab):
             if not isinstance(card, dict) or str(card.get("host_id") or "") != target.host:
                 continue
             if target.instance and card.get("instance_id") and str(card["instance_id"]) != target.instance:
@@ -926,14 +917,18 @@ def _prepare_card_stop_in_tx(
             c_aid = str(card.get("attempt_id") or card.get("reset_attempt_id") or "").strip()
             if target.aid and c_aid and c_aid != target.aid:
                 continue
+            if release and card.get("shared_slot"):
+                raise ColabPoolError(409, "还有其他槽位，请仅停止本任务")
+            if settle_start_stop(conn, target.pid, grab, sname, card, now, rel_events, release=release):
+                _save_grab_in_tx(conn, target.pid, pstate, grab, now)
+                return lease_id, 0, card.get("state") == "releasing"
             if card.get("drive_stage") == "preparing" and card.get("state") == "start_pending":
                 from .sync import cancel_preparation
                 cancel_preparation(conn, card, now, stopped=True)
                 if release:
                     card.update(release_after_cancel=True, release_reason="准备期间取消并释卡")
                 _save_grab_in_tx(conn, target.pid, pstate, grab, now)
-                return 0, False
-            DP.start_delivery(card, now)
+                return lease_id, 0, False
             already_stopping_same = (
                 card.get("state") in ("resetting", "draining_release", "releasing")
                 and (not target.aid or str(card.get("reset_attempt_id") or "") == target.aid)
@@ -943,15 +938,10 @@ def _prepare_card_stop_in_tx(
                 # 相同停止意图幂等复用既有 reset_gen 与 stop_op_id，绝不重增代次导致先发 reset 被作废
                 reset_gen = int(card.get("reset_gen") or card.get("lease_gen") or 1)
             else:
-                reset_gen = int(card.get("lease_gen") or 1) + 1
-                card["lease_gen"] = reset_gen
-                card["reset_attempt_id"] = target.aid or c_aid
-                card["reset_lease_id"] = lease_id or str(card.get("lease_id") or "")
-                card["reset_gen"] = reset_gen
-                card["reset_release"] = bool(release)
-                card["reset_since"] = round(now, 3)
-            card.pop("start_op_payload", None)
-            card.pop("start_deadline", None)
+                reset = _mark_card_resetting_in_tx(conn, card, hid=target.host, now=now, release=release,
+                                                    aid=target.aid, lid=lease_id)
+                reset_gen = reset["gen"]
+            lease_id = card.get("reset_lease_id") or lease_id
             if release:
                 reason_rel = f"{target.actor} 停止任务 {target.job_name} 并释放热卡（--release）"
                 if has_live_agent and card.get("state") != "releasing":
@@ -970,11 +960,9 @@ def _prepare_card_stop_in_tx(
                         events=rel_events,
                     )
                     need_flush_release = True
-            elif card.get("state") not in ("releasing", "draining_release"):
-                card["state"] = "resetting"
             _save_grab_in_tx(conn, target.pid, pstate, grab, now)
             break
-    return reset_gen, need_flush_release
+    return lease_id, reset_gen, need_flush_release
 
 
 def _dispatch_kill(
@@ -986,12 +974,10 @@ def _dispatch_kill(
     dispatch_fn: Callable[..., dict[str, Any]] | None,
     stop_fn: Callable[..., dict[str, Any]] | None,
     ep_host_pre: dict[str, Any] | None,
-) -> tuple[bool, str, bool, bool]:
+) -> tuple[bool, str, dict[str, Any] | None]:
     """事务外派发重置或停止请求，区分清理确认与排空确认。"""
     confirmed = False
     stage = "accepted"
-    keep_card_cleaned = False
-    release_drained_now = False
     if target.host:
         reset_payload = {
             "pool_id": target.pid,
@@ -1018,17 +1004,16 @@ def _dispatch_kill(
                     f"任务 {target.job_name} 停止未确认（实例 {target.host}：{err_msg}）；已保持 stopping 与 releasing 租约，请稍后重试",
                 )
             rdata = _mapping_or_empty(r_res.get("data"))
-            r_stage = str(rdata.get("stage") or "accepted")
-            if r_stage in KILL_STAGE_LABELS:
-                stage = r_stage
-            if not release and r_stage == "cleaned" and str(rdata.get("warm_state") or "") == "warm_idle":
-                confirmed = True
-                keep_card_cleaned = True
-            elif release and r_stage == "cleaned" and str(rdata.get("warm_state") or "") == "releasing":
-                release_drained_now = True
-            elif release and r_stage == "released":
-                confirmed = True
-                release_drained_now = True
+            result = reconcile_reset_ack(target.host, reset_payload, rdata, util.now())
+            if result.get("accepted"):
+                if "settled_stopping" in result:
+                    confirmed, stage = True, "cleaned"
+                elif result.get("drained_releasing"):
+                    confirmed = result["stage"] == "released"
+                    stage = "released" if confirmed else "cleaned"
+                elif result.get("stage") in ("exited", "cleaned", "sync_failed"):
+                    stage = "exited"
+            return confirmed, stage, result
         else:
             if not release and stop_fn is None:
                 # 对托管热卡/Agent 实例，默认保卡模式通道不可用严禁回落整机 want_stop 杀卡；仅非 Agent 的旧 push/attach 单进程回落 request_stop_for_attempt
@@ -1060,37 +1045,7 @@ def _dispatch_kill(
     else:
         confirmed = True
         stage = "released" if release else "cleaned"
-    return confirmed, stage, keep_card_cleaned, release_drained_now
-
-
-def _release_drained_card(target: _StopTarget, now: float) -> None:
-    """排空回执到达后才登记并冲刷停卡指令。"""
-    ev2: list[dict[str, Any]] = []
-    with DB.colab_write_tx("排空完成后推进显式释卡下发 Provider stop") as conn:
-        prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (target.pid,)).fetchone()
-        if prow is not None:
-            p_owner = str(prow[1])
-            pstate, grab = _pool_grab(prow)
-            for sname, card in (grab.get("warm_cards") or {}).items():
-                if (
-                    isinstance(card, dict)
-                    and str(card.get("host_id") or "") == target.host
-                    and (not target.instance or not card.get("instance_id") or str(card["instance_id"]) == target.instance)
-                    and card.get("state") == "draining_release"
-                ):
-                    if card.get("reset_attempt_id") != target.aid or card.get("sync_failed"):
-                        continue
-                    card["agent_drained"] = True
-                    _enter_releasing_in_tx(
-                        target.pid, p_owner, sname, card, grab, now,
-                        reason=str(card.get("release_reason") or f"{target.actor} 停止任务 {target.job_name} 并释放热卡"),
-                        events=ev2,
-                    )
-                    _save_grab_in_tx(conn, target.pid, pstate, grab, now)
-                    break
-    if ev2:
-        log_events(ev2, now)
-    flush_pool_side_effects(target.pid, t=now)
+    return confirmed, stage, None
 
 
 def _finish_unbound_kill(target: _StopTarget, now: float, requeue: bool) -> str:
@@ -1122,35 +1077,6 @@ def _finish_unbound_kill(target: _StopTarget, now: float, requeue: bool) -> str:
             )
         DB.colab_bump_gen(conn)
     return actual_status
-
-
-def _finish_card_stop(target: _StopTarget, now: float, reset_gen: int) -> None:
-    with DB.colab_write_tx("保卡停单收尾回收热卡为 warm_idle") as conn:
-        prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (target.pid,)).fetchone()
-        if prow is not None:
-            pstate, grab = _pool_grab(prow)
-            for card in (grab.get("warm_cards") or {}).values():
-                if (
-                    isinstance(card, dict)
-                    and str(card.get("host_id") or "") == target.host
-                    and (not target.instance or not card.get("instance_id") or str(card["instance_id"]) == target.instance)
-                    and str(card.get("reset_attempt_id") or card.get("attempt_id") or "") == target.aid
-                    and int(card.get("lease_gen") or 0) == reset_gen
-                    and card.get("sync_mode") != "auto"
-                    and card.get("state") in ("busy", "resetting")
-                ):
-                    card["state"] = "warm_idle"
-                    card["warm_agent_ready"] = True
-                    card["job_id"] = None
-                    card["attempt_id"] = None
-                    card.pop("reset_attempt_id", None)
-                    card.pop("reset_lease_id", None)
-                    card.pop("reset_gen", None)
-                    card.pop("reset_release", None)
-                    card.pop("launch_op_id", None)
-                    card["idle_since"] = round(now, 3)
-                    _save_grab_in_tx(conn, target.pid, pstate, grab, now)
-                    break
 
 
 def queue_kill(
@@ -1189,6 +1115,7 @@ def queue_kill(
     rel_events: list[dict[str, Any]] = []
     reset_gen = 1
     need_flush_release = False
+    local_status = None
     ep_host_pre: dict[str, Any] | None = None
 
     with DB.colab_write_tx("标记 Colab 池任务停止中") as conn:
@@ -1202,7 +1129,9 @@ def queue_kill(
         if stop_host:
             ep_host_pre = _online_pool_agent_host(stop_host, stop_inst, t=now) if (dispatch_fn is None and stop_fn is None) else None
             has_live_agent = (dispatch_fn is not None) or (ep_host_pre is not None)
-            reset_gen, need_flush_release = _prepare_card_stop_in_tx(conn, target, now, release, lease_id, has_live_agent, rel_events)
+            lease_id, reset_gen, need_flush_release = _prepare_card_stop_in_tx(conn, target, now, release, lease_id, has_live_agent, rel_events)
+            if not reset_gen:
+                local_status = conn.execute("SELECT status FROM colab_jobs WHERE job_id=?", (target.job_id,)).fetchone()[0]
         DB.colab_bump_gen(conn)
 
     if rel_events:
@@ -1214,26 +1143,22 @@ def queue_kill(
     if reset_gen and ep_host_pre and aid and stop_host:
         save_before_stop(pid, stop_host, stop_inst, aid, now)
     if reset_gen:
-        confirmed, stage, keep_card_cleaned, release_drained_now = _dispatch_kill(
+        confirmed, stage, receipt = _dispatch_kill(
             target, now, release, lease_id, reset_gen, dispatch_fn, stop_fn, ep_host_pre)
     else:
-        confirmed, stage, keep_card_cleaned, release_drained_now = True, "cleaned", False, False
+        confirmed, stage, receipt = True, "cleaned", {"job_status": local_status}
 
-    # 若 release=True 且同步 reset 已当场完成排空，此时才推进 draining_release -> releasing 下发 Provider stop
-    if release_drained_now and stop_host:
-        _release_drained_card(target, now)
-
-    # 阶段 3：推进持久化停止阶段，并在确认后提交终态（严格四元组匹配防误清）
+    # 租约回执已在核验代次的事务内结转。仅非租约停止保留原结转入口。
     actual_status = "stopping"
-    if aid and stage in KILL_STAGE_LABELS:
+    if receipt is None and aid and stage in KILL_STAGE_LABELS:
         with DB.colab_write_tx("持久化 Colab 任务停止阶段") as conn:
             _set_attempt_kill_stage_in_tx(conn, aid, stage, release=release, now=now)
     if confirmed:
-        if aid:
+        if receipt is not None:
+            actual_status = str(receipt.get("job_status") or "killed")
+        elif aid:
             fin_res = record_attempt_finish(aid, status="killed", rc=143, t=now)
             actual_status = str(fin_res.get("job_status") or "killed")
-            if keep_card_cleaned and stop_host:
-                _finish_card_stop(target, now, reset_gen)
         else:
             actual_status = _finish_unbound_kill(target, now, requeue)
 
@@ -1381,123 +1306,6 @@ def queue_retry(
         "retried": retried, "backend": "colab_pool",
         "out": f"[labmon] {msg}\n",
     }
-
-
-@dataclass(frozen=True)
-class _LogSource:
-    """日志所属的物化清单与尝试。"""
-
-    host: str | None
-    instance: str | None
-    attempt: str | None
-    jobs: str
-    meta: dict[str, Any]
-
-
-def _read_live_tail(
-    log_source: _LogSource,
-    raw_text: str,
-    t: float | None,
-    live_log_fn: Callable[..., dict[str, Any]] | None,
-    jname: str,
-    n_lines: int,
-    project: str,
-    *, snapshot: bool = False,
-) -> tuple[str, bool, bool, str]:
-    """仅传输异常允许退回已保存的尾日志。"""
-    from .. import queuectl as QCTL
-    source = "sqlite_cache" if raw_text else "offline"
-    online = False
-    live_truncated = False
-    if log_source.attempt and log_source.host:
-        ep_host = _online_pool_agent_host(log_source.host, log_source.instance, t=t, attempt_id=log_source.attempt)
-        if ep_host is not None or live_log_fn is not None:
-            eff_jobs_rel = str(log_source.meta.get("jobs_name") or log_source.jobs or "jobs.txt").strip() or "jobs.txt"
-            lease_work = str(log_source.meta.get("work_dir") or "").strip()
-            ep_dr = str(ep_host.get("data_root") or "").strip() if ep_host is not None else ""
-            if not lease_work:
-                if ep_dr and not log_source.meta.get("warm_reuse"):
-                    lease_work = f"{ep_dr.rstrip('/')}/work"
-                else:
-                    lease_work = lease_work_dir(log_source.attempt)
-            log_spec: dict[str, Any] = {
-                "root": lease_work,
-                "jobs": eff_jobs_rel,
-                "job": jname,
-                "lines": n_lines,
-                "max_bytes": SNAPSHOT_BYTES if snapshot else LOG_MAX_BYTES,
-                "attempt_id": log_source.attempt,
-            }
-            if ep_dr and not log_source.meta.get("warm_reuse"):
-                _, _, slug = QCTL.external_run_dirs(ep_dr, project, lease_work, eff_jobs_rel)
-                log_spec["data_root"] = ep_dr
-                log_spec["ext_run_rel"] = f"runs/{project}/{slug}"
-            from .. import link as LK
-            try:
-                if live_log_fn is not None:
-                    lres = live_log_fn(log_source.host, log_spec, instance_id=log_source.instance)
-                else:
-                    assert ep_host is not None
-                    lres = LK.link_for(ep_host).op("job_log", log_spec, timeout=4.0 if snapshot else 15.0, need_primary=False)
-                if isinstance(lres, Mapping) and lres.get("ok") is not False:
-                    llines = lres.get("lines")
-                    if isinstance(llines, list) and any(llines):
-                        raw_text = "\n".join(str(x) for x in llines)
-                        live_truncated = bool(lres.get("truncated"))
-                        source = "live"
-                        online = True
-                    elif isinstance(lres.get("text"), str) and lres["text"]:
-                        raw_text = lres["text"]
-                        live_truncated = bool(lres.get("truncated"))
-                        source = "live"
-                        online = True
-                elif isinstance(lres, Mapping) and int(lres.get("code") or 0) in (400, 403):
-                    raise ColabPoolError(int(lres["code"]), str(lres.get("error") or "尾日志读取被目录围栏拒绝"))
-            except ColabPoolError:
-                raise
-            except LK.LinkTransportError:
-                # 仅明确传输异常/离线回落缓存或离线提示
-                online = False
-            except LK.LinkError as le:
-                if le.code in (400, 403):
-                    raise ColabPoolError(le.code, le.msg) from le
-                online = False
-            except Exception:  # noqa: BLE001 — 其余非预期传输异常回落离线
-                online = False
-    return source, online, live_truncated, raw_text
-
-
-def capture_attempt_tail(pid: str, hid: str, iid: str | None, aid: str, now: float) -> str | None:
-    """清理目录前只读一次当前尝试。远端读取在事务外，失败时仍可用已同步的心跳。"""
-    if not iid or not aid:
-        return None
-    with DB.colab_read_conn() as conn:
-        if conn is None:
-            return None
-        row = conn.execute(
-            "SELECT a.project, a.jobs_name, a.job_name, a.meta_json FROM colab_attempts a "
-            "JOIN colab_jobs j ON j.current_attempt_id = a.attempt_id AND j.job_id = a.job_id "
-            "WHERE a.attempt_id = ? AND a.pool_id = ? AND a.host_id = ? AND a.instance_id = ? "
-            "AND a.status IN ('running', 'stopping')", (aid, pid, hid, iid),
-        ).fetchone()
-    if not row:
-        return None
-    src = _LogSource(hid, iid, aid, row[1], _json_loads_dict(row[3]))
-    try:
-        _, _, truncated, text = _read_live_tail(src, "", now, None, row[2], SNAPSHOT_LINES, row[0], snapshot=True)
-    except ColabPoolError:
-        # 自动收尾不得因日志拒读阻塞。交互读取仍透传目录围栏错误。
-        return None
-    return log_snapshot(text, truncated=truncated) if text.strip() else None
-
-
-def save_before_stop(pid: str, hid: str, iid: str | None, aid: str, now: float) -> None:
-    """主动停单和预算止损会先清理目录，不能等终态心跳再读取。"""
-    tail = capture_attempt_tail(pid, hid, iid, aid, now)
-    if tail:
-        with DB.colab_write_tx("保留 Colab 停单前尾日志") as conn:
-            if _save_tail_in_tx(conn, aid, tail, tail.splitlines()[-1][:500], now):
-                DB.colab_bump_gen(conn)
 
 
 def queue_log(

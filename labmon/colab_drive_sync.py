@@ -2652,6 +2652,8 @@ def _check_lease(cfg):
         return
     path = (VM_ROOT / "guard") / validate_ident(cfg["run_id"]) / "guard.json"
     state = json.loads(path.read_text(encoding="utf-8"))
+    if state.get("slot_states") and not state.get("release_claimed"):
+        state = state["slot_states"].get(cfg["attempt_id"], {})
     if (state.get("release_claimed") or state.get("instance_id") != cfg["run_id"]
             or any(state.get(k) != cfg[k] for k in ("attempt_id", "lease_id", "lease_gen", "vm_launch_op_id"))
             or state.get("submitted_by") != (cfg.get("user") or cfg["submitted_by"]) or state.get("project") != cfg.get("project")
@@ -3065,7 +3067,7 @@ def _check_prepare_identity(cfg):
             raise DriveSyncError("实例已启动，拒绝重新准备", kind="fence")
         return
     state = json.loads(script.read_text(encoding="utf-8"))
-    if (state.get("release_claimed") or not state.get("cleaned") or state["lease_gen"] != cfg["previous_gen"]
+    if (state.get("release_claimed") or not (state.get("cleaned") or state.get("prepare_append")) or state["lease_gen"] != cfg["previous_gen"]
             or state.get("vm_launch_op_id") != cfg["vm_launch_op_id"] or state.get("prepare") != cfg["attempt_id"]
             or time.monotonic() >= state["prepare_until"]):
         raise DriveSyncError("上一租约未清理或准备已过期", kind="fence")

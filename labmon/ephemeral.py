@@ -1350,7 +1350,7 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
             cpu_pct = round(min(100.0, max(0.0, float(info["cpu_used"]) / float(cpu_count) * 100.0)), 1)
         uuid_to_idx = {g["uuid"]: g["index"] for g in gpus}
         art_def = meta.get("artifact_dir") or rec.get("artifact_dir")
-        run_map: dict[str, dict] = {}
+        run_map: dict[tuple[str, str | None], dict] = {}
         for rj in status.get("running") or []:
             if not isinstance(rj, dict) or not rj.get("name"):
                 continue
@@ -1367,7 +1367,7 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
                 raw_log_tail, raw_last = _extract_ephemeral_job_log({"log_tail": raw_log_tail, "last_line": raw_last})
             elif raw_log_tail and len(raw_log_tail.encode("utf-8", errors="ignore")) > 64 * 1024:
                 raw_log_tail = raw_log_tail.encode("utf-8", errors="ignore")[-(64 * 1024):].decode("utf-8", errors="ignore")
-            run_map[rname] = {
+            run_map[(rname, DB.row_attempt_id(rj))] = {
                 "id": rname,
                 **({"attempt_id": rj["attempt_id"]} if DB.row_attempt_id(rj) else {}),
                 "status": "running",
@@ -1387,7 +1387,7 @@ def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, met
                 "ram_peak": None,
             }
         # 保留既有非 running 记录，已不在 running 列表里的旧 running 标记移除（终态已由 worker usage.jsonl 上报）
-        kept_old = [j for j in jobs if j.get("status") != "running" and j.get("id") not in run_map]
+        kept_old = [j for j in jobs if j.get("status") != "running" and (j.get("id"), DB.row_attempt_id(j)) not in run_map]
         jobs = (kept_old + list(run_map.values()))[-JOBS_MAX:]
     return gpus, mem, cpu_count, cpu_pct, jobs
 
@@ -1416,7 +1416,7 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
                 elif not is_pool_rec:
                     prev_logs_by_id[str(pj["id"])] = (lt, ll)
     for row in usage:
-        if not isinstance(row, dict) or row.get("proxy") or row.get("requeued") or row.get("void"):
+        if not WP.usage_result(row):
             continue
         if row.get("project") and str(row.get("project")) != pid:
             continue
@@ -1442,13 +1442,20 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
         r_gpus = [uuid_to_idx[u] for u in (row.get("gpus") or []) if u in uuid_to_idx]
         new_st = "unknown" if is_unk else "done" if is_ok else "failed"
         r_aid = DB.row_attempt_id(row)
+        if is_pool_rec and r_aid and not (math.isfinite(s0) and math.isfinite(e1) and s0 <= e1):
+            continue
         dkey: tuple[str, int | str] = (rname, r_aid or round(s0))
         prev = done_map.get(dkey)
         if prev is not None:
             prev_st = prev.get("status")
             if prev_st in ("done", "failed") and new_st == "unknown":
                 continue
-            if (prev_st == "unknown") == (new_st == "unknown") and float(prev.get("end_ts") or 0) > e1:
+            prev_end = float(prev.get("end_ts") or 0)
+            if is_pool_rec and r_aid and prev_st == new_st and not is_unk:
+                # 同一次执行的重复终态按最早有效截止合并，普通同名任务仍按最新记录展示。
+                if s0 <= prev_end <= e1:
+                    continue
+            elif (prev_st == "unknown") == (new_st == "unknown") and prev_end > e1:
                 continue
         if r_aid:
             prev_lt, prev_ll = prev_logs_by_aid.get(r_aid, (None, None))
@@ -1487,6 +1494,18 @@ def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], 
     done_sorted = sorted(done_map.values(), key=lambda x: (float(x.get("end_ts") or 0), str(x.get("id") or "")))
     jobs = (done_sorted + other_jobs)[-JOBS_MAX:]
     return jobs
+
+
+def merge_slot_jobs(rec, projects, status, usage, meta, now):
+    """其他槽位只并入池事务副本，避免将邻槽日志写入原项目的临时实例记录。"""
+    offset = float(rec.get("client_offset") or 0)
+    jobs = list(rec.get("jobs") or [])
+    for pid in set(projects.values()) - {rec["project"]}:
+        source = dict(rec, jobs=[])
+        gpus, _, _, _, running = _agent_worker_status(rec["host_id"], pid, source, status, meta, offset, now)
+        rows = _merge_agent_usage(pid, source, running, gpus, usage, meta, offset)
+        jobs.extend(row for row in rows if projects.get(DB.row_attempt_id(row)) == pid)
+    rec["jobs"] = jobs
 
 
 def _norm_drive_sync(raw: object) -> dict | None:
@@ -1698,7 +1717,7 @@ def _log_agent_sync(hid: str, pid: str, rec: dict, timing: _AgentTiming, t: floa
         }], t)
 
 
-def _norm_pool_lease_meta(raw: object) -> dict | None:
+def _norm_pool_lease_meta(raw: object, *, nested: bool = False) -> dict | None:
     """白名单规范化 Colab 池热卡租约状态摘要（#1171 / P0-E / P1-B / P1-E）。"""
     if not isinstance(raw, dict):
         return None
@@ -1727,6 +1746,14 @@ def _norm_pool_lease_meta(raw: object) -> dict | None:
             for dk in ("idle_rem_s", "task_rem_s", "release_rem_s")
             if isinstance(dl.get(dk), (int, float)) and not isinstance(dl.get(dk), bool)
         }
+    if not nested and isinstance(raw.get("active_slots"), list):
+        if type(raw.get("slot_protocol")) is int and raw["slot_protocol"] == 1:
+            out["slot_protocol"] = 1
+        for key in ("active_slots", "completed_slots"):
+            items = raw.get(key)
+            out[key] = [s for item in items if (s := _norm_pool_lease_meta(item, nested=True))
+                        and s.get("attempt_id") and s.get("instance_id") == out.get("instance_id")] if isinstance(items, list) else []
+        out["active_attempt_ids"] = [s["attempt_id"] for s in out["active_slots"]]
     return out
 
 
