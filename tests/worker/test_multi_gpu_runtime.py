@@ -196,6 +196,71 @@ class MultiGpuRuntimeCoreTest(_FourGpuBase, MediumTest):
         self.assertEqual([(g["uuid"], g["owner"], g["job"], g["mb"]) for g in got2],
                          [("GPU-c0", "job", "own_mp", 8100.0), ("GPU-c1", "job", "own_mp", 6000.0)])
 
+    def test_p0_1261_gpu_now_unknown_proc_ka_and_excl_gpu_intruders(self):
+        """#1261：gpu_now() 新冒出陌生进程补齐 ka=False；4 卡独占 _place_pick_excl_gpu -> intruders -> gp_label 全链路及缺 ka 旧条目零异常。"""
+        self._set_4gpu()
+        now = self.hosts.now()
+        self.w.gp = []
+        with mock.patch.object(self.m, "gpu_procs", lambda: [(9876, 4096.0, "GPU-c0")]):
+            got = self.w.gpu_now()
+        self.assertEqual(len(got), 1)
+        self.assertIs(got[0]["ka"], False)
+        self.assertEqual(got[0]["owner"], "other")
+        gpus = [(i, "GPU-c%d" % i, 36000.0) for i in range(4)]
+        S = self.w.snapshot({"tags": {}}, gpus=gpus, gp=got, now=now)
+        x = {"key": "k4", "lane": "k4", "name": "excl4", "project": "pa", "ngpu": 4, "vram": 8.0, "src": "提示值",
+             "ram": 4.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值", "excl": "gpu", "tag": None,
+             "dur": 10.0, "hold": False, "deps": [], "deps_any": [], "allowed": None, "cards": 4.0, "gang": None}
+        cards, why, bar = self.m.place(x, S, now)
+        self.assertIsNone(cards)
+        self.assertFalse(bar)
+        self.assertIn("PID 9876（labmon 之外）", why)
+        partial = {"hpid": 4321, "uuid": "GPU-c1", "owner": "other"}
+        self.assertEqual(self.m.gp_label(partial), "PID 4321（labmon 之外）")
+        self.assertEqual(self.m.intruders("gpu", ["GPU-c1"], [], [partial], None), ([], ["PID 4321（labmon 之外）"]))
+
+    def test_p0_1261_load_prev_resumes_wait_since_and_holds_after_240s(self):
+        """#1261：停机 240s（>180s 且 <1800s）同容器重启延续 prev_since/pool_holds/excl_hold，不延续 held/dep/短时 dep_miss；超时或换容器清零。"""
+        now = self.hosts.now()
+        st_path = Path(self.w.p.status)
+        st_path.parent.mkdir(parents=True, exist_ok=True)
+        base_st = {
+            "t": now - 240, "boot_id": "boot-a",
+            "info": {"gpus": [{"i": 0, "uuid": "GPU-c0"}], "started": now - 7200},
+            "dep_miss": [["pa", "m1", now - 250]],
+            "pool_holds": [["/data/p/q.txt", "q_wait"]],
+            "room": {"holds": {"k_ex": {"cards": ["GPU-c0", "GPU-c1"], "until": round(now + 600)}}},
+            "waiting": [
+                {"kind": "queue", "root": "/r", "queue": "jobs/q.txt", "name": "q_wait", "since": now - 2400},
+                {"kind": "queue", "root": "/r", "queue": "jobs/q.txt", "name": "q_held", "since": now - 2400, "held": "pause"},
+                {"kind": "queue", "root": "/r", "queue": "jobs/q.txt", "name": "q_dep", "since": now - 2400, "dep": "wait"},
+            ],
+        }
+        write_atomic(st_path, json.dumps(base_st))
+        with mock.patch.object(self.m.common, "boot_id", lambda: "boot-a"), \
+                mock.patch.object(self.m.common, "started_at", lambda pid: now - 7200):
+            w1 = self.m.Worker("t")
+        self.assertEqual(w1.prev_since, {("/r", "jobs/q.txt", "q_wait"): now - 2400})
+        self.assertEqual(w1.pool_holds, [["/data/p/q.txt", "q_wait"]])
+        self.assertEqual(w1.excl_hold, {"k_ex": {"cards": ["GPU-c0", "GPU-c1"], "until": round(now + 600)}})
+        self.assertEqual(w1.dep_miss, {})
+        # 容器重建（同 boot_id 但 PID 1 started 跳变）不沿用
+        with mock.patch.object(self.m.common, "boot_id", lambda: "boot-a"), \
+                mock.patch.object(self.m.common, "started_at", lambda pid: now - 10):
+            w2 = self.m.Worker("t")
+        self.assertEqual((w2.prev_since, w2.pool_holds, w2.excl_hold), ({}, [], {}))
+        # 宿主机重启（boot_id 变化）不沿用
+        with mock.patch.object(self.m.common, "boot_id", lambda: "boot-b"), \
+                mock.patch.object(self.m.common, "started_at", lambda pid: now - 7200):
+            w3 = self.m.Worker("t")
+        self.assertEqual((w3.prev_since, w3.pool_holds, w3.excl_hold), ({}, [], {}))
+        # 停机超过 1800s 不沿用
+        write_atomic(st_path, json.dumps(dict(base_st, t=now - 1900)))
+        with mock.patch.object(self.m.common, "boot_id", lambda: "boot-a"), \
+                mock.patch.object(self.m.common, "started_at", lambda pid: now - 7200):
+            w4 = self.m.Worker("t")
+        self.assertEqual((w4.prev_since, w4.pool_holds, w4.excl_hold), ({}, [], {}))
+
     def test_p1_par_gate_empty_cards_skip_ramp_and_cfs_throttle_isolation(self):
         """正文 P1：4 空卡 par=4 同轮免 60s 爬坡直接铺满；第 5 行拼卡恢复爬坡；其他车道 CFS throttle 不连坐锁死纯空卡。"""
         self._set_4gpu()

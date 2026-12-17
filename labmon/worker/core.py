@@ -469,7 +469,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """计算任务已运行单调时长（秒）：基于 time.monotonic() 防墙钟跳变，叠加重启前已落盘的 mono_base。"""
         base = float(j.get("mono_base") or 0.0)
         m0 = j.get("mono_t0")
-        if isinstance(m0, (int, float)) and not isinstance(m0, bool):
+        if _P._fin(m0):
             mn = _C.time.monotonic() if mono_now is None else float(mono_now)
             return base + max(0.0, mn - float(m0))
         return max(base, _C.time.time() - float(j.get("t0") or _C.time.time()))
@@ -509,7 +509,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if j.get("killing"):
                 continue
             tm = j.get("timeout_min")
-            if not isinstance(tm, (int, float)) or isinstance(tm, bool) or tm <= 0:
+            if not _P._fin(tm) or tm <= 0:
                 continue
             elapsed = self._job_mono_elapsed(j, mono_now=mn)
             if elapsed < float(tm) * 60.0:
@@ -555,7 +555,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             kind = ki.get("kind") or "kill"
             label = {"kill": "人工终止", "stop": "暂停停下", "void": "作废停下", "orphan": "清理残留子进程", "timeout": "硬超时终止"}.get(kind, "人工终止")
             mterm = ki.get("mono_term")
-            if isinstance(mterm, (int, float)) and not isinstance(mterm, bool):
+            if _P._fin(mterm):
                 m_el = max(0.0, mn - float(mterm))
                 grace_s = m_el if (kind == "timeout" or mono_now is not None) else max(m_el, now - float(ki.get("t_term") or 0.0))
             else:
@@ -1420,97 +1420,100 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def load_prev(self):
         """读上一个 worker 的状态：接管任务时找回所用的卡、估计值与用量峰值（搬走的清单上手里的任务只靠它找，adopt_left），
         以及近一天的作废记录。构造时读一次；run --replace 等旧 worker 跑完最后一轮退出后再读一次，它最后一轮放的也接得上（Codex 审查 #120）。"""
+        now_t = _C.time.time()
+        _d, _f = lambda x: x if isinstance(x, dict) else {}, _P._fin
         try:
             with open(self.p.status, encoding="utf-8") as f:
                 old = json.load(f)
-            self._prev_status_t = float(old["t"]) if isinstance(old.get("t"), (int, float)) else None
-            self._prev_status_mono = float(old["mono_t"]) if isinstance(old.get("mono_t"), (int, float)) else None
-            self._prev_boot_id = str(old["boot_id"]) if isinstance(old.get("boot_id"), str) and old.get("boot_id") else None
-            self.prev = {(j.get("root"), j.get("queue"), j["name"], j["pid"]): j for j in old.get("running", [])}
-            self._lease_dl = next((float(o["at"]) for o in old.get("overrides") or []
+            og = old.get
+            self._prev_status_t = float(og("t")) if _f(og("t")) else None
+            self._prev_status_mono = float(og("mono_t")) if _f(og("mono_t")) else None
+            self._prev_boot_id = og("boot_id") if isinstance(og("boot_id"), str) and og("boot_id") else None
+            self.prev = {(j.get("root"), j.get("queue"), j["name"], j["pid"]): j for j in og("running", [])}
+            self._lease_dl = next((float(o["at"]) for o in og("overrides") or []
                                    if o.get("kind") == "deadline" and o.get("target") == "lease" and o.get("at")), None)
-            self.voided = [v for v in old.get("voided") or [] if v.get("t", 0) > _C.time.time() - _C.VOID_KEEP_S]
-            kf = old.get("kafight") or {}         # 保活被拉起的告警撑满 FIGHT_S，不因重启提前消失（#124）；两次读以后一次（旧 worker 最终的状态）为准
-            hits = [t for t in kf.get("hits") or [] if t > _C.time.time() - _K.FIGHT_S]
+            self.voided = [v for v in og("voided") or [] if v.get("t", 0) > now_t - _C.VOID_KEEP_S]
+            kf = _d(og("kafight"))         # 保活被拉起的告警撑满 FIGHT_S，不因重启提前消失（#124）；两次读以后一次（旧 worker 最终的状态）为准
+            hits = [t for t in kf.get("hits") or [] if t > now_t - _K.FIGHT_S]
             self.ka_hits, self.fight = (hits, {"t": kf.get("t"), "who": kf.get("who")}) if hits else ([], None)
-            fresh = _C.time.time() - (old.get("t") or 0) <= _C.STATUS_STALE_S
+            old_info, rm_all = _d(og("info")), _d(og("room"))
+            old_st = old_info.get("started")
+            self._prev_started = float(old_st) if _f(old_st) and old_st > 0 else None
+            age = now_t - (self._prev_status_t or 0)
+            fresh = age <= _C.STATUS_STALE_S
+            cur_st, cur_bid = _d(self.info).get("started") or _C.started_at(1), _C.boot_id()
+            resume = (age <= _C.WAIT_CAP_S
+                      and not (self._prev_boot_id and cur_bid and cur_bid != self._prev_boot_id)
+                      and not (self._prev_started and _f(cur_st) and abs(float(cur_st) - self._prev_started) > 60.0))
             if fresh:                             # 停得不久（升级、重启接管）：找不到的起算时刻沿用；停久了别处的清单可能早变了，从头计时
-                self.dep_miss = {(p, n): t for p, n, t in old.get("dep_miss") or []}
-                # 清单行开始等的时刻同样沿用：不然每次部署重启都从头计时，屏障门槛永远等不满；被挡着的本来就从解除时起算，不沿用
-                self.prev_since = {(w.get("root"), w.get("queue"), w["name"]): float(w["since"]) for w in old.get("waiting") or []
-                                   if w.get("kind", "queue") == "queue" and w.get("name") and isinstance(w.get("since"), (int, float))
-                                   and not w.get("held") and not w.get("dep")}
-                ph_old = old.get("pool_holds")
-                if isinstance(ph_old, list):
-                    self.pool_holds = [[str(x[0]), str(x[1])] for x in ph_old if isinstance(x, list) and len(x) == 2 and x[0] and x[1]]
+                self.dep_miss = {(p, n): t for p, n, t in og("dep_miss") or []}
+            # 清单行开始等的时刻、共享预约与独占锁卡用独立重启续接窗口（30 分钟内且同容器未重建），避免看板拉起超 180s 清零排队时长与排空锁卡（#586/#1261）
+            self.prev_since = ({(w.get("root"), w.get("queue"), w["name"]): float(w["since"]) for w in og("waiting") or []
+                                if w.get("kind", "queue") == "queue" and w.get("name") and _f(w.get("since"))
+                                and not w.get("held") and not w.get("dep")} if resume else {})
+            ph_old = og("pool_holds") if resume and isinstance(og("pool_holds"), list) else ()
+            self.pool_holds = [[str(x[0]), str(x[1])] for x in ph_old if isinstance(x, list) and len(x) == 2 and x[0] and x[1]]
+            self.excl_hold = ({k: {"cards": list(v["cards"]), "until": v.get("until")}
+                               for k, v in _d(rm_all.get("holds")).items()
+                               if isinstance(v, dict) and isinstance(v.get("cards"), list) and v["cards"]} if resume else {})
             # 要卡时停着的保活：重启那段里被拉起，接管后第一轮照样记“保活被拉起”（#124/#889）；停久了那段里怎样说不准，不沿用
-            old_cards = sorted({int(g["i"]) for g in ((old.get("info") or {}).get("gpus") or [])
+            old_cards = sorted({int(g["i"]) for g in old_info.get("gpus") or []
                                 if isinstance(g, dict) and g.get("i") is not None}) or [0]
             self._ka_prev_cards = old_cards
-            if fresh and isinstance(old.get("ka_stop_gpus"), dict) and old["ka_stop_gpus"]:
-                self.ka_stop_by = {int(k): float(v) for k, v in old["ka_stop_gpus"].items()
-                                   if str(k).isdigit() and isinstance(v, (int, float))}
-                self._ka_stop_t = max(self.ka_stop_by.values()) if self.ka_stop_by else float(old.get("ka_stop") or 0.0)
-            elif fresh and old.get("ka_stop"):
-                self._ka_stop_t = float(old["ka_stop"])
+            ksg = _d(og("ka_stop_gpus"))
+            if fresh and ksg:
+                self.ka_stop_by = {int(k): float(v) for k, v in ksg.items() if str(k).isdigit() and _f(v)}
+                self._ka_stop_t = max(self.ka_stop_by.values()) if self.ka_stop_by else float(og("ka_stop") or 0.0)
+            elif fresh and og("ka_stop"):
+                self._ka_stop_t = float(og("ka_stop"))
                 self.ka_stop_by = {i: self._ka_stop_t for i in old_cards}
             else:
                 self.ka_stop_by, self._ka_stop_t = {}, 0.0
-            ks = (old.get("keepalive") or {}).get("stuck") if fresh else None   # 停不了的保活：接着算，不重复记事件（#102/#889）
-            if isinstance(ks, dict) and {"t0", "n", "why"} <= set(ks):
+            ka_old = _d(og("keepalive"))
+            ks = _d(ka_old.get("stuck")) if fresh else {}   # 停不了的保活：接着算，不重复记事件（#102/#889）
+            if {"t0", "n", "why"} <= set(ks):
                 ks_gs = [int(i) for i in (ks.get("gpus") or ()) if isinstance(i, int) or str(i).isdigit()] or old_cards
                 self.ka_fails = {i: {"t0": ks["t0"], "n": ks["n"], "why": ks["why"], "said": True} for i in ks_gs}
             else:
                 self.ka_fails = {}
-            km = (old.get("keepalive") or {}).get("mine")   # 自己开的保活：停多久都沿用，按出生时钟认（ka_groups 对不上就清掉，换了容器不会认错）
+            km = ka_old.get("mine")   # 自己开的保活：停多久都沿用，按出生时钟认（ka_groups 对不上就清掉，换了容器不会认错）
             self.ka_mine = km if isinstance(km, dict) and (isinstance(km.get("by_gpu"), dict) or {"g", "born"} <= set(km)) else None
-            self.thr_since = (old.get("throttle") or {}).get("since") if fresh else None   # 限流的起算时刻：升级、重启不从头计时
-            g_old = old.get("guest") if fresh and isinstance(old.get("guest"), dict) else {}
-            bs_old = g_old.get("back_since") if isinstance(g_old.get("back_since"), dict) else {}
-            self.back_since = {str(k): float(v) for k, v in bs_old.items() if isinstance(v, (int, float))}
-            dg = old.get("disk_gate")
+            self.thr_since = _d(og("throttle")).get("since") if fresh else None   # 限流的起算时刻：升级、重启不从头计时
+            bs_old = _d(_d(og("guest")).get("back_since")) if fresh else {}
+            self.back_since = {str(k): float(v) for k, v in bs_old.items() if _f(v)}
+            dg = og("disk_gate")
             if fresh and isinstance(dg, dict):
                 self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb")}
                 self.disk_gate["on"] = bool(self.disk_gate.get("on"))
-            now_t = _C.time.time()
-            old_info = old.get("info") if isinstance(old.get("info"), dict) else {}
-            old_st = old_info.get("started")
-            self._prev_started = (float(old_st)
-                                  if _P._fin(old_st) and old_st > 0 else None)
-            old_mem = old_info.get("mem") if isinstance(old_info.get("mem"), dict) else {}
-            old_oom = old_mem.get("oom_kill")
+            old_oom = _d(old_info.get("mem")).get("oom_kill")
             # 独立于短期 fresh 恢复上次 oom_kill 计数基线：重启首轮即可检出停机期间或导致 worker 被杀的容器 OOM（#873）
-            self.failcnt_oom = (int(old_oom)
-                                if _P._fin(old_oom) and old_oom >= 0 else None)
-            rm_all = old.get("room") if isinstance(old.get("room"), dict) else {}
+            self.failcnt_oom = int(old_oom) if _f(old_oom) and old_oom >= 0 else None
             rm_old = rm_all if fresh else {}
             self.ram_shrink_hi = bool(rm_old.get("ram_shrink_hi")) or (rm_old.get("ram_shrink_off") == "物理内存水位偏高")
             # 容器 OOM 禁缩冷却长达 RAM_OOM_COOL_S（6h），独立按截止时间恢复且封顶至 now + RAM_OOM_COOL_S，不受短期 STATUS_STALE_S 门控（#873）
             ou = rm_all.get("ram_oom_until")
-            self.ram_oom_until = (min(float(ou), now_t + _C.RAM_OOM_COOL_S)
-                                  if _P._fin(ou) and ou > now_t else 0.0)
+            self.ram_oom_until = min(float(ou), now_t + _C.RAM_OOM_COOL_S) if _f(ou) and ou > now_t else 0.0
             if fresh:
-                for g in (old.get("info") or {}).get("gpus") or []:
+                for g in old_info.get("gpus") or []:
                     if isinstance(g, dict) and g.get("uuid") and g.get("unacct_busy"):
                         mb = float(g.get("unacct_mb") or 0.0)
                         self.other["unacct"][g["uuid"]] = {"mb": mb, "deduct": mb, "util": g.get("util"),
                                                            "busy": True, "why": g.get("unacct_why") or ""}
             # 跑空登记的空置起点与休眠态（#164）：重启照常沿用，不重置 2 天倒计时；记着休眠时的清单与登记 file_sig，停机期间变动也会醒来
-            ri = old.get("reg_idle") if isinstance(old.get("reg_idle"), dict) else {}
             self.reg_idle = {str(k): {"since": float(v["since"]),
                                       "sig": tuple(v["sig"]) if isinstance(v.get("sig"), list) and len(v["sig"]) == 3 else None,
                                       "rsig": tuple(v["rsig"]) if isinstance(v.get("rsig"), list) and len(v["rsig"]) == 3 else None,
                                       "sleep": bool(v.get("sleep"))}
-                             for k, v in ri.items() if isinstance(v, dict) and isinstance(v.get("since"), (int, float))}
+                             for k, v in _d(og("reg_idle")).items() if isinstance(v, dict) and _f(v.get("since"))}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             self.prev, self.voided = {}, []
         # 成组成员近一天的结果（gang.json 里结束了的）：重启后照样告诉同伴（#180）
         g = _DP.gang_file(self.host) or {}
         self.gang_ends = [e for e in g.get("members") or [] if isinstance(e, dict) and e.get("state") in ("done", "fail", "stop")
-                          and _C.time.time() - (e.get("t1") or 0) < _C.GANG_KEEP_S]
+                          and now_t - (e.get("t1") or 0) < _C.GANG_KEEP_S]
         self.gang_pub = g.get("members") or None
         self.gang_known = {((p, gn), (p, n)): (h, t) for p, gn, n, h, t in (k for k in g.get("known") or [] if isinstance(k, list) and len(k) == 5)
-                           if _C.time.time() - (t or 0) <= _C.GANG_LATE_S}
+                           if now_t - (t or 0) <= _C.GANG_LATE_S}
 
     def adopt(self, q, cur, state_gone=False, *, now=None, mono_now=None):
         """接管上一个 worker 留下的一个任务（current 的一行 cur，read_current；并行清单逐行调，#147；别的主机放行的不接管，requests 先过 run_elsewhere）：
@@ -1549,8 +1552,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         prev_bid = getattr(self, "_prev_boot_id", None)
         cur_bid = _C.boot_id()
         same_boot = (not prev_bid) or (not cur_bid) or (prev_bid == cur_bid)
-        if isinstance(prev_me, (int, float)) and not isinstance(prev_me, bool) and prev_me >= 0:
-            if same_boot and isinstance(prev_mono, (int, float)) and not isinstance(prev_mono, bool) and mn_ad >= float(prev_mono):
+        if _P._fin(prev_me) and prev_me >= 0:
+            if same_boot and _P._fin(prev_mono) and mn_ad >= float(prev_mono):
                 mono_base = float(prev_me) + (mn_ad - float(prev_mono))
             elif not same_boot:
                 mono_base = float(prev_me)
@@ -1850,7 +1853,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         # 加上上一轮认过、这一轮没出现在 nvidia-smi 里但还在（PID 与启动时刻都对得上）的：刚拉起还没建上下文、nvidia-smi 超时都会漏认一轮，
         # 是不是停不了的沿用上一轮。这一轮 nvidia-smi 里有的按这一轮的归属，不沿用（漏读一轮 guest 指令时停不了的被认作 ka.sh 管的，读到后归回停不了的）
         seen = {g["pid"] for g in gp if g["pid"]}
-        roots = {g["pid"]: g["ka"] for g in gp if (g["owner"] == "keepalive" or g["ka"]) and g["pid"]}
+        roots = {g["pid"]: bool(g.get("ka")) for g in gp if (g["owner"] == "keepalive" or g.get("ka")) and g["pid"]}
         roots.update({p: v[1] for p, v in self.ka_roots.items() if p not in seen and p in procs and v[0] is not None and _C.pstart(p) == v[0]})
         self.ka_roots = {p: (_C.pstart(p), x) for p, x in roots.items() if p in procs}
         ka_pids = _M.proc_tree(procs, roots)
@@ -1872,7 +1875,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         m = h.get("mem") or {}
         ka_ext = {}
         for g in gp:
-            if g["ka"]:
+            if g.get("ka"):
                 ka_ext.setdefault(g["uuid"], []).append(g["hpid"])
         self.other = {"vram": ovram, "cpu": None if extra is None else max(0.0, extra - ka_cpu), "ka": ka_ext, "gid": ogid, "ka_cpu": ka_x,
                       "unacct": unacct,
@@ -1884,7 +1887,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.gp, self.procs, self.mine = gp, procs, {pid for v in mine.values() for pid in v}
         # 保活另记启动时刻（epoch 秒，状态的 gpu_procs[].t0：worker status 写“几点起”，#61）
         self.gprocs = [dict({k: v for k, v in g.items() if k != "_j"}, **({"t0": round(_C.started_at(g["pid"]) or 0) or None}
-                                                                         if g["pid"] and (g["owner"] == "keepalive" or g["ka"]) else {})) for g in gp]
+                                                                         if g["pid"] and (g["owner"] == "keepalive" or g.get("ka")) else {})) for g in gp]
         self.mem_events(m, t, started=h.get("started"))
 
     def void_check(self, jobs, cards_on, gp, extra, unacct=None):

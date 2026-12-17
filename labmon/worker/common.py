@@ -688,8 +688,9 @@ def idle_job(j):
 
 def gp_label(g):
     """GPU 进程在原因与记录里的叫法：任务名、GPU 保活，或 PID（命令名）。g 是 sample 认过归属的一条。"""
-    return g["job"] or ("GPU 保活" if g["owner"] == "keepalive" else "对方的保活 PID %d（ka.sh 停不了）" % g["hpid"] if g["ka"] else
-                        "PID %d（%s）" % (g["hpid"], g["comm"] or "labmon 之外"))
+    hp = g.get("hpid")
+    return g.get("job") or ("GPU 保活" if g.get("owner") == "keepalive" else "对方的保活 PID %s（ka.sh 停不了）" % hp if g.get("ka") else
+                            "PID %s（%s）" % (hp, g.get("comm") or "labmon 之外"))
 
 
 def intruders(scope, cards, jobs, gp, cpu, me=None, unacct=None, ext_busy=None):
@@ -704,11 +705,12 @@ def intruders(scope, cards, jobs, gp, cpu, me=None, unacct=None, ext_busy=None):
     theirs = set()
     seen_theirs = set()
     for g in gp:
-        if (me is None or g["_j"] is not me) and (scope == "host" or g["uuid"] in on):
-            if g["owner"] == "other":
+        u = g.get("uuid")
+        if (me is None or g.get("_j") is not me) and (scope == "host" or u in on):
+            if g.get("owner") == "other":
                 theirs.add(gp_label(g))
-                if g.get("uuid"):
-                    seen_theirs.add(g["uuid"])
+                if u:
+                    seen_theirs.add(u)
             else:
                 ours.add(gp_label(g))
     for uu, u in (unacct or {}).items():

@@ -337,16 +337,16 @@ def hw_env_info(gpus, info=None, *, mem_quota_gb=None):
         if nm and nm not in names:
             names.append(nm)
         tot = g.get("total")
-        if not (isinstance(tot, (int, float)) and not isinstance(tot, bool) and math.isfinite(float(tot)) and float(tot) > 0.0):
+        if not (_mfin(tot) and float(tot) > 0.0):
             tot = ig.get("total")
-        if isinstance(tot, (int, float)) and not isinstance(tot, bool) and math.isfinite(float(tot)) and float(tot) > 0.0:
+        if _mfin(tot) and float(tot) > 0.0:
             vrams.append(float(tot) / 1024.0)
     gpu_type = ",".join(names) if glist else ""
     vram_gib = min(vrams) if (glist and len(vrams) == len(glist)) else None
     mem = (info or {}).get("mem") if isinstance(info, dict) else None
     lim = mem.get("limit") if isinstance(mem, dict) else None
-    ram_gib = float(lim) if (isinstance(lim, (int, float)) and not isinstance(lim, bool) and math.isfinite(float(lim)) and float(lim) > 0.0) else None
-    if isinstance(mem_quota_gb, (int, float)) and not isinstance(mem_quota_gb, bool) and math.isfinite(float(mem_quota_gb)) and float(mem_quota_gb) > 0.0:
+    ram_gib = float(lim) if (_mfin(lim) and float(lim) > 0.0) else None
+    if _mfin(mem_quota_gb) and float(mem_quota_gb) > 0.0:
         mq = float(mem_quota_gb)
         ram_gib = min(ram_gib, mq) if ram_gib is not None else mq
     return {"gpu_type": gpu_type, "vram_gib": vram_gib, "ram_gib": ram_gib}
@@ -1005,8 +1005,7 @@ def ram_shrink_gate_step(was, mem):
     if not isinstance(mem, dict):
         return bool(was)
     lim, anon = mem.get("limit"), mem.get("anon")
-    if not (isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0
-            and isinstance(anon, (int, float)) and not isinstance(anon, bool)):
+    if not (_mfin(lim) and lim > 0 and _mfin(anon)):
         return bool(was)
     ratio = float(anon) / float(lim)
     if ratio >= _C.RAM_SHRINK_STOP - 1e-9:
@@ -1287,7 +1286,7 @@ class MeasureMixin:
         - 发生 oom_kill：立即记录（合并窗口内尚未输出的增量），不受时间窗延迟；跨重启恢复基线，容器重建计数归零平滑衔接（#873）。
         不改 oom_of 判定，也不改 status.json 里的原始 failcnt / oom_kill 字段。"""
         cur_st = started if started is not None else (self.info.get("started") if isinstance(getattr(self, "info", None), dict) else None)
-        if isinstance(cur_st, (int, float)) and not isinstance(cur_st, bool) and math.isfinite(cur_st) and cur_st > 0:
+        if _mfin(cur_st) and cur_st > 0:
             prev_st = getattr(self, "_prev_started", None)
             if isinstance(prev_st, (int, float)) and cur_st - prev_st > 60.0:
                 # 容器重建/续租导致开机时刻明显变新：先清空旧容器遗留的 OOM 冷却、水位滞回与计数基线，再按新容器当下快照评估（#873）
@@ -1305,8 +1304,8 @@ class MeasureMixin:
             self.event("gate", "内存闸门%s：收不回的内存 %.1f / %.1f GiB" % ("关闭，停止放行" if on else "打开，恢复放行", m["anon"], m["limit"]))
             self.gate = on
         raw_fc, raw_oom = m.get("failcnt"), m.get("oom_kill")
-        fc = float(raw_fc) if (isinstance(raw_fc, (int, float)) and not isinstance(raw_fc, bool) and math.isfinite(raw_fc) and raw_fc >= 0) else None
-        oom = int(raw_oom) if (isinstance(raw_oom, (int, float)) and not isinstance(raw_oom, bool) and math.isfinite(raw_oom) and raw_oom >= 0) else None
+        fc = float(raw_fc) if _mfin(raw_fc) and raw_fc >= 0 else None
+        oom = int(raw_oom) if _mfin(raw_oom) and raw_oom >= 0 else None
         fc_delta = int(fc - self.failcnt) if (fc is not None and self.failcnt is not None and fc > self.failcnt) else 0
         oom_delta = int(oom - self.failcnt_oom) if (oom is not None and self.failcnt_oom is not None and oom > self.failcnt_oom) else 0
         if fc is not None:
@@ -1436,13 +1435,9 @@ class MeasureMixin:
         by_hp = {g["hpid"]: g for g in self.gp}
         out = []
         for hp, mb, uu in gpu_procs():
-            g = known.get((hp, uu))
-            if g is not None:
-                out.append(dict(g, mb=mb, uuid=uu))
-            elif hp in by_hp:
-                out.append(dict(by_hp[hp], mb=mb, uuid=uu))
-            else:
-                out.append({"hpid": hp, "pid": None, "mb": mb, "uuid": uu, "comm": None, "owner": "other", "job": None, "_j": None})
+            g = known.get((hp, uu)) or by_hp.get(hp)
+            out.append(dict(g, mb=mb, uuid=uu) if g is not None else
+                       {"hpid": hp, "pid": None, "mb": mb, "uuid": uu, "comm": None, "owner": "other", "ka": False, "job": None, "_j": None})
         return out
 
     def ka_cores(self, procs, pids, t, tree="all"):

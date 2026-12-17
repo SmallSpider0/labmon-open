@@ -475,8 +475,8 @@ class LocalDepsTest(WorkerBase, LargeTest):
 
 
 class SinceRestartTest(UnitBase, SmallTest):
-    """worker 重启接管（状态没过期）时，清单行开始等的时刻沿用上一个 worker 记的，屏障门槛不因每次部署重启从头计时；
-    被临时指令、依赖挡着的照旧从解除时起算；状态过期了从头计时。"""
+    """worker 重启接管（30 分钟重启续接窗内且同容器）时，清单行开始等的时刻沿用上一个 worker 记的，屏障门槛不因部署或拉起重启从头计时；
+    被临时指令、依赖挡着的照旧从解除时起算；停超 30 分钟从头计时。"""
 
     def test_since_survives_restart(self):
         qa, qb, qc = self.hosts.queues({"a": ["big|true   # gpus=0"], "b": ["held_one|true   # gpus=0"], "c": ["fresh_one|true   # gpus=0"]}, "pa")
@@ -496,7 +496,9 @@ class SinceRestartTest(UnitBase, SmallTest):
         self.assertAlmostEqual(got["held_one"], 0, delta=1)               # 上一个 worker 那里被挡着：从现在起算
         self.assertAlmostEqual(got["fresh_one"], 0, delta=1)              # 上一个 worker 没见过这一行
         got = since_after_restart(self.m.STATUS_STALE_S + 60)
-        self.assertAlmostEqual(got["big"], 0, delta=1)                    # 停久了：从头计时
+        self.assertAlmostEqual(got["big"], 5 * 3600, delta=1)             # 超 180s 仍在 30 分钟重启续接窗内：继续沿用（#1261）
+        got = since_after_restart(self.m.WAIT_CAP_S + 60)
+        self.assertAlmostEqual(got["big"], 0, delta=1)                    # 停超 30 分钟：从头计时
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
