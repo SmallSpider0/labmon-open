@@ -3933,6 +3933,41 @@ class CollaborationViewTest(UsersBase, SmallTest):
         self.assertEqual(av["person_colors"]["alice"], av["person_colors"]["Bob"])
         self.assertEqual(av["disk"]["colors"]["Alice"], "#139C6E")
 
+    def test_view_person_colors_18_people_6_active_priority_and_consistent(self):
+        from labmon import config as CF, fleet as F
+        dormant = [f"A_Dorm{i:02d}" for i in range(1, 13)]
+        active = [(f"ua{i}", f"Z_Act{i:02d}") for i in range(1, 7)]
+        all_users = {"amy": {"role": "user", "fleet_person": "A_Dorm01"}, "boss": {"role": "admin", "fleet_person": "Boss"}}
+        all_users.update({u: {"role": "user", "fleet_person": p} for u, p in active})
+        owner_map = {"mine": "amy", **{f"sec-{u}": u for u, _ in active}}
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": all_users}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda p, *_: owner_map.get(p)))
+        self.enterContext(mock.patch.object(F, "registered_people", return_value={p: {} for p in dormant + [p for _, p in active]}))
+        pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["node"], "active_hosts": ["node"],
+                     "members": ["amy", *(u for u, _ in active)], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
+        self.enterContext(mock.patch.object(CF, "pools", return_value=pm))
+        snap = self.snapshot({
+            "running": [{**self.job, "project": f"sec-{u}", "name": f"j-{u}"} for u, _ in active[:2]],
+            "waiting": [{"project": f"sec-{u}", "name": f"w-{u}", "pos": {"rank": i}} for i, (u, _) in enumerate(active[2:4], 1)],
+        })
+        snap["hosts"][0]["pool_id"] = "p1"
+        snap["occ"] = {"node": [{"p": f"sec-{u}", "n": f"o-{u}", "t0": T0 - 3600, "t1": T0 - 1800, "g": [i], "st": "done"}
+                                for i, (u, _) in enumerate(active[4:])]}
+        snap["disk"] = {"colors": {p: CF.PALETTE[i] for i, p in enumerate(dormant)}, "owners": []}
+        act_names = {p for _, p in active}
+        self.assertTrue(act_names <= U.active_people(snap))
+        self.assertFalse(set(dormant[1:]) & U.active_people(snap))
+        boss = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "adm-k")
+        uv = U.view(self.who, snap, self.acc)
+        av = U.view(boss, snap)
+        primary = set(CF.PALETTE[:12])
+        self.assertEqual(len({av["person_colors"][p] for p in act_names}), 6)
+        for p in act_names:
+            self.assertIn(av["person_colors"][p], primary)
+            self.assertEqual(uv["person_colors"][p], av["person_colors"][p])
+        for dp in dormant[1:]:
+            self.assertNotIn(dp, uv["person_colors"])
+
 
 if __name__ == "__main__":
     unittest.main()

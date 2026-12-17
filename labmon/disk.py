@@ -1177,8 +1177,9 @@ def _sync_disk_colors(
     person_names: Iterable[str],
     *,
     reserved_colors: Iterable[str] = (),
+    priority_people: Iterable[str] = (),
 ) -> dict[str, str]:
-    """将共享盘人员配色统一收口到全站唯一 12 色无碰撞算法（自动迁出历史旧色板与旧灰、避开手填项目色，未认领目录不分配）。"""
+    """将共享盘人员配色统一收口到全站唯一 24 色无碰撞算法（自动迁出历史旧色板与旧灰、避开手填项目色，活跃优先占前 12 主色，未认领目录不分配）。"""
     vis = {str(n).strip() for n in person_names if isinstance(n, str) and str(n).strip()}
     for k in raw_cols:
         if isinstance(k, str) and k.strip() and k.strip() != PUBLIC:
@@ -1186,13 +1187,31 @@ def _sync_disk_colors(
     if not vis:
         return {}
     base = set(F.registered_people()) | vis
-    return resolve_person_colors(base, vis, existing_colors=raw_cols, reserved_colors=reserved_colors)
+    return resolve_person_colors(
+        base, vis, existing_colors=raw_cols, reserved_colors=reserved_colors, priority_people=priority_people,
+    )
+
+
+def sync_colors(disk_view: DB.JsonRow | None, person_colors: Mapping[str, str]) -> None:
+    """将本轮汇总的权威全站人员主色回写到共享盘视图与 disk/state.json（保证与 users.view / 首项目主色同源且下轮不跳色，#1266）。"""
+    if not isinstance(disk_view, dict) or not isinstance(disk_view.get("colors"), dict) or not person_colors:
+        return
+    synced = {k: person_colors.get(k, v) for k, v in disk_view["colors"].items()}
+    if synced != disk_view["colors"]:
+        disk_view["colors"] = synced
+    st = load_json(_f("state.json"), {})
+    if isinstance(st, dict) and st.get("colors") != synced:
+        st["colors"] = synced
+        save_json(_f("state.json"), st)
+        with _VIEW_CACHE_LOCK:
+            _VIEW_CACHE.pop(str(_f("")), None)
 
 
 def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None,
            per_user: dict[str, list[str]] | None = None, *,
            regs: Sequence[DB.JsonRow] | None = None,
-           reserved_colors: Iterable[str] = ()) -> tuple[DB.JsonRow | None, list[str]]:
+           reserved_colors: Iterable[str] = (),
+           priority_people: Iterable[str] = ()) -> tuple[DB.JsonRow | None, list[str]]:
     """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。
     per_user 非空时，将 burst:<人> / over:<人> 首次触发定向写入对应非管理员账号（带冷却防抖，#489）。"""
     t = time.time() if t is None else t
@@ -1205,7 +1224,7 @@ def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | No
     st = load_json(_f("state.json"), {})
     raw_cols = st.get("colors") or {}
     person_names = [o["name"] for o in v["owners"] if o["person"]]
-    cols = _sync_disk_colors(raw_cols, person_names, reserved_colors=reserved_colors)
+    cols = _sync_disk_colors(raw_cols, person_names, reserved_colors=reserved_colors, priority_people=priority_people)
     if cols != raw_cols:
         st["colors"] = cols
         save_json(_f("state.json"), st)

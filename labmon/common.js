@@ -2084,13 +2084,17 @@ function occTimeText(x, now = TL?.cfg?.now?.() ?? D?.generated ?? 0) {
   const end = occEnd(x, now), t0 = typeof x?.t0 === "number" && Number.isFinite(x.t0) ? x.t0 : end;
   return `${ts(t0)} → 至今（已跑 ${dur(Math.max(0, end - t0))}，暂无预计结束）`;
 }
-// 全站唯一成员稳定无碰撞配色（#455、#1110、#1235、#1251）：与 config.py:PALETTE 严格同源 12 色感知高对比序列（全两两 Lab ΔE >= 26.7、前 8 色 >= 30.8、
-// 前 11 色仅 1 个绿色，避开警示红与低饱和中性灰）；优先消费后端下发的脱敏无碰撞 person_colors，离线/旧快照走与后端同源的两阶段无碰撞兜底分配
+// 全站唯一成员稳定无碰撞配色（#455、#1110、#1235、#1251、#1266）：与 config.py:PALETTE 严格同源 24 色感知高对比序列
+// （前 12 黄金主色两两 Lab ΔE >= 26.7、前 8 色 >= 30.8、前 11 色仅 1 个绿色；第 13–24 扩展区分色浅/深双主题清晰且远离中性灰与警示红，全 24 色两两 ΔE >= 23.3）；
+// 优先消费后端下发的脱敏无碰撞 person_colors，离线/旧快照走与后端同源的活跃优先两阶段无碰撞兜底分配
+const PRIMARY_PALETTE_SIZE = 12;
 const MEMBER_PALETTE = [
   "#2563EB", "#E86A17", "#7C4DFF", "#139C6E", "#D83A84", "#C8920A",
   "#0694B3", "#8D5524", "#B832C9", "#3B5298", "#E07A9A", "#6B8E23",
+  "#4C94EE", "#D08E7C", "#10827C", "#8E3A76", "#16B234", "#A694D0",
+  "#88464C", "#A6A064", "#7040A6", "#106A22", "#E870E2", "#5E5E1C",
 ];
-/** @type {Record<string, string>} 可删（2027-06-01 后可删）：旧色板到当前唯一 12 色板的 1:1 迁移映射，防离线旧快照新旧色混打近色 */
+/** @type {Record<string, string>} 可删（2027-06-01 后可删）：旧色板到当前唯一 24 色板的 1:1 迁移映射，防离线旧快照新旧色混打近色 */
 const _LEGACY_PALETTE_MAP = {
   "#7F77DD": "#7C4DFF", "#1D9E75": "#139C6E", "#D85A30": "#E86A17", "#378ADD": "#2563EB",
   "#D4537E": "#D83A84", "#BA7517": "#8D5524", "#639922": "#6B8E23", "#0F9D9A": "#0694B3",
@@ -2130,14 +2134,17 @@ function _cmpPersonName(a, b) {
   return al < bl ? -1 : al > bl ? 1 : a < b ? -1 : a > b ? 1 : 0;
 }
 /**
- * 离线/旧快照无碰撞人员配色表（与后端 config.resolve_person_colors 同源两阶段算法，#1251）：
- * 1) existing 中旧色板迁入唯一 12 色，保留按字典序首个未冲突的高饱和色；2) 其余按确定性顺序优先取 MEMBER_PALETTE 未用色（12 人内 0 碰撞）。
+ * 离线/旧快照无碰撞人员配色表（与后端 config.resolve_person_colors 同源算法，#1251、#1266）：
+ * 1) priority 中的活跃成员排在休眠成员之前，优先保留/占满前 12 黄金高对比主色；
+ * 2) 休眠成员保留不冲突稳定色或分配剩余色（24 人内严格 0 碰撞）；
+ * 3) 超 24 色全满时按 (activeCounts, totalCounts) 优先复用休眠成员色，避免与同屏活跃成员撞色。
  * @param {Iterable<string>} names
  * @param {Record<string, string> | null} [existing]
  * @param {Iterable<string>} [reserved]
+ * @param {Iterable<string>} [priority]
  * @returns {Record<string, string>}
  */
-function buildPersonColorFallback(names, existing = null, reserved = []) {
+function buildPersonColorFallback(names, existing = null, reserved = [], priority = []) {
   /** @type {Set<string>} */
   const pool = new Set();
   for (const raw of names || []) {
@@ -2161,35 +2168,101 @@ function buildPersonColorFallback(names, existing = null, reserved = []) {
       pool.add(ks);
     }
   }
+  /** @type {Set<string>} */
+  const prioCf = new Set();
+  for (const raw of priority || []) {
+    const s = typeof raw === "string" ? raw.trim() : String(raw || "").trim();
+    if (s && !_PERSON_SKIP_NAMES.has(s)) prioCf.add(s.toLowerCase());
+  }
   const ordered = [...pool].sort(_cmpPersonName);
+  /** @type {string[]} */
+  const active = [];
+  /** @type {string[]} */
+  const dormant = [];
+  /** @type {Set<string>} */
+  const seenCf = new Set();
+  for (const nm of ordered) {
+    const cf = nm.toLowerCase();
+    if (seenCf.has(cf)) continue;
+    seenCf.add(cf);
+    if (prioCf.has(cf)) active.push(cf);
+    else dormant.push(cf);
+  }
+  const primary = MEMBER_PALETTE.slice(0, PRIMARY_PALETTE_SIZE);
+  const extSet = new Set(MEMBER_PALETTE.slice(PRIMARY_PALETTE_SIZE));
+  /** @type {Set<string>} */
+  const dormantEx = new Set();
+  for (const cf of dormant) {
+    const ec = exByCf.get(cf);
+    if (ec) dormantEx.add(ec);
+  }
   /** @type {Map<string, string>} */
   const cfColor = new Map();
   /** @type {Set<string>} */
   const used = new Set();
   /** @type {Map<string, number>} */
   const counts = new Map();
-  for (const c of resSet) counts.set(c, 1);
-  const bump = (/** @type {string} */ col) => { used.add(col); counts.set(col, (counts.get(col) || 0) + 1); };
-  for (const nm of ordered) {
-    const cf = nm.toLowerCase();
-    if (cfColor.has(cf)) continue;
-    const ec = exByCf.get(cf);
-    if (ec && !used.has(ec) && !resSet.has(ec)) { cfColor.set(cf, ec); bump(ec); }
-  }
-  for (const nm of ordered) {
-    const cf = nm.toLowerCase();
-    if (cfColor.has(cf)) continue;
-    let picked = MEMBER_PALETTE.find(c => !used.has(c) && !resSet.has(c)) || MEMBER_PALETTE.find(c => !used.has(c));
-    if (!picked) {
-      picked = MEMBER_PALETTE[0];
-      let best = counts.get(picked) || 0;
-      for (const c of MEMBER_PALETTE) {
-        const n = counts.get(c) || 0;
-        if (n < best) { best = n; picked = c; }
+  /** @type {Map<string, number>} */
+  const activeCounts = new Map();
+  for (const c of resSet) { counts.set(c, 1); activeCounts.set(c, 1); }
+  const bump = (/** @type {string} */ col, /** @type {boolean} */ isActive) => {
+    used.add(col);
+    counts.set(col, (counts.get(col) || 0) + 1);
+    if (isActive) activeCounts.set(col, (activeCounts.get(col) || 0) + 1);
+  };
+  const pickFrom = (/** @type {string[]} */ pal, /** @type {Set<string> | null} */ softAvoid) => {
+    let picked = softAvoid ? pal.find(c => !used.has(c) && !resSet.has(c) && !softAvoid.has(c)) : undefined;
+    if (!picked) picked = pal.find(c => !used.has(c) && !resSet.has(c));
+    if (picked) return picked;
+    let bestC = pal[0];
+    let bestAct = activeCounts.get(bestC) || 0;
+    let bestTot = counts.get(bestC) || 0;
+    for (const c of pal) {
+      const a = activeCounts.get(c) || 0;
+      const t = counts.get(c) || 0;
+      if (a < bestAct || (a === bestAct && t < bestTot)) {
+        bestAct = a; bestTot = t; bestC = c;
       }
     }
+    return bestC;
+  };
+  // 活跃成员阶段 1a：优先保留已在前 12 黄金主色（或非扩展色）中的未冲突稳定色
+  for (const cf of active) {
+    const ec = exByCf.get(cf);
+    if (ec && !extSet.has(ec) && !used.has(ec) && !resSet.has(ec)) { cfColor.set(cf, ec); bump(ec, true); }
+  }
+  // 活跃成员阶段 2a：前 12 黄金主色仍有空位时优先分配（含位于扩展色者的升级）
+  /** @type {string[]} */
+  const remActive = [];
+  for (const cf of active) {
+    if (cfColor.has(cf)) continue;
+    if (primary.some(c => !used.has(c) && !resSet.has(c))) {
+      const picked = pickFrom(primary, dormantEx);
+      cfColor.set(cf, picked);
+      bump(picked, true);
+    } else remActive.push(cf);
+  }
+  // 活跃成员阶段 1b & 2b：前 12 满后先保留扩展稳定色，再从 24 色分配
+  for (const cf of remActive) {
+    const ec = exByCf.get(cf);
+    if (ec && !used.has(ec) && !resSet.has(ec)) { cfColor.set(cf, ec); bump(ec, true); }
+  }
+  for (const cf of remActive) {
+    if (cfColor.has(cf)) continue;
+    const picked = pickFrom(MEMBER_PALETTE, null);
     cfColor.set(cf, picked);
-    bump(picked);
+    bump(picked, true);
+  }
+  // 休眠成员阶段 1 & 2：先保留不冲突稳定色，再从 24 色分配（满色优先复用休眠色）
+  for (const cf of dormant) {
+    const ec = exByCf.get(cf);
+    if (ec && !used.has(ec) && !resSet.has(ec)) { cfColor.set(cf, ec); bump(ec, false); }
+  }
+  for (const cf of dormant) {
+    if (cfColor.has(cf)) continue;
+    const picked = pickFrom(MEMBER_PALETTE, null);
+    cfColor.set(cf, picked);
+    bump(picked, false);
   }
   /** @type {Record<string, string>} */
   const out = {};
@@ -2234,10 +2307,13 @@ function _ensurePersonFallbackCache() {
   }
   /** @type {Set<string>} */
   const names = new Set();
+  /** @type {Set<string>} */
+  const priority = new Set();
   /** @type {Record<string, string>} */
   const existing = {};
   /** @type {Set<string>} */
   const reserved = new Set();
+  const addActive = (/** @type {unknown} */ val) => { _addSnapPerson(names, val); _addSnapPerson(priority, val); };
   const addExisting = (/** @type {any} */ src) => {
     if (!src || typeof src !== "object") return;
     for (const [k, v] of Object.entries(src)) {
@@ -2264,30 +2340,46 @@ function _ensurePersonFallbackCache() {
       const st = h?.status;
       if (st && typeof st === "object") {
         for (const k of ["running", "external", "waiting", "plan", "gpu_procs"]) {
-          for (const row of Array.isArray(st[k]) ? st[k] : []) {
-            _addSnapPerson(names, row?.person);
-            _addSnapPerson(names, row?.pos?.behind_person);
+          const val = st[k];
+          const rows = Array.isArray(val) ? val : (k === "plan" && Array.isArray(val?.lanes) ? val.lanes : []);
+          for (const row of rows) {
+            addActive(row?.person);
+            addActive(row?.pos?.behind_person);
           }
         }
       }
     }
     _collectOccPeopleJs(names, dRef.occ);
+    _collectOccPeopleJs(priority, dRef.occ);
     if (dRef.proj_meta && typeof dRef.proj_meta === "object") {
-      for (const m of Object.values(dRef.proj_meta)) _addSnapPerson(names, /** @type {any} */ (m)?.person);
+      for (const m of Object.values(dRef.proj_meta)) addActive(/** @type {any} */ (m)?.person);
     }
-    for (const p of Array.isArray(dRef.sched?.projects) ? dRef.sched.projects : []) _addSnapPerson(names, p?.person);
+    for (const p of Array.isArray(dRef.sched?.projects) ? dRef.sched.projects : []) {
+      _addSnapPerson(names, p?.person);
+      if (p?.gpu_active || (p?.cards || 0) > 0 || (p?.queued || 0) > 0 || (p?.waiting || 0) > 0 || (p?.use || 0) > 0) {
+        addActive(p?.person);
+      }
+    }
     for (const p of Array.isArray(dRef.pool?.pools) ? dRef.pool.pools : []) {
-      for (const r of Array.isArray(p?.user_stats) ? p.user_stats : []) { _addSnapPerson(names, r?.name); _addSnapPerson(names, r?.user); }
+      for (const r of Array.isArray(p?.user_stats) ? p.user_stats : []) {
+        _addSnapPerson(names, r?.name); _addSnapPerson(names, r?.user);
+        if (r?.active || (r?.running || 0) > 0 || (r?.queued || 0) > 0 || (r?.gpus || 0) > 0) {
+          addActive(r?.name || r?.user);
+        }
+      }
       for (const m of Array.isArray(p?.members) ? p.members : []) _addSnapPerson(names, m);
       for (const w of Array.isArray(p?.queue?.items) ? p.queue.items : []) {
-        _addSnapPerson(names, w?.person);
-        _addSnapPerson(names, w?.pos?.behind_person);
+        addActive(w?.person);
+        addActive(w?.pos?.behind_person);
       }
     }
     for (const cp of Array.isArray(dRef.colab_pools) ? dRef.colab_pools : []) {
       _addSnapPerson(names, cp?.owner);
       for (const m of Array.isArray(cp?.members) ? cp.members : []) _addSnapPerson(names, m);
-      for (const ms of Array.isArray(cp?.member_stats) ? cp.member_stats : []) _addSnapPerson(names, ms?.user);
+      for (const ms of Array.isArray(cp?.member_stats) ? cp.member_stats : []) {
+        _addSnapPerson(names, ms?.user);
+        if (ms?.active || (ms?.running || 0) > 0 || (ms?.queued || 0) > 0) addActive(ms?.user);
+      }
     }
     if (dRef.disk && typeof dRef.disk === "object") {
       _addSnapPerson(names, dRef.disk.person);
@@ -2302,14 +2394,16 @@ function _ensurePersonFallbackCache() {
     }
   }
   _collectOccPeopleJs(names, occRef);
+  _collectOccPeopleJs(priority, occRef);
   _collectOccPeopleJs(names, evRef?.occ);
+  _collectOccPeopleJs(priority, evRef?.occ);
   _PERSON_FB_CACHE.d = dRef;
   _PERSON_FB_CACHE.ev = evRef;
   _PERSON_FB_CACHE.occ = occRef;
   _PERSON_FB_CACHE.pc = pcRef;
   _PERSON_FB_CACHE.diskColors = dkRef;
   _PERSON_FB_CACHE.reserved = reserved;
-  _PERSON_FB_CACHE.map = buildPersonColorFallback(names, existing, reserved);
+  _PERSON_FB_CACHE.map = buildPersonColorFallback(names, existing, reserved, priority);
   _PERSON_FB_CACHE.dyn = new Map();
   return _PERSON_FB_CACHE;
 }
@@ -2343,7 +2437,7 @@ function personColor(name, idx = 0) {
   if (cache.map[s]) return cache.map[s];
   const low = s.toLowerCase();
   if (cache.dyn.has(low)) return /** @type {string} */ (cache.dyn.get(low));
-  // 独立单点兜底：按确定性哈希首选槽线性探测未用色（避开本页保留色），12 人以内绝不撞同色
+  // 独立单点兜底：按确定性哈希首选槽线性探测未用色（避开本页保留色），24 人以内绝不撞同色
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   /** @type {Map<string, number>} */

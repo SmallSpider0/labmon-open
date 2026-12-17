@@ -21,7 +21,7 @@ import threading
 import time
 import tomllib
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, ParamSpec, Protocol, TypeGuard, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, ParamSpec, Protocol, Sequence, TypeGuard, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 
 from .records import log_events
@@ -67,12 +67,16 @@ if TYPE_CHECKING:
         code: str
         why: str
 
-# 计划项（分组）、项目、全站成员与共享盘的唯一 12 色感知高对比配色顺序（参考 Tableau 10 / Okabe-Ito 并按 CIELAB 拉开感知色距，
-# 全 12 色两两 Lab ΔE >= 26.7、前 8 色 >= 30.8、前 11 色仅 1 个绿色，避开警示红与低饱和中性灰，中性灰保留给无归属匿名/外部任务；
-# 须与 common.js:MEMBER_PALETTE 保持完全一致）；配置里写 color 可覆盖
+# 计划项（分组）、项目、全站成员与共享盘的唯一 24 色感知高对比配色顺序（12 黄金主色 + 12 扩展区分色；
+# 前 12 色参考 Tableau 10 / Okabe-Ito 并按 CIELAB 拉开感知色距，两两 Lab ΔE >= 26.7、前 8 色 >= 30.8、前 11 色仅 1 个绿色；
+# 第 13–24 位补齐浅/深双主题清晰且远离中性灰与警示红的高区分扩展色，全 24 色两两 Lab ΔE >= 23.3；
+# 中性灰保留给无归属匿名/外部任务；须与 common.js:MEMBER_PALETTE 保持完全一致）；配置里写 color 可覆盖
+PRIMARY_PALETTE_SIZE = 12
 PALETTE = [
     "#2563EB", "#E86A17", "#7C4DFF", "#139C6E", "#D83A84", "#C8920A",
     "#0694B3", "#8D5524", "#B832C9", "#3B5298", "#E07A9A", "#6B8E23",
+    "#4C94EE", "#D08E7C", "#10827C", "#8E3A76", "#16B234", "#A694D0",
+    "#88464C", "#A6A064", "#7040A6", "#106A22", "#E870E2", "#5E5E1C",
 ]
 LEGACY_PALETTE_MAP = {  # 可删（2027-06-01 后可删）：旧 12 色/8 色自动色板到新唯一 12 色板的 1:1 迁移映射，杜绝历史落盘旧色与新色同屏混打近色
     "#7F77DD": "#7C4DFF", "#1D9E75": "#139C6E", "#D85A30": "#E86A17", "#378ADD": "#2563EB",
@@ -115,7 +119,7 @@ def _vivid_hex_color(val: object) -> str | None:
 
 
 def migrate_palette_color(val: object) -> str | None:
-    """将历史自动色板颜色无损迁入当前唯一 12 色 PALETTE；非旧色板的合法高饱和自定义色原样保留，旧灰/非法返回 None。"""
+    """将历史自动色板颜色无损迁入当前唯一 24 色 PALETTE；非旧色板的合法高饱和自定义色原样保留，旧灰/非法返回 None。"""
     col = _vivid_hex_color(val)
     if not col:
         return None
@@ -149,19 +153,47 @@ def _min_lab_distance(cand: str, refs: Iterable[str]) -> float:
     return best
 
 
-def _pick_distinct_palette_color(avoid: set[str], counts: Mapping[str, int]) -> str:
-    """从 PALETTE 中挑选最佳不撞色/不近色：优先未用且与 avoid 最小 Lab ΔE >= COLOR_NEAR_DE 的首个色；
-    其次挑与 avoid 最小 ΔE 最大的未用色；12 色全满时挑使用次数最少的色（同次数按 PALETTE 顺序稳定选择）。"""
+def _pick_distinct_palette_color(
+    avoid: set[str],
+    counts: Mapping[str, int],
+    *,
+    palette: Sequence[str] = PALETTE,
+    active_counts: Mapping[str, int] | None = None,
+    active_colors: Iterable[str] = (),
+    soft_avoid: set[str] | None = None,
+) -> str:
+    """从 palette 中挑选最佳不撞色/不近色：优先未用且与 avoid 最小 Lab ΔE >= COLOR_NEAR_DE 的首个色
+    （若有 soft_avoid，先在不触发 soft_avoid 的未用色中寻找，避免无谓顶掉休眠成员既有稳定色）；
+    其次挑与 avoid 最小 ΔE 最大的未用色；色板全满时按 (active_counts[c], total_counts[c], -min_active_lab_dist) 选色，
+    优先复用休眠成员色，避免与同屏活跃成员撞色。"""
     valid_refs = [c for c in avoid if COLOR_RE.fullmatch(c)]
-    free = [c for c in PALETTE if c not in avoid]
+    free = [c for c in palette if c not in avoid]
     if free:
         if not valid_refs:
+            if soft_avoid:
+                for c in free:
+                    if c not in soft_avoid:
+                        return c
             return free[0]
+        if soft_avoid:
+            for c in free:
+                if c not in soft_avoid and _min_lab_distance(c, valid_refs) >= COLOR_NEAR_DE:
+                    return c
         for c in free:
             if _min_lab_distance(c, valid_refs) >= COLOR_NEAR_DE:
                 return c
         return max(free, key=lambda c: _min_lab_distance(c, valid_refs))
-    return min(PALETTE, key=lambda c: (counts.get(c, 0), -_min_lab_distance(c, valid_refs) if valid_refs else 0.0))
+    act_refs = [c for c in active_colors if COLOR_RE.fullmatch(c)]
+    dist_refs = act_refs or valid_refs
+    ac = active_counts or {}
+    return min(
+        palette,
+        key=lambda c: (
+            ac.get(c, 0),
+            counts.get(c, 0),
+            -_min_lab_distance(c, dist_refs) if dist_refs else 0.0,
+        ),
+    )
 
 
 def validate_project_color(val: object, field: str = "color") -> str:
@@ -183,11 +215,14 @@ def resolve_person_colors(
     aliases: Mapping[str, str] | None = None,
     visible_accounts: Iterable[str] = (),
     reserved_colors: Iterable[str] = (),
+    priority_people: Iterable[str] = (),
 ) -> dict[str, str]:
-    """全站唯一无碰撞人员配色表算法（#1251）：
-    - 先对与查看者无关的全组规范基线人名池做确定性两阶段分配（base_people 为规范人员身份，绝不经 aliases 二次转义）：
-      1) existing_colors（如共享盘 disk.colors）中的历史旧色板自动迁入新唯一 12 色，保留首个不冲突且不撞 reserved_colors（手填项目色）的合法高饱和色；
-      2) 其余人按大小写不敏感字典序优先挑选 PALETTE 中未用且与已用/手填色感知色距 >= COLOR_NEAR_DE 的高对比色（12 人以内严格 0 碰撞）；
+    """全站唯一无碰撞人员配色表算法（#1251、#1266）：
+    - 先对与查看者无关的全组规范基线人名池做确定性分配（base_people 为规范人员身份，绝不经 aliases 二次转义）：
+      1) priority_people（当前活跃成员）排在非活跃/历史目录主之前，优先保留前 12 黄金主色中的未冲突稳定色，
+         空位（或仅被休眠成员占据的槽位）优先分给其余活跃成员，活跃 > 12 人时再保留/分配第 13–24 扩展色；
+      2) 休眠/历史成员随后保留不与活跃/手填/已用色冲突的稳定色，其余从 24 色 PALETTE 分配（24 人以内严格 0 碰撞）；
+      3) 超 24 色全满时按 (active_counts, total_counts, -min_active_lab_dist) 优先复用休眠成员色，避免与同屏活跃成员撞色；
     - aliases 仅用于账号别名归并：若某账号名与已知规范人员名忽略大小写重名，规范人员名绝不被转义且在输出键中永远优先；
     - visible_accounts 为明确来自账号字段的可见账号名，归并至绑定人员同色且绝不覆盖同名规范人员键；
     - 最终严格按 visible_people ∪ visible_accounts 白名单裁剪返回，绝不泄露任何不可见成员。"""
@@ -246,28 +281,97 @@ def resolve_person_colors(
                     continue
                 existing_by_cf.setdefault(ccf, col)
 
-    ordered_cf = sorted(canon_pool.keys(), key=lambda cf: (cf, canon_pool[cf]))
+    priority_cf: set[str] = set()
+    for p in priority_people:
+        if isinstance(p, str) and (ps := p.strip()):
+            priority_cf.add(_person_canon_key(ps))
+
+    ordered_cf = sorted(canon_pool.keys(), key=lambda cf: (0 if cf in priority_cf else 1, cf, canon_pool[cf]))
+    active_cf = [cf for cf in ordered_cf if cf in priority_cf]
+    dormant_cf = [cf for cf in ordered_cf if cf not in priority_cf]
+
+    primary_palette = PALETTE[:PRIMARY_PALETTE_SIZE]
+    ext_set = set(PALETTE[PRIMARY_PALETTE_SIZE:])
+    dormant_existing_set = {existing_by_cf[cf] for cf in dormant_cf if cf in existing_by_cf}
+
     canon_color: dict[str, str] = {}
     used_colors: set[str] = set()
+    active_colors: set[str] = set(reserved_set)
     counts: dict[str, int] = {c: 1 for c in reserved_set}
-    for cf in ordered_cf:
-        ec = existing_by_cf.get(cf)
+    active_counts: dict[str, int] = {c: 1 for c in reserved_set}
+
+    def _can_keep(ec: str | None) -> bool:
         if not ec or ec in used_colors or ec in reserved_set:
-            continue
+            return False
         if reserved_set and _min_lab_distance(ec, reserved_set) < COLOR_NEAR_DE:
-            continue
+            return False
         if used_colors and _min_lab_distance(ec, used_colors) < COLOR_NEAR_DE:
-            continue
-        canon_color[cf] = ec
-        used_colors.add(ec)
-        counts[ec] = counts.get(ec, 0) + 1
-    for cf in ordered_cf:
+            return False
+        return True
+
+    def _record(cf: str, col: str, *, is_active: bool) -> None:
+        canon_color[cf] = col
+        used_colors.add(col)
+        counts[col] = counts.get(col, 0) + 1
+        if is_active:
+            active_colors.add(col)
+            active_counts[col] = active_counts.get(col, 0) + 1
+
+    def _has_primary_slot() -> bool:
+        avoid = used_colors | reserved_set
+        refs = [c for c in avoid if COLOR_RE.fullmatch(c)]
+        for c in primary_palette:
+            if c not in avoid and (not refs or _min_lab_distance(c, refs) >= COLOR_NEAR_DE):
+                return True
+        return False
+
+    # 活跃成员阶段 1a：优先保留已位于前 12 黄金主色（或非扩展自定义色）中的未冲突稳定色
+    for cf in active_cf:
+        ec = existing_by_cf.get(cf)
+        if ec and ec not in ext_set and _can_keep(ec):
+            _record(cf, ec, is_active=True)
+    # 活跃成员阶段 2a：前 12 黄金主色仍有空位时优先分配（含位于扩展色者的升级，尽量避开休眠成员既有稳定色）
+    rem_active: list[str] = []
+    for cf in active_cf:
         if cf in canon_color:
             continue
-        picked = _pick_distinct_palette_color(used_colors | reserved_set, counts)
-        canon_color[cf] = picked
-        used_colors.add(picked)
-        counts[picked] = counts.get(picked, 0) + 1
+        if _has_primary_slot():
+            picked = _pick_distinct_palette_color(
+                used_colors | reserved_set, counts, palette=primary_palette,
+                active_counts=active_counts, active_colors=active_colors, soft_avoid=dormant_existing_set,
+            )
+            _record(cf, picked, is_active=True)
+        else:
+            rem_active.append(cf)
+    # 活跃成员阶段 1b & 2b：前 12 黄金主色已满时，先保留剩余活跃成员已有扩展稳定色，再按 24 色分配
+    for cf in rem_active:
+        ec = existing_by_cf.get(cf)
+        if _can_keep(ec):
+            assert ec is not None
+            _record(cf, ec, is_active=True)
+    for cf in rem_active:
+        if cf in canon_color:
+            continue
+        picked = _pick_distinct_palette_color(
+            used_colors | reserved_set, counts, palette=PALETTE,
+            active_counts=active_counts, active_colors=active_colors,
+        )
+        _record(cf, picked, is_active=True)
+
+    # 休眠/历史成员阶段 1 & 2：先保留不与活跃/手填/已用色冲突的稳定色，其余从 24 色分配（满色优先复用休眠色）
+    for cf in dormant_cf:
+        ec = existing_by_cf.get(cf)
+        if _can_keep(ec):
+            assert ec is not None
+            _record(cf, ec, is_active=False)
+    for cf in dormant_cf:
+        if cf in canon_color:
+            continue
+        picked = _pick_distinct_palette_color(
+            used_colors | reserved_set, counts, palette=PALETTE,
+            active_counts=active_counts, active_colors=active_colors,
+        )
+        _record(cf, picked, is_active=False)
 
     # 规范人员键优先输出，明确账号键仅在键名不冲突时补充，绝不覆盖同名规范人员主色
     out: dict[str, str] = {}
@@ -289,7 +393,7 @@ def resolve_project_colors(
     """全站唯一项目色协调算法（#1251）：
     1) 手填 color（monitor.toml 显式配置的合法非灰颜色）原样保留，并计入已占用色；
     2) 未手填 color 且归属某成员的第 1 个活跃项目，直接继承该成员唯一主色 person_colors[person]（未与手填色撞色/近色时）；
-    3) 同一成员第 2 个及以后默认色项目，或无主默认色项目，从唯一 12 色 PALETTE 优先挑选既不撞已用项目色、也不撞全部成员主色且 Lab ΔE >= COLOR_NEAR_DE 的高对比色；
+    3) 同一成员第 2 个及以后默认色项目，或无主默认色项目，从唯一 24 色 PALETTE 优先挑选既不撞已用项目色、也不撞全部成员主色且 Lab ΔE >= COLOR_NEAR_DE 的高对比色；
     4) 历史非活跃项目迁出旧灰并保留于返回字典。"""
     pcols_exact: dict[str, str] = {}
     pcols_cf: dict[str, str] = {}
@@ -385,7 +489,7 @@ def pick_color(
     """给 key 定一个颜色并记进 colors（调用方存盘），以后不随排序变：
     - 若原色为历史旧中性灰（LEGACY_GRAY_COLOR），视为待重分自动迁出灰色；
     - 优先挑 PALETTE 中既不在 colors 也不在 taken 中的未用色；
-    - 12 色均已用过时，优先挑 active（活跃项目已用色计数/集合）中出现次数最少的纯彩色（同次数按 PALETTE 顺序稳定选择）。"""
+    - 24 色均已用过时，优先挑 active（活跃项目已用色计数/集合）中出现次数最少的纯彩色（同次数按 PALETTE 顺序稳定选择）。"""
     cur = colors.get(key)
     if cur and not is_legacy_gray(cur):
         return cur

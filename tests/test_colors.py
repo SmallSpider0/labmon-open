@@ -1,4 +1,4 @@
-"""时间线 12 色纯彩调色板、旧灰迁移、活跃防撞色与项目主色衔接单测。"""
+"""时间线 24 色纯彩调色板、活跃优先占前 12 主色、旧灰迁移、防撞色与项目主色衔接单测。"""
 from __future__ import annotations
 
 import json
@@ -20,28 +20,32 @@ from tests.sizes import MediumTest, SmallTest
 
 
 class TestColors(SmallTest):
-    def test_palette_12_pure_colors_and_no_gray(self) -> None:
-        self.assertEqual(len(K.PALETTE), 12)
+    def test_palette_24_pure_colors_and_no_gray(self) -> None:
+        self.assertEqual(len(K.PALETTE), 24)
+        self.assertEqual(K.PRIMARY_PALETTE_SIZE, 12)
         self.assertEqual(
-            K.PALETTE,
+            K.PALETTE[:12],
             [
                 "#2563EB", "#E86A17", "#7C4DFF", "#139C6E", "#D83A84", "#C8920A",
                 "#0694B3", "#8D5524", "#B832C9", "#3B5298", "#E07A9A", "#6B8E23",
             ],
         )
         self.assertNotIn(K.LEGACY_GRAY_COLOR, [c.upper() for c in K.PALETTE])
-        self.assertEqual(len({c.upper() for c in K.PALETTE}), 12)
+        self.assertEqual(len({c.upper() for c in K.PALETTE}), 24)
+        self.assertFalse(set(K.PALETTE) & set(K.LEGACY_PALETTE_MAP))
         for col in K.PALETTE:
             self.assertEqual(K.validate_project_color(col), col.upper())
             for bad_red in ("#DC2626", "#EF4444", "#E24B4A"):
                 self.assertGreaterEqual(K.color_lab_distance(col, bad_red), 28.0, f"{col} 与警示红 {bad_red} 过近")
-        # 12 色两两感知色距（CIELAB ΔE）全部 >= 25.0，前 8 色全部 >= 30.0，绝无近色对
+        # 前 12 黄金色两两 ΔE >= 26.6、前 8 色 >= 30.8；全 24 色两两 ΔE >= 23.0（高于 COLOR_NEAR_DE=20）
         for i, c1 in enumerate(K.PALETTE):
             for j in range(i + 1, len(K.PALETTE)):
                 d = K.color_lab_distance(c1, K.PALETTE[j])
-                self.assertGreaterEqual(d, 25.0, f"色板近色对：[{i}]{c1} vs [{j}]{K.PALETTE[j]} dE={d:.1f}")
+                self.assertGreaterEqual(d, 23.0, f"24 色近色对：[{i}]{c1} vs [{j}]{K.PALETTE[j]} dE={d:.1f}")
+                if i < 12 and j < 12:
+                    self.assertGreaterEqual(d, 26.6, f"前 12 色近色对：[{i}]{c1} vs [{j}]{K.PALETTE[j]} dE={d:.1f}")
                 if i < 8 and j < 8:
-                    self.assertGreaterEqual(d, 30.0, f"前 8 色近色对：[{i}]{c1} vs [{j}]{K.PALETTE[j]} dE={d:.1f}")
+                    self.assertGreaterEqual(d, 30.7, f"前 8 色近色对：[{i}]{c1} vs [{j}]{K.PALETTE[j]} dE={d:.1f}")
 
     def test_palette_matches_common_js_member_palette(self) -> None:
         import re
@@ -68,12 +72,59 @@ class TestColors(SmallTest):
         self.assertEqual(set(sub.keys()), {"Mem02", "Mem05"})
         self.assertEqual(sub["Mem02"], full["Mem02"])
         self.assertEqual(sub["Mem05"], full["Mem05"])
-        # 别名（账号→人员）共享同色且不双占槽位；13 人均衡回绕
+        # 别名（账号→人员）共享同色且不双占槽位；24 人内严格 0 碰撞
         aliased = K.resolve_person_colors(
             people_12, ["Mem01", "acct_m1", "Mem13"], existing_colors=existing, aliases={"acct_m1": "Mem01"}
         )
         self.assertEqual(aliased["acct_m1"], aliased["Mem01"])
         self.assertIn(aliased["Mem13"], K.PALETTE)
+
+    def test_resolve_person_colors_active_priority_18_and_24_distinct(self) -> None:
+        dormant = [f"A_Dorm{i:02d}" for i in range(1, 13)]
+        active = [f"Z_Act{i:02d}" for i in range(1, 7)]
+        people_18 = dormant + active
+        primary = set(K.PALETTE[:12])
+        # 历史落盘：字典序前 12 名休眠成员占满前 12 黄金色，6 名活跃成员或撞色或落在扩展色
+        existing = {p: K.PALETTE[i] for i, p in enumerate(dormant)}
+        existing[active[0]] = K.PALETTE[0]
+        existing[active[1]] = K.PALETTE[12]
+        res18 = K.resolve_person_colors(people_18, people_18, existing_colors=existing, priority_people=active)
+        self.assertEqual(len(set(res18.values())), 18)
+        act_cols = [res18[p] for p in active]
+        self.assertEqual(len(set(act_cols)), 6)
+        self.assertTrue(all(c in primary for c in act_cols), f"6 活跃成员应全部占据前 12 黄金色：{act_cols}")
+        # 落盘后二次解析保持 100% 稳定不跳色
+        res18_next = K.resolve_person_colors(people_18, people_18, existing_colors=res18, priority_people=active)
+        self.assertEqual(res18_next, res18)
+        # 24 人全组严格 0 碰撞
+        people_24 = [f"P{i:02d}" for i in range(1, 25)]
+        res24 = K.resolve_person_colors(people_24, people_24, priority_people=people_24[18:])
+        self.assertEqual(len(set(res24.values())), 24)
+        self.assertTrue(all(res24[p] in primary for p in people_24[18:]))
+
+    def test_resolve_person_colors_over_24_only_dormant_reused(self) -> None:
+        dormant = [f"A_Dorm{i:02d}" for i in range(1, 19)]
+        active = [f"Z_Act{i:02d}" for i in range(1, 13)]
+        people_30 = dormant + active
+        primary = set(K.PALETTE[:12])
+        ext = set(K.PALETTE[12:])
+        existing = {p: K.PALETTE[i % 12] for i, p in enumerate(dormant)}
+        res30 = K.resolve_person_colors(people_30, people_30, existing_colors=existing, priority_people=active)
+        act_cols = {res30[p] for p in active}
+        dorm_cols = {res30[p] for p in dormant}
+        self.assertEqual(len(act_cols), 12)
+        self.assertEqual(act_cols, primary)
+        self.assertTrue(dorm_cols <= ext, f"超 24 人时休眠成员应仅复用扩展色，绝不撞活跃成员色：{dorm_cols & primary}")
+        self.assertTrue(act_cols.isdisjoint(dorm_cols))
+        # 若前 12 色仍有未占用空位，活跃成员优先避开休眠已有前 12 色以减少休眠成员跳色
+        keep_res = K.resolve_person_colors(
+            ["Dorm01", "Dorm02", "Act01"], ["Dorm01", "Dorm02", "Act01"],
+            existing_colors={"Dorm01": K.PALETTE[0], "Dorm02": K.PALETTE[1]},
+            priority_people=["Act01"],
+        )
+        self.assertEqual(keep_res["Dorm01"], K.PALETTE[0])
+        self.assertEqual(keep_res["Dorm02"], K.PALETTE[1])
+        self.assertEqual(keep_res["Act01"], K.PALETTE[2])
 
     def test_resolve_project_colors_anchors_owner_and_avoids_manual_and_near(self) -> None:
         # 手填自定义色保留并计入已占色，后续成员主色与默认项目色均主动避开手填色及其近色
@@ -226,6 +277,46 @@ class TestColors(SmallTest):
         self.assertEqual(snap2["colors"], snap1["colors"])
         self.assertEqual(uv2["person_colors"]["Alice"], uv1["person_colors"]["Alice"])
         self.assertEqual(uv2["person_colors"]["Bob"], uv1["person_colors"]["Bob"])
+
+    def test_collect_18_people_6_active_anchors_first_projects_and_syncs_disk(self) -> None:
+        root = fixtures.isolated(self, lan="on")
+        t0, gib = 1_770_000_000, 2 ** 30
+        dormant = [f"A_Dorm{i:02d}" for i in range(1, 13)]
+        active = [f"Z_Act{i:02d}" for i in range(1, 7)]
+        all_people = dormant + active
+        save_json(root / "state" / "overview" / "fleet" / "people.json", {p: {} for p in all_people})
+        save_json(DK._f("index.json"), {
+            "root": "/r", "t": t0,
+            "df": {"total": 500 * gib, "free": 300 * gib, "used": 200 * gib, "t": t0},
+            "units": {p: {"b": 5 * gib, "n": 1, "m": t0, "age": [5 * gib, 0, 0, 0, 0], "t": t0, "s": 1} for p in all_people},
+        })
+        save_json(DK._f("owners.json"), {"owners": {p: p for p in all_people}, "limits": {}})
+        # 预置历史 12 色撞色落盘：12 名休眠者占前 12 色，6 名活跃者回绕撞色
+        save_json(DK._f("state.json"), {"colors": {p: K.PALETTE[i % 12] for i, p in enumerate(all_people)}})
+        U.add("boss", "admin", "cli", person=active[0])
+        for idx, person in enumerate(active[1:], start=2):
+            U.add(f"u_act{idx}", "user", "cli", person=person)
+        projs = []
+        for idx, person in enumerate(active, start=1):
+            owner = "boss" if idx == 1 else f"u_act{idx}"
+            pid = f"p_act{idx}"
+            PJ.put_config(pid, f'id = "{pid}"\n', owner=owner)
+            projs.append({"id": pid, "title": f"实验{idx}", "color": None, "lanes": []})
+        admin = U.Ident("boss", "admin", "session", U.ROLE_SCOPES["admin"], None)
+        snap1 = O.collect(projs, use_ssh=False, write_html=False)
+        assert snap1 is not None
+        av1 = U.view(admin, snap1)
+        primary = set(K.PALETTE[:12])
+        self.assertEqual(len({av1["person_colors"][p] for p in all_people}), 18)
+        for idx, person in enumerate(active, start=1):
+            col = av1["person_colors"][person]
+            self.assertIn(col, primary)
+            self.assertEqual(snap1["colors"][f"p_act{idx}"], col)
+            self.assertEqual(snap1["disk"]["colors"][person], col)
+        snap2 = O.collect(projs, use_ssh=False, write_html=False)
+        assert snap2 is not None
+        self.assertEqual(snap2["colors"], snap1["colors"])
+        self.assertEqual(snap2["disk"]["colors"], snap1["disk"]["colors"])
 
     def test_collect_project_color_and_single_group_inheritance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
