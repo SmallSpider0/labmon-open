@@ -17,14 +17,14 @@ from ..worker import pure as WP
 from . import sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab import _try_count, _visible_next_check
-from .schedule import _forecast_slots, _ordered_intents, _running_end
+from .schedule import card_deadline, draining, packing_history, _job_matches_card, _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
-    _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
+    _pool_balance_cu_in_conn, _reserved_cu_in_conn, _reserve_cu_check_in_conn, _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
 )
 from .guard import guard_view, provider_health, RESCUE_KEYS
 from .model import (
-    _is_cpu_only_hints,
+    POOL_CU_LIMITS, _is_cpu_only_hints,
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
@@ -976,6 +976,25 @@ def waits_project_snapshot_overlay(
         return lanes, jobs, attempts_by_id
 
 
+def _waiting_costs(plan, targets, online, pool_obs, specs):
+    """优先采用推演命中的实例，等抢卡时取首个兼容目标规格。无观测价不猜。"""
+    for job in plan:
+        minutes = job.get("est_min")
+        if not minutes or job["hints"].get("max_cu"):
+            continue
+        accel = job.get("est_accel") or job["hints"].get("gpu")
+        if not accel:
+            accel = next((t.get("accel") for t in targets if _job_matches_card(job, t)), None)
+        rate, _ = _resolve_running_cu_rate(
+            ep_rec=online.get(job.get("est_slot_host_id")), instance_id=job.get("est_instance_id"), card_accel=accel,
+            pool_obs_rates=pool_obs, spec_rates=specs,
+        )
+        if rate is not None:
+            job["est_cu"] = round(rate * minutes / 60, 4)
+            available = job.get("available_cu")
+            job["budget_ddl"] = available is not None and job["est_cu"] > round(available, 4)
+
+
 def _pool_waiting_preview(
     conn: sqlite3.Connection | None,
     pid: str,
@@ -987,6 +1006,7 @@ def _pool_waiting_preview(
     pool: Mapping[str, Any] | None = None,
     now: float | None = None,
     online: Mapping[str, Mapping[str, Any]] | None = None,
+    pool_obs=None, specs=None,
 ) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
     """统一排位后再截取预览，保留全量按人计数，不向成员返回他人任务详情。"""
     if conn is None:
@@ -1005,8 +1025,14 @@ def _pool_waiting_preview(
     forecast = _forecast_slots(conn, pid, grab, now, online or {}, targets, max_concurrent, occupied)
     plan = _queue_plan_in_conn(
         conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, include_inflight_grabs=False,
-        board_jobs=_prefetch_board_deps_for_pool(pid, now),
+        board_jobs=_prefetch_board_deps_for_pool(pid, now), history=packing_history(pid, now),
     )
+    if pool_obs is None:
+        pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, _obs_rates_from_ep_map(online or {}))
+    if specs is None:
+        from .. import ephemeral as EP
+        specs = EP.spec_cu_rates(now)
+    _waiting_costs(plan[:limit], targets, online or {}, pool_obs, specs)
     queued_by_user: dict[str, int] = {}
     for job in plan:
         key = job["submitted_by"].lower()
@@ -1040,6 +1066,8 @@ def _pool_waiting_preview(
             why = "自动抢卡已人工暂停"
         elif visible and job.get("drive_block_reason"):
             why = "请检查供给端完整 Drive 授权与本人目录绑定"
+        elif visible and job.get("budget_block_reason"):
+            why = job["budget_block_reason"]
         elif job["eta_state"] == "blocked":
             why = "暂未满足调度条件"
         elif gt_st == "waiting":
@@ -1047,6 +1075,8 @@ def _pool_waiting_preview(
         else:
             why = "等待可用 Colab 槽位"
         items.append({
+            **({k: job[k] for k in ("lifetime_warning", "est_switch_ts", "budget_block_reason", "available_cu",
+                                     "est_cu", "budget_ddl") if k in job} if visible else {}),
             **({"job_id": jid_i, "attempt_id": job["attempt_id"]} if visible else {}),
             **({"drive_stage": "preparing"} if visible and jid_i in preparing else {}),
             **({"drive_block_reason": job["drive_block_reason"]} if visible and job.get("drive_block_reason") else {}),
@@ -1144,6 +1174,31 @@ def _warm_card_guard_metrics(
     }
 
 
+def _card_admission(conn, pool, ps, cards, now):
+    """全池停派原因附在卡上，成员提示仅附在有权查看的槽上。"""
+    if not conn or not cards or not any(ps.get(k) for k in POOL_CU_LIMITS):
+        return
+    pid = pool["pool_id"]
+    balance = _pool_balance_cu_in_conn(conn, pid, ps=ps)
+    reserved = _reserved_cu_in_conn(conn, pid, now) if ps.get("min_balance_cu") else 0
+    usage = {k.lower(): v for k, v in pool["member_cu_7d"].items()}
+
+    def reason(user=""):
+        return _reserve_cu_check_in_conn(
+            conn, pid, None, now, ps=ps, balance_cu=balance, reserved_cu=reserved,
+            submitted_by=user, used_cu=usage.get(user.lower(), 0),
+        )[2]
+
+    floor_reason = reason()
+    for card in cards:
+        if floor_reason:
+            card["budget_block_reason"] = floor_reason
+        elif ps.get("member_cu_limit"):
+            for slot in card["slots"]:
+                if slot.get("job_name") and slot.get("owner") and (why := reason(slot["owner"])):
+                    slot["budget_block_reason"] = why
+
+
 def _slot_summary(card, attempts):
     slots = []
     live = {}
@@ -1161,13 +1216,18 @@ def _slot_summary(card, attempts):
         row = live.get(aid, {})
         used = (row.get("use") or {}).get("vram")
         progress = (row.get("prog") or {}).get("progress")
+        minutes = att.get("hints", {}).get("est_min") or _mapping_or_empty(c.get("pending_job")).get("est_min")
+        started = att.get("start_ts") or c.get("assigned_at")
+        deadline = card_deadline(card)
+        over = minutes and started and deadline and started + minutes * 60 > deadline
         slots.append(dict(attempt_id=aid, job_id=att.get("job_id") or c.get("job_id"),
                           project=att.get("project"), jobs_name=att.get("jobs_name"), job_name=att.get("job_name"),
                           used_vram_gb=round(used / 1024, 2) if WP._fin(used) else None,
                           progress=progress if isinstance(progress, (list, tuple)) and len(progress) == 2
                           and all(WP._fin(n) for n in progress) else None,
                           owner=_card_submitter(c, attempts), state=c.get("state") if c.get("state") != "busy" else att.get("status", "running"),
-                          started_at=att.get("start_ts") or c.get("assigned_at"),
+                          started_at=started,
+                          **({"lifetime_warning": "预计越过收尾截止，可能中途需换卡或超时"} if over else {}),
                           **slot_resources({**att.get("hints", {}), **meta})))
     return dict(slots=slots, **{"reserved_" + key: sum(s[key] for s in slots) for key in ("vram_gb", "ram_gb", "cpus")})
 
@@ -1290,6 +1350,7 @@ def _pool_warm_cards_preview(
             "accel": accel_s,
             "high_mem": bool(c.get("high_mem")),
             "state": st,
+            "card_deadline": card_deadline(c), "draining": draining(c, cur_now),
             "reuse_count": rc_val,
             **_slot_summary(c, att_by_id),
             "project": proj,
@@ -1926,7 +1987,7 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
                 item.pop(key, None)
             owner = submitter if item is card else item.get("owner")
             if not owner or owner.lower() != viewer.lower():
-                for key in ("attempt_id", "job_id", "progress", "reset_attempt_id", "lease_id",
+                for key in ("lifetime_warning", "budget_block_reason", "attempt_id", "job_id", "progress", "reset_attempt_id", "lease_id",
                             "reset_lease_id", "last_err", "last_note", "release_reason", "reconcile_reason", "last_launch_error"):
                     item.pop(key, None)
                 for key in ("project", "jobs_name", "job_name", "current_project", "current_jobs", "current_job"):
@@ -1963,8 +2024,9 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
             hsum = p.get("host_summary")
             if not isinstance(hsum, Mapping):
                 hsum = pool_host_summary(pid, pstate=raw_ps, t=now, is_viewer_owner=is_own)
-            waiting, waiting_total, queued_by_user = _pool_waiting_preview(conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid)
             pool_obs = _pool_observed_cu_rates_in_conn(conn, pid, obs_rates_by_accel)
+            waiting, waiting_total, queued_by_user = _pool_waiting_preview(
+                conn, pid, p["label"], grab, viewer=who, pool=p, now=now, online=ep_by_hid, pool_obs=pool_obs, specs=specs)
             warm_cards = _pool_warm_cards_preview(
                 conn, pid, grab,
                 now=now,
@@ -1972,12 +2034,12 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 default_max_cu=p.get("default_max_cu"),
                 idle_release_s=p.get("idle_release_s"),
                 ep_by_hid=ep_by_hid,
-                pool_obs=pool_obs, spec_rates=specs, is_owner_view=is_own,
-            )
+                pool_obs=pool_obs, spec_rates=specs, is_owner_view=is_own)
             eff_targets = _pool_effective_targets(p, grab)
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, eff_targets, now, p["max_concurrent"], hsum["provider_online"])
             if not is_own:
                 _hide_other_jobs(warm_cards, grab, who.name)
+            _card_admission(conn, p, raw_ps, warm_cards, now)
             grab["tasks"] = _ordered_intents(grab["tasks"], waiting)
             grab_att = _grab_attention_view(grab)
             grab_prog = _grab_progress_view(grab, eff_targets, now)
@@ -2048,8 +2110,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 **_concurrency_summary(p["max_concurrent"], p),
                 "gpu_order": p["gpu_order"],
                 "high_mem": p["high_mem"],
-                "default_timeout_min": p["default_timeout_min"],
-                "default_max_cu": p["default_max_cu"],
+                **{k: p[k] for k in (*POOL_CU_LIMITS, "default_timeout_min", "default_max_cu")},
                 "idle_release_s": p["idle_release_s"],
                 "require_drive_sync": raw_req_drive,
                 "effective_require_drive_sync": eff_req_drive,
@@ -2138,7 +2199,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         cards = list(grab["warm_cards"].values())
         attempts = _card_attempts(conn, pid, cards)
         for card in cards:
-            card.update(_slot_summary(card, attempts))
+            card.update(_slot_summary(card, attempts), card_deadline=card_deadline(card), draining=draining(card, now))
         summary = guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_own)
         for card in cards:
             card.pop("slot_states", None)
@@ -2173,6 +2234,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         "ok": True,
         "pool_id": pid,
         "is_owner": is_own,
+        **{k: pstate.get(k) for k in POOL_CU_LIMITS},
         "pack_policy": grab["pack_policy"],
         "provider": provider_view,
         "targets": targets,

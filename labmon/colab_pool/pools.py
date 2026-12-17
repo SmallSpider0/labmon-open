@@ -24,7 +24,7 @@ from .model import (
     normalize_colab_grab_settings,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
-    _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
+    POOL_CU_LIMITS, _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
     _json_dumps, _json_loads_dict, _json_loads_list, _legacy_users_dir, _norm_colab_grab,
     _pool_effective_targets, _pool_requires_drive_sync_from_ps, _provider_row,
     _refresh_unsubmitted_task_targets, _save_grab_in_tx, _sync_pstate_drive_views, _write_provider_state_in_tx,
@@ -305,7 +305,7 @@ def _pool_has_custom_config(
         return True
     if int(def_to) != DEFAULT_TIMEOUT_MIN or def_cu is not None or int(idle_s) != DEFAULT_IDLE_RELEASE_S:
         return True
-    if isinstance(raw_ps.get("require_drive_sync"), bool):
+    if any(raw_ps.get(k) for k in POOL_CU_LIMITS) or isinstance(raw_ps.get("require_drive_sync"), bool):
         return True
     if isinstance(raw_ps.get("member_weights"), Mapping) and bool(raw_ps["member_weights"]):
         return True
@@ -375,6 +375,7 @@ def _row_to_pool(
         "high_mem": bool(high_mem),
         "effective_targets": eff_targets,
         "default_timeout_min": int(def_to),
+        **{k: raw_ps.get(k) for k in POOL_CU_LIMITS},
         "default_max_cu": float(def_cu) if def_cu is not None else None,
         "idle_release_s": int(idle_s),
         "require_drive_sync": raw_ps.get("require_drive_sync") if isinstance(raw_ps.get("require_drive_sync"), bool) else None,
@@ -454,6 +455,7 @@ def _virtual_default_pool(
         "high_mem": False,
         "effective_targets": v_targets,
         "default_timeout_min": DEFAULT_TIMEOUT_MIN,
+        **dict.fromkeys(POOL_CU_LIMITS),
         "default_max_cu": None,
         "idle_release_s": DEFAULT_IDLE_RELEASE_S,
         "provider_state": synced_ps,
@@ -700,6 +702,7 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         if isinstance(tm, bool) or not isinstance(tm, int) or tm < 1 or tm > MAX_TIMEOUT_MIN:
             raise ColabPoolError(400, f"default_timeout_min 须为 1–{MAX_TIMEOUT_MIN} 的整数")
         updates["default_timeout_min"] = tm
+    limits = {k: _finite_float(body[k], k, lo=0) or None for k in POOL_CU_LIMITS if k in body}
     if "default_max_cu" in body:
         updates["default_max_cu"] = _finite_float(body["default_max_cu"], "default_max_cu", lo=0.1, hi=100_000.0)
     if "idle_release_s" in body:
@@ -742,9 +745,10 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
                 [*updates.values(), now, pid],
             )
             DB.colab_bump_gen(conn)
-        if new_req_drive is not None or "member_weights" in body:
+        if limits or new_req_drive is not None or "member_weights" in body:
             prow_d = _provider_row(conn, pid)
             pstate_d = _json_loads_dict(prow_d[0] if prow_d else "{}")
+            pstate_d.update(limits)
             if new_req_drive is not None:
                 pstate_d["require_drive_sync"] = new_req_drive
             if "member_weights" in body:

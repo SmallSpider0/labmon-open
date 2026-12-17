@@ -2549,6 +2549,23 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 15));
     const hEditAuto = el(C, "drwp").innerHTML;
     clean(hEditAuto, "#1211 池主编辑抽屉自动模式");
+    for (const key of ["min_balance_cu", "member_cu_limit"]) {
+      has(hEditAuto, `data-cedf="${key}" value=""`);
+      const validate = (v, prev) => run(C, `colabValidateEditForm({...CED,
+        form:{...CED.form,${key}:"${v}"}, origForm:{...CED.origForm,${key}:"${prev}"}})`);
+      ok(validate(-1, "").err && validate("Infinity", "").err, "拒绝非法 CU 限制");
+      ok(validate(4.5, "").cfgPatch[key] === 4.5 && validate("", 4.5).cfgPatch[key] === null, "可设置和清空 CU 限制");
+    }
+    const deadlineRow = {eta_state:"estimated", est_start_ts:now+300, est_switch_ts:now, est_cu:8, available_cu:5,
+      budget_ddl:true, lifetime_warning:"可能中途需换卡或超时"};
+    const eta = row => run(C, `colabWaitingEtaCell(${JSON.stringify(row)}, ${now})`);
+    for (const text of ["预计换卡", "预算不足", "可能中途需换卡或超时"]) {
+      has(eta(deadlineRow), text);
+      ok(!eta({...deadlineRow, other:true}).includes(text), "隐藏其他成员的预算和换卡详情");
+    }
+    for (const reason of ["触及低余额保护线", "成员 CU 上限已达"]) {
+      has(eta({eta_state:"blocked", budget_block_reason:reason}), reason);
+    }
     has(hEditAuto, 'data-colab-cap-edit="1"');
     has(hEditAuto, "自动探测（推荐）");
     has(hEditAuto, "安全并发上限（1–16）", "自动模式应联动输入框标题为安全并发上限");
@@ -2589,12 +2606,13 @@ module.exports = function register(ctx) {
     const policyCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
     ok(JSON.stringify(policyCall?.[1]) === JSON.stringify({pack_policy:"same_user"}), "单改拼卡策略只提交对应字段");
     const racks = run(C, `colabRacksSec({pool_id:"colab:boss", is_owner:true}, [{
-      id:"vm", host:null, wc:{state:"busy", host_id:"vm", accel:"A100", slots:[
+      id:"vm", host:null, wc:{state:"busy", host_id:"vm", accel:"A100", draining:true, card_deadline:${now}+60, slots:[
         {project:"proj-a",job_name:"first",jobs_name:"a.txt",attempt_id:"slot-a",state:"running",used_vram_gb:2.5,progress:[4,7]},
         {project:"proj-b",job_name:"second",jobs_name:"b.txt",attempt_id:"slot-b",state:"start_pending",vram_gb:6},
         {state:"running",vram_gb:3}
       ]}}], ${now})`);
     clean(racks, "同卡多任务");
+    has(racks, "临期排空 · 不再接单");
     for (const label of ["proj-a/first", "proj-b/second", "4/7", "2.5 GiB", "预留 6.0 GiB", "启动中", "其他成员任务"]) has(racks, label);
     ok((racks.match(/class="colab-slot"/g) || []).length === 3, "多槽应逐行展示");
     ok(!racks.includes('data-cp-act="release"'), "共享实例不显示整机释卡入口");
@@ -2611,6 +2629,9 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 15));
     const hMemDrw = el(CM, "drwp").innerHTML;
     clean(hMemDrw, "#1211 普通成员只读并发抽屉");
+    has(hMemDrw, "低余额保护线（CU）");
+    has(hMemDrw, "成员 CU 上限（CU）");
+    ok(!/data-cedf="(min_balance_cu|member_cu_limit)"/.test(hMemDrw), "成员只读预算限制");
     ok(!hMemDrw.includes('data-cedf="pack_policy"'), "成员只能查看拼卡策略");
     has(hMemDrw, 'data-colab-cap-ro="1"', "普通成员应只读展示并发摘要");
     ok(!hMemDrw.includes('data-ced="cap-mode"') && !hMemDrw.includes('data-cedf="max_concurrent"'),

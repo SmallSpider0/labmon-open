@@ -11,12 +11,12 @@ from .. import store as DB
 from .. import util
 
 from .model import (
-    INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, USER_ID_RE,
+    POOL_CU_LIMITS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, DEFAULT_IDLE_RELEASE_S, DEFAULT_TIMEOUT_MIN, USER_ID_RE,
     _ACCEL_CANON, _UNSET_BAL, _canonical_user, _cu_grant_tol, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _norm_colab_grab, _provider_row, _sync_pstate_drive_views, _write_provider_state_in_tx, colab_pool_id,
     normalize_drive_summary,
 )
-from .pools import _ensure_pool_row_in_tx, ensure_migrated
+from .pools import _member_fairness, _ensure_pool_row_in_tx, ensure_migrated
 
 
 def _overlap_s(a0: float, a1: float, b0: float, b1: float) -> float:
@@ -600,7 +600,7 @@ def _merge_provider_metrics(
     allow_clock_reset_metrics = bool(not explicit_updated and now < float(cur_m_t or 0.0) and ("balance" in src))
     skip_stale_metrics = bool((explicit_updated and (is_older_sample or is_older_metrics)) or (is_older_metrics and not allow_clock_reset_metrics))
     for k, v in src.items():
-        if k in ("grab", "member_weights", "balance", "balance_hwm", "balance_updated", "updated", "metrics_updated"):
+        if k in (*POOL_CU_LIMITS, "grab", "member_weights", "balance", "balance_hwm", "balance_updated", "updated", "metrics_updated"):
             continue
         if skip_stale_metrics and k in ("rate", "active", "active_at"):
             continue
@@ -1189,6 +1189,16 @@ def _job_max_cu(hints: Mapping[str, Any] | None) -> float | None:
     return None
 
 
+def available_cu(ps, balance, reserved, used):
+    """可供单个成员使用的预算。任一侧未知或不限时只看另一侧。"""
+    remaining = []
+    if balance is not None:
+        remaining.append(balance - reserved - (ps.get("min_balance_cu") or 0))
+    if ps.get("member_cu_limit"):
+        remaining.append(ps["member_cu_limit"] - used)
+    return max(0.0, min(remaining)) if remaining else None
+
+
 def _reserve_cu_check_in_conn(
     conn: sqlite3.Connection,
     pid: str,
@@ -1198,15 +1208,28 @@ def _reserve_cu_check_in_conn(
     grab: Mapping[str, Any] | None = None,
     exclude_attempt_id: str | None = None,
     exclude_task_ids: set[str] | frozenset[str] = frozenset(),
+    submitted_by: str = "",
+    ps: Mapping[str, Any] | None = None,
+    used_cu: float | None = None,
     balance_cu: Any = _UNSET_BAL,
     reserved_cu: float | None = None,
     lease_id: str | None = None,
     held_cu: float = 0.0,
 ) -> tuple[bool, float, str]:
     """分配/绑定/抢卡前做并发 CU 余额预留防超订（支持候选筛选单次预取防 N+1 查询，#1171 / P1-08 / P2-02）。"""
-    if max_cu is None or max_cu <= 0.0:
+    if ps is None:
+        prow = _provider_row(conn, pid)
+        ps = _json_loads_dict(prow[0]) if prow else {}
+    limit = ps.get("member_cu_limit")
+    if limit and submitted_by:
+        if used_cu is None:
+            used_cu = _member_fairness(conn, pid, now, [submitted_by], ps)["member_cu_7d"][submitted_by]
+        if used_cu >= limit:
+            return False, 0.0, f"成员 CU 上限已达（近 7 天已用 {used_cu:g}，上限 {limit:g} CU）"
+    floor = ps.get("min_balance_cu") or 0.0
+    if not max_cu and not floor:
         return True, 0.0, ""
-    need = round(float(max_cu), 4)
+    need = round(float(max_cu or 0), 4)
     if lease_id:
         row = conn.execute("SELECT meta_json FROM colab_leases WHERE pool_id=? AND lease_id=? "
                            "AND state='active' AND (expires_at IS NULL OR expires_at>?)", (pid, lease_id, now)).fetchone()
@@ -1214,7 +1237,7 @@ def _reserve_cu_check_in_conn(
             return False, 0.0, "原物理租约已失效"
         held_cu = float(_json_loads_dict(row[0]).get("reserved_cu") or 0.0)
     need = round(max(0.0, need - held_cu), 4)
-    bal = _pool_balance_cu_in_conn(conn, pid) if balance_cu is _UNSET_BAL else balance_cu
+    bal = _pool_balance_cu_in_conn(conn, pid, ps=ps) if balance_cu is _UNSET_BAL else balance_cu
     if bal is not None:
         reserved = (
             float(reserved_cu)
@@ -1222,6 +1245,9 @@ def _reserve_cu_check_in_conn(
             else _reserved_cu_in_conn(conn, pid, now, grab=grab, exclude_attempt_id=exclude_attempt_id, exclude_task_ids=exclude_task_ids)
         )
         avail = max(0.0, float(bal) - reserved)
+        if floor and round(bal - reserved - need, 6) < floor:
+            return False, 0.0, (f"触及低余额保护线（余额 {bal:g}，已预留 {reserved:g}，"
+                                f"新增预留 {need:g}，保护线 {floor:g} CU）")
         if avail + 1e-6 < need:
             return False, 0.0, f"Colab 池 {pid} 可用 CU 余额不足（可用 {avail:.2f} < 需预留 {need:.2f}，池余额 {float(bal):.2f}，已并发预留 {reserved:.2f}）"
     return True, need, ""

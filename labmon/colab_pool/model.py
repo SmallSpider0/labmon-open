@@ -517,6 +517,9 @@ def _nonneg_int(val: object, label: str) -> int:
     return int(val)
 
 
+POOL_CU_LIMITS = ("min_balance_cu", "member_cu_limit")
+
+
 def _finite_float(val: object, label: str, *, lo: float | None = None, hi: float | None = None, allow_none: bool = True) -> float | None:
     if val is None:
         if allow_none:
