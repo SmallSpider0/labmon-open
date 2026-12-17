@@ -1,4 +1,5 @@
 """Colab CLI 回溯、错误摘要、版本检测与幂等重试的离线回归。"""
+import sys
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -104,11 +105,12 @@ class ColabCliVersionTest(SmallTest):
 
             env_a = root / "env_a"
             env_b = root / "env_b"
+            cur_xy = f"{sys.version_info.major}.{sys.version_info.minor}"
             for env, ver in ((env_a, "0.8.2"), (env_b, "0.7.8")):
                 (env / "bin").mkdir(parents=True)
                 (env / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
                 (env / "bin" / "python3").symlink_to(base_py)
-                meta = env / "lib" / "python3.11" / "site-packages" / f"google_colab_cli-{ver}.dist-info" / "METADATA"
+                meta = env / "lib" / f"python{cur_xy}" / "site-packages" / f"google_colab_cli-{ver}.dist-info" / "METADATA"
                 meta.parent.mkdir(parents=True)
                 meta.write_text(f"Name: google-colab-cli\nVersion: {ver}\n", encoding="utf-8")
 
@@ -185,10 +187,11 @@ class ColabCliVersionTest(SmallTest):
             dup.write_text("Name: google-colab-cli\nVersion: 0.7.9\n", encoding="utf-8")
             self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), (None, None))
 
-            # 6) 同前缀但不同 Python 版本（进程 3.11 vs 入口 3.13 无 dist-info）绝不回退读进程 importlib.metadata
-            py313 = pref / "bin" / "python3.13"
-            py313.write_text("", encoding="utf-8")
-            cli.write_text(f"#!{py313}\n", encoding="utf-8")
+            # 6) 同前缀但不同 Python 版本（进程 cur_xy vs 入口 other_xy 无 dist-info）绝不回退读进程 importlib.metadata
+            other_xy = f"3.{max(13, sys.version_info.minor + 1)}"
+            py_other = pref / "bin" / f"python{other_xy}"
+            py_other.write_text("", encoding="utf-8")
+            cli.write_text(f"#!{py_other}\n", encoding="utf-8")
             with mock.patch.object(CC.sys, "prefix", str(pref)), \
                  mock.patch.object(CC.importlib.metadata, "version", return_value="0.7.5"):
                 self.assertEqual(CC.probe_colab_cli_version(str(cli), allow_exec=False), (None, None))
