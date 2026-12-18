@@ -1253,7 +1253,34 @@ function poolMaxCardTotalMb(p, hostsById) {
   }
   return best;
 }
-// 紧凑 3 行实时资源水位条（显存 / CPU / 内存，无冗余悬停；算力及保活状态放标题栏轻标，#1153）
+/**
+ * 通用「实时资源水位」卡片外壳（共有池 3 行、共享主机 4 行含本地盘、Colab 池 3 行+底部 CU 摘要共用唯一实现）。
+ * @param {{title?: string, rightHtml?: string, rows?: Array<{label: string, barHtml?: string, valHtml?: string, valCls?: string, msgHtml?: string, tipText?: string}>, footerHtml?: string, emptyText?: string}} [opts]
+ */
+function resWaterBox({title = "实时资源水位", rightHtml = "", rows = [], footerHtml = "", emptyText = "当前无在线主机资源水位"} = {}) {
+  if (!rows.length && !rightHtml && !footerHtml) {
+    return `<div class="pool-res-box"><div class="sm mut">${esc(emptyText)}</div></div>`;
+  }
+  const rowHtml = rows.map(r => {
+    const tAttr = r.tipText ? ` ${tip(r.tipText)}` : "";
+    if (r.msgHtml) {
+      return `<div class="pres-row pres-row-msg"${tAttr}><span class="pres-lbl">${esc(r.label)}</span>${r.msgHtml}</div>`;
+    }
+    const vCls = r.valCls ? ` ${r.valCls}` : "";
+    return `<div class="pres-row"${tAttr}><span class="pres-lbl">${esc(r.label)}</span>${r.barHtml || ""}<span class="pres-val${vCls}">${r.valHtml || ""}</span></div>`;
+  }).join("");
+  return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">${esc(title)}</span>${rightHtml ? `<span class="sp"></span>${rightHtml}` : ""}</div><div class="pres-rows">${rowHtml}</div>${footerHtml}</div>`;
+}
+/**
+ * 通用算力池详情折叠区外壳（共有池机架明细与 Colab 池折叠区共用唯一实现）。
+ * @param {{cls?: string, attrs?: string, open?: boolean, title: string, metaHtml?: string, badgeHtml?: string, rightHtml?: string, hintText?: string, bodyCls?: string, bodyHtml?: string}} cfg
+ */
+function poolFoldSec({cls = "", attrs = "", open = false, title, metaHtml = "", badgeHtml = "", rightHtml = "", hintText = "展开/收起", bodyCls = "pool-racks-body", bodyHtml = ""}) {
+  const c = cls ? ` ${cls}` : "";
+  const hint = hintText ? `<span class="pool-fold-hint sm mut nw">${esc(hintText)}</span>` : "";
+  return `<details class="dfold pool-racks-fold${c}"${attrs}${open ? " open" : ""}><summary><b>${esc(title)}</b>${metaHtml}${badgeHtml}<span class="sp"></span>${rightHtml}${hint}</summary><div class="${bodyCls}">${bodyHtml}</div></details>`;
+}
+// 紧凑实时资源水位条（显存 / CPU / 内存；共享主机附带本地盘第 4 行；算力及保活状态放标题栏轻标，#1153）
 function poolCompactResBars(p, wd) {
   const {totGpus, mpsGpus, U, uAvg, vramTotMb, vramUsedMb, vramByProj, vramOtherMb, vramExtMb,
     cpuTot, cpuUsed, cpuUnknownTot, hasCpuUsed, cpuOtherN, cpuOtherBarCores, cpuSys, cpuByProj, memAll} = wd;
@@ -1275,9 +1302,9 @@ function poolCompactResBars(p, wd) {
     if (vramTotMb > 0) {
       const vp = pct(vramUsedMb, vramTotMb) ?? 0;
       const vSegs = poolVramSegs(vramTotMb, vramByProj, vramOtherMb, vramExtMb, false, segColor);
-      rows.push(`<div class="pres-row"><span class="pres-lbl">显存</span>${segBar(vSegs, {cls: "bar pres-bar"})}<span class="pres-val num${tone(vp)}">${mb2g(vramUsedMb)}/${mb2g(vramTotMb)}G<b>${vp}%</b></span></div>`);
+      rows.push({label: "显存", barHtml: segBar(vSegs, {cls: "bar pres-bar"}), valCls: `num${tone(vp)}`, valHtml: `${mb2g(vramUsedMb)}/${mb2g(vramTotMb)}G<b>${vp}%</b>`});
     } else {
-      rows.push(`<div class="pres-row"><span class="pres-lbl">显存</span><div class="bar pres-bar empty-bar"></div><span class="pres-val sm mut">暂无数据</span></div>`);
+      rows.push({label: "显存", barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut", valHtml: "暂无数据"});
     }
   }
   if (cpuTot > 0) {
@@ -1286,15 +1313,15 @@ function poolCompactResBars(p, wd) {
     const valHtml = hasCpuUsed
       ? `${g1(cpuUsed)}/${g1(cpuTot)}核<b>${cp}%</b>`
       : `共 ${g1(cpuTot)} 核`;
-    rows.push(`<div class="pres-row"><span class="pres-lbl">CPU</span>${segBar(cSegs, {cls: hasCpuUsed ? "bar pres-bar" : "bar pres-bar empty-bar"})}<span class="pres-val num${tone(cp)}">${valHtml}</span></div>`);
+    rows.push({label: "CPU", barHtml: segBar(cSegs, {cls: hasCpuUsed ? "bar pres-bar" : "bar pres-bar empty-bar"}), valCls: `num${tone(cp)}`, valHtml});
   } else if (wd.onlineN > 0) {
-    rows.push(`<div class="pres-row"><span class="pres-lbl">CPU</span><div class="bar pres-bar empty-bar"></div><span class="pres-val sm mut">暂无 CPU 数据</span></div>`);
+    rows.push({label: "CPU", barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut", valHtml: "暂无 CPU 数据"});
   }
   if (memAll.lim > 0) {
     const mp = pct(memAll.used, memAll.lim) ?? 0;
-    rows.push(`<div class="pres-row"><span class="pres-lbl">内存</span>${segBar(poolMemSegs(memAll, false, segColor), {cls: "bar pres-bar"})}<span class="pres-val num${tone(mp)}">${g1(memAll.used)}/${g1(memAll.lim)}G<b>${mp}%</b></span></div>`);
+    rows.push({label: "内存", barHtml: segBar(poolMemSegs(memAll, false, segColor), {cls: "bar pres-bar"}), valCls: `num${tone(mp)}`, valHtml: `${g1(memAll.used)}/${g1(memAll.lim)}G<b>${mp}%</b>`});
   } else if (wd.onlineN > 0) {
-    rows.push(`<div class="pres-row"><span class="pres-lbl">内存</span><div class="bar pres-bar empty-bar"></div><span class="pres-val sm mut">暂无内存数据</span></div>`);
+    rows.push({label: "内存", barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut", valHtml: "暂无内存数据"});
   }
   const disk = p.sharedHost?.work_disk;
   if (disk?.total > 0) {
@@ -1313,17 +1340,14 @@ function poolCompactResBars(p, wd) {
     const dTipParts = [`本地盘：已用 ${GB(usedB)} / ${GB(totB)} GiB（${dp}%），剩余 ${GB(freeB)} GiB`];
     if (disk.stop_gb > 0) dTipParts.push(`低于 ${disk.stop_gb} GiB 暂停放新任务`);
     else if (disk.warn_gb > 0) dTipParts.push(`低于 ${disk.warn_gb} GiB 告警`);
-    rows.push(`<div class="pres-row" ${tip(dTipParts.join(" · "))}><span class="pres-lbl">本地盘</span>${segBar(poolClipSegs(dSegs), {cls: "bar pres-bar"})}<span class="pres-val num${dTone}">${GB(usedB)}/${GB(totB)}G<b>${dp}%</b></span></div>`);
+    rows.push({label: "本地盘", barHtml: segBar(poolClipSegs(dSegs), {cls: "bar pres-bar"}), valCls: `num${dTone}`, valHtml: `${GB(usedB)}/${GB(totB)}G<b>${dp}%</b>`, tipText: dTipParts.join(" · ")});
   }
-  if (!rows.length && !utilChip) {
-    return `<div class="pool-res-box"><div class="sm mut">当前无在线主机资源水位</div></div>`;
-  }
-  return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">实时资源水位</span>${utilChip ? `<span class="sp"></span>${utilChip}` : ""}</div><div class="pres-rows">${rows.join("")}</div></div>`;
+  return resWaterBox({rightHtml: utilChip, rows});
 }
 
 // 算力池历史用量趋势 SVG 图表与面板（#1153）：4 维实测曲线（空桶断线）+ 管理员/普通用户双视角堆叠占用图
 function poolHistTickFmt(t, range) {
-  return range === "7d" ? tsMD(t) : tsHM(t);
+  return range === "24h" ? tsHM(t) : tsMD(t);
 }
 function poolHistRangeTip(t0, bucketS, range, endCap = null) {
   const rawEnd = t0 + bucketS;
@@ -1344,12 +1368,14 @@ function poolHistNiceMax(v, minTop = 1) {
   const step = norm <= 1.2 ? 1.2 : norm <= 1.5 ? 1.5 : norm <= 2 ? 2 : norm <= 3 ? 3 : norm <= 5 ? 5 : norm <= 8 ? 8 : 10;
   return Math.ceil(step * mag);
 }
-function poolHistCovText(covered, total, range) {
-  const stepTxt = range === "7d" ? "每小时记录" : "每 10 分钟记录";
+function poolHistCovText(covered, total, range, opts = null) {
+  const steps = opts?.steps || null;
+  const stepTxt = steps?.[range] || (range === "7d" ? "每小时记录" : "每 10 分钟记录");
+  const showPct = opts?.showPct !== false;
   const n = Math.max(0, Number(total) || 0), cov = Math.max(0, Math.min(n, Number(covered) || 0));
-  if (!n) return "暂缺历史记录";
-  if (cov >= n) return stepTxt;
-  if (cov <= 0) return `${stepTxt} · 暂缺数据`;
+  if (!n) return opts?.emptyText || "暂缺历史记录";
+  if (cov <= 0) return `${stepTxt} · ${opts?.noDataText || "暂缺数据"}`;
+  if (!showPct || cov >= n) return stepTxt;
   const miss = n - cov;
   const pctV = Math.floor(100 * cov / n);
   return `${stepTxt} · 数据覆盖 ${pctV}%（缺 ${miss} 个时段）`;
@@ -2351,8 +2377,14 @@ function poolQueueText(p) {
     q.aid ? `借来的卡 ${q.aid.n} 台认领 ${q.aid.rows} 行` : "", q.backlog ? `积压 ${q.backlog} 行` : ""].filter(Boolean).join("；");
 }
 function poolDetails(p, hostsById, racksRaw, candHtml) {
-  const rfKey = `racks:${p.id}`, rfOpen = poolRacksIsOpen(p.id) ? " open" : "";
-  const racksHtml = `<details class="dfold pool-racks-fold" data-pfold="${esc(rfKey)}"${rfOpen}><summary><b>各主机与每张卡明细</b><span class="sm mut num">在线 ${p.online}/${p.total} 台 · 共 ${p.gpus} 卡 · 空 ${p.free_gpus} 卡</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary><div class="pool-racks-body">${racksRaw}</div></details>`;
+  const rfKey = `racks:${p.id}`;
+  const racksHtml = poolFoldSec({
+    attrs: ` data-pfold="${esc(rfKey)}"`,
+    open: poolRacksIsOpen(p.id),
+    title: "各主机与每张卡明细",
+    metaHtml: `<span class="sm mut num">在线 ${p.online}/${p.total} 台 · 共 ${p.gpus} 卡 · 空 ${p.free_gpus} 卡</span>`,
+    bodyHtml: racksRaw,
+  });
   const q = p.queue || {};
   const pqv = poolQueueView(p);
   if (pqv.needSync) syncPoolQueueMore(p.id);
