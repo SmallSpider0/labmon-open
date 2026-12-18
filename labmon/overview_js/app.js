@@ -211,7 +211,8 @@ function render(how) {
   const sideChanged = sideHtml !== SIDE_LAST;
   if (sideChanged) document.getElementById("side").innerHTML = SIDE_LAST = sideHtml;
   drawNav(r, nm);
-  const topChanged = setTop(topbar(r));
+  const colab = r.kind === "colab" ? colabPageModel() : null;
+  const topChanged = setTop(topbar(r, colab));
   if (sideChanged || topChanged) tipCheck();            // 侧边栏、顶栏实际重画后：悬停着的元素没了就收起提示
   document.title = (r.kind === "home" ? "调度总览" : (document.querySelector(".bar-top h1")?.textContent || TOP_TITLE)) + " · labmon";
   setIcon(nm.alN + nm.flN + nm.dkN + (nm.cbN || 0) + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
@@ -240,7 +241,7 @@ function render(how) {
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; frames.hidden = true; TLH = null;
-  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage() : r.kind === "disk" ? diskPage() : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
+  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage() : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home());
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;

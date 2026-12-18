@@ -3257,25 +3257,27 @@ function colabEmptyGuide(pid, shellPool = null) {
 }
 
 /**
- * 真实池列表末尾的虚线卡。仅未激活的个人池可展开接入步骤。
+ * 「我的池」直接展示接入步骤，「全部」可展开步骤，其余情况展示邀请说明。
+ * @param {"invite"|"empty"|"mine"|"connect"} mode
  * @param {any} shellPool
  */
-function colabMultiPoolGhostCard(shellPool) {
-  if (!shellPool) return `<aside class="card colab-multi-ghost">
+function colabMultiPoolGhostCard(shellPool, mode) {
+  if (mode === "invite" || mode === "empty") return `<aside class="card colab-multi-ghost">
     <div class="colab-ghost-row">
-      ${icon("cloud")}<b>支持多 Colab 池并列使用</b>
-      <span class="sm mut">其他成员在池设置里邀请你的账号后，接受邀请就会并列显示在这里</span>
+      ${icon("cloud")}<b>${mode === "empty" ? "暂未加入他人共享的 Colab 池" : "支持多 Colab 池并列使用"}</b>
+      <span class="sm mut">其他成员在池设置里邀请你的账号后，接受邀请就会显示在这里</span>
     </div>
   </aside>`;
-  const pid = shellPool.pool_id || `colab:${shellPool.owner || ME?.name || "me"}`;
-  const open = !!COLAB_SHELL_GUIDE_OPEN;
+  const pid = shellPool?.pool_id || `colab:${shellPool?.owner || ME?.name || "me"}`;
+  const fixed = mode === "mine";
+  const open = fixed || COLAB_SHELL_GUIDE_OPEN;
   const own = open ? colabOwnerSteps(pid, shellPool, {isEmptyGuide: true}) : null;
   return `<section class="card colab-multi-ghost">
-    <button type="button" class="colab-ghost-row" data-cp-act="shell-guide-toggle" aria-expanded="${open}">
+    ${fixed ? '<div class="colab-ghost-row"><b>接入我的 Colab 池</b></div>' : `<button type="button" class="colab-ghost-row" data-cp-act="shell-guide-toggle" aria-expanded="${open}">
       ${icon("plus")}<b>接入我的 Colab 池</b>
       <span class="sm mut">每人可独立接入自己的 Colab 账号，也可同时加入多个共享池并列使用</span>
       <span class="colab-role-act">${open ? "收起步骤 ▴" : "展开接入步骤 ▾"}</span>
-    </button>
+    </button>`}
     ${own ? `<div class="colab-ghost-body" data-colab-shell-steps="${esc(pid)}">${colabRenderSteps(own.steps)}</div>` : ""}
   </section>`;
 }
@@ -3931,41 +3933,44 @@ function colabPoolCard(p, hostsById, now) {
   </div>`;
 }
 
-/** 顶层一级页 #/colab（顶部展示待接受邀请；零池清晰分流；已入池时屏蔽未激活空壳个人池并在底部展示多池引导卡；多池复用 .pool-multi-bar 汇总条与池锚点）。 */
-function colabPage() {
-  colabHistClear();
-  if (LIVE && ME?.name) colabEnsureLive(false);
-  const pools = colabPoolsList();
-  const now = D.generated || Date.now() / 1000;
+// 顶栏计数与池卡共用同一份已激活池列表，按池主身份分组。
+function colabPageModel() {
   /** @type {Map<string, any>} */
   const hostsById = new Map();
-  for (const h of /** @type {any[]} */ (D.hosts || [])) hostsById.set(h.id, h);
-  const curDrw = route().drw;
+  for (const h of D.hosts || []) hostsById.set(h.id, h);
+  const realPools = [];
+  let shellPool = null;
+  for (const p of colabPoolsList()) {
+    if (colabIsUnactivatedShell(p, colabPoolLiveEntries(p, hostsById))) shellPool = p;
+    else realPools.push(p);
+  }
+  return {hostsById, realPools, shellPool, mine: realPools.filter(p => p.is_owner), sharedByOthers: realPools.filter(p => !p.is_owner)};
+}
+
+function colabPage(model = colabPageModel()) {
+  colabHistClear();
+  if (LIVE && ME?.name) colabEnsureLive(false);
+  const now = D.generated || Date.now() / 1000;
+  const {hostsById, shellPool, mine, sharedByOthers} = model;
+  const {tab = "all", drw: curDrw} = route();
+  const realPools = tab === "mine" ? mine : tab === "shared" ? sharedByOthers : model.realPools;
   const hideBgMsg = (curDrw?.k === "colabedit" && !!(CED?.note || CED?.err))
     || (curDrw?.k === "colabgrab" && !!(CGRAB?.note || CGRAB?.err));
   const msg = CMSG && !hideBgMsg ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
   const invSec = colabInvitationsSec();
   const oauthAdminSec = colabDriveOauthAdminBar();
-  /** @type {any[]} */
-  const realPools = [];
-  /** @type {any[]} */
-  const shellPools = [];
-  for (const p of pools) {
-    const liveEntries = colabPoolLiveEntries(p, hostsById);
-    if (colabIsUnactivatedShell(p, liveEntries)) shellPools.push(p);
-    else realPools.push(p);
-  }
-  const shellPool = shellPools[0] || null;
+  let s = msg + invSec + oauthAdminSec;
   if (!realPools.length) {
     colabGrabClockStop();
+    if (tab === "shared") return s + colabMultiPoolGhostCard(null, "empty");
+    if (tab === "mine") return s + colabMultiPoolGhostCard(shellPool, "mine");
     if (LIVE && ME?.account && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
       accLoad("googleEmail");
     }
     const owner = shellPool?.owner || ME?.name || "me";
     const pid = shellPool?.pool_id || `colab:${owner}`;
-    return msg + invSec + oauthAdminSec + colabEmptyGuide(pid, shellPool);
+    return s + colabEmptyGuide(pid, shellPool);
   }
-  let s = msg + invSec + oauthAdminSec;
   if (realPools.some(p => !!p?.is_owner && colabIsShared(p))) {
     s += pushRecommendBanner({
       scene: "colab_shared_owner",
@@ -3983,7 +3988,7 @@ function colabPage() {
     s += `<div class="pool-multi-bar sm num"><b>共 ${realPools.length} 个 Colab 池</b>${helpTip("colab_overview")}<span class="mut">·</span><span>活跃 <b>${totSlots}/${totMax}</b> 张</span><span class="mut">·</span><span>排队 <b>${totQ}</b></span><span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span><div class="pool-multi-jumps" aria-label="快速跳转到 Colab 池">${jumpBtns}</div></div>`;
   }
   for (const p of realPools) s += colabPoolCard(p, hostsById, now);
-  s += colabMultiPoolGhostCard(shellPool);
+  if (tab !== "mine") s += colabMultiPoolGhostCard(shellPool, tab === "all" && !mine.length ? "connect" : "invite");
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return s;
 }
