@@ -2905,9 +2905,7 @@ body.more-open { overflow: hidden; }
 }
 /* #1173 Colab 独立页与全站统一任务实时日志抽屉增量样式（复刻最新版 .card.pool-card 与 #/disk） */
 .colab-att-bar { margin: -2px 0 10px; }
-.colab-pool-card .pres-row { grid-template-columns: 36px minmax(0, 1fr) 128px; }
-.colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
-.colab-cu-strip { display: grid; grid-template-columns: 36px minmax(0, 1fr); align-items: baseline; gap: 8px; margin-top: 7px; padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent); min-width: 0; }
+.colab-cu-strip { display: grid; grid-template-columns: 38px minmax(0, 1fr); align-items: baseline; gap: 8px; margin-top: 7px; padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent); min-width: 0; }
 .colab-cu-val { color: var(--fg); font-weight: 550; overflow-wrap: anywhere; }
 .colab-cu-val.mut { color: var(--muted); font-weight: 400; }
 .colab-cu-val.bad { color: var(--bad); font-weight: 600; }
@@ -3259,8 +3257,6 @@ body.more-open { overflow: hidden; }
   .colab-role-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .colab-role-card { padding: 12px 14px; }
   .colab-guide-panel-hint { display: none; }
-  .colab-pool-card .pres-row { grid-template-columns: 36px minmax(44px, 1fr) 114px; gap: 6px; }
-  .colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
   .colab-solo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .colab-solo-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .colab-adv-num-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -3268,6 +3264,7 @@ body.more-open { overflow: hidden; }
   .colab-sync-btn { margin-left: 0; }
 }
 @media (max-width: 680px) {
+  .colab-cu-strip { grid-template-columns: 36px minmax(0, 1fr); gap: 6px; }
   .colab-pool-card .pm-row { grid-template-columns: minmax(96px, 1fr) auto; }
   .colab-pool-card .pm-stat { flex-wrap: wrap; white-space: normal; }
 }

@@ -1836,17 +1836,11 @@ function colabHistAct(act, pid, val) {
   render(false);
 }
 
-/**
- * Colab 池历史时间窗步长文案（待 #1366 的 poolHistCovText opts 扩展合入后统一收口）。
- * @param {number} covered
- * @param {number} total
- * @param {string} range
- */
-function colabHistCovText(covered, total, range) {
-  const stepTxt = range === "30d" ? "按日汇总" : range === "7d" ? "每 6 小时汇总" : "每小时汇总";
-  const n = Math.max(0, Number(total) || 0), cov = Math.max(0, Math.min(n, Number(covered) || 0));
-  return !n || cov <= 0 ? `${stepTxt} · 暂无记录` : stepTxt;
-}
+const COLAB_HIST_COV_OPTS = {
+  steps: {"24h": "每小时汇总", "7d": "每 6 小时汇总", "30d": "按日汇总"},
+  showPct: false,
+  noDataText: "暂无记录",
+};
 
 /**
  * Colab 池趋势图：多人成员占用堆叠/单成员独看（复用 sched.js 唯一 poolHistStackedChart，严守 #1162 SVG 双门禁）。
@@ -1876,7 +1870,7 @@ function colabHistUsageSvg(p, ser, st) {
     if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
     return {
       svg: `<div class="ph-empty sm mut">${rngLbl}暂无成员 CU 消耗记录</div>`,
-      foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(colabHistCovText(ser.covered_buckets, n, st.range))}</span></div>`,
+      foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(poolHistCovText(ser.covered_buckets, n, st.range, COLAB_HIST_COV_OPTS))}</span></div>`,
     };
   }
   if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
@@ -1886,7 +1880,7 @@ function colabHistUsageSvg(p, ser, st) {
     focus: st.focus,
     range: st.range,
     tipRange: st.range === "24h" ? "24h" : "7d",
-    tickFmt: (t, r) => poolHistTickFmt(t, r === "24h" ? "24h" : "7d"),
+    tickFmt: poolHistTickFmt,
     bucketS: Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600)),
     endCap: typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null,
     soloMinMax: 0.2,
@@ -1925,7 +1919,7 @@ function colabHistLineSvg(p, ser, st) {
   if (!validVals.length) {
     return {
       svg: `<div class="ph-empty sm mut">${rngLbl}暂无该维度记录</div>`,
-      foot: `<div class="ph-foot sm mut"><span class="ph-stat">${esc(colabHistCovText(ser.covered_buckets, n, st.range))}</span></div>`,
+      foot: `<div class="ph-foot sm mut"><span class="ph-stat">${esc(poolHistCovText(ser.covered_buckets, n, st.range, COLAB_HIST_COV_OPTS))}</span></div>`,
     };
   }
   const isPct = tab !== "cu", isBar = tab === "cu";
@@ -1949,7 +1943,7 @@ function colabHistLineSvg(p, ser, st) {
   const yLabels = yTicks.map(v => isPct ? `${v}%` : `${Number.isInteger(v) ? v : g1(v)} CU`);
   const gridHtml = yTicks.map(v => `<line x1="0" x2="${PW}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("");
   const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
-  const xLabels = [...new Set(xTickIdxs)].map(ix => poolHistTickFmt(tsArr[ix], st.range === "24h" ? "24h" : "7d"));
+  const xLabels = [...new Set(xTickIdxs)].map(ix => poolHistTickFmt(tsArr[ix], st.range));
   const grp = `ch:${p.pool_id}:${st.range}:${tab}`;
   const bucketS = Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600));
   const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
@@ -1974,7 +1968,7 @@ function colabHistLineSvg(p, ser, st) {
   } else if (tab === "vram" && sum.vram?.avg_pct != null) {
     footL = `均值 <b class="num">${g1(sum.vram.avg_pct)}%</b> · 峰值 <b class="num">${g1(sum.vram.peak_pct)}%</b>`;
   }
-  const foot = `<div class="ph-foot sm mut"><span class="ph-stat">${footL || "暂无汇总"}</span><span class="sp"></span><span class="ph-cov num">${esc(colabHistCovText(ser.covered_buckets, n, st.range))}</span></div>`;
+  const foot = `<div class="ph-foot sm mut"><span class="ph-stat">${footL || "暂无汇总"}</span><span class="sp"></span><span class="ph-cov num">${esc(poolHistCovText(ser.covered_buckets, n, st.range, COLAB_HIST_COV_OPTS))}</span></div>`;
   const svgHtml = `<svg class="ph-svg" viewBox="0 0 ${PW} ${PH}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(p.label)} 历史趋势">
     ${gridHtml}
     ${areaPaths.map(d => `<path d="${d}" fill="${stroke}" fill-opacity="0.16" stroke="none"/>`).join("")}
@@ -2258,11 +2252,7 @@ function colabCompactResBars(p, liveEntries, now) {
     ? `<button type="button" class="btn mini-btn colab-sync-btn" data-cp-act="sync-provider" data-cpid="${esc(p.pool_id)}"${canSync ? "" : " disabled"} ${tip("立即刷新 CU 余额与在线实例列表")}>${syncing ? "同步中…" : "立即同步"}</button>`
     : "";
   const rightHtml = `${utilChip}${p.updated ? `<span class="sm mut">同步于 ${esc(tsNear(p.updated))}</span>` : ""}${syncBtn}`;
-  const rowHtml = rows.map(r => r.msgHtml
-    ? `<div class="pres-row pres-row-msg"><span class="pres-lbl">${esc(r.label)}</span>${r.msgHtml}</div>`
-    : `<div class="pres-row"><span class="pres-lbl">${esc(r.label)}</span>${r.barHtml || ""}<span class="pres-val${r.valCls ? ` ${r.valCls}` : ""}">${r.valHtml || ""}</span></div>`
-  ).join("");
-  return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">实时资源水位</span><span class="sp"></span>${rightHtml}</div><div class="pres-rows">${rowHtml}</div>${cuStrip}</div>`;
+  return resWaterBox({rightHtml, rows, footerHtml: cuStrip});
 }
 
 /** 同卡各任务的日志与停单都按尝试编号定位，整机释卡只给单任务。
@@ -2516,10 +2506,13 @@ function colabRacksSec(p, liveEntries, now) {
     ? `<div class="pracks">${cards.join("")}</div>`
     : `<div class="empty">当前没有在线 Colab 实例；向 <code>${esc(p.pool_id)}</code> 提交任务后会自动按需申请并在空闲超时后释放。</div>`;
   const sumTxt = `在线 ${liveEntries.length} 台${(p.adoptable_sessions || []).length ? ` · 可收编 ${p.adoptable_sessions.length} 台` : ""}`;
-  return `<details class="dfold pool-racks-fold" data-cfold="${esc(fKey)}"${isOpen ? " open" : ""}>
-    <summary><b>在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut num">${esc(sumTxt)}</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary>
-    <div class="pool-racks-body">${body}</div>
-  </details>`;
+  return poolFoldSec({
+    attrs: ` data-cfold="${esc(fKey)}"`,
+    open: isOpen,
+    title: "在线 Colab 实例",
+    metaHtml: `${helpTip("colab_instances")}<span class="sm mut num">${esc(sumTxt)}</span>`,
+    bodyHtml: body,
+  });
 }
 
 /** @param {string} stage */
@@ -2562,10 +2555,15 @@ function colabCuFoldSec(p, now) {
   const sumNote = isOwner
     ? `${lots.length ? `${lots.length} 个有效批次` : "无批次"}${rows.length ? ` · 近期 ${rows.length} 笔` : ""}`
     : (rows.length ? `近期 ${rows.length} 笔` : "暂无扣费记录");
-  return `<details class="dfold pool-racks-fold colab-cu-fold" data-cfold="${esc(fKey)}"${isOpen ? " open" : ""}>
-    <summary><b>${titleTxt}</b><span class="sm mut num">${esc(sumNote)}</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary>
-    <div class="pool-racks-body colab-cu-body">${lotsHtml}${tblHtml}</div>
-  </details>`;
+  return poolFoldSec({
+    cls: "colab-cu-fold",
+    attrs: ` data-cfold="${esc(fKey)}"`,
+    open: isOpen,
+    title: titleTxt,
+    metaHtml: `<span class="sm mut num">${esc(sumNote)}</span>`,
+    bodyCls: "pool-racks-body colab-cu-body",
+    bodyHtml: `${lotsHtml}${tblHtml}`,
+  });
 }
 
 /** 空队列只复制池名和提交意图，成员上手指引另含安装与云盘步骤。

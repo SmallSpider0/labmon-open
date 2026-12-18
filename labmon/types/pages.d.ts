@@ -53,7 +53,10 @@ declare global {
   function otherProgSteps(j: any): [number, number] | null;
   function poolMemColor(name: string, idx?: number): string;
   function poolWeightBar(rows: Array<Record<string, any>>, gpus: number, opts?: {compact?: boolean; meName?: string; actionHtml?: string; id?: string; formulaTip?: string}): string;
+  function resWaterBox(opts?: {title?: string; rightHtml?: string; rows?: Array<{label: string; barHtml?: string; valHtml?: string; valCls?: string; msgHtml?: string; tipText?: string}>; footerHtml?: string; emptyText?: string}): string;
+  function poolFoldSec(cfg: {cls?: string; attrs?: string; open?: boolean; title: string; metaHtml?: string; badgeHtml?: string; rightHtml?: string; hintText?: string; bodyCls?: string; bodyHtml?: string}): string;
   function poolHistTickFmt(t: number, range: string): string;
+  function poolHistCovText(covered: number, total: number, range: string, opts?: {steps?: Record<string, string>; showPct?: boolean; emptyText?: string; noDataText?: string} | null): string;
   function poolHistNiceMax(v: number, floor?: number): number;
   function poolHistRangeTip(t: number, bucketS: number, range: string, endCap?: number | null): string;
   function poolHistChartHtml(yLabels: string[], xLabels: string[], svgHtml: string, overlayHtml?: string): string;
