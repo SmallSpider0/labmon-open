@@ -4143,12 +4143,76 @@ class PoolSeriesTest(SmallTest):
         for marker in ("private-run", "private-done", "secret", "Eve"):
             self.assertNotIn(marker, json.dumps(out))
 
+    def test_shared_board_stats_and_live_permissions(self):
+        from labmon import overview as O
+        from tests.test_public_standalone_weights import _seed_env
+        root, sd = self._setup_pool_env()
+        boss, alice, _ = _seed_env(root, pub_extra='users = ["*"]\nweight_pool = "p1"\n')
+        cfg = next(h for h in CF.all_hosts() if h["id"] == "pub-sa")
+        pm, now = CF.pools(), 1795200000.0
+        entry = O._host_entry(cfg, None, None, False, None, sd, now, pool_map=pm)
+        st = self._mk_snap(now)["hosts"][0]["status"]
+        st.update(running=[{"project": "p-bob", "name": "secret", "gpus": ["G1-0"], "t0": now - 60}],
+                  waiting=[{"project": "p-alice", "name": "mine", "gpu_n": 1}],
+                  share={"use": {}, "cuse": {"p-alice": 3, "p-bob": 7}, "half_life_h": 24})
+        entry.update(worker_up=True, status=st)
+        board = entry["shared_board"] = P.shared_board(cfg, entry, now, pool_map=pm)
+        for key in ("member_weights", "weight_pool", "weight_pool_label"):
+            self.assertEqual(board[key], entry[key])
+        totals = {"p-bob": {"pub-sa": {"gpu_h": 4, "cpu_h": 6}, "private": {"gpu_h": 90, "cpu_h": 99}}}
+        P.attach_member_usage({"pools": [board]}, totals, [("pub-sa", "p-bob", 2), ("private", "p-bob", 800)])
+        snap = {"generated": now, "hosts": [entry], "projects": [], "regs": [], "colors": {}, "notices": [], "wake": []}
+        adm = U.view(boss, snap)["hosts"][0]["shared_board"]
+        self.assertIn("p-bob", json.dumps(adm))
+        clean = U.view(alice, snap, lite=True)["hosts"][0]["shared_board"]
+        rows = {r["name"]: r for r in clean["user_stats"]}
+        self.assertEqual((rows["Alice"]["queued"], rows["Alice"]["weight"]), (1, 2))
+        other = rows["Bob"]
+        self.assertEqual((other["gpus"], other["gpu_h"], other["cpu_h"], other["avg_wait_s"]), (1, 4, 6, 120))
+        self.assertEqual((other["used_pct"], other["deserved_pct"], other["cuse_sum"], other["crank"]), (70, 20, 10, 2))
+        self.assertEqual(clean["weight_pool_label"], "演示共有池")
+        self.assertFalse({"user", "pk", "admin", "projects"} & other.keys())
+        for marker in ("p-bob", "secret", "member_weights", "private"):
+            self.assertNotIn(marker, json.dumps(clean))
+        self.assertEqual(board, adm)
+        st["share"]["pool"] = "p1"
+        self.assertFalse(any("puse" in row for row in P.shared_board(cfg, entry, now)["user_stats"]))
+        CF.edit_host("pub-sa", {"users": ["alice"]}, "收窄名单")
+        visible = U.view(alice, snap)["hosts"][0]["shared_board"]["user_stats"]
+        self.assertEqual([r["name"] for r in visible], ["Alice"])
+        CF.edit_host("pub-sa", {"users": None}, "撤权")
+        lane = U.Access({"p-alice"}, set(), {"pub-sa"})
+        self.assertNotIn("shared_board", U.view(alice, snap, lane)["hosts"][0])
+        self.assertIsNone(U.view_host_series(alice, snap, "pub-sa", lane, range_key="24h"))
+
+    def test_collect_shared_host_without_any_pool(self):
+        from labmon import overview as O
+        from tests.fixtures import fake_status
+        from tests.test_public_standalone_weights import _seed_env
+        root, _ = self._setup_pool_env()
+        _, alice, _ = _seed_env(root, with_pool=False, pub_extra='users = ["alice"]\n')
+        cfg = next(h for h in CF.active_hosts() if h["id"] == "pub-sa")
+        status = fake_status(host="pub-sa")
+        t = status["t"]
+        done = {"project": "p-alice", "name": "done", "t0": t - 3600, "t1": t, "min": 60, "cards": 1, "cores_mean": 2, "wait": 2, "rc": "0"}
+        got = {"pub-sa": ({"status": status, "usage": [done]}, None)}
+        gathered = ({"pub-sa": cfg}, {}, {"ok": True, "since": None}, got)
+        with mock.patch.object(O, "_gather_hosts", return_value=gathered):
+            snap = O.collect([{"id": "p-alice"}], use_ssh=False, write_html=False)
+        self.assertIsNone(snap["pool"])
+        self.assertTrue(snap["hosts"][0]["can_share"])
+        projected = U.view(alice, snap, lite=True)["hosts"][0]
+        self.assertNotIn("can_share", projected)
+        row, = projected["shared_board"]["user_stats"]
+        self.assertTrue(row["self"])
+        self.assertEqual((row["gpu_h"], row["cpu_h"], row["avg_wait_s"]), (1, 2, 120))
+
     def test_shared_host_board_and_range_access(self):
         from labmon import overview as O, caps as CP
         _, sd = self._setup_pool_env()
         now = 1795200000.0
         base = {"id": "node", "ssh": "root@192.0.2.10", "standalone": True, "worker_home": "/data/w"}
-        for attrs, visible in [({}, False), ({"users": ["alice"]}, False), ({"owner": "alice"}, False),
+        for attrs, visible in [({}, False), ({"users": ["alice"]}, True), ({"owner": "alice"}, False),
                                ({"users": ["*"]}, True), ({"users": ["alice", "bob"]}, True),
                                ({"owner": "alice", "users": ["bob"]}, True)]:
             cfg = {**base, **attrs}

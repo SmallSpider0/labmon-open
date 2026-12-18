@@ -34,7 +34,7 @@ from .config import (
     STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, PoolWeightUpdate, active_hosts, add_host,
     check_member_weights, check_user_root_prefix, edit_host, fmt_time, host_defaults, host_kind,
     host_member_weights, host_owner, host_platform, host_shared_users, host_ssh_key, host_transport,
-    host_allows_user, host_users, host_weight_pool, is_personal_host, is_public_standalone, parse_time, pools,
+    host_allows_user, host_users, host_weight_fields, host_weight_pool, is_personal_host, is_public_standalone, parse_time, pools,
     remove_host, server as server_conf, shell_path, user_hosts, weight_users,
 )
 from .state import snapshot
@@ -507,11 +507,14 @@ def _norm_weight_policy(
             raise U.Denied(400, str(e)) from e
     else:
         checked_mw = host_member_weights(existing, pm)
+    if not users and "member_weights" not in data:
+        return None, checked_mw or None, None
     filtered = {k: v for k, v in checked_mw.items() if k in allowed}
     return None, filtered or None, None
 
 
-def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | None = None) -> tuple[dict, PoolWeightUpdate | None]:
+def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | None = None,
+                 sharing_only: bool = False) -> tuple[dict, PoolWeightUpdate | None]:
     """校验并规范化外部主机字段（新增与修改共用），返回 (entry, pool_mw_update)。"""
     _reject_private_key_upload(data)
     is_admin = who.role == "admin"
@@ -520,12 +523,20 @@ def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | 
         if not HOST_ID_RE.fullmatch(hid) or hid in RESERVED_IDS:
             raise U.Denied(400, "主机 id 要由小写字母、数字、- 或 _ 组成（1–32 位，字母或数字开头，不能用保留词）")
 
-    tr, ssh, port, pk, sh, ssh_key = _norm_connection(data, existing, hid, is_admin)
     owner, users = _norm_owner_users(data, existing, who, is_admin)
     weight_pool, member_weights, pool_mw_update = _norm_weight_policy(data, existing, hid, owner, users, is_admin)
     if pool_mw_update is not None and (entry_kind != "lan" or not U.can_ops(who, entry_kind)):
         raise U.Denied(403, "仅内网管理员可修改共有算力池成员权重")
 
+    policy = {}
+    if "weight_pool" in data or "member_weights" in data or host_weight_pool(existing) or (existing or {}).get("member_weights"):
+        policy = {"weight_pool": weight_pool, "member_weights": member_weights}
+    if sharing_only and existing:
+        if users and not U.can_share_public_host(existing):
+            raise U.Denied(409, "这台主机不能开放给团队")
+        return {**existing, "users": users or None, **policy}, pool_mw_update
+
+    tr, ssh, port, pk, sh, ssh_key = _norm_connection(data, existing, hid, is_admin)
     label_in = data["label"] if "label" in data else (existing.get("label") if existing else hid)
     label = str(label_in or "").strip() or hid
     if len(label) > LABEL_MAX:
@@ -584,8 +595,7 @@ def _norm_fields(data: dict, who: U.Ident, *, entry_kind: str, existing: dict | 
         "mps_vram_gb": mps_vram_gb,
         "allow_shared_gpu": True if allow_shared_gpu else None,
         "allow_outside_root": True if allow_outside_root else None,
-        "weight_pool": weight_pool,
-        "member_weights": member_weights,
+        **policy,
     }, pool_mw_update
 
 
@@ -635,11 +645,7 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
             pm = pools()
         except ConfigError:
             pm = {}
-        wp = host_weight_pool(d)
-        wp_cfg = pm.get(wp) if wp else None
-        out["weight_pool"] = wp if wp_cfg else None
-        out["weight_pool_label"] = str(wp_cfg.get("label") or wp) if wp_cfg else None
-        out["member_weights"] = dict(host_member_weights(d, pm))
+        out.update(host_weight_fields(d, pm))
     if tr == "agent":
         out["agent"] = AG.host_runtime_view(d["id"])
     return out
@@ -702,7 +708,7 @@ def add_external(data: dict, who: U.Ident, *, entry_kind: str = "", base_url: st
         from . import overview as OV
         OV.sync_sched_now(_pool_sync_targets(pool_mw_update[0], exclude_id=hid), ssh_fn=ssh_fn)
     out = {
-        "host": _host_view(entry, key_info),
+        "host": _host_view(next(h for h in user_hosts() if h["id"] == hid), key_info),
         "pubkey": key_info["pubkey"] if key_info else None,
         "fingerprint": key_info["fingerprint"] if key_info else None,
         "auth_cmd": key_info["auth_cmd"] if key_info else None,
@@ -905,7 +911,10 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
     weights_changed = False
     with HOSTS_LOCK:
         old = U.need_external_host(who, hid)
-        new, pool_mw_update = _norm_fields(data, who, entry_kind=entry_kind, existing=old)
+        # 共享抽屉只写授权与权重，不重写连接参数或补发接入凭据。
+        sharing_keys = {"users", "member_weights", "weight_pool"}
+        sharing_only = is_public_standalone(old) and bool(data) and data.keys() <= sharing_keys | {"force_stop_revoked"}
+        new, pool_mw_update = _norm_fields(data, who, entry_kind=entry_kind, existing=old, sharing_only=sharing_only)
         old_ag = CP.host_caps(old).link == "agent"
         new_ag = new.get("transport") == "agent"
         old_managed = (not old_ag) and bool(old.get("ssh")) and host_ssh_key(old) == "managed"
@@ -924,12 +933,12 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
             or ((old.get("member_weights") or {}) != (new.get("member_weights") or {}))
         )
         key_info = None
-        if new_managed:
+        if new_managed and not sharing_only:
             try:
                 key_info = PF.ensure_ssh_key(new.get("owner"), hid)
             except PF.PlatformError as e:
                 raise U.Denied(409, str(e)) from e
-        updates = {k: v for k, v in new.items() if k != "id"}
+        updates = {k: v for k, v in new.items() if k != "id" and (not sharing_only or k in sharing_keys)}
         try:
             edit_host(hid, updates, f"{who.name} 修改了外部主机 {hid} 的配置", pool_update=pool_mw_update)
         except ConfigError as e:
@@ -946,7 +955,7 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
         if old_ag and not new_ag:
             AG.revoke_token(hid, who.name)
             AG.clear_host(hid)
-        elif new_ag and (not old_ag or owner_changed or AG.token_info(hid) is None):
+        elif new_ag and not sharing_only and (not old_ag or owner_changed or AG.token_info(hid) is None):
             # 切入 Agent 或变更归属时立即吊销旧令牌并颁发新令牌，防止旧持有人继续访问新主人配置
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
     revoked_summary = None
@@ -960,7 +969,7 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
             hid, revoked, who, force_stop=force_stop, snap=snap, ssh_fn=ssh_fn,
             sched_synced=sched_ok, sched_err=sched_err,
         )
-    if weights_changed or pool_mw_update is not None:
+    if weights_changed or (users_changed and is_public_standalone(new)) or pool_mw_update is not None:
         from . import overview as OV
         sync_list: list[dict] = [] if revoked else [saved_host]
         if pool_mw_update is not None:
@@ -997,7 +1006,7 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, entry_kind: str = "", b
         else:
             msg_parts.append(f"已撤回 {rev_names} 的共享{sync_tail}")
     out = {
-        "host": _host_view(new, key_info),
+        "host": _host_view(saved_host, key_info),
         "pubkey": key_info["pubkey"] if key_info else None,
         "fingerprint": key_info["fingerprint"] if key_info else None,
         "auth_cmd": key_info["auth_cmd"] if key_info else None,

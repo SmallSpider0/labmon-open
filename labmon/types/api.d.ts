@@ -23,7 +23,15 @@ interface HostDisplay {
   pool_id?: string | null;
   pool_label?: string | null;
   all_users?: boolean;
-  shared_board?: PoolItem["hosts"][number] & Partial<Omit<PoolItem, "online" | "hosts">>;
+  can_share?: boolean;
+  default_weight_pool?: string | null;
+  shared_board?: PoolItem["hosts"][number] & Partial<Omit<PoolItem, "online" | "hosts">> & {
+    weight_pool?: string | null;
+    weight_pool_label?: string | null;
+    custom_weights?: boolean;
+    all_users?: boolean;
+    member_count?: number;
+  };
   weight_pool?: string | null;
   weight_pool_label?: string | null;
   member_weights?: Readonly<Record<string, number>>;
@@ -84,6 +92,7 @@ interface PoolMemberUsage {
 }
 
 export interface PoolNamedUserStat extends PoolMemberUsage {
+  projects?: Readonly<Record<string, {running: number; queued: number}>>;
   self?: boolean;
   anon?: false;
   user: string;

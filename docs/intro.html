@@ -759,10 +759,10 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>算力池 <code>#/pool</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="共有池与共享主机按类型切换。点名称跳到对应看板，查看负载、历史曲线、排队和本池成员份额。">
-      <text class="pin" x="16" y="16">①</text><text class="t" x="40" y="16">共有池 2</text><text class="s" x="126" y="16">共享主机 3</text>
-      <path class="fit" d="M38 20h65"/><text class="s" x="220" y="16">东池　西池</text>
-      <circle cx="22" cy="32" r="4" fill="var(--run)"/><text class="s" x="34" y="36">东池　可立跑 2/4 卡　占卡 96% · 算力 68%</text>
+    <svg viewBox="0 0 328 164" role="img" aria-label="共享主机可添加或编辑。表中列出权重来源、本机竞争份额与累计用量。">
+      <text class="pin" x="16" y="16">①</text><text class="s" x="40" y="16">共有池 2</text><text class="t" x="120" y="16">共享主机 3</text>
+      <path class="fit" d="M118 20h72"/><text class="s" x="216" y="16">+ 添加共享主机</text>
+      <circle cx="22" cy="32" r="4" fill="var(--run)"/><text class="s" x="34" y="36">节点甲　可立跑 2/4 卡　占卡 96%</text><text class="s" x="278" y="36">编辑</text>
       <rect class="node" x="16" y="42" width="154" height="70" rx="5"/>
       <text class="pin" x="24" y="57">②</text><text x="42" y="56">成员顺位与水位</text>
       <rect class="band" x="26" y="65" width="134" height="7" rx="3"/><rect class="f-run2" x="26" y="65" width="82" height="7" rx="3"/><path class="cut" d="M96 62v13"/>
@@ -773,14 +773,14 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <path class="shade" d="M188 100V88l24 -12 22 7 24 -16 24 8 22 -11v36Z"/><path class="fit" d="M188 88l24 -12 22 7 24 -16 24 8 22 -11"/>
       <path class="cut" d="M188 63H304"/><text class="s" x="188" y="109">成员占卡 · 最多 4 卡</text>
       <rect class="f-oth2" x="16" y="120" width="298" height="34" rx="6"/>
-      <text class="pin" x="24" y="134">④</text><text class="s" x="44" y="134">公平份额　已用 / 应得　　 本池累计用量</text>
+      <text class="pin" x="24" y="134">④</text><text class="s" x="44" y="134">权重同步自东池 · 竞争账仅计本机</text>
       <text class="s" x="44" y="148">甲 第1位　30% / 50%　　 12 卡·时 / 48 核·时</text>
     </svg>
     <figcaption><ol>
-      <li>切换共有池与共享主机，点名称跳到对应看板。</li>
+      <li>点「+ 添加共享主机」选机器和成员，在「编辑」中收回共享。</li>
       <li>左侧看成员用量、显存、CPU 和内存。共享主机还显示本地盘。</li>
       <li>右侧切换近一天或七天的占用和利用率，点图例独看一人。</li>
-      <li>下方看排队。同池成员可查看各人的份额、平均等待与本池累计用量。</li>
+      <li>共享主机默认同步主共有池权重。份额、平均等待与累计用量只计本机。</li>
     </ol></figcaption>
   </figure>
 
@@ -1672,7 +1672,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>独立主机可限制 CPU、内存和显存。桌面程序占用显卡时会暂停向这张卡派新任务。</li>
         <li>原生 Windows 可以用 <code>install-worker-task.ps1</code> 常驻。Apple Silicon 上的 MPS 任务默认独占逻辑卡。</li>
         <li>本地工作盘默认剩余不到 20 GiB 时提醒，不到 10 GiB 时暂停接新。预览清理只针对缓存，保留项目目录。</li>
-        <li>个人机可共享给指定成员（机主优先）；公共固定机支持全组成员授权与按人权重（可锚定共有池双向联动），且本机历史用量独立统计。</li>
+        <li>个人机由机主分享给指定成员。公共固定机到「算力池 → 共享主机」开放给团队。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md">worker.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#原生-windows-worker-常驻计划任务不依赖-wsl2">deploy.md「原生 Windows Worker 常驻计划任务」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">workbench.md</a></p>
     </div></details>

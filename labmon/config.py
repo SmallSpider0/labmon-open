@@ -1615,6 +1615,33 @@ def host_weight_pool(h: Mapping[str, Any] | None) -> str | None:
     return wp.strip() if isinstance(wp, str) and wp.strip() else None
 
 
+def default_weight_pool(h: Mapping[str, Any], pool_map: Mapping | None = None) -> str | None:
+    """尚未开放且未选过权重来源的公共独立机，首次共享优先同步默认池。"""
+    if (not is_public_standalone(h) or not share_host(h) or host_users(h) or host_weight_pool(h)
+            or h.get("weight_local") or h.get("member_weights") is not None):
+        return None
+    pm = pools() if pool_map is None else pool_map
+    return POOL if POOL in pm else next(iter(pm), None)
+
+
+def _sharing_update(old: dict, updates: dict) -> dict:
+    """三条主机写入路径共用。仅未共享时需额外记住显式均分，避免再次开放时自动绑池。"""
+    if not {"users", "weight_pool", "member_weights"} & updates.keys():
+        return updates
+    new = {**old, **updates}
+    if not is_public_standalone(new):
+        return {**updates, "weight_local": None} if old.get("weight_local") else updates
+    explicit = "weight_pool" in updates or "member_weights" in updates
+    shared = bool(host_users(new))
+    if shared and not explicit and (wp := default_weight_pool({**new, "users": old.get("users")})):
+        return {**updates, "weight_pool": wp}
+    if not shared and not host_weight_pool(new) and not new.get("member_weights") and (explicit or host_users(old)):
+        return {**updates, "weight_local": True}
+    if old.get("weight_local") and (shared or explicit):
+        return {**updates, "weight_local": None}
+    return updates
+
+
 def host_member_weights(h: Mapping[str, Any] | None, pool_map: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, int | float]:
     """公共固定独立主机当前生效的按人成员权重 {账号: 权重}（唯一实现，#1260）：
     - 仅对 is_public_standalone(h) 生效，个人机与非独立机返回 {}；
@@ -1642,10 +1669,20 @@ def host_member_weights(h: Mapping[str, Any] | None, pool_map: Mapping[str, Mapp
         return {}
 
 
+def host_weight_fields(h: Mapping, pool_map: Mapping | None) -> dict:
+    """主机配置、快照与单机看板共用同一份生效权重及来源。"""
+    wp = host_weight_pool(h)
+    if pool_map is not None and wp not in pool_map:
+        wp = None
+    label = str(pool_map[wp].get("label") or wp) if wp and pool_map is not None else None
+    return {"weight_pool": wp, "weight_pool_label": label, "member_weights": host_member_weights(h, pool_map)}
+
+
 @_hosts_edit
-def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = False) -> str:
+def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = False, keep_standalone: bool = False) -> str:
     """「人员与账号」里改一个普通用户能用哪些主机（#167/#479/#481/#1260）：主机清单各 [[hosts]] 块的 users 里加上或去掉 name，只改动到的那几块的这一行
     （去空了删掉这一行）。hosts 里不在主机清单的报错。
+    - 人员页传 keep_standalone，防止旧名单覆盖共享主机页刚保存的授权。
     - 公共固定独立机配了 users = ["*"]（全组成员）时，单人分配与删号均保持 "*" 不变；
     - removing=False（常规公共主机分配）：禁止分配任何个人主机，且写回循环一律跳过 is_personal_host(rh)，撤权时同步清理该机本机 member_weights 中的对应账号；
     - removing=True（users.remove 删号清理）：清空 name 在所有主机（含他人共享个人机）中的 users 项，并同步清理公共固定机本机 member_weights 中的该账号。返回说明。"""
@@ -1669,7 +1706,7 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
         if not bid:
             continue
         rh = raw.get(bid, {})
-        if not removing and is_personal_host(rh):
+        if not removing and (is_personal_host(rh) or (keep_standalone and is_public_standalone(rh))):
             continue
         updates: dict = {}
         cur = [str(x) for x in rh.get("users") or []] if isinstance(rh.get("users"), list) else []
@@ -1696,6 +1733,7 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
                 mw_rm.append(bid)
         if not updates:
             continue
+        updates = _sharing_update(rh, updates)
         body = lines[s + 1:end]
         if "member_weights" in updates:
             body = _strip_host_subtable(body, "member_weights")
@@ -2398,6 +2436,7 @@ def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict
         body = lines[hs + 1:hend]
         if is_public_standalone(rh):
             upd["member_weights"] = host_member_weights(rh, pm) or None
+            upd = _sharing_update(rh, upd)
             body = _strip_host_subtable(body, "member_weights")
             if pcfg:
                 result = "沿用删除前生效的池权重" if upd["member_weights"] else "继续均分"
@@ -2965,7 +3004,7 @@ def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False, pool_update
         raise ConfigError(f"主机清单里已有主机 {hid}")
     if not allow_fleet_id and any(str(x.get("id")) == hid for x in (raw.get("fleet") or {}).get("servers") or []):
         raise ConfigError(f"主机 id {hid} 与组内服务器重名")
-    row = {k: v for k, v in entry.items() if v is not None}
+    row = {k: v for k, v in _sharing_update({}, entry).items() if v is not None}
     updated = _append_blocks(lines, "[[hosts]]", [row])
     p.parent.mkdir(parents=True, exist_ok=True)
     return _write_host(p, updated, hid, why, pool_update)
@@ -2980,6 +3019,9 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
         if bid != hid:
             continue
         body = lines[s + 1:end]
+        if {"users", "weight_pool", "member_weights"} & updates.keys():
+            old = next(h for h in _read_toml(p)["hosts"] if h.get("id") == hid)
+            updates = _sharing_update(old, updates)
         if "member_weights" in updates:
             body = _strip_host_subtable(body, "member_weights")
         block = _set_keys(body, updates, p)

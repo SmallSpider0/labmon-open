@@ -130,6 +130,7 @@ class HostConfig(_HostTraits, total=False):
     ssh_key: str
     known_hosts: str
     users: list[str]
+    weight_local: bool
     member_auto: bool
     member_restrict: bool
     platform: str
@@ -158,6 +159,7 @@ class HostDisplayFields(_HostTraits, total=False):
     host_kind: str
     shared_count: int
     shared_board: dict
+    can_share: bool
     pool_id: str
     pool_label: str
     pool_exclusive: bool

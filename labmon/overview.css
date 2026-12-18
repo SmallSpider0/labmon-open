@@ -1073,6 +1073,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pool-top { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); margin-bottom: 10px; min-width: 0; }
 .pool-top-hd { margin-bottom: 0; gap: 5px 8px; }
 .pool-top-hd > b, .pool-top-hd > code, .pool-top-hd > .badge, .pool-top-hd > .sm { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.pool-host-actions { display: inline-flex; flex: none; gap: 6px; margin-left: auto; white-space: nowrap; }
+.pool-bottom .card { min-width: 0; }
 .pool-top-u24 { color: var(--muted); text-wrap: balance; }
 .pool-top-u24 b { color: var(--fg); font-weight: 600; }
 .pool-top-sub { display: flex; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
@@ -2277,6 +2279,7 @@ body.more-open { overflow: hidden; }
 .upick-empty { font-size: 12px; color: var(--muted); padding: 6px 2px; }
 .ext-rev-box { border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, var(--card));
   border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.dft .ext-rev-box { max-height: 55vh; overflow: auto; }
 .ext-rev-box b { color: var(--fg); }
 .ext-rev-box .ext-rev-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 /* 统一表单网格与输入底座（#1109，与 .ain 协同供表单与浮窗复用） */

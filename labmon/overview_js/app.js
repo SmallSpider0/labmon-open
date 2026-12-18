@@ -291,6 +291,7 @@ function canOpenDrawer(r) {
   if (k === "kpi") return canOpenKpiDrawer(r.drw.id);
   if (k === "proj" || k === "arch" || k === "newproj" || k === "homecust" || k === "ext" || k === "host" || k === "help") return true;
   if (k === "announce") return canAnnounceManage();
+  if (k === "shared") return !!ME?.admin && canOps();
   if (k === "pool") return LIVE && !!ME?.admin;
   if (k === "srv") return !LIVE || ME?.admin ? !!(D.fleet && !D.fleet.error) : !!(D.fleet && !D.fleet.error && srvById(r.drw.id));
   if (k === "person") return (!LIVE || ME?.admin) && (!!(D.fleet && !D.fleet.error) || !!ME?.scopes.includes("admin"));
@@ -332,7 +333,7 @@ function drawer(r) {
   if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
   const keepDraft = d.k === "help" && DSTACK.length > 0;                // 从表单抽屉去看帮助时不丢草稿，点返回继续填写（#769）
   if (!keepDraft && DKEY?.startsWith("grab:") && d.k !== "grab") grabLeave();
-  if (!keepDraft && ((DKEY?.startsWith("ext:") && (d.k !== "ext" || DKEY !== key)) || (EXT && d.k !== "ext"))) extLeave();
+  if (!keepDraft && EXT && (d.k !== (EXT.team ? "shared" : "ext") || d.id !== (EXT.origNew ? "" : EXT.id))) extLeave();
   if (!keepDraft && ((DKEY?.startsWith("pool:") && (d.k !== "pool" || DKEY !== key)) || (PM && d.k !== "pool"))) poolLeave();
   if (!keepDraft && ((DKEY?.startsWith("colabedit:") && (d.k !== "colabedit" || DKEY !== key)) || (CED && d.k !== "colabedit"))) colabEditLeave();
   if (!keepDraft && ((DKEY?.startsWith("colabgrab:") && (d.k !== "colabgrab" || DKEY !== key)) || (CGRAB && d.k !== "colabgrab"))) colabGrabLeave();
@@ -340,7 +341,7 @@ function drawer(r) {
   if (!keepDraft && DKEY === "arch:" && d.k !== "arch") archLeave();
   if (!keepDraft && (DKEY === "announce:" || ANN_DRW) && d.k !== "announce") announceLeave();
   const html = d.k === "srv" ? srvDrawer(d.id) : d.k === "new" ? newDrawer(d.id) : d.k === "renew" ? renewDrawer(d.id) : d.k === "auto" ? autoOpsDrawer() : d.k === "grab" ? grabDrawer(d.id) : d.k === "proj" ? projDrawer(d.id)
-    : d.k === "arch" ? archDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
+    : d.k === "arch" ? archDrawer() : d.k === "announce" ? announceDrawer() : d.k === "newproj" ? newProjectDrawer() : d.k === "homecust" ? homeCustomDrawer() : d.k === "kpi" ? homeKpiDrawer(d.id) : d.k === "colaboauth" ? colabDriveOauthDrawer() : d.k === "colabedit" ? colabEditDrawer(d.id) : d.k === "colabgrab" ? colabGrabDrawer(d.id) : d.k === "logtail" ? logTailDrawer(d.id) : d.k === "shared" ? sharedDrawer(d.id) : d.k === "ext" ? extHostDrawer(d.id, d.mode) : d.k === "host" ? hostDrawer(d.id) : d.k === "pool" ? poolDrawer(d.id) : d.k === "help" ? helpDrawer(d.id) : directoryDrawer(d);
   el.dataset.dk = d.k;
   const section = d.section || "";
   const previous = pane.dataset.section;

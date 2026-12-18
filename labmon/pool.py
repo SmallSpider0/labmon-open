@@ -1785,19 +1785,47 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
     }
 
 
-def shared_board(h: Mapping, entry: Mapping, t: float) -> dict | None:
-    """只返回多人独立机的负载摘要。授权名单不进看板。"""
+_StatsContext = tuple[dict, dict, dict | None, dict]
+
+
+def stats_context() -> _StatsContext:
+    """一轮采集的池、共享主机与累计用量复用人员映射和项目归属缓存。"""
+    from . import fleet as F
+
+    try:
+        fcfg = F.conf()
+    except CF.ConfigError:
+        fcfg = None
+    accounts = U._read().get("users") or {}
+    return accounts, U.people_of(accounts), fcfg, {}
+
+
+def shared_board(h: Mapping, entry: Mapping, t: float, *, context: _StatsContext | None = None,
+                 pool_map: dict | None = None) -> dict | None:
+    """每台共享独立机单独取本机负载和竞争账。同步权重不改变记账范围。"""
     caps = CP.caps_of_entry(entry)
     if h.get("returned") or not CP.supports(caps, "shared_board")[0]:
         return None
-    users = CF.host_users(h)
-    if caps.tenancy == "public" and "*" not in users and len(users) < 2:
+    members = CF.host_users(h)
+    if caps.tenancy == "public" and not members:
         return None
     hid = entry["id"]
-    cfg, by_host = {"hosts": [hid]}, {hid: dict(entry)}
-    flags = {hid: _host_gpu_card_flags(entry.get("status") or {})}
+    pm = CF.pools() if pool_map is None else pool_map
+    policy = CF.host_weight_fields(h, pm)
+    cfg = {"hosts": [hid], "members": members, "member_weights": policy["member_weights"]}
+    by_host = {hid: dict(entry)}
+    st = entry.get("status") or {}
+    flags = {hid: _host_gpu_card_flags(st)}
     hv = _host_view(hid, {hid: dict(h)}, by_host, t, fl=flags[hid])
-    return {**hv, **_load_metrics(cfg, by_host, [hv], flags, t)}
+    accounts, links, fcfg, owners = context or stats_context()
+    shares = pool_shares(cfg, users_map=accounts, links=links)
+    items = [w for w in st.get("waiting") or () if w.get("name") and not w.get("shared")] if hv["online"] else []
+    stats, active, total, contended, crank_n, hl_h = _pool_user_stats(
+        cfg, by_host, [hv], items, shares, users_map=accounts, links=links, fcfg=fcfg, owner_cache=owners)
+    return {**hv, **_load_metrics(cfg, by_host, [hv], flags, t),
+            **policy, "custom_weights": bool(policy["member_weights"]), "user_stats": stats,
+            "all_users": "*" in members, "member_count": len(members),
+            "active_w": active, "total_w": total, "contended": contended, "crank_n": crank_n, "hl_h": hl_h}
 
 
 def _load_metrics(cfg: dict, by_host: dict, views: list[dict], flags: dict, t: float) -> dict:
@@ -2034,7 +2062,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     - 严格限定单池在线主机物理卡 UUID 集合，过滤失效 UUID 与占位任务（U.job_is_hold），同卡多人分摊经最大余额法保总量守恒。"""
     from . import fleet as F
 
-    pid = str(pcfg.get("id") or "")
+    pid = pcfg.get("id")  # 独立机的 share 不带池 ID，严格匹配 None。
     mw_obj = pcfg.get("member_weights")
     mw_raw = mw_obj if isinstance(mw_obj, dict) else {}
     mw = {str(k).strip().lower(): float(v) for k, v in mw_raw.items()
@@ -2132,6 +2160,15 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
             rows_by_user[u] = row
         return row
 
+    def _count_job(info: tuple[str, str, str, bool], project: str, field: str) -> None:
+        row = _ensure_row(info)
+        row[field] += 1
+        if pid is None:
+            jobs = row.setdefault("projects", {}).setdefault(project, {"running": 0, "queued": 0})
+            jobs[field] += 1
+        raw_gpus.setdefault(info[0], 0.0)
+        proj_pk_map[project] = info[2]
+
     raw_gpus: dict[str, float] = {u: 0.0 for u in rows_by_user}
     live_gpu_wait_users: set[str] = set()
     active_pks: set[str] = set()
@@ -2152,11 +2189,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
             info = _proj_member_info(proj)
             if info is None:
                 continue
-            row = _ensure_row(info)
-            raw_gpus.setdefault(info[0], 0.0)
-            row["running"] += 1
-            if proj:
-                proj_pk_map[str(proj)] = info[2]
+            _count_job(info, str(proj), "running")
             if j.get("excl") == "host" and all_uuids:
                 j_uuids = all_uuids
             else:
@@ -2180,10 +2213,7 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         info = _proj_member_info(proj)
         if info is None:
             continue
-        _ensure_row(info)["queued"] += 1
-        raw_gpus.setdefault(info[0], 0.0)
-        if proj:
-            proj_pk_map[str(proj)] = info[2]
+        _count_job(info, str(proj), "queued")
 
     # 与 overview.sched_view 共用唯一 GPU 活跃参与者构造器（含严格在线过滤、完整清单去重与纯 CPU 排除）
     gpu_run_projs, gpu_wait_projs = F.scope_gpu_active_projects(pool_online_entries, pool_id=pid)
@@ -2348,22 +2378,18 @@ def _build_self_stat_row(who_low: str, ms: dict, me_row: dict | None, who_name: 
     return row_out
 
 
-def attach_member_usage(pool_data: dict, totals_by_host: Mapping, waits: list[tuple[str, str, float]]) -> None:
+def attach_member_usage(pool_data: dict, totals_by_host: Mapping, waits: list[tuple[str, str, float]], *,
+                        context: _StatsContext | None = None) -> None:
     """只把本池主机桶计入本池成员。按任务累加等待分钟，最后换算秒。"""
     from . import fleet as F
 
-    try:
-        fcfg = F.conf()
-    except CF.ConfigError:
-        fcfg = None
-    users = U._read().get("users") or {}
-    links = U.people_of(users)
+    users, links, fcfg, owners = context or stats_context()
     legacy_adm, legacy_p = _legacy_member(users, links, fcfg)
     legacy_key = f"_{F.share_key(legacy_p or F.ADMIN_PERSON)}"
     resolvers = {
         split: _make_proj_member_resolver(
             users, links, fcfg, legacy_adm=legacy_adm, legacy_p=legacy_p,
-            split_legacy_subject=split, owner_cache={},
+            split_legacy_subject=split, owner_cache=owners,
         ) for split in (False, True)
     }
     rows_by_host: dict[str, dict] = {}
@@ -2371,7 +2397,7 @@ def attach_member_usage(pool_data: dict, totals_by_host: Mapping, waits: list[tu
         rows = {r["user"]: r for r in pool.get("user_stats") or ()}
         for row in rows.values():
             row.update(gpu_h=0.0, cpu_h=0.0, avg_wait_s=None)
-        for host in pool["hosts"]:
+        for host in pool.get("hosts", [pool]):
             if not host.get("returned"):
                 rows_by_host[host["id"]] = rows
 
@@ -2443,7 +2469,7 @@ def _member_stats(p: dict, who_low: str, my_stat: dict | None, *, who_name: str 
 
 # ---------- 每轮主循环 ----------
 def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
-         pool_map: dict[str, dict] | None = None) -> dict | None:
+         pool_map: dict[str, dict] | None = None, context: _StatsContext | None = None) -> dict | None:
     """共有型算力池每轮的看板一侧（overview.collect 调）：池里的清单只登记在共享队列（hosts/<池>/shared），由池内各台逐行认领，看板不落机、不搬（#671 PR4a）。
     这里只做两件事：记可能认领共享清单的主机的连续失联（claim_view 冻结认领行用；池与同盘域 domain 都要，没配池也记）、
     出全局快照 snap["pool"] = {pools: [...]}（主机水位、份额、共享队列统计）。未配置任何池时快照返回 None。"""
@@ -2481,14 +2507,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
         return {"error": pm_err, "pools": []}
     if not pool_map:
         return None
-    from . import fleet as F
-    try:
-        fcfg = F.conf()
-    except CF.ConfigError:
-        fcfg = None
-    users_map = U._read().get("users") or {}
-    links = U.people_of(users_map)
-    owner_cache: dict[str, tuple[str, str, str, bool]] = {}
+    users_map, links, fcfg, owner_cache = context or stats_context()
 
     out_pools: list[dict] = []
     flags_by_host: dict[str, dict] = {}
@@ -2964,6 +2983,19 @@ _USER_POOL_KEYS: tuple[str, ...] = (
 )
 
 
+def member_stats_view(p: dict, who_low: str, who_name: str, cfg: dict, people) -> dict:
+    """共有池和单机表都只保留本人和当前成员的只读统计。"""
+    np: dict = {}
+    ms = _derive_my_stat(p, who_low)
+    if ms is not None:
+        np["my_stat"] = ms
+    stats = _member_stats(p, who_low, ms, who_name=who_name, cfg=cfg, people=people)
+    if stats is not None:
+        np["user_stats"] = stats
+        np["idle_other_count"] = sum(1 for r in stats if r.get("other") and not (r.get("active") or r.get("gpus") or r.get("queued")))
+    return np
+
+
 def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
             pool_map: dict[str, dict] | None = None, *, people=None) -> dict | None:
     """按查看者身份投影全局快照的 pool 字段（users.view 唯一实现，#212/#479/#550/#859/#1120/#1130）：
@@ -3027,13 +3059,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
         visible = set(cfg.get("hosts") or ()) & vis_hosts
         if "hosts" in p:
             np["hosts"] = [h for h in p["hosts"] if h.get("id") in visible]
-        ms = _derive_my_stat(p, who_low)
-        if ms is not None:
-            np["my_stat"] = ms
-        stats = _member_stats(p, who_low, ms, who_name=who_name, cfg=cfg, people=people)
-        if stats is not None:
-            np["user_stats"] = stats
-            np["idle_other_count"] = sum(1 for r in stats if r.get("other") and not (r.get("active") or r.get("gpus") or r.get("queued")))
+        np.update(member_stats_view(p, who_low, who_name, cfg, people))
         q_obj = p.get("queue")
         if isinstance(q_obj, dict):
             nq = {k: q_obj[k] for k in ("lists", "backlog", "queued_total", "items_total", "items_truncated") if k in q_obj}

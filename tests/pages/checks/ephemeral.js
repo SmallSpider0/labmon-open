@@ -427,7 +427,7 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 10));
     const admHostDrw = el(Adm, "drwp").innerHTML;
     clean(admHostDrw, "#453 管理员独立主机抽屉");
-    has(admHostDrw, "公共固定机-1"); has(admHostDrw, "alice、bob");
+    has(admHostDrw, "公共固定机-1"); has(admHostDrw, "开放给 2 人");
     has(admHostDrw, "#/ext/ext-pub-1");
     has(run(Adm, '(() => { POP = {k: "menu:host-more", id: "ext-pub-1"}; const s = hostDrawer("ext-pub-1"); POP = null; return s; })()'), "打开完整主机页");
     run(Adm, "closeDrw()");
@@ -447,7 +447,7 @@ module.exports = function register(ctx) {
     run(Adm, 'nav("#/host-drw/ext-pub-1")');
     await new Promise(r => setTimeout(r, 30));
     ok(hostMetaCalls === 1, `总览底页打开独立主机抽屉 api/hosts 应只请求 1 次，实际 ${hostMetaCalls} 次`);
-    has(el(Adm, "drwp").innerHTML, "alice、bob");
+    has(el(Adm, "drwp").innerHTML, "开放给 2 人");
     run(Adm, "closeDrw()");
     ok(Adm.location.hash === "#/", "从总览打开的抽屉关闭后应留在 #/");
   });

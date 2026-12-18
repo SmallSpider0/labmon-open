@@ -65,6 +65,9 @@ function parseDrw(h) {
   if ((d = h.match(/^#\/ext\/share\/([^/]+)$/))) return {drw: {k: "ext", id: dec(d[1]), mode: "share"}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/ext\/edit\/([^/]+)$/))) return {drw: {k: "ext", id: dec(d[1])}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/ext\/([^/]+)$/))) return {drw: {k: "ext", id: d[1] === "new" ? "" : dec(d[1])}, fallback: {kind: "home"}};
+  if (h === "#/pool/shared/new" || (d = h.match(/^#\/pool\/shared\/edit\/([^/]+)$/))) {
+    return {drw: {k: "shared", id: d ? dec(d[1]) : ""}, fallback: {kind: "pool", tab: "shared"}, pin: true};
+  }
   if (h === "#/pool/new") return {drw: {k: "pool", id: ""}, fallback: {kind: "pool"}};
   if ((d = h.match(/^#\/pool\/edit\/([^/]+)$/))) return {drw: {k: "pool", id: dec(d[1])}, fallback: {kind: "pool"}};
   if (h === "#/hosts/scm/auto") return {drw: {k: "auto", id: ""}, fallback: {kind: "hosts", tab: "scm"}};
@@ -1073,13 +1076,14 @@ function topbar(r, colab = null) {
   } else if (r.kind === "pool") {
     title = "算力池";
     const {shared, tab, count} = poolPageState(r);
-    if (shared.length) {
+    if (shared.length || (LIVE && ME?.admin)) {
       extra = resourceTabs("算力类型", "#/pool", tab, [
         ["all", "共有池", `<span class="ct">${count}</span>`],
         ["shared", "共享主机", `<span class="ct">${shared.length}</span>`],
       ]);
     }
     if (tab === "all") rightAct = poolNewBtn("mini-btn pri");
+    else if (LIVE && ME?.admin) rightAct = `<button class="btn mini-btn pri" type="button" ${canOps() ? 'data-drw="#/pool/shared/new"' : "disabled"}>+ 添加共享主机</button>`;
   } else if (r.kind === "colab") {
     title = "Colab池";
     const {realPools, sharedByOthers} = colab || colabPageModel();

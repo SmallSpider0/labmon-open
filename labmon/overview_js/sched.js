@@ -638,9 +638,14 @@ function poolNewBtn(cls = "pri") {
   const mini = cls.includes("mini-btn") ? " mini-btn" : "";
   return `<button class="btn${mini}" type="button" disabled ${tip(POOL_LAN_TIP)}>+ 新建算力池</button>`;
 }
-function poolEditBtn(pid) {
+function canShareHost(h) {
+  return !!ME?.admin && canOps() && h.can_share !== false && !h.pool_id && !h.returned && isLocalDiskHost(h)
+    && hostCaps(h).tenancy === "public" && !hostCaps(h).pool && hostSupports(h, "shared_board").ok;
+}
+function poolEditBtn(pid, host = null) {
   if (!LIVE || !ME?.admin) return "";
-  if (canPoolManage()) return `<button class="btn mini-btn" type="button" data-drw="${esc(DH.pool(pid))}">${icon("pencil")}编辑</button>`;
+  if (host && !canShareHost(host)) return "";
+  if (host || canPoolManage()) return `<button class="btn mini-btn" type="button" data-drw="${esc(host ? DH.shared(host.id) : DH.pool(pid))}">${icon("pencil")}编辑</button>`;
   return `<button class="btn mini-btn" type="button" disabled ${tip(POOL_LAN_TIP)}>${icon("pencil")}编辑</button>`;
 }
 
@@ -2085,7 +2090,7 @@ function poolMemberRankings(p, info, opts) {
     const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
     const rkBadge = r.crank != null && crankN >= 2
       ? fairRankBadge(r.crank, crankN, r.puse, r.weight ?? 1, hlH, {cls: "pm-rk", scopeLabel: rkScope})
-      : (memberView && r.other && crankN >= 2 ? `<span class="badge b-mute num fair-rk pm-rk" ${tip("暂无本池竞争顺位")}>—</span>` : "");
+      : (memberView && r.other && crankN >= 2 ? `<span class="badge b-mute num fair-rk pm-rk" ${tip(`暂无${rkScope}竞争顺位`)}>—</span>` : "");
     const meBadge = isSelf ? `<span class="badge b-ok pm-me">你</span>` : "";
     const hasW = r.weight != null && Number.isFinite(r.weight);
     const hasDes = r.deserved != null && Number.isFinite(r.deserved);
@@ -2102,30 +2107,30 @@ function poolMemberRankings(p, info, opts) {
     if (totalGpus > 0 && inQ > 0) barSegs.push({w: 100 * inQ / totalGpus, bg});
     if (totalGpus > 0 && overQ > 0) barSegs.push({w: 100 * overQ / totalGpus, bg, cls: "pm-over"});
     const barTip = `${r.name}：占 ${gpuNum(r.gpus)} / ${totalGpus} 卡（${pctInt}%）${hasW ? `，权重 ×${wtxt(r.weight)}` : ""}${hasDes ? `，竞争保底参考约 ${gpuNum(des)} 卡` : ""}`
-      + (overQ > 0.05 ? `\n超出保底参考 ${gpuNum(overQ)} 卡（斜纹段为池闲突发/超保底借用）` : "")
+      + (overQ > 0.05 ? `\n超出保底参考 ${gpuNum(overQ)} 卡（斜纹为超出部分）` : "")
       + (r.queued > 0 ? `\n排队中 ${r.queued} 个正式任务` : "")
-      + (hasDes ? "\n竖线为按池权重估算的竞争保底参考线" : "");
+      + (hasDes ? "\n竖线为按权重估算的竞争保底参考线" : "");
     const barHtml = totalGpus > 0
       ? segBar(poolClipSegs(barSegs), {cls: "bar pm-bar", tip: barTip, marks: duePct > 0 ? `<b class="due pm-due" style="left:${duePct}%"></b>` : ""})
       : `<span class="sm mut">—</span>`;
     let devBadge = "";
     if (contended && hasDes && des > 0) {
       if (r.gpus > des + 0.25) {
-        devBadge = `<span class="badge b-warn pm-dev" ${tip("本池多人争卡期间，当前占卡高于竞争保底参考：不抢占在跑任务，新任务排队时优先让给低用成员")}>超用</span>`;
+        devBadge = `<span class="badge b-warn pm-dev" ${tip(rkScope + "多人争卡期间，当前占卡高于竞争保底参考：不抢占在跑任务，新任务排队时优先让给低用成员")}>超用</span>`;
       } else if (r.gpus < des - 0.25 && r.active) {
-        devBadge = `<span class="badge b-ok pm-dev" ${tip("本池多人争卡期间，当前占卡低于竞争保底参考：有空卡时将优先获得放行")}>欠用</span>`;
+        devBadge = `<span class="badge b-ok pm-dev" ${tip(rkScope + "多人争卡期间，当前占卡低于竞争保底参考：有空卡时将优先获得放行")}>欠用</span>`;
       } else if (r.gpus > 0) {
-        devBadge = `<span class="badge b-mute pm-dev" ${tip("本池多人争卡期间，当前占卡处于竞争保底参考附近")}>正常</span>`;
+        devBadge = `<span class="badge b-mute pm-dev" ${tip(rkScope + "多人争卡期间，当前占卡处于竞争保底参考附近")}>正常</span>`;
       }
     } else if (overQ > 0.25) {
-      devBadge = `<span class="badge b-mute pm-dev" ${tip("本池当前无多人争卡，池闲突发借用空卡不计入人层竞争账")}>突发</span>`;
+      devBadge = `<span class="badge b-mute pm-dev" ${tip(rkScope + "当前无多人争卡，借用空卡不计入竞争账")}>突发</span>`;
     }
     const statParts = [`<span class="nw">占 <b class="num">${gpuNum(r.gpus)}</b> 卡<span class="mut num">（${pctInt}%）</span></span>`];
     if (p.sharedHost) statParts.push(`<span class="nw">运行 ${r.running}</span>`);
     if (r.queued > 0) statParts.push(`<span class="nw"><span class="mut">·</span> 排 <b class="num">${r.queued}</b></span>`);
     return `<div class="pm-row${isSelf ? " is-self" : ""}"${isSelf ? ` style="--pc:${esc(bg)}"` : ""}><div class="pm-who">${av}${rkBadge}<b class="pm-nm">${esc(r.name)}</b>${meBadge}${wBadge}</div><div class="pm-bar-wrap">${barHtml}</div><div class="pm-stat sm">${statParts.join("")}${devBadge}</div></div>`;
   };
-  const emptyMsg = Number(info.usedGpus || 0) > 0.05 ? "暂无成员占卡或排队" : "当前全池空闲，暂无成员占卡或排队";
+  const emptyMsg = p.sharedHost || Number(info.usedGpus || 0) > 0.05 ? "暂无成员占卡或排队" : "当前全池空闲，暂无成员占卡或排队";
   // 兼容极老离线匿名快照（user_stats 含 anon: true）：按匿名路径渲染；新快照已下发实名同池成员，走下方实名统一逻辑
   if (memberView && stats.some(r => r.anon)) {
     const hd = `<div class="pm-hd"><span class="sub" style="margin:0">成员实时用量</span><span class="sm mut">他人已匿名 · 本人实色保底内、斜纹突发、竖线保底参考</span></div>`;
@@ -2170,7 +2175,7 @@ function poolMemberRankings(p, info, opts) {
     const idleRankN = idle.filter(r => r.crank != null && crankN >= 2).length;
     const sumLbl = active.length
       ? `其余 ${idle.length} 人未占用（默认 ×1${idleRankN ? ` · 含 ${idleRankN} 人有竞争顺位` : ""}）`
-      : `共 ${idle.length} 位池成员（均未占用 · 默认 ×1${idleRankN ? ` · 含 ${idleRankN} 人有竞争顺位` : ""}）`;
+      : `共 ${idle.length} 位${p.sharedHost ? "" : "池"}成员（均未占用 · 默认 ×1${idleRankN ? ` · 含 ${idleRankN} 人有竞争顺位` : ""}）`;
     const chips = idle.map((r, i) => {
       const bg = r.self ? poolSelfColor(p, r.name || r.user) : poolMemColor(r.name || r.user, i);
       const rkHtml = r.crank != null && crankN >= 2 ? ` <span class="badge ${r.crank === 1 ? "b-ok" : "b-mute"} num fair-rk">#${r.crank}</span>` : "";
@@ -2345,36 +2350,14 @@ function poolDetails(p, hostsById, racksRaw, candHtml) {
 function sharedHostTasks(h, online) {
   const jobs = online ? jobsOf(h).filter(j => !j.hold).map(j => ({...j, h})) : [];
   const waits = online ? (h.status?.waiting || []).map(w => ({...w, h})) : [];
-  const people = new Map(), cards = new Map();
-  const member = j => {
-    const self = !poolViewAdmin() && !isOtherJob(j);
-    const name = self ? ME?.fleet_person || ME?.name || "我"
-      : otherPersonName(j) || poolPersonOfProject(j.project) || "其他成员";
-    const key = self ? "" : name;
-    if (!people.has(key)) people.set(key, {name, self, active: true, gpus: 0, running: 0, queued: 0});
-    return people.get(key);
-  };
-  for (const j of jobs) {
-    const row = member(j);
-    row.running++;
-    for (const g of h.status?.info?.gpus || []) {
-      if (j.excl !== "host" && !(j.gpus || []).includes(g.uuid)) continue;
-      if (!cards.has(g.uuid)) cards.set(g.uuid, new Set());
-      cards.get(g.uuid).add(row);
-    }
-  }
-  for (const rows of cards.values()) for (const r of rows) r.gpus += 1 / rows.size;
-  for (const w of waits.filter(isWaitTask)) member(w).queued++;
-  const stats = [...people.values()].sort((a, b) => b.gpus - a.gpus || b.queued - a.queued);
   const bottom = online ? `<div class="sub">运行中</div>${jobsTable(jobs, false)}<div class="sub">等待</div>${
     waits.length ? waitingTable(waits, false, {fold: true, limit: 5, keyPrefix: "shared:" + h.id}) : '<div class="empty">暂无等待任务</div>'}`
     : '<div class="empty">主机离线</div>';
-  return {stats, bottom};
+  return bottom;
 }
 
 function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const host = p.sharedHost;
-  const tasks = host ? sharedHostTasks(host, p.online) : null;
   const memLabel = Array.isArray(p.members)
     ? (p.members.includes("*") ? "全部用户（*）" : (p.members.map(m => poolAccountLabel(m, p)).join("、") || "仅管理员"))
     : "";
@@ -2399,7 +2382,9 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   if (host) {
     const disk = host.work_disk;
     const diskHtml = disk?.total ? `<div class="sub">本地盘 · 剩余 ${GB(disk.free)} / ${GB(disk.total)} GiB</div>${workDiskBar(disk)}` : "";
-    leftBodyHtml = poolMemberRankings(p, {hasStats: true, stats: tasks.stats, totalGpus: p.gpus}, {})
+    const info = {hasStats: Array.isArray(p.user_stats), stats: p.user_stats || [], totalGpus: p.gpus,
+      crankN: p.crank_n, hlH: p.hl_h ?? 24, rankScope: "本机", contended: p.contended};
+    leftBodyHtml = poolMemberRankings(p, info, {memberView: !adminView})
       + resBarsHtml + diskHtml;
   } else if (adminView) {
     const admInfo = poolAdminViewData(p);
@@ -2411,7 +2396,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
     leftBodyHtml = poolUserSummaryGrid(p, usrInfo, now) + poolMemberRankings(p, usrInfo, {memberView: true}) + resBarsHtml;
   }
   const rightHistHtml = poolHistPanel(p, adminView);
-  const bottom = tasks ? tasks.bottom : poolDetails(p, hostsById, racksRaw, candHtml);
+  const bottom = host ? memberSchedCard(p) + sharedHostTasks(host, p.online) : poolDetails(p, hostsById, racksRaw, candHtml);
   const specs = !host && Array.isArray(p.gpu_specs) ? p.gpu_specs : [];
   const modelTxt = poolGpuModelText(p, hostsById);
   const maxFreeMb = poolMaxCardFreeMb(p);
@@ -2434,7 +2419,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const topRightStat = `在线 ${p.online}/${p.total} 台 · 可立跑 ${schedFreeN}/${p.gpus} 卡`;
   const kind = host ? '<span class="badge b-mute">独立共享</span>'
     : `<code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}`;
-  const action = host ? `<button class="btn mini-btn" type="button" data-drw="${esc(DH.host(host.id))}">主机详情 →</button>` : poolEditBtn(p.id);
+  const action = host ? `<span class="pool-host-actions"><button class="btn mini-btn" type="button" data-drw="${esc(DH.host(host.id))}">主机详情 →</button>${poolEditBtn(p.id, host)}</span>` : poolEditBtn(p.id);
   return `<div class="card pool-card${adminView ? " pool-adm" : " pool-usr"}" id="board-${esc(p.id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
@@ -2457,7 +2442,7 @@ function sharedHosts() {
 }
 function poolPageState(r) {
   const shared = sharedHosts(), count = D.pool?.pools?.length || 0;
-  const tab = shared.length && (r.tab === "shared" || (!count && !D.pool?.error && !ME?.admin)) ? "shared" : "all";
+  const tab = (shared.length || (LIVE && ME?.admin)) && (r.tab === "shared" || (!count && !D.pool?.error && !ME?.admin)) ? "shared" : "all";
   return {shared, count, tab};
 }
 function poolMultiBar(ps, shared) {
@@ -2484,7 +2469,8 @@ function poolPage() {
       return {...b, id: "host:" + h.id, label: h.label || h.id, hosts: [b], sharedHost: h,
         online: +b.online, total: 1, gpus: b.online ? b.gpus : 0};
     });
-    return poolMultiBar(boards, true) + boards.map(p => poolCard(p, hostsById, adminView, D.generated)).join("");
+    if (!boards.length) return msg + '<div class="card empty">还没有共享主机。已接入的公共独立机可在这里开放给团队。</div>';
+    return msg + poolMultiBar(boards, true) + boards.map(p => poolCard(p, hostsById, adminView, D.generated)).join("");
   }
   if (!P || (!P.error && !(P.pools || []).length)) {
     if (!admin) return `<div class="card empty">当前没有可用的共有型算力池（或你的账号不在任何共有池成员列表中）。</div>`;
@@ -3027,7 +3013,7 @@ async function poolAct(act, d) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (PM === st && st.visit === visit) {
-        if (typeof extSyncPoolWeights === "function") extSyncPoolWeights({weight_pool: payload.id, member_weights: mw, full: true});
+        if (typeof extSyncPoolWeights === "function") extSyncPoolWeights(payload.id, mw);
         if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
         poolLeave();
         poolMsg(j.msg || "已保存算力池配置");
@@ -3111,7 +3097,7 @@ function schedPersonRow({whoName, pw, use, rk, fairRankTot, hlH, gk = "", open =
   const avIn = avatarInner(whoName);
   const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(bg)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(whoName))}</span>`;
   const rkBadge = fairRankBadge(rk, fairRankTot, use, pw, hlH, {cls: "sch-rk"});
-  const pwCell = `<span class="badge ${Math.abs(pw - 1) > 1e-6 ? "b-ok" : "b-mute"} num" ${tip(`该成员在算力池中的人员调度权重为 ×${wtxt(pw)}`)}>人员 ×${wtxt(pw)}</span>`;
+  const pwCell = `<span class="badge ${Math.abs(pw - 1) > 1e-6 ? "b-ok" : "b-mute"} num" ${tip(`该成员的调度权重为 ×${wtxt(pw)}`)}>人员 ×${wtxt(pw)}</span>`;
   const cuseSub = use == null ? "" : `<div class="sch-cuse-sub sm mut num" ${tip(`竞争期衰减累计 ${g1(use)} 卡·时（${wtxt(hlH)} 小时减半；单人独用不记人层账，停跑后自然衰减）`)}>竞争期 ${g1(use)} 卡·时（${wtxt(hlH)}h 减半）</div>`;
   return `<tr class="sch-pp${open ? " open" : ""}"${gk ? ` data-sch-grp="${esc(gk)}"` : ""}>
     <td><div class="sch-pp-who">${av}${rkBadge}<b class="sch-pp-nm ell" ${tip(whoName)}>${esc(whoName)}</b>${flagBadges}${togBtn}</div></td>
@@ -3124,20 +3110,31 @@ function schedPersonRow({whoName, pw, use, rk, fairRankTot, hlH, gk = "", open =
 }
 
 function memberSchedCard(pool) {
-  const rows = (pool.user_stats || []).filter(r => r.name && (r.self || r.other));
-  if (!rows.length) return "";
+  const host = pool.sharedHost, admin = host && poolViewAdmin(), scope = host ? "本机" : "本池";
+  const rows = (pool.user_stats || []).filter(r => r.name && (admin || r.self || r.other));
+  if (!rows.length && (!host || !pool.user_stats)) return "";
   const body = rows.map(r => {
     const bar = r.puse == null ? "—" : r.deserved_pct == null ? "暂无竞争"
       : r.cuse_sum < CUSE_MIN_BASE ? "刚进入竞争"
       : personShareBar(r.name, r.puse, r.cuse_sum, r.used_pct, r.deserved_pct, `权重 ×${wtxt(r.weight)}`);
     const totals = r.gpu_h == null || r.cpu_h == null ? "—"
       : `<span class="proj-tot num">${fmtUsageHrs(r.gpu_h)} 卡·时 / ${fmtUsageHrs(r.cpu_h)} 核·时</span>`;
-    return schedPersonRow({whoName: r.name, pw: r.weight, use: r.puse, rk: r.crank, fairRankTot: pool.crank_n,
+    const projects = admin ? Object.entries(r.projects || {}) : [];
+    const gk = projects.length ? pool.id + ":" + r.user : "", open = !!gk && SCH_EXP.has(gk);
+    const togBtn = gk ? schedGroupButton(gk, open, projects.length) : "";
+    const children = open ? projects.map(([id, jobs]) =>
+      `<tr class="sch-child"><td colspan="3">${projCell({project: id, link: id}, {title: true})}</td><td colspan="3" class="sm">${schedNowText(0, jobs.queued, 0, jobs.running)}</td></tr>`).join("") : "";
+    return schedPersonRow({gk, open, togBtn, whoName: r.name, pw: r.weight, use: r.puse, rk: r.crank, fairRankTot: pool.crank_n,
       hlH: pool.hl_h ?? 24, flagBadges: r.self ? '<span class="badge b-ok">你</span>' : "", bar,
-      nowTxt: schedNowText(r.gpus, r.queued, 0, r.running), waitSeconds: r.avg_wait_s, waitTipAttr: tip("近一天在本池开始的任务平均等待时间"),
-      grpTotHtml: totals});
-  }).join("");
-  return schedTable(body, {member: true, flagSummary: esc(pool.label)});
+      nowTxt: schedNowText(r.gpus, r.queued, 0, r.running), waitSeconds: r.avg_wait_s, waitTipAttr: tip(`近一天在${scope}开始的任务平均等待时间`),
+      grpTotHtml: totals}) + children;
+  }).join("") || '<tr><td class="mut" colspan="6">暂无成员</td></tr>';
+  const summary = host ? hostWeightSummary(pool) + " · 竞争账仅计本机" : pool.label;
+  return schedTable(body, {member: true, scope, flagSummary: esc(summary)});
+}
+
+function schedGroupButton(gk, open, count) {
+  return `<button type="button" class="sch-tog sm num" data-sch-grp="${esc(gk)}" aria-expanded="${open}" aria-label="${esc(open ? `收起 ${count} 个项目` : `展开 ${count} 个项目`)}">${count} 项<span class="sch-tog-ic" aria-hidden="true">▾</span></button>`;
 }
 
 // 算力池页全量调度卡（列全站可见项目、按人分组与改他人权重；#1120 管理员视角有归属人员时一律按人分组默认折叠子项目，与活跃人数解耦）；总览本人项目调度已并入 home.js 的 projectsSchedCard（#789）
@@ -3191,7 +3188,7 @@ function schedCard(pool = null) {
     }
     const grpWaitAvg = waitN > 0 ? waitSum / waitN : null;
     const waitTipAttr = waitN ? tip(`该成员名下近 1 天开始的 ${waitN} 个任务，从排到队首（单元：申请）到放行的加权平均等待时长`) : "";
-    const togBtn = `<button type="button" class="sch-tog sm num" data-sch-grp="${esc(gk)}" aria-expanded="${open}" aria-label="${esc(open ? `收起 ${g.length} 个项目` : `展开 ${g.length} 个项目`)}">${g.length} 项<span class="sch-tog-ic" aria-hidden="true">▾</span></button>`;
+    const togBtn = schedGroupButton(gk, open, g.length);
     const grpTot = sumProjectTotals(g.map(projTotOf));
     const grpTotHtml = grpTot ? projTotalsHtml(grpTot, {sep: " / ", cls: "proj-tot num", empty: "—"}) : `<span class="mut">—</span>`;
     return schedPersonRow({whoName: who(g[0]), pw: pwOf(g[0]), use: gUse(g), rk: fairRanks.get(pkOf(g[0])),
@@ -3202,12 +3199,12 @@ function schedCard(pool = null) {
   return schedTable(body, {showGrouped, edit, flagSummary, strip: showGrouped ? "" : myPersonShareStrip(ps)});
 }
 
-function schedTable(body, {member = false, showGrouped = true, edit = false, flagSummary = "", strip = ""}) {
+function schedTable(body, {member = false, scope = "本池", showGrouped = true, edit = false, flagSummary = "", strip = ""}) {
   const colgroup = `<colgroup><col class="sch-c-who"><col class="sch-c-w"><col class="sch-c-bar"><col class="sch-c-now"><col class="sch-c-wait"><col class="sch-c-tot">${edit ? '<col class="sch-c-act">' : ""}</colgroup>`;
   return `<div class="card"><div class="chd wrap"><b>公平份额与调度表</b>${helpTip("sched")}${flagSummary ? `<span class="sm mut">${flagSummary}</span>` : ""}</div>
     ${!member && SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : ""}
     ${strip}
-    <div class="scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${member ? "成员" : showGrouped ? "成员 / 项目" : "项目"}</th><th ${tip(member ? "本池人员调度权重" : showGrouped ? "人行：成员在算力池中的人员调度权重（在「编辑算力池」调整）；项目行：同一人名下各项目间的相对权重，没写的为 1" : "同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip(member ? "本池竞争期已用占比，竖线标出按权重应得的份额" : "人行：竞争期衰减用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th><th class="r" ${tip(member ? "仅统计本池主机的卡·时与核·时" : "项目永久累计卡·时与 CPU 核·时（含在跑实时增量，不受 30 天明细淘汰影响）")}>${member ? "本池累计用量" : "累计用量"}</th>${edit ? '<th class="r">操作</th>' : ""}</tr>
+    <div class="scroll"><table class="schtbl">${colgroup}<tr class="m-hd"><th>${member ? "成员" : showGrouped ? "成员 / 项目" : "项目"}</th><th ${tip(member ? scope + "人员调度权重" : showGrouped ? "人行：成员在算力池中的人员调度权重（在「编辑算力池」调整）；项目行：同一人名下各项目间的相对权重，没写的为 1" : "同一人的项目之间，用量除以它再比；没写的为 1")}>权重</th><th ${tip(member ? scope + "竞争期已用占比，竖线标出按权重应得的份额" : "人行：竞争期衰减用量占全员竞争期总用量的比例（竖线为按人员权重应得）；项目行：本人名下多项目间的全量用量占比（竖线为按项目权重应得，仅 1 个活跃项目时收起）")}>已用 / 应得</th><th>此刻</th><th>平均等</th><th class="r" ${tip(member ? `仅统计${scope}的卡·时与核·时` : "项目永久累计卡·时与 CPU 核·时（含在跑实时增量，不受 30 天明细淘汰影响）")}>${member ? scope + "累计用量" : "累计用量"}</th>${edit ? '<th class="r">操作</th>' : ""}</tr>
     ${body}</table></div></div>`;
 }
 // 调度的写回（POST /sched/<what>）：回执写进 SMSG（smsg），1 分钟后收起

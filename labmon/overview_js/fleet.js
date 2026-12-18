@@ -875,51 +875,24 @@ function hostCapsSec(h) {
 }
 // 统一主机右侧详情抽屉（#/host-drw/<id>，#690 U3a / U4）：
 // 只留一条统一分支：概况固定「状态 / 标签 / 到期 / 盘 / 归属与共享」，底层接入方式、平台、机主、防卡顿上限、实例号统一折进「细节」折叠
-// 公共固定独立机权重与锚定算力池展示唯一摘要（hostDrawer 与 hostCard 共用，#1260）
-function hostWeightSummary(h, meta) {
-  const rawWp = meta && "weight_pool" in meta ? (meta.weight_pool || null) : (h?.weight_pool || null);
-  const hasPools = Array.isArray(D.pool?.pools);
-  const poolObj = rawWp && hasPools ? (D.pool.pools.find(p => p && p.id === rawWp) || null) : null;
-  // 仅当 wp 仍存在于 D.pool.pools（或 D.pool 未加载）时展示锚定徽标，避免已删池残留展示
-  const wp = rawWp && (!hasPools || poolObj) ? rawWp : null;
-  const wpLabel = wp ? (poolObj?.label || meta?.weight_pool_label || h?.weight_pool_label || wp) : null;
-  // meta 刚刷新为 {}（恢复均分）时以 != null 为准，不因 length === 0 回退到旧 h.member_weights
-  const hostMw = meta?.member_weights != null ? meta.member_weights : (h?.member_weights ?? null);
-  const hasMetaUsers = !!(meta && (Array.isArray(meta.users) || "all_users" in meta));
-  const fullPoolView = typeof extHostHasFullPoolWeights === "function"
-    ? extHostHasFullPoolWeights(hasMetaUsers ? meta : h)
-    : !!(hasMetaUsers ? (meta.all_users || (Array.isArray(meta.users) && (!meta.users.length || meta.users.includes("*")))) : h?.all_users);
-  let rawMw = null;
-  if (wp && poolObj?.member_weights != null) {
-    if (fullPoolView) {
-      rawMw = poolObj.member_weights;
-    } else if (!Object.keys(poolObj.member_weights).length) {
-      rawMw = {};
-    } else {
-      const uList = Array.isArray(meta?.users) ? meta.users : (Array.isArray(h?.users) ? h.users : null);
-      rawMw = uList && typeof extFilterHostWeights === "function"
-        ? extFilterHostWeights(poolObj.member_weights, uList)
-        : hostMw;
-    }
-  } else {
-    rawMw = hostMw;
-  }
-  const entries = [];
-  if (rawMw && typeof rawMw === "object") {
-    for (const [k, v] of Object.entries(rawMw)) {
-      const n = Number(v);
-      if (k && Number.isFinite(n) && n > 0 && Math.abs(n - 1) >= 1e-9) {
-        const acc = (D.accounts || []).find(a => String(a?.name || "").toLowerCase() === String(k).toLowerCase());
-        entries.push({user: k, name: acc?.person || k, w: n});
-      }
-    }
-  }
-  entries.sort((a, b) => b.w - a.w || a.name.localeCompare(b.name));
-  const anchorBadge = wp ? `<span class="badge b-ok">权重锚定：${esc(wpLabel)}</span>` : "";
-  const chipsHtml = entries.length
-    ? entries.map(x => `<span class="chip num">${esc(x.name)} ×${wtxt(x.w)}</span>`).join(" ")
-    : "";
-  return {wp, wpLabel, entries, hasCustom: entries.length > 0, anchorBadge, chipsHtml};
+function hostWeightSummary(h, meta = null) {
+  const src = meta ?? h;
+  const wp = src.weight_pool;
+  const pool = extPoolById(wp);
+  if (wp && (pool || !D.pool?.pools || !ME?.admin)) return "权重同步自 " + (pool?.label || src.weight_pool_label || wp);
+  return src.custom_weights || Object.keys(src.member_weights || {}).length ? "本机权重" : "全员均分";
+}
+function hostSharingSummary(h, meta = null) {
+  if (hostCaps(h).tenancy !== "public" || !isLocalDiskHost(h)) return "";
+  const board = h.shared_board;
+  if (!ME?.admin && !board) return "";
+  const all = meta?.users ? meta.users.includes("*") : h.all_users || board?.all_users;
+  const count = meta?.users?.length ?? board?.member_count;
+  const open = all || count || (count == null && board);
+  const scope = all ? "开放给全员" : count ? `开放给 ${count} 人` : open ? "已共享" : "未开放共享";
+  const link = canShareHost(h) && meta?.can_share !== false
+    ? ` <a href="${open ? esc(DH.shared(h.id)) : "#/pool/shared"}">去算力池页配置 →</a>` : "";
+  return scope + (open ? " · " + esc(hostWeightSummary(board || h, meta)) : "") + link;
 }
 function hostDrawer(id) {
   const h = (D.hosts || []).find(x => x.id === id);
@@ -976,11 +949,7 @@ function hostDrawer(id) {
       ownerVal = `机主 <b>${esc(h.owner || "机主")}</b> <span class="sm mut">· 仅可用本人项目与目录围栏，机主非抢占优先</span>`;
     }
   } else {
-    const rawUsers = isAdm && Array.isArray(meta?.users) ? meta.users : null;
-    const isAllUsers = isAdm && (rawUsers ? rawUsers.includes("*") : !!h.all_users);
-    ownerVal = isLoc
-      ? `实验室公共机${isAllUsers ? ` <span class="sm mut">· 授权：全组成员（含后续新增）</span>` : rawUsers ? ` <span class="sm mut">· 授权：${rawUsers.length ? rawUsers.map(esc).join("、") : "仅管理员"}</span>` : ""}`
-      : `实验室集群主机`;
+    ownerVal = isLoc ? hostSharingSummary(h, meta) || "实验室公共机" : "实验室集群主机";
   }
 
   const kv = [
@@ -990,15 +959,6 @@ function hostDrawer(id) {
     ["盘", diskVal],
     ["归属与共享", ownerVal],
   ];
-  if (isAdm && isLoc && c.tenancy === "public") {
-    const ws = hostWeightSummary(h, meta);
-    const wVal = [
-      ws.anchorBadge,
-      ws.chipsHtml || `<span class="mut">全员均分（×1）</span>`,
-      `<span class="sm mut">· 本机历史用量独立统计，不与共有算力池互串</span>`,
-    ].filter(Boolean).join(" ");
-    kv.push(["成员权重", wVal]);
-  }
 
   // 2. 底层细节统一折进「细节」折叠（接入方式、平台、机主、防卡顿上限、实例号与速率余额）
   const detailKv = [];
@@ -1415,6 +1375,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
             logtail: q => "#/log-tail" + (q ? "?" + q : ""),
             host: id => "#/host-drw/" + encodeURIComponent(id),
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
+            shared: (id = "") => id ? "#/pool/shared/edit/" + encodeURIComponent(id) : "#/pool/shared/new",
             extShare: id => "#/ext/share/" + encodeURIComponent(id),
             pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new",
             announce: () => "#/announcements",
