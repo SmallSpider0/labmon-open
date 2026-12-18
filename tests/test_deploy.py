@@ -311,6 +311,27 @@ class DeployTest(MediumTest):
         rc, out = r_bad.run()
         self.assertEqual((rc, r_bad.reports), (1, []))
 
+    def test_overdue_report_notifies_once_if_service_passes(self):
+        for up in (False, True):
+            with self.subTest(up=up):
+                r = self.rig(files=["labmon/serve.py"], up=up)
+                rows = [{"report_id": "R-test", "t": r.t - 901}]
+                r.reports_resp = (200, json.dumps({"pending": 1, "unhandled": rows}).encode())
+                rc, lines = r.run()
+                self.assertEqual(rc, 1, lines)
+                if not up:
+                    self.assertIn("没起来", " ".join(lines))
+                    self.assertEqual(r.tells, [])
+                    continue
+                self.assertIn("超时未分诊", " ".join(lines))
+                self.assertEqual([t["commit"] for t in r.tells], ["ccc3333"])
+
+                r.head, r.commits, r.files = "ccc3333", [], []
+                r.reports_resp = (200, b'{"unhandled": []}')
+                rc, lines = r.run()
+                self.assertEqual(rc, 0, lines)
+                self.assertEqual(len(r.tells), 1)
+
     def test_unhandled_grace_and_override(self):
         for age, allow, expected in [(900, False, 0), (901, False, 1), (1800, True, 0)]:
             with self.subTest(age=age, allow=allow):

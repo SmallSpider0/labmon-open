@@ -924,14 +924,6 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
     if todo:
         out.append("要你手做：" + "；".join(todo))
     fail = [t for ok, t in checks if ok is False]
-    report_blocked = False
-    if not fail:
-        say("推进问题报告")
-        ok, summary = reports_deployed(pulled, allow_pending_reports)
-        out.append(summary)
-        if not ok:
-            report_blocked = True
-            fail.append(summary)
     tell_note = ""
     if not fail and notify and u["commits"] and D.should_notify(files):
         say("通知活跃实验会话")
@@ -941,6 +933,14 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
         else:
             say(f"警告：通知实验会话失败（不影响部署）：{msg}")
             tell_note = f"（通知会话失败，不影响部署：{msg}）"
+    report_blocked = False
+    if not fail:
+        say("推进问题报告")
+        ok, summary = reports_deployed(pulled, allow_pending_reports)
+        out.append(summary)
+        if not ok:
+            report_blocked = True
+            fail.append(summary)
     action = "补回执后重新核对" if report_blocked else "查原因或回退"
     out.append(f"结论：核对全部通过{tell_note}。" if not fail else f"结论：{len(fail)} 项核对没过，不报完成：{action}。")
     return (1 if fail else 0), head(u["old"], u["new"], u["commits"], MAX_LINES - len(out)) + out
