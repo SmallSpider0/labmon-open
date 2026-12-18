@@ -413,10 +413,14 @@ class DriveAuthProvider:
         return _provide
 
     def managed_scope(self) -> bool:
-        scopes = self.granted_scopes or ()
+        return self.scope_level == "full" and self.managed_scopes(self.granted_scopes)
+
+    @staticmethod
+    def managed_scopes(scopes: Any) -> bool:
+        scopes = scopes or ()
         scopes = scopes.split() if isinstance(scopes, str) else scopes
         base = "https://www.googleapis.com/auth/"
-        return self.scope_level == "full" and set(scopes) <= {
+        return drive_scope_level(scopes) == "full" and set(scopes) <= {
             base + "drive", base + "drive.file", base + "drive.readonly", base + "userinfo.email",
             base + "userinfo.profile", "openid", "email", "profile",
         }

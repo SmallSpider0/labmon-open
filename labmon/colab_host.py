@@ -826,7 +826,7 @@ class ColabHostDaemon:
         self.watchdog = HG.ProviderWatchdog(offline_stop_s)
         self.transport.on_result = self._observe_board
         self.drive_auth = drive_auth
-        self.sharing = DriveSetup(self.pool_id, root=pool_root, provider=drive_auth)
+        self.sharing = DriveSetup(self.pool_id, root=pool_root, provider=drive_auth, previous=self.state.drive_probe())
         from .colab_auto_sync import AutoSync
         self.auto_sync = AutoSync(self)
         self._drive_queue = queue.Queue(maxsize=1)

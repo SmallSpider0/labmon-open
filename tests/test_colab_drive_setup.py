@@ -11,7 +11,7 @@ from unittest.mock import patch
 from labmon import agent, colab_drive as drive, colab_drive_setup as setup, colab_drive_sync as sync
 from labmon import colab_host as host, colabpool as pool, users
 from tests import fixtures
-from tests.sizes import MediumTest
+from tests.sizes import MediumTest, SmallTest
 from tests.test_colab_drive import FakeDriveState, _make_drive_opener
 
 
@@ -49,6 +49,68 @@ class MemoryDrive(FakeDriveState):
             self.lost = False
             raise ssl.SSLError("模拟响应丢失")
         return result(id="key")
+
+
+class DriveRestartTest(SmallTest):
+    pid = "colab:alpha"
+
+    def setUp(self):
+        tmp = fixtures.isolated(self)
+        self.enterContext(patch.dict(os.environ, LABMON_CONFIG_DIR=str(tmp)))
+        self.token = tmp / "oauth.json"
+        self.auth = dict(access_token="tok-valid-1", refresh_token="demo", expires_at=1_700_003_000,
+                         scope=setup.DO.DRIVE_SCOPE)
+        self.token.write_text(json.dumps(self.auth))
+        self.fake = MemoryDrive()
+
+    def daemon(self, **kwargs):
+        provider = drive.DriveAuthProvider(token_path=self.token, opener=_make_drive_opener(self.fake),
+                                           clock=lambda: 1_700_000_000)
+        return host.ColabHostDaemon(pool_id=self.pid, urls=["https://board.invalid"], token="demo",
+                                    drive_auth=provider, **kwargs)
+
+    def heartbeat(self, daemon):
+        with patch.object(daemon.transport, "request", return_value=(200, {})) as request:
+            daemon.send_heartbeat(sessions=[])
+        return request.call_args.args[2]
+
+    def test_first_boot_and_restart_then_failed_probe(self):
+        first = self.daemon()
+        self.assertEqual(self.heartbeat(first)["drive_setup_code"], "pending")
+        ready = first.state.drive_probe(first.sharing.probe())
+        self.assertTrue(ready["drive_sync_ready"])
+        restarted = self.daemon()
+        self.assertIsNone(restarted.sharing.runtime)
+        self.assertEqual(host.sharing.capabilities(self.heartbeat(restarted)), ready)
+        restarted.reconciled = True
+        job = dict(mode="auto", drive_stage="preparing", pool_id=self.pid, session_name="vm", endpoint="ep", vm_launch_op_id="op")
+        with patch.object(restarted, "_is_owned_locally", return_value=True), patch.object(restarted.auto_sync.pool, "submit") as submit:
+            restarted.auto_sync.reconcile([job], [dict(name="vm", endpoint="ep")])
+            self.assertIn("vm", restarted.auto_sync.current)
+            submit.assert_not_called()
+        with patch.object(restarted.drive_auth, "checked_auth", side_effect=drive.DriveAuthError("expired", code="token_expired")), \
+                patch.object(restarted._drive_queue, "get", side_effect=lambda **kw: self.stop_loop(restarted)):
+            restarted._drive_loop()
+        failed = self.heartbeat(restarted)
+        self.assertEqual(failed["drive_setup_code"], "token_expired")
+        self.assertFalse(failed["drive_sync_ready"])
+        self.assertEqual(self.daemon().state.drive_probe()["drive_setup_code"], "token_expired")
+
+    def stop_loop(self, daemon):
+        daemon.stop_ev.set()
+        raise host.queue.Empty
+
+    def test_incompatible_restart(self):
+        first = self.daemon()
+        ready = first.state.drive_probe(first.sharing.probe())
+        self.assertEqual(self.daemon(pool_root="other").sharing.report["drive_setup_code"], "pending")
+        self.token.write_text(json.dumps(dict(self.auth, scope=self.auth["scope"] + ".file")))
+        self.assertEqual(self.daemon().sharing.report["drive_setup_code"], "scope_insufficient")
+        self.token.unlink()
+        self.assertEqual(self.daemon().sharing.report["drive_setup_code"], "login_required")
+        for change in (dict(sync_protocol=0), dict(drive_checked_at=0), dict(drive_share_protocol=0)):
+            first.state.drive_probe(dict(ready, **change))
+            self.assertEqual(self.daemon().sharing.report["drive_setup_code"], "pending")
 
 
 class DriveSetupTest(MediumTest):
