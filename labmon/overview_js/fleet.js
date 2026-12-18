@@ -1522,8 +1522,10 @@ function hostsPage() {
   if (tab === "custom") return hostsCustomTab();
   return hostsAllTab();
 }
-// 独立顶层「共享盘」页（#/disk，管理员与普通用户入口完全一致，#775）
-function diskPage() {
+// 独立顶层「共享盘」页（#/disk、#/disk/drive[/<pool_id>]，管理员与普通用户入口完全一致，#775/#1374）
+function diskPage(r = route()) {
+  const m = diskTabsModel(r);
+  if (m.activeTab === "drive") return driveTab(r?.id || "");
   return diskTab();
 }
 // 独立顶层「人员与账号」页（#/people，仅管理员，#775）

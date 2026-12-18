@@ -303,6 +303,46 @@ declare global {
   function visibleAnnouncements(rawList: unknown, acct?: string): AnnouncementItem[];
   function announceBannerHtml(rawList: unknown, opts?: {snap?: Record<string, any> | null; manageHref?: string; inProjectPage?: boolean; acct?: string}): string;
   function announceBind(repaint: () => void): void;
+  interface DriveStorageSubdir {
+    name: string;
+    bytes: number;
+    files?: number;
+  }
+  interface DriveStorageDir {
+    name: string;
+    bytes: number;
+    files?: number;
+    subdirs?: DriveStorageSubdir[];
+  }
+  interface DriveStorageMember {
+    user: string;
+    bytes: number;
+    in_pool?: boolean;
+  }
+  interface DriveStorageView {
+    total_bytes?: number | null;
+    used_bytes?: number | null;
+    projects_bytes?: number;
+    members_bytes?: number;
+    shared_bytes?: number;
+    trash_bytes?: number;
+    other_bytes?: number | null;
+    history?: Array<{t: number; used_gb?: number; total_gb?: number; free_gb?: number; trash_gb?: number}>;
+    space_low?: boolean;
+    truncated?: boolean;
+    projects?: DriveStorageDir[];
+    shared_dirs?: DriveStorageDir[];
+    members?: DriveStorageMember[];
+  }
+  function driveDirToggle(key: string): void;
+  function driveDirClear(): void;
+  function driveStoragePools(): {mine: any[]; sharedByOthers: any[]; all: any[]};
+  function hasDriveDisk(): boolean;
+  function diskTabsModel(r?: any): {hasPlatform: boolean; hasDrive: boolean; tabs: [string, string, string][]; activeTab: string};
+  function diskTabsHtml(r?: any): string;
+  function driveStorageForPool(pool: any): DriveStorageView | null;
+  function driveTab(targetPoolId?: string): string;
+  function colabPoolDriveStrip(pool: any): string;
   interface Window {
     uiVerSeen?: (version: string) => boolean;
     uiReloadBusy?: () => boolean;

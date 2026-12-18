@@ -959,19 +959,19 @@ module.exports = function register(ctx) {
     ok(!colabLow.includes(">主机页</a>"), "Colab 卡片不应再渲染冗余「主机页」按钮");
     const iGrid = colabLow.indexOf("pool-ws-grid");
     const iInst = colabLow.indexOf("pool-racks-fold");
-    const iDrive = colabLow.indexOf("colab-drive-fold");
-    ok(iGrid > 0 && iInst > iGrid && iDrive > iInst, `Colab 区块主次顺序应为 双栏态势(${iGrid}) < 在线实例(${iInst}) < Google Drive(${iDrive})`);
-    const driveTagLow = (colabLow.match(/<details[^>]*colab-drive-fold[^>]*>/) || [""])[0];
-    ok(driveTagLow && !driveTagLow.includes(" open"), "低水位且无回收站告警时 Google Drive 应默认折叠");
-    // 高水位/回收站告警时 Google Drive 自动展开
+    const iDrive = colabLow.indexOf("colab-drive-strip");
+    ok(iGrid > 0 && iInst > iGrid && iDrive > iInst, `Colab 区块主次顺序应为 双栏态势(${iGrid}) < 在线实例(${iInst}) < Google Drive 摘要(${iDrive})`);
+    has(colabLow, 'href="#/disk/drive/', "Colab 卡片底部轻量 Drive 摘要应直达 #/disk/drive");
+    // 高水位时 Google Drive 轻量摘要标出预警色徽标
     const S_HI = JSON.parse(JSON.stringify(S));
     S_HI.my_colab = {balance: 92, rate: 11.77, active: 1, expire_at: "2026-12-31", drive: highDrive};
     const CH = mkCtx(ctx.ovSrc, S_HI, {hash: "#/colab", filename: "overview.js", me: {...ADMIN_ME, colab: S_HI.my_colab}, fetch: mkFx(highDrive)});
     CH.RR = RR;
     page(CH, "#/colab");
     await new Promise(r => setTimeout(r, 20));
-    const driveTagHigh = (el(CH, "view").innerHTML.match(/<details[^>]*colab-drive-fold[^>]*>/) || [""])[0];
-    ok(driveTagHigh && driveTagHigh.includes(" open"), "高水位或回收站告警时 Google Drive 应自动展开");
+    const colabHigh = el(CH, "view").innerHTML;
+    has(colabHigh, 'class="colab-drive-strip"', "高水位时 Colab 卡片底部仍为轻量 Drive 摘要");
+    has(colabHigh, "b-warn", "高水位时 Google Drive 轻量摘要应标预警色");
     // 0 台在线 Colab 时干净提示未占用池内名额
     const S0 = JSON.parse(JSON.stringify(S_LOW));
     S0.hosts = S0.hosts.filter(h => !h.ephemeral);

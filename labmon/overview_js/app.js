@@ -241,7 +241,7 @@ function render(how) {
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; frames.hidden = true; TLH = null;
-  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage() : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
+  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "colab" ? colabPage(colab) : r.kind === "disk" ? diskPage(r) : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home());
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;
@@ -254,6 +254,17 @@ function render(how) {
   if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); if (el?.type === "search") el.selectionStart = el.selectionEnd = el.value.length; FFOCUS = null; }
   if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }      // 不用平滑滚动：预览回来再重画会把它打断
   if (r.kind === "pool" || r.kind === "colab") syncEntitySwitcherScroll();
+  if (how === true && r.kind === "disk" && r.tab === "drive" && r.id) {
+    const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(r.id) : String(r.id).replace(/["\\]/g, "\\$&");
+    const target = view.querySelector?.(`[data-drive-pool="${escId}"]`);
+    if (target) {
+      target.scrollIntoView?.({block: "start"});
+      target.classList?.remove("jump-hi");
+      void target.offsetWidth;
+      target.classList?.add("jump-hi");
+      setTimeout(() => target.classList?.remove("jump-hi"), 950);
+    }
+  }
   tipCheck();
   fitPops();
   drawTimeline();
@@ -630,7 +641,7 @@ document.addEventListener("keydown", e => {
     e.preventDefault();
     return tlClearFocus();
   }
-  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[tabindex][data-pfold]")) { e.preventDefault(); e.target.click(); }
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[tabindex][data-pfold],[tabindex][data-drive-exp]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
   if (POP_LOCK) setTimeout(() => popTapUnlock(0), 0);    // 点击已命中：本轮事件链结束后立即解除底栏/--kb 锁定并重新量位（#750）
@@ -820,6 +831,11 @@ document.addEventListener("click", e => {
   }
   const dkm = e.target.closest?.("[data-dkmanage]");
   if (dkm) { FDK.manage = !FDK.manage; return render("keep"); }
+  const dre = e.target.closest?.("[data-drive-exp]");
+  if (dre && !e.target.closest("a, button, input, .popw") && !selecting()) {
+    const k = dre.dataset.driveExp;
+    if (k) { driveDirToggle(k); return render("keep"); }
+  }
   const rts = e.target.closest?.("[data-rtst]");
   if (rts && POP?.k === "rtriage" && POP.draft) { POP.draft.status = rts.dataset.rtst; return render("keep"); }
   const rtr = e.target.closest?.("[data-rtriage]");

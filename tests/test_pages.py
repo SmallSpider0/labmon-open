@@ -385,15 +385,16 @@ class PagesTest(LargeTest):
             defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
             self.assertEqual(defs, ["account.js"], f"{fn} 应仅在 overview_js/account.js 定义一次，实际：{defs}")
 
-        # 2. 统一存储展示组件（storageBar / storageTrendSvg / storageOverviewCard）在 storage.js 唯一定义，共享盘与 Colab Drive 共用
+        # 2. 统一存储展示组件（storageBar / storageTrendSvg / storageOverviewCard）在 storage.js 唯一定义，共享盘与 Google Drive 共用
         sto = js_sources["storage.js"]
-        for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "colabDriveSec"):
+        for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabPoolDriveStrip"):
             defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
             self.assertEqual(defs, ["storage.js"], f"{fn} 应仅在 overview_js/storage.js 定义一次，实际：{defs}")
         self.assertIn("storageOverviewCard(", sto.split("function diskTab()", 1)[1].split("function personDiskLine", 1)[0])
-        self.assertIn("storageOverviewCard(", sto.split("function colabDriveSec", 1)[1].split("function diskTab()", 1)[0])
+        self.assertIn("storageOverviewCard(", sto.split("function driveOwnerCard", 1)[1].split("function driveSharedCard", 1)[0])
         self.assertIn("storageBar(", sto.split("function diskBar(", 1)[1].split("function diskBarSelf", 1)[0])
-        self.assertIn("storageBar(", sto.split("function colabDriveSec", 1)[1].split("function diskTab()", 1)[0])
+        self.assertIn("storageBar(", sto.split("function driveOwnerCard", 1)[1].split("function driveSharedCard", 1)[0])
+        self.assertIn("storageTrendSvg(", sto.split("function driveOwnerCard", 1)[1].split("function driveSharedCard", 1)[0])
         self.assertIn("storageTrendSvg(", sto.split("const mini =", 1)[1].splitlines()[0])
 
         # 3. 严禁新增网页直接建项目的后端写接口
@@ -402,7 +403,7 @@ class PagesTest(LargeTest):
 
         # 4. docs/concepts.md 同步登记唯一实现
         concepts = Path(ROOT, "docs", "concepts.md").read_text(encoding="utf-8")
-        for tok in ("aiOnboardPrompt", "aiPromptBox", "storageBar", "storageTrendSvg", "storageOverviewCard", "colabDriveSec"):
+        for tok in ("aiOnboardPrompt", "aiPromptBox", "storageBar", "storageTrendSvg", "storageOverviewCard", "driveOwnerCard", "driveTab", "colabPoolDriveStrip"):
             self.assertIn(tok, concepts, f"docs/concepts.md 漏登记 {tok}")
 
     def _colab_view(self, base_snap):
@@ -471,11 +472,17 @@ if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
         self.assertEqual(viewed["my_colab"]["drive"]["total_gb"], 100.0)
         self.assertEqual(EP.get_colab("alice")["drive"]["used_gb"], 45.5)
 
-        # 注入真实前端渲染与 syncColabFromSnap()，确认轮询同步后不清空 Drive 存储块（初始 ME 不带 colab，由 viewed.my_colab 注入）
+        # 注入真实前端渲染与 syncColabFromSnap()，确认轮询同步后不清空 Drive 摘要并在 #/disk/drive 完整渲染
         r = self._render_colab(viewed, me_obj, r"""
 if (!run(C, "ME.colab && ME.colab.drive && ME.colab.drive.used_gb === 45.5")) throw new Error("syncColabFromSnap 清空了 ME.colab.drive");
-if (!html.includes("45.5<small> / 100 GiB</small>") || !html.includes("全盘扫描") || !html.includes("回收站占用 <b>3.5 GiB</b>")) {
-  throw new Error("页面未渲染真实上游注入的 Drive 存储块");
+if (!html.includes('data-colab-drive-strip=') || !html.includes("45.5")) {
+  throw new Error("Colab 页未渲染真实上游注入的轻量 Drive 摘要");
+}
+C.location.hash = "#/disk/drive";
+run(C, "render(true)");
+const driveHtml = C.document.getElementById("view").innerHTML;
+if (!driveHtml.includes("45.5<small> / 100 GiB</small>") || !driveHtml.includes("回收站占用 <b>3.5 GiB</b>")) {
+  throw new Error("#/disk/drive 未渲染真实上游注入的 Google Drive 总览卡: " + driveHtml.slice(0, 300));
 }
 """)
         self.assertEqual(r.returncode, 0, f"真实上游 Drive-only 端到端渲染失败：\n{r.stderr}")

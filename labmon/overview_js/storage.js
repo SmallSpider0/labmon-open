@@ -323,7 +323,7 @@ function diskPublicCard(K, pub) {
   </details>`;
 }
 
-// Colab 页「Google Drive」存储块（#690 U3b / Q17，消费 D1 my_colab.drive，复用唯一 storageOverviewCard / storageBar / storageTrendSvg）
+// Google Drive 共享目录白名单标签与多共享盘选项卡（#1374，复用唯一 resourceTabs / storageOverviewCard / storageBar / storageTrendSvg）
 const DRIVE_SHARED_LABELS = {
   datasets: "共享数据集（datasets）",
   weights: "共享权重（weights）",
@@ -331,7 +331,17 @@ const DRIVE_SHARED_LABELS = {
   cache: "共享缓存（cache）",
   "tmp-transfer": "临时中转（tmp-transfer）",
 };
-// Google Drive 额度指标计算（唯一实现，#736、#775）：colabDriveSec 与「主机 → Colab」顶部 summaryStrip 共用
+/** Google Drive 目录原地展开状态集合（key: `${poolId}:${group}:${name}`）。 @type {Set<string>} */
+const DRIVE_DIR_OPEN = new Set();
+/** @param {string} key */
+function driveDirToggle(key) {
+  if (!key) return;
+  if (DRIVE_DIR_OPEN.has(key)) DRIVE_DIR_OPEN.delete(key);
+  else DRIVE_DIR_OPEN.add(key);
+}
+function driveDirClear() { DRIVE_DIR_OPEN.clear(); }
+
+// Google Drive 额度指标计算（唯一实现，#736、#775、#1374）
 function colabDriveMetrics(dr) {
   const fmtGb = v => v == null || !Number.isFinite(Number(v)) ? "—" : (Number(v) >= 100 ? String(Math.round(Number(v))) : g1(Number(v)));
   if (!dr || dr.total_gb == null || Number(dr.total_gb) <= 0) return null;
@@ -348,393 +358,304 @@ function colabDriveMetrics(dr) {
   const trashAlert = trash >= 0.5 || (high && trash >= 0.1);
   return {total, freeRaw, used, trashRaw, hasTrash, trash, free, live, usedPct, high, trashAlert, fmtGb};
 }
-function colabPoolDriveSec(pool, opts = {}) {
-  const GIB_B = 1073741824;
-  const b2g = b => {
-    const n = Number(b);
-    return Number.isFinite(n) && n > 0 ? n / GIB_B : 0;
-  };
-  const fold = opts.fold !== false;
-  const ds = pool?.drive_summary && typeof pool.drive_summary === "object" ? pool.drive_summary : null;
-  const rawDr = pool?.drive && typeof pool.drive === "object" ? pool.drive : null;
-  const shared = !!(pool?.shared || (Array.isArray(pool?.members) && pool.members.length >= 2));
-  const rawByUser = ds?.by_user && typeof ds.by_user === "object" ? ds.by_user : null;
-  // 单人池若有完整个人 drive 数据且无多人按人分布，直接复用原 colabDriveSec 保持完全兼容
-  if (!shared && rawDr && rawDr.total_gb > 0 && !(rawByUser && Object.keys(rawByUser).length > 1)) {
-    return colabDriveSec(rawDr, {...opts, fold, foldKey: opts.foldKey || `colabDrive:${pool.pool_id}`});
+
+/** 字节格式化（供 Google Drive 两区与子目录明细共用）。 @param {number | null | undefined} b */
+function driveFmtBytes(b) {
+  if (b == null || !Number.isFinite(Number(b))) return "—";
+  const n = Math.max(0, Number(b));
+  if (n >= GIB) {
+    const gb = n / GIB;
+    return (gb >= 100 ? String(Math.round(gb)) : g1(gb)) + " GiB";
   }
-  const fmtGb = v => {
-    const n = Number(v);
-    if (v == null || !Number.isFinite(n)) return "—";
-    if (n > 0 && n < 0.05) return "<0.1";
-    return n >= 100 ? String(Math.round(n)) : g1(n);
-  };
-  const ownerLow = String(pool?.owner || "").toLowerCase();
-  const userEntries = Object.entries(rawByUser || {})
-    .map(([name, info]) => {
-      const obj = info && typeof info === "object" ? info : {bytes: Number(info) || 0, in_pool: true};
-      const gb = b2g(obj.bytes);
-      const inPool = obj.in_pool !== false;
-      const projs = obj.projects && typeof obj.projects === "object" ? obj.projects : {};
-      return {name, gb, inPool, projs, isOwner: name.toLowerCase() === ownerLow};
-    })
-    .sort((a, b) => (a.isOwner === b.isOwner ? 0 : a.isOwner ? -1 : 1) || (a.inPool === b.inPool ? 0 : a.inPool ? -1 : 1) || b.gb - a.gb || a.name.localeCompare(b.name));
-  const sharedGb = b2g(ds?.shared);
-  const dm = colabDriveMetrics(rawDr);
-  const syncedAt = ds?.at ?? rawDr?.updated_at ?? null;
-  const truncated = !!ds?.truncated;
-  const usersSum = userEntries.reduce((a, x) => a + x.gb, 0);
-  const scanLiveSum = usersSum + sharedGb;
-  const trash = dm ? (dm.hasTrash ? dm.trash : b2g(ds?.trash)) : b2g(ds?.trash);
-  // 存在实时额度（dm）时严格以最新额度作为总用量与高盘告警唯一口径，绝不用旧目录扫描之和抬高已用或触发误告警（复用 colabDriveMetrics）
-  const total = dm ? dm.total : 0;
-  const used = dm ? dm.used : (scanLiveSum + trash);
-  const free = dm ? dm.free : 0;
-  const live = dm ? Math.max(0, used - trash) : scanLiveSum;
-  const hasSync = !!(ds && (ds.at != null || (rawByUser && Object.keys(rawByUser).length > 0) || sharedGb > 0 || (ds.trash != null && Number(ds.trash) > 0)))
-    || !!(rawDr && (rawDr.total_gb > 0 || rawDr.used_gb != null || rawDr.updated_at != null));
-  const foldKey = opts.foldKey || `colabDrive:${pool?.pool_id || "default"}`;
-  const wrapFold = (innerHtml, sumExtra, autoOpen = false) => {
-    const saved = ST.get("cardOpen", {})[foldKey];
-    const isOpen = saved !== undefined ? !!saved : !!autoOpen;
-    return poolFoldSec({
-      cls: "fold colab-drive-fold",
-      attrs: ` data-fold="${esc(foldKey)}"`,
-      open: isOpen,
-      title: "Google Drive 空间与回收站",
-      metaHtml: `${helpTip("colab_drive")}${sumExtra}`,
-      bodyCls: "pool-racks-body colab-drive-body",
-      bodyHtml: innerHtml,
-    });
-  };
-  const isOwner = !!pool?.is_owner;
-  if (!hasSync) {
-    const emptyInner = isOwner
-      ? `<div class="sm mut">尚未同步本池 Google Drive 空间摘要。可在「设置 → 本机供给端与 Drive 体检」复制给 AI 处理，或在本机运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 同步。</div>`
-      : `<div class="sm mut">池主尚未同步本池 Google Drive 空间摘要。</div>`;
-    return fold ? wrapFold(emptyInner, `<span class="badge b-mute">未同步</span>`, false) : emptyInner;
+  if (n >= 1048576) return g1(n / 1048576) + " MiB";
+  if (n >= 1024) return Math.round(n / 1024) + " KiB";
+  return n > 0 ? `${Math.round(n)} B` : "0 B";
+}
+
+/** GiB 格式化（与 colabDriveMetrics 口径一致）。 @param {number | null | undefined} v */
+function driveFmtGb(v) {
+  const n = Number(v);
+  if (v == null || !Number.isFinite(n)) return "—";
+  if (n > 0 && n < 0.05) return "<0.1";
+  return n >= 100 ? String(Math.round(n)) : g1(n);
+}
+
+/** 获取当前用户在「共享盘 → Google Drive」可见的 Colab 池（分个人/池主池与加入的他人共享池）。 */
+function driveStoragePools() {
+  const raw = typeof colabPoolsList === "function" ? colabPoolsList() : [];
+  /** @type {any[]} */
+  const hosts = D.hosts || [];
+  const hostsById = new Map(hosts.map(h => [h.id, h]));
+  /** @type {any[]} */
+  const mine = [];
+  /** @type {any[]} */
+  const sharedByOthers = [];
+  for (const p of raw) {
+    if (!p) continue;
+    const isShell = typeof colabIsUnactivatedShell === "function" && typeof colabPoolLiveEntries === "function"
+      && colabIsUnactivatedShell(p, colabPoolLiveEntries(p, hostsById));
+    const hasData = p.drive_storage != null || !!(p.drive && (p.drive.total_gb > 0 || p.drive.used_gb != null)) || !!p.drive_summary?.at;
+    if (isShell && !hasData) continue;
+    if (p.is_owner) mine.push(p);
+    else sharedByOthers.push(p);
   }
-  const denom = total > 0 ? total : Math.max(used, 0);
-  const usedPct = dm ? dm.usedPct : 0;
-  const high = dm ? dm.high : false;
-  const trashAlert = trash >= 0.5 || (high && trash >= 0.1);
-  const activeUsers = userEntries.filter(u => u.inPool);
-  const exMembers = userEntries.filter(u => !u.inPool);
-  const P = gb => denom > 0 ? Math.max(0, Math.min(100, 100 * gb / denom)) : 0;
-  const shrinkScale = dm && scanLiveSum > live + 0.05 && scanLiveSum > 0 ? live / scanLiveSum : 1;
-  const barP = gb => P(gb * shrinkScale);
-  const driftTip = shrinkScale < 1 ? "（按最新实时占比缩放；目录扫描尚未刷新）" : "";
-  const segs = [];
-  const legend = [];
-  const bkRows = [];
-  const addBkRow = (dotColor, dotCls, nameHtml, kindTxt, gb, note = "") => {
-    const pctNum = denom > 0 ? Math.round(1000 * gb / denom) / 10 : 0;
-    const barW = denom > 0 ? Math.max(gb > 0 ? 1 : 0, Math.min(100, 100 * gb / denom)) : 0;
-    bkRows.push(`<tr>
-      <td><i class="dot ${dotCls}" style="background:${dotColor}"></i> ${nameHtml}${kindTxt ? ` <span class="sm mut">${esc(kindTxt)}</span>` : ""}</td>
-      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: dotColor, cls: dotCls}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${fmtGb(gb)} GiB</span></div></td>
-      <td class="r sm mut nw">${pctNum.toFixed(1)}%${note ? ` · ${esc(note)}` : ""}</td>
-    </tr>`);
+  return {mine, sharedByOthers, all: [...mine, ...sharedByOthers]};
+}
+
+function hasDriveDisk() {
+  return driveStoragePools().all.length > 0;
+}
+
+/** 多共享盘顶栏选项卡模型（复用全站唯一 resourceTabs；仅一类存储域时不显冗余选项卡）。 */
+function diskTabsModel(r = route()) {
+  const hasPlatform = !!(D.disk?.df || D.disk?.error);
+  const {all} = driveStoragePools();
+  const hasDrive = all.length > 0;
+  /** @type {[string, string, string][]} */
+  const tabs = [];
+  if (hasPlatform) tabs.push(["all", "平台共享盘", ""]);
+  if (hasDrive) {
+    const low = all.some(p => !!p?.drive_storage?.space_low);
+    const ct = all.length > 1 ? `<span class="ct${low ? " bad" : ""}">${all.length}</span>` : (low ? `<span class="ct bad">!</span>` : "");
+    tabs.push(["drive", "Google Drive", ct]);
+  }
+  let activeTab = r?.tab === "drive" ? "drive" : "all";
+  if (activeTab === "all" && !hasPlatform && hasDrive) activeTab = "drive";
+  return {hasPlatform, hasDrive, tabs, activeTab};
+}
+
+function diskTabsHtml(r = route()) {
+  const m = diskTabsModel(r);
+  if (m.tabs.length <= 1) return "";
+  return resourceTabs("共享盘类型", "#/disk", m.activeTab, m.tabs);
+}
+
+/**
+ * 归一化单个 Colab 池的 drive_storage 视图（优先直接消费后端 PR1 字段；旧快照缺字段时按权限安全降级）。
+ * @param {any} pool
+ */
+function driveStorageForPool(pool) {
+  if (!pool) return null;
+  if (pool.drive_storage !== undefined) return pool.drive_storage;
+  const dr = pool.is_owner && pool.drive && typeof pool.drive === "object" ? pool.drive : null;
+  const ds = pool.drive_summary && typeof pool.drive_summary === "object" ? pool.drive_summary : null;
+  const hasDs = !!(ds && (ds.at != null || (ds.by_user && Object.keys(ds.by_user).length > 0) || Number(ds.shared) > 0 || Number(ds.trash) > 0));
+  if (!pool.is_owner) {
+    return {space_low: false, projects: [], shared_dirs: [], truncated: !!ds?.truncated};
+  }
+  if (!dr && !hasDs) return null;
+  const dm = colabDriveMetrics(dr);
+  const sc = dr?.scan && typeof dr.scan === "object" ? dr.scan : null;
+  const totalBytes = dm ? Math.round(dm.total * GIB) : null;
+  const usedBytes = dm ? Math.round(dm.used * GIB) : null;
+  const trashBytes = dm && dm.hasTrash ? Math.round(dm.trash * GIB) : (Number(ds?.trash) || 0);
+  const projects = Object.entries(sc?.projects || {})
+    .map(([name, gb]) => ({name, bytes: Math.max(0, Math.round(Number(gb || 0) * GIB)), files: 0, subdirs: []}))
+    .filter(x => x.bytes > 0)
+    .sort((a, b) => b.bytes - a.bytes);
+  const sharedDirs = Object.entries(sc?.shared || {})
+    .map(([name, gb]) => ({name, bytes: Math.max(0, Math.round(Number(gb || 0) * GIB)), files: 0, subdirs: []}))
+    .filter(x => x.bytes > 0)
+    .sort((a, b) => b.bytes - a.bytes);
+  const ownerLow = String(pool.owner || "").toLowerCase();
+  const members = Object.entries(ds?.by_user || {})
+    .filter(([u]) => u.toLowerCase() !== ownerLow)
+    .map(([user, info]) => ({user, bytes: Number(info?.bytes ?? info) || 0, in_pool: info?.in_pool !== false}))
+    .sort((a, b) => (a.in_pool === b.in_pool ? 0 : a.in_pool ? -1 : 1) || b.bytes - a.bytes);
+  const projectsBytes = projects.reduce((a, x) => a + x.bytes, 0);
+  const sharedBytes = sharedDirs.reduce((a, x) => a + x.bytes, 0) + (Number(ds?.shared) || 0);
+  const membersBytes = members.reduce((a, x) => a + x.bytes, 0);
+  const otherBytes = usedBytes != null ? Math.max(0, usedBytes - projectsBytes - membersBytes - sharedBytes - trashBytes) : null;
+  return {
+    total_bytes: totalBytes,
+    used_bytes: usedBytes,
+    projects_bytes: projectsBytes,
+    members_bytes: membersBytes,
+    shared_bytes: sharedBytes,
+    trash_bytes: trashBytes,
+    other_bytes: otherBytes,
+    history: Array.isArray(dr?.history) ? dr.history : [],
+    space_low: !!dm?.high,
+    truncated: !!ds?.truncated,
+    projects,
+    shared_dirs: sharedDirs,
+    ...(members.length ? {members} : {}),
   };
-  activeUsers.forEach((u, idx) => {
-    const col = typeof poolMemColor === "function" ? poolMemColor(u.name, idx) : DKC(u.name);
-    const roleTxt = u.isOwner ? "池主" : "成员";
-    if (u.gb > 0) {
-      segs.push(seg(barP(u.gb), col, `${u.name}（${roleTxt}）：${fmtGb(u.gb)} GiB${driftTip}`, u.name));
-      legend.push([col, `${u.name} ${fmtGb(u.gb)} GiB`, ""]);
+}
+
+/**
+ * 渲染可原地展开白名单二级子目录的表格行（第一区与第二区共用唯一实现；绝不整行直跳项目页）。
+ * @param {string} poolId
+ * @param {string} groupKey
+ * @param {any[]} dirs
+ * @param {number} denomBytes
+ * @param {{kind: "project" | "shared", showPct?: boolean}} opts
+ */
+function driveDirRowsHtml(poolId, groupKey, dirs, denomBytes, opts) {
+  const list = Array.isArray(dirs) ? dirs : [];
+  const isProj = opts.kind === "project";
+  const showPct = opts.showPct !== false && denomBytes > 0;
+  return list.map(d => {
+    const name = String(d?.name || "");
+    if (!name) return "";
+    const bytes = Math.max(0, Number(d?.bytes) || 0);
+    const files = Math.max(0, Math.round(Number(d?.files) || 0));
+    const subdirs = Array.isArray(d?.subdirs) ? d.subdirs : [];
+    const expKey = `${poolId}:${groupKey}:${name}`;
+    const open = DRIVE_DIR_OPEN.has(expKey);
+    const dotCol = isProj ? color(name) : "var(--pub)";
+    const labelTxt = isProj ? name : (DRIVE_SHARED_LABELS[name] || name);
+    const pctNum = showPct ? (Math.round(1000 * bytes / denomBytes) / 10) : null;
+    const barW = denomBytes > 0 ? Math.max(bytes > 0 ? 1 : 0, Math.min(100, 100 * bytes / denomBytes)) : 0;
+    const projLink = isProj && visibleProject(name)
+      ? `<a class="drive-proj-lnk sm nw" href="#/p/${encodeURIComponent(name)}" ${tip(`打开项目 ${name}`)}>项目 →</a>`
+      : "";
+    const metaRight = [
+      pctNum != null ? `${pctNum.toFixed(1)}%` : "",
+      files > 0 ? `${files.toLocaleString()} 个文件` : "",
+    ].filter(Boolean).join(" · ");
+    const subCountTxt = subdirs.length ? `<span class="sm mut nw">${subdirs.length} 个子目录</span>` : "";
+    const mainRow = `<tr class="drive-dir-row${open ? " is-open" : ""}" tabindex="0" role="button" aria-expanded="${open}" data-drive-exp="${esc(expKey)}">
+      <td><span class="drive-dir-name"><span class="drive-chev" aria-hidden="true">${icon("chev")}</span><i class="dot" style="background:${dotCol}"></i><b>${esc(labelTxt)}</b>${subCountTxt}${projLink}</span></td>
+      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: dotCol}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${driveFmtBytes(bytes)}</span></div></td>
+      <td class="r sm mut nw">${metaRight || "—"}</td>
+    </tr>`;
+    if (!open) return mainRow;
+    const subDenom = Math.max(bytes, subdirs.reduce((a, x) => a + Math.max(0, Number(x?.bytes) || 0), 0), 1);
+    if (!subdirs.length) {
+      const emptyTxt = files > 0 ? `共 ${files.toLocaleString()} 个文件，暂无二级子目录明细` : "暂无二级子目录明细";
+      return mainRow + `<tr class="drive-sub-row drive-sub-empty-row" data-drive-sub="${esc(expKey)}"><td colspan="3" class="sm mut drive-sub-name">${emptyTxt}</td></tr>`;
     }
-    const pCnt = Object.keys(u.projs || {}).length;
-    addBkRow(col, "", `<b>${esc(u.name)}</b>`, roleTxt, u.gb, pCnt ? `${pCnt} 个项目` : "");
-  });
-  if (sharedGb > 0) {
-    segs.push(seg(barP(sharedGb), "var(--pub)", `公共资产（shared/）：${fmtGb(sharedGb)} GiB${driftTip}`, "公共资产"));
-    legend.push(["var(--pub)", `公共资产 ${fmtGb(sharedGb)} GiB`, ""]);
-    addBkRow("var(--pub)", "", `<b>公共资产</b> <code>shared/</code>`, "全池共用", sharedGb);
+    const subRows = subdirs.map(sd => {
+      const sName = String(sd?.name || "");
+      const sBytes = Math.max(0, Number(sd?.bytes) || 0);
+      const sFiles = Math.max(0, Math.round(Number(sd?.files) || 0));
+      const sPct = Math.round(1000 * sBytes / subDenom) / 10;
+      const sW = Math.max(sBytes > 0 ? 2 : 0, Math.min(100, 100 * sBytes / subDenom));
+      const sMeta = [`${sPct.toFixed(1)}%`, sFiles > 0 ? `${sFiles.toLocaleString()} 个文件` : ""].filter(Boolean).join(" · ");
+      return `<tr class="drive-sub-row" data-drive-sub="${esc(expKey)}">
+        <td class="drive-sub-name"><code>${esc(sName)}</code></td>
+        <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: sW, bg: dotCol}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${driveFmtBytes(sBytes)}</span></div></td>
+        <td class="r sm mut nw">${sMeta}</td>
+      </tr>`;
+    }).join("");
+    return mainRow + subRows;
+  }).join("");
+}
+
+/** 表格分组标题行。 @param {string} title @param {string} [sub] */
+function driveGroupHeaderRow(title, sub = "") {
+  return `<tr class="drive-grp-hd"><td colspan="3"><b>${esc(title)}</b>${sub ? ` <span class="sm mut">${esc(sub)}</span>` : ""}</td></tr>`;
+}
+
+/** 第一区「我的 Google Drive」单卡（池主视角，复用 storageOverviewCard / storageBar / storageTrendSvg）。 @param {any} pool */
+function driveOwnerCard(pool) {
+  const ds = driveStorageForPool(pool);
+  const pid = String(pool?.pool_id || "");
+  const syncedAt = pool?.drive_summary?.at ?? pool?.drive?.at ?? pool?.drive?.updated_at ?? null;
+  const subParts = [
+    pool?.label ? esc(pool.label) : "",
+    pool?.drive?.remote ? `远端 <code>${esc(pool.drive.remote)}</code>` : "",
+    syncedAt ? `同步于 ${esc(tsNear(syncedAt))}` : "",
+  ].filter(Boolean).join(" · ");
+  const colabLink = `<a class="btn mini-btn" href="#/colab/mine">Colab 池 →</a>`;
+  if (!ds) {
+    return `<div data-drive-pool="${esc(pid)}" data-drive-zone="owner">${storageOverviewCard({
+      title: "我的 Google Drive",
+      sub: subParts || "仅本人可见",
+      help: helpTip("colab_drive"),
+      extra: `<span class="sp"></span>${colabLink}`,
+      card: true,
+      cls: "drive-owner-card",
+      emptyHtml: `<div class="sm mut">尚未同步 Google Drive 空间数据。在本机运行 <code>labmon colab drive-login</code> 与 <code>labmon colab sync --scan-drive</code> 即可同步配额、走势与白名单目录占用。</div>`,
+    })}</div>`;
   }
-  const exSum = exMembers.reduce((a, x) => a + x.gb, 0);
-  if (exSum > 0) {
-    const exTip = exMembers.map(u => `${u.name}（已移出）：${fmtGb(u.gb)} GiB`).join("\n");
-    segs.push(seg(barP(exSum), "var(--muted)", `已移出成员残留目录：${fmtGb(exSum)} GiB${driftTip}\n${exTip}`, "离池残留", "hatch"));
-    legend.push(["var(--muted)", `离池残留 ${fmtGb(exSum)} GiB`, "hatch"]);
+  const totalB = ds.total_bytes != null && ds.total_bytes > 0 ? Number(ds.total_bytes) : 0;
+  const usedB = ds.used_bytes != null ? Math.max(0, Number(ds.used_bytes)) : null;
+  const projB = Math.max(0, Number(ds.projects_bytes) || 0);
+  const memB = Math.max(0, Number(ds.members_bytes) || 0);
+  const shB = Math.max(0, Number(ds.shared_bytes) || 0);
+  const trashB = Math.max(0, Number(ds.trash_bytes) || 0);
+  const otherB = ds.other_bytes != null ? Math.max(0, Number(ds.other_bytes)) : null;
+  const sumKnown = projB + memB + shB + trashB + (otherB || 0);
+  const effUsedB = usedB != null ? usedB : sumKnown;
+  const freeB = totalB > 0 ? Math.max(0, totalB - effUsedB) : null;
+  const liveB = Math.max(0, effUsedB - trashB);
+  const usedPct = totalB > 0 ? Math.min(100, Math.round(100 * effUsedB / totalB)) : 0;
+  const high = !!ds.space_low || usedPct >= 85;
+  const trashGb = trashB / GIB;
+  const trashAlert = trashGb >= 0.5 || (high && trashGb >= 0.1);
+  const denomB = totalB > 0 ? totalB : Math.max(effUsedB, 1);
+  const P = b => denomB > 0 ? Math.max(0, Math.min(100, 100 * b / denomB)) : 0;
+  // 实时额度先更新、目录扫描仍在冷却期时，旧明细之和可能高于最新活跃占用：等比缩放进 liveB 宽度并提示刷新
+  const scanLiveB = projB + memB + shB;
+  const shrinkScale = usedB != null && scanLiveB > liveB + 0.05 * GIB && scanLiveB > 0 ? liveB / scanLiveB : 1;
+  const barP = b => P(b * shrinkScale);
+  const driftTip = shrinkScale < 1 ? "（按最新活跃占比缩放；目录扫描尚未刷新）" : "";
+
+  // 顶部总额度分段条（复用唯一 storageBar）
+  const segs = [];
+  /** @type {[string, string, string][]} */
+  const legend = [];
+  if (projB > 0) {
+    segs.push(seg(barP(projB), "var(--accent)", `我的项目：${driveFmtBytes(projB)}${driftTip}`, "我的项目"));
+    legend.push(["var(--accent)", `我的项目 ${driveFmtBytes(projB)}`, ""]);
   }
-  for (const u of exMembers) {
-    addBkRow("var(--muted)", "hatch", `<b>${esc(u.name)}</b> <code>users/${esc(u.name)}/</code>`, "已移出成员 · 可清理回收", u.gb);
+  if (memB > 0) {
+    segs.push(seg(barP(memB), "var(--heat)", `池内成员：${driveFmtBytes(memB)}${driftTip}`, "池内成员"));
+    legend.push(["var(--heat)", `池内成员 ${driveFmtBytes(memB)}`, ""]);
   }
-  const otherGb = Math.max(0, live - scanLiveSum);
-  if (otherGb > 0.05) {
-    segs.push(seg(P(otherGb), "var(--faint)", `Drive 其他文件：${fmtGb(otherGb)} GiB（池外其他文件或扫描后新增汇总）`, "Drive 其他", "hatch"));
-    legend.push(["var(--faint)", `其他 ${fmtGb(otherGb)} GiB`, "hatch"]);
-    addBkRow("var(--faint)", "hatch", "Drive 其他文件", "非池目录或新增汇总", otherGb);
+  if (shB > 0) {
+    segs.push(seg(barP(shB), "var(--pub)", `公共共享：${driveFmtBytes(shB)}${driftTip}`, "公共共享"));
+    legend.push(["var(--pub)", `公共共享 ${driveFmtBytes(shB)}`, ""]);
   }
-  if (trash > 0) {
-    segs.push(seg(P(trash), "var(--warn)", `回收站：${fmtGb(trash)} GiB（清空 Drive 回收站可释放）`, "回收站", "hatch"));
-    legend.push(["var(--warn)", `回收站 ${fmtGb(trash)} GiB`, "hatch"]);
-    addBkRow("var(--warn)", "hatch", "回收站（可清理）", "清空 Drive 回收站释放", trash);
+  if (otherB != null && otherB > 0) {
+    segs.push(seg(P(otherB), "var(--muted)", `Drive 其他文件：${driveFmtBytes(otherB)}（非 labmon 文件脱敏汇总）`, "Drive 其他", "hatch"));
+    legend.push(["var(--muted)", `Drive 其他 ${driveFmtBytes(otherB)}`, "hatch"]);
   }
-  if (total > 0) legend.push(["var(--bad)", "85% 预警线", ""]);
+  if (trashB > 0) {
+    segs.push(seg(P(trashB), "var(--warn)", `回收站：${driveFmtBytes(trashB)}（清空可释放）`, "回收站", "hatch"));
+    legend.push(["var(--warn)", `回收站 ${driveFmtBytes(trashB)}`, "hatch"]);
+  }
+  if (totalB > 0) legend.push(["var(--bad)", "85% 预警线", ""]);
+
+  // 横幅：回收站清理、空间紧张、截断、离池残留、目录扫描过期
+  const cleanupCmd = "labmon colab drive-cleanup";
+  const trashActs = trashB > 0
+    ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="${cleanupCmd}">复制清空命令</button></div>`
+    : "";
   const banners = [];
+  const members = Array.isArray(ds.members) ? ds.members : [];
+  const exMembers = members.filter(m => m && m.in_pool === false);
+  if (trashAlert) {
+    banners.push({
+      kind: high ? "bad" : "warn",
+      html: `${high ? `总盘已用 <b>${usedPct}%</b>，` : ""}回收站占用 <b>${driveFmtBytes(trashB)}</b>，清空可立即释放空间。${trashActs}`,
+    });
+  } else if (high) {
+    banners.push({
+      kind: usedPct >= 95 ? "bad" : "warn",
+      html: `总盘已用 <b>${usedPct}%</b>${freeB != null ? `（剩 ${driveFmtBytes(freeB)}）` : ""}，建议清理旧产物或清空回收站。${trashActs}`,
+    });
+  } else if (trashB > 0) {
+    banners.push({kind: "note", html: `回收站当前有 <b>${driveFmtBytes(trashB)}</b> 可清理。${trashActs}`});
+  }
   if (shrinkScale < 1) {
     banners.push({
       kind: "note",
-      html: isOwner
-        ? `最新实时额度已用 <b>${fmtGb(used)} GiB</b>（活跃 ${fmtGb(live)} GiB），低于上次目录扫描合计（${fmtGb(scanLiveSum)} GiB，可能近期删除过文件）；进度条已按最新占比缩放，运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 可刷新按人明细。`
-        : `最新实时额度已用 <b>${fmtGb(used)} GiB</b>，低于上次目录扫描合计；进度条已按最新占比缩放，待池主刷新目录扫描后更新明细。`,
-    });
-  }
-  if (truncated) {
-    banners.push({
-      kind: "warn",
-      html: `本次目录扫描达到单次预算上限，以下为部分统计结果；清理冗余小文件后重新同步可获完整占比。`,
+      html: `最新活跃占用 <b>${driveFmtBytes(liveB)}</b>，低于上次目录扫描合计（${driveFmtBytes(scanLiveB)}），总占用条已按最新占比缩放；运行 <code>labmon colab sync --scan-drive</code> 可刷新明细。`,
     });
   }
   if (exMembers.length) {
-    const listTxt = exMembers.map(u => `<b>${esc(u.name)}</b>（<code>users/${esc(u.name)}/</code>，${fmtGb(u.gb)} GiB）`).join("、");
-    banners.push({
-      kind: "warn",
-      html: `<div class="colab-drive-ex">检测到已移出本池的成员残留目录：${listTxt}。如需回收空间，可由池主确认备份后在 Google Drive 中清理对应目录。</div>`,
-    });
+    const exTxt = exMembers.map(m => `<b>${esc(m.user)}</b>（${driveFmtBytes(m.bytes)}）`).join("、");
+    banners.push({kind: "warn", html: `检测到已离池成员残留目录：${exTxt}。确认备份后可在 Google Drive 中清理释放空间。`});
   }
-  if (trashAlert) {
-    const trashActs = isOwner
-      ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="labmon colab drive-cleanup">复制清空命令</button></div>`
-      : "";
-    banners.push({
-      kind: high ? "bad" : "warn",
-      html: isOwner
-        ? `回收站占用 <b>${fmtGb(trash)} GiB</b>，清空 Drive 回收站可立即释放空间。${trashActs}`
-        : `回收站占用 <b>${fmtGb(trash)} GiB</b>，可联系池主清空 Drive 回收站释放空间。`,
-    });
-  } else if (high) {
-    banners.push({
-      kind: usedPct >= 95 ? "bad" : "warn",
-      html: isOwner
-        ? `总盘已用 <b>${usedPct}%</b>（仅剩 ${fmtGb(free)} GiB），建议清理旧产物或清空回收站。`
-        : `总盘已用 <b>${usedPct}%</b>（仅剩 ${fmtGb(free)} GiB），建议清理不再需要的旧产物或提醒池主清理。`,
-    });
-  }
-  const inner = storageOverviewCard({
-    title: "",
-    sub: syncedAt ? `同步于 ${esc(tsNear(syncedAt))}${truncated ? " · 部分扫描" : ""}` : "",
-    card: false,
-    cls: "colab-drive-card",
-    kpis: [
-      {k: "总盘已用", v: total > 0 ? `${fmtGb(used)}<small> / ${fmtGb(total)} GiB</small>` : `${fmtGb(used)}<small> GiB</small>`, sub: total > 0 ? `已用 ${usedPct}% · 剩 ${fmtGb(free)} GiB` : "按成员目录汇总", bad: usedPct >= 95, warn: high && usedPct < 95},
-      {k: "公共资产", v: `${fmtGb(sharedGb)}<small> GiB</small>`, sub: "shared/ 全池共用"},
-      {k: "回收站", v: `${fmtGb(trash)}<small> GiB</small>`, sub: trash > 0 ? "清空可释放" : "无需清理", warn: trashAlert},
-      {k: "成员目录", v: `${activeUsers.length}<small> 人</small>`, sub: exMembers.length ? `另有 ${exMembers.length} 位已移出残留` : "按账号目录隔离", warn: exMembers.length > 0},
-    ],
-    barHtml: storageBar(segs, {warnPct: total > 0 ? 85 : null, warnTip: "使用率超过 85% 提醒清理 Google Drive 或清空回收站", legend}),
-    banners,
-    breakdownTitle: bkRows.length ? "按成员与公共目录占用分布" : "",
-    breakdownCols: [["归属 / 目录", false], ["占用", false], ["占比", true]],
-    breakdownRows: bkRows,
-    footHtml: isOwner
-      ? `池主可在本机运行 <code>labmon colab sync --scan-drive --pool-root &lt;本池 Drive 目录&gt;</code> 刷新分布；成员仅对本人 <code>users/&lt;账号&gt;/</code> 与公共 <code>shared/</code> 可见。`
-      : `成员仅对本人 <code>users/&lt;账号&gt;/</code> 与公共 <code>shared/</code> 可见，清空回收站与清理离池目录由池主执行。`,
-  });
-  if (!fold) return inner;
-  const pctBadge = total > 0 ? `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"}">已用 ${usedPct}%</span>` : `<span class="badge b-mute">已用 ${fmtGb(used)} GiB</span>`;
-  const exBadge = exMembers.length ? `<span class="badge b-warn">离池残留 ${exMembers.length}</span>` : "";
-  const trashBadge = trashAlert ? `<span class="badge b-warn">回收站 ${fmtGb(trash)} GiB</span>` : "";
-  const sumExtra = `${pctBadge}${total > 0 ? `<span class="sm num">剩 <b>${fmtGb(free)}</b> / ${fmtGb(total)} GiB</span>` : ""}${exBadge}${trashBadge}`;
-  return wrapFold(inner, sumExtra, high || trashAlert || exMembers.length > 0);
-}
-
-function colabDriveSec(dr, opts = {}) {
-  const card = !!opts.card, fold = !!opts.fold;
-  const foldKey = opts.foldKey || "colabDrive";
-  const dm = colabDriveMetrics(dr);
-  const wrapFold = (innerHtml, sumExtra, autoOpen = false) => {
-    const saved = ST.get("cardOpen", {})[foldKey];
-    const isOpen = saved !== undefined ? !!saved : !!autoOpen;
-    if (!card) {
-      return poolFoldSec({
-        cls: "fold colab-drive-fold",
-        attrs: ` data-fold="${esc(foldKey)}"`,
-        open: isOpen,
-        title: "Google Drive 空间与回收站",
-        metaHtml: `${helpTip("colab_drive")}${sumExtra}`,
-        bodyCls: "pool-racks-body colab-drive-body",
-        bodyHtml: innerHtml,
-      });
-    }
-    return `<details class="card fold colab-drive-fold" data-storage-card="card" data-fold="${esc(foldKey)}"${isOpen ? " open" : ""}>
-      <summary class="chd wrap colab-drive-sum">${icon("chev")}<b>Google Drive 空间与回收站</b>${helpTip("colab_drive")}${sumExtra}<span class="sp"></span><span class="sm mut colab-drive-tgl" aria-hidden="true"></span></summary>
-      <div class="colab-drive-body">${innerHtml}</div>
-    </details>`;
-  };
-  if (!dm) {
-    const inner = storageOverviewCard({
-      title: fold ? "" : "Google Drive",
-      sub: fold ? "" : "仅本人可见 · 额度、回收站与脱敏分布",
-      help: fold ? "" : helpTip("colab_drive"),
-      card: fold ? false : card,
-      cls: "colab-drive-card",
-      emptyHtml: `<div class="sm mut">尚未同步 Google Drive 额度。在本机运行 <code>labmon colab drive-login</code> 完成纯 Python 授权后，再运行 <code>labmon colab sync</code> 即可同步额度与走势；需要按项目/共享目录分布时加 <code>--scan-drive</code>。</div>`,
-    });
-    return fold ? wrapFold(inner, `<span class="badge b-mute">未同步</span><span class="sm mut">仅本人可见 · 额度与回收站</span>`, false) : inner;
-  }
-  const {total, used, hasTrash, trash, free, live, usedPct, high, trashAlert, fmtGb} = dm;
-  const sc = dr.scan && typeof dr.scan === "object" ? dr.scan : null;
-  const scope = sc?.scope === "labmon_only" ? "labmon_only" : sc?.scope === "full" ? "full" : null;
-  const P = gb => total > 0 ? Math.max(0, Math.min(100, 100 * gb / total)) : 0;
-
-  let scopeBadge = `<span class="badge b-mute" ${tip("尚未运行目录分布扫描，目前仅展示云盘总额度与回收站大小")}>仅额度</span>`;
-  if (scope === "full") {
-    scopeBadge = `<span class="badge b-ok" ${tip("全盘脱敏汇总：在本机按白名单聚合项目与共享目录，其余统称 Drive 其他，绝不上传私有文件名或路径")}>全盘扫描</span>`;
-  } else if (scope === "labmon_only") {
-    scopeBadge = `<span class="badge b-warn" ${tip("全盘扫描超时或条目超过 50,000 条已切换为简化统计，仅扫描 labmon/ 目录，Drive 其他区域按总额反推")}>仅扫描 labmon/</span>`;
+  if (ds.truncated) {
+    banners.push({kind: "warn", html: "目录明细达到单次上报体积上限，已按体积省略部分小项。"});
   }
 
-  const segs = [];
-  const legend = [];
-  const bkRows = [];
-  const addBkRow = (dotColor, dotCls, nameHtml, kindTxt, gb, note = "") => {
-    const pctNum = total > 0 ? Math.round(1000 * gb / total) / 10 : 0;
-    const barW = total > 0 ? Math.max(gb > 0 ? 1 : 0, Math.min(100, 100 * gb / total)) : 0;
-    bkRows.push(`<tr>
-      <td><i class="dot ${dotCls}" style="background:${dotColor}"></i> ${nameHtml}${kindTxt ? ` <span class="sm mut">${esc(kindTxt)}</span>` : ""}</td>
-      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: dotColor, cls: dotCls}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg" ${tip(`${fmtGb(gb)} GiB`)}>${fmtGb(gb)} GiB</span></div></td>
-      <td class="r sm mut nw">${pctNum.toFixed(1)}%${note ? ` · ${esc(note)}` : ""}</td>
-    </tr>`);
-  };
-
-  let scanDriftNote = "";
-  const scanTimeTxt = sc?.at ? tsNear(sc.at) : "";
-  if (sc) {
-    const projs = Object.entries(sc.projects || {})
-      .map(([k, v]) => [k, Math.max(0, Number(v) || 0)])
-      .filter(([, v]) => v > 0)
-      .sort((a, b) => b[1] - a[1]);
-    const sharedEntries = Object.entries(sc.shared || {})
-      .map(([k, v]) => [k, Math.max(0, Number(v) || 0)])
-      .filter(([, v]) => v > 0)
-      .sort((a, b) => b[1] - a[1]);
-    const projSum = projs.reduce((a, [, v]) => a + v, 0);
-    const sharedSum = sharedEntries.reduce((a, [, v]) => a + v, 0);
-    const labmonSum = projSum + sharedSum;
-    const otherVal = sc.other_drive_gb != null
-      ? Math.max(0, Number(sc.other_drive_gb) || 0)
-      : Math.max(0, live - labmonSum);
-
-    // 始终以最新额度（live + trash = used）决定总占用条宽度（#736 Codex P2）：
-    // 扫描后若新增写入则补「未统计变动」斜纹段；若删除导致缓存分布大于最新活跃占用则等比缩放进 live 宽度并提示重扫
-    const scanLiveSum = labmonSum + otherVal;
-    const liveGap = live - scanLiveSum;
-    const shrinkScale = scanLiveSum > live + 0.05 && scanLiveSum > 0 ? live / scanLiveSum : 1;
-    const barP = gb => P(gb * shrinkScale);
-    const unscanned = liveGap > 0.05 ? liveGap : 0;
-    const driftSuffix = shrinkScale < 1
-      ? `（按最新活跃占比缩放；缓存扫于 ${scanTimeTxt || "早前"}）`
-      : "";
-
-    const topProjs = projs.slice(0, 6), restProjs = projs.slice(6);
-    for (const [p, gb] of topProjs) {
-      segs.push(seg(barP(gb), color(p), `项目 ${p}：${fmtGb(gb)} GiB${driftSuffix}`, p));
-      legend.push([color(p), `${p} ${fmtGb(gb)}`, ""]);
-    }
-    if (restProjs.length) {
-      const rb = restProjs.reduce((a, [, v]) => a + v, 0);
-      segs.push(seg(barP(rb), "var(--faint)", `其余 ${restProjs.length} 个项目：${fmtGb(rb)} GiB${driftSuffix}`, "其他项目"));
-      legend.push(["var(--faint)", `其余项目 ${fmtGb(rb)}`, ""]);
-    }
-    if (sharedSum > 0) {
-      const shTip = sharedEntries.map(([k, v]) => `${DRIVE_SHARED_LABELS[k] || k}：${fmtGb(v)} GiB`).join("\n");
-      segs.push(seg(barP(sharedSum), "var(--faint)", `labmon 共享目录：${fmtGb(sharedSum)} GiB${driftSuffix}\n${shTip}`, "共享"));
-      legend.push(["var(--faint)", `共享目录 ${fmtGb(sharedSum)}`, ""]);
-    }
-    if (otherVal > 0.01) {
-      const othTip = scope === "labmon_only"
-        ? `Drive 其他文件：约 ${fmtGb(otherVal)} GiB（仅扫 labmon/，按活跃占用反推，不含私有路径）${driftSuffix}`
-        : `Drive 其他非 labmon 文件：${fmtGb(otherVal)} GiB（脱敏汇总，不列私有路径）${driftSuffix}`;
-      segs.push(seg(barP(otherVal), "var(--muted)", othTip, "Drive 其他", "hatch"));
-      legend.push(["var(--muted)", `Drive 其他 ${fmtGb(otherVal)}`, "hatch"]);
-    }
-    if (unscanned > 0.05) {
-      const gapTip = `扫描后新增或未统计占用：${fmtGb(unscanned)} GiB（最新活跃 ${fmtGb(live)} GiB − 缓存分布 ${fmtGb(scanLiveSum)} GiB；运行 labmon colab sync --scan-drive 刷新）`;
-      segs.push(seg(P(unscanned), "color-mix(in srgb, var(--accent) 45%, var(--muted))", gapTip, "未统计变动", "hatch"));
-      legend.push(["color-mix(in srgb, var(--accent) 45%, var(--muted))", `未统计变动 ${fmtGb(unscanned)}`, "hatch"]);
-    }
-    if (trash > 0.01) {
-      segs.push(seg(P(trash), "var(--warn)", `回收站：${fmtGb(trash)} GiB（清空 Drive 回收站可释放）`, "回收站", "hatch"));
-      legend.push(["var(--warn)", `回收站 ${fmtGb(trash)}`, "hatch"]);
-    }
-    if (Math.abs(liveGap) >= 0.5) {
-      scanDriftNote = liveGap > 0
-        ? `当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布多 ${fmtGb(liveGap)} GiB（已斜纹标出「未统计变动」）`
-        : `当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布少 ${fmtGb(-liveGap)} GiB（进度条按最新占比缩放）`;
-    }
-
-    for (const [p, gb] of projs) {
-      const link = visibleProject(p) ? `<a href="#/p/${encodeURIComponent(p)}"><b>${esc(p)}</b></a>` : `<b>${esc(p)}</b>`;
-      addBkRow(color(p), "", link, "labmon 项目", gb);
-    }
-    for (const [k, gb] of sharedEntries) {
-      addBkRow("var(--faint)", "", esc(DRIVE_SHARED_LABELS[k] || k), "labmon 共享", gb);
-    }
-    if (otherVal > 0.01 || scope === "labmon_only") {
-      addBkRow("var(--muted)", "hatch", "Drive 其他文件", scope === "labmon_only" ? "未扫全盘 · 总额反推" : "非 labmon · 脱敏汇总", otherVal);
-    }
-    if (unscanned > 0.05) {
-      addBkRow("color-mix(in srgb, var(--accent) 45%, var(--muted))", "hatch", "未统计变动", "扫描后新增，待 --scan-drive 更新", unscanned);
-    }
-    if (trash > 0.01) {
-      addBkRow("var(--warn)", "hatch", "回收站（可清理）", "清空 Drive 回收站释放", trash);
-    }
-  } else {
-    if (live > 0.01) {
-      segs.push(seg(P(live), "var(--accent)", `活跃已用：${fmtGb(live)} GiB（已用 − 回收站）`, "活跃已用"));
-      legend.push(["var(--accent)", `活跃已用 ${fmtGb(live)} GiB`, ""]);
-    }
-    if (trash > 0.01) {
-      segs.push(seg(P(trash), "var(--warn)", `回收站：${fmtGb(trash)} GiB（清空 Drive 回收站可释放）`, "回收站", "hatch"));
-      legend.push(["var(--warn)", `回收站 ${fmtGb(trash)} GiB`, "hatch"]);
-    }
-  }
-  legend.push(["var(--bad)", "85% 预警线", ""]);
-
-  const cleanupCmd = "labmon colab drive-cleanup";
-  const trashCopyTip = "复制本机清空命令（纯 Python Drive v3 清空个人回收站并自动同步额度）";
-  const trashActsHtml = hasTrash && trash > 0.01
-    ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="${esc(cleanupCmd)}" ${tip(trashCopyTip)}>复制清空命令</button></div><div class="sm mut drive-trash-note">看板不存个人 Google 凭据，请打开官方回收站或在本机终端执行命令清理。</div>`
-    : "";
-
-  const banners = [];
-  if (trashAlert) {
-    const tPct = total > 0 ? Math.round(100 * trash / total) : 0;
-    banners.push({
-      kind: high ? "bad" : "warn",
-      html: `${high ? `总盘已用 <b>${usedPct}%</b>（超过 85% 预警线），` : ""}回收站占用 <b>${fmtGb(trash)} GiB</b>${tPct > 0 ? `（占总盘 ${tPct}%）` : ""}：清空回收站可立即释放约 ${fmtGb(trash)} GiB 空间。${trashActsHtml}`,
-    });
-  } else if (high) {
-    banners.push({
-      kind: usedPct >= 95 ? "bad" : "warn",
-      html: `总盘已用 <b>${usedPct}%</b>（超过 85% 预警线，仅剩 ${fmtGb(free)} GiB），建议清理旧产物或清空回收站。`,
-    });
-  }
-  const notes = [];
-  if (!trashAlert && trashActsHtml) {
-    notes.push(`回收站当前有 <b>${fmtGb(trash)} GiB</b> 可清理`);
-  }
-  if (scanDriftNote) notes.push(scanDriftNote);
-  if (scope === "labmon_only") {
-    notes.push("当前为<b>仅扫描 labmon/</b>简化统计（Drive 其他按总额反推）");
-  } else if (!sc) {
-    notes.push("尚未扫描按项占用分布（变动超 64 MiB 且满冷却自动扫）");
-  }
-  const needScanCmd = !!(scanDriftNote || scope === "labmon_only" || !sc);
-  const scanCmd = "labmon colab sync --scan-drive";
-  if (notes.length) {
-    const cmdLine = needScanCmd
-      ? `<div class="storage-note-cmd"><code>${scanCmd}</code><button type="button" class="btn mini-btn" data-copy="${scanCmd}">复制命令</button></div>`
-      : "";
-    banners.push({
-      kind: "note",
-      html: `<div>${notes.join("；")}。</div>${!trashAlert && trashActsHtml ? trashActsHtml : ""}${cmdLine}`,
-    });
-  }
-
-  const histPts = (Array.isArray(dr.history) ? dr.history : [])
+  // 近 30 天趋势图（复用唯一 storageTrendSvg）
+  const histPts = (Array.isArray(ds.history) ? ds.history : [])
     .map(p => {
       if (!p || p.t == null) return null;
       const hv = p.used_gb != null ? Number(p.used_gb)
@@ -744,38 +665,190 @@ function colabDriveSec(dr, opts = {}) {
     .filter(Boolean);
   const trendHtml = storageTrendSvg(histPts, {compact: false, label: "Drive 已用容量走势（近 30 天）", color: high ? "var(--warn)" : "var(--accent)"});
 
-  const subParts = [
-    dr.remote ? `远端 <code>${esc(dr.remote)}</code>` : "",
-    dr.at ? `同步于 ${esc(tsNear(dr.at))}` : "",
-    sc?.at ? `分布扫于 ${esc(tsNear(sc.at))}` : "",
-  ].filter(Boolean).join(" · ");
+  // 4 组收纳表格
+  /** @type {string[]} */
+  const bkRows = [];
+  const projects = Array.isArray(ds.projects) ? ds.projects : [];
+  bkRows.push(driveGroupHeaderRow("我的项目", projects.length ? "点一行原地展开子目录" : "暂无已统计项目目录"));
+  if (projects.length) {
+    bkRows.push(driveDirRowsHtml(pid, "proj", projects, denomB, {kind: "project", showPct: totalB > 0}));
+  } else {
+    bkRows.push(`<tr><td colspan="3" class="sm mut">暂无项目目录明细。</td></tr>`);
+  }
 
-  const inner = storageOverviewCard({
-    title: fold ? "" : "Google Drive",
+  if (members.length) {
+    bkRows.push(driveGroupHeaderRow("池内成员占用", "按成员汇总，不可展开他人私有目录"));
+    const sortedMem = members.slice().sort((a, b) => (a.in_pool === b.in_pool ? 0 : a.in_pool ? -1 : 1) || (b.bytes || 0) - (a.bytes || 0));
+    sortedMem.forEach((m, idx) => {
+      const uName = String(m?.user || "");
+      const mBytes = Math.max(0, Number(m?.bytes) || 0);
+      const inPool = m?.in_pool !== false;
+      const col = inPool ? (typeof poolMemColor === "function" ? poolMemColor(uName, idx) : "var(--heat)") : "var(--muted)";
+      const pctNum = totalB > 0 ? (Math.round(1000 * mBytes / totalB) / 10) : null;
+      const barW = denomB > 0 ? Math.max(mBytes > 0 ? 1 : 0, Math.min(100, 100 * mBytes / denomB)) : 0;
+      const stTag = inPool ? `<span class="badge b-mute tag-sm">在池</span>` : `<span class="badge b-warn tag-sm">已离池残留</span>`;
+      bkRows.push(`<tr class="drive-member-row">
+        <td><i class="dot${inPool ? "" : " hatch"}" style="background:${col}"></i> <b>${esc(uName)}</b> ${stTag}</td>
+        <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: col, cls: inPool ? "" : "hatch"}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${driveFmtBytes(mBytes)}</span></div></td>
+        <td class="r sm mut nw">${pctNum != null ? `${pctNum.toFixed(1)}%` : "—"}</td>
+      </tr>`);
+    });
+  }
+
+  const sharedDirs = Array.isArray(ds.shared_dirs) ? ds.shared_dirs : [];
+  bkRows.push(driveGroupHeaderRow("公共共享目录", sharedDirs.length ? "cache / datasets · 点一行展开子目录" : "暂无公共共享目录"));
+  if (sharedDirs.length) {
+    bkRows.push(driveDirRowsHtml(pid, "shared", sharedDirs, denomB, {kind: "shared", showPct: totalB > 0}));
+  } else {
+    bkRows.push(`<tr><td colspan="3" class="sm mut">暂无公共共享目录明细。</td></tr>`);
+  }
+
+  bkRows.push(driveGroupHeaderRow("Drive 其他文件", "非 labmon 文件脱敏汇总，不展开私有路径"));
+  const otherPct = otherB != null && totalB > 0 ? `${(Math.round(1000 * otherB / totalB) / 10).toFixed(1)}%` : "—";
+  const otherW = otherB != null && denomB > 0 ? Math.max(otherB > 0 ? 1 : 0, Math.min(100, 100 * otherB / denomB)) : 0;
+  bkRows.push(`<tr class="drive-other-row">
+    <td><i class="dot hatch" style="background:var(--muted)"></i> Drive 其他文件 <span class="sm mut">非 labmon</span></td>
+    <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: otherW, bg: "var(--muted)", cls: "hatch"}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${otherB != null ? driveFmtBytes(otherB) : "—"}</span></div></td>
+    <td class="r sm mut nw">${otherPct}</td>
+  </tr>`);
+
+  const kpis = [
+    {
+      k: "总盘已用",
+      v: totalB > 0 ? `${driveFmtGb(effUsedB / GIB)}<small> / ${driveFmtGb(totalB / GIB)} GiB</small>` : `${driveFmtBytes(effUsedB)}`,
+      sub: totalB > 0 ? `已用 ${usedPct}% · 剩 ${driveFmtBytes(freeB)}` : "尚未上报总额度",
+      bad: usedPct >= 95,
+      warn: high && usedPct < 95,
+    },
+    {k: "活跃占用", v: `${driveFmtBytes(liveB)}`, sub: "总已用 − 回收站"},
+    {k: "回收站", v: `${driveFmtBytes(trashB)}`, sub: trashB > 0 ? "清空可释放" : "无需清理", warn: trashAlert},
+    {k: "我的项目", v: `${driveFmtBytes(projB)}`, sub: `${projects.length} 个项目目录`},
+  ];
+  const badges = high ? `<span class="badge ${usedPct >= 95 ? "b-bad" : "b-warn"}">空间紧张</span>` : "";
+
+  return `<div data-drive-pool="${esc(pid)}" data-drive-zone="owner">${storageOverviewCard({
+    title: "我的 Google Drive",
     sub: subParts,
-    help: fold ? "" : helpTip("colab_drive"),
-    badges: fold ? "" : scopeBadge,
-    card: fold ? false : card,
-    cls: "colab-drive-card",
-    kpis: [
-      {k: "总盘已用", v: `${fmtGb(used)}<small> / ${fmtGb(total)} GiB</small>`, sub: `已用 ${usedPct}% · 剩 ${fmtGb(free)} GiB`, bad: usedPct >= 95, warn: usedPct >= 85 && usedPct < 95},
-      {k: "活跃占用", v: `${fmtGb(live)}<small> GiB</small>`, sub: hasTrash ? "总已用 − 回收站" : "已用容量"},
-      {k: "回收站", v: hasTrash ? `${fmtGb(trash)}<small> GiB</small>` : "—", sub: !hasTrash ? "未上报" : trash >= 0.05 ? "清空回收站可释放" : "无需清理", warn: trashAlert},
-      {k: "剩余可用", v: `${fmtGb(free)}<small> GiB</small>`, sub: scope === "full" ? "全盘脱敏分布" : scope === "labmon_only" ? "仅扫 labmon/" : "仅云盘总额度", bad: free < 1},
-    ],
-    barHtml: storageBar(segs, {warnPct: 85, warnTip: "使用率超过 85% 提醒清理 Google Drive 或清空回收站", legend}),
+    badges,
+    help: helpTip("colab_drive"),
+    extra: `<span class="sp"></span>${colabLink}`,
+    card: true,
+    cls: "drive-owner-card",
+    kpis,
+    barHtml: storageBar(segs, {warnPct: totalB > 0 ? 85 : null, warnTip: "使用率达 85% 提醒清理", legend}),
     banners,
     trendHtml,
-    breakdownTitle: bkRows.length ? `按项脱敏占用分布${scanTimeTxt ? `（分布扫于 ${esc(scanTimeTxt)}）` : ""}（仅汇总白名单项目与共享目录，不展示私有路径）` : "",
-    breakdownCols: [["分类 / 项目", false], ["占用", false], ["占总盘", true]],
+    breakdownTitle: "分类占用明细（仅汇总白名单目录，不暴露私有路径）",
+    breakdownCols: [["目录 / 归属", false], ["占用", false], ["占比 / 文件数", true]],
     breakdownRows: bkRows,
-    footHtml: `仅本人可见 · 手动刷新分布可在本机运行 <code>labmon colab sync --scan-drive</code>。`,
-  });
-  if (!fold) return inner;
-  const pctBadge = `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"}">已用 ${usedPct}%</span>`;
-  const trashTag = trashAlert ? `<span class="badge b-warn">回收站 ${fmtGb(trash)} GiB</span>` : hasTrash && trash >= 0.05 ? `<span class="sm mut">回收站 ${fmtGb(trash)} GiB</span>` : "";
-  const sumExtra = `${scopeBadge}${pctBadge}<span class="sm num">剩 <b>${fmtGb(free)}</b> / ${fmtGb(total)} GiB</span>${trashTag}`;
-  return wrapFold(inner, sumExtra, high || trashAlert);
+    footHtml: `手动刷新分布可在本机运行 <code>labmon colab sync --scan-drive</code>。`,
+  })}</div>`;
+}
+
+/** 第二区「共享给我的池目录」单池卡片（仅本人项目与池内公共目录，不展示池主私有配额）。 @param {any} pool */
+function driveSharedCard(pool) {
+  const ds = driveStorageForPool(pool) || {space_low: false, projects: [], shared_dirs: []};
+  const pid = String(pool?.pool_id || "");
+  const label = String(pool?.label || pid);
+  const owner = String(pool?.owner || "");
+  const syncedAt = pool?.drive_summary?.at ?? null;
+  const projects = Array.isArray(ds.projects) ? ds.projects : [];
+  const sharedDirs = Array.isArray(ds.shared_dirs) ? ds.shared_dirs : [];
+  const projSum = projects.reduce((a, x) => a + Math.max(0, Number(x?.bytes) || 0), 0);
+  const shSum = sharedDirs.reduce((a, x) => a + Math.max(0, Number(x?.bytes) || 0), 0);
+  const maxItemB = Math.max(1, ...projects.map(x => Number(x?.bytes) || 0), ...sharedDirs.map(x => Number(x?.bytes) || 0));
+
+  /** @type {string[]} */
+  const rows = [];
+  rows.push(driveGroupHeaderRow("我在此池的目录", projects.length ? `共 ${driveFmtBytes(projSum)} · 点一行展开子目录` : "暂无已统计项目目录"));
+  if (projects.length) {
+    rows.push(driveDirRowsHtml(pid, "sproj", projects, maxItemB, {kind: "project", showPct: false}));
+  } else {
+    rows.push(`<tr><td colspan="3" class="sm mut">暂无本人在该池的项目目录明细（需池主共享个人目录并完成扫描）。</td></tr>`);
+  }
+  rows.push(driveGroupHeaderRow("池内公共目录", sharedDirs.length ? `共 ${driveFmtBytes(shSum)} · 点一行展开子目录` : "暂无公共目录"));
+  if (sharedDirs.length) {
+    rows.push(driveDirRowsHtml(pid, "sshared", sharedDirs, maxItemB, {kind: "shared", showPct: false}));
+  } else {
+    rows.push(`<tr><td colspan="3" class="sm mut">暂无该池公共目录明细。</td></tr>`);
+  }
+
+  const spaceBadge = ds.space_low
+    ? `<span class="badge b-warn" ${tip("池主 Google Drive 空间已紧张，建议及时清理旧产物或联系池主")}>空间紧张</span>`
+    : "";
+  const banners = [];
+  if (ds.space_low) {
+    banners.push({kind: "warn", html: "该池所在 Google Drive 空间紧张，建议清理不再需要的旧产物或提醒池主清理。"});
+  }
+  if (ds.truncated) {
+    banners.push({kind: "note", html: "目录明细达到单次上报体积上限，已省略部分小项。"});
+  }
+  const subParts = [
+    owner ? `池主 ${esc(owner)}` : "",
+    syncedAt ? `同步于 ${esc(tsNear(syncedAt))}` : "尚未同步目录分布",
+  ].filter(Boolean).join(" · ");
+
+  return `<section class="card drive-shared-card" data-drive-pool="${esc(pid)}" data-drive-zone="shared">
+    <div class="chd wrap"><b>${esc(label)}</b>${spaceBadge}<span class="sm mut">${subParts}</span><span class="sp"></span><a class="btn mini-btn" href="#/colab/shared">查看池 →</a></div>
+    ${banners.map(b => `<div class="storage-banner sb-${esc(b.kind)} sm">${b.html}</div>`).join("")}
+    <div class="scroll"><table class="dku storage-bktbl drive-tbl"><tr><th>目录</th><th>占用</th><th class="r">文件数</th></tr>${rows.join("")}</table></div>
+  </section>`;
+}
+
+/** 共享盘 → Google Drive 选项卡整页（两区隔离；未开个人池仅加入共享池时直接置顶第二区）。 @param {string} [_targetPoolId] */
+function driveTab(_targetPoolId = "") {
+  const {mine, sharedByOthers} = driveStoragePools();
+  if (!mine.length && !sharedByOthers.length) {
+    return `<div class="card empty">当前没有关联的 Colab 池，暂无法查看 Google Drive 空间。前往 <a href="#/colab">Colab 池</a> 接入个人池或加入共享池后即可查看。</div>`;
+  }
+  let html = "";
+  if (mine.length) {
+    html += mine.map(p => driveOwnerCard(p)).join("");
+  }
+  if (sharedByOthers.length) {
+    const hd = `<div class="drive-sec-hd"><h2 class="sm">共享给我的池目录</h2><span class="sm mut">按池独立统计，仅展示本人项目与池内公共目录</span></div>`;
+    html += `<div class="drive-shared-zone" data-drive-shared-zone="1">${hd}${sharedByOthers.map(p => driveSharedCard(p)).join("")}</div>`;
+  }
+  return html;
+}
+
+/** Colab 池卡片底部的轻量一行 Drive 摘要 + 直达共享盘明细链接（#1374，取代原重复大表）。 @param {any} pool */
+function colabPoolDriveStrip(pool) {
+  const pid = String(pool?.pool_id || "");
+  const href = `#/disk/drive/${encodeURIComponent(pid)}`;
+  const ds = driveStorageForPool(pool);
+  let body = "";
+  if (pool?.is_owner) {
+    if (!ds) {
+      body = `<span class="badge b-mute tag-sm">未同步</span><span class="sm mut">尚未同步 Google Drive 空间</span>`;
+    } else {
+      const totalB = ds.total_bytes != null && ds.total_bytes > 0 ? Number(ds.total_bytes) : 0;
+      const usedB = ds.used_bytes != null ? Math.max(0, Number(ds.used_bytes)) : null;
+      const trashB = Math.max(0, Number(ds.trash_bytes) || 0);
+      const usedPct = totalB > 0 && usedB != null ? Math.min(100, Math.round(100 * usedB / totalB)) : null;
+      const high = !!ds.space_low || (usedPct != null && usedPct >= 85);
+      const pctBadge = usedPct != null
+        ? `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"} tag-sm">已用 ${usedPct}%</span>`
+        : "";
+      const quotaTxt = totalB > 0 && usedB != null
+        ? `<span class="sm num"><b>${driveFmtGb(usedB / GIB)}</b> / ${driveFmtGb(totalB / GIB)} GiB</span>`
+        : usedB != null ? `<span class="sm num">已用 <b>${driveFmtBytes(usedB)}</b></span>` : `<span class="sm mut">已同步目录分布</span>`;
+      const trashTxt = trashB > 0 ? `<span class="sm mut num">回收站 ${driveFmtBytes(trashB)}</span>` : "";
+      body = `${pctBadge}${quotaTxt}${trashTxt}`;
+    }
+  } else {
+    const projects = Array.isArray(ds?.projects) ? ds.projects : [];
+    const projSum = projects.reduce((a, x) => a + Math.max(0, Number(x?.bytes) || 0), 0);
+    const spaceBadge = ds?.space_low ? `<span class="badge b-warn tag-sm">空间紧张</span>` : "";
+    const mineTxt = projects.length
+      ? `<span class="sm num">我的目录 <b>${driveFmtBytes(projSum)}</b>（${projects.length} 项）</span>`
+      : `<span class="sm mut">本人与公共目录明细见共享盘</span>`;
+    body = `${spaceBadge}${mineTxt}`;
+  }
+  return `<div class="colab-drive-strip" data-colab-drive-strip="${esc(pid)}">
+    <span class="colab-drive-strip-l"><b class="sm">Google Drive</b>${body}</span>
+    <a class="colab-drive-strip-lnk sm nw" href="${href}">去共享盘看明细 →</a>
+  </div>`;
 }
 
 function diskByPersonCard(K, me) {

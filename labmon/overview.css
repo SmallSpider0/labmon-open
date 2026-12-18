@@ -438,15 +438,10 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .colab-ended-lost { color: var(--bad); font-weight: 500; }
 .colab-ended-go { flex: none; white-space: nowrap; }
 .colab-page .colab-usage-specs .urow { border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; background: var(--soft); font-size: 12px; }
-details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: stretch; }
-.colab-drive-fold > summary.colab-drive-sum { list-style: none; cursor: pointer; margin-bottom: 0; user-select: none; width: 100%; }
-.colab-drive-fold > summary.colab-drive-sum::-webkit-details-marker { display: none; }
-.colab-drive-fold > summary.colab-drive-sum > .ico { width: 14px; height: 14px; color: var(--muted); flex: none; transform: rotate(-90deg); transition: transform .15s; }
-.colab-drive-fold[open] > summary.colab-drive-sum > .ico { transform: rotate(0deg); }
-.colab-drive-fold[open] > .colab-drive-body { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
-.colab-drive-fold .colab-drive-tgl::after { content: "展开明细"; }
-.colab-drive-fold[open] .colab-drive-tgl::after { content: "收起"; }
-.dfold.colab-drive-fold:not(.pool-racks-fold) { border-top: 1px solid var(--line); padding-top: 8px; }
+.colab-drive-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 9px 14px; border-top: 1px solid var(--line); }
+.colab-drive-strip-l { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.colab-drive-strip-lnk { color: var(--accent); text-decoration: none; font-weight: 500; }
+.colab-drive-strip-lnk:hover { text-decoration: underline; }
 /* 抽屉窄容器下的柱状图紧凑尺寸 */
 #drw .colab-bar-track { height: 78px; padding: 5px 2px 0; }
 #drw .colab-chart-plot.dense .colab-bar-track { padding: 5px 1px 0; }
@@ -1041,6 +1036,20 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .dk-by-person td:first-child { min-width: 6.5em; white-space: nowrap; }
 .dk-by-person tr.dk-bp-self td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
 .storage-foot { margin-top: 8px; line-height: 1.5; }
+.drive-sec-hd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: 14px 2px 8px; }
+.drive-sec-hd h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg); }
+.drive-shared-zone:first-child .drive-sec-hd { margin-top: 0; }
+.drive-grp-hd td { background: var(--soft); color: var(--fg); font-size: 12px; padding-top: 7px; padding-bottom: 7px; }
+.drive-dir-row { cursor: pointer; }
+.drive-dir-row:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.drive-dir-name { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.drive-chev { display: inline-flex; align-items: center; color: var(--muted); flex: none; }
+.drive-chev .ico { width: 13px; height: 13px; transform: rotate(-90deg); transition: transform .15s; }
+.drive-dir-row.is-open .drive-chev .ico { transform: rotate(0deg); }
+.drive-proj-lnk { color: var(--accent); text-decoration: none; font-weight: 500; margin-left: 2px; }
+.drive-proj-lnk:hover { text-decoration: underline; }
+.drive-sub-row > td { background: var(--soft); }
+.drive-sub-row > td.drive-sub-name { padding-left: 28px; overflow-wrap: anywhere; }
 .rk-need .pop-ck { margin-top: 4px; font-weight: 600; }
 .rk-more { margin-top: 6px; }
 .rk-more > summary { cursor: pointer; color: var(--muted); font-size: 12px; }
@@ -2846,6 +2855,13 @@ body.more-open { overflow: hidden; }
   .dku.storage-bktbl td:first-child { grid-column: 1 / -1; }
   .dku.storage-bktbl td.dkb { min-width: 0; }
   .dku.storage-bktbl td:nth-child(3) { justify-self: end; white-space: nowrap; }
+  .dku.storage-bktbl tr.drive-grp-hd { display: block; padding: 6px 8px; margin-top: 4px; border-radius: 6px; }
+  [data-drive-zone] .dku.storage-bktbl tr:not(:first-child):not(.drive-grp-hd):not(.drive-sub-empty-row) { grid-template-columns: minmax(0, 1fr) 8.8em; }
+  [data-drive-zone] .dku.storage-bktbl td:nth-child(3) { width: 100%; text-align: right; white-space: normal; line-height: 1.3; }
+  .dku.storage-bktbl tr.drive-sub-row { background: var(--soft); padding-left: 0; padding-right: 0; }
+  .dku.storage-bktbl tr.drive-sub-row > td.drive-sub-name { padding-left: 14px; }
+  .dku.storage-bktbl tr.drive-sub-empty-row { display: block; padding: 6px 0; }
+  .colab-drive-strip { padding: 8px 12px; }
   /* Colab CU 拆账明细表（5 列）：独立样式，首列结算时间全宽，次行 2 列带真实 data-label 网格（#1173） */
   .colab-ledger-tbl, .colab-ledger-tbl > tbody { display: block; width: 100%; }
   .colab-ledger-tbl tr:first-child { display: none; }
