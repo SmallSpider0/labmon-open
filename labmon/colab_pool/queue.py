@@ -20,6 +20,8 @@ from .attempts import (
     _LogSource, _read_live_tail, save_before_stop, _set_attempt_kill_stage_in_tx, record_attempt_finish,
 )
 from .model import (
+    _parse_and_validate_line, _queue_hints, _reparse_queued_job,
+    _refresh_unsubmitted_task_targets, _pool_effective_targets, _is_cpu_only_hints, job_targets, normalize_job_gpu,
     slot_items, ColabPoolError, KILL_STAGE_LABELS, LOG_MAX_BYTES, LOG_MAX_LINES, _actor_name, _blank_colab_grab,
     _canonical_user, _json_dumps, _json_loads_dict, _launching_job_ids, _mapping_or_empty, _max_batch_lines,
     _norm_colab_grab, _provider_row, _save_grab_in_tx, _truncate_utf8_tail, colab_pool_owner,
@@ -34,29 +36,6 @@ from .provider import flush_pool_side_effects
 
 if TYPE_CHECKING:
     from ..config import Actor
-
-
-def _parse_and_validate_line(line: str, *, lineno: int | None = None) -> dict[str, Any]:
-    """复用 queuectl.validate_line 与 worker.pure 解析规则校验 Colab 池任务行，明确拒绝 gang=，带行号报错。"""
-    from .. import queuectl as QCTL
-    prefix = f"第 {lineno} 行：" if lineno is not None else ""
-    try:
-        parsed = QCTL.validate_line(line, is_pool=True)
-    except QCTL.QueueError as e:
-        raise ColabPoolError(e.code, f"{prefix}{e.msg}") from e
-    job = parsed.get("job") or {}
-    if job.get("gang"):
-        raise ColabPoolError(400, f"{prefix}Colab 池队列不支持成组起跑（gang=）")
-    hints = {
-        k: job.get(k) for k in (
-            "ngpu", "vram", "ram", "tag", "excl", "share_gpu",
-            "est_min", "cpus", "io", "gpu", "high_mem", "timeout_min", "max_cu",
-            "needs", "deps", "deps_any",
-        )
-        if job.get(k) is not None
-    }
-    hints.update(DP.hints(parsed["cmd"]))
-    return {"name": parsed["name"], "cmd": parsed["cmd"], "line": parsed["line"], "hints": hints}
 
 
 def _build_queue_text(par: int, rows: Sequence[tuple[str, str]]) -> str:
@@ -112,6 +91,7 @@ def queue_new(
     root: str | None = None,
     par: int | float | str = 1,
     env_from: str | None = None,
+    gpu: str | None = None,
     stop: str | None = None,
     snap: dict[str, Any] | None = None,
     t: float | None = None,
@@ -121,6 +101,8 @@ def queue_new(
 
     ensure_migrated()
     pid = need_pool_member(pool_id, who)
+    if gpu is not None:
+        gpu = normalize_job_gpu(gpu)
     if env_from:
         raise ColabPoolError(400, "Colab 池原生队列不支持 --env-from（运行时环境由池实例按项目配置注入）")
     try:
@@ -151,13 +133,15 @@ def queue_new(
             if exists is not None:
                 raise ColabPoolError(409, f"{pid} 上已存在项目 {project} 的队列 {nj}")
             conn.execute(
-                "INSERT INTO colab_queues(pool_id, project, jobs_name, root, par, stop_policy, created_by, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (pid, project, nj, nr, par_val, stop, actor, now, now),
+                "INSERT INTO colab_queues(pool_id, project, jobs_name, root, par, stop_policy, created_by, created_at, updated_at, default_gpu) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (pid, project, nj, nr, par_val, stop, actor, now, now, gpu),
             )
             DB.colab_bump_gen(conn)
 
     extra = f"（par={par_val}）" if par_val > 1 else ""
+    if gpu:
+        extra += f"（默认 gpu={gpu}）"
     msg = f"{actor} 在 Colab 池 {pid} 新建原生队列 {nj}{extra}"
     log_events([{
         "kind": "queue_edit", "host": pid, "project": project,
@@ -166,7 +150,7 @@ def queue_new(
     }])
     return {
         "ok": True, "host": pid, "root": nr, "jobs": nj, "env": None,
-        "project": project, "par": par_val, "backend": "colab_pool",
+        "project": project, "par": par_val, "backend": "colab_pool", "gpu": gpu,
         "out": f"[labmon] {msg}\n",
     }
 
@@ -233,13 +217,15 @@ def queue_ls(
         if target_pid is not None:
             clauses.append("pool_id = ?")
             params.append(target_pid)
+        # 备机只读旧库，全部备份升级到 v7 后可删缺列分支。
+        gpu_col = "default_gpu" if DB.has_queue_gpu(conn) else "NULL"
         qrows = conn.execute(
-            f"SELECT queue_id, pool_id, jobs_name, root, par, stop_policy FROM colab_queues "
+            f"SELECT queue_id, pool_id, jobs_name, root, par, stop_policy, {gpu_col} FROM colab_queues "
             f"WHERE {' AND '.join(clauses)} ORDER BY pool_id ASC, queue_id ASC",
             params,
         ).fetchall()
         out: list[dict[str, Any]] = []
-        for qid, pid, jname, qroot, par, _stop in qrows:
+        for qid, pid, jname, qroot, par, _stop, gpu in qrows:
             pids = str(pid)
             if allowed_pids is not None and pids not in allowed_pids:
                 continue
@@ -270,6 +256,8 @@ def queue_ls(
                 rows_out.append({
                     "lineno": idx, "job_id": jr["job_id"],
                     "name": jr["name"],
+                    "gpu": "CPU" if _is_cpu_only_hints(jr["hints"]) else jr["hints"].get("gpu"),
+                    "vram": jr["hints"].get("vram"),
                     "line": jr["line"],
                     "raw": jr["line"],
                     "status": st_disp,
@@ -287,7 +275,7 @@ def queue_ls(
                 "jobs": str(jname),
                 "project": project,
                 "pool": pids,
-                "par": int(par),
+                "par": int(par), "gpu": gpu,
                 "backend": "colab_pool",
                 "counts": counts,
                 "rows": rows_out,
@@ -313,6 +301,17 @@ def _get_queue_in_conn(conn: sqlite3.Connection, pool_id: str, project: str, job
 def _reindex_positions(conn: sqlite3.Connection, queue_id: int, ordered_ids: Sequence[int]) -> None:
     for idx, jid in enumerate(ordered_ids, start=1):
         conn.execute("UPDATE colab_jobs SET pos = ? WHERE job_id = ?", (idx * 10, jid))
+
+
+def _target_blocks(conn, pid, rows):
+    pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    allowed = _pool_effective_targets(pool, _pool_grab(pool)[1])
+    return {r["name"]: reason for r in rows if (reason := job_targets(r["hints"], allowed)[1])}
+
+
+def _queue_feedback(msg, blocked):
+    return {"target_blocks": blocked,
+            "out": f"[labmon] {msg}\n" + "".join(f"{name} 暂无法开卡，{why}\n" for name, why in blocked.items())}
 
 
 def queue_add(
@@ -383,8 +382,10 @@ def queue_add(
                 raise ColabPoolError(400, f"写入后将导致依赖成环或并行死锁：{cyc}")
 
             new_ids: list[int] = []
+            _queue_hints(conn, qid, parsed)
+            blocked = _target_blocks(conn, pid, parsed)
             for it in parsed:
-                hints = it.get("hints") or {}
+                hints = it["hints"]
                 cur = conn.execute(
                     "INSERT INTO colab_jobs(queue_id, pool_id, project, name, line, cmd, pos, status, "
                     "submitted_by, est_min, gpu_n, hints_json, created_at, updated_at) "
@@ -417,7 +418,7 @@ def queue_add(
     return {
         "ok": True, "host": pid, "root": qroot, "jobs": nj, "project": project,
         "job_ids": dict(zip(added, new_ids)), "added": added, "before": before_name, "total": total, "backend": "colab_pool",
-        "out": f"[labmon] {msg}\n",
+        **_queue_feedback(msg, blocked),
     }
 
 
@@ -609,6 +610,18 @@ def _prefetch_move_deps(
     return pre_board_jobs
 
 
+def _refresh_moved_intents(conn, pid, moving, grab, now):
+    if not grab.get("tasks"):
+        return
+    ids = {r["job_id"] for r in moving}
+    if not any(t.get("job_id") in ids for t in grab["tasks"]):
+        return
+    row = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    ps, current = _pool_grab(row)
+    if _refresh_unsubmitted_task_targets(conn, pid, current, _pool_effective_targets(row, current), round(now)):
+        _save_grab_in_tx(conn, pid, ps, current, now)
+
+
 def queue_move(
     who: Actor | None,
     project: str,
@@ -679,6 +692,7 @@ def queue_move(
                 snap=snap, board_jobs=pre_board_jobs, t=now,
             )
 
+            blocked = {}
             if same_q:
                 mv_set = set(clean_names)
                 kept = [r for r in srows if r["name"] not in mv_set]
@@ -713,6 +727,8 @@ def queue_move(
                 cyc = _check_queue_cycle(project, dpar, [(r["name"], r["line"], r["status"]) for r in combined])
                 if cyc:
                     raise ColabPoolError(400, f"移入目标队列后将导致依赖成环或并行死锁：{cyc}")
+                _queue_hints(conn, dqid, moving, reparse=True)
+                blocked = _target_blocks(conn, dst_pid, moving)
                 for r in moving:
                     # 跨池挪行同步重绑提交者为当前合法成员并清空旧池展示缓存，历史 colab_attempts 留原池
                     if src_pid != dst_pid:
@@ -728,6 +744,7 @@ def queue_move(
                             "UPDATE colab_jobs SET queue_id = ?, pool_id = ?, updated_at = ? WHERE job_id = ?",
                             (dqid, dst_pid, now, r["job_id"]),
                         )
+                _refresh_moved_intents(conn, src_pid, moving, src_grab, now)
                 _reindex_positions(conn, dqid, [r["job_id"] for r in combined])
                 _reindex_positions(conn, sqid, [r["job_id"] for r in srows if r["name"] not in set(clean_names)])
                 conn.execute("UPDATE colab_queues SET updated_at = ? WHERE queue_id IN (?, ?)", (now, sqid, dqid))
@@ -739,12 +756,13 @@ def queue_move(
         "action": "move", "actor": actor, "queue": f"{dqroot}/{dst_nj}",
         "jobs": clean_names, "msg": msg,
     }])
+    FG.notify_grab_wake()
     return {
         "ok": True, "project": project,
         "from": {"host": src_pid, "root": sqroot, "jobs": src_nj},
         "to": {"host": dst_pid, "root": dqroot, "jobs": dst_nj},
         "moved": clean_names, "before": before_name, "backend": "colab_pool",
-        "out": f"[labmon] {msg}\n",
+        **_queue_feedback(msg, blocked),
     }
 
 
@@ -1068,6 +1086,7 @@ def _finish_unbound_kill(target: _StopTarget, now: float, requeue: bool) -> str:
                 "WHERE job_id = ? AND status = 'stopping'",
                 (now, target.job_id),
             )
+            _reparse_queued_job(conn, target.pid, target.job_id)
         else:
             actual_status = "killed"
             conn.execute(
@@ -1285,6 +1304,7 @@ def queue_retry(
                 if cyc:
                     raise ColabPoolError(400, f"重跑后将导致依赖成环或并行死锁：{cyc}")
 
+                _queue_hints(conn, qid, target_rows, reparse=True)
                 qs = ",".join("?" for _ in retried)
                 conn.execute(
                     f"UPDATE colab_jobs SET status = 'queued', requeue_on_stop = 0, current_attempt_id = NULL, "

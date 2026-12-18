@@ -19,7 +19,7 @@ from .schedule import fits_lifetime, packing_history, packing_room, refine_adopt
 from .attempts import (
     start_excluded, record_stage, unstarted_job, settle_unstarted, confirm_cleanup, _worker_terminal, capture_attempt_tail, finish_cleanup,
     may_have_started, _mark_card_resetting_in_tx, _check_pool_capacity_in_tx, _enter_releasing_in_tx, _expire_stale_leases_committed,
-    _extract_ephemeral_job_log, _save_tail_in_tx, _sync_lease_scope_aid, _grab_already_delivered, _is_project_archived, _job_matches_card,
+    _extract_ephemeral_job_log, _save_tail_in_tx, _sync_lease_scope_aid, _is_project_archived, _job_matches_card,
     _job_schedulable_in_conn, _online_pool_agent_host, _prefetch_board_deps_for_pool,
     _record_attempt_finish_in_tx, _replaceable_grab_task_ids_for_job, _require_project_active,
     _row_to_sched_job, _set_attempt_kill_stage_in_tx, _update_attempt_meta_in_tx,
@@ -28,7 +28,7 @@ from .billing import (
     record_compute_end, _effective_job_limits, _pool_defaults_in_conn, _reserve_cu_check_in_conn, _resolve_effective_cu_rate,
 )
 from .model import (
-    _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
+    _pool_effective_targets, _session_matches_targets, job_targets, queued_targets, _grab_already_delivered, _is_cpu_only_hints, INFLIGHT_GRAB_STATES,
     slot_resources, card_slots, slot_items, remove_cleaned_slot, _card_submitter, ColabPoolError, GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _json_dumps, _json_loads_dict, _mapping_or_empty,
     _new_host_id_for_session, _norm_colab_grab, _provider_row,
     _queue_cancel_in_tx, _queue_outbox_in_tx, _record_processed_op, _save_grab_in_tx, canonical_pool_id,
@@ -171,6 +171,22 @@ def _reserve_launch_slot_in_tx(
     return lid
 
 
+def _execution_copy(job):
+    """队列保留原文，仅把继承的资源提示补到 worker 执行副本。"""
+    from ..worker.pure import inject_tail_hint, job_body
+    line, hints = job["line"], job["hints"]
+    cmd = line.partition("|")[2]
+    if _is_cpu_only_hints(hints):
+        line = inject_tail_hint(line, "gpus", "0")
+    elif hints.get("gpu"):
+        line = inject_tail_hint(line, "gpu", hints["gpu"])
+    elif job_body(cmd) == cmd:
+        # 无尾注释时也要隔离普通 worker 的旧行内解析。
+        line = inject_tail_hint(line, "gpus", "1")
+    # Drive 解压切换工作目录时用 cmd 重建清单，两份必须一致。
+    return {"line": line, "cmd": line.partition("|")[2].strip()}
+
+
 def _enqueue_worker_launch_in_tx(
     conn: sqlite3.Connection,
     launch: _Launch,
@@ -184,7 +200,7 @@ def _enqueue_worker_launch_in_tx(
 ) -> None:
     data_root = f"/tmp/labmon/{launch.hid}/{launch.iid}"
     jobs_name = str(job["jobs_name"] or "jobs.txt").strip().lstrip("/")
-    is_cpu_job = int((job.get("hints") or {}).get("ngpu", 1) or 0) == 0 or str(card.get("accel") or "CPU").strip().upper() == "CPU"
+    is_cpu_job = _is_cpu_only_hints(job.get("hints")) or str(card.get("accel") or "CPU").strip().upper() == "CPU"
     payload = {
         "pool_id": launch.pid,
         "guard_version": 1,
@@ -202,8 +218,7 @@ def _enqueue_worker_launch_in_tx(
         "job_name": job["job_name"],
         "job_id": launch.jid,
         "attempt_id": launch.aid,
-        "cmd": job["cmd"],
-        "line": job["line"],
+        **_execution_copy(job),
         "par": int(job.get("par") or 1),
         "accel": str(card.get("accel") or "CPU"),
         "high_mem": bool(card.get("high_mem")),
@@ -253,8 +268,8 @@ def _reserve_warm_card_launch_in_tx(
     jid = int(job["job_id"])
     sub = str(job["submitted_by"] or colab_pool_owner(pid) or "")
 
-    qchk = conn.execute("SELECT status FROM colab_jobs WHERE job_id = ? AND status = 'queued'", (jid,)).fetchone()
-    if qchk is None:
+    pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    if not _session_matches_targets(card, queued_targets(conn, pid, jid, _pool_effective_targets(pool, grab))):
         return {"bound": False}
     replaced_tasks = _superseded_grabs(grab, exclude_task_ids, jid)
     prov_st = AG.provider_status(pid, t=now)
@@ -1697,7 +1712,7 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
     if plan["mode"] == "auto":
         slot["drive_stage"] = "ready"
     card["slot_states"].append(slot)
-    payload = dict(slot, pool_id=pid, gen=gen, append_slot=True, line=job["line"], cmd=job["cmd"], idle_release_s=idle,
+    payload = dict(slot, pool_id=pid, gen=gen, append_slot=True, **_execution_copy(job), idle_release_s=idle,
                 timeout_min=timeout, task_deadline_s=timeout*60+30 if timeout else None,
                 is_cpu_only=_is_cpu_only_hints(job["hints"]))
     _reserve_start(slot, payload, now, job.get("est_min"))
@@ -1815,7 +1830,7 @@ def _reserve_online_warm_card_reuse_in_tx(
 
     _absorb_grabs_in_tx(grab, now, replaced_tasks, sname, unpolled_replaceable, online=True)
 
-    is_cpu = int(sched_job["hints"].get("ngpu", 1) or 0) == 0 or accel.strip().upper() == "CPU"
+    is_cpu = _is_cpu_only_hints(sched_job["hints"]) or accel.strip().upper() == "CPU"
     payload = {
         "pool_id": pid,
         "instance_id": iid,
@@ -1826,8 +1841,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         "submitted_by": sub,
         "jobs_name": sched_job["jobs_name"],
         "job_name": jname,
-        "line": sched_job["line"],
-        "cmd": sched_job["cmd"],
+        **_execution_copy(sched_job),
         "high_mem": hm, "sync_mode": plan["mode"],
         "idle_release_s": int(idle_s),
         "is_cpu_only": is_cpu,
@@ -1922,7 +1936,7 @@ def _verify_start_dispatch_preconditions(
         if not DP.valid_start(rconn, pid, c):
             return False, "binding_revoked"
         jrow = rconn.execute(
-            "SELECT status, current_attempt_id, submitted_by FROM colab_jobs WHERE job_id = ? AND pool_id = ?",
+            "SELECT status, current_attempt_id, submitted_by, hints_json FROM colab_jobs WHERE job_id = ? AND pool_id = ?",
             (jid, pid),
         ).fetchone()
         if jrow is None or str(jrow[0]) != "running" or str(jrow[1] or "") != aid:
@@ -1932,6 +1946,12 @@ def _verify_start_dispatch_preconditions(
             return False, "member_revoked"
         if _is_project_archived(proj):
             return False, "project_archived"
+        targets, _ = job_targets(_json_loads_dict(jrow[3]), _pool_effective_targets(prow, grab))
+        if not _session_matches_targets(vm, targets):
+            if settle_unstarted(rconn, vm, c, now):
+                _save_grab_in_tx(rconn, pid, pstate, grab, now)
+                return False, "target_revoked"
+            return False, "awaiting_reconcile"
         if start_excluded(c):
             if not fits_lifetime(c["start_binding"], vm, now):
                 return False, "lifetime"
@@ -2104,6 +2124,8 @@ def _dispatch_reserved_pool_lease_start(
     request_id = uuid.uuid4().hex
     pre_ok, pre_why = _verify_start_dispatch_preconditions(pid, hid, iid, lid, aid, jid, proj, lease_gen, now, request_id)
     if not pre_ok:
+        if pre_why == "target_revoked":
+            return dict(ok=False, rolled_back=True, error="池允许档位已变更", attempt_id=aid)
         # 任一派发都可能丢失回执。失权立即禁止新发，原预约保留到远端确认或超时对账。
         if pre_why in ("frozen", "standby", "preparing", "awaiting_reconcile", "binding_revoked",
                        "member_revoked", "project_archived"):

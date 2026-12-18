@@ -302,7 +302,7 @@ def validate_line(line: str, *, is_pool: bool = False) -> dict:
     parsed = WQ.parse_jobs(clean)
     if len(parsed) != 1 or parsed[0][0] != name:
         raise QueueError(400, f"任务行语法无法被 worker 解析：{clean[:60]}")
-    job = WQ.job_of(parsed[0][0], parsed[0][1])
+    job = WQ.job_of(*parsed[0])
     if is_pool and job.get("gang"):
         raise QueueError(400, f"共有算力池清单不支持成组任务（gang=）：{name}")
     return {"name": name, "cmd": cmd, "line": clean, "job": job}
@@ -1254,6 +1254,8 @@ def _format_ls_queues(project: str, queues_out: list[dict]) -> dict:
             c = q["counts"]
             vtxt = f" / 待核验 {c['verify']}" if c.get("verify") else ""
             lines_out.append(f"[{q['host']}{tag}] {q['root']}/{q['jobs']}（共 {c['total']}：待跑 {c['pending']} / 在跑 {c['running']} / 完成 {c['done']} / 失败 {c['failed']}{vtxt}）")
+            if q.get("gpu"):
+                lines_out.append(f"  默认 gpu={q['gpu']}")
             if q.get("error"):
                 lines_out.append(f"  ! {q['error']}")
             for r in q["rows"]:
@@ -2458,7 +2460,7 @@ def _register_new_queue(who: U.Ident | None, project: str, hid: str, nr: str, nj
 
 
 def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
-              root: str | None = None, par: int = 1, env_from: str | None = None,
+              root: str | None = None, par: int = 1, env_from: str | None = None, gpu: str | None = None,
               stop: str | None = None, snap: dict | None = None,
               ssh_fn: CF.SshRunner | None = None, worker_fn: _Worker | None = None) -> dict:
     """受控新建清单与配套 .env 并自动完成 worker add 登记（防覆盖、路径围栏、跨项目互斥与失败回滚）。"""
@@ -2467,8 +2469,10 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     if host and isinstance(host, str) and CLP.is_colab_pool_entry(host.strip()):
         return _call_colab_pool(
             CLP.queue_new, who, project, host.strip(), jobs,
-            root=root, par=par, env_from=env_from, stop=stop, snap=snap,
+            root=root, par=par, env_from=env_from, stop=stop, snap=snap, gpu=gpu,
         )
+    if gpu is not None:
+        raise QueueError(400, "--gpu 仅用于 Colab 池队列")
     try:
         LS.need("修改队列清单")
     except CF.ConfigError as e:

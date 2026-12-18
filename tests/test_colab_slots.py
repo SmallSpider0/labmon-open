@@ -250,6 +250,18 @@ class Packing(_SlotFixture, MediumTest):
             self.dispatch()
         self.assertEqual(len(self.view()["slots"]), 1)
 
+    def test_shrink_before_append_dispatch(self):
+        slot = self.append_slot()
+        self.config(targets=["L4"])
+        ok, reason = leases._verify_start_dispatch_preconditions(
+            self.pid, self.hid, self.iid, self.lid, "second", self.second, "proj-b", slot["gen"], self.now+1, "check")
+        self.assertEqual((ok, reason), (False, "target_revoked"))
+        self.assert_second_closed("queued")
+        self.sample_room()
+        with self.assertRaises(model.ColabPoolError):
+            self.dispatch()
+        self.assertEqual(len(self.view()["slots"]), 1)
+
     def test_budget_tightened_during_slot_preparation(self):
         slot = self.append_slot()
         ephemeral.save_colab(self.owner.name, {"balance": 10, "updated": self.now}, t=self.now)
@@ -476,7 +488,7 @@ class LightPacking(_SlotFixture, MediumTest):
 
     def test_six_on_t4_then_exact_limits(self):
         args = self.owner, "proj-a", self.pid, "jobs.txt"
-        self.change_card(lambda db, state, vm: vm.update(accel="T4"))
+        self.change_card(lambda db, state, vm: vm.update(accel="T4", high_mem=False))
         pool.queue_par(*args, 6, t=self.now)
         jobs = pool.queue_add(*args, [f"j{i}|echo ok # vram={size} cpus=1 ram=1"
                                      for i, size in enumerate([1]*5+[10, 9])], t=self.now)["job_ids"]

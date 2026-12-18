@@ -4437,7 +4437,7 @@ class Handler(BaseHTTPRequestHandler):
             who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "jobs").strip(),
             root=_str_field(body, "root").strip() or None,
             par=1 if raw_par is None else raw_par,
-            env_from=(env_from if env_from.strip() else None),
+            env_from=(env_from if env_from.strip() else None), gpu=body.get("gpu"),
             stop=_str_field(body, "stop").strip() or None,
             snap=snapshot(),
         )

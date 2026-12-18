@@ -61,7 +61,8 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                      
   - `needs=`：本地缓存依赖（`needs=本地` 或 `needs=本地<主副本`）；`after=` / `afterany=`：任务依赖（跨清单/跨项目写 `项目/任务名`）；`gang=组名:人数`：多机 DDP 成组。
   - `exclusive=gpu|host|none`：独占模式（`gpus >= 2` 默认等效 `exclusive=gpu` 整卡独占，确需拼卡显式写 `exclusive=none`）；`io=heavy|light`：IO 标记。
   - `timeout_min=`（仅行尾 `#` 注释，全主机通用）：任务单调时钟硬超时（分钟，跨 worker 重启续算），超时优雅终止进程组并记 `.failed` 与 `timeout` 事件，防训练死循环。
-  - `gpu=` / `high_mem=` / `max_cu=`（仅行尾 `#` 注释，Colab 池调度与预算保护）：指定目标 GPU 型号、是否要求高内存与单任务 CU 预算保护上限（`max_cu=` 在分配前做并发余额预留防超订，运行期按估算账本提前止损并做最终对账，属预算保护而非绝对零超支）。
+  - Colab 先查 `labmon colab pools --json` 的 `effective_targets` 与 `accel_specs`。按用户顺位写 `# gpu=L4,A100`，只要 L4 写 `# gpu=L4`，只要至少 20 GB 显存写 `# vram=20`。整队同要求用 `labmon queue new colab:<池主> jobs.txt --gpu L4,A100`，行尾 `gpu=` 优先，纯 CPU 写 `# gpu=CPU`。无匹配先看追加回执，勿重复提交。详见 [Colab 选卡](colab.md#按任务选卡)。
+  - Colab 行尾 `high_mem=1` 要求高系统内存，`max_cu=` 设置单任务 CU 预算保护上限（`max_cu=` 在分配前做并发余额预留防超订，运行期按估算账本提前止损并做最终对账，属预算保护而非绝对零超支）。
 - 同名 `.env` 声明 `PY`、`QUEUE_STATE`、`QUEUE_LOGS`、`PYTHONPATH`（不同清单 `QUEUE_STATE` 必须隔离）。
 - **Windows 标签主机**：原生 PowerShell 执行（不切 WSL2；可设 `LABMON_WIN_SHELL=cmd`），变量写 `$env:PY`；**PowerShell 5.1 不支持 `&&`/`||`**，多步命令拆成带 `after=` 的独立行、封装进 Python 或用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`。设 `PY=<路径>\python.exe` 自动前置同级 `Scripts`/`Library\bin` 到 `Path`。
 - **单容器多卡模型并行（TP / PP / FSDP / DeepSpeed / `device_map="auto"`）**：

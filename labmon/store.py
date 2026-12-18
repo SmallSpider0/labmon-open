@@ -91,7 +91,7 @@ class StoreStats(TypedDict):
     rows: dict[str, int]
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 _ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
@@ -666,11 +666,16 @@ _SCHEMA_STEPS = {
             WHERE op_id IS NOT NULL
         """,
     ),
+    7: (),
 }
 
 
 def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def has_queue_gpu(conn: sqlite3.Connection) -> bool:
+    return any(r[1] == "default_gpu" for r in conn.execute("PRAGMA table_info(colab_queues)"))
 
 
 def _has_usage_settled(conn: sqlite3.Connection) -> bool:
@@ -1310,6 +1315,82 @@ def _settle_pending_usage_in_tx(conn: sqlite3.Connection) -> int:
     return len(mark_settled) + len(mark_skipped)
 
 
+INFLIGHT_GRAB_STATES = frozenset({"submitting", "running", "handoff", "needs_reconcile"})
+
+
+def launching_job_ids(grab: Mapping[str, Any]) -> set[int]:
+    """返回当前所有处于 launching 启动中热卡预占的 job_id 集合。"""
+    out: set[int] = set()
+    for card in (grab.get("warm_cards") or {}).values():
+        if isinstance(card, Mapping) and card.get("state") == "launching":
+            pj = card.get("pending_job")
+            if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
+                out.add(int(pj["job_id"]))
+            elif isinstance(card.get("job_id"), int):
+                out.add(int(card["job_id"]))
+    return out
+
+
+def reserved_colab_job_ids(grab: Mapping[str, Any]) -> set[int]:
+    reserved = launching_job_ids(grab)
+    reserved.update(t["job_id"] for t in grab.get("tasks", ()) if t.get("status") in INFLIGHT_GRAB_STATES and t.get("job_id"))
+    return reserved
+
+
+def colab_job_hints(job: JsonRow) -> JsonRow:
+    """从 worker 解析结果提取入库字段。旧行不合法时保留阻塞原因，避免整库升级失败。"""
+    from .worker import pure as WP
+    cmd = job["cmd"]
+    tail = cmd[len(WP.job_body(cmd)):]
+    if not tail:
+        # Colab 只认真实尾注释，命令参数不参与选卡。
+        job = WP.normalize_hold(job["name"], WP.job_hints(""))
+    for value in re.findall(r"(?<![\w-])vram=([^\s,;]*)", tail):
+        if not re.fullmatch(r"\d+(?:\.\d+)?(?:G|GiB)?", value, re.I):
+            return {"invalid_resources": "vram 须为非负数，可带 G 或 GiB", "ngpu": 1}
+    if re.search(r"(?<![\w-])gpu=[^\s;]*?(?:\s+,|,\s+)(?!\s*[\w-]+=)", tail):
+        return {"invalid_resources": "gpu 候选机型之间不能有空格", "ngpu": 1}
+    if job.get("gang"):
+        return {"invalid_resources": "Colab 池队列不支持成组起跑（gang=）", "ngpu": 1}
+    hints = {
+        k: job.get(k) for k in (
+            "ngpu", "vram", "ram", "tag", "excl", "share_gpu",
+            "est_min", "cpus", "io", "gpu", "high_mem", "timeout_min", "max_cu",
+            "needs", "deps", "deps_any",
+        )
+        if job.get(k) is not None
+    }
+    if job.get("gpu_conflict"):
+        return {"invalid_resources": "gpu= 重复或与卡数冲突", "ngpu": 1}
+    return hints
+
+
+def update_colab_hints(conn: sqlite3.Connection, job_id: int, hints: JsonRow) -> None:
+    conn.execute("UPDATE colab_jobs SET hints_json=?, gpu_n=?, est_min=? WHERE job_id=?",
+                 (_json_dumps(hints), hints["ngpu"], hints.get("est_min"), job_id))
+
+
+def _migrate_colab_hints_v7(conn: sqlite3.Connection) -> None:
+    """旧队列没有默认机型，仅重算无预约、无在途申请的排队行，保留同步参数。"""
+    from .worker.queue import job_of, parse_jobs
+    pools = conn.execute("SELECT pool_id,provider_state FROM colab_pools WHERE pool_id IN "
+                         "(SELECT pool_id FROM colab_jobs WHERE status='queued')").fetchall()
+    for pid, state in pools:
+        grab = json.loads(state or "{}").get("grab") or {}
+        reserved = reserved_colab_job_ids(grab)
+        rows = conn.execute("SELECT job_id,line,hints_json FROM colab_jobs WHERE pool_id=? AND status='queued'", (pid,)).fetchall()
+        for jid, line, raw in rows:
+            if jid in reserved:
+                continue
+            parsed = parse_jobs(line)
+            if len(parsed) != 1:
+                continue
+            hints = colab_job_hints(job_of(*parsed[0]))
+            old = json.loads(raw or "{}")
+            hints.update({k: old[k] for k in ("drive", "pull") if k in old})
+            update_colab_hints(conn, jid, hints)
+
+
 def _upgrade_schema(conn: sqlite3.Connection) -> bool:
     """持 BEGIN IMMEDIATE 后再认版本。返回能否缓存初始化成功，备用的 v1 库接管后还要重试。"""
     from . import lease
@@ -1337,6 +1418,10 @@ def _upgrade_schema(conn: sqlite3.Connection) -> bool:
     for step in range(version + 1, target + 1):
         for stmt in _SCHEMA_STEPS[step]:
             conn.execute(stmt)
+    if version < 7 <= target:
+        if not has_queue_gpu(conn):
+            conn.execute("ALTER TABLE colab_queues ADD COLUMN default_gpu TEXT")
+        _migrate_colab_hints_v7(conn)
     if version == 5 and target >= 6 and _has_table(conn, "colab_attempts"):
         conn.execute(_ACTIVE_VM_INDEX)
     if version < 3 <= target:

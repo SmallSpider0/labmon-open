@@ -30,11 +30,11 @@
     labmon worker fit <id|pool[:<池id>]> ROOT JOBS --list --project P  一条清单还会跑的行此刻能在共用 worker 目录（或该共有池）的几台上再开几条车道
                                                             服务器端队列执行器（见 workerctl.py；start、stop、limit 要 admin 令牌）
     labmon queue ls --project P [--host H] [--jobs J] [--root R] [--json]  查看已登记队列及任务行状态（只读）
-    labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job]  受控原子追加任务行（强语法/重名/成环校验）
+    labmon queue add <host|pool> <jobs> --project P (--line "..." ... | --stdin) [--root R] [--before job] [--json]  受控原子追加任务行（强语法/重名/成环校验）
     labmon queue rm <host|pool> <jobs> --project P --job name [--job name2 ...] [--cascade-after] [--dry-run] [--root R]  受控原子移除未跑/失败任务行并清理残留状态标记（禁删运行中）
     labmon queue move --project P --from <host|pool>:<jobs> --to <host|pool>:<jobs> --job name [...] [--from-root R] [--to-root R] [--before job]  同项目跨清单安全挪行或同清单内原子重排（省 --before 置尾）
     labmon queue par <host|pool> <jobs> <N> [--project P] [--root R] [--json]  原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
-    labmon queue new <host|pool> <jobs> [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
+    labmon queue new <host|pool|colab:池主> <jobs> [--gpu L4,A100] [--env-from <existing_queue>] [--par N] [--root R] [--project P] [--stop boundary|term] [--json]  受控新建清单与配套 .env 并自动完成 worker add 登记
     labmon queue kill <host|pool> <job> [--project P] [--requeue] [--root R] [--json]  受控终止单个运行中任务（进程组优雅 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）
     labmon queue retry <host|pool> <jobs> --project P (--job name [...] [--force] | --all-failed) [--root R] [--json]  受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单；--force 收回共享清单里所在主机失联的认领行）
     labmon crash-hold extend|release <项目> --host id --id 预约标识  延长或释放修复缓冲期
@@ -1503,6 +1503,7 @@ def _queue_parser() -> argparse.ArgumentParser:
              "优先匹配已登记清单，未登记时受控回退读同项目目录围栏内磁盘 .env，如 restore 或 worker rm 后的旧清单），"
              "自动生成独立 QUEUE_STATE/QUEUE_LOGS",
     )
+    p_new.add_argument("--gpu", help="Colab 队列默认机型顺位，如 L4,A100。行尾 gpu= 优先")
     p_new.add_argument("--par", type=int, default=1, help="初始并行数（1..32，默认 1）")
     p_new.add_argument("--root", help="新清单所在项目根目录（未指定时优先继承 --env-from、项目唯一目录或规范项目目录）")
     p_new.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
@@ -1621,6 +1622,7 @@ def cmd_queue(argv: list[str]) -> int:
     if a.sub == "new":
         body = {
             "project": pid, "host": a.host, "jobs": a.jobs, "par": a.par,
+            **({"gpu": a.gpu} if a.gpu is not None else {}),
             **({"env_from": a.env_from} if a.env_from else {}),
             **({"root": a.root} if a.root else {}),
             **({"stop": a.stop} if a.stop else {}),

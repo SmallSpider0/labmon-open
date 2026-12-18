@@ -13,8 +13,8 @@ from ..worker import sched as WS, measure as WM
 from ..worker.common import WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float
 from .guard import _vm_stopping, supply_blocked
-from .model import COLAB_ACCEL_SPECS
-from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
+from .model import _hardware_matches
+from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
 FINISH_BUFFER_S = 30 * 60
@@ -91,38 +91,15 @@ def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
                       now: float | None = None, *, fresh: bool = False) -> bool:
     """统一校验待跑任务与目标 Colab 卡的 CPU/GPU 类型、GPU 数量、型号与 high_mem 要求（#1171 / P1-M）。"""
     hints = _mapping_or_empty(job.get("hints"))
-    if hints.get("gpu_conflict"):
+    targets = job.get("targets")
+    if targets is not None and (not targets or (card is not None and not _session_matches_targets(card, targets))):
         return False
-    raw_ngpu = hints.get("ngpu", 1)
-    ngpu = int(raw_ngpu) if isinstance(raw_ngpu, (int, float)) and not isinstance(raw_ngpu, bool) else 1
-    # Colab 池单实例最多 1 张 GPU：ngpu > 1 的多卡任务绝不匹配任何单卡 Colab
-    if ngpu > 1:
+    # 仅查询池规格的高内存能力时也接受固定高内存 TPU。队列任务已有候选档位。
+    memory_only = targets is None and hints.keys() == {"high_mem"} and bool(hints["high_mem"])
+    if not _hardware_matches(hints, card, memory_only=memory_only):
         return False
-    want_gpu = hints.get("gpu")
-    wg_low = want_gpu.strip().lower() if isinstance(want_gpu, str) and want_gpu.strip() else ""
-    if wg_low in ("none", "cpu") and ngpu >= 1:
-        return False
-    if wg_low and wg_low not in ("none", "cpu") and ngpu == 0:
-        return False
-    if not isinstance(card, Mapping):
+    if card is None:
         return True
-    card_acc = str(card.get("accel") or "CPU").strip()
-    card_canon = _ACCEL_CANON.get(card_acc.lower(), card_acc.upper())
-    is_cpu_card = (card_canon == "CPU")
-    if wg_low:
-        if wg_low in ("none", "cpu"):
-            if not is_cpu_card:
-                return False
-        else:
-            want_canon = _ACCEL_CANON.get(wg_low, str(want_gpu).strip().upper())
-            if card_canon != want_canon:
-                return False
-    elif ngpu >= 1 and is_cpu_card:
-        # 未写 gpu= 但任务需要 GPU（缺省 ngpu=1），绝不匹配纯 CPU 卡
-        return False
-    # 固定高内存实例无需申请开关，但仍能满足任务的高内存要求。
-    if hints.get("high_mem") is True and not (card.get("high_mem") or COLAB_ACCEL_SPECS.get(card_canon, {}).get("fixed_high_mem")):
-        return False
     return now is None or fits_lifetime(job, card, now, fresh=fresh)
 
 
@@ -337,7 +314,7 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
             continue
         if any(c.get("sync_failed") or c.get("guard_state") in ("rescuing", "releasing", "fallback") for c in card_slots(card)):
             continue
-        reusable = _session_matches_targets(card, targets)
+        reusable = _session_matches_targets(card, targets, pool=True)
         state = card.get("state")
         ep = online.get(hid) or {}
         if ep.get("instance_id") != card.get("instance_id"):

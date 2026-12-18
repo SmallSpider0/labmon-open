@@ -56,6 +56,7 @@ def _setup_pool_env(tc: unittest.TestCase, *, now: float = 1796000000.0):
     charlie = U.Ident("charlie", "user", frozenset({"read", "project"}), "session", "kc")
     outsider = U.Ident("outsider", "user", frozenset({"read", "project"}), "session", "ko")
     CLP.ensure_pool("alice", t=now)
+    CLP.update_colab_grab_settings("colab:alice", {"targets": ["T4", {"accel": "A100", "high_mem": True}]}, who=alice, t=now)
     join_colab_pool("colab:alice", "bob", who=alice, t=now)
     join_colab_pool("colab:alice", "charlie", who=alice, t=now)
     AG.issue_provider_token("colab:alice", "alice", t=now)
