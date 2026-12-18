@@ -1818,7 +1818,7 @@ function svcHiddenAlertBar() {
 }
 // 总览页轻量自定义抽屉（#/home/custom，#790、#1121）：模块显隐、排序与内嵌子选项（tasks 时间线/列表开关、hosts 紧凑/卡片切换）、关注置顶管理与恢复本端默认
 function homeCustomDrawer() {
-  const vp = homeViewportKind(), vpLabel = vp === "m" ? "手机端（≤860px）" : "桌面端（>860px）";
+  const vp = homeViewportKind();
   const prefs = homePrefs(vp), hid = new Set(prefs.hidden);
   const isDef = isDefaultHomePrefs(prefs, vp);
   const pins = homePins();
@@ -1862,14 +1862,13 @@ function homeCustomDrawer() {
       return `<span class="hcust-chip" data-mk="pin:h:${esc(id)}">${icon("starf")}<span>主机：${esc(h.label || id)}</span><button type="button" class="hcust-x" data-hcm="unpin" data-kind="host" data-id="${esc(id)}" aria-label="取消置顶主机 ${esc(h.label || id)}">${icon("x")}</button></span>`;
     }),
   ];
-  const pinsBody = pinChips.length
-    ? `<div class="hcust-chips">${pinChips.join("")}</div><div class="sm mut" style="margin-top:6px">星标置顶不区分桌面与手机端，手机端折叠主机时置顶主机始终优先露出。</div>`
-    : `<div class="sm mut">暂未置顶项目或主机。点击总览项目行或主机行左侧的 ☆ 星标即可置顶（不区分桌面与手机端）。</div>`;
-  const clearPinsBtn = pinChips.length ? `<button type="button" class="lnk sm" data-hcm="clear-pins">清空置顶</button>` : "";
-  return dHead(`<span class="hico hcust-ico">${icon("sliders")}</span>`, "自定义总览", `当前编辑：${vpLabel} · 实时预览，关闭即生效`)
+  const pinsSection = pinChips.length ? dSec("关注置顶",
+    `<div class="hcust-chips">${pinChips.join("")}</div>`,
+    `<button type="button" class="lnk sm" data-hcm="clear-pins">清空置顶</button>`) : "";
+  return dHead(`<span class="hico hcust-ico">${icon("sliders")}</span>`, "自定义总览", "")
     + `<div class="db hcust-body">`
     + dSec("模块显隐与顺序", `${lockedRow}<div class="hcust-list" data-hvp="${vp}">${modRows}</div>`, `${helpTip("home_custom")}<span class="sm mut">拖拽 ⋮⋮ 或点 ↑↓ 调序</span>`)
-    + dSec("关注置顶", pinsBody, clearPinsBtn)
+    + pinsSection
     + `</div>`
     + `<div class="dft hcust-ft"><span class="sm mut">PC 与手机端布局独立保存</span><div class="hcust-ft-acts">`
     + `<button type="button" class="btn mini-btn" data-hcm="reset" ${isDef ? "disabled" : ""}>恢复本端默认</button>`

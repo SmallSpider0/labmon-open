@@ -1679,7 +1679,7 @@ module.exports = function register(ctx) {
     has(d0, "自定义总览");
     has(d0, "PC 与手机端布局独立保存");
     has(d0, "恢复本端默认");
-    for (const dead of ["场景预设", "实验聚焦", "全局运维", "极简盯屏", "展示密度", 'data-hcm="preset"']) {
+    for (const dead of ["当前编辑", "实时预览，关闭即生效", "场景预设", "实验聚焦", "全局运维", "极简盯屏", "展示密度", 'data-hcm="preset"']) {
       ok(!d0.includes(dead), `自定义抽屉不应再包含已删除元素：${dead}`);
     }
     ok(run(C, 'typeof HOME_PRESETS === "undefined" && typeof matchHomePreset === "undefined"'),
@@ -1856,6 +1856,8 @@ module.exports = function register(ctx) {
     run(C, 'render("keep")');
     ok(run(C, 'homePins().projects.includes("proj-b") && homePins().hosts.includes("srv-b")'), "星标置顶应跨桌面/手机端共享");
     const projBTitle = S.projects.find(p => p.id === "proj-b").title || "proj-b";
+    has(el(C, "drwp").innerHTML, "关注置顶");
+    has(el(C, "drwp").innerHTML, 'data-hcm="clear-pins"');
     has(el(C, "drwp").innerHTML, `项目：${projBTitle}`, "抽屉关注置顶区应列出已置顶项目");
     has(el(C, "drwp").innerHTML, "主机：", "抽屉关注置顶区应列出已置顶主机");
     // 越权/不存在的旧置顶 ID 不应出现在抽屉中
@@ -1864,6 +1866,7 @@ module.exports = function register(ctx) {
       "抽屉不得渲染不可见或越权的置顶 ID");
     run(C, 'homeCustomAct("clear-pins")');
     ok(run(C, 'ST.get(homePinsKey(), null) === null'), "清空置顶应删除 homePins 存储键");
+    ok(!/关注置顶|暂未置顶项目或主机|clear-pins/.test(el(C, "drwp").innerHTML), "清空后应隐藏整个置顶区");
     C.innerWidth = 1200;
 
     // 8. 清理历史 #789 临时单键（homeHostMode / homeTlOpen），升级 v2 后不覆写新默认
