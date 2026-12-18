@@ -73,8 +73,6 @@ declare global {
   function guideBoardUrls(base?: string | null, opts?: Record<string, any>): {lanUrl: string; pubUrl: string; pubExact: boolean; primary: string; hasCa: boolean; dual: boolean};
   function aiOnboardPrompt(base: string, entry?: string, opts?: Record<string, any>): string;
   function computeHostHwSummary(h: any): string;
-  function computeAiPrompt(kind: string, target: any, opts?: Record<string, any>): string;
-  function computeAiCopyBtn(kind: string, target: any, opts?: Record<string, any>): string;
   function aiPromptBox(opts?: Record<string, any>): string;
   function waitingTable(w: any[], showHost: boolean, opts?: any): string;
   function poolQueueView(p: any): {items: any[]; total: number; hasMore: boolean; loading: boolean; err: string | null; needSync: boolean};

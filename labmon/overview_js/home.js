@@ -1537,7 +1537,6 @@ function kpiComputeDrawer(kd) {
   if (usePoolCompute) {
     body += `<div class="kdrw-note sm mut">全池推演清队参考仅反映已推演队列最晚结束，不代表需等清空才能开跑；可拼卡余量仅计非独占、未锁卡且余量 ≥ 4 GiB 的在跑卡。</div>`;
   }
-  const hostsById = new Map(allHosts.map(h => [h.id, h]));
   let hasAnyGroup = false;
   if (poolViews.length) {
     hasAnyGroup = true;
@@ -1560,11 +1559,10 @@ function kpiComputeDrawer(kd) {
       const pSub = selfView
         ? [pLead, u.hasStat ? `我的在用 ${gpuNum(u.myGpus)} 卡` : "", `全池排队 ${u.poolQueued}`].filter(Boolean)
         : [`在线 ${p.online}/${p.total} 台`, `单机连空 ${u.maxFree} 卡`, `排队 ${u.poolQueued}`];
-      const hw = typeof poolGpuModelText === "function" ? poolGpuModelText(p, hostsById) : "";
-      const aiBtn = computeAiCopyBtn("pool", p, {hwSummary: hw});
+      const targetId = p.host_id || p.id;
       return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><b>${esc(p.label || p.id)}</b>${busyTag}${modeTag}</span><span class="kdrw-val num">${right}</span></div>`
         + `<div class="kdrw-sub sm mut">${esc(pSub.join(" · "))}</div>`
-        + `<div class="kdrw-acts">${aiBtn}<a class="btn mini-btn" href="#/pool">查看池 →</a></div></div>`;
+        + `<div class="kdrw-acts">${copyIdCode(targetId)}<a class="btn mini-btn" href="#/pool">查看池 →</a></div></div>`;
     }).join("") + `</div>`;
     body += dSec("共有池", pHtml);
   }
@@ -1583,11 +1581,10 @@ function kpiComputeDrawer(kd) {
         r.total ? `显存 ${mb2g(r.vUsed)}/${mb2g(r.vTot)} GiB（${r.vPct ?? 0}%）` : (h.worker_up ? "在线（无 GPU）" : wkDownWord(h)),
         qN ? `排队 ${qN}` : "无排队",
       ].filter(Boolean).join(" · ");
-      const aiBtn = computeAiCopyBtn("shared_host", h);
       return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b>${busyTag}</span><span class="kdrw-val num">${right}</span></div>`
         + (vbar ? `<div class="kdrw-meter">${vbar}</div>` : "")
         + `<div class="kdrw-sub sm mut">${esc(meta)}</div>`
-        + `<div class="kdrw-acts">${aiBtn}<button type="button" class="btn mini-btn" data-drw="${esc(DH.host(h.id))}">主机详情 →</button></div></div>`;
+        + `<div class="kdrw-acts">${copyIdCode(h.id)}<button type="button" class="btn mini-btn" data-drw="${esc(DH.host(h.id))}">主机详情 →</button></div></div>`;
     }).join("") + `</div>`;
     body += dSec("共享主机", shHtml);
   }
@@ -1606,11 +1603,10 @@ function kpiComputeDrawer(kd) {
         queued ? `排队 ${queued}` : "无排队",
         p.rate != null && p.rate > 0 && !p.sync_stale ? `${g1(p.rate)} CU/h` : "",
       ].filter(Boolean);
-      const aiBtn = computeAiCopyBtn("colab", p);
       const cbHref = p.is_owner ? "#/colab/mine" : "#/colab/shared";
       return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${dotBg}"></span><b>${esc(p.label || p.pool_id)}</b>${stTag}${roleTag}</span><span class="kdrw-val num">${right}</span></div>`
         + `<div class="kdrw-sub sm mut">${esc(metaParts.join(" · "))}</div>`
-        + `<div class="kdrw-acts">${aiBtn}<a class="btn mini-btn" href="${cbHref}">前往 Colab池 →</a></div></div>`;
+        + `<div class="kdrw-acts">${copyIdCode(p.pool_id)}<a class="btn mini-btn" href="${cbHref}">前往 Colab池 →</a></div></div>`;
     }).join("") + `</div>`;
     body += dSec("Colab 池", cbHtml);
   }
@@ -1623,10 +1619,11 @@ function kpiComputeDrawer(kd) {
       const meta = r.total
         ? `显存 ${mb2g(r.vUsed)}/${mb2g(r.vTot)} GiB（${r.vPct ?? 0}%）${r.allMps ? " · MPS 统一内存" : r.u?.v != null ? ` · 算力 ${r.u.big}` : ""}`
         : (h.worker_up ? "在线（无 GPU）" : wkDownWord(h));
-      return `<div class="kdrw-row link" tabindex="0" role="button" data-drw="${esc(DH.host(h.id))}">`
+      return `<div class="kdrw-row">`
         + `<div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b></span><span class="kdrw-val num">${right}</span></div>`
         + (vbar ? `<div class="kdrw-meter">${vbar}</div>` : "")
-        + `<div class="kdrw-sub sm mut">${esc(meta)}</div></div>`;
+        + `<div class="kdrw-sub sm mut">${esc(meta)}</div>`
+        + `<div class="kdrw-acts">${copyIdCode(h.id)}<button type="button" class="btn mini-btn" data-drw="${esc(DH.host(h.id))}">主机详情 →</button></div></div>`;
     }).join("") + `</div>`;
     body += dSec("其他可用主机", otherHtml);
   }
@@ -1640,7 +1637,7 @@ function kpiComputeDrawer(kd) {
   ].filter(Boolean).join("");
   return dHead(`<span class="hico">${icon("zap")}</span>`, "可用算力", sub, "", helpTip(usePoolCompute ? "pool_mode" : "home_hosts"))
     + `<div class="db">${body}</div>`
-    + `<div class="dft kdrw-ft"><span class="sm mut">可一键复制给 AI 按需排入，或进入对应页面查看</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
+    + `<div class="dft kdrw-ft"><span class="sm mut">点击 ID 可复制，或进入对应页面查看</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
 }
 
 function kpiWorkDrawer(kd) {
