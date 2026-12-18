@@ -74,7 +74,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
    - 统一用只读变量 `$LABMON_PROJ`（项目目录）与 `$LABMON_SHARED`（共享盘根或 Colab `--drive-root`，无则 `""`），不硬编码绝对路径。
    - **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时，凡依赖本地盘文件或 `$LABMON_CACHE` 必写 `needs=<本地><主副本>` 或命令开头 `[ -f 路径 ] || 重新生成`；强绑单机独有本地文件则挂单机清单。
    - **防共享盘 IO 抖动与防撑爆**：开源预训练底座模型与公共数据集优先复用公共 `weights/`/`datasets/`（禁默认重复下进个人项目目录）；高频随机读写、数据预热及大中间权重（单次 > 5–10 GiB 或批量 sweep 预计 > 30 GiB 的训完即评 checkpoint）落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），开跑批量 sweep 前估算总落盘不超过共享盘剩余 15%，最终指标与极少数代表性权重落共享盘；收到 `disk:`/`disk_person:`/`bigwrite:` 告警按 [alerts.md](alerts.md) 立即止损处置，严禁无视继续写满。
-   - **并发与依赖**：同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，主动上报临时实例可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。
+   - **并发与依赖**：单条多卡任务（`gpus=N`）只在同一台物理机运行，不跨机拼卡。同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，主动上报临时实例可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。
 3. **建队列与开跑**：代码打包 tar 同步后，走 `labmon queue new / add / rm / par / retry`（[lists.md「命令」](lists.md#命令)；`queue move` 与 `worker add` 见 [lists.md「进阶与附录」](lists.md#进阶与附录)）。
 4. **挂 `labmon wait` 盯与处理告警**：按 [sessions.md](sessions.md) 后台挂 `labmon wait -c monitor.toml [--job <名>]`。退 1 时**先重挂 wait 再按 [alerts.md](alerts.md) 当次闭环**；退 0/4 结束；退 5 自主 `labmon update`（源码安装退 3 在源码仓 git 更新）。
 5. **查状态、停与收尾**：

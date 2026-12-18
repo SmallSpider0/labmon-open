@@ -1589,6 +1589,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     for h in by.values():
         e = _host_entry(h, *got[h["id"]], not lan["ok"] and LK.needs_lan(h), prev.get(h["id"]), sd, t)
         _annotate(e, h, projects, prog, colors, t)
+        if board := PO.shared_board(h, e, t):
+            e["shared_board"] = board
         hosts.append(e)
     eph_regs: list[dict] = []
     eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t, put_fn=put, out_regs=eph_regs)     # 在线的是主机；刚结束的只留记录（#677/#739）
@@ -1633,9 +1635,14 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     if lan["ok"]:
         wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm)
     # 先构造 sched_view，再汇总看板项目与调度项目的并集 ID 单次查库同时取全量 totals 与按主机拆桶 totals_by_host（#1131）
-    sched_data = sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people, pool_map=pm, fcfg=fleet_cfg or fcfg)
+    has_pools = bool(pool_data and pool_data.get("pools"))
+    waits = _recent_waits(hosts, t) if has_pools else None
+    sched_data = sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people,
+                            pool_map=pm, fcfg=fleet_cfg or fcfg, recent_waits=waits)
+    archived = archived_rows()
     all_pids = list(dict.fromkeys([
         *(p["id"] for p in projects if p.get("id")),
+        *(p["id"] for p in archived if has_pools and p.get("id")),
         *(sp["id"] for sp in ((sched_data or {}).get("projects") or []) if sp.get("id")),
     ]))
     active_totals, active_by_host = DB.project_usage_totals_pair(
@@ -1643,6 +1650,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         hosts=all_view_hosts,
         now=t,
     )
+    if pool_data and waits is not None:
+        PO.attach_member_usage(pool_data, active_by_host, waits)
     if isinstance(sched_data, dict):
         for sp in sched_data.get("projects") or []:
             if isinstance(sp, dict) and sp.get("id"):
@@ -1667,7 +1676,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             "projects": [{**{k: v for k, v in p.items() if k != "running"},
                           "totals": DB.clone_project_totals(active_totals.get(p["id"])) or DB.empty_project_totals()}
                          for p in projects],
-            "archived": DB.attach_archived_totals(archived_rows()),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
+            "archived": DB.attach_archived_totals(archived),     # 已归档的项目（projects.json，新的在前，附永久累计用量）：侧栏「已归档」与它的抽屉
             "hostcheck": HC.view(t),                  # 看板服务所在机的体检（#166）：总览的「看板服务」小卡；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
     # 本轮共享盘更新与整份快照汇总完成后，再按最终 snap 统一协调项目色与人员色（活跃成员优先占前 12 主色并回写共享盘落盘，
@@ -1787,10 +1796,21 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
     return eff
 
 
+def _recent_waits(hosts: list[dict], t: float) -> list[tuple[str, str, float]]:
+    """近一天开始的任务，每条保留主机、项目和等待分钟数，调度卡与单池表共用。"""
+    since = t - WAIT_WINDOW_S
+    samples = [(hid, r.get("p"), r.get("wait")) for hid, r in
+               DB.query_usage(hosts=[h["id"] for h in hosts], since_s=since, require_wait=True)]
+    samples.extend((h["id"], j.get("project"), j.get("wait")) for h in hosts
+                   for j in (h.get("status") or {}).get("running") or () if (j.get("t0") or 0) >= since)
+    return [(hid, pid, w) for hid, pid, w in samples if pid and w is not None and _fin(w)]
+
+
 def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None,
                pool_map: dict[str, dict] | None = None, fcfg: dict | None = None,
                totals_map: Mapping[str, Any] | None = None,
-               totals_by_host: Mapping[str, Mapping[str, Any]] | None = None) -> dict | None:
+               totals_by_host: Mapping[str, Mapping[str, Any]] | None = None,
+               recent_waits: list[tuple[str, str, float]] | None = None) -> dict | None:
     """工作台的调度卡：生效的设置与各项目的用量经 merge_pool_shares 取（#683、#800）：
     有算力池口径（share.pool 非空）时聚合全部活跃算力池各自的池内用量（各池 pool_hosts 互斥不重复），
     cards/queued/waiting/近 1 天等待均值与 eff_pw 同步限定在这些池成员主机与池配置范围内（不含借用机与池外主机），
@@ -1834,9 +1854,9 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
         for j in st.get("running", []) + st.get("waiting", []):
             if j.get("project") and j.get("name") and j["project"] not in ids:
                 ids.append(j["project"])
-    host_ids = [h["id"] for h in scope_hosts]
-    recent = [(r.get("p"), r.get("wait")) for _, r in DB.query_usage(hosts=host_ids, since_s=t - WAIT_WINDOW_S, require_wait=True)]
-    recent += [(r.get("project"), r.get("wait")) for st in allst for r in st.get("running") or [] if (r.get("t0") or 0) >= t - WAIT_WINDOW_S]
+    host_ids = {h["id"] for h in scope_hosts}
+    samples = recent_waits if recent_waits is not None else _recent_waits(scope_hosts, t)
+    recent = [(pid, w) for hid, pid, w in samples if hid in host_ids]
     sw_given = sw is not None
     sw = sched(t) if sw is None else sw
     # 权重优先取主机清单最新落盘的 [sched.weight]（未写视为 1），让刷新/采集立刻所见即所得；

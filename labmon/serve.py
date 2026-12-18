@@ -3014,6 +3014,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(503, "{}", "application/json")
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
+    def _series_range(self, default: str | None) -> str | None:
+        raw = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("range")
+        if raw is None:
+            return default
+        return raw[0].strip() if len(raw) == 1 and raw[0].strip() in PO.POOL_SERIES_RANGES else ""
+
     def _get_host_series(self, who: U.Ident, path: str) -> None:
         hm = HOST_SERIES_PATH.fullmatch(path)
         if not hm:
@@ -3023,6 +3029,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(503, "{}", "application/json")
         r = self._matched_route
         hid = unquote(hm[1])
+        range_key = self._series_range(None)
+        if range_key == "":
+            return self._json(400, {"error": "range 参数仅支持 24h 或 7d"})
         missing_snap = False
 
         def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
@@ -3032,10 +3041,10 @@ class Handler(BaseHTTPRequestHandler):
                 missing_snap = True
                 return None
             vis_lkey, ver = _vis_cache_parts(u, snap_sig)
-            return (vis_lkey, hid), ver
+            return (vis_lkey, hid, range_key), ver
 
         def _build(u: U.Ident) -> _Packed | None:
-            data = U.view_host_series(u, snapshot(), hid)
+            data = U.view_host_series(u, snapshot(), hid, range_key=range_key)
             if data is None:
                 return None
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -3055,13 +3064,8 @@ class Handler(BaseHTTPRequestHandler):
         pm_m = POOL_SERIES_PATH.fullmatch(path)
         if not pm_m:
             return self._get_not_found(path)
-        qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-        raw_r = qs.get("range")
-        if raw_r is None:
-            range_key = "24h"
-        elif len(raw_r) == 1 and raw_r[0].strip() in PO.POOL_SERIES_RANGES:
-            range_key = raw_r[0].strip()
-        else:
+        range_key = self._series_range("24h")
+        if not range_key:
             return self._json(400, {"error": "range 参数仅支持 24h 或 7d"})
         f = state_dir() / "snapshot.json"
         if file_sig(f) is None:

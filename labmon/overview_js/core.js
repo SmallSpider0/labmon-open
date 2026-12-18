@@ -26,7 +26,7 @@ function pageHref(r) {
   if (r.kind === "hosts") return !r.tab || r.tab === "all" ? "#/hosts" : "#/hosts/" + encodeURIComponent(r.tab);
   if (r.kind === "host") return "#/host/" + encodeURIComponent(r.id);
   if (r.kind === "p") return "#/p/" + encodeURIComponent(r.id);
-  if (r.kind === "pool") return "#/pool";
+  if (r.kind === "pool") return r.tab === "shared" ? "#/pool/shared" : "#/pool";
   if (r.kind === "colab") return "#/colab";
   if (r.kind === "disk") return "#/disk";
   if (r.kind === "people") return "#/people";
@@ -79,6 +79,7 @@ function parseDrw(h) {
 function parsePage(h) {
   const dec = safeDec;
   if (h === "#/pool") return {kind: "pool"};
+  if (h === "#/pool/shared") return {kind: "pool", tab: "shared"};
   if (h === "#/colab") return {kind: "colab"};
   if (h === "#/hosts/colab") return {kind: "colab", redirectFrom: "#/hosts/colab"};
   if (h === "#/disk") return {kind: "disk"};
@@ -680,12 +681,13 @@ function navModel(r) {
       sub: hostsTotal ? `${hostsUp}/${hostsTotal} 台在线` : "查看与接入主机"},
   ];
   const poolErr = !selfView && !!D.pool?.error;
-  if (D.pool?.pools?.length || poolErr || (LIVE && ME?.admin)) {
+  const sharedN = sharedHosts().length;
+  if (sharedN || D.pool?.pools?.length || poolErr || (LIVE && ME?.admin)) {
     const ps = D.pool?.pools || [], pbad = poolErr ? 1 : 0;
     const pPend = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
     top.push({k: "pool", href: "#/pool", ico: icon("zap"), label: "算力池", ab: "算力池", on: r.kind === "pool", bad: pbad,
-      full: poolErr ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : "算力池：尚未配置共有型算力池",
-      sub: poolErr ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : "尚未配置 · 点击管理"});
+      full: poolErr ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : sharedN ? `共享主机 ${sharedN} 台` : "算力池：尚未配置共有型算力池",
+      sub: poolErr ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : sharedN ? `${sharedN} 台共享主机` : "尚未配置 · 点击管理"});
   }
   const cbPools = typeof colabPoolsList === "function" ? colabPoolsList() : [];
   const cbN = typeof colabNavAlerts === "function" ? colabNavAlerts() : 0;
@@ -1070,7 +1072,14 @@ function topbar(r) {
     title = h ? h.label : r.id; crumbs = hostBackCrumbs(h); extra = h ? hostStateBadge(h, D?.generated) : "";
   } else if (r.kind === "pool") {
     title = "算力池";
-    extra = poolNewBtn("mini-btn pri");
+    const {shared, tab, count} = poolPageState(r);
+    if (shared.length) {
+      extra = resourceTabs("算力类型", "#/pool", tab, [
+        ["all", "共有池", `<span class="ct">${count}</span>`],
+        ["shared", "共享主机", `<span class="ct">${shared.length}</span>`],
+      ]);
+    }
+    if (tab === "all") rightAct = poolNewBtn("mini-btn pri");
   } else if (r.kind === "colab") {
     title = "Colab池";
     rightAct = colabDriveOauthTopBtn();

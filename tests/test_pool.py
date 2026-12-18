@@ -4088,6 +4088,120 @@ class PoolSeriesTest(SmallTest):
         res7 = P.pool_series("p1", snap, range_key="7d", is_admin=True, pcfg=CF.pools()["p1"])
         self.assertEqual((len(res7["ts"]), res7["bucket_s"]), (168, 3600))
 
+    def test_unowned_member_usage_goes_to_admin(self):
+        self._setup_pool_env()
+        users = {"Admin": {"role": "admin"}}
+        row = {"user": "admin"}
+        data = {"pools": [{"hosts": [{"id": "h1"}], "user_stats": [row]}]}
+        totals = {"legacy": {"h1": {"gpu_h": 1.5, "cpu_h": 4}}}
+        with mock.patch.object(U, "_read", return_value={"users": users}), \
+                mock.patch.object(U, "owner_of", return_value=None):
+            P.attach_member_usage(data, totals, [("h1", "legacy", 2), ("h1", "legacy", 4)])
+        self.assertEqual((row["gpu_h"], row["cpu_h"], row["avg_wait_s"]), (1.5, 4, 180))
+
+    def test_member_usage_and_wait_only_from_current_pool(self):
+        from labmon import overview as O, store as DB
+        self._setup_pool_env()
+        now = 1795200000.0
+        cfg = {**CF.pools()["p1"], "members": ["alice", "bob"], "hosts": ["h1"], "active_hosts": ["h1"]}
+        pm = {"p1": cfg}
+        users = {u: {"role": "user", "fleet_person": u.title()} for u in ("alice", "bob", "eve")}
+        owners = {"private-run": "bob", "private-done": "bob", "excluded": "eve", "own": "alice"}
+        self.enterContext(mock.patch.object(U, "_read", return_value={"users": users}))
+        self.enterContext(mock.patch.object(U, "people_of", return_value={u: (u.title(), None) for u in users}))
+        self.enterContext(mock.patch.object(U, "owner_of", side_effect=lambda pid, *_: owners.get(pid)))
+        done = {"p": "private-done", "n": "secret", "s": now - 3600, "t": now, "min": 60,
+                "cards": 1, "cores_mean": 2, "wait": 2}
+        DB.keep_usage("h1", [done, {**done, "p": "own", "n": "mine", "wait": 5}], t=now)
+        runs = [{"project": "private-run", "name": "secret", "t0": now - 1800, "wait": 4,
+                 "gpus": ["G1-0"], "cards": 1.0, "use": {"cpu_s": 3600.0}}]
+        hosts = self._mk_snap(now, running=runs)["hosts"]
+        hosts[0]["status"].update(waiting=[], share={"pool": "p1", "use": {}, "cuse": {"own": 3, "private-run": 7}})
+        hosts[1]["status"]["share"] = {"pool": "p2", "use": {}, "cuse": {"private-run": 900}}
+        for hid in ("h2", "private", "colab:alice"):
+            DB.keep_usage(hid, [{**done, "wait": 900, "cards": 900}], t=now)
+        pool_data = P.tick(hosts, [], now, pool_map=pm)
+        _, buckets = DB.project_usage_totals_pair(hosts=hosts, now=now)
+        P.attach_member_usage(pool_data, buckets, O._recent_waits(hosts, now))
+        raw = pool_data["pools"][0]["user_stats"]
+        raw.append({"user": "eve", "name": "Eve", "gpu_h": 999})
+        for row in raw:
+            row.update(projects=["private-run"], root="/secret", token="secret", can_ops=True)
+        acc = U.Access({"own"}, {"h1"}, {"h1"})
+        def view(name):
+            return P.summary(pool_data, U.Ident(name, "user", frozenset({"read"}), "session", "a"), acc, pool_map=pm)
+        out = view("alice")
+        self.assertIsNone(view("eve"))
+        rows = {r["name"]: r for r in out["pools"][0]["user_stats"]}
+        self.assertEqual(set(rows), {"Alice", "Bob"})
+        self.assertTrue(rows["Alice"]["self"])
+        self.assertEqual(rows["Alice"]["avg_wait_s"], 300)
+        other = rows["Bob"]
+        self.assertEqual((other["gpu_h"], other["cpu_h"], other["avg_wait_s"]), (1.5, 3, 180))
+        self.assertEqual((other["puse"], other["crank"], other["used_pct"], other["deserved_pct"]), (7, 2, 70, 50))
+        self.assertFalse({"user", "pk", "admin", "projects", "root", "token", "can_ops"} & other.keys())
+        for marker in ("private-run", "private-done", "secret", "Eve"):
+            self.assertNotIn(marker, json.dumps(out))
+
+    def test_shared_host_board_and_range_access(self):
+        from labmon import overview as O, caps as CP
+        _, sd = self._setup_pool_env()
+        now = 1795200000.0
+        base = {"id": "node", "ssh": "root@192.0.2.10", "standalone": True, "worker_home": "/data/w"}
+        for attrs, visible in [({}, False), ({"users": ["alice"]}, False), ({"owner": "alice"}, False),
+                               ({"users": ["*"]}, True), ({"users": ["alice", "bob"]}, True),
+                               ({"owner": "alice", "users": ["bob"]}, True)]:
+            cfg = {**base, **attrs}
+            entry = O._host_entry(cfg, None, None, False, None, sd, now, pool_map={})
+            self.assertEqual(CP.caps_of_entry(entry), CP.host_caps(cfg, pool_map={}))
+            self.assertEqual(bool(P.shared_board(cfg, entry, now)), visible)
+        st = self._mk_snap(now)["hosts"][0]["status"]
+        st["running"] = [{"project": "secret", "name": "task1", "gpus": ["G1-0"], "t0": now - 3600}]
+        st["waiting"] = [{"project": "secret", "name": "task2", "root": "/secret", "gpu_n": 1}]
+        entry.update(status=st, worker_up=True, busy=[{"i": 0, "d1": 22, "alloc_d1": 61, "d1cov": 7200, "alloc_d1cov": 7200}])
+        entry["shared_board"] = P.shared_board(cfg, entry, now)
+        projected = U._clean_host(entry, set(), lite=True)
+        board = projected["shared_board"]
+        self.assertEqual((board["alloc_24h"], board["util_24h"]), (61, 22))
+        self.assertTrue(projected["status"]["waiting"][0]["other"])
+        self.assertNotIn("secret", json.dumps(projected))
+        snap = {"hosts": [entry], "generated": now}
+        who = U.Ident("bob", "user", frozenset({"read"}), "session", "b")
+        acc = U.Access(set(), {"node"}, {"node"})
+        for key, n in [("24h", 144), ("7d", 168)]:
+            out = U.view_host_series(who, snap, "node", acc, range_key=key)
+            self.assertEqual((len(out["ts"]), out["hosts_total"], out["usage"]["scope"]), (n, 1, "user"))
+            self.assertNotIn("secret", json.dumps(out))
+            self.assertIsNone(U.view_host_series(who, snap, "node", U.Access(set(), set(), set()), range_key=key))
+        del entry["shared_board"]
+        self.assertIsNone(U.view_host_series(who, snap, "node", acc, range_key="7d"))
+        self.assertIn("series", U.view_host_series(who, snap, "node", acc))
+
+    def test_host_series_handler_keeps_raw_and_dashboard_ranges_separate(self):
+        from labmon import serve as SV
+        _, sd = self._setup_pool_env()
+        snap = self._mk_snap(1795200000.0)
+        snap["hosts"][0]["shared_board"] = {"online": True}
+        (sd / "snapshot.json").write_text(json.dumps(snap))
+        handler = SV.Handler.__new__(SV.Handler)
+        handler._matched_route = None
+        handler._send_packed = lambda packed, *_a, **_kw: json.loads(SV._packed_raw(packed))
+        handler._json = lambda status, data: status
+        who = U.Ident("alice", "user", frozenset({"read"}), "session", "a")
+        self.enterContext(mock.patch.object(U, "access", return_value=U.Access(set(), {"h1"}, {"h1"})))
+
+        def get(query, hid="h1"):
+            path = f"/api/host/{hid}/series.json"
+            handler.path = path + query
+            return handler._get_host_series(who, path)
+
+        self.assertIn("series", get(""))
+        self.assertEqual(get("?range=7d")["bucket_s"], 3600)
+        self.assertEqual(get("?range=24h")["bucket_s"], 600)
+        self.assertIn("series", get(""))
+        self.assertEqual(get("?range=7d&range=24h"), 400)
+        self.assertEqual(get("?range=7d", "h2"), 404)
+
     def test_usage_matches_totals_and_user_zero_leak(self):
         from labmon import store as DB
         self._setup_pool_env()

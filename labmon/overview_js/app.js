@@ -651,6 +651,11 @@ document.addEventListener("click", e => {
   if (TL_FOCUS.locked && !e.target.closest?.("#tllegend, #tlbar, #tlctl, #tlkey, .popw, #htip, [data-tlidle], [data-tlpool], [data-hact]")) {
     tlClearFocus();
   }
+  const jump = e.target.closest?.("[data-pool-jump]");
+  if (jump) {
+    document.getElementById(jump.dataset.poolJump)?.scrollIntoView({behavior: "smooth", block: "start"});
+    return;
+  }
   const phTab = e.target.closest?.("[data-ph-tab]");
   if (phTab) return poolHistAct("tab", phTab.dataset.pid, phTab.dataset.phTab);
   const phRng = e.target.closest?.("[data-ph-range]");
