@@ -791,7 +791,7 @@ function homePoolStrip() {
     const maxFree = p.max_free_gpus != null ? p.max_free_gpus : null;
     const maxFreeHtml = maxFree != null && (specs.some(x => x.gpus > 1) || maxFree > 1) ? `<span class="sm mut nw">单机最大空 <b>${maxFree}</b> 卡</span>` : "";
     const tipTxt = `${p.label}（${p.host_id}）：在线 ${p.online}/${p.total} 台，空闲 ${free}/${gpus} 张 GPU${maxFree != null ? `（单机最大空 ${maxFree} 卡）` : ""}${specTxt ? `，规格 ${specTxt}` : ""}，运行 ${p.running} / 排队 ${p.queued}，共享清单 ${q.lists || 0} 条，积压 ${q.backlog || 0} 行`;
-    return `<a class="hp-item" href="#/pool" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}<span class="num">空 <b>${free}</b>/${gpus} 卡</span>${maxFreeHtml}${bar}<span class="sm mut nw">在线 ${p.online}/${p.total}${specTxt ? ` · ${esc(specTxt)}` : ""} · ${q.backlog ? `积压 <b>${q.backlog}</b> 行` : "无积压"}</span></a>`;
+    return `<a class="hp-item" href="#/pool" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}${poolLoadBadge(p, D.generated, {showName: true})}<span class="num">空 <b>${free}</b>/${gpus} 卡</span>${maxFreeHtml}${bar}<span class="sm mut nw">在线 ${p.online}/${p.total}${specTxt ? ` · ${esc(specTxt)}` : ""}</span></a>`;
   });
   const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   const colabItems = cps.map(cp => {
@@ -1146,7 +1146,7 @@ function poolComputeAvailability(poolViews, now) {
   let shareableCards = 0, maxFreeVramMb = null, poolDrainTs = null, poolDrainPrep = false;
   const byPool = new Map();
   for (const {p, u} of poolViews || []) {
-    const pNextFreeTs = u.nextFreeTs != null && u.nextFreeTs > now ? u.nextFreeTs : null;
+    const pNextFreeTs = poolFutureTs(u.nextFreeTs, now);
     if (pNextFreeTs != null) nextCands.push(pNextFreeTs);
     const pShareCards = typeof p?.shareable_cards === "number" && Number.isFinite(p.shareable_cards) && p.shareable_cards > 0
       ? Math.floor(p.shareable_cards) : 0;
@@ -1158,7 +1158,7 @@ function poolComputeAvailability(poolViews, now) {
       shareableCards += effShareCards;
       if (maxFreeVramMb == null || pMaxFreeMb > maxFreeVramMb) maxFreeVramMb = pMaxFreeMb;
     }
-    const pDrainTs = typeof p?.drain_ts === "number" && Number.isFinite(p.drain_ts) && p.drain_ts > now ? p.drain_ts : null;
+    const pDrainTs = poolFutureTs(p.drain_ts, now);
     if (pDrainTs != null && (poolDrainTs == null || pDrainTs > poolDrainTs)) poolDrainTs = pDrainTs;
     if (p?.drain_prep) poolDrainPrep = true;
     byPool.set(p.id, {nextFreeTs: pNextFreeTs, shareableCards: effShareCards, maxFreeVramMb: pMaxFreeMb});

@@ -3600,7 +3600,10 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
         with tempfile.TemporaryDirectory() as td:
             e1 = O._host_entry(hcfg, {"status": st, "worker_alive": True}, None, False, None, Path(td), t_now, pool_map=pm)
             e1["worker_up"] = True
-            e1["busy"] = [{"i": 0, "d1": 62.0, "d1cov": 7200}, {"i": 1, "d1": 74.0, "d1cov": 86400}]
+            st["gpu_busy"] = {"G0": {"m10": 2, "alloc10": 100}, "G1": {"m10": 4, "alloc10": 100}}
+            for t in range(int(t_now) - 7200, int(t_now) + 1, 600):
+                rows = O._series(hcfg, st, t)
+            e1["busy"] = O.gpu_busy(st, rows)
             owners = {"p-amy": "amy", "p-bob": "bob"}
             with mock.patch.object(P.CF, "all_hosts", return_value=[hcfg]), \
                     mock.patch.object(P.U, "_read", return_value={"users": um}), \
@@ -3609,18 +3612,34 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
             self.assertEqual(p["gpu_models"], [{"name": "NVIDIA RTX A6000", "total_mb": 49140, "count": 2}])
             self.assertEqual(p["max_card_free_mb"], 32756, "优先采用 worker room.gpus 向下取整并排除独占卡 G1")
             self.assertEqual(p["next_free_ts"], int(t_now + 901), "next_free_ts 向上取整严格晚于 t_now")
-            self.assertEqual((p["util_24h"], p["util_24h_cov"]), (68.0, 7200))
+            self.assertEqual((p["util_24h"], p["util_24h_cov"]), (3.0, 7200))
+            amy = U.Ident("amy", "user", frozenset({"read"}), "session", "a")
+            member = P.summary({"pools": [p]}, amy, U.Access(set(), {"h1"}, {"h1"}), pool_map=pm)["pools"][0]
+            for view in (p, member):
+                self.assertEqual((view["alloc_24h"], view["alloc_24h_cov"]), (100.0, 7200))
             by_u = {r["user"]: r for r in p["user_stats"]}
             self.assertEqual((p["crank_n"], by_u["amy"]["crank"], by_u["bob"]["crank"]), (2, 1, 2))
-            e1["busy"] = [{"i": 0, "d1": 0.0, "d1cov": 600}, {"i": 1, "d1": 0.0, "d1cov": 600}]
+            e1["busy"] = O.gpu_busy(st, rows[-2:])
             st["running"][2].pop("prog")
             st["running"][0].pop("prog")
             with mock.patch.object(P.CF, "all_hosts", return_value=[hcfg]), \
                     mock.patch.object(P.U, "_read", return_value={"users": um}), \
                     mock.patch.object(P.U, "owner_of", side_effect=lambda p, *_: owners.get(p)):
                 p2 = P.tick([e1], [], t_now, pool_map=pm)["pools"][0]
+            self.assertEqual((p2["alloc_24h"], p2["alloc_24h_cov"]), (None, 0))
             self.assertIsNone(p2["util_24h"])
             self.assertIsNone(p2["next_free_ts"])
+
+    def test_pool_alloc_coverage_and_scope(self):
+        views = [{"id": "a", "online": True}, {"id": "b", "online": False},
+                 {"id": "c", "online": True, "returned": True}]
+        cards = [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3, "backend": "mps"}]
+        busy = [{"i": i, "alloc_d1": value, "alloc_d1cov": cov}
+                for i, value, cov in [(0, 0, 3600), (1, 75, 7200), (2, 100, 3599), (3, 100, 7200)]]
+        hosts = {"a": {"status": {"info": {"gpus": cards}}, "busy": busy}}
+        for hid in ("b", "c"):
+            hosts[hid] = {"status": {"info": {"gpus": cards}}, "busy": busy[:1]}
+        self.assertEqual(P._pool_util_24h({"hosts": list(hosts)}, hosts, views, "alloc_d1"), (37.5, 3600))
 
     def test_pool_clarity_audit_edge_cases(self):
         """#1151 审计边界：strict_scope 防跨池 share；room.gpus=0 与 MPS 互斥；异清单同名不借 ETA；busy 缺索引不重复取样、0 卡返回 None。"""

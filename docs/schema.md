@@ -24,7 +24,7 @@
     "borrow": null,                             // 借来主机状态：{holder, since, until, for, light, away, swap, cutoff, why, returning, now, back, tight, overdue, keep, other {vram, ram, cpu}, late, late_do}
     "gpus": [{"index": 0, "name": "NVIDIA RTX A6000", "util": 99, "mem_used": 30720, "mem_total": 46068,
               "temp": 84, "power": 284, "power_limit": 300}],          // 显存单位 MiB；Apple Silicon 另带 backend="mps"；外部未归因显存带 unacct_mb / unacct_paused
-    "busy": [{"i": 0, "now": 0, "m10": 12.5, "h1": 40.2, "cov": 3600, "ka": 99, "d1": 55.0, "d1cov": 86400}],
+    "busy": [{"i": 0, "now": 0, "m10": 12.5, "h1": 40.2, "cov": 3600, "ka": 99, "d1": 55.0, "d1cov": 86400, "alloc10": 90.0, "alloc_d1": 85.0, "alloc_d1cov": 86400}],
                                                 // 各卡吃满程度（排除纯保活）；worker 不在时缺省，页面回退 gpus[].util
     "gpu_procs": [{"pid": 92352, "mem": 21197, "cmd": "…"}],
     "cgroup": {"cpu_usage_ns": 0, "cpu_quota": 17, "mem_used": 0, "mem_limit": 0, "mem_rss": 0},
@@ -144,7 +144,7 @@
   - **能力与标签**：每台主机统一携带 `caps`（静态能力结构）、`tags`（至多 4 个展示标签）与 `unsupported`（`{feature_key: 自然中文原因}`，仅含不支持项）；三字段均无时间戳不打穿 `ETag`/`304`，管理员与普通用户视图均保留。另带分类字段 `platform_kind`、`share`、`standalone`、`host_kind`（`public|personal|owner_shared`）、`shared_count`。
   - **续航与自动续租 `renew`**：含 `stage`（`deadline|draining|grace_stop|ready|renewing|held`）、`t`、`mode`、`state`、`deadline`、`drain_s`、`end`、`why`、`late`、`interrupt`；普通用户仅见脱敏阶段与安全短文案。
   - **本地盘与工作盘**：共享集群主机带看板计算的 `lw`（`{used, total, own, user, shm, ok, risk, scan}`，GiB）；独立主机带 `owner`、`data_root`、`disk_warn_gb`/`disk_stop_gb`/`disk_quota_gb` 与 `work_disk`（字节级扫描与可回收目录建议）。
-  - **GPU 利用率 `busy`**：按 `info.gpus` 顺序汇总 `{i, now, m10, h1, cov, ka, d1, d1cov}`（纯保活时段记 0）。
+  - **GPU 利用率 `busy`**：按 `info.gpus` 顺序汇总 `{i, now, m10, h1, cov, ka, d1, d1cov}`，占卡率对应 `alloc10, alloc_d1, alloc_d1cov`（纯保活时段记 0）。
   - **`status`（worker `status.json` 原样）**：
     - `caps[]`：协议能力（如 `shq1`、`shq2`、`dom1`、`deps1`、`deps2`、`gstop1`）。
     - `running[]` / `waiting[]` / `done[]`：`running[]` 带 `t0`、`est`（`vram`/`ram`/`cpus` 及来源）、`acct`（含 `ram_shrunk`、`vrel` 显存让出、`cpu_fit`、`ram_fit`、`io_sus`）、`use`（`vram_card_peak`、`rd`/`wr`、`cores_peak`、`conc`、`sus_s`、`c_spans` 等）、可选 `prog_min`、`attempt`、`shared`、`gang`/`gn`/`gang_with`/`gang_stop`；`waiting[]` 带 `start`、`est`、`code`（含 `ram_est`）、`pos`（含屏障 `until`、`owner_prio`、`hold_host`）、`miss`、`dep`、`win_deadlock`、`cpu_wait`、`elsewhere`；`done[]` 为最近 60 条用量，含 `t0`/`t1`/`min`/`sus`/`oom`/`vram_card_peak`/`v_back`/`v_tail`/`c_spans`/`gang`。
@@ -175,7 +175,7 @@
 | 文件 | 内容 |
 |---|---|
 | `labmon.db`（权限 `600`） | 内置 SQLite（WAL 模式，Schema v5，需 SQLite ≥ 3.24），含热表、永久累计表、Colab 池底座表与 `store_meta`：<br>• **`events` + `event_hosts`**：看板事件与审计记录（留 1 年），按 `records.EVENT_KINDS` 动态分类；`relaunch` 原始输出仅管理员可见；`worker_slow` 记阶段耗时；`container_new` 带 `started`。<br>• **`hostlog`**：worker 事件续存（留 30 天，按 `(host, dedup)` 去重）。<br>• **`usage`**：worker 与临时主机用量历史（留 30 天，供时间线、平均等待、24h 利用率、失败尝试与写入归因共用）。<br>• **`history`**：各项目采样历史（按项目 `history_hours` 裁剪，删项目时自动清理）。<br>• **`project_totals` / `project_host_totals`**：项目永久累计卡·时与 CPU 核·时。<br>• **`colab_pools` / `colab_pool_members` / `colab_queues` / `colab_jobs` / `colab_attempts` / `colab_leases` / `colab_cu_ledger`**：统一 Colab 池（`colab:<owner>`，任意多成员与 `members_ver`）、0 VM 原生队列（含 `stopping` 停机确认态）、独立保留的执行尝试与按人万分之一 CU 整数守恒拆账（删队列行或空池定义不级联销毁历史尝试与账本；随 `backup.py` 一致冷备，旧备机只读不触发升级）。<br>升级首次读写自动按源指纹幂等无损迁入旧版 JSONL 与存量 `ephemeral/users/<账号>.json` 并改名为 `*.migrated`。 |
-| `overview/series/<主机>.jsonl` | 主机每分钟曲线（留 7 天）：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 瞬时利用率, 吃满程度 m10]]}`。 |
+| `overview/series/<主机>.jsonl` | 主机每分钟曲线（留 7 天）：`{t, mem, lim, cpu, thr, nfs, busy, gpu [[已用, 总量, 瞬时利用率, 吃满程度 m10, 占卡率 alloc10]]}`。 |
 | `overview/health.json` | 各主机连通与租期状态（`fails`/`down`/`since`/`warned`/`started`/`miss`/`lease_end`）。 |
 | `overview/projects.json` | 已归档项目列表 `{"archived": {id: {id, title, t, revision, by, regs, skipped}}}`。 |
 | `overview/hostcheck.json` | 看板宿主机体检状态与通知去重记录。 |

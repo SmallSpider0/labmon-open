@@ -10,7 +10,7 @@ import sys
 from . import common as _C
 from . import osutil as _OS
 from . import queue as _Q
-from .pure import file_sig, gpu_shares, mem_unevictable, proc_tree
+from .pure import allocated_cards, file_sig, gpu_shares, mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
 _RANK_OOM_RE = re.compile(
@@ -998,10 +998,10 @@ def job_procs(procs, jobs, self_pid=None, extra_pids=None):
     return mine
 
 
-def win_mean(w, t, span, n=3):
+def win_mean(w, t, span, n=3, column=1):
     """利用率窗口 w [(时刻, 值)] 里近 span 秒的样本平均（一位小数）；不到 n 个样本为 None。
     「在用时多高」（util10）与「吃满程度」（gpu_busy）两种口径共用（Worker.util_window 记样本，#51）。"""
-    v = [x[1] for x in w if t - x[0] <= span]
+    v = [x[column] for x in w if t - x[0] <= span and x[column] is not None]
     return round(sum(v) / len(v), 1) if len(v) >= n else None
 
 
@@ -1177,13 +1177,16 @@ class MeasureMixin:
         """各卡近 UTIL_WIN_S 的「在用时多高」{UUID: %}（不算保活在的那几轮；样本少于 3 个的不列，win_mean）：状态的 util10（fit 读它）、并行清单加行门槛（local_cards）共用。"""
         return {k: round(v) for k, w in self.uwin.items() for v in [win_mean(w, t, _C.UTIL_WIN_S)] if v is not None}
 
-    def util_window(self, gpus, gp, t):
+    def util_window(self, gpus, gp, t, jobs, apps_ok):
         """各卡利用率的两个窗口（#51），都按 win_mean 取平均：
         uwin「在用时多高」近 UTIL_WIN_S 秒，卡上有保活的那几轮不记（它只是占着卡；util10，fit 列出来看）；
         bwin「吃满程度」近 BUSY_WIN_S 秒，卡上只有保活（ka.sh 管的与停不了的）的那几轮记 0（gpu_busy，页面上的利用率）。"""
         ka_on = {g["uuid"] for g in gp if g["owner"] == "keepalive"}
         work = {g["uuid"] for g in gp if g["owner"] != "keepalive" and not g.get("ka")}
         only_ka = {g["uuid"] for g in gp if g["owner"] == "keepalive" or g.get("ka")} - work
+        # 按物理卡去重，任务预处理时即使还没有 GPU 进程也已占卡。
+        cards = {g["uuid"] for g in gpus}
+        allocated = work.union(card for j in jobs for card in allocated_cards(j, cards))
         self.bka = {}
         for g in gpus:
             w = self.uwin.setdefault(g["uuid"], [])
@@ -1191,7 +1194,8 @@ class MeasureMixin:
             if g.get("util") is not None:
                 if g["uuid"] not in ka_on:
                     w.append((t, g["util"]))
-                b.append((t, 0 if g["uuid"] in only_ka else g["util"]))
+                alloc = 100 if g["uuid"] in allocated else (0 if apps_ok else None)
+                b.append((t, 0 if g["uuid"] in only_ka else g["util"], alloc))
                 if g["uuid"] in only_ka:
                     self.bka[g["uuid"]] = g["util"]
             w[:] = [x for x in w if t - x[0] <= _C.UTIL_WIN_S]
@@ -1205,6 +1209,7 @@ class MeasureMixin:
             if not b:
                 continue
             out[k] = {"now": b[-1][1], "m10": win_mean(b, t, _C.UTIL_WIN_S), "h1": win_mean(b, t, _C.BUSY_WIN_S), "cov": round(t - b[0][0]),
+                      "alloc10": win_mean(b, t, _C.UTIL_WIN_S, column=2),
                       **({"ka": self.bka[k]} if k in self.bka else {})}
         return out
 

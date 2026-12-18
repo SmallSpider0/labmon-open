@@ -956,8 +956,8 @@ def _pool_drain_stats(
     return (int(math.ceil(max_t1)) if max_t1 is not None else None), drain_prep
 
 
-def _pool_util_24h(pcfg: dict, by_host: dict[str, dict], hviews: list[dict]) -> tuple[float | None, int]:
-    """复用主机 busy[].d1 / d1cov 聚合池级近 24h 平均 GPU 利用率（仅计覆盖 >= UTIL_24H_MIN_COV_S 的非 MPS 卡，避免新机假 0%，#1151）。
+def _pool_util_24h(pcfg: dict, by_host: dict[str, dict], hviews: list[dict], metric: str = "d1") -> tuple[float | None, int]:
+    """复用主机 busy 聚合池级近 24h 平均算力或占卡率（仅计覆盖 >= UTIL_24H_MIN_COV_S 的非 MPS 卡，避免新机假 0%，#1151）。
     0 卡主机直接跳过；busy 含显式卡号 i 时严格按 i 匹配、绝不退回位置重复取样。"""
     online_ids = {str(h["id"]) for h in hviews if h.get("online") and not h.get("returned")}
     d1s: list[float] = []
@@ -982,8 +982,8 @@ def _pool_util_24h(pcfg: dict, by_host: dict[str, dict], hviews: list[dict]) -> 
             b = by_i.get(idx) if has_idx else (busy_list[pos] if pos < len(busy_list) else None)
             if not isinstance(b, dict):
                 continue
-            d1 = _num_or_none(b.get("d1"))
-            cov = _num_or_none(b.get("d1cov"))
+            d1 = _num_or_none(b.get(metric))
+            cov = _num_or_none(b.get(metric + "cov"))
             if d1 is not None and cov is not None and cov >= UTIL_24H_MIN_COV_S:
                 d1s.append(d1)
                 covs.append(int(round(cov)))
@@ -2418,6 +2418,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
         )
         next_free_ts = _pool_next_free_ts(pcfg, by_host, hviews, t, flags_by_host=flags_by_host) if gstats["sched_free_gpus"] == 0 else None
         drain_ts, drain_prep = _pool_drain_stats(pid, pcfg, by_host, hviews, t, regs=regs)
+        alloc_24h, alloc_24h_cov = _pool_util_24h(pcfg, by_host, hviews, "alloc_d1")
         util_24h, util_24h_cov = _pool_util_24h(pcfg, by_host, hviews)
         out_pools.append({
             "id": pid,
@@ -2449,6 +2450,8 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "next_free_ts": next_free_ts,
             "drain_ts": drain_ts,
             "drain_prep": drain_prep,
+            "alloc_24h": alloc_24h,
+            "alloc_24h_cov": alloc_24h_cov,
             "util_24h": util_24h,
             "util_24h_cov": util_24h_cov,
             "running": sum(h["running"] for h in hviews if h["online"]),
@@ -2876,7 +2879,7 @@ _USER_POOL_KEYS: tuple[str, ...] = (
     "hosts", "online", "total", "gpus", "free_gpus", "sched_free_gpus",
     "max_free_gpus", "gpu_specs", "gpu_models", "max_card_free_mb",
     "shareable_cards", "shareable_max_free_mb",
-    "next_free_ts", "drain_ts", "drain_prep", "util_24h", "util_24h_cov", "running", "queued",
+    "next_free_ts", "drain_ts", "drain_prep", "alloc_24h", "alloc_24h_cov", "util_24h", "util_24h_cov", "running", "queued",
     "active_w", "total_w", "contended", "crank_n", "hl_h",
 )
 
