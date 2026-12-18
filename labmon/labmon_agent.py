@@ -3878,7 +3878,7 @@ class EphemeralAgent(LabmonAgent):
                 env_body, _, _ = wp.rewrite_queue_env(base_txt, st_dir, log_dir)
                 _write_atomic(ep, env_body)
         # 冷启动清单也固化独立环境，worker 重启时不能继承后来者的尝试身份。
-        if self.colab_pool and (self._active_lease or {}).get("submitted_by"):
+        if getattr(self, "colab_pool", "") and (getattr(self, "_active_lease", None) or {}).get("submitted_by"):
             with open(ep, encoding="utf-8") as stream:
                 body = stream.read()
             values = ["%s=%s" % (key, shlex.quote(value)) for key, value in self._lease_env.items()]
