@@ -1007,16 +1007,17 @@ class DriveV3Client:
                     self._children_cache[parent_id][name] = chosen
         return chosen
 
-    def get_folder_capabilities(self, fid: str) -> Dict[str, Any]:
+    def get_folder_capabilities(self, fid: str, *, require_trashed: bool = False) -> Dict[str, Any]:
         query = urllib.parse.urlencode(dict(supportsAllDrives="true",
             fields="id,name,parents,mimeType,trashed,webViewLink,capabilities(canAddChildren,canShare)"))
         data = self._request_json("GET", f"{DRIVE_API_BASE}/files/{urllib.parse.quote(fid, safe='')}?{query}")
-        if data.get("mimeType") != FOLDER_MIME or data.get("trashed") or data.get("id") != fid:
+        if data.get("mimeType") != FOLDER_MIME or data.get("trashed", False) is not require_trashed or data.get("id") != fid:
             raise DriveSyncError("目录绑定失效", kind="binding_conflict")
         return data
 
-    def strict_folder(self, parent: str, name: str, *, bound: str = "", fresh=False, create=True) -> str:
-        """只在直接父目录下解析，拒绝重名、快捷方式和已绑定目录消失。"""
+    def strict_folder(self, parent: str, name: str, *, bound: str = "", fresh=False, create=True,
+                      allow_missing_bound=False) -> str:
+        """只查直接子目录，拒绝重名和快捷方式。撤权可在已绑定目录无同名项时取空串，按原 ID 核验。"""
         q = f"'{_q_escape(parent)}' in parents and name = '{_q_escape(name)}' and trashed = false"
         created = ""
         creates = min(3, self.max_retries + 1)
@@ -1028,6 +1029,8 @@ class DriveV3Client:
                         or (fresh and fid != created) or (created and fid != created)):
                     raise DriveSyncError("目录绑定冲突", kind="binding_conflict")
                 return fid
+            if bound and allow_missing_bound and not create:
+                return ""
             if bound or not create or created or attempt == creates:
                 raise DriveSyncError("无法确认原目录", kind="binding_conflict")
             try:

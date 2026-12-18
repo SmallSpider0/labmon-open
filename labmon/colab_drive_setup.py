@@ -182,15 +182,36 @@ class DriveSetup:
             parent = client.get_folder_capabilities(self.users_id)
             if parent.get("parents") != [self.folder_id] or parent.get("name") != "users":
                 _fail("binding_conflict")
+            perm = payload.get("permission_id")
+            if not grant:
+                # 个人盘可能省略继承标志，核对父目录上的直接用户授权。
+                if any(p.get("type") == "user" and (p.get("id") == perm or
+                       (p.get("emailAddress") or "").casefold() == email.casefold())
+                       for p in client.list_permissions(self.users_id)):
+                    raise DS.DriveSyncError("父目录存在同一访问来源", kind="permission_conflict")
+                if not payload.get("folder_id"):
+                    _fail("binding_conflict")
             bound = payload.get("folder_id") or started
-            fid = client.strict_folder(
+            active_id = client.strict_folder(
                 self.users_id,
                 user,
                 bound=bound,
                 fresh=payload.get("fresh_only") and not started,
                 create=grant and not payload.get("reconcile_only"),
+                allow_missing_bound=not grant,
             )
-            meta = client.get_folder_capabilities(fid)
+            if not grant and not active_id:
+                # 无同名项时只认原 ID。回收站目录仍须撤权，只有原目录本身的 404 可直接确认。
+                fid = bound
+                try:
+                    meta = client.get_folder_capabilities(fid, require_trashed=True)
+                except DS.DriveSyncError as exc:
+                    if exc.status != 404:
+                        raise
+                    return dict(ack, ok=True, folder_id=fid, permission_id=perm)
+            else:
+                fid = active_id
+                meta = client.get_folder_capabilities(fid)
             if meta.get("parents") != [self.users_id] or meta.get("name") != user or not meta["capabilities"].get("canShare"):
                 _fail("binding_conflict")
             from .colab_pool.drive_plan import web_link
@@ -204,14 +225,6 @@ class DriveSetup:
                     reconcile_only=payload.get("reconcile_only"),
                 ))
             else:
-                perm = payload.get("permission_id")
-                if not payload.get("folder_id"):
-                    _fail("binding_conflict")
-                # 个人盘可能省略继承标志，核对父目录上的直接用户授权。
-                if any(p.get("type") == "user" and (p.get("id") == perm or
-                       (p.get("emailAddress") or "").casefold() == email.casefold())
-                       for p in client.list_permissions(self.users_id)):
-                    raise DS.DriveSyncError("父目录存在同一访问来源", kind="permission_conflict")
                 ack.update(permission_id=perm, **client.remove_user_permission(
                     fid, perm, email=email, managed=payload.get("managed_permission") is True,
                 ))
