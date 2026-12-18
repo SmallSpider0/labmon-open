@@ -332,6 +332,36 @@ class QueueOpsAndServerTest(LargeTest):
     def _ident(self, name: str, role: str = "user") -> U.Ident:
         return U.Ident(name, role, frozenset({"read", "project"} | ({"admin"} if role == "admin" else set())), "token", "k")
 
+    def test_shared_host_foreign_owner_new_add_and_init(self):
+        from labmon import disk as DK
+        amy = self._ident("amy")
+        shared = self.base / "shared"
+        self.hosts_path.write_text(self.hosts_path.read_text().replace(
+            f'data_root = "{shared}"', f'data_root = "{shared}/users"\nshared = ["/other", "{shared}/"]'))
+        self.snap["disk"] = {"root": str(shared), "owners": [
+            {"name": "bob", "person": True, "dirs": ["users"]},
+            {"name": "amy", "person": True, "dirs": ["amy_work"]},
+        ]}
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        before = (self.pa_root / "q1.txt").read_text()
+        with self.assertRaises(QCTL.QueueError) as new:
+            QCTL.new_queue(amy, "pa", "h1", "bad.txt", root=str(self.pa_root), snap=self.snap)
+        with self.assertRaises(QCTL.QueueError) as add:
+            QCTL.add_jobs(amy, "pa", "h1", "q1.txt", ["extra | echo x"], snap=self.snap)
+        for err in (new, add):
+            self.assertEqual(err.exception.code, 403)
+            self.assertIn(f"{shared}/amy_work/projects/", err.exception.msg)
+        self.assertEqual((self.pa_root / "q1.txt").read_text(), before)
+        self.assertFalse((self.pa_root / "bad.txt").exists())
+        for who, folder in ((amy, "amy_work"), (self._ident("boss", "admin"), "boss")):
+            rc, out = WCTL.project_init("h1", "pa", who=who)
+            self.assertEqual(rc, 0, out)
+            self.assertTrue((shared / folder / "projects/pa").is_dir(), out)
+        QCTL.check_user_root_fence(self._ident("boss", "admin"), str(self.pa_root), hid="h1")
+        DK.set_owner("users", "amy")
+        added = QCTL.add_jobs(amy, "pa", "h1", "q1.txt", ["extra | echo x"], snap=self.snap)
+        self.assertEqual(added["added"], ["extra"])
+
     def test_ls_add_rm_and_running_guard(self):
         amy = self._ident("amy", "user")
         # 标记 j2 为运行中
@@ -825,6 +855,33 @@ class QueueOpsAndServerTest(LargeTest):
             ls = QCTL.ls_queues(amy, "pa", host="domain", jobs="dom.txt", snap=self.snap)
             self.assertEqual([(q["host"], q["jobs"]) for q in ls["queues"]], [("domain", "dom.txt")])
         self.assertEqual(cm.exception.code, 409)
+
+    def test_domain_fences_only_on_registered_disk(self):
+        amy = self._ident("amy")
+        a, b = self.work_home.parent, self.base / "disk2"
+        own = self.pa_root.parent / "projects/pa"
+        own.mkdir(parents=True)
+        self.hosts_path.write_text(self.hosts_path.read_text().replace(
+            f'data_root = "{a}"', f'data_root = "{a}"\nshared = ["{a}"]') + (
+            f'\n[[hosts]]\nid = "h4"\nssh = "u@192.0.2.4"\nworker_home = "{b}/labmon"\n'
+            f'data_root = "{b}/admin"\nshared = ["{b}"]\nusers = ["amy"]\n'
+            f'[pools.first]\nhosts = ["h1"]\nmembers = ["amy"]\nuser_root_prefix = "{a}/users/{{user}}"\n'
+            f'[pools.second]\nhosts = ["h2"]\nmembers = ["amy"]\nuser_root_prefix = "{a}/users/{{user}}/projects"\n'
+            f'[pools.remote]\nhosts = ["h4"]\nmembers = ["amy"]\nuser_root_prefix = "{b}/{{user}}"\n'))
+        self.snap["regs"] = [{"host": "domain", "home": str(self.work_home), "queues": [
+            {"root": str(own), "jobs": "old.txt", "project": "pa", "shared": "domain"}]}]
+        ST.save_json(ST.state_dir() / "snapshot.json", self.snap)
+        with mock.patch.object(PJ, "compute_scope", return_value={"static_hosts": ["h1", "h2", "h4"]}), \
+                mock.patch.object(WCTL, "run_out", return_value=(0, "已登记")) as register:
+            for path in (self.pb_root, self.pa_root.parent / "outside"):
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    QCTL.new_queue(amy, "pa", "domain", "bad.txt", root=str(path), snap=self.snap)
+                self.assertEqual(cm.exception.code, 403)
+            register.assert_not_called()
+            res = QCTL.new_queue(amy, "pa", "domain", "ok.txt", snap=self.snap)
+            self.assertEqual(res["root"], str(own))
+            self.assertEqual(register.call_args.kwargs["home"], str(self.work_home))
+            self.assertTrue((own / "ok.txt").is_file())
 
     def test_domain_project_stays_on_one_disk(self):
         """#699 方向 A：一个项目的域登记只在一块盘上。已有清单只走它那块盘（可用算力换盘、跨盘都一样）；换盘后新建 409；
@@ -1415,7 +1472,7 @@ class QueueOpsAndServerTest(LargeTest):
         self.assertEqual(wk2["projects"]["proj-tb"]["dir"], "team/bob/projects/demo2")
 
     def _assert_public_project_init(self, amy, boss, bob, pub_host):
-        # 6. workerctl.project_init（本机模拟 SSH 路径）为普通用户建到 users/<账号>/projects/<项目>/，管理员建到 projects/<项目>/
+        # 6. workerctl.project_init（本机模拟 SSH 路径）为普通用户与管理员都建到 users/<账号>/projects/<项目>/
         ssh_pub_root = self.base / "ssh_pub_work"
         old_hosts = self.hosts_path.read_text()
         try:
@@ -1432,11 +1489,11 @@ class QueueOpsAndServerTest(LargeTest):
             self.assertEqual(rc_u, 0, out_u)
             self.assertEqual(rc_a, 0, out_a)
             self.assertTrue((ssh_pub_root / "users" / "amy" / "projects" / "demo-x" / "queues").is_dir())
-            self.assertTrue((ssh_pub_root / "projects" / "demo-x" / "queues").is_dir())
+            self.assertTrue((ssh_pub_root / "users/boss/projects/demo-x/queues").is_dir())
             self.assertTrue((ssh_pub_root / "envs").is_dir())
             self.assertIn("users/amy/projects/demo-x/", out_u)
             self.assertIn("projects/demo-x/", out_a)
-            self.assertNotIn("users/", out_a)
+            self.assertIn("users/boss/projects/demo-x/", out_a)
             # bob 越界到 amy 的目录被拦 403
             with self.assertRaises(QCTL.QueueError) as cm_b:
                 QCTL.check_user_root_fence(bob, str(ssh_pub_root / "users" / "amy" / "projects" / "demo-x"), host_cfg=pub_host)

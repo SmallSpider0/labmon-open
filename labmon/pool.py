@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable, Collection, cast
 
 from . import caps as CP
 from . import config as CF
+from . import disk as DK
 from . import health as HL
 from . import lease as LS
 from . import projects as PJ
@@ -2863,6 +2864,7 @@ def _manage_hosts(raw_hosts: list[dict], who: U.Ident | None, host_to_pool: _Hos
         hosts_out.append({
             "id": hid,
             "label": hd.get("label") or hid,
+            "shared_root": DK.shared_root_for(hd),
             "worker_home": hd["worker_home"],
             "gpus": ngpus,
             **({"gpu_names": gpu_names} if gpu_names else {}),

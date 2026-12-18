@@ -892,7 +892,7 @@ def me(who: Ident, entry: str) -> dict:
             {
                 "host_id": p["host_id"],
                 "label": p.get("label") or p["id"],
-                "user_root": QCTL.user_root_prefix_for(who, pool_cfg=p)[0],
+                "user_root": QCTL.user_root_prefix_for(who, preview=True, pool_cfg=p, enforce=False)[0],
             }
             for p in u_pools.values()
         ]
@@ -1288,7 +1288,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         if u.get("role") != "admin":
             seen_rp: set[tuple[str, str]] = set()
             for pid, pcfg in u_pools_map.items():
-                pref, _, req_child = QC.user_root_prefix_for(u_ident, pool_cfg=pcfg)
+                pref, _, req_child = QC.user_root_prefix_for(u_ident, preview=True, pool_cfg=pcfg, host_map=hs_by_id)
                 if pref:
                     rp_key = (str(pcfg.get("host_id") or pid), pref)
                     if rp_key not in seen_rp:
@@ -1303,7 +1303,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                 hc = hs_by_id.get(hid)
                 if not hc:
                     continue
-                pref, _, req_child = QC.user_root_prefix_for(u_ident, host_cfg=hc, hid=hid)
+                pref, _, req_child = QC.user_root_prefix_for(u_ident, preview=True, host_cfg=hc, hid=hid)
                 if pref:
                     rp_key = (hid, pref)
                     if rp_key not in seen_rp:

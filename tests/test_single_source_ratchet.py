@@ -29,10 +29,11 @@ class Rule:
     func: str
     consumers: tuple[tuple[str, str], ...] = ()
     companion: str = ""
+    implementations: tuple[str, ...] = ()
 
     @property
     def allowed(self):
-        return {(self.file, self.func), *self.consumers}
+        return {(self.file, name) for name in self.implementations or (self.func,)} | set(self.consumers)
 
 
 RULES = (
@@ -60,8 +61,8 @@ RULES = (
         ("labmon/colab_pool/drive_plan.py", "attach_history"),)),
     Rule("FENCE", "个人目录围栏", 193, QUEUE, "user_root_prefix_for", (
         (QUEUE, "_expand_user_prefix"), (QUEUE, "_standalone_user_fence"),
-        (QUEUE, "check_user_root_fence"), ("labmon/workerctl.py", "project_init"),
-        ("labmon/worker/disk.py", "WorkDisk.summary")), "check_user_root_fence"),
+        ("labmon/workerctl.py", "project_init"), ("labmon/worker/disk.py", "WorkDisk.summary")),
+        "check_user_root_fence", implementations=("_configured_prefix", "_disk_prefix", "_check_prefix")),
 )
 
 

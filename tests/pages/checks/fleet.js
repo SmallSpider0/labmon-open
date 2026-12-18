@@ -878,9 +878,9 @@ module.exports = function register(ctx) {
               {id: "otherp", host_id: "pool:otherp", label: "另一个池", hosts: ["srv-busy"], members: ["bob"], exclusive: true, worker_home: "/data/me/labmon", user_root_prefix: null, lists: 0}],
       hosts: [
         {id: "srv-a", label: "srv-a（A6000）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "shared", pool_label: "共有算力池", from_fleet: false, fleet_holder: "", can_demote: false, demote_why: ""},
-        {id: "srv-c", label: "srv-c（同域空闲）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null, from_fleet: true, fleet_holder: "OWNER", can_demote: true, demote_why: ""},
+        {id: "srv-c", label: "srv-c（同域空闲）", shared_root: "/data", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null, from_fleet: true, fleet_holder: "OWNER", can_demote: true, demote_why: ""},
         {id: "srv-busy", label: "srv-busy（他池）", worker_home: "/data/me/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: "otherp", pool_label: "另一个池", from_fleet: false, fleet_holder: "", can_demote: false, demote_why: ""},
-        {id: "srv-diff", label: "srv-diff（异域）", worker_home: "/data/other/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null, from_fleet: true, fleet_holder: "PERSON3", can_demote: false, demote_why: "主机上仍有 1 个在跑任务，暂不可撤回常驻"},
+        {id: "srv-diff", label: "srv-diff（异域）", shared_root: "/other", worker_home: "/data/other/labmon", returned: false, standalone: false, borrow: false, share_host: true, eligible: true, why: "", pool_id: null, pool_label: null, from_fleet: true, fleet_holder: "PERSON3", can_demote: false, demote_why: "主机上仍有 1 个在跑任务，暂不可撤回常驻"},
         {id: "srv-ind", label: "srv-ind（独立）", worker_home: "~/.local/work/labmon", returned: false, standalone: true, borrow: false, share_host: true, eligible: false, why: "独立主机不共享集群 worker_home，不可入池", pool_id: null, pool_label: null, from_fleet: false, fleet_holder: "", can_demote: false, demote_why: ""},
       ],
       fleet_servers: [
@@ -984,6 +984,11 @@ module.exports = function register(ctx) {
     const demReq = run(A, "POSTED.find(x => x[0] === 'api/fleet/demote')");
     ok(demReq && demReq[1]?.id === "srv-c", "撤回载荷不对：" + JSON.stringify(demReq));
     run(A, "POSTED = []");
+    ok(run(A, 'PM.form.user_root_prefix') === "", "候选跨盘时不猜目录");
+    run(A, 'poolInput({dataset: {plf: "host", v: "srv-c"}, checked: true}, "change")');
+    has(el(A, "drwp").innerHTML, 'data-plf="user_root_prefix" value="/data/{disk_dir}"', "按已选主机预填本人目录");
+    run(A, 'poolInput({dataset: {plf: "host", v: "srv-c"}, checked: false}, "change")');
+    ok(run(A, 'PM.form.user_root_prefix') === "", "取消选中后不沿用上一块盘");
     // 勾选 srv-c 后，异域 srv-diff 自动标灰并显示 worker_home 不同原因；测试 user_root_prefix 校验与保存
     run(A, `poolInput({dataset: {plf: "id"}, value: "gpu2"}, "change");
       poolInput({dataset: {plf: "label"}, value: "GPU 池 2"}, "change");
@@ -994,6 +999,8 @@ module.exports = function register(ctx) {
     has(el(A, "drwp").innerHTML, "成员项目目录围栏须为绝对路径", "相对路径 user_root_prefix 应被前端校验拦截");
     // #800：多人池勾选普通成员且 user_root_prefix 留空时给出非阻断推荐提示，不禁用保存；填入合法路径后提示收起
     run(A, `poolInput({dataset: {plf: "user_root_prefix"}, value: ""}, "change");`);
+    run(A, 'poolInput({dataset: {plf: "host", v: "srv-c"}, checked: true}, "change")');
+    ok(run(A, 'PM.form.user_root_prefix') === "", "保留管理员手动清空的模板");
     const blankUrp = el(A, "drwp").innerHTML;
     has(blankUrp, "推荐多人共享盘算力池配置", "选中普通成员且留空 user_root_prefix 时应展示推荐提示");
     ok(!/id="plurpwarn"[^>]*display:none/.test(blankUrp), "多人池留空时 plurpwarn 应可见");
@@ -1017,6 +1024,7 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 0));
     const drwEdit = el(A, "drwp").innerHTML;
     clean(drwEdit, "#240 编辑算力池抽屉");
+    has(drwEdit, 'data-plf="user_root_prefix" value="/data/{user}"', "编辑时保留原模板");
     has(drwEdit, "只在同一台物理机运行，不跨机拼卡");
     ok(!/<select\b/i.test(drwEdit), "编辑抽屉也不使用 <select>");
     ok(/data-plf="id"[^>]*readonly/.test(drwEdit), "编辑态池 ID 必须只读");

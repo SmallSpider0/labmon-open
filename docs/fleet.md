@@ -647,7 +647,7 @@ label = "A100 共有池"
 hosts = ["srv-a1", "srv-a2"]
 members = ["alice", "bob"]           # 账号名列表（不区分大小写），写 ["*"] 表示全体登录用户
 member_weights = { alice = 2 }       # 可选：池内成员调度权重（0 < w <= 1000，省略或 1 为均分）
-user_root_prefix = "/root/data1/{user}"  # 多人共享盘池推荐：支持 {user}/{user_lower}/{person}/{disk_dir}，留空不限制
+user_root_prefix = "/root/data1/{disk_dir}"  # 按共享盘个人目录隔离
 exclusive = true                     # 缺省 true：禁止直投单台，须经池入口提交；显式 false 才允许直投单台
 ```
 
@@ -658,7 +658,7 @@ exclusive = true                     # 缺省 true：禁止直投单台，须经
 - **池只用共享队列**：池里的清单一律登记在 `hosts/<池伪主机 id>/shared/`，由池内各台逐行认领（认领、待核验、推演与重试见 [worker.md「共享队列」](worker.md#共享队列)）；没有调度方式开关，`config.pools` 按 `POOL_KEYS` 严格校验，不再接受旧 `shared` 字段（含未知键直接报 `ConfigError`）。
 - **出站 Agent 主机不能入池**：它们不在共享盘上逐行认领，池里列了 Agent 主机时 `config.pools` 报错（`config.POOL_AGENT_WHY`），页面的配置错误与新建/编辑抽屉写同一句原因；这类主机按独立主机使用。
 - **成员权重（`member_weights`）**：可选映射 `{ 账号名 = 正数权重 }`，权重范围 `0 < w <= 1000`（省略或等于 `1` 表示均分；内网管理员通过算力池或锚定主机修改池权重时自动移除非池成员与等于 `1` 的默认项，删除账号时同步清理）。看板按主机所属池将其转为 `share_key` 短哈希 `person_weight` 随 `sched.json` 下发给池内主机，同时对经 `claim` 外援该池共享清单的直接借用机同步下发（不下发 `pool`/`pool_hosts`，保留借用机用量不计入池内份额的既有设计）；公共固定独立主机（`is_public_standalone`）同样支持 `weight_pool = "<pool_id>"` 直接锚定某共有算力池权重（双侧修改权重实时双向联动并同步刷新 `sched.json`，删池时自动解除锚定，本机沿用删除前生效的池权重，均分时清除旧本机权重）或配置本机独立 `member_weights`，且独立主机历史用量始终 100% 独立统计、绝不与共有算力池串账；其余池外主机维持按人均分。池内、外援及公共固定独立机 worker 的真放行/推演共用 `worker.sched.fair_key` 的 `person_use / person_weight` 公式。
-- **成员项目目录围栏（`user_root_prefix`）**：可选绝对路径前缀（支持 `{user}`、`{user_lower}`、`{person}`、`{disk_dir}` 占位符，管理员豁免）。**多人共享盘共有池推荐配置**（建池抽屉在勾选普通成员且留空时会显示非阻断推荐提示）：未配置时普通成员可向共享盘他人未登记目录提交路径；单人或无需隔离场景可留空以保持兼容。
+- **成员项目目录围栏**。池的 `user_root_prefix` 优先，支持 `{user}`、`{user_lower}`、`{person}` 和 `{disk_dir}`。新建默认先选显式归给本人的目录，再选快照中的本人目录，同级优先账号名、再选人员名，找不到时用小写账号。共享根下的 `{disk_dir}` 可匹配任一本人一级目录，仍须符合模板后缀和子目录要求。账号与人员重名时改用绑定的人员名，未绑定请联系管理员绑定后再创建。主机工作根在共享盘子目录的池，即便模板留空也按 `<共享根>/{disk_dir}` 隔离。工作根就是共享根且未配模板时，沿用 `<共享根>/projects/<项目>`。普通用户在池外也不能写入已归他人的一级目录。管理员可指定路径排障，新项目默认仍用本人目录。
 - **池入口解析（`config.resolve_pool`）**：`[pools.pool]` 的入口是 `pool`，命名池 `[pools.<id>]` 的入口是 `pool:<id>`；当全配置只有一个池时，`pool` 自动指向该池；多池且未配 `[pools.pool]` 时，使用 `pool` 会报错列出各 `pool:<id>`。
 
 ### 单一入口与调度机制

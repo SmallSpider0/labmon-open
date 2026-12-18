@@ -43,7 +43,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 *显存、内存、时长、依赖、进度行、cpus、tag 等由会话自己定，不问用户。*
 
 **接入步骤**：
-1. `labmon project init <主机|pool[:<id>]> <课题>` 建远端 `projects/<课题>/` 并列出可共用的 `envs/datasets/weights`。
+1. `labmon project init <主机|pool[:<id>]> <课题>` 按返回的项目目录上传代码，勿从主机 `data_root` 拼路径。命令也列出可共用的 `envs/datasets/weights`。
 2. 项目根目录建 `monitor.toml`（参考 `examples/monitor.toml`；普通用户最小模板如下，不写 `out_dir`/`[[hosts]]`/`[[queues]]`，车道由 `queue new` 自动生成）：
    ```toml
    id = "demo-paper"

@@ -43,7 +43,7 @@ from . import lan as L
 from . import lease as LS
 from . import link as LK
 from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_entry, is_other_private_host, is_pool_id, is_shared_host, pool_home, resolve_pool, shell_path, user_hosts
-from .disk import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS
+from .disk import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS, shared_root_for
 from .state import snapshot
 
 # worker 门面按导出表动态绑定 common.queue_stop_path。
@@ -675,8 +675,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
     """一条连接：建规范目录（和 projects/<名称>/），更新根目录 README，列出现有的环境、数据集与权重。返回 (退出码, 输出)。
     - 支持共有算力池入口 pool / pool:<id>（按 resolve_pool(..., who=who) 解析，经 via_candidates 优先选池内在线健康机，SSH 255 回退同池下一台）；
     - 独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README；
-    - 公共固定独立主机或配置了 user_root_prefix 围栏的共有池主机，对普通用户按唯一 queuectl.user_root_prefix_for 建到其受控目录
-      （<user_pref>/projects/<名称>/，若 user_pref 已以 /projects 结尾则 <user_pref>/<名称>/）；共有池受控目录模式绝不覆写公共 README.md；管理员不受限。"""
+    - 所有账号按 queuectl.user_root_prefix_for 引导，命中个人前缀时不改共享盘 README.md。"""
     from . import queuectl as QCTL
 
     if hid == DOMAIN:
@@ -712,11 +711,10 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
         root = h0["data_root"].rstrip("/")
         proj_rel: str | None = None
         proj_base: str | None = None
-        user_pref, _, _ = QCTL.user_root_prefix_for(who, host_cfg=h0)
+        user_pref, _, _ = QCTL.user_root_prefix_for(who, host_cfg=h0, enforce=False)
         if user_pref:
             if h0.get("user_root_prefix"):
-                base = user_pref.rstrip("/")
-                proj_base = base if base.endswith("/projects") else f"{base}/projects"
+                proj_base = QCTL.projects_dir(user_pref)
             else:
                 proj_rel = f"users/{cast('_Ident', who).name}/projects"
         if h0_caps.link == "agent":
@@ -751,30 +749,21 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
                   + (f" && echo {shlex.quote(done_msg)}" if done_msg else ""))
         return run(h0, remote, committed("data_root_standalone_readme.md"))
 
-    def _shared_public_root(hc: dict) -> str | None:
-        sh = hc.get("shared")
-        if isinstance(sh, (list, tuple)):
-            for item in sh:
-                s = str(item or "").strip().rstrip("/")
-                if s and s != hc["data_root"].rstrip("/"):
-                    return s
-        elif isinstance(sh, str):
-            s = sh.strip().rstrip("/")
-            if s and s != hc["data_root"].rstrip("/"):
-                return s
-        return None
+    user_pref, _, _ = QCTL.user_root_prefix_for(who, pool_cfg=pcfg, host_cfg=h0, enforce=False)
 
     def _run_shared(hc: dict) -> tuple[int, str]:
         root = hc["data_root"].rstrip("/")
         rq = shell_path(root)
-        pub = _shared_public_root(hc)
-        pq = shell_path(pub) if pub else None
+        pub = shared_root_for(hc)
+        pq = shell_path(pub) if pub and pub != root else None
         pub_pick = (
             f'PUB={rq}; for d in {res_sp}; do '
             f'if [ -d {pq}/"$d" ] && [ -n "$(ls -A {pq}/"$d" 2>/dev/null)" ]; then PUB={pq}; break; fi; done'
             if pq else f"PUB={rq}"
         )
-        user_pref, _, _ = QCTL.user_root_prefix_for(who, pool_cfg=pcfg, host_cfg=hc)
+        proj_base = QCTL.projects_dir(user_pref) if user_pref else f"{root}/projects"
+        target_dir = f"{proj_base}/{name}" if name else proj_base
+        QCTL.check_user_root_fence(who, target_dir, pcfg, host_cfg=hc, automatic=True)
         via_note = f"（本次经 {hc['id']} 执行）" if (want_pool or pcfg) else ""
         tip_prefix = (
             f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}，共用资源位于 "
@@ -782,9 +771,6 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
         )
         tip_cmd = f' && printf "%s%s/{res_brace}\\n" {shlex.quote(tip_prefix)} "$PUB"' if tip_prefix else ""
         if user_pref:
-            base = user_pref.rstrip("/")
-            proj_base = base if base.endswith("/projects") else f"{base}/projects"
-            target_dir = f"{proj_base}/{name}" if name else proj_base
             tq = shell_path(target_dir)
             done_msg = f"已建 {target_dir}/" if name else f"个人项目目录：{target_dir}/"
             remote = (
