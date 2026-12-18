@@ -9,7 +9,7 @@ const pct = (a, b) => b ? Math.round(100 * a / b) : null;
 const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h?.status ? [...(h.status.running || []).map(j => ({...j, src: "worker"})), ...(h.status.external || []).map(j => ({...j, src: "gpu_queue"}))] : [];
 
-/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool[/public[/<id>]|/shared[/<id>]]、#/colab[/<选项卡>[/<id>]]、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
+/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool[/public[/<id>]|/shared[/<id>]]、#/colab[/<选项卡>[/<id>]]、#/disk[/drive[/<池>]]、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
    全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab/edit/*、#/colab/grab/*、#/colab/drive-oauth、#/log-tail?*、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
    直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
 let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
@@ -36,7 +36,7 @@ function pageHref(r) {
     if (r.tab === "shared") return "#/pool/shared" + (r.item ? "/" + encodeURIComponent(r.item) : "");
     return r.item ? "#/pool/public/" + encodeURIComponent(r.item) : "#/pool";
   }
-  if (r.kind === "disk") return "#/disk";
+  if (r.kind === "disk") return r.tab === "drive" ? "#/disk/drive" + (r.id ? "/" + encodeURIComponent(r.id) : "") : "#/disk";
   if (r.kind === "people") return "#/people";
   if (r.kind === "me") return !r.tab || r.tab === "overview" ? "#/me" : "#/me/" + encodeURIComponent(r.tab);
   if (r.kind === "log") {
@@ -102,7 +102,8 @@ function parsePage(h) {
     return o;
   }
   if (h === "#/hosts/colab") return {kind: "colab", redirectFrom: "#/hosts/colab"};
-  if (h === "#/disk") return {kind: "disk"};
+  const dk = h.match(/^#\/disk(?:\/(drive)(?:\/([^/]+))?)?$/);
+  if (dk) return dk[1] ? {kind: "disk", tab: "drive", ...(dk[2] ? {id: dec(dk[2])} : {})} : {kind: "disk"};
   if (h === "#/people") return {kind: "people"};
   const hs = h.match(/^#\/hosts(?:\/(scm|custom))?$/);
   if (hs) return {kind: "hosts", tab: hs[1] || "all"};
@@ -784,8 +785,10 @@ function navModel(r) {
     sub: cbInvTxt
       ? (cbPools.length ? `${cbInv} 份邀请 · ${cbPools.length} 个池` : cbInvTxt)
       : (cbPools.length ? `${cbPools.length} 个池 · 在线 ${cbLive} 台${cbHasBal ? ` · ${g1(cbBal)} CU` : ""}` : "个人 / 共享 Colab池")});
-  if (D.disk?.df || D.disk?.error) {
-    const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : "读取失败";
+  const hasPlatformDk = !!(D.disk?.df || D.disk?.error);
+  const hasDriveDk = typeof hasDriveDisk === "function" && hasDriveDisk();
+  if (hasPlatformDk || hasDriveDk) {
+    const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : D.disk?.error ? "读取失败" : "Google Drive";
     top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "共享盘", ab: "共享盘", on: r.kind === "disk", bad: dkN,
       full: dkN ? `共享盘（${diskSubTxt}，${dkN} 条提醒）` : `共享盘（${diskSubTxt}）`, sub: diskSubTxt});
   }
@@ -1174,6 +1177,7 @@ function topbar(r, colab = null) {
     rightAct = colabDriveOauthTopBtn();
   } else if (r.kind === "disk") {
     title = "共享盘";
+    extra = typeof diskTabsHtml === "function" ? diskTabsHtml(r) : "";
   } else if (r.kind === "people") {
     title = "人员与账号";
   } else if (r.kind === "log") {

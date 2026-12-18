@@ -3130,6 +3130,66 @@ def overview_colab():
                     "dave": {"bytes": int(12.4 * GIB_B), "in_pool": False, "projects": {"old-exp": int(12.4 * GIB_B)}},
                 },
             },
+            "drive_storage": {
+                "total_bytes": int(200.0 * GIB_B),
+                "used_bytes": int(134.5 * GIB_B),
+                "projects_bytes": int(38.2 * GIB_B),
+                "members_bytes": int(63.8 * GIB_B),
+                "shared_bytes": int(28.0 * GIB_B),
+                "trash_bytes": int(4.5 * GIB_B),
+                "other_bytes": 0,
+                "space_low": False,
+                "history": [
+                    {"t": NOW - 14 * 86400, "used_gb": 112.0, "total_gb": 200.0, "free_gb": 88.0, "trash_gb": 2.0},
+                    {"t": NOW - 7 * 86400, "used_gb": 124.2, "total_gb": 200.0, "free_gb": 75.8, "trash_gb": 3.1},
+                    {"t": NOW - 300, "used_gb": 134.5, "total_gb": 200.0, "free_gb": 65.5, "trash_gb": 4.5},
+                ],
+                "projects": [
+                    {
+                        "name": "proj-b",
+                        "bytes": int(26.4 * GIB_B),
+                        "files": 142,
+                        "subdirs": [
+                            {"name": "checkpoints", "bytes": int(19.2 * GIB_B), "files": 24},
+                            {"name": "runs", "bytes": int(5.6 * GIB_B), "files": 96},
+                            {"name": "其他", "bytes": int(1.6 * GIB_B), "files": 22},
+                        ],
+                    },
+                    {
+                        "name": "proj-a",
+                        "bytes": int(11.8 * GIB_B),
+                        "files": 58,
+                        "subdirs": [
+                            {"name": "outputs", "bytes": int(9.4 * GIB_B), "files": 32},
+                            {"name": "logs", "bytes": int(2.4 * GIB_B), "files": 26},
+                        ],
+                    },
+                ],
+                "members": [
+                    {"user": "amy", "bytes": int(34.6 * GIB_B), "in_pool": True},
+                    {"user": "bob", "bytes": int(16.8 * GIB_B), "in_pool": True},
+                    {"user": "dave", "bytes": int(12.4 * GIB_B), "in_pool": False},
+                ],
+                "shared_dirs": [
+                    {
+                        "name": "datasets",
+                        "bytes": int(21.5 * GIB_B),
+                        "files": 420,
+                        "subdirs": [
+                            {"name": "imagenet_subset", "bytes": int(16.0 * GIB_B), "files": 310},
+                            {"name": "cifar_cache", "bytes": int(5.5 * GIB_B), "files": 110},
+                        ],
+                    },
+                    {
+                        "name": "cache",
+                        "bytes": int(6.5 * GIB_B),
+                        "files": 85,
+                        "subdirs": [
+                            {"name": "hf_hub", "bytes": int(6.5 * GIB_B), "files": 85},
+                        ],
+                    },
+                ],
+            },
             "cu_summary": {
                 "pool_id": "colab:boss", "estimated": True, "total_cu": 93.7,
                 "by_user": {
@@ -3290,7 +3350,31 @@ def overview_colab():
                 {"user": "carol", "role": "owner", "cu_total": 18.0, "running": 0, "queued": 0},
                 {"user": "boss", "role": "member", "cu_total": 7.5, "running": 0, "queued": 0},
             ],
-            "drive_summary": {"shared": 0, "trash": 0, "at": None, "by_user": {}},
+            "drive_summary": {"at": NOW - 300},
+            "drive_storage": {
+                "space_low": True,
+                "projects": [
+                    {
+                        "name": "proj-b",
+                        "bytes": int(8.4 * GIB_B),
+                        "files": 46,
+                        "subdirs": [
+                            {"name": "runs", "bytes": int(6.2 * GIB_B), "files": 30},
+                            {"name": "eval", "bytes": int(2.2 * GIB_B), "files": 16},
+                        ],
+                    },
+                ],
+                "shared_dirs": [
+                    {
+                        "name": "datasets",
+                        "bytes": int(12.0 * GIB_B),
+                        "files": 180,
+                        "subdirs": [
+                            {"name": "bench_v2", "bytes": int(12.0 * GIB_B), "files": 180},
+                        ],
+                    },
+                ],
+            },
             "cu_summary": {"pool_id": "colab:carol", "estimated": True, "total_cu": 25.5, "by_user": {"carol": {"total": 18.0}, "boss": {"total": 7.5}}, "rows": []},
         },
     ]

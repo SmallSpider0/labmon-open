@@ -501,12 +501,13 @@ module.exports = function register(ctx) {
     has(narrow, ".colab-exp-form { width: 100%; flex-direction: column;", "到期日表单窄屏垂直整齐排布");
     has(narrow, ".colab-lbl-dsk { display: none; }", "30 天柱状图中间标签窄屏应抽稀防重叠");
 
-    // 2. Drive 回收站快捷清理入口（有 remote、无 remote 占位、trash 为 0 隐藏）
-    const dAlert = run(O, `colabDriveSec({
-      total_gb: 200, used_gb: 175, free_gb: 25, live_gb: 168.8, trash_gb: 6.2, remote: "gdrive", at: ${NOW - 120},
-      history: [[${NOW - 86400 * 10}, 150], [${NOW - 120}, 175]].map(([t, u]) => ({t, used_gb: u})),
-      scan: {scope: "full", at: ${NOW - 600}, projects: {"proj-a": 80}, shared: {datasets: 20}, other_drive_gb: 68.8, trashed_gb: 6.2},
-    }, {card: true})`);
+    // 2. Drive 回收站快捷清理入口（有回收站告警、非高优有回收站、trash 为 0 隐藏）
+    const mkOwnerPool = drive => ({pool_id: "colab:boss", owner: "boss", label: "Boss 池", is_owner: true, drive});
+    const dAlert = run(O, `driveOwnerCard(${JSON.stringify(mkOwnerPool({
+      total_gb: 200, used_gb: 175, free_gb: 25, live_gb: 168.8, trash_gb: 6.2, remote: "gdrive", at: NOW - 120,
+      history: [[NOW - 86400 * 10, 150], [NOW - 120, 175]].map(([t, u]) => ({t, used_gb: u})),
+      scan: {scope: "full", at: NOW - 600, projects: {"proj-a": 80}, shared: {datasets: 20}, other_drive_gb: 68.8, trashed_gb: 6.2},
+    }))})`);
     clean(dAlert, "#768 Drive 回收站告警 + 分布表");
     has(dAlert, 'class="drive-trash-acts"');
     has(dAlert, 'href="https://drive.google.com/drive/trash"', "应提供直达 Drive 回收站官方链接");
@@ -514,16 +515,15 @@ module.exports = function register(ctx) {
     has(dAlert, "打开 Drive 回收站 ↗");
     has(dAlert, 'data-copy="labmon colab drive-cleanup"', "应复用本机纯 Python Drive v3 清空命令");
     has(dAlert, "复制清空命令");
-    has(dAlert, "看板不存个人 Google 凭据", "应附说明为何不由服务端代删");
-    assertAllTablesInScroll(dAlert, "#768 colabDriveSec");
+    assertAllTablesInScroll(dAlert, "#768 driveOwnerCard");
 
-    const dNoRemote = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0.2, at: ${NOW - 60}}, {card: true})`);
+    const dNoRemote = run(O, `driveOwnerCard(${JSON.stringify(mkOwnerPool({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0.2, at: NOW - 60}))})`);
     clean(dNoRemote, "#768 Drive 未达告警线但有回收站");
-    has(dNoRemote, 'class="drive-trash-acts"', "未达告警线但回收站 > 0.01 GiB 时也应显示快捷按钮");
+    has(dNoRemote, 'class="drive-trash-acts"', "未达告警线但回收站 > 0 时也应显示快捷按钮");
     has(dNoRemote, 'data-copy="labmon colab drive-cleanup"', "应复制无参本机清理命令");
     ok(!dNoRemote.includes("drive-remote"), "彻底取消旧远端参数提示");
 
-    const dZero = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0, remote: "gdrive", at: ${NOW - 60}}, {card: true})`);
+    const dZero = run(O, `driveOwnerCard(${JSON.stringify(mkOwnerPool({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0, remote: "gdrive", at: NOW - 60}))})`);
     ok(!dZero.includes("drive-trash-acts"), "回收站为 0 时不渲染清理入口");
 
     // 3. Colab 一级页结构（#1173 复刻 .card.pool-card）与表格 .scroll 包裹
@@ -785,13 +785,13 @@ module.exports = function register(ctx) {
     has(dkD24, 'class="dk-sort on r" aria-sort="descending"><button type="button" class="dk-th-btn" data-dksort="d24"', "按 24 小时降序应标箭头与 aria-sort");
     run(A, 'DK_SORT = {col: "b", dir: -1}');
 
-    // 4. Colab Drive 多横幅合并：非高优提示合并为 1 条灰底 .storage-note 并附复制命令
-    const dLow = run(A, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0.2, at: ${NOW - 60}, scan: {scope: "labmon_only", at: ${NOW - 600}, projects: {"proj-a": 10}, shared: {}, other_drive_gb: 10, trashed_gb: 0.2}}, {card: true})`);
+    // 4. Colab Drive 横幅分级：非高优提示用紧凑灰底 .storage-note，高优超过 85% 用彩色告警横幅
+    const mkOwn = drive => ({pool_id: "colab:boss", owner: "boss", label: "Boss 池", is_owner: true, drive});
+    const dLow = run(A, `driveOwnerCard(${JSON.stringify(mkOwn({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0.2, at: NOW - 60, scan: {scope: "labmon_only", at: NOW - 600, projects: {"proj-a": 10}, shared: {}, other_drive_gb: 10, trashed_gb: 0.2}}))})`);
     clean(dLow, "#1111 Colab Drive 非高优合并注记");
     ok(!dLow.includes('class="storage-banner'), "非高优场景不应展示醒目彩色横幅");
-    ok((dLow.match(/class="storage-note /g) || []).length === 1, "多个非高优口径/漂移提示应合并为 1 条紧凑灰底注记");
-    has(dLow, 'data-copy="labmon colab sync --scan-drive"', "紧凑灰底注记应附单行刷新命令复制按钮");
-    const dHigh = run(A, `colabDriveSec({total_gb: 100, used_gb: 90, free_gb: 10, trash_gb: 0, at: ${NOW - 60}}, {card: true})`);
+    ok((dLow.match(/class="storage-note /g) || []).length === 1, "非高优回收站提示使用紧凑灰底注记");
+    const dHigh = run(A, `driveOwnerCard(${JSON.stringify(mkOwn({total_gb: 100, used_gb: 90, free_gb: 10, trash_gb: 0, at: NOW - 60}))})`);
     has(dHigh, 'class="storage-banner sb-warn', "超过 85% 预警线应保留醒目告警横幅");
 
     // 5. 星标阈值：项目 <3 且无置顶、主机 ≤4 且无置顶时隐藏无意义常驻 ☆

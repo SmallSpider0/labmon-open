@@ -235,6 +235,7 @@ function colabClearSensitive() {
   COLAB_LIVE.err = null;
   COLAB_LIVE.at = 0;
   if (typeof colabDriveOauthReset === "function") colabDriveOauthReset();
+  if (typeof driveDirClear === "function") driveDirClear();
   COLAB_LIVE.busyKey = null;
   COLAB_LIVE.snapCount = null;
   COLAB_GUIDE_ROLE = null;
@@ -4047,7 +4048,7 @@ function colabPoolCard(p, hostsById, now) {
   const rightHistHtml = colabHistPanel(p);
   const bottomHtml = colabQueueSec(p, hostsById)
     + colabRacksSec(p, liveEntries, now)
-    + colabPoolDriveSec(p, {fold: true})
+    + colabPoolDriveStrip(p)
     + colabCuFoldSec(p, now);
 
   return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">

@@ -384,18 +384,31 @@ module.exports = function register(ctx) {
     for (const [r, t] of [["#/disk", "共享盘"], ["#/people", "人员与账号"]]) {
       page(Adm, r);
       const tp = el(Adm, "top").innerHTML;
-      ok(!tp.includes('class="ftabs"'), `${r} 顶栏不应展示跨页选项卡`);
+      if (r === "#/disk") {
+        // 有 Colab 池时共享盘顶栏仅展示同页存储域选项卡（平台共享盘 | Google Drive），绝不混入主机/人员跨页选项卡
+        ok(!tp.includes(">主机<") && !tp.includes(">人员与账号<"), "#/disk 顶栏不应展示跨页选项卡");
+      } else {
+        ok(!tp.includes('class="ftabs"'), `${r} 顶栏不应展示跨页选项卡`);
+      }
       has(tp, `<h1>${t}</h1>`);
     }
-    // 2. 普通用户无平台服务器：进入 #/disk 无 ftabs，进入 #/hosts 选项卡栏自动隐藏「平台服务器」
+    // 2. 普通用户无平台服务器且无 Colab 池：进入 #/disk 无 ftabs，进入 #/hosts 选项卡栏自动隐藏「平台服务器」
     const SNoScm = JSON.parse(JSON.stringify(S));
     SNoScm.fleet = {servers: [], mine: [], interval: 600};
+    SNoScm.colab_pools = [];
+    const SNoCb = JSON.parse(JSON.stringify(SNoScm));
+    SNoCb.my_colab = null;
+    SNoCb.hosts = (SNoCb.hosts || []).filter(h => !h.ephemeral);
+    const UsrNoCb = mkCtx(ovSrc, SNoCb, {
+      hash: "#/disk", filename: "overview.js", path: "/pfx/", fetch: mkFetch(false),
+      me: {name: "alice", role: "user", account: true, admin: false, write: true, own: ["proj-a"], hosts: [], scopes: ["read", "project"]},
+    });
+    page(UsrNoCb, "#/disk");
+    ok(!el(UsrNoCb, "top").innerHTML.includes('class="ftabs"'), "无 Colab 池的普通用户进入 #/disk 顶栏不应有冗余选项卡");
     const Usr = mkCtx(ovSrc, SNoScm, {
       hash: "#/disk", filename: "overview.js", path: "/pfx/", fetch: mkFetch(false),
       me: {name: "alice", role: "user", account: true, admin: false, write: true, own: ["proj-a"], hosts: [], scopes: ["read", "project"], colab: S.my_colab},
     });
-    page(Usr, "#/disk");
-    ok(!el(Usr, "top").innerHTML.includes('class="ftabs"'), "普通用户进入 #/disk 顶栏不应有选项卡");
     page(Usr, "#/hosts");
     const usrHostsTop = el(Usr, "top").innerHTML;
     has(usrHostsTop, ">全部<"); has(usrHostsTop, ">独立主机<");
@@ -888,21 +901,23 @@ module.exports = function register(ctx) {
       return C;
     };
 
-    // 1. 无 drive 数据空态
+    // 1. 无 drive 数据空态（#/colab 展示轻量未同步摘要，#/disk/drive 展示完整空态引导）
     const C0 = mkCtxColab(null);
     const h0 = page(C0, "#/colab");
-    clean(h0, "#736 drive 空态");
+    clean(h0, "#736 drive 空态（Colab 摘要）");
     has(h0, "Google Drive");
-    has(h0, "尚未同步本池 Google Drive 空间摘要");
-    has(h0, "--scan-drive");
+    has(h0, "尚未同步 Google Drive 空间");
+    const h0Drive = page(C0, "#/disk/drive");
+    clean(h0Drive, "#736 drive 空态（共享盘）");
+    has(h0Drive, "尚未同步 Google Drive 空间数据");
+    has(h0Drive, "--scan-drive");
 
     // 2. 仅 about 额度（无 scan、有回收站可清理）
     const C1 = mkCtxColab({remote: "gdrive", total_gb: 100.0, used_gb: 88.0, trash_gb: 9.5, free_gb: 12.0, at: now - 180});
-    const h1 = page(C1, "#/hosts/colab");
+    const h1 = page(C1, "#/disk/drive");
     clean(h1, "#736 drive 仅 about");
-    has(h1, "仅额度");
     has(h1, "88.0<small> / 100 GiB</small>");
-    has(h1, "78.5<small> GiB</small>", "活跃占用应为 used - trash");
+    has(h1, "78.5 GiB", "活跃占用应为 used - trash");
     has(h1, "回收站占用 <b>9.5 GiB</b>");
     has(h1, "labmon colab sync --scan-drive");
 
@@ -929,10 +944,9 @@ module.exports = function register(ctx) {
       ],
     };
     const C2 = mkCtxColab(driveFull);
-    const h2 = page(C2, "#/colab");
-    clean(h2, "#736 drive full 一级页");
-    has(h2, 'data-storage-card="inline"', "应复用唯一 storageOverviewCard 组件");
-    has(h2, "全盘扫描");
+    const h2 = page(C2, "#/disk/drive");
+    clean(h2, "#736 drive full 共享盘页");
+    has(h2, 'data-storage-card="card"', "应复用唯一 storageOverviewCard 组件");
     has(h2, 'data-storage-trend="1"', "应展示近 30 天容量走势折线图");
     has(h2, "42.0 GiB → <b>68.4 GiB</b>");
     has(h2, "回收站占用 <b>6.2 GiB</b>");
@@ -942,15 +956,10 @@ module.exports = function register(ctx) {
     has(h2, "共享数据集（datasets）");
     has(h2, "共享权重（weights）");
     has(h2, "Drive 其他文件");
-    has(h2, "非 labmon · 脱敏汇总");
-    has(h2, "回收站（可清理）");
-    // 所有表格必须包裹在 .scroll 内（移动端防溢出）
     const tblPos = h2.indexOf("storage-bktbl");
     ok(tblPos > 0 && h2.slice(Math.max(0, tblPos - 120), tblPos).includes('class="scroll"'), "Drive 分布表必须包裹在 .scroll 内");
-    // 单人池底部 Google Drive 折叠条同样复用 storageOverviewCard（inline）
-    has(h2, 'data-storage-card="inline"');
 
-    // 4. labmon_only 降级口径：仅扫描 labmon/ + 反推 Drive 其他 + --scan-drive 重扫提示
+    // 4. labmon_only 降级口径：反推 Drive 其他 + 历史不足 2 点攒数据中
     const driveDegraded = {
       remote: "gdrive",
       total_gb: 100.0,
@@ -969,43 +978,36 @@ module.exports = function register(ctx) {
       history: [{t: now - 60, used_gb: 60.0, trash_gb: 1.0, free_gb: 40.0, total_gb: 100.0}],
     };
     const C3 = mkCtxColab(driveDegraded);
-    const h3 = page(C3, "#/hosts/colab");
+    const h3 = page(C3, "#/disk/drive");
     clean(h3, "#736 drive labmon_only");
-    has(h3, "仅扫描 labmon/");
-    has(h3, "未扫全盘 · 总额反推");
     has(h3, "39.0 GiB", "other_drive_gb 为 null 时应按 live - labmonSum = 59 - 20 = 39 GiB 反推");
     has(h3, "labmon colab sync --scan-drive");
     has(h3, "攒数据中", "历史不足 2 点应展示攒数据中");
 
-    // 5. 回归（#736 Codex P2）：缓存分布与最新额度存在正向/负向漂移时，总占用条宽度必须严格对齐最新 used/total
-    // 5a. 新增写入（total=100, used=90, trash=0，缓存分布仅 10 GiB）：总条宽度 = 90%（越过 85% 预警线）且标出「未统计变动」
+    // 5. 实时额度与缓存分布存在漂移时，已用百分比严格对齐最新 used/total
     const driveGrow = {
       remote: "gdrive", total_gb: 100.0, used_gb: 90.0, trash_gb: 0.0, free_gb: 10.0, at: now - 30,
       scan: {at: now - 1800, scope: "full", projects: {"proj-a": 10.0}, shared: {datasets: 0, weights: 0, envs: 0, cache: 0, "tmp-transfer": 0}, other_drive_gb: 0.0, trashed_gb: 0.0},
     };
-    const hGrow = page(mkCtxColab(driveGrow), "#/hosts/colab");
+    const hGrow = page(mkCtxColab(driveGrow), "#/disk/drive");
     clean(hGrow, "#736 drive 正向漂移");
-    const growBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hGrow);
-    ok(growBarM && Math.abs(Number(growBarM[1]) - 90) < 0.2, "正向漂移时总占用条宽应为 90%，实际：" + (growBarM && growBarM[1]));
-    has(hGrow, "未统计变动");
+    has(hGrow, "已用 90%");
     has(hGrow, "80.0 GiB");
-    // 5b. 删除文件（total=100, used=30, trash=0，缓存分布 60 GiB）：总条宽度必须缩放到 30%，不超最新额度
     const driveShrink = {
       remote: "gdrive", total_gb: 100.0, used_gb: 30.0, trash_gb: 0.0, free_gb: 70.0, at: now - 30,
       scan: {at: now - 1800, scope: "full", projects: {"proj-a": 40.0}, shared: {datasets: 0, weights: 0, envs: 0, cache: 0, "tmp-transfer": 0}, other_drive_gb: 20.0, trashed_gb: 0.0},
     };
-    const hShrink = page(mkCtxColab(driveShrink), "#/hosts/colab");
+    const hShrink = page(mkCtxColab(driveShrink), "#/disk/drive");
     clean(hShrink, "#736 drive 负向漂移");
-    const shrinkBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hShrink);
-    ok(shrinkBarM && Math.abs(Number(shrinkBarM[1]) - 30) < 0.2, "负向漂移时总占用条宽应缩放为 30%，实际：" + (shrinkBarM && shrinkBarM[1]));
-    has(hShrink, "进度条按最新占比缩放");
+    has(hShrink, "已用 30%");
+    ok(!hShrink.includes("空间紧张"), "已用 30% 不应触发空间紧张");
 
     // 6. 恶意字符串转义（remote、projects key）
     const driveEvil = JSON.parse(JSON.stringify(driveFull));
     driveEvil.remote = "gd" + BAD;
     driveEvil.scan.projects["p" + BAD] = 3.2;
     const CE = mkCtxColab(driveEvil);
-    clean(page(CE, "#/colab"), "#736 drive evil 一级页");
+    clean(page(CE, "#/disk/drive"), "#736 drive evil 共享盘页");
   });
 
   ta("overview", "#1173 统一 Colab 独立页（#/colab）：真实后端契约、单人/3人多人池、#1167趋势单成员过滤、真实字节Drive与离池残留、编辑抽屉脏字段/订阅校验、抢卡状态机与纯文本尾日志", async () => {
@@ -1067,23 +1069,23 @@ module.exports = function register(ctx) {
     has(hColab, "⚡ 连跑 4 单", "热卡连跑多单应展示 ⚡ 连跑 N 单徽章");
     has(hColab, "收编", "手工外部会话应提供一键收编入口");
     has(hColab, "自动抢卡已暂停", "仅在异常时浮出 1 条 lanbar 提示条");
-    has(hColab, "已移出本池的成员残留目录", "真实字节 by_user 应识别离池残留目录");
-    has(hColab, "users/dave/", "离池成员残留提示应给出对应目录");
-    has(hColab, "28.0 GiB", "应正确将 shared 字节换算为 GiB");
+    has(hColab, 'data-colab-drive-strip="colab:boss"', "Colab 池卡底部展示轻量 Drive 摘要条");
     has(hColab, "按人按笔自动拆账明细", "多人共享池底部应提供按人拆账明细表");
     has(hColab, 'class="colab-ledger-tbl"', "拆账表必须使用独立 colab-ledger-tbl 防移动端复写共享盘列标签");
     has(hColab, 'data-label="分摊 CU"', "拆账表单元格应带 data-label 供窄屏展示真实列名");
-    has(hAllColab, "尚未同步本池 Google Drive 空间摘要", "默认零值 drive_summary{at:null,shared:0,trash:0} 应展示未同步态");
     has(hAllColab, "热卡待命", "warm_idle 热卡应展示热卡待命");
     ok(!hAllColab.includes('data-hid="colab-l4-idle" data-managed="1"'), "warm_idle 热卡不可提供可点释卡或停单保卡");
-    has(hAllColab, "--pool-root", "Drive 扫描指引应包含 --pool-root 参数");
     ok(!hAllColab.includes("1 位搭档") && !hAllColab.includes("2 人池"), "绝不可写死 1 位搭档或 2 人池");
-    // 验证实时资源水位（与算力池同构，删掉 CU 假进度条）、CU 消耗贴底柱状图与三处统一折叠条
+    // 验证实时资源水位（与算力池同构，删掉 CU 假进度条）、CU 消耗贴底柱状图与两处统一折叠条（Drive 改为轻量摘要直达 #/disk/drive）
     has(hColab, "实时资源水位");
     has(hColab, 'class="colab-cu-strip');
     ok(!hColab.includes("实时水位与额度"), "已统一为「实时资源水位」");
     const folds = hColab.match(/class="dfold pool-racks-fold/g) || [];
-    ok(folds.length === 3, `池卡底部三处折叠区应统一使用 pool-racks-fold，实得 ${folds.length}`);
+    ok(folds.length === 2, `池卡底部两处折叠区应统一使用 pool-racks-fold，实得 ${folds.length}`);
+    const hDrive1173 = page(C, "#/disk/drive");
+    has(hDrive1173, "检测到已离池成员残留目录", "共享盘 Drive 页应识别离池残留目录");
+    has(hDrive1173, "28.0 GiB", "应正确将 shared 字节换算为 GiB");
+    page(C, "#/colab");
     for (const m of hAllColab.matchAll(/<table\b/g)) {
       ok(hAllColab.slice(Math.max(0, m.index - 120), m.index).includes('class="scroll"'), "#1173 #/colab 中每个 table 必须包裹在 .scroll 内");
     }
@@ -1515,7 +1517,7 @@ module.exports = function register(ctx) {
     // P2 #4：实时额度 total=100, used=20, free=80，旧目录扫描合计 100 GiB -> 必须显示已用 20% 且不触发满盘告警
     const GIB_B = 1073741824;
     const drivePool = {
-      pool_id: "colab:boss", owner: "boss", members: ["boss", "amy"], shared: true,
+      pool_id: "colab:boss", owner: "boss", label: "Boss 池", members: ["boss", "amy"], shared: true, is_owner: true,
       drive: {total_gb: 100.0, used_gb: 20.0, free_gb: 80.0, trash_gb: 0.0, updated_at: snap.generated - 30},
       drive_summary: {
         at: snap.generated - 1800, shared: 0, trash: 0,
@@ -1525,25 +1527,14 @@ module.exports = function register(ctx) {
         },
       },
     };
-    const hDrv = run(B, `colabPoolDriveSec(${JSON.stringify(drivePool)}, {fold: true})`);
-    for (const expr of [
-      `colabPoolDriveSec(${JSON.stringify(drivePool)}, {fold:true})`,
-      'colabDriveSec({total_gb:100, used_gb:20}, {fold:true})',
-    ]) {
-      const fold = /<details class="([^"]+)" data-fold="([^"]+)"/.exec(run(B, expr));
-      ok(fold && fold[1].split(" ").includes("fold"), "Drive 折叠区须匹配 details.fold[data-fold]");
-      for (const open of [true, false]) {
-        ctx.fire(B, "toggle", {matches: sel => sel === "details.fold", dataset: {fold: fold[2]}, open});
-        has(run(B, expr), `data-fold="${fold[2]}"${open ? " open" : ""}>`, "重绘后应保留 Drive 开合状态");
-      }
-    }
+    const hDrv = run(B, `driveOwnerCard(${JSON.stringify(drivePool)})`);
     clean(hDrv, "#1173 P2#4 Drive 实时额度");
     has(hDrv, "已用 20%", "实时额度已用 20/100 GiB 必须显示已用 20%");
     ok(!hDrv.includes("已用 100%"), "绝不可被旧目录扫描之和抬高为已用 100%");
     ok(!hDrv.includes("b-bad") && !hDrv.includes("建议清理旧产物"), "实际仅用 20% 不应触发满盘告警");
-    has(hDrv, "进度条已按最新占比缩放", "旧扫描大于实时活跃占用时应提示按最新占比缩放");
-    const mBar = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hDrv);
-    ok(mBar && Math.abs(Number(mBar[1]) - 20) < 0.3, "总占用条宽应缩放对齐 20%，实际：" + (mBar && mBar[1]));
+    const hStrip = run(B, `colabPoolDriveStrip(${JSON.stringify(drivePool)})`);
+    has(hStrip, "已用 20%", "Colab 池卡轻量摘要也应显示已用 20%");
+    has(hStrip, 'href="#/disk/drive/colab%3Aboss"', "Colab 池卡轻量摘要直达对应池共享盘明细");
   });
 
   ta("overview", "#1173 Codex R2 4条P2：personal_pool 归属、paused 恢复入口、普通算力池共享清单 vs 直投尾日志宿主", async () => {
@@ -3711,19 +3702,20 @@ module.exports = function register(ctx) {
     ok(run(COauthUser, '!DKEY && !route().drw && location.hash === "#/colab"'), "普通成员直达抽屉回退到 Colab 页");
     ok(!hUserPage.includes("data-colab-oauth-admin") && !el(COauthUser, "top").innerHTML.includes("data-colab-oauth-btn"), "普通成员 #/colab 整页与顶栏均无任何 OAuth 配置入口");
 
-    // 3. 非池主成员视图收紧 storage.js:487-491：隐藏「打开 Drive 回收站 / 复制清空命令」写操作按钮，池主保留
+    // 3. 非池主成员视图隔离：隐藏「打开 Drive 回收站 / 复制清空命令」与池主总配额，池主保留
     const trashPoolBase = {
       ...structuredClone(ovSnap.colab_pools[0]),
       drive_summary: {at: ovSnap.generated - 30, shared: 1024 ** 3, trash: 2 * 1024 ** 3, by_user: {boss: {bytes: 2 * 1024 ** 3, in_pool: true}, zoe: {bytes: 1024 ** 3, in_pool: true}}},
       drive: {total_gb: 15, used_gb: 13.5, trash_gb: 2.0, free_gb: 1.5, updated_at: ovSnap.generated - 30},
+      drive_storage: undefined,
     };
-    const ownerDriveHtml = run(COwn, `colabPoolDriveSec(${JSON.stringify({...trashPoolBase, is_owner: true})}, {fold: false})`);
-    const memberDriveHtml = run(COwn, `colabPoolDriveSec(${JSON.stringify({...trashPoolBase, is_owner: false})}, {fold: false})`);
+    const ownerDriveHtml = run(COwn, `driveOwnerCard(${JSON.stringify({...trashPoolBase, is_owner: true})})`);
+    const memberDriveHtml = run(COwn, `driveSharedCard(${JSON.stringify({...trashPoolBase, is_owner: false, drive_storage: {space_low: true, projects: [], shared_dirs: []}})})`);
     has(ownerDriveHtml, "打开 Drive 回收站 ↗");
     has(ownerDriveHtml, "复制清空命令");
     ok(!memberDriveHtml.includes("打开 Drive 回收站") && !memberDriveHtml.includes("复制清空命令"),
       "非池主成员视角必须隐藏「打开 Drive 回收站 / 复制清空命令」写操作按钮");
-    has(memberDriveHtml, "联系池主清空 Drive 回收站");
+    has(memberDriveHtml, "空间紧张");
 
     // 4. 分角色实时上手清单（#1229 + #1245 双选项卡 → 点开放大展开同源分步骤实时打勾清单）：
     // 4a. 零池空态且已有待接受邀请（invCnt > 0）：顶部展示邀请卡，下方双选项卡默认保持紧凑收起，点开 member 不重复出填邮箱框
@@ -4752,5 +4744,112 @@ module.exports = function register(ctx) {
     ok(lostMeta.badgeCls === "b-bad" && lostMeta.badgeLabel === "意外掉线" && lostMeta.note === "实例被平台抢占断开", "lost_jobs 态投影应一致");
     const okMeta = run(CRel, 'ephEndedMeta(D.ephemeral_ended.find(e => e.id === "colab-boss-ended-ok"))');
     ok(okMeta.badgeLabel === "已释放" && okMeta.note === "空闲排空自动释卡", "released 态投影应一致");
+  });
+
+  t("overview", "#1374 多共享盘统一顶栏选项卡 + Google Drive 两区隔离与原地展开二级子目录", () => {
+    const snap = structuredClone(J("overview_colab.json"));
+    const meBoss = {name: "boss", role: "admin", admin: true, write: true, entry: "lan", account: true, scopes: ["read", "admin"]};
+
+    // 1. 有平台共享盘 + 有 Colab 池：顶栏展示「平台共享盘 | Google Drive」选项卡（复用 resourceTabs）
+    const C = mkCtx(ovSrc, structuredClone(snap), {hash: "#/disk", filename: "overview.js", me: meBoss});
+    C.RR = RR;
+    const hDisk = page(C, "#/disk");
+    clean(hDisk, "#1374 平台共享盘页");
+    const topDisk = el(C, "top").innerHTML;
+    has(topDisk, 'aria-label="共享盘类型"', "顶栏复用 resourceTabs");
+    has(topDisk, 'href="#/disk" aria-current="page">平台共享盘', "平台共享盘选项卡激活");
+    has(topDisk, 'href="#/disk/drive">Google Drive', "显示 Google Drive 选项卡");
+
+    // 2. 切到 #/disk/drive：展示第一区「我的 Google Drive」（4 组）+ 第二区「共享给我的池目录」
+    const hDrive = page(C, "#/disk/drive");
+    clean(hDrive, "#1374 Google Drive 页");
+    const topDrive = el(C, "top").innerHTML;
+    has(topDrive, 'href="#/disk/drive" aria-current="page">Google Drive', "Google Drive 选项卡激活");
+    has(hDrive, 'data-drive-zone="owner"', "渲染第一区我的 Google Drive");
+    has(hDrive, 'data-storage-trend="1"', "第一区复用 storageTrendSvg 渲染 30 天走势");
+    has(hDrive, "我的项目", "第一区包含我的项目组");
+    has(hDrive, "池内成员占用", "第一区包含池内成员占用组");
+    has(hDrive, "公共共享目录", "第一区包含公共共享目录组");
+    has(hDrive, "Drive 其他文件", "第一区包含 Drive 其他文件组");
+    has(hDrive, "已离池残留", "离池成员标出已离池残留状态");
+    has(hDrive, 'data-drive-zone="shared"', "渲染第二区共享给我的池目录");
+    has(hDrive, "Carol 协作 Colab 池", "第二区展示共享池名称");
+    has(hDrive, "池主 carol", "第二区展示池主");
+    has(hDrive, "我在此池的目录", "第二区分组一：我在此池的目录");
+    has(hDrive, "池内公共目录", "第二区分组二：池内公共目录");
+
+    // 3. 原地展开白名单二级子目录（绝不整行直跳项目页）+ 右侧轻小「项目 →」链接
+    ok(!hDrive.includes('data-drive-sub="colab:boss:proj:proj-b"'), "默认折叠不展开二级子目录");
+    ok(!/<tr[^>]*data-drive-exp="colab:boss:proj:proj-b"[^>]*data-go=/.test(hDrive), "项目行绝不整行直跳（不含 data-go）");
+    has(hDrive, 'class="drive-proj-lnk sm nw" href="#/p/proj-b"', "右侧保留轻小项目跳转链接");
+    run(C, 'driveDirToggle("colab:boss:proj:proj-b"); render("keep");');
+    const hExp = el(C, "view").innerHTML;
+    clean(hExp, "#1374 展开二级子目录");
+    has(hExp, 'data-drive-sub="colab:boss:proj:proj-b"', "点击后原地展开 proj-b 二级子目录");
+    has(hExp, "<code>checkpoints</code>", "显示白名单二级子目录 checkpoints");
+    has(hExp, "<code>runs</code>", "显示白名单二级子目录 runs");
+    ok(/<tr class="drive-sub-row" data-drive-sub="colab:boss:proj:proj-b">\s*<td class="drive-sub-name"><code>checkpoints<\/code><\/td>\s*<td class="dkb"><div class="row" style="flex-wrap:nowrap">[\s\S]*?bar-val w-dkg/.test(hExp),
+      "二级子目录须直接渲染为同表 3 列并使用 td.dkb + bar-val w-dkg 与父行像素级垂直对齐");
+    ok(run(C, "location.hash") === "#/disk/drive", "展开子目录不跳转路由");
+
+    // 4. 第二区池内目录同样支持原地展开，且绝不泄露池主总配额
+    run(C, 'driveDirToggle("colab:carol:sproj:proj-b"); render("keep");');
+    const hExp2 = el(C, "view").innerHTML;
+    has(hExp2, 'data-drive-sub="colab:carol:sproj:proj-b"', "第二区项目行支持原地展开");
+    has(hExp2, "<code>eval</code>", "第二区展示二级子目录 eval");
+    const sharedSec = hExp2.split('data-drive-pool="colab:carol"')[1] || "";
+    ok(!sharedSec.includes("总盘已用") && !sharedSec.includes("打开 Drive 回收站"), "第二区绝不展示池主总配额与回收站清理按钮");
+
+    // 5. 路由 #/disk/drive/<pool_id> 解析与 Colab 池卡片底部轻量一行摘要直达
+    const hDeep = page(C, "#/disk/drive/colab%3Acarol");
+    clean(hDeep, "#1374 直达指定池卡片");
+    ok(run(C, 'route().kind === "disk" && route().tab === "drive" && route().id === "colab:carol"'), "正确解析 #/disk/drive/<pool_id>");
+    const hColab = page(C, "#/colab/mine");
+    clean(hColab, "#1374 Colab 池卡轻量 Drive 摘要");
+    has(hColab, 'data-colab-drive-strip="colab:boss"', "Colab 池卡底部展示轻量 Drive 摘要");
+    has(hColab, 'href="#/disk/drive/colab%3Aboss"', "Colab 池卡摘要直达共享盘对应池");
+    ok(!hColab.includes("按成员与公共目录占用分布"), "Colab 池卡已删除原重复大表");
+
+    // 6. 仅成员视角（无个人池）：第一区不占版面、直接置顶第二区
+    const memOnlySnap = structuredClone(snap);
+    memOnlySnap.colab_pools = [structuredClone(snap.colab_pools[2])];
+    memOnlySnap.my_colab = null;
+    const CMem = mkCtx(ovSrc, memOnlySnap, {hash: "#/disk/drive", filename: "overview.js", me: {name: "amy", role: "user", write: true, entry: "lan", account: true, own: ["proj-b"]}});
+    CMem.RR = RR;
+    const hMem = page(CMem, "#/disk/drive");
+    clean(hMem, "#1374 仅成员视角置顶第二区");
+    ok(!hMem.includes('data-drive-zone="owner"'), "未开个人池时不渲染第一区");
+    has(hMem, 'data-drive-zone="shared"', "直接置顶第二区共享给我的池目录");
+
+    // 7. 无任何 Colab 池时不显冗余选项卡
+    const noCbSnap = structuredClone(snap);
+    noCbSnap.colab_pools = [];
+    noCbSnap.my_colab = null;
+    noCbSnap.hosts = (noCbSnap.hosts || []).filter(h => !h.ephemeral);
+    const CNoCb = mkCtx(ovSrc, noCbSnap, {hash: "#/disk", filename: "overview.js", me: meBoss});
+    CNoCb.RR = RR;
+    page(CNoCb, "#/disk");
+    ok(!el(CNoCb, "top").innerHTML.includes('aria-label="共享盘类型"'), "无 Colab 池时不显示冗余选项卡");
+
+    // 8. XSS 转义门禁：恶意目录名、子目录名、池名与池主名必须转义
+    const xssSnap = structuredClone(snap);
+    xssSnap.colab_pools = [{
+      ...structuredClone(snap.colab_pools[2]),
+      pool_id: "colab:evil",
+      owner: '<img src=x onerror=alert(1)>',
+      label: '<script>alert(1)</script>',
+      drive_storage: {
+        space_low: true,
+        projects: [{name: '<svg onload=alert(1)>', bytes: 1024 * 1024, files: 1, subdirs: [{name: '<b>sub</b>', bytes: 512 * 1024, files: 1}]}],
+        shared_dirs: [],
+      },
+    }];
+    const CXss = mkCtx(ovSrc, xssSnap, {hash: "#/disk/drive", filename: "overview.js", me: meBoss});
+    CXss.RR = RR;
+    page(CXss, "#/disk/drive");
+    run(CXss, 'driveDirToggle("colab:evil:sproj:<svg onload=alert(1)>"); render("keep");');
+    const hXss = el(CXss, "view").innerHTML;
+    ok(!hXss.includes("<script>alert(1)</script>") && !hXss.includes("<svg onload=alert(1)>") && !hXss.includes("<img src=x"), "恶意字段必须完整 HTML 转义");
+    has(hXss, "&lt;b&gt;sub&lt;/b&gt;", "二级子目录名必须转义");
   });
 };
