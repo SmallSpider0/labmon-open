@@ -2828,6 +2828,18 @@ module.exports = function register(ctx) {
     // 2. 合成快照整页渲染：结果抢救、离线有卡告警、恢复核对中、普通成员只见暂停不泄池主敏感字段
     const hRescue = page(C, "#/colab");
     clean(hRescue, "#1214 overview_colab_guard #/colab (rescue)");
+    // PR #1388 R1 回归：未选中的故障池（离线 + supply_alert="rescuing"/offline_risk + 有托管卡 + grab_attention=null）在切换条中必标红且显故障短词，绝不误显绿点
+    const rescuePill = hRescue.match(/<a [^>]*data-ent-id="colab:rescue"[^>]*>[\s\S]*?<\/a>/)?.[0] || "";
+    const offPill = hRescue.match(/<a [^>]*data-ent-id="colab:offrisk"[^>]*>[\s\S]*?<\/a>/)?.[0] || "";
+    const recPill = hRescue.match(/<a [^>]*data-ent-id="colab:reconcile"[^>]*>[\s\S]*?<\/a>/)?.[0] || "";
+    has(rescuePill, "ent-sw-dot-bad", "结果抢救池切换条胶囊必标红：" + rescuePill);
+    has(rescuePill, "结果抢救中", "结果抢救池切换条应显故障短词：" + rescuePill);
+    ok(!rescuePill.includes("ent-sw-dot-ok"), "结果抢救池绝不可显示绿点");
+    has(offPill, "ent-sw-dot-bad", "离线有卡计费风险池（即使未选中且 grab_attention=null）必标红：" + offPill);
+    has(offPill, "离线 · 计费风险", "离线有卡池切换条应显计费风险短词：" + offPill);
+    ok(!offPill.includes("ent-sw-dot-ok"), "离线有卡池绝不可误显绿点");
+    has(recPill, "ent-sw-dot-warn", "恢复核对池切换条必标黄：" + recPill);
+    has(recPill, "核对中", "恢复核对池切换条应显核对中短词：" + recPill);
     const hOff = page(C, "#/colab/mine/colab%3Aoffrisk");
     clean(hOff, "#1214 overview_colab_guard #/colab/mine/colab:offrisk");
     const hRec = page(C, "#/colab/mine/colab%3Areconcile");
@@ -4666,7 +4678,7 @@ module.exports = function register(ctx) {
     run(C, "closeDrw()");
 
     // 5. 无在线实例但有历史实例的池（colab:carol）自动默认展开并落在「近期历史」标签
-    const hShared = page(C, "#/colab/shared");
+    const hShared = page(C, "#/colab/shared/colab%3Acarol");
     clean(hShared, "#1373 colab:carol 默认历史态");
     has(hShared, "在线 0 台 · 近期历史 1 台");
     has(hShared, 'data-colab-ended="colab-carol-ended-ok"');
