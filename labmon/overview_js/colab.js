@@ -5420,7 +5420,7 @@ function colabGrabSpecStrip(spec, high, scales) {
 /** @param {ColabGrabHostView["targets"]} list @param {string} dis @param {ColabGrabHostView["accel_specs"]} specs */
 function colabGrabTargetEditor(list, dis, specs) {
   // 旧离线快照没有规格表，只展示已有顺位，不猜测可切换的型号。
-  if (!specs) return `<div class="sm">目标显卡：${esc(colabGrabTargetsText(list))}</div>`;
+  if (!specs) return `<div class="sm">允许机型：${esc(colabGrabTargetsText(list))}</div>`;
   const vals = Object.values(specs);
   const scales = {
     vramMax: Math.max(...vals.map(s => Number(s.vram_max_gb ?? s.vram_gb ?? 0)), 1),
@@ -5428,33 +5428,56 @@ function colabGrabTargetEditor(list, dis, specs) {
     cuMax: Math.max(...vals.map(s => Number(s.cu_rate_ref || 0)), 1),
   };
   const available = Object.keys(specs).filter(a => !list.some(t => t.accel === a));
-  const rows = [...list, ...available.map(accel => ({accel, high_mem: false}))].map((t, i) => {
-    const name = esc(t.accel), spec = specs[t.accel], selected = i < list.length;
+  const renderRow = (t, i, selected) => {
+    const name = esc(t.accel), spec = specs[t.accel];
     const paired = list.some(other => other !== t && other.accel === t.accel);
     const choose = selected ? `data-cgrab="gpu-rm" data-tid="${i}" checked` : `data-cgrab="gpu-add" data-tid="${name}"`;
     const full = !selected && list.length >= COLAB_GRAB_MAX_TARGETS;
+    const canDrag = selected && !dis && list.length > 1;
+    const handle = selected
+      ? `<span class="gp-hd colab-gpu-hd${canDrag ? "" : " is-off"}"${canDrag ? ` data-cgrab-sort ${tip("按住拖动调顺位")}` : ""} aria-hidden="true">⋮⋮</span>`
+      : "";
     const move = (dir, label, arrow, edge) => `<button type="button" class="btn mini-btn" data-cgrab="gpu-${dir}" data-tid="${i}" aria-label="${label}${name}" title="${label}"${edge ? " disabled" : dis}>${arrow}</button>`;
     const order = selected ? `<span class="colab-gpu-move">${move("up", "上移", "↑", i === 0)}${move("down", "下移", "↓", i === list.length - 1)}</span>` : "";
     const lock = paired ? ' disabled title="请先取消同型号的另一档"' : !selected ? ' disabled title="请先勾选此实例"' : dis;
     const memory = spec?.fixed_high_mem
       ? '<span class="colab-gpu-fixed" title="Colab 仅提供单一高内存规格，无需额外勾选">固定高内存</span>'
       : spec?.supports_high_mem ? `<label class="colab-gpu-mem"><input type="checkbox" aria-label="${name} 高内存" data-cgrab="gpu-mem" data-tid="${i}"${t.high_mem ? " checked" : ""}${lock}>高内存</label>` : "";
-    return `<div class="colab-gpu-row${selected ? " is-selected" : ""}" data-mk="accel-${name}${paired ? "-" + t.high_mem : ""}">
+    const rankTxt = selected ? `第 ${i + 1} 顺位` : "–";
+    return `<div class="colab-gpu-row${selected ? " is-selected" : ""}"${selected ? ` data-cgrab-idx="${i}"` : ""} data-mk="accel-${name}${paired ? "-" + t.high_mem : ""}">
       <div class="colab-gpu-head">
-        <label class="colab-gpu-name"><input type="checkbox" ${choose}${full ? " disabled" : dis}>
-          <span class="colab-gpu-rank num">${selected ? i + 1 : "–"}</span><b>${name}</b>${spec ? `<small>${esc(spec.type)}</small>` : ""}</label>
+        ${handle}<label class="colab-gpu-name"><input type="checkbox" ${choose}${full ? " disabled" : dis}>
+          <span class="colab-gpu-rank num">${rankTxt}</span><b>${name}</b>${spec ? `<small>${esc(spec.type)}</small>` : ""}</label>
         ${order}${spec?.model ? `<span class="colab-gpu-model sm mut">${esc(spec.model)}</span>` : ""}
         ${memory}
       </div>
       ${spec ? colabGrabSpecStrip(spec, t.high_mem, scales) : ""}
     </div>`;
-  }).join("");
+  };
+  const selRows = list.length
+    ? `<div class="colab-gpu-sel">${list.map((t, i) => renderRow(t, i, true)).join("")}</div>`
+    : "";
+  const availRows = available.map((accel, j) => renderRow({accel, high_mem: false}, list.length + j, false)).join("");
   const specHead = `<div class="colab-spec-hd" aria-hidden="true"><span>显存</span><span>算力 (FP16/BF16)</span><span>内存</span><span>参考费率</span></div>`;
-  return `<div class="colab-adv-sec-hd"><b>目标实例</b><span class="sm mut">${list.length ? "按顺位依次尝试" : "系统默认顺位（T4）"}</span><span class="sp"></span>
+  const subHint = list.length > 1 ? "拖拽 ⋮⋮ 或点 ↑↓ 调顺位" : list.length === 1 ? "已选 1 档，可勾选更多" : "系统默认顺位（T4）";
+  return `<div class="colab-adv-sec-hd"><b>允许机型与默认顺位</b><span class="sm mut">${subHint}</span><span class="sp"></span>
     <button type="button" class="btn mini-btn" data-cgrab="gpu-reset" data-tid=""${list.length ? dis : " disabled"}>恢复默认顺位</button></div>
-    <div class="colab-gpu-list">${specHead}${rows}</div>
+    <p class="colab-gpu-desc sm mut">限定本池可自动开启的机型与默认顺位；未勾选的机型不会自动开启。任务行写 <code># gpu=L4,A100</code> 或 <code># vram=</code> 时，会在此范围内优先匹配。</p>
+    <div class="colab-gpu-list">${specHead}${selRows}${availRows}</div>
     <p class="colab-spec-note sm mut">参数与 CU 消耗为参考值；高内存仅扩展系统 RAM（不增显存），以 Colab 实时分配为准。</p>`;
 }
+
+// Colab 抢卡策略允许机型拖拽排顺位（复用 common.js 的 sortBind；键盘与触控亦支持 ↑↓ 按钮）
+sortBind({handle: ".colab-gpu-hd[data-cgrab-sort]", row: ".colab-gpu-row.is-selected[data-cgrab-idx]", drop(row, from, to) {
+  if (!CGRAB || CGRAB.busy || CGRAB.loading || !CGRAB.data?.is_owner || !CGRAB.cfg) return;
+  const list = CGRAB.cfg.targets;
+  if (from !== to && from >= 0 && from < list.length && to >= 0 && to < list.length) {
+    const [moved] = list.splice(from, 1);
+    list.splice(to, 0, moved);
+    CGRAB.note = CGRAB.err = null;
+  }
+  if (from !== to || PENDING) render(false);
+}});
 
 /** @param {string} pid */
 function colabGrabDrawer(pid) {
@@ -5519,7 +5542,7 @@ function colabGrabDrawer(pid) {
   });
   const cfgSec = `<section class="card">
     <div class="chd wrap"><b>机型与巡检</b></div>
-    ${canWriteGrab ? colabGrabTargetEditor(cfg.targets, disCfg, d.accel_specs) : `<div class="sm">目标显卡：${esc(colabGrabTargetsText(d?.targets || pSnap?.grab_progress?.targets))} · 巡检间隔 ${axisFmtSec(axSec)} · 默认守候 ${Number(cfg.default_wait_h) ? esc(cfg.default_wait_h) + " 小时" : "不限"}</div>`}
+    ${canWriteGrab ? colabGrabTargetEditor(cfg.targets, disCfg, d.accel_specs) : `<div class="sm">允许机型：${esc(colabGrabTargetsText(d?.targets || pSnap?.grab_progress?.targets))} · 巡检间隔 ${axisFmtSec(axSec)} · 默认守候 ${Number(cfg.default_wait_h) ? esc(cfg.default_wait_h) + " 小时" : "不限"}</div>`}
     ${canWriteGrab ? `
     ${axisHtml}
     <div class="sm mut grab-axis-note">默认 30 秒，最低 15 秒（再低可能触发官方限流）</div>
@@ -5582,7 +5605,7 @@ function colabGrabDrawer(pid) {
   }).join("") : `<div class="sm mut">暂无近期申请记录。</div>`;
 
   if (LIVE) setTimeout(colabGrabClockSync, 0);
-  return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 抢卡策略 · ${esc(pid)}`, "有排队自动按顺位申请，无需手动抢卡", "", helpTip("colab_queue_grab"))
+  return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 抢卡策略 · ${esc(pid)}`, "限定允许开启的机型与默认顺位，有排队自动按需申请", "", helpTip("colab_queue_grab"))
     + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${cfgSec}<section class="card"><div class="chd"><b>当前抢卡任务</b></div>${rows}</section><section class="card"><div class="chd"><b>近期抢卡记录</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
