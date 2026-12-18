@@ -482,6 +482,7 @@ def _row_to_pool(
             else None
         )
         out["pending_invites_count"] = int(inv_cnt[0]) if inv_cnt else 0
+        out["revocations_count"] = sharing.revocations_count(conn, str(pid))
         out["has_custom_config"] = _pool_has_custom_config(
             str(owner), str(label or ""), int(max_c), gpu_order, bool(high_mem),
             int(def_to), float(def_cu) if def_cu is not None else None, int(idle_s), raw_ps, grab,
@@ -546,6 +547,7 @@ def _virtual_default_pool(
         "job_counts": {"queued": 0, "running": 0, "stopping": 0, "done": 0, "failed": 0, "verify": 0},
         "active_leases": 0,
         "pending_invites_count": 0,
+        "revocations_count": 0,
         "has_custom_config": False,
         "created_at": 0.0,
         "updated_at": 0.0,
