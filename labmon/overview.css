@@ -224,6 +224,13 @@ body.mini .sfoot .nav { width: 40px; }
 .hp-lbl { display: inline-flex; align-items: center; gap: 2px; font-weight: 600; }
 .hp-items { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; flex: 1 1 auto; min-width: 0; }
 .hp-item { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; color: var(--fg); padding: 2px 6px; margin: -2px -6px; border-radius: 6px; }
+.hp-item:not(.hp-colab) { flex-wrap: nowrap; max-width: 100%; min-width: 0; white-space: nowrap; }
+.hp-item:not(.hp-colab) > :is(b, .nw) { overflow: hidden; text-overflow: ellipsis; }
+.pool-load { display: inline-flex; flex: none; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; color: var(--fg); white-space: nowrap; }
+.pool-load::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--lamp, var(--muted)); }
+.pool-load-ok { --lamp: var(--ok); }
+.pool-load-warn { --lamp: var(--warn); }
+.pool-load-bad { --lamp: var(--bad); }
 .hp-bar { width: 48px; flex: none; }
 .hp-more { margin-left: auto; }
 .hrows { display: flex; flex-direction: column; }
@@ -1065,7 +1072,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pool-top { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); margin-bottom: 10px; min-width: 0; }
 .pool-top-hd { margin-bottom: 0; gap: 5px 8px; }
 .pool-top-hd > b, .pool-top-hd > code, .pool-top-hd > .badge, .pool-top-hd > .sm { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.pool-top-u24 { color: var(--muted); white-space: nowrap; }
+.pool-top-u24 { color: var(--muted); text-wrap: balance; }
 .pool-top-u24 b { color: var(--fg); font-weight: 600; }
 .pool-top-sub { display: flex; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
 .pool-mem-tag { overflow-wrap: anywhere; }
@@ -2399,6 +2406,8 @@ body.more-open { overflow: hidden; }
   .my-cshare-bar { flex: 1 1 140px; min-width: 120px; max-width: none; }
   .my-cshare-bar .bar.thin { min-width: 52px !important; }
   .hpool-strip { padding: 6px 8px; gap: 4px 8px; margin-bottom: 6px; }
+  .hp-item:not(.hp-colab) > :is(.num, .nw, .hp-bar) { display: none; }
+  .hp-items:has(.pool-load) { flex-basis: 100%; }
   .hp-more { margin-left: 0; }
   .hrow-main { grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; padding: 7px 2px; }
   .hrow-l { grid-column: 1; grid-row: 1; flex-wrap: wrap; overflow: visible; }

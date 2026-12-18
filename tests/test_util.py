@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import fake_status, isolated, worker_module  # noqa: E402
@@ -35,7 +36,7 @@ class WorkerWindowTest(Tmp, SmallTest):
 
     def step(self, t, util, procs):
         gpus = [{"uuid": "GPU-a", "util": util}]
-        self.m.Worker.util_window(self.w, gpus, [{"uuid": "GPU-a", **p} for p in procs], t)
+        self.m.Worker.util_window(self.w, gpus, [{"uuid": "GPU-a", **p} for p in procs], t, [], True)
 
     def test_two_calibers(self):
         t0 = 1_000_000.0
@@ -47,6 +48,7 @@ class WorkerWindowTest(Tmp, SmallTest):
         self.assertEqual(self.m.win_mean(self.w.uwin["GPU-a"], t, self.m.UTIL_WIN_S), 80.0)    # 在用时多高：保活那几轮不算，语义不变
         b = self.m.Worker.busy_view(self.w, t)["GPU-a"]
         self.assertEqual((b["now"], b["m10"], b["h1"], b["cov"], b["ka"]), (0, 40.0, 40.0, 110, 98))
+        self.assertEqual(b["alloc10"], 50.0)
         # 借来的主机上 ka.sh 停不了的保活（owner other、ka 为真）也算只有保活；同卡有任务时照原值
         self.step(t + 10, 70, [{"owner": "other", "ka": True}])
         self.assertEqual(self.m.Worker.busy_view(self.w, t + 10)["GPU-a"]["now"], 0)
@@ -54,6 +56,39 @@ class WorkerWindowTest(Tmp, SmallTest):
         b = self.m.Worker.busy_view(self.w, t + 20)["GPU-a"]
         self.assertEqual(b["now"], 70)
         self.assertNotIn("ka", b)
+
+    def test_alloc_samples(self):
+        gpus = [{"uuid": k, "util": 2} for k in "ABCDE"]
+        jobs = [{"gpus": ["A"]}, {"gpus": ["A"]}, {"gpus": ["B"], "excl": "gpu"}]
+        gp = [{"uuid": "C", "owner": "keepalive"}, {"uuid": "C", "owner": "other", "ka": True},
+              {"uuid": "E", "owner": "other"}]
+        for t in range(0, 30, 10):
+            self.m.Worker.util_window(self.w, gpus, gp, t, jobs, True)
+        st = {"info": {"gpus": gpus}, "gpu_busy": self.m.Worker.busy_view(self.w, 20)}
+        for t in range(0, 3601, 600):
+            rows = O._series({"id": "h"}, st, t)
+        busy = O.gpu_busy(st, rows)
+        self.assertEqual([b["alloc_d1"] for b in busy], [100, 100, 0, 0, 100])
+        self.assertEqual([b["d1"] for b in busy], [2, 2, 0, 2, 2])
+        self.assertEqual(busy[0]["alloc_d1cov"], 3600)
+
+    def test_sample_invisible_external_gpu(self):
+        """WSL2 或容器隔离下，查询成功但看不到宿主机进程。"""
+        w = self.m.Worker("demo", standalone=True)
+        gpus = [{"uuid": "A", "i": 0, "used": 8192, "util": 95},
+                {"uuid": "B", "i": 1, "used": 0, "util": 0}]
+        with mock.patch.object(self.m.measure, "sample_gpu_table", return_value=gpus), \
+                mock.patch.object(self.m.measure, "gpu_procs", return_value=([], True)), \
+                mock.patch.object(self.m.measure, "scan_procs", return_value={}), \
+                mock.patch.object(self.m.measure, "host_info", return_value={"gpus": gpus, "cpu_ns": 0, "mem": {}}):
+            for _ in range(3):
+                w.sample([])
+        t = time.time()
+        busy = w.busy_view(t)
+        self.assertEqual(busy["A"]["alloc10"], 100.0)
+        self.assertEqual(busy["B"]["alloc10"], 0.0)
+        self.assertEqual(busy["A"]["m10"], 95.0)
+        self.assertEqual(w.util10(t)["A"], 95)
 
     def test_windows_trim_and_need_samples(self):
         t0 = 1_000_000.0
@@ -80,8 +115,8 @@ class GpuBusyTest(Tmp, SmallTest):
         append_row(f, {"t": round(t - 7200), "gpu": [[1, 2, 99]]}, O.KEEP_S, t)                 # 11-17 之前的行
         append_row(f, {"t": round(t - 3600), "gpu": [[1, 2, 99, 30.0]]}, O.KEEP_S, t)
         rows = O._series({"id": "h"}, st, t)
-        self.assertEqual(rows[-1]["gpu"], [[1, 2, 99, 10.0]])
-        self.assertEqual(O.gpu_busy(st, rows), [{"i": 0, "now": 0, "m10": 10.0, "h1": 20.0, "cov": 3600, "ka": 99, "d1": 20.0, "d1cov": 3600}])
+        self.assertEqual(rows[-1]["gpu"], [[1, 2, 99, 10.0, None]])
+        self.assertEqual(O.gpu_busy(st, rows), [{"i": 0, "now": 0, "m10": 10.0, "h1": 20.0, "cov": 3600, "ka": 99, "d1": 20.0, "d1cov": 3600, "alloc_d1": None, "alloc_d1cov": 0}])
 
 
 class StaleWorkerTest(Tmp, SmallTest):

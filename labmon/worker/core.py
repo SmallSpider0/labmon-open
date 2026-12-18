@@ -63,7 +63,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.failcnt_oom, self.failcnt_t, self.failcnt_pend, self.failcnt_peak, self.failcnt_last_fc = None, None, 0, None, None
         self._prev_started = None             # 上一份状态的容器/主机启动时刻（用于区分同容器停机 OOM 与容器重建计数归零，#873）
         self.uwin = {}                        # 卡 UUID → 近 UTIL_WIN_S 秒的 (时刻, 利用率)：「在用时多高」，保活在的那几轮不记（util10，fit 用）
-        self.bwin = {}                        # 卡 UUID → 近 BUSY_WIN_S 秒的 (时刻, 利用率)：「吃满程度」，只有保活的那几轮记 0（gpu_busy，页面用，#51）
+        self.bwin = {}                        # 卡 UUID → 近 BUSY_WIN_S 秒的 (时刻, 利用率, 占卡率)：「吃满程度」，只有保活的那几轮记 0（gpu_busy，页面用，#51）
         self.bka = {}                         # 卡 UUID → 这一轮只有保活时保活顶出来的原值（gpu_busy 的 ka）
         self.ufull = set()                    # 此刻算吃满的卡 UUID（local_cards 按 util_full 滞回更新，#579；不跨重启，uwin 也不跨）
         self.own_cpu = None                   # worker 自己的 CPU 用时（算 labmon 之外的 CPU 占用）
@@ -1871,7 +1871,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self._proc_ticks_prev = (t, cur_ticks)
             else:
                 self._proc_ticks_prev = None
-        self.util_window(gpus, gp, t)
         util = {g["uuid"]: g.get("util") for g in gpus}
         ovram, ogid = {}, {}                      # labmon 之外的进程各卡占的显存（MB）、各卡上它们的宿主机 PID
         for g in gp:
@@ -1898,6 +1897,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 g["unacct_busy"] = True
                 g["unacct_why"] = u["why"]
         now_busy = {u for u, v in unacct.items() if v.get("busy")}
+        self.util_window(gpus, gp, t, jobs, apps_ok, now_busy if apps_ok else ())
         if apps_ok and now_busy != prev_busy:
             idx = {g["uuid"]: g["i"] for g in gpus}
             for u in sorted(now_busy - prev_busy):

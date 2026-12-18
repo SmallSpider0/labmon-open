@@ -586,8 +586,8 @@ def _series(h: Mapping[str, Any], st: dict, t: float) -> list[dict]:
            "cpu": info.get("cpu_used"),
            # 主机压力（worker 的 info.press；旧 worker 没有为 None）：CPU 被限流的周期 %、共享盘每次读写 ms、本地盘忙 %
            "thr": pr.get("thr"), "nfs": (pr.get("nfs") or {}).get("ms"), "busy": (pr.get("disk") or {}).get("busy"),
-           # 各卡 [已用, 总量, 此刻利用率, 吃满程度近 10 分钟平均（worker 的 gpu_busy.m10，只有保活时按 0，#51）]
-           "gpu": [[round(g.get("used") or 0), round(g.get("total") or 0), g.get("util"), (busy.get(g.get("uuid")) or {}).get("m10")]
+           # 各卡 [已用, 总量, 此刻利用率, 吃满程度近 10 分钟平均（worker 的 gpu_busy.m10，只有保活时按 0，#51）, 近 10 分钟占卡率]
+           "gpu": [[round(g.get("used") or 0), round(g.get("total") or 0), g.get("util"), (b := busy.get(g.get("uuid")) or {}).get("m10"), b.get("alloc10")]
                    for g in info.get("gpus", [])]}
     append_row(f, row, KEEP_S, t, 3600)                      # 一小时修剪一次
     return read_rows_since(f, t - SHOW_S, ts_key="t")
@@ -598,15 +598,25 @@ def _thin(rows: list[dict]) -> list[dict]:
     return rows[::step] + ([rows[-1]] if rows and (len(rows) - 1) % step else [])
 
 
+def _card_day(rows: list[dict], k: int, column: int) -> tuple[float | None, int]:
+    """旧曲线缺列或无采样时跳过，两个指标各自计算覆盖。"""
+    v = [(r["t"], card[column]) for r in rows if len(r.get("gpu") or []) > k
+         and len(card := r["gpu"][k]) > column and card[column] is not None]
+    if not v:
+        return None, 0
+    return round(sum(x[1] for x in v) / len(v), 1), round(v[-1][0] - v[0][0])
+
+
 def gpu_busy(st: dict, rows: list[dict]) -> list[dict]:
     """主机项的 busy（#51）：各卡（info.gpus 的顺序）的「吃满程度」，worker 给的 gpu_busy {now, m10, h1, cov, ka} 加上
     近 24 小时平均 d1 与它覆盖的秒数 d1cov（series 各行的 m10 求平均：每轮的 10 分钟窗口首尾相接，相当于全部 10 秒样本的平均）。
     页面上 utilText 出字；项目快照的主机项照搬（collect._hosts）。"""
     busy, out = st.get("gpu_busy") or {}, []
     for k, g in enumerate((st.get("info") or {}).get("gpus") or []):
-        v = [(r["t"], r["gpu"][k][3]) for r in rows if len(r.get("gpu") or []) > k and len(r["gpu"][k]) > 3 and r["gpu"][k][3] is not None]
+        d1, cov = _card_day(rows, k, 3)
+        alloc, alloc_cov = _card_day(rows, k, 4)
         out.append({"i": g.get("i", k), **(busy.get(g.get("uuid")) or {}),
-                    "d1": round(sum(x[1] for x in v) / len(v), 1) if v else None, "d1cov": round(v[-1][0] - v[0][0]) if v else 0})
+                    "d1": d1, "d1cov": cov, "alloc_d1": alloc, "alloc_d1cov": alloc_cov})
     return out
 
 

@@ -1955,7 +1955,7 @@ module.exports = function register(ctx) {
     clean(admPool, "#455/#1120 管理员算力池页");
     has(admPool, "pool-slim-bar"); has(admPool, "成员已占"); has(admPool, "成员实时用量");
     has(admPool, "2×A6000 48G", "#1151 池卡头展示卡型显存汇总");
-    has(admPool, "近 24h 利用率 <b class=\"num\">62%</b>", "#1151/#1153 顶栏状态带展示近 24h 利用率");
+    has(admPool, "近 24h 算力 <b class=\"num\">62%</b>", "#1151/#1153 顶栏状态带展示近 24h 算力");
     has(admPool, "OWNER"); has(admPool, "×2"); has(admPool, "PERSON3");
     ok(!admPool.includes('data-drw="#/pool/edit/shared">调权重</button>'), "份额条右侧不再重复渲染与标题栏编辑打开同一抽屉的调权重按钮");
     ok(/data-drw="#\/pool\/edit\/shared"[^>]*>(?:<svg[\s\S]*?<\/svg>)?编辑<\/button>/.test(admPool), "池卡标题栏保留唯一编辑按钮");
@@ -3952,12 +3952,14 @@ function registerGuiSimplificationA(ctx) {
     has(ncHtml, ">突发</span>", "单池 contended=false 时超保底只标突发，绝不串用全局 sched.contended 误标超用");
     ok(!ncHtml.includes(">超用</span>"), "单池无竞争时不标超用");
 
-    // 5. #1151 算力池清晰度补强：竞争顺位打通（管理员/普通用户本人）、满载预计最早空卡与拼卡最大可用显存、近 24h 利用率与新机退化、普通用户严格匿名
+    // 5. #1151 算力池清晰度补强：竞争顺位打通（管理员/普通用户本人）、满载预计最早空卡与拼卡最大可用显存、近 24h 算力与新机退化、普通用户严格匿名
     const S1151 = structuredClone(S);
     S1151.pool.pools[0].crank_n = 2;
     S1151.pool.pools[0].hl_h = 24;
     S1151.pool.pools[0].gpu_models = [{name: "NVIDIA RTX A6000", total_mb: 49140, count: 4}, {name: "NVIDIA GeForce RTX 4090", total_mb: 24564, count: 4}];
     S1151.pool.pools[0].max_card_free_mb = 32768;
+    S1151.pool.pools[0].alloc_24h = 99.6;
+    S1151.pool.pools[0].alloc_24h_cov = 3600;
     S1151.pool.pools[0].util_24h = 67.6;
     S1151.pool.pools[0].util_24h_cov = 86400;
     S1151.pool.pools[0].user_stats[0].puse = 14.0;
@@ -3967,22 +3969,58 @@ function registerGuiSimplificationA(ctx) {
     S1151.sched.crank_n = 2;
     S1151.sched.projects[0].crank = 2;
     S1151.sched.projects[1].crank = 1;
+    // 同一快照在总览与池卡显示同一枚灯，空闲但不可调度的卡不算可立跑。
+    for (const [patch, level, label] of [
+      [{sched_free_gpus: 2}, "ok", "可立跑"],
+      [{shareable_cards: 1, queue: {backlog: 0}}, "ok", "可拼卡"],
+      [{shareable_cards: 1}, "warn", "可拼 · 有排队"],
+      [{next_free_ts: NOW + 3600, shareable_cards: 1, shareable_max_free_mb: 8192, drain_ts: NOW + 7200}, "warn", "约60 分钟空卡"],
+      [{drain_ts: NOW + 7200}, "warn", "轻排队"],
+      [{next_free_ts: NOW + 3601, drain_ts: NOW + 7201}, "bad", "较拥挤"],
+      [{next_free_ts: NOW, drain_ts: NOW - 1}, "bad", "满载排队"],
+      [{online: 0}, "off", "暂不可用"],
+      [{gpus: 0}, "off", "暂不可用"],
+      [{running: 0}, "off", "暂不可用"],
+    ]) {
+      const snapshot = structuredClone(SU);
+      Object.assign(snapshot.pool.pools[0], {sched_free_gpus: 0}, patch);
+      for (const route of ["#/", "#/pool"]) {
+        const html = page(accCtx(snapshot, bobMe, route), route);
+        const head = html.split(route === "#/" ? 'class="hp-item"' : 'class="chd wrap pool-top-hd"')[1].split(route === "#/" ? "</a>" : "</div>")[0];
+        const lights = head.match(/<span class="pool-load [^>]+>[^<]+<\/span>/g) || [];
+        ok(lights.length === 1, route + " 每池一枚灯");
+        has(lights[0], 'pool-load-' + level + '"');
+        has(lights[0], ">" + label + "</span>");
+        const hint = tips(lights[0]);
+        has(hint, "可立跑 " + (patch.sched_free_gpus || 0) + " 卡");
+        has(hint, "共享清单积压");
+        if (patch.shareable_max_free_mb) {
+          has(hint, "1 卡可拼（单卡最多剩 8.0 GiB）");
+          has(hint, "全池排队 3 项，共享清单积压 1 行");
+          has(hint, "预计最早"); has(hint, "清队");
+        }
+        if (patch.next_free_ts === NOW) ok(!hint.includes("预计"), "过期预测不显示");
+      }
+    }
     const adm1151 = page(accCtx(S1151, ADMIN_ME), "#/pool");
     clean(adm1151, "#1151 管理员算力池页");
     has(adm1151, "4×A6000 48G + 4×RTX 4090 24G", "异构卡型汇总应含卡型与单卡显存");
     has(adm1151, "单卡最大剩 32 GiB", "部分占用可拼卡应显示单卡最大剩显存");
-    has(adm1151, "近 24h 利用率 <b class=\"num\">68%</b>", "采样覆盖充足应展示近 24h 利用率");
+    has(tips(adm1151), "拼卡只算一张");
+    has(adm1151, "近 24h 占卡 <b class=\"num\">100%</b> · 算力 <b class=\"num\">68%</b>", "采样覆盖充足应展示近 24h 算力");
     const admPm1151 = (adm1151.split('<div class="pm-list">')[1] || "").split('</div><details')[0];
     const admSch1151 = (adm1151.split('<table class="schtbl">')[1] || "").split('</table>')[0];
     ok(admPm1151.includes(">#1</span>") && admPm1151.includes(">#2</span>"), "成员实时用量行必须独立包含竞争顺位 #1 与 #2");
     ok(admSch1151.includes(">#1</span>") && admSch1151.includes(">#2</span>"), "调度表人头行必须独立包含竞争顺位 #1 与 #2");
     has(tips(adm1151), "竞争期衰减卡·时 ÷ 人员权重（24h 减半），越小越优先放行");
-    // 新机采样覆盖不足 1 小时（d1cov < 3600）绝不显示假 0% 近 24h 利用率
+    // 新机采样覆盖不足 1 小时（d1cov < 3600）绝不显示假 0% 近 24h 算力
     const SNew = structuredClone(S1151);
     SNew.pool.pools[0].util_24h = 0.0;
     SNew.pool.pools[0].util_24h_cov = 600;
+    has(page(accCtx(SNew, ADMIN_ME), "#/pool"), '近 24h 占卡 <b class="num">100%</b></span>');
+    SNew.pool.pools[0].alloc_24h_cov = 3599;
     const newHtml = page(accCtx(SNew, ADMIN_ME), "#/pool");
-    ok(!newHtml.includes("近 24h 利用率"), "采样覆盖不足 1 小时的新机不得显示假 0% 近 24h 利用率");
+    ok(!newHtml.includes("pool-top-u24"), "采样覆盖不足 1 小时的新机不得显示假 0% 近 24h 算力");
     // 普通用户满载态：显示竞争顺位 #1 / 2、竞争期衰减账面、预计最早空卡时间、可拼卡单卡最大剩显存；匿名他人行绝不露顺位/权重/姓名
     const SU1151 = structuredClone(SU);
     SU1151.pool.pools[0].free_gpus = 0;
@@ -4008,7 +4046,7 @@ function registerGuiSimplificationA(ctx) {
     has(usr1151, "预计约 18 分钟后空出首卡", "满载且有有效预计结束时间时应展示最早空卡预计");
     has(usr1151, "单卡最大剩 30 GiB", "满载但存在非独占拼卡余量时应醒目提示单卡最大剩显存");
     has(usr1151, "8×A6000 48G", "普通用户池卡头展示卡型汇总");
-    has(usr1151, "近 24h 利用率 <b class=\"num\">72%</b>");
+    has(usr1151, "近 24h 算力 <b class=\"num\">72%</b>");
     const pm1151 = (usr1151.split('<div class="pm-list">')[1] || "").split('</div><div class="pm-idle-note')[0];
     const uSelf1151 = pm1151.split('<div class="pm-row').find(s => s.startsWith(' is-self"')) || "";
     const uAnon1151 = pm1151.split('<div class="pm-row').find(s => s.startsWith(' is-anon"')) || "";
@@ -4025,7 +4063,7 @@ function registerGuiSimplificationA(ctx) {
     has(flHtml, "单卡最大剩 15 GiB", "16383 MiB 可调度余量应向下取整为 15 GiB");
     ok(!flHtml.includes("单卡最大剩 16 GiB"), "可调度余量不得四舍五入虚报 16 GiB");
     has(tips(flHtml), "按 worker 记账估算", "显存余量提示应说明按 worker 记账估算与准入条件");
-    ok(!flHtml.includes("近 24h 利用率"), "后端显式 util_24h=null 时前端不得回退复活 24h 利用率");
+    ok(!flHtml.includes("近 24h 算力"), "后端显式 util_24h=null 时前端不得回退复活 24h 利用率");
     const SMultiU = structuredClone(SU1151);
     SMultiU.pool.pools.push({...structuredClone(SU1151.pool.pools[0]), id: "p2", host_id: "pool:p2", label: "池2"});
     SMultiU.pool.pools[0].my_stat = {...SMultiU.pool.pools[0].my_stat, puse: 1.0, crank: 1, crank_n: 2};

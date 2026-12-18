@@ -903,7 +903,8 @@ module.exports = function register(ctx) {
     const homeP = page(CP, "#/");
     has(homeP, 'class="hpool-strip"', "总览算力池应以一行水位条并入主机概况");
     has(homeP, "空 <b>1</b>/2 卡", "总览算力池水位条应展示空闲/总卡数");
-    has(homeP, "积压 <b>2</b> 行", "总览算力池水位条应展示积压行数");
+    has(tips(homeP), "共享清单积压 2 行", "单池积压行数收进负载灯提示");
+    ok(!homeP.includes("积压 <b>2</b> 行"), "快捷条不重复展示积压数字");
     has(homeP, 'href="#/pool">算力池详情 →</a>', "总览算力池水位条应附详情入口");
     ok(!homeP.includes("未落机") && !homeP.includes("窃取") && !/class="hpool-strip"[\s\S]*?(?:落机|窃取)/.test(homeP), "总览算力池不该再写落机、窃取");
     const poolP = page(CP, "#/pool");

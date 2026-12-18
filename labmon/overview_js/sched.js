@@ -1169,15 +1169,14 @@ function poolWaterData(p, hostsById, cpuByHost, memByHost, admin) {
 }
 const POOL_UTIL_24H_MIN_COV_S = 3600;
 function poolUtil24h(p, wd) {
-  if (p && "util_24h" in p) {
-    return typeof p.util_24h === "number" && Number.isFinite(p.util_24h) && Number(p.util_24h_cov || 0) >= POOL_UTIL_24H_MIN_COV_S
-      ? {v: p.util_24h, cov: Number(p.util_24h_cov)} : null;
-  }
-  const u = wd?.uAvg;
-  if (u && typeof u.d1 === "number" && Number.isFinite(u.d1) && Number(u.d1cov || 0) >= POOL_UTIL_24H_MIN_COV_S) {
-    return {v: u.d1, cov: Number(u.d1cov)};
-  }
-  return null;
+  const metric = (label, value, cov) => Number.isFinite(value) && cov >= POOL_UTIL_24H_MIN_COV_S
+    ? `${label} <b class="num">${Math.round(value)}%</b>` : "";
+  const alloc = metric("占卡", p.alloc_24h, p.alloc_24h_cov);
+  const util = "util_24h" in p ? metric("算力", p.util_24h, p.util_24h_cov)
+    : metric("算力", wd?.uAvg?.d1, wd?.uAvg?.d1cov);
+  const text = [alloc, util].filter(Boolean).join(" · ");
+  const hint = "近 24 小时，占卡看任务占用 GPU 的时间比例，拼卡只算一张。算力看扣除纯保活后的 GPU 平均利用率。占卡高、算力低时，可检查数据读取或考虑拼卡。";
+  return text ? `<span class="pool-top-u24 sm" ${tip(hint)}>近 24h ${text}</span>` : "";
 }
 function poolGpuModelText(p, hostsById) {
   const rawModels = Array.isArray(p?.gpu_models) && p.gpu_models.length ? p.gpu_models : null;
@@ -1872,6 +1871,34 @@ function poolSchedFreeGpus(p) {
   if (hs.length) return hs.reduce((a, h) => h.online && !h.drain && !h.returned ? a + Math.max(0, Number(h.free_gpus || 0)) : a, 0);
   return Math.max(0, Number(p?.free_gpus || 0));
 }
+function poolFutureTs(t, now) {
+  return Number.isFinite(t) && t > now ? t : null;
+}
+function poolLoadSignal(p, now) {
+  const free = poolSchedFreeGpus(p), share = p.shareable_cards || 0, backlog = p.queue?.backlog || 0;
+  const next = poolFutureTs(p.next_free_ts, now), drain = poolFutureTs(p.drain_ts, now);
+  const queued = poolQueuedTotal(p);
+  const state = (level, label) => ({level, label, free, share, backlog, queued, next, drain});
+  if (!(p.online > 0) || !p.gpus || (!free && p.running === 0)) return state("off", "暂不可用");
+  if (free) return state("ok", "可立跑");
+  if (share > 0 && !(backlog > 0)) return state("ok", "可拼卡");
+  if (next && next - now <= 3600) return state("warn", `约${dur(next - now)}空卡`);
+  if (share > 0) return state("warn", "可拼 · 有排队");
+  if (drain && drain - now <= 7200) return state("warn", "轻排队");
+  return state("bad", next ? "较拥挤" : queued || backlog ? "满载排队" : "满载");
+}
+function poolLoadBadge(p, now, {showName = false} = {}) {
+  const {level, label, free, share, backlog, queued, next, drain} = poolLoadSignal(p, now);
+  const memory = p.shareable_max_free_mb;
+  const detail = [
+    `${showName ? p.label + " " : ""}可立跑 ${free} 卡`,
+    share > 0 ? `${share} 卡可拼${memory ? `（单卡最多剩 ${floorGibText(memory)} GiB）` : ""}` : "",
+    `全池排队 ${queued} 项，共享清单积压 ${backlog} 行`,
+    next ? `预计最早 ${tsNear(next)} 空卡` : "",
+    drain ? `预计 ${tsNear(drain)} 清队` : "",
+  ].filter(Boolean).join("，");
+  return `<span class="pool-load pool-load-${level}" ${tip(detail + "。")}>${esc(label)}</span>`;
+}
 function poolAdminViewData(p) {
   const totalGpus = Math.max(0, Number(p.gpus || 0));
   const freeGpus = Math.max(0, Math.min(totalGpus, Number(p.free_gpus || 0)));
@@ -2301,7 +2328,6 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
     memByHost.set(h.id, poolMemState(h, eh));
   }
   const wd = poolWaterData(p, hostsById, cpuByHost, memByHost, adminView);
-  const u24 = poolUtil24h(p, wd);
   const resBarsHtml = poolCompactResBars(p, wd);
   const racksRaw = (p.hosts || []).length
     ? `<div class="pracks">${(p.hosts || []).map(h => poolRackCard(h, hostsById.get(h.id), cardsByHost.get(h.id), cpuByHost.get(h.id), memByHost.get(h.id), adminView, now)).join("")}</div>`
@@ -2357,13 +2383,13 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
     const tipTxt = `${sp.gpus} 卡规格主机共 ${sp.total} 台：在线可调度 ${sp.sched} 台${sp.drain ? `，维护/排空 ${sp.drain} 台` : ""}${sp.offline ? `，离线 ${sp.offline} 台` : ""}，单机最大空 ${sp.max_free} 卡`;
     return `<span class="badge ${sp.sched === 0 ? "b-warn" : "b-mute"} tag-sm num" ${tip(tipTxt)}>${sp.total}×${sp.gpus}卡${esc(tail)}</span>`;
   }).join(" ") : "";
-  const u24Html = u24 ? `<span class="pool-top-u24 sm">近 24h 利用率 <b class="num">${Math.round(u24.v)}%</b></span>` : "";
+  const u24Html = poolUtil24h(p, wd);
   const schedFreeN = poolSchedFreeGpus(p);
   const topRightStat = `在线 ${p.online}/${p.total} 台 · 可立跑 ${schedFreeN}/${p.gpus} 卡`;
   return `<div class="card pool-card${adminView ? " pool-adm" : " pool-usr"}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}${modelChip}${specChips}${maxFreeMemChip}
+        <b>${esc(p.label)}</b>${poolLoadBadge(p, now)}<code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}${modelChip}${specChips}${maxFreeMemChip}
         <span class="sp"></span>
         <span class="sm mut num">${esc(topRightStat)}</span>${u24Html}${poolEditBtn(p.id)}
       </div>

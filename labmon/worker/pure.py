@@ -1377,6 +1377,14 @@ def card_share(ngpu, vram, excl, card, ncards):
     return float(ngpu) if excl == "gpu" or not card or not vram or vram <= 0 else ngpu * min(1.0, vram / card)
 
 
+def allocated_cards(j, all_cards):
+    """任务当前占用的卡，份额分摊与占卡采样共用。"""
+    if j.get("hold") or is_hold(j.get("name")) or j.get("ext") or (j.get("use") or {}).get("sus_on") or j.get("vrel"):
+        return ()
+    cards = j.get("gpus") or ()
+    return (all_cards or cards) if j.get("excl") == "host" else cards
+
+
 def gpu_shares(jobs, gpus):
     """以任务对象 id 为键，逐卡分摊后合计。估值用 GiB，实测与卡容量用 MiB。"""
     totals = {g["uuid"]: g.get("total") or 0 for g in gpus}
@@ -1384,7 +1392,8 @@ def gpu_shares(jobs, gpus):
     for j in jobs:
         key, u = id(j), j.get("use") or {}
         out[key] = 0.0
-        if j.get("hold") or is_hold(j.get("name")) or j.get("ext") or u.get("sus_on") or j.get("vrel"):
+        allocated = allocated_cards(j, totals)
+        if not allocated:
             continue
         ex = j.get("excl")
         cards = j.get("gpus") or ()
@@ -1393,7 +1402,7 @@ def gpu_shares(jobs, gpus):
         if not vb and cards and est <= 0:
             est = (u.get("vram") or 0) / len(cards)
         exclusive = ex in ("gpu", "host")
-        for card in (totals or cards) if ex == "host" else cards:
+        for card in allocated:
             total = totals.get(card)
             mb = est if est > 0 else vb.get(card, 0)
             share = mb / total if mb > 0 and total else 0.0

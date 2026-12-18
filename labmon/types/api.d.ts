@@ -174,6 +174,8 @@ export interface PoolItem {
   next_free_ts?: number | null;
   drain_ts?: number | null;
   drain_prep?: boolean;
+  alloc_24h?: number | null;
+  alloc_24h_cov?: number;
   util_24h?: number | null;
   util_24h_cov?: number;
   running: number;
