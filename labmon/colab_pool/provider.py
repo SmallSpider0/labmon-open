@@ -670,7 +670,7 @@ def _advance_sample_watermark_in_tx(
 
 def _advance_supply_alert(pid, grab, status, now):
     health = provider_health(status, now=now)
-    summary = guard_view(pid, grab, health, is_owner=True)
+    summary = guard_view(pid, grab, health, now=now, is_owner=True)
     previous = grab["supply"]
     notices = []
     count = summary["managed_unconfirmed"]
@@ -679,7 +679,7 @@ def _advance_supply_alert(pid, grab, status, now):
         notices.append(f"Colab 供给端离线，仍有 {count} 张托管卡可能计费。已暂停新派单，请恢复连接并核对任务及结果。")
         alerted = True
     for _, card in slot_items(grab):
-        notice = rescue_notice(card)
+        notice = rescue_notice(card, now=now)
         if notice:
             notices.append(notice)
     cli = status.get("colab_cli")

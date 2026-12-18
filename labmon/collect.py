@@ -3338,6 +3338,8 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             continue
         p = raw_by_host.get(hd["id"]) or {}
         if not hd.get("ok"):
+            if p.get("release_in_grace"):
+                continue
             if p.get("releasing"):
                 msg = f"{hd['label']} 释卡未确认，实例可能仍在计费，请核对 colab stop"
                 alerts.append(alert(f"host_down:{hd['id']}:{p.get('instance_id') or 'none'}", "both", msg, msg))

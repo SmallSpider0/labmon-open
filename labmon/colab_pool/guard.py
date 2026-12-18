@@ -8,9 +8,11 @@ from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
 from .model import card_slots, managed_unconfirmed_cards
 
 PROVIDER_OFFLINE_FREEZE_S = 180
+RELEASE_ALERT_GRACE_S = 60
+RESCUE_NOTIFY_GRACE_S = 60
 GUARD_STATES = ("active", "idle", "rescuing", "releasing", "fallback")
 RESULT_STATES = ("not_required", "pending", "confirmed", "failed", "unknown")
-RESCUE_KEYS = ("sync_failed", "rescue_started_at", "rescue_until", "rescue_hard_until",
+RESCUE_KEYS = ("sync_failed", "sync_fail_count", "rescue_started_at", "rescue_until", "rescue_hard_until",
                "guard_reason", "guard_alerted", "release_deadline", "reset_error", "takeover_until")
 
 
@@ -56,7 +58,7 @@ def guard_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
             out[key] = raw[key]
     if raw.get("drive_stage") in ("running", "pushing_ckpt", "finalizing", "pushing_out", "confirmed", "rescuing", "expired"):
         out["drive_stage"] = raw["drive_stage"]
-    for key in ("guard_version", "sync_protocol", "rescue_rem_s", "rescue_hard_rem_s"):
+    for key in ("guard_version", "sync_protocol", "sync_fail_count", "rescue_rem_s", "rescue_hard_rem_s"):
         val = raw.get(key)
         if type(val) is int and val >= 0:
             out[key] = val
@@ -133,13 +135,12 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
     fields = guard_fields(report)
     if report.get("stage") in ("exited", "sync_failed", "cleaned"):
         fields["compute_state"] = "ended"
+    failures = fields.pop("sync_fail_count", None)
     remaining = fields.pop("rescue_hard_rem_s", None)
     fields.pop("rescue_rem_s", None)
     was_confirmed = card.get("result_state") == "confirmed"
     if was_confirmed:
         fields["result_state"] = "confirmed"
-        if card.get("sync_mode") == "auto":
-            fields["drive_stage"] = "confirmed"
     elif card.get("sync_mode") == "auto":
         if remaining is not None:
             card["delivery_until"] = min(card.get("delivery_until", float("inf")), now + remaining)
@@ -149,6 +150,10 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
     effective_rs = fields.get("result_state") or card.get("result_state")
     confirmed = effective_rs == "confirmed"
     if confirmed:
+        if card.get("guard_state") == "rescuing":
+            card.pop("guard_state")
+        if card.get("sync_mode") == "auto":
+            fields["drive_stage"] = "confirmed"
         if fields.get("guard_state") == "rescuing" or (
             card.get("guard_state") == "idle" and fields.get("guard_state") == "active"
         ):
@@ -158,7 +163,13 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
             card.pop(key, None)
     card.update(fields)
     if not confirmed and (report.get("stage") == "sync_failed" or fields.get("guard_state") == "rescuing"):
-        enter_result_rescue(card, now=now, reason=fields.get("guard_reason", "result_unconfirmed"), remaining_s=remaining)
+        if card.get("sync_mode") == "auto":
+            # 新看门狗按实际上传失败计数，重复心跳不累加。旧端只认明确的失败回报。
+            if failures is not None:
+                card["sync_fail_count"] = failures
+            elif report.get("stage") == "sync_failed":
+                card["sync_fail_count"] = card.get("sync_fail_count", 0) + 1
+        enter_result_rescue(card, now=now, reason=card.get("guard_reason", "result_unconfirmed"), remaining_s=remaining)
     elif report.get("stage") == "cleaned" and (
         confirmed or not card.get("guard_version") or
         (effective_rs == "not_required" and not card.get("require_drive_sync"))
@@ -169,7 +180,11 @@ def reconcile_guard_report_in_tx(card: dict[str, Any], report: Mapping[str, Any]
     return before != card
 
 
-def rescue_notice(card: dict[str, Any]) -> str | None:
+def rescue_notice(card: dict[str, Any], *, now: float) -> str | None:
+    start = card.get("rescue_started_at")
+    if (card.get("sync_mode") == "auto" and card.get("guard_reason") == "result_unconfirmed"
+            and card.get("sync_fail_count", 0) < 2 and start is not None and now - start < RESCUE_NOTIFY_GRACE_S):
+        return None
     if card.get("sync_failed") and not card.get("guard_alerted"):
         card["guard_alerted"] = True
         if card.get("sync_mode") == "auto":
@@ -180,18 +195,26 @@ def rescue_notice(card: dict[str, Any]) -> str | None:
     return None
 
 
-def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, is_owner: bool) -> dict[str, Any]:
+def release_in_grace(card: Mapping[str, Any], *, now: float) -> bool:
+    """仅传入已核对归属的池卡，停卡重派不延长宽限。"""
+    since = card.get("releasing_since")
+    return (isinstance(since, (int, float)) and 0 <= now - since < RELEASE_ALERT_GRACE_S
+            and not (card.get("last_stop_error") or card.get("stop_error") or card.get("stop_fail_count")
+                     or card.get("guard_reason") == "release_failed" or card.get("release_reason") in ("release_failed", "stop_failed")))
+
+
+def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, now: float, is_owner: bool) -> dict[str, Any]:
     reason = dispatch_block_reason({}, health)
     out: dict[str, Any] = {"provider_online": reason is None, "provider_frozen": health.offline_frozen,
                            "provider_status": reason or "online", "lease_frozen": bool(grab.get("lease_frozen"))}
     if is_owner:
         cards = managed_unconfirmed_cards(grab, pool_id=pid)
         rescues = [s for c in cards if c.get("state") != "releasing" for s in card_slots(c) if s.get("sync_failed")]
-        releasing = any(c.get("state") == "releasing" for c in cards)
+        releasing = any(c.get("state") == "releasing" and not release_in_grace(c, now=now) for c in cards)
         out.update(rescue_hard_until=min((c["rescue_hard_until"] for c in rescues if c.get("rescue_hard_until")), default=None),
                    managed_unconfirmed=len(cards), rescue_count=sum(c.get("state") != "releasing" and
                        any(s.get("sync_failed") for s in card_slots(c)) for c in cards),
                    rescue_until=min((c["rescue_until"] for c in rescues if c.get("rescue_until")), default=None),
-                   supply_alert="rescuing" if rescues else "release_unconfirmed" if releasing else reason,
+                   supply_alert="release_unconfirmed" if releasing else "rescuing" if rescues else reason,
                    guarded_count=sum(c.get("guard_version") == 1 for c in cards))
     return out

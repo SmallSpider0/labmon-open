@@ -63,6 +63,19 @@ class VmTest(MediumTest):
         aliases.start()
         self.addCleanup(aliases.stop)
 
+    def test_auto_sync_counts_failures_not_heartbeats(self):
+        self.state.update(sync_mode="auto", compute_state="ended", result_state="pending")
+        guard.publish_guard_state(self.root, self.state)
+        for n, reason in enumerate(("result_unconfirmed", "missing_target"), 1):
+            request = dict(self.state, drive_action="failed", guard_reason=reason)
+            self.assertTrue(guard.update_control(self.root, request, n))
+            state = guard.read_guard_state(self.root)
+            for now in (n, n + 1):
+                self.assertEqual(guard.guard_report(state, now)["sync_fail_count"], n)
+        self.assertEqual(state["guard_reason"], "missing_target")
+        guard.decide_release(state, ("ended", "confirmed"), now_mono=4)
+        self.assertEqual(guard.guard_report(state, 5)["sync_fail_count"], 0)
+
     def test_atomic_script_and_bundle(self):
         data = colab_relay.guard_payload(self.state, "launch")
         script = str(self.root / "guard.py")

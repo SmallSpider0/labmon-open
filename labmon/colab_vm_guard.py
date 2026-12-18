@@ -96,6 +96,7 @@ def guard_report(state, now):
     out = {k: state[k] for k in ("guard_version", "guard_state", "result_state", "guard_reason") if k in state}
     out["sync_protocol"] = 1
     if state.get("sync_mode") == "auto":
+        out["sync_fail_count"] = state.get("sync_fail_count", 0)
         out["drive_stage"] = state.get("drive_stage", "running")
     if state.get("rescue_started") is not None:
         elapsed = now - state["rescue_started"]
@@ -241,6 +242,7 @@ def decide_release(state, evidence, *, now_mono):
         start = state.setdefault("rescue_started", now_mono)
         return now_mono >= start + RESULT_RESCUE_HARD_S and now_mono >= state.get("takeover_until", 0)
     state["guard_state"] = "idle"
+    state.pop("sync_fail_count", None)
     for key in ("guard_reason", "rescue_started", "takeover_until"):
         state.pop(key, None)
     start = state.setdefault("idle_since", now_mono)
@@ -452,12 +454,14 @@ def update_control(root, request, now):
             action = request["drive_action"]
             if action == "failed":
                 state["drive_error"] = True
-                if request.get("guard_reason") == "drive_auth_expired":
-                    state["guard_reason"] = "drive_auth_expired"
+                state["sync_fail_count"] = state.get("sync_fail_count", 0) + 1
+                if request.get("guard_reason") in ("drive_auth_expired", "missing_target"):
+                    state["guard_reason"] = request["guard_reason"]
             elif action == "checkpointed":
                 state.pop("drive_error", None)
+                state.pop("sync_fail_count", None)
                 state.pop("progress_until", None)
-                if state.get("guard_reason") == "drive_auth_expired":
+                if state.get("guard_reason") in ("drive_auth_expired", "missing_target"):
                     state.pop("guard_reason", None)
                 state["drive_stage"] = "running" if state.get("compute_state") == "running" else "finalizing"
             elif action == "accept":
@@ -526,7 +530,7 @@ def guard_loop(root):
 
 
 def _bind(state, payload, now):
-    for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares", "autonomous_timeout", "drive_error", "drive_stage", "delivery_accepted", "progress_until"):
+    for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares", "autonomous_timeout", "drive_error", "sync_fail_count", "drive_stage", "delivery_accepted", "progress_until"):
         state.pop(key, None)
     state.update(sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
                  lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",
