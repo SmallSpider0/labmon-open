@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from labmon import agent as AG, colabpool as CLP, projects as PJ, serve, store as DB, users as U, waits
-from labmon import colab_drive as CD, colab_drive_sync as DS, colab_vm_guard as G, workerctl
+from labmon import colab_drive as CD, colab_drive_sync as DS, colab_vm_guard as G, colab_relay as CR, workerctl
 from labmon.colab_pool import budgets, drive_plan as DP, guard, leases, model, queue, sessions, sync
 from tests.sizes import SmallTest, MediumTest
 from tests.test_colab_drive import FakeDriveState, _make_drive_opener
@@ -46,6 +46,12 @@ class SyncContract(SmallTest):
             (Path(td) / ".sync_token").touch()
             reader = type("读取器", (), dict(ckpt_dir=td))()
             self.assertEqual(G.delivery(dict(sync_mode="off"), reader), "not_required")
+
+    def test_failed_control_disables_replay(self):
+        with patch.object(CR, "exec_source_with_env") as execute:
+            for action, entry in (("failed", ""), ("pushing_out", "guard_status")):
+                CR.exec_remote(None, "colab", "guard_status", dict(drive_action=action))
+                self.assertEqual(execute.call_args.kwargs["entry"], entry)
 
     def test_normal_then_rescue(self):
         state = dict(sync_mode="auto", guard_state="active")
@@ -1213,19 +1219,229 @@ class ManagedSession(MediumTest):
         self.end(7)
         self.assertEqual(self.actions, ["prepare", "push_ckpt", "push_ckpt", "push_out"])
 
-    def test_sync_error_reason(self):
+    def work(self, stage="finalizing"):
         from contextlib import nullcontext
         self.host.reconciled = True
-        job = dict(self.job, drive_stage="finalizing", deadline=time.monotonic()+60)
+        job = dict(self.job, drive_stage=stage, deadline=time.monotonic()+60)
         self.engine.current[self.name] = job
+        with patch("labmon.colab_cli.session_guard", return_value=nullcontext()):
+            self.engine._work(self.name, job)
+        self.assertGreater(self.engine.retry[self.name][0], 0)
+
+    def report_delivery(self, now, rescuing=False, reason=None):
+        from labmon import labmon_agent
+        state = G.read_guard_state(self.guard)
+        reader = object.__new__(labmon_agent.EphemeralAgent)
+        reader.ckpt_dir, reader.instance_id, reader.interval, reader.sync_wait = str(self.ckpt), "vm", 1, 0
+        result = G.delivery(state, reader)
+        self.assertFalse(G.decide_release(state, ("ended", result), now_mono=now))
+        G.publish_guard_state(self.guard, state)
+        card = dict(sync_mode="auto", state="busy")
+        guard.reconcile_guard_report_in_tx(card, G.guard_report(state, now), now=now)
+        self.assertEqual(bool(card.get("sync_failed")), rescuing)
+        self.assertEqual(card["guard_state"], "rescuing" if rescuing else "active")
+        self.assertEqual(card["drive_stage"], "rescuing" if rescuing else "finalizing")
+        if not rescuing:
+            self.assertEqual(card["result_state"], "pending")
+        self.assertEqual(guard.result_release_decision(card, now=now), "hold")
+        if reason:
+            self.assertEqual(card["guard_reason"], reason)
+            if reason == "drive_auth_expired":
+                self.assertTrue(guard.rescue_notice(card, now=now))
+            else:
+                self.assertIsNone(guard.rescue_notice(card, now=now))
+                self.assertTrue(guard.rescue_notice(card, now=now + guard.RESCUE_NOTIFY_GRACE_S))
+        return state
+
+    def check_final_failure(self, reason):
+        self.report_delivery(time.monotonic())
+        with patch.object(self.host, "_vm_status", wraps=self.status) as status:
+            self.work()
+        self.assertEqual(status.call_args.kwargs.get("drive_action"), "failed")
+        self.assertEqual(status.call_args.kwargs.get("guard_reason"), reason)
+        self.report_delivery(time.monotonic(), rescuing=True, reason=reason)
+
+    def test_identity_changed_stops_transfer_and_alerts(self):
+        self.launch()
+        with patch.object(CD, "drive_identity", return_value="other"), patch.object(DS, "run_action") as run:
+            self.check_final_failure("drive_auth_expired")
+            run.assert_not_called()
+
+    def test_invalid_checkpoint_token_enters_rescue(self):
+        self.launch()
+        (self.ckpt / ".sync_token").write_text("bad/token")
+        self.check_final_failure("result_unconfirmed")
+
+    def test_invalid_utf8_checkpoint_token_enters_rescue(self):
+        self.launch()
+        (self.ckpt / ".sync_token").write_bytes(b"one\xff")
+        self.check_final_failure("result_unconfirmed")
+
+    def test_probe_timeout_holds_without_failure(self):
+        self.launch()
+        with patch.object(self.host, "_vm_status", side_effect=CR.ProbeError("timeout", "transient")) as status:
+            self.work()
+            status.assert_called_once()
+            self.assertTrue(status.call_args.kwargs["inspect_drive"])
+        self.report_delivery(time.monotonic())
+
+    def test_session_timeout_and_revocation_during_report(self):
+        from contextlib import nullcontext
+        job = dict(self.job, drive_stage="finalizing", deadline=time.monotonic()+60)
+        self.host.reconciled = True
+        self.engine.current[self.name] = job
+        with patch("labmon.colab_cli.session_guard", side_effect=TimeoutError), patch.object(self.host, "_vm_status") as status:
+            self.engine._work(self.name, job)
+            status.assert_not_called()
+            self.assertEqual(self.engine.retry[self.name][0], 1)
+
+        def switch(*args, **kwargs):
+            if lock.call_count == 2:
+                self.engine.current[self.name] = dict(job, lease_gen=2)
+            return nullcontext()
+
+        error = DS.DriveSyncError("合成失败", kind="auth")
+        with patch("labmon.colab_cli.session_guard", side_effect=switch) as lock, patch.object(
+                self.host, "_vm_status") as status, patch.object(self.engine, "step", side_effect=error):
+            self.engine._work(self.name, job)
+            self.assertEqual(lock.call_count, 2)
+            status.assert_not_called()
+            self.assertNotIn(self.name, self.engine.retry)
+
+    def test_checkpoint_probe_interrupted(self):
+        self.launch()
+        (self.ckpt / ".sync_token").write_text("one")
+        def probe(*args, **kw):
+            if kw.get("drive_action") == "pushing_ckpt":
+                raise CR.ProbeError("timeout", "transient")
+            return self.status(*args, **kw)
+        with patch.object(self.host, "_vm_status", side_effect=probe):
+            self.work("running")
+        self.assertNotIn("drive_error", self.report_delivery(time.monotonic()))
+        (self.ckpt / ".seq").write_text("2")
+        self.end(0)
+
+    def test_sync_error_reason(self):
+        self.launch()
+        initial = G.read_guard_state(self.guard)
         for kind, reason in (("auth", "drive_auth_expired"), ("binding_conflict", "missing_target"),
-                             ("network", "result_unconfirmed"), ("rate_limit", "result_unconfirmed")):
+                             ("network", "result_unconfirmed"), ("rate_limit", None)):
+            G.publish_guard_state(self.guard, initial)
             error = DS.DriveSyncError("合成失败", kind=kind, status=403 if kind == "rate_limit" else None,
                                       retryable=kind == "rate_limit")
-            with patch("labmon.colab_cli.session_guard", return_value=nullcontext()), patch.object(
-                    self.engine, "step", side_effect=error), patch.object(self.host, "_vm_status") as status:
-                self.engine._work(self.name, job)
+            with patch.object(self.engine, "step", side_effect=error), patch.object(
+                    self.host, "_vm_status", wraps=self.status) as status:
+                self.work()
+                if reason is None:
+                    status.assert_not_called()
+                    continue
+                self.assertEqual(status.call_args.kwargs["drive_action"], "failed")
                 self.assertEqual(status.call_args.kwargs["guard_reason"], reason)
+                state = self.report_delivery(time.monotonic(), rescuing=True)
+                self.assertEqual(state["guard_reason"], reason)
+
+    def test_checkpoint_http_403_quota_and_rate_limit(self):
+        from urllib.error import HTTPError
+        from labmon import colab_auto_sync as auto
+
+        self.launch()
+        (self.ckpt / ".sync_token").write_text("one")
+        (self.ckpt / ".seq").write_text("2")
+        load = DS._load_remote_manifest
+
+        def reject(req, **kwargs):
+            body = json.dumps({"error": {"errors": [{"reason": reason}]}}).encode()
+            raise HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(body))
+
+        def manifest(client, folder):
+            client.sleep = delays.append
+            with patch.object(client.opener, "open", side_effect=reject):
+                return load(client, folder)
+
+        for reason, kind, retryable in (("userRateLimitExceeded", "rate_limit", True),
+                                        ("storageQuotaExceeded", "other", False)):
+            delays = []
+            with self.subTest(reason=reason), patch.object(DS, "_load_remote_manifest", manifest), patch.object(
+                    auto, "_failure_reason", wraps=auto._failure_reason) as failure:
+                self.work("running")
+                error, = failure.call_args.args
+                self.assertEqual((error.status, error.kind, error.retryable), (403, kind, retryable))
+                self.assertEqual(bool(delays), retryable)
+                doc = json.loads((self.ckpt / DS.SYNC_STATE_FILE).read_text())
+                self.assertEqual(doc["ckpt_err_kind"], kind)
+                self.assertIs(doc["ckpt_err_retryable"], retryable)
+                self.assertIs(doc["err_retryable"], retryable)
+                expected = None if retryable else "drive_auth_expired"
+                self.assertEqual(auto._failure_reason(error), expected)
+                self.report_delivery(time.monotonic(), rescuing=not retryable, reason=expected)
+
+    def test_retryable_checkpoint_state_and_old_error(self):
+        self.launch()
+        (self.ckpt / ".sync_token").write_text("one")
+        (self.ckpt / ".seq").write_text("2")
+        error = DS.DriveSyncError("合成失败", kind="network", retryable=True)
+        with patch.object(DS, "_load_remote_manifest", side_effect=error):
+            self.work("running")
+        path = self.ckpt / DS.SYNC_STATE_FILE
+        doc = json.loads(path.read_text())
+        self.assertEqual(doc["ckpt_err_kind"], "network")
+        self.assertTrue(doc["ckpt_err_retryable"])
+        self.report_delivery(100)
+        self.report_delivery(279)
+        self.report_delivery(280, rescuing=True)
+        doc.pop("err_retryable")
+        doc.pop("ckpt_err_retryable")
+        path.write_text(json.dumps(doc))
+        G.publish_guard_state(self.guard, dict(self.job, sync_mode="auto", ckpt_dir=str(self.ckpt)))
+        self.report_delivery(100, rescuing=True)
+
+    def test_fatal_checkpoint_blocks_retryable_output(self):
+        self.launch()
+        path = self.ckpt / DS.SYNC_STATE_FILE
+        ids = dict(run_id="vm", attempt_id=self.job["attempt_id"])
+        DS.write_sync_state(path, stage="error", err_kind="io", ckpt_err_kind="io", err_retryable=False, **ids)
+        DS.write_sync_state(path, stage="error", err_kind="network", err_retryable=True, **ids)
+        doc = json.loads(path.read_text())
+        self.assertTrue(doc["err_retryable"])
+        self.assertFalse(doc["ckpt_err_retryable"])
+        self.assertEqual(doc["ckpt_err_kind"], "io")
+        self.report_delivery(100, rescuing=True)
+
+    def test_retry_then_accept_and_rebind(self):
+        self.launch()
+        now = time.monotonic()
+        self.report_delivery(now)
+        self.assertTrue(G.update_control(self.guard, dict(self.job, drive_action="pushing_out"), now))
+        path = self.ckpt / DS.SYNC_STATE_FILE
+        DS.write_sync_state(path, stage="error", err_kind="network", err_retryable=True,
+                            run_id="vm", attempt_id=self.job["attempt_id"])
+        self.report_delivery(now + 1)
+        self.end(0)
+        doc = json.loads(path.read_text())
+        self.assertEqual(doc["err_kind"], "")
+        self.assertNotIn("err_retryable", doc)
+        state = G.read_guard_state(self.guard)
+        self.assertEqual(state["delivery_accepted"], doc["final_gen"])
+        G.decide_release(state, ("ended", "confirmed"), now_mono=now + 2)
+        self.assertNotIn("progress_until", state)
+        G._bind(state, dict(state, attempt_id="att-2", lease_gen=2), now + 3)
+        self.assertNotIn("delivery_accepted", state)
+        self.assertNotIn("rescue_started", state)
+        self.assertNotIn("drive_error", state)
+
+    def test_output_retry_budget_and_cutoff(self):
+        self.launch()
+        self.report_delivery(100)
+        request = dict(self.job, drive_action="pushing_out")
+        for now in (110, 260, 469, 470, 1599):
+            self.assertTrue(G.update_control(self.guard, request, now))
+            DS.write_sync_state(self.ckpt / DS.SYNC_STATE_FILE, stage="error", err_kind="network",
+                                err_retryable=True, run_id="vm", attempt_id=self.job["attempt_id"])
+            state = self.report_delivery(now, rescuing=now >= 470)
+            self.assertEqual(state["progress_until"], 470)
+            self.assertEqual(state["rescue_started"], 100)
+        self.assertFalse(G.update_control(self.guard, request, 1900))
+        self.assertTrue(G.decide_release(state, ("ended", "pending"), now_mono=1900))
 
     def test_cancel_during_prepare_work(self):
         from contextlib import nullcontext

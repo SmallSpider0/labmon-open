@@ -105,6 +105,10 @@ def guard_report(state, now):
     return out
 
 
+def _delivery_failed(state):
+    return state.get("drive_error") or state.get("guard_reason") in ("drive_auth_expired", "missing_target")
+
+
 def delivery(state, reader):
     """借用原 Agent 零等待的交付判断；同代已确认或发现标记后即使文件丢失也不能降级。"""
     if state.get("sync_mode") == "off":
@@ -112,19 +116,28 @@ def delivery(state, reader):
     if state.get("result_state") == "confirmed":
         return "confirmed"
     ckpt = Path(reader.ckpt_dir)
-    required = state.get("require_drive_sync") or any((ckpt / f).exists() for f in (".sync_state.json", ".sync_token"))
+    required = state.get("sync_mode") == "auto" or state.get("require_drive_sync") or any((ckpt / f).exists() for f in (".sync_state.json", ".sync_token"))
     if not required:
         return "not_required"
     state["require_drive_sync"] = True
     ds = reader._read_drive_sync_state() or {}
-    if ds.get("stage") == "error" or ds.get("ckpt_err_kind"):
+    error = ds.get("stage") == "error"
+    if error or ds.get("ckpt_err_kind"):
+        if state.get("sync_mode") == "auto" and (
+                ds.get("attempt_id") not in (None, state["attempt_id"]) or ds.get("run_id") not in (None, state.get("instance_id"))):
+            return "pending"
+        if (state.get("sync_mode") == "auto" and not _delivery_failed(state)
+                and (not error or ds.get("err_retryable") is True)
+                and (not ds.get("ckpt_err_kind") or ds.get("ckpt_err_retryable") is True)):
+            state["drive_stage"] = "finalizing"
+            return "pending"
         return "failed"
     if len({ds.get(k) or "" for k in ("observed_token", "committed_token", "final_token")}) != 1:
         return "pending"
     ok, _ = reader._wait_drive_sync_converged(state["attempt_id"], strict_aid=True)
     if state.get("sync_mode") == "auto":
         if not ok or not ds.get("final_gen") or not state.get("delivery_accepted"):
-            return "failed" if state.get("drive_error") else "pending"
+            return "failed" if _delivery_failed(state) else "pending"
         if state["delivery_accepted"] != ds["final_gen"]:
             return "pending"
     return "confirmed" if ok else "pending"
@@ -137,7 +150,7 @@ def drive_status(state):
     ckpt = Path(state["ckpt_dir"])
     result = {"sync_mode": "auto", "drive_stage": state.get("drive_stage", "running")}
     try:
-        with (ckpt / ".sync_token").open(encoding="utf-8") as stream:
+        with (ckpt / ".sync_token").open(encoding="utf-8", errors="replace") as stream:
             result["observed_token"] = stream.read(129).strip()
     except FileNotFoundError:
         result["observed_token"] = ""
@@ -215,6 +228,12 @@ def inspect_attempt(state):
     return "ended", state["result_state"] if cleaned else delivery(state, reader)
 
 
+def _waiting_delivery(state, now):
+    start = state.setdefault("rescue_started", now)
+    return (not _delivery_failed(state) and state.get("guard_state") != "rescuing"
+            and now < min(start + RESULT_RESCUE_S, state.get("progress_until", start + 180)))
+
+
 def decide_release(state, evidence, *, now_mono):
     compute, result = evidence
     if state.get("result_state") == "confirmed":
@@ -228,9 +247,7 @@ def decide_release(state, evidence, *, now_mono):
             state["drive_stage"] = "confirmed"
         else:
             start = state.setdefault("rescue_started", now_mono)
-            if (result == "pending" and not state.get("drive_error")
-                    and state.get("guard_state") != "rescuing"
-                    and now_mono < min(start + RESULT_RESCUE_S, state.get("progress_until", start+180))):
+            if result == "pending" and _waiting_delivery(state, now_mono):
                 state["guard_state"] = "active"
                 if state.get("drive_stage") not in ("pushing_ckpt", "pushing_out"):
                     state["drive_stage"] = "finalizing"
@@ -243,7 +260,7 @@ def decide_release(state, evidence, *, now_mono):
         return now_mono >= start + RESULT_RESCUE_HARD_S and now_mono >= state.get("takeover_until", 0)
     state["guard_state"] = "idle"
     state.pop("sync_fail_count", None)
-    for key in ("guard_reason", "rescue_started", "takeover_until"):
+    for key in ("guard_reason", "rescue_started", "takeover_until", "progress_until", "progress_action", "drive_error"):
         state.pop(key, None)
     start = state.setdefault("idle_since", now_mono)
     return now_mono >= max(start + state["idle_release_s"] + 120, state.get("prepare_until", 0))
@@ -460,7 +477,6 @@ def update_control(root, request, now):
             elif action == "checkpointed":
                 state.pop("drive_error", None)
                 state.pop("sync_fail_count", None)
-                state.pop("progress_until", None)
                 if state.get("guard_reason") in ("drive_auth_expired", "missing_target"):
                     state.pop("guard_reason", None)
                 state["drive_stage"] = "running" if state.get("compute_state") == "running" else "finalizing"
@@ -477,7 +493,15 @@ def update_control(root, request, now):
             elif action in ("pushing_ckpt", "pushing_out"):
                 if action == "pushing_out" and state.get("compute_state") != "ended":
                     return False
-                state.update(drive_stage=action, progress_until=now+360)
+                # 退出后只认首次上传和断点转最终产物。重试、断点回执均不能续期。
+                if state.get("compute_state") != "ended":
+                    state["drive_stage"] = action
+                elif _waiting_delivery(state, now):
+                    state["drive_stage"] = action
+                    advancing = action == "pushing_out" and state.get("progress_action") == "pushing_ckpt"
+                    if "progress_until" not in state or advancing:
+                        until = min(now + 360, state["rescue_started"] + RESULT_RESCUE_S)
+                        state.update(progress_action=action, progress_until=until)
             else:
                 return False
         elif request.get("limit"):
@@ -530,7 +554,8 @@ def guard_loop(root):
 
 
 def _bind(state, payload, now):
-    for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares", "autonomous_timeout", "drive_error", "sync_fail_count", "drive_stage", "delivery_accepted", "progress_until"):
+    for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares", "autonomous_timeout",
+                "drive_error", "sync_fail_count", "drive_stage", "delivery_accepted", "progress_until", "progress_action"):
         state.pop(key, None)
     state.update(workspace_protocol=1, sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
                  lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",

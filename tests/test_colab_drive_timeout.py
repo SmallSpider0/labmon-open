@@ -127,6 +127,19 @@ class DriveBudget(SmallTest):
         self.enterContext(patch.object(CD.EP, "find_colab_bin", return_value="colab"))
         return engine, job
 
+    def test_remote_error_preserves_retryable_and_status(self):
+        engine, job = self.engine(self.fail)
+        error = DS.DriveSyncError("合成限流", kind="rate_limit", retryable=True, status=403)
+        out = io.StringIO()
+        with patch.object(DS, "run_action", side_effect=error), patch("sys.stdin", io.StringIO("{}")), redirect_stdout(out):
+            self.assertEqual(DS.main(), 1)
+        replies = [dict(ok=True, need_script=False), json.loads(out.getvalue())]
+        with patch.object(CR, "exec_source_with_env", side_effect=replies), self.assertRaises(DS.DriveSyncError) as caught:
+            engine._transfer(job, "prepare")
+        self.assertTrue(caught.exception.retryable)
+        self.assertEqual(caught.exception.status, 403)
+        self.assertIsNone(auto._failure_reason(caught.exception))
+
     def test_revoked_during_probe_never_uploads(self):
         for missing in (True, False):
             def revoke(*args, **kwargs):

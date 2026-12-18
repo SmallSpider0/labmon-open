@@ -1220,7 +1220,7 @@ def run_remote_drive_action(
             if probe.get("need_script"):
                 script_zb64 = base64.b64encode(zlib.compress(script_bytes, 9)).decode("ascii")
             elif not probe.get("ok"):
-                raise CDS.DriveSyncError("同步脚本探测失败", kind="other")
+                raise CR.ProbeError("同步脚本探测失败", "transient")
 
         def build_source(env_path):
             # 为 VM 回收子进程和 CLI 取回结果留出时间。跨机器只传剩余秒数。
@@ -1247,7 +1247,8 @@ def run_remote_drive_action(
                 continue
             if not res.get("ok"):
                 err_msg = auth_provider.redact(str(res.get("error") or "远端 Drive 同步失败"))
-                raise CDS.DriveSyncError(err_msg, kind=str(res.get("kind") or "other"))
+                raise CDS.DriveSyncError(err_msg, kind=str(res.get("kind") or "other"),
+                                         retryable=res.get("retryable") is True, status=res.get("status"))
             return res
         raise CDS.DriveSyncError("懒下发 drive_sync.py 后仍未完成执行", kind="other")
 
