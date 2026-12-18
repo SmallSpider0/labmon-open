@@ -157,6 +157,7 @@ class HostDisplayFields(_HostTraits, total=False):
     """允许投影的快照字段，任务、借用与状态等复合字段仍须由 users._clean_host 裁剪。"""
     host_kind: str
     shared_count: int
+    shared_board: dict
     pool_id: str
     pool_label: str
     pool_exclusive: bool
@@ -951,6 +952,11 @@ def _check_gpu_idle_tight(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
 
 
 FEATURE_NEEDS: dict[str, FeatureSpec] = {
+    "shared_board": FeatureSpec(
+        "共享主机看板", "在算力池页汇总多人共享的独立主机",
+        lambda c, _rt: (True, "") if c.home[0] == "local" and c.tenancy in ("public", "owner_shared")
+        and not c.pool else (False, "仅适用于公共或已共享的独立主机"),
+    ),
     "platform_fault": FeatureSpec(
         "平台故障待修",
         "记录 SCM 主机的故障待修状态，暂停普通掉线提醒",

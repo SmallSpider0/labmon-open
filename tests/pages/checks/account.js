@@ -91,12 +91,14 @@ module.exports = function register(ctx) {
     ok(!rt[1].includes("看板上没有的项目"), "排在他人后面的本人任务 rankTip 不应把他人项目标成看板上没有的项目：" + rt[1]);
     has(rt[1], "前面的 proj-b 所属人员近期用得更少（0.5 < 1.0 卡·时）");
     has(rt[1], "（权重 1）", "本人项目元数据可见时仍显示准确权重");
-    // 名下无任何调度项目的普通用户：总览页与算力池页均隐藏调度卡
+    // 无项目成员仍可查看本池的只读人员表
     const U0 = accCtx({...JSON.parse(JSON.stringify(OVU)), projects: [], sched: {...OVU.sched, projects: [], people_n: 2}}, {...OWNER_ME, own: []});
     ok(run(U0, "schedCard()") === "", "无项目的普通用户应隐藏调度卡");
     ok(!page(U0, "#/").includes("schtbl"), "无项目普通用户总览页不应渲染调度表");
     const UP0 = accCtx({...JSON.parse(JSON.stringify(OVUP)), projects: [], sched: {...OVUP.sched, projects: [], people_n: 2}}, {...OWNER_ME, own: [], pools: ["pool"], pool_member: true});
-    ok(!page(UP0, "#/pool").includes("schtbl"), "无项目普通用户算力池页不应渲染调度表");
+    const memberTable = page(UP0, "#/pool").split('<table class="schtbl">')[1]?.split("</table>")[0];
+    has(memberTable, "本池累计用量");
+    ok(!/data-sch-grp|>操作<|class="sch-tog/.test(memberTable), "无项目成员仅可查看按人汇总");
     const paused = by => run(U, `(() => { const x = D.sched.projects[0], p0 = x.paused; x.paused = {until: null, hosts: null, by: ${JSON.stringify(by)}};
       const r = schedCard() + projSchedSec(D.projects[0]); x.paused = p0; return r; })()`);
     const theirs = paused(null), mine = paused("AMY");

@@ -3936,18 +3936,26 @@ def view_disk(who: Ident, snap: dict | None, acc: Access | None = None, *, lite:
     return d
 
 
-def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None = None) -> dict | None:
+def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None = None, *,
+                     range_key: str | None = None) -> dict | None:
     """单机 24h 资源曲线按需投影（GET /api/host/<id>/series.json，#528）：
     与 users.view() 共享 _view_scope 可见主机判定，不可见或不存在统一返回 None（路由层回 404 防枚举）。"""
     if not snap or not hid:
         return None
-    _, vis_hosts, _, _, _ = _view_scope(who, snap, acc)
+    own, vis_hosts, _, _, hidden = _view_scope(who, snap, acc)
     shid = str(hid)
     if shid not in vis_hosts:
         return None
     h = next((x for x in snap.get("hosts") or [] if isinstance(x, dict) and str(x.get("id")) == shid), None)
     if h is None:
         return None
+    if range_key is not None:
+        from . import pool as PO
+        if shid in hidden or not h.get("shared_board") or range_key not in PO.POOL_SERIES_RANGES:
+            return None
+        admin = who.role == "admin" and shid in _admin_detail_hosts(who, snap, {shid})
+        res = PO.resource_series(shid, snap, [shid], range_key, admin, own, {})
+        return _attach_series_person_colors(snap, res)
     ser = h.get("series")
     return {"id": shid, "series": list(ser) if isinstance(ser, list) else [], "generated": snap.get("generated")}
 

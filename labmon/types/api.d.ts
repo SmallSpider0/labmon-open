@@ -23,6 +23,7 @@ interface HostDisplay {
   pool_id?: string | null;
   pool_label?: string | null;
   all_users?: boolean;
+  shared_board?: PoolItem["hosts"][number] & Partial<Omit<PoolItem, "online" | "hosts">>;
   weight_pool?: string | null;
   weight_pool_label?: string | null;
   member_weights?: Readonly<Record<string, number>>;
@@ -73,7 +74,16 @@ export interface HostEntry extends HostDisplay {
   } | null;
 }
 
-export interface PoolNamedUserStat {
+interface PoolMemberUsage {
+  gpu_h?: number;
+  cpu_h?: number;
+  avg_wait_s?: number | null;
+  cuse_sum?: number;
+  used_pct?: number;
+  deserved_pct?: number;
+}
+
+export interface PoolNamedUserStat extends PoolMemberUsage {
   self?: boolean;
   anon?: false;
   user: string;
@@ -90,7 +100,7 @@ export interface PoolNamedUserStat {
   crank?: number | null;
 }
 
-export type PoolUserStat = PoolNamedUserStat | {
+export type PoolUserStat = PoolNamedUserStat | PoolMemberUsage & {
   other: true;
   name: string;
   gpus: number;

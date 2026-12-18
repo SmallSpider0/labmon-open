@@ -17,6 +17,53 @@ function checkAutoOpsCss(ok, has, fs, path) {
 module.exports = function register(ctx) {
   const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, clickOn, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O, J} = ctx;
 
+  t("overview", "算力池双标签、一键定位、成员按池只读与独立机队列", () => {
+    const snap = structuredClone(OVUP);
+    const p = snap.pool.pools[0];
+    const base = {active: true, gpus: 1, running: 1, queued: 2, weight: 1, cuse_sum: 10, deserved_pct: 50};
+    p.crank_n = 2;
+    p.user_stats = [{...base, name: "甲", self: true, user: "amy", crank: 1, puse: 3, used_pct: 30},
+      {...base, name: "乙", other: true, crank: 2, puse: 7, used_pct: 70, gpu_h: 33, cpu_h: 77, avg_wait_s: 120}];
+    snap.pool.pools.push({...structuredClone(p), id: "east", label: "东池", host_id: "pool:east"});
+    const host = id => ({id, label: "共享" + id, worker_up: true, caps: {tenancy: "public", source: "hosts", link: "ssh", home: ["local", id]},
+      shared_board: {id, online: true, gpus: 1, running: 1, queued: 1, free_gpus: 0, alloc_24h: 75, alloc_24h_cov: 4000, util_24h: 32, util_24h_cov: 4000},
+      status: {info: {gpus: [{uuid: "G", i: 0, name: "A100", total: 40960, used: 1024}]},
+        running: [{other: true, person: "乙", gpus: ["G"], t0: NOW - 500}],
+        waiting: [{other: true, person: "丙", kind: "queue", gpu_n: 1, state: "wait", since: NOW - 600}]}});
+    snap.hosts.push(host("ha"), host("hb"), {...host("hc"), pool_id: "east"});
+    const C = accCtx(snap, {...OWNER_ME, pools: ["pool"], admin: false});
+    const pools = page(C, "#/pool");
+    clean(pools, "只读公平份额表");
+    has(pools, '共有池<span class="ct">2'); has(pools, '共享主机<span class="ct">2');
+    has(pools, 'data-pool-jump="board-east"'); has(pools, 'id="board-east"');
+    const tables = pools.split('<table class="schtbl">').slice(1).map(x => x.split("</table>")[0]);
+    ok(tables.length === 2, "每池各有一张只读表");
+    for (const table of tables) {
+      has(table, "本池累计用量"); has(table, ">#2<"); has(table, "70%"); has(table, "/ 50%");
+      has(table, "33"); has(table, "卡·时"); has(table, "77"); has(table, "核·时");
+      ok(!/data-sch-grp|sch-tog|sch-act|>操作<|#\/p\//.test(table), "只有按人汇总");
+    }
+    const shared = page(C, "#/pool/shared");
+    clean(shared, "共享主机看板");
+    has(shared, 'href="#/pool/shared" aria-current="page"'); has(shared, 'class="pool-multi-bar sm num"');
+    has(shared, 'data-pool-jump="board-host:hb"'); has(shared, 'id="board-host:hb"');
+    has(shared, "独立共享"); has(shared, "主机详情 →"); has(shared, "pool-load-"); has(shared, "近 24h 占卡");
+    has(shared, 'data-ph-range="7d"'); has(shared, 'class="jobtbl'); has(shared, 'class="waittbl');
+    ok(!shared.includes("sch-pp") && !shared.includes("共享hc"));
+    let jumped = null;
+    el(C, "board-host:hb").scrollIntoView = opts => { jumped = opts.behavior; };
+    clickOn(C, "[data-pool-jump]", {poolJump: "board-host:hb"});
+    ok(jumped === "smooth", "共享主机按钮平滑跳转到对应卡片");
+    clickOn(C, "[data-ph-range]", {pid: "host:hb", phRange: "7d"});
+    ok(run(C, 'poolHistState("host:hb").range === "7d" && poolHistState("host:ha").range === "24h"'));
+    has(page(C, "#/pool"), 'href="#/pool" aria-current="page"');
+    ok(!page(accCtx(OVUP, OWNER_ME), "#/pool").includes('href="#/pool/shared"'));
+    const only = accCtx({...snap, pool: null, hosts: [host("ha")]}, {...OWNER_ME, pools: [], admin: false});
+    const single = page(only, "#/pool");
+    has(el(only, "side").innerHTML, 'href="#/pool"'); has(single, "独立共享");
+    ok(!single.includes("pool-multi-bar"));
+  });
+
   t("overview", "待修服务器在卡片和提醒栏显示灰态，标记操作限内网管理员", () => {
     const C = accCtx(OV, ADMIN_ME, "#/hosts/scm/srv/srv-e");
     const h = page(C, "#/hosts/scm");
@@ -742,6 +789,7 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 0));
     const drwNew = el(A, "drwp").innerHTML;
     clean(drwNew, "#240 新建算力池抽屉");
+    has(drwNew, "只在同一台物理机运行，不跨机拼卡");
     ok(!/<select\b/i.test(drwNew), "新建/编辑算力池抽屉绝不使用 <select>");
     has(drwNew, 'class="seg form-seg"');
     has(drwNew, 'role="radiogroup"'); has(drwNew, "独占模式"); has(drwNew, "开放模式");
@@ -822,6 +870,7 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 0));
     const drwEdit = el(A, "drwp").innerHTML;
     clean(drwEdit, "#240 编辑算力池抽屉");
+    has(drwEdit, "只在同一台物理机运行，不跨机拼卡");
     ok(!/<select\b/i.test(drwEdit), "编辑抽屉也不使用 <select>");
     ok(/data-plf="id"[^>]*readonly/.test(drwEdit), "编辑态池 ID 必须只读");
     // 有未完成清单的池即使取消勾选原机，仍锁定原共享域防止误切到异域

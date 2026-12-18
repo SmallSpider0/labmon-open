@@ -2743,7 +2743,9 @@ module.exports = function register(ctx) {
     // 验证算力池页他人缺 crank/puse 不回退本人 crank/puse
     const poolHtml = page(U, "#/pool");
     clean(poolHtml, "#1187 普通用户算力池实名缺项");
-    const bobRow = (poolHtml.split('<div class="pm-row').find(x => x.includes(">Bob<")) || "");
+    const bobRow = (poolHtml.split('<div class="pm-row').find(x => x.includes(">Bob<")) || "").split("</div></div>")[0];
+    const bobFair = poolHtml.split('<tr class="sch-pp"').slice(1).map(x => x.split("</tr>")[0]).find(x => x.includes(">Bob<"));
+    ok(bobFair && !bobFair.includes("#2") && !bobFair.includes("12.0"), "成员表缺少竞争账时不得回退本人");
     has(bobRow, ">Bob<");
     has(bobRow, 'pm-rk" data-tip="暂无本池竞争顺位">—</span>', "他人缺失 crank 时应显示 —，严禁回退本人顺位 #2：" + bobRow);
     ok(!bobRow.includes("#2") && !bobRow.includes("12.0"), "他人缺失 crank/puse 绝不得回退本人顺位或用量：" + bobRow);

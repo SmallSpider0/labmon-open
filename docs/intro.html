@@ -759,9 +759,10 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
   <figure class="guide">
     <h3>算力池 <code>#/pool</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="顶部即时负载灯、近 24 小时占卡与算力、卡位总览条，中间宽屏左右双栏：左栏为成员实时用量、竞争顺位与三行紧凑水位，右栏默认展示按物理卡封顶的24小时和7天成员占用堆叠图（可点图例独看单人）与四维历史曲线，底部为默认折叠的每卡明细与公平份额调度表">
-      <text class="pin" x="16" y="21">①</text><circle cx="43" cy="16" r="4" fill="var(--run)"/><text x="52" y="20">可立跑　近24h 占卡 96% · 算力 68%</text>
-      <rect class="band" x="16" y="27" width="298" height="7" rx="3.5"/><rect class="f-run" x="16" y="27" width="126" height="7" rx="3.5"/><rect class="f-oth" x="142" y="27" width="54" height="7" rx="3.5"/><rect class="f-lab2" x="196" y="27" width="84" height="7" rx="3.5"/>
+    <svg viewBox="0 0 328 164" role="img" aria-label="共有池与共享主机按类型切换。点名称跳到对应看板，查看负载、历史曲线、排队和本池成员份额。">
+      <text class="pin" x="16" y="16">①</text><text class="t" x="40" y="16">共有池 2</text><text class="s" x="126" y="16">共享主机 3</text>
+      <path class="fit" d="M38 20h65"/><text class="s" x="220" y="16">东池　西池</text>
+      <circle cx="22" cy="32" r="4" fill="var(--run)"/><text class="s" x="34" y="36">东池　可立跑 2/4 卡　占卡 96% · 算力 68%</text>
       <rect class="node" x="16" y="42" width="154" height="70" rx="5"/>
       <text class="pin" x="24" y="57">②</text><text x="42" y="56">成员顺位与水位</text>
       <rect class="band" x="26" y="65" width="134" height="7" rx="3"/><rect class="f-run2" x="26" y="65" width="82" height="7" rx="3"/><path class="cut" d="M96 62v13"/>
@@ -772,13 +773,14 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
       <path class="shade" d="M188 100V88l24 -12 22 7 24 -16 24 8 22 -11v36Z"/><path class="fit" d="M188 88l24 -12 22 7 24 -16 24 8 22 -11"/>
       <path class="cut" d="M188 63H304"/><text class="s" x="188" y="109">成员占卡 · 最多 4 卡</text>
       <rect class="f-oth2" x="16" y="120" width="298" height="34" rx="6"/>
-      <text class="pin" x="24" y="141">④</text><text x="44" y="140">排队 · 每卡明细 ▸ · 公平份额调度表</text>
+      <text class="pin" x="24" y="134">④</text><text class="s" x="44" y="134">公平份额　已用 / 应得　　 本池累计用量</text>
+      <text class="s" x="44" y="148">甲 第1位　30% / 50%　　 12 卡·时 / 48 核·时</text>
     </svg>
     <figcaption><ol>
-      <li>池名旁看即时负载灯，右侧近 24 小时占卡与算力都不计纯保活。</li>
-      <li>左栏看可用算力、成员顺位与显存/CPU/内存紧凑水位条。</li>
-      <li>右栏按物理卡分摊拼卡、让卡即停计。点图例独看单人，或切四维曲线。</li>
-      <li>每卡明细默认折叠按池记忆，下方直达公平份额调度表。</li>
+      <li>切换共有池与共享主机，点名称跳到对应看板。</li>
+      <li>左侧看成员用量、显存、CPU 和内存。共享主机还显示本地盘。</li>
+      <li>右侧切换近一天或七天的占用和利用率，点图例独看一人。</li>
+      <li>下方看排队。同池成员可查看各人的份额、平均等待与本池累计用量。</li>
     </ol></figcaption>
   </figure>
 
@@ -1502,7 +1504,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- 共有型算力池 -->
   <div class="algo" id="a-pool">
     <h3>共有型算力池：多池与共享队列</h3>
-    <p class="prose">把清单交给 <code>pool</code> 或 <code>pool:&lt;id&gt;</code>，由池内主机逐行认领。独占池只接受池入口，开放池也允许直投单机。</p>
+    <p class="prose">把清单交给 <code>pool</code> 或 <code>pool:&lt;id&gt;</code>，由池内主机逐行认领。独占池只接受池入口，开放池也允许直投单机。单条多卡任务只在一台物理机运行，不跨机拼卡。</p>
     <details><summary>入池、排空和异常如何处理？</summary><div class="in">
       <ul>
         <li>同盘常驻主机才能入池，一台最多加入一个池。内网管理员可登记常驻，移出池且空闲后可「撤回常驻」。</li>

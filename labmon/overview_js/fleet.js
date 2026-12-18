@@ -1160,8 +1160,11 @@ function hostsTabs(tab) {
     tabs.push(["scm", "平台服务器", scmN !== "" ? `<span class="ct${flWarn ? " bad" : ""}">${scmN}</span>` : ""]);
   }
   tabs.push(["custom", "独立主机", `<span class="ct">${customN}</span>`]);
-  return `<nav class="ftabs" aria-label="主机类型">${tabs.map(([k, n, c]) =>
-    `<a class="ftab${k === tab ? " on" : ""}" href="#/hosts${k === "all" ? "" : "/" + k}"${k === tab ? ' aria-current="page"' : ""}>${n}${c}</a>`
+  return resourceTabs("主机类型", "#/hosts", tab, tabs);
+}
+function resourceTabs(label, base, tab, tabs) {
+  return `<nav class="ftabs" aria-label="${label}">${tabs.map(([k, n, c]) =>
+    `<a class="ftab${k === tab ? " on" : ""}" href="${base}${k === "all" ? "" : "/" + k}"${k === tab ? ' aria-current="page"' : ""}>${n}${c}</a>`
   ).join("")}</nav>`;
 }
 // 「主机 → 全部」（#/hosts，#775/#780）：统一列出当前用户可见的全部已接入主机，点卡片就地展开统一主机详情抽屉
