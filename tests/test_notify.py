@@ -1554,7 +1554,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         # 2. 管理员静音 project_alert 后静默不发
         self.reqs.clear()
         S.set_user_push("boss1", {"mute": ["project_alert"]})
-        self.assertEqual(run_push(p1, [{"key": "wait_dup:p-boss1", "msg": "另一会话尝试挂 wait 被拦"}], 1120), ["另一会话尝试挂 wait 被拦"])
+        self.assertEqual(run_push(p1, [{"key": "disk_low:h2", "msg": "磁盘空间不足"}], 1120), ["磁盘空间不足"])
         self.assertEqual(self.reqs, [])
 
         # 3. 无主项目：推给所有未静音的管理员（boss1 静音不收，boss2 正常收）；恢复 boss1 且配置同端点时去重只发 1 条

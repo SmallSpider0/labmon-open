@@ -87,4 +87,3 @@
 - `skill_updated`：客户端与配套 skill 已更新。闭环顺序：① 先重挂 `labmon wait`；② **继续任何操作前按告警完整路径立即重读全部变更文件（尤其 `SKILL.md`「红线」节）**；③ 对照新规核对在跑与待提交清单。
 - `server_unreachable`：连看板持续失败 1 小时，通知用户并立即重挂 wait。
 - `server_back`：连接恢复，重挂 wait 后用 `labmon status` 与 `labmon check` 核对断网期间状态。
-- `wait_dup:…`：已有其他会话持有 wait；确需接管加 `--take`。

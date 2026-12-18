@@ -2,8 +2,8 @@
   "_comment": "pyright 零新增类型报错棘轮基线（Issue #1114）：按 (file, scope, rule, message) 多重集锁死存量，只降不升，禁止新增或跨作用域/换错误绕过；清理存量后可执行 python3.11 -I tools/type_gate.py pyright --update 刷新并核对 diff。",
   "pyright_version": "1.1.414",
   "config": "pyrightconfig.json",
-  "total_errors": 693,
-  "unique_fingerprints": 434,
+  "total_errors": 692,
+  "unique_fingerprints": 433,
   "files": {
     "labmon/backup.py": [
       {"scope": "pull", "rule": "reportArgumentType", "message": "Argument of type \"Any | None\" cannot be assigned to parameter \"t\" of type \"float\" in function \"fmt_time\"", "count": 1},
@@ -97,8 +97,7 @@
     ],
     "labmon/waits.py": [
       {"scope": "JobWatch.check", "rule": "reportArgumentType", "message": "Argument of type \"tuple[Literal['blocked', 'done', 'failed', 'missing', 'voided'], set[float | Any | int] | set[Unknown | Any | int] | set[float] | set[Unknown]]\" cannot be assigned to parameter \"value\" of type \"tuple[str, set[float]]\" in function \"__setitem__\"", "count": 1},
-      {"scope": "_overlay_worker_todo", "rule": "reportArgumentType", "message": "Argument of type \"float | None\" cannot be assigned to parameter \"x\" of type \"ConvertibleToFloat\" in function \"__new__\"", "count": 2},
-      {"scope": "dup_refused", "rule": "reportReturnType", "message": "Type \"Any | dict[Unknown, Unknown]\" is not assignable to return type \"_Refusal | None\"", "count": 1}
+      {"scope": "_overlay_worker_todo", "rule": "reportArgumentType", "message": "Argument of type \"float | None\" cannot be assigned to parameter \"x\" of type \"ConvertibleToFloat\" in function \"__new__\"", "count": 2}
     ],
     "labmon/worker/fit.py": [
       {"scope": "FitHost.card_lines", "rule": "reportOptionalOperand", "message": "Operator \"/\" not supported for \"None\"", "count": 2},
