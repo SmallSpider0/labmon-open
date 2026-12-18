@@ -497,7 +497,8 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
 
   const unnamed = isOwner ? Number(provInfo?.unnamed_session_count) || 0 : 0;
   let sessionHint = "";
-  if (isOwner && (providerStatus === "reconciling" || supplyAlert === "reconciling")) {
+  const reconciling = providerStatus === "reconciling" || supplyAlert === "reconciling";
+  if (isOwner && reconciling) {
     if (provInfo?.sessions_error) sessionHint = `会话列表查询失败：${String(provInfo.sessions_error).slice(0, 100)}。暂停新派单，查询成功后自动核对。`;
     else if (provInfo?.sessions_ambiguous) sessionHint = unnamed
       ? "检测到未命名会话（?），尚无法核实全部托管卡。暂停新派单，待旧会话结束或核实后自动恢复。"
@@ -532,7 +533,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   /** @type {string[]} */
   const extraParts = [];
   if (providerFrozen) extraParts.push("供给端离线超过 3 分钟已自动冻结新派单");
-  else if (providerStatus === "reconciling") extraParts.push(sessionHint || "供给端已重连，正在核对会话");
+  else if (reconciling) extraParts.push(sessionHint || "供给端已重连，正在核对会话");
   else if (providerStatus === "stale" && !isUnconfigured) extraParts.push("供给端连接短暂异常，已暂缓新派单");
   if (leaseFrozen) extraParts.push("主备切换同时冻结了自动申请");
 
@@ -614,7 +615,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   }
 
   // 5a. 恢复核对中
-  if (providerStatus === "reconciling" || supplyAlert === "reconciling") {
+  if (reconciling) {
     return mk({
       kind: "reconciling",
       level: "warn",
@@ -662,7 +663,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   }
 
   // 5d. 普通离线/未连入
-  if (!providerOnline) {
+  if (!providerOnline && providerStatus !== "online") {
     if (!isOwner && !isUnconfigured && hasExplicitStatus && providerStatus === "offline") {
       return mk({
         kind: "offline_member",
@@ -687,7 +688,7 @@ function colabSupplyMeta(pool, now = (D?.generated || Date.now() / 1000)) {
   }
 
   // 6. 正常在线
-  return mk({blocked: false});
+  return mk({});
 }
 
 /**
@@ -1161,7 +1162,7 @@ function colabGrabActions(t, ctx) {
   const tryReason = ctx.providerFrozen
     ? "供给端离线超过 3 分钟已自动冻结，恢复核对后自动解除"
     : (ctx.providerStatus === "reconciling" || ctx.providerReconciled === false
-      ? "本机供给端尚未完成启动核对"
+      ? (ctx.providerStatus === "online" ? "暂缓新申请" : "本机供给端尚未完成启动核对")
       : (ctx.providerStatus === "stale"
         ? "供给端连接短暂异常，已暂缓新申请"
         : (!ctx.providerOnline
@@ -1370,6 +1371,7 @@ function colabGrabNextInfo(gp, now, pool = null) {
       if (rlAt != null) {
         return {targetAt: rlAt, label: "限流冷却", text: colabGrabCountdownText("限流冷却", rlAt, now), kind: "rl"};
       }
+      if (provStatus === "online") return {targetAt: null, label: "等待中", text: "稍后自动申请", kind: "waiting"};
       return {targetAt: null, label: "等待供给端", text: "本机供给端未连入，连入后自动申请", kind: "offline"};
     }
     const hasExplicitNextCheck = typeof gp.next_check_at === "number" && Number.isFinite(gp.next_check_at);

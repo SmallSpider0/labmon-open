@@ -8,6 +8,7 @@ from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
 from .model import card_slots, managed_unconfirmed_cards
 
 PROVIDER_OFFLINE_FREEZE_S = 180
+SESSION_LIST_ALERT_STREAK = 2
 RELEASE_ALERT_GRACE_S = 60
 RESCUE_NOTIFY_GRACE_S = 60
 GUARD_STATES = ("active", "idle", "rescuing", "releasing", "fallback")
@@ -23,6 +24,21 @@ class ProviderHealth:
     offline_frozen: bool
     needs_reconcile: bool
     age_s: float | None
+    quiet_session_failure: bool
+
+
+def session_list_failure(prev: Mapping[str, Any], health: ProviderHealth, *, same_process: bool,
+                         host_reconciled: bool, sessions_ok: bool, error: str | None) -> dict[str, Any]:
+    """只对同一在线进程从已核对转为瞬断的首轮静默，派单仍看实际核对结果。"""
+    from .. import colab_cli
+    previous = prev.get("session_list_fail_streak", 0) if same_process else 0
+    streak = 0 if sessions_ok else previous + 1
+    quiet = bool(
+        0 < streak < SESSION_LIST_ALERT_STREAK and same_process and host_reconciled
+        and health.online and health.reconciled and error and colab_cli.summary_kind(error) == "transient"
+        and "401" not in error and "403" not in error
+    )
+    return {"session_list_fail_streak": streak, "quiet_session_failure": quiet}
 
 
 def provider_health(pstat: Mapping[str, Any], *, now: float) -> ProviderHealth:
@@ -32,7 +48,7 @@ def provider_health(pstat: Mapping[str, Any], *, now: float) -> ProviderHealth:
     online = bool(pstat.get("configured", True) and age is not None and age <= PROVIDER_STALE_S)
     frozen = bool((age is not None and age >= PROVIDER_OFFLINE_FREEZE_S) or pstat.get("offline_latched"))
     ready = bool(pstat.get("reconciled")) and not frozen
-    return ProviderHealth(online, ready, frozen, online and not ready, age)
+    return ProviderHealth(online, ready, frozen, online and not ready, age, bool(pstat.get("quiet_session_failure")))
 
 
 def dispatch_block_reason(grab: Mapping[str, Any], health: ProviderHealth) -> str | None:
@@ -204,8 +220,11 @@ def release_in_grace(card: Mapping[str, Any], *, now: float) -> bool:
 
 
 def guard_view(pid: str, grab: Mapping[str, Any], health: ProviderHealth, *, now: float, is_owner: bool) -> dict[str, Any]:
-    reason = dispatch_block_reason({}, health)
-    out: dict[str, Any] = {"provider_online": reason is None, "provider_frozen": health.offline_frozen,
+    block = dispatch_block_reason({}, health)
+    reason = block
+    if health.needs_reconcile:
+        reason = None if health.quiet_session_failure else "reconciling"
+    out: dict[str, Any] = {"provider_online": block is None, "provider_frozen": health.offline_frozen,
                            "provider_status": reason or "online", "lease_frozen": bool(grab.get("lease_frozen"))}
     if is_owner:
         cards = managed_unconfirmed_cards(grab, pool_id=pid)

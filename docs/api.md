@@ -279,7 +279,7 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 
 | 范围 | 字段 | 类型与语义 |
 |---|---|---|
-| 池主与成员共有（池顶层） | `provider_online`、`provider_status`、`provider_frozen`、`lease_frozen` | `provider_online` 为已对账可用布尔；`provider_status` 取 `online`/`stale`/`offline`/`reconciling`；`provider_frozen` 为自动离线冻结，`lease_frozen` 为切主冻结（可并存） |
+| 池主与成员共有（池顶层） | `provider_online`、`provider_status`、`provider_frozen`、`lease_frozen` | `provider_online` 为已对账可用布尔；`provider_status` 取 `online`/`stale`/`offline`/`reconciling`。已核对的在线供给端查询会话列表遇到瞬断时，首轮保留 `online`，但 `provider_online=false`，连续两轮失败才显示 `reconciling`；`provider_frozen` 为自动离线冻结，`lease_frozen` 为切主冻结（可并存） |
 | 池主与成员共有（`provider_info` / `provider`） | `guard_version`、`sessions_complete`、`online`、`reconciled`、`last_seen` | 旧供给端缺省或 `guard_version=0` 时前端提示升级，不虚报保护已启用；详情池主另含 `last_valid_heartbeat_at`、`last_reconciled_at`、`recovery_gen`、`control_gen`；`colab_cli`（本机 `google-colab-cli` 版本与升级状态）严格仅池主可见，非池主成员视角彻底剥离 |
 | 仅池主可见（`provider_info` / `provider`） | `unnamed_session_count`、`sessions_ambiguous`、`sessions_error` | 服务端按列表重算带端点的未命名会话数。身份无法核实时标记歧义，查询失败时提供脱敏短因。 |
 | 仅池主可见（池顶层） | `managed_unconfirmed`、`guarded_count`、`rescue_count`、`rescue_until`、`rescue_hard_until`、`supply_alert` | 按受管实例去重计数；两项截止为最早看板 Unix 秒或 `null`；`supply_alert` 取 `rescuing`/`release_unconfirmed`/`offline`/`stale`/`reconciling`/`null`；任一托管卡停卡失败或待确认满 60 秒时优先显示 `release_unconfirmed`；普通成员响应不含上述字段 |

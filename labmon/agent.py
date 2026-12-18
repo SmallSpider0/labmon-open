@@ -2794,7 +2794,7 @@ def provider_record_heartbeat(
     # 点 2（P0-V03）：普通心跳与 sessions ACK 统一采样身份口径——仅同时带 sample_id 与显式有效 observed_at 才具备破坏性采样身份
     has_sample_identity = bool(raw_sid and has_explicit_obs and obs_at is not None)
     prev = prev_dict or {}
-    from .colab_pool.guard import provider_health
+    from .colab_pool.guard import provider_health, session_list_failure
     old_health = provider_health(prev, now=now)
     # 旧端明确对账的完整清单可维持在线，但不能替代采样身份解冻或推进水位。
     legacy_ready = (
@@ -2802,7 +2802,8 @@ def provider_record_heartbeat(
         and not any(k in body for k in ("guard_version", "sessions_complete", "sample_id", "sample_seq", "observed_at"))
     )
     valid_heartbeat = has_sample_identity or legacy_ready
-    reconciled = bool(valid_heartbeat and complete and body.get("reconciled", True))
+    host_reconciled = bool(body.get("reconciled", True))
+    reconciled = valid_heartbeat and complete and host_reconciled
     if has_sample_identity:
         seen_samples = (seen_samples + [sample_key])[-_PROVIDER_SEEN_SAMPLES_MAX:]
     if sessions_ok and has_sample_identity:
@@ -2818,6 +2819,7 @@ def provider_record_heartbeat(
         eff_obs = None
     eff_sseq = max(prev_cseq, sample_seq) if (has_sample_identity and sample_seq is not None) else prev_cseq
     from . import colab_cli as CC
+    sessions_error = CC.failure_summary(str(body.get("sessions_error") or "")) if not sessions_ok else None
     if "colab_cli" in body:
         colab_cli_info = CC.normalize_colab_cli_info(body.get("colab_cli"))
     elif same_boot_or_legacy:
@@ -2856,7 +2858,9 @@ def provider_record_heartbeat(
         "sessions_ok": sessions_ok,
         "sessions_ambiguous": has_ambiguous,
         "unnamed_session_count": count,
-        "sessions_error": CC.failure_summary(str(body.get("sessions_error") or "")) if not sessions_ok else None,
+        "sessions_error": sessions_error,
+        **session_list_failure(prev, old_health, same_process=same_prov and raw_boot == prev_boot,
+                               host_reconciled=host_reconciled, sessions_ok=sessions_ok, error=sessions_error),
         "sessions": eff_sessions,
     }
     _agent_dir().mkdir(parents=True, exist_ok=True)
@@ -2933,6 +2937,8 @@ def provider_status(pool_id: str, *, t: float | None = None, strict_read: bool =
         **_sharing.capabilities(raw),
         "drive_available": bool(raw.get("drive_available")),
         "inflight_ops": list(raw.get("inflight_ops") or []),
+        "session_list_fail_streak": raw.get("session_list_fail_streak", 0),
+        "quiet_session_failure": health.quiet_session_failure,
         "sessions_ok": bool(raw.get("sessions_ok", True)),
         "sessions_ambiguous": bool(raw.get("sessions_ambiguous", False)),
         "unnamed_session_count": raw.get("unnamed_session_count", 0),
