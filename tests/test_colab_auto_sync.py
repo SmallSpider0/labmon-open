@@ -1119,6 +1119,20 @@ class ManagedSession(MediumTest):
         self.end(7)
         self.assertEqual(self.actions, ["prepare", "push_ckpt", "push_ckpt", "push_out"])
 
+    def test_sync_error_reason(self):
+        from contextlib import nullcontext
+        self.host.reconciled = True
+        job = dict(self.job, drive_stage="finalizing", deadline=time.monotonic()+60)
+        self.engine.current[self.name] = job
+        for kind, reason in (("auth", "drive_auth_expired"), ("binding_conflict", "missing_target"),
+                             ("network", "result_unconfirmed"), ("rate_limit", "result_unconfirmed")):
+            error = DS.DriveSyncError("合成失败", kind=kind, status=403 if kind == "rate_limit" else None,
+                                      retryable=kind == "rate_limit")
+            with patch("labmon.colab_cli.session_guard", return_value=nullcontext()), patch.object(
+                    self.engine, "step", side_effect=error), patch.object(self.host, "_vm_status") as status:
+                self.engine._work(self.name, job)
+                self.assertEqual(status.call_args.kwargs["guard_reason"], reason)
+
     def test_cancel_during_prepare_work(self):
         from contextlib import nullcontext
         self.host.reconciled = True

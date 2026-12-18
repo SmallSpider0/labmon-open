@@ -1115,7 +1115,7 @@ def pool_host_summary(
     if is_viewer_owner and isinstance(pstat.get("colab_cli"), Mapping):
         prov_info["colab_cli"] = dict(pstat["colab_cli"])
     return {
-        **guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_viewer_owner),
+        **guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_viewer_owner),
         "provider_info": prov_info,
         "warm_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") == "warm_idle"),
         "active_cards_count": sum(1 for c in (grab.get("warm_cards") or {}).values() if isinstance(c, Mapping) and c.get("state") in WARM_CARD_ACTIVE_STATES),

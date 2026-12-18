@@ -1845,7 +1845,7 @@ def sync_agent_state(
         release_reason = None
         if closing:
             state = "releasing" if pending else "down"
-            down_at = round(t, 3)
+            down_at = rec["down_at"] if pending and rec.get("down_at") is not None else round(t, 3)
             still_running = [j for j in jobs if j.get("status") == "running"]
             if pending:
                 down_reason = release_reason_raw or "释卡未确认，实例可能仍在计费，请核对 colab stop"
@@ -2605,7 +2605,23 @@ def _attach_colab_pool(entry: CP.HostEntry | dict[str, Any], rec: Mapping[str, A
         entry["personal_pool"] = str(rec["personal_pool"])
 
 
-def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str]) -> CP.HostEntry:
+def _release_in_grace(rec: Mapping[str, Any], now: float) -> bool:
+    from .colab_pool.guard import release_in_grace
+    from .colab_pool.model import _json_loads_dict, managed_unconfirmed_cards
+
+    pid, down = rec.get("colab_pool"), rec.get("down_at")
+    if rec.get("state") != "releasing" or not pid or not rec.get("managed_release") or down is None:
+        return False
+    with DB.colab_read_conn() as conn:
+        row = conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (pid,)).fetchone() if conn else None
+    grab = _json_loads_dict(row[0]).get("grab", {}) if row else {}
+    for card in managed_unconfirmed_cards(grab, pool_id=pid):
+        if card.get("host_id") == rec["host_id"] and card.get("instance_id") == rec["instance_id"]:
+            return release_in_grace(dict(card, releasing_since=min(down, card.get("releasing_since", down))), now=now)
+    return False
+
+
+def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str], t: float | None = None) -> CP.HostEntry:
     """已结束（已释放或心跳超时离线）的临时实例在工作台上的记录（#677）：关掉的实例开不回来，不再作为主机条目，
     只留规格、项目、结束原因、中断的任务与跑完的任务；进快照 ephemeral_ended，不进 hosts / occ / 可见主机集合。"""
     from . import caps as CP
@@ -2627,6 +2643,8 @@ def _ended_entry(rec: Mapping[str, Any], proj_ids: set[str]) -> CP.HostEntry:
     }
     if _is_agent_rec(rec):
         entry.update({"transport": "agent", "mode": "agent"})
+    if _release_in_grace(rec, time.time() if t is None else t):
+        entry["error"] = "正在释卡"
     _attach_colab_pool(entry, rec)
     CP.attach_caps(entry)
     return entry
@@ -2825,7 +2843,7 @@ def overview_hosts(
             limit = OVERVIEW_LOST_HIDE_S if rec.get("lost_jobs") else OVERVIEW_HIDE_S
             if rec["state"] == "releasing" or t - down_t < limit:
                 pick_color(colors, pid, active=O._active_color_list(colors, active_ids, exclude=pid))
-                ended.append(dict(_ended_entry(rec, proj_ids)))
+                ended.append(dict(_ended_entry(rec, proj_ids, t)))
             continue
         pick_color(colors, pid, active=O._active_color_list(colors, active_ids, exclude=pid))
         started_at = rec.get("started_at") or rec.get("first_seen")
@@ -2991,6 +3009,9 @@ def as_probe(hid: str, t: float | None = None) -> tuple[dict | None, str | None]
             }
         },
     }
+    if _release_in_grace(rec, t):
+        probe.update(release_in_grace=True, down_reason="正在释卡")
+        return probe, "正在释卡"
     return probe, (None if (online or released) else (rec.get("down_reason") or "临时主机已离线"))
 
 

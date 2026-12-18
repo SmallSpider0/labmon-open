@@ -1249,7 +1249,7 @@ def _reconcile_blocked_reset(report: _LeaseReport, stage: str, reset_err: str, d
     notify_msg = None
     changed = False
     if stage == "sync_failed":
-        notice = rescue_notice(report.card)
+        notice = rescue_notice(report.card, now=report.now)
         if notice:
             notify_msg = (report.owner, notice)
             changed = True

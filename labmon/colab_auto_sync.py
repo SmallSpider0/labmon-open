@@ -116,7 +116,14 @@ class AutoSync:
                     and isinstance(exc, DS.DriveSyncError) and exc.kind in ("manifest", "binding_conflict", "conflict", "io", "fence")):
                 self._receipt(job, "invalid_input")
             if self._authorized(job) and job["drive_stage"] not in ("preparing", "cancel_prepare"):
-                reason = "drive_auth_expired" if isinstance(exc, CD.DriveAuthError) else "result_unconfirmed"
+                reason = "result_unconfirmed"
+                if isinstance(exc, CD.DriveAuthError):
+                    reason = "drive_auth_expired"
+                elif isinstance(exc, DS.DriveSyncError):
+                    if exc.kind == "binding_conflict":
+                        reason = "missing_target"
+                    elif exc.kind in ("auth", "permission_conflict") or (exc.status == 403 and not exc.retryable):
+                        reason = "drive_auth_expired"
                 try:
                     with CC.session_guard(self.host.colab_config, name, deadline=time.monotonic()+10):
                         self.host._vm_status(name, self._identity(job), drive_action="failed", guard_reason=reason)

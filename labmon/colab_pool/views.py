@@ -2191,7 +2191,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         attempts = _card_attempts(conn, pid, cards)
         for card in cards:
             card.update(_slot_summary(card, attempts), card_deadline=card_deadline(card), draining=draining(card, now))
-        summary = guard_view(pid, grab, provider_health(pstat, now=now), is_owner=is_own)
+        summary = guard_view(pid, grab, provider_health(pstat, now=now), now=now, is_owner=is_own)
         for card in cards:
             card.pop("slot_states", None)
             card.pop("slot_batch", None)

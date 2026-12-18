@@ -467,7 +467,7 @@ class ColabAlertsTest(_ColabFixture, MediumTest):
         hid = "example"
         EP.register_agent(dict(project=cfg["id"], host_id=hid, instance_id="trial"), who="tester", t=T0)
         EP.sync_agent_state(hid, instance_id="trial", meta=dict(closing=True, released=False, managed_release=True), t=T0)
-        snap = _build_with_ephemeral(cfg, out_dir, hid, t=T0+10)
+        snap = _build_with_ephemeral(cfg, out_dir, hid, t=T0)
         self.assertTrue(any("释卡未确认" in a["msg"] for a in snap["alerts"]))
         self.assertTrue(EP.confirm_managed_release(hid, "trial", t=T0+11))
         snap = _build_with_ephemeral(cfg, out_dir, hid, t=T0+12)

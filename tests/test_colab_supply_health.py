@@ -18,7 +18,7 @@ class HealthTest(SmallTest):
             self.assertEqual(health.offline_frozen, age >= 180)
             self.assertEqual(guard.dispatch_block_reason({"lease_frozen": True}, health), "lease_frozen")
             for owner in (True, False, False, True):
-                view = guard.guard_view("colab:alice", {}, health, is_owner=owner)
+                view = guard.guard_view("colab:alice", {}, health, now=T0 + age, is_owner=owner)
                 self.assertEqual("supply_alert" in view, owner)
                 self.assertEqual(view["provider_online"], age <= 120)
 
@@ -88,13 +88,70 @@ class SupplyTest(MediumTest):
             self.assertEqual(send.call_count, 1)
             self.assertEqual(send.call_args.kwargs, {"to": ["alice"], "cat": "host_lease"})
 
-    def test_agent_projection_and_fixed_rescue(self):
+    def _prepare_card(self, **fields):
         _seed_created_card(self.pid, self.name)
-        identity = dict(instance_id="vm-1", attempt_id="a-1", lease_id="l-1", lease_gen=2)
-        with store.colab_write_tx("准备重置") as conn:
+        with store.colab_write_tx("准备池卡") as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()[0])
-            ps["grab"]["warm_cards"][self.name].update(identity, state="resetting", host_id="h1", reset_gen=2)
+            ps["grab"]["warm_cards"][self.name].update(fields)
             conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), self.pid))
+
+    def test_managed_release_alerts(self):
+        from labmon import colabpool
+        from labmon.colab_pool import grab
+        from tests.test_colab_alerts import _make_project, _build_with_ephemeral
+        from tests.test_colab_host import _ident
+        cfg, out = _make_project(self.tmp, "proj-a")
+        hid = "example"
+        ephemeral.register_agent(dict(project="proj-a", host_id=hid, instance_id="trial", colab_pool=self.pid),
+                                 who="alice", t=T0)
+        self._prepare_card(host_id=hid, instance_id="trial", state="releasing", releasing_since=T0, stop_op_id="stop-test")
+        meta = dict(closing=True, released=False, managed_release=True)
+        ephemeral.sync_agent_state(hid, instance_id="trial", meta=meta, t=T0)
+        for dt, expected in ((10, False), (59, False), (60, True), (61, True)):
+            if dt == 59:
+                ephemeral.sync_agent_state(hid, instance_id="trial", meta=meta, t=T0 + dt)
+            snap = _build_with_ephemeral(cfg, out, hid, t=T0 + dt)
+            alerts = [a for a in snap["alerts"] if a["key"] == "host_down:example:trial"]
+            self.assertEqual(bool(alerts), expected)
+            view = colabpool.get_pool_host_view(self.pid, who=_ident("alice"), t=T0 + dt)
+            self.assertEqual(view["supply_alert"] == "release_unconfirmed", expected)
+        grab._handle_stop_ack(self.pid, "stop-test", dict(session_name=self.name, ok=False), T0 + 12, None)
+        snap = _build_with_ephemeral(cfg, out, hid, t=T0 + 13)
+        self.assertTrue(any("释卡未确认" in a["msg"] and a["to"] == "both" for a in snap["alerts"]))
+        view = colabpool.get_pool_host_view(self.pid, who=_ident("alice"), t=T0 + 13)
+        self.assertEqual(view["supply_alert"], "release_unconfirmed")
+
+    def test_auto_rescue_health_tick_or_retry(self):
+        identity = dict(instance_id="vm-1", attempt_id="a-1", lease_id="l-1", lease_gen=2)
+        for retry in (False, True):
+            self._prepare_card(**identity, state="resetting", host_id="h1", reset_gen=2, sync_mode="auto")
+            raw = dict(identity, pool_id=self.pid, stage="sync_failed", warm_state="reset_blocked",
+                       guard_state="rescuing", result_state="failed", sync_fail_count=1)
+            with patch.object(service, "notify") as send:
+                for dt, count in ((0, 1), (10, 1), (20, 2 if retry else 1)):
+                    pl = ephemeral._norm_pool_lease_meta(dict(raw, sync_fail_count=count))
+                    leases._reconcile_pool_lease_sync(self.pid, "h1", "vm-1", {"pool_lease": pl}, T0 + dt)
+                    self.assertEqual(send.call_count, int(count == 2))
+                for dt in (59, 60, 61):
+                    provider.colab_provider_health_tick(t=T0 + dt)
+                    self.assertEqual(send.call_count, int(retry or dt >= 60))
+
+    def test_auto_rescue_recovery_and_permanent_errors(self):
+        for reason in ("result_unconfirmed", "missing_target", "drive_auth_expired"):
+            card = dict(sync_mode="auto")
+            failure = dict(stage="sync_failed", guard_reason=reason, guard_state="rescuing", drive_stage="rescuing")
+            guard.reconcile_guard_report_in_tx(card, failure, now=T0)
+            self.assertEqual(bool(guard.rescue_notice(card, now=T0)), reason != "result_unconfirmed")
+            card["drive_verified"] = True
+            guard.reconcile_guard_report_in_tx(card, dict(result_state="confirmed"), now=T0 + 1)
+            self.assertFalse(set(card).intersection(guard.RESCUE_KEYS))
+            self.assertNotEqual(card.get("guard_state"), "rescuing")
+            self.assertEqual(card["drive_stage"], "confirmed")
+            self.assertIsNone(guard.rescue_notice(card, now=T0 + 61))
+
+    def test_agent_projection_and_fixed_rescue(self):
+        identity = dict(instance_id="vm-1", attempt_id="a-1", lease_id="l-1", lease_gen=2)
+        self._prepare_card(**identity, state="resetting", host_id="h1", reset_gen=2)
         raw = dict(identity, pool_id=self.pid, stage="sync_failed", warm_state="reset_blocked",
                    guard_version=1, guard_state="rescuing", result_state="failed", secret="不可见")
         pl = ephemeral._norm_pool_lease_meta(raw)
