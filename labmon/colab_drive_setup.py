@@ -90,7 +90,7 @@ class DriveSetup:
             return cached
         return capabilities(pending)
 
-    def probe(self):
+    def probe(self, *, publish=True):
         report = dict(drive_share_protocol=1, drive_scope_level="none", drive_share_ready=False)
         try:
             cfg = load_json_strict(self.path, {})
@@ -161,7 +161,8 @@ class DriveSetup:
             self.client = self.runtime = None
             report["drive_setup_code"] = classify(exc)
         report["drive_checked_at"] = round(util.now())
-        self.report = capabilities(report)
+        if publish:
+            self.report = capabilities(report)
         return report
 
     def execute(self, op, payload, state, oid):

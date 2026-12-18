@@ -7,12 +7,13 @@ import secrets
 from .. import store as DB
 
 OPS = {"drive_grant", "drive_revoke"}
-ERRORS = {"network", "rate_limit", "recipient_invalid", "policy", "binding_conflict", "external_access",
+TRANSIENT_ERRORS = frozenset({"network", "rate_limit"})
+ERRORS = {"recipient_invalid", "policy", "binding_conflict", "external_access",
           "scope_unknown", "scope_insufficient", "login_required", "oauth_client_missing", "token_expired",
-          "permission_conflict", "setup_required", "unknown"}
+          "permission_conflict", "setup_required", "unknown"} | TRANSIENT_ERRORS
 # 池主重登 drive-login、补齐团队/本机 OAuth 客户端或瞬态网络恢复后可自动重试的错误码（唯一定义）
-RETRYABLE_ERRORS = frozenset({
-    "network", "rate_limit", "setup_required", "login_required",
+RETRYABLE_ERRORS = TRANSIENT_ERRORS | frozenset({
+    "setup_required", "login_required",
     "oauth_client_missing", "token_expired", "scope_unknown", "scope_insufficient",
 })
 SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "api_disabled", "project_denied",

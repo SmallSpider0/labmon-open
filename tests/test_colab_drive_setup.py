@@ -100,6 +100,54 @@ class DriveRestartTest(SmallTest):
         daemon.stop_ev.set()
         raise host.queue.Empty
 
+    def run_probes(self, steps):
+        daemon = self.daemon()
+        auth = daemon.drive_auth.checked_auth
+        observed = []
+        ticks = iter(steps)
+        now, code = next(ticks)
+
+        def check():
+            if code != "ready":
+                raise drive.DriveAuthError(code, code=code)
+            return auth()
+
+        def advance(**kwargs):
+            nonlocal now, code
+            observed.append((self.heartbeat(daemon)["drive_setup_code"],
+                             daemon.state.drive_probe().get("drive_setup_code")))
+            try:
+                now, code = next(ticks)
+            except StopIteration:
+                self.stop_loop(daemon)
+            if now == 5:  # 体检未到期，绑定文件变动触发提前复检
+                with daemon.sharing.path.open("a") as cfg:
+                    cfg.write(" ")
+            raise host.queue.Empty
+
+        with (patch.object(daemon.drive_auth, "checked_auth", side_effect=check) as probe,
+              patch.object(daemon._drive_queue, "get", side_effect=advance),
+              patch.object(host, "_host_log")):
+            daemon._drive_loop(mono=lambda: now)
+        return observed, probe.call_count
+
+    def test_drive_probe_file_change_and_recovery(self):
+        observed, count = self.run_probes([(0, "ready"), (5, "network"), (34, "network"),
+                                           (35, "ready"), (1835, "rate_limit")])
+        self.assertEqual(observed, [("ready", "ready")] * 5)
+        self.assertEqual(count, 4)
+
+    def test_drive_probe_two_failures_backoff_and_recovery(self):
+        observed, count = self.run_probes([(0, "ready"), (1800, "network"), (1830, "network"),
+                                           (1889, "ready"), (1890, "ready")])
+        self.assertEqual(observed, [(c, c) for c in ("ready", "ready", "network", "network", "ready")])
+        self.assertEqual(count, 4)
+
+    def test_drive_probe_immediate_failures(self):
+        observed, _ = self.run_probes([(0, "network"), (30, "ready"), (1830, "login_required"),
+                                       (1860, "ready"), (3660, "scope_insufficient")])
+        self.assertEqual(observed, [(c, c) for c in ("network", "ready", "login_required", "ready", "scope_insufficient")])
+
     def test_incompatible_restart(self):
         first = self.daemon()
         ready = first.state.drive_probe(first.sharing.probe())

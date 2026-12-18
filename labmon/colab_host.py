@@ -2267,7 +2267,7 @@ class ColabHostDaemon:
                 self._deliver_ack(ka_id, res, record_completed=False)
         return out
 
-    def _drive_loop(self):
+    def _drive_loop(self, *, mono: Callable[[], float] = time.monotonic):
         """独立串行执行体检、权限请求与重发，不占用算力轮询及保活。"""
         due = 0.0
         failures = 0
@@ -2279,12 +2279,17 @@ class ColabHostDaemon:
                     if not running:
                         return
                     self._flush_pending_acks(drive=True)
-                    if time.monotonic() >= due or file_sig(self.sharing.path) != signature:
-                        report = self.sharing.probe()
-                        self.state.drive_probe(report)
+                    if mono() >= due or file_sig(self.sharing.path) != signature:
+                        # 心跳并发读取 report，先判定再发布。重启沿用经本机绑定与授权校验的结果。
+                        report = self.sharing.probe(publish=False)
+                        failures = 0 if report["drive_share_ready"] else failures + 1
+                        if (failures == 1 and self.sharing.report["drive_share_ready"]
+                                and report["drive_setup_code"] in sharing.TRANSIENT_ERRORS):
+                            _host_log("Drive 体检网络波动，30 秒后复检")
+                        else:
+                            self.sharing.report = self.state.drive_probe(report)
                         signature = file_sig(self.sharing.path)
-                        failures = 0 if report["drive_share_ready"] else failures+1
-                        due = time.monotonic() + (1800 if not failures else min(900, 30*2**min(failures-1, 5)))
+                        due = mono() + (1800 if not failures else min(900, 30*2**min(failures-1, 5)))
                 try:
                     cmd = self._drive_queue.get(timeout=5)
                 except queue.Empty:
