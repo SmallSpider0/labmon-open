@@ -2917,7 +2917,7 @@ body.more-open { overflow: hidden; }
 .colab-solo-cell { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); }
 .colab-cu-body { padding: 0; }
 .colab-gpu-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 8px; container-type: inline-size; }
-.colab-spec-hd { display: grid; grid-template-columns: 23% 26% 27% 24%; gap: 0 8px; padding: 0 11px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.colab-spec-hd { display: grid; grid-template-columns: minmax(0, 23fr) minmax(0, 26fr) minmax(0, 27fr) minmax(0, 24fr); gap: 0 8px; padding: 0 11px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
 .colab-gpu-row { min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; color: color-mix(in srgb, var(--fg) 70%, var(--muted)); }
 .colab-gpu-row.is-selected { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 5%, var(--card)); color: var(--fg); }
 .colab-gpu-head, .colab-gpu-name, .colab-gpu-mem, .colab-gpu-move { display: flex; align-items: center; gap: 6px; }
@@ -2933,8 +2933,8 @@ body.more-open { overflow: hidden; }
 .colab-gpu-move .btn { width: 28px; padding: 0; font-size: 14px; }
 .colab-gpu-mem, .colab-gpu-fixed { margin-left: auto; font-size: 12px; }
 .colab-gpu-fixed { border-radius: 999px; padding: 2px 8px; font-size: 11.5px; }
-.colab-spec { display: grid; grid-template-columns: 23% 26% 27% 24%; align-items: start; gap: 4px 8px; margin-top: 6px; font-size: 11.5px; }
-.colab-spec-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.colab-spec { display: grid; grid-template-columns: minmax(0, 23fr) minmax(0, 26fr) minmax(0, 27fr) minmax(0, 24fr); align-items: start; gap: 4px 8px; margin-top: 6px; font-size: 11.5px; }
+.colab-spec-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow: hidden; }
 .colab-spec-val { line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .colab-spec-vram .colab-spec-val, .colab-spec-compute .colab-spec-val, .colab-spec-cu .colab-spec-val { font: 11.5px/1.35 ui-monospace, "SF Mono", Menlo, monospace; }
 .colab-sbar { display: block; height: 4px; border-radius: 999px; max-width: 100%; }
@@ -2944,7 +2944,8 @@ body.more-open { overflow: hidden; }
 .colab-sbar.is-cu.lv-2 { background: color-mix(in srgb, var(--warn) 68%, var(--ok)); }
 .colab-sbar.is-cu.lv-3 { background: color-mix(in srgb, var(--warn) 84%, var(--card)); }
 .colab-sbar.is-cu.lv-4 { background: color-mix(in srgb, var(--bad) 76%, var(--card)); }
-.colab-spec-ram { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
+.colab-spec-ram { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 2px 0; }
+.colab-spec-sep { margin: 0 4px; color: var(--muted); font-size: 11px; }
 .colab-spec-hm { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .colab-spec-ram.is-high .colab-spec-val { color: color-mix(in srgb, var(--accent) 82%, var(--fg)); font-weight: 650; }
 .colab-spec-note { margin: 8px 0 0; }
@@ -2960,6 +2961,7 @@ body.more-open { overflow: hidden; }
   .colab-spec { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
   .colab-spec-cell::before { content: attr(data-lbl); font-size: 10.5px; color: var(--muted); font-family: inherit; font-weight: 500; line-height: 1.2; }
   .colab-spec-ram { flex-direction: column; gap: 1px; }
+  .colab-spec-sep { display: none; }
 }
 .colab-eff-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); }
 /* #1190 编辑抽屉「高级策略」三区块分层对齐排版 */

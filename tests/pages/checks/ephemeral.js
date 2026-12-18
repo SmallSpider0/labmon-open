@@ -1372,7 +1372,10 @@ module.exports = function register(ctx) {
     has(row("T4"), 'type="checkbox" aria-label="T4 高内存"');
     has(row("T4"), "16 GB 显存");
     has(row("T4"), "65 TFLOPS");
-    has(row("T4"), "· 高内存 ~51 GB");
+    has(row("T4"), '<span class="colab-spec-sep" aria-hidden="true"> · </span><small class="colab-spec-hm">高内存 ~51 GB</small>');
+    const ovCss = require("fs").readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(ovCss, ".colab-spec { display: grid; grid-template-columns: minmax(0, 23fr) minmax(0, 26fr) minmax(0, 27fr) minmax(0, 24fr);");
+    has(ovCss, ".colab-spec-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow: hidden; }");
     has(row("T4"), 'class="colab-sbar is-vram" style="width:16.7%"');
     has(row("T4"), 'class="colab-sbar is-tflops"');
     has(row("T4"), '~1.1–1.8 CU/h');

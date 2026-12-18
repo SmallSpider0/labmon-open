@@ -2242,6 +2242,8 @@ function colabCompactResBars(p, liveEntries, now) {
     rows.push(hasCpuUsed
       ? {label: "CPU", barHtml: segBar([{w: cPct ?? 0, bg: "var(--ok)"}], {cls: "bar pres-bar"}), valCls: `num${tone(cPct)}`, valHtml: `${g1(cUsed)}/${g1(cTot)}核<b>${cPct}%</b>`}
       : {label: "CPU", barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut num", valHtml: `共 ${g1(cTot)} 核`});
+  } else {
+    rows.push({label: "CPU", msgHtml: `<span class="sm mut">${hasInst ? "等待实例上报 CPU" : "0 实例 · 暂无 CPU 占用"}</span>`});
   }
   if (hasInst && mTot > 0) {
     rows.push({label: "内存", barHtml: segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar pres-bar"}), valCls: `num${tone(mPct)}`, valHtml: `${g1(mUsed)}/${g1(mTot)}G<b>${mPct}%</b>`});
@@ -5395,18 +5397,20 @@ function colabGrabSpecStrip(spec, high, scales) {
   const vramTxt = isCpu ? "无 GPU" : `${capacity} ${spec.type === "TPU" ? "HBM" : "显存"}`;
   const vramVal = Number(spec.vram_max_gb ?? spec.vram_gb ?? 0);
   const vramBar = !isCpu && vramVal > 0 && scales.vramMax > 0
-    ? `<span class="colab-sbar is-vram" style="width:${Math.max(8, 100 * vramVal / scales.vramMax).toFixed(1)}%" aria-hidden="true"></span>` : "";
+    ? `<span class="colab-sbar is-vram" style="width:${Math.min(100, Math.max(8, 100 * vramVal / scales.vramMax)).toFixed(1)}%" aria-hidden="true"></span>` : "";
   const tflops = Number(spec.tflops || 0);
   const tfTxt = spec.tflops_label || (tflops > 0 ? `${tflops} TFLOPS` : "纯 CPU");
   const tfBar = !isCpu && tflops > 0 && scales.tflopsMax > 0
-    ? `<span class="colab-sbar is-tflops" style="width:${Math.max(10, 100 * Math.sqrt(tflops / scales.tflopsMax)).toFixed(1)}%" aria-hidden="true"></span>` : "";
+    ? `<span class="colab-sbar is-tflops" style="width:${Math.min(100, Math.max(10, 100 * Math.sqrt(tflops / scales.tflopsMax))).toFixed(1)}%" aria-hidden="true"></span>` : "";
   const ram = high && spec.high_ram_gb ? spec.high_ram_gb : spec.ram_gb;
   const ramMain = ram ? `~${esc(ram)} GB` : "固定规格";
-  const ramHint = !high && spec.high_ram_gb ? `<small class="colab-spec-hm">· 高内存 ~${esc(spec.high_ram_gb)} GB</small>` : "";
+  const ramHint = !high && spec.high_ram_gb
+    ? `<span class="colab-spec-sep" aria-hidden="true"> · </span><small class="colab-spec-hm">高内存 ~${esc(spec.high_ram_gb)} GB</small>`
+    : "";
   const cuRef = Number(spec.cu_rate_ref || 0);
   const cuLv = spec.cu_level || 1;
   const cuBar = cuRef > 0 && scales.cuMax > 0
-    ? `<span class="colab-sbar is-cu lv-${cuLv}" style="width:${Math.max(8, 100 * Math.sqrt(cuRef / scales.cuMax)).toFixed(1)}%" aria-hidden="true"></span>` : "";
+    ? `<span class="colab-sbar is-cu lv-${cuLv}" style="width:${Math.min(100, Math.max(8, 100 * Math.sqrt(cuRef / scales.cuMax))).toFixed(1)}%" aria-hidden="true"></span>` : "";
   return `<div class="colab-spec num">
     <div class="colab-spec-cell colab-spec-vram" data-lbl="显存"><span class="colab-spec-val">${esc(vramTxt)}</span>${vramBar}</div>
     <div class="colab-spec-cell colab-spec-compute" data-lbl="算力"><span class="colab-spec-val">${esc(tfTxt)}</span>${tfBar}</div>
