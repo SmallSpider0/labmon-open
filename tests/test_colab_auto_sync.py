@@ -1250,7 +1250,8 @@ class ManagedSession(MediumTest):
                 self.assertTrue(guard.rescue_notice(card, now=now))
             else:
                 self.assertIsNone(guard.rescue_notice(card, now=now))
-                self.assertTrue(guard.rescue_notice(card, now=now + guard.RESCUE_NOTIFY_GRACE_S))
+                # 单调时钟带小数，跨过宽限期 10 毫秒，避免相减时向下舍入。
+                self.assertTrue(guard.rescue_notice(card, now=now + guard.RESCUE_NOTIFY_GRACE_S + 0.01))
         return state
 
     def check_final_failure(self, reason):
