@@ -107,9 +107,14 @@ class AutoSync:
         self.retry = {}
         self.writers = [threading.Lock() for _ in range(64)]
 
-    def has_session(self, name):
+    def blocks_delivery_check(self, name):
+        # 单槽接管整机，共享槽仅在同步执行期间占用会话锁。
         with self.lock:
-            return any((key[0] if isinstance(key, tuple) else key) == name for key in self.current.keys() | self.active)
+            return name in self.current or any((key[0] if isinstance(key, tuple) else key) == name for key in self.active)
+
+    def has_slot(self, name, aid):
+        with self.lock:
+            return name in self.current or (name, aid) in self.current
 
     def receipts(self):
         return [{k: v for k, v in receipt.items() if k != "assignment"} for r in self.host.state.managed_sessions().values()

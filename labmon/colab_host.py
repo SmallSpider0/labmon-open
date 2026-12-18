@@ -1806,7 +1806,7 @@ class ColabHostDaemon:
 
     def _needs_delivery_check(self, name, local):
         # 热复用后物理会话可能仍记录上一代模式，由 _rescue_slot 按 VM 当前槽位判断。
-        if self.auto_sync.has_session(name):
+        if self.auto_sync.blocks_delivery_check(name):
             return False
         # 停卡针对物理启动，重置代次可能领先于本机最后一次采样。
         return not any(rec.get("op") == "stop" and rec.get("session_name") == name
@@ -1828,6 +1828,8 @@ class ColabHostDaemon:
             updates = {k: status[k] for k in ("attempt_id", "lease_gen", "lease_id") if k in status}
             self.state.note_managed_session(name, dict(updates, last_guard_state=status.get("guard_state")))
             for slot in status.get("slots") or [status]:
+                if self.auto_sync.has_slot(name, slot.get("attempt_id")):
+                    continue
                 try:
                     self._rescue_slot(name, local, slot)
                 except (OSError, CR.ProbeError, CD.DriveAuthError, CD.CDS.DriveSyncError):

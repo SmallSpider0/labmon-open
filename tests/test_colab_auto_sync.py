@@ -1325,7 +1325,7 @@ class ManagedSession(MediumTest):
     def test_shared_receipt_and_binding_change(self):
         self.finish_upload(shared=True)
         receipt, = self.engine.receipts()
-        self.assertTrue(self.engine.has_session(self.name))
+        self.assertTrue(self.engine.has_slot(self.name, self.job["attempt_id"]))
         self.probe.reset_mock()
         self.job.update(verified=self.engine.proof(receipt))
         self.tick_delivery()
@@ -1383,10 +1383,9 @@ class ManagedSession(MediumTest):
         local = host.state.managed_sessions()[self.name]
         with patch("labmon.colab_cli.session_guard"), patch.object(host, "_vm_status", return_value={}) as probe:
             for key in (self.name, (self.name, "att-1")):
-                self.engine.current[key] = self.job
-                self.assertTrue(self.engine.has_session(self.name))
+                self.engine.active.add(key)
                 host._check_delivery(self.name, local)
-                self.engine.current.clear()
+                self.engine.active.clear()
             host.state.mark_inflight("stop", dict(op="stop", instance_id="vm", session_name=self.name))
             host._check_delivery(self.name, local)
             probe.assert_not_called()
@@ -1395,6 +1394,26 @@ class ManagedSession(MediumTest):
                 host.state.note_managed_session(self.name, dict(sync_mode=mode))
                 host._check_delivery(self.name, host.state.managed_sessions()[self.name])
             self.assertEqual(probe.call_count, 5)
+
+    def test_delivery_rescues_legacy_slot_alongside_auto(self):
+        host = self.host
+        host.state.note_managed_session(self.name, dict(instance_id="vm", launch_op_id="launch", lease_gen=1))
+        local = host.state.managed_sessions()[self.name]
+        auto = dict(attempt_id="att-auto", sync_mode="auto", guard_state="active")
+        legacy = dict(attempt_id="att-legacy", sync_mode="legacy", guard_state="rescuing")
+        key = (self.name, "att-auto")
+        self.engine.current[key] = dict(self.job, attempt_id="att-auto", shared_slot=True, drive_stage="running")
+        with patch("labmon.colab_cli.session_guard") as lock, patch.object(host, "_vm_status",
+                return_value=dict(slots=[auto, legacy])) as probe, patch.object(host, "_rescue_slot") as rescue:
+            host._check_delivery(self.name, local)
+            rescue.assert_called_once_with(self.name, local, legacy)
+            self.engine.active.add(key)
+            host._check_delivery(self.name, local)
+            self.engine.active.clear()
+            self.engine.current = {self.name: self.job}
+            host._check_delivery(self.name, local)
+            lock.assert_called_once()
+            probe.assert_called_once()
 
     def test_hot_reuse_rescues_after_sync_off(self):
         self.host.reconciled = True
