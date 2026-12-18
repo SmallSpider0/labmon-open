@@ -4155,9 +4155,47 @@ module.exports = function register(ctx) {
       ok(start > html.lastIndexOf("data-colab-pool="), "多池说明应在最后一张池卡之后");
       const hint = html.slice(start);
       has(hint, "支持多 Colab 池并列使用");
-      has(hint, "其他成员在池设置里邀请你的账号后，接受邀请就会并列显示在这里");
+      has(hint, "其他成员在池设置里邀请你的账号后，接受邀请就会显示在这里");
       ok(!hint.includes("<button") && !html.includes("shell-guide-toggle"), "已激活时只显示静态说明");
     }
+
+    // 自己开放给多人使用的池仍归「我的池」，圈定汇总条与跳转按钮的范围。
+    const switchPools = (href, pools, total, shared) => {
+      run(CMem, `D.colab_pools = ${JSON.stringify(pools)}`);
+      page(CMem, href);
+      const top = el(CMem, "top").innerHTML;
+      has(top, `class="ftab on" href="${href}" aria-current="page"`);
+      has(top, `全部<span class="ct">${total}</span>`);
+      has(top, '我的池</a>');
+      has(top, `共享池<span class="ct">${shared}</span>`);
+      ok(run(CMem, 'navModel(route()).top.find(x => x.k === "colab").on'), "侧栏保持选中");
+      ok(run(CMem, 'pageHref(route())') === href, "刷新保留选项卡");
+      return el(CMem, "view").innerHTML;
+    };
+    const mixed = [{...ownZoe, shared: true, members: ["zoe", "amy"]}, sharedBoss, sharedAmy];
+    has(switchPools("#/colab", mixed, 3, 2), "共 3 个 Colab 池");
+    const mine = switchPools("#/colab/mine", mixed, 3, 2);
+    has(mine, 'data-colab-pool="colab:zoe"');
+    ok(!/colab-multi-ghost|pool-multi-bar|data-colab-pool="colab:(boss|amy)"/.test(mine), "仅列自建池");
+    const others = switchPools("#/colab/shared", mixed, 3, 2);
+    has(others, "共 2 个 Colab 池");
+    has(others, "余额合计 <b>100.0 CU</b>");
+    has(others, "支持多 Colab 池并列使用");
+    ok(!others.includes('data-colab-pool="colab:zoe"'), "不含自己开放共享的池");
+    for (const drawer of ["colabGrab", "colabEdit"]) {
+      ok(run(CMem, `withBg({}, route(DH.${drawer}("colab:boss"), route())).bg`) === "#/colab/shared", "抽屉记住共享池底页");
+    }
+    const pending = [shellZoe, sharedBoss];
+    const setup = switchPools("#/colab/mine", pending, 1, 1);
+    has(setup, 'data-colab-shell-steps="colab:zoe"');
+    ok(!/shell-guide-toggle|data-colab-pool=/.test(setup), "直接展示接入步骤");
+    const joined = switchPools("#/colab/shared", pending, 1, 1);
+    has(joined, 'data-colab-pool="colab:boss"');
+    has(joined, "支持多 Colab 池并列使用");
+    ok(!/shell-guide-toggle|pool-multi-bar/.test(joined), "单个共享池只附邀请说明");
+    has(switchPools("#/colab/shared", [ownZoe], 1, 0), "暂未加入他人共享的 Colab 池");
+    has(switchPools("#/colab/shared", [shellZoe], 0, 0), "暂未加入他人共享的 Colab 池");
+    has(switchPools("#/colab", [shellZoe], 0, 0), 'data-colab-empty-guide="1"');
 
     // 4 + 5 + 6. 抽屉反馈条防背景重复、返回设置不截断、术语待接受与池主行无未设邮箱
     const bossMe = {...ADMIN_ME, name: "boss", account: true};

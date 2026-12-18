@@ -9,7 +9,7 @@ const pct = (a, b) => b ? Math.round(100 * a / b) : null;
 const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h?.status ? [...(h.status.running || []).map(j => ({...j, src: "worker"})), ...(h.status.external || []).map(j => ({...j, src: "gpu_queue"}))] : [];
 
-/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool、#/colab、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
+/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool、#/colab[/<选项卡>]、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
    全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab/edit/*、#/colab/grab/*、#/colab/drive-oauth、#/log-tail?*、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
    直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
 let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
@@ -23,11 +23,10 @@ function baseRoute(r) {
 }
 function pageHref(r) {
   if (!r || r.kind === "home") return "#/";
-  if (r.kind === "hosts") return !r.tab || r.tab === "all" ? "#/hosts" : "#/hosts/" + encodeURIComponent(r.tab);
+  if (r.kind === "hosts" || r.kind === "colab") return "#/" + r.kind + (!r.tab || r.tab === "all" ? "" : "/" + encodeURIComponent(r.tab));
   if (r.kind === "host") return "#/host/" + encodeURIComponent(r.id);
   if (r.kind === "p") return "#/p/" + encodeURIComponent(r.id);
   if (r.kind === "pool") return r.tab === "shared" ? "#/pool/shared" : "#/pool";
-  if (r.kind === "colab") return "#/colab";
   if (r.kind === "disk") return "#/disk";
   if (r.kind === "people") return "#/people";
   if (r.kind === "me") return !r.tab || r.tab === "overview" ? "#/me" : "#/me/" + encodeURIComponent(r.tab);
@@ -80,7 +79,8 @@ function parsePage(h) {
   const dec = safeDec;
   if (h === "#/pool") return {kind: "pool"};
   if (h === "#/pool/shared") return {kind: "pool", tab: "shared"};
-  if (h === "#/colab") return {kind: "colab"};
+  const cb = h.match(/^#\/colab(?:\/(mine|shared))?$/);
+  if (cb) return {kind: "colab", tab: cb[1] || "all"};
   if (h === "#/hosts/colab") return {kind: "colab", redirectFrom: "#/hosts/colab"};
   if (h === "#/disk") return {kind: "disk"};
   if (h === "#/people") return {kind: "people"};
@@ -1053,7 +1053,7 @@ const announceTopBar = () => announceBannerHtml(D?.announcements, {
   manageHref: LIVE && ME?.admin ? "#/announcements" : "",
 });
 let TOP_TITLE = "调度总览";
-function topbar(r) {
+function topbar(r, colab = null) {
   const annHtml = announceTopBar();
   const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
@@ -1082,6 +1082,12 @@ function topbar(r) {
     if (tab === "all") rightAct = poolNewBtn("mini-btn pri");
   } else if (r.kind === "colab") {
     title = "Colab池";
+    const {realPools, sharedByOthers} = colab || colabPageModel();
+    extra = resourceTabs("Colab 池类型", "#/colab", r.tab || "all", [
+      ["all", "全部", `<span class="ct">${realPools.length}</span>`],
+      ["mine", "我的池", ""],
+      ["shared", "共享池", `<span class="ct">${sharedByOthers.length}</span>`],
+    ]);
     rightAct = colabDriveOauthTopBtn();
   } else if (r.kind === "disk") {
     title = "共享盘";
