@@ -1138,8 +1138,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pool-top-hd { margin-bottom: 0; gap: 4px 10px; justify-content: space-between; }
 .pool-top-l { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; flex: 1 1 auto; }
 .pool-top-r { display: inline-flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 4px 8px; margin-left: auto; min-width: 0; flex: 0 1 auto; }
-.pool-top-hd > b, .pool-top-hd > code, .pool-top-hd > .badge, .pool-top-hd > .sm,
-.pool-top-l > b, .pool-top-l > code, .pool-top-l > .badge, .pool-top-l > .sm { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.pool-top-hd > b, .pool-top-hd > code, .pool-top-hd > .copy-id, .pool-top-hd > .badge, .pool-top-hd > .sm,
+.pool-top-l > b, .pool-top-l > code, .pool-top-l > .copy-id, .pool-top-l > .badge, .pool-top-l > .sm { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .pool-host-actions { display: inline-flex; align-items: center; flex: none; gap: 8px; white-space: nowrap; }
 .colab-top-acts { display: inline-flex; align-items: center; flex: none; gap: 5px; white-space: nowrap; }
 .pool-host-link { color: var(--muted); white-space: nowrap; font-weight: 500; transition: color .14s; }
@@ -2967,6 +2967,9 @@ body.more-open { overflow: hidden; }
 .colab-cu-val { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
 .kdrw-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 .kdrw-acts .btn { white-space: nowrap; }
+.copy-id { display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); color: var(--muted); font: 11.5px/1.4 ui-monospace, "SF Mono", Menlo, monospace; cursor: pointer; transition: color .12s, border-color .12s, background .12s; }
+.copy-id:hover { color: var(--fg); border-color: var(--muted); background: var(--card); }
+.copy-id:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; color: var(--fg); }
 .colab-cu-val { color: var(--fg); font-weight: 550; overflow-wrap: anywhere; }
 .colab-cu-val.mut { color: var(--muted); font-weight: 400; }
 .colab-cu-val.bad { color: var(--bad); font-weight: 600; }

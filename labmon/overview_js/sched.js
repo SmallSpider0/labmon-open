@@ -2487,15 +2487,12 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const u24Html = poolUtil24h(p, wd);
   const schedFreeN = poolSchedFreeGpus(p);
   const topRightStat = `在线 ${p.online}/${p.total} 台 · 可立跑 ${schedFreeN}/${p.gpus} 卡`;
-  const kind = host ? `<span class="badge b-mute">独立共享</span>${hostMaintBadge(host, now, {compact: true})}`
-    : `<code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}`;
+  const kind = host ? `${copyIdCode(host.id, "sm")}<span class="badge b-mute">独立共享</span>${hostMaintBadge(host, now, {compact: true})}`
+    : `${copyIdCode(p.host_id, "sm")}${modeTag}${helpTip("pool_mode")}`;
   const hostMaintHtml = host ? hostMaintBanner(host, now) : "";
-  const aiBtn = host
-    ? computeAiCopyBtn("shared_host", host, {hwSummary: modelTxt})
-    : computeAiCopyBtn("pool", p, {hwSummary: modelTxt});
   const action = host
-    ? `<span class="pool-host-actions">${aiBtn}${poolEditBtn(p.id, host)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">主机详情 →</a></span>`
-    : `<span class="pool-host-actions">${aiBtn}${poolEditBtn(p.id)}</span>`;
+    ? `<span class="pool-host-actions">${poolEditBtn(p.id, host)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">主机详情 →</a></span>`
+    : `<span class="pool-host-actions">${poolEditBtn(p.id)}</span>`;
   return `<div class="card pool-card${adminView ? " pool-adm" : " pool-usr"}" id="board-${esc(p.id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">

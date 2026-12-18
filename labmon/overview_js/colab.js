@@ -2693,14 +2693,6 @@ function colabCuFoldSec(p, now) {
   });
 }
 
-/** 空队列只复制按需选用此池的轻量提示词，成员上手指引另含安装与云盘步骤。
- * @param {any} p
- */
-function colabQueueShortcut(p) {
-  if (!p?.pool_id || p.waiting?.length || (p.waiting_total ?? p.job_counts?.queued ?? 0) > 0) return "";
-  return computeAiCopyBtn("colab", p);
-}
-
 /**
  * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并附加置顶 / 取消 / 日志动作）。
  * @param {any} p
@@ -2710,8 +2702,7 @@ function colabQueueSec(p, hostsById) {
   const items = Array.isArray(p.waiting) ? p.waiting : [];
   const total = p.waiting_total ?? p.job_counts?.queued ?? items.length;
   if (!items.length) {
-    // 成员已有顶栏或上手清单入口。
-    return `<div class="pq-empty colab-queue-empty sm mut">${total ? `排队 ${esc(total)} 项` : "当前无排队任务"}${p.is_owner ? colabQueueShortcut(p) : ""}</div>`;
+    return `<div class="pq-empty colab-queue-empty sm mut">${total ? `排队 ${esc(total)} 项` : "当前无排队任务"}</div>`;
   }
   const qRows = items.map(it => {
     const isAnon = !it.name || !it.project;
@@ -3547,12 +3538,10 @@ function colabMemberChecklistSec(p, liveEntries) {
 }
 
 /**
- * 池卡顶栏操作区唯一渲染（池主「复制给 AI + 抢卡策略 + 更多 ▾」≤3 个一级按钮，设置收进「更多 ▾」；成员「复制给 AI + 更多 ▾」；
- * 若成员上手清单正在展示且步骤 3 已提供同名主按钮，则隐去顶栏重复按钮避免同卡双蓝色主 CTA 打架）。
+ * 池卡顶栏操作区唯一渲染（池主「抢卡策略 + 更多 ▾」，设置收进「更多 ▾」；成员「更多 ▾」）。
  * @param {any} p
- * @param {{hideMemberAi?: boolean}} [opts]
  */
-function colabPoolHeaderActs(p, opts = {}) {
+function colabPoolHeaderActs(p) {
   const shared = colabIsShared(p);
   const pid = p.pool_id;
   if (p.is_owner) {
@@ -3580,8 +3569,7 @@ function colabPoolHeaderActs(p, opts = {}) {
       },
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || pid} 更多操作`}, items);
-    const aiBtn = computeAiCopyBtn("colab", p);
-    return `${aiBtn}<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button>${moreBtn}`;
+    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button>${moreBtn}`;
   }
   const canEditW = colabCanManageWeights(p) && shared;
   const myDrive = colabMyDriveOf(p);
@@ -3612,15 +3600,13 @@ function colabPoolHeaderActs(p, opts = {}) {
     items.push({sep: true}, leaveSpec.menuItem);
     subPops.push(leaveSpec.subPop);
   }
-  const moreBtn = popMenu(
+  return popMenu(
     "colab-pool-more",
     pid,
     {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || pid} 更多操作`},
     items,
     {subPops},
   );
-  if (opts.hideMemberAi) return moreBtn;
-  return `${computeAiCopyBtn("colab", p, {pri: true, extraAttrs: `data-colab-member-ai="${esc(pid)}"`})}${moreBtn}`;
 }
 
 /**
@@ -4028,8 +4014,7 @@ function colabPoolCard(p, hostsById, now) {
   const checklistHtml = p.is_owner
     ? colabOwnerChecklistSec(p, liveEntries, now)
     : colabMemberChecklistSec(p, liveEntries);
-  const hideMemberAi = !p.is_owner && !!checklistHtml && !colabMemberHasActivity(p, liveEntries);
-  const topActsHtml = colabPoolHeaderActs(p, {hideMemberAi});
+  const topActsHtml = colabPoolHeaderActs(p);
 
   const sm = colabSupplyMeta(p, now);
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
@@ -4085,7 +4070,7 @@ function colabPoolCard(p, hostsById, now) {
   return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <span class="pool-top-l"><b>${esc(p.label)}</b>${helpTip("colab_overview")}<code class="sm">${esc(p.pool_id)}</code>${topKeyTag}</span>
+        <span class="pool-top-l"><b>${esc(p.label)}</b>${helpTip("colab_overview")}${copyIdCode(p.pool_id, "sm")}${topKeyTag}</span>
         <span class="pool-top-r"><span class="colab-top-acts">${topActsHtml}</span></span>
       </div>
       ${subHtml}
@@ -5808,7 +5793,7 @@ function colabGrabDrawer(pid) {
       <div class="sm mut num" style="margin-top:3px">${esc(metaBits)}</div>
       ${noteTxt ? `<div class="sm mut" style="margin-top:4px">${esc(noteTxt)}</div>` : ""}
     </div>`;
-  }).join("") : `<div class="empty colab-queue-empty">${st.loading ? "正在读取抢卡状态…" : "当前没有活跃或异常的自动抢卡任务。"}${!st.loading && d ? colabQueueShortcut(pSnap) : ""}</div>`;
+  }).join("") : `<div class="empty colab-queue-empty">${st.loading ? "正在读取抢卡状态…" : "当前没有活跃或异常的自动抢卡任务。"}</div>`;
 
   const histHtml = history.length ? history.slice(0, 15).map(h => {
     const hm = colabGrabStatusMeta(h.status);

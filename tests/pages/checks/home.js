@@ -3558,20 +3558,18 @@ module.exports = function register(ctx) {
     }];
     const C = accCtx(S, ADMIN_ME, "#/");
 
-    // 1) 三类算力统一「复制给 AI」提示词与按需语义（含多卡共享主机不重复乘卡数回归）
-    const pPool = run(C, 'computeAiPrompt("pool", D.pool.pools[0])');
-    const pShared = run(C, 'computeAiPrompt("shared_host", D.hosts.find(h => h.id === "srv-shared"))');
-    const pColab = run(C, 'computeAiPrompt("colab", D.colab_pools[0])');
-    for (const [nm, txt] of [["pool", pPool], ["shared_host", pShared], ["colab", pColab]]) {
-      has(txt, "按需", `${nm} 提示词应强调按需选用`);
-      ok(!txt.includes("请把后续实验提交到"), `${nm} 提示词不应含要求全量迁移的旧文案`);
-    }
+    // 1) 多卡共享主机硬件摘要不重复乘卡数；三类算力卡头移除泛用「复制给 AI」并改为点击 ID 复制（#1406）
     const multiGpuHw = run(C, 'computeHostHwSummary({status: {info: {gpus: [{name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}]}}})');
     ok(multiGpuHw === "A100 ×4（80G）" && !multiGpuHw.includes("4×"), "多卡共享主机硬件摘要不应重复乘总卡数：" + multiGpuHw);
-    has(page(C, "#/pool"), 'data-compute-ai="pool"', "共有池卡头应提供「复制给 AI」");
-    has(page(C, "#/pool/shared"), 'data-compute-ai="shared_host"', "共享主机卡头应提供「复制给 AI」");
+    const hPool = page(C, "#/pool");
+    ok(!hPool.includes("data-compute-ai="), "共有池卡头不应再展示泛用「复制给 AI」按钮");
+    has(hPool, 'class="copy-id sm" data-copy="pool:pool"', "共有池卡头应提供可点击复制的池 ID");
+    const hShared = page(C, "#/pool/shared");
+    ok(!hShared.includes("data-compute-ai="), "共享主机卡头不应再展示泛用「复制给 AI」按钮");
+    has(hShared, 'class="copy-id sm" data-copy="srv-shared"', "共享主机卡头应提供可点击复制的主机 ID");
     const hColab = page(C, "#/colab");
-    has(hColab, 'data-compute-ai="colab"', "Colab 池卡头应提供「复制给 AI」");
+    ok(!hColab.includes("data-compute-ai="), "Colab 池卡头不应再展示泛用「复制给 AI」按钮");
+    has(hColab, 'class="copy-id sm" data-copy="colab:me"', "Colab 池卡头应提供可点击复制的池 ID");
 
     // 2) 总览全口径「可用算力」KPI 副标题与明细抽屉 4 分组顺序（同时含个人池+共享池时精准分流 #/colab/mine 与 #/colab/shared）
     const hHome = page(C, "#/");
@@ -3581,14 +3579,17 @@ module.exports = function register(ctx) {
     has(hHome, 'href="#/colab/mine/colab%3Ame"', "总览水位条个人池应直达 #/colab/mine/colab%3Ame");
     has(hHome, 'href="#/colab/shared/colab%3Apeer"', "总览水位条共享池应直达 #/colab/shared/colab%3Apeer");
     const dComp = drw(C, "#/kpi/compute");
-    clean(dComp, "#1377 全口径可用算力抽屉");
+    clean(dComp, "#1377/#1406 全口径可用算力抽屉");
     const iPool = dComp.indexOf(">共有池<"), iShared = dComp.indexOf(">共享主机<"), iColab = dComp.indexOf(">Colab 池<"), iOther = dComp.indexOf(">其他可用主机<");
     ok(iPool > 0 && iShared > iPool && iColab > iShared && iOther > iColab, `抽屉应按 共有池 → 共享主机 → Colab 池 → 其他可用主机 顺序分组：${[iPool, iShared, iColab, iOther]}`);
     has(dComp, 'href="#/colab/mine"', "算力抽屉个人 Colab 池应直达 #/colab/mine");
     has(dComp, 'href="#/colab/shared"', "算力抽屉共享 Colab 池应直达 #/colab/shared");
-    has(dComp, 'data-compute-ai="pool"');
-    has(dComp, 'data-compute-ai="shared_host"');
-    has(dComp, 'data-compute-ai="colab"');
+    ok(!dComp.includes("data-compute-ai=") && !dComp.includes("复制给 AI"), "可用算力抽屉不应再出现泛用「复制给 AI」按钮或旧底部文案");
+    has(dComp, 'class="copy-id" data-copy="pool:pool"', "可用算力抽屉共有池条目应提供可点击复制的 ID");
+    has(dComp, 'class="copy-id" data-copy="srv-shared"', "可用算力抽屉共享主机条目应提供可点击复制的 ID");
+    has(dComp, 'class="copy-id" data-copy="colab:me"', "可用算力抽屉 Colab 池条目应提供可点击复制的 ID");
+    has(dComp, 'class="copy-id" data-copy="srv-other"', "可用算力抽屉其他可用主机条目应提供可点击复制的 ID");
+    has(dComp, "点击 ID 可复制，或进入对应页面查看");
 
     // 3) 侧边栏与移动端「更多」抽屉去除具体主机展开列表
     const sd = el(C, "side").innerHTML;
@@ -3659,8 +3660,6 @@ module.exports = function register(ctx) {
       "cpu_quota=0 时应回退 nproc");
     ok(run(C, 'computeHostHwSummary({status: {info: {gpus: [], cpu_quota: 12.5, nproc: 16, mem: {limit: 48}}}})') === "12.5 核 CPU · 48G 内存",
       "小数 cpu_quota 应保留 1 位小数");
-    const cpuPrompt = run(C, 'computeAiPrompt("shared_host", D.hosts.find(h => h.id === "srv-cpu-shared"))');
-    has(cpuPrompt, "硬件：8 核 CPU · 32G 内存", "纯 CPU 共享主机复制给 AI 提示词应包含硬件摘要");
 
     // 2) kpiComputeDrawer 保留 kind=custom 通用临时 Agent 于「其他可用主机」，排除已归入 Colab 池分组的临时主机
     const dComp = drw(C, "#/kpi/compute");

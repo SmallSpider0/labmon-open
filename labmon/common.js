@@ -4077,6 +4077,18 @@ async function copyText(text) {
   }
 }
 
+/**
+ * 渲染紧凑可点击复制的目标 ID 按钮（复用全局 [data-copy] 委托与 copyText，原生 button 支持键盘聚焦与激活）。
+ * @param {string} id
+ * @param {string} [cls]
+ */
+function copyIdCode(id, cls = "") {
+  const s = String(id ?? "").trim();
+  if (!s) return "";
+  const extra = cls ? ` ${cls}` : "";
+  return `<button type="button" class="copy-id${extra}" data-copy="${esc(s)}" aria-label="${esc(`复制 ID ${s}`)}" ${tip("点击复制 ID")}>${esc(s)}</button>`;
+}
+
 /* ---------- 全站统一任务实时日志（#1173 / #1303，Colab 池、算力池、主机与项目页共用唯一实现） ---------- */
 // 统一 `>_` 圆角终端框线性图标（Lucide square-terminal 风格，双页共用零重复）
 const LOG_TERM_SVG = '<svg class="ico lt-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m7 9.5 3.5 3L7 15.5"/><path d="M12.5 15.5h4.5"/></svg>';
