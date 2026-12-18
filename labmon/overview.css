@@ -50,7 +50,7 @@ a, button, summary, [role="button"], [tabindex], [data-go], [data-drw], [data-jo
 .side-tgl:hover .ico { transform: translateX(-1.5px); }
 .side-tgl:active { transform: scale(.94); }
 .ico { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.nsec { display: flex; align-items: center; gap: 6px; height: 30px; margin: 6px 6px 0; padding: 0 10px; border-radius: 6px;
+.nsec { display: flex; align-items: center; gap: 6px; height: 30px; flex: none; margin: 6px 6px 0; padding: 0 10px; border-radius: 6px;
         font-size: 12px; color: var(--side-mut); cursor: pointer; user-select: none; }
 .nsec:hover { background: var(--side-on); color: var(--side-fg); }
 .nsec .ico { width: 16px; height: 16px; transition: transform .15s; }
@@ -59,8 +59,8 @@ a, button, summary, [role="button"], [tabindex], [data-go], [data-drw], [data-jo
 .nsec.fold .ct { display: inline; }
 .nsec.fold + .grp { display: none; }
 .top1 { margin-top: 6px; }
-.zsep { border-top: 1px solid var(--side-line); margin: 10px 12px 2px; }
-.nav { display: flex; align-items: center; gap: 10px; height: 36px; margin: 1px 6px; padding: 0 10px; border-radius: 6px;
+.zsep { border-top: 1px solid var(--side-line); margin: 10px 12px 2px; flex: none; }
+.nav { display: flex; align-items: center; gap: 10px; height: 36px; flex: none; margin: 1px 6px; padding: 0 10px; border-radius: 6px;
        color: var(--side-fg); cursor: pointer; }
 .nav:hover { background: var(--side-on); }
 .nav.on { background: var(--side-on); color: #fff; font-weight: 600; box-shadow: inset 3px 0 0 var(--accent); }
@@ -432,7 +432,7 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .colab-drive-fold[open] > .colab-drive-body { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 .colab-drive-fold .colab-drive-tgl::after { content: "展开明细"; }
 .colab-drive-fold[open] .colab-drive-tgl::after { content: "收起"; }
-.dfold.colab-drive-fold { border-top: 1px solid var(--line); padding-top: 8px; }
+.dfold.colab-drive-fold:not(.pool-racks-fold) { border-top: 1px solid var(--line); padding-top: 8px; }
 /* 抽屉窄容器下的柱状图紧凑尺寸 */
 #drw .colab-bar-track { height: 78px; padding: 5px 2px 0; }
 #drw .colab-chart-plot.dense .colab-bar-track { padding: 5px 1px 0; }
@@ -1089,6 +1089,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .pool-top-hd > b, .pool-top-hd > code, .pool-top-hd > .badge, .pool-top-hd > .sm,
 .pool-top-l > b, .pool-top-l > code, .pool-top-l > .badge, .pool-top-l > .sm { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .pool-host-actions { display: inline-flex; align-items: center; flex: none; gap: 8px; white-space: nowrap; }
+.colab-top-acts { display: inline-flex; align-items: center; flex: none; gap: 5px; white-space: nowrap; }
 .pool-host-link { color: var(--muted); white-space: nowrap; font-weight: 500; transition: color .14s; }
 .pool-host-link:hover { color: var(--accent); text-decoration: underline; }
 .pool-bottom .card { min-width: 0; }
@@ -1154,6 +1155,7 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .ph-yaxis > span { white-space: nowrap; }
 .ph-plot { grid-column: 2; grid-row: 1; position: relative; min-width: 0; min-height: 156px; }
 .ph-svg { display: block; width: 100%; height: 100%; overflow: visible; cursor: crosshair; touch-action: pan-y; }
+.ph-bar { position: absolute; bottom: 0; transform: translateX(-50%); min-height: 3px; border-radius: 3px 3px 0 0; opacity: .88; pointer-events: none; }
 .ph-solo, .ph-dot { position: absolute; width: 6px; height: 6px; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; }
 .ph-dot { width: 8px; height: 8px; background: var(--dot-c, var(--accent)); border: 1.5px solid var(--card);
           box-shadow: 0 0 0 1px color-mix(in srgb, var(--dot-c, var(--accent)) 45%, transparent); z-index: 2; }
@@ -2904,15 +2906,22 @@ body.more-open { overflow: hidden; }
 }
 /* #1173 Colab 独立页与全站统一任务实时日志抽屉增量样式（复刻最新版 .card.pool-card 与 #/disk） */
 .colab-att-bar { margin: -2px 0 10px; }
-.colab-pool-card .pres-row { grid-template-columns: 36px minmax(0, 1fr) minmax(96px, auto); }
+.colab-pool-card .pres-row { grid-template-columns: 36px minmax(0, 1fr) 128px; }
 .colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
 .colab-pool-card .pres-val { max-width: 100%; }
+.colab-cu-strip { display: grid; grid-template-columns: 36px minmax(0, 1fr); align-items: baseline; gap: 8px; margin-top: 7px; padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent); min-width: 0; }
+.colab-cu-val { color: var(--fg); font-weight: 550; overflow-wrap: anywhere; }
+.colab-cu-val.mut { color: var(--muted); font-weight: 400; }
+.colab-cu-val.bad { color: var(--bad); font-weight: 600; }
+.colab-pool-card .pm-row { grid-template-columns: 150px minmax(0, 1fr) max-content; }
+.colab-pool-card .pm-stat { flex-wrap: nowrap; white-space: nowrap; gap: 6px; }
 .colab-pool-card .ph-foot { min-height: 26px; }
 .colab-solo-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
 .colab-solo-cell { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); }
-.colab-cu-fold > summary { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.colab-cu-body { padding: 8px 2px 2px; }
+.colab-cu-fold > summary { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
+.colab-cu-body { padding: 0; }
 .colab-gpu-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 8px; container-type: inline-size; }
+.colab-spec-hd { display: grid; grid-template-columns: 23% 26% 27% 24%; gap: 0 8px; padding: 0 11px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
 .colab-gpu-row { min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; color: color-mix(in srgb, var(--fg) 70%, var(--muted)); }
 .colab-gpu-row.is-selected { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 5%, var(--card)); color: var(--fg); }
 .colab-gpu-head, .colab-gpu-name, .colab-gpu-mem, .colab-gpu-move { display: flex; align-items: center; gap: 6px; }
@@ -2928,30 +2937,33 @@ body.more-open { overflow: hidden; }
 .colab-gpu-move .btn { width: 28px; padding: 0; font-size: 14px; }
 .colab-gpu-mem, .colab-gpu-fixed { margin-left: auto; font-size: 12px; }
 .colab-gpu-fixed { border-radius: 999px; padding: 2px 8px; font-size: 11.5px; }
-.colab-spec { display: grid; grid-template-columns: 34% minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; margin-top: 5px; font-size: 12px; }
-.colab-spec-vram, .colab-spec-cu, .colab-spec-ram { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.colab-spec-vram, .colab-spec-cu { font: 11.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
-.colab-spec-track { flex: none; width: 60px; height: 5px; border-radius: 5px; background: var(--line); }
-.colab-spec-track i { display: block; height: 100%; border-radius: inherit; background: color-mix(in srgb, var(--accent) 60%, var(--muted)); }
-.colab-spec-ram small { color: var(--muted); font-size: 11px; }
-.colab-spec-ram.is-high { color: color-mix(in srgb, var(--accent) 82%, var(--fg)); font-weight: 600; }
-.colab-spec-cu { width: 128px; justify-content: space-between; }
-.colab-spec-cu span { display: flex; gap: 2px; }
-.colab-spec-cu i { width: 4px; height: 4px; border-radius: 50%; background: var(--line); }
-.colab-spec-cu i.on { background: var(--muted); }
+.colab-spec { display: grid; grid-template-columns: 23% 26% 27% 24%; align-items: start; gap: 4px 8px; margin-top: 6px; font-size: 11.5px; }
+.colab-spec-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.colab-spec-val { line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.colab-spec-vram .colab-spec-val, .colab-spec-compute .colab-spec-val, .colab-spec-cu .colab-spec-val { font: 11.5px/1.35 ui-monospace, "SF Mono", Menlo, monospace; }
+.colab-sbar { display: block; height: 4px; border-radius: 999px; max-width: 100%; }
+.colab-sbar.is-vram { background: color-mix(in srgb, var(--accent) 72%, var(--pub)); }
+.colab-sbar.is-tflops { background: color-mix(in srgb, var(--heat) 78%, var(--accent)); }
+.colab-sbar.is-cu.lv-1 { background: color-mix(in srgb, var(--ok) 70%, var(--card)); }
+.colab-sbar.is-cu.lv-2 { background: color-mix(in srgb, var(--warn) 68%, var(--ok)); }
+.colab-sbar.is-cu.lv-3 { background: color-mix(in srgb, var(--warn) 84%, var(--card)); }
+.colab-sbar.is-cu.lv-4 { background: color-mix(in srgb, var(--bad) 76%, var(--card)); }
+.colab-spec-ram { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
+.colab-spec-hm { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.colab-spec-ram.is-high .colab-spec-val { color: color-mix(in srgb, var(--accent) 82%, var(--fg)); font-weight: 650; }
 .colab-spec-note { margin: 8px 0 0; }
 @media (prefers-reduced-motion: no-preference) {
   .colab-spec-ram { transition: color .18s ease; }
   .colab-gpu-row { transition: border-color .18s ease, background-color .18s ease; }
 }
 @container (max-width: 505px) {
+  .colab-spec-hd { display: none; }
   .colab-gpu-row { padding: 7px 8px; }
   .colab-gpu-head { column-gap: 6px; }
   .colab-gpu-model { order: 1; flex-basis: 100%; padding-left: 43px; }
-  .colab-spec { display: flex; flex-wrap: wrap; }
-  .colab-spec-track { width: 56px; }
-  .colab-spec-cu { margin-left: auto; }
-  .colab-spec-ram { order: 1; flex-basis: 100%; }
+  .colab-spec { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
+  .colab-spec-cell::before { content: attr(data-lbl); font-size: 10.5px; color: var(--muted); font-family: inherit; font-weight: 500; line-height: 1.2; }
+  .colab-spec-ram { flex-direction: column; gap: 1px; }
 }
 .colab-eff-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); }
 /* #1190 编辑抽屉「高级策略」三区块分层对齐排版 */
@@ -3157,10 +3169,6 @@ body.more-open { overflow: hidden; }
 .colab-ghost-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 11px 14px; color: var(--muted); }
 .colab-ghost-row .ico { flex: none; }
 .colab-ghost-row .mut { flex: 1 1 22em; min-width: 0; overflow-wrap: anywhere; }
-button.colab-ghost-row { width: 100%; border: 0; border-radius: inherit; background: transparent; text-align: left; font: inherit; color: var(--fg); cursor: pointer; }
-button.colab-ghost-row .ico { color: var(--accent); }
-button.colab-ghost-row:hover { background: color-mix(in srgb, var(--accent) 5%, transparent); }
-button.colab-ghost-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .colab-ghost-body { margin: 0 14px 12px; padding-top: 10px; border-top: 1px solid var(--line); animation: colabGuideIn .16s ease-out; }
 @media (prefers-reduced-motion: reduce) { .colab-ghost-body { animation: none; } }
 .colab-mydrive-acts .colab-ge-form { margin-top: 0; }
@@ -3253,15 +3261,19 @@ button.colab-ghost-row:focus-visible { outline: 2px solid var(--accent); outline
   .colab-role-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .colab-role-card { padding: 12px 14px; }
   .colab-guide-panel-hint { display: none; }
-  .colab-pool-card .pres-row { grid-template-columns: 36px minmax(44px, 1fr) minmax(0, auto); gap: 6px; }
+  .colab-pool-card .pres-row { grid-template-columns: 36px minmax(44px, 1fr) 114px; gap: 6px; }
   .colab-pool-card .pres-row.pres-row-msg { grid-template-columns: 36px minmax(0, 1fr); }
-  .colab-pool-card .pres-val { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.3; }
+  .colab-pool-card .pres-val { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
   .colab-solo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .colab-solo-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .colab-adv-num-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .colab-adv-num-grid > .colab-num-field:last-child { grid-column: 1 / -1; }
   .colab-pool-card .pres-hd { flex-wrap: wrap; row-gap: 4px; }
   .colab-sync-btn { margin-left: 0; }
+}
+@media (max-width: 680px) {
+  .colab-pool-card .pm-row { grid-template-columns: minmax(96px, 1fr) auto; }
+  .colab-pool-card .pm-stat { flex-wrap: wrap; white-space: normal; }
 }
 @media (max-width: 640px) {
   .colab-inv-row, .colab-mem-row, .colab-leave-row { grid-template-columns: minmax(0, 1fr); align-items: start; }

@@ -75,11 +75,15 @@ declare global {
     type: "CPU" | "GPU" | "TPU";
     model?: string;
     vram_gb: number;
+    vram_max_gb?: number;
     vram_label?: string;
+    tflops?: number;
+    tflops_label?: string;
     ram_gb: number | null;
     high_ram_gb: number | null;
     cu_label: string;
     cu_level: 0 | 1 | 2 | 3 | 4;
+    cu_rate_ref?: number;
     supports_high_mem: boolean;
     fixed_high_mem: boolean;
   }

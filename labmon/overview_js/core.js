@@ -83,7 +83,7 @@ function parsePage(h) {
   if (h === "#/pool") return {kind: "pool"};
   if (h === "#/pool/shared") return {kind: "pool", tab: "shared"};
   const cb = h.match(/^#\/colab(?:\/(mine|shared))?$/);
-  if (cb) return {kind: "colab", tab: cb[1] || "all"};
+  if (cb) return {kind: "colab", tab: cb[1] || ""};
   if (h === "#/hosts/colab") return {kind: "colab", redirectFrom: "#/hosts/colab"};
   if (h === "#/disk") return {kind: "disk"};
   if (h === "#/people") return {kind: "people"};
@@ -1086,10 +1086,11 @@ function topbar(r, colab = null) {
     else if (LIVE && ME?.admin) rightAct = `<button class="btn mini-btn pri" type="button" ${canOps() ? 'data-drw="#/pool/shared/new"' : `disabled ${tip("当前入口无主机管理权限")}`}>+ 添加共享主机</button>`;
   } else if (r.kind === "colab") {
     title = "Colab池";
-    const {realPools, sharedByOthers} = colab || colabPageModel();
-    extra = resourceTabs("Colab 池类型", "#/colab", r.tab || "all", [
-      ["all", "全部", `<span class="ct">${realPools.length}</span>`],
-      ["mine", "我的池", ""],
+    const model = colab || colabPageModel();
+    const {mine, sharedByOthers} = model;
+    const activeTab = colabPageTab(r, model);
+    extra = resourceTabs("Colab 池类型", "#/colab", activeTab, [
+      ["mine", "我的池", mine.length ? `<span class="ct">${mine.length}</span>` : ""],
       ["shared", "共享池", `<span class="ct">${sharedByOthers.length}</span>`],
     ]);
     rightAct = colabDriveOauthTopBtn();
