@@ -14,7 +14,7 @@ from .worker.measure import unacct_vram
 from .worker.osutil import file_lock
 
 WATCHDOG_WAIT_S = 360
-DASHBOARD_MAINT_S = 7200
+DASHBOARD_MAINT_S = 2700
 MAX_FAILURES = 2
 ACTIONS = ("manual", "install_and_reboot", "refresh_pause")
 PRE = ("scheduled", "draining", "watchdog_wait")

@@ -68,6 +68,18 @@ class Transitions(SmallTest):
         self.assertEqual(self.hm.step(self.e, self.o, 1250)[0]["release"], "success")
         self.assertNotIn("release", self.e)
 
+    def test_dashboard_timeout(self):
+        self.assertEqual(self.hm.DASHBOARD_MAINT_S, 2700)
+        self.assertGreater(self.hm.DASHBOARD_MAINT_S, self.hm.WATCHDOG_WAIT_S + 300)
+        deadline = self.e["started"] + self.hm.DASHBOARD_MAINT_S
+        self.r.update(phase="installing")
+        for fresh, error in ((True, "verification_timeout"), (False, "worker_offline")):
+            obs = dict(self.o, fresh=fresh)
+            e, _ = self.hm.step(self.e, obs, deadline - 1)
+            self.assertEqual(e["failures"], 0)
+            e, _ = self.hm.step(e, obs, deadline)
+            self.assertEqual((e["failures"], e["last_error"]), (1, error))
+
     def test_window_overrun(self):
         self.r.update(phase="installing")
         e, act = self.hm.step(self.e, self.o, 1250)
