@@ -1871,7 +1871,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self._proc_ticks_prev = (t, cur_ticks)
             else:
                 self._proc_ticks_prev = None
-        self.util_window(gpus, gp, t, jobs, apps_ok)
         util = {g["uuid"]: g.get("util") for g in gpus}
         ovram, ogid = {}, {}                      # labmon 之外的进程各卡占的显存（MB）、各卡上它们的宿主机 PID
         for g in gp:
@@ -1898,6 +1897,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 g["unacct_busy"] = True
                 g["unacct_why"] = u["why"]
         now_busy = {u for u, v in unacct.items() if v.get("busy")}
+        self.util_window(gpus, gp, t, jobs, apps_ok, now_busy if apps_ok else ())
         if apps_ok and now_busy != prev_busy:
             idx = {g["uuid"]: g["i"] for g in gpus}
             for u in sorted(now_busy - prev_busy):

@@ -1177,7 +1177,7 @@ class MeasureMixin:
         """各卡近 UTIL_WIN_S 的「在用时多高」{UUID: %}（不算保活在的那几轮；样本少于 3 个的不列，win_mean）：状态的 util10（fit 读它）、并行清单加行门槛（local_cards）共用。"""
         return {k: round(v) for k, w in self.uwin.items() for v in [win_mean(w, t, _C.UTIL_WIN_S)] if v is not None}
 
-    def util_window(self, gpus, gp, t, jobs, apps_ok):
+    def util_window(self, gpus, gp, t, jobs, apps_ok, unacct_busy=()):
         """各卡利用率的两个窗口（#51），都按 win_mean 取平均：
         uwin「在用时多高」近 UTIL_WIN_S 秒，卡上有保活的那几轮不记（它只是占着卡；util10，fit 列出来看）；
         bwin「吃满程度」近 BUSY_WIN_S 秒，卡上只有保活（ka.sh 管的与停不了的）的那几轮记 0（gpu_busy，页面上的利用率）。"""
@@ -1187,6 +1187,7 @@ class MeasureMixin:
         # 按物理卡去重，任务预处理时即使还没有 GPU 进程也已占卡。
         cards = {g["uuid"] for g in gpus}
         allocated = work.union(card for j in jobs for card in allocated_cards(j, cards))
+        allocated.update(unacct_busy)
         self.bka = {}
         for g in gpus:
             w = self.uwin.setdefault(g["uuid"], [])

@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import fake_status, isolated, worker_module  # noqa: E402
@@ -70,6 +71,24 @@ class WorkerWindowTest(Tmp, SmallTest):
         self.assertEqual([b["alloc_d1"] for b in busy], [100, 100, 0, 0, 100])
         self.assertEqual([b["d1"] for b in busy], [2, 2, 0, 2, 2])
         self.assertEqual(busy[0]["alloc_d1cov"], 3600)
+
+    def test_sample_invisible_external_gpu(self):
+        """WSL2 或容器隔离下，查询成功但看不到宿主机进程。"""
+        w = self.m.Worker("demo", standalone=True)
+        gpus = [{"uuid": "A", "i": 0, "used": 8192, "util": 95},
+                {"uuid": "B", "i": 1, "used": 0, "util": 0}]
+        with mock.patch.object(self.m.measure, "sample_gpu_table", return_value=gpus), \
+                mock.patch.object(self.m.measure, "gpu_procs", return_value=([], True)), \
+                mock.patch.object(self.m.measure, "scan_procs", return_value={}), \
+                mock.patch.object(self.m.measure, "host_info", return_value={"gpus": gpus, "cpu_ns": 0, "mem": {}}):
+            for _ in range(3):
+                w.sample([])
+        t = time.time()
+        busy = w.busy_view(t)
+        self.assertEqual(busy["A"]["alloc10"], 100.0)
+        self.assertEqual(busy["B"]["alloc10"], 0.0)
+        self.assertEqual(busy["A"]["m10"], 95.0)
+        self.assertEqual(w.util10(t)["A"], 95)
 
     def test_windows_trim_and_need_samples(self):
         t0 = 1_000_000.0
