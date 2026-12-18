@@ -3052,13 +3052,14 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
         nst["share"] = nsh
 
 
-def _member_boards(who: Ident, hosts, acc: Access, people) -> dict[str, dict]:
+def _member_boards(who: Ident, hosts, allowed: set[str], people=None) -> dict[str, dict]:
     """有项目车道不代表仍有共享权限，逐台按当前授权过滤快照。"""
     from . import pool as PO
 
-    boards = {h["id"]: h["shared_board"] for h in hosts if h.get("shared_board") and h["id"] in acc.allowed}
+    boards = {h["id"]: h["shared_board"] for h in hosts if h.get("shared_board") and h["id"] in allowed}
     if not boards:
         return {}
+    people = people or _ProjectPeople({})
     out = {}
     for cfg in user_hosts():
         hid = cfg["id"]
@@ -4790,6 +4791,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     """按管理员的项目范围和各主机的明细权限投影全局快照。"""
     adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
     detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
+    shared_views = _member_boards(who, snap.get("hosts") or [], vis_hosts - detail_hosts)
     exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
     pool_view = pool_module.summary(snap.get("pool"), who)
 
@@ -4802,7 +4804,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     if colab_pools:
         out["colab_pools"] = colab_pools
     out["hosts"] = [
-        _clean_host(h, adm_projs, admin=True, lite=lite,
+        _clean_host(h, adm_projs, admin=True, lite=lite, shared_views=shared_views,
                     keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
                     vis_hosts=vis_hosts, my_colab_pools=my_colab_pools)
         for h in snap.get("hosts") or []
@@ -4943,7 +4945,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     my_pools = _pool_entries(u_pools)
     people = _ProjectPeople(snap, u_pools)
     pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=u_pools, people=people)
-    shared_views = _member_boards(who, raw_hosts, acc, people)
+    shared_views = _member_boards(who, raw_hosts, acc.allowed, people)
     times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in vis_hosts}
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}
     out["target_pause"] = _pause_view(snap, vis_hosts, my_pools, acc)

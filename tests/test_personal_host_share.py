@@ -85,9 +85,7 @@ class PersonalHostShareP1Test(MediumTest):
                 self.assertEqual(CF.is_other_private_host(snap_e, None), exp_personal)
                 self.assertEqual(len(CF.host_shared_users(cfg)), exp_sc)
 
-    def test_permissions_projection_and_http_zero_manage_matrix(self):
-        """矩阵 2：3 类独立机 × 5 种身份的可见性、脱敏、零管理权（含被共享管理员 HTTP 全路由 403）与 set_host_users 保护。"""
-
+    def _seed_shared_hosts(self):
         self.hosts_path.write_text(
             '[[hosts]]\nid = "pub-fix"\nlabel = "公共固定机"\nssh = "u@203.0.113.1"\nstandalone = true\nshare = "private"\nssh_key = "managed"\nusers = ["alice", "bob"]\n\n'
             '[[hosts]]\nid = "bob-priv"\nlabel = "Bob私有"\nssh = "u@203.0.113.2"\nstandalone = true\nshare = "private"\nssh_key = "managed"\nowner = "bob"\nusers = ["bob"]\n\n'
@@ -99,6 +97,33 @@ class PersonalHostShareP1Test(MediumTest):
         PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "Boss项目"\n', owner="boss")
         PJ.put_config("p-carol", 'id = "p-carol"\ntitle = "Carol项目"\n', owner="carol")
 
+    def test_shared_board_member_privacy(self):
+        from labmon import pool as PO
+
+        self._seed_shared_hosts()
+        raw_map = {h["id"]: h for h in CF.active_hosts()}
+        snap = self._shared_snapshot(raw_map)
+        entry = next(h for h in snap["hosts"] if h["id"] == "bob-shared")
+        entry["shared_board"] = PO.shared_board(raw_map["bob-shared"], entry, T0)
+        for viewer, role, queued in (("alice", "user", 0), ("boss", "admin", 1)):
+            hosts = U.view(self._ident(viewer, role), snap, lite=True)["hosts"]
+            host = next(h for h in hosts if h["id"] == "bob-shared")
+            board = host["shared_board"]
+            self.assertFalse({"members", "member_weights"} & board.keys())
+            self.assertEqual(board["my_stat"]["queued"], queued)
+            rows = board["user_stats"]
+            self.assertEqual([r["user"] for r in rows if r.get("self")], [viewer])
+            others = [r for r in rows if r.get("other")]
+            self.assertEqual(len(others), 2)
+            for row in others:
+                self.assertFalse({"user", "pk", "admin", "projects"} & row.keys())
+                self.assertEqual(row["running"], 1)
+                self.assertGreater(row["deserved"], 0)
+
+    def test_permissions_projection_and_http_zero_manage_matrix(self):
+        """矩阵 2：3 类独立机 × 5 种身份的可见性、脱敏、零管理权（含被共享管理员 HTTP 全路由 403）与 set_host_users 保护。"""
+
+        self._seed_shared_hosts()
         bob = self._ident("bob", "user")
         alice = self._ident("alice", "user")
         boss = self._ident("boss", "admin")
