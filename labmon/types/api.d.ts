@@ -17,6 +17,31 @@ export interface HostCaps {
   pool: string | null;
 }
 
+export interface HostMaintenance {
+  state: "idle" | "scheduled" | "draining" | "watchdog_wait" | "executing" | "rebooting" | "verifying" | "failed" | "blocked" | "foreign";
+  reason?: string;
+  window_start?: number;
+  window_end?: number;
+  deadline?: number;
+  running?: number;
+  reboot_risk?: boolean;
+  blocked?: boolean;
+  source?: "manual" | "pause_expiry" | "security_update";
+  action?: "manual" | "install_and_reboot" | "refresh_pause";
+  phase?: string;
+  deferred?: number;
+  failures?: number;
+  last_error?: string | null;
+  completed_at?: number;
+  watchdog_ready_at?: number;
+  updated_at?: number;
+  result?: "success" | "cancel" | "failed";
+  pause_until?: number | null;
+  can_cancel?: boolean;
+  can_finish?: boolean;
+  can_reset?: boolean;
+}
+
 interface HostDisplay {
   id: string;
   label: string;
@@ -25,6 +50,7 @@ interface HostDisplay {
   all_users?: boolean;
   can_share?: boolean;
   default_weight_pool?: string | null;
+  maintenance?: HostMaintenance | null;
   shared_board?: PoolItem["hosts"][number] & Partial<Omit<PoolItem, "online" | "hosts">> & {
     weight_pool?: string | null;
     weight_pool_label?: string | null;

@@ -432,6 +432,8 @@ function hostCard(h, opts = {}) {
   const c = hostCaps(h), isEph = c.source === "ephemeral", isLoc = c.home?.[0] === "local";
   const info = h.status?.info, gs = info?.gpus || [], m = info?.mem;
   const st = hostState(h, now), tagsHtml = hostTags(h, {now});
+  const maintBadge = !isEph ? hostMaintBadge(h, now, {compact: !isPage, noRiskExtra: !isPage}) : "";
+  const maintBanner = !isEph ? hostMaintBanner(h, now) : "";
   const sx = (isEph || isLoc) ? null : (opts.shared !== undefined ? opts.shared : sharedParts());
   const dl = diskLine(h, {shared: sx, compact: !isPage});
   const cpuTot = info ? (info.cpu_quota || info.nproc || 0) : 0, cpuThr = thrTag(h);
@@ -480,13 +482,13 @@ function hostCard(h, opts = {}) {
         deps.map(r => `${r.project} ${r.job}：${r.files.length} 个文件 ${G(r.bytes)}，${healText([r])}`).join("\n") + "\n（明细在下方「记录 · 本地依赖」）"));
     }
     if (dl) notes.push(it("db", dl.html, dl.tip));
-    if (notes.length) body = `<div class="hc-notes line">${notes.join("")}</div>`;
+    if (notes.length || maintBanner) body = `${maintBanner}${notes.length ? `<div class="hc-notes line">${notes.join("")}</div>` : ""}`;
   } else if (info) {
     const projLine = isEph && h.project
       ? `<div class="hc-proj sm mut">项目：${visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)}${h.spec || h.accel ? ` · ${esc(ephemeralSpec(h))}` : ""}</div>` : "";
-    body = `${projLine}${hostGpuBlock(h, gs)}<div class="hc-res">${cpuSpan}${memSpan}${diskSpan}</div>${customExtra}`;
+    body = `${maintBanner}${projLine}${hostGpuBlock(h, gs)}<div class="hc-res">${cpuSpan}${memSpan}${diskSpan}</div>${customExtra}`;
   } else {
-    body = `<div class="hc-off-msg sm">${offInner}</div>${customExtra}`;
+    body = `${maintBanner}<div class="hc-off-msg sm">${offInner}</div>${customExtra}`;
   }
   // 独立操作区（严格在 .hc-main 点击区之外，防误触；#1109：卡片墙/全部/独立主机页去除平铺管理与停 worker 按钮，仅留离线拉起与临时实例止损）
   const safeActs = [], dangerActs = [];
@@ -569,7 +571,7 @@ function hostCard(h, opts = {}) {
   const pinHtml = opts.pinnable ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
   return `<article class="hc${offCls}${isPage ? " hc-page" : ""}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-hcard="${esc(mode)}" data-mk="hc:${esc(h.id)}">`
     + `<div class="hc-main"${mainAttr}>`
-    + `<div class="hc-hd"><div class="hc-t">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hc-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${stNote}${tagsHtml ? `<span class="hc-tags">${tagsHtml}</span>` : ""}</div>`
+    + `<div class="hc-hd"><div class="hc-t">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hc-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${maintBadge ? ` ${maintBadge}` : ""}${stNote}${tagsHtml ? `<span class="hc-tags">${tagsHtml}</span>` : ""}</div>`
     + `<div class="hc-meta">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}</div></div>`
     + `${body}</div>${actsHtml}${fb ? `<div class="hc-fb">${fb}</div>` : ""}</article>`;
 }
@@ -1953,11 +1955,11 @@ function svcCard() {
   const pause = V.pause_until && V.pause_until > now ? V.pause_until : null;
   const tiles = [
     tile("开机", V.boot ? dur(now - V.boot) : "—", V.boot ? `${ts(V.boot)} 起` : "", ["uptime"], `开机超过 ${L.uptime_d} 天提醒装更新、重启一次`),
-    tile("待重启", V.reboot ? "要重启" : V.boot ? "不用" : "—", V.reboot ? `等了 ${dur(now - V.reboot)}` : "没有挂着的", ["reboot"], `装完更新等重启超过 ${dur(L.reboot_s)} 提醒`),
+    tile("待重启", V.reboot_risk ? "高风险" : V.reboot ? "要重启" : V.boot ? "不用" : "—", V.reboot ? `等了 ${dur(now - V.reboot)}` : V.reboot_risk ? "可能自动重启" : "没有挂着的", ["reboot", "reboot_risk"], `装完更新等重启超过 ${dur(L.reboot_s)} 提醒；自动安装或暂停临期时立即提醒`),
     tile("待装更新", ul == null ? "—" : ul.length ? `${ul.length}<small>个</small>` : "无", u.err && ul == null ? "读不了" : ul && ul.length ? (sec ? `安全更新 ${sec} 个` : "没有安全更新") : u.at ? `${src} ${tsNear(u.at)}` : "",
       ["updates"], [`${src}${u.at ? ` ${ts(u.at)}` : ""}；安全更新挂了 ${dur(L.sec_s)}、其余挂了 ${dur(L.any_s)} 以上标出（只在这里显示，不推送）`, ...(ul || []).map(x => `${x.sec ? "[安全] " : ""}${x.title}${x.since ? `（已挂 ${dur(now - x.since)}）` : ""}`),
         u.err ? `这次没读出：${u.err}` : ""].filter(Boolean).join("\n")),
-    tile("更新方式", au ? (au.manual ? "手动装" : "自动装") : "—", pause ? `暂停到 ${tsMD(pause)}` : au ? esc(au.text) : "", ["pause"],
+    tile("更新方式", au ? (au.manual ? "手动装" : "自动装") : "—", pause ? `暂停到 ${tsMD(pause)}` : au ? esc(au.text) : "", ["pause", "pause_expired"],
       [au ? `${au.text}${au.manual ? "" : "：会自动装更新并在夜里重启，建议改为通知后手动装"}` : "", pause ? `暂停更新到 ${ts(pause)}，${dur(L.pause_s)} 内到期提醒` : ""].filter(Boolean).join("\n"), au && !au.manual ? "cau subhit" : "subhit"),
     tile("Windows 内存", gib(wm.free), wm.total ? `可用 · 共 ${mb2g(wm.total)} GiB` : "", ["win_mem"], `可用低于 ${mb2g(L.win_free_mb)} GiB 持续 ${dur(L.low_s)} 提醒`),
     tile("WSL 内存", gib(sm.avail), sm.total ? `可用 · 上限 ${mb2g(sm.total)} GiB${V.oom?.n ? ` · OOM ${V.oom.n} 次` : ""}` : "", ["wsl_mem", "oom"],

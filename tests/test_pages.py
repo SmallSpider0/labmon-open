@@ -1723,5 +1723,105 @@ class TimelineSelfFocusCssTest(SmallTest):
         self.assertIn("左端带实色竖杠", intro_html)
 
 
+class HostMaintenancePageTest(LargeTest):
+    """#1369 PR2：主机维护唯一徽标/横幅、主机卡与共享主机卡展示、详情抽屉权限隔离与离线预览。"""
+
+    def _run_maint_node(self, js, payload):
+        return subprocess.run(
+            [NODE, "-e", js], input=json.dumps(payload), cwd=ROOT,
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+
+    def test_host_maint_badge_banner_and_cards(self):
+        from pages import snapshots as S
+        ov = S.overview_host_maint()
+        html = C.render_page("overview.html", ov)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const me={name:'boss',admin:true,entry:'lan',ops:true,scopes:['admin']};\n"
+            "const w=mkCtx(m[1], p.ov, {hash:'#/hosts',filename:'overview.js',live:true,me});\n"
+            "const hcDrn=run(w,'hostCard(D.hosts.find(h=>h.id===\"win-shared\"),{mode:\"hosts\"})');\n"
+            "const hcBlk=run(w,'hostCard(D.hosts.find(h=>h.id===\"srv-a\"),{mode:\"page\"})');\n"
+            "const hcRsk=run(w,'hostCard(D.hosts.find(h=>h.id===\"win-risk\"),{mode:\"hosts\"})');\n"
+            "const shPg=run(w,'(() => { location.hash=\"#/pool/shared\"; return poolPage(); })()');\n"
+            "const svc=run(w,'svcCard()');\n"
+            "const alBlk=run(w,'alertsOf(D.hosts.find(h=>h.id===\"srv-a\")).map(a=>a.msg)');\n"
+            "const stReb=run(w,'hostState({id:\"x\",label:\"x\",error:\"ssh timeout\",maintenance:{state:\"rebooting\",reason:\"等待重启\"}}, D.generated)');\n"
+            "console.log(JSON.stringify({\n"
+            "  drnCard: hcDrn.includes('维护排空中') && hcDrn.includes('data-maint-banner=\"draining\"'),\n"
+            "  blkCard: hcBlk.includes('维护已熔断') && hcBlk.includes('data-maint-banner=\"blocked\"'),\n"
+            "  rskCard: hcRsk.includes('待重启风险') && hcRsk.includes('data-maint-banner=\"idle\"'),\n"
+            "  sharedPool: shPg.includes('win-shared') && shPg.includes('维护排空中') && shPg.includes('data-maint-banner=\"draining\"'),\n"
+            "  svcRisk: svc.includes('高风险') && svc.includes('待重启且更新可能自动重启'),\n"
+            "  blkAlert: alBlk.some(x=>x.includes('维护已熔断')),\n"
+            "  rebSoft: stReb.code==='prep' && stReb.detail==='重启中',\n"
+            "}));\n"
+        )
+        proc = self._run_maint_node(js, {"html": html, "ov": ov})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"#1369 维护卡片/状态断言失败 {k}: {res}")
+
+    def test_host_maint_drawer_permissions_and_actions(self):
+        from pages import snapshots as S
+        ov = S.overview_host_maint()
+        html = C.render_page("overview.html", ov)
+        js = (
+            "const fs=require('fs'), {mkCtx, run, fire}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const mk=(me)=>mkCtx(m[1], p.ov, {hash:'#/hosts',filename:'overview.js',live:true,me});\n"
+            "const wU=mk({name:'amy',admin:false,entry:'lan',ops:false,scopes:['project'],hosts:['win-shared','srv-a']});\n"
+            "const wP=mk({name:'boss',admin:true,entry:'public',ops:false,scopes:['admin']});\n"
+            "const wA=mk({name:'boss',admin:true,entry:'lan',ops:true,scopes:['admin']});\n"
+            "run(wA,'HMAINT.byHost[\"srv-a\"]={data:{state:\"blocked\",blocked:true,failures:2,last_error:\"pause_unverified\",can_reset:true},at:Date.now()};');\n"
+            "run(wA,'HMAINT.byHost[\"win-shared\"]={data:{state:\"draining\",running:2,can_cancel:true,action:\"install_and_reboot\",source:\"pause_expiry\"},at:Date.now()};');\n"
+            "run(wA,'HMAINT.byHost[\"win-risk\"]={data:{state:\"idle\",reboot_risk:true},at:Date.now()};');\n"
+            "const uDrw=run(wU,'hostDrawer(\"win-shared\")');\n"
+            "const pDrw=run(wP,'hostDrawer(\"win-shared\")');\n"
+            "const aBlk=run(wA,'hostDrawer(\"srv-a\")');\n"
+            "const aDrn=run(wA,'hostDrawer(\"win-shared\")');\n"
+            "const aStartPop=run(wA,'(() => { POP={k:\"hm-start\",id:\"win-risk\",hmAction:\"manual\"}; const s=hostDrawer(\"win-risk\"); POP=null; return s; })()');\n"
+            "const aSchedPop=run(wA,'(() => { POP={k:\"hm-sched\",id:\"win-risk\",hmAction:\"manual\",hmDur:5,until:\"\"}; const s=hostDrawer(\"win-risk\"); POP=null; return s; })()');\n"
+            "run(wA,'location.hash=DH.host(\"win-risk\"); render(false);');\n"
+            "const beforeClick=run(wA,'document.getElementById(\"drwp\").innerHTML.includes(\"确认开始\")');\n"
+            "const btn={disabled:false,dataset:{hmaintPop:'hm-start',hid:'win-risk'},closest:s=>s==='[data-hmaint-pop]'?btn:s==='.popw'?btn:null};\n"
+            "fire(wA,'click',btn);\n"
+            "const afterClick=run(wA,'document.getElementById(\"drwp\").innerHTML.includes(\"确认开始\")');\n"
+            "const clickOpensPop=!beforeClick && afterClick;\n"
+            "console.log(JSON.stringify({\n"
+            "  userPublicOnly: uDrw.includes('维护排空中') && !uDrw.includes('data-hmaint-pop') && !uDrw.includes('pause_unverified'),\n"
+            "  pubLanTip: pDrw.includes('请在内网入口管理主机维护') && !pDrw.includes('data-hmaint-pop'),\n"
+            "  admReset: aBlk.includes('解除熔断') && aBlk.includes('未能核实暂停更新生效') && aBlk.includes('data-hmaint-pop=\"hm-reset\"'),\n"
+            "  admCancel: aDrn.includes('取消维护') && aDrn.includes('安装更新并按需重启') && aDrn.includes('data-hmaint-pop=\"hm-cancel\"'),\n"
+            "  admStartWinTask: aStartPop.includes('data-hmaint-go=\"start\"') && aStartPop.includes('data-hmaint-act=\"install_and_reboot\"') && aStartPop.includes('data-hmaint-act=\"refresh_pause\"'),\n"
+            "  admSchedSegDur: aSchedPop.includes('class=\"seg\"') && aSchedPop.includes('data-hmaint-dur=\"5\"') && !aSchedPop.includes('id=\"hm-dur\"'),\n"
+            "  clickOpensPop,\n"
+            "}));\n"
+        )
+        proc = self._run_maint_node(js, {"html": html, "ov": ov})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"#1369 维护抽屉权限/操作断言失败 {k}: {res}")
+
+    def test_preview_host_maint_dual_view(self):
+        for who in ("admin", "public", "user"):
+            with self.subTest(who), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
+                try:
+                    out = Path(d, "site")
+                    preview.build(out, "host_maint", preview.accounts(who))
+                    ov = json.loads((out / "overview.json").read_text(encoding="utf-8"))
+                    self.assertTrue(any(h.get("maintenance") for h in ov.get("hosts", [])))
+                    det_f = out / "api" / "host" / "maint_details.json"
+                    self.assertEqual(det_f.is_file(), who == "admin")
+                finally:
+                    from labmon import store as _store
+                    _store.close_all()
+
+
 if __name__ == "__main__":
     unittest.main()

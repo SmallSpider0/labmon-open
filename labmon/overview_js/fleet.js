@@ -894,6 +894,210 @@ function hostSharingSummary(h, meta = null) {
     ? ` <a href="${open ? esc(DH.shared(h.id)) : "#/pool/shared"}">去算力池页配置 →</a>` : "";
   return scope + (open ? " · " + esc(hostWeightSummary(board || h, meta)) : "") + link;
 }
+// 主机优雅维护管理区（#1369）：唯一权限判断、管理详情懒加载、二次确认弹窗与提交；严格遵循后端 /api/host/maint* 契约
+const HMAINT = {byHost: {}, busy: "", msg: null, err: null};
+const HMAINT_LAN_TIP = "请在内网入口管理主机维护";
+function canHostMaint(h) {
+  if (!h || isEphemeralHost(h) || !hostSupports(h, "host_maint").ok) return false;
+  if (!LIVE || !ME?.admin || ME.entry !== "lan" || !ME.scopes?.includes("admin")) return false;
+  if (h.owner && String(ME.name || "").toLowerCase() !== String(h.owner).toLowerCase()) return false;
+  return true;
+}
+function hostMaintLanNote(h) {
+  if (!h || isEphemeralHost(h) || !hostSupports(h, "host_maint").ok) return "";
+  if (!LIVE || !ME?.admin || canHostMaint(h)) return "";
+  if (h.owner && String(ME.name || "").toLowerCase() !== String(h.owner).toLowerCase()) return "";
+  return HMAINT_LAN_TIP;
+}
+function hostMaintNeed(id, force = false) {
+  const h = (D.hosts || []).find(x => x.id === id);
+  if (!h || !canHostMaint(h)) return;
+  const cur = HMAINT.byHost[id];
+  if (!force && cur && (cur.loading || (cur.at && Date.now() - cur.at < 15000))) return;
+  HMAINT.byHost[id] = {data: cur?.data || null, at: cur?.at || 0, loading: true, err: null};
+  api(`api/host/maint?id=${encodeURIComponent(id)}`, {cache: "no-store"}).then(async r => {
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    HMAINT.byHost[id] = {data: j.maintenance || null, at: Date.now(), loading: false, err: null};
+    render(false);
+  }).catch(e => {
+    HMAINT.byHost[id] = {data: HMAINT.byHost[id]?.data || null, at: Date.now(), loading: false, err: e?.message || String(e)};
+    render(false);
+  });
+}
+function hostMaintActionPick(h, curAction) {
+  if (!hostSupports(h, "win_maint_task").ok) return "";
+  const cur = curAction || "manual";
+  const opts = [
+    ["manual", "手动维护（仅排空）", "排空后等待人工处理，再点完成并核验"],
+    ["install_and_reboot", "安装更新并按需重启", "排空后交由本地 Windows 执行器装更新并重启"],
+    ["refresh_pause", "刷新暂停更新", "排空后仅刷新 Windows 暂停更新期限"],
+  ];
+  return `<div class="hm-fld"><span class="sm">维护方式</span><div class="hm-rad">${opts.map(([v, lbl, sub]) =>
+    `<label><input type="radio" name="hm-act" value="${v}" data-hmaint-act="${v}"${cur === v ? " checked" : ""}><span><b>${esc(lbl)}</b> <span class="sm mut">${esc(sub)}</span></span></label>`
+  ).join("")}</div></div>`;
+}
+function hostMaintPopBtns(h, det) {
+  const m = det || h.maintenance || {};
+  const st = String(m.state || "idle");
+  const busy = HMAINT.busy === h.id;
+  const dis = busy ? " disabled" : "";
+  const btns = [];
+  const idleOrFailed = (st === "idle" || st === "failed") && !m.can_cancel && !m.can_finish && !m.can_reset;
+  if (idleOrFailed) {
+    const openStart = popIs("hm-start", h.id);
+    const actCur = openStart ? (POP.hmAction || "manual") : "manual";
+    const startBody = `<div><b>立即安排维护</b></div><div class="sm mut" style="margin-top:4px">从下一轮开始排空，窗口 5 小时，等在跑任务自然结束。</div>`
+      + hostMaintActionPick(h, actCur)
+      + (openStart && POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
+    btns.push(popConfirm(
+      `<button type="button" class="btn pri mini-btn" data-hmaint-pop="hm-start" data-hid="${esc(h.id)}"${dis}>立即维护</button>`,
+      openStart, startBody,
+      `<button type="button" class="btn pri" data-hmaint-go="start" data-hid="${esc(h.id)}"${dis}>${busy ? "提交中…" : "确认开始"}</button>`,
+      true
+    ));
+    const openSched = popIs("hm-sched", h.id);
+    const durH = openSched ? (Number(POP.hmDur) || 5) : 5;
+    const schedAct = openSched ? (POP.hmAction || "manual") : "manual";
+    const durOpts = [[2, "2h"], [5, "5h"], [8, "8h"], [12, "12h"], [24, "24h"]];
+    const schedBody = `<div><b>预约维护窗口</b></div><div class="hm-flds">`
+      + whenPick("hm-at", "开始时间", openSched ? POP.until : "", "清空", "请选择将来的开始时间", {fresh: openSched && POP.wnow, stop: openSched && POP.stop})
+      + `<div class="hm-fld"><span class="sm">窗口时长</span><div class="seg" role="radiogroup" aria-label="窗口时长">${durOpts.map(([v, l]) => `<button type="button" role="radio" aria-checked="${durH === v ? "true" : "false"}" class="${durH === v ? "on" : ""}" data-hmaint-dur="${v}">${l}</button>`).join("")}</div></div>`
+      + hostMaintActionPick(h, schedAct)
+      + `</div>`
+      + (openSched && POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
+    btns.push(popConfirm(
+      `<button type="button" class="btn mini-btn" data-hmaint-pop="hm-sched" data-hid="${esc(h.id)}"${dis}>预约维护</button>`,
+      openSched, schedBody,
+      `<button type="button" class="btn pri" data-hmaint-go="schedule" data-hid="${esc(h.id)}"${dis}>${busy ? "提交中…" : "确认预约"}</button>`,
+      true
+    ));
+  }
+  if (m.can_cancel) {
+    const openCan = popIs("hm-cancel", h.id);
+    const canBody = `<div><b>取消本次维护？</b></div><div class="sm mut" style="margin-top:4px">撤销维护预约并解除维护排空，已有的人工排空不受影响。</div>`
+      + (openCan && POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
+    btns.push(popConfirm(
+      `<button type="button" class="btn mini-btn" data-hmaint-pop="hm-cancel" data-hid="${esc(h.id)}"${dis}>取消维护</button>`,
+      openCan, canBody,
+      `<button type="button" class="btn pri" data-hmaint-go="cancel" data-hid="${esc(h.id)}"${dis}>${busy ? "提交中…" : "确认取消"}</button>`,
+      false
+    ));
+  }
+  if (m.can_finish) {
+    const openFin = popIs("hm-finish", h.id);
+    const finBody = `<div><b>申请完成并核验？</b></div><div class="sm mut" style="margin-top:4px">确认人工维护已完成（或已核查结果），看板将在核验恢复后解除排空。</div>`
+      + (openFin && POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
+    btns.push(popConfirm(
+      `<button type="button" class="btn pri mini-btn" data-hmaint-pop="hm-finish" data-hid="${esc(h.id)}"${dis}>完成并核验</button>`,
+      openFin, finBody,
+      `<button type="button" class="btn pri" data-hmaint-go="finish" data-hid="${esc(h.id)}"${dis}>${busy ? "提交中…" : "确认提交"}</button>`,
+      false
+    ));
+  }
+  if (m.can_reset) {
+    const openRst = popIs("hm-reset", h.id);
+    const rstBody = `<div><b>解除维护熔断？</b></div><div class="sm mut" style="margin-top:4px">先核对宿主机与 worker 状态，确认上一笔维护已收尾。解除后将清零失败计数并恢复维护能力，保留上次错误记录。</div>`
+      + (openRst && POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
+    btns.push(popConfirm(
+      `<button type="button" class="btn dng mini-btn" data-hmaint-pop="hm-reset" data-hid="${esc(h.id)}"${dis}>解除熔断</button>`,
+      openRst, rstBody,
+      `<button type="button" class="btn dng" data-hmaint-go="reset" data-hid="${esc(h.id)}"${dis}>${busy ? "提交中…" : "确认解除"}</button>`,
+      false
+    ));
+  }
+  return btns;
+}
+function hostMaintSec(h, now) {
+  if (!h || isEphemeralHost(h)) return "";
+  const can = canHostMaint(h);
+  const lanNote = hostMaintLanNote(h);
+  const entry = can ? HMAINT.byHost[h.id] : null;
+  const det = entry?.data || null;
+  const ms = hostMaintState(h, now, det);
+  if (!ms && !can && !lanNote) return "";
+  if (LIVE && ME && !ME.admin) {
+    return ms ? dSec(`主机维护${helpTip("host_maint")}`, hostMaintBanner(h, now)) : "";
+  }
+  const parts = [];
+  if (ms) parts.push(hostMaintBanner(h, now, {detail: det}));
+  else if (can) parts.push(`<div class="sm mut">当前没有进行中的维护计划。</div>`);
+  if (det) {
+    const kv = [];
+    if (det.action) kv.push(["维护方式", esc(HOST_MAINT_ACTIONS[det.action] || det.action)]);
+    if (det.source) kv.push(["触发来源", esc(HOST_MAINT_SOURCES[det.source] || det.source)]);
+    if (det.phase) kv.push(["执行阶段", esc(HOST_MAINT_PHASES[det.phase] || det.phase)]);
+    if (det.pause_until) kv.push(["暂停更新到期", ts(det.pause_until)]);
+    if (det.watchdog_ready_at) kv.push(["看门狗就绪", tsNear(det.watchdog_ready_at)]);
+    if (det.deferred > 0) kv.push(["已顺延", `${det.deferred} 次`]);
+    if (det.failures > 0) kv.push(["连续失败", `<span style="color:var(--bad)">${det.failures} 次</span>`]);
+    if (det.result) kv.push(["上次结果", `${esc(HOST_MAINT_RESULTS[det.result] || det.result)}${det.completed_at ? ` <span class="sm mut">（${tsNear(det.completed_at)}）</span>` : ""}`]);
+    if (det.last_error) kv.push(["上次原因", `<span style="color:var(--bad)">${esc(hostMaintErrText(det.last_error))}</span>`]);
+    if (kv.length) parts.push(kvHtml(kv));
+  } else if (can && entry?.loading) {
+    parts.push(`<div class="sm mut" style="margin-top:4px">正在读取维护详情…</div>`);
+  } else if (can && entry?.err) {
+    parts.push(`<div class="rn-err">读取维护详情失败：${esc(entry.err)}</div>`);
+  }
+  if (can) {
+    const btns = hostMaintPopBtns(h, det);
+    if (btns.length) parts.push(`<div class="hm-acts">${btns.join("")}</div>`);
+  } else if (lanNote) {
+    parts.push(`<div class="sm mut" style="margin-top:6px">${esc(lanNote)}</div>`);
+  }
+  if (HMAINT.msg?.id === h.id) parts.push(`<div class="rn-state">${esc(HMAINT.msg.m)}</div>`);
+  if (HMAINT.err?.id === h.id) parts.push(`<div class="rn-err">${esc(HMAINT.err.m)}</div>`);
+  return dSec(`主机维护${helpTip("host_maint")}`, parts.join(""));
+}
+async function hostMaintAct(hid, op) {
+  const h = (D.hosts || []).find(x => x.id === hid);
+  if (!h || !canHostMaint(h) || HMAINT.busy) return;
+  const payload = {id: hid};
+  if (op === "start" || op === "schedule") {
+    const act = POP?.hmAction || "manual";
+    if (act !== "manual" && hostSupports(h, "win_maint_task").ok) payload.action = act;
+  }
+  if (op === "schedule") {
+    if (whenStop("hm-at", POP?.until, POP?.wnow)) {
+      if (POP) POP.stop = true;
+      return;
+    }
+    const at = Math.floor(whenT(POP.until));
+    const durH = Math.min(24, Math.max(1, Number(POP?.hmDur) || 5));
+    payload.at = at;
+    payload.until = at + durH * 3600;
+  }
+  HMAINT.busy = hid;
+  HMAINT.msg = null;
+  HMAINT.err = null;
+  if (POP) POP.err = null;
+  render(false);
+  try {
+    const r = await postJSON(`api/host/maint/${op}`, payload);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    if (j.maintenance) HMAINT.byHost[hid] = {data: j.maintenance, at: Date.now(), loading: false, err: null};
+    const okMsg = {
+      start: "已开始安排维护，下一轮将启动排空。",
+      schedule: "已预约维护窗口。",
+      cancel: "已提交取消维护，下一轮将撤回维护指令。",
+      finish: "已提交完成核验，待核验恢复后解除排空。",
+      reset: "已解除维护熔断。",
+    }[op] || "操作已提交。";
+    HMAINT.msg = {id: hid, m: okMsg};
+    whenBlur();
+    popClose();
+    poll();
+  } catch (e) {
+    const m = e?.message || String(e);
+    if (POP) POP.err = m;
+    else HMAINT.err = {id: hid, m};
+  } finally {
+    HMAINT.busy = "";
+    render(false);
+  }
+}
+
 function hostDrawer(id) {
   const h = (D.hosts || []).find(x => x.id === id);
   if (!h) {
@@ -906,6 +1110,7 @@ function hostDrawer(id) {
   const selfView = LIVE && ME && !ME.admin, isAdm = !LIVE || !!ME?.admin;
   const info = h.status?.info || {}, run = jobsOf(h), wait = h.status?.waiting || [];
   if (isLoc) standaloneMetaNeed();
+  if (canHostMaint(h)) hostMaintNeed(h.id);
   const meta = isLoc ? standaloneMetaOf(h.id) : null;
   const srv = !isEph && !isLoc ? srvForHost(h) : null;
   const canSrv = !!(srv && (!selfView || !h.pool_id));
@@ -954,7 +1159,7 @@ function hostDrawer(id) {
   }
 
   const kv = [
-    ["状态", `${hostStateBadge(h, now)}${stExtra ? ` <span class="sm mut">· ${stExtra}</span>` : ""}`],
+    ["状态", `${hostStateBadge(h, now)}${!isEph && hostMaintBadge(h, now, {compact: true}) ? ` ${hostMaintBadge(h, now, {compact: true})}` : ""}${stExtra ? ` <span class="sm mut">· ${stExtra}</span>` : ""}`],
     ["标签", tagsHtml || `<span class="mut">共享盘常驻主机</span>`],
     ["到期", expiryVal],
     ["盘", diskVal],
@@ -1077,11 +1282,12 @@ function hostDrawer(id) {
   const canQ = !isEph && hostSupports(h, "queue").ok;
   const alHtml = alertBox(alertsOf(h), ST.get("agal", false));
   const rnHtml = !isEph && hostSupports(h, "platform_renew").ok ? renewCard(h) : "";
+  const hmHtml = hostMaintSec(h, now);
   const adHtml = h.status && canQ ? adoptCard(h) : "";
   const av = `<span class="fav">${icon(c.link === "push" ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`;
   return dHead(av, esc(h.label || h.id), esc(h.id), dNav(hostOrder(), h.id), ` ${hostStateBadge(h, now)}`)
     + `<div class="db">
-      ${alHtml}${rnHtml}${adHtml}
+      ${alHtml}${rnHtml}${hmHtml}${adHtml}
       ${dSec("概况", kvHtml(kv) + detailFold + `<div class="rn">${acts.join("")}</div>` + feedback)}
       ${canSrv ? srvNowSec(srv) : hostNowSec(h)}
       ${hostWorkSec(h, {srv: canSrv ? srv : null})}

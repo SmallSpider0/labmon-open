@@ -1772,9 +1772,10 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
     : (h.gpus > 0 ? `${h.gpus} 卡` : "");
   const isWide = (cards?.length || h.gpus || 0) > 4;
   const rnBadge = eh ? renewChip(eh) : "";
+  const mtBadge = eh ? hostMaintBadge(eh, now, {compact: true, noRiskExtra: true}) : "";
   const stBadge = h.returned ? `<span class="badge b-mute">已归还</span>`
-    : !h.online ? `<span class="badge b-bad">离线</span>`
-    : rnBadge || (h.drain ? `<span class="badge b-warn">排空中等待在跑完</span>`
+    : !h.online ? (mtBadge || `<span class="badge b-bad">离线</span>`)
+    : mtBadge || rnBadge || (h.drain ? `<span class="badge b-warn">排空中等待在跑完</span>`
     : h.deadline ? `<span class="badge b-mute">软截止控流</span>` : "");
   const etaTag = h.online && h.gpus > 0
     ? (h.free_gpus > 0
@@ -2486,8 +2487,9 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
   const u24Html = poolUtil24h(p, wd);
   const schedFreeN = poolSchedFreeGpus(p);
   const topRightStat = `在线 ${p.online}/${p.total} 台 · 可立跑 ${schedFreeN}/${p.gpus} 卡`;
-  const kind = host ? '<span class="badge b-mute">独立共享</span>'
+  const kind = host ? `<span class="badge b-mute">独立共享</span>${hostMaintBadge(host, now, {compact: true})}`
     : `<code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}`;
+  const hostMaintHtml = host ? hostMaintBanner(host, now) : "";
   const action = host
     ? `<span class="pool-host-actions">${poolEditBtn(p.id, host)}<a class="pool-host-link sm" href="${esc(DH.host(host.id))}" data-drw="${esc(DH.host(host.id))}">主机详情 →</a></span>`
     : poolEditBtn(p.id);
@@ -2498,6 +2500,7 @@ function poolCard(p, hostsById, adminView, now, {candHtml = ""} = {}) {
         <span class="pool-top-r"><span class="sm mut num nw">${esc(topRightStat)}</span>${u24Html}${action}</span>
       </div>
       ${memTag ? `<div class="pool-top-sub">${memTag}</div>` : ""}
+      ${hostMaintHtml}
       ${slimBarHtml}
     </div>
     <div class="pool-ws-grid">
