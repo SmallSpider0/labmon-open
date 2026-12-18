@@ -247,7 +247,7 @@ CN 可用看板账号和设备名（例如 `alice-laptop`），通过可信渠�
 
 ## Windows 维护任务
 
-只在维护者确认可无人值守重启的专用 Windows 宿主上启用。看板和目标 worker 都要运行在同一台 Windows 的 WSL2 中。远程主机、原生 Windows worker 或无法核对绑定时不出票。先验证无人登录时 WSL、用户级 systemd、`labmon.service` 和 worker 能随 Windows 冷启动恢复。确认没有桌面用户、其他 WSL 实例或未受管任务需要这台机器。无法保证时只用[手动维护](workbench.md#主机维护)。
+只在维护者确认可无人值守重启的 Windows 宿主上启用。看板和目标 worker 都要运行在同一台 Windows 的 WSL2 中。远程主机、原生 Windows worker 或无法核对绑定时不出票。先验证无人登录时 WSL、用户级 systemd、`labmon.service` 和 worker 能随 Windows 冷启动恢复。确认重启不会中断桌面工作、其他 WSL 实例或未受管任务。无法保证时只用[手动维护](workbench.md#主机维护)。
 
 在已有的 `[[hosts]]` 条目内配置。以下是默认值。
 
@@ -272,6 +272,8 @@ maint_before_days = 5
 .\tools\win\install-win-maint-task.ps1 -HostId a -ServiceSid 'S-1-5-21-111111111-222222222-333333333-1001'
 ```
 
+物理机兼用于日常打印或共用桌面时，管理员可在安装命令中加 `-AllowConsoleUser printer`，指定一个自动登录的本地普通账号。仅填用户名，不带域名或主机名。看板不能读取或修改此设置。键鼠空闲满 30 分钟即可重启，离开前请保存文档。
+
 若 worker 在另一个 Windows 账号下运行，先确认该账号能从 WSL 读取 `/mnt/c/ProgramData/labmon-maint/outbox/capability.json`。需要授权时，安装命令加 `-WorkerSid 'S-1-5-21-111111111-222222222-333333333-1002'`，换成 worker 账号的 SID。该参数只授予 `outbox` 及其内容读取和执行权限，省略时权限不变。
 
 安装器拒绝已有目录或同名任务。执行脚本以带 BOM 的 UTF-8 写入，供 Windows PowerShell 5.1 识别中文。计划任务仅为本次 PowerShell 进程指定 `-ExecutionPolicy Bypass`，不改系统执行策略。检查 `C:\ProgramData\labmon-maint\` 的 NTFS 权限。仅 SYSTEM 与管理员可改 `bin`、`state`、`outbox`，服务账号不能读私有 `state`，仅能在 `inbox` 交票和确认停服。与只读体检任务 `labmon-wu` 分开。不要共用可写脚本、创建链接或向普通用户开放目录。
@@ -282,7 +284,7 @@ SYSTEM 在开机和每分钟检查一次，空闲时只更新能力信息。看�
 
 看板开启两小时计划维护，等六分钟给看门狗轮询，再核对排空回显、本机心跳、当前配置和主租约。票据有效五分钟，先登记消费再执行。开机恢复只核验已登记的重启，不重做安装。
 
-执行器在开始安装流程、实际安装和重启前检查登录状态。检测到控制台用户、`explorer` 或仍有关联进程的 RDP 会话时，报 `interactive` 并停止。忽略注销后残留的无进程 RDP 记录。
+执行器在开始安装流程、实际安装和重启前检查登录状态。有关联进程的 RDP 会话一律阻止维护，注销后残留的空会话忽略。默认有控制台用户或 `explorer.exe` 就停止。指定账号后，已登录的控制台用户和所有 `explorer.exe` 的所有者都须与该账号同名，且控制台空闲满 30 分钟。自动登录后从未输入时从登录算起。身份或空闲时间无法核实时停止，回报 `interactive`。
 
 按 [WUA 接口](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/searching--downloading--and-installing-updates)搜索软件更新，跳过驱动、预览和功能升级，需接受许可或交互时停止。需要重启时，看板按票号启动独立用户单元运行 `tools/wsl/maint-stop.py`。受理结果不明时先核对同名单元，未受理才重试。确认看板已停才签回同笔确认。确认有效一分钟，缺失或过期禁止重启。每笔最多重启一次，三分钟后仍未重启则尝试恢复服务。
 

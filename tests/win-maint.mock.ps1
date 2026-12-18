@@ -20,6 +20,14 @@ function Test-Pending { $mock.pending }
     [void][IO.Directory]::CreateDirectory((Join-Path $root 'state'))
     [void][IO.Directory]::CreateDirectory((Join-Path $root 'outbox'))
     [IO.File]::WriteAllText((Join-Path $root 'state/host.txt'),'local')
+    $allowFile = Join-Path $root 'state/allow_console_user.txt'
+    Assert-True ((Get-AllowConsoleUser) -eq '')
+    foreach ($bad in @('Administrator','SYSTEM','TrustedInstaller','a\b','a@b',' printer','a b',"a`n",('a' * 65))) {
+      [IO.File]::WriteAllText($allowFile,$bad)
+      Assert-True ((Get-AllowConsoleUser) -eq '')
+    }
+    [IO.File]::WriteAllText($allowFile,'printer')
+    Assert-True ((Get-AllowConsoleUser) -ceq 'printer')
     $file = Join-Path $root 'outbox/capability.json'
     Publish-Capability
     $first = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file))
@@ -36,8 +44,19 @@ function Test-Pending { $mock.pending }
   }
 }
 function Publish-Capability {}
+function Get-AllowConsoleUser { $mock.allow }
+function Get-ConsoleIdleSeconds { $mock.idle }
+function Invoke-CimMethod($InputObject,$MethodName,$ErrorAction) {
+  Assert-True ($MethodName -eq 'GetOwner')
+  if ($InputObject.fail) { throw '查询失败' }
+  return $InputObject
+}
 function Get-CimInstance($ClassName,$Filter) {
   if ($ClassName -eq 'Win32_ComputerSystem') { return @{UserName=$mock.user} }
+  if ($ClassName -eq 'Win32_Process') {
+    Assert-True ($Filter -eq "Name='explorer.exe'")
+    return $mock.owners
+  }
   Assert-True ($ClassName -eq 'Win32_LogonSession' -and $Filter -eq 'LogonType=10')
   return $mock.sessions
 }
@@ -53,14 +72,37 @@ Assert-Unattended
 $mock.sessions = @(@{busy=$false})
 Assert-Unattended
 $mock.sessions += @{busy=$true}
-Expect-Error 'interactive' { Assert-Unattended }
+Expect-Error 'interactive session active' { Assert-Unattended }
 $mock.sessions = @()
 $mock.user = 'demo'
-Expect-Error 'interactive' { Assert-Unattended }
+Expect-Error 'interactive session active' { Assert-Unattended }
 $mock.user = $null
 $mock.explorer = $true
-Expect-Error 'interactive' { Assert-Unattended }
+Expect-Error 'interactive session active' { Assert-Unattended }
 $mock.explorer = $false
+$mock.allow = 'printer'
+$mock.user = 'HOST\Printer'
+$mock.idle = 1800
+$mock.owners = @(@{ReturnValue=0; User='PRINTER'})
+Assert-Unattended
+$mock.sessions = @(@{busy=$true})
+Expect-Error 'interactive session active' { Assert-Unattended }
+$mock.sessions = @()
+$mock.user = 'HOST\other'
+Expect-Error 'interactive session active' { Assert-Unattended }
+$mock.user = $null
+foreach ($idle in @(-1,1799)) {
+  $mock.idle = $idle
+  Expect-Error 'interactive session active' { Assert-Unattended }
+}
+$mock.idle = 1800
+Assert-Unattended
+foreach ($bad in @(@{ReturnValue=0; User='other'},@{ReturnValue=2; User='printer'},@{fail=$true})) {
+  $mock.owners = @(@{ReturnValue=0; User='printer'},$bad)
+  Expect-Error 'interactive session active' { Assert-Unattended }
+}
+$mock.owners = @()
+$mock.allow = ''
 function Read-Inbox($Name) { $mock.ack }
 function Start-Sleep { param($Seconds) $mock.clock += $Seconds }
 function Restart-Computer { param([switch]$Force) $mock.restarts++ }

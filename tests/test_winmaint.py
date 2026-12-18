@@ -62,6 +62,51 @@ class Wire(SmallTest):
         self.assertIn("[IO.File]::WriteAllText($tmp,$scriptText,[Text.UTF8Encoding]::new($true))", setup)
         self.assertIn(r'[IO.File]::Move($tmp,"$root\bin\labmon-win-maint.ps1")', setup)
 
+    def test_console_user_install(self):
+        setup = (SCRIPTS / "install-win-maint-task.ps1").read_text(encoding="utf-8-sig")
+        script = (SCRIPTS / "labmon-win-maint.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("[string]$AllowConsoleUser = ''", setup)
+        self.assertLess(setup.index("if (!(Test-ConsoleUserName $AllowConsoleUser))"), setup.index("New-ProtectedDirectory"))
+        self.assertIn("if (Test-ConsoleUserName $name)", script)
+        self.assertIn(r"$Name -cmatch '^[A-Za-z0-9._-]{1,64}\z'", script)
+        self.assertIn("$Name -notin @('administrator','system','local service','network service','trustedinstaller')", script)
+        path = r'"$root\state\allow_console_user.txt"'
+        self.assertIn("Join-Path $root 'state/allow_console_user.txt'", script)
+        self.assertLess(setup.index(r"""New-ProtectedDirectory "$root\state" 'private'"""), setup.index(path))
+        self.assertIn("if ($Mode -ne 'private')", setup)
+        self.assertIn("if ($AllowConsoleUser) {\n  [IO.File]::WriteAllText($allowPath,$AllowConsoleUser,"
+                      "[Text.UTF8Encoding]::new($false))\n} else {\n  [IO.File]::Delete($allowPath)", setup)
+
+    def test_console_idle(self):
+        script = (SCRIPTS / "labmon-win-maint.ps1").read_text(encoding="utf-8-sig")
+        self.assertNotIn("GetLastInputInfo", script)
+        idle = script.split("function Get-ConsoleIdleSeconds {")[1].split("function Assert-Unattended")[0]
+        for part in ("uint id = WTSGetActiveConsoleSessionId()", "id == 0xFFFFFFFF", "WTSSessionInfo = 24",
+                     "WTSQuerySessionInformationW(IntPtr.Zero, id, WTSSessionInfo", "bytes < Marshal.SizeOf(typeof(WTSINFOW))",
+                     "SizeConst = 32)] public string WinStationName", "SizeConst = 17)] public string Domain",
+                     "SizeConst = 21)] public string UserName", "ConnectTime, DisconnectTime, LastInputTime, LogonTime, CurrentTime",
+                     "info.CurrentTime <= 0", "info.LastInputTime == 0 ? info.LogonTime : info.LastInputTime",
+                     "start <= 0", "(info.CurrentTime - start) / 10000000", "catch { return -1 }"):
+            self.assertIn(part, idle)
+        self.assertIn("WTSFreeMemory(buffer)", idle.split("finally {")[1])
+
+    def test_console_guard(self):
+        script = (SCRIPTS / "labmon-win-maint.ps1").read_text(encoding="utf-8-sig")
+        guard = script.split("function Assert-Unattended {")[1].split("\n}")[0]
+        rdp, console = guard.split("$allow = Get-AllowConsoleUser")
+        self.assertRegex(rdp, r"Get-CimAssociatedInstance[^\n]+\n\s+throw 'interactive session active'")
+        self.assertNotIn("return", rdp)
+        self.assertIn("if (!$allow)", console)
+        self.assertIn(r"$user -replace '^[^\\]+\\',''", console)
+        self.assertIn("Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\"", console)
+        owners, idle = console.split("foreach ($process in $explorers) {")[1].split("\n  }", 1)
+        self.assertIn("Invoke-CimMethod -InputObject $process -MethodName GetOwner -ErrorAction Stop", owners)
+        self.assertIn("catch { throw 'interactive session active' }", owners)
+        self.assertIn("$owner.ReturnValue -ne 0", owners)
+        self.assertIn("[string]::Equals($owner.User,$allow,[StringComparison]::OrdinalIgnoreCase)", owners)
+        self.assertIn("(Get-ConsoleIdleSeconds) -lt 1800", idle)
+        self.assertIn("if ($why -eq 'interactive session active') { $why = 'interactive' }", script)
+
     def test_rdp_requires_process(self):
         script = (SCRIPTS / "labmon-win-maint.ps1").read_text(encoding="utf-8-sig")
         guard = script.split("function Assert-Unattended {")[1].split("\n}")[0]
