@@ -187,7 +187,8 @@ class DepsTest(UnitBase, LargeTest):
         # 2) 已 stopped 的旧主机留有更晚的旧 plan：不污染 peer_ends / self.ends，且不再维护旧 peer_end 兼容表；
         # 3) 依赖之一刚 .done（旧 ends 记着 14 小时后）：同轮 why 不再被已 done 的旧项拉高；
         # 4) 本机 4 层依赖链（清单倒序：s3 → s2 → s1 → t0）：forecast 迭代收敛，why 预计时刻与 start 一致。
-        now = time.time()
+        # 与真实 plan 一样用整秒，避免分钟末的小数秒在 start 取整后进位。
+        now = self.hosts.freeze(1_800_000_000)
         self.cards(40000)
         qs = self.hosts.queues({
             "a_wait": ["w_peer|true   # gpus=0 est_min=10 after=pb/p_fast,pb/p_done"],
@@ -215,8 +216,7 @@ class DepsTest(UnitBase, LargeTest):
             self.assertAlmostEqual(w1["s3"]["start"] - w1["s1"]["start"], 90 * 60, delta=120)
 
             # 第 2 轮（推进 PEER_EVERY，但仍未到 FORECAST_EVERY）：o1 上 p_fast 提前到 2 小时后、p_done 已跑完
-            self.hosts.advance(self.m.PEER_EVERY + 5)
-            t2 = time.time()
+            t2 = self.hosts.advance(self.m.PEER_EVERY + 5)
             self.hosts.status("o1",
                               plan={"t": t2, "lanes": [{"project": "pb", "jobs": [
                                   {"name": "p_fast", "t0": t2, "t1": t2 + 2 * 3600},
