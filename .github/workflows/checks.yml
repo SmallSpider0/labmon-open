@@ -127,7 +127,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-report-fast-py${{ matrix.python-version }}
+          name: test-report-fast-py${{ matrix.python-version }}-attempt-${{ github.run_attempt }}
           path: |
             tests/.report-fast.json
             tests/.summary-fast.md
@@ -199,7 +199,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-report-large-py${{ matrix.python-version }}
+          name: test-report-large-py${{ matrix.python-version }}-attempt-${{ github.run_attempt }}
           path: |
             tests/.report-large.json
             tests/.summary-large.md
@@ -220,18 +220,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
-      - name: 下载 fast 报告产物
+      - name: 下载当前 Python 版本的各轮报告
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
-          name: test-report-fast-py${{ matrix.python-version }}
-          path: ci-artifacts/fast
-      - name: 下载 large 报告产物
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: test-report-large-py${{ matrix.python-version }}
-          path: ci-artifacts/large
+          pattern: test-report-*-py${{ matrix.python-version }}-attempt-*
+          path: ci-artifacts
       - name: 拉取 PR base 提交（用于统计测试/源码新增行数比）
         if: github.event_name == 'pull_request' && matrix.python-version == '3.11'
         continue-on-error: true
@@ -246,6 +239,11 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          # --failed 只重跑失败的分片。各自按轮次取最新目录，报告与门控标记必须来自同一轮。
+          for shard in fast large; do
+            latest=$(printf '%s\n' ci-artifacts/test-report-"$shard"-py"$PY_VER"-attempt-* | sort -V | tail -1)
+            mv "$latest" "ci-artifacts/$shard"
+          done
           DIFF_BASE=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$PY_VER" = "3.11" ] && [ -n "$PR_BASE_SHA" ]; then
             DIFF_BASE="$PR_BASE_SHA"
