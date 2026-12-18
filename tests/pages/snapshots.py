@@ -4023,6 +4023,57 @@ def project_announcements() -> dict:
     return d
 
 
+def overview_host_maint() -> dict:
+    """#1369：主机优雅维护全状态（待重启风险、已预约、排空中、熔断态、共享主机与看板服务体检）离线合成快照。"""
+    from labmon import caps as CP
+
+    d = copy.deepcopy(overview())
+    base = copy.deepcopy(d["hosts"][0])
+    # 1. srv-a：维护已熔断（连续失败停止自动维护）
+    d["hosts"][0]["maintenance"] = {
+        "state": "blocked", "reason": "连续失败，已停止自动维护",
+        "running": 1, "reboot_risk": False, "blocked": True,
+    }
+    # 2. win-shared：共享主机（独立共享 + Windows 绑定宿主）处于维护排空中且带待重启风险
+    win_shared = copy.deepcopy(base)
+    win_shared.update(id="win-shared", label="win-shared（公共 Windows）", all_users=True, can_share=True, worker_home=None)
+    win_shared["win_maint_ready"] = True
+    CP.attach_caps(win_shared, {"id": "win-shared", "ssh": "10.0.0.21", "standalone": True, "users": ["*"],
+                                "data_root": "/data/work", "maint_dashboard": True, "maint_win_task": True})
+    win_shared["maintenance"] = {
+        "state": "draining", "reason": "等待排空",
+        "window_start": NOW - 1800, "window_end": NOW + 4 * H, "deadline": NOW - 1800,
+        "running": 2, "reboot_risk": True, "blocked": False,
+    }
+    win_shared["shared_board"] = {
+        "id": "win-shared", "label": "win-shared（公共 Windows）", "online": True, "gpus": 2, "free_gpus": 0,
+        "sched_free_gpus": 0, "running": 2, "queued": 1, "all_users": True, "member_count": 3,
+        "gpu_names": ["RTX 4090", "RTX 4090"], "drain": True, "deadline": True, "users": [],
+    }
+    # 3. node-sched：已预约维护窗口
+    node_sched = copy.deepcopy(base)
+    node_sched.update(id="node-sched", label="node-sched（公共集群）")
+    node_sched["maintenance"] = {
+        "state": "scheduled", "reason": "已预约维护",
+        "window_start": NOW + 6 * H, "window_end": NOW + 11 * H, "deadline": NOW + 6 * H,
+        "running": 1, "reboot_risk": False, "blocked": False,
+    }
+    # 4. win-risk：空闲但存在待重启风险，且开启 Windows 执行器
+    win_risk = copy.deepcopy(win_shared)
+    win_risk.update(id="win-risk", label="win-risk（待重启宿主）")
+    win_risk.pop("shared_board", None)
+    win_risk["maintenance"] = {
+        "state": "idle", "reason": "没有维护",
+        "running": 0, "reboot_risk": True, "blocked": False,
+    }
+    d["hosts"].extend([win_shared, node_sched, win_risk])
+    hc = d.get("hostcheck") or {}
+    if hc:
+        hc["reboot_risk"] = True
+        hc.setdefault("warn", {})["reboot_risk"] = "待重启且更新可能自动重启，请尽早安排维护"
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -4035,4 +4086,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu,
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,
          "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors,
-         "overview_announcements": overview_announcements, "project_announcements": project_announcements}
+         "overview_announcements": overview_announcements, "project_announcements": project_announcements,
+         "overview_host_maint": overview_host_maint}

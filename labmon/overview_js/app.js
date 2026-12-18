@@ -406,6 +406,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("blight" in d && POP) { POP.light = t.checked; return render(false); }
   if ("bfor" in d && POP?.sel) { t.checked ? POP.sel.add(d.bfor) : POP.sel.delete(d.bfor); return; }
   if ("owner" in d && POP?.k === "owner") { POP.owner = t.value; return; }
+  if ("hmaintAct" in d && POP) { POP.hmAction = t.value; POP.err = null; return; }
   if ("achost" in d && POP?.k === "acc-hosts") { t.checked ? POP.sel.add(d.achost) : POP.sel.delete(d.achost); return; }
   if ("pushcat" in d) return pushCatToggle(d.pushcat, t.checked);
   if ("pushclear" in d && POP?.k === "acc-push") { pushDraft().clear = t.checked; ACC.err = null; return render(false); }
@@ -733,6 +734,17 @@ document.addEventListener("click", e => {
   if (e.target.closest?.("[data-dclose]")) return closeDrw();
   const wq = e.target.closest?.("[data-when]");
   if (wq) { if (POP) { whenTap(wq.dataset); render(false); } return; }     // 时刻的小签
+  const hmp = e.target.closest?.("[data-hmaint-pop]");
+  if (hmp && !hmp.disabled) {
+    const k = hmp.dataset.hmaintPop, hid = hmp.dataset.hid;
+    const extra = k === "hm-sched" ? {...whenInit(null), hmDur: 5, hmAction: "manual"} : {hmAction: "manual"};
+    popToggle(k, hid, extra);
+    return;
+  }
+  const hmd = e.target.closest?.("[data-hmaint-dur]");
+  if (hmd && POP) { POP.hmDur = Number(hmd.dataset.hmaintDur) || 5; POP.err = null; return render(false); }
+  const hmg = e.target.closest?.("[data-hmaint-go]");
+  if (hmg && !hmg.disabled) return hostMaintAct(hmg.dataset.hid, hmg.dataset.hmaintGo);
   const fmb = e.target.closest?.("[data-fmenu]");
   if (fmb) {
     if (fmb.disabled) return;

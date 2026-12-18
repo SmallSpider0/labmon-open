@@ -480,14 +480,19 @@ function alertsOf(h) {
   const out = [], add = (to, msg, kind = "") => out.push(kind ? {to, msg, kind} : {to, msg});
   if (isEphemeralHost(h)) return out;            // 主机里的临时实例都在线；意外掉线的提示随刚结束的记录出（endedAlerts，#677）
   const hl = h.health || {};
+  const maintSt = hostMaintState(h, D?.generated);
+  const maintOff = !!(maintSt && HOST_MAINT_OFFLINE_STATES.has(maintSt.state));
   if (h.platform_fault || hl.state === "lan") {}                     // 本机不在内网：不是这台的问题，页顶统一说
-  else if (hl.state === "renew" || (h.error && hostOpLabel(h))) {}  // 在途平台操作期间连不上是预期的，不报掉线或连不上告警（#562）
+  else if (hl.state === "renew" || (h.error && hostOpLabel(h)) || maintOff) {}  // 在途平台操作或主机维护执行/重启期间连不上是预期的，不报掉线告警
   else if (hl.state === "down") add("user", `${h.label}：掉线 ${dur(D.generated - hl.since)}。${hl.why}`);
   else if (h.error) add("user", `${h.label}：连不上（${h.error}），持续 3 分钟才算掉线`);
   else if (h.status_error) add("user", `${h.label}：连得上，但 worker 的状态文件读不出（${h.status_error}），下一轮通常就好`);
   else if (h.worker_slow) add("user", `${h.label}：worker 在，但这一轮${h.status ? `已 ${dur(h.age)}` : "还"}没写完状态（看板不替换它；一直不动就看 worker.log 末尾各阶段的耗时）`);
   else if (!h.status) add("user", `${h.label}：没有 worker 状态（${LIVE && ME && !ME.admin ? "等待管理员部署或拉起" : "尚未部署或未拉起"}）`);
   else if (!h.worker_up) add("user", `${h.label}：worker 已 ${dur(h.age)}没更新状态（容器可能已重启，${LIVE && ME && !ME.admin ? "请联系管理员拉起" : "请重新拉起"}）`);
+  if (maintSt && (maintSt.state === "blocked" || maintSt.state === "failed" || maintSt.state === "foreign")) {
+    add("user", `${h.label}：${maintSt.label}（${maintSt.summary}）`);
+  }
   const m = h.status?.info?.mem;
   if (m && m.limit && m.anon / m.limit >= 0.9) add("user", `${h.label}：收不回的内存 ${g1(m.anon)} / ${g1(m.limit)} GiB，超过 90%${h.status?.gate?.on ? "，已停止放行" : ""}`);
   const wda = workDiskAlertState(h);
@@ -538,8 +543,10 @@ function hostDot(h) {
   if (isEphemeralHost(h)) return st.dot;
   const o = renewOpForHost(h);
   if (h.lan_off) return "var(--faint)";
+  const ms = hostMaintState(h, D?.generated);
+  if (ms && (ms.state === "blocked" || ms.state === "failed" || ms.state === "foreign")) return "var(--bad)";
   if (o?.error) return "var(--bad)";
-  if (o?.active) return "var(--warn)";
+  if (o?.active || (ms && ms.active)) return "var(--warn)";
   if (st.code === "down" || st.code === "prep" || st.code === "draining") return st.dot;
   return forUser(alertsOf(h)).length ? "var(--warn)" : st.dot;
 }

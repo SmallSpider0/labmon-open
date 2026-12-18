@@ -56,7 +56,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "colab_invite": ("overview_colab_invite", "project_ephemeral", "records", "project_events"),     # #1216：Colab 邀请确认、接受填邮箱、三分区成员管理与分级 Drive 共享预览
          "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events"),     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
          "member_colors": ("overview_member_colors", "project_member_colors", "records", "project_events_member_colors"),     # #1235/#1251：双视角全站成员唯一高对比配色、项目锚定人主色、明文进度与无名灰斜纹对照预览
-         "announcements": ("overview_announcements", "project_announcements", "records", "project_events")}     # #1291：全站公告三档顶栏横幅、系统暂停联动与三态管理抽屉预览
+         "announcements": ("overview_announcements", "project_announcements", "records", "project_events"),     # #1291：全站公告三档顶栏横幅、系统暂停联动与三态管理抽屉预览
+         "host_maint": ("overview_host_maint", "project", "records", "project_events")}     # #1369：主机优雅维护全状态（待重启风险、预约、排空、熔断与管理抽屉）双视角预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -382,6 +383,26 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             # 仅内网管理员离线预览提供 /api/pools/options 假数据，验证新建/编辑抽屉交互且零 404（#240）
             (out / "api" / "pools").mkdir(parents=True, exist_ok=True)
             (out / "api" / "pools" / "options.json").write_text(json.dumps(_preview_pool_options(kind, snap, listing), ensure_ascii=False), encoding="utf-8")
+            # 内网管理员离线预览提供 /api/host/maint 合成管理详情（#1369）
+            hm_map = {}
+            for h in snap.get("hosts") or []:
+                m = h.get("maintenance")
+                if not isinstance(m, dict):
+                    continue
+                st = m.get("state", "idle")
+                det = {**m, "failures": 2 if st == "blocked" else 0,
+                       "can_cancel": st in ("scheduled", "draining", "watchdog_wait"),
+                       "can_finish": st == "executing",
+                       "can_reset": st == "blocked"}
+                if st == "draining":
+                    det.update(source="pause_expiry", action="install_and_reboot", pause_until=snap.get("generated", 0) + 2 * 86400)
+                elif st == "blocked":
+                    det.update(source="pause_expiry", action="install_and_reboot", result="failed", last_error="pause_unverified", completed_at=snap.get("generated", 0) - 3600)
+                elif st == "scheduled":
+                    det.update(source="manual", action="manual")
+                hm_map[h["id"]] = det
+            (out / "api" / "host").mkdir(parents=True, exist_ok=True)
+            (out / "api" / "host" / "maint_details.json").write_text(json.dumps(hm_map, ensure_ascii=False), encoding="utf-8")
     (out / "login.html").write_text(C.render_page("login.html", {"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
                                                                  "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
     return snap, me, acc, (raw_snap, hosts, pm_mock)
@@ -610,6 +631,21 @@ class Handler(SimpleHTTPRequestHandler):
                         self.end_headers()
                         self.wfile.write(body)
                         return
+        if u.path == self.prefix + "/api/host/maint":
+            fp = Path(self.translate_path(self.prefix + "/api/host/maint_details.json"))
+            if fp.is_file():
+                hid = (parse_qs(u.query).get("id") or [""])[0]
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                det = data.get(hid) or {"state": "idle", "reason": "没有维护", "running": 0, "reboot_risk": False, "blocked": False, "failures": 0, "can_cancel": False, "can_finish": False, "can_reset": False}
+                body = json.dumps({"maintenance": det}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+            return
         if u.path == self.prefix + "/api/queue/log":
             fp = Path(self.translate_path(self.prefix + "/api/queue/logs.json"))
             qs = {k: v[0] for k, v in parse_qs(u.query).items()}

@@ -1110,6 +1110,142 @@ function hostOpBadge(h) {
   const lbl = hostOpLabel(h);
   return lbl ? `<span class="badge b-warn" ${tip(hostOpTip(h))}>${esc(lbl)}</span>` : "";
 }
+// 主机维护状态唯一实现（#1369）：消费后端 hosts[].maintenance 与 /api/host/maint，全站主机卡、共享主机卡与详情抽屉共用
+const HOST_MAINT_META = {
+  scheduled:     {label: "已预约维护", cls: "b-info", tone: "info"},
+  draining:      {label: "维护排空中", cls: "b-warn", tone: "warn"},
+  watchdog_wait: {label: "等待看门狗", cls: "b-warn", tone: "warn"},
+  executing:     {label: "维护中",     cls: "b-warn", tone: "warn"},
+  rebooting:     {label: "重启中",     cls: "b-warn", tone: "warn"},
+  verifying:     {label: "恢复核验中", cls: "b-info", tone: "info"},
+  failed:        {label: "维护失败",   cls: "b-bad",  tone: "bad"},
+  blocked:       {label: "维护已熔断", cls: "b-bad",  tone: "bad"},
+  foreign:       {label: "维护待接管", cls: "b-bad",  tone: "bad"},
+};
+const HOST_MAINT_ACTIONS = {
+  manual: "手动维护（仅排空）",
+  install_and_reboot: "安装更新并按需重启",
+  refresh_pause: "刷新暂停更新",
+};
+const HOST_MAINT_SOURCES = {
+  manual: "手动发起",
+  pause_expiry: "暂停更新临期",
+  security_update: "安全更新",
+};
+const HOST_MAINT_ERRORS = {
+  expired: "维护票据已过期",
+  receipt_unknown: "未收到执行器回执",
+  worker_offline: "worker 长时间离线",
+  verification_timeout: "恢复核验超时",
+  pause_unverified: "未能核实暂停更新生效",
+  policy_managed: "受系统更新策略限制",
+  interactive: "更新需要交互确认，已顺延",
+  executor_failed: "本地执行器执行失败",
+};
+const HOST_MAINT_PHASES = {
+  queued: "已入队",
+  running: "执行中",
+  reboot_required: "等待重启",
+  rebooting: "正在重启",
+  completed: "执行完成",
+  failed: "执行失败",
+  expired: "票据过期",
+};
+const HOST_MAINT_RESULTS = {
+  success: "维护完成",
+  cancel: "已取消",
+  failed: "未成功",
+};
+const HOST_MAINT_OFFLINE_STATES = new Set(["executing", "rebooting", "verifying"]);
+function hostMaintWindowText(m) {
+  if (!m || m.window_start == null || m.window_end == null) return "";
+  const s = Number(m.window_start), e = Number(m.window_end);
+  if (!Number.isFinite(s) || !Number.isFinite(e)) return "";
+  const ds = new Date(s * 1000), de = new Date(e * 1000);
+  const sameDay = ds.getFullYear() === de.getFullYear() && ds.getMonth() === de.getMonth() && ds.getDate() === de.getDate();
+  return `${tsNear(s)} – ${sameDay ? tsHM(e) : tsNear(e)}`;
+}
+function hostMaintErrText(code) {
+  if (!code) return "";
+  return HOST_MAINT_ERRORS[code] || String(code);
+}
+function hostMaintState(h, now, detail = null) {
+  const m = detail || h?.maintenance;
+  if (!m || typeof m !== "object") return null;
+  const st = String(m.state || "idle");
+  const rebootRisk = !!m.reboot_risk;
+  const blocked = !!m.blocked || st === "blocked";
+  if (st === "idle" && !rebootRisk) return null;
+  const winTxt = hostMaintWindowText(m);
+  const runN = Number.isFinite(Number(m.running)) ? Number(m.running) : 0;
+  if (st === "idle") {
+    const summary = "宿主待重启且更新可能自动重启，请尽早安排维护";
+    return {
+      state: "idle", active: false, blocked: false, rebootRisk: true,
+      cls: "b-warn", tone: "warn", label: "待重启风险",
+      windowText: "", summary, tip: summary, raw: m,
+    };
+  }
+  const meta = HOST_MAINT_META[st] || {label: m.reason || st, cls: "b-warn", tone: "warn"};
+  const active = !["idle", "failed", "blocked", "foreign"].includes(st);
+  const bits = [];
+  if (st === "scheduled") {
+    if (winTxt) bits.push(`预计窗口 ${winTxt}`);
+    bits.push("窗口前将逐步停止放行新任务");
+  } else if (st === "draining") {
+    bits.push(runN > 0 ? `在跑 ${runN} 个任务，等待自然结束` : "正在等待空闲与排空确认");
+    if (winTxt) bits.push(`窗口 ${winTxt}`);
+  } else if (st === "watchdog_wait") {
+    bits.push("已开启看板维护，等待外部看门狗同步");
+    if (m.watchdog_ready_at) bits.push(`预计 ${tsHM(m.watchdog_ready_at)} 后继续`);
+  } else if (st === "executing") {
+    bits.push(m.action === "manual" ? "已排空，可进行人工维护，完成后点完成并核验" : "正在执行更新维护");
+    if (winTxt) bits.push(`窗口 ${winTxt}`);
+  } else if (st === "rebooting") {
+    bits.push("主机正在重启，期间暂时离线属正常");
+  } else if (st === "verifying") {
+    bits.push("主机已回连，正在核验启动与恢复条件");
+  } else if (st === "blocked") {
+    bits.push("连续失败已熔断，自动维护已停止");
+    if (m.last_error) bits.push(`上次原因：${hostMaintErrText(m.last_error)}`);
+  } else if (st === "failed") {
+    bits.push(m.last_error ? `上次原因：${hostMaintErrText(m.last_error)}` : (m.reason || "维护未完全成功，请核查"));
+  } else if (st === "foreign") {
+    bits.push("看板实例不匹配或存在外部维护锁，请先由原主节点核对");
+  } else if (m.reason) {
+    bits.push(String(m.reason));
+  }
+  if (rebootRisk && st !== "rebooting" && st !== "verifying") bits.push("宿主存在待重启风险");
+  const summary = bits.join(" · ");
+  const tipLines = [
+    `${meta.label}${m.reason && m.reason !== meta.label ? `（${m.reason}）` : ""}`,
+    winTxt ? `维护窗口：${winTxt}` : "",
+    st === "draining" ? `当前在跑：${runN} 个任务` : "",
+    rebootRisk ? "待重启风险：宿主待重启且更新会自动安装或暂停临期" : "",
+    m.last_error ? `上次错误：${hostMaintErrText(m.last_error)}` : "",
+  ].filter(Boolean).join("\n");
+  return {
+    state: st, active, blocked, rebootRisk,
+    cls: meta.cls, tone: meta.tone, label: meta.label,
+    windowText: winTxt, summary, tip: tipLines, raw: m,
+  };
+}
+function hostMaintBadge(h, now, opts = {}) {
+  const ms = hostMaintState(h, now, opts.detail || null);
+  if (!ms) return "";
+  const compact = opts.compact ? " tag-sm" : "";
+  const riskExtra = ms.state !== "idle" && ms.rebootRisk && !opts.noRiskExtra
+    ? ` <span class="badge b-warn${compact}" ${tip("宿主存在待重启风险，可能自动重启")}>待重启风险</span>` : "";
+  return `<span class="badge ${ms.cls}${compact}" data-maint-state="${esc(ms.state)}" ${tip(ms.tip)}>${esc(ms.label)}</span>${riskExtra}`;
+}
+function hostMaintBanner(h, now, opts = {}) {
+  const ms = hostMaintState(h, now, opts.detail || null);
+  if (!ms) return "";
+  const ico = ms.tone === "bad" ? "⚠" : ms.tone === "warn" ? "●" : "ⓘ";
+  const prefix = opts.prefix ? `${esc(opts.prefix)}：` : "";
+  const extra = opts.extraHtml ? `<span class="maint-bar-act">${opts.extraHtml}</span>` : "";
+  return `<div class="maint-bar maint-${ms.tone} sm" data-maint-banner="${esc(ms.state)}"><span class="maint-bar-ico" aria-hidden="true">${ico}</span><span class="maint-bar-txt"><b>${prefix}${esc(ms.label)}</b>${ms.summary ? ` · ${esc(ms.summary)}` : ""}</span>${extra}</div>`;
+}
 // 主机状态唯一实现（#690 U3a）：全站统一 5 个状态词（在跑 / 空闲 / 准备中 / 暂停接新 / 掉线），取代 workerBadge、ephemeralState 与 navModel 内联状态
 const HOST_STATE_WORDS = Object.freeze(["在跑", "空闲", "准备中", "暂停接新", "掉线"]);
 const PLATFORM_FAULT_LABEL = "平台故障待修";
@@ -1152,6 +1288,10 @@ function hostState(h, now) {
   }
   if (!isEph && h?.error && opL) {
     return {code: "prep", label: "准备中", cls: "b-warn", dot: "var(--warn)", detail: opL, tip: hostOpTip(h)};
+  }
+  const maintSt = !isEph ? hostMaintState(h, ref) : null;
+  if (!isEph && h?.error && maintSt && HOST_MAINT_OFFLINE_STATES.has(maintSt.state)) {
+    return {code: "prep", label: "准备中", cls: "b-warn", dot: "var(--warn)", detail: maintSt.label, tip: maintSt.tip};
   }
   if (h?.platform_fault) {
     return {code: "down", label: PLATFORM_FAULT_LABEL, cls: "b-mute", dot: "var(--faint)", detail: PLATFORM_FAULT_LABEL, tip: platformFaultText(h)};
