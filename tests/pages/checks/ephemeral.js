@@ -5265,11 +5265,11 @@ module.exports = function register(ctx) {
     clean(drwHtml, "#1420 colabEditDrawer members");
     has(drwHtml, 'data-colab-mem-sec="1"', "编辑抽屉成员与邀请管理卡片应带 data-colab-mem-sec=\"1\" 锚点");
     has(drwHtml, "成员与邀请管理", "直达成员路由应渲染成员与邀请管理区");
-    // 验证首次渲染同步定位：模拟带 offsetTop/scrollIntoView 的容器，确认定位一次后清空 scrollTarget
+    // 验证首次渲染同步定位：仅调 .db.scrollTop，绝不调用 sec.scrollIntoView（#1424 防抽屉滑入横跳）
     const syncRes = run(C, `(() => {
-      let scrolled = 0;
+      let sivCalls = 0;
       const body = {scrollTop: 0, addEventListener: () => {}};
-      const sec = {offsetTop: 320, scrollIntoView: () => { scrolled++; }, classList: {remove: () => {}, add: () => {}}};
+      const sec = {offsetTop: 320, scrollIntoView: () => { sivCalls++; }, classList: {remove: () => {}, add: () => {}}};
       const fakePane = {querySelector: sel => sel === '[data-colab-mem-sec="1"]' ? sec : sel === ".db" ? body : null};
       CED.membersLoading = true;
       CED.scrollTarget = "members";
@@ -5277,19 +5277,45 @@ module.exports = function register(ctx) {
       CED.scrollAfterLoad = true;
       CED.userScrolled = false;
       colabEditSync(fakePane, "members");
-      const afterFirst = {scrolled, top: body.scrollTop, done: CED.scrollDone, target: CED.scrollTarget};
-      // 模拟异步加载完成后校准一次，随后清空不再抢焦点
+      const afterFirst = {sivCalls, top: body.scrollTop, done: CED.scrollDone, target: CED.scrollTarget};
+      // 模拟异步加载完成后内容增高（offsetTop 变大）校准一次，随后清空不再抢焦点
+      sec.offsetTop = 420;
       CED.membersLoading = false;
       colabEditSync(fakePane, "members");
-      const afterLoad = {scrolled, top: body.scrollTop, target: CED.scrollTarget};
+      const afterLoad = {sivCalls, top: body.scrollTop, target: CED.scrollTarget};
+      sec.offsetTop = 500;
       colabEditSync(fakePane, "members");
-      return {afterFirst, afterLoad, finalScrolled: scrolled};
+      // 验证 getBoundingClientRect 路径（含抽屉滑入期间横向 translateX 偏移）及 block:"nearest" 语义
+      const rBody = {scrollTop: 40, getBoundingClientRect: () => ({top: 60, bottom: 460, height: 400, width: 580, left: 900})};
+      const rSec = {scrollIntoView: () => { sivCalls++; }, getBoundingClientRect: () => ({top: 300, bottom: 420, height: 120, width: 540, left: 916})};
+      const rPane = {querySelector: sel => sel === ".db" ? rBody : null};
+      scrollDrawerTo(rPane, rSec, 8);
+      const rectStartTop = rBody.scrollTop;
+      // nearest：已在可见区不跳动
+      rBody.scrollTop = 100;
+      const rVis = {getBoundingClientRect: () => ({top: 120, bottom: 200, height: 80, width: 540, left: 916})};
+      scrollDrawerTo(rPane, rVis, 8, {block: "nearest"});
+      const rectNearestStay = rBody.scrollTop;
+      // nearest：在视口下方时最小滚动露出底部
+      const rBelow = {getBoundingClientRect: () => ({top: 440, bottom: 520, height: 80, width: 540, left: 916})};
+      scrollDrawerTo(rPane, rBelow, 8, {block: "nearest"});
+      const rectNearestDown = rBody.scrollTop;
+      // 嵌套 offsetParent 链回退（getBoundingClientRect 全 0 时）
+      const cBody = {scrollTop: 0, getBoundingClientRect: () => ({top: 0, bottom: 0, height: 0, width: 0})};
+      const cCard = {offsetTop: 200, offsetParent: cBody};
+      const cInner = {offsetTop: 48, offsetParent: cCard, getBoundingClientRect: () => ({top: 0, bottom: 0, height: 0, width: 0})};
+      scrollDrawerTo({querySelector: sel => sel === ".db" ? cBody : null}, cInner, 8);
+      return {afterFirst, afterLoad, finalTop: body.scrollTop, sivCalls, rectStartTop, rectNearestStay, rectNearestDown, chainTop: cBody.scrollTop};
     })()`);
-    ok(syncRes.afterFirst.scrolled === 1 && syncRes.afterFirst.top === 312 && syncRes.afterFirst.done === true,
+    ok(syncRes.sivCalls === 0,
+      `#1424 抽屉定位严禁调用 scrollIntoView：${JSON.stringify(syncRes)}`);
+    ok(syncRes.afterFirst.top === 312 && syncRes.afterFirst.done === true,
       `首次渲染应精准定位到成员区：${JSON.stringify(syncRes)}`);
-    ok(syncRes.afterLoad.scrolled === 2 && syncRes.afterLoad.target === "",
+    ok(syncRes.afterLoad.top === 412 && syncRes.afterLoad.target === "",
       `成员异步加载完成后应补校准一次并结束定位：${JSON.stringify(syncRes)}`);
-    ok(syncRes.finalScrolled === 2,
+    ok(syncRes.finalTop === 412,
       `后续重绘不得反复抢滚动：${JSON.stringify(syncRes)}`);
+    ok(syncRes.rectStartTop === 272 && syncRes.rectNearestStay === 100 && syncRes.rectNearestDown === 168 && syncRes.chainTop === 240,
+      `scrollDrawerTo 几何定位与回退应准确：${JSON.stringify(syncRes)}`);
   });
 };

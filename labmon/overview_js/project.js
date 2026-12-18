@@ -944,12 +944,12 @@ async function pjAct(act, pid) {
     if (!e) return;
     popToggle("pd", pid, {revision: String(e.revision || e.t)});
     render(false);
-    return document.querySelector("#drwp .pop")?.scrollIntoView({block: "nearest"});
+    return scrollDrawerTo(document.getElementById("drwp"), document.querySelector("#drwp .pop"), 8, {block: "nearest"});
   }
 
   if (act === "a" || act === "r") {                  // 「归档」在抽屉底部：弹窗打开后滚进视野
     popToggle(act === "a" ? "pa" : "pr", pid); render(false);
-    return document.querySelector("#drwp .pop")?.scrollIntoView({block: "nearest"});
+    return scrollDrawerTo(document.getElementById("drwp"), document.querySelector("#drwp .pop"), 8, {block: "nearest"});
   } else {
     const P = POP, action = {ago: "archive", rgo: "restore", ownergo: "owner", dgo: "delete"}[act];
     const popup = {archive: "pa", restore: "pr", owner: "owner", delete: "pd"}[action];
