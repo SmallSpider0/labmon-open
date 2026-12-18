@@ -1606,9 +1606,10 @@ function kpiComputeDrawer(kd) {
         p.rate != null && p.rate > 0 && !p.sync_stale ? `${g1(p.rate)} CU/h` : "",
       ].filter(Boolean);
       const aiBtn = computeAiCopyBtn("colab", p);
+      const cbHref = p.is_owner ? "#/colab/mine" : "#/colab/shared";
       return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${dotBg}"></span><b>${esc(p.label || p.pool_id)}</b>${stTag}${roleTag}</span><span class="kdrw-val num">${right}</span></div>`
         + `<div class="kdrw-sub sm mut">${esc(metaParts.join(" · "))}</div>`
-        + `<div class="kdrw-acts">${aiBtn}<a class="btn mini-btn" href="#/colab">前往 Colab池 →</a></div></div>`;
+        + `<div class="kdrw-acts">${aiBtn}<a class="btn mini-btn" href="${cbHref}">前往 Colab池 →</a></div></div>`;
     }).join("") + `</div>`;
     body += dSec("Colab 池", cbHtml);
   }

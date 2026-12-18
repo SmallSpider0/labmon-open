@@ -3550,10 +3550,15 @@ module.exports = function register(ctx) {
       effective_expire_at: NOW + 45 * 86400, // 远期到期（ok）
       max_sessions: 2, effective_cap: 2, members: ["me"], warm_cards: [],
       drive_setup: {known: true, ready: true, auto_sync_ready: true, level: "ok", badge: "Drive 自动同步就绪", label: "就绪"},
+    }, {
+      pool_id: "colab:peer", label: "团队共享 Colab 池", owner: "peer", is_owner: false,
+      provider_online: true, balance: 40.0, rate: 0, updated: NOW - 120,
+      max_sessions: 2, effective_cap: 2, members: ["peer", "me"], warm_cards: [],
+      drive_setup: {known: true, ready: true, auto_sync_ready: true, level: "ok", badge: "Drive 自动同步就绪", label: "就绪"},
     }];
     const C = accCtx(S, ADMIN_ME, "#/");
 
-    // 1) 三类算力统一「复制给 AI」提示词与按需语义
+    // 1) 三类算力统一「复制给 AI」提示词与按需语义（含多卡共享主机不重复乘卡数回归）
     const pPool = run(C, 'computeAiPrompt("pool", D.pool.pools[0])');
     const pShared = run(C, 'computeAiPrompt("shared_host", D.hosts.find(h => h.id === "srv-shared"))');
     const pColab = run(C, 'computeAiPrompt("colab", D.colab_pools[0])');
@@ -3561,20 +3566,26 @@ module.exports = function register(ctx) {
       has(txt, "按需", `${nm} 提示词应强调按需选用`);
       ok(!txt.includes("请把后续实验提交到"), `${nm} 提示词不应含要求全量迁移的旧文案`);
     }
+    const multiGpuHw = run(C, 'computeHostHwSummary({status: {info: {gpus: [{name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}]}}})');
+    ok(multiGpuHw === "A100 ×4（80G）" && !multiGpuHw.includes("4×"), "多卡共享主机硬件摘要不应重复乘总卡数：" + multiGpuHw);
     has(page(C, "#/pool"), 'data-compute-ai="pool"', "共有池卡头应提供「复制给 AI」");
     has(page(C, "#/pool/shared"), 'data-compute-ai="shared_host"', "共享主机卡头应提供「复制给 AI」");
     const hColab = page(C, "#/colab");
     has(hColab, 'data-compute-ai="colab"', "Colab 池卡头应提供「复制给 AI」");
 
-    // 2) 总览全口径「可用算力」KPI 副标题与明细抽屉 4 分组顺序
+    // 2) 总览全口径「可用算力」KPI 副标题与明细抽屉 4 分组顺序（同时含个人池+共享池时精准分流 #/colab/mine 与 #/colab/shared）
     const hHome = page(C, "#/");
     has(hHome, "共有池空 ", "总览可用算力副标题应展示共有池概况");
     has(hHome, "共享主机空 ", "总览可用算力副标题应展示共享主机概况");
-    has(hHome, "Colab 剩 95.5 CU", "总览可用算力副标题应展示 Colab 池概况");
+    has(hHome, "Colab 2 池", "总览可用算力副标题应展示多 Colab 池概况");
+    has(hHome, 'href="#/colab/mine/colab%3Ame"', "总览水位条个人池应直达 #/colab/mine/colab%3Ame");
+    has(hHome, 'href="#/colab/shared/colab%3Apeer"', "总览水位条共享池应直达 #/colab/shared/colab%3Apeer");
     const dComp = drw(C, "#/kpi/compute");
     clean(dComp, "#1377 全口径可用算力抽屉");
     const iPool = dComp.indexOf(">共有池<"), iShared = dComp.indexOf(">共享主机<"), iColab = dComp.indexOf(">Colab 池<"), iOther = dComp.indexOf(">其他可用主机<");
     ok(iPool > 0 && iShared > iPool && iColab > iShared && iOther > iColab, `抽屉应按 共有池 → 共享主机 → Colab 池 → 其他可用主机 顺序分组：${[iPool, iShared, iColab, iOther]}`);
+    has(dComp, 'href="#/colab/mine"', "算力抽屉个人 Colab 池应直达 #/colab/mine");
+    has(dComp, 'href="#/colab/shared"', "算力抽屉共享 Colab 池应直达 #/colab/shared");
     has(dComp, 'data-compute-ai="pool"');
     has(dComp, 'data-compute-ai="shared_host"');
     has(dComp, 'data-compute-ai="colab"');

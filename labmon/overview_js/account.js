@@ -1287,9 +1287,11 @@ function computeHostHwSummary(h) {
   const gs = Array.isArray(info?.gpus) ? info.gpus : [];
   if (gs.length) {
     const names = gs.map(g => g?.name).filter(Boolean);
-    const model = names.length && typeof gpuModelSummary === "function" ? gpuModelSummary(names) : "";
+    const model = names.length && typeof gpuModelSummary === "function"
+      ? gpuModelSummary(names, {singleCount: gs.length > 1})
+      : "";
     const memG = Math.round(Math.max(...gs.map(g => Number(g?.total || 0))) / 1024);
-    return model ? `${gs.length}×${model}${memG > 0 ? ` ${memG}G` : ""}` : `${gs.length} 张 GPU${memG > 0 ? `（${memG}G）` : ""}`;
+    return model ? `${model}${memG > 0 ? `（${memG}G）` : ""}` : `${gs.length} 张 GPU${memG > 0 ? `（${memG}G）` : ""}`;
   }
   const cpus = Number(info?.cpus || h.cpus || 0);
   const ramG = Number(info?.mem_total || h.ram_gb || 0);
