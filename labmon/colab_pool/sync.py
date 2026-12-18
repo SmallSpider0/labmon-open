@@ -5,7 +5,7 @@ import re
 import secrets
 
 from .. import store as DB
-from ..colab_drive_sync import DriveSyncError, delivery_proof
+from ..colab_drive_sync import DriveSyncError, delivery_proof, valid_delivery
 from . import drive_plan as DP
 from .guard import delivery_deadline
 from .attempts import DRIVE_KEYS, settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
@@ -27,6 +27,12 @@ def _owner_binding(conn, pid, fid, now):
 
 def _assignment(conn, pid, card, shares, now):
     if card.get("identity_conflict") or card.get("sync_mode") != "auto" or card["state"] in ("warm_idle", "releasing") or not card.get("attempt_id"):
+        return None
+    stage = card.get("drive_stage", "running")
+    if card.get("result_state") == "confirmed" or stage == "confirmed":
+        return None
+    if (stage == "ready" and card["state"] == "start_pending" and not card.get("drive_verified")
+            and card.get("compute_state") not in ("running", "ended")):
         return None
     sub = card["submitted_by"]
     if not _is_member_in_conn(conn, pid, sub):
@@ -50,7 +56,6 @@ def _assignment(conn, pid, card, shares, now):
     binding = shares.get(sub.lower())
     if not DP.matches(plan, binding):
         return None
-    stage = card.get("drive_stage", "running")
     if stage == "preparing":
         if card.get("prepare_failed") or now >= card["prepare_until"] or _is_project_archived(card["project"]):
             return None
@@ -101,10 +106,7 @@ def _prepared(card, grab, receipt, now):
 
 def _verified(conn, card, receipt, now):
     fid, gen = receipt.get("folder_id"), receipt.get("generation")
-    if (not isinstance(fid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", fid)
-            or not isinstance(gen, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", gen)
-            or not isinstance(receipt.get("final_gen"), str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", receipt["final_gen"])
-            or card.get("result_state") == "confirmed"):
+    if not valid_delivery(receipt) or card.get("result_state") == "confirmed":
         return False
     proof = delivery_proof(fid, gen, receipt["final_gen"])
     if card.get("drive_verified") == proof:

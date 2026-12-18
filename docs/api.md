@@ -325,6 +325,7 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
   - `POST /api/queue/add` 对 Colab 池新增返回 `job_ids`（任务名到数字 `job_id` 映射）；冷启与热卡复用统一注入共享下载缓存 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`。
 - **心跳协议与排队/热卡状态**：
   - `POST /api/colab/provider/heartbeat` 扩展 `sync_protocol`（`0|1`）、`drive_sync_ready`（仅 `sync_protocol=1`、`drive_share_ready=true`、`drive_scope_level="full"` 且供给端明确就绪时为 `true`）、`owner_folder_id` 与 `sync_receipts[]`，响应返回 `sync_assignments[]`；`effective_require_drive_sync` 优先采用池主显式配置，未配置时按共享或同步能力判断。显式关闭后新任务默认不自动同步，明确指定 Drive 输入的任务与已签交付仍按各自计划执行。
+  - 自动上传核验清单后，`push_out` 随 `final_ok=true` 返回 `final_gen`、任务、租约、启动身份与成员目录 `member_folder_id`，`folder_id` 仍指产物目录。旧端字段不全时供给端用 `inspect_drive` 复核。供给端按完整计划保存 `verified` 回执，心跳重发至看板回显匹配摘要，再由 VM 在锁内核对本代身份、产物目录和两份代次并接受 `accept`。仅有摘要仍下发计划，双端确认后等待 `cleaned` 期间停发。热卡准备就绪、尚未开始计算时不派上传检查。
   - 自动准备、断点和产物回传共用心跳给出的 `remaining_s`，每轮最多 300 秒。传输有进展时，VM 每隔至少 15 秒发一行固定心跳。连续 60 秒无输出即超时，首次瞬断约 5 秒后可在后续心跳重试。脚本探测不带凭据，每次上传凭据前重查租约。探测、上传凭据、异常补删各限 15、20、15 秒。元数据和小文件请求最多 20 秒，分块传输单次最多 90 秒。供给端日志仅记池与会话摘要、阶段、尝试序号、步骤、耗时和错误分类。
   - 热卡首槽准备取消、失败或启动明确拒收后，卡进入 `reconcile_hold`。追加槽仅撤销自身准备。心跳下发 `drive_stage="cancel_prepare"`，不含文件计划，撤权后仍可清理。供给端确认 VM 已撤销预约后回报 `state="prepare_cancelled"`。实例、启动操作、租约、代次、任务与尝试全部匹配后，首槽已申请释卡或达到三次失败阈值的转入 `releasing`，其余首槽恢复 `warm_idle`。断连期间下一单不计准备时间。
   - 可见排队预览行可带 `drive_stage="preparing"` 与 `drive_block_reason`（`invalid_drive`、`drive_auth_upgrade_required`、`drive_binding_pending`、`drive_not_ready`）；他人匿名行剥离上述明细。

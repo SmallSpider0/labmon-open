@@ -38,6 +38,8 @@ from typing import Any, Callable, Mapping, Sequence, TYPE_CHECKING
 from . import agent as AG
 from . import client as CL
 from . import colab_cli as CC
+from .colab_auto_sync import AutoSync, error_summary
+from .colab_vm_guard import IDENTITY
 from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
@@ -827,7 +829,6 @@ class ColabHostDaemon:
         self.transport.on_result = self._observe_board
         self.drive_auth = drive_auth
         self.sharing = DriveSetup(self.pool_id, root=pool_root, provider=drive_auth, previous=self.state.drive_probe())
-        from .colab_auto_sync import AutoSync
         self.auto_sync = AutoSync(self)
         self._drive_queue = queue.Queue(maxsize=1)
         self._drive_busy = threading.Lock()
@@ -1747,7 +1748,7 @@ class ColabHostDaemon:
         self.state.mark_inflight(op_id, {
             "op": "launch_worker", "session_name": sname, "host_id": hid, "instance_id": iid,
             "log": log_path, "started_at": round(self.clock(), 3), "adopted": adopted,
-            **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint")},
+            **{k: payload.get(k) for k in ("lease_gen", "attempt_id", "lease_id", "guard_version", "endpoint", "sync_mode")},
         })
         _host_log(f"启动远端统一 Agent：op_id={op_id}")
         try:
@@ -1769,7 +1770,7 @@ class ColabHostDaemon:
         pid = valid_pid or 0
         self.state.note_managed_session(sname, {
             "managed": CLP.is_managed_session_name(sname, owner=CLP.colab_pool_owner(self.pool_id)),
-            **{k: payload.get(k) for k in ("lease_gen", "lease_id", "endpoint", "project", "submitted_by")},
+            **{k: payload.get(k) for k in ("lease_gen", "lease_id", "endpoint", "project", "submitted_by", "sync_mode")},
             **{k: started.get(k) for k in ("guard_version", "guard_pid", "guard_starttime")},
             "adopted": adopted,
             "host_id": hid or None,
@@ -1803,14 +1804,32 @@ class ColabHostDaemon:
             raise CR.ProbeError("远端看门狗版本未确认", "stop_guard_version")
         return reply
 
+    def _needs_delivery_check(self, name, local):
+        # 热复用后物理会话可能仍记录上一代模式，由 _rescue_slot 按 VM 当前槽位判断。
+        if self.auto_sync.blocks_delivery_check(name):
+            return False
+        # 停卡针对物理启动，重置代次可能领先于本机最后一次采样。
+        return not any(rec.get("op") == "stop" and rec.get("session_name") == name
+                       and (not rec.get("instance_id") or rec["instance_id"] == local.get("instance_id"))
+                       and (not rec.get("vm_launch_op_id") or rec["vm_launch_op_id"] == local.get("launch_op_id"))
+                       for _, rec in self.state.inflight_items())
+
     def _check_delivery(self, name, local):
+        if not self._needs_delivery_check(name, local):
+            return
         with CC.session_guard(self.colab_config, name, deadline=time.monotonic() + 10):
-            status = self._vm_status(name, local)
+            current = self.state.managed_sessions().get(name)
+            if (not current or any(current.get(k) != local.get(k) for k in (*IDENTITY, "launch_op_id", "origin_op_id", "endpoint"))
+                    or not self._needs_delivery_check(name, current)):
+                return
+            status = self._vm_status(name, current)
             if status.get("release_claimed"):
                 return
             updates = {k: status[k] for k in ("attempt_id", "lease_gen", "lease_id") if k in status}
             self.state.note_managed_session(name, dict(updates, last_guard_state=status.get("guard_state")))
             for slot in status.get("slots") or [status]:
+                if self.auto_sync.has_slot(name, slot.get("attempt_id")):
+                    continue
                 try:
                     self._rescue_slot(name, local, slot)
                 except (OSError, CR.ProbeError, CD.DriveAuthError, CD.CDS.DriveSyncError):
@@ -2454,11 +2473,11 @@ class ColabHostDaemon:
                         return
                     self.keepalive_due_sessions()
                     for name, local in self.state.managed_sessions().items():
-                        if name not in self.auto_sync.current and local.get("guard_version") == 1 and self._is_owned_locally(name):
+                        if local.get("guard_version") == 1 and self._is_owned_locally(name):
                             try:
                                 self._check_delivery(name, local)
-                            except (CR.ProbeError, OSError, CD.DriveAuthError, CD.CDS.DriveSyncError):
-                                _host_log("交付复核暂未完成，等待下次检查")
+                            except (CR.ProbeError, OSError, CD.DriveAuthError, CD.CDS.DriveSyncError) as exc:
+                                _host_log(f"交付复核暂未完成，等待下次检查 {error_summary(exc)}")
             except Exception as exc:  # noqa: BLE001 — 后台保活异常记日志不退出线程
                 _host_log(f"独立保活线程异常：{CC.failure_summary(str(exc))}")
 
