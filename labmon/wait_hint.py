@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass, field
 
 from . import config, fleet, pool, projects, state, users, util
-from .worker import pure
+from .worker import pure, sched
 
 ALT_HINT_MIN_ETA_S = 7200
 ALT_HINT_WAITED_S = 1800
@@ -24,7 +24,7 @@ def _capacities(pid: str, hosts: dict, scope: dict, pm: dict, now: float) -> dic
     targets: list[tuple[str, str, str | None]] = [
         (pure.source_host(p), h, p) for p in scope["pools"] for h in pm[p]["active_hosts"] if h in scope["pool_hosts"]
     ]
-    targets.extend((h, h, None) for h in scope["static_hosts"])
+    targets.extend((h, h, None) for h in scope["static_hosts"] + scope["borrowed_hosts"])
     out = {}
     for target, hid, shared in targets:
         if hid not in hosts:
@@ -44,6 +44,10 @@ def _capacities(pid: str, hosts: dict, scope: dict, pm: dict, now: float) -> dic
     return out
 
 
+def _task_key(item: dict) -> tuple:
+    return item["project"], pool._list_pk(item.get("root"), item.get("queue")), item["name"]
+
+
 def observe(pid: str, snap: dict, scope: dict, pm: dict, old: History, now: float) -> tuple[History, str | None]:
     t = snap["generated"]
     new = History(t, sent={k: v for k, v in old.sent.items() if now - v < ALT_HINT_COOLDOWN_S})
@@ -53,18 +57,18 @@ def observe(pid: str, snap: dict, scope: dict, pm: dict, old: History, now: floa
              and config.host_online(e) and not (e.get("op_kind") or e.get("maintenance") or e.get("drain"))
              and (e.get("age") or 0) + now - t < pure.STALE_S}
     caps = _capacities(pid, hosts, scope, pm, now)
-    running = {j["name"] for e in hosts.values() for j in e["status"].get("running") or [] if j.get("project") == pid}
+    running = {_task_key(j) for e in hosts.values() for j in e["status"].get("running") or [] if j.get("project") == pid}
     # 共享清单同一行可能在多台出现，取最早的预计开跑时刻。
     waits: dict[tuple, list] = {}
     for hid, e in hosts.items():
         for w in e["status"].get("waiting") or []:
             if (w.get("project") != pid or w.get("kind", "queue") != "queue" or not w.get("name")
-                    or w["name"] in running or w.get("miss") or not fleet.is_gpu_wait_item(w)):
+                    or _task_key(w) in running or w.get("miss") or not fleet.is_gpu_wait_item(w)):
                 continue
             src = pure.source_host(w["shared"]) if w.get("shared") else hid
             if (src, hid) not in caps:
                 continue
-            key = src, w.get("root"), w.get("queue"), w["name"]
+            key = src, *_task_key(w)
             waits.setdefault(key, []).append((w, now + (e.get("clock_skew") or 0)))
     return _choose(waits, caps, old, new, now)
 
@@ -85,7 +89,8 @@ def _choose(waits: dict, caps: dict, old: History, new: History, now: float) -> 
         else:
             eligible = waited > ALT_HINT_WAITED_S and not any(f for (a, _), (f, _) in caps.items() if a == src)
             delay = f"已等 {config.fmt_dur(waited)}，暂无预计开跑时间"
-        need = max((w.get("vram", (w.get("est") or {}).get("vram")) or 0) for w, _ in rows) * 1024
+        vram = max((w.get("vram", (w.get("est") or {}).get("vram")) or 0) for w, _ in rows)
+        need = sched.need_mb(vram) if vram else 0
         for (alt, host), (free, mb) in caps.items():
             if alt == src or (src, host) in caps:
                 continue
@@ -119,9 +124,10 @@ def poll(pid: str, who: users.Ident) -> str | None:
     scope = projects.compute_scope(pid, who=who, hosts=hosts, pool_map=pm)
     if who.role == "admin":
         owner = projects.compute_scope(pid, hosts=hosts, pool_map=pm)
-        for k in ("static_hosts", "pools", "pool_hosts", "hosts"):
+        for k in ("static_hosts", "borrowed_hosts", "pools", "pool_hosts", "hosts"):
             scope[k] = [v for v in scope[k] if v in owner[k]]
-    scope["static_hosts"] = [h["id"] for h in hosts if h["id"] in scope["static_hosts"] and users.can_host_project(who, h, pid)]
+    for k in ("static_hosts", "borrowed_hosts"):
+        scope[k] = [h["id"] for h in hosts if h["id"] in scope[k] and users.can_host_project(who, h, pid)]
     with _lock:
         _history[pid], hint = observe(pid, snap, scope, pm, _history.get(pid, History()), util.now())
         return hint

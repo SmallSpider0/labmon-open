@@ -13,9 +13,9 @@ class WaitHintTest(MediumTest):
         self.a = dict(waiting=[self.job], running=[dict(project="other", name="busy", gpus=["x", "y"])],
                       external=[], info={"gpus": [dict(uuid="x", i=0), dict(uuid="y", i=1)]})
         self.b = dict(waiting=[], running=[], external=[], info={"gpus": [
-            dict(uuid="a", i=0, total=16384), dict(uuid="b", i=1, total=8192)]})
+            dict(uuid="a", i=0, total=16384), dict(uuid="b", i=1, total=9216)]})
         self.pm = {}
-        self.scope = dict(hosts={"a", "b"}, static_hosts=["a", "b"], pools=[])
+        self.scope = dict(hosts={"a", "b"}, static_hosts=["a", "b"], borrowed_hosts=[], pools=[])
         self.history = H.History()
 
     def tick(self, t):
@@ -47,6 +47,31 @@ class WaitHintTest(MediumTest):
             self.assertIsNone(self.sample())
         self.flags = {}
         self.b["overrides"] = [dict(kind="drain")]
+        self.assertIsNone(self.sample())
+
+    def test_vram_margin_per_card(self):
+        for total in (8192, 9215, 9216):
+            with self.subTest(total=total):
+                self.history = H.History()
+                self.b["info"]["gpus"][1]["total"] = total
+                self.assertEqual(self.sample() is not None, total == 9216)
+
+    def test_borrowed_source_and_alternative(self):
+        for borrowed in ("a", "b"):
+            with self.subTest(borrowed=borrowed), mock.patch.object(projects, "compute", return_value=["a", "b"]):
+                cfg = [dict(id=k, worker="auto", borrow={"for": ["p"]} if k == borrowed else None) for k in ("a", "b")]
+                self.scope = projects.compute_scope("p", hosts=cfg, pool_map={})
+                self.assertEqual(self.scope["borrowed_hosts"], [borrowed])
+                self.history = H.History()
+                self.assertIsNotNone(self.sample())
+
+    def test_running_list_identity(self):
+        self.job.update(root="/data/p", queue="jobs/train.txt")
+        running = dict(self.job, queue="jobs/other.txt")
+        self.a["running"].append(running)
+        self.assertIsNotNone(self.sample())
+        running["queue"] = "/data/p/jobs/./train.txt"
+        self.history = H.History()
         self.assertIsNone(self.sample())
 
     def test_no_eta(self):
@@ -101,11 +126,12 @@ class WaitHintTest(MediumTest):
         raw = dict(status=dict(self.b, t=3000), clock=3000)
         e = overview._host_entry(cfg, raw, None, False, None, self.tmp, 3000, pool_map={})
         overview._annotate(e, cfg, [], {}, {}, 3000)
-        self.assertEqual(H._capacities("p", {"b": e}, self.scope, {}, 3000)["b", "b"], (2, [16384, 8192]))
+        self.assertEqual(H._capacities("p", {"b": e}, self.scope, {}, 3000)["b", "b"], (2, [16384, 9216]))
 
     def test_wait_response_without_socket(self):
         from labmon import serve, users
         who = users.Ident("user", "user", frozenset(), "token", "test")
+        self.scope.update(static_hosts=["a"], borrowed_hosts=["b"])
         handler = mock.Mock(headers={})
         handler._client_version.return_value = (None, None)
         handler._board_urls_info.return_value = dict(lan="", public="", public_exact=False)
@@ -118,6 +144,11 @@ class WaitHintTest(MediumTest):
              mock.patch.object(serve.A, "announcement_fields", return_value={}), mock.patch.object(service, "notify") as notify, \
              mock.patch.object(collect, "alert") as alert:
             now = H.util.now()
+            snap["generated"] = now
+            with mock.patch.object(H.users, "can_host_project", side_effect=lambda who, h, pid: h["id"] != "b"), \
+                 mock.patch.dict(self.scope):
+                self.assertIsNone(H.poll("p", who))
+                self.assertFalse(H._history["p"].idle)
             self.job["start"] = now + 10000
             for age in (300, 150, 0):
                 snap["generated"] = now - age
