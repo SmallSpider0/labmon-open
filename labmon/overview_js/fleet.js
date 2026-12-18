@@ -929,7 +929,8 @@ function hostDrawer(id) {
   // 归属与共享统一生成
   let ownerVal = "";
   if (c.pool || h.pool_id) {
-    ownerVal = `共有算力池 <a href="#/pool">${esc(h.pool_label || c.pool || h.pool_id)}</a> <span class="sm mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`;
+    const pid = h.pool_id || c.pool;
+    ownerVal = `共有算力池 <a href="#/pool/public/${encodeURIComponent(pid)}">${esc(h.pool_label || pid)}</a> <span class="sm mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`;
   } else if (c.tenancy === "borrowed" || h.borrow) {
     const srvLink = !h.borrow?.swap && LIVE && srv ? ` · <a href="${esc(DH.srv(srv.id))}" data-drw="${esc(DH.srv(srv.id))}">借用详情</a>` : "";
     ownerVal = `${esc(h.borrow ? borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1) : "借用主机")}${srvLink}`;

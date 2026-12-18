@@ -2512,26 +2512,47 @@ function sharedHosts() {
 }
 function poolPageState(r) {
   const shared = sharedHosts(), count = D.pool?.pools?.length || 0;
-  const tab = (shared.length || (LIVE && ME?.admin)) && (r.tab === "shared" || (!count && !D.pool?.error && !ME?.admin)) ? "shared" : "all";
+  const tab = (shared.length || (LIVE && ME?.admin)) && (r.tab === "shared" || (r.tab !== "all" && !count && !D.pool?.error && !ME?.admin)) ? "shared" : "all";
   return {shared, count, tab};
 }
-function poolMultiBar(ps, shared) {
+function poolSwitcherMeta(p, now) {
+  const sig = poolLoadSignal(p, now);
+  const run = p.running || 0, q = sig.queued || 0;
+  let meta = "";
+  if (sig.level === "off") meta = "离线";
+  else if (sig.free > 0) {
+    meta = !run && !q ? (p.gpus > 1 ? `空 ${sig.free} 卡` : "空闲")
+      : `空 ${sig.free} 卡${q ? ` · ${q}等` : ""}`;
+  } else if (run > 0 && q > 0) meta = `${run}运 ${q}等`;
+  else if (run > 0) meta = `${run}运`;
+  else if (q > 0) meta = `${q}等`;
+  else meta = sig.label;
+  return {dot: sig.level, meta, tip: `${p.label}：${sig.label}，在线 ${p.online}/${p.total} 台，可立跑 ${sig.free}/${p.gpus} 卡，运行 ${run}，排队 ${q}`};
+}
+function poolMultiSwitcher(ps, activeId, shared, now) {
   if (ps.length < 2) return "";
-  const jumps = ps.map(p => `<button type="button" class="pool-multi-jump" data-pool-jump="board-${esc(p.id)}" aria-label="跳转到 ${esc(p.label)}">${esc(p.label)}</button>`).join("");
   const totOnline = ps.reduce((a, p) => a + (p.online || 0), 0), totHosts = ps.reduce((a, p) => a + (p.total || 0), 0);
   const totSchedFree = ps.reduce((a, p) => a + poolSchedFreeGpus(p), 0), totGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
   const totRun = ps.reduce((a, p) => a + (p.running || 0), 0), totQ = ps.reduce((a, p) => a + poolQueuedTotal(p), 0);
   const totLists = ps.reduce((a, p) => a + (p.queue?.lists || 0), 0);
   const lists = shared ? "" : `<span class="mut">·</span><span>共享清单 <b>${totLists}</b> 条</span>`;
-  return `<div class="pool-multi-bar sm num"><b>共 ${ps.length} ${shared ? "台共享主机" : "个算力池"}</b>
-    <span>在线 <b>${totOnline}/${totHosts}</b> 台</span><span>可立跑 <b>${totSchedFree}/${totGpus}</b> 卡</span>
-    <span>运行 <b>${totRun}</b> · 排队 <b>${totQ}</b></span>${lists}<div class="pool-multi-jumps">${jumps}</div></div>`;
+  const headHtml = `<b>共 ${ps.length} ${shared ? "台共享主机" : "个算力池"}</b>`
+    + `<span>在线 <b>${totOnline}/${totHosts}</b> 台</span><span>可立跑 <b>${totSchedFree}/${totGpus}</b> 卡</span>`
+    + `<span>运行 <b>${totRun}</b> · 排队 <b>${totQ}</b></span>${lists}`;
+  const items = ps.map(p => {
+    const id = shared ? p.sharedHost.id : p.id;
+    const {dot, meta, tip: tipTxt} = poolSwitcherMeta(p, now);
+    const href = shared ? `#/pool/shared/${encodeURIComponent(id)}` : `#/pool/public/${encodeURIComponent(id)}`;
+    return {id, label: p.label, href, dot, meta, tip: tipTxt};
+  });
+  return entitySwitcher({ariaLabel: shared ? "切换共享主机" : "切换共有算力池", headHtml, items, activeId});
 }
 function poolPage() {
   poolHistClear();
   const P = D.pool, admin = LIVE && !!ME?.admin, adminView = poolViewAdmin();
   const msg = PMSG ? `<div class="rn-state" style="margin-bottom:12px">${esc(PMSG)}</div>` : "";
-  const {shared, tab} = poolPageState(route());
+  const r = route();
+  const {shared, tab} = poolPageState(r);
   const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   if (tab === "shared") {
     const boards = shared.map(h => {
@@ -2540,7 +2561,10 @@ function poolPage() {
         online: +b.online, total: 1, gpus: b.online ? b.gpus : 0};
     });
     if (!boards.length) return msg + '<div class="card empty">还没有共享主机。已接入的公共独立机可在这里开放给团队。</div>';
-    return msg + poolMultiBar(boards, true) + boards.map(p => poolCard(p, hostsById, adminView, D.generated) + memberSchedCard(p)).join("");
+    const cur = pickEntityItem(boards, r.item, p => p.sharedHost.id);
+    return msg + poolMultiSwitcher(boards, cur.sharedHost.id, true, D.generated)
+      + poolCard(cur, hostsById, adminView, D.generated)
+      + memberSchedCard(cur);
   }
   if (!P || (!P.error && !(P.pools || []).length)) {
     if (!admin) return `<div class="card empty">当前没有可用的共有型算力池（或你的账号不在任何共有池成员列表中）。</div>`;
@@ -2551,12 +2575,11 @@ function poolPage() {
   if (P.error) return msg + `<div class="alerts"><div>⚠ 共有算力池配置错误：${esc(P.error)}</div></div>`
     + (admin ? `<div class="card"><div class="rn">${poolNewBtn("pri")}<span class="sm mut">${canPoolManage() ? "可在内网新建或修复算力池配置。" : POOL_LAN_TIP}</span></div></div>` : "");
   const ps = P.pools || [], now = D.generated;
-  let s = msg + poolMultiBar(ps, false);
+  const cur = pickEntityItem(ps, r.item, p => p.id);
   const candInline = poolCandBar(admin, {inline: true});
-  ps.forEach((p, idx) => {
-    s += poolCard(p, hostsById, adminView, now, {candHtml: idx === ps.length - 1 ? candInline : ""});
-    if (!adminView) s += schedCard(p);
-  });
+  let s = msg + poolMultiSwitcher(ps, cur.id, false, now);
+  s += poolCard(cur, hostsById, adminView, now, {candHtml: candInline});
+  if (!adminView) s += schedCard(cur);
   return s + (adminView ? schedCard() : "");
 }
 

@@ -462,7 +462,7 @@ function hostCard(h, opts = {}) {
     } else {
       const wda = workDiskAlertState(h);
       if (wda?.kind === "gate") notes.push(it("db", `<b style="color:var(--bad)">磁盘闸门已触发</b> <span class="mut">${esc(wda.dg.why || "已暂停放新任务")}</span>`));
-      if (h.pool_id) notes.push(it("zap", `共有算力池 <a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
+      if (h.pool_id) notes.push(it("zap", `共有算力池 <a href="#/pool/public/${encodeURIComponent(h.pool_id)}">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
         h.pool_exclusive ? "这台主机归属独占共有算力池，请经算力池统一提交任务" : "这台主机归属开放共有算力池，既可经算力池提交也可直投单台"));
       const sharing = isLoc && hostSharingSummary(h, standaloneMetaOf(h.id));
       if (sharing) notes.push(it("users", sharing));
@@ -784,7 +784,7 @@ function homePoolStrip() {
     const maxFree = p.max_free_gpus != null ? p.max_free_gpus : null;
     const maxFreeHtml = maxFree != null && (specs.some(x => x.gpus > 1) || maxFree > 1) ? `<span class="sm mut nw">单机最大空 <b>${maxFree}</b> 卡</span>` : "";
     const tipTxt = `${p.label}（${p.host_id}）：在线 ${p.online}/${p.total} 台，空闲 ${free}/${gpus} 张 GPU${maxFree != null ? `（单机最大空 ${maxFree} 卡）` : ""}${specTxt ? `，规格 ${specTxt}` : ""}，运行 ${p.running} / 排队 ${p.queued}，共享清单 ${q.lists || 0} 条，积压 ${q.backlog || 0} 行`;
-    return `<a class="hp-item" href="#/pool" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}${poolLoadBadge(p, D.generated, {showName: true})}<span class="num">空 <b>${free}</b>/${gpus} 卡</span>${maxFreeHtml}${bar}<span class="sm mut nw">在线 ${p.online}/${p.total}${specTxt ? ` · ${esc(specTxt)}` : ""}</span></a>`;
+    return `<a class="hp-item" href="#/pool/public/${encodeURIComponent(p.id)}" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}${poolLoadBadge(p, D.generated, {showName: true})}<span class="num">空 <b>${free}</b>/${gpus} 卡</span>${maxFreeHtml}${bar}<span class="sm mut nw">在线 ${p.online}/${p.total}${specTxt ? ` · ${esc(specTxt)}` : ""}</span></a>`;
   });
   const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   const colabItems = cps.map(cp => {
@@ -801,7 +801,7 @@ function homePoolStrip() {
       : "";
     const slotPct = Math.max(0, Math.min(100, 100 * liveN / effCap));
     const bar = segBar([{w: slotPct, bg: cp.grab_attention ? (cp.grab_attention.paused_only ? "var(--warn)" : "var(--bad)") : "var(--accent)"}], {cls: "bar xs hp-bar"});
-    return `<a class="hp-item hp-colab" href="#/colab">${icon("cloud")}<b>${esc(cp.label)}</b>${modeTag}${attTag}<span class="num">${balTxt}</span>${bar}<span class="sm mut nw">活跃 ${liveN}/${effCap} 张${qN ? ` · 排队 <b>${qN}</b>` : ""}</span></a>`;
+    return `<a class="hp-item hp-colab" href="#/colab/${cp.is_owner ? "mine" : "shared"}/${encodeURIComponent(cp.pool_id)}">${icon("cloud")}<b>${esc(cp.label)}</b>${modeTag}${attTag}<span class="num">${balTxt}</span>${bar}<span class="sm mut nw">活跃 ${liveN}/${effCap} 张${qN ? ` · 排队 <b>${qN}</b>` : ""}</span></a>`;
   });
   const moreLink = ps.length && cps.length
     ? `<span class="hp-more-grp nw"><a class="sm hp-more" href="#/pool">算力池 →</a><span class="mut"> · </span><a class="sm hp-more" href="#/colab">Colab池 →</a></span>`

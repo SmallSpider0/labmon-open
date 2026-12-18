@@ -4093,6 +4093,48 @@ function colabPageTab(r = route(), model = colabPageModel()) {
   return !model.mine.length && model.sharedByOthers.length ? "shared" : "mine";
 }
 
+/** 构造 Colab 池顶部单选切换条（复用 entitySwitcher，≥ 2 个池时展示）。 */
+function colabMultiSwitcher(realPools, activeId, tab, hostsById) {
+  if (realPools.length < 2) return "";
+  const totSlots = realPools.reduce((a, p) => a + colabPoolLiveEntries(p, hostsById).length, 0);
+  const totMax = realPools.reduce((a, p) => a + colabEffectiveCap(p), 0);
+  const totQ = realPools.reduce((a, p) => a + (p.waiting_total ?? p.job_counts?.queued ?? 0), 0);
+  const totBal = realPools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
+  const headHtml = `<b>共 ${realPools.length} 个 Colab 池</b>${helpTip("colab_overview")}`
+    + `<span class="mut">·</span><span>活跃 <b>${totSlots}/${totMax}</b> 张</span>`
+    + `<span class="mut">·</span><span>排队 <b>${totQ}</b></span>`
+    + `<span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span>`;
+  const items = realPools.map(p => {
+    const liveN = colabPoolLiveEntries(p, hostsById).length;
+    const effCap = colabEffectiveCap(p);
+    const qN = p.waiting_total ?? p.job_counts?.queued ?? 0;
+    const online = p.provider_online === true || p.provider_info?.online === true;
+    const hasBal = typeof p.balance === "number" && Number.isFinite(p.balance);
+    const balTxt = hasBal ? `${p.balance >= 10 ? Math.round(p.balance) : g1(p.balance)} CU` : "";
+    /** @type {"ok"|"warn"|"bad"|"off"|"acc"} */
+    let dot = "ok";
+    if (!online && liveN === 0) dot = "off";
+    else if (p.grab_attention) dot = p.grab_attention.paused_only ? "warn" : "bad";
+    else if (qN > 0 && liveN >= effCap) dot = "warn";
+    let meta = "";
+    if (!online && liveN === 0) meta = "离线";
+    else {
+      const busy = liveN > 0 || qN > 0 ? `${liveN}卡${qN > 0 ? ` ${qN}等` : ""}` : "";
+      meta = [busy, balTxt].filter(Boolean).join(" · ") || "空闲";
+    }
+    const lbl = p.label || p.pool_id;
+    return {
+      id: p.pool_id,
+      label: lbl,
+      href: `#/colab/${tab}/${encodeURIComponent(p.pool_id)}`,
+      dot,
+      meta,
+      tip: `${lbl}：活跃 ${liveN}/${effCap} 张，排队 ${qN}${hasBal ? `，余额 ${g1(p.balance)} CU` : ""}`,
+    };
+  });
+  return entitySwitcher({ariaLabel: "切换 Colab 池", headHtml, items, activeId});
+}
+
 function colabPage(model = colabPageModel()) {
   colabHistClear();
   if (LIVE && ME?.name) colabEnsureLive(false);
@@ -4125,17 +4167,9 @@ function colabPage(model = colabPageModel()) {
       reason: "你开启了多人共享 Colab 池；配置手机推送后，供给端离线、实例异常释卡或抢卡需人工恢复时会第一时间通知你。",
     });
   }
-  if (realPools.length > 1) {
-    const totSlots = realPools.reduce((a, p) => a + colabPoolLiveEntries(p, hostsById).length, 0);
-    const totMax = realPools.reduce((a, p) => a + colabEffectiveCap(p), 0);
-    const totQ = realPools.reduce((a, p) => a + (p.waiting_total ?? p.job_counts?.queued ?? 0), 0);
-    const totBal = realPools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
-    const jumpBtns = realPools.map(p =>
-      `<button type="button" class="pool-multi-jump" data-cp-act="jump-pool" data-cpid="${esc(p.pool_id)}" aria-label="跳转到 ${esc(p.label || p.pool_id)}">${esc(p.label || p.pool_id)}</button>`
-    ).join("");
-    s += `<div class="pool-multi-bar sm num"><b>共 ${realPools.length} 个 Colab 池</b>${helpTip("colab_overview")}<span class="mut">·</span><span>活跃 <b>${totSlots}/${totMax}</b> 张</span><span class="mut">·</span><span>排队 <b>${totQ}</b></span><span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span><div class="pool-multi-jumps" aria-label="快速跳转到 Colab 池">${jumpBtns}</div></div>`;
-  }
-  for (const p of realPools) s += colabPoolCard(p, hostsById, now);
+  const cur = pickEntityItem(realPools, r.item, p => p.pool_id);
+  s += colabMultiSwitcher(realPools, cur.pool_id, tab, hostsById);
+  s += colabPoolCard(cur, hostsById, now);
   if (tab === "shared") s += colabMultiPoolGhostCard(null, "invite");
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return s;
@@ -5782,13 +5816,6 @@ async function colabPoolAct(act, d = {}) {
     const r = d.role === "member" || d.role === "owner" ? d.role : null;
     COLAB_GUIDE_ROLE = !r || COLAB_GUIDE_ROLE === r ? null : r;
     render(false);
-    return;
-  }
-  if (act === "jump-pool" && d.cpid) {
-    const targetPid = String(d.cpid);
-    const cards = typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll("[data-colab-pool]")) : [];
-    const card = cards.find(el => el.getAttribute?.("data-colab-pool") === targetPid);
-    if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({behavior: "smooth", block: "start"});
     return;
   }
   if (act === "focus-invites") {

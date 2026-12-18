@@ -32,39 +32,78 @@ module.exports = function register(ctx) {
         waiting: [{other: true, person: "丙", kind: "queue", gpu_n: 1, state: "wait", since: NOW - 600}]}});
     snap.hosts.push(host("ha"), host("hb"), {...host("hc"), pool_id: "east"});
     const C = accCtx(snap, {...OWNER_ME, pools: ["pool"], admin: false});
+    const p0Id = p.id;
     const pools = page(C, "#/pool");
     clean(pools, "只读公平份额表");
     has(pools, '共有池<span class="ct">2'); has(pools, '共享主机<span class="ct">2');
-    has(pools, 'data-pool-jump="board-east"'); has(pools, 'id="board-east"');
+    has(pools, 'class="ent-sw-bar sm num"');
+    has(pools, `href="#/pool/public/${p0Id}"`); has(pools, 'href="#/pool/public/east"');
+    has(pools, `id="board-${p0Id}"`); ok(!pools.includes('id="board-east"'), "共有池单选单显：默认仅渲染首个池");
     const tables = pools.split('<table class="schtbl">').slice(1).map(x => x.split("</table>")[0]);
-    ok(tables.length === 2, "每池各有一张只读表");
+    ok(tables.length === 1, "单选单显：每次仅渲染当前选中池的 1 张只读公平份额表");
     for (const table of tables) {
       has(table, "本池累计用量"); has(table, ">#2<"); has(table, "70%"); has(table, "/ 50%");
       has(table, "33"); has(table, "卡·时"); has(table, "77"); has(table, "核·时");
       ok(!/data-sch-grp|sch-tog|sch-act|>操作<|#\/p\//.test(table), "只有按人汇总");
     }
+    const poolEast = page(C, "#/pool/public/east");
+    has(poolEast, 'id="board-east"'); ok(!poolEast.includes(`id="board-${p0Id}"`), "直达 #/pool/public/east 仅渲染东池");
+    has(poolEast, 'href="#/pool/public/east" data-ent-sw="1" data-ent-id="east" aria-current="page"');
+    ok(run(C, 'withBg({}, route(DH.host("ha"), route())).bg') === "#/pool/public/east", "打开抽屉保留带池 ID 的底页地址");
+    const poolFallback = page(C, "#/pool/public/nonexistent");
+    has(poolFallback, `id="board-${p0Id}"`, "URL 目标池不存在时静默回落到首个共有池");
+    // 切换胶囊点击写入 history.pushState（支持前进/后退），重复点击当前选中项不重复压栈
+    const swCalls = [];
+    const origPush = C.history.pushState;
+    C.history.pushState = (st, t, u) => { swCalls.push(u); if (typeof u === "string" && u.startsWith("#")) C.location.hash = u; return origPush.call(C.history, st, t, u); };
+    try {
+      const aEast = {getAttribute: k => k === "href" ? "#/pool/public/east" : null, dataset: {entSw: "1"}, closest: sel => sel === 'a[href^="#/"]' ? aEast : null};
+      fire(C, "click", aEast);
+      ok(swCalls.length === 1 && swCalls[0] === "#/pool/public/east", "点击切换条胶囊应 pushState 到目标池：" + JSON.stringify(swCalls));
+      fire(C, "click", aEast);
+      ok(swCalls.length === 1, "重复点击当前选中胶囊不应重复压栈：" + JSON.stringify(swCalls));
+    } finally { C.history.pushState = origPush; }
+    // 窄屏横向切换条水平居中/露出当前激活项（仅改 scrollLeft，不触发整页 scrollIntoView）
+    const swScrollRes = run(C, `(() => {
+      const origQs = document.querySelector;
+      const active = {getBoundingClientRect: () => ({left: 410, right: 520})};
+      const list = {scrollWidth: 600, clientWidth: 360, scrollLeft: 0,
+        getBoundingClientRect: () => ({left: 12, right: 372}),
+        querySelector: sel => sel === '.ent-sw-item[aria-current="page"]' ? active : null};
+      document.querySelector = sel => sel === "#view .ent-sw-list" ? list : origQs?.call(document, sel);
+      try {
+        syncEntitySwitcherScroll();
+        const afterRight = list.scrollLeft;
+        active.getBoundingClientRect = () => ({left: -30, right: 80});
+        syncEntitySwitcherScroll();
+        return {afterRight, afterLeft: list.scrollLeft};
+      } finally { document.querySelector = origQs; }
+    })()`);
+    ok(swScrollRes.afterRight === 156 && swScrollRes.afterLeft === 106, "横向切换条仅调 scrollLeft 露出激活胶囊：" + JSON.stringify(swScrollRes));
     const shared = page(C, "#/pool/shared");
     clean(shared, "共享主机看板");
-    has(shared, 'href="#/pool/shared" aria-current="page"'); has(shared, 'class="pool-multi-bar sm num"');
-    has(shared, 'data-pool-jump="board-host:hb"'); has(shared, 'id="board-host:hb"');
+    has(shared, 'href="#/pool/shared" aria-current="page"'); has(shared, 'class="ent-sw-bar sm num"');
+    has(shared, 'href="#/pool/shared/ha"'); has(shared, 'href="#/pool/shared/hb"');
+    has(shared, 'id="board-host:ha"'); ok(!shared.includes('id="board-host:hb"'), "共享主机单选单显：默认仅渲染首台");
     has(shared, "独立共享"); has(shared, "主机详情 →"); has(shared, "pool-load-"); has(shared, "近 24h 占卡");
     has(shared, 'data-ph-range="7d"'); has(shared, 'class="jobtbl'); has(shared, 'class="waittbl');
     has(shared, "本机权重 · 竞争账仅计本机");
-    has(shared, "全员均分 · 竞争账仅计本机");
     has(shared, "本机累计用量"); has(shared, ">#2<");
     ok(!/共享hc|data-sch-grp|sch-act|添加共享主机|shared\/edit/.test(shared));
-    let jumped = null;
-    el(C, "board-host:hb").scrollIntoView = opts => { jumped = opts.behavior; };
-    clickOn(C, "[data-pool-jump]", {poolJump: "board-host:hb"});
-    ok(jumped === "smooth", "共享主机按钮平滑跳转到对应卡片");
+    const sharedHb = page(C, "#/pool/shared/hb");
+    has(sharedHb, 'id="board-host:hb"'); ok(!sharedHb.includes('id="board-host:ha"'), "切到 #/pool/shared/hb 仅渲染 hb");
+    has(sharedHb, "全员均分 · 竞争账仅计本机");
+    has(sharedHb, 'href="#/pool/shared/hb" data-ent-sw="1" data-ent-id="hb" aria-current="page"');
     clickOn(C, "[data-ph-range]", {pid: "host:hb", phRange: "7d"});
     ok(run(C, 'poolHistState("host:hb").range === "7d" && poolHistState("host:ha").range === "24h"'));
+    const sharedFallback = page(C, "#/pool/shared/gone");
+    has(sharedFallback, 'id="board-host:ha"', "URL 共享主机不存在时静默回落到首台");
     has(page(C, "#/pool"), 'href="#/pool" aria-current="page"');
     ok(!page(accCtx(OVUP, OWNER_ME), "#/pool").includes('href="#/pool/shared"'));
     const only = accCtx({...snap, pool: null, hosts: [host("ha")]}, {...OWNER_ME, pools: [], admin: false});
     const single = page(only, "#/pool");
     has(el(only, "side").innerHTML, 'href="#/pool"'); has(single, "独立共享");
-    ok(!single.includes("pool-multi-bar"));
+    ok(!single.includes("ent-sw-bar"), "仅 1 台共享主机时自动隐藏顶部单选切换条");
   });
 
   ta("overview", "共享主机从零添加、按机编辑与确认收回", async () => {
@@ -2399,27 +2438,31 @@ module.exports = function register(ctx) {
     const {OVMG, OVMGU, accCtx, ADMIN_ME, OWNER_ME, drw, clone} = ctx;
     const A = accCtx(OVMG, ADMIN_ME, "#/pool");
     const hPool = page(A, "#/pool");
+    const hMaint = page(A, "#/pool/public/maint");
+    const hBothPools = OVMG.pool.pools.map(p => page(A, `#/pool/public/${encodeURIComponent(p.id)}`)).join("");
     clean(hPool, "#889 管理员多卡算力池页");
+    clean(hMaint, "#889 管理员维护池页");
     // 1. 混池头：最大单机空卡、按卡数规格分布（含维护/离线计数）
     has(hPool, "单机最大空 1 卡", "混池页头应显示单机最大空卡");
     has(hPool, "1×4卡", "混池页头应显示 4 卡规格分布");
     has(hPool, "2×1卡", "混池页头应显示 1 卡规格分布");
-    has(hPool, "1 维护", "维护池规格分布应标出维护台数");
-    has(hPool, "1 离线", "维护池规格分布应标出离线台数");
+    has(hMaint, "1 维护", "维护池规格分布应标出维护台数");
+    has(hMaint, "1 离线", "维护池规格分布应标出离线台数");
     // 2. 机架卡：异构卡型、多卡徽标 .ps-mg + data-jgrp、留卡槽位 .pslot.hold、8 卡 .prc-wide + .pslots.c8
-    has(hPool, "2×A100 + 2×L40", "4 卡异构机架卡头应展示 2×A100 + 2×L40");
-    has(hPool, 'class="ps-mg num">2卡</span>', "2 卡任务卡槽应渲染 2卡 统一徽标");
-    has(hPool, 'class="ps-mg num">4卡</span>', "4 卡任务卡槽应渲染 4卡 统一徽标");
-    has(hPool, 'data-jgrp="gpu4-a:', "多卡任务卡槽应带 data-jgrp 联动标识");
-    has(hPool, 'data-jgrp="gpu8-d:', "8 卡机 4 卡任务卡槽应带 data-jgrp 联动标识");
-    has(hPool, 'class="pslot hold"', "排空留卡槽位应渲染 .pslot.hold");
-    has(hPool, "排空留卡", "排空留卡槽位应展示排空留卡文字");
-    has(hPool, 'class="prc prc-wide"', "8 卡主机应使用宽机架卡 .prc-wide 防 .pslots.c8 压字");
-    has(hPool, 'class="pslots c8"', "8 卡主机卡槽应使用 .pslots.c8");
+    has(hBothPools, "2×A100 + 2×L40", "4 卡异构机架卡头应展示 2×A100 + 2×L40");
+    has(hBothPools, 'class="ps-mg num">2卡</span>', "2 卡任务卡槽应渲染 2卡 统一徽标");
+    has(hBothPools, 'class="ps-mg num">4卡</span>', "4 卡任务卡槽应渲染 4卡 统一徽标");
+    has(hBothPools, 'data-jgrp="gpu4-a:', "多卡任务卡槽应带 data-jgrp 联动标识");
+    has(hBothPools, 'data-jgrp="gpu8-d:', "8 卡机 4 卡任务卡槽应带 data-jgrp 联动标识");
+    has(hBothPools, 'class="pslot hold"', "排空留卡槽位应渲染 .pslot.hold");
+    has(hBothPools, "排空留卡", "排空留卡槽位应展示排空留卡文字");
+    has(hBothPools, 'class="prc prc-wide"', "8 卡主机应使用宽机架卡 .prc-wide 防 .pslots.c8 压字");
+    has(hBothPools, 'class="pslots c8"', "8 卡主机卡槽应使用 .pslots.c8");
     // 3. 等待区 nofit_reason 精确区分
-    has(hPool, "无匹配规格", "全池无匹配卡数主机应标「无匹配规格」");
-    has(hPool, "匹配机维护", "匹配规格主机均 drain 时应标「匹配机维护」");
-    has(hPool, "匹配机离线", "匹配规格主机均离线时应标「匹配机离线」");
+    has(hBothPools, "无匹配规格", "全池无匹配卡数主机应标「无匹配规格」");
+    has(hBothPools, "匹配机维护", "匹配规格主机均 drain 时应标「匹配机维护」");
+    has(hBothPools, "匹配机离线", "匹配规格主机均离线时应标「匹配机离线」");
+    page(A, "#/pool");
     // 4. 池管理抽屉候选主机勾选行展示卡数与卡型
     drw(A, "#/pool/edit/mix");
     run(A, `PM.loading = false; PM.opts = {hosts: [
@@ -4502,7 +4545,7 @@ function registerGuiSimplificationA(ctx) {
     const U = accCtx(SU, bobMe);
     const hU0 = page(U, "#/pool");
     clean(hU0, "#1167/#1187 普通用户算力池页默认成员占用");
-    ok(!hU0.includes('class="pool-multi-bar"'), "单池时不应渲染顶部多池汇总条");
+    ok(!hU0.includes('class="ent-sw-bar"'), "单池时不应渲染顶部单选切换条");
     const uTabOrder = [...hU0.matchAll(/data-ph-tab="([^"]+)"/g)].map(m => m[1]);
     ok(uTabOrder.join(",") === "usage,gpu,vram,cpu,mem", "普通用户 Tab 顺序应为 usage 首位");
     has(hU0, 'class="ph-tab on" role="tab" aria-selected="true" data-ph-tab="usage"');
@@ -4564,11 +4607,13 @@ function registerGuiSimplificationA(ctx) {
     ok(run(U, 'poolHistState("shared").focus === "mine"'));
     page(U, "#/");
     ok(run(U, 'poolHistState("shared").focus === null'), "离开算力池页切路由应自动复位聚焦成员态");
-    // 多池顶部汇总条
+    // 多池顶部单选切换条与单选单显
     const SM = structuredClone(SU);
     SM.pool.pools.push({...structuredClone(SU.pool.pools[0]), id: "pool2", host_id: "pool:pool2", label: "第二池"});
     const hMulti = page(accCtx(SM, bobMe), "#/pool");
-    has(hMulti, 'class="pool-multi-bar sm num"'); has(hMulti, "共 2 个算力池");
+    has(hMulti, 'class="ent-sw-bar sm num"'); has(hMulti, "共 2 个算力池");
+    has(hMulti, 'href="#/pool/public/shared"'); has(hMulti, 'href="#/pool/public/pool2"');
+    has(hMulti, 'id="board-shared"'); ok(!hMulti.includes('id="board-pool2"'), "多池页面仅渲染当前选中池");
   });
 
   t("overview", "#1153 审计回归：部分缺配额切核数、峰值口径分离、刷新失败重试、跨代 304 补拉、尾桶截止与触屏点读", async () => {

@@ -253,6 +253,7 @@ function render(how) {
   drawer(r);
   if (FFOCUS) { const el = document.getElementById(FFOCUS); el?.focus({preventScroll: true}); if (el?.type === "search") el.selectionStart = el.selectionEnd = el.value.length; FFOCUS = null; }
   if (FSCROLL) { const el = document.getElementById(FSCROLL); FSCROLL = null; el?.scrollIntoView({block: "nearest"}); }      // 不用平滑滚动：预览回来再重画会把它打断
+  if (r.kind === "pool" || r.kind === "colab") syncEntitySwitcherScroll();
   tipCheck();
   fitPops();
   drawTimeline();
@@ -655,11 +656,6 @@ document.addEventListener("click", e => {
   if (TL_FOCUS.locked && !e.target.closest?.("#tllegend, #tlbar, #tlctl, #tlkey, .popw, #htip, [data-tlidle], [data-tlpool], [data-hact]")) {
     tlClearFocus();
   }
-  const jump = e.target.closest?.("[data-pool-jump]");
-  if (jump) {
-    document.getElementById(jump.dataset.poolJump)?.scrollIntoView({behavior: "smooth", block: "start"});
-    return;
-  }
   const phTab = e.target.closest?.("[data-ph-tab]");
   if (phTab) return poolHistAct("tab", phTab.dataset.pid, phTab.dataset.phTab);
   const phRng = e.target.closest?.("[data-ph-range]");
@@ -1021,7 +1017,8 @@ document.addEventListener("click", e => {
   const a = e.target.closest?.('a[href^="#/"]');          // 页内链接都经 nav；⌘、Ctrl、Shift 点照常在新标签页、新窗口打开
   if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
     if (a.closest?.(".pop-menu")) popClose();
-    e.preventDefault(); nav(a.getAttribute("href"), fromBar);
+    const href = a.getAttribute("href");
+    e.preventDefault(); nav(href, fromBar, {push: Boolean(a.dataset?.entSw) && href !== location.hash});
   }
 });
 // 手机端 .pop 输入聚焦时按下弹窗内按钮：mousedown 阻止提前抢焦，pointerdown 起短时锁定底栏与 --kb，确保第一下 click 不因位移被吞（#750）

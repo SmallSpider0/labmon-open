@@ -194,7 +194,7 @@ const HELP_SECTIONS = [
     short: "算力池",
     admin: true,
     pages: ["pool"],
-    intro: "顶栏切换共有池与共享主机，点汇总条上的名称跳到对应卡片。",
+    intro: "顶栏切换共有池与共享主机，多项时用顶部切换条单选查看。",
     blocks: [
       {
         h: "模式与共享队列",
