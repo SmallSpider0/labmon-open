@@ -4978,10 +4978,7 @@ function colabEditSync(pane, section = "") {
   if (!sec) return;
   const body = pane?.querySelector?.(".db");
   const st = CED;
-  const scrollToSec = () => {
-    if (body && typeof sec.offsetTop === "number") body.scrollTop = Math.max(0, sec.offsetTop - 8);
-    if (typeof sec.scrollIntoView === "function") sec.scrollIntoView({block: "start"});
-  };
+  const scrollToSec = () => scrollDrawerTo(pane, sec, 8);
   if (!st.scrollDone) {
     if (body && typeof body.addEventListener === "function") {
       const markUser = () => {

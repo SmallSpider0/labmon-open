@@ -824,7 +824,7 @@ function helpMountIntro(bodyEl, specKey, parsed) {
       const targetId = href.slice(1);
       if (!targetId) return;
       const tgt = sr.getElementById(targetId);
-      if (tgt && typeof tgt.scrollIntoView === "function") tgt.scrollIntoView({behavior: "smooth", block: "start"});
+      if (tgt) scrollDrawerTo(document.getElementById("drwp") || bodyEl.closest?.(".db"), tgt, 8);
     });
     sr.appendChild(styleEl);
     sr.appendChild(root);
@@ -869,7 +869,7 @@ function helpDrawerSync(pane) {
   if (!det) return;
   det.open = true;
   helpDeepLoad(det);
-  try { det.scrollIntoView?.({behavior: "smooth", block: "nearest"}); } catch (e) {}
+  scrollDrawerTo(pane, det, 8, {block: "nearest"});
 }
 
 function helpDeepBlock(specKey, {foot = false} = {}) {

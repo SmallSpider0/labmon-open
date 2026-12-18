@@ -258,6 +258,62 @@ function syncEntitySwitcherScroll() {
   else if (ar.right > lr.right) list.scrollLeft += ar.right - lr.right + 8;
 }
 
+/**
+ * 抽屉内纯纵向定位：仅调整 `.db` 纵向 scrollTop，严禁调用 scrollIntoView（抽屉滑入
+ * transform: translateX 动画期间 scrollIntoView 会触发祖先横向滚动再弹回）。
+ * @param {any} pane
+ * @param {any} target
+ * @param {number} [pad]
+ * @param {{block?: "start"|"nearest"}} [opts]
+ * @returns {boolean}
+ */
+function scrollDrawerTo(pane, target, pad = 8, {block = "start"} = {}) {
+  const body = pane?.querySelector?.(".db") || pane;
+  if (!body || !target) return false;
+  const curScroll = Number(body.scrollTop) || 0;
+  const hasRectFn = typeof body.getBoundingClientRect === "function" && typeof target.getBoundingClientRect === "function";
+  if (hasRectFn) {
+    const br = body.getBoundingClientRect(), tr = target.getBoundingClientRect();
+    const hasRect = !!(br && tr && (br.height > 0 || br.width > 0 || tr.height > 0 || tr.width > 0 || br.top !== 0 || tr.top !== 0));
+    if (hasRect) {
+      const relTop = tr.top - br.top;
+      if (block === "nearest" && br.height > 0 && tr.height > 0) {
+        const brBottom = typeof br.bottom === "number" ? br.bottom : br.top + br.height;
+        const trBottom = typeof tr.bottom === "number" ? tr.bottom : tr.top + tr.height;
+        if (relTop < pad) body.scrollTop = Math.max(0, curScroll + relTop - pad);
+        else if (trBottom > brBottom - pad) {
+          const delta = tr.height + pad * 2 > br.height ? (relTop - pad) : (trBottom - brBottom + pad);
+          body.scrollTop = Math.max(0, curScroll + delta);
+        }
+        return true;
+      }
+      body.scrollTop = Math.max(0, curScroll + relTop - pad);
+      return true;
+    }
+  }
+  let top = 0, cur = target, hops = 0, reachedBody = false, hasOffset = false;
+  while (cur && cur !== body && hops++ < 32) {
+    if (typeof cur.offsetTop === "number") { top += cur.offsetTop; hasOffset = true; }
+    cur = cur.offsetParent || null;
+    if (cur === body) { reachedBody = true; break; }
+  }
+  if (!reachedBody && typeof target.offsetTop === "number") {
+    top = target.offsetTop - (typeof body.offsetTop === "number" ? body.offsetTop : 0);
+    hasOffset = true;
+  }
+  if (!hasOffset) return false;
+  if (block === "nearest" && typeof body.clientHeight === "number" && body.clientHeight > 0 && typeof target.offsetHeight === "number" && target.offsetHeight > 0) {
+    if (top < curScroll + pad) body.scrollTop = Math.max(0, top - pad);
+    else if (top + target.offsetHeight > curScroll + body.clientHeight - pad) {
+      const next = target.offsetHeight + pad * 2 > body.clientHeight ? (top - pad) : (top + target.offsetHeight - body.clientHeight + pad);
+      body.scrollTop = Math.max(0, next);
+    }
+    return true;
+  }
+  body.scrollTop = Math.max(0, top - pad);
+  return true;
+}
+
 const isOtherJob = j => !!(j?.other || !j?.project);
 function projCell(j, {title = false} = {}) {
   if (isOtherJob(j)) {
