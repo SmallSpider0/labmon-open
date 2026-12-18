@@ -124,6 +124,12 @@ class _HostTraits(_HostId, total=False):
 
 class HostConfig(_HostTraits, total=False):
     """user_hosts / host_defaults 和临时 Agent 宿主配置。连接与授权字段仅限配置态。"""
+    maint_window: str
+    maint_before_days: int
+    maint_dashboard: bool
+    maint_win_task: bool
+    maint_auto: bool
+    maint_security: bool
     worker_home: str | None
     ssh: str | None
     port: int
@@ -159,6 +165,7 @@ class HostDisplayFields(_HostTraits, total=False):
     host_kind: str
     shared_count: int
     shared_board: dict
+    maintenance: dict
     can_share: bool
     pool_id: str
     pool_label: str
@@ -206,6 +213,7 @@ class HostDisplayFields(_HostTraits, total=False):
 class HostEntry(HostDisplayFields, total=False):
     """常驻与临时机快照。这里新增的内部字段不会自动进入用户视图。"""
     worker_home: str | None
+    win_maint_ready: bool
     dep_last: dict
     clock_skew: int
     home: str
@@ -238,6 +246,7 @@ class HostRuntime:
     """主机运行时探测特征（独立于静态 HostCaps，随状态采集变化）。"""
     os: str | None = None       # "linux" | "darwin" | "windows" | None
     accel: str | None = None    # "cuda" | "mps" | "tpu" | "cpu" | None
+    win_maint_ready: bool = False
 
 
 def caps_to_dict(caps: HostCaps) -> dict:
@@ -587,7 +596,7 @@ def host_runtime(entry: Mapping[str, Any] | None) -> HostRuntime:
         elif info:
             accel = "cpu"
 
-    return HostRuntime(os=os_name, accel=accel)
+    return HostRuntime(os=os_name, accel=accel, win_maint_ready=entry.get("win_maint_ready") is True)
 
 
 def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
@@ -953,7 +962,17 @@ def _check_gpu_idle_tight(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
     return False, "常驻主机不按小时/CU 计费，沿用项目默认 gpu_idle 门槛"
 
 
+def _check_maintenance(c: HostCaps, rt: HostRuntime | None) -> tuple[bool, str]:
+    if c.source != "hosts" or c.tenancy == "borrowed" or c.runner != "worker" or not {"fetch", "override"} <= c.ops:
+        return False, "仅支持可下发指令和回报状态的非借用常驻主机"
+    return True, ""
+
+
 FEATURE_NEEDS: dict[str, FeatureSpec] = {
+    "host_maint": FeatureSpec("主机维护", "预约截止并等待任务自然排空", _check_maintenance),
+    "win_maint_task": FeatureSpec("Windows 自动更新", "本地看板宿主的独立维护任务",
+        lambda c, rt: (True, "") if _check_maintenance(c, rt)[0] and c.tenancy == "public" and rt and rt.win_maint_ready
+        else (False, "需要已绑定且执行器在线的公共看板宿主")),
     "shared_board": FeatureSpec(
         "共享主机看板", "在算力池页汇总多人共享的独立主机",
         lambda c, _rt: (True, "") if c.home[0] == "local" and c.tenancy in ("public", "owner_shared")

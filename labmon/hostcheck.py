@@ -8,7 +8,7 @@
   待装更新每 UPD_EVERY 秒读一次（read_updates）：SYSTEM 计划任务写的 wu.json 新就用它，否则自己跑 tools/win/labmon-wu.ps1 做离线搜索；
   WSL 侧读 /proc 的 MemAvailable、oom_kill 计数、本进程 RSS 与隧道单元的状态（read_wsl）。
 - “持续多久”都从 labmon 第一次看到起算，记在状态目录的 hostcheck.json（服务重启不丢）。
-- 提醒（judge）：每件事一个稳定的 key；推送（due）只在白天 DAY、每个本地日历日最多一次，计划维护期间（maint_until）不推；
+- 提醒（judge）：每件事一个稳定的 key；重启高风险立即推一次，其余推送（due）只在白天 DAY、每个本地日历日最多一次，计划维护期间（maint_until）不推；
   NO_PUSH 里的（待装更新 updates，#652）只在小卡与命令行显示，不推、不记。
   推送走 service.notify，另记一条记录（事件种类 hostcheck）。页面上的「看板服务」小卡读 view()（全局快照的 hostcheck）。
 """
@@ -25,9 +25,10 @@ import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
+from . import util
 from . import lease as LS
 from . import maint as MT
-from .config import fmt_dur, fmt_time
+from .config import MAINT_DEFAULTS, fmt_dur, fmt_time
 from .records import log_events
 from .service import log, notify
 from .state import load_json, save_json, state_dir
@@ -91,7 +92,8 @@ try {
     $free = [math]::Round($ci.AvailablePhysicalMemory / 1MB)
     $total = [math]::Round($ci.TotalPhysicalMemory / 1MB)
   }
-  $ux = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue
+  $settings = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+  $ux = if (Test-Path $settings) { Get-ItemProperty $settings }
   $au = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
   $pause = $null
   if ($ux.PauseUpdatesExpiryTime) {
@@ -99,6 +101,7 @@ try {
   }
   [ordered]@{
     name = $env:COMPUTERNAME
+    boot_source = if ($cim) { "uptime" } else { "cim" }
     boot = $boot
     free_mb = $free
     total_mb = $total
@@ -235,15 +238,18 @@ def _since(st: dict, key: str, on: bool, t: float) -> None:
 def sample(st: dict, t: float, win: dict, wsl: _WSL, upd: _Updates | None) -> None:
     """把这一轮读到的并进状态：各项“从何时起”、OOM 计数、各条更新第一次看到的时刻。读不了的项沿用上一次的值、另记原因。"""
     st["t"] = t
+    st["win_sample_at"] = t
     err = st.setdefault("err", {})
     if win.get("error"):
         err["win"] = str(win["error"])[:300]
     else:
         err.pop("win", None)
         p = win.get("pause_until")                                   # PowerShell 已换成 epoch 秒（Python 侧不解析时刻文字）；不是数当没暂停
-        st["win"] = {**{k: win.get(k) for k in ("name", "boot", "free_mb", "total_mb", "au_options", "no_auto")},
+        st["win"] = {**{k: win.get(k) for k in ("name", "boot", "boot_source", "reboot_wu", "reboot_cbs", "free_mb", "total_mb", "au_options", "no_auto")},
                      "pause_until": p if isinstance(p, (int, float)) and not isinstance(p, bool) else None}
-        _since(st, "reboot", bool(win.get("reboot_wu") or win.get("reboot_cbs")), t)
+        pending = risk(st, t)["reboot_pending"]
+        if pending is not None:
+            _since(st, "reboot", pending, t)
         _since(st, "win_mem", win.get("free_mb") is not None and win["free_mb"] < LIM["win_free_mb"], t)
     st["wsl"] = {k: wsl.get(k) for k in ("avail_mb", "total_mb", "rss_mb", "tunnel")}
     err["wsl"] = wsl.get("err") or wsl.get("tunnel_err")
@@ -267,6 +273,25 @@ def sample(st: dict, t: float, win: dict, wsl: _WSL, upd: _Updates | None) -> No
     _since(st, "win_err", bool(err.get("win") or (st.get("upd") or {}).get("err")), t)
 
 
+def manual_updates(w: dict) -> bool:
+    return w.get("no_auto") == 1 or w.get("au_options") in AU_MANUAL
+
+
+def risk(st: dict, t: float, days: int | None = None) -> dict:
+    """失败、缺字段和过期均为未知，不能用旧样本确认重启完成。"""
+    w = st.get("win") or {}
+    at = st.get("win_sample_at")
+    wu, cbs = w.get("reboot_wu"), w.get("reboot_cbs")
+    ok = (at is not None and 0 <= t - at <= 2 * TICK and not (st.get("err") or {}).get("win")
+          and isinstance(wu, bool) and isinstance(cbs, bool))
+    pending = (wu or cbs) if ok else None
+    p = w.get("pause_until")
+    near = p is not None and p <= t + (days or st.get("before_days") or MAINT_DEFAULTS["maint_before_days"]) * 86400
+    return {"win_sample_at": at, "win_ok": ok, "boot_source": w.get("boot_source"),
+            "reboot_wu": wu if ok else None, "reboot_cbs": cbs if ok else None,
+            "reboot_pending": pending, "reboot_risk": pending is True and (not manual_updates(w) or near)}
+
+
 def _gib(mb: float) -> str:
     return f"{mb / 1024:.1f} GiB"
 
@@ -282,11 +307,15 @@ def judge(st: dict, t: float) -> dict[str, str]:
         ns = sum(1 for x in u["list"] if x["sec"])
         out["updates"] = (f"{who} 有 {len(u['list'])} 个 Windows 更新没装" + (f"（安全更新 {ns} 个）" if ns else "")
                           + f"，最久的已挂 {fmt_dur(max(a for _, a in hot))}：找个空档手动装，装完按提示重启")
-    if "reboot" in s and t - s["reboot"] > LIM["reboot_s"]:
+    if risk(st, t)["reboot_risk"]:
+        out["reboot_risk"] = "Windows 已等待重启，可能中断正在运行的任务。请安排维护。"
+    elif "reboot" in s and t - s["reboot"] > LIM["reboot_s"]:
         out["reboot"] = f"{who} 等待重启：装完更新已等 {fmt_dur(t - s['reboot'])}，找空档重启（服务会自启）"
     if w.get("boot") and t - w["boot"] > LIM["uptime_d"] * 86400:
         out["uptime"] = f"{who} 连续开机过久：已开机 {fmt_dur(t - w['boot'])}，找空档装更新并重启"
     p = w.get("pause_until")
+    if p and p <= t and risk(st, t)["win_ok"]:
+        out["pause_expired"] = "Windows 更新暂停已到期，请安排维护。"
     if p and t < p <= t + LIM["pause_s"]:
         out["pause"] = (f"{who} 暂停更新将到期：{fmt_time(p)} 到期（剩 {fmt_dur(p - t)}），"
                         "到期后夜里会自动重启，改手动或延长暂停")
@@ -317,12 +346,20 @@ NO_PUSH = frozenset({"updates"})
 
 def due(st: dict, warn: dict[str, str], t: float, maint_until: float | None = None) -> list[str]:
     """该推的：白天、不在计划维护期间、不在 NO_PUSH 里、这个 key 今天（本地日历日）还没推过。推了的记进 st["sent"]。"""
-    if not daytime(t) or (maint_until and t < maint_until):
+    if "reboot_risk" not in warn and risk(st, t)["win_ok"]:
+        st.get("sent", {}).pop("reboot_risk", None)
+    if "pause_expired" not in warn and risk(st, t)["win_ok"]:
+        st.get("sent", {}).pop("pause_expired", None)
+    if maint_until and t < maint_until:
         return []
     day, sent = time.strftime("%Y-%m-%d", time.localtime(t)), st.setdefault("sent", {})
     out = []
     for k, m in warn.items():
-        if k not in NO_PUSH and sent.get(k) != day:
+        if k in ("reboot_risk", "pause_expired"):
+            if k not in sent:
+                sent[k] = day
+                out.append(m)
+        elif daytime(t) and k not in NO_PUSH and sent.get(k) != day:
             sent[k] = day
             out.append(m)
     return out
@@ -344,6 +381,8 @@ def tick(t: float | None = None, maint_until: float | None = None, push: bool = 
         if not serve:
             wsl["rss_mb"] = (st.get("wsl") or {}).get("rss_mb")
         sample(st, t, win, wsl, upd)
+        from .config import active_hosts
+        st["before_days"] = next((h["maint_before_days"] for h in active_hosts() if h["maint_dashboard"]), None)
         st["warn"] = judge(st, t)
         msgs = due(st, st["warn"], t, maint_until) if push else []
         save_json(_file(), st)
@@ -379,9 +418,9 @@ def view(t: float | None = None) -> dict | None:
     ul = None if u.get("list") is None else sorted(({**x, "since": seen.get(x["id"])} for x in u["list"]),
                                                     key=lambda x: (not x["sec"], x["since"] or 0))
     hits = oom.get("hits") or []
-    return {"t": st.get("t"), "name": w.get("name"), "role": (LS.view(t) or {}).get("role"), "maint": MT.until(t),
+    return {**risk(st, util.now() if t is None else t), "t": st.get("t"), "name": w.get("name"), "role": (LS.view(t) or {}).get("role"), "maint": MT.until(t),
             "boot": w.get("boot"), "reboot": s.get("reboot"), "pause_until": w.get("pause_until"),
-            "au": None if not w else {"manual": no == 1 or au in AU_MANUAL,
+            "au": None if not w else {"manual": manual_updates(w),
                                       "text": "不自动更新" if no == 1 else AU_TEXT.get(au, f"AUOptions={au}") if au is not None else "自动安装（Windows 缺省）"},
             "updates": {"list": ul, "src": u.get("src"), "at": u.get("at"), "checked": u.get("checked"), "err": u.get("err")},
             "win_mem": {"free": w.get("free_mb"), "total": w.get("total_mb"), "since": s.get("win_mem")},

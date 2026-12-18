@@ -2301,12 +2301,15 @@ def _anon_plan_lane(ln, person, times):
 
 def _clean_overrides(ovrs: list, own: set, vis_pools=None) -> list:
     """裁剪主机 overrides：保留主机级指令（drain/deadline）与本人 pause/focus；过滤他人 pause/focus；guest 仅留本人项目目标。"""
+    from .worker.common import maintenance_override
     out = []
     for o in ovrs:
         if not isinstance(o, dict):
             continue
         k = o.get("kind")
-        if k == "target_pause":
+        if maintenance_override(o):
+            out.append({"kind": k, "target": "maint", "until": o.get("until"), "at": o.get("at")})
+        elif k == "target_pause":
             if _target_visible(o["target"], vis_pools, None):
                 out.append(target_pause_view(o, own))
         elif k in ("pause", "focus"):
@@ -2389,6 +2392,9 @@ _ENDED_KEYS = frozenset({
 def _host_view_fields(h: Mapping[str, Any], keys: frozenset[str], my_colab_pools: set[str] | frozenset[str] | None) -> dict:
     """取主机投影的已声明字段，能力字典复用反序列化所需的完整键集。"""
     out: dict = {k: v for k, v in h.items() if k in keys}
+    if "maintenance" in out:
+        from .hostmaint import PUBLIC
+        out["maintenance"] = {k: v for k, v in out["maintenance"].items() if k in PUBLIC}
     if "personal_pool" in out:
         from . import colabpool as CLP
         pp = out.get("personal_pool")

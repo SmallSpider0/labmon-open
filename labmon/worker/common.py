@@ -1143,10 +1143,14 @@ def ovr_fields(o, act):
     return {"act": act, "okind": o["kind"], "target": o.get("target"), "until": o.get("until"), "at": o.get("at")}
 
 
+def maintenance_override(o):
+    return o.get("kind") in ("drain", "deadline") and str(o.get("target")).startswith("maint-")
+
+
 def deadline_name(o):
     """截止指令的名字：续租的（无目标）、借用约定归还的（目标 borrow）、外租短租机租期到期的（目标 lease）。"""
     t = o.get("target")
-    return "约定归还" if t == "borrow" else "租期截止" if t == "lease" else "续租截止"
+    return "维护截止" if maintenance_override(o) else "约定归还" if t == "borrow" else "租期截止" if t == "lease" else "续租截止"
 
 
 def sched_ovr(path, now=None):
@@ -1182,6 +1186,6 @@ def ovr_text(o):
                                          "给对方留显存 %(vram).0f GiB、内存 %(ram).0f GiB、CPU %(cpu).0f 核，对方超出的部分不放新任务" % k
                                          if k and k.get("hold", True) else "对方有 GPU 进程的卡不放新任务"
                                          + ("，内存超过 %(ram).0f GiB、CPU 超过 %(cpu).0f 核整台不放" % k if k else ""))
-    what = {"pause": "暂停 %s", "focus": "优先 %s", "drain": "drain 主机"}[o["kind"]]
+    what = {"pause": "暂停 %s", "focus": "优先 %s", "drain": "维护排空" if maintenance_override(o) else "drain 主机"}[o["kind"]]
     return (what % o.get("target") if "%s" in what else what) + ("，到 %s" % now_str(o["until"])[5:16] if o.get("until") else "，无期限") \
         + ("，立即停" if o.get("now") else "") + ("，所有主机" if o.get("global") else "")

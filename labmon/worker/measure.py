@@ -297,6 +297,18 @@ def gpu_table(mps_vram_gb=None, mem=None, *, distinguish_error=False):
     return None if distinguish_error and (not ok or raw) else []
 
 
+def linux_no_nvidia():
+    """仅当 Linux 缺少查询工具且能确认没有 NVIDIA 或 WSL GPU 设备时，卡表和进程表才可同时视为空。"""
+    if (os.environ.get("LABMON_OS") or sys.platform).lower() != "linux":
+        return False
+    if "LABMON_GPUS" in os.environ or "LABMON_GPU_APPS" in os.environ or shutil.which("nvidia-smi"):
+        return False
+    try:
+        return not any(name.startswith("nvidia") or name == "dxg" for name in os.listdir("/dev"))
+    except OSError:
+        return False
+
+
 def sample_gpu_table(mps_vram_gb):
     """采样失败返回 None。旧版采样函数只返回列表，空表也视为成功。"""
     try:
@@ -331,7 +343,7 @@ def gpu_procs(*, strict=False, with_ok=False):
     if strict and any(not pid.isdigit() or num(mem, -1) < 0 or not math.isfinite(num(mem, -1)) or not gpu for pid, mem, gpu in rows):
         raise ValueError("GPU 进程列表无法识别")
     out = [(int(r[0]), num(r[1], 0.0), r[2]) for r in rows if r[0].isdigit()]
-    return (out, ok) if with_ok else out
+    return (out, ok and len(out) == len(rows)) if with_ok else out
 
 
 def gpu_apps():

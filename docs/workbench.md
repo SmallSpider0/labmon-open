@@ -128,9 +128,10 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 下表由 `caps.render_caps_matrix_md()` 对全部正交主机档案（`CAP_PROFILES`）与全量 `FEATURE_NEEDS` 单源生成，并由 `tests/test_caps.py` 自动比对防漂移（`✓` 表示支持，`—` 表示不支持且页面/CLI 会给出自然中文原因）：
 
 <!-- BEGIN:HOST_CAPS_MATRIX -->
-
 | 功能（`FEATURE_NEEDS`） | 自用集群机 | 组员自动机 | 同盘借来机 | 换人借用机 | 公共独立 SSH | 个人 Agent Mac | 个人共享 Win | 外租独立机 | 算力池成员 | Colab 临时机 | Colab(Agent) | Colab 池实例 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `host_maint` 主机维护 | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — |
+| `win_maint_task` Windows 自动更新 | — | — | — | — | — | — | — | — | — | — | — | — |
 | `shared_board` 共享主机看板 | — | — | — | — | ✓ | — | ✓ | ✓ | — | — | — | — |
 | `platform_fault` 平台故障待修 | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — | — |
 | `queue` 清单排队与多车道 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
@@ -167,7 +168,6 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 | `colab_runtime_guard` Colab 池独立看门狗 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_warm_reuse` Colab 池互信热卡连续复用 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `gpu_idle_tight` 按 CU 速率收紧 GPU 空转告警 | — | — | — | — | — | — | — | — | — | ✓ | ✓ | ✓ |
-
 <!-- END:HOST_CAPS_MATRIX -->
 
 ### 项目页（`#/p/<id>`）
@@ -350,7 +350,24 @@ GPU 空转窗口内的步进指同次运行、同段的 `PROGRESS` 步数增加�
 | `win_mem` / `wsl_mem` | Windows 可用 `< 2 GiB` 或 WSL 可用 `< 10%` 持续 10 分钟 |
 | `oom` / `rss` / `tunnel` / `win_err` | 24h 内有 OOM / 服务 RSS `> 1 GiB` / 隧道断 `> 15 分钟` / 读 Windows 失败 `> 1 天` |
 
-除 `updates` 外仅在白天 9:00–22:00 推送（每事每天至多一次），计划维护期间（`labmon server maint 30m|2h|off`，最长 1 天）不推且同步通知外部看门狗。管理员可在总览「看板服务」小卡查看或执行 `labmon hostcheck` 核验。
+待重启且更新会自动安装或暂停临期时，`reboot_risk` 立即提醒。暂停过期时 `pause_expired` 立即提醒。两者每次持续风险只推一次。普通待装更新只展示。其他提醒仅在白天 9:00–22:00 推送（每事每天至多一次），计划维护期间（`labmon server maint 30m|2h|off`，最长 1 天）不推且同步通知外部看门狗。管理员可在总览「看板服务」小卡查看或执行 `labmon hostcheck` 核验。
+
+## 主机维护
+
+内网管理员可维护公共常驻主机和本人个人机。借用、临时和组员自动接入机不开放。其他人只看已授权主机的窗口、排空进度与待重启风险。PR1 提供命令和[接口](api.md#主机维护)，PR2 补主机卡与帮助。
+
+```bash
+labmon host maint a
+labmon host maint a schedule --at "明天 02:00" --until "明天 07:00"
+labmon host maint a cancel
+labmon host maint a start
+labmon host maint a finish
+labmon host maint a reset
+```
+
+预约窗口前可照常续租。维护等任务自然结束，出票或进入人工维护前可取消。看到“维护中”后再动手，人工操作完成后用 `finish` 申请恢复。窗口结束仍未执行会撤本次指令，顺延到下个窗口。安装、重启和核验期间持续排空。恢复空闲后，`labmon wait` 可再次提示这台主机的可用算力。已有的人工排空和看板维护会保留。
+
+自动预约和 [Windows 执行器](deploy.md#windows-维护任务)分别开启。连续失败两次停止自动维护。核对宿主与 worker，确认交易已结束并完成收尾后用 `reset` 解除。执行状态不明时禁止强行放行。切主后显示“维护待接管”时，让原节点恢复主租约并核对本地回执。
 
 ## 系统通知与推送
 

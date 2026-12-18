@@ -60,13 +60,14 @@ def fit_snapshot(st):
           for g in st.get("gpu_procs") or []
           if not _K.ka_proc_reclaimable(g, ka_ctl, ka_stuck, u2i)]
     unacct_set = set(room.get("unacct") or ())
+    busy_cards = _P.unacct_busy_cards(st)
     unacct_info = {g["uuid"]: {"mb": g.get("unacct_mb") or 0.0, "util": g.get("util"), "busy": True,
                                "why": g.get("unacct_why") or "外部（如宿主机）占卡"}
-                   for g in info.get("gpus") or [] if g.get("unacct_busy") or g.get("uuid") in unacct_set}
+                   for g in info.get("gpus") or [] if g.get("uuid") in busy_cards}
     vram_caps, rkeep = room.get("vram_cap") or {}, room.get("keep") or {}
     cards = [{"i": g["i"], "uuid": g["uuid"], "total": g.get("total") or 0.0, "keep": rkeep.get(g["uuid"], 0.0),
               "other": g.get("unacct_mb") or 0.0, "ka": False, "backend": g.get("backend"),
-              "unacct_mb": g.get("unacct_mb") or 0.0, "unacct_busy": bool(g.get("unacct_busy") or g.get("uuid") in unacct_set),
+              "unacct_mb": g.get("unacct_mb") or 0.0, "unacct_busy": g.get("uuid") in busy_cards,
               "unacct_why": g.get("unacct_why") or "",
               **({"vram_cap": float(vram_caps[g["uuid"]])} if vram_caps.get(g["uuid"]) else {}),
               **({"hw_free": max(0.0, min(g["free"] - rkeep.get(g["uuid"], 0.0) + ka.get(g["uuid"], 0.0), vram_caps[g["uuid"]] if vram_caps.get(g["uuid"]) else 1e18))}

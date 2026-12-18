@@ -1623,6 +1623,11 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         notices.append(msg)
         notice_groups.setdefault("fleet_ops", []).append(msg)
         pool_data = {"error": str(ex), "pools": []}
+    from . import hostmaint
+    try:
+        wake += hostmaint.tick(hosts, hcfg, t, lan_ok=lan["ok"] and use_ssh, pool_map=pm)
+    except Exception as ex:  # noqa: BLE001 — 不影响其他主机与快照
+        notices.append(f"主机维护暂停推进（{type(ex).__name__}）")
     wake = wake + _cycle_wakes(hosts) + crash_wakes(hosts, t)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/sched_view/regs
     if lan["ok"]:

@@ -38,6 +38,14 @@ class WaitHintTest(MediumTest):
             notify.assert_not_called()
             alert.assert_not_called()
 
+    def test_maintenance_finished(self):
+        from labmon import hostmaint
+        for stage in ("scheduled", "draining", "foreign", "idle"):
+            with self.subTest(stage=stage):
+                self.history = H.History()
+                self.flags = dict(maintenance=hostmaint.view("b", 3000, entry=dict(state=stage)))
+                self.assertEqual(self.sample() is not None, stage == "idle")
+
     def test_ineligible(self):
         for change in (dict(start=10200), dict(gpu_n=3), dict(vram=9), dict(kind="slot"),
                        dict(project="other"), dict(held="pause"), dict(dep="wait")):

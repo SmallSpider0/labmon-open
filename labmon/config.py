@@ -786,6 +786,70 @@ def check_user_root_prefix(urp: object, ctx: str, *, allow_tilde: bool = False) 
     return urp
 
 
+def maintenance_file() -> Path:
+    from .state import state_dir
+    return state_dir() / "hostmaint.json"
+
+
+def maintenance_rows() -> dict:
+    from .state import load_json_strict
+    data = load_json_strict(maintenance_file(), {"version": 1, "hosts": {}})
+    if data.get("version") != 1 or not isinstance(data.get("hosts"), dict):
+        raise ConfigError("主机维护记录损坏")
+    return data["hosts"]
+
+
+def maintenance_hosts(*, draining: bool = False, renewal: bool = False) -> set[str]:
+    """生命周期互斥与池内错峰共用。异机接管时保留 worker 的维护锁。"""
+    from .state import snapshot
+    from .worker.common import maintenance_override
+    rows = maintenance_rows()
+    # 立即维护从受理起互斥。远期预约等续租释放后才进入排空，不能按当前时间挡住续租。
+    include_plans = not (draining or renewal)
+    out = {hid for hid, e in rows.items() if e.get("id") and (
+        include_plans or e["state"] != "scheduled" or (renewal and e["window_start"] <= e["created_at"]))}
+    for h in snapshot().get("hosts") or []:
+        if any(maintenance_override(o) and (include_plans or o.get("kind") == "drain")
+               for o in (h.get("status") or {}).get("overrides") or []):
+            out.add(h["id"])
+    return out
+
+
+def ensure_not_maintaining(hid: str) -> None:
+    if hid in maintenance_hosts():
+        raise ConfigError(f"{hid} 已安排维护，请先结束维护")
+
+
+MAINT_DEFAULTS = {"maint_auto": False, "maint_window": "02:00-07:00", "maint_before_days": 5,
+                  "maint_security": False, "maint_dashboard": False, "maint_win_task": False}
+
+
+def _check_dashboard(hosts: list[dict]) -> None:
+    if sum(bool(h.get("maint_dashboard")) for h in hosts if not h.get("returned")) > 1:
+        raise ConfigError("同一看板最多绑定一台维护宿主机")
+
+
+def _check_maintenance(h: dict) -> None:
+    for key in h:
+        if key.startswith("maint_") and key not in MAINT_DEFAULTS:
+            raise ConfigError(f"不支持主机配置 {key}")
+    days, window = h["maint_before_days"], h["maint_window"]
+    if type(days) is not int or not 1 <= days <= 14:
+        raise ConfigError("maint_before_days 要填 1–14 的整数")
+    if not isinstance(window, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]-(?:[01][0-9]|2[0-3]):[0-5][0-9]", window) or window[:5] == window[6:]:
+        raise ConfigError("maint_window 要填起止时间不同的窗口，如 02:00-07:00")
+    for k, default in MAINT_DEFAULTS.items():
+        if isinstance(default, bool) and type(h[k]) is not bool:
+            raise ConfigError(f"{k} 要写 true 或 false")
+    if h["maint_win_task"] and not h["maint_dashboard"]:
+        raise ConfigError("Windows 执行器仅限本地看板宿主")
+    if h["maint_auto"] or h["maint_win_task"]:
+        from . import caps
+        c = caps.host_caps(h, pool_map={})
+        if h.get("borrow_until") or c.tenancy != "public" or not caps.supports(c, "host_maint")[0]:
+            raise ConfigError("只有公共常驻受管主机可开启自动维护或出票")
+
+
 def host_defaults(h: dict) -> dict:
     """一台主机的缺省值（项目配置的 [[hosts]] 与用户级主机清单共用）：端口、Python、分类、传输通道与共享域、
     工作根目录（data_root：集群主机缺省 /data/labmon，独立主机缺省 ~/.local/share/labmon/work）、
@@ -825,7 +889,8 @@ def host_defaults(h: dict) -> dict:
         mw = check_member_weights(h.get("member_weights"), f"主机 {hid}")
     urp = check_user_root_prefix(h.get("user_root_prefix"), f"主机 {hid} 的", allow_tilde=True)
     default_root = STANDALONE_DATA_ROOT if standalone else "/data/labmon"
-    h = {"port": 22, "python": "python3", "data_root": default_root, **h}
+    h = {**MAINT_DEFAULTS, "port": 22, "python": "python3", "data_root": default_root, **h}
+    _check_maintenance(h)
     if urp is not None:
         h["user_root_prefix"] = urp
     if has_star_user and pub_sa:
@@ -1481,6 +1546,7 @@ def user_hosts() -> list[dict]:
         return []
     d = _read_toml(hf)
     hosts = [dict(h) for h in d.get("hosts", [])]
+    _check_dashboard(hosts)
     if any(is_shared_host(str(h.get("id"))) for h in hosts):
         bad = next(str(h.get("id")) for h in hosts if is_shared_host(str(h.get("id"))))
         raise ConfigError(f"{hf} 的 [[hosts]] 不能叫 {bad}：它是共享清单入口（算力池或域）的保留 id")
@@ -2792,6 +2858,7 @@ def _reader(q: dict, hosts: list[dict]) -> str | None:
 @_hosts_edit
 def set_returned(hid: str, when: str | None) -> Path:
     """在用户级主机清单里给主机写上（when 为 None 时去掉）returned = "…"，只改这一行，其余原样保留。"""
+    ensure_not_maintaining(hid)
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
@@ -2801,7 +2868,7 @@ def set_returned(hid: str, when: str | None) -> Path:
         if when is not None:
             at = next(i for i, l in enumerate(block) if re.match(r"\s*id\s*=", l)) + 1
             block.insert(at, f'returned = "{when}"   # 已归还：不再连接（labmon host restore {hid} 恢复）\n')
-        return _write_checked(p, "".join(lines[:s + 1] + block + lines[end:]), f"{hid} 标为已归还" if when is not None else f"{hid} 恢复使用")
+        return _write_checked(p, "".join(lines[:s + 1] + block + lines[end:]), f"{hid} 标为已归还" if when is not None else f"{hid} 恢复使用", check=_check_hosts_toml)
     raise ConfigError(f"{p} 里没有主机 {hid}（只能标记用户级主机清单里的主机）")
 
 
@@ -2985,6 +3052,7 @@ def _check_hosts_toml(text: str) -> dict:
             raise ConfigError(f"主机清单里有重复的 id：{hid}")
         seen.add(hid)
         host_defaults(h)
+    _check_dashboard(d.get("hosts") or [])
     return d
 
 
@@ -3019,6 +3087,8 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
         if bid != hid:
             continue
         body = lines[s + 1:end]
+        if {"owner", "ssh", "port", "transport", "worker_home", "returned", "borrow_until", "id"} & updates.keys():
+            ensure_not_maintaining(hid)
         if {"users", "weight_pool", "member_weights"} & updates.keys():
             old = next(h for h in _read_toml(p)["hosts"] if h.get("id") == hid)
             updates = _sharing_update(old, updates)
@@ -3032,6 +3102,7 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
 @_hosts_edit
 def remove_host(hid: str, why: str) -> Path:
     """从用户级主机清单删掉指定 [[hosts]] 块（连同其上方紧邻空行），过 _check_hosts_toml 后原子写入。"""
+    ensure_not_maintaining(hid)
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
@@ -3101,6 +3172,8 @@ def set_fleet_keys(keys: dict, why: str | None = None, sid: str | None = None, h
     （如保活守护的开关 guard、借用），host 给了就改这台自用主机的 [[hosts]] 块（如约定归还）；只动这几行，why 进记录。"""
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
+    if host and keys.get("borrow_until"):
+        ensure_not_maintaining(host)
     b = [x for x in _blocks(lines, "[[fleet.servers]]") if x[2] == sid] if sid else \
         [x for x in _blocks(lines, "[[hosts]]") if x[2] == host] if host else _blocks(lines, "[fleet]")
     if not b:

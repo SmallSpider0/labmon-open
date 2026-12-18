@@ -158,6 +158,9 @@ def _release(hid: str, ovr: Override = _ovr) -> int:
 
 @_serialized
 def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr: Override = _ovr, drain_s: float | None = None) -> str:
+    from .config import maintenance_hosts
+    if hid in maintenance_hosts(renewal=True):
+        raise P.PlatformError("主机已安排维护")
     if hid in state()["res"]:
         return "已经预备过了"
     margin = float(MARGIN_S) if drain_s is None else float(drain_s)
@@ -196,6 +199,9 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: 
                drain_s: float | None = None, t: float | None = None, expected: dict | None = None) -> tuple[bool, dict]:
     """S2 原子先锁 drain（#908 唯一实现）：温和自动续租或硬排空前必须先下发 drain 并确认落盘（rc == 0），
     锁住 worker 不再放行新任务，再由调用方发起续租。返回 (是否落盘成功, 最新 res 条目)。"""
+    from .config import maintenance_hosts
+    if hid in maintenance_hosts(renewal=True):
+        return False, {}
     current = state()
     if expected is not None and not _unchanged(hid, expected, current, _CONTAINER + _RESERVATION):
         return False, {}

@@ -1416,6 +1416,13 @@ def gpu_shares(jobs, gpus):
     return out
 
 
+def unacct_busy_cards(st):
+    """外部活跃占卡。开启共享放行时仍保留卡上的占用标记。"""
+    busy = set((st.get("room") or {}).get("unacct") or ())
+    busy.update(g.get("uuid") for g in (st.get("info") or {}).get("gpus") or () if g.get("unacct_busy"))
+    return busy
+
+
 def admission_info(info: dict) -> dict:
     """状态中的旧卡仅供展示，未标记过期的卡表直接用于准入。"""
     return dict(info, gpus=[]) if info.get("gpus_stale") else info

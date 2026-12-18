@@ -442,12 +442,47 @@ def _cmd_host_remove(rest: list[str]) -> int:
     return 0
 
 
+def _cmd_host_maint(rest: list[str]) -> int:
+    from .hostmaint import ACTIONS
+    ap = argparse.ArgumentParser(prog="labmon host maint")
+    ap.add_argument("id")
+    ap.add_argument("op", choices=("start", "schedule", "cancel", "finish", "reset"), nargs="?")
+    ap.add_argument("--action", choices=ACTIONS)
+    ap.add_argument("--at")
+    ap.add_argument("--until")
+    a = ap.parse_args(rest)
+    path = "/api/host/maint"
+    body = {"id": a.id}
+    if a.action:
+        if a.op not in ("start", "schedule"):
+            ap.error("仅开始或预约时可选维护动作")
+        body["action"] = a.action
+    if a.op == "schedule":
+        for k in ("at", "until"):
+            value = parse_until(getattr(a, k))
+            if not value:
+                ap.error(f"请填写有效的 --{k} 时间")
+            body[k] = value
+    elif a.at or a.until:
+        ap.error("仅预约时可指定 --at 与 --until")
+    r = (_call("POST", path + "/" + a.op, body, admin=True) if a.op else
+         _call("GET", path + "?" + urlencode(body), admin=True))
+    if isinstance(r, int):
+        return r
+    m = r["maintenance"]
+    print(a.id, m["reason"], fmt_time(m["window_start"]) + " 至 " + fmt_time(m["window_end"]) if m.get("window_start") else "",
+          m.get("last_error") or "")
+    return 0
+
+
 def cmd_host(argv: list[str]) -> int:
     """用户级主机清单与外部主机管理：
     - list / return / restore（查看、标记已归还与恢复在用）；
     - add / edit / test / rm / key（外部主机双入口，走 /api/hosts/external*，零私钥上传）。"""
     sub = argv[0] if argv and not argv[0].startswith("-") else "list"
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
+    if sub == "maint":
+        return _cmd_host_maint(rest)
     if sub == "list":
         return _cmd_host_list(rest)
     if sub in ("return", "restore"):
@@ -462,7 +497,7 @@ def cmd_host(argv: list[str]) -> int:
         return _cmd_host_key(rest)
     if sub == "rm":
         return _cmd_host_remove(rest)
-    print("用法：labmon host list | return <id> [--at 时间 | --now] | restore <id> | add|edit|test|key|rm <id> ...", file=sys.stderr)
+    print("用法：labmon host list | maint <id> [start|schedule|cancel|finish|reset] | return <id> [--at 时间 | --now] | restore <id> | add|edit|test|key|rm <id> ...", file=sys.stderr)
     return 2
 
 

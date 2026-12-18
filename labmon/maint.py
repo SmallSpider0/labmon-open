@@ -13,9 +13,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import util
+from .worker.osutil import file_lock
 from .config import ConfigError, fmt_dur, fmt_time
 from .records import log_events
-from .state import load_json, save_json, state_dir
+from .state import load_json, load_json_strict, save_json, state_dir
 
 MAX_S = 86400                       # 最长开一天：忘了关的不至于一直不报
 
@@ -31,26 +32,38 @@ def until(t: float | None = None) -> float | None:
     return float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) and u > t else None
 
 
-def start(end: float, by: str, t: float | None = None) -> str:
+def start(end: float, by: str, t: float | None = None, *, owner: str | None = None) -> str:
     """开计划维护到 end（epoch 秒）；已在维护的改成新的到期。超过 MAX_S、已经过去的拒绝（ConfigError）。记一条记录。"""
     t = util.now() if t is None else t
     if end <= t:
         raise ConfigError("计划维护的到期时间已经过去")
     if end - t > MAX_S + 60:
         raise ConfigError(f"计划维护最长 {fmt_dur(MAX_S)}（写的到 {fmt_time(end)}）：修得久的到时再开一次")
-    save_json(_file(), {"until": round(end), "by": by, "t": round(t)})
+    with file_lock(_file().with_suffix(".lock")):
+        record = load_json_strict(_file(), {}) if owner else {}
+        current = until(t)
+        if owner and current and record.get("owner") != owner:
+            if record.get("owner"):
+                raise ConfigError("已有其他主机维护")
+            if current < end:
+                raise ConfigError("已有计划维护时间不足")
+            return "沿用已有计划维护"
+        save_json(_file(), {"until": round(end), "by": by, "t": round(t), **({"owner": owner} if owner else {})})
     msg = (f"计划维护到 {fmt_time(end)}（{fmt_dur(end - t)}）：期间体检不推提醒；TX 的看门狗每 5 分钟探一次，要等它探到这回才不报，"
            "要停服务、断隧道或重启的，等 5 分钟再动手（TX 上 journalctl -u labmon-watch 看到“计划维护到”就是知道了）")
     log_events([{"kind": "maint", "msg": msg, "detail": f"{by}开的"}], t)
     return msg
 
 
-def stop(by: str, t: float | None = None) -> str:
+def stop(by: str, t: float | None = None, *, expected_owner: str | None = None) -> str:
     """提前结束计划维护（没在维护就什么都不做）。"""
     t = util.now() if t is None else t
-    if until(t) is None:
-        return "没在计划维护"
-    save_json(_file(), {"until": None, "by": by, "t": round(t)})
+    with file_lock(_file().with_suffix(".lock")):
+        if until(t) is None:
+            return "没在计划维护"
+        if expected_owner is not None and load_json(_file(), {}).get("owner") != expected_owner:
+            return "保留其他计划维护"
+        save_json(_file(), {"until": None, "by": by, "t": round(t)})
     log_events([{"kind": "maint", "msg": "计划维护提前结束", "detail": f"{by}结束的"}], t)
     return "计划维护已结束：看门狗与体检照常提醒"
 

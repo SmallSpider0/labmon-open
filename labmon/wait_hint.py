@@ -48,13 +48,18 @@ def _task_key(item: dict) -> tuple:
     return item["project"], pool._list_pk(item.get("root"), item.get("queue")), item["name"]
 
 
+def _maintaining(host: dict) -> bool:
+    m = host.get("maintenance")
+    return m.get("state") != "idle" if isinstance(m, dict) and m else bool(m)
+
+
 def observe(pid: str, snap: dict, scope: dict, pm: dict, old: History, now: float) -> tuple[History, str | None]:
     t = snap["generated"]
     new = History(t, sent={k: v for k, v in old.sent.items() if now - v < ALT_HINT_COOLDOWN_S})
     if not 0 <= now - t < pure.STALE_S:
         return new, None
     hosts = {e["id"]: e for e in snap["hosts"] if e["id"] in scope["hosts"] and e.get("worker_up")
-             and config.host_online(e) and not (e.get("op_kind") or e.get("maintenance") or e.get("drain"))
+             and config.host_online(e) and not (e.get("op_kind") or _maintaining(e) or e.get("drain"))
              and (e.get("age") or 0) + now - t < pure.STALE_S}
     caps = _capacities(pid, hosts, scope, pm, now)
     running = {_task_key(j) for e in hosts.values() for j in e["status"].get("running") or [] if j.get("project") == pid}

@@ -1,0 +1,81 @@
+﻿# 离线模拟。只加载函数，替换注册表、系统查询、WUA、重启和文件边界。
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\tools\win\labmon-win-maint.ps1')
+function Assert-True($Value) { if (!$Value) { throw '模拟断言失败' } }
+function Expect-Error($Code, [scriptblock]$Test) {
+  try { & $Test } catch { if ($_.Exception.Message -eq $Code) { return }; throw }
+  throw "未拒绝 $Code"
+}
+$store = @{}
+$types = @{}
+$mock = @{clock=1800000000; boot=1799000000; restarts=0; ack=''; phases=@(); policy=0; pending=$false}
+function Get-Epoch { $mock.clock }
+function Get-Boot { $mock.boot }
+function Test-Pending { $mock.pending }
+function Publish-Capability {}
+function Assert-Unattended {}
+function Read-Inbox($Name) { $mock.ack }
+function Start-Sleep { param($Seconds) $mock.clock += $Seconds }
+function Restart-Computer { param([switch]$Force) $mock.restarts++ }
+function Save-Phase($Tx,$Phase) { $Tx.phase=$Phase; $mock.phases += $Phase }
+function Test-Path($Path) { $Path -like '*UpdatePolicy\Settings' }
+function Get-ItemProperty { @{PausedFeatureStatus=$mock.policy; PausedQualityStatus=$mock.policy} }
+function New-ItemProperty {
+  param($LiteralPath,$Name,$Value,$PropertyType,[switch]$Force)
+  $store[$Name]=$Value
+  $types[$Name]=$PropertyType
+}
+function Get-Item {
+  param($LiteralPath)
+  $obj = [pscustomobject]@{}
+  $obj | Add-Member ScriptMethod GetValue {param($key) $store[$key]}
+  $obj | Add-Member ScriptMethod GetValueKind {param($key) $types[$key]}
+  return $obj
+}
+function New-Object { throw '不允许访问真实 COM' }
+
+$request = '{"action":"install_and_reboot","nonce":"0123456789abcdef0123456789abcdef","expires_at":1800000300,"exclude_drivers":true,"pause_days":35}'
+function Read-Consumed { $mock.seen }
+function Write-Record($Path, $Data) { Assert-True ($Path -eq $consumed); $mock.seen = $Data.tickets }
+Invoke-Maintenance
+Assert-True ($mock.phases.Count -eq 0 -and $mock.restarts -eq 0)
+$r = Read-Request $request
+Assert-True (Claim-Request $r)
+Assert-True (!(Claim-Request $r))
+$mock.ack = $request.Replace('abcdef0123456789abcdef','abcdef0123456789abcde0').Replace('1800000300','1800000000')
+Invoke-Maintenance
+Assert-True ($mock.phases[-1] -eq 'expired')
+$mock.ack = ''
+Expect-Error 'invalid' { Read-Request ($request.Replace('35}', '35,"pause_days":35}')) }
+Expect-Error 'invalid' { Read-Request ($request.Replace('true','false')) }
+Expect-Error 'invalid' { Read-Request ($request.Replace('0300','0301')) }
+$u = @{Type=2;EulaAccepted=$true;InstallationBehavior=@{CanRequestUserInput=$false}}
+Assert-True (!(Test-AllowedUpdate $u))
+$u.Type = 1
+Assert-True (Test-AllowedUpdate $u)
+$u.EulaAccepted=$false
+Expect-Error 'interactive' { Test-AllowedUpdate $u }
+$u.EulaAccepted=$true
+$u.InstallationBehavior.CanRequestUserInput=$true
+Expect-Error 'interactive' { Test-AllowedUpdate $u }
+
+$tx = @{nonce=$r.nonce;old_boot=$mock.boot;started_at=$mock.clock}
+$result = [pscustomobject]@{ResultCode=3;HResult=1;RebootRequired=$true}
+$result | Add-Member ScriptMethod GetUpdateResult {param($i) @{ResultCode=2+$i;HResult=$i}}
+Expect-Error 'install_failed' { Assert-Result $result 2 $tx 'install_failed' }
+Assert-True ($tx.failed -eq 1 -and $tx.installed -eq 1)
+Set-LabmonUpdatePause $tx
+Assert-True ($store.Count -eq 7 -and $types.FlightSettingsMaxPauseDays -eq 'DWord' -and !$tx.pause_verified)
+Assert-True ($store.PauseUpdatesExpiryTime.EndsWith('Z') -and $store.PauseUpdatesExpiryTime -eq $store.PauseQualityUpdatesEndTime)
+Expect-Error 'stop_timeout' { Wait-ForStop $tx }
+Assert-True ($mock.restarts -eq 0)
+$mock.ack = '{"nonce":"0123456789abcdef0123456789abcdef","expires_at":1800000540}'
+Wait-ForStop $tx
+Resume-Transaction $tx
+Assert-True ($mock.restarts -eq 1)
+$mock.boot=$mock.clock
+$mock.policy=1
+Resume-Transaction $tx
+Assert-True ($tx.phase -eq 'completed' -and $tx.pause_verified -and $mock.restarts -eq 1)
+$tx.phase='installing'
+Expect-Error 'interrupted' { Resume-Transaction $tx }
