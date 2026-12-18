@@ -3191,7 +3191,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                          "project": w.get("project") or (w["q"]["project"] if w.get("q") else None), "name": w["name"],
                          "shared": (w["q"].get("shared") if w.get("q") else None),
                          "gpu_n": (0 if _C.is_hold(w["name"]) else w.get("ngpu")) if w.get("name") else None,
-                         "code": w.get("code"), **({"had_excl": True} if w.get("had_excl") else {}),
+                         "vram": w.get("vram"), "code": w.get("code"), **({"had_excl": True} if w.get("had_excl") else {}),
                          **({"tag": w["tag"]} if w.get("tag") else {}),
                          "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"),
                          "cpu_wait": w.get("cpu_wait"),          # 一直因 CPU 被挡满 CPU_ALERT_S 后写已挡了多少秒（note_waits），看板据此告警；没满为 None

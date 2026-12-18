@@ -145,7 +145,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import renew as R
 from . import users as U
-from . import waits as WT
+from . import wait_hint, waits as WT
 from . import workerctl as W
 from .worker import DOMAIN, queue_stop_path  # pyright: ignore[reportGeneralTypeIssues]  worker 门面按 _EXPORTS 动态导出
 from . import api as A
@@ -4580,7 +4580,11 @@ class Handler(BaseHTTPRequestHandler):
             extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
             b_urls = self._board_urls_info()
             pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}
-            self._json(200, {**res, **A.announcement_fields(who), "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill})
+            try:
+                hint = wait_hint.poll(proj, who)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                hint = None  # 可选提示不能打断告警投递
+            self._json(200, {**res, **({"alt_hint": hint} if hint else {}), **A.announcement_fields(who), "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill})
             self.wfile.flush()
 
         try:

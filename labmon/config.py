@@ -1330,6 +1330,17 @@ def stopped_blocks_relaunch(stopped: str | None, *, is_member: bool = False) -> 
     return not is_member
 
 
+def host_online(h: Mapping[str, Any]) -> bool:
+    return not (
+        h.get("returned")
+        or h.get("error")
+        or h.get("status_error")
+        or h.get("lan_off")
+        or h.get("stale")
+        or h.get("worker_up") is False
+    )
+
+
 def worker_on(h: dict | None) -> bool:
     """工作台快照里这台的 worker 进程在不在的唯一判定（#614）：状态新鲜（worker_up），或进程在、只是单轮慢（overview.worker_slow，#599）。
     连不上、状态过期且进程不在（或没核实）都算不在。看「worker 在不在管事」的都用它（api 的 status 写运行中、collect 判登记车道有没有 worker 在管）。"""

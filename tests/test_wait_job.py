@@ -394,6 +394,15 @@ class CmdWaitJobTest(_Base, LargeTest):
 class CmdWaitClientTest(_Base, LargeTest):
     """已打桩看板调用的命令行用例，仍会经版本与会话识别调用 git 或 ps。"""
 
+    def test_alt_hint_keeps_waiting(self):
+        polls = [{"alt_hint": "提示：另有空卡", "board_urls": {}},
+                 {"done": True, "board_urls": {}, "jobs": [{"name": "x", "st": "done", "text": "成功"}]}]
+        with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", side_effect=polls), \
+             contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(M.cmd_wait(str(self.d / "m.toml"), ["x"]), 0)
+        self.assertEqual(buf.getvalue().splitlines().count("[labmon] 提示：另有空卡"), 1)
+        self.assertNotIn("新告警", buf.getvalue())
+
     def test_update_resumes_watch_without_replaying_first_poll(self):
         watch = {"t0": 12, "live": ["p1/x"]}
         commit = "b" * 40
