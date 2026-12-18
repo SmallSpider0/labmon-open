@@ -54,12 +54,24 @@
 ```bash
 labmon colab drive push colab:<池主> --project <id> ./src                                            # 1) 仅传轻量源码与配置
 labmon queue new colab:<池主> colab.txt --project <id>                                                # 2) 建队列并投单
-labmon queue add colab:<池主> colab.txt --project <id> --line 'train_s0 | python3 train.py  # gpu=A100 high_mem=1 timeout_min=240 max_cu=25'
+labmon queue add colab:<池主> colab.txt --project <id> --json --line 'train_s0 | python3 train.py  # gpu=A100 high_mem=1 timeout_min=240 max_cu=25'
 labmon wait -c monitor.toml --job train_s0                                                            # 3) 等计算与产物交付确认
 labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-id <尝试> --dst ./results  # 4) 直接执行 wait 返回的取回命令
 ```
 
-- **行尾 `#` 注释提示（仅解析真实尾注释，绝不猜测命令正文）**：资源提示支持 `gpu=`（`A100`/`L4`/`T4`/`CPU`）、`high_mem=`（`1`/`0`）、`timeout_min=`、`max_cu=`（不支持 `gpus>1`）；同步提示默认自动三段同步（单 `.tar/.tar.gz/.tgz/.zip` 包安全解压防穿越、唯一顶层目录作执行 `cwd`，确证目录不存在则空输入启动），`pull=none` 跳过开跑前预拉仍保留断点与交付，`drive=none` 优先完全关闭同步，`drive=<相对子目录>` 相对本人目录（与 `push --drive` 一致，拒绝绝对路径/远端前缀/`..`/反斜杠/重复键）。
+#### 按任务选卡
+
+从 `labmon colab pools --json` 取所选池的 `effective_targets`，按 `accel` 查 `accel_specs` 的 `worker_vram_mib`、`ram_gb` 和参考费率 `cu_rate_ref`（CU/h）。只在允许范围内选卡。按用户原意填清单，不替池主改设置。
+
+- “优先 L4，满了用 A100”写 `# gpu=L4,A100`。只许 L4 写 `# gpu=L4`。新开卡按顺位试，已就绪的任一兼容热卡都可复用。
+- 需要 20 GiB 显存写 `# vram=20`。可带 `G` 或 `GiB`，worker 另留 1 GiB。按 `(vram + 1) × 1024 ≤ worker_vram_mib` 筛选，T4、L4、A100 最多分别填 14、21、38 GiB。`# vram=24G` 会跳过 L4。机型和显存都有限制时两项都写。
+- 顺位为行尾机型 > 队列默认 > 池默认。整队同要求用 `labmon queue new colab:<池主> jobs.txt --gpu L4,A100`，例外行写 `gpu=` 覆盖。跨队列移动按目标队列重算。纯 CPU 写 `# gpu=CPU` 或 `# gpus=0`。
+- 用 `labmon queue add --json` 查看追加回执，移动时也带 `--json`。仅当 `target_blocks` 非空时，向用户报告其中列出的阻塞任务和原因。这些任务已入队，勿重复提交。
+
+#### 其他行尾提示
+
+- `high_mem=1` 要求高系统内存，`timeout_min=`、`max_cu=` 限制时长与预算。单实例最多一张卡。
+- 同步提示默认自动三段同步（单 `.tar/.tar.gz/.tgz/.zip` 包安全解压防穿越、唯一顶层目录作执行 `cwd`，确证目录不存在则空输入启动），`pull=none` 跳过开跑前预拉仍保留断点与交付，`drive=none` 优先完全关闭同步，`drive=<相对子目录>` 相对本人目录（与 `push --drive` 一致，拒绝绝对路径/远端前缀/`..`/反斜杠/重复键）。
 - **大资产准备与热卡增量环境**：大资产（数据集/底座权重/大型预编译包）严禁从本机 `drive push`（限轻量源码与配置，≤5 万文件 / 100 MiB），默认投轻量 CPU/低耗卡任务（`# gpu=CPU pull=none`）在 Colab VM 内网直接下载或构建落盘 Drive。热卡自动注入只读 `LABMON_COLAB_POOL`/`LABMON_HIGH_MEM`/`LABMON_WORK_DIR`/`LABMON_OUT_DIR`/`LABMON_CKPT_DIR` 与共享 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，每个项目用 `python3 -m venv --system-site-packages .venv && . .venv/bin/activate && python -m pip install -r requirements.txt` 隔离增量依赖，**禁止默认修改全局 Python**。
 - **自动交付确认、长任务断点与停单尾日志**：单卡跑完经双端交付确认（远端清单 + `.sync_state.json` + 供给端核验回执 + 看门狗确认）与 `pool_lease_reset`（进程退出 → 交付确认 → GPU `0 MiB` 显存归零 → 清理租约目录）回 `warm_idle` 复用。正常上传不报抢救，失败/超时进入限时抢救（25m/30m，勿删目录、重提或强释），`labmon wait` 计算结束后自动续等交付确认（失败/被停亦交付完整日志，超期返回 1）。长任务（>30m）每 25m（20–30m）写稳定偶数代 `.seq` 并原子更新 `$LABMON_CKPT_DIR/.sync_token`，供给端自动增量回传。停单 `queue kill` 默认保卡（加 `--release` 释卡），`queue log` 看尾日志（64 KiB/1000 行），转后处理行首打 `PHASE postprocess`（切回 `PHASE running`），满 22h 报 `host_expiring:`。
 

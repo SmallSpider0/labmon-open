@@ -2377,7 +2377,7 @@ def _due_outbox_cmds(ch: _ProviderChan, now: float, redeliver_s: float) -> list[
     blocking_gen: int | None = None
     due: list[dict[str, Any]] = []
     for rec in active:
-        deliv = rec.get("delivered_at")
+        deliv = rec.get("picked_at", rec.get("delivered_at"))
         is_due = (deliv is None) or ((now - float(deliv)) >= redeliver_s)
         cgen = rec.get("control_gen")
         if is_due:
@@ -2485,8 +2485,28 @@ def _defer_provider_command(ch: _ProviderChan, pid: str, oid: str) -> None:
         rec = ch.outbox.get(oid)
         if rec:
             pending = {**ch.outbox, oid: {**rec, "deferred_by_freeze": True, "delivered_at": None}}
+            pending[oid].pop("picked_at", None)
             _provider_write_outbox_snapshot(pid, ch.rev, pending, ch.cancelled, max_delivered_gen=ch.max_delivered_gen)
             ch.outbox = pending
+
+
+def _confirm_provider_pick(ch, pid, item, ts):
+    """SQLite 终检通过才记为已投递。长轮询预选只占住重投窗口。"""
+    oid = item["op_id"]
+    with ch.cond:
+        rec = ch.outbox.get(oid)
+        if not rec or rec.get("picked_at") != ts or oid in ch.cancelled_set:
+            return False
+        updated = dict(rec, delivered_at=ts, delivery_count=item["delivery_count"])
+        updated.pop("picked_at")
+        if updated.get("first_delivered_at") is None:
+            updated["first_delivered_at"] = ts
+        outbox = {**ch.outbox, oid: updated}
+        max_gen = max(ch.max_delivered_gen, int(updated.get("control_gen") or 0))
+        _provider_write_outbox_snapshot(pid, ch.rev, outbox, ch.cancelled, max_delivered_gen=max_gen)
+        ch.outbox = outbox
+        ch.max_delivered_gen = max_gen
+    return True
 
 
 def provider_poll(
@@ -2550,20 +2570,22 @@ def provider_poll(
                         if cur_g <= prov_cgen:
                             prov_cgen += 1
                             updated["control_gen"] = prov_cgen
-                    if updated.get("control_gen") is not None:
-                        next_mdg = max(next_mdg, int(updated["control_gen"]))
                     deliv_ts = round(float(cur_now), 6)
-                    if updated.get("first_delivered_at") is None:
-                        updated["first_delivered_at"] = deliv_ts
-                    updated["delivered_at"] = deliv_ts
-                    updated["delivery_count"] = int(updated.get("delivery_count") or 0) + 1
+                    count = int(updated.get("delivery_count") or 0) + 1
+                    if updated["op"] in ("new", "launch_worker"):
+                        updated["picked_at"] = deliv_ts
+                    else:
+                        next_mdg = max(next_mdg, int(updated.get("control_gen") or 0))
+                        if updated.get("first_delivered_at") is None:
+                            updated["first_delivered_at"] = deliv_ts
+                        updated.update(delivered_at=deliv_ts, delivery_count=count)
                     next_outbox[str(updated["op_id"])] = updated
                     picked.append({
                         "op_id": updated["op_id"],
                         "op": updated["op"],
                         "payload": dict(updated.get("payload") or {}),
                         "created_at": updated.get("created_at"),
-                        "delivery_count": updated["delivery_count"],
+                        "delivery_count": count,
                         "_delivered_at": deliv_ts,
                         **({"control_gen": updated["control_gen"]} if updated.get("control_gen") is not None else {}),
                     })
@@ -2594,7 +2616,10 @@ def provider_poll(
         deliv_ts_item = item.pop("_delivered_at", None)
         # 仅在内存 HTTP 响应构造瞬间物化 launch_worker 短寿命 agent_token，明文永不落盘（P1-N08）
         try:
-            mat = CLP.materialize_provider_command(pid, item, t=util.now() if t is None else now, defer_frozen=True)
+            delivery = dict(provider_boot_id=provider_boot_id, provider_sample_seq=provider_sample_seq,
+                            provider_observed_at=provider_observed_at) if item["op"] == "new" else None
+            mat = CLP.materialize_provider_command(pid, item, t=util.now() if t is None else now,
+                                                   defer_frozen=True, delivery=delivery)
         except CLP.DispatchFrozen:
             _defer_provider_command(ch, pid, item["op_id"])
             continue
@@ -2608,13 +2633,9 @@ def provider_poll(
         # 点 4 + P1-2：每次投递或重投 new/stop 均将供给侧同源逻辑坐标 (boot_id, sample_seq, observed_at) 持久化落库，彻底消除跨机墙钟比较
         mat_op = str(mat.get("op") or "")
         mat_oid = str(mat.get("op_id") or "")
-        if mat_op == "new" and isinstance(deliv_ts_item, (int, float)):
-            CLP.record_grab_op_delivered(
-                pid, mat_oid, float(deliv_ts_item),
-                provider_boot_id=provider_boot_id,
-                provider_sample_seq=provider_sample_seq,
-                provider_observed_at=provider_observed_at,
-            )
+        if mat_op in ("new", "launch_worker"):
+            if not _confirm_provider_pick(ch, pid, item, deliv_ts_item):
+                continue
         elif mat_op == "stop":
             CLP.record_stop_op_delivered(
                 pid, mat_oid,

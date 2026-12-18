@@ -23,7 +23,8 @@ from .billing import (
     _reserve_cu_check_in_conn, _reserved_cu_in_conn,
 )
 from .model import (
-    _is_cpu_only_hints,
+    _drive_hints, _reparse_queued_job,
+    _grab_already_delivered, _is_cpu_only_hints, job_targets, _pool_effective_targets,
     SNAPSHOT_BYTES, SNAPSHOT_LINES, LOG_MAX_BYTES, lease_work_dir,
     job_resource_hints, card_slots, detach_stopped_slots, remove_cleaned_slot, project_vm_identity, slot_items, slot_resources, _save_grab_in_tx, INFLIGHT_GRAB_STATES, ColabPoolError, effective_cap, DEFAULT_MAX_CONCURRENT, KILL_STAGE_LABELS, USER_ID_RE, _ACCEL_CANON,
     _blank_colab_grab, _has_provider_baseline, _json_dumps, _json_loads_dict, _launching_job_ids,
@@ -32,7 +33,7 @@ from .model import (
     colab_pool_owner, is_colab_pool_id, is_managed_session_name, is_pool_owned_session,
 )
 from .schedule import estimate_job, _job_matches_card, _rank_and_forecast, _Forecast
-from .pools import _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
+from .pools import _POOL_SELECT, _member_fairness, _ensure_pool_row_in_tx, _is_member_in_conn, _require_member_in_tx, ensure_migrated, is_owner
 
 
 def _is_project_archived(project: str) -> bool:
@@ -629,6 +630,7 @@ def _record_attempt_finish_in_tx(
                     "WHERE job_id = ? AND current_attempt_id = ?",
                     (now, job_id, attempt_id),
                 )
+                _reparse_queued_job(conn, str(arow[1]), job_id)
             else:
                 job_st = "verify" if status == "unknown" else status
                 final_job_st = job_st
@@ -1371,11 +1373,10 @@ def _queue_busy_counts_in_conn(
 
 def _row_to_sched_job(r: tuple[Any, ...], pid: str) -> dict[str, Any]:
     sub = str(r[7] or "")
-    from . import drive_plan
     opts = job_resource_hints(r[11], str(r[6]))
     if not ("drive" in opts or "pull" in opts):
         try:
-            opts.update(drive_plan.hints(str(r[6])))
+            opts.update(_drive_hints(str(r[6])))
         except ColabPoolError:
             opts["invalid_drive"] = True
     return {
@@ -1393,19 +1394,6 @@ def _row_to_sched_job(r: tuple[Any, ...], pid: str) -> dict[str, Any]:
         "hints": opts,
         "par": int(r[12] or 1),
     }
-
-
-def _grab_already_delivered(pid: str, task: Mapping[str, Any], inflight: frozenset[str]) -> bool:
-    """派发记录或在途记录任一命中，原抢卡就仍占槽。"""
-    from .. import agent as AG
-    attempt = task.get("attempt")
-    if not isinstance(attempt, Mapping):
-        return False
-    op_id = str(attempt.get("op_id") or "").strip()
-    return bool(
-        attempt.get("last_delivered_at") or attempt.get("first_delivered_at")
-        or (op_id and (op_id in inflight or AG.provider_op_was_delivered(pid, op_id)))
-    )
 
 
 def _replaceable_grab_task_ids_for_job(
@@ -1467,14 +1455,16 @@ def _job_schedulable_in_conn(
     if row is None:
         return None
     job = _row_to_sched_job(row, pid)
-    from . import drive_plan
-    if drive_plan.plan_for(job, drive_plan.policy(conn, pid, now)) is None:
+    if DP.plan_for(job, DP.policy(conn, pid, now)) is None:
         return None
     if _is_project_archived(job["project"]):
         return None
     if job["submitted_by"] and not _is_member_in_conn(conn, pid, job["submitted_by"]):
         return None
     estimate_job(job, history)
+    pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    allowed = _pool_effective_targets(pool, grab if grab is not None else _mapping_or_empty(_json_loads_dict(pool[9]).get("grab")))
+    job["targets"], job["target_block_reason"] = job_targets(job["hints"], allowed)
     if not _job_matches_card(job, card, util.now() if now is None else now):
         return None
     if check_cu_budget:
@@ -1572,8 +1562,10 @@ def _queue_plan_in_conn(
     # 单次候选筛选仅预取一次池余额、预留总量、可撤销抢卡自占预留与池默认配置，杜绝 N+1 与自占预算误拒
     excl_tids = {exclude_task_id} if exclude_task_id else frozenset()
     def_tm, def_cu, _ = _pool_defaults_in_conn(conn, pid)
-    prow = _provider_row(conn, pid)
-    ps = _json_loads_dict(prow[0]) if prow else {}
+    prow = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    ps = _json_loads_dict(prow[9]) if prow else {}
+    if targets is None:
+        targets = _pool_effective_targets(prow, grab if grab is not None else _mapping_or_empty(ps.get("grab")))
     bal_cu = _pool_balance_cu_in_conn(conn, pid, ps=ps) if check_cu_budget else None
     res_cu = _reserved_cu_in_conn(conn, pid, eff_now, grab=grab, exclude_task_ids=excl_tids) if (check_cu_budget and bal_cu is not None) else 0.0
     self_grab_cu_by_jid: dict[int, float] = {}
@@ -1595,8 +1587,7 @@ def _queue_plan_in_conn(
                     gjid = int(gt["job_id"])
                     self_grab_cu_by_jid[gjid] = self_grab_cu_by_jid.get(gjid, 0.0) + float(rcu_g)
 
-    from . import drive_plan
-    policy = drive_plan.policy(conn, pid, eff_now, ps)
+    policy = DP.policy(conn, pid, eff_now, ps)
     if fairness is None:
         members = [binding["user"] for binding in policy[1].values()]
         if not any(is_owner(pid, member) for member in members):
@@ -1612,11 +1603,11 @@ def _queue_plan_in_conn(
         user = job["submitted_by"].lower()
         estimate_job(job, history)
         timeout, max_cu = _effective_job_limits(job["hints"], default_timeout_min=def_tm, default_max_cu=def_cu)
+        job["targets"], job["target_block_reason"] = job_targets(job["hints"], targets)
         eligible = (
-            drive_plan.plan_for(job, policy) is not None and jid not in excl and user in weights and project not in archived
+            DP.plan_for(job, policy) is not None and jid not in excl and user in weights and project not in archived
             and (forecast is not None or q_busy.get(qid, 0) < job["par"])
             and _job_matches_card(job, card, eff_now, fresh=fresh)
-            and (targets is None or any(_job_matches_card(job, t) for t in targets))
             and _deps_satisfied_for_job(qid, project, job["hints"], by_q, by_proj, board_jobs=board_jobs)
         )
         if check_cu_budget and (eligible or forecast is not None):

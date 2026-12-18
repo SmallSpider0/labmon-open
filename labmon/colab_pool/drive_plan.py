@@ -13,24 +13,6 @@ from .model import (ColabPoolError, _actor_name, _json_loads_dict, _provider_row
 PIP_CACHE = "/tmp/labmon/pip-cache"
 
 
-def hints(cmd):
-    if "drive=" not in cmd and "pull=" not in cmd:
-        return {}
-    tail = cmd[len(WP.job_body(cmd)):].lstrip()
-    out = {}
-    for token in re.split(r"[,\s]+", tail[1:] if tail.startswith("#") else ""):
-        key, sep, value = token.partition("=")
-        if key not in ("drive", "pull") or not sep:
-            continue
-        if key in out or key == "pull" and value != "none":
-            raise ColabPoolError(400, "同步提示重复或不合法，请使用 drive=相对子目录、drive=none 或 pull=none")
-        try:
-            out[key] = DS.strict_relative(value)
-        except DS.DriveSyncError as exc:
-            raise ColabPoolError(400, str(exc)) from None
-    return out
-
-
 def waiting(result):
     return result.get("state") in ("preparing", "running", "finalizing", "pushing_ckpt", "pushing_out", "rescuing")
 

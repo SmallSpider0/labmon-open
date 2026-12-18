@@ -319,6 +319,22 @@ class PoolFlow(MediumTest):
         self.assertEqual(active["drive_stage"], "running")
         self.assertEqual(active["attempt_id"], job["attempt_id"])
 
+    def test_shrink_after_cold_input_ready(self):
+        self.reserve(hot=False)
+        job, = self.exchange()
+        self.exchange(dict(job, state="ready", cwd_rel="code"))
+        cmd, = self.transaction(lambda conn, grab, card: grab["pending_outbox"])
+        self.assertEqual(cmd["op"], "launch_worker")
+        CLP.update_pool_config(self.pid, {"targets": ["L4"]}, who=self.owner, t=self.now)
+        self.assertIsNone(CLP.materialize_provider_command(self.pid, cmd, t=self.now+1, delivery={}))
+
+        def check(conn, grab, card):
+            self.assertEqual(card["state"], "releasing")
+            self.assertTrue(card["stop_op_id"])
+            self.assertEqual(conn.execute("SELECT status FROM colab_jobs WHERE job_id=?",
+                                          (self.ids["train"],)).fetchone()[0], "queued")
+        self.transaction(check)
+
     def test_skip(self):
         res = self.reserve("skip")
         self.assertEqual(res["payload"]["sync_mode"], "off")

@@ -12,11 +12,11 @@ from ..records import log_events
 from .guard import guard_view, provider_health, supply_blocked, rescue_notice, result_release_decision
 from .attempts import may_have_started, _occupied_identities, _enter_releasing_in_tx, confirm_instance_stopped
 from .model import (
-    card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
+    _grab_already_delivered, _withdraw_unclaimed, _session_matches_targets, card_slots, slot_items, GRAB_LAUNCH_FAIL_TRIP, _has_provider_baseline, _json_loads_dict, _mapping_or_empty, _mem_watermark,
     _merge_provider_baseline, _norm_colab_grab, _notify_colab_grab, _persisted_provider_watermark,
     _provider_row, _provider_sample_baseline, _same_sample_stream, _save_grab_in_tx,
     _sessions_snapshot_trustworthy, _update_mem_watermark, _write_provider_state_in_tx, canonical_pool_id,
-    colab_pool_owner, is_pool_owned_session,
+    colab_pool_owner, is_pool_owned_session, _pool_effective_targets, queued_targets,
 )
 from .billing import _reserve_cu_check_in_conn
 from .schedule import card_born_at, fits_lifetime
@@ -24,53 +24,55 @@ from .pools import _POOL_SELECT, _pool_grab
 
 
 def record_grab_op_delivered(
-    pool_id: str,
-    op_id: str,
-    delivered_at: float,
-    *,
-    provider_boot_id: str | None = None,
-    provider_sample_seq: int | None = None,
+    pool_id: str, op_id: str, delivered_at: float, *, payload=None, defer=False, claim=True,
+    provider_boot_id: str | None = None, provider_sample_seq: int | None = None,
     provider_observed_at: float | None = None,
-) -> None:
-    """点 4（P0-V05 / P1-2）：将每次投递/重投 `new` 的投递记录与供给侧同源基线 (boot_id, sample_seq, observed_at) 持久化到 SQLite 业务尝试记录中，彻底消除跨机墙钟比较。"""
-    if not LS.primary():
-        return
-    oid = str(op_id or "").strip()
-    if not oid:
-        return
-    pid = canonical_pool_id(pool_id)
-    deliv_ts = round(float(delivered_at), 6)
-    with DB.colab_write_tx("持久化记录 Colab 池抢卡指令投递基线") as conn:
-        row = _provider_row(conn, pid)
-        if row is None:
-            return
-        pstate = _json_loads_dict(row[0])
-        grab = _norm_colab_grab(pstate.get("grab"))
-        deliv_base = _provider_sample_baseline(
-            pid,
-            grab,
-            boot_id=provider_boot_id,
-            sample_seq=provider_sample_seq,
-            observed_at=provider_observed_at,
-        )
-        updated = False
-        for gt in grab.get("tasks") or []:
-            att = gt.get("attempt") if isinstance(gt, dict) and isinstance(gt.get("attempt"), dict) else None
-            if att is not None and str(att.get("op_id") or "").strip() == oid:
-                if att.get("first_delivered_at") is None:
-                    att["first_delivered_at"] = deliv_ts
-                    updated = True
-                prev_last = float(att.get("last_delivered_at") or 0.0)
-                if deliv_ts > prev_last:
-                    att["last_delivered_at"] = deliv_ts
-                    updated = True
-                merged_b = _merge_provider_baseline(att.get("prov_base"), deliv_base)
-                if _has_provider_baseline(merged_b) and merged_b != att.get("prov_base"):
-                    att["prov_base"] = merged_b
-                    updated = True
-        if updated:
-            pstate["grab"] = grab
-            _write_provider_state_in_tx(conn, pid, pstate)
+) -> bool:
+    """在同一写事务核对当前申请、档位和预算，登记领取时间与供给采样基线。"""
+    from .. import agent
+    pid, oid = canonical_pool_id(pool_id), op_id.strip()
+    now = round(delivered_at, 6)
+    if not oid or not LS.primary():
+        return False
+    with DB.colab_write_tx("终检并领取 Colab 开卡指令") as conn:
+        pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+        if not pool:
+            return False
+        ps, grab = _pool_grab(pool)
+        task = _new_task(grab, oid)
+        if not task or grab["lease_frozen"] or not LS.primary():
+            return False
+        att = task["attempt"]
+        target = {"accel": att.get("accel"), "high_mem": bool(att.get("high_mem"))}
+        allowed = _pool_effective_targets(pool, grab)
+        jid = task.get("job_id")
+        current: dict[str, Any] = {"targets": allowed, "target_block_reason": None}
+        if isinstance(jid, int):
+            allowed = queued_targets(conn, pid, jid, allowed, task=current)
+        matches = payload is None or (payload.get("accel") == target["accel"]
+                  and bool(payload.get("high_mem")) == target["high_mem"]
+                  and payload.get("session_name") == att.get("session_name"))
+        if not matches or target not in allowed:
+            inflight = frozenset(agent.provider_status(pid, t=now).get("inflight_ops") or ())
+            if claim and not _grab_already_delivered(pid, task, inflight):
+                _withdraw_unclaimed(grab, task, round(now))
+                task.update(current, rev=task["rev"] + 1, updated_at=round(now))
+                _save_grab_in_tx(conn, pid, ps, grab, now)
+            return False
+        if not _provider_admitted(conn, pid, now, ps, task.get("submitted_by"), defer):
+            return False
+        if claim:
+            base = _provider_sample_baseline(pid, grab, boot_id=provider_boot_id,
+                                             sample_seq=provider_sample_seq, observed_at=provider_observed_at)
+            if att.get("first_delivered_at") is None:
+                att["first_delivered_at"] = now
+            att["last_delivered_at"] = max(now, float(att.get("last_delivered_at") or 0))
+            merged = _merge_provider_baseline(att.get("prov_base"), base)
+            if _has_provider_baseline(merged):
+                att["prov_base"] = merged
+            ps["grab"] = grab
+            _write_provider_state_in_tx(conn, pid, ps)
+        return True
 
 
 def record_stop_op_delivered(
@@ -419,16 +421,9 @@ def _new_task(grab, oid):
     return None
 
 
-def _provider_admitted(pid, now, ps, user, defer, *, job_id=None, card=None):
+def _provider_admitted(conn, pid, now, ps, user, defer, *, card=None):
     """从预约到实际投递间可能刷新余额或调整上限。已有预留只计一次。"""
-    with DB.colab_read_conn() as conn:
-        if conn is None:
-            return False
-        if isinstance(job_id, int) and not conn.execute(
-            "SELECT 1 FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued'", (pid, job_id)
-        ).fetchone():
-            return False
-        ok, _, _ = _reserve_cu_check_in_conn(conn, pid, None, now, ps=ps, submitted_by=user or colab_pool_owner(pid) or "")
+    ok, _, _ = _reserve_cu_check_in_conn(conn, pid, None, now, ps=ps, submitted_by=user or colab_pool_owner(pid) or "")
     if ok and card:
         pending = _mapping_or_empty(card.get("pending_job"))
         ok = fits_lifetime(pending, card, now, fresh=bool(pending.get("fresh")))
@@ -439,12 +434,48 @@ def _provider_admitted(pid, now, ps, user, defer, *, job_id=None, card=None):
     return False
 
 
+def _launch_admitted(pid, oid, sname, iid, now, defer, *, claim=False):
+    """冷启签发前与返回前复核预约，未执行的禁用实例走两阶段释放。"""
+    with DB.colab_write_tx("复核 Colab 启动预约") as conn:
+        pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+        if not pool or not LS.primary():
+            return False
+        ps, grab = _pool_grab(pool)
+        card = grab["warm_cards"].get(sname)
+        if (not card or grab["lease_frozen"] or card.get("state") != "launching"
+                or card.get("launch_op_id") != oid or card.get("instance_id") != iid):
+            return False
+        targets = queued_targets(conn, pid, card["job_id"], _pool_effective_targets(pool, grab))
+        if not _session_matches_targets(card, targets):
+            from .. import agent
+            from . import drive_plan
+            if (card.get("launch_claimed") != oid and not agent.provider_op_was_delivered(pid, oid)
+                    and oid not in (agent.provider_status(pid, t=now).get("inflight_ops") or ())
+                    and not card.get("process_started") and not card.get("identity_conflict")
+                    and not card.get("sync_failed") and card.get("result_state") not in ("pending", "failed")):
+                # 只准备过输入，没有要交付的结果。保留实例身份供停卡对账。
+                drive_plan.clear(card)
+                conn.execute("UPDATE colab_leases SET state='releasing' WHERE lease_id=? AND job_id IS NULL AND state='active'",
+                             (card["lease_id"],))
+                card["result_state"] = "not_required"
+                _enter_releasing_in_tx(pid, pool[1], sname, card, grab, now, reason="启动前池允许档位已变更", events=[])
+                _save_grab_in_tx(conn, pid, ps, grab, now)
+            return False
+        if not _provider_admitted(conn, pid, now, ps, card.get("submitted_by"), defer, card=card):
+            return False
+        if claim:
+            card["launch_claimed"] = oid
+            _save_grab_in_tx(conn, pid, ps, grab, now)
+        return True
+
+
 def materialize_provider_command(
     pool_id: str,
     cmd: Mapping[str, Any],
     *,
     t: float | None = None,
     defer_frozen: bool = False,
+    delivery: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """仅在 provider_poll 构建内存响应瞬间物化与终检：
     - new / launch_worker：切主冻结拦截；new 核对仍处于 submitting；launch_worker 传 expected_launch_op_id 按需签发短寿命 agent_token 永不落盘；
@@ -470,13 +501,17 @@ def materialize_provider_command(
         if defer_frozen:
             raise DispatchFrozen
         return None
+    oid = str(cmd.get("op_id") or "").strip()
+    if op == "new":
+        admitted = record_grab_op_delivered(pid, oid, now, payload=payload, defer=defer_frozen,
+                                            claim=delivery is not None, **(delivery or {}))
+        return out if admitted else None
     with DB.colab_read_conn() as conn:
         row = _provider_row(conn, pid) if conn is not None else None
     if row is None:
         return None
     ps = _json_loads_dict(row[0])
     grab = _norm_colab_grab(ps.get("grab"))
-    oid = str(cmd.get("op_id") or "").strip()
     if op == "stop":
         sname = str(payload.get("session_name") or "").strip()
         if not sname:
@@ -499,12 +534,6 @@ def materialize_provider_command(
         return out
     if grab.get("lease_frozen"):
         return None
-    if op == "new":
-        task = _new_task(grab, oid)
-        if task and _provider_admitted(pid, now, ps, task.get("submitted_by"), defer_frozen, job_id=task.get("job_id")):
-            return out
-        return None
-
     # op == "launch_worker"：仅在对应热卡仍处于 launching 且 op_id 精确匹配时才在内存签发临时 agent_token 并绑定 expected_launch_op_id（铁律 2 / P0-Q04）
     sname = str(payload.get("session_name") or "").strip()
     hid = str(payload.get("host_id") or "").strip()
@@ -515,7 +544,7 @@ def materialize_provider_command(
     if not is_pool_owned_session(sname, grab, pool_id=pid) or (iid and str(card.get("instance_id") or "") != iid):
         return None
 
-    if not _provider_admitted(pid, now, ps, card.get("submitted_by"), defer_frozen, card=card):
+    if not _launch_admitted(pid, oid, sname, iid, now, defer_frozen):
         return None
     if card.get("sync_mode") == "auto" and not _can_start_prepared(pid, card):
         return None
@@ -550,6 +579,8 @@ def materialize_provider_command(
         _rollback_launch_reservation(pid, sname, hid, iid, now, reason=str(exc), launch_op_id=oid)
         return None
 
+    if not _launch_admitted(pid, oid, sname, iid, now, defer_frozen, claim=True):
+        return None
     data_root = str(reg_resp.get("data_root") or pl_data_root)
     jobs_name = str(payload.get("jobs_name") or "jobs.txt").strip().lstrip("/")
     payload["agent_token"] = str(reg_resp.get("agent_token") or "")

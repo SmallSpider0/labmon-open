@@ -17,7 +17,7 @@ from ..worker import pure as WP
 from . import sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab import _try_count, _visible_next_check
-from .schedule import card_deadline, draining, packing_history, _job_matches_card, _forecast_slots, _ordered_intents, _running_end
+from .schedule import card_deadline, draining, packing_history, _forecast_slots, _ordered_intents, _running_end
 from .billing import (
     _shared_seconds, _slot_vram, _vm_segments, _eval_running_cu_budget, _live_budget_rates, _merge_spans, _obs_rates_from_ep_map, _overlap_s,
     _pool_balance_cu_in_conn, _reserved_cu_in_conn, _reserve_cu_check_in_conn, _pool_observed_cu_rates_in_conn, _resolve_running_cu_rate,
@@ -28,7 +28,7 @@ from .model import (
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
-    is_pool_owned_session, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, target_allowed,
+    is_pool_owned_session, lease_work_dir, normalize_colab_grab_settings, normalize_colab_targets, task_targets, target_allowed,
 )
 from .pools import (
     _POOL_SELECT, can_manage_weights, _is_member_in_conn, ensure_migrated, is_owner, list_pools_for_user, need_pool_member, pool_host_summary,
@@ -976,15 +976,15 @@ def waits_project_snapshot_overlay(
         return lanes, jobs, attempts_by_id
 
 
-def _waiting_costs(plan, targets, online, pool_obs, specs):
+def _waiting_costs(plan, online, pool_obs, specs):
     """优先采用推演命中的实例，等抢卡时取首个兼容目标规格。无观测价不猜。"""
     for job in plan:
         minutes = job.get("est_min")
         if not minutes or job["hints"].get("max_cu"):
             continue
-        accel = job.get("est_accel") or job["hints"].get("gpu")
-        if not accel:
-            accel = next((t.get("accel") for t in targets if _job_matches_card(job, t)), None)
+        if not job["targets"]:
+            continue
+        accel = job.get("est_accel") or job["targets"][0]["accel"]
         rate, _ = _resolve_running_cu_rate(
             ep_rec=online.get(job.get("est_slot_host_id")), instance_id=job.get("est_instance_id"), card_accel=accel,
             pool_obs_rates=pool_obs, spec_rates=specs,
@@ -1024,7 +1024,7 @@ def _pool_waiting_preview(
     occupied = _occupied_pool_slots_in_conn(conn, pid, grab, now)
     forecast = _forecast_slots(conn, pid, grab, now, online or {}, targets, max_concurrent, occupied)
     plan = _queue_plan_in_conn(
-        conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, include_inflight_grabs=False,
+        conn, pid, grab=grab, now=now, forecast=forecast, fairness=pool, targets=targets, include_inflight_grabs=False,
         board_jobs=_prefetch_board_deps_for_pool(pid, now), history=packing_history(pid, now),
     )
     if pool_obs is None:
@@ -1032,7 +1032,7 @@ def _pool_waiting_preview(
     if specs is None:
         from .. import ephemeral as EP
         specs = EP.spec_cu_rates(now)
-    _waiting_costs(plan[:limit], targets, online or {}, pool_obs, specs)
+    _waiting_costs(plan[:limit], online or {}, pool_obs, specs)
     queued_by_user: dict[str, int] = {}
     for job in plan:
         key = job["submitted_by"].lower()
@@ -1060,6 +1060,8 @@ def _pool_waiting_preview(
             why = "任务正在启动预留中，即将上卡"
         elif is_launching:
             why = "正在申请新 Colab 实例"
+        elif visible and job.get("target_block_reason"):
+            why = job["target_block_reason"]
         elif gt_st == "tripped":
             why = "自动抢卡已暂停，等待池主核对后恢复"
         elif gt_st == "paused":
@@ -1076,7 +1078,7 @@ def _pool_waiting_preview(
             why = "等待可用 Colab 槽位"
         items.append({
             **({k: job[k] for k in ("lifetime_warning", "est_switch_ts", "budget_block_reason", "available_cu",
-                                     "est_cu", "budget_ddl") if k in job} if visible else {}),
+                                     "est_cu", "budget_ddl", "targets", "target_block_reason") if k in job} if visible else {}),
             **({"job_id": jid_i, "attempt_id": job["attempt_id"]} if visible else {}),
             **({"drive_stage": "preparing"} if visible and jid_i in preparing else {}),
             **({"drive_block_reason": job["drive_block_reason"]} if visible and job.get("drive_block_reason") else {}),
@@ -1097,7 +1099,7 @@ def _pool_waiting_preview(
             )},
             "host": job["last_host"],
             "gpu_n": job["gpu_n"] if job["gpu_n"] is not None else 1,
-            "accel": accel or None,
+            "accel": (accel or None) if visible else None,
             "high_mem": bool(hints.get("high_mem")),
             "since": job["created_at"] or None,
             "why": why,
@@ -1402,7 +1404,7 @@ def _grab_progress_view(
     for t in active_raw[:10]:
         att = t.get("attempt") if isinstance(t.get("attempt"), Mapping) else None
         sent = bool(att and att.get("submit_sent") and not att.get("refused"))
-        t_targets = normalize_colab_targets(t.get("targets"), strict=False) or eff_targets
+        t_targets = task_targets(t, eff_targets)
         mt = t.get("matched_target") if isinstance(t.get("matched_target"), Mapping) else None
         try_n = _try_count(t)
         nretry = t.get("next_retry_at")
@@ -1964,7 +1966,7 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
                      attempts: Mapping[str, Mapping[str, Any]] | None = None) -> None:
     for task in grab["tasks"]:
         if str(task.get("submitted_by") or "").lower() != viewer.lower():
-            for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason"):
+            for key in ("job_id", "attempt_id", "job_name", "project", "jobs_name", "last_err", "last_note", "reason", "targets", "target_block_reason"):
                 task.pop(key, None)
     for card in cards:
         submitter = _card_submitter(card, attempts)
@@ -1974,7 +1976,7 @@ def _hide_other_jobs(cards: list[dict[str, Any]], grab: Mapping[str, Any], viewe
             for key in (*RESCUE_KEYS, "release_alerted", "origin_op_id", "guard_state", "result_state", "guard_version",
                         "drive_stage", "drive_verified", "sync_mode", "delivery_until", "cancel_prepare", "append_cancel",
                         "start_op_payload", "start_requests", "start_binding", "pending_job", "cleaned_attempt_id",
-                        "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "sync_protocol"):
+                        "last_cleanup", "previous_lease_id", "vm_init_attempt_id", "prepared_launch", "launch_claimed", "sync_protocol"):
                 item.pop(key, None)
             owner = submitter if item is card else item.get("owner")
             if not owner or owner.lower() != viewer.lower():
@@ -2111,8 +2113,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "shared": p["shared"],
                 "is_owner": is_own,
                 **_concurrency_summary(p["max_concurrent"], p),
-                "gpu_order": p["gpu_order"],
-                "high_mem": p["high_mem"],
+                **{k: p[k] for k in ("effective_targets", "accel_specs", "gpu_order", "high_mem")},
                 **{k: p[k] for k in (*POOL_CU_LIMITS, "default_timeout_min", "default_max_cu")},
                 "idle_release_s": p["idle_release_s"],
                 "require_drive_sync": raw_req_drive,

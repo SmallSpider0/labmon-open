@@ -252,7 +252,9 @@ class ColabConcurrencyTest(MediumTest):
 
     def test_batch_dispatch_checks_queue_once_for_many_intents(self):
         from labmon.colab_pool import grab
-        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", [f"q{i} | echo ok" for i in range(500)], t=T0)
+        # 前 504 条等 T4 解冷。最后一条显式要求 CPU，旧意图中的 A100 已不允许。
+        lines = [f"q{i} | echo ok" for i in range(499)] + ["cpu | echo ok # gpu=CPU"]
+        CP.queue_add(self.owner, "proj-a", self.pid, "jobs.txt", lines, t=T0)
         with DB.colab_read_conn() as conn:
             jobs = grab._queue_plan_in_conn(conn, self.pid, now=T0)
             tasks = [{"id": str(j["job_id"]), "job_id": j["job_id"], "status": "waiting",
@@ -265,6 +267,7 @@ class ColabConcurrencyTest(MediumTest):
             self.assertEqual(plan.call_count, 1)
             self.assertEqual(len(jobs), 505)
             self.assertEqual(decision.choice[0], tasks[-1])
+            self.assertEqual(decision.choice[2]["accel"], "CPU")
 
     def test_probe_reconciled_by_session_ack(self):
         self.start()
@@ -288,9 +291,13 @@ class ColabConcurrencyTest(MediumTest):
             state = dict(tasks=[first], next_check_at=T0 + 200)
             for gate in ({"lease_frozen": True}, {"ineligible_tiers": {"T4:std": True}},
                          {"tier_cool": {"T4:std": T0 + 30}}, {"rate_limit_until": T0 + 60}):
-                decision = grab._plan_new(conn, self.pid, dict(state, **gate), [{"accel": "L4"}], T0,
+                decision = grab._plan_new(conn, self.pid, dict(state, **gate), [{"accel": "T4"}], T0,
                                           prov_online=True, occupied=0, max_c=5, board_jobs={})
                 self.assertIsNone(decision.choice)
+            # 旧意图写 T4，当前池只允许 L4 时，T4 即使未冷却也不能兜底。
+            decision = grab._plan_new(conn, self.pid, dict(state, tier_cool={"L4:std": T0 + 30}), [{"accel": "L4"}],
+                                      T0, prov_online=True, occupied=0, max_c=5, board_jobs={})
+            self.assertIsNone(decision.choice)
             first["next_retry_at"] = T0 + 10
-            self.assertIsNone(grab._plan_new(conn, self.pid, state, [], T0, prov_online=True,
+            self.assertIsNone(grab._plan_new(conn, self.pid, state, [{"accel": "T4"}], T0, prov_online=True,
                                              occupied=0, max_c=5, board_jobs={}).choice)

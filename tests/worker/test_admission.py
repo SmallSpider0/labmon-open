@@ -1818,6 +1818,11 @@ class AdmissionUnitTest(UnitBase, MediumTest):
         lg.write_text("x" * 40000 + "半行\nstep 1\n")
         self.assertEqual(self.m.log_tail(str(lg)), ["step 1"])
 
+    def test_tail_overrides_inline_resources(self):
+        self.assertEqual(self.m.hints("echo 'vram=90' # vram=20")["vram"], 20)
+        self.assertEqual(self.m.hints("echo 'gpus=2' # gpus=0")["ngpu"], 0)
+        self.assertEqual(self.m.hints("echo 'gpus=2 vram=90' # ram=4")["ngpu"], 1)
+
     def test_hints_ignore_command_args(self):
         # 命令自己的 --gpus=0、--ram=64 不是资源提示（以前 ngpu=0 让任务看不到卡）；不带 # 的行内提示仍认；needs= 只认 # 之后
         h = self.m.hints("python train.py --gpus=0 --ram=64 --vram=8 --tag=x --needs=a   # est_min=30 tag=heavy")

@@ -1713,25 +1713,33 @@ def shared_wait_tier(cw):
     return 0 if pos is not None else 1
 
 
+def gpu_count_hint(tail, inline=""):
+    """区分显式卡数和默认卡数。"""
+    return re.search(r"(?<![\w-])gpus=(\d+(?:\.\d+)?)", tail or inline) or re.search(r"(?<![\w-])ngpu=(\d+)\b", tail)
+
+
 def job_hints(cmd):
-    """清单行尾（或单元申请）的资源提示（唯一实现，#706/#889）：gpus=（缺省 1；未写 gpus= 且显式写 vram=0 时按 0 不用卡处理）
+    """清单资源提示（#706/#889，尾注释优先，无注释兼容旧行内写法）：gpus=（缺省 1；未写 gpus= 且显式写 vram=0 时按 0 不用卡处理）
     vram=（每张卡 GiB）ram=（GiB）tag= exclusive=gpu|host|none（可简写 excl=）（ngpu>=2 默认 gpu，exclusive=none 显式放开拼卡）est_min=，
     以及 needs=、after=/afterany=（记在 deps/deps_any）、cpus=、io=heavy|light、gang=组名:人数（记在 gang/gn）。
     提示键前面不能是 - 或单词字符：命令自己的参数 --gpus=0、--ram=64 不算；needs=、after=、gang= 只认 # 之后。
     worker 与队列工具共用唯一实现。"""
     s = cmd or ""
-    f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, s)
-    g, v, r, e, c = f("gpus"), f("vram"), f("ram"), f("est_min"), f("cpus")
-    t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", s), re.search(r"(?<![\w-])excl(?:usive)?=(gpu|host|none)\b", s)
-    io = re.search(r"(?<![\w-])io=(heavy|light)\b", s)
     tail = s[len(job_body(s)):]
+    resources = tail or s
+    f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, resources)
+    v, r, e, c = f("vram"), f("ram"), f("est_min"), f("cpus")
+    t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", resources), re.search(r"(?<![\w-])excl(?:usive)?=(gpu|host|none)\b", resources)
+    io = re.search(r"(?<![\w-])io=(heavy|light)\b", resources)
     gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
-    gpu_m = re.search(r"(?<![\w-])gpu=([\w.+-]+)(?=$|[\s,;])", tail)
+    # 逗号可分隔候选机型，也可衔接下一项提示（gpu=L4,A100,high_mem=1）。
+    gpu_values = re.findall(r"(?<![\w-])gpu=((?:[^\s,;]|,(?!\s*[\w-]+=)\s*)*)", tail)
+    g = gpu_count_hint(tail, s)
     hm_m = re.search(r"(?<![\w-])high_mem=(1|0|true|false|yes|no)(?=$|[\s,;])", tail, re.I)
     tm_val = next((float(m.group(1)) for m in re.finditer(r"(?<![\w-])timeout_min=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail) if float(m.group(1)) > 0), None)
     cu_val = next((float(m.group(1)) for m in re.finditer(r"(?<![\w-])max_cu=(\d+(?:\.\d+)?)(?=$|[\s,;])", tail) if float(m.group(1)) > 0), None)
     vram = float(v.group(1)) if v else 0.0
-    gpu_v = gpu_m.group(1) if gpu_m else None
+    gpu_v = gpu_values[0] if gpu_values else None
     gpu_is_cpu = bool(gpu_v and gpu_v.lower() in ("cpu", "none"))
     if g:
         ngpu = int(float(g.group(1)))
@@ -1747,7 +1755,7 @@ def job_hints(cmd):
             "share_gpu": share_gpu, "est_min": float(e.group(1)) if e else None,
             "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,
             "gpu": gpu_v, "high_mem": hm_val,
-            **({"gpu_conflict": True} if gpu_bad else {}),
+            **({"gpu_conflict": True} if gpu_bad or len(gpu_values) > 1 else {}),
             "timeout_min": tm_val, "max_cu": cu_val,
             "needs": [p for v in re.findall(r"\bneeds=(\S+)", tail) for p in v.split(",") if p],
             "deps": [a for v in re.findall(r"(?<![\w-])after=(\S+)", tail) for a in v.split(",") if a],

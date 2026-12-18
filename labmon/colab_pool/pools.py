@@ -20,8 +20,9 @@ from ..state import file_sig, load_json
 from . import sharing
 from .guard import guard_view, provider_health
 from .model import (
+    _POOL_SELECT,
     DEFAULT_PACK_POLICY, PACK_POLICIES, DEFAULT_CONCURRENCY_MODE, GRAB_DEFAULT_SETTINGS, INFLIGHT_GRAB_STATES, CU_LEDGER_NOTE, CU_UNIT_SCALE, ColabPoolError, DEFAULT_IDLE_RELEASE_S, DEFAULT_MAX_CONCURRENT,
-    normalize_colab_grab_settings,
+    COLAB_ACCEL_SPECS, _ACCEL_CANON, normalize_colab_grab_settings,
     DEFAULT_TIMEOUT_MIN, GPU_ORDER_MAX, LABEL_MAX, MAX_CONCURRENT_LIMIT, MAX_IDLE_RELEASE_S, MAX_TIMEOUT_MIN,
     USER_ID_RE, WARM_CARD_ACTIVE_STATES, _DENIED_MSG, _LEGACY_COLAB_KEYS, _MIGRATED_DIR_SIG, _MIGRATE_LOCK, _SHARED_PROVIDER_KEYS,
     POOL_CU_LIMITS, _concurrency_summary, _record_session_cap, _actor_name, _canonical_user, _clean_str, _find_legacy_file, _finite_float, _is_valid_legacy_colab_dict,
@@ -233,12 +234,6 @@ def _read_legacy_provider_state(owner: str) -> dict[str, Any] | None:
         return None
     raw = load_json(p, None)
     return dict(raw) if _is_valid_legacy_colab_dict(raw) else None
-
-
-_POOL_SELECT = (
-    "SELECT pool_id, owner, label, max_concurrent, gpu_order, high_mem, default_timeout_min, "
-    "default_max_cu, idle_release_s, provider_state, members_ver, created_at, updated_at FROM colab_pools"
-)
 
 
 def _pool_grab(row: tuple[Any, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -454,6 +449,7 @@ def _row_to_pool(
         **_concurrency_summary(int(max_c), grab),
         "gpu_order": (gpu_order := [str(x) for x in _json_loads_list(gpu_order_s) if isinstance(x, str)]),
         "high_mem": bool(high_mem),
+        "accel_specs": COLAB_ACCEL_SPECS,
         "effective_targets": eff_targets,
         "default_timeout_min": int(def_to),
         **{k: raw_ps.get(k) for k in POOL_CU_LIMITS},
@@ -519,7 +515,7 @@ def _virtual_default_pool(
     synced_ps, drive_sum = _sync_pstate_drive_views(dict(pstate or {}), members)
     drive_sum, storage = _drive_view(synced_ps, drive_sum, canon, canon, members)
     v_grab = _norm_colab_grab(synced_ps.get("grab") or _new_pool_state()["grab"])
-    v_targets = normalize_colab_targets(v_grab.get("targets"), strict=False) or [{"accel": "T4", "high_mem": False}]
+    v_targets = _pool_effective_targets(None, v_grab)
     out: dict[str, Any] = {
         "pool_id": pid,
         "owner": canon,
@@ -536,6 +532,7 @@ def _virtual_default_pool(
         **_concurrency_summary(DEFAULT_MAX_CONCURRENT, v_grab),
         "gpu_order": [],
         "high_mem": False,
+        "accel_specs": COLAB_ACCEL_SPECS,
         "effective_targets": v_targets,
         "default_timeout_min": DEFAULT_TIMEOUT_MIN,
         **dict.fromkeys(POOL_CU_LIMITS),
@@ -776,6 +773,9 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
         for g in raw_go:
             gs = _clean_str(g, "gpu_order[]", 32, required=True)
             assert gs is not None
+            if gs.lower() not in _ACCEL_CANON:
+                raise ColabPoolError(400, f"gpu_order 不支持机型 {gs}")
+            gs = _ACCEL_CANON[gs.lower()]
             if gs not in cleaned_go:
                 cleaned_go.append(gs)
         updates["gpu_order"] = _json_dumps(cleaned_go)
@@ -841,24 +841,15 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
                 pstate_d["member_weights"] = _checked_weights(conn, pid, body["member_weights"])
             _write_provider_state_in_tx(conn, pid, pstate_d, updated_at=now)
             DB.colab_bump_gen(conn)
-        if new_targets is not None:
-            prow = _provider_row(conn, pid)
-            pstate = _json_loads_dict(prow[0] if prow else "{}")
-            grab = _norm_colab_grab(pstate.get("grab"))
-            grab["targets"] = new_targets
-            grab["ineligible_tiers"] = {}
-            _refresh_unsubmitted_task_targets(grab, new_targets, round(now))
-            _save_grab_in_tx(conn, pid, pstate, grab, now)
-        elif "gpu_order" in updates or "high_mem" in updates:
-            # 未显式设置 grab.targets 时，修改 gpu_order/high_mem 同样刷新未提交 waiting 任务的目标档位
+        if new_targets is not None or "gpu_order" in updates or "high_mem" in updates:
             row_eff = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
-            if row_eff is not None:
-                pstate, grab = _pool_grab(row_eff)
-                if not grab.get("targets"):
-                    eff_t = _pool_effective_targets(row_eff, grab)
-                    grab["ineligible_tiers"] = {}
-                    if _refresh_unsubmitted_task_targets(grab, eff_t, round(now)) > 0:
-                        _save_grab_in_tx(conn, pid, pstate, grab, now)
+            pstate, grab = _pool_grab(row_eff)
+            if new_targets is not None or not grab.get("targets"):
+                if new_targets is not None:
+                    grab["targets"] = new_targets
+                grab["ineligible_tiers"] = {}
+                _refresh_unsubmitted_task_targets(conn, pid, grab, _pool_effective_targets(row_eff, grab), round(now))
+                _save_grab_in_tx(conn, pid, pstate, grab, now)
         row = conn.execute(f"{_POOL_SELECT} WHERE pool_id = ?", (pid,)).fetchone()
         assert row is not None
         res = {"pool_id": pid} if delegated else _row_to_pool(conn, row, for_viewer=who)

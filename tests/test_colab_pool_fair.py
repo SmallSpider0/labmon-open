@@ -128,7 +128,8 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual(rows["last"]["est_start_ts"], self.now + 840)
         self.assertIsNone(rows["last"]["est_end_ts"])
         self.assertTrue(rows["last"]["eta_rough"])
-        self.assertEqual(rows["wrong"]["eta_state"], "waiting_grab")
+        self.assertEqual(rows["wrong"]["eta_state"], "blocked")
+        self.assertIn("未开启 L4", rows["wrong"]["why"])
         self.assertEqual(rows["dep"]["eta_state"], "blocked")
         self.assertIsNone(rows["dep"]["fair_rank"])
         pools = CP.list_pools_for_user(self.member, include_ledger=True)
@@ -247,7 +248,7 @@ class ColabFairScheduleTest(MediumTest):
             "hosts": [{"id": "vm-running", "status": {"running": progress}}],
         }))
         CP.update_pool_config(self.pid, {"max_concurrent": 2}, who=self.owner)
-        _register_online_pool_card("labmon-pool-extra", "inst-demo", accel="T4", now=self.now)
+        _register_online_pool_card("labmon-pool-extra", "inst-demo", accel="T4", high_mem=False, now=self.now)
         serial, parallel = self.overview()["waiting"]
         self.assertEqual((serial["est_slot_host_id"], serial["est_start_ts"]), ("vm-running", self.now + 95))
         self.assertFalse(serial["eta_rough"])
@@ -512,7 +513,7 @@ class ColabFairScheduleTest(MediumTest):
 
     def test_idle_old_tier_requires_grab(self) -> None:
         CP.handle_provider_heartbeat(self.pid, {**_sample(self.now), "reconciled": True, "sessions": []}, provider_id="p1", t=self.now)
-        _register_online_pool_card("labmon-pool-old", "old", accel="T4", now=self.now)
+        _register_online_pool_card("labmon-pool-old", "old", accel="T4", high_mem=False, now=self.now)
         CP.update_pool_config(self.pid, {"targets": [{"accel": "L4"}]}, who=self.owner)
         self.add(False, "new | echo ok")
         job = self.overview()["waiting"][0]
@@ -528,7 +529,7 @@ class ColabFairScheduleTest(MediumTest):
         self.add(True, "run | echo ok # est_min=20")
         CP.record_attempt_start(self.pid, "proj-a", "jobs.txt", "run", host_id="vm-running",
                                 accel=old, t=self.now - 600)
-        _register_online_pool_card("labmon-pool-idle", "idle", accel=idle, now=self.now)
+        _register_online_pool_card("labmon-pool-idle", "idle", accel=idle, high_mem=False, now=self.now)
         CP.update_pool_config(self.pid, {"max_concurrent": 1, "targets": [{"accel": idle}]}, who=self.owner)
         self.add(False, "new | echo ok # est_min=2")
         job = self.overview()["waiting"][0]
@@ -573,7 +574,8 @@ class ColabFairScheduleTest(MediumTest):
         self.assertEqual(first["est_start_ts"], self.now + 600)
         self.assertEqual(second["est_start_ts"], self.now + 900)
         self.assertTrue(second["eta_rough"])
-        self.assertEqual(old["eta_state"], "waiting_grab")
+        self.assertEqual(old["eta_state"], "blocked")
+        self.assertIn("未开启 T4", old["why"])
 
     def test_launching_old_card_reserves_pool_until_estimated_end(self) -> None:
         CP.update_pool_config(self.pid, {"max_concurrent": 1}, who=self.owner)

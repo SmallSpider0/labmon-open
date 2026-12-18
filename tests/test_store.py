@@ -229,12 +229,77 @@ class SchemaUpgradeTest(MediumTest):
         self.assertFalse(pools.is_member("colab:alpha", "gamma"))
         DB.close_all()
         DB._ensure_db(self.path)
-        self.assertEqual(_schema_state(self.path)[0], "6")
-        dest = Path(self.tmp) / "v6.db"
+        self.assertEqual(_schema_state(self.path)[0], str(DB.SCHEMA_VERSION))
+        dest = Path(self.tmp) / "upgraded.db"
         self.assertTrue(DB.backup_to(dest))
         with closing(sqlite3.connect(dest)) as db:
             self.assertEqual(db.execute("SELECT invite_id FROM colab_pool_invites").fetchall(), [("i",)])
             self.assertEqual(db.execute("SELECT user FROM account_google").fetchall(), [])
+
+    def test_v6_colab_queue_readonly_then_upgrade(self):
+        from labmon import colabpool as pools
+        with mock.patch.object(DB, "SCHEMA_VERSION", 6):
+            with DB.colab_write_tx("构造旧队列") as db:
+                db.execute("INSERT INTO colab_pools(pool_id,owner) VALUES('colab:alpha','alpha')")
+                db.execute("INSERT INTO colab_queues(pool_id,project,jobs_name) VALUES('colab:alpha','demo','jobs.txt')")
+                self.assertFalse(DB.has_queue_gpu(db))
+        DB.close_all()
+        with mock.patch("labmon.lease.primary", return_value=False):
+            self.assertIsNone(pools.queue_ls(None, "demo")[0]["gpu"])
+            self.assertEqual(_schema_state(self.path)[0], "6")
+        with DB.colab_write_tx("队列升级") as db:
+            self.assertTrue(DB.has_queue_gpu(db))
+            self.assertEqual(db.execute("SELECT jobs_name,default_gpu FROM colab_queues").fetchall(), [("jobs.txt", None)])
+
+    def test_v6_reparse_only_unreserved_queued_jobs(self):
+        import json
+        from labmon.colab_pool.model import job_targets
+        state = {"grab": {"tasks": [{"id": "t", "job_id": 4, "status": "submitting",
+                                    "attempt": {"op_id": "new", "first_delivered_at": 1}}],
+                          "warm_cards": {"demo": {"state": "launching", "job_id": 5}}}}
+        with mock.patch.object(DB, "SCHEMA_VERSION", 6):
+            with DB.colab_write_tx("构造旧任务与在途申请") as db:
+                db.execute("INSERT INTO colab_pools(pool_id,owner,provider_state) VALUES('colab:a','a',?)", (json.dumps(state),))
+                db.execute("INSERT INTO colab_queues(pool_id,project,jobs_name) VALUES('colab:a','demo','jobs.txt')")
+                for idx, status in enumerate(("queued", "queued", "running", "queued", "queued", "failed", "queued", "queued", "queued"), 1):
+                    hint = {1: "gpu=L4,A100", 7: "vram=bad", 8: "gpu=l4,A100,L4", 9: "gpu=L4,CPU"}.get(idx, "ngpu=0")
+                    cmd = f"echo 'gpus=2' # {hint}"
+                    db.execute("""INSERT INTO colab_jobs(queue_id,pool_id,project,name,line,cmd,status,hints_json,gpu_n)
+                                VALUES(1,'colab:a','demo',?,?,?,?,?,2)""",
+                               (str(idx), f"{idx}|{cmd}", cmd, status, '{"ngpu":2}'))
+                db.execute("""INSERT INTO colab_attempts(attempt_id,job_id,pool_id,project,job_name,status,start_ts)
+                            VALUES('old',6,'colab:a','demo','6','failed',10)""")
+        DB.close_all()
+        with DB.colab_write_tx("核对升级结果") as db:
+            rows = db.execute("SELECT gpu_n,hints_json FROM colab_jobs ORDER BY job_id").fetchall()
+            self.assertEqual([r[0] for r in rows[:6]], [1, 0, 2, 2, 2, 2])
+            self.assertEqual(json.loads(rows[0][1])["gpu"], "L4,A100")
+            self.assertIn("invalid_resources", json.loads(rows[6][1]))
+            allowed = [dict(accel=a, high_mem=False) for a in ("A100", "L4")]
+            self.assertEqual(job_targets(json.loads(rows[7][1]), allowed)[0], allowed[::-1])
+            self.assertEqual(job_targets(json.loads(rows[8][1]), allowed)[0], [])
+            self.assertEqual(json.loads(db.execute("SELECT provider_state FROM colab_pools").fetchone()[0]), state)
+            self.assertEqual(tuple(db.execute("SELECT status,start_ts FROM colab_attempts").fetchone()), ("failed", 10))
+
+    def test_v6_release_launch_reservation_reparses_queue_default(self):
+        import json
+        from labmon.colab_pool import model, pools
+        state = {"grab": {"warm_cards": {"demo": {"state": "launching", "pending_job": {"job_id": 1}}}}}
+        with mock.patch.object(DB, "SCHEMA_VERSION", 6):
+            with DB.colab_write_tx("构造旧预约") as db:
+                db.execute("INSERT INTO colab_pools(pool_id,owner,provider_state) VALUES('colab:a','a',?)", (json.dumps(state),))
+                db.execute("INSERT INTO colab_queues(pool_id,project,jobs_name) VALUES('colab:a','demo','jobs.txt')")
+                db.execute("""INSERT INTO colab_jobs(queue_id,pool_id,project,name,line,cmd,status,hints_json,gpu_n)
+                            VALUES(1,'colab:a','demo','a','a|true','true','queued','{}',2)""")
+        DB.close_all()
+        with DB.colab_write_tx("解除启动预约") as db:
+            self.assertEqual(db.execute("SELECT gpu_n FROM colab_jobs").fetchone()[0], 2)
+            db.execute("UPDATE colab_queues SET default_gpu='CPU'")
+            ps, grab = pools._pool_grab(db.execute(pools._POOL_SELECT).fetchone())
+            grab["warm_cards"].clear()
+            model._save_grab_in_tx(db, "colab:a", ps, grab, 10)
+            n, raw = db.execute("SELECT gpu_n,hints_json FROM colab_jobs").fetchone()
+            self.assertEqual((n, json.loads(raw)["gpu"]), (0, "CPU"))
 
     def test_v1_reader_keeps_all_audits_after_code_rollback(self):
         _create_v1(self.path)

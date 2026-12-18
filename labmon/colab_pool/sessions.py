@@ -19,7 +19,9 @@ from .leases import (
     _running_lease_matches, cancel_unsent_append, confirm_running, consume_terminals, _card_matches_pool_lease_identity, _commit_launching_card_running_in_tx, _ephemeral_matches_launch_card,
     _mark_card_resetting_in_tx, _reserve_warm_card_launch_in_tx,
 )
+from .pools import _POOL_SELECT
 from .model import (
+    _pool_effective_targets, queued_targets,
     GRAB_LAUNCH_GRACE_S, _ACCEL_CANON, _has_provider_baseline, _is_sample_after_provider_baseline,
     _is_sample_before_provider_baseline, _mark_session_stopped_in_tx, _mem_watermark, _new_host_id_for_session,
     _norm_provider_baseline, _persisted_provider_watermark, _queue_cancel_in_tx, _queue_cleanup_in_tx,
@@ -736,6 +738,34 @@ def _inspect_orphaned_and_idle_cards_in_tx(
     return changed
 
 
+def _restore_waiting(conn, pid, task, grab, att, ts):
+    """确认未开卡后，用当前池配置替换旧申请的档位快照。"""
+    task["status"] = "waiting"
+    task.update(matched_target=None, next_retry_at=None)
+    pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+    allowed = _pool_effective_targets(pool, grab)
+    if isinstance(task.get("job_id"), int):
+        queued_targets(conn, pid, task["job_id"], allowed, task=task)
+    else:
+        task["targets"] = allowed
+    task.pop("reconcile_op_id", None)
+    task.pop("cancel_requested", None)
+    task.pop("cancel_op_id", None)
+    task.pop("absorbed_by_session", None)
+    task["rev"] = int(task.get("rev") or 0) + 1
+    task["updated_at"] = ts
+    task["last_err"] = None
+    reason = att.get("failure_summary")
+    task["last_note"] = (f"上次{reason}，" if reason else "") + "已确认未开出会话，将自动重试"
+    if task.get("target_block_reason"):
+        task["last_note"] = task["target_block_reason"]
+    if isinstance(att, dict):
+        att["submit_sent"] = False
+        att["refused"] = True
+        att["reconciled_at"] = ts
+        att["reconcile_found"] = False
+
+
 def _reconcile_task_with_sessions_in_tx(
     conn: sqlite3.Connection,
     pid: str,
@@ -857,21 +887,7 @@ def _reconcile_task_with_sessions_in_tx(
     # 完整可信快照确认不存在且非在途：先作废未领取的旧 new 指令，再安全重置回 waiting 并清理旧尝试取消标志
     if cur_att_op:
         _queue_cancel_in_tx(grab, cur_att_op)
-    task["status"] = "waiting"
-    task.pop("reconcile_op_id", None)
-    task.pop("cancel_requested", None)
-    task.pop("cancel_op_id", None)
-    task.pop("absorbed_by_session", None)
-    task["rev"] = int(task.get("rev") or 0) + 1
-    task["updated_at"] = ts
-    task["last_err"] = None
-    reason = att.get("failure_summary")
-    task["last_note"] = (f"上次{reason}，" if reason else "") + "已确认未开出会话，将自动重试"
-    if isinstance(att, dict):
-        att["submit_sent"] = False
-        att["refused"] = True
-        att["reconciled_at"] = ts
-        att["reconcile_found"] = False
+    _restore_waiting(conn, pid, task, grab, att, ts)
     events.append({
         "kind": "grab",
         "host": pid,

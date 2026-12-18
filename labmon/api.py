@@ -175,25 +175,6 @@ def filter_available_colab_pools(
     return out
 
 
-def _colab_effective_targets(pool: Mapping[str, Any]) -> list[dict[str, Any]]:
-    raw_t = pool.get("effective_targets")
-    targets: list[dict[str, Any]] = []
-    if isinstance(raw_t, Sequence) and not isinstance(raw_t, (str, bytes)):
-        for item in raw_t:
-            if isinstance(item, Mapping) and item.get("accel"):
-                targets.append({"accel": str(item["accel"]), "high_mem": bool(item.get("high_mem"))})
-    if not targets:
-        hm = bool(pool.get("high_mem"))
-        raw_go = pool.get("gpu_order")
-        if isinstance(raw_go, Sequence) and not isinstance(raw_go, (str, bytes)):
-            for g in raw_go:
-                if isinstance(g, str) and g.strip():
-                    targets.append({"accel": g.strip(), "high_mem": hm})
-    if not targets:
-        targets = [{"accel": "T4", "high_mem": bool(pool.get("high_mem"))}]
-    return targets
-
-
 def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
     """将 `/api/colab/pools` 单条池记录规整为脱敏结构化摘要（`labmon colab pools`、`--json` 与 `labmon host list` 唯一共用）。"""
     pid = str(pool.get("pool_id") or "").strip()
@@ -245,7 +226,8 @@ def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
     running_jobs = _nonneg_int_or_zero(jc.get("running") if "running" in jc else pool.get("running_jobs"))
     queued_jobs = _nonneg_int_or_zero(jc.get("queued") if "queued" in jc else pool.get("queued_jobs"))
 
-    targets = _colab_effective_targets(pool)
+    from .colab_pool.model import _pool_effective_targets
+    targets = _pool_effective_targets(pool, {"targets": pool.get("effective_targets")})
     targets_text = " → ".join(f"{t['accel']}(高内存)" if t["high_mem"] else str(t["accel"]) for t in targets)
     members = pool.get("members")
     if isinstance(members, Sequence) and not isinstance(members, (str, bytes)):
@@ -277,6 +259,7 @@ def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
         "running_jobs": running_jobs,
         "queued_jobs": queued_jobs,
         "effective_targets": targets,
+        "accel_specs": dict(_as_mapping(pool.get("accel_specs"))),
         "targets_text": targets_text,
         "require_drive_sync": req_drive, "effective_require_drive_sync": req_drive,
         "members_count": members_count,

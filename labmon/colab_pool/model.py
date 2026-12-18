@@ -14,10 +14,17 @@ from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence, cast
 from .. import fleetgrab as FG
 from .. import store as DB
 from ..config import GIB
+from ..worker import pure as WP
 from ..state import load_json, state_dir
 
 if TYPE_CHECKING:
     from ..config import Actor
+
+
+_POOL_SELECT = (
+    "SELECT pool_id, owner, label, max_concurrent, gpu_order, high_mem, default_timeout_min, "
+    "default_max_cu, idle_release_s, provider_state, members_ver, created_at, updated_at FROM colab_pools"
+)
 
 
 COLAB_POOL_PREFIX = "colab:"
@@ -28,7 +35,7 @@ DEFAULT_CONCURRENCY_MODE = "auto"
 PACK_POLICIES = ("pool", "same_user", "off")
 DEFAULT_PACK_POLICY = PACK_POLICIES[0]
 MAX_VM_SLOTS = 32  # 防失控安全护栏，正常并发按显存、RAM、CPU、GPU 利用率和清单 par 放行
-INFLIGHT_GRAB_STATES = frozenset({"submitting", "running", "handoff", "needs_reconcile"})
+INFLIGHT_GRAB_STATES = DB.INFLIGHT_GRAB_STATES
 PROBE_COOL_S = 1800
 EMPTY_POOL_COOL_S = 60
 MAX_CONCURRENT_LIMIT = 16
@@ -743,12 +750,13 @@ def _accel_spec(kind: str, vram_gb: float, ram_gb: int | None, cu_label: str, cu
                 fixed_high_mem=fixed_high_mem, **details)
 
 
+# 标称容量只供展示。worker_vram_mib 按小规格整 GiB 向下取值，另由 worker 统一预留余量。
 COLAB_ACCEL_SPECS = {
-    "T4": _accel_spec("GPU", 16, 13, "~1.1–1.8 CU/h", 1, tflops=65, tflops_label="65 TFLOPS", cu_rate_ref=1.5, high_ram_gb=51),
-    "L4": _accel_spec("GPU", 24, 53, "~1.7–3.0 CU/h", 2, tflops=121, tflops_label="121 TFLOPS", cu_rate_ref=2.4, fixed_high_mem=True),
-    "A100": _accel_spec("GPU", 40, 84, "~5.4–11.8 CU/h", 3, tflops=312, tflops_label="312 TFLOPS", cu_rate_ref=8.6, high_ram_gb=167, vram_label="40/80 GB", vram_max_gb=80),
-    "G4": _accel_spec("GPU", 96, 177, "~8.7+ CU/h", 3, tflops=500, tflops_label="~500 TFLOPS", cu_rate_ref=10.0, model="RTX PRO 6000"),
-    "H100": _accel_spec("GPU", 80, 230, "~18+ CU/h", 4, tflops=989, tflops_label="~989 TFLOPS", cu_rate_ref=18.0),
+    "T4": _accel_spec("GPU", 16, 13, "~1.1–1.8 CU/h", 1, worker_vram_mib=15 * 1024, tflops=65, tflops_label="65 TFLOPS", cu_rate_ref=1.5, high_ram_gb=51),
+    "L4": _accel_spec("GPU", 24, 53, "~1.7–3.0 CU/h", 2, worker_vram_mib=22 * 1024, tflops=121, tflops_label="121 TFLOPS", cu_rate_ref=2.4, fixed_high_mem=True),
+    "A100": _accel_spec("GPU", 40, 84, "~5.4–11.8 CU/h", 3, worker_vram_mib=39 * 1024, tflops=312, tflops_label="312 TFLOPS", cu_rate_ref=8.6, high_ram_gb=167, vram_label="40/80 GB", vram_max_gb=80),
+    "G4": _accel_spec("GPU", 96, 177, "~8.7+ CU/h", 3, worker_vram_mib=89 * 1024, tflops=500, tflops_label="~500 TFLOPS", cu_rate_ref=10.0, model="RTX PRO 6000"),
+    "H100": _accel_spec("GPU", 80, 230, "~18+ CU/h", 4, worker_vram_mib=79 * 1024, tflops=989, tflops_label="~989 TFLOPS", cu_rate_ref=18.0),
     "CPU": _accel_spec("CPU", 0, 13, "~0.07–0.24 CU/h", 1, tflops=0, tflops_label="纯 CPU", cu_rate_ref=0.15, high_ram_gb=51),
     "v5e1": _accel_spec("TPU", 16, 47, "~4.5 CU/h", 2, tflops=197, tflops_label="197 TFLOPS", cu_rate_ref=4.5, fixed_high_mem=True),
     "v6e1": _accel_spec("TPU", 32, None, "~4.1 CU/h", 2, tflops=918, tflops_label="918 TFLOPS", cu_rate_ref=4.1, fixed_high_mem=True),
@@ -1161,18 +1169,229 @@ def _record_processed_op(grab: dict[str, Any], op_id: str, op: str, summary: Map
         grab["processed_ops"] = dict(ordered[-GRAB_PROCESSED_OPS_LIMIT:])
 
 
-def _refresh_unsubmitted_task_targets(grab: dict[str, Any], new_targets: list[dict[str, Any]], ts: int) -> int:
-    """修改池 targets 时同步刷新所有未提交的 waiting/paused/tripped 抢卡任务，保留已提交任务原规格供对账（P2-04）。"""
+def _grab_already_delivered(pid: str, task: Mapping[str, Any], inflight: frozenset[str]) -> bool:
+    """派发记录或在途记录任一命中，原抢卡就仍占槽。"""
+    from .. import agent as AG
+    attempt = task.get("attempt")
+    if not isinstance(attempt, Mapping):
+        return False
+    op_id = str(attempt.get("op_id") or "").strip()
+    return bool(
+        attempt.get("last_delivered_at") or attempt.get("first_delivered_at")
+        or (op_id and (op_id in inflight or AG.provider_op_was_delivered(pid, op_id)))
+    )
+
+
+_JOB_ACCELS = tuple(name for name, spec in COLAB_ACCEL_SPECS.items() if spec["type"] in ("GPU", "CPU"))
+
+
+def normalize_job_gpu(raw: object) -> str:
+    """任务与队列共用机型顺位。保留首次出现的位置，CPU 不能作为 GPU 的候补。"""
+    if not isinstance(raw, str):
+        raise ColabPoolError(400, "gpu 须为逗号分隔的机型字符串")
+    if re.search(r"\s,|,\s", raw):
+        raise ColabPoolError(400, "gpu 候选机型之间不能有空格")
+    order: dict[str, None] = {}
+    for token in raw.split(","):
+        key = token.strip().lower()
+        name = "CPU" if key == "none" else _ACCEL_CANON.get(key)
+        if (name and name not in _JOB_ACCELS) or re.fullmatch(r"v\d+(?:e\d+|-\d+)", key):
+            raise ColabPoolError(400, f"TPU {token} 暂不支持按 GPU 队列调度")
+        if not name:
+            raise ColabPoolError(400, f"gpu 包含无效机型 {token!r}，可选 {'/'.join(_JOB_ACCELS)}")
+        order[name] = None
+    if "CPU" in order and len(order) > 1:
+        raise ColabPoolError(400, "gpu=CPU 不能与其他机型混用")
+    return ",".join(order)
+
+
+def _drive_hints(cmd):
+    from .. import colab_drive_sync as DS
+    if "drive=" not in cmd and "pull=" not in cmd:
+        return {}
+    tail = cmd[len(WP.job_body(cmd)):].lstrip()
+    out = {}
+    for token in re.split(r"[,\s]+", tail[1:] if tail.startswith("#") else ""):
+        key, sep, value = token.partition("=")
+        if key not in ("drive", "pull") or not sep:
+            continue
+        if key in out or key == "pull" and value != "none":
+            raise ColabPoolError(400, "同步提示重复或不合法，请使用 drive=相对子目录、drive=none 或 pull=none")
+        try:
+            out[key] = DS.strict_relative(value)
+        except DS.DriveSyncError as exc:
+            raise ColabPoolError(400, str(exc)) from None
+    return out
+
+
+def _parse_and_validate_line(line: str, *, lineno: int | None = None) -> dict[str, Any]:
+    """复用 queuectl.validate_line 与 worker.pure 解析规则校验 Colab 池任务行，明确拒绝 gang=，带行号报错。"""
+    from .. import queuectl as QCTL
+    prefix = f"第 {lineno} 行：" if lineno is not None else ""
+    try:
+        parsed = QCTL.validate_line(line, is_pool=True)
+    except QCTL.QueueError as e:
+        raise ColabPoolError(e.code, f"{prefix}{e.msg}") from e
+    hints = DB.colab_job_hints(parsed["job"])
+    if hints.get("invalid_resources"):
+        raise ColabPoolError(400, prefix + hints["invalid_resources"])
+    if "gpu" in hints:
+        try:
+            hints["gpu"] = normalize_job_gpu(hints["gpu"])
+        except ColabPoolError as e:
+            raise ColabPoolError(e.code, prefix + e.msg) from e
+        if hints["gpu"] == "CPU":
+            hints["ngpu"] = 0
+    hints.update(_drive_hints(parsed["cmd"]))
+    return {"name": parsed["name"], "cmd": parsed["cmd"], "line": parsed["line"], "hints": hints}
+
+
+def _apply_queue_gpu(item, gpu, lineno):
+    """只补未指定的任务。保留原始行，跨队列移动时按目标队列重算。"""
+    hints = item["hints"]
+    if gpu and not hints.get("gpu") and not _is_cpu_only_hints(hints):
+        hints["gpu"] = gpu
+        if gpu == "CPU":
+            cmd = item["cmd"]
+            if WP.gpu_count_hint(cmd[len(WP.job_body(cmd)):]):
+                raise ColabPoolError(400, f"第 {lineno} 行：显式卡数与 CPU 队列默认值冲突")
+            hints["ngpu"] = 0
+
+
+def _queue_hints(conn, qid, rows, *, reparse=False):
+    """追加、移动和重试均以原始行和目标队列的默认值为准。"""
+    gpu = conn.execute("SELECT default_gpu FROM colab_queues WHERE queue_id=?", (qid,)).fetchone()[0]
+    for lineno, row in enumerate(rows, 1):
+        item = _parse_and_validate_line(row["line"], lineno=lineno) if reparse else row
+        _apply_queue_gpu(item, gpu, lineno)
+        if reparse:
+            row["hints"] = item["hints"]
+            DB.update_colab_hints(conn, row["job_id"], item["hints"])
+
+
+def _reparse_queued_job(conn, pid, jid):
+    """回排沿用手动重试的校验。旧行不合法时阻塞该行，不回滚对账。"""
+    row = conn.execute("SELECT queue_id,line FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued'",
+                       (pid, jid)).fetchone()
+    if row:
+        try:
+            _queue_hints(conn, row[0], [{"job_id": jid, "line": row[1]}], reparse=True)
+        except ColabPoolError as exc:
+            DB.update_colab_hints(conn, jid, {"invalid_resources": exc.msg, "ngpu": 1})
+
+
+def _hardware_matches(hints: Mapping[str, Any], card: Mapping[str, Any] | None, *,
+                      memory_only: bool = False) -> bool:
+    """开卡与热卡共用任务硬件要求。旧单机型提示可能是小写。"""
+    gpu = str(hints.get("gpu") or "").strip().lower()
+    cpu = _is_cpu_only_hints(hints)
+    ngpu = hints.get("ngpu")
+    if not isinstance(ngpu, (int, float)):
+        ngpu = 0 if cpu else 1
+    if hints.get("gpu_conflict") or ngpu > 1 or (gpu and (gpu in ("cpu", "none")) != (ngpu == 0)):
+        return False
+    if card is None:
+        return True
+    key = str(card.get("accel") or "CPU").strip().lower()
+    if cpu != (key == "cpu") or (gpu and not cpu and key not in gpu.split(",")):
+        return False
+    spec = COLAB_ACCEL_SPECS.get(_ACCEL_CANON.get(key, ""), {})
+    if not cpu and spec.get("type") != "GPU" and not memory_only:
+        return False
+    vram = hints.get("vram") or 0
+    if vram:
+        from ..worker.sched import need_mb
+        if need_mb(vram) > spec.get("worker_vram_mib", 0):
+            return False
+    return not hints.get("high_mem") or bool(card.get("high_mem") or spec.get("fixed_high_mem"))
+
+
+def job_targets(hints: Mapping[str, Any], allowed: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], str | None]:
+    """按任务顺位取允许档位的稳定交集，同型号的内存档保持池内相对顺序。"""
+    if hints.get("invalid_resources"):
+        return [], str(hints["invalid_resources"])
+    if not _hardware_matches(hints, None):
+        return [], "Colab 单实例最多一张卡，请检查 gpus= 与 gpu="
+    cpu = _is_cpu_only_hints(hints)
+    # v6 升级从原文提取的机型串尚未经池规格校验，沿用新任务的去重顺位和阻塞规则。
+    try:
+        gpu = normalize_job_gpu(hints["gpu"]) if hints.get("gpu") is not None else ""
+    except ColabPoolError as exc:
+        return [], exc.msg
+    candidates = list(allowed)
+    if cpu and not any(t["accel"] == "CPU" for t in allowed):
+        candidates = [{"accel": "CPU", "high_mem": False}]
+    if gpu and not cpu:
+        ranks = {name.lower(): i for i, name in enumerate(gpu.split(","))}
+        candidates = [t for t in candidates if t["accel"].lower() in ranks]
+        if not candidates:
+            return [], f"当前池未开启 {gpu}，请在池抢卡设置勾选或调整任务 gpu="
+        candidates.sort(key=lambda t: ranks[t["accel"].lower()])
+    choices = [t for t in candidates if _hardware_matches(hints, t)]
+    if choices:
+        return choices, None
+    if hints.get("vram") and not any(_hardware_matches(dict(hints, high_mem=False), t) for t in candidates):
+        return [], f"当前池候选档位无法满足显存要求 vram={hints['vram']:g}G，请检查机型或调整显存下限"
+    if hints.get("high_mem"):
+        return [], "当前池没有匹配的高内存档位，请检查抢卡设置或调整 high_mem="
+    return [], "当前池没有可用的 GPU 档位，请检查抢卡设置"
+
+
+def queued_targets(conn: sqlite3.Connection, pid: str, job_id: int, allowed: list[dict[str, Any]],
+                   *, task: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """投递与回执只复核当前一条，已移出或终结的任务不再申请。"""
+    row = conn.execute("SELECT hints_json FROM colab_jobs WHERE pool_id=? AND job_id=? AND status='queued'",
+                       (pid, job_id)).fetchone()
+    choices, reason = job_targets(_json_loads_dict(row[0]), allowed) if row else ([], "任务已离开队列")
+    if task is not None:
+        task.update(targets=choices, target_block_reason=reason)
+    return choices
+
+
+def task_targets(task: Mapping[str, Any], allowed: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """已算出的空交集不能回退到全池。"""
+    if task.get("targets") == []:
+        return []
+    return normalize_colab_targets(task.get("targets"), strict=False) or list(allowed)
+
+
+def _withdraw_unclaimed(grab, task, ts):
+    """尚未交给供给端的申请不占用并发，也不算一次试抢。"""
+    _queue_cancel_in_tx(grab, task["attempt"]["op_id"])
+    task.update(status="waiting", attempt=None, matched_target=None, last_note="抢卡范围已变更，等待重新申请",
+                try_count=max(0, int(task.get("try_count") or 0) - 1))
+    grab["next_check_at"] = ts
+
+
+def _refresh_unsubmitted_task_targets(conn: sqlite3.Connection, pid: str, grab: dict[str, Any], new_targets: list[dict[str, Any]],
+                                      ts: int) -> int:
+    """批量刷新待抢档位。尚未领取的旧申请可以撤回，已投递的保留原规格供对账。"""
+    pending = [gt for gt in grab.get("tasks") or [] if gt.get("status") in ("waiting", "paused", "tripped", "submitting")]
+    if not pending:
+        return 0
+    by_id = {jid: _json_loads_dict(raw) for jid, raw in conn.execute(
+        "SELECT job_id, hints_json FROM colab_jobs WHERE pool_id=? AND status='queued'", (pid,)
+    )}
     updated = 0
-    for gt in grab.get("tasks") or []:
-        if gt.get("status") not in ("waiting", "paused", "tripped"):
+    inflight = None
+    for gt in pending:
+        jid = gt.get("job_id")
+        choices, reason = new_targets, None
+        if jid is not None:
+            choices, reason = job_targets(by_id[jid], new_targets) if jid in by_id else ([], "任务已离开队列")
+        if gt.get("targets") == choices and gt.get("target_block_reason") == reason:
             continue
-        att = gt.get("attempt") if isinstance(gt.get("attempt"), Mapping) else None
-        if att and att.get("submit_sent") and not att.get("refused"):
+        att = _mapping_or_empty(gt.get("attempt"))
+        if gt.get("status") == "submitting":
+            if inflight is None:
+                from .. import agent as AG
+                inflight = frozenset(AG.provider_status(pid, t=ts).get("inflight_ops") or ())
+            if gt.get("cancel_requested") or _grab_already_delivered(pid, gt, inflight):
+                continue
+            _withdraw_unclaimed(grab, gt, ts)
+        elif att.get("submit_sent") and not att.get("refused"):
             continue
-        gt["targets"] = copy.deepcopy(new_targets)
-        gt["updated_at"] = ts
-        gt["rev"] = int(gt.get("rev") or 0) + 1
+        gt.update(targets=copy.deepcopy(choices), target_block_reason=reason, updated_at=ts, rev=int(gt.get("rev") or 0) + 1)
         updated += 1
     return updated
 
@@ -1203,15 +1422,16 @@ def _pool_effective_targets(
     return derived or [{"accel": "T4", "high_mem": high_mem}]
 
 
-def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[str, Any]]) -> bool:
+def _session_matches_targets(card: Mapping[str, Any], targets: Sequence[Mapping[str, Any]], *, pool=False) -> bool:
     if not targets:
-        return True
+        return False
     acc = _ACCEL_CANON.get(str(card.get("accel") or "").strip().lower())
-    hm = bool(card.get("high_mem"))
-    for t in targets:
-        if t.get("accel") == acc and (not bool(t.get("high_mem")) or hm):
-            return True
-    return False
+    if pool and acc == "CPU" and not any(t.get("accel") == "CPU" for t in targets):
+        return True
+    if not acc:
+        return False
+    key = colab_tier_key({"accel": acc, "high_mem": card.get("high_mem")})
+    return any(colab_tier_key(t) == key for t in targets)
 
 
 def unnamed_session_count(sessions: Sequence[Mapping[str, Any]]) -> int:
@@ -1282,6 +1502,17 @@ def _save_grab_in_tx(conn: sqlite3.Connection, pid: str, pstate: dict[str, Any],
             project_vm_identity(vm)
     grab["rev"] = int(grab.get("rev") or 0) + 1
     _trim_colab_grab_tasks(grab)
+    # 升级时跳过的在途行，最后一份预约解除后才能按当前队列重算。
+    released = DB.reserved_colab_job_ids(pstate.get("grab") or {}) - DB.reserved_colab_job_ids(grab)
+    if released:
+        for jid in released:
+            _reparse_queued_job(conn, pid, jid)
+        waiting = [t for t in grab["tasks"] if t.get("job_id") in released and t.get("status") == "waiting"]
+        if waiting:
+            pool = conn.execute(f"{_POOL_SELECT} WHERE pool_id=?", (pid,)).fetchone()
+            allowed = _pool_effective_targets(pool, grab)
+            for task in waiting:
+                queued_targets(conn, pid, task["job_id"], allowed, task=task)
     pstate["grab"] = grab
     _write_provider_state_in_tx(conn, pid, pstate, updated_at=now)
     DB.colab_bump_gen(conn)
@@ -1306,17 +1537,7 @@ def _notify_colab_grab(owner: str, msg: str) -> None:
         pass
 
 
-def _launching_job_ids(grab: Mapping[str, Any]) -> set[int]:
-    """返回当前所有处于 launching 启动中热卡预占的 job_id 集合。"""
-    out: set[int] = set()
-    for card in (grab.get("warm_cards") or {}).values():
-        if isinstance(card, Mapping) and card.get("state") == "launching":
-            pj = card.get("pending_job")
-            if isinstance(pj, Mapping) and isinstance(pj.get("job_id"), int):
-                out.add(int(pj["job_id"]))
-            elif isinstance(card.get("job_id"), int):
-                out.add(int(card["job_id"]))
-    return out
+_launching_job_ids = DB.launching_job_ids
 
 
 def _launching_queue_counts(grab: Mapping[str, Any]) -> dict[int, int]:

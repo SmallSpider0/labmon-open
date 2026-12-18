@@ -19,7 +19,7 @@ from ..state import load_json
 
 from .schedule import _ordered_intents, packing_history
 from .attempts import (
-    _grab_already_delivered, _enter_releasing_in_tx, _expire_stale_leases_in_tx, _job_matches_card, _queue_plan_in_conn,
+    _enter_releasing_in_tx, _expire_stale_leases_in_tx, _queue_plan_in_conn,
     _next_queued_job_in_conn, _occupied_pool_slots_in_conn, _online_pool_agent_host,
     _prefetch_board_deps_for_pool,
 )
@@ -39,7 +39,7 @@ from .model import (
     _queue_cleanup_in_tx, _queue_outbox_in_tx, _record_processed_op, _refresh_unsubmitted_task_targets,
     _save_grab_in_tx, _session_matches_targets, _update_mem_watermark, canonical_pool_id, colab_pool_owner,
     colab_tier_key, is_managed_session_name, is_pool_owned_session, next_colab_check_at,
-    normalize_colab_targets, validate_colab_grab_settings, _sessions_snapshot_trustworthy,
+    _grab_already_delivered, queued_targets, task_targets, normalize_colab_targets, validate_colab_grab_settings, _sessions_snapshot_trustworthy,
 )
 from .pools import (
     _POOL_SELECT, _ensure_pool_row_in_tx, _pool_grab, _require_member_in_tx, ensure_migrated, get_pool,
@@ -132,7 +132,7 @@ def _schedule_colab_next_check(
     has_ready = False
     cool_untils: list[float] = []
     for t in waiting:
-        t_targets = normalize_colab_targets(t.get("targets"), strict=False) or list(pool_targets)
+        t_targets = task_targets(t, pool_targets)
         next_tier, _, skip_why = _select_next_colab_tier(t_targets, grab, now)
         if next_tier is not None:
             has_ready = True
@@ -222,6 +222,11 @@ def _apply_grab_failure(
     if err_kind in ("capacity", "ineligible", "limited") and "probe_due" in att and not att.get("cap_reset"):
         # 机型和限流均未给出并发证据，保留原探测窗口，仍按各自冷却处理。
         reply.grab["next_probe_at"] = att["probe_due"]
+    pool_targets = _pool_effective_targets(row, reply.grab)
+    jid = reply.task.get("job_id")
+    if isinstance(jid, int) and err_kind not in ("timeout", "lost", "transient"):
+        # 在途期间可能调整过池或移过队列。仅在确认拒绝后替换本次申请快照。
+        queued_targets(conn, reply.pid, jid, pool_targets, task=reply.task)
     if err_kind == "session_cap":
         _handle_session_cap(conn, reply, att, ts)
     elif err_kind == "capacity":
@@ -233,9 +238,8 @@ def _apply_grab_failure(
         reply.task["last_note"] = f"档位 {tk or '目标'} 满卡/无余量（412），冷却 {cool_s} 秒后顺延/重试"
         reply.task["updated_at"] = ts
         reply.task["rev"] = int(reply.task.get("rev") or 0) + 1
-        pool_targets = _pool_effective_targets(row, reply.grab)
-        task_targets = normalize_colab_targets(reply.task.get("targets"), strict=False) or pool_targets
-        next_tier, _, _ = _select_next_colab_tier(task_targets, reply.grab, reply.now)
+        choices = task_targets(reply.task, pool_targets)
+        next_tier, _, _ = _select_next_colab_tier(choices, reply.grab, reply.now)
         _schedule_colab_next_check(
             reply.grab, pool_targets, reply.now,
             force_recalc=True,
@@ -261,15 +265,14 @@ def _apply_grab_failure(
             reply.grab.setdefault("ineligible_tiers", {})[tk] = {"at": ts, "reason": detail or "账号无该加速器订阅资格（400）"}
         att["submit_sent"] = False
         att["refused"] = True
-        pool_targets = _pool_effective_targets(row, reply.grab)
-        task_targets = normalize_colab_targets(reply.task.get("targets"), strict=False) or pool_targets
-        next_tier, _, skip_why = _select_next_colab_tier(task_targets, reply.grab, reply.now)
+        choices = task_targets(reply.task, pool_targets)
+        next_tier, _, skip_why = _select_next_colab_tier(choices, reply.grab, reply.now)
         reply.task["matched_target"] = None
         reply.task["last_reason"] = "ineligible_400"
         if reply.task.get("cancel_requested"):
             reply.task["status"] = "cancelled"
             reply.task["done_at"] = ts
-        elif skip_why == "all_ineligible":
+        elif choices and skip_why == "all_ineligible":
             reply.task["status"] = "paused"
             reply.task["last_note"] = f"全部配置档位均无订阅资格（400，最后档位 {tk}），已暂停"
         else:
@@ -492,7 +495,7 @@ def _absorb_waiting_jobs_in_tx(
         # 先试全部在跑 VM，清单并行度在每次成功追加后重算，物理并发满了也能拼。
         if history is not None and pending_lease_starts is not None and grab["pack_policy"] != "off":
             for name, vm in grab["warm_cards"].items():
-                if (vm.get("state") != "busy" or not _session_matches_targets(vm, targets)
+                if (vm.get("state") != "busy" or not _session_matches_targets(vm, targets, pool=True)
                         or not is_pool_owned_session(name, grab, pool_id=pid)):
                     continue
                 bound = reserve_packed_in_tx(conn, pid, grab, vm, now, board_jobs, history)
@@ -504,7 +507,7 @@ def _absorb_waiting_jobs_in_tx(
         for sname, card in list((grab.get("warm_cards") or {}).items()):
             if not isinstance(card, dict) or card.get("state") != "warm_idle":
                 continue
-            if not is_pool_owned_session(sname, grab, pool_id=pid) or not _session_matches_targets(card, targets):
+            if not is_pool_owned_session(sname, grab, pool_id=pid) or not _session_matches_targets(card, targets, pool=True):
                 continue
             # card 预约成功后立即进入 launching 或 start_pending；异构卡不兼容时必须 continue 继续匹配后续热卡
             qjob = _next_queued_job_in_conn(
@@ -655,7 +658,7 @@ def _tick_pool_timeouts_and_absorb_in_tx(
             "jobs_name": next_job["jobs_name"],
             "job_name": next_job["job_name"],
             "submitted_by": next_job["submitted_by"],
-            "targets": copy.deepcopy(targets),
+            "targets": next_job["targets"],
             "matched_target": None,
             "created_at": ts,
             "updated_at": ts,
@@ -681,6 +684,7 @@ class _NewPlan:
     first_only: bool = False
     cancel: list[dict[str, Any]] = field(default_factory=list)
     pause: list[dict[str, Any]] = field(default_factory=list)
+    choices: list[dict[str, Any]] = field(default_factory=list)
     choice: tuple[dict[str, Any], int, dict[str, Any], float | None, float] | None = None
 
 
@@ -714,7 +718,7 @@ def _plan_new(
             return _NewPlan(nxt, skip=True)
     if board_jobs is None:
         board_jobs = _prefetch_board_deps_for_pool(pid, now)
-    plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, include_blocked=True)
+    plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=board_jobs, now=now, include_blocked=True, targets=targets)
     by_id = {j["job_id"]: j for j in plan}
     decision = _NewPlan(nxt, first_only=not due)
     cool_untils: list[float] = []
@@ -729,9 +733,8 @@ def _plan_new(
             continue
         if job and not job["eligible"]:
             continue
-        choices = normalize_colab_targets(cand.get("targets"), strict=False) or targets
-        if job:
-            choices = [t for t in choices if _job_matches_card(job, t)]
+        # 队列移动或池配置变化后，以当前交集为准，不能信任旧意图的快照。
+        choices = job["targets"] if job else [t for t in task_targets(cand, targets) if t in targets]
         if not choices:
             continue
         tier, chosen, why = _select_next_colab_tier(choices, grab, now)
@@ -748,6 +751,7 @@ def _plan_new(
             conn, pid, max_cu, now, grab=grab, submitted_by=(job or cand).get("submitted_by") or colab_pool_owner(pid) or "",
         )
         if ok:
+            decision.choices = choices
             decision.choice = cand, tier, chosen, max_cu, reserved
             decision.next_check = now
             return decision
@@ -860,6 +864,7 @@ def _tick_pool_dispatch_new_in_tx(
     op_id = f"new-{secrets.token_hex(6)}"
     sname = _new_managed_session_name(owner)
     grab["control_gen"] = int(grab.get("control_gen") or 0) + 1
+    cand["targets"] = decision.choices
     cand["status"] = "submitting"
     cand["try_count"] = int(cand.get("try_count") or 0) + 1
     # 发起全新尝试前清理旧尝试遗留的取消/收编标记，防止永久拦截新派单
@@ -1219,6 +1224,8 @@ def handle_provider_heartbeat(
                             events=events,
                         )
                         reconciled_results.append(r_out)
+                        if r_out.get("action") == "reset_waiting":
+                            _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
                         if r_out.get("action") not in ("kept_reconcile", "ignored_stale_reconcile"):
                             rec_changed = True
                 if sw_hb or sync_changed or rec_changed:
@@ -1768,6 +1775,8 @@ def handle_provider_ack(
                                 board_jobs=board_jobs,
                                 events=events,
                             ))
+                    if any(r.get("action") == "reset_waiting" for r in reconciled):
+                        _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
                     detail = {"reconciled": reconciled, "sessions_ok": sessions_ok, "sessions_ambiguous": sessions_amb}
                     _record_processed_op(grab, op_id, "sessions", detail, ts)
                     if sw_ack or sync_changed or reconciled or op_id:
@@ -1910,7 +1919,7 @@ def adopt_manual_session(
             grab.setdefault("warm_cards", {})[sname] = card
             grab.get("recently_stopped", {}).pop(sname, None)
 
-            if _session_matches_targets(card, targets) and not grab.get("lease_frozen"):
+            if _session_matches_targets(card, targets, pool=True) and not grab.get("lease_frozen"):
                 qjob = _next_queued_job_in_conn(
                     conn, pid, grab=grab, include_inflight_grabs=False, board_jobs=board_jobs, card=card, now=now, history=history,
                 )
@@ -1966,15 +1975,9 @@ def update_colab_grab_settings(
             grab["settings_rev"] = int(grab.get("settings_rev") or 0) + 1
             _schedule_colab_next_check(grab, _pool_effective_targets(row, grab), now, force_recalc=True)
         if "targets" in body:
-            if body.get("targets") is None:
-                grab["targets"] = []
-                grab["ineligible_tiers"] = {}
-                _refresh_unsubmitted_task_targets(grab, _pool_effective_targets(row, grab), round(now))
-            else:
-                new_t = normalize_colab_targets(body.get("targets"), strict=True)
-                grab["targets"] = new_t
-                grab["ineligible_tiers"] = {}
-                _refresh_unsubmitted_task_targets(grab, new_t, round(now))
+            grab["targets"] = [] if body.get("targets") is None else normalize_colab_targets(body["targets"], strict=True)
+            grab["ineligible_tiers"] = {}
+            _refresh_unsubmitted_task_targets(conn, pid, grab, _pool_effective_targets(row, grab), round(now))
         if body.get("clear_ineligible"):
             grab["ineligible_tiers"] = {}
         unfroze = False
@@ -2032,11 +2035,13 @@ def _apply_grab_try_now_in_tx(
     if isinstance(rl_until, (int, float)) and now < float(rl_until):
         wait_s = max(1, math.ceil(float(rl_until) - now))
         raise ColabPoolError(409, f"处于 Colab 限流冷却中，请等待约 {wait_s} 秒后再试")
+    if task.get("targets") == []:
+        raise ColabPoolError(409, task.get("target_block_reason") or "当前池没有匹配档位，请检查任务要求和抢卡设置")
     task["next_retry_at"] = None
     task["last_note"] = "已由池主触发立即试抢"
     grab["next_check_at"] = ts
     # 若所有档位均处于 412 冷却，允许池主主动触发立即重探一轮
-    eff_targets = normalize_colab_targets(task.get("targets"), strict=False) or _pool_effective_targets(row, grab)
+    eff_targets = task_targets(task, _pool_effective_targets(row, grab))
     next_tier, _, skip_why = _select_next_colab_tier(eff_targets, grab, now)
     if next_tier is None and str(skip_why or "").startswith("cooling_until:"):
         grab["tier_cool"] = {}
@@ -2097,8 +2102,10 @@ def control_colab_grab_task(
         if row is None:
             raise ColabPoolError(404, f"找不到 Colab 池 {pid}")
         pstate, grab = _pool_grab(row)
+        if action == "try_now":
+            _refresh_unsubmitted_task_targets(conn, pid, grab, _pool_effective_targets(row, grab), ts)
         if action == "try_now" and not tid:
-            waiting_tasks = [x for x in grab["tasks"] if x.get("status") == "waiting"]
+            waiting_tasks = [x for x in grab["tasks"] if x.get("status") == "waiting" and x.get("targets") != []]
             plan = _queue_plan_in_conn(conn, pid, grab=grab, board_jobs=deps, now=now)
             task = next(iter(_ordered_intents(waiting_tasks, plan)), None)
         else:
