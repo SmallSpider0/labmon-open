@@ -32,7 +32,7 @@
     POST /api/admin/deploy {"bundle": git bundle 的 base64}  只在内网入口：快进 checkout 的 main（不是快进、平台操作在做时 409），改了代码的等平台操作做完后重启
     POST /api/deploy/tell {"commit", "commits"?, "files"?, "restart"?, "worker"?, "projects"?}  只在内网入口（仅主服务，#275）：部署验收通过后经 records.tell 通知未归档活跃实验会话
     POST /api/admin/tell {"project", "msg"}  管理员（admin 作用域，仅主服务，#1196）：经 records.tell 向指定活跃项目实验会话发送定向提醒并立即唤醒采集与 wait
-    POST /api/report/deployed {"before"}  只在内网入口（仅主服务，#657）：部署核对通过后把 before 之前标为已修复的问题报告推进为已部署、告诉报告人，回待处理条数
+    POST /api/report/deployed {"before"}  只在内网入口（仅主服务，#657）：服务核对通过后把 before 之前标为已修复的问题报告推进为已部署、告诉报告人，回待处理条数与未分诊摘要
     POST /api/worker/start {"host"}  双路径鉴权（#483）：管理员限内网入口 + deploy/admin 作用域，普通用户限本人名下独立外部主机（不限入口），回 {"rc", "out"}
     GET  /api/me 另带 commit、started：在跑的代码是哪个提交、何时启动
 
@@ -155,7 +155,7 @@ from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
+from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_host_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import cached_json, file_sig, snapshot, state_dir
@@ -4543,11 +4543,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_report_advance(self, act: str, body: dict, who: U.Ident) -> None:
         # 回执自动推进（#657，records.advance_reports）：fixed 由总控等待按已关闭的公开单号调（reports 作用域），
-        # deployed 由部署脚本核对通过后调（deploy 作用域、只在内网入口）；只回条数，不回报告编号
+        # deployed 由部署脚本在服务核对通过后调（deploy 作用域、只在内网入口）；仅 deployed 回未分诊摘要
         to = act.split("/")[1]
         if to == "fixed":
             issues = body.get("issues")
-            if (not isinstance(issues, list) or len(issues) > 20000
+            if (not isinstance(issues, list) or len(issues) > REPORT_FIXED_LIMIT
                     or any(type(n) is not int or not 1 <= n <= 10**7 for n in issues)):
                 raise U.Denied(400, "issues 要是正整数列表")
             res = advance_reports("fixed", by=who.name, issues=issues)
@@ -4559,8 +4559,11 @@ class Handler(BaseHTTPRequestHandler):
         n = len(res["advanced"])
         if n:
             log(f"问题报告自动推进：{n} 份 -> {to}（{who.name}）")
-        return self._json(200, {"rc": 0, "advanced": n, "pending": res["pending"], "stale": res["stale"],
-                                "out": f"[labmon] {n} 份问题报告推进为{REPORT_TRIAGE_LABELS[to]}\n"})
+        reply = {"rc": 0, "advanced": n, "pending": res["pending"], "stale": res["stale"],
+                 "out": f"[labmon] {n} 份问题报告推进为{REPORT_TRIAGE_LABELS[to]}\n"}
+        if to == "deployed":
+            reply["unhandled"] = [{"report_id": h["report_id"], "reporter": h["reporter"], "t": h["t"]} for h in res["unhandled"]]
+        return self._json(200, reply)
 
     def _api_wait(self, act: str, body: dict, who: U.Ident) -> None:
         try:
@@ -5521,7 +5524,7 @@ ROUTES = [
     _R("POST", r"/api/report", "project", own="report", handler="_api_report"),
     _R("POST", r"/api/report/triage", "reports", admin=True, handler="_api_report_triage"),            # 问题报告分诊回执：管理员的 reports 作用域（admin 令牌与页面会话兼容，#782）
     _R("POST", r"/api/report/fixed", "reports", admin=True, handler="_api_report_advance"),             # 总控等待按已关闭的公开单号把回执推进为已修复（#657）
-    _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True, handler="_api_report_advance"),   # 部署脚本核对通过后推进为已部署并告诉报告人（#657）
+    _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True, handler="_api_report_advance"),   # 部署脚本在服务核对通过后推进为已部署并告诉报告人（#657）
     _R("POST", r"/api/notify/send", "project", own="body", handler="_api_notify_send"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
     _R("POST", r"/api/ephemeral/push", "project", own="body", handler="_api_ephemeral_push"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("POST", r"/api/ephemeral/register", ("project", U.ACCOUNT), own="body", handler="_api_ephemeral_register"),  # 临时 Agent 统一 worker 实例注册与受限令牌颁发（#690 C4 / #739）

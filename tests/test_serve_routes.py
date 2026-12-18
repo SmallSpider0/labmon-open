@@ -583,7 +583,7 @@ class ServeApiMatrixTest(MediumTest):
             mock.patch.object(S.QCTL, "retry_jobs", return_value={"retried": ["j1"], "retry_seq": 1, "state_id": "test-state", "all_failed": False}),
             mock.patch.object(S, "report", return_value="R-001"),
             mock.patch.object(S, "triage_report", return_value={"status": "triaged"}),
-            mock.patch.object(S, "advance_reports", return_value={"advanced": [], "pending": 0, "stale": 0}),
+            mock.patch.object(S, "advance_reports", return_value={"advanced": [], "pending": 0, "stale": 0, "unhandled": []}),
             mock.patch.object(S.WT, "wait", return_value={"rc": 0, "events": []}),
             mock.patch.object(S.A, "check", return_value={"rc": 0, "out": ""}),
             mock.patch.object(S.A, "worker", return_value={"rc": 0, "out": ""}),

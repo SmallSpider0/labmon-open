@@ -54,6 +54,7 @@ class _AdvanceResult(TypedDict):
     advanced: list[str]
     pending: int
     stale: int
+    unhandled: list[_ReportHeader]
 
 
 def _copy_event(e: _Event) -> _Event:
@@ -172,7 +173,9 @@ REPORT_PENDING_LABEL = "待处理"
 REPORT_TRIAGE_STATUSES = tuple(k for k, _, _ in REPORT_TRIAGE)
 REPORT_TRIAGE_LABELS = {k: lab for k, lab, _ in REPORT_TRIAGE}
 REPORT_FIXED_FROM = ("accepted", "duplicate")   # 关联单号关闭后推进为已修复的来源状态（带单号的重复报告跟着原单走）
+REPORT_TRIAGE_GRACE_S = 15 * 60                 # 部署核对与等待重催共用的分诊宽限期
 REPORT_STALE_S = 2 * 86400                      # 无回执超过这么久算积压（部署结论里报给总控）
+REPORT_FIXED_LIMIT = 20000                      # 巡检查询与看板单批接收的公开单号上限
 REPORT_BATCH = 200                              # 一次最多标几份（labmon report triage 一次给多个编号）
 _REPORT_LOCK = threading.Lock()
 
@@ -252,7 +255,7 @@ def advance_reports(to: str, *, by: str, issues: Iterable[int | str] | None = No
       （总控等待经 POST /api/report/fixed；匹配只在看板里做，调用方拿不到报告编号）；
     - to="deployed"：最新回执是 fixed、且标为已修复的时刻不晚于 before（部署脚本拉代码前的服务端时刻）的推进为已部署，
       再告诉报告人：报告带的项目还登记着就经 tell 让实验会话的 labmon wait 报一次（每项目一条），并推给报告人本人（每人一条，project_alert 类别）。
-    返回 {"advanced": [报告编号…], "pending": 无回执几份, "stale": 其中超过 REPORT_STALE_S 的几份}。"""
+    返回推进编号、未分诊报告头及其总数和超过 REPORT_STALE_S 的份数。"""
     from . import lease as LS
     if to not in ("fixed", "deployed"):
         raise ValueError("只能自动推进为 fixed 或 deployed")
@@ -272,8 +275,8 @@ def advance_reports(to: str, *, by: str, issues: Iterable[int | str] | None = No
         log_events([_triage_event(rid, o.get("reporter"), to, by, note, latest[rid].get("issue")) for rid, o in origs.items()], now)
     if to == "deployed" and origs:
         _tell_deployed(origs, latest)
-    pend = [h["t"] for h in report_headers() if h["report_id"] not in latest]
-    return {"advanced": list(origs), "pending": len(pend), "stale": sum(now - x > REPORT_STALE_S for x in pend)}
+    pend = [h for h in report_headers() if h["status"] == ""]
+    return {"advanced": list(origs), "pending": len(pend), "stale": sum(now - h["t"] > REPORT_STALE_S for h in pend), "unhandled": pend}
 
 
 def _tell_deployed(origs: dict[str, _Event], latest: dict[str, _Event]) -> None:

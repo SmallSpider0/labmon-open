@@ -123,14 +123,22 @@ class CallTest(_Base):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
             M.main(["report", "triage", "R-abc", "accepted", "--issue", "0"])
         self.assertEqual(e.exception.code, 2)
-        # 未设 LABMON_TOKEN 时，labmon report triage 优先使用 admin.token
+        # 未显式指定令牌时，两条命令都优先用 reports.token，缺失时仅 triage 回退到管理员令牌。
         (self.d / "client.token").write_text("user-tok\n")
         (self.d / "admin.token").write_text("admin-tok\n")
-        base2, hits2 = self.fake([(200, {"rc": 0, "out": "已更新处置"})])
-        self.servers(base2)
-        with mock.patch.dict(os.environ, {"LABMON_TOKEN": ""}), contextlib.redirect_stdout(io.StringIO()):
+
+        def check_tokens(triage_token, list_token):
+            base2, hits2 = self.fake([(200, {"rc": 0, "out": "已更新处置"}), (200, {"reports": []})])
+            self.servers(base2)
             self.assertEqual(M.main(["report", "triage", "R-abc", "duplicate", "--note", "重复"]), 0)
-        self.assertEqual(hits2[0][2]["Authorization"], "Bearer admin-tok")
+            self.assertEqual(M.main(["report", "--list"]), 0)
+            self.assertEqual(hits2[0][2]["Authorization"], f"Bearer {triage_token}")
+            self.assertEqual(hits2[1][2]["Authorization"], f"Bearer {list_token}")
+
+        with mock.patch.dict(os.environ, {"LABMON_TOKEN": ""}), contextlib.redirect_stdout(io.StringIO()):
+            check_tokens("watcher-token", "watcher-token")
+            watcher.unlink()
+            check_tokens("admin-tok", "user-tok")
 
     def test_report_list_exit_codes_split_auth_from_network(self):
         """labmon report --list：令牌不认（401）、作用域不够（403）、令牌文件读不了退出码 4；连不上、备用看板退出码 3（#658）。"""
@@ -173,6 +181,23 @@ class CallTest(_Base):
             M.main(["report", "triage", "R-a", "R-b", "fixd"])           # 状态写错照样被 choices 拦下
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             M.main(["report", "fixed", "0"])
+
+    def test_report_token_discovery(self):
+        self.servers("http://127.0.0.1:8765")
+        (self.d / "reports.token").write_text("reports-test")
+        admin = self.d / "admin.token"
+        admin.write_text("expired")
+        client._save_admin_meta(admin, time.time() - 60)
+        explicit = self.d / "other.token"
+        explicit.write_text("explicit")
+        with mock.patch.object(client, "_once", return_value=(200, {"rc": 0}, {})) as send, contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, {"LABMON_TOKEN": ""}):
+                self.assertEqual(M.main(["report", "triage", "R-a", "closed"]), 0)
+                self.assertEqual(M.main(["report", "--list"]), 0)
+            self.assertEqual(M.main(["report", "triage", "R-b", "closed"]), 0)
+            self.assertEqual(M.main(["report", "--list", "--token-file", str(explicit)]), 0)
+        self.assertEqual([call.args[4]["Authorization"] for call in send.call_args_list],
+                         ["Bearer reports-test", "Bearer reports-test", "Bearer t0k", "Bearer explicit"])
 
     def test_report_triage_token_file(self):
         """#782：labmon report triage --token-file 使用专用 reports 令牌，不受过期 admin.token 拦截，403 不误导提示 login --admin。"""

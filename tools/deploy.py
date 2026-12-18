@@ -59,7 +59,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import tomllib  # noqa: E402
 from labmon import client, config, service, state  # noqa: E402
-from labmon.records import REPORT_STALE_S  # noqa: E402
+from labmon.records import REPORT_STALE_S, REPORT_TRIAGE_GRACE_S  # noqa: E402
 from labmon import deploy as D  # noqa: E402
 
 ARTIFACTS = {"docs/workflow.html": "流程总览", "docs/intro.html": "项目介绍页"}      # 改了要核对 HTML 文档（AGENTS.md 的这两节有链接）
@@ -792,10 +792,8 @@ def notify_sessions(commit: str, commits: list[str], files: list[str], *,
     return False, d.get("error") or f"HTTP {code or '连不上'}"
 
 
-def reports_deployed(before: float) -> str:
-    """核对全部通过后经 POST /api/report/deployed 把 before 之前标为已修复的问题报告推进为已部署、告诉报告人（#657）；
-    回结论里的一行（推进了几份、还有几份待处理及其中超过 REPORT_STALE_S 的，给总控看积压）；都没有也写一行，总控分得清“没有积压”与“没调接口”（#686）。
-    失败只写一行，不改变部署结论。"""
+def reports_deployed(before: float, allow_pending: bool) -> tuple[bool, str]:
+    """推进已修复报告并核对未分诊时长。接口失败沿用原有告警，不改变部署结论。"""
     try:
         code, body = http("POST", "/api/report/deployed", timeout=30, body={"before": round(before, 3)})
         d = json.loads(body) if body else {}
@@ -804,13 +802,28 @@ def reports_deployed(before: float) -> str:
     if code != 200:
         msg = d.get("error") or f"HTTP {code or '连不上'}"
         say(f"警告：推进问题报告失败（不影响部署）：{msg}")
-        return f"问题报告：推进为已部署失败（不影响部署）：{msg}"
+        return True, f"问题报告：推进为已部署失败（不影响部署）：{msg}"
     n, pend, stale = d.get("advanced") or 0, d.get("pending") or 0, d.get("stale") or 0
-    return ("问题报告：" + (f"{n} 份推进为已部署并已告诉报告人" if n else "没有要推进为已部署的")
-            + f"；待处理 {pend} 份" + (f"（超过 {REPORT_STALE_S // 86400} 天 {stale} 份，总控补写处置回执）" if stale else ""))
+    summary = ("问题报告：" + (f"{n} 份推进为已部署并已告诉报告人" if n else "没有要推进为已部署的")
+               + f"；待处理 {pend} 份" + (f"（超过 {REPORT_STALE_S // 86400} 天 {stale} 份，总控补写处置回执）" if stale else ""))
+    now = clock()
+    overdue, recent = [], []
+    for h in d.get("unhandled", []):
+        age = max(0, now - h["t"])
+        group = overdue if age > REPORT_TRIAGE_GRACE_S else recent
+        group.append(f"{h['report_id']}（挂起 {int(age // 60)} 分钟）")
+    if recent:
+        summary += "；宽限期内未分诊：" + "、".join(recent)
+    if overdue:
+        summary += "；超时未分诊：" + "、".join(overdue)
+        if not allow_pending:
+            return False, "✗ " + summary + "；请先执行 labmon report triage 处置后重新核对"
+        summary += "；已用 --allow-pending-reports 放行"
+    return True, summary
 
 
-def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | None = None) -> tuple[int, list[str]]:
+def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | None = None,
+           allow_pending_reports: bool = False) -> tuple[int, list[str]]:
     out: list[str] = []
     checks: list[tuple[bool | None, str]] = []
     # 0. 前提
@@ -911,6 +924,14 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
     if todo:
         out.append("要你手做：" + "；".join(todo))
     fail = [t for ok, t in checks if ok is False]
+    report_blocked = False
+    if not fail:
+        say("推进问题报告")
+        ok, summary = reports_deployed(pulled, allow_pending_reports)
+        out.append(summary)
+        if not ok:
+            report_blocked = True
+            fail.append(summary)
     tell_note = ""
     if not fail and notify and u["commits"] and D.should_notify(files):
         say("通知活跃实验会话")
@@ -920,10 +941,8 @@ def deploy(wait_min: float, *, notify: bool = True, tell_projects: list[str] | N
         else:
             say(f"警告：通知实验会话失败（不影响部署）：{msg}")
             tell_note = f"（通知会话失败，不影响部署：{msg}）"
-    if not fail:
-        say("推进问题报告")
-        out.append(reports_deployed(pulled))
-    out.append(f"结论：核对全部通过{tell_note}。" if not fail else f"结论：{len(fail)} 项核对没过，不报完成：查原因或回退。")
+    action = "补回执后重新核对" if report_blocked else "查原因或回退"
+    out.append(f"结论：核对全部通过{tell_note}。" if not fail else f"结论：{len(fail)} 项核对没过，不报完成：{action}。")
     return (1 if fail else 0), head(u["old"], u["new"], u["commits"], MAX_LINES - len(out)) + out
 
 
@@ -947,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wait", type=float, default=30, help="平台操作在做时最多等几分钟（缺省 30）")
     ap.add_argument("--to", help=f"远端模式：常驻机看板的内网入口地址（缺省取 {REMOTE_FILE} 的 url；都没有就是本机模式）")
     ap.add_argument("--ca", help="远端模式：内网入口证书的 CA（缺省取 deploy.toml 的 ca）")
+    ap.add_argument("--allow-pending-reports", action="store_true", help="允许未分诊报告超过宽限期，仍列出编号和时长")
     ap.add_argument("--no-notify", action="store_true", help="部署验收通过后不通知活跃实验会话")
     ap.add_argument("--tell", action="append", metavar="PROJECT", help="仅通知指定活跃项目（可多次传入或用逗号分隔）")
     a = ap.parse_args(argv)
@@ -954,7 +974,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         conf = {} if a.to else remote_conf()
         TARGET.update(url=a.to or conf.get("url"), ca=a.ca or conf.get("ca"))
-        rc, out = deploy(a.wait, notify=not a.no_notify, tell_projects=tell_projects)
+        rc, out = deploy(a.wait, notify=not a.no_notify, tell_projects=tell_projects, allow_pending_reports=a.allow_pending_reports)
     except Stop as e:
         rc, out = 2, [f"没部署：{e}"]
     print("\n".join(out), flush=True)
