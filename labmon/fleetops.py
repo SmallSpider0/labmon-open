@@ -1216,6 +1216,10 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
         nonlocal reserved
         if st.get("active") and _live(st):
             raise TransientBusyError("正在操作，等它做完")
+        from . import hostmaint
+        locked = hostmaint.held()
+        if locked and any(i in locked or C.fleet_host_id(sl.get(i)) in locked for i in ids):
+            raise TransientBusyError("主机已安排维护")
         if DP.restarting():  # 与 deploy._claim 在同一个 op.json 文件锁内判定
             raise TransientBusyError("看板服务马上要重启（刚部署了新代码），等它起来再做")
         now = UT.now()
@@ -4716,6 +4720,8 @@ def pool_draining_hosts(pid: str | None, *, renew_st: dict | None = None,
             if shid in hid_aliases:
                 hid_aliases[shid].add(str(s["id"]))
     out = []
+    from . import hostmaint
+    bset.update(hostmaint.held(draining=True))
     for ph_s, aliases in hid_aliases.items():
         rr = res_map.get(ph_s)
         if (aliases & bset) or (isinstance(rr, dict) and rr.get("mode") == "drain" and rr.get("state") != "held"):
@@ -5360,7 +5366,7 @@ def _renew_grace_stop(candidate: _Candidate, sid: str, hid: str, label: str, now
                 # 发优雅停前必先确认已锁 drain，防任务退出后瞬间放行新任务；锁 drain 失败直接中止不发优雅停
                 cur_ovrs = st_obj.get("overrides") or []
                 locked_gs_now = False
-                if not any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs):
+                if not any(isinstance(o, dict) and o.get("kind") == "drain" and o.get("target") is None for o in cur_ovrs):
                     ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now, expected=rst)
                     if not ok_dr:
                         log(f"续租优雅停 {label}：下发 drain 锁失败，本轮暂不发优雅停")
@@ -5409,7 +5415,7 @@ def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: s
     if is_scm and (pid is not None or ovr_fn is not None or start_fn is None):
         e_host = hosts_by_id.get(hid) or {}
         cur_ovrs = (e_host.get("status") or {}).get("overrides") or []
-        has_drain_ovr = any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs)
+        has_drain_ovr = any(isinstance(o, dict) and o.get("kind") == "drain" and o.get("target") is None for o in cur_ovrs)
         cur_res = (rst.get("res") or {}).get(hid) or {}
         if not has_drain_ovr or cur_res.get("mode") != "drain":
             dr_reason = "deadline_reached" if left <= drain_s else "idle_fast"

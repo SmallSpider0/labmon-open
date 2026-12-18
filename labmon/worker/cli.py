@@ -593,6 +593,10 @@ def _override_cmd(a, p, ap):
                 print("这台上 %s 的%s不是你下的（管理员下的，或没记是谁）：刷新后再试，或找管理员"
                       % (target or "", {"pause": "暂停", "focus": "优先"}.get(kind, "指令")), file=sys.stderr)
                 return 2
+            if (a.args[0] == "add" and _C.maintenance_override({"kind": kind, "target": target})
+                    and any(_C.maintenance_override(o) and o["target"] != target for o in cur)):
+                print("已有其他维护指令", file=sys.stderr)
+                return 2
             # 同种同目标的换成新的；“只停一次”（once）与这台单独下的各管各的：全局的 pause --now 不替掉这台已有的暂停（Codex 审查）
             ovr = [o for o in cur
                    if not (o["kind"] == kind and o.get("target") == target and (a.args[0] == "rm" or bool(o.get("once")) == a.once))]

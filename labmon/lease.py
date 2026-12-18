@@ -145,7 +145,7 @@ def set_marker(on: bool, why: str) -> None:
     me = ident()
     with _LOCK:
         st = _load()
-        st.update(primary=on, role="primary" if on else "standby", t=round(util.now()))
+        st.update(primary=on, observed=None, role="primary" if on else "standby", t=round(util.now()))
         save_json(_file(), st)
     log_events([{"kind": "server", "msg": f"这台看板服务（{me}）{'记为主' if on else '记为备用'}：{why}"}])
 
@@ -158,6 +158,14 @@ def known() -> bool:
 def primary() -> bool:
     """门：这台此刻是不是主。没跑过租约（server.json 还没有角色）按主算：升级后的第一轮之前、测试与命令行照旧。"""
     return _load().get("role", "primary") == "primary"
+
+
+def recent_primary(t: float) -> bool:
+    """无人值守操作须有本轮仲裁，单独设置本地角色不能授权出票。"""
+    st = _load()
+    return bool(st.get("role") == "primary" and st.get("id") and 0 <= t - (st.get("observed") or 0) < TTL / 2
+                and all(not r.get("bad") and r.get("holder") == st["id"] and 0 <= t - r["at"] < TTL / 2
+                        and 0 <= r["now"] - r["renew"] < r["ttl"] / 2 for r in (st.get("homes") or {}).values()))
 
 
 def flag() -> bool | None:
@@ -326,7 +334,7 @@ def decide(readings: Mapping[str, Sequence[LeaseReading | None]], hs: list[str],
         else:                                       # 有的读不到、读到的都是自己的：照本机标记
             on = st.get("primary", True)
         role: _Role = "primary" if on else "standby"
-        st.update(id=me, primary=on, role=role, t=round(t), homes=seen, since=st.get("since") if was == role else round(t))
+        st.update(id=me, primary=on, role=role, observed=t if on and got == len(hs) else None, t=round(t), homes=seen, since=st.get("since") if was == role else round(t))
         save_json(_file(), st)
     if was != role and (was or role == "standby"):     # 第一次跑租约就是主（升级后、新装）不算一件事
         v = view(t)

@@ -2824,6 +2824,8 @@ def _reader(q: dict, hosts: list[dict]) -> str | None:
 @_hosts_edit
 def set_returned(hid: str, when: str | None) -> Path:
     """在用户级主机清单里给主机写上（when 为 None 时去掉）returned = "…"，只改这一行，其余原样保留。"""
+    from . import hostmaint
+    hostmaint.ensure_free(hid)
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
@@ -2833,7 +2835,7 @@ def set_returned(hid: str, when: str | None) -> Path:
         if when is not None:
             at = next(i for i, l in enumerate(block) if re.match(r"\s*id\s*=", l)) + 1
             block.insert(at, f'returned = "{when}"   # 已归还：不再连接（labmon host restore {hid} 恢复）\n')
-        return _write_checked(p, "".join(lines[:s + 1] + block + lines[end:]), f"{hid} 标为已归还" if when is not None else f"{hid} 恢复使用")
+        return _write_checked(p, "".join(lines[:s + 1] + block + lines[end:]), f"{hid} 标为已归还" if when is not None else f"{hid} 恢复使用", check=_check_hosts_toml)
     raise ConfigError(f"{p} 里没有主机 {hid}（只能标记用户级主机清单里的主机）")
 
 
@@ -3052,6 +3054,9 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
         if bid != hid:
             continue
         body = lines[s + 1:end]
+        if {"owner", "ssh", "port", "transport", "worker_home", "returned", "borrow_until", "id"} & updates.keys():
+            from . import hostmaint
+            hostmaint.ensure_free(hid)
         if {"users", "weight_pool", "member_weights"} & updates.keys():
             old = next(h for h in _read_toml(p)["hosts"] if h.get("id") == hid)
             updates = _sharing_update(old, updates)
@@ -3065,6 +3070,8 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
 @_hosts_edit
 def remove_host(hid: str, why: str) -> Path:
     """从用户级主机清单删掉指定 [[hosts]] 块（连同其上方紧邻空行），过 _check_hosts_toml 后原子写入。"""
+    from . import hostmaint
+    hostmaint.ensure_free(hid)
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
@@ -3134,6 +3141,9 @@ def set_fleet_keys(keys: dict, why: str | None = None, sid: str | None = None, h
     （如保活守护的开关 guard、借用），host 给了就改这台自用主机的 [[hosts]] 块（如约定归还）；只动这几行，why 进记录。"""
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
+    if host and keys.get("borrow_until"):
+        from . import hostmaint
+        hostmaint.ensure_free(host)
     b = [x for x in _blocks(lines, "[[fleet.servers]]") if x[2] == sid] if sid else \
         [x for x in _blocks(lines, "[[hosts]]") if x[2] == host] if host else _blocks(lines, "[fleet]")
     if not b:
