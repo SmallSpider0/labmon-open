@@ -35,7 +35,7 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                      
 
 | 类别 | 共享盘（默认无盘标签：集群机 / 共有算力池） | 本机盘（标签 `本机盘`：独立 SSH / Agent / 个人机） | 临时盘（标签 `临时盘`：Colab 等临时实例） |
 |---|---|---|---|
-| 代码、队列与长期产物 | `projects/<项目>/`（配 `user_root_prefix` 时落 `<个人根>/projects/<项目>/`，不挂个人根目录） | `<data_root>/projects/<项目>/`（多人机隔离在 `users/<账号>/projects/<项目>/`；私有本机开 `allow_outside_root` 可原地直跑且状态日志外置） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
+| 代码、队列与长期产物 | `projects/<项目>/`（以 `project init` 输出为准，不从主机工作根拼路径，不挂个人根目录） | `<data_root>/projects/<项目>/`（多人机隔离在 `users/<账号>/projects/<项目>/`；私有本机开 `allow_outside_root` 可原地直跑且状态日志外置） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
 | 共用环境、数据集、权重 | 公共 `envs/`、`datasets/`、`weights/`（按下方安全落盘规范共用/新增） | `<data_root>/{envs,datasets,weights}`（同下方安全落盘规范） | Drive 共享层 `{datasets,weights,envs}`，用前拷到热盘 `/content/work/`（详见 [colab.md](colab.md)） |
 | 跨任务可重算缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，下游必写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，本机持久） | `/content/work/` 热盘（随实例销毁） |
 | 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随实例销毁） |

@@ -20,5 +20,5 @@ archive/<日期>/      归档记录
   - 已有子目录只读共用，禁止原地修改、覆盖或删除；如遇 OS 层被锁只读再联系管理员；
   - **`datasets/`、`weights/`（可搬移静态资源）**：查重确认尚无副本时，先写入同级临时目录（如 `<名称>.tmp`），校验完整后再以目标已存在即拒绝、绝不嵌套的方式同盘原子改名——Linux 用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp`（遇冲突即失败并保留 `.tmp` 待排查/清理，绝不覆盖已有目录；macOS 无 `-T` 时先确认目标不存在再改名，绝不嵌套移入已有目录）；
   - **`envs/`（含绝对安装前缀的 Python/conda 环境）**：**禁止**先建在 `.tmp` 后直接改名（shebang 与绝对前缀会失效）；查重后先原子占位 `mkdir envs/<名称>`（已存在立刻报错退出，绝不覆盖已有目录），直接在该**最终路径**创建并安装（如 `python3 -m venv envs/<名称>`），完成后验证关键入口可用（如 `<env>/bin/python -m pip --version` 与核心包导入）；中途失败须 `rm -rf envs/<名称>` 清理（使用 `conda-pack` 等打包迁移时，解压至最终路径后执行 `conda-unpack` 并验证）。
-- 新项目：`labmon project init <主机> <项目>` 建立 `projects/<项目>/{code,queues,runs}`（多人共用的公共固定独立主机对普通用户自动建在 `users/<账号>/projects/<项目>/` 下，管理员不受限）并列出现有共用的环境、数据集与权重。
+- 新项目：`labmon project init <主机> <项目>` 建立 `projects/<项目>/{code,queues,runs}`（公共固定机默认在 `users/<账号>/projects/<项目>/` 下创建，管理员也用本人目录）并列出现有共用的环境、数据集与权重。
 - labmon 绝不自动删除 `projects/` 下的运行产物与日志；请定期经 `labmon disk` 查看余量并人工清理旧目录。

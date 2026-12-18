@@ -564,7 +564,7 @@ def _pool_row(p: dict, full: dict, snap_hosts: dict, who: U.Ident | None) -> dic
     return {
         "id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
         "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"],
-        "data_root": _pool_data_root(p, full), "user_root": QCTL.user_root_prefix_for(who, pool_cfg=p)[0],
+        "data_root": _pool_data_root(p, full), "user_root": QCTL.user_root_prefix_for(who, preview=True, pool_cfg=p, enforce=False, host_map=full)[0],
         "online_hosts": online_cnt,
         "state_text": p_state,
         "gpus_text": _gpus_summary(all_gpus) if all_gpus else "-",
@@ -926,8 +926,7 @@ def _worker_pool_fit(pcfg: dict, rest: list[str], project: str | None, lst: bool
     fit_fence: dict = {}
     if len(rest) == 2:
         QCTL.check_queue_path(rest[0], rest[1])
-        QCTL.check_user_root_fence(who, rest[0], pcfg)
-        uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=pcfg)
+        uf, uf_child = QCTL.check_user_root_fence(who, rest[0], pcfg, jobs=rest[1])
         if uf:
             fit_fence = {"user_fence": uf, "user_fence_child": uf_child}
     rc, out = 3, ""
@@ -1020,10 +1019,9 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
                 t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
                 t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared")
             QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
-        QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project, require_child=(sub == "add"))
-        uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid, project=project)
+        uf, uf_child = QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project, jobs=rest[1], home=rm_home, require_child=(sub == "add"))
         if uf:
-            add_fence = {"user_fence": uf, "user_fence_child": bool(uf_child or sub == "add")}
+            add_fence = {"user_fence": uf, "user_fence_child": uf_child}
     return add_fence, add_pool, add_host_cfg
 
 

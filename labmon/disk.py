@@ -142,15 +142,15 @@ PUBLIC_RES_DIRS = ("envs", "datasets", "weights")      # 共享盘公共资源�
 DEFAULT_WORKER_HOME_DIR = "labmon"                     # 共享盘根下默认 worker_home 一级目录名
 
 
-def _worker_home_top_dir(worker_home: str | None, root: str | None, *, allow_nested: bool = False) -> str | None:
-    """提取 worker_home 在共享盘 root 下的首级目录名：
+def shared_top_dir(path: str | None, root: str | None, *, allow_nested: bool = False) -> str | None:
+    """提取路径在共享盘 root 下的首级目录名：
     - allow_nested=False（缺省，供 default_public_dirs 使用）：仅匹配直接位于根下一级的 <root>/<dir>，
       排除 <root>/<person>/labmon 等个人子目录，避免误把个人目录归为公共；
     - allow_nested=True（供 _worker_home_dirs 脱敏使用）：同时匹配多级路径 <root>/<dir>/... 对应的共享盘一级根，
       防止 worker_home 置于公共目录子路径（如 <root>/weights/sys_wk）下时泄露内部路径或 top。"""
-    if not isinstance(worker_home, str) or not isinstance(root, str):
+    if not isinstance(path, str) or not isinstance(root, str):
         return None
-    wh = worker_home.strip().rstrip("/")
+    wh = path.strip().rstrip("/")
     rt = root.strip().rstrip("/")
     if not wh or not rt or not wh.startswith(rt + "/"):
         return None
@@ -168,6 +168,19 @@ def _worker_home_top_dir(worker_home: str | None, root: str | None, *, allow_nes
 def _mount_roots(shared: object) -> list[str]:
     values = shared if isinstance(shared, (list, tuple)) else [shared]
     return [s.strip().rstrip("/") for s in values if isinstance(s, str) and s.strip()]
+
+
+def shared_root_for(h: DB.JsonRow, path: str | None = None) -> str | None:
+    """取包含指定路径的共享挂载点。未指定路径时先匹配 data_root，再用首个公共挂载点。"""
+    cfg = h
+    if "status" in h and "shared" not in h:
+        cfg = next((c for c in all_hosts() if c["id"] == h.get("id")), h)
+    if not _is_shared_host(h if "status" in h else None, cfg):
+        return None
+    roots = [WP.norm_path(r) for r in _mount_roots(cfg.get("shared")) if WP.is_abs_path(r)]
+    target = path if path is not None else h.get("data_root")
+    return max((r for r in roots if WP.path_under(target, r)), key=len,
+               default=roots[0] if roots and path is None else None)
 
 
 def _shared_roots_and_worker_homes(root: str | None = None,
@@ -242,10 +255,10 @@ def default_public_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None 
     for wh, h_roots in wh_items:
         match_roots = [fixed_root] if fixed_root else (h_roots or roots)
         for r in match_roots:
-            _add(_worker_home_top_dir(wh, r, allow_nested=False))
+            _add(shared_top_dir(wh, r, allow_nested=False))
     for wh in pool_whs:
         for r in roots:
-            _add(_worker_home_top_dir(wh, r, allow_nested=False))
+            _add(shared_top_dir(wh, r, allow_nested=False))
     return tuple(dirs)
 
 
@@ -264,12 +277,12 @@ def _worker_home_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None = 
     for wh, h_roots in wh_items:
         match_roots = [fixed_root] if fixed_root else (h_roots or roots)
         for r in match_roots:
-            seg = _worker_home_top_dir(wh, r, allow_nested=True)
+            seg = shared_top_dir(wh, r, allow_nested=True)
             if seg:
                 out.add(seg.casefold())
     for wh in pool_whs:
         for r in roots:
-            seg = _worker_home_top_dir(wh, r, allow_nested=True)
+            seg = shared_top_dir(wh, r, allow_nested=True)
             if seg:
                 out.add(seg.casefold())
     if isinstance(snap_wh_dirs, (list, tuple, set)):
@@ -474,17 +487,10 @@ def settings() -> DiskSettings:
     return {"owners": s.get("owners") or {}, "limits": s.get("limits") or {}}
 
 
-def person_disk_dir(user: str, person: str | None = None, *, snap: DB.JsonRow | None = None) -> str:
-    """解析账号在共享盘上对应的一级目录名（供 user_root_prefix 的 {disk_dir} 占位符使用，不新增扫盘或 SSH）：
-    - 候选来源：① owners.json 中归属等于 person（若有）或 user（不分大小写）的一级目录名；
-      ② 全局快照 disk.owners 中非公共且 name 匹配 person（或 user，不分大小写）条目的 dirs；
-      过滤掉空串、.、.. 与含 /、\\、\\x00 的非法段。
-    - 优先级：候选中与 user.lower() 同名优先 → 其次与 person.lower() 同名 → 否则按字母序取第一个有效候选；
-      若均无，回退返回 user.lower()。"""
-    u_low = (user or "").strip().lower()
-    p_clean = person.strip() if isinstance(person, str) else ""
-    p_low = p_clean.lower()
-    want_owners = {x for x in (p_low, u_low) if x}
+def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
+                     person: str | None, *, top: str | None = None) -> tuple[dict[str, Literal["self", "other"]], str | None]:
+    """按归属索引的口径区分本人和他人的一级目录。显式改归优先于旧快照。"""
+    from .users import people_of
 
     def _valid_seg(seg: object) -> str | None:
         if not isinstance(seg, str):
@@ -494,74 +500,88 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: DB.JsonRow | 
             return None
         return s
 
-    cands: list[str] = []
-    seen: set[str] = set()
-
-    def _add(seg: object) -> None:
-        s = _valid_seg(seg)
-        if s and s not in seen:
-            seen.add(s)
-            cands.append(s)
-
     cur_snap = snapshot() if snap is None else snap
     dk = (cur_snap or {}).get("disk") if isinstance(cur_snap, dict) else None
-    pub_raw = dk.get("public_dirs") if isinstance(dk, dict) and isinstance(dk.get("public_dirs"), (list, tuple)) else None
-    pub_cf = {str(d).casefold() for d in (pub_raw or default_public_dirs(dk.get("root") if isinstance(dk, dict) else None))}
-    if isinstance(dk, dict) and isinstance(dk.get("names"), (list, tuple)):
-        known_names = {n.strip() for n in dk["names"] if isinstance(n, str) and n.strip()}
-    else:
-        try:
-            known_names = set(_names(F.conf()))
-        except Exception:
-            known_names = set()
+    if root and dk and dk.get("root") and WP.path_key(root) != WP.path_key(dk["root"]):
+        dk = None
+    disk = dk if isinstance(dk, dict) else {}
+    pub_cf = {d.casefold() for d in default_public_dirs(root or disk.get("root"))}
+    people = people_of()
+    known_names = set(_names(F.conf()))
+    known_names.update(fp.strip() for fp, _ in people.values() if fp)
+    if person:
+        known_names.add(person.strip())
+    names = sorted(known_names)
+    accounts = {account.casefold() for account in people}
+    accounts.add(user.strip().casefold())
+    known_cf = {n.casefold() for n in names}
+    allow_user = _allow_user_owner(user, person, known_cf, people_map=people)
+    owners_map = {key.strip(): own.strip() for key, own in settings()["owners"].items()
+                  if _valid_seg(key) and isinstance(own, str) and own.strip()}
 
-    try:
-        owners_map = settings().get("owners") or {}
-    except Exception:
-        owners_map = {}
-    explicit_owners: dict[str, str] = {}
-    for top, own in owners_map.items():
-        if not (isinstance(top, str) and isinstance(own, str) and own.strip()):
+    # 快照只提供候选目录。保留仅在快照中记录的异名映射，已撤销的显式归属不再使用。
+    explicit = set(owners_map)
+    segments = explicit.copy()
+    previous = disk.get("owners_set") or {}
+    for entry in disk.get("owners") or ():
+        if not isinstance(entry, dict):
             continue
-        ts = _valid_seg(top)
-        os_val = own.strip()
-        if ts:
-            explicit_owners[ts] = os_val
-            if _is_split_public(ts, os_val, pub_cf, known_names):
+        name = entry.get("name")
+        for d in entry.get("dirs") or ():
+            seg = _valid_seg(d)
+            if not seg or (top and seg != top):
                 continue
-            if os_val != PUBLIC and os_val.lower() in want_owners:
-                _add(ts)
+            segments.add(seg)
+            key = seg.casefold()
+            if (key not in pub_cf and key not in accounts and key not in known_cf and seg not in previous
+                    and isinstance(name, str) and name.strip() and name != PUBLIC and not entry.get("public")
+                    and name.casefold() != key):
+                owners_map.setdefault(seg, name.strip())
 
-    for entry in (dk.get("owners") or []) if isinstance(dk, dict) else []:
-        if not isinstance(entry, dict) or entry.get("public"):
-            continue
-        ename = entry.get("name")
-        if isinstance(ename, str) and ename.strip().lower() in want_owners:
-            is_non_person = entry.get("person") is False
-            for d in entry.get("dirs") or []:
-                ds = _valid_seg(d)
-                if not ds:
-                    continue
-                cur_own = explicit_owners.get(ds)
-                if _is_split_public(ds, cur_own, pub_cf, known_names):
-                    continue
-                # 若 owners.json 已将该目录显式重新分配给他人或公共目录，忽略尚未刷新的旧快照条目
-                if cur_own is not None and (cur_own == PUBLIC or cur_own.lower() not in want_owners):
-                    continue
-                # 默认公共目录未被 owners.json 显式归给本人（或条目本身是非人拆出目录）时，绝不作为成员目录
-                if ds.casefold() in pub_cf and (cur_own is None or is_non_person):
-                    continue
-                _add(ds)
+    def relation(seg: str) -> Literal["self", "other"] | None:
+        name = owner_of(seg, owners_map, names, pub_cf)
+        if name == PUBLIC or _is_split_public(seg, owners_map.get(seg), pub_cf, known_names):
+            return None
+        personal = name.casefold() in known_cf
+        if _match_owner_kind(name, (seg,), is_person=personal, person=person, user=user, allow_user=allow_user,
+                             explicit_owners=owners_map, known_names=known_names, pub_cf=pub_cf):
+            return "self"
+        if personal or name.casefold() in accounts or seg in owners_map:
+            return "other"
+        return None
 
-    if not cands:
-        return u_low
-    for target in (u_low, p_low):
-        if not target:
-            continue
-        hit = next((c for c in cands if c.lower() == target), None)
-        if hit is not None:
-            return hit
-    return sorted(cands)[0]
+    out: dict[str, Literal["self", "other"]] = {}
+    for candidate in [top] if top else sorted(segments):
+        kind = relation(candidate)
+        if kind:
+            out[candidate] = kind
+    if not top:
+        # 同一来源内按账号、人员、目录名排序，不依赖扫描顺序。
+        own = [seg for seg, kind in out.items() if kind == "self"]
+        if own:
+            account = user.strip().lower()
+            bound = (person or "").strip().lower()
+            return out, min(own, key=lambda seg: (seg not in explicit, seg.lower() != account, seg.lower() != bound, seg))
+        for raw in (user, person):
+            fallback = _valid_seg(raw)
+            if fallback and relation(fallback.lower()) == "self":
+                return out, fallback.lower()
+    return out, None
+
+
+def disk_dir_relation(path: str, root: str, user: str, person: str | None) -> Literal["self", "other"] | None:
+    """只认共享根下的一级目录。公共、拆出及未认领目录不算他人的个人目录。"""
+    top = shared_top_dir(path, root, allow_nested=True)
+    if not top:
+        return None
+    owners, _ = _disk_dir_owners(None, root, user, person, top=top)
+    return owners.get(top)
+
+
+def person_disk_dir(user: str, person: str | None = None, *, snap: DB.JsonRow | None = None, root: str | None = None) -> str | None:
+    """仅推荐新建目录，依次考虑显式归属、快照和可用的账号或人员名。"""
+    _, default = _disk_dir_owners(snap, root, user, person)
+    return default
 
 
 def set_owner(top: str, owner: str | None) -> DiskSettings:

@@ -657,6 +657,7 @@ class MemberSharedProjectStorageTest(_DiskFixture, MediumTest):
         v1, _ = DK.update(hosts, t0, {"servers": [], "disk": {}})
         st1 = DK.project_storage("demo", {"generated": t0, "disk": v1, "hosts": hosts, "regs": []})
         self.assertEqual((st1["roots"], st1["b"]), ([], 0))
+        self.assertEqual(DK.person_disk_dir("alice", "BOB", snap={"disk": v1}, root="/r"), "bob")
         ix_both = {"root": "/r", "host": "h1", "t": t0 + 60, "listed": t0 + 60, "split": ["/r/alice/projects", "/r/bob/projects"],
                    "units": {"/r/alice/projects/demo/runs": _unit(90, t0 + 60), "/r/bob/projects/demo/runs": _unit(20, t0 + 60)}}
         DK.absorb("2\n" + json.dumps(ix_both), t0 + 60)
@@ -665,6 +666,10 @@ class MemberSharedProjectStorageTest(_DiskFixture, MediumTest):
         self.assertEqual(st2["roots"], ["/r/bob/projects/demo"])
         self.assertEqual(round(st2["b"] / GIB), 20)
         self.assertNotIn("/r/alice", json.dumps(st2, ensure_ascii=False))
+        with mock.patch.object(DK, "snapshot", return_value={"disk": v2}):
+            self.assertEqual(DK.person_disk_dir("alice", "BOB", root="/r"), "bob")
+            self.assertEqual(DK.disk_dir_relation("/r/alice/projects/demo", "/r", "alice", "BOB"), "other")
+            self.assertEqual(DK.disk_dir_relation("/r/bob/projects/demo", "/r", "alice", "BOB"), "self")
 
     def test_index_discovers_explicit_owner_override_on_default_public_dir(self):
         """P2 #2 回归：owners.json 将默认公共目录 envs 显式覆盖给 BOB 时，仅靠扫描索引即可发现 /r/envs/projects/bob_p。"""

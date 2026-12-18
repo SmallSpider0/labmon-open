@@ -17,7 +17,6 @@ import contextlib
 import io
 import json
 import os
-import shutil
 import tempfile
 import time
 import unittest
@@ -161,6 +160,168 @@ exclusive = true
 
 
 class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
+    def test_shared_root_defaults_match_pool_options_and_snapshot(self):
+        from labmon import overview as OV
+        h = next(x for x in CF.all_hosts() if x["id"] == "h3")
+        entry = OV._host_entry(h, None, None, False, None, self.st, time.time())
+        opts = {x["id"]: x for x in PO.manage_data(snap={"hosts": [entry]}, who=self.boss)["hosts"]}
+        self.assertEqual(opts["h3"]["shared_root"], str(self.shared))
+        self.assertIsNone(opts["solo"]["shared_root"])
+        DK.set_owner("admin", "boss")
+        for hc in (h, entry):
+            self.assertEqual(DK.shared_root_for(hc), str(self.shared))
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.check_user_root_fence(self.alice, str(self.shared / "admin/projects/x"), host_cfg=hc)
+            self.assertEqual(cm.exception.code, 403)
+        with mock.patch.object(PO, "domain_hosts", return_value=[h]):
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.check_user_root_fence(self.alice, str(self.shared / "empty/p"), hid="domain", project="pa")
+            self.assertEqual(cm.exception.code, 403)
+            QCTL.check_user_root_fence(self.alice, str(self.shared / "alice/projects/pa"), hid="domain", project="pa")
+
+    def test_bare_shared_root_owner_overrides_and_public_directories(self):
+        root = str(self.shared)
+        hc = CF.host_defaults({"id": "unpooled", "data_root": root, "shared": [root]})
+        DK.set_owner("lab", "someone")
+        DK.set_owner("self", "ALICE")
+        DK.set_owner("public", DK.PUBLIC)
+        DK.set_owner("weights", "weights")
+        for rel in ("lab/projects/p", "lab/tmp"):
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.check_user_root_fence(self.alice, str(self.shared / rel), host_cfg=hc)
+            self.assertEqual(cm.exception.code, 403)
+            self.assertIn(f"{root}/self/projects/", cm.exception.msg)
+        with self.assertRaises(QCTL.QueueError):
+            QCTL.check_user_root_fence(self.alice, root, host_cfg=hc, jobs="lab/pa/q.txt")
+        for rel in ("self/projects/p", "projects/p", "public/p", "lab2/p", "weights/p", "datasets/p"):
+            QCTL.check_user_root_fence(self.alice, str(self.shared / rel), host_cfg=hc)
+        self.assertIsNone(QCTL.user_root_prefix_for(self.alice, host_cfg=hc, enforce=False)[0])
+        hc["user_root_prefix"] = root + "/team/{user_lower}/projects"
+        self.assertEqual(QCTL.user_root_prefix_for(self.boss, host_cfg=hc, enforce=False)[0], root + "/team/boss/projects")
+        self.assertIsNone(QCTL.user_root_prefix_for(self.boss, host_cfg=hc)[0])
+        self.assertEqual(QCTL.projects_dir(root + "/team/boss/projects"), root + "/team/boss/projects")
+
+    def test_account_and_binding_before_and_after_scan(self):
+        add_account("boss", "admin")
+        add_account("bob", "user", person="Dave")
+        add_account("ALICE", "user", person="Carol")
+        root = str(self.shared)
+        hc = CF.host_defaults({"id": "bare", "data_root": root, "shared": [root]})
+        t = 1_800_030_000
+        paths = [str(self.shared / name / "projects/p") for name in ("bob", "dave")]
+        ix = {"root": root, "host": "h1", "t": t, "listed": t, "df": {"total": 1000, "free": 600, "used": 400, "t": t},
+              "units": {path: {"t": t, "b": 1, "n": 1} for path in paths}}
+        DK.absorb(f"{t}\n{json.dumps(ix)}", t)
+        refreshed, _ = DK.update([], t=t, cfg={"servers": []})
+        self.assertEqual({d for o in refreshed["owners"] for d in o["dirs"]}, {"bob", "dave"})
+        for disk in ({}, refreshed):
+            with mock.patch.object(DK, "snapshot", return_value={"disk": disk}):
+                self.assertEqual(DK.person_disk_dir("bob", "Dave", root=root), "bob")
+                for path in paths:
+                    with self.subTest(path=path, scanned=bool(disk)):
+                        with self.assertRaises(QCTL.QueueError) as denied:
+                            QCTL.check_user_root_fence(self.alice, path, host_cfg=hc)
+                        self.assertEqual(denied.exception.code, 403)
+                        self.assertEqual(DK.disk_dir_relation(path, root, "ALICE", "Carol"), "other")
+                        self.assertEqual(DK.disk_dir_relation(path, root, "bob", "Dave"), "self")
+                        QCTL.check_user_root_fence(self.bob, path, host_cfg=hc)
+
+    def test_disk_fence_accepts_all_own_dirs_across_scans(self):
+        add_account("boss", "admin")
+        add_account("bob", "user", person="Dave")
+        add_account("amy", "user")
+        amy = U.Ident("amy", "user", U.ROLE_SCOPES["user"], "token", "k_amy")
+        DK.set_owner("weights", DK.PUBLIC)
+        root = "/disk"
+        hc = CF.host_defaults({"id": "bare", "data_root": "/disk/admin", "shared": [root]})
+        for dirs, default in (([], "bob"), (["dave"], "dave"), (["bob", "dave"], "bob"), (["dave", "bob"], "bob")):
+            disk = {"root": root, "owners": [{"name": d, "dirs": [d]} for d in dirs]}
+            with mock.patch.object(DK, "snapshot", return_value={"disk": disk}):
+                self.assertEqual(DK.person_disk_dir("bob", "Dave", root=root), default)
+                for suffix in (None, "", "/sub"):
+                    pool = {"id": "p", "user_root_prefix": root + "/{disk_dir}" + suffix if suffix is not None else ""}
+                    for name in ("bob", "dave"):
+                        with self.subTest(dirs=dirs, suffix=suffix, name=name):
+                            base = root + "/" + name
+                            pref = base + (suffix or "")
+                            path = pref + "/projects/p"
+                            self.assertEqual(QCTL.check_user_root_fence(self.bob, path, pool, host_cfg=hc,
+                                                                       require_child=True), (pref, True))
+                            self.assertEqual(QCTL.check_user_root_fence(self.bob, pref, pool, host_cfg=hc), (pref, False))
+                            denied = [(amy, path), (self.bob, pref),
+                                      (self.bob, "/disk/weights" + (suffix or "") + "/p"),
+                                      (self.bob, "/disk/unclaimed" + (suffix or "") + "/p"),
+                                      (self.bob, "/else/" + name + (suffix or "") + "/p")]
+                            if suffix:
+                                denied.extend([(self.bob, base), (self.bob, base + "/sub2/p")])
+                            for who, target in denied:
+                                with self.assertRaises(QCTL.QueueError, msg=target) as err:
+                                    QCTL.check_user_root_fence(who, target, pool, host_cfg=hc, require_child=True)
+                                self.assertEqual(err.exception.code, 403)
+        DK.set_owner("workspace", "Dave")
+        self.assertEqual(DK.person_disk_dir("bob", "Dave", snap={"disk": disk}, root=root), "workspace")
+
+    def test_live_owner_overrides_and_removal_before_refresh(self):
+        add_account("boss", "admin")
+        add_account("bob", "user", person="Dave")
+        root = str(self.shared)
+        path = str(self.shared / "bob/projects/p")
+        stale = {"owners_set": {"bob": "boss"}, "owners": [{"name": "boss", "person": True, "dirs": ["bob"]}]}
+        for disk in ({}, stale):
+            with self.subTest(scanned=bool(disk)), mock.patch.object(DK, "snapshot", return_value={"disk": disk}):
+                DK.set_owner("bob", "boss")
+                self.assertEqual(DK.disk_dir_relation(path, root, "bob", "Dave"), "other")
+                self.assertEqual(DK.person_disk_dir("bob", "Dave", root=root), "dave")
+                DK.set_owner("bob", None)
+                self.assertEqual(DK.disk_dir_relation(path, root, "bob", "Dave"), "self")
+                self.assertEqual(DK.person_disk_dir("bob", "Dave", root=root), "bob")
+
+    def test_unbound_collision_before_and_after_scan(self):
+        add_account("boss", "admin", person="ALICE")
+        add_account("ALICE", "user", person="Carol")
+        with U._edit() as data:
+            data["users"]["ALICE"]["fleet_person"] = None
+        root = str(self.shared)
+        path = str(self.shared / "alice/projects/p")
+        hc = CF.host_defaults({"id": "bare", "data_root": root, "shared": [root]})
+        t = 1_800_030_000
+        ix = {"root": root, "host": "h1", "t": t, "listed": t, "df": {"total": 1000, "free": 600, "used": 400, "t": t},
+              "units": {path: {"t": t, "b": 1, "n": 1}}}
+        DK.absorb(f"{t}\n{json.dumps(ix)}", t)
+        refreshed, _ = DK.update([], t=t, cfg={"servers": []})
+        self.assertTrue(any(o["name"] == "ALICE" and "alice" in o["dirs"] for o in refreshed["owners"]))
+        DK.set_owner("other", "Other")
+        stale = {"names": [], "owners": [{"name": "alice", "person": False, "dirs": ["alice"]}]}
+        for binding, disk in (("ALICE", {"names": []}), (None, {"names": []}), (None, stale), (None, refreshed)):
+            with U._edit() as data:
+                data["users"]["boss"]["fleet_person"] = binding
+            with self.subTest(binding=binding, scanned="owners" in disk), mock.patch.object(DK, "snapshot", return_value={"disk": disk}):
+                self.assertEqual(DK.disk_dir_relation(path, root, "alice", None), "other")
+                self.assertIsNone(DK.person_disk_dir("alice", root=root))
+                info = {p["host_id"]: p["user_root"] for p in U.me(self.alice, "lan")["pool_info"]}
+                self.assertIsNone(info["pool:a100"])
+                with self.assertRaises(QCTL.QueueError) as denied:
+                    QCTL.check_user_root_fence(self.alice, path, host_cfg=hc)
+                self.assertEqual(denied.exception.code, 403)
+                with mock.patch.object(W, "ssh") as ssh, self.assertRaisesRegex(QCTL.QueueError, "绑定人员"):
+                    W.project_init("pool:a100", "p", who=self.alice)
+                ssh.assert_not_called()
+        with U._edit() as data:
+            data["users"]["ALICE"]["fleet_person"] = "Carol"
+        with mock.patch.object(DK, "snapshot", return_value={"disk": refreshed}):
+            self.assertEqual(DK.person_disk_dir("alice", "Carol", root=root), "carol")
+            QCTL.check_user_root_fence(self.alice, str(self.shared / "carol/projects/p"), pool_cfg=CF.pools()["a100"])
+
+    def test_init_refuses_template_inside_another_person_before_ssh(self):
+        DK.set_owner("admin", "boss")
+        self.hf.write_text(self.hf.read_text().replace('/{disk_dir}', '/admin/{user_lower}'))
+        with mock.patch.object(W, "ssh") as ssh:
+            with self.assertRaises(QCTL.QueueError) as cm:
+                W.project_init("pool:a100", "demo", who=self.alice)
+            self.assertEqual(cm.exception.code, 403)
+            self.assertIn(f"{self.shared}/alice/projects/", cm.exception.msg)
+            ssh.assert_not_called()
+
     # ---------- 1. resolve_pool(..., who=who) 与权限不泄露 ----------
     def test_resolve_pool_scoped_by_user_and_no_leak(self):
         # bob 在全站 4 池中仅属 h800 与 empty；若把 empty 去掉则 bob 仅属 1 池 h800，裸 pool 自动解析为 h800
@@ -259,13 +420,13 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
         self.assertEqual(set(by_pid), {"a100", "h800"})
         self.assertEqual(by_pid["a100"]["data_root"], str(self.shared / "admin"))
         self.assertEqual(by_pid["a100"]["user_root"], str(self.shared / "alice_work"))
-        self.assertIsNone(by_pid["h800"]["user_root"])
+        self.assertEqual(by_pid["h800"]["user_root"], str(self.shared / "alice_work"))
         self.assertEqual(by_pid["h800"]["data_root"], str(self.shared / "admin"))
 
         with self.opener.open(_req(base, "GET", "/api/hosts", tok_boss)) as resp:
             r_boss = json.loads(resp.read())
         adm_a100 = next(p for p in r_boss["pools"] if p["id"] == "a100")
-        self.assertIsNone(adm_a100["user_root"])
+        self.assertEqual(adm_a100["user_root"], str(self.shared / "boss"))
         self.assertEqual(adm_a100["data_root"], str(self.shared / "admin"))
 
         # CLI labmon host list 输出包含「你的项目目录」与「共享盘目录」
@@ -275,7 +436,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
         self.assertEqual(rc, 0)
         cli_out = buf.getvalue()
         self.assertIn(f"你的项目目录：{self.shared / 'alice_work'}", cli_out)
-        self.assertIn(f"共享盘目录：{self.shared / 'admin'}/projects/", cli_out)
+        self.assertNotIn(f"共享盘目录：{self.shared / 'admin'}/projects/", cli_out)
         self.assertIn("上传代码可经池内任一在线主机或入口机 SSH 写入", cli_out)
 
     # ---------- 4. 普通用户 pause --now 与 --host pool[:<id>] ----------
@@ -678,14 +839,82 @@ users = ["carol"]
 class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
     REQUIRES = frozenset({"bash", "posix"})
 
+    def test_init_and_new_account_collides_with_another_person(self):
+        add_account("boss", "admin", person="ALICE")
+        add_account("ALICE", "user", person="BOB")
+        DK.set_owner("alice", "ALICE")
+        DK.set_owner("bob", "BOB")
+        self._check_pool_init_and_new("pool:a100", "bob", "alice")
+
+    def test_pool_implicit_disk_dir_init_and_new(self):
+        add_account("boss", "admin")
+        add_account("ALICE", "user", person="SCY")
+        DK.set_owner("my_work", "SCY")
+        self._check_pool_init_and_new("pool:h800", "my_work", "admin")
+
+    def _check_pool_init_and_new(self, pool, own_dir, other_dir):
+        from labmon.worker import ops as WOPS
+        PJ.put_config("pa", 'id = "pa"\n', owner="ALICE")
+        real_ssh = W.ssh
+        with mock.patch.object(W, "ssh", side_effect=lambda h, *a, **kw: real_ssh({**h, "ssh": None}, *a, **kw)):
+            rc, out = W.project_init(pool, "pa", who=self.alice)
+        self.assertEqual(rc, 0, out)
+        own = self.shared / own_dir
+        self.assertTrue((own / "projects/pa").is_dir(), out)
+        self.assertFalse((self.shared / other_dir / "projects").exists())
+        self.assertEqual((self.shared / "admin/README.md").read_text(), "KEEP_SHARED_README\n")
+        info = {p["host_id"]: p["user_root"] for p in U.me(self.alice, "lan")["pool_info"]}
+        self.assertEqual(info[pool], str(own))
+
+        def local_op(h, cmd, stdin=""):
+            req = json.loads(stdin)
+            self.assertEqual(req["spec"]["user_fence"], str(own))
+            return 0, json.dumps(WOPS.run_op(req["op"], req["spec"]))
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            res = QCTL.new_queue(self.alice, "pa", pool, "a.txt", snap={"regs": []}, ssh_fn=local_op,
+                                 worker_fn=lambda *a, **kw: {"rc": 0})
+        self.assertEqual(res["root"], str(own / "projects/pa"))
+        self.assertTrue((own / "projects/pa/a.txt").exists())
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.alice, "pa", pool, "other.txt", root=str(self.shared / other_dir / "projects/pa"),
+                           snap={"regs": []}, ssh_fn=local_op)
+        self.assertEqual(cm.exception.code, 403)
+
+    def test_admin_queue_default_and_explicit_maintenance(self):
+        DK.set_owner("admin", "first")
+        PJ.put_config("demo", 'id = "demo"\n', owner="boss")
+        original = self.shared / "admin/projects/demo"
+        with mock.patch.object(QCTL, "_run_remote", return_value={}) as run:
+            for root, expected in ((None, self.shared / "boss/projects/demo"), (str(original), original)):
+                res = QCTL.new_queue(self.boss, "demo", "pool:h800", "jobs.txt", root=root,
+                                     snap={"regs": []}, worker_fn=lambda *a, **kw: {"rc": 0})
+                self.assertEqual(res["root"], str(expected))
+                self.assertIsNone(run.call_args.args[3]["user_fence"])
+        DK.set_owner("boss", "first")
+        with mock.patch.object(W, "ssh") as ssh, self.assertRaises(QCTL.QueueError) as conflict:
+            W.project_init("pool:h800", "demo", who=self.boss)
+        self.assertEqual(conflict.exception.code, 409)
+        ssh.assert_not_called()
+
+    def test_multi_admin_init_and_bare_shared_root(self):
+        if reason := check_requires(("git",)):
+            self.skipTest(reason)
+        DK.set_owner("admin", "boss")
+        other = U.Ident("SECOND", "admin", U.ROLE_SCOPES["admin"], "token", "k")
+        real_ssh = W.ssh
+        with mock.patch.object(W, "ssh", side_effect=lambda h, *a, **kw: real_ssh({**h, "ssh": None}, *a, **kw)):
+            for who, directory in ((self.boss, "admin"), (other, "second")):
+                rc, out = W.project_init("pool:h800", "demo", who=who)
+                self.assertEqual(rc, 0, out)
+                self.assertTrue((self.shared / directory / "projects/demo").is_dir(), out)
+            self.hf.write_text(self.hf.read_text().replace(str(self.shared / "admin"), str(self.shared)))
+            rc, out = W.project_init("pool:h800", "bare", who=self.alice)
+            self.assertEqual(rc, 0, out)
+            self.assertTrue((self.shared / "projects/bare").is_dir(), out)
+
     # ---------- 2. project_init pool[:<id>] + 围栏 + SSH 255 回退 + HTTP 路由 ----------
     def test_project_init_pool_fence_fallback_and_http(self):
-        # 管理员初始化会通过 workerctl.committed 读取已提交的共享盘说明。
-        reason = check_requires(("git",))
-        if reason:
-            self.skipTest(reason)
-        if not shutil.which("git"):
-            self.skipTest("读取项目说明需要 Git")
         ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
         # 让 h1 离线、h2 在线健康，验证优先选 h2；以及 h2 返 255 时回退 h1
         ST.save_json(ST.state_dir() / "snapshot.json", {
@@ -732,12 +961,13 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self._check_init_http(real_ssh)
 
     def _check_admin_and_shared_roots(self, real_ssh):
-        # 管理员初始化 pool:a100 -> 不受围栏限制，建到 <data_root>/projects/adm_p 并更新 README.md
+        # 管理员也默认用本人目录，不更新机主的 README.md
         with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
             rc_a, out_a = W.project_init("pool:a100", "adm_p", who=self.boss)
         self.assertEqual(rc_a, 0, out_a)
-        self.assertTrue((self.shared / "admin" / "projects" / "adm_p").is_dir())
-        self.assertIn(f"{self.shared / 'admin'}/projects/adm_p/", out_a)
+        self.assertTrue((self.shared / "boss" / "projects" / "adm_p").is_dir())
+        self.assertIn(f"{self.shared / 'boss'}/projects/adm_p/", out_a)
+        self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
         self.assertIn("共享盘同池各机互通", out_a)
 
         # 共享盘根（shared[0]）配齐公共资源目录 envs/weights 后，普通用户与管理员的 project_init 均优先展示公共根目录而非管理员个人 data_root
@@ -787,7 +1017,13 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
             with self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool", "name": "bob_p"})) as resp:
                 d_ok = json.loads(resp.read())
         self.assertEqual(d_ok["rc"], 0, d_ok)
-        self.assertIn("bob_p", d_ok["out"])
+        self.assertIn(f"{self.shared}/bob/projects/bob_p/", d_ok["out"])
+        DK.set_owner("bob", "other")
+        with mock.patch.object(W, "ssh") as ssh, self.assertRaises(urllib.error.HTTPError) as conflict:
+            self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool", "name": "new"}))
+        self.assertEqual(conflict.exception.code, 403)
+        self.assertIn("请联系管理员核对目录归属和绑定人员", json.loads(conflict.exception.read())["error"])
+        ssh.assert_not_called()
 
     def test_standalone_placeholders(self):
         reason = check_requires(("python",))

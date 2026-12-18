@@ -1507,7 +1507,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <p class="prose">把清单交给 <code>pool</code> 或 <code>pool:&lt;id&gt;</code>，由池内主机逐行认领。独占池只接受池入口，开放池也允许直投单机。单条多卡任务只在一台物理机运行，不跨机拼卡。</p>
     <details><summary>入池、排空和异常如何处理？</summary><div class="in">
       <ul>
-        <li>同盘常驻主机才能入池，一台最多加入一个池。内网管理员可登记常驻，移出池且空闲后可「撤回常驻」。</li>
+        <li>同盘常驻主机最多加入一个池。内网管理员可登记常驻，移出池且空闲后可「撤回常驻」。上传代码请用 <code>project init</code> 给出的本人项目目录。</li>
         <li>池内不能指定物理卡号或成组起跑。独占任务只预约一台适合的主机等它腾空，其余主机继续接任务。</li>
         <li>认领主机失联满 10 分钟会冻结任务。核对结果后，重跑用 <code>labmon queue retry --force</code>，无需重跑用 <code>labmon queue rm --force</code> 作废并移除。</li>
       </ul>
@@ -1539,7 +1539,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="532" y="96">回执异常先查清单，勿重发</text>
           <text class="m" x="532" y="116">收回冻结行 retry --force</text>
           <text class="m" x="532" y="136">移除冻结行：rm --force</text>
-          <text class="s" x="16" y="186">按主机算的负载与租期只算本机认领在跑的；同共享盘借来的主机按借用项目一起认领</text>
+          <text class="s" x="16" y="186">清单放在本人项目目录，池内主机共享登记。负载和租期只算本机在跑的任务，借用机按借用项目认领。</text>
         </svg>
       </div>
       <figcaption>图中清单最多同时跑两行，两台各领一行就已满额。预计落机仅供参考，真正开跑时才确定由谁执行。</figcaption>

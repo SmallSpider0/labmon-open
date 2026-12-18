@@ -2624,6 +2624,15 @@ function poolFillForm(st, p) {
   st.origHosts = new Set(hs);
   st.origAdv = {auto_renew: st.form.auto_renew, user_root_prefix: st.form.user_root_prefix};
 }
+function poolSuggestPrefix(st) {
+  if (!st.isNew || st.prefixEdited) return;
+  const f = st.form;
+  const candidates = (st.opts?.hosts || []).filter(h => f.hosts.size ? f.hosts.has(h.id) : h.eligible && !h.pool_id);
+  const roots = new Set(candidates.map(h => h.shared_root));
+  const root = roots.size === 1 && candidates[0]?.shared_root;
+  f.user_root_prefix = root ? root + "/{disk_dir}" : "";
+  st.origAdv.user_root_prefix = f.user_root_prefix;
+}
 function poolSelectedGpus(st) {
   const optMap = new Map((st.opts?.hosts || []).map(h => [h.id, h]));
   const snapMap = new Map((D.hosts || []).map(h => [h.id, h]));
@@ -2696,6 +2705,7 @@ async function poolLoadOpts(st, quiet = false) {
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     if (PM !== st || st.visit !== visit) return;
     st.opts = j;
+    poolSuggestPrefix(st);
     if (!st.isNew && !st.dirty) {
       const p = (j.pools || []).find(x => x.id === st.id);
       if (p) poolFillForm(st, p);
@@ -2728,7 +2738,7 @@ function poolValidation(st) {
 function poolAdvSummary(f) {
   const arTxt = f.auto_renew === true ? "显式开启" : f.auto_renew === false ? "显式关闭" : "跟随全局";
   const urp = (f.user_root_prefix || "").trim();
-  return `自动续租：${arTxt} · 目录围栏：${urp || "不限制"}`;
+  return `自动续租：${arTxt} · 目录围栏：${urp || "按共享盘归属"}`;
 }
 // 成员权重行尾胶囊（份额占比 + [−] ×w [+] 步进/直输），poolDrawer 与公共固定独立机 extHostDrawer 共用唯一实现（#1260）
 function memberWeightCapHtml(r, {totW = 0, gpus = 0, editW = null, can = true, busy = false, dataAttr = "data-pl", winAttr = "data-plwin"} = {}) {
@@ -2796,10 +2806,10 @@ function poolDrawer(id) {
         </div>
         <div style="margin-top:10px">
           <label>成员项目目录范围（多人池推荐）
-            <input class="ain" data-plf="user_root_prefix" value="${esc(f.user_root_prefix)}" placeholder="如 /root/data1/{user}、{person} 或 {disk_dir}（留空不限制）" autocomplete="off"${dis}>
+            <input class="ain" data-plf="user_root_prefix" value="${esc(f.user_root_prefix)}" placeholder="如 /root/data1/{disk_dir}" autocomplete="off"${dis}>
           </label>
-          <div class="sm mut" style="margin-top:5px">仅限制普通用户经本池提交任务的项目目录前缀（管理员不受限），与池共享调度目录互不冲突；支持 <code>{user}</code>（账号名）、<code>{user_lower}</code>、<code>{person}</code>（组内人员名）与 <code>{disk_dir}</code>（共享盘个人目录）按成员各自隔离。</div>
-          <div class="rn-state" id="plurpwarn" style="margin-top:6px${(f.allMembers || f.members.size > 0) && !urpVal ? "" : ";display:none"}">推荐多人共享盘算力池配置成员项目目录范围（如 <code>/root/data1/{user}</code>、<code>{person}</code> 或 <code>{disk_dir}</code>）；留空时普通成员可向共享盘他人未登记目录提交路径（单人或无需隔离可留空）。</div>
+          <div class="sm mut" style="margin-top:5px">新项目按 <code>{disk_dir}</code>（个人目录）、<code>{user}</code>（账号）、<code>{user_lower}</code>（小写账号）或 <code>{person}</code>（人员名）建在各自目录。管理员可指定其他路径。</div>
+          <div class="rn-state" id="plurpwarn" style="margin-top:6px${(f.allMembers || f.members.size > 0) && !urpVal ? "" : ";display:none"}">推荐多人共享盘算力池配置 <code>{disk_dir}</code>。留空时，主机工作根在共享盘子目录的池仍按人隔离。普通成员不能使用已归他人的目录。</div>
         </div>
       </div>
     </details>`;
@@ -2974,6 +2984,7 @@ function poolInput(t, how) {
   const k = t.dataset.plf, f = PM.form;
   PM.err = null;
   if (k === "id" || k === "label" || k === "user_root_prefix") {
+    if (k === "user_root_prefix") PM.prefixEdited = true;
     f[k] = t.value; PM.dirty = true;
     if (how === "input") {
       PENDING = true;
@@ -2989,6 +3000,7 @@ function poolInput(t, how) {
   } else if (k === "host") {
     const v = t.dataset.v;
     t.checked ? f.hosts.add(v) : f.hosts.delete(v);
+    poolSuggestPrefix(PM);
     PM.dirty = true;
   } else if (k === "allMembers") {
     f.allMembers = t.checked;

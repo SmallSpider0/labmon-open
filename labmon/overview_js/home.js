@@ -1007,7 +1007,7 @@ function homeOnboardCard({noHost, poolAllReturned, colabPoolN = 0, colabInvN = 0
     if (poolInfos.length) {
       bits.push("已分配共有池：" + poolInfos.map(p => {
         const nm = p.label && p.label !== p.host_id ? `${esc(p.label)}（<code>${esc(p.host_id)}</code>）` : `<code>${esc(p.host_id)}</code>`;
-        return p.user_root ? `${nm}，目录围栏 <code>${esc(p.user_root)}</code>` : nm;
+        return p.user_root ? `${nm}，个人目录 <code>${esc(p.user_root)}</code>` : nm;
       }).join("；"));
     }
     if (colabPoolN > 0) bits.push(`可用 Colab 池 ${colabPoolN} 个`);
