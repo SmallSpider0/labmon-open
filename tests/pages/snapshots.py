@@ -17,6 +17,7 @@ import copy
 import time
 
 from labmon import caps as CP
+from labmon.colab_pool.model import COLAB_ACCEL_SPECS
 from labmon.config import STALE_PAD_S, STALE_RUNS, cfg_spec, host_defaults, host_kind, host_platform, host_share, host_shared_users, host_transport, is_standalone, member_owner, stale_limit
 from labmon.fleet import local_writes
 from labmon import hostcheck as HC
@@ -3260,6 +3261,7 @@ def overview_colab():
     d["_colab_host"] = {
         "colab:boss": {
             "ok": True, "pool_id": "colab:boss", "is_owner": True,
+            "accel_specs": copy.deepcopy(COLAB_ACCEL_SPECS),
             "provider": {"online": True, "reconciled": True, "configured": True, "last_seen": NOW - 12},
             "targets": [{"accel": "A100", "high_mem": True}, {"accel": "L4", "high_mem": False}],
             "grab": {

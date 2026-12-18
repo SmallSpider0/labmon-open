@@ -726,7 +726,28 @@ def _sync_pstate_drive_views(pstate: dict[str, Any], members: Sequence[str]) -> 
             dr_copy["pool_summary"] = drive_sum
         ps["drive"] = dr_copy
     return ps, drive_sum
-VALID_COLAB_ACCELS: tuple[str, ...] = ("A100", "H100", "G4", "L4", "T4", "CPU", "v5e1", "v6e1")
+
+
+def _accel_spec(kind: str, vram_gb: float, ram_gb: int | None, cu_label: str, cu_level: int, *,
+                high_ram_gb: int | None = None, fixed_high_mem: bool = False, **details: Any) -> dict[str, Any]:
+    """参考消耗只供选档比较，不参与计费。未知的内存档不推算容量。"""
+    return dict(type=kind, vram_gb=vram_gb, ram_gb=ram_gb, high_ram_gb=high_ram_gb,
+                cu_label=cu_label, cu_level=cu_level, supports_high_mem=not fixed_high_mem,
+                fixed_high_mem=fixed_high_mem, **details)
+
+
+COLAB_ACCEL_SPECS = {
+    "T4": _accel_spec("GPU", 16, 13, "~1.1–1.8 CU/h", 1, high_ram_gb=51),
+    "L4": _accel_spec("GPU", 24, 53, "~1.7–3.0 CU/h", 2, fixed_high_mem=True),
+    "A100": _accel_spec("GPU", 40, 84, "~5.4–11.8 CU/h", 3, high_ram_gb=167, vram_label="40/80 GB"),
+    "G4": _accel_spec("GPU", 96, 177, "~8.7+ CU/h", 3, model="RTX PRO 6000"),
+    "H100": _accel_spec("GPU", 80, 230, "~18+ CU/h", 4),
+    "CPU": _accel_spec("CPU", 0, 13, "较低", 1, high_ram_gb=51),
+    "v5e1": _accel_spec("TPU", 16, 47, "~4.5 CU/h", 2, fixed_high_mem=True),
+    "v6e1": _accel_spec("TPU", 32, None, "—", 0, fixed_high_mem=True),
+}
+VALID_COLAB_ACCELS = tuple(COLAB_ACCEL_SPECS)
+SINGLE_SHAPE_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if not spec["supports_high_mem"])
 _ACCEL_CANON: dict[str, str] = {x.lower(): x for x in VALID_COLAB_ACCELS}
 MANAGED_SESSION_PREFIX = "labmon-pool-"
 GRAB_SUBMIT_TIMEOUT_S = 180.0
@@ -826,8 +847,14 @@ def managed_unconfirmed_cards(grab: Mapping[str, Any], *, pool_id: str) -> list[
 def colab_tier_key(target: Mapping[str, Any]) -> str:
     """生成 Colab 档位唯一键（accel + high_mem）。"""
     acc = str(target.get("accel") or "CPU")
-    hm = bool(target.get("high_mem"))
+    hm = bool(target.get("high_mem")) and acc.upper() not in SINGLE_SHAPE_ACCELS
     return f"{acc}:{'hm' if hm else 'std'}"
+
+
+_FIXED_TIER_KEYS = {
+    f"{acc}:hm": colab_tier_key({"accel": acc})
+    for acc in VALID_COLAB_ACCELS if acc.upper() in SINGLE_SHAPE_ACCELS
+}
 
 
 def normalize_colab_targets(
@@ -872,9 +899,13 @@ def normalize_colab_targets(
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, bool]] = set()
     for acc, hm in items:
+        # 旧请求可能同时列出固定规格的两档，合并到首次出现的顺位。
+        fixed = acc.upper() in SINGLE_SHAPE_ACCELS
+        if fixed:
+            hm = False
         key = (acc, hm)
         if key in seen:
-            if strict:
+            if strict and not fixed:
                 raise ColabPoolError(400, f"targets 不能包含重复档位：{acc}（high_mem={hm}）")
             continue
         seen.add(key)
@@ -998,6 +1029,13 @@ def _norm_colab_grab(raw: object) -> dict[str, Any]:
     st["last_check"] = dict(raw["last_check"]) if isinstance(raw.get("last_check"), Mapping) else None
     st["tier_cool"] = dict(raw.get("tier_cool") or {}) if isinstance(raw.get("tier_cool"), Mapping) else {}
     st["ineligible_tiers"] = dict(raw.get("ineligible_tiers") or {}) if isinstance(raw.get("ineligible_tiers"), Mapping) else {}
+    # 旧固定档的冷却和资格限制仍有效。各池写回新键且旧申请全部结案后可删。
+    for old, key in _FIXED_TIER_KEYS.items():
+        until = st["tier_cool"].pop(old, None)
+        if isinstance(until, (int, float)):
+            st["tier_cool"][key] = max(until, st["tier_cool"].get(key, 0))
+        if old in st["ineligible_tiers"]:
+            st["ineligible_tiers"].setdefault(key, st["ineligible_tiers"].pop(old))
     st["rate_limit_until"] = raw.get("rate_limit_until")
     st["rate_limit_streak"] = int(raw.get("rate_limit_streak") or 0)
     st["error_streak"] = int(raw.get("error_streak") or 0)

@@ -42,7 +42,7 @@ from . import colab_host_guard as HG
 from . import colab_host_win as HW
 from .colab_pool import sharing
 from .colab_drive_setup import DriveSetup
-from .colab_pool.model import _sessions_snapshot_trustworthy, unnamed_session_count
+from .colab_pool.model import COLAB_ACCEL_SPECS, SINGLE_SHAPE_ACCELS, _sessions_snapshot_trustworthy, unnamed_session_count
 from . import colab_drive as CD
 from . import colab_launch as CLN
 from . import colab_relay as CR
@@ -69,9 +69,8 @@ DEFAULT_NEW_TIMEOUT_S = 90.0
 DEFAULT_FAIL_BACKOFF_BASE_S = 2.0
 DEFAULT_FAIL_BACKOFF_CAP_S = 30.0
 MAX_COMPLETED_OPS = 200
-SINGLE_SHAPE_ACCELS = frozenset({"L4", "V5E1", "V6E1"})
-GPU_ACCELS = frozenset({"A100", "H100", "G4", "L4", "T4"})
-TPU_ACCELS = frozenset({"V5E1", "V6E1"})
+GPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "GPU")
+TPU_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "TPU")
 
 _SESSION_LINE_RE = re.compile(
     r"^\s*\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s*\|\s*Hardware:\s*(?P<hw>[^|\n]+?)"

@@ -25,6 +25,18 @@ class ColabFairScheduleTest(MediumTest):
         for actor, project in ((self.owner, "proj-a"), (self.member, "proj-b")):
             CP.queue_new(actor, project, self.pid, "jobs.txt", par=1)
 
+    def test_grab_specs_and_fixed_targets(self):
+        names = ("L4", "v5e1", "v6e1")
+        targets = [{"accel": name, "high_mem": True} for name in names]
+        clean = [{"accel": name, "high_mem": False} for name in names]
+        CP.update_colab_grab_settings(self.pid, {"targets": targets + clean}, who=self.owner)
+        self.assertEqual(CP.get_provider_state(self.owner.name)["grab"]["targets"], clean)
+        for actor in (self.owner, self.member):
+            view = CP.get_pool_host_view(self.pid, who=actor, t=self.now)
+            self.assertEqual(view["accel_specs"], CP.model.COLAB_ACCEL_SPECS)
+            self.assertEqual(view["targets"], clean)
+            self.assertEqual(self.overview(actor)["grab_progress"]["targets"], clean)
+
     def configure(self, weights: object) -> dict:
         return CP.update_pool_config(self.pid, {"member_weights": weights}, who=self.owner)
 
