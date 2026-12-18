@@ -78,6 +78,9 @@ class AutoSync:
             if not host.reconciled:
                 return
             for name, job in sorted(allowed.items(), key=lambda pair: pair[1]["drive_stage"] == "running"):
+                # 重启首检期间只有上次体检报告，尚无可执行传输的客户端。
+                if host.sharing.runtime is None and host.sharing.report["drive_sync_ready"] and job["drive_stage"] != "cancel_prepare":
+                    continue
                 here = local.get(job["session_name"], {})
                 pending = (here.get("slot_receipts") or {}).get(job["attempt_id"]) or here.get("sync_receipt") or {}
                 if pending.get("attempt_id") == job["attempt_id"] and job["drive_stage"] == "preparing":

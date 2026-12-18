@@ -10,7 +10,7 @@ from . import colab_drive_sync as DS
 from . import drive_oauth as DO
 from . import util
 from .colab_pool.sharing import capabilities
-from .state import load_json_strict, write_atomic
+from .state import load_json, load_json_strict, write_atomic
 
 _HINT = {
     "ready": "Google Drive 共享与全自动同步已就绪",
@@ -60,7 +60,7 @@ def _fail(code):
 
 
 class DriveSetup:
-    def __init__(self, pid, *, root=None, provider=None):
+    def __init__(self, pid, *, root=None, provider=None, previous=None):
         self.pid = pid
         self.path = config_path(pid)
         self.root = root
@@ -69,7 +69,27 @@ class DriveSetup:
         self.client = None
         self.folder_id = ""
         self.users_id = ""
-        self.report = capabilities(dict(drive_share_protocol=1, drive_setup_code="pending"))
+        self.report = self._initial_report(previous or {})
+
+    def _initial_report(self, previous):
+        # 仅沿用上次体检的心跳字段，客户端与目录操作仍等首轮真实体检。
+        cached = capabilities(previous)
+        pending = dict(drive_share_protocol=1, drive_setup_code="pending")
+        if not cached["drive_sync_ready"] or not cached["drive_checked_at"]:
+            return capabilities(pending)
+        cfg = load_json(self.path, {})
+        if (not isinstance(cfg, dict) or cfg.get("schema") != 2 or cfg.get("backend") != "drive_oauth"
+                or cfg.get("pool_id") != self.pid or (self.root and self.root != cfg.get("pool_root"))
+                or not all(cfg.get(k) for k in ("pool_root", "root_folder_id", "users_id", "owner_id", "identity"))):
+            return capabilities(pending)
+        token = DO.load_local_token(self.provider.token_path if self.provider else None)
+        if not token or not str(token.get("refresh_token") or "").strip():
+            pending["drive_setup_code"] = "login_required"
+        elif not CD.DriveAuthProvider.managed_scopes(str(token.get("scope") or "")):
+            pending["drive_setup_code"] = "scope_insufficient" if token.get("scope") else "scope_unknown"
+        else:
+            return cached
+        return capabilities(pending)
 
     def probe(self):
         report = dict(drive_share_protocol=1, drive_scope_level="none", drive_share_ready=False)
