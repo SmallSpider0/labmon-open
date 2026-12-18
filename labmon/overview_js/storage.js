@@ -1214,6 +1214,26 @@ async function ephStopAct(act, d = {}) {
 // 刚结束的临时实例（#677）：关掉的实例开不回来，不再作为主机（快照 ephemeral_ended，不在 hosts）。总览、「我的 Colab」与旧主机地址共用这一份列表：
 // 主名是规格，实例名只在悬停里；中断了任务的标红并列出任务与产物目录（意外掉线的提示也从这里出：endedAlerts）
 const ephEndedLost = e => !e?.released && !e?.releasing && !!(e?.lost_jobs || []).length;
+/**
+ * 已结束临时实例状态徽标、提示与结束原因的唯一投影实现（总览/主机页/详情抽屉 ephEndedRows 与 Colab 池近期历史 colabEndedListHtml 共用）。
+ * @param {any} e
+ * @param {number} [now]
+ */
+function ephEndedMeta(e, now = (D?.generated || Date.now() / 1000)) {
+  const st = hostState(e, now);
+  const lostRun = ephEndedLost(e);
+  const releasing = !!e?.releasing;
+  const released = !!e?.released;
+  const badgeCls = releasing ? "b-warn" : lostRun ? "b-bad" : st.cls;
+  const badgeLabel = releasing ? "释卡待确认" : lostRun ? "意外掉线" : (st.detail || st.label);
+  const note = releasing
+    ? (e?.error || "释卡未确认，实例可能仍在计费，请核对 colab stop")
+    : released
+      ? (e?.release_reason || "已正常释放")
+      : (e?.error || "已离线");
+  const endVerb = releasing ? "进入释卡待确认" : "结束";
+  return {st, lostRun, releasing, released, badgeCls, badgeLabel, tip: st.tip, note, endVerb};
+}
 const endedAlerts = () => (D.ephemeral_ended || []).filter(e => e?.releasing || ephEndedLost(e))
   .map(e => ({to: "user", msg: e.releasing
     ? `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）释卡待确认：${e.error || "实例可能仍在计费，请核对 colab stop"}`
@@ -1221,14 +1241,13 @@ const endedAlerts = () => (D.ephemeral_ended || []).filter(e => e?.releasing || 
 function ephEndedRows(es, where) {
   const now = D.generated || Date.now() / 1000;
   return `<div class="ulist colab-inst-list">${es.map(e => {
-    const st = hostState(e, now), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, ""), lostRun = ephEndedLost(e);
+    const m = ephEndedMeta(e, now), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, "");
     const projHtml = e.project ? ` <span class="sm mut">· ${visibleProject(e.project) ? `<a href="#/p/${encodeURIComponent(e.project)}">${esc(e.project)}</a>` : esc(e.project)}</span>` : "";
     const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? `（产物 <code>${esc(j.artifact_dir)}</code>）` : ""}`).join("、");
-    const note = e.releasing ? (e.error || "释卡未确认，实例可能仍在计费，请核对 colab stop") : e.released ? (e.release_reason || "已正常释放") : (e.error || "已离线");
     const nameTip = `实例 ${e.id}${e.instance_id ? `（${e.instance_id}）` : ""}\n关掉的实例开不回来，再要卡重新抢；用量按规格记在「我的 Colab → 近期使用情况」`;
     return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
-      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${e.releasing ? "b-warn" : lostRun ? "b-bad" : st.cls}" ${tip(st.tip)}>${e.releasing ? "释卡待确认" : lostRun ? "意外掉线" : esc(st.detail || st.label)}</span>${projHtml}
-      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} ${e.releasing ? "进入释卡待确认" : "结束"}` : ""} · ${esc(note)}</div>
+      <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${m.badgeCls}" ${tip(m.tip)}>${esc(m.badgeLabel)}</span>${projHtml}
+      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} ${m.endVerb}` : ""} · ${esc(m.note)}</div>
       ${lost ? `<div class="sm eph-lost">中断的任务：${lost}</div>` : ""}</div></div>
       <div class="acts">${ephCleanPop(e, where, "清除")}</div></div>`;
   }).join("")}</div>`;

@@ -423,6 +423,20 @@ svg.spark { flex: 1; min-width: 0; width: 100%; height: 22px; cursor: crosshair;
 .colab-ov-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .colab-page .colab-inst-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 6px; }
 .colab-page .colab-inst-list .urow { border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; background: var(--soft); }
+.colab-racks-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 8px; }
+.colab-racks-seg { margin-left: 0; }
+.colab-ended-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.colab-ended-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--bg) 35%, var(--card)); cursor: pointer; min-width: 0; transition: border-color .15s, background .15s; -webkit-tap-highlight-color: transparent; }
+.colab-ended-row:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: var(--card); }
+.colab-ended-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.colab-ended-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
+.colab-ended-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; min-width: 0; }
+.colab-ended-spec { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.colab-ended-spec .ic { flex: none; color: var(--muted); }
+.colab-ended-cu { color: var(--fg); font-weight: 500; white-space: nowrap; }
+.colab-ended-meta, .colab-ended-tasks { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; min-width: 0; overflow-wrap: anywhere; }
+.colab-ended-lost { color: var(--bad); font-weight: 500; }
+.colab-ended-go { flex: none; white-space: nowrap; }
 .colab-page .colab-usage-specs .urow { border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; background: var(--soft); font-size: 12px; }
 details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: stretch; }
 .colab-drive-fold > summary.colab-drive-sum { list-style: none; cursor: pointer; margin-bottom: 0; user-select: none; width: 100%; }

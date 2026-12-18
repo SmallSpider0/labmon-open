@@ -4611,4 +4611,118 @@ module.exports = function register(ctx) {
     has(css, ".prc-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; flex-wrap: wrap; flex: none; }");
     has(css, "[data-colab-pool] { scroll-margin-top:");
   });
+
+  t("overview", "#1373 Colab 池页近期已结束历史实例展示、池过滤、切换与复用详情抽屉", () => {
+    const snap = structuredClone(J("overview_colab.json"));
+    const meBoss = {name: "boss", account: "boss", admin: true, write: true, own: ["proj-a", "proj-b"]};
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab/mine", filename: "overview.js", me: meBoss});
+    C.RR = RR;
+
+    // 1. 精准按所属 Colab 池过滤：colab:boss 仅得 2 条，不混入未绑定或 colab:carol 的记录
+    const bossIds = run(C, 'colabPoolEndedEntries(D.colab_pools.find(p => p.pool_id === "colab:boss")).map(e => e.id)');
+    ok(bossIds.join(",") === "colab-boss-ended-ok,colab-boss-ended-lost", "colab:boss 应仅筛选本池 2 条并按结束时间倒序排列");
+    const carolIds = run(C, 'colabPoolEndedEntries(D.colab_pools.find(p => p.pool_id === "colab:carol")).map(e => e.id)');
+    ok(carolIds.join(",") === "colab-carol-ended-ok", "colab:carol 应仅筛选本池 1 条");
+
+    // 2. 有在线实例的池默认停留在「在线」标签，折叠标题一目了然写出在线与近期历史数
+    const hMine = page(C, "#/colab/mine");
+    clean(hMine, "#1373 colab:boss 在线态");
+    has(hMine, "在线 2 台 · 可收编 1 台 · 近期历史 2 台");
+    has(hMine, 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="live"');
+    has(hMine, 'data-cp-act="racks-tab" data-cpid="colab:boss" data-tab="history"');
+    has(hMine, "近期历史 (2)");
+    ok(!hMine.includes('data-colab-ended="colab-boss-ended-ok"'), "默认在线标签下不渲染历史列表");
+
+    // 3. 切换到「近期历史」后展示机型、耗用 CU、运行时长、任务摘要与结束原因，且可打开现有 hostDrawer
+    run(C, 'colabPoolAct("racks-tab", {cpid: "colab:boss", tab: "history"})');
+    const hHist = el(C, "view").innerHTML;
+    clean(hHist, "#1373 colab:boss 近期历史态");
+    has(hHist, 'data-colab-ended="colab-boss-ended-ok"');
+    has(hHist, 'data-drw="#/host-drw/colab-boss-ended-ok"');
+    has(hHist, "A100 高内存");
+    has(hHist, "空闲排空自动释卡");
+    has(hHist, "完成 eval_sft_v3、eval_sft_v4");
+    has(hHist, "约 27.5 CU");
+    has(hHist, 'data-colab-ended="colab-boss-ended-lost"');
+    has(hHist, "意外掉线");
+    has(hHist, "实例被平台抢占断开");
+    has(hHist, "中断：train_seed7");
+
+    // 4. 点击历史实例复用 hostDrawer 的 ephemeral_ended 详情抽屉
+    const drwHtml = drw(C, "#/host-drw/colab-boss-ended-ok");
+    clean(drwHtml, "#1373 历史实例详情抽屉");
+    has(drwHtml, "已结束的临时实例");
+    has(drwHtml, "这台临时实例已结束");
+    has(drwHtml, "空闲排空自动释卡");
+    run(C, "closeDrw()");
+
+    // 5. 无在线实例但有历史实例的池（colab:carol）自动默认展开并落在「近期历史」标签
+    const hShared = page(C, "#/colab/shared");
+    clean(hShared, "#1373 colab:carol 默认历史态");
+    has(hShared, "在线 0 台 · 近期历史 1 台");
+    has(hShared, 'data-colab-ended="colab-carol-ended-ok"');
+    has(hShared, "完成 smoke_eval_1");
+    has(hShared, "任务完成并释放");
+
+    // 6. 共有算力池页不增加历史实例区；无历史实例时不显示切换栏；清缓存同步清理 COLAB_RACKS_TAB
+    const CPool = mkCtx(ovSrc, structuredClone(OV), {hash: "#/pool", filename: "overview.js", me: meBoss});
+    CPool.RR = RR;
+    const hPool = page(CPool, "#/pool");
+    ok(!hPool.includes("colab-ended-list") && !hPool.includes('data-tab="history"'), "共有算力池页不得渲染 Colab 历史实例区");
+
+    run(C, 'colabClearPoolCache("colab:boss")');
+    ok(run(C, 'COLAB_RACKS_TAB["colab:boss"] === undefined'), "colabClearPoolCache 应清理 COLAB_RACKS_TAB");
+
+    // 7. 隐私与 XSS 边界：无可见历史实例时静默无噪声；恶意字段严格转义
+    const privSnap = structuredClone(snap);
+    privSnap.ephemeral_ended = [];
+    const CPriv = mkCtx(ovSrc, privSnap, {hash: "#/colab/mine", filename: "overview.js", me: meBoss});
+    CPriv.RR = RR;
+    const hPriv = page(CPriv, "#/colab/mine");
+    ok(!hPriv.includes('data-tab="history"') && !hPriv.includes("colab-ended-list") && !hPriv.includes("· 近期历史"), "无可见历史实例时不应显示近期历史切换与计数");
+
+    const evilSnap = structuredClone(snap);
+    evilSnap.ephemeral_ended.push({
+      ...structuredClone(snap.ephemeral_ended.find(e => e.id === "colab-boss-ended-ok")),
+      id: "colab-boss-evil",
+      spec: "A100" + BAD,
+      release_reason: "原因" + BAD,
+      done: [{name: "job" + BAD, rc: "0"}],
+      lost_jobs: [{id: "lost" + BAD}],
+      released: false,
+      error: "错" + BAD,
+    });
+    const CEvil = mkCtx(ovSrc, evilSnap, {hash: "#/colab/mine", filename: "overview.js", me: meBoss});
+    CEvil.RR = RR;
+    run(CEvil, 'colabPoolAct("racks-tab", {cpid: "colab:boss", tab: "history"})');
+    clean(el(CEvil, "view").innerHTML, "#1373 恶意历史实例字段 XSS 转义");
+
+    // 8. R1 P1 回归：ephEndedMeta 唯一投影确保 releasing / lost_jobs / released / 离线在 colabEndedListHtml、ephEndedRows 与 hostDrawer 完全一致
+    const relEntry = {
+      id: "colab-boss-releasing", label: "Colab A100 释卡中", project: "proj-a", ephemeral: true,
+      colab_pool: "colab:boss", spec: "A100 高内存", accel: "A100", instance_id: "inst-boss-rel",
+      started_at: snap.generated - 3600, down_at: snap.generated - 120,
+      released: false, releasing: true, release_reason: null, error: null, lost_jobs: [], cu_rate: 11.77, done: [],
+    };
+    const relSnap = structuredClone(snap);
+    relSnap.ephemeral_ended.push(relEntry);
+    const CRel = mkCtx(ovSrc, relSnap, {hash: "#/colab/mine", filename: "overview.js", me: meBoss});
+    CRel.RR = RR;
+    const relMeta = run(CRel, 'ephEndedMeta(D.ephemeral_ended.find(e => e.id === "colab-boss-releasing"))');
+    ok(relMeta.badgeCls === "b-warn" && relMeta.badgeLabel === "释卡待确认", "releasing 态徽标样式与文案必须统一");
+    ok(relMeta.note === "释卡未确认，实例可能仍在计费，请核对 colab stop", "releasing 缺省原因必须统一为完整提示");
+    run(CRel, 'colabPoolAct("racks-tab", {cpid: "colab:boss", tab: "history"})');
+    const colabRelHtml = el(CRel, "view").innerHTML;
+    const rowsRelHtml = run(CRel, 'ephEndedRows([D.ephemeral_ended.find(e => e.id === "colab-boss-releasing")], "hosts")');
+    const drwRelHtml = drw(CRel, "#/host-drw/colab-boss-releasing");
+    for (const [label, html] of [["Colab历史列表", colabRelHtml], ["ephEndedRows", rowsRelHtml], ["hostDrawer", drwRelHtml]]) {
+      has(html, "释卡待确认", `${label} 应展示统一释卡待确认徽标`);
+      has(html, "b-warn", `${label} 应使用统一 b-warn 徽标样式`);
+      has(html, "释卡未确认，实例可能仍在计费，请核对 colab stop", `${label} 应展示完全一致的释卡未确认默认提示`);
+    }
+    const lostMeta = run(CRel, 'ephEndedMeta(D.ephemeral_ended.find(e => e.id === "colab-boss-ended-lost"))');
+    ok(lostMeta.badgeCls === "b-bad" && lostMeta.badgeLabel === "意外掉线" && lostMeta.note === "实例被平台抢占断开", "lost_jobs 态投影应一致");
+    const okMeta = run(CRel, 'ephEndedMeta(D.ephemeral_ended.find(e => e.id === "colab-boss-ended-ok"))');
+    ok(okMeta.badgeLabel === "已释放" && okMeta.note === "空闲排空自动释卡", "released 态投影应一致");
+  });
 };
