@@ -17,6 +17,7 @@ import concurrent.futures
 import datetime
 import hashlib
 import http.client
+import io
 import json
 import os
 import random
@@ -609,6 +610,26 @@ def safe_extract_archive(archive_path: Path, dest_dir: Path, progress: Callable[
         raise DriveSyncError("归档损坏或不可读取", kind="io") from None
 
 
+class _UploadBody:
+    """http.client 每次 sendall 返回后才取下一块，首次预读不算进展。"""
+
+    def __init__(self, data: bytes, progress: Callable[[], None]) -> None:
+        self._buf = io.BytesIO(data)
+        self._size = len(data)
+        self._progress = progress
+        self._reported = 0
+
+    def __len__(self) -> int:
+        return self._size
+
+    def read(self, n: int = -1) -> bytes:
+        sent = self._buf.tell()
+        if sent > self._reported:
+            self._reported = sent
+            self._progress()
+        return self._buf.read(n)
+
+
 class DriveV3Client:
     """线程安全的纯标准库 Google Drive REST API v3 客户端。"""
 
@@ -723,6 +744,20 @@ class DriveV3Client:
                 raise DriveSyncError("Drive API 重试超出截止时间", kind="timeout", retryable=False)
         self.sleep(delay)
 
+    def _response_chunks(self, resp: Any, deadline: Optional[float] = None) -> Iterable[bytes]:
+        # read1 有数据就返回，慢链路无需等满整个缓冲区。
+        read = getattr(resp, "read1", resp.read) if self.progress is not _silent else resp.read
+        while True:
+            chunk = read(IO_BUF_BYTES)
+            self._req_timeout(deadline)
+            if not chunk:
+                # HTTPResponse.read1 与整包 read() 不同，提前断流时不会自动报错。
+                if getattr(resp, "length", None):
+                    raise http.client.IncompleteRead(b"", resp.length)
+                return
+            self.progress()
+            yield chunk
+
     def _request_raw(
         self,
         method: str,
@@ -744,13 +779,19 @@ class DriveV3Client:
         attempt = 0
         while True:
             used_tok, hdrs = self._auth_headers(headers)
-            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+            # 每次重试从头发送。可读对象必须显式给出长度，否则 urllib 会改用 chunked。
+            payload: Any = data
+            if data:
+                hdrs["Content-Length"] = str(len(data))
+                if self.progress is not _silent:
+                    payload = _UploadBody(data, self.progress)
+            req = urllib.request.Request(url, data=payload, headers=hdrs, method=method)
             try:
                 req_timeout = self._req_timeout(deadline, stream=method == "PUT" and bool(data))
                 with self.opener.open(req, timeout=req_timeout) as resp:
                     status = int(resp.getcode() or 200)
                     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                    body = resp.read()
+                    body = resp.read() if self.progress is _silent else b"".join(self._response_chunks(resp, deadline))
                     self._req_timeout(deadline)
                     if status in allow_codes:
                         if 200 <= status < 300:
@@ -1426,17 +1467,10 @@ class DriveV3Client:
                 h_md5 = hashlib.md5()
                 limit = self._req_timeout(stream=bool(remote_size and remote_size > self.multipart_max_bytes))
                 with self.opener.open(req, timeout=limit) as resp, open(tmp_path, "wb") as out_fp:
-                    # 慢链路按已收到的数据报告进展，避免等满整个缓冲区才发心跳。
-                    read = getattr(resp, "read1", resp.read) if self.progress is not _silent else resp.read
-                    while True:
-                        chunk = read(IO_BUF_BYTES)
-                        self._req_timeout()
-                        if not chunk:
-                            break
+                    for chunk in self._response_chunks(resp):
                         out_fp.write(chunk)
                         h_md5.update(chunk)
                         written += len(chunk)
-                        self.progress()
                 if remote_size is not None and written != remote_size:
                     raise DriveSyncError(
                         f"下载字节不完整（{dest_path.name}）：收到 {written}，预期 {remote_size}",
@@ -1606,7 +1640,6 @@ class DriveV3Client:
                     data=body,
                     headers={
                         "Content-Type": f"multipart/related; boundary={boundary}",
-                        "Content-Length": str(len(body)),
                     },
                     retries=0,
                     idempotent=bool(cur_eid),
@@ -1752,7 +1785,6 @@ class DriveV3Client:
                 end_byte = offset + len(chunk) - 1
                 chunk_hdrs = {
                     "Content-Type": "application/octet-stream",
-                    "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {offset}-{end_byte}/{file_size}",
                 }
                 try:

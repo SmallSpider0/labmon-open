@@ -1,11 +1,13 @@
 """合成 Drive、CLI 与单调时钟，覆盖自动同步的控制步骤和传输预算。"""
 import hashlib
+import http.client
 import io
 import json
 import re
 import select
 import subprocess
 import time
+import urllib.request
 from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,7 +15,7 @@ from unittest.mock import Mock, patch
 from labmon import colab_auto_sync as auto, colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_relay as CR
 from tests import fixtures
 from tests.sizes import SmallTest
-from tests.test_colab_drive import _make_drive_opener
+from tests.test_colab_drive import _http_resp, _make_drive_opener
 from tests.test_colab_drive_setup import MemoryDrive
 
 
@@ -95,7 +97,7 @@ class DriveBudget(SmallTest):
         child.kill.assert_not_called()
 
     def test_idle_and_total_timeouts_reap_child(self):
-        for budget, events, elapsed in ((268, [(120, b"")], 60), (23, [(0, b"__LABMON_SYNC_HB__\n"), (60, b"")], 23)):
+        for budget, events, elapsed in ((268, [(120, b"")], 60), (268, [(19, b"__LABMON_SYNC_HB__\n"), (90, b"")], 79), (23, [(0, b"__LABMON_SYNC_HB__\n"), (60, b"")], 23)):
             self.clock.set(1000)
             result, _, child = self.stream_stub(budget, events)
             self.assertFalse(result["ok"])
@@ -277,6 +279,74 @@ class DriveBudget(SmallTest):
         self.assertEqual(err.exception.kind, "timeout")
         self.assertEqual(request_mock.call_count, 1)
         self.assertEqual(self.clock.time(), 1075)
+
+    def test_upload_reports_completed_writes_before_response(self):
+        for method, limit in (("PUT", 90), ("POST", 20), ("PATCH", 20)):
+            with self.subTest(method=method):
+                self.check_upload(method, limit)
+
+    def check_upload(self, method, limit):
+        self.clock.set(1000)
+        out = io.StringIO()
+        data = b"x" * (DS.RESUMABLE_CHUNK_BYTES if method == "PUT" else 32768)
+        events = []
+
+        def request(req, timeout):
+            self.assertEqual(timeout, limit)
+            self.assertEqual(len(req.data), len(data))
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            handler = urllib.request.HTTPHandler()
+            handler.add_parent(opener)
+            handler.http_request(req)
+            conn = http.client.HTTPConnection(req.host, blocksize=len(data) // 4)
+            conn.sock = Mock()
+            sent = []
+
+            def send(buf):
+                if sent:
+                    self.assertEqual(out.getvalue().count(DS.SYNC_HEARTBEAT), len(sent) - 1)
+                    self.clock.advance(19)
+                sent.append(buf)
+
+            conn.sock.sendall.side_effect = send
+            conn.request(method, req.selector, req.data, dict(req.header_items()))
+            self.assertIn(f"content-length: {len(data)}\r\n".encode(), sent[0].lower())
+            self.assertNotIn(b"transfer-encoding", sent[0].lower())
+            self.assertEqual(b"".join(sent[1:]), data)
+            self.assertEqual(out.getvalue(), (DS.SYNC_HEARTBEAT + "\n") * 4)
+            events.extend((19, line.encode()) for line in out.getvalue().splitlines(True))
+            return _http_resp(req.full_url, 200, b"")
+
+        client = DS.DriveV3Client("tok", managed=True, progress=DS._heartbeat(self.clock.time), opener=self.opener)
+        with patch.object(self.opener, "open", request), redirect_stdout(out):
+            client._request_raw(method, DS.DRIVE_UPLOAD_BASE + "/files?uploadType=multipart" if method != "PUT"
+                                else DS.DRIVE_UPLOAD_BASE + "/session", data=data)
+        result, _, child = self.stream_stub(268, events + [(0, b'{"ok":true}\n'), (0, b"")])
+        self.assertTrue(result["ok"])
+        child.kill.assert_not_called()
+
+    def test_download_bytes_reports_partial_reads(self):
+        fid = self.drive.add_file("root", "manifest", b"abcd")
+        out = io.StringIO()
+        client = DS.DriveV3Client("tok-valid-1", managed=True, progress=DS._heartbeat(self.clock.time), opener=self.opener)
+        real = self.opener.open
+
+        def request(req, timeout):
+            self.assertEqual(timeout, 20)
+            resp = real(req, timeout=timeout)
+
+            def chunk(size):
+                buf = resp.read(1)
+                if buf:
+                    self.clock.advance(19)
+                return buf
+
+            resp.read1 = chunk
+            return resp
+
+        with patch.object(self.opener, "open", request), redirect_stdout(out):
+            self.assertEqual(client.download_bytes(fid), b"abcd")
+        self.assertEqual(out.getvalue(), (DS.SYNC_HEARTBEAT + "\n") * 4)
 
     def test_large_download_emits_only_progress(self):
         project = self.drive.add_folder(self.payload["folder_id"], "p")
