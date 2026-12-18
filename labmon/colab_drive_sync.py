@@ -253,6 +253,8 @@ def _is_retryable_http(code: int, body_text: str) -> bool:
         return True
     if code == 403:
         low = (body_text or "").lower()
+        if "storagequotaexceeded" in low:
+            return False  # 存储空间耗尽需人工清理，不能按限流退避。
         return any(
             k in low
             for k in (
@@ -369,6 +371,7 @@ def write_sync_state(
     run_id: Optional[str] = None,
     attempt_id: Optional[str] = None,
     err_kind: str = "",
+    err_retryable: Optional[bool] = None,
     final_ok: Optional[bool] = None,
     final_token: Optional[str] = None,
     final_gen: Optional[str] = None,
@@ -412,6 +415,13 @@ def write_sync_state(
         "final_gen": (final_gen or "").strip() if final_ok is True else "",
         "updated_at": round(float(clock()), 3),
     }
+    # 转述未恢复的断点错误时一并保留其重试属性，新的传输错误独立判定。
+    if eff_ckpt_err:
+        inherited = prev.get("ckpt_err_kind") == eff_ckpt_err and prev.get("ckpt_err_retryable") is True
+        doc["ckpt_err_retryable"] = (err_retryable if ckpt_err_kind and err_retryable is not None else inherited)
+    if stage == "error":
+        doc["err_retryable"] = err_retryable if err_retryable is not None else bool(
+            ckpt_err_kind and err_kind == eff_ckpt_err and doc.get("ckpt_err_retryable"))
     if receipt and final_ok:
         doc["receipt"] = receipt
     if prune_pending is not None:
@@ -2379,7 +2389,7 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
             )
         return {"marker": "SYNC_IN_OK", "cwd_rel": cwd_rel, "token": restored_tok, "generation": restored_gen, "files": pulled_count}
     except DriveSyncError as exc:
-        write_sync_state(state_path, stage="error", err_kind=exc.kind, clock=client.clock)
+        write_sync_state(state_path, stage="error", err_kind=exc.kind, err_retryable=exc.retryable, clock=client.clock)
         raise
     except Exception as exc:
         write_sync_state(state_path, stage="error", err_kind="other", clock=client.clock)
@@ -2823,13 +2833,13 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
     except DriveSyncError as exc:
         write_sync_state(
             state_path, stage="error", run_id=run_id, attempt_id=attempt_id,
-            err_kind=exc.kind, ckpt_err_kind=exc.kind, clock=client.clock,
+            err_kind=exc.kind, err_retryable=exc.retryable, ckpt_err_kind=exc.kind, clock=client.clock,
         )
         raise
     except Exception as exc:
         write_sync_state(
             state_path, stage="error", run_id=run_id, attempt_id=attempt_id,
-            err_kind="other", ckpt_err_kind="other", clock=client.clock,
+            err_kind="other", err_retryable=False, ckpt_err_kind="other", clock=client.clock,
         )
         raise DriveSyncError(client._redact(str(exc)), kind="other") from None
     finally:
@@ -3023,7 +3033,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
     except DriveSyncError as exc:
         write_sync_state(
             state_path, stage="error", run_id=run_id, attempt_id=attempt_id,
-            err_kind=exc.kind, final_ok=False, clock=client.clock,
+            err_kind=exc.kind, err_retryable=exc.retryable, final_ok=False, clock=client.clock,
         )
         raise
     except Exception as exc:
@@ -3198,7 +3208,8 @@ def main(monotonic: ClockFn = time.monotonic) -> int:
         print(json.dumps({"ok": True, **res}, ensure_ascii=True))
         return 0
     except DriveSyncError as exc:
-        print(json.dumps({"ok": False, "error": str(exc), "kind": exc.kind}, ensure_ascii=True))
+        print(json.dumps({"ok": False, "error": str(exc), "kind": exc.kind,
+                          "retryable": exc.retryable, "status": exc.status}, ensure_ascii=True))
         return 1
     except Exception as exc:
         print(json.dumps({"ok": False, "error": redact_secrets(str(exc)), "kind": "other"}, ensure_ascii=True))

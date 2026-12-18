@@ -12,8 +12,29 @@ from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_
 from .colab_vm_guard import IDENTITY
 
 
+def _failure_reason(exc):
+    """只有明确的交付故障才回报，控制通道和本地锁异常只退避。"""
+    if isinstance(exc, CD.DriveAuthError):
+        if exc.code in ("network", "rate_limit"):
+            return None
+        return "missing_target" if exc.code == "binding_conflict" else "drive_auth_expired"
+    if not isinstance(exc, DS.DriveSyncError) or exc.retryable or exc.kind == "busy":
+        return None
+    if exc.kind == "binding_conflict":
+        return "missing_target"
+    if exc.kind in ("auth", "permission_conflict") or exc.status == 403:
+        return "drive_auth_expired"
+    return "result_unconfirmed"
+
+
+def _same_assignment(current, job):
+    return current is not None and all(current.get(k) == job.get(k) for k in (
+        *IDENTITY, "vm_launch_op_id", "binding_id", "binding_generation", "folder_id", "relative_dir",
+        "job_id", "submitted_by", "project", "endpoint"))
+
+
 def _same_stage(current, job):
-    return current is not None and all(current.get(k) == job.get(k) for k in (*IDENTITY, "verified", "drive_stage"))
+    return _same_assignment(current, job) and all(current.get(k) == job.get(k) for k in ("verified", "drive_stage"))
 
 
 def _sync_key(job):
@@ -133,8 +154,7 @@ class AutoSync:
                 and time.monotonic() < min(now["deadline"], job["deadline"])
                 and (now["drive_stage"] == "cancel_prepare") == (job["drive_stage"] == "cancel_prepare")
                 and (now["drive_stage"] == "preparing") == (job["drive_stage"] == "preparing")
-                and all(now.get(k) == job.get(k) for k in (*IDENTITY, "vm_launch_op_id", "binding_id",
-                                                           "binding_generation", "folder_id", "relative_dir", "job_id")))
+                and _same_assignment(now, job))
 
     def _work(self, key, job):
         name = job["session_name"]
@@ -149,22 +169,17 @@ class AutoSync:
         except Exception as exc:
             log(log.step, exc)
             failed = True
-            if isinstance(exc, DS.DriveSyncError) and exc.kind == "busy":
+            reason = _failure_reason(exc)
+            if not reason or not self._authorized(job):
                 return
-            if (job["drive_stage"] == "preparing" and self._authorized(job)
-                    and isinstance(exc, DS.DriveSyncError) and exc.kind in ("manifest", "binding_conflict", "conflict", "io", "fence")):
-                self._receipt(job, "invalid_input")
-            if self._authorized(job) and job["drive_stage"] not in ("preparing", "cancel_prepare"):
-                reason = "result_unconfirmed"
-                if isinstance(exc, CD.DriveAuthError):
-                    reason = "drive_auth_expired"
-                elif isinstance(exc, DS.DriveSyncError):
-                    if exc.kind == "binding_conflict":
-                        reason = "missing_target"
-                    elif exc.kind in ("auth", "permission_conflict") or (exc.status == 403 and not exc.retryable):
-                        reason = "drive_auth_expired"
+            if job["drive_stage"] == "preparing":
+                if isinstance(exc, DS.DriveSyncError) and exc.kind in ("manifest", "binding_conflict", "conflict", "io", "fence"):
+                    self._receipt(job, "invalid_input")
+            elif job["drive_stage"] != "cancel_prepare":
                 try:
                     with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], time.monotonic()+10)):
+                        if not self._authorized(job) or not _same_stage(self.current.get(key), job):
+                            return
                         self.host._vm_status(name, self._identity(job), deadline=job["deadline"],
                                              drive_action="failed", guard_reason=reason)
                 except Exception as report_error:
@@ -246,7 +261,7 @@ class AutoSync:
             return
         token = status.get("observed_token") or ""
         if token and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", token):
-            raise ValueError("断点版本标识不合法")
+            raise DS.DriveSyncError("断点版本标识不合法", retryable=False)
         receipt = status.get("receipt")
         if ended and receipt and receipt.get("job_id") == job["job_id"]:
             if job.get("verified") == self.proof(dict(receipt, final_gen=status["final_gen"])):
@@ -282,6 +297,8 @@ class AutoSync:
 
     def _transfer(self, job, action, log=None):
         host = self.host
+        if not job.get("folder_id"):
+            raise DS.DriveSyncError("缺少个人目录绑定", kind="binding_conflict")
         provider, config = host.sharing.runtime
         user = job["submitted_by"]
         dest = CD.pool_user_path(config["pool_root"], user, DS.strict_relative(job["relative_dir"]))
@@ -312,7 +329,7 @@ class AutoSync:
                                       opener=provider._opener or CD._LocalDriveOpener(provider))
             info = client._request_json("GET", DS.DRIVE_API_BASE+"/about?fields=user(permissionId)")
             if CD.drive_identity(info) != config["identity"]:
-                return False
+                raise CD.DriveAuthError("同步账号已切换", code="identity_changed")
             verified_auth = auth
             return self._authorized(job)
 
@@ -320,13 +337,13 @@ class AutoSync:
         if log:
             log("writer")
         if not writer.acquire(timeout=max(0, deadline - time.monotonic())):
-            raise DS.DriveSyncError("等待同步写锁超时", kind="timeout")
+            raise TimeoutError("等待同步写锁超时")
         try:
             if log:
                 log("auth")
             timeout = deadline - time.monotonic()
             if timeout <= CR.ENV_CLEANUP_RESERVE_S:
-                raise DS.DriveSyncError("同步授权到期", kind="timeout")
+                raise TimeoutError("同步授权到期")
             if not self._authorized(job):
                 raise ValueError("同步授权到期")
             result = CD.run_remote_drive_action(action, args, auth_provider=provider, server=job["session_name"],

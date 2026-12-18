@@ -391,7 +391,7 @@ def exec_remote(
         colab_bin,
         _build,
         env=env,
-        entry="" if args.get("claim") or args.get("limit") else entry,
+        entry="" if args.get("claim") or args.get("limit") or args.get("drive_action") == "failed" else entry,
         colab_config=colab_config,
         server=server,
         timeout=timeout,

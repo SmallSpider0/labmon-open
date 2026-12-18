@@ -2722,7 +2722,9 @@ class EphemeralAgent(LabmonAgent):
                 if is_j:
                     raw = json.loads(txt)
                     if isinstance(raw, dict):
-                        out = {k: raw[k] for k in ("stage", "last_gen", "committed_token", "final_token", "final_gen", "run_id", "attempt_id", "err_kind", "ckpt_err_kind", "updated_at", "final_ok") if raw.get(k) not in (None, "")}
+                        out = {k: raw[k] for k in ("stage", "last_gen", "committed_token", "final_token", "final_gen", "run_id", "attempt_id",
+                                                   "err_kind", "ckpt_err_kind", "err_retryable", "ckpt_err_retryable",
+                                                   "updated_at", "final_ok") if raw.get(k) not in (None, "")}
                 elif txt.strip():
                     out["observed_token"] = txt.strip()[:128]
             except (OSError, ValueError):
