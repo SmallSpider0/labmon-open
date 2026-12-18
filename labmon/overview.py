@@ -1628,6 +1628,11 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         wake += hostmaint.tick(hosts, hcfg, t, lan_ok=lan["ok"] and use_ssh, pool_map=pm)
     except Exception as ex:  # noqa: BLE001 — 不影响其他主机与快照
         notices.append(f"主机维护暂停推进（{type(ex).__name__}）")
+    # 启动探针仅供本轮维护核验，不写入页面快照，也不修改 Agent 原始状态。
+    for entry in hosts:
+        status = entry.get("status")
+        if status and "win_maint_cap" in status:
+            entry["status"] = {k: v for k, v in status.items() if k != "win_maint_cap"}
     wake = wake + _cycle_wakes(hosts) + crash_wakes(hosts, t)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/sched_view/regs
     if lan["ok"]:

@@ -50,8 +50,21 @@ function Read-Request($Text) {
   return $r
 }
 function Publish-Capability {
-  Write-Record "$root\outbox\capability.json" @{
-    version=1; host=[IO.File]::ReadAllText("$root\state\host.txt"); name=$env:COMPUTERNAME; boot=(Get-Boot); at=(Get-Epoch)
+  $boot = Get-Boot
+  $path = Join-Path $root 'state/boot_probe.json'
+  $saved = $null
+  if ([IO.File]::Exists($path)) {
+    $saved = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
+  }
+  if ($saved.boot -ne $boot -or $saved.probe -isnot [string] -or $saved.probe -cnotmatch '\A[0-9a-f]{32}\z') {
+    $bytes = [byte[]]::new(16)
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $saved = @{boot=$boot; probe=[BitConverter]::ToString($bytes).Replace('-','').ToLowerInvariant()}
+    Write-Record $path $saved
+  }
+  Write-Record (Join-Path $root 'outbox/capability.json') @{
+    version=1; host=[IO.File]::ReadAllText((Join-Path $root 'state/host.txt')); name=$env:COMPUTERNAME; boot=$boot; at=(Get-Epoch); probe=$saved.probe
   }
 }
 function Save-Phase($Tx, $Phase) {

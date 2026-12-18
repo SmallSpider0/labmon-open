@@ -1,7 +1,8 @@
 ﻿#Requires -RunAsAdministrator
 param(
   [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_.-]{1,64}$')][string]$HostId,
-  [Parameter(Mandatory)][ValidatePattern('^S-1-5-21-[0-9-]+$')][string]$ServiceSid
+  [Parameter(Mandatory)][ValidatePattern('^S-1-5-21-[0-9-]+$')][string]$ServiceSid,
+  [ValidatePattern('^(S-1-5-21-[0-9-]+)?$')][string]$WorkerSid = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\ProgramData\labmon-maint'
@@ -9,6 +10,11 @@ $task = 'labmon-win-maint'
 $trusted = @('S-1-5-18','S-1-5-32-544')
 $svc = [Security.Principal.SecurityIdentifier]::new($ServiceSid)
 $null = $svc.Translate([Security.Principal.NTAccount])
+$worker = $null
+if ($WorkerSid) {
+  $worker = [Security.Principal.SecurityIdentifier]::new($WorkerSid)
+  $null = $worker.Translate([Security.Principal.NTAccount])
+}
 if ((Test-Path -LiteralPath $root) -or (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) {
   throw '已有维护目录或任务，请先核对未结束交易和历史记录，卸载后再安装'
 }
@@ -26,6 +32,9 @@ function New-ProtectedDirectory($Path, $Mode) {
   }
   if ($Mode -ne 'private') {
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($svc,'ReadAndExecute',$both,'None','Allow'))
+  }
+  if ($Mode -eq 'outbox' -and $worker) {
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($worker,'ReadAndExecute',$both,'None','Allow'))
   }
   if ($Mode -eq 'inbox') {
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($svc,'CreateFiles','None','None','Allow'))
@@ -45,7 +54,7 @@ function New-ProtectedDirectory($Path, $Mode) {
 New-ProtectedDirectory $root 'read'
 New-ProtectedDirectory "$root\state" 'private'
 New-ProtectedDirectory "$root\bin" 'read'
-New-ProtectedDirectory "$root\outbox" 'read'
+New-ProtectedDirectory "$root\outbox" 'outbox'
 New-ProtectedDirectory "$root\inbox" 'inbox'
 [IO.File]::WriteAllText("$root\state\host.txt",$HostId,[Text.Encoding]::ASCII)
 # Windows PowerShell 5.1 依赖 BOM 识别中文。先在受保护的同一目录写完，再改名且不覆盖。

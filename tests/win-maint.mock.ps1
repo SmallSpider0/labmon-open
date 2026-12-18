@@ -12,6 +12,29 @@ $mock = @{clock=1800000000; boot=1799000000; restarts=0; ack=''; phases=@(); pol
 function Get-Epoch { $mock.clock }
 function Get-Boot { $mock.boot }
 function Test-Pending { $mock.pending }
+# 用临时目录验证真实心跳的落盘、复用和轮换。
+& {
+  $root = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+  $initialBoot = $mock.boot
+  try {
+    [void][IO.Directory]::CreateDirectory((Join-Path $root 'state'))
+    [void][IO.Directory]::CreateDirectory((Join-Path $root 'outbox'))
+    [IO.File]::WriteAllText((Join-Path $root 'state/host.txt'),'local')
+    $file = Join-Path $root 'outbox/capability.json'
+    Publish-Capability
+    $first = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file))
+    Assert-True ($first.host -eq 'local' -and $first.probe -cmatch '^[0-9a-f]{32}$')
+    Publish-Capability
+    Assert-True ((ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file))).probe -ceq $first.probe)
+    $mock.boot++
+    Publish-Capability
+    $next = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file))
+    Assert-True ($next.boot -eq $mock.boot -and $next.probe -cne $first.probe)
+  } finally {
+    $mock.boot = $initialBoot
+    [IO.Directory]::Delete($root,$true)
+  }
+}
 function Publish-Capability {}
 function Get-CimInstance($ClassName,$Filter) {
   if ($ClassName -eq 'Win32_ComputerSystem') { return @{UserName=$mock.user} }
