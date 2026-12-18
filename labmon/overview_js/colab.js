@@ -2383,23 +2383,15 @@ function colabEndedListHtml(endedEntries, now) {
   if (!endedEntries.length) return `<div class="empty">暂无近期已结束历史实例。</div>`;
   return `<div class="colab-ended-list">${endedEntries.map(e => {
     const spec = ephemeralSpec(e);
-    const st = hostState(e, now);
+    const m = ephEndedMeta(e, now);
     const up = ephemeralUptime(e, now);
-    const lostRun = ephEndedLost(e);
-    const badgeCls = e.releasing ? "b-warn" : lostRun ? "b-bad" : st.cls;
-    const badgeTxt = e.releasing ? "释卡待确认" : lostRun ? "意外掉线" : (st.detail || st.label);
     const cuMeta = colabEndedCuMeta(e);
-    const reason = e.releasing
-      ? (e.error || "释卡未确认，实例可能仍在计费")
-      : e.released
-        ? (e.release_reason || "已正常释放")
-        : (e.error || "已离线");
     let timeHtml = up.html;
     if (e.started_at && e.down_at) {
       const endTxt = tsMD(e.started_at) === tsMD(e.down_at) ? tsHM(e.down_at) : tsNear(e.down_at);
       timeHtml = `${esc(tsNear(e.started_at))} → ${esc(endTxt)} · ${up.html}`;
     } else if (e.down_at) {
-      timeHtml = `${up.html} · ${esc(tsNear(e.down_at))} 结束`;
+      timeHtml = `${up.html} · ${esc(tsNear(e.down_at))} ${m.endVerb}`;
     }
     const taskHtml = colabEndedTaskSummary(e);
     const dh = DH.host(e.id);
@@ -2407,12 +2399,12 @@ function colabEndedListHtml(endedEntries, now) {
       <div class="colab-ended-main">
         <div class="colab-ended-hd">
           <span class="colab-ended-spec">${icon("cloud")}<b>${esc(spec)}</b></span>
-          <span class="badge ${badgeCls} tag-sm" ${tip(st.tip)}>${esc(badgeTxt)}</span>
+          <span class="badge ${m.badgeCls} tag-sm" ${tip(m.tip)}>${esc(m.badgeLabel)}</span>
           ${cuMeta ? `<span class="colab-ended-cu sm num" ${tip(cuMeta.tip)}>${esc(cuMeta.text)}</span>` : ""}
         </div>
         <div class="colab-ended-meta sm mut">
           <span class="num" ${tip(up.tip)}>${timeHtml}</span>
-          <span>${esc(reason)}</span>
+          <span>${esc(m.note)}</span>
         </div>
         ${taskHtml}
       </div>

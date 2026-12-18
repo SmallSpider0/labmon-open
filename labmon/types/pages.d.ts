@@ -20,6 +20,7 @@ declare global {
   function popMenu(menuKey: string, id: string, triggerOpts: Record<string, any>, items: Array<Record<string, any> | null | undefined>, opts?: {subPops?: Array<Record<string, any> | null | undefined>}): string;
   function ephStopPop(h: any, where?: string, label?: string): string;
   function ephEndedLost(e: any): boolean;
+  function ephEndedMeta(e: any, now?: number): {st: any; lostRun: boolean; releasing: boolean; released: boolean; badgeCls: string; badgeLabel: string; tip: string; note: string; endVerb: string};
   function closeDrw(): void;
   function accLoad(k: string): Promise<void>;
   function accClearSensitive(): void;

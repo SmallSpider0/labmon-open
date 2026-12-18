@@ -4660,5 +4660,33 @@ module.exports = function register(ctx) {
     CEvil.RR = RR;
     run(CEvil, 'colabPoolAct("racks-tab", {cpid: "colab:boss", tab: "history"})');
     clean(el(CEvil, "view").innerHTML, "#1373 恶意历史实例字段 XSS 转义");
+
+    // 8. R1 P1 回归：ephEndedMeta 唯一投影确保 releasing / lost_jobs / released / 离线在 colabEndedListHtml、ephEndedRows 与 hostDrawer 完全一致
+    const relEntry = {
+      id: "colab-boss-releasing", label: "Colab A100 释卡中", project: "proj-a", ephemeral: true,
+      colab_pool: "colab:boss", spec: "A100 高内存", accel: "A100", instance_id: "inst-boss-rel",
+      started_at: snap.generated - 3600, down_at: snap.generated - 120,
+      released: false, releasing: true, release_reason: null, error: null, lost_jobs: [], cu_rate: 11.77, done: [],
+    };
+    const relSnap = structuredClone(snap);
+    relSnap.ephemeral_ended.push(relEntry);
+    const CRel = mkCtx(ovSrc, relSnap, {hash: "#/colab/mine", filename: "overview.js", me: meBoss});
+    CRel.RR = RR;
+    const relMeta = run(CRel, 'ephEndedMeta(D.ephemeral_ended.find(e => e.id === "colab-boss-releasing"))');
+    ok(relMeta.badgeCls === "b-warn" && relMeta.badgeLabel === "释卡待确认", "releasing 态徽标样式与文案必须统一");
+    ok(relMeta.note === "释卡未确认，实例可能仍在计费，请核对 colab stop", "releasing 缺省原因必须统一为完整提示");
+    run(CRel, 'colabPoolAct("racks-tab", {cpid: "colab:boss", tab: "history"})');
+    const colabRelHtml = el(CRel, "view").innerHTML;
+    const rowsRelHtml = run(CRel, 'ephEndedRows([D.ephemeral_ended.find(e => e.id === "colab-boss-releasing")], "hosts")');
+    const drwRelHtml = drw(CRel, "#/host-drw/colab-boss-releasing");
+    for (const [label, html] of [["Colab历史列表", colabRelHtml], ["ephEndedRows", rowsRelHtml], ["hostDrawer", drwRelHtml]]) {
+      has(html, "释卡待确认", `${label} 应展示统一释卡待确认徽标`);
+      has(html, "b-warn", `${label} 应使用统一 b-warn 徽标样式`);
+      has(html, "释卡未确认，实例可能仍在计费，请核对 colab stop", `${label} 应展示完全一致的释卡未确认默认提示`);
+    }
+    const lostMeta = run(CRel, 'ephEndedMeta(D.ephemeral_ended.find(e => e.id === "colab-boss-ended-lost"))');
+    ok(lostMeta.badgeCls === "b-bad" && lostMeta.badgeLabel === "意外掉线" && lostMeta.note === "实例被平台抢占断开", "lost_jobs 态投影应一致");
+    const okMeta = run(CRel, 'ephEndedMeta(D.ephemeral_ended.find(e => e.id === "colab-boss-ended-ok"))');
+    ok(okMeta.badgeLabel === "已释放" && okMeta.note === "空闲排空自动释卡", "released 态投影应一致");
   });
 };
