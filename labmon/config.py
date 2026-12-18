@@ -786,6 +786,36 @@ def check_user_root_prefix(urp: object, ctx: str, *, allow_tilde: bool = False) 
     return urp
 
 
+MAINT_DEFAULTS = {"maint_auto": False, "maint_window": "02:00-07:00", "maint_before_days": 5,
+                  "maint_security": False, "maint_dashboard": False, "maint_win_task": False}
+
+
+def _check_dashboard(hosts: list[dict]) -> None:
+    if sum(bool(h.get("maint_dashboard")) for h in hosts if not h.get("returned")) > 1:
+        raise ConfigError("同一看板最多绑定一台维护宿主机")
+
+
+def _check_maintenance(h: dict) -> None:
+    for key in h:
+        if key.startswith("maint_") and key not in MAINT_DEFAULTS:
+            raise ConfigError(f"不支持主机配置 {key}")
+    days, window = h["maint_before_days"], h["maint_window"]
+    if type(days) is not int or not 1 <= days <= 14:
+        raise ConfigError("maint_before_days 要填 1–14 的整数")
+    if not isinstance(window, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]-(?:[01][0-9]|2[0-3]):[0-5][0-9]", window) or window[:5] == window[6:]:
+        raise ConfigError("maint_window 要填起止时间不同的窗口，如 02:00-07:00")
+    for k, default in MAINT_DEFAULTS.items():
+        if isinstance(default, bool) and type(h[k]) is not bool:
+            raise ConfigError(f"{k} 要写 true 或 false")
+    if h["maint_win_task"] and not h["maint_dashboard"]:
+        raise ConfigError("Windows 执行器仅限本地看板宿主")
+    if h["maint_auto"] or h["maint_win_task"]:
+        from . import caps
+        c = caps.host_caps(h, pool_map={})
+        if h.get("borrow_until") or c.tenancy != "public" or not caps.supports(c, "host_maint")[0]:
+            raise ConfigError("只有公共常驻受管主机可开启自动维护或出票")
+
+
 def host_defaults(h: dict) -> dict:
     """一台主机的缺省值（项目配置的 [[hosts]] 与用户级主机清单共用）：端口、Python、分类、传输通道与共享域、
     工作根目录（data_root：集群主机缺省 /data/labmon，独立主机缺省 ~/.local/share/labmon/work）、
@@ -825,7 +855,8 @@ def host_defaults(h: dict) -> dict:
         mw = check_member_weights(h.get("member_weights"), f"主机 {hid}")
     urp = check_user_root_prefix(h.get("user_root_prefix"), f"主机 {hid} 的", allow_tilde=True)
     default_root = STANDALONE_DATA_ROOT if standalone else "/data/labmon"
-    h = {"port": 22, "python": "python3", "data_root": default_root, **h}
+    h = {**MAINT_DEFAULTS, "port": 22, "python": "python3", "data_root": default_root, **h}
+    _check_maintenance(h)
     if urp is not None:
         h["user_root_prefix"] = urp
     if has_star_user and pub_sa:
@@ -1481,6 +1512,7 @@ def user_hosts() -> list[dict]:
         return []
     d = _read_toml(hf)
     hosts = [dict(h) for h in d.get("hosts", [])]
+    _check_dashboard(hosts)
     if any(is_shared_host(str(h.get("id"))) for h in hosts):
         bad = next(str(h.get("id")) for h in hosts if is_shared_host(str(h.get("id"))))
         raise ConfigError(f"{hf} 的 [[hosts]] 不能叫 {bad}：它是共享清单入口（算力池或域）的保留 id")
@@ -2985,6 +3017,7 @@ def _check_hosts_toml(text: str) -> dict:
             raise ConfigError(f"主机清单里有重复的 id：{hid}")
         seen.add(hid)
         host_defaults(h)
+    _check_dashboard(d.get("hosts") or [])
     return d
 
 

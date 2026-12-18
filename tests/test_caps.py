@@ -27,6 +27,12 @@ T0 = 1765000000.0
 # 显式能力矩阵期望：CAP_PROFILES 的 12 个档案 × FEATURE_NEEDS 全部 26 项功能。
 # 元测试强制要求：新增 FEATURE_NEEDS 项或新增 CAP_PROFILES 档案都必须在此表补全期望，防遗漏。
 EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
+    "host_maint": {
+        "scm_self": True, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
+        "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
+        "leased_other": True, "pool_member": True, "colab_ephemeral": False, "colab_agent": False, "colab_pool": False,
+    },
+    "win_maint_task": {name: False for name in CP.CAP_PROFILES},
     "queue": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,

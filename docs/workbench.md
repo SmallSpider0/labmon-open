@@ -128,9 +128,10 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 下表由 `caps.render_caps_matrix_md()` 对全部正交主机档案（`CAP_PROFILES`）与全量 `FEATURE_NEEDS` 单源生成，并由 `tests/test_caps.py` 自动比对防漂移（`✓` 表示支持，`—` 表示不支持且页面/CLI 会给出自然中文原因）：
 
 <!-- BEGIN:HOST_CAPS_MATRIX -->
-
 | 功能（`FEATURE_NEEDS`） | 自用集群机 | 组员自动机 | 同盘借来机 | 换人借用机 | 公共独立 SSH | 个人 Agent Mac | 个人共享 Win | 外租独立机 | 算力池成员 | Colab 临时机 | Colab(Agent) | Colab 池实例 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `host_maint` 主机维护 | ✓ | — | — | — | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — |
+| `win_maint_task` Windows 自动更新 | — | — | — | — | — | — | — | — | — | — | — | — |
 | `shared_board` 共享主机看板 | — | — | — | — | ✓ | — | ✓ | ✓ | — | — | — | — |
 | `platform_fault` 平台故障待修 | ✓ | ✓ | ✓ | ✓ | — | — | — | — | ✓ | — | — | — |
 | `queue` 清单排队与多车道 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
@@ -167,7 +168,6 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 | `colab_runtime_guard` Colab 池独立看门狗 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_warm_reuse` Colab 池互信热卡连续复用 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `gpu_idle_tight` 按 CU 速率收紧 GPU 空转告警 | — | — | — | — | — | — | — | — | — | ✓ | ✓ | ✓ |
-
 <!-- END:HOST_CAPS_MATRIX -->
 
 ### 项目页（`#/p/<id>`）
