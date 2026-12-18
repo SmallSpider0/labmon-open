@@ -335,11 +335,13 @@ function drawer(r) {
     el.classList.remove("on"); el.setAttribute("aria-hidden", "true"); document.documentElement.classList.remove("drw-on");
     setTimeout(() => { if (!DKEY) { pane.innerHTML = ""; if (typeof helpPruneShadows === "function") helpPruneShadows(); } }, 320);
     const i = k.indexOf(":"), dk = k.slice(0, i), dhMap = {homecust: DH.homeCustom, colabedit: DH.colabEdit, colabgrab: DH.colabGrab, logtail: DH.logtail};
-    const h = dk === "colabedit" && prevSec ? DH.colabEdit(k.slice(i + 1), prevSec) : (dhMap[dk] ? dhMap[dk](k.slice(i + 1)) : (DH[dk] ? DH[dk](k.slice(i + 1)) : "#/"));
+    const rawId = k.slice(i + 1);
+    const id = dk === "colabedit" && prevSec && rawId.endsWith(":" + prevSec) ? rawId.slice(0, -(prevSec.length + 1)) : rawId;
+    const h = dk === "colabedit" && prevSec ? DH.colabEdit(id, prevSec) : (dhMap[dk] ? dhMap[dk](id) : (DH[dk] ? DH[dk](id) : "#/"));
     if (back) document.querySelector(`#view [data-drw="${CSS.escape(h)}"], #view [data-go="${CSS.escape(h)}"], #top [data-drw="${CSS.escape(h)}"]`)?.focus({preventScroll: true});    // 光标回到点开它的卡片（项目的「管理」在顶栏）
     return;
   }
-  const key = `${d.k}:${d.id}`;
+  const key = d.k === "colabedit" && d.section ? `${d.k}:${d.id}:${d.section}` : `${d.k}:${d.id}`;
   if (DKEY && DKEY !== key && DKEY.startsWith("person:")) { FDK = {}; if (FPED && !FPED.isNew) FPED = null; }
   if (DKEY?.startsWith("renew:") && d.k !== "renew") renewLeave();     // 切到别的抽屉也算离开续租
   if (DKEY === "auto:" && d.k !== "auto") autoOpsLeave();
@@ -373,7 +375,6 @@ function drawer(r) {
     pane.focus({preventScroll: true}); hideTip(); helpTipClose();
   }
   if (d.k === "help" && typeof helpDrawerSync === "function") helpDrawerSync(pane);
-  if (d.k === "colabedit" && typeof colabEditSync === "function") colabEditSync(pane, d.section || "");
   if (d.k === "logtail" && typeof logTailFillPre === "function" && WLT?.data?.text) {
     logTailFillPre(WLT.data.text, WLT.autoScroll !== false, pane, prevLtTop);
   }

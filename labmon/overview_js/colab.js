@@ -3259,8 +3259,8 @@ function colabOwnerSteps(pid, p, opts = {}) {
   const s4Desc = step4Ok
     ? (pushNeed ? "已投入使用；建议顺手配好手机推送，掉线或异常时第一时间提醒。" : "池已投入使用。")
     : (isEmptyGuide
-        ? "激活池后向本池提交第一条实验任务，或在「设置」里邀请队友一起共享使用。"
-        : "向本池提交第一条实验任务，或在「设置」里邀请队友一起共享使用。");
+        ? "激活池后向本池提交第一条实验任务，或在「邀请成员」里邀请队友一起共享使用。"
+        : "向本池提交第一条实验任务，或在「邀请成员」里邀请队友一起共享使用。");
   const s4Acts = isEmptyGuide
     ? ""
     : (step4Ok
@@ -3436,7 +3436,7 @@ function colabMultiPoolGhostCard(shellPool, mode) {
   if (mode === "invite" || mode === "empty") return `<aside class="card colab-multi-ghost">
     <div class="colab-ghost-row">
       ${icon("cloud")}<b>${mode === "empty" ? "暂未加入他人共享的 Colab 池" : "支持加入多个共享 Colab 池"}</b>
-      <span class="sm mut">其他成员在池设置里邀请你的账号后，接受邀请就会显示在这里</span>
+      <span class="sm mut">池主在「邀请成员」里邀请你的账号后，接受邀请就会显示在这里</span>
     </div>
   </aside>`;
   const pid = shellPool?.pool_id || `colab:${shellPool?.owner || ME?.name || "me"}`;
@@ -3570,7 +3570,7 @@ function colabPoolHeaderActs(p) {
     const items = [
       {
         label: "设置",
-        sub: "成员、云盘同步与本机供给端",
+        sub: "订阅、云盘同步与本机供给端",
         ico: "gear",
         drw: DH.colabEdit(pid),
       },
@@ -4262,7 +4262,7 @@ function logTailDrawer(rawQuery) {
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
 
-/* ---------- 「编辑 Colab 池」右侧抽屉（#/colab/edit/<pool_id>[/members]，复刻 poolDrawer 风格） ---------- */
+/* ---------- 「编辑 Colab 池 / 成员与邀请」右侧抽屉（#/colab/edit/<pool_id> 与 #/colab/edit/<pool_id>/members） ---------- */
 /** @type {any} */
 let CED = null;
 function colabEditLeave() { CED = null; }
@@ -4271,6 +4271,7 @@ function colabEditLeave() { CED = null; }
  * @param {string} [section]
  */
 function colabEditInit(pid, section = "") {
+  const mode = section === "members" ? "members" : "settings";
   const existing = colabPoolsList().find(x => x.pool_id === pid);
   const p = existing || {
     pool_id: pid, owner: pid.replace(/^colab:/, ""), label: `${pid.replace(/^colab:/, "")} 的 Colab 池`,
@@ -4319,11 +4320,14 @@ function colabEditInit(pid, section = "") {
   const preMembers = D?._colab_members?.[pid] || null;
   const isOwner = !!p.is_owner;
   const canManageW = colabCanManageWeights(p);
+  const needMembers = mode === "members" || !isOwner;
+  const needHost = mode === "settings";
   const initActive = Array.isArray(preMembers?.active)
     ? preMembers.active.filter(m => m && m.role !== "owner" && String(m.user || "").toLowerCase() !== ownerLow).map(m => String(m.user))
     : [...extraMems];
   CED = {
     pid,
+    mode,
     owner,
     wasOwner: isOwner,
     wasCanManageWeights: canManageW,
@@ -4334,28 +4338,23 @@ function colabEditInit(pid, section = "") {
     pickQ: "",
     tokenOnce: null,
     hostView: null,
-    hostLoading: LIVE,
+    hostLoading: LIVE && needHost,
     activeMembers: initActive,
     pendingInvites: Array.isArray(preMembers?.pending) ? [...preMembers.pending] : [],
     revocations: Array.isArray(preMembers?.revocations) ? [...preMembers.revocations] : [],
     inviteDraft: [],
     membersData: preMembers,
-    membersLoading: LIVE && !!ME?.account && (isOwner || canManageW) && !preMembers,
+    membersLoading: LIVE && !!ME?.account && (isOwner || canManageW) && needMembers && !preMembers,
     membersErr: null,
     membersReqId: 0,
     memberBusy: {},
-    scrollTarget: section || "",
-    lastSection: section || "",
-    scrollDone: false,
-    scrollAfterLoad: section === "members",
-    userScrolled: false,
     origWeights,
     origForm: {...initForm, weights: {...initWeights}},
     form: initForm,
   };
-  if (LIVE && isOwner) extCandsNeed();
-  if (LIVE) colabLoadHostView(CED);
-  if (LIVE && ME?.account && (isOwner || canManageW)) colabLoadMembers(CED);
+  if (LIVE && isOwner && mode === "members") extCandsNeed();
+  if (LIVE && needHost) colabLoadHostView(CED);
+  if (LIVE && ME?.account && (isOwner || canManageW) && needMembers) colabLoadMembers(CED);
 }
 async function colabLoadHostView(st) {
   try {
@@ -4787,14 +4786,8 @@ const COLAB_CU_LIMITS = [
  * @param {string} [section]
  */
 function colabEditDrawer(pid, section = "") {
-  if (!CED || CED.pid !== pid) colabEditInit(pid, section);
-  else if (section && section !== CED.lastSection) {
-    CED.scrollTarget = section;
-    CED.scrollDone = false;
-    CED.scrollAfterLoad = section === "members" && !!CED.membersLoading;
-    CED.userScrolled = false;
-  }
-  CED.lastSection = section || "";
+  const mode = section === "members" ? "members" : "settings";
+  if (!CED || CED.pid !== pid || CED.mode !== mode) colabEditInit(pid, mode);
   const st = CED, f = st.form;
   const p = colabPoolsList().find(x => x.pool_id === pid);
   const now = D.generated || Date.now() / 1000;
@@ -4804,6 +4797,22 @@ function colabEditDrawer(pid, section = "") {
   const canViewAdminMembers = isOwner || colabCanManageWeights(p);
   const isMulti = (st.activeMembers || []).length >= 1;
   const dis = !LIVE || !isOwner || st.busy ? " disabled" : "";
+  const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
+  const noteHtml = st.note ? `<div class="rn-state">${esc(st.note)}</div>` : "";
+
+  if (mode === "members") {
+    const memSec = colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
+    const weightSec = colabWeightSec(st, p, owner, isOwner, canEditWeights);
+    const saveWBtn = canEditWeights && isMulti
+      ? `<button type="button" class="btn pri" data-ced="save"${!LIVE || st.busy ? " disabled" : ""}>${st.busy ? "保存中…" : "保存成员权重"}</button>`
+      : "";
+    const footBtns = saveWBtn
+      ? `${saveWBtn}<button type="button" class="btn" data-dclose>关闭</button>`
+      : `<button type="button" class="btn" data-dclose>关闭</button>`;
+    return dHead(`<span class="fav">${icon("users")}</span>`, `成员与邀请 · ${esc(f.label || pid)}`, `${esc(pid)} · 池主 ${esc(owner)}`)
+      + `<div class="db">${errHtml}${noteHtml}${memSec}${weightSec}</div>`
+      + `<footer class="dft"><div class="rn">${footBtns}</div></footer>`;
+  }
 
   const targets = colabConfiguredTargets(st.hostView, p);
   const basicSec = `<section class="card"><div class="chd wrap"><b>基础配置</b><code class="sm">${esc(pid)}</code></div>
@@ -4866,8 +4875,8 @@ function colabEditDrawer(pid, section = "") {
     </details>
   </section>`;
 
-  const memSec = colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
-  const weightSec = colabWeightSec(st, p, owner, isOwner, canEditWeights);
+  const memSec = isOwner ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
+  const weightSec = isOwner ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
 
   const showManualExp = p?.pre_open !== false;
   const subSec = isOwner ? `<section class="card"><div class="chd wrap"><b>月度订阅与到期提醒</b><span class="sp"></span>
@@ -4948,8 +4957,6 @@ function colabEditDrawer(pid, section = "") {
     showNever: false,
   })) : "";
 
-  const errHtml = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
-  const noteHtml = st.note ? `<div class="rn-state">${esc(st.note)}</div>` : "";
   const saveBtn = `<button type="button" class="btn pri" data-ced="save"${actionDis}>${st.busy ? "保存中…" : "保存设置"}</button>`;
   const adminWBtn = !isOwner && canEditWeights && isMulti
     ? `<button type="button" class="btn pri" data-ced="save"${!LIVE || st.busy ? " disabled" : ""}>${st.busy ? "保存中…" : "保存成员权重"}</button>`
@@ -4964,48 +4971,6 @@ function colabEditDrawer(pid, section = "") {
   return dHead(`<span class="fav">${icon("cloud")}</span>`, `${drwTitle} · ${esc(f.label || pid)}`, `${esc(pid)} · 池主 ${esc(owner)}`)
     + `<div class="db">${errHtml}${noteHtml}${basicSec}${memSec}${weightSec}${memberAiSec}${subSec}${provSec}</div>`
     + `<footer class="dft"><div class="rn">${footBtns}</div></footer>`;
-}
-
-/**
- * 编辑 Colab 池抽屉渲染后按目标段定位（如 #/colab/edit/<pid>/members 直达成员与邀请区）。
- * 首次渲染与异步成员加载完成后最多各校准一次，用户主动滚动或点击后立即停手，不抢焦点。
- * @param {any} pane
- * @param {string} [section]
- */
-function colabEditSync(pane, section = "") {
-  if (!CED || section !== "members" || CED.scrollTarget !== "members") return;
-  const sec = pane?.querySelector?.('[data-colab-mem-sec="1"]');
-  if (!sec) return;
-  const body = pane?.querySelector?.(".db");
-  const st = CED;
-  const scrollToSec = () => scrollDrawerTo(pane, sec, 8);
-  if (!st.scrollDone) {
-    if (body && typeof body.addEventListener === "function") {
-      const markUser = () => {
-        if (CED !== st) return;
-        st.userScrolled = true;
-        st.scrollAfterLoad = false;
-        st.scrollTarget = "";
-      };
-      body.addEventListener("wheel", markUser, {once: true, passive: true});
-      body.addEventListener("touchstart", markUser, {once: true, passive: true});
-      body.addEventListener("pointerdown", markUser, {once: true, passive: true});
-    }
-    scrollToSec();
-    sec.classList?.remove?.("colab-mem-focus");
-    sec.classList?.add?.("colab-mem-focus");
-    st.scrollDone = true;
-    if (!st.membersLoading) {
-      st.scrollAfterLoad = false;
-      st.scrollTarget = "";
-    }
-    return;
-  }
-  if (st.scrollAfterLoad && !st.membersLoading) {
-    if (!st.userScrolled) scrollToSec();
-    st.scrollAfterLoad = false;
-    st.scrollTarget = "";
-  }
 }
 
 /** @param {HTMLInputElement} el */
@@ -5166,21 +5131,7 @@ function colabValidateEditForm(st) {
   if (Number(idleStr) !== Number(orig.idle_release_s)) cfgPatch.idle_release_s = Number(idleStr);
   if (!!f.require_drive_sync !== !!orig.require_drive_sync) cfgPatch.require_drive_sync = !!f.require_drive_sync;
 
-  const owner = st.owner || st.pid.replace(/^colab:/, "");
-  const activeMembers = [owner, ...(st.activeMembers || [])];
-  /** @type {Record<string, number> | null} */
-  let weightNorm = null;
-  if (activeMembers.length >= 2) {
-    const wv = colabValidateWeights(st, activeMembers);
-    if (wv.err) return {err: wv.err};
-    if (wv.changed) {
-      cfgPatch.member_weights = wv.payload;
-      weightNorm = wv.normCur;
-    }
-  }
-
-  const toInvite = [...(st.inviteDraft || [])];
-  return {err: null, cfgPatch, subPatch, toInvite, weightNorm};
+  return {err: null, cfgPatch, subPatch};
 }
 
 async function colabPost(url, body, desc) {
@@ -5190,7 +5141,7 @@ async function colabPost(url, body, desc) {
   return j;
 }
 
-// 非池主管理员代改权重保存：仅提交 {"member_weights": ...} 并在成功后刷新视图（严格基于正式成员）。
+// 仅保存成员调度权重（成员抽屉池主与非池主管理员共用）：仅提交 {"member_weights": ...}，不碰池基础配置。
 async function colabSaveWeightsOnly(st) {
   const owner = st.owner || st.pid.replace(/^colab:/, "");
   const members = [owner, ...(st.activeMembers || [])];
@@ -5241,16 +5192,20 @@ async function colabSendInviteDraft(st) {
 async function colabSave(st) {
   const p = colabPoolsList().find(x => x.pool_id === st.pid);
   const isOwner = colabCanEdit(st.pid);
+  if (st.mode === "members") {
+    if (isOwner || colabCanManageWeights(p)) return colabSaveWeightsOnly(st);
+    return;
+  }
   if (!isOwner) {
     if (colabCanManageWeights(p)) return colabSaveWeightsOnly(st);
     return;
   }
   const v = colabValidateEditForm(st);
   if (!("cfgPatch" in v)) { st.err = v.err; return render(false); }
-  const {cfgPatch, subPatch, toInvite, weightNorm} = v;
+  const {cfgPatch, subPatch} = v;
   const cfgKeys = Object.keys(cfgPatch);
   const hasSub = Object.keys(subPatch).length > 0;
-  if (!cfgKeys.length && !toInvite.length && !hasSub) {
+  if (!cfgKeys.length && !hasSub) {
     st.note = "当前配置没有改动";
     return render(false);
   }
@@ -5259,36 +5214,24 @@ async function colabSave(st) {
   st.busy = true;
   render(false);
   try {
-    if (toInvite.length) {
-      const sent = await colabSendInviteDraft(st);
-      for (const u of sent) done.push(`邀请 ${u}`);
-    }
     if (cfgKeys.length) {
       await colabPost(url("/config"), cfgPatch, "保存池配置");
-      for (const key of cfgKeys) {
-        if (key === "member_weights") st.origWeights = {...(weightNorm || {})};
-        else st.origForm[key] = form[key];
-      }
-      done.push(cfgKeys.length === 1 && cfgKeys[0] === "member_weights" ? "成员调度权重" : "基础与策略配置");
+      for (const key of cfgKeys) st.origForm[key] = form[key];
+      done.push("基础与策略配置");
     }
     if (hasSub) {
       await colabPost("api/ephemeral/colab", subPatch, "保存订阅与到期日");
       for (const key of ["sub_grant_day", "sub_monthly_cu", "sub_start_date", "expire_at"]) st.origForm[key] = form[key];
       done.push("订阅与到期日");
     }
-    st.note = toInvite.length && !cfgKeys.length && !hasSub
-      ? "已发送邀请，等待对方确认 Google 邮箱后入池"
-      : "已保存 Colab 池配置";
+    st.note = "已保存 Colab 池配置";
     if (CED === st) cmsg(st.note);
   } catch (e) {
     const prefix = done.length ? `已完成：${done.join("、")}；后续步骤失败：` : "";
     st.err = prefix + colabFriendlyErr(e.message, "保存配置失败");
   } finally {
     st.busy = false;
-    if (done.length) {
-      if (CED === st && ME?.account) colabLoadMembers(st);
-      poll();
-    }
+    if (done.length) poll();
     if (CED === st) render(false);
   }
 }
@@ -5353,6 +5296,10 @@ async function colabEditAct(act, d = {}) {
   if (!LIVE || ME?.write === false) return;
   st.note = null;
   if (act === "save") {
+    if (st.mode === "members") {
+      if (canEditW) return colabSaveWeightsOnly(st);
+      return;
+    }
     if (isOwner) {
       if (st.hostLoading) return;
       return colabSave(st);

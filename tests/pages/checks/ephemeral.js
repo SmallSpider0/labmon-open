@@ -313,8 +313,13 @@ module.exports = function register(ctx) {
     const drwHtml = el(C, "drwp").innerHTML;
     clean(drwHtml, "#386/#1173 colabEditDrawer");
     has(drwHtml, "编辑 Colab 池");
-    has(drwHtml, "成员与邀请管理");
     has(drwHtml, "Drive");
+    ok(!drwHtml.includes("成员与邀请管理"), "池主设置抽屉不应再渲染成员与邀请管理");
+    run(C, 'nav("#/colab/edit/colab%3Aalice/members")');
+    ok(run(C, 'DKEY') === "colabedit:colab:alice:members", "成员抽屉 DKEY 应为 colabedit:colab:alice:members");
+    const memDrwHtml = el(C, "drwp").innerHTML;
+    clean(memDrwHtml, "#386/#1426 colabEditDrawer members");
+    has(memDrwHtml, "成员与邀请管理");
     run(C, "closeDrw()");
     ok(run(C, "DKEY") === null && !el(C, "drw").classList.contains("on"), "closeDrw 应关闭编辑抽屉");
   });
@@ -1141,28 +1146,18 @@ module.exports = function register(ctx) {
     run(C, 'colabHistAct("tab", "colab:boss", "vram")');
     clean(el(C, "view").innerHTML, "#1173 切 显存 Tab");
 
-    // 4. 「编辑 Colab 池」抽屉：真实启动命令、configured 令牌轮换、搜索全选并集保留既有成员、订阅半填校验与脏字段提交
+    // 4. 「编辑 Colab 池」与「成员与邀请」抽屉：真实启动命令、configured 令牌轮换、搜索全选并集保留既有成员、订阅半填校验与脏字段提交
     run(C, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const hEdit = el(C, "drwp").innerHTML;
     clean(hEdit, "#1173 编辑 Colab 池抽屉");
     has(hEdit, "编辑 Colab 池");
-    has(hEdit, 'data-upick="colab_members"', "编辑抽屉应复用多选成员选择器");
-    has(hEdit, "成员与邀请管理");
+    ok(!hEdit.includes("成员与邀请管理"), "池主设置抽屉不应包含成员与邀请管理");
     has(hEdit, "labmon colab host run --pool colab:boss", "供给端启动命令须为真实 CLI 命令 labmon colab host run --pool");
     ok(!hEdit.includes("colab provider run"), "严禁出现不存在的 labmon colab provider run 命令");
     has(hEdit, "轮换供给端令牌", "configured=true 时按钮应为轮换供给端令牌");
     ok(run(C, 'CED.form.require_drive_sync === true && CED.form.expire_at === ""'),
       "effective_require_drive_sync=true 应真实勾选；无手填 expire_at 时保持空串不塞时间戳");
-    // 移出正式成员二次确认应写明取消排队、停止在跑与撤销托管 Drive 共享；筛选 carol 后点全选：将 carol 加入邀请草稿且保留既有邀请草稿（取并集）
-    await run(C, 'colabEditAct("remove-member", {u: "bob"})');
-    has(el(C, "drwp").innerHTML, "立即取消其在本池的排队任务、停止在跑任务", "移除成员警示应说明真实取消/停止后果");
-    run(C, 'popClose()');
-    run(C, 'CED.inviteDraft = ["dave"]; CED.pickQ = "carol"; colabEditUserPick("all", "")');
-    ok(run(C, 'CED.inviteDraft.includes("dave") && CED.inviteDraft.includes("carol") && !CED.activeMembers.includes("carol")'),
-      "筛选状态下全选必须与既有邀请草稿取并集，且不直接塞入正式成员");
-    await run(C, 'colabEditAct("send-invites")');
-    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol"), "发送邀请应调用 /members/add 邀请 carol");
     // 订阅只填一半时应拦截报错且保留草稿不清空
     run(C, 'CED.form.sub_grant_day = "15"; CED.form.sub_monthly_cu = ""; colabEditAct("save")');
     ok(run(C, 'Boolean(CED.err && CED.err.includes("同时填写"))'), "订阅只填发放日不填月赠额应拦截报错");
@@ -1185,9 +1180,24 @@ module.exports = function register(ctx) {
       await run(C, `colabEditAct("${act}", {cpYes:"1"})`);
       ok(sent() === 1, "确认后才可轮换或撤销");
     }
+    // 切到独立「成员与邀请」抽屉：多选邀请选择器、移出确认弹窗、筛选全选并集与发送邀请
+    run(C, 'nav("#/colab/edit/colab%3Aboss/members")');
+    await new Promise(r => setTimeout(r, 15));
+    const hMem = el(C, "drwp").innerHTML;
+    clean(hMem, "#1173/#1426 成员与邀请抽屉");
+    has(hMem, 'data-upick="colab_members"', "成员抽屉应复用多选成员选择器");
+    has(hMem, "成员与邀请管理");
     await run(C, 'colabEditAct("remove-member", {u: "bob"})');
+    has(el(C, "drwp").innerHTML, "立即取消其在本池的排队任务、停止在跑任务", "移除成员警示应说明真实取消/停止后果");
     has(el(C, "drwp").innerHTML, "确认将 bob 移出本池");
     ok(!calls.some(([u]) => u.endsWith("/members/remove")), "移出成员首击只提示影响");
+    run(C, 'popClose()');
+    run(C, 'CED.inviteDraft = ["dave"]; CED.pickQ = "carol"; colabEditUserPick("all", "")');
+    ok(run(C, 'CED.inviteDraft.includes("dave") && CED.inviteDraft.includes("carol") && !CED.activeMembers.includes("carol")'),
+      "筛选状态下全选必须与既有邀请草稿取并集，且不直接塞入正式成员");
+    await run(C, 'colabEditAct("send-invites")');
+    ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol"), "发送邀请应调用 /members/add 邀请 carol");
+    await run(C, 'colabEditAct("remove-member", {u: "bob"})');
     await run(C, 'colabEditAct("remove-member", {u: "bob", cpYes: "1"})');
     ok(calls.filter(([u, b]) => u.endsWith("/members/remove") && b.user === "bob").length === 1, "确认后移出指定成员");
     ok(calls.some(([u, b]) => u === "api/colab/pools/colab:boss/provider/token" && b?.action === "rotate"),
@@ -2438,12 +2448,12 @@ module.exports = function register(ctx) {
     const i104 = waitTblHtml.indexOf('data-mk="w:colab:colab:boss:104"');
     ok(i101 > 0 && i101 < i102 && i102 < i103 && i103 < i104, `排队列表必须严格保持服务端顺序，禁止前端重排: ${JSON.stringify([i101, i102, i103, i104])}`);
 
-    // 2. 编辑抽屉（池主多人池）：回显权重、近 7 天窗口 CU（非累计 cu_total）、校验非法值、支持恢复均分、留空默认 1、先加人再写权重
-    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    // 2. 成员与邀请抽屉（池主多人池）：回显权重、近 7 天窗口 CU（非累计 cu_total）、校验非法值、支持恢复均分、留空默认 1、仅提交权重不碰池基础设置
+    run(C, 'nav("#/colab/edit/colab%3Aboss/members")');
     await new Promise(r => setTimeout(r, 15));
     const hEdit = el(C, "drwp").innerHTML;
-    clean(hEdit, "#1207 多人池权重编辑抽屉");
-    has(hEdit, 'data-colab-weights="1"', "多人池编辑抽屉必须展示成员调度权重区块");
+    clean(hEdit, "#1207 多人池成员与权重抽屉");
+    has(hEdit, 'data-colab-weights="1"', "多人池成员抽屉必须展示成员调度权重区块");
     has(hEdit, 'data-cedw="boss" value="2"', "应回显 boss 权重 2");
     has(hEdit, 'data-cedw="amy" value="1"', "应回显 amy 默认权重 1");
     has(hEdit, 'data-cedw="bob" value="0.5"', "应回显 bob 权重 0.5");
@@ -2457,13 +2467,17 @@ module.exports = function register(ctx) {
       ok(run(C, 'Boolean(CED.err && CED.err.includes("权重"))'), `非法权重 ${badW} 必须拦截报错`);
     }
     ok(!calls.some(([u]) => u.endsWith("/config")), "校验失败不得发 /config 请求");
-    // 混合保存：草稿勾选邀请 carol，同时改正式成员 amy 为 3、清空 bob 恢复默认 1 -> 发出邀请且 member_weights 仅含正式成员（绝不含待确认邀请人 carol）
-    run(C, 'colabEditUserPick("toggle", "carol"); CED.form.weights.amy = "3"; CED.form.weights.bob = ""; CED.form.weights.carol = "1.5";');
+    // 发送邀请走独立即时操作，保存权重仅提交 member_weights（绝不含待确认邀请人 carol，也不碰任何池基础设置字段）
+    run(C, 'colabEditUserPick("toggle", "carol"); CED.form.weights.amy = "3"; CED.form.weights.bob = ""; CED.form.weights.carol = "1.5"; CED.form.label = "严禁误覆盖";');
+    await run(C, 'colabEditAct("send-invites")');
     await run(C, 'colabEditAct("save")');
     const addIdx = calls.findIndex(([u, b]) => u === "api/colab/pools/colab:boss/members/add" && b?.user === "carol");
     const cfgIdx = calls.findIndex(([u]) => u === "api/colab/pools/colab:boss/config");
-    ok(addIdx >= 0 && cfgIdx > addIdx, "存在待发邀请草稿与权重变更时应先发邀请再保存配置");
-    const mwSent = calls[cfgIdx][1]?.member_weights;
+    ok(addIdx >= 0 && cfgIdx > addIdx, "发邀请与保存权重应分别提交对应接口");
+    const cfgBody = calls[cfgIdx][1];
+    ok(Object.keys(cfgBody).length === 1 && "member_weights" in cfgBody,
+      "成员抽屉保存权重严禁提交除 member_weights 外的任何池配置字段：" + JSON.stringify(cfgBody));
+    const mwSent = cfgBody.member_weights;
     ok(mwSent && mwSent.boss === 2 && mwSent.amy === 3 && mwSent.bob === undefined && mwSent.carol === undefined,
       "提交的 member_weights 应省略留空/默认 1 与待确认邀请人，仅保留正式成员有效自定义权重：" + JSON.stringify(mwSent));
     // 一键恢复均分 -> 提交空对象 {}
@@ -3106,8 +3120,8 @@ module.exports = function register(ctx) {
     const lvCall = calls.find(([m, u]) => m === "POST" && u === "api/colab/pools/colab:carol/members/leave");
     ok(lvCall && JSON.stringify(lvCall[2]) === "{}", "leave 必须发空对象 {}");
 
-    // 5. 池主编辑抽屉三分区（正式成员 / 待确认邀请 / 离池撤权）、邮箱不进 data-*/tip、权重不含待确认
-    run(C, 'nav("#/colab/edit/colab%3Aboss")');
+    // 5. 池主成员与邀请抽屉三分区（正式成员 / 待确认邀请 / 离池撤权）、邮箱不进 data-*/tip、权重不含待确认
+    run(C, 'nav("#/colab/edit/colab%3Aboss/members")');
     await new Promise(r => setTimeout(r, 25));
     const hEdit = el(C, "drwp").innerHTML;
     clean(hEdit, "#1216 池主三分区成员管理抽屉");
@@ -3509,7 +3523,7 @@ module.exports = function register(ctx) {
     run(COwn, 'popToggle("menu:colab-pool-more", "colab:boss", {route: location.hash}); render(false);');
     const bossMoreHtml = el(COwn, "view").innerHTML;
     has(bossMoreHtml, 'data-drw="#/colab/edit/colab%3Aboss"', "池主「更多 ▾」菜单应包含设置抽屉入口");
-    has(bossMoreHtml, "成员、云盘同步与本机供给端", "池主「更多 ▾」菜单应展示设置项说明");
+    has(bossMoreHtml, "订阅、云盘同步与本机供给端", "池主「更多 ▾」菜单应展示设置项说明");
     has(bossMoreHtml, "复制给 AI 配好供给端", "池主「更多 ▾」菜单应保留「复制给 AI 配好供给端」一次性运维入口");
     run(COwn, 'popClose(); render(false);');
     const topHdBlocks = [...hBothOwn.matchAll(/<div class="chd wrap pool-top-hd">([\s\S]*?)<\/div>/g)].map(m => m[1]);
@@ -3536,11 +3550,16 @@ module.exports = function register(ctx) {
     has(hEdit, 'data-help="colab_guard"');
     has(hEdit, 'data-help="colab_auto_sync"');
     has(hEdit, 'data-help="colab_policy"');
-    has(hEdit, 'data-help="colab_invite_drive"');
-    has(hEdit, 'data-help="colab_queue_grab"');
     const provPart = hEdit.slice(hEdit.indexOf('data-colab-prov-sec="1"'));
     ok(provPart.indexOf("复制给 AI 自动处理") < provPart.indexOf("不用 AI，手动命令与令牌管理"),
       "编辑抽屉供给端与 Drive 体检区必须将 AI 提示词主按钮放在手动命令折叠框之前");
+    // 成员与邀请抽屉保留成员邀请与排队权重问号提示
+    run(COwn, 'nav("#/colab/edit/colab%3Aboss/members")');
+    await new Promise(r => setTimeout(r, 20));
+    const hMemDrw = el(COwn, "drwp").innerHTML;
+    clean(hMemDrw, "#1229/#1426 池主成员抽屉");
+    has(hMemDrw, 'data-help="colab_invite_drive"');
+    has(hMemDrw, 'data-help="colab_queue_grab"');
     // 抢卡抽屉名实一致：机型与巡检 + 当前抢卡任务 + 近期抢卡记录
     run(COwn, 'nav("#/colab/grab/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 20));
@@ -4369,15 +4388,15 @@ module.exports = function register(ctx) {
     }, me: bossMe});
     CBoss.RR = RR;
     page(CBoss, "#/colab");
-    run(CBoss, 'nav("#/colab/edit/colab%3Aboss")');
+    run(CBoss, 'nav("#/colab/edit/colab%3Aboss/members")');
     await new Promise(r => setTimeout(r, 25));
     const hEditDrw = el(CBoss, "drwp").innerHTML;
-    clean(hEditDrw, "#1248 池主编辑抽屉术语与池主行");
+    clean(hEditDrw, "#1248 池主成员抽屉术语与池主行");
     has(hEditDrw, "待接受邀请");
     has(hEditDrw, ">待接受<");
     has(hEditDrw, "待接受 1");
     has(hEditDrw, "已发出待接受邀请的账号已锁定");
-    ok(!hEditDrw.includes("待确认"), "池主编辑抽屉成员与邀请区不得残留「待确认」术语");
+    ok(!hEditDrw.includes("待确认"), "池主成员抽屉不得残留「待确认」术语");
     ok(run(CBoss, 'colabInviteLockedBadges(CED).helen') === "待接受", "邀请选择器锁定标签应统一为「待接受」");
     const ownerRow = hEditDrw.match(/data-colab-active-member="boss"[\s\S]*?<\/div>\s*<\/div>/)?.[0] || "";
     has(ownerRow, "池主", "池主正式成员行应展示池主标签");
@@ -4385,7 +4404,9 @@ module.exports = function register(ctx) {
     const bobRow = hEditDrw.match(/data-colab-active-member="bob"[\s\S]*?<\/div>\s*<\/div>/)?.[0] || "";
     has(bobRow, "未设邮箱", "非池主无邮箱成员行仍应如实显示「未设邮箱」");
 
-    // 4. 在编辑抽屉保存配置：抽屉内展示反馈条，但背景主页面 #view 不重复渲染 .rn-state；关闭抽屉后背景正常展示
+    // 4. 在设置抽屉保存配置：抽屉内展示反馈条，但背景主页面 #view 不重复渲染 .rn-state；关闭抽屉后背景正常展示
+    run(CBoss, 'nav("#/colab/edit/colab%3Aboss")');
+    await new Promise(r => setTimeout(r, 15));
     run(CBoss, 'CED.form.label = "Boss 新名";');
     await run(CBoss, 'colabEditAct("save")');
     await new Promise(r => setTimeout(r, 15));
@@ -5132,8 +5153,8 @@ module.exports = function register(ctx) {
     has(hRescue, "colab-guard-item is-bad", "真实抢救应展示红色抢救原因");
   });
 
-  // #1420 Colab 池卡片顶栏外置成员与邀请一级入口 + #/colab/edit/<pid>/members 直达成员与邀请区
-  t("overview", "#1420 Colab 池卡顶栏外置成员与邀请入口及直达成员区", () => {
+  // #1420/#1426 Colab 池卡片顶栏外置成员与邀请一级入口 + 独立成员与邀请抽屉拆分
+  ta("overview", "#1420/#1426 Colab 池卡顶栏外置成员与邀请入口及独立成员抽屉拆分", async () => {
     const snap = {
       generated: 1700000100,
       hosts: [],
@@ -5252,7 +5273,7 @@ module.exports = function register(ctx) {
     ok(!peerActs.includes(">邀请成员<") && !peerActs.includes(">成员<") && !peerActs.includes(">抢卡策略<"),
       `非池主不得显示池主一级按钮：${peerActs}`);
 
-    // 5. 路由直达 #/colab/edit/<pid>/members：复用唯一编辑抽屉，命中 data-colab-mem-sec="1" 且定位后不反复抢滚动
+    // 5. #1426 独立「成员与邀请」抽屉（#/colab/edit/<pid>/members）与池主「设置」抽屉（#/colab/edit/<pid>）彻底分离
     const parsed = run(C, 'parseDrw("#/colab/edit/colab%3Asolo/members")');
     ok(parsed?.drw?.k === "colabedit" && parsed?.drw?.id === "colab:solo" && parsed?.drw?.section === "members",
       "parseDrw 应解析 #/colab/edit/<pid>/members 的 section=members");
@@ -5260,62 +5281,103 @@ module.exports = function register(ctx) {
       "带 /members 段的抽屉返回标签应为「成员与邀请」");
     ok(run(C, 'dBackLabel("#/colab/edit/colab%3Asolo")') === "设置",
       "不带段的编辑抽屉返回标签应保持「设置」");
+    ok(run(C, 'typeof colabEditSync === "undefined"'), "已废弃的 colabEditSync 滚动定位辅助函数应彻底删除");
+    // 5a. 池主单人池打开 #/colab/edit/<pid>/members：纯粹只有成员与邀请相关内容，无基础配置/订阅/供给端/权重/保存按钮
     run(C, 'nav("#/colab/edit/colab%3Asolo/members")');
-    const drwHtml = el(C, "drwp").innerHTML;
-    clean(drwHtml, "#1420 colabEditDrawer members");
-    has(drwHtml, 'data-colab-mem-sec="1"', "编辑抽屉成员与邀请管理卡片应带 data-colab-mem-sec=\"1\" 锚点");
-    has(drwHtml, "成员与邀请管理", "直达成员路由应渲染成员与邀请管理区");
-    // 验证首次渲染同步定位：仅调 .db.scrollTop，绝不调用 sec.scrollIntoView（#1424 防抽屉滑入横跳）
+    ok(run(C, 'DKEY') === "colabedit:colab:solo:members", "成员抽屉 DKEY 应区分于设置抽屉");
+    const soloMemHtml = el(C, "drwp").innerHTML;
+    clean(soloMemHtml, "#1426 池主单人池成员与邀请抽屉");
+    has(soloMemHtml, "成员与邀请 · ", "成员抽屉标题应为「成员与邀请 · <池名>」");
+    has(soloMemHtml, 'data-colab-members-sec="1"', "应展示成员与邀请管理区");
+    has(soloMemHtml, 'data-colab-invite-picker="1"', "单人池成员抽屉应展示邀请选择器");
+    for (const forbidden of ["基础配置", "月度订阅与到期提醒", "本机供给端与 Drive 体检", 'data-colab-weights="1"', "保存设置", "保存成员权重"]) {
+      ok(!soloMemHtml.includes(forbidden), `单人池成员抽屉不应包含 ${forbidden}`);
+    }
+    has(soloMemHtml, ">关闭<", "单人池成员抽屉底部应只有关闭按钮");
+
+    // 5b. 池主多人池打开 #/colab/edit/<pid>/members：仅含成员与邀请 + 成员调度权重，底部为「保存成员权重」+「关闭」
+    const reqs = [];
+    C.LIVE = true;
+    C.poll = () => {};
+    C.fetch = async (u, o) => {
+      reqs.push([o?.method || "GET", String(u), o?.body ? JSON.parse(o.body) : null]);
+      if (String(u).endsWith("/members")) return {ok: true, status: 200, json: async () => ({active: [{user: "solo", role: "owner"}, {user: "bob", role: "member"}], pending: [], revocations: []})};
+      if (String(u).endsWith("/host")) return {ok: true, status: 200, json: async () => ({provider: {online: true, configured: true}})};
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    };
+    run(C, 'nav("#/colab/edit/colab%3Ateam/members")');
+    await new Promise(r => setTimeout(r, 15));
+    ok(run(C, 'DKEY') === "colabedit:colab:team:members" && run(C, 'CED.mode') === "members",
+      "多人池成员抽屉 DKEY 与 CED.mode 应正确");
+    ok(reqs.some(([m, u]) => m === "GET" && u.endsWith("/colab:team/members")), "成员抽屉应按需拉取 /members");
+    ok(!reqs.some(([m, u]) => m === "GET" && u.endsWith("/colab:team/host")), "成员抽屉不应无谓拉取 /host");
+    const teamMemHtml = el(C, "drwp").innerHTML;
+    clean(teamMemHtml, "#1426 池主多人池成员与邀请抽屉");
+    has(teamMemHtml, 'data-colab-members-sec="1"');
+    has(teamMemHtml, 'data-colab-weights="1"', "多人池成员抽屉应包含成员调度权重");
+    has(teamMemHtml, "保存成员权重", "多人池成员抽屉底部应显示保存成员权重按钮");
+    for (const forbidden of ["基础配置", "月度订阅与到期提醒", "本机供给端与 Drive 体检", "保存设置"]) {
+      ok(!teamMemHtml.includes(forbidden), `多人池成员抽屉不应包含 ${forbidden}`);
+    }
+    // 即使设置草稿被改，点「保存成员权重」也只提交 {member_weights}，严禁覆盖池设置或订阅
+    reqs.length = 0;
+    run(C, 'CED.form.label = "严禁误提交"; CED.form.require_drive_sync = false; CED.form.weights.bob = "2";');
+    await run(C, 'colabEditAct("save")');
+    const saveCalls = reqs.filter(([m]) => m === "POST");
+    ok(saveCalls.length === 1 && saveCalls[0][1] === "api/colab/pools/colab:team/config" && JSON.stringify(saveCalls[0][2]) === JSON.stringify({member_weights: {bob: 2}}),
+      `成员抽屉保存权重应仅发 /config {member_weights}：${JSON.stringify(saveCalls)}`);
+
+    // 5c. 切换回池主「设置」抽屉（#/colab/edit/<pid>）：彻底不含成员邀请/待接受/撤权/权重，且不无谓拉取 /members，不串态
+    reqs.length = 0;
+    run(C, 'nav("#/colab/edit/colab%3Ateam")');
+    await new Promise(r => setTimeout(r, 15));
+    ok(run(C, 'DKEY') === "colabedit:colab:team" && run(C, 'CED.mode') === "settings",
+      "切换到设置抽屉时 DKEY 变更且 CED.mode 重置为 settings");
+    ok(run(C, 'CED.form.label') === "团队共享 Colab 池", "切抽屉后应重置表单状态，不得残留成员抽屉脏数据");
+    ok(!reqs.some(([m, u]) => m === "GET" && u.endsWith("/colab:team/members")), "池主纯设置抽屉不应无谓请求 /members");
+    const teamSetHtml = el(C, "drwp").innerHTML;
+    clean(teamSetHtml, "#1426 池主纯设置抽屉");
+    has(teamSetHtml, "基础配置");
+    has(teamSetHtml, "月度订阅与到期提醒");
+    has(teamSetHtml, "本机供给端与 Drive 体检");
+    has(teamSetHtml, "保存设置");
+    for (const forbidden of ['data-colab-members-sec="1"', 'data-colab-invite-picker="1"', 'data-colab-weights="1"', "成员与邀请管理", "待接受邀请", "离池撤权进度"]) {
+      ok(!teamSetHtml.includes(forbidden), `池主设置抽屉严禁包含 ${forbidden}`);
+    }
+
+    // 5d. 非池主成员直接访问 #/colab/edit/<pid>/members 兜底不报错，且不含基础设置
+    C.LIVE = false;
+    run(C, 'nav("#/colab/edit/colab%3Apeer/members")');
+    const peerMemHtml = el(C, "drwp").innerHTML;
+    clean(peerMemHtml, "#1426 非池主直达成员抽屉兜底");
+    has(peerMemHtml, "成员与邀请 · ");
+    has(peerMemHtml, 'data-colab-members-ro="1"', "非池主直达成员抽屉应展示只读成员区");
+    ok(!peerMemHtml.includes("基础配置") && !peerMemHtml.includes("本机供给端与 Drive 体检"),
+      "非池主直达成员抽屉不应展示基础配置或供给端体检");
+
+    // 6. 保留 core.js:scrollDrawerTo 几何定位与回退能力（help.js / project.js 共用）
     const syncRes = run(C, `(() => {
       let sivCalls = 0;
-      const body = {scrollTop: 0, addEventListener: () => {}};
-      const sec = {offsetTop: 320, scrollIntoView: () => { sivCalls++; }, classList: {remove: () => {}, add: () => {}}};
-      const fakePane = {querySelector: sel => sel === '[data-colab-mem-sec="1"]' ? sec : sel === ".db" ? body : null};
-      CED.membersLoading = true;
-      CED.scrollTarget = "members";
-      CED.scrollDone = false;
-      CED.scrollAfterLoad = true;
-      CED.userScrolled = false;
-      colabEditSync(fakePane, "members");
-      const afterFirst = {sivCalls, top: body.scrollTop, done: CED.scrollDone, target: CED.scrollTarget};
-      // 模拟异步加载完成后内容增高（offsetTop 变大）校准一次，随后清空不再抢焦点
-      sec.offsetTop = 420;
-      CED.membersLoading = false;
-      colabEditSync(fakePane, "members");
-      const afterLoad = {sivCalls, top: body.scrollTop, target: CED.scrollTarget};
-      sec.offsetTop = 500;
-      colabEditSync(fakePane, "members");
-      // 验证 getBoundingClientRect 路径（含抽屉滑入期间横向 translateX 偏移）及 block:"nearest" 语义
       const rBody = {scrollTop: 40, getBoundingClientRect: () => ({top: 60, bottom: 460, height: 400, width: 580, left: 900})};
       const rSec = {scrollIntoView: () => { sivCalls++; }, getBoundingClientRect: () => ({top: 300, bottom: 420, height: 120, width: 540, left: 916})};
       const rPane = {querySelector: sel => sel === ".db" ? rBody : null};
       scrollDrawerTo(rPane, rSec, 8);
       const rectStartTop = rBody.scrollTop;
-      // nearest：已在可见区不跳动
       rBody.scrollTop = 100;
       const rVis = {getBoundingClientRect: () => ({top: 120, bottom: 200, height: 80, width: 540, left: 916})};
       scrollDrawerTo(rPane, rVis, 8, {block: "nearest"});
       const rectNearestStay = rBody.scrollTop;
-      // nearest：在视口下方时最小滚动露出底部
+      rBody.scrollTop = 100;
       const rBelow = {getBoundingClientRect: () => ({top: 440, bottom: 520, height: 80, width: 540, left: 916})};
       scrollDrawerTo(rPane, rBelow, 8, {block: "nearest"});
       const rectNearestDown = rBody.scrollTop;
-      // 嵌套 offsetParent 链回退（getBoundingClientRect 全 0 时）
       const cBody = {scrollTop: 0, getBoundingClientRect: () => ({top: 0, bottom: 0, height: 0, width: 0})};
       const cCard = {offsetTop: 200, offsetParent: cBody};
       const cInner = {offsetTop: 48, offsetParent: cCard, getBoundingClientRect: () => ({top: 0, bottom: 0, height: 0, width: 0})};
       scrollDrawerTo({querySelector: sel => sel === ".db" ? cBody : null}, cInner, 8);
-      return {afterFirst, afterLoad, finalTop: body.scrollTop, sivCalls, rectStartTop, rectNearestStay, rectNearestDown, chainTop: cBody.scrollTop};
+      return {sivCalls, rectStartTop, rectNearestStay, rectNearestDown, chainTop: cBody.scrollTop};
     })()`);
-    ok(syncRes.sivCalls === 0,
-      `#1424 抽屉定位严禁调用 scrollIntoView：${JSON.stringify(syncRes)}`);
-    ok(syncRes.afterFirst.top === 312 && syncRes.afterFirst.done === true,
-      `首次渲染应精准定位到成员区：${JSON.stringify(syncRes)}`);
-    ok(syncRes.afterLoad.top === 412 && syncRes.afterLoad.target === "",
-      `成员异步加载完成后应补校准一次并结束定位：${JSON.stringify(syncRes)}`);
-    ok(syncRes.finalTop === 412,
-      `后续重绘不得反复抢滚动：${JSON.stringify(syncRes)}`);
-    ok(syncRes.rectStartTop === 272 && syncRes.rectNearestStay === 100 && syncRes.rectNearestDown === 168 && syncRes.chainTop === 240,
+    ok(syncRes.sivCalls === 0 && syncRes.rectStartTop === 272 && syncRes.rectNearestStay === 100 && syncRes.rectNearestDown === 168 && syncRes.chainTop === 240,
       `scrollDrawerTo 几何定位与回退应准确：${JSON.stringify(syncRes)}`);
   });
 };
