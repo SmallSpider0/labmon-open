@@ -2,12 +2,14 @@
 """issue_watch：总控的常驻等待，遇到新 Issue、新报告或漏分诊催办时退出（Issue #44）。
 
     python3 -I tools/issue_watch.py wait [--every 300] [--reports-token 文件] [--replace]   # 后台跑；有新 Issue、新报告或漏分诊催办时打印每条并退出（退出码 0）
+    python3 -I tools/issue_watch.py wait --reports-token 文件 --reports-only  # 只监听看板问题报告与漏分诊催办，不查 GitHub Issue
     python3 -I tools/issue_watch.py mark 48 49           # 把这几个号记为已见（自己 gh issue create 开的，紧接着跑）
     python3 -I tools/issue_watch.py seen                 # 列出已见的 Issue 号
     python3 -I tools/issue_watch.py forget 43 44         # 把这几个号标回未见（测试用：下一次 wait 会报它们）
     python3 -I tools/issue_watch.py triage add/list/find # 读写本地私有分诊台账（$LABMON_STATE/issue_watch/triage.jsonl）
 
-- 每 --every 秒用 `gh issue list --state all` 查一次，与已见列表比；没有新的就接着睡，什么都不输出。
+- 默认每 --every 秒用 `gh issue list --state all` 查一次，与已见列表比；没有新的就接着睡，什么都不输出。
+- --reports-only 与默认模式共用同一把锁，跳过 gh、Issue 已见列表读写和已修复回写。
 - 新 Issue 每条一行：号、标签、标题、作者、链接；待报的新 Issue 与待处理报告在成功打印并刷新 stdout 后再记为已见，避免中途被接管或断管漏报。没见过但已经关了的直接记为已见、不报
   （停久了重挂不刷屏，#658）；未见但已处置（`status` 非空）的问题报告同样静默记为已见、不报，仅报仍待处理的（#708；兼容旧服务端未返回 `status` 时按待处理兜底）。
 - 已见列表在状态根目录（labmon.state.state_root：$LABMON_STATE，缺省 ~/.local/state/labmon）的 issue_watch/<owner>--<name>.json，
@@ -22,7 +24,7 @@
 - 报告经 labmon CLI 只读获取（`labmon report --list`），另一份已见列表记报告编号。无令牌时只查 Issue。脚本自身支持 Python 3.8+。
 - 看板不认报告令牌（labmon 退出码 4：无效、过期、吊销、作用域不够、令牌文件读不了）不重试：打完本轮新条目，
   往 stderr 说原因与重建办法，退出码 3（AUTH_RC）。总控按 AGENTS.md 非 0 不重挂，先换令牌（#658）。
-- 有令牌时，每轮把 gh 看到的“以 completed 关闭”的单号经 `labmon report fixed` 交给看板：
+- 同时监听 Issue 和报告时，每轮把 gh 看到的“以 completed 关闭”的单号经 `labmon report fixed` 交给看板：
   看板把关联这些单号的已采纳、重复报告推进为已修复（#657）。推进是幂等的、没推进时不写记录；集合没变也照交，
   因为管理员可能事后才把报告归并到早已关闭的单，只看 GitHub 一侧的变化会漏掉它。这一路任何失败（含令牌被拒）都只按 FAIL_SAY 提示、下轮重交，
   不挡新 Issue 与新报告；令牌被拒由读报告那一路发现并退出。
@@ -491,13 +493,14 @@ def new_reports(path: Path, token: Path, *, commit_reported: bool = True) -> lis
     return to_report
 
 
-def wait(every: float, path: Path, report_token: Path | None = None, *, replace: bool = False) -> int:
+def wait(every: float, path: Path, report_token: Path | None = None, *,
+         replace: bool = False, reports_only: bool = False) -> int:
     fh, tok, lock_rc = _acquire_wait_lock(path, replace=replace)
     if fh is None:
         return lock_rc
     try:
         with _sigterm_guard() as sig_state:
-            return _wait_loop(every, path, report_token, sig_state=sig_state)
+            return _wait_loop(every, path, report_token, sig_state=sig_state, reports_only=reports_only)
     except _StopRequested:
         return TERM_RC
     finally:
@@ -513,6 +516,7 @@ def _wait_loop(
     report_token: Path | None = None,
     *,
     sig_state: dict | None = None,
+    reports_only: bool = False,
 ) -> int:
     seen = None
     closed = None          # 这轮 gh 看到的已关闭（completed）单号，每轮都交给看板（#657）
@@ -529,10 +533,11 @@ def _wait_loop(
             board_fixed(report_token, closed)
         return []
 
-    checks = [("gh", check_issues)]
+    checks = [] if reports_only else [("gh", check_issues)]
     if report_token:
         checks.append(("看板", lambda: new_reports(reports_path, report_token, commit_reported=False)))
-        checks.append(("看板推进已修复", check_fixed))
+        if not reports_only:
+            checks.append(("看板推进已修复", check_fixed))
     failed = {}       # source -> [开始失败的时刻, 上次说的时刻, 最近的原因]
     while True:
         found, denied = {}, None
@@ -754,12 +759,13 @@ def _cmd_triage(a, ap: argparse.ArgumentParser) -> int:
 
 def main(argv=None) -> int:
     global REPO
-    ap = argparse.ArgumentParser(description="总控的常驻等待：出现新 Issue 才退出")
+    ap = argparse.ArgumentParser(description="总控的常驻等待与分诊台账")
     ap.add_argument("--repo", default=REPO, help="等待的仓库，格式 owner/name；默认公开 labmon 仓库")
     ap.add_argument("--state", type=Path, help="已见列表的文件（缺省按仓库隔离）")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    w = sub.add_parser("wait", help="等到出现新 Issue，打印后退出")
+    w = sub.add_parser("wait", help="有新 Issue、新问题报告或漏分诊催办时打印并退出")
     w.add_argument("--reports-token", type=Path, help="读取问题报告的令牌文件")
+    w.add_argument("--reports-only", action="store_true", help="只监听看板问题报告与漏分诊催办，不查 GitHub Issue")
     w.add_argument("--every", type=float, default=EVERY, help=f"多久查一次（秒，缺省 {EVERY}）")
     w.add_argument("--replace", action="store_true", help="已有活跃监听持锁时，校验进程后发送 SIGTERM 接管")
     m = sub.add_parser("mark", help="把这几个号记为已见（自己开的 Issue，开完紧接着跑）；"
@@ -795,11 +801,14 @@ def main(argv=None) -> int:
         return _cmd_triage(a, ap)
     path = a.state or state_file()
     if a.cmd == "wait":
+        if a.reports_only and not a.reports_token:
+            ap.error("--reports-only 需要配合 --reports-token 使用")
         return wait(
             a.every,
             path,
             a.reports_token.expanduser() if a.reports_token else None,
             replace=a.replace,
+            reports_only=a.reports_only,
         )
     seen = load_seen(path)
     if a.cmd == "seen":

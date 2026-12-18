@@ -251,7 +251,50 @@ class WaitTest(MediumTest):
             IW.wait(300, self.path, token)
         self.assertEqual(out2.getvalue(), "")
 
+    def test_reports_only_delivers_new_report_without_issue_state(self):
+        token = self.path.with_name("reports.token")
+        saved = self.path.with_name("issue_watch-reports.json")
+        old = {"report_id": "R-" + "a" * 32, "reporter": "amy", "t": 900, "status": "fixed"}
+        new = dict(old, report_id="R-" + "b" * 32, t=1000, status="")
+        out, err = io.StringIO(), io.StringIO()
+
+        def after_first_round(_seconds):
+            self.assertEqual(IW.load_json(saved, {})["seen"], [old["report_id"]])
+            self.assertFalse(self.path.exists())
+            self.path.write_text('{"seen":[42]}')
+
+        with mock.patch.object(IW, "gh_issues") as gh, mock.patch.object(IW, "board_fixed") as fixed, \
+                mock.patch.object(IW, "load_seen") as read, mock.patch.object(IW, "save_seen") as write, \
+                mock.patch.object(IW, "_sleep", after_first_round), mock.patch.object(IW, "_now", return_value=self.t), \
+                mock.patch.object(IW, "board_reports", side_effect=[[old], [new, old]]) as board, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(IW.wait(300, self.path, token, reports_only=True), 0)
+        for skipped in (gh, fixed, read, write):
+            skipped.assert_not_called()
+        self.assertEqual(board.call_args_list, [mock.call(token)] * 2)
+        self.assertEqual(self.path.read_text(), '{"seen":[42]}')
+        self.assertEqual(err.getvalue(), "")
+        self.assertIn(new["report_id"], out.getvalue())
+        self.assertNotIn(old["report_id"], out.getvalue())
+        self.assertEqual(IW.load_json(saved, {})["seen"], [old["report_id"], new["report_id"]])
+
+    def test_reports_only_token_denied(self):
+        with mock.patch.object(IW, "board_reports", side_effect=IW.AuthFailed("令牌已过期")), \
+                mock.patch.object(IW.subprocess, "run", side_effect=AssertionError("不应调用外部命令")), \
+                mock.patch.object(IW, "_sleep", side_effect=Stop), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = IW.main(["--state", str(self.path), "wait", "--reports-only", "--reports-token", "reports.token"])
+        self.assertEqual(rc, IW.AUTH_RC)
+        self.assertEqual(rc, 3)
+        self.assertIn("重建报告令牌", err.getvalue())
+        self.assertFalse(self.path.exists())
+
     def test_pending_reminder_and_cooldown(self):
+        self._check_reminders(reports_only=False)
+
+    def test_reports_only_reminder_and_cooldown(self):
+        self._check_reminders(reports_only=True)
+
+    def _check_reminders(self, *, reports_only):
         token = self.path.with_name("reports.token")
         row = {"report_id": "R-" + "a" * 32, "reporter": "amy", "t": 100, "status": ""}
         with mock.patch.object(IW, "gh_issues", return_value=[]), mock.patch.object(IW, "_now") as now, \
@@ -262,12 +305,12 @@ class WaitTest(MediumTest):
                 now.return_value = t
                 with self.subTest(t=t), contextlib.redirect_stdout(io.StringIO()) as out:
                     if expected:
-                        self.assertEqual(IW.wait(300, self.path, token), 0)
+                        self.assertEqual(IW.wait(300, self.path, token, reports_only=reports_only), 0)
                         self.assertIn(expected, out.getvalue())
                         self.assertIn(row["report_id"], out.getvalue())
                     else:
                         with self.assertRaises(Stop):
-                            IW.wait(300, self.path, token)
+                            IW.wait(300, self.path, token, reports_only=reports_only)
                         self.assertEqual(out.getvalue(), "")
 
     def test_only_triaged_unseen_reports_keep_waiting(self):
@@ -419,6 +462,12 @@ class StatePathTest(SmallTest):
 
 
 class CliTest(MediumTest):
+    def test_reports_only_requires_token(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+            IW.main(["wait", "--reports-only"])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--reports-only 需要配合 --reports-token 使用", err.getvalue())
+
     def test_seen_and_forget(self):
         with tempfile.TemporaryDirectory() as d:
             p = str(Path(d) / "w.json")
@@ -815,6 +864,32 @@ class WaitLockTest(MediumTest):
             self.assertIn("#9", out.getvalue())
         finally:
             if not released[0]:
+                self._release_lock(fh, tok)
+
+    def test_reports_only_shares_lock_and_allows_replace(self):
+        token = self.path.with_name("reports.token")
+        for reports_only in (True, False):
+            with self.subTest(reports_only=reports_only):
+                self._check_cross_mode_replace(token, reports_only)
+
+    def _check_cross_mode_replace(self, token, reports_only):
+        cmd = "python3 -I tools/issue_watch.py wait --reports-token reports.token"
+        holder = (888, cmd if reports_only else cmd + " --reports-only")
+        fh, tok = self._hold_lock(json.dumps({"pid": 54321}))
+        try:
+            with mock.patch.object(IW, "_inspect_holder", return_value=holder), \
+                    mock.patch.object(IW, "_kill", side_effect=lambda *_: self._release_lock(fh, tok)) as kill, \
+                    mock.patch.object(IW, "board_reports", side_effect=Stop) as board, \
+                    mock.patch.object(IW, "gh_issues", return_value=[]) as gh, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(IW.wait(300, self.path, token, reports_only=reports_only), IW.LOCK_RC)
+                kill.assert_not_called()
+                with self.assertRaises(Stop):
+                    IW.wait(300, self.path, token, reports_only=reports_only, replace=True)
+                kill.assert_called_once_with(54321, signal.SIGTERM)
+                board.assert_called_once_with(token)
+                self.assertEqual(gh.call_count, 0 if reports_only else 1)
+        finally:
+            if not fh.closed:
                 self._release_lock(fh, tok)
 
     def test_replace_timeout_errors_without_double_run(self):

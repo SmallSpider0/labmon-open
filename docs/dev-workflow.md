@@ -118,8 +118,9 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
 
 **总控的等待**（2026-11-09 维护者定，Issue #44；Issue #58 改成总控自己挂，不再另起值守会话）：总控在后台挂一个常驻等待，不靠转告也知道有新 Issue（如实验会话开的 `from-experiment`）与新报告。续接、应用重启后后台命令断了，总控重新挂上。
 
-- 在主 checkout 里后台跑 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，用安装好的 `labmon` 和[报告令牌](api.md#问题报告)。输出不重定向。脚本每 5 分钟查仓库 Issue 与看板报告，任一路网络类失败不影响另一条，连续失败满 1 小时才往 stderr 提示；因新条目退出时，还在失败的那一路另在 stderr 说一句失败了多久。首次运行把现有 Issue 记为已见，首次看到的待处理报告照报。提交超过 15 分钟仍未分诊的再次唤醒总控，同一编号冷却 30 分钟。催办时间随已见列表在输出刷新后落盘。没见过但已关的 Issue（#658）及已处置的报告（#708）直接记为已见、不报，停久了或换机重挂只报还开着的 Issue 与待处理报告。两路的已见列表分别落盘。它还每轮把“以 completed 关闭”的单号交给看板（幂等，事后归并到已关单的报告下一轮也能推进），关联这些单号的报告自动变成已修复（见下面「报告生命周期」）。
-- 看板不认报告令牌（无效、过期、吊销、作用域不够、令牌文件读不了；`labmon report --list` 退出码 4）时不重试：脚本打完本轮新条目，往 stderr 说原因与重建办法，**退出码 3**。总控按下一条不重挂，请维护者按 [docs/api.md「问题报告」](api.md#问题报告) 重建令牌（令牌由维护者建），其间可先去掉 `--reports-token` 只挂 Issue 这一路。
+- 在主 checkout 里后台跑 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`，用安装好的 `labmon` 和[报告令牌](api.md#问题报告)。输出不重定向。脚本默认每 5 分钟查仓库 Issue 与看板报告，任一路网络类失败不影响另一条，连续失败满 1 小时才往 stderr 提示；因新条目退出时，还在失败的那一路另在 stderr 说一句失败了多久。首次运行把现有 Issue 记为已见，首次看到的待处理报告照报。提交超过 15 分钟仍未分诊的再次唤醒总控，同一编号冷却 30 分钟。催办时间随已见列表在输出刷新后落盘。没见过但已关的 Issue（#658）及已处置的报告（#708）直接记为已见、不报，停久了或换机重挂只报还开着的 Issue 与待处理报告。两路的已见列表分别落盘。它还每轮把“以 completed 关闭”的单号交给看板（幂等，事后归并到已关单的报告下一轮也能推进），关联这些单号的报告自动变成已修复（见下面「报告生命周期」）。
+- 只监听看板报告与漏分诊催办时，在上述命令后加 `--reports-only`，保留 `--reports-token`。此时不轮询 GitHub Issue，不读写 Issue 已见列表，开单后跳过 `mark`，也不自动回写 `fixed`。两种模式共用同一把锁，可用 `--replace` 切换。
+- 看板不认报告令牌（无效、过期、吊销、作用域不够、令牌文件读不了；`labmon report --list` 退出码 4）时不重试：脚本打完本轮新条目，往 stderr 说原因与重建办法，**退出码 3**。总控按下一条不重挂，请维护者按 [docs/api.md「问题报告」](api.md#问题报告) 重建令牌（令牌由维护者建），其间可先去掉 `--reports-token` 和 `--reports-only` 只挂 Issue 这一路。
 - **单实例排他锁**（#1217）：`wait` 在状态文件同目录对 `<stem>.wait.lock` 复用 `worker.osutil.lock_file` 加非阻塞排他锁并原地记录 `{pid, started_at, state}`，全程持锁至退出，避免多实例或遗留孤儿进程互抢 `seen` 漏报。已有活跃监听持锁时，默认往 stderr 输出持锁 PID 与 `--replace` 提示并以**退出码 4**退出，绝不静默双开；加 `wait --replace` 或检测到持锁方确为 `ppid == 1` 的孤儿 `issue_watch.py wait` 进程时，才校验命令行后发送 `SIGTERM` 并最多等待 3 秒接管（非匹配或无法确认的 PID 一律拒绝发信号）。`wait` 期间托管 `SIGTERM` 优雅退锁，待报的新 Issue 与待处理报告在成功打印并刷新 `stdout` 后再提交 `seen`，中途被接管不会吞掉未交付通知。
 - 脚本退出码 0 时，总控先用相同命令重新挂上，再处理新 Issue（号、标题、标签与作者）与新报告（编号、报告人和时刻）。脚本非 0 或打出 Traceback 时**不重挂**，总控看最后几行查原因。
 - **按需只读分诊（Triage）**：等待只读报告元数据（推进已修复只交单号，看不到原文）。凡捕获到新问题报告，或非维护者提交的新 GitHub Issue（如带 `needs-triage` 标签的外部 Issue），总控不直接建单或派开发，先按需派一只**只读分诊子代理（Triage）**（单条或同一批新条目一次审完即回收，不常驻；按角色表选轻量/常规只读档）做 4 步核查：
@@ -139,10 +140,10 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
     - `OUT_OF_SCOPE` / `WONTFIX` → `out_of_scope` / `wontfix`；`NEED_INFO` → `need_info`，`--note` 写缺什么。
   - 外部 GitHub Issue 只写私有台账。原报告、报告人、报告编号与公开 Issue 的关联只留在受权看板或本地私有台账，公开 Issue 和 PR 只写脱敏后的现象摘要和合成复现，不写报告编号与报告人；拦截项（`DUPLICATE` / `OUT_OF_SCOPE` / `WONTFIX` / `NEED_INFO`）不派开发，留痕后向维护者做一行简报。维护者在对话里直接交代的事、维护者自己开的 Issue 照原规则。
 - **报告生命周期**（维护者 2026-12-04 定，#657）：待处理 → 已采纳（带公开单号）→ 已修复 → 已部署 → 已完成；中途可结束为重复、超出范围、暂不做、待补充。状态只在 `records.REPORT_TRIAGE` 定义，看板、命令行与接口共用。
-  - **已修复、已部署自动推进，合并和部署的收尾不用手工改报告**：PR 正文照常写 `Closes #N`，合并后单号以 completed 关闭，等待在下一轮把关联它的报告推进为已修复（急修事后关单同样）；部署脚本在服务核对通过后，把拉代码之前已修复的推进为已部署，并告诉报告人（报告带的项目还登记着就经 `labmon wait` 告诉实验会话，报告人本人收个人推送）。单号以 not planned 关闭或重开时不自动动，管理员按实际改。
+  - **合并与部署后的回执**：PR 正文照常写 `Closes #N`，合并后单号以 completed 关闭，同时监听 Issue 和报告时，下一轮自动把关联报告推进为已修复（急修事后关单同样）。用 `--reports-only` 时，合并关单后按需手动执行 `labmon report fixed N --token-file ~/.config/labmon/reports.token`，N 为公开 Issue 号。部署脚本在服务核对通过后，把拉代码之前已修复的推进为已部署，并告诉报告人（报告带的项目还登记着就经 `labmon wait` 告诉实验会话，报告人本人收个人推送）。单号以 not planned 关闭或重开时不自动动，管理员按实际改。
   - **部署核对分诊**：结论列出未分诊编号和挂起分钟数。超过 15 分钟默认退出 1，先用 `labmon report triage` 补回执再核对。显式传 `--allow-pending-reports` 仅放行这一项，仍列明细。
   - **已完成**由管理员手标：不用改代码就解决了的、已部署后确认处理完的；新状态上线前积下的旧报告由总控一次批量标为已完成（维护者 12-04 定，不补分诊）。
-- **自己开的 Issue 不报**（Issue #50）：总控或子 agent 用 `gh issue create` 开了 Issue，紧接着跑一次 `python3 -I tools/issue_watch.py mark N`（在哪个 worktree 跑都行，已见列表在状态根目录）。`wait` 每轮查之前重读已见列表、与内存里的取并集，所以中途 mark 的号它不报、也不会被它覆盖掉。还没有已见列表时（首次 `wait` 之前）`mark` 什么都不写：首次 `wait` 会把现有的全记为已见。
+- **自己开的 Issue 不报**（Issue #50）：监听 GitHub Issue 时，总控或子 agent 用 `gh issue create` 开了 Issue，紧接着跑一次 `python3 -I tools/issue_watch.py mark N`（在哪个 worktree 跑都行，已见列表在状态根目录）。`wait` 每轮查之前重读已见列表、与内存里的取并集，所以中途 mark 的号它不报、也不会被它覆盖掉。还没有已见列表时（首次 `wait` 之前）`mark` 什么都不写：首次 `wait` 会把现有的全记为已见。
 - **小工具**：`issue_watch.py mark N…` 把这几个号记为已见；`issue_watch.py seen` 列出已见的号；`issue_watch.py forget N…` 把某几个号标回未见（试脚本用，只对下一次启动的 `wait` 生效）；`wait --every 秒` 改查询间隔，`wait --replace` 安全接管已有活跃监听；`issue_watch.py triage add/list/find` 读写本地私有分诊台账 `$LABMON_STATE/issue_watch/triage.jsonl`（跨会话查重与追溯）。
 
 ### 角色与能力档位表
@@ -177,7 +178,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   - **返工审查**。编码 brief 须写明熔断条件、双侧停手步骤、红队放行门槛及线上 P2 处置。详见[审查流程](#完整审查清单与兜底审查流程)。
   - **测试防膨胀与巨型函数条件先拆标配**（#897 / #1094）：日常用 `tests/run.py --size small,medium`、推 PR 前统一跑 `python3.11 tests/run.py pre-pr`（及涉及核心调度时的全量与 `tests/run.py sim`）；新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；向 `labmon/` 下 >200 行且高嵌套/多职责的核心逻辑函数新增实质逻辑（新增分支/状态或改动 ≥ 20 行）先做纯拆分提交再改功能（排除 `tests/` 夹具、静态配置/路由表与纯数据装配；≤ 20 行且不增嵌套的局部小修免拆；拆分会明显增加透传参数与阅读跳转时在 PR 正文写一句理由即可）。
   - **浏览器验收红线标配**。编码子代理与 CLI 代理严禁调用宿主机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器。前端视觉验收由总控通过客户端内置浏览器（或内置浏览器子代理）完成，也可交人工核验。
-  - 一句[事先同意的事](#事先同意的事与要等维护者的事)，子 agent 不再请示；用 `gh issue create` 开了 Issue 后紧接着跑 `python3 -I tools/issue_watch.py mark N`，免得总控的等待把它当新 Issue 报出来（Issue #50）。
+  - 一句[事先同意的事](#事先同意的事与要等维护者的事)，子 agent 不再请示。监听 GitHub Issue 时，用 `gh issue create` 开了 Issue 后紧接着跑 `python3 -I tools/issue_watch.py mark N`，免得总控的等待把它当新 Issue 报出来（Issue #50）。
   - Issue 号、PR 号、提交号从 `gh` 的输出复制，不凭记忆写（#57 的 brief 把号写成了 56）；子 agent 用到 PR 号、提交号时自己用 `gh` 查，不照抄 brief。
   - 唯一实现表在 `docs/concepts.md`（不随 `AGENTS.md` 自动加载），动手前在里面搜要动的概念。
   - 补充总控已知或已排除的情况。其余照 `AGENTS.md` 与 Issue 原文，brief 不复述 Issue 内容、不加实现方案。
