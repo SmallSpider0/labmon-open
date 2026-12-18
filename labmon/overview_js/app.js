@@ -387,9 +387,7 @@ document.addEventListener("focusout", e => {
 document.addEventListener("change", e => {               // 批量续租的勾选、弹窗里的「可以中断」与借用表单、向导里的勾选与镜像、共享盘目录归属、保活守护的开关
   const t = e.target, d = t.dataset || {};
   if (t.classList?.contains("when-in")) return whenInput(t);      // 时刻的下拉：有的浏览器只发 change
-  if ("dkown" in d) return diskSet({dir: d.dkown, owner: t.value || null});
   if ("cf" in d) return cfgInput(t, "change");                      // 项目配置表单：开关、取色选定、日期框
-  if ("cfsel" in d) return cfgSelChange(t);                        // 项目配置表单：时长常用档下拉
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
   if ("acsw" in d && canOps()) { autoEnsureDraft(); ACFG.draft[d.acsw] = t.checked; return autoSyncSave(); }
   if ("gw" in d || "ge" in d || "grabCfg" in d) return grabInput(t, "change");
@@ -767,6 +765,22 @@ document.addEventListener("click", e => {
       }
       return;
     }
+    if (key === "ann:scope") {
+      FFOCUS = trig;
+      return announceAct("scope", {v: val});
+    }
+    if (key === "ext:weight_pool") {
+      FFOCUS = trig;
+      return extSegAct("weight_pool", val);
+    }
+    if (key === "ext:shared_host") {
+      FFOCUS = trig;
+      return extSegAct("shared_host", val);
+    }
+    if (key.startsWith("dkown:")) {
+      FFOCUS = trig;
+      return diskSet({dir: key.slice(6), owner: val || null});
+    }
     FFOCUS = trig;
     return render("keep");
   }
@@ -895,6 +909,8 @@ document.addEventListener("click", e => {
   if (annAct) { if (!annAct.disabled) announceAct(annAct.dataset.annAct, annAct.dataset); return; }
   const cfb = e.target.closest?.("[data-cfb]");
   if (cfb) { if (!cfb.disabled) cfgAct(cfb.dataset.cfb, cfb.dataset.p); return; }
+  const cfs = e.target.closest?.("button[data-cfsel]");
+  if (cfs) { if (!cfs.disabled) cfgSelChange(cfs); return; }
   const rgb = e.target.closest?.("[data-reg]");
   if (rgb && LANOFF() && rgb.dataset.reg !== "mv" && rgb.dataset.reg !== "rm") return noNet(e, rgb);
   if (rgb) { if (!rgb.disabled) regAct(rgb.dataset.reg, rgb.dataset); return; }

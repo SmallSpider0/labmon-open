@@ -1881,6 +1881,15 @@ function extSegAct(k, val) {
     }
     return render(false);
   }
+  if (k === "weight_pool" && EXT.team) {
+    extApplyAnchorPool(f, val);
+    return render(false);
+  }
+  if (k === "shared_host" && EXT.team) {
+    const h = EXT.choices.find(x => x.id === val);
+    if (h) selectSharedHost(EXT, h);
+    return render(false);
+  }
   f[k] = val;
   render(false);
 }
@@ -2227,7 +2236,22 @@ function extPublicAuthWeightHtml(st, dis) {
       <button type="button" role="radio" aria-checked="${!f.allMembers}" class="${!f.allMembers ? "on" : ""}" data-extseg="user_scope" data-val="pick" ${dis}>指定成员</button>
     </div></div>`;
   const poolSel = isAnchored && pools.length > 1
-    ? `<select class="ain sm-sel" data-extf="weight_pool" aria-label="选择共有池" ${dis}>${pools.map(p => `<option value="${esc(p.id)}"${p.id === wpObj.id ? " selected" : ""}>${esc(p.label || p.id)}</option>`).join("")}</select>` : "";
+    ? (pools.length <= 4
+        ? `<div class="wqs ext-pool-chips" role="radiogroup" aria-label="选择共有池">${pools.map(p => {
+            const on = p.id === wpObj.id;
+            return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-extseg="weight_pool" data-val="${esc(p.id)}" ${dis}>${esc(p.label || p.id)}</button>`;
+          }).join("")}</div>`
+        : filterMenu({
+            key: "ext:weight_pool",
+            value: wpObj.id,
+            active: true,
+            options: pools.map(p => ({value: p.id, label: p.label || p.id})),
+            open: popIs("menu:fm:ext:weight_pool", ""),
+            ariaLabel: "选择共有池",
+            cls: "fm-form fm-sm",
+            attrs: dis.trim(),
+          }))
+    : "";
   const modeSeg = pools.length
     ? `<div class="ext-w-bar"><div class="seg form-seg" role="radiogroup" aria-label="成员权重来源">
         <button type="button" role="radio" aria-checked="${isAnchored}" class="${isAnchored ? "on" : ""}" data-extseg="weight_mode" data-val="pool" ${dis}>同步共有池权重</button>
@@ -2296,9 +2320,22 @@ function sharedDrawer(id) {
   const head = dHead(`<span class="fav">${icon("server")}</span>`, title, id ? esc(f?.label || id) : "");
   const err = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
   if (!f) return head + `<div class="db">${err || (st.loading ? "正在读取主机…" : "暂无可添加的公共独立机。" + hint)}</div>`;
-  const choices = id ? "" : `<label class="field ext-span">独立主机<select class="ain" data-extf="shared_host" ${dis}>
-    ${st.choices.map(h => `<option value="${esc(h.id)}"${h.id === st.id ? " selected" : ""}>${esc(h.label || h.id)}</option>`).join("")}
-    </select></label><div class="sm mut ext-span">${hint}</div>`;
+  const choicesCtl = st.choices.length <= 4
+    ? `<div class="wqs" role="radiogroup" aria-label="独立主机">${st.choices.map(h => {
+        const on = h.id === st.id;
+        return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-extseg="shared_host" data-val="${esc(h.id)}" ${dis}>${esc(h.label || h.id)}</button>`;
+      }).join("")}</div>`
+    : filterMenu({
+        key: "ext:shared_host",
+        value: st.id || "",
+        active: true,
+        options: st.choices.map(h => ({value: h.id, label: h.label || h.id})),
+        open: popIs("menu:fm:ext:shared_host", ""),
+        ariaLabel: "独立主机",
+        cls: "fm-form",
+        attrs: dis.trim(),
+      });
+  const choices = id ? "" : `<div class="field ext-span"><span>独立主机</span>${choicesCtl}</div><div class="sm mut ext-span">${hint}</div>`;
   const actions = st.revokeConfirm ? extRevokeConfirmBox(st, dis) : `<div class="rn">
     <button class="btn pri" type="button" data-ext="save" ${dis}>${st.busy ? "保存中…" : "保存"}</button>
     ${id ? `<button class="btn dz" type="button" data-ext="withdraw" ${dis}>收回共享</button>` : ""}

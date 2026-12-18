@@ -637,14 +637,14 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
             "const w=mkCtx(m[1], payload.ov, {hash: '#/disk', filename: 'overview.js'});\n"
             "const out=w.document.getElementById('view').innerHTML;\n"
             "const bar=run(w, 'diskBar(D.disk)');\n"
-            "const drw=run(w, 'FDK={manage:true}; diskOwner(\"公共\", true)');\n"
+            "const drw=run(w, 'FDK={manage:true}; POP={k:\"menu:fm:dkown:sys_wk\",id:\"\"}; diskOwner(\"公共\", true)');\n"
             "console.log(JSON.stringify({\n"
             "  hasBadge: out.includes('class=\"badge b-pub nw\"') && out.includes('>公共资源</span>'),\n"
             "  hasSysWk: out.includes('sys_wk/'),\n"
             "  hasPubColor: out.includes('background:var(--pub)') && bar.includes('background:var(--pub)'),\n"
             "  hasLegendMatch: /<i class=\"dot\\s*\" style=\"background:var\\(--pub\\)\"><\\/i>公共 /.test(bar),\n"
             "  hasUnclaimedGray: out.includes('<b>unclaimed</b>') && out.includes('background:var(--muted)'),\n"
-            "  hasSplitOpt: drw.includes('<option value=\"sys_wk\">单独列出（sys_wk/）</option>') && drw.includes('<option value=\"\">默认（公共）</option>'),\n"
+            "  hasSplitOpt: drw.includes('data-fmopt=\"dkown:sys_wk\" data-fmval=\"sys_wk\"') && drw.includes('单独列出（sys_wk/）') && drw.includes('data-fmopt=\"dkown:sys_wk\" data-fmval=\"\"') && drw.includes('默认（公共）') && !drw.includes('<select'),\n"
             "}));\n"
         )
         p = self._run_node(js, {"html": src, "ov": ov})

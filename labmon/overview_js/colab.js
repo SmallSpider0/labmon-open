@@ -4214,6 +4214,12 @@ function colabInviteLockedBadges(st) {
 
 /** @type {Record<ColabPackPolicy, string>} */
 const COLAB_PACK_LABELS = {pool: "允许同池拼卡（默认）", same_user: "仅同用户拼卡", off: "单卡独占"};
+/** @type {Record<ColabPackPolicy, string>} */
+const COLAB_PACK_HINTS = {
+  pool: "同池成员共享容器，按资源余量并行。同用户同项目共享输入，日志独立。写 <code>excl=gpu</code> 独占。",
+  same_user: "仅同一用户的任务按资源余量共享容器，不同成员自动隔离。写 <code>excl=gpu</code> 独占。",
+  off: "每张卡一次只跑一个任务，不与其他任务拼卡。",
+};
 
 /** @param {any} f */
 function colabAdvSummary(f) {
@@ -4585,12 +4591,12 @@ function colabEditDrawer(pid) {
           ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>${icon("zap")}去「抢卡策略」调整</button><span class="mut">切换前请先保存改动</span>` : ""}
         </div>
         <div class="colab-adv-sec">
-          <label class="colab-adv-sec-hd">同卡并行策略
-            ${isOwner ? `<select class="ain" data-cedf="pack_policy"${dis}>${Object.entries(COLAB_PACK_LABELS).map(([k, text]) =>
-              `<option value="${k}"${f.pack_policy === k ? " selected" : ""}>${text}</option>`).join("")}</select>`
-            : `<b>${esc(COLAB_PACK_LABELS[f.pack_policy])}</b>`}
-          </label>
-          <span id="ced-pack-hint" class="sm mut"${f.pack_policy === "pool" ? "" : " hidden"}>同池成员共享容器，按资源余量并行。同用户同项目共享输入，日志独立。写 <code>excl=gpu</code> 独占。</span>
+          <div class="colab-adv-sec-hd"><span class="colab-field-lbl">同卡并行策略</span>${isOwner ? "" : `<b>${esc(COLAB_PACK_LABELS[f.pack_policy])}</b>`}</div>
+          ${isOwner ? `<div class="seg form-seg colab-pack-seg" role="radiogroup" aria-label="同卡并行策略">${Object.entries(COLAB_PACK_LABELS).map(([k, text]) => {
+            const on = f.pack_policy === k;
+            return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-ced="pack_policy" data-v="${k}"${dis}>${esc(text)}</button>`;
+          }).join("")}</div>` : ""}
+          <span id="ced-pack-hint" class="sm mut">${COLAB_PACK_HINTS[f.pack_policy] || ""}</span>
         </div>
         <div class="colab-adv-sec colab-adv-nums">
           <div class="colab-adv-num-grid">
@@ -4747,7 +4753,7 @@ function colabEditInput(el) {
   CED.form[k] = el.value;
   if (k === "pack_policy") {
     const hint = document.getElementById("ced-pack-hint");
-    if (hint) hint.hidden = el.value !== "pool";
+    if (hint) hint.innerHTML = COLAB_PACK_HINTS[/** @type {ColabPackPolicy} */ (el.value)] || "";
   }
 }
 /**
@@ -5054,6 +5060,11 @@ async function colabEditAct(act, d = {}) {
   if (act === "cap-mode" && (d.v === "auto" || d.v === "manual")) {
     if (!LIVE || !isOwner) return;
     f.concurrency_mode = d.v;
+    return render(false);
+  }
+  if (act === "pack_policy" && d.v && Object.prototype.hasOwnProperty.call(COLAB_PACK_LABELS, d.v)) {
+    if (!LIVE || !isOwner) return;
+    f.pack_policy = /** @type {ColabPackPolicy} */ (d.v);
     return render(false);
   }
   if (act === "sub-preset" && d.cu) {

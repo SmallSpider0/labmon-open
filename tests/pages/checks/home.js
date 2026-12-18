@@ -927,9 +927,9 @@ module.exports = function register(ctx) {
     has(hOpen, 'class="alerts al-open" id="home-alerts"', "展开态告警框应带 al-open");
     has(hOpen, 'data-alexp aria-expanded="true"');
     has(hOpen, "收起告警");
-    // storage.js select 样式与 project.js 归属表单 .aform
+    // storage.js filterMenu 样式与 project.js 归属表单 .aform
     const dOwn = run(A, 'diskOwner("ME")');
-    if (dOwn.includes("data-dkown")) has(dOwn, 'class="ain sm-sel" data-dkown');
+    if (dOwn.includes("data-dkown")) has(dOwn, 'class="btn fm-btn fm-sm" data-fmenu="dkown:');
     page(A, "#/p/proj-a/manage"); run(A, 'pjAct("owner", "proj-a")');
     has(el(A, "drwp").innerHTML, '<div class="aform acc-pop-form"><label>归属给谁<select class="ain" data-owner', "归属表单应包入 .aform");
     // 总览时间线 GPU/CPU 分车道紧凑密度：单行高 15px、同主机行零间隙
