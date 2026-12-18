@@ -124,6 +124,12 @@ class _HostTraits(_HostId, total=False):
 
 class HostConfig(_HostTraits, total=False):
     """user_hosts / host_defaults 和临时 Agent 宿主配置。连接与授权字段仅限配置态。"""
+    maint_window: str
+    maint_before_days: int
+    maint_dashboard: bool
+    maint_win_task: bool
+    maint_auto: bool
+    maint_security: bool
     worker_home: str | None
     ssh: str | None
     port: int
@@ -207,6 +213,7 @@ class HostDisplayFields(_HostTraits, total=False):
 class HostEntry(HostDisplayFields, total=False):
     """常驻与临时机快照。这里新增的内部字段不会自动进入用户视图。"""
     worker_home: str | None
+    win_maint_ready: bool
     dep_last: dict
     clock_skew: int
     home: str

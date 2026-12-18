@@ -58,7 +58,10 @@ def receipt(nonce: str | None) -> dict:
     if r["phase"] in ("completed", "failed", "expired"):
         if type(r.get("finished_at")) is not int or type(r.get("reboot_required")) is not bool:
             return {}
-        if r["phase"] == "completed" and (type(r.get("installed")) is not int or r.get("failed") != 0):
+        if r["phase"] == "completed" and (type(r.get("installed")) is not int or r.get("failed") != 0
+                                          or type(r.get("old_boot")) is not int or type(r.get("pause_verified")) is not bool
+                                          or (r["reboot_required"] and (type(r.get("new_boot")) is not int
+                                                                      or r["new_boot"] <= r["old_boot"]))):
             return {}
     if r.get("error") not in ERRORS:
         r["error"] = None

@@ -19,7 +19,7 @@ function Assert-Unattended {
 function Write-Record($Path, $Data) {
   $tmp = $Path + '.tmp'
   [IO.File]::WriteAllText($tmp,(ConvertTo-Json -InputObject $Data -Compress -Depth 5),[Text.UTF8Encoding]::new($false))
-  if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp,$Path,$null) }
+  if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp,$Path,[System.Management.Automation.Language.NullString]::Value) }
   else { [IO.File]::Move($tmp,$Path) }
 }
 function Read-Inbox($Name) {
@@ -177,6 +177,21 @@ function Resume-Transaction($Tx) {
   Save-Phase $Tx 'post_boot'
   Complete-Update $Tx
 }
+function Read-Consumed {
+  if (Test-Path $consumed) {
+    $items = (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($consumed))).tickets
+    if ($items -isnot [array]) { throw 'invalid' }
+    $items
+  }
+}
+function Claim-Request($Request) {
+  $cutoff = (Get-Epoch) - 86400
+  $seen = @(Read-Consumed | Where-Object { $_.expires_at -gt $cutoff })
+  if ($seen.nonce -contains $Request.nonce -or $Request.expires_at -le $cutoff) { return $false }
+  if ($seen.Count -ge 512) { throw 'invalid' }
+  Write-Record $consumed @{tickets=($seen + @($Request))}
+  return $true
+}
 function Invoke-Maintenance {
   Publish-Capability
   $tx = $null
@@ -189,19 +204,15 @@ function Invoke-Maintenance {
     $text = Read-Inbox 'request.json'
     if (!$text) { return }
     $r = Read-Request $text
-    $seen = @()
-    if (Test-Path $consumed) { $seen = @(ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($consumed))) }
-    if ($seen.nonce -contains $r.nonce) { return }
-    $seen = @($seen | Where-Object { $_.expires_at -gt (Get-Epoch) - 86400 })
-    if ($seen.Count -ge 512) { throw 'invalid' }
-    Write-Record $consumed ($seen + @($r))
-    $tx = [ordered]@{nonce=$r.nonce; phase='accepted'; started_at=(Get-Epoch); finished_at=$null
+    if (!(Claim-Request $r)) { return }
+    $tx = [ordered]@{nonce=$r.nonce; untouched=$true; phase='accepted'; started_at=(Get-Epoch); finished_at=$null
       old_boot=(Get-Boot); new_boot=$null; found=0; installed=0; failed=0; skipped=0; error=$null
       pause_verified=$false; pause_until=$null; reboot_required=$false}
-    if ($r.expires_at -le (Get-Epoch)) { Save-Phase $tx 'expired'; return }
+    if ($r.expires_at -le (Get-Epoch) -or $r.expires_at - 300 -lt $tx.old_boot) { Save-Phase $tx 'expired'; return }
     Save-Phase $tx 'accepted'
     if ($r.action -ceq 'install_and_reboot') {
       Assert-Unattended
+      $tx.untouched = $false
       if (!(Test-Pending)) { Install-Software $tx }
       if ($tx.reboot_required -or (Test-Pending)) {
         $tx.reboot_required = $true

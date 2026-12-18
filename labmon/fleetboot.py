@@ -59,7 +59,7 @@ def image_of(e: dict) -> str | None:
     return ((c.get("cloneTaskRoleVOList") or [{}])[0]).get("imageName") or e.get("image")
 
 
-def worker_probe_state(e: dict | None, *, borrowed: bool = False) -> tuple[str | None, list[dict]]:
+def worker_probe_state(e: dict | None, *, borrowed: bool = False, ignore_holds: bool = False) -> tuple[str | None, list[dict]]:
     """自用主机与借用中组内服务器的平台操作口径状态与负载列表（fleetboot.mine、fleetview.view 与 fleetops._probe_mine 共用）：
     worker 的任务在跑（含只用 CPU 的）算 job、只有保活（含 p.ka）算 keepalive、没状态是 None。
     labmon 之外的非保活 GPU 进程：自用主机一律算 unknown；借用中组内服务器（borrowed=True）按容器内找不找得到 pid 区分——
@@ -78,9 +78,10 @@ def worker_probe_state(e: dict | None, *, borrowed: bool = False) -> tuple[str |
         return p.get("owner")
 
     kinds = {_kind(p) for p in procs}
-    state = ("down" if hl.get("state") == "down" else "job" if "job" in kinds or st.get("running")
+    running = [j for j in st.get("running") or [] if not (ignore_holds and j.get("hold") is True and not j.get("gpus"))]
+    state = ("down" if hl.get("state") == "down" else "job" if "job" in kinds or running
              else "unknown" if "unknown" in kinds else "keepalive" if "keepalive" in kinds else "idle" if st else None)
-    work = [{"kind": "job", "label": j.get("name"), "mb": None} for j in st.get("running") or []]
+    work = [{"kind": "job", "label": j.get("name"), "mb": None} for j in running]
     for p in procs:
         if p.get("owner") == "other" and not p.get("ka"):
             k = _kind(p)

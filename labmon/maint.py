@@ -16,7 +16,7 @@ from . import util
 from .worker.osutil import file_lock
 from .config import ConfigError, fmt_dur, fmt_time
 from .records import log_events
-from .state import load_json, save_json, state_dir
+from .state import load_json, load_json_strict, save_json, state_dir
 
 MAX_S = 86400                       # 最长开一天：忘了关的不至于一直不报
 
@@ -40,8 +40,11 @@ def start(end: float, by: str, t: float | None = None, *, owner: str | None = No
     if end - t > MAX_S + 60:
         raise ConfigError(f"计划维护最长 {fmt_dur(MAX_S)}（写的到 {fmt_time(end)}）：修得久的到时再开一次")
     with file_lock(_file().with_suffix(".lock")):
+        record = load_json_strict(_file(), {}) if owner else {}
         current = until(t)
-        if owner and current and load_json(_file(), {}).get("owner") != owner:
+        if owner and current and record.get("owner") != owner:
+            if record.get("owner"):
+                raise ConfigError("已有其他主机维护")
             if current < end:
                 raise ConfigError("已有计划维护时间不足")
             return "沿用已有计划维护"

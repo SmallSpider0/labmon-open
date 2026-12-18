@@ -407,6 +407,31 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
 - 共有型算力池入口 `pool` 与 `pool:<id>` 按用户有权池解析（`config.resolve_pool(..., who=who)`，[fleet.md「算力池」](fleet.md#算力池)）：管理员视角下裸 `pool` 指向 `[pools.pool]` 或全局唯一池；普通用户视角下先经 `pool.user_pools` 筛出本人有权池再解析——仅属 1 个池时裸 `pool` 自动指向该唯一池，属多个池时报错仅列有权池（绝不泄露无权池 ID），属 0 个池或访问无权命名池统一回 403（防枚举）。池成员同时获准只读查看所属池内主机（`status`/`fit` 与页面主机页），当池为 `exclusive = true`（缺省）时，`worker add <单台>`、`POST /reg/move` 与 `POST /project/compute` 勾选单台对所有人（含管理员）一律拦截并引导改用池入口。
 - 同盘域入口 `domain`（[worker.md「共享队列」](worker.md#共享队列)）：`queue new|move|par|ls|add|rm|kill|retry`、`worker add|rm`、`reg/move` 的主机都可写 `domain`（`move` 的目标写 `domain:<清单>`），登记落在项目的域盘的 `hosts/domain/shared/`（`pool.domain_home`：已有域登记就是登记所在的那块盘，看、调已有清单与新建都只在这块盘上；还没有时按可用算力，要都在一块盘上。可用算力里已没有这块盘上的主机时新建被拒，定不了盘时回 409 或 `usage` 说明原因，[worker.md「共享队列」](worker.md#共享队列)）。鉴权按项目（`need_project` 与 `projects.check_compute_target`），不按主机；领它的主机由看板按项目可用算力写进各台的 `claim`。
 
+## 主机维护
+
+以下接口要求登录、内网入口、管理员身份与 `admin` 作用域。个人机还需本人是机主。POST 在主节点受理，锁内再次核对主机管理权。请求只接受表内字段，时间为 epoch 秒。
+
+| 方法 | 路径 | 参数与结果 |
+|---|---|---|
+| GET | `/api/host/maint?id=a` | 管理详情，200 |
+| POST | `/api/host/maint/start` | `id`，可选 `action`。从下一轮开始排空，窗口 5 小时 |
+| POST | `/api/host/maint/schedule` | `id`、`at`、`until`，可选 `action`。开始时间在未来，最长一天 |
+| POST | `/api/host/maint/cancel` | `id`。执行前撤销 |
+| POST | `/api/host/maint/finish` | `id`。人工完成或已收到终态后申请核验 |
+| POST | `/api/host/maint/reset` | `id`。已安全收尾后解除熔断，保留上次错误 |
+
+`action` 默认为 `manual`。另有 `install_and_reboot` 和 `refresh_pause`，仅对开启本地执行器的绑定主机开放。POST 成功返回 202，后台按采集轮次推进。参数错误 400，未登录 401，权限不足 403，公网隐藏入口或无此主机 404，备用节点、交易冲突或状态不允许 409。
+
+响应的 `maintenance` 与总览 `hosts[].maintenance` 共用下列字段。无计划且无宿主风险时可省略总览字段。PR2 负责页面入口。
+
+```json
+{"maintenance":{"state":"draining","window_start":1800000000,"window_end":1800018000,"deadline":1800000000,"running":2,"reboot_risk":false,"blocked":false,"reason":"等待排空"}}
+```
+
+- 状态依次为 `scheduled`、`draining`、看板宿主的 `watchdog_wait`、`executing`、按需 `rebooting`、`verifying`，核验和清理后回到 `idle`。异常状态有 `failed`、`blocked` 和其他看板遗留的 `foreign`。窗口和截止只在有计划时提供。
+- 仅管理接口返回 `source`（`manual`、`pause_expiry`、`security_update`）、`action`、`phase`、`failures`、`deferred`、`pause_until`、`watchdog_ready_at`、`updated_at`、`completed_at`、`result`、`last_error` 和 `can_cancel/can_finish/can_reset`。结果为 `success/cancel/failed`。错误码包含 `expired`、`receipt_unknown`、`worker_offline`、`verification_timeout`、`pause_unverified` 和执行器错误。详情不返回票据、账号、路径和原始错误。
+- 成员只看授权主机的汇总。主机维护指令在普通视图中只保留来源标记 `target="maint"`、类型与时间。管理员体检字段新增 `win_sample_at`、`win_ok`、`boot_source`、`reboot_wu`、`reboot_cbs`、`reboot_pending`、`reboot_risk`。旧 `reboot` 仍是首次发现时间。两项明确为否时 `reboot_pending=false`，读取失败、缺项或样本超过两轮时为 `null`。
+
 ## 管理员工作台隔离与个人私有主机边界
 
 - **管理员日常工作台防打扰边界（`/`、`/overview.json`、`/records.json`）**：按 `users.admin_projects(who)`（本人名下项目 + 历史无主项目）裁剪 `projects`、`archived`、`disk.ours`、`notices` 与 `wake`（且严禁写入 `access` 字段）；排除他人个人私有主机（`config.is_other_private_host`）与非管理员项目的临时/Colab 主机；`/` 一律现渲染，不再回退读取磁盘上未过滤的静态 `index.html`。

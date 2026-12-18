@@ -11,6 +11,8 @@ labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.
 
 本项目采用 [MIT 许可证](LICENSE)，Copyright (c) 2026 SmallSpider0。
 
+用 `labmon host maint <主机>` 查看[主机维护](docs/workbench.md#主机维护)，加 `start` 开始排空。可选的 [Windows 维护任务](docs/deploy.md#windows-维护任务)默认关闭。页面入口由 PR2 跟进。
+
 ## 文档
 
 | 要找什么 | 看哪里 |
@@ -92,6 +94,7 @@ labmon host list | return <id> [--now] | restore <id>    # 主机清单：在用
 labmon borrow <组内服务器> [--until "明天 18:30"] [--for a1]   # 借来用（约定精确到分；要 admin 令牌）；不给参数列出在借的
 labmon fleet [status <id>] | probe <id> | boot [id] | import <id> <Json 文件>   # 组内服务器（看板那台机器上）
 labmon notify test [--user 账号] [文字] # 在看板主机测试指定账号（缺省为唯一管理员）的个人推送配置（Bark 或 ntfy）
+labmon host maint <id> [start|schedule|cancel|finish|reset]  # 整机排空维护，限内网管理员
 labmon server maint 30m | 18:30 | off   # 看板服务的计划维护：期间 TX 的看门狗与体检不推（最长 1 天）
 labmon server lease [--take | --release]   # 服务租约：这台看板服务是主还是备用；强制拿到；释放（docs/deploy.md「主与备用」）
 labmon backup pull --to 看板地址 [--ca 证书] | schedule --to … | list | make   # 冷备：笔记本每天经 API 取一份、留 14 份（不含秘密）
@@ -148,6 +151,7 @@ labmon/deploy.py        看板服务收部署（快进只放 main 的 checkout�
 labmon/service.py       用 launchd（macOS）或 systemd（Linux）托管 serve（service install）；服务日志的一行 log；系统通知 notify（macOS 弹窗、推到手机）
 labmon/push.py          推到手机（Bark、ntfy）：读推送配置、个人地址白名单校验、推一条；只用标准库，TX 上的看门狗拷它用
 labmon/announcements.py 手工公告、维护与暂停横幅、定时推送和命令行提示（见 docs/api.md）
+labmon/hostmaint.py     主机预约、排空、验证与恢复。Windows 票据见 labmon/winmaint.py 和 tools/win/
 labmon/maint.py         看板服务的计划维护（labmon server maint）：/healthz、体检与总览小卡读它
 labmon/projects.py      项目的登记（状态根的 projects/<id>/：配置、done_when 的文件、输出目录；推 put_config、取 get_config、页面上改 set_config）与归档、恢复
 labmon/projsync.py      项目目录里的 monitor.toml 与看板上那份同步：labmon project push|pull、labmon wait 每轮的 sync

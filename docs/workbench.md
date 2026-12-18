@@ -350,7 +350,24 @@ GPU 空转窗口内的步进指同次运行、同段的 `PROGRESS` 步数增加�
 | `win_mem` / `wsl_mem` | Windows 可用 `< 2 GiB` 或 WSL 可用 `< 10%` 持续 10 分钟 |
 | `oom` / `rss` / `tunnel` / `win_err` | 24h 内有 OOM / 服务 RSS `> 1 GiB` / 隧道断 `> 15 分钟` / 读 Windows 失败 `> 1 天` |
 
-除 `updates` 外仅在白天 9:00–22:00 推送（每事每天至多一次），计划维护期间（`labmon server maint 30m|2h|off`，最长 1 天）不推且同步通知外部看门狗。管理员可在总览「看板服务」小卡查看或执行 `labmon hostcheck` 核验。
+待重启且更新会自动安装或暂停临期时，`reboot_risk` 立即提醒。暂停过期时 `pause_expired` 立即提醒。两者每次持续风险只推一次。普通待装更新只展示。其他提醒仅在白天 9:00–22:00 推送（每事每天至多一次），计划维护期间（`labmon server maint 30m|2h|off`，最长 1 天）不推且同步通知外部看门狗。管理员可在总览「看板服务」小卡查看或执行 `labmon hostcheck` 核验。
+
+## 主机维护
+
+内网管理员可维护公共常驻主机和本人个人机。借用、临时和组员自动接入机不开放。其他人只看已授权主机的窗口、排空进度与待重启风险。PR1 提供命令和[接口](api.md#主机维护)，PR2 补主机卡与帮助。
+
+```bash
+labmon host maint a
+labmon host maint a schedule --at "明天 02:00" --until "明天 07:00"
+labmon host maint a cancel
+labmon host maint a start
+labmon host maint a finish
+labmon host maint a reset
+```
+
+默认等任务自然结束。看到“维护中”后再动手，人工操作完成后用 `finish` 申请恢复。等待排空期间可取消。窗口结束仍未执行会撤本次指令，顺延到下个窗口。安装、重启和核验期间持续排空。已有的人工排空和看板维护会保留。
+
+自动预约和 [Windows 执行器](deploy.md#windows-维护任务)分别开启。连续失败两次停止自动维护。核对宿主与 worker，确认交易已结束并完成收尾后用 `reset` 解除。执行状态不明时禁止强行放行。切主后显示“维护待接管”时，让原节点恢复主租约并核对本地回执。
 
 ## 系统通知与推送
 

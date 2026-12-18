@@ -24,7 +24,7 @@ from tests.fixtures import isolated  # noqa: E402
 
 T0 = 1765000000.0
 
-# 显式能力矩阵期望：CAP_PROFILES 的 12 个档案 × FEATURE_NEEDS 全部 26 项功能。
+# 显式能力矩阵期望：CAP_PROFILES 全部档案 × FEATURE_NEEDS 全部功能。
 # 元测试强制要求：新增 FEATURE_NEEDS 项或新增 CAP_PROFILES 档案都必须在此表补全期望，防遗漏。
 EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
     "host_maint": {

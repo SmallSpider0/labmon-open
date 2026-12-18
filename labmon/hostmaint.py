@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 import secrets
+import subprocess
 from datetime import datetime, timedelta
 from typing import Callable
 
@@ -179,9 +180,9 @@ def observe(host: dict, e: dict, t: float) -> dict:
     stamp = st.get("t") or 0
     at = stamp - (host.get("clock_skew") or 0)
     fresh = (C.host_online(host) and not host.get("stopped") and host.get("worker_alive") is not False
-             and 0 <= t - at < C.STALE_S and st.get("host", host["id"]) == host["id"]
+             and 0 <= t - at < C.STALE_S and st.get("host") == host["id"]
              and all(isinstance(st.get(k), list) for k in ("running", "gpu_procs", "overrides", "external")))
-    probe, _ = fleetboot.worker_probe_state(host)
+    probe, _ = fleetboot.worker_probe_state(host, ignore_holds=True)
     clear = (fresh and probe in ("idle", "keepalive") and not st.get("external") and not st.get("slots")
              and not any(not p.get("ka") and p.get("owner") != "keepalive" for p in st["gpu_procs"])
              and not (st.get("info") or {}).get("gpus_stale"))
@@ -209,8 +210,13 @@ def _verified(e: dict, obs: dict, w: dict, r: dict) -> bool:
         return False
     reboot = boot > e["old_boot"] + (5 if "uptime" in (w.get("boot_source"), e.get("boot_source")) else 0) and boot >= e["started"]
     if e["action"] == "manual":
-        return reboot or bool(e.get("finish_by"))
-    if not obs.get("bound") or (r.get("reboot_required") is not False and not reboot):
+        return reboot or bool(e.get("finish_by") and not e.get("pending_before"))
+    if r.get("phase") not in ("completed", "failed") or not obs.get("bound"):
+        return False
+    if r["phase"] == "completed" and (abs(r["old_boot"] - e["old_boot"]) > 5
+                                      or (r.get("reboot_required") and abs(r["new_boot"] - boot) > 5)):
+        return False
+    if (r.get("reboot_required") is not False or e.get("pending_before")) and not reboot:
         return False
     return bool(e.get("finish_by") or r.get("phase") == "completed")
 
@@ -235,18 +241,22 @@ def _executing(e: dict, obs: dict, t: float) -> str | None:
         if phase in ("failed", "completed"):
             e["terminal"] = True
             if phase == "failed":
+                if r.get("error") == "interactive" and r.get("untouched") is True:
+                    e["release"] = "defer"
+                    return "release"
                 _failed(e, r.get("error") or "executor_failed")
             elif not e.get("counted"):
                 e["state"] = "verifying"
         elif phase == "reboot_required" and not e.get("counted") and not e.get("stop_intent"):
-            if obs["clear"] and obs.get("bound") and w.get("boot") == e.get("old_boot"):
+            if (obs["clear"] and obs.get("bound") and w.get("boot") and e.get("old_boot")
+                    and abs(w["boot"] - e["old_boot"]) <= 5 and w.get("name") == e.get("machine")):
                 return "stop"
         elif phase == "rebooting" and not e.get("counted"):
             e["state"] = "rebooting"
     if _verified(e, obs, w, r):
         if e["action"] != "manual" and (r.get("pause_verified") is not True or not r.get("pause_until")
                                         or w.get("pause_until") != r["pause_until"]):
-            _failed(e, "pause_unverified")
+            _failed(e, r.get("error") or "pause_unverified")
         e["release"] = "failed" if e.get("counted") else "success"
         return "release"
     if t - e["started"] >= DASHBOARD_MAINT_S:
@@ -262,6 +272,8 @@ def step(entry: dict, observation: dict, t: float) -> tuple[dict, str | None]:
     if e.get("release") or (e["state"] in PRE and t >= e["window_end"]):
         e.setdefault("release", "defer")
         return e, "release"
+    if e.get("started") and t >= e["window_end"]:
+        e["overdue"] = True
     if o.get("busy"):
         return e, None
     own = o["own"]
@@ -294,17 +306,17 @@ def step(entry: dict, observation: dict, t: float) -> tuple[dict, str | None]:
             return e, "watchdog" if t + WATCHDOG_WAIT_S + 300 < e["window_end"] else None
         if t < e["watchdog_ready_at"] or not o.get("covered"):
             return e, None
+    if e["action"] != "manual" and not o.get("bound"):
+        return e, None
     if not e.get("holding"):
         e["holding"] = True
         return e, "hold"
-    if e["action"] != "manual" and not o.get("bound"):
-        return e, None
     w = o.get("win") or {}
-    if e["dashboard"] and w and not w.get("win_ok"):
+    if e["dashboard"] and w and (not w.get("win_ok") or not w.get("boot") or not w.get("name")):
         return e, None
     if t + 300 >= e["window_end"] and e["action"] != "manual":
         return e, None
-    e.update(state="executing", started=t, machine=w.get("name"), old_boot=w.get("boot"), boot_source=w.get("boot_source"))
+    e.update(state="executing", started=t, pending_before=w.get("reboot_pending"), machine=w.get("name"), old_boot=w.get("boot"), boot_source=w.get("boot_source"))
     return e, "issue" if e["action"] != "manual" else "ready"
 
 
@@ -366,12 +378,14 @@ def _apply(h: dict, host: dict, e: dict, o: dict, intent: str, t: float) -> dict
         e.update(state="watchdog_wait", watchdog_ready_at=t + WATCHDOG_WAIT_S)
     elif intent in ("issue", "stop"):
         from . import winmaint
-        if not (o.get("bound") and o["clear"] and o["covered"] and lease.recent_primary(t)):
+        now = util.now()
+        if not (o.get("bound") and o["clear"] and o["covered"] and lease.recent_primary(now)
+                and (maint.until(now) or 0) > now + 300 and 0 <= now - o["at"] < C.STALE_S):
             return e
         if intent == "issue":
-            if not h["maint_win_task"] or e.get("ticket_id") or t + winmaint.TTL > e["window_end"]:
+            if not h["maint_win_task"] or e.get("ticket_id") or now + winmaint.TTL > e["window_end"]:
                 return e
-            ticket = winmaint.ticket(e["action"], t)
+            ticket = winmaint.ticket(e["action"], now)
             e.update(ticket_id=ticket["nonce"], expires_at=ticket["expires_at"])
             _save(hid, e, t)
             winmaint.submit(ticket)
@@ -413,7 +427,9 @@ def _advance(host: dict, cfg: dict, t: float, win: dict, pm: dict) -> dict:
             pool = C.host_pool(hid, pm)
             o["pool_busy"] = bool(pool and set(fleetops.pool_draining_hosts(pool["id"], pool_map=pm, hosts_cfg=cfg)) - {hid})
         if e["action"] != "manual":
-            o["bound"] = winmaint.ready(hid, host, win, t)
+            ready = host.get("win_maint_ready") if h["maint_win_task"] else winmaint.ready(hid, host, win, t)
+            o["bound"] = caps.supports(caps.host_caps(h, pool_map=pm), "win_maint_task",
+                                       runtime=caps.HostRuntime(win_maint_ready=bool(ready)))[0]
             o["receipt"] = winmaint.receipt(e.get("ticket_id"))
         nxt, intent = step(e, o, t)
         if intent:
@@ -427,6 +443,10 @@ def _advance(host: dict, cfg: dict, t: float, win: dict, pm: dict) -> dict:
 def _summary(old: dict, new: dict) -> str | None:
     if new.get("deferred", 0) > old.get("deferred", 0):
         return "维护顺延至 " + C.fmt_time(new["window_start"])
+    if new.get("overdue") and not old.get("overdue") and not new.get("release") and not new.get("counted"):
+        return "维护窗口超时，继续排空并等待核验"
+    if new.get("state") == old.get("state") == "blocked":
+        return None
     if new.get("state") != old.get("state") or new.get("completed_at") != old.get("completed_at"):
         if new["state"] == "idle":
             return {"failed": "维护未完全成功，请核查更新状态", "cancel": "维护已取消"}.get(new.get("result"), "维护完成")
@@ -445,6 +465,10 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
         if not h:
             continue
         w = (hostcheck.view(t) or {}) if h.get("maint_dashboard") or e.get("dashboard") else {}
+        if h.get("maint_win_task"):
+            from . import winmaint
+            host["win_maint_ready"] = winmaint.ready(hid, host, w, t)
+            caps.attach_caps(host, h, pool_map=pool_map)
         if not e and not w and not any(maintenance_override(o) for o in (host.get("status") or {}).get("overrides") or []):
             continue
         try:
@@ -462,7 +486,7 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
                         lease.need("维护通知")
                         service.notify([f"{hid}：{msg}"], cat="service", to=[e["owner"]] if e.get("owner") else None)
                     e = new
-        except (OSError, ValueError, KeyError) as err:
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
             service.log(f"维护 {hid} 暂停推进（{type(err).__name__}）")
         if e.get("wake") and t - e["wake"]["t"] < renew.WAKE_KEEP_S:
             wakes.append({k: e["wake"][k] for k in ("key", "host", "msg")})

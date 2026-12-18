@@ -245,6 +245,49 @@ CN 可用看板账号和设备名（例如 `alice-laptop`），通过可信渠�
 **开了以后等 5 分钟再停服务、断隧道或重启**：TX 的看门狗每 5 分钟探一次 `/healthz` 才知道在维护；在 TX 上 `journalctl -u labmon-watch -n 1` 写着“计划维护到 …（不报）”就是知道了。
 期间体检不推、TX 的看门狗不报；维护结束后还异常的，看门狗从结束起再算 15 分钟（[workbench.md「看板服务所在机的体检」](workbench.md#看板服务所在机的体检)）。
 
+## Windows 维护任务
+
+只在维护者确认可无人值守重启的专用 Windows 宿主上启用。看板和目标 worker 都要运行在同机 WSL，能核对内核启动标识。远程主机、原生 Windows worker 或无法核对绑定时不出票。先验证无人登录时 WSL、用户级 systemd、`labmon.service` 和 worker 能随 Windows 冷启动恢复。确认没有桌面用户、其他 WSL 实例或未受管任务需要这台机器。无法保证时只用[手动维护](workbench.md#主机维护)。
+
+在已有的 `[[hosts]]` 条目内配置。以下是默认值。
+
+```toml
+maint_dashboard = false
+maint_auto = false
+maint_security = false
+maint_win_task = false
+maint_window = "02:00-07:00"
+maint_before_days = 5
+```
+
+- 只给本机的一条记录设 `maint_dashboard=true`。自动预约和执行器仅允许公共常驻受管主机，个人机、借用机和临时机禁用。
+- `maint_auto` 按绑定宿主的体检数据预约。暂停剩余天数不超过 `maint_before_days`（1–14）时触发。`maint_security` 另外允许新鲜的安全更新触发。窗口用看板本地时间，可跨午夜。取消后同一触发条件不再预约。
+- 单开 `maint_auto` 只预约、排空并提醒，管理员完成操作后申请恢复。`maint_win_task` 允许出票，须另行安装任务。只开执行器时由内网管理员用 `labmon host maint a start --action install_and_reboot` 或 `--action refresh_pause` 发起。前者按需重启，后者只刷新暂停。
+
+### 安装与权限
+
+使用专用的非管理员 Windows 服务账号运行 WSL 看板，该账号下不得运行不受信任的代码。确认 WSL 访问挂载盘使用的 Windows SID。脚本须来自可信目录，并符合本机脚本签名策略。在管理员 PowerShell 中运行，换成实际主机 ID 和服务账号 SID。
+
+```powershell
+.\tools\win\install-win-maint-task.ps1 -HostId a -ServiceSid 'S-1-5-21-111111111-222222222-333333333-1001'
+```
+
+安装器拒绝已有目录或同名任务。检查 `C:\ProgramData\labmon-maint\` 的 NTFS 权限。仅 SYSTEM 与管理员可改 `bin`、`state`、`outbox`，服务账号不能读私有 `state`，仅能在 `inbox` 交票和确认停服。与只读体检任务 `labmon-wu` 分开。不要共用可写脚本、创建链接或向普通用户开放目录。
+
+### 执行与核验
+
+SYSTEM 在开机和每分钟检查一次，空闲时只更新能力信息。看板开启两小时计划维护，等六分钟给看门狗轮询，再核对排空回显和租约。票据有效五分钟，先登记消费再执行。开机恢复只核验已登记的重启，不重做安装。
+
+按 [WUA 接口](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/searching--downloading--and-installing-updates)搜索软件更新，跳过驱动、预览和功能升级，需接受许可或交互时停止。需要重启时，独立用户单元运行 `tools/wsl/maint-stop.py`，确认看板已停才签回同笔确认。确认有效一分钟，缺失或过期禁止重启。每笔最多重启一次，三分钟后仍未重启则尝试恢复服务。
+
+执行器不改组织策略或 `AUOptions`。是否使用通知下载模式（支持时设为 2）由维护者按[更新策略](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-update)决定。开机或无需重启后尝试暂停 35 天，核对七项设置的值和类型、有效暂停状态与体检到期时间。注册表回读无法单独证明生效。策略冲突或未能核实会报 `policy_managed` 或 `pause_unverified`，健康核验通过后允许接单。
+
+### 隔离验收与回退
+
+在隔离 Windows 环境核对账号权限、无人登录启动、驱动过滤、部分安装、策略覆盖和暂停实际到期日。分别模拟旧票、停服失败、服务中断和切主。确认旧票不会再装，未停服不会重启，重启后须有新启动时间、待重启清零和新鲜 worker 回显。执行跨窗时继续排空。核验不明时保留记录和排空，核对原主节点与 SYSTEM 回执，禁止直接删锁或补发票据。
+
+回退时先关自动预约，取消尚未执行的计划，等在途交易核验收尾，再关执行器开关。在管理员 PowerShell 运行 `.\tools\win\uninstall-win-maint-task.ps1`。卸载保留目录和消费记录，不撤回已安装更新或已写入的暂停设置。
+
 ## 主与备用（服务租约）
 
 同一时间只能有一个看板服务动 worker 的输入、平台与组内服务器（`labmon/lease.py`）。每个 `worker_home` 下有一份服务租约 `labmon_server.json`：`{holder 持有的看板服务, renew 最后续约, ttl 600 秒}`，时刻按共享盘的时钟（改锁文件的修改时刻再读回：同一个 `worker_home` 下几台的时钟未必一样）。

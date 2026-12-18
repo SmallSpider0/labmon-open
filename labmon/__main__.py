@@ -459,7 +459,7 @@ def _cmd_host_maint(rest: list[str]) -> int:
         body["action"] = a.action
     if a.op == "schedule":
         for k in ("at", "until"):
-            value = parse_time(getattr(a, k), rel=True) if getattr(a, k) else None
+            value = parse_until(getattr(a, k))
             if not value:
                 ap.error(f"请填写有效的 --{k} 时间")
             body[k] = value

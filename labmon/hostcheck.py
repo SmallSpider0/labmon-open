@@ -92,7 +92,8 @@ try {
     $free = [math]::Round($ci.AvailablePhysicalMemory / 1MB)
     $total = [math]::Round($ci.TotalPhysicalMemory / 1MB)
   }
-  $ux = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue
+  $settings = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+  $ux = if (Test-Path $settings) { Get-ItemProperty $settings }
   $au = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
   $pause = $null
   if ($ux.PauseUpdatesExpiryTime) {
@@ -313,6 +314,8 @@ def judge(st: dict, t: float) -> dict[str, str]:
     if w.get("boot") and t - w["boot"] > LIM["uptime_d"] * 86400:
         out["uptime"] = f"{who} 连续开机过久：已开机 {fmt_dur(t - w['boot'])}，找空档装更新并重启"
     p = w.get("pause_until")
+    if p and p <= t and risk(st, t)["win_ok"]:
+        out["pause_expired"] = "Windows 更新暂停已到期，请安排维护。"
     if p and t < p <= t + LIM["pause_s"]:
         out["pause"] = (f"{who} 暂停更新将到期：{fmt_time(p)} 到期（剩 {fmt_dur(p - t)}），"
                         "到期后夜里会自动重启，改手动或延长暂停")
@@ -345,12 +348,14 @@ def due(st: dict, warn: dict[str, str], t: float, maint_until: float | None = No
     """该推的：白天、不在计划维护期间、不在 NO_PUSH 里、这个 key 今天（本地日历日）还没推过。推了的记进 st["sent"]。"""
     if "reboot_risk" not in warn and risk(st, t)["win_ok"]:
         st.get("sent", {}).pop("reboot_risk", None)
+    if "pause_expired" not in warn and risk(st, t)["win_ok"]:
+        st.get("sent", {}).pop("pause_expired", None)
     if maint_until and t < maint_until:
         return []
     day, sent = time.strftime("%Y-%m-%d", time.localtime(t)), st.setdefault("sent", {})
     out = []
     for k, m in warn.items():
-        if k == "reboot_risk":
+        if k in ("reboot_risk", "pause_expired"):
             if k not in sent:
                 sent[k] = day
                 out.append(m)
