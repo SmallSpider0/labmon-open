@@ -25,6 +25,7 @@ import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
+from . import util
 from . import lease as LS
 from . import maint as MT
 from .config import MAINT_DEFAULTS, fmt_dur, fmt_time
@@ -412,7 +413,7 @@ def view(t: float | None = None) -> dict | None:
     ul = None if u.get("list") is None else sorted(({**x, "since": seen.get(x["id"])} for x in u["list"]),
                                                     key=lambda x: (not x["sec"], x["since"] or 0))
     hits = oom.get("hits") or []
-    return {**risk(st, time.time() if t is None else t), "t": st.get("t"), "name": w.get("name"), "role": (LS.view(t) or {}).get("role"), "maint": MT.until(t),
+    return {**risk(st, util.now() if t is None else t), "t": st.get("t"), "name": w.get("name"), "role": (LS.view(t) or {}).get("role"), "maint": MT.until(t),
             "boot": w.get("boot"), "reboot": s.get("reboot"), "pause_until": w.get("pause_until"),
             "au": None if not w else {"manual": manual_updates(w),
                                       "text": "不自动更新" if no == 1 else AU_TEXT.get(au, f"AUOptions={au}") if au is not None else "自动安装（Windows 缺省）"},

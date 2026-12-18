@@ -4727,7 +4727,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(hid, str) or not hid.strip() or body.keys() - allowed:
             raise U.Denied(400, "需要主机 id 且只能传维护参数")
         hid = hid.strip()
-        self._guard(lambda _host=None: U.need_host_manage(who, hid), [hid])
+        self._guard(lambda host=None: U.need_host_manage(who, hid), [hid])
         action = body.get("action", "manual")
         if action not in HM.ACTIONS:
             raise U.Denied(400, "维护动作无效")

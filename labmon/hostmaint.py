@@ -27,46 +27,19 @@ class Conflict(C.ConfigError):
     """已有交易或尚未通过安全核验。"""
 
 
-def _file():
-    return state.state_dir() / "hostmaint.json"
-
-
-def _read() -> dict:
-    data = state.load_json_strict(_file(), {"version": 1, "hosts": {}})
-    if data.get("version") != 1 or not isinstance(data.get("hosts"), dict):
-        raise Conflict("主机维护记录损坏")
-    return data["hosts"]
-
-
 def _save(hid: str, e: dict, t: float) -> None:
-    with file_lock(_file().with_suffix(".lock")):
-        rows = _read()
+    with file_lock(C.maintenance_file().with_suffix(".lock")):
+        rows = C.maintenance_rows()
         if rows.get(hid) == e:
             return
         lease.need("主机维护")
         e["updated_at"] = t
         rows[hid] = e
-        state.save_json(_file(), {"version": 1, "hosts": rows})
+        state.save_json(C.maintenance_file(), {"version": 1, "hosts": rows})
 
 
 def _active(e: dict) -> bool:
     return bool(e.get("id"))
-
-
-def held(*, draining: bool = False) -> set[str]:
-    """生命周期互斥与池内错峰共用。异机接管时保留 worker 的维护锁。"""
-    rows = _read()
-    out = {hid for hid, e in rows.items() if _active(e) and (not draining or e["state"] != "scheduled")}
-    for h in state.snapshot().get("hosts") or []:
-        if any(maintenance_override(o) and (not draining or o.get("kind") == "drain")
-               for o in (h.get("status") or {}).get("overrides") or []):
-            out.add(h["id"])
-    return out
-
-
-def ensure_free(hid: str) -> None:
-    if hid in held():
-        raise Conflict(f"{hid} 已安排维护，请先结束维护")
 
 
 def override_target(operation_id: str) -> str:
@@ -144,9 +117,9 @@ def _change(hid: str, op: str, by: str, guard: Callable | None, *, start=None, e
         if C.host_owner(h) and C.host_owner(h) != by.lower():
             raise Conflict("仅机主可维护个人主机")
         t = util.now()
-        e = _read().get(hid, {})
+        e = C.maintenance_rows().get(hid, {})
         if op in ("start", "schedule"):
-            ensure_free(hid)
+            C.ensure_not_maintaining(hid)
             if op == "start":
                 start, end = t, t + 5 * 3600
             e = _plan(h, e, start, end, source, action, by, t)
@@ -188,7 +161,7 @@ def _can_finish(e: dict) -> bool:
 
 
 def view(hid: str, t: float, *, entry: dict | None = None, detail=False, running=0, win=None) -> dict:
-    e = _read().get(hid, {}) if entry is None else entry
+    e = C.maintenance_rows().get(hid, {}) if entry is None else entry
     s = e.get("state", "idle")
     w = win or {}
     out = {k: e[k] for k in ("window_start", "window_end", "deadline") if k in e}
@@ -415,7 +388,7 @@ def _advance(host: dict, cfg: dict, t: float, win: dict, pm: dict) -> dict:
     with renew._host_lock(hid):
         with C.HOSTS_LOCK:
             h = _conf(hid)
-            e = _read().get(hid, {})
+            e = C.maintenance_rows().get(hid, {})
             if not _active(e):
                 reason = trigger(h, win, t)
                 if not reason or e.get("state") == "blocked" or t < e.get("retry_after", 0):
@@ -464,7 +437,7 @@ def _summary(old: dict, new: dict) -> str | None:
 
 def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> list[dict]:
     """复用采集结果。普通轮次不发远程指令，不运行推演。"""
-    rows = _read()
+    rows = C.maintenance_rows()
     wakes = []
     for host in hosts:
         hid = host["id"]
@@ -499,7 +472,7 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
 
 
 def detail(h: dict, host: dict, t: float) -> dict:
-    e = _read().get(h["id"], {})
+    e = C.maintenance_rows().get(h["id"], {})
     if host and observe(host, e, t)["foreign"]:
         e = {"state": "foreign"}
     return view(h["id"], t, entry=e, detail=True, win=hostcheck.view(t) if h["maint_dashboard"] else None,

@@ -1216,8 +1216,8 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
         nonlocal reserved
         if st.get("active") and _live(st):
             raise TransientBusyError("正在操作，等它做完")
-        from . import hostmaint
-        locked = hostmaint.held()
+        from .config import maintenance_hosts
+        locked = maintenance_hosts()
         if locked and any(i in locked or C.fleet_host_id(sl.get(i)) in locked for i in ids):
             raise TransientBusyError("主机已安排维护")
         if DP.restarting():  # 与 deploy._claim 在同一个 op.json 文件锁内判定
@@ -4720,8 +4720,8 @@ def pool_draining_hosts(pid: str | None, *, renew_st: dict | None = None,
             if shid in hid_aliases:
                 hid_aliases[shid].add(str(s["id"]))
     out = []
-    from . import hostmaint
-    bset.update(hostmaint.held(draining=True))
+    from .config import maintenance_hosts
+    bset.update(maintenance_hosts(draining=True))
     for ph_s, aliases in hid_aliases.items():
         rr = res_map.get(ph_s)
         if (aliases & bset) or (isinstance(rr, dict) and rr.get("mode") == "drain" and rr.get("state") != "held"):

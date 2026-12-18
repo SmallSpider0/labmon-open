@@ -1,0 +1,226 @@
+﻿# 固定的 SYSTEM 任务。入口不接收参数。只在已授权的专用宿主上安装。
+$ErrorActionPreference = 'Stop'
+$root = 'C:\ProgramData\labmon-maint'
+$active = "$root\state\active.json"
+$consumed = "$root\state\consumed.json"
+$ux = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+function Get-Epoch { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+function Get-Boot { ([DateTimeOffset](Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToUnixTimeSeconds() }
+function Test-Pending {
+  (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
+  (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+  (New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired
+}
+function Assert-Unattended {
+  if ((Get-CimInstance Win32_ComputerSystem).UserName -or
+      (Get-Process -Name explorer -ErrorAction SilentlyContinue) -or
+      (Get-CimInstance Win32_LogonSession -Filter 'LogonType=10')) { throw 'interactive' }
+}
+function Write-Record($Path, $Data) {
+  $tmp = $Path + '.tmp'
+  [IO.File]::WriteAllText($tmp,(ConvertTo-Json -InputObject $Data -Compress -Depth 5),[Text.UTF8Encoding]::new($false))
+  if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp,$Path,$null) }
+  else { [IO.File]::Move($tmp,$Path) }
+}
+function Read-Inbox($Name) {
+  $path = Join-Path "$root\inbox" $Name
+  if (!(Test-Path -LiteralPath $path)) { return '' }
+  $f = Get-Item -Force -LiteralPath $path
+  if ($f.PSIsContainer -or $f.Length -gt 512 -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'invalid' }
+  $stream = [IO.File]::OpenRead($path)
+  try {
+    if ($stream.Length -gt 512) { throw 'invalid' }
+    $buf = New-Object byte[] 513
+    $n = $stream.Read($buf,0,513)
+    if ($n -ne $stream.Length) { throw 'invalid' }
+    [Text.Encoding]::ASCII.GetString($buf,0,$n)
+  } finally { $stream.Dispose() }
+}
+function Read-Request($Text) {
+  # 只认看板生成的规范 JSON。拒绝重复键、额外字段、转义和类型转换。
+  $pattern = '\A\{"action":"(install_and_reboot|refresh_pause)","nonce":"[a-f0-9]{32}","expires_at":[1-9][0-9]{9},"exclude_drivers":true,"pause_days":35\}\z'
+  if ($Text -cnotmatch $pattern) { throw 'invalid' }
+  $r = ConvertFrom-Json -InputObject $Text
+  if ($r.expires_at -gt (Get-Epoch) + 300) { throw 'invalid' }
+  return $r
+}
+function Publish-Capability {
+  Write-Record "$root\outbox\capability.json" @{
+    version=1; host=[IO.File]::ReadAllText("$root\state\host.txt"); name=$env:COMPUTERNAME; boot=(Get-Boot); at=(Get-Epoch)
+  }
+}
+function Save-Phase($Tx, $Phase) {
+  $Tx.phase = $Phase
+  $terminal = $Phase -in @('completed','expired','failed')
+  if ($terminal) { $Tx.finished_at = Get-Epoch }
+  Write-Record $active $Tx
+  Write-Record "$root\outbox\result.json" $Tx
+  if ($terminal) { [IO.File]::Delete($active) }
+}
+function Test-AllowedUpdate($Update) {
+  if ($Update.Type -ne 1 -or $Update.BrowseOnly -or $Update.IsBeta -or
+      $Update.Title -match 'Preview|预览|Feature update|功能更新') { return $false }
+  foreach ($cat in $Update.Categories) {
+    if ($cat.CategoryID -eq '3689BDC8-B205-4AF4-8D4A-A63924C5E9D5') { return $false }
+  }
+  if (!$Update.EulaAccepted -or $Update.InstallationBehavior.CanRequestUserInput) { throw 'interactive' }
+  return $true
+}
+function Assert-Result($Result, $Count, $Tx, $ErrorCode) {
+  $errors = 0
+  for ($i=0; $i -lt $Count; $i++) {
+    $item = $Result.GetUpdateResult($i)
+    if ($item.ResultCode -ne 2 -or $item.HResult -ne 0) { $errors++ }
+  }
+  $Tx.failed = $errors
+  if ($ErrorCode -eq 'install_failed') {
+    $Tx.installed = $Count - $errors
+    $Tx.reboot_required = [bool]$Result.RebootRequired
+  }
+  if ($errors -or $Result.ResultCode -ne 2 -or $Result.HResult -ne 0) { throw $ErrorCode }
+}
+function Install-Software($Tx) {
+  Save-Phase $Tx 'searching'
+  $session = New-Object -ComObject Microsoft.Update.Session
+  $searcher = $session.CreateUpdateSearcher()
+  $searcher.Online = $true
+  $search = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+  if ($search.ResultCode -ne 2 -or $search.Warnings.Count) { throw 'scan_incomplete' }
+  $updates = New-Object -ComObject Microsoft.Update.UpdateColl
+  $Tx.found = $search.Updates.Count
+  foreach ($u in $search.Updates) {
+    if (Test-AllowedUpdate $u) { $null = $updates.Add($u) } else { $Tx.skipped++ }
+  }
+  if (!$updates.Count) {
+    if ((Get-ItemProperty $ux).PauseUpdatesExpiryTime -and
+        [DateTimeOffset]::Parse((Get-ItemProperty $ux).PauseUpdatesExpiryTime) -gt [DateTimeOffset]::UtcNow) {
+      throw 'scan_incomplete'
+    }
+    return
+  }
+  Save-Phase $Tx 'downloading'
+  $downloader = $session.CreateUpdateDownloader()
+  $downloader.Updates = $updates
+  Assert-Result ($downloader.Download()) $updates.Count $Tx 'download_failed'
+  foreach ($u in $updates) { if (!$u.IsDownloaded) { throw 'download_failed' } }
+  Assert-Unattended
+  Save-Phase $Tx 'installing'
+  $installer = $session.CreateUpdateInstaller()
+  $installer.Updates = $updates
+  $installer.AllowSourcePrompts = $false
+  $installer.ForceQuiet = $true
+  Assert-Result ($installer.Install()) $updates.Count $Tx 'install_failed'
+}
+function Set-LabmonUpdatePause($Tx) {
+  $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+  if ((Test-Path $policy) -and ((Get-Item $policy).Property -match 'Pause|Defer|TargetRelease')) { throw 'policy_managed' }
+  $now = [DateTimeOffset]::UtcNow
+  $end = $now.AddDays(35)
+  $fmt = "yyyy-MM-ddTHH:mm:ss'Z'"
+  $a = $now.ToString($fmt,[Globalization.CultureInfo]::InvariantCulture)
+  $b = $end.ToString($fmt,[Globalization.CultureInfo]::InvariantCulture)
+  $values = @{FlightSettingsMaxPauseDays=35; PauseUpdatesStartTime=$a; PauseUpdatesExpiryTime=$b
+              PauseFeatureUpdatesStartTime=$a; PauseFeatureUpdatesEndTime=$b
+              PauseQualityUpdatesStartTime=$a; PauseQualityUpdatesEndTime=$b}
+  foreach ($k in $values.Keys) {
+    $kind = if ($k -eq 'FlightSettingsMaxPauseDays') { 'DWord' } else { 'String' }
+    New-ItemProperty -LiteralPath $ux -Name $k -Value $values[$k] -PropertyType $kind -Force | Out-Null
+  }
+  $read = Get-Item -LiteralPath $ux
+  foreach ($k in $values.Keys) {
+    $kind = if ($k -eq 'FlightSettingsMaxPauseDays') { 'DWord' } else { 'String' }
+    if ($read.GetValue($k) -cne $values[$k] -or $read.GetValueKind($k).ToString() -ne $kind) { throw 'pause_unverified' }
+  }
+  $Tx.pause_until = $end.ToUnixTimeSeconds()
+  $effective = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings'
+  if (Test-Path $effective) {
+    $status = Get-ItemProperty $effective
+    $Tx.pause_verified = ($status.PausedFeatureStatus -eq 1 -and $status.PausedQualityStatus -eq 1)
+  }
+  if (!$Tx.pause_verified) { $Tx.error = 'pause_unverified' }
+}
+function Complete-Update($Tx) {
+  if (Test-Pending) { throw 'pending' }
+  try { Set-LabmonUpdatePause $Tx } catch {
+    $Tx.error = if ($_.Exception.Message -eq 'policy_managed') { 'policy_managed' } else { 'pause_unverified' }
+  }
+  Save-Phase $Tx 'completed'
+}
+function Wait-ForStop($Tx) {
+  Save-Phase $Tx 'reboot_required'
+  $end = (Get-Epoch) + 480
+  while ((Get-Epoch) -lt $end) {
+    Publish-Capability
+    $ack = Read-Inbox 'stopped.json'
+    if ($ack -cmatch '\A\{"nonce":"([a-f0-9]{32})","expires_at":([0-9]{10})\}\z') {
+      $expires = [long]$Matches[2]
+      if ($Matches[1] -ceq $Tx.nonce -and $expires -gt (Get-Epoch) -and $expires -le (Get-Epoch) + 60) {
+        Assert-Unattended
+        if ((Get-Boot) -ne $Tx.old_boot -or (Get-Epoch) -ge $expires) { throw 'stop_timeout' }
+        Save-Phase $Tx 'rebooting'
+        Restart-Computer -Force
+        return
+      }
+    }
+    Start-Sleep -Seconds 5
+  }
+  throw 'stop_timeout'
+}
+function Resume-Transaction($Tx) {
+  if ($Tx.phase -in @('completed','failed','expired')) { Save-Phase $Tx $Tx.phase; return }
+  if ($Tx.phase -ne 'rebooting') { throw 'interrupted' }
+  $Tx.new_boot = Get-Boot
+  if ($Tx.new_boot -le $Tx.old_boot) {
+    if ((Get-Epoch) -gt $Tx.started_at + 10800) { throw 'reboot_failed' }
+    return
+  }
+  Save-Phase $Tx 'post_boot'
+  Complete-Update $Tx
+}
+function Invoke-Maintenance {
+  Publish-Capability
+  $tx = $null
+  try {
+    if (Test-Path $active) {
+      $tx = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($active))
+      Resume-Transaction $tx
+      return
+    }
+    $text = Read-Inbox 'request.json'
+    if (!$text) { return }
+    $r = Read-Request $text
+    $seen = @()
+    if (Test-Path $consumed) { $seen = @(ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($consumed))) }
+    if ($seen.nonce -contains $r.nonce) { return }
+    $seen = @($seen | Where-Object { $_.expires_at -gt (Get-Epoch) - 86400 })
+    if ($seen.Count -ge 512) { throw 'invalid' }
+    Write-Record $consumed ($seen + @($r))
+    $tx = [ordered]@{nonce=$r.nonce; phase='accepted'; started_at=(Get-Epoch); finished_at=$null
+      old_boot=(Get-Boot); new_boot=$null; found=0; installed=0; failed=0; skipped=0; error=$null
+      pause_verified=$false; pause_until=$null; reboot_required=$false}
+    if ($r.expires_at -le (Get-Epoch)) { Save-Phase $tx 'expired'; return }
+    Save-Phase $tx 'accepted'
+    if ($r.action -ceq 'install_and_reboot') {
+      Assert-Unattended
+      if (!(Test-Pending)) { Install-Software $tx }
+      if ($tx.reboot_required -or (Test-Pending)) {
+        $tx.reboot_required = $true
+        Wait-ForStop $tx
+        return
+      }
+    }
+    Complete-Update $tx
+  } catch {
+    if (!$tx) { throw }
+    $why = $_.Exception.Message
+    $tx.error = if ($why -in @('interactive','scan_incomplete','download_failed','install_failed','pending',
+        'interrupted','stop_timeout','reboot_failed')) { $why } else { 'executor_failed' }
+    Save-Phase $tx 'failed'
+  }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+  if ($args.Count -or ![Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { throw '仅允许运行固定 SYSTEM 任务' }
+  $lock = [IO.File]::Open("$root\state\run.lock",'OpenOrCreate','ReadWrite','None')
+  try { Invoke-Maintenance } finally { $lock.Dispose() }
+}

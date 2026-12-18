@@ -786,6 +786,37 @@ def check_user_root_prefix(urp: object, ctx: str, *, allow_tilde: bool = False) 
     return urp
 
 
+def maintenance_file() -> Path:
+    from .state import state_dir
+    return state_dir() / "hostmaint.json"
+
+
+def maintenance_rows() -> dict:
+    from .state import load_json_strict
+    data = load_json_strict(maintenance_file(), {"version": 1, "hosts": {}})
+    if data.get("version") != 1 or not isinstance(data.get("hosts"), dict):
+        raise ConfigError("主机维护记录损坏")
+    return data["hosts"]
+
+
+def maintenance_hosts(*, draining: bool = False) -> set[str]:
+    """生命周期互斥与池内错峰共用。异机接管时保留 worker 的维护锁。"""
+    from .state import snapshot
+    from .worker.common import maintenance_override
+    rows = maintenance_rows()
+    out = {hid for hid, e in rows.items() if e.get("id") and (not draining or e["state"] != "scheduled")}
+    for h in snapshot().get("hosts") or []:
+        if any(maintenance_override(o) and (not draining or o.get("kind") == "drain")
+               for o in (h.get("status") or {}).get("overrides") or []):
+            out.add(h["id"])
+    return out
+
+
+def ensure_not_maintaining(hid: str) -> None:
+    if hid in maintenance_hosts():
+        raise ConfigError(f"{hid} 已安排维护，请先结束维护")
+
+
 MAINT_DEFAULTS = {"maint_auto": False, "maint_window": "02:00-07:00", "maint_before_days": 5,
                   "maint_security": False, "maint_dashboard": False, "maint_win_task": False}
 
@@ -2824,8 +2855,7 @@ def _reader(q: dict, hosts: list[dict]) -> str | None:
 @_hosts_edit
 def set_returned(hid: str, when: str | None) -> Path:
     """在用户级主机清单里给主机写上（when 为 None 时去掉）returned = "…"，只改这一行，其余原样保留。"""
-    from . import hostmaint
-    hostmaint.ensure_free(hid)
+    ensure_not_maintaining(hid)
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
@@ -3055,8 +3085,7 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
             continue
         body = lines[s + 1:end]
         if {"owner", "ssh", "port", "transport", "worker_home", "returned", "borrow_until", "id"} & updates.keys():
-            from . import hostmaint
-            hostmaint.ensure_free(hid)
+            ensure_not_maintaining(hid)
         if {"users", "weight_pool", "member_weights"} & updates.keys():
             old = next(h for h in _read_toml(p)["hosts"] if h.get("id") == hid)
             updates = _sharing_update(old, updates)
@@ -3070,8 +3099,7 @@ def edit_host(hid: str, updates: dict, why: str, *, pool_update: PoolWeightUpdat
 @_hosts_edit
 def remove_host(hid: str, why: str) -> Path:
     """从用户级主机清单删掉指定 [[hosts]] 块（连同其上方紧邻空行），过 _check_hosts_toml 后原子写入。"""
-    from . import hostmaint
-    hostmaint.ensure_free(hid)
+    ensure_not_maintaining(hid)
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     for s, end, bid in _blocks(lines, "[[hosts]]"):
@@ -3142,8 +3170,7 @@ def set_fleet_keys(keys: dict, why: str | None = None, sid: str | None = None, h
     p = hosts_file()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     if host and keys.get("borrow_until"):
-        from . import hostmaint
-        hostmaint.ensure_free(host)
+        ensure_not_maintaining(host)
     b = [x for x in _blocks(lines, "[[fleet.servers]]") if x[2] == sid] if sid else \
         [x for x in _blocks(lines, "[[hosts]]") if x[2] == host] if host else _blocks(lines, "[fleet]")
     if not b:
