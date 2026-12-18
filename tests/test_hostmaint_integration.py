@@ -62,6 +62,21 @@ members = ["alice"]
             self.assertIs(st.get("gpu_procs_ok"), ok)
             self.assertIs(HM.observe(host, {}, t)["clear"], ok)
 
+    def test_unknown_keepalive_memory(self):
+        t = self.hs.now()
+        for used, util, mb, clear in ((12000, 95, 0.0, False), (1536, 0, None, False),
+                                      (200, 15, 0.0, False), (200, 0, 0.0, True), (700, 95, 700, True)):
+            with self.subTest(used=used, util=util, mb=mb):
+                info = gpu_info("a", free_mb=81920-used)
+                card = info["gpus"][0]
+                card["util"] = util
+                proc = dict(owner="keepalive", uuid=card["uuid"])
+                if mb is not None:
+                    proc["mb"] = mb
+                st = fixtures.fake_status(host="a", t=t, info=info, gpu_procs_ok=True, gpu_procs=[proc])
+                host = fixtures.host_entry(self.cfg["a"], st, now=t)
+                self.assertIs(HM.observe(host, {}, t)["clear"], clear)
+
     def test_cold_restore_same_target(self):
         HM.begin("a", by="boss")
         self.tick()
@@ -99,6 +114,19 @@ members = ["alice"]
         self.assertEqual(write.call_count, 2)
         with self.assertRaises(C.ConfigError):
             C.ensure_not_maintaining("a")
+
+    def test_reserved_renew_crosses_window(self):
+        from labmon import renew
+        t = self.hs.now()
+        HM.schedule("a", start=t+3600, end=t+7200, by="boss")
+        write = mock.Mock(return_value=0)
+        renew.reserve("a", t+4000, auto=True, ovr=write)
+        self.assertEqual(self.tick(3600)["state"], "scheduled")
+        self.assertTrue(renew.lock_drain("a", t+4000, ovr=write)[0])
+        renew.after("a", "a", t+86400, start_worker=lambda _: (0, ""), ovr=write)
+        self.assertNotIn("a", renew.state()["res"])
+        self.assertEqual(self.tick()["state"], "draining")
+        self.assertFalse(renew.lock_drain("a", t+86400, ovr=write)[0])
 
     def test_platform_renew_interlock(self):
         t = self.hs.now()

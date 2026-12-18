@@ -801,15 +801,13 @@ def maintenance_rows() -> dict:
 
 def maintenance_hosts(*, draining: bool = False, renewal: bool = False) -> set[str]:
     """生命周期互斥与池内错峰共用。异机接管时保留 worker 的维护锁。"""
-    from . import util
     from .state import snapshot
     from .worker.common import maintenance_override
     rows = maintenance_rows()
-    # 立即维护从受理起互斥。远期预约的截止指令不占续租机会，也不占池的排空名额。
+    # 立即维护从受理起互斥。远期预约等续租释放后才进入排空，不能按当前时间挡住续租。
     include_plans = not (draining or renewal)
-    now = util.now() if renewal else 0
     out = {hid for hid, e in rows.items() if e.get("id") and (
-        include_plans or e["state"] != "scheduled" or (renewal and e["window_start"] <= now))}
+        include_plans or e["state"] != "scheduled" or (renewal and e["window_start"] <= e["created_at"]))}
     for h in snapshot().get("hosts") or []:
         if any(maintenance_override(o) and (include_plans or o.get("kind") == "drain")
                for o in (h.get("status") or {}).get("overrides") or []):

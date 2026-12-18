@@ -10,6 +10,7 @@ from typing import Callable
 
 from . import caps, config as C, fleetboot, hostcheck, lease, maint, renew, service, state, util, workerctl
 from .worker.common import maintenance_override
+from .worker.measure import unacct_vram
 from .worker.osutil import file_lock
 
 WATCHDOG_WAIT_S = 360
@@ -208,6 +209,11 @@ def observe(host: dict, e: dict, t: float) -> dict:
              and all(isinstance(st.get(k), list) for k in ("running", "gpu_procs", "overrides", "external")))
     probe, _ = fleetboot.worker_probe_state(host, maintenance=True)
     clear = fresh and probe in ("idle", "keepalive") and not st.get("external") and not st.get("slots")
+    if clear and probe == "keepalive":
+        # WSL 进程显存为 [N/A] 时，维护按对应整卡的显存和利用率核验。
+        unknown = {p.get("uuid") for p in st["gpu_procs"] if (p.get("mb") or 0) <= 0}
+        cards = [g for g in (st.get("info") or {}).get("gpus") or [] if g.get("uuid") in unknown]
+        clear = not any(u["busy"] for u in unacct_vram(cards, []).values())
     locks = [o for o in st.get("overrides") or [] if maintenance_override(o)]
     own = {o["kind"]: o for o in locks if o["target"] == e.get("override_target")}
     return {"at": at, "stamp": stamp, "fresh": fresh, "clear": clear, "own": own,
