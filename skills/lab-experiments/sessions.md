@@ -2,6 +2,7 @@
 
 共用 [SKILL.md](SKILL.md) 流程与规则，各客户端挂 `labmon wait` 的方式差异如下：
 
+收到长排队空卡提示时，保持 `wait` 运行。先核对目标主机或池的环境和数据。已就绪且值得改投时，确认原任务仍在排队，撤单成功后再改投。否则忽略提示，继续等。
 ## Antigravity
 
 1. 项目目录执行 `labmon wait -c monitor.toml`（等指定任务加 `--job 名称`），用 `run_command` 设 `WaitMsBeforeAsync` 转后台并记任务 ID。

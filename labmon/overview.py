@@ -53,7 +53,7 @@ from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker.pure import target_pause_hit, target_pause_view
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -1924,17 +1924,6 @@ def is_paused_stuck_reason(reason: object, *, stuck_dep: object = None) -> bool:
     return ("领这条共享清单的主机都没报能接多少" in reason) or ("都被临时指令挡住" in reason)
 
 
-def _host_online_for_pause(h: Mapping[str, Any]) -> bool:
-    return not (
-        h.get("returned")
-        or h.get("error")
-        or h.get("status_error")
-        or h.get("lan_off")
-        or h.get("stale")
-        or h.get("worker_up") is False
-    )
-
-
 def _host_consumes_pool(h: Mapping[str, Any], shared: str, project: str) -> bool:
     """判断主机 h 是否正在消费共享池/域 shared（并允许 project，#1200）：
     status 含 shared_pools / shared_pool 时严格复用唯一实现 worker.pure.consumes()；
@@ -1987,7 +1976,7 @@ def _pause_index(hosts: Sequence[Mapping[str, Any]], *,
         if not isinstance(h, Mapping):
             continue
         hid = str(h.get("id") or "")
-        if not _host_online_for_pause(h):
+        if not host_online(h):
             if hid:
                 offline_hosts.add(hid)
             continue
@@ -2063,7 +2052,7 @@ def _is_lane_indefinitely_paused(project: str, host_id: str, shared: str | None,
         return False
     if not shared:
         return bool(host_id and host_id in hp)
-    online = [h for h in ref_hosts if isinstance(h, Mapping) and h.get("id") and _host_online_for_pause(h)]
+    online = [h for h in ref_hosts if isinstance(h, Mapping) and h.get("id") and host_online(h)]
     targets: set[str] = set()
     r_str = str(root) if isinstance(root, str) and root else None
     q_str = str(queue) if isinstance(queue, str) and queue else None

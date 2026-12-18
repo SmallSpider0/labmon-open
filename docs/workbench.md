@@ -25,6 +25,7 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 - <a id="管理修复缓冲期"></a>**管理修复缓冲期**。多卡或整机独占任务久等后很快失败时，`labmon wait` 和 `labmon worker status` 会提示预约标识、实际主机和截止时间。修好后用 `labmon queue retry node jobs.txt --project demo --job train` 优先续跑，共享清单按原池入口重试。在途短任务会先跑完。[触发和回填规则](worker.md#秒崩修复缓冲期)
   - 项目主人或管理员可用 `labmon crash-hold extend demo --host node --id crash:示例` 延长一次，加 10 分钟，合计最多 25 分钟。
   - 不再需要时用 `labmon crash-hold release demo --host node --id crash:示例` 提前释放。两条命令均用提醒里的实际主机和预约标识，过期自动释放。
+- **长排队提示**。正式任务预计还要等超过 2 小时，或没有预计时间、已等超过 30 分钟且原目标无空卡时，若项目可用的另一台主机连续 5 分钟有足够空卡且逐卡满足声明显存，`wait` 在终端提示一次。同一项目、原目标和备选目标 2 小时内不重复。提示后继续等，不推送、不撤单。
 - **`labmon wait` 与 `--job`**：长轮询看板快照，出现新告警或快照超 `max(3×interval, stale_min) + 1 分钟` 未更新（`collector_stale`）即退出（退出码 1）；已报过的 key 消失后 6 小时内不重复唤醒（同一任务每次独立失败都报），仅给用户的告警不唤醒会话。连不上看板满 1 小时退出并报 `server_unreachable`。带 `--job` 时同时跟踪清单任务（支持 `项目/任务`），等所有任务有结果后退出（全成功 0，有失败/作废/不可自愈依赖/找不到 4；有新告警仍以 1 退出并附当前任务状态）；初始即已结束或找不到的任务需连续两份新鲜快照确认，避免刚加行时误判。
 
 ### 项目登记与配置

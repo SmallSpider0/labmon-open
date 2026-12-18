@@ -895,6 +895,8 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
                 res = client.call("POST", "/api/wait", {"project": b["id"], "jobs": jobs or [], "watch": watch, "hold": 0 if first else HOLD_MAX,
                                                         "extra": extra, "rid": rid, "session": sess, "wid": wid, "take": take}, timeout=HOLD_MAX + 20, patience=0, idem=True)
                 AN.hint(res)
+                if hint := res.get("alt_hint"):
+                    print(f"[labmon] {hint}", flush=True)
                 wait_srv = client._LAST_SERVER
         except client.Failed as e:
             if e.code == client.CLIENT_OUTDATED:
