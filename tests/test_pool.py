@@ -4088,6 +4088,17 @@ class PoolSeriesTest(SmallTest):
         res7 = P.pool_series("p1", snap, range_key="7d", is_admin=True, pcfg=CF.pools()["p1"])
         self.assertEqual((len(res7["ts"]), res7["bucket_s"]), (168, 3600))
 
+    def test_unowned_member_usage_goes_to_admin(self):
+        self._setup_pool_env()
+        users = {"Admin": {"role": "admin"}}
+        row = {"user": "admin"}
+        data = {"pools": [{"hosts": [{"id": "h1"}], "user_stats": [row]}]}
+        totals = {"legacy": {"h1": {"gpu_h": 1.5, "cpu_h": 4}}}
+        with mock.patch.object(U, "_read", return_value={"users": users}), \
+                mock.patch.object(U, "owner_of", return_value=None):
+            P.attach_member_usage(data, totals, [("h1", "legacy", 2), ("h1", "legacy", 4)])
+        self.assertEqual((row["gpu_h"], row["cpu_h"], row["avg_wait_s"]), (1.5, 4, 180))
+
     def test_member_usage_and_wait_only_from_current_pool(self):
         from labmon import overview as O, store as DB
         self._setup_pool_env()

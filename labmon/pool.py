@@ -1967,6 +1967,17 @@ def _attach_pool_fair_ranks(
     return contended, crank_n, hl_h, weights_updated
 
 
+def _legacy_member(users_map: dict, links: dict, fcfg: dict | None) -> tuple[str | None, str | None]:
+    from . import fleet as F
+
+    admins = sorted(k for k, u in users_map.items() if isinstance(u, dict) and u.get("role") == "admin")
+    legacy_p = F.legacy_person(fcfg)
+    legacy_adm = next((k for k in admins if legacy_p and links.get(k, (None, None))[0] == legacy_p), None)
+    if legacy_adm is None and len(admins) == 1:
+        legacy_adm = admins[0]
+    return legacy_adm, legacy_p
+
+
 def _make_proj_member_resolver(
     users_map: dict,
     links: dict,
@@ -1977,7 +1988,7 @@ def _make_proj_member_resolver(
     split_legacy_subject: bool,
     owner_cache: dict[str, tuple[str, str, str, bool]],
 ) -> Callable[[str | None], tuple[str, str, str, bool] | None]:
-    """构造项目归属人解析器（_pool_user_stats 与 pool_series 共用唯一实现，#1120/#1153）：
+    """构造项目归属人解析器（实时统计、累计用量与历史曲线共用唯一实现，#1120/#1153）：
     返回 (user_key, display_name, person_share_key, is_admin) 或 None。"""
     from . import fleet as F
 
@@ -2028,13 +2039,9 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     mw_raw = mw_obj if isinstance(mw_obj, dict) else {}
     mw = {str(k).strip().lower(): float(v) for k, v in mw_raw.items()
           if _fin(v) and float(v) > 0}
-    admins = sorted(k for k, u in users_map.items() if isinstance(u, dict) and u.get("role") == "admin")
-    legacy_p = F.legacy_person(fcfg)
+    legacy_adm, legacy_p = _legacy_member(users_map, links, fcfg)
     admin_p = legacy_p or F.ADMIN_PERSON
     legacy_pk = F.share_key(admin_p)
-    legacy_adm = next((k for k in admins if legacy_p and links.get(k, (None, None))[0] == legacy_p), None)
-    if legacy_adm is None and len(admins) == 1:
-        legacy_adm = admins[0]
 
     online_ids = {str(h["id"]) for h in hviews if h.get("online")}
     pool_online_entries: list[dict] = []
@@ -2343,8 +2350,22 @@ def _build_self_stat_row(who_low: str, ms: dict, me_row: dict | None, who_name: 
 
 def attach_member_usage(pool_data: dict, totals_by_host: Mapping, waits: list[tuple[str, str, float]]) -> None:
     """只把本池主机桶计入本池成员。按任务累加等待分钟，最后换算秒。"""
+    from . import fleet as F
+
+    try:
+        fcfg = F.conf()
+    except CF.ConfigError:
+        fcfg = None
     users = U._read().get("users") or {}
-    owners: dict[str, str] = {}
+    links = U.people_of(users)
+    legacy_adm, legacy_p = _legacy_member(users, links, fcfg)
+    legacy_key = f"_{F.share_key(legacy_p or F.ADMIN_PERSON)}"
+    resolvers = {
+        split: _make_proj_member_resolver(
+            users, links, fcfg, legacy_adm=legacy_adm, legacy_p=legacy_p,
+            split_legacy_subject=split, owner_cache={},
+        ) for split in (False, True)
+    }
     rows_by_host: dict[str, dict] = {}
     for pool in pool_data["pools"]:
         rows = {r["user"]: r for r in pool.get("user_stats") or ()}
@@ -2355,11 +2376,12 @@ def attach_member_usage(pool_data: dict, totals_by_host: Mapping, waits: list[tu
                 rows_by_host[host["id"]] = rows
 
     def member_row(hid: str, project: str) -> dict | None:
-        if hid not in rows_by_host:
+        rows = rows_by_host.get(hid)
+        if not rows:
             return None
-        if project not in owners:
-            owners[project] = (U.owner_of(project, users) or "").lower()
-        return rows_by_host[hid].get(owners[project])
+        # 沿用该池实时统计已拆出的历史主体行。
+        member = resolvers[legacy_key in rows](project)
+        return rows.get(member[0]) if member else None
 
     for pid, buckets in totals_by_host.items():
         for hid, bucket in buckets.items():
@@ -3379,11 +3401,7 @@ def _aggregate_pool_usage(
         fcfg = None
     users_map = U._read().get("users") or {}
     links = U.people_of(users_map)
-    admins = sorted(k for k, u in users_map.items() if isinstance(u, dict) and u.get("role") == "admin")
-    legacy_p = F.legacy_person(fcfg)
-    legacy_adm = next((k for k in admins if legacy_p and links.get(k, (None, None))[0] == legacy_p), None)
-    if legacy_adm is None and len(admins) == 1:
-        legacy_adm = admins[0]
+    legacy_adm, legacy_p = _legacy_member(users_map, links, fcfg)
     resolve_member = _make_proj_member_resolver(
         users_map, links, fcfg,
         legacy_adm=legacy_adm if is_admin else None, legacy_p=legacy_p,
