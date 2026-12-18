@@ -922,7 +922,7 @@ function homeHostsCard(opts = {}) {
       bodyHtml = renderList(picked)
         + (rest > 0 ? `<div class="hmore-bar"><button type="button" class="lnk sm" data-hact="hosts-more" aria-expanded="false">展开其余 ${rest} 台主机 ▾</button><span class="sm mut">·</span><a class="sm" href="#/hosts">全部主机 →</a></div>` : "");
     } else {
-      const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = ST.get("tblPoolFold", {});
+      const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = poolFold("home");
       bodyHtml = !hasPoolGrp
         ? renderList(mainHosts)
         : hGroups.map(pg => {
@@ -930,7 +930,7 @@ function homeHostsCard(opts = {}) {
           const up = pg.hosts.filter(h => h.worker_up).length;
           const gpus = pg.hosts.reduce((a, h) => a + (h.status?.info?.gpus?.length || 0), 0);
           const runs = pg.hosts.reduce((a, h) => a + jobsOf(h).length, 0);
-          return `<div class="hpool" data-mk="hp:${esc(fk)}"><div class="hpool-gh${folded ? " fold" : ""}" data-pfold="tbl:${esc(fk)}" role="button" tabindex="0" aria-expanded="${!folded}">`
+          return `<div class="hpool" data-mk="hp:${esc(fk)}"><div class="hpool-gh${folded ? " fold" : ""}" data-fscope="home" data-pfold="tbl:${esc(fk)}" role="button" tabindex="0" aria-expanded="${!folded}">`
             + `<span class="pgh-in">${icon("chev")}<b>${esc(pg.label)}</b>`
             + `<span class="sm mut">在线 ${up}/${pg.hosts.length} 台 · ${gpus} 卡${runs ? ` · 运行 ${runs}` : ""}</span>`
             + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></div>`

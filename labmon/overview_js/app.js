@@ -700,8 +700,7 @@ document.addEventListener("click", e => {
   if (pf && !e.target.closest?.("a, button[data-help]")) {
     const v = pf.dataset.pfold || "";
     if (v.startsWith("tbl:")) {
-      const key = v.slice(4);
-      const f = ST.get("tblPoolFold", {}); f[key] = !f[key]; ST.set("tblPoolFold", f);
+      poolFold(pf.dataset.fscope, v.slice(4));
       return render("keep");
     }
   }
