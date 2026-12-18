@@ -672,6 +672,51 @@ class ColabPoolCapsScopeAndHttpTest(MediumTest):
 
 
 class ColabPoolSmallUnitTest(SmallTest):
+    def test_accel_specs_drive_host_and_history(self):
+        from labmon import colab_host
+        specs = CLP.model.COLAB_ACCEL_SPECS
+        self.assertEqual(tuple(specs), CLP.VALID_COLAB_ACCELS)
+        self.assertEqual(colab_host.SINGLE_SHAPE_ACCELS, {"L4", "V5E1", "V6E1"})
+        for name, spec in specs.items():
+            self.assertEqual(spec["fixed_high_mem"], name.upper() in colab_host.SINGLE_SHAPE_ACCELS)
+            argv = colab_host.build_colab_new_argv("colab", "sample", accel=name, high_mem=True)
+            self.assertEqual("--high-mem" in argv, spec["supports_high_mem"])
+            if spec["type"] == "GPU":
+                self.assertEqual(CLP.views._infer_vram_total_gib({"accel": name}), spec["vram_gb"])
+        infer = CLP.views._infer_vram_total_gib
+        self.assertEqual(infer({"accel": "G4"}), 96.0)
+        self.assertEqual(infer({"gpu_models": ["RTX PRO 6000"]}), 96.0)
+        self.assertEqual(infer({"accel": "G4", "vram_total": 92}), 92)
+        self.assertEqual(infer({"accel": "A100-80GB"}), 80)
+        self.assertEqual(infer({"gpu_models": ["V100"]}), 16)
+        self.assertIsNone(infer({"accel": "CPU"}))
+
+    def test_fixed_high_mem_targets(self):
+        job = {"hints": {"high_mem": True}}
+        for name in ("L4", "v5e1", "v6e1"):
+            legacy = {"accel": name.upper(), "high_mem": True}
+            fixed = {"accel": name, "high_mem": False}
+            for strict in (True, False):
+                self.assertEqual(CLP.normalize_colab_targets([legacy, fixed], strict=strict), [fixed])
+                self.assertEqual(CLP.normalize_colab_targets([fixed, legacy], strict=strict), [fixed])
+            self.assertTrue(CLP.schedule._job_matches_card(job, fixed))
+        self.assertFalse(CLP.schedule._job_matches_card(job, {"accel": "T4", "high_mem": False}))
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.normalize_colab_targets(["T4", "T4"])
+        self.assertEqual(len(CLP.normalize_colab_targets(["T4", {"accel": "T4", "high_mem": True}])), 2)
+
+    def test_fixed_targets_retain_cooldown_and_ineligibility(self):
+        grab = CLP.model._norm_colab_grab({
+            "tier_cool": {"L4:std": 70, "L4:hm": 80, "T4:hm": 90},
+            "ineligible_tiers": {"v5e1:hm": {"reason": "400"}},
+        })
+        self.assertEqual(grab["tier_cool"], {"L4:std": 80, "T4:hm": 90})
+        self.assertEqual(grab["ineligible_tiers"], {"v5e1:std": {"reason": "400"}})
+        self.assertEqual(CLP.colab_tier_key({"accel": "L4", "high_mem": True}), "L4:std")
+        targets = CLP.normalize_colab_targets(["v5e1", "L4"])
+        self.assertIsNone(CLP.grab._select_next_colab_tier(targets, grab, 75)[1])
+        self.assertEqual(CLP.grab._select_next_colab_tier(targets, grab, 80)[1], targets[1])
+
     def test_id_parsing_and_drive_summary_validation(self) -> None:
         self.assertEqual(CLP.colab_pool_id("Alice"), "colab:alice")
         self.assertTrue(CLP.is_colab_pool_id("colab:alice"))
@@ -2616,7 +2661,7 @@ class ColabSeriesBoundaryTest(MediumTest):
         cases = [
             ("empty_std", [], False, None, [{"accel": "T4", "high_mem": False}]),
             ("empty_hm", [], True, None, [{"accel": "T4", "high_mem": True}]),
-            ("gpu_order_hm", ["L4", "T4"], True, None, [{"accel": "L4", "high_mem": True}, {"accel": "T4", "high_mem": True}]),
+            ("gpu_order_hm", ["L4", "T4"], True, None, [{"accel": "L4", "high_mem": False}, {"accel": "T4", "high_mem": True}]),
             ("explicit_grab_targets", [], False, [{"accel": "A100", "high_mem": True}], [{"accel": "A100", "high_mem": True}]),
         ]
         for name, gpu_order, high_mem, grab_targets, expected in cases:

@@ -13,6 +13,7 @@ from ..worker import sched as WS, measure as WM
 from ..worker.common import WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float
 from .guard import supply_blocked
+from .model import COLAB_ACCEL_SPECS
 from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
 
@@ -119,7 +120,8 @@ def _job_matches_card(job: Mapping[str, Any], card: Mapping[str, Any] | None,
     elif ngpu >= 1 and is_cpu_card:
         # 未写 gpu= 但任务需要 GPU（缺省 ngpu=1），绝不匹配纯 CPU 卡
         return False
-    if hints.get("high_mem") is True and not bool(card.get("high_mem")):
+    # 固定高内存实例无需申请开关，但仍能满足任务的高内存要求。
+    if hints.get("high_mem") is True and not (card.get("high_mem") or COLAB_ACCEL_SPECS.get(card_canon, {}).get("fixed_high_mem")):
         return False
     return now is None or fits_lifetime(job, card, now, fresh=fresh)
 

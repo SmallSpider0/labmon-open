@@ -71,6 +71,22 @@ declare global {
   const POOL_Q_MORE: Record<string, any>;
   let OCC_PLAN: any;
   type ColabPackPolicy = "pool" | "same_user" | "off";
+  interface ColabAccelSpec {
+    type: "CPU" | "GPU" | "TPU";
+    model?: string;
+    vram_gb: number;
+    vram_label?: string;
+    ram_gb: number | null;
+    high_ram_gb: number | null;
+    cu_label: string;
+    cu_level: 0 | 1 | 2 | 3 | 4;
+    supports_high_mem: boolean;
+    fixed_high_mem: boolean;
+  }
+  interface ColabGrabHostView {
+    readonly accel_specs?: Readonly<Record<string, Readonly<ColabAccelSpec>>>;
+    targets: {accel: string; high_mem: boolean}[];
+  }
   interface ColabDeadline {
     min_balance_cu?: number | null;
     member_cu_limit?: number | null;

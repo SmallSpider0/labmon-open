@@ -24,7 +24,7 @@ from .billing import (
 )
 from .guard import guard_view, provider_health, RESCUE_KEYS
 from .model import (
-    POOL_CU_LIMITS, _is_cpu_only_hints,
+    COLAB_ACCEL_SPECS, POOL_CU_LIMITS, _is_cpu_only_hints,
     card_slots, slot_resources, ColabPoolError, USER_ID_RE, WARM_CARD_ACTIVE_STATES, _actor_name, _find_legacy_file, _json_loads_dict, _launching_job_ids,
     _concurrency_summary, _card_attempt_id, _card_attempts, _card_submitter, _mapping_or_empty, _norm_colab_grab, _pool_effective_targets, _pool_requires_drive_sync_from_ps,
     _provider_row, canonical_pool_id, colab_pool_id, colab_pool_owner, is_colab_pool_entry, is_colab_pool_id,
@@ -1530,14 +1530,10 @@ COLAB_SERIES_RANGES: dict[str, tuple[int, int]] = {
     "7d": (28, 6 * 3600),
     "30d": (30, 86400),
 }
-_COLAB_ACCEL_VRAM_GIB: dict[str, float] = {
-    "H100": 80.0,
-    "A100-80GB": 80.0,
-    "A100": 40.0,
-    "L4": 24.0,
-    "G4": 24.0,
-    "V100": 16.0,
-    "T4": 16.0,
+_COLAB_ACCEL_VRAM_GIB = {
+    alias: float(spec["vram_gb"])
+    for name, spec in COLAB_ACCEL_SPECS.items() if spec["type"] == "GPU"
+    for alias in (name, spec.get("model")) if alias
 }
 
 
@@ -1546,21 +1542,16 @@ def _infer_vram_total_gib(rec: Mapping[str, Any]) -> float | None:
     vtot = rec.get("vram_total")
     if isinstance(vtot, (int, float)) and not isinstance(vtot, bool) and float(vtot) > 0:
         return float(vtot)
-    raw_acc = str(rec.get("accel") or "").strip()
-    if raw_acc:
-        up = raw_acc.upper()
+    models = rec.get("gpu_models")
+    for model in [rec.get("accel"), *(models if isinstance(models, list) else [])]:
+        up = str(model or "").upper()
+        if "A100" in up and "80" in up:
+            return 80.0
+        if "V100" in up:  # 历史型号，不在可申请列表中。
+            return 16.0
         for k, v in _COLAB_ACCEL_VRAM_GIB.items():
             if k in up:
                 return v
-    models = rec.get("gpu_models")
-    if isinstance(models, list):
-        for m in models:
-            up = str(m or "").upper()
-            if "A100" in up and "80" in up:
-                return 80.0
-            for k, v in _COLAB_ACCEL_VRAM_GIB.items():
-                if k in up:
-                    return v
     return None
 
 
@@ -2237,6 +2228,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         **{k: pstate.get(k) for k in POOL_CU_LIMITS},
         "pack_policy": grab["pack_policy"],
         "provider": provider_view,
+        "accel_specs": COLAB_ACCEL_SPECS,
         "targets": targets,
         "warm_cards": list((grab.get("warm_cards") or {}).values()),
         "adoptable_sessions": adoptable,

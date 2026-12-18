@@ -1268,6 +1268,7 @@ module.exports = function register(ctx) {
   ta("overview", "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、抢卡设置独立编辑档位与 Drive 实时额度防旧扫描抬高", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
     const calls = [];
+    const specs = snap._colab_host["colab:boss"].accel_specs;
     delete snap._colab_host["colab:boss"];
     let failGrab = true, failMember = false, failSub = false;
     const fakeFetch = async (u, o) => {
@@ -1280,7 +1281,7 @@ module.exports = function register(ctx) {
           json: async () => ({
             ok: true, pool_id: "colab:boss", is_owner: true,
             provider: {online: true, configured: true},
-            targets: [{accel: "T4", high_mem: false}],
+            accel_specs: specs, targets: [{accel: "T4", high_mem: false}],
             grab: {explicit_targets: true, tasks: []},
           }),
         };
@@ -1348,25 +1349,66 @@ module.exports = function register(ctx) {
     const editHtml = el(B, "drwp").innerHTML;
     has(editHtml, 'data-drw="#/colab/grab/colab%3Aboss">去抢卡设置调整');
     has(editHtml, '<b>T4</b>');
-    ok(!editHtml.includes("colab-gpu-chips") && !editHtml.includes('data-cedf="high_mem"'), "设置仅展示顺位");
+    ok(!editHtml.includes("colab-gpu-list") && !editHtml.includes('data-cedf="high_mem"'), "设置仅展示顺位");
     run(B, 'nav(DH.colabGrab(CED.pid))');
     await new Promise(r => setTimeout(r, 15));
     const act = (action, id = "") => run(B, `colabGrabAct("${action}", "${id}")`);
     calls.length = 0;
-    has(el(B, "drwp").innerHTML, 'data-cgrab="gpu-add" data-tid="L4"');
+    const row = name => el(B, "drwp").innerHTML.split(`data-mk="accel-${name}"`)[1].split('data-mk="accel-')[0];
+    has(row("T4"), "内存 ~13 GB");
+    has(row("T4"), 'type="checkbox" aria-label="T4 高内存"');
+    has(row("T4"), "16 GB 显存");
+    has(row("T4"), "高内存 ~51 GB");
+    has(row("T4"), 'class="colab-spec-track"');
+    has(row("T4"), 'width:16.7%');
+    has(row("T4"), '~1.1–1.8 CU/h');
+    has(row("T4"), '<i class="on"></i><i></i><i></i><i></i>');
+    has(row("A100"), "40/80 GB 显存");
+    has(row("G4"), "RTX PRO 6000");
+    has(row("G4"), "96 GB 显存");
+    has(row("G4"), "width:100.0%");
+    has(row("CPU"), "无 GPU");
+    has(row("CPU"), "width:0.0%");
+    has(row("v5e1"), "16 GB HBM");
+    has(row("v6e1"), "32 GB HBM");
+    has(row("v6e1"), "固定规格");
+    has(el(B, "drwp").innerHTML, "高内存仅扩展系统 RAM（不增显存）");
+    for (const name of ["L4", "v5e1", "v6e1"]) {
+      has(row(name), 'data-cgrab="gpu-add" data-tid="' + name + '"');
+      has(row(name), "固定高内存");
+      ok(!row(name).includes('data-cgrab="gpu-mem"'), name + " 不提供开关");
+    }
+    await act("gpu-mem", 0);
+    has(row("T4"), 'class="colab-spec-ram is-high"');
+    has(row("T4"), "内存 ~51 GB");
+    ok(!row("T4").includes("~13 GB"), "切换后不再显示标准容量");
+    await act("gpu-mem", 0);
+    has(row("T4"), "内存 ~13 GB");
     await act("gpu-add", "L4");
+    await act("gpu-mem", 1);
+    ok(!run(B, 'CGRAB.cfg.targets[1].high_mem'), "固定档位拒绝开关操作");
     await act("gpu-add", "A100");
     await act("gpu-mem", 2);
-    await act("gpu-up", 2);
+    await act("gpu-down", 1);
     await act("gpu-rm", 0);
-    has(el(B, "drwp").innerHTML, 'aria-checked="true" aria-label="A100 高内存"');
+    has(row("A100"), 'aria-label="A100 高内存" data-cgrab="gpu-mem" data-tid="0" checked');
+    has(row("A100"), "内存 ~167 GB");
+    await act("gpu-add", "v6e1");
+    await act("gpu-add", "v5e1");
+    await act("gpu-up", 3);
+    for (const name of ["L4", "v5e1", "v6e1"]) {
+      has(row(name), "固定高内存");
+      ok(!row(name).includes('data-cgrab="gpu-mem"'), name + " 选中后仍不可切换");
+    }
+    run(B, 'CGRAB.cfg.targets.slice(1).forEach(t => t.high_mem = true)');
     await act("save-cfg");
     ok(run(B, '!!CGRAB.err'), "保存失败保留草稿");
     failGrab = false;
     await act("save-cfg");
     const saved = calls.filter(([u]) => u.endsWith("/grab/settings"));
     ok(saved.length === 2 && saved.every(([, b]) => b.interval_s === 30 && b.default_wait_h === null &&
-      JSON.stringify(b.targets) === JSON.stringify([{accel:"A100", high_mem:true}, {accel:"L4", high_mem:false}])), "混合档位与巡检设置一起重试");
+      JSON.stringify(b.targets) === JSON.stringify([{accel:"A100", high_mem:true}, {accel:"L4", high_mem:false},
+        {accel:"v5e1", high_mem:false}, {accel:"v6e1", high_mem:false}])), "混合档位与巡检设置一起重试，固定档位统一归零");
     ok(!calls.some(([u]) => u.endsWith("/config")), "混合档位不双写");
     calls.length = 0;
     await act("gpu-reset");
@@ -1850,7 +1892,8 @@ module.exports = function register(ctx) {
     const hGrabDrw = el(C, "drwp").innerHTML;
     clean(hGrabDrw, "#1190 抢卡调频与记录抽屉");
     has(hGrabDrw, "自动抢卡设置");
-    has(hGrabDrw, 'class="colab-gpu-chips"');
+    has(hGrabDrw, 'class="colab-gpu-list"');
+    has(run(C, 'colabGrabTargetEditor([{accel:"T4",high_mem:false}], "")'), "T4", "无规格表的旧快照保留顺位");
     has(hGrabDrw, "近期抢卡记录");
     has(hGrabDrw, "exp_hot_4");
     has(hGrabDrw, 'data-popmenu="colab-grab-more"', "抽屉抢卡行尾危险操作应经 popMenu「更多 ▾」收纳");

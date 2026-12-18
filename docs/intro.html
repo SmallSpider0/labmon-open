@@ -1902,7 +1902,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <text class="s" x="330" y="144">· 投递前复核寿命，满 22h 排空</text>
           <text class="s" x="330" y="164">· 余额保护线与每人 7 天 CU 上限</text>
           <text class="s" x="330" y="184">· 交付确认 / 抢救窗与释卡确权</text>
-          <text class="s" x="330" y="204">· 抢卡设置：显卡顺位与逐档高内存</text>
+          <text class="s" x="330" y="204">· 抢卡设置对比规格与 CU/h、调序</text>
 
           <rect class="node-r" x="562" y="18" width="180" height="210" rx="6"/>
           <text class="t" x="576" y="42">统一视图与控制</text>
@@ -1935,7 +1935,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>供给端同步就绪后自动完成开跑前拉取、运行中断点增量回传与结束后产物和完整日志交付；成员本机用 <code>drive push</code> 仅传轻量源码，大资产在 VM 内直接下载落盘 Drive，结束后优先执行 <code>wait</code> 或页面给出的 <code>drive fetch</code> 命令取回。</li>
         <li>供给端失联满 3 分钟会自动冻结新派单并向有计费卡的池主推送提醒；正常上传产物不报抢救，仅回传失败或超时进入 25 分钟限时抢救窗，抢救期间勿删目录或强行释卡，本机彻底断网时由实例独立兜底止损。</li>
         <li>成员收到邀请后在「Colab池」确认本人 Google 邮箱即可入池排队，供给端自动共享个人 Drive 目录；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接与取回命令仅对有效成员本人可见。</li>
-        <li>在「Colab池」看预计换卡和预算提示。手工卡年龄未知时只接无估时任务。热卡满 22 小时停接，复用时预计赶不上 23.5 小时收尾线就换卡，新卡首单可越线。长任务请存断点。池主在「高级策略」设余额保护线与每人近 7 天 CU 上限，触线只停新单。显卡顺位和巡检间隔在「抢卡设置」调整。</li>
+        <li>在「Colab池」看预计换卡和预算提示。手工卡年龄未知时只接无估时任务。热卡满 22 小时停接，复用时预计赶不上 23.5 小时收尾线就换卡，新卡首单可越线。长任务请存断点。池主在「高级策略」设余额保护线与每人近 7 天 CU 上限，触线只停新单。在「抢卡设置」对比显存、内存与参考消耗，勾选实例、调序并设置巡检间隔。固定高内存无需勾选开关。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>

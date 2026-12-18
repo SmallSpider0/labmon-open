@@ -691,7 +691,10 @@ document.addEventListener("click", e => {
   const cedAct = e.target.closest?.("[data-ced]");
   if (cedAct && !cedAct.disabled) { e.preventDefault(); return colabEditAct(cedAct.dataset.ced, cedAct.dataset); }
   const cgrAct = e.target.closest?.("[data-cgrab]");
-  if (cgrAct && !cgrAct.disabled) { e.preventDefault(); return colabGrabAct(cgrAct.dataset.cgrab, cgrAct.dataset.tid, cgrAct.dataset.cpYes); }
+  if (cgrAct && !cgrAct.disabled) {
+    if (cgrAct.type !== "checkbox") e.preventDefault();
+    return colabGrabAct(cgrAct.dataset.cgrab, cgrAct.dataset.tid, cgrAct.dataset.cpYes);
+  }
   // 仅拦截可点 div 标题行的 tbl: 折叠开关；<details data-pfold> 交浏览器原生 <summary> 与 toggle 监听器处理，绝不吞掉展开内容区内的 [data-go]/[data-drw]/按钮点击
   const pf = e.target.closest?.("[data-pfold]");
   if (pf && !e.target.closest?.("a, button[data-help]")) {
