@@ -43,6 +43,7 @@ _BEGIN_MARK = "__LABMON_RELAY_JSON_BEGIN__"
 _END_MARK = "__LABMON_RELAY_JSON_END__"
 
 DEFAULT_PROBE_TIMEOUT = 30.0
+ENV_CLEANUP_RESERVE_S = 5.0
 FIRST_PROBE_TIMEOUT_MIN = 45.0
 FIRST_PROBE_BACKOFF_S = CC.BACKOFF
 FIRST_PROBE_RETRIES = len(CC.BACKOFF)
@@ -275,8 +276,10 @@ def exec_source_with_env(
     colab_config: str | None = None,
     server: str | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT,
+    idle_timeout: float | None = None,
     wait: Callable[[float], None] = time.sleep,
     deadline: float | None = None,
+    on_step: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """经一次性临时文件安全通道（#1168）向 Colab VM 传递敏感环境变量并执行远端 Python 源码。
 
@@ -284,23 +287,54 @@ def exec_source_with_env(
     - 上传后在远端读后即删，若执行异常或回包丢失则在 finally 补删远端临时文件；
     - 校验远端标记 JSON 绝不回显任何 *_TOKEN 字段值。
     """
-    argv = build_colab_argv(colab_bin, "exec", colab_config=colab_config, server=server, extra_args=["--timeout", "{:g}".format(timeout)])
+    drive = entry == "drive_sync"
+    deadline = deadline if deadline is not None else time.monotonic() + timeout + (0 if drive else 5)
+    work_until = deadline - (ENV_CLEANUP_RESERVE_S if drive and env else 0)
     remote_path = "/content/.labmon_env_" + secrets.token_hex(16) if env else None
-    source = build_source(remote_path)
-    if env:
-        for k, v in env.items():
+
+    def exec_args(limit):
+        # CLI 按本次执行的内核消息重置空闲计时，外层进程始终受总截止时间约束。
+        if idle_timeout is not None:
+            limit = min(limit, idle_timeout)
+        seconds = str(max(1, math.floor(limit))) if drive else f"{limit:g}"
+        return build_colab_argv(colab_bin, "exec", colab_config=colab_config, server=server,
+                                extra_args=["--timeout", seconds])
+
+    def checked_source(argv):
+        source = build_source(remote_path)
+        for k, v in (env or {}).items():
             if k.endswith("_TOKEN") and v and (v in str(argv) or v in source):
                 raise ProbeError("启动参数含敏感信息，已拒绝发送")
-    deadline = deadline if deadline is not None else time.monotonic() + timeout + 5
-    with CC.session_guard(colab_config, server, deadline=deadline):
+        return source
+
+    argv = exec_args(timeout)
+    source = checked_source(argv)
+    with CC.session_guard(colab_config, server, deadline=work_until):
+        if drive and work_until - time.monotonic() < 1:
+            raise ProbeError("同步已超时", "timeout")
         try:
             if remote_path and env:
+                if on_step:
+                    on_step("upload")
                 upload = build_colab_argv(colab_bin, "upload", colab_config=colab_config, server=server)
-                _upload_env(runner, [*upload, remote_path], env, timeout)
-            rc, out, err = CC.colab(runner, argv, timeout + 5.0, source, entry=entry, wait=wait, deadline=deadline)
+                _upload_env(runner, [*upload, remote_path], env, min(20, timeout, work_until - time.monotonic()))
+            if drive:
+                # 上传后按总剩余时间重算 VM 和外层进程的预算。
+                timeout = min(timeout, work_until - time.monotonic())
+                if timeout < 1:
+                    raise ProbeError("同步已超时", "timeout")
+                argv = exec_args(timeout)
+                if env:
+                    source = checked_source(argv)
+                if on_step:
+                    on_step("exec")
+                work_until = min(work_until, time.monotonic() + timeout)
+            total_timeout = timeout if drive else timeout + 5
+            rc, out, err = CC.colab(runner, argv, total_timeout, source, entry=entry, wait=wait, deadline=work_until)
             if rc:
                 detail = err + "\n" + out
-                kind = CC.classify_error(detail, command="exec")
+                timed_out = err.strip() == "timeout" or "no message from the kernel" in detail.lower()
+                kind = "timeout" if drive and timed_out else CC.classify_error(detail, command="exec")
                 raise ProbeError(f"colab exec 退出码 {rc}，" + CC.failure_summary(detail, kind), kind)
             result = parse_marked_json(out + "\n" + err)
             if env and any(value and value in str(result) for k, value in env.items() if k.endswith("_TOKEN")):
@@ -309,14 +343,18 @@ def exec_source_with_env(
                 remote_path = None
             return result
         except (OSError, subprocess.SubprocessError) as exc:
-            kind = CC.classify_error(str(exc), command="exec")
+            kind = ("timeout" if drive and isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
+                    else CC.classify_error(str(exc), command="exec"))
             raise ProbeError("Colab " + CC.failure_summary(str(exc), kind), kind) from None
         finally:
             if remote_path:
                 # 上传部分成功、启动请求未到达或回包丢失时只补删文件，绝不重放启动。
                 cleanup = f"import os\ntry: os.unlink({remote_path!r})\nexcept FileNotFoundError: pass"
                 try:
-                    rc, _, _ = CC.colab(runner, argv, timeout, cleanup)
+                    if on_step:
+                        on_step("cleanup")
+                    limit = min(15.0, deadline - time.monotonic()) if drive else min(15.0, timeout)
+                    rc, _, _ = CC.colab(runner, exec_args(limit), limit, cleanup)
                 except (OSError, subprocess.SubprocessError):
                     rc = -1
                 if rc:

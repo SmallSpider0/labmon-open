@@ -1197,7 +1197,7 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         local = {}
         host.state.managed_sessions.side_effect = lambda: {self.hid: local}
         host.state.note_managed_session.side_effect = lambda name, data: local.update(data)
-        def remote(name, current, **control):
+        def remote(name, current, *, deadline=None, **control):
             if not control:
                 return guard.read_guard_state(root)
             return dict(accepted=guard.update_control(root, dict(current, **control), 71))

@@ -1756,15 +1756,17 @@ class ColabHostDaemon:
         })
         return {"op_id": op_id, "op": "launch_worker", "ok": True, "online": False, "session_name": sname, "host_id": hid, "instance_id": iid, "pid": pid}
 
-    def _vm_status(self, name, local, *, claim=False, limit=False, **control):
+    def _vm_status(self, name, local, *, claim=False, limit=False, deadline=None, **control):
         args = {k: local.get(k) for k in ("instance_id", "attempt_id", "lease_id", "lease_gen")}
         if not local.get("launch_op_id") or not local.get("instance_id"):
             raise CR.ProbeError("缺少实例或启动编号", "stop_missing")
         args.update(vm_launch_op_id=local["launch_op_id"], **control)
         if claim or limit:
             args.update(claim=claim, limit=limit)
+        if deadline is not None:
+            deadline = min(deadline, time.monotonic() + CLN.CHECK_TIMEOUT_S)
         reply = CR.exec_remote(self.runner, self.colab_bin, "guard_status", args, colab_config=self.colab_config,
-                               server=name, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep)
+                               server=name, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep, deadline=deadline)
         if reply.get("error") == "租约已切换":
             raise CR.ProbeError("租约已切换", "stop_changed")
         if (reply.get("instance_id") != local.get("instance_id") or not reply.get("instance_id")

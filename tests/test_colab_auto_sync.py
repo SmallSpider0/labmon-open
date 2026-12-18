@@ -1104,7 +1104,7 @@ class ManagedSession(MediumTest):
             return DS.run_action(payload, opener=self.provider._opener)
         return auth_provider.run_with_auth(run, managed_check=managed_check)
 
-    def status(self, name, local, *, inspect_drive=False, **control):
+    def status(self, name, local, *, inspect_drive=False, deadline=None, **control):
         ok = bool(control) and G.update_control(self.guard, dict(local, vm_launch_op_id="launch", **control), time.monotonic())
         state = G.read_guard_state(self.guard)
         if inspect_drive:
@@ -1206,12 +1206,13 @@ class ManagedSession(MediumTest):
         self.host.reconciled = True
         job = dict(self.job, deadline=time.monotonic()+60)
         self.engine.current[self.name] = job
-        def cancel(current):
+        def cancel(current, log):
             self.engine.current[self.name] = dict(current, drive_stage="cancel_prepare")
         with patch("labmon.colab_cli.session_guard", return_value=nullcontext()), patch.object(
                 self.engine, "step", side_effect=cancel) as step:
             self.engine._work(self.name, job)
-            step.assert_called_once_with(job)
+            step.assert_called_once()
+            self.assertEqual(step.call_args.args[0], job)
         self.assertNotIn(self.name, self.engine.retry)
 
     def test_cancel_guard(self):
