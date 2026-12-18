@@ -79,10 +79,6 @@ _SESSION_LINE_RE = re.compile(
     r"(?:\s*\|\s*Status:\s*(?P<status>[^|\n]+?))?\s*$",
     re.M,
 )
-_NO_SESSIONS_RE = re.compile(
-    r"^\s*(?:\[colab\]\s*)?(?:no active sessions(?:\s+found(?:\s+on\s+server)?)?|no sessions found(?:\s+on\s+server)?)\.?\s*$",
-    re.I,
-)
 
 
 def _valid_remote_pid(raw: object) -> int | None:
@@ -176,12 +172,12 @@ def parse_colab_sessions(output: str, *, rc: int = 0) -> tuple[list[dict[str, An
     for ln in residual:
         if _SESSION_ERR_RE.search(ln):
             return [], ln[:240]
-        if not _NO_SESSIONS_RE.match(ln):
+        if not CC.NO_SESSIONS_RE.match(ln):
             return [], f"无法解析 colab sessions 输出行：{ln[:160]}"
 
     if rc != 0:
         # rc != 0 仅在完全是明确无会话提示且无错误行时按空列表放行（兼容 colab 0.8.0）
-        if not sessions and residual and all(_NO_SESSIONS_RE.match(ln) for ln in residual):
+        if not sessions and residual and all(CC.NO_SESSIONS_RE.match(ln) for ln in residual):
             return [], None
         return [], clean[:240] or f"colab sessions 退出码 {rc}"
 
@@ -189,7 +185,7 @@ def parse_colab_sessions(output: str, *, rc: int = 0) -> tuple[list[dict[str, An
         return [], "会话列表与无会话提示矛盾"
     if sessions:
         return sessions, None
-    if residual and all(_NO_SESSIONS_RE.match(ln) for ln in residual):
+    if residual and all(CC.NO_SESSIONS_RE.match(ln) for ln in residual):
         return [], None
     return [], f"无法解析 colab sessions 输出：{clean[:200]}"
 
@@ -313,7 +309,7 @@ def stop_colab_session(
         if cur_v or lat_v:
             on_notice(cur_v, lat_v)
     combined = CC.strip_traceback_frames(raw_combined)
-    if rc != 0 and not _NO_SESSIONS_RE.fullmatch(combined):
+    if rc != 0 and not CC.NO_SESSIONS_RE.fullmatch(combined):
         kind = CC.classify_error(combined, command="stop")
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
@@ -331,8 +327,8 @@ def stop_colab_session(
             "status": "probe_error", "error": f"stop 执行后复核 sessions 失败：{ls_err}", "error_kind": ls_kind or "transient",
         }
     # 只有停前核实过的端点也已消失，才可排除停后丢名。
-    if _has_ambiguous_sessions(sessions) or (unnamed_session_count(sessions) and (
-            not expected_endpoint or any(s.get("endpoint") == expected_endpoint for s in sessions))):
+    if (_has_ambiguous_sessions(sessions) or (unnamed_session_count(sessions) and not expected_endpoint)
+            or any(expected_endpoint and s.get("endpoint") == expected_endpoint and s["name"] != session_name for s in sessions)):
         return {
             "ok": False, "confirmed": False, "session_name": session_name,
             "status": "probe_error", "error": f"停卡后会话身份仍有歧义，无法确认 {session_name} 已释卡",
@@ -511,9 +507,30 @@ class ProviderLocalState:
     def mark_completed(self, op_id: str, result: Mapping[str, Any], *, now: float) -> None:
         with self._lock:
             self.data["inflight_ops"].pop(op_id, None)
-            saved = dict(result)
-            saved["_done_at"] = round(now, 3)
-            self.data["completed_ops"][op_id] = saved
+            self._complete_unlocked(op_id, result, now)
+            self._save_unlocked()
+
+    def _complete_unlocked(self, op_id, result, now):
+        self.data["completed_ops"][op_id] = dict(result, _done_at=round(now, 3))
+
+    def restore_guard(self, name, local, binding, now):
+        """仅合并同一物理启动的已核实身份，迟到心跳不能复活已清除的托管记录。"""
+        with self._lock:
+            current = self.data["managed_sessions"].get(name) or {}
+            if current != local:
+                return
+            op = binding["launch_op_id"]
+            rec = self.data["inflight_ops"].get(op)
+            if rec:
+                if (rec.get("op") != "launch_worker" or rec.get("session_name") != name
+                        or rec.get("instance_id") != binding["instance_id"] or rec.get("endpoint") != binding["endpoint"]):
+                    return
+                self.data["inflight_ops"].pop(op)
+                self._complete_unlocked(op, dict(op_id=op, op="launch_worker", session_name=name, ok=True,
+                                                 instance_id=rec["instance_id"], host_id=rec.get("host_id")), now)
+            elif not current:
+                return
+            self.data["managed_sessions"][name] = {**current, **binding}
             self._save_unlocked()
 
     def queue_pending_ack(
@@ -534,9 +551,7 @@ class ProviderLocalState:
             self.data["pending_acks"][op_id] = payload
             if record_completed:
                 self.data["drive_attempts"].pop(op_id, None)
-                saved = dict(payload)
-                saved["_done_at"] = round(now, 3)
-                self.data["completed_ops"][op_id] = saved
+                self._complete_unlocked(op_id, payload, now)
             self._save_unlocked()
 
     def get_inflight(self, op_id: str) -> dict[str, Any] | None:
@@ -744,18 +759,17 @@ class BoardTransport:
             code, data = self._http_once(idx, self.urls[idx], method, path, body, hop_to, poll_generation)
             if poll_generation is not None and poll_generation <= self.poll.cancelled:
                 return 0, {}
-            if self.on_result:
-                self.on_result(code, bool(code == 200 and isinstance(data, dict) and data.get("ok") is True))
             last_code, last_body = code, data
             if code == 200:
                 self._idx = idx
-                return code, data
-            if code in (401, 403, 400, 404):
-                return code, data
+                break
             if (code == 409 and data.get("standby")) or code in (0, 502, 503, 504):
                 self._idx = (idx + 1) % n
                 continue
-            return code, data
+            break
+        # 入口间切流仍是同一次请求，逐跳上报会把成功的对账判成断线重连并作废本代采样。
+        if self.on_result:
+            self.on_result(last_code, bool(last_code == 200 and isinstance(last_body, dict) and last_body.get("ok") is True))
         return last_code, last_body
 
 
@@ -1016,6 +1030,30 @@ class ColabHostDaemon:
         return bool(CLP.is_managed_session_name(session_name, owner=CLP.colab_pool_owner(self.pool_id))
                     and (local.get("origin_op_id") or (local.get("instance_id") and local.get("launch_op_id"))))
 
+    def _restore_guard_bindings(self, bindings, sessions):
+        endpoints = {s["name"]: s.get("endpoint") for s in sessions}
+        local = self.state.managed_sessions()
+        for item in bindings:
+            name = item.get("session_name")
+            here = local.get(name, {})
+            op = item.get("vm_launch_op_id")
+            if (here.get("guard_version") or item.get("guard_version") != 1 or not op or not item.get("instance_id")
+                    or not item.get("endpoint") or endpoints.get(name) != item["endpoint"]):
+                continue
+            pending = self.state.get_inflight(op) or {}
+            if not self._is_owned_locally(name, dict(item, adopted=pending.get("adopted"))):
+                continue
+            if not pending and not (
+                (here.get("launch_op_id") == op and here.get("instance_id") == item["instance_id"])
+                or (here.get("origin_op_id") and here["origin_op_id"] == item.get("origin_op_id")
+                    and here.get("endpoint") == item["endpoint"])
+            ):
+                continue
+            if here.get("launch_op_id") and here["launch_op_id"] != op:
+                continue
+            self.state.restore_guard(name, here, dict(guard_version=1, launch_op_id=op, instance_id=item["instance_id"],
+                                     endpoint=item["endpoint"], host_id=item.get("host_id"), adopted=_has_adoption(here, pending)), self.clock())
+
     def _enrich_sessions(self, raw_sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
         m_map = self.state.managed_sessions()
         pending = {x.get("session_name") for _, x in self.state.inflight_items() + self.state.pending_ack_items()}
@@ -1204,6 +1242,7 @@ class ColabHostDaemon:
                 if code == 200:
                     sent += 1
             else:
+                _host_log(f"回执补发失败（op={ack.get('op')} code={code}）")
                 break
         return sent
 
@@ -1291,6 +1330,9 @@ class ColabHostDaemon:
             code, resp = self.transport.request("POST", "/api/colab/provider/heartbeat", body, timeout=30.0)
             if code == 200:
                 if not (resp.get("duplicate_sample") or resp.get("stale_sample")):
+                    if (resp.get("ok") and body["sessions_complete"] and resp.get("reconcile_accepted")
+                            and body["recovery_gen"] == self.recovery.generation and resp.get("guard_bindings")):
+                        self._restore_guard_bindings(resp["guard_bindings"], sessions)
                     self.auto_sync.reconcile(resp.get("sync_assignments", []) if body["sessions_complete"] else [], sessions)
                 self.state.guard_events(accepted=resp.get("accepted_guard_event_ids") or ())
                 # P2-1 + Codex R3-P2：仅在服务端显式返回 True 且缓存版本仍匹配本次发送快照时才清除，防误删并发新采样
@@ -1316,12 +1358,11 @@ class ColabHostDaemon:
     def reconcile_on_startup(self) -> dict[str, Any]:
         """进程启动/重启后先冲刷未送达 ACK，再只读核对 `colab sessions`（采样时刻即刻固化，执行过停卡等变更则强制重采新快照，P0-V03/P1-V10）。"""
         self.reconciled = False
-        generation = self.recovery.generation
-        self.recovery.pending.clear()
+        generation, reason = self.recovery.begin_reconcile()
         self._flush_pending_acks()
         sessions, ls_err, ls_kind, init_sid, init_sseq, init_obs = self._sample_sessions()
         if ls_err is not None:
-            _host_log(f"reconcile 启动对账失败 error_kind={ls_kind}，{CC.failure_summary(ls_err, ls_kind)}")
+            _host_log(f"reconcile 供给端对账失败（{reason}）error_kind={ls_kind}，{CC.failure_summary(ls_err, ls_kind)}")
             self.send_heartbeat(sessions=[], sessions_ok=False, sessions_error=ls_err,
                                 sample_id=init_sid, sample_seq=init_sseq, observed_at=init_obs)
             return {"ok": False, "error": ls_err, "error_kind": ls_kind, "reconciled_ops": []}
@@ -1357,7 +1398,7 @@ class ColabHostDaemon:
                 # 同批较早的停卡可能已撤销收编。
                 rec = self.state.get_inflight(op_id) or {}
                 loc = self.state.managed_sessions().get(sname) or {}
-                valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec)
+                valid_pid, eff_st, recovered = self._recover_launch(op_id, sname, loc, rec, sessions=sessions)
                 default_log = f"{LE.LAUNCH_DIR}/{hid or sname}-{iid}.log" if iid else f"{LE.LAUNCH_DIR}/{hid or sname}.log"
                 log_p = str(rec.get("log") or default_log)
                 alive_remote = False
@@ -1413,7 +1454,8 @@ class ColabHostDaemon:
                     self._deliver_ack(op_id, ack_body, record_completed=True)
                 reconciled_ops.append(ack_body)
             elif op == "stop":
-                if sname not in by_name and not has_amb:
+                endpoint = rec.get("endpoint") or self.state.managed_sessions().get(sname, {}).get("endpoint")
+                if sname not in by_name and not has_amb and not any(endpoint and s.get("endpoint") == endpoint for s in sessions):
                     self.state.drop_managed_session(sname)
                     ack_body = {
                         "op_id": op_id, "op": "stop", "ok": True, "confirmed": True, "reconciled": True,
@@ -1453,7 +1495,6 @@ class ColabHostDaemon:
                 hb_ok = False
                 hb_err = fresh_err
                 _host_log(f"reconcile 停卡后复核失败 error_kind={_fresh_kind}，{fresh_err}")
-        _host_log(f"启动对账完成（pool={self.pool_id} sessions={len(hb_sessions)} reconciled_ops={len(reconciled_ops)} ambiguous={has_amb}）")
         code, response = self.send_heartbeat(
             sessions=hb_sessions, reconciling=True,
             sessions_ok=hb_ok,
@@ -1463,10 +1504,25 @@ class ColabHostDaemon:
             sample_seq=hb_sseq,
             observed_at=hb_obs,
         )
-        self.reconciled = bool(code == 200 and response.get("ok") and response.get("reconcile_accepted", True)
-                               and not (response.get("duplicate_sample") or response.get("stale_sample"))
-                               and hb_ok and not self._local_ambiguous(hb_sessions)
-                               and generation == self.recovery.generation and not self.state.pending_ack_items())
+        blocked = []
+        if code != 200 or not response.get("ok"):
+            blocked.append(f"心跳失败 code={code}")
+        elif response.get("duplicate_sample"):
+            blocked.append("重复采样")
+        elif response.get("stale_sample"):
+            blocked.append("迟到采样")
+        elif not response.get("reconcile_accepted", True):
+            blocked.append("看板未接受快照")
+        if not hb_ok or self._local_ambiguous(hb_sessions):
+            blocked.append("会话列表不完整")
+        if pending := self.state.pending_ack_items():
+            blocked.append(f"待补发回执={len(pending)}")
+        if generation != self.recovery.generation or self.recovery.pending.is_set():
+            blocked.append(f"恢复代次变化 {generation}→{self.recovery.generation}")
+        self.reconciled = not blocked
+        outcome = "未完成，" + "，".join(blocked) if blocked else "完成"
+        _host_log(f"reconcile 供给端对账{outcome}（{reason} sessions={len(hb_sessions)} unnamed={unnamed_session_count(hb_sessions)} "
+                  f"reconciled_ops={len(reconciled_ops)}）")
         if self.reconciled:
             self.auto_sync.reconcile(response.get("sync_assignments", []), hb_sessions)
         return {"ok": self.reconciled, "sessions": sessions, "reconciled_ops": reconciled_ops}
@@ -1702,14 +1758,20 @@ class ColabHostDaemon:
 
     def _vm_status(self, name, local, *, claim=False, limit=False, **control):
         args = {k: local.get(k) for k in ("instance_id", "attempt_id", "lease_id", "lease_gen")}
+        if not local.get("launch_op_id") or not local.get("instance_id"):
+            raise CR.ProbeError("缺少实例或启动编号", "stop_missing")
         args.update(vm_launch_op_id=local["launch_op_id"], **control)
         if claim or limit:
             args.update(claim=claim, limit=limit)
         reply = CR.exec_remote(self.runner, self.colab_bin, "guard_status", args, colab_config=self.colab_config,
                                server=name, timeout=CLN.CHECK_TIMEOUT_S, wait=self.sleep)
+        if reply.get("error") == "租约已切换":
+            raise CR.ProbeError("租约已切换", "stop_changed")
         if (reply.get("instance_id") != local.get("instance_id") or not reply.get("instance_id")
-                or reply.get("vm_launch_op_id") != local.get("launch_op_id") or reply.get("guard_version") != 1):
-            raise CR.ProbeError("实例或启动身份不匹配")
+                or reply.get("vm_launch_op_id") != local.get("launch_op_id")):
+            raise CR.ProbeError("实例或启动身份不匹配", "stop_identity")
+        if reply.get("guard_version") != 1:
+            raise CR.ProbeError("远端看门狗版本未确认", "stop_guard_version")
         return reply
 
     def _check_delivery(self, name, local):
@@ -1742,49 +1804,99 @@ class ColabHostDaemon:
         CD.sync_remote_push_out(**data, auth_provider=provider, colab_config=self.colab_config,
                                 colab_bin=self.colab_bin, server=name, runner=self.runner, timeout=90)
 
+    def _stop_identity(self, name, local, payload, endpoint):
+        """物理启动编号在复用期间不变。启动回执丢失时，托管表可能只剩开卡凭证。"""
+        iid = local.get("instance_id") or payload.get("instance_id")
+        op = local.get("launch_op_id") or payload.get("vm_launch_op_id")
+        pending = [(key, rec) for key, rec in self.state.inflight_items()
+                   if rec.get("op") == "launch_worker" and rec.get("session_name") == name
+                   and (not iid or rec.get("instance_id") == iid)]
+        if pending:
+            key, rec = pending[0]
+            if len(pending) != 1 or (op and key != op) or rec.get("endpoint") != endpoint:
+                raise CR.ProbeError("在途启动身份不匹配", "stop_identity")
+            op, iid = key, rec.get("instance_id")
+        if payload.get("vm_launch_op_id") and op != payload["vm_launch_op_id"]:
+            raise CR.ProbeError("启动编号不匹配", "stop_identity")
+        return dict(local, launch_op_id=op, instance_id=iid, endpoint=endpoint)
+
     def _verified_stop(self, sname, payload, *, generation=None):
-        failure = {"ok": False, "confirmed": False, "session_name": sname, "error_kind": "probe_error"}
+        def failed(kind, *, retry=False, detail=""):
+            error = CC.failure_summary(detail, kind)
+            if retry:
+                # 不确定态保留原指令，未发回执时也要能从本机日志定位。
+                _host_log(f"stop 暂缓 error_kind={kind}，{error}")
+            return dict(ok=False, confirmed=False, session_name=sname, error_kind=kind, error=error,
+                        **({"status": "probe_error"} if retry else {}))
+
         deadline = time.monotonic() + DEFAULT_STOP_DEADLINE_S
         with CC.session_guard(self.colab_config, sname, deadline=deadline):
             local = self.state.managed_sessions().get(sname) or {}
             if not self._is_owned_locally(sname, payload):
-                return failure
-            live, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, deadline=deadline, wait=self.sleep)
-            if err or _has_ambiguous_sessions(live):
-                return dict(failure, status="probe_error")
-            found = next((s for s in live if s["name"] == sname), None)
-            if not found:
-                if unnamed_session_count(live):
-                    return dict(failure, status="probe_error")
-                return {"ok": True, "confirmed": True, "session_name": sname, "sessions": live}
+                return failed("forbidden")
             endpoint = local.get("endpoint") or payload.get("endpoint")
-            if not endpoint or found.get("endpoint") != endpoint:
-                return failure
+
+            def check_session():
+                live, err, kind = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config,
+                                                      deadline=deadline, wait=self.sleep)
+                if err:
+                    return failed(kind or "other", retry=True, detail=err)
+                if _has_ambiguous_sessions(live):
+                    return failed("ambiguous", retry=True)
+                found = next((s for s in live if s["name"] == sname), None)
+                if not found:
+                    if unnamed_session_count(live) or any(endpoint and s.get("endpoint") == endpoint for s in live):
+                        return failed("ambiguous", retry=True)
+                    return {"ok": True, "confirmed": True, "session_name": sname, "sessions": live}
+                if not endpoint or found.get("endpoint") != endpoint:
+                    return failed("stop_endpoint")
+                return None
+
+            if result := check_session():
+                return result
             if payload.get("orphan") and (
                 (local.get("launch_op_id") and not local.get("guard_version")) or self.state.pending_ack_items()
                 or len(self.state.inflight_items()) > 1
             ):
-                return failure
+                return failed("stop_pending")
             if generation is not None and not self._still_offline(generation):
-                return failure
-            if payload.get("guard_version") and not local.get("guard_version"):
-                return failure
-            if local.get("guard_version"):
+                return failed("stop_recovered")
+            if payload.get("guard_version") or local.get("guard_version"):
                 try:
-                    status = self._vm_status(sname, local)
-                    if any(payload.get(k) and status.get(k) != payload[k] for k in ("attempt_id", "lease_gen", "lease_id")):
-                        return failure
+                    current = local
+                    if not local.get("guard_version"):
+                        current = self._stop_identity(sname, local, payload, endpoint)
+                    elif payload.get("vm_launch_op_id") and payload["vm_launch_op_id"] != local.get("launch_op_id"):
+                        return failed("stop_identity")
+                    status = self._vm_status(sname, current)
+                    keys = ("attempt_id", "lease_gen", "lease_id")
+                    if any(payload.get(k) is not None and status.get(k) != payload[k] for k in keys):
+                        return failed("stop_lease")
+                    if not local.get("guard_version"):
+                        if any(payload.get(k) is None for k in keys):
+                            return failed("stop_lease")
+                        binding = {k: status[k] for k in keys if k in status}
+                        binding.update(guard_version=status["guard_version"], endpoint=endpoint, instance_id=current["instance_id"],
+                                       launch_op_id=current["launch_op_id"], adopted=_has_adoption(local, payload))
+                        if status.get("guard_pid"):
+                            binding["guard_pid"] = status["guard_pid"]
+                        self.state.restore_guard(sname, local, binding, self.clock())
                     if generation is not None and not self._still_offline(generation):
-                        return failure
-                    state = self._vm_status(sname, {**local, **status}, claim=True)
-                    if not state.get("release_claimed") or any(
-                        state.get(k) != status.get(k) for k in ("lease_id", "lease_gen", "attempt_id")
-                    ):
-                        return failure
-                except CR.ProbeError:
-                    return dict(failure, status="probe_error")
+                        return failed("stop_recovered")
+                    state = self._vm_status(sname, {**current, **status}, claim=True)
+                    if any(state.get(k) != status.get(k) for k in keys):
+                        return failed("stop_changed")
+                    if not state.get("release_claimed"):
+                        return failed("stop_claim")
+                except CR.ProbeError as exc:
+                    if exc.kind == "reclaimed":
+                        # exec 的回收提示不能代替平台列表确权。
+                        return check_session() or failed("stop_unconfirmed", retry=True)
+                    if exc.kind in ("stop_identity", "stop_missing", "stop_changed", "stop_guard_version"):
+                        return failed(exc.kind)
+                    return failed("stop_guard", retry=True, detail=str(exc))
             if generation is not None and not self._still_offline(generation):
-                return failure
+                return failed("stop_recovered")
             return stop_colab_session(self.runner, self.colab_bin, sname, colab_config=self.colab_config,
                                       expected_endpoint=endpoint, adopted=_has_adoption(local, payload),
                                       deadline=deadline, wait=self.sleep, on_notice=self._note_cli_update_notice)
@@ -1882,7 +1994,7 @@ class ColabHostDaemon:
             }
         self.state.mark_inflight(op_id, {
             "op": "stop", "session_name": sname, "host_id": hid, "instance_id": iid,
-            **{k: payload.get(k) for k in ("attempt_id", "lease_gen", "lease_id", "endpoint", "origin_op_id", "orphan", "guard_version")},
+            **{k: payload.get(k) for k in ("attempt_id", "lease_gen", "lease_id", "endpoint", "origin_op_id", "orphan", "guard_version", "vm_launch_op_id")},
             "adopted": bool(payload.get("adopted")), "started_at": round(self.clock(), 3), "control_gen": control_gen,
         })
         _host_log(f"执行两阶段停卡 stop：op_id={op_id}")
@@ -2204,12 +2316,20 @@ class ColabHostDaemon:
         delay = min(DEFAULT_FAIL_BACKOFF_CAP_S, DEFAULT_FAIL_BACKOFF_BASE_S * (2 ** min(self._fail_streak - 1, 5)))
         self.recovery.pending.wait(delay) if self.sleep is time.sleep else self.sleep(delay)
 
-    def _recover_launch(self, op_id, name, local, rec):
+    def _recover_launch(self, op_id, name, local, rec, *, sessions=None):
         # 旧在途记录可能只有本池创建的名称和进程号，个人名称仍须有收编凭证。
-        if not (self._is_owned_locally(name, rec) or CLP.is_managed_session_name(name, owner=CLP.colab_pool_owner(self.pool_id))):
+        if not (self._is_owned_locally(name, rec) or (not rec.get("guard_version")
+                and CLP.is_managed_session_name(name, owner=CLP.colab_pool_owner(self.pool_id)))):
             return None, None, {}
+        if rec.get("guard_version"):
+            if sessions is None:
+                sessions, err, _ = list_colab_sessions(self.runner, self.colab_bin, colab_config=self.colab_config, wait=self.sleep)
+                if err or _has_ambiguous_sessions(sessions):
+                    return None, None, {}
+            if not rec.get("endpoint") or not any(s["name"] == name and s.get("endpoint") == rec["endpoint"] for s in sessions):
+                return None, None, {}
         pid, stamp = _inflight_remote_proc(local, rec, rec.get("instance_id"))
-        if pid or not rec.get("guard_version"):
+        if not rec.get("guard_version") or (pid and local.get("guard_version") and local.get("launch_op_id") == op_id):
             return pid, stamp, {}
         try:
             status = self._vm_status(name, dict(rec, launch_op_id=op_id))
@@ -2218,7 +2338,8 @@ class ColabHostDaemon:
         pid = _valid_remote_pid(status.get("agent_pid"))
         if pid and status.get("agent_starttime"):
             # 等 launch_check 确认存活后再写入托管表，避免失败的启动留下收编凭证。
-            return pid, status["agent_starttime"], dict(rec, remote_starttime=status["agent_starttime"], launch_op_id=op_id)
+            current = {k: status[k] for k in ("lease_id", "attempt_id", "lease_gen", "guard_pid") if k in status}
+            return pid, status["agent_starttime"], dict(rec, **current, remote_starttime=status["agent_starttime"], launch_op_id=op_id)
         return None, None, {}
 
     def _probe_inflight_launch_worker(self, op_id: str, rec: Mapping[str, Any]) -> tuple[dict[str, Any], bool, bool]:

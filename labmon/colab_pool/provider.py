@@ -494,6 +494,8 @@ def materialize_provider_command(
         cur_stop_op = str(card.get("stop_op_id") or "").strip()
         if cur_stop_op and oid and cur_stop_op != oid:
             return None
+        if card.get("vm_launch_op_id"):
+            payload["vm_launch_op_id"] = card["vm_launch_op_id"]
         return out
     if grab.get("lease_frozen"):
         return None

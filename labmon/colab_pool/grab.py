@@ -1104,6 +1104,20 @@ def _repeat_heartbeat_reply(pid: str, owner: str, now: float, hb_rec: Mapping[st
     }
 
 
+def _guard_bindings(pid, grab, sessions):
+    """只回传已由 Agent 上线确认的物理身份，避免把供给端协议版本当成单卡证据。"""
+    bindings = []
+    for session in sessions:
+        name = session["name"]
+        card = grab["warm_cards"].get(name)
+        if (card and card.get("guard_version") == 1 and card.get("agent_launched")
+                and card.get("vm_launch_op_id") and card.get("instance_id") and card.get("endpoint")
+                and card["endpoint"] == session.get("endpoint") and is_pool_owned_session(name, grab, pool_id=pid)):
+            bindings.append(dict(session_name=name, **{k: card.get(k) for k in (
+                "endpoint", "origin_op_id", "host_id", "instance_id", "vm_launch_op_id", "guard_version")}))
+    return bindings
+
+
 def handle_provider_heartbeat(
     pool_id: str,
     body: Mapping[str, Any],
@@ -1136,6 +1150,7 @@ def handle_provider_heartbeat(
     usage_saved, drive_saved = _save_heartbeat_metrics(pid, owner, now, body)
 
     assignments: list[dict[str, Any]] = []
+    bindings = []
     accepted: list[str] = []
     reconciled_results: list[dict[str, Any]] = []
     sessions_ok = bool(hb_rec.get("sessions_ok", True))
@@ -1171,6 +1186,7 @@ def handle_provider_heartbeat(
                     from_reconciled=bool(hb_rec.get("reconciled", True)),
                     defer_watermark=True, conn=conn, orphan_context=(hb_inflight, events),
                 )
+                bindings = _guard_bindings(pid, grab, hb_rec["sessions"])
                 accepted, rec_changed = _consume_guard_events(grab, body, events, pid)
                 from . import sync
                 rec_changed |= sync.exchange(conn, pid, grab, hb_rec, body, now, assignments, events)
@@ -1241,6 +1257,7 @@ def handle_provider_heartbeat(
         "drive_saved": drive_saved,
         "reconciled": reconciled_results,
         "reconcile_accepted": bool(hb_rec.get("reconciled")),
+        "guard_bindings": bindings,
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
         "tick": (tick_out.get("pools") or {}).get(pid),
         "pool_members": list(pool["members"]) if pool else [owner],
