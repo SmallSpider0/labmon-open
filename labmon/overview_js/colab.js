@@ -21,8 +21,6 @@ let COLAB_GRAB_CLOCK = null;
 const COLAB_LIVE = {user: null, invitations: null, myDriveByPool: {}, loading: false, loaded: false, err: null, at: 0, reqId: 0, busyKey: null, snapCount: null};
 /** 零池双路径引导卡当前展开的角色（null=默认收起，"member"|"owner"=展开对应分步骤清单）。 @type {"member" | "owner" | null} */
 let COLAB_GUIDE_ROLE = null;
-/** 已入池用户页面底部「接入自己的 Colab」折叠入口展开态（默认收起，随 colabClearSensitive 重置）。 */
-let COLAB_SHELL_GUIDE_OPEN = false;
 /** 就地 Google 邮箱微表单状态（供零池引导卡与池内成员清单共用，退登/切号随 colabClearSensitive 清空）。 @type {{editingKey: string | null, drafts: Record<string, string>, touched: Record<string, boolean>}} */
 const COLAB_GE_INLINE = {editingKey: null, drafts: {}, touched: {}};
 
@@ -238,7 +236,6 @@ function colabClearSensitive() {
   COLAB_LIVE.busyKey = null;
   COLAB_LIVE.snapCount = null;
   COLAB_GUIDE_ROLE = null;
-  COLAB_SHELL_GUIDE_OPEN = false;
   COLAB_GE_INLINE.editingKey = null;
   COLAB_GE_INLINE.drafts = {};
   COLAB_GE_INLINE.touched = {};
@@ -1839,25 +1836,11 @@ function colabHistAct(act, pid, val) {
   render(false);
 }
 
-/**
- * 格式化 Colab 池趋势时间轴刻度（24h 写时分，7d/30d 写月日）。
- * @param {number} t
- * @param {string} range
- */
-function colabHistTickFmt(t, range) {
-  return range === "24h" ? tsHM(t) : tsMD(t);
-}
-/**
- * @param {number} covered
- * @param {number} total
- * @param {string} range
- */
-function colabHistCovText(covered, total, range) {
-  const stepTxt = range === "30d" ? "按日汇总" : range === "7d" ? "每 6 小时汇总" : "每小时汇总";
-  const n = Math.max(0, Number(total) || 0), cov = Math.max(0, Math.min(n, Number(covered) || 0));
-  if (!n || cov <= 0) return `${stepTxt} · 暂无记录`;
-  return stepTxt;
-}
+const COLAB_HIST_COV_OPTS = {
+  steps: {"24h": "每小时汇总", "7d": "每 6 小时汇总", "30d": "按日汇总"},
+  showPct: false,
+  noDataText: "暂无记录",
+};
 
 /**
  * Colab 池趋势图：多人成员占用堆叠/单成员独看（复用 sched.js 唯一 poolHistStackedChart，严守 #1162 SVG 双门禁）。
@@ -1887,7 +1870,7 @@ function colabHistUsageSvg(p, ser, st) {
     if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
     return {
       svg: `<div class="ph-empty sm mut">${rngLbl}暂无成员 CU 消耗记录</div>`,
-      foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(colabHistCovText(ser.covered_buckets, n, st.range))}</span></div>`,
+      foot: `<div class="ph-foot ph-foot-usage sm mut"><span class="ph-stat">${esc(poolHistCovText(ser.covered_buckets, n, st.range, COLAB_HIST_COV_OPTS))}</span></div>`,
     };
   }
   if (st.focus && !series.some(sr => sr.key === st.focus)) st.focus = null;
@@ -1897,7 +1880,7 @@ function colabHistUsageSvg(p, ser, st) {
     focus: st.focus,
     range: st.range,
     tipRange: st.range === "24h" ? "24h" : "7d",
-    tickFmt: colabHistTickFmt,
+    tickFmt: poolHistTickFmt,
     bucketS: Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600)),
     endCap: typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null,
     soloMinMax: 0.2,
@@ -1936,28 +1919,36 @@ function colabHistLineSvg(p, ser, st) {
   if (!validVals.length) {
     return {
       svg: `<div class="ph-empty sm mut">${rngLbl}暂无该维度记录</div>`,
-      foot: `<div class="ph-foot sm mut"><span class="ph-stat">${esc(colabHistCovText(ser.covered_buckets, n, st.range))}</span></div>`,
+      foot: `<div class="ph-foot sm mut"><span class="ph-stat">${esc(poolHistCovText(ser.covered_buckets, n, st.range, COLAB_HIST_COV_OPTS))}</span></div>`,
     };
   }
-  const isPct = tab !== "cu";
+  const isPct = tab !== "cu", isBar = tab === "cu";
   const rawMax = Math.max(...validVals);
   const yMax = isPct ? (rawMax > 100 ? poolHistNiceMax(rawMax, 100) : 100) : poolHistNiceMax(rawMax, 0.5);
   const stroke = tab === "cu" ? "var(--accent)" : tab === "gpu" ? "var(--ok)" : "#7C4DFF";
-  const X = i => +(n > 1 ? PW * i / (n - 1) : PW / 2).toFixed(1);
+  const X = i => +(isBar ? PW * (i + 0.5) / n : (n > 1 ? PW * i / (n - 1) : PW / 2)).toFixed(1);
   const Y = v => +(PH * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(1);
-  const xPct = i => +(n > 1 ? 100 * i / (n - 1) : 50).toFixed(2);
+  const xPct = i => +(isBar ? 100 * (i + 0.5) / n : (n > 1 ? 100 * i / (n - 1) : 50)).toFixed(2);
   const yPct = v => +(100 * (1 - Math.max(0, Math.min(yMax, v)) / yMax)).toFixed(2);
-  const {linePaths, areaPaths, soloDots} = poolHistLinePaths(rawVals, n, X, Y, xPct, yPct, PH, stroke);
+  const {linePaths, areaPaths, soloDots} = isBar
+    ? {linePaths: [], areaPaths: [], soloDots: []}
+    : poolHistLinePaths(rawVals, n, X, Y, xPct, yPct, PH, stroke);
+  const barW = Math.max(1.6, Math.min(68 / Math.max(1, n), 12)).toFixed(2);
+  const barsHtml = isBar ? rawVals.map((v, i) => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return "";
+    const hPct = Math.max(0, Math.min(100, 100 * v / yMax)).toFixed(2);
+    return `<i class="ph-bar" style="left:${xPct(i)}%;width:${barW}%;height:${hPct}%;background:${stroke}" aria-hidden="true"></i>`;
+  }).join("") : "";
   const yTicks = isPct && yMax === 100 ? [100, 50, 0] : [yMax, +(yMax / 2).toFixed(1), 0];
   const yLabels = yTicks.map(v => isPct ? `${v}%` : `${Number.isInteger(v) ? v : g1(v)} CU`);
   const gridHtml = yTicks.map(v => `<line x1="0" x2="${PW}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("");
   const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
-  const xLabels = [...new Set(xTickIdxs)].map(ix => colabHistTickFmt(tsArr[ix], st.range));
+  const xLabels = [...new Set(xTickIdxs)].map(ix => poolHistTickFmt(tsArr[ix], st.range));
   const grp = `ch:${p.pool_id}:${st.range}:${tab}`;
   const bucketS = Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600));
   const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
   PHKG[grp] = {
-    n, xOf: i => X(i), xPct: i => xPct(i),
+    n, bar: isBar, xOf: i => X(i), xPct: i => xPct(i),
     yPct: i => { const v = rawVals[i]; return typeof v === "number" && Number.isFinite(v) ? yPct(v) : null; },
     at: i => {
       if (i < 0 || i >= n) return "";
@@ -1977,14 +1968,14 @@ function colabHistLineSvg(p, ser, st) {
   } else if (tab === "vram" && sum.vram?.avg_pct != null) {
     footL = `均值 <b class="num">${g1(sum.vram.avg_pct)}%</b> · 峰值 <b class="num">${g1(sum.vram.peak_pct)}%</b>`;
   }
-  const foot = `<div class="ph-foot sm mut"><span class="ph-stat">${footL || "暂无汇总"}</span><span class="sp"></span><span class="ph-cov num">${esc(colabHistCovText(ser.covered_buckets, n, st.range))}</span></div>`;
+  const foot = `<div class="ph-foot sm mut"><span class="ph-stat">${footL || "暂无汇总"}</span><span class="sp"></span><span class="ph-cov num">${esc(poolHistCovText(ser.covered_buckets, n, st.range, COLAB_HIST_COV_OPTS))}</span></div>`;
   const svgHtml = `<svg class="ph-svg" viewBox="0 0 ${PW} ${PH}" preserveAspectRatio="none" data-phg="${esc(grp)}" role="img" aria-label="${esc(p.label)} 历史趋势">
     ${gridHtml}
     ${areaPaths.map(d => `<path d="${d}" fill="${stroke}" fill-opacity="0.16" stroke="none"/>`).join("")}
     ${linePaths.map(d => `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`).join("")}
     <line class="ph-xh" x1="0" x2="0" y1="0" y2="${PH}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" visibility="hidden"/>
   </svg>`;
-  const overlayHtml = `${soloDots.join("")}<i class="ph-dot" style="--dot-c:${stroke}" hidden aria-hidden="true"></i>`;
+  const overlayHtml = `${barsHtml}${soloDots.join("")}<i class="ph-dot" style="--dot-c:${stroke}" hidden aria-hidden="true"></i>`;
   return {svg: poolHistChartHtml(yLabels, xLabels, svgHtml, overlayHtml), foot};
 }
 
@@ -2170,19 +2161,29 @@ function colabMemberSec(p, liveEntries) {
 }
 
 /**
- * 54:46 左栏下方 3 行紧凑水位（显存 / 内存 / CU；短标签对齐防窄屏叠字，正确区分纯 CPU 实例与无在线实例）。
+ * 54:46 左栏下方紧凑实时资源水位（对齐算力池模板：显存 / CPU / 内存等宽进度条 + 卡底独立 CU 摘要行，不画无意义假进度条）。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
  * @param {number} now
  */
 function colabCompactResBars(p, liveEntries, now) {
-  let vUsed = 0, vTot = 0, mUsed = 0, mTot = 0, hasGpuInst = false;
+  let vUsed = 0, vTot = 0, mUsed = 0, mTot = 0, cUsed = 0, cTot = 0, hasCpuUsed = false, hasGpuInst = false;
+  /** @type {number[]} */
+  const uVals = [];
   for (const item of liveEntries) {
     const hm = colabHostMetrics(item.host);
     if (hm.gpus.length > 0 || (item.wc?.accel && String(item.wc.accel).toUpperCase() !== "CPU")) hasGpuInst = true;
     for (const g of hm.gpus) {
       vUsed += Number(g.used || 0);
       vTot += Number(g.total || 0);
+      if (typeof g.util === "number" && Number.isFinite(g.util)) uVals.push(Math.max(0, Math.min(100, g.util)));
+    }
+    if (hm.cTot > 0) {
+      cTot += hm.cTot;
+      if (hm.cUsed != null && Number.isFinite(hm.cUsed)) {
+        hasCpuUsed = true;
+        cUsed += Math.max(0, hm.cUsed);
+      }
     }
     if (hm.mTot > 0) {
       mUsed += hm.mUsed;
@@ -2190,8 +2191,12 @@ function colabCompactResBars(p, liveEntries, now) {
     }
   }
   const hasInst = liveEntries.length > 0;
+  const tone = v => v == null ? "" : v >= 95 ? " bad" : v >= 85 ? " warn" : "";
   const vPct = vTot > 0 ? Math.min(100, Math.round(100 * vUsed / vTot)) : 0;
+  const cPct = cTot > 0 && hasCpuUsed ? Math.min(100, Math.round(100 * cUsed / cTot)) : null;
   const mPct = mTot > 0 ? Math.min(100, Math.round(100 * mUsed / mTot)) : 0;
+  const uAvg = uVals.length ? Math.round(uVals.reduce((a, b) => a + b, 0) / uVals.length) : null;
+  const utilChip = uAvg != null ? `<span class="pres-chip${tone(uAvg)}">算力 <b class="num">${uAvg}%</b></span>` : "";
   const bal = typeof p.balance === "number" && Number.isFinite(p.balance) ? p.balance : null;
   const stale = colabSyncStale(
     {updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active},
@@ -2200,11 +2205,9 @@ function colabCompactResBars(p, liveEntries, now) {
   const rate = !stale && typeof p.rate === "number" && Number.isFinite(p.rate) && p.rate > 0 ? p.rate : null;
   const nextLot = p.next_lot || (Array.isArray(p.lots) ? p.lots[0] : null) || null;
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
-  const cuCap = Math.max(bal || 0, Number(p.subscription?.monthly_cu || 100), 100);
-  const cuPct = bal != null ? Math.min(100, Math.round(100 * bal / cuCap)) : 0;
   const cuLow = bal != null && (bal < 10 || (rate && bal / rate < 24));
   const cuShort = bal != null
-    ? `${g1(bal)} CU${rate ? ` · ${g1(rate)}/h` : ""}${stale ? " · 已过时" : (nextLot?.exp_date ? ` · ${nextLot.exp_date}到期` : "")}`
+    ? `${g1(bal)} CU${rate ? ` · ${g1(rate)}/h` : ""}${stale ? " · 已过时" : (nextLot?.exp_date ? ` · ${nextLot.exp_date} 到期` : "")}`
     : "未同步";
   const unsyncedCuTip = !p.is_owner
     ? "尚未同步 CU 余额（等待池主供给端同步）"
@@ -2222,22 +2225,34 @@ function colabCompactResBars(p, liveEntries, now) {
     stale ? stale.tip : "",
     exp ? exp.text : "",
   ].filter(Boolean);
-  const vRow = hasInst && vTot > 0
-    ? `<div class="pres-row"><span class="pres-lbl">显存</span>${segBar([{w: vPct, bg: "#7C4DFF"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num nw">${mb2g(vUsed)}/${mb2g(vTot)} G</span></div>`
-    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">显存</span><span class="sm mut">${!hasInst ? "当前无在线实例（未占用池内名额）" : (hasGpuInst ? "等待实例上报显存" : "在线实例为纯 CPU（无 GPU）")}</span></div>`;
-  const mRow = hasInst && mTot > 0
-    ? `<div class="pres-row"><span class="pres-lbl">内存</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num nw">${g1(mUsed)}/${g1(mTot)} G</span></div>`
-    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">内存</span><span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无池内运行任务"}</span></div>`;
-  const cuRow = bal != null
-    ? `<div class="pres-row" ${cuTipParts.length ? tip(cuTipParts.join("\n")) : ""}><span class="pres-lbl">CU</span>${segBar([{w: cuPct, bg: cuLow ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num${cuLow ? " bad" : ""}">${esc(cuShort)}</span></div>`
-    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">CU</span><span class="sm mut">${unsyncedCuHtml}</span></div>`;
+  /** @type {Array<{label: string, barHtml?: string, valCls?: string, valHtml?: string, msgHtml?: string}>} */
+  const rows = [];
+  if (hasInst && vTot > 0) {
+    rows.push({label: "显存", barHtml: segBar([{w: vPct, bg: "#7C4DFF"}], {cls: "bar pres-bar"}), valCls: `num${tone(vPct)}`, valHtml: `${mb2g(vUsed)}/${mb2g(vTot)}G<b>${vPct}%</b>`});
+  } else {
+    rows.push({label: "显存", msgHtml: `<span class="sm mut">${!hasInst ? "当前无在线实例（未占用池内名额）" : (hasGpuInst ? "等待实例上报显存" : "在线实例为纯 CPU（无 GPU）")}</span>`});
+  }
+  if (hasInst && cTot > 0) {
+    rows.push(hasCpuUsed
+      ? {label: "CPU", barHtml: segBar([{w: cPct ?? 0, bg: "var(--ok)"}], {cls: "bar pres-bar"}), valCls: `num${tone(cPct)}`, valHtml: `${g1(cUsed)}/${g1(cTot)}核<b>${cPct}%</b>`}
+      : {label: "CPU", barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut num", valHtml: `共 ${g1(cTot)} 核`});
+  } else {
+    rows.push({label: "CPU", msgHtml: `<span class="sm mut">${hasInst ? "等待实例上报 CPU" : "0 实例 · 暂无 CPU 占用"}</span>`});
+  }
+  if (hasInst && mTot > 0) {
+    rows.push({label: "内存", barHtml: segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar pres-bar"}), valCls: `num${tone(mPct)}`, valHtml: `${g1(mUsed)}/${g1(mTot)}G<b>${mPct}%</b>`});
+  } else {
+    rows.push({label: "内存", msgHtml: `<span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无池内运行任务"}</span>`});
+  }
+  const cuStrip = `<div class="colab-cu-strip${cuLow ? " is-low" : ""}" ${cuTipParts.length ? tip(cuTipParts.join("\n")) : ""}><span class="pres-lbl">CU</span><span class="colab-cu-val sm num${cuLow ? " bad" : bal == null ? " mut" : ""}">${bal != null ? esc(cuShort) : unsyncedCuHtml}</span></div>`;
   const syncing = !!COLAB_SYNCING[p.pool_id];
   const needSyncBtn = !!(p.is_owner && p.provider_online && (stale || bal == null || syncing));
   const canSync = !!(needSyncBtn && LIVE && ME?.write !== false && !syncing);
   const syncBtn = needSyncBtn
     ? `<button type="button" class="btn mini-btn colab-sync-btn" data-cp-act="sync-provider" data-cpid="${esc(p.pool_id)}"${canSync ? "" : " disabled"} ${tip("立即刷新 CU 余额与在线实例列表")}>${syncing ? "同步中…" : "立即同步"}</button>`
     : "";
-  return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">实时水位与额度</span><span class="sp"></span>${p.updated ? `<span class="sm mut">同步于 ${esc(tsNear(p.updated))}</span>` : ""}${syncBtn}</div><div class="pres-rows">${vRow}${mRow}${cuRow}</div></div>`;
+  const rightHtml = `${utilChip}${p.updated ? `<span class="sm mut">同步于 ${esc(tsNear(p.updated))}</span>` : ""}${syncBtn}`;
+  return resWaterBox({rightHtml, rows, footerHtml: cuStrip});
 }
 
 /** 同卡各任务的日志与停单都按尝试编号定位，整机释卡只给单任务。
@@ -2491,10 +2506,13 @@ function colabRacksSec(p, liveEntries, now) {
     ? `<div class="pracks">${cards.join("")}</div>`
     : `<div class="empty">当前没有在线 Colab 实例；向 <code>${esc(p.pool_id)}</code> 提交任务后会自动按需申请并在空闲超时后释放。</div>`;
   const sumTxt = `在线 ${liveEntries.length} 台${(p.adoptable_sessions || []).length ? ` · 可收编 ${p.adoptable_sessions.length} 台` : ""}`;
-  return `<details class="dfold pool-racks-fold" data-cfold="${esc(fKey)}"${isOpen ? " open" : ""}>
-    <summary><b>在线 Colab 实例</b>${helpTip("colab_instances")}<span class="sm mut num">${esc(sumTxt)}</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary>
-    <div class="pool-racks-body">${body}</div>
-  </details>`;
+  return poolFoldSec({
+    attrs: ` data-cfold="${esc(fKey)}"`,
+    open: isOpen,
+    title: "在线 Colab 实例",
+    metaHtml: `${helpTip("colab_instances")}<span class="sm mut num">${esc(sumTxt)}</span>`,
+    bodyHtml: body,
+  });
 }
 
 /** @param {string} stage */
@@ -2537,10 +2555,15 @@ function colabCuFoldSec(p, now) {
   const sumNote = isOwner
     ? `${lots.length ? `${lots.length} 个有效批次` : "无批次"}${rows.length ? ` · 近期 ${rows.length} 笔` : ""}`
     : (rows.length ? `近期 ${rows.length} 笔` : "暂无扣费记录");
-  return `<details class="dfold colab-cu-fold" data-cfold="${esc(fKey)}"${isOpen ? " open" : ""}>
-    <summary><b>${titleTxt}</b><span class="sm mut num">${esc(sumNote)}</span><span class="sp"></span><span class="pool-fold-hint sm mut nw">展开/收起</span></summary>
-    <div class="colab-cu-body">${lotsHtml}${tblHtml}</div>
-  </details>`;
+  return poolFoldSec({
+    cls: "colab-cu-fold",
+    attrs: ` data-cfold="${esc(fKey)}"`,
+    open: isOpen,
+    title: titleTxt,
+    metaHtml: `<span class="sm mut num">${esc(sumNote)}</span>`,
+    bodyCls: "pool-racks-body colab-cu-body",
+    bodyHtml: `${lotsHtml}${tblHtml}`,
+  });
 }
 
 /** 空队列只复制池名和提交意图，成员上手指引另含安装与云盘步骤。
@@ -3058,9 +3081,9 @@ function colabOwnerSteps(pid, p, opts = {}) {
 
   const s1Desc = isEmptyGuide
     ? (p
-        ? `已预建个人池 <code>${esc(pid)}</code>，接通本机供给端后自动激活，可在「自动抢卡」调整机型顺位，在「设置」调整上限。`
+        ? `已预建个人池 <code>${esc(pid)}</code>，接通本机供给端后自动激活，可在「抢卡策略」调整机型顺位，在「设置」调整上限。`
         : `个人池 <code>${esc(pid)}</code> 将在接通本机供给端后自动创建并激活，无需手动建池。`)
-    : `已创建 <code>${esc(pid)}</code>，可在「自动抢卡」调整机型顺位，在「设置」调整上限。`;
+    : `已创建 <code>${esc(pid)}</code>，可在「抢卡策略」调整机型顺位，在「设置」调整上限。`;
 
   const s2Label = "复制给 AI 自动接入";
   const s2Acts = step2Ok
@@ -3257,28 +3280,22 @@ function colabEmptyGuide(pid, shellPool = null) {
 }
 
 /**
- * 「我的池」直接展示接入步骤，「全部」可展开步骤，其余情况展示邀请说明。
- * @param {"invite"|"empty"|"mine"|"connect"} mode
+ * 「我的池」未开通时展示接入步骤；「共享池」展示邀请说明或空态。
+ * @param {"invite"|"empty"|"mine"} mode
  * @param {any} shellPool
  */
 function colabMultiPoolGhostCard(shellPool, mode) {
   if (mode === "invite" || mode === "empty") return `<aside class="card colab-multi-ghost">
     <div class="colab-ghost-row">
-      ${icon("cloud")}<b>${mode === "empty" ? "暂未加入他人共享的 Colab 池" : "支持多 Colab 池并列使用"}</b>
+      ${icon("cloud")}<b>${mode === "empty" ? "暂未加入他人共享的 Colab 池" : "支持加入多个共享 Colab 池"}</b>
       <span class="sm mut">其他成员在池设置里邀请你的账号后，接受邀请就会显示在这里</span>
     </div>
   </aside>`;
   const pid = shellPool?.pool_id || `colab:${shellPool?.owner || ME?.name || "me"}`;
-  const fixed = mode === "mine";
-  const open = fixed || COLAB_SHELL_GUIDE_OPEN;
-  const own = open ? colabOwnerSteps(pid, shellPool, {isEmptyGuide: true}) : null;
+  const own = colabOwnerSteps(pid, shellPool, {isEmptyGuide: true});
   return `<section class="card colab-multi-ghost">
-    ${fixed ? '<div class="colab-ghost-row"><b>接入我的 Colab 池</b></div>' : `<button type="button" class="colab-ghost-row" data-cp-act="shell-guide-toggle" aria-expanded="${open}">
-      ${icon("plus")}<b>接入我的 Colab 池</b>
-      <span class="sm mut">每人可独立接入自己的 Colab 账号，也可同时加入多个共享池并列使用</span>
-      <span class="colab-role-act">${open ? "收起步骤 ▴" : "展开接入步骤 ▾"}</span>
-    </button>`}
-    ${own ? `<div class="colab-ghost-body" data-colab-shell-steps="${esc(pid)}">${colabRenderSteps(own.steps)}</div>` : ""}
+    <div class="colab-ghost-row"><b>接入我的 Colab 池</b></div>
+    <div class="colab-ghost-body" data-colab-shell-steps="${esc(pid)}">${colabRenderSteps(own.steps)}</div>
   </section>`;
 }
 
@@ -3408,7 +3425,7 @@ function colabPoolHeaderActs(p, opts = {}) {
       },
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || pid} 更多操作`}, items);
-    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}自动抢卡</button><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">${icon("gear")}设置</button>${moreBtn}`;
+    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">${icon("gear")}设置</button>${moreBtn}`;
   }
   const canEditW = colabCanManageWeights(p) && shared;
   const myDrive = colabMyDriveOf(p);
@@ -3423,7 +3440,7 @@ function colabPoolHeaderActs(p, opts = {}) {
       ico: canEditW ? "sliders" : "gear",
       drw: DH.colabEdit(pid),
     },
-    {label: "自动抢卡", sub: "查看机型顺位与近期记录", ico: "zap", drw: DH.colabGrab(pid)},
+    {label: "抢卡策略", sub: "查看机型顺位与近期记录", ico: "zap", drw: DH.colabGrab(pid)},
   ];
   if (dm?.state === "shared" && setup.autoSyncReady) {
     const pushCmd = `labmon colab drive push ${pid} --project <proj> ./src`;
@@ -3498,7 +3515,7 @@ function colabGrabProgressSec(p, now) {
   const unfreezeBtn = gp.lease_frozen && canWriteGrab
     ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}>解除冻结</button>`
     : "";
-  const drawerBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? `${icon("zap")}自动抢卡` : "查看详情"}</button>`;
+  const drawerBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? `${icon("zap")}抢卡策略` : "查看详情"}</button>`;
   const sm = colabSupplyMeta(p, now);
   const actCtx = {
     canManage: canWriteGrab,
@@ -3912,9 +3929,8 @@ function colabPoolCard(p, hostsById, now) {
   return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <b>${esc(p.label)}</b>${helpTip("colab_overview")}<code class="sm">${esc(p.pool_id)}</code>${topKeyTag}
-        <span class="sp"></span>
-        <span class="sm mut num">${topRightStat}</span><span class="colab-top-acts">${topActsHtml}</span>
+        <span class="pool-top-l"><b>${esc(p.label)}</b>${helpTip("colab_overview")}<code class="sm">${esc(p.pool_id)}</code>${topKeyTag}</span>
+        <span class="pool-top-r"><span class="sm mut num nw">${topRightStat}</span><span class="colab-top-acts">${topActsHtml}</span></span>
       </div>
       ${subHtml}
       ${slimBarHtml}
@@ -3947,13 +3963,21 @@ function colabPageModel() {
   return {hostsById, realPools, shellPool, mine: realPools.filter(p => p.is_owner), sharedByOthers: realPools.filter(p => !p.is_owner)};
 }
 
+/** 唯一 Colab 池当前选项卡解析：默认落「我的池」，未开通个人池但有共享池时自动落「共享池」。 */
+function colabPageTab(r = route(), model = colabPageModel()) {
+  if (r?.tab === "mine" || r?.tab === "shared") return r.tab;
+  return !model.mine.length && model.sharedByOthers.length ? "shared" : "mine";
+}
+
 function colabPage(model = colabPageModel()) {
   colabHistClear();
   if (LIVE && ME?.name) colabEnsureLive(false);
   const now = D.generated || Date.now() / 1000;
   const {hostsById, shellPool, mine, sharedByOthers} = model;
-  const {tab = "all", drw: curDrw} = route();
-  const realPools = tab === "mine" ? mine : tab === "shared" ? sharedByOthers : model.realPools;
+  const r = route();
+  const curDrw = r.drw;
+  const tab = colabPageTab(r, model);
+  const realPools = tab === "shared" ? sharedByOthers : mine;
   const hideBgMsg = (curDrw?.k === "colabedit" && !!(CED?.note || CED?.err))
     || (curDrw?.k === "colabgrab" && !!(CGRAB?.note || CGRAB?.err));
   const msg = CMSG && !hideBgMsg ? `<div class="rn-state" style="margin-bottom:12px">${esc(CMSG)}</div>` : "";
@@ -3963,7 +3987,7 @@ function colabPage(model = colabPageModel()) {
   if (!realPools.length) {
     colabGrabClockStop();
     if (tab === "shared") return s + colabMultiPoolGhostCard(null, "empty");
-    if (tab === "mine") return s + colabMultiPoolGhostCard(shellPool, "mine");
+    if (sharedByOthers.length) return s + colabMultiPoolGhostCard(shellPool, "mine");
     if (LIVE && ME?.account && typeof accLoad === "function" && (!ACC.at?.googleEmail || ACC.googleEmailUser !== ME.name)) {
       accLoad("googleEmail");
     }
@@ -3988,7 +4012,7 @@ function colabPage(model = colabPageModel()) {
     s += `<div class="pool-multi-bar sm num"><b>共 ${realPools.length} 个 Colab 池</b>${helpTip("colab_overview")}<span class="mut">·</span><span>活跃 <b>${totSlots}/${totMax}</b> 张</span><span class="mut">·</span><span>排队 <b>${totQ}</b></span><span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span><div class="pool-multi-jumps" aria-label="快速跳转到 Colab 池">${jumpBtns}</div></div>`;
   }
   for (const p of realPools) s += colabPoolCard(p, hostsById, now);
-  if (tab !== "mine") s += colabMultiPoolGhostCard(shellPool, tab === "all" && !mine.length ? "connect" : "invite");
+  if (tab === "shared") s += colabMultiPoolGhostCard(null, "invite");
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return s;
 }
@@ -4558,7 +4582,7 @@ function colabEditDrawer(pid) {
       <summary><b>高级策略</b><span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
       <div class="pl-adv-body colab-adv-body">
         <div class="colab-eff-targets sm"><span class="mut">目标显卡</span><b>${esc(colabGrabTargetsText(targets))}</b>
-          ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>${icon("zap")}去「自动抢卡」调整</button><span class="mut">切换前请先保存改动</span>` : ""}
+          ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>${icon("zap")}去「抢卡策略」调整</button><span class="mut">切换前请先保存改动</span>` : ""}
         </div>
         <div class="colab-adv-sec">
           <label class="colab-adv-sec-hd">同卡并行策略
@@ -5364,17 +5388,32 @@ async function colabGrabAct(action, tid, yes = "") {
   }
   if (CGRAB === st) { st.busy = false; colabGrabDrain(st); render(false); }
 }
-/** @param {ColabAccelSpec} spec @param {boolean} high @param {number} scale */
-function colabGrabSpecStrip(spec, high, scale) {
+/** @param {ColabAccelSpec} spec @param {boolean} high @param {{vramMax: number, tflopsMax: number, cuMax: number}} scales */
+function colabGrabSpecStrip(spec, high, scales) {
+  const isCpu = spec.type === "CPU";
   const capacity = spec.vram_label || `${spec.vram_gb} GB`;
-  const vram = spec.type === "CPU" ? "无 GPU" : `${capacity} ${spec.type === "TPU" ? "HBM" : "显存"}`;
+  const vramTxt = isCpu ? "无 GPU" : `${capacity} ${spec.type === "TPU" ? "HBM" : "显存"}`;
+  const vramVal = Number(spec.vram_max_gb ?? spec.vram_gb ?? 0);
+  const vramBar = !isCpu && vramVal > 0 && scales.vramMax > 0
+    ? `<span class="colab-sbar is-vram" style="width:${Math.min(100, Math.max(8, 100 * vramVal / scales.vramMax)).toFixed(1)}%" aria-hidden="true"></span>` : "";
+  const tflops = Number(spec.tflops || 0);
+  const tfTxt = spec.tflops_label || (tflops > 0 ? `${tflops} TFLOPS` : "纯 CPU");
+  const tfBar = !isCpu && tflops > 0 && scales.tflopsMax > 0
+    ? `<span class="colab-sbar is-tflops" style="width:${Math.min(100, Math.max(10, 100 * Math.sqrt(tflops / scales.tflopsMax))).toFixed(1)}%" aria-hidden="true"></span>` : "";
   const ram = high && spec.high_ram_gb ? spec.high_ram_gb : spec.ram_gb;
-  const hint = !high && spec.high_ram_gb ? `<small>高内存 ~${esc(spec.high_ram_gb)} GB</small>` : "";
-  const dots = spec.cu_level ? [1, 2, 3, 4].map(n => `<i${n <= spec.cu_level ? ' class="on"' : ""}></i>`).join("") : "";
+  const ramMain = ram ? `~${esc(ram)} GB` : "固定规格";
+  const ramHint = !high && spec.high_ram_gb
+    ? `<span class="colab-spec-sep" aria-hidden="true"> · </span><small class="colab-spec-hm">高内存 ~${esc(spec.high_ram_gb)} GB</small>`
+    : "";
+  const cuRef = Number(spec.cu_rate_ref || 0);
+  const cuLv = spec.cu_level || 1;
+  const cuBar = cuRef > 0 && scales.cuMax > 0
+    ? `<span class="colab-sbar is-cu lv-${cuLv}" style="width:${Math.min(100, Math.max(8, 100 * Math.sqrt(cuRef / scales.cuMax))).toFixed(1)}%" aria-hidden="true"></span>` : "";
   return `<div class="colab-spec num">
-    <span class="colab-spec-vram"><span class="colab-spec-track" aria-hidden="true"><i style="width:${(100 * spec.vram_gb / scale).toFixed(1)}%"></i></span>${esc(vram)}</span>
-    <span class="colab-spec-ram${high ? " is-high" : ""}" aria-live="polite">${ram ? `内存 ~${esc(ram)} GB` : "固定规格"}${hint}</span>
-    <span class="colab-spec-cu" title="参考消耗"><span aria-hidden="true">${dots}</span>${esc(spec.cu_label)}</span>
+    <div class="colab-spec-cell colab-spec-vram" data-lbl="显存"><span class="colab-spec-val">${esc(vramTxt)}</span>${vramBar}</div>
+    <div class="colab-spec-cell colab-spec-compute" data-lbl="算力"><span class="colab-spec-val">${esc(tfTxt)}</span>${tfBar}</div>
+    <div class="colab-spec-cell colab-spec-ram${high ? " is-high" : ""}" data-lbl="内存" aria-live="polite"><span class="colab-spec-val">${ramMain}</span>${ramHint}</div>
+    <div class="colab-spec-cell colab-spec-cu" data-lbl="费率" title="参考消耗"><span class="colab-spec-val">${esc(spec.cu_label)}</span>${cuBar}</div>
   </div>`;
 }
 
@@ -5382,7 +5421,12 @@ function colabGrabSpecStrip(spec, high, scale) {
 function colabGrabTargetEditor(list, dis, specs) {
   // 旧离线快照没有规格表，只展示已有顺位，不猜测可切换的型号。
   if (!specs) return `<div class="sm">目标显卡：${esc(colabGrabTargetsText(list))}</div>`;
-  const scale = Math.max(...Object.values(specs).map(s => s.vram_gb));
+  const vals = Object.values(specs);
+  const scales = {
+    vramMax: Math.max(...vals.map(s => Number(s.vram_max_gb ?? s.vram_gb ?? 0)), 1),
+    tflopsMax: Math.max(...vals.map(s => Number(s.tflops || 0)), 1),
+    cuMax: Math.max(...vals.map(s => Number(s.cu_rate_ref || 0)), 1),
+  };
   const available = Object.keys(specs).filter(a => !list.some(t => t.accel === a));
   const rows = [...list, ...available.map(accel => ({accel, high_mem: false}))].map((t, i) => {
     const name = esc(t.accel), spec = specs[t.accel], selected = i < list.length;
@@ -5402,12 +5446,13 @@ function colabGrabTargetEditor(list, dis, specs) {
         ${order}${spec?.model ? `<span class="colab-gpu-model sm mut">${esc(spec.model)}</span>` : ""}
         ${memory}
       </div>
-      ${spec ? colabGrabSpecStrip(spec, t.high_mem, scale) : ""}
+      ${spec ? colabGrabSpecStrip(spec, t.high_mem, scales) : ""}
     </div>`;
   }).join("");
+  const specHead = `<div class="colab-spec-hd" aria-hidden="true"><span>显存</span><span>算力 (FP16/BF16)</span><span>内存</span><span>参考费率</span></div>`;
   return `<div class="colab-adv-sec-hd"><b>目标实例</b><span class="sm mut">${list.length ? "按顺位依次尝试" : "系统默认顺位（T4）"}</span><span class="sp"></span>
     <button type="button" class="btn mini-btn" data-cgrab="gpu-reset" data-tid=""${list.length ? dis : " disabled"}>恢复默认顺位</button></div>
-    <div class="colab-gpu-list">${rows}</div>
+    <div class="colab-gpu-list">${specHead}${rows}</div>
     <p class="colab-spec-note sm mut">参数与 CU 消耗为参考值；高内存仅扩展系统 RAM（不增显存），以 Colab 实时分配为准。</p>`;
 }
 
@@ -5490,7 +5535,7 @@ function colabGrabDrawer(pid) {
         <span class="colab-field-hint">0 表示不限</span>
       </label>
     </div>
-    <div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>保存自动抢卡配置</button></div>` : ""}
+    <div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>保存抢卡策略</button></div>` : ""}
   </section>`;
 
   const drawerSupply = colabSupplyMeta(drawerPool, now);
@@ -5537,7 +5582,7 @@ function colabGrabDrawer(pid) {
   }).join("") : `<div class="sm mut">暂无近期申请记录。</div>`;
 
   if (LIVE) setTimeout(colabGrabClockSync, 0);
-  return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 自动抢卡 · ${esc(pid)}`, "有排队自动按顺位申请，无需手动抢卡", "", helpTip("colab_queue_grab"))
+  return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 抢卡策略 · ${esc(pid)}`, "有排队自动按顺位申请，无需手动抢卡", "", helpTip("colab_queue_grab"))
     + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${cfgSec}<section class="card"><div class="chd"><b>当前抢卡任务</b></div>${rows}</section><section class="card"><div class="chd"><b>近期抢卡记录</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
@@ -5584,11 +5629,6 @@ async function colabPoolAct(act, d = {}) {
   if (act === "guide-role") {
     const r = d.role === "member" || d.role === "owner" ? d.role : null;
     COLAB_GUIDE_ROLE = !r || COLAB_GUIDE_ROLE === r ? null : r;
-    render(false);
-    return;
-  }
-  if (act === "shell-guide-toggle") {
-    COLAB_SHELL_GUIDE_OPEN = !COLAB_SHELL_GUIDE_OPEN;
     render(false);
     return;
   }

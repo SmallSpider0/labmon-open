@@ -729,22 +729,24 @@ def _sync_pstate_drive_views(pstate: dict[str, Any], members: Sequence[str]) -> 
 
 
 def _accel_spec(kind: str, vram_gb: float, ram_gb: int | None, cu_label: str, cu_level: int, *,
+                tflops: int = 0, tflops_label: str = "", cu_rate_ref: float = 0.0,
                 high_ram_gb: int | None = None, fixed_high_mem: bool = False, **details: Any) -> dict[str, Any]:
-    """参考消耗只供选档比较，不参与计费。未知的内存档不推算容量。"""
+    """参考消耗与算力只供选档比较，不参与计费。未知的内存档不推算容量。"""
     return dict(type=kind, vram_gb=vram_gb, ram_gb=ram_gb, high_ram_gb=high_ram_gb,
-                cu_label=cu_label, cu_level=cu_level, supports_high_mem=not fixed_high_mem,
+                tflops=tflops, tflops_label=tflops_label, cu_label=cu_label, cu_level=cu_level,
+                cu_rate_ref=cu_rate_ref, supports_high_mem=not fixed_high_mem,
                 fixed_high_mem=fixed_high_mem, **details)
 
 
 COLAB_ACCEL_SPECS = {
-    "T4": _accel_spec("GPU", 16, 13, "~1.1–1.8 CU/h", 1, high_ram_gb=51),
-    "L4": _accel_spec("GPU", 24, 53, "~1.7–3.0 CU/h", 2, fixed_high_mem=True),
-    "A100": _accel_spec("GPU", 40, 84, "~5.4–11.8 CU/h", 3, high_ram_gb=167, vram_label="40/80 GB"),
-    "G4": _accel_spec("GPU", 96, 177, "~8.7+ CU/h", 3, model="RTX PRO 6000"),
-    "H100": _accel_spec("GPU", 80, 230, "~18+ CU/h", 4),
-    "CPU": _accel_spec("CPU", 0, 13, "较低", 1, high_ram_gb=51),
-    "v5e1": _accel_spec("TPU", 16, 47, "~4.5 CU/h", 2, fixed_high_mem=True),
-    "v6e1": _accel_spec("TPU", 32, None, "—", 0, fixed_high_mem=True),
+    "T4": _accel_spec("GPU", 16, 13, "~1.1–1.8 CU/h", 1, tflops=65, tflops_label="65 TFLOPS", cu_rate_ref=1.5, high_ram_gb=51),
+    "L4": _accel_spec("GPU", 24, 53, "~1.7–3.0 CU/h", 2, tflops=121, tflops_label="121 TFLOPS", cu_rate_ref=2.4, fixed_high_mem=True),
+    "A100": _accel_spec("GPU", 40, 84, "~5.4–11.8 CU/h", 3, tflops=312, tflops_label="312 TFLOPS", cu_rate_ref=8.6, high_ram_gb=167, vram_label="40/80 GB", vram_max_gb=80),
+    "G4": _accel_spec("GPU", 96, 177, "~8.7+ CU/h", 3, tflops=500, tflops_label="~500 TFLOPS", cu_rate_ref=10.0, model="RTX PRO 6000"),
+    "H100": _accel_spec("GPU", 80, 230, "~18+ CU/h", 4, tflops=989, tflops_label="~989 TFLOPS", cu_rate_ref=18.0),
+    "CPU": _accel_spec("CPU", 0, 13, "~0.07–0.24 CU/h", 1, tflops=0, tflops_label="纯 CPU", cu_rate_ref=0.15, high_ram_gb=51),
+    "v5e1": _accel_spec("TPU", 16, 47, "~4.5 CU/h", 2, tflops=197, tflops_label="197 TFLOPS", cu_rate_ref=4.5, fixed_high_mem=True),
+    "v6e1": _accel_spec("TPU", 32, None, "~4.1 CU/h", 2, tflops=918, tflops_label="918 TFLOPS", cu_rate_ref=4.1, fixed_high_mem=True),
 }
 VALID_COLAB_ACCELS = tuple(COLAB_ACCEL_SPECS)
 SINGLE_SHAPE_ACCELS = frozenset(k.upper() for k, spec in COLAB_ACCEL_SPECS.items() if not spec["supports_high_mem"])

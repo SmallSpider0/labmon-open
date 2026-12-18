@@ -1054,12 +1054,14 @@ module.exports = function register(ctx) {
       `侧栏核心区顺序不符：home=${iHome}, hosts=${iHosts}, pool=${iPool}, colab=${iColab}, disk=${iDisk}`);
     has(navLabels, 'class="ct bad"', "Colab 侧栏入口应聚合异常红点");
 
-    // 2. #/colab 页面渲染：多池汇总条 + 3 人多人共享池 + 真实字节 Drive（离池残留/公共资产/回收站）+ 队列与热卡动作
+    // 2. #/colab 页面渲染：我的池（3 人多人共享池 + 真实字节 Drive）与共享池（单人池 + 未同步 Drive）
     const hColab = page(C, "#/colab");
-    clean(hColab, "#1173 管理员 #/colab 多池页");
-    has(hColab, 'class="pool-multi-bar', "同时拥有多个 Colab 池时顶部应复用 .pool-multi-bar");
+    clean(hColab, "#1173 管理员 #/colab 我的池");
+    const hColabShared = page(C, "#/colab/shared");
+    clean(hColabShared, "#1173 管理员 #/colab/shared 共享池");
+    const hAllColab = hColab + hColabShared;
     has(hColab, "多人共享 · 3 人", "应支持任意人数（3 人）多人共享池，不写死 2 人池");
-    has(hColab, "单人池");
+    has(hColabShared, "单人池");
     has(hColab, "⚡ 连跑 4 单", "热卡连跑多单应展示 ⚡ 连跑 N 单徽章");
     has(hColab, "收编", "手工外部会话应提供一键收编入口");
     has(hColab, "自动抢卡已暂停", "仅在异常时浮出 1 条 lanbar 提示条");
@@ -1069,14 +1071,21 @@ module.exports = function register(ctx) {
     has(hColab, "按人按笔自动拆账明细", "多人共享池底部应提供按人拆账明细表");
     has(hColab, 'class="colab-ledger-tbl"', "拆账表必须使用独立 colab-ledger-tbl 防移动端复写共享盘列标签");
     has(hColab, 'data-label="分摊 CU"', "拆账表单元格应带 data-label 供窄屏展示真实列名");
-    has(hColab, "尚未同步本池 Google Drive 空间摘要", "默认零值 drive_summary{at:null,shared:0,trash:0} 应展示未同步态");
-    has(hColab, "热卡待命", "warm_idle 热卡应展示热卡待命");
-    ok(!hColab.includes('data-hid="colab-l4-idle" data-managed="1"'), "warm_idle 热卡不可提供可点释卡或停单保卡");
-    has(hColab, "--pool-root", "Drive 扫描指引应包含 --pool-root 参数");
-    ok(!hColab.includes("1 位搭档") && !hColab.includes("2 人池"), "绝不可写死 1 位搭档或 2 人池");
-    for (const m of hColab.matchAll(/<table\b/g)) {
-      ok(hColab.slice(Math.max(0, m.index - 120), m.index).includes('class="scroll"'), "#1173 #/colab 中每个 table 必须包裹在 .scroll 内");
+    has(hAllColab, "尚未同步本池 Google Drive 空间摘要", "默认零值 drive_summary{at:null,shared:0,trash:0} 应展示未同步态");
+    has(hAllColab, "热卡待命", "warm_idle 热卡应展示热卡待命");
+    ok(!hAllColab.includes('data-hid="colab-l4-idle" data-managed="1"'), "warm_idle 热卡不可提供可点释卡或停单保卡");
+    has(hAllColab, "--pool-root", "Drive 扫描指引应包含 --pool-root 参数");
+    ok(!hAllColab.includes("1 位搭档") && !hAllColab.includes("2 人池"), "绝不可写死 1 位搭档或 2 人池");
+    // 验证实时资源水位（与算力池同构，删掉 CU 假进度条）、CU 消耗贴底柱状图与三处统一折叠条
+    has(hColab, "实时资源水位");
+    has(hColab, 'class="colab-cu-strip');
+    ok(!hColab.includes("实时水位与额度"), "已统一为「实时资源水位」");
+    const folds = hColab.match(/class="dfold pool-racks-fold/g) || [];
+    ok(folds.length === 3, `池卡底部三处折叠区应统一使用 pool-racks-fold，实得 ${folds.length}`);
+    for (const m of hAllColab.matchAll(/<table\b/g)) {
+      ok(hAllColab.slice(Math.max(0, m.index - 120), m.index).includes('class="scroll"'), "#1173 #/colab 中每个 table 必须包裹在 .scroll 内");
     }
+    page(C, "#/colab");
 
     // 2b. 队列与热卡写接口真实契约（受管热卡必须带 managed=1 与 aid 才走 queue/kill；普通临时机走 ephemeral/stop）
     const task = {cpid: "colab:boss", managed: "1", proj: "proj-a", jobs: "colab.txt", job: "exp_hot_4", aid: "att-4"};
@@ -1347,30 +1356,44 @@ module.exports = function register(ctx) {
     run(B, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const editHtml = el(B, "drwp").innerHTML;
-    has(editHtml, 'data-drw="#/colab/grab/colab%3Aboss">' + run(B, 'icon("zap")') + '去「自动抢卡」调整');
+    has(editHtml, 'data-drw="#/colab/grab/colab%3Aboss">' + run(B, 'icon("zap")') + '去「抢卡策略」调整');
     has(editHtml, '<b>T4</b>');
     ok(!editHtml.includes("colab-gpu-list") && !editHtml.includes('data-cedf="high_mem"'), "设置仅展示顺位");
     run(B, 'nav(DH.colabGrab(CED.pid))');
     await new Promise(r => setTimeout(r, 15));
     const act = (action, id = "") => run(B, `colabGrabAct("${action}", "${id}")`);
     calls.length = 0;
+    const grabHtml = el(B, "drwp").innerHTML;
+    has(grabHtml, "Colab 抢卡策略 · colab:boss");
+    has(grabHtml, 'class="colab-spec-hd"');
+    ok(!grabHtml.includes("colab-spec-track"), "已彻底去掉容易误解的灰底槽");
     const row = name => el(B, "drwp").innerHTML.split(`data-mk="accel-${name}"`)[1].split('data-mk="accel-')[0];
-    has(row("T4"), "内存 ~13 GB");
+    has(row("T4"), "~13 GB");
     has(row("T4"), 'type="checkbox" aria-label="T4 高内存"');
     has(row("T4"), "16 GB 显存");
-    has(row("T4"), "高内存 ~51 GB");
-    has(row("T4"), 'class="colab-spec-track"');
-    has(row("T4"), 'width:16.7%');
+    has(row("T4"), "65 TFLOPS");
+    has(row("T4"), '<span class="colab-spec-sep" aria-hidden="true"> · </span><small class="colab-spec-hm">高内存 ~51 GB</small>');
+    const ovCss = require("fs").readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    has(ovCss, ".colab-spec { display: grid; grid-template-columns: minmax(0, 23fr) minmax(0, 26fr) minmax(0, 27fr) minmax(0, 24fr);");
+    has(ovCss, ".colab-spec-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow: hidden; }");
+    has(row("T4"), 'class="colab-sbar is-vram" style="width:16.7%"');
+    has(row("T4"), 'class="colab-sbar is-tflops"');
     has(row("T4"), '~1.1–1.8 CU/h');
-    has(row("T4"), '<i class="on"></i><i></i><i></i><i></i>');
     has(row("A100"), "40/80 GB 显存");
+    has(row("A100"), "312 TFLOPS");
     has(row("G4"), "RTX PRO 6000");
     has(row("G4"), "96 GB 显存");
     has(row("G4"), "width:100.0%");
+    has(row("H100"), "~989 TFLOPS");
     has(row("CPU"), "无 GPU");
-    has(row("CPU"), "width:0.0%");
+    has(row("CPU"), "纯 CPU");
+    has(row("CPU"), "~0.07–0.24 CU/h");
+    ok(!row("CPU").includes("is-vram") && !row("CPU").includes("is-tflops"), "CPU 的显存与算力列只写文字不画柱");
     has(row("v5e1"), "16 GB HBM");
+    has(row("v5e1"), "197 TFLOPS");
     has(row("v6e1"), "32 GB HBM");
+    has(row("v6e1"), "918 TFLOPS");
+    has(row("v6e1"), "~4.1 CU/h");
     has(row("v6e1"), "固定规格");
     has(el(B, "drwp").innerHTML, "高内存仅扩展系统 RAM（不增显存）");
     for (const name of ["L4", "v5e1", "v6e1"]) {
@@ -1379,11 +1402,11 @@ module.exports = function register(ctx) {
       ok(!row(name).includes('data-cgrab="gpu-mem"'), name + " 不提供开关");
     }
     await act("gpu-mem", 0);
-    has(row("T4"), 'class="colab-spec-ram is-high"');
-    has(row("T4"), "内存 ~51 GB");
+    has(row("T4"), 'class="colab-spec-cell colab-spec-ram is-high"');
+    has(row("T4"), "~51 GB");
     ok(!row("T4").includes("~13 GB"), "切换后不再显示标准容量");
     await act("gpu-mem", 0);
-    has(row("T4"), "内存 ~13 GB");
+    has(row("T4"), "~13 GB");
     await act("gpu-add", "L4");
     await act("gpu-mem", 1);
     ok(!run(B, 'CGRAB.cfg.targets[1].high_mem'), "固定档位拒绝开关操作");
@@ -1392,7 +1415,7 @@ module.exports = function register(ctx) {
     await act("gpu-down", 1);
     await act("gpu-rm", 0);
     has(row("A100"), 'aria-label="A100 高内存" data-cgrab="gpu-mem" data-tid="0" checked');
-    has(row("A100"), "内存 ~167 GB");
+    has(row("A100"), "~167 GB");
     await act("gpu-add", "v6e1");
     await act("gpu-add", "v5e1");
     await act("gpu-up", 3);
@@ -1465,6 +1488,17 @@ module.exports = function register(ctx) {
       },
     };
     const hDrv = run(B, `colabPoolDriveSec(${JSON.stringify(drivePool)}, {fold: true})`);
+    for (const expr of [
+      `colabPoolDriveSec(${JSON.stringify(drivePool)}, {fold:true})`,
+      'colabDriveSec({total_gb:100, used_gb:20}, {fold:true})',
+    ]) {
+      const fold = /<details class="([^"]+)" data-fold="([^"]+)"/.exec(run(B, expr));
+      ok(fold && fold[1].split(" ").includes("fold"), "Drive 折叠区须匹配 details.fold[data-fold]");
+      for (const open of [true, false]) {
+        ctx.fire(B, "toggle", {matches: sel => sel === "details.fold", dataset: {fold: fold[2]}, open});
+        has(run(B, expr), `data-fold="${fold[2]}"${open ? " open" : ""}>`, "重绘后应保留 Drive 开合状态");
+      }
+    }
     clean(hDrv, "#1173 P2#4 Drive 实时额度");
     has(hDrv, "已用 20%", "实时额度已用 20/100 GiB 必须显示已用 20%");
     ok(!hDrv.includes("已用 100%"), "绝不可被旧目录扫描之和抬高为已用 100%");
@@ -1506,8 +1540,8 @@ module.exports = function register(ctx) {
     const hHome = page(C1, "#/");
     has(hHome, "已暂停", "总览 .hpool-strip 应区分显示「已暂停」");
     run(C1, 'D.colab_pools[0].grab_attention = null; nav("#/colab/edit/colab%3Aalice")');
-    ok(!el(C1, "drwp").innerHTML.includes('>自动抢卡</button>'), "#1254 编辑抽屉基础配置不再重复渲染「自动抢卡」按钮（已外提至池卡顶栏）");
-    has(page(C1, "#/colab"), 'data-drw="#/colab/grab/colab%3Aalice">' + run(C1, 'icon("zap")') + '自动抢卡</button>', "池主池卡顶栏应常驻外提「自动抢卡」按钮");
+    ok(!el(C1, "drwp").innerHTML.includes('>抢卡策略</button>'), "#1254 编辑抽屉基础配置不再重复渲染「抢卡策略」按钮（已外提至池卡顶栏）");
+    has(page(C1, "#/colab"), 'data-drw="#/colab/grab/colab%3Aalice">' + run(C1, 'icon("zap")') + '抢卡策略</button>', "池主池卡顶栏应常驻外提「抢卡策略」按钮");
     // P2 #1（扩容为 2 人共享池）：手工实例依然留在 colab:alice，绝不因加成员消失
     run(C1, 'closeDrw(); D.colab_pools[0].members = ["alice", "bob"]; D.colab_pools[0].shared = true;');
     const hShared = page(C1, "#/colab");
@@ -2546,12 +2580,14 @@ module.exports = function register(ctx) {
 
     // 2. 主卡与总览算力池条统一使用 effective_cap 作为分母，并展示探测提示与 session_cap 原因
     const hColab = page(C, "#/colab");
+    const hColabSh = page(C, "#/colab/shared");
     clean(hColab, "#1211 #/colab 主卡并发探测与 session_cap");
+    clean(hColabSh, "#1211 #/colab/shared 共享池并发探测");
     has(hColab, "活跃 2 / 2 张", "colab:boss 主卡分母必须展示 effective_cap=2 而非 max_concurrent=3");
     has(hColab, "当前探测账号并发上限约 2 张 · 最早约 20 分钟后再探", "colab:boss 副行应展示探测上限与最早再探时间");
-    has(hColab, "手动封顶 1 张", "colab:amy 应展示手动封顶提示");
-    has(hColab, "账号会话已满，可能有池外会话占用，稍后重试", "colab:carol detected_cap=0 应展示账号会话已满提示");
-    has(hColab, ">账号并发已满</span>", "session_cap 抢卡任务应展示「账号并发已满」清晰标签");
+    has(hColabSh, "手动封顶 1 张", "colab:amy 应展示手动封顶提示");
+    has(hColabSh, "账号会话已满，可能有池外会话占用，稍后重试", "colab:carol detected_cap=0 应展示账号会话已满提示");
+    has(hColabSh, ">账号并发已满</span>", "session_cap 抢卡任务应展示「账号并发已满」清晰标签");
     const hHome = page(C, "#/");
     has(hHome, "活跃 2/2 张", "总览 .hpool-strip 也必须统一使用 effective_cap=2");
 
@@ -2752,6 +2788,8 @@ module.exports = function register(ctx) {
     // 2. 合成快照整页渲染：结果抢救、离线有卡告警、恢复核对中、普通成员只见暂停不泄池主敏感字段
     const hPage = page(C, "#/colab");
     clean(hPage, "#1214 overview_colab_guard #/colab");
+    const hMemPage = page(C, "#/colab/shared");
+    clean(hMemPage, "#1214 overview_colab_guard #/colab/shared");
     has(hPage, 'data-colab-supply="colab:rescue" data-supply-kind="rescuing"', "结果抢救池应渲染高优抢救横幅");
     has(hPage, "实验结果尚未同步");
     has(hPage, 'data-cgrab-lbl="剩余抢救"', "结果抢救横幅与热卡应接入统一倒计时");
@@ -2760,8 +2798,8 @@ module.exports = function register(ctx) {
     has(hPage, "仍有 2 张托管卡可能计费，已暂停新派单");
     has(hPage, 'data-colab-supply="colab:reconcile" data-supply-kind="reconciling"', "恢复核对池应渲染正在核对会话横幅");
     has(hPage, "供给端已重新连接，正在核对会话");
-    has(hPage, 'data-colab-supply="colab:memberoff" data-supply-kind="offline_frozen"', "普通成员视角离线池应渲染温和离线提示");
-    has(hPage, "新任务暂停派发，当前排队记录已保留");
+    has(hMemPage, 'data-colab-supply="colab:memberoff" data-supply-kind="offline_frozen"', "普通成员视角离线池应渲染温和离线提示");
+    has(hMemPage, "新任务暂停派发，当前排队记录已保留");
     // 自动恢复型 provider_frozen 严禁展示人工解冻按钮，且禁用立即试抢和收编
     ok(!hPage.includes('data-cp-act="grab-unfreeze"'), "自动恢复型供给冻结绝不可展示人工解冻按钮");
     const offCardHtml = hPage.slice(hPage.indexOf('data-colab-pool="colab:offrisk"'), hPage.indexOf('data-colab-pool="colab:reconcile"'));
@@ -2770,7 +2808,7 @@ module.exports = function register(ctx) {
     const adoptBtnOff = offCardHtml.match(/<button[^>]*data-cp-act="adopt"[^>]*>/);
     ok(!!adoptBtnOff && adoptBtnOff[0].includes(" disabled"), "供给端冻结时收编按钮必须禁用");
     // 普通成员区块严禁泄露任何池主敏感风险文案
-    const memCardHtml = hPage.slice(hPage.indexOf('data-colab-pool="colab:memberoff"'));
+    const memCardHtml = hMemPage.slice(hMemPage.indexOf('data-colab-pool="colab:memberoff"'));
     ok(!memCardHtml.includes("可能计费") && !memCardHtml.includes("结果抢救") && !memCardHtml.includes("离线保护已启用") && !memCardHtml.includes("旧实例无离线兜底"),
       "普通成员卡片严禁泄露池主计费风险、抢救详情或看门狗版本");
 
@@ -2920,18 +2958,21 @@ module.exports = function register(ctx) {
     has(hMain, "Erin 视觉训练池");
 
     // 2. 分级 Drive 授权徽标与状态映射：full / app_only / protocol=0 升级提示 / 成员 my_drive / external_access / 脱敏
+    const hSharedMem = page(C, "#/colab/shared");
+    clean(hSharedMem, "#1216 #/colab/shared 成员共享池");
     has(hMain, "Drive 完整授权");
     has(hMain, "Drive 已就绪");
     has(hMain, "待升级供给端");
-    has(hMain, 'data-colab-mydrive="colab:carol"');
-    has(hMain, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应渲染次级安全 Drive 网页直链");
-    has(hMain, "labmon colab pools --json", "shared 态应提示 AI 自动发现共享目录");
-    has(hMain, 'data-colab-mydrive="colab:frank"');
-    has(hMain, 'data-colab-ge-in="mem:colab:frank"', "needs_email 态应提供就地 Google 邮箱输入框而非硬跳账号页");
-    has(hMain, 'data-colab-mydrive="colab:grace"');
-    has(hMain, 'data-colab-ge-in="mem-fix:colab:grace"', "grant_failed(recipient_invalid) 应提供就地更新邮箱输入框");
-    has(hMain, "邮箱无效或未关联可用 Google 账号", "grant_failed(recipient_invalid) 应展示脱敏可读原因");
-    ok(!hMain.includes("去填 Google 邮箱"), "池内成员清单不再渲染硬跳 #/me 的「去填 Google 邮箱」链接");
+    has(hSharedMem, 'data-colab-mydrive="colab:carol"');
+    has(hSharedMem, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应渲染次级安全 Drive 网页直链");
+    has(hSharedMem, "labmon colab pools --json", "shared 态应提示 AI 自动发现共享目录");
+    has(hSharedMem, 'data-colab-mydrive="colab:frank"');
+    has(hSharedMem, 'data-colab-ge-in="mem:colab:frank"', "needs_email 态应提供就地 Google 邮箱输入框而非硬跳账号页");
+    has(hSharedMem, 'data-colab-mydrive="colab:grace"');
+    has(hSharedMem, 'data-colab-ge-in="mem-fix:colab:grace"', "grant_failed(recipient_invalid) 应提供就地更新邮箱输入框");
+    has(hSharedMem, "邮箱无效或未关联可用 Google 账号", "grant_failed(recipient_invalid) 应展示脱敏可读原因");
+    ok(!hSharedMem.includes("去填 Google 邮箱"), "池内成员清单不再渲染硬跳 #/me 的「去填 Google 邮箱」链接");
+    page(C, "#/colab");
 
     const extMeta = run(C, 'colabDriveShareMeta({state: "revoked", error_code: "external_access"})');
     ok(extMeta.badge === "外部访问提醒" && extMeta.text.includes("其他访问来源") && !extMeta.text.includes("全部访问均已取消"),
@@ -3224,8 +3265,9 @@ module.exports = function register(ctx) {
     has(hOwn, "同步参数无效");
     has(hOwn, "需完整授权");
     has(hOwn, "等同步恢复");
-    has(hOwn, "复制给 AI 使用此池", "成员自动同步就绪池应优先提供 AI 使用入口");
-    has(hOwn, "打开 Drive ↗", "次级仍保留打开 Drive 网页链接");
+    const hShared = page(COwn, "#/colab/shared");
+    has(hShared, "复制给 AI 使用此池", "成员自动同步就绪池应优先提供 AI 使用入口");
+    has(hShared, "打开 Drive ↗", "次级仍保留打开 Drive 网页链接");
     run(COwn, 'popToggle("menu:colab-pool-more", "colab:carol", {route: location.hash}); render(false);');
     has(el(COwn, "view").innerHTML, "复制推代码命令", "成员「更多 ▾」菜单应收纳复制推代码命令入口");
     run(COwn, 'popClose(); render(false);');
@@ -3348,23 +3390,26 @@ module.exports = function register(ctx) {
     ok(!hOwn.includes("自动申请记录"), "全页不得再出现名实不符的「自动申请记录」");
     ok(!hOwn.includes("0600 落盘") && !hOwn.includes("serviceusage.services.use"),
       "界面文案不得暴露工程/算法黑话");
-    const topActBlocks = [...hOwn.matchAll(/<span class="colab-top-acts">([\s\S]*?)<\/span>/g)].map(m => m[1]);
+    const hSharedOwn = page(COwn, "#/colab/shared");
+    const hBothOwn = hOwn + hSharedOwn;
+    const topActBlocks = [...hBothOwn.matchAll(/<span class="colab-top-acts">([\s\S]*?)<\/span>/g)].map(m => m[1]);
     ok(topActBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有统一 .colab-top-acts 容器，实际 ${topActBlocks.length}`);
-    ovSnap.colab_pools.forEach((poolItem, idx) => {
+    const orderedPools = [...ovSnap.colab_pools.filter(x => x.is_owner), ...ovSnap.colab_pools.filter(x => !x.is_owner)];
+    orderedPools.forEach((poolItem, idx) => {
       const blk = topActBlocks[idx];
       const btnCnt = (blk.match(/<button\b/g) || []).length;
       const limit = poolItem.is_owner ? 3 : 2;
       ok(btnCnt <= limit, `池卡顶栏按钮数须 <= ${limit}，实际 ${btnCnt}：${blk}`);
       if (poolItem.is_owner) {
-        has(blk, run(COwn, 'icon("zap")') + "自动抢卡</button>");
+        has(blk, run(COwn, 'icon("zap")') + "抢卡策略</button>");
         has(blk, run(COwn, 'icon("gear")') + "设置</button>");
-        ok(blk.indexOf(">自动抢卡<") >= 0 && blk.indexOf(">设置<") > blk.indexOf(">自动抢卡<") && blk.indexOf("更多") > blk.indexOf(">设置<"),
-          `池主池卡顶栏须按 [自动抢卡] [设置] [更多 ▾] 排布：${blk}`);
+        ok(blk.indexOf(">抢卡策略<") >= 0 && blk.indexOf(">设置<") > blk.indexOf(">抢卡策略<") && blk.indexOf("更多") > blk.indexOf(">设置<"),
+          `池主池卡顶栏须按 [抢卡策略] [设置] [更多 ▾] 排布：${blk}`);
       } else {
-        ok(!blk.includes(">自动抢卡<"), `非池主成员池卡顶栏不得外提「自动抢卡」：${blk}`);
+        ok(!blk.includes(">抢卡策略<"), `非池主成员池卡顶栏不得外提「抢卡策略」：${blk}`);
       }
     });
-    const topHdBlocks = [...hOwn.matchAll(/<div class="chd wrap pool-top-hd">([\s\S]*?)<\/div>/g)].map(m => m[1]);
+    const topHdBlocks = [...hBothOwn.matchAll(/<div class="chd wrap pool-top-hd">([\s\S]*?)<\/div>/g)].map(m => m[1]);
     ok(topHdBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有 .pool-top-hd`);
     for (const hd of topHdBlocks) {
       ok(hd.indexOf('data-help="colab_overview"') > 0 && hd.indexOf('data-help="colab_overview"') < hd.indexOf("<code"), "池名旁应说明如何提交实验");
@@ -3373,8 +3418,9 @@ module.exports = function register(ctx) {
       ok(badgeCnt <= 1, `池卡顶栏最多保留 1 个核心状态标识（防药丸堆砌），实际 ${badgeCnt}：${hd}`);
     }
     // 池主正常新鲜态左栏不裸露同步按钮
-    const bossCard = hOwn.slice(hOwn.indexOf('data-colab-pool="colab:boss"'), hOwn.indexOf('data-colab-pool="colab:amy"'));
+    const bossCard = hOwn.slice(hOwn.indexOf('data-colab-pool="colab:boss"'));
     ok(!bossCard.includes('class="btn mini-btn colab-sync-btn"'), "正常新鲜态左栏不应裸露同步按钮");
+    page(COwn, "#/colab");
     // 池主编辑抽屉：本机供给端与 Drive 体检默认 AI 提示词优先，手动命令锁进折叠框
     run(COwn, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 20));
@@ -3400,7 +3446,7 @@ module.exports = function register(ctx) {
     has(hGrab, "机型与巡检");
     has(hGrab, "当前抢卡任务");
     has(hGrab, "近期抢卡记录");
-    has(hGrab, "保存自动抢卡配置");
+    has(hGrab, "保存抢卡策略");
     const grabHead = hGrab.split("</header>")[0];
     has(grabHead, 'data-help="colab_queue_grab"');
     has(grabHead, "有排队自动按顺位申请，无需手动抢卡");
@@ -4080,15 +4126,13 @@ module.exports = function register(ctx) {
 
     const hOneReal = el(CMem, "view").innerHTML;
     clean(hOneReal, "#1248 已入池成员屏蔽未激活空壳池");
-    has(hOneReal, 'data-colab-pool="colab:boss"', "真实共享池应置顶渲染");
+    has(hOneReal, 'data-colab-pool="colab:boss"', "未开通个人池但已加共享池时 #/colab 自动落「共享池」展示真实共享池");
     ok(!hOneReal.includes('data-colab-pool="colab:zoe"'), "未激活空壳个人池绝不得渲染为池卡霸占首屏");
     ok(!hOneReal.includes("池主上手进度") && !hOneReal.includes("待升级供给端"), "已入池成员首屏不得被未激活空壳的池主进度或待升级标签干扰");
     ok(!hOneReal.includes("pool-multi-bar"), "仅 1 个真实池时不得因未激活空壳而渲染多池汇总条");
     has(hOneReal, 'class="card colab-multi-ghost"');
-    has(hOneReal, 'data-cp-act="shell-guide-toggle" aria-expanded="false"');
-    has(hOneReal, "接入我的 Colab 池");
-    has(hOneReal, "每人可独立接入自己的 Colab 账号，也可同时加入多个共享池并列使用");
-    ok(hOneReal.indexOf("colab-multi-ghost") > hOneReal.lastIndexOf('data-colab-pool='), "接入卡应在真实池之后");
+    has(hOneReal, "支持加入多个共享 Colab 池");
+    ok(hOneReal.indexOf("colab-multi-ghost") > hOneReal.lastIndexOf('data-colab-pool='), "邀请说明卡应在真实池之后");
 
     // 3. 成员清单展示且步骤 3 未完成时，全卡仅出现 1 个「复制给 AI 使用此池」主按钮（顶栏 .colab-top-acts 不重复渲染）
     const bossActs0 = hOneReal.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/)?.[1] || "";
@@ -4106,20 +4150,7 @@ module.exports = function register(ctx) {
     has(bossActsDone, "复制给 AI 使用此池", "清单收起后池卡顶栏必须恢复「复制给 AI 使用此池」主按钮");
     ok((hDoneMem.match(/复制给 AI 使用此池/g) || []).length === 1, "清单收起后整卡仍恰有 1 个「复制给 AI 使用此池」按钮");
 
-    // 展开/收起底部「接入自己的 Colab」同源 4 步清单
-    run(CMem, 'colabPoolAct("shell-guide-toggle")');
-    const hGhostOpen = el(CMem, "view").innerHTML;
-    clean(hGhostOpen, "#1248 展开底部接入自己 Colab 步骤");
-    has(hGhostOpen, 'data-cp-act="shell-guide-toggle" aria-expanded="true"');
-    has(hGhostOpen, 'data-colab-shell-steps="colab:zoe"');
-    has(hGhostOpen, "复制给 AI 自动接入");
-    has(hGhostOpen, "预览指令");
-    has(hGhostOpen, "不用 AI，手动命令");
-    has(hGhostOpen, "收起步骤 ▴");
-    run(CMem, 'colabPoolAct("shell-guide-toggle")');
-    ok(!el(CMem, "view").innerHTML.includes('data-colab-shell-steps="colab:zoe"'), "再次点击应收起底部接入步骤");
-
-    // 2. 多池（2 个真实池 + 1 个未激活空壳）：汇总条只统计真实池（2 池、总上限 2+3=5），并附轻量池锚点芯片跳转
+    // 2. 多池（2 个共享池 + 1 个未激活空壳）：汇总条只统计真实共享池（2 池、总上限 2+3=5），并附轻量池锚点芯片跳转
     run(CMem, `D.colab_pools.push(${JSON.stringify(sharedAmy)}); render(false);`);
     const hMulti = el(CMem, "view").innerHTML;
     clean(hMulti, "#1248 多池汇总条与池锚点跳转");
@@ -4144,58 +4175,70 @@ module.exports = function register(ctx) {
     // 7a. 池卡副行使用 .colab-pool-sub（display:block 消除 flex gap 空白）
     has(hMulti, 'class="pool-top-sub colab-pool-sub sm mut"', "Colab 池卡副行应挂 .colab-pool-sub 消除异常空白");
 
-    ok(hMulti.indexOf("接入我的 Colab 池") > hMulti.lastIndexOf("data-colab-pool="), "多个共享池后仍可接入个人池");
-    // 激活个人池后，无论是否已加入共享池，末尾都保留一张静态提示卡。
-    const ownZoe = {...shellZoe, has_custom_config: true};
-    for (const pools of [[ownZoe], [ownZoe, sharedBoss]]) {
-      const html = run(CMem, `D.colab_pools = ${JSON.stringify(pools)}; colabPage()`);
-      has(html, 'data-colab-pool="colab:zoe"');
-      if (pools.length > 1) has(html, 'data-colab-pool="colab:boss"');
-      const start = html.indexOf('<aside class="card colab-multi-ghost">');
-      ok(start > html.lastIndexOf("data-colab-pool="), "多池说明应在最后一张池卡之后");
-      const hint = html.slice(start);
-      has(hint, "支持多 Colab 池并列使用");
-      has(hint, "其他成员在池设置里邀请你的账号后，接受邀请就会显示在这里");
-      ok(!hint.includes("<button") && !html.includes("shell-guide-toggle"), "已激活时只显示静态说明");
-    }
-
-    // 自己开放给多人使用的池仍归「我的池」，圈定汇总条与跳转按钮的范围。
-    const switchPools = (href, pools, total, shared) => {
+    // 顶栏两栏选项卡（我的池 N | 共享池 M，去掉「全部」）与路由兼容
+    const ownZoe = {...shellZoe, has_custom_config: true, next_lot: {exp_date: "2027-01-03"}};
+    const switchPools = (href, pools, mineCnt, sharedCnt, expectOn) => {
       run(CMem, `D.colab_pools = ${JSON.stringify(pools)}`);
       page(CMem, href);
       const top = el(CMem, "top").innerHTML;
-      has(top, `class="ftab on" href="${href}" aria-current="page"`);
-      has(top, `全部<span class="ct">${total}</span>`);
-      has(top, '我的池</a>');
-      has(top, `共享池<span class="ct">${shared}</span>`);
+      ok(!top.includes(">全部<"), "Colab 顶栏已去掉冗余「全部」选项卡");
+      has(top, `class="ftab on" href="#/colab/${expectOn}" aria-current="page"`);
+      if (mineCnt > 0) has(top, `我的池<span class="ct">${mineCnt}</span>`);
+      else has(top, '我的池</a>');
+      has(top, `共享池<span class="ct">${sharedCnt}</span>`);
       ok(run(CMem, 'navModel(route()).top.find(x => x.k === "colab").on'), "侧栏保持选中");
       ok(run(CMem, 'pageHref(route())') === href, "刷新保留选项卡");
       return el(CMem, "view").innerHTML;
     };
     const mixed = [{...ownZoe, shared: true, members: ["zoe", "amy"]}, sharedBoss, sharedAmy];
-    has(switchPools("#/colab", mixed, 3, 2), "共 3 个 Colab 池");
-    const mine = switchPools("#/colab/mine", mixed, 3, 2);
+    const defMine = switchPools("#/colab", mixed, 1, 2, "mine");
+    has(defMine, 'data-colab-pool="colab:zoe"');
+    has(defMine, "2027-01-03 到期", "到期日期与「到期」之间应有空格");
+    ok(!defMine.includes("2027-01-03到期"), "不得粘连到期空格");
+    ok(!/colab-multi-ghost|pool-multi-bar|data-colab-pool="colab:(boss|amy)"/.test(defMine), "「我的池」不堆砌冗余底部虚线引导卡");
+    const mine = switchPools("#/colab/mine", mixed, 1, 2, "mine");
     has(mine, 'data-colab-pool="colab:zoe"');
-    ok(!/colab-multi-ghost|pool-multi-bar|data-colab-pool="colab:(boss|amy)"/.test(mine), "仅列自建池");
-    const others = switchPools("#/colab/shared", mixed, 3, 2);
+    const others = switchPools("#/colab/shared", mixed, 1, 2, "shared");
     has(others, "共 2 个 Colab 池");
     has(others, "余额合计 <b>100.0 CU</b>");
-    has(others, "支持多 Colab 池并列使用");
+    has(others, "支持加入多个共享 Colab 池");
     ok(!others.includes('data-colab-pool="colab:zoe"'), "不含自己开放共享的池");
     for (const drawer of ["colabGrab", "colabEdit"]) {
       ok(run(CMem, `withBg({}, route(DH.${drawer}("colab:boss"), route())).bg`) === "#/colab/shared", "抽屉记住共享池底页");
     }
     const pending = [shellZoe, sharedBoss];
-    const setup = switchPools("#/colab/mine", pending, 1, 1);
+    const defShared = switchPools("#/colab", pending, 0, 1, "shared");
+    has(defShared, 'data-colab-pool="colab:boss"', "未开通个人池但有共享池时 #/colab 默认落「共享池」");
+    const setup = switchPools("#/colab/mine", pending, 0, 1, "mine");
     has(setup, 'data-colab-shell-steps="colab:zoe"');
     ok(!/shell-guide-toggle|data-colab-pool=/.test(setup), "直接展示接入步骤");
-    const joined = switchPools("#/colab/shared", pending, 1, 1);
+    const joined = switchPools("#/colab/shared", pending, 0, 1, "shared");
     has(joined, 'data-colab-pool="colab:boss"');
-    has(joined, "支持多 Colab 池并列使用");
+    has(joined, "支持加入多个共享 Colab 池");
     ok(!/shell-guide-toggle|pool-multi-bar/.test(joined), "单个共享池只附邀请说明");
-    has(switchPools("#/colab/shared", [ownZoe], 1, 0), "暂未加入他人共享的 Colab 池");
-    has(switchPools("#/colab/shared", [shellZoe], 0, 0), "暂未加入他人共享的 Colab 池");
-    has(switchPools("#/colab", [shellZoe], 0, 0), 'data-colab-empty-guide="1"');
+    has(switchPools("#/colab/shared", [ownZoe], 1, 0, "shared"), "暂未加入他人共享的 Colab 池");
+    has(switchPools("#/colab/shared", [shellZoe], 0, 0, "shared"), "暂未加入他人共享的 Colab 池");
+    has(switchPools("#/colab", [shellZoe], 0, 0, "mine"), 'data-colab-empty-guide="1"');
+    // CU 消耗维度渲染贴底圆角柱状图 .ph-bar（非悬空折线点），GPU 维度保持折线
+    const cuChart = run(CMem, `colabHistLineSvg({pool_id:"colab:zoe", label:"Zoe"}, {ts:[${now - 7200}, ${now - 3600}, ${now}], bucket_s:3600, covered_buckets:2, metrics:{cu:[1.2, null, 2.4]}, summary:{cu:{total:3.6, peak:2.4}}}, {tab:"cu", range:"24h", focus:null}).svg`);
+    has(cuChart, 'class="ph-bar"');
+    ok(!cuChart.includes('class="ph-solo"'), "CU 消耗柱状图不应再出现孤立悬空圆点");
+
+    const cuLine = {}, cuDot = {style: {}};
+    const cuSvg = {
+      dataset: {phg: /data-phg="([^"]+)"/.exec(cuChart)[1]},
+      closest: sel => sel === "svg.ph-svg" ? cuSvg : null,
+      getBoundingClientRect: () => ({left: 10, width: 300}),
+      querySelector: sel => sel === ".ph-xh" ? {setAttribute: (k, v) => { cuLine[k] = Number(v); }} : null,
+      parentElement: {querySelector: () => cuDot},
+    };
+    const hoverCu = run(CMem, "TIPS.hover");
+    for (const [x, i, tip] of [[90, 0, "1.2 CU"], [100, 1, "该时段无记录"], [200, 2, "2.4 CU"], [300, 2, "2.4 CU"]]) {
+      has(hoverCu({target: cuSvg, clientX: 10 + x})[0], tip, "CU 悬停应命中所在小时");
+      const center = (i + 0.5) / 3;
+      ok(Math.abs(cuLine.x1 - 500 * center) < 0.06 && cuLine.x1 === cuLine.x2, "竖线应对准桶中心");
+      ok(i === 1 ? cuDot.hidden : !cuDot.hidden && Math.abs(parseFloat(cuDot.style.left) - 100 * center) < 0.01, "定位点应居中，空桶隐藏");
+    }
 
     // 4 + 5 + 6. 抽屉反馈条防背景重复、返回设置不截断、术语待接受与池主行无未设邮箱
     const bossMe = {...ADMIN_ME, name: "boss", account: true};
@@ -4320,6 +4363,8 @@ module.exports = function register(ctx) {
     has(ovCss, ".pool-multi-jumps {");
     has(ovCss, ".colab-multi-ghost { border-style: dashed;");
     has(ovCss, ".colab-mydrive-bar.is-acc {");
+    has(ovCss, ".nsec { display: flex; align-items: center; gap: 6px; height: 30px; flex: none;");
+    has(ovCss, ".nav { display: flex; align-items: center; gap: 10px; height: 36px; flex: none;");
   });
   ta("overview", "#1193 Colab 供给侧 google-colab-cli 温和升级提示：仅池主可见、不触红点、共享成员不渲染", async () => {
     const now = OVEPH.generated;

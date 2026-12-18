@@ -53,6 +53,10 @@ declare global {
   function otherProgSteps(j: any): [number, number] | null;
   function poolMemColor(name: string, idx?: number): string;
   function poolWeightBar(rows: Array<Record<string, any>>, gpus: number, opts?: {compact?: boolean; meName?: string; actionHtml?: string; id?: string; formulaTip?: string}): string;
+  function resWaterBox(opts?: {title?: string; rightHtml?: string; rows?: Array<{label: string; barHtml?: string; valHtml?: string; valCls?: string; msgHtml?: string; tipText?: string}>; footerHtml?: string; emptyText?: string}): string;
+  function poolFoldSec(cfg: {cls?: string; attrs?: string; open?: boolean; title: string; metaHtml?: string; badgeHtml?: string; rightHtml?: string; hintText?: string; bodyCls?: string; bodyHtml?: string}): string;
+  function poolHistTickFmt(t: number, range: string): string;
+  function poolHistCovText(covered: number, total: number, range: string, opts?: {steps?: Record<string, string>; showPct?: boolean; emptyText?: string; noDataText?: string} | null): string;
   function poolHistNiceMax(v: number, floor?: number): number;
   function poolHistRangeTip(t: number, bucketS: number, range: string, endCap?: number | null): string;
   function poolHistChartHtml(yLabels: string[], xLabels: string[], svgHtml: string, overlayHtml?: string): string;
@@ -75,11 +79,15 @@ declare global {
     type: "CPU" | "GPU" | "TPU";
     model?: string;
     vram_gb: number;
+    vram_max_gb?: number;
     vram_label?: string;
+    tflops?: number;
+    tflops_label?: string;
     ram_gb: number | null;
     high_ram_gb: number | null;
     cu_label: string;
     cu_level: 0 | 1 | 2 | 3 | 4;
+    cu_rate_ref?: number;
     supports_high_mem: boolean;
     fixed_high_mem: boolean;
   }

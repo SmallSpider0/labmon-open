@@ -397,10 +397,15 @@ function colabPoolDriveSec(pool, opts = {}) {
   const wrapFold = (innerHtml, sumExtra, autoOpen = false) => {
     const saved = ST.get("cardOpen", {})[foldKey];
     const isOpen = saved !== undefined ? !!saved : !!autoOpen;
-    return `<details class="dfold fold colab-drive-fold" data-fold="${esc(foldKey)}"${isOpen ? " open" : ""}>
-      <summary class="chd wrap colab-drive-sum">${icon("chev")}<b>Google Drive 空间与回收站</b>${helpTip("colab_drive")}${sumExtra}<span class="sp"></span><span class="sm mut colab-drive-tgl" aria-hidden="true"></span></summary>
-      <div class="colab-drive-body">${innerHtml}</div>
-    </details>`;
+    return poolFoldSec({
+      cls: "fold colab-drive-fold",
+      attrs: ` data-fold="${esc(foldKey)}"`,
+      open: isOpen,
+      title: "Google Drive 空间与回收站",
+      metaHtml: `${helpTip("colab_drive")}${sumExtra}`,
+      bodyCls: "pool-racks-body colab-drive-body",
+      bodyHtml: innerHtml,
+    });
   };
   const isOwner = !!pool?.is_owner;
   if (!hasSync) {
@@ -542,9 +547,18 @@ function colabDriveSec(dr, opts = {}) {
   const wrapFold = (innerHtml, sumExtra, autoOpen = false) => {
     const saved = ST.get("cardOpen", {})[foldKey];
     const isOpen = saved !== undefined ? !!saved : !!autoOpen;
-    const cls = card ? "card fold colab-drive-fold" : "dfold fold colab-drive-fold";
-    const cardAttr = card ? ' data-storage-card="card"' : "";
-    return `<details class="${cls}"${cardAttr} data-fold="${esc(foldKey)}"${isOpen ? " open" : ""}>
+    if (!card) {
+      return poolFoldSec({
+        cls: "fold colab-drive-fold",
+        attrs: ` data-fold="${esc(foldKey)}"`,
+        open: isOpen,
+        title: "Google Drive 空间与回收站",
+        metaHtml: `${helpTip("colab_drive")}${sumExtra}`,
+        bodyCls: "pool-racks-body colab-drive-body",
+        bodyHtml: innerHtml,
+      });
+    }
+    return `<details class="card fold colab-drive-fold" data-storage-card="card" data-fold="${esc(foldKey)}"${isOpen ? " open" : ""}>
       <summary class="chd wrap colab-drive-sum">${icon("chev")}<b>Google Drive 空间与回收站</b>${helpTip("colab_drive")}${sumExtra}<span class="sp"></span><span class="sm mut colab-drive-tgl" aria-hidden="true"></span></summary>
       <div class="colab-drive-body">${innerHtml}</div>
     </details>`;
