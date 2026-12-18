@@ -1007,14 +1007,23 @@ module.exports = function register(ctx) {
     has(h8, "8卡", "8 卡主机应紧凑展示卡数");
     has(h8, 'class="bar xs hrow-bar"', "8 卡主机应使用 4px 水平显存微条");
     has(h8, "无 GPU（仅 CPU）", "无 GPU 主机应显示紧凑无 GPU 提示");
+    has(homeHtml, 'data-fscope="home" data-pfold="tbl:alpha"', "总览分组使用本页折叠状态");
     // 点击折叠 alpha 池
-    clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
+    clickOn(C, "[data-pfold]", {pfold: "tbl:alpha", fscope: "home"});
     const foldedHtml = el(C, "view").innerHTML;
     has(foldedHtml, "（已折叠）", "折叠后池头提示");
     ok(!foldedHtml.includes('data-go="#/host-drw/srv-p1"'), "折叠后 alpha 池主机行应隐藏");
     has(foldedHtml, 'data-go="#/host-drw/srv-b1"', "未折叠的 beta 池主机行仍在");
+    const hostsHtml = page(C, "#/hosts");
+    has(hostsHtml, 'data-fscope="hosts" data-pfold="tbl:alpha"', "主机分组使用本页折叠状态");
+    has(hostsHtml, 'data-go="#/host-drw/srv-p1"', "总览折叠 alpha 后主机页仍展开");
+    clickOn(C, "[data-pfold]", {pfold: "tbl:beta", fscope: "hosts"});
+    ok(!el(C, "view").innerHTML.includes('data-go="#/host-drw/srv-b1"'), "主机页折叠 beta");
+    const backHome = page(C, "#/");
+    has(backHome, 'data-go="#/host-drw/srv-b1"', "主机页折叠 beta 后总览仍展开");
+    ok(!backHome.includes('data-go="#/host-drw/srv-p1"'), "切回总览仍折叠 alpha");
     // 再次点击展开
-    clickOn(C, "[data-pfold]", {pfold: "tbl:alpha"});
+    clickOn(C, "[data-pfold]", {pfold: "tbl:alpha", fscope: "home"});
     has(el(C, "view").innerHTML, 'data-go="#/host-drw/srv-p1"', "再次点击应重新展开");
 
     // 2. 总览任务时间线：> 12 行默认隐藏空闲卡（16 张空闲卡，开关收进顶栏「显示 ▾」菜单）+ 按算力池筛选

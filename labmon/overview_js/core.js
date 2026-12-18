@@ -767,6 +767,16 @@ function newProjItem(r) {
     on: r.drw?.k === "newproj", cls: "nav-add",
     full: "新项目：复制提示词交给 AI 助手登记项目", sub: "复制提示词交给 AI 登记项目"}];
 }
+// 两页各自记住折叠状态。旧版偏好迁移期结束后可删 tblPoolFold 回退。
+function poolFold(scope, toggleKey = "") {
+  const name = scope + "PoolFold";
+  const folds = ST.get(name, null) ?? ST.get("tblPoolFold", {});
+  if (toggleKey) {
+    folds[toggleKey] = !folds[toggleKey];
+    ST.set(name, folds);
+  }
+  return folds;
+}
 // 按算力池把主机分组（总览主机表、侧边栏主机区与总览时间线池筛选共用）：保持首次出现顺序；未入池主机归入「其他主机」
 function groupHostsByPool(hosts) {
   const by = new Map(), out = [];

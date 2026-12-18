@@ -258,6 +258,7 @@
 
 [AGENTS.md「一个概念只有一处实现」第 3 条](../AGENTS.md#一个概念只有一处实现硬约束)允许暂留、到期即删的兼容代码（均已对照源码核实在用；删代码时同步从此表删除）：
 
+- 主机分组折叠由 `overview_js/core.js` 的 `poolFold` 统一读写。总览和主机页首次操作前沿用 `tblPoolFold`，两页都已写入独立偏好后可删旧键回退。
 - 混版期 `worker.pure.decode_room_job` 旧 13 列位置数组读取分支：所有受支持读取端（含可回退版本）均支持字典格式后才切换写端，待最后受支持的旧 worker 退出且旧备份恢复窗口关闭后删除。
 - 2026-12-27 项目页旧快照缺 `hosts[].cpu` 回退（`page.js` `cpuView` 回退 `h.cpu_pct` / `cgroup.cpu_quota`）与旧状态缺 `cpu_h` 回填（`collect._long_term`）：活跃项目采过一轮新快照即不再产生，2026-12-27 后可删。
 - 2026-12-28 人员页 30 天用量汇总跳过旧算力池借用方（`fleetview._by_person` 跳过 `POOL_LABEL`）：旧 `hours/*.jsonl` 滑出 30 天窗口即 2026-12-28 后可删。

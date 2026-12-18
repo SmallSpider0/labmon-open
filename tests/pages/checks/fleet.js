@@ -4544,10 +4544,12 @@ function registerGuiSimplificationA(ctx) {
     racksDetails.open = false;
     fire(A, "toggle", racksDetails);
     ok(run(A, 'poolRacksIsOpen("shared") === false'), "收起 details[data-pfold=racks:shared] 应持久化记忆");
-    // 确认 tbl: 标题行折叠点击委托仍正常生效
-    const tblHdr = {dataset: {pfold: "tbl:shared"}, closest(s) { return s === "[data-pfold]" ? this : null; }};
+    // 两页沿用旧偏好，首次点击只更新本页。
+    run(A, 'ST.set("tblPoolFold", {shared: true})');
+    ok(run(A, 'poolFold("hosts").shared && poolFold("home").shared'), "两页应继承旧折叠状态");
+    const tblHdr = {dataset: {pfold: "tbl:shared", fscope: "hosts"}, closest(s) { return s === "[data-pfold]" ? this : null; }};
     fire(A, "click", tblHdr);
-    ok(run(A, '!!ST.get("tblPoolFold", {}).shared'), "tbl:shared 标题行点击折叠应保持正常");
+    ok(run(A, 'ST.get("hostsPoolFold", {}).shared === false && poolFold("home").shared'), "主机页展开后总览仍沿用旧折叠状态");
     page(A, "#/pool");
 
     // 离页清理 PHKG：直接切到项目页与切回首页均应立即清空句柄
