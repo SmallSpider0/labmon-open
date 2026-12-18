@@ -3489,16 +3489,19 @@ module.exports = function register(ctx) {
     orderedPools.forEach((poolItem, idx) => {
       const blk = topActBlocks[idx];
       const btnCnt = (blk.match(/<button\b/g) || []).length;
-      const limit = poolItem.is_owner ? 2 : 1;
+      const limit = poolItem.is_owner ? 3 : 1;
       ok(btnCnt <= limit, `池卡顶栏按钮数须 <= ${limit}，实际 ${btnCnt}：${blk}`);
       ok(!blk.includes("data-compute-ai=") && !blk.includes(">复制给 AI<"), `池卡顶栏不应再渲染泛用「复制给 AI」按钮：${blk}`);
       if (poolItem.is_owner) {
+        const memTxt = poolItem.shared || (poolItem.members || []).length >= 2 || Number(poolItem.pending_invites_count || 0) > 0 ? "成员" : "邀请成员";
+        has(blk, run(COwn, 'icon("users")') + memTxt + "</button>");
         has(blk, run(COwn, 'icon("zap")') + "抢卡策略</button>");
         ok(!blk.includes(">设置</button>"), `池主低频「设置」应收进更多菜单：${blk}`);
-        ok(blk.indexOf(">抢卡策略<") >= 0 && blk.indexOf("更多") > blk.indexOf(">抢卡策略<"),
-          `池主池卡顶栏须按 [抢卡策略] [更多 ▾] 排布：${blk}`);
+        const iMem = blk.indexOf(`>${memTxt}<`), iGrab = blk.indexOf(">抢卡策略<"), iMore = blk.indexOf("更多");
+        ok(iMem >= 0 && iGrab > iMem && iMore > iGrab,
+          `池主池卡顶栏须按 [${memTxt}] [抢卡策略] [更多 ▾] 排布：${blk}`);
       } else {
-        ok(!blk.includes(">抢卡策略<"), `非池主成员池卡顶栏不得外提「抢卡策略」：${blk}`);
+        ok(!blk.includes(">抢卡策略<") && !blk.includes(">邀请成员<") && !blk.includes(">成员<"), `非池主成员池卡顶栏不得外提池主一级按钮：${blk}`);
       }
     });
     // 池主展开「更多 ▾」菜单应包含「设置」并指向原编辑抽屉
@@ -3920,7 +3923,7 @@ module.exports = function register(ctx) {
     ok(run(CShell, 'colabPoolIsUsable(D.colab_pools[0])') === true, "仅含 pending_invites_count > 0 的个人池必须判定为可用");
     const hPendingInv = el(CShell, "view").innerHTML;
     has(hPendingInv, 'class="card pool-card colab-pool-card"', "有待确认发出邀请时必须保留完整池卡与设置入口");
-    has(hPendingInv, 'data-drw="#/colab/edit/colab%3Acarol"', "有待确认发出邀请时必须可直达池设置撤回邀请");
+    has(hPendingInv, 'data-drw="#/colab/edit/colab%3Acarol/members"', "有待确认发出邀请时必须可直达池成员与邀请区撤回邀请");
     ok(!hPendingInv.includes('data-colab-empty-guide="1"'), "有待确认发出邀请时不得跌回空态双角色分流卡");
     // 撤回邀请（pending_invites_count 归 0）后回到空态双角色分流卡
     run(CShell, 'D.colab_pools[0].pending_invites_count = 0; render(false);');
@@ -3940,7 +3943,7 @@ module.exports = function register(ctx) {
     }
     run(CShell, 'D.colab_pools[0].concurrency_mode = "manual"; D.colab_pools[0].max_concurrent = 1; D.colab_pools[0].has_custom_config = true; render(false);');
     has(el(CShell, "view").innerHTML, 'class="card pool-card colab-pool-card"', "保存自定义并发策略后必须展示池卡而非退回空态分流卡");
-    has(el(CShell, "view").innerHTML, 'data-drw="#/colab/edit/colab%3Acarol"', "保存自定义并发策略后必须保留设置入口");
+    has(el(CShell, "view").innerHTML, 'data-drw="#/colab/edit/colab%3Acarol/members"', "保存自定义并发策略后必须保留池主操作入口");
     run(CShell, 'D.colab_pools[0].concurrency_mode = "auto"; D.colab_pools[0].max_concurrent = 5; D.colab_pools[0].has_custom_config = false; render(false);');
     // 一旦接通供给端、开启共享或产生任务/余额，即自动切入完整池卡（含池主上手清单）
     run(CShell, 'D.colab_pools[0].provider_online = true; D.colab_pools[0].provider_info.configured = true; render(false);');
@@ -5127,5 +5130,166 @@ module.exports = function register(ctx) {
     has(hRescue, ">抢救保护中</button>", "真实抢救按钮应为抢救保护中");
     has(hRescue, 'data-cgrab-lbl="剩余抢救"', "真实抢救应展示剩余抢救倒计时");
     has(hRescue, "colab-guard-item is-bad", "真实抢救应展示红色抢救原因");
+  });
+
+  // #1420 Colab 池卡片顶栏外置成员与邀请一级入口 + #/colab/edit/<pid>/members 直达成员与邀请区
+  t("overview", "#1420 Colab 池卡顶栏外置成员与邀请入口及直达成员区", () => {
+    const snap = {
+      generated: 1700000100,
+      hosts: [],
+      projects: [],
+      alerts: [],
+      colors: {},
+      colab_pools: [
+        {
+          pool_id: "colab:solo",
+          owner: "solo",
+          label: "solo 的 Colab 池",
+          members: ["solo"],
+          shared: false,
+          is_owner: true,
+          pending_invites_count: 0,
+          provider_online: true,
+          provider_info: {configured: true, online: true},
+          balance: 40,
+          max_concurrent: 2,
+          effective_cap: 2,
+          member_weights: {solo: 1},
+          member_cu_7d: {solo: 0},
+          warm_cards: [],
+          waiting: [],
+          waiting_total: 0,
+          grab_summary: {waiting: 0, submitting: 0, paused: 0, attention: 0},
+          member_stats: [{user: "solo", role: "owner", cu_total: 0, running: 0, queued: 0}],
+        },
+        {
+          pool_id: "colab:team",
+          owner: "solo",
+          label: "团队共享 Colab 池",
+          members: ["solo", "member1"],
+          shared: true,
+          is_owner: true,
+          pending_invites_count: 0,
+          provider_online: true,
+          provider_info: {configured: true, online: true},
+          balance: 80,
+          max_concurrent: 3,
+          effective_cap: 3,
+          member_weights: {solo: 1, member1: 1},
+          member_cu_7d: {solo: 0, member1: 0},
+          warm_cards: [],
+          waiting: [],
+          waiting_total: 0,
+          grab_summary: {waiting: 0, submitting: 0, paused: 0, attention: 0},
+          member_stats: [
+            {user: "solo", role: "owner", cu_total: 0, running: 0, queued: 0},
+            {user: "member1", role: "member", cu_total: 0, running: 0, queued: 0},
+          ],
+        },
+        {
+          pool_id: "colab:peer",
+          owner: "peer",
+          label: "peer 的共享池",
+          members: ["peer", "solo"],
+          shared: true,
+          is_owner: false,
+          provider_online: true,
+          provider_info: {configured: true, online: true},
+          balance: 60,
+          max_concurrent: 2,
+          effective_cap: 2,
+          member_weights: {peer: 1, solo: 1},
+          member_cu_7d: {peer: 0, solo: 0},
+          warm_cards: [],
+          waiting: [],
+          waiting_total: 0,
+          grab_summary: {waiting: 0, submitting: 0, paused: 0, attention: 0},
+          member_stats: [
+            {user: "peer", role: "owner", cu_total: 0, running: 0, queued: 0},
+            {user: "solo", role: "member", cu_total: 0, running: 0, queued: 0},
+          ],
+        },
+      ],
+    };
+    const C = mkCtx(ovSrc, snap, {hash: "#/colab", filename: "overview.js"});
+    run(C, 'ME = {name: "solo", account: "solo", admin: false, write: true};');
+    const usersIco = run(C, 'icon("users")');
+    const zapIco = run(C, 'icon("zap")');
+
+    // 1. 池主单人池（无待接受邀请/撤权记录）：显示「邀请成员」，排在「抢卡策略」左侧
+    const hSolo = page(C, "#/colab/mine/colab%3Asolo");
+    const soloActs = (hSolo.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
+    has(soloActs, `data-drw="#/colab/edit/colab%3Asolo/members"`, "单人池一级入口应直达 #/colab/edit/<pid>/members");
+    has(soloActs, `${usersIco}邀请成员</button>`, "单人池且无待处理邀请/撤权时按钮文案应为「邀请成员」");
+    has(soloActs, `${zapIco}抢卡策略</button>`, "「抢卡策略」按钮应保留");
+    ok(soloActs.indexOf(">邀请成员<") >= 0 && soloActs.indexOf(">抢卡策略<") > soloActs.indexOf(">邀请成员<"),
+      "「邀请成员」应位于「抢卡策略」左侧");
+
+    // 2. 池主单人池存在待接受邀请或离池撤权记录：文案自动切为「成员」并附轻量提示
+    run(C, 'D.colab_pools[0].pending_invites_count = 2; render(false);');
+    const soloPendActs = (el(C, "view").innerHTML.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
+    has(soloPendActs, `${usersIco}成员</button>`, "存在待接受邀请时按钮文案应切为「成员」");
+    has(soloPendActs, "有 2 条待接受邀请", "待接受邀请时应带克制提示");
+    run(C, 'D.colab_pools[0].pending_invites_count = 0; D._colab_members = {"colab:solo": {active: [], pending: [], revocations: [{user: "old1", drive_share: {state: "revoke_failed"}}]}}; render(false);');
+    const soloRevActs = (el(C, "view").innerHTML.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
+    has(soloRevActs, `${usersIco}成员</button>`, "存在离池撤权记录时按钮文案应切为「成员」");
+    has(soloRevActs, "有 1 条撤权记录", "存在撤权记录时应带克制提示");
+    run(C, 'delete D._colab_members; render(false);');
+
+    // 3. 池主多人池：显示「成员」
+    const hTeam = page(C, "#/colab/mine/colab%3Ateam");
+    const teamActs = (hTeam.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
+    has(teamActs, `data-drw="#/colab/edit/colab%3Ateam/members"`, "多人池一级入口应直达 #/colab/edit/<pid>/members");
+    has(teamActs, `${usersIco}成员</button>`, "多人池按钮文案应为「成员」");
+    ok(!teamActs.includes(">邀请成员<"), "多人池不应显示「邀请成员」");
+    ok(teamActs.indexOf(">成员<") >= 0 && teamActs.indexOf(">抢卡策略<") > teamActs.indexOf(">成员<"),
+      "「成员」应位于「抢卡策略」左侧");
+
+    // 4. 非池主成员视图：保持仅「更多 ▾」，不显示池主一级按钮
+    const hPeer = page(C, "#/colab/shared/colab%3Apeer");
+    const peerActs = (hPeer.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
+    has(peerActs, 'data-popmenu="colab-pool-more"', "非池主视图应保持「更多 ▾」");
+    ok(!peerActs.includes(">邀请成员<") && !peerActs.includes(">成员<") && !peerActs.includes(">抢卡策略<"),
+      `非池主不得显示池主一级按钮：${peerActs}`);
+
+    // 5. 路由直达 #/colab/edit/<pid>/members：复用唯一编辑抽屉，命中 data-colab-mem-sec="1" 且定位后不反复抢滚动
+    const parsed = run(C, 'parseDrw("#/colab/edit/colab%3Asolo/members")');
+    ok(parsed?.drw?.k === "colabedit" && parsed?.drw?.id === "colab:solo" && parsed?.drw?.section === "members",
+      "parseDrw 应解析 #/colab/edit/<pid>/members 的 section=members");
+    ok(run(C, 'dBackLabel("#/colab/edit/colab%3Asolo/members")') === "成员与邀请",
+      "带 /members 段的抽屉返回标签应为「成员与邀请」");
+    ok(run(C, 'dBackLabel("#/colab/edit/colab%3Asolo")') === "设置",
+      "不带段的编辑抽屉返回标签应保持「设置」");
+    run(C, 'nav("#/colab/edit/colab%3Asolo/members")');
+    const drwHtml = el(C, "drwp").innerHTML;
+    clean(drwHtml, "#1420 colabEditDrawer members");
+    has(drwHtml, 'data-colab-mem-sec="1"', "编辑抽屉成员与邀请管理卡片应带 data-colab-mem-sec=\"1\" 锚点");
+    has(drwHtml, "成员与邀请管理", "直达成员路由应渲染成员与邀请管理区");
+    // 验证首次渲染同步定位：模拟带 offsetTop/scrollIntoView 的容器，确认定位一次后清空 scrollTarget
+    const syncRes = run(C, `(() => {
+      let scrolled = 0;
+      const body = {scrollTop: 0, addEventListener: () => {}};
+      const sec = {offsetTop: 320, scrollIntoView: () => { scrolled++; }, classList: {remove: () => {}, add: () => {}}};
+      const fakePane = {querySelector: sel => sel === '[data-colab-mem-sec="1"]' ? sec : sel === ".db" ? body : null};
+      CED.membersLoading = true;
+      CED.scrollTarget = "members";
+      CED.scrollDone = false;
+      CED.scrollAfterLoad = true;
+      CED.userScrolled = false;
+      colabEditSync(fakePane, "members");
+      const afterFirst = {scrolled, top: body.scrollTop, done: CED.scrollDone, target: CED.scrollTarget};
+      // 模拟异步加载完成后校准一次，随后清空不再抢焦点
+      CED.membersLoading = false;
+      colabEditSync(fakePane, "members");
+      const afterLoad = {scrolled, top: body.scrollTop, target: CED.scrollTarget};
+      colabEditSync(fakePane, "members");
+      return {afterFirst, afterLoad, finalScrolled: scrolled};
+    })()`);
+    ok(syncRes.afterFirst.scrolled === 1 && syncRes.afterFirst.top === 312 && syncRes.afterFirst.done === true,
+      `首次渲染应精准定位到成员区：${JSON.stringify(syncRes)}`);
+    ok(syncRes.afterLoad.scrolled === 2 && syncRes.afterLoad.target === "",
+      `成员异步加载完成后应补校准一次并结束定位：${JSON.stringify(syncRes)}`);
+    ok(syncRes.finalScrolled === 2,
+      `后续重绘不得反复抢滚动：${JSON.stringify(syncRes)}`);
   });
 };

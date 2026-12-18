@@ -3149,6 +3149,11 @@ body.more-open { overflow: hidden; }
 .colab-top-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%; }
 .colab-queue-empty { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; }
 .colab-top-acts .btn, .colab-queue-empty .btn { white-space: nowrap; }
+@keyframes colabMemFocus {
+  0% { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent); }
+  100% { border-color: var(--line); box-shadow: none; }
+}
+.card[data-colab-mem-sec="1"].colab-mem-focus { animation: colabMemFocus 1.4s ease-out; }
 .colab-pool-sub { display: block; line-height: 1.55; overflow-wrap: anywhere; }
 .colab-sub-status { font-weight: 500; }
 .colab-sub-status.is-ok { color: var(--ok); }

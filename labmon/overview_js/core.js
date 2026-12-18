@@ -59,7 +59,7 @@ function parseDrw(h) {
   if (h === "#/home/custom") return {drw: {k: "homecust", id: ""}, fallback: {kind: "home"}, pin: true};
   if ((d = h.match(/^#\/kpi\/(compute|work|lease|quota|alerts)$/))) return {drw: {k: "kpi", id: d[1]}, fallback: {kind: "home"}, pin: true};
   if (h === DH.colaboauth()) return {drw: {k: "colaboauth", id: ""}, fallback: {kind: "colab"}};
-  if ((d = h.match(/^#\/colab\/edit\/([^/]+)$/))) return {drw: {k: "colabedit", id: dec(d[1])}, fallback: {kind: "colab"}};
+  if ((d = h.match(/^#\/colab\/edit\/([^/]+)(?:\/(members))?$/))) return {drw: {k: "colabedit", id: dec(d[1]), section: d[2]}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/colab\/grab\/([^/]+)$/))) return {drw: {k: "colabgrab", id: dec(d[1])}, fallback: {kind: "colab"}};
   if ((d = h.match(/^#\/log-tail(?:\?(.*))?$/))) return {drw: {k: "logtail", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};

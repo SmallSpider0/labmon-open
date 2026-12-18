@@ -3265,7 +3265,7 @@ function colabOwnerSteps(pid, p, opts = {}) {
     ? ""
     : (step4Ok
         ? (pushNeed ? `<a class="btn mini-btn" href="#/me/push">配手机推送</a>` : "")
-        : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">邀请队友</button>`);
+        : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid, "members"))}">邀请队友</button>`);
 
   const s2Desc = step2Ok
     ? (step2Online
@@ -3546,7 +3546,7 @@ function colabMemberChecklistSec(p, liveEntries) {
 }
 
 /**
- * 池卡顶栏操作区唯一渲染（池主「抢卡策略 + 更多 ▾」，设置收进「更多 ▾」；成员「更多 ▾」）。
+ * 池卡顶栏操作区唯一渲染（池主「邀请成员/成员 + 抢卡策略 + 更多 ▾」，设置收进「更多 ▾」；成员「更多 ▾」）。
  * @param {any} p
  */
 function colabPoolHeaderActs(p) {
@@ -3555,6 +3555,18 @@ function colabPoolHeaderActs(p) {
   if (p.is_owner) {
     const syncing = !!COLAB_SYNCING[pid];
     const canSync = !!(LIVE && ME?.write !== false && p.provider_online && !syncing);
+    const preMem = D?._colab_members?.[pid];
+    const pendCnt = Number(p.pending_invites_count || 0) || (Array.isArray(preMem?.pending) ? preMem.pending.length : 0);
+    const revCnt = Number(p.revocations_count || 0) || (Array.isArray(preMem?.revocations) ? preMem.revocations.length : 0);
+    const memLabel = shared || pendCnt > 0 || revCnt > 0 ? "成员" : "邀请成员";
+    const memTip = pendCnt > 0 && revCnt > 0
+      ? `有 ${pendCnt} 条待接受邀请、${revCnt} 条撤权记录`
+      : pendCnt > 0
+        ? `有 ${pendCnt} 条待接受邀请`
+        : revCnt > 0
+          ? `有 ${revCnt} 条撤权记录`
+          : "";
+    const memBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid, "members"))}"${memTip ? " " + tip(memTip) : ""}>${icon("users")}${memLabel}</button>`;
     const items = [
       {
         label: "设置",
@@ -3577,7 +3589,7 @@ function colabPoolHeaderActs(p) {
       },
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || pid} 更多操作`}, items);
-    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button>${moreBtn}`;
+    return `${memBtn}<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button>${moreBtn}`;
   }
   const canEditW = colabCanManageWeights(p) && shared;
   const myDrive = colabMyDriveOf(p);
@@ -4250,12 +4262,15 @@ function logTailDrawer(rawQuery) {
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }
 
-/* ---------- 「编辑 Colab 池」右侧抽屉（#/colab/edit/<pool_id>，复刻 poolDrawer 风格） ---------- */
+/* ---------- 「编辑 Colab 池」右侧抽屉（#/colab/edit/<pool_id>[/members]，复刻 poolDrawer 风格） ---------- */
 /** @type {any} */
 let CED = null;
 function colabEditLeave() { CED = null; }
-/** @param {string} pid */
-function colabEditInit(pid) {
+/**
+ * @param {string} pid
+ * @param {string} [section]
+ */
+function colabEditInit(pid, section = "") {
   const existing = colabPoolsList().find(x => x.pool_id === pid);
   const p = existing || {
     pool_id: pid, owner: pid.replace(/^colab:/, ""), label: `${pid.replace(/^colab:/, "")} 的 Colab 池`,
@@ -4329,6 +4344,11 @@ function colabEditInit(pid) {
     membersErr: null,
     membersReqId: 0,
     memberBusy: {},
+    scrollTarget: section || "",
+    lastSection: section || "",
+    scrollDone: false,
+    scrollAfterLoad: section === "members",
+    userScrolled: false,
     origWeights,
     origForm: {...initForm, weights: {...initWeights}},
     form: initForm,
@@ -4633,7 +4653,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
           )
         : `<button type="button" class="btn mini-btn dz" disabled ${tip("请使用本人账号在浏览器登录后退出该池")}>退出该池</button>`}
     </div>` : "";
-    return `<section class="card" data-colab-members-ro="1">
+    return `<section class="card" data-colab-members-ro="1" data-colab-mem-sec="1">
       <div class="chd"><b>池成员与本人目录</b>${helpTip("colab_invite_drive")}<span class="badge ${activeCount > 1 ? "b-acc" : "b-mute"}">共 ${activeCount} 人</span></div>
       <div class="sm">当前正式成员：<b>${esc((p?.members || [owner]).join("、"))}</b></div>
       ${myDriveHtml}
@@ -4744,7 +4764,7 @@ function colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers) {
       ? `<div class="rn-err" style="margin-bottom:6px">${esc(st.membersErr)} <button type="button" class="lnk" data-ced="reload-members">重试</button></div>`
       : "";
 
-  return `<section class="card" data-colab-members-sec="1">
+  return `<section class="card" data-colab-members-sec="1" data-colab-mem-sec="1">
     <div class="chd wrap"><b>成员与邀请管理</b>${helpTip("colab_invite_drive")}<span class="badge ${activeCount > 1 ? "b-acc" : "b-mute"}">${activeCount > 1 ? `正式成员 ${activeCount} 人` : "当前单人池"}</span>${pendList.length ? `<span class="badge b-acc tag-sm">待接受 ${pendList.length}</span>` : ""}${revList.length ? `<span class="badge b-warn tag-sm">撤权 ${revList.length}</span>` : ""}</div>
     ${loadLine}
     <div class="colab-mem-sub" data-colab-active-sec="1">
@@ -4762,9 +4782,19 @@ const COLAB_CU_LIMITS = [
   ["member_cu_limit", "成员 CU 上限（CU）", "每人近 7 天用量达到上限，只暂停这人的新单"],
 ];
 
-/** @param {string} pid */
-function colabEditDrawer(pid) {
-  if (!CED || CED.pid !== pid) colabEditInit(pid);
+/**
+ * @param {string} pid
+ * @param {string} [section]
+ */
+function colabEditDrawer(pid, section = "") {
+  if (!CED || CED.pid !== pid) colabEditInit(pid, section);
+  else if (section && section !== CED.lastSection) {
+    CED.scrollTarget = section;
+    CED.scrollDone = false;
+    CED.scrollAfterLoad = section === "members" && !!CED.membersLoading;
+    CED.userScrolled = false;
+  }
+  CED.lastSection = section || "";
   const st = CED, f = st.form;
   const p = colabPoolsList().find(x => x.pool_id === pid);
   const now = D.generated || Date.now() / 1000;
@@ -4934,6 +4964,51 @@ function colabEditDrawer(pid) {
   return dHead(`<span class="fav">${icon("cloud")}</span>`, `${drwTitle} · ${esc(f.label || pid)}`, `${esc(pid)} · 池主 ${esc(owner)}`)
     + `<div class="db">${errHtml}${noteHtml}${basicSec}${memSec}${weightSec}${memberAiSec}${subSec}${provSec}</div>`
     + `<footer class="dft"><div class="rn">${footBtns}</div></footer>`;
+}
+
+/**
+ * 编辑 Colab 池抽屉渲染后按目标段定位（如 #/colab/edit/<pid>/members 直达成员与邀请区）。
+ * 首次渲染与异步成员加载完成后最多各校准一次，用户主动滚动或点击后立即停手，不抢焦点。
+ * @param {any} pane
+ * @param {string} [section]
+ */
+function colabEditSync(pane, section = "") {
+  if (!CED || section !== "members" || CED.scrollTarget !== "members") return;
+  const sec = pane?.querySelector?.('[data-colab-mem-sec="1"]');
+  if (!sec) return;
+  const body = pane?.querySelector?.(".db");
+  const st = CED;
+  const scrollToSec = () => {
+    if (body && typeof sec.offsetTop === "number") body.scrollTop = Math.max(0, sec.offsetTop - 8);
+    if (typeof sec.scrollIntoView === "function") sec.scrollIntoView({block: "start"});
+  };
+  if (!st.scrollDone) {
+    if (body && typeof body.addEventListener === "function") {
+      const markUser = () => {
+        if (CED !== st) return;
+        st.userScrolled = true;
+        st.scrollAfterLoad = false;
+        st.scrollTarget = "";
+      };
+      body.addEventListener("wheel", markUser, {once: true, passive: true});
+      body.addEventListener("touchstart", markUser, {once: true, passive: true});
+      body.addEventListener("pointerdown", markUser, {once: true, passive: true});
+    }
+    scrollToSec();
+    sec.classList?.remove?.("colab-mem-focus");
+    sec.classList?.add?.("colab-mem-focus");
+    st.scrollDone = true;
+    if (!st.membersLoading) {
+      st.scrollAfterLoad = false;
+      st.scrollTarget = "";
+    }
+    return;
+  }
+  if (st.scrollAfterLoad && !st.membersLoading) {
+    if (!st.userScrolled) scrollToSec();
+    st.scrollAfterLoad = false;
+    st.scrollTarget = "";
+  }
 }
 
 /** @param {HTMLInputElement} el */

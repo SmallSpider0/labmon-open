@@ -1578,7 +1578,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
             proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom",
             kpi: id => "#/kpi/" + encodeURIComponent(id),
-            colabEdit: id => "#/colab/edit/" + encodeURIComponent(id),
+            colabEdit: (id, section = "") => "#/colab/edit/" + encodeURIComponent(id) + (section ? "/" + encodeURIComponent(section) : ""),
             colaboauth: () => "#/colab/drive-oauth",
             colabGrab: id => "#/colab/grab/" + encodeURIComponent(id),
             logtail: q => "#/log-tail" + (q ? "?" + q : ""),
@@ -1608,7 +1608,7 @@ function dBackLabel(hash) {
   if (d.k === "grab") return "自动抢卡";
   if (d.k === "renew") return "批量续租";
   if (d.k === "new") return "开新的";
-  if (d.k === "colabedit") return "设置";
+  if (d.k === "colabedit") return d.section === "members" ? "成员与邀请" : "设置";
   if (d.k === "colaboauth") return "Drive 设置";
   if (d.k === "colabgrab") return "自动抢卡";
   if (d.k === "logtail") return "任务日志";
