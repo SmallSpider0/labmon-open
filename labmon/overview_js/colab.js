@@ -1837,14 +1837,7 @@ function colabHistAct(act, pid, val) {
 }
 
 /**
- * 格式化 Colab 池趋势时间轴刻度（24h 写时分，7d/30d 写月日）。
- * @param {number} t
- * @param {string} range
- */
-function colabHistTickFmt(t, range) {
-  return range === "24h" ? tsHM(t) : tsMD(t);
-}
-/**
+ * Colab 池历史时间窗步长文案（待 #1366 的 poolHistCovText opts 扩展合入后统一收口）。
  * @param {number} covered
  * @param {number} total
  * @param {string} range
@@ -1852,8 +1845,7 @@ function colabHistTickFmt(t, range) {
 function colabHistCovText(covered, total, range) {
   const stepTxt = range === "30d" ? "按日汇总" : range === "7d" ? "每 6 小时汇总" : "每小时汇总";
   const n = Math.max(0, Number(total) || 0), cov = Math.max(0, Math.min(n, Number(covered) || 0));
-  if (!n || cov <= 0) return `${stepTxt} · 暂无记录`;
-  return stepTxt;
+  return !n || cov <= 0 ? `${stepTxt} · 暂无记录` : stepTxt;
 }
 
 /**
@@ -1894,7 +1886,7 @@ function colabHistUsageSvg(p, ser, st) {
     focus: st.focus,
     range: st.range,
     tipRange: st.range === "24h" ? "24h" : "7d",
-    tickFmt: colabHistTickFmt,
+    tickFmt: (t, r) => poolHistTickFmt(t, r === "24h" ? "24h" : "7d"),
     bucketS: Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600)),
     endCap: typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null,
     soloMinMax: 0.2,
@@ -1957,7 +1949,7 @@ function colabHistLineSvg(p, ser, st) {
   const yLabels = yTicks.map(v => isPct ? `${v}%` : `${Number.isInteger(v) ? v : g1(v)} CU`);
   const gridHtml = yTicks.map(v => `<line x1="0" x2="${PW}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-dasharray="${v === 0 ? "" : "3 3"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("");
   const xTickIdxs = n <= 1 ? [0] : [0, Math.round((n - 1) * 0.25), Math.round((n - 1) * 0.5), Math.round((n - 1) * 0.75), n - 1];
-  const xLabels = [...new Set(xTickIdxs)].map(ix => colabHistTickFmt(tsArr[ix], st.range));
+  const xLabels = [...new Set(xTickIdxs)].map(ix => poolHistTickFmt(tsArr[ix], st.range === "24h" ? "24h" : "7d"));
   const grp = `ch:${p.pool_id}:${st.range}:${tab}`;
   const bucketS = Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600));
   const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
@@ -2239,17 +2231,23 @@ function colabCompactResBars(p, liveEntries, now) {
     stale ? stale.tip : "",
     exp ? exp.text : "",
   ].filter(Boolean);
-  const vRow = hasInst && vTot > 0
-    ? `<div class="pres-row"><span class="pres-lbl">显存</span>${segBar([{w: vPct, bg: "#7C4DFF"}], {cls: "bar pres-bar"})}<span class="pres-val num${tone(vPct)}">${mb2g(vUsed)}/${mb2g(vTot)}G<b>${vPct}%</b></span></div>`
-    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">显存</span><span class="sm mut">${!hasInst ? "当前无在线实例（未占用池内名额）" : (hasGpuInst ? "等待实例上报显存" : "在线实例为纯 CPU（无 GPU）")}</span></div>`;
-  const cRow = hasInst && cTot > 0
-    ? (hasCpuUsed
-      ? `<div class="pres-row"><span class="pres-lbl">CPU</span>${segBar([{w: cPct ?? 0, bg: "var(--ok)"}], {cls: "bar pres-bar"})}<span class="pres-val num${tone(cPct)}">${g1(cUsed)}/${g1(cTot)}核<b>${cPct}%</b></span></div>`
-      : `<div class="pres-row"><span class="pres-lbl">CPU</span><div class="bar pres-bar empty-bar"></div><span class="pres-val sm mut num">共 ${g1(cTot)} 核</span></div>`)
-    : "";
-  const mRow = hasInst && mTot > 0
-    ? `<div class="pres-row"><span class="pres-lbl">内存</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar pres-bar"})}<span class="pres-val num${tone(mPct)}">${g1(mUsed)}/${g1(mTot)}G<b>${mPct}%</b></span></div>`
-    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">内存</span><span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无池内运行任务"}</span></div>`;
+  /** @type {Array<{label: string, barHtml?: string, valCls?: string, valHtml?: string, msgHtml?: string}>} */
+  const rows = [];
+  if (hasInst && vTot > 0) {
+    rows.push({label: "显存", barHtml: segBar([{w: vPct, bg: "#7C4DFF"}], {cls: "bar pres-bar"}), valCls: `num${tone(vPct)}`, valHtml: `${mb2g(vUsed)}/${mb2g(vTot)}G<b>${vPct}%</b>`});
+  } else {
+    rows.push({label: "显存", msgHtml: `<span class="sm mut">${!hasInst ? "当前无在线实例（未占用池内名额）" : (hasGpuInst ? "等待实例上报显存" : "在线实例为纯 CPU（无 GPU）")}</span>`});
+  }
+  if (hasInst && cTot > 0) {
+    rows.push(hasCpuUsed
+      ? {label: "CPU", barHtml: segBar([{w: cPct ?? 0, bg: "var(--ok)"}], {cls: "bar pres-bar"}), valCls: `num${tone(cPct)}`, valHtml: `${g1(cUsed)}/${g1(cTot)}核<b>${cPct}%</b>`}
+      : {label: "CPU", barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut num", valHtml: `共 ${g1(cTot)} 核`});
+  }
+  if (hasInst && mTot > 0) {
+    rows.push({label: "内存", barHtml: segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar pres-bar"}), valCls: `num${tone(mPct)}`, valHtml: `${g1(mUsed)}/${g1(mTot)}G<b>${mPct}%</b>`});
+  } else {
+    rows.push({label: "内存", msgHtml: `<span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无池内运行任务"}</span>`});
+  }
   const cuStrip = `<div class="colab-cu-strip${cuLow ? " is-low" : ""}" ${cuTipParts.length ? tip(cuTipParts.join("\n")) : ""}><span class="pres-lbl">CU</span><span class="colab-cu-val sm num${cuLow ? " bad" : bal == null ? " mut" : ""}">${bal != null ? esc(cuShort) : unsyncedCuHtml}</span></div>`;
   const syncing = !!COLAB_SYNCING[p.pool_id];
   const needSyncBtn = !!(p.is_owner && p.provider_online && (stale || bal == null || syncing));
@@ -2257,7 +2255,12 @@ function colabCompactResBars(p, liveEntries, now) {
   const syncBtn = needSyncBtn
     ? `<button type="button" class="btn mini-btn colab-sync-btn" data-cp-act="sync-provider" data-cpid="${esc(p.pool_id)}"${canSync ? "" : " disabled"} ${tip("立即刷新 CU 余额与在线实例列表")}>${syncing ? "同步中…" : "立即同步"}</button>`
     : "";
-  return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">实时资源水位</span><span class="sp"></span>${utilChip}${p.updated ? `<span class="sm mut">同步于 ${esc(tsNear(p.updated))}</span>` : ""}${syncBtn}</div><div class="pres-rows">${vRow}${cRow}${mRow}</div>${cuStrip}</div>`;
+  const rightHtml = `${utilChip}${p.updated ? `<span class="sm mut">同步于 ${esc(tsNear(p.updated))}</span>` : ""}${syncBtn}`;
+  const rowHtml = rows.map(r => r.msgHtml
+    ? `<div class="pres-row pres-row-msg"><span class="pres-lbl">${esc(r.label)}</span>${r.msgHtml}</div>`
+    : `<div class="pres-row"><span class="pres-lbl">${esc(r.label)}</span>${r.barHtml || ""}<span class="pres-val${r.valCls ? ` ${r.valCls}` : ""}">${r.valHtml || ""}</span></div>`
+  ).join("");
+  return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">实时资源水位</span><span class="sp"></span>${rightHtml}</div><div class="pres-rows">${rowHtml}</div>${cuStrip}</div>`;
 }
 
 /** 同卡各任务的日志与停单都按尝试编号定位，整机释卡只给单任务。
