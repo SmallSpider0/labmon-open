@@ -1999,7 +1999,11 @@ def _overview_provider_state(conn: sqlite3.Connection | None, pool: Mapping[str,
 
 def _overview_owner_fields(item, p, raw_ps, lots, next_lot, pre_open):
     """仅池主可见的订阅、批次和已脱敏的个人 Drive 额度。"""
-    item.update(pending_invites_count=int(p.get("pending_invites_count") or 0), has_custom_config=bool(p.get("has_custom_config")))
+    item.update(
+        pending_invites_count=int(p.get("pending_invites_count") or 0),
+        revocations_count=int(p.get("revocations_count") or 0),
+        has_custom_config=bool(p.get("has_custom_config")),
+    )
     item["lots"] = lots
     item["next_lot"] = next_lot
     item["pre_open"] = pre_open
@@ -2315,8 +2319,8 @@ def _management_snapshot(conn, pid, who, info):
         WHERE m.pool_id=? ORDER BY m.role DESC,m.user""", (pid,))]
     pending = [dict(user=user, invite_id=iid, invited_at=t, status="pending")
                for user, iid, t in conn.execute("SELECT user,invite_id,created_at FROM colab_pool_invites WHERE pool_id=?", (pid,))]
-    revocations = [dict(user=u, drive_share=_share_view(data, info)) for u, *data in conn.execute("""
-        SELECT s.user,s.state,s.error_code,NULL,NULL FROM colab_drive_shares s
-        WHERE s.pool_id=? AND (s.state IN ('revoke_pending','revoking','revoke_failed','granting') OR s.error_code='external_access')
-        AND NOT EXISTS (SELECT 1 FROM colab_pool_members m WHERE m.pool_id=s.pool_id AND m.user=s.user)""", (pid,))]
+    revocations = [dict(user=u, drive_share=_share_view(data, info)) for u, *data in conn.execute(
+        f"SELECT s.user,s.state,s.error_code,NULL,NULL FROM colab_drive_shares s WHERE {sharing.REVOCATION_WHERE}",
+        (pid,),
+    )]
     return dict(active=active, pending=pending, revocations=revocations)

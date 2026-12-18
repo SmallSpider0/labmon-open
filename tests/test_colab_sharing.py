@@ -357,6 +357,55 @@ class SharingTest(MediumTest):
         pool.withdraw_invite(self.pid, iid, who="alpha")
         self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["pending_invites_count"], 0)
 
+    def test_revocations_count_projection(self):
+        """池主移除最后成员后仍有撤权记录时，生产快照投影 revocations_count > 0 且非池主绝不泄露。"""
+        alpha_id = users.Ident("alpha", "user", frozenset(["read"]), "cookie", "session")
+        gamma_id = users.Ident("gamma", "admin", frozenset(["read", "admin"]), "cookie", "session")
+        delta_id = users.Ident("delta", "user", frozenset(["read"]), "cookie", "session")
+
+        def by_id(rows, pid):
+            return next(p for p in rows if p["pool_id"] == pid)
+
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["revocations_count"], 0)
+        self.assertEqual(by_id(pool.overview_pools_for_user(delta_id), "colab:delta")["revocations_count"], 0)
+
+        self.join("beta")
+        self.ack(self.poll()[0])
+        self.join("gamma")
+        self.ack(self.poll()[0])
+        pool.remove_member(self.pid, "beta", who="alpha")
+        # 仍有在池管理员成员时：池主可见 revocations_count=1，非池主（含管理员成员）剥离该字段
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["revocations_count"], 1)
+        self.assertEqual(by_id(pool.list_pools_for_user(alpha_id), self.pid)["revocations_count"], 1)
+        self.assertNotIn("revocations_count", by_id(pool.overview_pools_for_user(gamma_id), self.pid))
+        self.assertNotIn("revocations_count", by_id(pool.list_pools_for_user(gamma_id), self.pid))
+        self.assertNotIn("revocations_count", pool.get_pool(self.pid, for_viewer=gamma_id))
+
+        # 移除最后一位其他成员后退回单人池：revoke_pending -> revoke_failed -> external_access 均与 member_management 同口径
+        pool.remove_member(self.pid, "gamma", who="alpha")
+        rev_cmds = self.poll()
+        self.assertEqual(len(rev_cmds), 1)
+        pl = rev_cmds[0]["payload"]
+        pool.handle_provider_ack(
+            self.pid,
+            dict(op=rev_cmds[0]["op"], op_id=rev_cmds[0]["op_id"], generation=pl["generation"],
+                 binding_id=pl["binding_id"], ok=False, error_code="network"),
+            provider_id="local",
+        )
+        snap_own = by_id(pool.overview_pools_for_user(alpha_id), self.pid)
+        self.assertFalse(snap_own["shared"])
+        self.assertEqual(snap_own["revocations_count"], len(pool.member_management(self.pid, who=alpha_id)["revocations"]))
+        self.assertGreaterEqual(snap_own["revocations_count"], 1)
+
+        # 撤权成功且标记 external_access（外部访问提醒）仍计入；普通撤权完成后归 0
+        with store.colab_write_tx("模拟外部访问提醒") as db:
+            db.execute("UPDATE colab_drive_shares SET state='revoked', error_code='external_access' WHERE pool_id=? AND user='beta'", (self.pid,))
+            db.execute("UPDATE colab_drive_shares SET state='revoked', error_code=NULL WHERE pool_id=? AND user='gamma'", (self.pid,))
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["revocations_count"], 1)
+        with store.colab_write_tx("清理外部访问提醒") as db:
+            db.execute("UPDATE colab_drive_shares SET error_code=NULL WHERE pool_id=? AND user='beta'", (self.pid,))
+        self.assertEqual(by_id(pool.overview_pools_for_user(alpha_id), self.pid)["revocations_count"], 0)
+
     def test_has_custom_config_projection(self):
         """池主保存任意非默认并发/保护/抢卡策略后均由后端唯一投影 has_custom_config，非池主剥离。"""
         alpha_id = users.Ident("alpha", "user", frozenset(["read"]), "cookie", "session")

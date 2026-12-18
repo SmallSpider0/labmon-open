@@ -3013,7 +3013,7 @@ function colabPoolIsUsable(p) {
     || Number(p.rescue_count || 0) > 0
     || Number(p.managed_unconfirmed || 0) > 0
   );
-  const hasInvites = Number(p.pending_invites_count || 0) > 0;
+  const hasInvites = Number(p.pending_invites_count || 0) > 0 || Number(p.revocations_count || 0) > 0;
   return !!(
     colabProviderEverConnected(p)
     || pi?.configured
@@ -3555,9 +3555,9 @@ function colabPoolHeaderActs(p) {
   if (p.is_owner) {
     const syncing = !!COLAB_SYNCING[pid];
     const canSync = !!(LIVE && ME?.write !== false && p.provider_online && !syncing);
-    const preMem = D?._colab_members?.[pid];
-    const pendCnt = Number(p.pending_invites_count || 0) || (Array.isArray(preMem?.pending) ? preMem.pending.length : 0);
-    const revCnt = Number(p.revocations_count || 0) || (Array.isArray(preMem?.revocations) ? preMem.revocations.length : 0);
+    const liveMem = CED && CED.pid === pid && CED.membersData ? CED : null;
+    const pendCnt = liveMem ? (liveMem.pendingInvites || []).length : Number(p.pending_invites_count || 0);
+    const revCnt = liveMem ? (liveMem.revocations || []).length : Number(p.revocations_count || 0);
     const memLabel = shared || pendCnt > 0 || revCnt > 0 ? "成员" : "邀请成员";
     const memTip = pendCnt > 0 && revCnt > 0
       ? `有 ${pendCnt} 条待接受邀请、${revCnt} 条撤权记录`

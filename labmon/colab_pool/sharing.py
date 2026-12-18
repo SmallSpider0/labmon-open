@@ -19,6 +19,20 @@ RETRYABLE_ERRORS = TRANSIENT_ERRORS | frozenset({
 SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "api_disabled", "project_denied",
                         "scan_incomplete", "enable_pending", "dependencies_missing", "quota_denied"}
 FIELDS = ("sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
+# 离池撤权记录唯一过滤口径（member_management 与池主快照 revocations_count 共用）
+REVOCATION_WHERE = (
+    "s.pool_id=? AND (s.state IN ('revoke_pending','revoking','revoke_failed','granting') "
+    "OR s.error_code='external_access') "
+    "AND NOT EXISTS (SELECT 1 FROM colab_pool_members m WHERE m.pool_id=s.pool_id AND m.user=s.user)"
+)
+
+
+def revocations_count(conn, pid: str) -> int:
+    """统计指定池的离池撤权记录数（与 member_management 的 revocations 列表严格同口径）。"""
+    if conn is None or not DB._has_table(conn, "colab_drive_shares"):
+        return 0
+    row = conn.execute(f"SELECT COUNT(*) FROM colab_drive_shares s WHERE {REVOCATION_WHERE}", (pid,)).fetchone()
+    return int(row[0]) if row else 0
 
 
 def capabilities(raw, *, connected=None):

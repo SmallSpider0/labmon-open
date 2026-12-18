@@ -3493,7 +3493,7 @@ module.exports = function register(ctx) {
       ok(btnCnt <= limit, `池卡顶栏按钮数须 <= ${limit}，实际 ${btnCnt}：${blk}`);
       ok(!blk.includes("data-compute-ai=") && !blk.includes(">复制给 AI<"), `池卡顶栏不应再渲染泛用「复制给 AI」按钮：${blk}`);
       if (poolItem.is_owner) {
-        const memTxt = poolItem.shared || (poolItem.members || []).length >= 2 || Number(poolItem.pending_invites_count || 0) > 0 ? "成员" : "邀请成员";
+        const memTxt = poolItem.shared || (poolItem.members || []).length >= 2 || Number(poolItem.pending_invites_count || 0) > 0 || Number(poolItem.revocations_count || 0) > 0 ? "成员" : "邀请成员";
         has(blk, run(COwn, 'icon("users")') + memTxt + "</button>");
         has(blk, run(COwn, 'icon("zap")') + "抢卡策略</button>");
         ok(!blk.includes(">设置</button>"), `池主低频「设置」应收进更多菜单：${blk}`);
@@ -5230,11 +5230,11 @@ module.exports = function register(ctx) {
     const soloPendActs = (el(C, "view").innerHTML.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
     has(soloPendActs, `${usersIco}成员</button>`, "存在待接受邀请时按钮文案应切为「成员」");
     has(soloPendActs, "有 2 条待接受邀请", "待接受邀请时应带克制提示");
-    run(C, 'D.colab_pools[0].pending_invites_count = 0; D._colab_members = {"colab:solo": {active: [], pending: [], revocations: [{user: "old1", drive_share: {state: "revoke_failed"}}]}}; render(false);');
+    run(C, 'D.colab_pools[0].pending_invites_count = 0; D.colab_pools[0].revocations_count = 1; render(false);');
     const soloRevActs = (el(C, "view").innerHTML.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/) || [])[1] || "";
     has(soloRevActs, `${usersIco}成员</button>`, "存在离池撤权记录时按钮文案应切为「成员」");
     has(soloRevActs, "有 1 条撤权记录", "存在撤权记录时应带克制提示");
-    run(C, 'delete D._colab_members; render(false);');
+    run(C, 'D.colab_pools[0].revocations_count = 0; render(false);');
 
     // 3. 池主多人池：显示「成员」
     const hTeam = page(C, "#/colab/mine/colab%3Ateam");

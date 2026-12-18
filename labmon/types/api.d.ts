@@ -605,6 +605,7 @@ export interface ColabPoolItem {
   shared: boolean;
   is_owner: boolean;
   pending_invites_count?: number;
+  revocations_count?: number;
   has_custom_config?: boolean;
   member_weights?: Readonly<Record<string, number>>;
   member_cu_7d?: Readonly<Record<string, number>>;
