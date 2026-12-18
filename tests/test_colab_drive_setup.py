@@ -24,7 +24,7 @@ class MemoryDrive(FakeDriveState):
         self.lost = False
 
     def meta_of(self, item):
-        return dict(super().meta_of(item), parents=item["parents"], capabilities=dict(canAddChildren=True, canShare=True))
+        return dict(super().meta_of(item), trashed=item["trashed"], capabilities=dict(canAddChildren=True, canShare=True))
 
     def service(self, method, url, headers, body):
         def result(**data):
