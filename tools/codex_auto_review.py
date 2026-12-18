@@ -74,10 +74,16 @@ def parse_iso8601(value: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def codex_state_matches_sha(body: Any, head_sha: str) -> bool:
-    """检查 Codex 摘要评论中的 codex-review-state 是否已记录对应 head_sha。"""
-    if not isinstance(body, str) or not body or not head_sha:
-        return False
+def is_codex_bot_login(login: Any) -> bool:
+    """REST 带 [bot] 后缀，GraphQL 省略后缀。"""
+    return isinstance(login, str) and login.lower() in (CODEX_BOT_LOGIN, CODEX_BOT_LOGIN.removesuffix("[bot]"))
+
+
+def parse_codex_review_state(body: Any, head_sha: str) -> dict[str, Any] | None:
+    """取正文中最后一条对应当前提交的审查状态。"""
+    if not isinstance(body, str) or not head_sha:
+        return None
+    latest = None
     for match in CODEX_STATE_RE.finditer(body):
         try:
             payload = json.loads(match.group(1))
@@ -86,9 +92,15 @@ def codex_state_matches_sha(body: Any, head_sha: str) -> bool:
         if not isinstance(payload, dict):
             continue
         code_review = payload.get("code_review")
-        if isinstance(code_review, dict) and code_review.get("commit_sha") == head_sha:
-            return True
-    return False
+        if isinstance(code_review, dict):
+            sha = code_review.get("commit_sha")
+            if sha == head_sha or (isinstance(sha, str) and len(sha) >= 7 and head_sha.startswith(sha)):
+                latest = code_review
+    return latest
+
+
+def codex_state_matches_sha(body: Any, head_sha: str) -> bool:
+    return parse_codex_review_state(body, head_sha) is not None
 
 
 def _same_repo_full_name(left: Any, right: Any) -> bool:
@@ -193,8 +205,8 @@ def head_active_since(
             continue
         if current_run_at is not None and run_at > current_run_at:
             continue
-        run_id = run.get("id") if isinstance(run.get("id"), int) else 0
-        matched_runs.append((run_at, run_id, run_sha))
+        run_id = run.get("id")
+        matched_runs.append((run_at, run_id if isinstance(run_id, int) else 0, run_sha))
 
     matched_runs.sort(key=lambda item: (item[0], item[1]))
 
@@ -247,17 +259,15 @@ def check_dedup(
         if not isinstance(rev, dict):
             continue
         user = rev.get("user") or {}
-        login = (user.get("login") or "").lower()
-        if login == CODEX_BOT_LOGIN and rev.get("commit_id") == head_sha:
+        if is_codex_bot_login(user.get("login")) and rev.get("commit_id") == head_sha:
             return True, "already_reviewed_by_codex"
 
-    # ② Codex 机器人评论中含 codex-review-state 且 code_review.commit_sha == head_sha
+    # ② Codex 机器人评论中含对应当前提交的 codex-review-state
     for comment in comments:
         if not isinstance(comment, dict):
             continue
         user = comment.get("user") or {}
-        login = (user.get("login") or "").lower()
-        if login == CODEX_BOT_LOGIN and codex_state_matches_sha(comment.get("body"), head_sha):
+        if is_codex_bot_login(user.get("login")) and codex_state_matches_sha(comment.get("body"), head_sha):
             return True, "codex_state_matches_head_sha"
 
     # ③ PR 评论中已存在由协作者（OWNER/MEMBER/COLLABORATOR）发出的严格单行 `@codex review`，
