@@ -39,6 +39,45 @@ class SupplyTest(MediumTest):
         self.pid, _, _ = _seed_pool_env(self)
         self.name = model.managed_session_prefix("alice") + "demo"
 
+    def _heartbeat_view(self, dt, error="", boot="a", *, reconciled=True):
+        from labmon.colab_pool import grab, pools, views
+        from tests.test_colab_host import _ident
+        now = T0 + dt
+        body = dict(_sample(now), sessions=[], sessions_ok=not error, sessions_error=error, boot_id=boot, reconciled=reconciled)
+        grab.handle_provider_heartbeat(self.pid, body, provider_id="p1", t=now)
+        status = agent.provider_status(self.pid, t=now)
+        reason = guard.dispatch_block_reason({}, guard.provider_health(status, now=now))
+        self.assertEqual(bool(reason), bool(error))
+        self.assertEqual(agent.provider_online(self.pid, t=now), not error)
+        view = views.get_pool_host_view(self.pid, who=_ident("alice"), t=now)
+        summary = pools.pool_host_summary(self.pid, t=now)
+        for key in ("provider_status", "supply_alert", "provider_online"):
+            self.assertEqual(summary[key], view[key])
+        self.assertEqual(view["provider_online"], not error)
+        self.assertEqual(view["supply_alert"], None if view["provider_status"] == "online" else view["provider_status"])
+        return status["session_list_fail_streak"], view["provider_status"], view["provider"]["sessions_error"]
+
+    def test_session_list_alert_streak(self):
+        from labmon import colab_cli
+        error = colab_cli.failure_summary("SSLError: UNEXPECTED_EOF_WHILE_READING")
+        for dt, err, count, state in (
+            (1, "", 0, "online"), (15, error, 1, "online"), (15, error, 1, "online"),
+            (30, "", 0, "online"), (45, error, 1, "online"), (60, error, 2, "reconciling"),
+            (75, error, 3, "reconciling"), (90, "", 0, "online"),
+        ):
+            with self.subTest(dt=dt):
+                self.assertEqual(self._heartbeat_view(dt, err), (count, state, err or None))
+
+    def test_recovery_and_auth_alert_immediately(self):
+        self._heartbeat_view(1)
+        self.assertEqual(self._heartbeat_view(2, "SSLError", reconciled=False)[1], "reconciling")
+        self._heartbeat_view(3)
+        for dt, err, boot in ((4, "invalid_grant", "a"), (6, "HTTP 403", "a"), (8, "SSLError", "b"),
+                              (130, "SSLError", "b"), (320, "SSLError", "b")):
+            with self.subTest(dt=dt):
+                self.assertEqual(self._heartbeat_view(dt, err, boot)[1], "reconciling")
+                self.assertEqual(self._heartbeat_view(dt + 1, boot=boot)[:2], (0, "online"))
+
     def test_legacy_heartbeat_keeps_online_without_advancing_sample_or_thawing(self):
         body = {"sessions": [], "reconciled": True, "boot_id": "boot-a"}
         before = agent.provider_status(self.pid, t=T0)
