@@ -4078,10 +4078,11 @@ module.exports = function register(ctx) {
     ok(!hOneReal.includes('data-colab-pool="colab:zoe"'), "未激活空壳个人池绝不得渲染为池卡霸占首屏");
     ok(!hOneReal.includes("池主上手进度") && !hOneReal.includes("待升级供给端"), "已入池成员首屏不得被未激活空壳的池主进度或待升级标签干扰");
     ok(!hOneReal.includes("pool-multi-bar"), "仅 1 个真实池时不得因未激活空壳而渲染多池汇总条");
-    has(hOneReal, 'data-colab-shell-teaser="colab:zoe" data-expanded="0"', "底部应渲染默认收起的轻巧接入入口");
-    has(hOneReal, "想把自己的 Colab 也接进看板？");
-    has(hOneReal, "展开接入步骤 ▾");
-    ok(hOneReal.indexOf('data-colab-pool="colab:boss"') < hOneReal.indexOf('data-colab-shell-teaser="colab:zoe"'), "接入自己 Colab 折叠条必须位于所有真实池卡之后");
+    has(hOneReal, 'class="card colab-multi-ghost"');
+    has(hOneReal, 'data-cp-act="shell-guide-toggle" aria-expanded="false"');
+    has(hOneReal, "接入我的 Colab 池");
+    has(hOneReal, "每人可独立接入自己的 Colab 账号，也可同时加入多个共享池并列使用");
+    ok(hOneReal.indexOf("colab-multi-ghost") > hOneReal.lastIndexOf('data-colab-pool='), "接入卡应在真实池之后");
 
     // 3. 成员清单展示且步骤 3 未完成时，全卡仅出现 1 个「复制给 AI 使用此池」主按钮（顶栏 .colab-top-acts 不重复渲染）
     const bossActs0 = hOneReal.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/)?.[1] || "";
@@ -4101,12 +4102,14 @@ module.exports = function register(ctx) {
 
     // 展开/收起底部「接入自己的 Colab」同源 4 步清单
     run(CMem, 'colabPoolAct("shell-guide-toggle")');
-    const hTeaserOpen = el(CMem, "view").innerHTML;
-    clean(hTeaserOpen, "#1248 展开底部接入自己 Colab 步骤");
-    has(hTeaserOpen, 'data-colab-shell-teaser="colab:zoe" data-expanded="1"');
-    has(hTeaserOpen, 'data-colab-shell-steps="colab:zoe"');
-    has(hTeaserOpen, "复制给 AI 自动接入");
-    has(hTeaserOpen, "收起步骤 ▴");
+    const hGhostOpen = el(CMem, "view").innerHTML;
+    clean(hGhostOpen, "#1248 展开底部接入自己 Colab 步骤");
+    has(hGhostOpen, 'data-cp-act="shell-guide-toggle" aria-expanded="true"');
+    has(hGhostOpen, 'data-colab-shell-steps="colab:zoe"');
+    has(hGhostOpen, "复制给 AI 自动接入");
+    has(hGhostOpen, "预览指令");
+    has(hGhostOpen, "不用 AI，手动命令");
+    has(hGhostOpen, "收起步骤 ▴");
     run(CMem, 'colabPoolAct("shell-guide-toggle")');
     ok(!el(CMem, "view").innerHTML.includes('data-colab-shell-steps="colab:zoe"'), "再次点击应收起底部接入步骤");
 
@@ -4134,6 +4137,21 @@ module.exports = function register(ctx) {
 
     // 7a. 池卡副行使用 .colab-pool-sub（display:block 消除 flex gap 空白）
     has(hMulti, 'class="pool-top-sub colab-pool-sub sm mut"', "Colab 池卡副行应挂 .colab-pool-sub 消除异常空白");
+
+    ok(hMulti.indexOf("接入我的 Colab 池") > hMulti.lastIndexOf("data-colab-pool="), "多个共享池后仍可接入个人池");
+    // 激活个人池后，无论是否已加入共享池，末尾都保留一张静态提示卡。
+    const ownZoe = {...shellZoe, has_custom_config: true};
+    for (const pools of [[ownZoe], [ownZoe, sharedBoss]]) {
+      const html = run(CMem, `D.colab_pools = ${JSON.stringify(pools)}; colabPage()`);
+      has(html, 'data-colab-pool="colab:zoe"');
+      if (pools.length > 1) has(html, 'data-colab-pool="colab:boss"');
+      const start = html.indexOf('<aside class="card colab-multi-ghost">');
+      ok(start > html.lastIndexOf("data-colab-pool="), "多池说明应在最后一张池卡之后");
+      const hint = html.slice(start);
+      has(hint, "支持多 Colab 池并列使用");
+      has(hint, "其他成员在池设置里邀请你的账号后，接受邀请就会并列显示在这里");
+      ok(!hint.includes("<button") && !html.includes("shell-guide-toggle"), "已激活时只显示静态说明");
+    }
 
     // 4 + 5 + 6. 抽屉反馈条防背景重复、返回设置不截断、术语待接受与池主行无未设邮箱
     const bossMe = {...ADMIN_ME, name: "boss", account: true};
@@ -4256,7 +4274,7 @@ module.exports = function register(ctx) {
     has(ovCss, ".colab-pool-sub { display: block;");
     has(ovCss, ".colab-ge-saved { color: var(--ok);");
     has(ovCss, ".pool-multi-jumps {");
-    has(ovCss, ".colab-shell-teaser {");
+    has(ovCss, ".colab-multi-ghost { border-style: dashed;");
     has(ovCss, ".colab-mydrive-bar.is-acc {");
   });
   ta("overview", "#1193 Colab 供给侧 google-colab-cli 温和升级提示：仅池主可见、不触红点、共享成员不渲染", async () => {

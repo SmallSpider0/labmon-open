@@ -3255,23 +3255,26 @@ function colabEmptyGuide(pid, shellPool = null) {
 }
 
 /**
- * 已入池用户的底部轻巧折叠入口：屏蔽未激活个人空壳大卡后，仍提供同源 4 步接入自己 Colab 的收口入口。
+ * 真实池列表末尾的虚线卡。仅未激活的个人池可展开接入步骤。
  * @param {any} shellPool
  */
-function colabShellTeaserSec(shellPool) {
-  if (!shellPool) return "";
+function colabMultiPoolGhostCard(shellPool) {
+  if (!shellPool) return `<aside class="card colab-multi-ghost">
+    <div class="colab-ghost-row">
+      ${icon("cloud")}<b>支持多 Colab 池并列使用</b>
+      <span class="sm mut">其他成员在池设置里邀请你的账号后，接受邀请就会并列显示在这里</span>
+    </div>
+  </aside>`;
   const pid = shellPool.pool_id || `colab:${shellPool.owner || ME?.name || "me"}`;
   const open = !!COLAB_SHELL_GUIDE_OPEN;
   const own = open ? colabOwnerSteps(pid, shellPool, {isEmptyGuide: true}) : null;
-  return `<section class="card colab-shell-teaser" data-colab-shell-teaser="${esc(pid)}" data-expanded="${open ? "1" : "0"}">
-    <div class="chd wrap colab-shell-teaser-hd">
-      <span class="colab-shell-teaser-ico" aria-hidden="true">${icon("cloud")}</span>
-      <b>想把自己的 Colab 也接进看板？</b>
-      <span class="sm mut">已预留 <code>${esc(pid)}</code>，接通本机供给端后即可自用或邀队友共享</span>
-      <span class="sp"></span>
-      <button type="button" class="btn mini-btn" data-cp-act="shell-guide-toggle" aria-expanded="${open}">${open ? "收起步骤 ▴" : "展开接入步骤 ▾"}</button>
-    </div>
-    ${open && own ? `<div class="colab-shell-teaser-body" data-colab-shell-steps="${esc(pid)}">${colabRenderSteps(own.steps)}</div>` : ""}
+  return `<section class="card colab-multi-ghost">
+    <button type="button" class="colab-ghost-row" data-cp-act="shell-guide-toggle" aria-expanded="${open}">
+      ${icon("plus")}<b>接入我的 Colab 池</b>
+      <span class="sm mut">每人可独立接入自己的 Colab 账号，也可同时加入多个共享池并列使用</span>
+      <span class="colab-role-act">${open ? "收起步骤 ▴" : "展开接入步骤 ▾"}</span>
+    </button>
+    ${own ? `<div class="colab-ghost-body" data-colab-shell-steps="${esc(pid)}">${colabRenderSteps(own.steps)}</div>` : ""}
   </section>`;
 }
 
@@ -3926,7 +3929,7 @@ function colabPoolCard(p, hostsById, now) {
   </div>`;
 }
 
-/** 顶层一级页 #/colab（顶部展示待接受邀请；零池清晰分流；已入池时屏蔽未激活空壳个人池并在底部提供折叠接入入口；多池复用 .pool-multi-bar 汇总条与池锚点）。 */
+/** 顶层一级页 #/colab（顶部展示待接受邀请；零池清晰分流；已入池时屏蔽未激活空壳个人池并在底部展示多池引导卡；多池复用 .pool-multi-bar 汇总条与池锚点）。 */
 function colabPage() {
   colabHistClear();
   if (LIVE && ME?.name) colabEnsureLive(false);
@@ -3978,7 +3981,7 @@ function colabPage() {
     s += `<div class="pool-multi-bar sm num"><b>共 ${realPools.length} 个 Colab 池</b>${helpTip("colab_overview")}<span class="mut">·</span><span>活跃 <b>${totSlots}/${totMax}</b> 张</span><span class="mut">·</span><span>排队 <b>${totQ}</b></span><span class="mut">·</span><span>余额合计 <b>${g1(totBal)} CU</b></span><div class="pool-multi-jumps" aria-label="快速跳转到 Colab 池">${jumpBtns}</div></div>`;
   }
   for (const p of realPools) s += colabPoolCard(p, hostsById, now);
-  if (shellPool) s += colabShellTeaserSec(shellPool);
+  s += colabMultiPoolGhostCard(shellPool);
   if (LIVE) setTimeout(colabGrabClockSync, 0);
   return s;
 }

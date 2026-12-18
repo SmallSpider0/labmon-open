@@ -491,14 +491,14 @@ html { scroll-behavior: smooth; }
   <div class="prose">
     <p><b>Google Colab</b> 是 Google 提供的个人云端 GPU 运行环境，按你自己账号的 <b>CU（Compute Units）</b> 计费。实验室卡紧张或你想临时跑一批短实验时，可以直接让 AI 在实验会话里调用 Colab 跑。</p>
     <ul>
-      <li><b>邀请确认、云盘授权与双角色 AI 引导</b>：管理员在「Colab池」点「配置 OAuth 客户端」，在抽屉导入桌面应用 JSON 或手动填写，保存后从右上角「Drive 设置」查看，池主与成员运行 <code>labmon colab drive-login</code> 即可打通目录自动共享、三段同步与本机推拉（个人凭据 0600 留本机，有托管卡时防空闲休眠）；受邀成员确认 Google 邮箱即可入池排队并自动创建共享个人目录，成员 AI 运行 <code>labmon colab pools --json</code> 发现目录，离池自动撤权并保留历史结果。</li>
+      <li><b>邀请确认、云盘授权与双角色 AI 引导</b>：管理员在「Colab池」点「配置 OAuth 客户端」，在抽屉导入桌面应用 JSON 或手动填写，保存后从右上角「Drive 设置」查看，池主与成员运行 <code>labmon colab drive-login</code> 即可打通目录自动共享、三段同步与本机推拉（个人凭据 0600 留本机，有托管卡时防空闲休眠）；受邀成员确认 Google 邮箱后即可排队，系统自动创建共享个人目录。个人池和多个共享池可并列使用，成员 AI 运行 <code>labmon colab pools --json</code> 发现目录，离池自动撤权并保留历史结果。</li>
       <li><b>离线 3 分钟冻结、定向提醒与独立兜底</b>：池主供给端失联满 3 分钟自动冻结新派单并向池主推送计费提醒（重连核对后自动解除）。未命名会话不会被操作，托管卡身份不明时暂停派单并向池主说明原因，普通成员仅见暂停与排队保留；Google 凭据永不离池主本机，本机彻底断网后实例上的独立保护会接力止损，且绝不触碰未纳管的个人手工会话。</li>
       <li><b>先保结果、再确认释卡</b>：长任务建议每 25 分钟上传断点，结束经池主本机配置的独立云盘同步授权确认最终结果落盘后再复用或释卡（绝不向远端实例下发宽权限 Colab 登录令牌）；同步失败进入限时抢救窗（常规 25 分钟、硬窗 30 分钟），暂停复用。自动同步临时失败两次或持续 60 秒提醒池主，授权、目录异常及手工补传立即提醒。托管卡停卡失败或 60 秒未确认即告警，停单保卡与释卡须二次确认并留存日志快照。</li>
     </ul>
   </div>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步管理员在 Drive 设置抽屉配置 OAuth，池主供给端跳过未命名会话、核实托管卡、体检 Drive 共享并有托管卡防休眠，离线满 3 分钟自动冻结新派单，成员确认 Google 邮箱接受邀请后立即排队并自动共享个人目录；第 2 步热卡在独立目录跑实验，带超时与 CU 预算保护，长任务每 25 分钟上传断点到 Drive；第 3 步任务结束先确认结果同步 Drive，成员 AI 自动发现共享目录或网页取回，自动同步临时失败两次或满 60 秒提醒；第 4 步结果确认后清空原地复用或超时释卡，停卡失败或满 60 秒未确认即告警，离池自动撤权并保留历史文件，本机彻底断网时由实例独立兜底止损">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步管理员在 Drive 设置抽屉配置 OAuth，池主供给端跳过未命名会话、核实托管卡、体检 Drive 共享并有托管卡防休眠，离线满 3 分钟自动冻结新派单，成员确认 Google 邮箱接受邀请后立即排队并自动共享个人目录，个人池和共享池可并列使用；第 2 步热卡在独立目录跑实验，带超时与 CU 预算保护，长任务每 25 分钟上传断点到 Drive；第 3 步任务结束先确认结果同步 Drive，成员 AI 自动发现共享目录或网页取回，自动同步临时失败两次或满 60 秒提醒；第 4 步结果确认后清空原地复用或超时释卡，停卡失败或满 60 秒未确认即告警，离池自动撤权并保留历史文件，本机彻底断网时由实例独立兜底止损">
         <defs>
           <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -506,7 +506,7 @@ html { scroll-behavior: smooth; }
         <rect class="node-k" x="14" y="20" width="186" height="122" rx="8"/>
         <circle cx="38" cy="44" r="11" class="f-lab"/>
         <text class="t-on" x="34" y="48">1</text>
-        <text class="t" x="56" y="48">入池与托管核对</text>
+        <text class="t" x="56" y="48">多池并列与托管核对</text>
         <text class="s" x="28" y="74">成员确认邮箱 · 自动共享目录</text>
         <text class="s" x="28" y="96">有卡防休眠 · 离线 3m 冻结</text>
         <text class="m" x="28" y="122">跳过 ? · 自动探测并发</text>
