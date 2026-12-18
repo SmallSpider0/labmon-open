@@ -303,7 +303,9 @@ module.exports = function register(ctx) {
     const colabHtml = page(C, "#/colab");
     clean(colabHtml, "#386/#1173 #/colab page");
     has(colabHtml, "85.5 CU");
-    has(colabHtml, 'data-drw="#/colab/edit/colab%3Aalice"');
+    run(C, 'popToggle("menu:colab-pool-more", "colab:alice", {route: location.hash}); render(false);');
+    has(el(C, "view").innerHTML, 'data-drw="#/colab/edit/colab%3Aalice"');
+    run(C, 'popClose(); render(false);');
     run(C, 'nav("#/colab/edit/colab%3Aalice")');
     await new Promise(r => setTimeout(r, 0));
     ok(run(C, 'DKEY') === "colabedit:colab:alice", "抽屉 DKEY 应为 colabedit:colab:alice");
@@ -3461,18 +3463,25 @@ module.exports = function register(ctx) {
     orderedPools.forEach((poolItem, idx) => {
       const blk = topActBlocks[idx];
       const btnCnt = (blk.match(/<button\b/g) || []).length;
-      const limit = poolItem.is_owner ? 4 : 2;
+      const limit = poolItem.is_owner ? 3 : 2;
       ok(btnCnt <= limit, `池卡顶栏按钮数须 <= ${limit}，实际 ${btnCnt}：${blk}`);
       if (poolItem.is_owner) {
         has(blk, 'data-compute-ai="colab"');
         has(blk, run(COwn, 'icon("zap")') + "抢卡策略</button>");
-        has(blk, run(COwn, 'icon("gear")') + "设置</button>");
-        ok(blk.indexOf(">复制给 AI<") >= 0 && blk.indexOf(">抢卡策略<") > blk.indexOf(">复制给 AI<") && blk.indexOf(">设置<") > blk.indexOf(">抢卡策略<") && blk.indexOf("更多") > blk.indexOf(">设置<"),
-          `池主池卡顶栏须按 [复制给 AI] [抢卡策略] [设置] [更多 ▾] 排布：${blk}`);
+        ok(!blk.includes(">设置</button>"), `池主低频「设置」应收进更多菜单，避免超过 3 个一级按钮：${blk}`);
+        ok(blk.indexOf(">复制给 AI<") >= 0 && blk.indexOf(">抢卡策略<") > blk.indexOf(">复制给 AI<") && blk.indexOf("更多") > blk.indexOf(">抢卡策略<"),
+          `池主池卡顶栏须按 [复制给 AI] [抢卡策略] [更多 ▾] 排布：${blk}`);
       } else {
         ok(!blk.includes(">抢卡策略<"), `非池主成员池卡顶栏不得外提「抢卡策略」：${blk}`);
       }
     });
+    // 池主展开「更多 ▾」菜单应包含「设置」并指向原编辑抽屉
+    page(COwn, "#/colab/mine/colab%3Aboss");
+    run(COwn, 'popToggle("menu:colab-pool-more", "colab:boss", {route: location.hash}); render(false);');
+    const bossMoreHtml = el(COwn, "view").innerHTML;
+    has(bossMoreHtml, 'data-drw="#/colab/edit/colab%3Aboss"', "池主「更多 ▾」菜单应包含设置抽屉入口");
+    has(bossMoreHtml, "成员、云盘同步与本机供给端", "池主「更多 ▾」菜单应展示设置项说明");
+    run(COwn, 'popClose(); render(false);');
     const topHdBlocks = [...hBothOwn.matchAll(/<div class="chd wrap pool-top-hd">([\s\S]*?)<\/div>/g)].map(m => m[1]);
     ok(topHdBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有 .pool-top-hd`);
     for (const hd of topHdBlocks) {

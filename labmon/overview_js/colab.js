@@ -3523,7 +3523,7 @@ function colabMemberChecklistSec(p, liveEntries) {
 }
 
 /**
- * 池卡顶栏操作区唯一渲染（池主「复制给 AI + 抢卡策略 + 设置 + 更多 ▾」，成员「复制给 AI + 更多 ▾」；
+ * 池卡顶栏操作区唯一渲染（池主「复制给 AI + 抢卡策略 + 更多 ▾」≤3 个一级按钮，设置收进「更多 ▾」；成员「复制给 AI + 更多 ▾」；
  * 若成员上手清单正在展示且步骤 3 已提供同名主按钮，则隐去顶栏重复按钮避免同卡双蓝色主 CTA 打架）。
  * @param {any} p
  * @param {{hideMemberAi?: boolean}} [opts]
@@ -3535,6 +3535,12 @@ function colabPoolHeaderActs(p, opts = {}) {
     const syncing = !!COLAB_SYNCING[pid];
     const canSync = !!(LIVE && ME?.write !== false && p.provider_online && !syncing);
     const items = [
+      {
+        label: "设置",
+        sub: "成员、云盘同步与本机供给端",
+        ico: "gear",
+        drw: DH.colabEdit(pid),
+      },
       {
         label: syncing ? "同步中…" : "立即同步余额与会话",
         sub: p.provider_online ? "刷新余额与在线实例列表" : "本机供给端未连入",
@@ -3551,7 +3557,7 @@ function colabPoolHeaderActs(p, opts = {}) {
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || pid} 更多操作`}, items);
     const aiBtn = computeAiCopyBtn("colab", p);
-    return `${aiBtn}<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">${icon("gear")}设置</button>${moreBtn}`;
+    return `${aiBtn}<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button>${moreBtn}`;
   }
   const canEditW = colabCanManageWeights(p) && shared;
   const myDrive = colabMyDriveOf(p);
