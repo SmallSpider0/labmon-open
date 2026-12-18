@@ -1376,9 +1376,12 @@ module.exports = function register(ctx) {
     has(grabHtml, "# gpu=L4,A100");
     has(grabHtml, "# vram=");
     has(grabHtml, 'class="colab-spec-hd"');
-    has(grabHtml, 'class="colab-gpu-sel"');
+    has(grabHtml, 'class="colab-gpu-rows"');
+    ok(!grabHtml.includes("colab-gpu-sel"), "已统一为 .colab-gpu-rows 容器");
     has(grabHtml, "第 1 顺位");
-    ok(!grabHtml.includes("data-cgrab-sort"), "仅选 1 档时不启用拖拽把手");
+    has(grabHtml, "data-cgrab-sort");
+    has(grabHtml, run(B, 'icon("grip")'));
+    ok(!grabHtml.includes("is-off"), "单选时拖动手柄不再以 .is-off 隐去");
     ok(!grabHtml.includes("draggable"), "拖拽排序复用 common.js sortBind，不使用原生 draggable");
     ok(!grabHtml.includes("colab-spec-track"), "已彻底去掉容易误解的灰底槽");
     const row = name => el(B, "drwp").innerHTML.split(`data-mk="accel-${name}"`)[1].split('data-mk="accel-')[0];
@@ -1393,7 +1396,9 @@ module.exports = function register(ctx) {
     has(ovCss, ".colab-gpu-hd[data-cgrab-sort] { cursor: grab; touch-action: none;");
     has(ovCss, "@media (pointer: coarse) { .colab-gpu-hd[data-cgrab-sort]");
     has(ovCss, ".colab-gpu-row.sort-lift {");
-    has(ovCss, ".colab-gpu-sel .sort-ph {");
+    has(ovCss, ".colab-gpu-rows .sort-ph {");
+    ok(!ovCss.includes(".colab-gpu-hd.is-off"), "已移除低对比 .is-off 旧类");
+    has(ovCss, ".colab-gpu-hd.is-disabled {");
     ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.colab-gpu-hd\[data-cgrab-sort\]:hover/.test(ovCss),
       "拖拽把手悬停样式须限定在精确指针媒体查询内");
     has(ovCss, ".colab-gpu-model { order: 2; flex-basis: 100%; padding-left: 0; }");
@@ -1428,27 +1433,43 @@ module.exports = function register(ctx) {
     ok(!row("T4").includes("~13 GB"), "切换后不再显示标准容量");
     await act("gpu-mem", 0);
     has(row("T4"), "~13 GB");
-    await act("gpu-add", "L4");
-    has(el(B, "drwp").innerHTML, "拖拽 ⋮⋮ 或点 ↑↓ 调顺位");
-    has(row("T4"), "data-cgrab-sort");
-    has(row("T4"), "第 1 顺位");
+    // 未勾选机型同样带高对比 6 点拖动手柄；原位松手不误勾选，向上拖入第 1 位自动勾选并置顶
     has(row("L4"), "data-cgrab-sort");
+    has(el(B, "drwp").innerHTML, 'data-cgrab-row data-cgrab-accel="L4" data-mk="accel-L4"');
+    has(row("L4"), run(B, 'icon("grip")'));
+    const dropGrab = (rowObj, from, to) => run(B, `SORTS.find(x => x.handle === ".colab-gpu-hd[data-cgrab-sort]").drop(${JSON.stringify(rowObj)}, ${from}, ${to})`);
+    dropGrab({dataset: {cgrabAccel: "L4"}}, 1, 1);
+    ok(run(B, 'CGRAB.cfg.targets.map(t => t.accel).join(",")') === "T4", "未选行原位松手保持未勾选");
+    dropGrab({dataset: {cgrabAccel: "L4"}}, 1, 0);
+    has(el(B, "drwp").innerHTML, "拖拽左侧手柄或点 ↑↓ 调顺位，未选机型可直接拖入");
+    has(row("L4"), "data-cgrab-sort");
+    has(row("L4"), "第 1 顺位");
+    has(row("T4"), "data-cgrab-sort");
+    has(row("T4"), "第 2 顺位");
+    has(row("A100"), "data-cgrab-sort");
+    // 复原 T4 为第 1、L4 为第 2，保持后续断言基线
+    dropGrab({}, 1, 0);
+    has(row("T4"), "第 1 顺位");
     has(row("L4"), "第 2 顺位");
-    ok(!row("A100").includes("data-cgrab-sort"), "未勾选行不得渲染拖拽把手");
     await act("gpu-mem", 1);
     ok(!run(B, 'CGRAB.cfg.targets[1].high_mem'), "固定档位拒绝开关操作");
     await act("gpu-add", "A100");
     has(row("A100"), "第 3 顺位");
     await act("gpu-mem", 2);
-    // sortBind 拖拽调序：把第 3 顺位 A100 拖到第 1 位，即时同步顺位号，再拖回验证等价于后续 ↑↓
-    run(B, 'SORTS.find(x => x.handle === ".colab-gpu-hd[data-cgrab-sort]").drop({}, 2, 0)');
+    // sortBind 拖拽调序：把第 3 顺位 A100 拖到第 1 位，再拖越界到未选区（to=5）验证不意外取消勾选且收敛到已选末尾
+    dropGrab({}, 2, 0);
     has(row("A100"), "第 1 顺位");
     has(row("T4"), "第 2 顺位");
     has(row("L4"), "第 3 顺位");
-    run(B, 'SORTS.find(x => x.handle === ".colab-gpu-hd[data-cgrab-sort]").drop({}, 0, 2)');
+    dropGrab({}, 0, 5);
+    ok(run(B, 'CGRAB.cfg.targets.length') === 3, "已选行拖过未选区边界不取消勾选");
     has(row("T4"), "第 1 顺位");
     has(row("L4"), "第 2 顺位");
     has(row("A100"), "第 3 顺位");
+    // 达上限后未选行禁用拖动，且 drop 不允许越限插入
+    const fullHtml = run(B, 'colabGrabTargetEditor(Array.from({length: COLAB_GRAB_MAX_TARGETS}, (_, k) => ({accel: "X" + k, high_mem: false})), "", {...CGRAB.data.accel_specs})');
+    const fullA100 = fullHtml.split('data-mk="accel-A100"')[1].split('data-mk="accel-')[0];
+    ok(!fullA100.includes("data-cgrab-sort") && fullA100.includes("colab-gpu-hd is-disabled"), "达上限后未选行禁用拖动");
     await act("gpu-down", 1);
     await act("gpu-rm", 0);
     has(row("A100"), 'aria-label="A100 高内存" data-cgrab="gpu-mem" data-tid="0" checked');
@@ -1478,6 +1499,10 @@ module.exports = function register(ctx) {
     calls.length = 0;
     await act("gpu-reset");
     has(el(B, "drwp").innerHTML, "系统默认顺位");
+    // 0 选时向上拖动未选机型自动勾选并排第 1 顺位，之后恢复清空态继续保存校验
+    dropGrab({dataset: {cgrabAccel: "L4"}}, 1, 0);
+    ok(run(B, 'CGRAB.cfg.targets.map(t => t.accel).join(",")') === "L4", "0 选时向上拖入未选机型自动勾选置顶");
+    await act("gpu-reset");
     await act("save-cfg");
     const writes = calls.filter(([u]) => u.endsWith("/config") || u.endsWith("/grab/settings"));
     ok(writes.length === 2 && writes[0][0].endsWith("/config") && writes[0][1].gpu_order.length === 0 &&
