@@ -4851,5 +4851,34 @@ module.exports = function register(ctx) {
     const hXss = el(CXss, "view").innerHTML;
     ok(!hXss.includes("<script>alert(1)</script>") && !hXss.includes("<svg onload=alert(1)>") && !hXss.includes("<img src=x"), "恶意字段必须完整 HTML 转义");
     has(hXss, "&lt;b&gt;sub&lt;/b&gt;", "二级子目录名必须转义");
+
+    // 9. Codex R1 P2 回归：最新已用 30 GiB < 旧目录明细 60 GiB（总盘 100 GiB）时，总占用条须按 30% 等比缩放并提示刷新明细
+    const GIB_B = 1073741824;
+    const staleSnap = structuredClone(snap);
+    staleSnap.colab_pools = [{
+      ...structuredClone(snap.colab_pools[0]),
+      drive_storage: {
+        total_bytes: 100 * GIB_B,
+        used_bytes: 30 * GIB_B,
+        projects_bytes: 40 * GIB_B,
+        members_bytes: 15 * GIB_B,
+        shared_bytes: 5 * GIB_B,
+        trash_bytes: 0,
+        other_bytes: 0,
+        space_low: false,
+        history: [],
+        projects: [{name: "proj-b", bytes: 40 * GIB_B, files: 10, subdirs: []}],
+        members: [{user: "amy", bytes: 15 * GIB_B, in_pool: true}],
+        shared_dirs: [{name: "datasets", bytes: 5 * GIB_B, files: 5, subdirs: []}],
+      },
+    }];
+    const CStale = mkCtx(ovSrc, staleSnap, {hash: "#/disk/drive", filename: "overview.js", me: meBoss});
+    CStale.RR = RR;
+    const hStale = page(CStale, "#/disk/drive");
+    clean(hStale, "#1374 R1 P2 过期目录统计缩放");
+    has(hStale, "已用 30%", "最新已用 30 GiB 应显示已用 30%");
+    has(hStale, "总占用条已按最新占比缩放", "旧扫描大于最新活跃占用时应提示目录明细待刷新");
+    const staleBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hStale);
+    ok(staleBarM && Math.abs(Number(staleBarM[1]) - 30) < 0.3, `总占用条宽应缩放对齐 30%，实际：${staleBarM && staleBarM[1]}`);
   });
 };

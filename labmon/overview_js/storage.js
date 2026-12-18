@@ -587,21 +587,26 @@ function driveOwnerCard(pool) {
   const trashAlert = trashGb >= 0.5 || (high && trashGb >= 0.1);
   const denomB = totalB > 0 ? totalB : Math.max(effUsedB, 1);
   const P = b => denomB > 0 ? Math.max(0, Math.min(100, 100 * b / denomB)) : 0;
+  // 实时额度先更新、目录扫描仍在冷却期时，旧明细之和可能高于最新活跃占用：等比缩放进 liveB 宽度并提示刷新
+  const scanLiveB = projB + memB + shB;
+  const shrinkScale = usedB != null && scanLiveB > liveB + 0.05 * GIB && scanLiveB > 0 ? liveB / scanLiveB : 1;
+  const barP = b => P(b * shrinkScale);
+  const driftTip = shrinkScale < 1 ? "（按最新活跃占比缩放；目录扫描尚未刷新）" : "";
 
   // 顶部总额度分段条（复用唯一 storageBar）
   const segs = [];
   /** @type {[string, string, string][]} */
   const legend = [];
   if (projB > 0) {
-    segs.push(seg(P(projB), "var(--accent)", `我的项目：${driveFmtBytes(projB)}`, "我的项目"));
+    segs.push(seg(barP(projB), "var(--accent)", `我的项目：${driveFmtBytes(projB)}${driftTip}`, "我的项目"));
     legend.push(["var(--accent)", `我的项目 ${driveFmtBytes(projB)}`, ""]);
   }
   if (memB > 0) {
-    segs.push(seg(P(memB), "var(--heat)", `池内成员：${driveFmtBytes(memB)}`, "池内成员"));
+    segs.push(seg(barP(memB), "var(--heat)", `池内成员：${driveFmtBytes(memB)}${driftTip}`, "池内成员"));
     legend.push(["var(--heat)", `池内成员 ${driveFmtBytes(memB)}`, ""]);
   }
   if (shB > 0) {
-    segs.push(seg(P(shB), "var(--pub)", `公共共享：${driveFmtBytes(shB)}`, "公共共享"));
+    segs.push(seg(barP(shB), "var(--pub)", `公共共享：${driveFmtBytes(shB)}${driftTip}`, "公共共享"));
     legend.push(["var(--pub)", `公共共享 ${driveFmtBytes(shB)}`, ""]);
   }
   if (otherB != null && otherB > 0) {
@@ -614,7 +619,7 @@ function driveOwnerCard(pool) {
   }
   if (totalB > 0) legend.push(["var(--bad)", "85% 预警线", ""]);
 
-  // 横幅：回收站清理、空间紧张、截断、离池残留
+  // 横幅：回收站清理、空间紧张、截断、离池残留、目录扫描过期
   const cleanupCmd = "labmon colab drive-cleanup";
   const trashActs = trashB > 0
     ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="${cleanupCmd}">复制清空命令</button></div>`
@@ -634,6 +639,12 @@ function driveOwnerCard(pool) {
     });
   } else if (trashB > 0) {
     banners.push({kind: "note", html: `回收站当前有 <b>${driveFmtBytes(trashB)}</b> 可清理。${trashActs}`});
+  }
+  if (shrinkScale < 1) {
+    banners.push({
+      kind: "note",
+      html: `最新活跃占用 <b>${driveFmtBytes(liveB)}</b>，低于上次目录扫描合计（${driveFmtBytes(scanLiveB)}），总占用条已按最新占比缩放；运行 <code>labmon colab sync --scan-drive</code> 可刷新明细。`,
+    });
   }
   if (exMembers.length) {
     const exTxt = exMembers.map(m => `<b>${esc(m.user)}</b>（${driveFmtBytes(m.bytes)}）`).join("、");
