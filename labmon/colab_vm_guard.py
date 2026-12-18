@@ -228,6 +228,13 @@ def inspect_attempt(state):
     return "ended", state["result_state"] if cleaned else delivery(state, reader)
 
 
+def _record_progress(state, action, now):
+    advancing = action == "pushing_out" and state.get("progress_action") == "pushing_ckpt"
+    if "progress_until" not in state or advancing:
+        until = min(now + 360, state["rescue_started"] + RESULT_RESCUE_S)
+        state.update(progress_action=action, progress_until=until)
+
+
 def _waiting_delivery(state, now):
     start = state.setdefault("rescue_started", now)
     return (not _delivery_failed(state) and state.get("guard_state") != "rescuing"
@@ -247,6 +254,9 @@ def decide_release(state, evidence, *, now_mono):
             state["drive_stage"] = "confirmed"
         else:
             start = state.setdefault("rescue_started", now_mono)
+            # 运行中开始的断点上传从计算结束起计时。
+            if result == "pending" and state.get("drive_stage") == "pushing_ckpt":
+                _record_progress(state, "pushing_ckpt", start)
             if result == "pending" and _waiting_delivery(state, now_mono):
                 state["guard_state"] = "active"
                 if state.get("drive_stage") not in ("pushing_ckpt", "pushing_out"):
@@ -498,10 +508,7 @@ def update_control(root, request, now):
                     state["drive_stage"] = action
                 elif _waiting_delivery(state, now):
                     state["drive_stage"] = action
-                    advancing = action == "pushing_out" and state.get("progress_action") == "pushing_ckpt"
-                    if "progress_until" not in state or advancing:
-                        until = min(now + 360, state["rescue_started"] + RESULT_RESCUE_S)
-                        state.update(progress_action=action, progress_until=until)
+                    _record_progress(state, action, now)
             else:
                 return False
         elif request.get("limit"):

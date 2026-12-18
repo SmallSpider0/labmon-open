@@ -1228,7 +1228,7 @@ class ManagedSession(MediumTest):
             self.engine._work(self.name, job)
         self.assertGreater(self.engine.retry[self.name][0], 0)
 
-    def report_delivery(self, now, rescuing=False, reason=None):
+    def report_delivery(self, now, rescuing=False, reason=None, stage="finalizing"):
         from labmon import labmon_agent
         state = G.read_guard_state(self.guard)
         reader = object.__new__(labmon_agent.EphemeralAgent)
@@ -1240,7 +1240,7 @@ class ManagedSession(MediumTest):
         guard.reconcile_guard_report_in_tx(card, G.guard_report(state, now), now=now)
         self.assertEqual(bool(card.get("sync_failed")), rescuing)
         self.assertEqual(card["guard_state"], "rescuing" if rescuing else "active")
-        self.assertEqual(card["drive_stage"], "rescuing" if rescuing else "finalizing")
+        self.assertEqual(card["drive_stage"], "rescuing" if rescuing else stage)
         if not rescuing:
             self.assertEqual(card["result_state"], "pending")
         self.assertEqual(guard.result_release_decision(card, now=now), "hold")
@@ -1429,6 +1429,20 @@ class ManagedSession(MediumTest):
         self.assertNotIn("delivery_accepted", state)
         self.assertNotIn("rescue_started", state)
         self.assertNotIn("drive_error", state)
+
+    def test_running_checkpoint_budget_starts_at_compute_end(self):
+        self.launch()
+        request = dict(self.job, drive_action="pushing_ckpt")
+        self.assertTrue(G.update_control(self.guard, request, 10))
+        self.report_delivery(100, stage="pushing_ckpt")
+        for now in (281, 459):
+            state = self.report_delivery(now, stage="pushing_ckpt")
+            self.assertEqual(state["progress_action"], "pushing_ckpt")
+            self.assertEqual(state["progress_until"], 460)
+            self.assertTrue(G.update_control(self.guard, request, now))
+        self.report_delivery(460, rescuing=True)
+        self.assertTrue(G.update_control(self.guard, request, 461))
+        self.report_delivery(461, rescuing=True)
 
     def test_output_retry_budget_and_cutoff(self):
         self.launch()
