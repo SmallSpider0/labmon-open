@@ -74,7 +74,7 @@ python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量
 3. **一个概念一处实现与能力声明**：动手前先搜唯一实现表 [`docs/concepts.md`](docs/concepts.md)，已有概念直接复用或扩展，取代旧做法时同提交删旧；新增或改写概念判定函数后全仓 `/usr/bin/grep` 清掉残余手写判断；跨模块消费上游结构（如 `_host_entry()`、`collect()`）须补真实上游构造器集成断言；涉及主机能力或新主机功能须在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力与不支持时的自然中文原因，并通过 `tests/test_caps_ratchet.py`。
 4. **测试防膨胀棘轮与巨型函数条件先拆**（#897 / #1094）：新测试文件必须继承 `tests/sizes.py` 的 `SmallTest` / `MediumTest` / `LargeTest`，新 `def test_*` 方法硬上限 **≤ 60 行**，优先表驱动 `subTest` 并复用 `tests/scenario.py`（`World`）、`tests/golden.py`、`tests/sim/` 与三个标准测试缝（`labmon/util.now()` / `fixtures.Clock`、`state.write_atomic` / `fixtures.touch_changed`、`LABMON_FAKE_DISK_FREE_GB`），且通过 `tests/test_suite_ratchet.py`（7 项指标只降不升）；仅约束 `labmon/` 下业务/逻辑函数（排除 `tests/` 夹具、静态配置/路由表与纯数据装配），向 **>200 行**且高嵌套/多职责的核心逻辑函数新增实质逻辑（新增分支/状态或改动 ≥ 20 行）时先提纯拆分提交（行为零变动）再改功能；≤ 20 行且不增嵌套的局部小修免拆，若拆分明显增加透传参数与阅读跳转（平铺流程/紧耦合状态），允许不拆并在 PR 正文写一句理由，审查不机械打 P1（完整写法见 [`docs/dev-workflow.md`「审查清单」第 5 条](docs/dev-workflow.md#审查清单18-条)）。
 5. **文档五件套**。改用户可见行为、页面交互或权限时核对 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`。改入口、部署、上手流程或顶层模块必核 `README.md`。同 PR 更新受影响文档并删旧说法，介绍页按[图文同更与删旧控长](docs/dev-workflow.md#审查清单18-条)核对。改工作流同步 `docs/workflow.html`。
-6. **全中文文案与提交**：Issue/PR 说明、文档、代码注释、页面文字与 commit message 一律使用中文（代码标识符、命令与路径保留原文）；页面提到某人用“这人”或名字，不用“他/她”。
+6. **全中文文案与提交**：Issue/PR 说明、文档、代码注释、页面文字与 commit message 一律使用中文（代码标识符、命令与路径保留原文）；页面提到某人用“这人”或名字，不用“他/她”。页面和文档按[文案规范](AGENTS.md#语言)用直白短句说清操作，省去套话、多余解释和实现细节。
 
 ---
 
