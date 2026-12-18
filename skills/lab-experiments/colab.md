@@ -65,7 +65,7 @@ labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-
 
 ## 2. 双层共享目录、4-Pass Seqlock 断点与成员本机双向取放
 
-- **Drive 双层共享目录**：共用只读层 `<pool_root>/shared/{datasets,weights,envs}/`（仅 `--allow-shared-write` 可写）；个人隔离层 `<pool_root>/users/<user>/projects/<proj>/`（含 `checkpoints/` 与 `runs/<job_id>/`，双端前缀围栏，个人单用兼容 `labmon/...`）。
+- **Drive 双层共享目录**：共用只读层 `<pool_root>/shared/{datasets,weights,envs}/`（仅 `--allow-shared-write` 可写）；个人隔离层 `<pool_root>/users/<user>/projects/<proj>/`（自动断点在 `checkpoints/<job_id>/`，重试沿用，旧根目录断点须显式取回，产物在 `runs/<job_id>/`，双端前缀围栏，个人单用兼容 `labmon/...`）。
 - **纯 Python Drive v3 同步与凭据隔离**：本机目录共享/撤权、额度与回收站清理、成员本机推拉与远端 VM 同步统一走纯 Python `labmon colab drive-login`（`~/.config/labmon/drive_oauth.json`，`0600`），仅申请 `drive` 权限；短寿命 `access_token` 经一次性环境文件入 VM 内存，懒下发 `/tmp/labmon/drive_sync.py`（不进 zipapp，≥4 MiB 走 16 MiB HTTP 308 续传）。
 - **4-Pass Seqlock 断点**：写断点前 `.seq` 置奇数，原子替换权重/日志/元数据后再置偶数并更新 `$LABMON_CKPT_DIR/.sync_token`；`push-ckpt` 写不可变 `generations/<gen_id>/` 并提交 `_manifest.json`，中途崩溃旧代完整可读。
 - **成员本机 AI 优先推拉与列表（零中转、不分发池主凭据）**：`labmon colab drive ls colab:<池主> [--project <proj>] [--path <相对子目录>]`、`labmon colab drive push colab:<池主> --project <proj> ./src [--drive projects/variant]`、`labmon colab drive fetch colab:<池主> --project <proj> --job <编号> [--attempt-id <尝试>] --dst ./results`（亦兼容 `labmon colab drive pull --local --pool colab:<池主> --src projects/<proj>/runs/<run> --dst ./results`）。

@@ -188,13 +188,15 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 池主通过 `POST /api/colab/pools/<pid>/config` 设置 `pack_policy`。新池和缺字段的旧池默认 `pool`，同池成员可共享容器和显卡。`same_user` 要求所有槽的提交者相同，`off` 限单卡单任务。省略保持原值，非法值回 400，非池主改动回 403。池列表、详情、配置响应、供给视图和总览在顶层返回该字段。只影响后续预约，不中断在跑任务，也不重置并发探测。
 
-调度按公平排位先拼符合档位的在跑 VM，再用空卡，仍有需求才申请新卡。每台最多 4 槽，追加后等所有槽确认在跑。仅单 GPU 任务可拼，任一槽缺少正显存声明和有效同类历史，或写了 `excl=gpu|host`（亦可写 `exclusive=`），均独占。来源为 Agent 的新鲜 worker 状态，GPU 利用率须低于 90%，仅刚启动、显存全空且尚无进程样本时允许缺少利用率。可用显存扣除各槽尚未实占的预留后至少为新任务显存加 1 GiB。RAM 同样扣未实占预留并留出 worker 安全余量，CPU 按核数记账。冻结、停机、重置、抢救或租约未核实时不追加。
+调度按公平排位先拼符合档位的在跑 VM，再用空卡，仍有需求才申请新卡。同卡并行受清单 `par=` 和实时余量限制，每追加一项须等全员确认在跑，32 项仅作失控保护。仅单 GPU 任务可拼，任一任务缺少正显存声明和有效同类历史，或写了 `excl=gpu|host`（亦可写 `exclusive=`），均独占。来源为 Agent 的新鲜 worker 状态，GPU 利用率须低于 90%，仅刚启动、显存全空且尚无进程样本时允许缺少利用率。可用显存扣除各任务尚未实占的预留后至少为新任务显存加 1 GiB。RAM 同样扣未实占预留并留出 worker 安全余量，CPU 按核数记账。冻结、停机、重置、抢救或租约未核实时不追加。
 
-并发上限按物理 VM 计数。热卡摘要保留单任务字段，另有 `slots`、`reserved_vram_gb`、`reserved_ram_gb`、`reserved_cpus`。空卡的槽列表为空。每槽含 `attempt_id`、`job_id`、`owner`、`state`、`started_at`、`vram_gb`、`ram_gb`、`cpus` 和 `excl`。可见任务另有 `project`、`jobs_name`、`job_name`。拼卡时按实例和尝试关联实占 `used_vram_gb` 及进度 `progress`（当前步、总步数），缺采样为 `null`。普通成员在等待队列、热卡、槽位、抢卡任务和历史中均看不到其他任务的编号、尝试和项目，也看不到池主专属的同步阶段与交付凭据。
+并发上限按物理 VM 计数。热卡摘要保留单任务字段，另有 `slots`、`reserved_vram_gb`、`reserved_ram_gb`、`reserved_cpus`。空卡的 `slots` 为空。每项含 `attempt_id`、`job_id`、`owner`、`state`、`started_at`、`vram_gb`、`ram_gb`、`cpus` 和 `excl`。可见任务另有 `project`、`jobs_name`、`job_name`。拼卡时按实例和尝试关联实占 `used_vram_gb` 及进度 `progress`（当前步、总步数），缺采样为 `null`。普通成员在等待队列、热卡、槽位、抢卡任务和历史中均看不到其他任务的编号、尝试和项目，也看不到池主专属的同步阶段与交付凭据。
 
-受管 Agent 在 `pool_lease` 保留首槽摘要，同时声明 `slot_protocol=1`，上报 `active_slots`、`active_attempt_ids` 和 `completed_slots`。仅在当前实例按此协议确认在跑槽后，才可预约同租约的追加任务并下发 `append_slot=true`。旧 Agent 保留单槽绑定与上传权限。
+同一实例以 `submitted_by` 和 `project` 分隔执行目录 `/tmp/labmon/workspaces/<用户>/<项目>/work`。同项目同用户共享代码、输入和缓存，同源 Drive 输入只拉一次，断点独立恢复。进程工作目录与 `LABMON_WORK_DIR` 指向共享区，协议 `work_dir` 仍指向 `leases/<attempt_id>/work`，存独立清单、环境、日志与退出记录。输出和断点各用本次的 `LABMON_OUT_DIR` 和 `LABMON_CKPT_DIR`。从受理到交付确认均计入引用，最后一项清理时回收共享区。保卡撤任务登记，复用前按 worker 文件锁清除旧版无署名无期限排空。释卡才整机排空，停止中的实例拒绝预约与投递。
 
-首槽和追加槽持久化 `start_pending`、完整指令和 120 秒截止。每次投递都核验主节点、实例、租约、任务、代次与权限，按独立请求编号登记在途状态，离线未发不占在途。原执行代次、追加标记和请求结果保留至释放阶段。旧单槽预约按原指令核对身份，投递结果未知时仍须等待确证。未投递、全部请求明确拒收且未受理、或 Agent 以原执行身份确认安全启动失败，均按未执行结转。首槽退出使未投递追加预约失效。启动超时或实例消失时逐槽核对，未执行者回排，手动停止、预算、到期和撤权按已存意图本地完成，接口返回实际队列状态。结果未明时禁止另起尝试。仍在线且有待撤销的 Drive 准备时，按原代次重发撤销，确认后继续执行已申请的释卡。撤销先到时，Guard 会拒绝同一尝试的迟到准备。`pool_lease_reset` 只回收目标槽，有邻槽时拒绝 `release=true`。到期后手动停止、预算重试与巡检均沿用已签发的物理租约编号和重置代次，同代参数冲突仍拒绝。
+受管 Agent 在 `pool_lease` 保留首任务摘要，同时声明 `slot_protocol=1`，上报 `active_slots`、`active_attempt_ids` 和 `completed_slots`。仅在当前实例按此协议确认在跑槽后，才可预约同租约的追加任务并下发 `append_slot=true`。旧 Agent 保留单槽绑定与上传权限。
+
+首槽和追加槽持久化 `start_pending`、完整指令和 120 秒截止。每次投递都核验主节点、实例、租约、任务、代次与权限，按独立请求编号登记在途状态，离线未发不占在途。原执行代次、追加标记和请求结果保留至释放阶段。旧单槽预约按原指令核对身份，投递结果未知时仍须等待确证。未投递、全部请求明确拒收且未受理、或 Agent 以原执行身份确认安全启动失败，均按未执行结转。首槽退出使未投递追加预约失效。启动超时或实例消失时逐槽核对，未执行者回排，手动停止、预算、到期和撤权按已存意图本地完成，接口返回实际队列状态。首槽明确拒收或安全启动失败按尝试计一次，确认运行后清零。连续三次失败触发释卡，追加槽拒收不计入。人工排空等登记前拒绝在执行结果中标为 `start_failed`、`start_safe=true`、`unexecuted=true`、`uncertain=false`。调用 `worker add` 超时仍隔离对账。结果未明时禁止另起尝试。仍在线且有待撤销的 Drive 准备时，按原代次重发撤销，确认后继续执行已申请的释卡。撤销先到时，Guard 会拒绝同一尝试的迟到准备。`pool_lease_reset` 只回收目标槽，有邻槽时拒绝 `release=true`。到期后手动停止、预算重试与巡检均沿用已签发的物理租约编号和重置代次，同代参数冲突仍拒绝。
 
 看板按实例、物理租约、尝试编号、项目和代次逐槽核验。用量按尝试核准项目，短字段 `p` 在分流前统一为 `project`。重置后，从原执行代次到当前指令代次的在途心跳、事件和用量仍可上传，仅最新指令代次可确认清理。手动停止与预算止损回执核对原派发身份和当前停止意图，按实际接收时间处理。释放期间首槽清理会原子移交停机目标并作废旧指令。即使末槽清理先到，停机仍以使整机空闲的槽为准，该身份只供停机核验。末槽已清理时，同租约紧邻下一代可凭清理和交付证据升级为释卡。Agent 在删除目录前持锁复核同一身份。切主时检查整卡和各槽，含启动未明的隔离槽。冻结期间禁止新启动和运行确认，持久化终态与原代安全失败证据后才确认上传游标。解冻后由心跳或巡检按原尝试结转。若冻结期间确认停机，立即按已存证据结转。确认 `cleaned` 后立即撤权，同次响应按剩余槽更新白名单、暂停、权重、历史、依赖和探针，保留邻槽的估时、进度来源、校验标记和原采样时间。末槽退出后下发空白名单，未拼卡的实例沿用单项目绑定。
 
@@ -306,14 +308,15 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
 ### Colab 池全自动三段 Drive 同步、行尾提示与本人交付投影
 
 - **行尾同步提示与 `queue_add` 返回**：Colab 池队列行尾（`#` 注释，复用 `worker.pure.job_body` 边界）新增 `drive=<相对子目录>`、`drive=none` 与 `pull=none`：
-  - 未指定且供给端具备自动同步（`drive_sync_ready=true`）且本人目录已共享：自动预拉 `<本人目录>/projects/<project_id>/`、运行中按 `.sync_token` 自动增量回传断点、结束后自动回传产物与完整日志（确认项目目录不存在时按空输入启动）；
+  - 池主未关闭同步且任务未指定目录，供给端具备自动同步（`drive_sync_ready=true`）且本人目录已共享：自动预拉 `<本人目录>/projects/<project_id>/`、运行中按 `.sync_token` 自动增量回传断点、结束后自动回传产物与完整日志（确认项目目录不存在时按空输入启动）；
+  - 在默认项目目录或 `drive=` 指定目录下，自动同步只从 `checkpoints/<job_id>/` 恢复、增量写入和清理断点。同一任务重试沿用该分区，新任务即使同名也使用新分区。旧 `checkpoints/` 根下的断点保留供显式取回，自动同步不读取或迁移。
   - `pull=none`：跳过开跑前输入与历史断点拉取，保留断点与最终回传；
   - `drive=none`：优先级最高，完全关闭本次三段同步与交付等待；
   - `drive=<相对子目录>`：相对于本人个人目录，严格拦截空值、重复键、绝对路径、远端前缀、反斜杠、`..`/`.` 段、重复分隔符与非法 `pull` 值（回 400）；
   - `POST /api/queue/add` 对 Colab 池新增返回 `job_ids`（任务名到数字 `job_id` 映射）；冷启与热卡复用统一注入共享下载缓存 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`。
 - **心跳协议与排队/热卡状态**：
-  - `POST /api/colab/provider/heartbeat` 扩展 `sync_protocol`（`0|1`）、`drive_sync_ready`（仅 `sync_protocol=1`、`drive_share_ready=true`、`drive_scope_level="full"` 且供给端明确就绪时为 `true`）、`owner_folder_id` 与 `sync_receipts[]`，响应返回 `sync_assignments[]`；`effective_require_drive_sync` 在共享就绪、自动同步就绪或配置 `require_drive_sync=true` 时生效。
-  - 热卡准备取消、失败或启动明确拒收后，卡进入 `reconcile_hold`。心跳下发 `drive_stage="cancel_prepare"`，不含文件计划，撤权后仍可清理。供给端确认 VM 已撤销预约后回报 `state="prepare_cancelled"`。实例、启动操作、租约、代次、任务与尝试全部匹配后，已申请释卡的直接转入 `releasing`，其余恢复 `warm_idle`。断连期间下一单不计准备时间。
+  - `POST /api/colab/provider/heartbeat` 扩展 `sync_protocol`（`0|1`）、`drive_sync_ready`（仅 `sync_protocol=1`、`drive_share_ready=true`、`drive_scope_level="full"` 且供给端明确就绪时为 `true`）、`owner_folder_id` 与 `sync_receipts[]`，响应返回 `sync_assignments[]`；`effective_require_drive_sync` 优先采用池主显式配置，未配置时按共享或同步能力判断。显式关闭后新任务默认不自动同步，明确指定 Drive 输入的任务与已签交付仍按各自计划执行。
+  - 热卡首槽准备取消、失败或启动明确拒收后，卡进入 `reconcile_hold`。追加槽仅撤销自身准备。心跳下发 `drive_stage="cancel_prepare"`，不含文件计划，撤权后仍可清理。供给端确认 VM 已撤销预约后回报 `state="prepare_cancelled"`。实例、启动操作、租约、代次、任务与尝试全部匹配后，首槽已申请释卡或达到三次失败阈值的转入 `releasing`，其余首槽恢复 `warm_idle`。断连期间下一单不计准备时间。
   - 可见排队预览行可带 `drive_stage="preparing"` 与 `drive_block_reason`（`invalid_drive`、`drive_auth_upgrade_required`、`drive_binding_pending`、`drive_not_ready`）；他人匿名行剥离上述明细。
 - **本人交付投影（`drive_result`）与 `waits.py` 交付等待**：
   - 队列列表行（`GET /api/queue/ls`）、按查看者裁剪的总览 `hosts[].done` 与 `ephemeral_ended[].done`、项目快照 `jobs[]`、`/api/wait` `jobs[]` 与 `GET /api/colab/pools/<pool_id>/result` 共用同一 `drive_result` 结构：

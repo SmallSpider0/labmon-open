@@ -45,6 +45,23 @@ def dispatch_block_reason(grab: Mapping[str, Any], health: ProviderHealth) -> st
     return None if health.online else "stale"
 
 
+def _vm_stopping(card, rec=None):
+    """预约、追加与实际投递共用停止门禁，迟到的旧实例心跳不影响新实例。"""
+    if (card.get("state") in ("draining_release", "releasing") or card.get("guard_state") in ("releasing", "fallback")
+            or any(card.get(k) for k in ("reset_release", "release_claimed", "agent_drained", "release_reason"))):
+        return True
+    if rec is None and card.get("instance_id") and card.get("host_id"):
+        from .. import ephemeral as EP
+        from ..state import load_json
+        rec = load_json(EP._file(card["host_id"]), None)
+    if not rec or rec.get("instance_id") != card.get("instance_id"):
+        return False
+    pl = rec.get("pool_lease") or {}
+    # 旧 Agent 未传 drained 时，临时机为历史收尾兼容默认记真，不能据此阻止全新实例启动。
+    return (any(rec.get(k) for k in ("want_stop", "closing", "release_pending")) or bool(pl and rec.get("drained"))
+            or pl.get("warm_state") == "releasing" or bool(pl.get("drained") or pl.get("release_claimed")))
+
+
 def supply_blocked(pid: str, now: float) -> bool:
     from .. import agent
     return not agent.provider_online(pid, t=now)

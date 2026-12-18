@@ -852,6 +852,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 os.remove(rcf)
             job = dict(job, attempt=att) if att else job
             sd, cd = _Q.scratch_dir(q["project"], job["name"]), _Q.cache_dir(q["project"])
+            # 受管同卡任务仅共享执行目录。登记、退出证据、日志和临时文件始终归属本次尝试。
+            cwd = q["root"]
+            queue_env = self.qenv(q) if att_id and "env" in q else {}
+            if queue_env.get("LABMON_COLAB_POOL") and queue_env.get("LABMON_WORK_DIR"):
+                cwd = queue_env["LABMON_WORK_DIR"]
+                sd = os.path.join(q["root"], ".scratch")
+                cd = os.path.join(cwd, ".cache")
             env = dict(os.environ, PYTHONUNBUFFERED="1", QUEUE_ROOT=q["root"], LABMON_SCRATCH=sd, LABMON_CACHE=cd)
             mq = getattr(self, "_mem_quota_gb", None)
             if mq is None:
@@ -859,7 +866,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             hw = _M.hw_env_info(gpus if job["ngpu"] > 0 else (), self.info, mem_quota_gb=mq)
             _P.apply_task_env(
                 env,
-                q["root"],
+                cwd,
                 self.shared_root(),
                 case_insensitive=_OS.is_windows(),
                 gpu_type=hw["gpu_type"],
@@ -922,7 +929,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                 marker.write(att_id)
                         try:
                             pr = subprocess.Popen(args,
-                                                  cwd=q["root"], env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                                  cwd=cwd, env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                                   **popen_kw)
                         except OSError as e:
                             if intent:

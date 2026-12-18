@@ -28,6 +28,7 @@ import os
 import plistlib
 import random
 import re
+import shlex
 import shutil
 import signal
 import ssl
@@ -2104,6 +2105,17 @@ def _pgrp_gone(pgid: int) -> bool:
         return False
 
 
+def project_work_dir(owner, project, leases_root="/tmp/labmon/leases"):
+    """只接受两个独立的受信标识。创建与末次回收均拒绝符号链接改道。"""
+    if not all(isinstance(key, str) and HOST_ID_RE.fullmatch(key) for key in (owner, project)):
+        raise ValueError("项目工作区身份非法")
+    root = os.path.dirname(os.path.realpath(leases_root))
+    path = os.path.join(root, "workspaces", owner, project, "work")
+    if os.path.realpath(path) != path:
+        raise ValueError("项目工作区不能经符号链接改道")
+    return path
+
+
 def _slot_worker():
     """看门狗从已解包目录导入，仓库内使用同一份 worker。"""
     if __package__:
@@ -2562,6 +2574,13 @@ class EphemeralAgent(LabmonAgent):
                     "is_cpu_only": cpu_init,
                     "require_drive_sync": req_sync,
                 }
+                owner = os.environ.pop("LABMON_WORKSPACE_OWNER", "")
+                if owner and init_ldir:
+                    slot = self._active_slots[init_aid]
+                    slot["submitted_by"] = owner
+                    self._lease_env["LABMON_LEASE_ID"] = init_lid
+                    self._lease_env["LABMON_LEASE_GEN"] = str(self._lease_gen)
+                    self._lease_env["LABMON_WORK_DIR"] = self._prepare_workspace(slot, cold=True)
                 self._last_lease_identity = {
                     "lease_id": init_lid,
                     "attempt_id": init_aid,
@@ -2777,6 +2796,13 @@ class EphemeralAgent(LabmonAgent):
                     state = failed if op == "pool_lease_start" else "reset_blocked"
                     slot.update(stage=state, warm_state=state, reset_error=str(e), start_safe=not is_uncertain)
                     if state == "start_failed":
+                        try:
+                            self._drop_workspace(aid)
+                        except (OSError, ValueError) as err:
+                            self._lease_reset_error = str(err)
+                            self._warm_state = self._lease_stage = "reset_blocked"
+                            slot.update(stage="reset_blocked", warm_state="reset_blocked", reset_error=str(err))
+                            continue
                         self._last_lease_identity = self._active_slots.pop(aid)
                         if self._active_slots:
                             self._completed_slots[aid] = self._slot_report(slot)
@@ -2817,9 +2843,12 @@ class EphemeralAgent(LabmonAgent):
     def _slot_ack_state(self, aid):
         """重试和同步等待均返回本槽完成时的状态，避免把后来整机空闲误报给早先清理的槽。"""
         slot = self._completed_slots.get(aid) or self._active_slots.get(aid) or {}
-        return dict(stage=slot.get("stage", self._lease_stage or "accepted"),
-                    warm_state=slot.get("warm_state", self._warm_state),
-                    start_safe=slot.get("start_safe", self._start_safe))
+        result = dict(stage=slot.get("stage", self._lease_stage or "accepted"),
+                      warm_state=slot.get("warm_state", self._warm_state),
+                      start_safe=slot.get("start_safe", self._start_safe))
+        if result["stage"] in ("start_failed", "start_uncertain"):
+            result.update(unexecuted=result["start_safe"], uncertain=not result["start_safe"])
+        return result
 
     def _enqueue_pool_op(self, op: str, p: dict) -> dict:
         """通信线程快速校验并入队池租约操作，立即返回 ACK（校验 instance_id、完整身份、严格单调代次、语义幂等键与空租约 reset 拦截，#1171 / P1-B）。"""
@@ -2836,7 +2865,7 @@ class EphemeralAgent(LabmonAgent):
             return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "invalid_params"}, "error": "%s 缺少合法 lease_id 或 attempt_id" % op}
         done_ev = threading.Event() if p.get("sync_wait") else None
         op_key = (op, lid, aid, gen)
-        op_sig = (bool(p.get("release")), str(p.get("project") or "").strip(), str(p.get("job_name") or "").strip())
+        op_sig = (bool(p.get("release")), p.get("submitted_by"), str(p.get("project") or "").strip(), str(p.get("job_name") or "").strip())
         with self._lease_cv:
             cur = self._active_slots.get(aid)
             last_key, last_sig = self._slot_ops.get(aid, (None, None))
@@ -2873,6 +2902,11 @@ class EphemeralAgent(LabmonAgent):
                 proj = str(p.get("project") or "").strip()
                 jname = str(p.get("job_name") or "").strip()
                 line = str(p.get("line") or p.get("cmd") or "").strip()
+                if self._pool_stopping():
+                    return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "releasing"}, "error": "实例正在释放"}
+                owner = p.get("submitted_by")
+                if owner is not None and not (isinstance(owner, str) and HOST_ID_RE.fullmatch(owner)):
+                    return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "invalid_params"}, "error": "提交者身份非法"}
                 if not (proj and HOST_ID_RE.fullmatch(proj) and jname and line):
                     return {"ok": False, "rc": 2, "data": {"unexecuted": True, "reason": "invalid_params"}, "error": "pool_lease_start 缺少合法 project/job_name/line"}
                 if self._active_slots:
@@ -2888,7 +2922,7 @@ class EphemeralAgent(LabmonAgent):
                     self._warm_state = "starting"
                 self._start_safe = True
                 self._active_slots[aid] = dict(lease_id=lid, attempt_id=aid, lease_gen=gen, project=proj,
-                                               job_name=jname, stage="accepted", warm_state="starting",
+                                               job_name=jname, submitted_by=owner, stage="accepted", warm_state="starting",
                                                work_dir=os.path.join(self._safe_lease_dir(aid), "work"),
                                                lease_dir=self._safe_lease_dir(aid), ckpt_dir=os.path.join(self._safe_lease_dir(aid), "ckpt"),
                                                sync_mode=p.get("sync_mode"), require_drive_sync=bool(p.get("require_drive_sync")))
@@ -2984,12 +3018,56 @@ class EphemeralAgent(LabmonAgent):
                     raise
         return removed
 
+    def _prepare_workspace(self, slot, *, cold=False):
+        """Drive 只发布到尝试根。首次启动移交输入，后来者复用，清单和环境留在原队列。"""
+        queue = slot["work_dir"]
+        owner = slot.get("submitted_by")
+        if not owner:
+            return queue
+        if os.path.realpath(queue) != os.path.join(self._safe_lease_dir(slot["attempt_id"]), "work"):
+            raise ValueError("输入目录不能经符号链接改道")
+        workspace = project_work_dir(owner, slot["project"], self.leases_root)
+        if os.path.isdir(workspace):
+            return workspace
+        marker = os.path.join(slot["lease_dir"], "input.json")
+        if os.path.isfile(marker):
+            with open(marker, encoding="utf-8") as stream:
+                if json.load(stream).get("shared"):
+                    raise RuntimeError("准备期间原项目已退出，需重新拉取输入")
+        os.makedirs(os.path.dirname(workspace), mode=0o700, exist_ok=True)
+        if not os.path.isdir(queue):
+            os.mkdir(workspace, mode=0o700)
+            return workspace
+        os.rename(queue, workspace)
+        os.mkdir(queue, mode=0o700)
+        if cold:
+            jobs = slot["jobs_name"]
+            for rel in (jobs, re.sub(r"\.txt$", ".env", jobs)):
+                src = os.path.join(workspace, rel)
+                dst = os.path.join(queue, rel)
+                if os.path.isfile(src):
+                    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+                    os.rename(src, dst)
+        return workspace
+
+    def _drop_workspace(self, aid):
+        """调用方持有租约锁。已受理、启动中、运行中和待交付的同项目任务都持有引用。"""
+        slot = self._active_slots.get(aid) or {}
+        owner, project = slot.get("submitted_by"), slot.get("project")
+        if not owner or any(key != aid and other.get("submitted_by") == owner and other["project"] == project
+                            for key, other in self._active_slots.items()):
+            return
+        workspace = project_work_dir(owner, project, self.leases_root)
+        if os.path.isdir(workspace):
+            shutil.rmtree(workspace)
+
     def _cleanup_lease_dir(self, ldir: str, work_dir: Optional[str] = None, *, expected=None) -> Tuple[bool, str]:
         """严格清理租约目录并核对目录与工作目录均已移除（P2-B）。"""
         if ldir and os.path.exists(ldir):
             try:
+                self._drop_workspace(os.path.basename(ldir))
                 shutil.rmtree(ldir)
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 return False, "清理租约目录失败（%s）：%s" % (ldir, e)
             if os.path.exists(ldir):
                 return False, "租约目录清理后仍存在（%s）" % ldir
@@ -3052,12 +3130,43 @@ class EphemeralAgent(LabmonAgent):
                 raise RuntimeError("租约清单行格式非法（须为 任务名|命令）：%r" % (cand_line[:80],))
         return cand_line
 
+    def _pool_stopping(self):
+        return (self._remote_stop.is_set() or self._stop.is_set() or self._closing or self._drained
+                or self._release_waiting or self._want_unassign or self._warm_state == "releasing")
+
+    def _clear_pool_drain(self):
+        """只撤旧版保卡收尾写出的无署名、无期限整机排空。与 worker 的读改写互斥。"""
+        common, _ = _slot_worker()
+        path = os.path.join(self._host_dir(), "overrides.json")
+        if not os.path.isdir(self._host_dir()):
+            return
+        with common.flock(path, required=True):
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    rows = json.load(stream)
+            except FileNotFoundError:
+                return
+            keep = [o for o in rows if o["kind"] != "drain" or o.get("by") or o.get("target") or o.get("until")]
+            if len(keep) != len(rows):
+                _write_atomic(path, json.dumps(keep, ensure_ascii=False))
+            if any(o["kind"] == "drain" and (not o.get("until") or o["until"] > self._clock()) for o in keep):
+                raise RuntimeError("主机仍在排空，禁止接单")
+
     def _register_lease_queue(self, aid, wpath, work_dir, jobs_name, proj, w_env):
-        return subprocess.run(
-            [self.python_bin, wpath, "add", work_dir, jobs_name, "--project", proj, "--host", self.host_id],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=w_env, timeout=25, shell=False, **_no_window_kwargs(),
-        )
+        if self._pool_stopping():
+            raise RuntimeError("实例正在释放，禁止登记")
+        if len(self._active_slots) == 1:
+            self._clear_pool_drain()
+        try:
+            return subprocess.run(
+                [self.python_bin, wpath, "add", work_dir, jobs_name, "--project", proj, "--host", self.host_id],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=w_env, timeout=25, shell=False, **_no_window_kwargs(),
+            )
+        except Exception as exc:  # noqa: BLE001 — 只有实际调用 add 后才可能已登记。
+            setattr(exc, "uncertain", True)
+            self._clear_lease_queue_regs(work_dir)
+            raise
 
     def _run_pool_lease_start(self, p: dict) -> None:
         """在独立目录 /tmp/labmon/leases/<attempt_id>/ 物化单任务清单并交容器原生 labmon/worker/ 执行。"""
@@ -3074,6 +3183,7 @@ class EphemeralAgent(LabmonAgent):
         os.makedirs(self.leases_root, mode=0o700, exist_ok=True)
         lease_dir = self._safe_lease_dir(aid)
         work_dir = os.path.join(lease_dir, "work")
+        workspace = self._prepare_workspace(self._active_slots[aid])
         out_dir = os.path.join(lease_dir, "out")
         ckpt_dir = os.path.join(lease_dir, "ckpt")
         # 将 QUEUE_STATE / QUEUE_LOGS 放于受控 work_dir 下（.state / .logs），严格满足 op_job_log 目录围栏（P1-12）
@@ -3091,7 +3201,7 @@ class EphemeralAgent(LabmonAgent):
             "QUEUE_LOGS=%s" % log_dir,
             "LABMON_COLAB_POOL=%s" % pool_id,
             "LABMON_HIGH_MEM=%s" % ("1" if hm_flag else "0"),
-            "LABMON_WORK_DIR=%s" % work_dir,
+            "LABMON_WORK_DIR=%s" % workspace,
             "LABMON_OUT_DIR=%s" % out_dir,
             "LABMON_CKPT_DIR=%s" % ckpt_dir,
             "LABMON_LEASE_ID=%s" % lid,
@@ -3113,34 +3223,25 @@ class EphemeralAgent(LabmonAgent):
         lease_env = {
             "LABMON_COLAB_POOL": pool_id,
             "LABMON_HIGH_MEM": "1" if hm_flag else "0",
-            "LABMON_WORK_DIR": work_dir,
+            "LABMON_WORK_DIR": workspace,
             "LABMON_OUT_DIR": out_dir,
             "LABMON_CKPT_DIR": ckpt_dir,
             "LABMON_LEASE_ID": lid,
             "LABMON_ATTEMPT_ID": aid,
+            "LABMON_LEASE_GEN": str(gen),
         }
         if not p.get("append_slot"):
             self._lease_env = lease_env
             # 单槽热启动沿用首单兜底。追加槽等看板下发完整策略，避免先于暂停和权重放行。
             self._init_single_lease_sched(proj)
         self._clear_lease_queue_regs(work_dir)
-        if not p.get("append_slot"):
-            try:
-                self._op_clear_overrides({"worker_home": self.worker_home})
-            except Exception:  # noqa: BLE001
-                pass
 
         wpath = os.path.join(self.worker_home, "labmon_worker.py")
         if not os.path.isfile(wpath):
             raise RuntimeError("缺少原生 labmon_worker.py（%s），无法启动租约任务" % wpath)
         w_env = self._build_worker_env()
         w_env.update(lease_env)
-        try:
-            r_add = self._register_lease_queue(aid, wpath, work_dir, jobs_name, proj, w_env)
-        except Exception as add_exc:  # noqa: BLE001 — P0-E：add 超时或异常无法证明未登记/未执行，必须隔离
-            self._clear_lease_queue_regs(work_dir)
-            setattr(add_exc, "uncertain", True)
-            raise
+        r_add = self._register_lease_queue(aid, wpath, work_dir, jobs_name, proj, w_env)
         if r_add.returncode != 0:
             self._clear_lease_queue_regs(work_dir)
             raise RuntimeError("登记租约清单失败：%s" % (r_add.stderr or r_add.stdout).strip())
@@ -3173,7 +3274,7 @@ class EphemeralAgent(LabmonAgent):
                 return
             self._gpu_used |= not is_cpu
             self._active_slots[aid] = {
-                "env": lease_env,
+                "env": lease_env, "submitted_by": p.get("submitted_by"),
                 "stage": "running",
                 "lease_id": lid,
                 "attempt_id": aid,
@@ -3235,13 +3336,13 @@ class EphemeralAgent(LabmonAgent):
         return True
 
     def _stop_slot_compute(self, p, al, aid, shared):
-        """共享时只撤本槽登记，末槽先整机排空。两者均从退出证据决定能否交付。"""
+        """保卡只撤目标登记，真正释卡才整机排空。两者均核对退出和结转证据。"""
         try:
             withdrawn = self._withdraw_slot(al["work_dir"], al.get("withdrawn_at"))
             with self._lease_cv:
                 if aid in self._active_slots:
                     self._active_slots[aid]["withdrawn_at"] = withdrawn
-            if not shared:
+            if not shared and p.get("release"):
                 result = self._op_override({"action": "add", "kind": "drain", "worker_home": self.worker_home})
                 if isinstance(result, dict) and result.get("ok") is False:
                     return False, "下发 drain 失败：%s" % (result.get("error") or result.get("out") or "")
@@ -3294,7 +3395,7 @@ class EphemeralAgent(LabmonAgent):
             time.sleep(0.1)
 
     def _run_pool_lease_reset(self, p: dict) -> None:
-        """热卡重置：带代次 drain 确认 + 目标进程组退出与结转 → 强制断点同步收敛 → 严格显存归零 → 核对目录清理 → 报 warm_idle 或释放（P0-D/P1-A/P1-E/P2-B）。"""
+        """按代次撤登记，确认进程退出、结转与交付。末任务复核显存后保卡或释放。"""
         lid = str(p.get("lease_id") or "").strip()
         aid = str(p.get("attempt_id") or "").strip()
         gen = int(p.get("gen") or self._lease_gen)
@@ -3337,11 +3438,11 @@ class EphemeralAgent(LabmonAgent):
         vram_ok, vram_err = (True, "") if (skip_gpu or not proc_ok or not sync_ok) else self._vram_check_fn()
 
         self._clear_lease_queue_regs(al.get("work_dir"))
-        if not shared:
+        if not shared and not p.get("release") and not self._pool_stopping() and proc_ok and sync_ok:
             try:
-                self._op_clear_overrides({"worker_home": self.worker_home})
-            except Exception:  # noqa: BLE001
-                pass
+                self._clear_pool_drain()
+            except (OSError, ValueError, RuntimeError) as exc:
+                proc_ok, proc_err = False, "无法撤销旧排空指令：%s" % exc
         # 先让本槽以 exited 身份送完尾记录，再允许看门狗删目录、看板按 cleaned 撤权。
         if proc_ok and sync_ok and not self._flush_pending_tails(budget_s=15.0, include_log=False, shared=shared):
             if shared:
@@ -3776,6 +3877,12 @@ class EphemeralAgent(LabmonAgent):
                 base_txt = old_env if auto_mark in old_env else (auto_mark + "\n" + old_env)
                 env_body, _, _ = wp.rewrite_queue_env(base_txt, st_dir, log_dir)
                 _write_atomic(ep, env_body)
+        # 冷启动清单也固化独立环境，worker 重启时不能继承后来者的尝试身份。
+        if self.colab_pool and (self._active_lease or {}).get("submitted_by"):
+            with open(ep, encoding="utf-8") as stream:
+                body = stream.read()
+            values = ["%s=%s" % (key, shlex.quote(value)) for key, value in self._lease_env.items()]
+            _write_atomic(ep, body.rstrip() + "\n" + "\n".join(values) + "\n")
         return root, rel
 
     def start_local_worker(self) -> None:

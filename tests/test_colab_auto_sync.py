@@ -174,7 +174,7 @@ class DriveFlow(MediumTest):
         ckpt = self.tmp / "ckpt"
         (ckpt / ".seq").write_text("2", encoding="utf-8")
         (ckpt / "weights").write_bytes(b"123")
-        cfg = dict(self.cfg, ckpt_remote_spec="projects/p/checkpoints", ckpt_src_dir=str(ckpt))
+        cfg = dict(self.cfg, ckpt_remote_spec=DS.remote_ckpt_dir("projects/p", self.cfg["job_id"]), ckpt_src_dir=str(ckpt))
         for token in ("one", "two"):
             (ckpt / ".sync_token").write_text(token, encoding="utf-8")
             (ckpt / "meta").write_text(token, encoding="utf-8")
@@ -216,7 +216,7 @@ class DriveFlow(MediumTest):
             root.mkdir(exist_ok=True)
             (root / "data").write_bytes(name.encode())
             (root / ".sync_token").write_bytes(name.encode())
-        cfg = dict(self.cfg, ckpt_src_dir=str(self.tmp / "ckpt"), ckpt_remote_spec="run/checkpoints")
+        cfg = dict(self.cfg, ckpt_src_dir=str(self.tmp / "ckpt"), ckpt_remote_spec=DS.remote_ckpt_dir("run", self.cfg["job_id"]))
         DS.action_push_ckpt(self.client, cfg)
         other = dict(cfg, ckpt_src_dir=str(self.tmp / "other"), attempt_id="other")
         with self.assertRaises(DS.DriveSyncError) as err:
@@ -514,6 +514,55 @@ class PoolFlow(MediumTest):
         self.assertEqual(self.result_state(job), "not_started")
         self.reserve("clone")
         self.assertEqual(self.exchange()[0]["previous_gen"], job["previous_gen"])
+
+    def test_three_prepared_refusals_release_only_after_cancel(self):
+        calls = []
+
+        def refuse(host, op, payload):
+            calls.append(payload["attempt_id"])
+            return dict(ok=False, rc=2, data=dict(unexecuted=True))
+
+        for count in range(1, 4):
+            res, job = self.prepared()
+            result = leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now, dispatch_fn=refuse)
+            self.assertTrue(result["rolled_back"])
+            self.assertEqual(self.result_state(job), "not_started")
+            leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now, dispatch_fn=refuse)
+            cancel, = self.exchange()
+            self.assertEqual(cancel["attempt_id"], job["attempt_id"])
+            self.assertEqual(cancel["drive_stage"], "cancel_prepare")
+            card = self.saved_card()
+            self.assertEqual(card["state"], "reconcile_hold")
+            self.assertEqual(card.get("start_fail_count"), count)
+            self.assertNotIn("stop_op_id", card)
+            self.assertEqual(bool(card.get("release_after_cancel")), count == 3)
+            ack = dict(cancel, state="prepare_cancelled")
+            self.assertEqual(self.exchange(dict(ack, attempt_id="old")), [cancel])
+            self.assertFalse(self.exchange(ack))
+            self.assertFalse(self.exchange(ack))
+            self.assertEqual(self.saved_card()["state"], "warm_idle" if count < 3 else "releasing")
+            self.now += 1
+        self.assertIn("连续 3 次", self.saved_card()["release_reason"])
+        self.assertTrue(self.saved_card()["stop_op_id"])
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.dispatch_pool_lease_start(self.pid, self.name, self.ids["train"], t=self.now, dispatch_fn=refuse)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(set(calls)), 3)
+        self.name = "card-2"
+        _register_online_pool_card(self.name, "inst-2", now=self.now)
+        self.transaction(lambda conn, grab, card: card.update(vm_launch_op_id="launch-2"))
+        res = CLP.dispatch_pool_lease_start(self.pid, self.name, self.ids["train"], t=self.now, dispatch_fn=refuse)
+        self.assertEqual(res["reason"], "preparing")
+        job, = self.exchange()
+        self.assertEqual(job["job_id"], self.ids["train"])
+        self.assertEqual(job["instance_id"], "inst-2")
+        self.assertNotIn(job["attempt_id"], calls)
+        self.exchange(dict(job, state="ready", cwd_rel="."))
+        card = self.saved_card()
+        reservation = dict(card, gen=job["lease_gen"], payload=card["start_op_payload"])
+        started = leases._dispatch_reserved_pool_lease_start(self.pid, reservation, self.now,
+            dispatch_fn=lambda *_: dict(ok=True, data=dict(warm_state="busy", stage="running")))
+        self.assertTrue(started["confirmed_running"])
 
     def test_invalid_input_reuse(self):
         self.reserve()
@@ -1081,6 +1130,25 @@ class ManagedSession(MediumTest):
         G.publish_guard_state(self.guard, state)
         self.host.state.note_managed_session(self.name, dict(launch_op_id="launch", instance_id="vm"))
 
+    def test_third_prepare_reuses_project_input_and_checks_max_generation(self):
+        self.launch()
+        first = G.read_guard_state(self.guard)
+        first.update(workspace_protocol=1, guard_state="active", board_seen=1, guard_version=1,
+                     host_id="host", worker_home="worker")
+        second = dict(first, attempt_id="att-2", lease_gen=2)
+        first["slot_states"] = {"att-1": dict(first), "att-2": second}
+        G.publish_guard_state(self.guard, first)
+        self.job.update(previous_gen=2, attempt_id="att-3", append_slot=True, lease_gen=3, drive_stage="preparing")
+        with patch.object(DS, "action_pull", wraps=DS.action_pull) as pull:
+            self.step()
+        self.assertEqual(pull.call_args.args[1]["remote_spec"], "")
+        receipt, = self.engine.receipts()
+        self.assertEqual(receipt["cwd_rel"], "src")
+        self.assertTrue((self.root/"leases/att-3/ckpt").is_dir())
+        self.assertFalse((self.root/"leases/att-3/work/src").exists())
+        with self.assertRaises(DS.DriveSyncError):
+            DS._check_prepare_identity(dict(self.job, run_id="vm", previous_gen=1))
+
     def end(self, rc):
         from labmon import labmon_agent
         logs = self.lease / "work/.logs"
@@ -1233,6 +1301,91 @@ class ManagedSession(MediumTest):
         self.assertEqual((self.ckpt / "data").read_bytes(), b"123")
         self.step()
         self.assertEqual(self.actions, ["prepare", "push_ckpt", "prepare"])
+
+    def test_mismatched_checkpoint_partition(self):
+        def wrong_job(action, cfg, **kwargs):
+            cfg["ckpt_remote_spec"] = DS.remote_ckpt_dir(cfg["remote_spec"], cfg["job_id"]+1)
+            return self.remote(action, cfg, **kwargs)
+
+        with patch.object(CD, "run_remote_drive_action", wrong_job), self.assertRaises(DS.DriveSyncError) as err:
+            self.step()
+        self.assertEqual(err.exception.kind, "fence")
+        self.assertFalse((self.root/"leases").exists())
+
+    def test_auto_purge_preserves_legacy_direct_weights(self):
+        self.job["job_id"] = 18
+        slot = self.drive.add_folder(self.drive.add_folder(self.folder, "checkpoints"), "18")
+        self.drive.add_file(slot, "weights", b"old")
+        self.launch()
+        (self.ckpt/".sync_token").write_bytes(b"new")
+        (self.ckpt/".purge_remote").touch()
+        self.step()
+        self.assertFalse((self.ckpt/".purge_remote").exists())
+        self.assertEqual([f["data"] for f in self.drive.children_named(slot, "weights")], [b"old"])
+
+    def test_unpartitioned_checkpoint_requires_explicit_pull(self):
+        legacy = self.root/"legacy"
+        legacy.mkdir()
+        (legacy/"weights").write_bytes(b"old")
+        (legacy/".sync_token").write_bytes(b"legacy")
+        client = DS.DriveV3Client("tok-valid-1", self.home, opener=self.provider._opener, strict_paths=True)
+        spec = "projects/proj/checkpoints"
+        DS.action_push_ckpt(client, dict(ckpt_remote_spec=spec, ckpt_src_dir=str(legacy)))
+        self.launch()
+        self.assertFalse((self.ckpt/"weights").exists())
+        (self.ckpt/"weights").write_bytes(b"new")
+        (self.ckpt/".sync_token").write_bytes(b"new")
+        self.step()
+        restored = self.root/"manual"
+        DS.action_pull(client, dict(ckpt_remote_spec=spec, ckpt_dest_dir=str(restored)))
+        self.assertEqual((restored/"weights").read_bytes(), b"old")
+
+    def test_parallel_checkpoint_delivery_and_retry(self):
+        self.launch()
+        first = G.read_guard_state(self.guard)
+        first.update(workspace_protocol=1, guard_state="active", board_seen=1, guard_version=1,
+                     host_id="host", worker_home="worker")
+        G.publish_guard_state(self.guard, first)
+        a = self.job
+        b = dict(a, job_id=18, attempt_id="att-b", previous_gen=1, append_slot=True, lease_gen=2, drive_stage="preparing")
+
+        def transfer(job, action):
+            current = dict(job, deadline=time.monotonic()+60)
+            self.engine.current[self.name] = current
+            return self.engine._transfer(current, action)
+
+        def push(job, data):
+            ckpt = self.root/"leases"/job["attempt_id"]/"ckpt"
+            (ckpt/"weights").write_bytes(data)
+            (ckpt/".sync_token").write_bytes(data)
+            self.assertEqual(transfer(job, "push_ckpt")["token"], data.decode())
+
+        push(a, b"a1")
+        self.job = b
+        self.step()
+        lease_b = self.root/"leases"/b["attempt_id"]
+        self.assertFalse((lease_b/"work/src").exists())
+        self.assertFalse((lease_b/"ckpt/weights").exists())
+        b["drive_stage"] = "running"
+        slots = {a["attempt_id"]: dict(first), b["attempt_id"]: dict(b, sync_mode="auto", compute_state="running")}
+        G.publish_guard_state(self.guard, dict(first, slot_states=slots))
+        push(b, b"b1")
+        (self.ckpt/".purge_remote").touch()
+        push(a, b"a2")
+        self.assertFalse((self.ckpt/".purge_remote").exists())
+        push(b, b"b2")
+        for job in (a, b):
+            lease = self.root/"leases"/job["attempt_id"]
+            (lease/"work/.logs").mkdir()
+            (lease/"work/.logs/train.log").write_bytes(b"done")
+            slots[job["attempt_id"]]["compute_state"] = "ended"
+            G.publish_guard_state(self.guard, dict(first, slot_states=slots))
+            self.assertTrue(transfer(job, "push_out")["final_ok"])
+        for job, data in ((b, b"b2"), (a, b"a2")):
+            retry = dict(a, job_id=job["job_id"], instance_id="new", attempt_id=job["attempt_id"]+"-retry",
+                         drive_stage="preparing")
+            self.assertEqual(transfer(retry, "prepare")["token"], data.decode())
+            self.assertEqual((self.root/"leases"/retry["attempt_id"]/"ckpt/weights").read_bytes(), data)
 
     def test_idle_fleet_does_not_scan(self):
         self.launch()

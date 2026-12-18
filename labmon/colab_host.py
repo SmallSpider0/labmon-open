@@ -1580,6 +1580,8 @@ class ColabHostDaemon:
             env["PIP_CACHE_DIR"] = drive_plan.PIP_CACHE
             env["LABMON_COLAB_POOL"] = str(payload["pool_id"])
             env["LABMON_HIGH_MEM"] = "1" if payload.get("high_mem") else "0"
+            if payload.get("submitted_by"):
+                env["LABMON_WORKSPACE_OWNER"] = str(payload["submitted_by"])
             env["LABMON_WORK_DIR"] = work_dir
             env["LABMON_OUT_DIR"] = out_dir
             env["LABMON_CKPT_DIR"] = ckpt_dir

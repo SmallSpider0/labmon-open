@@ -761,7 +761,7 @@ function colabConcurrencySummary(p, now = (D?.generated || Date.now() / 1000)) {
       tone: "warn",
       badge: "账号会话已满",
       text: "账号会话已满，可能有池外会话占用，稍后重试",
-      tip: `最近一次申请返回账号并发会话已满，且池内当前没有已占槽位${atSuffix}；可能有池外会话占用名额，冷却后自动重试`,
+      tip: `最近一次申请返回账号并发会话已满，且池内当前没有占用显卡${atSuffix}；可能有池外会话占用名额，冷却后自动重试`,
     };
   }
   if (mode === "auto") {
@@ -946,7 +946,7 @@ function colabWaitingEtaCell(x, now) {
     const tips = [
       `预计开始：${x.eta_rough ? "约 " : ""}${ts(sTs)}`,
       eTs != null ? `预计结束：${x.eta_rough ? "约 " : ""}${ts(eTs)}` : "预计结束时间暂不确定",
-      x.est_slot_host_id || x.est_accel ? `预计槽位：${[x.est_accel, x.est_slot_host_id].filter(Boolean).join(" · ")}` : "",
+      x.est_slot_host_id || x.est_accel ? `预计用卡：${[x.est_accel, x.est_slot_host_id].filter(Boolean).join(" · ")}` : "",
       x.eta_rough ? "粗估提示：本单或前序任务无精确估时/已超估，时间仅供参考" : "",
     ].filter(Boolean);
     return `<td class="sm nw num colab-eta-cell" ${tip(tips.join("\n"))}><span>${esc(rangeTxt)}</span>${accHtml}${risk}</td>`;
@@ -1586,7 +1586,7 @@ function colabFriendlyErr(raw, fallback = "操作失败，请稍后重试") {
     .replace(/\boutbox\b/gi, "待下发队列")
     .replace(/探针/g, "状态检查")
     .replace(/看门狗/g, "超时与预算保护")
-    .replace(/租约/g, "卡槽占用")
+    .replace(/租约/g, "用卡记录")
     .replace(/\b([A-Za-z0-9_-]+):hm\b/g, "$1 高内存")
     .replace(/\b([A-Za-z0-9_-]+):std\b/g, "$1")
     .replace(/\s*[（(]\s*(?:HTTP\s*)?(?:412|429|400)\s*[）)]/gi, "")
@@ -2134,7 +2134,7 @@ function colabMemberSec(p, liveEntries) {
     return `<div class="pm-sec colab-solo-sec">
       <div class="pm-hd"><span class="sub" style="margin:0">单人池态势</span><span class="sp"></span><span class="badge ${provCls}">${esc(sm.label)}</span></div>
       <div class="colab-solo-grid sm">
-        <div class="colab-solo-cell"><span class="mut">活跃槽位</span><b class="num">${liveEntries.length} / ${effCap} 张</b></div>
+        <div class="colab-solo-cell"><span class="mut">占用卡数</span><b class="num">${liveEntries.length} / ${effCap} 张</b></div>
         <div class="colab-solo-cell"><span class="mut">运行 / 排队</span><b class="num">${runN} / ${qN}</b></div>
         <div class="colab-solo-cell"><span class="mut">累计拆分 CU</span><b class="num">${g1(cuTot)}</b></div>
       </div>
@@ -2222,7 +2222,7 @@ function colabCompactResBars(p, liveEntries, now) {
   ].filter(Boolean);
   const vRow = hasInst && vTot > 0
     ? `<div class="pres-row"><span class="pres-lbl">显存</span>${segBar([{w: vPct, bg: "#7C4DFF"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num nw">${mb2g(vUsed)}/${mb2g(vTot)} G</span></div>`
-    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">显存</span><span class="sm mut">${!hasInst ? "当前无在线实例（未占用池内槽位）" : (hasGpuInst ? "等待实例上报显存" : "在线实例为纯 CPU（无 GPU）")}</span></div>`;
+    : `<div class="pres-row pres-row-msg"><span class="pres-lbl">显存</span><span class="sm mut">${!hasInst ? "当前无在线实例（未占用池内名额）" : (hasGpuInst ? "等待实例上报显存" : "在线实例为纯 CPU（无 GPU）")}</span></div>`;
   const mRow = hasInst && mTot > 0
     ? `<div class="pres-row"><span class="pres-lbl">内存</span>${segBar([{w: mPct, bg: "var(--warn)"}], {cls: "bar xs pres-bar"})}<span class="pres-val sm num nw">${g1(mUsed)}/${g1(mTot)} G</span></div>`
     : `<div class="pres-row pres-row-msg"><span class="pres-lbl">内存</span><span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无池内运行任务"}</span></div>`;
@@ -2238,7 +2238,7 @@ function colabCompactResBars(p, liveEntries, now) {
   return `<div class="pool-res-box"><div class="pres-hd"><span class="sub" style="margin:0">实时水位与额度</span><span class="sp"></span>${p.updated ? `<span class="sm mut">同步于 ${esc(tsNear(p.updated))}</span>` : ""}${syncBtn}</div><div class="pres-rows">${vRow}${mRow}${cuRow}</div></div>`;
 }
 
-/** 同卡各槽的日志与停单都按尝试编号定位，整机释卡只给单任务。
+/** 同卡各任务的日志与停单都按尝试编号定位，整机释卡只给单任务。
  * @param {any} p
  * @param {string} hid
  * @param {any} task
@@ -2306,7 +2306,7 @@ function colabRacksSec(p, liveEntries, now) {
     const hm = colabHostMetrics(h);
     const gpus = hm.gpus;
     const specTxt = [wc?.accel || h?.accel || h?.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h?.high_mem) ? "高内存" : ""].filter(Boolean).join(" · ");
-    const reuseBadge = shared ? `<span class="badge b-acc tag-sm num">${wc.slots.length} 槽</span>` : reuseN > 1 ? `<span class="badge b-ok tag-sm num">⚡ 连跑 ${reuseN} 单</span>` : "";
+    const reuseBadge = shared ? `<span class="badge b-acc tag-sm num">${wc.slots.length} 项并行</span>` : reuseN > 1 ? `<span class="badge b-ok tag-sm num">⚡ 连跑 ${reuseN} 单</span>` : "";
     const isRescuing = !!(p.is_owner && (wc?.guard_state === "rescuing" || wc?.state === "draining_release" || wc?.rescue_until != null || wc?.drive_stage === "rescuing"));
     const dStage = p.is_owner && typeof colabDriveStageMeta === "function" ? colabDriveStageMeta(wc?.drive_stage) : null;
     const isDriveExpired = !!(p.is_owner && wc?.drive_stage === "expired");
@@ -3825,7 +3825,7 @@ function colabPoolCard(p, hostsById, now) {
   const extCnt = (p.adoptable_sessions || []).length;
   const barDenom = Math.max(effCap, runSlots + warmIdleSlots + grabSub + extCnt, 1);
   const segs = [];
-  if (runSlots > 0) segs.push({w: 100 * runSlots / barDenom, bg: "var(--accent)", tip: `运行中：${runSlots} 个槽位`});
+  if (runSlots > 0) segs.push({w: 100 * runSlots / barDenom, bg: "var(--accent)", tip: `运行中：${runSlots} 项任务`});
   if (warmIdleSlots > 0) segs.push({w: 100 * warmIdleSlots / barDenom, bg: "var(--ok)", op: 0.65, tip: `热卡待命：${warmIdleSlots} 台`});
   if (grabSub > 0) segs.push({w: 100 * grabSub / barDenom, bg: "var(--warn)", tip: `正在申请实例：${grabSub}`});
   if (extCnt > 0) segs.push({w: 100 * extCnt / barDenom, bg: "var(--muted)", cls: "hatch", tip: `外部手工会话：${extCnt} 台（可一键收编）`});
@@ -4554,12 +4554,12 @@ function colabEditDrawer(pid) {
           ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>${icon("zap")}去「自动抢卡」调整</button><span class="mut">切换前请先保存改动</span>` : ""}
         </div>
         <div class="colab-adv-sec">
-          <label class="colab-adv-sec-hd">同卡拼卡策略
+          <label class="colab-adv-sec-hd">同卡并行策略
             ${isOwner ? `<select class="ain" data-cedf="pack_policy"${dis}>${Object.entries(COLAB_PACK_LABELS).map(([k, text]) =>
               `<option value="${k}"${f.pack_policy === k ? " selected" : ""}>${text}</option>`).join("")}</select>`
             : `<b>${esc(COLAB_PACK_LABELS[f.pack_policy])}</b>`}
           </label>
-          <span id="ced-pack-hint" class="sm mut"${f.pack_policy === "pool" ? "" : " hidden"}>同池成员共享同一容器和显卡，单个任务可写 <code>excl=gpu</code> 独占。</span>
+          <span id="ced-pack-hint" class="sm mut"${f.pack_policy === "pool" ? "" : " hidden"}>同池成员共享容器，按资源余量并行。同用户同项目共享输入，日志独立。写 <code>excl=gpu</code> 独占。</span>
         </div>
         <div class="colab-adv-sec colab-adv-nums">
           <div class="colab-adv-num-grid">
@@ -4590,7 +4590,7 @@ function colabEditDrawer(pid) {
             <label class="colab-toggle-card${f.require_drive_sync ? " is-on" : ""}${dis ? " is-dis" : ""}">
               <span class="colab-toggle-copy">
                 <span class="colab-toggle-title">切单/释卡前要求确认 Google Drive 同步完成</span>
-                <span class="colab-toggle-desc">确认断点与产物落盘后再切下一单或释卡</span>
+                <span class="colab-toggle-desc">关闭后新任务默认不同步，已签发的任务仍按原计划交付</span>
               </span>
               <span class="colab-switch">
                 <input type="checkbox" data-cedf="require_drive_sync"${f.require_drive_sync ? " checked" : ""}${dis}>

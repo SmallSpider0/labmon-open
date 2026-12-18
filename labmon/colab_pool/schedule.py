@@ -12,7 +12,7 @@ from ..worker import pure as WP
 from ..worker import sched as WS, measure as WM
 from ..worker.common import WAIT_CAP_S, UTIL_FULL, STATUS_STALE_S
 from .billing import _positive_finite_float
-from .guard import supply_blocked
+from .guard import _vm_stopping, supply_blocked
 from .model import COLAB_ACCEL_SPECS
 from .model import _is_cpu_only_hints, MAX_VM_SLOTS, _card_attempts, slot_resources, card_slots, effective_cap, DEFAULT_TIMEOUT_MIN, WARM_CARD_ACTIVE_STATES, _ACCEL_CANON, _json_loads_dict, _mapping_or_empty, _session_matches_targets, is_pool_owned_session
 
@@ -160,16 +160,17 @@ def _pack_request(job, history):
 class PackRoom:
     free_mb: float
     ram: float
-    cpus: float | None
+    cpus: float
     owners: set[str]
     reservations: dict[str, dict] = field(default_factory=dict)
+    inputs: dict[tuple[str, str], dict] = field(default_factory=dict)
 
     def fit(self, job, history):
         if self.owners and self.owners != {job["submitted_by"].lower()}:
             return None
         req = _pack_request(job, history)
         if (not req or self.free_mb < WS.need_mb(req["vram_gb"]) or self.ram < req["ram_gb"]
-                or self.cpus is not None and req["cpus"] > self.cpus):
+                or req["cpus"] > self.cpus):
             return None
         return req
 
@@ -180,7 +181,8 @@ def _worker_room(status, just_started):
     gpus = info.get("gpus") or []
     mem = info.get("mem") or {}
     room = status.get("room") or {}
-    if (len(gpus) != 1 or info.get("gpus_stale") or room.get("unacct") or room.get("owner")
+    if (any(o.get("kind") == "drain" for o in status.get("overrides") or [])
+            or len(gpus) != 1 or info.get("gpus_stale") or room.get("unacct") or room.get("owner")
             or (status.get("gate") or {}).get("on") or (status.get("disk_gate") or {}).get("on")):
         return None
     gpu = gpus[0]
@@ -196,6 +198,8 @@ def _worker_room(status, just_started):
             or not 0 < free <= total or not 0 <= util < UTIL_FULL or not 0 <= used < limit):
         return None
     cap = room.get("cpu_cap") or WM.cpu_cap(info.get("cpu_quota"), info.get("cpu_quota_src")) or info.get("nproc")
+    if not WP._fin(cap) or cap <= 0:
+        return None
     return PackRoom(free, limit - used - WS.ram_margin(limit), cap, set())
 
 
@@ -230,14 +234,14 @@ def packing_room(conn, pid, grab, card, now, history):
         row = running.get(aid, {})
         if row.get("excl") or row.get("killing"):
             return None
+        left.inputs[att["submitted_by"], att["project"]] = att["meta"].get("drive_plan") or {}
         left.reservations[aid] = req
         use = row.get("use") or {}
         meta = att["meta"]
         # 实占已经从物理剩余中扣掉，只补齐声明与实占的正差。刚确认但进程未采到时全额扣。
         left.free_mb -= max(0, max(req["vram_gb"], meta.get("vram_gb") or 0) * 1024 - (WP._num(use.get("vram")) or 0))
         left.ram -= max(0, max(req["ram_gb"], meta.get("ram_gb") or 0) - (WP._num(use.get("ram")) or 0))
-        if left.cpus is not None:
-            left.cpus -= req["cpus"]
+        left.cpus -= max(req["cpus"], meta.get("cpus") or 0)
     room = status.get("room") or {}
     gpu = status["info"]["gpus"][0]
     for key, value in (("free_mb", (room.get("gpus") or {}).get(gpu.get("uuid"))),
@@ -329,6 +333,8 @@ def _forecast_slots(conn: sqlite3.Connection, pid: str, grab: Mapping[str, Any],
         for row in (host.get("status") or {}).get("running") or () if row.get("attempt_id")
     }
     for hid, card in cards.items():
+        if _vm_stopping(card, online.get(hid) or {}):
+            continue
         if any(c.get("sync_failed") or c.get("guard_state") in ("rescuing", "releasing", "fallback") for c in card_slots(card)):
             continue
         reusable = _session_matches_targets(card, targets)

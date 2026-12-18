@@ -236,10 +236,9 @@ class AutoSync:
                                     "jobs_name", "folder_id", "pull", "previous_gen") if k in job}
         args.update(automatic=True, user=user, project=job["project"], pool_root=config["pool_root"], quota_project=config["quota_project"],
                     users_id=config["users_id"], pool_folder_id=config["root_folder_id"], run_id=job["instance_id"])
-        if action == "prepare":
-            args.update(remote_spec=dest, ckpt_remote_spec=dest+"/checkpoints", ckpt_dest_dir=root+"/ckpt")
-        elif action == "push_ckpt":
-            args.update(ckpt_remote_spec=dest+"/checkpoints", ckpt_src_dir=root+"/ckpt")
+        if action in ("prepare", "push_ckpt"):
+            args.update(remote_spec=dest, ckpt_remote_spec=DS.remote_ckpt_dir(dest, job["job_id"]))
+            args["ckpt_dest_dir" if action == "prepare" else "ckpt_src_dir"] = root+"/ckpt"
         else:
             args.update(dest_remote_spec=dest+"/runs/"+str(job["job_id"]), base_dir=root+"/work", out_dir=root+"/out",
                         log_file=root+"/work/.logs/"+DS.strict_relative(job["job_name"])+".log", ckpt_dir=root+"/ckpt")

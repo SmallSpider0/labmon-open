@@ -148,6 +148,13 @@ def strict_relative(value: str) -> str:
     return sanitize_rel_path(value, allow_remote_prefix=False)
 
 
+def remote_ckpt_dir(dest: str, job_id: int) -> str:
+    """自动同步只认任务分区。重试沿用任务编号，绝不回退到项目旧断点。"""
+    if type(job_id) is not int or job_id <= 0:
+        raise DriveSyncError("自动同步缺少有效任务编号", kind="fence")
+    return f"{dest}/checkpoints/{job_id}"
+
+
 def validate_ident(value: str, label: str = "名称") -> str:
     v = (value or "").strip()
     if not _IDENT_RE.fullmatch(v):
@@ -2332,10 +2339,11 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     restored_tok = str(manifest.get("sync_token") or "")
                     restored_ckpt = True
                 else:
-                    # 仅在明确不存在 Manifest 且无 generations/ 目录时走旧格式兼容，并复用同级暂存 + 原子切换防半截覆盖
+                    # 只有手动指定的目录可读取旧直传文件，自动任务不认领历史同名子目录。
                     children = client.list_children(ckpt_fid, use_cache=False)
                     if GENERATIONS_DIR in children:
                         raise DriveSyncError("远端断点存在未提交的 generations/ 但缺少 _manifest.json", kind="manifest")
+                if manifest is None and not automatic:
                     legacy_stage = ckpt_dest_dir.parent / f".{ckpt_dest_dir.name}.restore_{uuid.uuid4().hex[:8]}"
                     legacy_stage.mkdir(parents=True, exist_ok=True)
                     try:
@@ -2531,6 +2539,7 @@ def _reclaim_remote_objects(
     manifest_id: Optional[str],
     prev_manifest: Optional[Dict[str, Any]],
     purge_markers: Sequence[Tuple[Path, str]],
+    *, clean_legacy: bool,
 ) -> Tuple[Optional[str], List[str]]:
     """物理回收 Pass 0（.purge_remote）与 Pass 3（.prune_ckpt / .complete）目标文件 ID，失败保留可重试信息。"""
     mfiles = cur_manifest.get("files") if isinstance(cur_manifest.get("files"), dict) else {}
@@ -2602,8 +2611,8 @@ def _reclaim_remote_objects(
             if exc.kind == "auth":
                 raise
             errors.append(f"{fid}:{exc.kind}")
-    # 同时兼容清理旧直传布局
-    for rel_f in sorted(prune_rels):
+    # 自动同步的任务目录可能与旧直传子目录重名。
+    for rel_f in sorted(prune_rels) if clean_legacy else ():
         try:
             client.delete_path(ckpt_segs + [s for s in rel_f.split("/") if s])
         except DriveSyncError as exc:
@@ -2613,7 +2622,7 @@ def _reclaim_remote_objects(
     for marker_p, pref in purge_markers:
         rel_dir = "" if pref == "." else pref.rstrip("/")
         try:
-            if pref == ".":
+            if clean_legacy and pref == ".":
                 # 根槽位 .purge_remote：兼容清理旧直传根级游离文件（绝不删根目录、_manifest.json、.sync_token 与 generations/）
                 for child in client.list_children_raw(ckpt_root_id):
                     cname = str(child.get("name") or "")
@@ -2621,7 +2630,7 @@ def _reclaim_remote_objects(
                     if not cid or cid in protected_ids or cname in (MANIFEST_NAME, ".sync_token", GENERATIONS_DIR):
                         continue
                     client.delete_item(cid)
-            elif rel_dir:
+            elif clean_legacy and rel_dir:
                 client.delete_path(ckpt_segs + [s for s in rel_dir.split("/") if s])
             if not errors:
                 # 若槽位已删权重但元数据仍声明 ckpt_size，消耗 .purge_remote 前先落盘 .prune_ckpt，保后续重推不报 seqlock
@@ -2705,6 +2714,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             _ensure_remote_sync_token(client, ckpt_root_id, sync_token)
             manifest_id, prune_errs = _reclaim_remote_objects(
                 client, src, ckpt_segs, ckpt_root_id, prev_manifest, manifest_id, prev_manifest, (),
+                clean_legacy=not cfg.get("automatic"),
             )
             write_sync_state(
                 state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
@@ -2717,12 +2727,12 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             }
 
         if cfg.get("automatic") and (prev_manifest or {}).get("generation", "") != base_generation:
-            # 跳过恢复的首个断点仍可接替更早的任务。断网丢失 ACK 时也允许本尝试补交。
+            # 跳过恢复的首个断点仍可接替同任务更早的尝试。断网丢失 ACK 时也允许本尝试补交。
             previous = prev_manifest or {}
             prior = previous.get("assigned_at", previous.get("committed_at", float("inf")))
             fresh_start = not base_generation and cfg.get("pull") is False and prior < cfg["assigned_at"]
             if not fresh_start and previous.get("attempt_id") != attempt_id:
-                raise DriveSyncError("同目录断点已由其他尝试推进，请使用独立 drive= 子目录", kind="conflict")
+                raise DriveSyncError("同一任务的断点已由其他尝试推进", kind="conflict")
         # 收集所有已提交文件 ID 作为不可变保护集合，禁止任何原地覆盖
         protected_ids: Set[str] = set()
         if prev_manifest and isinstance(prev_manifest.get("files"), dict):
@@ -2798,6 +2808,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         # Pass 0/3 物理回收：新清单已提交后安全删除不再被依赖的旧权重/被清空槽位
         manifest_id, prune_errs = _reclaim_remote_objects(
             client, src, ckpt_segs, ckpt_root_id, new_manifest, manifest_id, prev_manifest, purge_markers,
+            clean_legacy=not cfg.get("automatic"),
         )
         write_sync_state(
             state_path, stage="ok", last_gen=gen_id, committed_token=sync_token,
@@ -3037,6 +3048,22 @@ def action_push_input(client, cfg):
     return dict(marker="SYNC_INPUT_OK", bytes=size, relative_dir=cfg["relative_dir"])
 
 
+def _shared_input(cfg, state):
+    """仅复用仍在运行的同用户、同项目、同 Drive 来源输入。断点始终独立恢复。"""
+    if not state or not state.get("prepare_append") or not cfg.get("submitted_by"):
+        return None
+    for slot in (state.get("slot_states") or {"first": state}).values():
+        if (slot.get("workspace_protocol") != 1 or slot.get("cleaned") or slot.get("sync_mode") != "auto"
+                or slot.get("project") != cfg["project"] or slot.get("submitted_by") != cfg["submitted_by"]):
+            continue
+        marker = VM_ROOT / "leases" / validate_ident(slot["attempt_id"]) / "input.json"
+        if marker.is_file():
+            source = json.loads(marker.read_text(encoding="utf-8"))
+            if source["folder_id"] == cfg["folder_id"] and source["remote_spec"] == cfg["remote_spec"]:
+                return source["cwd_rel"]
+    return None
+
+
 def _prepare(client, cfg):
     """仅向尚未启动的本代目录原子发布，重复准备不叠加旧输入。"""
     lease = (VM_ROOT / "leases") / validate_ident(cfg["attempt_id"])
@@ -3048,7 +3075,16 @@ def _prepare(client, cfg):
             path.mkdir()
         result = dict(marker="SYNC_IN_OK", cwd_rel=".", input_state="skipped")
         if cfg.get("pull"):
-            result = action_pull(client, dict(cfg, dest_dir=str(work), ckpt_dest_dir=str(stage / "ckpt")))
+            shared = _shared_input(cfg, _check_prepare_identity(cfg))
+            args = dict(cfg, dest_dir=str(work), ckpt_dest_dir=str(stage / "ckpt"))
+            if shared:
+                args["remote_spec"] = ""
+            result = action_pull(client, args)
+            if shared:
+                result.update(cwd_rel=shared, input_state="shared")
+            source = dict(folder_id=cfg.get("folder_id"), remote_spec=cfg["remote_spec"],
+                          cwd_rel=result["cwd_rel"], shared=bool(shared))
+            (stage / "input.json").write_text(json.dumps(source), encoding="utf-8")
         write_sync_state(stage / "ckpt" / SYNC_STATE_FILE, stage="ok", run_id=cfg["run_id"],
                          attempt_id=cfg["attempt_id"], clock=client.clock)
         jobs = strict_relative(cfg["jobs_name"])
@@ -3067,10 +3103,14 @@ def _check_prepare_identity(cfg):
             raise DriveSyncError("实例已启动，拒绝重新准备", kind="fence")
         return
     state = json.loads(script.read_text(encoding="utf-8"))
-    if (state.get("release_claimed") or not (state.get("cleaned") or state.get("prepare_append")) or state["lease_gen"] != cfg["previous_gen"]
+    # 追加以所有在跑尝试中的最大代次签发，根记录只是首条任务的投影。
+    valid = (state.get("prepare_gen") == cfg.get("lease_gen") == cfg["previous_gen"] + 1
+             if state.get("prepare_append") else state.get("cleaned") and state["lease_gen"] == cfg["previous_gen"])
+    if (state.get("release_claimed") or not valid
             or state.get("vm_launch_op_id") != cfg["vm_launch_op_id"] or state.get("prepare") != cfg["attempt_id"]
             or time.monotonic() >= state["prepare_until"]):
         raise DriveSyncError("上一租约未清理或准备已过期", kind="fence")
+    return state
 
 
 def _bind_personal_root(client, cfg):
@@ -3110,6 +3150,9 @@ def _managed_action(client, action, cfg):
         else:
             raise DriveSyncError("受管同步动作无效", kind="fence")
         _bind_personal_root(client, cfg)
+        if action in ("prepare", "push_ckpt") and cfg.get("ckpt_remote_spec") != remote_ckpt_dir(
+                cfg["remote_spec"], cfg["job_id"]):
+            raise DriveSyncError("断点目录与任务编号不符", kind="fence")
         if action == "prepare":
             return _prepare(client, cfg)
         if action == "push_ckpt":
