@@ -3102,3 +3102,212 @@ class UnnamedSessionsTest(MediumTest):
                 item[key] = "duplicate"
             self.assertFalse(CLP._sessions_snapshot_trustworthy(True, sessions)[0])
         self.assertFalse(CLP._sessions_snapshot_trustworthy(True, [dict(name="?")])[0])
+
+    def _guarded_stop(self):
+        self.live = [(self.name, "managed")]
+        self.daemon.state.note_managed_session(self.name, dict(origin_op_id="create", endpoint="managed"))
+        payload = dict(session_name=self.name, endpoint="managed", instance_id="instance", host_id="host",
+                       guard_version=1, lease_id="lease", lease_gen=7, attempt_id="last")
+        status = dict(payload, vm_launch_op_id="physical", compute_state="ended", result_state="confirmed")
+        return dict(op_id="release", op="stop", payload=payload), status
+
+    def test_stop_after_missing_launch_reply_and_hot_reuse(self):
+        stop, status = self._guarded_stop()
+        launch = dict(op_id="physical", op="launch_worker",
+                      payload=dict(stop["payload"], project="proj-a", agent_token="fake", attempt_id="first", lease_gen=1))
+        with mock.patch.object(CR, "exec_remote", side_effect=[CR.ProbeError("瞬断"), status,
+                                                             dict(status, release_claimed=True)]) as remote:
+            self.assertEqual(self.daemon.handle_command(launch)["status"], "probe_error")
+            self.assertNotIn("guard_version", self.daemon.state.managed_sessions()[self.name])
+            self.daemon.state = CH.ProviderLocalState(self.tmp / "host.json", self.pid)
+            self.live.append(("personal", "other"))
+            self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
+            self.assertEqual([c.args[2] for c in remote.call_args_list], ["launch_detached", "guard_status", "guard_status"])
+            claim = remote.call_args.args[3]
+            self.assertEqual((claim["vm_launch_op_id"], claim["lease_gen"], claim["attempt_id"]), ("physical", 7, "last"))
+            self.assertTrue(claim["claim"])
+        self.assertEqual([a[1] for a in self.calls], ["stop"])
+        self.assertNotIn(self.name, self.daemon.state.managed_sessions())
+        self.assertIsNone(self.daemon.state.get_inflight("physical"))
+
+    def test_guard_repair_and_stop_refusals(self):
+        stop, status = self._guarded_stop()
+        self.daemon.state.note_managed_session(self.name, dict(launch_op_id="physical", instance_id="instance"))
+        failures = []
+        for i, replies in enumerate(([dict(status, lease_gen=6)], [dict(status, instance_id="other")],
+                                     [status, dict(status, release_claimed=False)], [status, dict(status, lease_gen=8, release_claimed=True)])):
+            with mock.patch.object(CR, "exec_remote", side_effect=replies):
+                ack = self.daemon.handle_command(dict(stop, op_id=f"release-{i}"))
+                self.assertFalse(ack["confirmed"])
+                failures.append(ack["error"])
+                if i < 2:
+                    self.assertNotIn("guard_version", self.daemon.state.managed_sessions()[self.name])
+        self.assertEqual(len(set(failures)), 4)
+        local = CH.ProviderLocalState(self.tmp / "host.json", self.pid).managed_sessions()[self.name]
+        self.assertEqual((local["guard_version"], local["lease_gen"]), (1, 7))
+        self.assertFalse(self.calls)
+
+    def test_stop_reclaimed_requires_fresh_list(self):
+        stop, status = self._guarded_stop()
+        stop["payload"]["vm_launch_op_id"] = "physical"
+        def reclaimed(*args, **kwargs):
+            self.live = [("personal", "other")]
+            raise CR.ProbeError("隐藏", kind="reclaimed")
+        with mock.patch.object(CR, "exec_remote", side_effect=reclaimed):
+            self.assertTrue(self.daemon.handle_command(stop)["confirmed"])
+        self.assertFalse(self.calls)
+
+    def test_reconcile_single_session_failover(self):
+        self.live = [(self.name, "managed")]
+        d = self.daemon
+        d.reconciled = True
+        d._observe_board(0, False)
+        d._observe_board(200, True)
+        self.assertFalse(d.reconciled)
+
+        def request(base, method, path, body, timeout):
+            if base == "https://a.invalid":
+                return 503, {}
+            return self.request(base, method, path, body, timeout)
+
+        d.transport = CH.BoardTransport(["https://a.invalid", "https://b.invalid"], "fake", requester=request)
+        d.transport.on_result = d._observe_board
+        before = d.recovery.generation
+        result = d.reconcile_on_startup()
+        body, reply = self.beats[-1]
+        self.assertTrue(reply["reconcile_accepted"])
+        self.assertEqual(len(body["sessions"]), 1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(d.recovery.generation, before)
+        self.assertFalse(d.recovery.pending.is_set())
+
+    def test_heartbeat_repairs_only_confirmed_physical_launch(self):
+        from labmon.colab_pool import leases
+        d = self.daemon
+        self.live = []
+        _enqueue_pool_job(self.pid, "proj-a", "jobs.txt", "train | echo ok", self.owner, t=self.now)
+        cmd, = CLP.colab_grab_tick(self.pid, t=self.now)["pools"][self.pid]["dispatched"]
+        self.name = cmd["session_name"]
+        d.reconciled = True
+        self.assertTrue(d.handle_command(dict(op_id=cmd["op_id"], op="new", payload=cmd))["ok"])
+        launch, = [c for c in AG.provider_poll(self.pid, timeout=0, t=self.now)["commands"] if c["op"] == "launch_worker"]
+        pl = launch["payload"]
+        with mock.patch.object(CR, "exec_remote", side_effect=CR.ProbeError("瞬断")):
+            self.assertEqual(d.handle_command(launch)["status"], "probe_error")
+        self.assertFalse(d.send_heartbeat()[1]["guard_bindings"])
+        EP.sync_agent_state(pl["host_id"], status={"running": [{"name": pl["job_name"], "project": pl["project"]}]},
+                            instance_id=pl["instance_id"], t=self.now)
+        lease = {k: pl[k] for k in ("instance_id", "attempt_id", "lease_id", "lease_gen", "guard_version")}
+        lease.update(pool_id=self.pid, warm_state="busy", stage="running", guard_state="active")
+        leases._reconcile_pool_lease_sync(self.pid, pl["host_id"], pl["instance_id"], {"pool_lease": lease}, self.now)
+        _, response = d.send_heartbeat()
+        binding, = response["guard_bindings"]
+        info = d.state.managed_sessions()[self.name]
+        self.assertEqual((info["guard_version"], info["launch_op_id"], info["instance_id"]), (1, launch["op_id"], pl["instance_id"]))
+        self.assertIsNone(d.state.get_inflight(launch["op_id"]))
+        self.assertTrue(d.state.completed_result(launch["op_id"])["ok"])
+        d.state.drop_managed_session(self.name)
+        d._restore_guard_bindings([binding], self.beats[-1][0]["sessions"])
+        self.assertNotIn(self.name, d.state.managed_sessions())
+
+    def test_reconcile_does_not_bypass_pending_stale_or_ambiguous(self):
+        self.live = [(self.name, "managed")]
+        d = self.daemon
+        self.enterContext(mock.patch.object(CC, "MIN_INTERVAL", 0))
+        for flag in ("stale_sample", "duplicate_sample", "reconcile_accepted"):
+            reply = dict(ok=True, **{flag: flag != "reconcile_accepted"})
+            with mock.patch.object(d, "send_heartbeat", return_value=(200, reply)):
+                self.assertFalse(d.reconcile_on_startup()["ok"])
+        d.state.queue_pending_ack("ping", dict(op_id="ping", op="ping", ok=True), now=self.now)
+        with mock.patch.object(d, "_flush_pending_acks", return_value=0):
+            self.assertFalse(d.reconcile_on_startup()["ok"])
+            self.assertTrue(self.beats[-1][1]["reconcile_accepted"])
+        self.assertTrue(d.reconcile_on_startup()["ok"])
+        self.assertFalse(d.state.pending_ack_items())
+        _seed_created_card(self.pid, self.name)
+        self.live = [("?", "managed")]
+        self.assertFalse(d.reconcile_on_startup()["ok"])
+        self.assertFalse(self.beats[-1][0]["sessions_ambiguous"])
+        self.assertFalse(self.beats[-1][1]["reconcile_accepted"])
+        self.live = [(self.name, "managed")]
+        self.assertTrue(d.reconcile_on_startup()["ok"])
+
+    def test_dead_guard_process_needs_real_lease_and_empty_worker(self):
+        import os
+        import sys
+        from labmon import colab_vm_guard as guard, labmon_agent
+        if os.name != "posix":
+            self.skipTest("看门狗使用文件锁")
+        stop, state = self._guarded_stop()
+        stop["payload"]["vm_launch_op_id"] = "physical"
+        self.live.append(("personal", "other"))
+        root = self.tmp / "vm"
+        worker = root / "hosts" / "host"
+        worker.mkdir(parents=True)
+        state.update(worker_home=str(root), ckpt_dir=str(root / "ckpt"), idle_release_s=60, cleaned=True)
+        guard.publish_guard_state(root, state)
+        def remote(_runner, _bin, entry, args, **kwargs):
+            self.assertEqual(entry, "guard_status")
+            return CH.LE.guard_status(args)
+        self.enterContext(mock.patch.dict(sys.modules, labmon_agent=labmon_agent))
+        self.enterContext(mock.patch.object(CH.LE, "_guard_script", return_value=str(root / "guard.py")))
+        self.enterContext(mock.patch.object(CR, "exec_remote", side_effect=remote))
+        (root / "guard.py").write_bytes(Path(guard.__file__).read_bytes())
+        write_atomic(worker / "status.json", '{"running":[{"attempt_id":"other"}]}')
+        self.assertEqual(self.daemon.handle_command(stop)["error_kind"], "stop_claim")
+        self.assertFalse(self.calls)
+        write_atomic(worker / "status.json", '{"running":[]}')
+        self.assertTrue(self.daemon.handle_command(dict(stop, op_id="retry"))["confirmed"])
+        self.assertTrue(guard.read_guard_state(root)["release_claimed"])
+        self.assertEqual([a[1] for a in self.calls], ["stop"])
+
+    def test_preflight_and_probe_failure_keep_guard_closed(self):
+        stop, status = self._guarded_stop()
+        d = self.daemon
+        stop["payload"].update(vm_launch_op_id="physical")
+        with mock.patch.object(CR, "exec_remote") as remote:
+            self.live = [(self.name, "new-endpoint")]
+            self.assertEqual(d.handle_command(stop)["error_kind"], "stop_endpoint")
+            self.live = [(self.name, "managed")]
+            self.assertEqual(d._verified_stop(self.name, dict(stop["payload"], pool_id="colab:other"))["error_kind"], "forbidden")
+            remote.assert_not_called()
+            remote.side_effect = [status]
+            self.assertEqual(d._verified_stop(self.name, dict(stop["payload"], lease_id=None))["error_kind"], "stop_lease")
+            for reply, kind in ((CR.ProbeError("隐藏"), "stop_guard"), (CR.ProbeError("隐藏", "reclaimed"), "stop_unconfirmed"),
+                                (dict(status, guard_version=0), "stop_guard_version")):
+                remote.side_effect = [reply]
+                result = d._verified_stop(self.name, stop["payload"])
+                self.assertEqual(result["error_kind"], kind)
+                self.assertNotIn("隐藏", str(result))
+                self.assertFalse(result["confirmed"])
+        self.assertNotIn("guard_version", d.state.managed_sessions()[self.name])
+        self.assertFalse(self.calls)
+
+    def test_recovery_during_sampling_invalidates_only_that_round(self):
+        d = self.daemon
+        self.live = [(self.name, "managed")]
+        d.reconciled = True
+        d._observe_board(503, False)
+        d._observe_board(200, True)
+        self.assertFalse(d.reconciled)
+        def moved(*args):
+            d.recovery.request_recovery("网络接口变化")
+            return self.runner(*args)
+        with mock.patch.object(d, "runner", side_effect=moved):
+            self.assertFalse(d.reconcile_on_startup()["ok"])
+        self.assertTrue(self.beats[-1][1]["reconcile_accepted"])
+        d._observe_board(503, False)
+        self.assertTrue(d.reconcile_on_startup()["ok"])
+        self.assertFalse(d.recovery.pending.is_set())
+
+    def test_reconcile_list_404_pauses_before_alert(self):
+        d = self.daemon
+        self.assertTrue(d.reconcile_on_startup()["ok"])
+        with mock.patch.object(d, "runner", return_value=(1, "", "HTTP 404 session not found")):
+            for expected in ("online", "reconciling"):
+                self.assertEqual(d.reconcile_on_startup()["error_kind"], "transient")
+                view = CLP.get_pool_host_view(self.pid, who=self.owner, t=self.now)
+                self.assertFalse(view["provider_online"])
+                self.assertEqual(view["provider_status"], expected)
+                self.assertEqual(view["provider"]["sessions_error"], "网络瞬态抖动 · 404")
+        self.assertTrue(d.reconcile_on_startup()["ok"])

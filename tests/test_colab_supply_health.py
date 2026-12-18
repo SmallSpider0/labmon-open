@@ -68,9 +68,10 @@ class SupplyTest(MediumTest):
             with self.subTest(dt=dt):
                 self.assertEqual(self._heartbeat_view(dt, err), (count, state, err or None))
 
-    def test_recovery_and_auth_alert_immediately(self):
+    def test_reconcile_transient_and_immediate_alerts(self):
         self._heartbeat_view(1)
-        self.assertEqual(self._heartbeat_view(2, "SSLError", reconciled=False)[1], "reconciling")
+        for dt, count, state in ((2, 1, "online"), (2, 1, "online"), (2.5, 2, "reconciling")):
+            self.assertEqual(self._heartbeat_view(dt, "HTTP 404", reconciled=False), (count, state, "网络瞬态抖动 · 404"))
         self._heartbeat_view(3)
         for dt, err, boot in ((4, "invalid_grant", "a"), (6, "HTTP 403", "a"), (8, "SSLError", "b"),
                               (130, "SSLError", "b"), (320, "SSLError", "b")):
@@ -133,6 +134,14 @@ class SupplyTest(MediumTest):
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()[0])
             ps["grab"]["warm_cards"][self.name].update(fields)
             conn.execute("UPDATE colab_pools SET provider_state=? WHERE pool_id=?", (json.dumps(ps), self.pid))
+
+    def test_stop_materializes_physical_identity(self):
+        self._prepare_card(state="releasing", stop_op_id="stop", vm_launch_op_id="physical", instance_id="vm",
+                           guard_version=1, endpoint="managed")
+        cmd = dict(op="stop", op_id="stop", payload=dict(session_name=self.name))
+        delivered = provider.materialize_provider_command(self.pid, cmd, t=T0)
+        self.assertEqual(delivered["payload"]["vm_launch_op_id"], "physical")
+        self.assertIsNone(provider.materialize_provider_command(self.pid, dict(cmd, op_id="old"), t=T0))
 
     def test_managed_release_alerts(self):
         from labmon import colabpool

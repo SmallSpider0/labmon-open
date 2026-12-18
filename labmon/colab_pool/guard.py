@@ -28,13 +28,13 @@ class ProviderHealth:
 
 
 def session_list_failure(prev: Mapping[str, Any], health: ProviderHealth, *, same_process: bool,
-                         host_reconciled: bool, sessions_ok: bool, error: str | None) -> dict[str, Any]:
-    """只对同一在线进程从已核对转为瞬断的首轮静默，派单仍看实际核对结果。"""
+                         sessions_ok: bool, error: str | None) -> dict[str, Any]:
+    """以上一轮已核对的在线状态为准，本轮重连也只静默首次瞬断。"""
     from .. import colab_cli
     previous = prev.get("session_list_fail_streak", 0) if same_process else 0
     streak = 0 if sessions_ok else previous + 1
     quiet = bool(
-        0 < streak < SESSION_LIST_ALERT_STREAK and same_process and host_reconciled
+        0 < streak < SESSION_LIST_ALERT_STREAK and same_process
         and health.online and health.reconciled and error and colab_cli.summary_kind(error) == "transient"
         and "401" not in error and "403" not in error
     )

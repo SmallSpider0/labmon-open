@@ -2819,7 +2819,7 @@ def provider_record_heartbeat(
         eff_obs = None
     eff_sseq = max(prev_cseq, sample_seq) if (has_sample_identity and sample_seq is not None) else prev_cseq
     from . import colab_cli as CC
-    sessions_error = CC.failure_summary(str(body.get("sessions_error") or "")) if not sessions_ok else None
+    sessions_error = CC.failure_summary(str(body.get("sessions_error") or ""), command="sessions") if not sessions_ok else None
     if "colab_cli" in body:
         colab_cli_info = CC.normalize_colab_cli_info(body.get("colab_cli"))
     elif same_boot_or_legacy:
@@ -2859,8 +2859,8 @@ def provider_record_heartbeat(
         "sessions_ambiguous": has_ambiguous,
         "unnamed_session_count": count,
         "sessions_error": sessions_error,
-        **session_list_failure(prev, old_health, same_process=same_prov and raw_boot == prev_boot,
-                               host_reconciled=host_reconciled, sessions_ok=sessions_ok, error=sessions_error),
+        **session_list_failure(prev, old_health, same_process=bool(same_prov and raw_boot and raw_boot == prev_boot),
+                               sessions_ok=sessions_ok, error=sessions_error),
         "sessions": eff_sessions,
     }
     _agent_dir().mkdir(parents=True, exist_ok=True)

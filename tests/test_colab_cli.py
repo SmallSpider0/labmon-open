@@ -28,6 +28,16 @@ class ColabTracebackTest(SmallTest):
                 self.assertEqual(rc, 1 if cmd == "new" else 0)
                 self.assertEqual(waits, [] if cmd == "new" else [2.0])
 
+    def test_sessions_never_reports_single_session_reclaimed(self):
+        for text in ("HTTP 404", "404 Not Found", "HTTP 410 Gone", "session not found", "No active session", "会话已回收"):
+            with self.subTest(text=text):
+                self.assertEqual(CC.classify_error(text, command="sessions"), "transient")
+        self.assertEqual(CC.classify_error("", command="sessions", http_code=410), "transient")
+        self.assertEqual(CC.classify_error("", command="sessions", error_kind="reclaimed"), "transient")
+        self.assertEqual(CC.classify_error("session not found", command="exec"), "reclaimed")
+        self.assertEqual(CC.classify_error("HTTP 410", command="stop"), "reclaimed")
+        self.assertEqual(CC.classify_error("invalid_grant: session expired", command="sessions"), "auth")
+
     def test_python_chain_keeps_only_cli_message_and_final_exception(self):
         trace = (
             "[colab] stopping\nTraceback (most recent call last):\n"

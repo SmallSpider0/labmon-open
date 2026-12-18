@@ -65,13 +65,22 @@ class RecoveryMonitor:
         self.pending = threading.Event()
         self.previous = None
         self.failed = False
-        self.lock = threading.Lock()
+        self.reason = "启动"
+        self.lock = threading.RLock()
+
+    def begin_reconcile(self):
+        with self.lock:
+            self.pending.clear()
+            # 本轮即将重采，上一轮的断线不应让首个成功的对账再触发一次恢复。
+            self.failed = False
+            return self.generation, self.reason
 
     def request_recovery(self, reason):
         with self.lock:
             if self.pending.is_set():
                 return
             self.generation += 1
+            self.reason = reason
             self.pending.set()
             self.cancel(generation=self.generation - 1)
 
@@ -84,9 +93,10 @@ class RecoveryMonitor:
         return jump
 
     def note_board_result(self, code, *, valid):
-        if valid and self.failed:
-            self.request_recovery("看板恢复")
-        self.failed = not valid
+        with self.lock:
+            if valid and self.failed:
+                self.request_recovery("看板恢复")
+            self.failed = not valid
 
 
 class SleepInhibitor:

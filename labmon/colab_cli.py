@@ -36,6 +36,12 @@ _MESSAGES = {
     "session_cap": "账号并发会话已满", "capacity": "当前档位无卡", "limited": "请求限流", "ineligible": "机型不可用或订阅资格不足",
     "auth": "Google 登录已失效，请在本机重新运行 colab login",
     "offline": "本机网络离线", "transient": "网络瞬态抖动", "reclaimed": "会话已回收或不存在",
+    "stop_identity": "停卡实例或启动身份不匹配", "stop_endpoint": "停卡端点不匹配",
+    "stop_pending": "孤立会话仍有操作待核对", "stop_recovered": "连接已恢复，取消离线停卡",
+    "stop_lease": "停卡租约与远端不符", "stop_changed": "领取释放权期间租约已变化",
+    "stop_guard": "未能核实远端看门狗", "stop_claim": "看门狗尚未允许释放",
+    "stop_guard_version": "远端看门狗版本未确认",
+    "stop_missing": "缺少实例或启动编号", "stop_unconfirmed": "远端报告回收，列表尚未确认",
     "other": "调用失败",
 }
 
@@ -480,6 +486,12 @@ def strip_traceback_frames(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+NO_SESSIONS_RE = re.compile(
+    r"^\s*(?:\[colab\]\s*)?(?:no active sessions(?:\s+found(?:\s+on\s+server)?)?|no sessions found(?:\s+on\s+server)?)\.?\s*$",
+    re.I,
+)
+
+
 _HTTP_CODE_RE = re.compile(
     r"\b(?:http(?:/[0-9.]+)?|status(?:[\s:=]+code)?|error)\s*[:=#]?\s*(400|410|412|429|502|503|504)\b"
     r"|\bcode\s*[:=#]\s*(400|410|412|429|502|503|504)\b"
@@ -506,6 +518,15 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
     kind = error_kind.strip().lower()
     if code == "429" or kind in ("limited", "rate_limit", "rate_limit_429"):
         return "limited"
+    auth = re.search(r"not authenticated|please run [`'\"]?colab login|invalid_grant|oauth.{0,40}expired|authentication required", s)
+    if command == "sessions":
+        if auth or kind == "auth":
+            return "auth"
+        # 旧 CLI 可能以非零退出码报告空列表，交给列表解析器确认，不能重试。
+        if NO_SESSIONS_RE.fullmatch(s):
+            return "other"
+        if kind == "reclaimed" or code in ("404", "410") or re.search(r"\b404\b", s):
+            return "transient"
     if kind == "session_cap" or (code in ("", "412") and re.search(
         r"\b(?:too many (?:active |concurrent )?sessions|active session limit|"
         r"maximum number of (?:active |concurrent )?sessions|session limit exceeded)\b", " ".join(s.split()),
@@ -527,11 +548,11 @@ def classify_error(detail: str, *, command: str = "", http_code: object = None, 
         return "ineligible"
     if re.search(r"too many requests|rate[ _-]?limit(?:ed| exceeded)?", s):
         return "limited"
-    if re.search(r"not authenticated|please run [`'\"]?colab login|invalid_grant|oauth.{0,40}expired|authentication required", s):
+    if auth:
         return "auth"
     if re.search(r"(?:session|runtime|assignment|server).{0,80}(?:not found|does not exist|expired|reclaimed|terminated|\b410\b)"
                  r"|no (?:active )?(?:session|runtime)|会话已回收", s):
-        return "reclaimed"
+        return "transient" if command == "sessions" else "reclaimed"
     if re.search(r"network is (?:unreachable|down)|offline|no route to host|name resolution|nodename nor servname|name or service not known|internet disconnected", s):
         return "offline"
     if not re.search(r"certificate[ _]verify[ _]failed|hostname mismatch|wrong.version.number", s) and re.search(
@@ -549,12 +570,14 @@ def summary_kind(clean: str) -> str:
     return next((k for k, msg in _MESSAGES.items() if clean.startswith(msg)), "")
 
 
-def failure_summary(detail: str, kind: str = "") -> str:
+def failure_summary(detail: str, kind: str = "", *, command: str = "") -> str:
     """只输出固定诊断、已知异常名与错误码，避免回显 URL、命令、凭据或远端原文。"""
     clean = strip_traceback_frames(detail)
     # 看板再次脱敏供给端已经归类的短因时，保留固定诊断，绝不透传原文。
     if not kind:
         kind = summary_kind(clean)
+    if command and kind in ("", "reclaimed"):
+        kind = classify_error(clean, command=command, error_kind=kind)
     label = _MESSAGES.get(kind) or {
         "lost": "未找到在途操作结果", "timeout": "操作超时", "config": "启动参数不完整",
         "forbidden": "操作未获授权", "probe_error": "远端进程探测失败", "ambiguous": "存在未命名会话，无法确认释卡",
@@ -567,7 +590,7 @@ def failure_summary(detail: str, kind: str = "") -> str:
     marks = re.findall(
         r"\b(?:SSLError|SSLEOFError|ProxyError|MaxRetryError|HTTPStatusError|TimeoutExpired|ReadTimeout|ConnectTimeout|"
         r"ConnectionError|UNEXPECTED_EOF_WHILE_READING|CERTIFICATE_VERIFY_FAILED|"
-        r"400|401|403|410|412|429|500|502|503|504)\b", clean,
+        r"400|401|403|404|410|412|429|500|502|503|504)\b", clean,
     )
     return " · ".join([label, *list(dict.fromkeys(marks))[-3:]])
 
