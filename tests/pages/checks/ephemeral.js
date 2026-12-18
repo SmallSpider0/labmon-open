@@ -5055,4 +5055,77 @@ module.exports = function register(ctx) {
     has(hGuarded, "离线保护已启用", "guard_version>=1 的托管实例应正常显示「离线保护已启用」");
     ok(!hGuarded.includes("旧实例无离线兜底"), "guard_version>=1 的托管实例不应显示「旧实例无离线兜底」");
   });
+
+  t("overview", "#1416 Colab 热卡 draining_release 不误报抢救、expired 优先于 rescuing、真实抢救保持保护", () => {
+    const snap = structuredClone(J("overview_colab.json"));
+    const now = snap.generated || 1700000000;
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const renderCards = warmCards => {
+      const pool = {
+        ...structuredClone(snap.colab_pools[0]),
+        pool_id: "colab:boss", owner: "boss", is_owner: true,
+        provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+        supply_alert: null, rescue_count: 0, grab_attention: null,
+        provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5, sessions_complete: true, guard_version: 1},
+        warm_cards: warmCards,
+        warm_cards_count: warmCards.length,
+      };
+      const C = mkCtx(ovSrc, {...structuredClone(snap), hosts: [], colab_pools: [pool]}, {hash: "#/colab", filename: "overview.js", me: bossMe});
+      C.RR = RR;
+      const html = page(C, "#/colab");
+      clean(html, "#1416 colab draining/expired/rescuing");
+      const cardStart = html.indexOf('<div class="prc">');
+      return cardStart >= 0 ? html.slice(cardStart) : html.slice(html.indexOf('data-colab-pool="colab:boss"'));
+    };
+
+    // 1. 正常主动释卡 draining_release + active + finalizing（无 rescue_until）：不标红、不误报结果抢救中、保持禁用保护
+    const hDrainFin = renderCards([
+      {host_id: "colab-drain-fin", session_name: "labmon-drain-fin", accel: "T4", state: "draining_release",
+       guard_version: 1, guard_state: "active", result_state: "pending", drive_stage: "finalizing",
+       project: "proj-a", jobs_name: "jobs.txt", job_name: "job1", attempt_id: "att-1"},
+    ]);
+    has(hDrainFin, 'data-colab-drive-stage="finalizing"', "draining_release + finalizing 应显示正常收尾校验中阶段");
+    has(hDrainFin, "收尾校验中");
+    has(hDrainFin, 'class="btn mini-btn" disabled', "draining_release 按钮应保持禁用保护且不标红");
+    has(hDrainFin, ">等待收尾</button>", "draining_release 按钮文案应为等待收尾");
+    ok(!hDrainFin.includes("结果抢救中"), "正常 draining_release 绝不可误报红色结果抢救中");
+    ok(!hDrainFin.includes("抢救保护中"), "正常 draining_release 绝不可显示抢救保护中");
+    ok(!hDrainFin.includes('data-cgrab-lbl="剩余抢救"') && !hDrainFin.includes("data-cgrab-cd="), "正常 draining_release 不得露出抢救倒计时");
+    ok(!hDrainFin.includes("colab-guard-item is-bad"), "正常 draining_release 不得标红 guard 提示");
+    ok(!hDrainFin.includes("background:var(--bad)"), "正常 draining_release 圆点不得标红");
+
+    // 1b. 无 drive_stage 的普通 draining_release：回退黄色「等待收尾」徽标
+    const hDrainPlain = renderCards([
+      {host_id: "colab-drain-plain", session_name: "labmon-drain-plain", accel: "T4", state: "draining_release",
+       guard_version: 1, guard_state: "active", result_state: "pending"},
+    ]);
+    has(hDrainPlain, '<span class="badge b-warn tag-sm">等待收尾</span>', "无 drive_stage 的 draining_release 应显示黄色等待收尾徽标");
+    ok(!hDrainPlain.includes("结果抢救中"), "无 drive_stage 的 draining_release 也不得误报结果抢救中");
+
+    // 2. drive_stage=expired 且残留 rescue_until / guard_state=rescuing：交付未确认优先，不被结果抢救中覆盖
+    const hExpired = renderCards([
+      {host_id: "colab-exp", session_name: "labmon-exp", accel: "A100", state: "draining_release",
+       guard_version: 1, guard_state: "rescuing", result_state: "failed", drive_stage: "expired",
+       rescue_until: now + 600, rescue_hard_until: now + 900},
+    ]);
+    has(hExpired, '<span class="badge b-bad tag-sm"', "expired 应显示红色徽标");
+    has(hExpired, ">交付未确认</span>", "expired 应优先显示交付未确认");
+    has(hExpired, 'class="btn mini-btn dz" disabled', "expired 应保持禁用保护按钮");
+    has(hExpired, "colab-guard-item is-bad", "expired 应保留红色未确认提示");
+    ok(!hExpired.includes("结果抢救中"), "expired 绝不可被残留抢救字段覆盖为结果抢救中");
+    ok(!hExpired.includes("抢救保护中"), "expired 按钮不应显示抢救保护中");
+    ok(!hExpired.includes('data-cgrab-lbl="剩余抢救"') && !hExpired.includes("data-cgrab-cd="), "expired 不应再显示抢救倒计时");
+
+    // 3. 真实抢救（guard_state=rescuing / drive_stage=rescuing + rescue_until）：仍正常显示红色结果抢救中、倒计时与抢救保护中
+    const hRescue = renderCards([
+      {host_id: "colab-res", session_name: "labmon-res", accel: "A100", state: "draining_release",
+       guard_version: 1, guard_state: "rescuing", result_state: "failed", drive_stage: "rescuing",
+       rescue_until: now + 600, rescue_hard_until: now + 900},
+    ]);
+    has(hRescue, '<span class="badge b-bad tag-sm">结果抢救中</span>', "真实抢救应显示红色结果抢救中徽标");
+    has(hRescue, 'class="btn mini-btn dz" disabled', "真实抢救应显示红色禁用保护按钮");
+    has(hRescue, ">抢救保护中</button>", "真实抢救按钮应为抢救保护中");
+    has(hRescue, 'data-cgrab-lbl="剩余抢救"', "真实抢救应展示剩余抢救倒计时");
+    has(hRescue, "colab-guard-item is-bad", "真实抢救应展示红色抢救原因");
+  });
 };
