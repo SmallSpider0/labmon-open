@@ -593,6 +593,7 @@ def _merge_provider_metrics(
     is_older_sample: bool,
     merged: dict[str, Any],
     members: list[str],
+    owner: str,
 ) -> bool:
     # 合并非余额字段（按独立 metrics_updated 拒绝乱序旧 rate/active 样本；余额与 Drive 互不覆盖）
     cur_m_t = cur_ps.get("metrics_updated")
@@ -606,14 +607,14 @@ def _merge_provider_metrics(
             continue
         if k == "drive_summary":
             if v is not None:
-                merged["drive_summary"] = normalize_drive_summary(v, members, at=now)
+                merged["drive_summary"] = normalize_drive_summary(v, members, at=now, owner=owner)
             else:
                 merged["drive_summary"] = None
         elif k == "drive":
             if isinstance(v, Mapping):
                 dv = dict(v)
                 if dv.get("pool_summary") is not None:
-                    norm_ds = normalize_drive_summary(dv["pool_summary"], members, at=now)
+                    norm_ds = normalize_drive_summary(dv["pool_summary"], members, at=now, owner=owner)
                     dv["pool_summary"] = norm_ds
                     merged["drive_summary"] = norm_ds
                 merged["drive"] = dv
@@ -701,7 +702,7 @@ def save_provider_state(
                 # 仅当调用方未传显式 updated 且直接以更早墙钟 t 重置展示态时同步展示值，但高水位基准仍不回退
                 merged["balance"] = new_bal_f
 
-        skip_stale_metrics = _merge_provider_metrics(now, cur_ps, req_t, explicit_updated, src, is_older_sample, merged, members)
+        skip_stale_metrics = _merge_provider_metrics(now, cur_ps, req_t, explicit_updated, src, is_older_sample, merged, members, canon_owner)
 
         # 仅在有效推进高水位的余额变化时同步推进 FIFO 账本（与按人拆账共享同一有效余额样本）
         if balance_settled and fifo_fn is not None:

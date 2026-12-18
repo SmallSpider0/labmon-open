@@ -1036,11 +1036,13 @@ def _save_heartbeat_metrics(
     drive_saved: bool | None = None
     raw_usage = body.get("usage")
     has_drive_sum = isinstance(body.get("drive_summary"), Mapping)
-    if isinstance(raw_usage, Mapping) and raw_usage:
+    has_drive = isinstance(body.get("drive"), Mapping)
+    if has_drive or (isinstance(raw_usage, Mapping) and raw_usage):
         from .. import ephemeral as EP
+        raw_usage = raw_usage if isinstance(raw_usage, Mapping) else {}
         usage_patch = dict(raw_usage)
         sampled_at = _extract_usage_sampled_at(body, raw_usage)
-        if sampled_at is not None:
+        if raw_usage and sampled_at is not None:
             usage_patch.setdefault("updated", sampled_at)
         if isinstance(body.get("drive"), Mapping):
             usage_patch["drive"] = dict(body["drive"])
@@ -1048,12 +1050,12 @@ def _save_heartbeat_metrics(
             usage_patch["drive_summary"] = dict(body["drive_summary"])
         try:
             EP.save_colab(owner, usage_patch, t=now)
-            usage_saved = True
-            if has_drive_sum:
+            usage_saved = True if raw_usage else None
+            if has_drive_sum or has_drive:
                 drive_saved = True
         except Exception:  # noqa: BLE001 — 落库失败显式回报 False，让守护保留本地缓存下轮重发（P2-01）
-            usage_saved = False
-            if has_drive_sum:
+            usage_saved = False if raw_usage else None
+            if has_drive_sum or has_drive:
                 drive_saved = False
     elif has_drive_sum:
         try:
@@ -1141,7 +1143,7 @@ def handle_provider_heartbeat(
     if hb_rec.get("duplicate_sample") or hb_rec.get("stale_sample"):
         return _repeat_heartbeat_reply(pid, owner, now, hb_rec)
 
-    from . import sharing
+    from . import drive_plan, sharing
     try:
         sharing.dispatch(pid, hb_rec, now)
     except OSError:
@@ -1261,6 +1263,8 @@ def handle_provider_heartbeat(
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
         "tick": (tick_out.get("pools") or {}).get(pid),
         "pool_members": list(pool["members"]) if pool else [owner],
+        **({"drive_targets": drive_plan.scan_targets(pid, body.get("owner_folder_id"))}
+           if body.get("want_drive_targets") is True and hb_rec.get("drive_share_ready") else {}),
         "idle_release_s": int(pool["idle_release_s"]) if pool else DEFAULT_IDLE_RELEASE_S,
     }
 

@@ -502,17 +502,16 @@ def pool_user_path(pool_root, user, *rest):
     return "/".join(parts)
 
 
+def drive_identity(about):
+    """Google 账号标识只在本机作散列比对。"""
+    user = about.get("user")
+    pid = user.get("permissionId") if isinstance(user, dict) else None
+    return hashlib.sha256(pid.encode()).hexdigest() if isinstance(pid, str) and pid.strip() else ""
+
+
 def _entry_size_bytes(item: Dict[str, Any]) -> int:
     raw_sz = item.get("Size") if "Size" in item else item.get("size")
-    if isinstance(raw_sz, bool) or raw_sz is None:
-        return 0
-    try:
-        v = float(raw_sz)
-    except (TypeError, ValueError):
-        return 0
-    if not math.isfinite(v) or v < 0:
-        return 0
-    return int(round(v))
+    return EP._nonneg_bytes(raw_sz) or 0
 
 
 def _entry_is_dir(item: Dict[str, Any]) -> bool:
@@ -542,6 +541,112 @@ def apply_pool_membership(
     return out
 
 
+DRIVE_PUBLIC_DIRS = ("cache", "datasets")
+SUBDIR_LIMIT = 20
+
+
+def count_drive_dir(group, name, tail, size, is_dir):
+    """父目录计全部文件，子目录只按第一段计数。末段文件名绝不进入分组。"""
+    row = group.setdefault(name, {"name": name, "bytes": 0, "files": 0, "subdirs": {}})
+    if not is_dir:
+        row["bytes"] += size
+        row["files"] += 1
+    if tail and (is_dir or len(tail) > 1):
+        child = tail[0] if CDS._IDENT_RE.fullmatch(tail[0]) else "其他"
+        part = row["subdirs"].setdefault(child, {"name": child, "bytes": 0, "files": 0})
+        if not is_dir:
+            part["bytes"] += size
+            part["files"] += 1
+
+
+def _rank_subdirs(ordered, keep=None):
+    """按字节排名或保留合并后入选的名字，其余连同匿名项只计一次。"""
+    if keep is None:
+        names = [row["name"] for row in ordered if row["name"] != "其他"]
+        keep = set(names[:SUBDIR_LIMIT])
+    top = [row for row in ordered if row["name"] in keep and row["name"] != "其他"]
+    rest = [row for row in ordered if row["name"] not in keep or row["name"] == "其他"]
+    if rest:
+        top.append(dict(name="其他", **{k: sum(r[k] for r in rest) for k in ("bytes", "files")}))
+    return top
+
+
+def drive_dirs(rows, *, public=False, rank=True):
+    """采集与读写快照共用的目录白名单、排序及长尾合并。"""
+    def count(value):
+        return value if type(value) is int and 0 <= value < 2**63 else 0
+
+    def clean(item):
+        return {k: count(item.get(k)) for k in ("bytes", "files")}
+
+    def order(row):
+        return -row["bytes"], row["name"]
+
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        if not isinstance(name, str) or (name != "其他" and not CDS._IDENT_RE.fullmatch(name)) or (public and name not in DRIVE_PUBLIC_DIRS):
+            continue
+        children = row.get("subdirs")
+        if isinstance(children, dict):
+            children = list(children.values())
+        parts = {}
+        for child in children if isinstance(children, list) else ():
+            if not isinstance(child, dict):
+                continue
+            key = child.get("name")
+            if not isinstance(key, str) or not CDS._IDENT_RE.fullmatch(key):
+                key = "其他"
+            part = parts.setdefault(key, dict(name=key, bytes=0, files=0))
+            for k, v in clean(child).items():
+                part[k] += v
+        ordered = sorted(parts.values(), key=lambda part: (part["name"] == "其他", order(part)))
+        top = _rank_subdirs(ordered) if rank else ordered
+        result.append(dict(name=name, subdirs=top, **clean(row)))
+    return sorted(result, key=order)[:POOL_PROJECTS_PER_USER_MAX]
+
+
+def merge_dirs(personal, pooled):
+    """本人两处同名目录合并显示，沿用子目录排序和长尾口径。"""
+    merged = {}
+    for row in personal + pooled:
+        group = merged.setdefault(row["name"], dict(name=row["name"], bytes=0, files=0, subdirs=[]))
+        group["bytes"] += row["bytes"]
+        group["files"] += row["files"]
+        group["subdirs"].extend(row["subdirs"])
+    return drive_dirs(merged.values())
+
+
+def normalize_dirs(raw, out):
+    # 持久化和传输时保留合并候选，按查看者合并后再排前 20。
+    if raw.get("truncated") is True:
+        out["truncated"] = True
+    for key in ("project_dirs", "shared_dirs"):
+        if isinstance(raw.get(key), list):
+            out[key] = drive_dirs(raw[key], public=key == "shared_dirs", rank=False)
+
+
+def member_folders(entries):
+    """键为实际用户名。重名或无 ID 的目录只汇总占用。"""
+    folders = {}
+    for item in entries:
+        if not _entry_is_dir(item):
+            continue
+        parts = item["Path"].split("/")
+        if len(parts) == 2 and parts[0] == "users" and CDS._IDENT_RE.fullmatch(parts[1]):
+            user = parts[1]
+            folders[user] = None if user in folders else item.get("ID")
+    return folders
+
+
+def copy_folder_id(raw, out):
+    fid = raw.get("folder_id")
+    if isinstance(fid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", fid):
+        out["folder_id"] = fid
+
+
 def aggregate_pool_drive_usage(
     entries: Sequence[Dict[str, Any]],
     *,
@@ -550,10 +655,11 @@ def aggregate_pool_drive_usage(
     trashed_bytes: Optional[int] = None,
     scan_root: str = "",
     entries_relative_to_root: bool = False,
+    owner: str = "",
 ) -> Optional[Dict[str, Any]]:
     """沿用现有 Drive 文件列表按双层目录汇总池空间占用（零新增慢递归，支持任意多位成员，对齐 #1169/#1173）。
 
-    - 统一按 `scan_root`（如全盘 `""` 或降级 `"labmon"`）计算相对路径；若 `scan_root` 未覆盖 `pool_root`，
+    - 统一按 `scan_root`（如相对根 `""` 或 `"labmon"`）计算相对路径；若 `scan_root` 未覆盖 `pool_root`，
       返回 `None`（绝不生成虚假全零汇总）；
     - 识别 `<pool_root>/users/<user>` 空目录保留 0 字节记录，确保离池残留空目录可见；
     - 严格区分 `members=None`（未知成员集合，默认 `in_pool=True`）与 `members=[]`（显式空集合，全部 `in_pool=False`）；
@@ -580,7 +686,9 @@ def aggregate_pool_drive_usage(
     shared_by_cat: Dict[str, int] = {k: 0 for k in CDS.SHARED_ASSET_CATEGORIES}
     shared_by_cat["other"] = 0
     by_user_bytes: Dict[str, int] = {}
-    by_user_projs: Dict[str, Dict[str, int]] = {}
+    by_user_projs: Dict[str, dict] = {}
+    folder_rows = []
+    public: dict = {}
     other_bytes = 0
 
     for item in entries:
@@ -589,7 +697,9 @@ def aggregate_pool_drive_usage(
         raw_path = item.get("Path") if isinstance(item.get("Path"), str) else (
             item.get("path") if isinstance(item.get("path"), str) else item.get("Name") or item.get("name") or ""
         )
-        parts = [p for p in str(raw_path).replace("\\", "/").strip("/").split("/") if p]
+        parts = str(raw_path).split("/")
+        if any(not part or part in (".", "..") or "\\" in part for part in parts):
+            continue
         if rel_root_segs:
             if len(parts) < len(rel_root_segs) or parts[:len(rel_root_segs)] != rel_root_segs:
                 continue
@@ -599,44 +709,44 @@ def aggregate_pool_drive_usage(
         if not sub:
             continue
 
-        if _entry_is_dir(item):
-            # 保留 users/<user> 目录的零字节记录，避免空目录或离池残留目录被吞掉
-            if len(sub) >= 2 and sub[0] == "users" and CDS._IDENT_RE.fullmatch(sub[1]):
-                by_user_bytes.setdefault(sub[1], 0)
-                if len(sub) >= 4 and sub[2] == "projects" and CDS._IDENT_RE.fullmatch(sub[3]):
-                    by_user_projs.setdefault(sub[1], {}).setdefault(sub[3], 0)
-            continue
-
-        sz = _entry_size_bytes(item)
-        if sub[0] == "shared" and len(sub) >= 2:
-            if sub[1] in CDS.SHARED_ASSET_CATEGORIES and len(sub) >= 3:
-                shared_by_cat[sub[1]] += sz
-            else:
-                shared_by_cat["other"] += sz
-        elif sub[0] == "users" and len(sub) >= 3 and CDS._IDENT_RE.fullmatch(sub[1]):
+        is_dir = _entry_is_dir(item)
+        sz = 0 if is_dir else _entry_size_bytes(item)
+        depth = len(sub) - int(not is_dir)
+        if sub[0] == "shared" and depth >= 2:
+            cat = sub[1]
+            if cat in DRIVE_PUBLIC_DIRS:
+                count_drive_dir(public, cat, sub[2:], sz, is_dir)
+            if cat not in CDS.SHARED_ASSET_CATEGORIES and cat not in DRIVE_PUBLIC_DIRS:
+                cat = "other"
+            shared_by_cat[cat] = shared_by_cat.get(cat, 0) + sz
+        elif sub[0] == "users" and depth >= 2 and CDS._IDENT_RE.fullmatch(sub[1]):
             uname = sub[1]
+            if is_dir and len(sub) == 2:
+                folder_rows.append(dict(item, Path="/".join(sub)))
             by_user_bytes[uname] = by_user_bytes.get(uname, 0) + sz
-            if len(sub) >= 5 and sub[2] == "projects" and CDS._IDENT_RE.fullmatch(sub[3]):
-                pmap = by_user_projs.setdefault(uname, {})
-                pmap[sub[3]] = pmap.get(sub[3], 0) + sz
+            if depth >= 4 and sub[2] == "projects" and (CDS._IDENT_RE.fullmatch(sub[3]) or sub[3] == "其他"):
+                count_drive_dir(by_user_projs.setdefault(uname, {}), sub[3], sub[4:], sz, is_dir)
         else:
             other_bytes += sz
 
-    sorted_users = sorted(by_user_bytes.keys(), key=lambda u: (-by_user_bytes[u], u))
+    sorted_users = sorted(by_user_bytes, key=lambda u: (u.lower() != owner.lower(), -by_user_bytes[u], u))
     kept_users = sorted_users[:POOL_USERS_MAX]
     overflow_users = sorted_users[POOL_USERS_MAX:]
     overflow_bytes = sum(by_user_bytes[u] for u in overflow_users)
 
     by_user: Dict[str, Dict[str, Any]] = {}
+    folders = member_folders(folder_rows)
     for uname in kept_users:
-        projs = by_user_projs.get(uname, {})
-        sorted_projs = dict(sorted(projs.items(), key=lambda kv: (-kv[1], kv[0]))[:POOL_PROJECTS_PER_USER_MAX])
+        projs = by_user_projs.get(uname, {}) if folders.get(uname, True) else {}
+        dirs = drive_dirs(projs.values(), rank=False)
         in_pool = True if member_set is None else (uname in member_set)
         by_user[uname] = {
             "bytes": int(by_user_bytes[uname]),
             "in_pool": in_pool,
-            "projects": sorted_projs,
+            "projects": {r["name"]: r["bytes"] for r in dirs},
+            "project_dirs": dirs,
         }
+        copy_folder_id({"folder_id": folders.get(uname)}, by_user[uname])
     shared_total = sum(shared_by_cat.values())
     users_total = sum(u["bytes"] for u in by_user.values())
     total_other = int(other_bytes + overflow_bytes)
@@ -645,67 +755,160 @@ def aggregate_pool_drive_usage(
         "pool_root": norm_root,
         "shared": int(shared_total),
         "shared_by_cat": shared_by_cat,
+        "shared_dirs": drive_dirs(public.values(), public=True, rank=False),
+        "users_bytes": users_total + overflow_bytes,
         "by_user": by_user,
         "trash": trash_val,
         "other": total_other,
         "total": int(shared_total + users_total + total_other),
     }
+    if any(len(group) > POOL_PROJECTS_PER_USER_MAX for group in by_user_projs.values()):
+        res["truncated"] = True
     if overflow_users:
         res["by_user_truncated"] = True
     return res
 
 
-def fit_colab_payload_budget(payload: Dict[str, Any], *, max_bytes: int = EP.COLAB_MAX_BYTES) -> Dict[str, Any]:
-    """按 client.py 实际 UTF-8 JSON 编码字节数裁剪可选 Drive 明细，严格守住 8 KiB 上限，绝不阻断 CU 主摘要。"""
-    def _encoded_len(obj: Dict[str, Any]) -> int:
-        return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+def owner_summary(summary):
+    """看板与本机预演共用。成员只保留总量和在池状态。"""
+    safe = {k: summary[k] for k in ("shared", "trash", "at", "truncated") if k in summary}
+    safe["by_user"] = {name: dict(bytes=row["bytes"], in_pool=row.get("in_pool", True))
+                       for name, row in summary.get("by_user", {}).items()}
+    return safe
 
+
+def local_pool_owner(pool):
+    """CLI 不推断成员顺序，只认本机设置中绑定的池主目录。"""
+    from .colab_drive_setup import config_path
+    from .colab_pool.model import colab_pool_id
+    for user, row in pool.get("by_user", {}).items():
+        if not row.get("folder_id") or not CDS._IDENT_RE.fullmatch(user):
+            continue
+        pid = colab_pool_id(user)
+        cfg = load_json(config_path(pid), {})
+        if (isinstance(cfg, dict) and cfg.get("pool_id") == pid and cfg.get("owner_id") == row["folder_id"]
+                and cfg.get("pool_root") == pool.get("pool_root")):
+            return user
+    return ""
+
+
+def preview_drive(drive, owner):
+    """预演与看板用相同的成员汇总和同名目录归并。"""
+    scan = dict(drive.get("scan") or {})
+    pool = scan.get("pool_summary") or {}
+    if "pool_summary" in drive:
+        drive = dict(drive, pool_summary=owner_summary(drive["pool_summary"] or {}))
+    if not pool:
+        return drive
+    mine = pool.get("by_user", {}).get(owner, {})
+    scan["project_dirs"] = merge_dirs(scan.get("project_dirs", []), mine.get("project_dirs", []))
+    scan["shared_dirs"] = merge_dirs(scan.get("shared_dirs", []), pool.get("shared_dirs", []))
+    scan["pool_summary"] = owner_summary(pool)
+    return dict(drive, scan=scan)
+
+
+def _compact_subdirs(scan, pool, owner):
+    """先按合并字节确定入选名称，再分别压缩两侧。未知池主时保留各候选的并集。"""
+    def compact(row, keep):
+        children = row.get("subdirs") or []
+        if len(children) <= SUBDIR_LIMIT:
+            return
+        row["subdirs"] = _rank_subdirs(children, keep)
+
+    def names(rows):
+        return {c["name"] for c in merge_dirs(rows, [])[0]["subdirs"]}
+
+    users = pool.get("by_user", {})
+    for key in ("project_dirs", "shared_dirs"):
+        local = {r["name"]: r for r in scan.get(key, [])}
+        selected = {k: names([r]) for k, r in local.items()}
+        sources = users.items() if key == "project_dirs" else [(owner, pool)]
+        for user, source in sources:
+            for row in source.get(key, []):
+                name = row["name"]
+                keep = names([row])
+                if name in local and (not owner or user.lower() == owner.lower()):
+                    combined = names([local[name], row])
+                    keep.update(combined)
+                    selected[name].update(combined)
+                compact(row, keep)
+        for name, row in local.items():
+            compact(row, selected[name])
+
+
+def trim_drive_details(payload, scan, pool, budget, *, owner="", compact=False):
+    """客户端上报和看板存储共用。先去重复映射、再舍弃小目录明细，最后逐行裁剪。"""
+    def size(obj):
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":") if compact else None).encode())
+
+    if size(payload) <= budget:
+        return
+    users = pool.get("by_user", {})
+    groups = [scan, pool, *users.values()]
+    for group in groups:
+        if "project_dirs" in group:
+            group.pop("projects", None)
+    if size(payload) <= budget:
+        return
+    if scan:
+        for key, field in (("projects_bytes", "project_dirs"), ("shared_bytes", "shared_dirs")):
+            if field in scan and key not in scan:
+                scan[key] = sum(row["bytes"] for row in scan[field])
+        _compact_subdirs(scan, pool, owner)
+        if size(payload) <= budget:
+            return
+    scan["truncated"] = True
+    if pool:
+        pool["truncated"] = True
+        pool.setdefault("users_bytes", sum(u["bytes"] for u in users.values()))
+    rows = [(row, group[key]) for group in groups for key in ("project_dirs", "shared_dirs")
+            for row in group.get(key, [])]
+    rows.sort(key=lambda pair: (pair[0]["bytes"], pair[0]["name"]))
+    excess = size(payload) - budget
+    for row, _ in rows:
+        if excess <= 0:
+            return
+        if row.get("subdirs"):
+            excess -= size(row["subdirs"]) - 2
+            row["subdirs"] = []
+    for row, group_rows in rows:
+        if excess <= 0:
+            return
+        excess -= size(row) + (0 if len(group_rows) == 1 else 1 if compact else 2)
+        group_rows.remove(row)
+    if excess <= 0:
+        return
+    for group in groups:
+        for key in ("projects", "project_dirs", "shared_dirs"):
+            group.pop(key, None)
+    if size(payload) <= budget:
+        return
+    pool["by_user_truncated"] = True
+    excess = size(payload) - budget
+    for user in sorted(users, key=lambda u: (u.lower() == owner.lower(), users[u]["bytes"], u)):
+        if excess <= 0:
+            break
+        row = users.pop(user)
+        excess -= size({user: row}) - 2 + (0 if not users else 1 if compact else 2)
+        if "other" in pool:
+            previous = pool["other"]
+            pool["other"] += row["bytes"]
+            excess += size(pool["other"]) - size(previous)
+
+
+def fit_colab_payload_budget(payload: Dict[str, Any], *, max_bytes: int = EP.COLAB_MAX_BYTES, owner="") -> Dict[str, Any]:
+    """按 client.py 实际 UTF-8 JSON 编码字节数裁剪可选 Drive 明细，保留精确总量。"""
     budget = max(512, int(max_bytes) - 64)
-    if _encoded_len(payload) <= budget:
+    raw = json.dumps(payload, ensure_ascii=False)
+    if len(raw.encode()) <= budget:
         return payload
-
-    out = json.loads(json.dumps(payload, ensure_ascii=False))
-    drive = out.get("drive")
-    if not isinstance(drive, dict):
-        return out
+    out = json.loads(raw)
+    drive = out.get("drive") or {}
     scan = drive.get("scan")
-    if not isinstance(scan, dict):
-        return out
-
-    ps = scan.get("pool_summary")
-    if isinstance(ps, dict) and isinstance(ps.get("by_user"), dict):
-        # 1. 优先省略每个成员的 projects 明细，保留核心 shared / by_user.bytes / in_pool / trash
-        for uobj in ps["by_user"].values():
-            if isinstance(uobj, dict):
-                uobj.pop("projects", None)
-        if _encoded_len(out) <= budget:
-            return out
-        # 2. 仍超限则按字节数降序保留头部成员并将长尾归入 other
-        items = sorted(
-            ps["by_user"].items(),
-            key=lambda kv: (-int(kv[1].get("bytes", 0)) if isinstance(kv[1], dict) else 0, kv[0]),
-        )
-        while items and _encoded_len(out) > budget:
-            _, dropped = items.pop()
-            if isinstance(dropped, dict):
-                ps["other"] = int(ps.get("other") or 0) + int(dropped.get("bytes") or 0)
-            ps["by_user"] = dict(items)
-            ps["by_user_truncated"] = True
-        if _encoded_len(out) <= budget:
-            return out
-
-    # 3. 仍超限则裁剪旧版 scan.projects 列表
-    if isinstance(scan.get("projects"), dict):
-        p_items = sorted(scan["projects"].items(), key=lambda kv: (-float(kv[1]), kv[0]))
-        while p_items and _encoded_len(out) > budget:
-            p_items.pop()
-            scan["projects"] = dict(p_items)
-        if _encoded_len(out) <= budget:
-            return out
-
-    # 4. 极端情况下省略可选 scan 保留 Drive 总额与 CU 主摘要
-    if _encoded_len(out) > budget:
-        drive.pop("scan", None)
+    if isinstance(scan, dict):
+        trim_drive_details(out, scan, scan.get("pool_summary") or {}, budget, owner=owner)
+        if len(json.dumps(out, ensure_ascii=False).encode()) > budget:
+            drive["scan"] = None
     return out
 
 
@@ -721,6 +924,8 @@ def normalize_pool_drive_summary(raw: object) -> Optional[Dict[str, Any]]:
             if allow_none:
                 return None
             raise ValueError(f"{label} 不能为空")
+        if type(val) is int and val >= 0:
+            return val
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or val < 0:
             raise ValueError(f"{label} 须为非负整数")
         return int(round(float(val)))
@@ -757,6 +962,8 @@ def normalize_pool_drive_summary(raw: object) -> Optional[Dict[str, Any]]:
                     assert pb is not None
                     projs[pname] = pb
             entry["projects"] = projs
+        copy_folder_id(uobj, entry)
+        normalize_dirs(uobj, entry)
         by_user[uname] = entry
 
     out: Dict[str, Any] = {
@@ -766,6 +973,9 @@ def normalize_pool_drive_summary(raw: object) -> Optional[Dict[str, Any]]:
         "other": other,
         "total": shared + other + sum(u["bytes"] for u in by_user.values()),
     }
+    normalize_dirs(raw, out)
+    if "users_bytes" in raw:
+        out["users_bytes"] = _nonneg_int(raw["users_bytes"], "pool_summary.users_bytes")
     if raw.get("by_user_truncated") is True:
         out["by_user_truncated"] = True
     if isinstance(raw.get("pool_root"), str) and raw["pool_root"].strip():

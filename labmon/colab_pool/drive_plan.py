@@ -67,6 +67,28 @@ def bindings(conn, pid):
             for name, bid, gen, fid, st in rows}
 
 
+def scan_targets(pid, owner_folder_id):
+    """供给端低频请求。只给当前绑定下的自定义交付根，不含文件或子项。"""
+    with DB.colab_read_conn() as conn:
+        if conn is None or not DB._has_table(conn, "colab_drive_shares"):
+            return {}
+        shares = bindings(conn, pid)
+        owner = shares.get(colab_pool_owner(pid)) or {}
+        if not owner_folder_id or owner.get("folder_id") != owner_folder_id or owner["state"] != "shared":
+            return {}
+        targets = {}
+        rows = conn.execute("""SELECT submitted_by,meta_json FROM colab_attempts
+                               WHERE pool_id=? AND meta_json LIKE '%"relative_dir"%'""", (pid,))
+        for user, raw in rows:
+            plan = _json_loads_dict(raw).get("drive_plan") or {}
+            binding = shares.get(user.lower())
+            path = plan.get("relative_dir")
+            if (plan.get("mode") == "auto" and path and path.split("/")[0] != "projects"
+                    and matches(plan, binding)):
+                targets.setdefault(binding["folder_id"], set()).add(DS.strict_relative(path))
+        return {fid: sorted(paths) for fid, paths in targets.items()}
+
+
 def policy(conn, pid, now, ps=None):
     from .. import agent
     status = agent.provider_status(pid, t=now)

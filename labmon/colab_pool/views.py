@@ -1995,6 +1995,18 @@ def _overview_provider_state(conn: sqlite3.Connection | None, pool: Mapping[str,
     return dict(pool.get("provider_state") or {})
 
 
+def _overview_owner_fields(item, p, raw_ps, lots, next_lot, pre_open):
+    """仅池主可见的订阅、批次和已脱敏的个人 Drive 额度。"""
+    item.update(pending_invites_count=int(p.get("pending_invites_count") or 0), has_custom_config=bool(p.get("has_custom_config")))
+    item["lots"] = lots
+    item["next_lot"] = next_lot
+    item["pre_open"] = pre_open
+    if isinstance(raw_ps.get("subscription"), Mapping):
+        item["subscription"] = dict(raw_ps["subscription"])
+    if isinstance(raw_ps.get("drive"), Mapping):
+        item["drive"] = dict(raw_ps["drive"])
+
+
 def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
     """供 users.view 投影到 /overview.json 的 colab_pools 列表（严格仅本人所属池，绝不向非池主泄露订阅与个人明细）。"""
     from .. import ephemeral as EP
@@ -2109,6 +2121,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "job_counts": p["job_counts"],
                 "active_leases": p["active_leases"],
                 "drive_summary": p["drive_summary"],
+                "drive_storage": p["drive_storage"],
                 "cu_summary": p.get("cu_summary"),
                 "balance": raw_ps.get("balance"),
                 "rate": raw_ps.get("rate"),
@@ -2134,14 +2147,7 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "member_stats": member_stats,
             }
             if is_own:
-                item.update(pending_invites_count=int(p.get("pending_invites_count") or 0), has_custom_config=bool(p.get("has_custom_config")))
-                item["lots"] = lots
-                item["next_lot"] = next_lot
-                item["pre_open"] = pre_open
-                if isinstance(raw_ps.get("subscription"), Mapping):
-                    item["subscription"] = dict(raw_ps["subscription"])
-                if isinstance(raw_ps.get("drive"), Mapping):
-                    item["drive"] = dict(raw_ps["drive"])
+                _overview_owner_fields(item, p, raw_ps, lots, next_lot, pre_open)
             out.append(item)
     attach_my_drive(out, who, links=False)
     return out

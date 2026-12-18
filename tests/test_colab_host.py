@@ -2674,7 +2674,7 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
         pid, _alice, prov_tok = _seed_pool_env(self)
         sent_bodies: list[dict[str, Any]] = []
         usage_vals = [{"cu_balance": 50.0}, {"cu_balance": 42.0}]
-        drive_vals = [{"scan": {"pool_summary": {"shared": 100, "by_user": {}, "trash": 0}}}, {"scan": {"pool_summary": {"shared": 200, "by_user": {}, "trash": 0}}}]
+        drive_vals = [{"total_gb": 30, "scan": {"pool_summary": {"shared": 100, "by_user": {}, "trash": 0}}}, {"scan": {"pool_summary": {"shared": 200, "by_user": {}, "trash": 0}}}]
         d: CH.ColabHostDaemon
         def fake_req(_b: str, _m: str, _p: str, bd: dict[str, Any] | None, _to: float) -> tuple[int, dict[str, Any]]:
             sent_bodies.append(dict(bd or {}))
@@ -2701,7 +2701,25 @@ class ColabHostCodexReviewRegressionTest(MediumTest):
             self.assertIsNone(d._pending_usage)
             self.assertIsNone(d._pending_drive_summary)
             self.assertEqual(sent_bodies[1]["usage"], {"cu_balance": 42.0})
+            self.assertEqual(sent_bodies[0]["drive"]["total_gb"], 30)
+            self.assertNotIn("pool_summary", sent_bodies[0]["drive"].get("scan", {}))
             self.assertEqual(sent_bodies[1]["drive_summary"]["shared"], 200)
+
+    def test_drive_pending_cleared_on_identity_failure(self):
+        pid, _, token = _seed_pool_env(self)
+        d = CH.ColabHostDaemon(pool_id=pid, urls=["https://p.local"], token=token, pool_root="labmon_pool",
+                               state_path=self.tmp / "drive.json", drive_auth=mock.Mock(),
+                               runner=lambda *a: (0, "", ""), clock=lambda: T0, sleep=lambda _: None,
+                               requester=lambda *a: (200, {"ok": True, "drive_targets": {"home": ["alt"]}}))
+        d._pending_drive_summary = {"by_user": {"bob": {"bytes": 12}}}
+        d.sharing.runtime = (d.drive_auth, {"owner_id": "owner", "identity": "identity", "root_folder_id": "root"})
+        d.send_heartbeat(sessions=[], include_usage=False)
+        with mock.patch.object(CH, "read_colab_usage", return_value=(None, None, "ok")), \
+             mock.patch.object(EP, "read_drive_quota", return_value=None) as quota:
+            d._refresh_usage_and_drive_cache(force=True)
+        self.assertEqual(quota.call_args.kwargs["drive_targets"], {"home": ["alt"]})
+        self.assertEqual(quota.call_args.kwargs["binding"], d.sharing.runtime[1])
+        self.assertIsNone(d._pending_drive_summary)
 
     def test_codex_r3_p2_slow_include_usage_never_blocks_hb_lock(self) -> None:
         import threading

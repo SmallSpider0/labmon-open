@@ -376,6 +376,16 @@ class PoolFlow(MediumTest):
         self.assertEqual(self.transaction(lambda conn, grab, card: card["state"]), "start_pending")
         self.assertEqual(self.exchange()[0]["attempt_id"], job["attempt_id"])
 
+    def test_custom_drive_targets_follow_current_binding(self):
+        self.reserve()
+        self.transaction(lambda conn, g, c: sync._owner_binding(conn, self.pid, "owner", self.now))
+        self.assertEqual(DP.scan_targets(self.pid, "wrong"), {})
+        request = dict(self.hb, sample_id="targets", observed_at=self.now, owner_folder_id="owner", want_drive_targets=True)
+        reply = CLP.handle_provider_heartbeat(self.pid, request, provider_id="p1", t=self.now)
+        self.assertEqual(reply["drive_targets"], {"home": ["alt"]})
+        self.transaction(lambda conn, g, c: conn.execute("UPDATE colab_drive_shares SET generation=generation+1"))
+        self.assertEqual(DP.scan_targets(self.pid, "owner"), {})
+
     def test_hot_and_revoke(self):
         res = self.reserve("clone")
         self.assertFalse(leases._dispatch_reserved_pool_lease_start(self.pid, res, self.now,

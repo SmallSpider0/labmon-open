@@ -362,7 +362,7 @@ class DriveQuotaTest(MediumTest):
             sleep=lambda _: None,
         )
 
-    def _fake_client(self, quota: dict | None, full_res=(None, None), labmon_res=(None, None), *, trash_ok: bool = True):
+    def _fake_client(self, quota: dict | None, labmon_res=(None, None), *, trash_ok: bool = True):
         calls: list[tuple] = []
 
         class _Client:
@@ -373,12 +373,18 @@ class DriveQuotaTest(MediumTest):
                 calls.append(("about",))
                 if isinstance(quota, Exception):
                     raise quota
-                return {"storageQuota": quota} if isinstance(quota, dict) else {}
+                return {"storageQuota": quota, "user": {"permissionId": "demo"}} if isinstance(quota, dict) else {}
 
-            def list_tree_entries(self, root_segments=(), *, max_entries=50000, timeout_s=30.0):
+            root_id = "root"
+
+            def scan_root_id(self, segments, *, deadline):
+                return "labmon-id"
+
+            def list_tree_entries(self, root_segments=(), *, max_entries=50000, timeout_s=30.0, names_for=None, start_id=None):
                 segs = tuple(root_segments)
                 calls.append(("tree", segs, max_entries))
-                return labmon_res if segs == ("labmon",) else full_res
+                assert segs == ("labmon",)
+                return labmon_res
 
             def empty_trash(self):
                 calls.append(("empty_trash",))
@@ -391,22 +397,22 @@ class DriveQuotaTest(MediumTest):
     def test_drive_v3_about_quota_and_cache_hit(self):
         """#712/#1239：纯 Python Drive v3 读取 storageQuota 并首次触发扫描写入脱敏缓存；live 未变时不重扫。"""
         entries = [
-            {"Path": "labmon/projects/proj-a/runs/j1/ckpt.pt", "Size": 2 * GIB, "IsDir": False},
-            {"Path": "labmon/datasets/ds.tar", "Size": 3 * GIB, "IsDir": False},
+            {"Path": "projects/proj-a/runs/j1/ckpt.pt", "Size": 2 * GIB, "IsDir": False},
+            {"Path": "datasets/ds.tar", "Size": 3 * GIB, "IsDir": False},
         ]
         sq = {"limit": str(100 * GIB), "usage": str(60 * GIB), "usageInDriveTrash": str(5 * GIB)}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LABMON_STATE": tmp}):
-            c1, cls1 = self._fake_client(sq, full_res=(entries, None))
+            c1, cls1 = self._fake_client(sq, labmon_res=(entries, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls1):
                 d = EP.read_drive_quota(now=T0, auth_provider=self._make_provider())
             self.assertEqual((d["remote"], d["total_gb"], d["used_gb"], d["trash_gb"], d["free_gb"]), ("drive", 100.0, 60.0, 5.0, 40.0))
-            self.assertEqual(d["scan"]["scope"], "full")
+            self.assertEqual(d["scan"]["scope"], "labmon_only")
             self.assertEqual(d["scan"]["projects"], {"proj-a": 2.0})
             self.assertEqual(d["scan"]["shared"]["datasets"], 3.0)
             self.assertEqual([x[0] for x in c1], ["about", "tree"])
 
             # 已有缓存且 live 未变时不重跑 list_tree_entries
-            c2, cls2 = self._fake_client(sq, full_res=(entries, None))
+            c2, cls2 = self._fake_client(sq, labmon_res=(entries, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls2):
                 d2 = EP.read_drive_quota(now=T0 + 120, auth_provider=self._make_provider(now=T0 + 120))
             self.assertEqual(d2["trash_gb"], 5.0)
@@ -415,37 +421,65 @@ class DriveQuotaTest(MediumTest):
     def test_gate_delta_64mib_cooldown_and_force_scan_drive(self):
         """#712/#1239：方案 D 门控——仅当 |live - last_live| >= 64 MiB 且满冷却（45m）或显式 --scan-drive 时触发扫描。"""
         mib = 1024 * 1024
-        e1 = [{"Path": "labmon/projects/proj-a/a.bin", "Size": 1 * GIB, "IsDir": False}]
-        e2 = [{"Path": "labmon/projects/proj-a/a.bin", "Size": 2 * GIB, "IsDir": False}]
+        e1 = [{"Path": "projects/proj-a/a.bin", "Size": 1 * GIB, "IsDir": False}]
+        e2 = [{"Path": "projects/proj-a/a.bin", "Size": 2 * GIB, "IsDir": False}]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LABMON_STATE": tmp}):
-            c1, cls1 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB), "usageInDriveTrash": str(1 * GIB)}, full_res=(e1, None))
+            c1, cls1 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB), "usageInDriveTrash": str(1 * GIB)}, labmon_res=(e1, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls1):
                 d1 = EP.read_drive_quota(now=T0, auth_provider=self._make_provider())
             self.assertEqual(len(c1), 2)
             self.assertEqual(d1["scan"]["projects"]["proj-a"], 1.0)
 
-            c2, cls2 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 100 * mib), "usageInDriveTrash": str(1 * GIB)}, full_res=(e2, None))
+            c2, cls2 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 100 * mib), "usageInDriveTrash": str(1 * GIB)}, labmon_res=(e2, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls2):
                 d2 = EP.read_drive_quota(now=T0 + 600, auth_provider=self._make_provider(now=T0 + 600))
             self.assertEqual(len(c2), 1, "未满冷却不触发扫描")
             self.assertEqual(d2["scan"]["projects"]["proj-a"], 1.0)
 
-            c3, cls3 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 32 * mib), "usageInDriveTrash": str(1 * GIB)}, full_res=(e2, None))
+            c3, cls3 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 32 * mib), "usageInDriveTrash": str(1 * GIB)}, labmon_res=(e2, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls3):
                 d3 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 10, auth_provider=self._make_provider(now=T0 + EP.DRIVE_SCAN_COOL_S + 10))
             self.assertEqual(len(c3), 1, "变动不足 64 MiB 不触发扫描")
 
-            c4, cls4 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 64 * mib), "usageInDriveTrash": str(1 * GIB)}, full_res=(e2, None))
+            c4, cls4 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 64 * mib), "usageInDriveTrash": str(1 * GIB)}, labmon_res=(e2, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls4):
                 d4 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 20, auth_provider=self._make_provider(now=T0 + EP.DRIVE_SCAN_COOL_S + 20))
             self.assertEqual(len(c4), 2, "变动 >=64 MiB 且满冷却应触发重扫")
             self.assertEqual(d4["scan"]["projects"]["proj-a"], 2.0)
 
-            c5, cls5 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 64 * mib), "usageInDriveTrash": str(1 * GIB)}, full_res=(e1, None))
+            c5, cls5 = self._fake_client({"limit": str(100 * GIB), "usage": str(10 * GIB + 64 * mib), "usageInDriveTrash": str(1 * GIB)}, labmon_res=(e1, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls5):
                 d5 = EP.read_drive_quota(now=T0 + EP.DRIVE_SCAN_COOL_S + 25, scan=True, auth_provider=self._make_provider(now=T0 + EP.DRIVE_SCAN_COOL_S + 25))
             self.assertEqual(len(c5), 2, "--scan-drive 强制触发")
             self.assertEqual(d5["scan"]["projects"]["proj-a"], 1.0)
+
+    def test_subdirs_top_and_private_names(self):
+        entries = [dict(Path=f"labmon/projects/demo/d{i}/deep/private.bin", Size=i) for i in range(1, 23)]
+        entries += [
+            dict(Path="labmon/projects/demo/直接文件", Size=9),
+            dict(Path="labmon/projects/demo/bad@name/f", Size=3),
+            dict(Path="labmon/cache/pip/wheels/f", Size=7),
+            dict(Path="labmon/cache/pip/another", Size=5),
+            dict(Path="labmon/datasets/empty", IsDir=True),
+            dict(Path="labmon/weights/hidden/f", Size=2),
+            dict(Path="privatefolder/hidden/f", Size=40),
+        ]
+        scan = EP._norm_drive_scan(EP.aggregate_drive_entries(entries, at=T0))
+        row = scan["project_dirs"][0]
+        self.assertEqual(row["files"], 24)
+        self.assertEqual([r["bytes"] for r in row["subdirs"][:-1]], list(range(22, 2, -1)))
+        self.assertEqual(row["subdirs"][-1], dict(name="其他", bytes=6, files=3))
+        self.assertEqual(scan["shared_dirs"][0]["subdirs"], [dict(name="pip", bytes=12, files=2)])
+        self.assertEqual(scan["shared_dirs"][1]["subdirs"], [dict(name="empty", bytes=0, files=0)])
+        for hidden in ("privatefolder", "private.bin", "hidden", "bad@name", "直接文件", "deep", "another"):
+            self.assertNotIn(hidden, json.dumps(scan, ensure_ascii=False))
+
+    def test_exact_bytes_round_trip_above_float_precision(self):
+        size = 2**53 + 1
+        entries = [dict(Path="labmon/projects/demo/f", Size=str(size)), dict(Path="labmon/p/users/bob/f", Size=size)]
+        scan = EP._norm_drive_scan(EP.aggregate_drive_entries(entries, at=T0, pool_root="labmon/p"))
+        self.assertEqual(scan["projects_bytes"], size)
+        self.assertEqual(scan["pool_summary"]["by_user"]["bob"]["bytes"], size)
 
     def test_aggregate_sanitization_and_negative_size(self):
         """#712：脱敏聚合绝不泄露非 labmon 真实目录名/文件名，Size < 0（Google 原生文档）按 0 计。"""
@@ -476,15 +510,15 @@ class DriveQuotaTest(MediumTest):
         for secret in ("PrivateTax2026", "secret_passport_scan", "PersonalPhotos", "family_trip", "MyDoc", "unlisted_private_dir", "secret.txt", "ckpt.pt", "private_notes.txt"):
             self.assertNotIn(secret, dumped)
 
-    def test_timeout_and_too_many_entries_degrade_to_labmon_only_and_cache_fallback(self):
-        """#712/#1239：全盘超时或条目超限自动降级仅扫 labmon/ 并标 labmon_only；全失败静默沿用上次缓存。"""
+    def test_labmon_only_and_timeout_cache_fallback(self):
+        """#712/#1239：只扫 labmon/，超时沿用上次缓存。"""
         labmon_entries = [
             {"Path": "projects/proj-a/runs/j1/ckpt.pt", "Size": 4 * GIB, "IsDir": False},
             {"Path": "datasets/ds.tar", "Size": 6 * GIB, "IsDir": False},
         ]
         sq = {"limit": str(100 * GIB), "usage": str(25 * GIB), "usageInDriveTrash": str(5 * GIB)}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LABMON_STATE": tmp}):
-            c1, cls1 = self._fake_client(sq, full_res=(None, "timeout"), labmon_res=(labmon_entries, None))
+            c1, cls1 = self._fake_client(sq, labmon_res=(labmon_entries, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls1):
                 d1 = EP.read_drive_quota(now=T0, auth_provider=self._make_provider())
             self.assertEqual(d1["scan"]["scope"], "labmon_only")
@@ -492,14 +526,14 @@ class DriveQuotaTest(MediumTest):
             self.assertEqual(d1["scan"]["other_drive_gb"], 10.0)
             self.assertEqual(c1[-1][1], ("labmon",))
 
-            c2, cls2 = self._fake_client(sq, full_res=(None, "too_large"), labmon_res=(labmon_entries, None))
+            c2, cls2 = self._fake_client(sq, labmon_res=(labmon_entries, None))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls2):
                 d2 = EP.read_drive_quota(now=T0 + 10, scan=True, max_entries=5, auth_provider=self._make_provider(now=T0 + 10))
             self.assertEqual(d2["scan"]["scope"], "labmon_only")
             self.assertEqual(c2[-1][1], ("labmon",))
 
             sq3 = {"limit": str(100 * GIB), "usage": str(30 * GIB), "usageInDriveTrash": str(8 * GIB)}
-            _, cls3 = self._fake_client(sq3, full_res=(None, "timeout"), labmon_res=(None, "timeout"))
+            _, cls3 = self._fake_client(sq3, labmon_res=(None, "timeout"))
             with mock.patch("labmon.colab_drive_sync.DriveV3Client", cls3), redirect_stderr(io.StringIO()):
                 d3 = EP.read_drive_quota(now=T0 + 20, scan=True, auth_provider=self._make_provider(now=T0 + 20))
             self.assertEqual(d3["used_gb"], 30.0)
@@ -566,6 +600,30 @@ class DriveQuotaTest(MediumTest):
             rc2 = CLI.cmd_colab(["sync", "--scan-drive"])
         self.assertEqual(rc2, 0)
         rq2.assert_called_once_with(quiet=False, scan=True)
+
+    def test_drive_dry_run_redacts_members_before_print(self):
+        usage = subprocess.CompletedProcess([], 0, "Current balance: 42.5\nUsage rate: 4.8 CU/hr\n", "")
+        entries = [dict(Path="labmon/projects/personal/run/f", Size=4),
+                   dict(Path="labmon/p/shared/cache/pip/f", Size=7),
+                   dict(Path="labmon/p/users/alice", IsDir=True, ID="ownerFolder"),
+                   dict(Path="labmon/p/users/alice/projects/mine/train/f", Size=2),
+                   dict(Path="labmon/p/users/bob/projects/private/hidden/f", Size=9)]
+        scan = EP.aggregate_drive_entries(entries, pool_root="labmon/p")
+        drive = dict(total_gb=5, scan=scan)
+        cfg = dict(pool_id="colab:alice", pool_root="labmon/p", owner_id="ownerFolder")
+        self.enterContext(mock.patch("labmon.colab_drive.load_json", return_value=cfg))
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
+             mock.patch.object(EP.CC, "run", return_value=usage), mock.patch.object(EP, "read_drive_quota", return_value=drive), \
+             mock.patch.object(client, "call") as call, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(EP.sync_colab_usage(dry_run=True, pool_root="labmon/p"), 0)
+        call.assert_not_called()
+        for name in ("personal", "mine", "train", "pip"):
+            self.assertIn(name, out.getvalue())
+        for name in ("private", "hidden", "folder_id", "ownerFolder"):
+            self.assertNotIn(name, out.getvalue())
+        summary = json.loads(out.getvalue())["drive"]["scan"]["pool_summary"]
+        self.assertEqual(summary["by_user"]["bob"], dict(bytes=9, in_pool=True))
+        self.assertIn("private", json.dumps(drive))
 
     def test_drive_cleanup_pure_python_and_failure(self):
         """#768/#1239：labmon colab drive-cleanup 走纯 Python Drive v3 清空回收站并自动同步；失败不误触发同步。"""

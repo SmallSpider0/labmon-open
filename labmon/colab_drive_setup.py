@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 
 from . import colab_drive as CD
@@ -115,8 +114,8 @@ class DriveSetup:
             )
             info = client._request_json("GET", DS.DRIVE_API_BASE + "/about?fields=user(permissionId)")
             # 仅在本机校验原登录身份，不把 Google 账号标识送上看板。
-            identity = hashlib.sha256(info["user"]["permissionId"].encode()).hexdigest()
-            if cfg.get("identity", identity) != identity:
+            identity = CD.drive_identity(info)
+            if not identity or cfg.get("identity", identity) != identity:
                 _fail("binding_conflict")
             folder = client.root_id
             bound = cfg.get("users_id", "")

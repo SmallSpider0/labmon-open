@@ -71,10 +71,10 @@ class SharingTest(MediumTest):
         pool.handle_provider_heartbeat(self.pid, hb, provider_id="local")
         return agent.provider_poll(self.pid, timeout=0)["commands"]
 
-    def ack(self, cmd):
+    def ack(self, cmd, folder='folder'):
         pl = cmd["payload"]
         body = dict(op=cmd["op"], op_id=cmd["op_id"], generation=pl["generation"], binding_id=pl["binding_id"],
-                    ok=True, folder_id="folder", permission_id="perm", managed_permission=True)
+                    ok=True, folder_id=folder, permission_id="perm", managed_permission=True)
         pool.handle_provider_ack(self.pid, body, provider_id="local")
 
     def test_multiple_pools_change_and_clear(self):
@@ -149,6 +149,34 @@ class SharingTest(MediumTest):
         self.assertFalse(self.poll())
         pool.retry_share(self.pid, "beta", who="alpha")
         self.assertTrue(self.poll()[0]["payload"]["fresh_only"])
+
+    def test_recreated_member_needs_new_folder_sample(self):
+        def projects():
+            return pool.get_pool(self.pid, for_viewer="beta")["drive_storage"]["projects"]
+
+        def sample(fid):
+            row = dict(name="sample", bytes=9, subdirs=[dict(name="private", bytes=9)])
+            summary = dict(by_user={"beta": dict(bytes=9, folder_id=fid, project_dirs=[row])})
+            pool.save_drive_summary(self.pid, summary, who="alpha")
+
+        self.join()
+        sample("folder")
+        self.assertEqual(projects(), [])
+        self.ack(self.poll()[0])
+        sample("folder")
+        self.assertEqual(projects()[0]["subdirs"][0]["name"], "private")
+        users.remove("beta", by="gamma")
+        self.ack(self.poll()[0])
+        fixtures.add_account("beta", "user", t=500)
+        joined = pool.accept_invite(self.pid, self.invite(), who="beta", google_email="new@example.org")
+        self.assertEqual(joined["drive_share"]["state"], "grant_failed")
+        self.assertEqual(projects(), [])
+        pool.retry_share(self.pid, "beta", who="alpha")
+        self.assertEqual(projects(), [])
+        self.ack(self.poll()[0], "newfolder")
+        self.assertEqual(projects(), [])
+        sample("newfolder")
+        self.assertEqual(len(projects()), 1)
 
     def test_cli_and_failure_redaction(self):
         import contextlib
