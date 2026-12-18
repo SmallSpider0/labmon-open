@@ -235,7 +235,7 @@ module.exports = function register(ctx) {
     ok(ag.some(m => m.includes("beta_eval_s3 等的 beta_prep 跑失败了")) && ag.some(m => m.includes("因 CPU 被挡")), "依赖、CPU 该只给会话：" + JSON.stringify(to));
     ok(to.every(([w]) => ["user", "agent", "both"].includes(w)), "受众写错：" + JSON.stringify(to));
     const all = run(O, "allAlerts()").join("\n"); ok(!all.includes("因 CPU 被挡") && !all.includes("等的 beta_prep 跑失败了"), "总览算进了只给会话的：" + all);
-    const nb = run(O, `navModel(route()).secs.find(s => s.id === "host").items[0].bad`); ok(nb === run(O, "forUser(alertsOf(D.hosts[0])).length"), "侧栏红点算进了只给会话的：" + nb);
+    const nb = run(O, `navModel(route()).top.find(x => x.k === "hosts").bad`); ok(nb === run(O, "homeKpiAlertData(false).al.length + homeKpiAlertData(false).fal.length"), "侧栏红点算进了只给会话的：" + nb);
     const hp = page(O, "#/host/srv-a"), box = hp.slice(hp.indexOf('<div class="alerts">'), hp.indexOf("</div></div>", hp.indexOf('<div class="alerts">')));
     ok(!box.includes("因 CPU 被挡"), "主机页红框里有只给会话的");
     const fold = hp.slice(hp.indexOf('<details class="agal'), hp.indexOf("</details>", hp.indexOf('<details class="agal')));
@@ -507,7 +507,7 @@ module.exports = function register(ctx) {
     const C = ovCtx(S, RR);
     const home = page(C, "#/");
     clean(home, "含本地工作盘与闸门的总览");
-    has(el(C, "side").innerHTML, "接入主机");
+    has(el(C, "side").innerHTML, 'href="#/hosts"');
     has(home, "暂停接新");
     has(home, "本地盘可用空间不足");
     C.RTAB = "lw";
@@ -885,7 +885,7 @@ module.exports = function register(ctx) {
     const hCus = page(C, "#/hosts/custom");
     has(hCus, 'data-go="#/host-drw/ext-m3"');
     ok(!hCus.includes(">详情</button>"), "独立主机卡不应保留冗余「详情」按钮");
-    has(el(C, "side").innerHTML, 'href="#/host-drw/ext-m3" data-drw="#/host-drw/ext-m3"', "侧栏主机应统一打开抽屉");
+    ok(!el(C, "side").innerHTML.includes('data-sec="host"'), "侧栏不再展开具体主机列表（#1377）");
 
     // 2. 顶栏可点击面包屑（宽屏 + 375px 窄屏均可用，删除静态 .crumb 与首页「调度 /」）
     page(C, "#/");

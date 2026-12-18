@@ -740,9 +740,10 @@ module.exports = function register(ctx) {
   ta("auth", "普通用户入口开放（#211，无池数据时安全降级）：我的资源侧栏、本人服务器/抽屉、本人共享盘与防泄密；poll 带 D.fleet 不误刷", async () => {
     const MEMBER_ME = {...OWNER_ME, fleet_person: "OWNER", pool_member: false};
     const U = accCtx(OVUM, MEMBER_ME);
-    // 1. 侧栏顶层含「主机」「共享盘」，折叠「主机」末含「+ 接入主机」，底部「管理」含「记录」，不含「人员」「保活守护」与旧路由（#775）
+    // 1. 侧栏顶层含「主机」「共享盘」，去掉具体主机展开列表（#1377），底部「管理」含「记录」，不含「人员」「保活守护」与旧路由
     const sd = side(U);
-    has(sd, 'href="#/hosts"'); has(sd, 'href="#/disk"'); has(sd, 'href="#/ext/new"'); has(sd, 'data-sec="manage"');
+    has(sd, 'href="#/hosts"'); has(sd, 'href="#/disk"'); has(sd, 'data-sec="manage"');
+    ok(!sd.includes('data-sec="host"'), "侧栏不再展开具体主机列表（#1377）");
     ok(!sd.includes("#/fleet/"), "侧栏不得残留任何旧 #/fleet/ 路由");
     ok(!sd.includes("#/people"), "普通用户侧栏不得出现人员与账号");
     // 2. 我的服务器页：含本人 srv-b、保留借用人名 ME、屏蔽对方项目 proj-b 与他人服务器、无平台操作与旧入池按钮

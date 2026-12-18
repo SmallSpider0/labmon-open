@@ -807,14 +807,12 @@ module.exports = function register(ctx) {
     has(colabPageH, 'class="pool-ws-grid"', "Colab 独立页应复用 54:46 双栏 .pool-ws-grid");
     ok(!colabPageH.includes('class="urow"'), "Colab 独立页在线实例不应再手写旧 .urow 行");
 
-    // 5. S1（总览卡 + 侧栏借用徽标）、S2（加主机按钮统一叫「接入主机」）、顶层统一「主机」与底部「管理」（#775）
+    // 5. S1（总览卡借用徽标）、顶层统一「主机」与底部「管理」（#775/#1377：侧栏去掉具体主机列表，聚焦项目与管理）
     const sideAdm = el(C, "side").innerHTML;
     has(sideAdm, 'href="#/hosts"', "侧栏顶层应提供统一「主机」入口");
-    has(sideAdm, 'href="#/ext/new"', "侧栏「主机」组末尾应提供「接入主机」入口");
-    has(sideAdm, ">接入主机<");
+    ok(!sideAdm.includes('data-sec="host"'), "侧栏不再展开具体主机列表（#1377）");
     has(sideAdm, 'data-sec="manage"', "侧栏底部应保留「管理」分组");
     has(sideAdm, 'href="#/people"', "管理员侧栏底部应提供「人员与账号」入口");
-    has(sideAdm, 'class="nav-tag"', "S1：侧栏借用机应显示借用徽标");
     has(homeH, "借自 ", "S1：总览借用主机卡应显示借用徽标");
     ok(!homeH.includes('data-drw="#/ext/new">接入主机</button>'), "总览主机卡顶栏不再重复平铺「接入主机」按钮（统一走侧栏与 #/hosts）");
     has(homeH, 'href="#/hosts">全部主机 →</a>', "总览主机卡顶栏保留全部主机入口");

@@ -49,8 +49,8 @@ module.exports = function register(ctx) {
   });
   t("overview", "GPU 利用率（#51）：首页、主机表、资源卡、组内卡片都由 utilText 出字，保活按 0、带此刻值与 24 小时平均", () => {
     const home = page(O, "#/");
-    has(home, "算力 58%");                                                                       // 方案 A 副标单行不截断：显存 P% · 算力 U%（U.big 来自 utilText）
     has(tips(home), "近 10 分钟平均 58%");                                                       // 完整双口径进悬停提示与抽屉
+    has(drw(O, "#/kpi/compute"), "58%");                                                          // KPI 抽屉平均算力格保留 utilText 输出
     has(tips(home), "近 20 分钟 54%");                                                          // 近 1 小时进悬停：srv-b 不满 1 小时，按覆盖最短的写实际多久
     const a = page(O, "#/host/srv-a");
     has(a, '88%<span class="mut">此刻 95% · 4.8 小时 74%</span>'); has(a, "只有保活（顶到 99%）"); has(tips(a), "近 10 分钟平均 88%"); has(tips(a), "近 1 小时 72%");
@@ -1053,24 +1053,13 @@ module.exports = function register(ctx) {
     const dispAll = run(C, '(() => { const old = POP; POP = {k: "menu:home-tasks-disp", id: ""}; const s = home(); POP = old; return s; })()');
     has(dispAll, "data-tlidle", "切回全部池后「显示 ▾」菜单应同步恢复「隐藏空闲卡」项");
 
-    // 3. 侧边栏（#756）：拆除二级池折叠，全部主机平铺为一级列表（同池相邻在前、池外在后，组间 .nav-sep 分隔），池成员右侧带浅蓝 .nav-pool-tag 胶囊
+    // 3. 侧边栏（#1377）：移除具体主机展开列表，保留顶层统一「主机」入口（含状态红点）与下方「项目」列表
     const side1 = el(C, "side").innerHTML;
-    clean(side1, "#257/#756 侧边栏平级池胶囊");
+    clean(side1, "#257/#1377 侧边栏精简");
+    ok(!side1.includes('data-sec="host"'), "侧边栏不再展开具体主机列表（#1377）");
     ok(!side1.includes('class="npool') && !side1.includes('data-pfold="side:'), "侧边栏不得再有二级池折叠 .npool / data-pfold=side");
-    has(side1, 'class="nav-sep"', "多组主机间应有 1px 轻分隔线 .nav-sep");
-    has(side1, 'class="badge b-pool tag-sm nav-pool-tag"', "池成员右侧应有浅蓝池胶囊");
-    has(side1, ">Alpha 池</span>", "多池时侧栏胶囊应显示池名 Alpha 池");
-    has(side1, ">Beta 池</span>", "多池时侧栏胶囊应显示池名 Beta 池");
-    has(side1, 'href="#/host-drw/srv-u1"', "未入池主机直接列出且默认打开主机抽屉");
-    ok(side1.indexOf('href="#/host-drw/srv-p1"') < side1.indexOf('href="#/host-drw/srv-u1"'), "同池主机应排在池外主机之前");
-    // 仅 1 个算力池时，侧栏池胶囊克制显示「池」，悬停提示完整所属算力池名
-    const S1Pool = JSON.parse(JSON.stringify(S));
-    S1Pool.hosts = S1Pool.hosts.filter(h => h.pool_id !== "beta");
-    const C1Pool = mkCtx(ovSrc, S1Pool, {hash: "#/", filename: "overview.js"});
-    const side1Pool = el(C1Pool, "side").innerHTML;
-    clean(side1Pool, "#756 单池侧栏胶囊");
-    has(side1Pool, ">池</span>", "仅 1 个算力池时侧栏池胶囊应显示「池」");
-    has(tips(side1Pool), "所属算力池：Alpha 池", "单池侧栏胶囊悬停应显示完整池名");
+    has(side1, 'href="#/hosts"', "侧边栏顶层保留统一「主机」入口");
+    has(side1, 'data-sec="proj"', "侧边栏聚焦「项目」列表");
     // 无任何主机含 lease_end 时，总览隐藏「最早到期租期」KPI 卡，网格从 k4 切为 k3
     const SNoLease = JSON.parse(JSON.stringify(S));
     for (const h of SNoLease.hosts) delete h.lease_end;
@@ -1213,7 +1202,7 @@ module.exports = function register(ctx) {
     const homeHtml = el(C, "view").innerHTML;
     clean(homeHtml, "#474 总览页");
     has(homeHtml, 'data-go="#/host-drw/srv-a"', "总览主机卡片应指向就地抽屉 #/host-drw/srv-a");
-    has(el(C, "side").innerHTML, 'href="#/host-drw/srv-a"', "侧边栏主机入口应统一展开主机抽屉 #/host-drw/srv-a");
+    ok(!el(C, "side").innerHTML.includes('data-sec="host"'), "侧边栏不再展开具体主机列表（#1377）");
 
     // 2. 总览页打开算力池集群机抽屉：底页保持 #/，不请求独立主机 api/hosts，复用 srvNowSec（.rs + 24h/7d）与 .dws/.dw 卡片，不含 SCM 平台按钮
     run(C, 'nav("#/host-drw/srv-a")');
@@ -2467,11 +2456,11 @@ module.exports = function register(ctx) {
     has(hA, 'class="kpis k4"', "管理员有租期应为 4 列");
     ok((hA.match(/<span class="kh">明细<\/span>/g) || []).length === 4, "4 张卡均带右上角「明细」");
     ok(!hA.includes('data-hjump="hmod-projects"') && !hA.includes('data-hjump="home-alerts"'), "KPI 卡不再保留分裂的页内跳转行为");
-    has(hA, "可用算力"); has(hA, "显存 "); has(hA, "算力 "); has(hA, "最早到期租期"); has(hA, "告警与健康");
+    has(hA, "可用算力"); has(hA, "最早到期租期"); has(hA, "告警与健康");
 
     const dComp = drw(CA, "#/kpi/compute");
-    clean(dComp, "#1136 管理员 compute 抽屉");
-    has(dComp, "各主机明细"); has(dComp, 'href="#/hosts"'); has(dComp, 'data-drw="#/host-drw/srv-a"');
+    clean(dComp, "#1136/#1377 管理员 compute 抽屉");
+    has(dComp, "其他可用主机"); has(dComp, 'href="#/hosts"'); has(dComp, 'data-drw="#/host-drw/srv-a"');
     has(dComp, 'class="dft kdrw-ft"', "抽屉底栏应使用带间距的 .kdrw-ft");
     has(el(CA, "view").innerHTML, 'class="kpi kpi-go on" tabindex="0" role="button" data-drw="#/kpi/compute"', "打开 compute 抽屉时对应 KPI 卡应高亮 .on");
 
@@ -3522,5 +3511,96 @@ module.exports = function register(ctx) {
     ok(labels.metaP === "OWNER · Alpha 实验" && labels.metaOnly === "协作实验" && labels.fallback === "proj-ghost", "proj_meta 与未知 ID 回退应与 projName 一致：" + JSON.stringify(labels));
     ok(labels.person === "PERSON3" && labels.other === "他人占用", "人员键与匿名占用应走图例专用分支：" + JSON.stringify(labels));
     ok(Object.values(labels).every(v => v === v.trim()), "图例标签不得残留尾部多余空格：" + JSON.stringify(labels));
+  });
+
+  t("overview", "#1377 三类算力统一复制给 AI、总览全口径可用算力、侧边栏去主机列表与 Colab 卡头去重", () => {
+    const S = clone(OV);
+    // 构造同时拥有共有池、独立共享主机、Colab 池与其他主机的场景
+    S.hosts[0].pool_id = "pool";
+    S.hosts[0].pool_label = "公共算力池";
+    S.pool = {
+      pools: [{
+        id: "pool", host_id: "pool:pool", label: "公共算力池", exclusive: true,
+        online: 1, total: 1, gpus: 4, free_gpus: 2, sched_free_gpus: 2, running: 2,
+        queue: {queued: 1, backlog: 1, lists: 1}, members: ["*"],
+        hosts: [{id: S.hosts[0].id, online: true, gpus: 4, free_gpus: 2, sched_free_gpus: 2}],
+        member_stats: [],
+      }],
+    };
+    const sh = clone(S.hosts[1] || S.hosts[0]);
+    sh.id = "srv-shared";
+    sh.label = "共享 4090 机";
+    sh.pool_id = null;
+    sh.shared_board = {
+      id: "srv-shared", label: "共享 4090 机", online: true, gpus: 2, free_gpus: 1, sched_free_gpus: 1,
+      running: 1, queue: {queued: 0, backlog: 0, lists: 0}, all_users: true, members: ["*"],
+      member_stats: [],
+    };
+    sh.caps = {...(sh.caps || {}), link: "ssh", home: ["local", ""], tenancy: "public", pool: false};
+    delete sh.unsupported;
+    const other = clone(S.hosts[1] || S.hosts[0]);
+    other.id = "srv-other";
+    other.label = "独立实验机";
+    other.pool_id = null;
+    other.shared_board = null;
+    S.hosts.push(sh, other);
+    S.colab_pools = [{
+      pool_id: "colab:me", label: "我的 Colab 池", owner: "me", is_owner: true,
+      provider_online: true, balance: 95.5, rate: 2.0, updated: NOW - 120,
+      effective_expire_at: NOW + 45 * 86400, // 远期到期（ok）
+      max_sessions: 2, effective_cap: 2, members: ["me"], warm_cards: [],
+      drive_setup: {known: true, ready: true, auto_sync_ready: true, level: "ok", badge: "Drive 自动同步就绪", label: "就绪"},
+    }, {
+      pool_id: "colab:peer", label: "团队共享 Colab 池", owner: "peer", is_owner: false,
+      provider_online: true, balance: 40.0, rate: 0, updated: NOW - 120,
+      max_sessions: 2, effective_cap: 2, members: ["peer", "me"], warm_cards: [],
+      drive_setup: {known: true, ready: true, auto_sync_ready: true, level: "ok", badge: "Drive 自动同步就绪", label: "就绪"},
+    }];
+    const C = accCtx(S, ADMIN_ME, "#/");
+
+    // 1) 三类算力统一「复制给 AI」提示词与按需语义（含多卡共享主机不重复乘卡数回归）
+    const pPool = run(C, 'computeAiPrompt("pool", D.pool.pools[0])');
+    const pShared = run(C, 'computeAiPrompt("shared_host", D.hosts.find(h => h.id === "srv-shared"))');
+    const pColab = run(C, 'computeAiPrompt("colab", D.colab_pools[0])');
+    for (const [nm, txt] of [["pool", pPool], ["shared_host", pShared], ["colab", pColab]]) {
+      has(txt, "按需", `${nm} 提示词应强调按需选用`);
+      ok(!txt.includes("请把后续实验提交到"), `${nm} 提示词不应含要求全量迁移的旧文案`);
+    }
+    const multiGpuHw = run(C, 'computeHostHwSummary({status: {info: {gpus: [{name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}, {name: "NVIDIA A100-SXM4-80GB", total: 81920}]}}})');
+    ok(multiGpuHw === "A100 ×4（80G）" && !multiGpuHw.includes("4×"), "多卡共享主机硬件摘要不应重复乘总卡数：" + multiGpuHw);
+    has(page(C, "#/pool"), 'data-compute-ai="pool"', "共有池卡头应提供「复制给 AI」");
+    has(page(C, "#/pool/shared"), 'data-compute-ai="shared_host"', "共享主机卡头应提供「复制给 AI」");
+    const hColab = page(C, "#/colab");
+    has(hColab, 'data-compute-ai="colab"', "Colab 池卡头应提供「复制给 AI」");
+
+    // 2) 总览全口径「可用算力」KPI 副标题与明细抽屉 4 分组顺序（同时含个人池+共享池时精准分流 #/colab/mine 与 #/colab/shared）
+    const hHome = page(C, "#/");
+    has(hHome, "共有池空 ", "总览可用算力副标题应展示共有池概况");
+    has(hHome, "共享主机空 ", "总览可用算力副标题应展示共享主机概况");
+    has(hHome, "Colab 2 池", "总览可用算力副标题应展示多 Colab 池概况");
+    has(hHome, 'href="#/colab/mine/colab%3Ame"', "总览水位条个人池应直达 #/colab/mine/colab%3Ame");
+    has(hHome, 'href="#/colab/shared/colab%3Apeer"', "总览水位条共享池应直达 #/colab/shared/colab%3Apeer");
+    const dComp = drw(C, "#/kpi/compute");
+    clean(dComp, "#1377 全口径可用算力抽屉");
+    const iPool = dComp.indexOf(">共有池<"), iShared = dComp.indexOf(">共享主机<"), iColab = dComp.indexOf(">Colab 池<"), iOther = dComp.indexOf(">其他可用主机<");
+    ok(iPool > 0 && iShared > iPool && iColab > iShared && iOther > iColab, `抽屉应按 共有池 → 共享主机 → Colab 池 → 其他可用主机 顺序分组：${[iPool, iShared, iColab, iOther]}`);
+    has(dComp, 'href="#/colab/mine"', "算力抽屉个人 Colab 池应直达 #/colab/mine");
+    has(dComp, 'href="#/colab/shared"', "算力抽屉共享 Colab 池应直达 #/colab/shared");
+    has(dComp, 'data-compute-ai="pool"');
+    has(dComp, 'data-compute-ai="shared_host"');
+    has(dComp, 'data-compute-ai="colab"');
+
+    // 3) 侧边栏与移动端「更多」抽屉去除具体主机展开列表
+    const sd = el(C, "side").innerHTML;
+    ok(!sd.includes('data-sec="host"'), "侧边栏不应展开具体主机列表");
+    has(sd, 'href="#/hosts"', "侧边栏顶层保留「主机」一级入口");
+    has(sd, 'data-sec="proj"', "侧边栏聚焦「项目」列表");
+
+    // 4) Colab 卡头去重：右侧不含 topRightStat，远期到期日不在卡头副行重复、只在 CU 摘要行展示
+    const topRight = hColab.match(/<span class="pool-top-r">([\s\S]*?)<\/span>\s*<\/div>/)?.[1] || "";
+    ok(!topRight.includes("剩 95.5 CU") && !topRight.includes("活跃 "), "Colab 卡头右侧不应重复渲染 topRightStat：" + topRight);
+    const subRow = hColab.match(/<div class="pool-top-sub colab-pool-sub[^"]*">([\s\S]*?)<\/div>/)?.[1] || "";
+    ok(!subRow.includes("天后到期") && !subRow.includes("到期"), "常规远期到期日不应在 Colab 卡头副行重复展示：" + subRow);
+    has(hColab, "95.5 CU · 2.0/h", "CU 余额与速率应在卡内 CU 摘要行唯一展示");
   });
 };
