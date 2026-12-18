@@ -1265,7 +1265,7 @@ module.exports = function register(ctx) {
     ok(run(U, 'logTailHostForJob({}, {id:"colab-push", unsupported:{job_log:"仅推送"}}) === ""'), "推模式不可点尾日志");
   });
 
-  ta("overview", "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、抢卡设置独立编辑档位与 Drive 实时额度防旧扫描抬高", async () => {
+  ta("overview", "#1173 Codex P2 #2/#3/#4：非管理员池主任务权限对齐、自动抢卡独立编辑档位与 Drive 实时额度防旧扫描抬高", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
     const calls = [];
     const specs = snap._colab_host["colab:boss"].accel_specs;
@@ -1347,7 +1347,7 @@ module.exports = function register(ctx) {
     run(B, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     const editHtml = el(B, "drwp").innerHTML;
-    has(editHtml, 'data-drw="#/colab/grab/colab%3Aboss">去抢卡设置调整');
+    has(editHtml, 'data-drw="#/colab/grab/colab%3Aboss">' + run(B, 'icon("zap")') + '去「自动抢卡」调整');
     has(editHtml, '<b>T4</b>');
     ok(!editHtml.includes("colab-gpu-list") && !editHtml.includes('data-cedf="high_mem"'), "设置仅展示顺位");
     run(B, 'nav(DH.colabGrab(CED.pid))');
@@ -1506,8 +1506,8 @@ module.exports = function register(ctx) {
     const hHome = page(C1, "#/");
     has(hHome, "已暂停", "总览 .hpool-strip 应区分显示「已暂停」");
     run(C1, 'D.colab_pools[0].grab_attention = null; nav("#/colab/edit/colab%3Aalice")');
-    ok(!el(C1, "drwp").innerHTML.includes('>抢卡设置</button>'), "#1254 编辑抽屉基础配置不再重复渲染「抢卡设置」按钮（已外提至池卡顶栏）");
-    has(page(C1, "#/colab"), 'data-drw="#/colab/grab/colab%3Aalice">抢卡设置</button>', "池主池卡顶栏应常驻外提「抢卡设置」按钮");
+    ok(!el(C1, "drwp").innerHTML.includes('>自动抢卡</button>'), "#1254 编辑抽屉基础配置不再重复渲染「自动抢卡」按钮（已外提至池卡顶栏）");
+    has(page(C1, "#/colab"), 'data-drw="#/colab/grab/colab%3Aalice">' + run(C1, 'icon("zap")') + '自动抢卡</button>', "池主池卡顶栏应常驻外提「自动抢卡」按钮");
     // P2 #1（扩容为 2 人共享池）：手工实例依然留在 colab:alice，绝不因加成员消失
     run(C1, 'closeDrw(); D.colab_pools[0].members = ["alice", "bob"]; D.colab_pools[0].shared = true;');
     const hShared = page(C1, "#/colab");
@@ -1804,7 +1804,7 @@ module.exports = function register(ctx) {
     has(hOwner, 'data-cp-act="grab-resume"', "池主对异常暂停任务应有「恢复」按钮");
     has(hOwner, 'data-popmenu="colab-grab-more"', "主卡抢卡红字危险操作「取消本次申请」应经 popMenu「更多 ▾」收纳");
     ok(!hOwner.includes('data-cp-act="grab-cancel"'), "初始未展开菜单时不应在主卡抢卡任务行尾直接平铺红字「取消本次申请」按钮");
-    has(hOwner, "抢卡设置", "池主抢卡面板应提供名实一致的「抢卡设置」抽屉入口");
+    has(hOwner, "自动抢卡", "池主抢卡面板应提供名实一致的「自动抢卡」抽屉入口");
     ok(!hOwner.includes("桶"), "主卡文案严禁出现「桶」等内部术语");
 
     // 2. 运行中热卡单价与预算/超时保护余量 + 空闲热卡 warm_idle 经 popMenu「更多 ▾」-> subPops -> popConfirm 二次确认 + 池头「更多 ▾」收纳「立即同步余额与会话」
@@ -1817,7 +1817,7 @@ module.exports = function register(ctx) {
     const hPoolMore = el(C, "view").innerHTML;
     has(hPoolMore, 'data-cp-act="sync-provider"', "池主「更多 ▾」菜单应提供「立即同步余额与会话」一键刷新入口");
     const morePopM = hPoolMore.match(/<div class="popmenu"[^>]*>[\s\S]*?<\/div>\s*<\/div>/)?.[0] || "";
-    ok(!morePopM.includes("抢卡设置"), "#1254 池主「更多 ▾」菜单不得重复收纳已外提的「抢卡设置」项");
+    ok(!morePopM.includes("自动抢卡"), "#1254 池主「更多 ▾」菜单不得重复收纳已外提的「自动抢卡」项");
     run(C, 'popClose(); render(false);');
     // 展开 popMenu「更多 ▾」：显示带 danger 的「立即释卡（省 CU）」菜单项
     run(C, 'popToggle("menu:colab-warm-more", "colab:boss:labmon-pool-boss-02", {route: location.hash}); render(false);');
@@ -1891,7 +1891,7 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 15));
     const hGrabDrw = el(C, "drwp").innerHTML;
     clean(hGrabDrw, "#1190 抢卡调频与记录抽屉");
-    has(hGrabDrw, "自动抢卡设置");
+    has(hGrabDrw, "机型与巡检");
     has(hGrabDrw, 'class="colab-gpu-list"');
     has(run(C, 'colabGrabTargetEditor([{accel:"T4",high_mem:false}], "")'), "T4", "无规格表的旧快照保留顺位");
     has(hGrabDrw, "近期抢卡记录");
@@ -3327,7 +3327,8 @@ module.exports = function register(ctx) {
       entry: "lan", entry_name: "内网", own: [], hosts: [], pools: [], tokens: [], scopes: ["read", "project"],
     };
 
-    // 1. 池卡顶栏按钮克制（池主外提「抢卡设置 + 设置 + 更多 ▾」3 按钮；成员「复制给 AI 使用此池 + 更多 ▾」<=2 按钮）+ 名实一致 + 去黑话
+    ovSnap._colab_host["colab:boss"].grab.tasks = [];
+    // 1. 池卡顶栏按钮克制（池主外提「自动抢卡 + 设置 + 更多 ▾」3 按钮；成员「复制给 AI 使用此池 + 更多 ▾」<=2 按钮）+ 名实一致 + 去黑话
     const COwn = mkCtx(ovSrc, structuredClone(ovSnap), {hash: "#/colab", filename: "overview.js", fetch: async u => {
       if (u === "api/colab/pools") return {ok: true, status: 200, json: async () => ({ok: true, pools: structuredClone(ovSnap.colab_pools), invitations: []})};
       if (u.endsWith("/host")) return {ok: true, status: 200, json: async () => ({ok: true, pool_id: "colab:boss", is_owner: true, provider: {online: true, configured: true}, targets: [], grab: {tasks: [], history: [], settings: {interval_s: 30, default_wait_h: null}}})};
@@ -3349,15 +3350,19 @@ module.exports = function register(ctx) {
       const limit = poolItem.is_owner ? 3 : 2;
       ok(btnCnt <= limit, `池卡顶栏按钮数须 <= ${limit}，实际 ${btnCnt}：${blk}`);
       if (poolItem.is_owner) {
-        ok(blk.indexOf(">抢卡设置<") >= 0 && blk.indexOf(">设置<") > blk.indexOf(">抢卡设置<") && blk.indexOf("更多") > blk.indexOf(">设置<"),
-          `池主池卡顶栏须按 [抢卡设置] [设置] [更多 ▾] 排布：${blk}`);
+        has(blk, run(COwn, 'icon("zap")') + "自动抢卡</button>");
+        has(blk, run(COwn, 'icon("gear")') + "设置</button>");
+        ok(blk.indexOf(">自动抢卡<") >= 0 && blk.indexOf(">设置<") > blk.indexOf(">自动抢卡<") && blk.indexOf("更多") > blk.indexOf(">设置<"),
+          `池主池卡顶栏须按 [自动抢卡] [设置] [更多 ▾] 排布：${blk}`);
       } else {
-        ok(!blk.includes(">抢卡设置<"), `非池主成员池卡顶栏不得外提「抢卡设置」：${blk}`);
+        ok(!blk.includes(">自动抢卡<"), `非池主成员池卡顶栏不得外提「自动抢卡」：${blk}`);
       }
     });
     const topHdBlocks = [...hOwn.matchAll(/<div class="chd wrap pool-top-hd">([\s\S]*?)<\/div>/g)].map(m => m[1]);
     ok(topHdBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有 .pool-top-hd`);
     for (const hd of topHdBlocks) {
+      ok(hd.indexOf('data-help="colab_overview"') > 0 && hd.indexOf('data-help="colab_overview"') < hd.indexOf("<code"), "池名旁应说明如何提交实验");
+      ok(hd.indexOf('data-help="colab_cu"') > hd.indexOf("CU") && hd.indexOf('data-help="colab_cu"') < hd.indexOf("活跃"), "CU 说明应紧跟余额");
       const badgeCnt = (hd.match(/class="badge\b/g) || []).length;
       ok(badgeCnt <= 1, `池卡顶栏最多保留 1 个核心状态标识（防药丸堆砌），实际 ${badgeCnt}：${hd}`);
     }
@@ -3381,16 +3386,27 @@ module.exports = function register(ctx) {
     const provPart = hEdit.slice(hEdit.indexOf('data-colab-prov-sec="1"'));
     ok(provPart.indexOf("复制给 AI 自动处理") < provPart.indexOf("不用 AI，手动命令与令牌管理"),
       "编辑抽屉供给端与 Drive 体检区必须将 AI 提示词主按钮放在手动命令折叠框之前");
-    // 抢卡抽屉名实一致：自动抢卡设置 + 当前抢卡任务 + 近期抢卡记录
+    // 抢卡抽屉名实一致：机型与巡检 + 当前抢卡任务 + 近期抢卡记录
     run(COwn, 'nav("#/colab/grab/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 20));
     const hGrab = el(COwn, "drwp").innerHTML;
     clean(hGrab, "#1229 抢卡抽屉");
-    has(hGrab, "自动抢卡设置");
+    has(hGrab, "机型与巡检");
     has(hGrab, "当前抢卡任务");
     has(hGrab, "近期抢卡记录");
-    has(hGrab, "保存抢卡设置");
-    has(hGrab, 'data-help="colab_queue_grab"');
+    has(hGrab, "保存自动抢卡配置");
+    const grabHead = hGrab.split("</header>")[0];
+    has(grabHead, 'data-help="colab_queue_grab"');
+    has(grabHead, "有排队自动按顺位申请，无需手动抢卡");
+    const shortcut = 'data-copy="请把后续实验提交到 colab:boss">复制给 AI 使用此池</button>';
+    ok(!bossCard.includes(shortcut) && !hGrab.includes(shortcut), "有排队但尚未发起申请时不展示空态入口");
+    run(COwn, 'Object.assign(D.colab_pools[0], {waiting:[],waiting_total:0}); render(false);');
+    has(el(COwn, "view").innerHTML, shortcut);
+    has(el(COwn, "drwp").innerHTML, shortcut);
+    const readOnly = run(COwn, 'CGRAB.data.is_owner = false; D.colab_pools[0].is_owner = false; colabGrabDrawer("colab:boss")');
+    has(readOnly, shortcut);
+    ok(!readOnly.includes('data-cgrab="save-cfg"'), "成员可复制但不能保存配置");
+    ok(!run(COwn, 'colabQueueSec({is_owner:true,pool_id:"colab:boss",waiting_total:1},new Map())').includes("data-copy"), "有排队但无明细时不展示空态入口");
 
     // 2. 池主 Drive 体检未就绪提示条（已跑过任务的老池主，4 步清单已收起或步骤 3 提示）：默认主按钮走 AI 提示词 + 折叠手动命令
     const partialOnly = structuredClone(ovSnap.colab_pools[1]);
@@ -3900,7 +3916,7 @@ module.exports = function register(ctx) {
     ok(!/\.colab-role-(?:card|grid)\s*\{[^}]*flex:\s*\d+\s+\d+\s+\d+px/.test(ovCss),
       ".colab-role-card 与 .colab-role-grid 不得使用像素 flex-basis");
   });
-  ta("overview", "#1254 Colab 自动抢卡设置：单端点非线性时间轴（15秒–60分）、指针拖拽、键盘微调、15秒保存与14秒拒收", async () => {
+  ta("overview", "#1254 Colab 机型与巡检：单端点非线性时间轴（15秒–60分）、指针拖拽、键盘微调、15秒保存与14秒拒收", async () => {
     const snap = JSON.parse(JSON.stringify(J("overview_colab.json")));
     snap._colab_host["colab:boss"].grab.settings = {interval_s: 30, default_wait_h: null};
     const calls = [];
@@ -4169,7 +4185,7 @@ module.exports = function register(ctx) {
     run(CBoss, 'closeDrw()');
     has(el(CBoss, "view").innerHTML, "已保存 Colab 池配置", "关闭抽屉后主页面应正常展示有效反馈条");
 
-    // 5. 从编辑池抽屉跳进抢卡设置抽屉：左上角返回按钮为简洁「返回设置」（不截断），且保存抢卡设置同样不双条反馈
+    // 5. 从编辑池抽屉跳进自动抢卡抽屉：左上角返回按钮为简洁「返回设置」（不截断），且保存自动抢卡配置同样不双条反馈
     run(CBoss, 'nav("#/colab/edit/colab%3Aboss")');
     await new Promise(r => setTimeout(r, 15));
     run(CBoss, 'nav("#/colab/grab/colab%3Aboss")');
@@ -4177,12 +4193,12 @@ module.exports = function register(ctx) {
     ok(run(CBoss, 'dBackLabel("#/colab/edit/colab%3Aboss")') === "设置", "编辑 Colab 池抽屉的返回标签应为简洁的「设置」");
     const hGrabDrw = el(CBoss, "drwp").innerHTML;
     clean(hGrabDrw, "#1248 抢卡抽屉返回设置");
-    has(hGrabDrw, ">返回设置<", "抢卡设置抽屉左上角应显示完整「返回设置」");
-    ok(!hGrabDrw.includes("返回编辑 Colab"), "抢卡设置抽屉不得再出现过长截断的「返回编辑 Colab...」");
+    has(hGrabDrw, ">返回设置<", "自动抢卡抽屉左上角应显示完整「返回设置」");
+    ok(!hGrabDrw.includes("返回编辑 Colab"), "自动抢卡抽屉不得再出现过长截断的「返回编辑 Colab...」");
     await run(CBoss, 'colabGrabAct("save-cfg", "")');
     await new Promise(r => setTimeout(r, 15));
-    has(el(CBoss, "drwp").innerHTML, "已保存抢卡设置");
-    ok(!el(CBoss, "view").innerHTML.includes("已更新抢卡设置"), "抢卡抽屉展示反馈条时，背景主页面不得重复渲染 CMSG");
+    has(el(CBoss, "drwp").innerHTML, "已保存自动抢卡配置");
+    ok(!el(CBoss, "view").innerHTML.includes("已更新自动抢卡配置"), "抢卡抽屉展示反馈条时，背景主页面不得重复渲染 CMSG");
 
     // 6 + 7b + 7c. 零池文案、无障碍命名与就地保存邮箱后同行绿字轻提示（无全宽灰底 .rn-state 大条）
     const zeroOnlySnap = {...structuredClone(snapOneReal), colab_pools: [structuredClone(shellZoe)]};

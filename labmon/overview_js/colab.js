@@ -2541,6 +2541,14 @@ function colabCuFoldSec(p, now) {
   </details>`;
 }
 
+/** 空队列只复制池名和提交意图，成员上手指引另含安装与云盘步骤。
+ * @param {any} p
+ */
+function colabQueueShortcut(p) {
+  if (!p?.pool_id || p.waiting?.length || (p.waiting_total ?? p.job_counts?.queued ?? 0) > 0) return "";
+  return `<button type="button" class="btn mini-btn" data-copy="${esc(`请把后续实验提交到 ${p.pool_id}`)}">复制给 AI 使用此池</button>`;
+}
+
 /**
  * 渲染 Colab 池排队与抢卡中区块（复用 waitingTable 并附加置顶 / 取消 / 日志动作）。
  * @param {any} p
@@ -2548,9 +2556,10 @@ function colabCuFoldSec(p, now) {
  */
 function colabQueueSec(p, hostsById) {
   const items = Array.isArray(p.waiting) ? p.waiting : [];
-  const total = p.waiting_total ?? items.length;
+  const total = p.waiting_total ?? p.job_counts?.queued ?? items.length;
   if (!items.length) {
-    return `<div class="pq-empty sm mut">当前无排队任务 · 可向 <code>${esc(p.pool_id)}</code> 提交实验清单，池内自动按需申请并复用热卡</div>`;
+    // 成员已有顶栏或上手清单入口。
+    return `<div class="pq-empty colab-queue-empty sm mut">${total ? `排队 ${esc(total)} 项` : "当前无排队任务"}${p.is_owner ? colabQueueShortcut(p) : ""}</div>`;
   }
   const qRows = items.map(it => {
     const isAnon = !it.name || !it.project;
@@ -3047,9 +3056,9 @@ function colabOwnerSteps(pid, p, opts = {}) {
 
   const s1Desc = isEmptyGuide
     ? (p
-        ? `已预建个人池 <code>${esc(pid)}</code>，接通本机供给端后自动激活，可随时在「设置」调整卡型顺位与上限。`
+        ? `已预建个人池 <code>${esc(pid)}</code>，接通本机供给端后自动激活，可在「自动抢卡」调整机型顺位，在「设置」调整上限。`
         : `个人池 <code>${esc(pid)}</code> 将在接通本机供给端后自动创建并激活，无需手动建池。`)
-    : `已创建 <code>${esc(pid)}</code>，可随时在「设置」调整卡型顺位与上限。`;
+    : `已创建 <code>${esc(pid)}</code>，可在「自动抢卡」调整机型顺位，在「设置」调整上限。`;
 
   const s2Label = "复制给 AI 自动接入";
   const s2Acts = step2Ok
@@ -3365,7 +3374,7 @@ function colabMemberChecklistSec(p, liveEntries) {
 }
 
 /**
- * 池卡顶栏操作区唯一渲染（池主「抢卡设置 + 设置 + 更多 ▾」，成员「复制给 AI 使用此池 + 更多 ▾」；
+ * 池卡顶栏操作区唯一渲染（池主「自动抢卡 + 设置 + 更多 ▾」，成员「复制给 AI 使用此池 + 更多 ▾」；
  * 若成员上手清单正在展示且步骤 3 已提供同名主按钮，则隐去顶栏重复按钮避免同卡双蓝色主 CTA 打架）。
  * @param {any} p
  * @param {{hideMemberAi?: boolean}} [opts]
@@ -3392,7 +3401,7 @@ function colabPoolHeaderActs(p, opts = {}) {
       },
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || pid} 更多操作`}, items);
-    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">抢卡设置</button><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">设置</button>${moreBtn}`;
+    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}自动抢卡</button><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">${icon("gear")}设置</button>${moreBtn}`;
   }
   const canEditW = colabCanManageWeights(p) && shared;
   const myDrive = colabMyDriveOf(p);
@@ -3407,7 +3416,7 @@ function colabPoolHeaderActs(p, opts = {}) {
       ico: canEditW ? "sliders" : "gear",
       drw: DH.colabEdit(pid),
     },
-    {label: "自动抢卡", sub: "查看抢卡设置与近期记录", ico: "zap", drw: DH.colabGrab(pid)},
+    {label: "自动抢卡", sub: "查看机型顺位与近期记录", ico: "zap", drw: DH.colabGrab(pid)},
   ];
   if (dm?.state === "shared" && setup.autoSyncReady) {
     const pushCmd = `labmon colab drive push ${pid} --project <proj> ./src`;
@@ -3436,9 +3445,9 @@ function colabPoolHeaderActs(p, opts = {}) {
 
 /**
  * #/colab 主卡自动抢卡进度直显区：
- * - 无活跃抢卡、无冷却等待、无切主冻结时返回空串（零空噪声，池主在池头直接点「抢卡设置」，成员在「更多 ▾」只读查看）；
+ * - 无活跃抢卡、无冷却等待、无切主冻结时返回空串（零空噪声，池主在池头直接点「自动抢卡」，成员在「更多 ▾」只读查看）；
  * - 有活跃抢卡、冷却等待或切主冻结时展开紧凑面板：目标档位、尝试次数、最近结果/失败原因、冷却倒计时与下次重试时刻；
- * - 池主直接控制（立即试抢 / 暂停 / 恢复 / 取消本次申请 / 解除冻结 / 抢卡设置）；共享成员只读可见，无写按钮。
+ * - 池主直接控制（立即试抢 / 暂停 / 恢复 / 取消本次申请 / 解除冻结 / 自动抢卡）；共享成员只读可见，无写按钮。
  * @param {any} p
  * @param {number} now
  */
@@ -3482,7 +3491,7 @@ function colabGrabProgressSec(p, now) {
   const unfreezeBtn = gp.lease_frozen && canWriteGrab
     ? `<button type="button" class="btn mini-btn pri" data-cp-act="grab-unfreeze" data-cpid="${esc(p.pool_id)}"${busy ? " disabled" : ""}>解除冻结</button>`
     : "";
-  const drawerBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? "抢卡设置" : "查看详情"}</button>`;
+  const drawerBtn = `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(p.pool_id))}">${isOwner ? `${icon("zap")}自动抢卡` : "查看详情"}</button>`;
   const sm = colabSupplyMeta(p, now);
   const actCtx = {
     canManage: canWriteGrab,
@@ -3842,7 +3851,7 @@ function colabPoolCard(p, hostsById, now) {
     ? colabOwnerChecklistSec(p, liveEntries, now)
     : colabMemberChecklistSec(p, liveEntries);
   const hideMemberAi = !p.is_owner && !!checklistHtml && !colabMemberHasActivity(p, liveEntries);
-  const topRightStat = `${balTxt}${rateTxt} · 活跃 ${liveEntries.length} / ${effCap} 张`;
+  const topRightStat = `${esc(balTxt + rateTxt)}${helpTip("colab_cu")} · 活跃 ${liveEntries.length} / ${effCap} 张`;
   const topActsHtml = colabPoolHeaderActs(p, {hideMemberAi});
 
   const sm = colabSupplyMeta(p, now);
@@ -3896,9 +3905,9 @@ function colabPoolCard(p, hostsById, now) {
   return `<div class="card pool-card colab-pool-card" data-colab-pool="${esc(p.pool_id)}">
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
-        <b>${esc(p.label)}</b><code class="sm">${esc(p.pool_id)}</code>${topKeyTag}${helpTip("colab_cu")}
+        <b>${esc(p.label)}</b>${helpTip("colab_overview")}<code class="sm">${esc(p.pool_id)}</code>${topKeyTag}
         <span class="sp"></span>
-        <span class="sm mut num">${esc(topRightStat)}</span><span class="colab-top-acts">${topActsHtml}</span>
+        <span class="sm mut num">${topRightStat}</span><span class="colab-top-acts">${topActsHtml}</span>
       </div>
       ${subHtml}
       ${slimBarHtml}
@@ -4539,7 +4548,7 @@ function colabEditDrawer(pid) {
       <summary><b>高级策略</b><span class="sm mut">${esc(colabAdvSummary(f))}</span></summary>
       <div class="pl-adv-body colab-adv-body">
         <div class="colab-eff-targets sm"><span class="mut">目标显卡</span><b>${esc(colabGrabTargetsText(targets))}</b>
-          ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>去抢卡设置调整</button><span class="mut">切换前请先保存改动</span>` : ""}
+          ${isOwner ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}"${dis}>${icon("zap")}去「自动抢卡」调整</button><span class="mut">切换前请先保存改动</span>` : ""}
         </div>
         <div class="colab-adv-sec">
           <label class="colab-adv-sec-hd">同卡拼卡策略
@@ -5325,9 +5334,9 @@ async function colabGrabAct(action, tid, yes = "") {
         await colabPost(colabPoolApi(st.pid, "/config"), {gpu_order: [], high_mem: false}, "清除旧池顺位");
       }
       await colabPost(colabPoolApi(st.pid, "/grab/settings"),
-        {targets: specs ? targets : undefined, interval_s: sec, default_wait_h: wh === 0 ? null : wh}, "保存抢卡设置");
-      st.note = `已保存抢卡设置（巡检间隔 ${axisFmtSec(sec)}）`;
-      cmsg("已更新抢卡设置");
+        {targets: specs ? targets : undefined, interval_s: sec, default_wait_h: wh === 0 ? null : wh}, "保存自动抢卡配置");
+      st.note = `已保存自动抢卡配置（巡检间隔 ${axisFmtSec(sec)}）`;
+      cmsg("已更新自动抢卡配置");
     } else {
       const isUnfreeze = action === "unfreeze";
       const suffix = isUnfreeze ? "/grab/settings" : `/grab/${encodeURIComponent(action)}`;
@@ -5454,7 +5463,7 @@ function colabGrabDrawer(pid) {
     meta: {pid},
   });
   const cfgSec = `<section class="card">
-    <div class="chd wrap"><b>自动抢卡设置</b>${helpTip("colab_queue_grab")}</div>
+    <div class="chd wrap"><b>机型与巡检</b></div>
     ${canWriteGrab ? colabGrabTargetEditor(cfg.targets, disCfg, d.accel_specs) : `<div class="sm">目标显卡：${esc(colabGrabTargetsText(d?.targets || pSnap?.grab_progress?.targets))} · 巡检间隔 ${axisFmtSec(axSec)} · 默认守候 ${Number(cfg.default_wait_h) ? esc(cfg.default_wait_h) + " 小时" : "不限"}</div>`}
     ${canWriteGrab ? `
     ${axisHtml}
@@ -5471,7 +5480,7 @@ function colabGrabDrawer(pid) {
         <span class="colab-field-hint">0 表示不限</span>
       </label>
     </div>
-    <div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>保存抢卡设置</button></div>` : ""}
+    <div class="rn" style="margin-top:8px"><button type="button" class="btn mini-btn pri" data-cgrab="save-cfg" data-tid=""${disCfg}>保存自动抢卡配置</button></div>` : ""}
   </section>`;
 
   const drawerSupply = colabSupplyMeta(drawerPool, now);
@@ -5506,7 +5515,7 @@ function colabGrabDrawer(pid) {
       <div class="sm mut num" style="margin-top:3px">${esc(metaBits)}</div>
       ${noteTxt ? `<div class="sm mut" style="margin-top:4px">${esc(noteTxt)}</div>` : ""}
     </div>`;
-  }).join("") : `<div class="empty">${st.loading ? "正在读取抢卡状态…" : "当前没有活跃或异常的自动抢卡任务。"}</div>`;
+  }).join("") : `<div class="empty colab-queue-empty">${st.loading ? "正在读取抢卡状态…" : "当前没有活跃或异常的自动抢卡任务。"}${!st.loading && d ? colabQueueShortcut(pSnap) : ""}</div>`;
 
   const histHtml = history.length ? history.slice(0, 15).map(h => {
     const hm = colabGrabStatusMeta(h.status);
@@ -5518,7 +5527,7 @@ function colabGrabDrawer(pid) {
   }).join("") : `<div class="sm mut">暂无近期申请记录。</div>`;
 
   if (LIVE) setTimeout(colabGrabClockSync, 0);
-  return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 自动抢卡 · ${esc(pid)}`, "抢卡节奏设置与近期记录")
+  return dHead(`<span class="fav">${icon("zap")}</span>`, `Colab 自动抢卡 · ${esc(pid)}`, "有排队自动按顺位申请，无需手动抢卡", "", helpTip("colab_queue_grab"))
     + `<div class="db">${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${st.note ? `<div class="rn-state">${esc(st.note)}</div>` : ""}${supplyBanner}${frozenBar}${cfgSec}<section class="card"><div class="chd"><b>当前抢卡任务</b></div>${rows}</section><section class="card"><div class="chd"><b>近期抢卡记录</b></div><div class="colab-grab-hist">${histHtml}</div></section></div>`
     + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
 }

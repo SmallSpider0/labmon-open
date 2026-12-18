@@ -208,7 +208,7 @@ worker 启动、失败用量和重启接管共用尝试编号，带编号的用�
 
 `GET /api/colab/pools/colab:<owner>/host` 向池主和成员返回只读 `accel_specs`，按型号索引。每项含 `type`、可选的 `model`、`vram_gb` 与可选的 `vram_label`、系统内存 `ram_gb` 和 `high_ram_gb`（未单列的容量为 `null`）、参考消耗 `cu_label` 与 `cu_level`（1–4，0 表示未知）。参考消耗不参与计费。A100 条长按 40 GB，实际以分配为准。
 
-池主在「抢卡设置」保存时向 `POST /api/colab/pools/colab:<owner>/grab/settings` 一起提交 `targets`、`interval_s` 和 `default_wait_h`。目标按顺位排列，最多 8 档。`supports_high_mem=true` 时型号与 `high_mem` 组合不能重复。L4、v5e1、v6e1 为固定高内存（`fixed_high_mem=true`），无需开关，仍满足高内存任务。旧请求和旧池顺位统一按 `high_mem=false` 读取和保存，同型号只保留首次顺位。调度和自动抢卡优先使用显式档位，已发出且未被拒绝的申请保留原规格。`targets: null` 解除覆盖后先读池的 `gpu_order` 与 `high_mem`。恢复系统默认时，看板先通过 `/config` 清除已有回退值，再解除覆盖，回到普通 T4。
+池主在「自动抢卡」保存时向 `POST /api/colab/pools/colab:<owner>/grab/settings` 一起提交 `targets`、`interval_s` 和 `default_wait_h`。目标按顺位排列，最多 8 档。`supports_high_mem=true` 时型号与 `high_mem` 组合不能重复。L4、v5e1、v6e1 为固定高内存（`fixed_high_mem=true`），无需开关，仍满足高内存任务。旧请求和旧池顺位统一按 `high_mem=false` 读取和保存，同型号只保留首次顺位。调度和自动抢卡优先使用显式档位，已发出且未被拒绝的申请保留原规格。`targets: null` 解除覆盖后先读池的 `gpu_order` 与 `high_mem`。恢复系统默认时，看板先通过 `/config` 清除已有回退值，再解除覆盖，回到普通 T4。
 
 池主通过 `POST /api/colab/pools/colab:<owner>/config` 设置并发，例如 `{"concurrency_mode":"auto","max_concurrent":5}`。两项可单独提交，省略的字段保持原值。成功返回 `{"ok":true,"pool":{…}}`，非法值回 400。非池主改并发回 403，管理员代改权重的权限不含并发。实际切换模式或更改上限时清空探测记录，旧申请的迟到回执不能恢复旧上限。缩容不抢占已运行任务。
 

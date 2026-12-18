@@ -59,7 +59,7 @@ declare global {
   function poolHistLinePaths(rawVals: any[], n: number, X: (i: number) => number, Y: (v: number) => number, xPct: (i: number) => number, yPct: (v: number) => number, PH: number, stroke: string): {linePaths: string[]; areaPaths: string[]; soloDots: string[]};
   function poolHistStackedChart(cfg: Record<string, any>): {svg: string; foot: string};
   function helpTip(key: string): string;
-  function dHead(iconHtml: string, title: string, sub?: string): string;
+  function dHead(iconHtml: string, title: string, sub?: string, right?: string, mark?: string, status?: string): string;
   function dSec(title: string, body: string, headRight?: string): string;
   function guideBoardUrls(base?: string | null, opts?: Record<string, any>): {lanUrl: string; pubUrl: string; pubExact: boolean; primary: string; hasCa: boolean; dual: boolean};
   function aiOnboardPrompt(base: string, entry?: string, opts?: Record<string, any>): string;
