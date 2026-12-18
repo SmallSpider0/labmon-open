@@ -1488,6 +1488,17 @@ module.exports = function register(ctx) {
       },
     };
     const hDrv = run(B, `colabPoolDriveSec(${JSON.stringify(drivePool)}, {fold: true})`);
+    for (const expr of [
+      `colabPoolDriveSec(${JSON.stringify(drivePool)}, {fold:true})`,
+      'colabDriveSec({total_gb:100, used_gb:20}, {fold:true})',
+    ]) {
+      const fold = /<details class="([^"]+)" data-fold="([^"]+)"/.exec(run(B, expr));
+      ok(fold && fold[1].split(" ").includes("fold"), "Drive 折叠区须匹配 details.fold[data-fold]");
+      for (const open of [true, false]) {
+        ctx.fire(B, "toggle", {matches: sel => sel === "details.fold", dataset: {fold: fold[2]}, open});
+        has(run(B, expr), `data-fold="${fold[2]}"${open ? " open" : ""}>`, "重绘后应保留 Drive 开合状态");
+      }
+    }
     clean(hDrv, "#1173 P2#4 Drive 实时额度");
     has(hDrv, "已用 20%", "实时额度已用 20/100 GiB 必须显示已用 20%");
     ok(!hDrv.includes("已用 100%"), "绝不可被旧目录扫描之和抬高为已用 100%");
@@ -4212,6 +4223,22 @@ module.exports = function register(ctx) {
     const cuChart = run(CMem, `colabHistLineSvg({pool_id:"colab:zoe", label:"Zoe"}, {ts:[${now - 7200}, ${now - 3600}, ${now}], bucket_s:3600, covered_buckets:2, metrics:{cu:[1.2, null, 2.4]}, summary:{cu:{total:3.6, peak:2.4}}}, {tab:"cu", range:"24h", focus:null}).svg`);
     has(cuChart, 'class="ph-bar"');
     ok(!cuChart.includes('class="ph-solo"'), "CU 消耗柱状图不应再出现孤立悬空圆点");
+
+    const cuLine = {}, cuDot = {style: {}};
+    const cuSvg = {
+      dataset: {phg: /data-phg="([^"]+)"/.exec(cuChart)[1]},
+      closest: sel => sel === "svg.ph-svg" ? cuSvg : null,
+      getBoundingClientRect: () => ({left: 10, width: 300}),
+      querySelector: sel => sel === ".ph-xh" ? {setAttribute: (k, v) => { cuLine[k] = Number(v); }} : null,
+      parentElement: {querySelector: () => cuDot},
+    };
+    const hoverCu = run(CMem, "TIPS.hover");
+    for (const [x, i, tip] of [[90, 0, "1.2 CU"], [100, 1, "该时段无记录"], [200, 2, "2.4 CU"], [300, 2, "2.4 CU"]]) {
+      has(hoverCu({target: cuSvg, clientX: 10 + x})[0], tip, "CU 悬停应命中所在小时");
+      const center = (i + 0.5) / 3;
+      ok(Math.abs(cuLine.x1 - 500 * center) < 0.06 && cuLine.x1 === cuLine.x2, "竖线应对准桶中心");
+      ok(i === 1 ? cuDot.hidden : !cuDot.hidden && Math.abs(parseFloat(cuDot.style.left) - 100 * center) < 0.01, "定位点应居中，空桶隐藏");
+    }
 
     // 4 + 5 + 6. 抽屉反馈条防背景重复、返回设置不截断、术语待接受与池主行无未设邮箱
     const bossMe = {...ADMIN_ME, name: "boss", account: true};

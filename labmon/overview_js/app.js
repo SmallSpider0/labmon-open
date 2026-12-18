@@ -497,7 +497,9 @@ tipBind({
       const r = phSv.getBoundingClientRect();
       if (!(r.width > 0)) return;
       const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-      const idx = pg.n > 1 ? Math.round(frac * (pg.n - 1)) : 0;
+      const idx = pg.bar
+        ? Math.min(pg.n - 1, Math.max(0, Math.floor(frac * pg.n)))
+        : (pg.n > 1 ? Math.round(frac * (pg.n - 1)) : 0);
       const sx = pg.xOf(idx);
       const xl = phSv.querySelector(".ph-xh");
       if (xl) { xl.setAttribute("x1", sx); xl.setAttribute("x2", sx); xl.setAttribute("visibility", "visible"); }

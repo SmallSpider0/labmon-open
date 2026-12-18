@@ -1948,7 +1948,7 @@ function colabHistLineSvg(p, ser, st) {
   const bucketS = Number(ser.bucket_s || (st.range === "30d" ? 86400 : st.range === "7d" ? 21600 : 3600));
   const endCap = typeof ser.end === "number" && Number.isFinite(ser.end) ? ser.end : null;
   PHKG[grp] = {
-    n, xOf: i => X(i), xPct: i => xPct(i),
+    n, bar: isBar, xOf: i => X(i), xPct: i => xPct(i),
     yPct: i => { const v = rawVals[i]; return typeof v === "number" && Number.isFinite(v) ? yPct(v) : null; },
     at: i => {
       if (i < 0 || i >= n) return "";

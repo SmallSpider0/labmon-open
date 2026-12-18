@@ -398,7 +398,7 @@ function colabPoolDriveSec(pool, opts = {}) {
     const saved = ST.get("cardOpen", {})[foldKey];
     const isOpen = saved !== undefined ? !!saved : !!autoOpen;
     return poolFoldSec({
-      cls: "colab-drive-fold",
+      cls: "fold colab-drive-fold",
       attrs: ` data-fold="${esc(foldKey)}"`,
       open: isOpen,
       title: "Google Drive 空间与回收站",
@@ -549,7 +549,7 @@ function colabDriveSec(dr, opts = {}) {
     const isOpen = saved !== undefined ? !!saved : !!autoOpen;
     if (!card) {
       return poolFoldSec({
-        cls: "colab-drive-fold",
+        cls: "fold colab-drive-fold",
         attrs: ` data-fold="${esc(foldKey)}"`,
         open: isOpen,
         title: "Google Drive 空间与回收站",
