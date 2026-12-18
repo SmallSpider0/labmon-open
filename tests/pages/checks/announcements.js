@@ -50,6 +50,41 @@ module.exports = function registerAnnouncementChecks(ctx) {
     }
   });
 
+  t("announcements", "窄屏公告横幅两行布局：双页 CSS 同步 640px 断点与空操作区隐藏且桌面端无回归", () => {
+    const ovCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+    const pgCss = ctx.fs.readFileSync(ctx.path.join(__dirname, "../../../labmon/page.css"), "utf8");
+    for (const [name, css] of [["overview.css", ovCss], ["page.css", pgCss]]) {
+      has(css, ".ann-main { flex: 1 1 220px;", name + " 桌面端保持单行自适应主区：");
+      has(css, ".ann-acts:empty { display: none; }", name + " 无操作按钮时隐藏空 .ann-acts：");
+      const blocks = [...css.matchAll(/@media\s*\(max-width:\s*640px\)\s*\{([\s\S]*?)\n\}/g)].map(m => m[1]);
+      const annBlock = blocks.find(b => b.includes(".ann-bar .ann-main"));
+      ok(!!annBlock, name + " 应包含 @media (max-width: 640px) 公告横幅规则块");
+      has(annBlock, ".ann-bar .ann-main { order: 10; flex: 1 0 100%;", name + " 窄屏正文通栏独占第二行：");
+      has(annBlock, ".ann-bar .ann-btn {", name + " 窄屏紧凑按钮样式：");
+      has(annBlock, ".ann-bar .ann-x {", name + " 窄屏紧凑关闭按钮：");
+      has(annBlock, ".ann-bar .ann-tag {", name + " 窄屏标签防挤省略：");
+      has(annBlock, ".ann-bar .ann-acts {", name + " 窄屏操作区紧凑间距：");
+    }
+    const ov860 = ovCss.lastIndexOf("@media (max-width: 860px)");
+    const ov640 = ovCss.lastIndexOf("@media (max-width: 640px)");
+    ok(ov860 >= 0 && ov640 > ov860, "overview.css 640px 公告窄屏块应位于 860px 块之后以保证级联生效");
+
+    // 展开多条公告时，第 2 条不可关系统横幅的 .ann-acts 为空（由 :empty 隐藏），第 3 条可关公告仅含 ✕
+    const snap = clone(OV);
+    snap.announcements = [
+      {id: "m1", source: "manual", level: "info", title: "首条", body: "主公告正文", starts_at: NOW - 60, ends_at: null, scope: "all", link: "", created_at: NOW - 60, dismissible: true},
+      {id: "maint:all:1", source: "maint", level: "warn", title: "维护", body: "系统维护说明", starts_at: null, ends_at: NOW + H, scope: "all", link: "", created_at: 0, dismissible: false},
+      {id: "m2", source: "manual", level: "warn", title: "次条", body: "可关公告正文", starts_at: NOW - 30, ends_at: null, scope: "host:srv-a", link: "", created_at: NOW - 30, dismissible: true},
+    ];
+    const O = accCtx(snap, ADMIN_ME);
+    fire(O, "click", mkBtn("[data-ann-toggle]"));
+    const top = el(O, "top").innerHTML;
+    clean(top, "多条公告展开态结构");
+    has(top, "data-ann-id=\"maint:all:1\"", "展开后包含第 2 条系统公告");
+    has(top, "<span class=\"ann-acts\"></span>", "无按钮的展开行 .ann-acts 为空以命中 :empty 隐藏");
+    has(top, "<span class=\"ann-acts\"><button type=\"button\" class=\"ann-x\" data-ann-dismiss=\"m2\"", "可关展开行 .ann-acts 仅含关闭按钮");
+  });
+
   t("announcements", "旧快照无 announcements 字段或为空列表：两页顶栏零横幅且无泄漏", () => {
     const snapOv = clone(OV);
     delete snapOv.announcements;

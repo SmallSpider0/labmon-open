@@ -431,6 +431,7 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .ann-urgent .ann-link { color: var(--bad); }
 .ann-time { font-size: 11.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ann-acts { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; flex: none; }
+.ann-acts:empty { display: none; }
 .ann-btn { border: 1px solid color-mix(in srgb, var(--fg) 16%, var(--line)); border-radius: 6px; background: var(--card); color: var(--fg);
            font: inherit; font-size: 11.5px; font-weight: 550; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
 .ann-btn:hover { background: var(--soft); }
@@ -438,3 +439,12 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .ann-x { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 0; border-radius: 6px;
          background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; padding: 0; }
 .ann-x:hover { background: color-mix(in srgb, var(--fg) 10%, transparent); color: var(--fg); }
+@media (max-width: 640px) {
+  .ann-bar { padding: 6px 8px; gap: 5px; font-size: 12px; }
+  .ann-bar .ann-lv { font-size: 11px; padding: 1px 6px 1px 4px; gap: 3px; }
+  .ann-bar .ann-tag { font-size: 10.5px; padding: 1px 5px; max-width: 116px; overflow: hidden; text-overflow: ellipsis; }
+  .ann-bar .ann-acts { gap: 4px; }
+  .ann-bar .ann-btn { font-size: 11px; padding: 1px 6px; line-height: 1.4; }
+  .ann-bar .ann-x { width: 20px; height: 20px; font-size: 11.5px; }
+  .ann-bar .ann-main { order: 10; flex: 1 0 100%; line-height: 1.45; }
+}
