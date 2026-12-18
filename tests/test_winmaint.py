@@ -47,6 +47,21 @@ class Wire(SmallTest):
             self.assertIn(key, setup)
         self.assertNotIn("Restart-Computer", (SCRIPTS / "labmon-wu.ps1").read_text(encoding="utf-8-sig"))
 
+    def test_task_launch_and_encoding(self):
+        setup = (SCRIPTS / "install-win-maint-task.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn(r"-ExecutionPolicy Bypass -File C:\ProgramData\labmon-maint\bin\labmon-win-maint.ps1'", setup)
+        self.assertIn("[IO.File]::ReadAllText($src.FullName", setup)
+        self.assertIn("[IO.File]::WriteAllText($tmp,$scriptText,[Text.UTF8Encoding]::new($true))", setup)
+        self.assertIn(r'[IO.File]::Move($tmp,"$root\bin\labmon-win-maint.ps1")', setup)
+
+    def test_rdp_requires_process(self):
+        script = (SCRIPTS / "labmon-win-maint.ps1").read_text(encoding="utf-8-sig")
+        guard = script.split("function Assert-Unattended {")[1].split("\n}")[0]
+        self.assertIn("(Get-CimInstance Win32_ComputerSystem).UserName", guard)
+        self.assertIn("Get-Process -Name explorer", guard)
+        self.assertIn("foreach ($session in Get-CimInstance Win32_LogonSession -Filter 'LogonType=10')", guard)
+        self.assertIn("if (Get-CimAssociatedInstance -InputObject $session -ResultClassName Win32_Process", guard)
+
 
 class LocalTask(MediumTest):
     def setUp(self):

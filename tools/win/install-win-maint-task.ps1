@@ -48,8 +48,12 @@ New-ProtectedDirectory "$root\bin" 'read'
 New-ProtectedDirectory "$root\outbox" 'read'
 New-ProtectedDirectory "$root\inbox" 'inbox'
 [IO.File]::WriteAllText("$root\state\host.txt",$HostId,[Text.Encoding]::ASCII)
-[IO.File]::Copy($src.FullName,"$root\bin\labmon-win-maint.ps1",$false)
-$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument '-NoProfile -NonInteractive -File C:\ProgramData\labmon-maint\bin\labmon-win-maint.ps1'
+# Windows PowerShell 5.1 依赖 BOM 识别中文。先在受保护的同一目录写完，再改名且不覆盖。
+$scriptText = [IO.File]::ReadAllText($src.FullName,[Text.UTF8Encoding]::new($false,$true))
+$tmp = Join-Path "$root\bin" ([IO.Path]::GetRandomFileName())
+[IO.File]::WriteAllText($tmp,$scriptText,[Text.UTF8Encoding]::new($true))
+[IO.File]::Move($tmp,"$root\bin\labmon-win-maint.ps1")
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\labmon-maint\bin\labmon-win-maint.ps1'
 $boot = New-ScheduledTaskTrigger -AtStartup
 $every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest

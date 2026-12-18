@@ -13,8 +13,13 @@ function Test-Pending {
 }
 function Assert-Unattended {
   if ((Get-CimInstance Win32_ComputerSystem).UserName -or
-      (Get-Process -Name explorer -ErrorAction SilentlyContinue) -or
-      (Get-CimInstance Win32_LogonSession -Filter 'LogonType=10')) { throw 'interactive' }
+      (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { throw 'interactive' }
+  # 注销后可能残留空会话。查询失败时仍须中止维护。
+  foreach ($session in Get-CimInstance Win32_LogonSession -Filter 'LogonType=10') {
+    if (Get-CimAssociatedInstance -InputObject $session -ResultClassName Win32_Process -ErrorAction Stop) {
+      throw 'interactive'
+    }
+  }
 }
 function Write-Record($Path, $Data) {
   $tmp = $Path + '.tmp'

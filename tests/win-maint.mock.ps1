@@ -13,7 +13,31 @@ function Get-Epoch { $mock.clock }
 function Get-Boot { $mock.boot }
 function Test-Pending { $mock.pending }
 function Publish-Capability {}
-function Assert-Unattended {}
+function Get-CimInstance($ClassName,$Filter) {
+  if ($ClassName -eq 'Win32_ComputerSystem') { return @{UserName=$mock.user} }
+  Assert-True ($ClassName -eq 'Win32_LogonSession' -and $Filter -eq 'LogonType=10')
+  return $mock.sessions
+}
+function Get-Process($Name,$ErrorAction) {
+  Assert-True ($Name -eq 'explorer')
+  if ($mock.explorer) { @{Name='explorer'} }
+}
+function Get-CimAssociatedInstance($InputObject,$ResultClassName,$ErrorAction) {
+  Assert-True ($ResultClassName -eq 'Win32_Process')
+  if ($InputObject.busy) { @{ProcessId=123} }
+}
+Assert-Unattended
+$mock.sessions = @(@{busy=$false})
+Assert-Unattended
+$mock.sessions += @{busy=$true}
+Expect-Error 'interactive' { Assert-Unattended }
+$mock.sessions = @()
+$mock.user = 'demo'
+Expect-Error 'interactive' { Assert-Unattended }
+$mock.user = $null
+$mock.explorer = $true
+Expect-Error 'interactive' { Assert-Unattended }
+$mock.explorer = $false
 function Read-Inbox($Name) { $mock.ack }
 function Start-Sleep { param($Seconds) $mock.clock += $Seconds }
 function Restart-Computer { param([switch]$Force) $mock.restarts++ }
@@ -53,6 +77,11 @@ $u = @{Type=2;EulaAccepted=$true;InstallationBehavior=@{CanRequestUserInput=$fal
 Assert-True (!(Test-AllowedUpdate $u))
 $u.Type = 1
 Assert-True (Test-AllowedUpdate $u)
+foreach ($title in @('预览','功能更新')) {
+  $u.Title = $title
+  Assert-True (!(Test-AllowedUpdate $u))
+}
+$u.Title = ''
 $u.EulaAccepted=$false
 Expect-Error 'interactive' { Test-AllowedUpdate $u }
 $u.EulaAccepted=$true

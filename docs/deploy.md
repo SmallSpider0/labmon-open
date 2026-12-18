@@ -272,11 +272,13 @@ maint_before_days = 5
 .\tools\win\install-win-maint-task.ps1 -HostId a -ServiceSid 'S-1-5-21-111111111-222222222-333333333-1001'
 ```
 
-安装器拒绝已有目录或同名任务。检查 `C:\ProgramData\labmon-maint\` 的 NTFS 权限。仅 SYSTEM 与管理员可改 `bin`、`state`、`outbox`，服务账号不能读私有 `state`，仅能在 `inbox` 交票和确认停服。与只读体检任务 `labmon-wu` 分开。不要共用可写脚本、创建链接或向普通用户开放目录。
+安装器拒绝已有目录或同名任务。执行脚本以带 BOM 的 UTF-8 写入，供 Windows PowerShell 5.1 识别中文。计划任务仅为本次 PowerShell 进程指定 `-ExecutionPolicy Bypass`，不改系统执行策略。检查 `C:\ProgramData\labmon-maint\` 的 NTFS 权限。仅 SYSTEM 与管理员可改 `bin`、`state`、`outbox`，服务账号不能读私有 `state`，仅能在 `inbox` 交票和确认停服。与只读体检任务 `labmon-wu` 分开。不要共用可写脚本、创建链接或向普通用户开放目录。
 
 ### 执行与核验
 
 SYSTEM 在开机和每分钟检查一次，空闲时只更新能力信息。看板开启两小时计划维护，等六分钟给看门狗轮询，再核对排空回显、本机心跳、当前配置和主租约。票据有效五分钟，先登记消费再执行。开机恢复只核验已登记的重启，不重做安装。
+
+执行器在开始安装流程、实际安装和重启前检查登录状态。检测到控制台用户、`explorer` 或仍有关联进程的 RDP 会话时，报 `interactive` 并停止。忽略注销后残留的无进程 RDP 记录。
 
 按 [WUA 接口](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/searching--downloading--and-installing-updates)搜索软件更新，跳过驱动、预览和功能升级，需接受许可或交互时停止。需要重启时，看板按票号启动独立用户单元运行 `tools/wsl/maint-stop.py`。受理结果不明时先核对同名单元，未受理才重试。确认看板已停才签回同笔确认。确认有效一分钟，缺失或过期禁止重启。每笔最多重启一次，三分钟后仍未重启则尝试恢复服务。
 
