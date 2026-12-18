@@ -53,6 +53,7 @@ class FakeDriveState:
         page_limit: int = 1000,
     ) -> None:
         self.lock = threading.RLock()
+        self.permission_id = "demo-account"
         self.valid_tokens = set(valid_tokens or {"tok-valid-1"})
         self.team_drive = team_drive
         self.deny_hard_delete = deny_hard_delete
@@ -194,6 +195,7 @@ class FakeDriveState:
         in_drive = sum(len(it.get("data", b"")) for it in self.items.values() if not it.get("trashed"))
         in_trash = sum(len(it.get("data", b"")) for it in self.items.values() if it.get("trashed"))
         payload = {
+            "user": {"permissionId": self.permission_id},
             "storageQuota": {
                 "limit": str(15 * 1024 ** 3),
                 "usage": str(in_drive + in_trash),
@@ -208,16 +210,15 @@ class FakeDriveState:
         if method == "GET" and not tail:
             q = (qs.get("q") or [""])[0]
             m_p = re.search(r"'([^']+)' in parents", q)
-            m_n = re.search(r"name = '([^']+)'", q)
+            names = re.findall(r"name = '([^']+)'", q)
             only_me = "'me' in owners" in q
             pid = m_p.group(1) if m_p else ""
-            want_name = m_n.group(1) if m_n else None
             all_rows = [
                 self.meta_of(it) for it in self.items.values()
                 if not it.get("trashed")
                 and (not only_me or it.get("owner", "me") == "me")
                 and (not pid or pid in (it.get("parents") or []))
-                and (want_name is None or it.get("name") == want_name)
+                and (not names or it.get("name") in names)
             ]
             start = int((qs.get("pageToken") or ["0"])[0] or "0")
             chunk = all_rows[start:start + self.page_limit]

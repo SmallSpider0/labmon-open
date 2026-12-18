@@ -602,6 +602,7 @@ def normalize_drive_summary(
     *,
     drive: Mapping[str, Any] | None = None,
     at: float | None = None,
+    owner: str = "",
 ) -> dict[str, Any]:
     """规整池级 Drive 摘要结构（唯一实现，#1169）：
     - `shared`：公共资产占用字节数（严格 int >= 0）；
@@ -610,6 +611,7 @@ def normalize_drive_summary(
     - `trash`：回收站字节数（严格 int >= 0）；
     - `at`：采集时间戳（可选）。
     """
+    from .. import colab_drive as CD
     member_lowers = {str(m).lower() for m in members if m}
     shared_b = 0
     trash_b = 0
@@ -642,6 +644,14 @@ def normalize_drive_summary(
                     else:
                         ub = _nonneg_int(uval, f"drive_summary.by_user.{uk_norm}")
                     by_user[uk_norm] = {"bytes": ub, "in_pool": lk in member_lowers}
+                    if isinstance(uval, Mapping):
+                        CD.copy_folder_id(uval, by_user[uk_norm])
+                        if isinstance(uval.get("project_dirs"), list):
+                            by_user[uk_norm]["project_dirs"] = CD.drive_dirs(uval["project_dirs"], rank=False)
+                        elif isinstance(uval.get("projects"), Mapping):
+                            by_user[uk_norm]["project_dirs"] = CD.drive_dirs(
+                                dict(name=name, bytes=size) for name, size in uval["projects"].items()
+                            )
             elif isinstance(raw_bu, list):
                 for item in raw_bu:
                     if not isinstance(item, Mapping):
@@ -685,19 +695,14 @@ def normalize_drive_summary(
         "trash": trash_b,
         "at": round(ts_val, 3) if ts_val is not None else None,
     }
+    if isinstance(raw, Mapping) and isinstance(raw.get("shared_dirs"), list):
+        out_sum["shared_dirs"] = CD.drive_dirs(raw["shared_dirs"], public=True, rank=False)
     was_truncated = bool(isinstance(raw, Mapping) and (raw.get("truncated") or raw.get("by_user_truncated")))
     if was_truncated:
         out_sum["truncated"] = True
-    # 对齐 #1172 的 8 KiB 请求体预算策略：支持任意多位成员及历史离池残留，超预算时按字节降序保头并标 truncated
-    if len(_json_dumps(out_sum).encode("utf-8")) > DRIVE_SUMMARY_MAX_BYTES and by_user:
-        ordered = sorted(by_user.items(), key=lambda kv: (-int(kv[1]["bytes"]), kv[0].lower()))
-        kept_bu: dict[str, dict[str, Any]] = {}
-        out_sum = {"shared": shared_b, "by_user": kept_bu, "trash": trash_b, "at": out_sum["at"], "truncated": True}
-        for uk, uv in ordered:
-            kept_bu[uk] = uv
-            if len(_json_dumps(out_sum).encode("utf-8")) > DRIVE_SUMMARY_MAX_BYTES:
-                del kept_bu[uk]
-                break
+    if isinstance(raw, Mapping) and "users_bytes" in raw:
+        out_sum["users_bytes"] = _nonneg_int(raw["users_bytes"], "drive_summary.users_bytes")
+    CD.trim_drive_details(out_sum, {}, out_sum, DRIVE_SUMMARY_MAX_BYTES, owner=owner, compact=True)
     return out_sum
 
 

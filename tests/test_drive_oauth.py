@@ -421,7 +421,7 @@ class PurePythonDriveOpsTest(MediumTest):
         self.assertIn("pool_summary", q_ep["scan"])
         bd = EP.scan_drive_breakdown(self.client, pool_root="labmon_pool")
         self.assertIsNotNone(bd)
-        self.assertEqual(bd["scope"], "full")
+        self.assertEqual(bd["scope"], "labmon_only")
         self.assertIn("pool_summary", bd)
         buf = io.StringIO()
         with patch.object(EP, "sync_colab_usage", return_value=0), contextlib.redirect_stdout(buf):
@@ -446,6 +446,126 @@ class PurePythonDriveOpsTest(MediumTest):
         self.assertEqual(rc_ls, 0)
         self.assertIn("model.pt", ls_buf.getvalue())
 
+    def test_scan_only_queries_named_roots_and_skips_shortcuts(self):
+        private = self.fake.add_folder("root", "private")
+        self.fake.add_file(private, "never-list.bin", b"hidden")
+        root = self.fake.add_folder("root", "labmon")
+        self.fake.add_shortcut("root", "labmon_pool", private)
+        self.fake.add_shortcut(root, "cache", private)
+        data = self.fake.add_folder(root, "datasets")
+        self.fake.add_file(data, "fake/subdir.bin", b"x")
+        self.fake.add_file(self.fake.add_folder(data, "demo"), "sample.bin", b"abc")
+        skipped = self.fake.add_folder(root, "unlisted")
+        with patch.object(self.client, "list_children_raw", wraps=self.client.list_children_raw) as listing:
+            scan = EP.scan_drive_breakdown(self.client, pool_root="private", live_bytes=10)
+        parents = {call.args[0] for call in listing.call_args_list if not call.kwargs.get("names")}
+        self.assertFalse({"root", private, skipped} & parents)
+        self.assertEqual(scan["shared_dirs"][0]["subdirs"], [dict(name="demo", bytes=3, files=1)])
+        self.assertNotIn("private", json.dumps(scan))
+        self.assertIsNone(EP.scan_drive_breakdown(self.client, pool_root="labmon_pool", quiet=True))
+        self.assertEqual(self.client.list_tree_entries(["labmon_pool"]), (None, "not_dir"))
+        for _, url, _ in self.fake.requests:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("q", [""])[0]
+            self.assertIn("in parents", query)
+            self.assertNotIn(f"'{private}' in parents", query)
+            if any(f"'{fid}' in parents" in query for fid in ("root", root)):
+                self.assertIn("name =", query)
+
+    def test_fixed_layers_query_only_allowed_names_and_count_bound_targets(self):
+        root = self.fake.add_folder("root", "labmon_pool")
+        users = self.fake.add_folder(root, "users")
+        bob = self.fake.add_folder(users, "bob")
+        shared = self.fake.add_folder(root, "shared")
+        team = self.fake.add_folder(bob, "team")
+        self.fake.add_file(self.fake.add_folder(team, "experiment"), "result", b"123")
+        self.fake.add_file(self.fake.add_folder(bob, "experiment"), "secret", b"1234")
+        for parent in (root, shared, bob, team):
+            self.fake.add_file(self.fake.add_folder(parent, "private"), "unlisted", b"x")
+        targets = {bob: ["team/experiment", "experiment"], "wrong": ["private"]}
+        scan = EP.scan_drive_breakdown(self.client, pool_root="labmon_pool", drive_targets=targets)
+        row = scan["pool_summary"]["by_user"]["bob"]
+        self.assertEqual(row["bytes"], 7)
+        self.assertFalse(row.get("project_dirs"))
+        self.assertNotIn("experiment", json.dumps(scan))
+        expected = {root: {"users", "shared"}, shared: {"cache", "datasets", "weights", "envs"},
+                    bob: {"projects", "team", "experiment"}, team: {"experiment"}}
+        got = {k: set() for k in expected}
+        import re
+        for _, url, _ in self.fake.requests:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["q"][0]
+            for parent in expected:
+                if f"'{parent}' in parents" in query:
+                    self.assertIn("name =", query)
+                    got[parent].update(re.findall(r"name = '([^']+)'", query))
+        self.assertEqual(got, expected)
+
+    def test_duplicate_user_directories_hide_projects(self):
+        root = self.fake.add_folder("root", "labmon_pool")
+        users = self.fake.add_folder(root, "users")
+        for project in ("first", "second"):
+            bob = self.fake.add_folder(users, "bob")
+            projects = self.fake.add_folder(bob, "projects")
+            self.fake.add_file(self.fake.add_folder(projects, project), "f", b"12")
+        scan = EP.scan_drive_breakdown(self.client, pool_root="labmon_pool")
+        row = scan["pool_summary"]["by_user"]["bob"]
+        self.assertEqual(row["bytes"], 4)
+        self.assertNotIn("folder_id", row)
+        self.assertFalse(row.get("project_dirs"))
+        self.assertFalse(row.get("projects"))
+
+    def test_unsafe_components_are_counted_by_id(self):
+        root = self.fake.add_folder("root", "labmon")
+        folder = self.fake.add_folder(root, "cache")
+        self.fake.add_file(folder, "direct/file", b"1234")
+        for name in ("part/a", "..", r"part\b"):
+            self.fake.add_file(self.fake.add_folder(folder, name), "a/b", b"12")
+        self.fake.add_shortcut(folder, "skip", root)
+        projects = self.fake.add_folder(root, "projects")
+        self.fake.add_file(self.fake.add_folder(projects, "unsafe/project"), "a/b", b"x")
+        scan = EP._norm_drive_scan(EP.scan_drive_breakdown(self.client))
+        self.assertEqual(scan["project_dirs"], [dict(name="其他", bytes=1, files=1, subdirs=[])])
+        row = scan["shared_dirs"][0]
+        self.assertEqual((row["bytes"], row["files"]), (10, 4))
+        self.assertEqual(row["subdirs"], [dict(name="其他", bytes=6, files=3)])
+
+    def test_cache_separates_identity_and_resolved_pool(self):
+        def quota():
+            return EP.read_drive_quota(auth_provider=self.provider, opener=self.opener, pool_root="labmon_pool", quiet=True)
+
+        def add_pool(name):
+            root = self.fake.add_folder("root", "labmon_pool")
+            shared = self.fake.add_folder(root, "shared")
+            cache = self.fake.add_folder(shared, "cache")
+            self.fake.add_file(self.fake.add_folder(cache, name), "f", b"12")
+            return root
+
+        root = add_pool("previous")
+        self.assertIn("previous", json.dumps(quota()))
+        self.fake.items[root]["name"] = "detached"
+        root = add_pool("current")
+        self.assertNotIn("previous", json.dumps(quota()))
+        self.fake.permission_id = "next"
+        with patch.object(EP, "scan_drive_breakdown", return_value=None):
+            self.assertNotIn("current", json.dumps(quota()))
+            self.fake.permission_id = ""
+            self.assertNotIn("current", json.dumps(quota()))
+
+    def test_account_rotation_while_scanning_disables_fallback(self):
+        root = self.fake.add_folder("root", "labmon")
+        cache = self.fake.add_folder(root, "cache")
+        self.fake.add_file(self.fake.add_folder(cache, "old"), "f", b"x")
+        self.assertIn("old", json.dumps(EP.read_drive_quota(auth_provider=self.provider, opener=self.opener)))
+
+        def rotate(method, url, headers, body):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("q", [""])[0]
+            if f"'{cache}' in parents" in query:
+                self.fake.permission_id = "new"
+                return 401, b"{}", {}
+
+        self.fake.faults.append(rotate)
+        sample = EP.read_drive_quota(auth_provider=self.provider, opener=self.opener, scan=True, quiet=True)
+        self.assertIsNone(sample["scan"])
+
     def test_list_tree_keeps_member_owned_files_and_excludes_unrelated_shared(self) -> None:
         pool_root = self.fake.add_folder("root", "labmon_pool", owner="me")
         users_dir = self.fake.add_folder(pool_root, "users", owner="me")
@@ -456,10 +576,11 @@ class PurePythonDriveOpsTest(MediumTest):
         # 外部与当前 My Drive 根目录无关的「与我共享」文件应被排除
         self.fake.add_file("", "unrelated_shared.bin", b"u" * 8192, owner="carol")
 
-        all_entries, err = self.client.list_tree_entries()
+        self.assertEqual(self.client.list_tree_entries(), (None, "missing_root"))
+        all_entries, err = self.client.list_tree_entries(["labmon_pool"])
         self.assertIsNone(err)
         paths = {e["Path"]: e["Size"] for e in (all_entries or [])}
-        self.assertEqual(paths.get("labmon_pool/users/bob/projects/demo/ckpt.pt"), 4096)
+        self.assertEqual(paths.get("users/bob/projects/demo/ckpt.pt"), 4096)
         self.assertNotIn("unrelated_shared.bin", paths)
 
         # 池主按人汇总准确统计成员上传的 bob 文件，不因 owner != me 漏计为 0
@@ -503,22 +624,22 @@ class PurePythonDriveOpsTest(MediumTest):
             timeout=30, sleep=slp, monotonic=lambda: now[0],
         )
         # 1. 多页扫描单次请求 timeout 被剩余时间截断且超时返回 timeout
-        self.assertEqual(mk(self.opener, [0.5, 3.5, 2.0, 2.0]).list_tree_entries(timeout_s=5.0), (None, "timeout"))
+        self.assertEqual(mk(self.opener, [0.5, 3.5, 2.0, 2.0]).list_tree_entries(["labmon_pool"], timeout_s=5.0), (None, "timeout"))
         self.assertTrue(any(t <= 1.05 for t in timeouts), f"单次请求 timeout 应受剩余截止时间约束：{timeouts}")
 
         # 2. HTTP 503 重试延迟超过剩余截止时间时立即中止、零 sleep、返回 timeout
         now[0], sleeps = 200.0, []
         self.fake.faults.append(lambda m, u, h, b: (503, b'{"error":"busy"}', {}) if "/files?" in u else None)
-        self.assertEqual(mk(self.opener, [0.2, 0.2], sleeps.append).list_tree_entries(timeout_s=0.5), (None, "timeout"))
+        self.assertEqual(mk(self.opener, [0.2, 0.2], sleeps.append).list_tree_entries(["labmon_pool"], timeout_s=0.5), (None, "timeout"))
         self.assertEqual(sleeps, [])
 
         # 3. 空盘最后一页返回 {"files": []} 但请求期间单调时钟推进 100s，timeout_s=1 必须返回 (None, "timeout") 而非 ([], None)
         self.fake.faults.clear()
         now[0] = 300.0
         empty_op = _make_drive_opener(FakeDriveState(valid_tokens={"ya29.member-1"}))
-        self.assertEqual(mk(empty_op, [0.1, 100.0]).list_tree_entries(timeout_s=1.0), (None, "timeout"))
+        self.assertEqual(mk(empty_op, [100.0]).list_tree_entries(["labmon_pool"], timeout_s=1.0), (None, "timeout"))
 
-    def test_scan_401_refresh_auth_error_keeps_quota_cache_and_cu_sync(self) -> None:
+    def test_scan_401_refresh_auth_error_discards_unbound_cache_and_keeps_cu_sync(self) -> None:
         from labmon import state as ST
         # 1. 预置一条历史 Drive 占用扫描缓存
         cache_p = EP._drive_cache_file()
@@ -546,7 +667,7 @@ class PurePythonDriveOpsTest(MediumTest):
         q = EP.read_drive_quota(auth_provider=prov, opener=self.opener, scan=True, quiet=True)
         self.assertIsNotNone(q)
         self.assertEqual(q["total_gb"], 15.0)
-        self.assertEqual(q["scan"]["projects"]["demo"], 1.25)
+        self.assertIsNone(q["scan"])
 
         # 3. 串联 sync_colab_usage：扫描期 401 刷新失败绝不阻断 CU 摘要上传
         calls[0] = 0
@@ -562,7 +683,7 @@ class PurePythonDriveOpsTest(MediumTest):
         self.assertEqual(rc, 0)
         self.assertEqual(len(posted), 1)
         self.assertEqual(posted[0]["balance"], 88.5)
-        self.assertEqual(posted[0]["drive"]["scan"]["projects"]["demo"], 1.25)
+        self.assertIsNone(posted[0]["drive"]["scan"])
 
     def test_repo_colab_drive_cli_examples_parse_against_real_argparse(self) -> None:
         # 1. 验证 drive pull 拒绝 --project、接受 --src；drive fetch 接受 --project

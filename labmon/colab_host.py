@@ -53,7 +53,7 @@ from . import service as SV
 from . import config, dist, util
 from .worker import osutil
 from . import workerctl as W
-from .state import state_root, write_atomic
+from .state import load_json_strict, state_root, write_atomic
 
 if TYPE_CHECKING:
     HttpRequester = Callable[[str, str, str, Mapping[str, Any] | None, float], tuple[int, dict[str, Any]]]
@@ -844,6 +844,8 @@ class ColabHostDaemon:
         self.stop_ev = threading.Event()
         self.reconciled = False
         self._last_usage_sync = 0.0
+        self._drive_targets: dict[str, list[str]] = {}
+        self._targets_at = 0.0
         self._pending_usage: dict[str, Any] | None = None
         self._pending_usage_at: float | None = None
         self._pending_usage_gen = 0
@@ -1145,18 +1147,34 @@ class ColabHostDaemon:
             )
             usage_sampled_at = round(float(self.clock()), 3) if usage else None
             drive_sum: dict[str, Any] | None = None
-            eff_pool_root = self.pool_root or (self.sharing.runtime[1]["pool_root"] if self.sharing.runtime else None)
+            runtime = self.sharing.runtime
+            binding = runtime[1] if runtime else None
+            eff_pool_root = self.pool_root or (binding and binding["pool_root"])
             if not usage_only and eff_pool_root and (self.drive_auth is not None or CD.has_local_drive_auth()):
                 try:
                     with self._stats_lock:
                         members_snap = list(self._pool_members)
+                        targets = self._drive_targets
+                    if not binding and self.sharing.path.exists():
+                        binding = load_json_strict(self.sharing.path, {})
+                        if not binding or binding.get("pool_id") != self.pool_id:
+                            raise ValueError("供给端目录绑定不匹配")
                     dr = EP.read_drive_quota(
                         quiet=True, auth_provider=self.drive_auth, pool_root=eff_pool_root, pool_members=members_snap,
+                        drive_targets=targets, binding=binding,
                     )
                     if isinstance(dr, dict):
                         scan = dr.get("scan")
-                        if isinstance(scan, dict) and isinstance(scan.get("pool_summary"), dict):
-                            drive_sum = dict(scan["pool_summary"])
+                        if dr.get("total_gb") is not None or (isinstance(scan, dict) and isinstance(scan.get("pool_summary"), dict)):
+                            # 同一采样带回个人配额与池摘要，避免仅守护同步时缺少趋势。
+                            fitted = CD.fit_colab_payload_budget({"drive": dr}, owner=CLP.colab_pool_owner(self.pool_id))["drive"]
+                            detail = dict(fitted.get("scan") or {})
+                            drive_sum = dict(detail.pop("pool_summary", {}))
+                            if fitted.get("total_gb") is not None:
+                                quota = {k: v for k, v in fitted.items() if k != "scan"}
+                                if detail or fitted.get("scan") is None:
+                                    quota["scan"] = detail or None
+                                drive_sum["_quota"] = quota
                 except Exception:  # noqa: BLE001 — Drive 统计失败绝不阻断 CU 同步与守护主循环
                     pass
             with self._stats_lock:
@@ -1164,8 +1182,8 @@ class ColabHostDaemon:
                     self._pending_usage = dict(usage)
                     self._pending_usage_at = usage_sampled_at
                     self._pending_usage_gen += 1
-                if drive_sum:
-                    self._pending_drive_summary = dict(drive_sum)
+                if not usage_only:
+                    self._pending_drive_summary = dict(drive_sum) if drive_sum else None
                     self._pending_drive_gen += 1
         return self._read_cached_usage_and_drive()
 
@@ -1316,6 +1334,8 @@ class ColabHostDaemon:
                 "observed_at": eff_obs,
                 "sessions": sessions,
             }
+            if self.sharing.runtime and (not self._targets_at or self.clock() - self._targets_at >= self.usage_sync_s):
+                body["want_drive_targets"] = True
             if eff_err:
                 body["sessions_error"] = str(eff_err)[:240]
             if usage:
@@ -1323,7 +1343,11 @@ class ColabHostDaemon:
                 if usage_sampled_at is not None:
                     body["usage_sampled_at"] = usage_sampled_at
             if drive_sum:
-                body["drive_summary"] = drive_sum
+                if "_quota" in drive_sum:
+                    body["drive"] = drive_sum["_quota"]
+                summary = {k: v for k, v in drive_sum.items() if k != "_quota"}
+                if summary:
+                    body["drive_summary"] = summary
             cli_info = self._cli_version_snapshot()
             if cli_info:
                 body["colab_cli"] = cli_info
@@ -1349,6 +1373,9 @@ class ColabHostDaemon:
                     if drive_sum and d_ok:
                         if self._pending_drive_gen == sent_d_gen:
                             self._pending_drive_summary = None
+                    if isinstance(resp.get("drive_targets"), dict):
+                        self._drive_targets = resp["drive_targets"]
+                        self._targets_at = self.clock()
                     if isinstance(resp.get("pool_members"), list):
                         self._pool_members = [str(m) for m in resp["pool_members"] if m]
         if check_update and code == 200 and body["sessions_complete"]:

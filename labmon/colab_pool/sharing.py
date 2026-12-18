@@ -57,6 +57,16 @@ def _one(conn, where, values):
     return dict(zip((c[0] for c in cur.description), row)) if row else None
 
 
+def shared_folder(conn, pid, user):
+    """仅返回当前已完成共享且未退役的成员目录。"""
+    if not DB._has_table(conn, "colab_drive_shares"):
+        return None
+    row = _one(conn, "pool_id=? AND user=? COLLATE NOCASE", (pid, user))
+    if row and row["state"] == "shared" and not row["retired"] and not row["error_code"]:
+        return row["folder_id"]
+    return None
+
+
 def _save(conn, r, now):
     r["updated_at"] = now
     cols = ",".join(f"{k}=:{k}" for k in r if k not in ("pool_id", "user"))

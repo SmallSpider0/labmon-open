@@ -311,7 +311,7 @@ class AutoSync:
                                       strict_paths=True, managed=True, deadline=deadline,
                                       opener=provider._opener or CD._LocalDriveOpener(provider))
             info = client._request_json("GET", DS.DRIVE_API_BASE+"/about?fields=user(permissionId)")
-            if hashlib.sha256(info["user"]["permissionId"].encode()).hexdigest() != config["identity"]:
+            if CD.drive_identity(info) != config["identity"]:
                 return False
             verified_auth = auth
             return self._authorized(job)

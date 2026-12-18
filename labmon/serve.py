@@ -1959,7 +1959,6 @@ class Handler(BaseHTTPRequestHandler):
             or COLAB_POOL_SERIES_PATH.fullmatch(path)
             or COLAB_POOL_HOST_PATH.fullmatch(path)
             or COLAB_POOL_ADOPT_PATH.fullmatch(path)
-            or COLAB_POOL_DRIVE_PATH.fullmatch(path)
             or COLAB_POOL_PATH.fullmatch(path)
         )
         if not m:
@@ -1973,6 +1972,7 @@ class Handler(BaseHTTPRequestHandler):
     def _own_colab_pool_owner(self, r: Route, path: str, who: U.Ident) -> bool:
         m = (
             COLAB_POOL_CONFIG_PATH.fullmatch(path)
+            or COLAB_POOL_DRIVE_PATH.fullmatch(path)
             or COLAB_POOL_MEMBER_ADMIN.fullmatch(path)
             or COLAB_POOL_MEMBER_ADD_PATH.fullmatch(path)
             or COLAB_POOL_MEMBER_RM_PATH.fullmatch(path)
@@ -5609,7 +5609,7 @@ ROUTES = [
     _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（管理员仅可代改权重）
     _R("POST", COLAB_POOL_MEMBER_ADD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_add"), # Colab 池加成员（#1169，仅池主，无人数上限）
     _R("POST", COLAB_POOL_MEMBER_RM_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_remove"),  # Colab 池删成员（#1169，仅池主，撤权即时失效）
-    _R("POST", COLAB_POOL_DRIVE_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_drive"),      # Colab 池 Drive 摘要上报（#1169/#1172，仅池成员）
+    _R("POST", COLAB_POOL_DRIVE_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_drive"),      # 仅池主上报 Drive 摘要
     _R("POST", COLAB_POOL_PROVIDER_TOKEN_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_provider_token"),  # Colab 供给侧令牌颁发/轮换/撤销（#1170，仅池主）
     _R("POST", COLAB_POOL_ADOPT_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_pool_adopt"),      # 手工热卡一键收编入池（#1170，池主与授权成员）
     _R("POST", COLAB_POOL_GRAB_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_grab"),  # Colab 池自动抢卡控制（#1170/#1190，仅池主）

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import calendar
 import functools
+import hashlib
 from collections import OrderedDict
 import datetime
 from .worker.osutil import file_lock
@@ -115,8 +116,8 @@ DRIVE_SCAN_SCOPES = frozenset({"full", "labmon_only"})
 DRIVE_SCAN_DELTA_BYTES = 64 * 1024 * 1024    # 64 MiB：live = used - trashed 变动满此门槛才触发重扫（#712）
 DRIVE_SCAN_COOL_S = 45 * 60                  # 45 分钟默认扫描冷却（LABMON_DRIVE_SCAN_COOL_S 可覆盖，#712）
 DRIVE_SCAN_TIMEOUT_S = 30                    # Drive v3 列表扫描独立短超时（秒，#712/#1239）
-DRIVE_SCAN_MAX_ENTRIES = 50_000              # 全盘条目上限，超出降级仅扫 labmon/（#712）
-DRIVE_PROJECTS_MAX = 64                      # 脱敏汇总最多保留的项目数，超出并入 other_drive_gb（#712）
+DRIVE_SCAN_MAX_ENTRIES = 50_000              # 个人与池目录共用条目上限
+DRIVE_PROJECTS_MAX = 64                      # 仅限制明细行数，保留项目精确总量
 DRIVE_HISTORY_KEEP_S = 30 * 86400            # Drive 走势保留 30 天（#712）
 DRIVE_HISTORY_STEP_S = 3600                  # 常规每小时记 1 点（#712）
 DRIVE_HISTORY_MIN_GAP_S = 300                # 显著变动时最短追加间隔 5 分钟（#712）
@@ -3140,8 +3141,12 @@ def _norm_drive_scan(raw: object, *, max_at: float | None = None) -> dict | None
         "other_drive_gb": round(other_gb, 3) if other_gb is not None else None,
         "trashed_gb": round(trashed_gb, 3) if trashed_gb is not None else None,
     }
+    from . import colab_drive as CD
+    CD.normalize_dirs(raw, res)
+    for key in ("projects_bytes", "shared_bytes"):
+        if type(raw.get(key)) is int and 0 <= raw[key] < 2**63:
+            res[key] = raw[key]
     if raw.get("pool_summary") is not None:
-        from . import colab_drive as CD
         try:
             ps = CD.normalize_pool_drive_summary(raw["pool_summary"])
         except ValueError as exc:
@@ -3221,6 +3226,9 @@ def _norm_drive(raw: object, *, at: float | None, prev: dict | None = None, keep
     for k in DRIVE_KEYS:
         v = _num(raw.get(k), f"drive.{k}", lo=0.0, hi=1e9)
         out[k] = round(v, 2) if v is not None else None
+    for key in ("total_bytes", "used_bytes", "trash_bytes"):
+        if type(raw.get(key)) is int and 0 <= raw[key] < 2**63:
+            out[key] = raw[key]
     if all(out[k] is None for k in DRIVE_KEYS):
         return None
     a = _num(at, "drive.at", lo=0.0) if at is not None else None
@@ -3228,7 +3236,7 @@ def _norm_drive(raw: object, *, at: float | None, prev: dict | None = None, keep
     max_at = (a + 60.0) if a is not None else None
     if raw.get("scan") is not None:
         out["scan"] = _norm_drive_scan(raw["scan"], max_at=max_at)
-    elif isinstance(prev, dict) and prev.get("remote") == out["remote"] and isinstance(prev.get("scan"), dict):
+    elif "scan" not in raw and isinstance(prev, dict) and prev.get("remote") == out["remote"] and isinstance(prev.get("scan"), dict):
         try:
             out["scan"] = _norm_drive_scan(prev["scan"])
         except EphemeralError:
@@ -4191,8 +4199,8 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
                 dr["history"] = _append_drive_history(prev_hist, dr, t)
                 ps_cand = raw_dr.get("pool_summary") if isinstance(raw_dr, dict) else None
                 if ps_cand is None and isinstance(dr.get("scan"), dict):
-                    ps_cand = dr["scan"].get("pool_summary")
-                if ps_cand is not None:
+                    ps_cand = dr["scan"].pop("pool_summary", None)
+                if ps_cand is not None or ("scan" in raw_dr and raw_dr["scan"] is None):
                     patch["drive_summary"] = ps_cand
             patch["drive"] = dr
         if "drive_summary" in body:
@@ -4586,16 +4594,20 @@ def _nonneg_bytes(val: object) -> int | None:
     """将 Drive API 返回的非负字节数（支持字符串或数值）转为 int；非法、bool 或负数返回 None。"""
     if isinstance(val, bool) or val is None:
         return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
     if isinstance(val, str):
         s = val.strip()
         if not s:
             return None
         try:
+            if s.isdecimal():
+                return int(s)
             x = float(s)
         except ValueError:
             return None
-    elif isinstance(val, (int, float)):
-        x = float(val)
+    elif isinstance(val, float):
+        x = val
     else:
         return None
     if not math.isfinite(x) or x < 0:
@@ -4656,58 +4668,64 @@ def aggregate_drive_entries(
     live_bytes: int | None = None,
     pool_root: str | None = None,
     pool_members: Iterable[str] | None = None,
+    separate_pool: bool = False,
 ) -> dict:
     """本机内存脱敏聚合 Drive 文件树条目（唯一实现，#712/#1239）：
-    - 跳过 IsDir=True 的目录项；Size < 0（Google Docs/Sheets 等原生文档）按 0 计；
+    - 保留白名单空目录；Size < 0（Google Docs/Sheets 等原生文档）按 0 计；
     - 严格白名单：仅输出 labmon/projects/<proj>（按体积降序最多 64 项）、共享层 datasets/weights/envs/cache/tmp-transfer、
-      other_drive_gb 与 trashed_gb；非 labmon 真实目录名与所有文件名绝不离开本机内存；
+      other_drive_gb 与 trashed_gb；不保留文件名或其他目录名；
     - scope == 'labmon_only' 时，条目路径视为相对 labmon/，other_drive_gb 按 max(0, live - labmon_total) 推算（无 live 则 None）。"""
     if scope not in DRIVE_SCAN_SCOPES:
         raise ValueError(f"非法 scope：{scope!r}")
-    proj_b: dict[str, int] = {}
+    from . import colab_drive as CD
+    projects: dict = {}
+    public: dict = {}
     shared_b: dict[str, int] = {k: 0 for k in DRIVE_SHARED_DIRS}
     other_b = 0
     for item in entries:
-        if not isinstance(item, dict) or item.get("IsDir") is True:
+        if not isinstance(item, dict):
             continue
-        raw_sz = item.get("Size")
-        if isinstance(raw_sz, bool) or not isinstance(raw_sz, (int, float)) or not math.isfinite(float(raw_sz)) or raw_sz < 0:
-            sz = 0
-        else:
-            sz = int(raw_sz)
-        raw_path = item.get("Path") if isinstance(item.get("Path"), str) else item.get("Name")
-        parts = [p for p in str(raw_path or "").strip("/").split("/") if p]
-        if scope == "labmon_only":
-            sub = parts
-        else:
-            if not parts or parts[0] != "labmon":
+        is_dir = CD._entry_is_dir(item)
+        sz = 0 if is_dir else CD._entry_size_bytes(item)
+        sub = str(item.get("Path") or "").split("/")
+        if scope == "full":
+            if sub[0] != "labmon":
                 other_b += sz
                 continue
-            sub = parts[1:]
-        if len(sub) >= 3 and sub[0] == "projects" and HOST_ID_RE.fullmatch(sub[1]):
-            proj_b[sub[1]] = proj_b.get(sub[1], 0) + sz
-        elif len(sub) >= 2 and sub[0] in DRIVE_SHARED_SET:
+            sub = sub[1:]
+        depth = len(sub) - int(not is_dir)
+        if depth >= 2 and sub[0] == "projects" and (HOST_ID_RE.fullmatch(sub[1]) or sub[1] == "其他"):
+            CD.count_drive_dir(projects, sub[1], sub[2:], sz, is_dir)
+        elif depth >= 1 and sub[0] in DRIVE_SHARED_SET:
             shared_b[sub[0]] += sz
+            if sub[0] in CD.DRIVE_PUBLIC_DIRS:
+                CD.count_drive_dir(public, sub[0], sub[1:], sz, is_dir)
         elif scope == "full":
             other_b += sz
+    proj_b = {name: row["bytes"] for name, row in projects.items()}
     sorted_projs = sorted(proj_b.items(), key=lambda kv: (-kv[1], kv[0]))
     kept_projs = sorted_projs[:DRIVE_PROJECTS_MAX]
-    overflow_b = sum(b for _, b in sorted_projs[DRIVE_PROJECTS_MAX:])
+    projects_b = sum(proj_b.values())
     if scope == "labmon_only":
-        categorized_b = sum(b for _, b in kept_projs) + sum(shared_b.values())
+        categorized_b = projects_b + sum(shared_b.values())
         other_gb = round(max(0, live_bytes - categorized_b) / GIB, 3) if live_bytes is not None else None
     else:
-        other_gb = round((other_b + overflow_b) / GIB, 3)
+        other_gb = round(other_b / GIB, 3)
     out: dict[str, Any] = {
         "at": round(util.now() if at is None else float(at), 3),
         "scope": scope,
-        "projects": {k: round(b / GIB, 3) for k, b in kept_projs},
+        "projects": {k: round(b / GIB, 3) for k, b in kept_projs if k != "其他"},
+        "projects_bytes": projects_b,
+        "shared_bytes": sum(row["bytes"] for row in public.values()),
+        "project_dirs": CD.drive_dirs(projects.values(), rank=not pool_root)[:DRIVE_PROJECTS_MAX],
+        "shared_dirs": CD.drive_dirs(public.values(), public=True, rank=not pool_root),
         "shared": {k: round(shared_b[k] / GIB, 3) for k in DRIVE_SHARED_DIRS},
         "other_drive_gb": other_gb,
         "trashed_gb": round(trashed_bytes / GIB, 3) if trashed_bytes is not None else None,
     }
-    if pool_root:
-        from . import colab_drive as CD
+    if len(projects) > DRIVE_PROJECTS_MAX:
+        out["truncated"] = True
+    if pool_root and not separate_pool:
         ps = CD.aggregate_pool_drive_usage(
             entries,
             pool_root=pool_root,
@@ -4718,6 +4736,39 @@ def aggregate_drive_entries(
         if ps is not None:
             out["pool_summary"] = ps
     return out
+
+
+def _scan_pool_root(root: str) -> str:
+    """池根只允许受管目录，其他配置不参与扫描或缓存复用。"""
+    if root in ("labmon", "labmon_pool"):
+        return root
+    if root.startswith("labmon/") and root.split("/")[1] not in (*DRIVE_SHARED_DIRS, "projects"):
+        return root
+    return ""
+
+
+def _drive_roots(client, root, deadline):
+    paths = ["labmon"]
+    if root and root != "labmon":
+        paths.append(root)
+    return {path: client.scan_root_id(path.split("/"), deadline=deadline) for path in paths}
+
+
+def _drive_scan_names(prefix, *, pool):
+    """固定层只查目录名。动态层才列子项，非法成员名不下钻。"""
+    from . import colab_drive as CD
+    from . import colab_drive_sync as CDS
+
+    if not pool:
+        return None if prefix else ("projects", *DRIVE_SHARED_DIRS)
+    if not prefix:
+        return ("users", "shared")
+    if prefix == "shared":
+        return sorted(set(CDS.SHARED_ASSET_CATEGORIES) | set(CD.DRIVE_PUBLIC_DIRS))
+    parts = prefix.split("/")
+    if parts[0] == "users" and len(parts) == 2:
+        return ("projects",) if HOST_ID_RE.fullmatch(parts[1]) else ()
+    return None
 
 
 def scan_drive_breakdown(
@@ -4731,45 +4782,61 @@ def scan_drive_breakdown(
     quiet: bool = False,
     pool_root: str | None = None,
     pool_members: Iterable[str] | None = None,
+    drive_targets: dict | None = None,
+    roots: dict | None = None,
+    owner: str = "",
 ) -> dict | None:
-    """方案 D 门控扫描执行器（纯 Python Drive v3，唯一实现，#712/#1239）：
-    优先全盘 list_tree_entries（独立短超时与条目上限）；超时或条目超限时自动降级仅扫 labmon/ 并标 scope='labmon_only'；
-    认证刷新异常、网络错误或扫描失败一律返回 None，由调用方保留已读额度并沿用上次缓存，绝不阻断 CU 上传。"""
+    """仅扫描白名单及有绑定的任务交付目录，共用超时和条目上限。"""
     from . import colab_drive as CD
     from . import colab_drive_sync as CDS
 
-    try:
-        entries, err = client.list_tree_entries(max_entries=max_entries, timeout_s=timeout)
-    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
-        if not quiet:
-            print(f"[labmon] Google Drive 占用扫描失败（{CDS.redact_secrets(str(exc), ())}），沿用上次缓存", file=sys.stderr)
-        return None
-    pool_kw: dict[str, Any] = {}
-    if pool_root:
-        pool_kw["pool_root"] = pool_root
-    if pool_members is not None:
-        pool_kw["pool_members"] = pool_members
-    if err is None and entries is not None and len(entries) <= max_entries:
-        return aggregate_drive_entries(
-            entries, scope="full", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes, **pool_kw,
+    root = _scan_pool_root(CDS.sanitize_rel_path(pool_root)) if pool_root else ""
+    deadline = time.monotonic() + timeout
+
+    def read(path, fid, pool=False, custom=False):
+        nonlocal max_entries
+        if not fid:
+            return []
+        if time.monotonic() >= deadline:
+            raise ValueError("扫描超时")
+        entries, err = client.list_tree_entries(
+            path.split("/"), start_id=fid, max_entries=max_entries, timeout_s=deadline - time.monotonic(),
+            names_for=None if custom else lambda prefix: _drive_scan_names(prefix, pool=pool),
         )
-    if err in ("timeout", "too_large") or (err is None and entries is not None and len(entries) > max_entries):
-        try:
-            sub_entries, sub_err = client.list_tree_entries(["labmon"], max_entries=max_entries, timeout_s=timeout)
-        except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
-            if not quiet:
-                print(f"[labmon] Google Drive 降级扫描失败（{CDS.redact_secrets(str(exc), ())}），沿用上次缓存", file=sys.stderr)
-            return None
-        if sub_err is None and sub_entries is not None and len(sub_entries) <= max_entries:
-            return aggregate_drive_entries(
-                sub_entries, scope="labmon_only", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes, **pool_kw,
+        if err or entries is None or len(entries) > max_entries:
+            raise ValueError("扫描未完成")
+        max_entries -= len(entries)
+        return entries
+
+    try:
+        if roots is None:
+            roots = _drive_roots(client, root, deadline)
+        personal = read("labmon", roots["labmon"])
+        out = aggregate_drive_entries(personal, scope="labmon_only", at=at, trashed_bytes=trashed_bytes,
+                                      live_bytes=live_bytes, pool_root=root, separate_pool=True)
+        if root:
+            entries = read(root, roots[root], pool=True)
+            for user, fid in CD.member_folders(entries).items():
+                if not fid or not drive_targets:
+                    continue
+                counted = {"projects"}
+                for path in sorted(set(drive_targets.get(fid, []))):
+                    parts = CDS.strict_relative(path).split("/")
+                    if any("/".join(parts[:i]) in counted for i in range(1, len(parts)+1)):
+                        continue
+                    target = client.scan_root_id(parts, parent=fid, deadline=deadline)
+                    rows = read(path, target, custom=True)
+                    size = sum(CD._entry_size_bytes(r) for r in rows if not CD._entry_is_dir(r))
+                    entries.append(dict(Path=f"users/{user}/其他", Size=size))
+                    counted.add(path)
+            out["pool_summary"] = CD.aggregate_pool_drive_usage(
+                entries, pool_root=root, members=pool_members, trashed_bytes=trashed_bytes, entries_relative_to_root=True, owner=owner,
             )
+        return out
+    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError):
         if not quiet:
-            print("[labmon] Google Drive 全盘过大/超时且降级扫描 labmon/ 失败，沿用上次缓存", file=sys.stderr)
+            print("[labmon] Google Drive 占用扫描失败，沿用上次缓存", file=sys.stderr)
         return None
-    if not quiet:
-        print("[labmon] Google Drive 占用扫描失败，沿用上次缓存", file=sys.stderr)
-    return None
 
 
 def read_drive_quota(
@@ -4784,30 +4851,42 @@ def read_drive_quota(
     max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
     pool_root: str | None = None,
     pool_members: Iterable[str] | None = None,
+    drive_targets: dict | None = None,
+    binding: dict | None = None,
 ) -> dict | None:
     """本机纯 Python Drive v3 读取 Google Drive 账号额度与门控占用分布（唯一实现，#700/#712/#1239）：
     1. 复用本机 ~/.config/labmon/drive_oauth.json（未登录时静默跳过，不阻塞 CU 同步）；
-    2. 调 GET /drive/v3/about?fields=storageQuota 读取 limit/usage/usageInDriveTrash，算 live = max(0, used - trashed)；
+    2. 用 about 的 permissionId 和真实目录 ID 隔离缓存，算 live = max(0, used - trashed)；
     3. 仅当无本地缓存、|live - last_live| >= 64 MiB 且满冷却（默认 45 分钟）或 scan=True（--scan-drive）时，
-       触发一次纯 Python Drive v3 列表扫描并在本机内存脱敏聚合；失败静默沿用缓存，不阻塞主同步流程。"""
+       触发一次纯 Python Drive v3 列表扫描并在本机内存脱敏聚合；失败只沿用同身份、同根的缓存。"""
     from . import colab_drive as CD
     from . import colab_drive_sync as CDS
 
     provider = auth_provider if auth_provider is not None else CD.DriveAuthProvider(opener=opener)
     if auth_provider is None and not CD.has_local_drive_auth():
         return None
+    # 扫描途中若发生换证，本轮结果与回退缓存都要弃用，下轮重新核对账号。
+    rotated = False
+    provide = provider.make_token_provider()
+
+    def refresh(force):
+        nonlocal rotated
+        rotated = True
+        return provide(force)
+
     try:
         auth = provider.local_auth(force_refresh=False)
         client = CDS.DriveV3Client(
             access_token=str(auth["access_token"]),
             root_folder_id=str(auth.get("root_folder_id") or ""),
             team_drive=str(auth.get("team_drive") or ""),
-            token_provider=provider.make_token_provider(),
+            token_provider=refresh,
             timeout=DRIVE_API_TIMEOUT_S,
             sleep=provider._sleep,
             opener=opener or provider._opener or CD._LocalDriveOpener(provider),
         )
         about = client.get_about_quota()
+        rotated = False
     except CD.DriveAuthError as exc:
         if not quiet:
             print(f"[labmon] 读取 Google Drive 额度失败：{provider.redact(str(exc))}", file=sys.stderr)
@@ -4831,6 +4910,9 @@ def read_drive_quota(
     live_b = max(0, used_b - (trashed_b or 0)) if used_b is not None else None
     out: dict = {
         "remote": "drive",
+        "total_bytes": total_b,
+        "used_bytes": used_b,
+        "trash_bytes": trashed_b,
         "total_gb": round(total_b / GIB, 2),
         "used_gb": round(used_b / GIB, 2) if used_b is not None else None,
         "trash_gb": round(trashed_b / GIB, 2) if trashed_b is not None else None,
@@ -4838,13 +4920,31 @@ def read_drive_quota(
     }
 
     t = util.now() if now is None else float(now)
-    norm_pool_root = CDS.sanitize_rel_path(pool_root) if pool_root else ""
+    norm_pool_root = _scan_pool_root(CDS.sanitize_rel_path(pool_root)) if pool_root else ""
+    identity = CD.drive_identity(about)
+    deadline = time.monotonic() + scan_timeout
+    out["scan"] = None  # 显式清除未经本次身份和目录校验的旧明细。
+    if not identity or (binding and binding.get("identity") != identity):
+        return out if not binding else None
+    try:
+        roots = _drive_roots(client, norm_pool_root, deadline)
+    except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError):
+        return out
+    if rotated:
+        return out
+    if binding and roots.get(norm_pool_root) != binding.get("root_folder_id"):
+        return None
+    key = json.dumps([identity, client.root_id, roots, norm_pool_root], sort_keys=True)
+    cache_key = "v2:" + hashlib.sha256(key.encode()).hexdigest()
+    targets_sig = hashlib.sha256(json.dumps(drive_targets or {}, sort_keys=True).encode()).hexdigest()
     cache_path = _drive_cache_file()
     cache_all = load_json(cache_path, {})
     if not isinstance(cache_all, dict):
         cache_all = {}
-    cache_key = f"drive::{norm_pool_root}" if norm_pool_root else "drive"
+    cache_all = {k: v for k, v in cache_all.items() if k.startswith("v2:")}
     cached_entry = cache_all.get(cache_key) if isinstance(cache_all.get(cache_key), dict) else None
+    if cached_entry and cached_entry.get("targets_sig") != targets_sig:
+        cached_entry = None
     cached_scan: dict | None = None
     if isinstance(cached_entry, dict) and isinstance(cached_entry.get("scan"), dict):
         try:
@@ -4852,7 +4952,7 @@ def read_drive_quota(
         except EphemeralError:
             cached_entry = None
     if norm_pool_root and cached_scan is not None and not isinstance(cached_scan.get("pool_summary"), dict):
-        cached_entry = None
+        cached_entry = cached_scan = None
     eff_cool = _drive_scan_cool_s() if cool_s is None else float(cool_s)
     scan_res: dict | None = None
     if _should_scan_drive(cached_entry, live_b, now=t, force=scan, cool_s=eff_cool):
@@ -4864,17 +4964,21 @@ def read_drive_quota(
         try:
             scan_res = scan_drive_breakdown(
                 client, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
-                timeout=scan_timeout, max_entries=max_entries, quiet=quiet, **scan_kw,
+                timeout=deadline - time.monotonic(), max_entries=max_entries, quiet=quiet,
+                roots=roots, drive_targets=drive_targets, owner=(binding or {}).get("pool_id", "").partition(":")[2], **scan_kw,
             )
         except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError) as exc:
             if not quiet:
                 print(f"[labmon] Google Drive 占用扫描失败：{provider.redact(str(exc))}，沿用上次缓存", file=sys.stderr)
             scan_res = None
+        if rotated:
+            return out
         if scan_res is not None:
             cache_all[cache_key] = {
                 "live_bytes": live_b,
                 "scanned_at": round(t, 3),
                 "pool_root": norm_pool_root,
+                "targets_sig": targets_sig,
                 "scan": scan_res,
             }
             try:
@@ -5035,9 +5139,10 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
         dq_kw["pool_members"] = pool_members
     drive = read_drive_quota(**dq_kw)
     if drive:
-        payload["drive"] = drive
         from . import colab_drive as CD
-        payload = CD.fit_colab_payload_budget(payload, max_bytes=COLAB_MAX_BYTES)
+        owner = CD.local_pool_owner((drive.get("scan") or {}).get("pool_summary") or {})
+        payload["drive"] = CD.preview_drive(drive, owner) if dry_run else drive
+        payload = CD.fit_colab_payload_budget(payload, max_bytes=COLAB_MAX_BYTES, owner=owner)
     if dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0

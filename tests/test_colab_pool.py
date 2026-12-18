@@ -195,6 +195,149 @@ class ColabPoolMembersDriveAndLedgerTest(MediumTest):
         self.assertFalse(ds["by_user"]["bob"]["in_pool"])
         self.assertTrue(ds["by_user"]["carol"]["in_pool"])
 
+    def test_drive_storage_owner_and_member_isolation(self):
+        alice, bob = _ident("alice"), _ident("bob")
+        pid = "colab:alice"
+        CLP.ensure_pool("alice", t=T0)
+        join_colab_pool(pid, "bob", who=alice, t=T0)
+        join_colab_pool(pid, "carol", who=alice, t=T0)
+        entries = [
+            dict(Path=f"labmon/p/users/{user}/projects/{user}proj/{user}dir/f", Size=size)
+            for user, size in (("alice", 17), ("bob", 21), ("carol", 33))
+        ] + [dict(Path="labmon/p/shared/cache/wheels/f", Size=42), dict(Path="labmon/p/shared/datasets/set1/f", Size=8)]
+        with DB.colab_write_tx("模拟已确认共享") as conn:
+            conn.execute("UPDATE colab_drive_shares SET state='shared',folder_id='dir1' WHERE pool_id=? AND user='bob'", (pid,))
+        entries.append(dict(Path="labmon/p/users/bob", IsDir=True, ID="dir1"))
+        scan = EP.aggregate_drive_entries(entries, pool_root="labmon/p", at=T0)
+        drive = dict(remote="drive", total_gb=100, used_gb=93, trash_gb=1, scan=scan)
+        saved = EP.save_colab("alice", {"drive": drive}, t=T0)
+        self.assertNotIn("bobproj", json.dumps(saved))
+        CLP.remove_member(pid, "carol", who=alice, t=T0 + 1)
+        snap = {"generated": T0, "hosts": [], "projects": {}}
+        owner = U.view(alice, snap)
+        own = owner["colab_pools"][0]["drive_storage"]
+        self.assertEqual(own["projects"][0]["subdirs"], [dict(name="alicedir", bytes=17, files=1)])
+        self.assertEqual({m["user"]: m["in_pool"] for m in own["members"]}, {"bob": True, "carol": False})
+        self.assertEqual(own["members_bytes"], 54)
+        self.assertEqual(own["other_bytes"], 92 * CF.GIB - 121)
+        self.assertEqual(len(own["history"]), 1)
+        for response in (owner, CLP.get_pool(pid, for_viewer=alice)):
+            for hidden in ("bobproj", "bobdir", "carolproj", "caroldir"):
+                self.assertNotIn(hidden, json.dumps(response))
+        rows = U.view(bob, snap)["colab_pools"]
+        self.assertIsNone(rows[0]["drive_storage"])
+        member = rows[1]["drive_storage"]
+        self.assertEqual(set(member), {"projects", "shared_dirs", "space_low"})
+        self.assertTrue(member["space_low"])
+        self.assertEqual(member["projects"][0]["subdirs"], [dict(name="bobdir", bytes=21, files=1)])
+        self.assertEqual([r["subdirs"][0]["name"] for r in member["shared_dirs"]], ["wheels", "set1"])
+        for response in (rows[1], CLP.get_pool(pid, for_viewer=bob)):
+            self.assertEqual(set(response["drive_summary"]), {"at"})
+            for hidden in ("aliceproj", "alicedir", "carolproj", "caroldir", "other_bytes", "trash_gb", "total_gb"):
+                self.assertNotIn(hidden, json.dumps(response))
+        self.assertNotIn(pid, {p["pool_id"] for p in CLP.overview_pools_for_user(_ident("carol"))})
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.get_pool(pid, for_viewer=_ident("carol"))
+        with self.assertRaises(CLP.ColabPoolError):
+            CLP.save_drive_summary(pid, {}, who=bob)
+
+    def test_drive_totals_survive_row_budget(self):
+        from labmon import colab_drive as CD
+        entries = [dict(Path=f"labmon/projects/{'x'*60}{i}/dir/f", Size=i) for i in range(1, 81)]
+        entries.append(dict(Path="labmon/cache/pip/f", Size=23))
+        entries.extend(dict(Path=f"labmon/p/users/bob{i}/projects/demo/f", Size=1) for i in range(10))
+        scan = EP.aggregate_drive_entries(entries, pool_root="labmon/p", at=T0)
+        drive = dict(total_gb=1, used_bytes=4000, trash_bytes=5, scan=scan)
+        fitted = CD.fit_colab_payload_budget(dict(drive=drive))
+        self.assertLessEqual(len(json.dumps(fitted, ensure_ascii=False).encode()), 8192)
+        EP.save_colab("alice", fitted, t=T0)
+        view = CLP.get_pool("colab:alice", for_viewer="alice")["drive_storage"]
+        self.assertTrue(view["truncated"])
+        self.assertTrue(0 < len(view["projects"]) < 64)
+        self.assertEqual(view["projects"][0]["bytes"], 80)
+        self.assertEqual((view["projects_bytes"], view["shared_bytes"], view["members_bytes"]), (3240, 23, 10))
+        self.assertEqual(view["other_bytes"], 722)
+
+    def test_drive_user_overflow_keeps_owner_and_totals_after_reload(self):
+        pid = CLP.ensure_pool("alice", t=T0)["pool_id"]
+        users = {f"u{n}": dict(bytes=10) for n in range(400)}
+        users["alice"] = dict(bytes=1)
+        CLP.save_drive_summary(pid, dict(by_user=users, shared=9), who="alice", t=T0)
+        view = CLP.get_pool(pid, for_viewer="alice")["drive_storage"]
+        self.assertTrue(view["truncated"])
+        self.assertLess(len(view["members"]), 400)
+        self.assertEqual((view["projects_bytes"], view["members_bytes"], view["shared_bytes"]), (1, 4000, 9))
+
+    def test_explicit_empty_scan_discards_old_personal_and_pool_data(self):
+        entries = [dict(Path="labmon/projects/previous/d/f", Size=9),
+                   dict(Path="labmon/p/shared/cache/old_cache/f", Size=3)]
+        scan = EP.aggregate_drive_entries(entries, pool_root="labmon/p", at=T0)
+        dr = dict(remote="drive", total_gb=5, scan=scan)
+        EP.save_colab("alice", dict(drive=dr), t=T0)
+        EP.save_colab("alice", dict(drive=dict(dr, scan=None)), t=T0+1)
+        view = CLP.get_pool("colab:alice", for_viewer="alice")["drive_storage"]
+        self.assertEqual((view["projects"], view["shared_dirs"]), ([], []))
+
+    def test_drive_rank_after_merging_both_trees(self):
+        from labmon import colab_drive as CD
+        entries = []
+        for root, key in (("labmon", "local"), ("labmon/p/users/alice", "pool")):
+            prefix = root + "/projects/demo/"
+            entries.extend(dict(Path=f"{prefix}{key}{i}/f", Size=10) for i in range(100))
+            entries.append(dict(Path=prefix+"both/f", Size=9))
+        scan = EP.aggregate_drive_entries(entries, pool_root="labmon/p", at=T0)
+        payload = CD.fit_colab_payload_budget(dict(drive=dict(total_gb=5, scan=scan)), owner="alice")
+        EP.save_colab("alice", payload, t=T0)
+        view = CLP.get_pool("colab:alice", for_viewer="alice")["drive_storage"]
+        parts = view["projects"][0]["subdirs"]
+        self.assertEqual(len(parts), 21)
+        self.assertEqual(parts[0], dict(name="both", bytes=18, files=2))
+        self.assertEqual(parts[-1], dict(name="其他", bytes=1810, files=181))
+
+    def test_drive_heartbeat_without_usage_keeps_exact_bytes_and_filters_paths(self):
+        from labmon.colab_pool.grab import _save_heartbeat_metrics
+        pid = CLP.ensure_pool("alice", t=T0)["pool_id"]
+        EP.save_colab("alice", {"balance": 100}, t=T0)
+        bad = dict(name="/private/secret", bytes=8, files=1, path="secret")
+        valid = dict(name="demo", bytes=8, files=1, subdirs=[bad])
+        ds = dict(by_user={"alice": dict(bytes=8, project_dirs=[valid, bad])}, shared_dirs=[valid, bad])
+        body = dict(observed_at=T0 + 10, drive_summary=ds,
+                    drive=dict(remote="drive", total_gb=10, used_gb=0, used_bytes=23, trash_bytes=1))
+        self.assertEqual(_save_heartbeat_metrics(pid, "alice", T0 + 10, body), (None, True))
+        pool = CLP.get_pool(pid, for_viewer="alice")
+        self.assertNotIn("secret", json.dumps(pool))
+        storage = pool["drive_storage"]
+        self.assertEqual(storage["other_bytes"], 14)
+        self.assertEqual(storage["shared_dirs"], [])
+        self.assertEqual(storage["projects"][0]["subdirs"], [dict(name="其他", bytes=8, files=1)])
+        self.assertEqual(EP.get_colab("alice")["updated"], T0)
+
+    def test_drive_write_route_only_accepts_owner(self):
+        CLP.ensure_pool("alice", t=T0)
+        join_colab_pool("colab:alice", "bob", who=_ident("alice"), t=T0)
+        path = "/api/colab/pools/colab:alice/drive"
+        route = S.route_of("POST", path)
+        self.assertEqual(route.own, "colab_pool_owner")
+        self.assertTrue(S.Handler._own_colab_pool_owner(None, route, path, _ident("alice")))
+        with self.assertRaises(U.Denied):
+            S.Handler._own_colab_pool_owner(None, route, path, _ident("bob"))
+
+    def test_drive_legacy_personal_and_multiple_shared_pools(self):
+        bob = _ident("bob")
+        scan = dict(at=T0, scope="full", projects={"legacy": 2}, shared={"datasets": 1})
+        EP.save_colab("bob", {"drive": dict(total_gb=20, used_gb=10, scan=scan)}, t=T0)
+        for user in ("alice", "carol"):
+            pid = CLP.ensure_pool(user, t=T0)["pool_id"]
+            join_colab_pool(pid, "bob", who=_ident(user), t=T0)
+            CLP.save_drive_summary(pid, {"by_user": {"bob": 10}, "shared": 12}, who=user, t=T0)
+        rows = CLP.overview_pools_for_user(bob)
+        self.assertEqual(len(rows), 3)
+        own = rows[0]["drive_storage"]
+        self.assertEqual(own["projects"], [dict(name="legacy", bytes=2 * CF.GIB, files=0, subdirs=[])])
+        self.assertNotIn("members", own)
+        for row in rows[1:]:
+            self.assertEqual(row["drive_storage"], dict(projects=[], shared_dirs=[], space_low=False))
+
     def test_multi_member_cu_ledger_conservation_and_no_usage_double_count(self) -> None:
         alice, bob, carol = _ident("alice"), _ident("bob"), _ident("carol")
         CLP.ensure_pool("alice", t=T0)

@@ -247,6 +247,83 @@ def _pool_grab(row: tuple[Any, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
     return state, _norm_colab_grab(state.get("grab"))
 
 
+def _owner_drive_summary(state, summary):
+    """池主可看成员总数，不能经任一嵌套旧字段读到成员项目。仅修改读路径的副本。"""
+    from .. import colab_drive as CD
+    safe = CD.owner_summary(summary)
+    if state.get("drive_summary") is not None:
+        state["drive_summary"] = safe
+    drive = state.get("drive")
+    if isinstance(drive, dict):
+        if "pool_summary" in drive:
+            drive["pool_summary"] = safe
+        if isinstance(drive.get("scan"), dict):
+            drive["scan"] = {k: v for k, v in drive["scan"].items() if k != "pool_summary"}
+    return safe
+
+
+def _drive_view(state, summary, owner, viewer, members, folder_id=None):
+    """所有读接口共用两区投影。成员只取本人目录与本池公共目录。"""
+    from .. import colab_drive as CD
+    from .. import ephemeral as EP
+
+    drive = state.get("drive") or {}
+    scan = drive.get("scan") or {}
+    total, used = drive.get("total_gb"), drive.get("used_gb")
+    if used is None and total is not None and drive.get("free_gb") is not None:
+        used = max(0, total - drive["free_gb"])
+    # 与 colabDriveMetrics 一致，使用率四舍五入后达到 85%。
+    high = bool(total and used is not None and int(100 * used / total + 0.5) >= 85)
+    users = summary["by_user"]
+    mine = next((v for k, v in users.items() if k.lower() == viewer.lower()), {})
+    storage = dict(space_low=high, projects=mine.get("project_dirs", []), shared_dirs=summary.get("shared_dirs", []))
+    if viewer.lower() != owner.lower():
+        verified = folder_id and folder_id == mine.get("folder_id")
+        storage["projects"] = CD.drive_dirs(storage["projects"]) if verified else []
+        storage["shared_dirs"] = CD.drive_dirs(storage["shared_dirs"], public=True)
+        if summary.get("truncated"):
+            storage["truncated"] = True
+        return {"at": summary.get("at")}, storage
+    safe = _owner_drive_summary(state, summary)
+    totals = safe["by_user"]
+    if not drive and not state.get("drive_summary"):
+        return safe, None
+
+    def personal(key, legacy):
+        if key in scan:
+            return scan[key]
+        return CD.drive_dirs([dict(name=k, bytes=round(v * CF.GIB)) for k, v in (scan.get(legacy) or {}).items()],
+                             public=legacy == "shared")
+
+    local = personal("project_dirs", "projects")
+    public = personal("shared_dirs", "shared")
+    storage["projects"] = CD.merge_dirs(local, storage["projects"])
+    storage["shared_dirs"] = CD.merge_dirs(public, storage["shared_dirs"])
+    others = [dict(user=k, **v) for k, v in totals.items() if k.lower() != owner.lower()]
+    known = {u.lower() for u in totals}
+    others.extend(dict(user=u, bytes=0, in_pool=True) for u in members if u.lower() != owner.lower() and u.lower() not in known
+                  and not summary.get("truncated"))
+    if len(members) > 1 or others:
+        storage["members"] = others
+    if scan.get("truncated") or summary.get("truncated"):
+        storage["truncated"] = True
+    projects_b = scan.get("projects_bytes", sum(row["bytes"] for row in local)) + mine.get("bytes", 0)
+    shared_b = scan.get("shared_bytes", sum(row["bytes"] for row in public)) + (summary["shared"] if state.get("drive_summary") else 0)
+    members_b = sum(row["bytes"] for row in others)
+    if "users_bytes" in summary:
+        members_b = max(members_b, summary["users_bytes"] - mine.get("bytes", 0))
+    trash = round(drive["trash_gb"] * CF.GIB) if drive.get("trash_gb") is not None else summary["trash"]
+    used_b = round(used * CF.GIB) if used is not None else None
+    used_b = drive.get("used_bytes", used_b)
+    trash = drive.get("trash_bytes", trash)
+    total_b = drive.get("total_bytes", round(total * CF.GIB) if total is not None else None)
+    storage.update(total_bytes=total_b, used_bytes=used_b,
+                   projects_bytes=projects_b, members_bytes=members_b, shared_bytes=shared_b, trash_bytes=trash,
+                   other_bytes=max(0, used_b - projects_b - members_b - shared_b - trash) if used_b is not None else None,
+                   history=EP._norm_drive_history(drive.get("history")))
+    return safe, storage
+
+
 def _shared_provider_summary(pstate: Mapping[str, Any], drive_sum: dict[str, Any]) -> dict[str, Any]:
     """池详情共享字段清单（不包含池主个人原始订阅/账单/Drive 扫描明细）。"""
     out: dict[str, Any] = {k: pstate.get(k) for k in _SHARED_PROVIDER_KEYS if k in pstate}
@@ -334,7 +411,11 @@ def _row_to_pool(
     raw_ps = _json_loads_dict(pstate_s)
     synced_ps, drive_sum = _sync_pstate_drive_views(raw_ps, members)
     viewer_name = _actor_name(for_viewer)
+    if for_viewer is not None and (not viewer_name or viewer_name.lower() not in {m.lower() for m in members}):
+        raise ColabPoolError(403, _DENIED_MSG)
     is_viewer_owner = (viewer_name is None) or (viewer_name.lower() == str(owner).lower())
+    folder_id = None if is_viewer_owner else sharing.shared_folder(conn, pid, viewer_name)
+    drive_sum, storage = _drive_view(synced_ps, drive_sum, owner, viewer_name or owner, members, folder_id)
     exposed_ps = synced_ps if is_viewer_owner else _shared_provider_summary(synced_ps, drive_sum)
 
     q_cnt = conn.execute("SELECT COUNT(*) FROM colab_queues WHERE pool_id = ?", (pid,)).fetchone()
@@ -384,6 +465,7 @@ def _row_to_pool(
         **sharing.capabilities(host_summary["provider_info"]),
         "host_summary": host_summary,
         "drive_summary": drive_sum,
+        "drive_storage": storage,
         "queues_count": int(q_cnt[0]) if q_cnt else 0,
         "job_counts": {
             "queued": counts.get("queued", 0),
@@ -435,6 +517,7 @@ def _virtual_default_pool(
     pid = colab_pool_id(canon)
     members = [canon]
     synced_ps, drive_sum = _sync_pstate_drive_views(dict(pstate or {}), members)
+    drive_sum, storage = _drive_view(synced_ps, drive_sum, canon, canon, members)
     v_grab = _norm_colab_grab(synced_ps.get("grab") or _new_pool_state()["grab"])
     v_targets = normalize_colab_targets(v_grab.get("targets"), strict=False) or [{"accel": "T4", "high_mem": False}]
     out: dict[str, Any] = {
@@ -461,6 +544,7 @@ def _virtual_default_pool(
         "provider_state": synced_ps,
         "host_summary": pool_host_summary(pid, pstate=synced_ps),
         "drive_summary": drive_sum,
+        "drive_storage": storage,
         "queues_count": 0,
         "job_counts": {"queued": 0, "running": 0, "stopping": 0, "done": 0, "failed": 0, "verify": 0},
         "active_leases": 0,
@@ -504,6 +588,8 @@ def get_pool(
                 return _row_to_pool(conn, row, include_ledger=include_ledger, for_viewer=for_viewer)
     owner = colab_pool_owner(pid)
     assert owner is not None
+    if for_viewer is not None and not is_owner(pid, for_viewer):
+        return None
     legacy = _read_legacy_provider_state(owner)
     if legacy is not None:
         return _virtual_default_pool(owner, legacy, include_ledger=include_ledger)
@@ -940,11 +1026,13 @@ def get_provider_state(owner: str) -> dict[str, Any]:
             if row is not None:
                 m_rows = conn.execute("SELECT user FROM colab_pool_members WHERE pool_id = ?", (pid,)).fetchall()
                 members = [str(r[0]) for r in m_rows] or [str(row[1])]
-                synced_ps, _ = _sync_pstate_drive_views(_json_loads_dict(row[0]), members)
+                synced_ps, ds = _sync_pstate_drive_views(_json_loads_dict(row[0]), members)
+                _owner_drive_summary(synced_ps, ds)
                 return synced_ps
     legacy = _read_legacy_provider_state(owner)
     if legacy is not None:
-        synced_ps, _ = _sync_pstate_drive_views(legacy, [_canonical_user(owner)])
+        synced_ps, ds = _sync_pstate_drive_views(legacy, [_canonical_user(owner)])
+        _owner_drive_summary(synced_ps, ds)
         return synced_ps
     return {}
 
@@ -958,7 +1046,7 @@ def save_drive_summary(
 ) -> dict[str, Any]:
     """在写事务内增量更新池级 Drive 按人聚合摘要（不覆盖并发同步的余额字段，供 #1172 调用）。"""
     ensure_migrated()
-    pid = need_pool_member(pool_id, who)
+    pid = need_pool_owner(pool_id, who)
     owner = colab_pool_owner(pid)
     assert owner is not None
     now = util.now() if t is None else float(t)
@@ -969,7 +1057,7 @@ def save_drive_summary(
         pstate = _json_loads_dict(row[0] if row else "{}")
         m_rows = conn.execute("SELECT user FROM colab_pool_members WHERE pool_id = ?", (pid,)).fetchall()
         members = [str(r[0]) for r in m_rows] or [_canonical_user(owner)]
-        norm = normalize_drive_summary(summary, members, at=now)
+        norm = normalize_drive_summary(summary, members, at=now, owner=owner)
         pstate["drive_summary"] = norm
         if isinstance(pstate.get("drive"), Mapping):
             dr = dict(pstate["drive"])
@@ -977,7 +1065,7 @@ def save_drive_summary(
             pstate["drive"] = dr
         _write_provider_state_in_tx(conn, pid, pstate, updated_at=now)
         DB.colab_bump_gen(conn, kind="balance")
-    return norm
+    return _owner_drive_summary(pstate, norm)
 
 
 def _cu_ledger_in_conn(
