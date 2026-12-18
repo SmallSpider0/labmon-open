@@ -12,8 +12,97 @@ $mock = @{clock=1800000000; boot=1799000000; restarts=0; ack=''; phases=@(); pol
 function Get-Epoch { $mock.clock }
 function Get-Boot { $mock.boot }
 function Test-Pending { $mock.pending }
+# 用临时目录验证真实心跳的落盘、复用和轮换。
+& {
+  $root = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+  $initialBoot = $mock.boot
+  try {
+    [void][IO.Directory]::CreateDirectory((Join-Path $root 'state'))
+    [void][IO.Directory]::CreateDirectory((Join-Path $root 'outbox'))
+    [IO.File]::WriteAllText((Join-Path $root 'state/host.txt'),'local')
+    $allowFile = Join-Path $root 'state/allow_console_user.txt'
+    Assert-True ((Get-AllowConsoleUser) -eq '')
+    foreach ($bad in @('Administrator','SYSTEM','TrustedInstaller','a\b','a@b',' printer','a b',"a`n",('a' * 65))) {
+      [IO.File]::WriteAllText($allowFile,$bad)
+      Assert-True ((Get-AllowConsoleUser) -eq '')
+    }
+    [IO.File]::WriteAllText($allowFile,'printer')
+    Assert-True ((Get-AllowConsoleUser) -ceq 'printer')
+    $file = Join-Path $root 'outbox/capability.json'
+    Publish-Capability
+    $first = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file))
+    Assert-True ($first.host -eq 'local' -and $first.probe -cmatch '^[0-9a-f]{32}$')
+    Publish-Capability
+    Assert-True ((ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file))).probe -ceq $first.probe)
+    $mock.boot++
+    Publish-Capability
+    $next = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file))
+    Assert-True ($next.boot -eq $mock.boot -and $next.probe -cne $first.probe)
+  } finally {
+    $mock.boot = $initialBoot
+    [IO.Directory]::Delete($root,$true)
+  }
+}
 function Publish-Capability {}
-function Assert-Unattended {}
+function Get-AllowConsoleUser { $mock.allow }
+function Get-ConsoleIdleSeconds { $mock.idle }
+function Invoke-CimMethod($InputObject,$MethodName,$ErrorAction) {
+  Assert-True ($MethodName -eq 'GetOwner')
+  if ($InputObject.fail) { throw '查询失败' }
+  return $InputObject
+}
+function Get-CimInstance($ClassName,$Filter) {
+  if ($ClassName -eq 'Win32_ComputerSystem') { return @{UserName=$mock.user} }
+  if ($ClassName -eq 'Win32_Process') {
+    Assert-True ($Filter -eq "Name='explorer.exe'")
+    return $mock.owners
+  }
+  Assert-True ($ClassName -eq 'Win32_LogonSession' -and $Filter -eq 'LogonType=10')
+  return $mock.sessions
+}
+function Get-Process($Name,$ErrorAction) {
+  Assert-True ($Name -eq 'explorer')
+  if ($mock.explorer) { @{Name='explorer'} }
+}
+function Get-CimAssociatedInstance($InputObject,$ResultClassName,$ErrorAction) {
+  Assert-True ($ResultClassName -eq 'Win32_Process')
+  if ($InputObject.busy) { @{ProcessId=123} }
+}
+Assert-Unattended
+$mock.sessions = @(@{busy=$false})
+Assert-Unattended
+$mock.sessions += @{busy=$true}
+Expect-Error 'interactive session active' { Assert-Unattended }
+$mock.sessions = @()
+$mock.user = 'demo'
+Expect-Error 'interactive session active' { Assert-Unattended }
+$mock.user = $null
+$mock.explorer = $true
+Expect-Error 'interactive session active' { Assert-Unattended }
+$mock.explorer = $false
+$mock.allow = 'printer'
+$mock.user = 'HOST\Printer'
+$mock.idle = 1800
+$mock.owners = @(@{ReturnValue=0; User='PRINTER'})
+Assert-Unattended
+$mock.sessions = @(@{busy=$true})
+Expect-Error 'interactive session active' { Assert-Unattended }
+$mock.sessions = @()
+$mock.user = 'HOST\other'
+Expect-Error 'interactive session active' { Assert-Unattended }
+$mock.user = $null
+foreach ($idle in @(-1,1799)) {
+  $mock.idle = $idle
+  Expect-Error 'interactive session active' { Assert-Unattended }
+}
+$mock.idle = 1800
+Assert-Unattended
+foreach ($bad in @(@{ReturnValue=0; User='other'},@{ReturnValue=2; User='printer'},@{fail=$true})) {
+  $mock.owners = @(@{ReturnValue=0; User='printer'},$bad)
+  Expect-Error 'interactive session active' { Assert-Unattended }
+}
+$mock.owners = @()
+$mock.allow = ''
 function Read-Inbox($Name) { $mock.ack }
 function Start-Sleep { param($Seconds) $mock.clock += $Seconds }
 function Restart-Computer { param([switch]$Force) $mock.restarts++ }
@@ -53,6 +142,11 @@ $u = @{Type=2;EulaAccepted=$true;InstallationBehavior=@{CanRequestUserInput=$fal
 Assert-True (!(Test-AllowedUpdate $u))
 $u.Type = 1
 Assert-True (Test-AllowedUpdate $u)
+foreach ($title in @('预览','功能更新')) {
+  $u.Title = $title
+  Assert-True (!(Test-AllowedUpdate $u))
+}
+$u.Title = ''
 $u.EulaAccepted=$false
 Expect-Error 'interactive' { Test-AllowedUpdate $u }
 $u.EulaAccepted=$true

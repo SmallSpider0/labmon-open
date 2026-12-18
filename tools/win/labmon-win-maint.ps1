@@ -1,4 +1,4 @@
-﻿# 固定的 SYSTEM 任务。入口不接收参数。只在已授权的专用宿主上安装。
+﻿# 固定的 SYSTEM 任务。入口不接收参数。只在已授权的宿主上安装。
 $ErrorActionPreference = 'Stop'
 $root = 'C:\ProgramData\labmon-maint'
 $active = "$root\state\active.json"
@@ -11,10 +11,99 @@ function Test-Pending {
   (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
   (New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired
 }
+function Test-ConsoleUserName([string]$Name) {
+  # \z 连末尾换行也拒绝。安装和读取共用同一规则。
+  return ($Name -cmatch '^[A-Za-z0-9._-]{1,64}\z' -and
+    $Name -notin @('administrator','system','local service','network service','trustedinstaller'))
+}
+function Get-AllowConsoleUser {
+  try {
+    $path = Join-Path $root 'state/allow_console_user.txt'
+    if (![IO.File]::Exists($path)) { return '' }
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $name = [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+    if (Test-ConsoleUserName $name) { return $name }
+  } catch { return '' }
+  return ''
+}
+function Get-ConsoleIdleSeconds {
+  # SYSTEM 在会话 0 中运行，必须向 WTS 查询物理控制台。
+  try {
+    if (!('LabmonConsole' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class LabmonConsole {
+    [DllImport("kernel32.dll")]
+    static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("wtsapi32.dll", ExactSpelling = true)]
+    static extern bool WTSQuerySessionInformationW(IntPtr server, uint session, int infoClass,
+                                                   out IntPtr buffer, out uint bytes);
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr buffer);
+
+    // wtsapi32.h 的 WTSSessionInfo。x64 下共 216 字节，五个时间从偏移 176 开始。
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 8)]
+    struct WTSINFOW {
+        public int State;
+        public uint SessionId, IncomingBytes, OutgoingBytes, IncomingFrames, OutgoingFrames;
+        public uint IncomingCompressedBytes, OutgoingCompressedBytes;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string WinStationName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 17)] public string Domain;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 21)] public string UserName;
+        public long ConnectTime, DisconnectTime, LastInputTime, LogonTime, CurrentTime;
+    }
+
+    public static long IdleSeconds() {
+        const int WTSSessionInfo = 24;
+        uint id = WTSGetActiveConsoleSessionId();
+        if (id == 0xFFFFFFFF) return -1;
+        IntPtr buffer = IntPtr.Zero;
+        try {
+            uint bytes;
+            if (!WTSQuerySessionInformationW(IntPtr.Zero, id, WTSSessionInfo, out buffer, out bytes)
+                || buffer == IntPtr.Zero || bytes < Marshal.SizeOf(typeof(WTSINFOW))) return -1;
+            WTSINFOW info = (WTSINFOW)Marshal.PtrToStructure(buffer, typeof(WTSINFOW));
+            if (info.SessionId != id || info.State != 0 || info.CurrentTime <= 0) return -1;
+            long start = info.LastInputTime == 0 ? info.LogonTime : info.LastInputTime;
+            if (start <= 0 || start > info.CurrentTime) return -1;
+            return (info.CurrentTime - start) / 10000000;
+        } finally {
+            if (buffer != IntPtr.Zero) WTSFreeMemory(buffer);
+        }
+    }
+}
+'@
+    }
+    return [LabmonConsole]::IdleSeconds()
+  } catch { return -1 }
+}
 function Assert-Unattended {
-  if ((Get-CimInstance Win32_ComputerSystem).UserName -or
-      (Get-Process -Name explorer -ErrorAction SilentlyContinue) -or
-      (Get-CimInstance Win32_LogonSession -Filter 'LogonType=10')) { throw 'interactive' }
+  # 注销后可能残留空会话。任何仍有进程的远程会话都阻止维护。
+  foreach ($session in Get-CimInstance Win32_LogonSession -Filter 'LogonType=10') {
+    if (Get-CimAssociatedInstance -InputObject $session -ResultClassName Win32_Process -ErrorAction Stop) {
+      throw 'interactive session active'
+    }
+  }
+  $user = (Get-CimInstance Win32_ComputerSystem).UserName
+  $allow = Get-AllowConsoleUser
+  if (!$allow) {
+    if ($user -or (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { throw 'interactive session active' }
+    return
+  }
+  if ($user -and ![string]::Equals(($user -replace '^[^\\]+\\',''),$allow,[StringComparison]::OrdinalIgnoreCase)) {
+    throw 'interactive session active'
+  }
+  $explorers = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'")
+  foreach ($process in $explorers) {
+    try { $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwner -ErrorAction Stop }
+    catch { throw 'interactive session active' }
+    if ($owner.ReturnValue -ne 0 -or ![string]::Equals($owner.User,$allow,[StringComparison]::OrdinalIgnoreCase)) {
+      throw 'interactive session active'
+    }
+  }
+  if (($user -or $explorers.Count) -and (Get-ConsoleIdleSeconds) -lt 1800) { throw 'interactive session active' }
 }
 function Write-Record($Path, $Data) {
   $tmp = $Path + '.tmp'
@@ -45,8 +134,21 @@ function Read-Request($Text) {
   return $r
 }
 function Publish-Capability {
-  Write-Record "$root\outbox\capability.json" @{
-    version=1; host=[IO.File]::ReadAllText("$root\state\host.txt"); name=$env:COMPUTERNAME; boot=(Get-Boot); at=(Get-Epoch)
+  $boot = Get-Boot
+  $path = Join-Path $root 'state/boot_probe.json'
+  $saved = $null
+  if ([IO.File]::Exists($path)) {
+    $saved = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
+  }
+  if ($saved.boot -ne $boot -or $saved.probe -isnot [string] -or $saved.probe -cnotmatch '\A[0-9a-f]{32}\z') {
+    $bytes = [byte[]]::new(16)
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $saved = @{boot=$boot; probe=[BitConverter]::ToString($bytes).Replace('-','').ToLowerInvariant()}
+    Write-Record $path $saved
+  }
+  Write-Record (Join-Path $root 'outbox/capability.json') @{
+    version=1; host=[IO.File]::ReadAllText((Join-Path $root 'state/host.txt')); name=$env:COMPUTERNAME; boot=$boot; at=(Get-Epoch); probe=$saved.probe
   }
 }
 function Save-Phase($Tx, $Phase) {
@@ -224,6 +326,7 @@ function Invoke-Maintenance {
   } catch {
     if (!$tx) { throw }
     $why = $_.Exception.Message
+    if ($why -eq 'interactive session active') { $why = 'interactive' }
     $tx.error = if ($why -in @('interactive','scan_incomplete','download_failed','install_failed','pending',
         'interrupted','stop_timeout','reboot_failed')) { $why } else { 'executor_failed' }
     Save-Phase $tx 'failed'

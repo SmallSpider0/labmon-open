@@ -755,6 +755,19 @@ def parse_boottime(text):
     return sec + (int(um.group(1)) / 1e6 if um else 0.0)
 
 
+WIN_MAINT_ROOT = "/mnt/c/ProgramData/labmon-maint"
+
+
+def win_maint_proof(cap, host):
+    """仅保留同一 Windows 启动周期内稳定的绑定字段。"""
+    if (isinstance(cap, dict) and cap.get("host") == host
+            and isinstance(cap.get("name"), str) and cap["name"]
+            and type(cap.get("boot")) is int and cap["boot"] > 0
+            and isinstance(cap.get("probe"), str) and re.fullmatch("[0-9a-f]{32}", cap["probe"])):
+        return {key: cap[key] for key in ("host", "name", "boot", "probe")}
+    return None
+
+
 def boot_id():
     """当前系统启动周期唯一标识（Linux 读 `/proc/sys/kernel/random/boot_id`，否则回退 PID 1 启动时刻，#1171）。"""
     try:

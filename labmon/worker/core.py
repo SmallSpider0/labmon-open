@@ -24,6 +24,21 @@ from . import deps as _DP
 from . import sched as _S
 from . import forecast as _FC
 
+
+WIN_MAINT_CAP = _C.WIN_MAINT_ROOT + "/outbox/capability.json"
+
+
+def _win_maint_cap(host):
+    try:
+        with open(WIN_MAINT_CAP, "rb") as f:
+            data = f.read(1025)
+        if len(data) <= 1024:
+            return _C.win_maint_proof(json.loads(data.decode("utf-8")), host)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
 class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin, _M.MeasureMixin):
     def __init__(self, host, shared=None, standalone=None):
         self.host = host
@@ -3085,10 +3100,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         prog_by = {(p, n): m for (p, _), vs in _S.run_tot(self.running.values(), self.eta, self.eta_t, self.eta_prog).items() for n, m in vs}
         info = dict(self.info, gpus=getattr(self, "_status_gpus", [])) if self.info.get("gpus_stale") else self.info
         _bid = _C.boot_id()
+        win_cap = _win_maint_cap(self.host) if info.get("wsl") else None
         _C.write(self.p.status, json.dumps({
             # 共享清单尚有待提交结果时，后续轮次还会补写事件和用量。
             "settled_through": None if self.unsettled else getattr(self, "registry_mono", None),
             "t": _C.time.time(), "mono_t": round(_C.time.monotonic(), 3), **({"boot_id": _bid} if _bid else {}), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": info, "gpu_procs": self.gprocs,
+            **({"win_maint_cap": win_cap} if win_cap else {}),
             "gpu_procs_ok": self.gp_ok,
             "gate": {"on": self.gate, "at": _C.GATE},
             "disk_gate": self.disk_gate if (self.local_home() or (self.disk_gate or {}).get("on") or (self.disk_gate or {}).get("stop_gb") or (self.disk_gate or {}).get("quota_gb")) else None,

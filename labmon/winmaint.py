@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Callable
 
 from . import hostcheck, lease, state, util
-from .worker.common import boot_id
+from .worker.common import WIN_MAINT_ROOT, boot_id, win_maint_proof
 
-ROOT = Path("/mnt/c/ProgramData/labmon-maint")
+ROOT = Path(WIN_MAINT_ROOT)
 TTL = 300
 EXCLUDE_DRIVERS = True
 PAUSE_DAYS = 35
@@ -22,7 +22,7 @@ ERRORS = ("policy_managed", "pause_unverified", "pending", "stop_timeout", "inte
 
 
 def ready(hid: str, host: dict, win: dict, t: float) -> bool:
-    """Windows 任务安装时绑定主机 id，另核对当前 WSL 启动周期及 Windows 开机时刻。"""
+    """Windows 任务安装时绑定主机 id，核对同一 WSL 内核或 Windows 启动探针及本机心跳。"""
     if not hostcheck.enabled() or not win.get("win_ok") or not win.get("boot"):
         return False
     cap = state.load_json(ROOT / "outbox/capability.json", {})
@@ -30,11 +30,14 @@ def ready(hid: str, host: dict, win: dict, t: float) -> bool:
     t = max(t, util.now())
     st = host.get("status") or {}
     bid = st.get("boot_id")
+    same_vm = bool(isinstance(bid, str) and bid and not bid.startswith("b:") and bid == boot_id())
+    proof = win_maint_proof(cap, hid)
+    same_win_host = proof is not None and proof == win_maint_proof(st.get("win_maint_cap"), hid)
     return bool(isinstance(cap, dict) and cap.get("version") == 1 and cap.get("host") == hid == st.get("host")
                 and cap.get("name") == win.get("name") and win.get("name")
                 and type(cap.get("at")) is int and 0 <= t - cap["at"] <= 180
                 and type(cap.get("boot")) is int and abs(cap["boot"] - win["boot"]) <= 5
-                and bid and not bid.startswith("b:") and bid == boot_id())
+                and (same_vm or same_win_host))
 
 
 def ticket(action: str, t: float) -> dict:
