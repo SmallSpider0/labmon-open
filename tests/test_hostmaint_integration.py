@@ -85,6 +85,18 @@ members = ["alice"]
         st = state.load_json(self.hs.home / "hosts/a/status.json", {})
         return fixtures.host_entry(self.cfg["a"], st, now=t, pool_map=C.pools())
 
+    def test_linux_partial_gpu_sample_blocks_drain(self):
+        m = self.hs.m.measure
+        for cards, ok in (([], False), (None, True), (gpu_info("a")["gpus"], False)):
+            with self.subTest(cards=cards, ok=ok), \
+                    mock.patch.object(m, "sample_gpu_table", return_value=cards), \
+                    mock.patch.object(m, "gpu_procs", return_value=([], ok)):
+                host = self.linux_sample()
+                self.assertEqual(fleetboot.worker_probe_state(host, maintenance=True)[0], "unknown")
+                self.assertIs(host["status"]["gpu_procs_ok"], ok)
+                if cards:
+                    self.assertEqual(host["status"]["info"]["gpus"][0]["uuid"], cards[0]["uuid"])
+
     def test_cpu_only_linux_drain(self):
         HM.begin("a", by="boss")
         for expected in ("draining", "draining", "draining", "executing"):

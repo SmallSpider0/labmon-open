@@ -1836,15 +1836,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.gp_ok = False                        # 这一轮的 GPU 进程量全了没有（量完各任务才置）：显存让出只信量全了的轮（vram_release，#582）
         # 连续查询失败时，展示用的上次成功卡表仍是有卡证据。
         previous = self._status_gpus if self.info.get("gpus_stale") else self.info.get("gpus")
-        no_nvidia = not previous and _M.linux_no_nvidia()
-        gpus = [] if no_nvidia else _M.sample_gpu_table(self._mps_vram_gb)
+        gpus = _M.sample_gpu_table(self._mps_vram_gb)
+        apps, apps_ok = _M.gpu_procs(with_ok=True)
+        # 两项查询都失败且确认无卡时才按纯 CPU 处理，单项失败保留未知状态。
+        if gpus is None and not apps_ok and not apps and not previous and _M.linux_no_nvidia():
+            gpus, apps, apps_ok = [], [], True
         # 仅采样失败时保留展示卡，连续失败沿用上一次成功结果。
         stale = gpus is None
         if stale and not self.info.get("gpus_stale"):
             self._status_gpus = [dict(g, util=None) for g in self.info.get("gpus") or ()]
         gpus = gpus or []
         self.ext = self.ext_jobs(queues)
-        apps, apps_ok = ([], True) if no_nvidia else _M.gpu_procs(with_ok=True)
         gp, procs, jobs, mine = self._classify_gp(apps)
         h = _M.host_info(gpus, _C.DATA_ROOT)
         if stale:
