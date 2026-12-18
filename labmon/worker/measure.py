@@ -331,7 +331,7 @@ def gpu_procs(*, strict=False, with_ok=False):
     if strict and any(not pid.isdigit() or num(mem, -1) < 0 or not math.isfinite(num(mem, -1)) or not gpu for pid, mem, gpu in rows):
         raise ValueError("GPU 进程列表无法识别")
     out = [(int(r[0]), num(r[1], 0.0), r[2]) for r in rows if r[0].isdigit()]
-    return (out, ok) if with_ok else out
+    return (out, ok and len(out) == len(rows)) if with_ok else out
 
 
 def gpu_apps():

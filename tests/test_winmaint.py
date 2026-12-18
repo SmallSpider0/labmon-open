@@ -69,6 +69,46 @@ class LocalTask(MediumTest):
             h["status"]["boot_id"] = "other"
             self.assertFalse(W.ready("local", h, w, T))
 
+    def test_heartbeat_after_collection_started(self):
+        w = dict(win_ok=True, boot=T-100, name="desktop")
+        h = dict(status=dict(boot_id="boot", host="local"))
+        cap = dict(host="local", name="desktop", boot=T-100, version=1, at=T+10)
+        def read(*args):
+            W.util.now.return_value = T+12
+            return cap
+        with mock.patch.object(hostcheck, "enabled", return_value=True), mock.patch.object(W, "boot_id", return_value="boot"), \
+                mock.patch.object(state, "load_json", side_effect=read):
+            self.assertTrue(W.ready("local", h, w, T))
+            for cap["at"] in (T+13, T-169):
+                self.assertFalse(W.ready("local", h, w, T))
+
+    def test_stop_retry_checks_same_unit(self):
+        state.save_json(self.root / "outbox/result.json", dict(nonce=self.n, phase="reboot_required"))
+        with mock.patch.object(W.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="active")) as run:
+            W.request_stop(self.n, retry=True)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("systemctl", run.call_args.args[0][0])
+            self.assertIn(self.n, " ".join(run.call_args.args[0]))
+            run.return_value = mock.Mock(returncode=3, stdout="inactive")
+            W.request_stop(self.n, retry=True)
+            self.assertEqual(run.call_count, 3)
+            self.assertIn("systemd-run", run.call_args.args[0][0])
+            self.assertIn(self.n, run.call_args.args[0])
+            self.assertNotIn("--no-block", run.call_args.args[0])
+
+    def test_outbox_and_request_evidence(self):
+        e = dict(created_at=T-120, window_start=T)
+        result = self.root / "outbox/result.json"
+        state.save_json(result, dict(nonce="old", phase="completed", started_at=T-3600))
+        self.assertFalse(W.conflicts(e))
+        state.save_json(self.root / "inbox/request.json", self.req)
+        self.assertTrue(W.conflicts(e))
+        e.update(ticket_id=self.n, phase="installing")
+        self.assertFalse(W.conflicts(e))
+        for phase, conflict in (("accepted", True), ("installing", False), ("reboot_required", False)):
+            state.save_json(result, dict(nonce=self.n, phase=phase))
+            self.assertIs(W.conflicts(e), conflict)
+
     def test_receipts_and_lease(self):
         with self.assertRaises(ValueError):
             W.submit(self.req)

@@ -133,6 +133,19 @@ class Transitions(SmallTest):
                 self.assertEqual((e["state"], e["failures"]), (state, n + 1))
                 self.assertIsNone(self.hm._summary(e, e))
 
+    def test_external_gpu_and_sample_quality(self):
+        st = fixtures.fake_status(t=990)
+        card = dict(uuid="u", i=0)
+        st["info"]["gpus"] = [card]
+        for change in (dict(room={"unacct": ["u"]}), dict(info={"gpus": [dict(card, unacct_busy=True)]}),
+                       dict(info={"gpus": [card], "gpus_stale": True}), dict(gpu_procs_ok=False), {}):
+            with self.subTest(change=change):
+                sample = dict(st, gpu_procs_ok=True) | change
+                if not change:
+                    sample.pop("gpu_procs_ok")
+                self.assertFalse(self.hm.observe({"id": "h", "status": sample}, {}, 1000)["clear"])
+        self.assertTrue(self.hm.observe({"id": "h", "status": dict(st, gpu_procs_ok=True)}, {}, 1000)["clear"])
+
     def test_unsafe_load(self):
         for extra in (dict(running=[{"name": "gpu", "gpus": [2, 3]}]), dict(running=[{"name": "cpu", "gpus": []}]),
                       dict(running=[{"name": "slot", "kind": "slot"}]), dict(external=[{}]),

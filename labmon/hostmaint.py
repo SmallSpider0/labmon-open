@@ -43,6 +43,28 @@ def _active(e: dict) -> bool:
     return bool(e.get("id"))
 
 
+def _foreign(e: dict, own: dict) -> bool:
+    """快照可能早于同目标的永久排空或出票，不能仅凭目标相同认领。"""
+    if not _active(e):
+        return False
+    if e["state"] == "foreign" or e.get("board") != lease.ident():
+        return True
+    if "drain" in own and (e["state"] == "scheduled" or
+                           (not e.get("holding") and own["drain"].get("until") is None)):
+        return True
+    if e["state"] in PRE and any(e.get(k) for k in ("started", "ticket_id", "phase", "stop_intent")):
+        return True
+    if e["action"] != "manual":
+        from . import winmaint
+        return (e["state"] not in PRE and not e.get("ticket_id")) or winmaint.conflicts(e)
+    return False
+
+
+def _enabled(h: dict, e: dict) -> bool:
+    return (e["dashboard"] == h["maint_dashboard"] and (e["source"] == "manual" or h["maint_auto"])
+            and (e["action"] == "manual" or h["maint_win_task"]))
+
+
 def override_target(operation_id: str) -> str:
     return "maint-" + operation_id
 
@@ -101,7 +123,7 @@ def _plan(h: dict, prev: dict, start: float, end: float, source: str, action: st
     if prev.get("state") == "blocked" or _active(prev) or _busy(h):
         raise Conflict("已有维护、续租或其他主机操作")
     op = secrets.token_hex(12)
-    return {"state": "scheduled", "id": op, "override_target": override_target(op), "by": by,
+    return {"state": "scheduled", "id": op, "board": lease.ident(), "override_target": override_target(op), "by": by,
             "source": source, "action": action, "trigger": key, "created_at": t,
             "window_start": start, "window_end": end, "deadline": start, "announce": start - 86400,
             "dashboard": h["maint_dashboard"], "owner": C.host_owner(h),
@@ -119,6 +141,8 @@ def _change(hid: str, op: str, by: str, guard: Callable | None, *, start=None, e
             raise Conflict("仅机主可维护个人主机")
         t = util.now()
         e = C.maintenance_rows().get(hid, {})
+        if _foreign(e, {}):
+            raise Conflict(REASONS["foreign"])
         if op in ("start", "schedule"):
             C.ensure_not_maintaining(hid)
             if op == "start":
@@ -157,7 +181,7 @@ def reset_breaker(hid: str, *, by: str, guard=None) -> dict:
 
 
 def _can_finish(e: dict) -> bool:
-    return bool(_active(e) and not e.get("release") and e["state"] not in PRE
+    return bool(_active(e) and not e.get("release") and e["state"] != "foreign" and e["state"] not in PRE
                 and (e["action"] == "manual" or e.get("terminal")))
 
 
@@ -182,14 +206,12 @@ def observe(host: dict, e: dict, t: float) -> dict:
     fresh = (C.host_online(host) and not host.get("stopped") and host.get("worker_alive") is not False
              and 0 <= t - at < C.STALE_S and st.get("host") == host["id"]
              and all(isinstance(st.get(k), list) for k in ("running", "gpu_procs", "overrides", "external")))
-    probe, _ = fleetboot.worker_probe_state(host, ignore_holds=True)
-    clear = (fresh and probe in ("idle", "keepalive") and not st.get("external") and not st.get("slots")
-             and not any(not p.get("ka") and p.get("owner") != "keepalive" for p in st["gpu_procs"])
-             and not (st.get("info") or {}).get("gpus_stale"))
+    probe, _ = fleetboot.worker_probe_state(host, maintenance=True)
+    clear = fresh and probe in ("idle", "keepalive") and not st.get("external") and not st.get("slots")
     locks = [o for o in st.get("overrides") or [] if maintenance_override(o)]
     own = {o["kind"]: o for o in locks if o["target"] == e.get("override_target")}
     return {"at": at, "stamp": stamp, "fresh": fresh, "clear": clear, "own": own,
-            "foreign": any(o["target"] != e.get("override_target") for o in locks)}
+            "foreign": any(o["target"] != e.get("override_target") for o in locks) or _foreign(e, own)}
 
 
 def _failed(e: dict, why: str) -> None:
@@ -224,11 +246,6 @@ def _verified(e: dict, obs: dict, w: dict, r: dict) -> bool:
 def _executing(e: dict, obs: dict, t: float) -> str | None:
     w, r = obs.get("win") or {}, obs.get("receipt") or {}
     if e["action"] != "manual":
-        if not e.get("ticket_id"):
-            if t + 300 >= e["window_end"]:
-                e["release"] = "defer"
-                return "release"
-            return "issue"
         if r.get("nonce") != e["ticket_id"]:
             if t >= e["expires_at"]:
                 _failed(e, "receipt_unknown")
@@ -247,7 +264,7 @@ def _executing(e: dict, obs: dict, t: float) -> str | None:
                 _failed(e, r.get("error") or "executor_failed")
             elif not e.get("counted"):
                 e["state"] = "verifying"
-        elif phase == "reboot_required" and not e.get("counted") and not e.get("stop_intent"):
+        elif phase == "reboot_required" and not e.get("counted") and not e.get("stop_accepted"):
             if (obs["clear"] and obs.get("bound") and w.get("boot") and e.get("old_boot")
                     and abs(w["boot"] - e["old_boot"]) <= 5 and w.get("name") == e.get("machine")):
                 return "stop"
@@ -267,7 +284,7 @@ def _executing(e: dict, obs: dict, t: float) -> str | None:
 def step(entry: dict, observation: dict, t: float) -> tuple[dict, str | None]:
     """纯转移。只产生一项待执行动作，调用方先保存意图，再执行。"""
     e, o = dict(entry), observation
-    if not _active(e) or o.get("foreign"):
+    if not _active(e) or e["state"] == "foreign" or o.get("foreign"):
         return e, None
     if e.get("release") or (e["state"] in PRE and t >= e["window_end"]):
         e.setdefault("release", "defer")
@@ -314,10 +331,14 @@ def step(entry: dict, observation: dict, t: float) -> tuple[dict, str | None]:
     w = o.get("win") or {}
     if e["dashboard"] and w and (not w.get("win_ok") or not w.get("boot") or not w.get("name")):
         return e, None
-    if t + 300 >= e["window_end"] and e["action"] != "manual":
-        return e, None
+    if e["action"] != "manual":
+        return e, "issue" if t + 300 < e["window_end"] else None
+    _start_execution(e, w, t)
+    return e, "ready"
+
+
+def _start_execution(e: dict, w: dict, t: float) -> None:
     e.update(state="executing", started=t, pending_before=w.get("reboot_pending"), machine=w.get("name"), old_boot=w.get("boot"), boot_source=w.get("boot_source"))
-    return e, "issue" if e["action"] != "manual" else "ready"
 
 
 def _override(hid: str, e: dict, kind: str, *, remove=False, skew=0, hold=False) -> bool:
@@ -346,7 +367,7 @@ def _release(h: dict, e: dict, o: dict, t: float) -> dict:
         start, end = window(h["maint_window"], t)
         if start <= t:
             start, end = window(h["maint_window"], end)
-        return {**{k: e[k] for k in ("source", "action", "by", "trigger", "failures", "seen", "created_at", "dashboard", "owner")},
+        return {**{k: e[k] for k in ("source", "action", "by", "trigger", "failures", "seen", "created_at", "dashboard", "owner", "board")},
                 "id": e["id"], "override_target": e["override_target"], "state": "scheduled", "window_start": start,
                 "window_end": end, "deadline": start, "announce": start - 4 * 3600, "deferred": e["deferred"] + 1}
     seen = dict(e["seen"])
@@ -383,16 +404,25 @@ def _apply(h: dict, host: dict, e: dict, o: dict, intent: str, t: float) -> dict
                 and (maint.until(now) or 0) > now + 300 and 0 <= now - o["at"] < C.STALE_S):
             return e
         if intent == "issue":
-            if not h["maint_win_task"] or e.get("ticket_id") or now + winmaint.TTL > e["window_end"]:
-                return e
-            ticket = winmaint.ticket(e["action"], now)
-            e.update(ticket_id=ticket["nonce"], expires_at=ticket["expires_at"])
-            _save(hid, e, t)
-            winmaint.submit(ticket)
+            with C.HOSTS_LOCK:
+                current = _conf(hid)
+                if (not _enabled(current, e) or e["owner"] != C.host_owner(current) or _foreign(e, o["own"])
+                        or e.get("ticket_id") or now + winmaint.TTL > e["window_end"]):
+                    return e
+                ticket = winmaint.ticket(e["action"], now)
+
+                def record() -> None:
+                    _start_execution(e, o["win"], now)
+                    e.update(ticket_id=ticket["nonce"], expires_at=ticket["expires_at"])
+                    _save(hid, e, now)
+
+                winmaint.submit(ticket, before_write=record)
         else:
-            e.update(stop_intent=t, state="rebooting")
+            retry = "stop_intent" in e
+            e.setdefault("stop_intent", now)
             _save(hid, e, t)
-            winmaint.request_stop(e["ticket_id"])
+            winmaint.request_stop(e["ticket_id"], retry=retry)
+            e.update(stop_accepted=now, state="rebooting")
     return e
 
 
@@ -408,19 +438,21 @@ def _advance(host: dict, cfg: dict, t: float, win: dict, pm: dict) -> dict:
                 if not reason or e.get("state") == "blocked" or t < e.get("retry_after", 0):
                     return e
                 src, key = reason
-                if e.get("seen", {}).get(src) == key or observe(host, e, t)["foreign"]:
+                if observe(host, e, t)["foreign"]:
+                    return {"state": "foreign"}
+                if e.get("seen", {}).get(src) == key:
                     return e
                 action = "install_and_reboot" if h["maint_win_task"] else "manual"
                 e = _plan(h, e, *window(h["maint_window"], t), src, action, "hostmaint", t, key)
                 _save(hid, e, t)
-        if e["owner"] != C.host_owner(h):
-            raise Conflict("机主已变更")
         o = observe(host, e, t)
         if o["foreign"]:
-            return {"state": "foreign"}
-        if e["state"] in PRE and (e["dashboard"] != h["maint_dashboard"] or
-                                 (e["source"] != "manual" and not h["maint_auto"]) or
-                                 (e["action"] != "manual" and not h["maint_win_task"])):
+            e["state"] = "foreign"
+            _save(hid, e, t)
+            return e
+        if e["owner"] != C.host_owner(h):
+            raise Conflict("机主已变更")
+        if e["state"] in PRE and not _enabled(h, e):
             e["release"] = "cancel"
         o.update(busy=_busy(h), win=win if e["dashboard"] else {}, covered=(maint.until(t) or 0) > t + 300)
         if e["state"] == "scheduled" and t >= e["window_start"]:
@@ -472,9 +504,7 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
         if not e and not w and not any(maintenance_override(o) for o in (host.get("status") or {}).get("overrides") or []):
             continue
         try:
-            if observe(host, e, t)["foreign"]:
-                e = {"state": "foreign"}
-            elif lan_ok and lease.primary() and (_active(e) or trigger(h, w, t)):
+            if lan_ok and lease.primary() and (_active(e) or trigger(h, w, t)):
                 with renew._host_lock(hid):
                     new = _advance(host, cfg, t, w, C.pools() if pool_map is None else pool_map)
                     if msg := _summary(e, new):
@@ -486,6 +516,8 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
                         lease.need("维护通知")
                         service.notify([f"{hid}：{msg}"], cat="service", to=[e["owner"]] if e.get("owner") else None)
                     e = new
+            elif observe(host, e, t)["foreign"]:
+                e = {"state": "foreign"}
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
             service.log(f"维护 {hid} 暂停推进（{type(err).__name__}）")
         if e.get("wake") and t - e["wake"]["t"] < renew.WAKE_KEEP_S:
@@ -497,7 +529,7 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
 
 def detail(h: dict, host: dict, t: float) -> dict:
     e = C.maintenance_rows().get(h["id"], {})
-    if host and observe(host, e, t)["foreign"]:
+    if observe(host or {"id": h["id"]}, e, t)["foreign"]:
         e = {"state": "foreign"}
     return view(h["id"], t, entry=e, detail=True, win=hostcheck.view(t) if h["maint_dashboard"] else None,
                 running=len((host.get("status") or {}).get("running") or []))

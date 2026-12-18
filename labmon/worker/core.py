@@ -3084,6 +3084,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 共享清单尚有待提交结果时，后续轮次还会补写事件和用量。
             "settled_through": None if self.unsettled else getattr(self, "registry_mono", None),
             "t": _C.time.time(), "mono_t": round(_C.time.monotonic(), 3), **({"boot_id": _bid} if _bid else {}), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": info, "gpu_procs": self.gprocs,
+            "gpu_procs_ok": self.gp_ok,
             "gate": {"on": self.gate, "at": _C.GATE},
             "disk_gate": self.disk_gate if (self.local_home() or (self.disk_gate or {}).get("on") or (self.disk_gate or {}).get("stop_gb") or (self.disk_gate or {}).get("quota_gb")) else None,
             "limits": limits, "overrides": self.ovr, "local": self.local, "storage": self.storage,

@@ -276,9 +276,9 @@ maint_before_days = 5
 
 ### 执行与核验
 
-SYSTEM 在开机和每分钟检查一次，空闲时只更新能力信息。看板开启两小时计划维护，等六分钟给看门狗轮询，再核对排空回显和租约。票据有效五分钟，先登记消费再执行。开机恢复只核验已登记的重启，不重做安装。
+SYSTEM 在开机和每分钟检查一次，空闲时只更新能力信息。看板开启两小时计划维护，等六分钟给看门狗轮询，再核对排空回显、本机心跳、当前配置和主租约。票据有效五分钟，先登记消费再执行。开机恢复只核验已登记的重启，不重做安装。
 
-按 [WUA 接口](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/searching--downloading--and-installing-updates)搜索软件更新，跳过驱动、预览和功能升级，需接受许可或交互时停止。需要重启时，独立用户单元运行 `tools/wsl/maint-stop.py`，确认看板已停才签回同笔确认。确认有效一分钟，缺失或过期禁止重启。每笔最多重启一次，三分钟后仍未重启则尝试恢复服务。
+按 [WUA 接口](https://learn.microsoft.com/en-us/windows/win32/wua_sdk/searching--downloading--and-installing-updates)搜索软件更新，跳过驱动、预览和功能升级，需接受许可或交互时停止。需要重启时，看板按票号启动独立用户单元运行 `tools/wsl/maint-stop.py`。受理结果不明时先核对同名单元，未受理才重试。确认看板已停才签回同笔确认。确认有效一分钟，缺失或过期禁止重启。每笔最多重启一次，三分钟后仍未重启则尝试恢复服务。
 
 执行器不改组织策略或 `AUOptions`。是否使用通知下载模式（支持时设为 2）由维护者按[更新策略](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-update)决定。开机或无需重启后尝试暂停 35 天，核对七项设置的值和类型、有效暂停状态与体检到期时间。注册表回读无法单独证明生效。策略冲突或未能核实会报 `policy_managed` 或 `pause_unverified`，健康核验通过后允许接单。
 

@@ -230,6 +230,10 @@ class TransientBusyError(P.PlatformError):
     """会话锁或操作锁瞬态忙（如资源池刷新/后台续登进行中）：后台自动运维应暂缓到下轮重试，绝不记为本期失败。"""
 
 
+class MaintenanceBusyError(TransientBusyError):
+    """只有当前主机维护中，其他主机仍可续租。"""
+
+
 def _is_transient_start_busy(exc: Exception) -> bool:
     if isinstance(exc, TransientBusyError):
         return True
@@ -1216,10 +1220,9 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
         nonlocal reserved
         if st.get("active") and _live(st):
             raise TransientBusyError("正在操作，等它做完")
-        from .config import maintenance_hosts
-        locked = maintenance_hosts()
+        locked = C.maintenance_hosts(renewal=kind == "renew")
         if locked and any(i in locked or C.fleet_host_id(sl.get(i)) in locked for i in ids):
-            raise TransientBusyError("主机已安排维护")
+            raise MaintenanceBusyError("主机已安排维护")
         if DP.restarting():  # 与 deploy._claim 在同一个 op.json 文件锁内判定
             raise TransientBusyError("看板服务马上要重启（刚部署了新代码），等它起来再做")
         now = UT.now()
@@ -5249,7 +5252,7 @@ def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: fl
         if _is_transient_start_busy(x):
             _unmark_auto_try(sid, round(end), "force")
             log(f"自动强续 {label} 暂缓：{x}（保留本期强续机会，下一轮继续）")
-            return True
+            return not isinstance(x, MaintenanceBusyError)
         _finish_auto_try(sid, round(end), "force", ok=False, err=str(x), t=now)
         err_msg = f"{label} 强续启动失败：{x}（本期不再重试）"
         log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": err_msg}])
@@ -5437,7 +5440,7 @@ def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: s
         if _is_transient_start_busy(x):
             _unmark_auto_try(sid, round(end), "gentle")
             log(f"自动续租 {label} 暂缓：{x}（保留本期尝试机会，下一轮继续）")
-            return True
+            return not isinstance(x, MaintenanceBusyError)
         _finish_auto_try(sid, round(end), "gentle", ok=False, err=str(x), t=now)
         out.append(f"{label} 自动续租失败：{x}（本期不再重试）")
         return True
@@ -5478,12 +5481,15 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     sess = session(now, cfg)
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
     cands = []
+    maintaining = C.maintenance_hosts(renewal=True)
     for s in slots:
         en, pid = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
         if not en or _pending_service(s, boots.get(s["id"], {})):
             continue
         sid0 = s["id"]
         hid0 = C.fleet_host_id(s) or sid0
+        if sid0 in maintaining or hid0 in maintaining:
+            continue
         if _is_unresolved_submit((ar_rec.get("tried") or {}).get(sid0)) or (
                 hid0 != sid0 and _is_unresolved_submit((ar_rec.get("tried") or {}).get(hid0))):
             continue

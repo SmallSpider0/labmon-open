@@ -32,6 +32,7 @@ transport = "agent"
 hosts = ["a", "b"]
 members = ["alice"]
 """)
+        self.enterContext(mock.patch.object(winmaint, "ROOT", self.root / "task"))
         self.cfg = {x["id"]: x for x in C.active_hosts()}
         self.a = self.hs.worker("a")
         self.out = self.enterContext(mock.patch.object(workerctl, "override_each", side_effect=self.send))
@@ -50,6 +51,94 @@ members = ["alice"]
         entry = fixtures.host_entry(self.cfg["a"], st, now=t, pool_map=C.pools())
         HM.tick([entry], self.cfg, t, pool_map=C.pools())
         return C.maintenance_rows().get("a", {})
+
+    def test_worker_sampling_failure(self):
+        for ok in (False, True):
+            with mock.patch.object(self.hs.m, "gpu_procs", return_value=([], ok)):
+                self.a.tick([], False)
+            t = self.hs.now()
+            st = state.load_json(self.hs.home / "hosts/a/status.json", {})
+            host = fixtures.host_entry(self.cfg["a"], st, now=t)
+            self.assertIs(st.get("gpu_procs_ok"), ok)
+            self.assertIs(HM.observe(host, {}, t)["clear"], ok)
+
+    def test_cold_restore_same_target(self):
+        HM.begin("a", by="boss")
+        self.tick()
+        self.tick()
+        old = self.tick()
+        self.assertTrue(old["holding"])
+        self.out.reset_mock()
+        with mock.patch.object(lease, "ident", return_value="cold"):
+            self.assertEqual(HM.detail(self.cfg["a"], {}, self.hs.now())["state"], "foreign")
+            with self.assertRaises(HM.Conflict):
+                HM.cancel("a", by="boss")
+            self.assertEqual(self.tick(18000)["state"], "foreign")
+            self.assertEqual(self.tick()["state"], "foreign")
+        self.out.assert_not_called()
+        self.assertIsNone(self.a.load_overrides()[0]["until"])
+
+    def test_drain_ahead_of_restored_state(self):
+        HM.begin("a", by="boss")
+        e = self.tick()
+        self.send("add", "drain", e["override_target"], ["a"])
+        self.out.reset_mock()
+        self.assertEqual(self.tick(18000)["state"], "foreign")
+        self.out.assert_not_called()
+
+    def test_schedule_does_not_prevent_renew(self):
+        from labmon import renew
+        t = self.hs.now()
+        HM.schedule("a", start=t+86400, end=t+88000, by="boss")
+        self.tick()
+        state.save_json(state.state_dir() / "snapshot.json", {"hosts": [
+            dict(id="a", status=fixtures.fake_status(host="a", overrides=self.a.load_overrides()))]})
+        write = mock.Mock(return_value=0)
+        renew.reserve("a", t+500, auto=True, ovr=write)
+        self.assertTrue(renew.lock_drain("a", t+500, ovr=write)[0])
+        self.assertEqual(write.call_count, 2)
+        with self.assertRaises(C.ConfigError):
+            C.ensure_not_maintaining("a")
+
+    def test_platform_renew_interlock(self):
+        t = self.hs.now()
+        HM.schedule("a", start=t+86400, end=t+88000, by="boss")
+        server = dict(id="a", holder="A", pool="lab", job="A")
+        cfg = dict(servers=[server])
+        with mock.patch.object(fleetops, "_restore"), mock.patch.object(fleetops, "platform_conf"), \
+                mock.patch.object(fleetops.FB, "slots", return_value=[server]), \
+                mock.patch.object(fleetops.threading.Thread, "start") as start:
+            with self.assertRaises(fleetops.MaintenanceBusyError):
+                fleetops.start("ka", cfg, ids=["a"])
+            fleetops.start("renew", cfg, ids=["a"])
+            start.assert_called_once()
+
+    def _force_renew(self, start):
+        from labmon import fleet
+        t = self.hs.now()
+        slots = [dict(id=k, holder=k, job=k, pool="lab") for k in ("a", "b")]
+        cfg = dict(auto_renew=True, servers=slots)
+        with mock.patch.object(fleetops, "_active_slots", return_value=(slots, {}, {})), \
+                mock.patch.object(fleetops, "_host_lease_and_state", side_effect=lambda s, *a, **kw: (
+                    t + (100 if s["id"] == "a" else 200), False, "忙", False, None)), \
+                mock.patch.object(fleetops, "session", return_value=dict(logged_in=True, state="ok")), \
+                mock.patch.object(fleet, "conf", return_value=cfg):
+            fleetops.auto_renew_tick(cfg, [], t=t, start_fn=start)
+        self.assertNotIn("a", fleetops.auto_renew_state()["tried"])
+        return [c.kwargs["ids"] for c in start.call_args_list]
+
+    def test_force_renew_moves_to_next_host(self):
+        HM.begin("a", by="boss")
+        self.tick()
+        self.assertEqual(self._force_renew(mock.Mock()), [["b"]])
+
+    def test_force_renew_conflict_at_start(self):
+        start = mock.Mock(side_effect=[fleetops.MaintenanceBusyError("主机已安排维护"), None])
+        self.assertEqual(self._force_renew(start), [["a"], ["b"]])
+
+    def test_force_renew_shared_lock_busy(self):
+        start = mock.Mock(side_effect=fleetops.TransientBusyError("正在操作"))
+        self.assertEqual(self._force_renew(start), [["a"]])
 
     def test_manual_lifecycle(self):
         self.send("add", "drain", None, ["a"])
@@ -148,7 +237,7 @@ members = ["alice"]
         w = dict(win_ok=True, boot=t-100, name="win", pause_until=t+10)
         self.enterContext(mock.patch.object(hostcheck, "view", return_value=w))
         self.enterContext(mock.patch.object(winmaint, "ready", return_value=True))
-        submit = self.enterContext(mock.patch.object(winmaint, "submit"))
+        submit = self.enterContext(mock.patch.object(winmaint, "submit", wraps=winmaint.submit))
         HM.tick([entry], self.cfg, t, pool_map=C.pools())
         expected = caps.supports(caps.host_caps(h), "win_maint_task", runtime=caps.HostRuntime(win_maint_ready=True))
         self.assertTrue(expected[0])
@@ -192,22 +281,95 @@ members = ["alice"]
             w.prep(reqs[0], self.hs.now(), {})
             self.assertEqual(bool(reqs[0]["held"]), hid == "a")
 
-    def test_auto_with_receipt(self):
+    def _before_ticket(self):
         C.edit_host("a", {"maint_dashboard": True, "maint_auto": True, "maint_win_task": True}, "测试")
         self.cfg["a"] = C.active_hosts()[0]
         start, _ = HM.window("02:00-07:00", self.hs.now())
         self.hs.freeze(start)
-        w = dict(win_ok=True, boot=start - 200, name="win", pause_until=start + 3600, reboot_pending=True)
+        w = dict(win_ok=True, boot=start-200, name="win", pause_until=start+3600, reboot_pending=True)
         self.enterContext(mock.patch.object(hostcheck, "view", return_value=w))
         self.enterContext(mock.patch.object(winmaint, "ready", return_value=True))
-        self.enterContext(mock.patch.object(lease, "recent_primary", return_value=True))
-        submit = self.enterContext(mock.patch.object(winmaint, "submit"))
+        submit = self.enterContext(mock.patch.object(winmaint, "submit", wraps=winmaint.submit))
         for _ in range(3):
             e = self.tick()
         self.assertEqual(e["state"], "watchdog_wait")
         self.tick(359)
-        self.tick(1)
+        self.assertTrue(self.tick(1)["holding"])
         submit.assert_not_called()
+        return submit, w
+
+    def test_expired_lease_then_disable_auto(self):
+        submit, _ = self._before_ticket()
+        with mock.patch.object(lease, "recent_primary", return_value=False):
+            e = self.tick()
+        self.assertTrue(HM.view("a", self.hs.now(), entry=e, detail=True)["can_cancel"])
+        self.assertNotIn("started", e)
+        C.edit_host("a", {"maint_auto": False}, "测试")
+        with mock.patch.object(lease, "recent_primary", return_value=True):
+            self.tick()
+            self.assertEqual(self.tick()["result"], "cancel")
+        submit.assert_not_called()
+
+    def test_config_changed_during_final_check(self):
+        submit, _ = self._before_ticket()
+        def change(*args):
+            C.edit_host("a", {"maint_auto": False}, "测试")
+            return True
+        with mock.patch.object(lease, "recent_primary", side_effect=change):
+            self.tick()
+        submit.assert_not_called()
+        self.assertNotIn("ticket_id", C.maintenance_rows()["a"])
+
+    def test_lease_lost_in_submit(self):
+        self._before_ticket()
+        with mock.patch.object(lease, "recent_primary", side_effect=[True, False]):
+            e = self.tick()
+        self.assertEqual(e["state"], "watchdog_wait")
+        self.assertNotIn("ticket_id", e)
+        self.assertFalse((winmaint.ROOT / "inbox/request.json").exists())
+        HM.cancel("a", by="boss")
+
+    def test_gpu_busy_before_issue(self):
+        submit, _ = self._before_ticket()
+        with mock.patch.object(lease, "recent_primary", return_value=True):
+            for extra in (dict(room={"unacct": ["u"]}), dict(gpu_procs_ok=False),
+                          dict(info={"gpus": [dict(uuid="u", i=0, unacct_busy=True)]})):
+                self.assertNotIn("sample", self.tick(**extra))
+                self.tick()
+                submit.assert_not_called()
+            self.tick()
+        submit.assert_called_once()
+
+    def test_receipt_ahead_of_snapshot(self):
+        submit, _ = self._before_ticket()
+        state.save_json(winmaint.ROOT / "outbox/result.json",
+                        dict(nonce="a"*32, phase="installing", started_at=self.hs.now()))
+        self.out.reset_mock()
+        self.assertEqual(self.tick(18000)["state"], "foreign")
+        self.out.assert_not_called()
+        submit.assert_not_called()
+
+    def test_stop_retry_after_crash_or_rejection(self):
+        import subprocess
+        submit, _ = self._before_ticket()
+        self.enterContext(mock.patch.object(lease, "recent_primary", return_value=True))
+        e = self.tick()
+        submit.assert_called_once()
+        nonce = e["ticket_id"]
+        state.save_json(winmaint.ROOT / "outbox/result.json", dict(nonce=nonce, phase="reboot_required"))
+        e.update(stop_intent=self.hs.now(), state="rebooting")
+        HM._save("a", e, self.hs.now())
+        with mock.patch.object(winmaint, "request_stop", side_effect=[subprocess.CalledProcessError(1, "模拟"), None]) as stop:
+            self.assertFalse(self.tick().get("stop_accepted"))
+            self.assertTrue(self.tick()["stop_accepted"])
+            self.tick()
+            self.assertEqual(stop.call_count, 2)
+            self.assertTrue(all(c.args == (nonce,) and c.kwargs["retry"] for c in stop.call_args_list))
+
+    def test_auto_with_receipt(self):
+        submit, w = self._before_ticket()
+        start = C.maintenance_rows()["a"]["window_start"]
+        self.enterContext(mock.patch.object(lease, "recent_primary", return_value=True))
         e = self.tick()
         submit.assert_called_once()
         n = submit.call_args.args[0]["nonce"]
