@@ -3536,7 +3536,8 @@ module.exports = function register(ctx) {
       running: 1, queue: {queued: 0, backlog: 0, lists: 0}, all_users: true, members: ["*"],
       member_stats: [],
     };
-    sh.caps = {...(sh.caps || {}), shared_board: true, pool: false};
+    sh.caps = {...(sh.caps || {}), link: "ssh", home: ["local", ""], tenancy: "public", pool: false};
+    delete sh.unsupported;
     const other = clone(S.hosts[1] || S.hosts[0]);
     other.id = "srv-other";
     other.label = "独立实验机";

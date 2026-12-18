@@ -3139,11 +3139,12 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
     await new Promise(r => setTimeout(r, 0));
     const uSide = el(U, "side").innerHTML;
     has(uSide, 'href="#/hosts"');
-    has(uSide, 'href="#/ext/new"');
+    ok(!uSide.includes('data-sec="host"'), "普通用户侧栏不再展开具体主机列表（#1377）");
     ok(!uSide.includes("#/fleet"), "普通用户侧栏不得残留任何 #/fleet 路由");
     ok(!uSide.includes("#/people"), "普通用户侧栏绝不能出现人员与账号");
-    // 普通用户进入 #/hosts/custom 查看本人私有机与公共固定机，且进入 #/hosts/scm 自动显示空态
+    // 普通用户进入 #/hosts/custom 查看本人私有机与公共固定机，并保留接入主机入口
     const uCustom = page(U, "#/hosts/custom");
+    has(el(U, "top").innerHTML + uCustom, 'data-drw="#/ext/new"', "普通用户在独立主机页保留接入主机入口");
     clean(uCustom, "#775 普通用户独立主机选项卡");
     has(uCustom, "mac-alice"); has(uCustom, "lab-fix-1");
     ok(!uCustom.includes("charlie"), "普通用户独立主机页不得泄露公共机 users 名单");

@@ -588,7 +588,7 @@ module.exports = function register(ctx) {
 
     const subOk = page(C, "#/hosts/colab");
     clean(subOk, "#520 colab recovered redirect");
-    has(subOk, "剩 82.0 CU");
+    has(subOk, "82.0 CU");
     ok(!subOk.includes("数据已过时"), "归零同步后重定向到 #/colab 也不应再提示数据已过时");
   });
 
@@ -3514,13 +3514,14 @@ module.exports = function register(ctx) {
     const grabHead = hGrab.split("</header>")[0];
     has(grabHead, 'data-help="colab_queue_grab"');
     has(grabHead, "限定允许开启的机型与默认顺位，有排队自动按需申请");
-    const shortcut = 'data-copy="请把后续实验提交到 colab:boss">复制给 AI 使用此池</button>';
-    ok(!bossCard.includes(shortcut) && !hGrab.includes(shortcut), "有排队但尚未发起申请时不展示空态入口");
+    const emptyQueueHasCopy = html => /colab-queue-empty[^>]*>(?:(?!<\/div>)[\s\S])*?data-compute-ai="colab" data-compute-target="colab:boss"/.test(html);
+    ok(!emptyQueueHasCopy(bossCard) && !emptyQueueHasCopy(hGrab), "有排队但尚未发起申请时不展示空态入口");
     run(COwn, 'Object.assign(D.colab_pools[0], {waiting:[],waiting_total:0}); render(false);');
-    has(el(COwn, "view").innerHTML, shortcut);
-    has(el(COwn, "drwp").innerHTML, shortcut);
+    ok(emptyQueueHasCopy(el(COwn, "view").innerHTML), "空队列应展示统一「复制给 AI」入口");
+    ok(emptyQueueHasCopy(el(COwn, "drwp").innerHTML), "抢卡抽屉空态应展示统一「复制给 AI」入口");
+    ok(!el(COwn, "view").innerHTML.includes("请把后续实验提交到"), "空队列不应再含旧的全量迁移文案");
     const readOnly = run(COwn, 'CGRAB.data.is_owner = false; D.colab_pools[0].is_owner = false; colabGrabDrawer("colab:boss")');
-    has(readOnly, shortcut);
+    ok(emptyQueueHasCopy(readOnly), "成员抢卡抽屉空态也应展示统一「复制给 AI」入口");
     ok(!readOnly.includes('data-cgrab="save-cfg"'), "成员可复制但不能保存配置");
     ok(!run(COwn, 'colabQueueSec({is_owner:true,pool_id:"colab:boss",waiting_total:1},new Map())').includes("data-copy"), "有排队但无明细时不展示空态入口");
 
