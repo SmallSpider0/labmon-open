@@ -154,7 +154,7 @@ class Rig:
     def sleep(self, s):
         self.t += s
 
-    def run(self, wait=30, *, notify=True, tell_projects=None):
+    def run(self, wait=30, *, notify=True, tell_projects=None, allow_pending_reports=False):
         self.started = {}
         self.last = self.snap()
         orig = self.worker_start
@@ -166,7 +166,7 @@ class Rig:
                                              _now=lambda: self.t, _sleep=self.sleep, LOG=self.log, say=lambda m: None, PENDING_FILE=self.pending,
                                              page_check=lambda snap: (True, "页面过了")):
             try:
-                return DP.deploy(wait, notify=notify, tell_projects=tell_projects)
+                return DP.deploy(wait, notify=notify, tell_projects=tell_projects, allow_pending_reports=allow_pending_reports)
             except DP.Stop as e:
                 return 2, [f"没部署：{e}"]
 
@@ -311,6 +311,41 @@ class DeployTest(MediumTest):
         rc, out = r_bad.run()
         self.assertEqual((rc, r_bad.reports), (1, []))
 
+    def test_overdue_report_notifies_once_if_service_passes(self):
+        for up in (False, True):
+            with self.subTest(up=up):
+                r = self.rig(files=["labmon/serve.py"], up=up)
+                rows = [{"report_id": "R-test", "t": r.t - 901}]
+                r.reports_resp = (200, json.dumps({"pending": 1, "unhandled": rows}).encode())
+                rc, lines = r.run()
+                self.assertEqual(rc, 1, lines)
+                if not up:
+                    self.assertIn("没起来", " ".join(lines))
+                    self.assertEqual(r.tells, [])
+                    continue
+                self.assertIn("超时未分诊", " ".join(lines))
+                self.assertEqual([t["commit"] for t in r.tells], ["ccc3333"])
+
+                r.head, r.commits, r.files = "ccc3333", [], []
+                r.reports_resp = (200, b'{"unhandled": []}')
+                rc, lines = r.run()
+                self.assertEqual(rc, 0, lines)
+                self.assertEqual(len(r.tells), 1)
+
+    def test_unhandled_grace_and_override(self):
+        for age, allow, expected in [(900, False, 0), (901, False, 1), (1800, True, 0)]:
+            with self.subTest(age=age, allow=allow):
+                r = self.rig(files=[], commits=[])
+                rows = [{"report_id": "R-test", "reporter": "amy", "t": r.t - age}]
+                r.reports_resp = (200, json.dumps({"pending": 1, "unhandled": rows}).encode())
+                rc, lines = r.run(allow_pending_reports=allow)
+                self.assertEqual(rc, expected, lines)
+                out = " ".join(lines)
+                self.assertIn(f"R-test（挂起 {age // 60} 分钟）", out)
+                self.assertIn("超时未分诊" if age > 900 else "宽限期内未分诊", out)
+                self.assertEqual("labmon report triage" in out, bool(expected))
+                self.assertEqual("--allow-pending-reports" in out, allow)
+
     def test_deploy_tell_projects_and_failure_warning(self):
         """#275：支持 --tell 定向过滤与 --no-notify；通知接口失败只打警告，不把成功的部署标为失败。"""
         r = self.rig(files=["labmon/serve.py"])
@@ -327,13 +362,14 @@ class DeployTest(MediumTest):
         # CLI 参数解析：--no-notify 与 --tell
         captured = {}
 
-        def fake_deploy(wait_min, *, notify=True, tell_projects=None):
+        def fake_deploy(wait_min, *, notify=True, tell_projects=None, allow_pending_reports=False):
+            self.assertTrue(allow_pending_reports)
             captured.update(wait=wait_min, notify=notify, tell_projects=tell_projects)
             return 0, ["ok"]
 
         with mock.patch.object(DP, "remote_conf", return_value={}), mock.patch.object(DP, "deploy", fake_deploy), \
                 mock.patch("builtins.print"):
-            self.assertEqual(DP.main(["--no-notify", "--tell", "p1,p2", "--tell", "p3"]), 0)
+            self.assertEqual(DP.main(["--allow-pending-reports", "--no-notify", "--tell", "p1,p2", "--tell", "p3"]), 0)
         self.assertEqual(captured, {"wait": 30, "notify": False, "tell_projects": ["p1", "p2", "p3"]})
 
     def test_overview_js_change_restarts_and_prompts_browser_check(self):

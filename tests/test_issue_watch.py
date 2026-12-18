@@ -126,6 +126,17 @@ class WaitTest(MediumTest):
             IW.wait(300, self.path, token)
         self.assertEqual(sent, [[1], [1], [1, 3], [1, 3]])            # 重挂后每轮照交（#3 这时已关），集合没变也交
 
+    def test_closed_issue_not_reused_after_gh_failure(self):
+        token = self.path.with_name("reports.token")
+        done = dict(issue(1), state="CLOSED", stateReason="COMPLETED")
+        accepted = {"report_id": "R-" + "1" * 32, "reporter": "amy", "t": 1, "status": "accepted"}
+        with mock.patch.object(IW, "gh_issues", side_effect=[[done], RuntimeError("离线"), Stop]), \
+                mock.patch.object(IW, "board_reports", return_value=[accepted]), mock.patch.object(IW, "_sleep"), \
+                mock.patch.object(IW.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send, self.assertRaises(Stop):
+            IW.wait(300, self.path, token)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], ["labmon", "report", "fixed", "--token-file", str(token), "1"])
+
     def test_first_run_reports_nothing(self):
         rc, out, err, n = self.run_wait([[issue(1), issue(2)], [issue(1), issue(2)]])
         self.assertIsNone(rc)                  # 一直等着
@@ -239,6 +250,25 @@ class WaitTest(MediumTest):
                 contextlib.redirect_stdout(out2), self.assertRaises(Stop):
             IW.wait(300, self.path, token)
         self.assertEqual(out2.getvalue(), "")
+
+    def test_pending_reminder_and_cooldown(self):
+        token = self.path.with_name("reports.token")
+        row = {"report_id": "R-" + "a" * 32, "reporter": "amy", "t": 100, "status": ""}
+        with mock.patch.object(IW, "gh_issues", return_value=[]), mock.patch.object(IW, "_now") as now, \
+                mock.patch.object(IW, "board_reports", return_value=[row]), mock.patch.object(IW, "_sleep", side_effect=Stop):
+            for t, expected in [(110, "新问题报告"), (1000, ""), (1001, "催办"), (2800, ""), (2801, "催办"), (5000, "")]:
+                if t == 5000:
+                    row["status"] = "accepted"
+                now.return_value = t
+                with self.subTest(t=t), contextlib.redirect_stdout(io.StringIO()) as out:
+                    if expected:
+                        self.assertEqual(IW.wait(300, self.path, token), 0)
+                        self.assertIn(expected, out.getvalue())
+                        self.assertIn(row["report_id"], out.getvalue())
+                    else:
+                        with self.assertRaises(Stop):
+                            IW.wait(300, self.path, token)
+                        self.assertEqual(out.getvalue(), "")
 
     def test_only_triaged_unseen_reports_keep_waiting(self):
         """未见报告全部已处置时静默记为已见、不打印不退出（#708）。"""

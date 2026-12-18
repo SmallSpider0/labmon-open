@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""issue_watch：总控的常驻等待，本仓库出现新 Issue 或看板有新问题报告才退出（Issue #44）。
+"""issue_watch：总控的常驻等待，遇到新 Issue、新报告或漏分诊催办时退出（Issue #44）。
 
-    python3 -I tools/issue_watch.py wait [--every 300] [--reports-token 文件] [--replace]   # 后台跑；有新 Issue 或新报告时打印每条并退出（退出码 0）
+    python3 -I tools/issue_watch.py wait [--every 300] [--reports-token 文件] [--replace]   # 后台跑；有新 Issue、新报告或漏分诊催办时打印每条并退出（退出码 0）
     python3 -I tools/issue_watch.py mark 48 49           # 把这几个号记为已见（自己 gh issue create 开的，紧接着跑）
     python3 -I tools/issue_watch.py seen                 # 列出已见的 Issue 号
     python3 -I tools/issue_watch.py forget 43 44         # 把这几个号标回未见（测试用：下一次 wait 会报它们）
@@ -48,13 +48,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from labmon import state  # noqa: E402
-from labmon.records import REPORT_TRIAGE_STATUSES  # noqa: E402
+from labmon.records import REPORT_FIXED_LIMIT, REPORT_TRIAGE_GRACE_S, REPORT_TRIAGE_STATUSES  # noqa: E402
 from labmon.state import append_row, load_json, load_rows, save_json  # noqa: E402
 from labmon.worker.osutil import lock_file, unlock_file  # noqa: E402
 
 REPO = "SmallSpider0/labmon-open"
 EVERY = 300          # 缺省多久查一次（秒）
 FAIL_SAY = 3600      # gh 连续失败多久才说一句（秒）；说过之后再满这么久才说下一句
+REPORT_REMIND_S = 30 * 60  # 同一报告两次催办的最短间隔
 GH_TIMEOUT = 60
 LABMON_AUTH_RC = 4   # labmon report --list 认证失败的退出码（__main__.cmd_report）
 AUTH_RC = 3          # 本脚本因报告令牌被拒而退出的退出码
@@ -347,7 +348,8 @@ def save_seen(path: Path, seen: set) -> None:
 
 def gh_issues() -> list:
     """本仓库的全部 Issue（不含 PR）；gh 出错抛 RuntimeError。"""
-    cmd = ["gh", "issue", "list", "--repo", REPO, "--state", "all", "--limit", "1000",
+    # 与 /api/report/fixed 的单批上限对齐，避免事后关联的老单被最近 1000 条截掉。
+    cmd = ["gh", "issue", "list", "--repo", REPO, "--state", "all", "--limit", str(REPORT_FIXED_LIMIT),
            "--json", "number,title,state,stateReason,labels,author,createdAt,url"]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=GH_TIMEOUT)
@@ -429,18 +431,27 @@ def _commit_issue_seen(path: Path, seen: set | None, nums: set) -> set:
     return merged
 
 
-def _load_report_seen(path: Path) -> set:
+def _report_state(path: Path) -> tuple:
     saved = load_json(path, {})
     ids = saved.get("seen") if isinstance(saved, dict) else None
-    return {x for x in ids if isinstance(x, str)} if isinstance(ids, list) else set()
+    seen = {x for x in ids if isinstance(x, str)} if isinstance(ids, list) else set()
+    return seen, saved.get("reminded", {}) if isinstance(saved, dict) else {}
 
 
-def _commit_report_seen(path: Path, ids: set) -> None:
-    """把已交付的报告编号并入已见列表并落盘。"""
-    if not ids:
-        return
-    seen = _load_report_seen(path)
-    save_json(path, {"seen": sorted(seen | ids)})
+def _overdue(row: dict, now: float) -> bool:
+    return row.get("status") == "" and now - row["t"] > REPORT_TRIAGE_GRACE_S
+
+
+def _commit_report_seen(path: Path, rows: list) -> None:
+    """超时后首次发现也计入冷却，避免总控重挂立刻再醒。"""
+    seen, reminded = _report_state(path)
+    now = _now()
+    for row in rows:
+        rid = row["report_id"]
+        seen.add(rid)
+        if _overdue(row, now):
+            reminded[rid] = now
+    save_json(path, {"seen": sorted(seen), "reminded": reminded})
 
 
 def new_issues(path: Path, seen: set | None, *, commit_reported: bool = True) -> tuple:
@@ -463,15 +474,20 @@ def new_issues(path: Path, seen: set | None, *, commit_reported: bool = True) ->
 
 
 def new_reports(path: Path, token: Path, *, commit_reported: bool = True) -> list:
-    """返回待处理的新问题报告；commit_reported=False 时仅静默落盘已处置报告，待报条目留到输出刷新后再提交。"""
+    """已处置报告静默记账，新报告与到期催办由 wait 刷新输出后再记账。"""
+    seen, reminded = _report_state(path)
     rows = board_reports(token)
-    seen = _load_report_seen(path)
-    unseen = [x for x in reversed(rows) if x["report_id"] not in seen]
-    to_report = [x for x in unseen if not x.get("status")]
-    silent = {x["report_id"] for x in unseen if x.get("status")}
-    to_save = {x["report_id"] for x in unseen} if commit_reported else silent
-    if to_save:      # 已处置的一并记为已见、不报：停久了或换机重挂时只报仍待处理的（#708）
-        save_json(path, {"seen": sorted(seen | to_save)})
+    now = _now()
+    to_report, silent = [], []
+    for row in reversed(rows):
+        rid = row["report_id"]
+        if rid not in seen:
+            (silent if row.get("status") else to_report).append(row)
+        elif _overdue(row, now) and (rid not in reminded or now - reminded[rid] >= REPORT_REMIND_S):
+            to_report.append(dict(row, overdue_minutes=int((now - row["t"]) // 60)))
+    to_save = silent + to_report if commit_reported else silent
+    if to_save:
+        _commit_report_seen(path, to_save)
     return to_report
 
 
@@ -504,6 +520,7 @@ def _wait_loop(
 
     def check_issues():
         nonlocal seen, closed
+        closed = None  # 本轮查询失败时不能沿用上轮已关闭集合，单号可能已重开
         rows, seen, closed = new_issues(path, seen, commit_reported=False)
         return rows
 
@@ -546,14 +563,19 @@ def _wait_loop(
                     for x in found["gh"]:
                         print(line(x))
                 if found.get("看板"):
-                    print(f"{len(found['看板'])} 个新问题报告（到看板「记录」按编号查阅）：")
+                    fresh = [x for x in found["看板"] if "overdue_minutes" not in x]
+                    if fresh:
+                        print(f"{len(fresh)} 个新问题报告（到看板「记录」按编号查阅）：")
+                        for x in fresh:
+                            print(f"{x['report_id']} — {x['reporter']}，提交时间戳 {x['t']}")
                     for x in found["看板"]:
-                        print(f"{x['report_id']} — {x['reporter']}，提交时间戳 {x['t']}")
+                        if "overdue_minutes" in x:
+                            print(f"催办：{x['report_id']} 已挂起 {x['overdue_minutes']} 分钟仍未分诊，请执行 labmon report triage")
                 sys.stdout.flush()
                 if found.get("gh"):
                     seen = _commit_issue_seen(path, seen, {x["number"] for x in found["gh"]})
                 if found.get("看板"):
-                    _commit_report_seen(reports_path, {x["report_id"] for x in found["看板"]})
+                    _commit_report_seen(reports_path, found["看板"])
                 if denied is not None:
                     print(f"issue_watch：看板不认报告令牌（{denied}），报告这一路停了，等待退出、别重挂。{TOKEN_FIX}",
                           file=sys.stderr, flush=True)

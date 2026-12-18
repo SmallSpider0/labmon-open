@@ -261,6 +261,21 @@ class PersonShareTest(SmallTest):
         self.assertTrue(any("正则" in n for n in snap.get("notices") or []), snap.get("notices"))
 
 
+class ReportAdvanceTest(SmallTest):
+    def test_report_deployed_only_unhandled_metadata(self):
+        fixtures.isolated(self, lan="on")
+        rid = RC.report("amy", "现象", "内部证据", None, None, None)
+        other = RC.report("bob", "另一份", "内部证据", None, None, None)
+        RC.triage_report(other, "accepted", by="boss", issue=123)
+        t = next(h["t"] for h in RC.report_headers() if h["report_id"] == rid)
+        handler = mock.Mock(spec=Handler)
+        Handler._api_report_advance(handler, "report/deployed", {"before": time.time()}, U.Ident("boss", "admin", frozenset({"deploy"}), "token", ""))
+        code, reply = handler._json.call_args.args
+        self.assertEqual(code, 200)
+        self.assertEqual(reply["unhandled"], [{"report_id": rid, "reporter": "amy", "t": t}])
+        self.assertEqual(reply["pending"], 1)
+
+
 class TellTest(SmallTest):
     """页面上的改动告诉实验会话（#121）：records.tell 记一行，told 进全局快照的 wake（按项目、不按主机）；labmon wait 报一次，
     labmon check 列出还没报过的、记成已报（只加不删），之后 wait 不重报；7 天后不再给。"""

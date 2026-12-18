@@ -1021,6 +1021,15 @@ def cmd_collect(cfg_path: str) -> int:
 
 
 
+def _report_token_path(path: Path | None) -> Path | None:
+    if path:
+        return path.expanduser()
+    if os.environ.get("LABMON_TOKEN"):
+        return None
+    token = client.conf_file().with_name("reports.token")
+    return token if token.is_file() else None
+
+
 def _cmd_report_triage(argv: list[str]) -> int:
     from .records import REPORT_BATCH, REPORT_TRIAGE, REPORT_TRIAGE_STATUSES
     ap = argparse.ArgumentParser(prog="labmon report triage", description="管理员标记问题报告的处置回执状态（一次可标多份）")
@@ -1035,8 +1044,9 @@ def _cmd_report_triage(argv: list[str]) -> int:
     if len(a.report_ids) > REPORT_BATCH:
         ap.error(f"一次最多标 {REPORT_BATCH} 份报告")
     body = {"report_id": a.report_ids[0]} if len(a.report_ids) == 1 else {"report_ids": a.report_ids}
+    token = _report_token_path(a.token_file)
     return client.run("POST", "/api/report/triage", {**body, "status": a.status, "issue": a.issue, "note": a.note},
-                      admin=a.token_file is None, token_path=a.token_file.expanduser() if a.token_file else None,
+                      admin=token is None, token_path=token,
                       ap=ap, timeout=30)
 
 
@@ -1084,7 +1094,7 @@ def cmd_report(argv: list[str]) -> int:
         if any(v is not None for v in (a.title, a.evidence, a.kind, a.project, a.host, a.at)):
             ap.error("--list 不能和提交报告的参数同用")
         try:
-            print(json.dumps(client.call("GET", "/api/reports", timeout=8, patience=0, token_path=a.token_file.expanduser() if a.token_file else None), ensure_ascii=False))
+            print(json.dumps(client.call("GET", "/api/reports", timeout=8, patience=0, token_path=_report_token_path(a.token_file)), ensure_ascii=False))
         except client.Failed as e:      # 认证失败（令牌无效、过期、吊销、作用域不够、令牌文件读不了）退出码 4，等待脚本据此立刻停下（#658）
             print(f"[labmon] {e}", file=sys.stderr)
             return 4 if e.code in (401, 403) else 3
