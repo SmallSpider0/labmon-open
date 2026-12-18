@@ -2538,9 +2538,13 @@ function colabRacksSec(p, liveEntries, now) {
       : (typeof h?.cu_rate === "number" && Number.isFinite(h.cu_rate) && h.cu_rate > 0 ? h.cu_rate : null);
     if (cuRate != null) guardParts.push(`<span class="colab-guard-item">约 <b>${g1(cuRate)}</b> CU/h</span>`);
     if (isManaged && p.is_owner) {
+      const provHasGuard = typeof p?.provider_info?.guard_version === "number"
+        && Number.isFinite(p.provider_info.guard_version)
+        && p.provider_info.guard_version >= 1;
+      const wcLaunching = wc?.state === "launching" || wc?.state === "start_pending";
       if (typeof wc?.guard_version === "number" && Number.isFinite(wc.guard_version) && wc.guard_version >= 1) {
         guardParts.push(`<span class="colab-guard-item is-ok" ${tip("该实例已启用独立离线兜底保护（本机断网后可自动核验结果并止损）")}>离线保护已启用</span>`);
-      } else if (wc && Object.prototype.hasOwnProperty.call(wc, "guard_version")) {
+      } else if (wc && Object.prototype.hasOwnProperty.call(wc, "guard_version") && !(wcLaunching && wc.guard_version == null && provHasGuard)) {
         guardParts.push(`<span class="colab-guard-item is-warn" ${tip("该实例未安装独立离线兜底保护，池主本机断网后无法自动止损")}>旧实例无离线兜底</span>`);
       }
       if (isRescuing) {

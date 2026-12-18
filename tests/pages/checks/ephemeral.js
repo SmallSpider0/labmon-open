@@ -4973,4 +4973,61 @@ module.exports = function register(ctx) {
     has(freshSteps.steps[1].acts, "复制给 AI 自动接入", "从未接入的新池须继续展示首次安装引导按钮");
     ok(freshSteps.steps[2].locked === true, "从未接入的新池步骤 ③ 须保持待接通锁定态");
   });
+
+  t("overview", "#1412 Colab 启动中托管实例不误标旧实例无离线兜底", () => {
+    const snap = structuredClone(J("overview_colab.json"));
+    const now = snap.generated || 1700000000;
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const renderPool = (providerInfo, warmCards) => {
+      const pool = {
+        ...structuredClone(snap.colab_pools[0]),
+        pool_id: "colab:boss", owner: "boss", is_owner: true,
+        provider_online: true, provider_status: "online", provider_frozen: false, lease_frozen: false,
+        supply_alert: null, rescue_count: 0,
+        provider_info: {online: true, reconciled: true, configured: true, last_seen: now - 5, sessions_complete: true, ...providerInfo},
+        warm_cards: warmCards,
+        warm_cards_count: warmCards.length,
+      };
+      const C = mkCtx(ovSrc, {...structuredClone(snap), hosts: [], colab_pools: [pool]}, {hash: "#/colab", filename: "overview.js", me: bossMe});
+      C.RR = RR;
+      const html = page(C, "#/colab");
+      clean(html, "#1412 colab launching guard_version");
+      return html.slice(html.indexOf('data-colab-pool="colab:boss"'));
+    };
+
+    // 1. 启动中（launching / start_pending, guard_version: null）+ 供给端 guard_version: 1 -> 不误标「旧实例无离线兜底」且不虚报「离线保护已启用」
+    const hLaunchingOk = renderPool({guard_version: 1}, [
+      {host_id: "colab-launch-1", session_name: "labmon-launch-1", accel: "T4", state: "launching", guard_version: null, project: "p1", job_name: "j1"},
+      {host_id: "colab-pend-1", session_name: "labmon-pend-1", accel: "T4", state: "start_pending", guard_version: null, project: "p1", job_name: "j2"},
+    ]);
+    ok(!hLaunchingOk.includes("旧实例无离线兜底"), "新供给端拉起的启动中实例不应误标「旧实例无离线兜底」");
+    ok(!hLaunchingOk.includes("离线保护已启用"), "未上报 guard_version>=1 的启动中实例不得虚报「离线保护已启用」");
+
+    // 2. 启动中（launching, guard_version: null）+ 老供给端（guard_version: 0 或缺失）-> 仍显示「旧实例无离线兜底」
+    const hLaunchingOld0 = renderPool({guard_version: 0}, [
+      {host_id: "colab-launch-old0", session_name: "labmon-launch-old0", accel: "T4", state: "launching", guard_version: null, project: "p1", job_name: "j1"},
+    ]);
+    has(hLaunchingOld0, "旧实例无离线兜底", "老供给端 guard_version=0 时启动中实例应保留「旧实例无离线兜底」提示");
+    const hLaunchingMissing = renderPool({}, [
+      {host_id: "colab-launch-oldm", session_name: "labmon-launch-oldm", accel: "T4", state: "launching", guard_version: null, project: "p1", job_name: "j1"},
+    ]);
+    has(hLaunchingMissing, "旧实例无离线兜底", "供给端缺失 guard_version 时启动中实例应保留「旧实例无离线兜底」提示");
+
+    // 3. 已运行/空闲（busy / warm_idle, guard_version: null）+ 供给端 guard_version: 1 -> 仍显示「旧实例无离线兜底」
+    const hBusyOld = renderPool({guard_version: 1}, [
+      {host_id: "colab-busy-old", session_name: "labmon-busy-old", accel: "T4", state: "busy", guard_version: null, project: "p1", job_name: "j1"},
+    ]);
+    has(hBusyOld, "旧实例无离线兜底", "已运行但 guard_version=null 的旧实例仍应显示「旧实例无离线兜底」");
+    const hIdleOld = renderPool({guard_version: 1}, [
+      {host_id: "colab-idle-old", session_name: "labmon-idle-old", accel: "T4", state: "warm_idle", guard_version: null},
+    ]);
+    has(hIdleOld, "旧实例无离线兜底", "空闲热卡但 guard_version=null 的旧实例仍应显示「旧实例无离线兜底」");
+
+    // 4. guard_version: 1 -> 正常显示「离线保护已启用」
+    const hGuarded = renderPool({guard_version: 1}, [
+      {host_id: "colab-guarded", session_name: "labmon-guarded", accel: "T4", state: "busy", guard_version: 1, project: "p1", job_name: "j1"},
+    ]);
+    has(hGuarded, "离线保护已启用", "guard_version>=1 的托管实例应正常显示「离线保护已启用」");
+    ok(!hGuarded.includes("旧实例无离线兜底"), "guard_version>=1 的托管实例不应显示「旧实例无离线兜底」");
+  });
 };
