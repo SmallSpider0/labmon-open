@@ -2706,16 +2706,23 @@ module.exports = function register(ctx) {
     ok(bothCall && bothCall[1]?.concurrency_mode === "auto" && bothCall[1]?.max_concurrent === 6 && Object.keys(bothCall[1]).length === 2,
       "同时切换模式并改上限应提交 concurrency_mode 与 max_concurrent：" + JSON.stringify(bothCall));
 
-    has(hEditAuto, 'data-cedf="pack_policy"');
-    has(hEditAuto, 'value="pool" selected>允许同池拼卡（默认）');
+    ok(!hEditAuto.includes("<select"), "Colab 同卡并行策略不得使用原生 <select>");
+    has(hEditAuto, 'class="seg form-seg colab-pack-seg" role="radiogroup" aria-label="同卡并行策略"');
+    has(hEditAuto, 'role="radio" aria-checked="true" class="on" data-ced="pack_policy" data-v="pool">允许同池拼卡（默认）</button>');
     has(hEditAuto, '<span id="ced-pack-hint" class="sm mut">同池成员共享');
     has(hEditAuto, 'excl=gpu');
-    has(hEditAuto, 'value="off">单卡独占');
+    has(hEditAuto, 'data-ced="pack_policy" data-v="off">单卡独占</button>');
     calls.length = 0;
-    const hint = el(C, "ced-pack-hint");
-    for (const value of ["off", "same_user", "pool", "same_user"]) {
-      ctx.fire(C, "change", {tagName: "SELECT", dataset: {cedf: "pack_policy"}, value});
-      ok(hint.hidden === (value !== "pool"), `切换到 ${value} 时共享容器提示应随拼卡策略更新`);
+    for (const [value, expectTxt] of [
+      ["off", "每张卡一次只跑一个任务"],
+      ["same_user", "仅同一用户的任务按资源余量共享容器"],
+      ["pool", "同池成员共享容器"],
+      ["same_user", "仅同一用户的任务按资源余量共享容器"],
+    ]) {
+      run(C, `colabEditAct("pack_policy", {v: "${value}"})`);
+      const hAfter = el(C, "drwp").innerHTML;
+      has(hAfter, `aria-checked="true" class="on" data-ced="pack_policy" data-v="${value}"`, `切换到 ${value} 后对应分段按钮应高亮`);
+      has(hAfter, expectTxt, `切换到 ${value} 后应展示对应单行说明`);
     }
     await run(C, 'colabEditAct("save")');
     const policyCall = calls.find(([u]) => u === "api/colab/pools/colab:boss/config");
@@ -2747,7 +2754,7 @@ module.exports = function register(ctx) {
     has(hMemDrw, "低余额保护线（CU）");
     has(hMemDrw, "成员 CU 上限（CU）");
     ok(!/data-cedf="(min_balance_cu|member_cu_limit)"/.test(hMemDrw), "成员只读预算限制");
-    ok(!hMemDrw.includes('data-cedf="pack_policy"'), "成员只能查看拼卡策略");
+    ok(!hMemDrw.includes('data-ced="pack_policy"') && !hMemDrw.includes('data-cedf="pack_policy"'), "成员只能查看拼卡策略");
     has(hMemDrw, 'data-colab-cap-ro="1"', "普通成员应只读展示并发摘要");
     ok(!hMemDrw.includes('data-ced="cap-mode"') && !hMemDrw.includes('data-cedf="max_concurrent"'),
       "普通成员抽屉严禁渲染编辑并发模式按钮或并发上限输入框");

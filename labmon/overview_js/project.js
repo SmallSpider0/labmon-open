@@ -506,17 +506,20 @@ function cfRow(X, f, ks, name, ctl, {hint = "", was = "", cls = ""} = {}) {
     + `<span data-cfv="w:${f}">${d && was && X.write ? cfB(X, "undo:" + ks.join(","), `${was.startsWith("还原") ? "" : "原 "}${was} ↺`, `class="lnk cf-was" ${tip("还原成保存过的值")}`) : ""}</span>`
     + `<div class="cf-msg" data-cfv="e:${f}">${e ? `<span class="cf-err">${esc(e)}</span>` : hint}</div></div></div>`;
 }
-// 时长一项：精简为 <select> 常用档 + 按需自定义输入框（#1110）；off：启动参数定死了，整排置灰
+// 时长一项：紧凑胶囊常用档 + 按需自定义输入框；off：启动参数定死了，整排置灰
 function cfDurRow(X, k, unit, hint, extra = "", off = false) {
   const s = X.S[k] || {}, val = X.v[k], dis = off ? " disabled" : X.dis, presets = CF_PRESET[k] || [];
   const valStr = String(val ?? "").trim(), matched = valStr !== "" && presets.some(x => +valStr === x);
   const customOn = !matched || CF_CUSTOM.has(`${X.p.id}:${k}`);
-  const opts = presets.map(x => `<option value="${x}"${!customOn && +valStr === x ? " selected" : ""}>${cfDur(k, x)}${x === s.dft ? "（缺省）" : ""}</option>`).join("")
-    + `<option value="__custom__"${customOn ? " selected" : ""}>自定义…</option>`;
+  const chips = presets.map(x => {
+    const on = !customOn && +valStr === x;
+    return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-cfsel="${k}" data-v="${x}" ${X.da}${dis}>${cfDur(k, x)}${x === s.dft ? "（缺省）" : ""}</button>`;
+  }).join("")
+    + `<button type="button" class="wq${customOn ? " on" : ""}" role="radio" aria-checked="${customOn}" data-cfsel="${k}" data-v="__custom__" ${X.da}${dis}>自定义</button>`;
   const numInp = customOn
     ? `<span class="cf-own"><input class="cf-num" type="number" inputmode="decimal" data-cf="${k}" ${X.da} value="${esc(val)}"${s.lo != null ? ` min="${s.lo}" max="${s.hi}"` : ""} step="${s.int ? 1 : "any"}" aria-label="${esc(s.name || k)}（${unit}）"${dis}><span class="sm mut">${unit}</span></span>`
     : "";
-  return cfRow(X, k, [k], esc(s.name || k), `<div class="cf-ln"><select class="ain cf-sel" data-cfsel="${k}" ${X.da} aria-label="${esc(s.name || k)}常用档"${dis}>${opts}</select>${numInp}</div>${extra}`,
+  return cfRow(X, k, [k], esc(s.name || k), `<div class="cf-ln"><div class="cf-chips" role="radiogroup" aria-label="${esc(s.name || k)}常用档">${chips}</div>${numInp}</div>${extra}`,
     {hint, was: cfDur(k, X.o[k]), cls: off ? "off" : ""});
 }
 function cfAdvSummary(X) {
@@ -1011,11 +1014,9 @@ async function cfgAct(act, pid) {
 function cfgSelChange(t) {
   const pid = t.dataset.p, k = t.dataset.cfsel, p = D.projects.find(x => x.id === pid);
   if (!p?.cfg || !k || !canWrite(p.id)) return;
-  const E = cfgEdit(p);
+  const E = cfgEdit(p), val = t.dataset.v ?? t.value;
   E.err = E.field = null; CFMSG = null;
-  // 原生 <select> 变更时仍为 activeElement，先主动失焦避免 selecting() 拦截 render(false) 导致自定义输入框或保存条不立即展开
-  if (document.activeElement === t) t.blur?.();
-  if (t.value === "__custom__") {
+  if (val === "__custom__") {
     CF_CUSTOM.add(`${pid}:${k}`);
     render(false);
     const inp = document.querySelector?.(`#cfgsec input[data-cf="${CSS.escape ? CSS.escape(k) : k}"]`);
@@ -1023,7 +1024,7 @@ function cfgSelChange(t) {
     return;
   }
   CF_CUSTOM.delete(`${pid}:${k}`);
-  E.v[k] = t.value;
+  E.v[k] = val;
   render(false);
 }
 // 控件的输入只记进草稿（data-cf：字段名；g:N / gc:N 计划项的名字与颜色，md:N / mt:N / ml:N 里程碑的日期、时刻、名字，a:键 告警阈值，logon 日志静默的开关）。

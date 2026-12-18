@@ -300,10 +300,23 @@ function annFormSecHtml(st, canW, dis) {
       return `<button type="button" class="ann-lv-opt${on ? " on" : ""}" role="radio" aria-checked="${on}" data-ann-act="level" data-v="${k}"${dis}>${m.svg}<span>${lbl}</span></button>`;
     }).join("")}</div></div>`;
   const scopeOpts = announceScopeOptions(f.scope);
-  const scopeHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-scope"><span>可见范围</span><span class="sm mut">限定池/主机时仅对应可见成员与管理员可见</span></label>`
-    + `<select class="ain" id="ann-scope" data-annf="scope"${dis}>${scopeOpts.map(o =>
-      `<option value="${esc(o.value)}"${o.value === f.scope ? " selected" : ""}>${esc(o.label)}</option>`
-    ).join("")}</select></div>`;
+  const scopeCtl = scopeOpts.length <= 4
+    ? `<div class="ann-chips" id="ann-scope" role="radiogroup" aria-label="可见范围">${scopeOpts.map(o => {
+        const on = o.value === f.scope;
+        return `<button type="button" class="ann-chip${on ? " on" : ""}" role="radio" aria-checked="${on}" data-ann-act="scope" data-v="${esc(o.value)}"${dis}>${esc(o.label)}</button>`;
+      }).join("")}</div>`
+    : filterMenu({
+        key: "ann:scope",
+        id: "ann-scope",
+        value: f.scope,
+        active: true,
+        options: scopeOpts.map(o => ({value: o.value, label: o.label})),
+        open: popIs("menu:fm:ann:scope", ""),
+        ariaLabel: "可见范围",
+        cls: "fm-form",
+        attrs: dis.trim(),
+      });
+  const scopeHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>可见范围</span><span class="sm mut">限定池/主机时仅对应可见成员与管理员可见</span></div>${scopeCtl}</div>`;
   const titleHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-title"><span>标题（可选）</span><span class="sm mut num" id="ann-title-cnt">${(f.title || "").trim().length}/80</span></label>`
     + `<input class="ain" id="ann-title" type="text" data-annf="title" maxlength="80" value="${esc(f.title)}" placeholder="如 共享盘清理 / 计划维护预告（纯文本）" autocomplete="off"${dis}></div>`;
   const bodyHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-body"><span>正文（必填，纯文本）</span><span class="sm mut num" id="ann-body-cnt">${(f.body || "").trim().length}/500</span></label>`
@@ -552,6 +565,12 @@ async function announceAct(act, d = {}) {
     st.dirty = true;
     return render("keep");
   }
+  if (act === "scope") {
+    f.scope = d.v || "all";
+    f.advDirty = true;
+    st.dirty = true;
+    return render("keep");
+  }
   if (act === "startMode") {
     const v = d.v || "now";
     f.advDirty = true;
@@ -638,7 +657,9 @@ async function announceAct(act, d = {}) {
       st.err = err;
       render("keep");
       if (field !== "body") document.getElementById("ann-adv")?.setAttribute("open", "");
-      const selector = field === "durMode" ? '[data-ann-act="durMode"].on' : `[data-annf="${field}"]`;
+      const selector = field === "durMode" ? '[data-ann-act="durMode"].on'
+        : field === "scope" ? '[data-ann-act="scope"].on, #ann-scope'
+        : `[data-annf="${field}"]`;
       document.querySelector(selector)?.focus();
       return;
     }

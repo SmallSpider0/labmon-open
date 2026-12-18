@@ -911,19 +911,30 @@ function diskOwner(n, manage = true, opts = {}) {
   const isDefPub = d => pubSet.has(String(d).toLowerCase());
   const own = d => {
     if (!managing) return "";
-    const cur = K.owners_set?.[d];
+    const cur = K.owners_set?.[d] || "";
     const defLbl = isDefPub(d) ? "默认（公共）" : "按名字（缺省）";
-    const opts = [`<option value="">${defLbl}</option>`];
+    const opts = [{value: "", label: defLbl}];
     if (isDefPub(d) && !names.includes(d)) {
-      opts.push(`<option value="${esc(d)}"${cur === d ? " selected" : ""}>单独列出（${esc(d)}/）</option>`);
+      opts.push({value: d, label: `单独列出（${d}/）`});
     }
     if (cur && !names.includes(cur) && !(isDefPub(d) && cur === d)) {
-      opts.push(`<option value="${esc(cur)}" selected>${esc(cur)}</option>`);
+      opts.push({value: cur, label: cur});
     }
     for (const m of names) {
-      opts.push(`<option value="${esc(m)}"${cur === m ? " selected" : ""}>${esc(m)}</option>`);
+      opts.push({value: m, label: m});
     }
-    return `<select class="ain sm-sel" data-dkown="${esc(d)}" aria-label="${esc(d)}/ 归给谁">${opts.join("")}</select>`;
+    const fmKey = "dkown:" + d;
+    return filterMenu({
+      key: fmKey,
+      value: cur,
+      active: !!cur,
+      allLabel: defLbl,
+      options: opts,
+      open: popIs("menu:fm:" + fmKey, ""),
+      ariaLabel: `${d}/ 归给谁`,
+      cls: "fm-sm",
+      attrs: `data-dkown="${esc(d)}"`,
+    });
   };
   const hasUnits = Array.isArray(o.units);
   const dirBytes = d => {

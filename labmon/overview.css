@@ -752,6 +752,8 @@ tr.sch-child td:first-child { padding-left: 22px; }
 /* 轻量自绘单选筛选菜单（common.js filterMenu，#1162）：无原生 <select>、无绝对定位叠图标，选项 >8 自动带搜索 */
 .fmw { max-width: 100%; }
 .fm-btn { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; max-width: min(240px, 100%); padding: 4px 10px; border-radius: 8px; font-size: 12.5px; white-space: nowrap; }
+.fm-btn.fm-form { max-width: 100%; }
+.fm-btn.fm-sm { min-height: 28px; padding: 2px 8px; font-size: 12px; border-radius: 7px; }
 .fm-btn.on { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, var(--card)); color: var(--accent); font-weight: 600; }
 .fm-pre { color: var(--muted); font-weight: 400; flex: none; }
 .fm-btn.on .fm-pre { color: color-mix(in srgb, var(--accent) 76%, var(--muted)); }
@@ -1632,15 +1634,14 @@ svg text { font-size: 11px; fill: var(--muted); }
 .fr > .c { min-width: 0; }
 .fr.dirty { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 5%, transparent); }
 .fr.err { border-left-color: var(--bad); }
-.fr.off .chips, .fr.off .cf-sel, .fr.off .cf-own { opacity: .55; }
+.fr.off .chips, .fr.off .cf-chips, .fr.off .cf-own { opacity: .55; }
 .cf-was { font-size: 11.5px; margin-left: 6px; }
 .cf-msg { font-size: 11.5px; color: var(--muted); }
 .cf-msg:empty { display: none; }
 .cf-err { color: var(--bad); font-size: 12px; }
 .cf-ln { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .cf-own { display: inline-flex; align-items: center; gap: 5px; }
-.chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-.cf-sel { width: auto; min-width: 148px; min-height: 28px; padding: 2px 8px; font-size: 12.5px; }
+.chips, .cf-chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .cf-adv { margin-top: 10px; border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; background: color-mix(in srgb, var(--soft) 45%, var(--card)); }
 .cf-adv > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; cursor: pointer; font-size: 12.5px; }
 .cf-adv-sum { font-size: 11.5px; color: var(--muted); font-weight: 400; }
@@ -3036,7 +3037,8 @@ body.more-open { overflow: hidden; }
 .colab-slot-info { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
 .colab-slot-info b { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .colab-slot .prc-acts { flex-wrap: wrap; max-width: 100%; }
-.colab-adv-sec select.ain { max-width: 100%; min-width: 0; }
+.seg.form-seg.colab-pack-seg { flex-wrap: wrap; }
+.seg.form-seg.colab-pack-seg button { flex: 1 1 92px; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; padding: 5px 8px; font-size: 12.5px; }
 .colab-card-guard { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 4px 8px; border-radius: 6px; background: var(--soft); color: var(--muted); }
 .colab-guard-item b { color: var(--fg); font-weight: 600; }
 .colab-guard-item.is-ok, .colab-guard-item.is-ok b { color: var(--ok); }

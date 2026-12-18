@@ -343,10 +343,11 @@ module.exports = function registerAnnouncementChecks(ctx) {
     has(pane, "系统联动 · 计划维护", "系统横幅标明系统联动");
     ok(!pane.includes("data-id=\"maint:all:99\""), "系统横幅严禁提供编辑或撤下按钮");
 
-    // 作用域选择器仅含全员与既有可见池/主机，无自由输入框
-    has(pane, "<select class=\"ain\" id=\"ann-scope\" data-annf=\"scope\">", "作用域使用下拉选择器");
-    has(pane, "value=\"pool:pool\"", "包含既有算力池选项");
-    has(pane, "value=\"host:srv-a\"", "包含既有主机选项");
+    // 作用域选择器：≤4 项用紧凑单选胶囊一键切换，>4 项自动切换复用 filterMenu（#1384）
+    ok(!pane.includes('<select class="ain" id="ann-scope"'), "可见范围 ≤4 项时不得使用原生下拉框");
+    has(pane, 'id="ann-scope" role="radiogroup" aria-label="可见范围"', "≤4 项使用紧凑单选胶囊组");
+    has(pane, 'data-ann-act="scope" data-v="pool:pool"', "包含既有算力池胶囊");
+    has(pane, 'data-ann-act="scope" data-v="host:srv-a"', "包含既有主机胶囊");
 
     const drawer = () => el(O, "drwp").innerHTML;
     const advanced = () => drawer().match(/<details class="dfold pl-adv" id="ann-adv"[^>]*>[\s\S]*?<\/details>/)?.[0] || "";
@@ -354,9 +355,16 @@ module.exports = function registerAnnouncementChecks(ctx) {
     has(advanced(), "全员 · 立即生效 · 24 小时", "默认摘要按实际有效期显示");
     ok(!expanded() && pane.indexOf('id="ann-body"') < pane.indexOf('id="ann-submit"')
       && pane.indexOf('id="ann-submit"') < pane.indexOf(advanced()), "正文后可直接提交，默认收起高级选项");
-    for (const key of ["title", "scope", "dismissible", "link", "notify"]) {
+    for (const key of ["title", "dismissible", "link", "notify"]) {
       has(advanced(), `data-annf="${key}"`, "低频字段收进高级选项");
     }
+    has(advanced(), 'id="ann-scope"', "可见范围收进高级选项");
+    // 动态选项 >4 个时自动切换复用全站 filterMenu
+    run(O, 'D.hosts.push({id:"srv-b",label:"B机"},{id:"srv-c",label:"C机"}); render("keep")');
+    const manyPane = drawer();
+    ok(!manyPane.includes('<select class="ain" id="ann-scope"'), ">4 项时仍不得回退原生 select");
+    has(manyPane, 'id="ann-scope" class="btn fm-btn on fm-form" data-fmenu="ann:scope"', ">4 项自动切换复用 filterMenu");
+    run(O, 'D.hosts = D.hosts.filter(h => h.id === "srv-a"); render("keep")');
     const input = (annf, value) => fire(O, "input", {dataset: {annf}, type: "text", value});
     input("body", "即时公告");
     ok(!expanded() && !el(O, "ann-submit").disabled, "只填正文即可提交");

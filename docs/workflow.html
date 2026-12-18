@@ -368,7 +368,7 @@ html { scroll-behavior: smooth; }
   </ul>
   <ul class="prose" style="margin-top:12px">
     <li><b>兜底审查用全新的子 agent</b>，只给 PR 号与档位，不给实现者的结论，免得被带着走；先读 diff 和改动函数的调用点，不通读整个模块。发现影响清单缺一维，在审查评论里提，由实现者补进 <code>docs/interactions.md</code>。</li>
-    <li><b>页面二级操作：短的用按钮旁浮窗，长的用抽屉。</b>小菜单、短确认与短表单沿用同一浮窗组件，按钮写完整动作名，开合保持原布局；多行列表、多项选择用抽屉。确认里的风险按“结论 → 要勾的 → 折叠细节”分层。验收覆盖键盘、焦点、桌面定位和窄屏贴底。</li>
+    <li><b>页面二级操作：短的用按钮旁浮窗，长的用抽屉，少选项不用下拉框。</b>小菜单、短确认与短表单沿用同一浮窗组件，按钮写完整动作名，开合保持原布局；多行列表、多项选择用抽屉；2–5 个固定互斥选项一律用分段开关或紧凑胶囊，动态长列表复用自绘 <code>filterMenu</code>。确认里的风险按“结论 → 要勾的 → 折叠细节”分层。验收覆盖键盘、焦点、桌面定位和窄屏贴底。</li>
     <li><b>页面验收。</b>编码代理严禁拉起本机 Chrome、Chromium、Safari、Playwright 或任何无头浏览器。无内置浏览器的环境只跑 <code>tests/run.py tests/test_pages.py</code> 的 Node DOM 桩和静态检查。视觉验收由总控通过客户端内置浏览器（或内置浏览器子代理）或安排人工完成。检查桌面宽屏、375 像素窄屏与控制台。使用内置浏览器完成视觉验收后，须立即停掉预览服务并关闭本任务的标签及对应的内置浏览器会话（如终止已完工的 <code>browser</code> 子代理），严禁让闲置标签或会话长期堆积，失败或中断也同样清理；在结果中确认清理状态，有残留就在交接里说明。<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/dev-workflow.md#怎么测与离线预览">完整规则</a>，预览步骤见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/tests/pages/README.md">tests/pages/README.md</a>。</li>
     <li><b>验收写入隔离，测试项目用完直接删除。</b>默认用临时 <code>LABMON_STATE</code>、测试主机清单、测试看板和日志。
       获准的真机验收另用独立测试登记、清单、状态、日志与用量，先核与生产 worker 在设备上互斥，且测试记录不会进生产历史。不能隔离时，生产只做获准的只读核验，写入在隔离环境测。

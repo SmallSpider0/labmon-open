@@ -90,9 +90,18 @@ module.exports = function register(ctx) {
     has(page(C, "#/pool/shared"), 'data-drw="#/pool/shared/new"');
     const add = await open("#/pool/shared/new");
     clean(add, "添加共享主机"); has(add, "当前同步自 主池"); has(add, "全员开放");
+    ok(!add.includes("<select"), "≤4 个共有池/独立主机时不得使用原生 <select>");
+    has(add, 'data-extseg="weight_pool" data-val="east"', "共有池 ≤4 时使用紧凑单选胶囊");
+    has(add, 'data-extseg="shared_host" data-val="node"', "独立主机 ≤4 时使用紧凑单选胶囊");
     ok(run(C, 'EXT.choices.map(h => h.id).join() === "node"'));
     ok(!/data-extf="ssh"|data-ext="delgo"/.test(add));
-    run(C, 'extInput({dataset:{extf:"weight_pool"}, value:"east"}, "change"); extSegAct("user_scope", "pick"); extInput({dataset:{extf:"ext_mem", v:"alice"}, checked:true}, "change")');
+    // >4 个共有池时自动切换复用 filterMenu
+    run(C, 'D.pool.pools.push({id:"p3",label:"池3"},{id:"p4",label:"池4"},{id:"p5",label:"池5"}); render(false)');
+    const addMany = el(C, "drwp").innerHTML;
+    ok(!addMany.includes("<select"), ">4 个共有池时仍不得回退原生 <select>");
+    has(addMany, 'data-fmenu="ext:weight_pool"', ">4 个共有池时自动切换复用 filterMenu");
+    run(C, 'D.pool.pools = D.pool.pools.slice(0, 2); render(false)');
+    run(C, 'extSegAct("weight_pool", "east"); extSegAct("user_scope", "pick"); extInput({dataset:{extf:"ext_mem", v:"alice"}, checked:true}, "change")');
     await run(C, 'extAct("save")');
     ok(JSON.stringify(calls[0]) === '["api/hosts/external/node",{"users":["alice"],"weight_pool":"east"}]', JSON.stringify(calls));
     node.users = ["alice"]; node.weight_pool = "pool"; node.member_weights = {alice: 2};
@@ -146,7 +155,7 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 10));
     const html = el(C, "drwp").innerHTML;
     has(html, "恢复均分");
-    ok(!html.includes('data-extf="weight_pool"'));
+    ok(!html.includes('data-extseg="weight_pool"') && !html.includes('data-fmenu="ext:weight_pool"'));
     await run(C, 'extAct("pwreset")');
     await run(C, 'extAct("save")');
     ok(JSON.stringify(saved) === '{"users":["*"],"weight_pool":null,"member_weights":{}}');
@@ -223,12 +232,15 @@ module.exports = function register(ctx) {
     for (const u of ["weights/llama-8b", "datasets/imagenet", "envs/pt24", "labmon/hosts"]) {
       has(pdClosed, u.replace("/", "/<wbr>"), "公共抽屉应列出子目录 " + u);
     }
-    run(C, "FDK.manage = true; render(false)");
+    run(C, 'FDK.manage = true; POP = {k: "menu:fm:dkown:weights", id: ""}; render(false)');
     const pd = el(C, "drwp").innerHTML;
     clean(pd, "#912 公共抽屉（展开管理态）");
-    has(pd, 'data-dkown="weights"', "公共抽屉展开管理后应为 weights 提供归属调整下拉框");
-    has(pd, '<option value="">默认（公共）</option>', "默认公共目录缺省选项应标明默认（公共）");
-    has(pd, '<option value="weights">单独列出（weights/）</option>', "默认公共目录应提供单独拆出选项");
+    ok(!pd.includes("<select"), "共享盘目录归属统一复用 filterMenu，不得使用原生 <select>");
+    has(pd, 'data-dkown="weights"', "公共抽屉展开管理后应为 weights 提供归属调整菜单");
+    has(pd, 'data-fmopt="dkown:weights" data-fmval=""', "默认公共目录缺省选项应存在");
+    has(pd, ">默认（公共）<", "默认公共目录缺省选项应标明默认（公共）");
+    has(pd, 'data-fmopt="dkown:weights" data-fmval="weights"', "默认公共目录应提供单独拆出选项");
+    has(pd, ">单独列出（weights/）<", "默认公共目录应显示单独列出文案");
     // 回归 #912 预审 F1：前端不硬编码 DEFAULT_PUBLIC_DIRS，严格消费后端 K.public_dirs
     const S1 = JSON.parse(JSON.stringify(OV));
     S1.disk.public_dirs = ["custom_pub"];
@@ -236,11 +248,18 @@ module.exports = function register(ctx) {
     S1.disk.owners_set = {weights: "LEGACY_GROUP"};
     const C1 = ovCtx(S1, RR);
     drw(C1, "#/people/%E5%85%AC%E5%85%B1");
-    run(C1, "FDK.manage = true; render(false)");
+    run(C1, 'FDK.manage = true; POP = {k: "menu:fm:dkown:custom_pub", id: ""}; render(false)');
     const pd1 = el(C1, "drwp").innerHTML;
     clean(pd1, "#912 公共抽屉自定义 public_dirs 与覆盖态");
-    has(pd1, 'data-dkown="custom_pub" aria-label="custom_pub/ 归给谁"><option value="">默认（公共）</option><option value="custom_pub">单独列出（custom_pub/）</option>', "仅后端 K.public_dirs 中的目录显示默认（公共）与单独列出");
-    has(pd1, 'data-dkown="weights" aria-label="weights/ 归给谁"><option value="">按名字（缺省）</option>', "不在 K.public_dirs 中的 weights 不得被前端硬编码误判为默认公共目录");
+    has(pd1, 'data-fmenu="dkown:custom_pub" aria-haspopup="listbox" aria-expanded="true" aria-controls="fm-dkown_custom_pub-panel" aria-label="custom_pub/ 归给谁" data-dkown="custom_pub"', "custom_pub 使用 filterMenu");
+    has(pd1, 'data-fmopt="dkown:custom_pub" data-fmval=""', "仅后端 K.public_dirs 中的目录显示默认（公共）");
+    has(pd1, ">默认（公共）<", "仅后端 K.public_dirs 中的目录显示默认（公共）文案");
+    has(pd1, 'data-fmopt="dkown:custom_pub" data-fmval="custom_pub"', "仅后端 K.public_dirs 中的目录显示单独列出");
+    has(pd1, ">单独列出（custom_pub/）<", "仅后端 K.public_dirs 中的目录显示单独列出文案");
+    run(C1, 'POP = {k: "menu:fm:dkown:weights", id: ""}; render(false)');
+    const pd1w = el(C1, "drwp").innerHTML;
+    has(pd1w, 'data-fmopt="dkown:weights" data-fmval=""', "不在 K.public_dirs 中的 weights 缺省项存在");
+    has(pd1w, ">按名字（缺省）<", "不在 K.public_dirs 中的 weights 不得被前端硬编码误判为默认公共目录");
     // 回归 #912 预审 F3：抽屉右上角目录副文案统一复用 diskDirName，遇到根目录 "." 显示「根目录文件」而非 "./"
     has(pd1, "根目录文件", "抽屉目录副文案应将 . 渲染为根目录文件");
     ok(!pd1.includes("./"), "抽屉目录副文案不应裸露 ./");
@@ -249,9 +268,10 @@ module.exports = function register(ctx) {
     S2.disk.owners_set = {weights: "LEGACY_GROUP"};
     const C2 = ovCtx(S2, RR);
     drw(C2, "#/people/%E5%85%AC%E5%85%B1");
-    run(C2, "FDK.manage = true; render(false)");
+    run(C2, 'FDK.manage = true; POP = {k: "menu:fm:dkown:weights", id: ""}; render(false)');
     const pd2 = el(C2, "drwp").innerHTML;
-    has(pd2, '<option value="weights">单独列出（weights/）</option><option value="LEGACY_GROUP" selected>LEGACY_GROUP</option>', "默认公共目录被覆写为非名单名时应同时保留单独列出与已选覆盖项");
+    has(pd2, 'data-fmopt="dkown:weights" data-fmval="weights"', "默认公共目录被覆写为非名单名时仍保留单独列出选项");
+    has(pd2, 'aria-selected="true" data-fmopt="dkown:weights" data-fmval="LEGACY_GROUP"', "默认公共目录被覆写为非名单名时保留已选覆盖项");
     // 自定义 worker_home 目录名与 XSS 防护验证
     const SX = JSON.parse(JSON.stringify(OV));
     SX.disk.public_dirs = ["datasets", "envs", "labmon", "weights", BAD];
