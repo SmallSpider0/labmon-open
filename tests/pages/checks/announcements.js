@@ -81,6 +81,11 @@ module.exports = function registerAnnouncementChecks(ctx) {
     ok(!top1.includes("data-ann-toggle"), "仅 1 条时不应渲染展开按钮");
     has(top1, "data-ann-dismiss=\"a-info\"", "手工可关 info 应有关闭按钮");
     ok(!top1.includes("至 —"), "ends_at 为空时不显示占位横杠");
+    snap1.announcements = [{...snap1.announcements[0], source: "maint", level: "warn", title: "看板计划维护",
+      body: "宿主机维护重启中", link: "", dismissible: false}];
+    const autoTop = el(accCtx(snap1, USER_ME), "top").innerHTML;
+    has(autoTop, "宿主机维护重启中", "展示自动维护公告");
+    ok(!autoTop.includes("ann-time"), "自动维护不显示截止时刻");
 
     const snap4 = clone(OV);
     snap4.announcements = [

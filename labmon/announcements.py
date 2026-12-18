@@ -194,7 +194,7 @@ def cache_sig() -> tuple:
     sig = state.file_sig(_path())
     active = tuple(r["id"] for r in _manual() if _active(r, now)) if sig else ()
     pauses = state.snapshot().get("target_pause") or {}
-    return sig, active, maint.until(now), tuple(k for k, r in pauses.items() if _paused(r, now))
+    return sig, active, maint.active(now), tuple(k for k, r in pauses.items() if _paused(r, now))
 
 
 def _paused(rule: dict, now: float) -> bool:
@@ -222,8 +222,14 @@ def announcements_view(who: users.Ident, now: float, *, overview_data: dict | No
             if not admin:
                 item.pop("by", None)
             active.append(item)
-    if end := maint.until(now):
-        active.append(_system("maint", "all", "看板计划维护", "维护期间看板可能短暂不可用。", end))
+    if current := maint.active(now):
+        automatic = current.by == "hostmaint"
+        body = "宿主机维护重启中，预计几分钟内恢复，完成后自动解除。" if automatic else "维护期间看板可能短暂不可用。"
+        notice = _system("maint", "all", "看板计划维护", body, None if automatic else current.until)
+        if automatic:
+            # 命令行按公告 ID 去重，每次重启都要能提醒。
+            notice["id"] = f"maint:all:hostmaint:{current.started}"
+        active.append(notice)
     for target, rule in (view.get("target_pause") or {}).items():
         scope = _scope(target)
         if _paused(rule, now) and _visible(scope, who, view):

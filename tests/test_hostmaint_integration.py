@@ -291,7 +291,7 @@ members = ["alice"]
         for _ in range(3):
             e = self.tick()
         self.assertEqual(e["state"], "watchdog_wait")
-        self.assertEqual(serve.health(self.hs.now())["maint_until"], round(self.hs.now() + 7200))
+        self.assertEqual(serve.health(self.hs.now())["maint_until"], round(self.hs.now() + HM.DASHBOARD_MAINT_S))
         maint.start(self.hs.now() + 8000, "管理员", self.hs.now())
         HM.cancel("a", by="boss")
         self.tick()

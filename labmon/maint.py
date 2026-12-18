@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 
 from . import util
 from .worker.osutil import file_lock
@@ -25,11 +26,28 @@ def _file() -> Path:
     return state_dir() / "maint.json"
 
 
-def until(t: float | None = None) -> float | None:
-    """计划维护到何时；不在维护（没开、已到期、文件坏了）为 None。"""
+class Maintenance(NamedTuple):
+    until: float
+    by: str
+    started: float | None
+
+
+def active(t: float | None = None) -> Maintenance | None:
+    """返回生效中的计划维护，未开、到期或记录损坏时返回 None。"""
     t = util.now() if t is None else t
-    u = (load_json(_file(), {}) or {}).get("until")
-    return float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) and u > t else None
+    record = load_json(_file(), {})
+    if not isinstance(record, dict):
+        return None
+    u = record.get("until")
+    if isinstance(u, (int, float)) and not isinstance(u, bool) and u > t:
+        return Maintenance(float(u), record.get("by", ""), record.get("t"))
+    return None
+
+
+def until(t: float | None = None) -> float | None:
+    """计划维护到何时；不在维护时为 None。"""
+    current = active(t)
+    return current.until if current else None
 
 
 def start(end: float, by: str, t: float | None = None, *, owner: str | None = None) -> str:

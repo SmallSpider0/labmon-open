@@ -84,11 +84,22 @@ class AnnouncementsTest(SmallTest):
         self.assertEqual(row["source"], "maint")
         self.assertFalse(row["dismissible"])
         self.assertNotIn("boss", json.dumps(row))
+        self.assertEqual((row["title"], row["body"], row["ends_at"]),
+                         ("看板计划维护", "维护期间看板可能短暂不可用。", self.now+60))
         maint.stop("boss")
         self.assertFalse(active())
+        maint.start(self.now+60, "hostmaint", owner="a")
+        row = active()[0]
+        self.assertEqual((row["source"], row["title"]), ("maint", "看板计划维护"))
+        self.assertEqual(row["body"], "宿主机维护重启中，预计几分钟内恢复，完成后自动解除。")
+        self.assertIsNone(row["ends_at"])
+        self.assertEqual(maint.until(), self.now+60)
         maint.start(self.now+60, "boss")
+        self.assertEqual(active()[0]["ends_at"], self.now+60)
         self.clock.advance(40)
         self.assertFalse(active())
+        maint.start(self.now+120, "hostmaint", owner="b")
+        self.assertNotEqual(active()[0]["id"], row["id"])
 
     def test_scopes_pause_and_push(self):
         fixtures.touch_changed(config.hosts_file(), "".join(
