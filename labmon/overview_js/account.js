@@ -1293,10 +1293,20 @@ function computeHostHwSummary(h) {
     const memG = Math.round(Math.max(...gs.map(g => Number(g?.total || 0))) / 1024);
     return model ? `${model}${memG > 0 ? `（${memG}G）` : ""}` : `${gs.length} 张 GPU${memG > 0 ? `（${memG}G）` : ""}`;
   }
-  const cpus = Number(info?.cpus || h.cpus || 0);
-  const ramG = Number(info?.mem_total || h.ram_gb || 0);
+  const posNum = (...vs) => {
+    for (const v of vs) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  };
+  const cpus = posNum(info?.cpu_quota, info?.nproc, info?.cpus, h.cpu_quota, h.cpus);
+  const ramG = posNum(info?.mem?.limit, info?.mem_total, h.mem_quota_gb, h.ram_gb);
   const bits = [];
-  if (cpus > 0) bits.push(`${cpus} 核 CPU`);
+  if (cpus > 0) {
+    const cpuTxt = Number.isInteger(cpus) ? String(cpus) : String(Math.round(cpus * 10) / 10);
+    bits.push(`${cpuTxt} 核 CPU`);
+  }
   if (ramG > 0) bits.push(`${Math.round(ramG)}G 内存`);
   return bits.join(" · ");
 }

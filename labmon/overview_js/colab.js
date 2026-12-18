@@ -2946,6 +2946,23 @@ const COLAB_POOL_DEFAULTS = {
 };
 
 /**
+ * 判定 Colab 池本机供给端是否当前在线或曾成功接通过（唯一实现）：
+ * 仅认真实在线、历史心跳、已上报 guard_version 或云盘体检时间戳，
+ * 不将「仅签发令牌（configured=true）但从未上线」误判为已接通。
+ * @param {any} p
+ */
+function colabProviderEverConnected(p) {
+  if (!p || typeof p !== "object") return false;
+  const pi = p.provider_info || p.provider || null;
+  if (p.provider_online === true || pi?.online === true) return true;
+  if (pi && typeof pi.last_seen === "number" && Number.isFinite(pi.last_seen) && pi.last_seen > 0) return true;
+  if (pi && typeof pi.guard_version === "number" && Number.isFinite(pi.guard_version)) return true;
+  if (Number(pi?.drive_checked_at || 0) > 0) return true;
+  if (pi) return false;
+  return Number(p.drive_checked_at || 0) > 0;
+}
+
+/**
  * 判定 Colab 池是否属于「已激活/可用算力」（唯一实现，供首页首屏联动与 #/colab 空壳分流共用）：
  * 区分后端为新账号默认预建的未激活空壳个人池，与真实可用/已配置/已加入的共享池。
  * @param {any} p
@@ -2998,9 +3015,8 @@ function colabPoolIsUsable(p) {
   );
   const hasInvites = Number(p.pending_invites_count || 0) > 0;
   return !!(
-    p.provider_online
+    colabProviderEverConnected(p)
     || pi?.configured
-    || pi?.last_seen != null
     || Number(p.active_leases || 0) > 0
     || Number(p.warm_cards_count || 0) > 0
     || (Array.isArray(p.manual_online) && p.manual_online.length > 0)
@@ -3191,7 +3207,8 @@ function colabOwnerSteps(pid, p, opts = {}) {
   const liveEntries = opts.liveEntries || [];
   const ds = p ? colabDriveSetupMeta(p) : {known: false, ready: false, syncProtocol: null, autoSyncReady: false, label: ""};
   const step1Ok = isEmptyGuide ? !!p : !p?._legacy_fallback;
-  const step2Ok = !isEmptyGuide && !!p?.provider_online;
+  const step2Online = !isEmptyGuide && !!p?.provider_online;
+  const step2Ok = !isEmptyGuide && colabProviderEverConnected(p);
   const step3Ok = !isEmptyGuide && (ds.known ? (ds.autoSyncReady || (ds.ready && ds.syncProtocol !== 1)) : step2Ok);
   const step4Ok = !isEmptyGuide && colabPoolHasActivity(p, liveEntries);
 
@@ -3250,9 +3267,14 @@ function colabOwnerSteps(pid, p, opts = {}) {
         ? (pushNeed ? `<a class="btn mini-btn" href="#/me/push">配手机推送</a>` : "")
         : `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">邀请队友</button>`);
 
+  const s2Desc = step2Ok
+    ? (step2Online
+        ? "本机供给端已在线，有任务时自动开卡并防休眠。"
+        : "本机供给端已配置，当前短暂离线或正在重连，恢复后自动继续。")
+    : "复制提示词发给 AI，自动完成安装、Google 登录与常驻守护（Google 凭据只留本机）。";
   const steps = [
     {n: 1, ok: step1Ok, title: "启用个人 Colab 池", desc: s1Desc, acts: "", extra: "", badge: null},
-    {n: 2, ok: step2Ok, title: "接通本机供给端", desc: step2Ok ? "本机供给端已在线，有任务时自动开卡并防休眠。" : "复制提示词发给 AI，自动完成安装、Google 登录与常驻守护（Google 凭据只留本机）。", acts: s2Acts, extra: s2Extra, badge: null},
+    {n: 2, ok: step2Ok, title: "接通本机供给端", desc: s2Desc, acts: s2Acts, extra: s2Extra, badge: null},
     {n: 3, ok: step3Ok, locked: s3Locked, title: "云盘共享与自动同步就绪", desc: esc(s3Desc), acts: s3Acts, extra: s3Extra, badge: s3Badge},
     {n: 4, ok: step4Ok, locked: s4Locked, title: "跑第一条实验或邀队友", desc: esc(s4Desc), acts: s4Acts, extra: "", badge: null},
   ];

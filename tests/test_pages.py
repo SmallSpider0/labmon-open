@@ -1294,6 +1294,37 @@ pool = "pool-pub"
         self.assertIn("还有 1 条 ▾", dom["usrTop"])
         self.assertIn("电力检修", dom["pjApp"])
 
+    def test_cpu_shared_host_hw_summary_upstream(self):
+        """#1397 上游集成断言：真实 worker.measure.host_info([], data_root) 经 overview._host_entry 喂给前端 computeHostHwSummary。"""
+        from labmon import overview as O
+        from labmon.worker import measure as WM
+        from tests.pages import snapshots as SN
+        info_real = WM.host_info([], str(self.root))
+        info_quota = {**info_real, "gpus": [], "cpu_quota": 6, "nproc": 16, "mem": {"limit": 32.0, "used": 4.0}}
+        info_nproc = {**info_real, "gpus": [], "cpu_quota": None, "nproc": 12, "mem": {"limit": 48.2, "used": 8.0}}
+        hcfg = {"id": "cpu-srv", "label": "纯 CPU 共享机", "ssh": "u@198.51.100.77"}
+        e_real = O._host_entry(hcfg, {"status": {"t": SN.NOW, "info": info_real, "running": [], "waiting": []}}, None, False, None, self.root, SN.NOW)
+        e_quota = O._host_entry(hcfg, {"status": {"t": SN.NOW, "info": info_quota, "running": [], "waiting": []}}, None, False, None, self.root, SN.NOW)
+        e_nproc = O._host_entry(hcfg, {"status": {"t": SN.NOW, "info": info_nproc, "running": [], "waiting": []}}, None, False, None, self.root, SN.NOW)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const ovSrc=fs.readFileSync(p.ovJs,'utf8');\n"
+            "const C=mkCtx(ovSrc, p.ov, {hash:'#/', filename:'overview.js'});\n"
+            "console.log(JSON.stringify({\n"
+            "  real: run(C, `computeHostHwSummary(${JSON.stringify(p.eReal)})`),\n"
+            "  quota: run(C, `computeHostHwSummary(${JSON.stringify(p.eQuota)})`),\n"
+            "  nproc: run(C, `computeHostHwSummary(${JSON.stringify(p.eNproc)})`),\n"
+            "}));\n"
+        )
+        r = self._run_node(js, {"ovJs": str(self.render_dir / "overview.js"), "ov": SN.overview(),
+                                "eReal": e_real, "eQuota": e_quota, "eNproc": e_nproc})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout.strip())
+        self.assertIn("核 CPU", res["real"])
+        self.assertEqual(res["quota"], "6 核 CPU · 32G 内存")
+        self.assertEqual(res["nproc"], "12 核 CPU · 48G 内存")
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)

@@ -244,6 +244,7 @@ declare global {
   };
   function colabInvitationCount(): number;
   function colabInvitationsList(): any[];
+  function colabProviderEverConnected(p: any): boolean;
   function colabPoolIsUsable(p: any): boolean;
   function colabIsUnactivatedShell(p: any, liveEntries?: any[]): boolean;
   function colabClearSensitive(): void;

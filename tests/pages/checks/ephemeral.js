@@ -4891,4 +4891,75 @@ module.exports = function register(ctx) {
     const staleBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hStale);
     ok(staleBarM && Math.abs(Number(staleBarM[1]) - 30) < 0.3, `总占用条宽应缩放对齐 30%，实际：${staleBarM && staleBarM[1]}`);
   });
+
+  t("overview", "#1398 已配置 Colab 池短暂离线或自动升级时不重弹「② 首次安装引导卡」且不误锁步骤 ③", () => {
+    const snap = structuredClone(J("overview_colab.json"));
+    const now = snap.generated || 1700000000;
+    const bossMe = {name: "boss", role: "admin", role_name: "管理员", account: true, admin: true, write: true, ops: true, entry: "lan", entry_name: "内网", own: ["proj-a"], hosts: [], scopes: ["read", "project", "admin"]};
+    const basePool = {
+      ...structuredClone(snap.colab_pools[0]),
+      pool_id: "colab:boss", owner: "boss", is_owner: true,
+      provider_online: false, provider_status: "offline", provider_frozen: false, lease_frozen: false,
+      supply_alert: null, rescue_count: 0,
+      drive_share_protocol: 1, drive_share_ready: true, drive_scope_level: "full", drive_setup_code: "ready",
+      sync_protocol: 1, drive_sync_ready: true, drive_checked_at: now - 60,
+      provider_info: {
+        online: false, reconciled: false, configured: true, last_seen: now - 25,
+        guard_version: 1, sessions_complete: true,
+        drive_share_protocol: 1, drive_share_ready: true, drive_scope_level: "full", drive_setup_code: "ready",
+        sync_protocol: 1, drive_sync_ready: true, drive_checked_at: now - 60,
+      },
+    };
+    const C = mkCtx(ovSrc, {...structuredClone(snap), colab_pools: [basePool]}, {hash: "#/colab", filename: "overview.js", me: bossMe});
+    C.RR = RR;
+
+    // 1. 已配置且 4 步均完成的池在短暂离线/升级窗口内：step2 保持完成、allDone=true、不重弹首次安装引导卡
+    ok(run(C, "colabProviderEverConnected(D.colab_pools[0])") === true, "曾成功连入（last_seen > 0）的池短暂离线时 colabProviderEverConnected 须为 true");
+    const hBriefOff = page(C, "#/colab");
+    clean(hBriefOff, "#1398 已配置池短暂离线");
+    ok(!hBriefOff.includes('data-colab-onboard="colab:boss"'), "已配置就绪池短暂离线时不得重弹池主上手引导卡");
+    ok(!hBriefOff.includes("复制给 AI 自动接入"), "已配置就绪池短暂离线时不得重弹首次安装按钮");
+
+    // 2. 已配置但步骤 ③（云盘全自动同步）尚未完成的池短暂离线：step2 仍打勾且提示正在重连，不锁死步骤 ③
+    const partialOff = {
+      ...structuredClone(basePool),
+      drive_scope_level: "app_only", drive_sync_ready: false,
+      provider_info: {...basePool.provider_info, drive_scope_level: "app_only", drive_sync_ready: false},
+    };
+    const stepMeta = run(C, `colabOwnerSteps("colab:boss", ${JSON.stringify(partialOff)}, {liveEntries: [], isEmptyGuide: false})`);
+    ok(stepMeta.steps[1].ok === true, "已配置池短暂离线时步骤 ② 应保持已完成");
+    ok(!stepMeta.steps[1].acts, "已配置池短暂离线时步骤 ② 不应展示首次安装按钮");
+    has(stepMeta.steps[1].desc, "短暂离线或正在重连", "已配置池短暂离线时步骤 ② 描述应准确提示短暂离线而非误称在线");
+    ok(stepMeta.steps[2].locked === false, "已配置池短暂离线时步骤 ③ 不应被误锁退回首次引导态");
+    has(stepMeta.steps[2].acts, "复制给 AI 自动处理", "步骤 ③ 应保留云盘同步处理入口");
+
+    // 3. 仅签发供给端令牌（configured=true）但从未上线（online=false, last_seen=null）：不得提前跳过步骤 ②，须继续展示首次安装引导
+    const tokenOnlyPool = {
+      ...structuredClone(basePool),
+      drive_share_protocol: 0, drive_share_ready: false, drive_scope_level: "none", drive_setup_code: "setup_required",
+      drive_sync_ready: false, drive_checked_at: 0,
+      provider_info: {online: false, reconciled: false, configured: true, last_seen: null, guard_version: null, drive_checked_at: 0, drive_share_protocol: 0},
+    };
+    ok(run(C, `colabProviderEverConnected(${JSON.stringify(tokenOnlyPool)})`) === false, "仅发令牌但从未上线的池 colabProviderEverConnected 须为 false");
+    ok(run(C, `colabPoolIsUsable(${JSON.stringify(tokenOnlyPool)})`) === true, "仅发令牌的池仍保持非空壳可用池以承载引导卡");
+    const tokenOnlySteps = run(C, `colabOwnerSteps("colab:boss", ${JSON.stringify(tokenOnlyPool)}, {liveEntries: [], isEmptyGuide: false})`);
+    ok(tokenOnlySteps.steps[1].ok === false, "仅发令牌但从未上线的池步骤 ② 须保持未完成");
+    has(tokenOnlySteps.steps[1].acts, "复制给 AI 自动接入", "仅发令牌但从未上线的池须继续展示首次安装引导按钮");
+    const CTokenOnly = mkCtx(ovSrc, {...structuredClone(snap), colab_pools: [tokenOnlyPool]}, {hash: "#/colab", filename: "overview.js", me: bossMe});
+    CTokenOnly.RR = RR;
+    const hTokenOnly = page(CTokenOnly, "#/colab");
+    has(hTokenOnly, 'data-colab-onboard="colab:boss"', "仅发令牌未上线时整页须展示池主上手引导卡");
+    has(hTokenOnly, "复制给 AI 自动接入", "仅发令牌未上线时整页须展示步骤 ② 首次安装按钮");
+
+    // 4. 从未接通过的新池或已撤销令牌的池：继续展示完整「② 接通本机供给端」首次安装引导
+    const freshPool = {
+      ...structuredClone(tokenOnlyPool),
+      provider_info: {online: false, reconciled: false, configured: false, last_seen: null, guard_version: null, drive_checked_at: 0, drive_share_protocol: 0},
+    };
+    ok(run(C, `colabProviderEverConnected(${JSON.stringify(freshPool)})`) === false, "从未接入或已撤销令牌的池 colabProviderEverConnected 须为 false");
+    const freshSteps = run(C, `colabOwnerSteps("colab:boss", ${JSON.stringify(freshPool)}, {liveEntries: [], isEmptyGuide: false})`);
+    ok(freshSteps.steps[1].ok === false, "从未接入的新池步骤 ② 须保持未完成");
+    has(freshSteps.steps[1].acts, "复制给 AI 自动接入", "从未接入的新池须继续展示首次安装引导按钮");
+    ok(freshSteps.steps[2].locked === true, "从未接入的新池步骤 ③ 须保持待接通锁定态");
+  });
 };
