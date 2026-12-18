@@ -3533,6 +3533,7 @@ body.mini .sfoot .account-row > a { flex: none; }
 .ann-urgent .ann-link { color: var(--bad); }
 .ann-time { font-size: 11.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ann-acts { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; flex: none; }
+.ann-acts:empty { display: none; }
 .ann-btn { border: 1px solid color-mix(in srgb, var(--fg) 16%, var(--line)); border-radius: 6px; background: var(--card); color: var(--fg);
            font: inherit; font-size: 11.5px; font-weight: 550; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
 .ann-btn:hover { background: var(--soft); }
@@ -3583,4 +3584,13 @@ body.mini .sfoot .account-row > a { flex: none; }
 @media (max-width: 860px) {
   .ann-bar { padding: 5px 8px; font-size: 12px; gap: 4px 6px; }
   .ann-dt .ain { font-size: 15px; min-height: 34px; }
+}
+@media (max-width: 640px) {
+  .ann-bar { padding: 6px 8px; gap: 5px; font-size: 12px; }
+  .ann-bar .ann-lv { font-size: 11px; padding: 1px 6px 1px 4px; gap: 3px; }
+  .ann-bar .ann-tag { font-size: 10.5px; padding: 1px 5px; max-width: 116px; overflow: hidden; text-overflow: ellipsis; }
+  .ann-bar .ann-acts { gap: 4px; }
+  .ann-bar .ann-btn { font-size: 11px; padding: 1px 6px; line-height: 1.4; }
+  .ann-bar .ann-x { width: 20px; height: 20px; font-size: 11.5px; }
+  .ann-bar .ann-main { order: 10; flex: 1 0 100%; line-height: 1.45; }
 }
