@@ -5,6 +5,8 @@
 const COLAB_SER = {};          // key: `${pid}:${range}` -> {data, busy, err, at}
 /** @type {Record<string, {tab: string, range: string, focus: string | null}>} */
 const COLAB_HIST_UI = {};      // pid -> {tab, range, focus}
+/** @type {Record<string, "live" | "history">} */
+const COLAB_RACKS_TAB = {};    // pid -> 实例折叠区当前视图（"live" | "history"）
 /** @type {string | null} */
 let CMSG = null;
 /** @type {any} */
@@ -243,6 +245,7 @@ function colabClearSensitive() {
   if (typeof CGRAB !== "undefined" && CGRAB) colabGrabLeave();
   for (const k of Object.keys(COLAB_SER)) delete COLAB_SER[k];
   for (const k of Object.keys(COLAB_HIST_UI)) delete COLAB_HIST_UI[k];
+  for (const k of Object.keys(COLAB_RACKS_TAB)) delete COLAB_RACKS_TAB[k];
   if (POP && (POP.k === "colab-inv-accept" || POP.k === "colab")) popClose();
 }
 
@@ -256,6 +259,7 @@ function colabClearPoolCache(pid) {
     if (key.slice(0, key.lastIndexOf(":")) === pid) delete COLAB_SER[key];
   }
   delete COLAB_HIST_UI[pid];
+  delete COLAB_RACKS_TAB[pid];
 }
 
 /** 读取 `/overview.json` 快照中的待接受邀请数（未提供时返回 null）。 */
@@ -1747,6 +1751,7 @@ function colabPruneAccess() {
   for (const pid of Object.keys(COLAB_HIST_UI)) {
     if (colabPoolVisible(pid)) continue;
     delete COLAB_HIST_UI[pid];
+  delete COLAB_RACKS_TAB[pid];
     for (const key of Object.keys(PHKG)) if (key.startsWith(`ch:${pid}:`)) delete PHKG[key];
   }
 }
@@ -2302,7 +2307,122 @@ function colabRackSlots(p, hid, slots) {
 }
 
 /**
- * Colab 池底部第 2 块：复用 .pool-racks-fold + .pracks 机架卡展示在线实例与可收编手工会话。
+ * 筛选属于该 Colab 池的近期已结束临时实例（复用 D.ephemeral_ended，后端已按项目与池成员权限投影）。
+ * @param {any} p
+ * @returns {any[]}
+ */
+function colabPoolEndedEntries(p) {
+  const pid = String(p?.pool_id || "");
+  if (!pid) return [];
+  /** @type {any[]} */
+  const out = [];
+  const seen = new Set();
+  for (const e of /** @type {any[]} */ (D.ephemeral_ended || [])) {
+    if (!e || typeof e !== "object" || !e.id) continue;
+    const boundPool = e.colab_pool || e.personal_pool || "";
+    const matchPool = boundPool === pid || (!!p._legacy_fallback && !boundPool && (e.kind === "colab" || !e.kind));
+    if (!matchPool) continue;
+    const key = `${e.id}:${e.instance_id || ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(e);
+  }
+  out.sort((a, b) => Number(b.down_at || b.started_at || 0) - Number(a.down_at || a.started_at || 0));
+  return out;
+}
+
+/**
+ * 估算已结束临时实例的耗用 CU（有起止时刻按单价乘时长估算，否则回落参考单价）。
+ * @param {any} e
+ * @returns {{text: string, tip: string} | null}
+ */
+function colabEndedCuMeta(e) {
+  const rate = typeof e?.cu_rate === "number" && Number.isFinite(e.cu_rate) && e.cu_rate > 0 ? e.cu_rate : null;
+  if (rate == null) return null;
+  const s = Number(e.started_at || 0), d = Number(e.down_at || 0);
+  if (s > 0 && d > s) {
+    const span = d - s;
+    const est = rate * span / 3600;
+    return {text: `约 ${g1(est)} CU`, tip: `按 ${g1(rate)} CU/h × ${dur(span)} 估算`};
+  }
+  return {text: `约 ${g1(rate)} CU/h`, tip: "实例上报参考消耗速率"};
+}
+
+/**
+ * 生成已结束临时实例的紧凑任务摘要 HTML（仅消费后端已按权限裁剪的 done / lost_jobs / project）。
+ * @param {any} e
+ * @returns {string}
+ */
+function colabEndedTaskSummary(e) {
+  const lost = Array.isArray(e?.lost_jobs) ? e.lost_jobs.filter(j => j && j.id) : [];
+  const lostIds = new Set(lost.map(j => String(j.id)));
+  const done = (Array.isArray(e?.done) ? e.done : []).filter(r => r && !lostIds.has(String(r.name || "")));
+  /** @type {string[]} */
+  const parts = [];
+  if (e?.project) parts.push(`<span>${esc(e.project)}</span>`);
+  if (done.length) {
+    const names = done.slice(0, 2).map(r => String(r.name || "任务")).join("、");
+    const more = done.length > 2 ? ` 等 ${done.length} 项` : "";
+    const failN = done.filter(r => r.rc != null && String(r.rc) !== "0").length;
+    parts.push(`<span>完成 ${esc(names)}${more}${failN ? `（${failN} 项失败）` : ""}</span>`);
+  }
+  if (lost.length) {
+    parts.push(`<span class="colab-ended-lost">中断：${esc(lost.map(j => j.id).join("、"))}</span>`);
+  }
+  if (!done.length && !lost.length && !e?.project) return "";
+  return `<div class="colab-ended-tasks sm mut">${parts.join('<span class="mut">·</span>')}</div>`;
+}
+
+/**
+ * 渲染 Colab 池近期已结束历史实例列表（点击行复用 hostDrawer 的 ephemeral_ended 详情抽屉）。
+ * @param {any[]} endedEntries
+ * @param {number} now
+ * @returns {string}
+ */
+function colabEndedListHtml(endedEntries, now) {
+  if (!endedEntries.length) return `<div class="empty">暂无近期已结束历史实例。</div>`;
+  return `<div class="colab-ended-list">${endedEntries.map(e => {
+    const spec = ephemeralSpec(e);
+    const st = hostState(e, now);
+    const up = ephemeralUptime(e, now);
+    const lostRun = ephEndedLost(e);
+    const badgeCls = e.releasing ? "b-warn" : lostRun ? "b-bad" : st.cls;
+    const badgeTxt = e.releasing ? "释卡待确认" : lostRun ? "意外掉线" : (st.detail || st.label);
+    const cuMeta = colabEndedCuMeta(e);
+    const reason = e.releasing
+      ? (e.error || "释卡未确认，实例可能仍在计费")
+      : e.released
+        ? (e.release_reason || "已正常释放")
+        : (e.error || "已离线");
+    let timeHtml = up.html;
+    if (e.started_at && e.down_at) {
+      const endTxt = tsMD(e.started_at) === tsMD(e.down_at) ? tsHM(e.down_at) : tsNear(e.down_at);
+      timeHtml = `${esc(tsNear(e.started_at))} → ${esc(endTxt)} · ${up.html}`;
+    } else if (e.down_at) {
+      timeHtml = `${up.html} · ${esc(tsNear(e.down_at))} 结束`;
+    }
+    const taskHtml = colabEndedTaskSummary(e);
+    const dh = DH.host(e.id);
+    return `<div class="colab-ended-row link" tabindex="0" role="button" data-drw="${esc(dh)}" data-colab-ended="${esc(e.id)}" aria-label="${esc(`查看已结束实例 ${spec} 详情`)}">
+      <div class="colab-ended-main">
+        <div class="colab-ended-hd">
+          <span class="colab-ended-spec">${icon("cloud")}<b>${esc(spec)}</b></span>
+          <span class="badge ${badgeCls} tag-sm" ${tip(st.tip)}>${esc(badgeTxt)}</span>
+          ${cuMeta ? `<span class="colab-ended-cu sm num" ${tip(cuMeta.tip)}>${esc(cuMeta.text)}</span>` : ""}
+        </div>
+        <div class="colab-ended-meta sm mut">
+          <span class="num" ${tip(up.tip)}>${timeHtml}</span>
+          <span>${esc(reason)}</span>
+        </div>
+        ${taskHtml}
+      </div>
+      <span class="colab-ended-go sm mut" aria-hidden="true">详情 ›</span>
+    </div>`;
+  }).join("")}</div>`;
+}
+
+/**
+ * Colab 池底部第 2 块：复用 .pool-racks-fold + .pracks 机架卡展示在线实例与可收编手工会话，并支持切换查看本池近期历史实例。
  * @param {any} p
  * @param {Array<{host: any, wc: any, id: string}>} liveEntries
  * @param {number} now
@@ -2499,18 +2619,30 @@ function colabRacksSec(p, liveEntries, now) {
       <div class="prc-ft"><span class="prc-ft-l sm mut" title="未纳管外部会话">未纳管外部会话</span><span class="prc-acts">${adoptBtn}</span></div>
     </div>`);
   }
+  const endedEntries = colabPoolEndedEntries(p);
+  const hasEnded = endedEntries.length > 0;
+  const activeTab = !hasEnded ? "live" : (COLAB_RACKS_TAB[p.pool_id] || (cards.length > 0 ? "live" : "history"));
+  const tabBar = hasEnded
+    ? `<div class="colab-racks-bar"><div class="seg colab-racks-seg" role="tablist" aria-label="Colab 实例视图切换">
+        <button type="button" role="tab" class="${activeTab === "live" ? "on" : ""}" aria-selected="${activeTab === "live"}" data-cp-act="racks-tab" data-cpid="${esc(p.pool_id)}" data-tab="live">在线 (${cards.length})</button>
+        <button type="button" role="tab" class="${activeTab === "history" ? "on" : ""}" aria-selected="${activeTab === "history"}" data-cp-act="racks-tab" data-cpid="${esc(p.pool_id)}" data-tab="history">近期历史 (${endedEntries.length})</button>
+      </div></div>`
+    : "";
   const fKey = `colab-racks:${p.pool_id}`;
   const savedFold = ST.get("cardOpen", {})[fKey];
-  const isOpen = savedFold !== undefined ? !!savedFold : cards.length > 0;
-  const body = cards.length
+  const isOpen = savedFold !== undefined ? !!savedFold : (cards.length > 0 || hasEnded);
+  const liveBody = cards.length
     ? `<div class="pracks">${cards.join("")}</div>`
     : `<div class="empty">当前没有在线 Colab 实例；向 <code>${esc(p.pool_id)}</code> 提交任务后会自动按需申请并在空闲超时后释放。</div>`;
-  const sumTxt = `在线 ${liveEntries.length} 台${(p.adoptable_sessions || []).length ? ` · 可收编 ${p.adoptable_sessions.length} 台` : ""}`;
+  const body = tabBar + (activeTab === "history" ? colabEndedListHtml(endedEntries, now) : liveBody);
+  const sumParts = [`在线 ${liveEntries.length} 台`];
+  if ((p.adoptable_sessions || []).length) sumParts.push(`可收编 ${p.adoptable_sessions.length} 台`);
+  if (hasEnded) sumParts.push(`近期历史 ${endedEntries.length} 台`);
   return poolFoldSec({
     attrs: ` data-cfold="${esc(fKey)}"`,
     open: isOpen,
-    title: "在线 Colab 实例",
-    metaHtml: `${helpTip("colab_instances")}<span class="sm mut num">${esc(sumTxt)}</span>`,
+    title: "Colab 实例",
+    metaHtml: `${helpTip("colab_instances")}<span class="sm mut num">${esc(sumParts.join(" · "))}</span>`,
     bodyHtml: body,
   });
 }
@@ -5626,6 +5758,11 @@ async function colabInvAcceptSubmit(pid, iid) {
  * @param {Record<string, any>} [d]
  */
 async function colabPoolAct(act, d = {}) {
+  if (act === "racks-tab" && d.cpid) {
+    COLAB_RACKS_TAB[String(d.cpid)] = d.tab === "history" ? "history" : "live";
+    render(false);
+    return;
+  }
   if (act === "guide-role") {
     const r = d.role === "member" || d.role === "owner" ? d.role : null;
     COLAB_GUIDE_ROLE = !r || COLAB_GUIDE_ROLE === r ? null : r;

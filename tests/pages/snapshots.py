@@ -2863,6 +2863,48 @@ def overview_colab():
     """#1173 统一 Colab 池综合快照（严格对齐真实后端契约）：含 3 人多人共享池（热卡连跑 4 单、手工可收编会话、抢卡异常提示条、真实字节 Drive 含离池残留、90 天批次、按人拆账）+ 单人池 + 合成尾日志。"""
     GIB_B = 1073741824
     d = overview_ephemeral()
+    d["ephemeral_ended"].extend([_with_caps(e) for e in [
+        {
+            "id": "colab-boss-ended-ok", "label": "Colab A100 已释放", "project": "proj-a", "ephemeral": True,
+            "colab_pool": "colab:boss", "spec": "A100 高内存", "accel": "A100", "instance_id": "inst-boss-ok",
+            "started_at": NOW - 3 * 3600, "down_at": NOW - 2400,
+            "released": True, "releasing": False, "release_reason": "空闲排空自动释卡", "error": None,
+            "lost_jobs": [], "cu_rate": 11.77,
+            "done": [
+                {"min": 42.0, "kind": "ephemeral", "root": "ephemeral/colab-boss-ended-ok", "queue": "colab.txt",
+                 "project": "proj-a", "name": "eval_sft_v3", "rc": "0", "gpus": ["GPU-A100-OK"], "link": "proj-a",
+                 "t0": int(NOW - 3 * 3600), "t1": int(NOW - 8280), "artifact_dir": "labmon/colab-pools/boss/users/amy/proj-a/runs/eval_sft_v3"},
+                {"min": 55.0, "kind": "ephemeral", "root": "ephemeral/colab-boss-ended-ok", "queue": "colab.txt",
+                 "project": "proj-a", "name": "eval_sft_v4", "rc": "0", "gpus": ["GPU-A100-OK"], "link": "proj-a",
+                 "t0": int(NOW - 8200), "t1": int(NOW - 4900), "artifact_dir": "labmon/colab-pools/boss/users/amy/proj-a/runs/eval_sft_v4"},
+            ],
+        },
+        {
+            "id": "colab-boss-ended-lost", "label": "Colab L4 抢占断开", "project": "proj-a", "ephemeral": True,
+            "colab_pool": "colab:boss", "spec": "L4 高内存", "accel": "L4", "instance_id": "inst-boss-lost",
+            "started_at": NOW - 5 * 3600, "down_at": NOW - 3600,
+            "released": False, "releasing": False, "release_reason": None, "error": "实例被平台抢占断开",
+            "lost_jobs": [{"id": "train_seed7", "artifact_dir": "labmon/colab-pools/boss/users/amy/proj-a/runs/train_seed7"}],
+            "cu_rate": 4.82,
+            "done": [
+                {"min": 60.0, "kind": "ephemeral", "root": "ephemeral/colab-boss-ended-lost", "queue": "colab.txt",
+                 "project": "proj-a", "name": "train_seed7", "rc": "-1", "gpus": ["GPU-L4-LOST"], "link": "proj-a",
+                 "t0": int(NOW - 7200), "t1": int(NOW - 3600), "artifact_dir": "labmon/colab-pools/boss/users/amy/proj-a/runs/train_seed7"},
+            ],
+        },
+        {
+            "id": "colab-carol-ended-ok", "label": "Colab T4 已释放", "project": "proj-a", "ephemeral": True,
+            "colab_pool": "colab:carol", "spec": "T4", "accel": "T4", "instance_id": "inst-carol-ok",
+            "started_at": NOW - 4 * 3600, "down_at": NOW - 1800,
+            "released": True, "releasing": False, "release_reason": "任务完成并释放", "error": None,
+            "lost_jobs": [], "cu_rate": 1.96,
+            "done": [
+                {"min": 35.0, "kind": "ephemeral", "root": "ephemeral/colab-carol-ended-ok", "queue": "colab.txt",
+                 "project": "proj-a", "name": "smoke_eval_1", "rc": "0", "gpus": ["GPU-T4-OK"], "link": "proj-a",
+                 "t0": int(NOW - 3900), "t1": int(NOW - 1800), "artifact_dir": "labmon/colab-pools/carol/users/boss/proj-a/runs/smoke_eval_1"},
+            ],
+        },
+    ]])
     d["hosts"].append({
         "id": "colab-a100-hot",
         "label": "Colab A100 热卡 #1",
