@@ -159,7 +159,7 @@ module.exports = function register(ctx) {
     const C = accCtx(OV, ADMIN_ME, "#/host/srv-a");
     installHist(C);
     run(C, `document.getElementById("main").scrollTop = 260`);
-    for (const [href, dk] of [["#/ext/srv-a", "ext:srv-a"], ["#/ext/edit/srv-a", "ext:srv-a"], ["#/colab/edit/colab:boss", "colabedit:colab:boss"], ["#/hosts/scm/auto", "auto:"], ["#/archived", "arch:"], ["#/pool/new", "pool:"]]) {
+    for (const [href, dk] of [["#/ext/srv-a", "ext:srv-a"], ["#/ext/edit/srv-a", "ext:srv-a"], ["#/colab/edit/colab:boss", "colabedit:colab:boss"], ["#/colab/edit/colab:boss/members", "colabedit:colab:boss:members"], ["#/hosts/scm/auto", "auto:"], ["#/archived", "arch:"], ["#/pool/new", "pool:"]]) {
       run(C, `nav(${JSON.stringify(href)})`);
       ok(run(C, `route().kind === "host" && route().id === "srv-a"`), `${href} 不应跳走主机底页`);
       ok(run(C, `DKEY === ${JSON.stringify(dk)} && document.getElementById("drw").classList.contains("on")`), `${href} 未打开抽屉 ${dk}`);
@@ -197,6 +197,7 @@ module.exports = function register(ctx) {
     for (const [href, kind, tab, back] of [
       ["#/ext/srv-a", "home", undefined, "#/"],
       ["#/colab/edit/colab%3Aboss", "colab", undefined, "#/colab"],
+      ["#/colab/edit/colab%3Aboss/members", "colab", undefined, "#/colab"],
       ["#/hosts/scm/auto", "hosts", "scm", "#/hosts/scm"],
       ["#/pool/new", "pool", undefined, "#/pool"],
       ["#/people/OWNER", "people", undefined, "#/people"],
@@ -1507,7 +1508,7 @@ function checkUiPlainLanguage(ctx) {
     // 3. 额外专项快照：临时实例、自动抢卡（含 tripped/needs_reconcile/cleanup_failed）、全主机档案、多卡
     for (const [file, routes] of [
       ["overview_ephemeral.json", ["#/", "#/hosts/colab", "#/colab", "#/host/colab-t4-01", "#/host/colab-l4-down"]],
-      ["overview_colab.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/colab/grab/colab%3Aboss"]],
+      ["overview_colab.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/colab/edit/colab%3Aboss/members", "#/colab/grab/colab%3Aboss"]],
       ["overview_colab_guard.json", ["#/colab", "#/colab/grab/colab%3Arescue", "#/colab/grab/colab%3Amemberoff"]],
       ["overview_colab_invite.json", ["#/", "#/colab", "#/colab/edit/colab%3Aboss", "#/me"]],
       ["overview_grab.json", ["#/hosts/scm", "#/hosts/scm/grab", "#/hosts/scm/grab/srv%3Asrv-g"]],
