@@ -1330,7 +1330,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                     "projects": sorted(p for p, o in owners.items() if o == k),
                     "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
     pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned")),
-             **({"all_users": True} if is_public_standalone(h) and "*" in host_users(h) else {})}
+             **({"standalone": True, "all_users": "*" in host_users(h)} if is_public_standalone(h) else {})}
             for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not is_personal_host(h)]
     active_ids = {str(h["id"]) for h in hs if h.get("id") and not h.get("returned")}
     pool_summary = {
@@ -1520,6 +1520,11 @@ def is_external_host(h: Mapping[str, Any] | None) -> bool:
         return False
     c = CP.host_caps(h)
     return c.source not in ("member", "guest", "ephemeral") and c.platform_ops != "scm" and c.home[0] == "local"
+
+
+def can_share_public_host(h: Mapping[str, Any]) -> bool:
+    """公共独立机须支持团队授权且可经外部主机接口管理。"""
+    return is_public_standalone(h) and share_host(h) and not h.get("returned") and is_external_host(h)
 
 
 def can_manage_host(who: Ident | None, h: Mapping[str, Any] | None) -> bool:
@@ -2833,7 +2838,7 @@ def _clean_room(st: dict, own_set: set[str], *, show_others: bool,
 
 def _clean_restricted_fields(nh: dict, own_set: set, *, admin: bool) -> None:
     """裁剪成员和被共享管理员看到的工作盘、借用、续租、平台状态与公共固定机成员权重。"""
-    for _mk in ("all_users", "member_weights", "weight_pool", "weight_pool_label"):
+    for _mk in ("can_share", "all_users", "member_weights", "weight_pool", "weight_pool_label"):
         nh.pop(_mk, None)
     if isinstance(nh.get("work_disk"), dict):
         nh["work_disk"] = _clean_work_disk(nh["work_disk"], own_set)
@@ -3047,8 +3052,26 @@ def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ex
         nst["share"] = nsh
 
 
+def _member_boards(who: Ident, hosts, allowed: set[str], people=None) -> dict[str, dict]:
+    """有项目车道不代表仍有共享权限，逐台按当前授权过滤快照。"""
+    from . import pool as PO
+
+    boards = {h["id"]: h["shared_board"] for h in hosts if h.get("shared_board") and h["id"] in allowed}
+    if not boards:
+        return {}
+    people = people or _ProjectPeople({})
+    out = {}
+    for cfg in user_hosts():
+        hid = cfg["id"]
+        if hid not in boards or cfg.get("returned") or not host_allows_user(cfg, who.name):
+            continue
+        board = boards[hid]
+        out[hid] = PO.member_stats_view(board, who.name.lower(), who.name, {"members": host_users(cfg)}, people)
+    return out
+
+
 def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = False,
-                keep_others: bool | None = None, exclude_projs: set[str] | None = None,
+                shared_views: dict | None = None, keep_others: bool | None = None, exclude_projs: set[str] | None = None,
                 vis_hosts: set[str] | frozenset[str] | None = None,
                 vis_pools: set[str] | frozenset[str] | None = None,
                 my_colab_pools: set[str] | frozenset[str] | None = None, people=None, times=None) -> HostView:
@@ -3123,6 +3146,11 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
         own_done = [_clean_done_row(r, own_all_names) for r in raw_done if r.get("project") in own_set]
         nh["done"] = _trim_done(own_done)
     _clean_restricted_fields(nh, own_set, admin=admin)
+    if board := nh.pop("shared_board", None):
+        hid = h.get("id")
+        if shared_views is None or hid in shared_views:
+            nh["shared_board"] = {k: v for k, v in board.items() if k not in ("members", "member_weights", "user_stats", "my_stat")}
+            nh["shared_board"].update((shared_views or {}).get(hid, {}))
     if not isinstance(st, dict):
         return cast(HostView, nh)
     people_res = people or _ProjectPeople({})
@@ -3942,7 +3970,7 @@ def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None
     与 users.view() 共享 _view_scope 可见主机判定，不可见或不存在统一返回 None（路由层回 404 防枚举）。"""
     if not snap or not hid:
         return None
-    own, vis_hosts, _, _, hidden = _view_scope(who, snap, acc)
+    own, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     shid = str(hid)
     if shid not in vis_hosts:
         return None
@@ -3951,7 +3979,7 @@ def view_host_series(who: Ident, snap: dict | None, hid: str, acc: Access | None
         return None
     if range_key is not None:
         from . import pool as PO
-        if shid in hidden or not h.get("shared_board") or range_key not in PO.POOL_SERIES_RANGES:
+        if shid in hidden or (acc and shid not in acc.allowed) or not h.get("shared_board") or range_key not in PO.POOL_SERIES_RANGES:
             return None
         admin = who.role == "admin" and shid in _admin_detail_hosts(who, snap, {shid})
         res = PO.resource_series(shid, snap, [shid], range_key, admin, own, {})
@@ -3986,6 +4014,8 @@ def _collect_host_people(hosts: Any, target: set[str]) -> None:
         if not isinstance(h, Mapping):
             continue
         _add_person_name(target, h.get("holder"))
+        for row in (h.get("shared_board") or {}).get("user_stats") or ():
+            _add_person_name(target, row.get("name"))
         b = h.get("borrow")
         if isinstance(b, Mapping):
             _add_person_name(target, b.get("by"))
@@ -4761,6 +4791,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     """按管理员的项目范围和各主机的明细权限投影全局快照。"""
     adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
     detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
+    shared_views = _member_boards(who, snap.get("hosts") or [], vis_hosts - detail_hosts)
     exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
     pool_view = pool_module.summary(snap.get("pool"), who)
 
@@ -4773,7 +4804,7 @@ def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bo
     if colab_pools:
         out["colab_pools"] = colab_pools
     out["hosts"] = [
-        _clean_host(h, adm_projs, admin=True, lite=lite,
+        _clean_host(h, adm_projs, admin=True, lite=lite, shared_views=shared_views,
                     keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
                     vis_hosts=vis_hosts, my_colab_pools=my_colab_pools)
         for h in snap.get("hosts") or []
@@ -4914,6 +4945,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     my_pools = _pool_entries(u_pools)
     people = _ProjectPeople(snap, u_pools)
     pool_view = PO.summary(snap.get("pool"), who, acc, pool_map=u_pools, people=people)
+    shared_views = _member_boards(who, raw_hosts, acc.allowed, people)
     times = {h["id"]: _RunTimes(h.get("status") or {}) for h in snap.get("hosts") or [] if h.get("id") in vis_hosts}
     out = {k: snap[k] for k in VIEW_KEYS if k in snap}
     out["target_pause"] = _pause_view(snap, vis_hosts, my_pools, acc)
@@ -4921,7 +4953,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
     out["hosts"] = [_clean_host(h, acc.projects, lite=lite, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools,
-                                people=people, times=times[h["id"]]) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
+                                shared_views=shared_views, people=people, times=times[h["id"]]) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects, my_colab_pools=my_colab_pools)

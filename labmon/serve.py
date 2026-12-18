@@ -3933,7 +3933,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": f"没有账号 {name}"})
         if a["role"] == "admin":
             return self._json(409, {"error": f"{a['name']} 是管理员：本来就能用全部主机"})
-        msg = set_host_users(a["name"], _strings(body, "hosts"), who.name)
+        keep = body.get("keep_standalone", False)
+        if not isinstance(keep, bool):
+            raise U.Denied(400, "keep_standalone 要是布尔值")
+        msg = set_host_users(a["name"], _strings(body, "hosts"), who.name, keep_standalone=keep)
         self.board.overview.wake.set()
         log(f"账号：{msg}（{who.name}）")
         return self._json(200, {"msg": msg})

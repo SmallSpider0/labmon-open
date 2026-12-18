@@ -26,7 +26,7 @@ module.exports = function register(ctx) {
       {...base, name: "乙", other: true, crank: 2, puse: 7, used_pct: 70, gpu_h: 33, cpu_h: 77, avg_wait_s: 120}];
     snap.pool.pools.push({...structuredClone(p), id: "east", label: "东池", host_id: "pool:east"});
     const host = id => ({id, label: "共享" + id, worker_up: true, caps: {tenancy: "public", source: "hosts", link: "ssh", home: ["local", id]},
-      shared_board: {id, online: true, gpus: 1, running: 1, queued: 1, free_gpus: 0, alloc_24h: 75, alloc_24h_cov: 4000, util_24h: 32, util_24h_cov: 4000},
+      shared_board: {id, user_stats: p.user_stats, crank_n: 2, custom_weights: id === "ha", online: true, gpus: 1, running: 1, queued: 1, free_gpus: 0, alloc_24h: 75, alloc_24h_cov: 4000, util_24h: 32, util_24h_cov: 4000},
       status: {info: {gpus: [{uuid: "G", i: 0, name: "A100", total: 40960, used: 1024}]},
         running: [{other: true, person: "乙", gpus: ["G"], t0: NOW - 500}],
         waiting: [{other: true, person: "丙", kind: "queue", gpu_n: 1, state: "wait", since: NOW - 600}]}});
@@ -49,7 +49,10 @@ module.exports = function register(ctx) {
     has(shared, 'data-pool-jump="board-host:hb"'); has(shared, 'id="board-host:hb"');
     has(shared, "独立共享"); has(shared, "主机详情 →"); has(shared, "pool-load-"); has(shared, "近 24h 占卡");
     has(shared, 'data-ph-range="7d"'); has(shared, 'class="jobtbl'); has(shared, 'class="waittbl');
-    ok(!shared.includes("sch-pp") && !shared.includes("共享hc"));
+    has(shared, "本机权重 · 竞争账仅计本机");
+    has(shared, "全员均分 · 竞争账仅计本机");
+    has(shared, "本机累计用量"); has(shared, ">#2<");
+    ok(!/共享hc|data-sch-grp|sch-act|添加共享主机|shared\/edit/.test(shared));
     let jumped = null;
     el(C, "board-host:hb").scrollIntoView = opts => { jumped = opts.behavior; };
     clickOn(C, "[data-pool-jump]", {poolJump: "board-host:hb"});
@@ -62,6 +65,91 @@ module.exports = function register(ctx) {
     const single = page(only, "#/pool");
     has(el(only, "side").innerHTML, 'href="#/pool"'); has(single, "独立共享");
     ok(!single.includes("pool-multi-bar"));
+  });
+
+  ta("overview", "共享主机从零添加、按机编辑与确认收回", async () => {
+    const caps = {source: "hosts", home: ["local", "node"], tenancy: "public", link: "ssh", pool: null};
+    const node = {id: "node", label: "固定机", standalone: true, caps, users: [], default_weight_pool: "pool", can_share: true};
+    const snap = structuredClone(OV);
+    snap.hosts = [node];
+    snap.accounts = [{name: "alice", role: "user", person: "甲"}, {name: "bob", role: "user", person: "乙"}];
+    const pool = {id: "pool", label: "主池", hosts: [], members: ["*"], member_weights: {alice: 2, bob: 3}};
+    snap.pool = {pools: [{...pool, id: "east", label: "东池"}, pool]};
+    const calls = [];
+    const hosts = [node, {...node, id: "private", caps: {...caps, tenancy: "personal"}},
+      {...node, id: "pool-node", pool_id: "east"}, {...node, id: "tmp", caps: {...caps, tenancy: "ephemeral"}},
+      {...node, id: "local", can_share: false}, {...node, id: "opened", users: ["bob"]}];
+    const fetch = async (url, opts) => {
+      if (opts?.method === "PATCH") calls.push([url, JSON.parse(opts.body)]);
+      return {ok: true, status: 200, json: async () => url === "api/hosts" ? {hosts} : snap};
+    };
+    const C = mkCtx(ovSrc, snap, {filename: "overview.js", me: ADMIN_ME, live: true, fetch});
+    C.RR = RR;
+    const open = async href => { page(C, href); await new Promise(r => setTimeout(r, 10)); return el(C, "drwp").innerHTML; };
+    has(page(C, "#/pool"), '共享主机<span class="ct">0');
+    has(page(C, "#/pool/shared"), 'data-drw="#/pool/shared/new"');
+    const add = await open("#/pool/shared/new");
+    clean(add, "添加共享主机"); has(add, "当前同步自 主池"); has(add, "全员开放");
+    ok(run(C, 'EXT.choices.map(h => h.id).join() === "node"'));
+    ok(!/data-extf="ssh"|data-ext="delgo"/.test(add));
+    run(C, 'extInput({dataset:{extf:"weight_pool"}, value:"east"}, "change"); extSegAct("user_scope", "pick"); extInput({dataset:{extf:"ext_mem", v:"alice"}, checked:true}, "change")');
+    await run(C, 'extAct("save")');
+    ok(JSON.stringify(calls[0]) === '["api/hosts/external/node",{"users":["alice"],"weight_pool":"east"}]', JSON.stringify(calls));
+    node.users = ["alice"]; node.weight_pool = "pool"; node.member_weights = {alice: 2};
+    node.work_disk = {total: 1007 * 1024 ** 3, free: 954 * 1024 ** 3, work_b: 30 * 1024 ** 3, warn_gb: 20, stop_gb: 10};
+    node.status = {info: {gpus: [{uuid: "G0", i: 0, name: "RTX 4090", total: 24576, used: 512}], nproc: 16, cpu_used: 2, mem: {limit: 64, used: 12, anon: 8, cache: 4}}, running: [], waiting: []};
+    node.shared_board = {id: "node", gpus: 1, free_gpus: 1, sched_free_gpus: 1, online: true, members: ["alice"], weight_pool: "pool", weight_pool_label: "主池",
+      user_stats: [{user: "alice", name: "甲", weight: 2, deserved: 1, gpus: 0, running: 0, queued: 1, projects: {"proj-a": {queued: 1}}}]};
+    C.fixtureNode = node;
+    run(C, 'D.hosts = [fixtureNode]');
+    const board = page(C, "#/pool/shared");
+    has(board, 'data-drw="#/pool/shared/edit/node"'); has(board, "权重同步自 主池 · 竞争账仅计本机");
+    has(board, "成员：甲"); has(board, "pool-slim-bar"); has(board, "成员实时用量"); has(board, "×2");
+    has(board, '<span class="pres-lbl">本地盘</span>'); has(board, "当前无在跑或排队任务");
+    ok(!board.includes("bar big") && !board.includes("没有任务在跑。") && !board.includes("暂无等待任务"), "删掉旧大灰磁盘条与松散裸空态");
+    ok(board.indexOf('data-drw="#/pool/shared/edit/node"') < board.indexOf("pool-host-link"), "✎ 编辑应为主操作在主机详情链接之前");
+    has(board, 'data-sch-grp="host:node:alice"');
+    clickOn(C, "[data-sch-grp]", {schGrp: "host:node:alice"});
+    has(page(C, "#/pool/shared"), "proj-a");
+    node.shared_board.user_stats = [];
+    const idleBoard = page(C, "#/pool/shared");
+    has(idleBoard, "成员实时用量"); has(idleBoard, "当前本机空闲，暂无成员占卡或排队");
+    node.shared_board.user_stats = [{user: "alice", name: "甲", weight: 2, deserved: 1, gpus: 0, running: 0, queued: 1, projects: {"proj-a": {queued: 1}}}];
+    const edit = await open("#/pool/shared/edit/node");
+    has(edit, "编辑共享主机"); has(edit, "收回共享");
+    run(C, 'extSegAct("weight_mode", "local"); extWeightSet("alice", 5)');
+    await run(C, 'extAct("save")');
+    ok(calls[1][1].weight_pool === null && JSON.stringify(calls[1][1].member_weights) === '{"alice":5}');
+    ok(run(C, 'D.pool.pools[1].member_weights.bob === 3'));
+    await open("#/pool/shared/edit/node");
+    await run(C, 'extAct("withdraw")');
+    has(el(C, "drwp").innerHTML, "确认收回共享"); ok(calls.length === 2);
+    await run(C, 'extAct("save-confirm")');
+    ok(JSON.stringify(calls[2]) === '["api/hosts/external/node",{"users":[]}]');
+  });
+
+  ta("overview", "无共有池时全员均分，未获操作权限时禁止打开共享表单", async () => {
+    const node = {id: "node", can_share: true, users: [], member_weights: {alice: 4},
+      caps: {source: "hosts", home: ["local", "node"], tenancy: "public", link: "ssh", pool: null}};
+    const snap = {...structuredClone(OV), pool: null, hosts: [node], accounts: [{name: "alice", role: "user"}]};
+    const blocked = accCtx(snap, {...ADMIN_ME, entry: "public", ops: false});
+    ok(!page(blocked, "#/pool/shared").includes('data-drw="#/pool/shared/new"'));
+    ok(!run(blocked, 'canOpenDrawer({drw:{k:"shared", id:"node"}})'));
+    let saved;
+    const fetch = async (url, opts) => {
+      if (opts?.method === "PATCH") saved = JSON.parse(opts.body);
+      return {ok: true, status: 200, json: async () => url === "api/hosts" ? {hosts: [node]} : snap};
+    };
+    const C = mkCtx(ovSrc, snap, {filename: "overview.js", me: ADMIN_ME, live: true, fetch});
+    C.RR = RR;
+    page(C, "#/pool/shared/new");
+    await new Promise(r => setTimeout(r, 10));
+    const html = el(C, "drwp").innerHTML;
+    has(html, "恢复均分");
+    ok(!html.includes('data-extf="weight_pool"'));
+    await run(C, 'extAct("pwreset")');
+    await run(C, 'extAct("save")');
+    ok(JSON.stringify(saved) === '{"users":["*"],"weight_pool":null,"member_weights":{}}');
   });
 
   t("overview", "待修服务器在卡片和提醒栏显示灰态，标记操作限内网管理员", () => {
@@ -2972,7 +3060,7 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
     const admPubDrw2 = el(A, "drwp").innerHTML;
     has(admPubDrw2, 'data-drw="#/ext/lab-fix-1"', "公共机抽屉保留编辑配置入口");
     has(admPubDrw2, "SSH 连接"); has(admPubDrw2, "外部占卡时共享放行"); has(admPubDrw2, "lab@192.0.2.88:2222");
-    has(admPubDrw2, "alice、bob、charlie", "管理员抽屉应看到公共固定机授权名单");
+    has(admPubDrw2, "开放给 3 人", "管理员抽屉显示开放人数");
     run(A, "closeDrw()");
 
     // 2. 普通用户视角（无平台服务器）：顶层「总览 / 主机」，折叠「主机」末含「+ 接入主机」，隐藏人员与账号且主机页隐藏「平台服务器」选项卡；公共固定机纯只读且绝不泄露 users

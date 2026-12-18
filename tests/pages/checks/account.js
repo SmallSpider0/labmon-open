@@ -2000,7 +2000,7 @@ function registerAccountActions(ctx) {
     await run(A, 'pjAct("ownergo", "proj-a")');
     const posts = run(A, "SF").filter(([u]) => !u.startsWith("collect"));
     ok(JSON.stringify(posts) === JSON.stringify([
-      ["api/users/hosts", {name: "amy", hosts: ["srv-a"]}],
+      ["api/users/hosts", {name: "amy", hosts: ["srv-a"], keep_standalone: true}],
       ["project/owner", {project: "proj-a", owner: "bob"}]
     ]), "授权接口写错：" + JSON.stringify(posts));
   });

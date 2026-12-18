@@ -53,7 +53,7 @@ from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker.pure import target_pause_hit, target_pause_view
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -1127,16 +1127,8 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
         if is_public_standalone(h):
             if "*" in host_users(h):
                 e["all_users"] = True
-            wp = host_weight_pool(h)
-            if wp:
-                if pool_map is None:
-                    e["weight_pool"] = wp
-                elif wp in pool_map:
-                    e["weight_pool"] = wp
-                    e["weight_pool_label"] = str(pool_map[wp].get("label") or wp)
-            eff_mw = host_member_weights(h, pool_map)
-            if eff_mw:
-                e["member_weights"] = dict(eff_mw)
+            e["can_share"] = U.can_share_public_host(h)
+            e.update(host_weight_fields(h, pool_map))
     if lan_off and prev:
         carried = {k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "clock_skew", "stopped", "series", "dep_last")}
         e = cast(CP.HostEntry, {**e, **carried})
@@ -1586,10 +1578,11 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     _expire(t)
     prev = {} if lan["ok"] else {x["id"]: x for x in old.get("hosts", [])}
     hosts = []
+    stats_ctx = PO.stats_context()
     for h in by.values():
-        e = _host_entry(h, *got[h["id"]], not lan["ok"] and LK.needs_lan(h), prev.get(h["id"]), sd, t)
+        e = _host_entry(h, *got[h["id"]], not lan["ok"] and LK.needs_lan(h), prev.get(h["id"]), sd, t, pool_map=pm_init)
         _annotate(e, h, projects, prog, colors, t)
-        if board := PO.shared_board(h, e, t):
+        if board := PO.shared_board(h, e, t, context=stats_ctx, pool_map=pm_init):
             e["shared_board"] = board
         hosts.append(e)
     eph_regs: list[dict] = []
@@ -1617,7 +1610,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
                 CP.attach_caps(e, pool_map=pm)
         hosts, _ = strip_paused_stuck(hosts, sw=sw)
-        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm)
+        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm, context=stats_ctx)
     except ConfigError as ex:
         hosts, _ = strip_paused_stuck(hosts, sw=sw)
         msg = f"共有算力池配置错误：{ex}"
@@ -1635,14 +1628,15 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     if lan["ok"]:
         wake = wake + DC.dep_chain_wakes(hosts, t, scope_hosts=list(hcfg.values()), pool_map=pm)
     # 先构造 sched_view，再汇总看板项目与调度项目的并集 ID 单次查库同时取全量 totals 与按主机拆桶 totals_by_host（#1131）
-    has_pools = bool(pool_data and pool_data.get("pools"))
-    waits = _recent_waits(hosts, t) if has_pools else None
+    boards = list((pool_data or {}).get("pools") or [])
+    boards.extend(h["shared_board"] for h in hosts if h.get("shared_board"))
+    waits = _recent_waits(hosts, t) if boards else None
     sched_data = sched_view(hosts, projects, t, {**sw, "weight": sw.get("weight") or {}}, people,
                             pool_map=pm, fcfg=fleet_cfg or fcfg, recent_waits=waits)
     archived = archived_rows()
     all_pids = list(dict.fromkeys([
         *(p["id"] for p in projects if p.get("id")),
-        *(p["id"] for p in archived if has_pools and p.get("id")),
+        *(p["id"] for p in archived if boards and p.get("id")),
         *(sp["id"] for sp in ((sched_data or {}).get("projects") or []) if sp.get("id")),
     ]))
     active_totals, active_by_host = DB.project_usage_totals_pair(
@@ -1650,8 +1644,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         hosts=all_view_hosts,
         now=t,
     )
-    if pool_data and waits is not None:
-        PO.attach_member_usage(pool_data, active_by_host, waits)
+    if waits is not None:
+        PO.attach_member_usage({"pools": boards}, active_by_host, waits, context=stats_ctx)
     if isinstance(sched_data, dict):
         for sp in sched_data.get("projects") or []:
             if isinstance(sp, dict) and sp.get("id"):

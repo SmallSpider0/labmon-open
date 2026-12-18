@@ -27,7 +27,7 @@ from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
 from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
-from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, host_weight_pool, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_public_standalone, own_hosts, pool_host_id, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, set_target_pause, user_hosts, worker_on
+from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, default_weight_pool, fmt_dur, fmt_time, home_peers, host_kind, host_weight_fields, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, is_public_standalone, own_hosts, pool_host_id, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, set_target_pause, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .probe import par_dead_dep_stall
 
@@ -534,11 +534,9 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
         if can_mgr:
             row["users"] = list(raw.get("users") or []) if isinstance(raw.get("users"), list) else []
             if is_public_standalone(h):
-                wp = host_weight_pool(h)
-                wp_cfg = pm.get(wp) if wp else None
-                row["weight_pool"] = wp if wp_cfg else None
-                row["weight_pool_label"] = str(wp_cfg.get("label") or wp) if wp_cfg else None
-                row["member_weights"] = dict(host_member_weights(h, pm))
+                row.update(host_weight_fields(h, pm))
+                row["default_weight_pool"] = default_weight_pool(raw, pm)
+                row["can_share"] = U.can_share_public_host(h)
             if hc.home[0] == "local":
                 act_map = EH.host_user_activity(hid, snap=snap_raw)
                 if act_map:
