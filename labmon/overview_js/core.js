@@ -9,7 +9,7 @@ const pct = (a, b) => b ? Math.round(100 * a / b) : null;
 const color = p => D.colors[p] || "var(--muted)";
 const jobsOf = h => h?.status ? [...(h.status.running || []).map(j => ({...j, src: "worker"})), ...(h.status.external || []).map(j => ({...j, src: "gpu_queue"}))] : [];
 
-/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool、#/colab[/<选项卡>]、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
+/* ---------- 路由：#/、#/hosts[/<选项卡>]、#/pool[/public[/<id>]|/shared[/<id>]]、#/colab[/<选项卡>[/<id>]]、#/disk、#/people、#/log[?筛选]、#/host/<id>、#/p/<id>、#/me（我的账号）；
    全站右侧抽屉（#/hosts/scm/*、#/people/<名字>、#/host-drw/*、#/ext/*、#/colab/edit/*、#/colab/grab/*、#/colab/drive-oauth、#/log-tail?*、#/pool/new|edit/*、#/archived、#/p/<id>/manage、#/home/custom、#/kpi/*、#/help/*）统一在当前底页上就地叠加，
    直达书签无底页时优雅回退到各抽屉默认底页 ---------- */
 let BG = null;              // 当前底页路由（不含 drw）：打开抽屉时保留原背景页与滚动位置，直达抽屉书签时为 null
@@ -18,15 +18,24 @@ function baseRoute(r) {
   const o = {kind: r.kind};
   if (r.id) o.id = r.id;
   if (r.tab) o.tab = r.tab;
+  if (r.item) o.item = r.item;
   if (r.f) o.f = {...r.f};
   return o;
 }
 function pageHref(r) {
   if (!r || r.kind === "home") return "#/";
-  if (r.kind === "hosts" || r.kind === "colab") return "#/" + r.kind + (!r.tab || r.tab === "all" ? "" : "/" + encodeURIComponent(r.tab));
+  if (r.kind === "hosts") return "#/hosts" + (!r.tab || r.tab === "all" ? "" : "/" + encodeURIComponent(r.tab));
+  if (r.kind === "colab") {
+    const t = r.tab === "mine" || r.tab === "shared" ? r.tab : "";
+    if (!t) return "#/colab";
+    return "#/colab/" + t + (r.item ? "/" + encodeURIComponent(r.item) : "");
+  }
   if (r.kind === "host") return "#/host/" + encodeURIComponent(r.id);
   if (r.kind === "p") return "#/p/" + encodeURIComponent(r.id);
-  if (r.kind === "pool") return r.tab === "shared" ? "#/pool/shared" : "#/pool";
+  if (r.kind === "pool") {
+    if (r.tab === "shared") return "#/pool/shared" + (r.item ? "/" + encodeURIComponent(r.item) : "");
+    return r.item ? "#/pool/public/" + encodeURIComponent(r.item) : "#/pool";
+  }
   if (r.kind === "disk") return "#/disk";
   if (r.kind === "people") return "#/people";
   if (r.kind === "me") return !r.tab || r.tab === "overview" ? "#/me" : "#/me/" + encodeURIComponent(r.tab);
@@ -56,7 +65,8 @@ function parseDrw(h) {
   if ((d = h.match(/^#\/help(?:\/([a-z0-9_-]+))?$/))) return {drw: {k: "help", id: d[1] || ""}, fallback: {kind: "home"}};
   if ((d = h.match(/^#\/host-drw\/([^/]+)$/))) {
     const id = dec(d[1]), host = typeof D !== "undefined" ? (D?.hosts || []).find(x => x.id === id) : null;
-    const fb = host?.pool_id ? {kind: "pool"}
+    const fb = host?.pool_id ? {kind: "pool", tab: "all", item: host.pool_id}
+      : host?.shared_board ? {kind: "pool", tab: "shared", item: host.id}
       : host && isEphemeralHost(host) ? {kind: "colab"}
       : host && isLocalDiskHost(host) ? {kind: "hosts", tab: "custom"}
       : {kind: "hosts"};
@@ -81,9 +91,16 @@ function parseDrw(h) {
 function parsePage(h) {
   const dec = safeDec;
   if (h === "#/pool") return {kind: "pool"};
-  if (h === "#/pool/shared") return {kind: "pool", tab: "shared"};
-  const cb = h.match(/^#\/colab(?:\/(mine|shared))?$/);
-  if (cb) return {kind: "colab", tab: cb[1] || ""};
+  const pp = h.match(/^#\/pool\/public(?:\/([^/]+))?$/);
+  if (pp) return pp[1] ? {kind: "pool", tab: "all", item: dec(pp[1])} : {kind: "pool", tab: "all"};
+  const ps = h.match(/^#\/pool\/shared(?:\/([^/]+))?$/);
+  if (ps) return ps[1] ? {kind: "pool", tab: "shared", item: dec(ps[1])} : {kind: "pool", tab: "shared"};
+  const cb = h.match(/^#\/colab(?:\/(mine|shared)(?:\/([^/]+))?)?$/);
+  if (cb) {
+    const o = {kind: "colab", tab: cb[1] || ""};
+    if (cb[2]) o.item = dec(cb[2]);
+    return o;
+  }
   if (h === "#/hosts/colab") return {kind: "colab", redirectFrom: "#/hosts/colab"};
   if (h === "#/disk") return {kind: "disk"};
   if (h === "#/people") return {kind: "people"};
@@ -138,7 +155,7 @@ function onRoute() {                                  // 只开关抽屉（页�
 }
 // 抽屉返回栈（#769）：从抽屉 A 跳去抽屉 B（含抽屉内链接、#htip 微提示跳帮助）自动压栈；帮助抽屉内切页签保持来路；关闭抽屉、从顶层导航或主页面打开时清栈
 let DSTACK = [];
-function nav(href, bar = false, {back = false} = {}) {  // bar：从侧栏、底栏、「更多」点的；back：点抽屉返回按钮弹栈
+function nav(href, bar = false, {back = false, push = false} = {}) {  // bar：从侧栏、底栏、「更多」点的；back：点抽屉返回按钮弹栈；push：同页实体切换压栈
   const st = history.state || {}, d = st.d || 0, a = route(), b = route(href);
   if (!back) {
     if (!b.drw || bar || !a.drw) {
@@ -152,7 +169,7 @@ function nav(href, bar = false, {back = false} = {}) {  // bar：从侧栏、底
       }
     }
   }
-  if (samePage(a, b)) { history.replaceState(withBg(st, b), "", href); return onRoute(); }
+  if (!push && samePage(a, b)) { history.replaceState(withBg(st, b), "", href); return onRoute(); }
   const base = d ? st.b : a.kind === "home", lv = base && b.kind !== "home" ? 1 : 0;
   history.replaceState({...st, y: pageScroller().scrollTop}, "");
   if (!bar) history.pushState(withBg({d: d + 1, b: base}, b), "", href);
@@ -184,6 +201,60 @@ function stepDrw(dir) {
   if (!d || !["host", "srv", "person"].includes(d.k) || d.id === "+") return;
   const ids = d.k === "host" ? hostOrder() : d.k === "srv" ? srvOrder() : peopleOrder(), k = ids.indexOf(d.id);
   if (k >= 0 && ids.length > 1) nav(DH[d.k](ids[(k + dir + ids.length) % ids.length]));
+}
+
+/**
+ * 从实体列表中解析当前应展示的唯一实体（URL 目标不存在或已消失时静默回落到首项）。
+ * @template T
+ * @param {T[]} items
+ * @param {string | null | undefined} reqId
+ * @param {(item: T) => string} getId
+ * @returns {T | null}
+ */
+function pickEntityItem(items, reqId, getId) {
+  if (!Array.isArray(items) || !items.length) return null;
+  if (reqId) {
+    const hit = items.find(x => getId(x) === reqId);
+    if (hit) return hit;
+  }
+  return items[0];
+}
+
+/**
+ * 唯一公共顶部单选切换条（多共有池、多共享主机、多 Colab 池共用）：
+ * 仅 0–1 个实体时自动隐藏；≥ 2 个实体时展示紧凑汇总与带状态点、忙闲摘要的单选胶囊栏。
+ * @param {{
+ *   ariaLabel: string,
+ *   headHtml?: string,
+ *   items: Array<{id: string, label: string, href: string, dot: "ok"|"warn"|"bad"|"off"|"acc", meta?: string, tip?: string}>,
+ *   activeId: string,
+ * }} cfg
+ * @returns {string}
+ */
+function entitySwitcher(cfg) {
+  const items = Array.isArray(cfg?.items) ? cfg.items : [];
+  if (items.length < 2) return "";
+  const activeId = String(cfg.activeId || "");
+  const pills = items.map(it => {
+    const on = it.id === activeId;
+    const dotCls = it.dot === "ok" || it.dot === "warn" || it.dot === "bad" || it.dot === "acc" ? it.dot : "off";
+    const meta = it.meta ? `<span class="ent-sw-sep" aria-hidden="true">·</span><span class="ent-sw-meta">${esc(it.meta)}</span>` : "";
+    const tipAttr = it.tip ? " " + tip(it.tip) : "";
+    return `<a class="ent-sw-item${on ? " on" : ""}" href="${esc(it.href)}" data-ent-sw="1" data-ent-id="${esc(it.id)}"${on ? ' aria-current="page"' : ""}${tipAttr}><span class="ent-sw-dot ent-sw-dot-${dotCls}" aria-hidden="true"></span><span class="ent-sw-nm">${esc(it.label)}</span>${meta}</a>`;
+  }).join("");
+  const head = cfg.headHtml ? `<div class="ent-sw-head">${cfg.headHtml}</div>` : "";
+  return `<div class="ent-sw-bar sm num">${head}<nav class="ent-sw-list" aria-label="${esc(cfg.ariaLabel || "切换查看")}">${pills}</nav></div>`;
+}
+
+/** 窄屏横向切换条：仅调整容器水平 scrollLeft，将当前激活项露出可见区（不调用 scrollIntoView 防整页跳动）。 */
+function syncEntitySwitcherScroll() {
+  const list = document.querySelector?.("#view .ent-sw-list");
+  if (!list || !(list.scrollWidth > list.clientWidth + 1)) return;
+  const active = list.querySelector?.('.ent-sw-item[aria-current="page"]');
+  if (!active || typeof list.getBoundingClientRect !== "function" || typeof active.getBoundingClientRect !== "function") return;
+  const lr = list.getBoundingClientRect(), ar = active.getBoundingClientRect();
+  if (ar.left < lr.left) list.scrollLeft = Math.max(0, list.scrollLeft + ar.left - lr.left - 8);
+  else if (ar.right > lr.right) list.scrollLeft += ar.right - lr.right + 8;
 }
 
 const isOtherJob = j => !!(j?.other || !j?.project);

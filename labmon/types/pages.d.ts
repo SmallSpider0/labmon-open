@@ -37,6 +37,9 @@ declare global {
   const PHKG: Record<string, any>;
   function render(mode?: any): void;
   function route(h?: string, bg?: any): any;
+  function pickEntityItem<T>(items: T[], reqId: string | null | undefined, getId: (item: T) => string): T | null;
+  function entitySwitcher(cfg: {ariaLabel: string; headHtml?: string; items: Array<{id: string; label: string; href: string; dot: "ok" | "warn" | "bad" | "off" | "acc"; meta?: string; tip?: string}>; activeId: string}): string;
+  function syncEntitySwitcherScroll(): void;
   function poll(signal?: any, grabOnly?: boolean): any;
   let overviewReads: number;
   let PENDING: boolean;
