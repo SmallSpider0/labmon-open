@@ -739,7 +739,7 @@ document.addEventListener("click", e => {
     const k = hmp.dataset.hmaintPop, hid = hmp.dataset.hid;
     const extra = k === "hm-sched" ? {...whenInit(null), hmDur: 5, hmAction: "manual"} : {hmAction: "manual"};
     popToggle(k, hid, extra);
-    return;
+    return render(false);
   }
   const hmd = e.target.closest?.("[data-hmaint-dur]");
   if (hmd && POP) { POP.hmDur = Number(hmd.dataset.hmaintDur) || 5; POP.err = null; return render(false); }

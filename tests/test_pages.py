@@ -1770,7 +1770,7 @@ class HostMaintenancePageTest(LargeTest):
         ov = S.overview_host_maint()
         html = C.render_page("overview.html", ov)
         js = (
-            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const fs=require('fs'), {mkCtx, run, fire}=require('./tests/pages/dom.js');\n"
             "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
             "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
             "const mk=(me)=>mkCtx(m[1], p.ov, {hash:'#/hosts',filename:'overview.js',live:true,me});\n"
@@ -1786,6 +1786,12 @@ class HostMaintenancePageTest(LargeTest):
             "const aDrn=run(wA,'hostDrawer(\"win-shared\")');\n"
             "const aStartPop=run(wA,'(() => { POP={k:\"hm-start\",id:\"win-risk\",hmAction:\"manual\"}; const s=hostDrawer(\"win-risk\"); POP=null; return s; })()');\n"
             "const aSchedPop=run(wA,'(() => { POP={k:\"hm-sched\",id:\"win-risk\",hmAction:\"manual\",hmDur:5,until:\"\"}; const s=hostDrawer(\"win-risk\"); POP=null; return s; })()');\n"
+            "run(wA,'location.hash=DH.host(\"win-risk\"); render(false);');\n"
+            "const beforeClick=run(wA,'document.getElementById(\"drwp\").innerHTML.includes(\"确认开始\")');\n"
+            "const btn={disabled:false,dataset:{hmaintPop:'hm-start',hid:'win-risk'},closest:s=>s==='[data-hmaint-pop]'?btn:s==='.popw'?btn:null};\n"
+            "fire(wA,'click',btn);\n"
+            "const afterClick=run(wA,'document.getElementById(\"drwp\").innerHTML.includes(\"确认开始\")');\n"
+            "const clickOpensPop=!beforeClick && afterClick;\n"
             "console.log(JSON.stringify({\n"
             "  userPublicOnly: uDrw.includes('维护排空中') && !uDrw.includes('data-hmaint-pop') && !uDrw.includes('pause_unverified'),\n"
             "  pubLanTip: pDrw.includes('请在内网入口管理主机维护') && !pDrw.includes('data-hmaint-pop'),\n"
@@ -1793,6 +1799,7 @@ class HostMaintenancePageTest(LargeTest):
             "  admCancel: aDrn.includes('取消维护') && aDrn.includes('安装更新并按需重启') && aDrn.includes('data-hmaint-pop=\"hm-cancel\"'),\n"
             "  admStartWinTask: aStartPop.includes('data-hmaint-go=\"start\"') && aStartPop.includes('data-hmaint-act=\"install_and_reboot\"') && aStartPop.includes('data-hmaint-act=\"refresh_pause\"'),\n"
             "  admSchedSegDur: aSchedPop.includes('class=\"seg\"') && aSchedPop.includes('data-hmaint-dur=\"5\"') && !aSchedPop.includes('id=\"hm-dur\"'),\n"
+            "  clickOpensPop,\n"
             "}));\n"
         )
         proc = self._run_maint_node(js, {"html": html, "ov": ov})
