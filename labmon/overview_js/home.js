@@ -1217,7 +1217,8 @@ function homeKpiData() {
     const queued = p.waiting_total ?? p.job_counts?.queued ?? (Array.isArray(p.waiting) ? p.waiting.length : 0);
     return {p, live, liveN: live.length, cap, queued};
   });
-  const otherHosts = allHosts.filter(h => !h.pool_id && !sharedIds.has(h.id) && !isEphemeralHost(h));
+  const colabLiveIds = new Set(colabEntries.flatMap(e => e.live.map(x => x?.id || x?.host?.id).filter(Boolean)));
+  const otherHosts = allHosts.filter(h => !h.pool_id && !sharedIds.has(h.id) && !colabLiveIds.has(h.id) && !(isEphemeralHost(h) && (h.colab_pool || h.personal_pool)));
   const otherRows = otherHosts.map(h => rowById.get(h.id)).filter(Boolean);
   const otherFreeGpus = otherRows.reduce((a, r) => a + r.avail, 0);
   const otherTotalGpus = otherRows.reduce((a, r) => a + r.total, 0);

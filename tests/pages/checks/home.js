@@ -3603,4 +3603,72 @@ module.exports = function register(ctx) {
     ok(!subRow.includes("天后到期") && !subRow.includes("到期"), "常规远期到期日不应在 Colab 卡头副行重复展示：" + subRow);
     has(hColab, "95.5 CU · 2.0/h", "CU 余额与速率应在卡内 CU 摘要行唯一展示");
   });
+
+  t("overview", "#1397 纯 CPU 共享主机硬件摘要读取 cpu_quota/nproc/mem.limit，算力抽屉保留 custom 临时 Agent 并排除已归入 Colab 池的临时机", () => {
+    const S = clone(OV);
+    const cpuShared = clone(S.hosts[0]);
+    cpuShared.id = "srv-cpu-shared";
+    cpuShared.label = "纯 CPU 共享机";
+    cpuShared.pool_id = null;
+    cpuShared.worker_up = true;
+    cpuShared.status = {
+      ...(cpuShared.status || {}),
+      info: {gpus: [], cpu_quota: 8, nproc: 16, mem: {limit: 31.6, used: 4.2}},
+      running: [], waiting: [],
+    };
+    cpuShared.shared_board = {
+      id: "srv-cpu-shared", label: "纯 CPU 共享机", online: true, gpus: 0, free_gpus: 0, sched_free_gpus: 0,
+      running: 0, queue: {queued: 0, backlog: 0, lists: 0}, all_users: true, members: ["*"], member_stats: [],
+    };
+    cpuShared.caps = {...(cpuShared.caps || {}), link: "ssh", home: ["local", ""], tenancy: "public", pool: false};
+    delete cpuShared.unsupported;
+
+    const customEph = clone(S.hosts[0]);
+    customEph.id = "eph-custom-1";
+    customEph.label = "通用临时 Agent";
+    customEph.pool_id = null;
+    customEph.shared_board = null;
+    customEph.kind = "custom";
+    customEph.worker_up = true;
+    customEph.caps = {...(customEph.caps || {}), source: "ephemeral", link: "agent", home: ["local", ""], pool: false};
+    delete customEph.colab_pool;
+    delete customEph.personal_pool;
+
+    const colabEph = clone(customEph);
+    colabEph.id = "eph-colab-1";
+    colabEph.label = "Colab 池内实例";
+    colabEph.kind = "colab";
+    colabEph.colab_pool = "colab:me";
+
+    S.hosts.push(cpuShared, customEph, colabEph);
+    S.colab_pools = [{
+      pool_id: "colab:me", label: "我的 Colab 池", owner: "me", is_owner: true,
+      provider_online: true, balance: 80.0, rate: 1.5, updated: NOW - 60,
+      max_sessions: 2, effective_cap: 2, members: ["me"],
+      warm_cards: [{host_id: "eph-colab-1", state: "busy"}],
+    }];
+
+    const C = accCtx(S, ADMIN_ME, "#/");
+
+    // 1) computeHostHwSummary 对纯 CPU 主机读取 host_info() 实际字段 cpu_quota / nproc / mem.limit
+    ok(run(C, 'computeHostHwSummary(D.hosts.find(h => h.id === "srv-cpu-shared"))') === "8 核 CPU · 32G 内存",
+      "纯 CPU 共享主机有 cpu_quota 时应优先取 cpu_quota 与 mem.limit");
+    ok(run(C, 'computeHostHwSummary({status: {info: {gpus: [], cpu_quota: null, nproc: 16, mem: {limit: 64.0}}}})') === "16 核 CPU · 64G 内存",
+      "无 cpu_quota 时应回退 nproc 与 mem.limit");
+    ok(run(C, 'computeHostHwSummary({status: {info: {gpus: [], cpu_quota: 0, nproc: 12, mem: {limit: 24.4}}}})') === "12 核 CPU · 24G 内存",
+      "cpu_quota=0 时应回退 nproc");
+    ok(run(C, 'computeHostHwSummary({status: {info: {gpus: [], cpu_quota: 12.5, nproc: 16, mem: {limit: 48}}}})') === "12.5 核 CPU · 48G 内存",
+      "小数 cpu_quota 应保留 1 位小数");
+    const cpuPrompt = run(C, 'computeAiPrompt("shared_host", D.hosts.find(h => h.id === "srv-cpu-shared"))');
+    has(cpuPrompt, "硬件：8 核 CPU · 32G 内存", "纯 CPU 共享主机复制给 AI 提示词应包含硬件摘要");
+
+    // 2) kpiComputeDrawer 保留 kind=custom 通用临时 Agent 于「其他可用主机」，排除已归入 Colab 池分组的临时主机
+    const dComp = drw(C, "#/kpi/compute");
+    clean(dComp, "#1397 算力抽屉含 custom 临时 Agent");
+    const iOther = dComp.indexOf(">其他可用主机<");
+    ok(iOther > 0, "算力抽屉应展示「其他可用主机」分组");
+    const otherSec = dComp.slice(iOther);
+    has(otherSec, "通用临时 Agent", "kind=custom 通用临时 Agent 应在「其他可用主机」中展示");
+    ok(!otherSec.includes("Colab 池内实例"), "已归入 Colab 池分组的临时主机不得重复出现在「其他可用主机」");
+  });
 };
