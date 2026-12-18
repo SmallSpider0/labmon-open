@@ -149,10 +149,11 @@ function colabDriveSetupMeta(pool) {
     };
   }
   const isPend = code === "pending" || code === "enable_pending";
+  const transient = rawCode === "network" || rawCode === "rate_limit";
   return {
     known: true, ready: false, protocol: 1, syncProtocol, autoSyncReady: false, scope, code,
     level: /** @type {"ok" | "warn" | "bad" | "mute"} */ (isPend ? "mute" : "warn"),
-    badge: isPend ? "Drive 体检中" : "Drive 待配置",
+    badge: isPend ? "Drive 体检中" : transient ? "Drive 网络波动" : "Drive 待配置",
     label: colabDriveErrorText(code),
     canBidirectional: false, upgradeRequired: false, checkedAt,
   };

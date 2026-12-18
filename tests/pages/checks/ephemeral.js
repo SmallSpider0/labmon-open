@@ -3037,6 +3037,13 @@ module.exports = function register(ctx) {
     ok(badLink.webViewLink === null, "非 https://drive.google.com/ 链接必须被拒绝：" + JSON.stringify(badLink));
     const unkErr = run(C, 'colabDriveErrorText("raw_internal_trace_secret_token")');
     ok(!unkErr.includes("secret_token") && unkErr.includes("稍后重试"), "未知错误码必须收敛为固定中文脱敏文案：" + unkErr);
+    for (const [code, badge] of Object.entries({
+      network: "Drive 网络波动", rate_limit: "Drive 网络波动", setup_required: "Drive 待配置",
+      login_required: "Drive 待配置", pending: "Drive 体检中", enable_pending: "Drive 体检中",
+    })) {
+      const meta = run(C, `colabDriveSetupMeta({drive_share_protocol: 1, drive_share_ready: false, drive_setup_code: "${code}"})`);
+      ok(meta.badge === badge, code + " 应显示" + badge);
+    }
     const setupApiDis = run(C, 'colabDriveSetupMeta({drive_share_protocol: 1, drive_share_ready: false, drive_setup_code: "api_disabled"})');
     has(setupApiDis.label, "Drive API", "api_disabled 应给出明确修复提示");
 
