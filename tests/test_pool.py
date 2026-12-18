@@ -4164,7 +4164,9 @@ class PoolSeriesTest(SmallTest):
         snap = {"generated": now, "hosts": [entry], "projects": [], "regs": [], "colors": {}, "notices": [], "wake": []}
         adm = U.view(boss, snap)["hosts"][0]["shared_board"]
         self.assertIn("p-bob", json.dumps(adm))
+        self.assertEqual(adm["members"], ["*"])
         clean = U.view(alice, snap, lite=True)["hosts"][0]["shared_board"]
+        self.assertNotIn("members", clean)
         rows = {r["name"]: r for r in clean["user_stats"]}
         self.assertEqual((rows["Alice"]["queued"], rows["Alice"]["weight"]), (1, 2))
         other = rows["Bob"]

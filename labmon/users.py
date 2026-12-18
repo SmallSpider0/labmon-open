@@ -3148,7 +3148,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     if board := nh.pop("shared_board", None):
         hid = h.get("id")
         if shared_views is None or hid in shared_views:
-            nh["shared_board"] = {k: v for k, v in board.items() if k not in ("member_weights", "user_stats", "my_stat")}
+            nh["shared_board"] = {k: v for k, v in board.items() if k not in ("members", "member_weights", "user_stats", "my_stat")}
             nh["shared_board"].update((shared_views or {}).get(hid, {}))
     if not isinstance(st, dict):
         return cast(HostView, nh)

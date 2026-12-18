@@ -96,15 +96,25 @@ module.exports = function register(ctx) {
     await run(C, 'extAct("save")');
     ok(JSON.stringify(calls[0]) === '["api/hosts/external/node",{"users":["alice"],"weight_pool":"east"}]', JSON.stringify(calls));
     node.users = ["alice"]; node.weight_pool = "pool"; node.member_weights = {alice: 2};
-    node.shared_board = {id: "node", gpus: 0, online: false, weight_pool: "pool", weight_pool_label: "主池",
-      user_stats: [{user: "alice", name: "甲", weight: 2, queued: 1, projects: {"proj-a": {queued: 1}}}]};
+    node.work_disk = {total: 1007 * 1024 ** 3, free: 954 * 1024 ** 3, work_b: 30 * 1024 ** 3, warn_gb: 20, stop_gb: 10};
+    node.status = {info: {gpus: [{uuid: "G0", i: 0, name: "RTX 4090", total: 24576, used: 512}], nproc: 16, cpu_used: 2, mem: {limit: 64, used: 12, anon: 8, cache: 4}}, running: [], waiting: []};
+    node.shared_board = {id: "node", gpus: 1, free_gpus: 1, sched_free_gpus: 1, online: true, members: ["alice"], weight_pool: "pool", weight_pool_label: "主池",
+      user_stats: [{user: "alice", name: "甲", weight: 2, deserved: 1, gpus: 0, running: 0, queued: 1, projects: {"proj-a": {queued: 1}}}]};
     C.fixtureNode = node;
     run(C, 'D.hosts = [fixtureNode]');
     const board = page(C, "#/pool/shared");
     has(board, 'data-drw="#/pool/shared/edit/node"'); has(board, "权重同步自 主池 · 竞争账仅计本机");
+    has(board, "成员：甲"); has(board, "pool-slim-bar"); has(board, "成员实时用量"); has(board, "×2");
+    has(board, '<span class="pres-lbl">本地盘</span>'); has(board, "当前无在跑或排队任务");
+    ok(!board.includes("bar big") && !board.includes("没有任务在跑。") && !board.includes("暂无等待任务"), "删掉旧大灰磁盘条与松散裸空态");
+    ok(board.indexOf('data-drw="#/pool/shared/edit/node"') < board.indexOf("pool-host-link"), "✎ 编辑应为主操作在主机详情链接之前");
     has(board, 'data-sch-grp="host:node:alice"');
     clickOn(C, "[data-sch-grp]", {schGrp: "host:node:alice"});
     has(page(C, "#/pool/shared"), "proj-a");
+    node.shared_board.user_stats = [];
+    const idleBoard = page(C, "#/pool/shared");
+    has(idleBoard, "成员实时用量"); has(idleBoard, "当前本机空闲，暂无成员占卡或排队");
+    node.shared_board.user_stats = [{user: "alice", name: "甲", weight: 2, deserved: 1, gpus: 0, running: 0, queued: 1, projects: {"proj-a": {queued: 1}}}];
     const edit = await open("#/pool/shared/edit/node");
     has(edit, "编辑共享主机"); has(edit, "收回共享");
     run(C, 'extSegAct("weight_mode", "local"); extWeightSet("alice", 5)');

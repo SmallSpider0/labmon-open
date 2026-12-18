@@ -1823,7 +1823,7 @@ def shared_board(h: Mapping, entry: Mapping, t: float, *, context: _StatsContext
     stats, active, total, contended, crank_n, hl_h = _pool_user_stats(
         cfg, by_host, [hv], items, shares, users_map=accounts, links=links, fcfg=fcfg, owner_cache=owners)
     return {**hv, **_load_metrics(cfg, by_host, [hv], flags, t),
-            **policy, "custom_weights": bool(policy["member_weights"]), "user_stats": stats,
+            **policy, "members": list(members), "custom_weights": bool(policy["member_weights"]), "user_stats": stats,
             "all_users": "*" in members, "member_count": len(members),
             "active_w": active, "total_w": total, "contended": contended, "crank_n": crank_n, "hl_h": hl_h}
 

@@ -1083,7 +1083,7 @@ function topbar(r, colab = null) {
       ]);
     }
     if (tab === "all") rightAct = poolNewBtn("mini-btn pri");
-    else if (LIVE && ME?.admin) rightAct = `<button class="btn mini-btn pri" type="button" ${canOps() ? 'data-drw="#/pool/shared/new"' : "disabled"}>+ 添加共享主机</button>`;
+    else if (LIVE && ME?.admin) rightAct = `<button class="btn mini-btn pri" type="button" ${canOps() ? 'data-drw="#/pool/shared/new"' : `disabled ${tip("当前入口无主机管理权限")}`}>+ 添加共享主机</button>`;
   } else if (r.kind === "colab") {
     title = "Colab池";
     const {realPools, sharedByOthers} = colab || colabPageModel();
