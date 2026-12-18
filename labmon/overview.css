@@ -320,7 +320,8 @@ body.mini .sfoot .nav { width: 40px; }
   .hrow-main:hover .pin-btn:not(.on), .hrow-main:focus-within .pin-btn:not(.on),
   .hc:hover .pin-btn:not(.on), .hc:focus-within .pin-btn:not(.on) { opacity: 1; }
   .pin-btn:hover { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
-  .hcust-hd[data-hsort]:hover, .colab-gpu-hd[data-cgrab-sort]:hover { color: var(--fg); background: var(--soft); }
+  .hcust-hd[data-hsort]:hover { color: var(--fg); background: var(--soft); }
+  .colab-gpu-hd[data-cgrab-sort]:hover { color: var(--fg); background: color-mix(in srgb, var(--accent) 16%, var(--soft)); }
   .hcust-x:hover { color: var(--fg); background: var(--line); }
 }
 /* 看板服务小卡（#166，hostcheck）：一格一项，提醒成立的那格染琥珀色；宽屏一行八格，中等宽度两行，窄屏两列；正常无维护默认折叠（#396） */
@@ -2981,16 +2982,17 @@ body.more-open { overflow: hidden; }
 .colab-gpu-desc { margin: 4px 0 0; line-height: 1.45; }
 .colab-gpu-desc code { padding: 0 4px; border-radius: 4px; background: var(--soft); font-size: 11.5px; color: var(--fg); }
 .colab-gpu-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 8px; container-type: inline-size; }
-.colab-gpu-sel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+.colab-gpu-rows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
 .colab-spec-hd { display: grid; grid-template-columns: minmax(0, 23fr) minmax(0, 26fr) minmax(0, 27fr) minmax(0, 24fr); gap: 0 8px; padding: 0 11px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
 .colab-gpu-row { min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; color: color-mix(in srgb, var(--fg) 70%, var(--muted)); }
 .colab-gpu-row.is-selected { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 5%, var(--card)); color: var(--fg); }
 .colab-gpu-row.sort-lift { border-color: var(--accent); background: var(--card); box-shadow: 0 8px 22px rgba(0, 0, 0, .22); }
-.colab-gpu-sel .sort-ph { border-radius: 9px; border: 2px dashed var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
-.colab-gpu-hd { flex: none; margin-right: -2px; }
-.colab-gpu-hd[data-cgrab-sort] { cursor: grab; touch-action: none; -webkit-touch-callout: none; padding: 4px 4px; margin: -4px -2px; border-radius: 5px; color: var(--muted); }
-.colab-gpu-hd.is-off { opacity: .35; cursor: default; }
-@media (pointer: coarse) { .colab-gpu-hd[data-cgrab-sort] { padding: 9px 7px; margin: -9px -3px; } }
+.colab-gpu-rows .sort-ph { border-radius: 9px; border: 2px dashed var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.colab-gpu-hd { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 22px; height: 26px; margin-right: -2px; border-radius: 6px; user-select: none; -webkit-user-select: none; }
+.colab-gpu-hd .ico { width: 14px; height: 14px; }
+.colab-gpu-hd[data-cgrab-sort] { cursor: grab; touch-action: none; -webkit-touch-callout: none; color: color-mix(in srgb, var(--fg) 72%, var(--muted)); background: color-mix(in srgb, var(--fg) 7%, transparent); transition: color .14s ease, background-color .14s ease; }
+.colab-gpu-hd.is-disabled { color: color-mix(in srgb, var(--muted) 45%, transparent); background: transparent; cursor: default; }
+@media (pointer: coarse) { .colab-gpu-hd[data-cgrab-sort] { width: 32px; height: 34px; margin: -4px -2px -4px -4px; } }
 .colab-gpu-head, .colab-gpu-name, .colab-gpu-mem, .colab-gpu-move { display: flex; align-items: center; gap: 6px; }
 .colab-gpu-head { flex-wrap: wrap; gap: 4px 10px; }
 .colab-gpu-head label { min-height: 26px; cursor: pointer; }
