@@ -3027,7 +3027,9 @@ body.more-open { overflow: hidden; }
 .colab-cap-probe { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); line-height: 1.4; overflow-wrap: anywhere; }
 .colab-cap-probe.is-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); color: var(--warn); }
 /* #1184/#1229 Colab 双角色等高分流、极简分步上手清单与轻量状态横幅（参考 Vercel/Linear/Modal/GitHub，单层细线分隔，零盒套盒、零虚线框、零像素 flex-basis） */
-.colab-top-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.colab-top-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%; }
+.colab-queue-empty { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; }
+.colab-top-acts .btn, .colab-queue-empty .btn { white-space: nowrap; }
 .colab-pool-sub { display: block; line-height: 1.55; overflow-wrap: anywhere; }
 .colab-sub-status { font-weight: 500; }
 .colab-sub-status.is-ok { color: var(--ok); }

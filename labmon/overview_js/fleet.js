@@ -1437,7 +1437,7 @@ function dBackLabel(hash) {
   if (d.k === "new") return "开新的";
   if (d.k === "colabedit") return "设置";
   if (d.k === "colaboauth") return "Drive 设置";
-  if (d.k === "colabgrab") return "抢卡设置";
+  if (d.k === "colabgrab") return "自动抢卡";
   if (d.k === "logtail") return "任务日志";
   if (d.k === "arch") return "已归档";
   if (d.k === "announce") return "全站公告";
