@@ -1365,7 +1365,15 @@ module.exports = function register(ctx) {
     calls.length = 0;
     const grabHtml = el(B, "drwp").innerHTML;
     has(grabHtml, "Colab 抢卡策略 · colab:boss");
+    has(grabHtml, "允许机型与默认顺位");
+    has(grabHtml, "未勾选的机型不会自动开启");
+    has(grabHtml, "# gpu=L4,A100");
+    has(grabHtml, "# vram=");
     has(grabHtml, 'class="colab-spec-hd"');
+    has(grabHtml, 'class="colab-gpu-sel"');
+    has(grabHtml, "第 1 顺位");
+    ok(!grabHtml.includes("data-cgrab-sort"), "仅选 1 档时不启用拖拽把手");
+    ok(!grabHtml.includes("draggable"), "拖拽排序复用 common.js sortBind，不使用原生 draggable");
     ok(!grabHtml.includes("colab-spec-track"), "已彻底去掉容易误解的灰底槽");
     const row = name => el(B, "drwp").innerHTML.split(`data-mk="accel-${name}"`)[1].split('data-mk="accel-')[0];
     has(row("T4"), "~13 GB");
@@ -1376,6 +1384,13 @@ module.exports = function register(ctx) {
     const ovCss = require("fs").readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
     has(ovCss, ".colab-spec { display: grid; grid-template-columns: minmax(0, 23fr) minmax(0, 26fr) minmax(0, 27fr) minmax(0, 24fr);");
     has(ovCss, ".colab-spec-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow: hidden; }");
+    has(ovCss, ".colab-gpu-hd[data-cgrab-sort] { cursor: grab; touch-action: none;");
+    has(ovCss, "@media (pointer: coarse) { .colab-gpu-hd[data-cgrab-sort]");
+    has(ovCss, ".colab-gpu-row.sort-lift {");
+    has(ovCss, ".colab-gpu-sel .sort-ph {");
+    ok(/@media\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.colab-gpu-hd\[data-cgrab-sort\]:hover/.test(ovCss),
+      "拖拽把手悬停样式须限定在精确指针媒体查询内");
+    has(ovCss, ".colab-gpu-model { order: 2; flex-basis: 100%; padding-left: 0; }");
     has(row("T4"), 'class="colab-sbar is-vram" style="width:16.7%"');
     has(row("T4"), 'class="colab-sbar is-tflops"');
     has(row("T4"), '~1.1–1.8 CU/h');
@@ -1408,14 +1423,35 @@ module.exports = function register(ctx) {
     await act("gpu-mem", 0);
     has(row("T4"), "~13 GB");
     await act("gpu-add", "L4");
+    has(el(B, "drwp").innerHTML, "拖拽 ⋮⋮ 或点 ↑↓ 调顺位");
+    has(row("T4"), "data-cgrab-sort");
+    has(row("T4"), "第 1 顺位");
+    has(row("L4"), "data-cgrab-sort");
+    has(row("L4"), "第 2 顺位");
+    ok(!row("A100").includes("data-cgrab-sort"), "未勾选行不得渲染拖拽把手");
     await act("gpu-mem", 1);
     ok(!run(B, 'CGRAB.cfg.targets[1].high_mem'), "固定档位拒绝开关操作");
     await act("gpu-add", "A100");
+    has(row("A100"), "第 3 顺位");
     await act("gpu-mem", 2);
+    // sortBind 拖拽调序：把第 3 顺位 A100 拖到第 1 位，即时同步顺位号，再拖回验证等价于后续 ↑↓
+    run(B, 'SORTS.find(x => x.handle === ".colab-gpu-hd[data-cgrab-sort]").drop({}, 2, 0)');
+    has(row("A100"), "第 1 顺位");
+    has(row("T4"), "第 2 顺位");
+    has(row("L4"), "第 3 顺位");
+    run(B, 'SORTS.find(x => x.handle === ".colab-gpu-hd[data-cgrab-sort]").drop({}, 0, 2)');
+    has(row("T4"), "第 1 顺位");
+    has(row("L4"), "第 2 顺位");
+    has(row("A100"), "第 3 顺位");
     await act("gpu-down", 1);
     await act("gpu-rm", 0);
     has(row("A100"), 'aria-label="A100 高内存" data-cgrab="gpu-mem" data-tid="0" checked');
+    has(row("A100"), "第 1 顺位");
     has(row("A100"), "~167 GB");
+    // 取消后重新勾选 T4 应追加到末尾，再移除以保持后续断言基线
+    await act("gpu-add", "T4");
+    has(row("T4"), "第 3 顺位");
+    await act("gpu-rm", 2);
     await act("gpu-add", "v6e1");
     await act("gpu-add", "v5e1");
     await act("gpu-up", 3);
@@ -2852,8 +2888,8 @@ module.exports = function register(ctx) {
     run(C, 'nav("#/colab/grab/colab%3Amemberoff")');
     await new Promise(r => setTimeout(r, 15));
     const hDrwMem = el(C, "drwp").innerHTML;
-    has(hDrwMem, "目标显卡");
-    ok(!/data-cgrabf=|data-cgrab="(?:gpu-|save-cfg)/.test(hDrwMem), "成员不可编辑抢卡配置");
+    has(hDrwMem, "允许机型");
+    ok(!/data-cgrabf=|data-cgrab="(?:gpu-|save-cfg)|data-cgrab-sort/.test(hDrwMem), "成员不可编辑或拖拽抢卡配置");
     clean(hDrwMem, "#1214 普通成员抢卡抽屉");
     has(hDrwMem, 'data-colab-supply="colab:memberoff" data-supply-kind="offline_frozen"');
     ok(!hDrwMem.includes("可能计费") && !hDrwMem.includes("结果抢救"), "普通成员抢卡抽屉不得泄露池主风险字段");
@@ -3449,7 +3485,7 @@ module.exports = function register(ctx) {
     has(hGrab, "保存抢卡策略");
     const grabHead = hGrab.split("</header>")[0];
     has(grabHead, 'data-help="colab_queue_grab"');
-    has(grabHead, "有排队自动按顺位申请，无需手动抢卡");
+    has(grabHead, "限定允许开启的机型与默认顺位，有排队自动按需申请");
     const shortcut = 'data-copy="请把后续实验提交到 colab:boss">复制给 AI 使用此池</button>';
     ok(!bossCard.includes(shortcut) && !hGrab.includes(shortcut), "有排队但尚未发起申请时不展示空态入口");
     run(COwn, 'Object.assign(D.colab_pools[0], {waiting:[],waiting_total:0}); render(false);');
