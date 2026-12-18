@@ -35,7 +35,7 @@ from .model import (
     colab_pool_owner, is_colab_pool_id, lease_work_dir, is_pool_owned_session,
 )
 from .pools import _POOL_SELECT, _is_member_in_conn, _pool_grab, _require_member_in_tx, ensure_migrated
-from .guard import reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
+from .guard import _vm_stopping, reconcile_guard_report_in_tx, rescue_notice, result_release_decision, supply_blocked
 from .model import _notify_colab_grab
 from .provider import _ensure_lease_owner_checked_in_tx, flush_pool_side_effects, is_pool_dispatch_frozen
 
@@ -245,7 +245,7 @@ def _reserve_warm_card_launch_in_tx(
     from .. import agent as AG
     sname = str(card["session_name"])
     hid = str(card.get("host_id") or _new_host_id_for_session(sname))
-    if not is_pool_owned_session(sname, grab, pool_id=pid) or result_release_decision(card, now=now) != "allow":
+    if _vm_stopping(card) or not is_pool_owned_session(sname, grab, pool_id=pid) or result_release_decision(card, now=now) != "allow":
         return {"bound": False, "reason": "未确认归属或结果尚未交付"}
     # 每次热卡启动/复用任务无条件分配全新唯一 instance_id，彻底隔离前任 Agent 令牌、旧 sync 与旧保活回执
     iid = f"inst-{secrets.token_hex(6)}"
@@ -1187,14 +1187,21 @@ def cancel_unsent_append(conn, vm, now):
     return False
 
 
-def settle_start_stop(conn, pid, grab, name, slot, now, events, *, release=False, safe_failure=False):
+def settle_start_stop(conn, pid, grab, name, slot, now, events, *, release=False, safe_failure=False, failure=None):
     """先保留停机意图，再消费原派发身份。准备未撤销时仍须等待实例确认。"""
     vm = grab["warm_cards"][name]
+    first = slot is vm and not _append_reservation(slot)
     release = release or slot.get("reset_release") or vm.get("state") in ("releasing", "draining_release")
     if not settle_unstarted(conn, vm, slot, now, safe_failure=safe_failure):
         return False
+    # 结转成功才消费一次尝试。撤销准备的确认只兑现释卡意图，不再计数。
+    reason = vm.get("release_reason") or "启动前取消并释卡"
+    if first and failure is not None:
+        count = vm["start_fail_count"] = int(vm.get("start_fail_count") or 0) + 1
+        if count >= 3 and not release:
+            release = True
+            reason = f"热卡连续 {count} 次启动租约失败（{failure or 'worker 启动异常'}），自动转入两阶段释放"
     if release:
-        reason = vm.get("release_reason") or "启动前取消并释卡"
         if vm.get("cancel_prepare") or vm.get("append_cancel"):
             vm.update(state="reconcile_hold", hold_from="cancel_prepare", release_after_cancel=True, release_reason=reason)
         else:
@@ -1214,22 +1221,10 @@ def _reconcile_start_failure_in_tx(
     vm = report.grab["warm_cards"][report.sname]
     if start_safe:
         if not settle_start_stop(conn, report.pid, report.grab, report.sname, report.card, report.now,
-                                 report.events, safe_failure=True):
+                                 report.events, safe_failure=True, failure=reset_err):
             return False, None
         report.out["start_failed_reconciled"] = True
-        if vm.get("state") == "releasing":
-            return True, None
-        if report.card is not vm or report.card.get("hold_from") == "cancel_prepare":
-            return False, None
-        fc = int(report.card.get("start_fail_count") or 0) + 1
-        report.card["start_fail_count"] = fc
-        if fc >= 3:
-            _enter_releasing_in_tx(
-                report.pid, report.owner, report.sname, report.card, report.grab, report.now,
-                reason=f"热卡连续 {fc} 次启动租约失败（{reset_err or 'worker 启动异常'}），自动转入两阶段释放",
-                events=report.events,
-            )
-            need_flush = True
+        need_flush = vm.get("state") == "releasing"
     else:
         report.card.setdefault("start_accepted_at", report.now)
         reason = f"热卡启动结果未明（{reset_err or 'start_uncertain'}），已隔离防重复执行"
@@ -1586,7 +1581,7 @@ def _append_target(conn, pid, grab, card, now, lease_id, instance_id):
     from ..state import load_json
     rec = load_json(EP._file(hid), None) if hid else None
     pl = (rec or {}).get("pool_lease") or {}
-    if (not rec or rec.get("want_stop") or rec.get("state") != "online" or not rec.get("synced_once") or rec.get("host_id") != hid
+    if (not rec or _vm_stopping(card, rec) or rec.get("state") != "online" or not rec.get("synced_once") or rec.get("host_id") != hid
             or pl.get("slot_protocol") != 1 or pl.get("instance_id") != instance_id or len(pl.get("active_slots") or []) != len(card_slots(card))
             or rec.get("colab_pool") != pid or card.get("append_cancel")
             or not all(_running_lease_matches(rec, slot, hid, instance_id) for slot in card_slots(card))):
@@ -1630,6 +1625,10 @@ def _pack_candidate(conn, pid, grab, card, now, job_id, board_jobs, room, histor
             continue
         plan = DP.plan_for(job, policy)
         if not plan or (plan["mode"] in ("auto", "off") and not prepared and card.get("sync_protocol") != 1):
+            continue
+        # 一个工作区只有一份代码。不同输入源或绑定代次须等旧任务结束，不能覆盖在跑任务。
+        current = room.inputs.get((job["submitted_by"], job["project"]))
+        if current is not None and plan.get("pull") and current != plan:
             continue
         jid = job["job_id"]
         replaced = _superseded_grabs(grab, set(), jid)
@@ -1760,7 +1759,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         return {"bound": False, "reason": "整池处于切主冻结态"}
     if not is_pool_owned_session(card.get("session_name"), grab, pool_id=pid):
         return {"bound": False, "reason": "热卡归属尚未确认"}
-    if supply_blocked(pid, now) or result_release_decision(card, now=now) != "allow" or card.get("guard_state") in ("releasing", "fallback"):
+    if supply_blocked(pid, now) or result_release_decision(card, now=now) != "allow" or _vm_stopping(card):
         return {"bound": False, "reason": "供给端或结果尚未完成核对"}
     if card.get("state") != "warm_idle" or card.get("append_cancel"):
         return {"bound": False, "reason": f"热卡当前状态为 {card.get('state')}"}
@@ -1838,7 +1837,6 @@ def _reserve_online_warm_card_reuse_in_tx(
     _reserve_start(card, payload, now, sched_job.get("est_min"))
     if plan["mode"] == "auto":
         card["previous_lease_id"] = card.get("lease_id")
-    card.pop("slot_batch", None)
     card.update(
         lease_id=lid,
         lease_gen=lease_gen,
@@ -1904,7 +1902,7 @@ def _verify_start_dispatch_preconditions(
         start = _StartIdentity(pid, hid, iid, lid, aid, jid, lease_gen, request_id)
         vm, c = _pending_start(grab, start)
         if (not c or not vm or c.get("project") != proj or vm.get("missing_count") or vm.get("identity_conflict")
-                or vm.get("state") == "releasing" or not is_pool_owned_session(vm.get("session_name"), grab, pool_id=pid)):
+                or _vm_stopping(vm) or not is_pool_owned_session(vm.get("session_name"), grab, pool_id=pid)):
             return False, "stale_card"
         if c.get("start_deadline") and now >= c["start_deadline"]:
             return False, "start_timeout"
@@ -2052,7 +2050,8 @@ def _reject_start_ack(start: _StartIdentity, now: float, ack: Mapping[str, Any])
                 if c is not None:
                     c["start_requests"][start.request_id] = "refused" if explicit_unexecuted else "unknown"
                     if explicit_unexecuted:
-                        card_hit = settle_start_stop(conn, start.pid, grab, vm["session_name"], c, now, events)
+                        card_hit = settle_start_stop(conn, start.pid, grab, vm["session_name"], c, now, events,
+                                                     failure=err_msg)
                     elif may_have_started(c):
                         c.update(state="reconcile_hold", hold_from="stale_gen_reject",
                                  reconcile_reason=f"重派启动遇代次落后或未证明未执行拒收（{err_msg}），已隔离防重复执行")

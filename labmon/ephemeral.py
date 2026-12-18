@@ -1877,6 +1877,7 @@ def sync_agent_state(
             "state": state,
             "managed_release": bool(managed),
             "drained": meta.get("drained") is not False,
+            "release_pending": bool(meta.get("release_pending")),
             "synced_once": bool(rec.get("synced_once")) or (not closing),
             "phase": timing.eff_phase,
             "closing": closing,

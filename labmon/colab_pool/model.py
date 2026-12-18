@@ -27,7 +27,7 @@ DEFAULT_MAX_CONCURRENT = 5
 DEFAULT_CONCURRENCY_MODE = "auto"
 PACK_POLICIES = ("pool", "same_user", "off")
 DEFAULT_PACK_POLICY = PACK_POLICIES[0]
-MAX_VM_SLOTS = 4
+MAX_VM_SLOTS = 32  # 防失控安全护栏，正常并发按显存、RAM、CPU、GPU 利用率和清单 par 放行
 INFLIGHT_GRAB_STATES = frozenset({"submitting", "running", "handoff", "needs_reconcile"})
 PROBE_COOL_S = 1800
 EMPTY_POOL_COOL_S = 60
@@ -1326,11 +1326,9 @@ def _launching_queue_counts(grab: Mapping[str, Any]) -> dict[int, int]:
 
 def _pool_requires_drive_sync_from_ps(ps: Mapping[str, Any]) -> bool:
     """从 provider_state 判定 Colab 池是否启用了 Drive C1 断点/产物同步要求（唯一实现）。"""
-    if ps.get("drive_share_ready") or ps.get("drive_sync_ready"):
-        return True
     if isinstance(ps.get("require_drive_sync"), bool):
         return bool(ps["require_drive_sync"])
-    if ps.get("drive_sync") is True:
+    if ps.get("drive_share_ready") or ps.get("drive_sync_ready") or ps.get("drive_sync") is True:
         return True
     drv = ps.get("drive")
     if isinstance(drv, Mapping) and (

@@ -304,13 +304,26 @@ class TestWorkerHwEnvAndTimeoutWatchdog(LargeTest):
                     self.assertAlmostEqual(w2._job_mono_elapsed(ad_job, mono_now=5011.0), 121.0, places=1)
 
 
+def _settle_on_withdraw(ag):
+    """模拟 worker 在撤登记之后完成下一轮结转。"""
+    withdraw = ag._withdraw_slot
+
+    def advance(path, previous=None):
+        stamp = withdraw(path, previous)
+        ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps(
+            dict(running=[], queues=[], t=time.time(), settled_through=time.monotonic())))
+        return stamp
+
+    ag._withdraw_slot = advance
+
+
 class TestEphemeralAgentWarmReuse(LargeTest):
     """EphemeralAgent 串行租约执行器：热卡连跑、显存未归零阻断、三截止时间与多成员刷新。"""
 
     def _mk_agent(self, td: str, *, colab_pool: str | None = "colab:alice",
                   vram_check_fn=None, mono_box=None, idle_release_s: float = 0.0,
                   release_confirm_s: float = 30.0, install_worker: bool = True,
-                  managed_release: bool = False):
+                  managed_release: bool = False, settle=True):
         base = Path(td)
         wh = base / "wdir" / "labmon"
         if install_worker:
@@ -344,13 +357,24 @@ class TestEphemeralAgentWarmReuse(LargeTest):
             hdir = Path(ag._host_dir())
             hdir.mkdir(parents=True, exist_ok=True)
             ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": []}))
-            orig_ov = ag._op_override
-            def _ov_refresh(p_ov):
-                res_ov = orig_ov(p_ov)
-                ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()}))
-                return res_ov
-            ag._op_override = _ov_refresh  # type: ignore[method-assign]
+            if settle:
+                _settle_on_withdraw(ag)
         return ag, base
+
+    def test_manual_drain_rejects_before_worker_add(self):
+        ag, _ = self._mk_agent(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(ag.stop)
+        path = Path(ag._host_dir()) / "overrides.json"
+        manual = [dict(kind="drain", by="admin")]
+        ST.write_atomic(path, json.dumps(manual))
+        with mock.patch.object(LA.subprocess, "run") as run:
+            result = ag.execute_op("pool_lease_start", dict(lease_id="lease", attempt_id="att", gen=1,
+                                   project="proj-a", job_name="j", line="j|echo ok", sync_wait=True))
+        run.assert_not_called()
+        data = result["data"]
+        self.assertEqual((data["stage"], data["start_safe"]), ("start_failed", True))
+        self.assertEqual((data["unexecuted"], data["uncertain"]), (True, False))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), manual)
 
     def test_start_reset_next_job_for_three_members_and_guard_non_pool(self):
         with tempfile.TemporaryDirectory() as td:
@@ -729,8 +753,7 @@ class TestRedteamP0Closures(LargeTest):
             ag._managed_release = True
             Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
-            orig_ov_e = ag._op_override
-            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov_e(p_ov))[1]  # type: ignore[method-assign]
+            _settle_on_withdraw(ag)
             seen_ops: list[tuple[str, dict]] = []
             def _route_op(op, payload=None, **_kw):
                 p = dict(payload or {})
@@ -799,8 +822,7 @@ class TestRedteamP0Closures(LargeTest):
             ag._managed_release = True
             Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
-            orig_ov_p3 = ag._op_override
-            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov_p3(p_ov))[1]  # type: ignore[method-assign]
+            _settle_on_withdraw(ag)
             ag._wait_drive_sync_converged = lambda *_a, **_kw: (False, "断点上传 503")  # type: ignore[method-assign]
             try:
                 ag.execute_op("pool_lease_start", {"lease_id": "l-p3", "attempt_id": "att-p3", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1", "require_drive_sync": True, "sync_wait": True})
@@ -829,6 +851,26 @@ class TestRedteamP0Closures(LargeTest):
             "pool_lease": {"warm_state": "releasing", "stage": "cleaned", "lease_id": a1["lease_id"], "attempt_id": a1["attempt_id"], "lease_gen": c_mid["lease_gen"]},
         }, t=now + 8)
         self.assertEqual(CLP.get_pool_host_view("colab:alice", who=alice, t=now + 9)["warm_cards"][0]["state"], "releasing")
+
+    def test_three_refusals_do_not_requeue_on_same_vm_forever(self):
+        now, pid, hid = 1796100000., "colab:alice", "colab-retry"
+        _, owner, _, _, _ = _setup_pool_env(self, now=now)
+        _register_online_pool_card(hid, "inst-retry", now=now)
+        args = owner, "proj-a", pid, "jobs.txt"
+        CLP.queue_new(*args, t=now)
+        jid = CLP.queue_add(*args, ["next|echo ok"], t=now)["job_ids"]["next"]
+        calls = []
+
+        def refuse(host, op, payload):
+            calls.append(payload["attempt_id"])
+            return dict(ok=False, rc=2, data=dict(unexecuted=True, reason="state_reject"))
+
+        for i in range(4):
+            with self.assertRaises(CLP.ColabPoolError):
+                CLP.dispatch_pool_lease_start(pid, hid, jid, t=now+i, dispatch_fn=refuse)
+        self.assertEqual(len(set(calls)), 3)
+        self.assertEqual(CLP.get_pool_host_view(pid, who=owner, t=now+5)["warm_cards"][0]["state"], "releasing")
+        self.assertEqual(CLP.queue_ls(owner, "proj-a", pool_id=pid)[0]["rows"][0]["raw_status"], "queued")
 
     def test_p0_04_start_ack_timeout_keeps_start_pending_vs_explicit_reject_rollback(self):
         now = 1796100000.0
@@ -1100,8 +1142,7 @@ class TestRedteamR2AndRealE2EClosures(LargeTest):
             ag._worker_running = lambda: True  # type: ignore[method-assign]
             Path(ag._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
-            orig_ov_pd = ag._op_override
-            ag._op_override = lambda p_ov: (ST.write_atomic(Path(ag._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov_pd(p_ov))[1]  # type: ignore[method-assign]
+            _settle_on_withdraw(ag)
             try:
                 self.assertEqual(ag.execute_op("pool_lease_reset", {"lease_id": "l0", "attempt_id": "a0", "gen": 1})["rc"], 2)
                 self.assertEqual(ag.execute_op("pool_lease_start", {"instance_id": "wrong", "lease_id": "l1", "attempt_id": "a1", "gen": 1, "project": "proj-a", "job_name": "j1", "line": "j1|echo 1"})["rc"], 2)
@@ -1434,8 +1475,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
             ag3._worker_running = lambda: True  # type: ignore[method-assign]
             Path(ag3._host_dir()).mkdir(parents=True, exist_ok=True)
             ST.write_atomic(Path(ag3._host_dir()) / "status.json", json.dumps({"running": [], "queues": []}))
-            orig_ov3 = ag3._op_override
-            ag3._op_override = lambda p_ov: (ST.write_atomic(Path(ag3._host_dir()) / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov3(p_ov))[1]  # type: ignore[method-assign]
+            _settle_on_withdraw(ag3)
             try:
                 sent_p: list[dict] = []
                 def _lose_ack(_h, _op, p):
@@ -1476,8 +1516,7 @@ class TestRedteamR3SurgicalClosures(LargeTest):
             hdir = Path(ag._host_dir())
             hdir.mkdir(parents=True, exist_ok=True)
             ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": []}))
-            orig_ov_r2 = ag._op_override
-            ag._op_override = lambda p_ov: (ST.write_atomic(hdir / "status.json", json.dumps({"running": [], "queues": [], "t": time.time(), "settled_through": time.monotonic()})), orig_ov_r2(p_ov))[1]  # type: ignore[method-assign]
+            _settle_on_withdraw(ag)
             ag.execute_op("pool_lease_start", {"instance_id": "inst-r2p1", "lease_id": "l-p1", "attempt_id": "att-p1", "gen": 1, "project": "proj-a", "job_name": "jp1", "line": "jp1|echo 1", "sync_wait": True})
             # 写入 250 条旧项目事件（超过单批上限 200 条）
             ev_lines = [json.dumps({"t": now + i, "kind": "info", "project": "proj-a", "msg": f"ev-{i}"}) for i in range(250)]

@@ -7,7 +7,7 @@ import sqlite3
 
 from .. import colab_drive_sync as DS, store as DB
 from ..worker import pure as WP
-from .model import (ColabPoolError, _actor_name, _json_loads_dict, _pool_requires_drive_sync_in_conn,
+from .model import (ColabPoolError, _actor_name, _json_loads_dict, _provider_row, _pool_requires_drive_sync_in_conn,
                     colab_pool_owner)
 
 PIP_CACHE = "/tmp/labmon/pip-cache"
@@ -70,6 +70,11 @@ def bindings(conn, pid):
 def policy(conn, pid, now, ps=None):
     from .. import agent
     status = agent.provider_status(pid, t=now)
+    if ps is None:
+        row = _provider_row(conn, pid)
+        ps = _json_loads_dict(row[0]) if row else {}
+    if isinstance(ps.get("require_drive_sync"), bool):
+        status = dict(status, require_drive_sync=ps["require_drive_sync"])
     required = _pool_requires_drive_sync_in_conn(conn, pid, ps=ps, status=status)
     # 心跳丢失或旧端接管时仍须识别已绑定的成员，避免降级成纯计算。
     return status, bindings(conn, pid), required
@@ -83,6 +88,8 @@ def plan_for(job, policy_data):
         return None
     if opts.get("drive") == "none":
         return dict(version=1, mode="off")
+    if status.get("require_drive_sync") is False and not (opts.get("drive") or opts.get("pull")):
+        return dict(version=1, mode="off" if status.get("sync_protocol") else "unavailable")
     name = job["submitted_by"].lower()
     binding = shares.get(name) or {}
     if not status.get("drive_sync_ready") or binding.get("state") != "shared" or not binding.get("folder_id"):

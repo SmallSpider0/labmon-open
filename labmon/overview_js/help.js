@@ -482,10 +482,10 @@ const HELP_TIPS = {
     deep: "colab",
   },
   colab_policy: {
-    title: "拼卡与空闲释卡",
-    def: "默认同池共享容器和显卡，池主可限同用户或关闭拼卡。",
+    title: "同卡并行与释卡",
+    def: "按资源余量和 par= 并行。同用户同项目共享输入，日志和断点按任务分开。",
     pts: [
-      "写 vram= 或有历史峰值才拼卡，excl=gpu 可独占。",
+      "写 vram= 或有峰值才拼卡，excl=gpu 独占。",
       "可设超时和 CU 上限，空闲设 0 立即释卡。",
     ],
     sec: "standalone",

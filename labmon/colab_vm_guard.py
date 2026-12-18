@@ -532,7 +532,7 @@ def guard_loop(root):
 def _bind(state, payload, now):
     for key in ("prepare", "prepare_until", "prepare_append", "prepare_gen", "cancelled_prepares", "autonomous_timeout", "drive_error", "sync_fail_count", "drive_stage", "delivery_accepted", "progress_until"):
         state.pop(key, None)
-    state.update(sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
+    state.update(workspace_protocol=1, sync_mode=payload.get("sync_mode"), attempt_id=payload["attempt_id"], lease_id=payload["lease_id"],
                  lease_gen=payload.get("gen", payload.get("lease_gen")), guard_state="active",
                  compute_state="starting", result_state="unknown", require_drive_sync=bool(payload.get("require_drive_sync")),
                  project=payload.get("project"), submitted_by=payload.get("submitted_by"), jobs_name=payload.get("jobs_name"),

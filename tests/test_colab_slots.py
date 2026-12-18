@@ -81,6 +81,8 @@ class SlotAccounting(MediumTest):
 
 
 class _SlotFixture:
+    first_hints = "vram=4 cpus=2 ram=3"
+
     def setUp(self):
         self.now = 1796000000.
         self.root, owner, member, self.third, _ = warm._setup_pool_env(self, now=self.now)
@@ -91,7 +93,8 @@ class _SlotFixture:
         for actor, key, size in ((owner, "a", 4), (member, "b", 8)):
             args = actor, "proj-" + key, self.pid, "jobs.txt"
             pool.queue_new(*args, t=self.now)
-            pool.queue_add(*args, [f"{key}|echo ok # vram={size} cpus=2 ram=3 max_cu=5"], t=self.now)
+            hints = self.first_hints if key == "a" else f"vram={size} cpus=2 ram=3"
+            pool.queue_add(*args, [f"{key}|echo ok # {hints} max_cu=5"], t=self.now)
         with store.colab_read_conn() as db:
             jobs = dict(db.execute("SELECT name,job_id FROM colab_jobs"))
         self.second = jobs["b"]
@@ -325,6 +328,29 @@ class Packing(_SlotFixture, MediumTest):
         ephemeral.save_json(path, raw)
         self.assertTrue(self.dispatch()["confirmed_running"])
 
+    def test_release_blocks_dispatch_and_recheck(self):
+        self.sample_room()
+        path = ephemeral._file(self.hid)
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("closing", "drained", "release_pending", "want_stop"):
+            ephemeral.save_json(path, dict(rec, **{key: True}))
+            with self.subTest(key=key), self.assertRaises(model.ColabPoolError):
+                self.dispatch()
+        ephemeral.save_json(path, rec)
+        slot = self.append_slot()
+        ephemeral.save_json(path, dict(rec, want_stop=True))
+        ok, _ = leases._verify_start_dispatch_preconditions(
+            self.pid, self.hid, self.iid, self.lid, "second", self.second, "proj-b", slot["gen"], self.now+1, "late")
+        self.assertFalse(ok)
+
+    def test_explicit_sync_off_with_capable_provider(self):
+        self.config(require_drive_sync=False)
+        self.change_card(lambda db, state, vm: vm.update(sync_protocol=1))
+        status = dict(online=True, reconciled=True, drive_share_ready=True, drive_sync_ready=True, sync_protocol=1)
+        with patch.object(agent, "provider_status", return_value=status):
+            self.assertFalse(self.append_slot()["require_drive_sync"])
+        self.assertFalse(self.card_from_disk()["slot_states"][1]["require_drive_sync"])
+
     def test_gate_boundaries_and_reserved_delta(self):
         for sample in (dict(free=13*1024-1), dict(util=90), dict(util=None), dict(used=22.1),
                        dict(cpus=3), dict(age=common.STATUS_STALE_S+1)):
@@ -443,6 +469,43 @@ class Packing(_SlotFixture, MediumTest):
             self.assertFalse(s["project"])
             self.assertFalse(s["job_name"])
             self.assertTrue({"attempt_id", "job_id", "progress", "artifact_dir"}.isdisjoint(s))
+
+
+class LightPacking(_SlotFixture, MediumTest):
+    first_hints = "vram=1 cpus=1 ram=1"
+
+    def test_six_on_t4_then_exact_limits(self):
+        args = self.owner, "proj-a", self.pid, "jobs.txt"
+        self.change_card(lambda db, state, vm: vm.update(accel="T4"))
+        pool.queue_par(*args, 6, t=self.now)
+        jobs = pool.queue_add(*args, [f"j{i}|echo ok # vram={size} cpus=1 ram=1"
+                                     for i, size in enumerate([1]*5+[10, 9])], t=self.now)["job_ids"]
+        pl = self.heartbeat({})["pool_lease"]
+
+        def dispatch(i, util=89):
+            gpu = dict(i=0, name="T4", uuid="card", total=16384, used=0, free=16384, util=util)
+            info = dict(gpus=[gpu], mem=dict(limit=32, used=1), nproc=8)
+            status = dict(t=self.now, info=info, running=[], waiting=[], external=[], queues=[])
+            ephemeral.save_json(agent._state_file(self.hid), dict(last_sync=self.now, status=status))
+            res = pool.dispatch_pool_lease_start(self.pid, self.hid, jobs[f"j{i}"], t=self.now,
+                dispatch_fn=lambda *_: dict(ok=True, data=dict(accepted=True, stage="running", warm_state="busy")))
+            self.assertTrue(res["confirmed_running"])
+            self.assertEqual(res["lease_id"], self.lid)
+            pl["active_slots"].append(dict(pl["active_slots"][0], attempt_id=res["attempt_id"], lease_gen=res["gen"]))
+            self.save_agent(ephemeral._norm_pool_lease_meta(pl))
+
+        for i in range(5):
+            dispatch(i)
+        self.assertEqual(len(self.view()["slots"]), 6)
+        self.assertEqual(self.view()["reserved_vram_gb"], 6)
+        with self.assertRaises(model.ColabPoolError):
+            dispatch(6)
+        pool.queue_par(*args, 7, t=self.now)
+        with self.assertRaises(model.ColabPoolError):
+            dispatch(5)
+        with self.assertRaises(model.ColabPoolError):
+            dispatch(6, util=90)
+        dispatch(6)
 
 
 class SlotRestart(_SlotFixture, LargeTest):
@@ -1455,6 +1518,23 @@ class SlotLifecycle(_SlotFixture, MediumTest):
         self.assertEqual(identity, dict(attempt_id=next_job["attempt_id"], lease_id=next_job["lease_id"],
                                         lease_gen=next_job["gen"]))
 
+    def test_auto_append_refusal_never_counts_against_running_neighbor(self):
+        from labmon.colab_pool import sync
+        self.change_card(lambda db, state, vm: vm.update(vm_launch_op_id="launch", start_fail_count=2))
+        plan = dict(mode="auto", version=1, relative_dir="demo", binding_id="key", binding_generation=1, pull=True)
+        with patch.object(leases.DP, "plan_for", return_value=plan), patch.object(leases.DP, "valid_start", return_value=True):
+            start = self.start_request(self.append_slot(prepared=True))
+        self.assertTrue(leases._reject_start_ack(start, self.now+2, self.refusal())["rolled_back"])
+        self.assertFalse(leases._reject_start_ack(start, self.now+3, self.refusal())["rolled_back"])
+        def cancel(db, state, vm):
+            ack = dict(vm["append_cancel"], state="prepare_cancelled")
+            self.assertNotIn("release_after_cancel", vm)
+            sync.exchange(db, self.pid, state, dict(sync_protocol=1), dict(sync_receipts=[ack]), self.now+4, [])
+            self.assertNotIn("append_cancel", vm)
+            self.assertEqual((vm["state"], vm["attempt_id"], vm["start_fail_count"]), ("busy", self.aid, 2))
+            self.assertNotIn("stop_op_id", vm)
+        self.change_card(cancel)
+
     def test_last_append_release_waits_for_cancel_after_refusal(self):
         from labmon.colab_pool import sync
         self.change_card(lambda db, state, vm: vm.update(vm_launch_op_id="launch"))
@@ -1850,6 +1930,25 @@ class SlotLifecycle(_SlotFixture, MediumTest):
             agent.sync(self.hid, dict(usage=[dict(project="proj-a", attempt_id=self.aid)]),
                        t=self.now+5, instance_id=self.iid)
         self.assertEqual(exc.exception.code, 403)
+
+    def test_next_lease_after_two_cleanups_restores_only_new_project(self):
+        ag = self.policy_agent()
+        self.clean_and_sync(ag, "a", ["proj-b"])
+        self.clean_and_sync(ag, "b", [])
+        jid = pool.queue_add(self.member, "proj-b", self.pid, "jobs.txt", ["next|echo ok # vram=1"],
+                             t=self.now+4)["job_ids"]["next"]
+        (Path(ag.worker_home)/"labmon_worker.py").touch()
+        def dispatch(host, op, p):
+            return ag.execute_op(op, dict(p, sync_wait=True))
+        with patch.object(ag, "_worker_running", return_value=True), patch.object(
+                ag, "_register_lease_queue", return_value=subprocess.CompletedProcess([], 0)):
+            result = pool.dispatch_pool_lease_start(self.pid, self.hid, jid, t=self.now+5, dispatch_fn=dispatch)
+        self.assertTrue(result["confirmed_running"], result)
+        self.assertEqual(ag.sync_once(), (True, 200))
+        self.assertEqual(leases.slot_projects(self.pid, self.hid, self.iid), {"proj-b"})
+        sched = json.loads((Path(ag._host_dir())/"sched.json").read_text(encoding="utf-8"))
+        self.assertEqual(sched["allowed_projects"], ["proj-b"])
+        self.assertEqual(self.card_from_disk()["state"], "busy")
 
     def request_second_reset(self):
         resets = []
@@ -2287,7 +2386,7 @@ class AgentSlots(LargeTest):
         self.root = fixtures.isolated(self)
         self.checks = []
         self.ag, _ = warm.TestEphemeralAgentWarmReuse._mk_agent(
-            self, str(self.root), vram_check_fn=lambda: (self.checks.append(1) is None, ""))
+            self, str(self.root), settle=False, vram_check_fn=lambda: (self.checks.append(1) is None, ""))
         self.addCleanup(self.ag.stop)
         withdraw = self.ag._withdraw_slot
 
@@ -2317,6 +2416,139 @@ class AgentSlots(LargeTest):
         ack = self.ag.execute_op("pool_lease_reset", dict(self.common, attempt_id=aid, gen=gen))
         self.assertTrue(ack["ok"], ack)
         self.assertEqual(ack["data"]["stage"], "cleaned", ack)
+
+    def launch_task(self, aid, gen, *, owner="alice", project="demo", append=False, cmd="echo ok"):
+        ack = self.ag.execute_op("pool_lease_start", dict(self.common, attempt_id=aid, gen=gen,
+            submitted_by=owner, project=project, job_name="same", line="same|"+cmd, append_slot=append))
+        self.assertTrue(ack["ok"], ack)
+        self.assertEqual(ack["data"]["stage"], "running", ack)
+        return Path(self.ag._active_slots[aid]["env"]["LABMON_WORK_DIR"])
+
+    def test_workspace_rejects_redirect_and_keeps_manual_drain(self):
+        if os.name != "posix":
+            self.skipTest("需要 POSIX 符号链接")
+        base = self.root/"workspaces"
+        base.mkdir()
+        (base/"alice").symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            labmon_agent.project_work_dir("alice", "demo", str(self.dirs))
+        path = self.hdir/"overrides.json"
+        manual = dict(kind="drain", by="admin", until=None)
+        write_atomic(path, json.dumps([manual]))
+        with self.assertRaises(RuntimeError):
+            self.ag._clear_pool_drain()
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [manual])
+
+    def test_cold_queue_keeps_control_files_and_shares_inputs(self):
+        queue = self.dirs/"cold/work"
+        queue.mkdir(parents=True)
+        (queue/"source.py").touch()
+        (queue/"jobs.txt").write_text("same|echo cold", encoding="utf-8")
+        (queue/"jobs.env").write_text("QUEUE_STATE=./.state\nQUEUE_LOGS=./.logs\n", encoding="utf-8")
+        with patch.dict(os.environ, LABMON_WORKSPACE_OWNER="alice"):
+            ag = labmon_agent.EphemeralAgent(
+                urls=["http://127.0.0.1:1"], project="demo", host_id=self.ag.host_id, instance_id=self.ag.instance_id,
+                token="", agent_token="test", worker_dir=str(self.root/"wdir"), worker_home=self.ag.worker_home,
+                leases_root=str(self.dirs), colab_pool=self.ag.colab_pool, jobs_file="jobs.txt", lease_id="lease",
+                attempt_id="cold", lease_gen=1, work_dir=str(queue), root_dir=str(queue), lease_dir=str(queue.parent))
+        self.addCleanup(ag.stop)
+        self.ag = ag
+        ag._worker_running = lambda: True
+        ag._prepare_initial_queue()
+        env = (queue/"jobs.env").read_text(encoding="utf-8")
+        self.assertIn("LABMON_ATTEMPT_ID=cold", env)
+        self.assertTrue((queue/"jobs.txt").exists())
+        work = self.launch_task("b", 2, append=True)
+        self.assertEqual(str(work), ag._lease_env["LABMON_WORK_DIR"])
+        self.assertTrue((work/"source.py").exists())
+        self.assertFalse((work/"jobs.txt").exists())
+        self.assertFalse((work/"jobs.env").exists())
+        self.assertIn("LABMON_WORK_DIR="+str(work), env)
+
+    def test_workspace_scope_and_references(self):
+        warm._settle_on_withdraw(self.ag)
+        self.ag._flush_pending_tails = lambda **_: True
+        work = self.launch_task("a", 1)
+        self.assertEqual(work, self.launch_task("b", 2, append=True))
+        other = self.launch_task("c", 3, project="other", append=True)
+        member = self.launch_task("d", 4, owner="bob", append=True)
+        self.assertEqual(len({work, other, member}), 3)
+        (work / "cache").touch()
+        self.stop_slot("a", 5)
+        self.assertTrue((work / "cache").exists())
+        self.assertFalse((self.dirs / "a").exists())
+        self.stop_slot("b", 6)
+        self.assertFalse(work.exists())
+        self.assertTrue(other.is_dir() and member.is_dir())
+        for key in ("..", "../bad", "bad/path", "."):
+            with self.assertRaises(ValueError):
+                labmon_agent.project_work_dir(key, "demo", str(self.dirs))
+            with self.assertRaises(ValueError):
+                labmon_agent.project_work_dir("alice", key, str(self.dirs))
+        self.stop_slot("c", 7)
+        self.stop_slot("d", 8)
+        self.ag.request_remote_stop()
+        ack = self.ag.execute_op("pool_lease_start", dict(self.common, attempt_id="e", gen=9,
+            submitted_by="alice", project="demo", job_name="same", line="same|echo ok"))
+        self.assertEqual(ack["data"]["reason"], "releasing")
+
+    def run_task(self, aid, cmd):
+        queues, bad = self.w.registry(str(self.hdir / "queues"))
+        self.assertFalse(bad)
+        q, = [q for q in queues if Path(q["root"]).parent.name == aid]
+        self.worker.ovr = self.worker.load_overrides()
+        self.assertIsNone(self.worker.override_hit(dict(project="demo", name="same", q=q)))
+        self.assertIsNone(self.worker.start(q, self.w.job_of("same", cmd), []))
+        return q, list(self.worker._procs.values())[-1]
+
+    def check_exit(self, aid, q, proc, rc):
+        proc.wait(timeout=10)
+        log = (Path(q["logs"]) / "same.log").read_text(encoding="utf-8")
+        self.assertIn("task-"+aid, log)
+        self.assertEqual(Path(self.w.rc_path(q["state"], "same")).read_text(encoding="utf-8").strip(), str(rc))
+        self.worker.finish(self.w.run_key(q, "same"))
+
+    def test_real_worker_same_name_then_reuse_after_old_drain(self):
+        if os.name != "posix":
+            self.skipTest("需要 POSIX 子进程")
+        import shutil
+        warm._settle_on_withdraw(self.ag)
+        self.ag._flush_pending_tails = lambda **_: True
+        home = Path(self.ag.worker_home)
+        shutil.copyfile(fixtures.WORKER_PKG.parent / "labmon_worker.py", home / "labmon_worker.py")
+        (home / "worker").symlink_to(fixtures.WORKER_PKG, target_is_directory=True)
+        self.w = fixtures.load_worker(dict(fixtures.no_host(self.root), LABMON_HOME=str(home)))
+        self.worker = self.w.Worker(self.ag.host_id)
+        self.worker.cpus_for = lambda *_: 1
+        self.worker._pick_cpu_affinity = lambda *_: (None, None)
+        self.worker.info = {}
+        cmd = 'test "$PWD" = "$LABMON_WORK_DIR" && echo "task-$LABMON_ATTEMPT_ID"'
+        path = self.launch_task("a", 1, cmd=cmd)
+        second = cmd + ' && for i in {1..200}; do [ -f done-a ] && exit 7; sleep 0.02; done'
+        self.assertEqual(path, self.launch_task("b", 2, append=True, cmd=second))
+        qa, pa = self.run_task("a", cmd)
+        qb, pb = self.run_task("b", second)
+        self.assertNotEqual(qa["logs"], qb["logs"])
+        self.assertNotEqual(qa["state"], qb["state"])
+        self.check_exit("a", qa, pa, 0)
+        self.stop_slot("a", 3)
+        self.assertTrue(path.is_dir())
+        self.assertIsNone(pb.poll())
+        (path/"done-a").touch()
+        self.check_exit("b", qb, pb, 7)
+        with patch.object(self.ag, "_op_override") as override:
+            self.stop_slot("b", 4)
+            override.assert_not_called()
+        self.assertFalse(path.exists())
+        pause = dict(kind="pause", target="other", by="admin")
+        write_atomic(self.hdir/"overrides.json", json.dumps([dict(kind="drain", until=None), pause]))
+        self.common["lease_id"] = "next"
+        self.launch_task("c", 5, cmd=cmd)
+        qc, pc = self.run_task("c", cmd)
+        self.assertEqual([o for o in self.worker.ovr if o["kind"] != "deadline"], [pause])
+        self.check_exit("c", qc, pc, 0)
+        self.stop_slot("c", 6)
+        self.assertEqual(self.ag._warm_state, "warm_idle")
 
     def test_guarded_agent_keeps_each_delivery_until_last_cleanup(self):
         if os.name != "posix":
