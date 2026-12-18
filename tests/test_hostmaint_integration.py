@@ -2,10 +2,12 @@
 import contextlib
 import io
 import json
+import os
+import subprocess
 from types import SimpleNamespace
 from unittest import mock
 
-from labmon import __main__ as cli, agent, caps, config as C, fleetops, hostcheck, hostmaint as HM
+from labmon import __main__ as cli, agent, caps, config as C, fleetboot, fleetops, hostcheck, hostmaint as HM
 from labmon import lease, maint, overview, serve, service, state, users, winmaint, workerctl
 from tests import fixtures
 from tests.sizes import MediumTest
@@ -61,6 +63,51 @@ members = ["alice"]
             host = fixtures.host_entry(self.cfg["a"], st, now=t)
             self.assertIs(st.get("gpu_procs_ok"), ok)
             self.assertIs(HM.observe(host, {}, t)["clear"], ok)
+
+    def linux_sample(self, devices=(), failure=None):
+        m = self.hs.m.measure
+        t = self.hs.advance(60)
+        listed = os.listdir
+
+        def listdir(path):
+            if path != "/dev":
+                return listed(path)
+            if isinstance(devices, OSError):
+                raise devices
+            return devices
+
+        with mock.patch.dict(os.environ, LABMON_OS="linux"), mock.patch.object(os, "listdir", listdir), \
+                mock.patch.object(m.shutil, "which", return_value="/bin/nvidia-smi" if failure else None), \
+                mock.patch.object(m.subprocess, "run", side_effect=[failure or FileNotFoundError()] * 2):
+            os.environ.pop("LABMON_GPUS", None)
+            os.environ.pop("LABMON_GPU_APPS", None)
+            self.a.tick([], False)
+        st = state.load_json(self.hs.home / "hosts/a/status.json", {})
+        return fixtures.host_entry(self.cfg["a"], st, now=t, pool_map=C.pools())
+
+    def test_cpu_only_linux_drain(self):
+        HM.begin("a", by="boss")
+        for expected in ("draining", "draining", "draining", "executing"):
+            host = self.linux_sample(["null", "zero"])
+            self.assertEqual(fleetboot.worker_probe_state(host, maintenance=True)[0], "idle")
+            HM.tick([host], self.cfg, self.hs.now(), pool_map=C.pools())
+            self.assertEqual(C.maintenance_rows()["a"]["state"], expected)
+
+    def test_linux_gpu_uncertain_blocks_drain(self):
+        HM.begin("a", by="boss")
+        for devices, failure in ((["nvidia0"], None), (["nvidiactl"], None), (["dxg"], None),
+                                 (PermissionError(), None), ([], subprocess.TimeoutExpired("nvidia-smi", 30)),
+                                 ([], subprocess.CompletedProcess([], 1, "", ""))):
+            with self.subTest(devices=devices, failure=failure):
+                host = self.linux_sample(devices, failure)
+                self.assertEqual(fleetboot.worker_probe_state(host, maintenance=True)[0], "unknown")
+                HM.tick([host], self.cfg, self.hs.now(), pool_map=C.pools())
+                self.assertNotIn("sample", C.maintenance_rows()["a"])
+        self.a.info = gpu_info("a")
+        for _ in range(2):
+            host = self.linux_sample()
+            self.assertTrue(host["status"]["info"]["gpus"])
+            self.assertEqual(fleetboot.worker_probe_state(host, maintenance=True)[0], "unknown")
 
     def test_unknown_keepalive_memory(self):
         t = self.hs.now()
