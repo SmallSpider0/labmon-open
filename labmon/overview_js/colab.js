@@ -2439,14 +2439,14 @@ function colabRacksSec(p, liveEntries, now) {
     const gpus = hm.gpus;
     const specTxt = [wc?.accel || h?.accel || h?.spec || (gpus[0]?.name ? gpuModelSummary([gpus[0].name]) : "Colab"), (wc?.high_mem || h?.high_mem) ? "高内存" : ""].filter(Boolean).join(" · ");
     const reuseBadge = shared ? `<span class="badge b-acc tag-sm num">${wc.slots.length} 项并行</span>` : reuseN > 1 ? `<span class="badge b-ok tag-sm num">⚡ 连跑 ${reuseN} 单</span>` : "";
-    const isRescuing = !!(p.is_owner && (wc?.guard_state === "rescuing" || wc?.state === "draining_release" || wc?.rescue_until != null || wc?.drive_stage === "rescuing"));
     const dStage = p.is_owner && typeof colabDriveStageMeta === "function" ? colabDriveStageMeta(wc?.drive_stage) : null;
     const isDriveExpired = !!(p.is_owner && wc?.drive_stage === "expired");
+    const isRescuing = !!(p.is_owner && !isDriveExpired && (wc?.guard_state === "rescuing" || wc?.rescue_until != null || wc?.drive_stage === "rescuing"));
     const phaseBadge = h && typeof ephemeralPhaseBadge === "function" ? ephemeralPhaseBadge(h) : "";
-    const stBadge = isRescuing
-      ? `<span class="badge b-bad tag-sm">结果抢救中</span>`
-      : isDriveExpired
+    const stBadge = isDriveExpired
       ? `<span class="badge b-bad tag-sm" ${tip(dStage?.tip || "抢救窗口到期，交付未确认")}>交付未确认</span>`
+      : isRescuing
+      ? `<span class="badge b-bad tag-sm">结果抢救中</span>`
       : wc?.kill_stage
       ? `<span class="badge b-warn tag-sm">${esc(colabKillStageLabel(wc.kill_stage))}</span>`
       : dStage && ["preparing", "ready", "pushing_ckpt", "finalizing", "pushing_out", "confirmed", "not_started"].includes(dStage.code)
@@ -2515,8 +2515,12 @@ function colabRacksSec(p, liveEntries, now) {
           {subPops: [wSpec.subPop]},
         );
       }
+    } else if (isManaged && isDriveExpired && LIVE && p.is_owner) {
+      relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip("抢救窗口到期，交付未确认，请先核对结果或等后端止损")}>交付未确认</button>`;
     } else if (isManaged && isRescuing && LIVE && p.is_owner) {
       relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip("结果尚未确认同步，抢救期间已暂停复用与强制释卡")}>抢救保护中</button>`;
+    } else if (isManaged && wc?.state === "draining_release" && LIVE && p.is_owner) {
+      relBtn = `<button type="button" class="btn mini-btn" disabled ${tip("正在等待任务收尾与同步完成，完成后自动释放")}>等待收尾</button>`;
     } else if (isManaged && !canPoolKill && wc?.state !== "warm_idle" && LIVE && p.is_owner) {
       relBtn = `<button type="button" class="btn mini-btn dz" disabled ${tip("尚未确认池内运行任务身份，暂不可直接释卡")}>释卡</button>`;
     } else if (!isManaged && h && !h.colab_pool && D.hosts?.includes(h)) {
@@ -2547,7 +2551,10 @@ function colabRacksSec(p, liveEntries, now) {
       } else if (wc && Object.prototype.hasOwnProperty.call(wc, "guard_version") && !(wcLaunching && wc.guard_version == null && provHasGuard)) {
         guardParts.push(`<span class="colab-guard-item is-warn" ${tip("该实例未安装独立离线兜底保护，池主本机断网后无法自动止损")}>旧实例无离线兜底</span>`);
       }
-      if (isRescuing) {
+      if (isDriveExpired) {
+        const gReason = colabGuardReasonText(wc?.guard_reason) || "抢救窗口到期，交付未确认";
+        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(gReason)}>${esc(gReason)}</span>`);
+      } else if (isRescuing) {
         const gReason = colabGuardReasonText(wc?.guard_reason) || "结果尚未确认同步，已暂停复用";
         const rUntil = (typeof wc?.rescue_until === "number" && Number.isFinite(wc.rescue_until) && wc.rescue_until > now)
           ? wc.rescue_until
@@ -2556,9 +2563,6 @@ function colabRacksSec(p, liveEntries, now) {
         if (typeof rUntil === "number" && Number.isFinite(rUntil)) {
           guardParts.push(`<span class="colab-guard-item is-bad" data-cgrab-cd="${esc(String(rUntil))}" data-cgrab-lbl="剩余抢救">${esc(colabGrabCountdownText("剩余抢救", rUntil, now))}</span>`);
         }
-      } else if (isDriveExpired) {
-        const gReason = colabGuardReasonText(wc?.guard_reason) || "抢救窗口到期，交付未确认";
-        guardParts.push(`<span class="colab-guard-item is-bad" ${tip(gReason)}>${esc(gReason)}</span>`);
       } else if (dStage && ["preparing", "ready", "pushing_ckpt", "finalizing", "pushing_out", "confirmed"].includes(dStage.code)) {
         const cls = dStage.tone === "ok" ? " is-ok" : " is-acc";
         guardParts.push(`<span class="colab-guard-item${cls}" ${tip(dStage.tip)}>${esc(dStage.label)}</span>`);
