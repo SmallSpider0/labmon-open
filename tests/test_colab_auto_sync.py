@@ -118,6 +118,7 @@ class DriveFlow(MediumTest):
         (self.tmp / "a.log").write_text("首行\n失败\n", encoding="utf-8")
         first = DS.action_push_out(self.client, self.cfg)
         self.assertTrue(first["final_ok"])
+        self.assertEqual(first["final_gen"], first["generation"])
         (self.tmp / "a.log").write_text("重试", encoding="utf-8")
         DS.action_push_out(self.client, dict(self.cfg, attempt_id="att-2", assigned_at=2))
         result = dict(state="confirmed", relative_dir="projects/p/runs/17", **first)
@@ -386,6 +387,18 @@ class PoolFlow(MediumTest):
             self.assertFalse(sync._verified(conn, card, receipt, self.now+1))
             self.assertEqual(before, conn.total_changes)
         self.transaction(verify)
+
+    def test_assignment_until_double_confirmation(self):
+        _, job = self.prepared()
+        self.assertFalse(self.exchange())
+        self.report(job, warm_state="busy", stage="running", guard_state="active", drive_stage="running")
+        verified, = self.exchange(dict(job, state="verified", folder_id="result", generation="g", final_gen="f"))
+        self.assertEqual(verified["verified"], DS.delivery_proof("result", "g", "f"))
+        self.assertEqual(self.exchange(), [verified])
+        self.report(job, warm_state="resetting", stage="exited", guard_state="idle",
+                    result_state="confirmed", drive_stage="confirmed")
+        self.assertEqual(self.transaction(lambda conn, g, c: c["result_state"]), "confirmed")
+        self.assertFalse(self.exchange())
 
     def test_lost_start_ack_keeps_lease(self):
         res = self.reserve()
@@ -1204,6 +1217,229 @@ class ManagedSession(MediumTest):
         self.job["verified"] = self.engine.proof(receipt)
         self.step()
         self.assertEqual(G.delivery(G.read_guard_state(self.guard), reader), "confirmed")
+
+    def finish_upload(self, *, shared=False):
+        self.launch()
+        self.report_delivery(time.monotonic())
+        logs = self.lease / "work/.logs"
+        logs.mkdir()
+        (logs / "train.log").write_text("完成")
+        self.job.update(drive_stage="finalizing", shared_slot=shared)
+        self.host.reconciled = True
+        self.enterContext(patch("labmon.colab_cli.session_guard"))
+        self.enterContext(patch.object(self.engine.pool, "submit"))
+        self.messages = self.enterContext(patch("labmon.colab_host._host_log"))
+        self.probe = self.enterContext(patch.object(self.host, "_vm_status", wraps=self.status))
+        self.tick_delivery()
+
+    def tick_delivery(self):
+        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="端点")])
+        key, = self.engine.current
+        if key in self.engine.active:
+            self.engine._work(key, self.engine.current[key])
+
+    def test_direct_delivery(self):
+        self.finish_upload()
+        receipt, = self.engine.receipts()
+        self.assertEqual(receipt["state"], "verified")
+        self.assertNotIn("assignment", receipt)
+        self.assertEqual([c.kwargs.get("drive_action") for c in self.probe.call_args_list], [None, "pushing_out"])
+        self.assertTrue(self.probe.call_args_list[0].kwargs["inspect_drive"])
+        self.probe.reset_mock()
+        self.engine.retry.clear()
+        self.tick_delivery()
+        self.job.update(verified="old")
+        self.tick_delivery()
+        self.probe.assert_not_called()
+        self.job.update(verified=self.engine.proof(receipt))
+        self.tick_delivery()
+        self.probe.assert_called_once()
+        self.assertEqual(self.probe.call_args.kwargs["drive_action"], "accept")
+        self.assertEqual(G.read_guard_state(self.guard)["delivery_accepted"], receipt["final_gen"])
+        self.assertEqual(self.actions, ["prepare", "push_out"])
+        messages = str(self.messages.call_args_list)
+        for step in ("guard_inspect", "guard_progress", "guard_accept"):
+            self.assertIn("step=" + step, messages)
+        for private in ("guard_verify", self.name, "member", "tok-valid-1", str(self.root)):
+            self.assertNotIn(private, messages)
+        self.engine.reconcile([], [])
+        self.assertFalse(self.engine.receipts())
+
+    def check_rejected_accept(self, shared):
+        self.finish_upload(shared=shared)
+        old, = self.engine.receipts()
+        self.job.update(verified=self.engine.proof(old))
+        (self.ckpt / "data").write_bytes(b"111")
+        (self.ckpt / ".seq").write_text("2")
+        (self.ckpt / ".sync_token").write_text("new")
+        self.tick_delivery()
+        self.assertEqual(self.probe.call_args.kwargs["drive_action"], "accept")
+        self.assertFalse(self.engine.receipts())
+        state = G.read_guard_state(self.guard)
+        self.assertNotIn("delivery_accepted", state)
+        self.assertFalse(G.decide_release(state, ("ended", "pending"), now_mono=time.monotonic()))
+        self.probe.reset_mock()
+        self.engine.retry.clear()
+        self.tick_delivery()
+        self.assertTrue(self.probe.call_args_list[0].kwargs["inspect_drive"])
+        self.assertEqual(self.actions, ["prepare", "push_out", "push_ckpt", "push_out"])
+        new, = self.engine.receipts()
+        self.job.update(verified=self.engine.proof(new))
+        self.engine.retry.clear()
+        self.tick_delivery()
+        self.assertEqual(G.read_guard_state(self.guard)["delivery_accepted"], new["final_gen"])
+
+    def test_rejected_accept_reuploads(self):
+        self.check_rejected_accept(False)
+
+    def test_shared_rejected_accept_reuploads(self):
+        self.check_rejected_accept(True)
+
+    def test_rejection_preserves_replaced_receipt(self):
+        self.finish_upload(shared=True)
+        old, = self.engine.receipts()
+        self.job.update(verified=self.engine.proof(old))
+
+        def replace(*args, **kwargs):
+            job, = self.engine.current.values()
+            self.engine._receipt(job, "verified", folder_id=old["folder_id"], generation="new", final_gen="new")
+            return dict(accepted=False)
+
+        with patch.object(self.host, "_vm_status", side_effect=replace):
+            self.tick_delivery()
+        saved, = self.engine.receipts()
+        self.assertEqual(saved["generation"], "new")
+
+    def test_accept_timeout_keeps_receipt(self):
+        self.finish_upload()
+        receipt, = self.engine.receipts()
+        self.job.update(verified=self.engine.proof(receipt))
+        with patch.object(self.host, "_vm_status", side_effect=CR.ProbeError("timeout", "transient")):
+            self.tick_delivery()
+        self.assertEqual(self.engine.receipts(), [receipt])
+        self.engine.retry.clear()
+        self.tick_delivery()
+        self.assertEqual(G.read_guard_state(self.guard)["delivery_accepted"], receipt["final_gen"])
+        self.assertEqual(self.actions, ["prepare", "push_out"])
+
+    def test_shared_receipt_and_binding_change(self):
+        self.finish_upload(shared=True)
+        receipt, = self.engine.receipts()
+        self.assertTrue(self.engine.has_session(self.name))
+        self.probe.reset_mock()
+        self.job.update(verified=self.engine.proof(receipt))
+        self.tick_delivery()
+        self.probe.assert_called_once()
+        self.assertEqual(self.probe.call_args.kwargs["drive_action"], "accept")
+        self.job.update(binding_generation=2)
+        self.engine.reconcile([self.job], [dict(name=self.name, endpoint="端点")])
+        self.assertFalse(self.engine.receipts())
+
+    def test_old_upload_rechecks_manifest(self):
+        def old(action, cfg, **kwargs):
+            result = self.remote(action, cfg, **kwargs)
+            result.pop("final_gen", None)
+            return result
+
+        with patch.object(CD, "run_remote_drive_action", old):
+            self.finish_upload()
+        receipt, = self.engine.receipts()
+        self.assertIn("step=guard_verify", str(self.messages.call_args_list))
+        self.assertEqual(sum(bool(c.kwargs.get("inspect_drive")) for c in self.probe.call_args_list), 2)
+        self.job.update(verified=self.engine.proof(receipt))
+        self.tick_delivery()
+        self.assertEqual(G.read_guard_state(self.guard)["delivery_accepted"], receipt["final_gen"])
+        self.assertEqual(self.actions.count("push_out"), 1)
+
+    def test_mismatched_output_requires_matching_vm_evidence(self):
+        def mismatch(action, cfg, **kwargs):
+            result = self.remote(action, cfg, **kwargs)
+            if action == "push_out":
+                result.update(lease_gen=2, generation="unrelated")
+            return result
+
+        with patch.object(CD, "run_remote_drive_action", mismatch):
+            self.finish_upload()
+        self.assertIn("step=guard_verify", str(self.messages.call_args_list))
+        self.assertFalse(self.engine.receipts())
+        self.assertNotIn("delivery_accepted", G.read_guard_state(self.guard))
+
+    def test_revoked_after_upload(self):
+        def revoked(action, cfg, **kwargs):
+            result = self.remote(action, cfg, **kwargs)
+            if action == "push_out":
+                self.engine.current.clear()
+            return result
+
+        with patch.object(CD, "run_remote_drive_action", revoked):
+            self.finish_upload()
+        self.assertFalse(self.engine.receipts())
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_delivery_probe_exclusions(self):
+        host = self.host
+        local = dict(instance_id="vm", launch_op_id="launch", lease_gen=1)
+        host.state.note_managed_session(self.name, local)
+        local = host.state.managed_sessions()[self.name]
+        with patch("labmon.colab_cli.session_guard"), patch.object(host, "_vm_status", return_value={}) as probe:
+            for key in (self.name, (self.name, "att-1")):
+                self.engine.current[key] = self.job
+                self.assertTrue(self.engine.has_session(self.name))
+                host._check_delivery(self.name, local)
+                self.engine.current.clear()
+            host.state.mark_inflight("stop", dict(op="stop", instance_id="vm", session_name=self.name))
+            host._check_delivery(self.name, local)
+            probe.assert_not_called()
+            host.state.mark_inflight("stop", dict(op="stop", instance_id="old", session_name=self.name))
+            for mode in (None, "manual", "legacy", "auto", "off"):
+                host.state.note_managed_session(self.name, dict(sync_mode=mode))
+                host._check_delivery(self.name, host.state.managed_sessions()[self.name])
+            self.assertEqual(probe.call_count, 5)
+
+    def test_hot_reuse_rescues_after_sync_off(self):
+        self.host.reconciled = True
+        self.host.state.note_managed_session(self.name, dict(instance_id="vm", launch_op_id="launch",
+                                                            lease_gen=1, attempt_id="old", sync_mode="off"))
+        local = self.host.state.managed_sessions()[self.name]
+        status = dict(local, lease_gen=2, attempt_id="new", sync_mode="unavailable", guard_state="rescuing")
+        with patch("labmon.colab_cli.session_guard"), patch.object(self.host, "_vm_status",
+                side_effect=[status, dict(accepted=True)]) as probe, patch.object(CD, "pending_push",
+                return_value={"run_id": "vm"}) as pending, patch.object(CD, "sync_remote_push_out") as push:
+            self.host._check_delivery(self.name, local)
+        pending.assert_called_once()
+        self.assertEqual(pending.call_args.args[2], status)
+        self.assertTrue(probe.call_args.kwargs["takeover"])
+        self.assertEqual(probe.call_args.args[1]["lease_gen"], 2)
+        push.assert_called_once()
+
+    def test_delivery_probe_rechecks_after_lock(self):
+        state = self.host.state
+        local = dict(instance_id="vm", launch_op_id="launch", lease_gen=1)
+        with patch("labmon.colab_cli.session_guard") as lock, patch.object(self.host, "_vm_status") as probe:
+            for change in (dict(launch_op_id="new"), dict(lease_gen=2), None):
+                state.note_managed_session(self.name, local)
+                def swap():
+                    if change:
+                        state.note_managed_session(self.name, change)
+                    else:
+                        state.drop_managed_session(self.name)
+                lock.return_value.__enter__.side_effect = swap
+                self.host._check_delivery(self.name, state.managed_sessions()[self.name])
+            self.assertEqual(lock.call_count, 3)
+            probe.assert_not_called()
+
+    def test_delivery_error_log(self):
+        self.host.reconciled = True
+        self.host.state.note_managed_session(self.name, dict(guard_version=1))
+        error = CR.ProbeError("private@example.invalid /home/member/token", "timeout")
+        with patch.object(self.host.stop_ev, "wait", side_effect=[False, True]), patch.object(
+                self.host, "keepalive_due_sessions") as regular, patch.object(
+                self.host, "_check_delivery", side_effect=error), patch("labmon.colab_host._host_log") as log:
+            self.host._keepalive_loop()
+        regular.assert_called_once()
+        self.assertIn("error=ProbeError kind=timeout", str(log.call_args))
+        self.assertNotIn("private", str(log.call_args))
+        self.assertNotIn("/home", str(log.call_args))
 
     def test_restart_checkpoint_and_failure(self):
         self.launch()

@@ -445,7 +445,8 @@ class DriveBudget(SmallTest):
         secret = "private@example.invalid /tmp/token"
         error = type("private", (DS.DriveSyncError,), {})(secret, kind=secret)
         with patch("labmon.colab_host._host_log") as log:
-            auto._SyncLog(dict(pool_id=secret, session_name=secret, drive_stage="cancel_prepare"), 1)("guard", error)
+            auto._SyncLog(dict(pool_id=secret, session_name=secret, drive_stage="cancel_prepare"), 1)("guard_reserve", error)
+        self.assertIn("step=guard_reserve", str(log.call_args))
         self.assertIn("stage=cancel_prepare", str(log.call_args))
         self.assertIn("kind=other", str(log.call_args))
         self.assertNotIn("private", str(log.call_args))

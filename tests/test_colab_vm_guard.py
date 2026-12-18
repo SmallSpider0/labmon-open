@@ -478,6 +478,7 @@ class VmTest(MediumTest):
             daemon = colab_host.ColabHostDaemon(pool_id="colab:alice", urls=["https://board.invalid"], token="合成",
                                                 state_path=self.root / "host.json", runner=MagicMock(), requester=MagicMock(),
                                                 pool_root="pool", sleep=lambda _: None)
+            daemon.state.note_managed_session("test", status)
             daemon.drive_auth = auth
             daemon.reconciled = True
             daemon._pool_members = ["alice"]

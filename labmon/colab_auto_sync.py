@@ -27,10 +27,27 @@ def _failure_reason(exc):
     return "result_unconfirmed"
 
 
+_ASSIGNMENT = (*IDENTITY, "pool_id", "session_name", "vm_launch_op_id", "binding_id", "binding_generation",
+               "folder_id", "relative_dir", "job_id", "submitted_by", "project", "endpoint")
+
+
 def _same_assignment(current, job):
-    return current is not None and all(current.get(k) == job.get(k) for k in (
-        *IDENTITY, "vm_launch_op_id", "binding_id", "binding_generation", "folder_id", "relative_dir",
-        "job_id", "submitted_by", "project", "endpoint"))
+    return current is not None and all(current.get(k) == job.get(k) for k in _ASSIGNMENT)
+
+
+def _pending(receipt, job):
+    if not job or any(receipt.get(k) != job.get(k) for k in (*IDENTITY, "vm_launch_op_id", "job_id")):
+        return False
+    if receipt["state"] == "verified":
+        return (job["drive_stage"] not in ("preparing", "cancel_prepare", "confirmed")
+                and _same_assignment(receipt.get("assignment"), job) and DS.valid_delivery(receipt))
+    return job["drive_stage"] == ("cancel_prepare" if receipt["state"] == "prepare_cancelled" else "preparing")
+
+
+def _saved_receipt(local, job):
+    receipt = ((local.get("slot_receipts") or {}).get(job["attempt_id"]) if job.get("shared_slot")
+               else local.get("sync_receipt"))
+    return receipt if receipt and _pending(receipt, job) else None
 
 
 def _same_stage(current, job):
@@ -40,6 +57,17 @@ def _same_stage(current, job):
 def _sync_key(job):
     name = job["session_name"]
     return (name, job["attempt_id"]) if job.get("shared_slot") else name
+
+
+def error_summary(exc):
+    kind = getattr(exc, "kind", getattr(exc, "code", "other"))
+    if kind not in ("timeout", "network", "auth", "busy", "manifest", "binding_conflict", "conflict",
+                    "io", "fence", "permission_conflict", "seqlock", "rate_limit", "transient", "limited"):
+        kind = "other"
+    cls = type(exc).__name__
+    if cls not in ("DriveSyncError", "DriveAuthError", "ProbeError", "TimeoutError", "OSError", "ValueError"):
+        cls = "Exception"
+    return f"error={cls} kind={kind}"
 
 
 class _SyncLog:
@@ -53,25 +81,19 @@ class _SyncLog:
         self.start = time.monotonic()
         self.stage = {"preparing": "prepare", "cancel_prepare": "cancel_prepare",
                       "running": "push_ckpt"}.get(job["drive_stage"], "push_out")
-        self.step = "guard"
+        self.step = "guard_lock"
 
     def __call__(self, step, exc=None):
         from .colab_host import _host_log
-        if step not in ("guard", "writer", "auth", "need_script", "upload", "exec", "cleanup", "report", "done"):
+        if step not in ("guard_lock", "guard_inspect", "guard_reserve", "guard_progress", "guard_verify",
+                        "guard_accept", "guard_fail", "writer", "auth", "need_script", "upload", "exec", "cleanup", "report", "done"):
             step = "other"
         if step != "cleanup":
             self.step = step
         elapsed = time.monotonic() - self.start
         detail = ""
         if exc is not None:
-            kind = getattr(exc, "kind", getattr(exc, "code", "other"))
-            if kind not in ("timeout", "network", "auth", "busy", "manifest", "binding_conflict", "conflict",
-                            "io", "fence", "permission_conflict", "seqlock", "rate_limit", "transient", "limited"):
-                kind = "other"
-            cls = type(exc).__name__
-            if cls not in ("DriveSyncError", "DriveAuthError", "ProbeError", "TimeoutError", "OSError", "ValueError"):
-                cls = "Exception"
-            detail = f" error={cls} kind={kind}"
+            detail = " " + error_summary(exc)
         _host_log(f"{self.prefix} stage={self.stage} step={step} elapsed_s={elapsed:.2f}{detail}")
 
 
@@ -85,8 +107,12 @@ class AutoSync:
         self.retry = {}
         self.writers = [threading.Lock() for _ in range(64)]
 
+    def has_session(self, name):
+        with self.lock:
+            return any((key[0] if isinstance(key, tuple) else key) == name for key in self.current.keys() | self.active)
+
     def receipts(self):
-        return [receipt for r in self.host.state.managed_sessions().values()
+        return [{k: v for k, v in receipt.items() if k != "assignment"} for r in self.host.state.managed_sessions().values()
                 for receipt in [r.get("sync_receipt"), *(r.get("slot_receipts") or {}).values()] if receipt][:16]
 
     def reconcile(self, jobs, sessions):
@@ -99,7 +125,7 @@ class AutoSync:
             name = job["session_name"]
             here = local.get(name, {})
             endpoint = here.get("endpoint") or job.get("endpoint")
-            if job.get("mode") != "auto" or job.get("drive_stage") == "expired":
+            if job.get("mode") != "auto" or job.get("drive_stage") in ("expired", "confirmed"):
                 continue
             if (not host._is_owned_locally(name, job) or not endpoint or endpoint != endpoints.get(name)
                     or not job.get("vm_launch_op_id") or job.get("pool_id") != host.pool_id):
@@ -112,32 +138,25 @@ class AutoSync:
             self.retry = {name: value for name, value in self.retry.items()
                           if name in allowed and _same_stage(self.current.get(name), allowed[name])}
             self.current = allowed
+            # 与上传落盘串行，避免旧快照覆盖刚写入的邻槽回执。
+            local = host.state.managed_sessions()
             for name, here in local.items():
-                if here.get("slot_receipts"):
-                    pending = {aid: r for aid, r in here["slot_receipts"].items()
-                               if (j := allowed.get((name, aid))) and j["lease_gen"] == r["lease_gen"]
-                               and ((r["state"] == "verified" and j.get("verified") != self.proof(r))
-                                    or (r["state"] == "ready" and j["drive_stage"] == "preparing")
-                                    or (r["state"] == "prepare_cancelled" and j["drive_stage"] == "cancel_prepare"))}
-                    if pending != here["slot_receipts"]:
-                        host.state.note_managed_session(name, dict(slot_receipts=pending))
+                slots = here.get("slot_receipts") or {}
+                pending = {aid: r for aid, r in slots.items() if _pending(r, allowed.get((name, aid)))}
+                if pending != slots:
+                    host.state.note_managed_session(name, dict(slot_receipts=pending))
                 receipt = here.get("sync_receipt")
-                if receipt and receipt["state"] == "prepare_cancelled" and name not in allowed:
-                    host.state.note_managed_session(name, {"sync_receipt": None})
-                elif receipt and name in allowed and (allowed[name]["attempt_id"] != receipt["attempt_id"]
-                        or receipt["lease_gen"] != allowed[name]["lease_gen"]
-                        or receipt["state"] == "ready" and allowed[name]["drive_stage"] != "preparing"
-                        or receipt["state"] == "verified" and allowed[name].get("verified") == self.proof(receipt)):
+                if receipt and not _pending(receipt, allowed.get(name)):
                     host.state.note_managed_session(name, {"sync_receipt": None})
             if not host.reconciled:
                 return
             for name, job in sorted(allowed.items(), key=lambda pair: pair[1]["drive_stage"] == "running"):
+                pending = _saved_receipt(local.get(job["session_name"], {}), job)
+                if pending and (job["drive_stage"] == "preparing" or
+                                pending["state"] == "verified" and job.get("verified") != self.proof(pending)):
+                    continue
                 # 重启首检期间只有上次体检报告，尚无可执行传输的客户端。
                 if host.sharing.runtime is None and host.sharing.report["drive_sync_ready"] and job["drive_stage"] != "cancel_prepare":
-                    continue
-                here = local.get(job["session_name"], {})
-                pending = (here.get("slot_receipts") or {}).get(job["attempt_id"]) or here.get("sync_receipt") or {}
-                if pending.get("attempt_id") == job["attempt_id"] and job["drive_stage"] == "preparing":
                     continue
                 if name in self.active or time.monotonic() < self.retry.get(name, (0, 0))[1]:
                     continue
@@ -161,8 +180,7 @@ class AutoSync:
         failed = False
         log = _SyncLog(job, self.retry.get(key, (0, 0))[0] + 1)
         try:
-            if job["drive_stage"] in ("preparing", "cancel_prepare"):
-                log("guard")
+            log("guard_lock")
             with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], time.monotonic()+10)):
                 if self._authorized(job):
                     self.step(job, log)
@@ -180,10 +198,11 @@ class AutoSync:
                     with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], time.monotonic()+10)):
                         if not self._authorized(job) or not _same_stage(self.current.get(key), job):
                             return
+                        log("guard_fail")
                         self.host._vm_status(name, self._identity(job), deadline=job["deadline"],
                                              drive_action="failed", guard_reason=reason)
                 except Exception as report_error:
-                    log("report", report_error)
+                    log("guard_fail", report_error)
         finally:
             with self.lock:
                 self.active.discard(key)
@@ -202,30 +221,76 @@ class AutoSync:
         info = {k: job[k] for k in (*IDENTITY, "vm_launch_op_id", "job_id")}
         receipt = dict(info, state=state, **fields)
         name = job["session_name"]
-        if job.get("shared_slot"):
-            with self.lock:
+        with self.lock:
+            if state == "verified":
+                if not self._authorized(job):
+                    return
+                # 计划绑定的成员根与产物目录是两个不同的 folder_id。前者只留在本地。
+                receipt["assignment"] = {k: job.get(k) for k in _ASSIGNMENT}
+            if job.get("shared_slot"):
                 saved = dict(self.host.state.managed_sessions().get(name, {}).get("slot_receipts") or {})
                 saved[job["attempt_id"]] = receipt
                 self.host.state.note_managed_session(name, dict(slot_receipts=saved))
-        else:
-            self.host.state.note_managed_session(name, dict(sync_receipt=receipt))
+            else:
+                self.host.state.note_managed_session(name, dict(sync_receipt=receipt))
+
+    @staticmethod
+    def _matches_vm(job, status):
+        return (not status.get("release_claimed") and status.get("sync_mode") == "auto"
+                and all(job[k] == status.get(k) for k in (*IDENTITY, "submitted_by", "project", "vm_launch_op_id")))
+
+    def _save_output(self, job, result, probe):
+        if result.get("final_ok") is not True or not self._authorized(job):
+            return
+        if not (result.get("marker") == "SYNC_OUT_OK" and result.get("stage") == "ok"
+                and result.get("run_id") == job["instance_id"] and result.get("member_folder_id") == job["folder_id"]
+                and all(result.get(k) == job[k] for k in ("attempt_id", "lease_id", "lease_gen", "vm_launch_op_id", "job_id"))
+                and DS.valid_delivery(result)):
+            fresh = probe(self._identity(job), "guard_verify", inspect_drive=True)
+            receipt = fresh.get("receipt") or {}
+            if (not self._matches_vm(job, fresh) or fresh.get("compute_state") != "ended"
+                    or receipt.get("job_id") != job["job_id"]
+                    or any(receipt.get(k) != result.get(k) for k in ("folder_id", "generation"))):
+                return
+            result = dict(receipt, final_gen=fresh.get("final_gen"))
+            if not DS.valid_delivery(result):
+                return
+        self._receipt(job, "verified", **{k: result[k] for k in ("final_gen", "folder_id", "generation")})
+
+    def _discard_rejected(self, job, proof):
+        name = job["session_name"]
+        with self.lock:
+            current = self.current.get(_sync_key(job))
+            if not _same_assignment(current, job) or current.get("verified") != proof:
+                return
+            local = self.host.state.managed_sessions().get(name, {})
+            saved = _saved_receipt(local, current)
+            if not saved or saved["state"] != "verified" or self.proof(saved) != proof:
+                return
+            if job.get("shared_slot"):
+                slots = dict(local["slot_receipts"])
+                del slots[job["attempt_id"]]
+                self.host.state.note_managed_session(name, dict(slot_receipts=slots))
+            else:
+                self.host.state.note_managed_session(name, dict(sync_receipt=None))
 
     def step(self, job, log=None):
         host = self.host
         name = job["session_name"]
 
-        def vm_status(identity, **control):
+        def vm_status(identity, step, **control):
             if log:
-                log.step = "guard"
+                log(step)
             return host._vm_status(name, identity, deadline=job.get("deadline"), **control)
 
         local = host.state.managed_sessions().get(name, {})
+        saved = _saved_receipt(local, job)
         cancel = job["drive_stage"] == "cancel_prepare"
         if cancel or job["drive_stage"] == "preparing":
-            if not cancel and (local.get("sync_receipt") or {}).get("attempt_id") == job["attempt_id"]:
+            if not cancel and saved:
                 return
             if cancel or "previous_gen" in job:
-                prev = vm_status(local)
+                prev = vm_status(local, "guard_inspect")
                 append = bool(job.get("append_slot"))
                 # 追加使用所有活跃槽的最大代次，首槽仍是看门狗控制身份。
                 if not append and (prev.get("lease_gen") != job["previous_gen"] or prev.get("guard_state") != "idle"):
@@ -236,7 +301,7 @@ class AutoSync:
                     if prev.get("lease_id") != job["lease_id"] or (not cancel and prev.get("guard_state") != "active"):
                         return
                     control["append_slot"] = True
-                ack = vm_status(dict(local, **prev), next_gen=job["lease_gen"], **control)
+                ack = vm_status(dict(local, **prev), "guard_reserve", next_gen=job["lease_gen"], **control)
                 if not ack.get("accepted"):
                     return
                 if cancel:
@@ -249,13 +314,26 @@ class AutoSync:
                 self._receipt(job, "ready", cwd_rel=ready["cwd_rel"])
             return
         expected = self._identity(job)
-        status = vm_status(expected, inspect_drive=True)
-        if (status.get("release_claimed") or status.get("sync_mode") != "auto"
-                or any(job[k] != status.get(k) for k in (*IDENTITY, "submitted_by", "project", "vm_launch_op_id"))):
+
+        def accept(receipt):
+            proof = self.proof(receipt)
+            if self._authorized(job) and self.current.get(_sync_key(job), {}).get("verified") == proof:
+                if log:
+                    log.stage = "push_out"
+                ack = vm_status(expected, "guard_accept", drive_action="accept", final_gen=receipt["final_gen"],
+                                generation=receipt["generation"], folder_id=receipt["folder_id"])
+                if ack.get("accepted") is False:
+                    self._discard_rejected(job, proof)
+
+        if saved and saved["state"] == "verified":
+            accept(saved)
+            return
+        status = vm_status(expected, "guard_inspect", inspect_drive=True)
+        if not self._matches_vm(job, status):
             return
         if not job.get("shared_slot"):
             host.state.note_managed_session(name, {**{k: job[k] for k in (*IDENTITY, "submitted_by", "project")},
-                                                   "last_guard_state": status.get("guard_state")})
+                                                   "sync_mode": status["sync_mode"], "last_guard_state": status.get("guard_state")})
         ended = status.get("compute_state") == "ended"
         if not ended and status.get("compute_state") != "running":
             return
@@ -264,36 +342,25 @@ class AutoSync:
             raise DS.DriveSyncError("断点版本标识不合法", retryable=False)
         receipt = status.get("receipt")
         if ended and receipt and receipt.get("job_id") == job["job_id"]:
-            if job.get("verified") == self.proof(dict(receipt, final_gen=status["final_gen"])):
-                vm_status(expected, drive_action="accept", final_gen=status["final_gen"],
-                          generation=receipt["generation"], folder_id=receipt["folder_id"])
-                return
-            saved = (local.get("slot_receipts") or {}).get(job["attempt_id"]) or local.get("sync_receipt") or {}
-            if (saved.get("state") == "verified" and all(job[k] == saved.get(k) for k in IDENTITY)
-                    and self.proof(saved) == self.proof(dict(receipt, final_gen=status["final_gen"]))):
+            candidate = dict(receipt, final_gen=status.get("final_gen"))
+            if DS.valid_delivery(candidate) and job.get("verified") == self.proof(candidate):
+                accept(candidate)
                 return
             # 重启后只剩 VM 标记时，重新走幂等清单核验，不从任务可写目录直接采信结果链接。
         if token and (token != status.get("committed_token") or status.get("ckpt_err_kind")):
             if log:
                 log.stage = "push_ckpt"
-            if not vm_status(expected, drive_action="pushing_ckpt").get("accepted"):
+            if not vm_status(expected, "guard_progress", drive_action="pushing_ckpt").get("accepted"):
                 return
             self._transfer(job, "push_ckpt", log)
-            vm_status(expected, drive_action="checkpointed")
+            vm_status(expected, "guard_progress", drive_action="checkpointed")
         if ended and self._authorized(job):
             if log:
                 log.stage = "push_out"
-            if not vm_status(expected, drive_action="pushing_out").get("accepted"):
+            if not vm_status(expected, "guard_progress", drive_action="pushing_out").get("accepted"):
                 return
             result = self._transfer(job, "push_out", log)
-            if not result.get("final_ok") or not self._authorized(job):
-                return
-            fresh = vm_status(expected, inspect_drive=True)
-            receipt = fresh.get("receipt") or {}
-            if (all(job[k] == fresh.get(k) for k in IDENTITY) and receipt.get("job_id") == job["job_id"]
-                    and all(receipt.get(k) == result.get(k) for k in ("folder_id", "generation"))):
-                self._receipt(job, "verified", final_gen=fresh["final_gen"], folder_id=receipt["folder_id"],
-                              generation=receipt["generation"])
+            self._save_output(job, result, vm_status)
 
     def _transfer(self, job, action, log=None):
         host = self.host

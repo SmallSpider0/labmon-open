@@ -2031,6 +2031,14 @@ def _load_manifest_by_name(
     return obj, mid
 
 
+def valid_delivery(receipt):
+    """供给端与看板共用的产物目录及两份代次格式。"""
+    return all(isinstance(receipt.get(k), str) and re.fullmatch(pattern, receipt[k])
+               for k, pattern in (("folder_id", r"[A-Za-z0-9_-]{1,256}"),
+                                  ("generation", r"[A-Za-z0-9_.-]{1,128}"),
+                                  ("final_gen", r"[A-Za-z0-9_.-]{1,128}")))
+
+
 def delivery_proof(folder_id, generation, final_gen):
     """心跳以摘要绑定两份清单代次，不把目录标识留在卡片。"""
     return hashlib.sha256(json.dumps([folder_id, generation, final_gen]).encode()).hexdigest()
@@ -2849,6 +2857,14 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
         shutil.rmtree(snap, ignore_errors=True)
 
 
+def _verified_output(cfg, receipt, final_gen):
+    """仅自动上传回读清单成功后返回，成员根和产物目录分别核对。"""
+    if not receipt or not final_gen:
+        return {}
+    return dict(final_gen=final_gen, job_id=receipt["job_id"], member_folder_id=cfg.get("folder_id"),
+                **{k: cfg[k] for k in ("lease_id", "lease_gen", "vm_launch_op_id") if k in cfg})
+
+
 def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """汇总日志与输出产物上传，严禁空交付误报成功，逐文件校验 MD5/size 并提交绑定 run_id 的最终清单。"""
     pool_root = str(cfg.get("pool_root") or "")
@@ -3007,6 +3023,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             and now_obs_tok == snap_obs_tok
         )
         can_finalize = ckpt_unchanged and now_obs_tok == now_committed_tok and not pending_ckpt_err
+        eff_final_gen = ""
         if can_finalize:
             # 无 4-Pass Seqlock 断点时落本轮已提交产物代次 out_gen_id，保 strict_aid 门禁非空；有断点时严格保留断点代次与 token
             eff_final_gen = snap_gen or ("" if snap_obs_tok else out_gen_id)
@@ -3031,7 +3048,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
             "run_id": run_id or "",
             "attempt_id": attempt_id or "",
             "stage": "error" if pending_ckpt_err else "ok",
-            "final_ok": can_finalize,
+            "final_ok": can_finalize, **_verified_output(cfg, receipt, eff_final_gen),
         }
     except DriveSyncError as exc:
         write_sync_state(
