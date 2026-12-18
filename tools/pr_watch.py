@@ -9,14 +9,47 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tools.codex_auto_review import is_codex_bot_login, parse_codex_review_state
+from tools.codex_auto_review import (
+    PR_RUN_CLOCK_SKEW, is_codex_bot_login, is_review_request, parse_codex_review_state, parse_iso8601,
+)
 
-FIELDS = "number,title,url,state,isDraft,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,comments,reviews"
+QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number title url state isDraft createdAt headRefOid mergeable mergeStateStatus
+      reactions(first: 50) { ...Reactions }
+      comments(last: 100) {
+        nodes { author { login } authorAssociation body createdAt reactions(first: 50) { ...Reactions } }
+      }
+      reviews(last: 100) { nodes { author { login } state body submittedAt commit { oid } } }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid pushedDate
+            statusCheckRollup {
+              contexts(first: 100) {
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion detailsUrl startedAt completedAt }
+                  ... on StatusContext { context state targetUrl createdAt }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+fragment Reactions on ReactionConnection { nodes { content createdAt user { login } } }
+"""
 FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 RESULTS = {
@@ -31,6 +64,46 @@ RESULTS = {
 
 def _by_bot(item: dict[str, Any]) -> bool:
     return is_codex_bot_login((item.get("author") or {}).get("login"))
+
+
+def _head_floor(data: dict[str, Any]) -> datetime | None:
+    """用服务端检查或推送时间定位当前提交，单靠开 PR 时间无法区分多次推送。"""
+    times = [at for check in data.get("statusCheckRollup") or []
+             if (at := parse_iso8601(check.get("startedAt") or check.get("createdAt")))]
+    head = min(times) if times else parse_iso8601(data.get("headCommitTime"))
+    if head is None:
+        return None
+    return max(head, parse_iso8601(data.get("createdAt")) or head)
+
+
+def _latest_reaction(data: dict[str, Any]) -> str | None:
+    floor = _head_floor(data)
+    requests = [c for c in data.get("comments") or []
+                if not _by_bot(c) and is_review_request(c.get("authorAssociation"), c.get("body"))]
+    if floor is None and len(requests) != 1:
+        return None
+    # 人工请审可能早于检查启动，只有匹配请审评论时允许这段时差。
+    current = [(at, c) for c in requests if (at := parse_iso8601(c.get("createdAt")))
+               and (floor is None or at >= floor - PR_RUN_CLOCK_SKEW)]
+    targets = []
+    if current:
+        req_at, request = max(current, key=lambda pair: pair[0])
+        targets.append((request, req_at))
+        floor = max(req_at, floor) if floor is not None else req_at
+    if floor is None:
+        return None
+    targets.append((data, floor))
+
+    events = []
+    for target, since in targets:
+        for item in target.get("reactions") or []:
+            content = item.get("content")
+            if content not in ("THUMBS_UP", "EYES") or not is_codex_bot_login((item.get("user") or {}).get("login")):
+                continue
+            at = parse_iso8601(item.get("createdAt"))
+            if at and at >= since:
+                events.append((at, content))
+    return max(events)[1] if events else None
 
 
 def _review_status(data: dict[str, Any], overdue: bool) -> str:
@@ -63,7 +136,12 @@ def _review_status(data: dict[str, Any], overdue: bool) -> str:
         return "codex_findings"
     if receipt:
         return receipt
-    return "codex_timeout" if overdue else "codex_waiting"
+    reaction = _latest_reaction(data)
+    if reaction == "THUMBS_UP":
+        return "ready_to_merge"
+    if overdue:
+        return "codex_timeout"
+    return "codex_running" if reaction == "EYES" else "codex_waiting"
 
 
 def evaluate_pr(data: dict[str, Any], *, ci_green_since: float | None, now: float, codex_timeout: float) -> dict[str, Any]:
@@ -94,13 +172,34 @@ def evaluate_pr(data: dict[str, Any], *, ci_green_since: float | None, now: floa
 
 
 def fetch(pr: int, repo: str) -> dict[str, Any]:
-    cmd = ["gh", "pr", "view", str(pr), "--repo", repo, "--json", FIELDS]
+    if not re.fullmatch(r"[^/\s]+/[^/\s]+", repo):
+        raise ValueError("仓库格式应为 所有者/仓库名")
+    owner, name = repo.split("/")
+    cmd = ["gh", "api", "graphql", "-f", "query=" + QUERY,
+           "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}"]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if proc.returncode:
         raise RuntimeError(f"gh 退出码 {proc.returncode}")
-    data = json.loads(proc.stdout)
-    if not isinstance(data, dict) or data.get("number") != pr:
-        raise ValueError("PR 数据无效")
+    payload = json.loads(proc.stdout)
+    if not isinstance(payload, dict) or payload.get("errors"):
+        raise ValueError("GraphQL 查询失败")
+    try:
+        data = payload["data"]["repository"]["pullRequest"]
+        if data["number"] != pr:
+            raise ValueError("PR 编号不符")
+        for key in ("comments", "reviews", "reactions"):
+            data[key] = data[key]["nodes"]
+        for comment in data["comments"]:
+            comment["reactions"] = comment["reactions"]["nodes"]
+        commits = data.pop("commits")["nodes"]
+        commit = commits[-1]["commit"] if commits else {}
+        if commit and commit["oid"] != data["headRefOid"]:
+            raise ValueError("当前提交不符")
+        data["headCommitTime"] = commit.get("pushedDate")
+        rollup = commit.get("statusCheckRollup")
+        data["statusCheckRollup"] = rollup["contexts"]["nodes"] if rollup else []
+    except (KeyError, TypeError) as exc:
+        raise ValueError("PR 数据无效") from exc
     return data
 
 

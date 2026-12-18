@@ -107,6 +107,110 @@ class ReviewTest(SmallTest):
             self.assertEqual(evaluate(comments=[comment(marker("running"))] + comments)["status"], "codex_running")
 
 
+OLD = "2026-01-01T00:00:00Z"
+START = "2026-01-01T00:10:00Z"
+REQUEST = "2026-01-01T00:11:00Z"
+LATER = "2026-01-01T00:12:00Z"
+
+
+def reaction(at=LATER, content="THUMBS_UP", login=review.CODEX_BOT_LOGIN):
+    return {"user": {"login": login}, "createdAt": at, "content": content}
+
+
+def request(at=REQUEST, reactions=None, association="MEMBER"):
+    return dict(comment(" " + review.REVIEW_COMMENT_BODY + " ", "成员"), authorAssociation=association,
+                createdAt=at, reactions=reactions or [])
+
+
+def graphql(data, pushed=None):
+    pr = dict(data)
+    commit = {"oid": pr["headRefOid"], "pushedDate": pushed, "committedDate": OLD,
+              "statusCheckRollup": {"contexts": {"nodes": pr.pop("statusCheckRollup")}}}
+    pr["commits"] = {"nodes": [{"commit": commit}]}
+    for key in ("reactions", "comments", "reviews"):
+        pr[key] = {"nodes": pr.get(key, [])}
+    for item in pr["comments"]["nodes"]:
+        item["reactions"] = {"nodes": item.get("reactions", [])}
+    return {"data": {"repository": {"pullRequest": pr}}}
+
+
+class ReactionTest(SmallTest):
+    def test_thumbs_up(self):
+        for fields in ({"comments": [request(reactions=[reaction()])]}, {"reactions": [reaction()]},
+                       {"comments": [request()], "reactions": [reaction(REQUEST)]}):
+            self.assertEqual(evaluate(0, headCommitTime=START, **fields)["status"], "ready_to_merge")
+
+    def test_old_round(self):
+        for fields in ({"comments": [request(OLD, [reaction()])]}, {"reactions": [reaction(OLD)]},
+                       {"comments": [request(), request(START, [reaction()])], "reactions": [reaction(START)]}):
+            for since, expected in ((None, "codex_waiting"), (0, "codex_timeout")):
+                self.assertEqual(evaluate(since, headCommitTime=START, **fields)["status"], expected)
+
+    def test_request_and_user(self):
+        for login in ("路人", "成员"):
+            reactions = [reaction(login=login), reaction(content="EYES", login=login)]
+            self.assertEqual(evaluate(headCommitTime=START, reactions=reactions,
+                                      comments=[request(reactions=reactions)])["status"], "codex_waiting")
+        for association in ("NONE", None):
+            item = request(reactions=[reaction()], association=association)
+            self.assertEqual(evaluate(headCommitTime=START, comments=[item])["status"], "codex_waiting")
+
+    def test_latest_reaction(self):
+        for body, replies in (([reaction(LATER, "EYES")], [reaction(REQUEST)]),
+                              ([], [reaction(LATER, "EYES"), reaction(REQUEST)])):
+            fields = dict(headCommitTime=START, comments=[request(reactions=replies)], reactions=body)
+            self.assertEqual(evaluate(**fields)["status"], "codex_running")
+            self.assertEqual(evaluate(0, **fields)["status"], "codex_timeout")
+        fields = dict(headCommitTime=START, reactions=[reaction(), reaction(REQUEST, "EYES")])
+        self.assertEqual(evaluate(**fields)["status"], "ready_to_merge")
+        self.assertEqual(evaluate(**fields, reviews=[opinion()])["status"], "codex_findings")
+        self.assertEqual(evaluate(**fields, comments=[comment(marker("failed"))])["status"], "codex_failed")
+        receipt = comment(f'<!-- codex-review-receipt {HEAD} has_any_findings=true -->')
+        self.assertEqual(evaluate(**fields, comments=[receipt])["status"], "codex_findings")
+
+    def test_floor(self):
+        checks = [dict(GREEN[0], startedAt=LATER), {"state": "SUCCESS", "createdAt": REQUEST}]
+        self.assertEqual(evaluate(statusCheckRollup=checks, reactions=[reaction(REQUEST)])["status"], "ready_to_merge")
+        self.assertEqual(evaluate(statusCheckRollup=checks, reactions=[reaction("2026-01-01T00:10:30Z")])["status"],
+                         "codex_waiting")
+        self.assertEqual(evaluate(statusCheckRollup=checks, createdAt=LATER,
+                                  reactions=[reaction(REQUEST)])["status"], "codex_waiting")
+        current = request(reactions=[reaction()])
+        self.assertEqual(evaluate(comments=[current])["status"], "ready_to_merge")
+        self.assertEqual(evaluate(comments=[request(OLD), current])["status"], "codex_waiting")
+        self.assertEqual(evaluate(createdAt=OLD, reactions=[reaction()])["status"], "codex_waiting")
+
+    def test_push_time_and_empty_response(self):
+        for pushed, at, expected in ((START, OLD, "codex_waiting"), (None, LATER, "codex_waiting"),
+                                     (START, LATER, "ready_to_merge")):
+            data = snapshot(reactions=[reaction(at)])
+            reply = subprocess.CompletedProcess([], 0, json.dumps(graphql(data, pushed)))
+            with patch.object(subprocess, "run", return_value=reply):
+                self.assertEqual(evaluate(**watch.fetch(1, "demo/repo"))["status"], expected)
+        for payload in ({"data": {"repository": {"pullRequest": None}}}, {"errors": [{}]}, {}):
+            reply = subprocess.CompletedProcess([], 0, json.dumps(payload))
+            with patch.object(subprocess, "run", return_value=reply), self.assertRaises(ValueError):
+                watch.fetch(1, "demo/repo")
+
+    def test_graphql(self):
+        checks = [dict(GREEN[0], __typename="CheckRun", startedAt=START),
+                  {"__typename": "StatusContext", "context": "构建", "state": "SUCCESS", "createdAt": LATER}]
+        data = snapshot(createdAt=OLD, comments=[request(reactions=[reaction()])], reactions=[reaction(OLD)],
+                        reviews=[opinion("bbbbbbb")], statusCheckRollup=checks)
+        reply = subprocess.CompletedProcess([], 0, json.dumps(graphql(data, START)))
+        with patch.object(subprocess, "run", return_value=reply) as query:
+            result = watch.fetch(1, "demo/repo")
+            query.assert_called_once()
+            with self.assertRaises(ValueError):
+                watch.fetch(1, "demo")
+            query.assert_called_once()
+        self.assertEqual(result["headCommitTime"], START)
+        self.assertEqual(result["comments"][0]["reactions"], [reaction()])
+        for key in ("createdAt", "reactions", "reviews", "statusCheckRollup"):
+            self.assertEqual(result[key], data[key])
+        self.assertEqual(evaluate(**result)["status"], "ready_to_merge")
+
+
 class WatchTest(SmallTest):
     def invoke(self, args, responses):
         ticks = 0
@@ -117,7 +221,7 @@ class WatchTest(SmallTest):
 
         def reply(value):
             if isinstance(value, dict):
-                return subprocess.CompletedProcess([], 0, json.dumps(value))
+                return subprocess.CompletedProcess([], 0, json.dumps(graphql(value)))
             return value
 
         out, err = io.StringIO(), io.StringIO()
@@ -154,7 +258,8 @@ class WatchTest(SmallTest):
                   subprocess.CompletedProcess([], 0, "无效"), OSError()]
         code, _, err, calls = self.invoke("1 --repo demo/repo --every 1", errors + [snapshot(state="CLOSED")])
         self.assertEqual((code, len(calls), err.count("查询失败")), (0, 5, 1))
-        self.assertEqual(calls[0].args[0], ["gh", "pr", "view", "1", "--repo", "demo/repo", "--json", watch.FIELDS])
+        self.assertEqual(calls[0].args[0], ["gh", "api", "graphql", "-f", "query=" + watch.QUERY,
+                                            "-F", "owner=demo", "-F", "name=repo", "-F", "number=1"])
         self.assertEqual(calls[0].kwargs, {"capture_output": True, "text": True, "timeout": 60})
         self.assertEqual(self.invoke("1 --once", errors)[0], 1)
         self.assertEqual(self.invoke("1 --timeout 1", errors)[0], 1)

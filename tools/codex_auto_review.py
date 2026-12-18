@@ -75,8 +75,14 @@ def parse_iso8601(value: Any) -> datetime | None:
 
 
 def is_codex_bot_login(login: Any) -> bool:
-    """REST 带 [bot] 后缀，GraphQL 省略后缀。"""
+    """兼容带或不带 [bot] 后缀的登录名。"""
     return isinstance(login, str) and login.lower() in (CODEX_BOT_LOGIN, CODEX_BOT_LOGIN.removesuffix("[bot]"))
+
+
+def is_review_request(association: Any, body: Any) -> bool:
+    """只认协作者单独发送的请审指令。"""
+    return (isinstance(association, str) and association.strip() in ALLOWED_ASSOCIATIONS
+            and isinstance(body, str) and body.strip() == REVIEW_COMMENT_BODY)
 
 
 def parse_codex_review_state(body: Any, head_sha: str) -> dict[str, Any] | None:
@@ -284,11 +290,7 @@ def check_dedup(
     for comment in comments:
         if not isinstance(comment, dict):
             continue
-        association = (comment.get("author_association") or "").strip()
-        if association not in ALLOWED_ASSOCIATIONS:
-            continue
-        body = comment.get("body")
-        if not isinstance(body, str) or body.strip() != REVIEW_COMMENT_BODY:
+        if not is_review_request(comment.get("author_association"), comment.get("body")):
             continue
         if active_since is None:
             return True, "already_requested_for_head_sha"
