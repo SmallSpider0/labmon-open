@@ -6,8 +6,8 @@
 - wait：长轮询（#157 方案 C）：有新告警、或等的任务都有了结果就回，否则最多挂 HOLD_MAX 秒；挂着时只在相关文件变了、或离上次判过 POLL_S 秒时再判。
   同时挂着的封顶 SLOTS 个（多了抛 Busy，接口回 503、客户端退避），一个普通账号封顶 ACCOUNT_SLOTS 个（多了抛 AccountBusy，回 429，#18）。请求号 rid：同一个号 RID_KEEP_S 秒内再来回上次那份（回话丢在半路时客户端带同一个号重试，
   已记成报过的告警不会漏）。
-- 一个项目只让一个会话等（#142，_claim）：客户端带会话标识，wait_state.json 的 holder 记着此刻等的会话；别的会话来回 409、不领告警，换会话用 --take。
-  同一会话内只留一个普通 wait（#165，不带 --job 的带实例标识 wid）：新普通 wait 直接接替，旧的下一轮回 409、不领告警、不记 refused；wait --job 可并存。
+- 一个项目只让一个会话等（#142，_claim）：客户端带会话标识，wait_state.json 的 holder 记着此刻等的会话；其他会话收到 409，不领告警、不触发推送，换会话用 --take。
+  同一会话内只留一个普通 wait（#165，不带 --job 的带实例标识 wid）：新普通 wait 直接接替，旧的下一轮回 409、不领告警；wait --job 可并存。
 """
 from __future__ import annotations
 
@@ -37,11 +37,6 @@ _JobKey = tuple[str, str]
 _JobStatus = Literal["running", "queued", "blocked", "done", "failed", "missing", "unknown"]
 _UsageRow = tuple[str, DB.JsonRow]
 _Alerts = dict[str, str]
-
-
-class _Refusal(TypedDict):
-    a: str | None
-    t: float
 
 
 class _JobCore(TypedDict):
@@ -131,7 +126,6 @@ REWAKE_S = 6 * 3600   # 报过的告警消失后这么久内再出现不再叫�
 EACH_TIME = (F.PREFIX,)      # 每次出现都是新的一次、不受 REWAKE_S 挡：删了 .failed 重跑又失败，会话要再处理
 WAIT_GONE_S = 15 * 60         # 曾挂过 wait 但这么久无活跃监听：项目页显示温和「未挂会话」灰标（#1146）；等这个项目的会话这么久没来就让出（#142）
 WAIT_ALERT_GRACE_S = 3 * 60   # 告警升级宽限（#1146）：无在途长轮询且 max(wait_t, started) 满此宽限，未领走的会话告警（含 no_work）立即升级提醒项目主人
-DUP_SHOW_S = 3600             # 别的会话被拦下后，这么久内给用户一条 wait_dup（#142）
 OLD_WID_MAX = 32              # 同一会话里已被新普通 wait 接替的旧实例标识最多留这么多条（#165）
 
 
@@ -216,7 +210,7 @@ def _new_alerts(sf: Path, current: _Alerts, t: float | None = None, *, commit: b
     keep.update(k for k in current if not k.startswith(EACH_TIME))
     keep.update(F.receipts(st, new, "reported"))
     last.update({k: t for k in keep if not k.startswith(EACH_TIME)})
-    upd = {**st, "reported": sorted(keep), "last": last, "t": t, "wait_t": t}     # wait_t 只在这里写（wait_check 判一次）：gone_since / unattached_since 看它；holder、refused（_claim）照留
+    upd = {**st, "reported": sorted(keep), "last": last, "t": t, "wait_t": t}     # wait_t 只在这里写（wait_check 判一次）：gone_since / unattached_since 看它；holder（_claim）照留
     pnw = upd.get("pending_no_work")
     if isinstance(pnw, dict) and pnw.get("key") in keep:
         upd.pop("pending_no_work", None)
@@ -386,12 +380,12 @@ def unattached_since(
 
 def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mine: bool, t: float, wid: str | None = None) -> None:
     """一个项目只让一个会话等（#142）：wait_state.json 的 holder 是此刻等这个项目的会话 {s: 会话标识, a: 账号, t0: 起始, t: 最后一次来等}。
-    take 接手时记下被接手的会话（from），它再来时同样挡下、说法是“改由另一个会话等了”，不记 refused。
+    take 接手时记下被接手的会话（from），它再来时同样挡下、说法是“改由另一个会话等了”。
     来的就是 holder、没有 holder、holder 满 WAIT_GONE_S 没来（与 gone_since 同一门槛：会话不在了）或带了 take（labmon wait --take）：它成为或仍是 holder；
     否则抛 projects.Refused(409)，命令行以 3 退出、不领告警（在 wait_check 之前挡）。mine：这一次请求前几轮已是 holder（被 --take 或新 wait 接替时的说法不同）。
-    被拦下的记进 refused {a, t}，项目快照据此给用户一条 wait_dup（dup_refused）。sess 为空（旧客户端、取不出会话标识）不挡也不占。
+    拒绝时只向客户端说明原因，不写状态。sess 为空（旧客户端、取不出会话标识）不挡也不占。
     同一会话只留一个普通 wait（#165）：不带 --job 的客户端带实例标识 wid，holder 另记 {w: 当前普通 wait, wt: 接替时刻, old: 已接替的旧 wid}；
-    新普通 wait 直接接替，旧的（mine 且 w 已换，或 wid 在 old 里）抛 409“已由本会话的新 wait 接替”，不领告警、不记 refused；
+    新普通 wait 直接接替，旧的（mine 且 w 已换，或 wid 在 old 里）抛 409“已由本会话的新 wait 接替”，不领告警；
     wid 为空（wait --job 或不带 wid 的旧客户端）保留原有 w/wt/old，不挡也不踢。调用方持着登记锁。"""
     if not sess:
         return
@@ -403,7 +397,6 @@ def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mi
         if mine or h.get("from") == sess:
             raise PJ.Refused(409, f"项目 {pid} 改由另一个会话等了（{who_s}{fmt_time(h['t0'])} 用 labmon wait --take 接手）：本会话别再挂 labmon wait，"
                                   "要看状态用 labmon status")
-        save_json(sf, {**st, "refused": {"a": who, "t": t}})
         raise PJ.Refused(409, f"项目 {pid} 已有另一个会话在挂 labmon wait（{who_s}{fmt_time(h['t0'])} 起，最后一次来等 {fmt_time(h['t'])}）。"
                               "一个项目只让一个会话等，告警才不会被分走：本会话别再挂 wait，要看状态用 labmon status。"
                               "确认那边已经停了（例如是本会话续接前挂的），或要改由本会话负责这个项目的实验，用 labmon wait --take 接手（那边下一轮就退出）；"
@@ -427,18 +420,9 @@ def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mi
     elif wid:
         w_info = {"w": wid, "wt": t}
     took = {"from": h["s"]} if take and h.get("s") and h["s"] != sess and alive else {}      # 被接手的那个会话再来时说“改由别的会话等了”
+    st.pop("refused", None)  # 清理旧版留下的拒绝记录
     save_json(sf, {**st, "holder": {"s": sess, "a": who, "t0": h["t0"] if same else t, "t": t,
                                     **(took or {k: h[k] for k in ("from",) if same and k in h}), **w_info}})
-
-
-def dup_refused(out: Path, t: float | None = None) -> _Refusal | None:
-    """别的会话想挂 wait 被拦下了（#142，_claim 记的 refused）：DUP_SHOW_S 内、holder 还在时返回 {a: 被拦的账号, t: 时刻}，否则 None。"""
-    t = util.now() if t is None else t
-    st = load_json_strict(state_file(out), {})
-    r, h = st.get("refused") or {}, st.get("holder") or {}
-    if not r.get("t") or t - r["t"] >= DUP_SHOW_S or t - (h.get("t") or 0) >= WAIT_GONE_S:
-        return None
-    return r
 
 
 def _wake_live(w: DB.JsonRow) -> bool:

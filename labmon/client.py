@@ -68,9 +68,11 @@ CLIENT_OUTDATED_RC = 5
 CLIENT_OUTDATED_REASON = "client_outdated"
 
 
-SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "tcsh", "csh", "login", "env", "nohup", "timeout", "setsid", "sudo", "su", "script", "xargs", "time", "labmon"}
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "tcsh", "csh", "login", "env", "nohup", "timeout", "setsid", "sudo", "su", "script", "xargs", "time", "labmon",
+          "sandbox-exec", "bwrap", "codex-linux-sandbox", "codex-linux-san",  # Linux /proc 中进程名可能截到 15 字节
+          "stdbuf", "unbuffer", "nice", "ionice"}
 _WIN_SHELLS = SHELLS | {"cmd", "powershell", "pwsh", "wsl", "conhost"}
-SESSION_ENV = ("LABMON_SESSION", "CLAUDE_CODE_SESSION_ID")     # 依次取：自己指定的、Claude Code 给命令的会话号
+SESSION_ENV = ("LABMON_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")  # 只用会话级标识，同一终端可有多个对话
 
 
 _WinSnapshot = dict[int, tuple[int, str]]
@@ -120,7 +122,7 @@ def _session_ancestor() -> str | None:
 
 def session_id() -> str | None:
     """这条命令属于哪个会话（labmon wait 带给看板，一个项目只让一个会话等，#142）：只发 16 位哈希。
-    依次取 SESSION_ENV；都没有时从父进程往上跳过 shell 与 nohup 之类的包装，取第一个别的祖先（Codex 的进程、用户的终端），
+    依次取 SESSION_ENV；都没有时从父进程往上跳过 shell、沙箱与命令包装进程，取第一个别的祖先（Codex 的进程、用户的终端），
     按 (主机名, PID, 启动时刻) 算：同一会话每次重挂、自动更新后 exec 都一样，同时挂的 wait 与 wait --job 也一样。取不出为 None（看板不挡也不占）。"""
     raw = next((f"env:{os.environ[k]}" for k in SESSION_ENV if os.environ.get(k)), None) or _session_ancestor()
     return hashlib.sha256(raw.encode()).hexdigest()[:16] if raw else None

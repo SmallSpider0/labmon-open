@@ -491,21 +491,31 @@ class SessionIdTest(SmallTest):
     def test_env_then_ancestor_skipping_shells(self):
         # 会话标识（#142）：环境变量优先；没有就从父进程往上跳过 shell 与包装，取第一个别的祖先；只发哈希、同一祖先一样
         tree = {10: (7, "labmon", "t10"), 7: (9, "zsh", "t7"), 9: (8, "-bash", "t9"), 8: (1, "claude", "t8"), 20: (8, "nohup", "t20")}
+        wrappers = ("sandbox-exec", "bwrap", "codex-linux-sandbox", "codex-linux-san", "stdbuf", "unbuffer", "nice", "ionice")
+        tree.update({i: (i - 1, name, str(i)) for i, name in enumerate(wrappers, 21)})
         with mock.patch.object(os, "name", "posix"), mock.patch.dict(os.environ, dict.fromkeys(client.SESSION_ENV, "")), mock.patch.object(client, "_proc", tree.get):
             with mock.patch.object(client.os, "getppid", return_value=10):
                 a = client.session_id()
-            with mock.patch.object(client.os, "getppid", return_value=20):
+            with mock.patch.object(client.os, "getppid", return_value=20 + len(wrappers)):
                 b = client.session_id()
             with mock.patch.object(client.os, "getppid", return_value=99):
                 none = client.session_id()
-            os.environ["CLAUDE_CODE_SESSION_ID"] = "abc"
-            c = client.session_id()
-            os.environ["LABMON_SESSION"] = "mine"
-            d = client.session_id()
         self.assertEqual(a, b)
         self.assertEqual(len(a), 16)
         self.assertIsNone(none)
-        self.assertNotIn(c, (a, d))
+
+    def test_session_env_priority(self):
+        env = {"LABMON_SESSION": "", "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "thread-1"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(client, "_session_ancestor") as ancestor:
+            thread = client.session_id()
+            os.environ["CODEX_THREAD_ID"] = "thread-2"
+            other = client.session_id()
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "abc"
+            claude = client.session_id()
+            os.environ["LABMON_SESSION"] = "mine"
+            explicit = client.session_id()
+            ancestor.assert_not_called()
+        self.assertEqual(len({thread, other, claude, explicit}), 4)
 
 
 class WindowsSessionTest(SmallTest):
@@ -607,7 +617,11 @@ class WindowsSessionTest(SmallTest):
             with self.assertRaisesRegex(PJ.Refused, "另一个会话") as refused:
                 W._claim("demo", sf, other, "a", False, False, 101, "other")
             self.assertEqual(refused.exception.code, 409)
+            state = W.load_json(sf, {})
+            self.assertNotIn("refused", state)
+            save_json(sf, {**state, "refused": {"a": "B", "t": 101}})
             W._claim("demo", sf, again, "a", False, False, 102, "new")
+            self.assertNotIn("refused", W.load_json(sf, {}))
             with self.assertRaisesRegex(PJ.Refused, "新 wait 接替") as replaced:
                 W._claim("demo", sf, first, "a", False, True, 103, "old")
             self.assertEqual(replaced.exception.code, 409)
@@ -875,7 +889,7 @@ class BoardTest(_Base):
         self.assertIn("已有另一个会话在挂 labmon wait", e.exception.msg)
         self.assertIn("--take", e.exception.msg)
         out = PJ.out_dir("p1")
-        self.assertEqual(W.dup_refused(out)["a"], "boss")                        # 给用户的 wait_dup 按它出
+        self.assertNotIn("refused", W.load_json(W.state_file(out), {}))
         self.assertEqual(go("A")["new"], {"a1": "一"})                          # 被挡的那次没领走告警
         self.assertEqual(go(None)["new"], {})                                   # 旧客户端：不挡
         self.assertEqual(W.load_json(W.state_file(out), {})["holder"]["s"], "A")  # 也不占
@@ -892,11 +906,10 @@ class BoardTest(_Base):
         st = W.load_json(W.state_file(out), {})
         st["holder"]["t"] -= W.WAIT_GONE_S + 1
         W.save_json(W.state_file(out), st)
-        self.assertIsNone(W.dup_refused(out))                                    # 正在等的不在了：不再说“被拦下”
         self.assertEqual(go("C")["new"], {})
 
     def test_wait_same_session_replaces_plain_wait(self):
-        # 同一会话只留一个普通 wait（#165）：新普通 wait 直接接替，旧的下一轮 409 退出、不领告警、不记 refused（不出 wait_dup）；
+        # 同一会话只留一个普通 wait（#165）：新普通 wait 直接接替，旧的下一轮 409 退出、不领告警；
         # wait --job 与旧客户端（不带 wid）可并存；跨会话仍按 #142 挡下
         srv = board(self)
         go = lambda sess, **kw: client.call("POST", "/api/wait", {"project": "p1", "hold": 0, "session": sess, **kw}, idem=True)   # noqa: E731
@@ -909,13 +922,11 @@ class BoardTest(_Base):
         reply = held.result()
         self.assertEqual(reply.code, 409)
         self.assertIn("已由本会话的新 wait 接替", reply.msg)
-        self.assertIsNone(W.dup_refused(out))                                    # 同会话接替不记 refused，不出 wait_dup
         self.assertEqual(go("A", wid="w2")["new"], {"a1": "一"})                 # 被挡的 W1 没领走告警
         with self.assertRaises(client.Failed) as e:
             go("A", wid="w1")                                                    # W1 下一轮/重连再来仍被挡，不反踢 W2
         self.assertEqual(e.exception.code, 409)
         self.assertIn("已由本会话的新 wait 接替", e.exception.msg)
-        self.assertIsNone(W.dup_refused(out))
         # 再来第三个普通 wait W3：W1 与 W2 再来均被挡
         self.assertEqual(go("A", wid="w3")["new"], {})
         for old_wid in ("w1", "w2"):
@@ -928,13 +939,13 @@ class BoardTest(_Base):
         self.assertEqual(go("A")["new"], {})
         self.assertEqual(W.load_json(W.state_file(out), {})["holder"]["w"], "w3")
         self.assertEqual(go("A", wid="w3")["new"], {})
-        # 跨会话仍按 #142 挡下（普通 wait 与 wait --job 均挡），并记 refused
+        # 跨会话仍按 #142 挡下（普通 wait 与 wait --job 均挡）
         for extra in ({"wid": "wb1"}, {"jobs": ["x"]}):
             with self.assertRaises(client.Failed) as e:
                 go("B", **extra)
             self.assertEqual(e.exception.code, 409)
             self.assertIn("已有另一个会话在挂 labmon wait", e.exception.msg)
-        self.assertEqual(W.dup_refused(out)["a"], "boss")
+        self.assertNotIn("refused", W.load_json(W.state_file(out), {}))
         # 先挂 wait --job 再挂普通 wait：--take 接手后同会话普通 wait 照样互斥，wait --job 不受影响
         self.assertEqual(go("C", jobs=["x"], take=True)["new"], {})
         self.assertEqual(go("C", wid="wc1")["new"], {})

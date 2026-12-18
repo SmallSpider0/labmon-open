@@ -3754,12 +3754,11 @@ def _project_work_state(cfg: dict, snap: dict, glob_snap: dict | None, t: float)
 
 
 def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict | None = None) -> None:
-    """wait 活跃状态、单会话排他提示与未送达告警升级（#142、#1146）：
-    1. wait_dup:<项目>（to=user）：另一会话尝试挂 wait 被拦下，1 小时内且 holder 仍在时照旧提示；
-    2. 正常在跑无异常时不再产生红色未挂告警与定时手机推送，仅在快照写只读状态 wait_gone_since
+    """wait 活跃状态与未送达告警升级：
+    1. 正常在跑无异常时不再产生红色未挂告警与定时手机推送，仅在快照写只读状态 wait_gone_since
        （仅当曾挂过 wait、存在真实非暂停活跃任务且满 WAIT_GONE_S 无活跃 wait 时置值，供前端温和灰标展示）；
-    3. 通过 waits.sync_collect_state 暂存未领走的 pending_no_work，失败清账在快照发布之后；
-    4. 当项目曾挂过 wait 且此刻无活跃 wait（满 waits.WAIT_ALERT_GRACE_S）时，将尚未被会话领走（waits.alert_delivered 为 False）的告警升级：
+    2. 通过 waits.sync_collect_state 暂存未领走的 pending_no_work，失败清账在快照发布之后；
+    3. 当项目曾挂过 wait 且此刻无活跃 wait（满 waits.WAIT_ALERT_GRACE_S）时，将尚未被会话领走（waits.alert_delivered 为 False）的告警升级：
        - 全暂停项目压制非 no_work 噪音升级，但有效未送达的 no_work（含上一批短暂跑空后新任务已开始的情形）仍单独兜底升级；
        - no_work:<起点> 升为 to="both"（标 wait_escalated=True），page 明确提示实验已跑完但 AI 会话未收到；
        - 其余 to="agent" 告警升为 to="both"（标 wait_escalated=True），page 末尾附注未挂 labmon wait 提醒；
@@ -3767,11 +3766,6 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
        msg 保持原给会话文案不变，重挂 wait 领走后自动恢复。"""
     from . import waits as WT                     # waits 经 overview 在上层 import 本模块，这里只能延迟 import
     pid = cfg["id"]
-    r = WT.dup_refused(out_dir, t)
-    if r:                                         # 一个项目只让一个会话等（#142）：别的会话想挂 wait 被拦下了，告诉用户
-        snap["alerts"].append(alert(f"wait_dup:{pid}", "user",
-                                    f"另一会话（{'账号 ' + cast(str, r['a']) + '，' if r.get('a') else ''}{fmt_time(r['t'])}）尝试挂 labmon wait 被拦，"
-                                    "要切过去就在那边跑 labmon wait --take"))
     no_work_alert = next((a for a in snap["alerts"] if str(a.get("key") or "").startswith("no_work:")), None)
     cur_keys = {str(a.get("key") or "") for a in snap["alerts"] if a.get("key")}
     st, active = WT.sync_collect_state(

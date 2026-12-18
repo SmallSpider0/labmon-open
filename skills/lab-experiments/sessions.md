@@ -27,7 +27,7 @@
 
 > **严禁管道过滤**：不得对 `labmon wait` 输出加管道（如 `2>&1 | grep`），否则掩盖真实退出码并可能触发 SIGPIPE；直接读输出或重定向到文件。
 
-> **勿用非 shell 脚本嵌套启动**：不要用 `python`/`node` 等非 shell 进程嵌套拉起 `labmon wait`，否则未设 `LABMON_SESSION` 时每次重挂会被误判为另一会话触发 409 与 `wait_dup:`。直接以客户端后台命令独立运行（**会话/连接保活** `labmon colab keepalive` 另起独立后台任务）；确需脚本编排时透传固定 `LABMON_SESSION`。
+> **勿用非 shell 脚本嵌套启动**：不要用 `python`/`node` 等非 shell 进程嵌套拉起 `labmon wait`，缺少会话环境变量时，重挂可能被误判为另一会话，返回 409。直接以客户端后台命令独立运行（**会话/连接保活** `labmon colab keepalive` 另起独立后台任务）；确需脚本编排时透传固定 `LABMON_SESSION`。
 
 - 一个项目仅一个会话挂 wait；主会话（讨论、写作、审查）只用 `labmon status` 查看；交接时接管方带 `--take` 启动后再停原会话。
 - 断网自动退避，恢复报 `server_back`；失联满 1 小时报 `server_unreachable` 退出，通知用户并重挂。
