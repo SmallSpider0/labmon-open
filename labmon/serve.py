@@ -131,6 +131,7 @@ from . import fleetgrab as FG
 from . import fleetops as FO
 from . import fleetview as FV
 from . import hostcheck as HC
+from . import hostmaint as HM
 from . import lan as L
 from . import lease as LS
 from . import link as LK
@@ -4702,6 +4703,52 @@ class Handler(BaseHTTPRequestHandler):
         r = A.borrow(sid, _number(body, "until"), body.get("for") or None, body.get("from") or None, bool(body.get("away")), account=who.name)
         return self._cli_done(who, f"borrow {sid}", r)
 
+    def _get_host_maint(self, who: U.Ident, path: str) -> None:
+        hid = parse_qs(urlsplit(self.path).query).get("id", [""])[0].strip()
+        if not hid:
+            raise U.Denied(400, "需要主机 id")
+        with HOSTS_LOCK:
+            U.need_host_manage(who, hid)
+            h = next((x for x in active_hosts() if x["id"] == hid), None)
+            if not h:
+                raise U.Denied(404, "没有这台在用主机")
+            now = _now()
+            host = next((x for x in snapshot().get("hosts", []) if x["id"] == hid), {})
+            return self._json(200, {"maintenance": HM.detail(h, host, now)})
+
+    def _api_host_maint(self, act: str, body: dict, who: U.Ident) -> None:
+        sub = act.rsplit("/", 1)[-1]
+        hid = body.get("id")
+        allowed = {"id"}
+        if sub in ("schedule", "start"):
+            allowed.add("action")
+        if sub == "schedule":
+            allowed.update(("at", "until"))
+        if not isinstance(hid, str) or not hid.strip() or body.keys() - allowed:
+            raise U.Denied(400, "需要主机 id 且只能传维护参数")
+        hid = hid.strip()
+        self._guard(lambda _host=None: U.need_host_manage(who, hid), [hid])
+        action = body.get("action", "manual")
+        if action not in HM.ACTIONS:
+            raise U.Denied(400, "维护动作无效")
+        try:
+            if sub == "schedule":
+                if any(type(body.get(k)) not in (float, int) for k in ("at", "until")):
+                    raise U.Denied(400, "需填预约起止时间")
+                start, end = _number(body, "at"), _number(body, "until")
+                if not start or not end or not _now() < start < end <= start + 86400:
+                    raise U.Denied(400, "预约须从未来开始且不超过一天")
+                result = HM.schedule(hid, start=start, end=end, by=who.name, action=action, guard=self.guard)
+            elif sub == "start":
+                result = HM.begin(hid, by=who.name, action=action, guard=self.guard)
+            else:
+                fn = {"cancel": HM.cancel, "finish": HM.finish, "reset": HM.reset_breaker}[sub]
+                result = fn(hid, by=who.name, guard=self.guard)
+        except KeyError:
+            raise U.Denied(404, "没有这台在用主机")
+        self.board.overview.wake.set()
+        return self._json(202, {"maintenance": result})
+
     def _api_host(self, act: str, body: dict, who: U.Ident) -> None:
         sub = act[len("host/"):]
         hid = _str_field(body, "id")
@@ -5607,6 +5654,8 @@ ROUTES = [
     _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override", handler="_api_override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
     _R("POST", r"/api/override/(drain|undrain)", ("admin", "project", U.ACCOUNT), own="drain", handler="_api_override"),
     _R("POST", r"/api/borrow", "admin", admin=True, ops=True, handler="_api_borrow"),                     # 借用：会 ssh 到组内服务器
+    _R("GET", r"/api/host/maint", "admin", admin=True, lan=True, handler="_get_host_maint"),
+    _R("POST", r"/api/host/maint/(start|schedule|cancel|finish|reset)", "admin", admin=True, lan=True, handler="_api_host_maint"),
     _R("POST", r"/api/host/(return|restore)", "admin", admin=True, ops=True, handler="_api_host"),        # 借来的还与归还恢复
     _R("POST", r"/api/wait", "project", own="wait", handler="_api_wait"),                                 # labmon wait 的长轮询（waits.wait）
     _R("POST", r"/api/project/init", "project", own="init", handler="_api_project_init"),

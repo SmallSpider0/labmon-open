@@ -496,3 +496,11 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
         if e or w:
             host["maintenance"] = view(hid, t, entry=e, win=w, running=len((host.get("status") or {}).get("running") or []))
     return wakes
+
+
+def detail(h: dict, host: dict, t: float) -> dict:
+    e = _read().get(h["id"], {})
+    if host and observe(host, e, t)["foreign"]:
+        e = {"state": "foreign"}
+    return view(h["id"], t, entry=e, detail=True, win=hostcheck.view(t) if h["maint_dashboard"] else None,
+                running=len((host.get("status") or {}).get("running") or []))
