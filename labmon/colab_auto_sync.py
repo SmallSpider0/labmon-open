@@ -8,7 +8,7 @@ import re
 import threading
 import time
 
-from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS
+from . import colab_cli as CC, colab_drive as CD, colab_drive_sync as DS, colab_relay as CR
 from .colab_vm_guard import IDENTITY
 
 
@@ -19,6 +19,39 @@ def _same_stage(current, job):
 def _sync_key(job):
     name = job["session_name"]
     return (name, job["attempt_id"]) if job.get("shared_slot") else name
+
+
+class _SyncLog:
+    """只接受本地步骤名。会话名、池名和远端返回的错误码都不直接写入日志。"""
+
+    def __init__(self, job, attempt):
+        def tag(key):
+            return hashlib.sha256(job[key].encode()).hexdigest()[:8]
+
+        self.prefix = f"Drive pool={tag('pool_id')} session={tag('session_name')} attempt={attempt}"
+        self.start = time.monotonic()
+        self.stage = {"preparing": "prepare", "cancel_prepare": "cancel_prepare",
+                      "running": "push_ckpt"}.get(job["drive_stage"], "push_out")
+        self.step = "guard"
+
+    def __call__(self, step, exc=None):
+        from .colab_host import _host_log
+        if step not in ("guard", "writer", "auth", "need_script", "upload", "exec", "cleanup", "report", "done"):
+            step = "other"
+        if step != "cleanup":
+            self.step = step
+        elapsed = time.monotonic() - self.start
+        detail = ""
+        if exc is not None:
+            kind = getattr(exc, "kind", getattr(exc, "code", "other"))
+            if kind not in ("timeout", "network", "auth", "busy", "manifest", "binding_conflict", "conflict",
+                            "io", "fence", "permission_conflict", "seqlock", "rate_limit", "transient", "limited"):
+                kind = "other"
+            cls = type(exc).__name__
+            if cls not in ("DriveSyncError", "DriveAuthError", "ProbeError", "TimeoutError", "OSError", "ValueError"):
+                cls = "Exception"
+            detail = f" error={cls} kind={kind}"
+        _host_log(f"{self.prefix} stage={self.stage} step={step} elapsed_s={elapsed:.2f}{detail}")
 
 
 class AutoSync:
@@ -97,7 +130,7 @@ class AutoSync:
     def _authorized(self, job):
         now = self.current.get(_sync_key(job))
         return (self.host.reconciled and not self.host.stop_ev.is_set() and now is not None
-                and time.monotonic() < now["deadline"]
+                and time.monotonic() < min(now["deadline"], job["deadline"])
                 and (now["drive_stage"] == "cancel_prepare") == (job["drive_stage"] == "cancel_prepare")
                 and (now["drive_stage"] == "preparing") == (job["drive_stage"] == "preparing")
                 and all(now.get(k) == job.get(k) for k in (*IDENTITY, "vm_launch_op_id", "binding_id",
@@ -106,15 +139,18 @@ class AutoSync:
     def _work(self, key, job):
         name = job["session_name"]
         failed = False
+        log = _SyncLog(job, self.retry.get(key, (0, 0))[0] + 1)
         try:
-            with CC.session_guard(self.host.colab_config, name, deadline=time.monotonic()+10):
+            if job["drive_stage"] in ("preparing", "cancel_prepare"):
+                log("guard")
+            with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], time.monotonic()+10)):
                 if self._authorized(job):
-                    self.step(job)
+                    self.step(job, log)
         except Exception as exc:
-            # 不记录远端输出、凭据、路径或实验令牌。错误以固定类型投影到看门狗。
+            log(log.step, exc)
+            failed = True
             if isinstance(exc, DS.DriveSyncError) and exc.kind == "busy":
                 return
-            failed = True
             if (job["drive_stage"] == "preparing" and self._authorized(job)
                     and isinstance(exc, DS.DriveSyncError) and exc.kind in ("manifest", "binding_conflict", "conflict", "io", "fence")):
                 self._receipt(job, "invalid_input")
@@ -128,16 +164,17 @@ class AutoSync:
                     elif exc.kind in ("auth", "permission_conflict") or (exc.status == 403 and not exc.retryable):
                         reason = "drive_auth_expired"
                 try:
-                    with CC.session_guard(self.host.colab_config, name, deadline=time.monotonic()+10):
-                        self.host._vm_status(name, self._identity(job), drive_action="failed", guard_reason=reason)
-                except Exception:
-                    pass
+                    with CC.session_guard(self.host.colab_config, name, deadline=min(job["deadline"], time.monotonic()+10)):
+                        self.host._vm_status(name, self._identity(job), deadline=job["deadline"],
+                                             drive_action="failed", guard_reason=reason)
+                except Exception as report_error:
+                    log("report", report_error)
         finally:
             with self.lock:
                 self.active.discard(key)
                 if _same_stage(self.current.get(key), job):
-                    count = min(5, self.retry.get(key, (0, 0))[0]+1) if failed else 0
-                    delay = (5, 15, 30, 60, 120)[count-1]*random.uniform(.9, 1.1) if count else 30
+                    count = self.retry.get(key, (0, 0))[0]+1 if failed else 0
+                    delay = (5, 15, 30, 60, 120)[min(count, 5)-1]*random.uniform(.9, 1.1) if count else 30
                     self.retry[key] = count, time.monotonic() + delay
                 else:
                     self.retry.pop(key, None)
@@ -158,16 +195,22 @@ class AutoSync:
         else:
             self.host.state.note_managed_session(name, dict(sync_receipt=receipt))
 
-    def step(self, job):
+    def step(self, job, log=None):
         host = self.host
         name = job["session_name"]
+
+        def vm_status(identity, **control):
+            if log:
+                log.step = "guard"
+            return host._vm_status(name, identity, deadline=job.get("deadline"), **control)
+
         local = host.state.managed_sessions().get(name, {})
         cancel = job["drive_stage"] == "cancel_prepare"
         if cancel or job["drive_stage"] == "preparing":
             if not cancel and (local.get("sync_receipt") or {}).get("attempt_id") == job["attempt_id"]:
                 return
             if cancel or "previous_gen" in job:
-                prev = host._vm_status(name, local)
+                prev = vm_status(local)
                 append = bool(job.get("append_slot"))
                 # 追加使用所有活跃槽的最大代次，首槽仍是看门狗控制身份。
                 if not append and (prev.get("lease_gen") != job["previous_gen"] or prev.get("guard_state") != "idle"):
@@ -178,18 +221,20 @@ class AutoSync:
                     if prev.get("lease_id") != job["lease_id"] or (not cancel and prev.get("guard_state") != "active"):
                         return
                     control["append_slot"] = True
-                ack = host._vm_status(name, dict(local, **prev), next_gen=job["lease_gen"], **control)
+                ack = vm_status(dict(local, **prev), next_gen=job["lease_gen"], **control)
                 if not ack.get("accepted"):
                     return
                 if cancel:
                     self._receipt(job, "prepare_cancelled")
+                    if log:
+                        log("done")
                     return
-            ready = self._transfer(job, "prepare")
-            if ready.get("marker") == "SYNC_IN_OK":
+            ready = self._transfer(job, "prepare", log)
+            if ready.get("marker") == "SYNC_IN_OK" and self._authorized(job):
                 self._receipt(job, "ready", cwd_rel=ready["cwd_rel"])
             return
         expected = self._identity(job)
-        status = host._vm_status(name, expected, inspect_drive=True)
+        status = vm_status(expected, inspect_drive=True)
         if (status.get("release_claimed") or status.get("sync_mode") != "auto"
                 or any(job[k] != status.get(k) for k in (*IDENTITY, "submitted_by", "project", "vm_launch_op_id"))):
             return
@@ -205,8 +250,8 @@ class AutoSync:
         receipt = status.get("receipt")
         if ended and receipt and receipt.get("job_id") == job["job_id"]:
             if job.get("verified") == self.proof(dict(receipt, final_gen=status["final_gen"])):
-                host._vm_status(name, expected, drive_action="accept", final_gen=status["final_gen"],
-                                generation=receipt["generation"], folder_id=receipt["folder_id"])
+                vm_status(expected, drive_action="accept", final_gen=status["final_gen"],
+                          generation=receipt["generation"], folder_id=receipt["folder_id"])
                 return
             saved = (local.get("slot_receipts") or {}).get(job["attempt_id"]) or local.get("sync_receipt") or {}
             if (saved.get("state") == "verified" and all(job[k] == saved.get(k) for k in IDENTITY)
@@ -214,22 +259,28 @@ class AutoSync:
                 return
             # 重启后只剩 VM 标记时，重新走幂等清单核验，不从任务可写目录直接采信结果链接。
         if token and (token != status.get("committed_token") or status.get("ckpt_err_kind")):
-            if not host._vm_status(name, expected, drive_action="pushing_ckpt").get("accepted"):
+            if log:
+                log.stage = "push_ckpt"
+            if not vm_status(expected, drive_action="pushing_ckpt").get("accepted"):
                 return
-            self._transfer(job, "push_ckpt")
-            host._vm_status(name, expected, drive_action="checkpointed")
-        if ended and self._authorized(job) and host._vm_status(name, expected, drive_action="pushing_out").get("accepted"):
-            result = self._transfer(job, "push_out")
+            self._transfer(job, "push_ckpt", log)
+            vm_status(expected, drive_action="checkpointed")
+        if ended and self._authorized(job):
+            if log:
+                log.stage = "push_out"
+            if not vm_status(expected, drive_action="pushing_out").get("accepted"):
+                return
+            result = self._transfer(job, "push_out", log)
             if not result.get("final_ok") or not self._authorized(job):
                 return
-            fresh = host._vm_status(name, expected, inspect_drive=True)
+            fresh = vm_status(expected, inspect_drive=True)
             receipt = fresh.get("receipt") or {}
             if (all(job[k] == fresh.get(k) for k in IDENTITY) and receipt.get("job_id") == job["job_id"]
                     and all(receipt.get(k) == result.get(k) for k in ("folder_id", "generation"))):
                 self._receipt(job, "verified", final_gen=fresh["final_gen"], folder_id=receipt["folder_id"],
                               generation=receipt["generation"])
 
-    def _transfer(self, job, action):
+    def _transfer(self, job, action, log=None):
         host = self.host
         provider, config = host.sharing.runtime
         user = job["submitted_by"]
@@ -246,18 +297,43 @@ class AutoSync:
             args.update(dest_remote_spec=dest+"/runs/"+str(job["job_id"]), base_dir=root+"/work", out_dir=root+"/out",
                         log_file=root+"/work/.logs/"+DS.strict_relative(job["job_name"])+".log", ckpt_dir=root+"/ckpt")
 
+        deadline = min(job["deadline"], time.monotonic() + CD.DEFAULT_SYNC_TIMEOUT_S)
+        verified_auth = None
+
         def authorized(auth):
+            nonlocal verified_auth
             if not self._authorized(job):
                 return False
+            # 同次传输只复用这份凭据的账号核验。租约逐次检查，401 换证后重查账号。
+            if auth is verified_auth:
+                return True
             client = DS.DriveV3Client(auth["access_token"], quota_project=config["quota_project"], timeout=10,
-                                      strict_paths=True, opener=provider._opener or CD._LocalDriveOpener(provider))
+                                      strict_paths=True, managed=True, deadline=deadline,
+                                      opener=provider._opener or CD._LocalDriveOpener(provider))
             info = client._request_json("GET", DS.DRIVE_API_BASE+"/about?fields=user(permissionId)")
-            return self._authorized(job) and hashlib.sha256(info["user"]["permissionId"].encode()).hexdigest() == config["identity"]
+            if hashlib.sha256(info["user"]["permissionId"].encode()).hexdigest() != config["identity"]:
+                return False
+            verified_auth = auth
+            return self._authorized(job)
 
-        with self.writers[hash(dest) % len(self.writers)]:
-            timeout = min(CD.DEFAULT_SYNC_TIMEOUT_S, job["deadline"]-time.monotonic())
-            if timeout < 5 or not self._authorized(job):
+        writer = self.writers[hash(dest) % len(self.writers)]
+        if log:
+            log("writer")
+        if not writer.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise DS.DriveSyncError("等待同步写锁超时", kind="timeout")
+        try:
+            if log:
+                log("auth")
+            timeout = deadline - time.monotonic()
+            if timeout <= CR.ENV_CLEANUP_RESERVE_S:
+                raise DS.DriveSyncError("同步授权到期", kind="timeout")
+            if not self._authorized(job):
                 raise ValueError("同步授权到期")
-            return CD.run_remote_drive_action(action, args, auth_provider=provider, server=job["session_name"],
-                                              runner=host.runner, colab_config=host.colab_config, timeout=timeout,
-                                              colab_bin=host.colab_bin, managed_check=authorized)
+            result = CD.run_remote_drive_action(action, args, auth_provider=provider, server=job["session_name"],
+                                                runner=host.runner, colab_config=host.colab_config, timeout=timeout,
+                                                colab_bin=host.colab_bin, managed_check=authorized, on_step=log)
+            if log:
+                log("done")
+            return result
+        finally:
+            writer.release()

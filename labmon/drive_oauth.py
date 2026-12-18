@@ -460,12 +460,20 @@ def _post_token_endpoint(
     timeout: float = DEFAULT_OAUTH_TIMEOUT_S,
     opener: Optional[urllib.request.OpenerDirector] = None,
     sleep: Callable[[float], None] = time.sleep,
+    deadline: Optional[float] = None,
     secrets_to_redact: Sequence[str] = (),
 ) -> Dict[str, Any]:
     http_opener = opener or _default_opener()
     body = urllib.parse.urlencode(form).encode("utf-8")
     last_err = ""
     for attempt in range(3):
+        if attempt:
+            if deadline is not None and time.monotonic() + attempt >= deadline:
+                raise DriveOAuthError("刷新授权等待超时", code="timeout")
+            sleep(float(attempt))
+        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise DriveOAuthError("刷新授权等待超时", code="timeout")
         req = urllib.request.Request(
             token_uri,
             data=body,
@@ -473,7 +481,7 @@ def _post_token_endpoint(
             method="POST",
         )
         try:
-            with http_opener.open(req, timeout=timeout) as resp:
+            with http_opener.open(req, timeout=remaining) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if not isinstance(data, dict):
                 raise DriveOAuthError("OAuth 令牌端点响应格式不合法", code="login_required")
@@ -495,14 +503,10 @@ def _post_token_endpoint(
             last_err = f"HTTP {code}: {safe_detail}"
             if code in (400, 401, 403):
                 raise DriveOAuthError(f"Google OAuth 令牌请求失败（{last_err}）", code="login_required") from None
-            if attempt < 2:
-                sleep(1.0 * (attempt + 1))
         except DriveOAuthError:
             raise
         except Exception as exc:
             last_err = CDS.redact_secrets(str(exc), secrets_to_redact)
-            if attempt < 2:
-                sleep(1.0 * (attempt + 1))
     raise DriveOAuthError(f"Google OAuth 网络请求失败：{last_err or '未知错误'}", code="network")
 
 
@@ -577,6 +581,7 @@ def refresh_access_token(
     clock: Callable[[], float] = util.now,
     sleep: Callable[[float], None] = time.sleep,
     timeout: float = DEFAULT_OAUTH_TIMEOUT_S,
+    deadline: Optional[float] = None,
 ) -> Tuple[str, float, Optional[str]]:
     """直刷 Google OAuth2 token 端点获取短寿命 access_token（命中 invalid_grant 抛出 token_expired）。"""
     data = _post_token_endpoint(
@@ -587,7 +592,7 @@ def refresh_access_token(
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         },
-        timeout=timeout,
+        timeout=timeout, deadline=deadline,
         opener=opener,
         sleep=sleep,
         secrets_to_redact=(client_secret, refresh_token),

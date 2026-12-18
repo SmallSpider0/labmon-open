@@ -17,6 +17,7 @@ import argparse
 import base64
 import datetime
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -45,6 +46,7 @@ OAUTH_TOKEN_URL = DO.DEFAULT_TOKEN_URI
 REMOTE_SYNC_SCRIPT = "/tmp/labmon/drive_sync.py"
 DEFAULT_MIN_TTL_S = 600.0
 DEFAULT_SYNC_TIMEOUT_S = 300.0
+SYNC_IDLE_TIMEOUT_S = 60.0
 DEFAULT_OAUTH_TIMEOUT_S = DO.DEFAULT_OAUTH_TIMEOUT_S
 POOL_USERS_MAX = 256
 POOL_PROJECTS_PER_USER_MAX = 128
@@ -63,6 +65,11 @@ class DriveAuthError(DO.DriveOAuthError):
     def __init__(self, message: str, *, code: Optional[str] = None) -> None:
         eff_code = code if code is not None else (message if message in _KNOWN_AUTH_CODES else "login_required")
         super().__init__(message, code=eff_code)
+
+
+def _check_managed_auth(managed_check, auth):
+    if managed_check is not None and not managed_check(auth):
+        raise DriveAuthError("drive_auth_upgrade_required", code="scope_insufficient")
 
 
 class _InflightRefresh:
@@ -93,8 +100,7 @@ def parse_iso_expiry(raw: str) -> Optional[float]:
     return dt.timestamp()
 
 
-def _oauth_opener_for_env(proc_env: Dict[str, str]) -> urllib.request.OpenerDirector:
-    penv = CC.process_env(proc_env)
+def _oauth_opener_for_env(penv: Dict[str, str]) -> urllib.request.OpenerDirector:
     proxies: Dict[str, str] = {}
     if penv.get("HTTPS_PROXY") or penv.get("https_proxy"):
         proxies["https"] = penv.get("HTTPS_PROXY") or penv.get("https_proxy") or ""
@@ -110,7 +116,14 @@ class _LocalDriveOpener:
         self.provider = provider
 
     def open(self, *args: Any, **kwargs: Any) -> Any:
-        return _oauth_opener_for_env(self.provider._proc_env()).open(*args, **kwargs)
+        timeout = kwargs.get("timeout")
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        opener = _oauth_opener_for_env(self.provider._proc_env(deadline))
+        if deadline is not None:
+            kwargs["timeout"] = deadline - time.monotonic()
+            if kwargs["timeout"] <= 0:
+                raise TimeoutError("等待代理超时")
+        return opener.open(*args, **kwargs)
 
 
 def drive_scope_level(scopes: Any) -> str:
@@ -175,8 +188,8 @@ class DriveAuthProvider:
         self._inflight: Optional[_InflightRefresh] = None
         self._secrets: List[str] = []
 
-    def _proc_env(self) -> Dict[str, str]:
-        return CC.process_env(self._explicit_env)
+    def _proc_env(self, deadline: Optional[float] = None) -> Dict[str, str]:
+        return CC.process_env(self._explicit_env, deadline=deadline)
 
     def _note_secrets(self, *vals: str) -> None:
         with self._lock:
@@ -219,7 +232,7 @@ class DriveAuthProvider:
             "expires_at": round(float(exp), 3),
         }
 
-    def _do_refresh(self, *, force_refresh: bool, need_ttl: float) -> Dict[str, Any]:
+    def _do_refresh(self, *, force_refresh: bool, need_ttl: float, deadline: Optional[float]) -> Dict[str, Any]:
         now = float(self._clock())
         if self.credential_source is not None:
             return self._refresh_from_credential_source(now, need_ttl)
@@ -274,7 +287,7 @@ class DriveAuthProvider:
                 client_secret = resolved["client_secret"]
                 token_uri = resolved.get("token_uri") or token_uri
                 self._note_secrets(client_secret)
-            opener = self._opener or _oauth_opener_for_env(self._proc_env())
+            opener = self._opener or _oauth_opener_for_env(self._proc_env(deadline))
             try:
                 fresh_tok, fresh_exp, new_scope = DO.refresh_access_token(
                     client_id=client_id,
@@ -284,9 +297,11 @@ class DriveAuthProvider:
                     opener=opener,
                     clock=self._clock,
                     sleep=self._sleep,
-                    timeout=self.oauth_timeout_s,
+                    timeout=self.oauth_timeout_s, deadline=deadline,
                 )
             except DO.DriveOAuthError as exc:
+                if exc.code == "timeout":
+                    raise CDS.DriveSyncError("刷新授权超时", kind="timeout") from None
                 raise DriveAuthError(self.redact(str(exc)), code=exc.code) from None
             self._note_secrets(fresh_tok)
             eff_scope = new_scope or saved_scope
@@ -351,10 +366,13 @@ class DriveAuthProvider:
         force_refresh: bool = False,
         min_ttl_s: Optional[float] = None,
         stale_token: Optional[str] = None,
+        deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         """获取本机短寿命凭据（真 Singleflight + 严格白名单零 refresh_token/client_secret）。"""
         need_ttl = self.min_ttl_s if min_ttl_s is None else max(0.0, float(min_ttl_s))
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise CDS.DriveSyncError("获取授权超时", kind="timeout")
             with self._lock:
                 now = float(self._clock())
                 if self._cached is not None and self._is_fresh(self._cached, now, need_ttl):
@@ -371,7 +389,8 @@ class DriveAuthProvider:
                     is_leader = True
 
             if not is_leader:
-                flight.done.wait()
+                if not flight.done.wait(None if deadline is None else deadline - time.monotonic()):
+                    raise CDS.DriveSyncError("等待授权超时", kind="timeout")
                 if flight.error is not None:
                     raise flight.error
                 if flight.result is not None and self._is_fresh(flight.result, float(self._clock()), need_ttl):
@@ -380,7 +399,7 @@ class DriveAuthProvider:
                 continue
 
             try:
-                vm_auth = self._do_refresh(force_refresh=force_refresh, need_ttl=need_ttl)
+                vm_auth = self._do_refresh(force_refresh=force_refresh, need_ttl=need_ttl, deadline=deadline)
                 with self._lock:
                     self._cached = vm_auth
                     self._gen += 1
@@ -425,14 +444,12 @@ class DriveAuthProvider:
             base + "userinfo.profile", "openid", "email", "profile",
         }
 
-    def run_with_auth(self, fn: Callable[[Dict[str, Any]], _T], *, managed_check: Any = None) -> _T:
+    def run_with_auth(self, fn: Callable[[Dict[str, Any]], _T], *, managed_check: Any = None,
+                      deadline: Optional[float] = None) -> _T:
         """执行依赖短寿命令牌的操作；遇 401（kind='auth'）自动强制刷新一次并重试。"""
         def authorize(**kw: Any) -> Dict[str, Any]:
-            if managed_check is None:
-                return self.export_vm_auth(**kw)
-            auth = self.export_vm_auth(**kw)
-            if not managed_check(auth):
-                raise DriveAuthError("drive_auth_upgrade_required", code="scope_insufficient")
+            auth = self.export_vm_auth(deadline=deadline, **kw)
+            _check_managed_auth(managed_check, auth)
             return auth
 
         auth = authorize(force_refresh=False)
@@ -765,6 +782,57 @@ def sync_script_info() -> Tuple[bytes, str]:
     return CR.script_info(CDS.__file__)
 
 
+def _run_sync_process(script_path, env, data, deadline, idle, heartbeat):
+    """在 VM 内核中逐行接收进度。CLI 断开后也要回收停滞的子进程，释放同步锁。"""
+    import json
+    import select
+    import subprocess
+    import sys
+    import time
+
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired("drive_sync", 0)
+    data["deadline_s"] = max(0, left - 1)
+    idle_until = time.monotonic() + idle
+    result = None
+    with subprocess.Popen([sys.executable, script_path], env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps(data).encode())
+            proc.stdin.close()
+            pending = b""
+            while True:
+                remaining = min(deadline, idle_until) - time.monotonic()
+                if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired("drive_sync", left)
+                # read1 不等填满缓冲区，半行不刷新空闲计时。
+                chunk = proc.stdout.read1(65536)
+                if not chunk:
+                    break
+                *lines, pending = (pending + chunk).split(b"\n")
+                for line in lines:
+                    if line == heartbeat.encode():
+                        print(heartbeat, flush=True)
+                        idle_until = time.monotonic() + idle
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        result = obj
+            proc.wait(timeout=max(0, min(deadline, idle_until) - time.monotonic()))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    if result is None:
+        result = {"ok": False, "error": "drive_sync 无有效结果", "kind": "other"}
+    result["rc"] = proc.returncode
+    return result
+
+
 def _build_remote_stub(
     *,
     env_path: Optional[str],
@@ -780,8 +848,10 @@ def _build_remote_stub(
     """
     return (
         "exec(%r)\n"
+        "%s\n"
         "def _labmon_drive_exec(env_path, payload_json, script_path, expected_sha, script_zb64):\n"
-        "    import base64, hashlib, json, os, subprocess, sys, zlib\n"
+        "    import json, os, subprocess, time\n"
+        "    started = time.monotonic()\n"
         "    env = dict(os.environ)\n"
         "    if env_path:\n"
         "        try:\n"
@@ -792,41 +862,29 @@ def _build_remote_stub(
         "                os.unlink(env_path)\n"
         "            except OSError:\n"
         "                pass\n"
-        "    if not install_verified_script(script_path, expected_sha, script_zb64):\n"
-        "        out = {'ok': False, 'need_script': True}\n"
+        "    cached = install_verified_script(script_path, expected_sha, script_zb64)\n"
+        "    if not env_path or not cached:\n"
+        "        out = {'ok': cached, 'need_script': not cached}\n"
         "        print(%r); print(json.dumps(out, ensure_ascii=True)); print(%r)\n"
         "        return\n"
-        "    proc = subprocess.run(\n"
-        "        [sys.executable, script_path],\n"
-        "        input=payload_json,\n"
-        "        capture_output=True,\n"
-        "        text=True,\n"
-        "        encoding='utf-8',\n"
-        "        errors='replace',\n"
-        "        env=env,\n"
-        "    )\n"
-        "    lines = [ln.strip() for ln in (proc.stdout or '').splitlines() if ln.strip()]\n"
-        "    res = None\n"
-        "    for ln in reversed(lines):\n"
-        "        try:\n"
-        "            obj = json.loads(ln)\n"
-        "            if isinstance(obj, dict):\n"
-        "                res = obj\n"
-        "                break\n"
-        "        except Exception:\n"
-        "            pass\n"
-        "    if res is None:\n"
-        "        res = {'ok': False, 'error': (proc.stderr or proc.stdout or 'drive_sync 无输出')[-400:], 'kind': 'other'}\n"
-        "    res['rc'] = proc.returncode\n"
+        "    data = json.loads(payload_json)\n"
+        "    deadline = started + data['deadline_s']\n"
+        "    idle = %r if data.get('automatic') else data['deadline_s']\n"
+        "    try:\n"
+        "        res = _run_sync_process(script_path, env, data, deadline, idle, %r)\n"
+        "    except subprocess.TimeoutExpired:\n"
+        "        res = {'ok': False, 'kind': 'timeout', 'error': 'timeout'}\n"
         "    print(%r); print(json.dumps(res, ensure_ascii=True)); print(%r)\n"
         "_labmon_drive_exec(%s, %s, %s, %s, %s)\n"
-        "del _labmon_drive_exec\n"
+        "del _labmon_drive_exec, _run_sync_process\n"
     ) % (
         CR.remote_source(("install_verified_script",)),
+        inspect.getsource(_run_sync_process),
         CR._BEGIN_MARK, CR._END_MARK,
+        SYNC_IDLE_TIMEOUT_S, CDS.SYNC_HEARTBEAT,
         CR._BEGIN_MARK, CR._END_MARK,
         ascii(env_path),
-        ascii(json.dumps(payload, ensure_ascii=True)),
+        ascii(json.dumps({"deadline_s": DEFAULT_SYNC_TIMEOUT_S, **payload}, ensure_ascii=True)),
         ascii(script_path),
         ascii(expected_sha),
         ascii(script_zb64),
@@ -915,8 +973,15 @@ def run_remote_drive_action(
     timeout: float = DEFAULT_SYNC_TIMEOUT_S,
     script_path: str = REMOTE_SYNC_SCRIPT,
     managed_check=None,
+    on_step: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """经 #1168 安全通道在远端 Colab VM 执行 Drive 同步动作（按需懒下发 + SHA-256 缓存 + 401 刷新重试）。"""
+    managed = bool(payload.get("automatic"))
+    if managed != (managed_check is not None) or (managed and not server):
+        raise DriveAuthError("缺少受管租约")
+    if managed:
+        timeout = min(timeout, DEFAULT_SYNC_TIMEOUT_S)
+    deadline = time.monotonic() + timeout
     _check_payload_fence(action, payload)
     exe = EP.find_colab_bin(colab_bin)
     run = CR._default_runner if runner is None else runner
@@ -933,25 +998,41 @@ def run_remote_drive_action(
         safe_payload["team_drive"] = str(auth.get("team_drive") or "")
         env = {CDS.TOKEN_ENV_KEY: str(auth["access_token"])}
 
+        if managed and script_zb64 is None:
+            # 缓存命中也只探测，不携带凭据、不启动同步。正式执行仍复核 SHA。
+            if on_step:
+                on_step("need_script")
+            probe = CR.exec_source_with_env(
+                run, exe, lambda _: _build_remote_stub(env_path=None, payload={}, script_path=script_path,
+                                                        expected_sha=sha, script_zb64=None),
+                entry="drive_sync", colab_config=colab_config, server=server, timeout=15, deadline=deadline,
+            )
+            if probe.get("need_script"):
+                script_zb64 = base64.b64encode(zlib.compress(script_bytes, 9)).decode("ascii")
+            elif not probe.get("ok"):
+                raise CDS.DriveSyncError("同步脚本探测失败", kind="other")
+
+        def build_source(env_path):
+            # 为 VM 回收子进程和 CLI 取回结果留出时间。跨机器只传剩余秒数。
+            left = deadline - time.monotonic() - CR.ENV_CLEANUP_RESERVE_S
+            return _build_remote_stub(env_path=env_path, payload=dict(safe_payload, deadline_s=max(0, left - 3)),
+                                      script_path=script_path, expected_sha=sha, script_zb64=script_zb64)
+
         for attempt in range(2):
-            cur_zb64 = script_zb64
+            # 探测和脚本补发期间都可能收到撤权心跳。
+            _check_managed_auth(managed_check, auth)
             res = CR.exec_source_with_env(
                 run,
                 exe,
-                lambda ep: _build_remote_stub(
-                    env_path=ep,
-                    payload=safe_payload,
-                    script_path=script_path,
-                    expected_sha=sha,
-                    script_zb64=cur_zb64,
-                ),
+                build_source,
                 env=env,
                 entry="drive_sync",
                 colab_config=colab_config,
                 server=server,
-                timeout=timeout,
+                timeout=timeout, idle_timeout=SYNC_IDLE_TIMEOUT_S if managed else None,
+                deadline=deadline, on_step=on_step,
             )
-            if res.get("need_script") and attempt == 0:
+            if res.get("need_script") and attempt == 0 and script_zb64 is None:
                 script_zb64 = base64.b64encode(zlib.compress(script_bytes, 9)).decode("ascii")
                 continue
             if not res.get("ok"):
@@ -960,15 +1041,13 @@ def run_remote_drive_action(
             return res
         raise CDS.DriveSyncError("懒下发 drive_sync.py 后仍未完成执行", kind="other")
 
-    if managed_check is not None:
-        if not payload.get("automatic") or not server:
-            raise DriveAuthError("缺少受管租约")
-        return auth_provider.run_with_auth(_invoke, managed_check=managed_check)
+    if managed:
+        return auth_provider.run_with_auth(_invoke, managed_check=managed_check, deadline=deadline)
     retry = _push_description(payload) if server and action == "push_out" else None
     if not retry:
         return auth_provider.run_with_auth(_invoke)
     path = _retry_path(colab_config, server, retry["run_id"], retry["attempt_id"])
-    with CC.session_guard(colab_config, server, deadline=time.monotonic() + timeout):
+    with CC.session_guard(colab_config, server, deadline=deadline):
         write_atomic(path, json.dumps({"upload": retry}), mode=0o600)
         result = auth_provider.run_with_auth(_invoke)
         # 传输完成时断点可能已推进，只有原尝试的最终回执才能撤销补传。

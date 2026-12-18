@@ -17,6 +17,7 @@ import concurrent.futures
 import datetime
 import hashlib
 import http.client
+import io
 import json
 import os
 import random
@@ -56,6 +57,7 @@ GENERATIONS_DIR = "generations"
 VM_ROOT = Path("/tmp/labmon")
 SYNC_STATE_FILE = ".sync_state.json"
 TOKEN_ENV_KEY = "LABMON_DRIVE_ACCESS_TOKEN"
+SYNC_HEARTBEAT = "__LABMON_SYNC_HB__"
 INSTANCE_ENV_KEY = "LABMON_INSTANCE_ID"
 ATTEMPT_ENV_KEY = "LABMON_ATTEMPT_ID"
 MANAGED_TOP_DIRS = ("_colab_results", "_checkpoints", "checkpoints", "runs", GENERATIONS_DIR)
@@ -71,6 +73,26 @@ _ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar", ".zip")
 SleepFn = Callable[[float], None]
 ClockFn = Callable[[], float]
 TokenProvider = Callable[[bool], str]
+
+
+def _silent() -> None:
+    pass
+
+
+def _heartbeat(monotonic: ClockFn) -> Callable[[], None]:
+    """每次 VM 同步独立节流。仅在有进展时发固定行，绝不输出文件信息。"""
+    lock = threading.Lock()
+    last = monotonic()
+
+    def progress() -> None:
+        nonlocal last
+        with lock:
+            now = monotonic()
+            if now - last >= 15:
+                print(SYNC_HEARTBEAT, flush=True)
+                last = now
+
+    return progress
 
 
 class DriveSyncError(RuntimeError):
@@ -203,7 +225,7 @@ def enforce_user_fence(
     )
 
 
-def compute_file_md5_and_size(path: Path) -> Tuple[str, int]:
+def compute_file_md5_and_size(path: Path, progress: Callable[[], None] = _silent) -> Tuple[str, int]:
     h = hashlib.md5()
     total = 0
     with open(path, "rb") as fp:
@@ -213,6 +235,7 @@ def compute_file_md5_and_size(path: Path) -> Tuple[str, int]:
                 break
             h.update(buf)
             total += len(buf)
+            progress()
     return h.hexdigest(), total
 
 
@@ -519,7 +542,7 @@ def _atomic_replace_dir(
         shutil.rmtree(backup, ignore_errors=True)
 
 
-def safe_extract_archive(archive_path: Path, dest_dir: Path) -> int:
+def safe_extract_archive(archive_path: Path, dest_dir: Path, progress: Callable[[], None] = _silent) -> int:
     """在独立暂存目录完成全量核验与解压后再发布，严防路径/链接穿越并恢复普通文件可执行权限。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     name_low = archive_path.name.lower()
@@ -574,6 +597,7 @@ def safe_extract_archive(archive_path: Path, dest_dir: Path) -> int:
                         if size < 0:
                             raise DriveSyncError("归档成员实际长度超限", kind="io")
                         dst.write(chunk)
+                        progress()
                     if size:
                         raise DriveSyncError("归档成员内容不完整", kind="io")
                 if mode & 0o111:
@@ -584,6 +608,26 @@ def safe_extract_archive(archive_path: Path, dest_dir: Path) -> int:
         if isinstance(exc, DriveSyncError):
             raise
         raise DriveSyncError("归档损坏或不可读取", kind="io") from None
+
+
+class _UploadBody:
+    """http.client 每次 sendall 返回后才取下一块，首次预读不算进展。"""
+
+    def __init__(self, data: bytes, progress: Callable[[], None]) -> None:
+        self._buf = io.BytesIO(data)
+        self._size = len(data)
+        self._progress = progress
+        self._reported = 0
+
+    def __len__(self) -> int:
+        return self._size
+
+    def read(self, n: int = -1) -> bytes:
+        sent = self._buf.tell()
+        if sent > self._reported:
+            self._reported = sent
+            self._progress()
+        return self._buf.read(n)
 
 
 class DriveV3Client:
@@ -600,6 +644,9 @@ class DriveV3Client:
         token_provider: Optional[TokenProvider] = None,
         opener: Any = None,
         timeout: int = DEFAULT_TIMEOUT_SEC,
+        deadline: Optional[float] = None,
+        managed: bool = False,
+        progress: Callable[[], None] = _silent,
         max_workers: int = DEFAULT_WORKERS,
         multipart_max_bytes: int = MULTIPART_MAX_BYTES,
         resumable_chunk_bytes: int = RESUMABLE_CHUNK_BYTES,
@@ -623,7 +670,12 @@ class DriveV3Client:
         # 同时配置 Shared Drive 与 root_folder_id 时优先使用显式子目录 root_folder_id
         self.root_id = (root_folder_id or "").strip() or self.team_drive or "root"
         self.opener = opener or _build_opener()
-        self.timeout = int(timeout)
+        # 每次同步独享客户端，绑定目录、清单核验和并发传输共用同一个单调截止时间。
+        self.deadline = deadline
+        self.progress = progress
+        self.timeout = min(int(timeout), 20) if managed else int(timeout)
+        self.stream_timeout = min(int(timeout), 90) if managed else int(timeout)
+        self.max_retries = 1 if managed else MAX_RETRIES
         self.max_workers = max(1, int(max_workers))
         self.multipart_max_bytes = max(0, int(multipart_max_bytes))
         self.resumable_chunk_bytes = max(1, int(resumable_chunk_bytes))
@@ -669,20 +721,42 @@ class DriveV3Client:
             tokens = tuple(self._seen_tokens)
         return redact_secrets(text, tokens)
 
-    def _req_timeout(self, deadline: Optional[float]) -> float:
+    def _effective_deadline(self, deadline: Optional[float]) -> Optional[float]:
         if deadline is None:
-            return float(self.timeout)
+            return self.deadline
+        return deadline if self.deadline is None else min(deadline, self.deadline)
+
+    def _req_timeout(self, deadline: Optional[float] = None, *, stream=False) -> float:
+        limit = float(self.stream_timeout if stream else self.timeout)
+        deadline = self._effective_deadline(deadline)
+        if deadline is None:
+            return limit
         rem = float(deadline) - float(self._monotonic())
         if rem <= 0:
             raise DriveSyncError("Drive API 请求超出截止时间", kind="timeout", retryable=False)
-        return min(float(self.timeout), max(0.05, rem))
+        return min(limit, rem)
 
-    def _sleep_before_retry(self, delay: float, deadline: Optional[float]) -> None:
+    def _sleep_before_retry(self, delay: float, deadline: Optional[float] = None) -> None:
+        deadline = self._effective_deadline(deadline)
         if deadline is not None:
             rem = float(deadline) - float(self._monotonic())
             if rem <= 0 or delay >= rem:
                 raise DriveSyncError("Drive API 重试超出截止时间", kind="timeout", retryable=False)
         self.sleep(delay)
+
+    def _response_chunks(self, resp: Any, deadline: Optional[float] = None) -> Iterable[bytes]:
+        # read1 有数据就返回，慢链路无需等满整个缓冲区。
+        read = getattr(resp, "read1", resp.read) if self.progress is not _silent else resp.read
+        while True:
+            chunk = read(IO_BUF_BYTES)
+            self._req_timeout(deadline)
+            if not chunk:
+                # HTTPResponse.read1 与整包 read() 不同，提前断流时不会自动报错。
+                if getattr(resp, "length", None):
+                    raise http.client.IncompleteRead(b"", resp.length)
+                return
+            self.progress()
+            yield chunk
 
     def _request_raw(
         self,
@@ -696,21 +770,32 @@ class DriveV3Client:
         idempotent: Optional[bool] = None,
         deadline: Optional[float] = None,
     ) -> Tuple[int, Dict[str, str], bytes]:
+        deadline = self._effective_deadline(deadline)
+        retries = min(retries, self.max_retries)
         is_idemp = (method.upper() != "POST") if idempotent is None else bool(idempotent)
         eff_retries = (min(retries, 3) if self.strict_paths else retries) if is_idemp else 0
         last_err: Optional[Exception] = None
         refreshed_401 = False
         attempt = 0
         while True:
-            req_timeout = self._req_timeout(deadline)
             used_tok, hdrs = self._auth_headers(headers)
-            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+            # 每次重试从头发送。可读对象必须显式给出长度，否则 urllib 会改用 chunked。
+            payload: Any = data
+            if data:
+                hdrs["Content-Length"] = str(len(data))
+                if self.progress is not _silent:
+                    payload = _UploadBody(data, self.progress)
+            req = urllib.request.Request(url, data=payload, headers=hdrs, method=method)
             try:
+                req_timeout = self._req_timeout(deadline, stream=method == "PUT" and bool(data))
                 with self.opener.open(req, timeout=req_timeout) as resp:
                     status = int(resp.getcode() or 200)
                     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                    body = resp.read()
+                    body = resp.read() if self.progress is _silent else b"".join(self._response_chunks(resp, deadline))
+                    self._req_timeout(deadline)
                     if status in allow_codes:
+                        if 200 <= status < 300:
+                            self.progress()
                         return status, resp_headers, body
                     body_txt = body.decode("utf-8", errors="replace")[:500]
                     if status == 401 and not refreshed_401 and self._refresh_token_after_401(used_tok):
@@ -742,6 +827,7 @@ class DriveV3Client:
                         exc.close()
                     except Exception:
                         pass
+                self._req_timeout(deadline)
                 if status in allow_codes:
                     return status, resp_headers, body
                 body_txt = body.decode("utf-8", errors="replace")[:500]
@@ -919,7 +1005,8 @@ class DriveV3Client:
         """只在直接父目录下解析，拒绝重名、快捷方式和已绑定目录消失。"""
         q = f"'{_q_escape(parent)}' in parents and name = '{_q_escape(name)}' and trashed = false"
         created = ""
-        for attempt in range(4):
+        creates = min(3, self.max_retries + 1)
+        for attempt in range(creates + 1):
             items = self._list_all_query(q)
             if items:
                 fid = str(items[0]["id"])
@@ -927,7 +1014,7 @@ class DriveV3Client:
                         or (fresh and fid != created) or (created and fid != created)):
                     raise DriveSyncError("目录绑定冲突", kind="binding_conflict")
                 return fid
-            if bound or not create or created or attempt == 3:
+            if bound or not create or created or attempt == creates:
                 raise DriveSyncError("无法确认原目录", kind="binding_conflict")
             try:
                 obj = self._request_json("POST", DRIVE_API_BASE + "/files?supportsAllDrives=true&fields=id",
@@ -936,7 +1023,7 @@ class DriveV3Client:
             except DriveSyncError as exc:
                 if not exc.retryable:
                     raise
-                self.sleep(_retry_delay(attempt, exc.retry_after))
+                self._sleep_before_retry(_retry_delay(attempt, exc.retry_after))
         raise DriveSyncError("目录创建未确认", kind="network")
 
     @staticmethod
@@ -990,7 +1077,7 @@ class DriveV3Client:
             except DriveSyncError as exc:
                 if not exc.retryable or attempt == 3:
                     raise
-                self.sleep(_retry_delay(attempt, exc.retry_after))
+                self._sleep_before_retry(_retry_delay(attempt, exc.retry_after))
         raise DriveSyncError("授权未确认", kind="network")
 
     def remove_user_permission(self, folder_id, permission_id, *, email, managed):
@@ -1027,7 +1114,7 @@ class DriveV3Client:
                     return fid
             qs = urllib.parse.urlencode({"supportsAllDrives": "true", "fields": "id,name,mimeType"})
             url = f"{DRIVE_API_BASE}/files?{qs}"
-            for attempt in range(MAX_RETRIES + 1):
+            for attempt in range(self.max_retries + 1):
                 try:
                     created = self._request_json(
                         "POST",
@@ -1041,9 +1128,9 @@ class DriveV3Client:
                         self._children_cache[parent_id][name] = created
                     return fid
                 except DriveSyncError as exc:
-                    if not exc.retryable or attempt >= MAX_RETRIES:
+                    if not exc.retryable or attempt >= self.max_retries:
                         raise
-                    self.sleep(_retry_delay(attempt, exc.retry_after))
+                    self._sleep_before_retry(_retry_delay(attempt, exc.retry_after))
                     reconciled = self.find_child(parent_id, name, prefer_folder=True, use_cache=False)
                     if reconciled:
                         res = _resolve_shortcut(reconciled)
@@ -1358,7 +1445,7 @@ class DriveV3Client:
                 if remote_size is not None and local_size == remote_size:
                     if not remote_md5:
                         return
-                    local_md5, _ = compute_file_md5_and_size(dest_path)
+                    local_md5, _ = compute_file_md5_and_size(dest_path, self.progress)
                     if local_md5 == remote_md5:
                         return
             except OSError:
@@ -1378,11 +1465,9 @@ class DriveV3Client:
             try:
                 written = 0
                 h_md5 = hashlib.md5()
-                with self.opener.open(req, timeout=self.timeout) as resp, open(tmp_path, "wb") as out_fp:
-                    while True:
-                        chunk = resp.read(IO_BUF_BYTES)
-                        if not chunk:
-                            break
+                limit = self._req_timeout(stream=bool(remote_size and remote_size > self.multipart_max_bytes))
+                with self.opener.open(req, timeout=limit) as resp, open(tmp_path, "wb") as out_fp:
+                    for chunk in self._response_chunks(resp):
                         out_fp.write(chunk)
                         h_md5.update(chunk)
                         written += len(chunk)
@@ -1416,8 +1501,8 @@ class DriveV3Client:
                 if status == 401 and not refreshed_401 and self._refresh_token_after_401(used_tok):
                     refreshed_401 = True
                     continue
-                if _is_retryable_http(status, body_txt) and attempt < MAX_RETRIES:
-                    self.sleep(_retry_delay(attempt, resp_headers.get("retry-after")))
+                if _is_retryable_http(status, body_txt) and attempt < self.max_retries:
+                    self._sleep_before_retry(_retry_delay(attempt, resp_headers.get("retry-after")))
                     attempt += 1
                     continue
                 raise DriveSyncError(
@@ -1428,9 +1513,9 @@ class DriveV3Client:
                 ) from None
             except DriveSyncError as exc:
                 tmp_path.unlink(missing_ok=True)
-                if exc.retryable and attempt < MAX_RETRIES:
+                if exc.retryable and attempt < self.max_retries:
                     last_err = exc
-                    self.sleep(_retry_delay(attempt, exc.retry_after))
+                    self._sleep_before_retry(_retry_delay(attempt, exc.retry_after))
                     attempt += 1
                     continue
                 raise
@@ -1444,8 +1529,8 @@ class DriveV3Client:
             ) as exc:
                 tmp_path.unlink(missing_ok=True)
                 last_err = exc
-                if attempt < MAX_RETRIES:
-                    self.sleep(_retry_delay(attempt))
+                if attempt < self.max_retries:
+                    self._sleep_before_retry(_retry_delay(attempt))
                     attempt += 1
                     continue
                 raise DriveSyncError(
@@ -1531,7 +1616,7 @@ class DriveV3Client:
             "fields": "id,name,mimeType,size,md5Checksum,modifiedTime",
         })
         cur_eid = existing_id
-        for attempt in range(MAX_RETRIES + 1):
+        for attempt in range(self.max_retries + 1):
             boundary = f"labmon_{uuid.uuid4().hex}"
             meta = {} if cur_eid else {"name": name, "parents": [parent_id]}
             meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
@@ -1555,7 +1640,6 @@ class DriveV3Client:
                     data=body,
                     headers={
                         "Content-Type": f"multipart/related; boundary={boundary}",
-                        "Content-Length": str(len(body)),
                     },
                     retries=0,
                     idempotent=bool(cur_eid),
@@ -1565,9 +1649,9 @@ class DriveV3Client:
                     self._children_cache.setdefault(parent_id, {})[name] = res
                 return res
             except DriveSyncError as exc:
-                if not exc.retryable or attempt >= MAX_RETRIES:
+                if not exc.retryable or attempt >= self.max_retries:
                     raise
-                self.sleep(_retry_delay(attempt, exc.retry_after))
+                self._sleep_before_retry(_retry_delay(attempt, exc.retry_after))
                 if cur_eid is None:
                     # 非幂等 POST 响应丢失：先刷新对账是否已经落盘，避免重复 POST 制造重名
                     found = self.find_child(parent_id, name, use_cache=False)
@@ -1701,7 +1785,6 @@ class DriveV3Client:
                 end_byte = offset + len(chunk) - 1
                 chunk_hdrs = {
                     "Content-Type": "application/octet-stream",
-                    "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {offset}-{end_byte}/{file_size}",
                 }
                 try:
@@ -1719,13 +1802,14 @@ class DriveV3Client:
                     stalled += 1
                     if stalled > MAX_RETRIES:
                         raise
-                    self.sleep(_retry_delay(stalled - 1, exc.retry_after))
+                    self._sleep_before_retry(_retry_delay(stalled - 1, exc.retry_after))
                     new_off, finished_meta = self._query_resumable_offset(upload_url, file_size)
                     if finished_meta is not None:
                         return finished_meta
                     if new_off is None:
                         return None
                     if new_off > max_confirmed:
+                        self.progress()
                         max_confirmed = new_off
                         stalled = 0
                     offset = new_off
@@ -1741,17 +1825,19 @@ class DriveV3Client:
                         stalled += 1
                         if stalled > MAX_RETRIES:
                             raise DriveSyncError(f"Drive 续传 308 Range 异常：{name}", kind="network")
-                        self.sleep(_retry_delay(stalled - 1))
+                        self._sleep_before_retry(_retry_delay(stalled - 1))
                         q_off, finished_meta = self._query_resumable_offset(upload_url, file_size)
                         if finished_meta is not None:
                             return finished_meta
                         if q_off is None:
                             return None
                         if q_off > max_confirmed:
+                            self.progress()
                             max_confirmed = q_off
                             stalled = 0
                         offset = q_off
                     elif next_off > max_confirmed:
+                        self.progress()
                         max_confirmed = next_off
                         stalled = 0
                         offset = next_off
@@ -1760,7 +1846,7 @@ class DriveV3Client:
                         stalled += 1
                         if stalled > MAX_RETRIES:
                             raise DriveSyncError(f"Drive 续传停滞无进展（偏移 {next_off}/{file_size}）：{name}", kind="network")
-                        self.sleep(_retry_delay(stalled - 1))
+                        self._sleep_before_retry(_retry_delay(stalled - 1))
                         offset = next_off
         raise DriveSyncError(f"Drive 分块续传结束但未收到服务端确认：{name}", kind="network")
 
@@ -1775,7 +1861,7 @@ class DriveV3Client:
     ) -> Dict[str, Any]:
         """上传单文件（MD5+size 一致跳过；保护已提交 ID 严禁原地覆盖；小文件 multipart、大文件 308 续传）。"""
         name = remote_name or local_path.name
-        local_md5, file_size = compute_file_md5_and_size(local_path)
+        local_md5, file_size = compute_file_md5_and_size(local_path, self.progress)
         children = self.list_children(parent_id, use_cache=True)
         existing = children.get(name)
         eid = existing_id
@@ -2315,13 +2401,13 @@ def action_pull(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 if automatic and only.parent == dest_dir and len(list(dest_dir.iterdir())) == 1 and only.name.lower().endswith((".tar.gz", ".tgz", ".tar", ".zip")):
                     with tempfile.TemporaryDirectory(dir=dest_dir.parent) as tmp:
                         expanded = Path(tmp) / "src"
-                        safe_extract_archive(only, expanded)
+                        safe_extract_archive(only, expanded, client.progress)
                         items = list(expanded.iterdir())
                         if len(items) == 1 and items[0].is_dir():
                             cwd_rel = strict_relative(items[0].name)
                         _atomic_replace_dir(expanded, dest_dir, preserve_names=())
                 elif not automatic and any(only.name.lower().endswith(sfx) for sfx in _ARCHIVE_SUFFIXES):
-                    safe_extract_archive(only, dest_dir)
+                    safe_extract_archive(only, dest_dir, client.progress)
 
         restored_tok = ""
         restored_gen = ""
@@ -2393,6 +2479,7 @@ def _build_ckpt_snapshot(
     max_tries: int,
     retry_delay: float,
     sleep: SleepFn,
+    progress: Callable[[], None] = _silent,
 ) -> Tuple[int, str, Dict[str, Tuple[str, int]]]:
     """全树硬链快照并校验顶层 .sync_token 窗口前后一致，任何扫描异常立即中止。"""
     tok_src = src / ".sync_token"
@@ -2440,7 +2527,7 @@ def _build_ckpt_snapshot(
                 rel_posix = fn if rel_dir in ("", ".") else f"{rel_dir}/{fn}"
                 if rel_posix == ".sync_token" or not _is_valid_manifest_rel(rel_posix):
                     continue
-                file_hashes[rel_posix] = compute_file_md5_and_size(fp)
+                file_hashes[rel_posix] = compute_file_md5_and_size(fp, progress)
         return max_seq, tok_after, file_hashes
     raise DriveSyncError("顶层 .sync_token 在快照窗口内持续变化未稳定", kind="seqlock")
 
@@ -2482,7 +2569,7 @@ def _ensure_remote_sync_token(client: DriveV3Client, ckpt_root_id: str, sync_tok
             if cur == sync_token:
                 return
         except DriveSyncError as exc:
-            if exc.kind == "auth":
+            if exc.kind in ("auth", "timeout"):
                 raise
         client.upload_bytes(ckpt_root_id, ".sync_token", expected, existing_id=tid)
     else:
@@ -2608,7 +2695,7 @@ def _reclaim_remote_objects(
         try:
             client.delete_item(fid)
         except DriveSyncError as exc:
-            if exc.kind == "auth":
+            if exc.kind in ("auth", "timeout"):
                 raise
             errors.append(f"{fid}:{exc.kind}")
     # 自动同步的任务目录可能与旧直传子目录重名。
@@ -2616,7 +2703,7 @@ def _reclaim_remote_objects(
         try:
             client.delete_path(ckpt_segs + [s for s in rel_f.split("/") if s])
         except DriveSyncError as exc:
-            if exc.kind == "auth":
+            if exc.kind in ("auth", "timeout"):
                 raise
             errors.append(f"{rel_f}:{exc.kind}")
     for marker_p, pref in purge_markers:
@@ -2638,7 +2725,7 @@ def _reclaim_remote_objects(
                     (marker_p.parent / ".prune_ckpt").write_text("", encoding="utf-8")
                 marker_p.unlink(missing_ok=True)
         except DriveSyncError as exc:
-            if exc.kind == "auth":
+            if exc.kind in ("auth", "timeout"):
                 raise
             errors.append(f"{rel_dir or '.'}:{exc.kind}")
     return manifest_id, errors
@@ -2702,7 +2789,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
             purge_markers.append((marker, (rel + "/") if rel and rel != "." else "."))
 
         seq_val, sync_token, file_hashes = _build_ckpt_snapshot(
-            src, snap, max_tries=max_tries, retry_delay=retry_delay, sleep=client.sleep,
+            src, snap, max_tries=max_tries, retry_delay=retry_delay, sleep=client._sleep_before_retry, progress=client.progress,
         )
         gen_id = _compute_generation_id(sync_token, file_hashes)
 
@@ -2927,7 +3014,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
         out_hashes: Dict[str, Tuple[str, int]] = {}
         staged_by_rel: Dict[str, Path] = {}
         for fp, rel_posix in staged_files:
-            out_hashes[rel_posix] = compute_file_md5_and_size(fp)
+            out_hashes[rel_posix] = compute_file_md5_and_size(fp, client.progress)
             staged_by_rel[rel_posix] = fp
 
         # P0-3：最终产物复用不可变 generations/<out_gen_id>/ 与 protected_ids，禁止原地覆盖旧产物清单引用的文件
@@ -3091,6 +3178,7 @@ def _prepare(client, cfg):
         for rel in (jobs, re.sub(r"\.txt$", ".env", jobs), ".logs", ".state"):
             if (work / rel).exists():
                 raise DriveSyncError("项目输入占用了受管清单或日志路径", kind="conflict")
+        client._req_timeout()
         _check_prepare_identity(cfg)
         _atomic_replace_dir(stage, lease, preserve_names=())
         return result
@@ -3160,12 +3248,15 @@ def _managed_action(client, action, cfg):
         return action_push_out(client, cfg)
 
 
-def run_action(payload: Dict[str, Any], *, opener: Optional[urllib.request.OpenerDirector] = None) -> Dict[str, Any]:
+def run_action(payload: Dict[str, Any], *, opener: Optional[urllib.request.OpenerDirector] = None,
+               monotonic: Callable[[], float] = time.monotonic, progress: Callable[[], None] = _silent) -> Dict[str, Any]:
     """统一执行入口：令牌优先取内存环境变量 TOKEN_ENV_KEY，其次取 payload，执行完立即擦除。"""
     action = str(payload.get("action") or "").strip()
     token = (os.environ.pop(TOKEN_ENV_KEY, "") or str(payload.pop("access_token", "") or "")).strip()
+    budget = payload.get("deadline_s")
+    deadline = monotonic() + float(budget) if budget is not None else None
     client = DriveV3Client(
-        access_token=token,
+        access_token=token, deadline=deadline, monotonic=monotonic, progress=progress, managed=bool(payload.get("automatic")),
         root_folder_id=str(payload.get("root_folder_id") or ""),
         team_drive=str(payload.get("team_drive") or ""),
         opener=opener, strict_paths=bool(payload.get("automatic")), quota_project=payload.get("quota_project", ""),
@@ -3182,13 +3273,14 @@ def run_action(payload: Dict[str, Any], *, opener: Optional[urllib.request.Opene
     raise DriveSyncError(f"未知同步动作：{action!r}", kind="other")
 
 
-def main() -> int:
+def main(monotonic: ClockFn = time.monotonic) -> int:
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             raise DriveSyncError("输入载荷须为 JSON 对象", kind="other")
-        res = run_action(payload)
+        progress = _heartbeat(monotonic) if payload.get("automatic") else _silent
+        res = run_action(payload, monotonic=monotonic, progress=progress)
         print(json.dumps({"ok": True, **res}, ensure_ascii=True))
         return 0
     except DriveSyncError as exc:

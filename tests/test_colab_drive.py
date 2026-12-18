@@ -325,7 +325,7 @@ def _make_memory_opener(handler_fn: Callable[[urllib.request.Request], Any]) -> 
 
 def _make_drive_opener(state: FakeDriveState) -> urllib.request.OpenerDirector:
     def _dispatch(req: urllib.request.Request) -> Any:
-        data = req.data if isinstance(req.data, bytes) else b""
+        data = req.data.read() if hasattr(req.data, "read") else (req.data or b"")
         hdrs = dict(req.header_items())
         code, rbody, rh = state.handle(req.get_method(), req.full_url, hdrs, data)
         return _http_resp(req.full_url, code, rbody, rh)
