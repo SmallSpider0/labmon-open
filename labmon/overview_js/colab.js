@@ -2211,8 +2211,9 @@ function colabCompactResBars(p, liveEntries, now) {
   const nextLot = p.next_lot || (Array.isArray(p.lots) ? p.lots[0] : null) || null;
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const cuLow = bal != null && (bal < 10 || (rate && bal / rate < 24));
+  const cuExpTxt = nextLot?.exp_date ? `${nextLot.exp_date} 到期` : (exp ? exp.text : "");
   const cuShort = bal != null
-    ? `${g1(bal)} CU${rate ? ` · ${g1(rate)}/h` : ""}${stale ? " · 已过时" : (nextLot?.exp_date ? ` · ${nextLot.exp_date} 到期` : "")}`
+    ? `${g1(bal)} CU${rate ? ` · ${g1(rate)}/h` : ""}${stale ? " · 已过时" : (cuExpTxt ? ` · ${cuExpTxt}` : "")}`
     : "未同步";
   const unsyncedCuTip = !p.is_owner
     ? "尚未同步 CU 余额（等待池主供给端同步）"
@@ -2249,7 +2250,7 @@ function colabCompactResBars(p, liveEntries, now) {
   } else {
     rows.push({label: "内存", msgHtml: `<span class="sm mut">${hasInst ? "等待实例上报内存" : "0 实例 · 无池内运行任务"}</span>`});
   }
-  const cuStrip = `<div class="colab-cu-strip${cuLow ? " is-low" : ""}" ${cuTipParts.length ? tip(cuTipParts.join("\n")) : ""}><span class="pres-lbl">CU</span><span class="colab-cu-val sm num${cuLow ? " bad" : bal == null ? " mut" : ""}">${bal != null ? esc(cuShort) : unsyncedCuHtml}</span></div>`;
+  const cuStrip = `<div class="colab-cu-strip${cuLow ? " is-low" : ""}" ${cuTipParts.length ? tip(cuTipParts.join("\n")) : ""}><span class="pres-lbl">CU</span><span class="colab-cu-val sm num${cuLow ? " bad" : bal == null ? " mut" : ""}">${bal != null ? esc(cuShort) : unsyncedCuHtml}${helpTip("colab_cu")}</span></div>`;
   const syncing = !!COLAB_SYNCING[p.pool_id];
   const needSyncBtn = !!(p.is_owner && p.provider_online && (stale || bal == null || syncing));
   const canSync = !!(needSyncBtn && LIVE && ME?.write !== false && !syncing);
@@ -2690,12 +2691,12 @@ function colabCuFoldSec(p, now) {
   });
 }
 
-/** 空队列只复制池名和提交意图，成员上手指引另含安装与云盘步骤。
+/** 空队列只复制按需选用此池的轻量提示词，成员上手指引另含安装与云盘步骤。
  * @param {any} p
  */
 function colabQueueShortcut(p) {
   if (!p?.pool_id || p.waiting?.length || (p.waiting_total ?? p.job_counts?.queued ?? 0) > 0) return "";
-  return `<button type="button" class="btn mini-btn" data-copy="${esc(`请把后续实验提交到 ${p.pool_id}`)}">复制给 AI 使用此池</button>`;
+  return computeAiCopyBtn("colab", p);
 }
 
 /**
@@ -3522,7 +3523,7 @@ function colabMemberChecklistSec(p, liveEntries) {
 }
 
 /**
- * 池卡顶栏操作区唯一渲染（池主「自动抢卡 + 设置 + 更多 ▾」，成员「复制给 AI 使用此池 + 更多 ▾」；
+ * 池卡顶栏操作区唯一渲染（池主「复制给 AI + 抢卡策略 + 设置 + 更多 ▾」，成员「复制给 AI + 更多 ▾」；
  * 若成员上手清单正在展示且步骤 3 已提供同名主按钮，则隐去顶栏重复按钮避免同卡双蓝色主 CTA 打架）。
  * @param {any} p
  * @param {{hideMemberAi?: boolean}} [opts]
@@ -3549,7 +3550,8 @@ function colabPoolHeaderActs(p, opts = {}) {
       },
     ];
     const moreBtn = popMenu("colab-pool-more", pid, {label: "更多", cls: "mini-btn", ariaLabel: `${p.label || pid} 更多操作`}, items);
-    return `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">${icon("gear")}设置</button>${moreBtn}`;
+    const aiBtn = computeAiCopyBtn("colab", p);
+    return `${aiBtn}<button type="button" class="btn mini-btn" data-drw="${esc(DH.colabGrab(pid))}">${icon("zap")}抢卡策略</button><button type="button" class="btn mini-btn" data-drw="${esc(DH.colabEdit(pid))}">${icon("gear")}设置</button>${moreBtn}`;
   }
   const canEditW = colabCanManageWeights(p) && shared;
   const myDrive = colabMyDriveOf(p);
@@ -3588,7 +3590,7 @@ function colabPoolHeaderActs(p, opts = {}) {
     {subPops},
   );
   if (opts.hideMemberAi) return moreBtn;
-  return `<button type="button" class="btn mini-btn pri" data-copy="${esc(colabMemberOnboardPrompt(p))}" data-colab-member-ai="${esc(pid)}">复制给 AI 使用此池</button>${moreBtn}`;
+  return `${computeAiCopyBtn("colab", p, {pri: true, extraAttrs: `data-colab-member-ai="${esc(pid)}"`})}${moreBtn}`;
 }
 
 /**
@@ -3992,19 +3994,17 @@ function colabPoolCard(p, hostsById, now) {
     {updated: p.updated, sync_stale: p.sync_stale, rate: p.rate, active: p.active},
     {managed: !p._legacy_fallback, isOwner: !!p.is_owner, providerOnline: !!p.provider_online},
   );
-  const balTxt = p.balance != null ? `剩 ${g1(p.balance)} CU` : "未同步 CU";
-  const rateTxt = !stale && p.rate != null && p.rate > 0 ? ` · ${g1(p.rate)}/h` : (stale ? " · 数据已过时" : "");
   // 分角色实时分步上手清单（全完/跑过首单自动收起；展示时合并云盘与供给引导，杜绝重复条与双蓝色主按钮）
   const checklistHtml = p.is_owner
     ? colabOwnerChecklistSec(p, liveEntries, now)
     : colabMemberChecklistSec(p, liveEntries);
   const hideMemberAi = !p.is_owner && !!checklistHtml && !colabMemberHasActivity(p, liveEntries);
-  const topRightStat = `${esc(balTxt + rateTxt)}${helpTip("colab_cu")} · 活跃 ${liveEntries.length} / ${effCap} 张`;
   const topActsHtml = colabPoolHeaderActs(p, {hideMemberAi});
 
   const sm = colabSupplyMeta(p, now);
   const exp = colabExpireFor({expire_at: p.expire_at, effective_expire_at: p.effective_expire_at, lots: p.lots, next_lot: p.next_lot, pre_open: p.pre_open}, now);
   const capCls = capInfo.tone === "warn" ? " is-warn" : capInfo.tone === "acc" ? " is-acc" : "";
+  // 卡头副行仅留卡内未重复的高价值元信息与高优警示；常规远期到期日与 CU 余额/速率只在卡内 CU 摘要行唯一展示
   const subParts = [];
   if (driveNeedsTop) subParts.push(esc(modeTxt));
   else if (!p.is_owner && upgradeSt.needed) {
@@ -4029,7 +4029,9 @@ function colabPoolCard(p, hostsById, now) {
           : (p.provider_online ? "余额数据已过时" : "余额数据已过时 · 恢复本机供给端后自动刷新"),
     );
   }
-  if (exp) subParts.push(`<span class="colab-exp-${esc(exp.level || "ok")}">${esc(exp.text)}</span>`);
+  if (exp && (exp.level === "warn" || exp.level === "bad")) {
+    subParts.push(`<span class="colab-exp-${esc(exp.level)}">${esc(exp.text)}</span>`);
+  }
   const subHtml = `<div class="pool-top-sub colab-pool-sub sm mut">${subParts.join(" · ")}</div>`;
 
   // 供给健康 / 离线冻结 / 结果抢救高优横幅，以及池主旧版供给端黄色操作横幅（绝不被新手清单吞掉）
@@ -4054,7 +4056,7 @@ function colabPoolCard(p, hostsById, now) {
     <div class="pool-top">
       <div class="chd wrap pool-top-hd">
         <span class="pool-top-l"><b>${esc(p.label)}</b>${helpTip("colab_overview")}<code class="sm">${esc(p.pool_id)}</code>${topKeyTag}</span>
-        <span class="pool-top-r"><span class="sm mut num nw">${topRightStat}</span><span class="colab-top-acts">${topActsHtml}</span></span>
+        <span class="pool-top-r"><span class="colab-top-acts">${topActsHtml}</span></span>
       </div>
       ${subHtml}
       ${slimBarHtml}

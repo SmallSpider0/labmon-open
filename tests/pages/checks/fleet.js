@@ -3074,10 +3074,11 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
     const {S, ownExt, pubExt, calls, mkFetch, A} = setup();
     await new Promise(r => setTimeout(r, 0));
     const aSide = el(A, "side").innerHTML;
-    for (const [href, lbl] of [["#/hosts", "主机"], ["#/ext/new", "接入主机"], ["#/people", "人员与账号"]]) {
+    for (const [href, lbl] of [["#/hosts", "主机"], ["#/people", "人员与账号"]]) {
       has(aSide, `href="${href}"`, `管理员侧栏缺少 ${href}`);
       has(aSide, lbl, `管理员侧栏缺少 ${lbl}`);
     }
+    ok(!aSide.includes('data-sec="host"'), "侧栏不再展开具体主机列表（#1377）");
     ok(!aSide.includes("#/fleet"), "侧栏不得残留旧 #/fleet 路由");
     // 统一主机页「独立主机」选项卡（#/hosts/custom）集中展示独立 SSH 与出站 Agent 主机
     const aCustom = page(A, "#/hosts/custom");
@@ -3103,7 +3104,7 @@ function registerStandaloneHosts({ok, ta, clean, has, ovSrc, mkCtx, RR, run, el,
     const aHome = el(A, "view").innerHTML;
     clean(aHome, "#448/#723 管理员总览独立主机（卡片模式）");
     ok(!aHome.includes('data-drw="#/ext/new">接入主机</button>'), "总览主机卡顶栏不再重复平铺接入主机按钮");
-    has(el(A, "side").innerHTML, "接入主机");
+    has(el(A, "side").innerHTML, 'href="#/hosts"');
     ok(!aHome.includes('data-swk="open-stop"') && !aHome.includes('data-drw="#/ext/mac-admin"'), "总览卡片墙不再平铺编辑/共享/停 worker 按钮");
     has(aHome, 'data-wstart="lab-fix-1"', "管理员对离线公共机应保留唯一启动 worker 按钮");
     // 统一主机抽屉「细节」折叠含接入方式、防卡顿上限与公共机授权名单，且一级位与「更多 ▾」提供编辑与停 worker

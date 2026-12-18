@@ -592,9 +592,7 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .tag-sm { font-size: 10.5px; padding: 1px 5px; line-height: 1.3; }
 .nav-tag { margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 3px; }
 .nav-tag + .ct { margin-left: 4px; }
-.nav-pool-tag { max-width: 56px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav-sep { border-top: 1px solid color-mix(in srgb, var(--side-line) 75%, transparent); margin: 4px 12px; }
-body.mini .nav-tag, body.mini .nav-sep { display: none; }
+body.mini .nav-tag { display: none; }
 .dline { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .dline .bar.xs { width: 38px; flex: none; }
 .dline .dl-sc { font-size: 10.5px; }
@@ -2950,6 +2948,9 @@ body.more-open { overflow: hidden; }
 /* #1173 Colab 独立页与全站统一任务实时日志抽屉增量样式（复刻最新版 .card.pool-card 与 #/disk） */
 .colab-att-bar { margin: -2px 0 10px; }
 .colab-cu-strip { display: grid; grid-template-columns: 38px minmax(0, 1fr); align-items: baseline; gap: 8px; margin-top: 7px; padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent); min-width: 0; }
+.colab-cu-val { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
+.kdrw-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.kdrw-acts .btn { white-space: nowrap; }
 .colab-cu-val { color: var(--fg); font-weight: 550; overflow-wrap: anywhere; }
 .colab-cu-val.mut { color: var(--muted); font-weight: 400; }
 .colab-cu-val.bad { color: var(--bad); font-weight: 600; }
@@ -3335,6 +3336,34 @@ body.more-open { overflow: hidden; }
   .ent-sw-item { flex: 0 0 auto; white-space: nowrap; }
 }
 @media (max-width: 480px) {
+  /* Colab 池 390px 手机端整体精修（#1377）：卡头换行、副行与横幅、水位条、热卡、抢卡 8 机型、历史图工具栏与表格防溢出 */
+  .colab-pool-card { padding: 11px 10px; }
+  .colab-pool-card .pool-top-hd { gap: 6px 8px; }
+  .colab-pool-card .pool-top-r { margin-left: 0; width: 100%; justify-content: flex-start; }
+  .colab-top-acts { width: 100%; gap: 5px; justify-content: flex-start; }
+  .colab-top-acts .btn.mini-btn { padding: 3px 8px; font-size: 12px; }
+  .colab-pool-sub { font-size: 12px; line-height: 1.5; }
+  .colab-att-bar .sp, .colab-mydrive-bar .sp, .colab-grab-hd .sp { display: none; }
+  .colab-mydrive-acts, .colab-grab-hd-acts { width: 100%; justify-content: flex-start; }
+  .colab-pool-card .pres-hd { flex-wrap: wrap; gap: 4px 8px; }
+  .colab-pool-card .pres-hd .sp { display: none; }
+  .colab-pool-card .pres-row { grid-template-columns: 34px minmax(0, 1fr) auto; gap: 5px 6px; }
+  .colab-pool-card .pres-val { font-size: 11.5px; }
+  .colab-pool-card .prc-hd { gap: 5px 6px; }
+  .colab-pool-card .prc-acts { width: 100%; justify-content: flex-end; gap: 4px; }
+  .colab-pool-card .colab-slot .prc-acts { width: 100%; justify-content: flex-end; }
+  .colab-hist-panel { padding: 8px 9px; }
+  .colab-hist-panel .ph-hd { gap: 5px 6px; }
+  .colab-hist-panel .ph-hd .sp { display: none; }
+  .colab-hist-panel .ph-rngs { margin-left: auto; }
+  .colab-hist-panel .ph-tab, .colab-hist-panel .ph-rng { padding: 2px 6px; font-size: 11px; }
+  .colab-hist-panel .ph-foot { flex-wrap: wrap; gap: 4px 8px; }
+  .colab-hist-panel .ph-foot .ph-stat { white-space: normal; overflow: visible; text-overflow: clip; }
+  .colab-pool-card .pool-bottom { min-width: 0; max-width: 100%; }
+  .colab-gpu-head { gap: 4px 6px; }
+  .colab-gpu-name b { min-width: 0; font-size: 13px; }
+  .colab-gpu-model { padding-left: 22px; }
+  .colab-gpu-move .btn { width: 26px; min-height: 28px; }
   .colab-adv-num-grid, .colab-grab-cfg { grid-template-columns: minmax(0, 1fr); }
   .colab-adv-num-grid > .colab-num-field:last-child, .colab-grab-cfg > .colab-num-field:last-child { grid-column: auto; }
   .colab-w-row { flex-wrap: wrap; gap: 6px 8px; }

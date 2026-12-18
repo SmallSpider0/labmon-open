@@ -219,14 +219,16 @@ module.exports = function register(ctx) {
     const uFallback = run(UP, `tabbarSlots(route()).ids`);
     ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "pool"]), "失效或越权槽位应自动过滤并回退角色默认：" + JSON.stringify(uFallback));
 
-    // 6. Codex P1 回归：tabbarCatalog 必须直接复用 navModel 的主机状态（lan_off=true 且保留旧 worker_up=true 时必须显示「本机不在内网」而非「运行中」）
+    // 6. #1377 回归：侧栏与底栏目录已移除具体主机展开列表，顶层 hosts 入口复用 navModel 状态
     const SLan = JSON.parse(JSON.stringify(OV));
     SLan.hosts[0].lan_off = true;
     SLan.hosts[0].worker_up = true;
     const ALan = accCtx(SLan, ADMIN_ME, "#/");
-    const navSub = run(ALan, `navModel(route()).secs.find(g => g.id === "host").items[0].sub`);
-    const catSub = run(ALan, `tabbarCatalog(route()).find(x => x.id === "host:" + D.hosts[0].id).sub`);
-    ok(catSub === navSub && catSub.includes("掉线"), `tabbarCatalog 主机状态应与 navModel 唯一一致：got=${catSub} want=${navSub}`);
+    ok(!run(ALan, `navModel(route()).secs.some(g => g.id === "host")`), "navModel.secs 不再包含具体主机分组");
+    ok(!run(ALan, `tabbarCatalog(route()).some(x => x.id.startsWith("host:"))`), "tabbarCatalog 不再展开具体主机列表");
+    const hostsTop = run(ALan, `navModel(route()).top.find(x => x.k === "hosts")`);
+    const hostsCat = run(ALan, `tabbarCatalog(route()).find(x => x.id === "hosts")`);
+    ok(hostsCat && hostsCat.sub === hostsTop.sub, `tabbarCatalog 顶层主机项应与 navModel 唯一一致`);
 
     // 7. Codex P2 回归：点击 #projpop 中项目链接后虽先重画清掉浮层，但仍须保留 fromBar=true 传给 nav(href, true)
     const {fire} = ctx;
@@ -379,8 +381,7 @@ module.exports = function register(ctx) {
     has(top1Match[1], 'href="#/pool"');
     has(top1Match[1], 'href="#/disk"', "管理员侧栏顶层应统一展示独立共享盘入口 #/disk");
     ok(!top1Match[1].includes('href="#/log"'), "「记录」应位于底部管理区而非顶层 .top1");
-    has(aSide, 'data-sec="host"');
-    has(aSide, 'href="#/ext/new"', "侧栏折叠「主机」组末尾应含轻量 + 接入主机");
+    ok(!aSide.includes('data-sec="host"'), "侧栏不再展开具体主机列表（#1377）");
     has(aSide, 'href="#/project/new"', "侧栏折叠「项目」组末尾应含轻量 + 新项目");
     has(aSide, 'data-sec="manage"');
     ok(/data-sec="manage"[^>]*>[\s\S]*?<span class="ct"><\/span>/.test(aSide), "底部管理区分组标题旁计数应为空");
@@ -449,20 +450,8 @@ module.exports = function register(ctx) {
     run(AM, 'tabbarEditAct("rm", "pool"); MORE = true; drawNav();');
     has(el(AM, "morep").innerHTML, 'href="#/pool"', "将「算力池」移出底栏后应自动出现在「更多」顶部快捷网格");
     run(AM, 'tabbarEditAct("reset"); MORE = true; drawNav();');
-    has(m0, "主机 M4");
-    ok(!m0.includes("主机 M5"), "超过 4 台主机时默认只展示前 4 台");
-    has(m0, 'data-mhosts="1"');
-    has(m0, "展开全部 6 台主机");
-    has(m0, 'href="#/ext/new"', "主机组末尾应始终保留「+ 接入主机」");
-    // 点击展开：原地展示全部 6 台且不关闭「更多」面板
-    clickOn(AM, "[data-mhosts]", {mhosts: "1"});
-    ok(run(AM, `MORE`) === true, "点击展开主机列表不应关闭「更多」面板");
-    const m1 = el(AM, "morep").innerHTML;
-    has(m1, "主机 M6");
-    has(m1, "收起");
-    // 再点收起
-    clickOn(AM, "[data-mhosts]", {mhosts: "1"});
-    ok(!el(AM, "morep").innerHTML.includes("主机 M5"), "点击收起后应回到仅展示前 4 台");
+    ok(!m0.includes("主机 M1") && !m0.includes("主机 M5"), "「更多」面板不再展开冗长具体主机列表（#1377）");
+    ok(!m0.includes('data-mhosts='), "「更多」面板不再渲染主机折叠开关");
 
     // 5. 手机底栏「项目」弹出浮层：0 个项目也能弹出含「暂无项目 + 新项目」；只读用户不显示新项目
     const zeroSnap = clone(OVU);

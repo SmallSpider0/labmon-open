@@ -1203,7 +1203,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
       );
     }
     return [
-      `请帮我在当前课题项目里使用共享 Colab 算力池 \`${pid}\`${labelPart}${urlPart} 跑实验：`,
+      `请帮我在当前课题项目里按需使用共享 Colab 算力池 \`${pid}\`${labelPart}${urlPart} 跑实验（无需把现有实验全量迁移过来）：`,
       "",
       "先说明权限边界：我是该共享池的普通成员，**无需安装 `google-colab-cli`、也无需启动本机供给端**；接受邀请和自动接收个人 Drive 目录共享时由我本人在看板确认 Google 邮箱，池主凭据绝不跨人共享。",
       "",
@@ -1278,6 +1278,86 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     "",
     ...steps.map((s, i) => `${i + 1}. ${s}`),
   ].join("\n");
+}
+
+// 三类算力（共有池 / 共享主机 / Colab 池）统一「复制给 AI」提示词与按钮唯一实现（#1377）
+function computeHostHwSummary(h) {
+  if (!h || typeof h !== "object") return "";
+  const info = h.status?.info;
+  const gs = Array.isArray(info?.gpus) ? info.gpus : [];
+  if (gs.length) {
+    const names = gs.map(g => g?.name).filter(Boolean);
+    const model = names.length && typeof gpuModelSummary === "function" ? gpuModelSummary(names) : "";
+    const memG = Math.round(Math.max(...gs.map(g => Number(g?.total || 0))) / 1024);
+    return model ? `${gs.length}×${model}${memG > 0 ? ` ${memG}G` : ""}` : `${gs.length} 张 GPU${memG > 0 ? `（${memG}G）` : ""}`;
+  }
+  const cpus = Number(info?.cpus || h.cpus || 0);
+  const ramG = Number(info?.mem_total || h.ram_gb || 0);
+  const bits = [];
+  if (cpus > 0) bits.push(`${cpus} 核 CPU`);
+  if (ramG > 0) bits.push(`${Math.round(ramG)}G 内存`);
+  return bits.join(" · ");
+}
+
+function computeAiPrompt(kind, target, opts = {}) {
+  const k = kind === "shared_host" || kind === "colab" ? kind : "pool";
+  const hw = String(opts?.hwSummary || "").trim();
+  if (k === "pool") {
+    const pid = String(target?.host_id || target?.id || "").trim() || "pool:default";
+    const label = String(target?.label || "").trim();
+    const labelPart = label && label !== pid ? `（${label}）` : "";
+    const hwPart = hw ? `，硬件：${hw}` : "";
+    return [
+      `当前可用共有算力池 \`${pid}\`${labelPart}${hwPart}，请结合排队情况和任务需求按需把适合的实验排进这个池，不必把已有实验全迁过来。`,
+      `1. 已登录且已登记项目时，直接按 \`lab-experiments\` skill 往 \`${pid}\` 排队并用 \`labmon wait\` 盯进度。`,
+      "2. 若本机尚未安装/登录 `labmon` 或课题尚未登记，按 `lab-experiments` skill 引导我先完成登录或登记（绝不要向我索要口令、设置码、令牌或私钥）。",
+    ].join("\n");
+  }
+  if (k === "shared_host") {
+    const hid = String(target?.id || "").trim() || "<host_id>";
+    const label = String(target?.label || "").trim();
+    const labelPart = label && label !== hid ? `（${label}）` : "";
+    const hwTxt = hw || computeHostHwSummary(target);
+    const hwPart = hwTxt ? `，硬件：${hwTxt}` : "";
+    return [
+      `当前可用共享主机 \`${hid}\`${labelPart}${hwPart}，请按需把需要该硬件或此刻更空的实验排到这台主机，不必把已有实验全迁过来。`,
+      `1. 已登录且已登记项目时，直接按 \`lab-experiments\` skill 往 \`${hid}\` 排队并用 \`labmon wait\` 盯进度。`,
+      "2. 若本机尚未安装/登录 `labmon` 或课题尚未登记，按 `lab-experiments` skill 引导我先完成登录或登记（绝不要向我索要口令、设置码、令牌或私钥）。",
+    ].join("\n");
+  }
+  const pid = String(target?.pool_id || target?.id || "").trim() || "colab:default";
+  const label = String(target?.label || "").trim();
+  const labelPart = label && label !== pid ? `（${label}）` : "";
+  const dm = typeof colabPoolDriveMeta === "function" ? colabPoolDriveMeta(target) : null;
+  const autoSyncReady = typeof opts?.autoSyncReady === "boolean" ? opts.autoSyncReady : !!dm?.autoSyncReady;
+  const driveShareReady = typeof opts?.driveShareReady === "boolean" ? opts.driveShareReady : !!dm?.driveShareReady;
+  const syncLine = autoSyncReady
+    ? `1. 本池已就绪 Google Drive 自动同步：按 \`lab-experiments\` skill 的 \`colab.md\` 推轻量代码（\`labmon colab drive push ${pid} --project <proj> ./src\`），往 \`${pid}\` 排队并用 \`labmon wait\` 盯进度，跑完按返回的 \`fetch_command\` 取回产物与完整日志。`
+    : `1. 按 \`lab-experiments\` skill 的 \`colab.md\` 往 \`${pid}\` 排队并用 \`labmon wait\` 盯进度${driveShareReady ? "（云盘共享目录已通，可按需同步输入与产物）" : "（当前云盘自动同步未就绪，不影响正常算力排队）"}。`;
+  const roleLine = target && target.is_owner === false
+    ? "2. 我是该共享池成员，无需安装 `google-colab-cli` 或启动供给端；未安装/未登录 `labmon` 或未登记项目时按 skill 引导处理（绝不要向我索要口令、令牌或私钥）。"
+    : "2. 未安装/未登录 `labmon` 或未登记项目时按 skill 引导处理（绝不要向我索要口令、令牌或私钥）。";
+  return [
+    `当前可用 Colab 算力池 \`${pid}\`${labelPart}，请结合任务特点按需选用（无需把现有实验全量迁移过来）。`,
+    syncLine,
+    roleLine,
+  ].join("\n");
+}
+
+function computeAiCopyBtn(kind, target, opts = {}) {
+  const k = kind === "shared_host" || kind === "colab" ? kind : "pool";
+  const targetId = k === "colab"
+    ? String(target?.pool_id || target?.id || "").trim()
+    : k === "shared_host"
+      ? String(target?.id || "").trim()
+      : String(target?.host_id || target?.id || "").trim();
+  if (!targetId) return "";
+  const prompt = computeAiPrompt(k, target, opts);
+  const label = opts.label || "复制给 AI";
+  const cls = `btn mini-btn${opts.pri ? " pri" : ""}${opts.cls ? ` ${opts.cls}` : ""}`;
+  const extra = opts.extraAttrs ? ` ${opts.extraAttrs}` : "";
+  const tipTxt = opts.tip || "复制一段按需使用此算力的提示词，粘贴给实验 AI 即可";
+  return `<button type="button" class="${cls}" data-copy="${esc(prompt)}" data-compute-ai="${esc(k)}" data-compute-target="${esc(targetId)}"${extra} ${tip(tipTxt)}>${esc(label)}</button>`;
 }
 
 // 统一 AI 提示词展示外壳（#690 U3b、#754）：接入主机抽屉、首页引导、新建项目抽屉与「我的 → 账号与安装」共用

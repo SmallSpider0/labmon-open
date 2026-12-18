@@ -150,7 +150,7 @@ module.exports = function register(ctx) {
     clean(meHtml, "#288/#395/#1173 Colab 独立页与实例操作");
     has(meHtml, 'class="card pool-card colab-pool-card"', "Colab 页应复刻最新版 .card.pool-card");
     has(meHtml, "Colab T4 #1");
-    has(meHtml, "剩 85.5 CU");
+    has(meHtml, "85.5 CU");
     ok(!meHtml.includes("google-colab-cli 无头接入"), "Colab 页不应再显示 google-colab-cli 无头接入命令块");
     ok(!meHtml.includes("data-colabproj"), "不应再有 Colab 接入项目下拉");
     ok(!meHtml.includes("api/client/ephemeral.py"), "不应再在 Colab 页放 labmon_ephemeral.py 下载按钮");
@@ -575,7 +575,7 @@ module.exports = function register(ctx) {
     const subHtml = page(C, "#/colab");
     clean(subHtml, "#520 colab stale");
     has(subHtml, "数据已过时 · 运行 <code>labmon colab sync</code> 刷新");
-    has(subHtml, "剩 85.5 CU · 数据已过时");
+    has(subHtml, "85.5 CU · 已过时");
     ok(!subHtml.includes("1.96/h"), "过时态不应展示过期速率");
 
     // 3) 重新 labmon colab sync 归零后立即恢复正常展示
@@ -583,7 +583,7 @@ module.exports = function register(ctx) {
     run(C, `D.my_colab = ${JSON.stringify(freshColab)}; ME = {...ME, colab: ${JSON.stringify(freshColab)}}; ACC.me = {...ME};`);
     const colabOk = page(C, "#/colab");
     clean(colabOk, "#520 colab recovered");
-    has(colabOk, "剩 82.0 CU");
+    has(colabOk, "82.0 CU");
     ok(!colabOk.includes("数据已过时"), "归零同步后不应再提示数据已过时");
 
     const subOk = page(C, "#/hosts/colab");
@@ -1730,8 +1730,8 @@ module.exports = function register(ctx) {
     clean(hMem, "#1184 共享池成员 #/colab");
     ok(!hMem.includes('data-colab-onboard='), "共享池非池主成员即使供给端未在线也不应看到池主接入引导卡");
     ok(!hMem.includes("colab host token") && !hMem.includes("colab host install"), "非池主成员页面绝不可出现供给端令牌或安装步骤");
-    has(hMem, 'data-colab-member-ai="colab:boss"', "非池主成员共享池卡片应提供「复制给 AI 使用此池」入口");
-    has(hMem, "复制给 AI 使用此池");
+    has(hMem, 'data-colab-member-ai="colab:boss"', "非池主成员共享池卡片应提供统一「复制给 AI」入口");
+    has(hMem, ">复制给 AI<");
     const memPrompt = run(CMem, 'colabMemberOnboardPrompt(D.colab_pools[0])');
     ok(!memPrompt.includes("无需 Google 账号"), "成员提示词不应再含过时「无需 Google 账号」说法");
     has(memPrompt, "labmon colab pools --json", "成员提示词应引导 AI 自动发现共享目录");
@@ -2623,7 +2623,6 @@ module.exports = function register(ctx) {
     clean(hColab, "#1211 #/colab 主卡并发探测与 session_cap");
     clean(hColabSh, "#1211 #/colab/shared 共享池并发探测");
     clean(hColabCarol, "#1211 #/colab/shared/colab:carol 共享池并发探测");
-    has(hColab, "活跃 2 / 2 张", "colab:boss 主卡分母必须展示 effective_cap=2 而非 max_concurrent=3");
     has(hColab, "当前探测账号并发上限约 2 张 · 最早约 20 分钟后再探", "colab:boss 副行应展示探测上限与最早再探时间");
     has(hColabSh, "手动封顶 1 张", "colab:amy 应展示手动封顶提示");
     has(hColabCarol, "账号会话已满，可能有池外会话占用，稍后重试", "colab:carol detected_cap=0 应展示账号会话已满提示");
@@ -3029,7 +3028,7 @@ module.exports = function register(ctx) {
     has(hMineAll, "待升级供给端");
     has(hSharedMem, 'data-colab-mydrive="colab:carol"');
     has(hSharedMem, "https://drive.google.com/drive/folders/fld-carol-boss-1", "shared 态应渲染次级安全 Drive 网页直链");
-    has(hSharedMem, "labmon colab pools --json", "shared 态应提示 AI 自动发现共享目录");
+    has(hSharedMem, 'data-compute-ai="colab"', "shared 态应提供统一「复制给 AI」按钮");
     has(hSharedMem, 'data-colab-mydrive="colab:frank"');
     has(hSharedMem, 'data-colab-ge-in="mem:colab:frank"', "needs_email 态应提供就地 Google 邮箱输入框而非硬跳账号页");
     has(hSharedMem, 'data-colab-mydrive="colab:grace"');
@@ -3331,7 +3330,7 @@ module.exports = function register(ctx) {
     has(hOwn, "需完整授权");
     has(hOwn, "等同步恢复");
     const hShared = page(COwn, "#/colab/shared");
-    has(hShared, "复制给 AI 使用此池", "成员自动同步就绪池应优先提供 AI 使用入口");
+    has(hShared, ">复制给 AI<", "成员自动同步就绪池应优先提供统一「复制给 AI」入口");
     has(hShared, "打开 Drive ↗", "次级仍保留打开 Drive 网页链接");
     run(COwn, 'popToggle("menu:colab-pool-more", "colab:carol", {route: location.hash}); render(false);');
     has(el(COwn, "view").innerHTML, "复制推代码命令", "成员「更多 ▾」菜单应收纳复制推代码命令入口");
@@ -3367,7 +3366,7 @@ module.exports = function register(ctx) {
     const hMem = el(CMem, "view").innerHTML;
     clean(hMem, "#1219 成员视角 #/colab");
     ok(!hMem.includes("data-colab-drive-stage="), "成员视角热卡绝不展示池主内部 drive_stage");
-    has(hMem, "复制给 AI 使用此池", "成员自动同步池应展示 AI 优先使用入口");
+    has(hMem, ">复制给 AI<", "成员自动同步池应展示统一「复制给 AI」入口");
     has(hMem, "fld-amy-1", "成员可见本人共享目录链接");
     ok(!hMem.includes("fld-carol-sync-1"), "成员视角绝不残留管理员缓存链接");
 
@@ -3462,13 +3461,14 @@ module.exports = function register(ctx) {
     orderedPools.forEach((poolItem, idx) => {
       const blk = topActBlocks[idx];
       const btnCnt = (blk.match(/<button\b/g) || []).length;
-      const limit = poolItem.is_owner ? 3 : 2;
+      const limit = poolItem.is_owner ? 4 : 2;
       ok(btnCnt <= limit, `池卡顶栏按钮数须 <= ${limit}，实际 ${btnCnt}：${blk}`);
       if (poolItem.is_owner) {
+        has(blk, 'data-compute-ai="colab"');
         has(blk, run(COwn, 'icon("zap")') + "抢卡策略</button>");
         has(blk, run(COwn, 'icon("gear")') + "设置</button>");
-        ok(blk.indexOf(">抢卡策略<") >= 0 && blk.indexOf(">设置<") > blk.indexOf(">抢卡策略<") && blk.indexOf("更多") > blk.indexOf(">设置<"),
-          `池主池卡顶栏须按 [抢卡策略] [设置] [更多 ▾] 排布：${blk}`);
+        ok(blk.indexOf(">复制给 AI<") >= 0 && blk.indexOf(">抢卡策略<") > blk.indexOf(">复制给 AI<") && blk.indexOf(">设置<") > blk.indexOf(">抢卡策略<") && blk.indexOf("更多") > blk.indexOf(">设置<"),
+          `池主池卡顶栏须按 [复制给 AI] [抢卡策略] [设置] [更多 ▾] 排布：${blk}`);
       } else {
         ok(!blk.includes(">抢卡策略<"), `非池主成员池卡顶栏不得外提「抢卡策略」：${blk}`);
       }
@@ -3477,10 +3477,10 @@ module.exports = function register(ctx) {
     ok(topHdBlocks.length === ovSnap.colab_pools.length, `每张池卡均应有 .pool-top-hd`);
     for (const hd of topHdBlocks) {
       ok(hd.indexOf('data-help="colab_overview"') > 0 && hd.indexOf('data-help="colab_overview"') < hd.indexOf("<code"), "池名旁应说明如何提交实验");
-      ok(hd.indexOf('data-help="colab_cu"') > hd.indexOf("CU") && hd.indexOf('data-help="colab_cu"') < hd.indexOf("活跃"), "CU 说明应紧跟余额");
       const badgeCnt = (hd.match(/class="badge\b/g) || []).length;
       ok(badgeCnt <= 1, `池卡顶栏最多保留 1 个核心状态标识（防药丸堆砌），实际 ${badgeCnt}：${hd}`);
     }
+    has(hBothOwn, 'data-help="colab_cu"', "CU 摘要行应保留 CU 说明问号");
     // 池主正常新鲜态左栏不裸露同步按钮
     const bossCard = hOwn.slice(hOwn.indexOf('data-colab-pool="colab:boss"'));
     ok(!bossCard.includes('class="btn mini-btn colab-sync-btn"'), "正常新鲜态左栏不应裸露同步按钮");
@@ -4206,13 +4206,13 @@ module.exports = function register(ctx) {
     const aiAttrCnt0 = (hOneReal.match(/data-colab-member-ai="colab:boss"/g) || []).length;
     ok(aiAttrCnt0 === 1, `整卡 data-colab-member-ai 应恰有 1 处，实际 ${aiAttrCnt0}`);
 
-    // 成员跑过首单清单自动收起后，池卡顶栏恢复「复制给 AI 使用此池」主按钮
+    // 成员跑过首单清单自动收起后，池卡顶栏恢复「复制给 AI」主按钮
     run(CMem, 'D.colab_pools[1].member_stats[1].cu_total = 1.5; render(false);');
     const hDoneMem = el(CMem, "view").innerHTML;
     ok(!hDoneMem.includes('data-colab-checklist="member"'), "成员跑过首单后清单应收起");
     const bossActsDone = hDoneMem.match(/<span class="colab-top-acts">([\s\S]*?)<\/span>/)?.[1] || "";
-    has(bossActsDone, "复制给 AI 使用此池", "清单收起后池卡顶栏必须恢复「复制给 AI 使用此池」主按钮");
-    ok((hDoneMem.match(/复制给 AI 使用此池/g) || []).length === 1, "清单收起后整卡仍恰有 1 个「复制给 AI 使用此池」按钮");
+    has(bossActsDone, ">复制给 AI<", "清单收起后池卡顶栏必须恢复「复制给 AI」主按钮");
+    ok((hDoneMem.match(/data-colab-member-ai="colab:boss"/g) || []).length === 1, "清单收起后整卡仍恰有 1 个成员「复制给 AI」按钮");
 
     // 2. 多池（2 个共享池 + 1 个未激活空壳）：切换条只统计真实共享池（2 池、总上限 2+3=5），且下方仅单选单显 1 个池卡
     run(CMem, `D.colab_pools.push(${JSON.stringify(sharedAmy)}); render(false);`);

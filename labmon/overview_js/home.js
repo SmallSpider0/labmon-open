@@ -1202,6 +1202,30 @@ function homeKpiData() {
   const poolAvail = usePoolCompute
     ? poolComputeAvailability(poolViews, now)
     : {nextFreeTs: null, shareableCards: 0, maxFreeVramMb: null, poolDrainTs: null, poolDrainPrep: false, byPool: new Map()};
+  // 全口径可用算力渠道（共有池 / 共享主机 / Colab 池 / 其他主机）：卡片副标题与明细抽屉共用，零漂移
+  const rowById = new Map(hostRows.map(r => [r.h.id, r]));
+  const sharedList = typeof sharedHosts === "function" ? sharedHosts() : [];
+  const sharedIds = new Set(sharedList.map(h => h.id));
+  const sharedRows = sharedList.map(h => rowById.get(h.id)).filter(Boolean);
+  const sharedFreeGpus = sharedRows.reduce((a, r) => a + r.avail, 0);
+  const sharedTotalGpus = sharedRows.reduce((a, r) => a + r.total, 0);
+  const sharedUp = sharedList.filter(h => h.worker_up).length;
+  const colabModel = typeof colabPageModel === "function" ? colabPageModel() : null;
+  const colabEntries = (colabModel?.realPools || []).map(p => {
+    const live = typeof colabPoolLiveEntries === "function" ? colabPoolLiveEntries(p, colabModel.hostsById) : [];
+    const cap = typeof colabEffectiveCap === "function" ? colabEffectiveCap(p) : Math.max(1, Number(p.max_sessions || 1));
+    const queued = p.waiting_total ?? p.job_counts?.queued ?? (Array.isArray(p.waiting) ? p.waiting.length : 0);
+    return {p, live, liveN: live.length, cap, queued};
+  });
+  const otherHosts = allHosts.filter(h => !h.pool_id && !sharedIds.has(h.id) && !isEphemeralHost(h));
+  const otherRows = otherHosts.map(h => rowById.get(h.id)).filter(Boolean);
+  const otherFreeGpus = otherRows.reduce((a, r) => a + r.avail, 0);
+  const otherTotalGpus = otherRows.reduce((a, r) => a + r.total, 0);
+  const otherUp = otherHosts.filter(h => h.worker_up).length;
+  const computeChannels = {
+    sharedList, sharedRows, sharedFreeGpus, sharedTotalGpus, sharedUp,
+    colabEntries, otherHosts, otherRows, otherFreeGpus, otherTotalGpus, otherUp,
+  };
   const allJobs = allHosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
   const waitMeta = homeWaitingData(allHosts), allw = waitMeta.items;
   const allWaits = allw.filter(isWaitTask), allBlocked = allw.filter(isBlockedQueue);
@@ -1277,7 +1301,7 @@ function homeKpiData() {
   const canJumpTasks = !(homeOnboardState().show && !allHosts.length && !(D.projects || []).length && !pools.length);
   const base = {
     selfView, now, allHosts, hostsUp, hostRows, gu, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
-    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail,
+    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail, computeChannels,
     allJobs, waitMeta, allw, jobs, waits, blocked, waitTotal, waitOmitted, waitTruncUnknown,
     fin, prepAll, last, mk, projWorkRows, extraWorkRows, canJumpTasks,
     leaseHosts, myLeaseHosts: selfView ? leaseHosts : [], leaseSummary, quotaSummary, alerts,
@@ -1290,8 +1314,23 @@ const canOpenKpiDrawer = id => !!id && homeKpiValidIds().has(id);
 
 function homeKpiBuildCards(kd) {
   const {selfView, now, allHosts, hostsUp, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
-    pools, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail,
+    pools, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail, computeChannels,
     jobs, blocked, waitTotal, waitTruncUnknown, prepAll, last, mk, leaseHosts, quotaSummary, alerts} = kd;
+  const ch = computeChannels || {sharedList: [], sharedFreeGpus: 0, sharedTotalGpus: 0, sharedUp: 0, colabEntries: [], otherHosts: [], otherFreeGpus: 0, otherTotalGpus: 0, otherUp: 0};
+  const channelParts = [];
+  if (pools.length > 0) channelParts.push(poolTotalGpus > 0 ? `共有池空 ${poolSchedFree}/${poolTotalGpus} 卡` : `共有池 ${pools.length} 个`);
+  if (ch.sharedList.length > 0) channelParts.push(ch.sharedTotalGpus > 0 ? `共享主机空 ${ch.sharedFreeGpus}/${ch.sharedTotalGpus} 卡` : `共享主机 ${ch.sharedUp}/${ch.sharedList.length} 台`);
+  if (ch.colabEntries.length > 0) {
+    const cbTxt = ch.colabEntries.length === 1 && typeof ch.colabEntries[0].p.balance === "number"
+      ? `Colab 剩 ${g1(ch.colabEntries[0].p.balance)} CU`
+      : `Colab ${ch.colabEntries.length} 池`;
+    channelParts.push(cbTxt);
+  }
+  if (ch.otherHosts.length > 0 && channelParts.length > 0) {
+    channelParts.push(ch.otherTotalGpus > 0 ? `其他空 ${ch.otherFreeGpus} 卡` : `其他 ${ch.otherUp}/${ch.otherHosts.length} 台`);
+  }
+  const hasMultiChannels = channelParts.length > 1 || (channelParts.length === 1 && ch.colabEntries.length > 0 && !usePoolCompute);
+  const channelLine = channelParts.join(" · ");
   const workSub = last
     ? `预计 ${tsNear(last.t1)} 跑完（剩 ${dur(last.t1 - now)}）`
     : prepAll ? PREP_END
@@ -1315,14 +1354,18 @@ function homeKpiBuildCards(kd) {
   const cards = [];
   if (!selfView) {
     const compVal = totalGpus > 0 ? `空 ${freeGpus}<small> / ${totalGpus} 卡</small>`
-      : allHosts.length ? `${hostsUp}<small> / ${allHosts.length} 台在线</small>` : `0<small> 台主机</small>`;
-    const compSub = totalGpus > 0
-      ? `显存 ${vramPct ?? "—"}% · 算力 ${U.v != null ? U.big : "—"}`
-      : (allHosts.length ? `无 GPU 主机 · 在线 ${hostsUp} 台` : "暂无在用主机");
+      : allHosts.length ? `${hostsUp}<small> / ${allHosts.length} 台在线</small>`
+      : ch.colabEntries.length ? `Colab ${ch.colabEntries.length}<small> 池</small>` : `0<small> 台主机</small>`;
+    const compSub = hasMultiChannels
+      ? esc(channelLine)
+      : totalGpus > 0
+        ? `显存 ${vramPct ?? "—"}% · 算力 ${U.v != null ? U.big : "—"}`
+        : (allHosts.length ? `无 GPU 主机 · 在线 ${hostsUp} 台` : "暂无在用主机");
     const compTip = [
       totalGpus > 0 ? `空闲 ${freeGpus} / ${totalGpus} 张 GPU · 显存 ${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : `在线主机 ${hostsUp} / ${allHosts.length} 台`,
+      channelLine ? `渠道概况：${channelLine}` : "",
       U.v != null ? U.tip : "",
-      "点击查看按池与主机明细",
+      "点击查看全部可用算力明细",
     ].filter(Boolean).join("\n");
     cards.push({id: "compute", title: "可用算力", valHtml: compVal, subHtml: compSub, tip: compTip});
     cards.push({id: "work", title: "运行 / 排队", valHtml: `${jobs.length}<small> 跑</small> / ${waitTotal}<small> 等</small>`, subHtml: esc(workSub), tip: workTip});
@@ -1345,21 +1388,26 @@ function homeKpiBuildCards(kd) {
   const uCompVal = usePoolCompute
     ? `可立跑 ${poolSchedFree}<small> 卡</small>`
     : totalGpus > 0 ? `空 ${freeGpus}<small> / ${totalGpus} 卡</small>`
-    : allHosts.length ? `${hostsUp}<small> / ${allHosts.length} 台在线</small>` : `0<small> 台主机</small>`;
-  const uCompWarn = usePoolCompute ? poolSchedFree === 0 : (totalGpus > 0 && freeGpus === 0);
+    : allHosts.length ? `${hostsUp}<small> / ${allHosts.length} 台在线</small>`
+    : ch.colabEntries.length ? `Colab ${ch.colabEntries.length}<small> 池</small>` : `0<small> 台主机</small>`;
+  const uCompWarn = usePoolCompute
+    ? (poolSchedFree === 0 && ch.sharedFreeGpus === 0 && ch.colabEntries.length === 0)
+    : (totalGpus > 0 && freeGpus === 0 && ch.colabEntries.length === 0);
   const {nextFreeTs, shareableCards, maxFreeVramMb} = poolAvail;
   const shareGib = shareableCards > 0 && maxFreeVramMb != null && maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(maxFreeVramMb / 1024) : 0;
   const nextShort = nextFreeTs ? `最快约 ${dur(nextFreeTs - now)}后空卡` : "";
   const shareShort = shareGib > 0 ? `${shareableCards} 卡可拼（最高剩 ${shareGib}G）` : "";
-  const uCompSub = usePoolCompute
-    ? (poolSchedFree > 0
-      ? `单机连空 ${poolMaxFree} 卡 · 全池排队 ${poolQueued}`
-      : nextShort && shareShort ? `${nextShort} · ${shareShort}`
-      : nextShort ? `${nextShort} · 全池排队 ${poolQueued}`
-      : shareShort ? `${shareShort} · 全池排队 ${poolQueued}`
-      : `全池排队 ${poolQueued}`)
-    : totalGpus > 0 ? `显存 ${vramPct ?? "—"}% · 算力 ${U.v != null ? U.big : "—"}`
-    : (allHosts.length ? `无 GPU 主机 · 在线 ${hostsUp} 台` : "暂无可用主机");
+  const uCompSub = hasMultiChannels
+    ? esc(channelLine)
+    : usePoolCompute
+      ? (poolSchedFree > 0
+        ? `单机连空 ${poolMaxFree} 卡 · 全池排队 ${poolQueued}`
+        : nextShort && shareShort ? `${nextShort} · ${shareShort}`
+        : nextShort ? `${nextShort} · 全池排队 ${poolQueued}`
+        : shareShort ? `${shareShort} · 全池排队 ${poolQueued}`
+        : `全池排队 ${poolQueued}`)
+      : totalGpus > 0 ? `显存 ${vramPct ?? "—"}% · 算力 ${U.v != null ? U.big : "—"}`
+      : (allHosts.length ? `无 GPU 主机 · 在线 ${hostsUp} 台` : "暂无可用算力");
   const shareTipLine = shareGib > 0
     ? `可拼卡余量：${shareableCards} 卡可拼，最高剩 ${floorGibText(maxFreeVramMb)} GiB`
     : "可拼卡余量：暂无可拼";
@@ -1367,16 +1415,23 @@ function homeKpiBuildCards(kd) {
     ? (poolSchedFree > 0
       ? [
         `所属算力池可立跑 ${poolSchedFree} / ${poolTotalGpus} 卡，单机最大连空 ${poolMaxFree} 卡，全池排队 ${poolQueued}`,
+        hasMultiChannels ? `渠道概况：${channelLine}` : "",
         shareGib > 0 ? shareTipLine : "",
         "点击查看明细",
       ].filter(Boolean).join("\n")
       : [
         `所属算力池可立跑 0 / ${poolTotalGpus} 卡，全池排队 ${poolQueued}`,
         `最快预计空卡：${nextFreeTs ? `${ts(nextFreeTs)}（约 ${dur(nextFreeTs - now)}后）` : "暂无推演"}`,
+        hasMultiChannels ? `渠道概况：${channelLine}` : "",
         shareTipLine,
         "点击查看明细",
-      ].join("\n"))
-    : [totalGpus > 0 ? `空闲 ${freeGpus} / ${totalGpus} 张 GPU · 显存 ${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : `在线主机 ${hostsUp} / ${allHosts.length} 台`, U.v != null ? U.tip : "", "点击查看明细"].filter(Boolean).join("\n");
+      ].filter(Boolean).join("\n"))
+    : [
+      totalGpus > 0 ? `空闲 ${freeGpus} / ${totalGpus} 张 GPU · 显存 ${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : `在线主机 ${hostsUp} / ${allHosts.length} 台`,
+      channelLine ? `渠道概况：${channelLine}` : "",
+      U.v != null ? U.tip : "",
+      "点击查看明细",
+    ].filter(Boolean).join("\n");
   cards.push({id: "compute", title: "可用算力", valHtml: uCompVal, valStyle: uCompWarn ? "color:var(--warn)" : "", subHtml: uCompSub, tip: uCompTip});
   cards.push({id: "work", title: "我的运行 / 排队", valHtml: `${jobs.length}<small> 跑</small> / ${waitTotal}<small> 等</small>`, subHtml: esc(workSub), tip: workTip});
   if (pools.length > 0) {
@@ -1428,14 +1483,18 @@ function kpiLeaseListHtml(rows) {
 }
 
 function kpiComputeDrawer(kd) {
-  const {selfView, now, allHosts, hostsUp, hostRows, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
-    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail} = kd;
+  const {selfView, now, allHosts, hostsUp, gUsed, gTot, vramPct, totalGpus, freeGpus, U,
+    pools, poolViews, poolSchedFree, poolTotalGpus, poolMaxFree, poolQueued, usePoolCompute, poolAvail, computeChannels} = kd;
+  const ch = computeChannels || {sharedList: [], sharedRows: [], sharedFreeGpus: 0, sharedTotalGpus: 0, sharedUp: 0, colabEntries: [], otherHosts: [], otherRows: [], otherFreeGpus: 0, otherTotalGpus: 0, otherUp: 0};
   const {nextFreeTs, shareableCards, maxFreeVramMb, poolDrainTs, poolDrainPrep, byPool} = poolAvail;
   const shareGib = shareableCards > 0 && maxFreeVramMb != null && maxFreeVramMb >= POOL_SHARE_MIN_MB ? Math.floor(maxFreeVramMb / 1024) : 0;
-  const sub = usePoolCompute
-    ? (poolSchedFree > 0
-      ? `所属算力池可立跑 ${poolSchedFree}/${poolTotalGpus} 卡 · 单机连空 ${poolMaxFree} 卡`
-      : `所属算力池可立跑 0/${poolTotalGpus} 卡${nextFreeTs ? ` · 最快约 ${dur(nextFreeTs - now)}后空卡` : ""}${shareGib > 0 ? ` · ${shareableCards} 卡可拼` : ""}`)
+  const subParts = [];
+  if (pools.length) subParts.push(`共有池可立跑 ${poolSchedFree}/${poolTotalGpus} 卡`);
+  if (ch.sharedList.length) subParts.push(ch.sharedTotalGpus ? `共享主机空 ${ch.sharedFreeGpus}/${ch.sharedTotalGpus} 卡` : `共享主机 ${ch.sharedUp}/${ch.sharedList.length} 台`);
+  if (ch.colabEntries.length) subParts.push(`Colab ${ch.colabEntries.length} 池`);
+  if (ch.otherHosts.length) subParts.push(ch.otherTotalGpus ? `其他空 ${ch.otherFreeGpus}/${ch.otherTotalGpus} 卡` : `其他 ${ch.otherUp}/${ch.otherHosts.length} 台`);
+  const sub = subParts.length
+    ? subParts.join(" · ")
     : `在线 ${hostsUp}/${allHosts.length} 台${totalGpus ? ` · 共 ${totalGpus} 张 GPU` : ""}`;
   const stats = usePoolCompute
     ? [
@@ -1471,15 +1530,21 @@ function kpiComputeDrawer(kd) {
       {k: "空闲 GPU", v: totalGpus ? `${freeGpus}<small> / ${totalGpus}</small>` : "—", s: totalGpus ? "在线可调度卡数" : "当前无 GPU 主机"},
       {k: "总显存", v: totalGpus ? `${vramPct ?? "—"}<small>%</small>` : "—", s: totalGpus ? `${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : "—"},
       {k: "平均算力", v: U.v != null ? U.big : "—", s: U.v != null ? `${U.span || "利用率"}均值` : "暂无采样"},
-      {k: "在线主机", v: `${hostsUp}<small> / ${allHosts.length}</small>`, s: "worker 在线台数"},
+      {k: "在线主机", v: `${hostsUp}<small> / ${allHosts.length}</small>`, s: ch.colabEntries.length ? `另有 Colab ${ch.colabEntries.length} 池` : "worker 在线台数"},
     ];
   let body = kpiSumGrid(stats, usePoolCompute ? "k3" : "");
   if (usePoolCompute) {
     body += `<div class="kdrw-note sm mut">全池推演清队参考仅反映已推演队列最晚结束，不代表需等清空才能开跑；可拼卡余量仅计非独占、未锁卡且余量 ≥ 4 GiB 的在跑卡。</div>`;
   }
+  const hostsById = new Map(allHosts.map(h => [h.id, h]));
+  let hasAnyGroup = false;
   if (poolViews.length) {
+    hasAnyGroup = true;
     const pHtml = `<div class="kdrw-list">` + poolViews.map(({p, u}) => {
       const modeTag = p.exclusive ? `<span class="badge b-mute tag-sm">独占</span>` : `<span class="badge b-ok tag-sm">开放</span>`;
+      const busyTag = !u.totalGpus ? `<span class="badge b-mute tag-sm">离线</span>`
+        : u.schedFreeGpus > 0 ? `<span class="badge b-ok tag-sm">有空卡</span>`
+        : `<span class="badge b-warn tag-sm">满载</span>`;
       const right = selfView
         ? `可立跑 <b>${u.schedFreeGpus}</b>/${u.totalGpus} 卡`
         : `空 <b>${u.freeGpus}</b>/${u.totalGpus} 卡${u.schedFreeGpus < u.freeGpus ? `（可调度 ${u.schedFreeGpus}）` : ""}`;
@@ -1491,42 +1556,89 @@ function kpiComputeDrawer(kd) {
           pa?.nextFreeTs ? `最快约 ${dur(pa.nextFreeTs - now)}后空卡` : "",
           pShareGib > 0 ? `${pa.shareableCards} 卡可拼（最高剩 ${pShareGib}G）` : "",
         ].filter(Boolean).join(" · ") || "当前满载";
-      const subParts = selfView
-        ? [pLead, u.hasStat ? `我的在用 ${gpuNum(u.myGpus)} 卡` : "", u.otherGpus > 0 ? `他人占用 ${gpuNum(u.otherGpus)} 卡` : "", `全池排队 ${u.poolQueued}`].filter(Boolean)
+      const pSub = selfView
+        ? [pLead, u.hasStat ? `我的在用 ${gpuNum(u.myGpus)} 卡` : "", `全池排队 ${u.poolQueued}`].filter(Boolean)
         : [`在线 ${p.online}/${p.total} 台`, `单机连空 ${u.maxFree} 卡`, `排队 ${u.poolQueued}`];
-      return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><b>${esc(p.label || p.id)}</b>${modeTag}</span><span class="kdrw-val num">${right}</span></div>`
-        + `<div class="kdrw-sub sm mut">${esc(subParts.join(" · "))}</div></div>`;
+      const hw = typeof poolGpuModelText === "function" ? poolGpuModelText(p, hostsById) : "";
+      const aiBtn = computeAiCopyBtn("pool", p, {hwSummary: hw});
+      return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><b>${esc(p.label || p.id)}</b>${busyTag}${modeTag}</span><span class="kdrw-val num">${right}</span></div>`
+        + `<div class="kdrw-sub sm mut">${esc(pSub.join(" · "))}</div>`
+        + `<div class="kdrw-acts">${aiBtn}<a class="btn mini-btn" href="#/pool">查看池 →</a></div></div>`;
     }).join("") + `</div>`;
-    body += dSec(selfView ? "所属算力池" : "算力池概览", pHtml);
+    body += dSec("共有池", pHtml);
   }
-  const byId = new Map(hostRows.map(r => [r.h.id, r]));
-  const groups = groupHostsByPool(allHosts);
-  const hostBody = !allHosts.length
-    ? `<div class="empty">${selfView ? "当前没有可见主机。" : "主机清单里没有在用的主机。"}</div>`
-    : groups.map(g => {
-      const head = groups.length > 1 ? `<div class="kdrw-gh sm mut">${esc(g.label)}</div>` : "";
-      const rows = g.hosts.map(h => {
-        const r = byId.get(h.id);
-        const vbar = r.total ? segBar([{w: r.vPct || 0, bg: (r.vPct || 0) >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs kdrw-bar"}) : "";
-        const right = r.total ? `空 <b>${r.avail}</b>/${r.total} 卡` : (h.worker_up ? "仅 CPU" : "离线");
-        const meta = r.total
-          ? `显存 ${mb2g(r.vUsed)}/${mb2g(r.vTot)} GiB（${r.vPct ?? 0}%）${r.allMps ? " · MPS 统一内存" : r.u?.v != null ? ` · 算力 ${r.u.big}` : ""}`
-          : (h.worker_up ? "在线（无 GPU）" : wkDownWord(h));
-        return `<div class="kdrw-row link" tabindex="0" role="button" data-drw="${esc(DH.host(h.id))}">`
-          + `<div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b></span><span class="kdrw-val num">${right}</span></div>`
-          + (vbar ? `<div class="kdrw-meter">${vbar}</div>` : "")
-          + `<div class="kdrw-sub sm mut">${esc(meta)}</div></div>`;
-      }).join("");
-      return head + `<div class="kdrw-list">${rows}</div>`;
-    }).join("");
-  body += dSec(selfView ? "可用主机明细" : "各主机明细", hostBody);
+  if (ch.sharedRows.length) {
+    hasAnyGroup = true;
+    const shHtml = `<div class="kdrw-list">` + ch.sharedRows.map(r => {
+      const h = r.h;
+      const qN = (h.status?.waiting || []).length;
+      const busyTag = !h.worker_up ? `<span class="badge b-bad tag-sm">离线</span>`
+        : !r.total ? `<span class="badge b-ok tag-sm">在线</span>`
+        : r.avail > 0 ? `<span class="badge b-ok tag-sm">有空卡</span>`
+        : `<span class="badge b-warn tag-sm">满载</span>`;
+      const vbar = r.total ? segBar([{w: r.vPct || 0, bg: (r.vPct || 0) >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs kdrw-bar"}) : "";
+      const right = r.total ? `空 <b>${r.avail}</b>/${r.total} 卡` : (h.worker_up ? "仅 CPU" : "离线");
+      const meta = [
+        r.total ? `显存 ${mb2g(r.vUsed)}/${mb2g(r.vTot)} GiB（${r.vPct ?? 0}%）` : (h.worker_up ? "在线（无 GPU）" : wkDownWord(h)),
+        qN ? `排队 ${qN}` : "无排队",
+      ].filter(Boolean).join(" · ");
+      const aiBtn = computeAiCopyBtn("shared_host", h);
+      return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b>${busyTag}</span><span class="kdrw-val num">${right}</span></div>`
+        + (vbar ? `<div class="kdrw-meter">${vbar}</div>` : "")
+        + `<div class="kdrw-sub sm mut">${esc(meta)}</div>`
+        + `<div class="kdrw-acts">${aiBtn}<button type="button" class="btn mini-btn" data-drw="${esc(DH.host(h.id))}">主机详情 →</button></div></div>`;
+    }).join("") + `</div>`;
+    body += dSec("共享主机", shHtml);
+  }
+  if (ch.colabEntries.length) {
+    hasAnyGroup = true;
+    const cbHtml = `<div class="kdrw-list">` + ch.colabEntries.map(({p, liveN, cap, queued}) => {
+      const online = !!p.provider_online || liveN > 0;
+      const dotBg = online ? "var(--ok)" : "var(--warn)";
+      const roleTag = p.is_owner ? `<span class="badge b-mute tag-sm">我的池</span>` : `<span class="badge b-acc tag-sm">共享池</span>`;
+      const stTag = liveN > 0 ? `<span class="badge b-ok tag-sm">活跃 ${liveN}/${cap}</span>`
+        : p.provider_online ? `<span class="badge b-ok tag-sm">待命</span>`
+        : `<span class="badge b-warn tag-sm">供给离线</span>`;
+      const right = typeof p.balance === "number" ? `剩 <b>${g1(p.balance)}</b> CU` : `<span class="mut">未同步 CU</span>`;
+      const metaParts = [
+        `活跃 ${liveN}/${cap} 张`,
+        queued ? `排队 ${queued}` : "无排队",
+        p.rate != null && p.rate > 0 && !p.sync_stale ? `${g1(p.rate)} CU/h` : "",
+      ].filter(Boolean);
+      const aiBtn = computeAiCopyBtn("colab", p);
+      return `<div class="kdrw-row"><div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${dotBg}"></span><b>${esc(p.label || p.pool_id)}</b>${stTag}${roleTag}</span><span class="kdrw-val num">${right}</span></div>`
+        + `<div class="kdrw-sub sm mut">${esc(metaParts.join(" · "))}</div>`
+        + `<div class="kdrw-acts">${aiBtn}<a class="btn mini-btn" href="#/colab">前往 Colab池 →</a></div></div>`;
+    }).join("") + `</div>`;
+    body += dSec("Colab 池", cbHtml);
+  }
+  if (ch.otherRows.length) {
+    hasAnyGroup = true;
+    const otherHtml = `<div class="kdrw-list">` + ch.otherRows.map(r => {
+      const h = r.h;
+      const vbar = r.total ? segBar([{w: r.vPct || 0, bg: (r.vPct || 0) >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs kdrw-bar"}) : "";
+      const right = r.total ? `空 <b>${r.avail}</b>/${r.total} 卡` : (h.worker_up ? "仅 CPU" : "离线");
+      const meta = r.total
+        ? `显存 ${mb2g(r.vUsed)}/${mb2g(r.vTot)} GiB（${r.vPct ?? 0}%）${r.allMps ? " · MPS 统一内存" : r.u?.v != null ? ` · 算力 ${r.u.big}` : ""}`
+        : (h.worker_up ? "在线（无 GPU）" : wkDownWord(h));
+      return `<div class="kdrw-row link" tabindex="0" role="button" data-drw="${esc(DH.host(h.id))}">`
+        + `<div class="kdrw-top"><span class="kdrw-nm"><span class="cdot" style="background:${hostDot(h)}"></span><b>${esc(h.label || hostShort(h))}</b></span><span class="kdrw-val num">${right}</span></div>`
+        + (vbar ? `<div class="kdrw-meter">${vbar}</div>` : "")
+        + `<div class="kdrw-sub sm mut">${esc(meta)}</div></div>`;
+    }).join("") + `</div>`;
+    body += dSec("其他可用主机", otherHtml);
+  }
+  if (!hasAnyGroup) {
+    body += `<div class="empty">${selfView ? "当前没有可用的算力池或主机。" : "主机清单里没有在用的主机或算力池。"}</div>`;
+  }
   const footBtns = [
-    pools.length ? `<a class="btn mini-btn" href="#/pool">前往算力池 →</a>` : "",
-    `<a class="btn pri mini-btn" href="#/hosts">前往主机页 →</a>`,
+    pools.length || ch.sharedList.length ? `<a class="btn mini-btn" href="#/pool">算力池 →</a>` : "",
+    ch.colabEntries.length ? `<a class="btn mini-btn" href="#/colab">Colab池 →</a>` : "",
+    `<a class="btn pri mini-btn" href="#/hosts">主机页 →</a>`,
   ].filter(Boolean).join("");
   return dHead(`<span class="hico">${icon("zap")}</span>`, "可用算力", sub, "", helpTip(usePoolCompute ? "pool_mode" : "home_hosts"))
     + `<div class="db">${body}</div>`
-    + `<div class="dft kdrw-ft"><span class="sm mut">点任意主机行查看逐卡详情</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
+    + `<div class="dft kdrw-ft"><span class="sm mut">可一键复制给 AI 按需排入，或进入对应页面查看</span><div class="kdrw-ft-acts">${footBtns}</div></div>`;
 }
 
 function kpiWorkDrawer(kd) {
