@@ -552,6 +552,7 @@ class ReadsTest(MediumTest):
         from labmon import collect as CL
         from labmon import probe as PR
 
+        amy_tok = make_token("amy", role="user", scopes=("read", "project"))
         hosts_toml, hosts_base, g_snap = self._shared_pool_snapshot()
 
         def fake_run_probe(cfg_arg, h_arg):
@@ -570,7 +571,6 @@ class ReadsTest(MediumTest):
 
             board(self)
             adm_tok = os.environ["LABMON_TOKEN"]
-            amy_tok = make_token("amy", role="user", scopes=("read", "project"))
             PJ.set_owner("p1", "amy", "测试")
 
             # 1. 正常共享池：管理员与普通用户均能看到实际宿主机 h2 与实时 CPU 4.5 核，且不误标已移除

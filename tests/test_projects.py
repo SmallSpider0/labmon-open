@@ -497,14 +497,14 @@ class ServeSyncTest(LargeTest):
         from fixtures import bearer_opener, make_token
         from labmon import serve as SV
         from labmon.state import save_json, state_dir
+        boss = login(self)
+        member = make_token(name="member", role="user", scopes=("read", "project"))
+        cli = make_token(name="boss", scopes=("project",))
         PJ.put_config("owner", 'id = "owner"\n', owner="member")
         PJ._save({"p1": {"id": "p1", "t": 10}, "owner": {"id": "owner", "t": 20}})
         save_json(state_dir() / "snapshot.json", {"generated": time.time(), "archived": PJ.archived_rows()})
         srv = self.srv = SV.Server(("127.0.0.1", 0))
         srv.sync()
-        boss = login(self)
-        member = make_token(name="member", role="user", scopes=("read", "project"))
-        cli = make_token(name="boss", scopes=("project",))
         threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         def delete(token, pid, revision):

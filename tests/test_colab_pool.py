@@ -54,10 +54,10 @@ def _http_json(port: int, method: str, path: str, payload: dict | None = None, *
 
 def _seed_accounts_and_projects(tc) -> None:
     tc.tmp = fixtures.isolated(tc, reset_overview=True)
-    write_atomic(CF.hosts_file(), '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\nusers = ["alice", "bob"]\n')
     fixtures.add_account("boss", "admin", t=T0)
     for nm in ("alice", "bob", "carol", "dave", "eve", "frank"):
         fixtures.add_account(nm, "user", t=T0)
+    write_atomic(CF.hosts_file(), '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\nusers = ["alice", "bob"]\n')
     PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "项目 A"\n', owner="alice")
     PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "项目 B"\n', owner="bob")
 

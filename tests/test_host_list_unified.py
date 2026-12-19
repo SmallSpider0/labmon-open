@@ -161,13 +161,13 @@ class UnifiedHostListIntegrationTest(MediumTest):
         self.lease_patch.start()
         self.addCleanup(self.lease_patch.stop)
 
-        self.hf.write_text(_HOSTS_TOML, encoding="utf-8")
-
         # 注册管理员 boss 与普通用户 bob
         for p in ("BOSS", "BOB"):
             FB.set_person(p, create=True, roster_only=True)
         U.add("boss", "admin", "test", person="BOSS")
         U.add("bob", "user", "test", person="BOB")
+        self.hf.write_text(_HOSTS_TOML, encoding="utf-8")
+
         self.boss = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "")
         self.bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "")
 

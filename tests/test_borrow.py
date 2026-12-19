@@ -59,9 +59,9 @@ SID = "27-15152"
 class _BorrowFixture:
     def setUp(self):
         self.d = isolated(self, reset_overview=True).resolve()
-        (self.d / "hosts.toml").write_text(HOSTS)
         for name in ("me", "second", "third"):                              # 借用人按登录账号绑着的组内人员认（#19：只认账号库的绑定）
             make_token(name)
+        (self.d / "hosts.toml").write_text(HOSTS)
         self.calls, self.keeps = [], []
         B._REC.clear()                                                        # 推荐的预留按小时缓存，各测试的状态目录不同
         self.addCleanup(B._REC.clear)

@@ -278,6 +278,9 @@ class QueueOpsAndServerTest(LargeTest):
         self.pb_root.mkdir(parents=True)
         (self.pb_root / "qb.txt").write_text("b1 | echo b1\n")
 
+        self.admin_tok = make_token("boss", role="admin", scopes=("admin",))
+        self.amy_tok = make_token("amy", role="user", scopes=("project",))
+        self.bob_tok = make_token("bob", role="user", scopes=("project",))
         # 写 hosts.toml（模拟三台集群主机，经 patch workerctl.ssh 在本机执行 Python 脚本）
         self.hosts_path.write_text(
             f'[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\npython = "{sys.executable}"\n'
@@ -296,10 +299,7 @@ class QueueOpsAndServerTest(LargeTest):
         self._ssh_patch = mock.patch.object(WCTL, "ssh", side_effect=_local_ssh)
         self._ssh_patch.start()
 
-        # 账号与项目登记
-        self.admin_tok = make_token("boss", role="admin", scopes=("admin",))
-        self.amy_tok = make_token("amy", role="user", scopes=("project",))
-        self.bob_tok = make_token("bob", role="user", scopes=("project",))
+        # 项目登记
         PJ.put_config("pa", 'id = "pa"\n', owner="amy")
         PJ.put_config("pb", 'id = "pb"\n', owner="bob")
 
@@ -3142,6 +3142,9 @@ class EnvFromDiskFallbackTest(LargeTest):
 
         self._prepare_standalone_projects()
 
+        self.boss_tok = make_token("boss", role="admin", scopes=("admin",))
+        self.amy_tok = make_token("amy", role="user", scopes=("project",))
+        self.bob_tok = make_token("bob", role="user", scopes=("project",))
         self.hosts_path.write_text(
             f'[[hosts]]\nid = "p1"\nssh = "u@192.0.2.11"\npython = "{sys.executable}"\n'
             f'worker_home = "{self.work_home}"\ndata_root = "{self.shared}"\n\n'
@@ -3178,9 +3181,6 @@ class EnvFromDiskFallbackTest(LargeTest):
         self._ssh_patch = mock.patch.object(WCTL, "ssh", side_effect=_local_ssh)
         self._ssh_patch.start()
 
-        self.boss_tok = make_token("boss", role="admin", scopes=("admin",))
-        self.amy_tok = make_token("amy", role="user", scopes=("project",))
-        self.bob_tok = make_token("bob", role="user", scopes=("project",))
         PJ.put_config("pa", 'id = "pa"\n', owner="amy")
         PJ.put_config("pb", 'id = "pb"\n', owner="bob")
         PJ.put_config("p_boss", 'id = "p_boss"\n', owner="boss")
@@ -3749,6 +3749,10 @@ class OrphanAndDrainingPoolTest(LargeTest):
         self.addCleanup(self.env_patch.stop)
         self.addCleanup(self.tmp.cleanup)
 
+        self.boss_tok = make_token("boss", role="admin", scopes=("admin",))
+        self.amy_tok = make_token("amy", role="user", scopes=("project",))
+        self.bob_tok = make_token("bob", role="user", scopes=("project",))
+        self.carol_tok = make_token("carol", role="user", scopes=("project",))
         # h1 对 amy 开放单机访问；h2、h3 不对 amy 开放单机 users（模拟仅经算力池获得权限的普通成员）
         self.hosts_base = (
             f'[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\npython = "{sys.executable}"\n'
@@ -3771,10 +3775,6 @@ class OrphanAndDrainingPoolTest(LargeTest):
         self.ssh_patch.start()
         self.addCleanup(self.ssh_patch.stop)
 
-        self.boss_tok = make_token("boss", role="admin", scopes=("admin",))
-        self.amy_tok = make_token("amy", role="user", scopes=("project",))
-        self.bob_tok = make_token("bob", role="user", scopes=("project",))
-        self.carol_tok = make_token("carol", role="user", scopes=("project",))
 
         PJ.put_config("pa", 'id = "pa"\n', owner="amy")
         PJ.put_config("pb", 'id = "pb"\n', owner="bob")

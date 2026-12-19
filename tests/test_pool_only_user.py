@@ -76,7 +76,6 @@ class _PoolFixture:
         self.addCleanup(self.tmp.cleanup)
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-        self.write_hosts()
         self.boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "token", "k_boss")
         self.alice = U.Ident("ALICE", "user", U.ROLE_SCOPES["user"], "token", "k_alice")
         self.bob = U.Ident("bob", "user", U.ROLE_SCOPES["user"], "token", "k_bob")
@@ -162,6 +161,7 @@ exclusive = true
 class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
     def test_shared_root_defaults_match_pool_options_and_snapshot(self):
         from labmon import overview as OV
+        self.write_hosts()
         h = next(x for x in CF.all_hosts() if x["id"] == "h3")
         entry = OV._host_entry(h, None, None, False, None, self.st, time.time())
         opts = {x["id"]: x for x in PO.manage_data(snap={"hosts": [entry]}, who=self.boss)["hosts"]}
@@ -180,6 +180,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
             QCTL.check_user_root_fence(self.alice, str(self.shared / "alice/projects/pa"), hid="domain", project="pa")
 
     def test_bare_shared_root_owner_overrides_and_public_directories(self):
+        self.write_hosts()
         root = str(self.shared)
         hc = CF.host_defaults({"id": "unpooled", "data_root": root, "shared": [root]})
         DK.set_owner("lab", "someone")
@@ -205,6 +206,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
         add_account("boss", "admin")
         add_account("bob", "user", person="Dave")
         add_account("ALICE", "user", person="Carol")
+        self.write_hosts()
         root = str(self.shared)
         hc = CF.host_defaults({"id": "bare", "data_root": root, "shared": [root]})
         t = 1_800_030_000
@@ -230,6 +232,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
         add_account("boss", "admin")
         add_account("bob", "user", person="Dave")
         add_account("amy", "user")
+        self.write_hosts()
         amy = U.Ident("amy", "user", U.ROLE_SCOPES["user"], "token", "k_amy")
         DK.set_owner("weights", DK.PUBLIC)
         root = "/disk"
@@ -264,6 +267,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
     def test_live_owner_overrides_and_removal_before_refresh(self):
         add_account("boss", "admin")
         add_account("bob", "user", person="Dave")
+        self.write_hosts()
         root = str(self.shared)
         path = str(self.shared / "bob/projects/p")
         stale = {"owners_set": {"bob": "boss"}, "owners": [{"name": "boss", "person": True, "dirs": ["bob"]}]}
@@ -279,6 +283,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
     def test_unbound_collision_before_and_after_scan(self):
         add_account("boss", "admin", person="ALICE")
         add_account("ALICE", "user", person="Carol")
+        self.write_hosts()
         with U._edit() as data:
             data["users"]["ALICE"]["fleet_person"] = None
         root = str(self.shared)
@@ -313,6 +318,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
             QCTL.check_user_root_fence(self.alice, str(self.shared / "carol/projects/p"), pool_cfg=CF.pools()["a100"])
 
     def test_init_refuses_template_inside_another_person_before_ssh(self):
+        self.write_hosts()
         DK.set_owner("admin", "boss")
         self.hf.write_text(self.hf.read_text().replace('/{disk_dir}', '/admin/{user_lower}'))
         with mock.patch.object(W, "ssh") as ssh:
@@ -324,6 +330,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
 
     # ---------- 1. resolve_pool(..., who=who) 与权限不泄露 ----------
     def test_resolve_pool_scoped_by_user_and_no_leak(self):
+        self.write_hosts()
         # bob 在全站 4 池中仅属 h800 与 empty；若把 empty 去掉则 bob 仅属 1 池 h800，裸 pool 自动解析为 h800
         self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
         p_bob = CF.resolve_pool("pool", who=self.bob)
@@ -353,6 +360,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
 
     # ---------- 7. disk.person_disk_dir 与 {user_lower} / {disk_dir} 占位符 ----------
     def test_person_disk_dir_and_user_root_placeholders(self):
+        self.write_hosts()
         # ① 无映射回退 user.lower()
         self.assertEqual(DK.person_disk_dir("ALICE", "Alice Zhang", snap={}), "alice")
 
@@ -408,11 +416,12 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
 
     # ---------- 3. api.hosts & labmon host list 展示 data_root 与 user_root ----------
     def test_api_hosts_and_cli_host_list_show_pool_dirs(self):
+        tok_alice = make_token("ALICE", role="user", scopes=("read", "project"))
+        tok_boss = make_token("boss", role="admin", scopes=("admin",))
+        self.write_hosts()
         ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
         srv = board(self, scopes=("admin",), name="boss", role="admin")
         base = f"http://127.0.0.1:{srv.server_address[1]}"
-        tok_alice = make_token("ALICE", role="user", scopes=("read", "project"))
-        tok_boss = make_token("boss", role="admin", scopes=("admin",))
 
         with self.opener.open(_req(base, "GET", "/api/hosts", tok_alice)) as resp:
             r_alice = json.loads(resp.read())
@@ -441,12 +450,13 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
 
     # ---------- 4. 普通用户 pause --now 与 --host pool[:<id>] ----------
     def test_pause_now_and_host_pool_expansion(self):
-        self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
-        srv = board(self, scopes=("admin",), name="boss", role="admin")
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
         tok_alice = make_token("ALICE", role="user", scopes=("read", "project"))
         tok_bob = make_token("bob", role="user", scopes=("read", "project"))
         tok_boss = make_token("boss", role="admin", scopes=("admin",))
+        self.write_hosts()
+        self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
+        srv = board(self, scopes=("admin",), name="boss", role="admin")
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
         PJ.put_config("pa", 'id = "pa"\n', owner="ALICE")
         PJ.put_config("pb", 'id = "pb"\n', owner="bob")
 
@@ -498,6 +508,7 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
 
     # ---------- 5. 队列与 worker 健壮性 ----------
     def test_queue_and_worker_robustness(self):
+        self.write_hosts()
         self._check_fallback_and_target()
         self._check_new_queue_root()
         self._check_fit_fallback()
@@ -652,13 +663,14 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
         self.assertEqual(ps["dirs"][0]["name"], "runs")
 
         PJ.put_config("pa", 'id = "pa"\n', owner="ALICE")
-        add_account("boss", "admin")
-        add_account("ALICE", "user")
-        add_account("bob", "user")
         view_alice = U.view(self.alice, snap)
         self.assertEqual([d["p"] for d in view_alice["disk"]["ours"]["dirs"]], ["pa"])
 
     def test_disk_ours_records_config_check_and_users_listing(self):
+        add_account("boss", "admin")
+        add_account("ALICE", "user")
+        add_account("bob", "user")
+        self.write_hosts()
         t = time.time()
         self._check_pool_disk_projection(t)
 
@@ -759,6 +771,7 @@ users = ["carol"]
         add_account("realdave", "user", "boss", person="Dave", t=t0)
         for uname in ("poolcarol", "dave", "bob", "erin", "nouser"):
             add_account(uname, "user", "boss", person=f"tmp_{uname}", t=t0)
+        self.write_hosts()
         udata = U._read()
         for uname in ("poolcarol", "dave", "bob", "erin", "nouser"):
             udata["users"][uname]["fleet_person"] = None
@@ -842,6 +855,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
     def test_init_and_new_account_collides_with_another_person(self):
         add_account("boss", "admin", person="ALICE")
         add_account("ALICE", "user", person="BOB")
+        self.write_hosts()
         DK.set_owner("alice", "ALICE")
         DK.set_owner("bob", "BOB")
         self._check_pool_init_and_new("pool:a100", "bob", "alice")
@@ -849,6 +863,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
     def test_pool_implicit_disk_dir_init_and_new(self):
         add_account("boss", "admin")
         add_account("ALICE", "user", person="SCY")
+        self.write_hosts()
         DK.set_owner("my_work", "SCY")
         self._check_pool_init_and_new("pool:h800", "my_work", "admin")
 
@@ -882,6 +897,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self.assertEqual(cm.exception.code, 403)
 
     def test_admin_queue_default_and_explicit_maintenance(self):
+        self.write_hosts()
         DK.set_owner("admin", "first")
         PJ.put_config("demo", 'id = "demo"\n', owner="boss")
         original = self.shared / "admin/projects/demo"
@@ -898,6 +914,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         ssh.assert_not_called()
 
     def test_multi_admin_init_and_bare_shared_root(self):
+        self.write_hosts()
         if reason := check_requires(("git",)):
             self.skipTest(reason)
         DK.set_owner("admin", "boss")
@@ -915,6 +932,9 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
 
     # ---------- 2. project_init pool[:<id>] + 围栏 + SSH 255 回退 + HTTP 路由 ----------
     def test_project_init_pool_fence_fallback_and_http(self):
+        tok_alice = make_token("ALICE", role="user", scopes=("read", "project"))
+        tok_bob = make_token("bob", role="user", scopes=("read", "project"))
+        self.write_hosts()
         ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
         # 让 h1 离线、h2 在线健康，验证优先选 h2；以及 h2 返 255 时回退 h1
         ST.save_json(ST.state_dir() / "snapshot.json", {
@@ -958,7 +978,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
 
         self._check_admin_and_shared_roots(real_ssh)
-        self._check_init_http(real_ssh)
+        self._check_init_http(real_ssh, tok_alice, tok_bob)
 
     def _check_admin_and_shared_roots(self, real_ssh):
         # 管理员也默认用本人目录，不更新机主的 README.md
@@ -984,12 +1004,10 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self.assertIn("envs/：pub-pt26", out_pub_a)
         self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_pub_a)
 
-    def _check_init_http(self, real_ssh):
+    def _check_init_http(self, real_ssh, tok_alice, tok_bob):
         # 端到端 HTTP POST /api/project/init：单池自动解析、多池 400、非池成员 403、空池 rc=3
         srv = board(self, scopes=("admin",), name="boss", role="admin")
         base = f"http://127.0.0.1:{srv.server_address[1]}"
-        tok_alice = make_token("ALICE", role="user", scopes=("read", "project"))
-        tok_bob = make_token("bob", role="user", scopes=("read", "project"))
 
         # 非池成员 bob 访问 pool:secret -> 403
         with self.assertRaises(urllib.error.HTTPError) as e403:
@@ -1026,6 +1044,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         ssh.assert_not_called()
 
     def test_standalone_placeholders(self):
+        self.write_hosts()
         reason = check_requires(("python",))
         if reason:
             self.skipTest(reason)

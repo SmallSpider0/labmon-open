@@ -332,6 +332,7 @@ class TlsTest(_Env, LargeTest):
 
     def test_install_download_dual_entry_from_both_sides(self):
         import tomllib
+        tok = make_token(scopes=("read",))
         srv = Server(("127.0.0.1", 0), [], conf={"tls_cert": str(self.crt), "tls_key": str(self.key), "lan_hosts": []})
         lan_port = self.run_srv(srv)
         pub_port = self.run_srv(Listener(("127.0.0.1", 0), srv, hosts=["tx.example"]))
@@ -341,7 +342,6 @@ class TlsTest(_Env, LargeTest):
             f'lan_hosts = ["127.0.0.1:{lan_port}"]\n'
             'public_hosts = ["tx.example"]\n'
         )
-        tok = make_token(scopes=("read",))
         ctx = K.pinned(str(self.crt))
 
         def parse_toml(sh: str) -> list[dict]:

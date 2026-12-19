@@ -18,6 +18,8 @@ class Maintenance(MediumTest):
     def setUp(self):
         self.root = fixtures.isolated(self, reset_overview=True, fake_gpus="")
         self.hs = self.enterContext(fixtures.Hosts(self.root, case=self))
+        for name, role in (("boss", "admin"), ("alice", "user"), ("owner", "admin")):
+            fixtures.add_account(name, role)
         state.write_atomic(C.hosts_file(), """
 [[hosts]]
 id = "a"

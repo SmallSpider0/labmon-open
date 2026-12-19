@@ -51,6 +51,10 @@ class PromotedScmChainTest(MediumTest):
         ]
 
     def _write_base_hosts(self):
+        # 为 FF 绑定普通用户账号，使 fsrv_ma 经真实上游成为 member_auto
+        with mock.patch.object(U, "_check_bind"):
+            U.add("boss", "admin", "init", person="ME")
+            U.add("alice", "user", "boss", person="FF")
         self.hosts_path.write_text(f"""
 [[hosts]]
 id = "mine1"
@@ -178,10 +182,6 @@ ssh = "root@198.51.100.26"
 port = 15006
 pool = "{PUB}"
 """, encoding="utf-8")
-        # 为 FF 绑定普通用户账号，使 fsrv_ma 经真实上游成为 member_auto
-        with mock.patch.object(U, "_check_bind"):
-            U.add("boss", "admin", "init", person="ME")
-            U.add("alice", "user", "boss", person="FF")
 
     def _promote_new_into_pool(self):
         with mock.patch.object(LS, "primary", return_value=True):

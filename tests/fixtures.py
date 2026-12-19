@@ -539,9 +539,13 @@ def add_account(name, role, by="测试", **kw):
 
 
 def memory_get(path, token):
-    """内存流走真实 GET 路由与响应头，不监听端口。"""
+    return memory_request(path, token)
+
+
+def memory_request(path, token, *, body=None):
+    """内存流走真实 GET / POST 路由与响应头，不监听端口。"""
     import io
-    from http.client import parse_headers
+    from http.client import HTTPMessage, parse_headers
     from threading import Event
     from types import SimpleNamespace
     from labmon import serve
@@ -549,11 +553,21 @@ def memory_get(path, token):
     board = SimpleNamespace(shutdown_ev=Event(), min_client_commit=None, ephemeral_urls=[], secure=False)
     req.server = SimpleNamespace(entry="lan", dport=80, hosts={("localhost", 80)}, board=board)
     req.client_address = ("127.0.0.1", 0)
-    req.command, req.path, req.request_version = "GET", path, "HTTP/1.1"
-    req.headers = {"Host": "localhost", "Authorization": "Bearer " + token}
-    req.requestline = f"GET {path} HTTP/1.1"
+    req.command, req.path, req.request_version = "GET" if body is None else "POST", path, "HTTP/1.1"
+    req.headers = HTTPMessage()
+    req.headers["Host"] = "localhost"
+    req.headers["Authorization"] = "Bearer " + token
+    req.requestline = f"{req.command} {path} HTTP/1.1"
     req.wfile = io.BytesIO()
-    req.do_GET()
+    if body is None:
+        req.do_GET()
+    else:
+        data = json.dumps(body).encode()
+        req.rfile = io.BytesIO(data)
+        req.headers["Content-Type"] = "application/json"
+        req.headers["Content-Length"] = str(len(data))
+        board.overview = SimpleNamespace(wake=Event())
+        req.do_POST()
     req.wfile.seek(0)
     code = int(req.wfile.readline().split()[1])
     return code, parse_headers(req.wfile), req.wfile.read()

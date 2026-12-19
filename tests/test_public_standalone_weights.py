@@ -48,6 +48,9 @@ def _seed_env(root: Path, *, with_pool: bool = True, pub_extra: str = "") -> tup
         f'[pools.p1]\nlabel = "演示共有池"\nhosts = ["srv-pool"]\nmembers = ["*"]\n'
         f'member_weights = {{ alice = 2, bob = 0.5 }}\nexclusive = true\n\n'
     ) if with_pool else ""
+    fixtures.add_account("boss", "admin", "cli", person="Boss")
+    fixtures.add_account("alice", "user", "cli", person="Alice")
+    fixtures.add_account("bob", "user", "cli", person="Bob")
     hf.write_text(
         pool_toml
         + f'[[hosts]]\nid = "pub-sa"\nlabel = "实验室固定机"\nssh = "u@203.0.113.20"\n'
@@ -56,9 +59,6 @@ def _seed_env(root: Path, *, with_pool: bool = True, pub_extra: str = "") -> tup
         + pub_extra,
         encoding="utf-8",
     )
-    fixtures.add_account("boss", "admin", "cli", person="Boss")
-    fixtures.add_account("alice", "user", "cli", person="Alice")
-    fixtures.add_account("bob", "user", "cli", person="Bob")
     for pid, owner in (("p-boss", "boss"), ("p-alice", "alice"), ("p-bob", "bob")):
         PJ.put_config(pid, f'id = "{pid}"\ntitle = "{pid}"\n', {}, None, owner=owner, by="test", ops=True)
     return _ident("boss", "admin"), _ident("alice", "user"), _ident("bob", "user")

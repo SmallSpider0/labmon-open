@@ -498,6 +498,15 @@ def release_session_notify(token: str) -> None:
         _NOTIFY_INFLIGHT.pop(token, None)
 
 
+def release_user_session_notifies(name: str) -> None:
+    """删号时释放本进程给该账号预占的会话推送额度，保留已落库的审计。"""
+    low = name.lower()
+    with _NOTIFY_LOCK:
+        for token, (user, _, _) in list(_NOTIFY_INFLIGHT.items()):
+            if user == low:
+                del _NOTIFY_INFLIGHT[token]
+
+
 def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: bool, suppressed: bool = False,
                           code: str | None = None, reason: str | None = None, title: str | None = None,
                           text: str = "", error: str | None = None, channel: str | None = None,

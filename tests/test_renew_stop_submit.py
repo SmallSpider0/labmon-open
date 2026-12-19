@@ -456,13 +456,13 @@ class OpGraceAndAutoRecoverLinkageTest(SmallTest):
         self.assertEqual(e["health"]["state"], "down")
 
     def test_multiuser_view_sanitizes_grace_fields_both_orders(self) -> None:
+        add_account("admin", role="admin")
+        add_account("alice", role="user")
         C.hosts_file().write_text(
             '[[hosts]]\nid = "h1"\nlabel = "H1"\nssh = "root@192.0.2.10"\nport = 22001\nusers = ["alice"]\n'
             'platform = "https://example.org"\nplatform_job = "ALICE"\nplatform_pool = "pool-a"\n',
             encoding="utf-8",
         )
-        add_account("admin", role="admin")
-        add_account("alice", role="user")
         admin_who = U.Ident("admin", "admin", frozenset({"read", "write", "admin"}), "session", "k-adm")
         user_who = U.Ident("alice", "user", frozenset({"read"}), "session", "k-usr")
         save_json(F.state_file("op.json"), {

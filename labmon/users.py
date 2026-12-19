@@ -43,7 +43,7 @@ from . import lease as LS
 from . import projects as PJ
 from . import store as DB
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_allows_user, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, is_public_standalone, member_owner, pause_by, pools, remove_pool_member, resolve_person_colors, resolve_pool, sched, set_host_users, share_host, user_hosts
-from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, report_summary, schedule_project
+from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, release_user_session_notifies, report_summary, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import CRASH_PREFIX, DOMAIN, WAIT_STATE_MAP, _fin, pool_backlog, pool_id_of, target_pause_view, clean_eta_hi, clean_eta_reasons, fair_ranks, is_hold, is_pool_id, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
@@ -1006,6 +1006,51 @@ def revoke(user: str, by: str, ids: list | None = None, kinds: tuple = ("session
 
 
 # ---------- 管理员：加人、改角色、重置口令、删人、列表 ----------
+@contextmanager
+def _edit_account_resources():
+    """建号与删号共用锁序，持有主机和项目锁直到账号写回。"""
+    from .config import HOSTS_LOCK
+    with HOSTS_LOCK, PJ._reg_locked(), _edit() as d:
+        yield d
+
+
+def residual_references(name: str) -> list[str]:
+    """只查落盘的显式引用。不能用按现有账号筛过的授权名单，也不能触发 Colab 迁移。"""
+    from . import config as C
+    low = name.strip().lower()
+    refs: list[str] = []
+    path = C.hosts_file()
+    data = C._read_toml(path) if path.exists() else {}
+    labels = {"owner": "机主", "users": "授权", "members": "成员", "member_weights": "权重"}
+    for host in data.get("hosts", []):
+        fields = C._remove_account_refs(host, "users", low)
+        if str(host.get("owner", "")).strip().lower() == low:
+            fields["owner"] = None
+        if fields:
+            refs.append(f"主机 {host.get('id', '未命名')}（{'、'.join(labels[k] for k in fields)}）")
+    for pid, pool in data.get("pools", {}).items():
+        if fields := C._remove_account_refs(pool, "members", low):
+            refs.append(f"共有池 {pid}（{'、'.join(labels[k] for k in fields)}）")
+    for meta in sorted(PJ.root().glob("*/meta.json")):
+        pid = meta.parent.name
+        if (PJ.owner(pid) or "").strip().lower() == low:
+            refs.append(f"项目 {pid}")
+    with DB.colab_read_conn() as conn:
+        if conn is not None:
+            # 旧库没有邀请表。接受、拒绝和撤回都会移除邀请行。
+            sql = ("SELECT pool_id, owner, '池主' FROM colab_pools "
+                   "UNION ALL SELECT pool_id, user, '成员' FROM colab_pool_members")
+            if DB._has_table(conn, "colab_pool_invites"):
+                sql += " UNION ALL SELECT pool_id, user, '待处理邀请' FROM colab_pool_invites"
+            # 池主通常也有正式成员行，同一池只提示一次。
+            matches: dict[str, str] = {}
+            for pid, user, kind in conn.execute(sql):
+                if user.strip().lower() == low:
+                    matches.setdefault(pid, kind)
+            refs.extend(f"Colab 池 {pid}（{kind}）" for pid, kind in matches.items())
+    return refs
+
+
 def add(name: str, role: str, by: str, t: float | None = None, *, person: str, ssh_setup: bool = False) -> str:
     """给已登记的组内人员开通账号，返回一次性设置码。ssh_setup=False 表示已配好连服务器的 SSH（默认），True 表示尚未配好、需管理员私下发固定私钥协助配通。"""
     if not isinstance(person, str) or not person:
@@ -1018,13 +1063,15 @@ def add(name: str, role: str, by: str, t: float | None = None, *, person: str, s
         raise Denied(400, NAME_RULE)
     if role not in ROLES:
         raise Denied(400, "角色只有 " + "、".join(ROLES))
-    with _edit() as d:
+    with _edit_account_resources() as d:
         if any(k.lower() == name.lower() for k in d["users"]):
             raise Denied(409, f"已经有账号 {name}")
         if role != "admin" and not _admins(d):
             raise Denied(409, "还没有管理员：第一个账号必须加 --admin")
         try:
             _check_bind(d["users"], name, person)
+            if refs := residual_references(name):
+                raise Denied(409, f"账号 {name} 仍被以下资源引用：{'、'.join(refs)}。请先清理历史残留引用后再新建账号")
         except ConfigError as e:
             raise Denied(409, str(e)) from e
         code, st = _new_code(t)
@@ -1217,9 +1264,9 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
     能用的主机（主机清单的 users）、共有池显式成员（[pools.*].members，#212）、项目归属（meta.json 的 owner）与推送配置。
     若该账号名下存在自动接入的组员服务器（member_auto，#224）且当前 worker 在线，锁外尽力停掉其 worker 后撤出受管列表。
     暂停是谁下的（[sched.pause_by]、worker 指令的 by）不动：同名新账号要管理员再把项目交给它才用得上。删不了自己，也删不了最后一个管理员。"""
-    from .config import HOSTS_LOCK, host_defaults
+    from .config import host_defaults
     auto_hosts: list[dict] = []
-    with HOSTS_LOCK, PJ._reg_locked(), _edit() as d:
+    with _edit_account_resources() as d:
         k = _key(d["users"], name)
         if not k:
             raise Denied(404, f"没有账号 {name}")
@@ -1243,6 +1290,7 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
         set_user_push(k, None)
         EP.remove_user_colab(k)
         _remove_avatar_files(k)
+        release_user_session_notifies(k)
         del d["users"][k]
         for kind in ("sessions", "tokens"):
             d[kind] = {h: r for h, r in d[kind].items() if r.get("user") != k}

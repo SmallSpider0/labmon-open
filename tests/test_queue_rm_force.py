@@ -146,11 +146,6 @@ class QueueRmForceTest(SmallTest):
 
     def test_orphan_pool_api_removes_returned_claim(self):
         hosts_path = self.root / "hosts.toml"
-        hosts_path.write_text(
-            '[[hosts]]\nid = "srv-a"\nreturned = "2026-12-03 10:00:00"\n'
-            '[[hosts]]\nid = "srv-b"\nssh = "srv-b.example.invalid"\nusers = ["demo-user"]\n'
-            f'worker_home = "{self.root}"\n',
-        )
         self.jobs.write_text("job_1 | true\njob_2 | true\n")
         self.addCleanup(store.close_all)
         who = users.Ident("demo-user", "user", frozenset({"project"}), "token", "demo-key")
@@ -200,6 +195,11 @@ class QueueRmForceTest(SmallTest):
 
     def orphan_snapshot(self, who):
         make_token(who.name, role="user", scopes=("project",))
+        config.hosts_file().write_text(
+            '[[hosts]]\nid = "srv-a"\nreturned = "2026-12-03 10:00:00"\n'
+            '[[hosts]]\nid = "srv-b"\nssh = "srv-b.example.invalid"\nusers = ["demo-user"]\n'
+            f'worker_home = "{self.root}"\n',
+        )
         projects.put_config("demo-a", 'id = "demo-a"\n', owner=who.name)
         entries = []
         for raw in config.all_hosts():

@@ -49,6 +49,10 @@ def _setup_backlog_cluster(case, *, n_short: int = 260) -> tuple[Path, dict, dic
     """通过真实上游 overview._host_entry / overview.occupancy / pool.tick 构建 250+ 短任务 + 2 条高排位 4 卡独占任务合成环境。"""
     tmp = fixtures.isolated(case, reset_overview=True)
     hf = tmp / "hosts.toml"
+    fixtures.add_account("boss", "admin", person="Boss")
+    fixtures.add_account("alice", "user", person="Alice")
+    fixtures.add_account("bob", "user", person="Bob")
+    fixtures.add_account("carol", "user", person="Carol")
     hf.write_text(
         '[[hosts]]\nid = "srv-a"\nlabel = "节点 A"\nssh = "u@203.0.113.10"\nworker_home = "/data/lab/labmon"\nworker = "auto"\n'
         '[[hosts]]\nid = "srv-b"\nlabel = "节点 B"\nssh = "u@203.0.113.11"\nworker_home = "/data/lab/labmon"\nworker = "auto"\n'
@@ -56,10 +60,6 @@ def _setup_backlog_cluster(case, *, n_short: int = 260) -> tuple[Path, dict, dic
         '[pools.a100]\nlabel = "A100 共有池"\nhosts = ["srv-a", "srv-b"]\nmembers = ["alice", "bob"]\nexclusive = true\n',
         encoding="utf-8",
     )
-    fixtures.add_account("boss", "admin", person="Boss")
-    fixtures.add_account("alice", "user", person="Alice")
-    fixtures.add_account("bob", "user", person="Bob")
-    fixtures.add_account("carol", "user", person="Carol")
     for pid, owner in (("p-alice", "alice"), ("p-bob", "bob"), ("p-boss", "boss")):
         cf = PJ.cfg_file(pid)
         cf.parent.mkdir(parents=True, exist_ok=True)

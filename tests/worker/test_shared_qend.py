@@ -363,6 +363,8 @@ process.stdout.write(JSON.stringify(why));
         from labmon import users as U
 
         tmp = isolated(self, primary=True, reset_overview=True)
+        add_account("boss", "admin")
+        add_account("demo", "user")
         (tmp / "hosts.toml").write_text('[[hosts]]\nid = "t"\nssh = "t.invalid"\nusers = ["demo"]\n[[hosts]]\nid = "o"\nssh = "o.invalid"\nusers = ["demo"]\n', encoding="utf-8")
         q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
         self.w.tick(self.w.registry(), True)
@@ -378,8 +380,6 @@ process.stdout.write(JSON.stringify(why));
             self.w.event("wait", f"另一个项目等待 {i}", project="pb")
         self.assertNotIn(evs[0], _read_events(self.w)[-100:])
         rounds = self._pull("t")
-        add_account("boss", "admin")
-        add_account("demo", "user")
         SV.PJ.put_config("pa", 'id = "pa"\n[[hosts]]\nid = "t"\n', owner="demo", by="demo")
         proj = SV.Project("pa")
         snap = {"hosts": [{"id": "pool:a100"}], "lanes": [{"consumers": ["t", "o"]}]}

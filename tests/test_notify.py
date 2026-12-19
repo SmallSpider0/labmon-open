@@ -1596,10 +1596,10 @@ class _AuditFixture(NotifyBase):
         self.U, self.RC, self.PJ, self.SV = U, RC, PJ, SV
         self.enterContext(mock.patch.object(U, "ITER", 1000))
         self.hfile = self.d / "hosts.toml"
-        self.hfile.write_text('[[hosts]]\nid = "g1"\nlabel = "G1"\nworker_home = "/tmp/labmon"\nusers = ["amy", "bob"]\n')
         for name, role, person in (("boss", "admin", "BOSS"), ("amy", "user", "AMY"), ("bob", "user", "BOB")):
             FB.set_person(person, create=True, roster_only=True)
             fixtures.add_account(name, role, "test", person=person)
+        self.hfile.write_text('[[hosts]]\nid = "g1"\nlabel = "G1"\nworker_home = "/tmp/labmon"\nusers = ["amy", "bob"]\n')
         PJ.put_config("proj-amy", 'title = "Amy项目"\nid = "proj-amy"\n', {}, None, owner="amy", by="test", ops=True)
         PJ.put_config("proj-bob", 'title = "Bob项目"\nid = "proj-bob"\n', {}, None, owner="bob", by="test", ops=True)
         PJ.put_config("proj-boss", 'title = "Boss项目"\nid = "proj-boss"\n', {}, None, owner="boss", by="test", ops=True)
