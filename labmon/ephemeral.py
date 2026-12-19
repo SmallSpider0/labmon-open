@@ -4757,7 +4757,7 @@ def _drive_scan_names(prefix, *, pool):
         return sorted(CD.POOL_ASSETS)
     parts = prefix.split("/")
     if parts[0] == "users" and len(parts) == 2:
-        return ("projects",) if HOST_ID_RE.fullmatch(parts[1]) else ()
+        return ("projects", "incoming") if HOST_ID_RE.fullmatch(parts[1]) else ()
     return None
 
 
@@ -4811,7 +4811,7 @@ def scan_drive_breakdown(
             for user, fid in CD.member_folders(entries).items():
                 if not fid or not drive_targets:
                     continue
-                counted = {"projects"}
+                counted = {"projects", "incoming"}
                 for path in sorted(set(drive_targets.get(fid, []))):
                     parts = CDS.strict_relative(path).split("/")
                     if any("/".join(parts[:i]) in counted for i in range(1, len(parts)+1)):

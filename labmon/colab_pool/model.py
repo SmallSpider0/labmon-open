@@ -653,6 +653,8 @@ def normalize_drive_summary(
                     by_user[uk_norm] = {"bytes": ub, "in_pool": lk in member_lowers}
                     if isinstance(uval, Mapping):
                         CD.copy_folder_id(uval, by_user[uk_norm])
+                        if "incoming_bytes" in uval:
+                            by_user[uk_norm]["incoming_bytes"] = _nonneg_int(uval["incoming_bytes"], "incoming_bytes")
                         if isinstance(uval.get("project_dirs"), list):
                             by_user[uk_norm]["project_dirs"] = CD.drive_dirs(uval["project_dirs"], rank=False)
                         elif isinstance(uval.get("projects"), Mapping):
@@ -707,6 +709,8 @@ def normalize_drive_summary(
     was_truncated = bool(isinstance(raw, Mapping) and (raw.get("truncated") or raw.get("by_user_truncated")))
     if was_truncated:
         out_sum["truncated"] = True
+    if isinstance(raw, Mapping) and "incoming_bytes" in raw:
+        out_sum["incoming_bytes"] = _nonneg_int(raw["incoming_bytes"], "incoming_bytes")
     if isinstance(raw, Mapping) and "users_bytes" in raw:
         out_sum["users_bytes"] = _nonneg_int(raw["users_bytes"], "drive_summary.users_bytes")
     CD.trim_drive_details(out_sum, {}, out_sum, DRIVE_SUMMARY_MAX_BYTES, owner=owner, compact=True)

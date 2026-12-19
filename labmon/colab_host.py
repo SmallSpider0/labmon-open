@@ -832,6 +832,7 @@ class ColabHostDaemon:
         self.auto_sync = AutoSync(self)
         self._drive_queue = queue.Queue(maxsize=1)
         self._drive_busy = threading.Lock()
+        self._public_thread: threading.Thread | None = None
         self._reload = False
         self._instance: contextlib.ExitStack | None = None
         self._work_gate = threading.Lock()
@@ -1265,6 +1266,33 @@ class ColabHostDaemon:
                 break
         return sent
 
+    def _publish_next(self, job):
+        """心跳锁内只启动一个后台任务，慢复制不阻塞心跳和目录撤权。"""
+        from .colab_public import publish
+
+        drive = self.sharing.client
+        if not job or not drive or not self.sharing.public or (self._public_thread and self._public_thread.is_alive()):
+            return
+
+        def post(body):
+            code, result = self.transport.request("POST", "/api/colab/provider/public", body, timeout=30.0)
+            if 400 <= code < 500:
+                raise CLP.ColabPoolError(code, "未取得发布许可")
+            if code != 200 or not result.get("ok"):
+                raise CD.DriveAuthError("未取得发布许可")
+            return result
+
+        def work():
+            with self._background() as running:
+                if running:
+                    try:
+                        publish(drive, post, job["resource"], job["user"])
+                    except Exception:
+                        _host_log("公共资源未确认发布，请查看提交状态")
+
+        self._public_thread = threading.Thread(target=work, name="colab-public", daemon=True)
+        self._public_thread.start()
+
     def send_heartbeat(
         self,
         *,
@@ -1359,6 +1387,7 @@ class ColabHostDaemon:
                     if (resp.get("ok") and body["sessions_complete"] and resp.get("reconcile_accepted")
                             and body["recovery_gen"] == self.recovery.generation and resp.get("guard_bindings")):
                         self._restore_guard_bindings(resp["guard_bindings"], sessions)
+                    self._publish_next(resp.get("public_assignment"))
                     self.auto_sync.reconcile(resp.get("sync_assignments", []) if body["sessions_complete"] else [], sessions)
                 self.state.guard_events(accepted=resp.get("accepted_guard_event_ids") or ())
                 # P2-1 + Codex R3-P2：仅在服务端显式返回 True 且缓存版本仍匹配本次发送快照时才清除，防误删并发新采样

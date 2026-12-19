@@ -2,12 +2,29 @@
 
 ## 公共资源
 
-池主运行 `labmon colab drive-setup --pool colab:maple --json`，或由守护复检补建 `shared/{datasets,weights,envs}` 并绑定目录 ID。池主把资源放在分类下，用新名称发布新版本，避免原地改写已缓存目录。出现重名、快捷方式、绑定替换或外部写权限冲突时，核对原目录与权限后重新体检。个人任务仍可独立运行。
+池主运行 `labmon colab drive-setup --pool colab:bay --json`，或等守护复检绑定 `shared/{datasets,weights,envs}`。成员确认邮箱后可写本人目录，对公共区只有读权限。
 
-成员确认邮箱后获得个人目录写权限和 `shared/` 读权限。用 `labmon colab drive ls colab:maple --public --category datasets --json` 查询。清单示例
+| 池级策略 | 成员投放后 |
+|---|---|
+| 成员提交 `submit`（默认） | 等池主确认 |
+| 自动追加 `auto_append` | 供给端在线且体检通过后，逐项发布待处理提交 |
+| 仅管理者 `owner_only` | 拒绝新投放，暂停已有成员提交的发布 |
+
+池主用普通令牌执行 `labmon colab drive policy colab:bay auto_append`。管理员代改时先运行 `labmon login --admin`，再执行 `labmon colab drive policy colab:bay auto_append --admin`。切换到自动追加前先检查待发布列表。管理员代改策略不会取得发布权。
+
+```bash
+labmon colab drive push colab:bay --public datasets/orbit-v2 ./orbit-v2
+labmon colab drive submissions colab:bay --json
+labmon colab drive publish colab:bay datasets/orbit-v2 --from mira
+labmon colab drive ls colab:bay --public --category datasets --json
+```
+
+`--public` 原样上传单文件或整个目录。请只选可共享的内容。池主上传直接发布，成员上传到本人 `users/<账号>/incoming/<分类>/<名称>`。成员可用 `withdraw colab:bay datasets/orbit-v2` 撤回，池主可用 `reject colab:bay datasets/orbit-v2 --from mira` 拒绝，均接在 `labmon colab drive` 后。撤回、拒绝、离池或换邮箱会取消未发布的提交，个人文件仍保留。
+
+发布时，池主在池根暂存新副本，校验归属、目录、权限和文件内容，再移入正式分类。无法确认个人所有权的共享云端硬盘不支持此操作。同名请换新版本名。复制、校验失败或终检明确拒绝时，供给端尝试回收本次暂存副本。池主可查看原因并重试 `publish`。若最后一步回包丢失，先用 `ls --public` 核对，勿重复上传或改写旧版本。只在正式列表出现后才能引用。
 
 ```text
-demo|ls "$LABMON_PUBLIC/datasets/flowers-v1" # pull=none public=datasets/flowers-v1,weights/orbit-v2
+demo|ls "$LABMON_PUBLIC/datasets/orbit-v2" # pull=none public=datasets/orbit-v2
 ```
 
 VM 仅在准备时下载声明的文件或目录，压缩包保持原样。`/tmp/labmon/public/<池绑定标识>/` 供同池租约复用。`public-state/<池绑定标识>/cache.lock` 串行保护暂存、原子发布和引用登记。租约与引用记录共用硬链接，清理租约时释放。空间不足时先淘汰最久未用且无人引用的副本，预留 128 MiB。只读权限用于防误改，同一系统用户仍能改权限。断点和产物回传均不扫描公共缓存，回收只影响 VM 副本。

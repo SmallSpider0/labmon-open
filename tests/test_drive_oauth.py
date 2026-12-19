@@ -488,7 +488,7 @@ class PurePythonDriveOpsTest(MediumTest):
         self.assertFalse(row.get("project_dirs"))
         self.assertNotIn("experiment", json.dumps(scan))
         expected = {root: {"users", "shared"}, shared: {"cache", "datasets", "weights", "envs"},
-                    bob: {"projects", "team", "experiment"}, team: {"experiment"}}
+                    bob: {"projects", "incoming", "team", "experiment"}, team: {"experiment"}}
         got = {k: set() for k in expected}
         import re
         for _, url, _ in self.fake.requests:

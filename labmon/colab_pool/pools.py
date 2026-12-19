@@ -17,7 +17,7 @@ from .. import util
 from ..records import log_events
 from ..state import file_sig, load_json
 
-from . import sharing
+from . import contributions, sharing
 from .guard import guard_view, provider_health
 from .model import (
     _POOL_SELECT,
@@ -274,12 +274,16 @@ def _drive_view(state, summary, owner, viewer, members, folder_id=None):
     storage = dict(space_low=high, projects=mine.get("project_dirs", []), shared_dirs=summary.get("shared_dirs", []))
     if viewer.lower() != owner.lower():
         verified = folder_id and folder_id == mine.get("folder_id")
+        if verified and "incoming_bytes" in mine:
+            storage["incoming_bytes"] = mine["incoming_bytes"]
         storage["projects"] = CD.drive_dirs(storage["projects"]) if verified else []
         storage["shared_dirs"] = CD.drive_dirs(storage["shared_dirs"], public=True, member=True)
         if summary.get("truncated"):
             storage["truncated"] = True
         return {"at": summary.get("at")}, storage
     safe = _owner_drive_summary(state, summary)
+    if "incoming_bytes" in safe:
+        storage["incoming_bytes"] = safe["incoming_bytes"]
     totals = safe["by_user"]
     if not drive and not state.get("drive_summary"):
         return safe, None
@@ -381,7 +385,7 @@ def _pool_has_custom_config(
         return True
     if isinstance(raw_ps.get("member_weights"), Mapping) and bool(raw_ps["member_weights"]):
         return True
-    if grab.get("targets"):
+    if contributions.policy(raw_ps) != contributions.POLICIES[0] or grab.get("targets"):
         return True
     gset = normalize_colab_grab_settings(grab.get("settings"))
     return int(grab.get("settings_rev") or 0) > 0 or any(gset.get(k) != v for k, v in GRAB_DEFAULT_SETTINGS.items())
@@ -435,6 +439,7 @@ def _row_to_pool(
         "pool_id": str(pid),
         "owner": str(owner),
         "label": str(label or f"{owner} 的 Colab 池"),
+        **contributions.view(conn, pid, raw_ps, None if is_viewer_owner else viewer_name),
         "virtual": False,
         "is_owner": is_viewer_owner,
         "role": "owner" if is_viewer_owner else "member",
@@ -521,6 +526,7 @@ def _virtual_default_pool(
         "pool_id": pid,
         "owner": canon,
         "label": f"{canon} 的 Colab 池",
+        **contributions.view(None, pid, synced_ps),
         "virtual": True,
         "is_owner": True,
         "role": "owner",
@@ -744,17 +750,19 @@ def _checked_weights(conn: sqlite3.Connection, pid: str, raw: object) -> dict[st
 
 
 def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | str | None, t: float | None = None) -> dict[str, Any]:
-    """更新 Colab 池配置（管理员仅可代改权重，挂主备租约）。"""
+    """更新 Colab 池配置（管理员可代改权重或公共资源策略，挂主备租约）。"""
     ensure_migrated()
     if not isinstance(body, Mapping):
         raise ColabPoolError(400, "请求体须为 JSON 对象")
-    delegated = can_manage_weights(who) and not is_owner(pool_id, who) and set(body) == {"member_weights"}
+    delegated = can_manage_weights(who) and not is_owner(pool_id, who) and set(body) in ({"member_weights"}, {"public_policy"})
     pid = need_pool_owner(pool_id, None if delegated else who)
     owner = colab_pool_owner(pid)
     assert owner is not None
     now = util.now() if t is None else float(t)
 
     updates: dict[str, Any] = {}
+    if "public_policy" in body and body["public_policy"] not in contributions.POLICIES:
+        raise ColabPoolError(400, "公共资源策略须为 " + "、".join(contributions.POLICIES))
     if "label" in body:
         lbl = _clean_str(body["label"], "label", LABEL_MAX)
         updates["label"] = lbl or f"{_canonical_user(owner)} 的 Colab 池"
@@ -833,10 +841,12 @@ def update_pool_config(pool_id: str, body: Mapping[str, Any], *, who: Actor | st
                 [*updates.values(), now, pid],
             )
             DB.colab_bump_gen(conn)
-        if limits or new_req_drive is not None or "member_weights" in body:
+        if limits or new_req_drive is not None or "member_weights" in body or "public_policy" in body:
             prow_d = _provider_row(conn, pid)
             pstate_d = _json_loads_dict(prow_d[0] if prow_d else "{}")
             pstate_d.update(limits)
+            if "public_policy" in body:
+                pstate_d["public_policy"] = body["public_policy"]
             if new_req_drive is not None:
                 pstate_d["require_drive_sync"] = new_req_drive
             if "member_weights" in body:

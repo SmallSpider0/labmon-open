@@ -1707,7 +1707,7 @@ class Handler(BaseHTTPRequestHandler):
         if r.scope == PROVIDER or provider_wheel:
             if self._standby(path):
                 return False
-            if path in ("/api/colab/provider/heartbeat", "/api/colab/provider/ack") and self.command == "POST":
+            if path in ("/api/colab/provider/heartbeat", "/api/colab/provider/ack", "/api/colab/provider/public") and self.command == "POST":
                 limit = AG.PROVIDER_HEARTBEAT_MAX_BYTES if path.endswith("/heartbeat") else AG.PROVIDER_ACK_MAX_BYTES
                 try:
                     size = int(self.headers.get("Content-Length") or 0)
@@ -1965,6 +1965,7 @@ class Handler(BaseHTTPRequestHandler):
             COLAB_POOL_LEDGER_PATH.fullmatch(path)
             or COLAB_POOL_SERIES_PATH.fullmatch(path)
             or COLAB_POOL_HOST_PATH.fullmatch(path)
+            or COLAB_POOL_PUBLIC_PATH.fullmatch(path)
             or COLAB_POOL_ADOPT_PATH.fullmatch(path)
             or COLAB_POOL_PATH.fullmatch(path)
         )
@@ -1979,6 +1980,7 @@ class Handler(BaseHTTPRequestHandler):
     def _own_colab_pool_owner(self, r: Route, path: str, who: U.Ident) -> bool:
         m = (
             COLAB_POOL_CONFIG_PATH.fullmatch(path)
+            or COLAB_POOL_POLICY_PATH.fullmatch(path)
             or COLAB_POOL_DRIVE_PATH.fullmatch(path)
             or COLAB_POOL_MEMBER_ADMIN.fullmatch(path)
             or COLAB_POOL_MEMBER_ADD_PATH.fullmatch(path)
@@ -1990,8 +1992,8 @@ class Handler(BaseHTTPRequestHandler):
         )
         if not m:
             raise U.Denied(403, CLP._DENIED_MSG)
-        if COLAB_POOL_CONFIG_PATH.fullmatch(path) and CLP.can_manage_weights(who):
-            # 请求体解析后由 update_pool_config 限定仅可代改权重。
+        if (COLAB_POOL_CONFIG_PATH.fullmatch(path) or COLAB_POOL_POLICY_PATH.fullmatch(path)) and CLP.can_manage_weights(who):
+            # 请求体解析后由 update_pool_config 限定仅可代改权重或公共资源策略。
             return True
         try:
             CLP.need_pool_owner(unquote(m[1]), who)
@@ -4235,8 +4237,21 @@ class Handler(BaseHTTPRequestHandler):
             self.board.overview.wake.set()
         return self._json(200, {"ok": True, "colab": colab, "online_count": colab["online_count"]})
 
+    def _api_colab_public(self, act, body, who):
+        from .colab_pool import contributions
+        if act == "colab/provider/public":
+            result = contributions.run(who.pool_id, body, provider_id=who.provider_id)
+        else:
+            result = contributions.run(unquote(act.split("/")[-2]), body, who=who)
+        self.board.overview.wake.set()
+        return self._json(200, result, cache="private, no-store")
+
     def _api_colab_pool_config(self, act: str, body: dict, who: U.Ident) -> None:
-        m = COLAB_POOL_CONFIG_PATH.fullmatch("/api/" + act)
+        path = "/api/" + act
+        m = COLAB_POOL_POLICY_PATH.fullmatch(path)
+        if m and set(body) != {"public_policy"}:
+            return self._json(400, {"error": "请只提供 public_policy"})
+        m = m or COLAB_POOL_CONFIG_PATH.fullmatch(path)
         if not m:
             return self._json(404, {"error": f"不认识的动作 {act}"})
         pool = CLP.update_pool_config(unquote(m[1]), body, who=who)
@@ -5476,6 +5491,8 @@ COLAB_POOL_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)")                 
 COLAB_POOL_LEDGER_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/ledger")   # Colab 池按人 CU 拆账明细（#1169）：GET
 COLAB_POOL_SERIES_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/series")   # Colab 池 24h/7d/30d 历史趋势（#1173）：GET
 COLAB_POOL_HOST_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/host")       # Colab 池供给侧与自动抢卡视图（#1170）：GET
+COLAB_POOL_POLICY_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/public-policy")
+COLAB_POOL_PUBLIC_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/public")
 COLAB_POOL_CONFIG_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/config")   # Colab 池配置更新（#1169）：POST
 COLAB_POOL_MEMBER_ADMIN = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/(withdraw|retry-share)")
 COLAB_POOL_MEMBER_ADD_PATH = re.compile(r"/api/colab/pools/(colab:[^/]+)/members/add")      # Colab 池加成员（#1169）：POST
@@ -5639,7 +5656,10 @@ ROUTES = [
     _R("GET", COLAB_POOL_SERIES_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_series"),                     # Colab 池历史趋势曲线（#1173，仅池成员）
     _R("GET", COLAB_POOL_HOST_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool_host"),                         # Colab 池供给侧与自动抢卡视图（#1170，池主与授权成员）
     _R("GET", COLAB_POOL_PATH.pattern, "read", own="colab_pool", handler="_get_colab_pool"),                                   # Colab 池详情（#1169，仅池成员）
-    _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（管理员仅可代改权重）
+    _R("POST", COLAB_POOL_POLICY_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),
+    _R("POST", COLAB_POOL_PUBLIC_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool", handler="_api_colab_public"),
+    _R("POST", r"/api/colab/provider/public", PROVIDER, handler="_api_colab_public"),
+    _R("POST", COLAB_POOL_CONFIG_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_config"),         # Colab 池配置更新（管理员可代改权重或公共资源策略）
     _R("POST", COLAB_POOL_MEMBER_ADD_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_add"), # Colab 池加成员（#1169，仅池主，无人数上限）
     _R("POST", COLAB_POOL_MEMBER_RM_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_member_remove"),  # Colab 池删成员（#1169，仅池主，撤权即时失效）
     _R("POST", COLAB_POOL_DRIVE_PATH.pattern, ("project", U.ACCOUNT), own="colab_pool_owner", handler="_api_colab_pool_drive"),      # 仅池主上报 Drive 摘要
