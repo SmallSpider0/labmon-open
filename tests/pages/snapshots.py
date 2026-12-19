@@ -1407,11 +1407,21 @@ def overview_user_member() -> dict:
                     Access({"proj-a", "proj-old"}, {"srv-a"}, {"srv-a"}))
 
 
-def overview_user_pool() -> dict:
-    """#212/#1130：绑定 OWNER 且属于共有算力池 shared 的普通用户快照（经真实 users.view + pool.summary 产出，含本人行与同池成员汇总，剥离 members）。"""
+def _pool_member_view(amy: Ident, d: dict, acc: Access, pm: dict) -> dict:
+    """提供与合成池一致的账号库，让真实视图核对成员资格和人员绑定。"""
     from unittest.mock import patch
     from labmon import pool as PO
     from labmon import users as U
+
+    db = U._blank()
+    db["users"] = {r["user"]: {"role": "user", "fleet_person": r["name"]}
+                   for pool in d["pool"]["pools"] for r in pool["user_stats"]}
+    with patch.object(U, "_read", return_value=db), patch.object(PO.CF, "pools", return_value=pm):
+        return view(amy, d, acc)
+
+
+def overview_user_pool() -> dict:
+    """#212/#1130：绑定 OWNER 且属于共有算力池 shared 的普通用户快照（经真实 users.view + pool.summary 产出，含本人行与同池成员汇总，剥离 members）。"""
     d = copy.deepcopy(overview())
     d["pool"]["pools"][0]["members"] = ["amy", "bob", "carol", "dave"]
     d["pool"]["pools"][0]["crank_n"] = 3
@@ -1426,8 +1436,7 @@ def overview_user_pool() -> dict:
                      "active_hosts": ["srv-a"], "members": ["amy", "bob", "carol", "dave"], "exclusive": False, "worker_home": "/data/me/labmon"}}
     amy = Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
     acc = Access({"proj-a", "proj-old"}, set(), {"srv-a"})
-    with patch.object(U, "person_of", return_value=("OWNER", None)), patch.object(PO.CF, "pools", return_value=pm):
-        return view(amy, d, acc)
+    return _pool_member_view(amy, d, acc, pm)
 
 
 def overview_ephemeral() -> dict:
@@ -2296,9 +2305,6 @@ def overview_multigpu() -> dict:
 
 def overview_multigpu_user() -> dict:
     """#889 PR3 普通用户视角的多卡快照（经真实 users.view + pool.summary 产出，用于断言隐私脱敏）。"""
-    from unittest.mock import patch
-    from labmon import pool as PO
-    from labmon import users as U
 
     d = overview_multigpu()
     pm = {
@@ -2314,8 +2320,7 @@ def overview_multigpu_user() -> dict:
     amy = Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
     all_hids = {h["id"] for h in d["hosts"] if h["id"] != "brw2-a"}
     acc = Access(frozenset({"proj-a", "proj-old"}), all_hids, all_hids)
-    with patch.object(U, "person_of", return_value=("OWNER", None)), patch.object(PO.CF, "pools", return_value=pm):
-        return view(amy, d, acc)
+    return _pool_member_view(amy, d, acc, pm)
 
 
 def project_multigpu() -> dict:
