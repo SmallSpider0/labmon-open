@@ -2905,12 +2905,6 @@ class Handler(BaseHTTPRequestHandler):
             if bad := A.unknown_project(pid, require=True):
                 return self._json(409, {"error": bad})
         got = A.hosts(who=who, project=pid)
-        if who.role != "admin":                    # 普通用户只列开给他的主机与所属共有池（#167、#212）
-            acc = U.access(who)
-            ok = acc.allowed | PO.user_pool_hosts(who)
-            my_pids = set(PO.user_pools(who))
-            got["hosts"] = [dict(h, home_with=[x for x in h["home_with"] if x in ok]) for h in got["hosts"] if str(h.get("id")) in ok]
-            got["pools"] = [p for p in got.get("pools") or [] if p.get("id") in my_pids]
         return self._json(200, got, cache="private, no-cache", etag=True)
 
     def _get_api_disk(self, who: U.Ident, path: str) -> None:

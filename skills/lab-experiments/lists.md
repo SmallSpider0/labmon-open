@@ -31,21 +31,21 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                      
 
 ## 文件放哪
 
-按**存储盘形态**统一分为 3 列（对照 `labmon host list` 标签列）：
+用 `labmon host list --json` 查 `project_root` 和 `public_root`。脚本、`.env` 与 `needs=` 统一用 `$LABMON_PUBLIC/{datasets,weights,envs}`。根为空时先准备依赖，不拼接路径。仅需跨机共享时检查 `$LABMON_SHARED`。
 
 | 类别 | 共享盘（默认无盘标签：集群机 / 共有算力池） | 本机盘（标签 `本机盘`：独立 SSH / Agent / 个人机） | 临时盘（标签 `临时盘`：Colab 等临时实例） |
 |---|---|---|---|
-| 代码、队列与长期产物 | `projects/<项目>/`（以 `project init` 输出为准，不从主机工作根拼路径，不挂个人根目录） | `<data_root>/projects/<项目>/`（多人机隔离在 `users/<账号>/projects/<项目>/`；私有本机开 `allow_outside_root` 可原地直跑且状态日志外置） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
-| 共用环境、数据集、权重 | `$LABMON_SHARED/{envs,datasets,weights}`（以 `project init` 提示为准） | `<data_root>/{envs,datasets,weights}`（同下方安全落盘规范） | Drive 共享层 `{datasets,weights,envs}`，用前拷到热盘 `/content/work/`（详见 [colab.md](colab.md)） |
+| 代码、队列与长期产物 | `<共享根>/<本人目录>/projects/<项目>/`（以 `project init` 输出为准，不从主机工作根拼路径，不挂个人根目录） | `<data_root>/users/<账号>/projects/<项目>/`（小写账号，机主开启 `allow_outside_root` 后可原地运行，访客仍用本人目录） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
+| 公共根 `$LABMON_PUBLIC` | 与 `$LABMON_SHARED` 相同，工作根可能在其下 | 本机配置的工作根，未配置时为空 | 显式公共根或挂载的 Drive 根，均未指定时为空 |
 | 跨任务可重算缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，下游必写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，本机持久） | `/content/work/` 热盘（随实例销毁） |
 | 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随实例销毁） |
 | 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB` | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""`<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB` | `$LABMON_PROJ` = 工作目录<br>`$LABMON_SHARED` = `--drive-root`（未传为 `""`）<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB`（Colab 池另注 5 项） |
 
-- **一套脚本跨算力与硬件自省**：所有统一 worker（全部 11 类主机）启动任务时统一经 `apply_task_env` 注入只读环境变量：`$LABMON_PROJ`、`$LABMON_SHARED`（兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）、`$LABMON_GPU_TYPE`（实际分配 GPU 型号，纯 CPU 任务为 `""`）、`$LABMON_VRAM_GIB`（实际分配卡中最小单卡显存 GiB，未知留空 `""` 绝不伪造 `0`）、`$LABMON_RAM_GIB`（任务环境实际可用内存 GiB，未知留空 `""`）。脚本可据此自动适配 `batch_size` 而无需硬编码卡型；最终产物与日志落共享盘，**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=`）**，避免压慢整组共享盘。
+- **一套脚本跨算力与硬件自省**：所有统一 worker（全部 11 类主机）启动任务时统一经 `apply_task_env` 注入只读环境变量：`$LABMON_PROJ`、`$LABMON_PUBLIC`、`$LABMON_SHARED`（兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）、`$LABMON_GPU_TYPE`（实际分配 GPU 型号，纯 CPU 任务为 `""`）、`$LABMON_VRAM_GIB`（实际分配卡中最小单卡显存 GiB，未知留空 `""` 绝不伪造 `0`）、`$LABMON_RAM_GIB`（任务环境实际可用内存 GiB，未知留空 `""`）。脚本可据此自动适配 `batch_size` 而无需硬编码卡型；最终产物与日志落共享盘，**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=`）**，避免压慢整组共享盘。
 - **本机盘隔离**。用 `labmon project init <主机> <项目>` 建项目目录。独立 Linux 主机和 WSL2 的代码、队列、日志与虚拟环境都放在原生 Linux 文件系统（WSL2 用 ext4），不复用 Windows 等其他系统的旧环境。
-  - 外部大盘的 `datasets/`、`weights/`、`archive/` 可软链到 `<data_root>/`，成员历史个人目录可软链到 `<data_root>/users/<账号>/`。跨盘挂载（如 WSL2 的 `/mnt/<盘>`）仅作只读数据源或历史冷归档，禁止用跨盘历史目录作 `--root`。DataLoader 读取大量小文件等高频随机读写须先将数据预热到原生盘的 `$LABMON_CACHE` 或 `$LABMON_SCRATCH`。
+  - 外部大盘的 `datasets/`、`weights/`、`archive/` 可软链到 `<data_root>/`，个人项目目录须通过目录围栏校验。跨盘挂载（如 WSL2 的 `/mnt/<盘>`）仅作只读数据源或历史冷归档，禁止用跨盘历史目录作 `--root`。DataLoader 读取大量小文件等高频随机读写须先将数据预热到原生盘的 `$LABMON_CACHE` 或 `$LABMON_SCRATCH`。
 - **实验依赖一律装入独立环境目录**。共享盘主机、独立本机盘和个人机均禁止在系统全局 Python 或 `conda base` 直接 `pip install` 或修改系统环境。公共环境先在上表对应的 `envs/` 下查重，缺失按下方规则原子占位新建。项目私有增量依赖装进项目内 `.venv` 或独立 conda/venv 目录，在队列 `.env` 中用 `PY=` 显式指定解释器。
-- **公共资源先查重**。共享盘主机和池入口都以 `labmon project init` 列出的公共目录为准。`.env` 和 `needs=` 可直接写 `$LABMON_SHARED/weights/…`，不要从项目目录反推。公共数据集与开源预训练底座模型不默认下载到个人项目，不跨人硬依赖他人个人目录。公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，禁止修改、删除，绝不覆盖已有目录。缺失时按类型新增，遇共享盘只读联系管理员。
+- **公共资源先查重**。固定主机和共有池以 `labmon project init` 列出的公共目录为准。`needs=$LABMON_PUBLIC/datasets/demo` 在独立机按本地依赖处理，在共享挂载点内按共享依赖处理。公共数据集与开源预训练底座模型不默认下载到个人项目，不跨人硬依赖他人个人目录。公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，禁止修改、删除，绝不覆盖已有目录。缺失时按类型新增，遇共享盘只读联系管理员。
   - **`datasets/`、`weights/`（静态资产）**：先写同级 `<名称>.tmp`，校验完整后同盘防嵌套原子改名——Linux 用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp`（`-T` 防嵌套移入已有目录，`-n` 防覆盖，接 `test ! -e` 确保目标已存在时立刻报错并保留 `.tmp` 待清理；macOS 无 `-T` 时先确认目标不存在再改名）。
   - **`envs/`（含绝对安装前缀的环境）**：**禁止**先建 `.tmp` 再改名（shebang 与绝对路径会写死 `.tmp`）。查重后先 `mkdir envs/<名称>` 原子占位（已存在即失败），直接在该最终路径创建（如 `uv venv envs/<名称>` / `python3 -m venv`）并验证核心入口可用；仅本次占位成功后创建失败才执行  `rm -rf envs/<名称>`（`conda-pack` 解压至最终路径后执行 `conda-unpack`）。
 - **大中间权重写本机、压缩包用完即删**：单次 run 权重 > 5–10 GiB 或批量 sweep 预计总写入 > 30 GiB 的「训完即评、仅留 JSON/图表指标」逐层中间权重/probe/mapper/消融 checkpoint，写本机 `$LABMON_SCRATCH`（同任务内训完立即评测，仅把最终指标与极少数代表性权重写回共享盘并清理中间权重）；开跑批量 sweep 前先跑 `labmon disk` 核余量，确保预计总落盘不超过共享盘剩余空间的 15%。传到共享盘的 `.tar`/`.zip` 解压校验后立刻删原包；> 20 GiB 跨机中转暂存在同清单补一条 `after=<下游>`、`gpus=0` 的清理行。

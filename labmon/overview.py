@@ -1125,6 +1125,8 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
          "platform": plat_meta}
     if hc.home[0] == "shared":
         e = {**e, **storage.host_storage(h)}
+    if h.get("data_root_defaulted"):
+        e["data_root_defaulted"] = True
     if standalone:
         e.update({"cpu_quota": h.get("cpu_quota"), "mem_quota_gb": h.get("mem_quota_gb"), "vram_quota_gb": h.get("vram_quota_gb"),
                   "mps_vram_gb": h.get("mps_vram_gb"), "allow_shared_gpu": bool(h.get("allow_shared_gpu"))})

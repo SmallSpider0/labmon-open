@@ -22,7 +22,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 - **进度行要真**：每个任务打印随真实步数推进的 `PROGRESS k/N`（`k > 0` 才算有效进度），严禁外层 shell 打 `0/1`、`1/1` 假壳（[lists.md「进度行」](lists.md#进度行必须)）。
 - **一个项目只一个会话挂 `labmon wait`**，严禁管道过滤输出（如 `2>&1 | grep`），挂法与退出码见 [sessions.md](sessions.md)。
 - **所有主机都用独立环境目录**。共享盘主机、独立本机盘和个人机均禁止在系统全局 Python 或 `conda base` 直接 `pip install` 或修改系统环境。公共环境先在 `project init` 列出的 `envs/` 下查重，缺失才用 `mkdir envs/<名称>` 原子占位，在最终路径创建。仅当本次占位成功但创建失败时才执行 `rm -rf envs/<名称>`。项目私有增量依赖装进项目内 `.venv` 或独立 conda/venv 目录，队列 `.env` 用 `PY=` 显式指定解释器。
-- **守目录隔离与共享盘安全写入**。队列与产物落 `projects/<项目>/`（`--root` 不挂个人根目录），脚本优先用 `$LABMON_PROJ` 与 `$LABMON_SHARED`，不跨人硬依赖他人个人目录。公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，绝不覆盖已有目录。公共数据集与开源预训练底座模型不默认下载到个人项目，先查 `labmon project init` 列出的公共目录，缺失按 [文件放哪](lists.md#文件放哪) 用 `.tmp` + `mv -Tn` + `test ! -e` 防嵌套原子改名。单次 run 权重 > 5–10 GiB 或批量 sweep 预计总写入 > 30 GiB 的「训完即评、仅留 JSON/图表指标」逐层中间权重/probe/mapper/消融 checkpoint 写本机 `$LABMON_SCRATCH`（同任务内评完仅将指标与极少数代表性权重回写共享盘并清理中间权重，开跑批量 sweep 前先核估算总落盘 ≤ 共享盘剩余 15%）；压缩包解压校验后即删；不扫共享盘或 Drive（严禁 `du`/`find`，用量看 `labmon disk`）。
+- **守目录隔离与共享盘安全写入**。队列与产物落 `projects/<项目>/`（`--root` 不挂个人根目录），脚本用 `$LABMON_PROJ` 与 `$LABMON_PUBLIC`，不跨人硬依赖他人个人目录。公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，绝不覆盖已有目录。公共数据集与开源预训练底座模型不默认下载到个人项目，先查 `labmon project init` 列出的公共目录，缺失按 [文件放哪](lists.md#文件放哪) 用 `.tmp` + `mv -Tn` + `test ! -e` 防嵌套原子改名。单次 run 权重 > 5–10 GiB 或批量 sweep 预计总写入 > 30 GiB 的「训完即评、仅留 JSON/图表指标」逐层中间权重/probe/mapper/消融 checkpoint 写本机 `$LABMON_SCRATCH`（同任务内评完仅将指标与极少数代表性权重回写共享盘并清理中间权重，开跑批量 sweep 前先核估算总落盘 ≤ 共享盘剩余 15%）；压缩包解压校验后即删；不扫共享盘或 Drive（严禁 `du`/`find`，用量看 `labmon disk`）。
 - **同一主机只用一条 SSH 长连接**。查目录、建目录、同步代码若分步执行，每次 `ssh` / `scp` 都带同一组参数 `-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/ssh-%C`。多文件打成一个 tar 包，禁止逐文件上传、连续裸连或轮询 SSH。连接超时立即停手，脚本和会话都禁止循环重试，以免延长源 IP 限流。见 [SSH 端口超时](alerts.md#ssh-端口超时)。
 - **平台、租期、借卡、权重与优先由用户定**：会话不碰平台、不自行借卡、不改 `[sched]`。重启即容器重置：标了 `worker = "auto"` 的由看板拉起，否则 `labmon worker start <主机>`。
 - **要用户亲手做的事同时推送**：登录、开工前一次问清、降级确认、Google Drive OAuth 授权等，对话里说的同时发 `labmon notify send`；首次接入尚未建立并登记 `monitor.toml` 前免发，项目登记后再按需推送。
@@ -35,7 +35,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 **先查已有项目。** 在看板核对同课题项目，确认不了就问用户。已有则用 `--project <已有id>` 在原项目追加任务，跳过下方新项目登记；不要按实验重复建项目或到处复制 `monitor.toml`。
 
-**第 0 步：一次问清。** 先跑 `labmon host list` 与 `labmon project init <算力>`（不带项目名只列共享资源），在**一条消息**里向用户确认（若当前客户端提供可点击选择题工具，如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`，直接调用该工具弹出选项让用户点选并将推荐项放第一位，避免只发大段纯文本问题列表；无此类 GUI 工具如纯终端 Gemini CLI 时，再退回简短编号文字提问）：
+**第 0 步：一次问清。** 先跑 `labmon host list`，固定主机与共有池再用 `labmon project init <算力>` 查看个人项目目录和公共资源，在**一条消息**里向用户确认（若当前客户端提供可点击选择题工具，如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`，直接调用该工具弹出选项让用户点选并将推荐项放第一位，避免只发大段纯文本问题列表；无此类 GUI 工具如纯终端 Gemini CLI 时，再退回简短编号文字提问）：
 1. 看板标题与 id（推荐标题为课题名，id 为小写短名）；
 2. 用哪些算力（参考 `labmon host list` 单表，借卡与否由用户定）；
 3. 截止与里程碑（换算北京时间 = AoE + 20h）；
@@ -46,7 +46,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 **接入步骤**：
 1. `labmon project init <主机|pool[:<id>]> <课题>` 按返回的项目目录上传代码，勿从主机 `data_root` 拼路径。只需上传时，可用一次 SSH 建目录并解包。将“项目目录”替换为返回路径。
    `tar -czf - src | ssh gpu01 'mkdir -p "项目目录" && tar -xzf - -C "项目目录"'`。
-   共享盘任务用 `$LABMON_SHARED` 访问命令列出的 `envs/`、`datasets/` 和 `weights/`，目录为空也不切换到工作根。
+   所有 worker 任务统一用 `$LABMON_PUBLIC/{datasets,weights,envs}`。先确认根路径非空，空时不可拼接绝对路径。
 2. 项目根目录建 `monitor.toml`（参考 `examples/monitor.toml`；普通用户最小模板如下，不写 `out_dir`/`[[hosts]]`/`[[queues]]`，车道由 `queue new` 自动生成）：
    ```toml
    id = "demo-paper"
@@ -74,7 +74,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 1. **看可用算力**：运行 `labmon host list [--project <id>]`（兼容 `labmon hosts`，4 列单表 `算力 | 状态 | 卡 | 标签`，底部自动附带可用 Colab 池摘要；专查全部 Colab 池用 `labmon colab pools [--json]`）。项目配了「可用算力」时该范围是硬约束；收到 `page:compute:` 后重跑核对。**SCM 常驻机**的「租期到」是周期续租时间（重启容器、保留共享盘、重置本地盘，并非永久收回），用 `needs=` 恢复本地依赖、checkpoint 存共享盘。
 2. **写清单与脚本**（详见 [lists.md](lists.md)）：
-   - 统一用只读变量 `$LABMON_PROJ`（项目目录）与 `$LABMON_SHARED`（共享盘根或 Colab `--drive-root`，无则 `""`），不硬编码绝对路径。
+   - 先查 `labmon host list --json` 的 `project_root`（本人项目父目录）和 `public_root`（公共资源根）。任务用 `$LABMON_PROJ` 访问项目，公共资源用 `$LABMON_PUBLIC`。仅需跨机共享时检查 `$LABMON_SHARED` 和目标机挂载。独立机上它为空，Colab 只认显式挂载。
    - **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时，凡依赖本地盘文件或 `$LABMON_CACHE` 必写 `needs=<本地><主副本>` 或命令开头 `[ -f 路径 ] || 重新生成`；强绑单机独有本地文件则挂单机清单。
    - **防共享盘 IO 抖动与防撑爆**：开源预训练底座模型与公共数据集优先复用公共 `weights/`/`datasets/`（禁默认重复下进个人项目目录）；高频随机读写、数据预热及大中间权重（单次 > 5–10 GiB 或批量 sweep 预计 > 30 GiB 的训完即评 checkpoint）落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），开跑批量 sweep 前估算总落盘不超过共享盘剩余 15%，最终指标与极少数代表性权重落共享盘；收到 `disk:`/`disk_person:`/`bigwrite:` 告警按 [alerts.md](alerts.md) 立即止损处置，严禁无视继续写满。
    - **并发与依赖**：单条多卡任务（`gpus=N`）只在同一台物理机运行，不跨机拼卡。同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，主动上报临时实例可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。
@@ -90,7 +90,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 同时有个人本机、公共独立机、共有算力池或 Colab 池时，提交前先看 `labmon host list` 与 `labmon status`，对照能力标签（共享盘 / `本机盘` / `Mac MPS` / `纯 CPU`、显存与卡数）和排队拥堵按任务形态主动分流，不要习惯性把全部任务都堆进算力池：
 
 - **纯 CPU 任务（数据清洗、预处理、汇总出图、统计评测、轻量脚本）**：优先分流到**个人本机**或空闲 CPU 主机，避免挤占高配 GPU 机与算力池的 CPU 配额。
-- **中小规模 GPU / MPS 任务（显存适配、单卡小模型消融、快速验证）**：当共有算力池排队拥堵时，主动分流到**个人独显 / Mac MPS 本机**或空闲独立 GPU 主机；投无共享盘主机（`本机盘`，`$LABMON_SHARED=""`）前先确认代码与小数据已就绪，绝不假设可直读 `/root/data1`。
+- **中小规模 GPU / MPS 任务（显存适配、单卡小模型消融、快速验证）**：当共有算力池排队拥堵时，主动分流到**个人独显 / Mac MPS 本机**或空闲独立 GPU 主机；投无共享盘主机（`本机盘`，`$LABMON_SHARED=""`）前先核对本机公共资源，确认代码与小数据已就绪。
 - **大显存、多卡或重度依赖共享盘大数据集的正式训练**：投**共有算力池**（或高配共享盘主机）；需要衔接本机前后处理时，用跨主机 `after=` 串联（所有 worker 主机均支持跨机依赖，见 [lists.md](lists.md#依赖成组与占位)）。
 
 ## 看到某个标签时多做一步

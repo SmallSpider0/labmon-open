@@ -634,7 +634,7 @@ class HostCapsTest(_CapsFixture, SmallTest):
                     ag._host_cfg = payload
                     built = ag._build_worker_env()
                     for k, v in got.items():
-                        exp_v = LA._expand(v) if k in CP.ENV_PATH_KEYS else v
+                        exp_v = LA._expand(v) if v and k in CP.ENV_PATH_KEYS else v
                         self.assertEqual(built.get(k), exp_v)
                     for absent in ("KA_BIN", "LABMON_NO_KA", "LABMON_RESTRICT_PROJECTS", "LABMON_STANDALONE", "LABMON_ALLOW_SHARED_GPU"):
                         if absent not in got:
@@ -650,6 +650,8 @@ class HostCapsTest(_CapsFixture, SmallTest):
             out["KA_BIN"] = str(h["ka_bin"])
         if h.get("data_root"):
             out["LABMON_DATA_ROOT"] = str(h["data_root"])
+        if not h.get("ephemeral"):
+            out["LABMON_PUBLIC_ROOT"] = "" if h.get("data_root_defaulted") else h["data_root"]
         if h.get("local_dir"):
             out["LABMON_LOCAL"] = str(h["local_dir"])
         if h.get("member_auto"):
@@ -738,7 +740,9 @@ class HostCapsTest(_CapsFixture, SmallTest):
                 env = CP.host_env(h)
                 self.assertEqual(env["LABMON_DATA_ROOT"], sub)
                 self.assertEqual(env["LABMON_SHARED_ROOT"], expected or sub)
+                self.assertEqual(env["LABMON_PUBLIC_ROOT"], expected or sub)
         self.assertIn("LABMON_SHARED_ROOT", CP.ENV_PATH_KEYS)
+        self.assertIn("LABMON_PUBLIC_ROOT", CP.ENV_PATH_KEYS)
         self.assertEqual(set(LA.LabmonAgent._ENV_PATH_KEYS), CP.ENV_PATH_KEYS)
         h = CF.host_defaults(dict(base, transport="agent", data_root="~/sub"))
         self.assertIn('LABMON_SHARED_ROOT="$HOME"/sub', CP.host_env_sh(h))
@@ -751,6 +755,18 @@ class HostCapsTest(_CapsFixture, SmallTest):
         ag._host_cfg = AG._host_cfg_payload(local)
         with mock.patch.dict("os.environ", LABMON_SHARED_ROOT=root):
             self.assertIsNone(ag._build_worker_env().get("LABMON_SHARED_ROOT"))
+
+    def test_standalone_public_root_expansion_and_empty(self):
+        from labmon import labmon_agent as LA
+        ag = LA.LabmonAgent(["https://board.invalid"], "workstation01", "demo", data_root=str(self.state))
+        for cfg, value in (({}, ""), ({"data_root": "~/work"}, LA._expand("~/work"))):
+            h = CF.host_defaults(dict(id="workstation01", standalone=True, transport="agent", **cfg))
+            ag._host_cfg = AG._host_cfg_payload(h)
+            with mock.patch.dict("os.environ", LABMON_PUBLIC_ROOT="/other", LABMON_SHARED_ROOT="/other"):
+                env = ag._build_worker_env()
+            self.assertEqual(env["LABMON_PUBLIC_ROOT"], value)
+            self.assertNotIn("LABMON_SHARED_ROOT", env)
+        self.assertIn('LABMON_PUBLIC_ROOT="$HOME"/work', CP.host_env_sh(h))
 
     def test_workerctl_start_flags_from_caps(self):
         """workerctl.run_out(start) 的 --shared 与 --standalone 参数消费 caps.disk_scan / caps.home。"""
@@ -778,6 +794,7 @@ class HostCapsTest(_CapsFixture, SmallTest):
                 else:
                     self.assertNotIn("--shared", cmd)
                 self.assertIn("LABMON_DATA_ROOT=/data/shared/sub", cmd)
+                self.assertIn("LABMON_PUBLIC_ROOT=/data/shared/sub " if want_sa else "LABMON_PUBLIC_ROOT=/data/shared ", cmd)
                 self.assertEqual("LABMON_SHARED_ROOT=/data/shared " in cmd, not want_sa)
                 if want_sa:
                     self.assertIn("--standalone", cmd)

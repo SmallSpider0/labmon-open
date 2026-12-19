@@ -358,6 +358,16 @@ def isolated(
     return tmp
 
 
+def host_table_rows(lines: list[str]) -> dict[str, str]:
+    """按算力列索引四列表格，排除同名的目录和 GPU 备注行。"""
+    rows = {}
+    for line in lines:
+        cells = line.split(" | ", 3)
+        if len(cells) == 4:
+            rows[cells[0].strip()] = line
+    return rows
+
+
 def host_entry(
     h: dict,
     status: dict | None = None,

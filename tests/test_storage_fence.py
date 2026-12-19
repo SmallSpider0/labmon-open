@@ -88,6 +88,11 @@ data_root = "{self.tmp}/personal"
                 result = self.post(who, "project/init", host=host, name=pid)
                 self.assertEqual(result["rc"], 0, result)
                 self.assertIn(str(root), result["out"])
+                self.assertIn("$LABMON_PUBLIC/{datasets,weights,envs}", result["out"])
+                self.assertIn("$LABMON_SHARED", result["out"])
+                row = next(h for h in api.hosts(who)["hosts"] if h["id"] == host)
+                self.assertEqual(row["project_root"], str(root.parent))
+                self.assertEqual(row["public_root"], str(self.shared if host == "shared01" else base.parent.parent))
                 root.mkdir(parents=True)
                 body = dict(host=host, project=pid, jobs="jobs.txt")
                 with patch.object(workerctl, "run_out", return_value=(0, "")) as run:
@@ -255,6 +260,22 @@ data_root = "{self.shared}/sub"
             self.post(self.admin, "queue/new", 403, **body, root=str(root))
         self.assertEqual((other / "jobs.txt").read_text(), "")
 
+    def test_agent_project_init_output(self):
+        self.write_hosts(self.cfg.replace('id = "workstation01"', 'id = "workstation01"\ntransport = "agent"'))
+        client = labmon_agent.LabmonAgent(["https://board.invalid"], "workstation01", "demo", data_root=str(self.work))
+
+        def dispatch(hid, op, payload, **kwargs):
+            self.assertEqual((hid, op), ("workstation01", "project_init"))
+            return client._op_project_init(payload)
+
+        with patch.object(agent, "dispatch", side_effect=dispatch):
+            rc, out = workerctl.project_init("workstation01", None, who=self.alice)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(str(self.work / "users/alice/projects"), out)
+        self.assertIn(f"{self.work}/{{envs,datasets,weights}}", out)
+        self.assertIn("$LABMON_PUBLIC/{datasets,weights,envs}", out)
+        self.assertIn("$LABMON_SHARED 为空", out)
+
     def test_agent_project_base_and_links(self):
         agent = labmon_agent.LabmonAgent(["https://board.invalid"], "workstation01", "demo", data_root=str(self.work))
         base = queuectl.project_layout(self.alice, hid="workstation01").base()
@@ -262,6 +283,7 @@ data_root = "{self.shared}/sub"
         result = agent._op_project_init(request)
         self.assertTrue(result["ok"], result)
         self.assertTrue((self.work / "users/alice/projects/demo/code").is_dir())
+        self.assertIn(f"{self.work}/{{envs,datasets,weights}}", result["out"])
         link = self.work / "users/admin1"
         link.symlink_to(self.work / "users/alice", target_is_directory=True)
         admin_base = queuectl.project_layout(self.admin, hid="workstation01").base()
@@ -284,3 +306,6 @@ data_root = "{self.shared}/sub"
             with self.assertRaises(queuectl.QueueError):
                 queuectl.check_user_root_fence(self.alice, str(self.shared / path), hid="shared01")
         self.post(self.alice, "project/init", 403, host="shared01", name="demo")
+        row = next(h for h in api.hosts(self.alice)["hosts"] if h["id"] == "shared01")
+        self.assertEqual(row["project_root"], "")
+        self.assertEqual(row["public_root"], str(self.shared))

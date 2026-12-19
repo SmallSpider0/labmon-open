@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, host_entry, make_token, register  # noqa: E402
+from fixtures import NO_HOSTS, board, host_entry, host_table_rows, make_token, register  # noqa: E402
 from tests.sizes import MediumTest  # noqa: E402
 
 from labmon import __main__ as M  # noqa: E402
@@ -433,7 +433,7 @@ class ReadsTest(MediumTest):
             board(self)
             rc, out, err = run(["host", "list"])
             self.assertEqual(rc, 0, err)
-            lines = {ln.strip().split()[0]: ln for ln in out.splitlines() if ln.strip()}
+            lines = host_table_rows(out.splitlines())
             self._check_lease_lines(lines, fmt_time(le1))
             self.assertNotIn("租期到", lines["ret1"])
             self.assertNotIn("外租到期", lines["ret1"])

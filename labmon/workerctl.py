@@ -720,11 +720,23 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
     h0 = cands[0]
     h0_caps = CP.host_caps(h0)
     dirs = QCTL.project_layout(who, pool_cfg=pcfg, host_cfg=h0)
+
+    def with_resources(result: tuple[int, str], public: str, *, shared: bool) -> tuple[int, str]:
+        rc, out = result
+        if rc:
+            return result
+        if not public:
+            return rc, out + "未配置公共资源根，$LABMON_PUBLIC 和 $LABMON_SHARED 为空。\n"
+        location = "与 $LABMON_SHARED 指向同一共享根" if shared else "仅本机可用，独立机无跨机共享盘，$LABMON_SHARED 为空"
+        return rc, out + f"脚本用 $LABMON_PUBLIC/{{datasets,weights,envs}}。$LABMON_PUBLIC {location}。\n"
+
     if not want_pool and h0_caps.home[0] != "shared":
         root = h0["data_root"].rstrip("/")
         base = dirs.base(root)
+        public = public_resource_root(h0, home_kind=h0_caps.home[0])
         if h0_caps.link == "agent":
-            return AG.project_init(h0, name, proj_base=base if dirs.prefix else None)
+            result = AG.project_init(h0, name, proj_base=base if dirs.prefix else None)
+            return with_resources(result, public, shared=False)
         rq = shell_path(root)
         pbq = shell_path(base)
         proj = " ".join(f"{pbq}/{shlex.quote(name)}/{sub}" for sub in ("code", "queues", "runs")) if name else pbq
@@ -732,11 +744,15 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
         remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p {DEFAULT_WORKER_HOME_DIR} {res_sp} archive .tmp {proj} && "
                   f"cat > README.md.new && mv README.md.new README.md && "
                   f"for d in {res_sp}; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done && echo {shlex.quote(done_msg)}")
-        return run(h0, _project_init_guard(base, name) + remote, committed("data_root_standalone_readme.md"))
+        if public:
+            remote += f' && printf "共用资源位于 %s/{res_brace}\\n" {rq}'
+        result = run(h0, _project_init_guard(base, name) + remote, committed("data_root_standalone_readme.md"))
+        return with_resources(result, public, shared=False)
 
     def _run_shared(hc: dict) -> tuple[int, str]:
         root = hc["data_root"].rstrip("/")
-        pub = shell_path(public_resource_root(hc))
+        public = public_resource_root(hc)
+        pub = shell_path(public)
         proj_base = dirs.base(root)
         target_dir = f"{proj_base}/{name}" if name else proj_base
         QCTL.check_user_root_fence(who, target_dir, pcfg, host_cfg=hc, automatic=True, init_base=not name)
@@ -761,7 +777,8 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
             f"echo {shlex.quote(done_msg)}"
             f' && printf "%s%s/{res_brace}\\n" {shlex.quote(tip_prefix)} "$PUB"'
         )
-        return run(hc, remote) if dirs.prefix else run(hc, remote, committed("data_root_readme.md"))
+        result = run(hc, remote) if dirs.prefix else run(hc, remote, committed("data_root_readme.md"))
+        return with_resources(result, public, shared=True)
 
     last_rc, last_out = 255, ""
     for hc in cands:

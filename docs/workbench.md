@@ -162,7 +162,7 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 | `worker_ctrl` 远程启停 / 限流 worker | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
 | `compute_scope` 项目可用算力范围管控 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — |
 | `fleet_usage` 纳入组内使用记录 | ✓ | — | — | ✓ | ✓ | — | — | ✓ | ✓ | — | — | — |
-| `task_env` 统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED / 硬件自省） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
+| `task_env` 统一任务环境变量（$LABMON_PROJ / $LABMON_PUBLIC / $LABMON_SHARED / 硬件自省） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
 | `colab_drive_share` Colab 池个人目录授权 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_drive_sync` Colab 池自动同步 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_pool_admission` Colab 池寿命与 CU 准入 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
@@ -195,7 +195,7 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 
 对已登记清单增删未跑行、同清单重排或挪入共享清单，首选受控命令 `labmon queue ls / add / rm / move / par`（远端 `flock` 原子替换并记 `queue_edit` 审计）。
 
-新项目以 `labmon project init <算力> <项目>` 返回的目录为准。首次 `queue new` 可省略 `--root`。共享盘默认用 `<共享根>/<本人目录>/projects/<项目>`，公共和个人独立机默认用 `<工作根>/users/<小写账号>/projects/<项目>`。管理员也遵守[项目目录规则](deploy.md#项目目录)。共享盘任务用 `$LABMON_SHARED` 访问[公共资源](worker.md#共享盘)。
+新项目以 `labmon project init <算力> <项目>` 返回的目录为准。首次 `queue new` 可省略 `--root`。共享盘默认用 `<共享根>/<本人目录>/projects/<项目>`，公共和个人独立机默认用 `<工作根>/users/<小写账号>/projects/<项目>`。管理员也遵守[项目目录规则](deploy.md#项目目录)。`host list` 列出本人项目父目录和公共资源根。任务用 `$LABMON_PUBLIC` 访问[公共资源](worker.md#共享盘)，独立机的 `$LABMON_SHARED` 为空。
 
 ### 项目的归档、恢复与永久删除
 

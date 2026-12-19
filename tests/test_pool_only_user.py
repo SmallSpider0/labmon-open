@@ -20,14 +20,12 @@ import os
 import tempfile
 import time
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import add_account, board, make_token  # noqa: E402
+from fixtures import add_account, make_token, memory_request  # noqa: E402
 from tests.sizes import LargeTest, MediumTest, check_requires  # noqa: E402
 
 from labmon import __main__ as CLI
@@ -42,14 +40,6 @@ from labmon import records as RC
 from labmon import state as ST
 from labmon import users as U
 from labmon import workerctl as W
-
-
-def _req(base: str, method: str, path: str, tok: str, body: dict | None = None):
-    data = json.dumps(body).encode() if body is not None else None
-    headers = {"Authorization": f"Bearer {tok}"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    return urllib.request.Request(base + path, data=data, method=method, headers=headers)
 
 
 class _PoolFixture:
@@ -74,12 +64,16 @@ class _PoolFixture:
         self.env.start()
         self.addCleanup(self.env.stop)
         self.addCleanup(self.tmp.cleanup)
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         self.boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "token", "k_boss")
         self.alice = U.Ident("ALICE", "user", U.ROLE_SCOPES["user"], "token", "k_alice")
         self.bob = U.Ident("bob", "user", U.ROLE_SCOPES["user"], "token", "k_bob")
         self.dave = U.Ident("dave", "user", U.ROLE_SCOPES["user"], "token", "k_dave")
+
+    def request(self, path, token, body=None, expected=200):
+        code, _, raw = memory_request(path, token, body=body)
+        self.assertEqual(code, expected, raw)
+        return json.loads(raw)
 
     def write_hosts(self, extra: str = ""):
         dr = str(self.shared / "admin")
@@ -423,20 +417,20 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
         tok_boss = make_token("boss", role="admin", scopes=("admin",))
         self.write_hosts()
         ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
-        srv = board(self, scopes=("admin",), name="boss", role="admin")
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
 
-        with self.opener.open(_req(base, "GET", "/api/hosts", tok_alice)) as resp:
-            r_alice = json.loads(resp.read())
+        r_alice = self.request("/api/hosts", tok_alice)
         by_pid = {p["id"]: p for p in r_alice["pools"]}
         self.assertEqual(set(by_pid), {"a100", "h800"})
+        for row in [*by_pid.values(), *r_alice["hosts"]]:
+            if row.get("pool_id") or row.get("host_id"):
+                self.assertEqual(row["public_root"], str(self.shared))
+                self.assertEqual(row["project_root"], str(self.shared / "alice_work/projects"))
         self.assertEqual(by_pid["a100"]["data_root"], str(self.shared / "admin"))
         self.assertEqual(by_pid["a100"]["user_root"], str(self.shared / "alice_work"))
         self.assertEqual(by_pid["h800"]["user_root"], str(self.shared / "alice_work"))
         self.assertEqual(by_pid["h800"]["data_root"], str(self.shared / "admin"))
 
-        with self.opener.open(_req(base, "GET", "/api/hosts", tok_boss)) as resp:
-            r_boss = json.loads(resp.read())
+        r_boss = self.request("/api/hosts", tok_boss)
         adm_a100 = next(p for p in r_boss["pools"] if p["id"] == "a100")
         self.assertEqual(adm_a100["user_root"], str(self.shared / "boss"))
         self.assertEqual(adm_a100["data_root"], str(self.shared / "admin"))
@@ -447,7 +441,8 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
             rc = CLI.cmd_host(["list"])
         self.assertEqual(rc, 0)
         cli_out = buf.getvalue()
-        self.assertIn(f"你的项目目录：{self.shared / 'alice_work'}", cli_out)
+        self.assertIn(f"你的项目目录：{self.shared / 'alice_work/projects'}", cli_out)
+        self.assertIn(f"$LABMON_PUBLIC：{self.shared}", cli_out)
         self.assertNotIn(f"共享盘目录：{self.shared / 'admin'}/projects/", cli_out)
         self.assertIn("上传代码可经池内任一在线主机或入口机 SSH 写入", cli_out)
 
@@ -458,8 +453,6 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
         tok_boss = make_token("boss", role="admin", scopes=("admin",))
         self.write_hosts()
         self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
-        srv = board(self, scopes=("admin",), name="boss", role="admin")
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
         PJ.put_config("pa", 'id = "pa"\n', owner="ALICE")
         PJ.put_config("pb", 'id = "pb"\n', owner="bob")
 
@@ -472,20 +465,16 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
 
         with mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(W, "override_each", side_effect=fake_ovr):
-            with self.opener.open(_req(base, "POST", "/api/override/pause", tok_bob, {"target": "pb", "now": True})) as resp:
-                r1 = json.loads(resp.read())
+            r1 = self.request("/api/override/pause", tok_bob, {"target": "pb", "now": True})
         self.assertEqual(r1["rc"], 0, r1)
         self.assertEqual(seen_ovr[-1][3], ["h3"])
 
         # 2. bob 传 --host pool（自动解析为 h800 -> h3）与 ALICE 传 --host pool:a100（展开为 h1, h2）
         with mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(W, "override_each", side_effect=fake_ovr):
-            with self.opener.open(_req(base, "POST", "/api/override/pause", tok_bob, {"target": "pb", "hosts": ["pool"]})) as resp:
-                r2 = json.loads(resp.read())
-            with self.opener.open(_req(base, "POST", "/api/override/pause", tok_alice, {"target": "pa", "hosts": ["pool:a100"]})) as resp:
-                r3 = json.loads(resp.read())
-            with self.opener.open(_req(base, "POST", "/api/override/pause", tok_boss, {"target": "pa", "hosts": ["pool:a100"]})) as resp:
-                r4 = json.loads(resp.read())
+            r2 = self.request("/api/override/pause", tok_bob, {"target": "pb", "hosts": ["pool"]})
+            r3 = self.request("/api/override/pause", tok_alice, {"target": "pa", "hosts": ["pool:a100"]})
+            r4 = self.request("/api/override/pause", tok_boss, {"target": "pa", "hosts": ["pool:a100"]})
         self.assertEqual(r2["rc"], 0)
         self.assertEqual(seen_ovr[-3][3], ["h3"])
         self.assertEqual(r3["rc"], 0)
@@ -500,14 +489,10 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
                 {"id": "h2", "status": {"overrides": []}},
             ],
         })
-        with self.assertRaises(urllib.error.HTTPError) as e_np:
-            self.opener.open(_req(base, "POST", "/api/override/resume", tok_alice, {"target": "pa", "hosts": ["pool:a100"]}))
-        self.assertEqual(e_np.exception.code, 403)
+        self.request("/api/override/resume", tok_alice, {"target": "pa", "hosts": ["pool:a100"]}, expected=403)
 
         # 4. 普通用户传无权池 --host pool:secret -> 403
-        with self.assertRaises(urllib.error.HTTPError) as e_sec:
-            self.opener.open(_req(base, "POST", "/api/override/pause", tok_bob, {"target": "pb", "hosts": ["pool:secret"]}))
-        self.assertEqual(e_sec.exception.code, 403)
+        self.request("/api/override/pause", tok_bob, {"target": "pb", "hosts": ["pool:secret"]}, expected=403)
 
     # ---------- 5. 队列与 worker 健壮性 ----------
     def test_queue_and_worker_robustness(self):
@@ -1017,41 +1002,33 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
 
     def _check_init_http(self, real_ssh, tok_alice, tok_bob):
         # 端到端 HTTP POST /api/project/init：单池自动解析、多池 400、非池成员 403、空池 rc=3
-        srv = board(self, scopes=("admin",), name="boss", role="admin")
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
 
         # 非池成员 bob 访问 pool:secret -> 403
-        with self.assertRaises(urllib.error.HTTPError) as e403:
-            self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool:secret", "name": "p1"}))
-        self.assertEqual(e403.exception.code, 403)
+        self.request("/api/project/init", tok_bob, {"host": "pool:secret", "name": "p1"}, expected=403)
 
         # 多池用户 ALICE 传裸 pool -> 400 且仅列有权池
-        with self.assertRaises(urllib.error.HTTPError) as e400:
-            self.opener.open(_req(base, "POST", "/api/project/init", tok_alice, {"host": "pool", "name": "p1"}))
-        self.assertEqual(e400.exception.code, 400)
-        body400 = json.loads(e400.exception.read())["error"]
+        body400 = self.request("/api/project/init", tok_alice, {"host": "pool", "name": "p1"}, expected=400)["error"]
         self.assertIn("pool:a100", body400)
         self.assertIn("pool:h800", body400)
         self.assertNotIn("pool:secret", body400)
 
         # 空池 pool:empty -> rc=3 清晰提示
-        with self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool:empty", "name": "p1"})) as resp:
-            d_emp = json.loads(resp.read())
+        d_emp = self.request("/api/project/init", tok_bob, {"host": "pool:empty", "name": "p1"})
         self.assertEqual(d_emp["rc"], 3)
         self.assertIn("目前没有在用主机", d_emp["err"])
 
         # 去掉 empty 池后 bob 仅属 h800，传裸 pool 端到端 200 成功
         self.hf.write_text(self.hf.read_text().split("[pools.empty]")[0])
         with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
-            with self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool", "name": "bob_p"})) as resp:
-                d_ok = json.loads(resp.read())
+            d_ok = self.request("/api/project/init", tok_bob, {"host": "pool", "name": "bob_p"})
         self.assertEqual(d_ok["rc"], 0, d_ok)
+        self.assertIn("$LABMON_PUBLIC/{datasets,weights,envs}", d_ok["out"])
+        self.assertIn("$LABMON_SHARED", d_ok["out"])
         self.assertIn(f"{self.shared}/bob/projects/bob_p/", d_ok["out"])
         DK.set_owner("bob", "other")
-        with mock.patch.object(W, "ssh") as ssh, self.assertRaises(urllib.error.HTTPError) as conflict:
-            self.opener.open(_req(base, "POST", "/api/project/init", tok_bob, {"host": "pool", "name": "new"}))
-        self.assertEqual(conflict.exception.code, 403)
-        self.assertIn("请联系管理员核对目录归属和绑定人员", json.loads(conflict.exception.read())["error"])
+        with mock.patch.object(W, "ssh") as ssh:
+            conflict = self.request("/api/project/init", tok_bob, {"host": "pool", "name": "new"}, expected=403)
+        self.assertIn("请联系管理员核对目录归属和绑定人员", conflict["error"])
         ssh.assert_not_called()
 
     def test_standalone_placeholders(self):
@@ -1066,6 +1043,15 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         team_dir = self.d / "ext_team" / "alice" / "projects" / "pa"
         team_dir.mkdir(parents=True)
         solo_dr = str(self.d / "solo_work")
+        real_ssh = W.ssh
+        with mock.patch.object(W, "ssh", side_effect=lambda h, *args: real_ssh(dict(h, ssh=None), *args)), \
+             mock.patch.object(W, "committed", return_value="目录说明"):
+            rc, out = W.project_init("solo", "demo", who=self.alice)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{solo_dr}/users/alice/projects/demo/", out)
+        self.assertIn(f"{solo_dr}/{{envs,datasets,weights}}", out)
+        self.assertIn("$LABMON_PUBLIC/{datasets,weights,envs}", out)
+        self.assertIn("$LABMON_SHARED 为空", out)
         tmpl_lower = f"{self.d / 'ext_team'}/{{user_lower}}"
         tmpl_disk = f"{self.d / 'ext_team'}/{{disk_dir}}"
         self.assertTrue(WP.standalone_root_inside(str(team_dir), solo_dr, user_root_prefix=tmpl_lower, resolve=False))

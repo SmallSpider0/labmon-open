@@ -457,6 +457,9 @@ class WorkerHomeMixin:
     def shared_root(self):
         return task_shared_root(self.local_home())
 
+    def public_root(self):
+        return os.environ.get("LABMON_PUBLIC_ROOT", self.shared_root())
+
     def shared_mounts(self):
         """独立机没有同盘清单，即使临时实例显式挂载了 Drive。"""
         return () if self.local_home() else disk_mounts(self.shared_root())
@@ -469,9 +472,11 @@ def disk_mounts(root):
 
 
 def task_shared_root(local=None):
-    """任务、依赖预检与旧 slot 授权共用下发的公共根。旧配置只在共享盘主机回退到工作根。"""
+    """仅共享盘主机回退到工作根。独立模式中仅临时实例允许显式挂载共享盘。"""
     if local is None:
         local = os.environ.get("LABMON_STANDALONE") == "1"
+    if local and not os.environ.get("LABMON_INSTANCE_ID"):
+        return ""
     return os.environ.get("LABMON_SHARED_ROOT", "").strip() or ("" if local else DATA_ROOT)
 
 

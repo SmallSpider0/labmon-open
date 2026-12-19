@@ -129,8 +129,9 @@ class StartTest(LargeTest):
         from labmon import caps as CP
         h = {"ka_bin": "/data/me/keep alive/$x"}
         args = shlex.split(CP.host_env_sh(h))
-        self.assertEqual(args, ["KA_BIN=" + h["ka_bin"]])
-        self.assertEqual(CP.host_env_sh({}), "")
+        # 常驻机无公共根时显式置空，覆盖宿主环境残留，避免 worker 回退到共享根。
+        self.assertEqual(args, ["KA_BIN=" + h["ka_bin"], "LABMON_PUBLIC_ROOT="])
+        self.assertEqual(shlex.split(CP.host_env_sh({})), ["LABMON_PUBLIC_ROOT="])
 
     def test_start_receives_keepalive_path(self):
         h = {"worker_home": "/worker", "python": "python3", "shared": [], "ka_bin": "/shared/ka"}
