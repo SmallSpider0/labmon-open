@@ -4205,6 +4205,80 @@ def overview_host_maint() -> dict:
     return d
 
 
+def overview_vram_unacct() -> dict:
+    """逐卡显存归属同框对照快照（#1443 PR 3b）：unknown（WSL2 自管任务进程不可见，use.vram/vram_peak 为 null）、external（暂停放行）、unavailable（查询失败与维持暂停）。"""
+    d = overview()
+    base = copy.deepcopy(d["hosts"][0])
+    def _mk(hid: str, label: str, gpus: list[dict], room_unacct: list[str], running: list[dict], done: list[dict], waiting: list[dict], wsl: bool = True) -> dict:
+        h = copy.deepcopy(base)
+        h.update(id=hid, label=label, platform=None, platform_kind="none", share="public", all_users=True, can_share=True, standalone=True,
+                 owner=None, lw=None, work_disk=None, lease_end=None, renew=None, auto_res=None, lend=None, borrow=None)
+        h["status"] = {
+            **h["status"],
+            "running": running, "external": [], "gpu_procs": [], "waiting": waiting,
+            "kafight": None, "throttle": None, "keepalive": {}, "disk_gate": None, "gate": None,
+            "info": {**h["status"]["info"], "wsl": wsl, "gpus": gpus},
+            "room": {"gpus": {g["uuid"]: max(0, g["total"] - g["used"]) for g in gpus}, "unacct": room_unacct, "ram": 48.0, "cpu": 12.0, "cpu_cap": 16},
+        }
+        h["done"] = done
+        return _with_caps(h)
+    unk_job = {
+        "name": "wsl_train_s1", "project": "proj-a", "root": "/home/u/work/projects/proj-a", "queue": "jobs.txt",
+        "cmd": "python3 train.py --seed 1", "log": "runs/wsl_train_s1.log", "pid": 4100, "t0": NOW - 1800,
+        "gpus": ["GPU-wsl-unk-0"], "est": {"ram": 4.0, "ram_src": "默认", "vram": 12.0, "src": "默认", "cpus": 2, "cpu_src": "默认"},
+        "acct": {"ram": 4.0, "vram": 12288, "cpu": 2},
+        "use": {"vram": None, "vram_peak": None, "vram_card_peak": None, "ram": 3.2, "ram_peak": 3.8, "cores": 1.8, "nproc": 2},
+        "prog": {"progress": [120, 1000], "rate_per_min": 4.0, "eta_source": "近期速度"},
+    }
+    unk_done = _done("wsl_eval_s0", "proj-a", "0", NOW - 7200, NOW - 5400, "/home/u/work/projects/proj-a", "jobs.txt", vram_peak=None, vram_card_peak=None)
+    h_unk = _mk("wsl-unknown", "WSL2-进程不可见",
+                [{"i": 0, "uuid": "GPU-wsl-unk-0", "name": "RTX 4090", "used": 12800, "total": 24576, "util": 72,
+                  "unacct_kind": "unknown", "unacct_mb": 12800, "unacct_busy": False, "unacct_why": "有运行任务，当前环境无法获取完整的逐进程显存"}],
+                [], [unk_job], [unk_done], [])
+    h_ext = _mk("wsl-external", "WSL2-外部占卡",
+                [{"i": 0, "uuid": "GPU-wsl-ext-0", "name": "RTX 4090", "used": 6400, "total": 24576, "util": 35,
+                  "unacct_kind": "external", "unacct_mb": 6400, "unacct_busy": True, "unacct_why": "外部未归因显存 6.2 GiB（≥ 1.5 GiB）"}],
+                ["GPU-wsl-ext-0"], [], [],
+                [{"project": "proj-a", "name": "wsl_wait_s1", "root": "/home/u/work/projects/proj-a", "queue": "jobs.txt",
+                  "since": NOW - 120, "why": "外部（如宿主机）占卡暂停放行（GPU 0 约 6.2 GiB，本环境不可见其进程，释放后自动恢复）",
+                  "pos": {"n": 1, "puse": 1.0, "focus": False, "ratio": 1.0}}])
+    h_una = _mk("wsl-unavail", "WSL2-查询失败",
+                [{"i": 0, "uuid": "GPU-wsl-una-0", "name": "RTX 4090", "used": 8192, "total": 24576, "util": 10,
+                  "unacct_kind": "unavailable", "unacct_mb": 0, "unacct_busy": False, "unacct_why": "GPU 进程查询失败"},
+                 {"i": 1, "uuid": "GPU-wsl-una-1", "name": "RTX 4090", "used": 4096, "total": 24576, "util": 5,
+                  "unacct_kind": "unavailable", "unacct_mb": 4096, "unacct_busy": False, "unacct_why": "GPU 进程查询失败"}],
+                ["GPU-wsl-una-1"], [], [], [])
+    d["hosts"].extend([h_unk, h_ext, h_una])
+    return d
+
+
+def project_vram_unacct() -> dict:
+    """项目页逐卡显存归属同框对照快照（#1443 PR 3b）：含 unknown / external / unavailable 与未核实进程（pid=null）。"""
+    d = project()
+    base = copy.deepcopy(d["hosts"][0])
+    h_unk = copy.deepcopy(base)
+    h_unk.update(id="wsl-unknown", label="WSL2-进程不可见", ok=True, stale=False, mounts=[], busy=[], cgroup={}, cpu=None,
+                 gpu_procs=[{"pid": None, "cmd": "", "mem": 6400, "gpu_uuid": "GPU-wsl-unk-0"}],
+                 gpus=[{"index": 0, "uuid": "GPU-wsl-unk-0", "name": "RTX 4090", "util": 72, "mem_used": 12800, "mem_total": 24576,
+                        "temp": 60, "power": 210, "power_limit": 450, "unacct_kind": "unknown", "unacct_mb": 12800,
+                        "unacct_busy": False, "unacct_why": "有运行任务，当前环境无法获取完整的逐进程显存"}])
+    h_ext = copy.deepcopy(base)
+    h_ext.update(id="wsl-external", label="WSL2-外部占卡", ok=True, stale=False, mounts=[], busy=[], cgroup={}, cpu=None, gpu_procs=[],
+                 gpus=[{"index": 0, "uuid": "GPU-wsl-ext-0", "name": "RTX 4090", "util": 35, "mem_used": 6400, "mem_total": 24576,
+                        "temp": 48, "power": 90, "power_limit": 450, "unacct_kind": "external", "unacct_mb": 6400,
+                        "unacct_busy": True, "unacct_paused": True, "unacct_why": "外部未归因显存 6.2 GiB（≥ 1.5 GiB）"}])
+    h_una = copy.deepcopy(base)
+    h_una.update(id="wsl-unavail", label="WSL2-查询失败", ok=True, stale=False, mounts=[], busy=[], cgroup={}, cpu=None, gpu_procs=[],
+                 gpus=[{"index": 0, "uuid": "GPU-wsl-una-0", "name": "RTX 4090", "util": 10, "mem_used": 8192, "mem_total": 24576,
+                        "temp": 40, "power": 50, "power_limit": 450, "unacct_kind": "unavailable", "unacct_mb": 0,
+                        "unacct_busy": False, "unacct_why": "GPU 进程查询失败"}])
+    for _hx in (h_unk, h_ext, h_una):
+        _hx.pop("cpu", None)
+        _hx.pop("throttle", None)
+    d["hosts"].extend([h_unk, h_ext, h_una])
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
@@ -4218,4 +4292,5 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_pool_timeline": overview_pool_timeline, "overview_pool_timeline_user": overview_pool_timeline_user,
          "overview_grab": overview_grab, "overview_member_colors": overview_member_colors, "project_member_colors": project_member_colors, "events_member_colors": project_events_member_colors,
          "overview_announcements": overview_announcements, "project_announcements": project_announcements,
-         "overview_host_maint": overview_host_maint}
+         "overview_host_maint": overview_host_maint,
+         "overview_vram_unacct": overview_vram_unacct, "project_vram_unacct": project_vram_unacct}

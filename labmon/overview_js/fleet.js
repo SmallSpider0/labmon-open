@@ -719,16 +719,21 @@ function hostNowSec(h) {
     const allMps = gs.every(g => g.backend === "mps");
     const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0);
     const vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
-    const anyUnacct = gs.some(g => unacctPaused(h, g));
+    const uInfos = gs.map(g => gpuUnacctInfo(h, g));
+    const anyExtPaused = uInfos.some(u => u.isExternal && u.paused);
+    const anyUnavailPaused = uInfos.some(u => u.isUnavailable && u.paused);
+    const anyUnknown = uInfos.some(u => u.isUnknown);
+    const anyUnavail = uInfos.some(u => u.isUnavailable);
     const nmSummary = gpuModelSummary(gs, {singleCount: gs.length > 1, fallback: "GPU"});
     gpuSumTxt = nmSummary;
     const nmHtml = `<b>${esc(nmSummary)}</b>`;
     const hc = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
-    const gpuTip = (hc?.cards || []).map(c => c.tip).join("\n\n") || gs.map(g => {
+    const gpuTip = (hc?.cards || []).map(c => c.tip).join("\n\n") || gs.map((g, pos) => {
       const mps = g.backend === "mps";
       const u = mps ? null : utilText(gpuBusy(h, g.i), g.util);
       const nm = gpuShortName(g.name) || `GPU ${g.i}`;
-      return `GPU ${g.i}：${nm}，显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${u ? `，利用率 ${u.big}` : "，统一内存"}${unacctPaused(h, g) ? "（外部占卡暂停放行）" : ""}`;
+      const uNote = uInfos[pos].line ? `（${uInfos[pos].line}）` : "";
+      return `GPU ${g.i}：${nm}，显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB${u ? `，利用率 ${u.big}` : "，统一内存"}${uNote}`;
     }).join("\n");
     if (hc?.cards?.length && (hc.cards.length > 1 || hc.summary.hasHold)) {
       const stMeta = {
@@ -744,6 +749,8 @@ function hostNowSec(h) {
           ? (c.state === "other_proj" ? ["他人", "b-mute"] : ["独占", "b-warn"])
           : c.state === "ext" && c.ownerPaused && !c.unacct
           ? ["暂停", "b-warn"]
+          : c.state === "ext" && c.unacctKind === "unavailable" && !c.ownerPaused
+          ? ["查询失败", "b-mute"]
           : (c.state === "ext" && c.kaStuck && !c.unacct && !c.ownerPaused ? ["保活", "b-warn"] : (stMeta[c.state] || ["空闲", "b-ok"]));
         const who = c.state === "run" ? `${esc(c.label)}${c.groupSize > 1 ? ` <span class="badge b-mute tag-sm num">${c.groupSize}卡</span>` : ""}`
           : c.state === "other_proj"
@@ -768,14 +775,37 @@ function hostNowSec(h) {
         `${esc(u.big)}${u.sub ? `<span class="mut">${esc(u.sub)}</span>` : ""}`, uSpk, u.tip + "\n" + gpuTip);
     }
     const extN = (h.status?.external || []).length;
-    const vFb = allMps ? nmHtml : `${gs.length} 卡${extN ? ` · 外部 ${extN}` : ""}${anyUnacct ? ` · <span style="color:var(--warn)">外部占卡</span>` : ""}`;
+    const vStatusTxt = anyExtPaused ? ` · <span style="color:var(--warn)">外部占卡</span>`
+      : anyUnavailPaused ? ` · <span class="mut">查询失败 · 维持暂停</span>`
+      : anyUnknown ? ` · <span class="mut">进程不可见</span>`
+      : anyUnavail ? ` · <span class="mut">查询失败</span>` : "";
+    const vStatusBadge = anyExtPaused ? ` <span class="badge b-warn">外部占卡</span>`
+      : anyUnavailPaused ? ` <span class="badge b-mute">查询失败 · 维持暂停</span>`
+      : anyUnknown ? ` <span class="badge b-mute">进程不可见</span>`
+      : anyUnavail ? ` <span class="badge b-mute">查询失败</span>` : "";
+    const vFb = allMps ? nmHtml : `${gs.length} 卡${extN ? ` · 外部 ${extN}` : ""}${vStatusTxt}`;
     const vSpk = hasSerCap ? sp(x => {
       const gt = (x.gpu || []).reduce((a, g) => a + (g?.[1] || 0), 0);
       const gu = (x.gpu || []).reduce((a, g) => a + (g?.[0] || 0), 0);
       return gt ? 100 * gu / gt : null;
     }, {}, vFb) : vFb;
-    r += resBarRow(allMps ? "统一内存" : "显存", fbar([[vUsed, "var(--accent)", `已用 ${mb2g(vUsed)} GiB`]], vTot || Math.max(vUsed, 1), "big"),
-      vTot ? `${mb2g(vUsed)} / ${mb2g(vTot)} GiB${anyUnacct ? ` <span class="badge b-warn">外部占卡</span>` : ""}` : "—", vSpk, gpuTip);
+    const vBarSegs = (() => {
+      const unkMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnknown ? (uInfos[pos].mb > 0 ? uInfos[pos].mb : (g.used || 0)) : 0), 0);
+      const unaMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnavailable ? (uInfos[pos].mb > 0 ? uInfos[pos].mb : (g.used || 0)) : 0), 0);
+      if (!anyExtPaused && (unkMb > 0 || unaMb > 0)) {
+        const cap = Math.max(0, vTot);
+        const uM = Math.min(cap, unkMb), naM = Math.min(Math.max(0, cap - uM), unaMb);
+        const kM = Math.max(0, Math.min(cap, vUsed) - uM - naM);
+        return [
+          ...(kM > 0 ? [[kM, "var(--accent)", `已归属 ${mb2g(kM)} GiB`]] : []),
+          ...(uM > 0 ? [[uM, "var(--vram-unknown)", `未归属（进程不可见）${mb2g(uM)} GiB`, "hatch-soft"]] : []),
+          ...(naM > 0 ? [[naM, "var(--vram-unavail)", `查询失败 ${mb2g(naM)} GiB`, "hatch-soft"]] : []),
+        ];
+      }
+      return [[vUsed, anyExtPaused ? "var(--warn)" : "var(--accent)", `已用 ${mb2g(vUsed)} GiB`]];
+    })();
+    r += resBarRow(allMps ? "统一内存" : "显存", fbar(vBarSegs, vTot || Math.max(vUsed, 1), "big"),
+      vTot ? `${mb2g(vUsed)} / ${mb2g(vTot)} GiB${vStatusBadge}` : "—", vSpk, gpuTip);
   } else if (isEph && h.accel) {
     r += resBarRow("加速器", fbar([[0, "var(--accent)"]], 1, "big"), `<b>${esc(h.accel)}</b>`, `<span class="mut">等待采样</span>`);
   }
