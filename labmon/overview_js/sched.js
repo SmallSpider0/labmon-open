@@ -847,7 +847,7 @@ function poolVramState(h, eh) {
     if (!(gTot > 0)) continue;
     const uInfo = gpuUnacctInfo(eh, g);
     const gUsedRaw = Math.max(0, Number(g.used || 0));
-    const gUnacct = uInfo.mb;
+    const gUnacct = uInfo.barMb;
     const effUsed = Math.min(gTot, Math.max(gUsedRaw, uInfo.isExternal ? gUnacct : 0));
     const mine = gprocs.filter(p => p.uuid === g.uuid);
     const cardRuns = running.filter(j => (j.gpus || []).includes(g.uuid));

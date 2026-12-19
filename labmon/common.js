@@ -3185,13 +3185,15 @@ function unacctPaused(h, g) {
   });
 }
 function gpuUnacctInfo(h, g) {
-  const empty = {kind: "", paused: false, mb: 0, busy: false, active: false, isExternal: false, isUnknown: false, isUnavailable: false,
+  const empty = {kind: "", paused: false, mb: 0, barMb: 0, busy: false, active: false, isExternal: false, isUnknown: false, isUnavailable: false,
                  short: "", badge: "", badgeCls: "", segBg: "", segCls: "", segLabel: "", barBg: "", tip: "", line: ""};
   if (!g || typeof g !== "object") return empty;
   const rawKind = typeof g.unacct_kind === "string" ? g.unacct_kind : "";
   const paused = unacctPaused(h, g);
   const rawMb = finiteNum(g.unacct_mb);
   const mb = rawMb != null && rawMb > 0 ? rawMb : 0;
+  const usedRaw = finiteNum(g.used ?? g.mem_used);
+  const usedMb = usedRaw != null ? Math.max(0, usedRaw) : null;
   const busy = !!g.unacct_busy;
   const why = typeof g.unacct_why === "string" ? g.unacct_why : "";
   const gib = mb > 0 ? _fmtGib1(mb) : "";
@@ -3199,12 +3201,16 @@ function gpuUnacctInfo(h, g) {
   const kind = rawKind === "unknown" || rawKind === "unavailable" || rawKind === "external"
     ? rawKind
     : ((paused || busy || mb >= UNACCT_VRAM_MIN_MB) ? "external" : "");
+  // barMb 供显存条绘制：若存在物理已用读数则严格钳制到 usedMb，保留 mb 给提示文案说明历史差额（如 unavailable 维持暂停时物理显存已回落）
+  const barMb = mb > 0
+    ? (usedMb != null ? Math.min(mb, usedMb) : mb)
+    : ((kind === "unknown" || kind === "unavailable") && usedMb != null ? usedMb : 0);
   if (kind === "unknown") {
     const base = why || "有运行任务，逐进程显存不可见";
     const line = `${base}${gib ? `（未归属约 ${gib} GiB）` : ""}`;
     const tip = `${base}${gib ? `（未归属差额约 ${gib} GiB）` : ""}\n含本机自管任务`;
     return {
-      kind, paused: false, mb, busy: false, active: true,
+      kind, paused: false, mb, barMb, busy: false, active: true,
       isExternal: false, isUnknown: true, isUnavailable: false,
       short: gib ? `未归属${gib}G` : "进程不可见",
       badge: "进程不可见", badgeCls: "b-mute",
@@ -3217,7 +3223,7 @@ function gpuUnacctInfo(h, g) {
     const line = base + (paused ? "，维持原暂停" : "");
     const tip = line + (gib ? `（上次差额约 ${gib} GiB）` : "");
     return {
-      kind, paused, mb, busy: false, active: true,
+      kind, paused, mb, barMb, busy: false, active: true,
       isExternal: false, isUnknown: false, isUnavailable: true,
       short: paused ? "暂停(查失败)" : "查询失败",
       badge: paused ? "查询失败 · 维持暂停" : "查询失败", badgeCls: "b-mute",
@@ -3236,7 +3242,7 @@ function gpuUnacctInfo(h, g) {
       ? `外部（如宿主机）占卡暂停放行${gibNote}${why ? `\n${why}` : ""}\n默认整卡暂停放新任务且不杀已跑任务，释放后自动恢复`
       : `外部（如宿主机）未归因显存${gib ? `约 ${gib} GiB` : ""}（本环境不可见其进程）\n已从可放显存中扣减${busy ? "（已开启允许与外部共享 GPU）" : ""}`;
     return {
-      kind, paused, mb, busy, active: !!(paused || busy || mb >= UNACCT_VRAM_MIN_MB),
+      kind, paused, mb, barMb, busy, active: !!(paused || busy || mb >= UNACCT_VRAM_MIN_MB),
       isExternal: true, isUnknown: false, isUnavailable: false,
       short: paused ? "外部占卡" : (mb >= UNACCT_VRAM_MIN_MB ? `外${gib}G` : ""),
       badge: paused ? "外部占卡暂停放行" : "", badgeCls: paused ? "b-warn" : "",

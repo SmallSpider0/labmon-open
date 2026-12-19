@@ -379,12 +379,12 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
   const anyUnavailPaused = uInfos.some(u => u.isUnavailable && u.paused);
   const anyUnknown = uInfos.some(u => u.isUnknown);
   const anyUnavail = uInfos.some(u => u.isUnavailable);
-  let sumExtMb = 0, sumUnknownMb = 0, sumUnavailMb = 0;
+  let sumExtMb = 0, sumExtBarMb = 0, sumUnknownMb = 0, sumUnavailMb = 0;
   gs.forEach((g, pos) => {
     const u = uInfos[pos];
-    if (u.isExternal) sumExtMb += u.mb;
-    else if (u.isUnknown) sumUnknownMb += u.mb > 0 ? u.mb : (g.used || 0);
-    else if (u.isUnavailable) sumUnavailMb += u.mb > 0 ? u.mb : (g.used || 0);
+    if (u.isExternal) { sumExtMb += u.mb; sumExtBarMb += u.barMb; }
+    else if (u.isUnknown) sumUnknownMb += u.barMb;
+    else if (u.isUnavailable) sumUnavailMb += u.barMb;
   });
   const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
   const modelSum = gpuModelSummary(gs);
@@ -398,7 +398,7 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
       const cap = Math.max(0, vTot);
       const uMb = Math.min(cap, sumUnknownMb);
       const naMb = Math.min(Math.max(0, cap - uMb), sumUnavailMb);
-      const eMb = Math.min(Math.max(0, cap - uMb - naMb), sumExtMb);
+      const eMb = Math.min(Math.max(0, cap - uMb - naMb), sumExtBarMb);
       const kMb = Math.max(0, Math.min(cap, vUsed) - uMb - naMb - eMb);
       const segs = [];
       if (kMb > 0) segs.push({w: 100 * kMb / cap, bg: vPct >= 90 ? "var(--bad)" : "var(--ok)"});
@@ -3853,7 +3853,7 @@ function gpuSegs(h, g) {
   }
   const rest = (g.used || 0) - accounted;
   if (uInfo.active && g.total > 0) {
-    const show = uInfo.mb > 0 ? uInfo.mb : Math.max(0, rest);
+    const show = uInfo.mb > 0 ? Math.min(uInfo.barMb, Math.max(0, rest)) : Math.max(0, rest);
     if (show > 0) {
       segs.push(seg(100 * show / g.total, uInfo.segBg, uInfo.tip, uInfo.segLabel, uInfo.segCls));
     }

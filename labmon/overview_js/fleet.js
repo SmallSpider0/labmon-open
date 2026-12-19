@@ -790,8 +790,8 @@ function hostNowSec(h) {
       return gt ? 100 * gu / gt : null;
     }, {}, vFb) : vFb;
     const vBarSegs = (() => {
-      const unkMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnknown ? (uInfos[pos].mb > 0 ? uInfos[pos].mb : (g.used || 0)) : 0), 0);
-      const unaMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnavailable ? (uInfos[pos].mb > 0 ? uInfos[pos].mb : (g.used || 0)) : 0), 0);
+      const unkMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnknown ? uInfos[pos].barMb : 0), 0);
+      const unaMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnavailable ? uInfos[pos].barMb : 0), 0);
       if (!anyExtPaused && (unkMb > 0 || unaMb > 0)) {
         const cap = Math.max(0, vTot);
         const uM = Math.min(cap, unkMb), naM = Math.min(Math.max(0, cap - uM), unaMb);

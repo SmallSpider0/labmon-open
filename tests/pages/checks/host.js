@@ -686,6 +686,30 @@ module.exports = function register(ctx) {
     })()`);
     ok(pv.vu.extMb === 0 && pv.vu.unknownMb === 12800 && pv.segsU.some(s => s.bg === "var(--vram-unknown)" && s.label.includes("未归属")), "池水位条 unknown 应归入未归属");
     ok(pv.va.extMb === 0 && pv.va.unavailMb === 12288 && pv.segsA.some(s => s.bg === "var(--vram-unavail)" && s.label.includes("查询失败")), "池水位条 unavailable 应归入查询失败");
+    // R1 P2 回归：unavailable 保留历史差额 12288 MiB 但当前物理已用仅 1024 MiB 时，显存条钳制到 <= 1/24 且提示保留历史值
+    const Sdrop = JSON.parse(JSON.stringify(S));
+    const hd = Sdrop.hosts.find(h => h.id === "wsl-unavail");
+    hd.status.info.gpus = [{i: 0, uuid: "A0", name: "RTX 4090", used: 1024, total: 24576, util: 0, unacct_kind: "unavailable", unacct_mb: 12288, unacct_busy: false, unacct_why: "GPU 进程查询失败"}];
+    hd.status.room.unacct = ["A0"];
+    const CD = ovCtx(Sdrop, RR);
+    const dropRes = run(CD, `(() => {
+      const h = D.hosts.find(x => x.id === "wsl-unavail");
+      const info = gpuUnacctInfo(h, h.status.info.gpus[0]);
+      const gsegs = gpuSegs(h, h.status.info.gpus[0]).segs;
+      const pvD = poolVramState({online: true}, h);
+      const blk = hostGpuBlock(h, h.status.info.gpus);
+      const fn = hostNowSec(h);
+      return {info, gsegs, pvD, blk, fn};
+    })()`);
+    const maxPct = 100 * 1024 / 24576 + 0.01;
+    ok(dropRes.info.mb === 12288 && dropRes.info.barMb === 1024 && dropRes.info.tip.includes("12.0 GiB"), "barMb 应钳制到 1024 MiB，提示保留历史 12.0 GiB：" + JSON.stringify(dropRes.info));
+    ok(dropRes.gsegs.length === 1 && dropRes.gsegs[0].w <= maxPct, "gpuSegs 查询失败色块不得超物理已用：" + JSON.stringify(dropRes.gsegs));
+    ok(dropRes.pvD.unavailMb === 1024 && dropRes.pvD.usedMb === 1024 && dropRes.pvD.extMb === 0, "poolVramState 不得超物理已用：" + JSON.stringify(dropRes.pvD));
+    const blkW = Number((dropRes.blk.match(/bar-fill"[^>]*width:([\d.]+)%/) || [])[1] || 0);
+    ok(blkW > 0 && blkW <= maxPct, "hostGpuBlock 显存条不得超 1/24：" + dropRes.blk);
+    const fnVram = dropRes.fn.slice(dropRes.fn.indexOf("显存</span>"));
+    const fnW = Number((fnVram.match(/bar-fill"[^>]*width:([\d.]+)%/) || [])[1] || 0);
+    ok(fnW > 0 && fnW <= maxPct, "hostNowSec 显存条不得超 1/24：" + fnVram.slice(0, 300));
   });
   t("overview", "逐卡显存归属项目页与 XSS 转义：pid=null 不写 PID null、unknown 不计入告警台数（#1443 PR 3b）", () => {
     const PS = JSON.parse(JSON.stringify(PJ));
@@ -705,6 +729,16 @@ module.exports = function register(ctx) {
     while (PS4.hosts.length < 4) PS4.hosts.push({...JSON.parse(JSON.stringify(PS4.hosts[0])), id: "h-extra-" + PS4.hosts.length, label: "H" + PS4.hosts.length, ok: true, stale: false, mounts: [], gpus: [{index: 0, uuid: "UX", name: "RTX 4090", util: 10, mem_used: 4000, mem_total: 24576, unacct_kind: "unknown", unacct_mb: 4000, unacct_paused: true}]});
     const foldU = run(mkCtx(pgSrc, PS4, {filename: "page.js"}), "resourcesCard()");
     ok(!foldU.includes("台有告警"), "unknown 不应计入项目页折叠告警台数");
+    // 项目页 R1 P2 回归：unavailable 保留 12 GiB 历史差额而物理已用仅 1 GiB 时，KPI 显存条钳制到 <= 1/24 且提示保留历史值
+    const PSd = JSON.parse(JSON.stringify(PJ));
+    PSd.hosts[0].gpus = [{index: 0, uuid: "A0", name: "RTX 4090", util: 0, mem_used: 1024, mem_total: 24576, unacct_kind: "unavailable", unacct_mb: 12288, unacct_paused: true, unacct_why: "GPU 进程查询失败"}];
+    PSd.hosts[0].gpu_procs = [];
+    const PCd = mkCtx(pgSrc, PSd, {filename: "page.js"});
+    const resPd = run(PCd, "resourcesCardInner()");
+    const kpiPd = run(PCd, "(() => { const m = {}; kpiMemCard(m, D.hosts[0].gpus.map(g => ({...g, host: D.hosts[0]})), {multi: false, gpuSum: false, gname: g => 'GPU' + g.index, dot: (_, s) => s, runN: 0}); return m.mem.body; })()");
+    has(resPd, "1.0 GiB"); has(tips(resPd), "12.0 GiB");
+    const kpiW = Number((kpiPd.match(/flex:([\d.]+)/) || [])[1] || 0);
+    ok(kpiW > 0 && kpiW <= 100 * 1024 / 24576 + 0.01, "项目页 KPI 查询失败显存条不得超 1/24：" + kpiPd);
   });
   t("overview", "macOS Apple Silicon MPS 逻辑卡、统一内存与桌面留核渲染（#114 P4）", () => {
     const S = JSON.parse(JSON.stringify(OV));
