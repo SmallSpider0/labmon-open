@@ -184,7 +184,7 @@ module.exports = function register(ctx) {
     const saved = run(A, `ST.get(tabbarKey(), null)`);
     ok(saved && saved.v === 2 && JSON.stringify(saved.ids) === JSON.stringify(["home", "projects", "disk", "hosts"]),
       "调序与增删结果应按 v:2 持久化进 ST：" + JSON.stringify(saved));
-    has(el(A, "tabbar").innerHTML, "<span>共享盘</span>");
+    has(el(A, "tabbar").innerHTML, "<span>存储</span>");
     // 恢复默认
     run(A, `tabbarEditAct("reset")`);
     ok(run(A, `ST.get(tabbarKey(), null)`) === null, "恢复默认应清除自定义槽位键");

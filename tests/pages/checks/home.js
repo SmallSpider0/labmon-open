@@ -1414,7 +1414,7 @@ module.exports = function register(ctx) {
     clean(dkFirst, "#528 共享盘页首帧");
     const firstOwner = fullDisk.owners.find(o => o.units?.length)?.name;
     ok(!!firstOwner, "测试快照应含带 units 的 owner");
-    const pDrwBefore = drw(DK, "#/people/" + encodeURIComponent(firstOwner));
+    const pDrwBefore = drw(DK, "#/disk-drw/%40shared/" + encodeURIComponent(firstOwner));
     clean(pDrwBefore, "#528 人员抽屉加载占位");
     has(pDrwBefore, "目录明细加载中…", "units 到达前人员抽屉应显示目录明细加载占位");
     await flushDk();

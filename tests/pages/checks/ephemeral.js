@@ -388,7 +388,7 @@ module.exports = function register(ctx) {
       has(el(Adm, "top").innerHTML, 'data-drw="#/ext/new"', `${r} 顶栏应显示 + 接入主机`);
     }
     ok(!topScm.includes(">共享盘<") && !topScm.includes(">人员与账号<"), "主机页顶栏不应混入共享盘或人员选项卡");
-    for (const [r, t] of [["#/disk", "共享盘"], ["#/people", "人员与账号"]]) {
+    for (const [r, t] of [["#/disk", "存储"], ["#/people", "人员与账号"]]) {
       page(Adm, r);
       const tp = el(Adm, "top").innerHTML;
       if (r === "#/disk") {
@@ -4826,7 +4826,7 @@ module.exports = function register(ctx) {
     const hDisk = page(C, "#/disk");
     clean(hDisk, "#1374 平台共享盘页");
     const topDisk = el(C, "top").innerHTML;
-    has(topDisk, 'aria-label="共享盘类型"', "顶栏复用 resourceTabs");
+    has(topDisk, 'aria-label="存储类型"', "顶栏复用 resourceTabs");
     has(topDisk, 'href="#/disk" aria-current="page">平台共享盘', "平台共享盘选项卡激活");
     has(topDisk, 'href="#/disk/drive">Google Drive', "显示 Google Drive 选项卡");
 

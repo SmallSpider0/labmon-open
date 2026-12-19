@@ -4431,6 +4431,117 @@ function colabInviteLockedBadges(st) {
 }
 
 /** @type {Record<ColabPackPolicy, string>} */
+/** @type {Record<string, string>} */
+const COLAB_PUB_POLICY_LABELS = {submit: "审核发布", auto_append: "自动追加", owner_only: "仅池主"};
+/** @type {Record<string, string>} */
+const COLAB_PUB_POLICY_HINTS = {
+  submit: "成员投放到个人目录后，等池主确认发布。",
+  auto_append: "成员投放后由本机供给端自动追加新版本（不覆写）。",
+  owner_only: "仅池主可添加正式公共资源。",
+};
+/** @type {Record<string, [string, string]>} */
+const COLAB_PUB_STATE_META = {
+  pending: ["待审核", "b-acc"],
+  copying: ["复制中", "b-acc"],
+  finalizing: ["发布中", "b-acc"],
+  failed: ["失败", "b-bad"],
+  uncertain: ["待核对", "b-warn"],
+  published: ["已发布", "b-ok"],
+};
+
+/**
+ * 计算待审投放列表快照签名，轮询变更后自动清理乐观移除覆盖，绝不永久冻结。
+ * @param {any[]} list
+ */
+function colabPubSubsSig(list) {
+  return JSON.stringify((Array.isArray(list) ? list : []).map(r => [String(r?.user || ""), String(r?.resource || ""), String(r?.state || ""), r?.updated_at ?? null, r?.error ?? null]));
+}
+
+/**
+ * Colab 池公共资源协作策略（三档 .seg）与待审核投放列表。
+ * @param {any} st
+ * @param {any} p
+ * @param {string} owner
+ * @param {boolean} isOwner
+ * @param {boolean} canEditPolicy
+ */
+function colabPublicSec(st, p, owner, isOwner, canEditPolicy) {
+  const srvPolicyRaw = String(p?.public_policy || "submit");
+  if (st?.publicPolicyOverride && srvPolicyRaw !== st.publicPolicyOverride.snapVal) {
+    st.publicPolicyOverride = null;
+  }
+  const curPolicyRaw = String(st?.publicPolicyOverride?.value || srvPolicyRaw);
+  const curPolicy = Object.prototype.hasOwnProperty.call(COLAB_PUB_POLICY_LABELS, curPolicyRaw) ? curPolicyRaw : "submit";
+  const rawSubs = Array.isArray(p?.public_submissions) ? p.public_submissions : [];
+  const curSig = colabPubSubsSig(rawSubs);
+  if (st?.publicDrop && curSig !== st.publicDrop.snapSig) {
+    st.publicDrop = null;
+  }
+  const dropSet = st?.publicDrop ? new Set(st.publicDrop.keys) : null;
+  const subs = dropSet
+    ? rawSubs.filter((/** @type {any} */ r) => !dropSet.has(`${String(r?.user || "").toLowerCase()}\0${String(r?.resource || "")}`))
+    : rawSubs;
+  const shouldShow = isOwner || canEditPolicy || subs.length > 0 || p?.public_policy != null || !!p?.public_drive;
+  if (!shouldShow) return "";
+  const dis = !LIVE || !canEditPolicy || st.busy || !!st.pubBusy ? " disabled" : "";
+  const policyCtrl = canEditPolicy
+    ? `<div class="seg form-seg colab-pub-seg" role="radiogroup" aria-label="公共资源协作策略">${Object.entries(COLAB_PUB_POLICY_LABELS).map(([k, text]) => {
+        const on = curPolicy === k;
+        return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-ced="public-policy" data-v="${k}"${dis}>${esc(text)}</button>`;
+      }).join("")}</div>`
+    : `<span class="badge b-mute">${esc(COLAB_PUB_POLICY_LABELS[curPolicy])}</span>`;
+  const usage = isOwner && p?.public_drive?.usage ? p.public_drive.usage : null;
+  const usageLine = usage ? `<div class="sm mut">公共资源引用：活跃租约 ${Number(usage.active) || 0}${usage.last_used_at ? ` · 最近引用 ${esc(tsNear(usage.last_used_at))}` : ""}</div>` : "";
+  const meLow = String(ME?.name || "").toLowerCase();
+  const subRows = subs.map((/** @type {any} */ row) => {
+    const u = String(row?.user || "");
+    const res = String(row?.resource || "");
+    const stKey = String(row?.state || "pending");
+    const [stLbl, stCls] = COLAB_PUB_STATE_META[stKey] || [stKey, "b-mute"];
+    const canDrop = stKey === "pending" || stKey === "failed" || stKey === "copying";
+    let actHtml = "";
+    if (canDrop && isOwner && LIVE) {
+      actHtml = colabConfirmBtn(
+        JSON.stringify(["pub-reject", st.pid, u, res]),
+        `data-ced="pub-reject" data-u="${esc(u)}" data-res="${esc(res)}"${st.busy || st.pubBusy ? " disabled" : ""}`,
+        "拒绝",
+        `拒绝 ${u} 投放的 ${res} 并移出待审队列（不删其个人目录文件）。`,
+        "btn mini-btn dz",
+      );
+    } else if (canDrop && !isOwner && meLow && u.toLowerCase() === meLow && LIVE) {
+      actHtml = colabConfirmBtn(
+        JSON.stringify(["pub-withdraw", st.pid, res]),
+        `data-ced="pub-withdraw" data-res="${esc(res)}"${st.busy || st.pubBusy ? " disabled" : ""}`,
+        "撤回",
+        `撤回 ${res} 的公共资源投放申请。`,
+        "btn mini-btn",
+      );
+    }
+    return `<div class="colab-pub-row" data-colab-pub-sub="${esc(res)}">
+      <div class="colab-pub-info">
+        <div class="colab-pub-top"><code class="sm">${esc(res)}</code><span class="badge ${stCls} tag-sm">${esc(stLbl)}</span></div>
+        <div class="sm mut">投放人 ${esc(u || owner)}${row?.updated_at ? ` · ${esc(tsNear(row.updated_at))}` : ""}${row?.error ? ` · ${esc(row.error)}` : ""}</div>
+      </div>
+      ${actHtml ? `<div class="colab-pub-acts">${actHtml}</div>` : ""}
+    </div>`;
+  }).join("");
+  const subEmpty = `<div class="sm mut">暂无待审或进行中的公共资源投放。</div>`;
+  const ownerPubTip = isOwner && subs.some((/** @type {any} */ x) => x?.state === "pending" || x?.state === "failed")
+    ? `<div class="sm mut" style="margin-top:6px">确认发布请在本机运行 <code>labmon colab drive publish ${esc(st.pid)}</code>。</div>`
+    : "";
+  return `<section class="card" data-colab-pub-sec="1">
+    <div class="chd wrap"><b>公共资源协作</b>${subs.length ? `<span class="badge b-acc tag-sm num">${subs.length}</span>` : ""}</div>
+    <div class="colab-adv-sec">
+      <div class="colab-adv-sec-hd"><span class="colab-field-lbl">成员投放策略</span>${policyCtrl}</div>
+      <span class="sm mut">${esc(COLAB_PUB_POLICY_HINTS[curPolicy] || "")}</span>
+      ${usageLine}
+    </div>
+    <div class="colab-pub-list">${subRows || subEmpty}</div>
+    ${ownerPubTip}
+  </section>`;
+}
+
+/** @type {Record<string, string>} */
 const COLAB_PACK_LABELS = {pool: "允许同池拼卡（默认）", same_user: "仅同用户拼卡", off: "单卡独占"};
 /** @type {Record<ColabPackPolicy, string>} */
 const COLAB_PACK_HINTS = {
@@ -4879,6 +4990,7 @@ function colabEditDrawer(pid, section = "") {
 
   const memSec = isOwner ? "" : colabMembersManageSec(st, p, owner, isOwner, canViewAdminMembers);
   const weightSec = isOwner ? "" : colabWeightSec(st, p, owner, isOwner, canEditWeights);
+  const pubSec = colabPublicSec(st, p, owner, isOwner, canEditWeights);
 
   const showManualExp = p?.pre_open !== false;
   const subSec = isOwner ? `<section class="card"><div class="chd wrap"><b>月度订阅与到期提醒</b><span class="sp"></span>
@@ -4971,7 +5083,7 @@ function colabEditDrawer(pid, section = "") {
   const drwTitle = isOwner ? "编辑 Colab 池" : (canEditWeights && isMulti ? "编辑 Colab 池权重" : "查看 Colab 池");
 
   return dHead(`<span class="fav">${icon("cloud")}</span>`, `${drwTitle} · ${esc(f.label || pid)}`, `${esc(pid)} · 池主 ${esc(owner)}`)
-    + `<div class="db">${errHtml}${noteHtml}${basicSec}${memSec}${weightSec}${memberAiSec}${subSec}${provSec}</div>`
+    + `<div class="db">${errHtml}${noteHtml}${basicSec}${pubSec}${memSec}${weightSec}${memberAiSec}${subSec}${provSec}</div>`
     + `<footer class="dft"><div class="rn">${footBtns}</div></footer>`;
 }
 
@@ -5307,6 +5419,62 @@ async function colabEditAct(act, d = {}) {
       return colabSave(st);
     }
     if (canEditW) return colabSaveWeightsOnly(st);
+    return;
+  }
+  if (act === "public-policy" && d.v && Object.prototype.hasOwnProperty.call(COLAB_PUB_POLICY_LABELS, d.v)) {
+    if (!canEditW || st.pubBusy) return;
+    st.pubBusy = true; render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/public-policy"), {public_policy: d.v}, "更新公共资源策略");
+      st.publicPolicyOverride = {value: d.v, snapVal: String(p?.public_policy || "submit")};
+      st.note = `已将公共资源策略设为「${COLAB_PUB_POLICY_LABELS[d.v]}」`;
+      if (CED === st) cmsg(st.note);
+      poll();
+    } catch (e) {
+      if (CED === st) st.err = colabFriendlyErr(/** @type {any} */ (e)?.message || e, "更新公共资源策略失败");
+    } finally {
+      if (CED === st) { st.pubBusy = false; render(false); }
+    }
+    return;
+  }
+  if (act === "pub-withdraw" && d.res) {
+    const res = String(d.res);
+    if (!colabConfirmed(JSON.stringify(["pub-withdraw", st.pid, res]), d.cpYes)) return;
+    st.pubBusy = true; render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/public"), {action: "withdraw", resource: res}, "撤回投放");
+      const rawSubs = Array.isArray(p?.public_submissions) ? p.public_submissions : [];
+      const meLow = String(ME?.name || "").toLowerCase();
+      const prevKeys = st.publicDrop && st.publicDrop.snapSig === colabPubSubsSig(rawSubs) ? st.publicDrop.keys : [];
+      st.publicDrop = {keys: [...new Set([...prevKeys, `${meLow}\0${res}`])], snapSig: colabPubSubsSig(rawSubs)};
+      st.note = `已撤回 ${res}`;
+      if (CED === st) cmsg(st.note);
+      poll();
+    } catch (e) {
+      if (CED === st) st.err = colabFriendlyErr(/** @type {any} */ (e)?.message || e, "撤回投放失败");
+    } finally {
+      if (CED === st) { st.pubBusy = false; render(false); }
+    }
+    return;
+  }
+  if (act === "pub-reject" && d.res && d.u) {
+    if (!isOwner) return;
+    const res = String(d.res), u = String(d.u);
+    if (!colabConfirmed(JSON.stringify(["pub-reject", st.pid, u, res]), d.cpYes)) return;
+    st.pubBusy = true; render(false);
+    try {
+      await colabPost(colabPoolApi(st.pid, "/public"), {action: "reject", user: u, resource: res}, "拒绝投放");
+      const rawSubs = Array.isArray(p?.public_submissions) ? p.public_submissions : [];
+      const prevKeys = st.publicDrop && st.publicDrop.snapSig === colabPubSubsSig(rawSubs) ? st.publicDrop.keys : [];
+      st.publicDrop = {keys: [...new Set([...prevKeys, `${u.toLowerCase()}\0${res}`])], snapSig: colabPubSubsSig(rawSubs)};
+      st.note = `已拒绝 ${u} 投放的 ${res}`;
+      if (CED === st) cmsg(st.note);
+      poll();
+    } catch (e) {
+      if (CED === st) st.err = colabFriendlyErr(/** @type {any} */ (e)?.message || e, "拒绝投放失败");
+    } finally {
+      if (CED === st) { st.pubBusy = false; render(false); }
+    }
     return;
   }
   if (!isOwner) return;

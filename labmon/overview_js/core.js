@@ -85,6 +85,7 @@ function parseDrw(h) {
   if ((d = h.match(/^#\/hosts\/scm\/renew(?:\/(.+))?$/))) return {drw: {k: "renew", id: d[1] ? dec(d[1]) : ""}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/srv\/(.+)$/))) return {drw: {k: "srv", id: dec(d[1])}, fallback: {kind: "hosts", tab: "scm"}};
   if ((d = h.match(/^#\/hosts\/scm\/new\/(.+)$/))) return {drw: {k: "new", id: dec(d[1])}, fallback: {kind: "hosts", tab: "scm"}};
+  if ((d = h.match(/^#\/disk-drw\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/))) return {drw: {k: "disk", id: dec(d[2]), domain: dec(d[1]), nodeId: d[3] ? dec(d[3]) : ""}, fallback: {kind: "disk"}};
   if ((d = h.match(/^#\/people\/([^/]+)(?:\/(account))?$/))) return {drw: {k: "person", id: dec(d[1]), section: d[2]}, fallback: {kind: "people"}};
   return null;
 }
@@ -878,8 +879,8 @@ function navModel(r) {
   const hasDriveDk = typeof hasDriveDisk === "function" && hasDriveDisk();
   if (hasPlatformDk || hasDriveDk) {
     const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : D.disk?.error ? "读取失败" : "Google Drive";
-    top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "共享盘", ab: "共享盘", on: r.kind === "disk", bad: dkN,
-      full: dkN ? `共享盘（${diskSubTxt}，${dkN} 条提醒）` : `共享盘（${diskSubTxt}）`, sub: diskSubTxt});
+    top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "存储", ab: "存储", on: r.kind === "disk", bad: dkN,
+      full: dkN ? `存储（${diskSubTxt}，${dkN} 条提醒）` : `存储（${diskSubTxt}）`, sub: diskSubTxt});
   }
   const secs = [
     {id: "proj", name: "项目", ct: D.projects.length, empty: "没有项目", items: D.projects.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
@@ -999,7 +1000,7 @@ function tabbarCatalog(r, nm = navModel(r)) {
   const colab = top.find(x => x.k === "colab");
   if (colab) push("colab", "常用功能", {...colab, tbLabel: "Colab池"});
   const disk = top.find(x => x.k === "disk");
-  if (disk) push("disk", "常用功能", {...disk, tbLabel: "共享盘"});
+  if (disk) push("disk", "常用功能", {...disk, tbLabel: "存储"});
   if (me) push("me", "常用功能", {...me, label: "我的账号", tbLabel: "我的"});
   for (const x of fsec?.items || []) {
     const tbLabel = x.k === "people" ? "人员" : x.k === "announce" ? "公告" : x.k === "log" ? "记录" : x.ab || x.label;
@@ -1223,7 +1224,7 @@ function topbar(r, colab = null) {
     ]);
     rightAct = colabDriveOauthTopBtn();
   } else if (r.kind === "disk") {
-    title = "共享盘";
+    title = "存储";
     extra = typeof diskTabsHtml === "function" ? diskTabsHtml(r) : "";
   } else if (r.kind === "people") {
     title = "人员与账号";

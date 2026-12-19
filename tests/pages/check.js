@@ -31,6 +31,7 @@ const MODULES = [
   "./checks/help.js",
   "./checks/morph.js",
   "./checks/announcements.js",
+  "./checks/storage.js",
 ];
 
 for (const mod of MODULES) {

@@ -1469,7 +1469,7 @@ module.exports = function register(ctx) {
     const sd = side(U);
     has(sd, 'href="#/hosts"');
     has(sd, 'href="#/disk"');
-    has(sd, ">共享盘<");
+    has(sd, ">存储<");
     // 2. 移动端「更多」抽屉与「编辑底栏」候选：共享盘恰好各出现 1 次（第一排直达、不重复、不缺失）
     const moreHtml = run(U, 'morePanel(route())');
     const diskHrefCount = (moreHtml.match(/href="#\/disk"/g) || []).length;
