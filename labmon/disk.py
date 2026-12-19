@@ -28,7 +28,7 @@ from typing import Literal, TypedDict, cast
 from . import caps as CP
 from . import fleet as F
 from . import store as DB
-from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, pools, resolve_person_colors
+from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, mount_roots, pools, resolve_person_colors, shared_mount_for
 from .records import log_events
 from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, state_root
 from .worker import pure as WP
@@ -165,11 +165,6 @@ def shared_top_dir(path: str | None, root: str | None, *, allow_nested: bool = F
     return top
 
 
-def _mount_roots(shared: object) -> list[str]:
-    values = shared if isinstance(shared, (list, tuple)) else [shared]
-    return [s.strip().rstrip("/") for s in values if isinstance(s, str) and s.strip()]
-
-
 def shared_root_for(h: DB.JsonRow, path: str | None = None) -> str | None:
     """取包含指定路径的共享挂载点。未指定路径时先匹配 data_root，再用首个公共挂载点。"""
     cfg = h
@@ -177,10 +172,7 @@ def shared_root_for(h: DB.JsonRow, path: str | None = None) -> str | None:
         cfg = next((c for c in all_hosts() if c["id"] == h.get("id")), h)
     if not _is_shared_host(h if "status" in h else None, cfg):
         return None
-    roots = [WP.norm_path(r) for r in _mount_roots(cfg.get("shared")) if WP.is_abs_path(r)]
-    target = path if path is not None else h.get("data_root")
-    return max((r for r in roots if WP.path_under(target, r)), key=len,
-               default=roots[0] if roots and path is None else None)
+    return shared_mount_for(cfg.get("shared"), h.get("data_root"), path)
 
 
 def _shared_roots_and_worker_homes(root: str | None = None,
@@ -204,7 +196,7 @@ def _shared_roots_and_worker_homes(root: str | None = None,
         if not _is_shared_host(h if is_entry else None, hcfg):
             continue
         sh = h.get("shared") if h.get("shared") is not None else (hcfg.get("shared") if hcfg else None)
-        h_roots = _mount_roots(sh)
+        h_roots = mount_roots(sh)
         if not fixed_root:
             for r in h_roots:
                 if r not in roots:
@@ -1736,7 +1728,7 @@ def member_totals(snap: DB.JsonRow, usable: set[str]) -> list[DB.JsonRow]:
         if not _is_shared_host(h, cfg) or (h or {}).get("returned") or (cfg or {}).get("returned"):
             continue
         mounts = (cfg or {}).get("shared", (h or {}).get("shared"))
-        if root and root in _mount_roots(mounts):
+        if root and root in mount_roots(mounts):
             break
     else:
         return []

@@ -488,6 +488,7 @@ def shared_home_of_entry(entry: Mapping[str, Any] | None) -> str | None:
 ENV_PATH_KEYS: frozenset[str] = frozenset({
     "KA_BIN",
     "LABMON_DATA_ROOT",
+    "LABMON_SHARED_ROOT",
     "LABMON_LOCAL",
     "LABMON_USER_ROOT_PREFIX",
     "LABMON_USER_FENCE",
@@ -515,6 +516,8 @@ def host_env(
         env["KA_BIN"] = str(h["ka_bin"])
     if h.get("data_root"):
         env["LABMON_DATA_ROOT"] = str(h["data_root"])
+    if c.home[0] == "shared" and (root := CF.public_resource_root(h)):
+        env["LABMON_SHARED_ROOT"] = root
     if h.get("local_dir"):
         env["LABMON_LOCAL"] = str(h["local_dir"])
     if is_member or is_eph_worker:

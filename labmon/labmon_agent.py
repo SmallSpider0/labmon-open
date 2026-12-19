@@ -775,7 +775,7 @@ class LabmonAgent:
         env.pop("LABMON_TOKEN", None)
         return env
 
-    _ENV_PATH_KEYS = ("LABMON_DATA_ROOT", "LABMON_LOCAL", "LABMON_USER_ROOT_PREFIX", "LABMON_USER_FENCE", "KA_BIN")
+    _ENV_PATH_KEYS = ("LABMON_DATA_ROOT", "LABMON_SHARED_ROOT", "LABMON_LOCAL", "LABMON_USER_ROOT_PREFIX", "LABMON_USER_FENCE", "KA_BIN")
 
     def _apply_env_overlay(self, env: Dict[str, str], src: Optional[Dict[str, str]]) -> None:
         if not isinstance(src, dict):
@@ -788,6 +788,7 @@ class LabmonAgent:
 
     def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None) -> Dict[str, str]:
         env = self._clean_child_env()
+        env.pop("LABMON_SHARED_ROOT", None)  # 只接受本次主机配置或显式挂载的 Drive
         with self._cfg_lock:
             hc = dict(self._host_cfg)
             eff_wh = _expand(worker_home or self.worker_home)
