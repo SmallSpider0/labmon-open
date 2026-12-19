@@ -12,7 +12,7 @@
     labmon project init  29 [项目名]              按共享盘目录规范建目录（给了项目名连 projects/<项目名>/ 一起建），列出可共用的环境、数据集与权重
 
 远端命令的输出由 run_out / override_each 收回来返回，这里不打印：命令行入口（__main__）打印出来，看板服务、借用与续租记进带时刻的日志或事件。
-共享盘根目录是主机的 data_root（缺省 /data/labmon），规范见 data_root_readme.md（部署为其中的 README.md）；
+共享盘公共资源按 shared 挂载点定位，工作根 data_root 的目录规范见 data_root_readme.md（部署为其中的 README.md）；
 传到服务器上的这两个文件都取 main 上已提交的版本（committed），工作区里改了一半的、分支上还没合并的都不会被拉起、借用、续租带上去。
 worker 装在 worker_home（缺省 <data_root>/labmon，共享盘上一份供各主机共用）。都可在 ~/.config/labmon/hosts.toml 的 [[hosts]] 里改。
 主机写了 shared（与其它主机共用的目录）时，start 让 worker 限速轮流统计其中第一个的按人用量（同一时刻只有一台在扫）；借来的主机不扫。
@@ -42,8 +42,8 @@ from . import caps as CP
 from . import lan as L
 from . import lease as LS
 from . import link as LK
-from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_entry, is_other_private_host, is_pool_id, is_shared_host, pool_home, resolve_pool, shell_path, user_hosts
-from .disk import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS, shared_root_for
+from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_entry, is_other_private_host, is_pool_id, is_shared_host, pool_home, public_resource_root, resolve_pool, shell_path, user_hosts
+from .disk import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS
 from .state import snapshot
 
 # worker 门面按导出表动态绑定 common.queue_stop_path。
@@ -753,43 +753,32 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
 
     def _run_shared(hc: dict) -> tuple[int, str]:
         root = hc["data_root"].rstrip("/")
-        rq = shell_path(root)
-        pub = shared_root_for(hc)
-        pq = shell_path(pub) if pub and pub != root else None
-        pub_pick = (
-            f'PUB={rq}; for d in {res_sp}; do '
-            f'if [ -d {pq}/"$d" ] && [ -n "$(ls -A {pq}/"$d" 2>/dev/null)" ]; then PUB={pq}; break; fi; done'
-            if pq else f"PUB={rq}"
-        )
+        pub = shell_path(public_resource_root(hc))
         proj_base = QCTL.projects_dir(user_pref) if user_pref else f"{root}/projects"
         target_dir = f"{proj_base}/{name}" if name else proj_base
         QCTL.check_user_root_fence(who, target_dir, pcfg, host_cfg=hc, automatic=True)
         via_note = f"（本次经 {hc['id']} 执行）" if (want_pool or pcfg) else ""
         tip_prefix = (
             f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}，共用资源位于 "
-            if (want_pool or pcfg) else ""
+            if (want_pool or pcfg) else "共用资源位于 "
         )
-        tip_cmd = f' && printf "%s%s/{res_brace}\\n" {shlex.quote(tip_prefix)} "$PUB"' if tip_prefix else ""
+        done_msg = f"已建 {target_dir}/" if name else f"{'个人' if user_pref else ''}项目目录：{target_dir}/"
+        remote = f"PUB={pub} && "
         if user_pref:
-            tq = shell_path(target_dir)
-            done_msg = f"已建 {target_dir}/" if name else f"个人项目目录：{target_dir}/"
-            remote = (
-                f"mkdir -p {tq} && {pub_pick} && "
-                f'for d in {res_sp}; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done && '
-                f"echo {shlex.quote(done_msg)}"
-                + tip_cmd
+            remote += f"mkdir -p {shell_path(target_dir)} && "
+        else:
+            proj = f"projects/{shlex.quote(name)}" if name else "projects"
+            resources = " ".join(f'"$PUB/{d}"' for d in PUBLIC_RES_DIRS)
+            remote += (
+                f"cd {shell_path(root)} && mkdir -p archive {proj} {resources} && "
+                "cat > README.md.new && mv README.md.new README.md && "
             )
-            return run(hc, remote)
-        proj = f"projects/{shlex.quote(name)}" if name else "projects"
-        done_msg = f"已建 {root}/projects/{name}/" if name else (f"项目目录：{root}/projects/" if (want_pool or pcfg) else "")
-        remote = (
-            f"cd {rq} && mkdir -p {res_sp} archive {proj} && "
-            f"cat > README.md.new && mv README.md.new README.md && {pub_pick} && "
-            f'for d in {res_sp}; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done'
-            + (f" && echo {shlex.quote(done_msg)}" if done_msg else "")
-            + tip_cmd
+        remote += (
+            f'for d in {res_sp}; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done && '
+            f"echo {shlex.quote(done_msg)}"
+            f' && printf "%s%s/{res_brace}\\n" {shlex.quote(tip_prefix)} "$PUB"'
         )
-        return run(hc, remote, committed("data_root_readme.md"))
+        return run(hc, remote) if user_pref else run(hc, remote, committed("data_root_readme.md"))
 
     last_rc, last_out = 255, ""
     for hc in cands:

@@ -449,6 +449,19 @@ PAR_REFILL_S = UTIL_WIN_S   # 并行清单近这么久同时跑到过的行数�
 GPAR_TRANSIENT_S = 600   # 推演里瞬态限流（如 CFS 限流）收窄并行窗口（wpar / gpar）的恢复窗（秒）：过了此时刻自动解除，不外推至全队列（#297）
 
 
+class WorkerHomeMixin:
+    def local_home(self):
+        """当前 worker 是否运行在本机独立盘模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
+        return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
+
+
+def task_shared_root(local=None):
+    """任务、依赖预检与旧 slot 授权共用下发的公共根。旧配置只在共享盘主机回退到工作根。"""
+    if local is None:
+        local = os.environ.get("LABMON_STANDALONE") == "1"
+    return os.environ.get("LABMON_SHARED_ROOT", "").strip() or ("" if local else DATA_ROOT)
+
+
 def now_str(t=None):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
 

@@ -61,7 +61,7 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，同共享�
 ## 清单与状态
 
 - 清单每行 `名称|命令`，`#` 开头为注释；每次启动任务前重读，修改清单须写临时文件后原子替换。
-- 同名 `.env` 读入并自动导出变量；worker 额外导出 `QUEUE_ROOT`、`PYTHONUNBUFFERED=1`，清除 `PYTHONPATH`，并统一注入只读环境变量 `LABMON_PROJ`（当前任务项目工作目录绝对路径）与 `LABMON_SHARED`（共享盘根路径或 Colab Drive 根路径，独立本机盘为空串）。
+- 同名 `.env` 读入并自动导出变量；worker 额外导出 `QUEUE_ROOT`、`PYTHONUNBUFFERED=1`，清除 `PYTHONPATH`，并统一注入只读变量 `LABMON_PROJ`（当前项目工作目录）与 `LABMON_SHARED`（[公共资源根](#共享盘)）。命令、`.env`、`needs=` 预检与 `slot` 使用相同的公共资源根。独立机取空串，Colab 取显式挂载的 Drive 根，未挂载取空串。
 - 状态目录（`QUEUE_STATE`）含 `lock`、`current`（每行一个在跑任务：`名称 PID 开始日期 开始时刻 放行主机 [a<N>] t<epoch>`）、`<名称>.done`/`.failed`/`.rc`（共享队列另有待核验 `.verify`）、`queue.log`（带明确时区偏移）；存在 `paused` 时暂停放行。日志目录为 `QUEUE_LOGS`。
 - **一条清单只归一台**：`worker add` 在共享盘登记锁 `<worker_home>/hosts/registry.lock` 内把同 `worker_home` 下其他主机的旧登记搬来（只删比本次旧的，并发登记不会互删）；原主机在跑任务继续跑完并自行收尾，新主机见 `current` 为他机放行时等待其收尾（`run_elsewhere`，标 `elsewhere`）。同 `worker_home`（或同独立机）禁止两条不同清单共用同一 `QUEUE_STATE`（登记时拒绝返回 409）。若原队列被摘除且状态目录被删但进程仍在，重启接管仍继续记账与收尾，不重建已删目录。
 - **退出与重试**。退出码写入 `<名称>.rc`，成功留 `.done`，失败或信号终止留 `.failed`。用 `labmon queue retry` 重跑时，清单锁内先原子写 `QUEUE_STATE/.labmon-retries.json`，为目标行预留递增代次，`pending` 保存原标记签名和代次。清单修改时间递增并复读确认后，才收回认领、清理退出码，把 `.failed` 在原目录原子改名为放行凭据。退出时再次递增修改时间。中断后未放行的原标记仍属旧代，有凭据的行即使复用文件号和时间也按新代报告。提交版本后删除凭据，遗留项在下次成功重跑时回收。探针前后复核版本与放行状态，变化时舍弃本轮。503 可能已部分生效，请先核对清单。
@@ -314,5 +314,7 @@ labmon undrain <主机>
 
 ## 共享盘
 
-- **目录规范**：`labmon project init <主机> [项目]` 在 `data_root` 下建规范目录并写入说明 `README.md`（原文 [`labmon/data_root_readme.md`](../labmon/data_root_readme.md)）：`projects/<项目>/` 放项目产物，`envs/`、`datasets/`、`weights/` 放各项目共用的环境、数据集和权重（**已有子目录只读共用、禁止原地修改/覆盖或删除；查重确认尚无副本时，`datasets/`·`weights/` 先写同级 `<名称>.tmp` 校验完整后再用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp` 防嵌套原子改名，`envs/` 禁止 `.tmp` 改名而须先 `mkdir envs/<名称>` 原子占位后直接在最终路径创建并验证可用，失败须 `rm -rf envs/<名称>` 清理**，绝不覆盖已有目录），`archive/<日期>/` 放归档，`labmon/` 放 worker。
+- **公共资源根**。`LABMON_SHARED` 取 `shared` 中包含 `data_root` 的最长挂载路径。没有匹配时取首个有效挂载点，没有有效挂载点才用 `data_root`。例如 `shared = ["/data/shared"]`、`data_root = "/data/shared/sub"` 时，公共环境在 `/data/shared/envs`。目录为空也沿用该路径。
+- **项目目录**。`labmon project init <主机或池> [项目]` 按[个人目录规则](fleet.md#算力池)建项目，列出公共资源。使用个人前缀时只建个人目录。无个人前缀时在工作根建 `projects/`、`archive/` 并更新 [`README.md`](../labmon/data_root_readme.md)，在公共资源根准备以下三个目录。worker 的状态仍存放在 `worker_home`。
+- **共用资源**。`envs/`、`datasets/`、`weights/` 放各项目共用的环境、数据集和权重（**已有子目录只读共用、禁止原地修改/覆盖或删除；查重确认尚无副本时，`datasets/`·`weights/` 先写同级 `<名称>.tmp` 校验完整后再用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp` 防嵌套原子改名，`envs/` 禁止 `.tmp` 改名而须先 `mkdir envs/<名称>` 原子占位后直接在最终路径创建并验证可用，失败须 `rm -rf envs/<名称>` 清理**，绝不覆盖已有目录）。
 - **用量统计**：主机清单写了 `shared` 的自用主机由唯一一台 worker 限速轮流扫描（借用机不扫）；登记清单的项目根拆到一级目录扫描，任一主机清单任务结束会触发对应项目目录提前重扫。详见 [fleet.md「共享盘」](fleet.md#共享盘)。

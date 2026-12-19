@@ -85,11 +85,7 @@ def slot_main(argv):
                         pass
             os.environ["LABMON_SLOT"] = rid
             os.environ["LABMON_SCRATCH"], os.environ["LABMON_CACHE"] = _Q.scratch_dir(a.project, a.name), _Q.cache_dir(a.project)
-            if "shared" in ok:
-                shared_root = ok["shared"]
-            else:
-                explicit = (os.environ.get("LABMON_SHARED_ROOT") or "").strip()
-                shared_root = explicit if explicit else (None if os.environ.get("LABMON_STANDALONE") == "1" else _C.DATA_ROOT)
+            shared_root = ok["shared"] if "shared" in ok else _C.task_shared_root()
             proj_root = (os.environ.get("LABMON_PROJ") or "").strip() or (os.environ.get("QUEUE_ROOT") or "").strip() or os.getcwd()
             hw = ok.get("hw") if isinstance(ok.get("hw"), dict) else {}
             _P.apply_task_env(

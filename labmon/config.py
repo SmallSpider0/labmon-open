@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from .records import log_events
 from .state import file_sig, state_root, write_atomic
-from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
     _P = ParamSpec("_P")
@@ -631,6 +631,25 @@ def check_future(v: float | None, what: str = "到期时间", t: float | None = 
     优先的到期（serve._sched）与命令行的到期（__main__.parse_until 转成退出）都经它，what 是提示里的说法。"""
     if v is not None and v <= (time.time() if t is None else t):
         raise ConfigError(f"{what} {fmt_time(v)} 已经过去了：换一个更晚的时刻")
+
+
+def mount_roots(shared: object) -> list[str]:
+    values = shared if isinstance(shared, (list, tuple)) else [shared]
+    return [s.strip().rstrip("/") for s in values if isinstance(s, str) and s.strip()]
+
+
+def shared_mount_for(shared: object, data_root: object, path: str | None = None) -> str | None:
+    """显式路径只认包含它的最长挂载点。未指定路径时匹配工作根，未命中则取首个有效挂载点。"""
+    roots = [norm_path(r) for r in mount_roots(shared) if is_abs_path(r)]
+    target = path if path is not None else data_root
+    return max((r for r in roots if path_under(target, r)), key=len,
+               default=roots[0] if roots and path is None else None)
+
+
+def public_resource_root(h: Mapping[str, Any]) -> str:
+    """共享盘主机的公共资源根。未配置有效挂载点时沿用工作根。"""
+    work = str(h.get("data_root") or "")
+    return shared_mount_for(h.get("shared"), work) or work.rstrip("/")
 
 
 def shell_path(p: str) -> str:

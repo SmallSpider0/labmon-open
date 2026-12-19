@@ -607,7 +607,10 @@ class HostCapsTest(_CapsFixture, SmallTest):
                         "LABMON_ALLOW_OUTSIDE_ROOT": "1",
                     })
                 else:
-                    self.assertEqual(got, legacy_env(cfg))
+                    expected = legacy_env(cfg)
+                    if CP.host_caps(cfg).home[0] == "shared":
+                        expected["LABMON_SHARED_ROOT"] = cfg["data_root"]
+                    self.assertEqual(got, expected)
 
                 # host_env_sh 与 host_env 一致（无 ~/ 路径时 shlex.split 逐项相等）
                 sh_str = CP.host_env_sh(cfg)
@@ -720,6 +723,35 @@ class HostCapsTest(_CapsFixture, SmallTest):
         self.assertEqual(env_ma["LABMON_RESTRICT_PROJECTS"], "1")
         self.assertNotIn("LABMON_STANDALONE", env_ma)
 
+    def test_shared_mount_selection_and_agent_paths(self):
+        from labmon import disk as DK, labmon_agent as LA
+        root = "/data/shared"
+        sub = root + "/sub"
+        base = {"id": "demo", "data_root": sub, "worker_home": root + "/labmon", "standalone": False}
+        for mounts, expected in (([root], root), ([root, sub + "/"], sub), ([sub, root], sub),
+                                 (["", "sub", root + "/alice", sub + "/alice"], root + "/alice"),
+                                 (["sub", None], None), ([], None)):
+            with self.subTest(mounts=mounts):
+                h = CF.host_defaults(dict(base, shared=mounts))
+                self.assertEqual(DK.shared_root_for(h), expected)
+                self.assertIsNone(DK.shared_root_for(h, root + "2"))
+                env = CP.host_env(h)
+                self.assertEqual(env["LABMON_DATA_ROOT"], sub)
+                self.assertEqual(env["LABMON_SHARED_ROOT"], expected or sub)
+        self.assertIn("LABMON_SHARED_ROOT", CP.ENV_PATH_KEYS)
+        self.assertEqual(set(LA.LabmonAgent._ENV_PATH_KEYS), CP.ENV_PATH_KEYS)
+        h = CF.host_defaults(dict(base, transport="agent", data_root="~/sub"))
+        self.assertIn('LABMON_SHARED_ROOT="$HOME"/sub', CP.host_env_sh(h))
+        ag = LA.LabmonAgent(host_id=h["id"], urls=["https://demo.invalid"], token="demo", worker_home=str(self.state), data_root=sub)
+        for cfg, expected in ((h, "~/sub"), (CF.host_defaults(dict(base, transport="agent", shared=[root])), root)):
+            ag._host_cfg = AG._host_cfg_payload(cfg)
+            self.assertEqual(ag._build_worker_env()["LABMON_SHARED_ROOT"], LA._expand(expected))
+        local = CF.host_defaults(dict(base, standalone=True, shared=[root]))
+        self.assertNotIn("LABMON_SHARED_ROOT", CP.host_env(local))
+        ag._host_cfg = AG._host_cfg_payload(local)
+        with mock.patch.dict("os.environ", LABMON_SHARED_ROOT=root):
+            self.assertIsNone(ag._build_worker_env().get("LABMON_SHARED_ROOT"))
+
     def test_workerctl_start_flags_from_caps(self):
         """workerctl.run_out(start) 的 --shared 与 --standalone 参数消费 caps.disk_scan / caps.home。"""
         from labmon import workerctl as WCTL
@@ -731,7 +763,8 @@ class HostCapsTest(_CapsFixture, SmallTest):
             ("pub_standalone_ssh", False, True),
         ]
         for pname, want_shared, want_sa in cases:
-            cfg = CF.host_defaults({**CP.CAP_PROFILES[pname].cfg, "shared": ["/data/labmon"]})
+            cfg = CF.host_defaults({**CP.CAP_PROFILES[pname].cfg, "shared": ["/data/shared"],
+                                    "data_root": "/data/shared/sub", "worker_home": "/data/shared/labmon"})
             with self.subTest(profile=pname):
                 with mock.patch.object(WCTL, "host_conf", return_value=cfg), \
                         mock.patch.object(WCTL.LS, "need"), \
@@ -741,9 +774,11 @@ class HostCapsTest(_CapsFixture, SmallTest):
                     WCTL.run_out("start", str(cfg["id"]), [])
                 cmd = m_ssh.call_args.args[1]
                 if want_shared:
-                    self.assertIn("--shared /data/labmon", cmd)
+                    self.assertIn("--shared /data/shared", cmd)
                 else:
                     self.assertNotIn("--shared", cmd)
+                self.assertIn("LABMON_DATA_ROOT=/data/shared/sub", cmd)
+                self.assertEqual("LABMON_SHARED_ROOT=/data/shared " in cmd, not want_sa)
                 if want_sa:
                     self.assertIn("--standalone", cmd)
                 else:

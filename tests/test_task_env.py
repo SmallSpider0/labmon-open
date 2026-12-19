@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from labmon import caps, config, workerctl
 from tests.sizes import LargeTest, SmallTest
 from tests.worker.helpers import wait_until
 
@@ -50,9 +51,9 @@ class _FakeSampler:
 
 
 @contextlib.contextmanager
-def _worker_ctx(tmp: Path, *, host: str = "h1", standalone: bool = False, data_root: str | None = None):
+def _worker_ctx(tmp: Path, *, host: str = "h1", standalone: bool = False, data_root: str | None = None, worker_home: Path | None = None):
     """全程隔离 WC.HOME / WC.DATA_ROOT / WC.LOCAL，避免 reg_lock() 等写入夹具之外。"""
-    home = tmp / "labmon_home"
+    home = worker_home or tmp / "labmon_home"
     local = tmp / "local"
     home.mkdir(parents=True, exist_ok=True)
     local.mkdir(parents=True, exist_ok=True)
@@ -141,13 +142,33 @@ class WorkerTaskEnvTest(LargeTest):
             tmp = Path(td)
             outer_home = tmp / "outer_home"
             outer_home.mkdir()
-            shared_root = tmp / "data1"
-            proj_root = shared_root / "projects" / "demo"
+            shared_root = tmp / "data/shared"
+            work = shared_root / "sub"
+            work.mkdir(parents=True)
+            home = shared_root / "labmon"
+            hosts = tmp / "hosts.toml"
+            hosts.write_text(f'[[hosts]]\nid = "demo"\nshared = ["{shared_root}"]\n'
+                             f'data_root = "{work}"\nworker_home = "{home}"\n')
+            with mock.patch.dict(os.environ, LABMON_HOSTS=str(hosts)), \
+                 mock.patch.object(workerctl, "committed", return_value="说明"):
+                rc, out = workerctl.project_init("demo", "demo")
+                h = workerctl.host_conf("demo")
+                env = caps.host_env(h)
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"共用资源位于 {shared_root}/{{envs,datasets,weights}}", out)
+            for directory in workerctl.PUBLIC_RES_DIRS:
+                self.assertTrue((shared_root / directory).is_dir())
+                self.assertFalse((work / directory).exists())
+            proj_root = work / "projects/demo"
+            self.assertTrue(proj_root.is_dir())
+            self.assertTrue((work / "archive").is_dir())
+            self.assertEqual((work / "README.md").read_text(), "说明")
+            (shared_root / "weights/demo").touch()
             out_json = tmp / "out.json"
             q = _make_queue(
                 tmp,
                 proj_root,
-                env_text='FROM_DOTENV_PROJ="$LABMON_PROJ"\nFROM_DOTENV_SHARED="$LABMON_SHARED"\n',
+                env_text='FROM_DOTENV_PROJ="$LABMON_PROJ"\nFROM_DOTENV_SHARED="$LABMON_SHARED"\nW="$LABMON_SHARED/weights/demo"\n',
                 jobs_text="j_shared | echo ok\n",
             )
             py = sys.executable
@@ -159,7 +180,11 @@ class WorkerTaskEnvTest(LargeTest):
             )
             job = {"name": "j_shared", "cmd": cmd, "ngpu": 0, "est": {"ram": 0, "vram": 0, "cpus": 1}}
             with mock.patch.object(WC, "HOME", str(outer_home)):
-                with _worker_ctx(tmp, standalone=False, data_root=str(shared_root)) as (w, _dr, _local):
+                with mock.patch.dict(os.environ, env), \
+                     _worker_ctx(tmp, host=h["id"], data_root=env["LABMON_DATA_ROOT"], worker_home=Path(h["worker_home"])) as (w, _dr, _local):
+                    self.assertEqual(WQ.env_of(q)["W"], str(shared_root / "weights/demo"))
+                    req = dict(job, kind="queue", q=q, needs=["$W", "$LABMON_SHARED/weights/demo"])
+                    self.assertIsNone(w.missing(req))
                     self.assertIsNone(w.start(q, job, []))
                     data = json.loads(_wait_for_file(out_json))
             self.assertEqual(list(outer_home.iterdir()), [], "HOME 隔离补丁须覆盖整个启动与收尾流程")
@@ -233,6 +258,44 @@ class WorkerTaskEnvTest(LargeTest):
 
 
 class WorkerTaskEnvMockTest(SmallTest):
+    def test_dep_disk_state_without_sched(self):
+        from labmon.worker.deps import DepsMixin
+
+        w = DepsMixin()
+        w.hist_last = lambda: {}
+        w.marks = {}
+        lane = dict(project="demo", root="/work/demo", queue="jobs.txt", jobs=["demo"], deps={})
+        w.todo = [lane]
+        w.peer_todo = [("peer", 1, 1, lane)]
+        with mock.patch.object(WC, "DATA_ROOT", "/work"):
+            self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 1)
+            w.shared_root = lambda: "/resources"
+            self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 1)
+            w.standalone = True
+            self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 2)
+            w.standalone, w._sched_standalone = False, True
+            self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 2)
+
+    def test_lane_dedup_uses_work_root_even_with_public_resources(self):
+        root = "/data/shared"
+        work = root + "/sub"
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_SHARED_ROOT=root):
+            for local, path, shared, count in (
+                (False, work, None, 1), (False, root + "/alice", None, 2),
+                (False, root + "/alice", "pool:demo", 1), (True, work, None, 2),
+            ):
+                with self.subTest(local=local, path=path, shared=shared), \
+                     _worker_ctx(Path(td), standalone=local, data_root=work) as (w, _, _):
+                    lane = dict(project="demo", root=path, queue="jobs.txt", shared=shared, jobs=["demo"],
+                                deps={"demo": [["demo", "alice"]]})
+                    w.todo = [lane]
+                    w.peer_todo = [("alice", 1, 1, lane)]
+                    self.assertEqual(len(w._dep_disk_state([], 2)[-1]), count)
+                    w.todo = []
+                    q = dict(lane, jobs=lane["queue"], _jobs_ok=True)
+                    peer = w._dep_disk_state([q], 2)[-1][0][-1]
+                    self.assertEqual(peer["deps"], {} if count == 1 else lane["deps"])
+
     def test_windows_worker_start_injects_case_normalized_task_env(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -272,14 +335,17 @@ class SlotTaskEnvTest(LargeTest):
             tmp = Path(td)
             slots = tmp / "slots"
             slots.mkdir(parents=True, exist_ok=True)
-            shared_root = tmp / "shared"
+            shared_root = tmp / "data/shared"
+            h = config.host_defaults({"id": "demo", "shared": [str(shared_root)], "data_root": str(shared_root / "sub"),
+                                      "worker_home": str(shared_root / "labmon")})
+            env = caps.host_env(h)
 
             req = {"id": "100-1", "key": "slot:100-1", "project": "demo", "name": "s1", "pid": os.getpid(), "ngpu": 0, "est": {"cpus": 1}}
-            with mock.patch.object(WC, "SLOTS", str(slots)), \
-                 _worker_ctx(tmp / "ws", standalone=False, data_root=str(shared_root)) as (w_shared, dr_s, _local_s):
+            with mock.patch.dict(os.environ, env), mock.patch.object(WC, "SLOTS", str(slots)), \
+                 _worker_ctx(tmp / "ws", data_root=h["data_root"]) as (w_shared, _, _):
                 w_shared.grant(req, [])
             ok_shared = json.loads((slots / "100-1.ok").read_text(encoding="utf-8"))
-            self.assertEqual(ok_shared["shared"], dr_s)
+            self.assertEqual(ok_shared["shared"], str(shared_root))
 
             req2 = dict(req, id="100-2", key="slot:100-2")
             with mock.patch.object(WC, "SLOTS", str(slots)), \
@@ -296,26 +362,21 @@ class SlotTaskEnvTest(LargeTest):
                 seen_env["LABMON_SHARED"] = os.environ.get("LABMON_SHARED")
                 raise SystemExit(0)
 
-            orig_read = WC.read
-
-            def fake_read(path, default=""):
-                if str(path).endswith(".ok"):
-                    return json.dumps({"gpus": [], "accel": "cpu", "cpus": 1, "shared": ""})
-                return orig_read(path, default)
-
-            with mock.patch.dict(os.environ, {"LABMON_SHARED": "/stale/slot", "LABMON_PROJ": ""}, clear=False), \
-                 mock.patch.object(WC, "HOME", str(tmp / "slot_home")), \
-                 mock.patch.object(WC, "SLOTS", str(slots)), \
-                 mock.patch.object(WC, "LOCAL", local_l), \
-                 mock.patch.object(WC, "read", side_effect=fake_read), \
-                 mock.patch.object(WQ, "scratch_dir", return_value=str(tmp / "sc")), \
-                 mock.patch.object(WQ, "cache_dir", return_value=str(tmp / "ca")), \
-                 mock.patch.object(WOS, "is_windows", return_value=False), \
-                 mock.patch.object(WCli.os, "execvp", side_effect=fake_execvp):
-                with self.assertRaises(SystemExit):
-                    WCli.slot_main(["--host", "h1", "--project", "demo", "--name", "s1", "--", "echo", "ok"])
-            self.assertEqual(seen_env["LABMON_PROJ"], os.path.abspath(os.getcwd()))
-            self.assertEqual(seen_env["LABMON_SHARED"], "")
+            # 新授权优先使用放行值（包括空串），旧授权由本机启动环境补齐。
+            legacy = dict(ok_shared)
+            del legacy["shared"]
+            for grant, expected in ((ok_local, ""), (ok_shared, str(shared_root)), (legacy, str(shared_root))):
+                with self.subTest(expected=expected, legacy=grant is legacy), \
+                     mock.patch.dict(os.environ, env, LABMON_PROJ="", QUEUE_ROOT=""), \
+                     mock.patch.object(WC, "DATA_ROOT", h["data_root"]), \
+                     mock.patch.object(WC, "SLOTS", str(slots)), mock.patch.object(WC, "LOCAL", local_l), \
+                     mock.patch.object(WC, "read", return_value=json.dumps(grant)), \
+                     mock.patch.object(WOS, "is_windows", return_value=False), \
+                     mock.patch.object(WCli.os, "execvp", side_effect=fake_execvp):
+                    with self.assertRaises(SystemExit):
+                        WCli.slot_main(["--host", "demo", "--project", "demo", "--name", "demo", "--", "echo", "ok"])
+                    self.assertEqual(seen_env["LABMON_PROJ"], os.path.abspath(os.getcwd()))
+                    self.assertEqual(seen_env["LABMON_SHARED"], expected)
 
 
 class EphemeralTaskEnvTest(SmallTest):
@@ -363,7 +424,7 @@ class EphemeralTaskEnvTest(SmallTest):
                 self.assertEqual(env_task["LABMON_PROJ"], os.path.abspath(str(proj_dir)))
                 self.assertEqual(env_task["LABMON_SHARED"], os.path.abspath(str(drive)))
 
-            # 2) 不带 --drive-root：即使外层残留 LABMON_SHARED 也被 apply_task_env 显式清空为 ""
+            # 未挂载 Drive 时，父进程的公共根和任务变量都应清空。
             ag_no = LA.EphemeralAgent(
                 urls=["https://board.example.test"],
                 project="demo",
@@ -373,8 +434,9 @@ class EphemeralTaskEnvTest(SmallTest):
                 drive_root=None,
                 root_dir=str(proj_dir),
             )
-            wenv_no = ag_no._build_worker_env()
-            self.assertNotIn("LABMON_SHARED_ROOT", wenv_no)
+            with mock.patch.dict(os.environ, LABMON_SHARED_ROOT=str(drive)):
+                wenv_no = ag_no._build_worker_env()
+            self.assertIsNone(wenv_no.get("LABMON_SHARED_ROOT"))
             with mock.patch.dict(os.environ, {**wenv_no, "LABMON_SHARED": "/stale/drive"}, clear=True):
                 w2 = WCore.Worker(host="colab-env-2", standalone=True)
                 self.assertEqual(w2.shared_root(), "")

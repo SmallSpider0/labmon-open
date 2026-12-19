@@ -367,7 +367,7 @@ def dead_dep_closure(
     return dead_map
 
 
-class DepsMixin:
+class DepsMixin(_C.WorkerHomeMixin):
     def lane(self, k):
         """这条清单（队列 key）此刻在跑的任务（并行清单有几个，#147），按开跑先后。"""
         return sorted((j for j in self.running.values() if _C.lane_key(j) == k), key=lambda j: j["t0"])
@@ -540,7 +540,8 @@ class DepsMixin:
                 if host is not None and lst and lst[0] in ("done", "failed") and _P.terminal_supersedes(lst[1], t, 0.0):
                     continue
                 where[k] = _P.pick_newer_pending(where.get(k), (host, age, ln.get("held")))
-        data_root = self.shared_root()
+        # 普通清单仍按工作根判同盘，公共资源根和独立机的 Drive 不参与去重。
+        data_root = "" if self.local_home() else _C.DATA_ROOT
         local_qkeys = {
             _P.lane_file_key(q, data_root, queue=q.get("jobs"))
             for q in queues

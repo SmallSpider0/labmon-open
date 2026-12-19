@@ -1,14 +1,13 @@
 # 共享盘目录（labmon 管理）
 
-本目录是主机清单中配置的 `data_root`；只在获授权的目录内写入。临时文件、缓存、中间产物放容器 `/tmp`。
+本目录是工作根 `data_root`。项目放在 `project init` 返回的项目目录，任务用 `$LABMON_PROJ` 访问。归档放在工作根的 `archive/<日期>/`。执行器、登记与状态保存在 `worker_home`。只在获授权的目录内写入，临时文件、缓存和中间产物放容器 `/tmp`。
+
+以下路径相对 `project init` 提示的公共资源根 `$LABMON_SHARED`。工作根可能是它的子目录。例如工作根为 `/data/shared/sub`、挂载点为 `/data/shared` 时，共用环境在 `/data/shared/envs`。
 
 ```
-labmon/              服务器端队列执行器（labmon_worker.py 与 worker/）及各主机的队列登记、状态、日志（labmon worker …）
 envs/<名称>/         共享 Python 环境，按版本命名（如 py311-torch2.4-cu124）；已有只读共用，新版本直接按最终路径建独立子目录
 datasets/<名称>/     共享数据集（cifar10、cifar100、cifar10c…）；已有只读共用，查重无副本可建独立子目录，不另存副本
 weights/<名称>/      共享预训练权重与 torch / HuggingFace 缓存（TORCH_HOME、HF_HOME）；已有只读共用，新权重建独立子目录
-projects/<项目>/     各项目自己的目录：代码、结果、日志；项目只写这里
-archive/<日期>/      压缩归档，以及删除前的清单（删什么、多大、谁确认的）
 ```
 
 - 公共资源目录（`envs/`、`datasets/`、`weights/`）遵循**已有只读、新增可安全建独立子目录**：

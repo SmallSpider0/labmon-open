@@ -957,6 +957,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
             h_local = {**h, "ssh": None}
             return real_ssh(h_local, remote, stdin=stdin, timeout=timeout)
 
+        (self.shared / "envs").mkdir()
         # 普通用户 ALICE 初始化 pool:a100 -> 应先试 h2（在线），255 后回退 h1，并建到 /shared/alice_work/projects/exp1，不覆写公共 README.md
         with mock.patch.object(W, "ssh", side_effect=fake_ssh):
             rc, out = W.project_init("pool:a100", "exp1", who=self.alice)
@@ -966,7 +967,10 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self.assertTrue(expected_dir.is_dir())
         self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
         self.assertIn(str(expected_dir), out)
-        self.assertIn("envs/：pt24", out)
+        self.assertIn("envs/：", out)
+        self.assertNotIn("pt24", out)
+        self.assertFalse((self.shared / "weights").exists())
+        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out)
         self.assertIn("共享盘同池各机互通", out)
         self.assertIn("本次经 h1 执行", out)
 
@@ -974,6 +978,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
             rc_h, out_h = W.project_init("h2", "exp2", who=self.alice)
         self.assertEqual(rc_h, 0, out_h)
+        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_h)
         self.assertTrue((self.shared / "alice_work" / "projects" / "exp2").is_dir())
         self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
 
@@ -985,12 +990,13 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
             rc_a, out_a = W.project_init("pool:a100", "adm_p", who=self.boss)
         self.assertEqual(rc_a, 0, out_a)
+        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_a)
         self.assertTrue((self.shared / "boss" / "projects" / "adm_p").is_dir())
         self.assertIn(f"{self.shared / 'boss'}/projects/adm_p/", out_a)
         self.assertEqual((self.shared / "admin" / "README.md").read_text(), "KEEP_SHARED_README\n")
         self.assertIn("共享盘同池各机互通", out_a)
 
-        # 共享盘根（shared[0]）配齐公共资源目录 envs/weights 后，普通用户与管理员的 project_init 均优先展示公共根目录而非管理员个人 data_root
+        # 有了公共资源后，成员和管理员仍看到同一个根。
         (self.shared / "envs" / "pub-pt26").mkdir(parents=True)
         (self.shared / "weights" / "hf").mkdir(parents=True)
         with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):

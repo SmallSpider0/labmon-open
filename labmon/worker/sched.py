@@ -2508,21 +2508,11 @@ def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, fore
     return k, "%s %s 前跑不完（估 %.0f 分钟 = %s）" % (lab, at, d, why)
 
 
-class SchedMixin:
+class SchedMixin(_C.WorkerHomeMixin):
     ovr: list
 
-    def local_home(self):
-        """当前 worker 是否运行在本机独立盘模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
-        return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
-
     def shared_root(self):
-        """当前主机对任务可见的共享盘根路径（唯一口径，#721/#739）：
-        显式指定 LABMON_SHARED_ROOT（如 Colab 临时 Agent 的 --drive-root）时优先返回，保留本地盘 worker 状态隔离；
-        否则独立本机盘主机返回空串，共享盘主机返回 DATA_ROOT。"""
-        explicit = (os.environ.get("LABMON_SHARED_ROOT") or "").strip()
-        if explicit:
-            return explicit
-        return "" if self.local_home() else _C.DATA_ROOT
+        return _C.task_shared_root(self.local_home())
 
     def local_cards(self):
         """并行清单往上加行能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不加的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不加；
