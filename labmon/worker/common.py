@@ -114,10 +114,10 @@ DISK_STOP_GB = 10.0      # 独立主机本地盘准入停止线（GiB，0 关闭
 DISK_HYST_GB = 2.0       # 磁盘闸门滞回恢复带宽（GiB）：余量回升至 stop+2 且占用降至 quota-2 才自动解除
 
 
-UNACCT_VRAM_MB = 512.0   # 未归因显存差额扣减门槛（MB，#114）：>= 512 MB 才扣进 other["vram"]，过滤驱动/桌面合成器底噪
+UNACCT_VRAM_MB = 512.0   # 未归因显存差额扣减门槛（MB，#114）：>= 512 MB 才计入保守预留，过滤驱动/桌面合成器底噪
 
 
-UNACCT_BUSY_MB = 1536.0  # 外部活跃占卡显存触发门槛（MB，1.5 GiB，#114）：达到即视为外部活跃占卡，默认整卡暂停放新任务
+UNACCT_BUSY_MB = 1536.0  # 外部活跃占卡显存触发门槛（MB，1.5 GiB，#114）：归属可核实时才判外部活跃占卡，默认整卡暂停放新任务
 
 
 UNACCT_CLEAR_MB = 1024.0 # 外部活跃占卡显存滞回解除门槛（MB，1.0 GiB，#114）：降至其下且利用率冷却才解除，防边缘抖动
@@ -702,6 +702,11 @@ def gp_label(g):
                             "PID %s（%s）" % (hp, g.get("comm") or "labmon 之外"))
 
 
+def external_busy(u):
+    """旧状态和推演的紧凑记录只带 busy。新采样中沿用的暂停不能算作新干扰。"""
+    return bool(u and u.get("busy") and u.get("kind", "external") == "external")
+
+
 def intruders(scope, cards, jobs, gp, cpu, me=None, unacct=None, ext_busy=None):
     """独占任务会被谁打扰（scope 为 gpu 看 cards 这几张卡，host 看整台主机），分两类返回：
     labmon 的（别的任务、GPU 保活：会跑完或由 worker 停下，等腾空时值得留卡）与 labmon 之外的（借来的主机上多半是对方，留卡也不会走）。
@@ -723,7 +728,7 @@ def intruders(scope, cards, jobs, gp, cpu, me=None, unacct=None, ext_busy=None):
             else:
                 ours.add(gp_label(g))
     for uu, u in (unacct or {}).items():
-        if u and u.get("busy") and (scope == "host" or uu in on):
+        if external_busy(u) and (scope == "host" or uu in on):
             theirs.add(u.get("why") or "外部（如宿主机）占卡")
             seen_theirs.add(uu)
     for uu in ext_busy or ():

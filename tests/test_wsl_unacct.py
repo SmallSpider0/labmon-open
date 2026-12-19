@@ -26,7 +26,7 @@ for p in (ROOT, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from fixtures import add_account, worker_module  # noqa: E402
+from fixtures import Clock, add_account, running_job, worker_module  # noqa: E402
 from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import collect as C  # noqa: E402
@@ -80,7 +80,8 @@ class UnacctVramPureTest(SmallTest):
         # WDDM 场景：可见进程行显存为 [N/A]（gp 里 mb == 0）时，不把这些进程已占显存误归为外部差额
         gp_na = [{"uuid": "GPU-wsl-0", "hpid": 100, "mb": 0.0, "owner": "job"}]
         r = m.unacct_vram([_gpu(0, 10000.0, util=90)], gp_na, running_cards={"GPU-wsl-0"})
-        self.assertEqual(r, {})
+        self.assertEqual(r["GPU-wsl-0"]["kind"], "unknown")
+        self.assertFalse(r["GPU-wsl-0"]["busy"])
 
     def test_util_trigger_and_hysteresis(self):
         m = self.m
@@ -93,7 +94,8 @@ class UnacctVramPureTest(SmallTest):
 
         # 存在我方在跑任务或可见保活进程时，不因高利用率误触发外部占卡
         r_run = m.unacct_vram([_gpu(0, 200, util=80.0)], [], running_cards={"GPU-wsl-0"})
-        self.assertEqual(r_run, {})
+        self.assertEqual(r_run["GPU-wsl-0"]["kind"], "unknown")
+        self.assertFalse(r_run["GPU-wsl-0"]["busy"])
         r_ka = m.unacct_vram([_gpu(0, 700, util=95.0)], [{"uuid": "GPU-wsl-0", "hpid": 10, "mb": 700.0, "owner": "keepalive"}])
         self.assertEqual(r_ka, {})
 
@@ -135,6 +137,204 @@ class UnacctVramPureTest(SmallTest):
             self.assertTrue(m_wsl.is_wsl())
             osrel.write_text("6.8.0-45-generic\n")
             self.assertFalse(m_wsl.is_wsl())
+
+
+class GpuObservationTest(SmallTest):
+    """合成进程表，保留查卡、进程树归属、采样、独占与状态落盘的真实路径。"""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.m = worker_module(Path(td.name))
+        self.m.time = Clock()
+        self.w = self.m.Worker("wsl-host", standalone=True)
+        Path(self.w.p.status).parent.mkdir(parents=True, exist_ok=True)
+        self.card = "GPU-wsl-0"
+        self.job = running_job("train", "proj-a", key="train", pid=101, gpus=[self.card], ngpu=1,
+                               est={"vram": 8.0, "ram": 1.0, "cpus": 1}, excl="gpu")
+        self.w.running["train"] = self.job
+        self.procs = {101: dict(comm="训练", state="R", ppid=1, pgid=101, sid=101, ticks=0, hpid=101)}
+        self.enterContext(mock.patch.object(self.m.measure, "scan_procs", return_value=self.procs))
+        self.enterContext(mock.patch.dict(os.environ, LABMON_GPUS=self.card + ":11776:24576:34", LABMON_GPU_APPS=""))
+
+    def test_empty_table_never_voids_or_creates_zero_peak(self):
+        w, j = self.w, self.job
+        with mock.patch.object(w, "void_job") as void:
+            for scope in ("gpu", "host"):
+                j["excl"] = scope
+                w.sample([])
+                self.m.time.advance(10)
+                w.sample([])
+                self.assertEqual(j["void_n"], 0)
+            void.assert_not_called()
+        g = w.info["gpus"][0]
+        self.assertEqual((g["unacct_kind"], g["used"], g["unacct_mb"]), ("unknown", 12800, 12800))
+        self.assertFalse(g.get("unacct_busy"))
+        self.assertNotIn("外部", g["unacct_why"])
+        self.assertFalse(w.snapshot({})["unacct"])
+        self.assertFalse(w.other["vram"])
+        self.assertFalse(j["owner_gpu"])
+        self.assertEqual(j["use"]["nproc"], 1)
+        self.assertIsNone(j["use"]["vram"])
+        rec = w.usage_rec(j, "0", None, False)
+        self.assertEqual((rec["with_gpu"], rec["with_host"]), ([], []))
+        for key in ("vram_peak", "vram_card_peak", "gpu_util", "v_tail"):
+            self.assertIsNone(rec[key])
+        self.assertEqual(self.m.peak_rows([rec], "vram_peak"), [])
+        self.assertTrue(self.m.sched.is_hint_src(self.m.estimate([rec], j)["src"]))
+
+    def test_per_card_live_binding_and_partial_visibility(self):
+        os.environ["LABMON_GPUS"] += ",GPU-wsl-1:11776:24576:34"
+        j = self.job
+        j["excl"] = None
+        self.procs[102] = dict(self.procs[101], hpid=102, sid=102, pgid=102)
+        second = dict(j, key="second", pid=102, use={})
+        self.w.running["second"] = second
+        os.environ["LABMON_GPU_APPS"] = "101:4096:" + self.card
+        self.w.sample([])
+        a, b = self.w.info["gpus"]
+        self.assertEqual((a["unacct_kind"], b["unacct_kind"]), ("unknown", "external"))
+        self.assertEqual(self.w.snapshot({})["unacct"], {"GPU-wsl-1"})
+        self.assertIsNone(second["use"]["vram_peak"])
+        for change in ({"hold": True}, {"vrel": 10}, {"pid": 999999}, {"ngpu": 0}):
+            with self.subTest(change=change):
+                self.w.running["second"] = dict(second, **change)
+                self.w.sample([])
+                self.assertEqual(self.w.info["gpus"][0]["unacct_kind"], "external")
+                self.assertEqual(self.w.other["vram"][self.card], 8704)
+
+    def test_one_of_two_gpu_processes_disappears_but_stays_alive(self):
+        self.procs[102] = dict(self.procs[101], hpid=102, ppid=101)
+        os.environ["LABMON_GPU_APPS"] = "101:4096:GPU-wsl-0,102:8704:GPU-wsl-0"
+        self.w.sample([])
+        os.environ["LABMON_GPU_APPS"] = "101:4096:GPU-wsl-0"
+        with mock.patch.object(self.w, "void_job") as void:
+            for _ in range(3):
+                self.w.sample([])
+                self.assertEqual(self.w.info["gpus"][0]["unacct_kind"], "unknown")
+                self.assertIsNone(self.job["use"]["vram"])
+            void.assert_not_called()
+        del self.procs[102]
+        self.w.sample([])
+        self.assertEqual(self.w.info["gpus"][0]["unacct_kind"], "external")
+
+    def test_real_interference_still_voids(self):
+        for apps, kind in (("101:4096:", "external"), ("999999:2048:", "unknown")):
+            with self.subTest(kind=kind), mock.patch.object(self.w, "void_job") as void:
+                self.job["void_n"] = 0
+                os.environ["LABMON_GPU_APPS"] = apps + self.card
+                self.w.sample([])
+                self.assertEqual(self.w.info["gpus"][0]["unacct_kind"], kind)
+                self.assertEqual(self.job["void_n"], 1)
+                self.w.sample([])
+                void.assert_called_once()
+                self.assertEqual(self.w._ext_sample()["v"]["0"], 8704 if kind == "external" else 2048)
+
+    def test_press_records_this_round_and_excludes_unknown(self):
+        w = self.w
+        w.running.clear()
+        w.sample([])
+        self.assertTrue(w.info["gpus"][0]["unacct_busy"])
+        self.assertEqual(w._ext_sample()["v"], {"0": 12800})
+        w.running["train"] = self.job
+        for _ in range(self.m.common.EXT_REG_MIN_N):
+            self.m.time.advance(self.m.common.PRESS_EVERY + 1)
+            w.sample([])
+        for row in w.prows:
+            self.assertNotIn("v", row["ext"])
+            self.assertNotIn("b", row["ext"])
+        profile = self.m.ext_profile(w.prows, self.m.time.time())
+        self.assertNotIn("v", profile)
+        self.assertNotIn("b", profile)
+
+    def test_observation_loss_cancels_release_and_keeps_valid_peak(self):
+        w, j = self.w, self.job
+        j["excl"] = None
+        os.environ["LABMON_GPU_APPS"] = "101:12800:" + self.card
+        w.sample([])
+        u = j["use"]
+        self.assertEqual(u["vram_peak"], 12800)
+        for apps in ("", "101:[N/A]:" + self.card):
+            os.environ["LABMON_GPU_APPS"] = apps
+            w.sample([])
+            self.assertIsNone(u.get("v_off"))
+            self.assertIsNone(u["vram"])
+            self.assertEqual((u["vram_peak"], u["vram_card_peak"]), (12800, 12800))
+            u["v_off"] = j["vrel"] = time.time() - 600
+            w.sample([])
+            self.assertIsNone(j["vrel"])
+            self.assertIsNone(u.get("v_off"))
+            self.assertGreaterEqual(w.acct(j)["vram"][self.card], 8192)
+
+    def test_guest_guard_still_reserves_unknown_without_history(self):
+        w = self.w
+        self.job["excl"] = None
+        w.ovr = [{"kind": "guest", "target": "wsl-host", "keep": {"vram": 4, "ram": 1, "cpu": 1}}]
+        w.sample([])
+        snap = w.snapshot({})
+        self.assertEqual(snap["cards"][0]["other"], 12800)
+        self.assertLessEqual(snap["cards"][0]["free"], 11776)
+        self.assertIn(self.card, snap["owner"])
+        self.assertFalse(w.other["vram"])
+        self.assertNotIn("b", w._ext_sample())
+        self.assertNotIn("v", w._ext_sample())
+
+    def test_failed_query_keeps_pause_without_reusing_interference(self):
+        w, j = self.w, self.job
+        w.running.clear()
+        w.sample([])
+        w.running["train"] = j
+        j["use"].update(v_last=1, v_off=2, vram_peak=4096)
+        with mock.patch.object(self.m.measure, "gpu_procs", return_value=([(999999, 12800, self.card)], False)), mock.patch.object(w, "void_job") as void:
+            w.sample([])
+            w.sample([])
+            void.assert_not_called()
+        self.assertIn(self.card, w.snapshot({})["unacct"])
+        self.assertEqual(w.info["gpus"][0]["unacct_kind"], "unavailable")
+        self.assertFalse(w.other["vram"])
+        self.assertFalse(j["use"]["with_gpu"])
+        self.assertIsNone(j["use"].get("v_off"))
+        self.assertNotIn("b", w._ext_sample())
+        self.assertNotIn("v", w._ext_sample())
+        w.sample([])
+        self.assertEqual(w.info["gpus"][0]["unacct_kind"], "unknown")
+        self.assertFalse(w.snapshot({})["unacct"])
+
+    def test_only_confirmed_exit_can_start_off_timer(self):
+        w, j = self.w, self.job
+        j["excl"] = None
+        self.procs[102] = dict(self.procs[101], hpid=102, ppid=101)
+        os.environ["LABMON_GPU_APPS"] = "102:12800:" + self.card
+        w.sample([])
+        os.environ.update(LABMON_GPU_APPS="", LABMON_GPUS=self.card + ":24576:24576:0")
+        w.sample([])
+        self.assertIsNone(j["use"].get("v_off"))
+        os.environ["LABMON_GPU_APPS"] = "102:12800:" + self.card
+        w.sample([])
+        os.environ["LABMON_GPU_APPS"] = ""
+        del self.procs[102]
+        w.sample([])
+        off = j["use"]["v_off"]
+        w.sample([])
+        self.assertEqual(j["use"]["v_off"], off)
+        os.environ["LABMON_GPUS"] = self.card + ":11776:24576:34"
+        w.sample([])
+        self.assertIsNone(j["use"].get("v_off"))
+
+    def test_maintenance_rejects_unverified_card_after_task_exit(self):
+        from labmon import fleetboot, hostmaint
+        w = self.w
+        w.sample([])
+        w.running.clear()
+        w.write_status([], {}, {}, self.m.POLICY, {}, time.time())
+        st = json.loads(Path(w.p.status).read_text())
+        self.assertFalse(st["room"]["unacct"])
+        self.assertNotIn(self.card, self.m.fit_snapshot(st)["unacct_info"])
+        host = {"id": "wsl-host", "status": st}
+        self.assertEqual(fleetboot.worker_probe_state(host, maintenance=True)[0], "unknown")
+        obs = hostmaint.observe(host, {}, st["t"])
+        self.assertTrue(obs["fresh"])
+        self.assertFalse(obs["clear"])
 
 
 class Wsl2SchedulingE2ETest(SmallTest):
@@ -380,7 +580,7 @@ class Wsl2SchedulingE2ETest(SmallTest):
                     w.sample([])
                     w.sample([])
                     self.assertFalse(w.info["gpus"][0].get("unacct_busy"))
-                    self.assertEqual(w.other["unacct"], {})
+                    self.assertEqual(w.info["gpus"][0]["unacct_kind"], "unavailable")
                     self.assertFalse(ex_j.get("void_n"))
                     vj.assert_not_called()
 
