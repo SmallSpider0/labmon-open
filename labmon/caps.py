@@ -1118,6 +1118,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "经看板或 CLI 部署、重启、停止或按 tag 限流 worker",
         _check_worker_ctrl,
     ),
+    "worker_alert": FeatureSpec(
+        "worker 持续异常推送",
+        "状态停滞、退出、自动拉起失败或状态文件损坏时通知管理员或机主",
+        lambda c, rt: (False, "仅监控常驻主机的 worker") if c.source == "ephemeral" else _need_worker(c, "未运行 worker"),
+    ),
     "compute_scope": FeatureSpec(
         "项目可用算力范围管控",
         "在项目「可用算力」中勾选或排除目标主机",

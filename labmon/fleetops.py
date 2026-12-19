@@ -56,7 +56,7 @@ from .config import active_hosts, fmt_time, parse_time
 from .health import lease_end
 from .records import log_events
 from .service import log, notify
-from .state import load_json, save_json, snapshot, write_atomic
+from .state import cached_json, load_json, save_json, snapshot, write_atomic
 from .users import person_of
 from .util import now as board_now
 from .worker import osutil as _WOS
@@ -488,7 +488,7 @@ def host_op_grace(hid: str, *, fid: str | None = None, now: float | None = None,
                             }
 
     if allow_archived and not skip_archived:
-        archived = load_json(F.state_file("op_grace.json"), {})
+        archived = cached_json(F.state_file("op_grace.json"), {})
         if isinstance(archived, dict):
             for c in cands:
                 g = archived.get(c)

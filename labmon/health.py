@@ -1,13 +1,14 @@
-"""连通状态与租期的判定，看板主机（overview.health）、组内服务器（fleet.record）与项目页（collect.build）共用：
+"""持续异常推送（alert_step）、连通状态与租期的判定，看板主机（overview.health）、组内服务器（fleet.record）与项目页（collect.build）共用：
 掉线与恢复（link_step）、按主机能力生成掉线原因与事件正文（host_down_why、host_down_event_msg）、
 换了新容器（container_step）、租期到期时刻与提醒档（lease_end、lease_due）。
 每台的连通状态 hs 由调用方存：fails（连续连不上几次）、since（第一次连不上的时刻）、down（掉线原因，None 为没掉线）。
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
-from .config import fmt_time, parse_time
+from .config import fmt_dur, fmt_time, parse_time, relaunch_state, worker_on
 
 if TYPE_CHECKING:
     from .caps import HostCaps
@@ -15,6 +16,153 @@ if TYPE_CHECKING:
 DOWN_S = 150                   # 连不上持续这么久（约 3 轮采集）才算掉线，网络抖一下不报
 LEASE_WARN_H = (24, 6)         # 租期到期前这么多小时各提醒一次
 LEASE_DEADLINE_MARGIN_S = 15 * 60  # 外租短租主机到期前安全缓冲（秒，缺省 15 分钟），自动下发给 worker 作为 deadline 准入保护
+
+
+@dataclass(frozen=True)
+class AlertEvent:
+    phase: Literal["first", "escalate", "recover"]
+    since: float
+    recipients: tuple[str, ...] = ()
+
+
+def alert_step(s: dict, bad: bool | None, t: float, *, first_s: float = 0, min_hits: int = 1,
+               escalate_s: float | None = None, failures: int = 0, escalate_hits: int | None = None,
+               since: float | None = None) -> AlertEvent | None:
+    """每个对象、异常各存一份 JSON。True 命中，False 健康，None 未核实，打断连续采样但不解除已报异常。
+    since 可传已知异常起点（统一换到看板时钟）。failures 只计实际操作失败，不能拿轮询次数代替。
+    level 记已触发档位；发送成功后调用方将实际收件人并入 sent。恢复后半小时内复发只报更高档位。
+    """
+    if bad is not True:
+        if "since" not in s:
+            return None
+        s["hits"] = 0
+        s["good"] = s.get("good", 0) + 1 if bad is False else 0
+        if s.get("level") and s["good"] < 2:
+            return None
+        sent = tuple(s.get("sent", ()))
+        start = s.pop("since")
+        if sent:
+            level = s["level"]
+            s.clear()
+            s.update(recovered=t, previous=level)
+            return AlertEvent("recover", start, sent)
+        for k in ("level", "good", "hits", "merged", "sent"):
+            s.pop(k, None)
+        return None
+
+    if "since" not in s:
+        s["since"] = t
+        if "recovered" in s and t - s["recovered"] < 1800:
+            s["merged"] = s["previous"]
+    s["good"] = 0
+    s["hits"] = s.get("hits", 0) + 1
+    # 已知起点可能被新样本修正。触发后保留原起点匹配异步回执，按本轮实际时长判升级。
+    if since is not None and not s.get("level"):
+        s["since"] = since
+    duration = t - (s["since"] if since is None else since)
+    if duration < first_s or s["hits"] < min_hits:
+        return None
+    urgent = ((escalate_s is not None and duration >= escalate_s)
+              or (escalate_hits is not None and failures >= escalate_hits))
+    level = 2 if urgent else 1
+    if level <= max(s.get("level", 0), s.get("merged", 0)):
+        return None
+    s["level"] = level
+    return AlertEvent("escalate" if urgent else "first", s["since"])
+
+
+_WORKER_RULES = {
+    "slow": ("worker 状态停滞", dict(first_s=900, min_hits=2, escalate_s=3600)),
+    "missing": ("worker 不在", dict(first_s=600, escalate_s=3600)),
+    "relaunch": ("worker 自动拉起失败", dict(escalate_hits=2)),
+    "broken": ("worker 状态文件异常", dict(first_s=300, min_hits=3, escalate_s=1800)),
+}
+
+
+def worker_alerts(w: dict, e: dict, t: float, rec: dict, *, paused: bool) -> list[tuple[str, AlertEvent, str]]:
+    """只消费快照与最近一次拉起结果。异常之间不能互证恢复，只有新鲜状态能解除告警。"""
+    st = e.get("status") or {}
+    running = worker_on(e)
+    can_relaunch = relaunch_state(e)["can_relaunch"]
+    healthy = bool(e.get("worker_up") and st and not e.get("status_error") and e.get("worker_alive") is not False)
+    # Agent 可能连续读到同一份缓存。进程探活需两次采样，恢复还需两次状态更新。
+    if not paused and e.get("clock") and w.get("clock") == e["clock"]:
+        return []
+    w["clock"] = e.get("clock") if not paused else None
+    if healthy and not paused:
+        if w.get("updated") == st["t"]:
+            return []
+        w["updated"] = st["t"]
+    else:
+        w.pop("updated", None)
+    if not paused and (running or st or e.get("status_error")):
+        w["deployed"] = True
+    if not paused and running and not e.get("status_error"):
+        w["seen"] = True
+
+    # 同一个拉起结果在冷却期间会读到多次。正常采集、拉起成功均中断连续失败。
+    if not paused and rec and rec["t"] != w.get("attempt"):
+        w["attempt"] = rec["t"]
+        if rec["rc"] and can_relaunch:
+            w["failures"] = w.get("failures", 0) + 1
+            w["rc"] = rec["rc"]
+        else:
+            w["failures"] = 0
+        if not rec["rc"]:
+            w["deployed"] = True
+    if not paused and (healthy or not e.get("auto")):
+        w["failures"] = 0
+    down = bool(not running and not e.get("status_error") and (w.get("seen") or (can_relaunch and w.get("deployed"))))
+    hits = {"slow": bool(e.get("worker_slow")), "broken": bool(e.get("status_error")),
+            "missing": down, "relaunch": down and can_relaunch and bool(w.get("failures"))}
+    out = []
+    for kind, (_, rule) in _WORKER_RULES.items():
+        bad = None
+        if not paused and (hits[kind] or healthy):
+            bad = hits[kind]
+        if bad is not True and kind not in w:
+            continue
+        s = w.setdefault(kind, {})
+        since = None
+        if kind == "slow" and st and "age" in e:
+            since = t - e["age"]
+        elif kind == "relaunch" and rec and "since" not in s:
+            since = min(t, rec["t"])
+        ev = alert_step(s, bad, t, since=since, failures=w.get("failures", 0), **rule)
+        if ev:
+            out.append((kind, ev, _worker_detail(kind, ev, e, w, t)))
+    return out
+
+
+def _worker_detail(kind: str, ev: AlertEvent, e: dict, w: dict, t: float) -> str:
+    elapsed = fmt_dur(t - ev.since)
+    if ev.phase == "recover":
+        return f"持续 {elapsed}"
+    if kind == "slow":
+        age = fmt_dur(e.get("age", t - ev.since))
+        return f"已 {age} 未更新状态"
+    if kind == "relaunch":
+        return f"连续失败 {w['failures']} 次，退出码 {w['rc']}"
+    if kind == "broken":
+        return f"已 {elapsed} 无法读取状态"
+    return f"已 {elapsed} 无有效状态"
+
+
+def worker_summary(kind: str, phase: str, details: list[tuple[str, str]]) -> str:
+    """仅合并同收件人、同阶段的主机，处置建议只写一次。"""
+    title = _WORKER_RULES[kind][0]
+    suffix = {"first": "", "escalate": "升级", "recover": "已恢复"}[phase]
+    count = f"（{len(details)} 台）" if len(details) > 1 else ""
+    by_detail: dict[str, list[str]] = {}
+    for hid, line in details[:5]:
+        by_detail.setdefault(line, []).append(hid)
+    lines = "；".join(f"{'、'.join(ids)} {line}" for line, ids in by_detail.items())
+    if len(details) > 5:
+        lines += f"；另有 {len(details) - 5} 台"
+    if phase != "recover":
+        lines += {"slow": "，进程仍在，看板未自动替换，请检查 worker.log",
+                  "missing": "，请检查 worker", "broken": "，请检查 status.json"}.get(kind, "")
+    return f"{title}{suffix}{count}：{lines}"
 
 
 class LinkState(TypedDict, total=False):

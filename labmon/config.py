@@ -802,7 +802,7 @@ def maintenance_rows() -> dict:
     return data["hosts"]
 
 
-def maintenance_hosts(*, draining: bool = False, renewal: bool = False) -> set[str]:
+def maintenance_hosts(*, draining: bool = False, renewal: bool = False, hosts: list[dict] | None = None) -> set[str]:
     """生命周期互斥与池内错峰共用。异机接管时保留 worker 的维护锁。"""
     from .state import snapshot
     from .worker.common import maintenance_override
@@ -811,7 +811,8 @@ def maintenance_hosts(*, draining: bool = False, renewal: bool = False) -> set[s
     include_plans = not (draining or renewal)
     out = {hid for hid, e in rows.items() if e.get("id") and (
         include_plans or e["state"] != "scheduled" or (renewal and e["window_start"] <= e["created_at"]))}
-    for h in snapshot().get("hosts") or []:
+    observed = hosts if hosts is not None else (snapshot().get("hosts") or [])
+    for h in observed:
         if any(maintenance_override(o) and (include_plans or o.get("kind") == "drain")
                for o in (h.get("status") or {}).get("overrides") or []):
             out.add(h["id"])
