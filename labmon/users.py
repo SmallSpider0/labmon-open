@@ -3,7 +3,7 @@
 文件：状态根目录下的 users.json（权限 600）。口令只存 PBKDF2 哈希，设置码、会话与令牌只存 SHA-256，原文不落盘、不打印、不进日志：
     {"users": {名字: {"role": "admin"|"user", "pw": "pbkdf2_sha256$轮数$盐$哈希" 或 null（还没设、被重置了）,
                       "setup": {"h": 设置码的 SHA-256, "until": epoch 秒} 或 null, "fails": 连着输错几次, "lock": 锁到何时,
-                      "t": 建于, "by": 谁建的, "fleet_person": 绑着的组内人员名 或 null（暂不关联；#19 起每个账号都有这个键，people_of）}},
+                      "uid": 账号代次, "t": 建于, "by": 谁建的, "fleet_person": 绑着的组内人员名 或 null（暂不关联；#19 起每个账号都有这个键，people_of）}},
      "sessions": {SHA-256: {"user", "t", "seen", "until", "entry", "ua"}},
      "tokens":   {SHA-256: {"user", "name", "scopes", "t", "seen", "until"（admin 令牌默认 1 小时，内网显式 never_expire 为 null，其余 null）}}}
 读改写整段互斥（_edit：进程内锁 + 旁边 users.lock 上的 flock；看板服务与命令行 labmon user 会同时改）；读按 inode、修改时刻、大小缓存（_read），
@@ -258,6 +258,18 @@ def account(name: str | None) -> dict | None:
     users = _read()["users"]
     k = _key(users, name) if name else None
     return {"name": k, "role": users[k].get("role")} if k else None
+
+
+def account_uid(name: str) -> str:
+    """仅在管理员确认目录时为旧账号补代次。调用方持有 HOSTS_LOCK，直到绑定写回。"""
+    users = _read()["users"]
+    key = _key(users, name)
+    if not key:
+        raise ValueError("请指定已有账号")
+    if uid := users[key].get("uid"):
+        return uid
+    with _edit() as data:
+        return data["users"][key].setdefault("uid", secrets.token_hex(16))
 
 
 def normalize_google_email(value: object) -> str | None:
@@ -1018,7 +1030,7 @@ def residual_references(name: str) -> list[str]:
     """只查落盘的显式引用。不能用按现有账号筛过的授权名单，也不能触发 Colab 迁移。"""
     from . import config as C
     low = name.strip().lower()
-    refs: list[str] = []
+    refs = DK.member_references(low)
     path = C.hosts_file()
     data = C._read_toml(path) if path.exists() else {}
     labels = {"owner": "机主", "users": "授权", "members": "成员", "member_weights": "权重"}
@@ -1075,7 +1087,8 @@ def add(name: str, role: str, by: str, t: float | None = None, *, person: str, s
         except ConfigError as e:
             raise Denied(409, str(e)) from e
         code, st = _new_code(t)
-        d["users"][name] = {"role": role, "pw": None, "setup": st, "t": round(t), "by": by, "fleet_person": person, "ssh_setup": ssh_setup}
+        d["users"][name] = {"role": role, "pw": None, "setup": st, "t": round(t), "uid": secrets.token_hex(16),
+                            "by": by, "fleet_person": person, "ssh_setup": ssh_setup}
     _wake_member_hosts(name)
     _log(f"{by} 加了账号 {name}（{ROLES[role]}），关联组内人员 {person}，连服务器 SSH：{'要（需配固定私钥）' if ssh_setup else '不要（已配好）'}，设置码 24 小时内有效")
     return code

@@ -1,11 +1,15 @@
-"""服务端存储域。只解析配置和快照，不读本机文件，也不探测远端挂载。"""
+"""服务端存储域。解析配置、快照与成员目录绑定，不读本机文件，也不探测远端挂载。"""
 from __future__ import annotations
 
-from typing import Any, Mapping, TypedDict
+import re
+import unicodedata
+from typing import Any, Callable, Literal, Mapping, NamedTuple, TypedDict
 
 from .worker.pure import POOL_ID_RE, is_abs_path, matching_mount, norm_path, sensitive_root_reason
 
 DEFAULT_WORKER_HOME_DIR = "labmon"
+PUBLIC_RES_DIRS = ("envs", "datasets", "weights")
+_RESERVED = {*PUBLIC_RES_DIRS, DEFAULT_WORKER_HOME_DIR, "users", "projects", "archive"}
 _DOMAIN_PATHS = ("data_root", "worker_home", "shared")
 
 
@@ -104,13 +108,17 @@ def _directory(raw: object, field: str) -> str:
     return path
 
 
+def _check_domain_id(key: str) -> None:
+    if not isinstance(key, str) or not POOL_ID_RE.fullmatch(key):
+        raise ValueError("存储域 ID 须以字母开头，只含字母、数字、下划线或短横线，最多 32 位")
+
+
 def _domains(raw: object) -> dict[str, dict]:
     if not isinstance(raw, dict):
         raise ValueError("存储域要写成 [storage.<id>] 表")
     domains = {}
     for key, row in raw.items():
-        if not isinstance(key, str) or not POOL_ID_RE.fullmatch(key):
-            raise ValueError("存储域 ID 须以字母开头，只含字母、数字、下划线或短横线，最多 32 位")
+        _check_domain_id(key)
         name = f"[storage.{key}]"
         if not isinstance(row, dict) or "root" not in row:
             raise ValueError(f"{name} 必须填写 root")
@@ -175,3 +183,138 @@ def normalize(data: dict) -> dict:
                 if len(ids - {None}) > 1:
                     raise ValueError(f"[pools.{pid}] 中的主机必须引用同一个主存储域 storage")
     return {**data, "storage": domains, "hosts": resolved}
+
+
+class MemberDirs(NamedTuple):
+    """新建首选、已确认可访问的目录和首选来源。只有显式绑定能给出访问集合。"""
+    primary: str
+    allowed: tuple[str, ...]
+    source: Literal["bound", "discovered", "new"]
+
+
+def member_domain(host_or_domain: str | Mapping[str, Any]) -> str:
+    key = host_or_domain if isinstance(host_or_domain, str) else storage_domain_id(host_or_domain)
+    if not key:
+        raise ValueError("请指定有效的主存储域")
+    _check_domain_id(key)
+    return key
+
+
+def _dir_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name.casefold())
+
+
+def _check_name(name: object, reserved: set[str]) -> str:
+    if (not isinstance(name, str) or not name or name != name.strip() or name.startswith(".")
+            or name.endswith(".") or ".." in name or re.search(r'[\x00-\x1f\x7f<>:"/\\|?*]', name)):
+        raise ValueError("个人目录须为非隐藏的一级目录名，不能有首尾空白、路径分隔符、连续两点或非法字符")
+    stem = name.partition(".")[0].rstrip().upper()
+    if (re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", stem)
+            or _dir_key(name) in _RESERVED or _dir_key(name) in reserved):
+        raise ValueError(f"个人目录 {name} 与保留目录或设备名冲突")
+    return name
+
+
+def _table(data: dict, key: str) -> dict:
+    table = data.get(key, {})
+    if not isinstance(table, dict):
+        raise ValueError(f"owners.json 中的 {key} 须为对象，请管理员检查存储域绑定")
+    return table
+
+
+def _members(data: dict, domain: str) -> dict:
+    return _table(_table(_table(data, "storage"), domain), "members")
+
+
+def member_references(data: dict, account: str) -> list[str]:
+    """删号和移除域配置后仍须能查到原记录，不能按当前账号或主机过滤。"""
+    refs = []
+    for domain in _table(data, "storage"):
+        for name, row in _members(data, domain).items():
+            if name.strip().lower() == account.strip().lower():
+                aliases = row.get("aliases") if isinstance(row, dict) else None
+                dirs = [row.get("primary")] if isinstance(row, dict) else []
+                if isinstance(aliases, list):
+                    dirs.extend(aliases)
+                label = "、".join(d for d in dirs if isinstance(d, str) and d)
+                refs.append(f"存储域 {domain}（{label or '绑定异常'}，请先解绑或迁移）")
+    return refs
+
+
+class _Binding(NamedTuple):
+    uid: str | None
+    dirs: tuple[str, ...]
+
+    def matches(self, user: dict) -> bool:
+        return isinstance(self.uid, str) and bool(self.uid) and self.uid == user.get("uid")
+
+
+def _checked_members(data: dict, domain: str, reserved: set[str]) -> dict[str, _Binding]:
+    """读写共用校验。已删账号、代次过期的目录也保留占位，直到管理员明确解绑。"""
+    result: dict[str, _Binding] = {}
+    occupied: set[str] = set()
+    for account, row in _members(data, domain).items():
+        key = account.strip().lower()
+        if not key or key in result or not isinstance(row, dict) or not isinstance(row.get("aliases", []), list):
+            raise ValueError(f"存储域 {domain} 的成员绑定重复或格式错误，请管理员重新确认")
+        dirs = tuple(_check_name(d, reserved) for d in (row.get("primary"), *row.get("aliases", [])))
+        for name in dirs:
+            folded = _dir_key(name)
+            if folded in occupied:
+                raise ValueError(f"存储域 {domain} 的个人目录 {name} 重复，请管理员重新确认")
+            occupied.add(folded)
+        result[key] = _Binding(row.get("uid"), dirs)
+    return result
+
+
+def update_member_dirs(data: dict, domain: str, account: str, uid: str | None,
+                       primary: str | None, aliases: list[str], reserved: set[str]) -> None:
+    """在持锁的原始记录上整组替换。允许为已删账号和已移除的存储域解绑。"""
+    key = account.strip().lower()
+    members = _members(data, domain)
+    matches = [name for name in members if name.strip().lower() == key]
+    if primary is None and (aliases or not matches):
+        raise ValueError("解绑须指定已有的成员绑定，不能同时填写别名")
+    if not isinstance(aliases, list) or (primary is not None and not uid):
+        raise ValueError("请指定有效账号，历史别名须为列表")
+    for name in matches:
+        del members[name]
+    if primary is None:
+        return
+    members[key] = {"primary": primary, "aliases": aliases, "uid": uid}
+    data.setdefault("storage", {}).setdefault(domain, {})["members"] = members
+    _checked_members(data, domain, reserved)
+
+
+def member_owners(data: dict, domain: str, users: dict, people: dict, reserved: set[str]) -> dict[str, str]:
+    """已确认的个人目录按本代账号关联的人员分组，缺人员绑定时保留账号名。"""
+    checked = _checked_members(data, domain, reserved)
+    owners = {}
+    for name, user in users.items():
+        binding = checked.get(name.lower())
+        if binding and binding.matches(user):
+            for directory in binding.dirs:
+                owners[directory] = people[name][0] or name
+    return owners
+
+
+def resolve_member_dirs(account: str, host_or_domain: str | Mapping[str, Any], *, data: dict,
+                        user: dict, reserved: set[str], discover: Callable[[], Mapping[str, str]]) -> MemberDirs:
+    """有绑定只认本代。无绑定时按同盘目录推导唯一候选，冲突时禁止回退。"""
+    domain = member_domain(host_or_domain)
+    key = account.strip().lower()
+    members = _checked_members(data, domain, reserved)
+    if binding := members.get(key):
+        if binding.matches(user):
+            return MemberDirs(binding.dirs[0], binding.dirs, "bound")
+        raise ValueError(f"存储域 {domain} 的账号身份代次不匹配，请管理员重新确认绑定")
+    relations = discover()
+    candidates = [name for name, kind in relations.items() if kind == "self"]
+    if len(candidates) > 1:
+        raise ValueError(f"存储域 {domain} 有多个候选目录，请管理员显式绑定")
+    primary = _check_name(candidates[0] if candidates else key, reserved)
+    occupied = {_dir_key(d) for row in members.values() for d in row.dirs}
+    occupied.update(_dir_key(name) for name, kind in relations.items() if kind != "self")
+    if _dir_key(primary) in occupied:
+        raise ValueError(f"存储域 {domain} 的候选目录已被占用，请管理员确认绑定")
+    return MemberDirs(primary, (), "discovered" if candidates else "new")

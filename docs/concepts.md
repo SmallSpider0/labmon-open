@@ -251,8 +251,11 @@
 | 239 | Colab 物理租约、任务槽位与多项目授权 | `colab_pool.model.card_slots` / `slot_items` / `remove_cleaned_slot` / `project_vm_identity`、`labmon_agent.project_work_dir`、`colab_pool.leases.append_slot_in_tx` / `guard._vm_stopping` / `_bound_vm_slots` / `slot_projects` / `verified_slot_projects`、`overview._host_allowed_projects`、`leases.reconcile_reset_ack`、`attempts.start_excluded` / `settle_unstarted` / `_record_attempt_finish_in_tx`、`billing.physical_occupancy` / `record_compute_end`、`Worker._queue_attempt_id` / `worker.queue.launch_intent`、`EphemeralAgent._stop_vm_groups` / `_wait_slot_delivery` / `_flush_pending_tails` |
 | 240 | 主机维护、独立排空目标与 Windows 票据 | `hostmaint.schedule / begin / tick / step / cancel / finish / reset_breaker / view`、`config.maintenance_hosts`、`hostmaint.override_target`、`worker.common.maintenance_override`、`workerctl.override_each`、`winmaint`、`tools/win/labmon-win-maint.ps1`；页面 `hostMaintState` / `hostMaintBadge` / `hostMaintBanner`（common.js）、`canHostMaint` / `hostMaintNeed` / `hostMaintSec` / `hostMaintAct`（overview_js/fleet.js） |
 | 241 | PR 自动请审与进度监听 | `tools/codex_auto_review.py` 的 `is_review_request` / `is_codex_bot_login` / `parse_codex_review_state`、`tools/pr_watch.py` 的 `evaluate_pr` |
+| 242 | 按存储域绑定成员目录与账号代次 | `storage.resolve_member_dirs`、`storage.update_member_dirs`、`storage._checked_members`、`storage.member_owners`、`disk.member_dirs` / `set_member_dirs` / `settings`、`users.account_uid`、`users.residual_references` |
 
 ## 现有的兼容代码
+
+- 存量账号缺 `uid` 时仅在首次确认目录时补写。所有在用账号及可恢复备份均含代次后可删补写分支。旧计量键 `dirs` / `quotas` 按原名读写，旧文件和备份均已迁到 `owners` / `limits` 后可删键名兼容。
 
 - 旧版 `.sync_state.json` 的错误缺少 `err_retryable` 或 `ckpt_err_retryable` 时按不可重试处理。旧实例全部退出后可删缺字段兼容。
 
@@ -348,7 +351,7 @@
 48. **项目暂时没实验（空闲告警）**：队列无待跑且无在跑时标 `empty`，项目整体空闲记 `no_work_since`、压制无关主机提示，并按 `NO_WORK_WAKE_S` 给会话发 `no_work:`；若项目曾挂过 `wait`、此刻无活跃 `wait` 且会话尚未领走，则立即升级为 `to="both"` 提醒项目主人防止跑完漏收。
 49. **配置文件安全写回与主机清单锁**：修改 `hosts.toml` 与 `monitor.toml` 均只改目标行、整套校验通过后原子落盘；所有主机清单改写经 `_hosts_edit` 持线程 `RLock` + 跨进程 `hosts.lock`。
 50. **占位任务判定**：任务名按词边界匹配 `hold` / `pause`（`worker.pure.is_hold`），worker、看板与前端只认同一口径，项目不可另配。
-51. **账号与组内人员绑定、主机使用人与人员名册**：账号与组内人员仅认账号库显式 `fleet_person` 绑定（不按同名猜），人员反查经 `person_account` 按 `casefold()` 匹配，冲突时不选。账号名单经 `resolve_accounts` 统一解析，等待队列由 `users._filter_queue_member` 区分账号和人员。`users.add` 与 `users.remove` 经 `_edit_account_resources` 依次锁主机配置、项目登记、账号。建号前由 `users.residual_references` 只读核查主机、共有池、项目（含归档）及 Colab 池显式引用。删号清理个人主机、授权、权重、项目归属及本进程的会话推送预占。主机与池共用 `config._table_path` / `_blocks` 定位表头，`_remove_account_refs` / `_check_removed` 清除并复核指定账号。人员名册与历史用量按登记人员统计，无主兜底走 `fleet.legacy_person`。
+51. **账号与组内人员绑定、主机使用人与人员名册**：账号与组内人员仅认账号库显式 `fleet_person` 绑定（不按同名猜），人员反查经 `person_account` 按 `casefold()` 匹配，冲突时不选。账号名单经 `resolve_accounts` 统一解析，等待队列由 `users._filter_queue_member` 区分账号和人员。`users.add` 与 `users.remove` 经 `_edit_account_resources` 依次锁主机配置、项目登记、账号。建号前由 `users.residual_references` 只读核查主机、共有池、项目（含归档）、存储域成员目录及 Colab 池显式引用。删号清理个人主机、授权、权重、项目归属及本进程的会话推送预占。主机与池共用 `config._table_path` / `_blocks` 定位表头，`_remove_account_refs` / `_check_removed` 清除并复核指定账号。人员名册与历史用量按登记人员统计，无主兜底走 `fleet.legacy_person`。
 52. **组内服务器状态文件与借用状态**：`fleet.state_file` 定位状态目录 JSON；借用中服务器由 `fleet.borrowed`/`borrower` 标识，用量归入借用人。
 53. **共有型算力池（多池配置、成员权重、退池与孤儿池收尾、视图）**：`[pools.<id>]` 强校验同 `worker_home`、单机单池互斥，禁止本机/独立/借用/出站 Agent 机入池；默认 `exclusive = true`。池清单统一登记在 `hosts/<池>/shared`，由池成员按人公平份额逐行认领（见第 202 条）；`pool.promote_fleet_server`/`demote_fleet_server` 支持管理员在池抽屉将在线组内机一键升格/撤回；退池与孤儿池收尾目标统一经 `queuectl.resolve_pool_target` / `expand_override_hosts` 解析；视图按角色投影（普通池成员仅见本池聚合与匿名化成员实时用量、剥离 `members`）。总览快捷条和池卡顶栏共用 `sched.js` 的 `poolLoadSignal` 判定即时负载、`poolLoadBadge` 生成色点、短态与提示，只读池摘要。顶栏占卡率由 `Worker.util_window` 合并 `allocated_cards` 分配卡、非保活进程所在卡和本轮 `unacct_vram` 判定忙碌的卡，每次采样每卡只记 0 或 100；`overview._card_day` 对有效 10 分钟均值取平均，覆盖按首末有效点之差，`_pool_util_24h` 与算力共用筛卡规则。按人历史用量另按份额分摊，由 `_sweep_gpu_segments` 统一处理单卡与整机封顶，`_round_usage_buckets` 复用实时份额的 `_alloc_rounded_gpus` 分配每桶十分之一卡。详见[组内服务器文档](fleet.md#算力池)。
 54. **旧借用池配置残留校验**：`hosts.toml` 残留已移除字段（`lend`、`lend_hours`、`borrow_pool`）时由 `config.check_legacy_pool` 直接拒绝并提示清理。
@@ -542,3 +545,4 @@
 
 240. **主机维护**。配置统一在 `config.host_defaults` 校验。静态能力由 `caps.supports` 判断，Windows 启动探针字段由 `worker.common.win_maint_proof` 统一校验，本机绑定和执行器心跳由 `winmaint.ready` 核实。交易在 `overview/hostmaint.json` 绑定 `lease.ident()`，由 `hostmaint._foreign` 和 `winmaint.conflicts` 核对归属与执行证据。排空复用 `fleetboot.worker_probe_state`、`worker.pure.unacct_busy_cards` 和 `fleetops.pool_draining_hosts`。续租互斥用 `config.maintenance_hosts(renewal=True)`。出票由 `winmaint.submit` 复核主租约后登记票号，停服由 `winmaint.request_stop` 按票号核实受理。详见[维护接口](api.md#主机维护)和[调度](scheduler.md#维护预约与排空)。
 241. **PR 自动请审与进度监听**。自动请审去重和只读监听共用机器人身份与审查状态解析。只认当前提交的完整 SHA 或至少 7 位的前缀，正文中以最后一条匹配状态为准。见[请审流程](dev-workflow.md#完整审查清单与兜底审查流程)。
+242. **按存储域绑定成员目录与账号代次**。由 `disk.member_dirs` 装配账号、配置和同盘快照，`storage.resolve_member_dirs` 区分新建首选与已确认访问集合。仅账号 UID 匹配的主目录和别名进入集合，旧代次占位并阻止回退。计量只按域补齐归属，不能反推授权。删号保留绑定，`users.residual_references` 经 `disk.member_references` 检查所有域。见[维护契约](deploy.md#成员目录绑定)。
