@@ -491,11 +491,13 @@ class _DomainInfo(NamedTuple):
     root: str
     reserved: set[str]
     single: bool
+    scanners: set[str]
 
 
 def _domain_info(domain: str) -> _DomainInfo:
     from . import config as C
-    domains = C._read_toml(hosts_file()).get("storage", {})
+    cfg = C._read_toml(hosts_file())
+    domains = cfg.get("storage", {})
     row = domains.get(domain)
     if not row:
         raise ValueError(f"未定义的存储域 {domain}")
@@ -503,7 +505,9 @@ def _domain_info(domain: str) -> _DomainInfo:
     reserved = _worker_home_dirs(root)
     if home := shared_top_dir(row["worker_home"], root, allow_nested=True):
         reserved.add(home.casefold())
-    return _DomainInfo(root, reserved, len(domains) == 1)
+    # 只认扫描主机的主存储域，read_storage 可含同路径的其他域。
+    scanners = {h["id"] for h in cfg.get("hosts", ()) if h.get("id") and storage.storage_domain_id(h) == domain}
+    return _DomainInfo(root, reserved, len(domains) == 1, scanners)
 
 
 def _read_owners() -> dict:
@@ -573,14 +577,15 @@ def member_dirs(account: str, host_or_domain: str | Mapping, *, snap: DB.JsonRow
         if error:
             raise ValueError(error)
         return _disk_dir_owners(snap, info.root, key, person, discovery=_metering(data)["owners"],
-                                single_domain=info.single)[0]
+                                domain=info)[0]
 
     return storage.resolve_member_dirs(key, domain, data=data, user=users[key], reserved=info.reserved, discover=discover)
 
 
 def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
                      person: str | None, *, top: str | None = None,
-                     discovery: dict[str, str] | None = None, single_domain: bool = False) -> tuple[dict[str, Literal["self", "other"]], str | None]:
+                     discovery: dict[str, str] | None = None,
+                     domain: _DomainInfo | None = None) -> tuple[dict[str, Literal["self", "other"]], str | None]:
     """按归属索引的口径区分本人和他人的一级目录。显式改归优先于旧快照。"""
     from .users import people_of
 
@@ -599,8 +604,10 @@ def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
     disk = dk if isinstance(dk, dict) else {}
     if root and disk.get("root") and WP.path_key(root) != WP.path_key(disk["root"]):
         disk = {}
-    if discovery is not None and not disk.get("root"):
-        disk = {}
+    if domain is not None:
+        scanner = disk.get("scanner")
+        if not disk.get("root") or not isinstance(scanner, str) or scanner not in domain.scanners:
+            disk = {}
     pub_cf = {d.casefold() for d in default_public_dirs(root or disk.get("root"))}
     people = people_of()
     known_names = set(_names(F.conf()))
@@ -619,8 +626,8 @@ def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
 
     # 快照只提供候选目录。保留仅在快照中记录的异名映射，已撤销的显式归属不再使用。
     explicit = set(owners_map)
-    # 旧计量表没有域 ID。多域时只有同根扫描证实的目录才能成为候选。
-    segments = explicit.copy() if discovery is None or single_domain else set()
+    # 旧计量表没有域 ID。多域时只有同域扫描证实的目录才能成为候选。
+    segments = explicit.copy() if domain is None or domain.single else set()
     previous = disk.get("owners_set") or {}
     for entry in disk.get("owners") or ():
         if not isinstance(entry, dict):

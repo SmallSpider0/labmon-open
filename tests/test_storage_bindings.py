@@ -86,7 +86,7 @@ class StorageBindingsTest(SmallTest):
 
     def test_candidates(self):
         entry = {"name": "Alice", "dirs": ["AliceLab"]}
-        snap = {"disk": {"root": "/data/shared", "owners": [entry]}}
+        snap = {"disk": {"root": "/data/shared", "scanner": "gpu01", "owners": [entry]}}
         self.assertEqual(disk.member_dirs("alice", "shared02", snap=snap), ("alice", (), "new"))
         self.assertEqual(disk.member_dirs("alice", "shared01", snap=snap), ("AliceLab", (), "discovered"))
         entry["dirs"].append("AliceOld")
@@ -95,16 +95,50 @@ class StorageBindingsTest(SmallTest):
         self.bind("AliceLab")
         self.assertEqual(disk.member_dirs("alice", "shared01", snap=snap).allowed, ("AliceLab",))
 
-    def test_unscoped_metering_and_scan(self):
-        state.save_json(self.path, {"dirs": {"AliceLab": "Alice", "AliceOld": "Alice"}})
-        self.assertIsNone(disk.disk_dir_relation("/data/shared/AliceLab", "/data/shared", "alice", "Alice"))
+    def scan(self, *dirs):
         t = 1_800_030_000
         ix = {"root": "/data/shared", "host": "gpu01", "t": t, "listed": t,
               "df": {"total": 1000, "free": 600, "used": 400, "t": t},
-              "units": {"/data/shared/AliceLab": {"t": t, "b": 1, "n": 1}}}
+              "units": {f"/data/shared/{d}": {"t": t, "b": 1, "n": 1} for d in dirs}}
         disk.absorb(f"{t}\n{json.dumps(ix)}", t)
         view, _ = disk.update([], t=t, cfg={"servers": []})
-        snap = {"disk": view}
+        self.assertEqual(view["scanner"], "gpu01")
+        return {"disk": view}
+
+    def test_same_root_scan_is_scoped_to_primary_domain(self):
+        state.write_atomic(config.hosts_file(), DOMAINS.replace("/data/second", "/data/shared") + """
+[[hosts]]
+id = "gpu02"
+ssh = "gpu02"
+storage = "shared02"
+""")
+        first, second = config.all_hosts()
+        state.save_json(self.path, {"dirs": {"AliceLab": "Alice", "AliceOld": "Alice"}})
+        for dirs in (("AliceLab",), ("AliceLab", "AliceOld")):
+            with self.subTest(dirs=dirs):
+                snap = self.scan(*dirs)
+                if len(dirs) == 1:
+                    self.assertEqual(disk.member_dirs("alice", first, snap=snap), ("AliceLab", (), "discovered"))
+                else:
+                    with self.assertRaisesRegex(ValueError, "多个候选"):
+                        disk.member_dirs("alice", first, snap=snap)
+                for target in ("shared02", second, fixtures.host_entry(second)):
+                    self.assertEqual(disk.member_dirs("alice", target, snap=snap), ("alice", (), "new"))
+
+    def test_unknown_scanner_cannot_supply_candidates(self):
+        state.save_json(self.path, {"dirs": {"AliceLab": "Alice"}})
+        snap = self.scan("AliceLab")
+        snap["disk"].pop("scanner")
+        for scanner in (None, "removed"):
+            with self.subTest(scanner=scanner):
+                if scanner:
+                    snap["disk"]["scanner"] = scanner
+                self.assertEqual(disk.member_dirs("alice", "shared01", snap=snap), ("alice", (), "new"))
+
+    def test_unscoped_metering_and_scan(self):
+        state.save_json(self.path, {"dirs": {"AliceLab": "Alice", "AliceOld": "Alice"}})
+        self.assertIsNone(disk.disk_dir_relation("/data/shared/AliceLab", "/data/shared", "alice", "Alice"))
+        snap = self.scan("AliceLab")
         self.assertEqual(disk.member_dirs("alice", "shared01", snap=snap), ("AliceLab", (), "discovered"))
         self.assertEqual(disk.member_dirs("alice", "shared02", snap=snap), ("alice", (), "new"))
         state.write_atomic(config.hosts_file(), DOMAINS.split("[storage.shared02]")[0])
@@ -120,7 +154,7 @@ class StorageBindingsTest(SmallTest):
                 disk.member_dirs(account, "shared01")
         self.bind(None)
         for owner in ("Bob", disk.PUBLIC):
-            snap = {"disk": {"root": "/data/shared", "owners": [{"name": owner, "dirs": ["ALICE"]}]}}
+            snap = {"disk": {"root": "/data/shared", "scanner": "gpu01", "owners": [{"name": owner, "dirs": ["ALICE"]}]}}
             with self.assertRaisesRegex(ValueError, "占用"):
                 disk.member_dirs("alice", "shared01", snap=snap)
         for owner in ("Bob", disk.PUBLIC):
