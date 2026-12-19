@@ -79,6 +79,7 @@ from .health import container_step, lease_due, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
+from .worker.measure import unacct_vram
 from .worker.pure import _fin, fair_ranks, is_hold, list_path, mem_unevictable, path_key, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
 from .worker.sched import contended_from
 
@@ -974,6 +975,8 @@ def analyze(smp: dict, cfg: dict) -> dict:
     w_uu_map = {id(w): us for w, us in work_uuids}
     # 平均值可能四舍五入到零。每张卡都要有至少两条明确的零样本。
     gs = smp["gpus"]
+    # 借前探针没有本机绑定任务，空进程表仍要核对整卡占用。
+    unacct = unacct_vram(gs, smp["apps"])
     zero_cards = len(gs) if all(card.get("zero") for card in gs) else 0
     g = smp.get("guard")
     if g:                                                # labmon 开的保活还在不在（支持单卡单组与多卡多组，#889）
@@ -1054,6 +1057,7 @@ def analyze(smp: dict, cfg: dict) -> dict:
             "vram_real": vr, "vram_ka": sum(w["mb"] for w in work if w["kind"] == "keepalive"), "cpu": smp["cpu"], "cpu_real": cr,
             "cpu_quota": smp["cpu_quota"], "nproc": smp["nproc"], "mem": m, "mem_real": mr, "mem_anon": ma, "share": bool(share),
             "gpus": [{**{k: g[k] for k in ("i", "uuid", "name", "used", "total", "util")},
+                      **({"unacct_busy": True} if unacct.get(g["uuid"], {}).get("busy") else {}),
                       **({"ka": True} if g.get("uuid") in card_ka_uuids else {})} for g in smp["gpus"]],
             "started": smp["started"], "root": smp["root"], "vscode": vscode, "terms": terms, "guard": g, "manual_guard": manual_guard, "ka_group": ka_group, "mem_ka": ka_mem if m else None,
             **({"card_idle": card_idle} if card_idle is not None else {}),
@@ -1119,6 +1123,7 @@ def from_worker(st: dict, cfg: dict | None, holder: str | None = None, *, job_ow
             # 各卡带上 worker 的吃满程度（gpu_busy：只有保活时按 0 的近 10 分钟、1 小时平均，#51）：组内页卡片与抽屉上的利用率按它（页面 fUtil、fCardU）；
             # 同步标注逐卡仅保活标志 ka，使多卡混合保活（如 1 忙 3 保活）与探针样本保持同一口径（#889）
             "gpus": [{**{k: g.get(k) for k in ("i", "uuid", "name", "used", "total", "util")},
+                      **{k: g[k] for k in ("unacct_busy", "unacct_kind") if k in g},
                       "busy": (st.get("gpu_busy") or {}).get(g.get("uuid")),
                       **({"ka": True} if (
                           ((st.get("gpu_busy") or {}).get(g.get("uuid")) or {}).get("ka") is not None

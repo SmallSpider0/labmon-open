@@ -1139,6 +1139,17 @@ class BorrowProcessTest(_BorrowFixture, LargeTest):
 
 
 class BorrowRulesTest(_BorrowFixture, SmallTest):
+    def test_borrow_checks_card_even_with_empty_process_table(self):
+        from fixtures import KA_PROBE, fleet_cfg, probe_out
+        cfg = fleet_cfg()
+        for raw in (probe_out(used=12800, util=(0, 0)), probe_out(used=0, util=(34, 34))):
+            self.assertFalse(B.can_borrow(F.analyze(F.parse(raw), cfg)))
+            with self.assertRaisesRegex(ConfigError, "GPU"):
+                B.begin(SID, fetch=lambda s: (raw, None), account="me", light=True)
+        self.assertNotIn("borrow_since", self.server())
+        for raw in (KA_PROBE, probe_out(used=0, util=(0, 0))):
+            self.assertTrue(B.can_borrow(F.analyze(F.parse(raw), cfg)))
+
     def test_begin_refuses(self):
         train = {"kind": "job", "label": "train", "names": [], "owner": None, "mb": 1000}
         with self.assertRaises(ConfigError) as c:

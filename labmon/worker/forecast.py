@@ -68,22 +68,7 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner
             cap = min(cap, float(vq))
         fr_raw = c.get("sim_free") if c.get("sim_free") is not None else c.get("free")
         free_cap = cap if fr_raw is None else max(0.0, min(cap, float(fr_raw)))
-        drv_res = float(c.get("drv_res") or 0.0)
-        # 若卡上存在刚启动尚未采到 vram_by 的在跑任务致 eff_free 已扣其物理占用，将超出驱动保留的部分同时回补到 free 与该任务记账：
-        # t=now 时 card_free 与真放行零分叉，该任务结束时其物理显存自动归还且驱动保留仍持续生效（#921）；brief=True 保证二次调用幂等
-        if not S.get("brief") and cap - free_cap - drv_res >= _C.UNACCT_VRAM_MB:
-            u = c["uuid"]
-            rem = cap - free_cap - drv_res
-            for j in jobs:
-                jv = float((j.get("vram") or {}).get(u, 0.0))
-                if jv > 0.0 and u not in ((j.get("use") or {}).get("vram_by") or {}):
-                    dj = min(rem, jv)
-                    if dj > 0.0:
-                        j["vram"] = dict(j["vram"], **{u: jv + dj})
-                        free_cap += dj
-                        rem -= dj
-                        if rem <= 1e-6:
-                            break
+        # 未测任务与实测占用已在 snapshot 合账，按任务结束事件释放。
         # total 仅反映持久/软配额上限（vram_cap、ka_stuck_mb），不扣瞬态 other 与 keep（物理总显存留存 hw_total，
         # card_need / _place_pick_excl_gpu 经唯一 _card_avail_cap 防 vram_cap+keep 双扣并防历史估幽灵放行，#922）
         tot_sim = max(0.0, tot_hw - ka_st_mb)
@@ -91,7 +76,6 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner
             tot_sim = min(tot_sim, float(vq))
         cd = dict(c, total=tot_sim, free=free_cap, keep=keep_v, other=0.0, hw_total=tot_hw)
         cd.pop("sim_free", None)
-        cd.pop("drv_res", None)
         cards.append(cd)
     ka_owner = {c["uuid"] for c in S["cards"] if c["ka"]}
     owner = (set(S.get("owner") or ()) if keep_owner else set()) | ka_owner
@@ -2259,7 +2243,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
     ]
     flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
                       + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else "")
-                      + ("v" if float(c.get("unacct_mb") or 0.0) >= _C.UNACCT_VRAM_MB else "") + ("e" if c["uuid"] in ext_b else "")
+                      + ("v" if _S._vram_release_blocked(c.get("unacct_kind"), c.get("unacct_mb")) else "") + ("e" if c["uuid"] in ext_b else "")
                       + ("t" if c["uuid"] in ext_th else ""))
     mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
     items = list(enumerate(done))
@@ -4729,7 +4713,7 @@ class ForecastMixin:
                peer_key,
                json.dumps(self.todo),
                frozenset(self.other["ka"]),
-               tuple(sorted((u, round((v.get("deduct") or 0.0) / 128), bool(v.get("busy"))) for u, v in (self.other.get("unacct") or {}).items())),
+               tuple(sorted((u, round((v.get("deduct") or 0.0) / 128), v.get("kind"), bool(v.get("busy"))) for u, v in (self.other.get("unacct") or {}).items())),
                bool(self.allow_shared_gpu()),
                tuple((gk, g["at"] and (0 if g["at"] <= now else round(g["at"] / 60)), tuple(sorted((k, n, e and e <= now) for (k, n), e in g["local"].items())))
                      for gk, g in sorted(self.gsim.items())))

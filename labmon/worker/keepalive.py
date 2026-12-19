@@ -160,7 +160,7 @@ def ka_proc_reclaimable(proc, ka_ctl, ka_stuck, u2i):
 def ka_reclaim_vram(st):
     """status.json 中各卡可由 worker 在放行前回收的保活显存 {uuid: mb}（唯一实现，#1151）：
     fit.fit_snapshot 与 pool._card_sched_free_mb 共用。
-    仅计入 owner=='keepalive'、keepalive.ctl 非 False 且该卡未处于 keepalive.stuck 的有限正显存。"""
+    仅计入 owner=='keepalive'、keepalive.ctl 非 False 且该卡未处于 keepalive.stuck 的有限正显存。归属不可核实时不预支。"""
     if not isinstance(st, dict):
         return {}
     ka_st = st.get("keepalive")
@@ -172,13 +172,15 @@ def ka_reclaim_vram(st):
     ka_stuck = ka_st.get("stuck")
     info = st.get("info")
     gs = info.get("gpus") if isinstance(info, dict) else None
-    u2i = {}
+    u2i, unverified = {}, set()
     for pos, g in enumerate(gs or ()):
         if isinstance(g, dict) and g.get("uuid") is not None:
             u2i[str(g["uuid"])] = g["i"] if g.get("i") is not None else pos
+            if g.get("unacct_kind") in _P.UNVERIFIED_VRAM:
+                unverified.add(str(g["uuid"]))
     out = {}
     for proc in st.get("gpu_procs") or ():
-        if not ka_proc_reclaimable(proc, ka_ctl, ka_stuck, u2i):
+        if not ka_proc_reclaimable(proc, ka_ctl, ka_stuck, u2i) or str(proc["uuid"]) in unverified:
             continue
         mb = proc.get("mb")
         if isinstance(mb, bool) or not isinstance(mb, (int, float)) or not math.isfinite(mb) or mb <= 0:
