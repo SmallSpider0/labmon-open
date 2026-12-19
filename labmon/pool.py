@@ -22,6 +22,7 @@ from . import health as HL
 from . import lease as LS
 from . import projects as PJ
 from . import renew as RN
+from . import storage
 from . import store as DB
 from . import users as U
 from . import util
@@ -2714,6 +2715,7 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
         holder = str(s.get("holder") or "").strip()
         who_tag = f"（持有人 {holder}）" if holder else ""
         why = f"{by} 将组内服务器 {sid}{who_tag} 登记为常驻主机（share=pool，已与持有人确认）"
+        storage.inherit_domain(entry, tpl, write=True)
         return old_member_h, entry, why
 
     with CF.HOSTS_LOCK:

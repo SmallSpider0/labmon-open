@@ -21,6 +21,7 @@
     "labmon/util.py",
     "labmon/waits.py",
     "labmon/config.py",
+    "labmon/storage.py",
     "labmon/projects.py",
     "labmon/projsync.py",
     "labmon/pool.py",

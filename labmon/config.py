@@ -24,9 +24,11 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, ParamSpec, Protocol, Sequence, TypeGuard, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 
+from . import storage
 from .records import log_events
+from .storage import mount_roots, public_root as public_resource_root, shared_mount_for, shared_mounts  # noqa: F401 — 共享挂载查询沿用原入口
 from .state import file_sig, state_root, write_atomic
-from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, matching_mount, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
     _P = ParamSpec("_P")
@@ -633,29 +635,6 @@ def check_future(v: float | None, what: str = "到期时间", t: float | None = 
         raise ConfigError(f"{what} {fmt_time(v)} 已经过去了：换一个更晚的时刻")
 
 
-def mount_roots(shared: object) -> list[str]:
-    values = shared if isinstance(shared, (list, tuple)) else [shared]
-    return [s.strip().rstrip("/") for s in values if isinstance(s, str) and s.strip()]
-
-
-def shared_mounts(shared: object) -> list[str]:
-    """共享盘挂载点只认有效绝对路径，供看板和 worker 使用。"""
-    return [norm_path(r) for r in mount_roots(shared) if is_abs_path(r)]
-
-
-def shared_mount_for(shared: object, data_root: object, path: str | None = None) -> str | None:
-    """显式路径只认包含它的最长挂载点。未指定路径时匹配工作根，未命中则取首个有效挂载点。"""
-    roots = shared_mounts(shared)
-    target = path if path is not None else data_root
-    return matching_mount(target, roots) or (roots[0] if roots and path is None else None)
-
-
-def public_resource_root(h: Mapping[str, Any]) -> str:
-    """共享盘主机的公共资源根。未配置有效挂载点时沿用工作根。"""
-    work = str(h.get("data_root") or "")
-    return shared_mount_for(h.get("shared"), work) or work.rstrip("/")
-
-
 def shell_path(p: str) -> str:
     """把路径安全拼进 POSIX shell 命令：支持以 ~ 或 ~/ 开头的远端用户家目录展开，其余字符全走 shlex.quote。"""
     s = str(p)
@@ -877,6 +856,11 @@ def host_defaults(h: dict) -> dict:
     """一台主机的缺省值（项目配置的 [[hosts]] 与用户级主机清单共用）：端口、Python、分类、传输通道与共享域、
     工作根目录（data_root：集群主机缺省 /data/labmon，独立主机缺省 ~/.local/share/labmon/work）、
     与其它主机共用的目录（shared）、worker 目录、本地临时目录（local_dir）、水位与名称。"""
+    if isinstance(h.get("storage"), str):
+        # 单独传入原始主机时也按清单解析。批量读取已在 TOML 缓存前解析完毕。
+        hf = hosts_file()
+        domains = _read_toml(hf).get("storage", {}) if hf.exists() else {}
+        h = _storage_config({"storage": domains, "hosts": [h]})["hosts"][0]
     hid = str(h["id"])
     tr = host_transport(h)
     pk = host_platform(h)
@@ -936,7 +920,7 @@ def host_defaults(h: dict) -> dict:
         h["worker"] = "auto"
     h.setdefault("label", h["id"])
     dr_base = _norm_win_path(str(h["data_root"])).rstrip("/")
-    h.setdefault("worker_home", dr_base + "/labmon")
+    h.setdefault("worker_home", dr_base + "/" + storage.DEFAULT_WORKER_HOME_DIR)
     if standalone:
         h.setdefault("local_dir", dr_base + "/.tmp")
         h.setdefault("disk_warn_gb", DISK_WARN_GB)
@@ -1040,6 +1024,13 @@ def _clone_toml(v: _T) -> _T:
     return v
 
 
+def _storage_config(data: dict) -> dict:
+    try:
+        return storage.normalize(data)
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
+
+
 def _read_toml(path: Path) -> dict:
     """按完整路径与 file_sig 缓存 TOML 解析结果，返回递归克隆以防调用方原地污染（#518）。"""
     key = str(path)
@@ -1062,6 +1053,8 @@ def _read_toml(path: Path) -> dict:
             sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise ConfigError(f"读不了配置 {path}：{e}") from e
+    if path == hosts_file():
+        data = _storage_config(data)
     if sig1 == sig2 and file_sig(path) == sig2:
         with _TOML_CACHE_LOCK:
             _TOML_CACHE[key] = (sig2, data)
@@ -1537,6 +1530,7 @@ def member_host(s: dict, hosts: list[dict], acct: str, fleet_cfg: dict | None = 
             base[k] = fcfg[k]
         if s.get(k):
             base[k] = s[k]
+    storage.inherit_domain(base, tpl)
     holder = str(s.get("holder") or "")
     label = fleet_host_label(s)
     acc = _account(acct)
@@ -1775,7 +1769,7 @@ def _remove_account_refs(cfg: dict, field: str, low: str) -> dict:
 
 def _check_removed(text: str, section: str, low: str) -> None:
     """复核解析结果，点号键等无法原地改写的授权不能静默漏过。"""
-    data = tomllib.loads(text)
+    data = _storage_config(tomllib.loads(text))
     hosts = section == "hosts"
     entries = ((h["id"], h) for h in data.get("hosts", [])) if hosts else data["pools"].items()
     for key, cfg in entries:
@@ -2556,6 +2550,8 @@ def pools(data: dict | None = None) -> dict[str, dict]:
                 _POOLS_CACHE.move_to_end(cache_key)
                 return _clone_toml(hit[1])
         data = _read_toml(hf)
+    else:
+        data = _storage_config(data)
     raw_pools = data.get("pools")
     if raw_pools is None:
         if cache_key is not None and cache_sig is not None and file_sig(hf) == cache_sig:
@@ -2772,7 +2768,7 @@ def guest_host(s: dict, hosts: list[dict]) -> dict:
     from .fleet import state_file                 # fleet 在上层 import 本模块，这里只能延迟 import
     tpl = _guest_tpl(hosts)
     node = str(s.get("ssh", "")).rsplit(".", 1)[-1] or str(s["id"])
-    return {**{k: tpl[k] for k in ("python", "data_root", "worker_home", "ka_bin", "shared", "mounts", "checks") if k in tpl},
+    return {**{k: tpl[k] for k in ("python", "data_root", "worker_home", "ka_bin", "shared", "storage_id", "read_storage", "mounts", "checks") if k in tpl},
             "id": str(s["id"]), "label": f"{node}（借 {s.get('holder')}）", "ssh": s.get("ssh"), "port": s.get("port", 22),
             "known_hosts": str(state_file("known_hosts")), "worker": "auto", "platform_kind": "scm", "returned": s.get("borrow_returned"),
             "borrow": {"holder": str(s.get("holder")), "since": parse_time(s.get("borrow_since")), **_until(s.get("borrow_until")),
@@ -2799,7 +2795,16 @@ def _merge_items(base: list, extra: list, key: str) -> list:
 
 
 def _merge_host(base: dict, proj: dict) -> dict:
+    if storage.storage_domain_id(base):
+        for field in ("storage", "storage_id", "read_storage", "standalone", "data_root", "worker_home", "shared"):
+            if field in proj:
+                raise ConfigError(f"主机 {base['id']} 的 {field} 已由存储域确定，请在 hosts.toml 中配置")
     h = {**base, **proj}
+    if "local_dir" in proj:
+        try:
+            storage.check_local_dir(h)
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
     for k, key in (("mounts", "path"), ("checks", "id")):
         if k in base or k in proj:
             h[k] = _merge_items(base.get(k, []), proj.get(k, []), key)
@@ -2981,9 +2986,14 @@ def keep_section(new: str, old: str, head: str = "[server]") -> str:
 def _write_checked(p: Path, text: str, why: str | None = None, ev: dict | None = None, check: Callable[[str], object] | None = None) -> Path:
     """改完先校验再写；改了哪些行记进记录：why 是正文（为什么改），改动的行放 detail，动到的主机或服务器放 host / hosts；
     ev 替换记录里的字段（缺省 kind 为 config；项目级暂停、优先记成 override 种类，带 act、okind、target、until）。
-    check(text)：缺省只看 TOML 解析得了；项目配置传整套 load 的校验（set_project），抛 ConfigError 就不写。"""
+    check(text) 缺省校验 TOML 和主机清单存储域。项目配置传整套 load 校验，抛 ConfigError 就不写。"""
     try:
-        (check or tomllib.loads)(text)
+        if check:
+            check(text)
+        elif p == hosts_file():
+            _storage_config(tomllib.loads(text))
+        else:
+            tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"改完的 {p} 解析不了，未写入：{e}") from e
     except ConfigError as e:
@@ -3078,7 +3088,7 @@ def remove_fleet_server(sid: str) -> Path:
 
 def _check_hosts_toml(text: str) -> dict:
     """整份主机清单校验（add_host / edit_host / remove_host 共用）：TOML 合法、无重复主机 id、每块 [[hosts]] 过 host_defaults。"""
-    d = tomllib.loads(text)
+    d = _storage_config(tomllib.loads(text))
     seen = set()
     for h in d.get("hosts") or []:
         if not isinstance(h, dict) or not h.get("id"):

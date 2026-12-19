@@ -43,6 +43,7 @@ INFRA_MODS: frozenset[str] = frozenset({
     "labmon.store",
     "labmon.lease",
     "labmon.config",
+    "labmon.storage",
     "labmon.link",
     "labmon.caps",
 })

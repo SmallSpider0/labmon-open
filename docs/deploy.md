@@ -128,6 +128,38 @@ C=(--cacert ~/.config/labmon/ca.crt -H "Authorization: Bearer $(cat ~/.config/la
 
 装更新、重启都在白天做的话会收到体检提醒（如隧道断了 15 分钟以上）：先开[计划维护](#计划维护)。
 
+## 命名存储域
+
+在 `hosts.toml` 集中声明已经挂载的共享盘。项目的 `monitor.toml` 只按主机 ID 引用。
+
+```toml
+[storage.shared01]
+root = "/data/shared"
+worker_home = "/data/shared/meta"  # 可省略，默认用 /data/shared/labmon
+
+[storage.archive]
+root = "/data/archive"
+
+[[hosts]]
+id = "gpu01"
+ssh = "gpu01"
+storage = "shared01"
+read_storage = ["archive"]
+local_dir = "/tmp/jobs"
+
+[[hosts]]
+id = "gpu02"
+ssh = "gpu02"
+storage = "shared01"
+```
+
+两台主机的工作根都是 `/data/shared`，共用 `/data/shared/meta`。只有 `gpu01` 还可读 `/data/archive`。按以下规则检查配置。
+
+- 域 ID 用英文字母开头，最多 32 位，可含英文字母、数字、下划线和短横线。`root` 必填，和 `worker_home` 一样须为绝对路径，禁用 `..`、系统根目录和敏感目录。
+- `storage` 指向主域，自动设为共享主机。省略 `data_root`、`shared` 和 `standalone`。主机若保留 `worker_home`，须与域设置一致。一个算力池内不能引用多个主域。
+- `read_storage` 填已定义的附加域 ID 列表。主根在前，附加根按声明顺序去重。`local_dir` 不能等于或位于任一挂载点内。只读权限由系统挂载保证，labmon 不更改挂载。
+- 旧主机可继续使用 `shared` 和 `data_root`，独立机和 Colab 无需改动。写回主机清单时先校验，推导字段不写入文件。项目热加载失败会保留上次有效配置，修正后自动重读。
+
 ## 向普通用户开放主机
 
 可选的 `[server].min_client_commit` 设定最低客户端版本。默认不开启。启用时填完整的 40 位小写提交号，且必须是看板运行提交或其祖先，重启后生效。先在人员详情的「账号与权限」确认客户端已更新，再抬高门槛。看板仍提供登录和下载更新入口。
