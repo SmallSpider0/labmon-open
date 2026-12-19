@@ -1015,14 +1015,16 @@ function kpis() {
 function placeKpiModal() {
   const bg = document.getElementById("kpi-modal");
   if (!bg || bg.hidden) return;
-  const [vt, vh] = viewBand();
+  const [vt, vh] = visualViewBand();
   const bandH = vh > vt ? Math.round(vh - vt) : (window.innerHeight || 0);
   bg.style.top = Math.round(vt) + "px";
   bg.style.height = bandH > 0 ? bandH + "px" : "";
   const box = bg.querySelector?.(".kpop");
   if (box) {
-    if (innerWidth <= 760) box.style.maxHeight = bandH > 0 ? Math.max(240, Math.round(bandH * 0.82)) + "px" : "82%";
-    else box.style.maxHeight = "100%";
+    if (innerWidth <= 760) {
+      const maxH = bandH > 0 ? Math.min(bandH, Math.max(240, Math.round(bandH * 0.82))) : 0;
+      box.style.maxHeight = maxH > 0 ? maxH + "px" : "82%";
+    } else box.style.maxHeight = "100%";
   }
 }
 function syncKpiCardState() {
@@ -1042,32 +1044,37 @@ function setAppInert(on) {
 function bindKpiViewport(on) {
   if (on) {
     if (KPI_VP) return;
-    const saved = {body: document.body?.style?.overflow ?? "", pWin: null, pHtml: "", pBody: "", onVp: null};
+    const saved = {body: document.body?.style?.overflow ?? "", pWin: null, pHtml: "", pBody: "", vp: null, modal: null, onTouchMove: null};
     if (document.body?.style) document.body.style.overflow = "hidden";
     try {
       if (parent && parent !== window) {
         const pd = parent.document;
         if (pd?.documentElement?.style) { saved.pHtml = pd.documentElement.style.overflow ?? ""; pd.documentElement.style.overflow = "hidden"; }
         if (pd?.body?.style) { saved.pBody = pd.body.style.overflow ?? ""; pd.body.style.overflow = "hidden"; }
-        saved.onVp = () => { if (KPI_OPEN) placeKpiModal(); };
-        parent.addEventListener?.("scroll", saved.onVp, {passive: true});
-        parent.addEventListener?.("resize", saved.onVp, {passive: true});
         saved.pWin = parent;
       }
     } catch (e) {}
+    saved.vp = filterMenuViewportBind(null, true, () => { if (KPI_OPEN) placeKpiModal(); });
+    const modal = document.getElementById("kpi-modal");
+    if (modal?.addEventListener) {
+      // 仅拦截遮罩空白与标题栏拖拽穿透，绝不阻断 .kpop-bd 及其子滚动容器（如日志终端）原生触摸滚动
+      saved.onTouchMove = e => {
+        if (e.cancelable && !e.target?.closest?.(".kpop-bd")) e.preventDefault();
+      };
+      modal.addEventListener("touchmove", saved.onTouchMove, {passive: false});
+      saved.modal = modal;
+    }
     KPI_VP = saved;
     return;
   }
   const s = KPI_VP;
   if (!s) return;
   KPI_VP = null;
+  if (s.vp) filterMenuViewportBind(s.vp, false, () => {});
+  if (s.modal && s.onTouchMove) s.modal.removeEventListener?.("touchmove", s.onTouchMove);
   if (document.body?.style) document.body.style.overflow = s.body;
   try {
     if (s.pWin) {
-      if (s.onVp) {
-        s.pWin.removeEventListener?.("scroll", s.onVp);
-        s.pWin.removeEventListener?.("resize", s.onVp);
-      }
       const pd = s.pWin.document;
       if (pd?.documentElement?.style) pd.documentElement.style.overflow = s.pHtml;
       if (pd?.body?.style) pd.body.style.overflow = s.pBody;
