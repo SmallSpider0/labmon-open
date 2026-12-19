@@ -170,6 +170,9 @@ def _legacy_member(who: U.Ident, root: str | None, target: str | None = None, *,
 
 
 def allow_outside_root(who: U.Ident | None, h: dict) -> bool:
+    # 临时 worker 按项目授权，工作区可独立于实例本地的状态与日志目录。
+    if CP.host_caps(h).is_ephemeral_worker:
+        return True
     return storage.allow_outside_root(h, CF.host_owner(h), who.name if who else None)
 
 
@@ -2161,16 +2164,11 @@ def _resolve_queue_target(
         standalone = hc_caps.home[0] != "shared"
         eff_pool = pool_for_target(target_hid, who=who)
         non_owner_personal = U.is_non_owner_personal(who, hc)
-        if hc_caps.home[0] == "local" and hc.get("data_root"):
+        if standalone and hc.get("data_root"):
             host_data_root = str(hc["data_root"])
-            # 个人共享独立机上非机主（含被共享管理员）不受机主 allow_outside_root 豁免
             allow_outside = allow_outside_root(who, hc)
             if not allow_outside:
                 data_root = host_data_root
-        elif hc_caps.home[0] == "ephemeral" and hc.get("data_root"):
-            # 临时 Agent 主机状态与日志统一落容器本地盘，绝不依赖 Drive FUSE 文件锁（#739）
-            host_data_root = str(hc["data_root"])
-            allow_outside = True
 
     if err := PJ.check_compute_target(project, target_hid, who=who, snap=snap):
         raise QueueError(403, err)

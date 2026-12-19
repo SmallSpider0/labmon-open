@@ -2,7 +2,7 @@
 import json
 from unittest.mock import patch
 
-from labmon import api, config, disk, labmon_agent, projects, queuectl, state, users, workerctl
+from labmon import agent, api, config, disk, ephemeral, labmon_agent, projects, queuectl, state, users, workerctl
 from labmon.worker import ops
 from tests import fixtures
 from tests.sizes import MediumTest
@@ -97,6 +97,31 @@ data_root = "{self.tmp}/personal"
                 self.post(who, "queue/add", **body, line="train | echo demo")
                 self.assertIn("train", (root / "jobs.txt").read_text())
                 self.post(who, "queue/new", 403, **body, root=str(base))
+
+    def test_ephemeral_workspace_new_and_register(self):
+        projects.put_config("demo", 'id = "demo"\n', owner="alice")
+        root = self.tmp / "workspace"
+        root.mkdir()
+        h = ephemeral._agent_host_cfg({"host_id": "vm1", "project": "demo", "data_root": str(self.work)})
+
+        def dispatch(hid, op, payload, **kwargs):
+            self.assertEqual(hid, "vm1")
+            if op == "worker_cmd":
+                self.assertEqual(payload["sub"], "add")
+                self.assertEqual(payload["args"][0], str(root))
+                return {"ok": True, "rc": 0, "out": ""}
+            return {"ok": True, "data": ops.run_op(op, payload)}
+
+        with patch.object(ephemeral, "active_agent_host", side_effect=lambda hid: h if hid == "vm1" else None), \
+                patch.object(agent, "dispatch", side_effect=dispatch) as calls:
+            queuectl.new_queue(self.alice, "demo", "vm1", "q.txt", root=str(root), snap={"regs": []})
+            self.assertEqual([c.args[1] for c in calls.call_args_list], ["queue_new", "worker_cmd"])
+        self.assertTrue((root / "q.txt").is_file())
+        self.assertIn(str(self.work / "runs"), (root / "q.env").read_text())
+        for bad in ("../other", ".ssh", "bad\nname"):
+            self.assertTrue(workerctl._check_standalone_root(h, str(root / bad), who=self.alice))
+        fixed = workerctl.host_conf("workstation01")
+        self.assertTrue(workerctl._check_standalone_root(fixed, str(root), who=self.admin))
 
     def test_admin_manages_registered_member_queues(self):
         fixtures.make_token("bob", "user", ("read", "project"))

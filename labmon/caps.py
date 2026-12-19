@@ -240,6 +240,10 @@ class HostCaps:
     keepalive: str              # "own" | "none"
     pool: str | None            # 所属共有算力池 id，不属于任何池为 None
 
+    @property
+    def is_ephemeral_worker(self) -> bool:
+        return self.source == "ephemeral" and self.runner == "worker"
+
 
 @dataclass(frozen=True)
 class HostRuntime:
@@ -509,7 +513,7 @@ def host_env(
     c = host_caps(h) if caps is None else caps
     env: dict[str, str] = {}
     is_member = c.source == "member"
-    is_eph_worker = c.source == "ephemeral" and c.runner == "worker"
+    is_eph_worker = c.is_ephemeral_worker
     is_local = c.home[0] == "local"
     is_non_shared = is_local or is_eph_worker
     if not is_member and not is_eph_worker and h.get("ka_bin"):

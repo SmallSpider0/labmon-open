@@ -257,7 +257,7 @@ class WorkerAgentParTest(_BoardFixture, LargeTest):
         ag_wh = self.td / "agent_wh"
         _install_local_worker(ag_wh)
         ag_data = self.td / "agent_data"
-        ag_proj = ag_data / "projects" / "pa"
+        ag_proj = ag_data / "users" / "boss" / "projects" / "pa"
         ag_proj.mkdir(parents=True)
         jobs = ag_proj / "q_ag.txt"
         jobs.write_text("a1|echo 1\na2|echo 2\n", encoding="utf-8")

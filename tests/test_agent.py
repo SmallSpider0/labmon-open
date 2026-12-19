@@ -236,6 +236,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.admin_tok = os.environ["LABMON_TOKEN"]
         self.work_dir = self.tmp / "agent_work"
+        self.boss_projects = self.work_dir / "users" / "boss" / "projects"
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.wh_dir = self.work_dir / "labmon"
 
@@ -363,7 +364,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         now = time.time()
         hdir = self.wh_dir / "hosts" / "ag-node"
         hdir.mkdir(parents=True, exist_ok=True)
-        proj_root = self.work_dir / "projects" / "proj-a" / "queues"
+        proj_root = self.boss_projects / "proj-a" / "queues"
         proj_root.mkdir(parents=True, exist_ok=True)
         q_file = proj_root / "gpu.txt"
         q_file.write_text("exp1 | echo hi\n", encoding="utf-8")
@@ -628,8 +629,8 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
 
     def test_merged_probe_unique_queue_ids_across_projects(self):
         """P1 回归：同一 Agent 主机上两个项目有同名队列 id（如 train）但路径不同，合并探针不互覆盖、各项目精准回映。"""
-        root_a = self.work_dir / "proj_a"
-        root_b = self.work_dir / "proj_b"
+        root_a = self.boss_projects / "proj_a"
+        root_b = self.boss_projects / "proj_b"
         (root_a / "queues").mkdir(parents=True, exist_ok=True)
         (root_b / "queues").mkdir(parents=True, exist_ok=True)
         (root_a / "queues" / "train.txt").write_text("job_a|echo a\n", encoding="utf-8")
@@ -696,7 +697,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
         cyc = WOPS.check_cycle(txt, "proj-a", set(), set(), set())
         self.assertIsNotNone(cyc)
         self.assertIn("并行窗口 par=2 被占满", cyc)
-        qroot = self.work_dir / "projects" / "proj-win"
+        qroot = self.boss_projects / "proj-win"
         qroot.mkdir(parents=True, exist_ok=True)
         (qroot / "q.txt").write_text("# labmon: par=2\na|echo a\nb|echo b # after=d\nc|echo c # after=d\n", encoding="utf-8")
         r_add = self.agent.execute_op("queue_add", {
@@ -732,7 +733,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
 
     def test_agent_reorder_enforces_cross_list_unfinished_dep_before_guard(self):
         """P1 回归：Agent 重排 --before 复用未完成依赖护栏，拦截跨清单未完成依赖插前并允许已完成依赖插前。"""
-        proj_root = self.work_dir / "reorder_proj"
+        proj_root = self.boss_projects / "reorder_proj"
         (proj_root / "queues").mkdir(parents=True, exist_ok=True)
         (proj_root / "queues" / "q1.txt").write_text("c|echo c\na|echo a # after=b\n", encoding="utf-8")
         (proj_root / "queues" / "q2.txt").write_text("b|echo b # after=c\n", encoding="utf-8")
@@ -778,8 +779,8 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
 
     def test_agent_probe_preserves_wildcard_discover_queues(self):
         """P2 回归：通配符自动发现队列在合并探针展开为 auto:q 后，probe_for_project 正确保留并隔离回映。"""
-        root_w1 = self.work_dir / "wild1"
-        root_w2 = self.work_dir / "wild2"
+        root_w1 = self.boss_projects / "wild1"
+        root_w2 = self.boss_projects / "wild2"
         (root_w1 / "queues").mkdir(parents=True, exist_ok=True)
         (root_w2 / "queues").mkdir(parents=True, exist_ok=True)
         (root_w1 / "queues" / "s1.txt").write_text("w1_job|echo 1\n", encoding="utf-8")
@@ -1567,7 +1568,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
 
     def test_agent_dotenv_reuses_worker_parse_dotenv_for_export_and_spaces(self):
         """P1 回归：.env 使用 export 与带空格引号路径时，Agent 复用 worker.osutil.parse_dotenv 正确识别已完成任务与日志目录。"""
-        qroot = self.work_dir / "projects" / "proj-a"
+        qroot = self.boss_projects / "proj-a"
         qroot.mkdir(parents=True, exist_ok=True)
         (qroot / "q.txt").write_text("donejob|echo 1\npendingjob|echo 2\n", encoding="utf-8")
         (qroot / "q.env").write_text(
@@ -1597,7 +1598,7 @@ class AgentSecurityAndProtocolE2ETest(LargeTest):
     def test_agent_queue_move_ops_by_content(self):
         """#581：queue move 经 Agent 写目标、删源都按内容幂等：same_ok 整行一字不差已在的算写过、同名内容不同照拒；
         expect 只删一字不差的行、已不在的算删过、改过的不删；共享清单才用的剪行与写回不静默当成普通操作。"""
-        qroot = self.work_dir / "projects" / "proj-mv"
+        qroot = self.boss_projects / "proj-mv"
         qroot.mkdir(parents=True, exist_ok=True)
         q = qroot / "q.txt"
         q.write_text("a|echo a\nb|echo b\n", encoding="utf-8")
@@ -2902,8 +2903,8 @@ class AgentSyncIncrementalHashTest(LargeTest):
         }, self.admin)
         self.agent_tok = res["agent_token"]
 
-        self.root_a = (self.work_dir / "projects" / "proj-inc-a").resolve()
-        self.root_b = (self.work_dir / "projects" / "proj-inc-b").resolve()
+        self.root_a = (self.work_dir / "users" / "boss" / "projects" / "proj-inc-a").resolve()
+        self.root_b = (self.work_dir / "users" / "boss" / "projects" / "proj-inc-b").resolve()
         self.root_a.mkdir(parents=True, exist_ok=True)
         self.root_b.mkdir(parents=True, exist_ok=True)
         PJ.put_config("proj-inc-a", (
