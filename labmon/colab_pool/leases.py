@@ -357,7 +357,7 @@ def _reserve_warm_card_launch_in_tx(
 
     _absorb_grabs_in_tx(grab, now, replaced_tasks, sname, unpolled_replaceable, online=False)
 
-    DP.reserve(card, plan, now, hot=False)
+    DP.reserve(card, plan, now, hot=False, conn=conn, pid=pid)
     _enqueue_worker_launch_in_tx(conn, launch, grab, card, now, job, lid, init_gen, idle_s)
     return {
         "bound": True,
@@ -1643,7 +1643,7 @@ def _pack_candidate(conn, pid, grab, card, now, job_id, board_jobs, room, histor
             continue
         # 一个工作区只有一份代码。不同输入源或绑定代次须等旧任务结束，不能覆盖在跑任务。
         current = room.inputs.get((job["submitted_by"], job["project"]))
-        if current is not None and plan.get("pull") and current != plan:
+        if current is not None and plan.get("pull") and DP.personal_plan(current) != DP.personal_plan(plan):
             continue
         jid = job["job_id"]
         replaced = _superseded_grabs(grab, set(), jid)
@@ -1717,7 +1717,7 @@ def append_slot_in_tx(conn, pid, grab, card, job_id, now, *, attempt_id, lease_i
                 is_cpu_only=_is_cpu_only_hints(job["hints"]))
     _reserve_start(slot, payload, now, job.get("est_min"))
     if plan["mode"] == "auto" and not prepared:
-        DP.reserve(slot, plan, now, hot=True)
+        DP.reserve(slot, plan, now, hot=True, conn=conn, pid=pid)
     return dict(payload)
 
 
@@ -1865,7 +1865,7 @@ def _reserve_online_warm_card_reuse_in_tx(
         idle_since=None,
         assigned_at=round(now, 3),
     )
-    DP.reserve(card, plan, now, hot=True)
+    DP.reserve(card, plan, now, hot=True, conn=conn, pid=pid)
     DB.colab_bump_gen(conn)
     return {
         "bound": True,

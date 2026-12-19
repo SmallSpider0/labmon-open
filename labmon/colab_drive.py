@@ -1180,6 +1180,10 @@ def pending_push(config, server, status, pool_root, members):
     return None
 
 
+def sync_timeout(action, payload):
+    return CDS.PUBLIC_PREPARE_S if action == "prepare" and payload.get("public") else DEFAULT_SYNC_TIMEOUT_S
+
+
 def run_remote_drive_action(
     action: str,
     payload: Dict[str, Any],
@@ -1199,7 +1203,7 @@ def run_remote_drive_action(
     if managed != (managed_check is not None) or (managed and not server):
         raise DriveAuthError("缺少受管租约")
     if managed:
-        timeout = min(timeout, DEFAULT_SYNC_TIMEOUT_S)
+        timeout = min(timeout, sync_timeout(action, payload))
     deadline = time.monotonic() + timeout
     _check_payload_fence(action, payload)
     exe = EP.find_colab_bin(colab_bin)
@@ -1291,7 +1295,7 @@ def run_local_drive_action(
     client = CDS.DriveV3Client(
         access_token=str(auth["access_token"]),
         quota_project=auth_provider.quota_project,
-        strict_paths=bool(payload.get("personal_root")),
+        strict_paths=bool(payload.get("personal_root") or payload.get("public_binding")),
         root_folder_id=root_fid,
         team_drive=str(auth.get("team_drive") or ""),
         token_provider=auth_provider.make_token_provider(),
@@ -1300,6 +1304,22 @@ def run_local_drive_action(
     )
     if payload.get("personal_root") and action in ("push_input", "pull", "ls") and (action in ("push_input", "ls") or payload.get("fetch")):
         client.get_folder_capabilities(root_fid)
+    if action == "ls" and payload.get("public_binding"):
+        binding = CDS.bind_public(client, None, payload["public_binding"])
+        if root_fid != binding["shared_id"] or client.get_folder_capabilities(root_fid).get("name") != "shared":
+            raise CDS.DriveSyncError("公共目录绑定不符", kind="binding_conflict")
+        entries = []
+        for category in CDS.SYNC_ASSETS:
+            if payload.get("category") and category != payload["category"]:
+                continue
+            for entry in client.list_dir_entries(folder_id=binding["shared_category_ids"][category]):
+                resource = category + "/" + entry["name"]
+                try:
+                    CDS.public_assets([resource])
+                except CDS.DriveSyncError:
+                    continue
+                entries.append(dict(entry, category=category, name=resource, **payload["usage"].get(resource, {})))
+        return dict(ok=True, path="shared", entries=entries)
     if action == "ls":
         rel = str(payload.get("relative_dir") or "").strip()
         segs = rel.split("/") if rel else []
@@ -1478,6 +1498,8 @@ def build_drive_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("pool_id")
     p_ls.add_argument("--project", default=None, help="可选：按项目定位到 projects/<项目> 子目录")
     p_ls.add_argument("--path", default=None, help="可选：相对本人共享根目录的子路径")
+    p_ls.add_argument("--public", action="store_true", help="列出本池只读公共资源")
+    p_ls.add_argument("--category", choices=CDS.SYNC_ASSETS, help="只列出指定的公共分类")
     p_ls.add_argument("--json", action="store_true")
 
     p_pull = sub.add_parser("pull", help="从 Drive 拉取工作目录/资产并按 manifest 恢复最新完整断点")
@@ -1510,7 +1532,7 @@ def build_drive_parser() -> argparse.ArgumentParser:
 _UPGRADE = "本机 Google Drive 授权范围不足，请运行 `labmon colab drive-login` 完成完整 Drive 读写授权；也可通过本人共享目录网页直链应急查看。"
 
 
-def resolve_personal_drive(pid, provider, *, push=False):
+def resolve_pool_drive(pid, provider, *, push=False, public=False):
     from . import client
     try:
         rows = client.call("GET", "/api/colab/pools", timeout=30)["pools"]
@@ -1518,7 +1540,13 @@ def resolve_personal_drive(pid, provider, *, push=False):
         raise DriveAuthError("无法获取本人目录，请检查看板登录") from None
     pool = next((p for p in rows if p["pool_id"] == pid), {})
     drive = pool.get("my_drive") or {}
-    if drive.get("state") != "shared" or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", drive.get("folder_id") or ""):
+    if public:
+        drive = pool.get("public_drive") or {}
+        if not pool.get("drive_public_ready") or not drive:
+            raise DriveAuthError("公共目录尚未就绪，请核对成员资格与只读授权")
+        binding = CDS.public_binding(drive)
+        drive = dict(folder_id=binding["shared_id"], public_binding=binding, usage=drive.get("usage", {}))
+    elif drive.get("state") != "shared" or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", drive.get("folder_id") or ""):
         raise DriveAuthError("个人目录尚未共享，请运行 labmon colab pools")
     provider.checked_auth()
     if provider.scope_level != "full" or (push and pool.get("drive_scope_level") == "app_only"):
@@ -1565,8 +1593,11 @@ def _package_input(source, tmp):
 def _personal_command(a, provider, opener):
     from . import client
     try:
-        drive = resolve_personal_drive(a.pool_id, provider, push=a.action == "push")
-        payload = dict(personal_root=True, root_folder_id=drive["folder_id"])
+        public = a.action == "ls" and a.public
+        drive = resolve_pool_drive(a.pool_id, provider, push=a.action == "push", public=public)
+        payload = dict(personal_root=not public, root_folder_id=drive["folder_id"])
+        if public:
+            payload.update(public_binding=drive["public_binding"], category=a.category, usage=drive["usage"])
         if a.action == "ls":
             rel = ""
             if a.path:
@@ -1621,7 +1652,7 @@ def _personal_command(a, provider, opener):
 
 
 def _personal_pull(pid, payload, provider):
-    drive = resolve_personal_drive(pid, provider)
+    drive = resolve_pool_drive(pid, provider)
     for key in ("remote_spec", "ckpt_remote_spec"):
         raw = payload[key]
         if not raw:
@@ -1644,6 +1675,8 @@ def drive_cli(
     """成员直传、目录查看与显式同步命令的统一入口。"""
     ap = build_drive_parser()
     a = ap.parse_args(list(argv))
+    if a.action == "ls" and (a.public and (a.path is not None or a.project is not None) or a.category and not a.public):
+        ap.error("--public 仅可搭配 --category 与 --json，--category 须与 --public 同用")
     if a.action in ("push", "fetch", "ls"):
         return _personal_command(a, auth_provider or DriveAuthProvider(), opener)
     provider = auth_provider or DriveAuthProvider(root_folder_id=a.root_folder_id or None)

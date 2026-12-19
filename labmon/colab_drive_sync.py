@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import http.client
@@ -55,6 +56,8 @@ MANIFEST_NAME = "_manifest.json"
 OUT_MANIFEST_NAME = "_out_manifest.json"
 GENERATIONS_DIR = "generations"
 VM_ROOT = Path("/tmp/labmon")
+PUBLIC_PREPARE_S = 1200
+FREE_RESERVE = 128 << 20
 SYNC_STATE_FILE = ".sync_state.json"
 TOKEN_ENV_KEY = "LABMON_DRIVE_ACCESS_TOKEN"
 SYNC_HEARTBEAT = "__LABMON_SYNC_HB__"
@@ -197,6 +200,51 @@ def managed_input_dir(value: str) -> str:
     if value == "none" or re.search(r"[\s,]", value):
         raise DriveSyncError("托管输入目录不能含空白、逗号或使用保留字 none", kind="fence")
     return strict_relative(value)
+
+
+def public_assets(items):
+    """公共资源只认正式分类下的单层文件或目录，清单与 VM 共用。"""
+    if not isinstance(items, list) or not 1 <= len(items) <= 32:
+        raise DriveSyncError("public= 须声明 1 至 32 项资源", kind="fence")
+    seen = set()
+    for item in items:
+        category, _, name = (item if isinstance(item, str) else "").partition("/")
+        if (category not in SYNC_ASSETS or not _IDENT_RE.fullmatch(name)
+                or name in ("none", "shared", "users", "cache", "tmp-transfer", *MANAGED_TOP_DIRS) or item in seen):
+            raise DriveSyncError("public= 须为不重复的 分类/名称，分类限 " + "、".join(SYNC_ASSETS), kind="fence")
+        seen.add(item)
+    return items
+
+
+def public_source(item):
+    """列表与准备只接受目录和能按原格式下载的普通文件。"""
+    mime = item.get("mimeType") or ""
+    return mime == FOLDER_MIME or bool(mime and not mime.startswith("application/vnd.google-apps.") and "size" in item)
+
+
+def public_binding(config):
+    """仅传递经体检的目录身份，不能将供给端本地配置发给成员或任务。"""
+    if not isinstance(config, dict):
+        raise DriveSyncError("缺少公共目录绑定", kind="binding_conflict")
+    shared = config.get("shared_id")
+    ids = config.get("shared_category_ids")
+    if not isinstance(ids, dict) or set(ids) != set(SYNC_ASSETS):
+        raise DriveSyncError("缺少公共分类绑定", kind="binding_conflict")
+    values = [shared, *ids.values()]
+    if (not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", v) for v in values)
+            or len(set(values)) != len(values)):
+        raise DriveSyncError("公共目录绑定无效", kind="binding_conflict")
+    return dict(shared_id=shared, shared_category_ids=dict(ids))
+
+
+def bind_public(client, parent, config, *, setup=False):
+    """从池根定位公共区。成员只有公共目录权限，查询时直接从已绑定的公共 ID 开始。"""
+    bound = public_binding(config) if not setup or "shared_id" in config or "shared_category_ids" in config else {}
+    shared = (client.strict_folder(parent, "shared", bound=bound.get("shared_id", ""), create=setup)
+              if parent else bound["shared_id"])
+    categories = {name: client.strict_folder(shared, name, bound=bound.get("shared_category_ids", {}).get(name, ""),
+                                              create=setup) for name in SYNC_ASSETS}
+    return public_binding(dict(shared_id=shared, shared_category_ids=categories))
 
 
 def remote_ckpt_dir(dest: str, job_id: int) -> str:
@@ -585,7 +633,7 @@ def safe_extract_archive(archive_path: Path, dest_dir: Path, progress: Callable[
     """在独立暂存目录完成全量核验与解压后再发布，严防路径/链接穿越并恢复普通文件可执行权限。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     name_low = archive_path.name.lower()
-    budget = min(4 << 30, shutil.disk_usage(dest_dir).free - (128 << 20))
+    budget = min(4 << 30, shutil.disk_usage(dest_dir).free - FREE_RESERVE)
     seen = set()
     files = set()
     dirs = set()
@@ -1078,7 +1126,7 @@ class DriveV3Client:
 
     def list_permissions(self, folder_id: str) -> List[Dict[str, Any]]:
         params = dict(supportsAllDrives="true", pageSize="100",
-                      fields="nextPageToken,permissions(id,type,role,emailAddress,deleted,permissionDetails(inherited))")
+                      fields="nextPageToken,permissions(id,type,role,emailAddress,deleted,permissionDetails(inherited,role))")
         out = []
         while True:
             data = self._request_json("GET", self._acl_url(folder_id)+"?"+urllib.parse.urlencode(params))
@@ -1100,13 +1148,18 @@ class DriveV3Client:
             raise DriveSyncError("权限来源或身份冲突", kind="permission_conflict")
         return p
 
-    def ensure_user_writer(self, folder_id, email, *, started=False, before_create=None, reconcile_only=False):
+    def ensure_user_permission(self, folder_id, email, *, role="writer", started=False, before_create=None, reconcile_only=False):
         """不确定写入先查实际权限，已存在的外部写权限不接管。"""
+        if role not in ("writer", "reader"):
+            raise DriveSyncError("不支持的共享角色", kind="permission_conflict")
         expected = None
         for attempt in range(5):
-            existing = self._recipient(self.list_permissions(folder_id), email, expected)
+            rows = self.list_permissions(folder_id)
+            if role == "reader":
+                self.check_reader(rows, email)
+            existing = self._recipient(rows, email, expected)
             if existing:
-                if existing["role"] != "writer":
+                if existing["role"] != role:
                     raise DriveSyncError("已存在其他角色", kind="permission_conflict")
                 return dict(permission_id=existing["id"], managed_permission=started)
             if reconcile_only:
@@ -1118,7 +1171,7 @@ class DriveV3Client:
             started = True
             try:
                 created = self._request_json("POST", self._acl_url(folder_id)+"?supportsAllDrives=true&fields=id",
-                                             payload=dict(type="user", role="writer", emailAddress=email))
+                                             payload=dict(type="user", role=role, emailAddress=email))
                 expected = created["id"]
             except DriveSyncError as exc:
                 if not exc.retryable or attempt == 3:
@@ -1126,11 +1179,19 @@ class DriveV3Client:
                 self._sleep_before_retry(_retry_delay(attempt, exc.retry_after))
         raise DriveSyncError("授权未确认", kind="network")
 
-    def remove_user_permission(self, folder_id, permission_id, *, email, managed):
+    @staticmethod
+    def check_reader(rows, email):
+        for p in rows:
+            if (p.get("type") in ("anyone", "group", "domain") or
+                    email and (p.get("emailAddress") or "").casefold() == email.casefold()):
+                if p.get("role") != "reader" or any(d.get("role", "reader") != "reader" for d in p.get("permissionDetails", [])):
+                    raise DriveSyncError("存在外部权限，无法确认公共区只读", kind="permission_conflict")
+
+    def remove_user_permission(self, folder_id, permission_id, *, email, managed, role="writer"):
         rows = self.list_permissions(folder_id)
         target = self._recipient(rows, email, permission_id)
         if target and managed:
-            if target["role"] != "writer":
+            if role not in ("writer", "reader") or target["role"] != role:
                 raise DriveSyncError("权限已被外部修改", kind="permission_conflict")
             url = self._acl_url(folder_id)+"/"+urllib.parse.quote(target["id"], safe="")+"?supportsAllDrives=true"
             self._request_raw("DELETE", url, allow_codes=(204, 404))
@@ -1261,8 +1322,9 @@ class DriveV3Client:
         """纯 Python Drive v3 清空个人 Google Drive 回收站（DELETE /files/trash）。"""
         self._request_raw("DELETE", f"{DRIVE_API_BASE}/files/trash", allow_codes=(200, 204), idempotent=True)
 
-    def list_dir_entries(self, segments: Sequence[str] = ()) -> List[Dict[str, Any]]:
+    def list_dir_entries(self, segments: Sequence[str] = (), *, folder_id=None) -> List[Dict[str, Any]]:
         """列出指定相对路径下的直接子项（目录排前、名称升序，供 `labmon colab drive ls` 复用）。"""
+        public = folder_id is not None
         if segments:
             target = self.resolve_path(segments, use_cache=False)
             if not target or not target.get("id"):
@@ -1278,11 +1340,13 @@ class DriveV3Client:
                 }]
             folder_id = str(target["id"])
         else:
-            folder_id = self.root_id
+            folder_id = folder_id or self.root_id
         rows: List[Dict[str, Any]] = []
         for name, item in self.list_children(folder_id, use_cache=False).items():
             resolved = _resolve_shortcut(item)
             is_dir = resolved.get("mimeType") == FOLDER_MIME
+            if public and not public_source(resolved):
+                continue
             sz_raw = resolved.get("size")
             try:
                 sz = int(sz_raw) if sz_raw is not None and not is_dir else 0
@@ -1504,6 +1568,7 @@ class DriveV3Client:
         exclude_top_dirs: Sequence[str] = (),
         exclude_rel_prefixes: Sequence[str] = (),
         exclude_file_fn: Optional[Callable[[str], bool]] = None,
+        reserve=None,
     ) -> List[Path]:
         """递归下载目录下全部二进制文件到 dest_dir，返回已下载文件路径列表。"""
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1535,6 +1600,8 @@ class DriveV3Client:
                     sub_dir.mkdir(parents=True, exist_ok=True)
                     _walk(cid, sub_dir, depth + 1, rel, visited | {cid})
                 elif mime.startswith("application/vnd.google-apps."):
+                    if reserve:
+                        raise DriveSyncError("公共目录含不支持下载的云端文件", kind="binding_conflict")
                     continue
                 else:
                     if exclude_file_fn and exclude_file_fn(rel):
@@ -1544,6 +1611,8 @@ class DriveV3Client:
                     tasks.append((item, target))
 
         _walk(folder_id, dest_dir, 0, "", {folder_id})
+        if reserve:
+            reserve(sum(int(item["size"]) for item, _ in tasks))
         if not tasks:
             return []
         if self.max_workers <= 1 or len(tasks) == 1:
@@ -3124,6 +3193,157 @@ def _shared_input(cfg, state):
     return None
 
 
+def public_key(pid, binding):
+    """仅对池和目录身份取固定长度的路径键，不读取文件内容。"""
+    data = json.dumps([pid, public_binding(binding)], sort_keys=True)
+    return hashlib.sha256(data.encode()).hexdigest()[:32]
+
+
+def _cache_path(base, rel):
+    path = base / rel
+    if path.resolve() != VM_ROOT.resolve() / path.relative_to(VM_ROOT):
+        raise DriveSyncError("公共缓存路径不能经链接改道", kind="fence")
+    return path
+
+
+def _cache_mode(path, writable=False):
+    if path.is_dir():
+        for parent, dirs, files in os.walk(path):
+            if writable or Path(parent) != path:
+                os.chmod(parent, 0o755 if writable else 0o555)
+            if not writable:
+                for name in files:
+                    os.chmod(os.path.join(parent, name), 0o444)
+    elif not writable:
+        path.chmod(0o444)
+
+
+class _PublicCache:
+    """持池锁检查、下载、发布。租约和引用记录共用一个文件，清理租约即释放硬链接。"""
+
+    def __init__(self, cfg):
+        self.binding = public_binding(cfg["public_binding"])
+        self.key = public_key(cfg["pool_id"], self.binding)
+        self.items = public_assets(cfg["public"])
+        self.root = _cache_path(VM_ROOT, "public/" + self.key)
+        self.state = _cache_path(VM_ROOT, "public-state/" + self.key)
+        self.refs = _cache_path(self.state, "refs")
+        self.index = _cache_path(self.state, "ready.json")
+        self.refs.mkdir(parents=True, exist_ok=True)
+        self.ready = {}
+        self.active = set(self.items)
+
+    def load(self):
+        if self.index.exists():
+            self.ready = json.loads(self.index.read_text(encoding="utf-8"))
+        for ref in self.refs.iterdir():
+            if not ref.is_file() or ref.is_symlink():
+                raise DriveSyncError("缓存引用无法核实", kind="fence")
+            if ref.stat().st_nlink == 1:
+                ref.unlink()
+            else:
+                self.active.update(public_assets(json.loads(ref.read_text(encoding="utf-8"))["items"]))
+
+    @contextlib.contextmanager
+    def writing(self, path):
+        """仅发布或移出条目时临时开放父目录写权限。"""
+        self.root.mkdir(parents=True, exist_ok=True)
+        if not path.parent.exists():
+            self.root.chmod(0o755)
+            try:
+                path.parent.mkdir()
+            finally:
+                self.root.chmod(0o555)
+        path.parent.chmod(0o755)
+        try:
+            yield
+        finally:
+            path.parent.chmod(0o555)
+
+    def evict(self, item):
+        path = _cache_path(self.root, public_assets([item])[0])
+        if path.exists():
+            trash = self.state / ("discard-" + uuid.uuid4().hex)
+            with self.writing(path):
+                if path.is_dir():
+                    path.chmod(0o755)
+                os.replace(path, trash)
+            if trash.is_dir():
+                _cache_mode(trash, writable=True)
+                shutil.rmtree(trash)
+            else:
+                trash.unlink()
+        self.ready.pop(item, None)
+        _atomic_write_json(self.index, self.ready)
+
+    def reserve(self, size):
+        candidates = sorted(self.ready.keys() - self.active, key=lambda item: self.ready[item]["last_used_at"])
+        for item in [*candidates, None]:
+            if shutil.disk_usage(self.state).free >= size + FREE_RESERVE:
+                return
+            if item is None:
+                raise DriveSyncError("公共缓存空间不足，使用中的资源已保留", kind="io")
+            self.evict(item)
+
+    def fetch(self, client, cfg, item):
+        category, name = item.split("/")
+        parent = self.binding["shared_category_ids"][category]
+        src = client.find_child(parent, name, use_cache=False)
+        if not src or src.get("name") != name or src.get("mimeType") == SHORTCUT_MIME:
+            raise DriveSyncError("公共资源不存在或绑定无效", kind="binding_conflict")
+        folder = src["mimeType"] == FOLDER_MIME
+        if not public_source(src):
+            raise DriveSyncError("公共资源须为目录或普通文件", kind="binding_conflict")
+        path = _cache_path(self.root, item)
+        record = self.ready.get(item)
+        if record and path.exists():
+            if (record["source_id"] != src["id"] or folder != path.is_dir()
+                    or not folder and (path.stat().st_size != int(src["size"]) or record.get("md5") != src.get("md5Checksum"))):
+                raise DriveSyncError("公共资源已变化，请使用新的版本名称", kind="binding_conflict")
+            record["last_used_at"] = client.clock()
+            return
+        if path.exists() or record:
+            raise DriveSyncError("公共缓存缺少完整就绪记录", kind="conflict")
+        with tempfile.TemporaryDirectory(dir=self.state) as tmp:
+            target = Path(tmp) / "item"
+            if folder:
+                client.download_tree(src["id"], target, reserve=self.reserve)
+            else:
+                self.reserve(int(src["size"]))
+                client.download_file(src, target)
+            client._req_timeout()
+            _check_prepare_identity(cfg)
+            _cache_mode(target)
+            with self.writing(path):
+                os.replace(target, path)
+                try:
+                    if folder:
+                        path.chmod(0o555)
+                    self.ready[item] = dict(source_id=src["id"], md5=src.get("md5Checksum"), last_used_at=client.clock())
+                    _atomic_write_json(self.index, self.ready)
+                except OSError:
+                    # 索引落盘失败时收回本次副本，下一次准备仍可重试。
+                    _cache_mode(path, writable=True)
+                    os.replace(path, target)
+                    raise
+
+    def prepare(self, client, cfg, stage):
+        import fcntl
+        with _cache_path(self.state, "cache.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _check_prepare_identity(cfg)
+            bind_public(client, cfg["pool_folder_id"], self.binding)
+            self.load()
+            for item in self.items:
+                self.fetch(client, cfg, item)
+            _atomic_write_json(self.index, self.ready)
+            marker = stage / "public.json"
+            _atomic_write_json(marker, dict(key=self.key, items=self.items, attempt_id=cfg["attempt_id"],
+                                           lease_id=cfg["lease_id"], lease_gen=cfg["lease_gen"]))
+            os.link(marker, self.refs / uuid.uuid4().hex)
+        return self.key
+
+
 def _prepare(client, cfg):
     """仅向尚未启动的本代目录原子发布，重复准备不叠加旧输入。"""
     lease = (VM_ROOT / "leases") / validate_ident(cfg["attempt_id"])
@@ -3145,6 +3365,8 @@ def _prepare(client, cfg):
             source = dict(folder_id=cfg.get("folder_id"), remote_spec=cfg["remote_spec"],
                           cwd_rel=result["cwd_rel"], shared=bool(shared))
             (stage / "input.json").write_text(json.dumps(source), encoding="utf-8")
+        if cfg.get("public"):
+            result["public_key"] = _PublicCache(cfg).prepare(client, cfg, stage)
         write_sync_state(stage / "ckpt" / SYNC_STATE_FILE, stage="ok", run_id=cfg["run_id"],
                          attempt_id=cfg["attempt_id"], clock=client.clock)
         jobs = strict_relative(cfg["jobs_name"])

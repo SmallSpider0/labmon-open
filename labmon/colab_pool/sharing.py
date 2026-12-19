@@ -1,6 +1,7 @@
 """池成员 Drive 授权。期望与在途事实分开保存，单池串行，事务外投递。"""
 from __future__ import annotations
 
+import json
 import re
 import secrets
 
@@ -18,7 +19,7 @@ RETRYABLE_ERRORS = TRANSIENT_ERRORS | frozenset({
 })
 SETUP_CODES = ERRORS | {"ready", "pending", "upgrade_required", "no_project", "api_disabled", "project_denied",
                         "scan_incomplete", "enable_pending", "dependencies_missing", "quota_denied"}
-FIELDS = ("sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
+FIELDS = ("drive_public_protocol", "drive_public_ready", "drive_public_code", "sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at", "drive_share_protocol")
 # 离池撤权记录唯一过滤口径（member_management 与池主快照 revocations_count 共用）
 REVOCATION_WHERE = (
     "s.pool_id=? AND (s.state IN ('revoke_pending','revoking','revoke_failed','granting') "
@@ -31,7 +32,7 @@ def revocations_count(conn, pid: str) -> int:
     """统计指定池的离池撤权记录数（与 member_management 的 revocations 列表严格同口径）。"""
     if conn is None or not DB._has_table(conn, "colab_drive_shares"):
         return 0
-    row = conn.execute(f"SELECT COUNT(*) FROM colab_drive_shares s WHERE {REVOCATION_WHERE}", (pid,)).fetchone()
+    row = conn.execute(f"SELECT COUNT(*) FROM {share_view(conn)} s WHERE {REVOCATION_WHERE}", (pid,)).fetchone()
     return int(row[0]) if row else 0
 
 
@@ -47,7 +48,7 @@ def capabilities(raw, *, connected=None):
         and raw.get("drive_setup_code") in (None, "", "setup_required")
     )
     if unconnected:
-        return dict(sync_protocol=0, drive_sync_ready=False, drive_share_protocol=0, drive_scope_level="none",
+        return dict(drive_public_protocol=0, drive_public_ready=False, drive_public_code="setup_required", sync_protocol=0, drive_sync_ready=False, drive_share_protocol=0, drive_scope_level="none",
                     drive_setup_code="setup_required", drive_share_ready=False, drive_checked_at=0)
     protocol = int(raw.get("drive_share_protocol") == 1)
     scope = raw.get("drive_scope_level")
@@ -60,23 +61,38 @@ def capabilities(raw, *, connected=None):
     checked = raw.get("drive_checked_at")
     ready = level != "none" and code == "ready" and raw.get("drive_share_ready") is True
     sync = int(raw.get("sync_protocol") == 1)
-    return dict(sync_protocol=sync, drive_sync_ready=bool(sync and ready and level == "full" and raw.get("drive_sync_ready") is True),
+    public = int(raw.get("drive_public_protocol") == 1)
+    error = raw.get("drive_public_code")
+    return dict(drive_public_protocol=public, drive_public_ready=bool(public and ready and raw.get("drive_public_ready") is True),
+                drive_public_code=error if isinstance(error, str) and error in SETUP_CODES else "upgrade_required",
+                sync_protocol=sync, drive_sync_ready=bool(sync and ready and level == "full" and raw.get("drive_sync_ready") is True),
                 drive_share_protocol=protocol, drive_scope_level=level, drive_setup_code=code,
                 drive_share_ready=ready,
                 drive_checked_at=checked if isinstance(checked, (int, float)) and 0 < checked < 1e12 else 0)
 
 
-def _one(conn, where, values):
-    cur = conn.execute("SELECT * FROM colab_drive_shares WHERE " + where, values)
+def share_view(conn):
+    return "colab_all_shares" if DB._has_table(conn, "colab_public_shares") else "colab_drive_shares"
+
+
+_TABLE = {"personal": "colab_drive_shares", "public": "colab_public_shares"}
+
+
+def _one(conn, where, values, scope=None):
+    table = _TABLE[scope] if scope else share_view(conn)
+    cur = conn.execute(f"SELECT * FROM {table} WHERE " + where, values)
     row = cur.fetchone()
-    return dict(zip((c[0] for c in cur.description), row)) if row else None
+    if row:
+        result = dict(zip((c[0] for c in cur.description), row))
+        result.setdefault("scope", scope or "personal")
+        return result
 
 
 def shared_folder(conn, pid, user):
     """仅返回当前已完成共享且未退役的成员目录。"""
     if not DB._has_table(conn, "colab_drive_shares"):
         return None
-    row = _one(conn, "pool_id=? AND user=? COLLATE NOCASE", (pid, user))
+    row = _one(conn, "pool_id=? AND user=? COLLATE NOCASE", (pid, user), "personal")
     if row and row["state"] == "shared" and not row["retired"] and not row["error_code"]:
         return row["folder_id"]
     return None
@@ -84,8 +100,8 @@ def shared_folder(conn, pid, user):
 
 def _save(conn, r, now):
     r["updated_at"] = now
-    cols = ",".join(f"{k}=:{k}" for k in r if k not in ("pool_id", "user"))
-    conn.execute(f"UPDATE colab_drive_shares SET {cols} WHERE pool_id=:pool_id AND user=:user", r)
+    cols = ",".join(f"{k}=:{k}" for k in r if k not in ("pool_id", "user", "scope"))
+    conn.execute(f"UPDATE {_TABLE[r['scope']]} SET {cols} WHERE pool_id=:pool_id AND user=:user", r)
     DB.colab_bump_gen(conn, kind="balance")
 
 
@@ -110,11 +126,48 @@ def _reconcile(r, now):
 
 
 def set_share_target_in_tx(conn, pid, user, email, now, *, accepted=None, leaving=False):
-    r = _one(conn, "pool_id=? AND user=?", (pid, user))
+    _target(conn, pid, user, email, now, accepted, leaving, "personal")
+    if root := DB.colab_public_root(conn, pid):
+        _target(conn, pid, user, email, now, accepted, leaving, "public", root["shared_id"])
+
+
+def public_root_matches(pid, raw):
+    """供给端丢失本地配置后重新体检，也不能静默更换看板已绑定的目录。"""
+    from .. import colab_drive_sync as DS
+    try:
+        binding = DS.public_binding(raw)
+    except DS.DriveSyncError:
+        return False
+    with DB.colab_read_conn() as conn:
+        old = DB.colab_public_root(conn, pid) if conn is not None else None
+    return not old or old == binding
+
+
+def bind_root(conn, pid, raw, now):
+    """首次体检补齐已有成员的期望授权，拒绝静默更换绑定。"""
+    from .. import colab_drive_sync as DS
+    try:
+        binding = DS.public_binding(raw)
+    except DS.DriveSyncError:
+        return
+    old = DB.colab_public_root(conn, pid)
+    if old:
+        return
+    conn.execute("INSERT INTO colab_public_roots VALUES(?,?)", (pid, json.dumps(binding)))
+    for name, email, invite in conn.execute("""
+            SELECT m.user,s.desired_email,s.accepted_invite FROM colab_pool_members m
+            LEFT JOIN colab_drive_shares s ON m.pool_id=s.pool_id AND m.user=s.user
+            WHERE m.pool_id=? AND m.role='member'""", (pid,)):
+        _target(conn, pid, name, email, now, invite, False, "public", binding["shared_id"])
+    DB.colab_bump_gen(conn, kind="balance")
+
+
+def _target(conn, pid, user, email, now, accepted, leaving, scope, folder=None):
+    r = _one(conn, "pool_id=? AND user=?", (pid, user), scope)
     if not r:
-        conn.execute("""INSERT INTO colab_drive_shares(pool_id,user,binding_id,state,updated_at)
-                        VALUES(?,?,?,'needs_email',?)""", (pid, user, secrets.token_hex(16), now))
-        r = _one(conn, "pool_id=? AND user=?", (pid, user))
+        conn.execute(f"""INSERT INTO {_TABLE[scope]}(pool_id,user,binding_id,state,updated_at,folder_id)
+                        VALUES(?,?,?,'needs_email',?,?)""", (pid, user, secrets.token_hex(16), now, folder))
+        r = _one(conn, "pool_id=? AND user=?", (pid, user), scope)
     elif r["desired_email"] != email or leaving or accepted:
         r["generation"] += 1
     if accepted or leaving:
@@ -126,8 +179,8 @@ def set_share_target_in_tx(conn, pid, user, email, now, *, accepted=None, leavin
 
 def retry_share(conn, pid, user, now):
     from .model import ColabPoolError
-    r = _one(conn, "pool_id=? AND user=?", (pid, user))
-    if not r or r["state"] not in ("grant_failed", "revoke_failed"):
+    r = _one(conn, "pool_id=? AND user=? AND state IN ('grant_failed','revoke_failed')", (pid, user))
+    if not r:
         raise ColabPoolError(409, "当前没有可重试的目录操作")
     if r["retired"] == 1 and r["state"] == "grant_failed":
         r.update(binding_id=secrets.token_hex(16), folder_id=None, web_view_link=None, retired=2)
@@ -136,13 +189,15 @@ def retry_share(conn, pid, user, now):
     return {"ok": True}
 
 
-def _due(conn, pid, now):
+def _due(conn, pid, now, heartbeat=None):
+    heartbeat = heartbeat or {}
     current = _one(conn, "pool_id=? AND state IN ('granting','revoking')", (pid,))
     if current:
         return current
     for action in ("revoke", "grant"):
+        enabled = heartbeat.get("drive_public_ready" if action == "grant" else "drive_public_protocol")
         row = _one(conn, "pool_id=? AND state IN (?,?) AND next_retry_at<=? ORDER BY next_retry_at LIMIT 1",
-                   (pid, action+"_pending", action+"_failed", now))
+                   (pid, action+"_pending", action+"_failed", now), None if enabled else "personal")
         if row:
             return row
     return None
@@ -155,21 +210,39 @@ def dispatch(pid, heartbeat, now):
     with DB.colab_read_conn() as conn:
         if conn is None or not DB._has_table(conn, "colab_drive_shares"):
             return
-        r = _due(conn, pid, now)
+        r = _due(conn, pid, now, heartbeat)
     if not r:
         return
     if not r["op_id"]:
         with DB.colab_write_tx("登记目录操作") as conn:
-            r = _due(conn, pid, now)
+            r = _due(conn, pid, now, heartbeat)
             if not r:
                 return
             if not r["op_id"]:
                 grant = r["state"].startswith("grant")
+                if not grant and r["scope"] == "public" and _retain_reader(conn, r, now):
+                    return
                 r.update(op_id="share-"+secrets.token_hex(16), op_generation=r["generation"],
                          op_email=r["desired_email"] if grant else r["granted_email"],
                          state="granting" if grant else "revoking", next_retry_at=None)
                 _save(conn, r, now)
     agent.provider_enqueue(pid, _op(r), dict(binding_id=r["binding_id"], generation=r["op_generation"]), op_id=r["op_id"], t=now)
+
+
+def _retain_reader(conn, r, now):
+    """同一邮箱只对应一条公共权限，最后一位使用者才撤销。"""
+    other = _one(conn, """pool_id=? AND user<>? AND folder_id=? AND desired_email=? COLLATE NOCASE
+                          AND state='shared' AND permission_id=?""",
+                 (r["pool_id"], r["user"], r["folder_id"], r["granted_email"], r["permission_id"]), "public")
+    if not other:
+        return False
+    if r["managed_permission"]:
+        other["managed_permission"] = 1
+        _save(conn, other, now)
+    r.update(granted_email=None, permission_id=None, managed_permission=0)
+    _reconcile(r, now)
+    _save(conn, r, now)
+    return True
 
 
 def _op(r):
@@ -182,7 +255,7 @@ def materialize(pid, cmd):
     if (not r or cmd["op"] != _op(r) or cmd["payload"].get("generation") != r["op_generation"]
             or cmd["payload"].get("binding_id") != r["binding_id"]):
         return None
-    payload = dict(binding_id=r["binding_id"], generation=r["op_generation"], user=r["user"],
+    payload = dict(scope=r["scope"], binding_id=r["binding_id"], generation=r["op_generation"], user=r["user"],
                    google_email=r["op_email"], folder_id=r["folder_id"], permission_id=r["permission_id"],
                    managed_permission=bool(r["managed_permission"]), fresh_only=r["retired"] == 2,
                    previous_attempt=bool(r["uncertain_email"]))
@@ -213,7 +286,7 @@ def apply_ack(pid, body, now):
     with DB.colab_write_tx("确认目录授权") as conn:
         r = _one(conn, "pool_id=? AND op_id=?", (pid, oid))
         if not r:
-            if conn.execute("SELECT 1 FROM colab_drive_shares WHERE pool_id=? AND last_op=?", (pid, oid)).fetchone():
+            if conn.execute("SELECT 1 FROM colab_all_shares WHERE pool_id=? AND last_op=?", (pid, oid)).fetchone():
                 return
             raise ColabPoolError(403, "目录操作不属于当前池或已经结束")
         if (body["op"] != _op(r) or body.get("binding_id") != r["binding_id"]

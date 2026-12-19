@@ -77,6 +77,39 @@ class SharingTest(MediumTest):
                     ok=True, folder_id=folder, permission_id="perm", managed_permission=True)
         pool.handle_provider_ack(self.pid, body, provider_id="local")
 
+    def test_public_remove_and_delete(self):
+        from labmon import colab_drive_sync as sync
+        from labmon.colab_pool import sharing
+        root = dict(shared_id="demo", shared_category_ids={c: "demo-"+c for c in sync.SYNC_ASSETS})
+        with store.colab_write_tx("合成公共目录") as conn:
+            sharing.bind_root(conn, self.pid, root, 100)
+        hb = dict(sessions=[], reconciled=True, drive_share_protocol=1, drive_scope_level="full",
+                  drive_share_ready=True, drive_setup_code="ready", drive_public_protocol=1,
+                  drive_public_ready=True, public_binding=root)
+
+        def consume(op):
+            seen = set()
+            for _ in range(2):
+                pool.handle_provider_heartbeat(self.pid, hb, provider_id="local")
+                cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
+                self.assertEqual(cmd["op"], op)
+                scope = cmd["payload"]["scope"]
+                seen.add(scope)
+                self.ack(cmd, "demo" if scope == "public" else "home")
+            self.assertEqual(seen, {"personal", "public"})
+
+        for name in ("maple", "river"):
+            fixtures.add_account(name, "user", t=100)
+            self.join(name)
+            consume("drive_grant")
+            if name == "maple":
+                pool.remove_member(self.pid, name, who="alpha")
+            else:
+                pool.remove_user_memberships(name)
+            consume("drive_revoke")
+            self.assertFalse(pool.is_member(self.pid, name))
+            self.assertFalse(pool.member_management(self.pid, who="alpha")["revocations"])
+
     def test_multiple_pools_change_and_clear(self):
         first = self.pid
         self.join()

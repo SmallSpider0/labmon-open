@@ -1374,7 +1374,7 @@ def _queue_busy_counts_in_conn(
 def _row_to_sched_job(r: tuple[Any, ...], pid: str) -> dict[str, Any]:
     sub = str(r[7] or "")
     opts = job_resource_hints(r[11], str(r[6]))
-    if not ("drive" in opts or "pull" in opts):
+    if "public=" in str(r[6]) or not ("drive" in opts or "pull" in opts):
         try:
             opts.update(_drive_hints(str(r[6])))
         except ColabPoolError:

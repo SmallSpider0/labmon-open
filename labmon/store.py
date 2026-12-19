@@ -91,7 +91,7 @@ class StoreStats(TypedDict):
     rows: dict[str, int]
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 _ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
@@ -405,6 +405,53 @@ _DDL = (
 )
 
 
+# 两类授权使用相同列和索引。旧版只读个人表，不能把公共目录误当个人根。
+_SHARE_SCHEMA = (
+        """
+        CREATE TABLE IF NOT EXISTS colab_drive_shares (
+            pool_id TEXT NOT NULL,
+            user TEXT NOT NULL COLLATE NOCASE,
+
+            binding_id TEXT NOT NULL,
+            accepted_invite TEXT,
+            retired INTEGER NOT NULL DEFAULT 0,
+            op_generation INTEGER,
+            op_email TEXT,
+            uncertain_email TEXT,
+            last_op TEXT,
+            generation INTEGER NOT NULL DEFAULT 1,
+
+            desired_email TEXT,
+            granted_email TEXT,
+
+            folder_id TEXT,
+            web_view_link TEXT,
+            permission_id TEXT,
+
+            managed_permission INTEGER NOT NULL DEFAULT 0,
+
+            state TEXT NOT NULL,
+            op_id TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at REAL,
+            error_code TEXT,
+
+            updated_at REAL NOT NULL,
+
+            PRIMARY KEY(pool_id, user)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_colab_drive_shares_due
+            ON colab_drive_shares(pool_id, state, next_retry_at)
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_colab_drive_shares_op
+            ON colab_drive_shares(op_id)
+            WHERE op_id IS NOT NULL
+        """,
+)
+
 _SCHEMA_STEPS = {
     1: _DDL,
     2: ("""
@@ -622,49 +669,7 @@ _SCHEMA_STEPS = {
         CREATE INDEX IF NOT EXISTS idx_colab_invites_user
             ON colab_pool_invites(user, created_at)
         """,
-        """
-        CREATE TABLE IF NOT EXISTS colab_drive_shares (
-            pool_id TEXT NOT NULL,
-            user TEXT NOT NULL COLLATE NOCASE,
-
-            binding_id TEXT NOT NULL,
-            accepted_invite TEXT,
-            retired INTEGER NOT NULL DEFAULT 0,
-            op_generation INTEGER,
-            op_email TEXT,
-            uncertain_email TEXT,
-            last_op TEXT,
-            generation INTEGER NOT NULL DEFAULT 1,
-
-            desired_email TEXT,
-            granted_email TEXT,
-
-            folder_id TEXT,
-            web_view_link TEXT,
-            permission_id TEXT,
-
-            managed_permission INTEGER NOT NULL DEFAULT 0,
-
-            state TEXT NOT NULL,
-            op_id TEXT,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            next_retry_at REAL,
-            error_code TEXT,
-
-            updated_at REAL NOT NULL,
-
-            PRIMARY KEY(pool_id, user)
-        )
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS idx_colab_drive_shares_due
-            ON colab_drive_shares(pool_id, state, next_retry_at)
-        """,
-        """
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_colab_drive_shares_op
-            ON colab_drive_shares(op_id)
-            WHERE op_id IS NOT NULL
-        """,
+        *_SHARE_SCHEMA,
     ),
     7: (),
     8: (
@@ -672,6 +677,23 @@ _SCHEMA_STEPS = {
         """CREATE TABLE IF NOT EXISTS colab_retired_owner_dirs (
             pool_id TEXT NOT NULL, folder_id TEXT NOT NULL, PRIMARY KEY(pool_id, folder_id)
         )""",
+    ),
+    9: (
+        *(stmt.replace("colab_drive_shares", "colab_public_shares") for stmt in _SHARE_SCHEMA),
+        """CREATE VIEW IF NOT EXISTS colab_all_shares AS
+           SELECT 'personal' AS scope,* FROM colab_drive_shares
+           UNION ALL SELECT 'public',* FROM colab_public_shares""",
+        """CREATE TABLE IF NOT EXISTS colab_public_roots (
+            pool_id TEXT PRIMARY KEY REFERENCES colab_pools(pool_id) ON DELETE CASCADE,
+            binding TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS colab_public_refs (
+            pool_id TEXT NOT NULL, shared_id TEXT NOT NULL, resource TEXT NOT NULL,
+            job_id INTEGER NOT NULL, attempt_id TEXT NOT NULL, lease_id TEXT NOT NULL,
+            lease_gen INTEGER NOT NULL, last_used_at REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(pool_id, shared_id, resource, attempt_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_public_active ON colab_public_refs(pool_id,attempt_id) WHERE active=1",
     ),
 }
 
@@ -1341,6 +1363,13 @@ def reserved_colab_job_ids(grab: Mapping[str, Any]) -> set[int]:
     reserved = launching_job_ids(grab)
     reserved.update(t["job_id"] for t in grab.get("tasks", ()) if t.get("status") in INFLIGHT_GRAB_STATES and t.get("job_id"))
     return reserved
+
+
+def colab_public_root(conn, pid):
+    if _has_table(conn, "colab_public_roots"):
+        row = conn.execute("SELECT binding FROM colab_public_roots WHERE pool_id=?", (pid,)).fetchone()
+        if row:
+            return json.loads(row[0])
 
 
 def colab_job_hints(job: JsonRow) -> JsonRow:

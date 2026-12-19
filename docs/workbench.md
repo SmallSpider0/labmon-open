@@ -168,6 +168,7 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 | `fleet_usage` 纳入组内使用记录 | ✓ | — | — | ✓ | ✓ | — | — | ✓ | ✓ | — | — | — |
 | `task_env` 统一任务环境变量（$LABMON_PROJ / $LABMON_PUBLIC / $LABMON_SHARED / 硬件自省） | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
 | `colab_drive_share` Colab 池个人目录授权 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
+| `colab_drive_public` Colab 池公共资源 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_drive_sync` Colab 池自动同步 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_pool_admission` Colab 池寿命与 CU 准入 | — | — | — | — | — | — | — | — | — | — | — | ✓ |
 | `colab_vm_slots` Colab 同卡任务隔离 | — | — | — | — | — | — | — | — | — | — | — | ✓ |

@@ -300,33 +300,36 @@ k 为正时，已有卡释放后可按原探测值补位。30 分钟后仍需超
 
 Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revision`）、`colab_pool_invites`（独立待接受邀请表，存在即 `pending`）与 `colab_drive_shares`（目录绑定、代次 `generation`、期望/已授权/待核实收件人、目录/权限标识与补偿重试状态）；既有 `colab_pool_members` 保持纯正式成员语义，迁移不改动存量正式成员。
 
+Schema v9 增加 `colab_public_roots`、`colab_public_shares` 与 `colab_public_refs`。供给端心跳用 `drive_public_protocol=1`、`drive_public_ready`、`drive_public_code` 报告公共区体检结果，`public_binding` 包含 `shared_id` 和 `shared_category_ids`。`GET /api/colab/pools` 仅向本池池主及已获读权限的当前成员返回 `public_drive` 绑定。池主另可见按资源汇总的 `usage`，含活跃租约数 `active` 与末次引用时间 `last_used_at`（Unix 秒）。成员管理中的 `public_share` 单列授权状态。
+
 - **原子接受与离池撤权**：
   - `POST /api/colab/pools/<pid>/members/accept`（`{invite_id, google_email?}`，已有邮箱可省、首次必填）在账号互斥与单个 SQLite 写事务内校验邀请归属、规范化保存邮箱、消费邀请、写入正式成员、递增 `members_ver` 并登记本池及受邮箱修改影响池的授权意图；任一步失败整笔回滚。
   - 改邮箱按所有正式成员池先撤旧再授新；清空邮箱仅撤销托管 Drive 权限，保留算力资格与历史文件。退出（`leave`）、移出（`remove`）与删号统一走 `_revoke_member_in_tx`，立即失效看板资格并持久化撤权意图（供给端离线期间保留直至确认完成），不删除历史结果文件。存在未清理托管权限或在途操作时阻断删除池主账号。
 - **权限边界与投影隔离**：
   - `/overview.json` 顶层新增 `colab_invitation_count`（待接受邀请数）；`colab_pools[]` 仅含正式所属池，其 `my_drive` 仅含 `{state, error_code, can_retry}` 摘要、不含目录链接；仅池主视角附带 `pending_invites_count`（本池待接受邀请整数计数）、`revocations_count`（本池离池撤权记录整数计数，与 `GET /api/colab/pools/<pid>/members` 的 `revocations` 同口径）与 `has_custom_config`（是否保存过任意非默认池配置或抢卡策略，布尔值），非池主视角均剥离（`/api/colab/pools` 与 `/api/colab/pools/<pid>` 同口径）。
   - `GET /api/colab/pools` 与 `GET /api/colab/pools/<pid>` 在非池主成员 `my_drive.state === "shared"` 时附加规范 `folder_id`、`webViewLink`（严格校验 `https://drive.google.com/drive/folders/<id>`）与 `can_fetch: null`。
-  - 仅 `GET /api/colab/pools/<pid>/members` 向池主及同池授权管理员（角色与实际作用域均为 `admin`）返回其他正式成员邮箱（`active[]`），且不下发他人目录链接；`pending[]` 不含邮箱，`revocations[]` 不展示完整历史邮箱。
+  - 仅 `GET /api/colab/pools/<pid>/members` 向池主及同池授权管理员（角色与实际作用域均为 `admin`）返回其他正式成员邮箱（`active[]`），且不下发他人目录链接；`pending[]` 不含邮箱，`revocations[]` 用 `scope` 区分个人与公共撤权，不展示完整历史邮箱。
   - 失败响应读 `error`：`400` 参数或邮箱非法、`401` 未登录、`403` 无权限或资格失效、`404` 账号不存在、`409` 已入池/邀请已结束/不可重试/池主不可退出/备机 `standby`。
 - **团队桌面 OAuth 客户端与纯 Python Drive-only 体检及 Provider `drive_grant` / `drive_revoke` 协议**：
   - `GET /api/colab/drive-oauth-client`（`read` 作用域，已登录成员可读，标 `Cache-Control: private, no-store`，备机回 409 `standby`）：返回团队桌面 Google Drive OAuth 客户端配置状态 `{configured, client_id_masked, app_name, updated_at, updated_by, can_manage}`，默认绝不返回 `client_secret`；仅本机 CLI 显式带 `?for=cli` 时在已登录态按需附带换 token 所需的 `client_id`、`client_secret`、`auth_uri`、`token_uri`。`POST /api/colab/drive-oauth-client` 与 `DELETE /api/colab/drive-oauth-client` 严控 `admin=True, lan=True` + 主备租约门控，接受 Google Cloud 下载的桌面应用 JSON（`{"installed": {...}}` 或 `{"raw_json": "..."}`）或显式 `{client_id, client_secret, app_name?}`（拒绝 Web 应用），以 `0600` 原子保存于 `state_root()/colab_drive_oauth_client.json`（已入 `backup.SKIP` 不进冷备），仅返脱敏摘要、绝不回显或打印 `client_secret`。看板绝不存储任何成员的 `refresh_token` / `access_token`。
   - `POST /api/colab/provider/heartbeat` 携带能力字段：`drive_scope_level`（`"full"|"app_only"|"none"`）、`drive_share_ready`（bool）、`drive_sync_ready`（bool）、`drive_setup_code`（白名单体检码）、`drive_checked_at`（Unix 秒，0 表示未知）与 `drive_share_protocol` / `sync_protocol`（`0|1`）。守护重启时，若本机绑定和授权仍匹配，首帧沿用上次共享与同步均就绪的结果和原体检时间，后台自动复检。已就绪时首次遇到 `network` 或 `rate_limit` 保留原结果和时间，30 秒后复检，连续失败两次才上报网络波动。其他错误当轮上报。池主完成一次 `labmon colab drive-login` 与 `labmon colab drive-setup --pool <pid>` 后，纯 Python Drive-only OAuth 一步同时就绪本机目录自动共享/撤权与远端 VM 全自动三段同步（`drive_scope_level="full"`、`drive_share_ready=true`、`drive_sync_ready=true`）。
-  - 看板租约主节点接收有效心跳后按池串行投递（优先撤权、空闲零写），发件箱不存邮箱、出队实时组装 `binding_id`/`generation`/`user`/`google_email`/`folder_id`/`permission_id`/`managed_permission`/`fresh_only`/`previous_attempt`/`reconcile_only`；供给端用独立后台线程串行执行权限操作（仅管理 `<pool_root>/users/<成员>/`，分页核对权限后再建 `user/writer` 防重复发信，只删托管权限），看板先提交数据库再确认发件箱，迟到授权若期望已变自动补撤。
+  - 看板租约主节点接收有效心跳后按池串行投递（优先撤权、空闲零写），发件箱不存邮箱、出队实时组装 `binding_id`/`generation`/`user`/`google_email`/`folder_id`/`permission_id`/`managed_permission`/`fresh_only`/`previous_attempt`/`reconcile_only`；供给端用独立后台线程串行执行权限操作。`scope=personal` 仅在 `users/<成员>/` 授予 `writer`，`scope=public` 仅在 `shared/` 授予 `reader`，池根不授权。分页确认来源和角色，继承写权限冲突时不确认只读。换邮箱先撤旧权限，离池或删号同时撤两处受管权限。看板先提交数据库再确认发件箱，迟到授权若期望已变自动补撤。
   - `drive_share.state` 取 `needs_email`、`waiting_provider`、`waiting_setup`、`grant_pending`、`granting`、`shared`、`grant_failed`、`revoke_pending`、`revoking`、`revoke_failed`、`revoked`。脱敏错误码白名单：`network`、`rate_limit`、`recipient_invalid`、`policy`、`binding_conflict`、`permission_conflict`、`external_access`（托管已撤但仍存在外部/继承访问来源）、`scope_unknown`、`scope_insufficient`、`login_required`、`oauth_client_missing`、`token_expired`（刷新命中 `invalid_grant`）、`setup_required`、`unknown`；体检码另含 `ready`、`pending`、`upgrade_required`。
 
 ### Colab 池全自动三段 Drive 同步、行尾提示与本人交付投影
 
-- **行尾同步提示与 `queue_add` 返回**：Colab 池队列行尾（`#` 注释，复用 `worker.pure.job_body` 边界）新增 `drive=<相对子目录>`、`drive=none` 与 `pull=none`：
+- **行尾同步提示与 `queue_add` 返回**：Colab 池队列行尾（`#` 注释，复用 `worker.pure.job_body` 边界）新增 `drive=<相对子目录>`、`drive=none`、`pull=none` 与 `public=`：
   - 池主未关闭同步且任务未指定目录，供给端具备自动同步（`drive_sync_ready=true`）且本人目录已共享：自动预拉 `<本人目录>/projects/<project_id>/`、运行中按 `.sync_token` 自动增量回传断点、结束后自动回传产物与完整日志（确认项目目录不存在时按空输入启动）；
   - 在默认项目目录或 `drive=` 指定目录下，自动同步只从 `checkpoints/<job_id>/` 恢复、增量写入和清理断点。同一任务重试沿用该分区，新任务即使同名也使用新分区。旧 `checkpoints/` 根下的断点保留供显式取回，自动同步不读取或迁移。
-  - `pull=none`：跳过输入与历史断点拉取，可复用已有工作区，仍回传新断点与产物；
+  - `public=datasets/flowers-v1,weights/orbit-v2` 声明 1 至 32 个互异的 `分类/名称`，分类限 `datasets`、`weights`、`envs`。禁止空段、保留名、子路径与重复键。与 `needs=` 独立，不能和 `drive=none` 同用。准备计划冻结目录绑定和授权代次，回执带 `public_key`。公共授权未就绪只阻止依赖它的任务。
+  - `pull=none`：跳过个人输入与历史断点拉取，仍准备声明的公共资源，可复用已有工作区，仍回传新断点与产物；
   - `drive=none`：优先级最高，完全关闭本次三段同步与交付等待；
   - `drive=<相对子目录>`：相对本人目录，与 `drive push --drive` 共用校验。上传成功返回清单参数（JSON 的 `queue_hint`）和复用提示。目录名不可用 `none`，严格拦截空值、空白、逗号、重复键、绝对路径、远端前缀、反斜杠、`..`/`.` 段、重复分隔符与非法 `pull` 值（回 400）；
   - `POST /api/queue/add` 对 Colab 池新增返回 `job_ids`（任务名到数字 `job_id` 映射）；冷启与热卡复用统一注入共享下载缓存 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`。
 - **心跳协议与排队/热卡状态**：
   - `POST /api/colab/provider/heartbeat` 扩展 `sync_protocol`（`0|1`）、`drive_sync_ready`（仅 `sync_protocol=1`、`drive_share_ready=true`、`drive_scope_level="full"` 且供给端明确就绪时为 `true`）、`owner_folder_id` 与 `sync_receipts[]`，响应返回 `sync_assignments[]`；`effective_require_drive_sync` 优先采用池主显式配置，未配置时按共享或同步能力判断。显式关闭后新任务默认不自动同步，明确指定 Drive 输入的任务与已签交付仍按各自计划执行。
   - 自动上传核验清单后，`push_out` 随 `final_ok=true` 返回 `final_gen`、任务、租约、启动身份与成员目录 `member_folder_id`，`folder_id` 仍指产物目录。旧端字段不全时供给端用 `inspect_drive` 复核。供给端按完整计划保存 `verified` 回执，心跳重发至看板回显匹配摘要，再由 VM 在锁内核对本代身份、产物目录和两份代次并接受 `accept`。仅有摘要仍下发计划，双端确认后等待 `cleaned` 期间停发。热卡准备就绪、尚未开始计算时不派上传检查。
-  - 自动准备、断点和产物回传共用心跳给出的 `remaining_s`，每轮最多 300 秒。传输有进展时，VM 每隔至少 15 秒发一行固定心跳。连续 60 秒无输出即超时，首次瞬断约 5 秒后可在后续心跳重试。脚本探测不带凭据，每次上传凭据前重查租约。探测、上传凭据、异常补删各限 15、20、15 秒。元数据和小文件请求最多 20 秒，分块传输单次最多 90 秒。供给端日志仅记池与会话摘要、阶段、尝试序号、步骤、耗时和错误分类。
+  - 自动准备、断点和产物回传共用心跳给出的 `remaining_s`，声明公共资源的准备阶段最多 1200 秒，其余每轮最多 300 秒。传输有进展时，VM 每隔至少 15 秒发一行固定心跳。连续 60 秒无输出即超时，首次瞬断约 5 秒后可在后续心跳重试。脚本探测不带凭据，每次上传凭据前重查租约。探测、上传凭据、异常补删各限 15、20、15 秒。元数据和小文件请求最多 20 秒，分块传输单次最多 90 秒。供给端日志仅记池与会话摘要、阶段、尝试序号、步骤、耗时和错误分类。
   - 热卡首槽准备取消、失败或启动明确拒收后，卡进入 `reconcile_hold`。追加槽仅撤销自身准备。心跳下发 `drive_stage="cancel_prepare"`，不含文件计划，撤权后仍可清理。供给端确认 VM 已撤销预约后回报 `state="prepare_cancelled"`。实例、启动操作、租约、代次、任务与尝试全部匹配后，首槽已申请释卡或达到三次失败阈值的转入 `releasing`，其余首槽恢复 `warm_idle`。断连期间下一单不计准备时间。
   - 可见排队预览行可带 `drive_stage="preparing"` 与 `drive_block_reason`（`invalid_drive`、`drive_auth_upgrade_required`、`drive_binding_pending`、`drive_not_ready`）；他人匿名行剥离上述明细。
 - **本人交付投影（`drive_result`）与 `waits.py` 交付等待**：
@@ -352,6 +355,7 @@ Schema v6 增量新增 `account_google`（本人 Google 邮箱与递增 `revisio
   - **严格按查看者与绑定裁剪**：仅任务提交者本人且仍为当前正式池成员、目录绑定及代次一致且 `state === "confirmed"` 时，才附带 `relative_dir`/`folder_id`/`webViewLink`（同 `web_url`）/`generation`/`run_id`/`fetch_command`；其他有权查看任务的成员或管理员最多可见状态、时间或错误码；公共快照与等待游标绝不写入目录链接，`/api/wait` 去重键区分用户、项目与池/绑定签名。
   - `labmon wait --job` 独立保留计算状态 `st`（`done`/`failed`/`voided` 均可交付成功）：计算结束但交付处于 `preparing`/`pushing_ckpt`/`finalizing`/`pushing_out`/`rescuing` 时 `final=false` 继续等待；确认交付后直接打印 `fetch_command` 与 `webViewLink`；交付 `expired` 退出码返回 `1`；定向告警仅发给本人（`drive:<attempt_id>:<rescuing|expired>`）。
 - **成员本机 AI 优先推拉 CLI（看板零文件中转，纯 Python Drive OAuth）**：
+  - `labmon colab drive ls <pool_id> --public [--category datasets|weights|envs] [--json]` 使用本人凭据列出池内正式公共资源，禁止指定个人路径或项目。
   - `labmon colab drive ls <pool_id> [--project <id>] [--path <子路径>] [--json]`：经看板定位本人共享目录后列出远端文件与子目录；
   - `labmon colab drive push <pool_id> --project <id> <目录或包> [--drive <相对子目录>] [--json]`：经看板定位本人目录后从本机直传 Drive，默认规整为轻量源码包 `source.tar.gz`（跳过 `.git`/venv/缓存/密钥/大数据集与权重，限 5 万文件 / 100 MiB）；
   - `labmon colab drive fetch <pool_id> --project <id> --job <整数> [--attempt-id <尝试>] --dst <目录> [--json]`：核对目录、任务、尝试、实例与清单代次后取回 `output/` 与根下 `<任务名>.log`（未指定尝试查本人最新尝试，未确认不回退旧结果）。首次使用前在本机运行一次 `labmon colab drive-login`（授权范围不足或过期时提示重新运行 `drive-login`，也提供次级网页直链应急查看）。

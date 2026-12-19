@@ -1323,6 +1323,7 @@ class ColabHostDaemon:
                 "sessions_complete": bool(eff_ok and not ambiguous),
                 "control_gen": self.state.control_gen(),
                 **self.sharing.report, "sync_protocol": 1,
+                "public_binding": self.sharing.public,
                 "owner_folder_id": self.sharing.runtime[1]["owner_id"] if self.sharing.runtime else None,
                 "sync_receipts": self.auto_sync.receipts(),
                 "drive_available": bool(self.drive_auth is not None or self.sharing.runtime is not None or CD.has_local_drive_auth()),
@@ -1662,6 +1663,8 @@ class ColabHostDaemon:
         if payload.get("pool_id"):
             from .colab_pool import drive_plan
             env["PIP_CACHE_DIR"] = drive_plan.PIP_CACHE
+            if payload.get("public_key"):
+                env["LABMON_PREPARED_PUBLIC"] = payload["public_key"]
             env["LABMON_COLAB_POOL"] = str(payload["pool_id"])
             env["LABMON_HIGH_MEM"] = "1" if payload.get("high_mem") else "0"
             if payload.get("submitted_by"):

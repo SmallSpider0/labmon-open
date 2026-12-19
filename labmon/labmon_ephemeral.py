@@ -2552,7 +2552,7 @@ def guard_status(args):
         reply.update(module["drive_status"](state))
     if slots:
         reply["slots"] = [{k: slot.get(k) for k in fields} for slot in slots.values() if not slot.get("cleaned")]
-    return dict(reply, accepted=accepted)
+    return dict(reply, accepted=accepted, drive_public_protocol=module.get("PUBLIC_PROTOCOL", 0))
 
 
 def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:

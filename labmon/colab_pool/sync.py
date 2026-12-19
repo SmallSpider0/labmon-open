@@ -4,7 +4,7 @@ from __future__ import annotations
 import secrets
 
 from .. import store as DB
-from ..colab_drive_sync import DriveSyncError, delivery_proof, valid_delivery
+from ..colab_drive_sync import DriveSyncError, public_key, delivery_proof, valid_delivery
 from . import drive_plan as DP
 from .guard import delivery_deadline
 from .attempts import DRIVE_KEYS, settle_stopped_in_tx, record_stage, mark_not_started, rollback_prepare, clear_reset, _enter_releasing_in_tx, _is_project_archived, _update_attempt_meta_in_tx
@@ -16,7 +16,7 @@ def _owner_binding(conn, pid, fid, now):
     """只接受供给端体检过的本人目录。退休的绑定不能凭同名或同目录复活。"""
     from . import sharing
     owner = colab_pool_owner(pid)
-    row = sharing._one(conn, "pool_id=? AND user=?", (pid, owner))
+    row = sharing._one(conn, "pool_id=? AND user=?", (pid, owner), "personal")
     try:
         link = DP.web_link(fid)
     except ColabPoolError:
@@ -73,6 +73,8 @@ def _assignment(conn, pid, card, shares, now):
     if not DP.matches(plan, binding):
         return None
     if stage == "preparing":
+        if not DP.public_matches(plan, binding):
+            return None
         if card.get("prepare_failed") or now >= card["prepare_until"] or _is_project_archived(card["project"]):
             return None
         if card["state"] == "launching":
@@ -85,7 +87,7 @@ def _assignment(conn, pid, card, shares, now):
     keys = DRIVE_KEYS + ("session_name", "submitted_by", "project", "job_name", "jobs_name", "origin_op_id",
                     "endpoint", "adopted", "assigned_at")
     job = {k: card.get(k) for k in keys}
-    job.update(plan, pool_id=pid, folder_id=binding["folder_id"], drive_stage=stage,
+    job.update(plan if stage == "preparing" else DP.personal_plan(plan), pool_id=pid, folder_id=binding["folder_id"], drive_stage=stage,
                lease_gen=card.get("reset_gen") or card["lease_gen"], verified=card.get("drive_verified", False))
     if card.get("shared_slot"):
         job["shared_slot"] = True
@@ -99,7 +101,7 @@ def _assignment(conn, pid, card, shares, now):
     return job
 
 
-def _prepared(card, grab, receipt, now):
+def _prepared(card, grab, receipt, now, key=None):
     cwd = receipt.get("cwd_rel")
     if not isinstance(cwd, str) or len(cwd) > 255:
         return False
@@ -109,6 +111,8 @@ def _prepared(card, grab, receipt, now):
         DP.materialize(payload, cwd)
     except (ColabPoolError, DriveSyncError):
         return False
+    if key:
+        payload["public_key"] = key
     card.update(drive_stage="ready")
     card.pop("prepare_until", None)
     if hot:
@@ -174,6 +178,10 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
         return False
     if hb.get("drive_share_ready"):
         _owner_binding(conn, pid, body.get("owner_folder_id"), now)
+        if hb.get("drive_public_ready"):
+            from . import sharing
+            if body.get("owner_folder_id") and sharing.shared_folder(conn, pid, colab_pool_owner(pid)) == body["owner_folder_id"]:
+                sharing.bind_root(conn, pid, body.get("public_binding"), now)
     shares = DP.bindings(conn, pid) if hb.get("drive_sync_ready") else None
     receipts = body.get("sync_receipts")
     receipts = receipts[:16] if isinstance(receipts, list) else []
@@ -193,7 +201,7 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
         if shares is None:
             continue
         job = _assignment(conn, pid, card, shares, now)
-        if not job:
+        if not job or (job.get("public") and not hb.get("drive_public_ready")):
             continue
         for item in receipts:
             if not isinstance(item, dict) or not all(item.get(k) == job[k] for k in DRIVE_KEYS):
@@ -203,7 +211,8 @@ def exchange(conn, pid, grab, hb, body, now, jobs, events=None):
                 changed = True
                 break
             if job["drive_stage"] == "preparing" and item.get("state") == "ready":
-                changed |= _prepared(card, grab, item, now)
+                if not job.get("public") or item.get("public_key") == public_key(pid, job["public_binding"]):
+                    changed |= _prepared(card, grab, item, now, item["public_key"] if job.get("public") else None)
                 break
             if job["drive_stage"] != "preparing" and item.get("state") == "verified":
                 changed |= _verified(conn, card, item, now)

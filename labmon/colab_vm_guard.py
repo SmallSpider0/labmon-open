@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1
+PUBLIC_PROTOCOL = 1
 IDENTITY = ("instance_id", "attempt_id", "lease_id", "lease_gen")
 RESULT_RESCUE_S = 1500
 RESULT_RESCUE_HARD_S = 1800
@@ -403,6 +404,14 @@ def _cancel_prepare(root, state, aid, gen):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
+        if Path(aid).name != aid or aid in (".", ".."):
+            return False
+        marker = root.parent.parent / "leases" / aid / "public.json"
+        if marker.exists():
+            ref = json.loads(marker.read_text(encoding="utf-8"))
+            if ref["attempt_id"] != aid or ref["lease_gen"] != gen:
+                return False
+            marker.unlink()
         state.pop("prepare", None)
         state.pop("prepare_until", None)
         state.pop("prepare_append", None)
@@ -472,7 +481,8 @@ def update_control(root, request, now):
             if state.get("prepare") != request["prepare"]:
                 if now < state.get("prepare_until", 0):
                     return False
-                state.update(prepare=request["prepare"], prepare_until=now+420, prepare_append=append, prepare_gen=request["next_gen"])
+                budget = max(300, request.get("public_prepare_s", 0))
+                state.update(prepare=request["prepare"], prepare_until=now+budget+120, prepare_append=append, prepare_gen=request["next_gen"])
         elif request.get("drive_action"):
             if state.get("sync_mode") != "auto" or state.get("cleaned") or state.get("result_state") == "confirmed":
                 return False

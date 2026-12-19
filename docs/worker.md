@@ -317,7 +317,7 @@ labmon undrain <主机>
 
 ## 共享盘
 
-- **公共资源根**。任务先检查 `$LABMON_PUBLIC` 非空，再用 `$LABMON_PUBLIC/{datasets,weights,envs}`。仅跨机共享时检查 `$LABMON_SHARED`。独立机公共根为配置的 `data_root`，在执行端展开，未配置时为空，共享根始终为空。Colab 的公共根优先取显式 `LABMON_PUBLIC_ROOT`，其次取显式挂载的 Drive 根，均无则为空。只有显式挂载 Drive 时才设置共享根。
+- **公共资源根**。任务先检查 `$LABMON_PUBLIC` 非空，再用 `$LABMON_PUBLIC/{datasets,weights,envs}`。仅跨机共享时检查 `$LABMON_SHARED`。独立机公共根为配置的 `data_root`，在执行端展开，未配置时为空，共享根始终为空。Colab 声明 `public=` 的任务使用本槽准备好的池缓存，未声明时优先取显式 `LABMON_PUBLIC_ROOT`，其次取显式挂载的 Drive 根，均无则为空。只有显式挂载 Drive 时才设置共享根。
 - **共享盘主机**。`LABMON_PUBLIC` 与 `LABMON_SHARED` 相同，取 `shared` 中包含 `data_root` 的最长挂载路径。没有匹配时取首个有效挂载点，没有有效挂载点才用 `data_root`。例如 `shared = ["/data/shared"]`、`data_root = "/data/shared/sub"` 时，公共环境在 `/data/shared/envs`。目录为空也沿用该路径。
 - **项目目录**。`labmon project init <主机或池> [项目]` 按[个人目录规则](fleet.md#算力池)建项目，列出公共资源。使用个人前缀时只建个人目录。无个人前缀时在工作根建 `projects/`、`archive/` 并更新 [`README.md`](../labmon/data_root_readme.md)，在公共资源根准备以下三个目录。worker 的状态仍存放在 `worker_home`。
 - **共用资源**。`envs/`、`datasets/`、`weights/` 放各项目共用的环境、数据集和权重（**已有子目录只读共用、禁止原地修改/覆盖或删除；查重确认尚无副本时，`datasets/`·`weights/` 先写同级 `<名称>.tmp` 校验完整后再用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp` 防嵌套原子改名，`envs/` 禁止 `.tmp` 改名而须先 `mkdir envs/<名称>` 原子占位后直接在最终路径创建并验证可用，失败须 `rm -rf envs/<名称>` 清理**，绝不覆盖已有目录）。

@@ -29,6 +29,18 @@ class SyncContract(SmallTest):
             with self.assertRaises(model.ColabPoolError):
                 parse("a | echo 1 # " + tail)
 
+    def test_public_hints(self):
+        parse = queue._parse_and_validate_line
+        hints = parse("demo|echo ok # needs=local drive=projects/maple,public=datasets/flowers-v1,weights/orbit-v2 pull=none")["hints"]
+        self.assertEqual(hints["public"], ["datasets/flowers-v1", "weights/orbit-v2"])
+        self.assertEqual((hints["drive"], hints["pull"]), ("projects/maple", "none"))
+        self.assertNotIn("public", parse('demo|echo "# public=weights/other"')["hints"])
+        for item in ("", "none", "weights/none", "weights/..", "datasets//demo", "cache/demo", "weights/demo,",
+                     "weights/demo,weights/demo", "envs/demo public=weights/demo", "weights/demo drive=none",
+                     "envs/a/b", "weights/*", "/weights/name", "weights/a:b", "weights/a\\b", "weights/$name"):
+            with self.subTest(item=item), self.assertRaises(model.ColabPoolError):
+                parse("demo|echo ok # public=" + item)
+
     def test_native_controlled(self):
         # 超宽非 Drive-only 权限（含 cloud-platform）严禁下发至远端 VM
         wide = CD.DriveAuthProvider(clock=lambda: 1, credential_source=lambda: dict(
@@ -104,6 +116,29 @@ class DriveFlow(MediumTest):
             rc = CD.drive_cli(args, auth_provider=self.provider, opener=self.opener)
         self.assertTrue(all(c.args[0] == "GET" for c in call.call_args_list))
         return rc
+
+    def test_public_listing_uses_bound_pool(self):
+        root = self.fake.add_folder("root", "demo")
+        binding = DS.bind_public(self.client, root, {}, setup=True)
+        ids = binding["shared_category_ids"]
+        self.fake.add_folder(ids["datasets"], "flowers-v1")
+        self.fake.add_file(ids["weights"], "orbit-v2", b"123")
+        doc = self.fake.add_file(ids["weights"], "demo", b"")
+        self.fake.items[doc]["mimeType"] = "application/vnd.google-apps.document"
+        self.fake.add_folder(self.fake.add_folder(binding["shared_id"], "cache"), "other")
+        self.fake.add_folder(self.fake.add_folder(self.home, "weights"), "other")
+        args = ["ls", self.pool["pool_id"], "--public", "--json"]
+        with redirect_stderr(io.StringIO()):
+            for denied in ([], [self.pool]):
+                self.assertEqual(self.cli(args, [dict(pools=denied)]), 1)
+        row = dict(self.pool, drive_public_ready=True, public_drive=binding)
+        for extra, expected in (([], ["datasets/flowers-v1", "weights/orbit-v2"]), (["--category", "weights"], ["weights/orbit-v2"])):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self.cli(args+extra, [dict(pools=[row])]), 0)
+            self.assertEqual([r["name"] for r in json.loads(output.getvalue())["entries"]], expected)
+        self.fake.add_folder(binding["shared_id"], "weights")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cli(args, [dict(pools=[row])]), 1)
 
     def test_push_and_queue_input_path(self):
         src = self.tmp / "atlas"
@@ -317,6 +352,36 @@ class PoolFlow(MediumTest):
             sync.exchange(conn, self.pid, grab, self.hb, dict(sync_receipts=list(receipts)), self.now, jobs)
             return jobs
         return self.transaction(send)
+
+    def test_public_queue_reservation_and_release(self):
+        from labmon.colab_pool import sharing
+        root = dict(shared_id="demo", shared_category_ids={c: "demo-"+c for c in DS.SYNC_ASSETS})
+        resources = ["datasets/flowers-v1", "weights/orbit-v2"]
+        self.ids.update(CLP.queue_add(self.member, self.proj, self.pid, "jobs.txt", [
+            "demo|echo ok # gpu=A100 pull=none public=" + ",".join(resources)], t=self.now)["job_ids"])
+        with DB.colab_write_tx("合成公共授权") as conn:
+            sharing.bind_root(conn, self.pid, root, self.now)
+            conn.execute("UPDATE colab_public_shares SET state='shared',desired_email='demo',granted_email='demo'")
+            job = dict(submitted_by=self.member.name, project=self.proj, hints=dict(public=resources))
+            self.assertIsNone(DP.plan_for(job, DP.policy(conn, self.pid, self.now)))
+        self.hb.update(drive_public_protocol=1, drive_public_ready=True, public_binding=root, sample_id="公共", observed_at=self.now)
+        AG.provider_record_heartbeat(self.pid, self.hb, provider_id="p1", t=self.now)
+        self.reserve("demo")
+        job, = self.exchange()
+        self.assertEqual(job["public"], resources)
+        self.assertEqual(job["public_binding"], root)
+        self.assertFalse(job["pull"])
+        self.assertGreater(job["remaining_s"], 300)
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(set(DP.public_usage(conn, self.pid, root)), set(resources))
+            self.assertEqual(DP.public_usage(conn, self.pid, root)[resources[0]]["active"], 1)
+        key = DS.public_key(self.pid, root)
+        self.exchange(dict(job, state="ready", cwd_rel=".", public_key=key))
+        self.assertEqual(self.saved_card()["start_op_payload"]["public_key"], key)
+        self.now += 10
+        self.transaction(lambda conn, grab, card: grab["warm_cards"].clear())
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(DP.public_usage(conn, self.pid, root)[resources[1]], dict(active=0, last_used_at=self.now))
 
     def test_unnamed_sessions_keep_warm_sync(self):
         self.reserve()
@@ -1164,6 +1229,8 @@ class ManagedSession(MediumTest):
 
     def remote(self, action, cfg, *, auth_provider, managed_check, **kwargs):
         CD._check_payload_fence(action, cfg)
+        if action != "prepare":
+            self.assertFalse({"public", "public_binding", "public_key"} & cfg.keys())
         self.actions.append(action)
         def run(auth):
             payload = json.loads(json.dumps(cfg).replace("/tmp/labmon", str(self.root)))
@@ -1176,7 +1243,7 @@ class ManagedSession(MediumTest):
         state = G.read_guard_state(self.guard)
         if inspect_drive:
             state.update(G.drive_status(state))
-        return dict(state, accepted=ok)
+        return dict(state, accepted=ok, drive_public_protocol=1)
 
     def step(self):
         self.host.reconciled = False
@@ -1196,6 +1263,144 @@ class ManagedSession(MediumTest):
                      require_drive_sync=True, idle_release_s=120)
         G.publish_guard_state(self.guard, state)
         self.host.state.note_managed_session(self.name, dict(launch_op_id="launch", instance_id="vm"))
+
+    def public_input(self):
+        binding = self.host.sharing.public
+        self.job.update(public_binding=binding, public=["weights/orbit-v2"], pull=False)
+        self.drive.add_file(binding["shared_category_ids"]["weights"], "orbit-v2", b"demo")
+        self.key = DS.public_key(self.job["pool_id"], binding)
+        return self.root / "public" / self.key
+
+    def test_public_cold_environment_and_delivery(self):
+        import os
+        from labmon import labmon_agent
+        from labmon.worker import queue as worker_queue
+        root = self.public_input()
+        dataset = self.drive.add_folder(self.job["public_binding"]["shared_category_ids"]["datasets"], "flowers-v1")
+        self.drive.add_file(dataset, "raw.tar.gz", b"demo")
+        self.job["public"].append("datasets/flowers-v1")
+        self.launch()
+        receipt, = self.engine.receipts()
+        self.assertEqual(receipt["public_key"], self.key)
+        work = str(self.lease / "work")
+        with patch.dict(os.environ, LABMON_WORKSPACE_OWNER="maple", LABMON_PREPARED_PUBLIC=self.key):
+            ag = labmon_agent.EphemeralAgent(
+                urls=["https://board.invalid"], project="demo", host_id="demo", instance_id="vm",
+                token="", agent_token="demo", worker_dir=str(self.root/"worker"), worker_home=str(self.root/"home"),
+                leases_root=str(self.root/"leases"), colab_pool=self.job["pool_id"], jobs_file="jobs.txt", lease_id="lease",
+                attempt_id="att-1", lease_gen=1, work_dir=work, root_dir=work, lease_dir=str(self.lease))
+        self.addCleanup(ag.stop)
+        env_file = self.lease/"work/jobs.env"
+        env_file.write_text("LABMON_PUBLIC=/wrong\nLABMON_PUBLIC_ROOT=/wrong\n", encoding="utf-8")
+        slot = worker_queue.task_lease(ag._build_worker_env())
+        q = dict(root=work, lease=slot, env=str(env_file), project="demo")
+        self.enterContext(patch.object(worker_queue.shutil, "which", return_value=None))
+        env = worker_queue.env_of(q, public_root="/wrong")
+        self.assertEqual(env["LABMON_PUBLIC_ROOT"], str(root.resolve()))
+        self.assertEqual((Path(env["LABMON_PUBLIC"])/"datasets/flowers-v1/raw.tar.gz").read_bytes(), b"demo")
+        for path in (root, root/"weights", root/"weights/orbit-v2"):
+            self.assertFalse(path.stat().st_mode & 0o222)
+        self.assertFalse((root/"datasets/flowers-v1").stat().st_mode & 0o222)
+        q["lease"] = dict(slot, LABMON_PUBLIC_ROOT="")
+        self.assertEqual(worker_queue.env_of(q, public_root=str(root))["LABMON_PUBLIC"], "")
+        self.job.pop("public")
+        self.job.pop("public_binding")
+        (self.ckpt / ".sync_token").write_bytes(b"one")
+        (self.ckpt / "data").write_bytes(b"123")
+        self.step()
+        self.end(0)
+        self.assertEqual(self.actions, ["prepare", "push_ckpt", "push_out"])
+        self.assertEqual(len(self.drive.live_files_named("raw.tar.gz")), 1)
+
+    def test_public_hot_registration_and_append(self):
+        from tests.test_colab_warm_reuse import TestEphemeralAgentWarmReuse
+        root = self.public_input()
+        self.launch()
+        ag, _ = TestEphemeralAgentWarmReuse._mk_agent(self, str(self.root), colab_pool=self.job["pool_id"], settle=False)
+        self.addCleanup(ag.stop)
+        args = dict(lease_id="lease", attempt_id="att-1", gen=1, instance_id=ag.instance_id,
+                    submitted_by="maple", project="demo", job_name="demo", line="demo|echo ok", sync_wait=True)
+        with patch.object(ag, "_register_lease_queue", return_value=SimpleNamespace(returncode=0)) as register:
+            first = ag.execute_op("pool_lease_start", dict(args, public_key=self.key))
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(register.call_args.args[-1]["LABMON_PUBLIC_ROOT"], str(root.resolve()))
+            second = ag.execute_op("pool_lease_start", dict(args, attempt_id="att-2", gen=2, append_slot=True))
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(register.call_count, 2)
+            self.assertEqual(register.call_args.args[-1]["LABMON_PUBLIC_ROOT"], "")
+
+    def test_public_append_cancel_releases_only_this_generation(self):
+        self.public_input()
+        self.launch()
+        first = G.read_guard_state(self.guard)
+        first.update(workspace_protocol=1, guard_state="active", board_seen=1, guard_version=1,
+                     host_id="demo", worker_home="worker")
+        G.publish_guard_state(self.guard, first)
+        self.job.update(previous_gen=1, attempt_id="att-2", append_slot=True, lease_gen=2, drive_stage="preparing")
+        self.step()
+        ref = self.root / "leases/att-2/public.json"
+        self.assertEqual(ref.stat().st_nlink, 2)
+        state = G.read_guard_state(self.guard)
+        self.assertFalse(G._cancel_prepare(self.guard, state, "att-2", 1))
+        self.assertTrue(ref.exists())
+        self.assertTrue(G._cancel_prepare(self.guard, state, "att-2", 2))
+        self.assertFalse(ref.exists())
+        self.assertEqual((self.lease / "public.json").stat().st_nlink, 2)
+
+    def test_public_parallel_cache_and_eviction(self):
+        import concurrent.futures
+        import shutil
+        root = self.public_input()
+        cfg = dict(self.job, run_id="vm", pool_folder_id=self.host.sharing.folder_id)
+        def prepare(i, **changes):
+            args = dict(cfg, attempt_id="demo-"+str(i), lease_id="lease-"+str(i), run_id="vm-"+str(i))
+            args.update(changes)
+            client = DS.DriveV3Client("tok-valid-1", opener=self.provider._opener, strict_paths=True)
+            return DS._prepare(client, args)["public_key"]
+        original = DS.DriveV3Client.download_file
+        def fetch(client, item, path):
+            if item["name"] == "orbit-v2" and path.is_relative_to(self.root/"public-state"/self.key):
+                self.assertFalse((root/"weights/orbit-v2").exists())
+            original(client, item, path)
+        with patch.object(DS.DriveV3Client, "download_file", autospec=True, side_effect=fetch) as download:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                self.assertEqual(set(pool.map(prepare, range(4))), {self.key})
+            self.assertEqual(download.call_count, 1)
+            self.assertNotEqual(prepare(4, pool_id="colab:river"), self.key)
+            self.assertEqual(download.call_count, 2)
+        for i in range(3):
+            shutil.rmtree(self.root/"leases"/("demo-"+str(i)))
+        for i in range(5, 8):
+            self.drive.add_file(cfg["public_binding"]["shared_category_ids"]["weights"], str(i), b"test")
+        with patch.object(DS.shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
+            with self.assertRaises(DS.DriveSyncError):
+                prepare(5, public=["weights/5"])
+        self.assertTrue((root/"weights/orbit-v2").exists())
+        for i in (5, 6):
+            prepare(i, public=["weights/"+str(i)])
+            shutil.rmtree(self.root/"leases"/("demo-"+str(i)))
+        with patch.object(DS.shutil, "disk_usage", side_effect=[SimpleNamespace(free=0), SimpleNamespace(free=1 << 30)]):
+            prepare(7, public=["weights/7"])
+        self.assertFalse((root/"weights/5").exists())
+        self.assertTrue((root/"weights/6").exists())
+        self.assertTrue((root/"weights/orbit-v2").exists())
+
+    def test_public_incomplete_and_changed_binding(self):
+        root = self.public_input()
+        with patch.object(DS.DriveV3Client, "download_file", side_effect=OSError("模拟中断")), self.assertRaises(OSError):
+            self.step()
+        self.assertFalse((root/"weights/orbit-v2").exists())
+        self.assertFalse(self.engine.receipts())
+        self.step()
+        self.assertTrue((root/"weights/orbit-v2").exists())
+        self.job["attempt_id"] = "other"
+        parent = self.job["public_binding"]["shared_category_ids"]["weights"]
+        self.drive.add_shortcut(parent, "orbit-v2", self.home, DS.FOLDER_MIME)
+        with self.assertRaises(DS.DriveSyncError):
+            self.step()
+        self.drive.add_folder(self.job["public_binding"]["shared_id"], "weights")
+        with self.assertRaises(DS.DriveSyncError):
+            self.step()
 
     def test_third_prepare_reuses_project_input_and_checks_max_generation(self):
         self.launch()

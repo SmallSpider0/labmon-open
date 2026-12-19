@@ -193,6 +193,11 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
         "leased_other": False, "pool_member": False, "colab_ephemeral": False, "colab_agent": False, "colab_pool": True,
     },
+    "colab_drive_public": {
+        "scm_self": False, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
+        "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
+        "leased_other": False, "pool_member": False, "colab_ephemeral": False, "colab_agent": False, "colab_pool": True,
+    },
     "colab_drive_sync": {
         "scm_self": False, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,

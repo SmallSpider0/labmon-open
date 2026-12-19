@@ -490,11 +490,14 @@ def materialize_provider_command(
     from . import sharing
     if op in sharing.OPS:
         from .. import agent
-        if not agent.provider_status(pid, t=now).get("drive_share_ready"):
-            if defer_frozen:
-                raise DispatchFrozen
-            return None
-        return sharing.materialize(pid, cmd)
+        status = agent.provider_status(pid, t=now)
+        if status.get("drive_share_ready"):
+            command = sharing.materialize(pid, cmd)
+            if not command or command["payload"]["scope"] != "public" or status.get("drive_public_protocol"):
+                return command
+        if defer_frozen:
+            raise DispatchFrozen
+        return None
     if op not in ("new", "launch_worker", "stop"):
         return out
     if op in ("new", "launch_worker") and is_pool_dispatch_frozen(pid, t=now):
