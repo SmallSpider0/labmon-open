@@ -2592,6 +2592,9 @@ class EphemeralAgent(LabmonAgent):
                     slot["submitted_by"] = owner
                     self._lease_env["LABMON_LEASE_ID"] = init_lid
                     self._lease_env["LABMON_LEASE_GEN"] = str(self._lease_gen)
+                    public_key = os.environ.pop("LABMON_PREPARED_PUBLIC", "")
+                    if public_key:
+                        self._lease_env["LABMON_PUBLIC_ROOT"] = self._slot_public(slot, public_key)
                     self._lease_env["LABMON_WORK_DIR"] = self._prepare_workspace(slot, cold=True)
                 self._last_lease_identity = {
                     "lease_id": init_lid,
@@ -2636,7 +2639,8 @@ class EphemeralAgent(LabmonAgent):
         patched["python"] = self.python_bin
         return super()._apply_host_cfg(patched)
 
-    def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None) -> Dict[str, str]:
+    def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None,
+                          include_lease: bool = True) -> Dict[str, str]:
         env = super()._build_worker_env(extra_env=extra_env, worker_home=worker_home)
         env["LABMON_DATA_ROOT"] = self.data_root
         env["LABMON_LOCAL"] = self.local_dir
@@ -2658,7 +2662,7 @@ class EphemeralAgent(LabmonAgent):
         if self.colab_pool:
             env["LABMON_COLAB_POOL"] = self.colab_pool
             env["LABMON_HIGH_MEM"] = "1" if self.high_mem else "0"
-        if self._lease_env:
+        if include_lease and self._lease_env:
             env.update(self._lease_env)
         env["LABMON_INSTANCE_ID"] = self.instance_id
         if self.worker_tick_s is not None and self.worker_tick_s > 0:
@@ -2819,6 +2823,12 @@ class EphemeralAgent(LabmonAgent):
                     if state == "start_failed":
                         try:
                             self._drop_workspace(aid)
+                            marker = os.path.join(self._safe_lease_dir(aid), "public.json")
+                            if os.path.isfile(marker):
+                                with open(marker, encoding="utf-8") as stream:
+                                    ref = json.load(stream)
+                                if all(slot[k] == ref.get(k) for k in ("attempt_id", "lease_id", "lease_gen")):
+                                    os.unlink(marker)
                         except (OSError, ValueError) as err:
                             self._lease_reset_error = str(err)
                             self._warm_state = self._lease_stage = "reset_blocked"
@@ -3039,6 +3049,19 @@ class EphemeralAgent(LabmonAgent):
                     raise
         return removed
 
+    def _slot_public(self, slot, key):
+        """只接受已准备的本槽绑定，追加任务不继承首槽缓存。"""
+        marker = os.path.join(self._safe_lease_dir(slot["attempt_id"]), "public.json")
+        with open(marker, encoding="utf-8") as stream:
+            ref = json.load(stream)
+            if (os.fstat(stream.fileno()).st_nlink < 2 or not re.fullmatch("[a-f0-9]{32}", key) or ref["key"] != key
+                    or any(slot[k] != ref[k] for k in ("attempt_id", "lease_id", "lease_gen"))):
+                raise ValueError("公共缓存与租约不符")
+        root = os.path.join(os.path.dirname(os.path.realpath(self.leases_root)), "public", key)
+        if not ref["items"] or not all(os.path.exists(os.path.join(root, item)) for item in ref["items"]):
+            raise ValueError("公共资源尚未就绪")
+        return root
+
     def _prepare_workspace(self, slot, *, cold=False):
         """Drive 只发布到尝试根。首次启动移交输入，后来者复用，清单和环境留在原队列。"""
         queue = slot["work_dir"]
@@ -3251,6 +3274,8 @@ class EphemeralAgent(LabmonAgent):
             "LABMON_ATTEMPT_ID": aid,
             "LABMON_LEASE_GEN": str(gen),
         }
+        if p.get("public_key"):
+            lease_env["LABMON_PUBLIC_ROOT"] = self._slot_public(self._active_slots[aid], p["public_key"])
         if not p.get("append_slot"):
             self._lease_env = lease_env
             # 单槽热启动沿用首单兜底。追加槽等看板下发完整策略，避免先于暂停和权重放行。
@@ -3260,7 +3285,9 @@ class EphemeralAgent(LabmonAgent):
         wpath = os.path.join(self.worker_home, "labmon_worker.py")
         if not os.path.isfile(wpath):
             raise RuntimeError("缺少原生 labmon_worker.py（%s），无法启动租约任务" % wpath)
-        w_env = self._build_worker_env()
+        # 登记追加槽时从显式挂载开始，避免复用首槽的公共根。
+        w_env = self._build_worker_env(include_lease=False)
+        w_env.setdefault("LABMON_PUBLIC_ROOT", "")
         w_env.update(lease_env)
         r_add = self._register_lease_queue(aid, wpath, work_dir, jobs_name, proj, w_env)
         if r_add.returncode != 0:

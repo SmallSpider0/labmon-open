@@ -676,7 +676,7 @@ def expand(s, env):
 TaskDirs = namedtuple("TaskDirs", "queue_root project_root execution_cwd cache_dir scratch_dir shared_root public_root")
 
 
-_LEASE_KEYS = _P.COLAB_TASK_ENV_KEYS + ("LABMON_ATTEMPT_ID", "LABMON_LEASE_ID", "LABMON_LEASE_GEN")
+_LEASE_KEYS = _P.COLAB_TASK_ENV_KEYS + ("LABMON_ATTEMPT_ID", "LABMON_LEASE_ID", "LABMON_LEASE_GEN", "LABMON_PUBLIC_ROOT")
 
 
 def task_lease(env):
@@ -696,7 +696,7 @@ def task_dirs(q, name=None, shared_root=None, public_root=None):
     return TaskDirs(root, work or root, work or root,
                     os.path.join(work, ".cache") if work else cache_dir(project),
                     os.path.join(root, ".scratch") if work else (scratch_dir(project, name) if name else None),
-                    shared_root, public_root)
+                    shared_root, lease.get("LABMON_PUBLIC_ROOT", public_root))
 
 
 def task_environment(q, dirs, **hardware):

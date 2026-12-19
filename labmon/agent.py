@@ -2884,6 +2884,8 @@ def provider_record_heartbeat(
                                sessions_ok=sessions_ok, error=sessions_error),
         "sessions": eff_sessions,
     }
+    if rec["drive_public_ready"] and not _sharing.public_root_matches(pid, body.get("public_binding")):
+        rec.update(drive_public_ready=False, drive_public_code="binding_conflict")
     _agent_dir().mkdir(parents=True, exist_ok=True)
     save_json(st_path, rec)
     return rec

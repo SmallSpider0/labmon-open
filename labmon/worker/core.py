@@ -3248,7 +3248,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         except OSError:
             mt = None
         sr, public = self.shared_root(), self.public_root()
-        ck = (mt, sr, public)
+        ck = (mt, sr, public, dict(q.get("lease") or {}))
         c = self.envc.get(q["key"])
         if not c or c[0] != ck:
             c = self.envc[q["key"]] = (ck, _Q.env_of(q, shared_root=sr, public_root=public))

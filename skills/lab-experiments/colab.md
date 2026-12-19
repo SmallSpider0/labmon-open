@@ -60,7 +60,7 @@
 
 ### 1.2 共享池成员邀请确认与自动发现使用
 
-- 池主在 `#/colab` →「编辑」→「成员与邀请管理」发邀请后，受邀成员**无需装 `google-colab-cli` 或启动池主供给端**；由**本人登录看板 `#/colab`** 填写/确认 Google 邮箱并点「接受邀请」（项目令牌不能代替），随即获算力资格并由供给端异步创建共享 `<pool_root>/users/<成员>/`（离池或清空邮箱自动撤权，保留历史文件）。
+- 池主在 `#/colab` →「编辑」→「成员与邀请管理」发邀请后，受邀成员**无需装 `google-colab-cli` 或启动池主供给端**；由**本人登录看板 `#/colab`** 填写/确认 Google 邮箱并点「接受邀请」（项目令牌不能代替），随即获算力资格并由供给端异步创建共享 `<pool_root>/users/<成员>/`并授予 `shared/` 只读权限（离池或清空邮箱自动撤权，保留历史文件）。
 - 成员跑 `labmon update`（若旧版）与 `labmon colab drive-login`（首次即可，自动拉取看板团队桌面 OAuth 客户端；首次浏览器授权如出现 Google 未验证应用警告，点左下角 **高级 → 转至 <应用名>（不安全）→ 继续** 即可，仅首次需要，后续长期免重复确认）后，用 `labmon colab pools --json` 自动发现可用池、`invitations` 与本人 `my_drive`（含 `folder_id` 与 `webViewLink`，绝不手抄 ID），即可按第 1.3 节全自动闭环跑实验。
 
 ### 1.3 AI 优先完整主流程：推源码 → 投队列 → 等交付 → 取产物
@@ -93,7 +93,7 @@ labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-
 
 ## 2. 双层共享目录、4-Pass Seqlock 断点与成员本机双向取放
 
-- **Drive 双层共享目录**：手工同步可按权限读取 `<pool_root>/shared/{datasets,weights,envs}/`，托管任务默认只拉本人输入；个人隔离层 `<pool_root>/users/<user>/projects/<proj>/`（自动断点在 `checkpoints/<job_id>/`，重试沿用，旧根目录断点须显式取回，产物在 `runs/<job_id>/`，双端前缀围栏，个人单用兼容 `labmon/...`）。
+- **Drive 双层共享目录**：先用 `labmon colab drive ls colab:maple --public --json` 查本池 `shared/{datasets,weights,envs}/`。清单可写 `demo|ls "$LABMON_PUBLIC/datasets/flowers-v1" # public=datasets/flowers-v1,weights/orbit-v2`。仅准备时按池复用只读缓存，勿在原目录改写。`pull=none` 仍准备公共资源，`drive=none` 不能和 `public=` 同用。未声明时默认只拉本人输入；个人隔离层 `<pool_root>/users/<user>/projects/<proj>/`（自动断点在 `checkpoints/<job_id>/`，重试沿用，旧根目录断点须显式取回，产物在 `runs/<job_id>/`，双端前缀围栏，个人单用兼容 `labmon/...`）。
 - **纯 Python Drive v3 同步与凭据隔离**：本机目录共享/撤权、额度与回收站清理、成员本机推拉与远端 VM 同步统一走纯 Python `labmon colab drive-login`（`~/.config/labmon/drive_oauth.json`，`0600`），仅申请 `drive` 权限；短寿命 `access_token` 经一次性环境文件入 VM 内存，懒下发 `/tmp/labmon/drive_sync.py`（不进 zipapp，≥4 MiB 走 16 MiB HTTP 308 续传）。
 - **4-Pass Seqlock 断点**：写断点前 `.seq` 置奇数，原子替换权重/日志/元数据后再置偶数并更新 `$LABMON_CKPT_DIR/.sync_token`；`push-ckpt` 写不可变 `generations/<gen_id>/` 并提交 `_manifest.json`，中途崩溃旧代完整可读。
 - **成员本机 AI 优先推拉与列表（零中转、不分发池主凭据）**：`labmon colab drive ls colab:<池主> [--project <proj>] [--path <相对子目录>]`、`labmon colab drive push colab:<池主> --project <proj> ./src [--drive projects/variant]`、`labmon colab drive fetch colab:<池主> --project <proj> --job <编号> [--attempt-id <尝试>] --dst ./results`（亦兼容 `labmon colab drive pull --local --pool colab:<池主> --src projects/<proj>/runs/<run> --dst ./results`）。

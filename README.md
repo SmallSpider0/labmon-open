@@ -108,6 +108,7 @@ labmon colab pools [--json]                                  # 列出本人可�
 labmon colab drive-login [--client-file <JSON>] [--no-browser] [--logout|--status]  # 纯 Python Drive-only OAuth 登录（本机客户端优先，缺失时自动拉取看板团队配置，凭据 0600 留本机）
 labmon colab drive-setup --pool colab:<池主> [--pool-root <目录>] [--json]          # 体检并一次就绪本机 Google Drive 目录共享与远端 VM 全自动三段同步（零外部同步依赖）
 labmon colab host token --pool colab:<池主> --save | install | status | uninstall | run    # 统一 Colab 池供给侧本机常驻守护（自动抢卡、Drive 目录授权与三段同步，升级迁移见 docs/colab-pool.md）
+labmon colab drive ls colab:maple --public --category datasets --json         # 查询本池公共资源，清单用 public=datasets/flowers-v1，任务从 $LABMON_PUBLIC 读取
 labmon colab drive ls|push|fetch colab:<池主> …                                # 成员本机纯 Python 查看目录、直传轻量源码或按任务/尝试核对清单取回产物与完整日志
 labmon update                                                # 旧式 labmon colab launch 已停用，池主升级后安装守护
 labmon colab host install --pool colab:<你的账号>
@@ -174,7 +175,7 @@ labmon/agent.py         服务端出站 Agent 管理（单台受限令牌签发/
 labmon/exthost.py       外部独立主机管理（零私钥 Ed25519 SSH / Agent 接入、共享与撤回、防卡顿上限与外租机截止保护）
 labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注册、Push 心跳、180s TTL 结转、个人 CU 订阅推算与 Drive 摘要）
 labmon/colabpool.py     统一 Colab 池兼容入口，保留原有导入路径
-labmon/colab_pool/      池模型与邀请确认制成员管理、SQLite v8 原生队列与 Drive 自动共享/撤权（sharing.py）、自动同步计划与交付投影（drive_plan.py / sync.py）、公平排位与现卡推演、并发自适应探测、供给健康与结果抢救（guard.py）、按物理实例拆账与预算、抢卡、热卡租约与任务槽位、看板投影（模块索引见 docs/concepts.md 第 227–234、236 条）
+labmon/colab_pool/      池模型与邀请确认制成员管理、SQLite v9 原生队列与 Drive 自动共享/撤权（sharing.py）、自动同步计划与交付投影（drive_plan.py / sync.py）、公平排位与现卡推演、并发自适应探测、供给健康与结果抢救（guard.py）、按物理实例拆账与预算、抢卡、热卡租约与任务槽位、看板投影（模块索引见 docs/concepts.md 第 227–234、236 条）
 labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
 labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）

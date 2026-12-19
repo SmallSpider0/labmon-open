@@ -1145,6 +1145,10 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "Colab 池个人目录授权", "由池主供给端按实际授权范围执行",
         lambda c, rt: (True, "") if c.tenancy == "colab_pool" else (False, "仅适用于 Colab 池"),
     ),
+    "colab_drive_public": FeatureSpec(
+        "Colab 池公共资源", "按清单在本机复用本池只读缓存，需供给端和公共授权就绪",
+        lambda c, rt: FEATURE_NEEDS["colab_drive_sync"].check(c, rt),
+    ),
     "colab_drive_sync": FeatureSpec(
         "Colab 池自动同步", "受管租约按供给端能力、成员绑定和本次计划执行",
         lambda c, rt: FEATURE_NEEDS["colab_warm_reuse"].check(c, rt),

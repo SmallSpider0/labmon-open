@@ -981,7 +981,7 @@ def _pool_unfinished_reason_in_conn(conn: sqlite3.Connection, pool_id: str, now:
     ).fetchall()
     parts: list[str] = []
     if DB._has_table(conn, "colab_drive_shares") and conn.execute(
-        "SELECT 1 FROM colab_drive_shares WHERE pool_id=? AND (managed_permission=1 OR op_id IS NOT NULL OR uncertain_email IS NOT NULL OR state='revoke_failed')",
+        f"SELECT 1 FROM {sharing.share_view(conn)} WHERE pool_id=? AND (managed_permission=1 OR op_id IS NOT NULL OR uncertain_email IS NOT NULL OR state='revoke_failed')",
         (pool_id,),
     ).fetchone():
         parts.append("请先移出成员并等待 Drive 撤权完成")

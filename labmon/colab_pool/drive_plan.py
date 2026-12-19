@@ -1,6 +1,7 @@
 """Colab 租约的固定同步计划、执行副本与本人结果投影。"""
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import sqlite3
@@ -36,17 +37,34 @@ def queue_env(work):
 
 def bindings(conn, pid):
     """一次读取成员与绑定，未建共享表的只读旧库保留原成员名单。"""
+    query = """SELECT m.user,s.binding_id,s.generation,s.folder_id,s.state,{fields}
+               FROM colab_pool_members m
+               LEFT JOIN colab_drive_shares s ON m.pool_id=s.pool_id AND m.user=s.user COLLATE NOCASE
+               {joins} WHERE m.pool_id=?"""
     try:
-        rows = conn.execute("""
-            SELECT m.user,s.binding_id,s.generation,s.folder_id,s.state FROM colab_pool_members m
-            LEFT JOIN colab_drive_shares s ON m.pool_id=s.pool_id AND m.user=s.user COLLATE NOCASE
-            WHERE m.pool_id=?""", (pid,))
+        rows = conn.execute(query.format(fields="r.binding,p.generation,p.folder_id", joins="""
+            LEFT JOIN colab_public_roots r ON m.pool_id=r.pool_id
+            LEFT JOIN colab_public_shares p ON m.pool_id=p.pool_id AND m.user=p.user COLLATE NOCASE
+            AND p.state='shared' AND p.retired=0 AND p.error_code IS NULL AND p.desired_email=p.granted_email"""), (pid,))
     except sqlite3.OperationalError:
-        if DB._has_table(conn, "colab_drive_shares"):
+        if DB._has_table(conn, "colab_public_roots"):
             raise
-        rows = conn.execute("SELECT user,NULL,NULL,NULL,NULL FROM colab_pool_members WHERE pool_id=?", (pid,))
-    return {name.lower(): dict(user=name, binding_id=bid, binding_generation=gen, folder_id=fid, state=st)
-            for name, bid, gen, fid, st in rows}
+        if DB._has_table(conn, "colab_drive_shares"):
+            rows = conn.execute(query.format(fields="NULL,NULL,NULL", joins=""), (pid,))
+        else:
+            rows = conn.execute("SELECT user,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM colab_pool_members WHERE pool_id=?", (pid,))
+    result = {}
+    root = None
+    for name, bid, gen, fid, st, raw, public_gen, shared in rows:
+        entry = dict(user=name, binding_id=bid, binding_generation=gen, folder_id=fid, state=st)
+        if raw:
+            root = root or json.loads(raw)
+            if name.lower() == colab_pool_owner(pid) and st == "shared":
+                entry.update(public_binding=root, public_generation=gen)
+            elif public_gen is not None and shared == root["shared_id"]:
+                entry.update(public_binding=root, public_generation=public_gen)
+        result[name.lower()] = entry
+    return result
 
 
 def scan_targets(pid, owner_folder_id):
@@ -90,22 +108,47 @@ def plan_for(job, policy_data):
     if opts.get("invalid_drive"):
         job["drive_block_reason"] = "invalid_drive"
         return None
+    public = opts.get("public")
+    if public and (not status.get("drive_public_ready") or status.get("drive_public_protocol") != 1
+                   or not shares.get(job["submitted_by"].lower(), {}).get("public_binding")):
+        job["drive_block_reason"] = "drive_binding_pending"
+        return None
     if opts.get("drive") == "none":
         return dict(version=1, mode="off")
-    if status.get("require_drive_sync") is False and not (opts.get("drive") or opts.get("pull")):
+    if status.get("require_drive_sync") is False and not (public or opts.get("drive") or opts.get("pull")):
         return dict(version=1, mode="off" if status.get("sync_protocol") else "unavailable")
     name = job["submitted_by"].lower()
     binding = shares.get(name) or {}
     if not status.get("drive_sync_ready") or binding.get("state") != "shared" or not binding.get("folder_id"):
-        if (opts.get("drive") or opts.get("pull") or status.get("drive_share_ready") or binding.get("folder_id")
+        if (public or opts.get("drive") or opts.get("pull") or status.get("drive_share_ready") or binding.get("folder_id")
                 or required and status.get("sync_protocol")):
             job["drive_block_reason"] = ("drive_auth_upgrade_required" if status.get("drive_share_ready") and not status.get("drive_sync_ready")
                                          else "drive_binding_pending" if status.get("drive_sync_ready") else "drive_not_ready")
             return None
         return dict(version=1, mode="legacy" if required else "unavailable")
-    return dict(version=1, mode="auto", pull=opts.get("pull") != "none",
+    plan = dict(version=1, mode="auto", pull=opts.get("pull") != "none",
                 relative_dir=opts.get("drive") or "projects/" + job["project"],
                 binding_id=binding["binding_id"], binding_generation=binding["binding_generation"])
+    if public:
+        plan.update(public=DS.public_assets(public)[:], public_binding=DS.public_binding(binding["public_binding"]),
+                    public_generation=binding["public_generation"])
+    return plan
+
+
+def public_matches(plan, binding):
+    return not plan.get("public") or bool(binding and binding.get("public_binding")
+        and all(plan.get(k) == binding.get(k) for k in ("public_binding", "public_generation")))
+
+
+def personal_plan(plan):
+    """同一工作区只比较个人输入来源，公共声明按槽独立。"""
+    return {k: v for k, v in plan.items() if k not in ("public", "public_binding", "public_generation")}
+
+
+def public_usage(conn, pid, binding):
+    rows = conn.execute("""SELECT resource,SUM(active),MAX(last_used_at) FROM colab_public_refs
+                           WHERE pool_id=? AND shared_id=? GROUP BY resource""", (pid, binding["shared_id"]))
+    return {item: dict(active=count, last_used_at=last) for item, count, last in rows}
 
 
 def clear(card):
@@ -114,14 +157,21 @@ def clear(card):
         card.pop(key, None)
 
 
-def reserve(card, plan, now, *, hot):
+def reserve(card, plan, now, *, hot, conn, pid):
     mode = plan["mode"]
     card.update(sync_mode=mode, require_drive_sync=mode in ("auto", "legacy"), result_state="unknown")
     for key in ("prepare_until", "delivery_until", "drive_stage", "drive_verified"):
         card.pop(key, None)
     if mode == "auto":
-        card.update(drive_stage="preparing", prepare_until=now+300)
-        card["start_deadline" if hot else "launch_deadline"] = now+300
+        budget = 300
+        if plan.get("public"):
+            budget = DS.PUBLIC_PREPARE_S
+            conn.executemany("""INSERT INTO colab_public_refs
+                (pool_id,shared_id,resource,job_id,attempt_id,lease_id,lease_gen,last_used_at) VALUES(?,?,?,?,?,?,?,?)""",
+                [(pid, plan["public_binding"]["shared_id"], item, card["job_id"], card["attempt_id"],
+                  card["lease_id"], card["lease_gen"], now) for item in plan["public"]])
+        card.update(drive_stage="preparing", prepare_until=now+budget)
+        card["start_deadline" if hot else "launch_deadline"] = now+budget
 
 
 def start_delivery(card, now):
@@ -152,7 +202,9 @@ def valid_start(conn, pid, card):
     if not row:
         return False
     plan = _json_loads_dict(row[0]).get("drive_plan") or {}
-    return matches(plan, bindings(conn, pid).get(card["submitted_by"].lower()))
+    binding = bindings(conn, pid).get(card["submitted_by"].lower())
+    return (matches(plan, binding) and public_matches(plan, binding)
+            and (not plan.get("public") or bool(agent.provider_status(pid).get("drive_public_ready"))))
 
 
 def web_link(fid):

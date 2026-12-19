@@ -81,6 +81,7 @@ class DriveSetup:
         self.client = None
         self.folder_id = ""
         self.users_id = ""
+        self.public = {}
         self.report = self._initial_report(previous or {})
 
     def _initial_report(self, previous):
@@ -104,7 +105,9 @@ class DriveSetup:
         return capabilities(pending)
 
     def probe(self, *, publish=True):
-        report = dict(drive_share_protocol=1, drive_scope_level="none", drive_share_ready=False)
+        self.public = {}
+        report = dict(drive_share_protocol=1, drive_scope_level="none", drive_share_ready=False,
+                      drive_public_protocol=1, drive_public_ready=False)
         try:
             cfg = load_json_strict(self.path, {})
             if not isinstance(cfg, dict) or cfg.get("pool_id", self.pid) != self.pid:
@@ -159,6 +162,18 @@ class DriveSetup:
                 users_id=users,
                 identity=identity,
             )
+            # 体检失败也要保留上次绑定，避免下一次把替换目录当作首次初始化。
+            config.update({k: cfg[k] for k in ("shared_id", "shared_category_ids") if k in cfg})
+            try:
+                binding = DS.bind_public(client, folder, config, setup=True)
+                config.update(binding)
+                if not client.get_folder_capabilities(binding["shared_id"])["capabilities"].get("canShare"):
+                    _fail("policy")
+                client.check_reader(client.list_permissions(binding["shared_id"]), None)
+                self.public = binding
+                report.update(drive_public_ready=True, drive_public_code="ready")
+            except Exception as exc:
+                report["drive_public_code"] = classify(exc)
             if config != cfg:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 write_atomic(self.path, json.dumps(config, ensure_ascii=False), mode=0o600)
@@ -171,6 +186,7 @@ class DriveSetup:
                 drive_sync_ready=provider.managed_scope() and auth["expires_at"] - provider._clock() <= 3700,
             )
         except Exception as exc:
+            self.public = {}
             self.client = self.runtime = None
             report["drive_setup_code"] = classify(exc)
         report["drive_checked_at"] = round(util.now())
@@ -189,28 +205,39 @@ class DriveSetup:
             from .users import normalize_google_email
             user = DS.validate_ident(payload["user"])
             email = normalize_google_email(payload["google_email"])
-            if not email or op not in ("drive_grant", "drive_revoke"):
+            if not email or op not in ("drive_grant", "drive_revoke") or payload.get("scope", "personal") not in ("personal", "public"):
                 _fail("policy")
             grant = op == "drive_grant"
-            parent = client.get_folder_capabilities(self.users_id)
-            if parent.get("parents") != [self.folder_id] or parent.get("name") != "users":
-                _fail("binding_conflict")
+            public = payload.get("scope", "personal") == "public"
+            role = "reader" if public else "writer"
+            parent_id, name = (self.folder_id, "shared") if public else (self.users_id, user)
+            if public:
+                if grant and (not self.public or payload.get("folder_id") != self.public["shared_id"]):
+                    _fail("setup_required")
+                if grant:
+                    DS.bind_public(client, parent_id, self.public)
+                    for fid in [parent_id, *self.public["shared_category_ids"].values()]:
+                        client.check_reader(client.list_permissions(fid), email)
+            else:
+                parent = client.get_folder_capabilities(self.users_id)
+                if parent.get("parents") != [self.folder_id] or parent.get("name") != "users":
+                    _fail("binding_conflict")
             perm = payload.get("permission_id")
             if not grant:
                 # 个人盘可能省略继承标志，核对父目录上的直接用户授权。
                 if any(p.get("type") == "user" and (p.get("id") == perm or
                        (p.get("emailAddress") or "").casefold() == email.casefold())
-                       for p in client.list_permissions(self.users_id)):
+                       for p in client.list_permissions(parent_id)):
                     raise DS.DriveSyncError("父目录存在同一访问来源", kind="permission_conflict")
                 if not payload.get("folder_id"):
                     _fail("binding_conflict")
             bound = payload.get("folder_id") or started
             active_id = client.strict_folder(
-                self.users_id,
-                user,
+                parent_id,
+                name,
                 bound=bound,
                 fresh=payload.get("fresh_only") and not started,
-                create=grant and not payload.get("reconcile_only"),
+                create=grant and not public and not payload.get("reconcile_only"),
                 allow_missing_bound=not grant,
             )
             if not grant and not active_id:
@@ -225,21 +252,21 @@ class DriveSetup:
             else:
                 fid = active_id
                 meta = client.get_folder_capabilities(fid)
-            if meta.get("parents") != [self.users_id] or meta.get("name") != user or not meta["capabilities"].get("canShare"):
+            if meta.get("parents") != [parent_id] or meta.get("name") != name or not meta["capabilities"].get("canShare"):
                 _fail("binding_conflict")
             from .colab_pool.drive_plan import web_link
             ack.update(folder_id=fid, webViewLink=web_link(fid))
             if grant:
-                ack.update(client.ensure_user_writer(
+                ack.update(client.ensure_user_permission(
                     fid,
                     email,
-                    started=bool(started),
+                    role=role, started=bool(started),
                     before_create=lambda: state.drive_attempt(oid, fid),
                     reconcile_only=payload.get("reconcile_only"),
                 ))
             else:
                 ack.update(permission_id=perm, **client.remove_user_permission(
-                    fid, perm, email=email, managed=payload.get("managed_permission") is True,
+                    fid, perm, email=email, role=role, managed=payload.get("managed_permission") is True,
                 ))
             ack["ok"] = True
         except Exception as exc:
@@ -267,6 +294,8 @@ def setup_cli(argv):
     report = setup.probe()
     code = report["drive_setup_code"]
     report["message"] = _HINT.get(code, "请检查 Google Drive OAuth 配置后重新体检")
+    if code == "ready" and not report.get("drive_public_ready"):
+        report["message"] = "个人目录已就绪。公共区不可用，请核对 shared 及分类目录的绑定和权限"
     if code in ("login_required", "token_expired", "scope_unknown", "scope_insufficient"):
         report["command"] = "labmon colab drive-login"
     elif code == "oauth_client_missing":

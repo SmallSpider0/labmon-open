@@ -185,6 +185,8 @@ def remove_user_memberships(user: str) -> None:
         conn.execute("DELETE FROM account_google WHERE user=?", (uname,))
         conn.execute("DELETE FROM colab_pool_invites WHERE user=? OR pool_id=?", (uname, pid))
         conn.execute("UPDATE colab_drive_shares SET retired=1 WHERE user=?", (uname,))
+        conn.execute("DELETE FROM colab_public_shares WHERE pool_id=?", (pid,))
+        conn.execute("DELETE FROM colab_public_roots WHERE pool_id=?", (pid,))
         # 池主注销后只留目录隔离标记，不能让同名池重新投递旧任务。
         conn.execute("""UPDATE colab_drive_shares SET retired=1, desired_email=NULL, granted_email=NULL,
                      accepted_invite=NULL, state='revoked', next_retry_at=NULL, permission_id=NULL,

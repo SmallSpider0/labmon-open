@@ -1207,21 +1207,26 @@ def normalize_job_gpu(raw: object) -> str:
 
 def _drive_hints(cmd):
     from .. import colab_drive_sync as DS
-    if "drive=" not in cmd and "pull=" not in cmd:
+    if not any(k in cmd for k in ("drive=", "pull=", "public=")):
         return {}
     tail = cmd[len(WP.job_body(cmd)):].lstrip()
     out = {}
     # 只有下一项键值提示才能结束目录，不能把含空格或逗号的路径静默截短。
     for token in re.split(r"(?:\s*,\s*|\s+)(?=[\w-]+=)", tail[1:].strip() if tail.startswith("#") else ""):
         key, sep, value = token.partition("=")
-        if key not in ("drive", "pull") or not sep:
+        if key not in ("drive", "pull", "public") or not sep:
             continue
         if key in out or key == "pull" and value != "none":
             raise ColabPoolError(400, "同步提示重复或不合法，请使用 drive=相对子目录、drive=none 或 pull=none")
         try:
-            out[key] = "none" if value == "none" else DS.managed_input_dir(value)
+            if key == "public":
+                out[key] = DS.public_assets(value.split(","))
+            else:
+                out[key] = "none" if value == "none" else DS.managed_input_dir(value)
         except DS.DriveSyncError as exc:
             raise ColabPoolError(400, str(exc)) from None
+    if "public" in out and out.get("drive") == "none":
+        raise ColabPoolError(400, "public= 不能与 drive=none 同用")
     return out
 
 
@@ -1497,6 +1502,18 @@ def _trim_colab_grab_tasks(grab: dict[str, Any]) -> None:
     grab["tasks"] = active + done
 
 
+def release_refs(conn, pid, grab, now):
+    """槽位消失才结清引用，等待取消回执的准备仍占用缓存。"""
+    live = {c.get("attempt_id") for _, c in slot_items(grab)}
+    for vm in grab.get("warm_cards", {}).values():
+        live.update((vm.get(k) or {}).get("attempt_id") for k in ("append_cancel", "cancel_prepare"))
+    rows = conn.execute("SELECT DISTINCT attempt_id FROM colab_public_refs WHERE pool_id=? AND active=1", (pid,))
+    for aid, in rows.fetchall():
+        if aid not in live:
+            conn.execute("UPDATE colab_public_refs SET active=0,last_used_at=? WHERE pool_id=? AND attempt_id=? AND active=1",
+                         (now, pid, aid))
+
+
 def _save_grab_in_tx(conn: sqlite3.Connection, pid: str, pstate: dict[str, Any], grab: dict[str, Any], now: float) -> None:
     for vm in (grab.get("warm_cards") or {}).values():
         if isinstance(vm, dict) and vm.get("slot_states"):
@@ -1514,6 +1531,7 @@ def _save_grab_in_tx(conn: sqlite3.Connection, pid: str, pstate: dict[str, Any],
             allowed = _pool_effective_targets(pool, grab)
             for task in waiting:
                 queued_targets(conn, pid, task["job_id"], allowed, task=task)
+    release_refs(conn, pid, grab, now)
     pstate["grab"] = grab
     _write_provider_state_in_tx(conn, pid, pstate, updated_at=now)
     DB.colab_bump_gen(conn)
@@ -1645,7 +1663,7 @@ def slot_items(grab):
 _SLOT_FIELDS = """
     attempt_id job_id job_name jobs_name project submitted_by assigned_at lease_gen state
     sync_mode require_drive_sync result_state compute_state guard_state guard_reason drive_stage
-    drive_verified delivery_until sync_failed sync_fail_count rescue_started_at rescue_until rescue_hard_until guard_alerted
+    drive_verified prepare_until prepare_failed delivery_until sync_failed sync_fail_count rescue_started_at rescue_until rescue_hard_until guard_alerted
     reset_attempt_id reset_lease_id reset_gen execution_gen reset_release reset_since hold_from reconcile_reason
     start_op_payload start_deadline start_accepted_at start_fail_count start_binding start_requests
 """.split()

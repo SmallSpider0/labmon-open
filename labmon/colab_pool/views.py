@@ -2172,7 +2172,7 @@ def viewer_pools_sig(who: Actor | str | None) -> tuple[Any, ...]:
             "WHERE LOWER(m.user) = ? ORDER BY p.pool_id ASC",
             (uname.lower(),),
         ).fetchall()
-        shares = tuple(conn.execute("SELECT pool_id,binding_id,generation,state FROM colab_drive_shares WHERE user=? ORDER BY pool_id",
+        shares = tuple(conn.execute(f"SELECT pool_id,binding_id,generation,state FROM {sharing.share_view(conn)} WHERE user=? ORDER BY pool_id,binding_id",
                                     (uname,))) if DB._has_table(conn, "colab_drive_shares") else ()
     return (DB.colab_queue_sig(), tuple((str(r[0]), int(r[1])) for r in rows), shares)
 
@@ -2287,6 +2287,19 @@ def attach_my_drive(pools, who, *, links=True):
                 SELECT s.pool_id,s.state,s.error_code,s.folder_id,s.web_view_link FROM colab_pool_members m
                 JOIN colab_drive_shares s ON m.pool_id=s.pool_id AND m.user=s.user COLLATE NOCASE
                 WHERE LOWER(m.user)=?""", ((_actor_name(who) or "").lower(),))}
+            if links:
+                from . import drive_plan
+                name = (_actor_name(who) or "").lower()
+                for p in pools:
+                    pid = p["pool_id"]
+                    if pid not in found or not p.get("drive_public_ready"):
+                        continue
+                    entry = drive_plan.bindings(conn, pid).get(name) or {}
+                    root = entry.get("public_binding")
+                    if root:
+                        p["public_drive"] = dict(root)
+                        if name == colab_pool_owner(pid):
+                            p["public_drive"]["usage"] = drive_plan.public_usage(conn, pid, root)
     for p in pools:
         if not p["is_owner"] or p["pool_id"] in found:
             info = p.get("host_summary", p)["provider_info"]
@@ -2321,10 +2334,21 @@ def _management_snapshot(conn, pid, who, info):
         LEFT JOIN account_google g ON g.user=m.user
         LEFT JOIN colab_drive_shares s ON s.pool_id=m.pool_id AND s.user=m.user
         WHERE m.pool_id=? ORDER BY m.role DESC,m.user""", (pid,))]
+    scope = "'personal'"
+    if DB._has_table(conn, "colab_public_shares"):
+        scope = "s.scope"
+        public = {user.lower(): _share_view(data, info) for user, *data in conn.execute("""
+            SELECT user,state,error_code,NULL,NULL FROM colab_public_shares WHERE pool_id=?""", (pid,))}
+        for row in active:
+            if row["user"].lower() in public:
+                view = public[row["user"].lower()]
+                if view["state"] in ("shared", "grant_pending") and not info.get("drive_public_ready"):
+                    view.update(state="waiting_setup", error_code=info.get("drive_public_code"))
+                row["public_share"] = view
     pending = [dict(user=user, invite_id=iid, invited_at=t, status="pending")
                for user, iid, t in conn.execute("SELECT user,invite_id,created_at FROM colab_pool_invites WHERE pool_id=?", (pid,))]
-    revocations = [dict(user=u, drive_share=_share_view(data, info)) for u, *data in conn.execute(
-        f"SELECT s.user,s.state,s.error_code,NULL,NULL FROM colab_drive_shares s WHERE {sharing.REVOCATION_WHERE}",
+    revocations = [dict(user=u, scope=kind, drive_share=_share_view(data, info)) for u, kind, *data in conn.execute(
+        f"SELECT s.user,{scope},s.state,s.error_code,NULL,NULL FROM {sharing.share_view(conn)} s WHERE {sharing.REVOCATION_WHERE}",
         (pid,),
     )]
     return dict(active=active, pending=pending, revocations=revocations)

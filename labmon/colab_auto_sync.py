@@ -28,7 +28,8 @@ def _failure_reason(exc):
 
 
 _ASSIGNMENT = (*IDENTITY, "pool_id", "session_name", "vm_launch_op_id", "binding_id", "binding_generation",
-               "folder_id", "relative_dir", "job_id", "submitted_by", "project", "endpoint")
+               "folder_id", "relative_dir", "job_id", "submitted_by", "project", "endpoint",
+               "public", "public_binding", "public_generation")
 
 
 def _same_assignment(current, job):
@@ -38,6 +39,9 @@ def _same_assignment(current, job):
 def _pending(receipt, job):
     if not job or any(receipt.get(k) != job.get(k) for k in (*IDENTITY, "vm_launch_op_id", "job_id")):
         return False
+    if receipt["state"] == "ready" and job.get("public"):
+        if receipt.get("public_key") != DS.public_key(job["pool_id"], job["public_binding"]):
+            return False
     if receipt["state"] == "verified":
         return (job["drive_stage"] not in ("preparing", "cancel_prepare", "confirmed")
                 and _same_assignment(receipt.get("assignment"), job) and DS.valid_delivery(receipt))
@@ -296,12 +300,16 @@ class AutoSync:
                 return
             if cancel or "previous_gen" in job:
                 prev = vm_status(local, "guard_inspect")
+                if job.get("public") and prev.get("drive_public_protocol") != 1:
+                    raise DS.DriveSyncError("热卡需更新公共资源协议", kind="conflict")
                 append = bool(job.get("append_slot"))
                 # 追加使用所有活跃槽的最大代次，首槽仍是看门狗控制身份。
                 if not append and (prev.get("lease_gen") != job["previous_gen"] or prev.get("guard_state") != "idle"):
                     return
                 control = (dict(drive_action="cancel_prepare", cancel_attempt_id=job["attempt_id"])
                            if cancel else dict(prepare=job["attempt_id"]))
+                if job.get("public"):
+                    control["public_prepare_s"] = DS.PUBLIC_PREPARE_S
                 if append:
                     if prev.get("lease_id") != job["lease_id"] or (not cancel and prev.get("guard_state") != "active"):
                         return
@@ -316,7 +324,12 @@ class AutoSync:
                     return
             ready = self._transfer(job, "prepare", log)
             if ready.get("marker") == "SYNC_IN_OK" and self._authorized(job):
-                self._receipt(job, "ready", cwd_rel=ready["cwd_rel"])
+                fields = {}
+                if job.get("public"):
+                    if ready.get("public_key") != DS.public_key(job["pool_id"], job["public_binding"]):
+                        raise DS.DriveSyncError("公共缓存未就绪", kind="conflict")
+                    fields["public_key"] = ready["public_key"]
+                self._receipt(job, "ready", cwd_rel=ready["cwd_rel"], **fields)
             return
         expected = self._identity(job)
 
@@ -386,7 +399,12 @@ class AutoSync:
             args.update(dest_remote_spec=dest+"/runs/"+str(job["job_id"]), base_dir=root+"/work", out_dir=root+"/out",
                         log_file=root+"/work/.logs/"+DS.strict_relative(job["job_name"])+".log", ckpt_dir=root+"/ckpt")
 
-        deadline = min(job["deadline"], time.monotonic() + CD.DEFAULT_SYNC_TIMEOUT_S)
+        if action == "prepare" and job.get("public"):
+            binding = DS.public_binding(config)
+            if not host.sharing.report.get("drive_public_ready") or binding != job.get("public_binding"):
+                raise DS.DriveSyncError("公共目录绑定已变化", kind="binding_conflict")
+            args.update(pool_id=host.pool_id, public=DS.public_assets(job["public"]), public_binding=binding)
+        deadline = min(job["deadline"], time.monotonic() + CD.sync_timeout(action, args))
         verified_auth = None
 
         def authorized(auth):

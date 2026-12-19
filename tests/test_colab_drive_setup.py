@@ -282,9 +282,9 @@ class DriveSetupTest(MediumTest):
         self.setup.root = "research_pool"
         self.assertTrue(self.setup.probe()["drive_share_ready"])
         cfg = self.setup.runtime[1]
-        shared = self.fake.add_folder(cfg["root_folder_id"], "shared")
+        shared = cfg["shared_id"]
         for category, amount in (("datasets", 3), ("cache", 5), ("weights", 7), ("envs", 9), ("ignored", 33)):
-            folder = self.fake.add_folder(shared, category)
+            folder = cfg["shared_category_ids"].get(category) or self.fake.add_folder(shared, category)
             child = self.fake.add_folder(folder, "nested")
             self.fake.add_file(child, "file", b"x" * amount)
         personal = self.fake.add_folder("root", "labmon")
@@ -316,6 +316,97 @@ class DriveSetupTest(MediumTest):
         with self.assertRaises(sync.DriveSyncError):
             drive.pool_shared_path("research_pool", "cache")
 
+    def test_public_upgrade_and_conflict(self):
+        self.setup.root = "demo/river"
+        self.assertTrue(self.setup.probe()["drive_public_ready"])
+        config = self.setup.runtime[1]
+        self.assertEqual(set(config["shared_category_ids"]), {"datasets", "envs", "weights"})
+        old = {k: v for k, v in config.items() if not k.startswith("shared")}
+        self.setup.path.write_text(json.dumps(old), encoding="utf-8")
+        self.assertTrue(self.setup.probe()["drive_public_ready"])
+        self.assertEqual(self.setup.runtime[1], config)
+        shared = config["shared_id"]
+        other = self.fake.add_folder(shared, "weights")
+        for change in ("重名", "替换", "快捷方式"):
+            if change == "替换":
+                self.fake.items[config["shared_category_ids"]["weights"]]["trashed"] = True
+            if change == "快捷方式":
+                self.fake.items[other]["trashed"] = True
+                self.fake.add_shortcut(shared, "weights", self.setup.users_id, sync.FOLDER_MIME)
+            report = self.setup.probe()
+            self.assertTrue(report["drive_sync_ready"])
+            self.assertFalse(report["drive_public_ready"])
+            self.assertEqual(report["drive_public_code"], "binding_conflict")
+            self.assertEqual(self.setup.runtime[1], config)
+
+    def test_public_acl_and_email_change(self):
+        from labmon import store
+        fixtures.add_account("alpha", "admin")
+        fixtures.add_account("maple", "user")
+        fixtures.join_colab_pool(self.pid, "maple", who="alpha")
+        permissions = {}
+
+        def scoped(method, url, headers, body):
+            if "/permissions" in url:
+                fid = url.split("/permissions")[0].split("/")[-1]
+                self.fake.permissions = permissions.setdefault(fid, {})
+            return None
+
+        self.fake.faults.insert(0, scoped)
+        def request(base, method, path, body, timeout):
+            handler = pool.handle_provider_heartbeat if path.endswith("heartbeat") else pool.handle_provider_ack
+            return 200, handler(self.pid, body, provider_id="local")
+
+        daemon = host.ColabHostDaemon(pool_id=self.pid, urls=["https://board.invalid"], token="demo",
+                                      drive_auth=self.provider, requester=request)
+        daemon.sharing.probe()
+        cfg = daemon.sharing.runtime[1]
+        def step():
+            daemon.send_heartbeat(sessions=[], reconciling=True)
+            cmd, = agent.provider_poll(self.pid, timeout=0)["commands"]
+            ack = daemon.handle_command(cmd)
+            self.assertTrue(ack["ok"], ack)
+            return cmd["op"], ack["folder_id"]
+
+        home = step()[1]
+        shared = cfg["shared_id"]
+        self.assertEqual(step(), ("drive_grant", shared))
+        self.assertEqual(permissions[home]["key"]["role"], "writer")
+        self.assertEqual(permissions[shared]["key"]["role"], "reader")
+        self.assertFalse(permissions[cfg["root_folder_id"]])
+        rows = pool.list_pools_for_user("maple")
+        pool.attach_my_drive(rows, "maple")
+        bound = next(row for row in rows if row["pool_id"] == self.pid)["public_drive"]
+        self.assertEqual(bound, daemon.sharing.public)
+        users.set_google_email("maple", "river@example.org")
+        for op in ("drive_revoke", "drive_grant"):
+            self.assertEqual({step(), step()}, {(op, home), (op, shared)})
+        self.assertEqual(permissions[shared]["key"]["emailAddress"], "river@example.org")
+        with store.colab_read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT state FROM colab_public_shares").fetchone()[0], "shared")
+        pool.leave_pool(self.pid, who="maple")
+        pending = pool.member_management(self.pid, who="alpha")["revocations"]
+        self.assertEqual({r["scope"] for r in pending}, {"personal", "public"})
+        self.assertEqual({step(), step()}, {("drive_revoke", home), ("drive_revoke", shared)})
+        self.assertFalse(any(permissions.values()))
+
+    def test_external_writer_blocks_reader(self):
+        self.setup.probe()
+        client = self.setup.client
+        fid = self.setup.public["shared_id"]
+        for kind in ("user", "group", "domain", "anyone"):
+            self.fake.permissions["key"] = dict(id="key", type=kind, emailAddress="maple@example.org", role="writer")
+            with self.assertRaises(sync.DriveSyncError):
+                client.ensure_user_permission(fid, "maple@example.org", role="reader")
+            with self.assertRaises(sync.DriveSyncError):
+                client.remove_user_permission(fid, "key", email="maple@example.org", managed=True, role="reader")
+        self.assertTrue(self.fake.permissions)
+        self.assertFalse(self.fake.creates)
+        report = self.setup.probe()
+        self.assertTrue(report["drive_sync_ready"])
+        self.assertEqual(report["drive_public_code"], "permission_conflict")
+        self.assertFalse(report["drive_public_ready"])
+
     def test_directory_identity_and_shortcut(self):
         self.assertTrue(self.setup.probe()["drive_share_ready"])
         client = self.setup.client
@@ -335,8 +426,8 @@ class DriveSetupTest(MediumTest):
         self.fake.lost = True
         fid = client.strict_folder(self.setup.users_id, "beta")
         email = "beta@example.org"
-        self.assertTrue(client.ensure_user_writer(fid, email)["managed_permission"])
-        self.assertFalse(client.ensure_user_writer(fid, email)["managed_permission"])
+        self.assertTrue(client.ensure_user_permission(fid, email)["managed_permission"])
+        self.assertFalse(client.ensure_user_permission(fid, email)["managed_permission"])
         self.assertEqual(self.fake.creates, 1)
         self.assertTrue(client.remove_user_permission(fid, "key", email=email, managed=False)["external_access"])
         self.fake.permissions["key"]["permissionDetails"] = [dict(inherited=True)]
