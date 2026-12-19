@@ -1914,10 +1914,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         for g in gpus:
             uu = g["uuid"]
             u = unacct.get(uu)
+            g["unacct_kind"] = (u or {}).get("kind", "")
             if not u:
                 continue
-            if u.get("kind"):
-                g["unacct_kind"] = u["kind"]
             g["unacct_why"] = u["why"]
             if u["deduct"] > 0:
                 g["unacct_mb"] = u["deduct"]

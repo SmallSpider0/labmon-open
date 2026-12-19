@@ -420,6 +420,15 @@ def _ephemeral_state_text(e: dict) -> str:
     return "在线"
 
 
+def _host_gpu_notes(entry: dict | None) -> dict:
+    """主机清单只展示在线 worker 的逐卡说明。"""
+    if F.worker_fresh(entry) and not entry.get("error"):
+        notes = unacct_lines(entry["status"])
+        if notes:
+            return {"gpu_notes": notes}
+    return {}
+
+
 def _ephemeral_host_rows(who: U.Ident | None, snap_raw: dict, project: str | None = None) -> list[dict]:
     """将当前用户可见的在线临时实例快照转为 GET /api/hosts 的 ephemeral_hosts 列表（不依赖 hosts.toml）。"""
     eph_out: list[dict] = []
@@ -429,6 +438,7 @@ def _ephemeral_host_rows(who: U.Ident | None, snap_raw: dict, project: str | Non
         e_info = (e.get("status") or {}).get("info") if isinstance(e.get("status"), dict) else None
         e_gpus = e_info.get("gpus") if isinstance(e_info, dict) else None
         eph_out.append({
+            **_host_gpu_notes(e),
             "id": str(e["id"]),
             "label": e.get("label") or str(e["id"]),
             "project": e.get("project"),
@@ -514,6 +524,8 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
             "state_text": _host_state_text(raw, se),
             "gpus_text": "-" if raw.get("returned") else _gpus_summary(se_gpus, info=se_info),
         }
+        if not raw.get("returned"):
+            row.update(_host_gpu_notes(se))
         if can_mgr:
             row["users"] = list(raw.get("users") or []) if isinstance(raw.get("users"), list) else []
             if is_public_standalone(h):
@@ -1441,6 +1453,8 @@ def _status_hosts(o: Out, pid: str, snap: dict, glob: dict | None) -> None:
                     if orphan_pool else "交给池、还没放到哪台的清单在这里等")
             o.p(f"  {name}：{desc}" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
             continue
+        hst = (wst.get(h["id"]) or {}) if h.get("ok") else {}
+        notes = unacct_lines(h if glob is None and h.get("ok") else hst)
         if caps_of_entry(h).source == "ephemeral":                     # 临时主机（#213、#366、#570、#576、#739、#740）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
             gu = h.get("grace_until")
             hu = h.get("handover_until")
@@ -1462,15 +1476,18 @@ def _status_hosts(o: Out, pid: str, snap: dict, glob: dict | None) -> None:
                 for m in h.get("mounts") or [] if m.get("avail_gb") is not None
             )
             o.p(f"  {name} [临时]：{st}" + (f"；{cards}" if cards else "") + (f"；{mounts}" if mounts else ""))
+            for ln in notes:
+                o.p(f"    {ln}")
             continue
         st = "正常" if h.get("ok") else f"连不上：{h.get('error')}" + (f"（上次 {fmt_time(h['last_ok'])}）" if h.get("last_ok") else "")
         cards = "，".join(_card(g) for g in h.get("gpus") or [])
-        hst = (wst.get(h["id"]) or {}) if h.get("ok") else {}
         other = other_load_text(other_load(hst, pid)) if hst else ""
         lease = lease_text(h, g_hosts.get(h["id"], {}).get("lease_end"))
         parts = (st, cards, other, borrow_text(h.get("borrow")), lease)
         o.p(f"  {name}：" + "；".join(part for part in parts if part))
-        for ln in ka_lines(hst) + unacct_lines(hst) + [cpu_line(hst)] if hst else []:   # 这台的 GPU 保活（#61）、外部占卡（#114）与 CPU 配额、已记的核（#112）
+        if hst:
+            notes = ka_lines(hst) + notes + [cpu_line(hst)]
+        for ln in notes:
             if ln:
                 o.p(f"    {ln}")
     if eph_ended:

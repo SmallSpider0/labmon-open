@@ -254,6 +254,9 @@ def _cmd_host_list(rest: list[str]) -> int:
         print("[labmon] 当前账号暂无可用主机或共有算力池：请联系管理员分配主机或加入共有算力池，也可通过 labmon host add 接入个人主机或使用 Colab 临时实例。")
         printed = True
     groups: dict = {}                   # 共用 worker 目录的在用主机按目录分组（#35 A；旧看板没有 home_with 时不打）
+    for h in (*hosts_list, *eph_list):
+        for note in h.get("gpu_notes") or ():
+            print(f"  {h['id']} {note}")
     for h in hosts_list:
         if h.get("home_with") and not h.get("returned"):
             groups.setdefault(h.get("worker_home"), {str(h["id"])}).update(h["home_with"])

@@ -955,6 +955,8 @@ SKIP = object()         # 共享清单多机并发撞车静默跳过哨兵：不
 
 
 def why_text(code, brief, **kw):
+    if code == "ext_gpu" and kw.get("retained"):
+        return "卡 %(idx)s：%(retained)s" % kw
     return WHY[code][0] % kw if brief else WHY[code][1] % kw
 
 
@@ -1073,6 +1075,11 @@ def pick_cards(cands, ngpu, key_fn, tier_fn=None):
     return sorted(picked, key=lambda c: c["i"])
 
 
+def _retained_pause(cs):
+    """进程表查询失败时沿用原暂停，等待原因不把旧数据说成本轮外占。"""
+    return next((_M.unacct_note(c, True) for c in cs if c.get("unacct_kind") == "unavailable"), "")
+
+
 def _place_ext_detail(cs):
     """格式化未归因外部占卡（unacct）的详细说明，供 _place 复用。"""
     bits = []
@@ -1177,7 +1184,8 @@ def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, e
         return None, w("mps_busy", idx=",".join(str(c["i"]) for c in mps_hit), names="、".join(names) or "在跑任务"), True
     ka = ",".join(str(c["i"]) for c in S["cards"] if c["uuid"] in S["owner"] and c["ka"])        # 停不了的保活不是对方在用，分开说
     owner = ",".join(str(c["i"]) for c in S["cards"] if c["uuid"] in S["owner"] and not c["ka"])
-    ext_s = "；卡 %s 有外部（如宿主机）占卡暂停放行" % ",".join(str(c["i"]) for c in ext_cards) if ext_cards else ""
+    ext_s = "；卡 %s %s" % (",".join(str(c["i"]) for c in ext_cards),
+                           _retained_pause(ext_cards) or "有外部（如宿主机）占卡暂停放行") if ext_cards else ""
     return None, w("vram", vram=x["vram"], src=x["src"], kept=kept, left=_vram_free_note(x, mine, free),
                    held="；有卡留给独占任务" if blocked - S["owner"] - unacct_set else "",
                    ka="；卡 %s 上有对方另起、ka.sh 停不了的保活，不放（要停请对方停）" % ka if ka else "", ka_s="（卡 %s 有停不了的保活）" % ka if ka else "",
@@ -1269,7 +1277,8 @@ def _place(x, S, t, pre=None):
     # 外部占卡导致可用卡数不足：先于内存/CPU 检查返回，避免与内存/CPU 紧缺叠加时变成 bar=True 屏障挡住后续纯 CPU 任务
     if x["ngpu"] > 0 and S["cards"] and ext_cards and len(allowed_cards) - len(ext_cards) < x["ngpu"]:
         S["holds"].pop(x["key"], None)
-        return None, w("ext_gpu", idx=",".join(str(c["i"]) for c in ext_cards), note=_place_ext_detail(ext_cards)), False
+        return None, w("ext_gpu", idx=",".join(str(c["i"]) for c in ext_cards), note=_place_ext_detail(ext_cards),
+                       retained=_retained_pause(ext_cards)), False
 
     room_gib = ram_free(S)
     ram, rsrc = ram_need(x, S)
@@ -2553,7 +2562,7 @@ class SchedMixin(_C.WorkerHomeMixin):
         if ok or not cards:
             return ok or None, None
         if unacct_blocked and all(c["uuid"] in unacct_blocked for c in cards):
-            return None, "各卡有外部（如宿主机）占卡，暂不给这条清单加行"
+            return None, (_retained_pause(gs) or "各卡有外部（如宿主机）占卡") + "，暂不给这条清单加行"
         if sl["bound"]:
             return None, "利用率低的卡上在跑的任务跑满了给它的核：先给它们加核（cpus=），不再给这条清单加行"
         return None, "各卡近 10 分钟利用率吃满了（到 %d%% 算满，降到 %d%% 以下才算有余量），不再给这条清单加行" % (_C.UTIL_FULL, _C.UTIL_FULL_CLEAR)

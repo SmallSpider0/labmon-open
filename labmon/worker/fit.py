@@ -8,6 +8,7 @@ from copy import copy
 from . import common as _C
 from . import crash as _CR
 from . import keepalive as _K
+from . import measure as _M
 from . import pure as _P
 from . import queue as _Q
 from . import sched as _S
@@ -121,25 +122,21 @@ class FitHost:
         for c in self.cards:
             if project is None:
                 jobs = [j["name"] for j in self.S["jobs"] if c["uuid"] in j["gpus"]]
-                on_card = "（在跑 %s）" % "、".join(jobs) if jobs else "（空着）"
+                on_card = "（在跑 %s）" % "、".join(jobs) if jobs else "（无在跑任务）"
             else:
                 mine = [j["name"] for j in self.S["jobs"] if c["uuid"] in j["gpus"] and j.get("project") == project]
                 other_n = sum(1 for j in self.S["jobs"] if c["uuid"] in j["gpus"] and j.get("project") != project and not j.get("hold"))
                 bits = (["在跑 " + "、".join(mine)] if mine else []) + (["他项 %d 跑" % other_n] if other_n else [])
-                on_card = "（%s）" % "；".join(bits) if bits else "（空着）"
+                on_card = "（%s）" % "；".join(bits) if bits else "（无在跑任务）"
             b = self.slack["bound"].get(c["uuid"])
             if b and by_proj is not None:
                 b = [(n if by_proj.get(n) == project else "他项任务", avg, cap) for n, avg, cap in b]
-            ext_note = ""
-            if c["uuid"] in (self.S.get("unacct") or ()):
-                ext_note = "；外部（如宿主机）占卡暂停放行" + ("（约 %.1f GiB）" % (c["unacct_mb"] / 1024) if c.get("unacct_mb", 0) >= _C.UNACCT_VRAM_MB else "")
-            elif c.get("unacct_mb", 0) >= _C.UNACCT_VRAM_MB:
-                ext_note = "；外部占约 %.1f GiB" % (c["unacct_mb"] / 1024)
+            note = _M.unacct_note(c, c["uuid"] in self.S["unacct"])
             is_mps = c.get("backend") == "mps"
             util_s = "%d%%" % c["util"] if c["util"] is not None else ("—（MPS）" if is_mps else "—（样本不够）")
             out.append("卡 %d%s：可用 %.1f GiB，近 10 分钟利用率 %s%s%s%s" % (
                 c["i"], " (MPS)" if is_mps else "", max(0.0, free[c["uuid"]]) / 1024, util_s,
-                on_card, ext_note,
+                on_card, "；" + note if note else "",
                 "；%s 跑满了给的核（CPU 受限）" % "、".join("%s %.1f/%d 核" % x for x in b) if b else ""))
         if _S.cpu_line(self.st):
             out.append(_S.cpu_line(self.st))

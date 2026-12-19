@@ -29,7 +29,7 @@ from .config import active_hosts, all_hosts, fleet_host_id, fleet_server_for_hos
 from .records import log_events
 from .state import load_json, save_json, snapshot
 from .users import people_of, person_of
-from .worker.pure import unacct_busy_cards
+from .worker.pure import admission_info, allocated_cards, unacct_busy_cards
 
 PORT_RANGE = (15151, 15199)
 GPU_MAX = 64
@@ -133,14 +133,18 @@ def mine(cfg: dict | None, hosts: Sequence[dict] = ()) -> list[dict]:
 def _active_gpu_people(st: dict, cfg: dict | None) -> list[str]:
     """从 worker 状态中提取此刻正在占用 GPU 的 labmon 任务所属组内人员名（去重排序）。
     优先直接读取 worker gpu_owners() 写在每条 gpu_procs 上的 project 字段（避免跨项目同名任务冲突，
-    同时覆盖 external 任务）；仅在缺少 project 字段时回退按 running/external 与任务名前缀反查。"""
+    同时覆盖 external 任务）；缺少 project 时回退按任务名反查。逐进程不可见的卡按在跑任务绑定补齐。"""
     gp = st.get("gpu_procs") or []
+    cards = admission_info(st.get("info") or {}).get("gpus") or ()
+    unseen = {g["uuid"] for g in cards if g.get("unacct_kind") == "unknown" and g.get("uuid")}
+    pids: set[str] = set()
     runs_by_name: dict[str, set[str]] = {}
     for bucket in ("running", "external"):
         for j in st.get(bucket) or []:
             if isinstance(j, dict) and j.get("name") and j.get("project"):
                 runs_by_name.setdefault(str(j["name"]), set()).add(str(j["project"]))
-    pids: set[str] = set()
+                if unseen and not unseen.isdisjoint(allocated_cards(j, ())):
+                    pids.add(str(j["project"]))
     for p in gp:
         if not isinstance(p, dict) or p.get("owner") != "job":
             continue
