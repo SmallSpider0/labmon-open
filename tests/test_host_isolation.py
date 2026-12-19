@@ -592,7 +592,7 @@ class SshKeyIsolationTest(_SshKeyPaths, LargeTest):
         kh1 = L.ext_known_hosts("ext-1")
         kh1.write_text("203.0.113.1 ssh-ed25519 AAAA\n")
         P.del_ssh_key("alice", "ext-1")
-        with mock.patch.object(L.subprocess, "run") as run:
+        with mock.patch.object(L.Path, "glob", return_value=[mock.Mock(is_socket=lambda: True)]), mock.patch.object(L.subprocess, "run") as run:
             L.close_host_ssh(h_ext, drop_known_hosts=True)
         run.assert_called_once()
         self.assertIn("-O", run.call_args.args[0])

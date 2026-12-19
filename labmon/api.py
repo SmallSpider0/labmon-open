@@ -502,7 +502,7 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
             "share": host_share(h),
             "standalone": hc.home[0] == "local",
             "host_kind": host_kind(h),
-            "shared_count": len(host_shared_users(h)),
+            "shared_count": len(host_shared_users(h, effective=True)),
             "ssh_key_mode": sk,
             "ssh_key_fp": fp,
             "home_with": [x for x in home_peers(hid, act) if x != hid],

@@ -315,7 +315,8 @@ def project_people(pids: Iterable[str], cfg: dict | None = None) -> dict[str, st
 
 
 def pool_person_weights(member_weights: dict | None, cfg: dict | None = None, *,
-                        users_map: dict | None = None, names: dict | None = None) -> dict[str, int | float]:
+                        users_map: dict | None = None, names: dict | None = None,
+                        members: list[str] | None = None) -> dict[str, int | float]:
     """算力池 member_weights（{账号名: 权重}）→ sched.json/fair_key 的 person_weight（{share_key: 权重}）唯一实现（#455）：
     - 复用 account_person + share_key，确保键与 sched.json 的 owner 100% 一致；
     - 忽略无效或等于 1 的默认项；
@@ -330,6 +331,9 @@ def pool_person_weights(member_weights: dict | None, cfg: dict | None = None, *,
     admin_p = legacy_person(cfg) or ADMIN_PERSON
     bound_people = {p for p, _ in nmap.values() if p}
     out: dict[str, int | float] = {}
+    if members is not None:
+        from .config import effective_weights
+        member_weights = effective_weights(members, member_weights, users_map=um)
     for acct, w in member_weights.items():
         if not isinstance(w, (int, float)) or isinstance(w, bool) or not math.isfinite(w) or w <= 0 or w > 1000:
             continue
@@ -337,7 +341,7 @@ def pool_person_weights(member_weights: dict | None, cfg: dict | None = None, *,
         if abs(fw - 1.0) < 1e-9:
             continue
         nv = int(round(fw)) if abs(fw - round(fw)) < 1e-9 else round(fw, 3)
-        k = _key(um, str(acct)) or str(acct).strip()
+        k = _key(um, str(acct))
         if not k:
             continue
         person = account_person(k, cfg, names=nmap, users_map=um)

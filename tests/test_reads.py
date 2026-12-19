@@ -569,9 +569,9 @@ class ReadsTest(MediumTest):
             self.assertEqual(j1.get("host"), "h2")
 
             board(self)
-            PJ.set_owner("p1", "amy", "测试")
             adm_tok = os.environ["LABMON_TOKEN"]
             amy_tok = make_token("amy", role="user", scopes=("read", "project"))
+            PJ.set_owner("p1", "amy", "测试")
 
             # 1. 正常共享池：管理员与普通用户均能看到实际宿主机 h2 与实时 CPU 4.5 核，且不误标已移除
             for tok in (adm_tok, amy_tok):

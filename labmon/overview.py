@@ -964,7 +964,8 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             pool_map = pools()
         except ConfigError:
             pool_map = {}
-    pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights") or {}, fcfg)
+    accounts = U._read()["users"]
+    pw_by_pool = {pid: F.pool_person_weights(p.get("member_weights"), fcfg, members=p["members"], users_map=accounts)
                   for pid, p in (pool_map or {}).items() if p.get("member_weights")}
     caps = {str(e.get("id")): (e.get("status") or {}).get("caps") or () for e in (snap or {}).get("hosts") or []}
     regs = (snap or {}).get("regs") or []
@@ -999,9 +1000,9 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                 if pw_by_pool.get(hp["id"]):
                     sh["person_weight"] = dict(pw_by_pool[hp["id"]])
         elif standalone and is_public_standalone(h):
-            sa_mw = host_member_weights(h, pool_map)
+            sa_mw = host_member_weights(h, pool_map, users_map=accounts)
             if sa_mw:
-                sa_pw = F.pool_person_weights(sa_mw, fcfg)
+                sa_pw = F.pool_person_weights(sa_mw, fcfg, users_map=accounts)
                 if sa_pw:
                     sh["person_weight"] = sa_pw
         allowed = slot_scope if slot_scope is not None else _host_allowed_projects(h)
@@ -1114,7 +1115,7 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
          "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto",
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
-         "host_kind": host_kind(h), "shared_count": len(host_shared_users(h)),
+         "host_kind": host_kind(h), "shared_count": len(host_shared_users(h, effective=True)),
          "owner": h.get("owner"), "data_root": h.get("data_root"), "worker_home": h.get("worker_home"),
          "borrow": dict(borrow) if isinstance(borrow, dict) else None,
          "lease_until": h.get("lease_until"), "lease_days": h.get("lease_days"),
@@ -1749,7 +1750,7 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
     names = U.people_of(users_map) if users_map is not None else None
     for pid, pcfg in (pool_map or {}).items():
         mw = pcfg.get("member_weights") or {}
-        pw_map = F.pool_person_weights(mw, fcfg, users_map=users_map, names=names) if mw else {}
+        pw_map = F.pool_person_weights(mw, fcfg, members=pcfg.get("members") or [], users_map=users_map, names=names) if mw else {}
         by_pool[pid] = {k: float(v) for k, v in pw_map.items()}
         gpus = sum(len(((by_host.get(hid) or {}).get("status") or {}).get("info", {}).get("gpus") or [])
                    for hid in pcfg.get("hosts") or [])
@@ -1760,13 +1761,13 @@ def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, f
             mem_by_pool[pid] = set(by_pool[pid])
         else:
             pks = set(by_pool[pid])
-            if has_any_mw:
-                for u in mems:
+            if users_map is not None:
+                for u in U.effective_members(mems, users_map):
                     p = F.account_person(u, fcfg, users_map=users_map, names=names)
                     if p:
                         pks.add(F.share_key(p))
             mem_by_pool[pid] = pks
-    if not any(by_pool.values()):
+    if not has_any_mw:
         if by_pool_pw and any(by_pool_pw.values()):
             p_caps: dict[str, float] = {}
             for pid in by_pool_pw:

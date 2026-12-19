@@ -249,16 +249,27 @@ def _changes(old: dict, new: dict) -> str:
     return "；".join(f"{n} {old.get(k) or '空'} → {new.get(k) or '空'}" for k, n in names.items() if k in new and (old.get(k) or None) != (new.get(k) or None))
 
 
+def roster_name(roster: dict, name: str) -> str | None:
+    """按人员名查名册原写法，历史重名不按遍历顺序选人。"""
+    if name in roster:
+        return name
+    matches = [n for n in roster if n.casefold() == name.casefold()]
+    if len(matches) > 1:
+        raise P.PlatformError(f"人员 {name} 有多个大小写不同的登记，请先核对名册")
+    return matches[0] if matches else None
+
+
 def _seed(cfg: dict | None) -> dict:
     """占着服务器而名单里还没有的人：读到他现有作业的克隆配置就记进名单（只记这一次，src=job），返回名单。"""
     saved = F.registered_people()
     jobs = _from_jobs()
     new = {s["holder"]: jobs[s["holder"]] for s in slots(cfg)
-           if (s["holder"] not in saved or saved[s["holder"]].get("src") == "roster") and s["holder"] in jobs}
+           if s["holder"] in jobs and (saved.get(roster_name(saved, s["holder"])) or {}).get("src") in (None, "roster")}
     if new:
         t = round(time.time())
         def seed(d: dict[str, dict]) -> None:
-            for n, v in new.items():
+            for holder, v in new.items():
+                n = roster_name(d, holder) or holder
                 old = d.get(n, {})
                 if n not in d or old.get("src") == "roster":
                     d[n] = {**old, **v, "src": "job", "t": t}
@@ -275,11 +286,12 @@ def people(cfg: dict | None = None) -> dict:
     saved, servers = _seed(cfg), slots(cfg)
     blank = {"image": None, "run_cmd": None, "note": None, "src": None, "saved": False}
     out: dict[str, dict] = {n: {**blank, **{k: p.get(k) for k in ("image", "run_cmd", "note", "src", "t")}, "saved": True} for n, p in saved.items()}
+    for p in out.values():
+        p["slots"] = []
     for s in servers:
-        if s["holder"]:
-            out.setdefault(s["holder"], dict(blank))
-    for name, p in out.items():
-        p["slots"] = [s["id"] for s in servers if s["holder"] == name]
+        if name := s["holder"]:
+            key = roster_name(out, name) or name
+            out.setdefault(key, {**blank, "slots": []})["slots"].append(s["id"])
     return out
 
 
@@ -358,8 +370,9 @@ def set_person(name: str, image: str | None = None, run_cmd: str | None = None, 
         rec["note"] = note.strip() or None
     t = time.time() if t is None else t
     def save(d: dict[str, dict]) -> None:
-        if create and any(n.casefold() == name.casefold() for n in d):
-            raise P.PlatformError(f"已登记组内人员 {name}，请在名单中选择")
+        existing = roster_name(d, name)
+        if existing and (create or existing != name):
+            raise P.PlatformError(f"已登记组内人员 {existing}，请在名单中选择")
         d[name] = {**d.get(name, {}), **rec, "t": round(t)}
 
     F.edit_state("people.json", save)
@@ -1374,11 +1387,13 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     spec = (spec or "").strip() or None
     ppl = people(cfg)
     if kind == "move":
-        name = cast(dict, old)["holder"]
+        holder = cast(dict, old)["holder"]
+        name = roster_name(ppl, holder) or holder
         pp = ppl.get(name) or {}
         mine = bool(cast(dict, old).get("mine"))
     else:
         name = (person or "").strip()     # 换人不默认原来的人
+        name = roster_name(ppl, name) or name
         pp = ppl.get(name) or {}
         actor, error = person_of(account)
         if error:

@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import re
 import shlex
 import socket
+import sqlite3
 import subprocess
 from typing import TYPE_CHECKING, cast
 
@@ -32,10 +34,10 @@ from . import users as U
 from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
     STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, PoolWeightUpdate, active_hosts, add_host,
-    check_member_weights, check_user_root_prefix, edit_host, fmt_time, host_defaults, host_kind,
+    check_member_weights, check_user_root_prefix, edit_host, effective_weights, ensure_not_maintaining, fmt_time, host_defaults, host_kind,
     host_member_weights, host_owner, host_platform, host_shared_users, host_ssh_key, host_transport,
     host_allows_user, host_users, host_weight_fields, host_weight_pool, is_personal_host, is_public_standalone, parse_time, pools,
-    remove_host, server as server_conf, shell_path, user_hosts, weight_users,
+    remove_host, server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
@@ -284,26 +286,11 @@ def _norm_users_field(raw_u: object, owner: str | None) -> list[str] | None:
         items = [str(x).strip() for x in raw_u if str(x or "").strip()]
     else:
         raise U.Denied(400, "users 要是账号名列表")
-    if "*" in items:
-        if owner:
-            raise U.Denied(400, "个人独立主机不支持使用通配符 \"*\" 授权全组成员，请指定具体共享成员")
-        return ["*"]
-    out: list[str] = []
-    seen: set[str] = set()
-    if owner:
-        out.append(owner)
-        seen.add(owner.lower())
-    for x in items:
-        acc = U.account(x)
-        if not acc:
-            raise U.Denied(400, f"授权账号 {x} 不存在")
-        nm = acc["name"]
-        low = nm.lower()
-        if low not in seen:
-            out.append(nm)
-            seen.add(low)
-    if owner:
-        return out
+    if owner and "*" in items:
+        raise U.Denied(400, '个人独立主机不支持使用通配符 "*" 授权全组成员，请指定具体共享成员')
+    out, missing = U.resolve_accounts(items, owner=owner, allow_all=not owner)
+    if missing:
+        raise U.Denied(400, f"授权账号 {missing[0]} 不存在")
     return out or None
 
 
@@ -491,25 +478,24 @@ def _norm_weight_policy(
             current = pm[wp]["member_weights"]
             if checked_mw == current:
                 return wp, None, None
-            allowed_pool = weight_users(pm[wp]["members"])
-            filtered = {k: v for k, v in checked_mw.items() if k in allowed_pool}
+            filtered = effective_weights(pm[wp]["members"], checked_mw)
             if filtered != current:
                 return wp, None, (wp, filtered)
         return wp, None, None
     if existing and old_wp in pm and "member_weights" not in data:
         # 同时调整授权时，按新名单继承池权重，与删池自动解锚共用生效视图。
         return None, host_member_weights({**existing, "users": users}, pm) or None, None
-    allowed = weight_users([u.lower() for u in users or []])
     if "member_weights" in data:
         try:
             checked_mw = check_member_weights(data.get("member_weights"), f"主机 {hid}")
         except ConfigError as e:
             raise U.Denied(400, str(e)) from e
     else:
-        checked_mw = host_member_weights(existing, pm)
-    if not users and "member_weights" not in data:
-        return None, checked_mw or None, None
-    filtered = {k: v for k, v in checked_mw.items() if k in allowed}
+        # 无人共享时保留预设权重，修改其他字段也不清理历史未知账号。
+        checked_mw = check_member_weights((existing or {}).get("member_weights"), f"主机 {hid}")
+        if not users or "users" not in data:
+            return None, checked_mw or None, None
+    filtered = effective_weights(users or [], checked_mw, keep_unknown="member_weights" not in data)
     return None, filtered or None, None
 
 
@@ -618,7 +604,7 @@ def _host_view(h: dict, key_info: dict | None = None) -> dict:
         "platform_kind": d["platform_kind"],
         "standalone": True,
         "host_kind": host_kind(d),
-        "shared_count": len(host_shared_users(d)),
+        "shared_count": len(host_shared_users(d, effective=True)),
         "share": d["share"],
         "ssh_key": None if tr == "agent" else d["ssh_key"],
         "owner": d.get("owner"),
@@ -1026,7 +1012,10 @@ def _cleanup_host_resources(h: dict, by: str) -> tuple[bool, bool]:
     """清理外部主机关联的发送缓存、Agent 令牌/状态或 SSH 长连接/专用密钥，返回 (key_removed, token_removed)。"""
     hid = str(h["id"])
     from . import overview as OV
-    OV.clear_sent(hid)
+    try:
+        OV.clear_sent(hid)
+    except (OSError, sqlite3.Error) as exc:
+        logging.getLogger(__name__).warning("主机 %s 清理下发缓存与采集游标失败（%s）", hid, type(exc).__name__)
     if CP.host_caps(h).link == "agent":
         token_removed = AG.revoke_token(hid, by)
         AG.clear_host(hid)
@@ -1043,10 +1032,7 @@ def cleanup_user_private_hosts(user: str, by: str) -> list[str]:
         return []
     removed: list[str] = []
     with HOSTS_LOCK:
-        try:
-            hs = user_hosts()
-        except ConfigError:
-            return []
+        hs = user_hosts()
         targets = [
             h for h in hs
             if CP.host_caps(h).source != "member" and is_personal_host(h)
@@ -1054,14 +1040,13 @@ def cleanup_user_private_hosts(user: str, by: str) -> list[str]:
         ]
         for h in targets:
             hid = str(h["id"])
+            ensure_not_maintaining(hid)
+            # 先撤销凭据和在途指令，失败时留着主机记录供重试。配置删除失败也必须中止删号。
             try:
-                remove_host(hid, f"{by} 删账号 {low} 同步移除个人私有主机 {hid}")
-            except ConfigError:
-                continue
-            try:
-                _cleanup_host_resources(h, by)
-            except Exception:  # noqa: BLE001 — 资源清理失败不阻塞删号
-                pass
+                _cleanup_host_resources(host_defaults(h), by)
+            except (OSError, PF.PlatformError) as exc:
+                raise ConfigError(f"个人主机 {hid} 资源清理失败（{type(exc).__name__}），账号未删除") from exc
+            remove_host(hid, f"{by} 删账号 {low} 同步移除个人私有主机 {hid}")
             removed.append(hid)
     return removed
 

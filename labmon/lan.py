@@ -13,6 +13,7 @@ ssh_argv / ssh_run：各处（全局页、项目页、组内服务器、worker �
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import socket
 import subprocess
@@ -96,6 +97,12 @@ def ssh_argv(target: str, port: int | str, *extra: str, known_hosts: str | Path 
             "-o", "StrictHostKeyChecking=accept-new", *ident, *kh, "-p", str(port), *extra, target]
 
 
+def _host_ctl_tag(h: dict) -> str | None:
+    if host_ssh_key(h) == "managed" or CP.host_caps(h).home[0] == "local":
+        return f"{h.get('owner') or ''}:{h['id']}"
+    return None
+
+
 def host_ssh_argv(h: dict, *extra: str, allow_missing_key: bool = False) -> list[str]:
     """按主机配置拼 ssh_argv（唯一实现，overview / workerctl / collect / lease 共用）：
     使用托管密钥（ssh_key=managed）时必须核实私钥文件实际存在，缺失时拒绝连接（抛 ConfigError），
@@ -104,7 +111,7 @@ def host_ssh_argv(h: dict, *extra: str, allow_missing_key: bool = False) -> list
     allow_missing_key 仅用于 close_host_ssh 发 -O exit 关控制套接字。"""
     from .platform import ssh_identity               # platform 在顶层 import config，延迟 import 避免循环
     managed = host_ssh_key(h) == "managed"
-    standalone = CP.host_caps(h).home[0] == "local"
+    tag = _host_ctl_tag(h)
     identity = None
     if managed:
         p_id = ssh_identity(h)
@@ -114,11 +121,10 @@ def host_ssh_argv(h: dict, *extra: str, allow_missing_key: bool = False) -> list
         else:
             identity = p_id
     kh = h.get("known_hosts")
-    if not kh and (managed or standalone):
+    if not kh and tag:
         p = ext_known_hosts(str(h["id"]))
         p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         kh = str(p)
-    tag = f"{h.get('owner') or ''}:{h['id']}" if (managed or standalone) else None
     return ssh_argv(h["ssh"], h["port"], *extra, known_hosts=kh, identity=identity, ctl_tag=tag, isolated=managed)
 
 
@@ -126,14 +132,17 @@ def close_host_ssh(h: dict, *, drop_known_hosts: bool = False) -> None:
     """切断一台主机的 ControlMaster 复用连接；drop_known_hosts 为真时同步清理该机独立 known_hosts（绝不触碰宿主机 ~/.ssh/known_hosts）。"""
     if h.get("ssh"):
         try:
-            subprocess.run(host_ssh_argv(h, "-O", "exit", allow_missing_key=True), capture_output=True, timeout=10)
-        except (ConfigError, OSError, subprocess.TimeoutExpired):
-            pass
+            # %C 由 OpenSSH 展开。按主机标签筛选套接字，具体连接仍由 ssh 按目标和端口匹配。
+            ctl = Path(ctl_path(_host_ctl_tag(h)))
+            if any(p.is_socket() for p in ctl.parent.glob(ctl.name.replace("%C", "*"))):
+                subprocess.run(host_ssh_argv(h, "-O", "exit", allow_missing_key=True), capture_output=True, timeout=10)
+        except (ConfigError, OSError, subprocess.TimeoutExpired) as exc:
+            logging.getLogger(__name__).warning("主机 %s 关闭 SSH 连接失败（%s）", h.get("id"), type(exc).__name__)
     if drop_known_hosts and h.get("id") is not None:
         try:
             ext_known_hosts(str(h["id"])).unlink(missing_ok=True)
-        except (ConfigError, OSError):
-            pass
+        except (ConfigError, OSError) as exc:
+            logging.getLogger(__name__).warning("主机 %s 清理 known_hosts 失败（%s）", h["id"], type(exc).__name__)
 
 
 if TYPE_CHECKING:

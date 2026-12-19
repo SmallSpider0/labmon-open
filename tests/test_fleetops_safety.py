@@ -612,6 +612,15 @@ platform_pool = "P"
         self.assertEqual(result["id"], "extra")
         self.assertEqual(FO.boot()["extra"]["job_id"], "extra")
 
+    def test_register_unlisted_uses_roster_spelling(self) -> None:
+        self._unlisted()
+        FO.FB.set_person("Alice", roster_only=True)
+        out = FO.register_unlisted_server("extra", "alice", holder="ALICE", server_id="demo", forget_fn=lambda _: None)
+        self.assertEqual((out["holder"], out["person_added"]), ("Alice", False))
+        self.assertEqual(FO.boot()["demo"]["holder"], "Alice")
+        self.assertEqual(next(s["holder"] for s in F.conf()["servers"] if s["id"] == "demo"), "Alice")
+        self.assertNotIn("ALICE", F.registered_people())
+
     def test_register_unlisted_failure_restores_hosts_boot_and_people(self) -> None:
         """#1100：一键登记为组内服务器任一步失败须完整回滚 hosts.toml、boot.json、people.json 与 platform.json。"""
         row = self._unlisted()

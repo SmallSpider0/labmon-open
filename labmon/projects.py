@@ -239,7 +239,13 @@ def owner(pid: str) -> str | None:
 
 def set_owner(pid: str, who: str | None, by: str, *, previous: str | None = None) -> str:
     """管理员换项目主人（#167，项目「管理」抽屉的「主人」；POST /project/owner）：who 为空回到归管理员。记一条配置改动、告诉实验会话一次。"""
+    from . import users as U
     with _reg_locked():
+        if who:
+            account = U.account(who)
+            if not account:
+                raise U.Denied(404, f"没有账号 {who}")
+            who = account["name"]
         return _set_owner(pid, who, by, previous=previous)
 
 
@@ -250,10 +256,10 @@ def _set_owner(pid: str, who: str | None, by: str, *, previous: str | None = Non
     if not cfg_file(pid).is_file():
         raise ConfigError(f"看板上没有项目 {pid}")
     m = meta(pid)
-    old = m.get("owner") or None
-    if previous is not None and (old or "").lower() != previous.lower():
+    old = str(m.get("owner") or "").strip()
+    if previous is not None and old.lower() != previous.strip().lower():
         return ""
-    if (old or "").lower() == (who or "").lower():
+    if old.lower() == (who or "").strip().lower():
         return f"{pid} 的主人本来就是 {who or '管理员'}"
     save_json(f, {**m, "owner": who or None})
     msg = f"{by} 把项目 {pid} 的主人从 {old or '管理员'} 换成 {who or '管理员'}"
