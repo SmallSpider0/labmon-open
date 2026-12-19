@@ -50,7 +50,7 @@ class HelpDocsRatchetTest(SmallTest):
     def test_navigation(self):
         # 实际可点击的帮助链接与图文导览逐一比对，项目页需要具体项目，单独检查。
         links = re.findall(r'\["([^"]+)",\s*"(#/[^"]*)"\]', self.help)
-        routes = {"总览": "#/", "主机": "#/hosts", "算力池": "#/pool", "共享盘": "#/disk",
+        routes = {"总览": "#/", "主机": "#/hosts", "算力池": "#/pool", "存储": "#/disk",
                   "记录": "#/log", "人员与账号": "#/people", "我的账号": "#/me",
                   "平台服务器": "#/hosts/scm", "独立主机": "#/hosts/custom", "Colab池": "#/colab"}
         names = {(name, route) for name, route in links if route in routes.values()}

@@ -187,7 +187,7 @@ const HELP_SECTIONS = [
       },
     ],
     deeps: ["board", "algo"],
-    links: [["平台服务器", "#/hosts/scm"], ["自动抢卡", "#/hosts/scm/grab"], ["自动运维", "#/hosts/scm/auto"], ["批量续租", "#/hosts/scm/renew"], ["共享盘", "#/disk"]],
+    links: [["平台服务器", "#/hosts/scm"], ["自动抢卡", "#/hosts/scm/grab"], ["自动运维", "#/hosts/scm/auto"], ["批量续租", "#/hosts/scm/renew"], ["存储", "#/disk"]],
   },
   {
     id: "pool",
@@ -287,11 +287,11 @@ const HELP_TIPS = {
     deep: "algo",
   },
   disk_overview: {
-    title: "共享盘与 Google Drive 怎么看",
-    def: "有 Colab 池时可切到 Google Drive。",
+    title: "存储与 Google Drive 怎么看",
+    def: "含总览、公共资源、矩形图与按人四块。",
     pts: [
-      "「⇈暴涨」「↑在涨」按 24h 与 7 天日均较快值估算占满剩余。",
-      "用 labmon disk public 查资源和待清理标记。",
+      "公共资源标引用与缓冲期，到期不删文件；杂项拆出折叠。",
+      "点矩形图下钻，点行只开存储明细。",
     ],
     sec: "scm",
     userSec: "overview",

@@ -255,8 +255,8 @@ module.exports = function register(ctx) {
     has(dh, 'class="badge b-pub nw"', "公共行应带轻量 .b-pub 徽章");
     has(dh, ">公共资源</span>", "公共行徽章文案应为公共资源");
     has(dh, 'class="sm mut dk-pub-dirs"', "公共行应展示包含的一级目录副文案");
-    has(dh, "datasets/、envs/、labmon/、weights/", "副文案应展示公共包含的一级目录");
-    has(tips(dh), "共享盘公共资源与系统目录：datasets/、envs/、labmon/、weights/", "悬停提示应展示公共目录明细");
+    has(dh, ".vscode-server/、datasets/、envs/、labmon/", "副文案应展示公共包含的一级目录");
+    has(tips(dh), "公共归属与系统目录：.vscode-server/、datasets/、envs/、labmon/、weights/", "悬停提示应展示公共目录明细");
     // 未认领目录仍显示灰色圆点与「目录」字样
     ok(/background:var\(--muted\)[\s\S]*?<b>stray_dir<\/b>\s*<span class="sm mut nw"[^>]*>目录<\/span>/.test(dh), "未认领目录应保持灰色与目录标记");
     // diskBar 中公共色块与下方图例一致使用 var(--pub)
@@ -264,7 +264,7 @@ module.exports = function register(ctx) {
     ok(/style="[^"]*background:var\(--pub\)[^"]*"[^>]*>公共</.test(barHtml) || /background:var\(--pub\)[\s\S]*?公共/.test(barHtml), "diskBar 色块应包含公共与 var(--pub)");
     ok(/<i class="dot\s*" style="background:var\(--pub\)"><\/i>公共 /.test(barHtml), "diskBar 图例应与色块一致使用 var(--pub)");
     // 点开公共行抽屉：默认只读展示目录名与占用，右上角「管理归属与提醒线」点击展开归属调整下拉框（含「默认（公共）」与「单独列出」）
-    const pdClosed = drw(C, "#/people/%E5%85%AC%E5%85%B1");
+    const pdClosed = drw(C, "#/disk-drw/%40shared/%E5%85%AC%E5%85%B1");
     clean(pdClosed, "#912 公共抽屉（默认只读态）");
     has(pdClosed, 'data-dkmanage="1"', "公共抽屉应提供「管理归属与提醒线」切换按钮");
     ok(!pdClosed.includes('data-dkown='), "默认只读态不应直接铺开归属下拉框");
@@ -286,7 +286,7 @@ module.exports = function register(ctx) {
     S1.disk.owners.find(o => o.public).dirs = ["custom_pub", "weights", "."];
     S1.disk.owners_set = {weights: "LEGACY_GROUP"};
     const C1 = ovCtx(S1, RR);
-    drw(C1, "#/people/%E5%85%AC%E5%85%B1");
+    drw(C1, "#/disk-drw/%40shared/%E5%85%AC%E5%85%B1");
     run(C1, 'FDK.manage = true; POP = {k: "menu:fm:dkown:custom_pub", id: ""}; render(false)');
     const pd1 = el(C1, "drwp").innerHTML;
     clean(pd1, "#912 公共抽屉自定义 public_dirs 与覆盖态");
@@ -306,7 +306,7 @@ module.exports = function register(ctx) {
     const S2 = JSON.parse(JSON.stringify(OV));
     S2.disk.owners_set = {weights: "LEGACY_GROUP"};
     const C2 = ovCtx(S2, RR);
-    drw(C2, "#/people/%E5%85%AC%E5%85%B1");
+    drw(C2, "#/disk-drw/%40shared/%E5%85%AC%E5%85%B1");
     run(C2, 'FDK.manage = true; POP = {k: "menu:fm:dkown:weights", id: ""}; render(false)');
     const pd2 = el(C2, "drwp").innerHTML;
     has(pd2, 'data-fmopt="dkown:weights" data-fmval="weights"', "默认公共目录被覆写为非名单名时仍保留单独列出选项");
@@ -317,7 +317,7 @@ module.exports = function register(ctx) {
     SX.disk.owners.find(o => o.public).dirs = ["weights", BAD];
     const CX = ovCtx(SX, RR);
     clean(page(CX, "#/disk"), "#912 共享盘页目录名 XSS");
-    clean(drw(CX, "#/people/%E5%85%AC%E5%85%B1"), "#912 公共抽屉目录名 XSS");
+    clean(drw(CX, "#/disk-drw/%40shared/%E5%85%AC%E5%85%B1"), "#912 公共抽屉目录名 XSS");
   });
   t("overview", "普通用户共享盘：公共资源独立柔和色分段、其他已用扣减、可展开只读卡且无管理入口（#938）", () => {
     const SU = JSON.parse(JSON.stringify(OVU));
@@ -337,11 +337,13 @@ module.exports = function register(ctx) {
     has(dh, 'background:var(--pub)', "进度条与图例应使用 var(--pub)");
     has(dh, "公共资源 80.0 GiB", "图例应展示公共资源体积");
     has(dh, "其他已用 300 GiB", "匿名其他已用应扣减本人与公共（500 - 120 - 80 = 300）");
-    has(dh, 'data-fold="diskPublic"', "应渲染可展开公共资源折叠卡");
-    has(dh, 'class="badge b-pub nw">公共资源</span>', "应带公共资源徽章");
-    has(dh, "datasets/<wbr>coco", "折叠卡明细应包含公共目录");
+    has(dh, 'data-stg-pub="1"', "应渲染独立公共资源板块");
+    ok(!dh.includes('data-fold="diskPublic"'), "不应再渲染旧版折叠公共资源卡");
+    has(dh, 'class="badge b-pub tag-sm">数据集</span>', "应带公共资源分类徽章");
+    has(dh, "datasets/coco", "公共资源列表应包含数据集");
+    has(dh, 'data-fold="diskMisc"', "系统杂项应拆出到独立折叠区");
     has(dh, "<code>labmon</code>", "系统 worker_home 应以聚合一级目录展示");
-    ok(!/data-dkown|id="dklim"|data-fop=/.test(dh), "普通用户公共资源区块严禁出现管理写入口");
+    ok(!/data-dkown|id="dklim"|data-fop=|data-stg-clean=|复制引用/.test(dh), "普通用户公共资源区块严禁出现管理写入口或复制引用按钮");
     // 仅公共无本人目录时，绝不把 owners[0] 误当本人
     const SNoMe = JSON.parse(JSON.stringify(SU));
     SNoMe.disk.owners = [SNoMe.disk.owners[1]];
@@ -554,7 +556,7 @@ module.exports = function register(ctx) {
     run(O, 'FDK.limit = "12"'); h = run(O, 'diskOwner("ME")'); has(h, 'value="12"');
     ok(run(O, 'FIN.dklim[0] === "K" && finOf(FIN.dklim) === FDK'), "dklim 的值没记在 FDK");
     run(O, "FDK = {}");
-    has(run(O, 'diskOwner("NOBODY")'), "没有归到 NOBODY 的目录");
+    has(run(O, 'diskOwner("NOBODY")'), "存储中暂无归到 NOBODY 的目录");
   });
   t("overview", "共享盘的两张表（#108）：长目录名折行、不把「统计于」挤出去；窄屏目录名独占一行、按人只留五列", () => {
     const long = "me/codex-remote-batch/snapshots/run_20261107_seed0_lr3e4_bs256_warmup2000_long";
@@ -599,7 +601,7 @@ module.exports = function register(ctx) {
     const h = run(O, `diskHeat({d24: ${free / 3}, d7: 0})`);
     has(h.why, "约 3 天占满剩余"); has(h.why, "照近 24 小时的速度");
     const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
-    const own = hd.slice(hd.indexOf('data-drw="#/people/OWNER"') - 80); ok(own.slice(0, 80).includes("heat-hi"), "OWNER 有暴涨告警：行标高");
+    const own = hd.slice(hd.indexOf('data-drw="#/disk-drw/%40shared/OWNER"') - 110); ok(own.slice(0, 110).includes("heat-hi"), "OWNER 有暴涨告警：行标高");
     has(own, '⇈暴涨</span>', "带文字与箭头"); has(own, '<span class="heat-n hi">+6.5</span>', "24 小时数字同色加粗");
     ok(!hd.includes("color:var(--bad)\">+"), "增量不再用告警红");
     const people = page(O, "#/people");

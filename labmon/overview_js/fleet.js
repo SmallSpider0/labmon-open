@@ -1617,6 +1617,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
             extShare: id => "#/ext/share/" + encodeURIComponent(id),
             pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new",
             announce: () => "#/announcements",
+            disk: (id, dom = "", nodeId = "") => "#/disk-drw/" + encodeURIComponent(dom || "@shared") + "/" + encodeURIComponent(id || "") + (nodeId ? "/" + encodeURIComponent(nodeId) : ""),
             help: (sec = "") => sec ? "#/help/" + encodeURIComponent(sec) : "#/help"};
 let DKEY = null, DLAST = "";
 const dHead = (av, title, sub, right = "", mark = "", status = "") => { const b = dBack(), hov = !matchMedia("(hover: none)").matches;
@@ -1654,6 +1655,7 @@ function dBackLabel(hash) {
       alerts: selfView ? "我的告警" : "告警与健康",
     })[d.id] || "指标明细";
   }
+  if (d.k === "disk") return d.id ? `${d.id} 的存储` : "存储明细";
   if (d.k === "help") return "使用说明";
   return d.id === "+" ? "新的人" : (d.id || "");
 }

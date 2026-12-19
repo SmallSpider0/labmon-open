@@ -581,7 +581,7 @@ html { scroll-behavior: smooth; }
         <text class="s" x="52" y="228">systemd / launchd 常驻 · 内/公网双入口</text>
         <text x="52" y="256">· 工作台 / · 共有算力池 #/pool</text>
         <text x="52" y="278">· 项目看板 /p/&lt;id&gt;/ · 独立主机</text>
-        <text x="52" y="300">· 统一主机 #/hosts · 共享盘 #/disk</text>
+        <text x="52" y="300">· 统一主机 #/hosts · 存储 #/disk</text>
         <text class="s" x="52" y="324">按登录账号隔离视图与权限</text>
         <text class="s" x="52" y="344">服务租约保证仅“主”写与调度</text>
 
@@ -660,7 +660,7 @@ html { scroll-behavior: smooth; }
     <div class="part"><h3>看板服务</h3><p>主看板负责采集、下发指令和通知。备用看板接管前不会重复执行。</p></div>
     <div class="part"><h3>主机上的 worker</h3><p>按主机统一分配资源，推算排队时间。升级时在跑的任务继续执行。</p></div>
     <div class="part"><h3>账号与权限</h3><p>日常在实验室用内网入口；公网入口仅实验室外手机看进度（可存为网页 App），免客户端证书；账号和池管理限内网管理员。</p></div>
-    <div class="part"><h3>工作台</h3><p>顶栏看全站公告，跨项目看告警、主机与共享盘。点「使用说明」就地展开图文，手机从「更多」进入。</p></div>
+    <div class="part"><h3>工作台</h3><p>顶栏看全站公告，跨项目看告警、主机与存储。点「使用说明」就地展开图文，手机从「更多」进入。</p></div>
     <div class="part"><h3>项目看板</h3><p>按时间线追踪每条清单。到「管理」选可用算力、改配置、搬清单或归档项目。</p></div>
   </div>
 </section>
@@ -785,21 +785,28 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   </figure>
 
   <figure class="guide">
-    <h3>共享盘 <code>#/disk</code></h3>
-    <svg viewBox="0 0 328 164" role="img" aria-label="共享盘还剩四分之一，展示同盘按人总额与个人目录增量，公共资源单独统计">
-      <text class="pin" x="16" y="29">①</text><text x="44" y="27">已用 75%</text><text x="233" y="27">剩余 25%</text>
-      <rect class="band" x="18" y="39" width="292" height="12" rx="5"/><rect class="f-lab" x="18" y="39" width="219" height="12" rx="5"/>
-      <text class="pin" x="16" y="80">②</text><text x="44" y="78">按人总额 · 本人目录</text><text x="218" y="78">+36 GiB</text>
-      <text class="pin" x="16" y="115">③</text><text x="44" y="113">近 24 小时</text>
-      <path class="shade" d="M142 116V109l48 -2 24 1 48 -8 46 -12v28Z"/><path class="fit" d="M142 109l48 -2 24 1 48 -8 46 -12"/>
-      <path class="axis" d="M12 125H316"/>
-      <text class="pin" x="16" y="149">④</text><text x="44" y="147">公共资源</text><text class="m" x="142" y="147">labmon disk public</text>
+    <h3>存储 <code>#/disk</code></h3>
+    <svg viewBox="0 0 328 164" role="img" aria-label="存储页含容量总览、公共资源独立板块、空间分布矩形图与按人表和独立存储抽屉">
+      <text class="pin" x="14" y="25">①</text><text x="38" y="23">总览</text><text class="m" x="72" y="23">多存储域</text><text x="235" y="23">剩余 25%</text>
+      <rect class="band" x="38" y="30" width="274" height="10" rx="4"/><rect class="f-lab" x="38" y="30" width="205" height="10" rx="4"/>
+      <text class="pin" x="14" y="64">②</text><text x="38" y="62">公共资源</text>
+      <rect class="band" x="100" y="50" width="60" height="16" rx="4"/><text class="s" x="108" y="62">数据集</text>
+      <rect class="band" x="166" y="50" width="52" height="16" rx="4"/><text class="s" x="176" y="62">权重</text>
+      <rect class="band" x="224" y="50" width="52" height="16" rx="4"/><text class="s" x="234" y="62">环境</text>
+      <text class="s" x="282" y="62">缓冲</text>
+      <text class="pin" x="14" y="103">③</text>
+      <rect class="node-k" x="38" y="76" width="136" height="46" rx="4"/><text x="48" y="96">成员目录</text><text class="s" x="48" y="112">点击下钻</text>
+      <rect class="node-o" x="178" y="76" width="84" height="46" rx="4"/><text x="188" y="96">公共资源</text><text class="s" x="188" y="112">归属/冷/涨</text>
+      <rect class="band" x="266" y="76" width="46" height="22" rx="4"/><text class="s" x="275" y="91">其他</text>
+      <rect class="band" x="266" y="100" width="46" height="22" rx="4"/><text class="s" x="275" y="115">杂项</text>
+      <path class="axis" d="M12 132H316"/>
+      <text class="pin" x="14" y="152">④</text><text x="38" y="150">按人表 · 独立存储抽屉</text><text class="m" x="206" y="150">无算力历史</text>
     </svg>
     <figcaption><ol>
-      <li>先看还剩多少空间，再决定是否解压数据。</li>
-      <li>先看同盘各人占用总额，再展开本人目录按增量定位大头。</li>
-      <li>「在涨」和「暴涨」按近一天的增速估算。能重建的缓存放本地盘。</li>
-      <li>查资源路径与待清理标记。新版本另建目录，不覆写。</li>
+      <li>先切存储域看容量总览与剩余空间，不同盘不相加。</li>
+      <li>公共资源单独列三类、引用线索与清理缓冲，杂项折叠。</li>
+      <li>矩形图支持下钻、回退及归属、冷数据、增长着色。</li>
+      <li>点人或目录只开存储抽屉，不含服务器算力历史。</li>
     </ol></figcaption>
   </figure>
 
@@ -1936,7 +1943,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
         <li>同池共享容器，按资源余量和 <code>par=</code> 同卡并行。写 <code>vram=</code> 或有历史峰值才可拼卡，<code>excl=gpu</code> 独占。同一用户同一项目共用输入和缓存，日志和断点按任务分开，池主可限制拼卡。</li>
         <li>供给端同步就绪后自动完成开跑前拉取、运行中断点增量回传与结束后产物和完整日志交付；成员用 <code>push --project</code> 传源码，用 <code>push --public</code> 投放资源。发布后清单用 <code>public=datasets/flowers-v1</code> 声明公共资源，任务从 <code>$LABMON_PUBLIC</code> 读取，结束后优先执行 <code>wait</code> 或页面给出的 <code>drive fetch</code> 命令取回。</li>
         <li>供给端失联满 3 分钟会自动冻结新派单并向有计费卡的池主推送提醒；正常上传产物不报抢救，仅回传失败或超时进入 25 分钟限时抢救窗，抢救期间勿删目录或强行释卡，本机彻底断网时由实例独立兜底止损。</li>
-        <li>成员收到邀请后在「Colab池」确认本人 Google 邮箱即可入池排队，供给端授予个人目录读写和公共目录只读权限；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接、取回命令与「共享盘 → Google Drive」两区白名单目录占用仅对有效成员按权限可见。</li>
+        <li>成员收到邀请后在「Colab池」确认本人 Google 邮箱即可入池排队，供给端授予个人目录读写和公共目录只读权限；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接、取回命令与「存储 → Google Drive」两区白名单目录占用仅对有效成员按权限可见。</li>
         <li>装好 labmon skill 后，实验 AI 用 <code>labmon colab pools</code> 查可用池。仅当项目限制算力范围时，才需在项目设置勾选此池。任务进队后自动抢卡，跑完空闲后释卡。手工卡年龄未知时只接无估时任务。热卡满 22 小时停接，复用时预计赶不上 23.5 小时收尾线就换卡，新卡首单可越线。长任务请存断点。池主在「高级策略」设余额保护线与每人近 7 天 CU 上限，触线只停新单。在「自动抢卡」对比显存、内存与参考消耗，勾选实例、调序并设置巡检间隔。固定高内存无需勾选开关。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「临时主机与 Colab 额度」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
