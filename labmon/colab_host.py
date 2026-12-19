@@ -1276,6 +1276,8 @@ class ColabHostDaemon:
 
         def post(body):
             code, result = self.transport.request("POST", "/api/colab/provider/public", body, timeout=30.0)
+            if 400 <= code < 500:
+                raise CLP.ColabPoolError(code, "未取得发布许可")
             if code != 200 or not result.get("ok"):
                 raise CD.DriveAuthError("未取得发布许可")
             return result

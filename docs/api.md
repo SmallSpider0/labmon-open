@@ -306,11 +306,11 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 | 主节点 POST 接口 | 权限和动作 |
 |---|---|
-| `/api/colab/pools/<pid>/public-policy` | 池主或有实际管理员权限的管理员提交 `{"public_policy":"submit"}`。可选 `submit`、`auto_append`、`owner_only`。复用 `config` 的字段和校验。 |
+| `/api/colab/pools/<pid>/public-policy` | 池主或有实际管理员权限的管理员提交 `{"public_policy":"submit"}`。可选 `submit`、`auto_append`、`owner_only`。复用 `config` 的字段和校验。池主用普通令牌，管理员代改用 `labmon colab drive policy <pid> <策略> --admin`。 |
 | `/api/colab/pools/<pid>/public` | 当前成员的项目令牌或账号会话。请求带 `action` 和 `resource`。本人 `prepare` 取得投放目录及绑定摘要，`submit` 带回 `binding,source_id`，`withdraw` 撤回。仅池主可指定 `user` 拒绝（`reject`）或发布。 |
 | `/api/colab/provider/public` | 专用供给端令牌限定本池。自动追加时，心跳返回至多一条 `public_assignment`（`user,resource`），领取和终检均复核策略。 |
 
-手动和自动发布都用 `begin` 领取单池互斥许可 `claim`，复制后用 `commit` 携带许可和新副本 `target_id` 取得最终移动许可。提交、领取和终检均核对成员资格、个人和公共授权、绑定代次。撤回和撤权在终检前可取消复制。移动并核对目标后 `done` 确认，`fail` 只记录预定义原因。复制失败记为 `failed`，最后一步结果不明记为 `uncertain` 并保留名称。文件与 Google 凭据不经过看板。
+手动和自动发布都用 `begin` 领取单池互斥许可 `claim`，复制后用 `commit` 携带许可和新副本 `target_id` 取得最终移动许可。提交、领取和终检均核对成员资格、个人和公共授权、绑定代次。撤回和撤权在终检前可取消复制。移动并核对目标后 `done` 确认，`fail` 只记录预定义原因。复制失败记为 `failed`。复制、校验失败或终检明确拒绝时尝试回收暂存副本。最后一步结果不明记为 `uncertain`，保留名称与副本供核对。文件与 Google 凭据不经过看板。
 
 - **原子接受与离池撤权**：
   - `POST /api/colab/pools/<pid>/members/accept`（`{invite_id, google_email?}`，已有邮箱可省、首次必填）在账号互斥与单个 SQLite 写事务内校验邀请归属、规范化保存邮箱、消费邀请、写入正式成员、递增 `members_ver` 并登记本池及受邮箱修改影响池的授权意图；任一步失败整笔回滚。

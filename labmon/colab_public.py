@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import sys
 from urllib.parse import quote, urlencode
@@ -75,12 +76,12 @@ def _incoming(drive, info, category, *, root=None):
     return drive.strict_folder(inbox, category, create=not root)
 
 
-def _upload(drive, path, parent, name, *, owned):
+def _upload(drive, path, parent, name, *, owned, on_created=None):
     _check(not path.is_symlink() and (path.is_file() or path.is_dir()))
     if path.is_file():
-        fid = drive.upload_file(path, parent, name, create_only=True)["id"]
+        fid = drive.upload_file(path, parent, name, create_only=True, on_created=on_created)["id"]
     else:
-        fid = drive.strict_folder(parent, name, fresh=True)
+        fid = drive.strict_folder(parent, name, fresh=True, on_created=on_created)
         for child in path.iterdir():
             _check(DS.strict_relative(child.name) == child.name)
             _upload(drive, child, fid, child.name, owned=owned)
@@ -88,10 +89,10 @@ def _upload(drive, path, parent, name, *, owned):
     return fid
 
 
-def _copy(drive, source, parent, name):
+def _copy(drive, source, parent, name, *, on_created=None):
     """只复制经父目录查询得到的直接子项。文件使用云端复制，目录由池主逐层新建。"""
     if source["mimeType"] == DS.FOLDER_MIME:
-        fid = drive.strict_folder(parent, name, fresh=True)
+        fid = drive.strict_folder(parent, name, fresh=True, on_created=on_created)
         items = drive.list_children(source["id"], use_cache=False)
         for child, row in items.items():
             item = _child(drive, source["id"], child, row["id"])
@@ -100,6 +101,8 @@ def _copy(drive, source, parent, name):
     else:
         url = DS.DRIVE_API_BASE + "/files/" + quote(source["id"], safe="") + "/copy?ignoreDefaultVisibility=true&fields=id"
         result = drive._request_json("POST", url, payload=dict(name=name, parents=[parent]), idempotent=False)
+        if on_created and result.get("id"):
+            on_created(result["id"])
         fid = DS._check_uploaded_meta(drive, result, name, int(source["size"]), source.get("md5Checksum") or "")
     _check(fid != source["id"])
     _child(drive, parent, name, fid, owned=True)
@@ -131,31 +134,62 @@ def submit(drive, post, resource, source, info):
     return post(dict(action="submit", resource=resource, binding=info["binding"], source_id=fid))
 
 
+def _discard_stage(drive, root, temp, fid):
+    """仅回收创建回包指向的池主副本，绝不按名称猜测 ID。"""
+    try:
+        item = drive.get_file_meta(fid)
+        _check(item.get("id") == fid and item.get("ownedByMe") is True
+               and item.get("parents") == [root] and item.get("name") == temp)
+        if not item.get("trashed"):
+            drive.delete_item(fid, root, temp)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("发布暂存副本回收失败（%s）", type(exc).__name__)
+
+
 def publish(drive, post, resource, user, *, source=None):
     """直接上传、手动确认和自动追加共用同一次领取、终检及回执。"""
     category, name = DS.public_assets([resource])[0].split("/")
     job = dict(resource=resource, user=user)
     info = post(dict(job, action="begin"))
     job["claim"] = info["claim"]
+    staged = None
+    can_discard = True
+
+    def remember(fid):
+        # 只传给顶层创建，目录递归或文件校验失败时也能回收。
+        nonlocal staged
+        staged = (root, temp, fid)
+
     try:
         _check(drive.strict_paths and info["is_owner"] == (source is not None))
         root, dest = _destination(drive, info, category, name, publish=True)
         temp = ".publish-" + secrets.token_hex(16)
+        _child(drive, root, temp)
         if source is None:
             inbox = _incoming(drive, info, category, root=root)
             item = _child(drive, inbox, name, info["source_id"])
-            fid = _copy(drive, item, root, temp)
+            fid = _copy(drive, item, root, temp, on_created=remember)
             _check(inbox == _incoming(drive, info, category, root=root))
             _check(item == _child(drive, inbox, name, info["source_id"]), "manifest")
         else:
-            fid = _upload(drive, source, root, temp, owned=True)
+            fid = _upload(drive, source, root, temp, owned=True, on_created=remember)
         _child(drive, root, temp, fid, owned=True)
         _check((root, dest) == _destination(drive, info, category, name, publish=True))
         job["target_id"] = fid
-        _check(post(dict(job, action="commit")).get("state") == "finalizing")
+        # 终检请求发出后，只有明确拒绝才恢复清理。回执丢失或移动失败要留副本对账。
+        can_discard = False
+        try:
+            decision = post(dict(job, action="commit"))
+        except (client.Failed, ColabPoolError) as exc:
+            can_discard = exc.code in (400, 401, 403, 404, 409, 422)
+            raise
+        can_discard = decision.get("state") in ("failed", "rejected", "withdrawn")
+        _check(decision.get("state") == "finalizing")
         _move(drive, fid, root, dest, name, owned=True)
         return post(dict(job, action="done"))
     except Exception as exc:
+        if can_discard and staged:
+            _discard_stage(drive, *staged)
         try:
             post(dict(job, action="fail", reason=getattr(exc, "kind", "transfer")))
         except Exception:
@@ -178,7 +212,7 @@ def command(a, provider, opener):
             for row in result["public_submissions"]:
                 message += "\n{user}  {resource}  {state}".format(**row) + ("  " + row["error"] if row["error"] else "")
         elif a.action == "policy":
-            client.call("POST", path + "/public-policy", dict(public_policy=a.policy))
+            client.call("POST", path + "/public-policy", dict(public_policy=a.policy), admin=a.admin)
             result = dict(public_policy=a.policy)
             message = "已设置公共资源策略 " + a.policy
         elif a.action in ("withdraw", "reject"):

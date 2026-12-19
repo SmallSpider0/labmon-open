@@ -1100,7 +1100,7 @@ class DriveV3Client:
         return data
 
     def strict_folder(self, parent: str, name: str, *, bound: str = "", fresh=False, create=True,
-                      allow_missing_bound=False) -> str:
+                      allow_missing_bound=False, on_created: Optional[Callable[[str], None]] = None) -> str:
         """只查直接子目录，拒绝重名和快捷方式。撤权可在已绑定目录无同名项时取空串，按原 ID 核验。"""
         q = f"'{_q_escape(parent)}' in parents and name = '{_q_escape(name)}' and trashed = false"
         created = ""
@@ -1121,6 +1121,8 @@ class DriveV3Client:
                 obj = self._request_json("POST", DRIVE_API_BASE + "/files?supportsAllDrives=true&fields=id",
                                          payload=dict(name=name, mimeType=FOLDER_MIME, parents=[parent]))
                 created = obj["id"]
+                if on_created:
+                    on_created(created)
             except DriveSyncError as exc:
                 if not exc.retryable:
                     raise
@@ -1897,6 +1899,7 @@ class DriveV3Client:
         existing_id: Optional[str] = None,
         protected_ids: Optional[Set[str]] = None,
         create_only: bool = False,
+        on_created: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """上传单文件（MD5+size 一致跳过；保护已提交 ID 严禁原地覆盖；小文件 multipart、大文件 308 续传）。"""
         name = remote_name or local_path.name
@@ -1921,6 +1924,8 @@ class DriveV3Client:
         else:
             res = self._upload_resumable(parent_id, name, local_path, file_size, local_md5, eid, create_only=create_only)
         if create_only:
+            if on_created and res.get("id"):
+                on_created(res["id"])
             _check_uploaded_meta(self, res, name, file_size, local_md5)
         with self._lock:
             self._children_cache.setdefault(parent_id, {})[name] = res

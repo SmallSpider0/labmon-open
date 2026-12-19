@@ -133,6 +133,32 @@ class PublicTest(MediumTest):
     def pending(self, user="bay"):
         return self.cli(user, "submissions")["public_submissions"]
 
+    def staged(self):
+        return [item for item in self.fake.items.values()
+                if item["name"].startswith(".publish-") and not item["trashed"]]
+
+    def test_policy_token_files(self):
+        def request(server, method, path, body, headers, timeout):
+            token = headers["Authorization"].split()[1]
+            code, response_headers, raw = fixtures.memory_request(path, token, body=body)
+            return code, json.loads(raw), response_headers
+
+        def policy(mode, *args):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return CD.drive_cli(["policy", self.pid, mode, *args], auth_provider=self.auth("bay"))
+
+        config = self.src.parent / "client.toml"
+        config.write_text('[[servers]]\nurl = "https://board.invalid"\n')
+        with patch.dict(os.environ, LABMON_CLIENT=str(config), LABMON_TOKEN=""), patch.object(client, "_once", request):
+            client.token_file().write_text(self.tokens["bay"])
+            self.assertEqual(policy("auto_append"), 0)
+            client.token_file().write_text(fixtures.make_token("admin1", scopes=("project",)))
+            client.token_file(True).write_text(self.tokens["admin1"])
+            self.assertEqual(policy("owner_only"), 1)
+            self.assertEqual(self.cli("bay", "submissions")["public_policy"], "auto_append")
+            self.assertEqual(policy("owner_only", "--admin"), 0)
+            self.assertEqual(self.cli("bay", "submissions")["public_policy"], "owner_only")
+
     def test_policy_routes(self):
         self.assertEqual(self.cli("mira", "submissions")["public_policy"], "submit")
         self.cli("mira", "policy", "auto_append", ok=False)
@@ -242,6 +268,7 @@ class PublicTest(MediumTest):
         with self.assertRaises(pool.ColabPoolError):
             colab_public.publish(self.host.sharing.client, post, self.asset, "mira")
         self.assertFalse(self.pending())
+        self.assertFalse(self.staged())
         self.assertFalse(self.fake.children_named(self.dest, "orbit-v2"))
         self.cli("bay", "publish", self.asset, "--from", "mira", ok=False)
 
@@ -292,6 +319,7 @@ class PublicTest(MediumTest):
         self.assertEqual(row["state"], "failed")
         self.assertIn("传输", row["error"])
         self.assertFalse(self.cli("mira", "ls", "--public")["entries"])
+        self.assertFalse(self.staged())
         self.fake.copy_error = False
         self.cli("bay", "publish", self.asset, "--from", "mira")
 
@@ -328,6 +356,50 @@ class PublicTest(MediumTest):
         with self.assertRaises(pool.ColabPoolError):
             colab_public.publish(self.host.sharing.client, post, self.asset, "mira")
         self.assertFalse(self.fake.children_named(self.dest, "orbit-v2"))
+        self.assertFalse(self.staged())
+
+    def test_single_file_failed_verification(self):
+        self.src = self.src / "model.pt"
+        self.push()
+        for user in ("mira", "bay"):
+            with self.subTest(user=user), patch.object(DS, "_check_uploaded_meta", side_effect=DS.DriveSyncError("校验失败")):
+                if user == "bay":
+                    self.push("bay", ok=False)
+                else:
+                    self.cli("bay", "publish", self.asset, "--from", user, ok=False)
+                self.assertFalse(self.staged())
+
+    def test_cleanup_failure_preserves_rejection(self):
+        self.push()
+        drive = self.host.sharing.client
+
+        def post(body):
+            if body["action"] == "commit":
+                contributions.run(self.pid, dict(action="withdraw", resource=self.asset), who="mira")
+            return contributions.run(self.pid, body, who="bay")
+
+        with patch.object(drive, "delete_item", side_effect=OSError("私有信息")), self.assertLogs(
+                colab_public.__name__, "WARNING") as logs, self.assertRaises(pool.ColabPoolError) as error:
+            colab_public.publish(drive, post, self.asset, "mira")
+        self.assertEqual(error.exception.code, 409)
+        self.assertNotIn("私有信息", str(logs.output))
+        self.assertEqual(len(self.staged()), 1)
+
+    def test_lost_commit_response_keeps_target(self):
+        self.push()
+        job = {}
+
+        def post(body):
+            result = contributions.run(self.pid, body, who="bay")
+            if body["action"] == "commit":
+                job.update(body)
+                raise TimeoutError
+            return result
+
+        with self.assertRaises(TimeoutError):
+            colab_public.publish(self.host.sharing.client, post, self.asset, "mira")
+        self.assertEqual(self.pending()[0]["state"], "uncertain")
+        self.assertEqual([item["id"] for item in self.staged()], [job["target_id"]])
 
     def test_uncertain_final_move_reserves_name_and_unblocks_queue(self):
         self.join("rowan")
@@ -337,6 +409,7 @@ class PublicTest(MediumTest):
         with patch.object(colab_public, "_move", side_effect=TimeoutError):
             self.host.send_heartbeat(sessions=[])
             self.host._public_thread.join(5)
+        self.assertEqual(len(self.staged()), 1)
         self.assertCountEqual([r["state"] for r in self.pending()], ["failed", "uncertain"])
         self.assertFalse(self.cli("mira", "ls", "--public")["entries"])
         self.assertIn("新版本", self.push("bay", ok=False))
@@ -353,5 +426,6 @@ class PublicTest(MediumTest):
         (self.src / "alias").symlink_to(self.src / "model.pt")
         self.push(ok=False)
         self.push("bay", ok=False)
+        self.assertFalse(self.staged())
         self.assertFalse(self.pending())
         self.assertFalse(self.cli("mira", "ls", "--public")["entries"])
