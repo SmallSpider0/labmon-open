@@ -868,4 +868,40 @@ module.exports = function register(ctx) {
     ok(run(AL, 'POP === null'), "按 Esc 应关闭记录筛选 POP");
     ok(run(AL, 'FOC_LOG === "fm-lg_cat"'), "按 Esc 关闭记录筛选后应回焦至 #fm-lg_cat，实际：" + run(AL, 'FOC_LOG'));
   });
+
+  t("mobile", "#1437 窄屏与抽屉内 .waittbl / .ovrtbl / .qtbl 等分两列防挤压成竖排", () => {
+    const m860Start = ovHtml.indexOf("@media (max-width: 860px)");
+    const topCss = ovHtml.slice(0, m860Start);
+    const mobCss = ovHtml.slice(m860Start, ovHtml.indexOf("@media (max-width: 720px)", m860Start));
+    for (const [scope, css, pfx] of [["#drw 顶层", topCss, "#drw "], ["@media (max-width: 860px)", mobCss, ""]]) {
+      for (const tbl of [".waittbl", ".ovrtbl", ".qtbl"]) {
+        const re = new RegExp(`${pfx.replace("#", "\\#")}${tbl.replace(".", "\\.")}\\s+tr:not\\(\\.m-hd\\):not\\(\\.m-empty\\)\\s*\\{[^}]*grid-template-columns:\\s*repeat\\(2,\\s*minmax\\(0,\\s*1fr\\)\\)`);
+        ok(re.test(css), `${scope} ${tbl} 须采用 repeat(2, minmax(0, 1fr)) 等分两列，避免右列长文案将左列挤成竖排`);
+        const bad = new RegExp(`${pfx.replace("#", "\\#")}${tbl.replace(".", "\\.")}\\s+tr:not\\(\\.m-hd\\):not\\(\\.m-empty\\)\\s*\\{[^}]*grid-template-columns:\\s*minmax\\(0,\\s*1fr\\)\\s+auto`);
+        ok(!bad.test(css), `${scope} ${tbl} 不得再使用 minmax(0, 1fr) auto`);
+      }
+      has(css, `${pfx}.waittbl td > .nw, ${pfx}.waittbl td.colab-eta-cell { white-space: normal; }`, `${scope} .waittbl 须允许双徽章与 Colab 预计开跑列在右半列自然换行`);
+      has(css, `${pfx}.waittbl .colab-deadline { max-width: 100%; justify-items: end; }`, `${scope} .colab-deadline 须限制宽度并右对齐`);
+      has(css, `${pfx}.ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; justify-self: start; text-align: left; }`, `${scope} .ovrtbl.no-host 到期列应全宽左对齐`);
+    }
+    // 375px 窄屏下渲染含长让位说明与 Colab 长预计开跑文案的等待任务表（6 列与 no-host 5 列），确保结构完整且包在 .scroll 内
+    const C = ovCtx(OV, RR);
+    C.innerWidth = 375;
+    const wLong = [
+      {project: "alpha", queue: "jobs/train", name: "exp-long-wait", h: {id: "srv-a", label: "srv-a"}, pool_id: "pool-a", pool_rank: 1,
+       wait_s: 8100, start: NOW + 7200, pos: {n: 1, behind: "beta", behind_until: NOW + 3600}, why: "让位：beta 正在收尾"},
+      {project: "alpha", queue: "jobs/colab", name: "colab-long-eta", colab_wait: true, pool_id: "cp-1", fair_rank: 2, rank_reason: "fair",
+       wait_s: 900, eta_state: "estimated", est_start_ts: NOW + 3600, est_end_ts: NOW + 10800, eta_rough: true, est_accel: "T4",
+       est_cu: 12.5, available_cu: 3.2, budget_ddl: true, why: "按热卡顺延"},
+    ];
+    for (const [showHost, cls] of [[true, 'class="waittbl"'], [false, 'class="waittbl no-host"']]) {
+      const html = run(C, `waitingTable(${JSON.stringify(wLong)}, ${showHost}, {flat: true, poolRank: true})`);
+      clean(html, `#1437 waitingTable showHost=${showHost}`);
+      has(html, cls, `waitingTable showHost=${showHost} 应带 ${cls}`);
+      has(html, "2.3 小时", "应渲染小时级等待时长");
+      has(html, "15 分钟", "应渲染分钟级等待时长");
+      has(html, "colab-eta-cell", "应渲染 Colab 预计开跑单元格");
+      assertAllTablesInScroll(html, `#1437 waitingTable showHost=${showHost}`);
+    }
+  });
 };
