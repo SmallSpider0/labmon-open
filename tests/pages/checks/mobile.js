@@ -904,4 +904,83 @@ module.exports = function register(ctx) {
       assertAllTablesInScroll(html, `#1437 waitingTable showHost=${showHost}`);
     }
   });
+
+  t("mobile", "#1451 手机端 KPI 抽屉可滑动且避开父页面 #tabbar Dock 与安全区", () => {
+    // 1. CSS 契约：祖先 .kpop-bg 禁 touch-action: none，.kpop-bd 补 min-height: 0 与安全区留白，overview 抽屉 .db:last-child 留安全区
+    const kpopBgRule = pgHtml.match(/\.kpop-bg\s*\{([^}]*)\}/)?.[1] || "";
+    const kpopBdRule = pgHtml.match(/\.kpop-bd\s*\{([^}]*)\}/)?.[1] || "";
+    ok(kpopBgRule && !/touch-action\s*:\s*none/.test(kpopBgRule), ".kpop-bg 不得设置 touch-action: none 以免锁死后代 .kpop-bd 触摸滚动");
+    ok(/overscroll-behavior\s*:\s*contain/.test(kpopBgRule), ".kpop-bg 应设置 overscroll-behavior: contain");
+    ok(/min-height\s*:\s*0/.test(kpopBdRule) && /overflow-y\s*:\s*auto/.test(kpopBdRule) && /overflow-x\s*:\s*hidden/.test(kpopBdRule)
+      && /touch-action\s*:\s*pan-y/.test(kpopBdRule) && /overscroll-behavior\s*:\s*contain/.test(kpopBdRule),
+      ".kpop-bd 应具备 min-height: 0 / overflow-y: auto / overflow-x: hidden / touch-action: pan-y / overscroll-behavior: contain");
+    ok(/@media\s*\(max-width:\s*760px\)[\s\S]*?\.kpop-bd\s*\{[^}]*env\(safe-area-inset-bottom\)/.test(pgHtml), "窄屏 .kpop-bd 底部留白应含 safe-area-inset-bottom");
+    ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.db:last-child\s*\{[^}]*env\(safe-area-inset-bottom\)/.test(ovHtml), "总览页窄屏无 .dft 抽屉的 .db:last-child 应含 safe-area-inset-bottom");
+    ok(/function placeTip[\s\S]{0,120}isPin \? visualViewBand\(\) : viewBand\(\)/.test(pgHtml), "placeTip 钉住态应使用 visualViewBand()");
+    ok(/function helpTipPlace\(\)[\s\S]{0,400}visualViewBand\(\)/.test(pgHtml) && /function themePopPlace\(\)[\s\S]{0,700}visualViewBand\(\)/.test(pgHtml), "helpTipPlace / themePopPlace 应使用 visualViewBand()");
+
+    // 2. 375×812 嵌入父页面（含 #top 底边 50px + #tabbar 顶边 744px）：打开「累计用量」及其他 KPI 抽屉不越过 Dock 顶边
+    const S = {...clone(PJ), totals: {gpu_h: 240, cpu_h: 120, jobs: 18, gpu_since: NOW - 86400, cpu_since: NOW - 86400,
+      by_gpu: Array.from({length: 12}, (_, i) => ({gpu: `GPU-${i + 1}`, gpu_h: 20}))}};
+    const C = pjCtx(S, EVN);
+    run(C, `(() => {
+      innerWidth = 375;
+      window.innerHeight = 2400;
+      const bg = document.getElementById("kpi-modal"), bd = document.getElementById("kpi-modal-bd");
+      bd.focus = () => { document.activeElement = bd; };
+      globalThis.__kpop = {style: {}};
+      globalThis.__mListeners = {};
+      globalThis.__pListeners = {};
+      globalThis.__vvListeners = {};
+      globalThis.__frameTop = 50;
+      globalThis.__pvvH = 812;
+      bg.querySelector = s => s === ".kpop" ? globalThis.__kpop : null;
+      bg.addEventListener = (type, fn) => { (globalThis.__mListeners[type] ||= []).push(fn); };
+      bg.removeEventListener = (type, fn) => { globalThis.__mListeners[type] = (globalThis.__mListeners[type] || []).filter(x => x !== fn); };
+      window.frameElement = {getBoundingClientRect: () => ({top: globalThis.__frameTop})};
+      const mkDoc = () => ({
+        documentElement: {style: {overflow: ""}},
+        body: {style: {overflow: ""}},
+        getElementById: id => id === "top" ? {getBoundingClientRect: () => ({top: 0, bottom: 50, width: 375, height: 50})}
+          : id === "tabbar" ? {getBoundingClientRect: () => ({top: 744, bottom: 804, width: 375, height: 60})} : null,
+      });
+      parent = {
+        innerHeight: 812,
+        document: mkDoc(),
+        visualViewport: {offsetTop: 0, get height() { return globalThis.__pvvH; },
+          addEventListener(type, fn) { (globalThis.__vvListeners[type] ||= []).push(fn); },
+          removeEventListener(type, fn) { globalThis.__vvListeners[type] = (globalThis.__vvListeners[type] || []).filter(x => x !== fn); }},
+        getComputedStyle: () => ({display: "flex", visibility: "visible", position: "fixed"}),
+        addEventListener(type, fn) { (globalThis.__pListeners[type] ||= []).push(fn); },
+        removeEventListener(type, fn) { globalThis.__pListeners[type] = (globalThis.__pListeners[type] || []).filter(x => x !== fn); },
+        frameChanged() {},
+      };
+    })()`);
+    app(C);
+    for (const id of ["usage", "done", "gpu", "mem", "cpu", "jobs", "disk"]) {
+      run(C, `if (KPI_OPEN) closeKpi(); openKpi(${JSON.stringify(id)});`);
+      ok(run(C, `KPI_OPEN === ${JSON.stringify(id)}`), `应成功打开 ${id} KPI 抽屉`);
+      const topPx = parseInt(run(C, 'document.getElementById("kpi-modal").style.top'), 10);
+      const hPx = parseInt(run(C, 'document.getElementById("kpi-modal").style.height'), 10);
+      const maxHPx = parseInt(run(C, 'globalThis.__kpop.style.maxHeight'), 10);
+      ok(topPx === 0 && hPx === 694 && topPx + hPx <= 744 - 50, `375×812 ${id} 抽屉应严格停在 #tabbar 顶边之上，实得 top=${topPx} height=${hPx}`);
+      ok(maxHPx === 569 && maxHPx <= hPx, `窄屏 ${id} 抽屉 maxHeight 应按 Dock 上方可用区 82% 计算，实得 ${maxHPx}`);
+    }
+    run(C, `openKpi("usage")`);
+    has(el(C, "kpi-modal-bd").innerHTML, "GPU-12", "累计用量抽屉应完整渲染全部 12 种卡型");
+
+    // touchmove 在 .kpop-bd 内不拦，在遮罩/标题栏上拦截防穿透；极矮视口 maxHeight 不超可用区
+    let bdPrev = false, bgPrev = false;
+    run(C, `globalThis.__mListeners.touchmove.forEach(fn => fn({cancelable: true, target: {closest: s => s === ".kpop-bd" ? {} : null}, preventDefault() { globalThis.__bdPrev = true; }}));`);
+    run(C, `globalThis.__mListeners.touchmove.forEach(fn => fn({cancelable: true, target: {closest: () => null}, preventDefault() { globalThis.__bgPrev = true; }}));`);
+    bdPrev = run(C, "!!globalThis.__bdPrev"); bgPrev = run(C, "!!globalThis.__bgPrev");
+    ok(!bdPrev && bgPrev, `touchmove 应放行 .kpop-bd 原生滚动并仅拦截遮罩/标题栏拖拽（bdPrev=${bdPrev}, bgPrev=${bgPrev}）`);
+    run(C, `globalThis.__pvvH = 230; globalThis.__vvListeners.resize.forEach(fn => fn());`);
+    const shortH = parseInt(run(C, 'document.getElementById("kpi-modal").style.height'), 10);
+    const shortMax = parseInt(run(C, 'globalThis.__kpop.style.maxHeight'), 10);
+    ok(shortH === 180 && shortMax === 180, `极矮视口下 maxHeight 不得突破可用高度，实得 h=${shortH} maxH=${shortMax}`);
+    run(C, `closeKpi()`);
+    ok(run(C, '(globalThis.__mListeners.touchmove || []).length === 0 && (globalThis.__vvListeners.resize || []).length === 0 && (globalThis.__pListeners.scroll || []).length === 0'),
+      "关闭抽屉后应清理 touchmove 与视口/visualViewport 监听");
+  });
 };

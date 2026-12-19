@@ -722,7 +722,7 @@ function viewBand() {
   return [0, h];
 }
 function placeTip(e, text, {pin = false} = {}) {
-  const [vt, vh] = viewBand(), isPin = !!pin;
+  const isPin = !!pin, [vt, vh] = isPin ? visualViewBand() : viewBand();
   const bandH = vh > vt ? vh - vt - 16 : 0;
   TIP.style.maxHeight = bandH > 0 ? Math.min(Math.max(120, Math.round(bandH * 0.85)), 560) + "px" : "";
   const same = TIP.style.display === "block" && TIPS.txt === text && TIPS.pin === isPin && TIPS.w > 0 && TIPS.h > 0;
@@ -2967,7 +2967,7 @@ function helpTipPlace() {
   const el = document.getElementById("htip"), btn = HTIP.btn;
   if (!el || el.hidden || !btn || btn.isConnected === false) return helpTipClose();
   const vw = window.innerWidth || 1280;
-  const [bTop, bBot] = viewBand();
+  const [bTop, bBot] = visualViewBand();
   const vt = bBot > bTop ? bTop : 0, vb = bBot > bTop ? bBot : (window.innerHeight || 900);
   const pad = 10;
   const bandH = Math.max(120, Math.round(vb - vt - pad * 2));
@@ -5531,7 +5531,7 @@ function themePopPlace() {
     btn = THEME_POP.btn = found;
   }
   const vw = window.innerWidth || 1280;
-  const [bTop, bBot] = viewBand();
+  const [bTop, bBot] = visualViewBand();
   const vt = bBot > bTop ? bTop : 0, vb = bBot > bTop ? bBot : (window.innerHeight || 900);
   const pad = 10;
   const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {left: 100, right: 160, top: 80, bottom: 112};

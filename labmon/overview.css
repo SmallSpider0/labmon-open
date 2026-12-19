@@ -2565,6 +2565,7 @@ body.more-open { overflow: hidden; }
   .dh .ib { width: 34px; height: 34px; }
   .drawer-tabs { padding: 0 12px; }
   .db { padding: 10px 12px 24px; }
+  .db:last-child { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
   .dft { padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); }
   .dft .btn { min-height: 36px; }
   /* 弹窗贴在屏幕底部：宽表格留在自己的滚动区里横向滚，不再被开着的弹窗撑宽整页（Issue #11）。让出底栏；
