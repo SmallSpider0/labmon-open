@@ -47,7 +47,7 @@ from . import users as U
 from .caps import HostCaps, caps_of_entry, host_caps, supports
 from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, effective_group_color, effective_project_color, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, sched, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
-from .health import LEASE_WARN_H, lease_end, link_step
+from .health import LEASE_WARN_H, job_needs_gpu, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
 from .worker.measure import UNACCT_FIELDS
@@ -1803,11 +1803,6 @@ def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dic
             alerts.append(_failure_alert(j, lane, failed_key, where, cfg["id"], tail=art_tail))
 
 
-def _job_needs_gpu(j: Mapping[str, Any]) -> bool:
-    """已补全用卡信息的快照任务，未声明卡数时沿用默认要卡口径。"""
-    return not j.get("hold") and not j.get("no_gpu") and j.get("gpu_n") != 0 and j.get("gpus") != []
-
-
 def summarize_lane_jobs(
     lane: dict[str, Any],
     jobs: Sequence[Mapping[str, Any]],
@@ -1831,7 +1826,7 @@ def summarize_lane_jobs(
         )
     else:
         no_gpu = sum(
-            j.get("status") in ("running", "queued") and not _job_needs_gpu(j)
+            j.get("status") in ("running", "queued") and not job_needs_gpu(j)
             for j in jobs
         )
     ends = [j.get("eta_ts") for j in jobs if j.get("status") in ("running", "queued")]
@@ -2753,7 +2748,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
     lane_host_map = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     gpu_jobs_by_host: dict[str, list[dict]] = {}
     for j in snap["jobs"]:
-        if j.get("status") == "running" and _job_needs_gpu(j):
+        if j.get("status") == "running" and job_needs_gpu(j):
             hid = j.get("host") or lane_host_map.get(j.get("lane"))
             if hid:
                 gpu_jobs_by_host.setdefault(hid, []).append(j)
@@ -2815,7 +2810,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap
 
 def _recent_gpu_progress(j: dict | None, segments: dict, t: float, win: float, skew: float) -> bool:
     """只认可本次运行、本段内实际增加的步数。首采非零也会写 seen 和 last_ts。"""
-    if not j or not _job_needs_gpu(j) or j.get("start_ts") is None or j.get("suspended") or not EP.is_running_phase(j.get("phase")):
+    if not j or not job_needs_gpu(j) or j.get("start_ts") is None or j.get("suspended") or not EP.is_running_phase(j.get("phase")):
         return False
     seg = segments.get(f"{j['lane']}/{j['id']}") or {}
     ts = seg.get("last_ts")

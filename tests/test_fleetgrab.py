@@ -212,6 +212,49 @@ class GrabSchedulerClockTest(SmallTest):
                 )
                 self.assertAlmostEqual(sched.step(), wait)
 
+    def test_grab_notifications_not_forwarded_twice(self):
+        for name in ("probe_session", "session_notices", "auto_relogin_tick", "auto_renew_tick", "auto_recover_tick"):
+            self.enterContext(mock.patch.object(FO, name, return_value=[]))
+        for obj, name, result in (
+            (FO, "op", {}), (FO.DP, "restarting", False), (FO.LS, "ident", "board"),
+            (FO, "log_events", None), (FO, "_recover_orphaned_grab", []), (FO.FG, "expire_due_tasks", []),
+            (FO, "_grab_ready_cands", None),
+        ):
+            self.enterContext(mock.patch.object(obj, name, return_value=result))
+        send = self.enterContext(mock.patch.object(FO, "notify"))
+        with mock.patch.object(FG, "check_lease_owner", return_value=(True, [{}])):
+            forwarded = FO.auto_tick(cfg={"enabled": True})
+        self.assertFalse(forwarded)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["cat"], "fleet_ops")
+        self.assertIn("主备切换", send.call_args.args[0][0])
+
+    def test_grab_pool_failure_only_notifies_once(self):
+        for name in ("probe_session", "session_notices", "auto_relogin_tick", "auto_renew_tick", "auto_recover_tick"):
+            self.enterContext(mock.patch.object(FO, name, return_value=[]))
+        task = {"id": "demo", "status": "waiting"}
+        st = {"tasks": [task], "settings": {}, "error_streak": FG.MAX_ERR_STREAK - 1}
+        cli = mock.Mock()
+        cli.pools.side_effect = OSError("/synthetic/private")
+        self.enterContext(mock.patch.dict(FO.SESS, cli=cli, at=T0))
+        self.enterContext(mock.patch.object(FG, "edit_state", side_effect=lambda fn: fn(st)))
+        for obj, name, result in (
+            (FO, "op", {}), (FO.DP, "restarting", False), (FO.LS, "ident", "board"),
+            (FO, "log_events", None), (FO, "_recover_orphaned_grab", []), (FG, "expire_due_tasks", []),
+            (FG, "check_lease_owner", (False, [])), (FO, "_grab_ready_cands", (st, [task], {})),
+            (FO, "session", {"logged_in": True, "state": "ok"}), (FO, "_active_slots", ([], {}, {})),
+            (FO, "boot", {}), (FO, "busy", {}), (P, "token_exp", None), (FG, "next_check_at", T0 + 60),
+            (FG, "apply_poll_next_check", None),
+        ):
+            self.enterContext(mock.patch.object(obj, name, return_value=result))
+        with mock.patch.object(FO, "notify") as send:
+            self.assertFalse(FO.auto_tick(cfg={"enabled": True}))
+        self.assertEqual(task["status"], "tripped")
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["cat"], "fleet_ops")
+        self.assertIn("已自动暂停 1 项", send.call_args.args[0][0])
+        self.assertNotIn("private", str(send.call_args))
+
     def test_auto_tick_resamples_after_relogin_unless_time_is_explicit(self):
         for name in ("probe_session", "session_notices", "auto_renew_tick", "auto_recover_tick"):
             self.enterContext(mock.patch.object(FO, name, return_value=[]))
