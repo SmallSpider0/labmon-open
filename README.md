@@ -121,6 +121,7 @@ labmon/__main__.py      命令行入口：collect / render / check / serve、wai
                         临时指令 pause / resume / focus / unfocus / drain / undrain，borrow
 labmon/config.py        读取并补全 monitor.toml 与用户级主机清单（含调度设置 sched）；时刻的格式化与解析（fmt_time / parse_time）；
                         改主机清单（HOSTS_LOCK 下读 → 改 → 校验 → 写）；缺省端口 PORT、worker 存活判定 STALE_S
+labmon/storage.py       解析命名存储域，校验主机和池的引用，统一查询工作根、共享挂载点与公共资源根
 labmon/caps.py          唯一主机能力模型（host_caps / caps_of_entry / host_runtime）、功能需求声明（FEATURE_NEEDS / supports）、
                         服务端统一展示标签生成（host_tags）与标准能力档案夹具（CAP_PROFILES）
 labmon/link.py          统一主机传输适配层（Link / SSHLink / AgentLink / PushLink / link_for / needs_lan / ensure_lan），

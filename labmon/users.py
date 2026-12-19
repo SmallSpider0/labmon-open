@@ -3144,7 +3144,21 @@ def _member_boards(who: Ident, hosts, allowed: set[str], people=None) -> dict[st
     return out
 
 
-def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = False,
+def _hide_shared_storage(nh: dict) -> None:
+    """撤销授权后，历史车道仍可显示任务状态，挂载信息随授权撤回。"""
+    for key in ("storage_id", "read_storage", "shared", "data_root"):
+        nh.pop(key, None)
+    if nh.get("caps"):
+        nh["caps"]["home"] = ["shared", ""]
+    st = nh.get("status")
+    if isinstance(st, dict):
+        status = {k: v for k, v in st.items() if k not in ("disk", "storage", "local")}
+        if isinstance(info := st.get("info"), dict):
+            status["info"] = {k: v for k, v in info.items() if k not in ("disk", "press")}
+        nh["status"] = status
+
+
+def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = False, show_storage: bool = True,
                 shared_views: dict | None = None, keep_others: bool | None = None, exclude_projs: set[str] | None = None,
                 vis_hosts: set[str] | frozenset[str] | None = None,
                 vis_pools: set[str] | frozenset[str] | None = None,
@@ -3172,11 +3186,13 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
             for key in ("pool_id", "pool_label", "pool_exclusive"):
                 nh.pop(key, None)
             CP.attach_caps(nh, pool_map={})
+    if not show_storage and CP.shared_home_of_entry(nh):
+        _hide_shared_storage(nh)
     if lite and "series" in nh:
         raw_ser = nh.pop("series", None)
         if isinstance(raw_ser, list) and raw_ser:
             nh["series_omitted"] = True
-    st = h.get("status")
+    st = nh.get("status")
     is_admin_borrow = admin and isinstance(h.get("borrow"), dict)
     raw_run = [j for j in (st.get("running") or []) if isinstance(j, dict)] if isinstance(st, dict) else []
     raw_ext = [j for j in (st.get("external") or []) if isinstance(j, dict)] if isinstance(st, dict) else []
@@ -3964,6 +3980,16 @@ def _view_scope(who: Ident, snap: dict | None, acc: Access | None = None) -> tup
     return acc.projects, vis_hosts, acc.hosts, acc, acc.hidden
 
 
+def _storage_hosts(who: Ident, acc: Access, pools: dict | None = None) -> set[str]:
+    """存储路径和用量只给仍获授权的主机。历史项目车道只提供状态可见性。"""
+    from . import pool as PO
+    try:
+        usable = acc.allowed | PO.user_pool_hosts(who, pools)
+    except ConfigError:
+        usable = acc.allowed
+    return (usable & acc.hosts) - acc.hidden
+
+
 def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Access | None = None,
                person: str | None = None, lite: bool = False) -> dict | None:
     """共享盘视图投影的唯一内部实现（#528、#938，view 与 view_disk 共用）：
@@ -3991,12 +4017,7 @@ def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Acces
         acc = acc or access(who, snap)
         d = DK.person_storage(person, snap, user=who.name)
         if isinstance(d, dict) and isinstance(dk, dict):
-            from . import pool as PO
-            try:
-                usable = acc.allowed | PO.user_pool_hosts(who)
-            except ConfigError:
-                usable = acc.allowed
-            totals = DK.member_totals(snap, (usable & acc.hosts) - acc.hidden)
+            totals = DK.member_totals(snap, _storage_hosts(who, acc))
             if totals:
                 d["by_person"] = totals
             if dk.get("scanner") in acc.hosts:
@@ -5044,7 +5065,10 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
-    out["hosts"] = [_clean_host(h, acc.projects, lite=lite, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools,
+    storage_hosts = _storage_hosts(who, acc, u_pools)
+    # 自动接入机退出清单后，机主仍能查看本人历史快照。
+    storage_hosts.update(h["id"] for h in raw_hosts or () if member_owner(h) == who.name.lower())
+    out["hosts"] = [_clean_host(h, acc.projects, lite=lite, show_storage=h["id"] in storage_hosts, vis_hosts=acc.hosts, vis_pools=my_pool_ids, my_colab_pools=my_colab_pools,
                                 shared_views=shared_views, people=people, times=times[h["id"]]) for h in snap.get("hosts") or [] if str(h.get("id")) in vis_hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids, my_colab_pools=my_colab_pools) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
@@ -5054,6 +5078,9 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                    for x in snap.get("regs") or [] if x.get("host") not in hidden
                    and _target_visible(x.get("host"), my_pool_ids, my_colab_pools)
                    and (x.get("host") in acc.hosts or any(q.get("project") in acc.projects for q in x.get("queues") or []))]
+    for reg in out["regs"]:
+        if reg.get("host") not in storage_hosts and not is_entry(reg.get("host")):
+            reg.pop("home", None)
     occ = snap.get("occ")
     if isinstance(occ, dict):
         occ_plan_until = (_occ_now(snap) + VIEW_LITE_OCC_PLAN_HOURS * 3600.0) if lite else None

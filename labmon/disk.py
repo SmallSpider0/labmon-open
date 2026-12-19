@@ -28,7 +28,8 @@ from typing import Literal, TypedDict, cast
 from . import caps as CP
 from . import fleet as F
 from . import store as DB
-from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, mount_roots, pools, resolve_person_colors, shared_mount_for
+from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, pools, resolve_person_colors
+from .storage import DEFAULT_WORKER_HOME_DIR, mount_roots, shared_mount_for
 from .records import log_events
 from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, state_root
 from .worker import pure as WP
@@ -139,7 +140,6 @@ LIST_S = 600            # worker 多久列一次目录（删掉的目录在两�
 USER_ALERT_COOL_S = 6 * 3600   # 共享盘个人超线/暴涨定向推送冷却（秒，#489）：恢复后短时间内再次越线不重复轰炸
 PUBLIC = "公共"
 PUBLIC_RES_DIRS = ("envs", "datasets", "weights")      # 共享盘公共资源一级目录（唯一定义，与 workerctl.project_init 共用）
-DEFAULT_WORKER_HOME_DIR = "labmon"                     # 共享盘根下默认 worker_home 一级目录名
 
 
 def shared_top_dir(path: str | None, root: str | None, *, allow_nested: bool = False) -> str | None:

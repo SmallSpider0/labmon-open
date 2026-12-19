@@ -16,7 +16,7 @@ import shlex
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, TypedDict
 
-from . import config as CF
+from . import config as CF, storage
 
 SOURCES = ("hosts", "member", "guest", "ephemeral")
 LINKS = ("ssh", "agent", "push")
@@ -82,7 +82,7 @@ class _HostId(TypedDict):
     id: str
 
 
-class _HostTraits(_HostId, total=False):
+class _HostTraits(_HostId, storage.HostStorage, total=False):
     """允许展示的静态字段。连接参数只能放在 HostConfig，内部字段只能放在 HostEntry。"""
     label: str
     transport: str
@@ -150,7 +150,6 @@ class HostConfig(_HostTraits, total=False):
     ka_bin: str
     local_dir: str
     user_root_prefix: str
-    shared: list
     mounts: list
     checks: list
     returned: str | float | None  # user_hosts 保留时间原文，项目配置解析后为时间戳。
@@ -214,7 +213,6 @@ class HostDisplayFields(_HostTraits, total=False):
 class HostEntry(HostDisplayFields, total=False):
     """常驻与临时机快照。这里新增的内部字段不会自动进入用户视图。"""
     worker_home: str | None
-    shared: list[str]
     win_maint_ready: bool
     dep_last: dict
     clock_skew: int
@@ -320,7 +318,7 @@ def _norm_shared_home(h: Mapping[str, Any]) -> str:
             return home
     dr = norm_shared_home_path(h.get("data_root"))
     if dr:
-        return dr + "/labmon"
+        return dr + "/" + storage.DEFAULT_WORKER_HOME_DIR
     return "/data/labmon/labmon"
 
 
@@ -518,9 +516,9 @@ def host_env(
         env["KA_BIN"] = str(h["ka_bin"])
     if h.get("data_root"):
         env["LABMON_DATA_ROOT"] = str(h["data_root"])
-    if c.home[0] == "shared" and (root := CF.public_resource_root(h)):
+    if c.home[0] == "shared" and (root := storage.public_root(h)):
         env["LABMON_SHARED_ROOT"] = root
-        mounts = CF.shared_mounts(h.get("shared"))
+        mounts = storage.shared_roots(h)
         if len(mounts) > 1:
             env["LABMON_SHARED_MOUNTS"] = json.dumps(mounts)
     if h.get("local_dir"):
