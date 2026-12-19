@@ -759,7 +759,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
         QCTL.check_user_root_fence(who, target_dir, pcfg, host_cfg=hc, automatic=True)
         via_note = f"（本次经 {hc['id']} 执行）" if (want_pool or pcfg) else ""
         tip_prefix = (
-            f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}，共用资源位于 "
+            f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}。多文件请复用单条 SSH 长连接打包上传，勿频繁裸连。共用资源位于 "
             if (want_pool or pcfg) else "共用资源位于 "
         )
         done_msg = f"已建 {target_dir}/" if name else f"{'个人' if user_pref else ''}项目目录：{target_dir}/"
