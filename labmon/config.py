@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from .records import log_events
 from .state import file_sig, state_root, write_atomic
-from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, matching_mount, norm_path, parse_iso_time, parse_tz_offset, path_parts, path_under, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
     _P = ParamSpec("_P")
@@ -638,12 +638,16 @@ def mount_roots(shared: object) -> list[str]:
     return [s.strip().rstrip("/") for s in values if isinstance(s, str) and s.strip()]
 
 
+def shared_mounts(shared: object) -> list[str]:
+    """共享盘挂载点只认有效绝对路径，供看板和 worker 使用。"""
+    return [norm_path(r) for r in mount_roots(shared) if is_abs_path(r)]
+
+
 def shared_mount_for(shared: object, data_root: object, path: str | None = None) -> str | None:
     """显式路径只认包含它的最长挂载点。未指定路径时匹配工作根，未命中则取首个有效挂载点。"""
-    roots = [norm_path(r) for r in mount_roots(shared) if is_abs_path(r)]
+    roots = shared_mounts(shared)
     target = path if path is not None else data_root
-    return max((r for r in roots if path_under(target, r)), key=len,
-               default=roots[0] if roots and path is None else None)
+    return matching_mount(target, roots) or (roots[0] if roots and path is None else None)
 
 
 def public_resource_root(h: Mapping[str, Any]) -> str:

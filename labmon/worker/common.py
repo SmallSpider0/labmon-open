@@ -454,6 +454,19 @@ class WorkerHomeMixin:
         """当前 worker 是否运行在本机独立盘模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
         return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
 
+    def shared_root(self):
+        return task_shared_root(self.local_home())
+
+    def shared_mounts(self):
+        """独立机没有同盘清单，即使临时实例显式挂载了 Drive。"""
+        return () if self.local_home() else disk_mounts(self.shared_root())
+
+
+def disk_mounts(root):
+    """单挂载沿用任务共享根，多挂载读取看板下发的完整列表。"""
+    mounts = os.environ.get("LABMON_SHARED_MOUNTS")
+    return json.loads(mounts) if mounts else (root,)
+
 
 def task_shared_root(local=None):
     """任务、依赖预检与旧 slot 授权共用下发的公共根。旧配置只在共享盘主机回退到工作根。"""
@@ -680,26 +693,23 @@ class Paths:
         self.active_scratch = os.path.join(self.dir, "active_scratch.json")  # 锁内登记的运行中单格临时 {proj/job: pid}
 
 
-def project_dir(root, user_root_prefix=None):
-    """队列所属项目在共享盘/工作盘上的目录（直接复用 worker.pure.standalone_project_root 唯一实现）。"""
-    urp = user_root_prefix if user_root_prefix is not None else (os.environ.get("LABMON_USER_ROOT_PREFIX") or None)
+def project_dir(root, user_root_prefix=None, *, mounts=None):
+    """按实际挂载点识别共享盘项目，独立机只统计工作根内的项目。"""
+    urp = user_root_prefix if user_root_prefix is not None else os.environ.get("LABMON_USER_ROOT_PREFIX")
+    if mounts is None:
+        mounts = () if os.environ.get("LABMON_STANDALONE") == "1" else disk_mounts(task_shared_root())
+    if mounts:
+        base = _P.matching_mount(root, mounts)
+        return _P.project_root(root, base, (urp,) if urp else ()) if base else None
     return _P.standalone_project_root(root, DATA_ROOT, user_root_prefix=urp)
 
 
 def project_of(root, user_root_prefix=None):
     """队列目录属于哪个项目（复用 project_dir 唯一口径，兼容 Windows 路径、users/<账号>/projects/<项目> 与显式 user_root_prefix）。"""
     pd = project_dir(root, user_root_prefix=user_root_prefix)
-    if pd:
-        parts = _P.path_parts(_P.norm_path(pd))
-        if parts:
-            return parts[-1]
-    rel = _P.norm_path(root)
-    if _P.WIN_DRIVE_RE.match(rel):
-        rel = rel[2:]
-    parts = _P.path_parts(rel)
-    if parts[:1] == ["users"] and len(parts) >= 4 and parts[2] == "projects":
-        return parts[3]
-    return parts[1] if parts[:1] == ["projects"] and len(parts) > 1 else (parts[0] if parts else root)
+    # 未记项目名的平铺旧记录只供估时，不把一级目录登记成共享盘项目。
+    parts = _P.path_parts(_P.norm_path(pd or root))
+    return parts[-1] if parts else root
 
 
 def idle_job(j):

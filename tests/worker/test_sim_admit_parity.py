@@ -631,7 +631,7 @@ class SimAdmitMultiHostParityTest(MediumTest):
 
     def _compare_queue_spec(self, w, fh, name, hint, limits):
         m = self.m
-        weights = Path(self._td.name, "weights")
+        weights = Path(m.cache_dir("pa"), "weights")
         cmd = "echo x # ram=2 est_min=10 " + hint.replace("needs=weights", f"needs={weights}")
         lines = [name + "|" + cmd]
         if name == "parallel":
@@ -645,6 +645,7 @@ class SimAdmitMultiHostParityTest(MediumTest):
         fr, _, fx = fh.req(dict(q, _host=w.host), name, cmd, None)
         if name == "local":
             self.assertIn("缺本地文件", r["stall"])
+            weights.parent.mkdir(parents=True, exist_ok=True)
             weights.touch()
             self.assertIsNone(w.missing(r))
             self.assertEqual(fr["needs"], r["needs"])

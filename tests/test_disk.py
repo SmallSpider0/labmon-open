@@ -552,6 +552,25 @@ class MemberSharedProjectStorageTest(_DiskFixture, MediumTest):
         for bad in ("/r", "/r/bob", "/r/bob/projects", "/r/team/bob/projects", "/r/projects", "/r/users/bob", "/r/users/bob/projects", "/r/users/projects/p1", "/local/bob/projects/p1", "/r/../etc/p1"):
             self.assertIsNone(DK.shared_project_root(bad, "/r"), bad)
 
+    def test_registered_roots_override_truncated_worker_directory(self):
+        from tests.fixtures import host_entry
+
+        t = 1_800_000_000
+        roots = {"p1": "/r/alice/projects/p1", "p2": "/r/alice/projects/p2", "p3": "/r/alice/p3"}
+        units = {root + "/out": _unit(i, t) for i, root in enumerate(roots.values(), 1)}
+        units["/r/alice/other"] = _unit(10, t)
+        DK.absorb("1\n" + json.dumps(dict(root="/r", host="h1", t=t, listed=t, units=units)), t)
+        queues = [dict(project=pid, root=root + "/jobs", jobs="q.txt") for pid, root in roots.items()]
+        regs = [dict(host="h1", state="active", queues=queues)]
+        # 滚动升级时，尚未刷新的 worker 快照可能把整个人的目录记在最后一个项目上。
+        st = dict(t=t, storage=dict(projects={"/r/alice": "p2"}), info=dict(disk=[dict(path="/r", free=200, total=1000)]))
+        entry = host_entry(CF.active_hosts()[0], st, now=t, pool_map={})
+        view, _ = DK.update([entry], t, {"servers": []}, regs=regs)
+        for i, (pid, root) in enumerate(roots.items(), 1):
+            project = DK.project_storage(pid, dict(disk=view, hosts=[entry], regs=regs))
+            self.assertEqual(project["roots"], [root])
+            self.assertEqual(project["b"], i * GIB)
+
     def test_member_project_matched_via_regs_and_triggers_disk_and_bigwrite(self):
         from labmon import collect as C
         from labmon import store as DB

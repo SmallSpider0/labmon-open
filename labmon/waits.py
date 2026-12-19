@@ -26,7 +26,7 @@ from . import failures as F
 from . import projects as PJ
 from . import store as DB
 from . import util
-from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
+from .config import ConfigError, STALE_S, fmt_dur, fmt_time, shared_mounts, stale_limit
 from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, load_json_strict, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
@@ -93,6 +93,7 @@ class _LiveWorker(TypedDict):
     todo: list[DB.JsonRow]
     home: tuple[str, str]
     deps_typed: bool
+    shared_roots: list[str]
 
 
 class _Dependency(TypedDict):
@@ -969,6 +970,7 @@ def _live_worker_todos(
             "todo": view["todo"],
             "home": _dep_home_of(homes, hid),
             "deps_typed": DEPS_ANY_CAP in view["caps"],
+            "shared_roots": shared_mounts(e.get("shared")) or ([e["data_root"]] if e.get("data_root") else []),
         }
         if view["fresh"]:
             tkeys = {(str(ln["project"]), str(n)) for ln in view["todo"] for n in ln.get("jobs") or [] if n}
@@ -1260,7 +1262,7 @@ def _overlay_worker_todo(
             jnames = cleaned["jobs"]
             held = cleaned["held"]
             raw_deps = ln.get("deps") if isinstance(ln.get("deps"), dict) else {}
-            lkey = lane_file_key(ln, home=lw["home"], project=pid)
+            lkey = lane_file_key(ln, lw.get("shared_roots"), home=lw["home"], project=pid)
             has_topo = bool(raw_deps or cleaned.get("deps_any") or len(jnames) > 1 or ln.get("gang"))
             lane_replicas.append((lkey, hid, lw["age"], bool(lw.get("deps_typed")), cleaned, has_topo, None))
             for nm in jnames:

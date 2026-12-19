@@ -540,16 +540,15 @@ class DepsMixin(_C.WorkerHomeMixin):
                 if host is not None and lst and lst[0] in ("done", "failed") and _P.terminal_supersedes(lst[1], t, 0.0):
                     continue
                 where[k] = _P.pick_newer_pending(where.get(k), (host, age, ln.get("held")))
-        # 普通清单仍按工作根判同盘，公共资源根和独立机的 Drive 不参与去重。
-        data_root = "" if self.local_home() else _C.DATA_ROOT
+        mounts = self.shared_mounts()
         local_qkeys = {
-            _P.lane_file_key(q, data_root, queue=q.get("jobs"))
+            _P.lane_file_key(q, mounts, queue=q.get("jobs"))
             for q in queues
             if not q.get("sleeping") and q.get("_jobs_ok")
         } - {None}
         pcaps = getattr(self, "peer_caps", None) or {}
         lanes = _P.dedup_lane_replicas(
-            [(_P.lane_file_key(ln, data_root), h, a, _lane_deps_typed(h, ln, pcaps), ln, True, t) for h, a, t, ln in raw_lanes],
+            [(_P.lane_file_key(ln, mounts), h, a, _lane_deps_typed(h, ln, pcaps), ln, True, t) for h, a, t, ln in raw_lanes],
             prefer_local=True, require_topology=False, local_qkeys=local_qkeys, merge_gang=True,
         )
         return last, loc_idx, where, lanes

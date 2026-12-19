@@ -273,6 +273,29 @@ class BoardDepsHelpersTest(SmallTest):
 class BoardDepsSnapshotAndPayloadTest(MediumTest):
     """看板侧 board_deps_snapshot、_deps_board_payload、_to_worker、权限隔离与黄金契约。"""
 
+    def test_shared_mount_lane_keys_across_work_roots(self):
+        tmp = FX.isolated(self)
+        shared = "/data/shared"
+        home = shared + "/sub/labmon"
+        lanes = [dict(project=pid, root=root, queue="jobs/q.txt", jobs=["a", "b"], deps={})
+                 for pid, root in (("p1", shared + "/alice/projects/p1"), ("p2", shared + "/sub/projects/p2"),
+                                   ("p3", "/tmp/p3"), ("p4", "/data/other/p4"))]
+        entries = []
+        for i, work in enumerate((shared, shared + "/sub", shared)):
+            h = CF.host_defaults(dict(id=f"demo-{i}", shared=[shared, "/data/other"], data_root=work,
+                                      worker_home=home, standalone=i == 2))
+            entry = FX.host_entry(h, {"t": T0 - i, "todo": lanes}, sd=tmp, now=T0, pool_map={})
+            entries.append(entry)
+            self.assertEqual(CP.host_caps(h, pool_map={}), CP.caps_of_entry(entry))
+            for ln in lanes[:2]:
+                key = WP.lane_file_key(ln, CP.host_env(h).get("LABMON_SHARED_ROOT", ""))
+                expected = (ln["project"], ln["root"] + "/jobs/q.txt")
+                self.assertEqual(key, expected if i != 2 else None)
+        board = WA.board_deps_snapshot({"generated": T0, "hosts": entries}, ephemeral_recs=[], t=T0)
+        for ln in lanes:
+            hosts = sorted(row["host"] for row in board["lanes"] if row["project"] == ln["project"])
+            self.assertEqual(hosts, ["demo-0", "demo-1", "demo-2"] if ln["project"] == "p3" else ["demo-0", "demo-2"])
+
     def test_colab_ephemeral_deps_cross_host_upstream_only(self):
         """Colab 推模式临时实例不可作为 deps_cross_host 下游且给出中文“上游”原因（其余 10 档案等价由 test_caps 守住）。"""
         w = World(self, fixed_t=T0)

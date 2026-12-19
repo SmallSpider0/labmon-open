@@ -788,6 +788,7 @@ class LabmonAgent:
 
     def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None) -> Dict[str, str]:
         env = self._clean_child_env()
+        env.pop("LABMON_SHARED_MOUNTS", None)
         env.pop("LABMON_SHARED_ROOT", None)  # 只接受本次主机配置或显式挂载的 Drive
         with self._cfg_lock:
             hc = dict(self._host_cfg)

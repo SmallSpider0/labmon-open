@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 from labmon import caps, config, workerctl
-from tests.sizes import LargeTest, SmallTest
+from tests.sizes import LargeTest, MediumTest, SmallTest
 from tests.worker.helpers import wait_until
 
 from labmon.worker import pure as P  # noqa: E402
@@ -257,6 +257,98 @@ class WorkerTaskEnvTest(LargeTest):
                 self.assertIsNone(w_sa.missing(req_sa))
 
 
+class SharedStorageTest(MediumTest):
+    def test_project_roots_for_scan_and_registration(self):
+        from labmon import disk
+        from labmon.worker.disk import Disk
+
+        shared = "/data/shared"
+        projects = {f"{shared}/alice/projects/{pid}": pid for pid in ("p1", "p2")}
+        queues = [WQ.load_queue(dict(root=root + "/run", jobs="jobs/q.txt", project=pid, _slug=pid), read_env=False)
+                  for root, pid in projects.items()]
+        with tempfile.TemporaryDirectory() as td:
+            for work in (shared, shared + "/sub"):
+                h = config.host_defaults(dict(id="demo", shared=[shared], data_root=work))
+                with self.subTest(work=work), mock.patch.dict(os.environ, caps.host_env(h)), \
+                     _worker_ctx(Path(td), data_root=work) as (w, _, _), mock.patch.object(Disk, "step"):
+                    w.disk = Disk(shared, w.host)
+                    w.scan_local(queues, 1)
+                    self.assertEqual(w.storage["projects"], projects)
+                    self.assertEqual(w.disk.roots, set(projects))
+                    self.assertTrue(set(projects) <= w.disk.forced())
+                    for q in queues:
+                        self.assertEqual(WC.project_of(q["root"]), q["project"])
+                        self.assertEqual(WC.project_dir(q["root"]), disk.shared_project_root(q["root"], shared, prefixes=()))
+                    for rel in ("projects/p1", "users/alice/projects/p1", "alice/p1"):
+                        for tail in ("/jobs/q.txt", "/monitor.toml"):
+                            path = shared + "/" + rel + tail
+                            self.assertEqual(WC.project_dir(path), shared + "/" + rel)
+                            self.assertEqual(disk.shared_project_root(path, shared, prefixes=()), shared + "/" + rel)
+
+    def test_nested_need_mounts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local = root / ".tmp"
+            shared = local / "shared"
+            with mock.patch.object(WC, "LOCAL", str(local)):
+                mounts = WQ.need_mounts([str(root), str(shared)])
+                self.assertTrue(WQ.local_need(WQ.cache_dir("demo"), mounts))
+                self.assertFalse(WQ.local_need(str(shared / "x"), mounts))
+                self.assertFalse(WQ.local_need(str(root / ".tmp-other/x"), mounts))
+
+    def test_renewal_loss_only_counts_local_files(self):
+        from labmon import fleetops, overview, renew
+        from labmon.worker.disk import Disk
+        from tests import fixtures
+
+        tmp = fixtures.isolated(self)
+        shared, extra = tmp / "shared", tmp / "other"
+        work = shared / "sub"
+        h = config.host_defaults(dict(id="demo", shared=[str(shared), str(extra)], data_root=str(work)))
+
+        def can_renew(worker, now):
+            st = dict(t=now, running=[], waiting=[], external=[], local=worker.local)
+            entry = fixtures.host_entry(h, st, sd=tmp, now=now, pool_map={})
+            overview._annotate(entry, h, [], {}, {}, now)
+            return fleetops._host_lease_and_state(
+                dict(id="demo", mine=True), {}, {"demo": entry}, {}, boots={}, pool_map={"pool-a": {"hosts": ["demo"]}},
+            )[1]
+
+        with mock.patch.dict(os.environ, caps.host_env(h)), _worker_ctx(tmp, data_root=str(work)) as (w, _, _), \
+             mock.patch.object(Disk, "step"):
+            cache = Path(WQ.cache_dir("demo")) / "x"
+            weights = shared / "weights/bar"
+            local = tmp / "shared-local/x"
+            for f in (shared / "datasets/foo", weights, extra / "y", cache, local):
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(b"x")
+            work.mkdir()
+            q = WQ.load_queue(dict(root=str(work), jobs="q.txt", project="demo", _slug="demo"))
+            Path(q["jobs_path"]).write_text(
+                f"public|true # needs=$LABMON_SHARED/datasets/foo,{weights},{extra}/y\n"
+                f"mixed|true # needs={weights},$LABMON_CACHE/x<{weights}\n"
+                f"private|true # needs={local}\n")
+            w.scan_local([q], 1000)
+            self.assertFalse(can_renew(w, 1000))
+            loss = renew.loss_of({"local": w.local})
+            self.assertEqual((loss["fatal"], loss["copy"]), (["private"], ["mixed"]))
+            self.assertEqual([r["files"] for r in w.local["jobs"]], [[str(local)], [str(cache)]])
+            Path(q["state"]).mkdir(parents=True, exist_ok=True)
+            (Path(q["state"]) / "private.done").touch()
+            w.scan_local([q], 1500)
+            self.assertTrue(can_renew(w, 1500))
+            req = WQ.queue_req(q, WQ.job_of("public", "true # needs=$LABMON_SHARED/missing"))
+            self.assertIn("共享盘", w.missing(req))
+            self.assertNotIn("续租", w.missing(req))
+            local_req = WQ.queue_req(q, WQ.job_of("private", "true # needs=$LABMON_CACHE/missing"))
+            self.assertIn("续租", w.missing(local_req))
+            self.assertTrue(WQ.local_need("/tmp/x", WQ.need_mounts(w.shared_mounts())))
+        with _worker_ctx(tmp, data_root=str(work), standalone=True) as (w, _, _), mock.patch.object(Disk, "step"):
+            Path(q["jobs_path"]).write_text(f"solo|true # needs={work}/q.txt\n")
+            w.scan_local([q], 1000)
+            self.assertEqual(renew.loss_of({"local": w.local})["fatal"], ["solo"])
+
+
 class WorkerTaskEnvMockTest(SmallTest):
     def test_dep_disk_state_without_sched(self):
         from labmon.worker.deps import DepsMixin
@@ -269,20 +361,21 @@ class WorkerTaskEnvMockTest(SmallTest):
         w.peer_todo = [("peer", 1, 1, lane)]
         with mock.patch.object(WC, "DATA_ROOT", "/work"):
             self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 1)
-            w.shared_root = lambda: "/resources"
-            self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 1)
+            with mock.patch.dict(os.environ, LABMON_SHARED_ROOT="/resources"):
+                self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 2)
             w.standalone = True
             self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 2)
             w.standalone, w._sched_standalone = False, True
             self.assertEqual(len(w._dep_disk_state([], 2)[-1]), 2)
 
-    def test_lane_dedup_uses_work_root_even_with_public_resources(self):
+    def test_lane_dedup_uses_shared_mount(self):
         root = "/data/shared"
         work = root + "/sub"
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, LABMON_SHARED_ROOT=root):
+        h = config.host_defaults(dict(id="demo", shared=[root, "/data/other"], data_root=work))
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, caps.host_env(h)):
             for local, path, shared, count in (
-                (False, work, None, 1), (False, root + "/alice", None, 2),
-                (False, root + "/alice", "pool:demo", 1), (True, work, None, 2),
+                (False, work, None, 1), (False, root + "/alice", None, 1), (False, root + "-local", None, 2),
+                (False, root + "/alice", "pool:demo", 1), (False, "/data/other/p1", None, 1), (True, work, None, 2),
             ):
                 with self.subTest(local=local, path=path, shared=shared), \
                      _worker_ctx(Path(td), standalone=local, data_root=work) as (w, _, _):
