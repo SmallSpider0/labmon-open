@@ -3632,19 +3632,10 @@ def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
     单个任务跑的期间本项目目录净增超过 bigwrite_gb（big）报 bigwrite:<任务>:<结束时刻>，只给实验会话，结束 24 小时内报（#53）；
     并行的几个同项目任务用的是同一组扫描、量出来是同一个数，按 grp 合成一条（key 取最早结束的那个，_job_writes 定）。
     项目暂时没实验时照报 disk:/bigwrite:（是项目自己的目录在涨，不是主机的事）。"""
-    st = snap["storage"] = DK.project_storage(cfg["id"], glob_snap, queues=cfg.get("queues"))
-    if st["burst"] and st["d24"]:
-        top = max(st["dirs"], key=lambda d: d["d24"] or 0, default=None)
-        head = (f"共享盘上本项目近 24 小时 +{gb(st['d24'])} GiB" + (f"（{dir_name(top['name'])} +{gb(top['d24'])} GiB）" if top and top["d24"] > 0 else "")
-                + (f"，共享盘剩 {gb(cast(float, st['free']))} GiB，按这个速度约 {cast(float, st['free']) / st['d24']:.1f} 天占满" if st.get("free") else ""))
-        snap["alerts"].append(alert(f"disk:{cfg['id']}", "both",
-                                    head + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），不再用的中间结果清掉；删结果、旧 checkpoint 前先问用户", head))
-    else:
-        person_al = _person_disk_burst_alert(cfg, snap, st, glob_snap)
-        if person_al is not None:
-            snap["alerts"].append(person_al)
-    for key, js in write_groups([j for j in st["jobs"] if j["big"] and t - j["t1"] < 86400]):
-        snap["alerts"].append(alert(f"bigwrite:{key}", "agent", write_text(js) + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），共享盘只留数据集、代码与结果"))
+    views = DK.project_views(cfg["id"], glob_snap, cfg.get("queues"))
+    st = snap["storage"] = views[0][1]
+    for scoped, usage in views:
+        _shared_alerts(cfg, snap, scoped, usage, t, multiple=len(views) > 1)
     seen_keys = {a["key"] for a in snap["alerts"]}
     for hid, sw in (st.get("standalone") or {}).items():
         root = sw.get("root") or "work"
@@ -3667,6 +3658,27 @@ def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
             full = f"{short}：请运行 labmon disk 查看占用并清理缓存（labmon worker clean {hid} --project {cfg['id']}），低于停止线将暂停放新任务"
         snap["alerts"].append(alert(ak, "both", full, short))
         seen_keys.add(ak)
+
+
+def _shared_alerts(cfg: dict, snap: dict, glob_snap: dict, st: DK.ProjectStorage, t: float, *, multiple: bool) -> None:
+    start = len(snap["alerts"])
+    if st["burst"] and st["d24"]:
+        top = max(st["dirs"], key=lambda d: d["d24"] or 0, default=None)
+        head = (f"共享盘上本项目近 24 小时 +{gb(st['d24'])} GiB" + (f"（{dir_name(top['name'])} +{gb(top['d24'])} GiB）" if top and top["d24"] > 0 else "")
+                + (f"，共享盘剩 {gb(cast(float, st['free']))} GiB，按这个速度约 {cast(float, st['free']) / st['d24']:.1f} 天占满" if st.get("free") else ""))
+        snap["alerts"].append(alert(f"disk:{cfg['id']}", "both",
+                                    head + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），不再用的中间结果清掉；删结果、旧 checkpoint 前先问用户", head))
+    else:
+        person_al = _person_disk_burst_alert(cfg, snap, st, glob_snap)
+        if person_al is not None:
+            snap["alerts"].append(person_al)
+    for key, js in write_groups([j for j in st["jobs"] if j["big"] and t - j["t1"] < 86400]):
+        snap["alerts"].append(alert(f"bigwrite:{key}", "agent", write_text(js) + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），共享盘只留数据集、代码与结果"))
+    if multiple:
+        domain = glob_snap["disk"]["domain_id"]
+        for item in snap["alerts"][start:]:
+            item["key"] += ":" + domain
+            item["msg"] = f"[{domain}] {item['msg']}"
 
 
 def gb(b: float) -> str:

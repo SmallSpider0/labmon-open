@@ -153,6 +153,32 @@ exclusive = true
 
 
 class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
+    def test_disk_public_cli_pool_scope(self):
+        from tests import fixtures
+        token = make_token("mira", "user", ("read",))
+        self.hf.write_text('[storage.bay]\nroot="/vol"\n[[hosts]]\nid="oak"\nssh="oak"\nstorage="bay"\n'
+                           '[pools.orbit]\nhosts=["oak"]\nmembers=["mira"]\n')
+        t = round(time.time())
+        h = fixtures.host_entry(CF.active_hosts()[0], {"t": t})
+        units = {"/vol/" + u: {"b": 123, "n": 1, "t": t} for u in ("datasets/orbit-v1", "weights/halo-7b-v1", "rowan/private")}
+        ix = {"t": t, "root": "/vol", "host": "oak", "df": {"total": 900, "used": 800, "free": 100, "t": t}, "units": units}
+        DK.absorb("1\n" + json.dumps(ix), t, "bay")
+        d, _ = DK.update([h], t)
+        ST.save_json(ST.state_dir() / "snapshot.json", {"disk": d, "hosts": [h], "generated": t})
+
+        def call(method, path, *args, **kwargs):
+            self.assertEqual(method, "GET")
+            return self.request(path, token)
+
+        buf = io.StringIO()
+        with mock.patch.object(CLI.client, "call", side_effect=call), contextlib.redirect_stdout(buf):
+            rc = CLI.cmd_read(["disk", "public", "--domain", "bay", "--category", "datasets", "--json"])
+        self.assertEqual(rc, 0)
+        result = json.loads(buf.getvalue())
+        self.assertEqual([r["path"] for r in result["resources"]], ["$LABMON_PUBLIC/datasets/orbit-v1"])
+        self.assertNotIn("rowan", buf.getvalue())
+        self.assertNotIn("halo-7b-v1", buf.getvalue())
+
     def test_shared_root_defaults_match_pool_options_and_snapshot(self):
         from labmon import overview as OV
         self.write_hosts()

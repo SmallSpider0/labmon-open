@@ -9,7 +9,7 @@ from .worker import pure as WP
 from .worker.pure import POOL_ID_RE, is_abs_path, matching_mount, norm_path, sensitive_root_reason
 
 DEFAULT_WORKER_HOME_DIR = "labmon"
-PUBLIC_RES_DIRS = ("envs", "datasets", "weights")
+PUBLIC_RES_DIRS = WP.PUBLIC_RES_DIRS
 _RESERVED = {*PUBLIC_RES_DIRS, DEFAULT_WORKER_HOME_DIR, "users", "projects", "archive"}
 _DOMAIN_PATHS = ("data_root", "worker_home", "shared")
 

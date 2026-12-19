@@ -17,6 +17,7 @@ from . import agent as AG
 from . import borrow as B
 from . import collect as C
 from . import disk as DK
+from . import util
 from . import ephemeral as EP
 from . import fleet as F
 from . import lease as LS
@@ -1853,8 +1854,8 @@ def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
     """GET /api/disk（#211、#549、#938，labmon disk --me 及无 monitor.toml 回退）：复用 disk.person_storage 排版输出
     总盘剩余/预计满盘/告警 + 本人名下目录（含安全匹配的账号同名目录）与只读脱敏公共资源分组的占用、24h/7d 增量、90 天冷数据与各目录明细，不泄露他人目录。"""
     o = Out()
-    person, _ = U.person_of(who.name)
-    d = DK.person_storage(person, snap, user=who.name)
+    d = U.personal_disk(who, snapshot() if snap is None else snap)
+    person = (d or {}).get("person")
     if not d or not d.get("df"):
         o.p(f"[labmon] 共享盘数据读不了：{d['error']}" if d and d.get("error") else "[labmon] 共享盘的总量与剩余还没读到")
         return o.done(0, data=d)
@@ -1899,7 +1900,7 @@ def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
         _print_units(me.get("units") or [])
     if pub is not None:
         pgrow = "，".join(f"近 {w} {_delta(x) or '没变'}" for w, x in (("24 小时", pub.get("d24")), ("7 天", pub.get("d7"))) if x is not None)
-        o.p(f"公共资源（只读）：合计 {_gib(pub.get('b'))}" + (f"（{pgrow}）" if pgrow else "") + f"；90 天未改 {_gib(pub.get('cold'))}")
+        o.p(f"公共资源（只读）查询，盘上{DK.COOPERATION}。合计 {_gib(pub.get('b'))}" + (f"（{pgrow}）" if pgrow else "") + f"；90 天未改 {_gib(pub.get('cold'))}")
         if pub.get("pending"):
             o.p(f"  还有 {pub['pending']} 个目录没扫到，合计只算扫过的")
         _print_units(pub.get("units") or [])
@@ -1944,3 +1945,53 @@ def records(pid: str, host: str | None = None, cat: str | None = None, q: str | 
         if e.get("detail"):
             o.p("      " + str(e["detail"]).replace("\n", "\n      "))
     return o.done(0, data=rows)
+
+
+def disk_query(who: U.Ident, snap: dict, query: dict[str, str], *, public: bool) -> dict:
+    """先按当前身份投影再搜索分页，未授权的域和节点不区分不存在。"""
+    try:
+        limit, offset = int(query.get("limit", "50")), int(query.get("offset", "0"))
+    except ValueError:
+        raise U.Denied(400, "分页参数须为整数") from None
+    category, term = query.get("category"), query.get("q", "").casefold()
+    order = query.get("sort", "name" if public else "size")
+    if (not 1 <= limit <= 100 or offset < 0 or order not in ("name", "size", "modified")
+            or category and (not public or category not in DK.PUBLIC_RES_DIRS)):
+        raise U.Denied(400, "请检查分类、排序和分页范围")
+    views = U.storage_views(who, snap, query.get("domain"))
+    now = util.now()
+    data: dict = {"domains": [DK.domain_summary(d) for d in views]}
+    if public:
+        rows = [r for d in views for r in DK.public_resources(d, snap, now) if not category or r["category"] == category]
+        data.update(policy=DK.COOPERATION, coverage_note=DK.COVERAGE_NOTE,
+                    partial=any(d.get("partial") or any(u.get("omitted") or u.get("partial") for o in d.get("owners", ())
+                                                        if o.get("public") for u in o.get("units", ())) for d in views))
+    else:
+        if not views:
+            raise U.Denied(404, "存储项不可见或不存在")
+        tree = DK.storage_tree(views[0], now)
+        node = query.get("node_id") or tree["root"]
+        if node not in tree["nodes"]:
+            raise U.Denied(404, "存储项不可见或不存在")
+        rows = tree["children"].get(node, [])
+        data.update(domain_id=views[0]["domain_id"], node=tree["nodes"][node])
+    matches = [r for r in rows if term in r.get("relative_path", r["name"]).casefold()]
+    field = {"size": "b", "modified": "m"}.get(order)
+    matches.sort(key=lambda r: (-(r.get(field) or 0) if field else 0, r.get("relative_path", r["name"]), r["node_id"]))
+    page = matches[offset:offset + limit]
+    data.update(total=len(matches), offset=offset, remaining_count=max(0, len(matches) - offset - len(page)))
+    if not public:
+        return dict(data, children=page)
+    out = Out()
+    out.p(DK.COOPERATION)
+    for r in page:
+        mark = r["cleanup"]
+        suffix = f"  待清理，缓冲剩 {mark['remaining_days']} 天，{mark['reason']}" if mark else ""
+        changed = fmt_time(r["m"]) if r.get("m") else "修改时间未知"
+        out.p(f"[{r['domain_id']}] {r['path']}  {_gib(r.get('b'))}  {changed}{suffix}")
+    if data["remaining_count"]:
+        out.p(f"还有 {data['remaining_count']} 项，续查用 --offset {offset + len(page)}")
+    if data["partial"]:
+        out.p("部分目录仅有摘要。")
+    out.p(DK.COVERAGE_NOTE)
+    return out.done(0, data=dict(data, resources=page))

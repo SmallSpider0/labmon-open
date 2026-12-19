@@ -17,6 +17,7 @@ import bisect
 from collections import OrderedDict
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 import copy
+import hashlib
 import json
 import math
 import re
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 from . import caps as CP
 from . import fleet as F
 from . import storage
+from . import util
 from . import store as DB
 from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, pools, resolve_person_colors
 from .storage import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS, mount_roots, shared_mount_for
@@ -135,7 +137,7 @@ SOON_D = 3              # 按近 24 小时的速度不到这么多天就满，�
 SOON_FREE = 0.2
 BURST_GB = 30           # 一人近 24 小时增长超过这么多 GiB，且超过剩余的 BURST_FREE，告警（burst_gb）
 BURST_FREE = 0.1
-COLD = 3                # 分龄（7、30、90、365 天）从第几档起算“90 天没改过”
+COLD = WP.COLD_BUCKET                # 分龄（7、30、90、365 天）从第几档起算“90 天没改过”
 RECLAIM_DAYS = 14       # 独立主机本地工作盘闲置可回收提示门槛（天）：超过 14 天未修改 + 无活跃队列 + >= 1 GiB（#114）
 RECLAIM_MIN_B = GIB     # 独立主机闲置可回收提示最小体积（1 GiB）
 SCANS_KEEP = 35 * 86400
@@ -179,7 +181,8 @@ def shared_root_for(h: DB.JsonRow, path: str | None = None) -> str | None:
 
 
 def _shared_roots_and_worker_homes(root: str | None = None,
-                                   hosts: list[DB.JsonRow] | None = None) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
+                                   hosts: list[DB.JsonRow] | None = None, *, domain_id: str | None = None
+                                   ) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
     """汇齐共享盘根目录集合，以及配置态/快照态共享盘主机与算力池的实际 worker_home（唯一实现，排除独立机与遍历顺序依赖）。"""
     fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
     roots: list[str] = [fixed_root] if fixed_root else []
@@ -196,6 +199,8 @@ def _shared_roots_and_worker_homes(root: str | None = None,
             continue
         is_entry = "status" in h
         hcfg = cfg_by_id.get(str(h.get("id"))) if is_entry and h.get("id") is not None else (None if is_entry else h)
+        if domain_id and (storage.storage_domain_id(h) or storage.storage_domain_id(hcfg or {}) or LEGACY_DOMAIN) != domain_id:
+            continue
         if not _is_shared_host(h if is_entry else None, hcfg):
             continue
         sh = h.get("shared") if h.get("shared") is not None else (hcfg.get("shared") if hcfg else None)
@@ -212,6 +217,9 @@ def _shared_roots_and_worker_homes(root: str | None = None,
     try:
         from .config import pools
         for p in pools().values():
+            if domain_id and not any((storage.storage_domain_id(cfg_by_id.get(hid, {})) or LEGACY_DOMAIN) == domain_id
+                                     for hid in p.get("hosts", ())):
+                continue
             wh = p.get("worker_home")
             if wh:
                 pool_whs.append(wh)
@@ -233,7 +241,7 @@ def _is_split_public(top: str, owner: str | None, pub_cf: set[str], known_names:
     return o_clean not in (known_names or ())
 
 
-def default_public_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None = None) -> tuple[str, ...]:
+def default_public_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None = None, *, domain_id: str | None = None) -> tuple[str, ...]:
     """共享盘默认归入「公共」的一级目录名集合（唯一实现）：
     包含 PUBLIC_RES_DIRS（envs/datasets/weights）、DEFAULT_WORKER_HOME_DIR（labmon），
     以及当前配置共享盘主机与算力池直接位于共享盘根下一级的 worker_home 目录名。"""
@@ -246,7 +254,7 @@ def default_public_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None 
             dirs.append(seg)
 
     fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
-    roots, wh_items, pool_whs = _shared_roots_and_worker_homes(root, hosts)
+    roots, wh_items, pool_whs = _shared_roots_and_worker_homes(root, hosts, domain_id=domain_id)
     for wh, h_roots in wh_items:
         match_roots = [fixed_root] if fixed_root else (h_roots or roots)
         for r in match_roots:
@@ -258,7 +266,7 @@ def default_public_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None 
 
 
 def _worker_home_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None = None, *,
-                      snap_wh_dirs: tuple[str, ...] | list[str] | set[str] | None = None,
+                      domain_id: str | None = None, snap_wh_dirs: tuple[str, ...] | list[str] | set[str] | None = None,
                       public_dirs: tuple[str, ...] | list[str] | set[str] | None = None) -> set[str]:
     """提取需要折叠脱敏的系统 worker_home 一级目录根集合（小写，唯一实现，#938）：
     1. 始终包含 DEFAULT_WORKER_HOME_DIR（labmon）；
@@ -268,7 +276,7 @@ def _worker_home_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None = 
     4. 仅当历史旧快照不含 worker_home_dirs 时，按 public_dirs - PUBLIC_RES_DIRS 兜底兼容自定义一级 worker_home。"""
     out = {DEFAULT_WORKER_HOME_DIR.casefold()}
     fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
-    roots, wh_items, pool_whs = _shared_roots_and_worker_homes(root, hosts)
+    roots, wh_items, pool_whs = _shared_roots_and_worker_homes(root, hosts, domain_id=domain_id)
     for wh, h_roots in wh_items:
         match_roots = [fixed_root] if fixed_root else (h_roots or roots)
         for r in match_roots:
@@ -347,7 +355,7 @@ def _sanitize_public_owner(entry: DB.JsonRow, wh_dirs_cf: set[str],
                 raw_pending += 1
             else:
                 raw_done_units.append(u)
-            if top.casefold() in wh_dirs_cf:
+            if top.casefold() in wh_dirs_cf or (top != "." and top not in PUBLIC_RES_DIRS):
                 wh_groups.setdefault(top, []).append(u)
                 continue
             kept_units.append({
@@ -362,6 +370,9 @@ def _sanitize_public_owner(entry: DB.JsonRow, wh_dirs_cf: set[str],
                 "s": u.get("s"),
                 "due": u.get("due"),
                 "err": "扫描出错" if u.get("err") else None,
+                **{k: u[k] for k in ("history_since", "partial", "omitted") if k in u and top in PUBLIC_RES_DIRS},
+                **({"children": [{k: c[k] for k in ("name", "b", "n", "m", "cold", "is_dir") if k in c}
+                                 for c in u["children"]]} if "children" in u and top in PUBLIC_RES_DIRS else {}),
                 "top": [] if top == "." else [list(x) for x in (u.get("top") or [])[:5] if isinstance(x, (list, tuple))],
             })
         for wh_top, items in wh_groups.items():
@@ -400,21 +411,67 @@ def _sanitize_public_owner(entry: DB.JsonRow, wh_dirs_cf: set[str],
     return out
 
 
-def _f(name: str) -> Path:
-    return F.state_file("disk/" + name)
+LEGACY_DOMAIN = "@shared"
+_INDEX_LOCK = threading.Lock()
 
 
-def _rows(name: str) -> list[DB.JsonRow]:
+def _f(name: str, scope: str = "") -> Path:
+    # 域名区分大小写，文件系统未必区分。任何外来字符串都不直接拼路径。
+    prefix = "domains/" + scope.encode().hex() + "/" if scope else ""
+    return F.state_file("disk/" + prefix + name)
+
+
+def _default_domain(*, pin: bool = False) -> str:
+    """首次接入命名域时，按旧索引的扫描者和根绑定原文件，以后配置重排不迁移历史。"""
+    path = _f("default.json")
+    saved = load_json_strict(path, {})
+    if saved:
+        return saved["domain"]
+    hosts = [h for h in all_hosts() if _is_shared_host(None, h)]
+    keys = [storage.storage_domain_id(h) or LEGACY_DOMAIN for h in hosts]
+    if not any(k != LEGACY_DOMAIN for k in keys):
+        return LEGACY_DOMAIN
+    old = load_json(_f("index.json"), {})
+    root = old.get("root")
+    matches = [k for h, k in zip(hosts, keys) if not root or shared_root_for(h) == root]
+    key = next((k for h, k in zip(hosts, keys) if h.get("id") == old.get("host") and k in matches),
+               matches[0] if matches else LEGACY_DOMAIN)
+    if pin:
+        save_json(path, {"domain": key})
+    return key
+
+
+def _scope(domain_id: str | None, *, pin: bool = False) -> str:
+    return domain_id if domain_id and domain_id != _default_domain(pin=pin) else ""
+
+
+def shared_views(disk: dict) -> list[dict]:
+    """默认盘完整字段只存一份。其余共享域随快照保留原始聚合，出站须经用户投影。"""
+    if not disk:
+        return []
+    return ([disk] if disk.get("df") or "domains" not in disk else []) + [
+        d for d in disk.get("domains", ()) if d.get("kind") == "shared" and d.get("domain_id") != disk.get("domain_id")]
+
+
+
+def _rows(name: str, scope: str = "") -> list[DB.JsonRow]:
     """scans.jsonl、hours.jsonl：流式 iter_rows 读取，不把长保留期原始扫描行钉进 _ROWS_CACHE（#530）。"""
-    return list(iter_rows(_f(name)))
+    return list(iter_rows(_f(name, scope)))
 
 
-def seen() -> int:
+def seen(domain_id: str | None = None) -> int:
     """已取回的索引在服务器上的修改时刻：采集时没变就不再传。"""
-    return int(load_json(_f("state.json"), {}).get("mtime") or 0)
+    return int(load_json(_f("state.json", _scope(domain_id)), {}).get("mtime") or 0)
 
 
-def absorb(part: str, t: float) -> None:
+def absorb(part: str, t: float, domain_id: str | None = None, *, root: str | None = None) -> None:
+    if not part.strip():
+        return
+    with _INDEX_LOCK:
+        _absorb(part, t, _scope(domain_id, pin=True), root)
+
+
+def _absorb(part: str, t: float, scope: str, root: str | None) -> None:
     """采集取回的一段（第一行是服务器上索引的修改时刻，后面是索引，没变时为空）：存下索引，各单位新扫的一次记进 scans.jsonl。
     新出现的单位（不是拆开来的）从上次见到索引时算 0，消失的（删掉了）记一次 0，增量才不漏掉新建与删除。"""
     head, _, body = part.strip().partition("\n")
@@ -424,7 +481,9 @@ def absorb(part: str, t: float) -> None:
         ix = json.loads(body)
     except ValueError:
         return
-    old = load_json(_f("index.json"), {})
+    if root and ix.get("root") and WP.path_key(root) != WP.path_key(ix["root"]):
+        return
+    old = load_json(_f("index.json", scope), {})
     if (ix.get("t") or 0) < (old.get("t") or 0):
         return
     ou, nu, split = old.get("units") or {}, ix.get("units") or {}, set(ix.get("split") or [])
@@ -447,11 +506,11 @@ def absorb(part: str, t: float) -> None:
         if u not in nu and u not in split and r.get("b") is not None:
             rows += [{"t": max(r["t"], gone - LIST_S), "u": u, "b": r["b"]}, {"t": gone, "u": u, "b": 0}]
     for row in sorted(rows, key=lambda r: r["t"]):
-        append_row(_f("scans.jsonl"), row, SCANS_KEEP, t)
-    save_json(_f("index.json"), ix)
-    st = load_json(_f("state.json"), {})
+        append_row(_f("scans.jsonl", scope), row, SCANS_KEEP, t)
+    save_json(_f("index.json", scope), ix)
+    st = load_json(_f("state.json", scope), {})
     st["mtime"] = int(head.strip() or 0) if head.strip().isdigit() else 0
-    save_json(_f("state.json"), st)
+    save_json(_f("state.json", scope), st)
 
 
 def _at(ser: _Series, t: float) -> float:
@@ -465,9 +524,9 @@ def _at(ser: _Series, t: float) -> float:
     return b0 + (b1 - b0) * (t - t0) / (t1 - t0) if t1 > t0 else b1
 
 
-def _series() -> dict[str, _Series]:
+def _series(scope: str = "") -> dict[str, _Series]:
     by: dict[str, _Series] = {}
-    for r in iter_rows(_f("scans.jsonl")):
+    for r in iter_rows(_f("scans.jsonl", scope)):
         by.setdefault(r["u"], []).append((r["t"], r["b"]))
     return {u: sorted(v) for u, v in by.items()}
 
@@ -502,7 +561,7 @@ def _domain_info(domain: str) -> _DomainInfo:
     if not row:
         raise ValueError(f"未定义的存储域 {domain}")
     root = row["root"]
-    reserved = _worker_home_dirs(root)
+    reserved = _worker_home_dirs(root, domain_id=domain)
     if home := shared_top_dir(row["worker_home"], root, allow_nested=True):
         reserved.add(home.casefold())
     # 只认扫描主机的主存储域，read_storage 可含同路径的其他域。
@@ -518,12 +577,20 @@ def _read_owners() -> dict:
         raise ConfigError("无法读取 owners.json，请管理员修复后重试") from e
 
 
+def _metering_data(data: dict, domain_id: str | None, *, write: bool = False) -> dict:
+    if not _scope(domain_id, pin=write):
+        return data
+    if write:
+        return data.setdefault("storage", {}).setdefault(domain_id, {})
+    return data.get("storage", {}).get(domain_id, {})
+
+
 def settings(*, domain_id: str | None = None) -> DiskSettings:
     """旧接口只读计量字段。指定域时用已确认绑定补齐计量归属，显式改归仍优先。"""
     from . import users as U
     data = load_json(_f("owners.json"), {}) if domain_id is None else _read_owners()
-    result = _metering(data)
-    if domain_id is not None:
+    result = _metering(_metering_data(data, domain_id))
+    if domain_id and domain_id != LEGACY_DOMAIN:
         reserved = _domain_info(domain_id).reserved
         users = U._read()["users"]
         bound = storage.member_owners(data, domain_id, users, U.people_of(users), reserved)
@@ -576,8 +643,8 @@ def member_dirs(account: str, host_or_domain: str | Mapping, *, snap: DB.JsonRow
         person, error = U.people_of(users)[key]
         if error:
             raise ValueError(error)
-        return _disk_dir_owners(snap, info.root, key, person, discovery=_metering(data)["owners"],
-                                domain=info)[0]
+        return _disk_dir_owners(snap, info.root, key, person, discovery=_metering(_metering_data(data, domain))["owners"],
+                                domain=info, domain_id=domain)[0]
 
     return storage.resolve_member_dirs(key, domain, data=data, user=users[key], reserved=info.reserved, discover=discover)
 
@@ -585,7 +652,7 @@ def member_dirs(account: str, host_or_domain: str | Mapping, *, snap: DB.JsonRow
 def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
                      person: str | None, *, top: str | None = None,
                      discovery: dict[str, str] | None = None,
-                     domain: _DomainInfo | None = None) -> tuple[dict[str, Literal["self", "other"]], str | None]:
+                     domain: _DomainInfo | None = None, domain_id: str | None = None) -> tuple[dict[str, Literal["self", "other"]], str | None]:
     """按归属索引的口径区分本人和他人的一级目录。显式改归优先于旧快照。"""
     from .users import people_of
 
@@ -602,13 +669,15 @@ def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
     cur_snap = snapshot() if snap is None else snap
     dk = (cur_snap or {}).get("disk") if isinstance(cur_snap, dict) else None
     disk = dk if isinstance(dk, dict) else {}
+    if domain_id and disk.get("domains"):
+        disk = next((d for d in shared_views(disk) if d.get("domain_id") == domain_id), {})
     if root and disk.get("root") and WP.path_key(root) != WP.path_key(disk["root"]):
         disk = {}
     if domain is not None:
         scanner = disk.get("scanner")
         if not disk.get("root") or not isinstance(scanner, str) or scanner not in domain.scanners:
             disk = {}
-    pub_cf = {d.casefold() for d in default_public_dirs(root or disk.get("root"))}
+    pub_cf = {d.casefold() for d in default_public_dirs(root or disk.get("root"), domain_id=domain_id)}
     people = people_of()
     known_names = set(_names(F.conf()))
     known_names.update(fp.strip() for fp, _ in people.values() if fp)
@@ -707,9 +776,15 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: DB.JsonRow | 
     return default
 
 
-def _set_metering(field: Literal["owners", "limits"], key: str, value: str | float | None) -> tuple[DiskSettings, object]:
+def _set_metering(field: Literal["owners", "limits"], key: str, value: str | float | None, domain_id: str | None) -> tuple[DiskSettings, object]:
     """只改指定字段，保留旧文件的字段名、成员绑定与未知扩展。"""
+    if domain_id is not None and domain_id != LEGACY_DOMAIN:
+        if not isinstance(domain_id, str):
+            raise ValueError("存储域 ID 无效")
+        _domain_info(storage.member_domain(domain_id))
+
     def change(data: dict) -> tuple[DiskSettings, object]:
+        data = _metering_data(data, domain_id, write=True)
         target = _metering_key(data, field)
         if data.get(target) is None:
             data[target] = {}
@@ -722,21 +797,21 @@ def _set_metering(field: Literal["owners", "limits"], key: str, value: str | flo
     return F.edit_state("disk/owners.json", change, strict=True)
 
 
-def set_owner(top: str, owner: str | None) -> DiskSettings:
+def set_owner(top: str, owner: str | None, *, domain_id: str | None = None) -> DiskSettings:
     """一级目录归给谁（人名、「公共」或目录名本身以拆出独立目录）；owner 为空就回到缺省（默认公共目录归「公共」，其余与名字对得上的人，否则目录名本身）。"""
     top = (top or "").strip().strip("/")
     if not top or "/" in top:
         raise ValueError(f"要写共享盘根下的一级目录名：{top or '（空）'}")
-    s, was = _set_metering("owners", top, (owner or "").strip() or None)
+    s, was = _set_metering("owners", top, (owner or "").strip() or None, domain_id)
     now = s["owners"].get(top)
     if now != was:
         log_events([{"kind": "config", "who": now or was, "msg": f"共享盘目录 {top} 归到 {now or '缺省'}（原来 {was or '缺省'}）"}])
     return s
 
 
-def set_limit(name: str, gb: str | float | None) -> DiskSettings:
+def set_limit(name: str, gb: str | float | None, *, domain_id: str | None = None) -> DiskSettings:
     """这人的提醒线（GiB）：超过时标红、记事件，并定向提醒本人非管理员账号（带冷却去重，#489）；gb 为空就去掉。"""
-    s, was = _set_metering("limits", name, None if gb is None or gb == "" else float(gb))
+    s, was = _set_metering("limits", name, None if gb is None or gb == "" else float(gb), domain_id)
     now, gib = s["limits"].get(name), (lambda x: "没有" if x is None else f"{x:g} GiB")
     if now != was:
         log_events([{"kind": "config", "who": name, "msg": f"{name} 在共享盘上的提醒线改为 {gib(now)}（原来 {gib(was)}）"}])
@@ -766,10 +841,11 @@ def owner_of(top: str, owners: dict[str, str], names: list[str],
 def whose(cfg: DB.JsonRow | None, hosts: list[DB.JsonRow]) -> Callable[[Iterable[str | None]], str | None]:
     """按路径归人的函数（组内服务器的 GPU 负载用）：依次看给的工作目录与命令行，第一个落在共享盘一级目录下、
     且这个目录归到名单里的人的，就是这人；都对不上返回 None。hosts：主机清单里的主机（取共享盘挂载点）。"""
-    root = next((h["shared"][0] for h in hosts if h.get("shared")), None)
+    first = next((h for h in hosts if h.get("shared")), {})
+    root = shared_mount_for(first.get("shared"), first.get("data_root"))
     if not root:
         return lambda texts: None
-    owners, names = settings()["owners"], _names(cfg)
+    owners, names = settings(domain_id=storage.storage_domain_id(first))["owners"], _names(cfg)
     pub_dirs = default_public_dirs(root, hosts)
     pat = re.compile(re.escape(root.rstrip("/")) + r"/([^/\s'\"]+)")
 
@@ -808,7 +884,11 @@ def _df(hosts: list[DB.JsonRow], ix: DB.JsonRow) -> _Capacity | None:
     best: _Capacity | None = None
     for e in _shared_hosts(hosts):
         st = e.get("status") or {}
-        d = next(iter((st.get("info") or {}).get("disk") or []), None)
+        disks = (st.get("info") or {}).get("disk") or []
+        root = shared_mount_for(e.get("shared"), e.get("data_root"))
+        d = next((d for d in disks if root and d.get("path") == root), None)
+        if not d and (not storage.storage_domain_id(e) or len(disks) == 1 and not disks[0].get("path")):
+            d = next(iter(disks), None)
         if d and (not best or st.get("t", 0) > best["t"]):
             best = {"total": d["total"] * GIB, "free": d["free"] * GIB, "used": (d["total"] - d["free"]) * GIB, "t": st.get("t", 0)}
     return best or ix.get("df")
@@ -1147,7 +1227,7 @@ def _index_shared_project_roots(
 
 
 def _view_sig(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, df: _Capacity,
-              regs: Sequence[DB.JsonRow] | None = None) -> tuple[object, ...]:
+              regs: Sequence[DB.JsonRow] | None = None, scope: str = "") -> tuple[object, ...]:
     """构造 disk.view() 轻量聚合缓存的版本签名，覆盖全部输入文件与宿主参数（#530）。"""
     from . import projects as PJ
     from . import users as U
@@ -1184,11 +1264,11 @@ def _view_sig(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, df: _Capacity,
         dc.get("bigwrite_gb", BIGWRITE_GB),
     )
     return (
-        file_sig(_f("index.json")),
-        file_sig(_f("scans.jsonl")),
-        file_sig(_f("hours.jsonl")),
+        file_sig(_f("index.json", scope)),
+        file_sig(_f("scans.jsonl", scope)),
+        file_sig(_f("hours.jsonl", scope)),
         owners_sig(),
-        file_sig(_f("state.json")),
+        file_sig(_f("state.json", scope)),
         file_sig(F.state_file("people.json")),
         file_sig(state_root() / "users.json"),
         file_sig(hosts_file()),
@@ -1202,12 +1282,15 @@ def _view_sig(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, df: _Capacity,
 
 
 def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.JsonRow, df: _Capacity,
-                  persist_hours: bool, regs: Sequence[DB.JsonRow] | None = None) -> DB.JsonRow:
+                  persist_hours: bool, domain_id: str | None = None, scope: str = "", regs: Sequence[DB.JsonRow] | None = None) -> DB.JsonRow:
     """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl 并经 SQLite usage 索引查询，不钉死 _ROWS_CACHE（#530/#511）。"""
-    root, units, sets, names = ix.get("root") or "", ix.get("units") or {}, settings(), _names(cfg)
-    pub_dirs = default_public_dirs(root, hosts)
-    wh_dirs = sorted(_worker_home_dirs(root, hosts))
-    ser, now = _series(), t
+    root, units = ix.get("root") or "", ix.get("units") or {}
+    sets, names = settings(domain_id=domain_id), _names(cfg)
+    if not root and hosts:
+        root = shared_mount_for(hosts[0].get("shared"), hosts[0].get("data_root")) or ""
+    pub_dirs = default_public_dirs(root, hosts, domain_id=domain_id)
+    wh_dirs = sorted(_worker_home_dirs(root, hosts, domain_id=domain_id))
+    ser, now = _series(scope), t
     by: dict = {}
     grow: dict[str, tuple[float, ...]] = {}                                # 各单位近 24 小时、7 天的增量（按人与按项目共用）
     dead: dict[str, tuple[float, float]] = {}                                # 删掉的单位：最后一次是 0，增量里算负的
@@ -1220,7 +1303,9 @@ def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.
         g = grow[u] = tuple((r["b"] - _at(s, now - w)) if s and r.get("b") is not None else 0 for w in (86400, 7 * 86400))
         o["units"].append({"u": rel, "b": r.get("b"), "n": r.get("n"), "m": r.get("m"), "cold": sum((r.get("age") or [])[COLD:]),
                            "d24": g[0], "d7": g[1], "t": r.get("t"), "s": r.get("s"), "due": r.get("due"),
-                           "err": r.get("err"), "top": (r.get("top") or [])[:5]})
+                           "err": r.get("err"), "top": (r.get("top") or [])[:5],
+                           "history_since": s[0][0] if s else None,
+                           **{k: r[k] for k in ("children", "omitted", "partial") if k in r}})
     for u, s in ser.items():
         if u not in units and s[-1][1] == 0 and s[-1][0] >= now - 7 * 86400:
             rel = u[len(root):].lstrip("/") if u.startswith(root) else u
@@ -1229,7 +1314,7 @@ def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.
             o = by.get(owner_of(top, sets["owners"], names, pub_dirs))
             if o is not None:
                 o.setdefault("gone", []).append({"u": rel, "d24": g[0], "d7": g[1]})
-    hrs = _rows("hours.jsonl")
+    hrs = _rows("hours.jsonl", scope)
     out = []
     for name, o in by.items():
         us, gone = sorted(o["units"], key=lambda x: -(x["b"] or 0)), o.get("gone", [])
@@ -1246,7 +1331,7 @@ def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.
     if persist_hours and (not hrs or t - hrs[-1]["t"] >= 3600):
         own = {o["name"]: o["b"] for o in out}
         new_hr = {"t": round(t), "total": df["total"], "used": df["used"], "free": df["free"], "own": own}
-        append_row(_f("hours.jsonl"), new_hr, HOURS_KEEP, t)
+        append_row(_f("hours.jsonl", scope), new_hr, HOURS_KEEP, t)
         hrs.append(new_hr)
     scanned = sum(o["b"] for o in out)
     dc = cfg.get("disk") or {}
@@ -1261,32 +1346,106 @@ def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.
          "bigwrite_gb": dc.get("bigwrite_gb", BIGWRITE_GB), "names": names, "owners_set": sets["owners"],
          "public_dirs": sorted(pub_dirs), "worker_home_dirs": wh_dirs,
          "now": scan.get("now"), "yield": scan.get("yield")}       # 正在扫的单位；共享盘慢、推迟中的说明
+    v.update(domain_id=domain_id or LEGACY_DOMAIN, kind="shared", sampled_at=t)
     v["ours"] = _ours(hosts, units, ser, grow, dead, t, v, regs=regs, cfg=cfg)
     return v
 
 
+def domain_summary(d: dict) -> dict:
+    return {k: d[k] for k in ("domain_id", "kind", "df", "at", "pending", "units", "eta", "eta7",
+                              "warn_gb", "host", "work_b") if k in d}
+
+
+def _domain_targets(members: list[dict]) -> set[str]:
+    ids = {e["id"] for e in members}
+    return ids | {WP.pool_host_id(pid) for pid, pool in pools().items() if ids.intersection(pool.get("hosts", ()))}
+
+
+def _in_domain(row: dict, targets: set[str], homes: set[str]) -> bool:
+    if row.get("host") == WP.DOMAIN:
+        return (row.get("home") or row.get("worker_home")) in homes
+    return row.get("host") in targets
+
+
+def _domains(hosts: list[dict], t: float, cfg: dict | None, regs: Sequence[dict] | None, *,
+             persist: bool, per_user: dict[str, list[str]] | None = None, reserved_colors: Iterable[str] = (),
+             priority_people: Iterable[str] = ()) -> tuple[dict | None, list[str]]:
+    default = _default_domain(pin=persist)
+    groups: dict[str, list[dict]] = {}
+    hc = {h["id"]: h for h in active_hosts()}
+    for h in _shared_hosts(hosts, hc):
+        key = storage.storage_domain_id(h) or storage.storage_domain_id(hc.get(h["id"], {})) or LEGACY_DOMAIN
+        groups.setdefault(key, []).append(h)
+    if not groups and not hosts:
+        groups[default] = []
+    messages: list[str] = []
+    shared = []
+    for key, members in groups.items():
+        scoped = regs
+        if key != LEGACY_DOMAIN and regs:
+            targets = _domain_targets(members)
+            homes = {str(h["worker_home"]) for h in members if h.get("worker_home")}
+            scoped = [r for r in regs if _in_domain(r, targets, homes)]
+        scope = "" if key == default else key
+        if persist:
+            v, msgs = _update_one(members, t, cfg, per_user, domain_id=key, scope=scope, regs=scoped,
+                                  reserved_colors=reserved_colors, priority_people=priority_people)
+            messages.extend(msgs)
+        else:
+            v = _view_one(members, t, cfg, domain_id=key, scope=scope, regs=scoped)
+        if v:
+            shared.append(v)
+    shared.sort(key=lambda d: d["domain_id"] != default)
+    result = dict(shared[0]) if shared else {}
+    domains = [domain_summary(shared[0]), *shared[1:]] if shared else []
+    for e in hosts:
+        if not _is_local_host(e, hc.get(e["id"])):
+            continue
+        wd = e.get("work_disk") or host_work_disk(e, hc.get(e["id"]), t)
+        if wd:
+            domains.append({"domain_id": "local:" + e["id"], "kind": "local", "host": e["id"],
+                            "df": {k: wd.get(k) for k in ("total", "used", "free")}, "at": wd.get("t"),
+                            "pending": wd.get("pending"), "work_b": wd.get("work_b")})
+    if not domains:
+        return None, messages
+    result["domains"] = domains
+    return result, messages
+
+
 def view(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None, *,
          regs: Sequence[DB.JsonRow] | None = None) -> DB.JsonRow | None:
+    return _domains(hosts, util.now() if t is None else t, cfg, regs, persist=False)[0]
+
+
+def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None,
+           per_user: dict[str, list[str]] | None = None, *, regs: Sequence[DB.JsonRow] | None = None,
+           reserved_colors: Iterable[str] = (), priority_people: Iterable[str] = ()) -> tuple[DB.JsonRow | None, list[str]]:
+    return _domains(hosts, util.now() if t is None else t, cfg, regs, persist=True, per_user=per_user,
+                    reserved_colors=reserved_colors, priority_people=priority_people)
+
+
+def _view_one(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None, *,
+         domain_id: str | None, scope: str, regs: Sequence[DB.JsonRow] | None = None) -> DB.JsonRow | None:
     """只读共享盘聚合视图（无副作用）：按逻辑键（状态目录）+ 输入文件 file_sig 缓存轻量聚合结果 dict，返回深拷贝防调用方污染（#530）。"""
     t = time.time() if t is None else t
     cfg = cfg if cfg is not None else (F.conf() or {})
-    ix = load_json(_f("index.json"), {})
+    ix = load_json(_f("index.json", scope), {})
     df = _df(hosts, ix)
     if not df:
         return None
-    lkey = str(_f(""))
-    ver = _view_sig(hosts, t, cfg, df, regs=regs)
+    lkey = str(_f("", scope))
+    ver = _view_sig(hosts, t, cfg, df, regs=regs, scope=scope)
     with _VIEW_CACHE_LOCK:
         hit = _VIEW_CACHE.get(lkey)
         if hit is not None and hit[0] == ver:
             _VIEW_CACHE.move_to_end(lkey)
             return copy.deepcopy(hit[1])
-    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=False, regs=regs)
-    st = load_json(_f("state.json"), {})
+    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=False, domain_id=domain_id, scope=scope, regs=regs)
+    st = load_json(_f("state.json", scope), {})
     raw_cols = st.get("colors") or {}
     person_names = [o["name"] for o in v["owners"] if o.get("person")]
     v["colors"] = _sync_disk_colors(raw_cols, person_names)
-    if _view_sig(hosts, t, cfg, df, regs=regs) == ver:
+    if _view_sig(hosts, t, cfg, df, regs=regs, scope=scope) == ver:
         with _VIEW_CACHE_LOCK:
             _VIEW_CACHE[lkey] = (ver, v)
             _VIEW_CACHE.move_to_end(lkey)
@@ -1322,37 +1481,38 @@ def sync_colors(disk_view: DB.JsonRow | None, person_colors: Mapping[str, str]) 
     synced = {k: person_colors.get(k, v) for k, v in disk_view["colors"].items()}
     if synced != disk_view["colors"]:
         disk_view["colors"] = synced
-    st = load_json(_f("state.json"), {})
+    scope = _scope(disk_view.get("domain_id"))
+    st = load_json(_f("state.json", scope), {})
     if isinstance(st, dict) and st.get("colors") != synced:
         st["colors"] = synced
-        save_json(_f("state.json"), st)
+        save_json(_f("state.json", scope), st)
         with _VIEW_CACHE_LOCK:
-            _VIEW_CACHE.pop(str(_f("")), None)
+            _VIEW_CACHE.pop(str(_f("", scope)), None)
 
 
-def update(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None,
+def _update_one(hosts: list[DB.JsonRow], t: float | None = None, cfg: DB.JsonRow | None = None,
            per_user: dict[str, list[str]] | None = None, *,
-           regs: Sequence[DB.JsonRow] | None = None,
+           domain_id: str | None, scope: str, regs: Sequence[DB.JsonRow] | None = None,
            reserved_colors: Iterable[str] = (),
            priority_people: Iterable[str] = ()) -> tuple[DB.JsonRow | None, list[str]]:
     """页面数据（snapshot 的 disk）与要弹通知的消息。每小时记一行历史；告警只在刚出现时报，恢复后再报。
     per_user 非空时，将 burst:<人> / over:<人> 首次触发定向写入对应非管理员账号（带冷却防抖，#489）。"""
     t = time.time() if t is None else t
     cfg = cfg if cfg is not None else (F.conf() or {})
-    ix = load_json(_f("index.json"), {})
+    ix = load_json(_f("index.json", scope), {})
     df = _df(hosts, ix)
     if not df:
         return None, []
-    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=True, regs=regs)
-    st = load_json(_f("state.json"), {})
+    v = _compute_view(hosts, t, cfg, ix=ix, df=df, persist_hours=True, domain_id=domain_id, scope=scope, regs=regs)
+    st = load_json(_f("state.json", scope), {})
     raw_cols = st.get("colors") or {}
     person_names = [o["name"] for o in v["owners"] if o["person"]]
     cols = _sync_disk_colors(raw_cols, person_names, reserved_colors=reserved_colors, priority_people=priority_people)
     if cols != raw_cols:
         st["colors"] = cols
-        save_json(_f("state.json"), st)
+        save_json(_f("state.json", scope), st)
     v["colors"] = cols
-    msgs = _alerts(v, t, per_user=per_user)
+    msgs = _alerts(v, t, per_user=per_user, scope=scope)
     return v, msgs
 
 
@@ -1512,7 +1672,7 @@ def _job_writes(p: str, roots: list[str], ser: dict[str, _Series], units: Contai
     return sorted(out, key=lambda x: -x["t1"])[:30]
 
 
-def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = None) -> list[str]:
+def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = None, *, scope: str = "") -> list[str]:
     """快满、某人暴涨弹管理员通知；超过提醒线记事件。burst:<人> 与 over:<人> 首次触发时经 users.person_notify_accounts 定向提醒本人非管理员账号
     （带 USER_ALERT_COOL_S 冷却防阈值边界抖动轰炸，同一人不重复，#489）。都记进组内事件，同一件事恢复以前不重报。v["alerts"] 是此刻还成立的。"""
     df, free = v["df"], v["df"]["free"]
@@ -1526,7 +1686,9 @@ def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = Non
             cur["burst:" + o["name"]] = (f"{o['name']} 共享盘暴涨：近 24 小时 +{o['d24'] / GIB:.0f} GiB，约 {free / o['d24']:.1f} 天占满剩余 {free / GIB:.0f} GiB", True)
         if o["over"]:
             cur["over:" + o["name"]] = (f"{o['name']} 共享盘超线：已占 {o['b'] / GIB:.0f} GiB（提醒线 {o['limit']:g} GiB）", False)
-    st = load_json(_f("state.json"), {})
+    st = load_json(_f("state.json", scope), {})
+    if v.get("domain_id") not in (None, LEGACY_DOMAIN):
+        cur = {k: (f"[{v['domain_id']}] {m}", n) for k, (m, n) in cur.items()}
     was = set(st.get("alerts") or [])
     evs = [{"kind": "disk", "who": k.split(":", 1)[1] if ":" in k else None, "msg": m} for k, (m, _) in cur.items() if k not in was]
     log_events(evs, t)
@@ -1553,7 +1715,7 @@ def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = Non
         else:
             st.pop("user_notified", None)
     st["alerts"] = sorted(cur)
-    save_json(_f("state.json"), st)
+    save_json(_f("state.json", scope), st)
     v["alerts"] = [{"key": k, "msg": m, "notify": n} for k, (m, n) in cur.items()]
     return [m for k, (m, n) in cur.items() if n and k not in was]
 
@@ -1707,7 +1869,36 @@ def _fallback_project_storage(
     return roots, dirs, b, d24, d7, pend, burst
 
 
+def project_views(pid: str, snap: dict, queues: Sequence[dict] | None) -> list[tuple[dict, ProjectStorage]]:
+    """队列和回退查找只在各自主域内执行。同路径不同挂载也不能共用项目历史。"""
+    dk = snap.get("disk") or {}
+    views = shared_views(dk)
+    if len(views) <= 1 and (not views or views[0].get("domain_id") in (None, LEGACY_DOMAIN)):
+        return [(snap, _project_storage(pid, snap, queues=queues))]
+    out = []
+    for d in views:
+        members = [h for h in snap.get("hosts", ()) if _is_shared_host(h)
+                   and (storage.storage_domain_id(h) or LEGACY_DOMAIN) == d.get("domain_id")]
+        targets = _domain_targets(members)
+        homes = {str(h["worker_home"]) for h in members if h.get("worker_home")}
+        scoped = dict(snap, disk=d, hosts=members + [h for h in snap.get("hosts", ()) if not _is_shared_host(h)],
+                      regs=[r for r in snap.get("regs") or () if _in_domain(r, targets, homes)])
+        selected = [q for q in queues or () if _in_domain(q, targets, homes)]
+        st = _project_storage(pid, scoped, queues=selected)
+        # 本地缓存沿用按主机汇总的契约，不能因选择另一共享盘而丢失。
+        st["local"] = {h["id"]: loc for h in snap.get("hosts", ())
+                       if (loc := (((h.get("status") or {}).get("storage") or {}).get("local") or {}).get(pid))}
+        out.append((scoped, st))
+    related = [pair for pair in out if pair[1]["roots"]]
+    return related or out[:1] or [(snap, _project_storage(pid, snap, queues=queues))]
+
+
 def project_storage(pid: str, snap: DB.JsonRow | None = None, *,
+                    queues: Sequence[DB.JsonRow] | None = None) -> ProjectStorage:
+    return project_views(pid, snapshot() if snap is None else snap, queues)[0][1]
+
+
+def _project_storage(pid: str, snap: DB.JsonRow | None = None, *,
                     queues: Sequence[DB.JsonRow] | None = None) -> ProjectStorage:
     """项目 pid 的存储（项目快照的 storage：项目页「本项目占用」、labmon disk 读它，#53；字段见 docs/schema.md）。都是字节与 epoch 秒：
     共享盘上的项目根 roots、合计 b、近 24 小时 d24 与 7 天 d7（含删掉的）、还没扫到的单位数 pending、涨得快不快 burst（disk: 告警），
@@ -1773,7 +1964,7 @@ def project_storage(pid: str, snap: DB.JsonRow | None = None, *,
 
 
 # 普通用户可见的共享盘字段白名单（#17、#211）：总盘概况与提醒线；不含全组 names、owners_set、正在扫的路径 now 与全组聚合量
-VIEW_DISK = ("root", "df", "eta", "eta7", "hist", "warn_gb", "soon_days", "burst_gb", "at", "units", "pending", "yield")
+VIEW_DISK = ("domain_id", "kind", "sampled_at", "root", "df", "eta", "eta7", "hist", "warn_gb", "soon_days", "burst_gb", "at", "units", "pending", "yield")
 VIEW_DISK_ALERTS = ("low", "soon")
 
 
@@ -1821,7 +2012,7 @@ def _merge_owner_entries(entries: list[DB.JsonRow], display_name: str) -> DB.Jso
         "spark": [[ts, val] for ts, val in sorted(spark_map.items())],
     }
     if any("units" in o for o in entries):
-        units = [u for o in entries for u in (o.get("units") or [])]
+        units = [dict(u) for o in entries for u in (o.get("units") or [])]
         units.sort(key=lambda x: -(x.get("b") or 0))
         out["units"] = units
     return out
@@ -1840,6 +2031,10 @@ def member_totals(snap: DB.JsonRow, usable: set[str]) -> list[DB.JsonRow]:
         if not _is_shared_host(h, cfg) or (h or {}).get("returned") or (cfg or {}).get("returned"):
             continue
         mounts = (cfg or {}).get("shared", (h or {}).get("shared"))
+        key = dk.get("domain_id")
+        source = cfg or h or {}
+        if key and key != LEGACY_DOMAIN and key not in (storage.storage_domain_id(source), *source.get("read_storage", ())):
+            continue
         if root and root in mount_roots(mounts):
             break
     else:
@@ -1878,22 +2073,28 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
     known_names = {n.strip() for n in (dk.get("names") or []) if isinstance(n, str) and n.strip()}
     known_names_cf = {n.casefold() for n in known_names}
     explicit_owners: dict[str, str] = {}
-    for src in (dk.get("owners_set"), None):
-        if src is None:
-            try:
-                src = settings().get("owners")
-            except Exception:
-                src = None
+    domain = dk.get("domain_id")
+    try:
+        current = settings(domain_id=domain)["owners"] if domain else _metering(_read_owners())["owners"]
+    except (ConfigError, ValueError):
+        return d
+    previous = dk.get("owners_set") or {}
+    for src in (previous, current):
         if isinstance(src, dict):
             for top, own in src.items():
                 if isinstance(top, str) and isinstance(own, str) and own.strip():
                     explicit_owners[top.strip()] = own.strip()
 
+    # 撤销显式归属或成员绑定之后不能继续信任旧快照里的归属。
+    revoked = set(previous) - set(current)
+    explicit_owners.update({seg: "" for seg in revoked})
     allow_user = _allow_user_owner(u_clean, p_clean, known_names_cf)
 
     pub_raw = dk.get("public_dirs") if isinstance(dk.get("public_dirs"), (list, tuple)) else None
     pub_cf = {str(x).casefold() for x in (pub_raw or default_public_dirs(dk.get("root")))}
 
+    snap_hosts = snap.get("hosts") if isinstance(snap, dict) else None
+    wh_dirs_cf = _worker_home_dirs(dk.get("root"), snap_hosts, domain_id=domain, snap_wh_dirs=dk.get("worker_home_dirs"), public_dirs=pub_raw)
     by_person: list[DB.JsonRow] = []
     by_user: list[DB.JsonRow] = []
     pub_entry: dict | None = None
@@ -1908,6 +2109,8 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
         if o.get("public"):
             continue
         dirs = [seg.strip() for seg in (o.get("dirs") or []) if isinstance(seg, str) and seg.strip()]
+        if any(seg.casefold() in wh_dirs_cf or seg in revoked for seg in dirs):
+            continue
         kind = _match_owner_kind(
             oname, dirs,
             is_person=o.get("person"),
@@ -1927,13 +2130,14 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
     if mine:
         display = by_person[0]["name"] if by_person else mine[0]["name"]
         d["person"] = display
-        owners_out.append(_merge_owner_entries(mine, display))
+        merged = _merge_owner_entries(mine, display)
+        for unit in merged.get("units", ()):
+            if unit.get("err"):
+                unit["err"] = "扫描出错"
+        owners_out.append(merged)
     elif p_clean:
         d["person"] = p_clean
     if pub_entry is not None:
-        snap_hosts = snap.get("hosts") if isinstance(snap, dict) and isinstance(snap.get("hosts"), list) else None
-        snap_wh = dk.get("worker_home_dirs") if isinstance(dk.get("worker_home_dirs"), (list, tuple)) else None
-        wh_dirs_cf = _worker_home_dirs(dk.get("root"), snap_hosts, snap_wh_dirs=snap_wh, public_dirs=pub_raw)
         sanitized_pub = _sanitize_public_owner(pub_entry, wh_dirs_cf, explicit_owners)
         if sanitized_pub is not None:
             owners_out.append(sanitized_pub)
@@ -1948,3 +2152,300 @@ def person_storage(person: str | None, snap: DB.JsonRow | None = None, *, user: 
                        and a["key"].split(":", 1)[0] in ("burst", "over")
                        and a["key"].split(":", 1)[1].casefold() in cf)]
     return d
+
+
+# 目录树只消费已经过查看者裁剪的扫描单位。路径只用于内存分组，绝不作为文件系统参数。
+def _node_id(domain: str, path: tuple[str, ...]) -> str:
+    return "n_" + hashlib.sha256(json.dumps([domain, *path]).encode()).hexdigest()[:24]
+
+
+def _tree_stats(rows: list[dict], now: float, sampled: float) -> dict:
+    done = [r for r in rows if r.get("b") is not None]
+    pending = len(rows) - len(done)
+    times = [r["t"] for r in done if r.get("t")]
+    if not done:
+        coverage = "pending"
+    elif pending or any(r.get("err") or r.get("partial") or r.get("omitted") for r in done):
+        coverage = "partial"
+    elif times and min(times) < now - 7 * 86400:
+        coverage = "stale"
+    else:
+        coverage = "complete"
+    out = {"pending": pending, "coverage": coverage, "t": min(times, default=None),
+           "m": max((r.get("m") or 0 for r in done), default=0) or None}
+    for k in ("b", "cold", "n"):
+        out[k] = sum(r[k] for r in done) if done and all(r.get(k) is not None for r in done) else None
+    for key, days in (("d24", 1), ("d7", 7)):
+        ok = done and not pending and all(r.get(key) is not None and r.get("history_since") is not None
+                                         and r["history_since"] <= sampled - days * 86400 and r.get("t", 0) and
+                                         r["t"] >= now - days * 86400 for r in done)
+        out[key] = sum(r[key] for r in done) if ok else None
+    return out
+
+
+def _children(row: dict) -> list[dict]:
+    # 旧 top 只是占用的分解，绝不能再次参与父级计量。
+    if "children" in row:
+        children = row["children"]
+    else:
+        children = [dict(name=x[0], b=x[1], m=x[2] if len(x) > 2 else None, partial=True)
+                    for x in row.get("top") or () if isinstance(x, (tuple, list)) and len(x) >= 2]
+    return [dict(c, t=row.get("t"), partial=bool(c.get("partial") or row.get("partial") or row.get("err")))
+            for c in children if isinstance(c.get("name"), str) and c["name"] not in ("", ".", "..")
+            and "/" not in str(c["name"]) and isinstance(c.get("b"), (int, float))]
+
+
+def storage_tree(d: dict, now: float) -> dict:
+    """一次按前缀归并，单位只贡献一次。下钻行、公共资源和标记白名单共用同一批节点。"""
+    domain = d.get("domain_id") or LEGACY_DOMAIN
+    wh = set(d.get("worker_home_dirs") or ())
+    groups: dict[tuple[str, ...], list[dict]] = {(): []}
+    meta: dict[tuple[str, ...], dict] = {(): {"name": "全盘", "kind": "root"}}
+    names = {"misc": "系统与未归属", "public": "公共资源"}
+    seen = set()
+
+    def add(path: tuple[str, ...], row: dict, start: int = 0) -> None:
+        for i in range(start, len(path) + 1):
+            key = path[:i]
+            groups.setdefault(key, []).append(row)
+            if key and key not in meta:
+                name = key[-1]
+                kind = "directory"
+                if i == 1:
+                    kind = "projects" if name == "projects" else name if name in names else "person"
+                    name = names.get(name, name.removeprefix("person:"))
+                elif name == ".":
+                    kind, name = "files", "本层文件"
+                elif key[0] == "public" and i == 2:
+                    kind = "category"
+                elif key[0] == "public" and i == 3:
+                    kind = "resource"
+                elif name == "projects":
+                    kind = "projects"
+                elif key[-2] == "projects":
+                    kind = "project"
+                meta[key] = {"name": name, "kind": kind}
+
+    for owner in d.get("owners", ()):
+        for row in owner.get("units", ()):
+            rel = row["u"]
+            if rel in seen:
+                continue
+            seen.add(rel)
+            parts = tuple(rel.split("/"))
+            top = parts[0]
+            public = (owner.get("public") and owner.get("name") == PUBLIC and top in PUBLIC_RES_DIRS
+                      and top.casefold() not in wh and d.get("owners_set", {}).get(top, PUBLIC) == PUBLIC)
+            if not d.get("full", True) and owner.get("public") and not public:
+                continue
+            if public:
+                path = ("public", *parts)
+            elif owner.get("local_project"):
+                path = parts
+            elif top.casefold() not in wh and (owner.get("person") or owner.get("mine")) and top != ".":
+                path = ("person:" + owner["name"], *(parts[1:] if len(owner["dirs"]) == 1 else parts))
+            else:
+                path = ("misc", *parts)
+            # 标准根本层的单文件也可引用。其余 /. 保留为本层合计，不展示文件名。
+            flat_public = public and parts == (top, ".")
+            if flat_public:
+                path = path[:-1]
+            if row.get("top") and "children" not in row:
+                row = dict(row, partial=True)
+            add(path, row)
+            if row.get("b") is None or (parts[-1] == "." and not flat_public):
+                continue
+            children = _children(row)
+            if public and len(path) == 2 and "children" not in row:
+                children = []
+            for c in children:
+                child = (*path, c["name"])
+                add(child, c, len(child))
+                meta[child]["is_dir"] = c.get("is_dir")
+            remainder = row["b"] - sum(c["b"] for c in children)
+            if remainder > 0 and (children or flat_public):
+                child = (*path, "")
+                add(child, {"b": remainder, "t": row.get("t"), "partial": True}, len(child))
+                meta[child] = {"name": "其余占用", "kind": "other"}
+
+    nodes: dict[str, dict] = {}
+    children_by_id: dict[str, list[dict]] = {}
+    resources = []
+    for path, rows in groups.items():
+        key = _node_id(domain, path)
+        node = nodes[key] = dict(meta[path], node_id=key, has_children=False, **_tree_stats(rows, now, d.get("sampled_at") or now))
+        if path:
+            parent = _node_id(domain, path[:-1])
+            nodes[parent]["has_children"] = True
+            children_by_id.setdefault(parent, []).append(node)
+        if node["kind"] == "resource":
+            node.setdefault("is_dir", True)
+            rel = "/".join(path[1:])
+            resources.append(dict(node, category=path[1], relative_path=rel, path="$LABMON_PUBLIC/" + rel, domain_id=domain))
+    root = _node_id(domain, ())
+    if (d.get("partial") or d.get("unscanned")) and nodes[root]["coverage"] == "complete":
+        nodes[root]["coverage"] = "partial"
+    return {"root": root, "nodes": nodes, "children": children_by_id, "resources": resources}
+
+
+def local_view(src: dict, e: dict, cfg: dict, projects: set[str] | None) -> dict:
+    """工作盘没有共享盘扫描索引，只展示心跳已有的资源和获准项目。"""
+    work = ((e.get("status") or {}).get("storage") or {}).get("work") or {}
+    root = storage.public_root(cfg)
+    wh = {DEFAULT_WORKER_HOME_DIR}
+    for h in (cfg, e):
+        if seg := shared_top_dir(h.get("worker_home"), root, allow_nested=True):
+            wh.add(seg.casefold())
+    valid = bool(root and WP.path_key(work.get("root") or "") == WP.path_key(root))
+    units = [u for u in work.get("public_units", ()) if valid and u["u"].split("/")[0].casefold() not in wh]
+    owners = [{"name": PUBLIC, "public": True, "units": units}]
+    for pid, r in work.get("projects", {}).items():
+        if not valid or projects is not None and pid not in projects:
+            continue
+        # 独立机按登记的项目归组，保留本机汇总，不将项目 ID 误当人员名。
+        owners.append({"name": "项目", "local_project": True,
+                       "units": [{"u": "projects/" + pid, "b": r["b"], "m": r.get("m"), "t": work.get("t"), "top": r.get("top")}]})
+    if valid and projects is None and work.get("b") is not None:
+        remainder = work["b"] - sum(u.get("b") or 0 for o in owners for u in o["units"])
+        if remainder > 0:
+            owners.append({"name": "其他", "units": [dict(u="其余占用", b=remainder, t=work.get("t"), partial=True)]})
+    return dict(src, owners=owners, root=root, worker_home_dirs=sorted(wh), partial=bool(
+        not valid or "public_units" not in work or work.get("public_partial") or work.get("pending")))
+
+
+REF_WINDOW = 90 * 86400
+COVERAGE_NOTE = "仅覆盖近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。旧任务可能缺少记录，清理前请与使用者确认。"
+COOPERATION = "协作读写、直接新建不覆写"
+
+
+def _task_key(host: str, row: dict) -> str:
+    parts = [host, row.get("project"), row.get("name"), row.get("root"), row.get("queue"),
+             row.get("attempt_id"), row.get("t0"), row.get("t1")]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def keep_public_refs(hid: str, rows: list[dict], t: float) -> None:
+    """在用量入库锁内保留最小历史，避免留存命令或将用量库整体延长至 90 天。"""
+    if not any(isinstance(r, dict) and any(r.get(k) for k in ("public_refs", "cmd", "needs", "public", "line")) for r in rows):
+        return
+    h = next((h for h in active_hosts() if h["id"] == hid), None)
+    if not h or CP.host_caps(h).home[0] == "ephemeral":
+        return
+    key = "local:" + hid if _is_local_host(None, h) else storage.storage_domain_id(h) or LEGACY_DOMAIN
+    root = storage.public_root(h)
+    incoming = {}
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("project") or row.get("proxy") or not (t - REF_WINDOW <= (row.get("t1") or 0) <= t + 300):
+            continue
+        refs = WP.public_refs(row, root)
+        if refs:
+            incoming[_task_key(hid, row)] = {"t": row["t1"], "project": row["project"], "refs": refs}
+    if not incoming:
+        return
+    path = _f("references.json", key)
+    old = load_json_strict(path, {})
+    if any(old.get(k) != v for k, v in incoming.items()):
+        save_json(path, {k: r for k, r in {**old, **incoming}.items() if r["t"] >= t - REF_WINDOW})
+
+
+def reference_hints(d: dict, snap: dict, now: float) -> dict[str, dict]:
+    """每个任务对同一资源只算一次。成员只统计有权查看的项目。"""
+    from . import users as U
+    key = d["domain_id"]
+    tasks = load_json_strict(_f("references.json", key), {})
+    for h in snap.get("hosts", ()):
+        hid = h["id"]
+        if _is_local_host(h):
+            host_key = "local:" + hid
+        elif _is_shared_host(h):
+            host_key = storage.storage_domain_id(h) or LEGACY_DOMAIN
+        else:
+            continue
+        if host_key != key:
+            continue
+        st = h.get("status") or {}
+        for kind in ("running", "waiting", "queues", "shared_lists", "done"):
+            active = kind != "done"
+            for row in (st if active else h).get(kind) or ():
+                if not isinstance(row, dict) or not row.get("project") or row.get("proxy"):
+                    continue
+                refs = WP.public_refs(row, d.get("root") or "")
+                if not refs:
+                    continue
+                ts = (st.get("t") or snap.get("generated") or row.get("t0")) if active else row.get("t1")
+                if ts:
+                    # 同一共享清单可同时出现在多台机器的等待状态中。
+                    identity = _task_key("" if active and row.get("shared") else hid, row)
+                    tasks[identity] = dict(project=row["project"], t=ts, refs=refs,
+                                           active=active and ts >= now - WP.STALE_S)
+    out: dict[str, dict] = {}
+    people: dict[str, str | None] = {}
+    users = U._read()["users"]
+    for r in tasks.values():
+        pid = r["project"]
+        if r["t"] < now - REF_WINDOW or (not d["full"] and pid not in d["projects_visible"]):
+            continue
+        if pid not in people:
+            people[pid] = U.owner_of(pid, users)
+        for rel in r["refs"]:
+            item = out.setdefault(rel, dict(active_refs=0, recent_refs=0, last_ref_at=0, ref_projects=set(), ref_users=set()))
+            item["recent_refs"] += 1
+            item["active_refs"] += int(bool(r.get("active")))
+            item["last_ref_at"] = max(item["last_ref_at"], r["t"])
+            item["ref_projects"].add(pid)
+            if people[pid]:
+                item["ref_users"].add(people[pid])
+    for item in out.values():
+        for field in ("ref_projects", "ref_users"):
+            item[field] = sorted(item[field])[:32]
+    return out
+
+
+def public_resources(d: dict, snap: dict, now: float) -> list[dict]:
+    public = [o for o in d.get("owners", ()) if o.get("public")]
+    resources = storage_tree(dict(d, owners=public), now)["resources"]
+    paths = {r["relative_path"] for r in resources}
+    hints = reference_hints(d, snap, now)
+    marks = load_json_strict(_f("cleanup.json"), {}).get(d["domain_id"], {})
+    note = COVERAGE_NOTE + ("" if d["full"] else "仅显示本人项目的线索。")
+    for r in resources:
+        rel = r["relative_path"]
+        r.update(hints.get(rel) or dict(active_refs=0, recent_refs=0, last_ref_at=None, ref_projects=[], ref_users=[]))
+        r.update(coverage_note=note, cleanup=None)
+        if mark := marks.get(rel):
+            replacement = mark.get("replacement")
+            r["cleanup"] = dict(mark, remaining_days=max(0, math.ceil((mark["retain_until"] - now) / 86400)),
+                                replacement=replacement if replacement in paths else "")
+    return resources
+
+
+def mark_cleanup(who: Ident, body: dict) -> dict:
+    """只改标记。过期也保留，撤销由管理员操作。"""
+    from . import lease, users as U
+    from .config import HOSTS_LOCK
+    key, rel = body.get("domain"), body.get("relative_path")
+    days, action = body.get("retain_days", 14), body.get("action")
+    reason, replacement = body.get("reason", ""), body.get("replacement", "")
+    if (not isinstance(key, str) or not key or not isinstance(rel, str) or not rel or action not in ("mark", "cancel")
+            or type(days) is not int or not 7 <= days <= 30 or not all(isinstance(v, str) and len(v) <= 240 for v in (reason, replacement))):
+        raise ValueError("请指定存储域、资源、标记或撤销操作，缓冲期为 7–30 天")
+    with HOSTS_LOCK:
+        who = U.recheck(who, "admin", admin=True)
+        d = U.storage_views(who, snapshot(), key)[0]
+        now = int(util.now())
+        visible = {r["relative_path"] for r in storage_tree(d, now)["resources"]}
+        if not d["full"] or rel not in visible:
+            raise U.Denied(404, "存储项不可见或不存在")
+        if action == "mark" and (not reason.strip() or replacement and replacement not in visible):
+            raise ValueError("请填写原因，替代资源须在同域资源列表中")
+
+        def change(data: dict) -> dict:
+            lease.need("修改公共资源待清理标记")
+            marks = data.setdefault(key, {})
+            if action == "cancel":
+                marks.pop(rel, None)
+                return {"cleanup": None}
+            marks[rel] = dict(marked_at=now, retain_until=now + days * 86400, retain_days=days,
+                              marked_by=who.name, reason=reason.strip(), replacement=replacement)
+            return {"cleanup": marks[rel]}
+        return F.edit_state("disk/cleanup.json", change, strict=True)

@@ -107,6 +107,29 @@ class LanTest(_LanFixture, MediumTest):
         lan, got = L.gather(items, fetch, lambda k: True, T0 + 100)
         self.assertEqual((lan["ok"], set(got.values())), (False, {(None, L.ERR)}))
 
+    def test_offline_storage_change_drops_previous_host(self):
+        import json
+        from fixtures import host_entry
+        hf = self.d / "hosts.toml"
+        hf.write_text('[storage.bay]\nroot="/vol"\n[storage.cove]\nroot="/vol"\n'
+                      '[[hosts]]\nid="h"\nssh="root@192.0.2.1"\nstorage="bay"\n')
+        sd = state_dir()
+        sd.mkdir(parents=True)
+        h = O.active_hosts()[0]
+        st = fake_status(t=T0, running=[{"name": "j"}])
+        st.pop("queues", None)
+        prev = host_entry(h, st, now=T0, clock=T0 + 5)
+        for change in ({}, {"storage_id": "cove"}, {"data_root": "/other"}):
+            with self.subTest(change=change):
+                old = {"hosts": [{**prev, **change}], "regs": [{"host": "h", "queues": [{"root": "/old"}]}]}
+                (sd / "snapshot.json").write_text(json.dumps(old))
+                snap = O.collect([], use_ssh=True)
+                entry = snap["hosts"][0]
+                self.assertEqual(bool(entry["status"]), not change)
+                self.assertEqual(entry.get("clock_skew"), None if change else 5)
+                reg = next(r for r in snap["regs"] if r["host"] == "h")
+                self.assertEqual(bool(reg["queues"]), not change)
+
     def test_overview_keeps_last(self):
         """全局页：离线时不连 ssh，主机沿用上一次采到的状态，不往曲线里写。"""
         import json
