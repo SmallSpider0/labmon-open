@@ -967,7 +967,7 @@ class KeepaliveMixin:
                 apps_c = list(patched_apps) if patched_apps is not None else sorted(set(pids_by_card.get(c, []) + pids_by_card.get(None, [])))
                 ext_c = self._ka_unacct(uu_c, single, unacct)
                 uv_c = unacct.get(uu_c) if uu_c and isinstance(unacct.get(uu_c), dict) else {}
-                other_mb = _P.ext_other_vram_mb((self.other.get("vram") or {}).get(uu_c, 0.0), uv_c.get("deduct"), uv_c.get("busy")) if uu_c else 0.0
+                other_mb = _P.ext_other_vram_mb(_M.reserved_vram(self.other).get(uu_c, 0.0), uv_c.get("deduct"), uv_c.get("busy")) if uu_c else 0.0
                 other_gp = [str(g["hpid"]) for g in self.gp if g.get("owner") == "other" and (single or not uu_c or g.get("uuid") == uu_c)]
                 why_c = ("别的队列登记在跑（%s）" % ", ".join(others) if others else
                          "还有进程在用 GPU（PID %s）" % ", ".join(apps_c) if apps_c else
@@ -1197,7 +1197,7 @@ class KeepaliveMixin:
     def keep_left(self, i, uuid):
         """这张卡给对方留着、对方还没用上的显存（MB）。对方的卡：单卡就是它，多卡是 0 号卡与对方有进程的卡；别的卡不留。
         借来时对方空着的（keep.hold 为假）与对方说好不用的时段里（away）不预先留。"""
-        k, other = self.keep(), self.other["vram"].get(uuid, 0.0)
+        k, other = self.keep(), _M.reserved_vram(self.other).get(uuid, 0.0)
         if not k or not self.held() or (len(self.info.get("gpus") or []) > 1 and i != 0 and not other):
             return 0.0
         return max(0.0, k.get("vram", 0.0) * 1024 - other)
@@ -1227,8 +1227,9 @@ class KeepaliveMixin:
         if not away:                                   # 到点、作废、指令不带 away：下次说好不用（哪怕约定时间相同）重新取基线、计数从 0 起
             self.away_base = None
         lim = k.get("vram", 0.0) * 1024 if self.held() else 0.0
+        reserved = _M.reserved_vram(o)
         for g in self.info.get("gpus") or []:
-            mb, ka = o["vram"].get(g["uuid"], 0.0), o["ka"].get(g["uuid"])
+            mb, ka = reserved.get(g["uuid"], 0.0), o["ka"].get(g["uuid"])
             if away and g["uuid"] not in new and not ka:   # 说好不用：开始时已有的对方进程照算在可用量外（card_free 扣它），不算超出
                 continue
             if ka or (mb and mb > lim):                # ka.sh 停不了的保活：占着算力、worker 停不了，那张卡不放新任务
@@ -1267,7 +1268,7 @@ class KeepaliveMixin:
             cap = _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src"))
             ka_map = o.get("ka") or {}
             owner_gpu = any(v - set(ka_map.get(u) or ()) for u, v in (o.get("gid") or {}).items()) or any(
-                mb > 0 and not ka_map.get(u) for u, mb in (o.get("vram") or {}).items())
+                mb > 0 and not ka_map.get(u) for u, mb in reserved.items())
             our_cpu = sum(self.acct(j)["cpu"] for j in self.running.values()) + sum(
                 (j.get("use") or {}).get("cores") or 0.0 for j in self.ext.values())
             used_cpu = max(self.info.get("cpu_used") or 0.0, o["cpu"] + o.get("ka_cpu", 0.0) + our_cpu)

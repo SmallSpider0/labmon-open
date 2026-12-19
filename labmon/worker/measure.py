@@ -10,7 +10,7 @@ import sys
 from . import common as _C
 from . import osutil as _OS
 from . import queue as _Q
-from .pure import allocated_cards, file_sig, gpu_shares, mem_unevictable, proc_tree
+from .pure import UNVERIFIED_VRAM, allocated_cards, file_sig, gpu_shares, mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
 _RANK_OOM_RE = re.compile(
@@ -397,60 +397,104 @@ def is_wsl():
     return False
 
 
-def _unacct_why(mb, util, busy):
+def _unacct_why(mb, util):
     parts = []
     if mb >= _C.UNACCT_VRAM_MB:
         parts.append("约 %.1f GiB 显存" % (mb / 1024.0))
-    if util is not None and ((busy and mb < _C.UNACCT_BUSY_MB) or util >= _C.UNACCT_UTIL_HOT):
+    if util is not None and (mb < _C.UNACCT_BUSY_MB or util >= _C.UNACCT_UTIL_HOT):
         parts.append("利用率 %.0f%%" % util)
     detail = "、".join(parts) or "显存/算力活跃"
-    return "外部（如宿主机）占卡（%s，本环境不可见其进程）" % detail if busy else "外部（如宿主机）占%s" % detail
+    return "外部（如宿主机）占卡（%s，本环境不可见其进程）" % detail
 
 
-def unacct_vram(gpus, gp, running_cards=(), prev_busy=()):
-    """未归因显存差额识别与外部活跃占卡判定（通用机制，覆盖 WSL2 宿主机占卡与容器 PID/MIG 隔离场景，#114）：
-    逐卡计算 raw_mb = max(0, card.used - sum(可见 compute-apps 显存))：
-    - 若该卡存在可见进程且驱动未上报单进程显存（mb <= 0，如旧 WDDM 返回 [N/A]），无法可靠求差，不按差额误判；
-    - 显存容量扣减（deduct）：raw_mb >= UNACCT_VRAM_MB（512 MB）时记入，过滤驱动与桌面合成器底噪；
-    - 外部活跃占卡（busy，带滞回防边缘抖动）：
-      * 触发：raw_mb >= UNACCT_BUSY_MB（1536 MB / 1.5 GiB），或该卡无可见 GPU 进程且无我方在跑任务时 util >= UNACCT_UTIL_HOT（15%）；
-      * 解除：raw_mb < UNACCT_CLEAR_MB（1024 MB / 1.0 GiB）且（存在可见/我方进程 或 util is None 或 util < UNACCT_UTIL_COOL（5%））；
-      外部程序释放显存后下一轮即自动恢复放行。
-    返回 {uuid: {"mb", "deduct", "util", "busy", "why"}}（仅包含有扣减或活跃占卡的卡）。"""
+def _gpu_mb(g):
+    """无效读数（包括 [N/A] 解析出的 0）不能作为进程显存证据。"""
+    mb = g.get("mb")
+    return mb if _mfin(mb) and mb > 0 else None
+
+
+def reserved_vram(other):
+    """沿用容量与借用保护的扣减口径，含可见外部显存与未归因差额。"""
+    return other.get("reserved_vram", other.get("vram") or {})
+
+
+def gpu_bindings(jobs, mine, procs, gp):
+    """逐卡返回绑定任务是否可见、用卡进程是否已退出。只在任务存活期间记住见过的用卡进程。"""
+    seen = {}
+    for g in gp:
+        if g.get("_j") and _gpu_mb(g):
+            seen.setdefault(id(g["_j"]), set()).add((g["uuid"], g["pid"]))
+    for j in jobs:
+        if j.get("hold") or _C.is_hold(j["name"]) or j.get("vrel") or j.get("_vwait") or j.get("ngpu") == 0:
+            continue
+        alive = {p for p in mine[id(j)] if procs[p].get("state") not in ("Z", "X")}
+        if not alive:
+            continue
+        now = seen.get(id(j), set())
+        old = j.get("_gpu_pids") or set()
+        # 同一任务可能有多个用卡进程。进程树仍在但显存行消失，连续多轮也不能当成退出。
+        lost = {(u, p) for u, p in old - now if p in alive}
+        j["_gpu_pids"] = now | lost
+        exited = not lost and not now and (bool(old) or (j.get("use") or {}).get("v_off") is not None)
+        for uu in j.get("gpus") or ():
+            visible = any(u == uu for u, _ in now) and not any(u == uu for u, _ in lost)
+            yield uu, visible, exited
+
+
+def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_ok=True, previous=None):
+    """逐卡分开计算物理差额（deduct）和归属（kind）。只有确认外部活跃才能新增暂停或独占干扰。
+    running_cards 供仅有卡号的调用方使用。采样传入逐任务绑定，防止漏掉同卡未显示的任务。"""
     running = set(running_cards or ())
+    missing, active = set(), set()
+    for uu, visible, exited in bindings:
+        running.add(uu)
+        if not visible:
+            missing.add(uu)
+        if not exited:
+            active.add(uu)
     prev = set(prev_busy or ())
     by_uuid = {}
     for g in gp or ():
-        uu = g.get("uuid")
-        if uu:
-            by_uuid.setdefault(uu, []).append(g)
+        by_uuid.setdefault(g.get("uuid"), []).append(g)
     out = {}
     for c in gpus or ():
-        if c.get("backend") == "mps":             # Apple Silicon MPS 共享统一内存、无独立 compute-apps 列表，跳过未归因显存差额判定
-            continue
         uu = c.get("uuid")
-        if not uu:
+        if not uu or c.get("backend") == "mps":
             continue
-        card_gp = by_uuid.get(uu) or []
-        has_vis = bool(card_gp)
-        has_ours = uu in running
-        # 驱动对可见进程未上报单进程显存（[N/A] 解析为 0）时无法可靠求差，避免把己方进程误判成外部占卡
-        has_unknown_mb = any((g.get("mb") or 0.0) <= 0.0 for g in card_gp)
-        used = float(c.get("used") or 0.0)
-        vis_mb = sum(float(g.get("mb") or 0.0) for g in card_gp)
-        raw_mb = 0.0 if has_unknown_mb else max(0.0, used - vis_mb)
-        deduct = round(raw_mb, 1) if raw_mb >= _C.UNACCT_VRAM_MB else 0.0
         util = c.get("util")
+        if not apps_ok:
+            # 只沿用上轮的容量保护与暂停，不把旧证据当成本轮的观测。
+            old = (previous or {}).get(uu) or {}
+            out[uu] = {"kind": "unavailable", "mb": old.get("mb"), "deduct": old.get("deduct", 0.0),
+                       "util": util, "busy": uu in prev, "why": "GPU 进程查询失败"}
+            continue
+        rows = by_uuid.get(uu) or ()
+        valid = [g for g in rows if _gpu_mb(g)]
+        has_vis_ours = any(g.get("owner") == "job" for g in valid)
+        has_ours = uu in running or any(g.get("owner") == "job" for g in rows)
+        # [N/A] 行不能用来证明外占。仍从整卡已用量扣除有效读数，保留未核实的物理占用。
+        incomplete = len(valid) != len(rows)
+        raw_mb = max(0.0, float(c.get("used") or 0.0) - sum(g["mb"] for g in valid))
+        deduct = round(raw_mb, 1) if raw_mb >= _C.UNACCT_VRAM_MB else 0.0
         was = uu in prev
-        if not was:
-            busy = raw_mb >= _C.UNACCT_BUSY_MB or (not has_vis and not has_ours and util is not None and util >= _C.UNACCT_UTIL_HOT)
+        threshold = _C.UNACCT_CLEAR_MB if was else _C.UNACCT_BUSY_MB
+        hot = util is not None and util >= (_C.UNACCT_UTIL_COOL if was else _C.UNACCT_UTIL_HOT)
+        unknown = has_ours and (incomplete or not has_vis_ours or uu in missing)
+        busy = not (unknown or incomplete) and (raw_mb >= threshold or (not rows and not has_ours and hot))
+        # 空表须同时核实进程退出和物理占用回落，才能认定离卡。
+        if uu in missing and uu not in active and not rows and not deduct and util is not None and util < _C.UNACCT_UTIL_COOL:
+            continue
+        if unknown:
+            kind, why = "unknown", "有运行任务，当前环境无法获取完整的逐进程显存"
+        elif busy:
+            kind, why = "external", _unacct_why(raw_mb, util)
+        elif deduct and not incomplete:
+            kind, why = None, "未归因显存约 %.1f GiB" % (raw_mb / 1024.0)
         else:
-            vram_clear = raw_mb < _C.UNACCT_CLEAR_MB
-            util_clear = has_vis or has_ours or util is None or util < _C.UNACCT_UTIL_COOL
-            busy = not (vram_clear and util_clear)
-        if deduct > 0.0 or busy:
-            out[uu] = {"mb": round(raw_mb, 1), "deduct": deduct, "util": util, "busy": busy,
-                       "why": _unacct_why(raw_mb, util, busy)}
+            continue
+        out[uu] = {"mb": round(raw_mb, 1), "deduct": deduct, "util": util, "busy": busy, "why": why}
+        if kind:
+            out[uu]["kind"] = kind
     return out
 
 
@@ -463,6 +507,9 @@ def unacct_lines(st):
         uu = g.get("uuid")
         mb = g.get("unacct_mb") or 0.0
         busy = bool(g.get("unacct_busy"))
+        if g.get("unacct_kind") in UNVERIFIED_VRAM:
+            out.append("GPU %d：%s%s" % (g.get("i", 0), g.get("unacct_why") or "无法核实显存归属", "，维持原暂停" if uu in paused else ""))
+            continue
         if not (mb >= _C.UNACCT_VRAM_MB or busy or uu in paused):
             continue
         why = g.get("unacct_why") or ("外部（如宿主机）占约 %.1f GiB 显存" % (mb / 1024.0) if mb >= _C.UNACCT_VRAM_MB else "外部（如宿主机）占卡")
@@ -1082,7 +1129,10 @@ class MeasureMixin:
         u2i = {g["uuid"]: g["i"] for g in (getattr(self, "info", None) or {}).get("gpus") or () if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
         ka, bl, un = set(oth.get("ka") or ()), getattr(self, "back_last", None) or {}, oth.get("unacct") or {}
         vv = {str(u2i[u]): int(round(mb)) for u, mb in (oth.get("vram") or {}).items() if u not in ka and u in u2i and _mfin(mb) and mb >= 64.0}
-        bs = sorted({u2i[u] for u in ({u for u, v in un.items() if isinstance(v, dict) and v.get("busy")} | {k for k in bl if k not in ("ram", "cpu")}) if u in u2i and u not in ka})
+        # 借用退让可因未核实的物理占用保守拦停，不能据此给回归新增外部占卡样本。
+        busy = {u for u, v in un.items() if _C.external_busy(v)}
+        busy.update(u for u in bl if u in (oth.get("gid") or {}) and un.get(u, {}).get("kind") != "unavailable")
+        bs = sorted(u2i[u] for u in busy if u in u2i and u not in ka)
         return {**({"v": vv} if vv else {}), **({"b": bs} if bs else {}),
                 **{d: round(float(oth[s]), 1) for s, d in (("ram", "r"), ("cpu", "c")) if _mfin(oth.get(s)) and oth[s] >= 0.2},
                 **({"w": 1} if callable(getattr(self, "guest", None)) and self.guest() and any(k in bl for k in ("ram", "cpu")) else {})}
@@ -1241,7 +1291,7 @@ class MeasureMixin:
         与从何时起量它的 pk0（CPU 记账的回收按它们，cpu_warm、Worker.acct）、同卡并行数 conc、显存（按卡）与峰值、所用卡的平均利用率，
         以及运行期间同卡、同机还有谁（with_gpu、with_host）、所用的卡上有没有过 labmon 之外的进程（owner_gpu）。返回此刻所用的卡。
         CPU（cpu_since）与读写都是累计计数求差：子进程被回收时并进父进程，求和不重不漏；回收者不在树里时那一轮差值为负，按 0 算。
-        Apple Silicon MPS 无法采集单进程显存：仅用 MPS 卡且无 compute-apps 时 vram/vram_peak 保留 None，避免写成 0 覆盖历史估计。
+        逐进程显存不可测时沿用已有峰值，不计独跑利用率，不把空表当成离卡。
         GPU 段（#582，显存让出 Worker.vram_release 与用量行的 v_back、v_tail 用）：v_last 最近一次本任务有显存的时刻；用过卡之后没了显存，v_off 记第一次量到 0 的时刻；
         离卡满 VRAM_REL_S 后又有显存算回了一次卡（v_back 加一）。只认 GPU 进程查询成功（gp_ok）的轮：nvidia-smi 超时那一轮什么都看不到，不算离卡。"""
         u = j.setdefault("use", {})
@@ -1251,24 +1301,36 @@ class MeasureMixin:
         io = [proc_io(p) for p in pids]
         rd, wr = sum(x[0] for x in io), sum(x[1] for x in io)
         vr = [g for g in gp if g["_j"] is j]
-        vram, vb = sum(g["mb"] for g in vr), {}
+        vb = {}
         for g in vr:
-            vb[g["uuid"]] = vb.get(g["uuid"], 0.0) + g["mb"]
+            if _gpu_mb(g):
+                vb[g["uuid"]] = vb.get(g["uuid"], 0.0) + g["mb"]
+        vram = sum(vb.values())
         if j.get("ext") and vr:
-            j["gpus"] = sorted(vb)
+            j["gpus"] = sorted({g["uuid"] for g in vr})
         on = set(j["gpus"]) | set(vb)
-        mps_set = set(mps_cards or ())
-        vram_unmeasured = bool(on) and not vr and all((x in mps_set or str(x).startswith("mps-")) for x in on)
+        # 可见部分仍按卡保守记账，整条任务要所有绑定卡都可测才更新峰值。
+        obs = unacct or {}
+        missing = on.difference(vb)
+        unverified = any(obs.get(x, {}).get("kind") in UNVERIFIED_VRAM for x in on)
+        vram_unmeasured = bool(on) and (
+            not gp_ok or unverified or any(x in mps_cards or str(x).startswith("mps-") for x in on)
+            or any(not _gpu_mb(g) for g in vr)
+            or bool(missing and (vr or u.get("v_last") is None or missing.intersection(obs))))
         if any(ovram.get(x) for x in on):
             j["owner_gpu"] = True             # 运行期间所用的卡上有过 labmon 之外的进程（借来的主机上据此判断 CUDA OOM 是不是被挤的）
-        if gp_ok and not vram_unmeasured:
-            if vram > 0:
-                if u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S:
-                    u["v_back"] = u.get("v_back", 0) + 1
-                u["v_last"] = round(t)
+        if vram_unmeasured:
+            # 已经让出的旧时间仅在尚无本轮卡表时留给回卡检测，不能启动新的离卡计时。
+            if gp_ok or unverified or not j.get("vrel"):
                 u.pop("v_off", None)
-            elif u.get("v_off") is None and (u.get("v_last") is not None or (u.get("vram_peak") or 0) > 0):
-                u["v_off"] = round(t)
+        elif vram > 0:
+            off = u.get("v_off") or j.get("_vrel0")
+            if off is not None and t - off >= _C.VRAM_REL_S:
+                u["v_back"] = u.get("v_back", 0) + 1
+            u["v_last"] = round(t)
+            u.pop("v_off", None)
+        elif u.get("v_off") is None and u.get("v_last") is not None:
+            u["v_off"] = round(t)
         stopped = any(procs[p].get("state") == "T" for p in pids)
         if u.get("t") and t > u["t"]:
             if stopped and u.get("sus_on") and t - u["t"] <= _C.STATUS_STALE_S:
@@ -1310,7 +1372,7 @@ class MeasureMixin:
                 u["conc_s"], u["conc_w"] = u.get("conc_s", 0) + k * (t - u["t"]), u.get("conc_w", 0) + t - u["t"]
                 u["conc"] = round(u["conc_s"] / u["conc_w"], 2)
             ut = [util[g] for g in on if util.get(g) is not None]
-            if ut:                            # 所用卡的平均利用率（同卡有别人时是合计，记账时据 with_gpu 区分）
+            if ut and not vram_unmeasured:    # 所用卡的平均利用率（同卡有别人时是合计，记账时据 with_gpu 区分）
                 u["util_s"], u["util_wall"] = u.get("util_s", 0) + sum(ut) / len(ut) * (t - u["t"]), u.get("util_wall", 0) + t - u["t"]
                 u["util_mean"] = round(u["util_s"] / u["util_wall"])
         u.setdefault("pk0", round(t))         # 从何时起量窗口核数（pks）：开跑的就是开跑时，接管旧 worker 的从接管起，满 CPU_WARM_S 才回收
@@ -1339,8 +1401,8 @@ class MeasureMixin:
         prev_cp = u.get("vram_card_peak")
         if prev_cp is None and (prev_vp or u.get("vram_by")):
             prev_cp = max(float(prev_vp) / ng_pk, max((float(v) for v in (u.get("vram_by") or {}).values()), default=0.0))
-        new_vp = u.get("vram_peak") if vram_unmeasured else max(vram, prev_vp)
-        new_cp = prev_cp if vram_unmeasured else max(card_now, prev_cp or 0.0, (float(new_vp) / ng_pk) if new_vp else 0.0)
+        new_vp = (prev_vp or None) if vram_unmeasured else max(vram, prev_vp)
+        new_cp = (prev_cp or None) if vram_unmeasured else max(card_now, prev_cp or 0.0, (float(new_vp) / ng_pk) if new_vp else 0.0)
         u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=ram_r, ram_peak=new_pk,
                  vram=None if vram_unmeasured else vram,
                  vram_peak=new_vp,

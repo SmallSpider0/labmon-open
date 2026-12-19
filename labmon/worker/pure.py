@@ -1416,10 +1416,14 @@ def gpu_shares(jobs, gpus):
     return out
 
 
-def unacct_busy_cards(st):
-    """外部活跃占卡。开启共享放行时仍保留卡上的占用标记。"""
+UNVERIFIED_VRAM = ("unknown", "unavailable")
+
+
+def unacct_busy_cards(st, *, maintenance=True):
+    """开启共享放行仍保留外部占卡。维护排空还须拦下无法核实归属的卡。"""
     busy = set((st.get("room") or {}).get("unacct") or ())
-    busy.update(g.get("uuid") for g in (st.get("info") or {}).get("gpus") or () if g.get("unacct_busy"))
+    busy.update(g.get("uuid") for g in (st.get("info") or {}).get("gpus") or ()
+                if g.get("unacct_busy") or (maintenance and g.get("unacct_kind") in UNVERIFIED_VRAM))
     return busy
 
 

@@ -23,7 +23,7 @@
     "lease_end": 1794200000.0,                  // 可选：有平台租期的自用/池内主机到期时刻
     "borrow": null,                             // 借来主机状态：{holder, since, until, for, light, away, swap, cutoff, why, returning, now, back, tight, overdue, keep, other {vram, ram, cpu}, late, late_do}
     "gpus": [{"index": 0, "name": "NVIDIA RTX A6000", "util": 99, "mem_used": 30720, "mem_total": 46068,
-              "temp": 84, "power": 284, "power_limit": 300}],          // 显存单位 MiB；Apple Silicon 另带 backend="mps"；外部未归因显存带 unacct_mb / unacct_paused
+              "temp": 84, "power": 284, "power_limit": 300}],          // 显存单位 MiB；Apple Silicon 另带 backend="mps"；未归因差额带 unacct_mb，外部占卡暂停带 unacct_paused
     "busy": [{"i": 0, "now": 0, "m10": 12.5, "h1": 40.2, "cov": 3600, "ka": 99, "d1": 55.0, "d1cov": 86400, "alloc10": 90.0, "alloc_d1": 85.0, "alloc_d1cov": 86400}],
                                                 // 各卡吃满程度（排除纯保活）；worker 不在时缺省，页面回退 gpus[].util
     "gpu_procs": [{"pid": 92352, "mem": 21197, "cmd": "…"}],
@@ -150,6 +150,8 @@
     - `running[]` / `waiting[]` / `done[]`：`running[]` 带 `t0`、`est`（`vram`/`ram`/`cpus` 及来源）、`acct`（含 `ram_shrunk`、`vrel` 显存让出、`cpu_fit`、`ram_fit`、`io_sus`）、`use`（`vram_card_peak`、`rd`/`wr`、`cores_peak`、`conc`、`sus_s`、`c_spans` 等）、可选 `prog_min`、`attempt`、`shared`、`gang`/`gn`/`gang_with`/`gang_stop`；`waiting[]` 带 `start`、`est`、`code`（含 `ram_est`）、`pos`（含屏障 `until`、`owner_prio`、`hold_host`）、`miss`、`dep`、`win_deadlock`、`cpu_wait`、`elsewhere`；`done[]` 为最近 60 条用量，含 `t0`/`t1`/`min`/`sus`/`oom`/`vram_card_peak`/`v_back`/`v_tail`/`c_spans`/`gang`。
     - `queues[]` / `todo` / `dep_miss` / `reg_idle`：`queues[]` 含 `par`、`sleeping`、`empty_since`、`more`（调 `par` 提示）；`todo` 供跨机依赖与成组感知；`dep_miss` 记录缺失起算时刻。
     - `shared_lists[]` / `shared_room` / `pool_holds` / `shared_pools` / `shared_scope`：共享队列与积压推演协议字段（`shared_room` 与 `pool_holds` 不下发给普通用户视图）。`shared_room` 包含各卡容量与标记、CPU/内存余量、外部占用回归 `ext_reg`、运行中稳态回收 `reclaim`、PS 拼卡工作量与参考并发度 `ps_d0`/`ps_k`/`ps_cr`、在跑与计划行 `jobs`/`nrun`/`nkeep`/`plan_runs` 以及私有队列压缩摘要 `priv`。
+    - `info.gpus[]` 中 `used`、`free` 是物理读数，`unacct_mb` 是保守扣减的差额（MiB）。可选 `unacct_kind` 取 `external`（确认外部活跃）、`unknown`（运行任务显存归属不明）或 `unavailable`（进程查询失败），`unacct_why` 给出原因。旧状态可缺省。仅 `external` 的 `unacct_busy` 可新增干扰证据，查询失败可沿用上轮暂停。`room.unacct` 只列实际暂停的卡。
+    - `running[].use.vram` 不可测时为 `null`。`vram_peak` 和 `vram_card_peak` 沿用有效峰值，始终未测得时在运行状态和用量行均为 `null`。外部历史 `press.jsonl` 的 `ext.v` 只取本轮确认的外部显存。
     - `room`：按记账的实时可用量 `{ram, margin, gpus, cpu, cpu_cap, other_cpu, keep, owner, unacct, holds?, gholds?, hold_summary?, ram_shrink_off?}`；`hold_summary` 为视图层产出的排空留卡摘要，普通用户仅见脱敏文案与 `until`。
     - `info` / `throttle` / `storage` / `disk_gate`：`info.mem`（`limit`/`used`/`anon`/`peak`/`failcnt`/`oom_kill`）、`info.disk`、`info.rootfs`（含 `shm`/`shm_total`）、`info.press`（`thr`/`psi`/`nfs`/`disk`）、`throttle`（超核与限流持续时间）、`storage`（本地盘扫描）；独立主机另带 `standalone: true` 与 `disk_gate`。
     - `keepalive` / `kafight` / `ka_stop` / `ka_stop_gpus` / `gpu_procs` / `watchdogs`：保活与看门狗状态（详见 [worker.md「保活」](worker.md#保活)）。

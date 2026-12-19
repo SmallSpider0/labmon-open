@@ -1110,7 +1110,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def _ext_busy_uuids(self, gp=None):
         """此刻被外部进程/外部显存/外部不可停保活/卡住保活/旧队列占用的 GPU UUID 集合（整包委托唯一 pure.ext_busy_cards，#889）。"""
         other = self.other or {}
-        ovram, oka, unacct = other.get("vram") or {}, other.get("ka") or {}, other.get("unacct") or {}
+        ovram, oka, unacct = _M.reserved_vram(other), other.get("ka") or {}, other.get("unacct") or {}
         cards = []
         for u in set(ovram) | set(oka):
             uv = unacct.get(u) if isinstance(unacct.get(u), dict) else {}
@@ -1845,8 +1845,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def sample(self, queues):
         """主机现状与各任务用量：内存（任务进程 PSS 之和）、核数、读写、显存（按卡），以及运行期间同卡、同机还有谁。
-        步骤：查询 GPU → 认旧队列任务（ext_jobs）→ 归集进程与 GPU 归属（_classify_gp）→ 读主机（host_info、压力 press）
-        → 各卡利用率窗口（util_window）→ 逐任务量用量（measure）→ labmon 之外的用量、作废、借来主机的几项判定 → 内存闸门事件（mem_events）。"""
+        步骤：查询 GPU → 认旧队列任务（ext_jobs）→ 归集进程与 GPU 归属（_classify_gp）→ 读主机（host_info）
+        → 各卡利用率窗口（util_window）→ 逐任务量用量（measure）→ labmon 之外的用量、作废、借来主机的几项判定、压力历史 → 内存闸门事件（mem_events）。"""
         t = _C.time.time()
         self.gp_ok = False                        # 这一轮的 GPU 进程量全了没有（量完各任务才置）：显存让出只信量全了的轮（vram_release，#582）
         # 连续查询失败时，展示用的上次成功卡表仍是有卡证据。
@@ -1866,8 +1866,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         h = _M.host_info(gpus, _C.DATA_ROOT)
         if stale:
             h["gpus_stale"] = True
-        h["press"] = self.press(t)
-        self.slow = h["press"]["nfs"] if (h["press"]["nfs"] or {}).get("slow") else None
         if h["cpu_ns"] is not None:
             if self.cpu_prev and t > self.cpu_prev[0]:
                 h["cpu_used"] = round(max(0.0, (h["cpu_ns"] - self.cpu_prev[1]) / 1e9 / (t - self.cpu_prev[0])), 2)
@@ -1902,27 +1900,32 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         ovram, ogid = {}, {}                      # labmon 之外的进程各卡占的显存（MB）、各卡上它们的宿主机 PID
         for g in gp:
             if g["owner"] == "other":
-                ovram[g["uuid"]] = ovram.get(g["uuid"], 0.0) + g["mb"]
+                ovram[g["uuid"]] = ovram.get(g["uuid"], 0.0) + (_M._gpu_mb(g) or 0.0)
                 ogid.setdefault(g["uuid"], set()).add(g["hpid"])
         prev_unacct = self.other.get("unacct") or {}
         prev_busy = {u for u, v in prev_unacct.items() if v.get("busy")}
-        run_cards = {u for j in jobs for u in (j.get("gpus") or [])}
-        if apps_ok:
-            unacct = _M.unacct_vram(gpus, gp, running_cards=run_cards, prev_busy=prev_busy)
-        else:
-            # compute-apps 查询超时/失败：跳过本轮差额判定并保守沿用上一轮，不把我方在跑任务误判成外部占卡
-            cur_u = {g["uuid"] for g in gpus}
-            unacct = {u: dict(v) for u, v in prev_unacct.items() if u in cur_u}
+        bindings = _M.gpu_bindings(jobs, mine, procs, gp)
+        unacct = _M.unacct_vram(gpus, gp, bindings=bindings, prev_busy=prev_busy, apps_ok=apps_ok, previous=prev_unacct)
+        # 保守预留仍含物理差额。只有已确认的外部用量能进入任务干扰与历史。
+        reserved = dict(ovram)
+        observed_gp = gp if apps_ok else []
+        if not apps_ok:
+            ovram = {}
         for g in gpus:
-            u = unacct.get(g["uuid"])
+            uu = g["uuid"]
+            u = unacct.get(uu)
             if not u:
                 continue
+            if u.get("kind"):
+                g["unacct_kind"] = u["kind"]
+            g["unacct_why"] = u["why"]
             if u["deduct"] > 0:
                 g["unacct_mb"] = u["deduct"]
-                ovram[g["uuid"]] = ovram.get(g["uuid"], 0.0) + u["deduct"]
+                reserved[uu] = reserved.get(uu, 0.0) + u["deduct"]
+                if _C.external_busy(u):
+                    ovram[uu] = reserved[uu]
             if u["busy"]:
                 g["unacct_busy"] = True
-                g["unacct_why"] = u["why"]
         now_busy = {u for u, v in unacct.items() if v.get("busy")}
         self.util_window(gpus, gp, t, jobs, apps_ok, now_busy if apps_ok else ())
         if apps_ok and now_busy != prev_busy:
@@ -1931,12 +1934,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.wlog("卡 %s 检测到%s%s" % (idx.get(u, u), unacct[u]["why"],
                                                "（已开启共享放行，按剩余显存调度）" if self.allow_shared_gpu() else "，暂停放新任务"))
             for u in sorted(prev_busy - now_busy):
-                self.wlog("卡 %s 外部占卡已释放，恢复正常放行" % idx.get(u, u))
+                self.wlog("卡 %s %s" % (idx.get(u, u), (unacct.get(u) or {}).get("why") or "外部占卡已释放，恢复正常放行"))
         cards_on = {}                             # 各任务此刻所用的卡（独占任务据此看同卡、同机有没有别的，作废）
         mps_cards = {g["uuid"] for g in gpus if g.get("backend") == "mps"}
         for j in jobs:
             if mine[id(j)]:
-                cards_on[id(j)] = self.measure(j, mine[id(j)], procs, gp, util, ovram, jobs, t, unacct=unacct if apps_ok else None, mps_cards=mps_cards, gp_ok=apps_ok, batch=True)
+                measured = apps_ok and not stale and all(x in util for x in j["gpus"])
+                cards_on[id(j)] = self.measure(j, mine[id(j)], procs, observed_gp, util, ovram, jobs, t, unacct=unacct,
+                                                mps_cards=mps_cards, gp_ok=measured, batch=True)
         self.info = h
         for d in h.get("disk") or []:
             if isinstance(d, dict):
@@ -1973,10 +1978,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if g.get("ka"):
                 ka_ext.setdefault(g["uuid"], []).append(g["hpid"])
         self.other = {"vram": ovram, "cpu": None if extra is None else max(0.0, extra - ka_cpu), "ka": ka_ext, "gid": ogid, "ka_cpu": ka_x,
-                      "unacct": unacct,
+                      "unacct": unacct, "reserved_vram": reserved,
                       "ram": max(0.0, m["anon"] - sum((j.get("use") or {}).get("ram") or 0.0 for j in jobs) - ka_ram) if m else None}
-        self.void_check(jobs, cards_on, gp, extra, unacct=unacct if apps_ok else None)
+        self.void_check(jobs, cards_on, observed_gp, extra, unacct=unacct)
         self.guest_scan(t)
+        h["press"] = self.press(t)
+        self.slow = h["press"]["nfs"] if (h["press"]["nfs"] or {}).get("slow") else None
         self.oom_check(t)
         self.guest_tight(t)
         self.gp, self.procs, self.mine = gp, procs, {pid for v in mine.values() for pid in v}

@@ -1818,8 +1818,9 @@ def estimate(hist, r, live=None, resets=None, deps=None):
             solo = [h["gpu_util"] for h in vhs if h.get("gpu_util") is not None and not [x for x in h.get("with_gpu") or [] if x != "GPU 保活"]]
             out["vram"], out["src"] = hv, vsrc
             v_util = round(sum(solo) / len(solo)) if solo else None
-    elif rpeak and (rpeak[0] != "queue" or not rv) and not rv and not any(str(u).startswith("mps-") for h in rpeak[1] for u in (h.get("gpus") or ())):
-        # 兼容未记 vram_peak 的旧记录（非 MPS 且未写 vram= 提示值）
+    elif rpeak and not rv and not any(
+            "vram_card_peak" in h or any(str(u).startswith("mps-") for u in (h.get("gpus") or ())) for h in rpeak[1]):
+        # 仅兼容缺少单卡峰值字段的旧记录。新记录显式写空时，内存历史不能充当显存历史。
         out["vram"], out["src"], vsrc, v_util = 0.0, rsrc, None, None
     else:
         out["vram"], out["src"], vsrc, v_util = rv, "提示值", None, None
@@ -2610,8 +2611,9 @@ class SchedMixin:
                     j["_vrel0"], j["vrel"] = j["vrel"], None
             return
         unacct = self.other.get("unacct") or {}
-        mps = {g["uuid"] for g in self.info.get("gpus") or [] if g.get("backend") == "mps"}
-        off = self.guest() or _OS.is_windows()
+        info = self.info
+        mps = {g["uuid"] for g in info.get("gpus") or [] if g.get("backend") == "mps"}
+        off = self.guest() or _OS.is_windows() or info.get("gpus_stale")
         for j in list(self.running.values()):
             u = j.get("use") or {}
             prev, nb = j.get("vrel") or j.pop("_vrel0", None), u.get("v_back") or 0
@@ -2627,7 +2629,8 @@ class SchedMixin:
             gs = j.get("gpus") or []
             ok = (not off and len(gs) == 1 and u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S
                   and not j.get("excl") and not _C.is_hold(j["name"]) and not j.get("ext")
-                  and not any(g in mps or (unacct.get(g) or {}).get("deduct", 0.0) >= _C.UNACCT_VRAM_MB for g in gs))
+                  and not any(g in mps or (unacct.get(g) or {}).get("kind") in _P.UNVERIFIED_VRAM
+                              or (unacct.get(g) or {}).get("deduct", 0.0) >= _C.UNACCT_VRAM_MB for g in gs))
             if ok and any(_C.hist_key(j, k) in self.vback_keys for k in vram_kinds(j)):
                 ok = False
             if ok:
@@ -2755,7 +2758,7 @@ class SchedMixin:
         cards = []
         for i, u, f in gpus:
             ginfo = info.get(u) or {}
-            tot, ov, kl = ginfo.get("total") or 0.0, self.other["vram"].get(u, 0.0), self.keep_left(i, u)
+            tot, ov, kl = ginfo.get("total") or 0.0, _M.reserved_vram(self.other).get(u, 0.0), self.keep_left(i, u)
             kr = ka_rec.get(u, 0.0)
             sf = ginfo.get("free")
             df = max(0.0, f - sf) if sf is not None else 0.0
