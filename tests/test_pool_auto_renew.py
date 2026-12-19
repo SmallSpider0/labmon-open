@@ -47,6 +47,56 @@ def _jwt_with_exp(exp: float) -> str:
     return f"{hdr}.{pay}.sig"
 
 
+class TaskLeasePolicyTest(MediumTest):
+    def test_pool_override_projection_and_promoted_alias(self):
+        from tests.fixtures import isolated
+        from labmon import overview
+        root = isolated(self)
+        t = time.time()
+        (root / "hosts.toml").write_text("""
+[[hosts]]
+id = "node"
+ssh = "root@192.0.2.11"
+port = 15101
+platform_kind = "scm"
+fleet_server = "slot"
+worker_home = "/data/labmon"
+data_root = "/data"
+share = "pool"
+
+[pools.lab]
+hosts = ["node"]
+members = ["demo"]
+auto_renew = true
+
+[fleet]
+platform = "https://example.invalid"
+platform_user = "sample"
+lease_days = 3
+force_renew_min = 20
+pool_auto_renew = false
+
+[[fleet.servers]]
+id = "slot"
+holder = "sample"
+job = "sample"
+ssh = "root@192.0.2.11"
+port = 15101
+pool = "lab"
+""", encoding="utf-8")
+        h, cfg = CF.active_hosts()[0], F.conf()
+        status = {"t": t, "info": {"started": t - 60}}
+        e = overview._host_entry(h, {"status": status}, None, False, None, root, t)
+        overview.health([e], {"node": h}, t, fleet_cfg=cfg)
+        ops = FO.view(cfg, hosts=[e], t=t)
+        self.assertTrue(ops["auto_renew"]["enabled_by_id"]["node"])
+        board = {"hosts": [e], "fleet": {"ops": ops}}
+        window = FO.task_lease_windows(board, t)["node"]
+        self.assertEqual((window.period, window.force), (3 * 86400, 1200))
+        ops["auto_renew"]["skip"]["slot"] = {"lease_end": window.end}
+        self.assertEqual(FO.task_lease_windows(board, t)["node"].force, 0)
+
+
 class PoolGracefulAutoRenewTest(MediumTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

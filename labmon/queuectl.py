@@ -1471,6 +1471,28 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     return _format_ls_queues(project, queues_out)
 
 
+def _task_lease_warnings(target: dict, items: list[dict], snap: dict, t: float) -> list[dict]:
+    from . import fleetops as FO, renew as R
+    windows = FO.task_lease_windows(snap, t)
+    if not windows:
+        return []
+    hosts = {e["id"]: e for e in snap["hosts"]}
+    shared = target.get("shared") or target.get("pool")
+    ids = PO.shared_consumers(shared, target["project"], hosts, regs=snap.get("regs")) if shared else [target["host"]]
+    groups: dict[str, list[dict]] = {}
+    for item in items:
+        job = item["job"]
+        if WP.is_hold(item["name"]) or not job.get("est_min"):
+            continue
+        candidates = R.task_candidates(ids, hosts, windows, job.get("ngpu")) if shared else [windows.get(target["host"])]
+        risk = R.task_lease_risk(candidates, t, job["est_min"])
+        if risk:
+            groups.setdefault(risk["kind"], []).append({"name": item["name"], **risk})
+    return [{"kind": kind, "count": len(rows), "tasks": rows,
+             "message": R.task_lease_message([row["name"] for row in rows], rows[0])}
+            for kind, rows in groups.items()]
+
+
 def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: list[str], *,
              root: str | None = None, before: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """向已登记队列原子追加（或 --before 插前）任务行：语法/重名/成环全校验 + flock 原子替换 + 审计日志。"""
@@ -1487,6 +1509,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
         raise QueueError(400, f"单次最多追加 {MAX_BATCH_LINES} 条任务行")
     before_name = validate_job_name(before) if before else None
 
+    snap = snapshot() if snap is None else snap
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
     parsed_items: list[dict] = []
     seen_names: set[str] = set()
@@ -1504,6 +1527,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
     if pre_cyc:
         raise QueueError(400, f"新增任务之间存在依赖成环：{pre_cyc}")
 
+    warnings = _task_lease_warnings(target, parsed_items, snap, now())
     res = _run_remote(target["host"], target["home"], "queue_add", {
         **_queue_path_spec(target), "project": project,
         "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
@@ -1521,6 +1545,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
     }])
     return {
         "ok": True, "host": target["host"], "root": target["root"], "jobs": target["jobs"],
+        **({"warnings": warnings} if warnings else {}),
         "project": project, "added": added, "before": before_name, "total": res.get("total"),
         "out": f"[labmon] {msg}\n",
     }

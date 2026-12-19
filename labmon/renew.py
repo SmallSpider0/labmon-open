@@ -20,8 +20,10 @@
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Protocol, TypedDict, TypeVar, cast
@@ -29,10 +31,11 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Protocol, TypedDict, 
 from . import fleet as F
 from . import health as H
 from . import platform as P
-from .config import ConfigError, fleet_server_for_host, fmt_time, is_scm_managed_host, parse_time, pools as list_pools
+from .config import ConfigError, fleet_server_for_host, fmt_dur, fmt_time, is_scm_managed_host, parse_time, pools as list_pools
 from .records import log_events
 from .service import log
 from .state import load_json, save_json, state_dir
+from .worker.pure import card_fit_rank
 from .workerctl import override_each, run_out
 
 if TYPE_CHECKING:
@@ -75,6 +78,82 @@ def _serialized(fn: _Action) -> _Action:
         with _host_lock(hid):
             return fn(hid, *args, **kwargs)
     return cast("_Action", run)
+
+
+@dataclass(frozen=True)
+class TaskLease:
+    end: float
+    period: float
+    force: float
+    warn: float
+
+
+def task_candidates(ids: Iterable[str], hosts: dict[str, dict], windows: dict[str, TaskLease],
+                    ngpu: int | None) -> list[TaskLease | None]:
+    """只剔除确定卡数不足的消费机。卡数未知或租期未知都不能当作全池受限。"""
+    result = []
+    for hid in ids:
+        info = ((hosts.get(hid) or {}).get("status") or {}).get("info") or {}
+        if info.get("gpus") and card_fit_rank(len(info["gpus"]), ngpu)[0]:
+            continue
+        result.append(windows.get(hid))
+    return result
+
+
+def task_lease_risk(leases: Iterable[TaskLease | None], t: float, duration_min: float | None, *,
+                    elapsed_min: float | None = None, plan_start_ts: float | None = None,
+                    eta_ts: float | None = None) -> dict | None:
+    """单机或共享清单的共同风险。传入可信总时长，未知候选保留 None，不能只挑受限机。"""
+    candidates = list(leases)
+    valid = [w for w in candidates if w and w.end > t and w.period > w.force >= 0]
+    if not valid or len(valid) != len(candidates):
+        return None
+    limit = max(w.period - w.force for w in valid)
+    last = max(valid, key=lambda w: w.end - w.force)
+    cutoff = last.end - last.force
+    running = elapsed_min is not None
+    elapsed = (elapsed_min or 0) * 60
+    duration = (duration_min or 0) * 60
+    finish = None
+    if math.isfinite(duration) and duration > elapsed:
+        finish = eta_ts or (max(t, plan_start_ts or t) + duration - elapsed)
+        if duration > limit:
+            kind = "long"
+        elif finish > cutoff:
+            kind = "late"
+        else:
+            return None
+    elif elapsed >= 86400 and all(w.force and w.end - t <= w.warn for w in valid):
+        kind = "unknown"
+    else:
+        return None
+    return {"kind": kind, "running": running, "limit_s": limit, "duration_s": duration if finish else None,
+            "eta_ts": finish, "cutoff_ts": cutoff, "force": bool(last.force), "lease_end": last.end,
+            "multiple": len(valid) > 1}
+
+
+def task_lease_message(names: list[str], risk: dict) -> str:
+    """提单、项目页及通知共用。多条只举前三个名字，时长与时刻以首条为例。"""
+    who = _names(names, unit="项", show_count=True)
+    boundary = "强续窗口" if risk["force"] else "平台到期"
+    edge = f"{fmt_time(risk['cutoff_ts'])} {boundary}"
+    if risk["multiple"]:
+        edge = f"候选机最晚 {edge}"
+    if risk["kind"] == "unknown":
+        return f"{who} 已运行至少 24 小时，结束时间未知。{edge}，请核查最新断点。"
+    if risk["kind"] == "long":
+        need = f"预计需 {risk['duration_s'] / 3600:g} 小时，" if len(names) == 1 else ""
+        return f"{who} {need}超过单期上限 {risk['limit_s'] / 3600:g} 小时（{edge}）。请拆分任务或确认能从断点续跑。"
+    when = f"预计 {fmt_time(risk['eta_ts'])} 结束，" if len(names) == 1 else ""
+    action = "在跑任务可能中断，请尽快保存断点" if risk["running"] else "排队任务本期预计跑不完，请调整安排"
+    return f"{who} {when}{edge}。{action}。"
+
+
+def task_lease_detail(risk: dict, source: str) -> str:
+    if risk["kind"] == "unknown":
+        return "核查进度与共享盘断点，无法恢复时告知用户。"
+    over = risk["duration_s"] - risk["limit_s"] if risk["kind"] == "long" else risk["eta_ts"] - risk["cutoff_ts"]
+    return f"按{source}估算，超出 {fmt_dur(over)}。核查共享盘断点，无法恢复时告知用户。"
 
 
 def drain_margin_s(fcfg: dict | None = None) -> float:
@@ -340,8 +419,11 @@ def loss_of(status: dict | None) -> _Loss | None:
             "dirs": sorted({f.rsplit("/", 1)[0] for r in rows for f in r.get("files", [])})[:3]}
 
 
-def _names(js: list[str]) -> str:
-    return "、".join(js[:3]) + (f" 等 {len(js)} 格" if len(js) > 3 else "")
+def _names(js: list[str], *, unit: str = "格", show_count: bool = False) -> str:
+    names = "、".join(js[:3])
+    if len(js) > 3:
+        return f"{names} 等 {len(js)} {unit}"
+    return f"{names} 共 {len(js)} {unit}" if show_count and len(js) > 1 else names
 
 
 def loss_text(l: _Loss | None) -> str:

@@ -1576,6 +1576,8 @@ def _queue_output(a: argparse.Namespace, r: dict | int, field: str = "out") -> i
         print(json.dumps(r, ensure_ascii=False, indent=2))
     else:
         sys.stdout.write(r.get(field) or "")
+        for item in r.get("warnings") or []:
+            print(f"[labmon] 租期提醒　{item['message']}", file=sys.stderr)
         for warning in ("audit_warning", "state_warning"):
             if r.get(warning):
                 print(f"[labmon] {r[warning]}", file=sys.stderr)

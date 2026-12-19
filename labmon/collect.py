@@ -41,6 +41,7 @@ from . import lease as LS
 from . import link as LK
 from . import pool as PO
 from . import projects as PJ
+from . import renew as R
 from . import store as DB
 from . import users as U
 from .caps import HostCaps, caps_of_entry, host_caps, supports
@@ -50,6 +51,8 @@ from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
 from .worker.measure import UNACCT_FIELDS
+from .worker.pure import override_hit
+from .worker.sched import dur_tier
 from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
@@ -718,6 +721,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | No
         if cfg["id"] in wake["projects"]:
             snap["alerts"].append(dict(alert(wake["key"], "agent", wake["msg"]), until=wake["until"]))
     _ephemeral_alerts(cfg, snap, raw_by_host, t)
+    _task_lease_alerts(cfg, snap, glob_snap, state, raw_by_host, t)
     _no_work(cfg, snap, glob_snap, quiet, t)
     state.pop("idle_regs", None)                     # #164 已改由 worker 自动休眠，删除旧 idle_regs: 状态字段
     _storage(cfg, snap, glob_snap, t)
@@ -3333,6 +3337,118 @@ def _cpu_room_text(where: str, rm: dict) -> str:
 NO_WORK_WAKE_S = 86400   # 项目跑空后这么久内给实验会话那条 no_work:（未挂 wait 且未领走时由 _wait_gone 升级提醒项目主人，#43/#1146）
 
 
+def _lease_estimate(j: dict, leases: Sequence[R.TaskLease | None], state: dict, prev: dict,
+                    t: float, host_t: float) -> tuple[dict | None, str]:
+    """推演和进度均已算完。进度必须是同次运行、同一段的两次真步进，重复采样不计数。"""
+    running = j["status"] == "running"
+    elapsed = j.get("elapsed_min") if running else None
+    src = j.get("dur_src") or ""
+    duration = j.get("dur_min")
+    history = src and dur_tier({"src": src, "min": duration}) >= 3 and (duration or 0) > (elapsed or 0)
+    if not history:
+        duration, src = j.get("est_min"), "清单估时"
+    if not running:
+        start = j.get("plan_start_ts")
+        eta = j.get("eta_ts") if start and (history or j.get("dur_src") == src) else None
+        return R.task_lease_risk(leases, t, duration, plan_start_ts=start, eta_ts=eta), src
+
+    key = f"{j['lane']}/{j['id']}"
+    seg = (state.get("segments") or {}).get(key) or {}
+    sample = seg.get("last_ts")
+    eta_src = j.get("eta_source") or ""
+    progress = (eta_by_progress(eta_src) and eta_src != "进度（停了一阵）") or eta_src == "进度（按历史校验）"
+    if (progress and seg.get("advanced") and sample and 0 <= host_t - sample < STALE_S
+            and len((state.get("progress") or {}).get(key) or []) >= 2 and (j.get("remaining_min") or 0) > 0):
+        risk = R.task_lease_risk(leases, t, j["elapsed_min"] + j["remaining_min"],
+                                 elapsed_min=elapsed, eta_ts=j["eta_ts"])
+        if not risk:
+            return None, eta_src
+        identity = [seg["run"], seg["k"], risk["kind"]]
+        old = prev.get(key) or {}
+        confirmed = (old.get("identity") == identity and FO._same_period(old.get("end"), risk["lease_end"])
+                     and (sample > old["sample"] or old["confirmed"]))
+        state.setdefault("lease_progress", {})[key] = dict(identity=identity, end=risk["lease_end"], sample=sample, confirmed=confirmed)
+        if confirmed:
+            return risk, eta_src
+        # 首次外推越线时，独立的同类或清单估时若已明确超限，仍立即提示。
+        if not duration or duration <= j["elapsed_min"]:
+            return None, eta_src
+    return R.task_lease_risk(leases, t, duration, elapsed_min=elapsed), src
+
+
+def _task_lease_alerts(cfg: dict, snap: dict, glob: dict, state: dict, probes: dict, t: float) -> None:
+    prev = state.pop("lease_progress", {})
+    windows = FO.task_lease_windows(glob, t)
+    if not windows:
+        return
+    hosts = {h["id"]: h for h in glob["hosts"]}
+    board_t = glob.get("generated") or t
+    clocks = {hid: t + host_skew(e, board_t) for hid, e in hosts.items()}
+    readers = {q["id"]: q.get("read_via") or q["host"] for q in cfg["queues"]}
+    lanes = {ln["id"]: ln for ln in snap["lanes"]}
+    scopes = {}
+    for lid, lane in lanes.items():
+        reader = readers.get(lid, lane["host"])
+        probe = probes.get(reader)
+        if (not probe or clocks.get(reader, t) - (probe.get("t") or t) >= STALE_S
+                or any(lane.get(k) for k in ("stale", "sync_cached", "returned", "missing", "done_lane"))
+                or (lane.get("paused") and lane.get("held") != "deadline")):
+            continue
+        scopes[lid] = F.queue_scope(lane)
+    paused = _project_pause(cfg["id"], glob)
+    if paused and paused.get("hosts") is None:
+        return
+    # 平台与容器上报的到期秒数可能略有偏差。同一期沿用首次提醒的键，文案仍按最新边界计算。
+    periods = state["lease_periods"] = {k: end for k, end in state.get("lease_periods", {}).items() if end > t}
+    groups: dict[tuple, list[tuple[str, str, dict, str]]] = {}
+    for j in snap["jobs"]:
+        if (j["lane"] not in scopes or j["status"] not in ("running", "queued") or not _is_real_job(j)
+                or j.get("verify") or j.get("suspended") or j.get("frozen")
+                or (j.get("phase") and not EP.is_running_phase(j["phase"]))):
+            continue
+        lane = lanes[j["lane"]]
+        seg = (state.get("segments") or {}).get(f"{j['lane']}/{j['id']}") if j["status"] == "running" else None
+        hid = j.get("host") or (seg or {}).get("host") or lane["host"]
+        host_t = clocks.get(hid, t)
+        overrides = ((hosts.get(hid) or {}).get("status") or {}).get("overrides") or ()
+        if (paused and hid in paused["hosts"]) or override_hit(
+                overrides, cfg["id"], host_t, kinds=("pause", "target_pause"), shared=lane.get("shared")):
+            continue
+        window = windows.get(hid)
+        if lane.get("shared") and j["status"] == "queued":
+            spans = lane.get("consumer_spans") or {}
+            ids = [h for h in lane["consumers"] if not (spans.get(h) or [None, None])[1]]
+            leases = R.task_candidates(ids, hosts, windows, j.get("gpu_n"))
+        else:
+            if not window or (j.get("start_ts") and j["start_ts"] < window.end - window.period - 60):
+                continue
+            leases = [window]
+        risk, source = _lease_estimate(j, leases, state, prev, t, host_t)
+        if not risk:
+            continue
+        kind = risk["kind"]
+        scope = scopes[j["lane"]]
+        period = "task"
+        if kind != "long":
+            slot = f"{scope}:{hid}:{j.get('gpu_n')}" if lane.get("shared") else scope
+            if not FO._same_period(periods.get(slot), risk["lease_end"]):
+                periods[slot] = risk["lease_end"]
+            period = str(round(periods[slot]))
+        key = f"task_lease:{scope}:{j['id']}:{kind}:{period}"
+        group = (j["lane"], kind, risk["running"], risk["cutoff_ts"], risk["limit_s"])
+        groups.setdefault(group, []).append((key, j["id"], risk, source))
+    for (lid, *_), rows in groups.items():
+        key, name, risk, source = rows[0]
+        page = f"{lanes[lid]['label']}　" + R.task_lease_message([r[1] for r in rows], risk)
+        detail = R.task_lease_detail(risk, source)
+        queue = lanes[lid].get("queue") or lid
+        msg = f"清单 {queue}　{page}" + (f"以 {name} 为例，" if len(rows) > 1 else "") + detail
+        item = alert(key, "both", msg, page)
+        if len(rows) > 1:
+            item["task_keys"] = [r[0] for r in rows]
+        snap["alerts"].append(item)
+
+
 def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> None:
     """推模式临时主机告警（#213、#561、#715）：
     - host_down:<主机>:<实例>（to=both）：运行中失联/被回收（取代旧 ephemeral_down）；
@@ -3724,6 +3840,13 @@ def _is_real_job(j: Mapping[str, Any]) -> bool:
     return bool(name) and not is_hold(str(name))
 
 
+def _project_pause(pid: str, glob: dict | None) -> dict | None:
+    for sp in ((glob or {}).get("sched") or {}).get("projects") or []:
+        if isinstance(sp, dict) and sp.get("id") == pid and isinstance(sp.get("paused"), dict):
+            return sp["paused"]
+    return None
+
+
 def _project_work_state(cfg: dict, snap: dict, glob_snap: dict | None, t: float) -> tuple[bool, bool]:
     """判定项目的真实活跃状态与全暂停状态，返回 (has_real_active, proj_paused)（#1146）：
     - has_real_active：存在非 hold 真实在跑任务，或非全局暂停时存在未暂停且含真实待办的车道/具名未拦等待项；
@@ -3744,12 +3867,8 @@ def _project_work_state(cfg: dict, snap: dict, glob_snap: dict | None, t: float)
     except ConfigError:
         pass
     if not global_paused:
-        for sp in ((glob_snap or {}).get("sched") or {}).get("projects") or []:
-            if isinstance(sp, dict) and sp.get("id") == pid:
-                ps = sp.get("paused")
-                if isinstance(ps, dict) and ps.get("hosts") is None:
-                    global_paused = True
-                    break
+        ps = _project_pause(pid, glob_snap)
+        global_paused = ps is not None and ps.get("hosts") is None
     if global_paused:
         return False, True
     if snap.get("no_work_since"):
@@ -3826,7 +3945,7 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
         if proj_paused and not is_nw:
             continue
         wkey = WT.alert_wait_key(a, snap, cycle_map)
-        if WT.alert_delivered(st, wkey, t):
+        if all(WT.alert_delivered(st, k, t) for k in a.get("task_keys") or [wkey]):
             continue
         if is_nw:
             prev_s = a.get("prev_no_work_since")

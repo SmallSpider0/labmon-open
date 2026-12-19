@@ -138,6 +138,11 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
         "leased_other": False, "pool_member": False, "colab_ephemeral": False, "colab_agent": False, "colab_pool": False,
     },
+    "task_lease": {
+        "scm_self": True, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
+        "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,
+        "leased_other": False, "pool_member": True, "colab_ephemeral": False, "colab_agent": False, "colab_pool": False,
+    },
     "lease_remind": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": False, "personal_agent_mac": False, "personal_agent_win": False,

@@ -474,6 +474,34 @@ class LockDeadAlertTest(MediumTest):
         }}]}
         return self._cfg([h_pool, h1], [q_pool], pid=pid), probes, glob_up
 
+    def test_task_lease_whole_pool_and_execution_host(self):
+        t = time.time()
+        cfg, probes, glob = self._shared_setup(t)
+        raw = probes["h1"][0]["queues"]["l_pool"]
+        raw["jobs"][0]["est_min"] = 120
+        h1 = glob["hosts"][0]
+        h1.update(platform_kind="scm", lease_days=7, lease_end=t + 3600)
+        h2 = dict(h1, id="h2", lease_end=t + 86400)
+        glob["hosts"].append(h2)
+
+        def risks():
+            snap = C.build(cfg, probes, self.d / "shared", {"ok": True}, glob, t=t)
+            return [a for a in snap["alerts"] if a["key"].startswith("task_lease:")]
+
+        self.assertFalse(risks())
+        h2["lease_end"] = t + 5400
+        queued = risks()[0]
+        self.assertIn(":j1:late:", queued["key"])
+        self.assertIn("候选机最晚", queued["page"])
+        h2["platform_kind"] = "none"
+        self.assertFalse(risks())
+        self.enterContext(mock.patch.object(C.PO, "claim_view", return_value={"live": {"h1", "h2"}, "returned": set()}))
+        raw["current"] = [dict(name="j1", alive=True, t0=t - 60, host="h1")]
+        self.assertIn("在跑", risks()[0]["page"])
+        raw["current"][0]["host"] = "h2"
+        self.assertFalse(risks())
+
+
     def test_lock_dead_wording_no_pid_none(self):
         """#1265：lock_dead 文案绝不输出 PID None，且区分共享队列、worker 托管与传统 gpu_queue.sh 锁进程。"""
         t0 = 1_796_000_000.0
