@@ -13,6 +13,28 @@ import posixpath
 import re
 import time
 
+COLD_BUCKET = 3  # 分龄中超过 90 天的首档
+PUBLIC_RES_DIRS = ("envs", "datasets", "weights")
+
+
+def public_refs(job, root=""):
+    """仅保留显式公共路径的前两段。命令与依赖原文不写入用量历史。"""
+    prefixes = [r"\$LABMON_(?:PUBLIC|SHARED)", r"\$\{LABMON_(?:PUBLIC|SHARED)\}"]
+    if root and root.rstrip("/"):
+        prefixes.append(re.escape(root.rstrip("/")))
+    pat = re.compile(r"(?:^|[\s=,:\"'(<])(?:(?:" + "|".join(prefixes) + r")/)?("
+                     + "|".join(PUBLIC_RES_DIRS) + r")/([^/\s,;\"'|&<>)]{1,255})(?=$|[/\s,;\"'|&<>)])")
+    refs = set()
+    for key in ("cmd", "line", "needs", "public", "public_refs"):
+        value = job.get(key)
+        for item in value if isinstance(value, (list, tuple)) else [value]:
+            if isinstance(item, str):
+                for cat, name in pat.findall(item):
+                    if name not in (".", "..") and "\\" not in name:
+                        refs.add(cat + "/" + name)
+    return sorted(refs)[:64]
+
+
 # ---------- 共用常量 ----------
 GIB = 2 ** 30                  # 容量单位（字节 → GiB）
 DUR_MARGIN = 1.2         # 回填与截止前（续租、约定归还）的准入：预计时长再乘这么多（估时偏一点是常事，跑不完这一格就白跑）；截止另与同类最长的一次取大（with_cut）

@@ -797,5 +797,143 @@ class MemberSharedProjectStorageTest(_DiskFixture, MediumTest):
             self.assertEqual((st["roots"], round(st["b"] / GIB)), ([root], want_gb), pid)
 
 
+class StorageTreeTest(_DiskFixture, SmallTest):
+    def test_scan_calls_and_children(self):
+        import os
+        from labmon.worker import disk as worker
+        base = self.td / "projects"
+        folder = base / "aurora"
+        folder.mkdir(parents=True)
+        f = folder / "train"
+        f.write_bytes(b"x" * 1024)
+        os.utime(f, (1, 1))
+        for i in range(35):
+            (base / str(i)).mkdir()
+        scan, stats = os.scandir, os.stat
+        calls = []
+
+        class Entry:
+            def __init__(self, item):
+                self.path, self.name, self.item = item.path, item.name, item
+
+            def stat(self, **kw):
+                calls.append("stat")
+                return self.item.stat(**kw)
+
+        def listing(path):
+            calls.append("list")
+            return [Entry(e) for e in scan(path)]
+
+        def run():
+            calls.clear()
+            with mock.patch.object(os, "scandir", listing), mock.patch.object(os, "stat", wraps=stats) as other:
+                result = worker.scan_unit(str(base), 1800000000, lambda: None)
+            return result, (calls.count("list"), calls.count("stat"), other.call_count)
+
+        result, count = run()
+        base = base.rename(self.td / "misc")
+        plain, baseline = run()
+        self.assertEqual(count, baseline)
+        self.assertEqual(count[:2], (37, 37))
+        self.assertEqual(result["b"], plain["b"])
+        self.assertEqual((len(result["children"]), result["omitted"]), (32, 4))
+        item = next(c for c in result["children"] if c["name"] == "aurora")
+        self.assertEqual((item["n"], item["m"], item["cold"], item["is_dir"]), (1, 1, sum(result["age"][3:]), True))
+
+    def test_tree_counts_and_growth(self):
+        now = 1800000000
+        units = [{"u": "mira/projects/aurora/.", "b": 3, "t": now},
+                 {"u": "mira/projects/aurora/runs", "b": 7, "top": [["out", 6, now]], "t": now}]
+        d = {"domain_id": "bay", "owners": [{"name": "mira", "person": True, "dirs": ["mira"], "units": units}]}
+        tree = DK.storage_tree(d, now)
+        by = {n["name"]: n for n in tree["nodes"].values()}
+        for name in ("全盘", "mira", "projects", "aurora"):
+            self.assertEqual(by[name]["b"], 10)
+            self.assertIsNone(by[name]["d7"])
+        self.assertEqual(by["本层文件"]["b"], 3)
+        self.assertEqual(by["其余占用"]["b"], 1)
+        units[:] = [{"u": "mira/projects", "b": 12, "t": now, "history_since": now - 86400, "d24": 5, "d7": 5,
+                     "children": [dict(name="aurora", b=10, n=2, m=now, cold=3, is_dir=True)], "omitted": 1}]
+        by = {n["name"]: n for n in DK.storage_tree(d, now)["nodes"].values()}
+        self.assertEqual((by["全盘"]["b"], by["全盘"]["d24"], by["全盘"]["d7"]), (12, 5, None))
+        self.assertEqual((by["aurora"]["cold"], by["aurora"]["n"]), (3, 2))
+        self.assertIsNone(by["aurora"]["d24"])
+        self.assertEqual((by["其余占用"]["b"], by["projects"]["coverage"]), (2, "partial"))
+
+    def test_domains_with_identical_mounts(self):
+        from labmon import overview as ov, state
+        self.hf.write_text('[storage.bay]\nroot="/vol"\n[storage.cove]\nroot="/vol"\n' +
+                           ''.join(f'[[hosts]]\nid="{hid}"\nssh="{hid}"\nstorage="{key}"\n'
+                                   for hid, key in (("oak", "bay"), ("elm", "bay"), ("ash", "cove"))))
+        now = 1800000000
+        def entry(h, size, when):
+            status = {"t": when, "info": {"disk": [{"total": 300, "free": 100, "path": "/vol"}]}}
+            ix = {"root": "/vol", "host": h["id"], "t": when, "units": {"/vol/mira/projects": _unit(size, when)}}
+            raw = (ov.SEP + "\n").join([json.dumps(status), "", "", "", "", "", f"{when}\n{json.dumps(ix)}"])
+            return ov._host_entry(h, raw, None, False, None, state.state_dir(), when)
+        a, b, c = CF.active_hosts()
+        entry(a, 1, now - 86400)
+        entry(c, 90, now - 86400)
+        DK.set_limit("mira", 80, domain_id="cove")
+        hosts = [entry(c, 91, now), entry(b, 2, now), entry(a, 2, now)]
+        disk, _ = DK.update(hosts, now)
+        self.assertEqual([d["domain_id"] for d in disk["domains"]], ["bay", "cove"])
+        for d, total, over in zip(DK.shared_views(disk), (2, 91), (False, True)):
+            self.assertEqual((d["owners"][0]["b"], d["d24"]), (total * GIB, GIB))
+            self.assertEqual(d["owners"][0]["over"], over)
+            self.assertFalse(any(r["key"].startswith("burst:") for r in d["alerts"]))
+        self.assertEqual(DK.seen("bay"), now)
+        self.assertEqual(DK.seen("cove"), now)
+        self.hf.write_text(self.hf.read_text().replace('[storage.cove]', '[storage.cove]\nworker_home="/vol/envs"'))
+        self.assertIn("envs", DK._worker_home_dirs("/vol", domain_id="cove"))
+        self.assertNotIn("envs", DK._worker_home_dirs("/vol", domain_id="bay"))
+
+    def test_legacy_history_and_config_reorder(self):
+        now = 1800000000
+        ix = dict(root="/vol", host="oak", t=now-86400, units={"/vol/mira/projects": _unit(2, now-86400)},
+                  df=dict(total=100 * GIB, used=2 * GIB, free=98 * GIB, t=now))
+        DK.absorb("1\n" + json.dumps(ix), now-86400)
+        DK.set_limit("mira", 1)
+        domains = '[storage.bay]\nroot="/vol"\n[storage.cove]\nroot="/vol"\n'
+        a = '[[hosts]]\nid="oak"\nssh="oak"\nstorage="bay"\n'
+        b = '[[hosts]]\nid="elm"\nssh="elm"\nstorage="cove"\n'
+        self.hf.write_text(domains + b + a)
+        ix.update(t=now, units={"/vol/mira/projects": _unit(3, now)})
+        DK.absorb("2\n" + json.dumps(ix), now, "bay")
+        self.hf.write_text(domains + a + b)
+        d = DK.view(CF.active_hosts(), now)
+        self.assertEqual((d["domain_id"], d["d24"]), ("bay", GIB))
+        self.assertEqual(DK.settings(domain_id="bay")["limits"], {"mira": 1})
+        self.assertEqual(DK.settings(domain_id="cove")["limits"], {})
+
+    def test_pending_and_stale(self):
+        now = 1800000000
+        unit = dict(u="weights/halo-7b-v1", b=None)
+        d = {"owners": [dict(name=DK.PUBLIC, public=True, units=[unit])], "sampled_at": now}
+        def resource(when):
+            return DK.storage_tree(d, when)["resources"][0]
+        self.assertEqual(resource(now)["coverage"], "pending")
+        unit.update(b=2, t=now, history_since=now-86000, d24=1)
+        self.assertIsNone(resource(now+864)["d24"])
+        self.assertEqual(resource(now+8*86400)["coverage"], "stale")
+
+    def test_work_disk_public_summary(self):
+        from labmon.worker import disk as worker
+        from tests import fixtures
+        self.hf.write_text('[[hosts]]\nid="oak"\nssh="oak"\nstandalone=true\ndata_root="/vol"\nworker_home="/vol/envs"\n')
+        wd = worker.WorkDisk("oak", "/vol")
+        wd.ix = {"t": 100, "units": {"/vol/" + u: _unit(1, 100)
+                                    for u in ("envs/private", "datasets/orbit-v1", "archive/old", "weights/halo-7b-v1")}}
+        with mock.patch.object(worker.os, "scandir", side_effect=AssertionError):
+            work, _ = wd.summary()
+        cfg = CF.active_hosts()[0]
+        h = fixtures.host_entry(cfg, {"storage": {"work": work}})
+        disk, _ = DK.update([h], 100)
+        self.assertEqual(disk["domains"][0]["domain_id"], "local:oak")
+        d = DK.local_view(disk["domains"][0], h, cfg, set())
+        paths = {r["relative_path"] for r in DK.storage_tree(d, 100)["resources"]}
+        self.assertEqual(paths, {"datasets/orbit-v1", "weights/halo-7b-v1"})
+
+
 if __name__ == "__main__":
     unittest.main()

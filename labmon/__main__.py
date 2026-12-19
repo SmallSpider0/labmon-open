@@ -12,6 +12,7 @@
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
     labmon collect -c monitor.toml                          让看板立即采集这个项目一次，打出结果与链接
     labmon status  [项目 id] [-c monitor.toml] [--json]     项目现状（各主机与卡、车道、运行中、排队的预计开始、失败、计划项、告警；只读）
+    labmon disk public [--domain 域] [--category datasets|weights|envs] [--json] 查询公共资源
     labmon disk    [项目 id | --me] [-c monitor.toml] [--json] 磁盘用量：查项目存储，或 --me（及无 monitor.toml 时）查本人共享盘汇总与总盘余量（只读）
     labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   项目的记录（拉起、掉线、续租、失败、临时指令……；只读）
     labmon check   -c monitor.toml [--probe]                 看板校验配置并输出紧凑摘要（--probe 打印完整探针规格 JSON）；末尾列出同步状态与待拉回消息
@@ -1405,6 +1406,17 @@ def cmd_read(argv: list[str]) -> int:
     看板排好版、这里原样打出；--json 打原始数据。项目缺省取 -c 的 monitor.toml（缺省当前目录的）。
     labmon disk 另支持 --me（以及未传项目 id 且当前目录无 monitor.toml 时自动回退）经 GET /api/disk 查本人共享盘汇总（#211）。"""
     what = argv[0]
+    if argv[:2] == ["disk", "public"]:
+        from .storage import PUBLIC_RES_DIRS
+        ap = argparse.ArgumentParser(prog="labmon disk public", description="查询可见存储域的公共资源与待清理标记")
+        ap.add_argument("--domain", help="存储域 ID")
+        ap.add_argument("--category", choices=PUBLIC_RES_DIRS, help="资源类型")
+        ap.add_argument("--offset", type=int, help="跳过的条数")
+        ap.add_argument("--limit", type=int, help="每页条数（1–100）")
+        ap.add_argument("--json", action="store_true", help="输出结构化数据")
+        a = ap.parse_args(argv[2:])
+        query = urlencode({k: v for k, v in vars(a).items() if k != "json" and v is not None})
+        return client.run("GET", "/api/disk/public" + ("?" + query if query else ""), ap=ap, timeout=60, as_json=a.json)
     ap = argparse.ArgumentParser(prog=f"labmon {what}", description=READS[what])
     ap.add_argument("project", nargs="?", help="项目 id（缺省取 -c 那份 monitor.toml 的 id）")
     ap.add_argument("-c", "--config", default=None, help="项目目录里的配置文件（缺省 monitor.toml）")

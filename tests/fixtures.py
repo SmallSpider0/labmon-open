@@ -552,7 +552,7 @@ def memory_get(path, token):
     return memory_request(path, token)
 
 
-def memory_request(path, token, *, body=None):
+def memory_request(path, token, *, body=None, etag=None):
     """内存流走真实 GET / POST 路由与响应头，不监听端口。"""
     import io
     from http.client import HTTPMessage, parse_headers
@@ -567,6 +567,8 @@ def memory_request(path, token, *, body=None):
     req.headers = HTTPMessage()
     req.headers["Host"] = "localhost"
     req.headers["Authorization"] = "Bearer " + token
+    if etag:
+        req.headers["If-None-Match"] = etag
     req.requestline = f"{req.command} {path} HTTP/1.1"
     req.wfile = io.BytesIO()
     if body is None:

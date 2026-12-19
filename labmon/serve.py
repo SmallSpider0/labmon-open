@@ -294,6 +294,12 @@ def _pack_response(raw: bytes, *, etag_base: str | None = None) -> _Packed:
     return raw, None, etag_raw, None
 
 
+def _storage_response(who: U.Ident, raw: bytes) -> _Packed:
+    """内容未变但查看者、归属或权限代次变化时，旧 ETag 同样失效。"""
+    scope = repr((who.name, who.role, _perm_sig(who=who, for_etag=True))).encode()
+    return _pack_response(raw, etag_base=hashlib.sha256(scope + raw).hexdigest()[:24])
+
+
 def _packed_raw(packed: _Packed) -> bytes:
     """唯一解包辅助（#530）：小响应直接返回 raw，大响应按需解压 gz，供非 gzip 客户端 200 及未命中 HTML 缓存拼页使用。"""
     raw, gz = packed[0], packed[1]
@@ -343,12 +349,13 @@ def _clear_disk_view_caches() -> None:
         _HTML_CACHE.clear()
 
 
-def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None) -> tuple:
+def _perm_sig(hf: Path | None = None, *, who: U.Ident | None = None, for_etag: bool = False) -> tuple:
     """所有影响身份、角色与主机/项目/共享盘可见边界的状态签名（唯一实现，#968）。"""
     hfile = hosts_file() if hf is None else hf
     return (
         file_sig(hfile),
-        file_sig(U.path()),
+        # 鉴权续期也写账号库。服务端仍按文件复核，ETag 只绑定查看者、角色与实际投影及配置。
+        None if for_etag else file_sig(U.path()),
         file_sig(PJ._file()),
         PJ.registry_sig(),
         DK.owners_sig(),
@@ -411,7 +418,7 @@ def _overview_packed_with_ident(who: U.Ident, *, need: _Scope = "read", admin: b
 
     def _build(u: U.Ident) -> _Packed:
         raw = json.dumps(U.view(u, live_snapshot(), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return _pack_response(raw)
+        return _storage_response(u, raw)
 
     return _ver_cache_load(_OVERVIEW_CACHE, _OVERVIEW_CACHE_MAX, who, _parts, _build, need=need, admin=admin)
 
@@ -2910,19 +2917,52 @@ class Handler(BaseHTTPRequestHandler):
     def _get_api_disk(self, who: U.Ident, path: str) -> None:
         return self._json(200, A.my_disk(who, snapshot()))
 
+    def _get_disk_query(self, who: U.Ident, path: str) -> None:
+        query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        public = path == "/api/disk/public"
+
+        def parts(u: U.Ident) -> tuple[tuple, tuple]:
+            key, ver = _vis_cache_parts(u)
+            return (*key, path, tuple(sorted(query.items()))), (*ver, file_sig(DK._f("cleanup.json")), int(_now()))
+
+        def build(u: U.Ident) -> _Packed:
+            data = A.disk_query(u, snapshot(), query, public=public)
+            return _storage_response(u, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
+
+        try:
+            packed, _ = _ver_cache_load(_DISK_DETAIL_CACHE, _DISK_DETAIL_CACHE_MAX, who, parts, build, need="read")
+        except (ConfigError, OSError, ValueError):
+            return self._json(503, {"error": "存储数据暂不可用"})
+        if packed is None:
+            return self._json(503, {"error": "存储数据暂不可用"})
+        return self._send_packed(packed, "application/json")
+
+    def _api_disk_cleanup(self, act: str, body: dict, who: U.Ident) -> None:
+        try:
+            result = DK.mark_cleanup(who, body)
+        except ConfigError:
+            return self._json(409, {"error": "请在主节点核对存储配置后重试"})
+        except ValueError:
+            return self._json(400, {"error": "请检查资源、原因和缓冲天数（7–30 天）"})
+        return self._json(200, result)
+
     def _get_disk_detail(self, who: U.Ident, path: str) -> None:
         f = state_dir() / "snapshot.json"
         r = self._matched_route
+        domain = parse_qs(urlsplit(self.path).query).get("domain", [None])[0]
 
         def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
             snap_sig = file_sig(f)
-            return None if snap_sig is None else _vis_cache_parts(u, snap_sig)
+            if snap_sig is None:
+                return None
+            key, ver = _vis_cache_parts(u, snap_sig)
+            return (*key, domain), ver
 
         def _build(u: U.Ident) -> _Packed:
             snap = snapshot()
-            data = {"disk": U.view_disk(u, snap, lite=False), "generated": (snap or {}).get("generated")}
+            data = {"disk": U.view_disk(u, snap, lite=False, domain=domain), "generated": (snap or {}).get("generated")}
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            return _pack_response(raw)
+            return _storage_response(u, raw)
 
         packed, _ = _ver_cache_load(
             _DISK_DETAIL_CACHE, _DISK_DETAIL_CACHE_MAX, who, _parts, _build,
@@ -4891,9 +4931,9 @@ class Handler(BaseHTTPRequestHandler):
             elif act == "disk":                            # 共享盘：一级目录归给谁、某人的提醒线
                 try:
                     if "dir" in body:
-                        DK.set_owner(str(body["dir"]), body.get("owner"))
+                        DK.set_owner(str(body["dir"]), body.get("owner"), domain_id=body.get("domain"))
                     else:
-                        DK.set_limit(str(body.get("name") or ""), body.get("limit"))
+                        DK.set_limit(str(body.get("name") or ""), body.get("limit"), domain_id=body.get("domain"))
                     _clear_disk_view_caches()
                 except ValueError as x:
                     return self._json(409, {"error": str(x)})
@@ -5469,7 +5509,7 @@ HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                
 POOL_SERIES_PATH = re.compile(r"/api/pool/([^/]+)/series\.json")                # 算力池 24h/7d 历史曲线与成员用量按需只读接口（#1153）：GET，复用 pool.user_pools 权限隔离与脱敏
 POOL_QUEUE_PATH = re.compile(r"/api/pool/([^/]+)/queue\.json")                  # 算力池等待表分页按需只读接口（#1253）：GET，复用 pool.user_pools 与 users._waiting_rows 权限脱敏
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
-CLI_READS = re.compile(r"/api/(hosts|projects|disk|account/google-email|colab/invitations|colab/drive-oauth-client|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
+CLI_READS = re.compile(r"/api/(hosts|projects|disk|disk/public|account/google-email|colab/invitations|colab/drive-oauth-client|colab/pools(?:/colab:[^/]+(?:/members)?)?|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
 STANDBY_OK = re.compile(r"/api/(login|setup|logout|password|tokens/add|revoke|users/.*|admin/deploy)")
 
 
@@ -5656,6 +5696,8 @@ ROUTES = [
     _R("GET", r"/api/projects", "read", handler="_get_api_projects"),
     _R("GET", r"/api/hosts", "read", handler="_get_api_hosts"),                                  # 普通用户只列这人能用的（Handler._get_api_hosts）
     _R("POST", r"/api/fleet/manage", "project", own="fleet_manage", handler="_api_fleet_manage"),   # 组员服务器一键切换接入调度 / 仅监控（#224）
+    _R("GET", r"/api/disk/(public|tree)", "read", handler="_get_disk_query"),
+    _R("POST", r"/api/disk/cleanup", "admin", admin=True, handler="_api_disk_cleanup"),
     _R("GET", r"/api/disk", "read", handler="_get_api_disk"),                                   # 本人共享盘用量汇总与总盘余量（#211，api.my_disk）
     _R("GET", r"/api/disk/detail\.json", "read", handler="_get_disk_detail"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
     _R("GET", r"/api/overview/occ\.json", "read", handler="_get_overview_occ"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）

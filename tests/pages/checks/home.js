@@ -402,7 +402,9 @@ module.exports = function register(ctx) {
   // #604：翻得深时每轮刷新不重拼整张表。DOM 桩里没有真 DOM：给 #lglist 一个只认按天块的假容器，morphHtml、template 换成计数的，看 logSync 动了哪些块
   t("overview", "记录页：来了新的一轮只动最前那天，加载更早只接末尾，别的刷新不动列表（#604）", () => {
     const L = ovCtx(clone(OV), RR, "#/log");
-    const row = (k, msg) => ({t: NOW - 120 - k * 400, kind: "queue", msg: msg || `第 ${k} 条`, host: k % 3 ? "srv-a" : "srv-b"});
+    // 首条与新增的三条须在同一天，避免午夜运行时跨天。
+    const noon = new Date(NOW * 1000).setHours(12, 0, 0, 0) / 1000;
+    const row = (k, msg) => ({t: noon - 120 - k * 400, kind: "queue", msg: msg || `第 ${k} 条`, host: k % 3 ? "srv-a" : "srv-b"});
     const rows = Array.from({length: 1000}, (_, k) => row(k)), days = rs => new Set(rs.map(e => new Date(e.t * 1000).toDateString())).size;
     const W = {morph: [], mk: 0, rm: 0, ins: 0, inner: 0}, reset = () => Object.assign(W, {morph: [], mk: 0, rm: 0, ins: 0, inner: 0});
     class Blk {

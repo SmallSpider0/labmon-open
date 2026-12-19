@@ -636,6 +636,9 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 | `POST /project/compute {"project", "compute": null \| [主机或 pool:<id>, …]}` | `{"msg", "compute"}`：设置项目级可用算力范围（`null` 为不限；列表仅允许静态自用/外部主机 ID 与共有算力池逻辑引用 `pool:<id>`，借用机由 `borrow_for` 自动派生不入库），写 `projects/<id>/meta.json`、记 `config` 审计并经 `records.tell(project, "compute", …)` 通知实验会话（`projects.set_compute`，仅主服务可写） |
 | `POST /api/fleet/manage {"id", "on"}` | `{"id", "on", "msg", "manage"}`：将已开账号的组员名下服务器切为「接入本人调度」（`on=true`，删 `manage` 键并清 `relaunch` 冷却，由主服务后台按共享盘已部署代码自动拉起）或「仅监控」（`on=false`，先停 worker 并记 `auto:monitor` 标记再写 `manage = false`，不杀在跑任务）；严格与 worker 代码部署分离（绝不推送或替换 worker 代码）；已在 `[[hosts]]` 配置、关机、借用中或未开账号回 409（`fleet.set_member_manage`） |
 
+| `GET /api/disk/public` | 查询可见域的公共资源，响应沿用命令行信封，详见[存储查询](#存储查询) |
+| `GET /api/disk/tree` | 只读查询当前节点和一页直接子项 |
+| `POST /api/disk/cleanup` | 主节点管理员标记待清理或撤销，只写标记 |
 | `GET /api/disk` | `{"rc", "out", "err", "data"}`：`out` 是排好的总盘概况与本人共享盘用量，`data` 是 `disk.person_storage` 的脱敏结果（`api.my_disk`） |
 | `GET /api/projects` | `{"rc", "out", "err", "data"}`，`data` 为按 ID 排序的 `{id, title, owner, state}` 数组，无项目时为 `[]`。普通用户仅见本人项目，管理员另见无主项目（`owner: null`）。按登记列出，状态取归档标记或最近一次总览摘要（在跑、等待、空闲、待采集）。备用返回 409 供客户端切换。 |
 | `GET /api/project/<id>/status` | `{"rc", "out", "err", "data"}`：`out` 是排好的项目现状（共享池与跨机收尾在跑行同时标注实际物理宿主机 id 与实时 `CPU x.x 核`，已移除孤儿池伪主机明确标注仅余在跑/残留队列收尾，不改动快照契约），`data` 是项目快照原样（[schema.md](schema.md)；还没采集过为 null）（`api.status`） |
@@ -660,6 +663,7 @@ labmon status  [项目 id] [--json]      # 项目现状：各主机（卡的利�
                                        # 临时实例的运行中/失败/已完成任务附产物落盘位置提示（ephemeral.artifact_vol：Google Drive 释放后保留 vs 容器本地盘销毁即丢失）
                                        # 按速率逐批（先用最早的一批、到期作废的不算）约还能撑多久与最近一批何时到期、本项目排队的 Colab 任务约要多花多少 CU（按整台计费：每台取推演里排队的最晚结束减
                                        # 在跑的最晚结束，乘所在实例或同规格最近 30 天观测到的 CU/hr，并行几路不重复计；推演不出的列名字）、过时提示、撑不到在跑任务结束的提示、Drive 额度（用量 ≥ 90% 时提示回收站占多少）
+labmon disk public [--domain bay] [--category datasets] [--limit 50] [--offset 0] [--json]
 labmon disk    [项目 id | --me] [--json]   # 传项目或目录内有 monitor.toml 时查该项目共享盘与本地盘用量；加 --me 或目录无 monitor.toml 时走 GET /api/disk 查本人共享盘与总盘概况
 labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # 项目所用主机上与本项目有关的记录（拉起、掉线、续租、失败、临时指令……）
 ```
@@ -669,6 +673,17 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 - `labmon status` 和 `labmon host list` 共用租期说明。SCM 常驻机显示「租期到 MM-DD HH:MM（续租重启容器，非收回）」，表示平台周期续租时会重置容器本地盘，保留共享盘。外租机显示「外租到期 MM-DD HH:MM」，需到外平台续租。借用机单列「主机租期到」和已约定的归还时间。未登记租期或已归还时不显示租期，`status --json` 中的 `lease_end` 仍为 Unix 秒。
 - `disk` 与项目页「本项目占用」同一份数据（项目快照的 `storage`：项目根下的一级目录、删掉的目录、近来结束的任务写了多少；同一组扫描量得的几个任务合成一条，与 `bigwrite:` 告警同一句 `collect.write_text`）；别人的、组里的明细只给管理员。
 - `records` 的“与本项目有关”与项目页时间线的事件同一规则（`records.project_mine`）：去掉同机别的项目的作废、被挤掉与对它的暂停、优先，加上对本项目下的项目级暂停与优先。普通用户再按 `users.visible` 筛。
+
+### 存储查询
+
+`/overview.json` 与 `/api/disk/detail.json` 的 `disk` 沿用默认共享盘字段，`disk.domains[]` 列出可见盘的 `domain_id`、`kind`、`df`、`at` 和 `pending`。命名域以配置 ID 标识，旧共享盘为 `@shared`，采样过的独立机工作盘为 `local:<主机>`。同一域只算一份，不跨盘相加。详情可用 `?domain=bay` 选共享盘。管理员通过原 `POST /fleet/op/disk` 设置归属或提醒线时，可在请求体中指定 `domain`。
+
+两个查询接口都需要 `read`。支持 `domain`、`q`、`sort=name|size|modified`、`offset`（从 0 开始）和 `limit`（默认 50，最多 100）。先按当前账号和域裁剪，再搜索、排序和分页。结果含 `total`、`offset`、`remaining_count`。越权和不存在的域或节点都返回 404。可带 `If-None-Match`，权限或归属变动后重新获取。
+
+- `GET /api/disk/tree?domain=bay` 默认从首个可见域根节点开始。将返回的 `children[].node_id` 作为 `node_id` 下钻，节点只能在原域使用。响应含 `domain_id`、`node` 和 `children`。节点有 `name/kind/b/n/m/t/cold/d24/d7/pending/has_children/coverage`。容量和增量为字节，`m` 是内容最后修改时间，`t` 是最早一次组成扫描的时间，均为 Unix 秒。`coverage` 为 `complete`、`partial`、`pending` 或 `stale`。统计不足返回 `null`。仅有子项摘要时不推断增长。按授权可见范围汇总，盘容量另看 `df`。
+- `GET /api/disk/public?domain=bay&category=datasets` 返回 `{rc,out,err,data}`，命令行 `--json` 输出 `data`。省略域查全部可见盘，`category` 可选 `datasets`、`weights`、`envs`。`resources[]` 含节点统计、`domain_id`、`category`、`relative_path`、`path`（如 `$LABMON_PUBLIC/datasets/orbit-v1`）和 `cleanup`。执行时须选该域为主域的主机。上游摘要截断时 `partial=true`，搜索也只覆盖已采集项。
+- 每项附 `active_refs`、`recent_refs`（含活跃）、`last_ref_at`、`ref_projects`、`ref_users`（按当前登记主人，各最多 32 项）与 `coverage_note`。同一任务多次提到同一资源只计一次。近 90 天仅覆盖已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。旧任务可能缺少记录。普通成员只看本人项目的线索。冷数据表示 90 天未改，不能据此判断读取情况。
+- `POST /api/disk/cleanup` 需要管理员身份和 `admin` 权限。示例请求为 `{"action":"mark","domain":"bay","relative_path":"datasets/orbit-v1","reason":"已有新版本","retain_days":14}`。可选 `replacement` 填同域资源相对路径。缓冲期默认 14 天，允许 7–30 整天。用 `action=cancel` 和原域、原相对路径撤销。未标记时 `cleanup=null`，标记后含 `marked_at/retain_until/retain_days/marked_by/reason/replacement`，查询另给 `remaining_days`。到期保留标记，资源仍可读，看板不删除文件。
 
 ### `labmon wait` 的长轮询
 

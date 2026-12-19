@@ -39,6 +39,7 @@ from typing import Any, Iterable, Mapping, cast
 
 from . import caps as CP
 from . import disk as DK
+from . import storage
 from . import lease as LS
 from . import projects as PJ
 from . import store as DB
@@ -3212,6 +3213,8 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     raw_done = [r for r in (h.get("done") or []) if isinstance(r, dict)]
 
     nst = {k: v for k, v in st.items() if k in _STATUS_KEYS} if isinstance(st, dict) else {}
+    if show_others and (work := (nst.get("storage") or {}).get("work")) and "public_units" in work:
+        nst["storage"] = {**nst["storage"], "work": {k: v for k, v in work.items() if k != "public_units"}}
     if isinstance(st, dict) and "crash_hold" in st:
         nst["crash_hold"] = [r for r in st["crash_hold"] if r["project"] in own_set
                              or (show_others and r["project"] not in (exclude_projs or ()))]
@@ -4003,7 +4006,97 @@ def _storage_hosts(who: Ident, acc: Access, pools: dict | None = None) -> set[st
     return (usable & acc.hosts) - acc.hidden
 
 
+def _domain_sources(who: Ident, snap: dict, acc: Access | None) -> list[dict]:
+    """仅当前配置授权的主挂载、附加挂载与独立机，旧车道不能恢复已撤权限。"""
+    dk = snap.get("disk") or {}
+    if not dk.get("domains") and dk.get("domain_id") in (None, DK.LEGACY_DOMAIN):
+        return [dk] if dk else []
+    configured = {h["id"]: h for h in active_hosts()}
+    if who.role == "admin":
+        usable = {hid for hid, h in configured.items() if not is_other_private_host(h, who)}
+    else:
+        usable = _storage_hosts(who, acc or access(who, snap))
+    allowed = set()
+    for hid in usable:
+        h = configured.get(hid)
+        if not h:
+            continue
+        if CP.host_caps(h).home[0] == "shared":
+            allowed.add(storage.storage_domain_id(h))
+            allowed.update(h.get("read_storage") or ())
+        elif CP.host_caps(h).home[0] == "local":
+            allowed.add("local:" + hid)
+    shared = [d for d in DK.shared_views(dk) if d.get("domain_id") in allowed or d.get("domain_id") == DK.LEGACY_DOMAIN]
+    local = [d for d in dk.get("domains", ()) if d.get("kind") == "local" and d.get("domain_id") in allowed
+             and d.get("domain_id") == "local:" + str(d.get("host"))]
+    return shared + local
+
+
+def personal_disk(who: Ident, snap: dict) -> dict | None:
+    """旧命令只展示第一块获准的共享盘。管理员同样只投影本人。"""
+    base = next((d for d in _domain_sources(who, snap, None) if d.get("kind") != "local"), None)
+    return DK.person_storage(person_of(who.name)[0], {**snap, "disk": base}, user=who.name) if base else None
+
+
 def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Access | None = None,
+               person: str | None = None, lite: bool = False, domain: str | None = None) -> dict | None:
+    dk = (snap or {}).get("disk")
+    if not snap or not isinstance(dk, dict) or not dk.get("domains") and not dk.get("domain_id"):
+        if domain and (domain != DK.LEGACY_DOMAIN or not dk):
+            raise Denied(404, "存储项不可见或不存在")
+        return _view_one_disk(who, snap, own_projs, acc=acc, person=person, lite=lite)
+    domains = _domain_sources(who, snap, acc)
+    base = next((d for d in domains if d.get("kind") != "local" and (not domain or d.get("domain_id") == domain)), None)
+    if domain and not base:
+        raise Denied(404, "存储项不可见或不存在")
+    if not domains:
+        return None
+    out = _view_one_disk(who, {**snap, "disk": base}, own_projs, acc=acc, person=person, lite=lite) if base else {}
+    return {**(out or {}), "domains": [DK.domain_summary(d) for d in domains]}
+
+
+def storage_views(who: Ident, snap: dict, domain: str | None) -> list[dict]:
+    """先裁剪，再构树、检索、分页。内部标志只供查询和管理操作使用。"""
+    projects, _, _, acc, _ = _view_scope(who, snap)
+    person, _ = person_of(who.name)
+    hosts = {h["id"]: h for h in snap.get("hosts", ())}
+    configured = {h["id"]: h for h in active_hosts()}
+    views = []
+    for src in _domain_sources(who, snap, acc):
+        key = src.get("domain_id") or DK.LEGACY_DOMAIN
+        if domain and key != domain:
+            continue
+        full = who.role == "admin"
+        if src.get("kind") == "local":
+            hid = src["host"]
+            e, cfg = hosts.get(hid), configured.get(hid)
+            if not e or not cfg or is_other_private_host(e, who):
+                continue
+            full = full and can_manage_host(who, cfg)
+            d = DK.local_view(src, e, cfg, None if full else projects)
+        else:
+            d = _view_one_disk(who, {**snap, "disk": src}, projects, acc=acc, person=person)
+            if not d:
+                continue
+            wh = DK._worker_home_dirs(src.get("root"), list(hosts.values()), domain_id=key, snap_wh_dirs=src.get("worker_home_dirs"),
+                                      public_dirs=src.get("public_dirs"))
+            d["worker_home_dirs"] = sorted(wh)
+            d["owners_set"] = DK.settings(domain_id=key)["owners"]
+            if full:
+                accounts = _read()["users"]
+                d["owners"] = [dict(o, mine=not o.get("public") and o["name"] in accounts
+                                    and all(d["owners_set"].get(seg, o["name"]) == o["name"] for seg in o.get("dirs", ())))
+                               for o in d.get("owners", [])]
+            else:
+                d["owners"] = [dict(o, mine=not o.get("public")) for o in d.get("owners", [])]
+        d.update(domain_id=key, full=full, projects_visible=projects)
+        views.append(d)
+    if domain and not views:
+        raise Denied(404, "存储项不可见或不存在")
+    return views
+
+
+def _view_one_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Access | None = None,
                person: str | None = None, lite: bool = False) -> dict | None:
     """共享盘视图投影的唯一内部实现（#528、#938，view 与 view_disk 共用）：
     管理员保留完整共享盘（ours 按 own_projs 过滤）；普通用户经 disk.person_storage 仅留本人部分、只读脱敏公共资源分组与可见 scanner/ours；
@@ -4035,11 +4128,23 @@ def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Acces
                 d["by_person"] = totals
             if dk.get("scanner") in acc.hosts:
                 d["scanner"] = dk["scanner"]
-            if isinstance(dk.get("ours"), dict):
+            if isinstance(dk.get("ours"), dict) and "owners" in d:
+                # 旧项目登记不能在改归和快照刷新之间重新暴露目录。
+                allowed = acc.projects
+                if dk.get("domain_id") and dk.get("root"):
+                    # 未归属的旧项目以登记主人为准，显式改归实时生效。
+                    before = dk.get("owners_set") or {}
+                    current = DK.settings(domain_id=dk["domain_id"])["owners"]
+                    dirs = {seg for o in d.get("owners", []) if not o.get("public") for seg in o.get("dirs", [])}
+                    hidden = (set(before) | set(current)) - dirs
+                    allowed = {pid for pid, p in dk["ours"].get("projects", {}).items() if pid in acc.projects and
+                               not any(DK.shared_top_dir(r, dk["root"], allow_nested=True) in hidden for r in p.get("roots") or ())}
                 d["ours"] = {
-                    "dirs": [x for x in dk["ours"].get("dirs") or [] if x.get("p") in acc.projects],
-                    "projects": {k: v for k, v in (dk["ours"].get("projects") or {}).items() if k in acc.projects},
+                    "dirs": [x for x in dk["ours"].get("dirs") or [] if x.get("p") in allowed],
+                    "projects": {k: v for k, v in (dk["ours"].get("projects") or {}).items() if k in allowed},
                 }
+    if isinstance(d, dict):
+        d.pop("domains", None)
     if lite and isinstance(d, dict):
         has_hist = "hist" in d
         has_units = isinstance(d.get("owners"), list) and any(isinstance(o, dict) and "units" in o for o in d["owners"])
@@ -4055,16 +4160,16 @@ def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Acces
     return d
 
 
-def view_disk(who: Ident, snap: dict | None, acc: Access | None = None, *, lite: bool = False) -> dict | None:
+def view_disk(who: Ident, snap: dict | None, acc: Access | None = None, *, lite: bool = False, domain: str | None = None) -> dict | None:
     """共享盘视图的唯一公开投影（GET /api/disk/detail.json 与 users.view 共用，#528）。"""
     if not snap:
         return None
     if who.role == "admin":
-        d = _view_disk(who, snap, admin_projects(who), lite=lite)
+        d = _view_disk(who, snap, admin_projects(who), lite=lite, domain=domain)
     else:
         acc = acc or access(who, snap)
         person, _ = person_of(who.name)
-        d = _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite)
+        d = _view_disk(who, snap, acc.projects, acc=acc, person=person, lite=lite, domain=domain)
     if isinstance(d, dict) and isinstance(d.get("colors"), dict) and d["colors"]:
         pcols = _build_person_colors(snap, d["colors"].keys())
         if pcols:

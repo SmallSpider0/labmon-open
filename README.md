@@ -89,6 +89,7 @@ labmon worker status srv-a | fit srv-a 任务名… | fit srv-a ROOT JOBS --list
 labmon pool pause pool:lab --minutes 30 --allow proj-a --reason "腾空四卡"  # 内网管理员，省略 --allow 全拦，也可把池入口换成主机 ID
 labmon pool resume pool:lab                    # 提前恢复该目标，在跑任务不受影响
 labmon pause <项目> [--until 11-10] [--now] [--host srv-a] | resume | focus <项目> --until … | unfocus | drain srv-a | undrain srv-a   # 临时指令（项目的缺省所有主机；--until：11-10、11-10 18:30、明天 9:00、+30m、+3h）
+labmon disk public --json                  # 查可见存储域的公共资源和待清理标记
 labmon project init shared01 [项目]        # 建个人项目目录，列出公共资源
 labmon project archive|restore <项目 id>  # 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回
 

@@ -1447,7 +1447,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.charge_competition(final, j["t0"], now, live, u.get("c_on"), gpu_s)
         # 池尝试保留两端精度，极短任务取整结束时刻可能早于开始。
         t0, t1 = (j["t0"], now) if j.get("attempt_id") else (round(j["t0"]), round(now))
-        return {"t0": t0, "t1": t1, "min": round(wall / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
+        refs = _P.public_refs(j, self.public_root())
+        return {**({"public_refs": refs} if refs else {}), "t0": t0, "t1": t1, "min": round(wall / 60, 1), "sus": sus, "kind": j.get("kind", "queue"),   # min 已扣 SIGSTOP 挂起，sus 另记挂起秒数（#149）
                "root": j["q"]["root"] if j.get("q") else None, "queue": j["q"]["jobs"] if j.get("q") else None,
                **({"attempt_id": j["attempt_id"]} if j.get("attempt_id") else {}),
                "project": j.get("project"), "name": j["name"], "tag": j.get("tag"), "rc": rc, "gpus": j["gpus"],
@@ -3223,7 +3224,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              shared=(j.get("q") or {}).get("shared"))
                         for j in self.running.values()],
             "external": [dict(self.job_view(e, now=now), t0=e["t0"]) for e in self.ext.values()],   # 开始时刻同 running[]：epoch 秒 t0
-            "waiting": [{"kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
+            "waiting": [{"public_refs": _P.public_refs(w, self.public_root()), "kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
                          "project": w.get("project") or (w["q"]["project"] if w.get("q") else None), "name": w["name"],
                          "shared": (w["q"].get("shared") if w.get("q") else None),
                          "gpu_n": (0 if _C.is_hold(w["name"]) else w.get("ngpu")) if w.get("name") else None,
@@ -3262,7 +3263,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 **({"attempt_id": j["attempt_id"]} if j.get("attempt_id") else {}),
                 "project": j.get("project"), "name": j["name"], "pid": j["pid"], "gpus": j["gpus"], "tag": j.get("tag"),
                 "hold": _C.is_hold(j["name"]),
-                "stop": j.get("stop"), "use": j.get("use", {}), "cmd": j.get("cmd", ""), "est": j.get("est"),
+                "stop": j.get("stop"), "use": j.get("use", {}), "cmd": j.get("cmd", ""), "public_refs": _P.public_refs(j, self.public_root()), "est": j.get("est"),
                 "acct": {"ram": round(a["ram"], 2), "vram": round(sum(a["vram"].values())), "cpu": round(a["cpu"], 2)} if a else None,
                 **({"ram_shrunk": a["ram_shrunk"]} if a and a.get("ram_shrunk") else {}),
                 "vrel": j.get("vrel"),            # 显存已让出：GPU 段结束的时刻（#582，vram_release），没让出为 None

@@ -7720,5 +7720,108 @@ members = ["amy", "peer"]
         self.assertFalse(U.can_ops(who, "lan"))
 
 
+class DiskQueryTest(SmallTest):
+    def setUp(self):
+        from labmon import disk as dk
+        root = fixtures.isolated(self, primary=True, reset_overview=True)
+        self.admin = make_token()
+        self.member = make_token("mira", "user", ("read",))
+        self.other = make_token("rowan", "user", ("read",))
+        PJ.put_config("aurora", 'id="aurora"\n', owner="rowan")
+        self.path = root / "hosts.toml"
+        self.path.write_text('[storage.bay]\nroot="/vol"\nworker_home="/vol/envs"\n'
+                             '[[hosts]]\nid="oak"\nssh="oak"\nstorage="bay"\nusers=["mira","rowan"]\n')
+        t = round(time.time())
+        usage = [{"name": "past", "project": "aurora", "t0": t-500, "t1": t-100, "public": "datasets/orbit-v1"}]
+        running = dict(name="train", project="aurora", cmd="read $LABMON_PUBLIC/datasets/orbit-v1/train",
+                       needs=["datasets/orbit-v1"], t0=t-10)
+        h = fixtures.host_entry(K.active_hosts()[0], {"t": t, "running": [running]}, usage=usage)
+        h["done"] = []
+        units = {"/vol/" + u: {"b": 123, "n": 1, "m": t, "t": t} for u in
+                 ("datasets/orbit-v1", "weights/halo-7b-v1", "envs/private", "archive/tmp", "rowan/projects/aurora")}
+        ix = {"t": t, "root": "/vol", "host": "oak", "df": {"total": 900, "used": 800, "free": 100, "t": t}, "units": units}
+        dk.absorb("1\n" + json.dumps(ix), t, "bay")
+        d, _ = dk.update([h], t)
+        save_json(state_dir() / "snapshot.json", {"disk": d, "hosts": [h], "generated": t})
+
+    def test_disk_etag_across_token_touches(self):
+        for path in ("/api/disk/public?domain=bay", "/api/disk/tree?domain=bay", "/api/disk/detail.json?domain=bay"):
+            with self.subTest(path=path):
+                writer = make_token("mira", "user", ("project",))
+                code, headers, _ = fixtures.memory_request(path, self.member)
+                self.assertEqual(code, 200)
+                self.assertEqual(fixtures.memory_request(path, writer, etag=headers["ETag"])[0], 304)
+
+    def test_queries(self):
+        from labmon import disk as dk
+        path = "/api/disk/public?domain=bay"
+        code, head, raw = fixtures.memory_request(path, self.admin)
+        self.assertEqual(code, 200, raw)
+        resources = json.loads(raw)["data"]["resources"]
+        self.assertEqual([r["category"] for r in resources], ["datasets", "weights"])
+        item = resources[0]
+        self.assertEqual((item["active_refs"], item["recent_refs"], item["ref_projects"], item["ref_users"]),
+                         (1, 2, ["aurora"], ["rowan"]))
+        self.assertIn("SSH", item["coverage_note"])
+        _, headers, raw = fixtures.memory_request(path, self.member)
+        for word in ("aurora", "rowan", "private", "archive"):
+            self.assertNotIn(word, raw.decode())
+        self.assertNotEqual(head["ETag"], headers["ETag"])
+        self.assertEqual(fixtures.memory_request(path, self.member, etag=headers["ETag"])[0], 304)
+        detail = "/api/disk/detail.json?domain=bay"
+        code, prior, raw = fixtures.memory_request(detail, self.member)
+        self.assertEqual(code, 200)
+        self.assertIn("orbit-v1", raw.decode())
+        self.assertNotIn("private", raw.decode())
+        dk.set_owner("datasets", "rowan", domain_id="bay")
+        status, head2, raw = fixtures.memory_request(path, self.member, etag=headers["ETag"])
+        self.assertEqual(status, 200)
+        self.assertNotEqual(head2["ETag"], headers["ETag"])
+        self.assertNotIn("orbit-v1", raw.decode())
+        code, after, raw = fixtures.memory_request(detail, self.member, etag=prior["ETag"])
+        self.assertEqual(code, 200)
+        self.assertNotEqual(prior["ETag"], after["ETag"])
+        self.assertNotIn("orbit-v1", raw.decode())
+        self.path.write_text(self.path.read_text().replace('"mira","rowan"', '"rowan"'))
+        self.assertEqual(fixtures.memory_request(path, self.member, etag=head2["ETag"])[0], 404)
+
+    def test_node_visibility_and_paging(self):
+        path = "/api/disk/tree?domain=bay"
+        code, _, raw = fixtures.memory_get(path, self.admin)
+        self.assertEqual(code, 200, raw)
+        misc = next(r for r in json.loads(raw)["children"] if r["kind"] == "misc")
+        for node in (misc["node_id"], "n_absent"):
+            code, _, raw = fixtures.memory_get(path + "&node_id=" + node, self.member)
+            self.assertEqual(code, 404)
+            self.assertNotIn("aurora", raw.decode())
+        _, _, raw = fixtures.memory_get(path + "&q=aurora", self.member)
+        self.assertEqual(json.loads(raw)["total"], 0)
+        _, _, raw = fixtures.memory_get("/api/disk/public?limit=1&offset=1", self.member)
+        self.assertEqual(json.loads(raw)["data"]["resources"][0]["category"], "weights")
+
+    def test_mark_cancel_lease(self):
+        path = "/api/disk/cleanup"
+        body = dict(domain="bay", relative_path="datasets/orbit-v1", action="mark", reason="更新版本")
+        self.assertEqual(fixtures.memory_request(path, self.member, body=body)[0], 403)
+        for days in (6, 31, True):
+            self.assertEqual(fixtures.memory_request(path, self.admin, body=dict(body, retain_days=days))[0], 400)
+        with mock.patch.object(S.LS, "primary", return_value=False):
+            self.assertEqual(fixtures.memory_request(path, self.admin, body=body)[0], 409)
+        for action in ("mark", "cancel"):
+            code, _, raw = fixtures.memory_request(path, self.admin, body=dict(body, action=action))
+            self.assertEqual(code, 200, raw)
+            _, _, raw = fixtures.memory_get("/api/disk/public?category=datasets", self.member)
+            mark = json.loads(raw)["data"]["resources"][0]["cleanup"]
+            if action == "mark":
+                self.assertEqual((mark["reason"], mark["remaining_days"]), ("更新版本", 14))
+                with mock.patch.object(S.DK.util, "now", return_value=mark["retain_until"] + 1):
+                    S._clear_disk_view_caches()
+                    _, _, raw = fixtures.memory_get("/api/disk/public?category=datasets", self.member)
+                    item = json.loads(raw)["data"]["resources"][0]
+                    self.assertEqual((item["relative_path"], item["cleanup"]["remaining_days"]), ("datasets/orbit-v1", 0))
+            else:
+                self.assertIsNone(mark)
+
+
 if __name__ == "__main__":
     unittest.main()

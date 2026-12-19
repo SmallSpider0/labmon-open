@@ -152,6 +152,11 @@ def scan_unit(path, now, pace, prune=None, since=None):
     if _OS.is_reparse_point(first):
         return {"b": 0, "n": 0, "m": None, "age": age, "top": []}
     dev = os.stat(first).st_dev if prune is not None else None
+    # 只增强标准目录。平层单位只含散文件，不再查目录类型。
+    detail = since is None and (first.rsplit("/", 1)[-1] in (*_P.PUBLIC_RES_DIRS, "projects")
+                               or first.rpartition("/")[0].rpartition("/")[2] in _P.PUBLIC_RES_DIRS)
+    counts = {}
+    partial = False
     stack = [(first, None)]
     while stack:
         d, head = stack.pop()
@@ -159,12 +164,14 @@ def scan_unit(path, now, pace, prune=None, since=None):
         try:
             es = list(os.scandir(d))
         except OSError:
+            partial = True
             continue
         for e in es:
             pace()
             try:
                 st = e.stat(follow_symlinks=False)
             except OSError:
+                partial = True
                 continue
             # 跳过目录型重解析点（Windows NTFS junction / 挂载点），防止越界扫外部盘或指回祖先死循环
             isdir = stat.S_ISDIR(st.st_mode)
@@ -177,6 +184,8 @@ def scan_unit(path, now, pace, prune=None, since=None):
                     continue
                 seen.add((st.st_dev, st.st_ino))
             h = head or e.name
+            if detail and head is None:
+                counts[h] = [0, 0, isdir]
             if isdir:
                 if since is None:
                     dsz = _stat_bytes(st, isdir=True)
@@ -190,12 +199,24 @@ def scan_unit(path, now, pace, prune=None, since=None):
             b += sz
             n += 1
             m = max(m, t)
-            if not flat:
+            if not flat or detail:
                 top[h] = top.get(h, 0) + sz
                 tm[h] = max(tm.get(h, 0), t)
-            age[sum(1 for x in SCAN_AGES if now - st.st_mtime > x * 86400)] += sz
-    return {"b": b, "n": n, "m": round(m) or None, "age": age,
-            "top": sorted(([k, v, round(tm.get(k, 0)) or None] for k, v in top.items()), key=lambda kv: -kv[1])[:10]}
+            bucket = sum(1 for x in SCAN_AGES if now - st.st_mtime > x * 86400)
+            age[bucket] += sz
+            if detail:
+                counts[h][0] += 1
+                if bucket >= _P.COLD_BUCKET:
+                    counts[h][1] += sz
+    ranked = sorted(([k, v, round(tm.get(k, 0)) or None] for k, v in top.items()), key=lambda kv: -kv[1])
+    out = {"b": b, "n": n, "m": round(m) or None, "age": age, "top": [] if flat else ranked[:10]}
+    if detail:
+        out["children"] = [dict(name=k, b=v, m=mt, n=counts[k][0], cold=counts[k][1], is_dir=counts[k][2])
+                           for k, v, mt in ranked[:32]]
+        out["omitted"] = max(0, len(ranked) - 32)
+    if partial:
+        out["partial"] = True
+    return out
 
 
 class Disk:
@@ -544,6 +565,26 @@ class WorkDisk(Disk):
         vals = [r["b"] for r in units.values() if r.get("b") is not None]
         return sum(vals) if vals else None
 
+    def _public_units(self, units, prefix):
+        """只从工作盘索引取标准资源，限制心跳大小。拆分单位交给看板统一归并。"""
+        rows = []
+        for path, r in units.items():
+            if not path.startswith(prefix):
+                continue
+            rel = path[len(prefix):]
+            if rel.partition("/")[0] not in _P.PUBLIC_RES_DIRS:
+                continue
+            if len(rows) == 96:
+                return rows, True
+            row = {k: r[k] for k in ("b", "m", "n", "t", "partial") if k in r}
+            if r.get("err"):
+                row["partial"] = True
+            row.update(u=rel, cold=sum((r.get("age") or [])[_P.COLD_BUCKET:]))
+            if rel.endswith("/.") and rel.count("/") == 1:
+                row.update(children=r.get("children", []), omitted=r.get("omitted", 0))
+            rows.append(row)
+        return rows, False
+
     def summary(self, proj_map=None):
         """返回 (work, local)：
         work 写入 status.json 的 storage.work（root、b、t、pending、projects {pid: {b, m, d24, top}}、common {envs, datasets, weights, labmon, archive, tmp, other}）；
@@ -643,7 +684,8 @@ class WorkDisk(Disk):
                 common["other"] += b
         for pid, pe in projs.items():
             pe["top"] = sorted((x for x in pe["top"] if x[1] > 0), key=lambda x: -x[1])[:8]
-        work = {"root": base, "b": total_b if units else None, "t": ix.get("t"), "pending": pend,
+        public, truncated = self._public_units(units, b_pref)
+        work = {"public_units": public, "public_partial": truncated, "root": base, "b": total_b if units else None, "t": ix.get("t"), "pending": pend,
                 "projects": projs, "common": common}
         loc_out = {pid: {"cache": v["cache"], "scratch": v["scratch"], **({"m": v["m"]} if v.get("m") else {})} for pid, v in local.items()}
         return work, loc_out

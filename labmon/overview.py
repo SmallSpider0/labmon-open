@@ -54,7 +54,7 @@ from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker.pure import target_pause_hit, target_pause_view
 from . import storage
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -199,7 +199,7 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     n = 3000 if (h.get("usage_catchup") or not DB.has_usage(h["id"])) else 60
     # 服务租约（#163）：先续约，$lok 为 0（这一刻租约是这台看板服务的）才写 put；读回的租约作为倒数第二段带回（collect 交给 lease.decide）
     lz = LS.remote_sh(h, h["lease"]) if h.get("lease") else "lease=; lok=0; "
-    ix_cmd = "" if host_caps(h).home[0] == "local" else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen()} ] && cat {ix}; "
+    ix_cmd = "" if host_caps(h).home[0] == "local" else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen(storage.storage_domain_id(h) or DK.LEGACY_DOMAIN)} ] && cat {ix}; "
     remote = (f"{lz}put=; {put}cat {d}/status.json 2>/dev/null; echo; echo {SEP}; tail -n 40 {d}/worker.log 2>/dev/null; "
               f"echo {SEP}; tail -n {n} {d}/usage.jsonl 2>/dev/null; echo {SEP}; date +%s; {_alive_sh(d)}"
               f"echo {SEP}; {events}echo {SEP}; cat {d}/stopped 2>/dev/null; echo; "
@@ -314,6 +314,17 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
     return out
 
 
+def _same_host_storage(current: Mapping[str, Any], prev: Mapping[str, Any]) -> bool:
+    """状态、依赖和登记只能在同一存储域和工作根内沿用。"""
+    domain = storage.storage_domain_id(current)
+    if domain != storage.storage_domain_id(prev):
+        return False
+    if "data_root" not in prev and not domain and not current.get("standalone"):
+        # 缺工作根的旧集群快照滚出后可删。
+        return current.get("data_root") in (None, CLUSTER_DATA_ROOT)
+    return current.get("data_root") == prev.get("data_root")
+
+
 def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg: dict | None = None) -> list[dict]:
     """登记的全局视图（全局快照的 regs）：各主机目录下登记的清单。在用主机取这一轮 worker 状态里的 queues；
     已归还的与主机清单里已没有的（state 为 returned、unlisted）取每个 worker_home 挑的那一台读回的登记文件（_reg_cmd），
@@ -345,6 +356,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         and caps_of_entry(x).source != "ephemeral"
         and not EP.is_ephemeral(str(x["host"]))
     }
+    old_hosts = {x["id"]: x for x in old.get("hosts") or []}
     out = []
     for e in hosts:
         h, st = by[e["id"]], e.get("status") or {}
@@ -361,7 +373,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         elif e["id"] in files or (home_key(h) in read and got[e["id"]][0] is not None and not st and not e.get("status_error")):
             # 代读读到了这台的目录，或这台连得上、没有 status.json（代读不会跳过它）而目录里没有登记
             x.update(t=t, queues=files.get(e["id"], (None, []))[1])
-        elif e["id"] in prev:
+        elif e["id"] in prev and (e["id"] not in old_hosts or _same_host_storage(e, old_hosts[e["id"]])):
             x.update(t=prev[e["id"]].get("t"), queues=prev[e["id"]].get("queues"), stale=True)
         else:
             x.update(t=None, queues=None)
@@ -1135,6 +1147,8 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
                 e["all_users"] = True
             e["can_share"] = U.can_share_public_host(h)
             e.update(host_weight_fields(h, pool_map))
+    if prev and not _same_host_storage(e, prev):
+        prev = None
     if lan_off and prev:
         carried = {k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "clock_skew", "stopped", "series", "dep_last")}
         e = cast(CP.HostEntry, {**e, **carried})
@@ -1178,7 +1192,7 @@ def _host_entry(h: Mapping[str, Any], raw: str | dict | None, err: str | None, l
     e["stopped"] = (parts[5] if len(parts) > 5 else "").strip() or None   # 停用标记：是否阻断自动拉起统一由 stopped_blocks_relaunch 判定
     e["stopped_blocks"] = stopped_blocks_relaunch(e["stopped"], is_member=is_ma)
     if len(parts) > 6 and not standalone:
-        DK.absorb(parts[6], t)
+        DK.absorb(parts[6], t, storage.storage_domain_id(h) or DK.LEGACY_DOMAIN, root=storage.shared_mount_for(h.get("shared"), h.get("data_root")))
     if not err and not lan_off and len(parts) == 9:
         _keep_ssh_events(sd, h["id"], parts[4], t)
     _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e.get("status") or {}).get("info") or {}).get("gpus") or []})
@@ -2633,6 +2647,7 @@ def _keep_usage(
     eff_replace = (replace_keys - expired_keys) if (replace_keys and expired_keys) else replace_keys
     with _KEEP_LOCK:
         DB.keep_usage(hid, formatted, t=t, keep_s=USAGE_KEEP_S, replace_keys=eff_replace or None)
+        DK.keep_public_refs(hid, rows, t)
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:

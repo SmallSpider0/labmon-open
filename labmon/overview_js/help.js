@@ -288,10 +288,10 @@ const HELP_TIPS = {
   },
   disk_overview: {
     title: "共享盘与 Google Drive 怎么看",
-    def: "一级目录按名归人，有 Colab 池时顶栏可切 Google Drive。",
+    def: "有 Colab 池时可切到 Google Drive。",
     pts: [
       "「⇈暴涨」「↑在涨」按 24h 与 7 天日均较快值估算占满剩余。",
-      "管理员改归属与提醒线，成员看按人总额、本人目录与公共资源。",
+      "用 labmon disk public 查资源和待清理标记。",
     ],
     sec: "scm",
     userSec: "overview",

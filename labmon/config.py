@@ -99,6 +99,7 @@ PLATFORM_KINDS = ("scm", "other", "none")          # 主机平台分类：SCM �
 SHARE_MODES = ("pool", "borrow", "private")        # 主机共享分类：可入算力池 / 仅手动借用 / 仅自用
 SSH_KEY_MODES = ("managed", "system")              # 主机 SSH 密钥模式：看板托管专用密钥 / 宿主机默认密钥
 TRANSPORT_MODES = ("ssh", "agent")                 # 主机传输通道：入站 SSH / 出站 HTTPS Agent（免入站 SSH，#402）
+CLUSTER_DATA_ROOT = "/data/labmon"
 STANDALONE_DATA_ROOT = "~/.local/share/labmon/work"  # 独立主机缺省隔离工作根目录
 DISK_WARN_GB = 20                                  # 独立主机本地盘预警线（GiB）
 DISK_STOP_GB = 10                                  # 独立主机本地盘准入停止线（GiB，0 关闭）
@@ -898,7 +899,7 @@ def host_defaults(h: dict) -> dict:
     # 缺省目录供 worker 自身使用，未指定工作根时不宣告公共资源。
     if standalone and "data_root" not in h:
         h = dict(h, data_root_defaulted=True)
-    default_root = STANDALONE_DATA_ROOT if standalone else "/data/labmon"
+    default_root = STANDALONE_DATA_ROOT if standalone else CLUSTER_DATA_ROOT
     h = {**MAINT_DEFAULTS, "port": 22, "python": "python3", "data_root": default_root, **h}
     _check_maintenance(h)
     if urp is not None:
