@@ -374,8 +374,8 @@ class PersonalHostShareP1Test(MediumTest):
         boss = self._ident("boss", "admin")
         h_map = {h["id"]: h for h in CF.active_hosts()}
 
-        # 1. 机主本人不受围栏约束，且享受 allow_outside_root
-        self.assertEqual(QCTL.user_root_prefix_for(bob, host_cfg=h_map["bob-sh"]), (None, "", False))
+        # 1. 机主默认用个人目录，开启 allow_outside_root 后可原地运行
+        self.assertEqual(QCTL.user_root_prefix_for(bob, host_cfg=h_map["bob-sh"])[0], str(work / "users/bob/projects"))
         QCTL.check_user_root_fence(bob, str(work / "projects" / "p-bob"), host_cfg=h_map["bob-sh"])
         QCTL.check_user_root_fence(bob, "/tmp/bob-git-repo", host_cfg=h_map["bob-sh"])
         self.assertIsNone(WCTL._check_standalone_root(h_map["bob-sh"], "/tmp/bob-git-repo", who=bob))
@@ -395,8 +395,8 @@ class PersonalHostShareP1Test(MediumTest):
             self.assertIn("users/boss/projects/p-boss/code", captured[-1])
             self.assertNotIn(" projects/p-boss", captured[-1])
 
-        # 6. 公共固定独立机（owner 留空）仍对管理员豁免、对普通用户围栏
-        self.assertEqual(QCTL.user_root_prefix_for(boss, host_cfg=h_map["pub-sa"]), (None, "", False))
+        # 6. 公共固定独立机（owner 留空）对管理员和普通用户都按本人隔离
+        self.assertEqual(QCTL.user_root_prefix_for(boss, host_cfg=h_map["pub-sa"])[0], str(work / "users/boss/projects"))
         self.assertEqual(QCTL.user_root_prefix_for(alice, host_cfg=h_map["pub-sa"])[0], str(work / "users" / "alice" / "projects"))
 
     def _assert_admin_fence(self, boss, h_map, work):
@@ -547,7 +547,7 @@ class PersonalHostShareP1Test(MediumTest):
         4. 个人共享机上活跃无主项目掉线通知推给已获共享授权管理员（不推未共享管理员），缺文件 miss 仅推给该管理员不泄露给普通机主。"""
 
         self.hosts_path.write_text(
-            '[[hosts]]\nid = "pub-fix"\nlabel = "公共固定机"\nssh = "u@203.0.113.1"\nstandalone = true\nshare = "private"\nusers = ["bob"]\n\n'
+            '[[hosts]]\nid = "pub-fix"\nlabel = "公共固定机"\nssh = "u@203.0.113.1"\nstandalone = true\nshare = "private"\nusers = ["bob"]\ndata_root = "/work"\n\n'
             '[[hosts]]\nid = "bob-shared"\nlabel = "Bob共享"\nssh = "u@203.0.113.3"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "boss"]\ndata_root = "/work"\n'
         )
         PJ.put_config("p-bob", 'id = "p-bob"\n', owner="bob")
@@ -705,7 +705,13 @@ class PersonalHostShareP1Test(MediumTest):
 
     def _check_regression_http(self, snap):
         tok_boss = fixtures.make_token("boss", role="admin", scopes=("admin", "deploy", "project", "read"))
-        with mock.patch.object(SV.L, "check", return_value={"ok": True}), self._host_requests(tok_boss) as call:
+
+        def call(method, path, body=None):
+            self.assertEqual(method, "GET" if body is None else "POST")
+            code, _, raw = fixtures.memory_request(path, tok_boss, body=body)
+            return code, json.loads(raw)
+
+        with mock.patch.object(SV.L, "check", return_value={"ok": True}), mock.patch.object(SV.LS, "primary", return_value=True):
             self._assert_queue_and_registration(call, snap)
             self._assert_aggregate_targets(call)
             self._assert_worker_fences(call)

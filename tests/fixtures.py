@@ -566,7 +566,8 @@ def memory_request(path, token, *, body=None):
         req.rfile = io.BytesIO(data)
         req.headers["Content-Type"] = "application/json"
         req.headers["Content-Length"] = str(len(data))
-        board.overview = SimpleNamespace(wake=Event())
+        wake = Event()
+        board.overview = SimpleNamespace(wake=wake, wake_dirty=wake.set)
         req.do_POST()
     req.wfile.seek(0)
     code = int(req.wfile.readline().split()[1])

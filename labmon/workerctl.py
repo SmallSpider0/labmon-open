@@ -671,13 +671,25 @@ def _ssh_hint(h: dict) -> str:
     return f"{s}（端口 {port}）" if port and int(port) != 22 else str(s)
 
 
+def _project_init_guard(base: str, name: str | None) -> str:
+    """建目录前在同一连接检查个人目录、项目父目录和目标。"""
+    from .worker.pure import project_fence_paths
+    paths = list(project_fence_paths(base))
+    if name:
+        paths.append(f"{base}/{name}")
+    checks = " && ".join(f"test ! -L {shell_path(path)}" for path in paths)
+    return checks + ' || { echo "项目目录不能是符号链接" >&2; exit 2; }; '
+
+
 def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeout: float | None = None) -> tuple[int, str]:
     """一条连接：建规范目录（和 projects/<名称>/），更新根目录 README，列出现有的环境、数据集与权重。返回 (退出码, 输出)。
     - 支持共有算力池入口 pool / pool:<id>（按 resolve_pool(..., who=who) 解析，经 via_candidates 优先选池内在线健康机，SSH 255 回退同池下一台）；
     - 独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README；
-    - 所有账号按 queuectl.user_root_prefix_for 引导，命中个人前缀时不改共享盘 README.md。"""
+    - 所有账号按 queuectl.project_layout 引导，命中个人前缀时不改共享盘 README.md。"""
     from . import queuectl as QCTL
 
+    if name and (name in (".", "..") or re.search(r"[/\\\x00-\x1f]", name)):
+        raise QCTL.QueueError(400, "项目目录名称要是单个目录名")
     if hid == DOMAIN:
         raise ConfigError(f"域 {DOMAIN} 不是一台主机：project init 请写项目所在共享盘上的某台主机")
     want_pool = is_entry(hid)
@@ -707,67 +719,38 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
     res_brace = "{" + ",".join(PUBLIC_RES_DIRS) + "}"
     h0 = cands[0]
     h0_caps = CP.host_caps(h0)
+    dirs = QCTL.project_layout(who, pool_cfg=pcfg, host_cfg=h0)
     if not want_pool and h0_caps.home[0] != "shared":
         root = h0["data_root"].rstrip("/")
-        proj_rel: str | None = None
-        proj_base: str | None = None
-        user_pref, _, _ = QCTL.user_root_prefix_for(who, host_cfg=h0, enforce=False)
-        if user_pref:
-            if h0.get("user_root_prefix"):
-                proj_base = QCTL.projects_dir(user_pref)
-            else:
-                proj_rel = f"users/{cast('_Ident', who).name}/projects"
+        base = dirs.base(root)
         if h0_caps.link == "agent":
-            return AG.project_init(h0, name, proj_rel=proj_rel, proj_base=proj_base)
+            return AG.project_init(h0, name, proj_base=base if dirs.prefix else None)
         rq = shell_path(root)
-        if proj_base:
-            pbq = shell_path(proj_base)
-            proj_cmd = (
-                f"mkdir -p {pbq}/{shlex.quote(name)}/code {pbq}/{shlex.quote(name)}/queues {pbq}/{shlex.quote(name)}/runs"
-                if name else f"mkdir -p {pbq}"
-            )
-            done_msg = (
-                f"已建 {proj_base}/{name}/（含 code/、queues/、runs/）"
-                if name else f"个人项目目录：{proj_base}/"
-            )
-            remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p {DEFAULT_WORKER_HOME_DIR} {res_sp} archive .tmp && {proj_cmd} && "
-                      f"cat > README.md.new && mv README.md.new README.md && "
-                      f"for d in {res_sp}; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
-                      f" && echo {shlex.quote(done_msg)}")
-            return run(h0, remote, committed("data_root_standalone_readme.md"))
-        rel_base = proj_rel or "projects"
-        rel_q = "/".join(shlex.quote(seg) for seg in rel_base.split("/"))
-        proj = (f"{rel_q}/{shlex.quote(name)}/code {rel_q}/{shlex.quote(name)}/queues {rel_q}/{shlex.quote(name)}/runs"
-                if name else rel_q)
-        done_msg = (
-            f"已建 {root}/{rel_base}/{name}/（含 code/、queues/、runs/）"
-            if name else (f"个人项目目录：{root}/{rel_base}/" if proj_rel else "")
-        )
+        pbq = shell_path(base)
+        proj = " ".join(f"{pbq}/{shlex.quote(name)}/{sub}" for sub in ("code", "queues", "runs")) if name else pbq
+        done_msg = f"已建 {base}/{name}/（含 code/、queues/、runs/）" if name else f"个人项目目录：{base}/"
         remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p {DEFAULT_WORKER_HOME_DIR} {res_sp} archive .tmp {proj} && "
                   f"cat > README.md.new && mv README.md.new README.md && "
-                  f"for d in {res_sp}; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
-                  + (f" && echo {shlex.quote(done_msg)}" if done_msg else ""))
-        return run(h0, remote, committed("data_root_standalone_readme.md"))
-
-    user_pref, _, _ = QCTL.user_root_prefix_for(who, pool_cfg=pcfg, host_cfg=h0, enforce=False)
+                  f"for d in {res_sp}; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done && echo {shlex.quote(done_msg)}")
+        return run(h0, _project_init_guard(base, name) + remote, committed("data_root_standalone_readme.md"))
 
     def _run_shared(hc: dict) -> tuple[int, str]:
         root = hc["data_root"].rstrip("/")
         pub = shell_path(public_resource_root(hc))
-        proj_base = QCTL.projects_dir(user_pref) if user_pref else f"{root}/projects"
+        proj_base = dirs.base(root)
         target_dir = f"{proj_base}/{name}" if name else proj_base
-        QCTL.check_user_root_fence(who, target_dir, pcfg, host_cfg=hc, automatic=True)
+        QCTL.check_user_root_fence(who, target_dir, pcfg, host_cfg=hc, automatic=True, init_base=not name)
         via_note = f"（本次经 {hc['id']} 执行）" if (want_pool or pcfg) else ""
         tip_prefix = (
             f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}。多文件请复用单条 SSH 长连接打包上传，勿频繁裸连。共用资源位于 "
             if (want_pool or pcfg) else "共用资源位于 "
         )
-        done_msg = f"已建 {target_dir}/" if name else f"{'个人' if user_pref else ''}项目目录：{target_dir}/"
+        done_msg = f"已建 {target_dir}/" if name else f"{'个人' if dirs.prefix else ''}项目目录：{target_dir}/"
         remote = f"PUB={pub} && "
-        if user_pref:
-            remote += f"mkdir -p {shell_path(target_dir)} && "
+        if dirs.prefix:
+            remote = _project_init_guard(proj_base, name) + remote + f"mkdir -p {shell_path(target_dir)} && "
         else:
-            proj = f"projects/{shlex.quote(name)}" if name else "projects"
+            proj = shell_path(target_dir)
             resources = " ".join(f'"$PUB/{d}"' for d in PUBLIC_RES_DIRS)
             remote += (
                 f"cd {shell_path(root)} && mkdir -p archive {proj} {resources} && "
@@ -778,7 +761,7 @@ def project_init(hid: str, name: str | None, *, who: _Ident | None = None, timeo
             f"echo {shlex.quote(done_msg)}"
             f' && printf "%s%s/{res_brace}\\n" {shlex.quote(tip_prefix)} "$PUB"'
         )
-        return run(hc, remote) if user_pref else run(hc, remote, committed("data_root_readme.md"))
+        return run(hc, remote) if dirs.prefix else run(hc, remote, committed("data_root_readme.md"))
 
     last_rc, last_out = 255, ""
     for hc in cands:
@@ -1211,8 +1194,8 @@ def _check_standalone_root(h: dict, root: str, *, who: _Ident | None = None) -> 
         rt = root
     if bad := _WP.sensitive_root_reason(rt):
         return bad
-    from . import users as _U
-    if h.get("allow_outside_root") and not _U.is_non_owner_personal(who, h):
+    from . import queuectl as QCTL
+    if QCTL.allow_outside_root(who, h):
         return None
     dr = str(h.get("data_root") or "")
     if not dr:
@@ -1228,12 +1211,8 @@ def _check_standalone_root(h: dict, root: str, *, who: _Ident | None = None) -> 
         if isinstance(urp, str) and urp.strip().startswith("~"):
             return None
         urp_eff = str(urp).strip() if isinstance(urp, str) and urp.strip() else None
-    dr_disp = _WP.norm_path(dr).rstrip("/")
     if not _WP.standalone_root_inside(rt, dr, user_root_prefix=urp_eff):
-        return (
-            f"独立主机须在 {dr_disp}/projects/<项目>/（公共独立机普通用户在 {dr_disp}/users/<账号>/projects/<项目>/）下运行，避免日志与产物污染原代码仓库"
-            "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）"
-        )
+        return _WP.standalone_root_hint(dr)
     return None
 
 

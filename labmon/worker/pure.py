@@ -197,11 +197,25 @@ def realpath_user_prefix(tmpl):
     return list_path(real_base, "/".join(rest)) if rest else norm_path(real_base)
 
 
+def project_fence_paths(prefix):
+    """个人目录与 projects 本身不能通过符号链接改指他人，挂载点以上仍允许系统链接。"""
+    base = norm_path(prefix)
+    yield base
+    if base.endswith("/projects"):
+        parent = posixpath.dirname(base)
+        yield parent
+        if posixpath.dirname(parent).endswith("/users"):
+            yield posixpath.dirname(parent)
+
+
 def user_fence_inside(root, user_fence, require_child=False):
     """远端真实路径校验：目标目录经 realpath 解析符号链接后是否位于当前用户的受控前缀 user_fence 内（唯一实现）。"""
     if not isinstance(user_fence, str) or not user_fence.strip():
         return True
-    rf = os.path.realpath(os.path.expanduser(user_fence.strip()))
+    prefix = os.path.expanduser(user_fence.strip())
+    if any(os.path.islink(p) for p in project_fence_paths(prefix)):
+        return False
+    rf = os.path.realpath(prefix)
     target = os.path.realpath(os.path.expanduser(root))
     try:
         return os.path.commonpath((rf, target)) == rf and (not require_child or target != rf)
@@ -209,8 +223,14 @@ def user_fence_inside(root, user_fence, require_child=False):
         return False
 
 
+def standalone_root_hint(data_root):
+    """看板和远端共用的独立机项目目录提示。"""
+    return ("独立主机请在 %s/users/<账号>/projects/<项目>/ 或已配置的个人目录下运行。"
+            "仅个人机主可开启 allow_outside_root 原地运行。" % norm_path(data_root).rstrip("/"))
+
+
 def standalone_root_inside(root, data_root, user_root_prefix=None, *, resolve=False):
-    """判定目录 root 是否位于独立主机合法项目边界内（<data_root>/projects/<项目>/、公共独立机 <data_root>/users/<账号>/projects/<项目>/ 或显式 user_root_prefix，唯一实现）。
+    """判定目录 root 是否位于独立主机合法项目边界内（个人项目目录、已登记的旧 projects 目录或显式 user_root_prefix）。
     resolve=True 时对目标与基目录均做 os.path.realpath(expanduser) 解析以防符号链接越界。"""
     if resolve:
         dr_exp = os.path.expanduser(data_root)

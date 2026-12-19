@@ -909,24 +909,14 @@ def op_queue_read_env(cfg, **_ctx):
     data_root = cfg.get("data_root")
     user_root_prefix = cfg.get("user_root_prefix")
     user_fence = cfg.get("user_fence")
-    user_fence_child = bool(cfg.get("user_fence_child"))
     if strict_env or data_root or (isinstance(user_fence, str) and user_fence.strip()):
         real_root = os.path.realpath(os.path.expanduser(root))
         bad_root = _P.sensitive_root_reason(real_root)
         if bad_root:
             return _err(400, bad_root)
-        if isinstance(user_fence, str) and user_fence.strip():
-            if not _P.user_fence_inside(root, user_fence, require_child=user_fence_child):
-                rf = os.path.realpath(os.path.expanduser(user_fence.strip()))
-                return _err(403, "源清单目录真实路径越出你的受控用户目录 %s（请检查是否存在指向他人目录的符号链接）" % rf)
         if data_root:
             if not _P.standalone_root_inside(root, data_root, user_root_prefix=user_root_prefix, resolve=True):
-                dr_disp = os.path.expanduser(data_root).rstrip("/\\")
-                return _err(
-                    400,
-                    "独立主机源清单目录须位于 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下"
-                    % (dr_disp, dr_disp),
-                )
+                return _err(400, _P.standalone_root_hint(os.path.expanduser(data_root)))
     if strict_env:
         nj = _P.norm_path(str(jobs or "").strip())
         if not nj.endswith(".txt") or nj == ".txt" or nj.endswith("/.txt"):
@@ -952,8 +942,6 @@ def op_queue_new(cfg, **_ctx):
     jobs_text, env_text = cfg.get("jobs_text", ""), cfg.get("env_text", "")
     data_root = cfg.get("data_root")
     user_root_prefix = cfg.get("user_root_prefix")
-    user_fence = cfg.get("user_fence")
-    user_fence_child = bool(cfg.get("user_fence_child"))
     ext_runs = cfg.get("external_runs")
     if not os.path.isdir(os.path.expanduser(root)):
         return _err(404, "清单目录不存在：%s（请先确认项目目录已初始化）" % root)
@@ -961,18 +949,9 @@ def op_queue_new(cfg, **_ctx):
     bad_root = _P.sensitive_root_reason(real_root)
     if bad_root:
         return _err(400, bad_root)
-    if isinstance(user_fence, str) and user_fence.strip():
-        if not _P.user_fence_inside(root, user_fence, require_child=user_fence_child):
-            rf = os.path.realpath(os.path.expanduser(user_fence.strip()))
-            return _err(403, "清单目录真实路径越出你的受控用户目录 %s（请检查是否存在指向他人目录的符号链接）" % rf)
     if data_root:
         if not _P.standalone_root_inside(root, data_root, user_root_prefix=user_root_prefix, resolve=True):
-            dr_disp = os.path.expanduser(data_root).rstrip("/\\")
-            return _err(
-                400,
-                "独立主机须在 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）"
-                % (dr_disp, dr_disp),
-            )
+            return _err(400, _P.standalone_root_hint(os.path.expanduser(data_root)))
     final_state, final_logs = None, None
     if isinstance(ext_runs, dict) and ext_runs.get("data_root"):
         dr_exp = os.path.expanduser(ext_runs["data_root"])
@@ -1152,9 +1131,15 @@ def run_op(op, cfg, *, allow_shared=True, default_host=None, default_worker_home
     fn = OPS.get(op)
     if fn is None:
         return _err(400, "不支持的远端队列操作：%s" % op)
+    cfg = cfg or {}
+    targets = (cfg.get("items") or ()) if op == "queue_ls" else (cfg,)
+    for item in targets:
+        if item.get("user_fence") and not _P.user_fence_inside(
+                item["root"], item["user_fence"], require_child=bool(item.get("user_fence_child"))):
+            return _err(403, "清单目录真实路径越出你的受控用户目录，请检查符号链接")
     try:
         return fn(
-            cfg or {},
+            cfg,
             allow_shared=allow_shared,
             default_host=default_host,
             default_worker_home=default_worker_home,

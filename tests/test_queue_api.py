@@ -1268,7 +1268,7 @@ class QueueOpsAndServerTest(LargeTest):
             CF.pools(bad_toml)
 
     def test_public_standalone_user_root_fence_and_project_init(self):
-        """#423：公共固定独立主机复用 check_user_root_fence 与 project_init 按用户目录隔离，管理员与私有单人机不受限。"""
+        """#423：公共固定独立主机复用 check_user_root_fence 与 project_init 按用户目录隔离，管理员与私有单人机同样受限。"""
 
         amy = self._ident("amy", "user")
         bob = self._ident("bob", "user")
@@ -1321,7 +1321,7 @@ class QueueOpsAndServerTest(LargeTest):
         self._assert_public_project_init(amy, boss, bob, pub_host)
 
     def _assert_public_user_fences(self, amy, pub_root, pub_host, boss, priv_host, custom_urp_host):
-        # 2. 默认围栏：<data_root>/users/<账号>/projects/<项目>/ 放行；越界、他人目录与 projects 根本身 403；管理员放行
+        # 2. 默认围栏：<data_root>/users/<账号>/projects/<项目>/ 放行；越界、他人目录与 projects 根本身 403
         QCTL.check_user_root_fence(amy, str(pub_root / "users" / "amy" / "projects" / "pa"), host_cfg=pub_host)
         QCTL.check_user_root_fence(amy, str(pub_root / "users" / "amy" / "projects" / "pa" / "queues"), host_cfg=pub_host)
         for bad_dir in (
@@ -1333,18 +1333,19 @@ class QueueOpsAndServerTest(LargeTest):
             with self.assertRaises(QCTL.QueueError) as cm:
                 QCTL.check_user_root_fence(amy, str(bad_dir), host_cfg=pub_host)
             self.assertEqual(cm.exception.code, 403)
-        # 管理员不受限
-        QCTL.check_user_root_fence(boss, str(pub_root / "projects" / "pa"), host_cfg=pub_host)
-        QCTL.check_user_root_fence(boss, str(pub_root / "users" / "bob" / "projects" / "pb"), host_cfg=pub_host)
-        # 私有单人机普通用户不受公共围栏拦截
-        QCTL.check_user_root_fence(amy, str(pub_root / "projects" / "pa"), host_cfg=priv_host)
+        # 管理员和机主同样使用个人目录，未核实的裸项目根不可用
+        for who, hc in ((boss, pub_host), (amy, priv_host)):
+            for rel in ("projects/pa", "users/bob/projects/pb"):
+                with self.assertRaises(QCTL.QueueError):
+                    QCTL.check_user_root_fence(who, str(pub_root / rel), host_cfg=hc)
 
         # 3. 显式主机级 user_root_prefix 围栏
         QCTL.check_user_root_fence(amy, str(pub_root / "team" / "amy" / "proj1"), host_cfg=custom_urp_host)
         with self.assertRaises(QCTL.QueueError) as cm_c:
             QCTL.check_user_root_fence(amy, str(pub_root / "users" / "amy" / "projects" / "pa"), host_cfg=custom_urp_host)
         self.assertEqual(cm_c.exception.code, 403)
-        QCTL.check_user_root_fence(boss, str(pub_root / "projects" / "pa"), host_cfg=custom_urp_host)
+        with self.assertRaises(QCTL.QueueError):
+            QCTL.check_user_root_fence(boss, str(pub_root / "projects" / "pa"), host_cfg=custom_urp_host)
 
         # 4. data_root 含 ~/ 时不拿看板本机 HOME 误展开，按路径段比对
         tilde_host = CF.host_defaults({
@@ -3256,13 +3257,13 @@ class EnvFromDiskFallbackTest(LargeTest):
         )
 
         self.mac_a_dr = self.base / "mac_a_work"
-        (self.mac_a_dr / "projects" / "pa").mkdir(parents=True)
-        (self.mac_a_dr / "projects" / "pa" / "legacy.env").write_text(
+        (self.mac_a_dr / "users/amy/projects/pa").mkdir(parents=True)
+        (self.mac_a_dr / "users/amy/projects/pa" / "legacy.env").write_text(
             "PY=/mac_a/venv/python\nMODEL_TAG=v2\nQUEUE_STATE=results/_ma\nQUEUE_LOGS=results/_lma\n",
             encoding="utf-8",
         )
         self.mac_b_dr = self.base / "mac_b_work"
-        (self.mac_b_dr / "projects" / "pa").mkdir(parents=True)
+        (self.mac_b_dr / "users/amy/projects/pa").mkdir(parents=True)
 
     def tearDown(self):
         self._ssh_patch.stop()
@@ -3462,17 +3463,17 @@ class EnvFromDiskFallbackTest(LargeTest):
         self.assertEqual(r_pub["root"], str(self.pub_dr / "users" / "amy" / "projects" / "pa"))
         self.assertIn("PY=/pub/py\n", (self.pub_dr / "users" / "amy" / "projects" / "pa" / "new_pub.env").read_text(encoding="utf-8"))
 
-        # 4. 独立机 data_root 围栏（未开 allow_outside_root 越界 400；~ 开头 data_root 远端实盘拦截 400）
+        # 4. 独立机 data_root 围栏（未开 allow_outside_root 越界 403；~ 开头 data_root 按路径段拦截 403）
         out_mac = self.base / "outside_mac_a"
         out_mac.mkdir()
         (out_mac / "old.env").write_text("PY=/bad\n", encoding="utf-8")
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.new_queue(self.amy, "pa", "mac_a", "new.txt", root=str(out_mac), env_from="mac_a:old.txt", snap=snap, worker_fn=ok_w)
-        self.assertEqual(cm.exception.code, 400)
+        self.assertEqual(cm.exception.code, 403)
 
         fake_home = self.base / "tilde_home"
-        (fake_home / "work" / "projects" / "pa").mkdir(parents=True)
-        (fake_home / "work" / "projects" / "pa" / "ok_t.env").write_text("PY=/tilde/py\n", encoding="utf-8")
+        (fake_home / "work" / "users/amy/projects/pa").mkdir(parents=True)
+        (fake_home / "work" / "users/amy/projects/pa" / "ok_t.env").write_text("PY=/tilde/py\n", encoding="utf-8")
         with open(self.hosts_path, "a", encoding="utf-8") as fh:
             fh.write(
                 f'\n[[hosts]]\nid = "mac_tilde"\nssh = "u@192.0.2.25"\npython = "{sys.executable}"\n'
@@ -3480,17 +3481,17 @@ class EnvFromDiskFallbackTest(LargeTest):
                 f'data_root = "~/work"\n'
             )
         with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
-            # 越界目录在目标校验或远端 op_queue_read_env 实盘拦截 400
+            # 越界目录在目标校验或远端 op_queue_read_env 实盘拦截 403
             with self.assertRaises(QCTL.QueueError) as cm:
                 QCTL.new_queue(self.amy, "pa", "mac_a", "from_t_bad.txt", root=str(out_mac), env_from="mac_tilde:old.txt", snap=snap, worker_fn=ok_w)
-            self.assertEqual(cm.exception.code, 400)
-            # 合法目录放行
+            self.assertEqual(cm.exception.code, 403)
+            # 无登记和 --root 时，源清单与新清单都按目标机家目录推导
             r_t = QCTL.new_queue(
                 self.amy, "pa", "mac_tilde", "new_t.txt",
-                root=str(fake_home / "work" / "projects" / "pa"), env_from="mac_tilde:ok_t.txt",
-                snap=snap, worker_fn=ok_w,
+                env_from="mac_tilde:ok_t.txt", snap=snap, worker_fn=ok_w,
             )
-            self.assertIn("PY=/tilde/py\n", (fake_home / "work" / "projects" / "pa" / "new_t.env").read_text(encoding="utf-8"))
+            self.assertEqual(r_t["root"], str(fake_home / "work/users/amy/projects/pa"))
+            self.assertIn("PY=/tilde/py\n", (fake_home / "work" / "users/amy/projects/pa" / "new_t.env").read_text(encoding="utf-8"))
             self.assertEqual(r_t["env_from"], "mac_tilde:ok_t.txt")
 
     def _assert_env_personal_access(self, snap, ok_w):
@@ -3582,9 +3583,9 @@ class EnvFromDiskFallbackTest(LargeTest):
         # 11. 跨独立机回退（mac_a -> mac_b，未传 --root）：各自按独立机 data_root 推导，成功复用并隔离状态目录
         r_cross_sa = QCTL.new_queue(self.amy, "pa", "mac_b", "cloned.txt", env_from="mac_a:legacy.txt", snap=snap, worker_fn=ok_w)
         self.assertEqual(r_cross_sa["host"], "mac_b")
-        self.assertEqual(r_cross_sa["root"], str(self.mac_b_dr / "projects" / "pa"))
+        self.assertEqual(r_cross_sa["root"], str(self.mac_b_dr / "users/amy/projects/pa"))
         self.assertEqual(r_cross_sa["env_from"], "mac_a:legacy.txt")
-        cloned_env = (self.mac_b_dr / "projects" / "pa" / "cloned.env").read_text(encoding="utf-8")
+        cloned_env = (self.mac_b_dr / "users/amy/projects/pa" / "cloned.env").read_text(encoding="utf-8")
         self.assertIn("PY=/mac_a/venv/python\n", cloned_env)
         self.assertIn("MODEL_TAG=v2\n", cloned_env)
         self.assertIn("QUEUE_STATE=results/_queue_cloned\n", cloned_env)
@@ -3595,7 +3596,7 @@ class EnvFromDiskFallbackTest(LargeTest):
         from labmon import labmon_agent as LA
         ag_dr = self.base / "ag_work"
         ag_wh = ag_dr / "labmon"
-        ag_proj = ag_dr / "projects" / "pa"
+        ag_proj = ag_dr / "users/amy/projects/pa"
         ag_proj.mkdir(parents=True)
         (ag_wh / "worker").mkdir(parents=True)
         repo_w = Path(__file__).resolve().parent.parent / "labmon" / "worker"

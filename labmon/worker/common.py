@@ -548,11 +548,7 @@ def queue_root_ok(root, data_root=None, *, allow_outside=False, user_root_prefix
         return target
     dr = os.path.expanduser(data_root or DATA_ROOT)
     if not _P.standalone_root_inside(root, dr, user_root_prefix=user_root_prefix, resolve=True):
-        dr_disp = dr.rstrip("/\\")
-        raise ValueError(
-            "独立主机须在 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下运行，避免日志与产物污染原代码仓库"
-            "（如确需原地运行，可在外部主机配置或执行 labmon host edit <主机> --allow-outside-root 开启 allow_outside_root）" % (dr_disp, dr_disp)
-        )
+        raise ValueError(_P.standalone_root_hint(dr))
     return target
 
 
