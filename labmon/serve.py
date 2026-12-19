@@ -131,6 +131,7 @@ from . import fleetgrab as FG
 from . import fleetops as FO
 from . import fleetview as FV
 from . import hostcheck as HC
+from .health import CollectionSample
 from . import hostmaint as HM
 from . import lan as L
 from . import lease as LS
@@ -546,6 +547,30 @@ def trouble(who: str, err: str | None) -> None:
         log_events([{"kind": "collect", "msg": f"{who}采集恢复"}])
 
 
+class _CollectionProgress:
+    """采集线程只发布成功和失败的完成时刻。独立巡检也能发现首轮或后续轮卡死。"""
+
+    def __init__(self) -> None:
+        self.start = _now()
+        self.completed = (0.0, 0.0)
+
+    def finish(self, t: float, ok: bool) -> None:
+        success, failure = self.completed
+        self.completed = (t, failure) if ok else (success, t)
+
+    def sample(self, t: float, limit: float, online: bool) -> CollectionSample:
+        success, failure = self.completed
+        stamp = max(success, failure)
+        if not online:
+            self.start = t
+            return CollectionSample(None, stamp)
+        stale_at = max(self.start, success) + limit
+        if t > stale_at:
+            return CollectionSample(True, stamp, stale_at, failure)
+        good = success > failure and success >= self.start
+        return CollectionSample(False if good else None, stamp, last_error=failure)
+
+
 class _Collector:
     """定时采集的线程骨架：每轮 once()，轮与轮之间等 interval 秒；collect_now 叫醒它并等这一轮做完。"""
     TIMEOUT = COLLECT_HTTP_TIMEOUT
@@ -555,6 +580,7 @@ class _Collector:
     def __init__(self) -> None:
         self.wake = threading.Event()
         self.cond = threading.Condition()
+        self.progress = _CollectionProgress()
         self.started = 0             # 已开始的采集轮数
         self.runs = 0                # 已完成的采集轮数
         self.last_end = 0.0
@@ -588,6 +614,7 @@ class _Collector:
         同一个输出目录不能有两个采集线程：collect.build 读改写 state.json 与 SQLite history 表，旧的一轮晚做完会覆盖新的。"""
         with self.cond:
             self.stop = False
+            self.progress = _CollectionProgress()
             return self.alive
 
     def loop(self) -> None:
@@ -607,6 +634,7 @@ class _Collector:
             with self.cond:
                 self.runs += 1
                 self.last_end = time.time()
+                self.progress.finish(self.last_end, error is None)
                 self._results[self.runs] = self.last_end, error
                 if len(self._results) > 64:  # 只保留最近的轮次，晚到的查询仍能分清哪轮失败
                     self._results.popitem(last=False)
@@ -1127,13 +1155,16 @@ class Fleet:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.progress = _CollectionProgress()
 
     def loop(self) -> None:
         while True:
             try:
                 self.tick()
+                self.progress.finish(_now(), True)
                 trouble("组内服务器", None)
             except Exception:  # noqa: BLE001 — 服务不因一次探测出错退出
+                self.progress.finish(_now(), False)
                 trouble("组内服务器", traceback.format_exc())
                 log(f"组内服务器：探测出错\n{traceback.format_exc()}")
             time.sleep(F.TICK)
@@ -1157,6 +1188,39 @@ class Fleet:
         F.notify_tick(groups, per_user)              # 掉线/恢复/租期归 host_lease、保活守护归 fleet_ops，未入池机另推非管理员持有人
         for m in msgs:
             log("组内服务器：" + m)
+
+
+def collection_tick(overview: Overview, fleet: Fleet, t: float) -> None:
+    """不取采集锁，不读项目内容。按最后成功时刻判过期，连续两次新成功才报恢复。"""
+    primary = LS.primary()
+    online = primary and not MT.until(t) and L.check(t)["ok"]
+    default_min = ALERT_KEYS["stale_min"][-1]
+    samples = {}
+    if not overview.stop:
+        limit = stale_limit(overview.interval, default_min)
+        samples["工作台"] = overview.progress.sample(t, limit, online)
+    for p in overview.projects:
+        if not p.stop:
+            limit = stale_limit(p.interval, p.cfg["alerts"]["stale_min"])
+            samples[f"项目 {p.id}"] = p.progress.sample(t, limit, online)
+    try:
+        enabled = bool((F.conf() or {}).get("servers"))
+    except ConfigError:
+        enabled = True  # 配置持续读不出也会导致组内采集失败。
+    if enabled:
+        samples["组内服务器"] = fleet.progress.sample(t, stale_limit(F.TICK, default_min), online)
+    if primary:
+        msgs = O.collection_notices("collect", samples, t)
+        if online and msgs:
+            _notify_group(list(msgs), "service")
+
+
+def _watch_collections(srv: Server) -> None:
+    while not srv.shutdown_ev.wait(60):
+        try:
+            collection_tick(srv.overview, srv.fleet, _now())
+        except Exception as exc:  # noqa: BLE001 — 单次巡检出错不停止后续巡检
+            log(f"采集巡检出错：{type(exc).__name__}")
 
 
 class _GrabScheduler:
@@ -5883,6 +5947,7 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
 
     threading.Thread(target=supervise_supply, name="colab-supply", daemon=True).start()
     threading.Thread(target=srv.fleet.loop, name="fleet", daemon=True).start()
+    threading.Thread(target=_watch_collections, args=(srv,), name="collection-watch", daemon=True).start()
     threading.Thread(target=srv.grab_sched.loop, name="grab-sched", daemon=True).start()
     if HC.enabled():                                  # 看板服务跑在 WSL 里：体检所在的 Windows 机（#166），计划维护期间不推（maint，#165）
         threading.Thread(target=HC.loop, name="hostcheck", daemon=True).start()

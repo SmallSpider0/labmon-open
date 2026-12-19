@@ -1126,7 +1126,7 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
     ),
     "worker_alert": FeatureSpec(
         "worker 持续异常推送",
-        "状态停滞、退出、自动拉起失败或状态文件损坏时通知管理员或机主",
+        "worker 异常、资源停止放行、GPU 采样失败或反复 OOM 时通知管理员或机主",
         lambda c, rt: (False, "仅监控常驻主机的 worker") if c.source == "ephemeral" else _need_worker(c, "未运行 worker"),
     ),
     "compute_scope": FeatureSpec(

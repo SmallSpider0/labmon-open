@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, Mapping, TypedDict, cast
 
 from .config import fmt_dur, fmt_time, parse_time, relaunch_state, worker_on
+from .worker.keepalive import ka_card_stuck
+from .worker.pure import _fin
 
 if TYPE_CHECKING:
     from .caps import HostCaps
 
+ALERT_COOLDOWN_S = 1800        # 恢复后同档异常在此期间合并
 DOWN_S = 150                   # 连不上持续这么久（约 3 轮采集）才算掉线，网络抖一下不报
 LEASE_WARN_H = (24, 6)         # 租期到期前这么多小时各提醒一次
 LEASE_DEADLINE_MARGIN_S = 15 * 60  # 外租短租主机到期前安全缓冲（秒，缺省 15 分钟），自动下发给 worker 作为 deadline 准入保护
@@ -23,6 +26,14 @@ class AlertEvent:
     phase: Literal["first", "escalate", "recover"]
     since: float
     recipients: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CollectionSample:
+    bad: bool | None
+    stamp: float
+    since: float | None = None
+    last_error: float = 0
 
 
 def alert_step(s: dict, bad: bool | None, t: float, *, first_s: float = 0, min_hits: int = 1,
@@ -52,7 +63,7 @@ def alert_step(s: dict, bad: bool | None, t: float, *, first_s: float = 0, min_h
 
     if "since" not in s:
         s["since"] = t
-        if "recovered" in s and t - s["recovered"] < 1800:
+        if "recovered" in s and t - s["recovered"] < ALERT_COOLDOWN_S:
             s["merged"] = s["previous"]
     s["good"] = 0
     s["hits"] = s.get("hits", 0) + 1
@@ -76,7 +87,73 @@ _WORKER_RULES = {
     "missing": ("worker 不在", dict(first_s=600, escalate_s=3600)),
     "relaunch": ("worker 自动拉起失败", dict(escalate_hits=2)),
     "broken": ("worker 状态文件异常", dict(first_s=300, min_hits=3, escalate_s=1800)),
+    "ka_stuck": ("保活停不掉", dict(first_s=300, escalate_s=1800)),
+    "gate": ("内存闸门停止放行", dict(first_s=600, escalate_s=3600)),
+    "disk_gate": ("本地工作盘停止放行", dict(first_s=600, escalate_s=3600)),
+    "gpus_stale": ("GPU 采样失败", dict(first_s=600, escalate_s=3600)),
+    "oom": ("容器内存不足（OOM）", {}),
 }
+
+
+_OOM_WINDOW = 1800
+
+
+def job_needs_gpu(j: Mapping[str, Any]) -> bool:
+    """已补全用卡信息的快照任务，未声明卡数时沿用默认要卡口径。"""
+    return not j.get("hold") and not j.get("no_gpu") and j.get("gpu_n") != 0 and j.get("gpus") != []
+
+
+def _oom_window(w: dict, e: dict, t: float) -> tuple[int, int]:
+    """容器累计杀进程数只取差值。用量尾行会重复读，按运行去重，任务与计数两种证据不相加。"""
+    info = e["status"].get("info") or {}
+    raw = (info.get("mem") or {}).get("oom_kill")
+    n = int(raw) if raw is not None and _fin(raw) and raw >= 0 else None
+    prev, at = w.get("oom_count"), w.get("oom_at", 0)
+    started = info.get("started")
+    reset = container_changed(w.get("oom_started"), started)
+    if started:
+        w["oom_started"] = started
+    if reset or (n is not None and prev is not None and n < prev):
+        prev = None
+        w.pop("oom_count", None)
+        w.pop("oom_hits", None)
+        w.pop("oom_tasks_until", None)
+    hits = [row for row in w.get("oom_hits", ()) if row[0] >= t - _OOM_WINDOW]
+    if n is not None:
+        if prev is not None and n > prev and t - at <= _OOM_WINDOW:
+            hits.append([t, n - prev])
+        w.update(oom_count=n, oom_at=t)
+    w["oom_hits"] = hits
+    now = e.get("clock") or t
+    tasks = {(r.get("t0"), r.get("name"), r.get("root"), r.get("queue"), r.get("attempt_id")): r["t1"]
+             for r in e.get("done") or () if r.get("oom") == "ram" and not r.get("proxy")
+             and max(now - _OOM_WINDOW, started or 0) <= (r.get("t1") or 0) <= now}
+    # 快照只带用量尾行。只留倒数第二次中断的窗口截止时刻，避免行被挤出后误报恢复。
+    if len(tasks) >= 2:
+        w["oom_tasks_until"] = t + _OOM_WINDOW - (now - sorted(tasks.values())[-2])
+    return sum(count for _, count in hits), len(tasks)
+
+
+def _resource_hits(w: dict, e: dict, t: float) -> tuple[dict[str, bool], str]:
+    """仅从新鲜的 worker 状态取停放结论，不在看板重算水位。"""
+    st = e["status"]
+    info = st.get("info") or {}
+    waiting = [j for j in st.get("waiting") or () if not j.get("held") and not j.get("elsewhere") and not j.get("dep")]
+    stuck = (st.get("keepalive") or {}).get("stuck")
+    affected = ka_card_stuck(stuck) and any(job_needs_gpu(j) for jobs in (waiting, st.get("running") or ()) for j in jobs)
+    if stuck and not affected:
+        w["ka_idle_at"] = t
+    if not info.get("gpus_stale") and "gpus" in info:
+        w["has_gpu"] = bool(info["gpus"])
+    kills, tasks = _oom_window(w, e, t)
+    detail = f"30 分钟内 OOM 杀进程 {kills} 次" if kills >= 2 else f"30 分钟内 OOM 中断 {tasks} 个任务"
+    return {
+        "ka_stuck": affected,
+        "gate": bool(waiting) and bool((st.get("gate") or {}).get("on")),
+        "disk_gate": bool(waiting) and bool((st.get("disk_gate") or {}).get("on")),
+        "gpus_stale": bool((info.get("gpus") or w.get("has_gpu")) and info.get("gpus_stale")),
+        "oom": kills >= 2 or w.get("oom_tasks_until", -1) >= t,
+    }, detail
 
 
 def worker_alerts(w: dict, e: dict, t: float, rec: dict, *, paused: bool) -> list[tuple[str, AlertEvent, str]]:
@@ -115,22 +192,33 @@ def worker_alerts(w: dict, e: dict, t: float, rec: dict, *, paused: bool) -> lis
     down = bool(not running and not e.get("status_error") and (w.get("seen") or (can_relaunch and w.get("deployed"))))
     hits = {"slow": bool(e.get("worker_slow")), "broken": bool(e.get("status_error")),
             "missing": down, "relaunch": down and can_relaunch and bool(w.get("failures"))}
+    oom_detail = ""
+    if healthy and not paused:
+        resources, oom_detail = _resource_hits(w, e, t)
+        hits.update(resources)
     out = []
     for kind, (_, rule) in _WORKER_RULES.items():
         bad = None
-        if not paused and (hits[kind] or healthy):
+        if not paused and (hits.get(kind) or healthy):
             bad = hits[kind]
+            if kind == "oom" and not bad and "oom_count" in w and w.get("oom_at") != t:
+                bad = None  # 本轮没有有效计数，不能确认先前的容器 OOM 已恢复。
         if bad is not True and kind not in w:
             continue
         s = w.setdefault(kind, {})
         since = None
         if kind == "slow" and st and "age" in e:
             since = t - e["age"]
+        elif kind == "ka_stuck" and bad:
+            start = st["keepalive"]["stuck"].get("t0")
+            if _fin(start):
+                since = max(w.get("ka_idle_at", 0), t - max(0, (e.get("clock") or t) - start))
         elif kind == "relaunch" and rec and "since" not in s:
             since = min(t, rec["t"])
         ev = alert_step(s, bad, t, since=since, failures=w.get("failures", 0), **rule)
         if ev:
-            out.append((kind, ev, _worker_detail(kind, ev, e, w, t)))
+            line = oom_detail if kind == "oom" and ev.phase != "recover" else _worker_detail(kind, ev, e, w, t)
+            out.append((kind, ev, line))
     return out
 
 
@@ -145,20 +233,26 @@ def _worker_detail(kind: str, ev: AlertEvent, e: dict, w: dict, t: float) -> str
         return f"连续失败 {w['failures']} 次，退出码 {w['rc']}"
     if kind == "broken":
         return f"已 {elapsed} 无法读取状态"
-    return f"已 {elapsed} 无有效状态"
+    if kind == "missing":
+        return f"已 {elapsed} 无有效状态"
+    return f"持续 {elapsed}"
 
 
-def worker_summary(kind: str, phase: str, details: list[tuple[str, str]]) -> str:
-    """仅合并同收件人、同阶段的主机，处置建议只写一次。"""
-    title = _WORKER_RULES[kind][0]
+def alert_summary(kind: str, phase: str, details: list[tuple[str, str]]) -> str:
+    """仅合并同收件人、同阶段的异常，处置建议只写一次。"""
+    titles = {"disk": "共享盘采集失败", "collect": "后台采集异常"}
+    title = titles[kind] if kind in titles else _WORKER_RULES[kind][0]
     suffix = {"first": "", "escalate": "升级", "recover": "已恢复"}[phase]
-    count = f"（{len(details)} 台）" if len(details) > 1 else ""
+    unit = "项" if kind in titles else "台"
+    count = f"（{len(details)} {unit}）" if len(details) > 1 else ""
     by_detail: dict[str, list[str]] = {}
     for hid, line in details[:5]:
         by_detail.setdefault(line, []).append(hid)
     lines = "；".join(f"{'、'.join(ids)} {line}" for line, ids in by_detail.items())
+    if kind == "disk":
+        lines = details[0][1]
     if len(details) > 5:
-        lines += f"；另有 {len(details) - 5} 台"
+        lines += f"；另有 {len(details) - 5} {unit}"
     if phase != "recover":
         lines += {"slow": "，进程仍在，看板未自动替换，请检查 worker.log",
                   "missing": "，请检查 worker", "broken": "，请检查 status.json"}.get(kind, "")
@@ -172,10 +266,6 @@ class LinkState(TypedDict, total=False):
     started: float | None
     warned: list[int]
     lease_end: int
-
-
-class _Started(TypedDict):
-    started: float
 
 
 class _Warned(TypedDict):
@@ -249,11 +339,15 @@ def lease_deadline(until: str | float | None, margin_s: float = LEASE_DEADLINE_M
     return round(end - margin_s) if end is not None else None
 
 
+def container_changed(previous: float | None, started: float | None) -> bool:
+    return bool(previous and started and abs(started - previous) > 60)
+
+
 def container_step(hs: LinkState, started: float | None, label: str) -> ContainerEvent | None:
     """容器启动时刻：记下这次探到的 started；比上次记的变了（差 60 秒以上）就是换了新容器（续租或重启），
     已发的租期提醒清掉（新容器起算新租期），返回要记的 container_new 事件（kind、msg、started；调用方补 host、who 再记）；否则 None。"""
     ev: ContainerEvent | None = None
-    if started and hs.get("started") and abs(started - cast(_Started, hs)["started"]) > 60:
+    if started and container_changed(hs.get("started"), started):
         ev = {"kind": "container_new", "msg": f"{label} 换了新容器（{fmt_time(started)} 启动：续租或重启）", "started": round(started)}
         hs["warned"] = []
     if started:

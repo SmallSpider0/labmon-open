@@ -8210,14 +8210,13 @@ def _auto_grab_tick_locked(
         switched, affected = FG.check_lease_owner(LS.ident(), now)
     except FG.GrabCorruptError as exc:
         log(str(exc))
-        return [str(exc)]
+        msg = "抢卡状态文件损坏，已暂停自动抢卡，请检查 grab.json"
+        _grab_notify({}, msg, notify_fn=notify_fn)
+        return [msg]
     if switched:
         msg = f"检测到主备切换，已自动暂停/冻结 {len(affected)} 项自动抢卡任务，请人工核对后恢复"
         log_events([{"kind": "grab", "msg": msg}], now)
-        if notify_fn is not None:
-            notify_fn([msg], to=[])
-        else:
-            notify([msg], cat="fleet_ops")
+        _grab_notify({}, msg, notify_fn=notify_fn)
         return [msg]
 
     out += _recover_orphaned_grab(now, active_op=cur_op, notify_fn=notify_fn)
@@ -8295,12 +8294,9 @@ def _auto_grab_tick_locked(
 
             streak = FG.edit_state(_rec_glob_err)
             if tripped_ids:
-                tmsg = f"自动抢卡全局巡检连续 {streak} 次失败，已自动暂停 {len(tripped_ids)} 项待抢任务：{err}"
+                tmsg = f"自动抢卡全局巡检连续 {streak} 次失败，已自动暂停 {len(tripped_ids)} 项待抢任务"
                 log_events([{"kind": "grab", "msg": tmsg}], now)
-                if notify_fn is not None:
-                    notify_fn([tmsg], to=[])
-                else:
-                    notify([tmsg], cat="fleet_ops")
+                _grab_notify({}, tmsg, notify_fn=notify_fn)
                 out.append(tmsg)
             return out
 
@@ -8388,7 +8384,7 @@ def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | N
     except Exception as x:  # noqa: BLE001
         log(f"自动续租调度出错：{x}")
     try:
-        out += auto_grab_tick(cfg, hosts=hosts, t=t)
+        auto_grab_tick(cfg, hosts=hosts, t=t)  # 独立巡检也调它，抢卡通知在内部统一发送，返回值仅供诊断。
     except Exception as x:  # noqa: BLE001
         log(f"目标池自动抢卡调度出错：{x}")
     try:
