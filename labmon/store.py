@@ -91,7 +91,7 @@ class StoreStats(TypedDict):
     rows: dict[str, int]
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 _ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
@@ -694,6 +694,19 @@ _SCHEMA_STEPS = {
             PRIMARY KEY(pool_id, shared_id, resource, attempt_id)
         )""",
         "CREATE INDEX IF NOT EXISTS idx_public_active ON colab_public_refs(pool_id,attempt_id) WHERE active=1",
+    ),
+    10: (
+        """CREATE TABLE IF NOT EXISTS colab_public_submissions (
+            pool_id TEXT NOT NULL REFERENCES colab_pools(pool_id) ON DELETE CASCADE,
+            user TEXT NOT NULL COLLATE NOCASE, resource TEXT NOT NULL,
+            binding TEXT NOT NULL, source_id TEXT, state TEXT NOT NULL, updated_at REAL NOT NULL,
+            claim TEXT, publisher TEXT, target_id TEXT, error TEXT,
+            PRIMARY KEY(pool_id,user,resource)
+        )""",
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_public_publisher ON colab_public_submissions(pool_id)
+            WHERE state IN ('copying','finalizing')""",
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_public_name ON colab_public_submissions(pool_id,resource)
+            WHERE state IN ('finalizing','uncertain','published')""",
     ),
 }
 

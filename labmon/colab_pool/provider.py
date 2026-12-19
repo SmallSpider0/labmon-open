@@ -23,6 +23,15 @@ from .schedule import card_born_at, fits_lifetime
 from .pools import _POOL_SELECT, _pool_grab
 
 
+def public_assignment(pool, heartbeat):
+    """心跳只提示一项。供给端实际开工时再向主节点领取互斥许可。"""
+    if pool and pool["public_policy"] == "auto_append" and heartbeat.get("drive_public_ready"):
+        for row in pool["public_submissions"]:
+            if row["state"] == "pending":
+                return {"public_assignment": dict(user=row["user"], resource=row["resource"])}
+    return {}
+
+
 def record_grab_op_delivered(
     pool_id: str, op_id: str, delivered_at: float, *, payload=None, defer=False, claim=True,
     provider_boot_id: str | None = None, provider_sample_seq: int | None = None,

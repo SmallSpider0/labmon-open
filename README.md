@@ -109,6 +109,9 @@ labmon colab drive-login [--client-file <JSON>] [--no-browser] [--logout|--statu
 labmon colab drive-setup --pool colab:<池主> [--pool-root <目录>] [--json]          # 体检并一次就绪本机 Google Drive 目录共享与远端 VM 全自动三段同步（零外部同步依赖）
 labmon colab host token --pool colab:<池主> --save | install | status | uninstall | run    # 统一 Colab 池供给侧本机常驻守护（自动抢卡、Drive 目录授权与三段同步，升级迁移见 docs/colab-pool.md）
 labmon colab drive ls colab:maple --public --category datasets --json         # 查询本池公共资源，清单用 public=datasets/flowers-v1，任务从 $LABMON_PUBLIC 读取
+labmon colab drive push colab:bay --public datasets/orbit-v2 ./orbit-v2      # 成员投放，池主上传直接发布
+labmon colab drive submissions colab:bay --json                              # 查看提交与池级策略
+labmon colab drive publish colab:bay datasets/orbit-v2 --from mira            # 池主确认发布
 labmon colab drive ls|push|fetch colab:<池主> …                                # 成员本机纯 Python 查看目录、直传轻量源码或按任务/尝试核对清单取回产物与完整日志
 labmon update                                                # 旧式 labmon colab launch 已停用，池主升级后安装守护
 labmon colab host install --pool colab:<你的账号>

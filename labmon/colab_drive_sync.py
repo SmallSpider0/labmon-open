@@ -222,6 +222,15 @@ def public_source(item):
     return mime == FOLDER_MIME or bool(mime and not mime.startswith("application/vnd.google-apps.") and "size" in item)
 
 
+def permission_identity(permission_id):
+    """仅对比账号标识摘要。"""
+    return hashlib.sha256(permission_id.encode()).hexdigest() if valid_drive_id(permission_id) else ""
+
+
+def valid_drive_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value))
+
+
 def public_binding(config):
     """仅传递经体检的目录身份，不能将供给端本地配置发给成员或任务。"""
     if not isinstance(config, dict):
@@ -231,7 +240,7 @@ def public_binding(config):
     if not isinstance(ids, dict) or set(ids) != set(SYNC_ASSETS):
         raise DriveSyncError("缺少公共分类绑定", kind="binding_conflict")
     values = [shared, *ids.values()]
-    if (not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", v) for v in values)
+    if (not all(valid_drive_id(v) for v in values)
             or len(set(values)) != len(values)):
         raise DriveSyncError("公共目录绑定无效", kind="binding_conflict")
     return dict(shared_id=shared, shared_category_ids=dict(ids))
@@ -276,6 +285,8 @@ def enforce_user_fence(
     segs = strip_remote_prefix(remote_spec)
     pr_raw = (pool_root or "").strip()
     u_raw = (user or "").strip()
+    if write and (allow_shared_write or any(a == "shared" and b in SYNC_ASSETS for a, b in zip(segs, segs[1:]))):
+        raise DriveSyncError("公共资源只允许通过 drive push --public 追加新版本", kind="fence")
     if not pr_raw and not u_raw:
         return segs
     if not pr_raw or not u_raw:
@@ -289,13 +300,8 @@ def enforce_user_fence(
     sub = segs[len(root_segs):]
     if len(sub) >= 2 and sub[0] == "users" and sub[1] == u:
         return segs
-    if len(sub) >= 2 and sub[0] == "shared" and sub[1] in SYNC_ASSETS:
-        if not write or allow_shared_write:
-            return segs
-        raise DriveSyncError(
-            f"共享资产目录只读，默认禁止直接写入：{remote_spec!r}（仅显式共享上传允许写 shared/）",
-            kind="fence",
-        )
+    if not write and len(sub) >= 2 and sub[0] == "shared" and sub[1] in SYNC_ASSETS:
+        return segs
     raise DriveSyncError(
         f"路径围栏拒绝访问：{remote_spec!r}（成员 {u} 仅允许访问 {pr_raw}/users/{u}/... 与只读 {pr_raw}/shared/...）",
         kind="fence",
@@ -743,6 +749,7 @@ class DriveV3Client:
     ) -> None:
         self.quota_project = quota_project
         self.strict_paths = strict_paths
+        self.reject_shortcuts = strict_paths
         self._token_lock = threading.RLock()
         self._token_provider = token_provider
         self._seen_tokens: Set[str] = set()
@@ -1004,7 +1011,7 @@ class DriveV3Client:
             qs = urllib.parse.urlencode(self._list_params(q, page_token))
             data = self._request_json("GET", f"{DRIVE_API_BASE}/files?{qs}", deadline=deadline)
             for item in data.get("files") or []:
-                if self.strict_paths and item.get("mimeType") == SHORTCUT_MIME:
+                if self.reject_shortcuts and item.get("mimeType") == SHORTCUT_MIME:
                     raise DriveSyncError("拒绝沿快捷方式越出目录", kind="binding_conflict")
                 all_items.append(item)
             if deadline is not None and float(self._monotonic()) >= float(deadline):
@@ -1180,9 +1187,9 @@ class DriveV3Client:
         raise DriveSyncError("授权未确认", kind="network")
 
     @staticmethod
-    def check_reader(rows, email):
+    def check_reader(rows, email, *, all_nonowners=False):
         for p in rows:
-            if (p.get("type") in ("anyone", "group", "domain") or
+            if (all_nonowners and p.get("role") != "owner" or p.get("type") in ("anyone", "group", "domain") or
                     email and (p.get("emailAddress") or "").casefold() == email.casefold()):
                 if p.get("role") != "reader" or any(d.get("role", "reader") != "reader" for d in p.get("permissionDetails", [])):
                     raise DriveSyncError("存在外部权限，无法确认公共区只读", kind="permission_conflict")
@@ -1308,8 +1315,8 @@ class DriveV3Client:
         return True
 
     def get_file_meta(self, file_id: str) -> Dict[str, Any]:
-        """按文件 ID 补查 size 与 md5Checksum，用于上传回包字段缺失时的强制复核。"""
-        qs = urllib.parse.urlencode({"supportsAllDrives": "true", "fields": "id,name,mimeType,size,md5Checksum,modifiedTime"})
+        """按 ID 复核归属、位置及上传回包缺失的校验字段。"""
+        qs = urllib.parse.urlencode({"supportsAllDrives": "true", "fields": "id,name,mimeType,size,md5Checksum,modifiedTime,parents,ownedByMe,trashed"})
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id, safe='')}?{qs}"
         return self._request_json("GET", url)
 
@@ -1631,6 +1638,7 @@ class DriveV3Client:
         name: str,
         file_bytes: bytes,
         existing_id: Optional[str],
+        *, create_only=False,
     ) -> Dict[str, Any]:
         """multipart 上传：非幂等 POST 遇回包丢失先对账远端再决定是否重试，绝不制造重名文件。"""
         expected_md5 = hashlib.md5(file_bytes).hexdigest()
@@ -1687,6 +1695,8 @@ class DriveV3Client:
                             with self._lock:
                                 self._children_cache.setdefault(parent_id, {})[name] = found
                             return found
+                        if create_only:
+                            raise DriveSyncError("暂存文件冲突", kind="binding_conflict")
                         cur_eid = str(found["id"])
         raise DriveSyncError(f"multipart 上传重试耗尽：{name}", kind="network")
 
@@ -1773,6 +1783,7 @@ class DriveV3Client:
         file_size: int,
         local_md5: str,
         existing_id: Optional[str],
+        *, create_only=False,
     ) -> Dict[str, Any]:
         cur_existing_id = existing_id
         for session_try in range(3):
@@ -1783,6 +1794,8 @@ class DriveV3Client:
                     rem_md5 = str(found.get("md5Checksum") or "").lower()
                     if rem_sz == file_size and rem_md5 == local_md5:
                         return found
+                    if create_only:
+                        raise DriveSyncError("暂存文件冲突", kind="binding_conflict")
                     cur_existing_id = str(found["id"])
             upload_url = self._init_resumable_session(parent_id, name, file_size, cur_existing_id)
             finished = self._stream_resumable_chunks(upload_url, local_path, file_size, name)
@@ -1883,11 +1896,14 @@ class DriveV3Client:
         *,
         existing_id: Optional[str] = None,
         protected_ids: Optional[Set[str]] = None,
+        create_only: bool = False,
     ) -> Dict[str, Any]:
         """上传单文件（MD5+size 一致跳过；保护已提交 ID 严禁原地覆盖；小文件 multipart、大文件 308 续传）。"""
         name = remote_name or local_path.name
         local_md5, file_size = compute_file_md5_and_size(local_path, self.progress)
-        children = self.list_children(parent_id, use_cache=True)
+        if create_only and existing_id:
+            raise DriveSyncError("新建文件不能指定已有目标", kind="binding_conflict")
+        children = {} if create_only else self.list_children(parent_id, use_cache=True)
         existing = children.get(name)
         eid = existing_id
         if eid is None and existing and existing.get("mimeType") != FOLDER_MIME and existing.get("id"):
@@ -1901,9 +1917,11 @@ class DriveV3Client:
             raise DriveSyncError(f"拒绝原地覆盖已提交不可变文件 ID：{eid}（{name}）", kind="manifest")
 
         if file_size <= self.multipart_max_bytes:
-            res = self._upload_multipart_bytes(parent_id, name, local_path.read_bytes(), eid)
+            res = self._upload_multipart_bytes(parent_id, name, local_path.read_bytes(), eid, create_only=create_only)
         else:
-            res = self._upload_resumable(parent_id, name, local_path, file_size, local_md5, eid)
+            res = self._upload_resumable(parent_id, name, local_path, file_size, local_md5, eid, create_only=create_only)
+        if create_only:
+            _check_uploaded_meta(self, res, name, file_size, local_md5)
         with self._lock:
             self._children_cache.setdefault(parent_id, {})[name] = res
         return res
@@ -2131,10 +2149,9 @@ def _load_manifest_by_name(
 
 def valid_delivery(receipt):
     """供给端与看板共用的产物目录及两份代次格式。"""
-    return all(isinstance(receipt.get(k), str) and re.fullmatch(pattern, receipt[k])
-               for k, pattern in (("folder_id", r"[A-Za-z0-9_-]{1,256}"),
-                                  ("generation", r"[A-Za-z0-9_.-]{1,128}"),
-                                  ("final_gen", r"[A-Za-z0-9_.-]{1,128}")))
+    return valid_drive_id(receipt.get("folder_id")) and all(
+        isinstance(receipt.get(k), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", receipt[k])
+        for k in ("generation", "final_gen"))
 
 
 def delivery_proof(folder_id, generation, final_gen):
@@ -2791,10 +2808,30 @@ def _check_lease(cfg):
         raise DriveSyncError("租约身份或交付窗口已变更", kind="fence")
 
 
+def _manual_destination(client, cfg, spec):
+    """显式根 ID 也要核对祖先。托管路径已经由 _bind_personal_root 按 ID 锁定。"""
+    parts = enforce_user_fence(spec, pool_root=cfg.get("pool_root") or "", user=cfg.get("user") or "",
+                               allow_shared_write=bool(cfg.get("allow_shared_write")))
+    if not cfg.get("automatic"):
+        if not client.reject_shortcuts:
+            # 手工补传仍能修复旧断点清单，但不得复用之前读取时解析过的快捷方式。
+            with client._lock:
+                client.reject_shortcuts = True
+                client._folder_id_cache.clear()
+                client._children_cache.clear()
+        fid = client.root_id
+        while fid and fid != "root":
+            meta = client.get_file_meta(fid)
+            if (meta.get("id") != fid or meta.get("mimeType") != FOLDER_MIME or meta.get("trashed")
+                    or meta.get("name") == "shared"):
+                raise DriveSyncError("手工同步不能写入公共目录或未核实的目录", kind="fence")
+            parents = meta.get("parents") or []
+            fid = parents[0] if parents else ""
+    return parts
+
+
 def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """4-Pass Seqlock + 不可变 Generation Manifest 断点推送（中途崩溃保旧代、同代幂等、真实物理回收）。"""
-    pool_root = str(cfg.get("pool_root") or "")
-    user = str(cfg.get("user") or "")
     ckpt_remote_spec = str(cfg.get("ckpt_remote_spec") or "")
     src = Path(cfg.get("ckpt_src_dir") or "/content/work/checkpoints")
     snap = Path(cfg.get("snap_dir") or f"{src}._snap_{uuid.uuid4().hex[:6]}")
@@ -2806,7 +2843,7 @@ def action_push_ckpt(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, An
     attempt_id = str(cfg.get("attempt_id") or os.environ.get(ATTEMPT_ENV_KEY) or "").strip() or None
     state_path = src / SYNC_STATE_FILE
 
-    ckpt_segs = enforce_user_fence(ckpt_remote_spec, pool_root=pool_root, user=user, write=True)
+    ckpt_segs = _manual_destination(client, cfg, ckpt_remote_spec)
     if not src.is_dir() or not any(p.name != SYNC_STATE_FILE for p in src.iterdir()):
         return {"marker": "CKPT_SYNC_EMPTY", "generation": "", "token": ""}
 
@@ -2965,9 +3002,6 @@ def _verified_output(cfg, receipt, final_gen):
 
 def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """汇总日志与输出产物上传，严禁空交付误报成功，逐文件校验 MD5/size 并提交绑定 run_id 的最终清单。"""
-    pool_root = str(cfg.get("pool_root") or "")
-    user = str(cfg.get("user") or "")
-    allow_shared = bool(cfg.get("allow_shared_write", False))
     allow_empty = bool(cfg.get("allow_empty", False))
     dest_remote_spec = str(cfg.get("dest_remote_spec") or "")
     base_dir = Path(cfg.get("base_dir") or "/content/work")
@@ -2980,9 +3014,7 @@ def action_push_out(client: DriveV3Client, cfg: Dict[str, Any]) -> Dict[str, Any
     attempt_id = str(cfg.get("attempt_id") or os.environ.get(ATTEMPT_ENV_KEY) or "").strip() or None
     state_path = (ckpt_dir / SYNC_STATE_FILE) if ckpt_dir else None
 
-    dest_segs = enforce_user_fence(
-        dest_remote_spec, pool_root=pool_root, user=user, write=True, allow_shared_write=allow_shared,
-    )
+    dest_segs = _manual_destination(client, cfg, dest_remote_spec)
     # 临时暂存目录统一建在系统 /tmp 下（脱离 base_dir/out_dir 源树，防 --out-dir 指向 base_dir 或祖先时递归复制自身）
     stage = Path(tempfile.mkdtemp(prefix="labmon_drive_out_"))
     # P0-1 & R2-P1：上传前固定当前断点快照（含未恢复的 ckpt_err_kind），防旧产物覆盖新断点或抹除未恢复的断点同步错误

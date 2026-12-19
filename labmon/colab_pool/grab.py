@@ -46,6 +46,7 @@ from .pools import (
     need_pool_member, need_pool_owner, save_drive_summary,
 )
 from .provider import (
+    public_assignment,
     _advance_sample_watermark_in_tx, _ensure_lease_owner_checked_in_tx, flush_pool_side_effects,
     is_pool_dispatch_frozen,
 )
@@ -1268,6 +1269,7 @@ def handle_provider_heartbeat(
         "reconcile_accepted": bool(hb_rec.get("reconciled")),
         "guard_bindings": bindings,
         "accepted_guard_event_ids": accepted, "sync_assignments": assignments,
+        **public_assignment(pool, hb_rec),
         "tick": (tick_out.get("pools") or {}).get(pid),
         "pool_members": list(pool["members"]) if pool else [owner],
         **({"drive_targets": drive_plan.scan_targets(pid, body.get("owner_folder_id"))}

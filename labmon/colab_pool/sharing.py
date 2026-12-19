@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import json
-import re
 import secrets
 
-from .. import store as DB
+from .. import colab_drive_sync as DS, store as DB
 
 OPS = {"drive_grant", "drive_revoke"}
 TRANSIENT_ERRORS = frozenset({"network", "rate_limit"})
@@ -133,7 +132,6 @@ def set_share_target_in_tx(conn, pid, user, email, now, *, accepted=None, leavin
 
 def public_root_matches(pid, raw):
     """供给端丢失本地配置后重新体检，也不能静默更换看板已绑定的目录。"""
-    from .. import colab_drive_sync as DS
     try:
         binding = DS.public_binding(raw)
     except DS.DriveSyncError:
@@ -145,7 +143,6 @@ def public_root_matches(pid, raw):
 
 def bind_root(conn, pid, raw, now):
     """首次体检补齐已有成员的期望授权，拒绝静默更换绑定。"""
-    from .. import colab_drive_sync as DS
     try:
         binding = DS.public_binding(raw)
     except DS.DriveSyncError:
@@ -170,6 +167,10 @@ def _target(conn, pid, user, email, now, accepted, leaving, scope, folder=None):
         r = _one(conn, "pool_id=? AND user=?", (pid, user), scope)
     elif r["desired_email"] != email or leaving or accepted:
         r["generation"] += 1
+        # 退池或换号与旧代次提交失效同事务，保留已取得最终许可的名称。
+        if scope == "personal":
+            conn.execute("""DELETE FROM colab_public_submissions WHERE pool_id=? AND user=?
+                            AND state IN ('pending','failed','copying')""", (pid, user))
     if accepted or leaving:
         r["accepted_invite"] = accepted
     r["desired_email"] = email
@@ -267,7 +268,7 @@ def materialize(pid, cmd):
 def _record_grant(r, body):
     from .model import ColabPoolError
     fid, perm = body.get("folder_id"), body.get("permission_id")
-    if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", v) for v in (fid, perm)):
+    if not all(DS.valid_drive_id(v) for v in (fid, perm)):
         raise ColabPoolError(400, "缺少目录或权限标识")
     if r["folder_id"] and r["folder_id"] != fid:
         raise ColabPoolError(409, "目录绑定不一致")
@@ -312,7 +313,7 @@ def apply_ack(pid, body, now):
             if grant and body.get("uncertain") is True:
                 # 写入结果未知，先按原目标对账。不得无依据删除外部权限。
                 fid = body.get("folder_id")
-                if not isinstance(fid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", fid) or r["folder_id"] not in (None, fid):
+                if not DS.valid_drive_id(fid) or r["folder_id"] not in (None, fid):
                     raise ColabPoolError(409, "未确认的授权缺少原目录绑定")
                 r.update(uncertain_email=r["op_email"], folder_id=fid)
                 if r["desired_email"] != r["op_email"] or r["retired"] == 1:

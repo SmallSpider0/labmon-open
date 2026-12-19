@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 import shlex
 import sqlite3
 
@@ -180,9 +179,12 @@ def start_delivery(card, now):
         card.setdefault("delivery_until", now+RESULT_RESCUE_HARD_S)
 
 
+def ready(binding):
+    return bool(binding and binding["state"] == "shared" and binding["folder_id"])
+
+
 def matches(plan, binding):
-    return bool(binding and binding["state"] == "shared" and binding["folder_id"]
-                and all(binding[k] == plan.get(k) for k in ("binding_id", "binding_generation")))
+    return bool(ready(binding) and all(binding[k] == plan.get(k) for k in ("binding_id", "binding_generation")))
 
 
 def valid_start(conn, pid, card):
@@ -208,7 +210,7 @@ def valid_start(conn, pid, card):
 
 
 def web_link(fid):
-    if not isinstance(fid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", fid):
+    if not DS.valid_drive_id(fid):
         raise ColabPoolError(400, "目录标识不合法")
     return "https://drive.google.com/drive/folders/" + fid
 

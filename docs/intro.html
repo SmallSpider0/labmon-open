@@ -1892,7 +1892,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
 
           <rect class="band" x="18" y="184" width="222" height="44" rx="6"/>
           <text class="t" x="32" y="204">Google Drive 云盘</text>
-          <text class="s" x="32" y="220">个人读写 · 公共资源只读复用</text>
+          <text class="s" x="32" y="220">个人投放 · 池主发布 · 公共只读</text>
 
           <rect class="node-k" x="316" y="18" width="214" height="210" rx="6"/>
           <text class="t" x="330" y="42">看板</text>
@@ -1933,7 +1933,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     <details><summary>临时实例何时需要处理？</summary><div class="in">
       <ul>
         <li>同池共享容器，按资源余量和 <code>par=</code> 同卡并行。写 <code>vram=</code> 或有历史峰值才可拼卡，<code>excl=gpu</code> 独占。同一用户同一项目共用输入和缓存，日志和断点按任务分开，池主可限制拼卡。</li>
-        <li>供给端同步就绪后自动完成开跑前拉取、运行中断点增量回传与结束后产物和完整日志交付；成员本机用 <code>drive push</code> 仅传轻量源码，清单用 <code>public=datasets/flowers-v1</code> 声明公共资源，任务从 <code>$LABMON_PUBLIC</code> 读取，结束后优先执行 <code>wait</code> 或页面给出的 <code>drive fetch</code> 命令取回。</li>
+        <li>供给端同步就绪后自动完成开跑前拉取、运行中断点增量回传与结束后产物和完整日志交付；成员用 <code>push --project</code> 传源码，用 <code>push --public</code> 投放资源。发布后清单用 <code>public=datasets/flowers-v1</code> 声明公共资源，任务从 <code>$LABMON_PUBLIC</code> 读取，结束后优先执行 <code>wait</code> 或页面给出的 <code>drive fetch</code> 命令取回。</li>
         <li>供给端失联满 3 分钟会自动冻结新派单并向有计费卡的池主推送提醒；正常上传产物不报抢救，仅回传失败或超时进入 25 分钟限时抢救窗，抢救期间勿删目录或强行释卡，本机彻底断网时由实例独立兜底止损。</li>
         <li>成员收到邀请后在「Colab池」确认本人 Google 邮箱即可入池排队，供给端授予个人目录读写和公共目录只读权限；离池或清空邮箱自动撤销托管授权并保留历史文件，本人产物链接、取回命令与「共享盘 → Google Drive」两区白名单目录占用仅对有效成员按权限可见。</li>
         <li>装好 labmon skill 后，实验 AI 用 <code>labmon colab pools</code> 查可用池。仅当项目限制算力范围时，才需在项目设置勾选此池。任务进队后自动抢卡，跑完空闲后释卡。手工卡年龄未知时只接无估时任务。热卡满 22 小时停接，复用时预计赶不上 23.5 小时收尾线就换卡，新卡首单可越线。长任务请存断点。池主在「高级策略」设余额保护线与每人近 7 天 CU 上限，触线只停新单。在「自动抢卡」对比显存、内存与参考消耗，勾选实例、调序并设置巡检间隔。固定高内存无需勾选开关。</li>

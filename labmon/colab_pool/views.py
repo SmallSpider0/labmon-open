@@ -14,7 +14,7 @@ from .. import util
 from ..state import snapshot, file_sig, read_rows_since, state_dir
 from ..worker import pure as WP
 
-from . import sharing
+from . import contributions, sharing
 from .attempts import _occupied_pool_slots_in_conn, _prefetch_board_deps_for_pool, _queue_plan_in_conn, active_pool_hosts_map
 from .grab import _try_count, _visible_next_check
 from .schedule import card_deadline, draining, packing_history, _forecast_slots, _ordered_intents, _running_end
@@ -2125,6 +2125,8 @@ def overview_pools_for_user(who: Actor) -> list[dict[str, Any]]:
                 "queues_count": p["queues_count"],
                 "job_counts": p["job_counts"],
                 "active_leases": p["active_leases"],
+                "public_policy": p["public_policy"],
+                "public_submissions": p["public_submissions"],
                 "drive_summary": p["drive_summary"],
                 "drive_storage": p["drive_storage"],
                 "cu_summary": p.get("cu_summary"),
@@ -2196,6 +2198,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         pstate = _json_loads_dict(row[9]) if row is not None else {}
         grab = _norm_colab_grab(pstate.get("grab"))
         targets = _pool_effective_targets(row, grab)
+        public = contributions.view(conn, pid, pstate, None if is_own else _actor_name(who))
         if row:
             grab["next_check_at"] = _visible_next_check(conn, pid, grab, targets, now, row[3], pstat["online"] and pstat["reconciled"])
         cards = list(grab["warm_cards"].values())
@@ -2233,6 +2236,7 @@ def get_pool_host_view(pool_id: str, *, who: Actor | str | None, t: float | None
         provider_view["sessions"] = [{k: s.get(k) for k in ("name", "status", "accel", "high_mem", "managed", "adopted")} for s in sessions]
     return {
         **summary,
+        **public,
         "ok": True,
         "pool_id": pid,
         "is_owner": is_own,

@@ -506,7 +506,7 @@ def drive_identity(about):
     """Google 账号标识只在本机作散列比对。"""
     user = about.get("user")
     pid = user.get("permissionId") if isinstance(user, dict) else None
-    return hashlib.sha256(pid.encode()).hexdigest() if isinstance(pid, str) and pid.strip() else ""
+    return CDS.permission_identity(pid)
 
 
 def _entry_size_bytes(item: Dict[str, Any]) -> int:
@@ -653,7 +653,7 @@ def member_folders(entries):
 
 def copy_folder_id(raw, out):
     fid = raw.get("folder_id")
-    if isinstance(fid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", fid):
+    if CDS.valid_drive_id(fid):
         out["folder_id"] = fid
 
 
@@ -695,6 +695,7 @@ def aggregate_pool_drive_usage(
 
     shared_by_cat: Dict[str, int] = {k: 0 for k in POOL_ASSETS}
     shared_by_cat["other"] = 0
+    incoming: Dict[str, int] = {}
     by_user_bytes: Dict[str, int] = {}
     by_user_projs: Dict[str, dict] = {}
     folder_rows = []
@@ -733,6 +734,8 @@ def aggregate_pool_drive_usage(
             if is_dir and len(sub) == 2:
                 folder_rows.append(dict(item, Path="/".join(sub)))
             by_user_bytes[uname] = by_user_bytes.get(uname, 0) + sz
+            if depth >= 3 and sub[2] == "incoming":
+                incoming[uname] = incoming.get(uname, 0) + sz
             if depth >= 4 and sub[2] == "projects" and (CDS._IDENT_RE.fullmatch(sub[3]) or sub[3] == "其他"):
                 count_drive_dir(by_user_projs.setdefault(uname, {}), sub[3], sub[4:], sz, is_dir)
         else:
@@ -755,6 +758,8 @@ def aggregate_pool_drive_usage(
             "projects": {r["name"]: r["bytes"] for r in dirs},
             "project_dirs": dirs,
         }
+        if uname in incoming:
+            by_user[uname]["incoming_bytes"] = incoming[uname]
         copy_folder_id({"folder_id": folders.get(uname)}, by_user[uname])
     shared_total = sum(shared_by_cat.values())
     users_total = sum(u["bytes"] for u in by_user.values())
@@ -763,6 +768,7 @@ def aggregate_pool_drive_usage(
     res: Dict[str, Any] = {
         "pool_root": norm_root,
         "shared": int(shared_total),
+        "incoming_bytes": sum(incoming.values()),
         "shared_by_cat": shared_by_cat,
         "shared_dirs": drive_dirs(public.values(), public=True, rank=False),
         "users_bytes": users_total + overflow_bytes,
@@ -780,8 +786,9 @@ def aggregate_pool_drive_usage(
 
 def owner_summary(summary):
     """看板与本机预演共用。成员只保留总量和在池状态。"""
-    safe = {k: summary[k] for k in ("shared", "trash", "at", "truncated") if k in summary}
-    safe["by_user"] = {name: dict(bytes=row["bytes"], in_pool=row.get("in_pool", True))
+    safe = {k: summary[k] for k in ("shared", "trash", "at", "truncated", "incoming_bytes") if k in summary}
+    safe["by_user"] = {name: dict(bytes=row["bytes"], in_pool=row.get("in_pool", True),
+                                 **({"incoming_bytes": row["incoming_bytes"]} if "incoming_bytes" in row else {}))
                        for name, row in summary.get("by_user", {}).items()}
     return safe
 
@@ -971,6 +978,8 @@ def normalize_pool_drive_summary(raw: object) -> Optional[Dict[str, Any]]:
                     assert pb is not None
                     projs[pname] = pb
             entry["projects"] = projs
+        if "incoming_bytes" in uobj:
+            entry["incoming_bytes"] = _nonneg_int(uobj["incoming_bytes"], "incoming_bytes")
         copy_folder_id(uobj, entry)
         normalize_dirs(uobj, entry)
         by_user[uname] = entry
@@ -983,6 +992,8 @@ def normalize_pool_drive_summary(raw: object) -> Optional[Dict[str, Any]]:
         "total": shared + other + sum(u["bytes"] for u in by_user.values()),
     }
     normalize_dirs(raw, out)
+    if "incoming_bytes" in raw:
+        out["incoming_bytes"] = _nonneg_int(raw["incoming_bytes"], "incoming_bytes")
     if "users_bytes" in raw:
         out["users_bytes"] = _nonneg_int(raw["users_bytes"], "pool_summary.users_bytes")
     if raw.get("by_user_truncated") is True:
@@ -1281,18 +1292,10 @@ def run_remote_drive_action(
         return result
 
 
-def run_local_drive_action(
-    action: str,
-    payload: Dict[str, Any],
-    *,
-    auth_provider: DriveAuthProvider,
-    opener: Optional[urllib.request.OpenerDirector] = None,
-) -> Dict[str, Any]:
-    """在本机直接运行纯 Python Drive v3 同步（支持成员本机双向取放共享文件夹资产/产物）。"""
-    _check_payload_fence(action, payload)
+def local_client(auth_provider, opener, payload):
     auth = auth_provider.local_auth(force_refresh=False)
     root_fid = str(payload.get("root_folder_id") or auth.get("root_folder_id") or "")
-    client = CDS.DriveV3Client(
+    return CDS.DriveV3Client(
         access_token=str(auth["access_token"]),
         quota_project=auth_provider.quota_project,
         strict_paths=bool(payload.get("personal_root") or payload.get("public_binding")),
@@ -1302,6 +1305,19 @@ def run_local_drive_action(
         opener=opener or _LocalDriveOpener(auth_provider),
         max_workers=int(payload.get("max_workers") or CDS.DEFAULT_WORKERS),
     )
+
+
+def run_local_drive_action(
+    action: str,
+    payload: Dict[str, Any],
+    *,
+    auth_provider: DriveAuthProvider,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+) -> Dict[str, Any]:
+    """在本机直接运行纯 Python Drive v3 同步（支持成员本机双向取放共享文件夹资产/产物）。"""
+    _check_payload_fence(action, payload)
+    client = local_client(auth_provider, opener, payload)
+    root_fid = client.root_id
     if payload.get("personal_root") and action in ("push_input", "pull", "ls") and (action in ("push_input", "ls") or payload.get("fetch")):
         client.get_folder_capabilities(root_fid)
     if action == "ls" and payload.get("public_binding"):
@@ -1424,7 +1440,6 @@ def sync_remote_push_out(
     pool_root: str = "",
     user: str = "",
     root_folder_id: str = "",
-    allow_shared_write: bool = False,
     colab_bin: Optional[str] = None,
     colab_config: Optional[str] = None,
     server: Optional[str] = None,
@@ -1439,7 +1454,6 @@ def sync_remote_push_out(
         "run_id": run_id,
         "attempt_id": attempt_id,
         "root_folder_id": root_folder_id,
-        "allow_shared_write": allow_shared_write,
     }
     if out_dir:
         payload["out_dir"] = out_dir
@@ -1474,6 +1488,10 @@ def _add_common_drive_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--timeout", type=float, default=DEFAULT_SYNC_TIMEOUT_S, help="单次远端同步超时秒数（默认 300）")
 
 
+PUBLIC_COMMANDS = {"publish": "发布成员投放", "reject": "拒绝成员投放", "withdraw": "撤回本人投放",
+                   "submissions": "列出公共资源提交", "policy": "设置公共资源协作策略"}
+
+
 def build_drive_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="labmon colab drive",
@@ -1481,10 +1499,27 @@ def build_drive_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="action", required=True)
 
+    for action, help_text in PUBLIC_COMMANDS.items():
+        command = sub.add_parser(action, help=help_text)
+        command.add_argument("pool_id")
+        command.add_argument("--json", action="store_true")
+        if action == "policy":
+            from .colab_pool.contributions import POLICIES
+            command.add_argument("policy", choices=POLICIES)
+        elif action != "submissions":
+            command.add_argument("resource")
+            if action != "withdraw":
+                command.add_argument("--from", dest="user", required=True)
+
     for action in ("push", "fetch"):
-        personal = sub.add_parser(action, help="直传本人项目轻量输入" if action == "push" else "取回本次产物和完整日志")
+        personal = sub.add_parser(action, help="直传轻量源码或投放公共资源" if action == "push" else "取回本次产物和完整日志")
         personal.add_argument("pool_id")
-        personal.add_argument("--project", required=True)
+        if action == "push":
+            mode = personal.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--project")
+            mode.add_argument("--public", metavar="分类/名称", help="上传单文件或目录，追加公共资源版本")
+        else:
+            personal.add_argument("--project", required=True)
         personal.add_argument("--json", action="store_true")
         if action == "push":
             personal.add_argument("source", type=Path)
@@ -1525,7 +1560,6 @@ def build_drive_parser() -> argparse.ArgumentParser:
     p_out.add_argument("--log", dest="log_file", default=None, help="可选：作业日志路径（默认 <base-dir>/job.log）")
     p_out.add_argument("--ckpt-dir", default=None, help="可选：断点目录（用于写入 .sync_state.json 随 Agent 上报与释卡握手）")
     p_out.add_argument("--attempt-id", default="", help="可选：当前池租约 attempt_id（开启 require_drive_sync 时写入 .sync_state.json 用于收敛校验）")
-    p_out.add_argument("--allow-shared-write", action="store_true", help="显式允许向 <pool_root>/shared/{datasets,weights,envs}/ 写入共享资产")
     return ap
 
 
@@ -1546,7 +1580,7 @@ def resolve_pool_drive(pid, provider, *, push=False, public=False):
             raise DriveAuthError("公共目录尚未就绪，请核对成员资格与只读授权")
         binding = CDS.public_binding(drive)
         drive = dict(folder_id=binding["shared_id"], public_binding=binding, usage=drive.get("usage", {}))
-    elif drive.get("state") != "shared" or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", drive.get("folder_id") or ""):
+    elif drive.get("state") != "shared" or not CDS.valid_drive_id(drive.get("folder_id")):
         raise DriveAuthError("个人目录尚未共享，请运行 labmon colab pools")
     provider.checked_auth()
     if provider.scope_level != "full" or (push and pool.get("drive_scope_level") == "app_only"):
@@ -1677,6 +1711,11 @@ def drive_cli(
     a = ap.parse_args(list(argv))
     if a.action == "ls" and (a.public and (a.path is not None or a.project is not None) or a.category and not a.public):
         ap.error("--public 仅可搭配 --category 与 --json，--category 须与 --public 同用")
+    if a.action == "push" and a.public is not None and a.drive is not None:
+        ap.error("--drive 仅用于 --project")
+    if a.action in PUBLIC_COMMANDS or a.action == "push" and a.public is not None:
+        from . import colab_public
+        return colab_public.command(a, auth_provider or DriveAuthProvider(), opener)
     if a.action in ("push", "fetch", "ls"):
         return _personal_command(a, auth_provider or DriveAuthProvider(), opener)
     provider = auth_provider or DriveAuthProvider(root_folder_id=a.root_folder_id or None)
@@ -1721,7 +1760,6 @@ def drive_cli(
             "run_id": a.run_id,
             "attempt_id": a.attempt_id,
             "root_folder_id": a.root_folder_id,
-            "allow_shared_write": bool(a.allow_shared_write),
             "pool_root": a.pool_root,
             "user": a.user,
             "max_workers": a.workers,
