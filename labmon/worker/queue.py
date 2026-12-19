@@ -706,7 +706,7 @@ def masters(p, src):
 
 
 def check_needs(job, env):
-    """清单行尾 needs= 声明的本地依赖：每项展开后的路径、此刻匹配到的文件、缺了怎么补。
+    """清单行尾 needs= 声明的文件依赖：每项展开后的路径、此刻匹配到的文件、缺了怎么补。
     写了来源（needs=$W/w0.pt<$WC/w0.pt，来源可以是目录）的，缺了先从共享盘主副本拷（copy：要拷的 [(主副本, 本地)]），
     主副本还没有时这格跑成功后写回（publish）；没写来源的看命令会不会自己补（先 [ -f 路径 ] || 重新生成）。
     how：copy（从共享盘主副本拷）/ redo（命令自己重算）/ None（补不了）；页面上的文字由看板写。"""
@@ -739,9 +739,27 @@ def stage(pairs):
     return len(pairs), n
 
 
-def local_deps(queues, data_root, envs):
-    """续租会重启容器、清空本地盘：待跑任务（含正在跑的，中断后要重跑）needs= 声明的、此刻在本地盘上的文件。"""
-    shared = os.path.realpath(data_root)
+def need_mounts(roots):
+    """与依赖文件一样解析挂载点的真实路径，空根不能展开成当前目录。"""
+    if isinstance(roots, str):
+        roots = (roots,)
+    shared = tuple(os.path.realpath(r) for r in roots if r)
+    return shared, os.path.realpath(_C.LOCAL)
+
+
+def local_need(path, mounts):
+    """嵌套目录按最具体的根归类，同根时沿用共享挂载。"""
+    shared, local = mounts
+    if not shared:
+        return True
+    real = os.path.realpath(path)
+    mount = _P.matching_mount(real, shared)
+    return mount is None or (_P.path_under(real, local) and not _P.path_under(mount, local))
+
+
+def local_deps(queues, shared_roots, envs):
+    """只汇总续租会清空的现有本地文件。混合声明的补法也只取对应的本地项。"""
+    mounts = need_mounts(shared_roots)
     rows = []
     for q in queues:
         for line in (_C.read(q["jobs_path"], "") or "").splitlines():
@@ -752,11 +770,15 @@ def local_deps(queues, data_root, envs):
             if not needs or any(os.path.exists(os.path.join(q["state"], name + ext)) for ext in (".done", ".failed")):
                 continue
             chk = check_needs({"name": name, "cmd": cmd, "needs": needs, "project": q["project"]}, envs(q))
-            files = [f for c in chk for f in c["files"] if not _P.path_under(os.path.realpath(f), shared)]
+            files, hows = [], set()
+            for c in chk:
+                for f in c["files"]:
+                    if local_need(f, mounts):
+                        files.append(f)
+                        hows.add(c["how"])
             if files:
-                hows = {c["how"] for c in chk}
                 rows.append({"project": q["project"], "queue": q["jobs"], "job": name, "files": files,
-                             "bytes": sum(os.path.getsize(f) for f in files), "heal": all(c["heal"] for c in chk),
+                             "bytes": sum(os.path.getsize(f) for f in files), "heal": None not in hows,
                              "how": None if None in hows else "copy" if hows == {"copy"} else "redo" if hows == {"redo"} else "mixed"})
     return rows
 

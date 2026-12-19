@@ -238,38 +238,48 @@ def standalone_root_inside(root, data_root, user_root_prefix=None, *, resolve=Fa
     return False
 
 
-def standalone_project_root(root, data_root, user_root_prefix=None):
-    """解析队列目录 root 所属项目根路径（唯一实现，供 worker.common.project_dir/project_of 与 WorkDisk 共用）：
-    兼容 <data_root>/projects/<项目>、<data_root>/users/<账号>/projects/<项目> 与显式 user_root_prefix（如 /srv/work/team/{user}）。"""
-    if not path_under(root, data_root):
+def project_root(root, base, prefixes=(), *, shared=True):
+    """从队列目录或清单路径提取项目根。只看路径段，不访问远端文件系统。"""
+    if not path_under(root, base):
         return None
-    r_norm, d_norm = norm_path(root), norm_path(data_root)
-    base = data_root.rstrip("/\\")
-    sep = "\\" if ("\\" in data_root and "/" not in data_root) else "/"
-    prefix = d_norm if d_norm.endswith("/") else d_norm + "/"
-    rel = r_norm[len(prefix):] if len(r_norm) > len(prefix) else ""
-    parts = path_parts(rel)
+    path, top = norm_path(root), norm_path(base).rstrip("/")
+    parts = path_parts(path[len(top) + 1:])
     if not parts:
         return None
-    if isinstance(user_root_prefix, str) and user_root_prefix.strip():
-        urp = norm_path(os.path.expanduser(user_root_prefix.strip()))
-        if path_under(urp, d_norm) and _match_user_prefix_tmpl(r_norm, urp):
-            u_rel = urp[len(prefix):] if len(urp) > len(prefix) else ""
-            u_segs = path_parts(u_rel)
-            has_ph = any(ph in urp for ph in USER_PREFIX_PLACEHOLDERS)
-            n = len(u_segs) if has_ph else (len(u_segs) + 1)
-            if len(parts) > n:
-                if parts[n] == "projects" and len(parts) > n + 1:
-                    return base + sep + sep.join(parts[:n + 2])
-                return base + sep + sep.join(parts[:n + 1])
-            return base + sep + sep.join(parts[:n])
-    if parts[0] == "users" and len(parts) >= 4 and parts[2] == "projects":
-        sub = parts[:4]
-    elif parts[0] == "projects" and len(parts) > 1:
-        sub = parts[:2]
+    for tmpl in prefixes:
+        tmpl = norm_path(tmpl)
+        if not path_under(tmpl, base) or not _match_user_prefix_tmpl(path, tmpl):
+            continue
+        segs = path_parts(tmpl[len(top) + 1:])
+        has_user = any(ph in tmpl for ph in USER_PREFIX_PLACEHOLDERS)
+        n = len(segs) + (0 if has_user else 1)
+        if len(parts) <= n:
+            return None
+        if parts[n] == "projects" and not (has_user and segs[-1] == "projects"):
+            n += 1
+        end = n + 1
+        break
     else:
-        sub = parts[:1]
-    return base + sep + sep.join(sub)
+        # 先认标准项目结构。没有 projects 段的旧清单只按明确标记收口。
+        if "projects" in parts:
+            i = parts.index("projects")
+            if parts[0] == "users" and i < 2:
+                return None
+            end = i + 2
+        else:
+            end = next((i for i, s in enumerate(parts) if s in ("jobs", "monitor.toml")), len(parts) if shared else 1)
+            if not end or (shared and end < (3 if parts[0] == "users" else 2)):
+                return None
+    if end > len(parts):
+        return None
+    sep = "\\" if "\\" in base and "/" not in base else "/"
+    return base.rstrip("/\\") + sep + sep.join(parts[:end])
+
+
+def standalone_project_root(root, data_root, user_root_prefix=None):
+    """独立机的显式用户前缀在本机展开，旧式平铺目录仍按工作根下一级统计。"""
+    prefix = norm_path(os.path.expanduser(user_root_prefix.strip())) if user_root_prefix else ""
+    return project_root(root, data_root, (prefix,) if prefix else (), shared=False)
 
 
 def external_run_dirs(data_root, project, root, jobs):
@@ -448,11 +458,18 @@ def path_under(path, base):
     return p.startswith(prefix)
 
 
-def on_shared_disk(root, shared, data_root):
-    """清单（目录 root、登记的共享来源 shared）是不是同盘几台读到的同一份物理文件（唯一实现，#870：pure.lane_file_key / dedup_lane_replicas
-    跨机去重同一清单的多份 todo 只认它）：算力池/域共享清单（shared 有值）一定是；其余要在共享盘工作根 data_root 之下——
-    同共享盘 HOME 的几台各自登记的容器本地盘私有清单路径相同也各是各的；data_root 为空（独立主机）的都不算。"""
-    return bool(shared) or bool(data_root and root and path_under(root, data_root))
+def matching_mount(path, roots):
+    """返回覆盖路径的最长挂载点，兼容只指定一个根的调用。"""
+    if not roots:
+        return None
+    if isinstance(roots, str):
+        roots = (roots,)
+    return max((r for r in roots if path_under(path, r)), key=len, default=None)
+
+
+def on_shared_disk(path, shared, shared_roots):
+    """池和域的清单有显式来源，普通清单按规整后的文件路径判断是否同盘。"""
+    return bool(shared or matching_mount(path, shared_roots))
 
 
 def list_path(root, jobs):
@@ -2130,11 +2147,8 @@ def pick_newer_pending(cur, cand):
     return cur if (na is None or (ca is not None and na >= ca)) else cand
 
 
-def lane_file_key(ln, data_root="", *, home=None, project=None, root=None, queue=None, shared=None):
-    """同盘共享物理清单的规范文件键（唯一实现，worker 与看板共用）：
-    未传 home 返回 (project, path_key(list_path(root, queue)))；
-    传 home 仅在 home[0] == 'shared' 时生效，缺省 data_root 由 home[1] 父目录派生并返回 (tuple(home), project, pk)；
-    缺字段或 on_shared_disk 为假返回 None，各台副本互不合并。"""
+def lane_file_key(ln, shared_roots=(), *, home=None, project=None, root=None, queue=None, shared=None):
+    """同一共享域内以项目和物理清单路径去重。看板另带域键，旧快照缺根时从域目录反推。"""
     d = ln if isinstance(ln, dict) else {}
     proj = d.get("project") if project is None else project
     r = d.get("root") if root is None else root
@@ -2142,21 +2156,16 @@ def lane_file_key(ln, data_root="", *, home=None, project=None, root=None, queue
     sh = d.get("shared") if shared is None else shared
     if not (proj and r and q) or isinstance(proj, bool) or isinstance(r, bool) or isinstance(q, bool):
         return None
-    proj_s, r_s, q_s = str(proj), str(r), str(q)
     if home is not None:
         if not (isinstance(home, (list, tuple)) and len(home) >= 2 and home[0] == "shared"):
             return None
-        if not data_root:
-            hn = norm_path(str(home[1] or ""))
-            dr = hn.rsplit("/", 1)[0] if "/" in hn else ""
-        else:
-            dr = data_root
-        if not on_shared_disk(r_s, sh, dr):
-            return None
-        return (tuple(home), proj_s, path_key(list_path(r_s, q_s)))
-    if not on_shared_disk(r_s, sh, data_root):
+        if not shared_roots:
+            shared_roots = norm_path(home[1]).rpartition("/")[0]
+    path = list_path(r, q)
+    if not on_shared_disk(path, sh, shared_roots):
         return None
-    return (proj_s, path_key(list_path(r_s, q_s)))
+    key = (str(proj), path_key(path))
+    return (tuple(home),) + key if home is not None else key
 
 
 def lane_authority_rank(host, age, deps_typed=True, *, prefer_local=True):
@@ -3237,7 +3246,7 @@ def parse_iso_time(s, tz_offset=None):
 # 每项：(状态短码, 短标签, 色调 bad|warn|info|mute, 普通用户匿名占位安全短文案——绝不含项目名/任务名/路径/主机名)
 WAIT_STATES = (
     ("dep_fail", "依赖失败", "bad", "前置依赖失败或成环"),
-    ("miss", "缺文件", "bad", "缺少本地文件"),
+    ("miss", "缺文件", "bad", "缺少依赖文件"),
     ("lease", "超租期", "bad", "截止前跑不完"),
     ("nofit", "规格不符", "bad", "当前主机资源规格不足"),
     ("paused", "已暂停", "mute", "已暂停或停止放行"),

@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import json
 import shlex
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, TypedDict
@@ -213,6 +214,7 @@ class HostDisplayFields(_HostTraits, total=False):
 class HostEntry(HostDisplayFields, total=False):
     """常驻与临时机快照。这里新增的内部字段不会自动进入用户视图。"""
     worker_home: str | None
+    shared: list[str]
     win_maint_ready: bool
     dep_last: dict
     clock_skew: int
@@ -518,6 +520,9 @@ def host_env(
         env["LABMON_DATA_ROOT"] = str(h["data_root"])
     if c.home[0] == "shared" and (root := CF.public_resource_root(h)):
         env["LABMON_SHARED_ROOT"] = root
+        mounts = CF.shared_mounts(h.get("shared"))
+        if len(mounts) > 1:
+            env["LABMON_SHARED_MOUNTS"] = json.dumps(mounts)
     if h.get("local_dir"):
         env["LABMON_LOCAL"] = str(h["local_dir"])
     if is_member or is_eph_worker:

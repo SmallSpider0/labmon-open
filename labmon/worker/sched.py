@@ -2532,9 +2532,6 @@ def override_reason(overrides, r, now, kinds, dur=(None, None), block=None, fore
 class SchedMixin(_C.WorkerHomeMixin):
     ovr: list
 
-    def shared_root(self):
-        return _C.task_shared_root(self.local_home())
-
     def local_cards(self):
         """并行清单往上加行能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不加的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不加；
         吃满了的卡（util_full：近 10 分钟利用率到 UTIL_FULL 算满，降到 UTIL_FULL_CLEAR 以下才算不满，#579）、利用率低于 UTIL_LOW 而上面在跑的被 CPU 卡住的卡（先加核）

@@ -734,46 +734,17 @@ def shared_project_root(
     *,
     prefixes: Sequence[str] | None = None,
 ) -> str | None:
-    """将共享盘根下的队列/目录路径规整为共享盘项目根路径（唯一实现，不依赖单台机 data_root）：
-    - 命中配置的多层 user_root_prefix（含静态路径段，如 /r/team/{user}）时，按该个人前缀下一级取项目根
-      （<pref>/projects/<proj>[/...] -> <pref>/projects/<proj>，<pref>/<proj>[/...] -> <pref>/<proj>，个人前缀本身返回 None）；
-    - 任意层级下的 <...>/projects/<proj>[/...] -> <...>/projects/<proj>（覆盖 <sr>/projects/<proj>、
-      <sr>/<owner>/projects/<proj>、<sr>/users/<user>/projects/<proj> 及自定义多层前缀）；
-    - 无 projects/ 段且未命中已配前缀时，保留精确登记路径，绝不粗暴截为两级导致多层前缀下不同项目串根；
-    - 根本身、一级个人目录、裸 projects/ 容器、裸 users/<user> 目录及共享盘外路径一律返回 None。"""
+    """校验共享盘路径，按池前缀和 worker 共用的目录规则识别项目根。"""
     if not isinstance(path, str) or not isinstance(shared_root, str):
         return None
     sr = shared_root.strip().rstrip("/")
     p = path.strip().rstrip("/")
-    if not sr or not p or "\\" in p or "\x00" in p or not p.startswith(sr + "/"):
+    if not sr or "\\" in p or "\x00" in p or not p.startswith(sr + "/"):
         return None
-    rel = p[len(sr) + 1:].strip("/")
-    if not rel:
-        return None
-    parts = [seg for seg in rel.split("/") if seg]
-    if not parts or any(seg in (".", "..") for seg in parts):
+    if any(seg in (".", "..") for seg in p[len(sr) + 1:].split("/")):
         return None
     pref_list = _shared_user_prefixes(sr) if prefixes is None else _norm_user_prefixes(sr, prefixes)
-    for u_norm in pref_list:
-        if not WP._match_user_prefix_tmpl(p, u_norm):
-            continue
-        u_segs = [seg for seg in u_norm[len(sr) + 1:].split("/") if seg]
-        has_ph = any(ph in u_norm for ph in WP.USER_PREFIX_PLACEHOLDERS)
-        n = len(u_segs) if has_ph else (len(u_segs) + 1)
-        if len(parts) <= n:
-            return None
-        if not (has_ph and u_segs[-1] == "projects") and parts[n] == "projects":
-            return (sr + "/" + "/".join(parts[:n + 2])) if len(parts) >= n + 2 else None
-        return sr + "/" + "/".join(parts[:n + 1])
-    if "projects" in parts:
-        idx = parts.index("projects")
-        if parts[0] == "users" and idx < 2:
-            return None
-        sub = parts[:idx + 2] if len(parts) >= idx + 2 else None
-        return (sr + "/" + "/".join(sub)) if sub else None
-    if len(parts) < 2 or (parts[0] == "users" and len(parts) < 3):
-        return None
-    return sr + "/" + "/".join(parts)
+    return WP.project_root(p, sr, pref_list)
 
 
 def _allow_user_owner(
@@ -1284,7 +1255,8 @@ def _ours(hosts: list[DB.JsonRow], units: dict[str, DB.JsonRow], ser: dict[str, 
 
     for e in sh:
         for d, p in (((e.get("status") or {}).get("storage") or {}).get("projects") or {}).items():
-            _add_proj_root(d, p)
+            # 旧 worker 可能只报到个人目录，不能让它覆盖更精确的登记根。
+            _add_proj_root(shared_project_root(d, root_p, prefixes=prefixes) if root_p else d, p)
     for d, p in _host_shared_roots(sh, root_p, prefixes=prefixes):
         _add_proj_root(d, p)
     for d, p in _reg_shared_roots(regs, root_p, hosts=hosts, hc=hc, prefixes=prefixes):

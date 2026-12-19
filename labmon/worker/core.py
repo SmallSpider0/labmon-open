@@ -2191,15 +2191,24 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.wlog("写共享盘主副本失败（%s）：%s" % (j["name"], x))
 
     def missing(self, r):
-        """缺本地文件又补不了（needs= 声明的，没有来源、命令也不会自己重算）：返回原因；没有为 None。"""
+        """预检所有声明的文件，只有本地文件缺失时提示续租风险。"""
         if r["kind"] == "queue" and r.get("needs"):
             miss = [c["pat"] for c in _Q.check_needs(r, self.qenv(r["q"])) if not c["files"] and not c["heal"]]
             if miss:
-                return "缺本地文件：%s（续租、容器重启会清空本地盘；补好文件，或在命令里先 [ -f 文件 ] || 重新生成）" % "、".join(miss[:3])
+                mounts = _Q.need_mounts(self.shared_mounts())
+                local, shared = [], []
+                for path in miss:
+                    (local if _Q.local_need(path, mounts) else shared).append(path)
+                reasons = []
+                if local:
+                    reasons.append("缺本地文件：%s（续租、容器重启会清空本地盘；补好文件，或在命令里先 [ -f 文件 ] || 重新生成）" % "、".join(local[:3]))
+                if shared:
+                    reasons.append("缺共享盘文件：%s" % "、".join(shared[:3]))
+                return "。".join(reasons)
         return None
 
     def stalled(self, r, S):
-        """与此刻 GPU 占用无关、等也等不来的原因：缺本地文件又补不了、labmon 的任务全停也放不下（nofit）、tag 到上限（tag_full）；没有为 None。
+        """与此刻 GPU 占用无关、等也等不来的原因：缺依赖文件又补不了、labmon 的任务全停也放不下（nofit）、tag 到上限（tag_full）；没有为 None。
         prep 算一遍记在 r["stall"]，tick 据此不为这类请求停保活（否则卡空着、保活也不开）；place 里按放行时的快照再算。"""
         x = self.as_job(r)
         return self.missing(r) or _S.nofit(x, S) or _S.tag_full(x, S)
@@ -2323,7 +2332,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         now_t = _C.time.time()
         x = dict(self.as_job(r), miss=self.missing(r),
                  **({"no_hold": r["no_hold"], "hold_eta": r.get("hold_eta") or ""} if r.get("no_hold") else {}))
-        r["miss"] = x["miss"] is not None            # 缺本地文件又补不了：等待项带着它（状态里的 miss），看板按字段认，不按文字
+        r["miss"] = x["miss"] is not None            # 缺依赖文件又补不了：等待项带着它（状态里的 miss），看板按字段认，不按文字
         ok, gate = self.par_gate(r, now_t)           # 并行清单加行（已有行在跑）：只放在没吃满的卡上，限流、刚加过时不加（#147/#889）
         if ok is not None:
             x["allowed"] = [i for i in ok if x["allowed"] is None or i in x["allowed"]]
@@ -3018,21 +3027,22 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """每 LOCAL_EVERY 秒扫一次待跑任务的本地依赖（续租前看会不会丢）；本地盘（LocalDisk）与拿着租约时的共享盘（Disk）各走一步。
         本地盘的扫法：根盘测得准（info.rootfs 的 ok）且知道开机时刻时扫整个根盘、只进开机以后动过的目录；借来的主机上只数借来以后的
         （guest 指令的时刻；借用中指令重下时刻会变，取这次借用里最早的那个）。测不准时只扫 labmon 目录。"""
+        mounts = self.shared_mounts()
+        pmap = {p: q["project"] for q in queues if (p := _C.project_dir(q["root"], mounts=mounts))}
         if now - self.local_t >= _Q.LOCAL_EVERY:
             self.local_t = now
             try:
                 # 只留 40 行：补不回来的排前面，几个项目的任务多了也不会把要紧的挤掉；休眠队列无待办，跳过不扫
-                self.local = {"t": now, "jobs": sorted(_Q.local_deps([q for q in queues if not q.get("sleeping")], _C.DATA_ROOT, self.qenv), key=lambda r: r["heal"])[:40]}
+                self.local = {"t": now, "jobs": sorted(_Q.local_deps([q for q in queues if not q.get("sleeping")], mounts, self.qenv), key=lambda r: r["heal"])[:40]}
             except Exception as e:  # noqa: BLE001 — 统计出错不能拖垮调度
                 self.wlog("统计本地依赖出错：%r" % e)
         if self.local_home():
             def work():
                 if self.wdisk is None:
                     self.wdisk = _D.WorkDisk(self.host)
-                self.wdisk.want({p for q in queues for p in [_C.project_dir(q["root"])] if p})
+                self.wdisk.want(pmap)
                 self.wdisk.step(now, self.io_yield)
                 self.disk_ends(now)
-                pmap = {p: q["project"] for q in queues for p in [_C.project_dir(q["root"])] if p}
                 wk, loc = self.wdisk.summary(pmap)
                 self.storage = {"t": wk.get("t"), "local": loc, "own": wk.get("b"), "wrote": None, "work": wk, "projects": pmap}
             self.disk_do("工作盘", work)
@@ -3044,12 +3054,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 借来的时刻往下取整（#70）：四舍五入会把起点往后挪最多半秒，借来后半秒内写的文件（文件时刻按内核的粗时钟，还可能早几毫秒）就漏数了
             d.setup(prune, max(prune, int(g.get("t") or prune)) if g and prune else prune, bool(g))
             d.step(now, self.io_yield)
-            self.storage = dict(d.summary(), projects={p: q["project"] for q in queues for p in [_C.project_dir(q["root"])] if p})
+            self.storage = dict(d.summary(), projects=pmap)
         self.disk_do("本地盘", local)
         if self.disk:
             def shared():
                 # 项目根取本机登记的与别的主机状态里的（peers 读好的 peer_st，同一个 worker_home 才同一个扫描者）合起来（#53）
-                self.disk.want({p for q in queues for p in [_C.project_dir(q["root"])] if p}
+                self.disk.want(set(pmap)
                                | {d for st in self.peer_st.values() for d in ((st.get("storage") or {}).get("projects") or {})})
                 self.disk.step(now, self.io_yield)
                 self.disk_ends(now)
@@ -3073,9 +3083,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 break
             tail.append(h)
         cur = {(h.get("host"), h.get("root"), h.get("name"), h.get("t0")): h for h in reversed(tail) if not h.get("shared_hist") and h.get("root")}
+        mounts = self.shared_mounts()
         for k, h in cur.items():
-            if k not in self.hinted and _C.project_dir(h["root"]):
-                d.hint(_C.project_dir(h["root"]))
+            if k not in self.hinted:
+                project = _C.project_dir(h["root"], mounts=mounts)
+                if project:
+                    d.hint(project)
         self.hinted = set(cur)
 
     def scan_chain(self, now):
@@ -3225,7 +3238,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                          **({"tag": w["tag"]} if w.get("tag") else {}),
                          "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"),
                          "cpu_wait": w.get("cpu_wait"),          # 一直因 CPU 被挡满 CPU_ALERT_S 后写已挡了多少秒（note_waits），看板据此告警；没满为 None
-                         "miss": bool(w.get("miss")),            # 缺本地文件又补不了（Worker.place 定的）：看板的提醒与主机页按它认
+                         "miss": bool(w.get("miss")),            # 缺依赖文件又补不了（Worker.place 定的）：看板的提醒与主机页按它认
                          "held": (w.get("held") or [None])[0],   # 挡住它的临时指令种类（drain、pause、pool_pause、deadline、guest）：看板据此标暂停
                          "dep": (w.get("dep") or [None])[0],     # 依赖没满足（dep_block）：wait 在等；failed 等的跑失败了、missing 找不到、cycle 成环，这三种看板出告警
                          **({"win_deadlock": True} if w.get("win_deadlock") else {}),   # 并行窗口死锁（#334 / #870）：明确区分固有环与整窗口卡死
