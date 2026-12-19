@@ -1,5 +1,6 @@
 """worker 主类 Worker：整合各职责 Mixin、临时指令、任务启停接管、单元申请与主循环。"""
 import contextlib
+import faulthandler
 import glob
 import json
 import math
@@ -37,6 +38,39 @@ def _win_maint_cap(host):
     except (OSError, ValueError, RecursionError):
         pass
     return None
+
+
+@contextlib.contextmanager
+def _stack_log(path):
+    """faulthandler 持有文件描述符，注销前保持日志打开。无可用描述符时跳过诊断。"""
+    with contextlib.ExitStack() as stack:
+        try:
+            log = stack.enter_context(open(path, "a", encoding="utf-8"))
+            fd = log.fileno()
+            if not isinstance(fd, int) or fd < 0:
+                log = None
+        except (AttributeError, OSError, ValueError):
+            log = None
+        if log is not None and hasattr(signal, "SIGUSR1") and hasattr(faulthandler, "register"):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                faulthandler.register(signal.SIGUSR1, file=log, all_threads=True)
+                stack.callback(faulthandler.unregister, signal.SIGUSR1)
+        yield log
+
+
+@contextlib.contextmanager
+def _trace_tick(log):
+    """超长轮次每隔 120 秒记录一次所有线程的栈，正常轮次不输出。"""
+    armed = False
+    if log is not None:
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            faulthandler.dump_traceback_later(120, repeat=True, file=log)
+            armed = True
+    try:
+        yield
+    finally:
+        if armed:
+            faulthandler.cancel_dump_traceback_later()
 
 
 class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin, _M.MeasureMixin):
@@ -3298,9 +3332,20 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         info = self.info or _M.host_info([], _C.DATA_ROOT)
         kind_s = "主机" if info.get("os") in ("darwin", "windows") else "容器"
         self.event("worker", "worker 启动 PID=%d 主机=%s（%s %s 启动）" % (os.getpid(), self.host, kind_s, _C.now_str(info["started"]) if info.get("started") else "?"))
+        try:
+            self._run_loop(stop)
+        finally:
+            self._detach_win_jobs()               # 释放 Windows Job 句柄前清除 KILL_ON_JOB_CLOSE，保在跑任务继续运行
+            _OS.clear_stop_request(self.p)
+        self.wlog("worker 退出（运行中的任务继续跑，下次启动时接管）")
+        if _C.read(self.p.pid) == str(os.getpid()):
+            os.remove(self.p.pid)
+        return 0
+
+    def _run_loop(self, stop):
         first = True
         guard = _OS.parent_guard_from_env()
-        try:
+        with _stack_log(self.p.log) as log:
             while not stop:
                 guard_why = _OS.parent_guard_reason(guard)
                 if guard_why:
@@ -3309,7 +3354,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     break
                 _OS.reap_children(self._procs)    # 收掉已退出的子进程，免得留僵尸或泄漏 Windows 句柄
                 try:
-                    self.tick(self.registry(), first)
+                    with _trace_tick(log):
+                        self.tick(self.registry(), first)
                 except Exception:                     # 输出接的是 /dev/null：崩之前把出错位置记进 worker.log（主机页的 worker 日志），看板再拉起
                     self.wlog("worker 出错退出（运行中的任务继续跑，下次启动时接管）：\n" + traceback.format_exc().rstrip())
                     raise
@@ -3340,13 +3386,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         break
                     if i % 4 == 3 and (self.has_kills() or self.new_slot() or self.gang_moved()):   # 受控终止请求、单元申请、成组同伴约 2 秒内处理
                         break
-        finally:
-            self._detach_win_jobs()               # 释放 Windows Job 句柄前清除 KILL_ON_JOB_CLOSE，保在跑任务继续运行
-            _OS.clear_stop_request(self.p)
-        self.wlog("worker 退出（运行中的任务继续跑，下次启动时接管）")
-        if _C.read(self.p.pid) == str(os.getpid()):
-            os.remove(self.p.pid)
-        return 0
 
     def new_slot(self):
         ids = {os.path.basename(f)[:-4] for f in glob.glob(os.path.join(_C.SLOTS, "*.req"))}

@@ -21,6 +21,58 @@ from tests.sizes import MediumTest, SmallTest  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 
 
+class ForecastDeadlineTest(UnitBase, MediumTest):
+    def test_first_tick_timeout_still_writes_status_and_reaps_next_round(self):
+        w = self.w
+        with mock.patch.object(w, "sample"), mock.patch.object(w, "keepalive"), mock.patch.object(w, "scan_local"), \
+                mock.patch.object(self.m.osutil, "reap_children") as reap:
+            self.cards(40000)
+            with mock.patch.object(self.m.common, "FORECAST_BUDGET_S", 0):
+                w.tick([], True)
+            plan = json.loads(Path(w.p.status).read_text())["plan"]
+            self.assertEqual((plan["t"], plan["lanes"]), (0, []))
+            self.assertIn("over", plan)
+            reap.reset_mock()
+            w.tick([], False)
+            reap.assert_called()
+            self.assertNotIn("over", json.loads(Path(w.p.status).read_text())["plan"])
+
+    def test_expire_inside_sim_and_backlog_keeps_complete_plan(self):
+        w, fc, now = self.w, self.m.forecast, self.hosts.now()
+        self.cards(40000)
+        self.hosts.sched(w.host, dict(pool="pool", pool_hosts=[w.host], claim=[dict(pool="pool", projects=None)]))
+        q, = self.hosts.queues({"q": ["j|true # vram=10 est_min=30"]}, "p")
+        q["shared"] = "pool"
+        Path(q["state"]).mkdir(parents=True, exist_ok=True)
+        w.queue_durs([q])
+        pol = w.policy()
+        w.forecast([q], [], {}, now, pol)
+        self.assertTrue(w.plan["lanes"])
+        for runner in (fc._SimRunner, fc._BacklogRunner):
+            previous = w.plan
+            state = (w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta, w.blin)
+            now = self.hosts.advance(self.m.FORECAST_EVERY + 1)
+            tick = runner._tick
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0.0
+
+            def expire(obj, t, push):
+                clock.monotonic.return_value = self.m.FORECAST_BUDGET_S + 1
+                tick(obj, t, push)
+                self.fail("推演事件内未检查预算")
+
+            with self.subTest(runner=runner), mock.patch.object(fc, "_time", clock), mock.patch.object(runner, "_tick", expire):
+                w.forecast([q], [], {}, now, pol)
+                self.assertEqual(w.plan, dict(previous, over=self.m.FORECAST_BUDGET_S + 1))
+                self.assertEqual((w.plan_key, w.ends, w.starts, w.shv, w.shq, w.gang_eta, w.blin), state)
+                w.write_status([q], [], {}, pol, {}, now)
+                self.assertEqual(json.loads(Path(w.p.status).read_text())["plan"]["t"], previous["t"])
+            w.forecast([q], [], {}, now, pol)
+            self.assertNotIn("over", w.plan)
+            self.assertEqual(w.plan["t"], now)
+        self.assertIn("超过预算", Path(w.p.log).read_text())
+
+
 class ForecastTest(UnitBase, SmallTest):
     """推演写进状态的 plan（forecast）：运行中的单元是 run 条，等待中的单元排在它后面、after 写着等谁，放不下的写原因；输入没变不重算。"""
 

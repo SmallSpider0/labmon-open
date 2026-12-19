@@ -557,7 +557,7 @@ def event_clock(now, tick, ev=(), end=None):
     - tick(t, push)：在时刻 t 执行一轮调度，可通过 push(e) 登记后续事件时刻（仅接受 > t）；
       返回 False 表示全部待排工作已完成、提前结束；返回 True 表示推进到下一事件；
       返回数值 t_jump（> t，且非 bool）表示远景批聚合/流体步进已直接推进至 t_jump，时钟将清理 <= t_jump 的旧事件并在 t_jump 处切回精确离散事件推演（#920）。
-    返回值：True 表示因下一事件超过 end 而截断（horizon 截断），False 表示已排完或无后续事件。"""
+    返回值：True 表示因下一事件超过 end 或时间无法推进而截断（horizon 截断），False 表示已排完或无后续事件。"""
     heap = [e for e in set(ev) if e is not None and e > now]
     heapq.heapify(heap)
     t = now
@@ -571,20 +571,19 @@ def event_clock(now, tick, ev=(), end=None):
         if res is False or not res:
             return False
         if not isinstance(res, bool) and res > t:
-            t_jump = float(res)
-            while heap and heap[0] <= t_jump:
+            nxt = float(res)
+            while heap and heap[0] <= nxt:
                 heapq.heappop(heap)
-            if end is not None and t_jump > end:
-                return True
-            t = t_jump
-            continue
-        while heap and heap[0] <= t:
-            heapq.heappop(heap)
-        if not heap:
-            return False
-        if end is not None and heap[0] > end:
+        else:
+            while heap and heap[0] <= t:
+                heapq.heappop(heap)
+            if not heap:
+                return False
+            nxt = heapq.heappop(heap)
+        # 大整数跳点转浮点后可能又落回原时刻，按视界截断处理。
+        if nxt <= t or (end is not None and nxt > end):
             return True
-        t = heapq.heappop(heap)
+        t = nxt
 
 
 def _fluid_round_ints(raw_map, cap_total):
@@ -921,7 +920,7 @@ def _fluid_emit_skip(lid, slots, dur_s, left, pm, pq0, c_dur, t_jump, cut_h, no_
                 emitted[lid] = emitted.get(lid, 0) + 1
 
 
-def fluid_emit_host(t_jump, slots_by_spec, lane_meta, counts_h, permits_h, *, cut_h=None, cut_s_map=None, no_cross_t=None, skip_done_lanes=(), init_pq=None):
+def fluid_emit_host(t_jump, slots_by_spec, lane_meta, counts_h, permits_h, *, cut_h=None, cut_s_map=None, no_cross_t=None, skip_done_lanes=(), init_pq=None, check_budget=None):
     """单台主机（或主机内独立正交资源域）远景流体波次离散落盘的唯一纯实现（Python 3.8，simulate 与 backlog_sched 共用，#920）。
 
     严格守住物理槽位零重叠、单车道并发（含 init_pq 继承旧在跑占位）<= permits_h[lid]、cut_h 截止与 no_cross_t 不越界；
@@ -960,6 +959,8 @@ def fluid_emit_host(t_jump, slots_by_spec, lane_meta, counts_h, permits_h, *, cu
         st = {lid: [int(counts_h[lid]), max(1, int(counts_h[lid])), 0, lane_pq[lid],
                     max(1, int(permits_h.get(lid, len(slots))))] for lid in lids if int(counts_h[lid]) > 0}
         while st and sq:
+            if check_budget is not None:
+                check_budget()
             s_t, si, sd, cs = heapq.heappop(sq)
             if s_t >= t_jump - 1e-6:
                 break

@@ -1,6 +1,7 @@
 """用量采样与归属（Usage）、主机压力（Press）、IO 让路与磁盘扫描节奏测试。"""
 from __future__ import annotations
 
+import io
 import json
 import os
 import signal
@@ -1619,6 +1620,38 @@ class LocalDiskTest(UnitBase, MediumTest):
         self.assertEqual(go()["wrote"]["since"], int(g))
         w.info = {"started": st, "rootfs": {"ok": False}}
         self.assertIsNone(go()["wrote"])
+
+
+class WorkerStackTest(UnitBase, SmallTest):
+    def test_trace_one_round_and_cleanup_on_exception(self):
+        core, w = self.m.core, self.w
+        stop = []
+
+        def tick(queues, first):
+            if not first:
+                stop.append(True)
+                raise RuntimeError("模拟退出")
+
+        with mock.patch.object(core, "faulthandler") as fh, mock.patch.object(w, "tick", tick), \
+                mock.patch.object(core._OS, "reap_children") as reap, mock.patch.object(self.m.common, "TICK", 0):
+            with self.assertRaisesRegex(RuntimeError, "模拟退出"):
+                w._run_loop(stop)
+        self.assertEqual(reap.call_count, 2)
+        log = fh.dump_traceback_later.call_args.kwargs["file"]
+        self.assertEqual(log.name, w.p.log)
+        self.assertTrue(log.closed)
+        expected = [mock.call.dump_traceback_later(120, repeat=True, file=log), mock.call.cancel_dump_traceback_later()] * 2
+        if hasattr(signal, "SIGUSR1"):
+            expected.insert(0, mock.call.register(signal.SIGUSR1, file=log, all_threads=True))
+            expected.append(mock.call.unregister(signal.SIGUSR1))
+        self.assertEqual(fh.mock_calls, expected)
+
+    def test_no_fd_skips_registration_and_timer(self):
+        core = self.m.core
+        with mock.patch.object(core, "faulthandler") as fh, mock.patch.object(core, "open", create=True, return_value=io.StringIO()):
+            with core._stack_log(self.w.p.log) as log, core._trace_tick(log):
+                self.assertIsNone(log)
+            self.assertEqual(fh.mock_calls, [])
 
 
 class ScanTimingTest(UnitBase, MediumTest):

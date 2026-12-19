@@ -576,6 +576,21 @@ class BorrowEvacTest(SmallTest):
         self.assertEqual(w.plan["lanes"][0]["jobs"], [])
 
 
+class WatchdogCycleTest(UnitBase, SmallTest):
+    def test_cycle_keeps_searching_other_children(self):
+        ka = self.m.keepalive
+        procs = {i: dict(ppid=p, comm="bash", sid=i) for i, p in [(10, 11), (12, 10), (11, 10), (13, 10)]}
+        args = {10: ["bash", "loop.sh"], 11: ["sh"], 12: ["python", "job.py"], 13: ["python", "keep_alive.py"]}
+        with mock.patch.object(ka, "proc_args", side_effect=lambda pid: (args[pid], "/")), \
+                mock.patch.object(ka, "script_of", side_effect=lambda a, d, pid: ("loop.sh", "") if pid == 10 else None), \
+                mock.patch.object(ka, "ours", return_value=False), mock.patch.object(self.m.common, "pstart", return_value=1):
+            skip = mock.MagicMock()
+            skip.__contains__.side_effect = [False] * 12  # 回归时及时失败，避免测试本身卡死
+            sure, maybe = ka.watchdogs(procs, skip)
+        self.assertEqual(sure, [])
+        self.assertIn("PID 12", maybe[0]["why"])
+
+
 @skip_on_windows("依赖 POSIX bash 看门狗与 fcntl.flock")
 class WatchdogTest(LargeTest):
     """保活看门狗：用假 /proc 认谁会把保活又拉起来；暂停、恢复用真的 sleep 进程试。"""

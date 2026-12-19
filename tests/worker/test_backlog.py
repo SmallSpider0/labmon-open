@@ -202,6 +202,97 @@ class PoolTimelineTest(UnitBase, SmallTest):
         self.assertTrue(hs[0]["status"]["plan"]["lanes"][0]["stuck"])
 
 
+class BackfillBoundaryTest(UnitBase, SmallTest):
+    def _barrier(self, ng, delta=0, extra=0):
+        now, dur = 1_700_000_000.0, 10.007
+        limit = now + dur * self.m.DUR_MARGIN * 60
+        self.assertEqual(now + ((now + dur * 60) - now) * self.m.DUR_MARGIN - limit, 2 ** -22)
+        room = view(*[(1, 40)] * ng, cpu=32)
+        for job in room["jobs"]:
+            job[:2] = [now - 60, limit + delta]
+
+        def lane(key, age, jobs):
+            return dict(key=key, project=key, par=1, since=now - age, run=[], hosts=["h"], jobs=jobs)
+
+        queues = [lane("a", 3600, [row("head", 5, ngpu=ng, excl="gpu")]),
+                  lane("b", 600, [row("cpu", dur, ngpu=0, vram=0)])]
+        if extra:
+            queues.extend(lane(k, 60, [row("j%d" % i, 2) for i in range(start, extra, 2)])
+                          for start, k in enumerate(("c", "d")))
+        place = self.m._RoomHost.place
+        calls = []
+
+        def bounded(host, x, t, *args, **kw):
+            if x["name"] == "cpu" and t == now:
+                calls.append(t)
+                self.assertLessEqual(len(calls), 1, "纯 CPU 原地重复选卡")
+            return place(host, x, t, *args, **kw)
+
+        with mock.patch.object(self.m._RoomHost, "place", bounded):
+            out, stuck = self.m.backlog_sched(now, queues, {"h": room}, use={"b": 5, "c": 8, "d": 9})
+        self.assertEqual((len(out), stuck), (extra + 2, {}))
+        starts = {e["name"]: e["t0"] for e in out}
+        self.assertEqual(starts["head"], limit + delta)
+        if delta < 0:
+            self.assertGreaterEqual(starts["cpu"], limit + delta)
+        else:
+            self.assertEqual(starts["cpu"], now)
+
+    def test_cpu_rounding_at_barrier(self):
+        self._barrier(1)
+
+    def test_four_cards_49_jobs_around_barrier(self):
+        for delta in (-1, 0, 1):
+            with self.subTest(delta=delta):
+                self._barrier(4, delta, extra=47)
+
+    def test_gpu_retries_on_smaller_set_with_original_minutes(self):
+        # 第 0 卡余量最大但已在拼卡，换到第 1 卡才能按原估时恰好压线。
+        now, dur = 1_700_000_000.0, 10.007
+        room = view((1, 80), (0, 40))
+        room["jobs"][0][:2] = [now - 60, now + 1800]
+        room["jobs"][0][4] = [10240]
+        host = self.m._RoomHost(room)
+        x = dict(row("a", dur, durk=lambda k: {"min": dur if k == 1 else 30}), key="a", project="p", allowed=None)
+        with mock.patch.object(self.m.sched, "place", wraps=self.m.sched.place) as place:
+            _, cards, end = host.place(x, now, bar_u=now + dur * self.m.DUR_MARGIN * 60)
+        self.assertEqual([c.args[0]["allowed"] for c in place.call_args_list], [None, [1]])
+        self.assertEqual(([c["i"] for c in cards], end), ([1], now + dur * 60))
+
+    def test_repeated_gpu_does_not_retry_without_progress(self):
+        # 第一次排除 0 后只余 1。若底层再次给出 0，必须拒绝，不能再调用第三次。
+        host = self.m._RoomHost(view((0, 40), (0, 40)))
+        x = dict(row("a", 2), key="a", project="p", allowed=None)
+        result = ([host.S["cards"][0]], None, False)
+        with mock.patch.object(self.m.sched, "place", side_effect=[result, result]) as place:
+            self.assertIsNone(host.place(x, T, bar_u=T + 60))
+        self.assertEqual(host.code, "bar_ps")
+        self.assertEqual([c.args[0]["allowed"] for c in place.call_args_list], [None, [1]])
+
+    def test_nonfinite_duration_and_adjusted_duration(self):
+        host = self.m._RoomHost(view((None, 40), cut=(60, True)))
+        x = dict(row("a", 2), key="a", project="p", allowed=None)
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.subTest(bad=bad), mock.patch.object(host, "at", side_effect=AssertionError):
+                self.assertIsNone(host.place(dict(x, dur=bad), T))
+                self.assertIsNone(host.ready_at(dict(x, dur=bad), T, T + 600))
+            with mock.patch.object(self.m.forecast, "_dur_cut_on", side_effect=[(bad, 2)]):
+                self.assertIsNone(host.ready_at(x, T, T + 600))
+            free = self.m._RoomHost(view((0, 40)))
+            with mock.patch.object(self.m.forecast, "_dur_cut_on", side_effect=[(bad, 2)]):
+                self.assertIsNone(free.place(x, T))
+
+    def test_huge_private_window_keeps_folded_tail(self):
+        n = 10 ** 8
+        priv = [{"p": "p", "par": n, "j": [[n, 1, 8, 1, 1, None, None, 30, 36, ""]]}]
+        runner = self.m.forecast._BacklogRunner(T, [], {"h": dict(view((0, 40)), priv=priv, nrun=0)})
+        state, = runner.st
+        with mock.patch.object(self.m.forecast, "spec_key", side_effect=range(self.m.PAR_MAX)):
+            runner._refill_priv(state, n)
+        self.assertEqual(len(state["left"]), self.m.PAR_MAX)
+        self.assertEqual(state["chunks"][0][0], n - self.m.PAR_MAX)
+
+
 class BacklogSchedTest(UnitBase, SmallTest):
     """backlog_sched 本身：窗口（全池 par）、各台的容量快照经准入核心 place 判、截止、依赖、几条清单共用一台、排不上的原因。"""
 
@@ -451,6 +542,12 @@ class EventSchedTest(UnitBase, SmallTest):
         self.assertEqual(n, [T, T + 60])                                                # 超过 end 的事件不再推
         hit2 = self.m.event_sched(T, [{"left": []}], lambda *a: self.fail("没有要排的不调 step"), [T + 60])
         self.assertFalse(hit2)
+
+    def test_event_clock_jump_rounds_back_to_now(self):
+        now = 2 ** 53
+        tick = mock.Mock(side_effect=[now + 1])
+        self.assertTrue(self.m.event_clock(now, tick))
+        tick.assert_called_once()
 
     def test_event_clock_bounds_and_dedup(self):
         # 同一时刻重复事件只停一次，过期/None 事件自动忽略；返回值精确区分 horizon 截断与正常结束
