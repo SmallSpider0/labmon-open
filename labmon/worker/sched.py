@@ -258,6 +258,11 @@ def card_util_full(jobs, u, *, live_util=_UTIL_UNSET, was_full=False, init_n=0):
     return any(not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()) for j in jobs) and _M.util_full(False, card_util_load(jobs, u))
 
 
+def _vram_release_blocked(kind, mb):
+    """真放行和推演都不能提前让出未核实的显存，含低于底噪门槛的不可测卡。"""
+    return kind in _P.UNVERIFIED_VRAM or (mb or 0.0) >= _C.UNACCT_VRAM_MB
+
+
 def job_reclaim_events(j, now, S, *, live_ram=None, vrel_ok=False, tail_min=None, end_t=None, is_new=False):
     """推演稳态回收事件 [[ev_t, kind, val], ...]（复用 cpu_warm/ram_acct/vram_release，#920）。"""
     if not isinstance(j, dict) or j.get("hold") or _C.is_hold(j.get("name")):
@@ -297,7 +302,7 @@ def job_reclaim_events(j, now, S, *, live_ram=None, vrel_ok=False, tail_min=None
             and len(gs) == 1 and float((j.get("vram") or {}).get(gs[0], 0.0)) > 0.0):
         c0 = next((c for c in S.get("cards") or () if c["uuid"] == gs[0]), None)
         if (c0 is not None and c0.get("backend") != "mps" and gs[0] not in (S.get("unacct") or ())
-                and not c0.get("unacct_busy") and float(c0.get("unacct_mb") or 0.0) < _C.UNACCT_VRAM_MB):
+                and not c0.get("unacct_busy") and not _vram_release_blocked(c0.get("unacct_kind"), c0.get("unacct_mb"))):
             if not is_new and _num_ok(u.get("v_off")):
                 if vrel_ok and ok_t(float(u["v_off"]) + _C.VRAM_REL_S):
                     evs.append([float(u["v_off"]) + _C.VRAM_REL_S, "vram", 0.0])
@@ -612,6 +617,22 @@ def solo_note(solo, x, cs, name):
         solo.update({c["uuid"]: name for c in cs})
     else:
         solo[""] = name
+
+
+def _merge_unseen_vram(u, jobs, gap, guest):
+    """把已含在物理占用里的显存并入本轮任务记账，返回可加回卡容量的 MiB。
+    声明中尚未实测的部分抵掉一次差额。超出部分随预计最晚结束的任务释放，只改快照，不写实测。"""
+    if gap <= 0:
+        return 0.0
+    pending = sum(j["vram"][u] - (j["use"].get("vram_by") or {}).get(u, 0.0) for j in jobs)
+    # 借用机仅给刚启动的任务保留原推演回补，等额增加记账，不扩大当前准入余量。
+    if guest:
+        gap = min(gap, pending)
+    extra = gap if guest else gap - pending
+    if extra > 0:
+        last = max(jobs, key=lambda j: j["t1"] or float("inf"))
+        last["vram"][u] += extra
+    return gap
 
 
 def card_free(S):
@@ -2619,8 +2640,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             gs = j.get("gpus") or []
             ok = (not off and len(gs) == 1 and u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S
                   and not j.get("excl") and not _C.is_hold(j["name"]) and not j.get("ext")
-                  and not any(g in mps or (unacct.get(g) or {}).get("kind") in _P.UNVERIFIED_VRAM
-                              or (unacct.get(g) or {}).get("deduct", 0.0) >= _C.UNACCT_VRAM_MB for g in gs))
+                  and not any(g in mps or _vram_release_blocked((unacct.get(g) or {}).get("kind"), (unacct.get(g) or {}).get("deduct")) for g in gs))
             if ok and any(_C.hist_key(j, k) in self.vback_keys for k in vram_kinds(j)):
                 ok = False
             if ok:
@@ -2711,11 +2731,10 @@ class SchedMixin(_C.WorkerHomeMixin):
         if gpus is None:
             gpus = [(g["i"], g["uuid"], g["free"]) for g in info.values()]
         shares = self.live_cards()
-        seen, jobs = {}, []                   # seen：我们在跑任务在各卡上实测的显存。nvidia-smi 的空闲已经扣了它，记账在 jobs 里再扣，卡的 free 先加回去
+        unacct, guest = self.other.get("unacct") or {}, bool(self.guest())
+        seen, jobs, unseen = {}, [], {}       # 实测显存已从物理空闲扣掉，先加回再按任务记账。
         for j in self.running.values():
             a, vb = self.acct(j, detail=True, now=now), (j.get("use") or {}).get("vram_by") or {}
-            for g in j["gpus"]:
-                seen[g] = seen.get(g, 0.0) + vb.get(g, 0.0)
             ju = j.get("use") or {}
             j_util = (j.get("est") or {}).get("util")
             if j_util is None and (ju.get("conc") or 1.0) <= 1.05:
@@ -2728,6 +2747,18 @@ class SchedMixin(_C.WorkerHomeMixin):
                          **({"vrel": j["vrel"]} if j.get("vrel") else {}),
                          "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": ju, "cards": shares[id(j)], "gang": j.get("gang"),
                          "c_spans": [list(s) for s in (ju.get("c_spans") or ())]})
+            for g in j["gpus"]:
+                seen[g] = seen.get(g, 0.0) + vb.get(g, 0.0)
+                if j.get("vrel") or jobs[-1]["hold"]:
+                    continue
+                # 采样后新放行的任务不能抵扣同卡旧任务的物理占用。
+                obs = unacct.get(g) or {}
+                if ju.get("t") is None:
+                    if obs or g in vb:
+                        continue
+                elif guest or obs.get("kind") != "unknown":
+                    continue
+                unseen.setdefault(g, []).append(jobs[-1])
         ks = self.ka_stuck()
         u2i = {u: g["i"] for u, g in info.items() if g.get("i") is not None}
         can_reclaim = bool(reclaim_ka and self.ka_reg)
@@ -2740,7 +2771,6 @@ class SchedMixin(_C.WorkerHomeMixin):
                 stuck[g["uuid"]] = stuck.get(g["uuid"], 0.0) + g["mb"]
             elif self.ka_reg and self.ka_card_reclaimable(ci, ks):
                 ka_rec[g["uuid"]] = ka_rec.get(g["uuid"], 0.0) + g["mb"]
-        unacct = self.other.get("unacct") or {}
         unacct_busy = {u for u, v in unacct.items() if v.get("busy")}
         block_unacct = set() if self.allow_shared_gpu() else unacct_busy
         vq_gb = getattr(self, "_vram_quota_gb", None)
@@ -2749,10 +2779,21 @@ class SchedMixin(_C.WorkerHomeMixin):
         for i, u, f in gpus:
             ginfo = info.get(u) or {}
             tot, ov, kl = ginfo.get("total") or 0.0, _M.reserved_vram(self.other).get(u, 0.0), self.keep_left(i, u)
-            kr = ka_rec.get(u, 0.0)
+            uv = unacct.get(u) or {}
+            kr = 0.0 if uv.get("kind") in _P.UNVERIFIED_VRAM else ka_rec.get(u, 0.0)
             sf = ginfo.get("free")
             df = max(0.0, f - sf) if sf is not None else 0.0
             drv_res = max(0.0, tot - float(ginfo["used"]) - sf) if (tot and ginfo.get("used") is not None and sf is not None) else 0.0
+            if u in unseen and ginfo.get("backend") != "mps":
+                if uv:
+                    gap = uv["mb"]
+                    ov -= uv["deduct"]
+                else:
+                    # 刚启动尚未采样。只认扣除驱动、外部与保活后的物理差额。
+                    gap = tot - f - drv_res - ov - seen.get(u, 0.0) - kr - stuck.get(u, 0.0)
+                    if gap < _C.UNACCT_VRAM_MB:
+                        gap = 0.0
+                seen[u] += _merge_unseen_vram(u, unseen[u], gap, guest)
             cap_back = max(0.0, tot - f - ov - drv_res) if tot else None
             kr_eff = max(0.0, kr - df)
             def _eff(b):
@@ -2767,13 +2808,12 @@ class SchedMixin(_C.WorkerHomeMixin):
                           "other": ov + stuck.get(u, 0.0), "free": eff_free, "hw_free": hw_free,
                           **({"ka_stuck_mb": stuck[u]} if stuck.get(u) else {}),
                           **({"sim_free": sim_f} if sim_f is not None else {}),
-                          **({"drv_res": drv_res} if drv_res > 0.0 else {}),
                           "vram_cap": vq_mb,
                           "ka": bool(self.other["ka"].get(u)),
                           "backend": ginfo.get("backend"),
-                          "unacct_mb": (unacct.get(u) or {}).get("deduct") or 0.0,
+                          "unacct_kind": uv.get("kind"), "unacct_mb": uv.get("deduct") or 0.0,
                           "unacct_busy": u in unacct_busy,
-                          "unacct_why": (unacct.get(u) or {}).get("why") or ""})
+                          "unacct_why": uv.get("why") or ""})
         mem_room, mem_margin = self._mem_bounds()
         mq = getattr(self, "_mem_quota_gb", None)
         mem_cap = float(mq) if (mq is not None and mq > 0 and m.get("limit") and float(mq) < float(m["limit"])) else None
@@ -2788,7 +2828,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
                 "unacct": block_unacct, "unacct_info": {u: unacct[u] for u in unacct_busy},
-                "who": "对方" if self.guest() else "labmon 之外的进程", "kept": self.held(), "guest": bool(self.guest()), "cut": None, "brief": False,
+                "who": "对方" if guest else "labmon 之外的进程", "kept": self.held(), "guest": guest, "cut": None, "brief": False,
                 # 成组（#180）：gholds 就是 gang_hold 本身（place 在里面留、放、让）；gangs 组里何时能一起开跑（gang_sync 的 gsim）；gfirst 这一轮最早放得下的时刻（推演里用）
                 "target_pause": [o for o in (getattr(self, "ovr", ()) or ()) if o["kind"] == "target_pause"],
                 "gholds": self.gang_hold, "gangs": self.gsim, "gfirst": {}}

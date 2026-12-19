@@ -157,6 +157,142 @@ class GpuObservationTest(SmallTest):
         self.enterContext(mock.patch.object(self.m.measure, "scan_procs", return_value=self.procs))
         self.enterContext(mock.patch.dict(os.environ, LABMON_GPUS=self.card + ":11776:24576:34", LABMON_GPU_APPS=""))
 
+    def _request(self, vram):
+        now = self.m.time.time()
+        req = self.m.new_req("slot", "slot:2", "proj-b", "next", id="2", pid=202, t=now,
+                             vram=vram, cpus=1, ram=1, est_min=10, share_gpu=True)
+        return self.w.prep(req, now, {})
+
+    def test_unknown_card_room_and_admission(self):
+        from labmon import pool
+        m, w, u = self.m, self.w, self.card
+        self.job["excl"] = None
+        w.sample([])
+        now = m.time.time()
+        snap = w.snapshot({})
+        self.assertEqual(m.card_free(snap)[u], 11776)
+        self.assertFalse(snap["ext_busy"] | snap["unacct"])
+        self.assertEqual(w.local_cards()[0], [0])
+        w.write_status([], {}, {}, m.POLICY, {}, now)
+        st = json.loads(Path(w.p.status).read_text())
+        self.assertEqual(st["room"]["gpus"][u], 11776)
+        self.assertEqual(pool._card_sched_free_mb(st), 11776)
+        self.assertEqual(st["info"]["gpus"][0]["unacct_kind"], "unknown")
+        self.assertEqual(st["room"]["unacct"], [])
+        for view in (snap, m.fit_snapshot(st), m.sim_snapshot(snap, None)):
+            self.assertEqual(m.card_free(view)[u], 11776)
+            self.assertTrue(m.place(w.as_job(self._request(10.5)), view, now)[0])
+            self.assertIsNone(m.place(w.as_job(self._request(11)), view, now)[0])
+            self.assertEqual(view["code"], "vram")
+        self.assertEqual(m.card_free(w.snapshot({}, [(0, u, 9000)]))[u], 9000)
+        self.assertEqual(w.acct(self.job)["vram"][u], 8192)
+        self.assertIsNone(self.job["use"]["vram"])
+
+    def test_unknown_declaration_quota_and_same_tick_launch(self):
+        m, w, u = self.m, self.w, self.card
+        self.job["excl"] = None
+        w.sample([])
+        # 本轮刚放行的任务不能拿上轮占用再次抵扣。
+        w._add_running(dict(self.job, key="next", name="next", pid=202, use={}), new=True)
+        self.assertEqual(m.card_free(w.snapshot({}))[u], 11776 - 8192)
+        self.procs[202] = dict(self.procs[101], hpid=202, sid=202, pgid=202)
+        w.sample([])
+        self.assertEqual(m.card_free(w.snapshot({}))[u], 8192)
+        w._vram_quota_gb = 18
+        self.assertEqual(m.card_free(w.snapshot({}))[u], 2048)
+
+    def test_launch_before_first_sample_uses_same_physical_limit(self):
+        m, w, u = self.m, self.w, self.card
+        w.running.clear()
+        os.environ["LABMON_GPUS"] = u + ":24576:24576:0"
+        w.sample([])
+        w._add_running(self.job, new=True)
+        # 放行后再查卡，进程用量要到下一轮才有。
+        for free, expected in ((11776, 11776), (22000, 16384)):
+            snap = w.snapshot({}, [(0, u, free)])
+            sim = m.sim_snapshot(snap, None)
+            self.assertEqual(m.card_free(snap)[u], expected)
+            self.assertEqual(m.card_free(sim)[u], expected)
+            self.assertEqual(m.card_free(dict(sim, jobs=[]))[u], 24576)
+
+    def test_unknown_with_visible_external_and_driver_reserve(self):
+        m, w, u = self.m, self.w, self.card
+        self.job["excl"] = None
+        os.environ["LABMON_GPU_APPS"] = "999999:2048:" + u
+        w.sample([])
+        w.info["gpus"][0]["free"] -= 500
+        snap = w.snapshot({}, gp=w.gp)
+        self.assertEqual(snap["cards"][0]["other"], 2048)
+        self.assertEqual(m.card_free(snap)[u], 11276)
+        sim = m.sim_snapshot(snap, None)
+        self.assertIn(u, sim["ext_theirs"])
+        self.assertEqual(m.card_free(sim)[u], 11276)
+        self.assertEqual(m.card_free(dict(sim, jobs=[]))[u], 24576 - 2048 - 500)
+
+    def test_unknown_does_not_precredit_keepalive_or_release_tail(self):
+        from labmon import pool
+        m, w, u = self.m, self.w, self.card
+        self.job["excl"] = None
+        self.procs[202] = dict(self.procs[101], hpid=202, sid=202, pgid=202)
+        os.environ["LABMON_GPU_APPS"] = "202:2048:" + u
+        w.ka_reg = "ka"
+        with mock.patch.object(m.keepalive, "proc_args", return_value=(["keep_alive.py"], "")):
+            w.sample([])
+        self.assertEqual(w.gp[0]["owner"], "keepalive")
+        self.assertFalse(w._ka_unacct(u, True, w.other["unacct"]))
+        self.assertEqual(m.card_free(w.snapshot({}, reclaim_ka=True))[u], 11776)
+        w.write_status([], {}, {}, m.POLICY, {}, m.time.time())
+        st = json.loads(Path(w.p.status).read_text())
+        self.assertEqual(pool._card_sched_free_mb(st), 11776)
+        self.assertEqual(m.card_free(m.fit_snapshot(st))[u], 11776)
+        os.environ.update(LABMON_GPU_APPS="", LABMON_GPUS=u + ":24476:24576:0")
+        w.sample([])
+        now = m.time.time()
+        snap = w.snapshot({})
+        self.assertEqual(snap["cards"][0]["unacct_kind"], "unknown")
+        self.assertFalse(m.job_reclaim_events(snap["jobs"][0], now, snap, tail_min=10, end_t=now + 1800))
+        sim = m.sim_snapshot(snap, None)
+        self.assertIn("v", m.shared_room(sim, sim["jobs"], now, nrun=1)["cards"][0][3])
+
+    def test_unknown_forecast_pool_and_fluid_share_one_charge(self):
+        m, w, now = self.m, self.w, self.m.time.time()
+        self.job.update(kind="slot", excl=None, est_min=31, t0=now - 60)
+        w.sample([])
+        snap = w.snapshot({})
+        sim = m.sim_snapshot(snap, None)
+        self.assertEqual(sim["ext_n"], 0)
+        self.assertEqual(m.sim_snapshot(sim, None), sim)
+        room = m.shared_room(sim, sim["jobs"], now, nrun=1)
+        self.assertEqual(room["cards"][0][2], 24576)
+        peer = m.Worker("host-peer", standalone=True)
+        peer.sample([])
+        blocked = m.sim_snapshot(peer.snapshot({}), None)
+        views = {peer.host: m.shared_room(blocked, [], now, nrun=0), w.host: room}
+        self.assertEqual(m.card_free(m.room_run_snap({"shared_room": room}, now)), {"c0": 11776})
+        for vram, delay in ((8, 0), (16, 1800)):
+            req = self._request(vram)
+            w.forecast([], [req], {}, now, m.POLICY)
+            self.assertEqual(w.starts[("slot:2", "next")], round(now + delay))
+            x = w.as_job(req)
+            lane = dict(key="q", project="proj-b", par=1, since=now, run=[], hosts=list(views), jobs=[x])
+            out, stuck = m.backlog_sched(now, [lane], views)
+            self.assertFalse(stuck)
+            self.assertEqual(out[0]["host"], w.host)
+            self.assertEqual(round(out[0]["t0"]), round(now + delay))
+            probe = m.forecast._fluid_probe_host(sim, sim["jobs"], x, now, 4)
+            self.assertEqual(probe and probe["n"], 1 if not delay else None)
+
+    def test_external_without_binding_still_blocks_card(self):
+        m, w = self.m, self.w
+        w.running.clear()
+        w.sample([])
+        snap = w.snapshot({})
+        self.assertEqual(w.info["gpus"][0]["unacct_kind"], "external")
+        self.assertIsNone(m.place(w.as_job(self._request(8)), snap, m.time.time())[0])
+        self.assertEqual(snap["code"], "ext_gpu")
+        self.assertEqual(m.card_free(snap)[self.card], 11776)
+        self.assertTrue(w._ka_unacct(self.card, True, w.other["unacct"]))
+
     def test_empty_table_never_voids_or_creates_zero_peak(self):
         w, j = self.w, self.job
         with mock.patch.object(w, "void_job") as void:
@@ -267,6 +403,7 @@ class GpuObservationTest(SmallTest):
             self.assertGreaterEqual(w.acct(j)["vram"][self.card], 8192)
 
     def test_guest_guard_still_reserves_unknown_without_history(self):
+        from labmon import borrow, fleet
         w = self.w
         self.job["excl"] = None
         w.ovr = [{"kind": "guest", "target": "wsl-host", "keep": {"vram": 4, "ram": 1, "cpu": 1}}]
@@ -275,6 +412,12 @@ class GpuObservationTest(SmallTest):
         self.assertEqual(snap["cards"][0]["other"], 12800)
         self.assertLessEqual(snap["cards"][0]["free"], 11776)
         self.assertIn(self.card, snap["owner"])
+        self.assertIsNone(self.m.place(w.as_job(self._request(1)), snap, self.m.time.time())[0])
+        w.write_status([], {}, {}, self.m.POLICY, {}, self.m.time.time())
+        st = json.loads(Path(w.p.status).read_text())
+        self.assertFalse(borrow.can_borrow(fleet.from_worker(st, None)))
+        self.assertIn("gpu", borrow._borrow_signals(st, {}, False)[3])
+        self.assertIn(self.card, self.m.fit_snapshot(st)["owner"])
         self.assertFalse(w.other["vram"])
         self.assertNotIn("b", w._ext_sample())
         self.assertNotIn("v", w._ext_sample())
@@ -299,6 +442,22 @@ class GpuObservationTest(SmallTest):
         w.sample([])
         self.assertEqual(w.info["gpus"][0]["unacct_kind"], "unknown")
         self.assertFalse(w.snapshot({})["unacct"])
+
+    def test_unknown_then_failed_query_keeps_borrow_and_capacity_guards(self):
+        from labmon import borrow, fleet
+        m, w, u = self.m, self.w, self.card
+        w.sample([])
+        with mock.patch.object(m.measure, "gpu_procs", return_value=([], False)):
+            w.sample([])
+        snap = w.snapshot({})
+        self.assertEqual(snap["cards"][0]["unacct_kind"], "unavailable")
+        self.assertFalse(snap["unacct"])
+        self.assertEqual(m.card_free(snap)[u], 11776 - 8192)
+        w.write_status([], {}, {}, m.POLICY, {}, m.time.time())
+        st = json.loads(Path(w.p.status).read_text())
+        self.assertFalse(borrow.can_borrow(fleet.from_worker(st, None)))
+        w.sample([])
+        self.assertEqual(m.card_free(w.snapshot({}))[u], 11776)
 
     def test_only_confirmed_exit_can_start_off_timer(self):
         w, j = self.w, self.job

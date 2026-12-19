@@ -66,7 +66,8 @@ def fit_snapshot(st):
                    for g in info.get("gpus") or [] if g.get("uuid") in busy_cards}
     vram_caps, rkeep = room.get("vram_cap") or {}, room.get("keep") or {}
     cards = [{"i": g["i"], "uuid": g["uuid"], "total": g.get("total") or 0.0, "keep": rkeep.get(g["uuid"], 0.0),
-              "other": g.get("unacct_mb") or 0.0, "ka": False, "backend": g.get("backend"),
+              "other": 0.0 if g.get("unacct_kind") == "unknown" and not st.get("guest") else g.get("unacct_mb") or 0.0,
+              "ka": False, "backend": g.get("backend"), "unacct_kind": g.get("unacct_kind"),
               "unacct_mb": g.get("unacct_mb") or 0.0, "unacct_busy": g.get("uuid") in busy_cards,
               "unacct_why": g.get("unacct_why") or "",
               **({"vram_cap": float(vram_caps[g["uuid"]])} if vram_caps.get(g["uuid"]) else {}),

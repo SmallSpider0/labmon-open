@@ -45,6 +45,7 @@ from .renew import eta_of
 from .service import log
 from .state import load_json, read_rows_since, save_json, snapshot, state_dir
 from .users import people_of, person_account, person_of
+from .worker.pure import unacct_busy_cards
 from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out
 
 if TYPE_CHECKING:
@@ -197,6 +198,8 @@ def begin(sid: str, until: float | None = None, projects: str | Iterable[str] | 
     a = F.analyze(F.parse(raw), cfg)
     use = using(a)
     if not can_borrow(a):
+        if unacct_busy_cards({"info": a}):
+            raise ConfigError(f"{label(s)} 有无法核实的 GPU 占用，暂不能借")
         raise ConfigError(f"{label(s)} 上 {s['holder']} 在用（{use}），不是轻用，不能借")
     if use and not light:
         raise ConfigError(f"{label(s)} 上 {s['holder']} 在轻用（{use}）：确认和这人说好轻用时也借，再勾「对方在轻用」")
@@ -295,8 +298,8 @@ def using(a: dict) -> str:
 
 
 def can_borrow(a: dict) -> bool:
-    """借得了：对方空着，或只是轻用（fleet.analyze 的 share：除保活外显存、利用率、CPU、内存都低于阈值）。"""
-    return not using(a) or bool(a.get("share"))
+    """借前须能核实 GPU 占用，且对方空着或只在轻用。"""
+    return not unacct_busy_cards({"info": a}) and (not using(a) or bool(a.get("share")))
 
 
 def keep_text(k: dict) -> str:
