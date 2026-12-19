@@ -3664,6 +3664,7 @@ body.mini .sfoot .account-row > a { flex: none; }
 .ann-sys-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
 .ann-sys-row { border: 1px dashed color-mix(in srgb, var(--warn) 48%, var(--line)); border-radius: 8px; padding: 7px 10px;
                background: color-mix(in srgb, var(--warn) 7%, var(--card)); display: flex; flex-direction: column; gap: 3px; }
+.stg-more-row { margin-top: 8px; display: flex; justify-content: center; }
 @media (max-width: 860px) {
   .ann-bar { padding: 5px 8px; font-size: 12px; gap: 4px 6px; }
   .ann-dt .ain { font-size: 15px; min-height: 34px; }

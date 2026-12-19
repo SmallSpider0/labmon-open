@@ -319,7 +319,7 @@ function drawer(r) {
   if (!d) {
     if (!DKEY) return;
     const k = DKEY, prevSec = pane.dataset.section || "", back = pane.contains(document.activeElement) || document.activeElement === document.body;
-    if (k.startsWith("person:")) { FPED = null; FDK = {}; }
+    if (k.startsWith("person:") || k.startsWith("disk:")) { FPED = null; FDK = {}; }
     if (k.startsWith("renew:")) renewLeave();
     if (k === "auto:") autoOpsLeave();
     if (k.startsWith("grab:")) grabLeave();
@@ -463,7 +463,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
   if (id === "arch-q" || "archq" in (e.target.dataset || {})) return archInput(e.target);
-  if (id === "dkclean-reason" && POP?.k === "dkclean") { POP.reason = e.target.value; }
+  if (id === "dkclean-reason" && STG_CLEAN_DRAFT) { STG_CLEAN_DRAFT.reason = e.target.value; }
   if (e.target.dataset?.stgQ) { STG_PUB_Q = e.target.value; return render("keep"); }
   if (e.target.dataset?.fmq) return filterMenuSearch(e.target);
   if (o) o[f[1]] = e.target.value;
@@ -625,9 +625,10 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.ge) { e.preventDefault(); return grabAct("edit-save"); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
   if (e.key === "Enter" && e.target.id === "dklim") { e.preventDefault(); return fopAct("dklim"); }
-  if (e.key === "Enter" && e.target.id === "dkclean-reason" && POP?.k === "dkclean") { e.preventDefault(); return diskCleanupAct("mark", {dom: POP.dom, rel: POP.rel}); }
+  if (e.key === "Enter" && e.target.id === "dkclean-reason" && STG_CLEAN_DRAFT) { e.preventDefault(); return diskCleanupAct("mark", {dom: STG_CLEAN_DRAFT.dom, rel: STG_CLEAN_DRAFT.rel}); }
   if (e.key === "Escape" && HTIP) { e.preventDefault(); return helpTipClose(); }
-  if (e.key === "Escape" && (POP?.k?.startsWith("menu:") || document.querySelector(".pop"))) { e.preventDefault(); closePop(); return; }     // 先关弹窗/菜单（有输入的也关），不连带关抽屉
+  if (e.key === "Escape" && (POP?.k?.startsWith("menu:") || document.querySelector(".pop:not([data-stg-clean-pop])"))) { e.preventDefault(); closePop(); return; }     // 先关弹窗/菜单（有输入的也关），不连带关抽屉
+  if (e.key === "Escape" && STG_CLEAN_DRAFT && !STG_CLEAN_DRAFT.busy) { e.preventDefault(); STG_CLEAN_DRAFT = null; return render(false); }
   if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
@@ -809,7 +810,7 @@ document.addEventListener("click", e => {
     }
     if (key.startsWith("dkcleanrepl:")) {
       FFOCUS = trig;
-      if (POP?.k === "dkclean") POP.replacement = val;
+      if (STG_CLEAN_DRAFT) STG_CLEAN_DRAFT.replacement = val;
       return render("keep");
     }
     if (key.startsWith("dkown:")) {
@@ -858,6 +859,24 @@ document.addEventListener("click", e => {
   if (stgTv) { STG_TM_VIEW = stgTv.dataset.stgTview === "list" ? "list" : "map"; return render("keep"); }
   const stgCl = e.target.closest?.("[data-stg-clean]");
   if (stgCl) { return diskCleanupAct(stgCl.dataset.stgClean, stgCl.dataset); }
+  const stgMore = e.target.closest?.("[data-stg-more]");
+  if (stgMore && !stgMore.disabled) {
+    const domId = stgMore.dataset.dom || diskActiveDomainId(D.disk);
+    if (stgMore.dataset.stgMore === "pub") return loadDiskPublic(domId, {append: true});
+    if (stgMore.dataset.stgMore === "tree") return loadDiskTree(domId, stgMore.dataset.nid || "", {append: true});
+    return;
+  }
+  const stgRetry = e.target.closest?.("[data-stg-retry]");
+  if (stgRetry) {
+    const domId = stgRetry.dataset.dom || diskActiveDomainId(D.disk);
+    if (stgRetry.dataset.stgRetry === "pub") return loadDiskPublic(domId, {force: true});
+    if (stgRetry.dataset.stgRetry === "tree") return loadDiskTree(domId, stgRetry.dataset.nid || "", {force: true});
+    if (stgRetry.dataset.stgRetry === "detail") {
+      diskInvalidateLiveCaches(domId);
+      return loadDiskDetail(domId);
+    }
+    return;
+  }
   const tmCrumb = e.target.closest?.("button[data-tm-crumb]");
   if (tmCrumb) {
     const dep = Number(tmCrumb.dataset.tmCrumb);

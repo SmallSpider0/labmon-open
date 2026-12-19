@@ -16,7 +16,7 @@ from __future__ import annotations
 import copy
 import time
 
-from labmon import caps as CP
+from labmon import caps as CP, disk as DK
 from labmon.colab_pool.model import COLAB_ACCEL_SPECS
 from labmon.config import STALE_PAD_S, STALE_RUNS, cfg_spec, host_defaults, host_kind, host_platform, host_share, host_shared_users, host_transport, is_standalone, member_owner, stale_limit
 from labmon.fleet import local_writes
@@ -492,47 +492,44 @@ def _disk() -> dict:
                    "t": NOW - 4000, "s": 3, "due": NOW + 3600, "top": [["step_120000.ckpt", 1e10]]},  # 长目录名：表格不被撑出横向滚动（#108）
                   {"u": f"{name.lower()}/new", "b": None, "n": None, "m": None, "cold": None, "d24": None, "d7": None, "t": None}],
         "spark": [[NOW - 86400 * 3, b * 0.95], [NOW - 86400, b * 0.98], [NOW, b]], **kw}
-    return {"domain_id": "@shared", "root": "/data/share", "scanner": "srv-a", "at": NOW - 60, "df": {"total": 1.1e12, "free": 2.2e11, "used": 8.75e11, "t": NOW},
-            "domains": [
-                {"domain_id": "@shared", "kind": "shared", "df": {"total": 1.1e12, "free": 2.2e11, "used": 8.75e11, "t": NOW}, "at": NOW - 60, "pending": 3},
-                {"domain_id": "bay", "kind": "shared", "df": {"total": 2.0e12, "free": 9.0e11, "used": 1.1e12, "t": NOW - 90}, "at": NOW - 90, "pending": 0},
-                {"domain_id": "local:gpu-ext", "kind": "local", "df": {"total": 5.0e11, "free": 3.1e11, "used": 1.9e11, "t": NOW - 120}, "at": NOW - 120, "pending": 0},
-            ],
-            "owners": [owner("OWNER", 1.78e11, limit=200), owner("ME", 1.2e11, limit=100, over=True), owner("PERSON3", 5e10),
-                       {"name": "公共", "person": False, "public": True, "dirs": [".vscode-server", "datasets", "envs", "labmon", "weights"], "b": 4.5e10, "n": 460, "m": NOW - 5000, "cold": 1.2e10, "d24": 1.5e9, "d7": 2e9, "t0": NOW - 7000, "pending": 0, "limit": None, "over": False,
-                        "units": [
-                            {"u": "weights/llama-8b", "b": 2.2e10, "n": 18, "m": NOW - 86400 * 10, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 6000, "s": 4, "due": NOW + 3600, "top": [["model.safetensors", 1.6e10]]},
-                            {"u": "datasets/imagenet", "b": 1.2e10, "n": 240, "m": NOW - 86400 * 120, "cold": 1.2e10, "d24": 0, "d7": 0, "t": NOW - 6500, "s": 6, "due": NOW + 3600, "top": [["train.tar", 1e10]]},
-                            {"u": "envs/pt24", "b": 6e9, "n": 120, "m": NOW - 5000, "cold": 0, "d24": 1.5e9, "d7": 2e9, "t": NOW - 5000, "s": 2, "due": NOW + 3600, "top": [["site-packages", 4e9]]},
-                            {"u": "labmon/hosts", "b": 2e9, "n": 42, "m": NOW - 120, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 7000, "s": 1, "due": NOW + 3600, "top": [["status.json", 1e6]]},
-                            {"u": ".vscode-server/extensions", "b": 3e9, "n": 40, "m": NOW - 86400 * 40, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 7000, "s": 1, "due": NOW + 3600, "top": []},
-                        ], "spark": [[NOW - 86400 * 3, 4e10], [NOW - 86400, 4.05e10], [NOW, 4.2e10]]},
-                       {"name": "stray_dir", "person": False, "public": False, "dirs": ["stray_dir"], "b": 0, "n": 0, "m": None, "cold": 0, "d24": 0, "d7": 0, "t0": None, "pending": 3, "limit": None, "over": False, "units": [], "spark": []},
-                       {"name": "EXPORT_GONE", "person": False, "public": False, "dirs": [], "b": 0, "n": 0, "m": None, "cold": 0, "d24": -5e9, "d7": -5e9, "t0": None, "pending": 0, "limit": None, "over": False, "units": [], "spark": []}],
-            "public_resources": [
-                {"node_id": "n_w_llama", "name": "llama-8b", "kind": "resource", "category": "weights", "relative_path": "weights/llama-8b", "path": "$LABMON_PUBLIC/weights/llama-8b", "domain_id": "@shared",
-                 "b": 2.2e10, "n": 18, "m": NOW - 86400 * 10, "t": NOW - 6000, "cold": 0, "d24": 0, "d7": 0, "pending": 0, "has_children": False, "coverage": "complete",
-                 "active_refs": 2, "recent_refs": 5, "last_ref_at": NOW - 300, "ref_projects": ["proj-a"], "ref_users": ["ME"],
-                 "coverage_note": "仅覆盖近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。", "cleanup": None},
-                {"node_id": "n_d_imagenet", "name": "imagenet", "kind": "resource", "category": "datasets", "relative_path": "datasets/imagenet", "path": "$LABMON_PUBLIC/datasets/imagenet", "domain_id": "@shared",
-                 "b": 1.2e10, "n": 240, "m": NOW - 86400 * 120, "t": NOW - 6500, "cold": 1.2e10, "d24": 0, "d7": 0, "pending": 0, "has_children": False, "coverage": "complete",
-                 "active_refs": 0, "recent_refs": 1, "last_ref_at": NOW - 86400 * 20, "ref_projects": ["proj-b"], "ref_users": ["OWNER"],
-                 "coverage_note": "仅覆盖近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。",
-                 "cleanup": {"marked_at": NOW - 86400 * 2, "retain_until": NOW + 86400 * 12, "retain_days": 14, "remaining_days": 12, "marked_by": "admin", "reason": "已有新版本 orbit-v2", "replacement": ""}},
-                {"node_id": "n_e_pt24", "name": "pt24", "kind": "resource", "category": "envs", "relative_path": "envs/pt24", "path": "$LABMON_PUBLIC/envs/pt24", "domain_id": "@shared",
-                 "b": 6e9, "n": 120, "m": NOW - 5000, "t": NOW - 5000, "cold": 0, "d24": 1.5e9, "d7": 2e9, "pending": 0, "has_children": False, "coverage": "complete",
-                 "active_refs": 0, "recent_refs": 0, "last_ref_at": None, "ref_projects": [], "ref_users": [],
-                 "coverage_note": "仅覆盖近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。", "cleanup": None},
-            ],
-            "eta": 11.8, "eta7": 13.1, "units": 339, "pending": 3, "unscanned": 5e10, "d24": 1.9e10, "d7": 2.3e10, "cold": 2.3e11,
-            "hist": [[NOW - k * 6 * 3600, 8.4e11 + k * 1e9] for k in range(28, -1, -1)], "warn_gb": 30, "soon_days": 3, "burst_gb": 30,
-            "names": ["ME", "OWNER", "PERSON3"], "owners_set": {"stray_dir": "OWNER"}, "public_dirs": ["datasets", "envs", "labmon", "weights"], "now": "/data/share/owner/x",
-            "yield": "共享盘慢（此刻 31 ms/次，本机基线 20）",
-            "ours": {"base": "/data/share/me", "dirs": [{"u": "/data/share/me/proj-a", "name": "proj-a", "b": 5.7e10, "t": NOW - 3000, "p": "proj-a"},
-                                                        {"u": "/data/share/me/envs", "name": "envs", "b": 2e10, "t": NOW - 3000, "p": None},
-                                                        {"u": "/data/share/me/old_stuff", "name": "old_stuff", "b": 1e10, "t": NOW - 3000, "p": None}]},
-            "colors": {"ME": "#7F77DD", "OWNER": "#1D9E75", "PERSON3": "#D85A30"},
-            "alerts": [{"key": "burst:OWNER", "msg": "共享盘：OWNER 24 小时涨了 40 GiB", "notify": True}, {"key": "over:ME", "msg": "ME 超过提醒线 100 GiB", "notify": False}]}
+    d = {"domain_id": "@shared", "root": "/data/share", "scanner": "srv-a", "at": NOW - 60, "df": {"total": 1.1e12, "free": 2.2e11, "used": 8.75e11, "t": NOW},
+         "worker_home_dirs": ["labmon"],
+         "domains": [
+             {"domain_id": "@shared", "kind": "shared", "df": {"total": 1.1e12, "free": 2.2e11, "used": 8.75e11, "t": NOW}, "at": NOW - 60, "pending": 3},
+             {"domain_id": "bay", "kind": "shared", "df": {"total": 2.0e12, "free": 9.0e11, "used": 1.1e12, "t": NOW - 90}, "at": NOW - 90, "pending": 0},
+             {"domain_id": "local:gpu-ext", "kind": "local", "df": {"total": 5.0e11, "free": 3.1e11, "used": 1.9e11, "t": NOW - 120}, "at": NOW - 120, "pending": 0},
+         ],
+         "owners": [owner("OWNER", 1.78e11, limit=200), owner("ME", 1.2e11, limit=100, over=True), owner("PERSON3", 5e10),
+                    {"name": "公共", "person": False, "public": True, "dirs": [".vscode-server", "datasets", "envs", "labmon", "weights"], "b": 4.5e10, "n": 460, "m": NOW - 5000, "cold": 1.2e10, "d24": 1.5e9, "d7": 2e9, "t0": NOW - 7000, "pending": 0, "limit": None, "over": False,
+                     "units": [
+                         {"u": "weights/llama-8b", "b": 2.2e10, "n": 18, "m": NOW - 86400 * 10, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 6000, "s": 4, "due": NOW + 3600, "top": [["model.safetensors", 1.6e10]]},
+                         {"u": "datasets/imagenet", "b": 1.2e10, "n": 240, "m": NOW - 86400 * 120, "cold": 1.2e10, "d24": 0, "d7": 0, "t": NOW - 6500, "s": 6, "due": NOW + 3600, "top": [["train.tar", 1e10]]},
+                         {"u": "envs/pt24", "b": 6e9, "n": 120, "m": NOW - 5000, "cold": 0, "d24": 1.5e9, "d7": 2e9, "t": NOW - 5000, "s": 2, "due": NOW + 3600, "top": [["site-packages", 4e9]]},
+                         {"u": "labmon/hosts", "b": 2e9, "n": 42, "m": NOW - 120, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 7000, "s": 1, "due": NOW + 3600, "top": [["status.json", 1e6]]},
+                         {"u": ".vscode-server/extensions", "b": 3e9, "n": 40, "m": NOW - 86400 * 40, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 7000, "s": 1, "due": NOW + 3600, "top": []},
+                     ], "spark": [[NOW - 86400 * 3, 4e10], [NOW - 86400, 4.05e10], [NOW, 4.2e10]]},
+                    {"name": "stray_dir", "person": False, "public": False, "dirs": ["stray_dir"], "b": 0, "n": 0, "m": None, "cold": 0, "d24": 0, "d7": 0, "t0": None, "pending": 3, "limit": None, "over": False, "units": [], "spark": []},
+                    {"name": "EXPORT_GONE", "person": False, "public": False, "dirs": [], "b": 0, "n": 0, "m": None, "cold": 0, "d24": -5e9, "d7": -5e9, "t0": None, "pending": 0, "limit": None, "over": False, "units": [], "spark": []}],
+         "eta": 11.8, "eta7": 13.1, "units": 339, "pending": 3, "unscanned": 5e10, "d24": 1.9e10, "d7": 2.3e10, "cold": 2.3e11,
+         "hist": [[NOW - k * 6 * 3600, 8.4e11 + k * 1e9] for k in range(28, -1, -1)], "warn_gb": 30, "soon_days": 3, "burst_gb": 30,
+         "names": ["ME", "OWNER", "PERSON3"], "owners_set": {"stray_dir": "OWNER"}, "public_dirs": ["datasets", "envs", "labmon", "weights"], "now": "/data/share/owner/x",
+         "ours": {"base": "/data/share/me", "dirs": [{"u": "/data/share/me/proj-a", "name": "proj-a", "b": 5.7e10, "t": NOW - 3000, "p": "proj-a"},
+                                                     {"u": "/data/share/me/envs", "name": "envs", "b": 2e10, "t": NOW - 3000, "p": None},
+                                                     {"u": "/data/share/me/old_stuff", "name": "old_stuff", "b": 1e10, "t": NOW - 3000, "p": None}]},
+         "yield": "共享盘慢（此刻 31 ms/次，本机基线 20）",
+         "colors": {"ME": "#7F77DD", "OWNER": "#1D9E75", "PERSON3": "#D85A30"},
+         "alerts": [{"key": "burst:OWNER", "msg": "共享盘：OWNER 24 小时涨了 40 GiB", "notify": True}, {"key": "over:ME", "msg": "ME 超过提醒线 100 GiB", "notify": False}]}
+    tree = DK.storage_tree(d, NOW)
+    ref_meta = {
+        "weights/llama-8b": {"active_refs": 2, "recent_refs": 5, "last_ref_at": NOW - 300, "ref_projects": ["proj-a"], "ref_users": ["ME"], "coverage_note": DK.COVERAGE_NOTE, "cleanup": None},
+        "datasets/imagenet": {"active_refs": 0, "recent_refs": 1, "last_ref_at": NOW - 86400 * 20, "ref_projects": ["proj-b"], "ref_users": ["OWNER"], "coverage_note": DK.COVERAGE_NOTE,
+                              "cleanup": {"marked_at": NOW - 86400 * 2, "retain_until": NOW + 86400 * 12, "retain_days": 14, "remaining_days": 12, "marked_by": "admin", "reason": "已有新版本 orbit-v2", "replacement": ""}},
+        "envs/pt24": {"active_refs": 0, "recent_refs": 0, "last_ref_at": None, "ref_projects": [], "ref_users": [], "coverage_note": DK.COVERAGE_NOTE, "cleanup": None},
+    }
+    d["tree"] = tree
+    d["public_resources"] = [{**r, **ref_meta.get(r["relative_path"], {"active_refs": 0, "recent_refs": 0, "last_ref_at": None, "ref_projects": [], "ref_users": [], "coverage_note": DK.COVERAGE_NOTE, "cleanup": None})}
+                             for r in tree["resources"]]
+    return d
 
 
 # 登记的全局视图（overview._regs）：在用的取状态里的 queues，已归还的（代读的那台这轮没连上：stale）、主机清单里没有的取登记文件
@@ -821,6 +818,7 @@ def overview_evil() -> dict:
     d["disk"]["owners"][0]["units"][0].update(u="单元" + BAD, top=[["顶" + BAD, 1e9]])
     d["disk"]["ours"]["dirs"][1]["name"] = "环境" + BAD
     d["disk"]["alerts"][0]["msg"] = "盘" + BAD
+    d["disk"]["tree"] = DK.storage_tree(d["disk"], NOW)
     d["occ"]["srv-a"][0]["n"] = "占" + BAD
     hc = d["hostcheck"]
     hc.update(name="机" + BAD, au={"manual": False, "text": "方式" + BAD}, err={"win": "错" + BAD}, role="standby",
@@ -4184,7 +4182,7 @@ def project_announcements() -> dict:
 
 def overview_host_maint() -> dict:
     """#1369：主机优雅维护全状态（待重启风险、已预约、排空中、熔断态、共享主机与看板服务体检）离线合成快照。"""
-    from labmon import caps as CP
+    from labmon import caps as CP, disk as DK
 
     d = copy.deepcopy(overview())
     base = copy.deepcopy(d["hosts"][0])

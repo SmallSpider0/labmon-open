@@ -661,8 +661,8 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
             self.assertTrue(val, f"{k} 失败：{res}")
 
     def test_disk_public_readonly_user_upstream_to_frontend_e2e(self):
-        """#938 真实上游集成断言：disk.update -> users.view(普通用户) -> overview.html 渲染本人+公共+其他已用分段条与只读公共资源折叠卡（无管理按钮、无敏感子路径）。"""
-        from labmon import collect, disk as DK, users as U
+        """#938 真实上游集成断言：disk.update -> users.view -> api.disk_query -> overview.html（普通用户无系统杂项/管理按钮/敏感路径）。"""
+        from labmon import api as API, collect, disk as DK, users as U
         from labmon.state import save_json
         from tests.pages import snapshots as SN
         gib = 2 ** 30
@@ -680,32 +680,35 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
                 }}
                 DK.absorb("1\n" + json.dumps(ix), SN.NOW)
                 dv, _ = DK.update([{"id": "h1", "status": {"t": SN.NOW, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}], SN.NOW, {"servers": [], "disk": {}})
+                raw_ov = {**SN.overview(), "disk": dv}
                 alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k")
                 carol = U.Ident("carol", "user", frozenset({"read", "project"}), "session", "k")
                 with mock.patch.object(U, "person_of", side_effect=lambda n: ("ALICE", None) if n == "alice" else (None, None)):
-                    ov_u = U.view(alice, {**SN.overview(), "disk": dv}, U.Access(set(), set(), set()), lite=False)
-                    ov_no_me = U.view(carol, {**SN.overview(), "disk": dv}, U.Access(set(), set(), set()), lite=False)
+                    ov_u = U.view(alice, raw_ov, U.Access(set(), set(), set()), lite=False)
+                    ov_no_me = U.view(carol, raw_ov, U.Access(set(), set(), set()), lite=False)
+                    pub_u = API.disk_query(alice, raw_ov, {}, public=True)
+                    tree_root = API.disk_query(alice, raw_ov, {}, public=False)
+                    pub_c = API.disk_query(carol, raw_ov, {}, public=True)
+        self.assertFalse(any(c["kind"] == "misc" for c in tree_root["children"]), tree_root["children"])
         src = collect.render_page("overview.html", ov_u)
         me_u = {"name": "alice", "role": "user", "admin": False, "ops": False, "write": True, "own": [], "hosts": [], "entry": "lan"}
         js = (
-            "const fs=require('fs'), {mkCtx}=require('./tests/pages/dom.js');\n"
-            "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
-            "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
-            "const w1=mkCtx(m[1], p.ov_u, {hash:'#/disk', filename:'overview.js', me:p.me});\n"
-            "const h1=w1.document.getElementById('view').innerHTML;\n"
-            "const w2=mkCtx(m[1], p.ov_no_me, {hash:'#/disk', filename:'overview.js', me:{...p.me, name:'carol'}});\n"
-            "const h2=w2.document.getElementById('view').innerHTML;\n"
-            "console.log(JSON.stringify({\n"
-            "  hasPubSeg: h1.includes('background:var(--pub)') && h1.includes('公共资源 70.0 GiB'),\n"
-            "  hasOtherDeduct: h1.includes('其他已用 330 GiB'),\n"
-            "  hasPubCard: h1.includes('data-stg-pub=\"1\"') && !h1.includes('data-fold=\"diskPublic\"') && !/复制引用|data-copy=/.test(h1.slice(h1.indexOf('data-stg-pub=\"1\"'), h1.indexOf('data-stg-tm=\"1\"'))),\n"
-            "  hasPubUnits: h1.includes('datasets/coco') && h1.includes('data-fold=\"diskMisc\"') && h1.includes('<code>labmon</code>'),\n"
-            "  noManage: !h1.includes('data-dkown') && !h1.includes('id=\"dklim\"') && !h1.includes('data-fop'),\n"
-            "  noLeak: !h1.includes('secret-h9') && !h1.includes('BOB') && !h1.includes('stray'),\n"
-            "  noMeStillPub: h2.includes('共享盘上暂无本人目录') && h2.includes('公共资源 70.0 GiB') && h2.includes('其他已用 430 GiB') && !h2.includes('本人（公共）'),\n"
-            "}));\n"
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8')), m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const mk=async(ov, me, pub, tr)=>{ const w=mkCtx(m[1], ov, {hash:'#/disk', filename:'overview.js', me, fetch:u=>{\n"
+            "  const s=String(u), b=s.includes('api/disk/public')?pub:s.includes('api/disk/tree')?tr:{};\n"
+            "  return Promise.resolve({ok:true,status:200,headers:{get:()=>null},json:async()=>b});}});\n"
+            "  await run(w, 'Promise.all([loadDiskPublic(\"@shared\",{force:true}),loadDiskTree(\"@shared\",\"\",{force:true})])');\n"
+            "  run(w, 'render(false);'); return w.document.getElementById('view').innerHTML; };\n"
+            "(async()=>{ const h1=await mk(p.ov_u,p.me,p.pub_u,p.tr), h2=await mk(p.ov_no_me,{...p.me,name:'carol'},p.pub_c,p.tr);\n"
+            "  console.log(JSON.stringify({hasPubSeg:h1.includes('background:var(--pub)')&&h1.includes('公共资源 70.0 GiB'),"
+            "    hasOtherDeduct:h1.includes('其他已用 330 GiB'),hasPubCard:h1.includes('data-stg-pub=\"1\"')&&!h1.includes('data-fold=\"diskPublic\"')&&!/复制引用|data-copy=/.test(h1.slice(h1.indexOf('data-stg-pub=\"1\"'),h1.indexOf('data-stg-tm=\"1\"'))),"
+            "    hasPubUnits:h1.includes('datasets/coco')&&!h1.includes('data-fold=\"diskMisc\"'),"
+            "    noManage:!h1.includes('data-dkown')&&!h1.includes('id=\"dklim\"')&&!h1.includes('data-fop'),"
+            "    noLeak:!h1.includes('secret-h9')&&!h1.includes('BOB')&&!h1.includes('stray')&&!h1.includes('<code>labmon</code>'),"
+            "    noMeStillPub:h2.includes('共享盘上暂无本人目录')&&h2.includes('公共资源 70.0 GiB')&&h2.includes('其他已用 430 GiB')&&!h2.includes('本人（公共）')})); })();\n"
         )
-        p = self._run_node(js, {"html": src, "ov_u": ov_u, "ov_no_me": ov_no_me, "me": me_u})
+        p = self._run_node(js, {"html": src, "ov_u": ov_u, "ov_no_me": ov_no_me, "me": me_u, "pub_u": pub_u, "pub_c": pub_c, "tr": tree_root})
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
         for k, val in res.items():
@@ -1901,6 +1904,53 @@ class HostMaintenancePageTest(LargeTest):
                 hids = {h["id"] for h in ov.get("hosts", [])}
                 for target in ("wsl-unknown", "wsl-external", "wsl-unavail"):
                     self.assertIn(target, hids, f"preview --kind vram_unacct --as admin 缺少 {target}: {hids}")
+            finally:
+                from labmon import store as _store
+                _store.close_all()
+
+
+    def test_preview_disk_api_routes(self):
+        import functools
+        import threading
+        from http.server import ThreadingHTTPServer
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
+            try:
+                out = Path(d, "site")
+                preview.build(out, "normal", preview.accounts("admin"))
+                preview.Handler.prefix = ""
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(preview.Handler, directory=str(out)))
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                base = f"http://127.0.0.1:{srv.server_port}"
+                try:
+                    with urlopen(f"{base}/api/disk/tree?domain=%40shared&limit=100&offset=0&sort=size") as r:
+                        self.assertEqual(r.status, 200)
+                        tr = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(tr["domain_id"], "@shared")
+                    self.assertTrue(any(c["kind"] == "misc" for c in tr["children"]))
+                    with urlopen(f"{base}/api/disk/public?domain=%40shared&limit=100&offset=0&sort=size") as r:
+                        self.assertEqual(r.status, 200)
+                        pub = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(pub["rc"], 0)
+                    rels = {x["relative_path"] for x in pub["data"]["resources"]}
+                    self.assertEqual(rels, {"weights/llama-8b", "datasets/imagenet", "envs/pt24"})
+                    with urlopen(f"{base}/api/disk/detail.json?domain=bay") as r:
+                        self.assertEqual(r.status, 200)
+                        det = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(det["disk"]["domain_id"], "bay")
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(f"{base}/api/disk/tree?domain=no-such")
+                    self.assertEqual(ctx.exception.code, 404)
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(f"{base}/api/disk/public?domain=no-such")
+                    self.assertEqual(ctx.exception.code, 404)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    th.join(timeout=2)
             finally:
                 from labmon import store as _store
                 _store.close_all()

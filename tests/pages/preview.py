@@ -476,6 +476,103 @@ def _write_project_pages(out: Path, snap: dict, pj, ev, fill, C, *, own_projs: s
     return ids
 
 
+def _write_disk_assets(out: Path, snap: dict, *, is_adm: bool) -> None:
+    """用服务端唯一构树实现 labmon.disk.storage_tree 写出多域离线投影，供 /api/disk/* 路由零 404 预览。"""
+    import copy as _cp
+    from labmon import disk as DK
+
+    dk = snap.get("disk")
+    if not isinstance(dk, dict):
+        return
+    now = float(snap.get("generated") or 0.0)
+    def_id = str(dk.get("domain_id") or DK.LEGACY_DOMAIN)
+    raw_domains = [dm for dm in (dk.get("domains") or []) if isinstance(dm, dict) and dm.get("domain_id")]
+    if not raw_domains and (dk.get("df") or dk.get("owners")):
+        raw_domains = [{"domain_id": def_id, "kind": "shared", "df": dk.get("df"), "at": dk.get("at"), "pending": dk.get("pending") or 0}]
+    ref_by_rel = {
+        str(r["relative_path"]): {
+            k: r[k] for k in ("active_refs", "recent_refs", "last_ref_at", "ref_projects", "ref_users", "coverage_note", "cleanup")
+            if k in r
+        }
+        for r in (dk.get("public_resources") or [])
+        if isinstance(r, dict) and r.get("relative_path")
+    }
+
+    def _enrich_pub(res_list: list[dict]) -> list[dict]:
+        out_r = []
+        for r in res_list:
+            rel = str(r.get("relative_path") or "")
+            extra = ref_by_rel.get(rel) or {
+                "active_refs": 0, "recent_refs": 0, "last_ref_at": None,
+                "ref_projects": [], "ref_users": [], "coverage_note": DK.COVERAGE_NOTE, "cleanup": None,
+            }
+            out_r.append({**r, **extra})
+        return out_r
+
+    domains_map: dict[str, dict] = {}
+    for dm in raw_domains:
+        dom_id = str(dm["domain_id"])
+        kind = str(dm.get("kind") or ("local" if dom_id.startswith("local:") else "shared"))
+        if dom_id == def_id:
+            det = _cp.deepcopy(dk)
+            det.pop("tree", None)
+            det.pop("public_resources", None)
+            tree = DK.storage_tree(det, now)
+            pub_res = _enrich_pub(tree["resources"])
+            domains_map[dom_id] = {"summary": dm, "detail": det, "tree": tree, "public_resources": pub_res}
+        elif kind == "shared":
+            # 非默认共享域使用独立合成数据，验证切域时绝不回退默认域 @shared。
+            bay_units = [
+                {"u": "datasets/bay-corpus", "b": 4.2e11, "n": 96, "m": now - 86400 * 6, "cold": 0, "d24": 0, "d7": 2e10, "t": now - 90, "s": 3, "due": now + 3600, "top": [["shards.tar", 3e11]]},
+                {"u": "weights/bay-vit", "b": 1.8e11, "n": 14, "m": now - 86400 * 110, "cold": 1.8e11, "d24": 0, "d7": 0, "t": now - 90, "s": 2, "due": now + 3600, "top": [["model.pt", 1.5e11]]},
+            ]
+            bay_owners = [
+                {"name": "公共", "person": False, "public": True, "dirs": ["datasets", "weights"], "b": 6.0e11, "n": 110,
+                 "m": now - 86400 * 6, "cold": 1.8e11, "d24": 0, "d7": 2e10, "t0": now - 90, "pending": 0, "limit": None, "over": False,
+                 "units": bay_units, "spark": []},
+            ]
+            if is_adm:
+                bay_owners.append(
+                    {"name": "BAY_USER", "person": True, "public": False, "dirs": ["bay_user"], "b": 5.0e11, "n": 240,
+                     "m": now - 3600, "cold": 1.0e11, "d24": 1e10, "d7": 3e10, "t0": now - 90, "pending": 0, "limit": None, "over": False,
+                     "units": [{"u": "bay_user/runs", "b": 5.0e11, "n": 240, "m": now - 3600, "cold": 1.0e11, "d24": 1e10, "d7": 3e10, "t": now - 90, "s": 4, "due": now + 3600, "top": [["ckpt.pt", 2e11]]}],
+                     "spark": []}
+                )
+            det = {
+                "domain_id": dom_id, "root": f"/data/{dom_id}", "scanner": "srv-bay", "at": dm.get("at") or now - 90,
+                "df": dm.get("df") or {"total": 2.0e12, "free": 9.0e11, "used": 1.1e12, "t": now - 90},
+                "worker_home_dirs": ["labmon"], "owners": bay_owners, "owners_set": {}, "public_dirs": ["datasets", "weights"],
+                "names": ["BAY_USER"] if is_adm else [], "eta": None, "eta7": None, "units": 3, "pending": 0, "unscanned": 0,
+                "d24": 1e10, "d7": 5e10, "cold": 2.8e11, "hist": [], "warn_gb": 30, "soon_days": 3, "burst_gb": 30,
+                "colors": {"BAY_USER": "#1D9E75"} if is_adm else {}, "alerts": [], "domains": raw_domains,
+            }
+            tree = DK.storage_tree(det, now)
+            pub_res = _enrich_pub(tree["resources"])
+            domains_map[dom_id] = {"summary": dm, "detail": det, "tree": tree, "public_resources": pub_res}
+        else:
+            local_src = {
+                "domain_id": dom_id, "worker_home_dirs": ["labmon"], "owners_set": {}, "full": False, "sampled_at": now,
+                "owners": [{"name": "公共", "public": True, "dirs": ["datasets"], "units": [
+                    {"u": "datasets/local-cache", "b": 4.0e9, "n": 12, "m": now - 7200, "cold": 0, "t": now - 120},
+                ]}],
+            }
+            tree = DK.storage_tree(local_src, now)
+            pub_res = _enrich_pub(tree["resources"])
+            domains_map[dom_id] = {"summary": dm, "detail": None, "tree": tree, "public_resources": pub_res}
+
+    d_dir = out / "api" / "disk"
+    d_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "default_domain": def_id,
+        "generated": now,
+        "policy": DK.COOPERATION,
+        "coverage_note": DK.COVERAGE_NOTE,
+        "domains": raw_domains,
+        "map": domains_map,
+    }
+    (d_dir / "domains_data.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
 def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     """渲染到 out，返回项目 id。who：(Ident, 入口)，给了就照看板服务填 ME、给普通用户换成 users.view 的快照，另写 /api/me、/api/users 与登录页。"""
     from labmon import collect as C
@@ -517,6 +614,8 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     own_projs = (set(acc.projects) if acc is not None else {q["id"] for q in snap.get("projects") or []}) if (who and who[0].role != "admin") else None
     # 为所有可见算力池写出 24h / 7d 双视角离线合成历史曲线（供 /api/pool/<id>/series.json 零 404 预览，#1153）
     is_adm = (not who) or (who[0].role == "admin")
+    disk_snap = ev_ctx[0] if (is_adm and ev_ctx and isinstance(ev_ctx[0].get("disk"), dict)) else snap
+    _write_disk_assets(out, disk_snap, is_adm=is_adm)
     for p in (snap.get("pool") or {}).get("pools") or []:
         if not isinstance(p, dict) or not p.get("id"):
             continue
@@ -595,8 +694,118 @@ class Handler(SimpleHTTPRequestHandler):
              "/api/pools/options": "/api/pools/options.json", "/api/ephemeral/usage": "/api/ephemeral/usage.json"}
     prefix = ""                                     # --prefix：上面几条也挂在前缀下
 
+    def _send_json(self, status: int, obj: dict, *, etag_prefix: str = "") -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        etag = f'"{etag_prefix}-{hashlib.sha256(body).hexdigest()[:12]}"' if etag_prefix else ""
+        if etag and status == 200 and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.end_headers()
+            return
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        if etag:
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_disk_api(self, rel_path: str, query: str) -> bool:
+        from labmon import disk as DK
+
+        if rel_path not in ("/api/disk/tree", "/api/disk/public", "/api/disk/detail.json"):
+            return False
+        fp = Path(self.translate_path(self.prefix + "/api/disk/domains_data.json"))
+        if not fp.is_file():
+            self._send_json(404, {"error": "存储项不可见或不存在"})
+            return True
+        store = json.loads(fp.read_text(encoding="utf-8"))
+        dmap = store.get("map") or {}
+        qs = {k: v[0] for k, v in parse_qs(query, keep_blank_values=True).items()}
+        if rel_path == "/api/disk/detail.json":
+            dom_id = (qs.get("domain") or store.get("default_domain") or "").strip()
+            entry = dmap.get(dom_id)
+            if not entry or not isinstance(entry.get("detail"), dict):
+                self._send_json(404, {"error": "存储项不可见或不存在"})
+                return True
+            self._send_json(200, {"disk": entry["detail"], "generated": store.get("generated")}, etag_prefix=f"preview-dkdet-{dom_id}")
+            return True
+        try:
+            limit = int(qs.get("limit", "50"))
+            offset = int(qs.get("offset", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "分页参数须为整数"})
+            return True
+        is_pub = rel_path == "/api/disk/public"
+        category = (qs.get("category") or "").strip()
+        term = (qs.get("q") or "").casefold()
+        order = (qs.get("sort") or ("name" if is_pub else "size")).strip()
+        if (not 1 <= limit <= 100 or offset < 0 or order not in ("name", "size", "modified")
+                or category and (not is_pub or category not in DK.PUBLIC_RES_DIRS)):
+            self._send_json(400, {"error": "请检查分类、排序和分页范围"})
+            return True
+        dom_q = (qs.get("domain") or "").strip()
+        field = {"size": "b", "modified": "m"}.get(order)
+        if is_pub:
+            if dom_q:
+                if dom_q not in dmap:
+                    self._send_json(404, {"error": "存储项不可见或不存在"})
+                    return True
+                entries = [dmap[dom_q]]
+            else:
+                entries = list(dmap.values())
+            rows = [r for ent in entries for r in (ent.get("public_resources") or []) if not category or r.get("category") == category]
+            matches = [r for r in rows if term in str(r.get("relative_path") or r.get("name") or "").casefold()]
+            matches.sort(key=lambda r: (-(r.get(field) or 0) if field else 0, r.get("relative_path", r.get("name", "")), r.get("node_id", "")))
+            page = matches[offset:offset + limit]
+            data = {
+                "domains": store.get("domains") or [],
+                "policy": store.get("policy") or DK.COOPERATION,
+                "coverage_note": store.get("coverage_note") or DK.COVERAGE_NOTE,
+                "partial": any(bool((ent.get("detail") or {}).get("partial")) for ent in entries),
+                "total": len(matches),
+                "offset": offset,
+                "remaining_count": max(0, len(matches) - offset - len(page)),
+                "resources": page,
+            }
+            self._send_json(200, {"rc": 0, "out": "", "err": "", "data": data}, etag_prefix="preview-dkpub")
+            return True
+        dom_id = dom_q or str(store.get("default_domain") or "")
+        entry = dmap.get(dom_id)
+        if not entry:
+            self._send_json(404, {"error": "存储项不可见或不存在"})
+            return True
+        tree = entry.get("tree") or {}
+        nodes = tree.get("nodes") or {}
+        nid = (qs.get("node_id") or tree.get("root") or "").strip()
+        if nid not in nodes:
+            self._send_json(404, {"error": "存储项不可见或不存在"})
+            return True
+        rows = (tree.get("children") or {}).get(nid) or []
+        matches = [r for r in rows if term in str(r.get("relative_path") or r.get("name") or "").casefold()]
+        matches.sort(key=lambda r: (-(r.get(field) or 0) if field else 0, r.get("relative_path", r.get("name", "")), r.get("node_id", "")))
+        page = matches[offset:offset + limit]
+        resp = {
+            "domains": store.get("domains") or [],
+            "domain_id": dom_id,
+            "node": nodes[nid],
+            "children": page,
+            "total": len(matches),
+            "offset": offset,
+            "remaining_count": max(0, len(matches) - offset - len(page)),
+        }
+        self._send_json(200, resp, etag_prefix=f"preview-dktree-{dom_id}")
+        return True
+
     def do_GET(self):
         u = urlsplit(self.path)
+        if self.prefix and u.path.startswith(self.prefix + "/api/disk/"):
+            if self._serve_disk_api(u.path[len(self.prefix):], u.query):
+                return
+        elif not self.prefix and u.path.startswith("/api/disk/"):
+            if self._serve_disk_api(u.path, u.query):
+                return
         colab_pfx = self.prefix + "/api/colab/pools/"
         if u.path.startswith(colab_pfx):
             rest = u.path[len(colab_pfx):]

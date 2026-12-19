@@ -4450,6 +4450,14 @@ const COLAB_PUB_STATE_META = {
 };
 
 /**
+ * 计算待审投放列表快照签名，轮询变更后自动清理乐观移除覆盖，绝不永久冻结。
+ * @param {any[]} list
+ */
+function colabPubSubsSig(list) {
+  return JSON.stringify((Array.isArray(list) ? list : []).map(r => [String(r?.user || ""), String(r?.resource || ""), String(r?.state || ""), r?.updated_at ?? null, r?.error ?? null]));
+}
+
+/**
  * Colab 池公共资源协作策略（三档 .seg）与待审核投放列表。
  * @param {any} st
  * @param {any} p
@@ -4458,9 +4466,21 @@ const COLAB_PUB_STATE_META = {
  * @param {boolean} canEditPolicy
  */
 function colabPublicSec(st, p, owner, isOwner, canEditPolicy) {
-  const curPolicyRaw = String(st?.publicPolicy || p?.public_policy || "submit");
+  const srvPolicyRaw = String(p?.public_policy || "submit");
+  if (st?.publicPolicyOverride && srvPolicyRaw !== st.publicPolicyOverride.snapVal) {
+    st.publicPolicyOverride = null;
+  }
+  const curPolicyRaw = String(st?.publicPolicyOverride?.value || srvPolicyRaw);
   const curPolicy = Object.prototype.hasOwnProperty.call(COLAB_PUB_POLICY_LABELS, curPolicyRaw) ? curPolicyRaw : "submit";
-  const subs = Array.isArray(st?.publicSubs) ? st.publicSubs : (Array.isArray(p?.public_submissions) ? p.public_submissions : []);
+  const rawSubs = Array.isArray(p?.public_submissions) ? p.public_submissions : [];
+  const curSig = colabPubSubsSig(rawSubs);
+  if (st?.publicDrop && curSig !== st.publicDrop.snapSig) {
+    st.publicDrop = null;
+  }
+  const dropSet = st?.publicDrop ? new Set(st.publicDrop.keys) : null;
+  const subs = dropSet
+    ? rawSubs.filter((/** @type {any} */ r) => !dropSet.has(`${String(r?.user || "").toLowerCase()}\0${String(r?.resource || "")}`))
+    : rawSubs;
   const shouldShow = isOwner || canEditPolicy || subs.length > 0 || p?.public_policy != null || !!p?.public_drive;
   if (!shouldShow) return "";
   const dis = !LIVE || !canEditPolicy || st.busy || !!st.pubBusy ? " disabled" : "";
@@ -5406,8 +5426,7 @@ async function colabEditAct(act, d = {}) {
     st.pubBusy = true; render(false);
     try {
       await colabPost(colabPoolApi(st.pid, "/public-policy"), {public_policy: d.v}, "更新公共资源策略");
-      st.publicPolicy = d.v;
-      if (p) p.public_policy = d.v;
+      st.publicPolicyOverride = {value: d.v, snapVal: String(p?.public_policy || "submit")};
       st.note = `已将公共资源策略设为「${COLAB_PUB_POLICY_LABELS[d.v]}」`;
       if (CED === st) cmsg(st.note);
       poll();
@@ -5424,10 +5443,10 @@ async function colabEditAct(act, d = {}) {
     st.pubBusy = true; render(false);
     try {
       await colabPost(colabPoolApi(st.pid, "/public"), {action: "withdraw", resource: res}, "撤回投放");
-      const base = Array.isArray(st.publicSubs) ? st.publicSubs : (Array.isArray(p?.public_submissions) ? p.public_submissions : []);
+      const rawSubs = Array.isArray(p?.public_submissions) ? p.public_submissions : [];
       const meLow = String(ME?.name || "").toLowerCase();
-      st.publicSubs = base.filter((/** @type {any} */ r) => !(r?.resource === res && String(r?.user || "").toLowerCase() === meLow));
-      if (p && Array.isArray(p.public_submissions)) p.public_submissions = st.publicSubs;
+      const prevKeys = st.publicDrop && st.publicDrop.snapSig === colabPubSubsSig(rawSubs) ? st.publicDrop.keys : [];
+      st.publicDrop = {keys: [...new Set([...prevKeys, `${meLow}\0${res}`])], snapSig: colabPubSubsSig(rawSubs)};
       st.note = `已撤回 ${res}`;
       if (CED === st) cmsg(st.note);
       poll();
@@ -5445,9 +5464,9 @@ async function colabEditAct(act, d = {}) {
     st.pubBusy = true; render(false);
     try {
       await colabPost(colabPoolApi(st.pid, "/public"), {action: "reject", user: u, resource: res}, "拒绝投放");
-      const base = Array.isArray(st.publicSubs) ? st.publicSubs : (Array.isArray(p?.public_submissions) ? p.public_submissions : []);
-      st.publicSubs = base.filter((/** @type {any} */ r) => !(r?.resource === res && String(r?.user || "") === u));
-      if (p && Array.isArray(p.public_submissions)) p.public_submissions = st.publicSubs;
+      const rawSubs = Array.isArray(p?.public_submissions) ? p.public_submissions : [];
+      const prevKeys = st.publicDrop && st.publicDrop.snapSig === colabPubSubsSig(rawSubs) ? st.publicDrop.keys : [];
+      st.publicDrop = {keys: [...new Set([...prevKeys, `${u.toLowerCase()}\0${res}`])], snapSig: colabPubSubsSig(rawSubs)};
       st.note = `已拒绝 ${u} 投放的 ${res}`;
       if (CED === st) cmsg(st.note);
       poll();

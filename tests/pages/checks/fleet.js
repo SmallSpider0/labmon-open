@@ -319,7 +319,7 @@ module.exports = function register(ctx) {
     clean(page(CX, "#/disk"), "#912 共享盘页目录名 XSS");
     clean(drw(CX, "#/disk-drw/%40shared/%E5%85%AC%E5%85%B1"), "#912 公共抽屉目录名 XSS");
   });
-  t("overview", "普通用户共享盘：公共资源独立柔和色分段、其他已用扣减、可展开只读卡且无管理入口（#938）", () => {
+  ta("overview", "普通用户共享盘：公共资源独立柔和色分段、其他已用扣减、只读板块且无系统杂项与管理入口（#938）", async () => {
     const SU = JSON.parse(JSON.stringify(OVU));
     const G = 2 ** 30;
     SU.disk.df = {total: 1000 * G, used: 500 * G, free: 500 * G};
@@ -331,8 +331,28 @@ module.exports = function register(ctx) {
         {u: "labmon", b: 5 * G, n: 5, m: NOW - 1200, cold: 0, d24: 0, d7: 0, t: NOW - 300, top: []},
       ]},
     ];
-    const U = accCtx(SU, OWNER_ME);
-    const dh = page(U, "#/disk");
+    const pubRows = [
+      {node_id: "np1", name: "coco", kind: "resource", category: "datasets", relative_path: "datasets/coco", path: "$LABMON_PUBLIC/datasets/coco", domain_id: "@shared", b: 50 * G, n: 30, m: NOW - 1200, cold: 20 * G, d24: 2 * G, d7: 6 * G, t: NOW - 300, active_refs: 0, recent_refs: 0, ref_projects: [], ref_users: [], coverage_note: "仅统计显式引用", cleanup: null},
+      {node_id: "np2", name: "m1", kind: "resource", category: "weights", relative_path: "weights/m1", path: "$LABMON_PUBLIC/weights/m1", domain_id: "@shared", b: 25 * G, n: 15, m: NOW - 1200, cold: 10 * G, d24: 0, d7: 0, t: NOW - 300, active_refs: 0, recent_refs: 0, ref_projects: [], ref_users: [], coverage_note: "仅统计显式引用", cleanup: null},
+    ];
+    const mkUserCtx = snap => {
+      const q = [];
+      const w = mkCtx(ovSrc, snap, {hash: "#/disk", filename: "overview.js", me: OWNER_ME, fetch: u => {
+        const s = String(u);
+        const body = s.includes("api/disk/public")
+          ? {rc: 0, data: {domains: snap.disk.domains || [], policy: "协作读写", coverage_note: "仅统计显式引用", partial: false, resources: pubRows, total: 2, offset: 0, remaining_count: 0}}
+          : s.includes("api/disk/tree")
+            ? {domain_id: "@shared", node: {node_id: "r", name: "全盘", kind: "root", b: 75 * G}, children: [{node_id: "pub", name: "公共资源", kind: "public", b: 75 * G, has_children: true}], total: 1, offset: 0, remaining_count: 0}
+            : {};
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => body});
+      }});
+      w.setTimeout = fn => { q.push(fn); return q.length; };
+      return {w, flush: async () => { for (let i = 0; i < 3; i++) { while (q.length) q.shift()(); await new Promise(r => setTimeout(r, 0)); } }};
+    };
+    const u1 = mkUserCtx(SU);
+    page(u1.w, "#/disk");
+    await u1.flush();
+    const dh = page(u1.w, "#/disk");
     clean(dh, "#938 普通用户共享盘页");
     has(dh, 'background:var(--pub)', "进度条与图例应使用 var(--pub)");
     has(dh, "公共资源 80.0 GiB", "图例应展示公共资源体积");
@@ -341,14 +361,15 @@ module.exports = function register(ctx) {
     ok(!dh.includes('data-fold="diskPublic"'), "不应再渲染旧版折叠公共资源卡");
     has(dh, 'class="badge b-pub tag-sm">数据集</span>', "应带公共资源分类徽章");
     has(dh, "datasets/coco", "公共资源列表应包含数据集");
-    has(dh, 'data-fold="diskMisc"', "系统杂项应拆出到独立折叠区");
-    has(dh, "<code>labmon</code>", "系统 worker_home 应以聚合一级目录展示");
+    ok(!dh.includes('data-fold="diskMisc"') && !dh.includes("<code>labmon</code>"), "普通用户不应接收或展示系统杂项节点");
     ok(!/data-dkown|id="dklim"|data-fop=|data-stg-clean=|复制引用/.test(dh), "普通用户公共资源区块严禁出现管理写入口或复制引用按钮");
     // 仅公共无本人目录时，绝不把 owners[0] 误当本人
     const SNoMe = JSON.parse(JSON.stringify(SU));
     SNoMe.disk.owners = [SNoMe.disk.owners[1]];
-    const U0 = accCtx(SNoMe, OWNER_ME);
-    const dh0 = page(U0, "#/disk");
+    const u0 = mkUserCtx(SNoMe);
+    page(u0.w, "#/disk");
+    await u0.flush();
+    const dh0 = page(u0.w, "#/disk");
     clean(dh0, "#938 无本人目录仅公共");
     has(dh0, "名下暂无目录", "仅公共时本人 KPI 应显示名下暂无目录");
     has(dh0, "公共资源 80.0 GiB", "仅公共时进度条仍展示公共资源分段");
