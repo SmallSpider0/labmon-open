@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Ma
 
 from . import caps as CP
 from . import colab_cli as CC
+from .colab_drive_sync import asset_categories
 from .caps import is_ephemeral_agent as _is_agent_rec
 from . import deploy as DP
 from . import lease as LS
@@ -110,7 +111,7 @@ CU_LOTS_MAX = 24                 # 批次账最多留几批（按月发放约两
 DRIVE_FULL_PCT = 90.0            # labmon status：Drive 用量到这个百分比提示回收站占多少（#700）
 DRIVE_API_TIMEOUT_S = 30
 DRIVE_CLEANUP_TIMEOUT_S = 60                     # 纯 Python Drive v3 清空回收站超时（秒，#768/#1239）
-DRIVE_SHARED_DIRS = ("datasets", "weights", "envs", "cache", "tmp-transfer")
+DRIVE_SHARED_DIRS = asset_categories("personal")
 DRIVE_SHARED_SET = frozenset(DRIVE_SHARED_DIRS)
 DRIVE_SCAN_SCOPES = frozenset({"full", "labmon_only"})
 DRIVE_SCAN_DELTA_BYTES = 64 * 1024 * 1024    # 64 MiB：live = used - trashed 变动满此门槛才触发重扫（#712）
@@ -4698,8 +4699,7 @@ def aggregate_drive_entries(
             CD.count_drive_dir(projects, sub[1], sub[2:], sz, is_dir)
         elif depth >= 1 and sub[0] in DRIVE_SHARED_SET:
             shared_b[sub[0]] += sz
-            if sub[0] in CD.DRIVE_PUBLIC_DIRS:
-                CD.count_drive_dir(public, sub[0], sub[1:], sz, is_dir)
+            CD.count_shared_dir(public, sub[0], sub[1:], sz, is_dir)
         elif scope == "full":
             other_b += sz
     proj_b = {name: row["bytes"] for name, row in projects.items()}
@@ -4738,15 +4738,6 @@ def aggregate_drive_entries(
     return out
 
 
-def _scan_pool_root(root: str) -> str:
-    """池根只允许受管目录，其他配置不参与扫描或缓存复用。"""
-    if root in ("labmon", "labmon_pool"):
-        return root
-    if root.startswith("labmon/") and root.split("/")[1] not in (*DRIVE_SHARED_DIRS, "projects"):
-        return root
-    return ""
-
-
 def _drive_roots(client, root, deadline):
     paths = ["labmon"]
     if root and root != "labmon":
@@ -4757,14 +4748,13 @@ def _drive_roots(client, root, deadline):
 def _drive_scan_names(prefix, *, pool):
     """固定层只查目录名。动态层才列子项，非法成员名不下钻。"""
     from . import colab_drive as CD
-    from . import colab_drive_sync as CDS
 
     if not pool:
         return None if prefix else ("projects", *DRIVE_SHARED_DIRS)
     if not prefix:
         return ("users", "shared")
     if prefix == "shared":
-        return sorted(set(CDS.SHARED_ASSET_CATEGORIES) | set(CD.DRIVE_PUBLIC_DIRS))
+        return sorted(CD.POOL_ASSETS)
     parts = prefix.split("/")
     if parts[0] == "users" and len(parts) == 2:
         return ("projects",) if HOST_ID_RE.fullmatch(parts[1]) else ()
@@ -4784,13 +4774,15 @@ def scan_drive_breakdown(
     pool_members: Iterable[str] | None = None,
     drive_targets: dict | None = None,
     roots: dict | None = None,
+    verified_root_id: str | None = None,
     owner: str = "",
 ) -> dict | None:
     """仅扫描白名单及有绑定的任务交付目录，共用超时和条目上限。"""
     from . import colab_drive as CD
     from . import colab_drive_sync as CDS
 
-    root = _scan_pool_root(CDS.sanitize_rel_path(pool_root)) if pool_root else ""
+    path = CDS.sanitize_rel_path(pool_root) if pool_root else ""
+    root = CDS.scan_pool_root(path, bound=bool(verified_root_id and roots and roots.get(path) == verified_root_id))
     deadline = time.monotonic() + timeout
 
     def read(path, fid, pool=False, custom=False):
@@ -4920,12 +4912,16 @@ def read_drive_quota(
     }
 
     t = util.now() if now is None else float(now)
-    norm_pool_root = _scan_pool_root(CDS.sanitize_rel_path(pool_root)) if pool_root else ""
     identity = CD.drive_identity(about)
     deadline = time.monotonic() + scan_timeout
     out["scan"] = None  # 显式清除未经本次身份和目录校验的旧明细。
     if not identity or (binding and binding.get("identity") != identity):
         return out if not binding else None
+    path = CDS.sanitize_rel_path(pool_root) if pool_root else ""
+    if binding and (not path or not binding.get("root_folder_id") or
+                    CDS.sanitize_rel_path(binding.get("pool_root", path)) != path):
+        return None
+    norm_pool_root = CDS.scan_pool_root(path, bound=bool(binding))
     try:
         roots = _drive_roots(client, norm_pool_root, deadline)
     except (CD.DriveAuthError, CDS.DriveSyncError, OSError, ValueError):
@@ -4935,13 +4931,13 @@ def read_drive_quota(
     if binding and roots.get(norm_pool_root) != binding.get("root_folder_id"):
         return None
     key = json.dumps([identity, client.root_id, roots, norm_pool_root], sort_keys=True)
-    cache_key = "v2:" + hashlib.sha256(key.encode()).hexdigest()
+    cache_key = "v3:" + hashlib.sha256(key.encode()).hexdigest()
     targets_sig = hashlib.sha256(json.dumps(drive_targets or {}, sort_keys=True).encode()).hexdigest()
     cache_path = _drive_cache_file()
     cache_all = load_json(cache_path, {})
     if not isinstance(cache_all, dict):
         cache_all = {}
-    cache_all = {k: v for k, v in cache_all.items() if k.startswith("v2:")}
+    cache_all = {k: v for k, v in cache_all.items() if k.startswith("v3:")}
     cached_entry = cache_all.get(cache_key) if isinstance(cache_all.get(cache_key), dict) else None
     if cached_entry and cached_entry.get("targets_sig") != targets_sig:
         cached_entry = None
@@ -4959,6 +4955,8 @@ def read_drive_quota(
         scan_kw: dict[str, Any] = {}
         if norm_pool_root:
             scan_kw["pool_root"] = norm_pool_root
+            if binding:
+                scan_kw["verified_root_id"] = binding["root_folder_id"]
         if pool_members is not None:
             scan_kw["pool_members"] = pool_members
         try:
@@ -5134,7 +5132,10 @@ def sync_colab_usage(*, colab_bin: str | None = None, colab_config: str | None =
     if scan_drive:
         dq_kw["scan"] = True
     if pool_root:
+        from .colab_drive_setup import scan_binding
         dq_kw["pool_root"] = pool_root
+        if binding := scan_binding(pool_root):
+            dq_kw["binding"] = binding
     if pool_members is not None:
         dq_kw["pool_members"] = pool_members
     drive = read_drive_quota(**dq_kw)

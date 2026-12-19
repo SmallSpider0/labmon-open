@@ -1,5 +1,6 @@
 """worker 队列登记、清单解析、current 状态与本地依赖（needs= / stage）。"""
 import contextlib
+from collections import namedtuple
 import glob
 import hashlib
 import json
@@ -193,7 +194,7 @@ def load_queue(reg, *, read_env=True):
     else:
         ev, st, lg, env_ok = None, None, None, True
     return {"key": reg["_slug"], "root": root, "jobs": jobs, "jobs_path": os.path.join(root, jobs),
-            "env": ev, "_env_ok": env_ok, "gpus": reg.get("gpus"),
+            "env": ev, "lease": reg.get("lease"), "_env_ok": env_ok, "gpus": reg.get("gpus"),
             # 项目 id 就是登记时写的 --project（add 必写）
             "project": project, "stop": reg.get("stop") or "boundary",
             "added_t": reg_added(reg),            # 登记时刻（epoch 秒）：状态里带出去，看板在同一清单登记在两台在用主机上时取晚的（collect.reg_queues）
@@ -672,30 +673,72 @@ def expand(s, env):
     return re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda m: env.get(m.group(1) or m.group(2), m.group(0)), s)
 
 
-def env_of(q, shared_root=None, public_root=None):
-    """任务看到的变量（不含单格的 $LABMON_SCRATCH）：标准目录、$LABMON_PROJ / $LABMON_SHARED / $LABMON_PUBLIC 加同名 .env。
-    POSIX 有 bash 时与启动任务一致经 bash set -a 读入；Windows 或无 bash 时走纯 Python parse_dotenv，
-    Windows 下同步规范化大小写键并按 PY 注入所属环境 Path。"""
-    env = dict(os.environ, QUEUE_ROOT=q["root"], LABMON_CACHE=cache_dir(q["project"]))
+TaskDirs = namedtuple("TaskDirs", "queue_root project_root execution_cwd cache_dir scratch_dir shared_root public_root")
+
+
+_LEASE_KEYS = _P.COLAB_TASK_ENV_KEYS + ("LABMON_ATTEMPT_ID", "LABMON_LEASE_ID", "LABMON_LEASE_GEN")
+
+
+def task_lease(env):
+    """只从 Agent 传给 worker add 的进程环境取本槽租约，不允许普通清单 .env 改写执行目录。"""
+    if env.get("LABMON_ATTEMPT_ID") and env.get("LABMON_COLAB_POOL") and env.get("LABMON_WORK_DIR"):
+        return {k: env[k] for k in _LEASE_KEYS if k in env}
+    return {}
+
+
+def task_dirs(q, name=None, shared_root=None, public_root=None):
+    """队列根存放尝试状态。执行从项目根开始，单包的 cd 只改变命令内的工作目录。"""
+    root, project = q["root"], q.get("project")
+    lease = q.get("lease") or task_lease(os.environ)
+    work = lease.get("LABMON_WORK_DIR")
     if shared_root is None:
         shared_root = _C.task_shared_root()
-    _P.apply_task_env(env, q["root"], shared_root, public_root=public_root, case_insensitive=_OS.is_windows())
+    return TaskDirs(root, work or root, work or root,
+                    os.path.join(work, ".cache") if work else cache_dir(project),
+                    os.path.join(root, ".scratch") if work else (scratch_dir(project, name) if name else None),
+                    shared_root, public_root)
+
+
+def task_environment(q, dirs, **hardware):
+    """依赖检查和实际启动共用初始环境及加载 .env 后需要恢复的键。"""
+    env = dict(os.environ, QUEUE_ROOT=dirs.queue_root, LABMON_CACHE=dirs.cache_dir)
+    lease = q.get("lease") or task_lease(os.environ)
+    env.update(lease)
+    if dirs.scratch_dir:
+        env["LABMON_SCRATCH"] = dirs.scratch_dir
+    _P.apply_task_env(env, dirs.project_root, dirs.shared_root, public_root=dirs.public_root, case_insensitive=_OS.is_windows(), **hardware)
+    keys = _P.TASK_ENV_KEYS
+    if lease:
+        keys += _LEASE_KEYS + ("QUEUE_ROOT", "LABMON_CACHE", "LABMON_SCRATCH")
+    return env, keys
+
+
+def env_of(q, shared_root=None, public_root=None):
+    """任务看到的变量（普通队列的 $LABMON_SCRATCH 按任务名另算）：标准目录、$LABMON_PROJ / $LABMON_SHARED / $LABMON_PUBLIC 加同名 .env。
+    POSIX 有 bash 时与启动任务一致经 bash set -a 读入；Windows 或无 bash 时走纯 Python parse_dotenv，
+    Windows 下同步规范化大小写键并按 PY 注入所属环境 Path。"""
+    dirs = task_dirs(q, shared_root=shared_root, public_root=public_root)
+    env, keys = task_environment(q, dirs)
+    loaded = _load_task_env(q, dirs, env)
+    # 与 build_job_command 一样，展开后恢复受管值，避免 needs= 与任务看到不同目录。
+    loaded.update({k: env[k] for k in keys if k in env})
+    return loaded
+
+
+def _load_task_env(q, dirs, env):
     if _OS.is_windows():
         env = _OS.merge_env(env, case_insensitive=True)
     if q["env"]:
-        # 与 build_job_command 一样，展开后恢复受管值，避免 needs= 与任务看到不同目录。
-        managed = {k: env[k] for k in _P.TASK_ENV_KEYS if k in env}
         if _OS.is_windows() or not shutil.which("bash"):
             env = _OS.parse_dotenv(_C.read(q["env"], ""), env)
         else:
             try:
-                out = subprocess.run(["bash", "-c", 'set -a; . "$1" >/dev/null 2>&1; set +a; env -0', "_", q["env"]], cwd=q["root"],
+                out = subprocess.run(["bash", "-c", 'set -a; . "$1" >/dev/null 2>&1; set +a; env -0', "_", q["env"]], cwd=dirs.execution_cwd,
                                      env=env, capture_output=True, timeout=20).stdout
                 env = dict(x.split("=", 1) for x in out.decode("utf-8", "replace").split("\0") if "=" in x)
             except (OSError, subprocess.SubprocessError):
                 env = _OS.parse_dotenv(_C.read(q["env"], ""), env)
-        env.update(managed)
-    return _OS.inject_py_path(env, cwd=q["root"]) if _OS.is_windows() else env
+    return _OS.inject_py_path(env, cwd=dirs.execution_cwd) if _OS.is_windows() else env
 
 
 def masters(p, src):
@@ -711,7 +754,9 @@ def check_needs(job, env):
     写了来源（needs=$W/w0.pt<$WC/w0.pt，来源可以是目录）的，缺了先从共享盘主副本拷（copy：要拷的 [(主副本, 本地)]），
     主副本还没有时这格跑成功后写回（publish）；没写来源的看命令会不会自己补（先 [ -f 路径 ] || 重新生成）。
     how：copy（从共享盘主副本拷）/ redo（命令自己重算）/ None（补不了）；页面上的文字由看板写。"""
-    env = dict(env, LABMON_SCRATCH=scratch_dir(job.get("project"), job["name"]))
+    q = job.get("q") or dict(root=env.get("QUEUE_ROOT", ""), project=job.get("project"), lease=task_lease(env))
+    dirs = task_dirs(q, job["name"], env.get("LABMON_SHARED", ""))
+    env = dict(env, LABMON_SCRATCH=dirs.scratch_dir)
     guard = set(GUARD_RE.findall(expand(body(job["cmd"]), env)))
     out = []
     for need in job.get("needs") or []:
@@ -770,7 +815,7 @@ def local_deps(queues, shared_roots, envs):
             needs = hints(cmd)["needs"]
             if not needs or any(os.path.exists(os.path.join(q["state"], name + ext)) for ext in (".done", ".failed")):
                 continue
-            chk = check_needs({"name": name, "cmd": cmd, "needs": needs, "project": q["project"]}, envs(q))
+            chk = check_needs({"name": name, "cmd": cmd, "needs": needs, "project": q["project"], "q": q}, envs(q))
             files, hows = [], set()
             for c in chk:
                 for f in c["files"]:

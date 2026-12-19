@@ -491,6 +491,9 @@ def _change_registration(a, p, root):
         now_t = _C.time.time()
         # 保留 added 为旧版 YYYY-MM-DD HH:MM:SS 确保共享盘滚动升级期间旧 worker reg_added() 仍可读，新读写方统一优先使用整型 epoch added_t（#843）
         reg = {"root": root, "jobs": a.args[1], "added": _C.now_str(now_t), "added_t": int(now_t), "project": a.project}
+        lease = _Q.task_lease(os.environ)
+        if lease:
+            reg["lease"] = lease
         if a.gpus:
             reg["gpus"] = [int(x) for x in a.gpus.split(",")]
         if a.stop:

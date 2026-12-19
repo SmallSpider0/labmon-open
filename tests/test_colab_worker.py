@@ -2432,6 +2432,7 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
         proj_dir.mkdir(parents=True, exist_ok=True)
         drive_dir = self.tmp / "fake-gdrive"
         drive_dir.mkdir(parents=True, exist_ok=True)
+        self.enterContext(FX.fake_drive_mount(drive_dir, mounted=True))
         out_file = self.tmp / "drive_env_out.txt"
         jobs_file = proj_dir / "jobs.txt"
         jobs_file.write_text(

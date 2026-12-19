@@ -35,13 +35,13 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>                      
 
 | 类别 | 共享盘（默认无盘标签：集群机 / 共有算力池） | 本机盘（标签 `本机盘`：独立 SSH / Agent / 个人机） | 临时盘（标签 `临时盘`：Colab 等临时实例） |
 |---|---|---|---|
-| 代码、队列与长期产物 | `<共享根>/<本人目录>/projects/<项目>/`（以 `project init` 输出为准，不从主机工作根拼路径，不挂个人根目录） | `<data_root>/users/<账号>/projects/<项目>/`（小写账号，机主开启 `allow_outside_root` 后可原地运行，访客仍用本人目录） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
-| 公共根 `$LABMON_PUBLIC` | 与 `$LABMON_SHARED` 相同，工作根可能在其下 | 本机配置的工作根，未配置时为空 | 显式公共根或挂载的 Drive 根，均未指定时为空 |
-| 跨任务可重算缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，下游必写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，本机持久） | `/content/work/` 热盘（随实例销毁） |
-| 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随实例销毁） |
-| 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB` | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""`<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB` | `$LABMON_PROJ` = 工作目录<br>`$LABMON_SHARED` = `--drive-root`（未传为 `""`）<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB`（Colab 池另注 5 项） |
+| 代码、队列与长期产物 | `<共享根>/<本人目录>/projects/<项目>/`（以 `project init` 输出为准，不从主机工作根拼路径，不挂个人根目录） | `<data_root>/users/<账号>/projects/<项目>/`（小写账号，机主开启 `allow_outside_root` 后可原地运行，访客仍用本人目录） | 在 VM 热盘工作区运行，自动交付读取 `$LABMON_OUT_DIR` |
+| 公共根 `$LABMON_PUBLIC` | 与 `$LABMON_SHARED` 相同，工作根可能在其下 | 本机配置的工作根，未配置时为空 | 显式公共根或挂载的 Drive 根，均未指定时为空。托管池按 [colab.md](colab.md) 准备个人输入 |
+| 跨任务可重算缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，下游必写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，本机持久） | `$LABMON_CACHE`（随工作区回收） |
+| 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `$LABMON_SCRATCH`（每次尝试独立） |
+| 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB` | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""`<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB` | `$LABMON_PROJ` = 项目工作区根<br>`$LABMON_SHARED` 默认空，手工 Agent 可指定已挂载的 `--drive-root`<br>`$LABMON_GPU_TYPE` / `$LABMON_VRAM_GIB` / `$LABMON_RAM_GIB`（Colab 池另注 5 项） |
 
-- **一套脚本跨算力与硬件自省**：所有统一 worker（全部 11 类主机）启动任务时统一经 `apply_task_env` 注入只读环境变量：`$LABMON_PROJ`、`$LABMON_PUBLIC`、`$LABMON_SHARED`（兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）、`$LABMON_GPU_TYPE`（实际分配 GPU 型号，纯 CPU 任务为 `""`）、`$LABMON_VRAM_GIB`（实际分配卡中最小单卡显存 GiB，未知留空 `""` 绝不伪造 `0`）、`$LABMON_RAM_GIB`（任务环境实际可用内存 GiB，未知留空 `""`）。脚本可据此自动适配 `batch_size` 而无需硬编码卡型；最终产物与日志落共享盘，**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=`）**，避免压慢整组共享盘。
+- **一套脚本跨算力与硬件自省**：所有统一 worker（全部 11 类主机）启动任务时统一经 `apply_task_env` 注入只读环境变量：`$LABMON_PROJ`、`$LABMON_PUBLIC`、`$LABMON_SHARED`（兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）、`$LABMON_GPU_TYPE`（实际分配 GPU 型号，纯 CPU 任务为 `""`）、`$LABMON_VRAM_GIB`（实际分配卡中最小单卡显存 GiB，未知留空 `""` 绝不伪造 `0`）、`$LABMON_RAM_GIB`（任务环境实际可用内存 GiB，未知留空 `""`）。脚本可据此自动适配 `batch_size` 而无需硬编码卡型；最终产物与日志按上表存放，**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=`）**，避免压慢整组共享盘。
 - **本机盘隔离**。用 `labmon project init <主机> <项目>` 建项目目录。独立 Linux 主机和 WSL2 的代码、队列、日志与虚拟环境都放在原生 Linux 文件系统（WSL2 用 ext4），不复用 Windows 等其他系统的旧环境。
   - 外部大盘的 `datasets/`、`weights/`、`archive/` 可软链到 `<data_root>/`，个人项目目录须通过目录围栏校验。跨盘挂载（如 WSL2 的 `/mnt/<盘>`）仅作只读数据源或历史冷归档，禁止用跨盘历史目录作 `--root`。DataLoader 读取大量小文件等高频随机读写须先将数据预热到原生盘的 `$LABMON_CACHE` 或 `$LABMON_SCRATCH`。
 - **实验依赖一律装入独立环境目录**。共享盘主机、独立本机盘和个人机均禁止在系统全局 Python 或 `conda base` 直接 `pip install` 或修改系统环境。公共环境先在上表对应的 `envs/` 下查重，缺失按下方规则原子占位新建。项目私有增量依赖装进项目内 `.venv` 或独立 conda/venv 目录，在队列 `.env` 中用 `PY=` 显式指定解释器。

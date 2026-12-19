@@ -264,11 +264,14 @@ def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
         "accel_specs": dict(_as_mapping(pool.get("accel_specs"))),
         "targets_text": targets_text,
         "require_drive_sync": req_drive, "effective_require_drive_sync": req_drive,
+        "storage_text": "临时盘 · " + ("未启用同步" if not req_drive else
+                                    "Drive 自动同步" if pool.get("drive_sync_ready") and
+                                    _as_mapping(pool.get("my_drive")).get("state") == "shared" else "同步未就绪"),
         "members_count": members_count,
         **{k: pool[k] for k in ("sync_protocol", "drive_sync_ready", "drive_scope_level", "drive_share_ready", "drive_setup_code", "drive_checked_at",
                                 "drive_share_protocol") if k in pool},
         **({"my_drive": {k: v for k, v in _as_mapping(pool.get("my_drive")).items()
-                         if k in ("state", "folder_id", "webViewLink", "can_fetch", "error_code", "can_retry")}}
+                         if k in ("state", "folder_id", "webViewLink", "can_fetch", "error_code", "can_retry", "message")}}
            if "my_drive" in pool else {}),
     }
 
@@ -285,7 +288,7 @@ def format_colab_pools(pools: Sequence[Mapping[str, Any]], *, section: bool = Fa
             "labmon colab host install --pool colab:<账号>，"
             "或让池主在看板「Colab（#/colab）」将你拉入共享池"
         )
-    headers = ("池", "名称", "角色", "供给端", "余额", "热卡/上限", "排队", "生效 GPU 档位")
+    headers = ("池", "名称", "角色", "供给端", "余额", "热卡/上限", "排队", "生效 GPU 档位", "存储")
     rows: list[tuple[str, ...]] = []
     for it in items:
         cards_s = f"{it['active_cards']}/{it['max_concurrent']}"
@@ -300,7 +303,7 @@ def format_colab_pools(pools: Sequence[Mapping[str, Any]], *, section: bool = Fa
             it["balance_text"],
             cards_s,
             q_s,
-            it["targets_text"],
+            it["targets_text"], it["storage_text"],
         ))
     lines = render_table(headers, rows)
     if section:
@@ -1294,7 +1297,10 @@ def project_init(hid: str, name: str | None, *, who: U.Ident | None = None) -> d
     """labmon project init：按共享盘或独立主机目录规范建目录，列出可共用的环境、数据集与权重。"""
     from . import colabpool as CLP
     if CLP.is_colab_pool_entry(hid):
-        return {"rc": 2, "out": "", "err": f"[labmon] Colab 池 {hid} 无需 project init，请直接执行 labmon queue new {hid} <清单> --project <项目>\n"}
+        return {"rc": 2, "out": "", "err": (
+            f"[labmon] Colab 池 {hid} 无需 project init。用 labmon colab pools --json 查看本人目录和同步状态，"
+            f"用 labmon colab drive push 上传源码，再执行 labmon queue new {hid} <清单> --project <项目>。\n"
+            "任务在 VM 热盘运行，$LABMON_SHARED 默认为空。启用自动同步后，交付产物请写入 $LABMON_OUT_DIR。\n")}
     if not is_entry(hid) and (why := U.check_host_feature(hid, "queue", who=who)):
         return {"rc": 2, "out": "", "err": f"[labmon] {why}\n"}
     try:

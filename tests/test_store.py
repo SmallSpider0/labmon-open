@@ -306,7 +306,7 @@ class SchemaUpgradeTest(MediumTest):
         schema = (
             "SELECT name,sql,rootpage FROM sqlite_master WHERE tbl_name NOT IN ("
             "'host_cursors', 'project_totals', 'project_host_totals', 'usage', "
-            "'account_google', 'colab_pool_invites', 'colab_drive_shares', "
+            "'account_google', 'colab_pool_invites', 'colab_drive_shares', 'colab_retired_owner_dirs', "
             "'colab_pools', 'colab_pool_members', 'colab_queues', 'colab_jobs', "
             "'colab_attempts', 'colab_leases', 'colab_cu_ledger') ORDER BY name"
         )

@@ -105,6 +105,28 @@ class DriveFlow(MediumTest):
         self.assertTrue(all(c.args[0] == "GET" for c in call.call_args_list))
         return rc
 
+    def test_push_and_queue_input_path(self):
+        src = self.tmp / "atlas"
+        src.mkdir()
+        (src / "train.py").touch()
+        args = ["push", "colab:a", "--project", "atlas", str(src), "--drive"]
+        parse = queue._parse_and_validate_line
+        for path in ("", "a b", "a,b", "a//b", "../a", "/a", "x/.", "r:a", "none"):
+            with self.subTest(path=path), redirect_stderr(io.StringIO()):
+                self.assertEqual(self.cli(args + [path], [dict(pools=[self.pool])]), 1)
+                if path == "none":
+                    self.assertEqual(parse("train|echo ok # drive=none")["hints"]["drive"], "none")
+                else:
+                    with self.assertRaises(model.ColabPoolError):
+                        parse("train|echo ok # drive=" + path)
+        path = "projects/atlas"
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.cli(args + [path], [dict(pools=[self.pool])]), 0)
+        self.assertIn("drive=" + path, output.getvalue())
+        self.assertIn("复用", output.getvalue())
+        hints = parse("train|echo ok # drive=" + path + ",pull=none")["hints"]
+        self.assertEqual((hints["drive"], hints["pull"]), (path, "none"))
+
     def test_cli_and_history(self):
         src = self.tmp / "src"
         src.mkdir()

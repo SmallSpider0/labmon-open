@@ -91,7 +91,7 @@ class StoreStats(TypedDict):
     rows: dict[str, int]
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 _ACTIVE_VM_INDEX = "CREATE INDEX IF NOT EXISTS idx_colab_attempts_vm_active ON colab_attempts(host_id, instance_id) WHERE status IN ('running', 'stopping')"
 UNKNOWN_GPU_LABEL = "未知型号"
 _TOTALS_EPS = 1e-12              # 微量副卡型与归零判定阈值，防吞掉微量混卡贡献（#1131）
@@ -667,6 +667,12 @@ _SCHEMA_STEPS = {
         """,
     ),
     7: (),
+    8: (
+        # 多次同名重建后仍要拒绝最早的旧目录。仅保留隔离所需的目录身份。
+        """CREATE TABLE IF NOT EXISTS colab_retired_owner_dirs (
+            pool_id TEXT NOT NULL, folder_id TEXT NOT NULL, PRIMARY KEY(pool_id, folder_id)
+        )""",
+    ),
 }
 
 

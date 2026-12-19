@@ -103,6 +103,7 @@ def _wait_for_file(path: Path, timeout: float = 5.0) -> str:
 def _task_cases(tmp):
     """从真实主机配置或临时 Agent 构造启动环境、项目目录、共享根和公共根。"""
     from labmon import ephemeral, labmon_agent, storage
+    from tests import fixtures
 
     shared, work = tmp / "shared", tmp / "work"
     hosts = storage.normalize({"storage": {"shared01": {"root": str(shared)}},
@@ -117,11 +118,12 @@ def _task_cases(tmp):
     h = config.host_defaults(dict(id="workstation02", standalone=True))
     yield "无工作根", caps.host_env(h), tmp / "demo", "", ""
     cfg = ephemeral._agent_host_cfg(dict(host_id="vm1", project="demo", data_root=str(tmp / "vm")))
+    shared.mkdir(exist_ok=True)
     for label, drive, public in (("未挂载", "", ""), ("挂载", str(shared), ""), ("显式公共根", "", str(work)),
                                  ("单独指定公共根", str(shared), str(work))):
-        ag = labmon_agent.EphemeralAgent(["https://board.invalid"], host_id="vm1", project="demo", token="demo",
-                                         worker_dir=cfg["data_root"], drive_root=drive)
-        with mock.patch.dict(os.environ, LABMON_PUBLIC_ROOT=public):
+        with fixtures.fake_drive_mount(shared, mounted=bool(drive)), mock.patch.dict(os.environ, LABMON_PUBLIC_ROOT=public):
+            ag = labmon_agent.EphemeralAgent(["https://board.invalid"], host_id="vm1", project="demo", token="demo",
+                                             worker_dir=cfg["data_root"], drive_root=drive or None)
             env = ag._build_worker_env(caps.host_env(cfg))
         yield label, env, tmp / "vm/demo", drive, public or drive
 
@@ -508,10 +510,107 @@ class SlotTaskEnvTest(LargeTest):
             WCli.slot_main(["--host", "demo", "--project", "demo", "--name", "demo", "--", "echo", "ok"])
 
 
+class ManagedTaskDirsTest(MediumTest):
+    def setUp(self):
+        from tests import fixtures
+        from labmon import labmon_agent
+        self.tmp = fixtures.isolated(self).resolve()
+        self.leases = self.tmp / "leases"
+        root = self.leases / "cold/work"
+        root.mkdir(parents=True)
+        (root / "input").write_text("输入", encoding="utf-8")
+        (root / "jobs.txt").write_text("train|echo ok", encoding="utf-8")
+        with mock.patch.dict(os.environ, LABMON_WORKSPACE_OWNER="luna"):
+            self.agent = labmon_agent.EphemeralAgent(
+                urls=["https://board.invalid"], project="atlas", host_id="orion", token="test",
+                worker_dir=str(self.tmp / "worker"), leases_root=str(self.leases), colab_pool="colab:orion",
+                jobs_file="jobs.txt", lease_id="lease", attempt_id="cold", lease_gen=1,
+                work_dir=str(root), root_dir=str(root), lease_dir=str(root.parent))
+        self.addCleanup(self.agent.stop)
+        self.agent._prepare_initial_queue()
+        self.work = Path(self.agent._lease_env["LABMON_WORK_DIR"])
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+
+    def append(self):
+        agent = self.agent
+        home = Path(agent.worker_home)
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "labmon_worker.py").touch()
+        agent._active_slots["hot"] = dict(attempt_id="hot", lease_gen=2, submitted_by="luna", project="atlas",
+                                          work_dir=str(self.leases / "hot/work"))
+        with mock.patch.object(agent, "_register_lease_queue", return_value=mock.Mock(returncode=0)), \
+             mock.patch.object(agent, "_worker_running", return_value=True):
+            agent._run_pool_lease_start(dict(lease_id="lease", attempt_id="hot", gen=2, job_name="train",
+                                             project="atlas", submitted_by="luna", cmd="echo ok", append_slot=True))
+
+    def test_cold_and_hot_needs_stage_publish_cleanup(self):
+        self.append()
+        with _worker_ctx(self.tmp, standalone=True) as (worker, _, local):
+            legacy = Path(local) / "jobs/atlas/train"
+            legacy.mkdir(parents=True)
+            for aid in ("cold", "hot"):
+                root = self.leases / aid / "work"
+                lease = self.agent._lease_env if aid == "cold" else self.agent._active_slots[aid]["env"]
+                with (root / "jobs.env").open("a", encoding="utf-8") as stream:
+                    stream.write("LABMON_PROJ=old\nLABMON_CACHE=old\nLABMON_SCRATCH=old\nLABMON_PUBLIC=old\n")
+                q = WQ.load_queue(dict(_slug=aid, root=str(root), jobs="jobs.txt", project="atlas", lease=WQ.task_lease(lease)))
+                with mock.patch.dict(os.environ, LABMON_PUBLIC_ROOT=str(self.tmp / "public")):
+                    env = worker.qenv(q)
+                self.assertEqual(env["LABMON_PUBLIC"], str(self.tmp / "public"))
+                self.assertEqual(env["LABMON_ATTEMPT_ID"], aid)
+                self.assertEqual(env["LABMON_PROJ"], str(self.work))
+                self.assertEqual(env["LABMON_CACHE"], str(self.work / ".cache"))
+                scratch = root / ".scratch"
+                self.assertEqual(env["LABMON_SCRATCH"], str(scratch))
+                cmd = "echo ok # needs=$LABMON_PROJ/input,$LABMON_SCRATCH/copy<$LABMON_PROJ/input,$LABMON_CACHE/new<$LABMON_PROJ/saved"
+                job = dict(WQ.job_of("train", cmd), project="atlas", q=q)
+                src, dst, cache = WQ.check_needs(job, env)
+                self.assertEqual(src["files"], [str(self.work / "input")])
+                self.assertEqual(dst["copy"], [(src["pat"], str(scratch / "copy"))])
+                WQ.stage(dst["copy"])
+                path = Path(cache["pat"])
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+                worker.done_after(job)
+                saved = self.work / "saved"
+                self.assertTrue(saved.exists())
+                saved.unlink()
+                self.assertTrue(path.exists() and legacy.exists())
+                self.assertFalse(scratch.exists())
+                scratch.mkdir()
+                worker._clear_scratch(job)
+                self.assertFalse(scratch.exists())
+
+
 class EphemeralTaskEnvTest(SmallTest):
     """#690 C4+C5：Colab 经统一 worker 临时 Agent（labmon_agent.EphemeralAgent）透传 --drive-root → LABMON_SHARED_ROOT，
     由 worker.core.Worker.shared_root() + worker.pure.apply_task_env 唯一入口注入 $LABMON_PROJ / $LABMON_SHARED；
     薄推模式（Notebook track / attach）不再拉起子进程，caps.FEATURE_NEEDS['task_env'] 对推模式返回 False。"""
+
+    def test_explicit_drive_must_remain_mounted(self):
+        from labmon.labmon_agent import EphemeralAgent
+        from tests import fixtures
+        root = fixtures.isolated(self)
+        drive = root / "drive"
+        drive.mkdir()
+        kw = dict(urls=["https://board.invalid"], project="atlas", host_id="orion",
+                  token="test", worker_dir=str(root / "worker"), drive_root=str(drive))
+        with fixtures.fake_drive_mount(drive, mounted=False), self.assertRaisesRegex(RuntimeError, "挂载点"):
+            EphemeralAgent(**kw)
+        if os.name == "posix":
+            local = root / "local"
+            local.mkdir()
+            link = drive / "redirect"
+            link.symlink_to(local, target_is_directory=True)
+            with fixtures.fake_drive_mount(drive, mounted=True), fixtures.fake_drive_mount(local, mounted=False), \
+                 self.assertRaisesRegex(RuntimeError, "挂载点"):
+                EphemeralAgent(**dict(kw, drive_root=str(link)))
+        with fixtures.fake_drive_mount(drive, mounted=True):
+            with mock.patch.object(os, "statvfs", side_effect=OSError(), create=True), self.assertRaisesRegex(RuntimeError, "失效"):
+                EphemeralAgent(**kw)
+            agent = EphemeralAgent(**kw)
+        with fixtures.fake_drive_mount(drive, mounted=False), self.assertRaisesRegex(RuntimeError, "挂载点"):
+            agent._build_worker_env()
 
     def test_ephemeral_agent_worker_with_and_without_drive_root(self):
         from labmon import caps as CP
@@ -533,16 +632,10 @@ class EphemeralTaskEnvTest(SmallTest):
             proj_dir = tmp / "work" / "demo"
             proj_dir.mkdir(parents=True)
 
-            # 1) 带 --drive-root：EphemeralAgent._worker_env 透传 LABMON_SHARED_ROOT，Worker.shared_root 返回 Drive 绝对路径
-            ag_yes = LA.EphemeralAgent(
-                urls=["https://board.example.test"],
-                project="demo",
-                host_id="colab-env-1",
-                token="tok_test",
-                worker_dir=str(tmp / "wdir1"),
-                drive_root=str(drive),
-                root_dir=str(proj_dir),
-            )
+            from tests import fixtures
+            self.enterContext(fixtures.fake_drive_mount(drive, mounted=True))
+            common = dict(urls=["https://board.example.test"], project="demo", token="tok_test", root_dir=str(proj_dir))
+            ag_yes = LA.EphemeralAgent(**common, host_id="colab-env-1", worker_dir=str(tmp / "wdir1"), drive_root=str(drive))
             wenv_yes = ag_yes._build_worker_env()
             self.assertEqual(wenv_yes.get("LABMON_STANDALONE"), "1")
             self.assertEqual(wenv_yes.get("LABMON_SHARED_ROOT"), os.path.abspath(str(drive)))
@@ -554,17 +647,9 @@ class EphemeralTaskEnvTest(SmallTest):
                 self.assertEqual(env_task["LABMON_SHARED"], os.path.abspath(str(drive)))
 
             # 未挂载 Drive 时，父进程的公共根和任务变量都应清空。
-            ag_no = LA.EphemeralAgent(
-                urls=["https://board.example.test"],
-                project="demo",
-                host_id="colab-env-2",
-                token="tok_test",
-                worker_dir=str(tmp / "wdir2"),
-                drive_root=None,
-                root_dir=str(proj_dir),
-            )
+            ag_no = LA.EphemeralAgent(**common, host_id="colab-env-2", worker_dir=str(tmp / "wdir2"))
             with mock.patch.dict(os.environ, LABMON_SHARED_ROOT=str(drive)):
-                wenv_no = ag_no._build_worker_env()
+                wenv_no = ag_no._build_worker_env({"LABMON_SHARED_ROOT": str(drive)})
             self.assertIsNone(wenv_no.get("LABMON_SHARED_ROOT"))
             with mock.patch.dict(os.environ, {**wenv_no, "LABMON_SHARED": "/stale/drive"}, clear=True):
                 w2 = WCore.Worker(host="colab-env-2", standalone=True)

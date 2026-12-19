@@ -65,6 +65,17 @@ def _run_cli(argv: list[str], *, port: int | None = None, token: str | None = No
 class ColabPoolsFormatSmallTest(SmallTest):
     """纯函数唯一实现单测：0 池、单池、多池、离线与结构化脱敏摘要。"""
 
+    def test_storage_and_project_init(self):
+        pool = dict(pool_id="colab:orion", drive_sync_ready=True, my_drive=dict(state="shared"))
+        for enabled, state, text in ((True, "shared", "Drive 自动同步"), (False, "shared", "未启用同步"),
+                                     (True, "revoked", "同步未就绪")):
+            pool.update(effective_require_drive_sync=enabled, my_drive=dict(state=state))
+            self.assertEqual(A.colab_pool_summary(pool)["storage_text"], "临时盘 · " + text)
+            self.assertIn(text, A.format_colab_pools([pool], section=True))
+        err = A.project_init("colab:orion", "atlas")["err"]
+        for hint in ("labmon colab pools --json", "labmon colab drive push", "VM 热盘", "$LABMON_OUT_DIR"):
+            self.assertIn(hint, err)
+
     def test_zero_pools_and_virtual_empty_pool_filtered(self) -> None:
         empty_virtual = {
             "pool_id": "colab:carol", "owner": "carol", "label": "carol 的 Colab 池",

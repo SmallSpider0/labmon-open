@@ -142,7 +142,7 @@ def remote_source(entries: tuple[str, ...] = _RELAY_ENTRIES) -> str:
     def visit(name: str, *, prefer_mod: types.ModuleType | None = None) -> None:
         if name in funcs or name in consts or name in mods:
             return
-        if name in ("detect_started_at", "parse_phase"):
+        if name in ("detect_started_at", "parse_phase", "check_drive_mount"):
             obj = getattr(WP, name, None)
         elif prefer_mod is not None and hasattr(prefer_mod, name):
             obj = getattr(prefer_mod, name)

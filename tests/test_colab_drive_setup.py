@@ -30,7 +30,7 @@ class MemoryDrive(FakeDriveState):
         def result(**data):
             return 200, json.dumps(data).encode(), {}
         if "/about?" in url:
-            return result(user={"permissionId": "owner"})
+            return result(user={"permissionId": "owner"}, storageQuota=dict(limit="1000", usage="100"))
         if "/permissions" not in url:
             return None
         if method == "GET":
@@ -215,6 +215,106 @@ class DriveSetupTest(MediumTest):
         self.assertNotIn("tok-valid", config)
         self.assertIn('"backend": "drive_oauth"', config)
         self.assertFalse(self.fake.creates)
+
+    def test_owner_recreated_requires_new_folder_and_hides_old_delivery(self):
+        from labmon import projects, store
+        from labmon.colab_pool import drive_plan
+        fixtures.add_account("nova", "admin")
+        fixtures.add_account("alpha", "user")
+        pool.ensure_pool("alpha")
+        projects.put_config("atlas", 'id = "atlas"\n', owner="alpha")
+
+        def request(base, method, path, body, timeout):
+            return 200, pool.handle_provider_heartbeat(self.pid, body, provider_id="local")
+
+        daemon = host.ColabHostDaemon(pool_id=self.pid, urls=["https://board.invalid"], token="test",
+                                      drive_auth=self.provider, requester=request)
+
+        def bind():
+            self.assertTrue(daemon.sharing.probe()["drive_share_ready"])
+            daemon.send_heartbeat(sessions=[], reconciling=True)
+            with store.colab_read_conn() as conn:
+                return drive_plan.bindings(conn, self.pid)["alpha"]
+
+        def result():
+            return drive_plan.results("atlas", "alpha", attempts=["past"])["past"]["drive_result"]
+
+        old = bind()
+        pool.queue_new("alpha", "atlas", self.pid, "jobs.txt")
+        pool.queue_add("alpha", "atlas", self.pid, "jobs.txt", ["train|echo ok"])
+        pool.record_attempt_start(self.pid, "atlas", "jobs.txt", "train", host_id="orion", attempt_id="past")
+        pool.record_attempt_finish("past", status="done", rc=0)
+        plan = drive_plan.plan_for(dict(submitted_by="alpha", project="atlas"),
+                                   (dict(drive_sync_ready=True), {"alpha": old}, True))
+        meta = dict(drive_plan=plan, drive_result=dict(state="confirmed", folder_id="result", generation="first"))
+        with store.colab_write_tx("模拟已交付结果") as conn:
+            conn.execute("UPDATE colab_attempts SET meta_json=? WHERE attempt_id='past'", (json.dumps(meta),))
+        self.assertIn("webViewLink", result())
+        users.remove("alpha", by="nova")
+        fixtures.add_account("alpha", "user")
+        pool.ensure_pool("alpha")
+        self.assertEqual(bind()["state"], "revoked")
+        view = pool.overview_pools_for_user(users.Ident("alpha", "user", frozenset(["read"]), "token", "unit"))[0]
+        self.assertIn("drive-setup", view["my_drive"]["message"])
+        self.assertNotIn("folder_id", view["my_drive"])
+        daemon.sharing.path.rename(daemon.sharing.path.with_suffix(".old"))
+        daemon.sharing.root = "research_pool"
+        new = bind()
+        self.assertEqual(new["state"], "shared")
+        self.assertEqual(new, bind())
+        for key in ("binding_id", "folder_id"):
+            self.assertNotEqual(old[key], new[key])
+        self.assertGreater(new["binding_generation"], old["binding_generation"])
+        self.assertEqual(result()["state"], "confirmed")
+        self.assertFalse({"webViewLink", "folder_id", "fetch_command"} & result().keys())
+        users.remove("alpha", by="nova")
+        fixtures.add_account("alpha", "user")
+        pool.ensure_pool("alpha")
+        daemon.sharing.path.unlink()
+        daemon.sharing.root = "labmon_pool"
+        self.assertEqual(bind()["state"], "revoked")
+
+    def test_custom_root_and_shared_categories(self):
+        from labmon import ephemeral
+        self.setup.root = "labmon/cache/overlap"
+        self.assertEqual(self.setup.probe()["drive_setup_code"], "binding_conflict")
+        self.assertFalse(self.fake.creates)
+        self.setup.root = "research_pool"
+        self.assertTrue(self.setup.probe()["drive_share_ready"])
+        cfg = self.setup.runtime[1]
+        shared = self.fake.add_folder(cfg["root_folder_id"], "shared")
+        for category, amount in (("datasets", 3), ("cache", 5), ("weights", 7), ("envs", 9), ("ignored", 33)):
+            folder = self.fake.add_folder(shared, category)
+            child = self.fake.add_folder(folder, "nested")
+            self.fake.add_file(child, "file", b"x" * amount)
+        personal = self.fake.add_folder("root", "labmon")
+        cache = self.fake.add_folder(personal, "tmp-transfer")
+        self.fake.add_file(cache, "file", b"123")
+
+        def read(binding):
+            return ephemeral.read_drive_quota(auth_provider=self.provider, pool_root=self.setup.root,
+                                              scan=True, binding=binding, now=self.now)
+
+        self.assertEqual(setup.scan_binding("research_pool"), cfg)
+        self.assertIsNone(setup.scan_binding("other"))
+        self.assertIsNone(read(dict(cfg, identity="other")))
+        self.assertIsNone(read(dict(cfg, root_folder_id="wrong")))
+        self.assertNotIn("pool_summary", read(None)["scan"])
+        scan = ephemeral._norm_drive_scan(read(cfg)["scan"])
+        self.assertEqual(scan["shared_bytes"], 3)
+        self.assertEqual(scan["shared_dirs"][0]["name"], "其他")
+        summary = scan["pool_summary"]
+        self.assertEqual(summary["shared"], 24)
+        self.assertEqual(sum(r["bytes"] for r in summary["shared_dirs"]), 24)
+        self.assertEqual(summary["shared_dirs"][-1], dict(name="其他", files=2, bytes=16, subdirs=[]))
+        from labmon.colab_pool.pools import _drive_view
+        for viewer, total in (("luna", 24), ("alpha", 27)):
+            _, view = _drive_view(dict(drive=dict(scan=scan)), summary, "alpha", viewer, ["alpha", "luna"])
+            self.assertEqual(sum(r["bytes"] for r in view["shared_dirs"]), total)
+            self.assertEqual(next(r for r in view["shared_dirs"] if r["name"] == "其他")["subdirs"], [])
+        self.assertEqual(set(ephemeral._drive_scan_names("shared", pool=True)), {"cache", "datasets", "weights", "envs"})
+        with self.assertRaises(sync.DriveSyncError):
+            drive.pool_shared_path("research_pool", "cache")
 
     def test_directory_identity_and_shortcut(self):
         self.assertTrue(self.setup.probe()["drive_share_ready"])

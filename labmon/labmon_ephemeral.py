@@ -170,35 +170,7 @@ def resolve_ca(explicit: Optional[str] = None) -> Optional[str]:
 
 
 def check_drive_mount(drive_root: Optional[str], *, allow_unmounted: bool = False) -> None:
-    """启动前只读防呆校验：确认 --drive-root 确为已挂载的云盘目录，防未挂载时产物写入容器本地盘被回收清空。"""
-    if not drive_root or allow_unmounted:
-        return
-    path = os.path.abspath(os.path.expanduser(drive_root))
-    if not os.path.exists(path):
-        raise RuntimeError(
-            "云盘路径不存在：{}。请先执行 drive.mount('/content/drive') 并确认目录已就绪（测试时可用 --allow-unmounted 跳过）".format(path)
-        )
-    # 沿路径向上检查是否经过非根挂载点（或设备号与 / 不同）
-    mounted = False
-    cur = path
-    while cur and cur != "/":
-        if os.path.ismount(cur):
-            mounted = True
-            break
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    if not mounted:
-        try:
-            mounted = os.stat(path).st_dev != os.stat("/").st_dev
-        except OSError:
-            mounted = False
-    if not mounted:
-        raise RuntimeError(
-            "云盘路径 {} 似乎位于容器本地根盘而非已挂载的 Google Drive（未检测到挂载点）："
-            "请先执行 drive.mount('/content/drive')，避免实例回收后产物全部丢失".format(path)
-        )
+    _load_worker_pure().check_drive_mount(drive_root, allow_unmounted=allow_unmounted)
 
 
 def collect_gpus() -> Optional[List[Dict[str, Any]]]:

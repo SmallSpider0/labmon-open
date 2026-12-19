@@ -9,11 +9,27 @@
 - **职责与凭据边界**：`google-colab-cli` 仅负责 Colab 算力运行时（开卡、保活、停卡）；Google Drive 全部能力（目录自动共享/撤权、VM 全自动三段同步、成员本机 `drive ls/push/fetch`）统一走**纯 Python 零外部依赖** Drive-only OAuth（只申请 `https://www.googleapis.com/auth/drive`，绝不申请 Colab 控制权）。看板只可由管理员保存公用桌面 OAuth Client ID，**绝不托管任何人的 `refresh_token`/`access_token`**，也不中转大文件。个人 `refresh_token` 仅保存在各自本机 `~/.config/labmon/drive_oauth.json`（`0600`），**VM 仅在内存消费 15–55 分钟短寿命 `access_token`，严禁注入长期 `refresh_token`**，绝不将任何凭据写入仓库、`monitor.toml`、日志、AI 对话或 Drive。
 - **开卡前已登记、降级先问用户**：正式提交前先 `labmon project push` 并确认已 `labmon login`；无货降级（如 `A100` → `L4`）或回退实验室队列先问用户并同步 `labmon notify send`。
 - **只用短 exec，不空烧 CU**：统一走 `labmon colab host` / `labmon colab keepalive / drive / relay / stop`（均带外层硬超时），**勿裸跑无超时 `colab exec`**（禁 `--timeout 0`）；旧会话核对任务结束、产物交付后再用 `labmon colab stop -s <会话>`。
-- **热盘训练 + 轻推快取 + 大资产 VM 内网直下**：成员本机 `labmon colab drive push` 仅上传轻量源码与配置（自动打包单 `source.tar.gz`，跳过 `.git/`、venv、缓存、密钥与大文件）；**数据集、底座权重与大型预编译包默认投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载或构建并落盘 Drive**，不从成员本机上传。训练读写在容器热盘 `/tmp/labmon/leases/<attempt_id>/`（或手工 `/content/work/`）；不直接 mmap Drive FUSE，不对 Drive 跑 `du`/`find`。热卡环境统一用 `python3 -m venv --system-site-packages .venv` 按项目隔离增量依赖，复用自动注入的 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，禁止默认修改全局 Python 环境。
+- **热盘训练 + 轻推快取 + 大资产 VM 内网直下**：成员本机 `labmon colab drive push` 仅上传轻量源码与配置（自动打包单 `source.tar.gz`，跳过 `.git/`、venv、缓存、密钥与大文件）；**数据集、底座权重与大型预编译包默认投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载或构建并落盘 Drive**，不从成员本机上传。训练读写在 VM 热盘的项目工作区；不直接 mmap Drive FUSE，不对 Drive 跑 `du`/`find`。热卡环境统一用 `python3 -m venv --system-site-packages .venv` 按项目隔离增量依赖，复用自动注入的 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，禁止默认修改全局 Python 环境。
 
 ## 1. 托管 Colab 池（`colab:<池主>` + 池主本机 `labmon colab host`）
 
 所有实验按常规 `labmon queue` 投给 `colab:<池主>`（0 台在线实例即可排队），由池主本机常驻守护 `labmon colab host` 自动按需抢卡、下发统一 `labmon/worker/`、维持会话/连接保活、复用热卡并在空闲超时后两阶段确权释卡。
+
+### 托管任务目录
+
+托管池跳过 `project init`。先用 `labmon colab pools --json` 确认本人目录和同步状态。`--root` 不指定 Drive 路径。
+
+| 变量 | 用途 |
+|---|---|
+| `$LABMON_PROJ`、`$LABMON_WORK_DIR` | 本人项目工作区根，存源码和输入 |
+| `$PWD` | 命令执行目录。解压后仅有一个顶层目录时进入该目录，工作区根不变 |
+| `$LABMON_CACHE` | 工作区内的 `.cache`，同卡同人同项目共享 |
+| `$QUEUE_ROOT`、`$LABMON_SCRATCH` | 本次尝试的清单根和临时目录，成功后清临时目录 |
+| `$LABMON_SHARED` | 默认空。Drive 同步不提供文件系统挂载 |
+| `$LABMON_CKPT_DIR` | 本次尝试的断点，自动同步按任务编号恢复 |
+| `$LABMON_OUT_DIR` | 最终产物。启用自动同步时连同日志交付，工作区其他文件不自动交付 |
+
+同卡同一提交者的同项目任务复用工作区，同源输入只拉一次。再次 `drive push` 不会刷新运行中的工作区。需要新输入时等旧工作区释放，再按上传回执填写 `drive=`。跨池只能移动本人任务，须同时是两池成员。目标池单独准备源码与输入，历史断点不随任务迁移。
 
 ### 1.0 多池发现与透明路由（用户说「用 Colab 跑」时）
 
@@ -71,18 +87,20 @@ labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-
 #### 其他行尾提示
 
 - `high_mem=1` 要求高系统内存，`timeout_min=`、`max_cu=` 限制时长与预算。单实例最多一张卡。
-- 同步提示默认自动三段同步（单 `.tar/.tar.gz/.tgz/.zip` 包安全解压防穿越、唯一顶层目录作执行 `cwd`，确证目录不存在则空输入启动），`pull=none` 跳过开跑前预拉仍保留断点与交付，`drive=none` 优先完全关闭同步，`drive=<相对子目录>` 相对本人目录（与 `push --drive` 一致，拒绝绝对路径/远端前缀/`..`/反斜杠/重复键）。
+- 同步提示默认自动三段同步（单 `.tar/.tar.gz/.tgz/.zip` 包安全解压防穿越、唯一顶层目录作执行 `cwd`，确证目录不存在则空输入启动），`pull=none` 跳过输入预拉和历史断点恢复，仍可复用现有文件、上传新断点和交付产物，`drive=none` 优先完全关闭同步，`drive=<相对子目录>` 相对本人目录（与 `push --drive` 一致，目录不能用 `none`，不能含空白、逗号、绝对路径、远端前缀、越界段或反斜杠）。
 - **大资产准备与热卡增量环境**：大资产（数据集/底座权重/大型预编译包）严禁从本机 `drive push`（限轻量源码与配置，≤5 万文件 / 100 MiB），默认投轻量 CPU/低耗卡任务（`# gpu=CPU pull=none`）在 Colab VM 内网直接下载或构建落盘 Drive。热卡自动注入只读 `LABMON_COLAB_POOL`/`LABMON_HIGH_MEM`/`LABMON_WORK_DIR`/`LABMON_OUT_DIR`/`LABMON_CKPT_DIR` 与共享 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，每个项目用 `python3 -m venv --system-site-packages .venv && . .venv/bin/activate && python -m pip install -r requirements.txt` 隔离增量依赖，**禁止默认修改全局 Python**。
 - **自动交付确认、长任务断点与停单尾日志**：单卡跑完经双端交付确认（远端清单 + `.sync_state.json` + 供给端核验回执 + 看门狗确认）与 `pool_lease_reset`（进程退出 → 交付确认 → GPU `0 MiB` 显存归零 → 清理租约目录）回 `warm_idle` 复用。正常上传不报抢救，失败/超时进入限时抢救（25m/30m，勿删目录、重提或强释），`labmon wait` 计算结束后自动续等交付确认（失败/被停亦交付完整日志，超期返回 1）。长任务（>30m）每 25m（20–30m）写稳定偶数代 `.seq` 并原子更新 `$LABMON_CKPT_DIR/.sync_token`，供给端自动增量回传。停单 `queue kill` 默认保卡（加 `--release` 释卡），`queue log` 看尾日志（64 KiB/1000 行），转后处理行首打 `PHASE postprocess`（切回 `PHASE running`），满 22h 报 `host_expiring:`。
 
 ## 2. 双层共享目录、4-Pass Seqlock 断点与成员本机双向取放
 
-- **Drive 双层共享目录**：共用只读层 `<pool_root>/shared/{datasets,weights,envs}/`（仅 `--allow-shared-write` 可写）；个人隔离层 `<pool_root>/users/<user>/projects/<proj>/`（自动断点在 `checkpoints/<job_id>/`，重试沿用，旧根目录断点须显式取回，产物在 `runs/<job_id>/`，双端前缀围栏，个人单用兼容 `labmon/...`）。
+- **Drive 双层共享目录**：手工同步可按权限读取 `<pool_root>/shared/{datasets,weights,envs}/`，托管任务默认只拉本人输入；个人隔离层 `<pool_root>/users/<user>/projects/<proj>/`（自动断点在 `checkpoints/<job_id>/`，重试沿用，旧根目录断点须显式取回，产物在 `runs/<job_id>/`，双端前缀围栏，个人单用兼容 `labmon/...`）。
 - **纯 Python Drive v3 同步与凭据隔离**：本机目录共享/撤权、额度与回收站清理、成员本机推拉与远端 VM 同步统一走纯 Python `labmon colab drive-login`（`~/.config/labmon/drive_oauth.json`，`0600`），仅申请 `drive` 权限；短寿命 `access_token` 经一次性环境文件入 VM 内存，懒下发 `/tmp/labmon/drive_sync.py`（不进 zipapp，≥4 MiB 走 16 MiB HTTP 308 续传）。
 - **4-Pass Seqlock 断点**：写断点前 `.seq` 置奇数，原子替换权重/日志/元数据后再置偶数并更新 `$LABMON_CKPT_DIR/.sync_token`；`push-ckpt` 写不可变 `generations/<gen_id>/` 并提交 `_manifest.json`，中途崩溃旧代完整可读。
 - **成员本机 AI 优先推拉与列表（零中转、不分发池主凭据）**：`labmon colab drive ls colab:<池主> [--project <proj>] [--path <相对子目录>]`、`labmon colab drive push colab:<池主> --project <proj> ./src [--drive projects/variant]`、`labmon colab drive fetch colab:<池主> --project <proj> --job <编号> [--attempt-id <尝试>] --dst ./results`（亦兼容 `labmon colab drive pull --local --pool colab:<池主> --src projects/<proj>/runs/<run> --dst ./results`）。
 
 ## 3. 旧实例保活与收尾
+
+手工临时 Agent 传 `--drive-root` 前先挂载 Drive。该目录用于容量采集和任务共享根，挂载无效会拒绝启动。未传时共享根为空。
 
 旧式 `labmon colab launch` 已停用。池主先运行 `labmon update`，再执行 `labmon colab host install --pool colab:<你的账号>`。新任务按第 1.3 节排队。已有实例继续运行，可在看板查看日志，核对会话和实例编号后再收尾。
 
@@ -90,7 +108,7 @@ labmon colab drive fetch colab:<池主> --project <id> --job <编号> --attempt-
    ```bash
    labmon colab keepalive -s session-1 --pid <PID> --project demo-paper --host-id colab-l4-01   # 后台：每 5m 保活、每 15m 同步 CU
    labmon wait --project demo-paper --job exp1_s0
-   labmon colab drive push-out -s session-1 --pool-root labmon_pool --user alice --run-id <instance_id> --attempt-id <attempt_id> --base-dir /content/work --out-dir <租约out目录> --log <日志路径> --ckpt-dir /content/work/checkpoints --dst-remote labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0
+   labmon colab drive push-out -s session-1 --pool-root labmon_pool --user alice --run-id <instance_id> --attempt-id <attempt_id> --base-dir <手工工作目录> --out-dir <租约out目录> --log <日志路径> --ckpt-dir <手工断点目录> --dst-remote labmon_pool/users/alice/projects/demo-paper/runs/exp1_s0
    labmon colab stop -s session-1 --host-id colab-l4-01 --instance-id <instance_id>
    ```
 已结束的记录用 `labmon colab cleanup <host_id>` 清理。已有单进程可用 `labmon colab relay -s <会话> --pid <PID> --project <id> --job <名>` 中继。
