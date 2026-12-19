@@ -33,7 +33,7 @@
 
 归类：GPU 进程自己的命令行含 keepalive 里的字样就是保活，其余一律算实验（有人在用），名字取命令简称；规则只管例外。
 页面上可以把一组负载点成“这是保活”，它的脚本就加进 keepalive。每组实验按路径归人（disk.whose，与「共享盘」同一张归属表），
-对不上的算这台的使用人。“未识别”只剩一种：显卡报出的进程在容器里找不到（同一宿主机上别的容器在用这张卡）。
+对不上的算这台的使用人。使用记录把容器里找不到的进程和已确认的外部占卡计为“未识别”。
 
 借用（borrow.py）：说好后把一台借来给自己的项目跑，块里写 borrow_since 等；借用中它也是调度主机，照样探测，保活守护不管它。
 
@@ -79,8 +79,8 @@ from .health import container_step, lease_due, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
-from .worker.measure import unacct_vram
-from .worker.pure import _fin, fair_ranks, is_hold, list_path, mem_unevictable, path_key, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
+from .worker.measure import UNACCT_FIELDS, unacct_vram
+from .worker.pure import _fin, admission_info, fair_ranks, is_hold, list_path, mem_unevictable, path_key, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
 from .worker.sched import contended_from
 
 if TYPE_CHECKING:
@@ -1057,7 +1057,8 @@ def analyze(smp: dict, cfg: dict) -> dict:
             "vram_real": vr, "vram_ka": sum(w["mb"] for w in work if w["kind"] == "keepalive"), "cpu": smp["cpu"], "cpu_real": cr,
             "cpu_quota": smp["cpu_quota"], "nproc": smp["nproc"], "mem": m, "mem_real": mr, "mem_anon": ma, "share": bool(share),
             "gpus": [{**{k: g[k] for k in ("i", "uuid", "name", "used", "total", "util")},
-                      **({"unacct_busy": True} if unacct.get(g["uuid"], {}).get("busy") else {}),
+                      **({"unacct_busy": True, "unacct_kind": u["kind"], "unacct_mb": u["deduct"]}
+                         if (u := unacct.get(g["uuid"])) and u.get("busy") else {}),
                       **({"ka": True} if g.get("uuid") in card_ka_uuids else {})} for g in smp["gpus"]],
             "started": smp["started"], "root": smp["root"], "vscode": vscode, "terms": terms, "guard": g, "manual_guard": manual_guard, "ka_group": ka_group, "mem_ka": ka_mem if m else None,
             **({"card_idle": card_idle} if card_idle is not None else {}),
@@ -1082,8 +1083,24 @@ def worker_fresh(e: dict | None) -> TypeGuard[dict]:
                 and e.get("worker_up") and not e.get("lan_off"))
 
 
+def _gpu_usage(gpus: list[dict], kinds: set[str], vr: float, util: float | None) -> tuple[str, float, float | None]:
+    """逐卡补上进程表看不到的占用。差额只计入整机非保活用量，不分摊给任务，也不复用查询失败时的旧值。"""
+    active = False
+    for g in gpus:
+        kind = g.get("unacct_kind")
+        if kind == "unknown":
+            kinds.add("job")
+        elif kind == "external" or (not kind and g.get("unacct_busy")):
+            kinds.add("unknown")
+        else:
+            continue
+        active = True
+        vr += g.get("unacct_mb") or 0
+    return next((k for k in STATES if k in kinds), "idle"), vr, util if vr or active else 0
+
+
 def from_worker(st: dict, cfg: dict | None, holder: str | None = None, *, job_owner: str | None = None) -> dict:
-    """自用主机与借用中组内服务器的 worker 状态换成与 analyze 同形的样本（使用记录与组内页用），口径与探针一致：状态只看 GPU 进程，按 STATES 的先后取；
+    """自用主机与借用中组内服务器的 worker 状态换成与 analyze 同形的样本（使用记录与组内页用），结合进程与逐卡归属，按 STATES 的先后取；
     labmon 的任务与容器里找得到的 labmon 之外的 GPU 进程都算实验（探针：找得到、不是保活的一律算实验），对不回容器的（pid 为空）算未识别，
     命令行含 keep_alive 的算保活（worker 认的字样，同 [fleet] keepalive 的缺省；worker 不 import 本包，另加的字样与规则它不认）。
     只有 CPU 的任务、占位任务不占 GPU，不算实验。CPU 与内存取整个容器的（worker 状态里没有保活进程树单独的量：mem_ka 为 None），只用来判可共享。
@@ -1099,7 +1116,8 @@ def from_worker(st: dict, cfg: dict | None, holder: str | None = None, *, job_ow
     vt = sum(g.get("total") or 0 for g in gs) or None
     vr = sum(p.get("mb") or 0 for p in gp if not is_ka(p))
     util = round(sum(g.get("util") or 0 for g in gs) / len(gs), 1) if gs else None
-    ur = util if vr else 0
+    state, vr, ur = _gpu_usage(admission_info(info).get("gpus") or [], kinds, vr, util)
+    verified = not info.get("gpus_stale") and not any(g.get("unacct_kind") == "unavailable" for g in gs)
     m = info.get("mem") or {}
     cr, mr = info.get("cpu_used"), m.get("used")
     mu = m.get("anon") if m.get("anon") is not None else mr      # 可共享按不算页缓存的（同 analyze，11-10 急修）
@@ -1116,14 +1134,14 @@ def from_worker(st: dict, cfg: dict | None, holder: str | None = None, *, job_ow
         g["mb"] += p.get("mb") or 0
         g["n"] += 1
     work = sorted(({**g, "mb": round(g["mb"])} for g in groups.values()), key=lambda w: (STATES.index(w["kind"]), -w["mb"]))
-    return {"state": next((k for k in STATES if k in kinds), "idle"), "work": work, "util": util, "util_real": ur, "vram": sum(g.get("used") or 0 for g in gs),
+    return {"state": state, "work": work, "util": util, "util_real": ur, "vram": sum(g.get("used") or 0 for g in gs),
             "vram_total": vt, "vram_real": vr, "vram_ka": sum(p.get("mb") or 0 for p in gp if is_ka(p)),
             "cpu": cr, "cpu_real": cr, "cpu_quota": info.get("cpu_quota"), "nproc": info.get("nproc"), "mem": m or None, "mem_real": mr, "mem_ka": None,
-            "share": bool(cfg) and shareable(vr, vt, ur, cr, info.get("cpu_quota"), mu, m.get("limit"), cfg),
+            "share": bool(cfg) and verified and shareable(vr, vt, ur, cr, info.get("cpu_quota"), mu, m.get("limit"), cfg),
             # 各卡带上 worker 的吃满程度（gpu_busy：只有保活时按 0 的近 10 分钟、1 小时平均，#51）：组内页卡片与抽屉上的利用率按它（页面 fUtil、fCardU）；
             # 同步标注逐卡仅保活标志 ka，使多卡混合保活（如 1 忙 3 保活）与探针样本保持同一口径（#889）
             "gpus": [{**{k: g.get(k) for k in ("i", "uuid", "name", "used", "total", "util")},
-                      **{k: g[k] for k in ("unacct_busy", "unacct_kind") if k in g},
+                      **{k: g[k] for k in UNACCT_FIELDS if k in g},
                       "busy": (st.get("gpu_busy") or {}).get(g.get("uuid")),
                       **({"ka": True} if (
                           ((st.get("gpu_busy") or {}).get(g.get("uuid")) or {}).get("ka") is not None
@@ -1345,6 +1363,10 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         st["sample"] = {**a, "t": round(t, 3)}
     _guard_track(s, st, cfg, t, a, prev)
     if a is not None or st.get("down"):              # 连不上但还没判掉线的那次不计，免得网络抖一下就记成掉线
+        # 探针没有本机绑定信息。只补使用记录，不改保活守护与平台操作读的进程状态。
+        if a and any(g.get("unacct_busy") for g in a["gpus"]):
+            state, vr, ur = _gpu_usage(a["gpus"], {a["state"]}, a["vram_real"], a["util"])
+            a = dict(a, state=state, vram_real=vr, util_real=ur, share=False)
         _hour(st, s, a, t, borrower(s, cfg) if borrowed(s) else None)
         append_row(state_dir() / "series" / f"{s['id']}.jsonl", _series_row(a, t, borrowed(s)), SERIES_KEEP, t)
     return out

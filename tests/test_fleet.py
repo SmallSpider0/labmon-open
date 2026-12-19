@@ -293,9 +293,19 @@ class ClassifyTest(SmallTest):
     def test_idle_and_unmapped(self):
         a = F.analyze(F.parse(probe_out(used=0, util=(0, 0))), cfg())
         self.assertEqual((a["state"], a["work"]), ("idle", []))
-        a = F.analyze(F.parse(probe_out(apps=[(999, 500)])), cfg())      # 容器里找不到：唯一的“未识别”
+        a = F.analyze(F.parse(probe_out(apps=[(999, 500)])), cfg())      # 容器里找不到的进程
         self.assertEqual(a["state"], "unknown")
         self.assertIn("999", a["work"][0]["label"])
+
+    def test_external_without_process_in_usage_history(self):
+        """探针无可见进程的外占记入历史，不伪造进程或发通知。"""
+        c, st = cfg(), {}
+        server = c["servers"][0]
+        self.assertEqual(F.record(server, probe_out(used=8192), None, c, st, T0), [])
+        self.assertEqual(st["sample"]["work"], [])
+        self.assertEqual(st["acc"]["c"], {"unknown": 1})
+        row, = load_rows(F.state_dir() / "series" / f"{server['id']}.jsonl")
+        self.assertEqual((row["st"], row["vr"]), ("unknown", 8192))
 
 
 class TickDecodeTest(LargeTest):

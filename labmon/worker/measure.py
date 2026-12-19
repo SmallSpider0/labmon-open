@@ -441,6 +441,9 @@ def gpu_bindings(jobs, mine, procs, gp):
             yield uu, visible, exited
 
 
+_UNVERIFIED_WHY = {"unknown": "有运行任务，当前环境无法获取完整的逐进程显存", "unavailable": "GPU 进程查询失败"}
+
+
 def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_ok=True, previous=None):
     """逐卡分开计算物理差额（deduct）和归属（kind）。只有确认外部活跃才能新增暂停或独占干扰。
     running_cards 供仅有卡号的调用方使用。采样传入逐任务绑定，防止漏掉同卡未显示的任务。"""
@@ -466,7 +469,7 @@ def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_o
             # 只沿用上轮的容量保护与暂停，不把旧证据当成本轮的观测。
             old = (previous or {}).get(uu) or {}
             out[uu] = {"kind": "unavailable", "mb": old.get("mb"), "deduct": old.get("deduct", 0.0),
-                       "util": util, "busy": uu in prev, "why": "GPU 进程查询失败"}
+                       "util": util, "busy": uu in prev, "why": _UNVERIFIED_WHY["unavailable"]}
             continue
         rows = by_uuid.get(uu) or ()
         valid = [g for g in rows if _gpu_mb(g)]
@@ -485,7 +488,7 @@ def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_o
         if uu in missing and uu not in active and not rows and not deduct and util is not None and util < _C.UNACCT_UTIL_COOL:
             continue
         if unknown:
-            kind, why = "unknown", "有运行任务，当前环境无法获取完整的逐进程显存"
+            kind, why = "unknown", _UNVERIFIED_WHY["unknown"]
         elif busy:
             kind, why = "external", _unacct_why(raw_mb, util)
         elif deduct and not incomplete:
@@ -498,27 +501,34 @@ def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_o
     return out
 
 
+UNACCT_FIELDS = ("unacct_kind", "unacct_mb", "unacct_busy", "unacct_why")
+
+
+def unacct_note(g, paused):
+    """按采样归属说明一张卡。暂停只认 worker 给出的结果，不能从差额反推。"""
+    why = g.get("unacct_why")
+    if g.get("unacct_kind") in UNVERIFIED_VRAM:
+        return _UNVERIFIED_WHY[g["unacct_kind"]] + ("，维持原暂停" if paused else "")
+    mb = g.get("unacct_mb") or 0.0
+    if paused or g.get("unacct_busy"):
+        why = why or "外部（如宿主机）占卡"
+        return why + ("，默认整卡暂停放新任务（释放后自动恢复）" if paused else "（已开启共享放行，按剩余显存调度）")
+    if mb >= _C.UNACCT_VRAM_MB:
+        return (why or "未归因显存约 %.1f GiB" % (mb / 1024.0)) + "（已从可用显存与推演中扣除）"
+    return ""
+
+
 def unacct_lines(st):
-    """status.json 里各卡外部（如宿主机）未归因显存占用说明（labmon worker status 与看板 labmon status 共用，#114）。"""
-    info = (st or {}).get("info") or {}
-    paused = set(((st or {}).get("room") or {}).get("unacct") or ())
+    """worker 状态或项目快照里的逐卡说明。"""
+    st = st or {}
+    if (st.get("info") or {}).get("gpus_stale"):
+        return ["GPU 卡表查询失败，显示上次采样"]
+    paused = set((st.get("room") or {}).get("unacct") or ())
     out = []
-    for g in info.get("gpus") or []:
-        uu = g.get("uuid")
-        mb = g.get("unacct_mb") or 0.0
-        busy = bool(g.get("unacct_busy"))
-        if g.get("unacct_kind") in UNVERIFIED_VRAM:
-            out.append("GPU %d：%s%s" % (g.get("i", 0), g.get("unacct_why") or "无法核实显存归属", "，维持原暂停" if uu in paused else ""))
-            continue
-        if not (mb >= _C.UNACCT_VRAM_MB or busy or uu in paused):
-            continue
-        why = g.get("unacct_why") or ("外部（如宿主机）占约 %.1f GiB 显存" % (mb / 1024.0) if mb >= _C.UNACCT_VRAM_MB else "外部（如宿主机）占卡")
-        if uu in paused:
-            out.append("GPU %d：%s，默认整卡暂停放新任务（释放后自动恢复）" % (g.get("i", 0), why))
-        elif busy:
-            out.append("GPU %d：%s（已开启共享放行，按剩余显存调度）" % (g.get("i", 0), why))
-        else:
-            out.append("GPU %d：%s（已从可用显存与推演中扣除）" % (g.get("i", 0), why))
+    for g in (st.get("info") or {}).get("gpus") or st.get("gpus") or ():
+        note = unacct_note(g, g.get("uuid") in paused or g.get("unacct_paused"))
+        if note:
+            out.append("GPU %s：%s" % (g.get("i", g.get("index", 0)), note))
     return out
 
 

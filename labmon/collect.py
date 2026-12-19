@@ -49,6 +49,7 @@ from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, cached_json, file_sig, load_json, save_json, snapshot, state_dir, write_atomic
+from .worker.measure import UNACCT_FIELDS
 from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, crash_views, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 if TYPE_CHECKING:
@@ -906,7 +907,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 alerts.append(exp_a)
         rec = {"t": t, "host": h["id"], "ok": hd["ok"]}
         if p:
-            _probe_resources(h, p, hd, rec, w_hosts, busy, hist, t)
+            _probe_resources(h, p, hd, rec, w_hosts, busy, hist, t, project=None if owner_admin else cfg["id"])
             _probe_mounts(h, hcaps, p, hd, rec, alerts)
             # 自定义检查
             ck = {c["id"]: c for c in p.get("checks") or []}
@@ -1040,11 +1041,13 @@ def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, 
     return hd, le
 
 
-def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy: dict, hist: list[dict], t: float) -> None:
+def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy: dict, hist: list[dict], t: float,
+                     *, project: str | None) -> None:
     """用 worker 补齐探针的 GPU 信息，仅将本轮有效的资源采样写入历史记录。"""
     gp = [dict(g) for g in (p.get("gpu") or [])]
     we = w_hosts.get(h["id"])
-    wst = we.get("status") if we and we.get("worker_up") else None
+    wst = we["status"] if worker_fresh(we) else None
+    bi = {b["i"]: b for b in busy.get(h["id"]) or []}
     if wst:
         wg_list = (wst.get("info") or {}).get("gpus") or []
         ru = set((wst.get("room") or {}).get("unacct") or ())
@@ -1052,6 +1055,7 @@ def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy:
             # 无 nvidia-smi 的主机（如 Apple Silicon MPS）：直接由 worker 状态补出逻辑 GPU 列表
             gp = [{
                 "index": wg.get("i", idx),
+                "uuid": wg.get("uuid"),
                 "name": wg.get("name") or "",
                 "util": wg.get("util"),
                 "mem_used": wg.get("used"),
@@ -1059,24 +1063,30 @@ def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy:
                 "temp": None,
                 "power": None,
                 "power_limit": None,
-                **({"backend": wg["backend"]} if wg.get("backend") else {}),
-                **({"unacct_mb": wg["unacct_mb"]} if wg.get("unacct_mb") else {}),
-                **({"unacct_paused": True} if wg.get("uuid") in ru else {}),
             } for idx, wg in enumerate(wg_list)]
-        elif gp:
-            wgs = {g.get("i"): g for g in wg_list}
-            for g in gp:
-                wg = wgs.get(g.get("index"))
-                if wg:
-                    if wg.get("backend"):
-                        g["backend"] = wg["backend"]
-                    if wg.get("unacct_mb"):
-                        g["unacct_mb"] = wg["unacct_mb"]
-                    if wg.get("uuid") in ru:
-                        g["unacct_paused"] = True
+        positions, _ = _gpu_positions(gp, wst)
+        worker_busy = bi
+        bi = {}
+        for wg in wg_list:
+            uid = wg.get("uuid")
+            if uid not in positions:
+                continue
+            g = gp[positions[uid]]
+            g.update({k: wg[k] for k in ("backend", *UNACCT_FIELDS) if k in wg})
+            if uid in ru:
+                g["unacct_paused"] = True
+            if wg.get("i") in worker_busy:
+                bi[g["index"]] = dict(worker_busy[wg["i"]], i=g["index"])
     cg = p.get("cgroup") or {}
-    hd.update(gpus=gp, gpu_procs=p.get("gpu_procs") or [], cgroup=cg, loadavg=p.get("loadavg"))
-    bi = {b["i"]: b for b in busy.get(h["id"]) or []}
+    procs = p.get("gpu_procs") or []
+    if project and procs:
+        # 探针按宿主机 PID 查容器命令行。仅保留同一张卡上、两侧 PID 一致的本项目进程详情。
+        rows = (wst or {}).get("gpu_procs") if hd["ok"] else None
+        own = {(r["uuid"], r["pid"]) for r in rows or ()
+               if r.get("owner") == "job" and r.get("project") == project and r.get("uuid") and r.get("pid") and r["pid"] == r.get("hpid")}
+        procs = [r if (r.get("gpu_uuid"), r.get("pid")) in own else
+                 {"pid": None, "cmd": "", "mem": r.get("mem"), "gpu_uuid": r.get("gpu_uuid")} for r in procs]
+    hd.update(gpus=gp, gpu_procs=procs, cgroup=cg, loadavg=p.get("loadavg"))
     if bi:
         hd["busy"] = [bi.get(g.get("index"), {"i": g.get("index")}) for g in gp]     # 与 gpus 一一对应；页面上 utilText 出字
     if hd["ok"]:
@@ -2980,7 +2990,7 @@ def _gpu_positions(hd_gpus: list[dict], st: dict) -> tuple[dict[str, int], dict[
         if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None:
             gi = int(g["i"])
             u2idx.setdefault(g["uuid"], gi)
-            if gi in idx2pos:
+            if gi in idx2pos and not hd_gpus[idx2pos[gi]].get("uuid"):
                 u2pos.setdefault(g["uuid"], idx2pos[gi])
     return u2pos, u2idx
 

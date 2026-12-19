@@ -26,7 +26,7 @@ for p in (ROOT, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from fixtures import Clock, add_account, running_job, worker_module  # noqa: E402
+from fixtures import Clock, add_account, fleet_cfg, host_entry, isolated, running_job, worker_module  # noqa: E402
 from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import collect as C  # noqa: E402
@@ -162,6 +162,191 @@ class GpuObservationTest(SmallTest):
         req = self.m.new_req("slot", "slot:2", "proj-b", "next", id="2", pid=202, t=now,
                              vram=vram, cpus=1, ram=1, est_min=10, share_gpu=True)
         return self.w.prep(req, now, {})
+
+    def _board_sample(self, d, *, pool=False):
+        from labmon import config
+        hid, now = self.w.host, self.m.time.time()
+        (d / "hosts.toml").write_text(
+            f'[[hosts]]\nid="{hid}"\nssh="alice@host-wsl"\nusers=["alice"]\n'
+            + (f'share_host=true\n[pools.demo]\nhosts=["{hid}"]\nmembers=["bob"]\n' if pool else ""))
+        h = config.active_hosts()[0]
+        self.w.sample([])
+        self.w.write_status([], {}, {}, self.m.POLICY, {}, now)
+        st = json.loads(Path(self.w.p.status).read_text())
+        e = host_entry(h, st, now=now)
+        O._annotate(e, h, [], {}, {}, now)
+        self.assertTrue(e["worker_up"])
+        snap = {"generated": now, "hosts": [e], "occ": O.occupancy([e], [], now - 3600)}
+        write_atomic(O.state_dir() / "snapshot.json", json.dumps(snap))
+        return snap
+
+    def test_card_projection_and_anonymous_occupancy(self):
+        from labmon import config
+        d = isolated(self)
+        os.environ["LABMON_GPUS"] += ",GPU-wsl-1:11776:24576:34"
+        snap = self._board_sample(d, pool=True)
+        e = snap["hosts"][0]
+        cards = e["status"]["info"]["gpus"]
+        self.assertEqual([g["unacct_kind"] for g in cards], ["unknown", "external"])
+        self.assertEqual(e["caps"]["pool"], config.host_pool(self.w.host)["id"])
+        for name, role in (("admin", "admin"), ("alice", "user"), ("bob", "user"), ("carol", "user")):
+            who = U.Ident(name, role, frozenset({"read"}), "session", "")
+            view = U.view(who, snap, lite=True)
+            if name == "carol":
+                self.assertFalse(view["hosts"])
+                self.assertNotIn(self.w.host, view["occ"])
+                continue
+            st = view["hosts"][0]["status"]
+            self.assertEqual(st["info"]["gpus"], cards)
+            self.assertEqual(st["room"]["unacct"], ["GPU-wsl-1"])
+            self.assertEqual(view["occ"][self.w.host][0]["g"], [0])
+            if role == "user":
+                self.assertTrue(st["running"][0]["other"])
+                self.assertNotIn("proj-a", json.dumps(view))
+                self.assertNotIn('"train"', json.dumps(view))
+        self.assertEqual(e["status"]["running"][0]["name"], "train")
+
+    def test_project_collect_and_status(self):
+        from labmon import config
+        d = isolated(self, primary=True)
+        hid = self.w.host
+        snap = self._board_sample(d)
+        cfg = config.load(d / "monitor.toml", text=f'id="demo"\n[[hosts]]\nid="{hid}"\n')
+        for gpu in ([], [{"index": 0, "util": 34, "mem_used": 12800, "mem_total": 24576}]):
+            probe = {"t": snap["generated"], "gpu": gpu}
+            with mock.patch.object(C.L, "gather", return_value=({"ok": True}, {hid: (probe, None)})):
+                project = C.collect(cfg, use_ssh=False, write_html=False)
+            g = project["hosts"][0]["gpus"][0]
+            self.assertEqual(g.get("unacct_kind"), snap["hosts"][0]["status"]["info"]["gpus"][0]["unacct_kind"])
+            self.assertEqual((g["unacct_kind"], g["unacct_mb"]), ("unknown", 12800))
+            self.assertIn("逐进程显存", g["unacct_why"])
+            self.assertFalse(g.get("unacct_busy") or g.get("unacct_paused"))
+            self.assertNotIn("外部", json.dumps(project["alerts"], ensure_ascii=False))
+            for glob in (snap, None):
+                out = A.status(cfg["id"], glob=glob)["out"]
+                self.assertIn("逐进程显存", out)
+                self.assertNotIn("外部", out)
+
+    def test_idle_exemption_tracks_actual_pause(self):
+        from labmon import config
+        d = isolated(self)
+        hid = self.w.host
+        os.environ["LABMON_GPUS"] = self.card + ":11776:24576:0"
+        for kind in ("unknown", "external", "unavailable", ""):
+            if kind == "external":
+                self.w.running.clear()
+            if not kind:
+                os.environ["LABMON_GPUS"] = self.card + ":24576:24576:0"
+            with mock.patch.object(self.m.measure, "gpu_procs", return_value=([], kind != "unavailable")):
+                glob = self._board_sample(d)
+            now = glob["generated"]
+            cfg = config.load(d / "monitor.toml", text=f'id="demo"\n[[hosts]]\nid="{hid}"\n[alerts]\ngpu_idle_min=15\n')
+            hist = [{"host": hid, "t": now - i * 60, "ok": True, "util": [0]} for i in range(20, 0, -1)]
+            snap = {"hosts": [], "alerts": [], "jobs": [], "lanes": [{"id": "q", "label": "训练", "host": hid, "unfinished": 1}]}
+            state = {}
+            C._hosts(cfg, {hid: ({"t": now}, None)}, False, glob, snap, state, hist, d, now)
+            g = snap["hosts"][0]["gpus"][0]
+            paused = kind in ("external", "unavailable")
+            self.assertEqual((g["unacct_kind"], bool(g.get("unacct_busy")), bool(g.get("unacct_paused"))), (kind, paused, paused))
+            C._host_alerts(cfg, snap, state, hist, glob, now)
+            self.assertEqual(any(a["key"].startswith("gpu_idle:") for a in snap["alerts"]), not paused)
+            self.assertNotIn("外部", json.dumps(snap["alerts"], ensure_ascii=False))
+
+    def test_member_probe_does_not_publish_other_commands(self):
+        from labmon import config
+        d = isolated(self)
+        add_account("admin", "admin")
+        add_account("alice", "user")
+        hid = self.w.host
+        os.environ["LABMON_GPUS"] += ",GPU-wsl-1:11776:24576:75"
+        os.environ["LABMON_GPU_APPS"] = "101:0:" + self.card
+        glob = self._board_sample(d)
+        text = f'id="demo"\n[[hosts]]\nid="{hid}"\n'
+        PJ.put_config("demo", text, owner="alice")
+        cfg = config.load(d / "monitor.toml", text=text)
+        probe = {"t": glob["generated"], "gpu": [{"index": 0, "uuid": "GPU-wsl-1"}, {"index": 1, "uuid": self.card}],
+                 "gpu_procs": [{"pid": 101, "gpu_uuid": self.card, "cmd": "训练命令", "mem": None}]}
+        snap = {"hosts": [], "alerts": []}
+        C._hosts(cfg, {hid: (probe, None)}, False, glob, snap, {}, [], d, glob["generated"])
+        hd = snap["hosts"][0]
+        self.assertNotIn("训练命令", json.dumps(hd, ensure_ascii=False))
+        self.assertEqual(probe["gpu_procs"][0]["cmd"], "训练命令")
+        self.assertEqual([g["unacct_kind"] for g in hd["gpus"]], ["external", "unknown"])
+        self.assertEqual([bool(g.get("unacct_paused")) for g in hd["gpus"]], [True, False])
+        self.assertEqual([b["now"] for b in hd["busy"]], [75, 34])
+        self.job["project"] = "demo"
+        glob = self._board_sample(d)
+        for fresh in (False, True):
+            snap = {"hosts": [], "alerts": []}
+            C._hosts(cfg, {hid: (probe if fresh else None, None)}, False, glob, snap, {}, [], d, glob["generated"])
+            cmd = snap["hosts"][0]["gpu_procs"][0]["cmd"]
+            self.assertEqual(cmd, "训练命令" if fresh else "")
+
+    def test_stale_cards_are_not_fresh_usage(self):
+        from labmon import fleet as F
+        d = isolated(self)
+        for kind in ("unknown", "external"):
+            if kind == "external":
+                self.w.running.clear()
+            self._board_sample(d)
+            with mock.patch.object(self.m.measure, "sample_gpu_table", return_value=None):
+                st = self._board_sample(d)["hosts"][0]["status"]
+            self.assertTrue(st["info"]["gpus_stale"])
+            self.assertEqual(st["info"]["gpus"][0]["unacct_kind"], kind)
+            self.assertIn("上次采样", A.unacct_lines(st)[0])
+            a = F.from_worker(st, fleet_cfg(servers=[]))
+            self.assertEqual((a["state"], a["vram_real"], a["share"]), ("idle", 0, False))
+
+    def test_fleet_usage_with_invisible_processes(self):
+        from labmon import fleet as F, fleetboot as FB, fleetview as FV
+        d = isolated(self)
+        cfg = fleet_cfg(servers=[])
+        for state in ("job", "unknown"):
+            if state == "unknown":
+                self.w.running.clear()
+                self.m.time.advance(3600)
+            snap = self._board_sample(d)
+            row, = FB.public_fixed(cfg, snap["hosts"])
+            a = row["sample"]
+            self.assertEqual(a["state"], state)
+            self.assertEqual(bool(row["by"]), state == "job")
+            self.assertFalse(a["share"])
+            self.assertEqual((a["util_real"], a["vram_real"]), (34, 12800))
+            self.assertEqual(a["work"], [])
+            F.record_mine([row], snap["generated"], cfg)
+        now = snap["generated"]
+        for days in (7, 30):
+            since = now - days * 86400
+            rows = FV._rows(self.w.host, F.accs()[self.w.host], since)
+            stats = FV._stats(rows, since)
+            self.assertEqual((stats["h"]["job"], stats["h"]["unknown"]), (1, 1))
+            self.assertEqual(stats["vram_job"], 12800)
+
+    def test_cli_card_notes_and_retained_pause(self):
+        from labmon import __main__ as cli
+        import io
+        d = isolated(self)
+        for kind, note in (("unknown", "逐进程显存"), ("external", "外部"), ("unavailable", "维持原暂停")):
+            if kind == "external":
+                self.w.running.clear()
+            if kind == "unavailable":
+                self.enterContext(mock.patch.object(self.m.measure, "gpu_procs", return_value=([], False)))
+            snap = self._board_sample(d)
+            st = snap["hosts"][0]["status"]
+            self.assertEqual(st["info"]["gpus"][0]["unacct_kind"], kind)
+            fit = self.m.FitHost(self.w.host, st, [], {})
+            if kind != "unknown":
+                _, why, barrier = self.m.place(self.w.as_job(self._request(8)), fit.S, snap["generated"])
+                self.assertEqual((fit.S["code"], barrier), ("ext_gpu", False))
+                self.assertIn(note, why)
+                self.assertIn(note, self.w.local_cards()[1])
+            with mock.patch.object(cli, "_call", return_value=A.hosts()), mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
+                self.assertEqual(cli.cmd_host(["list"]), 0)
+            for out in (self.m.format_status(st, projects=set()), "\n".join(fit.card_lines("demo")), buf.getvalue()):
+                self.assertIn(note, out)
+                self.assertNotIn("train", out)
+                if kind != "external":
+                    self.assertNotIn("外部", out)
 
     def test_unknown_card_room_and_admission(self):
         from labmon import pool
