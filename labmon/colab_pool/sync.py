@@ -1,7 +1,6 @@
 """受限供给端心跳携带准备许可和交付回执。所有写入都沿用心跳的主节点事务。"""
 from __future__ import annotations
 
-import re
 import secrets
 
 from .. import store as DB
@@ -14,14 +13,31 @@ from .model import (remove_cleaned_slot, slot_items, GRAB_LAUNCH_GRACE_S, ColabP
 from .pools import _is_member_in_conn
 
 def _owner_binding(conn, pid, fid, now):
-    """池主只登记本人子目录，不授予自己额外 ACL。"""
+    """只接受供给端体检过的本人目录。退休的绑定不能凭同名或同目录复活。"""
+    from . import sharing
     owner = colab_pool_owner(pid)
-    if not isinstance(fid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", fid):
+    row = sharing._one(conn, "pool_id=? AND user=?", (pid, owner))
+    try:
+        link = DP.web_link(fid)
+    except ColabPoolError:
         return
-    if conn.execute("SELECT 1 FROM colab_drive_shares WHERE pool_id=? AND user=?", (pid, owner)).fetchone():
-        return
-    conn.execute("""INSERT INTO colab_drive_shares(pool_id,user,binding_id,state,updated_at,folder_id,web_view_link)
-                    VALUES(?,?,?,'shared',?,?,?)""", (pid, owner, secrets.token_hex(16), now, fid, DP.web_link(fid)))
+    if row:
+        if not row["retired"]:
+            return
+        if row["state"] != "revoked" or row["retired"] != 1:
+            return
+        if row["folder_id"] == fid or conn.execute(
+                "SELECT 1 FROM colab_retired_owner_dirs WHERE pool_id=? AND folder_id=?", (pid, fid)).fetchone():
+            if row["error_code"] != "binding_conflict":
+                row.update(error_code="binding_conflict")
+                sharing._save(conn, row, now)
+            return
+        if row["folder_id"]:
+            conn.execute("INSERT OR IGNORE INTO colab_retired_owner_dirs VALUES(?,?)", (pid, row["folder_id"]))
+        conn.execute("DELETE FROM colab_drive_shares WHERE pool_id=? AND user=?", (pid, owner))
+    conn.execute("""INSERT INTO colab_drive_shares(pool_id,user,binding_id,generation,state,updated_at,folder_id,web_view_link)
+                    VALUES(?,?,?,?,'shared',?,?,?)""",
+                 (pid, owner, secrets.token_hex(16), row["generation"] + 1 if row else 1, now, fid, link))
     DB.colab_bump_gen(conn)
 
 

@@ -1211,14 +1211,15 @@ def _drive_hints(cmd):
         return {}
     tail = cmd[len(WP.job_body(cmd)):].lstrip()
     out = {}
-    for token in re.split(r"[,\s]+", tail[1:] if tail.startswith("#") else ""):
+    # 只有下一项键值提示才能结束目录，不能把含空格或逗号的路径静默截短。
+    for token in re.split(r"(?:\s*,\s*|\s+)(?=[\w-]+=)", tail[1:].strip() if tail.startswith("#") else ""):
         key, sep, value = token.partition("=")
         if key not in ("drive", "pull") or not sep:
             continue
         if key in out or key == "pull" and value != "none":
             raise ColabPoolError(400, "同步提示重复或不合法，请使用 drive=相对子目录、drive=none 或 pull=none")
         try:
-            out[key] = DS.strict_relative(value)
+            out[key] = "none" if value == "none" else DS.managed_input_dir(value)
         except DS.DriveSyncError as exc:
             raise ColabPoolError(400, str(exc)) from None
     return out

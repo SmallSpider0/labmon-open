@@ -160,7 +160,7 @@ def _load_queue_rows_in_conn(conn: sqlite3.Connection, queue_id: int) -> list[di
         "SELECT j.job_id, j.name, j.line, j.cmd, j.pos, j.status, j.requeue_on_stop, j.submitted_by, "
         "j.current_attempt_id, j.last_host, j.rc, j.start_ts, j.end_ts, j.est_min, j.gpu_n, "
         "j.hints_json, j.log_tail, j.last_line, j.log_mtime, j.artifact_dir, j.updated_at, a.instance_id, a.meta_json, "
-        "(SELECT a2.meta_json FROM colab_attempts a2 WHERE a2.job_id = j.job_id ORDER BY a2.start_ts DESC, a2.rowid DESC LIMIT 1) "
+        "(SELECT a2.meta_json FROM colab_attempts a2 WHERE a2.job_id = j.job_id AND a2.pool_id = j.pool_id ORDER BY a2.start_ts DESC, a2.rowid DESC LIMIT 1) "
         "FROM colab_jobs j LEFT JOIN colab_attempts a ON j.current_attempt_id = a.attempt_id "
         "WHERE j.queue_id = ? ORDER BY j.pos ASC, j.job_id ASC",
         (queue_id,),
@@ -635,7 +635,7 @@ def queue_move(
     snap: dict[str, Any] | None = None,
     t: float | None = None,
 ) -> dict[str, Any]:
-    """Colab 池内原子重排或同 SQLite 后端跨队列挪行（跨池挪行同步重绑提交者与清旧展示缓存，P1-02/P1-15/P2-07）。"""
+    """Colab 池内原子重排或同 SQLite 后端跨队列挪行（跨池只允许本人移动，保留原提交者）。"""
     from .. import queuectl as QCTL
 
     ensure_migrated()
@@ -675,6 +675,8 @@ def queue_move(
             if missing:
                 raise ColabPoolError(404, f"源队列 {src_nj} 找不到任务：{'、'.join(missing[:5])}")
             moving = [s_by[n] for n in clean_names]
+            if src_pid != dst_pid and (not _actor_name(who) or any(r["submitted_by"].lower() != actor.lower() for r in moving)):
+                raise ColabPoolError(403, "跨池只能移动本人提交的任务，请由原提交者操作")
             bad_st = [r["name"] for r in moving if r["status"] != "queued"]
             if bad_st:
                 raise ColabPoolError(409, f"仅待跑（queued）任务可移动/重排，以下任务状态不符：{'、'.join(bad_st)}")
@@ -730,14 +732,14 @@ def queue_move(
                 _queue_hints(conn, dqid, moving, reparse=True)
                 blocked = _target_blocks(conn, dst_pid, moving)
                 for r in moving:
-                    # 跨池挪行同步重绑提交者为当前合法成员并清空旧池展示缓存，历史 colab_attempts 留原池
+                    # 跨池只清空旧池展示缓存，历史 colab_attempts 留原池
                     if src_pid != dst_pid:
                         conn.execute(
-                            "UPDATE colab_jobs SET queue_id = ?, pool_id = ?, submitted_by = ?, "
+                            "UPDATE colab_jobs SET queue_id = ?, pool_id = ?, "
                             "current_attempt_id = NULL, last_host = NULL, rc = NULL, start_ts = NULL, end_ts = NULL, "
                             "log_tail = NULL, last_line = NULL, log_mtime = NULL, artifact_dir = NULL, updated_at = ? "
                             "WHERE job_id = ?",
-                            (dqid, dst_pid, actor, now, r["job_id"]),
+                            (dqid, dst_pid, now, r["job_id"]),
                         )
                     else:
                         conn.execute(
@@ -751,6 +753,8 @@ def queue_move(
                 DB.colab_bump_gen(conn)
 
     msg = f"{actor} 将 {len(clean_names)} 条任务从 {src_pid}:{src_nj} 移至 {dst_pid}:{dst_nj}"
+    if src_pid != dst_pid:
+        msg += "。请在目标池单独准备源码和输入，历史断点不跨池迁移"
     log_events([{
         "kind": "queue_edit", "host": dst_pid, "project": project,
         "action": "move", "actor": actor, "queue": f"{dqroot}/{dst_nj}",

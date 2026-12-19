@@ -35,7 +35,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 **先查已有项目。** 在看板核对同课题项目，确认不了就问用户。已有则用 `--project <已有id>` 在原项目追加任务，跳过下方新项目登记；不要按实验重复建项目或到处复制 `monitor.toml`。
 
-**第 0 步：一次问清。** 先跑 `labmon host list`，固定主机与共有池再用 `labmon project init <算力>` 查看个人项目目录和公共资源，在**一条消息**里向用户确认（若当前客户端提供可点击选择题工具，如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`，直接调用该工具弹出选项让用户点选并将推荐项放第一位，避免只发大段纯文本问题列表；无此类 GUI 工具如纯终端 Gemini CLI 时，再退回简短编号文字提问）：
+**第 0 步：一次问清。** 先跑 `labmon host list`。托管 Colab 池跳过 `project init` 和 SSH 接入，按 [colab.md](colab.md) 准备输入。固定主机与共有池用 `labmon project init <算力>` 查看个人项目目录和公共资源。在**一条消息**里向用户确认（若当前客户端提供可点击选择题工具，如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`，直接调用该工具弹出选项让用户点选并将推荐项放第一位，避免只发大段纯文本问题列表；无此类 GUI 工具如纯终端 Gemini CLI 时，再退回简短编号文字提问）：
 1. 看板标题与 id（推荐标题为课题名，id 为小写短名）；
 2. 用哪些算力（参考 `labmon host list` 单表，借卡与否由用户定）；
 3. 截止与里程碑（换算北京时间 = AoE + 20h）；
@@ -74,7 +74,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 1. **看可用算力**：运行 `labmon host list [--project <id>]`（兼容 `labmon hosts`，4 列单表 `算力 | 状态 | 卡 | 标签`，底部自动附带可用 Colab 池摘要；专查全部 Colab 池用 `labmon colab pools [--json]`）。项目配了「可用算力」时该范围是硬约束；收到 `page:compute:` 后重跑核对。**SCM 常驻机**的「租期到」是周期续租时间（重启容器、保留共享盘、重置本地盘，并非永久收回），用 `needs=` 恢复本地依赖、checkpoint 存共享盘。
 2. **写清单与脚本**（详见 [lists.md](lists.md)）：
-   - 先查 `labmon host list --json` 的 `project_root`（本人项目父目录）和 `public_root`（公共资源根）。任务用 `$LABMON_PROJ` 访问项目，公共资源用 `$LABMON_PUBLIC`。仅需跨机共享时检查 `$LABMON_SHARED` 和目标机挂载。独立机上它为空，Colab 只认显式挂载。
+   - 先查 `labmon host list --json` 的 `project_root`（本人项目父目录）和 `public_root`（公共资源根）。任务用只读变量 `$LABMON_PROJ` 访问项目，公共资源用 `$LABMON_PUBLIC`。仅需跨机共享时检查 `$LABMON_SHARED` 和目标机挂载。独立机和托管 Colab 池的 `$LABMON_SHARED` 默认空，手工 Agent 只认经核验的 `--drive-root`。不要硬编码绝对路径。
    - **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时，凡依赖本地盘文件或 `$LABMON_CACHE` 必写 `needs=<本地><主副本>` 或命令开头 `[ -f 路径 ] || 重新生成`；强绑单机独有本地文件则挂单机清单。
    - **防共享盘 IO 抖动与防撑爆**：开源预训练底座模型与公共数据集优先复用公共 `weights/`/`datasets/`（禁默认重复下进个人项目目录）；高频随机读写、数据预热及大中间权重（单次 > 5–10 GiB 或批量 sweep 预计 > 30 GiB 的训完即评 checkpoint）落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），开跑批量 sweep 前估算总落盘不超过共享盘剩余 15%，最终指标与极少数代表性权重落共享盘；收到 `disk:`/`disk_person:`/`bigwrite:` 告警按 [alerts.md](alerts.md) 立即止损处置，严禁无视继续写满。
    - **并发与依赖**：单条多卡任务（`gpus=N`）只在同一台物理机运行，不跨机拼卡。同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，主动上报临时实例可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。

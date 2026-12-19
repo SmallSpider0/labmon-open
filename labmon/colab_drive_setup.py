@@ -33,6 +33,19 @@ def config_path(pid):
     return default_host_token_path(pid).with_suffix(".json")
 
 
+def scan_binding(root):
+    """手工 sync 只有根名。仅在本机池配置唯一匹配时交给配额入口复核身份和目录。"""
+    from .colab_pool.model import is_colab_pool_id
+    matches = []
+    for path in config_path("").parent.glob("*.json"):
+        cfg = load_json(path, {})
+        if (isinstance(cfg, dict) and cfg.get("schema") == 2 and cfg.get("backend") == "drive_oauth"
+                and is_colab_pool_id(cfg.get("pool_id")) and path == config_path(cfg["pool_id"])
+                and cfg.get("pool_root") == root):
+            matches.append(cfg)
+    return matches[0] if len(matches) == 1 else None
+
+
 def classify(exc):
     if isinstance(exc, DO.DriveOAuthError):
         if exc.code in _HINT:
@@ -120,7 +133,7 @@ class DriveSetup:
             folder = client.root_id
             bound = cfg.get("users_id", "")
             segments = DS.strip_remote_prefix(root)
-            if not segments:
+            if not DS.scan_pool_root("/".join(segments), bound=True):
                 _fail("binding_conflict")
             for segment in segments:
                 folder = client.strict_folder(folder, segment, create=not bound)

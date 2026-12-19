@@ -2461,6 +2461,8 @@ class EphemeralAgent(LabmonAgent):
         self._initial_gpus: List[Dict[str, Any]] = []
         self.cu_rate = cu_rate
         self.drive_root = _expand(drive_root) if drive_root else None
+        if drive_root is not None:
+            self._check_drive_mount()
         self.artifact_dir = artifact_dir
         cdir = (ckpt_dir or os.environ.get("LABMON_CKPT_DIR") or "").strip()
         self.ckpt_dir: Optional[str] = _expand(cdir) if cdir else None
@@ -2642,8 +2644,12 @@ class EphemeralAgent(LabmonAgent):
         env["LABMON_NO_KA"] = "1"
         env["LABMON_RESTRICT_PROJECTS"] = "1"
         env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
+        env.pop("LABMON_SHARED_MOUNTS", None)
         if self.drive_root:
+            self._check_drive_mount()
             env["LABMON_SHARED_ROOT"] = self.drive_root
+        else:
+            env.pop("LABMON_SHARED_ROOT", None)
         public = env.get("LABMON_PUBLIC_ROOT") or os.environ.get("LABMON_PUBLIC_ROOT") or self.drive_root
         if public:
             env["LABMON_PUBLIC_ROOT"] = _expand(public)
@@ -3823,6 +3829,12 @@ class EphemeralAgent(LabmonAgent):
             except (OSError, ValueError):
                 pass
 
+    def _check_drive_mount(self):
+        wp = _load_worker_pure(self.worker_home, require="check_drive_mount")
+        if wp is None or not self.drive_root:
+            raise RuntimeError("无法核验 --drive-root，请指定已挂载的目录并使用完整的 worker 包")
+        wp.check_drive_mount(self.drive_root)
+
     def _prepare_initial_queue(self) -> Tuple[str, str]:
         """解析初始 --jobs 清单，保证 QUEUE_STATE 与队列锁落容器本地盘，绝不依赖 Drive FUSE 锁。"""
         assert self.jobs_file
@@ -4511,7 +4523,7 @@ def build_ephemeral_parser(ap: Optional[argparse.ArgumentParser] = None) -> argp
     p.add_argument("--started-at", type=float, default=None, help="实例启动 Unix 时间戳（缺省自动取当前时刻）")
     p.add_argument("--accel", default=None, help="硬件规格标签（如 T4 / L4 / A100，缺省自动探测）")
     p.add_argument("--cu-rate", type=float, default=None, help="可选估算 CU/hr 消耗速率")
-    p.add_argument("--drive-root", default=None, help="可选 Google Drive 根目录（仅只读 statvfs 上报余量）")
+    p.add_argument("--drive-root", default=None, help="Google Drive 目录，须已真实挂载，用于采集容量和设置任务共享根 $LABMON_SHARED")
     p.add_argument("--artifact-dir", default=None, help="可选产物落盘目录（用于 S8 落盘位置与失联恢复提示）")
     p.add_argument("--ckpt-dir", default=None, help="断点目录")
     p.add_argument("--sync-wait", type=float, default=60.0, help="收尾等待同步秒数")

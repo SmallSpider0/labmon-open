@@ -866,28 +866,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if os.path.exists(rcf):
                 os.remove(rcf)
             job = dict(job, attempt=att) if att else job
-            sd, cd = _Q.scratch_dir(q["project"], job["name"]), _Q.cache_dir(q["project"])
-            # 受管同卡任务仅共享执行目录。登记、退出证据、日志和临时文件始终归属本次尝试。
-            cwd = q["root"]
-            queue_env = self.qenv(q) if att_id and "env" in q else {}
-            if queue_env.get("LABMON_COLAB_POOL") and queue_env.get("LABMON_WORK_DIR"):
-                cwd = queue_env["LABMON_WORK_DIR"]
-                sd = os.path.join(q["root"], ".scratch")
-                cd = os.path.join(cwd, ".cache")
-            env = dict(os.environ, PYTHONUNBUFFERED="1", QUEUE_ROOT=q["root"], LABMON_SCRATCH=sd, LABMON_CACHE=cd)
+            dirs = _Q.task_dirs(q, job["name"], self.shared_root(), self.public_root())
+            sd, cd = dirs.scratch_dir, dirs.cache_dir
             mq = getattr(self, "_mem_quota_gb", None)
             if mq is None:
                 mq = getattr(self, "mem_quota_gb", None)
             hw = _M.hw_env_info(gpus if job["ngpu"] > 0 else (), self.info, mem_quota_gb=mq)
-            _P.apply_task_env(
-                env,
-                cwd,
-                self.shared_root(), public_root=self.public_root(),
-                case_insensitive=_OS.is_windows(),
+            env, managed_keys = _Q.task_environment(
+                q, dirs,
                 gpu_type=hw["gpu_type"],
                 vram_gib=hw["vram_gib"],
                 ram_gib=hw["ram_gib"],
             )
+            env["PYTHONUNBUFFERED"] = "1"
             env.pop("PYTHONPATH", None)
             _M.accel_env(env, gpus if job["ngpu"] > 0 else ())
             ng_run = len(gpus) if job["ngpu"] > 0 else 0
@@ -900,7 +891,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 args, job_env, use_nice_cmd = _OS.build_job_command(
                     job["name"], job["cmd"], q["env"], rcf,
                     env=env, guest_adj=_C.GUEST_ADJ if self.guest() else None, nice_inc=nice_inc,
-                    cleanup=tmp_scripts,
+                    cleanup=tmp_scripts, managed_env=managed_keys,
                 )
             except OSError as e:
                 _OS.cleanup_job_files(tmp_scripts)
@@ -944,7 +935,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                 marker.write(att_id)
                         try:
                             pr = subprocess.Popen(args,
-                                                  cwd=cwd, env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                                  cwd=dirs.execution_cwd, env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                                   **popen_kw)
                         except OSError as e:
                             if intent:
@@ -1318,8 +1309,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 done_ok = True                    # “完成”事件、写主副本、清单格临时（done_after）在结果提交之后：共享清单的锁内核对身份通过才做
             elif not state_ok and not gs and not j.get("void") and not sq and not oom:
                 # 状态目录已被删除（孤儿接管或运行中途被删）：写不了 .rc 无法得知退出码，不重建已删目录、不误记失败，正常释放记账并记录结束（#310）
-                shutil.rmtree(_Q.scratch_dir(j["project"], name), ignore_errors=True)
-                (self.wdisk if self.local_home() and self.wdisk else self.ldisk).hint(os.path.dirname(_Q.scratch_dir(j["project"], name)))
+                self._clear_scratch(j)
                 self.event("end", "结束 %s（状态目录已删除，退出码未知，%d 分钟）" % (name, int(mins)), name=name, project=j["project"])
             else:
                 failed = True
@@ -1430,7 +1420,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """清单任务跑成功、结果已提交（整条清单写下 .done；共享清单在清单锁内核对行身份写下）之后：needs= 的本地文件写成共享盘主副本（publish），
         清掉这一格的本地盘临时。被隔离作废的一格不做：旧 attempt 的输出不当主副本（#581）。"""
         self.publish(j)
-        sd = _Q.scratch_dir(j["project"], j["name"])
+        self._clear_scratch(j)
+
+    def _clear_scratch(self, j):
+        sd = _Q.task_dirs(j["q"], j["name"], "").scratch_dir
         shutil.rmtree(sd, ignore_errors=True)   # 失败的留着查
         (self.wdisk if self.local_home() and self.wdisk else self.ldisk).hint(os.path.dirname(sd))      # 本地盘上这个项目的单格临时少了一份
 

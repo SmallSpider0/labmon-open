@@ -62,8 +62,21 @@ INSTANCE_ENV_KEY = "LABMON_INSTANCE_ID"
 ATTEMPT_ENV_KEY = "LABMON_ATTEMPT_ID"
 MANAGED_TOP_DIRS = ("_colab_results", "_checkpoints", "checkpoints", "runs", GENERATIONS_DIR)
 
-SHARED_ASSET_CATEGORIES = ("datasets", "weights", "envs")
-_SHARED_ASSET_SET = frozenset(SHARED_ASSET_CATEGORIES)
+# 同步权限与用量展示独立，成员只看本池统计，未公开的分类只合计大小。
+SHARED_ASSET_CATEGORIES = {
+    "datasets": dict(sync=True, personal=True, pool=True, detail=True, member=True),
+    "weights": dict(sync=True, personal=True, pool=True, detail=False, member=False),
+    "envs": dict(sync=True, personal=True, pool=True, detail=False, member=False),
+    "cache": dict(sync=False, personal=True, pool=True, detail=True, member=True),
+    "tmp-transfer": dict(sync=False, personal=True, pool=False, detail=False, member=False),
+}
+
+
+def asset_categories(attr):
+    return tuple(k for k, flags in SHARED_ASSET_CATEGORIES.items() if flags[attr])
+
+
+SYNC_ASSETS = asset_categories("sync")
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _REMOTE_PREFIX_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}:")
 _TOKEN_GEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -162,12 +175,28 @@ def strip_remote_prefix(remote_spec: str) -> List[str]:
     return rel.split("/") if rel else []
 
 
+def scan_pool_root(root: str, *, bound=False) -> str:
+    """已核验的绑定可使用自定义根。个人统计子树不能与池根重叠。"""
+    if root in ("labmon", "labmon_pool"):
+        return root
+    if root.startswith("labmon/"):
+        return "" if root.split("/")[1] in (*asset_categories("personal"), "projects") else root
+    return root if bound else ""
+
+
 def strict_relative(value: str) -> str:
     """个人根以下的原始路径必须已规范，禁止先折叠再校验。"""
     if (not value or value.strip() != value or re.search(r"[:\\\x00-\x1f\x7f]", value)
             or any(x in ("", ".", "..") for x in value.split("/"))):
         raise DriveSyncError("请指定本人目录内的相对子目录", kind="fence")
     return sanitize_rel_path(value, allow_remote_prefix=False)
+
+
+def managed_input_dir(value: str) -> str:
+    """上传目标必须能原样用作清单的一项 drive=，none 仅作关闭开关。"""
+    if value == "none" or re.search(r"[\s,]", value):
+        raise DriveSyncError("托管输入目录不能含空白、逗号或使用保留字 none", kind="fence")
+    return strict_relative(value)
 
 
 def remote_ckpt_dir(dest: str, job_id: int) -> str:
@@ -212,7 +241,7 @@ def enforce_user_fence(
     sub = segs[len(root_segs):]
     if len(sub) >= 2 and sub[0] == "users" and sub[1] == u:
         return segs
-    if len(sub) >= 2 and sub[0] == "shared" and sub[1] in _SHARED_ASSET_SET:
+    if len(sub) >= 2 and sub[0] == "shared" and sub[1] in SYNC_ASSETS:
         if not write or allow_shared_write:
             return segs
         raise DriveSyncError(

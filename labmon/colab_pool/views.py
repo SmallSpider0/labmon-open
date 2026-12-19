@@ -2290,7 +2290,11 @@ def attach_my_drive(pools, who, *, links=True):
     for p in pools:
         if not p["is_owner"] or p["pool_id"] in found:
             info = p.get("host_summary", p)["provider_info"]
-            p["my_drive"] = _share_view(found.get(p["pool_id"]), info, links=links)
+            view = _share_view(found.get(p["pool_id"]), info, links=links)
+            if p["is_owner"] and view["error_code"] == "binding_conflict":
+                view.update(state="revoked", message="旧账号目录已隔离。请备份并移走旧绑定配置，选用新池根运行 "
+                            f"labmon colab drive-setup --pool {p['pool_id']} --pool-root <新池根>")
+            p["my_drive"] = view
 
 
 def member_management(pool_id, *, who):

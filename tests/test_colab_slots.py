@@ -2534,8 +2534,14 @@ class AgentSlots(LargeTest):
         self.worker.cpus_for = lambda *_: 1
         self.worker._pick_cpu_affinity = lambda *_: (None, None)
         self.worker.info = {}
-        cmd = 'test "$PWD" = "$LABMON_WORK_DIR" && echo "task-$LABMON_ATTEMPT_ID"'
+        from labmon.colab_pool import drive_plan
+        payload = dict(line="same|echo ok", cmd='test "$PWD" = "$LABMON_PROJ/atlas" && '
+                       'test "$LABMON_PROJ" = "$LABMON_WORK_DIR" && test "$LABMON_CACHE" = "$LABMON_PROJ/.cache" && '
+                       'test "$LABMON_SCRATCH" = "$QUEUE_ROOT/.scratch" && echo "task-$LABMON_ATTEMPT_ID"')
+        drive_plan.materialize(payload, "atlas")
+        cmd = payload["cmd"]
         path = self.launch_task("a", 1, cmd=cmd)
+        (path / "atlas").mkdir()
         second = cmd + ' && for i in {1..200}; do [ -f done-a ] && exit 7; sleep 0.02; done'
         self.assertEqual(path, self.launch_task("b", 2, append=True, cmd=second))
         qa, pa = self.run_task("a", cmd)
@@ -2546,7 +2552,7 @@ class AgentSlots(LargeTest):
         self.stop_slot("a", 3)
         self.assertTrue(path.is_dir())
         self.assertIsNone(pb.poll())
-        (path/"done-a").touch()
+        (path/"atlas/done-a").touch()
         self.check_exit("b", qb, pb, 7)
         with patch.object(self.ag, "_op_override") as override:
             self.stop_slot("b", 4)
@@ -2555,6 +2561,7 @@ class AgentSlots(LargeTest):
         pause = dict(kind="pause", target="other", by="admin")
         write_atomic(self.hdir/"overrides.json", json.dumps([dict(kind="drain", until=None), pause]))
         self.common["lease_id"] = "next"
+        cmd = 'test "$PWD" = "$LABMON_WORK_DIR" && echo "task-$LABMON_ATTEMPT_ID"'
         self.launch_task("c", 5, cmd=cmd)
         qc, pc = self.run_task("c", cmd)
         self.assertEqual([o for o in self.worker.ovr if o["kind"] != "deadline"], [pause])

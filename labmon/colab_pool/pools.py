@@ -275,7 +275,7 @@ def _drive_view(state, summary, owner, viewer, members, folder_id=None):
     if viewer.lower() != owner.lower():
         verified = folder_id and folder_id == mine.get("folder_id")
         storage["projects"] = CD.drive_dirs(storage["projects"]) if verified else []
-        storage["shared_dirs"] = CD.drive_dirs(storage["shared_dirs"], public=True)
+        storage["shared_dirs"] = CD.drive_dirs(storage["shared_dirs"], public=True, member=True)
         if summary.get("truncated"):
             storage["truncated"] = True
         return {"at": summary.get("at")}, storage

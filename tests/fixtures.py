@@ -773,7 +773,7 @@ def fake_drive_mount(path: Path | str, *, mounted: bool, dev_id: int = 200, root
     import stat
     from unittest import mock
 
-    target = os.path.normcase(os.path.abspath(str(path)))
+    target = os.path.normcase(os.path.realpath(str(path)))
     root_norm = os.path.normcase(os.path.abspath("/"))
     ancestors: set[str] = set()
     cur = target

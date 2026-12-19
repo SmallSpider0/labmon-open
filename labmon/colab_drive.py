@@ -472,9 +472,9 @@ def pool_shared_path(pool_root: str, category: str, *rest: str) -> str:
     if not root:
         raise CDS.DriveSyncError("pool_root 不能为空", kind="fence")
     cat = (category or "").strip()
-    if cat not in CDS.SHARED_ASSET_CATEGORIES:
+    if cat not in CDS.SYNC_ASSETS:
         raise CDS.DriveSyncError(
-            f"共享资产目录仅支持 {'/'.join(CDS.SHARED_ASSET_CATEGORIES)}，收到：{category!r}",
+            f"共享资产目录仅支持 {'/'.join(CDS.SYNC_ASSETS)}，收到：{category!r}",
             kind="fence",
         )
     parts = [root, "shared", cat]
@@ -541,8 +541,17 @@ def apply_pool_membership(
     return out
 
 
-DRIVE_PUBLIC_DIRS = ("cache", "datasets")
+DRIVE_PUBLIC_DIRS = CDS.asset_categories("detail")
+POOL_ASSETS = CDS.asset_categories("pool")
 SUBDIR_LIMIT = 20
+
+
+def count_shared_dir(group, category, tail, size, is_dir):
+    """不展示的分类合为一行，禁止透传其子目录名。"""
+    if category in DRIVE_PUBLIC_DIRS:
+        count_drive_dir(group, category, tail, size, is_dir)
+    elif not is_dir:
+        count_drive_dir(group, "其他", (), size, False)
 
 
 def count_drive_dir(group, name, tail, size, is_dir):
@@ -571,7 +580,7 @@ def _rank_subdirs(ordered, keep=None):
     return top
 
 
-def drive_dirs(rows, *, public=False, rank=True):
+def drive_dirs(rows, *, public=False, rank=True, member=False):
     """采集与读写快照共用的目录白名单、排序及长尾合并。"""
     def count(value):
         return value if type(value) is int and 0 <= value < 2**63 else 0
@@ -582,14 +591,15 @@ def drive_dirs(rows, *, public=False, rank=True):
     def order(row):
         return -row["bytes"], row["name"]
 
+    visible = CDS.asset_categories("member") if member else DRIVE_PUBLIC_DIRS
     result = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         name = row.get("name")
-        if not isinstance(name, str) or (name != "其他" and not CDS._IDENT_RE.fullmatch(name)) or (public and name not in DRIVE_PUBLIC_DIRS):
+        if not isinstance(name, str) or (name != "其他" and not CDS._IDENT_RE.fullmatch(name)) or (public and name not in (*visible, "其他")):
             continue
-        children = row.get("subdirs")
+        children = [] if public and name == "其他" else row.get("subdirs")
         if isinstance(children, dict):
             children = list(children.values())
         parts = {}
@@ -605,7 +615,7 @@ def drive_dirs(rows, *, public=False, rank=True):
         ordered = sorted(parts.values(), key=lambda part: (part["name"] == "其他", order(part)))
         top = _rank_subdirs(ordered) if rank else ordered
         result.append(dict(name=name, subdirs=top, **clean(row)))
-    return sorted(result, key=order)[:POOL_PROJECTS_PER_USER_MAX]
+    return sorted(result, key=lambda r: (r["name"] == "其他", order(r)))[:POOL_PROJECTS_PER_USER_MAX]
 
 
 def merge_dirs(personal, pooled):
@@ -683,7 +693,7 @@ def aggregate_pool_drive_usage(
     if members is not None:
         member_set = {CDS.validate_ident(m, "成员用户名") for m in members if str(m or "").strip()}
 
-    shared_by_cat: Dict[str, int] = {k: 0 for k in CDS.SHARED_ASSET_CATEGORIES}
+    shared_by_cat: Dict[str, int] = {k: 0 for k in POOL_ASSETS}
     shared_by_cat["other"] = 0
     by_user_bytes: Dict[str, int] = {}
     by_user_projs: Dict[str, dict] = {}
@@ -714,9 +724,8 @@ def aggregate_pool_drive_usage(
         depth = len(sub) - int(not is_dir)
         if sub[0] == "shared" and depth >= 2:
             cat = sub[1]
-            if cat in DRIVE_PUBLIC_DIRS:
-                count_drive_dir(public, cat, sub[2:], sz, is_dir)
-            if cat not in CDS.SHARED_ASSET_CATEGORIES and cat not in DRIVE_PUBLIC_DIRS:
+            count_shared_dir(public, cat, sub[2:], sz, is_dir)
+            if cat not in POOL_ASSETS:
                 cat = "other"
             shared_by_cat[cat] = shared_by_cat.get(cat, 0) + sz
         elif sub[0] == "users" and depth >= 2 and CDS._IDENT_RE.fullmatch(sub[1]):
@@ -1581,7 +1590,7 @@ def _personal_command(a, provider, opener):
         project = CDS.validate_ident(a.project, "项目名")
         with tempfile.TemporaryDirectory() as tmp:
             if a.action == "push":
-                rel = CDS.strict_relative(a.drive if a.drive is not None else "projects/" + project)
+                rel = CDS.managed_input_dir(a.drive if a.drive is not None else "projects/" + project)
                 payload.update(relative_dir=rel, package=str(_package_input(a.source, Path(tmp))))
                 action = "push_input"
             else:
@@ -1598,8 +1607,13 @@ def _personal_command(a, provider, opener):
                                generation=result["generation"], folder_id=result["folder_id"], run_id=result["run_id"])
                 action = "pull"
             out = run_local_drive_action(action, payload, auth_provider=provider, opener=opener)
-            print(json.dumps(out, ensure_ascii=False) if a.json else
-                  ("已直传本人项目源码" if a.action == "push" else "已取回本次产物与完整日志"))
+            if a.action == "push":
+                hint = "drive=" + payload["relative_dir"]
+                notice = "同卡同项目可能复用已有输入，需更新时请等旧工作区释放"
+                print(json.dumps(dict(out, queue_hint=hint, notice=notice), ensure_ascii=False) if a.json else
+                      f"已直传本人项目源码。清单参数 {hint}。{notice}")
+            else:
+                print(json.dumps(out, ensure_ascii=False) if a.json else "已取回本次产物与完整日志")
             return 0
     except (OSError, DriveAuthError, CDS.DriveSyncError, client.Failed, client.Unreachable) as exc:
         print(provider.redact(str(exc)), file=sys.stderr)

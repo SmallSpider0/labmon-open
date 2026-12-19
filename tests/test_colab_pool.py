@@ -396,6 +396,44 @@ class ColabPoolZeroVmQueueAndProjectionTest(MediumTest):
     def setUp(self) -> None:
         _seed_accounts_and_projects(self)
 
+    def test_move_preserves_submitter_and_requires_both_memberships(self):
+        src, dst = "colab:orion", "colab:nova"
+        for name in ("orion", "luna", "nova"):
+            fixtures.add_account(name, "user", t=T0)
+        PJ.put_config("atlas", 'id = "atlas"\ntitle = "星图"\n', owner="orion")
+        for user, pid in (("orion", src), ("nova", dst)):
+            CLP.ensure_pool(user)
+            QCTL.new_queue(_ident(user), "atlas", pid, "jobs.txt")
+        join_colab_pool(src, "luna", who="orion")
+        join_colab_pool(dst, "orion", who="nova")
+        for user in ("orion", "luna"):
+            QCTL.add_jobs(_ident(user), "atlas", src, "jobs.txt", [user + " | echo ok"])
+
+        def move(user, names):
+            return QCTL.move_jobs(_ident(user), "atlas", src, "jobs.txt", dst, "jobs.txt", names, snap={})
+
+        for user, names in (("orion", ["orion", "luna"]), ("luna", ["luna"])):
+            with self.assertRaises(QCTL.QueueError) as caught:
+                move(user, names)
+            self.assertEqual(caught.exception.code, 403)
+        join_colab_pool(dst, "luna", who="nova")
+        CLP.record_attempt_start(src, "atlas", "jobs.txt", "luna", host_id="orion", attempt_id="past")
+        with DB.colab_write_tx("模拟停单后重排") as conn:
+            conn.execute("UPDATE colab_jobs SET status='stopping', requeue_on_stop=1 WHERE current_attempt_id='past'")
+            conn.execute("UPDATE colab_attempts SET meta_json=? WHERE attempt_id='past'",
+                         ('{"stop_op_id":"stop","kill_stage":"accepted"}',))
+        CLP.record_attempt_finish("past", status="killed")
+        rows = CLP.queue_ls(_ident("luna"), "atlas", pool_id=src)[0]["rows"]
+        self.assertEqual(rows[1]["stop_op_id"], "stop")
+        result = move("luna", ["luna"])
+        moved = CLP.queue_ls(_ident("luna"), "atlas", pool_id=dst)[0]["rows"][0]
+        self.assertNotIn("stop_op_id", moved)
+        self.assertIn("单独准备源码", result["out"])
+        self.assertIn("历史断点", result["out"])
+        with DB.colab_read_conn() as conn:
+            self.assertEqual(dict(conn.execute("SELECT submitted_by,pool_id FROM colab_jobs WHERE project='atlas'")),
+                             {"orion": src, "luna": dst})
+
     def test_zero_vm_queue_full_operations(self) -> None:
         alice = _ident("alice")
         self.assertTrue(CF.is_entry("colab:alice"))
