@@ -2419,6 +2419,38 @@ def public_resources(d: dict, snap: dict, now: float) -> list[dict]:
     return resources
 
 
+def attach_offline_storage(snap: dict, now: float | None = None) -> dict:
+    """仅在静态离线导出时为 snap['disk'] 浅拷贝补入 tree 与 public_resources，不修改原 snap（避免膨胀在线 snapshot.json / API）。
+    尊重 d['full']；未显式声明时仅在含管理员字段（owners_set 或 names）时视作完整视图，用户裁剪视图默认 full=False（不含 misc/labmon）。"""
+    d = snap.get("disk")
+    if not isinstance(d, dict) or ("tree" in d and "public_resources" in d):
+        return snap
+    if not d.get("owners") and not d.get("df"):
+        return snap
+    ts = util.now() if now is None else now
+    dom_id = d.get("domain_id") or LEGACY_DOMAIN
+    full = bool(d["full"]) if "full" in d else ("owners_set" in d or "names" in d)
+    owners = d.get("owners") or []
+    if not full:
+        owners = [dict(o, mine=not o.get("public")) if isinstance(o, dict) and "mine" not in o else o for o in owners]
+    wh = _worker_home_dirs(d.get("root"), snap.get("hosts"), domain_id=dom_id,
+                           snap_wh_dirs=d.get("worker_home_dirs"), public_dirs=d.get("public_dirs"))
+    proj = {
+        **d,
+        "domain_id": dom_id,
+        "full": full,
+        "owners": owners,
+        "worker_home_dirs": sorted(wh),
+        "projects_visible": set(d.get("projects_visible") or ()),
+    }
+    out = dict(d)
+    if "tree" not in out:
+        out["tree"] = storage_tree(proj, ts)
+    if "public_resources" not in out:
+        out["public_resources"] = public_resources(proj, snap, ts)
+    return {**snap, "disk": out}
+
+
 def mark_cleanup(who: Ident, body: dict) -> dict:
     """只改标记。过期也保留，撤销由管理员操作。"""
     from . import lease, users as U

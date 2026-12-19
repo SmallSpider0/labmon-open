@@ -395,4 +395,114 @@ module.exports = function registerStorageChecks(ctx) {
     has(refreshed, `data-colab-pub-sub="${rejBtn[2]}"`);
     ok(run(C, "CED.publicDrop === null"), "轮询返回新列表后必须清除 publicDrop 防止永久冻结");
   });
+
+  ta("overview", "R2 后续修复：命名默认域 DH.disk、按域 diskHeat 与带 nodeId 抽屉直达主动拉取", async () => {
+    // 1. 命名默认域 bay：DH.disk 不再硬编码 @shared，人员抽屉摘要/增长档/链接均透传对应域
+    const G = 2 ** 30;
+    const S = clone(OV);
+    S.disk.domain_id = "bay";
+    S.disk.domains = [
+      {domain_id: "bay", kind: "shared", df: {total: 100 * G, free: 4 * G, used: 96 * G, t: NOW}, at: NOW, pending: 0},
+      {domain_id: "ridge", kind: "shared", df: {total: 1000 * G, free: 900 * G, used: 100 * G, t: NOW}, at: NOW, pending: 0},
+      {domain_id: "local:gpu-ext", kind: "local", df: {total: 100 * G, free: 50 * G, used: 50 * G, t: NOW}, at: NOW, pending: 0},
+    ];
+    S.disk.df = {total: 100 * G, free: 4 * G, used: 96 * G, t: NOW};
+    S.disk.alerts = [];
+    const own = S.disk.owners.find(o => o.name === "OWNER");
+    own.d24 = 2 * G; own.d7 = 2 * G;
+    if (own.units?.length) own.units[0].d24 = 2 * G;
+    const ridgeDet = {
+      ...clone(S.disk),
+      domain_id: "ridge",
+      root: "/data/ridge",
+      df: {total: 1000 * G, free: 900 * G, used: 100 * G, t: NOW},
+      alerts: [],
+      owners: [{...clone(own), b: 10 * G, d24: 2 * G, d7: 2 * G, units: [{u: "owner/r", b: 10 * G, d24: 2 * G, d7: 2 * G, cold: 0, n: 5, m: NOW - 60, t: NOW - 60}]}],
+    };
+    delete ridgeDet.tree;
+    delete ridgeDet.public_resources;
+    const {C, flush} = mkDiskCtx(S, {
+      fetch: mkDiskFetch(S, {
+        extra: u => {
+          if (u.includes("fleet/person/")) {
+            return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({name: "OWNER", days: [], servers: [], totals: {}})});
+          }
+          if (u.includes("api/disk/detail.json") && u.includes("domain=ridge")) {
+            return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({disk: ridgeDet})});
+          }
+          return null;
+        },
+      }),
+    });
+    ok(run(C, 'DH.disk("OWNER")') === "#/disk-drw/bay/OWNER", "命名默认域下 DH.disk 应指向 bay 而非 @shared");
+    const pBay = drw(C, "#/people/OWNER");
+    has(pBay, 'data-drw="#/disk-drw/bay/OWNER"');
+    has(pBay, "⇈暴涨</span>", "bay 仅剩 4 GiB 且日增 2 GiB 应标暴涨");
+    has(drw(C, "#/disk-drw/bay/OWNER"), "⇈暴涨</span>", "存储抽屉目录行与头行应按 bay 域 free 标暴涨");
+    has(page(C, "#/people"), "⇈暴涨</span> · 共享盘");
+
+    // 切到剩余空间充裕的 ridge 域：同一日增 2 GiB 不再误报暴涨，人员抽屉链接指向 ridge
+    run(C, 'diskSelectDomain("ridge");');
+    await flush();
+    const pRidge = drw(C, "#/people/OWNER");
+    has(pRidge, 'data-drw="#/disk-drw/ridge/OWNER"');
+    ok(!pRidge.includes("⇈暴涨"), "ridge 剩余 900 GiB，日增 2 GiB 不得误报暴涨");
+    const dRidge = drw(C, "#/disk-drw/ridge/OWNER");
+    ok(!dRidge.includes("⇈暴涨"), "ridge 存储抽屉目录行与头行不得按默认域 free 误报暴涨");
+    const hRidge = page(C, "#/disk");
+    ok(!hRidge.includes("⇈暴涨"), "ridge 按人表不得按默认域 free 误报暴涨");
+
+    // 切到独立机域时，人员抽屉跳转链接回退默认命名域 bay
+    run(C, 'diskSelectDomain("local:gpu-ext");');
+    has(drw(C, "#/people/OWNER"), 'data-drw="#/disk-drw/bay/OWNER"');
+
+    // 2. 带 nodeId 叶子抽屉 URL 直达：无缓存时主动拉取 /api/disk/tree，不静默回退人员全量目录
+    const calls = [];
+    const {C: C2, flush: fl2} = mkDiskCtx(S, {
+      fetch: mkDiskFetch(S, {
+        onCall: u => calls.push(u),
+        extra: u => {
+          if (u.includes("api/disk/tree")) {
+            const qs = new URL(u, "http://127.0.0.1/").searchParams;
+            const dom = qs.get("domain"), nid = qs.get("node_id");
+            if (dom === "ridge" && nid === "leaf_1") {
+              return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({
+                domain_id: "ridge", node: {node_id: "leaf_1", name: "proj-leaf", kind: "project", b: 12 * G, d24: G, d7: 3 * G, cold: 2 * G, n: 42, m: NOW - 120, t: NOW - 60, coverage: "complete"}, children: [], total: 0, offset: 0, remaining_count: 0,
+              })});
+            }
+            if (dom === "local:gpu-ext" && nid === "loc_1") {
+              return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({
+                domain_id: "local:gpu-ext", node: {node_id: "loc_1", name: "proj-local", kind: "project", b: 5 * G, d24: 0, d7: 0, cold: 0, n: 8, m: NOW - 60, t: NOW - 30, coverage: "complete"}, children: [], total: 0, offset: 0, remaining_count: 0,
+              })});
+            }
+            if (dom === "bay" && nid === "missing_1") {
+              return Promise.resolve({ok: false, status: 404, headers: {get: () => null}, json: async () => ({error: "存储项不可见或不存在"})});
+            }
+          }
+          return null;
+        },
+      }),
+    });
+    const loadHtml = drw(C2, "#/disk-drw/ridge/OWNER/leaf_1");
+    has(loadHtml, "节点明细加载中…");
+    ok(!loadHtml.includes("目录明细"), "节点加载中不得静默回退渲染所属人员全部目录");
+    await fl2();
+    ok(calls.some(u => u.includes("api/disk/tree") && u.includes("domain=ridge") && u.includes("node_id=leaf_1")), "应主动请求目标域与 node_id");
+    const hitHtml = drw(C2, "#/disk-drw/ridge/OWNER/leaf_1");
+    has(hitHtml, "proj-leaf");
+    has(hitHtml, "42");
+
+    const locLoad = drw(C2, "#/disk-drw/local%3Agpu-ext/项目/loc_1");
+    has(locLoad, "节点明细加载中…");
+    await fl2();
+    const locHit = drw(C2, "#/disk-drw/local%3Agpu-ext/项目/loc_1");
+    has(locHit, "proj-local");
+
+    drw(C2, "#/disk-drw/bay/OWNER/missing_1");
+    await fl2();
+    const errHtml = drw(C2, "#/disk-drw/bay/OWNER/missing_1");
+    has(errHtml, "节点明细加载失败");
+    has(errHtml, 'data-stg-retry="tree"');
+    ok(!errHtml.includes("目录明细"), "节点 404 错误时不得静默回退渲染所属人员全部目录");
+  });
 };

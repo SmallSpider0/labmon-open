@@ -934,6 +934,56 @@ class StorageTreeTest(_DiskFixture, SmallTest):
         paths = {r["relative_path"] for r in DK.storage_tree(d, 100)["resources"]}
         self.assertEqual(paths, {"datasets/orbit-v1", "weights/halo-7b-v1"})
 
+    def test_attach_offline_storage_privacy_and_immutability(self):
+        now = 1800000000
+        raw_disk = {
+            "domain_id": "bay", "root": "/vol", "df": {"total": 100 * GIB, "used": 10 * GIB, "free": 90 * GIB, "t": now},
+            "public_dirs": ["datasets", "weights", "envs", "labmon"], "owners_set": {}, "names": ["mira"],
+            "owners": [
+                {"name": "mira", "person": True, "dirs": ["mira"], "units": [{"u": "mira/p1", "b": 4 * GIB, "t": now}]},
+                {"name": DK.PUBLIC, "public": True, "dirs": ["datasets", "labmon"],
+                 "units": [{"u": "datasets/orbit-v1", "b": 2 * GIB, "t": now}, {"u": "labmon/hosts", "b": GIB, "t": now}]},
+            ],
+        }
+        snap = {"generated": now, "hosts": [], "disk": raw_disk}
+        full_snap = DK.attach_offline_storage(snap, now=now)
+        self.assertNotIn("tree", raw_disk)
+        self.assertNotIn("public_resources", raw_disk)
+        self.assertTrue(any(c["kind"] == "misc" for c in full_snap["disk"]["tree"]["children"][full_snap["disk"]["tree"]["root"]]))
+        self.assertEqual([r["relative_path"] for r in full_snap["disk"]["public_resources"]], ["datasets/orbit-v1"])
+
+        # 用户裁剪视图（不含 owners_set / names，或显式 full=False）严禁导出 misc / labmon
+        user_disk = {k: v for k, v in raw_disk.items() if k not in ("owners_set", "names")}
+        user_snap = DK.attach_offline_storage({"generated": now, "hosts": [], "disk": user_disk}, now=now)
+        nodes = user_snap["disk"]["tree"]["nodes"].values()
+        self.assertFalse(any(n["kind"] == "misc" or "labmon" in n["name"] for n in nodes))
+        self.assertEqual([r["relative_path"] for r in user_snap["disk"]["public_resources"]], ["datasets/orbit-v1"])
+
+    def test_real_offline_export_includes_tree_and_public_resources(self):
+        from labmon import collect as C
+        now = 1800000000
+        self.hf.write_text('[[hosts]]\nid="oak"\nssh="oak"\n')
+        ix = dict(root="/vol", host="oak", t=now, df=dict(total=100 * GIB, used=10 * GIB, free=90 * GIB, t=now),
+                  units={"/vol/mira/p1": _unit(3, now), "/vol/datasets/orbit-v1": _unit(2, now),
+                         "/vol/weights/halo-7b": _unit(4, now), "/vol/labmon/state": _unit(1, now)})
+        DK.absorb("1\n" + json.dumps(ix), now)
+        real_disk = DK.view(CF.active_hosts(), now)
+        self.assertIsNotNone(real_disk)
+        snap = {"generated": now, "hosts": [], "colors": {}, "notices": [], "lan": True,
+                "fleet": {}, "disk": real_disk, "pool": {}, "occ": {}, "sched": {}, "regs": [],
+                "projects": [], "archived": [], "hostcheck": None, "server": None}
+        out = self.td / "index.html"
+        C.write_page("overview.html", snap, out)
+        # 在线快照不被污染
+        self.assertNotIn("tree", snap["disk"])
+        self.assertNotIn("public_resources", snap["disk"])
+        html = out.read_text(encoding="utf-8")
+        raw = html.split("let D = ", 1)[1].split(";\n", 1)[0]
+        embedded = json.loads(raw)
+        self.assertIn("tree", embedded["disk"])
+        rels = {r["relative_path"] for r in embedded["disk"]["public_resources"]}
+        self.assertEqual(rels, {"datasets/orbit-v1", "weights/halo-7b"})
+
 
 if __name__ == "__main__":
     unittest.main()
