@@ -132,7 +132,6 @@ class EphemeralUnitTest(MediumTest):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.hosts_file = Path(self.tmp.name) / "hosts.toml"
-        self.hosts_file.write_text('[[hosts]]\nid = "srv-a"\nssh = "root@192.0.2.1"\n')
         env = mock.patch.dict(os.environ, {
             "LABMON_STATE": str(Path(self.tmp.name) / "state"),
             "LABMON_HOSTS": str(self.hosts_file),
@@ -145,6 +144,9 @@ class EphemeralUnitTest(MediumTest):
         p_started = mock.patch.dict(DP.RUNNING, {"started": 0})
         p_started.start()
         self.addCleanup(p_started.stop)
+        FX.make_token("bob", role="user", scopes=("project",))
+        FX.make_token("amy", role="user", scopes=("project",))
+        self.hosts_file.write_text('[[hosts]]\nid = "srv-a"\nssh = "root@192.0.2.1"\n')
         _reg_project("proj-a", "boss", "项目 A")
         _reg_project("proj-b", "bob", "项目 B")
 
@@ -623,8 +625,6 @@ class EphemeralUnitTest(MediumTest):
             self.assertIn("临时主机", str(cm.exception))
 
         # 普通用户隔离：bob 看不到 proj-a 的临时主机，amy（proj-a 主人）能看到
-        FX.make_token("bob", role="user", scopes=("project",))
-        FX.make_token("amy", role="user", scopes=("project",))
         ehs = EP.overview_hosts([{"id": "proj-a"}, {"id": "proj-b"}], {}, {}, t=t0 + 120)[0]
         ov_snap = {"hosts": ehs, "projects": [{"id": "proj-a", "owner": "amy"}, {"id": "proj-b", "owner": "bob"}]}
         bob_ident = U.Ident("bob", "user", frozenset({"read", "project"}), "token", "k")
@@ -3558,7 +3558,6 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         hosts_file = root / "hosts.toml"
-        hosts_file.write_text('[[hosts]]\nid = "srv-a"\nssh = "root@192.0.2.1"\n')
         env = mock.patch.dict(os.environ, {
             "LABMON_STATE": str(root / "state"),
             "LABMON_HOSTS": str(hosts_file),
@@ -3571,11 +3570,12 @@ class EphemeralAttachAndSyncHintTest(LargeTest):
         p_started = mock.patch.dict(DP.RUNNING, {"started": 0})
         p_started.start()
         self.addCleanup(p_started.stop)
+        amy_tok = FX.make_token("amy", role="user", scopes=("read", "project"))
+        bob_tok = FX.make_token("bob", role="user", scopes=("read", "project"))
+        hosts_file.write_text('[[hosts]]\nid = "srv-a"\nssh = "root@192.0.2.1"\n')
         srv = FX.board(self, scopes=("read", "project"), name="boss", role="admin")
         base = f"http://127.0.0.1:{srv.server_port}"
         boss_tok = os.environ["LABMON_TOKEN"]
-        amy_tok = FX.make_token("amy", role="user", scopes=("read", "project"))
-        bob_tok = FX.make_token("bob", role="user", scopes=("read", "project"))
         _reg_project("proj-a", "amy", "Amy 项目")
         _reg_project("proj-b", "bob", "Bob 项目")
         srv.sync()

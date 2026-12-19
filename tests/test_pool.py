@@ -130,9 +130,9 @@ def make_host_entry(hid: str, *, gpus: int = 2, busy_gpus: int = 0, running: lis
 class Base:
     def setUp(self):
         self.d = isolated(self).resolve()
-        self.write()
         for name in ("boss", "AA", "BB", "alice", "bob", "carol"):
             make_token(name, role="admin" if name == "boss" else "user", scopes=("read", "project"))
+        self.write()
 
     def write(self, extra: str = ""):
         (self.d / "hosts.toml").write_text(HOSTS.format(extra=extra))
@@ -4149,7 +4149,8 @@ class PoolSeriesTest(SmallTest):
     def test_shared_board_stats_and_live_permissions(self):
         from labmon import overview as O
         from tests.test_public_standalone_weights import _seed_env
-        root, sd = self._setup_pool_env()
+        root = isolated(self)
+        sd = state_dir()
         boss, alice, _ = _seed_env(root, pub_extra='users = ["*"]\nweight_pool = "p1"\n')
         cfg = next(h for h in CF.all_hosts() if h["id"] == "pub-sa")
         pm, now = CF.pools(), 1795200000.0
@@ -4194,7 +4195,7 @@ class PoolSeriesTest(SmallTest):
         from labmon import overview as O
         from tests.fixtures import fake_status
         from tests.test_public_standalone_weights import _seed_env
-        root, _ = self._setup_pool_env()
+        root = isolated(self)
         _, alice, _ = _seed_env(root, with_pool=False, pub_extra='users = ["alice"]\n')
         cfg = next(h for h in CF.active_hosts() if h["id"] == "pub-sa")
         status = fake_status(host="pub-sa")
@@ -4215,7 +4216,8 @@ class PoolSeriesTest(SmallTest):
     def test_shared_host_board_and_range_access(self):
         from labmon import overview as O, caps as CP
         from tests.fixtures import add_account
-        _, sd = self._setup_pool_env()
+        isolated(self)
+        sd = state_dir()
         add_account("boss", "admin")
         add_account("alice", "user")
         add_account("bob", "user")
@@ -4580,11 +4582,6 @@ class PoolSeriesRouteTest(MediumTest):
         self.addCleanup(td.cleanup)
         root = Path(td.name)
         hf = root / "hosts.toml"
-        hf.write_text(
-            '[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n'
-            '[pools.p1]\nlabel = "公共池"\nhosts = ["h1"]\nmembers = ["alice"]\n',
-            encoding="utf-8",
-        )
         env = {"LABMON_STATE": str(root / "state"), "LABMON_HOSTS": str(hf),
                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"}
         with mock.patch.dict(os.environ, env):
@@ -4607,6 +4604,11 @@ class PoolSeriesRouteTest(MediumTest):
             tok_adm = make_token("boss", "admin", ["read", "admin"])
             tok_al = make_token("alice", "user", ["read"])
             tok_bob = make_token("bob", "user", ["read"])
+            hf.write_text(
+                '[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n'
+                '[pools.p1]\nlabel = "公共池"\nhosts = ["h1"]\nmembers = ["alice"]\n',
+                encoding="utf-8",
+            )
             srv = SV.Server(("127.0.0.1", 0))
             port = srv.server_address[1]
             threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -4633,11 +4635,6 @@ class PoolSeriesRouteTest(MediumTest):
         self.addCleanup(td.cleanup)
         root = Path(td.name)
         hf = root / "hosts.toml"
-        hf.write_text(
-            '[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n'
-            '[pools.p1]\nlabel = "公共池"\nhosts = ["h1"]\nmembers = ["alice"]\n',
-            encoding="utf-8",
-        )
         env = {"LABMON_STATE": str(root / "state"), "LABMON_HOSTS": str(hf),
                "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"}
         with mock.patch.dict(os.environ, env):
@@ -4657,6 +4654,11 @@ class PoolSeriesRouteTest(MediumTest):
                 SV._POOL_SERIES_CACHE.clear()
             tok_al = make_token("alice", "user", ["read"])
             tok_adm = make_token("boss", "admin", ["read", "admin"])
+            hf.write_text(
+                '[[hosts]]\nid = "h1"\nlabel = "节点1"\nssh = "root@192.0.2.1"\nworker_home = "/data/w"\n'
+                '[pools.p1]\nlabel = "公共池"\nhosts = ["h1"]\nmembers = ["alice"]\n',
+                encoding="utf-8",
+            )
             srv = SV.Server(("127.0.0.1", 0))
             port = srv.server_address[1]
             threading.Thread(target=srv.serve_forever, daemon=True).start()

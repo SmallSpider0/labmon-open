@@ -55,9 +55,9 @@ holder = "owner"
 class HostProjectionTest(MediumTest):
     def setUp(self):
         fixtures.isolated(self, reset_overview=True)
-        state.write_atomic(CF.hosts_file(), HOSTS)
         for name in ("boss", "reader", "owner"):
             fixtures.add_account(name, "admin" if name == "boss" else "user", t=T)
+        state.write_atomic(CF.hosts_file(), HOSTS)
         for pid, name in (("mine", "reader"), ("other", "owner")):
             PJ.put_config(pid, f'id = "{pid}"\n', owner=name)
         self.boss = U.Ident("boss", "admin", frozenset({"read"}), "token", "a")

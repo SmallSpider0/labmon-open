@@ -50,6 +50,16 @@ def _init_state(td: str) -> tuple[Path, Path, dict[str, str]]:
     ov_dir = root / "overview"
     ov_dir.mkdir(parents=True, exist_ok=True)
     hf = root / "hosts.toml"
+    env = {
+        "LABMON_STATE": str(root),
+        "LABMON_HOSTS": str(hf),
+        "LABMON_NO_NOTIFY": "1",
+        "LABMON_NO_KEYCHAIN": "1",
+        "LABMON_LAN": "off",
+    }
+    with mock.patch.dict(os.environ, env):
+        fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
+        fixtures.add_account("alice", "user", "test", t=1700000001, person="Alice")
     hf.write_text(
         '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nowner = "public"\nusers = ["alice"]\n'
         '[[hosts]]\nid = "adm-only"\nssh = "u@203.0.113.11"\nowner = "boss"\n',
@@ -66,13 +76,6 @@ def _init_state(td: str) -> tuple[Path, Path, dict[str, str]]:
         "disk": {},
     }
     (ov_dir / "snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
-    env = {
-        "LABMON_STATE": str(root),
-        "LABMON_HOSTS": str(hf),
-        "LABMON_NO_NOTIFY": "1",
-        "LABMON_NO_KEYCHAIN": "1",
-        "LABMON_LAN": "off",
-    }
     return root, hf, env
 
 
@@ -85,7 +88,6 @@ class TestOverviewCacheRecheck(SmallTest):
             root, hf, env = _init_state(td)
             ov_snap = root / "overview" / "snapshot.json"
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
                 tok = U.token_add("boss", "t", ["read", "admin"])[0]
                 who = U.ident({"Authorization": f"Bearer {tok}"})
                 dims = (
@@ -127,8 +129,6 @@ class TestOverviewCacheRecheck(SmallTest):
         with tempfile.TemporaryDirectory() as td:
             _, _, env = _init_state(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
-                fixtures.add_account("alice", "user", "test", t=1700000001, person="Alice")
                 tok = U.token_add("alice", "t", ["read"])[0]
                 who = U.ident({"Authorization": f"Bearer {tok}"})
                 _clear_all_resp_caches()
@@ -150,7 +150,6 @@ class TestOverviewCacheRecheck(SmallTest):
         with tempfile.TemporaryDirectory() as td:
             _, _, env = _init_state(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
                 fixtures.add_account("boss2", "admin", "test", t=1700000001, person="Boss2")
                 tok = U.token_add("boss", "t", ["read", "admin"])[0]
                 who = U.ident({"Authorization": f"Bearer {tok}"})
@@ -178,7 +177,6 @@ class TestOverviewCacheRecheck(SmallTest):
         with tempfile.TemporaryDirectory() as td:
             _, _, env = _init_state(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
                 fixtures.add_account("boss2", "admin", "test", t=1700000001, person="Boss2")
                 tok = U.token_add("boss", "t", ["read", "admin"])[0]
                 who = U.ident({"Authorization": f"Bearer {tok}"})
@@ -209,7 +207,6 @@ class TestOverviewCacheRecheck(SmallTest):
         with tempfile.TemporaryDirectory() as td:
             _, hf, env = _init_state(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
                 fixtures.add_account("boss2", "admin", "test", t=1700000001, person="Boss2")
                 tok = U.token_add("boss", "t", ["read", "admin"])[0]
                 who = U.ident({"Authorization": f"Bearer {tok}"})
@@ -258,8 +255,6 @@ class TestOverviewCacheDualOrderHTTP(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             _, _, env = _init_state(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
-                fixtures.add_account("alice", "user", "test", t=1700000001, person="Alice")
                 tok_boss = U.token_add("boss", "tb", ["read", "admin"])[0]
                 tok_alice = U.token_add("alice", "ta", ["read"])[0]
                 srv = SV.Server(("127.0.0.1", 0), projects=[])
@@ -295,8 +290,6 @@ class TestOverviewCacheDualOrderHTTP(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             _, _, env = _init_state(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
-                fixtures.add_account("alice", "user", "test", t=1700000001, person="Alice")
                 srv = SV.Server(("127.0.0.1", 0), projects=[])
                 base = f"http://127.0.0.1:{srv.server_address[1]}"
                 threading.Thread(target=srv.serve_forever, daemon=True).start()

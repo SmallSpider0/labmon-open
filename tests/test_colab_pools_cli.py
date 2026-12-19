@@ -140,10 +140,10 @@ class ColabPoolsCliIntegrationTest(MediumTest):
         self.enterContext(mock.patch("labmon.dist.version", return_value="dev"))
         self.clock = fixtures.Clock(fixed=T0)
         self.clock.install(self)
-        write_atomic(CF.hosts_file(), '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\nusers = ["alice", "bob", "carol"]\n')
         fixtures.add_account("boss", "admin", t=T0)
         for nm in ("alice", "bob", "carol"):
             fixtures.add_account(nm, "user", t=T0)
+        write_atomic(CF.hosts_file(), '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\nusers = ["alice", "bob", "carol"]\n')
         PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "项目 A"\n', owner="alice")
         PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "项目 B"\n', owner="bob")
 

@@ -69,6 +69,19 @@ class LocalOwnerTest(UsersBase, SmallTest):
         self.assertIn("设置码", out.getvalue())
         self.assertEqual(U.listing(directory=True)["users"][0]["fleet_person"], "Owner")
 
+    def test_local_add_reports_residual_grants(self):
+        import contextlib
+        import io
+        from labmon.__main__ import cmd_user
+        from labmon import fleetboot as FB
+        FB.set_person("Alice", create=True, roster_only=True)
+        (self.tmp / "hosts.toml").write_text('[pools.demo]\nmembers=["ALICE"]', encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cmd_user(["add", "alice", "--admin", "--person", "Alice"]), 3)
+        self.assertIn("共有池 demo", err.getvalue())
+        self.assertIsNone(U.account("alice"))
+
     def test_local_ok_refuses_other_owner(self):
         self.admin()
         U.local_ok()
@@ -372,14 +385,14 @@ class ScopeTest(UsersBase, SmallTest):
             U.set_public_ops("boss", "yes", "other")
 
     def _create_ssh_accounts(self):
-        (self.tmp / "hosts.toml").write_text(
-            '[[hosts]]\nid = "srv-lab"\nlabel = "实验室机"\nssh = "root@192.0.2.11"\nport = 15155\nworker_home = "/data/share/labmon"\nusers = ["amy"]\n',
-            encoding="utf-8",
-        )
         boss_sid = self.admin()
         self.admin("other")
         # 1. 缺省 False：开通后 users.json 落盘 False，/api/me 返回 ssh_setup=False 且 ssh_hosts=[]
         code_amy = fixtures.add_account("amy", "user", "boss", t=T0)
+        (self.tmp / "hosts.toml").write_text(
+            '[[hosts]]\nid = "srv-lab"\nlabel = "实验室机"\nssh = "root@192.0.2.11"\nport = 15155\nworker_home = "/data/share/labmon"\nusers = ["amy"]\n',
+            encoding="utf-8",
+        )
         amy_sid, _ = U.setup("amy", code_amy, "amy password", "lan", t=T0)
         amy_who = U.check(hdr(cookie=amy_sid), "read", t=T0)
         me0 = U.me(amy_who, "lan")

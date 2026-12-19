@@ -4533,6 +4533,9 @@ class ResetHistApiTest(LargeTest):
         shared_home = d / "shared_labmon"
         ext_home = d / "ext_labmon"
         hf = d / "hosts.toml"
+        admin_tok = make_token("boss", role="admin", scopes=("admin",))
+        alice_tok = make_token("alice", role="user", scopes=("read", "project"))
+        bob_tok = make_token("bob", role="user", scopes=("read", "project"))
         hf.write_text(
             f'[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
             f'[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
@@ -4541,9 +4544,6 @@ class ResetHistApiTest(LargeTest):
             '[pools.a100]\nlabel = "A100"\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
         )
         srv = board(self, scopes=("admin",), name="boss", role="admin")
-        admin_tok = make_token("boss", role="admin", scopes=("admin",))
-        alice_tok = make_token("alice", role="user", scopes=("read", "project"))
-        bob_tok = make_token("bob", role="user", scopes=("read", "project"))
         base = f"http://127.0.0.1:{srv.server_address[1]}"
 
         PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "Alice"\n', owner="alice")
@@ -4641,6 +4641,7 @@ class ResetHistApiTest(LargeTest):
         ext_home = d / "ext_labmon"
         bob_home = d / "bob_labmon"
         hf = d / "hosts.toml"
+        alice_tok = make_token("alice", role="user", scopes=("read", "project"))
         hf.write_text(
             f'[[hosts]]\nid = "h1"\nssh = "u@10.0.0.1"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
             f'[[hosts]]\nid = "h2"\nssh = "u@10.0.0.2"\npython = "{sys.executable}"\nworker_home = "{shared_home}"\nusers = ["alice"]\n'
@@ -4649,7 +4650,6 @@ class ResetHistApiTest(LargeTest):
             '[pools.a100]\nlabel = "A100"\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
         )
         srv = board(self, scopes=("admin",), name="boss", role="admin")
-        alice_tok = make_token("alice", role="user", scopes=("read", "project"))
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         PJ.put_config("p_alice", 'id = "p_alice"\ntitle = "Alice"\n', owner="alice")
 
@@ -5131,12 +5131,6 @@ class WorkerCtrlAuthTest(MediumTest):
         from labmon import users as U
         self.U = U
         self.LS = LS
-        (self.root / "hosts.toml").write_text(
-            '[[hosts]]\nid = "srv-cluster"\nssh = "u@192.0.2.10"\nusers = ["alice"]\n\n'
-            '[[hosts]]\nid = "pub-fix"\nssh = "u@192.0.2.11"\nstandalone = true\nshare = "private"\nusers = ["alice", "bob"]\n',
-            encoding="utf-8",
-        )
-        FL.conf.cache_clear() if hasattr(FL.conf, "cache_clear") else None
         from labmon import fleetboot as FB
         FB.set_person("Boss", create=True, roster_only=True)
         FB.set_person("Alice", create=True, roster_only=True)
@@ -5147,6 +5141,12 @@ class WorkerCtrlAuthTest(MediumTest):
         self.s_alice, _ = U.setup("alice", c_a, "alice-pass-123", "lan")
         c_b = U.add("bob", "user", "boss", person="Bob")
         U.setup("bob", c_b, "bob-pass-123", "lan")
+        (self.root / "hosts.toml").write_text(
+            '[[hosts]]\nid = "srv-cluster"\nssh = "u@192.0.2.10"\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "pub-fix"\nssh = "u@192.0.2.11"\nstandalone = true\nshare = "private"\nusers = ["alice", "bob"]\n',
+            encoding="utf-8",
+        )
+        FL.conf.cache_clear() if hasattr(FL.conf, "cache_clear") else None
         self.tok_alice_proj, _ = U.token_add("alice", "alice", ["project"])
         self.tok_alice_read, _ = U.token_add("alice", "alice", ["read"])
         self.tok_bob_proj, _ = U.token_add("bob", "bob", ["project"])
@@ -5539,23 +5539,24 @@ class ServePerf524Test(MediumTest):
     def _setup_board(self, td: str):
         from labmon import projects as PJ
         hf = Path(td) / "hosts.toml"
+        env = {
+            "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
+            "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+        }
+        with mock.patch.dict(os.environ, env):
+            fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
+            fixtures.add_account("amy", "user", "test", t=1700000000, person="Amy")
         hf.write_text(
             '[[hosts]]\nid = "h1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["amy"]\n'
             '[fleet]\n[[fleet.servers]]\nid = "s1"\nholder = "Alice"\nssh = "u@203.0.113.11"\nport = 22\npool = "pub"\n',
             encoding="utf-8",
         )
-        env = {
-            "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
-            "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
-        }
         return hf, env, PJ
 
     def test_html_cache_304_and_isolation(self):
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as td2:
             _, env, PJ = self._setup_board(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
-                fixtures.add_account("amy", "user", "test", t=1700000000, person="Amy")
                 tok_boss, _ = U.token_add("boss", "t", ["read", "project", "admin"])
                 tok_amy, _ = U.token_add("amy", "t", ["read", "project"])
                 pid = "proj-html"
@@ -5660,8 +5661,6 @@ class ServePerf524Test(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             _, env, PJ = self._setup_board(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
-                fixtures.add_account("amy", "user", "test", t=1700000000, person="Amy")
                 tok_boss, _ = U.token_add("boss", "t", ["read", "project", "admin"])
                 tok_amy, _ = U.token_add("amy", "t", ["read", "project"])
                 pid = "proj-ev"
@@ -5747,7 +5746,6 @@ class ServePerf524Test(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             _, env, PJ = self._setup_board(td)
             with mock.patch.dict(os.environ, env):
-                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Alice")
                 tok, _ = U.token_add("boss", "t", ["read", "project", "admin"])
                 pid = "proj-col"
                 PJ.put_config(pid, f'id = "{pid}"\ntitle = "采集超时"\n', owner="boss", by="test")
@@ -6182,14 +6180,6 @@ class ServeLazyOverview528Test(MediumTest):
     def test_lite_view_cropping_and_full_offline_compatibility(self):
         with tempfile.TemporaryDirectory() as td:
             hf = Path(td) / "hosts.toml"
-            hf.write_text(
-                '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n\n'
-                '[[hosts]]\nid = "pub-2"\nssh = "u@203.0.113.11"\nworker_home = "/data/labmon"\n\n'
-                '[[hosts]]\nid = "pub-empty"\nssh = "u@203.0.113.12"\nworker_home = "/data/labmon"\n\n'
-                '[[hosts]]\nid = "ext-alice"\nssh = "u@203.0.113.13"\nworker_home = "/data/labmon"\n'
-                'standalone = true\nshare = "private"\nowner = "alice"\n',
-                encoding="utf-8",
-            )
             env = {
                 "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
                 "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
@@ -6197,6 +6187,14 @@ class ServeLazyOverview528Test(MediumTest):
             with mock.patch.dict(os.environ, env):
                 fixtures.add_account("boss", "admin", "test", t=1700000000, person="BOSS")
                 fixtures.add_account("alice", "user", "boss", t=1700000000, person="ALICE")
+                hf.write_text(
+                    '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n\n'
+                    '[[hosts]]\nid = "pub-2"\nssh = "u@203.0.113.11"\nworker_home = "/data/labmon"\n\n'
+                    '[[hosts]]\nid = "pub-empty"\nssh = "u@203.0.113.12"\nworker_home = "/data/labmon"\n\n'
+                    '[[hosts]]\nid = "ext-alice"\nssh = "u@203.0.113.13"\nworker_home = "/data/labmon"\n'
+                    'standalone = true\nshare = "private"\nowner = "alice"\n',
+                    encoding="utf-8",
+                )
                 PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
                 PJ.put_config("p-alice", 'id = "p-alice"\n', owner="alice")
                 boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k1")
@@ -6298,14 +6296,6 @@ class ServeLazyOverview528Test(MediumTest):
     def test_lazy_endpoints_permissions_etag_invalidation_and_collect_lite(self):
         with tempfile.TemporaryDirectory() as td:
             hf = Path(td) / "hosts.toml"
-            hf.write_text(
-                '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n\n'
-                '[[hosts]]\nid = "pub-2"\nssh = "u@203.0.113.11"\nworker_home = "/data/labmon"\n\n'
-                '[[hosts]]\nid = "pub-empty"\nssh = "u@203.0.113.12"\nworker_home = "/data/labmon"\n\n'
-                '[[hosts]]\nid = "ext-alice"\nssh = "u@203.0.113.13"\nworker_home = "/data/labmon"\n'
-                'standalone = true\nshare = "private"\nowner = "alice"\n',
-                encoding="utf-8",
-            )
             env = {
                 "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
                 "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
@@ -6315,6 +6305,14 @@ class ServeLazyOverview528Test(MediumTest):
                 fixtures.add_account("alice", "user", "boss", t=1700000000, person="ALICE")
                 fixtures.add_account("bob", "user", "boss", t=1700000000)
                 fixtures.add_account("carol", "user", "boss", t=1700000000)
+                hf.write_text(
+                    '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n\n'
+                    '[[hosts]]\nid = "pub-2"\nssh = "u@203.0.113.11"\nworker_home = "/data/labmon"\n\n'
+                    '[[hosts]]\nid = "pub-empty"\nssh = "u@203.0.113.12"\nworker_home = "/data/labmon"\n\n'
+                    '[[hosts]]\nid = "ext-alice"\nssh = "u@203.0.113.13"\nworker_home = "/data/labmon"\n'
+                    'standalone = true\nshare = "private"\nowner = "alice"\n',
+                    encoding="utf-8",
+                )
                 tok_boss = U.token_add("boss", "t-boss", ["read", "project", "admin"])[0]
                 tok_alice = U.token_add("alice", "t-alice", ["read", "project"])[0]
                 tok_bob = U.token_add("bob", "t-bob", ["read"])[0]
@@ -6520,18 +6518,18 @@ class ServeLazyOverview528Test(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             hf = root / "hosts.toml"
-            hf.write_text(
-                '[[hosts]]\nid = "pool-1"\nssh = "u@192.0.2.1"\nworker_home = "/data/labmon"\n\n'
-                '[[hosts]]\nid = "ext-bob"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob"]\n\n'
-                '[pools.a100]\nlabel = "A100 池"\nhosts = ["pool-1"]\nmembers = ["alice", "bob"]\n',
-                encoding="utf-8",
-            )
             with mock.patch.dict(os.environ, {"LABMON_STATE": str(root / "state"), "LABMON_HOSTS": str(hf)}):
                 S._OVERVIEW_CACHE.clear()
                 S._OVERVIEW_OCC_CACHE.clear()
                 fixtures.add_account("boss", "admin", "local", person="OWNER")
                 fixtures.add_account("alice", "user", "boss", person="ALICE")
                 fixtures.add_account("bob", "user", "boss", person="BOB")
+                hf.write_text(
+                    '[[hosts]]\nid = "pool-1"\nssh = "u@192.0.2.1"\nworker_home = "/data/labmon"\n\n'
+                    '[[hosts]]\nid = "ext-bob"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob"]\n\n'
+                    '[pools.a100]\nlabel = "A100 池"\nhosts = ["pool-1"]\nmembers = ["alice", "bob"]\n',
+                    encoding="utf-8",
+                )
                 tok_boss, _ = U.token_add("boss", "t-boss", ["admin"])
                 tok_alice, _ = U.token_add("alice", "t-alice", ["read", "project"])
                 tok_bob, _ = U.token_add("bob", "t-bob", ["read", "project"])
@@ -6693,10 +6691,6 @@ class ServeMemCache530Test(MediumTest):
 
         with tempfile.TemporaryDirectory() as td:
             hf = Path(td) / "hosts.toml"
-            hf.write_text(
-                '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n',
-                encoding="utf-8",
-            )
             env = {
                 "LABMON_STATE": td, "LABMON_HOSTS": str(hf),
                 "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
@@ -6704,6 +6698,10 @@ class ServeMemCache530Test(MediumTest):
             with mock.patch.dict(os.environ, env):
                 fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
                 fixtures.add_account("alice", "user", "test", t=1700000001, person="Alice")
+                hf.write_text(
+                    '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\nworker_home = "/data/labmon"\nusers = ["alice"]\n',
+                    encoding="utf-8",
+                )
                 tok_boss = U.token_add("boss", "admin-tok", ["read", "project", "admin"])[0]
                 tok_alice = U.token_add("alice", "alice-tok", ["read", "project"])[0]
 
@@ -7143,13 +7141,13 @@ class UiVersionHeader559Test(MediumTest):
             "LABMON_NO_KEYCHAIN": "1",
         }):
             d = Path(td)
+            tok_admin = make_token("boss", role="admin", scopes=("admin", "read"))
+            tok_alice = make_token("alice", role="user", scopes=("read",))
             (d / "hosts.toml").write_text(
                 '[[hosts]]\nid = "h1"\nlabel = "机 1"\nssh = "h1"\nusers = ["alice"]\n\n'
                 '[pools.p1]\nhosts = ["h1"]\nmembers = ["alice"]\nexclusive = false\n',
                 encoding="utf-8",
             )
-            tok_admin = make_token("boss", role="admin", scopes=("admin", "read"))
-            tok_alice = make_token("alice", role="user", scopes=("read",))
             PJ.put_config("pa", 'id = "pa"\ntitle = "A"\n[[hosts]]\nid = "h1"\n', {}, owner="alice")
             id_admin = U.check({"Authorization": "Bearer " + tok_admin}, "read")
             id_alice = U.check({"Authorization": "Bearer " + tok_alice}, "read")
@@ -7187,9 +7185,6 @@ class UiVersionHeader559Test(MediumTest):
             d = Path(td)
             ca_path = d / "ca.crt"
             ca_path.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", encoding="utf-8")
-            self._write_onboarding_hosts(d, ca_path)
-            self._check_board_urls_and_hosts(d, ca_path)
-
             FB.set_person("BOSS", create=True, roster_only=True)
             U.add("boss", "admin", "test", person="BOSS")
             boss_sid, _ = U.setup("boss", U.reset("boss", "test", self_ok=True), "boss-secret-pw", "lan")
@@ -7199,6 +7194,9 @@ class UiVersionHeader559Test(MediumTest):
             FB.set_person("BOB", create=True, roster_only=True)
             U.add("bob", "user", "test", person="BOB")
             bob_sid, _ = U.setup("bob", U.reset("bob", "test"), "bob-secret-pw", "lan")
+
+            self._write_onboarding_hosts(d, ca_path)
+            self._check_board_urls_and_hosts(d, ca_path)
 
             srv = Server(("127.0.0.1", 0), [], conf={"lan_hosts": ["192.0.2.10:8443"], "public_hosts": ["board.example"]})
             pub = Listener(("127.0.0.1", 0), srv, ["board.example"])
@@ -7484,6 +7482,11 @@ class DiskPublicReadonlyCacheTest(MediumTest):
         from labmon.config import GIB
         now = time.time()
         hf = Path(td) / "hosts.toml"
+        with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf), "LABMON_LAN": "on"}):
+            for p in ("OWNER", "ALICE", "BOB"):
+                FB.set_person(p, create=True, roster_only=True)
+            U.add("boss", "admin", "test", person="OWNER")
+            U.add("alice", "user", "test", person="ALICE")
         hf.write_text(
             '[fleet]\nme = "OWNER"\n\n'
             '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\nusers = ["alice"]\n',
@@ -7520,10 +7523,6 @@ class DiskPublicReadonlyCacheTest(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             DK, FB, U, GIB, now, hf = self._make_env(td)
             with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf), "LABMON_LAN": "on"}):
-                for p in ("OWNER", "ALICE", "BOB"):
-                    FB.set_person(p, create=True, roster_only=True)
-                U.add("boss", "admin", "test", person="OWNER")
-                U.add("alice", "user", "test", person="ALICE")
                 tok_boss, _ = U.token_add("boss", "tb", ["admin"])
                 tok_alice, _ = U.token_add("alice", "ta", ["read", "project"])
                 u = lambda gb, top=None: {"b": int(gb * GIB), "n": 3, "m": now - 60, "age": [int(gb * GIB), 0, 0, 0, 0], "t": now - 30, "s": 1, "top": top or []}
@@ -7554,10 +7553,6 @@ class DiskPublicReadonlyCacheTest(MediumTest):
         with tempfile.TemporaryDirectory() as td:
             DK, FB, U, GIB, now, hf = self._make_env(td)
             with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf), "LABMON_LAN": "on"}):
-                for p in ("OWNER", "ALICE", "BOB"):
-                    FB.set_person(p, create=True, roster_only=True)
-                U.add("boss", "admin", "test", person="OWNER")
-                U.add("alice", "user", "test", person="ALICE")
                 tok_boss, _ = U.token_add("boss", "tb", ["admin"])
                 tok_alice, _ = U.token_add("alice", "ta", ["read", "project"])
                 u = lambda gb: {"b": int(gb * GIB), "n": 2, "m": now - 60, "age": [int(gb * GIB), 0, 0, 0, 0], "t": now - 30, "s": 1, "top": []}

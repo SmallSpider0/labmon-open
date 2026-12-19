@@ -4,18 +4,114 @@ import subprocess
 from pathlib import Path
 from unittest import mock
 
-from labmon import api, config as C, exthost as EH, fleet as F, fleetboot as FB
-from labmon import overview as O, platform, pool, projects as PJ, users as U
+from labmon import api, colabpool as CLP, config as C, exthost as EH, fleet as F, fleetboot as FB
+from labmon import overview as O, platform, pool, projects as PJ, records as RC, store as DB, users as U
 from labmon.state import save_json, state_dir
 from tests import fixtures
 from tests.sizes import SmallTest
 from tests.test_public_standalone_weights import _ident, _seed_env
 
 
+class AccountReuseTest(SmallTest):
+    def setUp(self):
+        fixtures.isolated(self, primary=True)
+        self.token = fixtures.make_token()
+        fixtures.add_account("Alice", "user")
+        U.remove("alice", "boss")
+
+    def blocked(self, *resources):
+        with self.assertRaises(U.Denied) as ctx:
+            U.add(" aLiCe ", "user", "boss", person="Alice")
+        self.assertEqual(ctx.exception.code, 409)
+        for text in (*resources, "请先清理历史残留引用后再新建账号"):
+            self.assertIn(text, ctx.exception.msg)
+        self.assertIsNone(U.account("alice"))
+
+    def test_raw_grants_and_weights(self):
+        path = C.hosts_file()
+        for table, field, resource in (
+            ('[[hosts]]\nid="demo"', 'owner=" ALICE "', "主机 demo"),
+            ('[[hosts]]\nid="demo"', 'users=["*", " ALICE "]', "主机 demo"),
+            ('[[hosts]]\nid="demo"', 'member_weights." ALICE "=3', "主机 demo"),
+            ('[pools.shared]', 'members=["*", " ALICE "]', "共有池 shared"),
+            ('[pools.shared]', 'member_weights={" ALICE "=2}', "共有池 shared"),
+        ):
+            with self.subTest(field=field):
+                src = table + "\n" + field
+                path.write_text(src, encoding="utf-8")
+                self.blocked(resource)
+                self.assertEqual(path.read_text(encoding="utf-8"), src)
+        path.write_text('[pools.shared]\nmembers=["*"]\nmember_weights={bob=2}', encoding="utf-8")
+        U.add("alice", "user", "boss", person="Alice")
+
+    def test_project_owners_and_archive(self):
+        for pid in ("current", "history"):
+            PJ.put_config(pid, f'id = "{pid}"\n', owner=" ALICE ")
+        PJ._save({"history": {"t": 1}})
+        self.assertNotIn("history", PJ.project_ids())
+        self.blocked("项目 current", "项目 history")
+        PJ.set_owner("current", None, "boss")
+        self.blocked("项目 history")
+        PJ.set_owner("history", None, "boss")
+        U.add("alice", "user", "boss", person="Alice")
+
+    def test_colab_owner_member_and_pending_invite(self):
+        pid = CLP.ensure_pool("boss")["pool_id"]
+        with DB.colab_write_tx("模拟遗留邀请") as conn:
+            conn.execute("INSERT INTO colab_pool_invites VALUES ('demo', ?, ' ALICE ', 'boss', 1)", (pid,))
+        self.blocked("Colab 池 " + pid, "邀请")
+        CLP.withdraw_invite(pid, "demo", who="boss")
+        with DB.colab_write_tx("模拟遗留成员") as conn:
+            conn.execute("INSERT INTO colab_pool_members(pool_id,user,role,added_at,added_by) "
+                         "VALUES (?, ' ALICE ', 'member', 1, 'boss')", (pid,))
+        self.blocked("Colab 池 " + pid, "成员")
+        with DB.colab_write_tx("仅保留池主引用") as conn:
+            conn.execute("DELETE FROM colab_pool_members WHERE pool_id=?", (pid,))
+            conn.execute("UPDATE colab_pools SET owner=' ALICE ' WHERE pool_id=?", (pid,))
+        self.blocked("Colab 池 " + pid, "池主")
+        with DB.colab_write_tx("清理遗留池") as conn:
+            conn.execute("DELETE FROM colab_pools WHERE pool_id=?", (pid,))
+        U.add("alice", "user", "boss", person="Alice")
+
+    def test_remove_releases_only_target_reservations(self):
+        U.add("Alice", "user", "boss", person="Alice")
+        for name in ("alice", "boss"):
+            token = RC.reserve_session_notify(name, "demo")
+            self.addCleanup(RC.release_session_notify, token)
+        with self.assertRaises(U.Denied):
+            U.remove("ALICE", "Alice")
+        self.assertEqual(RC.session_notify_usage("ALICE")["used"], 1)
+        U.remove("ALICE", "boss")
+        U.add("alice", "user", "boss", person="Alice")
+        self.assertEqual(RC.session_notify_usage("alice")["used"], 0)
+        self.assertEqual(RC.session_notify_usage("boss")["used"], 1)
+        token = RC.reserve_session_notify("alice", "demo")
+        self.addCleanup(RC.release_session_notify, token)
+
+    def test_web_conflict(self):
+        C.hosts_file().write_text('[[hosts]]\nid="demo"\nusers=["Alice"]', encoding="utf-8")
+        status, _, raw = fixtures.memory_request("/api/users/add", self.token, body={"name": "ALICE", "person": "Alice"})
+        self.assertEqual(status, 409)
+        self.assertIn("主机 demo", json.loads(raw)["error"])
+        self.assertNotIn("code", json.loads(raw))
+        self.assertIsNone(U.account("Alice"))
+        C.hosts_file().write_text('[[hosts]]\nid="demo"\nusers=[]', encoding="utf-8")
+        status, _, raw = fixtures.memory_request("/api/users/add", self.token, body={"name": "ALICE", "person": "Alice"})
+        self.assertEqual(status, 200)
+        self.assertIn("code", json.loads(raw))
+
+
 class AccountIdentityTest(SmallTest):
     def setUp(self):
         self.root = fixtures.isolated(self, lan="off")
         self.path = C.hosts_file()
+
+    def test_check_residuals_before_database_exists(self):
+        self.assertFalse(DB.db_path().exists())
+        self.assertEqual(U.residual_references("alice"), [])
+        save_json(PJ.root() / "history" / "meta.json", {"owner": " Alice "})
+        self.assertEqual(U.residual_references(" ALICE "), ["项目 history"])
+        self.assertFalse(DB.db_path().exists())
 
     def test_resolve_accounts(self):
         accounts = {"Alice": {"fleet_person": "Bob"}, "Carol": {"role": "admin"}}

@@ -1121,12 +1121,12 @@ class EphemeralUrlsTest(LargeTest):
     def test_api_me_ephemeral_urls(self):
         from labmon import serve as SV
 
+        boss_tok = make_token("boss", role="admin", scopes=("read",))
+        amy_tok = make_token("amy", role="user", scopes=("read",))
         self._write_hosts(
             '[server]\n'
             'ephemeral_urls = ["https://edge.example.com/", "https://edge2.example.com/pfx"]\n'
         )
-        boss_tok = make_token("boss", role="admin", scopes=("read",))
-        amy_tok = make_token("amy", role="user", scopes=("read",))
 
         def start_srv(conf):
             srv = SV.Server(("127.0.0.1", 0), conf=conf)

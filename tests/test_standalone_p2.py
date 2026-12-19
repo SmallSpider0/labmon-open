@@ -149,15 +149,15 @@ class StandaloneHistAndCrossHostTest(LargeTest):
         with tempfile.TemporaryDirectory() as td:
             st_root = Path(td) / "state"
             hosts_f = Path(td) / "hosts.toml"
-            hosts_f.write_text(
-                '[[hosts]]\nid = "srv-a"\nssh = "u@192.0.2.10"\n\n'
-                '[[hosts]]\nid = "ext-amy"\nssh = "u@203.0.113.10"\nplatform_kind = "other"\nstandalone = true\nowner = "amy"\nusers = ["amy"]\n',
-                encoding="utf-8",
-            )
             with mock.patch.dict(os.environ, {"LABMON_STATE": str(st_root), "LABMON_HOSTS": str(hosts_f), "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1"}):
                 add_account("boss", "admin", "init")
                 add_account("amy", "user", "boss")
                 add_account("bob", "user", "boss")
+                hosts_f.write_text(
+                    '[[hosts]]\nid = "srv-a"\nssh = "u@192.0.2.10"\n\n'
+                    '[[hosts]]\nid = "ext-amy"\nssh = "u@203.0.113.10"\nplatform_kind = "other"\nstandalone = true\nowner = "amy"\nusers = ["amy"]\n',
+                    encoding="utf-8",
+                )
                 PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "A"\n', {}, None, owner="amy", by="test", ops=True)
                 PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "B"\n', {}, None, owner="bob", by="test", ops=True)
                 now = time.time()
@@ -528,12 +528,6 @@ class ExternalHostDualEntrySecurityTest(LargeTest):
         self.state = self.root / "state"
         self.secrets = self.root / "secrets"
         self.hosts_f = self.root / "hosts.toml"
-        self.hosts_f.write_text(
-            '[[hosts]]\nid = "scm-1"\nssh = "root@192.0.2.10"\nport = 10022\nplatform_job = "j1"\n\n'
-            '[fleet]\nplatform = "http://192.0.2.10"\n\n'
-            '[[fleet.servers]]\nid = "fl-1"\nholder = "alice"\nssh = "root@192.0.2.20"\nport = 10023\npool = "pub"\n',
-            encoding="utf-8",
-        )
         self.env = mock.patch.dict(os.environ, {
             "LABMON_STATE": str(self.state),
             "LABMON_SECRETS": str(self.secrets),
@@ -547,6 +541,12 @@ class ExternalHostDualEntrySecurityTest(LargeTest):
         add_account("boss", "admin", "init")
         add_account("amy", "user", "boss")
         add_account("bob", "user", "boss")
+        self.hosts_f.write_text(
+            '[[hosts]]\nid = "scm-1"\nssh = "root@192.0.2.10"\nport = 10022\nplatform_job = "j1"\n\n'
+            '[fleet]\nplatform = "http://192.0.2.10"\n\n'
+            '[[fleet.servers]]\nid = "fl-1"\nholder = "alice"\nssh = "root@192.0.2.20"\nport = 10023\npool = "pub"\n',
+            encoding="utf-8",
+        )
         self.boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "k0")
         self.amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "k1")
         self.bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k2")

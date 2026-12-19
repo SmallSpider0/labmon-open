@@ -18,14 +18,14 @@ class TargetPauseTest(SmallTest):
         self.now = int(self.hs.now())
         self.hs.freeze(self.now)
         self.m = self.hs.m
-        fixtures.touch_changed(config.hosts_file(), "".join(
-            f'[[hosts]]\nid = "{hid}"\nssh = "demo@192.0.2.{i}"\nshare_host = true\n'
-            for i, hid in enumerate(("h1", "h2", "solo"), 1)
-        ) + 'standalone = true\nusers = ["*"]\n[pools.lab]\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n')
         self.headers = {"Authorization": "Bearer " + fixtures.make_token()}
         self.admin = users.check(self.headers, "admin")
         self.member = {"Authorization": "Bearer " + fixtures.make_token("alice", "user", ("project",))}
         self.user = users.check(self.member, "project")
+        fixtures.touch_changed(config.hosts_file(), "".join(
+            f'[[hosts]]\nid = "{hid}"\nssh = "demo@192.0.2.{i}"\nshare_host = true\n'
+            for i, hid in enumerate(("h1", "h2", "solo"), 1)
+        ) + 'standalone = true\nusers = ["*"]\n[pools.lab]\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n')
         self.hosts = {h["id"]: h for h in config.active_hosts()}
 
     def post(self, target, action="pause", *, headers=None, entry="lan", **fields):

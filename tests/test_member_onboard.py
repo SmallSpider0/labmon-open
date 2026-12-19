@@ -92,7 +92,6 @@ class MemberAutoOnboardTest(LargeTest):
         os.environ["LABMON_STATE"] = str(self.root / "state")
         os.environ["LABMON_HOSTS"] = str(self.root / "hosts.toml")
         os.environ["LABMON_LAN"] = "on"
-        Path(os.environ["LABMON_HOSTS"]).write_text(HOSTS_TOML.strip() + "\n")
         # 登记组内人员：ALICE、BOB、CHARLIE、ADMIN
         F.edit_state("people.json", lambda d: d.update({
             "ADMIN": {}, "ALICE": {}, "BOB": {}, "CHARLIE": {},
@@ -104,6 +103,7 @@ class MemberAutoOnboardTest(LargeTest):
         self.alice_tok = U.token_add("alice", "t-alice", ["read", "project"])[0]
         U.add("bob", "user", "admin", person="BOB")
         self.bob_tok = U.token_add("bob", "t-bob", ["read", "project"])[0]
+        Path(os.environ["LABMON_HOSTS"]).write_text(HOSTS_TOML.strip() + "\n")
         # 标记本机为主服务
         LS.set_marker(True, "测试主")
 
@@ -623,16 +623,16 @@ ssh = "root@192.0.2.12"
 port = 15112
 pool = "pool-public"
 """
-        Path(os.environ["LABMON_HOSTS"]).write_text(
-            HOSTS_TOML.strip().replace('worker_home = "/data/labmon/labmon"', f'worker_home = "{self.fake_home}"')
-            + "\n" + extra_admin_srv.strip() + "\n"
-        )
         F.edit_state("people.json", lambda d: d.update({"ADMIN": {}, "ALICE": {}, "BOB": {}}))
         U.add("admin", "admin", "cli", person="ADMIN")
         self.adm_tok = U.token_add("admin", "t-adm", ["admin"])[0]
         U.add("alice", "user", "admin", person="ALICE")
         self.alice_tok = U.token_add("alice", "t-alice", ["read", "project"])[0]
         U.add("bob", "user", "admin", person="BOB")
+        Path(os.environ["LABMON_HOSTS"]).write_text(
+            HOSTS_TOML.strip().replace('worker_home = "/data/labmon/labmon"', f'worker_home = "{self.fake_home}"')
+            + "\n" + extra_admin_srv.strip() + "\n"
+        )
         LS.set_marker(True, "测试主")
         from labmon import projects as PJ
         for pid, own in (("p-admin", "admin"), ("p-alice", "alice")):

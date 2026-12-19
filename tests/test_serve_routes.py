@@ -219,14 +219,6 @@ class ServeGetMatrixTest(MediumTest):
         with mock.patch.object(FB, "log_events"):
             FB.set_person("OWNER", create=True, roster_only=True)
             FB.set_person("OTHER", create=True, roster_only=True)
-        write_atomic(
-            K.hosts_file(),
-            '[[hosts]]\nid = "h1"\nssh = "remote-h1"\nusers = ["alice"]\n'
-            '[[hosts]]\nid = "h-ext"\ntransport = "agent"\n'
-            '[fleet]\n'
-            '[[fleet.servers]]\nid = "s-alice"\nholder = "OWNER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
-            '[[fleet.servers]]\nid = "s-bob"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n',
-        )
         self.toks = {
             "anon": None,
             "admin": fixtures.make_token("boss", "admin", ("admin", "deploy", "backup", "reports", "project", "read")),
@@ -236,6 +228,14 @@ class ServeGetMatrixTest(MediumTest):
             "alice_ro": U.token_add("alice", "ro", ["read"])[0],
             "bob": fixtures.make_token("bob", "user", ("read", "project")),
         }
+        write_atomic(
+            K.hosts_file(),
+            '[[hosts]]\nid = "h1"\nssh = "remote-h1"\nusers = ["alice"]\n'
+            '[[hosts]]\nid = "h-ext"\ntransport = "agent"\n'
+            '[fleet]\n'
+            '[[fleet.servers]]\nid = "s-alice"\nholder = "OWNER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
+            '[[fleet.servers]]\nid = "s-bob"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n',
+        )
         with U._edit() as d:
             d["users"]["alice"]["fleet_person"] = "OWNER"
             d["users"]["bob"]["fleet_person"] = "OTHER"
@@ -487,15 +487,6 @@ class ServeApiMatrixTest(MediumTest):
         with mock.patch.object(FB, "log_events"):
             FB.set_person("OWNER", create=True, roster_only=True)
             FB.set_person("OTHER", create=True, roster_only=True)
-        write_atomic(
-            K.hosts_file(),
-            '[[hosts]]\nid = "h1"\nssh = "remote-h1"\nusers = ["alice"]\n'
-            '[[hosts]]\nid = "h-ext"\ntransport = "agent"\n'
-            '[[hosts]]\nid = "h-ext-alice"\nssh = "u@203.0.113.51"\nstandalone = true\nowner = "alice"\nshare = "private"\n'
-            '[fleet]\n'
-            '[[fleet.servers]]\nid = "s-alice"\nholder = "OWNER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
-            '[[fleet.servers]]\nid = "s-bob"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n',
-        )
         self.toks = {
             "anon": None,
             "admin": fixtures.make_token("boss", "admin", ("admin", "deploy", "backup", "reports", "project", "read")),
@@ -505,6 +496,15 @@ class ServeApiMatrixTest(MediumTest):
             "alice_ro": U.token_add("alice", "ro", ["read"])[0],
             "bob": fixtures.make_token("bob", "user", ("read", "project")),
         }
+        write_atomic(
+            K.hosts_file(),
+            '[[hosts]]\nid = "h1"\nssh = "remote-h1"\nusers = ["alice"]\n'
+            '[[hosts]]\nid = "h-ext"\ntransport = "agent"\n'
+            '[[hosts]]\nid = "h-ext-alice"\nssh = "u@203.0.113.51"\nstandalone = true\nowner = "alice"\nshare = "private"\n'
+            '[fleet]\n'
+            '[[fleet.servers]]\nid = "s-alice"\nholder = "OWNER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
+            '[[fleet.servers]]\nid = "s-bob"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n',
+        )
         with U._edit() as d:
             d["users"]["alice"]["fleet_person"] = "OWNER"
             d["users"]["bob"]["fleet_person"] = "OTHER"
@@ -791,15 +791,6 @@ class ServeOwnMatrixTest(MediumTest):
         with mock.patch.object(FB, "log_events"):
             FB.set_person("OWNER", create=True, roster_only=True)
             FB.set_person("OTHER", create=True, roster_only=True)
-        write_atomic(
-            K.hosts_file(),
-            '[[hosts]]\nid = "h1"\nssh = "remote-h1"\nusers = ["alice"]\n'
-            '[[hosts]]\nid = "h-priv-alice"\nssh = "u@203.0.113.51"\nstandalone = true\nowner = "alice"\nshare = "private"\n'
-            '[[hosts]]\nid = "h-share-alice"\nssh = "u@203.0.113.52"\nstandalone = true\nowner = "alice"\nshare = "private"\nusers = ["boss", "bob"]\n'
-            '[fleet]\n'
-            '[[fleet.servers]]\nid = "s-alice"\nholder = "OWNER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
-            '[[fleet.servers]]\nid = "s-bob"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n',
-        )
         self.toks = {
             "anon": None,
             "admin": fixtures.make_token("boss", "admin", ("admin", "deploy", "backup", "reports", "project", "read")),
@@ -809,6 +800,15 @@ class ServeOwnMatrixTest(MediumTest):
             "alice_ro": U.token_add("alice", "ro", ["read"])[0],
             "bob": fixtures.make_token("bob", "user", ("read", "project")),
         }
+        write_atomic(
+            K.hosts_file(),
+            '[[hosts]]\nid = "h1"\nssh = "remote-h1"\nusers = ["alice"]\n'
+            '[[hosts]]\nid = "h-priv-alice"\nssh = "u@203.0.113.51"\nstandalone = true\nowner = "alice"\nshare = "private"\n'
+            '[[hosts]]\nid = "h-share-alice"\nssh = "u@203.0.113.52"\nstandalone = true\nowner = "alice"\nshare = "private"\nusers = ["boss", "bob"]\n'
+            '[fleet]\n'
+            '[[fleet.servers]]\nid = "s-alice"\nholder = "OWNER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
+            '[[fleet.servers]]\nid = "s-bob"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n',
+        )
         with U._edit() as d:
             d["users"]["alice"]["fleet_person"] = "OWNER"
             d["users"]["bob"]["fleet_person"] = "OTHER"
