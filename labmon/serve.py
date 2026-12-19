@@ -949,7 +949,7 @@ class Overview(_Collector):
             if isinstance(groups, dict):
                 for cat, msgs in groups.items():
                     if msgs:
-                        notify(msgs, cat=cat)
+                        _notify_group(msgs, cat)
             elif snap.get("notices"):
                 notify(snap["notices"], cat="host_lease")
             if auto_msgs:
@@ -1029,6 +1029,18 @@ def _active_host_projects(hid: str, snap: dict | None) -> set[str]:
     return pids
 
 
+def _notify_group(msgs: list[str], cat: str, to: list[str] | None = None) -> None:
+    """带回执的同类摘要单独交给发送线程，普通通知仍按类别整批发送。"""
+    plain = []
+    for msg in msgs:
+        if isinstance(msg, O.AlertNotice):
+            notify([msg], cat=cat, to=to, sent=msg.sent, only=msg.only)
+        else:
+            plain.append(msg)
+    if plain:
+        notify(plain, cat=cat, to=to)
+
+
 def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str]] | None = None,
                     snap: dict | None = None, user_groups: dict[str, dict[str, list[str]]] | None = None) -> None:
     """一台主机的掉线、恢复、租期提醒（overview.health 的 per_host）与定向用户告警（per_user / user_groups）另推给相关用户（#167/#479/#489）：
@@ -1091,7 +1103,10 @@ def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str
                 continue
             acc = U.account(uname)
             if acc:
-                notify(msgs, to=[acc["name"]], cat=cat)
+                # 采集后可能刚换持有人。旧机主不能收到交接后的消息，旧摘要也不转交新机主。
+                current = [m for m in msgs if not isinstance(m, O.AlertNotice)
+                           or all(host_owner(hs.get(hid)) == uname and not hs[hid].get("returned") for hid in m.hosts)]
+                _notify_group(current, cat, to=[acc["name"]])
 
 
 class Fleet:

@@ -5,7 +5,7 @@ worker 推演时用它；用户级主机清单的 [sched]（config.sched）写�
 
     状态目录（state.state_dir）：$LABMON_STATE（缺省 ~/.local/state/labmon）/overview/
         snapshot.json   最近一次的数据        index.html   渲染好的页面（数据内联）
-        health.json     各主机连通状态、最近一次见到的容器启动时间、已发过的租期提醒
+        health.json     各主机连通状态、最近一次见到的容器启动时间、已发过的租期提醒与 worker 异常推送记录
         series/<主机>.jsonl   每轮一行：内存工作集、各卡显存与利用率、CPU（保留 7 天）
         colors.json     项目配色（按出现先后取色，记住后不随顺序变）
         ../labmon.db    SQLite WAL 混合存储：events（保留一年）、hostlog（30 天）、usage（30 天，occupancy 用）与 history（见 store.py）
@@ -26,6 +26,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, NotRequired, Protocol, Sequence, TypedDict, cast
 
@@ -48,14 +49,15 @@ from . import renew as R
 from . import store as DB
 from . import projects as PJ
 from . import users as U
+from . import util
 from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker.pure import target_pause_hit, target_pause_view
 from . import storage
-from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
-from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
+from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .health import alert_step, container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step, worker_alerts, worker_summary
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .store import USAGE_KEEP_S
@@ -1373,9 +1375,13 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     except Exception as x:  # noqa: BLE001 — fleet 配置异常降级，不影响工作台主流程
         cfg_err = x
     fleet_ids = {str(s["id"]) for s in (cfg or {}).get("servers") or [] if s.get("id")}
-    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids, fleet_cfg=cfg, per_user=per_user, host_active=host_active)
-    host_msgs += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
     ops_msgs: list[str] = []
+    worker_groups = {} if groups is not None else None
+    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids, fleet_cfg=cfg, per_user=per_user,
+                       host_active=host_active, groups=worker_groups, user_groups=user_groups)
+    if worker_groups:
+        ops_msgs.extend(worker_groups["fleet_ops"])
+    host_msgs += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
     try:
         msgs, wake = B.check(hosts, t)                # 借来的主机：补齐指令、到点提醒、跑完归还；wake 给 labmon wait
     except Exception as x:  # noqa: BLE001
@@ -2261,13 +2267,92 @@ def _missing_file_notices(e: dict, c: dict, hs: dict, label: str, is_priv: bool,
     return miss
 
 
+class AlertNotice(str):
+    """快照只序列化正文。发送回执、恢复收件人仅在本轮采集与分发之间传递。"""
+    hosts: tuple[str, ...]
+    sent: Callable[[list[str]], None] | None = None
+    only: tuple[str, ...] | None = None
+
+
+def _alert_sent(path: Path, owner: str | None, refs: list[tuple[str, str, float]], names: list[str]) -> None:
+    """异步发送完成后再登记收件人，迟到的回执不能落到新机主或新一轮异常上。"""
+    with _state_lock(path):
+        st = load_json(path, {})
+        for hid, kind, since in refs:
+            w = st.get(hid, {}).get("worker", {})
+            s = w.get(kind, {})
+            if w.get("owner") == owner and s.get("since") == since:
+                s["sent"] = sorted(set(s.get("sent", ())).union(n.lower() for n in names))
+        save_json(path, st)
+
+
+def _worker_notices(hosts: list[dict], cfg: dict, st: dict, t: float, paused: set[str],
+                    groups: dict, user_groups: dict | None) -> None:
+    """按机主、异常、阶段和实际收件人合并。私人机不走会扩发给活跃项目成员的 per_host。"""
+    path = state_dir() / "health.json"
+    attempts = load_json(path.with_name("relaunch.json"), {})
+    role = LS.view(t) or {}
+    if not LS.primary():
+        return
+    epoch = [role.get("id"), role.get("since")]
+    batches: dict[tuple, list] = {}
+    active = {e["id"] for e in hosts}
+    for hid in st.keys() - active:
+        st[hid].pop("worker", None)
+    for e in hosts:
+        hid = e["id"]
+        c, hs = cfg.get(hid) or e, st[hid]
+        caps = caps_of_entry(e)
+        owner = host_owner(c)
+        private = is_personal_host(c) or is_personal_host(e)
+        if (not CP.supports(caps, "worker_alert")[0] or c.get("returned") or e.get("returned")
+                or stopped_blocks_relaunch(e.get("stopped"), is_member=caps.source == "member")
+                or (private and (not owner or owner != host_owner(e)))):
+            hs.pop("worker", None)
+            continue
+        if owner and user_groups is None:
+            continue
+        w = hs.setdefault("worker", {})
+        if w.get("owner") != owner:
+            w.clear()
+        if w.get("epoch") != epoch:
+            # 接管后重新确认，不能把上次任期的半次命中或健康算到本轮。
+            for s in w.values():
+                if isinstance(s, dict):
+                    alert_step(s, None, t)
+            w.update(owner=owner, epoch=epoch, failures=0, clock=None, updated=None)
+        blocked = bool(e.get("error") or e.get("lan_off") or hid in paused or e.get("op_kind"))
+        rec = attempts.get(hid) if isinstance(attempts, dict) else None
+        attempt = {}
+        if (isinstance(rec, dict) and type(rec.get("rc")) is int and "owner" in rec and rec["owner"] == owner
+                and isinstance(rec.get("t"), (int, float)) and rec["t"] >= (role.get("since") or 0)):
+            attempt = {"t": rec["t"], "rc": rec["rc"]}  # 错误原文不进入通知装配。
+        for kind, event, line in worker_alerts(w, e, t, attempt, paused=blocked):
+            key = (owner, kind, event.phase, event.recipients)
+            batches.setdefault(key, []).append((hid, event.since, line))
+    for (owner, kind, phase, recipients), items in batches.items():
+        msg = AlertNotice(worker_summary(kind, phase, [(hid, line) for hid, _, line in items]))
+        msg.hosts = tuple(hid for hid, _, _ in items)
+        if recipients:
+            msg.only = recipients
+        else:
+            refs = [(hid, kind, since) for hid, since, _ in items]
+            msg.sent = partial(_alert_sent, path, owner, refs)
+        if owner:
+            assert user_groups is not None
+            user_groups.setdefault("host_lease", {}).setdefault(owner, []).append(msg)
+        else:
+            groups.setdefault("fleet_ops", []).append(msg)
+
+
 def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] = platform_ok, per_host: dict | None = None,
            fleet_ids: set[str] | frozenset[str] | None = None,
            fleet_cfg: dict | None = None,
            per_user: dict[str, list[str]] | None = None,
-           host_active: dict[str, list[str]] | None = None) -> list[str]:
+           host_active: dict[str, list[str]] | None = None,
+           groups: dict | None = None, user_groups: dict | None = None) -> list[str]:
     """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 SQLite events 表。
-    返回要弹系统通知的消息。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给主机清单里这台 users 列着的人，#167）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
+    worker 运维告警只写 groups / user_groups，返回值仍为主机连通与租期等原有通知。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给主机清单里这台 users 列着的人，#167）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
 
     连不上持续 health.DOWN_S 秒才算掉线，再按租期与平台能否打开判断原因；本机不在内网（e["lan_off"]）时不计连不上，租期照常提醒。
     正在做平台操作（fleetops.busy：续租、换人、关机）的主机连不上是预期的，不算掉线。
@@ -2280,6 +2365,13 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
     st = load_json(sd / "health.json", {})
     out, evs = [], []
     busy = FO.busy_ops()
+    track = groups is not None and LS.primary()
+    paused: set[str] = set()
+    if track:
+        try:
+            paused = maintenance_hosts(draining=True, hosts=hosts)
+        except (ConfigError, OSError, ValueError):
+            paused = set(cfg)  # 维护记录异常交给维护流程报告，暂不推 worker。
     cur_op: dict | None = None
     renew_st: dict | None = None
     grace_loaded = False
@@ -2319,13 +2411,17 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
             e["health"] = {"state": "renew", "fails": 0, "since": None, "why": f"正在{FO.OP_NAMES.get(bop['kind'], bop['kind'])}"}
             continue
         grace: dict | None = None
-        if e.get("error") and not bop and not e.get("lan_off"):
+        if (track or e.get("error")) and not bop and not e.get("lan_off"):
             if not grace_loaded:
                 cur_op = FO.op()
                 renew_st = R.state()
                 grace_loaded = True
             grace = FO.host_op_grace(e["id"], fid=fid, now=t, last_ok=hs.get("last_ok"),
                                      cur_op=cur_op, renew_st=renew_st)
+            if grace is not None:
+                paused.add(e["id"])
+                if not e.get("error"):
+                    grace = None  # 交接后首轮连通照常结束链路宽限。
         started = ((e.get("status") or {}).get("info") or {}).get("started")
         label = e["label"]
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
@@ -2402,12 +2498,20 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         if host_active is not None and hs.get("active_projects"):
             host_active[str(e["id"])] = list(hs["active_projects"])
     log_events(evs, t)
-    save_json(sd / "health.json", {k: {x: v[x] for x in HEALTH_KEYS if x in v} for k, v in st.items()})   # 只存还在用的键，不再认识的自然消失
+    path = sd / "health.json"
+    with _state_lock(path):
+        # 平台探测可能耗时，锁内合并其间到达的发送回执。
+        for hid, row in load_json(path, {}).items():
+            if hid in st and "worker" in row:
+                st[hid]["worker"] = row["worker"]
+        if track and groups is not None:
+            _worker_notices(hosts, cfg, st, t, paused, groups, user_groups)
+        save_json(path, {k: {x: v[x] for x in HEALTH_KEYS if x in v} for k, v in st.items()})
     return out
 
 
 TICK_SLOW_MARK = "这一轮用了"                          # worker 单轮慢时写进 worker.log 的那一行的开头（worker.core.Worker.tick，#599）
-HEALTH_KEYS = ("fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects", "last_ok")
+HEALTH_KEYS = ("fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects", "last_ok", "worker")
 RELAUNCH_GAP = 600
 
 
@@ -2433,7 +2537,7 @@ def relaunch(snap: dict, start: Callable[[str], tuple[int, str]] | None = None) 
       且默认走 deploy="if_missing"：共享盘已有 worker 代码时绝不覆盖代码或 --replace 运行中 worker。
     - worker 进程在、只是这一轮慢（relaunch_state 的 slow，#599）：不拉起（--replace 也要等它这一轮跑完），每次慢只记一条 worker_slow 事件，
       去重记在 relaunch.json 这台记录的 slow（那次慢的状态时刻），不动拉起冷却。
-    拉起记在本机 SQLite events 表（输出放 detail），最近一次结果 {t, rc, err} 写入 relaunch.json 供 manage.why 展示；
+    拉起记在本机 SQLite events 表（输出放 detail），最近一次结果 {t, owner, rc, err} 写入 relaunch.json 供 manage.why 展示；
     返回的消息带上输出，调用方记进服务日志。start(主机) 返回 (退出码, 输出)。"""
     sd = state_dir()
     sd.mkdir(parents=True, exist_ok=True)
@@ -2467,7 +2571,7 @@ def relaunch(snap: dict, start: Callable[[str], tuple[int, str]] | None = None) 
         rec = last.get(h["id"])
         # 兼容 2026-11-27 #236 前旧版 relaunch.json 的纯浮点时间戳，下次拉起或清冷却即覆盖为 dict，2026-12-28 后可删
         prev_t = rec.get("t", 0) if isinstance(rec, dict) else (rec or 0)
-        if time.time() - prev_t < RELAUNCH_GAP:
+        if util.now() - prev_t < RELAUNCH_GAP:
             continue
         if marker:
             result = FO.recover_pending_worker(h, sid, marker, start or R._start_worker)
@@ -2480,7 +2584,7 @@ def relaunch(snap: dict, start: Callable[[str], tuple[int, str]] | None = None) 
             rc, text = run_out("start", h["id"], [], deploy="if_missing")
         else:
             rc, text = run_out("start", h["id"], [])
-        last[h["id"]] = {"t": round(time.time()), "rc": rc, "err": "" if rc == 0 else _relaunch_err(text)}
+        last[h["id"]] = {"t": round(util.now()), "owner": host_owner(h), "rc": rc, "err": "" if rc == 0 else _relaunch_err(text)}
         msg = (f"{h['label']}：worker 不在" + (f"（状态停在 {fmt_time(h['status']['t'])}）" if h.get("status") else "")
                + ("，已重新拉起" if rc == 0 else f"，拉起失败（退出码 {rc}）"))
         log_events([{"kind": "relaunch", "host": h["id"], "msg": msg, "detail": text.strip()[-400:]}])

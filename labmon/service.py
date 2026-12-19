@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Callable, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
 
 from . import push as P
 from .config import PORT, ConfigError, fmt_time, server
@@ -93,13 +93,26 @@ def rotate_log() -> None:
         pass
 
 
-def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *, cat: str) -> threading.Thread | None:
+_Receipt = Callable[[list[str]], None]
+
+
+def _receipt(sent: _Receipt | None, names: list[str]) -> None:
+    if sent:
+        try:
+            sent(names)
+        except OSError as exc:
+            log(f"推送回执写入失败（{type(exc).__name__}）")
+
+
+def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *, cat: str,
+           sent: _Receipt | None = None, only: tuple[str, ...] | None = None) -> threading.Thread | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
     to 为空是给管理员的（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一个目标只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
     cat 为必填推送事件类别（push.EVENT_CATS，#352/#812）：入口最前强制校验，禁止漏传或野字符串逃逸类别开关；
     按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；显式指定收件人（to 非空）但该账号未配置推送通道时
     同样写入 suppressed/no_push 审计（to 为空广播管理员时跳过未配通道者以免刷屏）；测试推送另经独立入口（category=test）不受静音影响。
+    sent 在弹窗或端点发送成功后登记收件人（空串表示本机弹窗）；only 在本轮权限范围内进一步取交集。
     推送另起一个线程逐条推，不等它：失败只记服务日志与推送审计、不重试，不挡采集。返回推送线程（没推就是 None）。
     设了 LABMON_NO_NOTIFY（测试）就什么都不做（仅保留入口 cat 校验），配置也不读。
     这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。
@@ -122,7 +135,8 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         return None
     from . import users                                 # users 经 projects 间接 import 了 lease 等，延迟 import
     if to is None:
-        _popup(msgs)
+        if (only is None or "" in only) and _popup(msgs):
+            _receipt(sent, [""])
         names = users.admins()
     else:
         names = list(to)
@@ -132,7 +146,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         if not isinstance(raw_n, str) or not raw_n.strip():
             continue
         low = raw_n.strip().lower()
-        if low in seen_names:
+        if low in seen_names or (only is not None and low not in only):
             continue
         seen_names.add(low)
         acc = users.account(raw_n)
@@ -167,20 +181,23 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     uniq = [(ns[0] if len(ns) == 1 else tuple(ns), c) for ns, c in by_key.values()]
     if not uniq:
         return None
-    th = threading.Thread(target=_push_all, args=(uniq, msgs, cat), name="labmon-push")   # 不设 daemon：命令行进程等它推完再退出
+    th = threading.Thread(target=_push_all, args=(uniq, msgs, cat, sent), name="labmon-push")   # 不设 daemon：命令行进程等它推完再退出
     th.start()
     return th
 
 
-def _popup(msgs: list[str]) -> None:
+def _popup(msgs: list[str]) -> bool:
     """弹 macOS 系统通知（不在 macOS 上什么都不做）。"""
     if os.uname().sysname != "Darwin":
-        return
+        return False
+    ok = True
     for m in msgs:
         title, content = P.split_notice(m)
         script = (f"display notification {json.dumps(content, ensure_ascii=False)} "
                   f"with title {json.dumps(title, ensure_ascii=False)} sound name \"Glass\"")
-        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
+        if subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10).returncode:
+            ok = False
+    return ok
 
 
 # ---------------- 推到手机（#159、#167、#405；推送本身在 push.py，TX 的看门狗共用） ----------------
@@ -213,7 +230,7 @@ def _audit_notify(to_user: str, category: str, *, result: str, channel: str | No
         log(f"推送审计入库失败（{category}，{to_user}）：{e}")
 
 
-def _push_all(targets: list[tuple[str | tuple[str, ...], P.PushConfig]], msgs: list[str], cat: str) -> None:
+def _push_all(targets: list[tuple[str | tuple[str, ...], P.PushConfig]], msgs: list[str], cat: str, sent: _Receipt | None = None) -> None:
     """推送线程：逐个唯一端点（单账号或共用端点的账号元组, 配置）逐条推，不重试；
     同一端点只发一次网络请求，但为该端点对应的每个接收账号分别写入轻量推送审计（成功、静音跳过与失败均留痕，不带密钥，#702/#812）。"""
     cat = P.require_cat(cat)
@@ -240,6 +257,7 @@ def _push_all(targets: list[tuple[str | tuple[str, ...], P.PushConfig]], msgs: l
                     _audit_notify(nm, cat, result="failed", channel=ch, code="send_failed",
                                   error=perr, title=title, text=content)
             else:
+                _receipt(sent, list(names))
                 log(f"推送了（{what}）：{m[:40]}")
                 for nm in names:
                     _audit_notify(nm, cat, result="sent", channel=ch, code="ok", title=title, text=content)
