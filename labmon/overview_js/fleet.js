@@ -887,7 +887,7 @@ function hostSharingSummary(h, meta = null) {
   const board = h.shared_board;
   if (!ME?.admin && !board) return "";
   const all = meta?.users ? meta.users.includes("*") : h.all_users || board?.all_users;
-  const count = meta?.users?.length ?? board?.member_count;
+  const count = meta?.users ? extSharedFromHost({users: meta.users}).length : board?.member_count;
   const open = all || count || (count == null && board);
   const scope = all ? "开放给全员" : count ? `开放给 ${count} 人` : open ? "已共享" : "未开放共享";
   const link = canShareHost(h) && meta?.can_share !== false
@@ -1147,8 +1147,7 @@ function hostDrawer(id) {
   } else if (c.tenancy === "personal" || c.tenancy === "owner_shared") {
     const own = isOwnStandalone(h);
     const rawUsers = Array.isArray(meta?.users) ? meta.users : null;
-    const ownerLow = (h.owner || "").toLowerCase();
-    const sharedList = rawUsers ? (h.owner ? rawUsers.filter(u => String(u).toLowerCase() !== ownerLow) : rawUsers) : null;
+    const sharedList = rawUsers ? extSharedFromHost({users: rawUsers, owner: h.owner}) : null;
     if (own || (isAdm && !isOtherPersonalStandalone(h))) {
       ownerVal = `机主 <b>${esc(h.owner || "本人")}</b>${sharedList ? (sharedList.length ? ` <span class="sm mut">· 共享给：${sharedList.map(esc).join("、")}</span>` : ` <span class="sm mut">· 未共享</span>`) : ""}`;
     } else {

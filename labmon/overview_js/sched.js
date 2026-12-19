@@ -2641,29 +2641,12 @@ function poolSelectedGpus(st) {
   }
   return tot;
 }
-function poolWeightItems(st) {
-  const f = st.form, users = st.opts?.users || [], admins = st.opts?.admins || [];
-  const byLow = new Map();
-  for (const u of users) byLow.set(u.name.toLowerCase(), {user: u.name.toLowerCase(), raw: u.name, name: u.fleet_person || u.name, admin: false});
-  for (const a of admins) byLow.set(a.name.toLowerCase(), {user: a.name.toLowerCase(), raw: a.name, name: a.fleet_person || a.name, admin: true});
-  const list = [];
-  const seen = new Set();
-  const add = low => {
-    if (!low || seen.has(low)) return;
-    seen.add(low);
-    const meta = byLow.get(low) || {user: low, raw: low, name: low, admin: false};
-    const w = f.weights[low] > 0 ? f.weights[low] : 1;
-    list.push({...meta, weight: w});
-  };
-  if (f.allMembers) for (const u of users) add(u.name.toLowerCase());
-  else for (const m of f.members) add(m);
-  for (const a of admins) {
-    const low = a.name.toLowerCase();
-    if (f.weightAdmins.has(low) || (f.weights[low] > 0 && Math.abs(f.weights[low] - 1) >= 1e-9)) add(low);
-  }
-  const tot = list.reduce((acc, r) => acc + r.weight, 0);
-  for (const r of list) r.pct = tot > 0 ? +(100 * r.weight / tot).toFixed(1) : 0;
-  return list;
+// 候选账号已正常加载；读取失败时不判定查无此人、也不允许保存（防止以不完整的成员与权重覆盖原配置）
+function poolOptsReady(st) { return !!st.opts && !st.optsErr; }
+function poolMemberModel(st) {
+  const f = st.form, norm = a => ({name: a.name, person: a.fleet_person || null});
+  return memberModel({users: (st.opts?.users || []).map(norm), admins: (st.opts?.admins || []).map(norm), members: f.members,
+    allMembers: f.allMembers, weights: f.weights, weightAdmins: f.weightAdmins, ready: poolOptsReady(st)});
 }
 function poolWeightSet(user, w) {
   if (!PM) return;
@@ -2748,6 +2731,29 @@ function memberWeightCapHtml(r, {totW = 0, gpus = 0, editW = null, can = true, b
     : `<button type="button" class="num wval" ${dataAttr}="pwe" data-v="${esc(r.user)}" aria-label="输入 ${esc(r.name)} 权重"${dis} ${tip("点击直接输入自定义权重（0–1000，不含 0）")}>×${wtxt(w)}</button>`;
   const cap = `<span class="flag wcap pw-cap"><button type="button" class="btn wb" ${dataAttr}="pwd" data-v="${esc(r.user)}" aria-label="调低权重"${!can || busy || dnTo == null ? " disabled" : ""} ${tip(dnTo == null ? "已是最低一档" : `调低到 ×${wtxt(dnTo)}`)}>−</button>${mid}<button type="button" class="btn wb" ${dataAttr}="pwu" data-v="${esc(r.user)}" aria-label="调高权重"${!can || busy || upTo == null ? " disabled" : ""} ${tip(upTo == null ? "已是最高一档" : `调高到 ×${wtxt(upTo)}`)}>+</button></span>`;
   return `<span class="pw-inline"><span class="pw-share num" data-pw-share="${esc(r.user)}">${pctTxt}${est}</span>${cap}</span>`;
+}
+// 成员勾选行与管理员权重行（poolDrawer 与共享主机抽屉共用）：u / r 来自 memberModel 的 rows / wRows
+function memberAvHtml(acct, label, color, avatarV = null) {
+  const avIn = avatarInner(acct);
+  if (avatarV && !avIn.has) return `<span class="fav sm has-av" style="--pc:${esc(color)}" aria-hidden="true"><img class="av-img" src="${esc(avatarUrl(acct, avatarV))}" alt=""></span>`;
+  return `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(color)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(label))}</span>`;
+}
+function memberRowHtml(u, wr, {allMembers = false, lock = false, memAttr = "", memVal = u.name, cap = null} = {}) {
+  const av = memberAvHtml(u.name, u.person || u.name, wr ? poolMemColor(wr.name, wr.idx) : "var(--muted)", u.avatar_v);
+  const sub = u.person && u.person !== u.name ? `<span class="sm mut">${esc(u.name)}</span>` : "";
+  return `<div class="pl-row pl-mem-row${allMembers ? " all-on" : ""}">
+      <label class="pl-lbl${allMembers ? " mut" : ""}"><input type="checkbox" ${memAttr} data-v="${esc(memVal)}"${u.checked ? " checked" : ""}${lock ? " disabled" : ""}>
+      ${av}<span class="pl-m"><span class="pl-t"><b>${esc(u.person || u.name)}</b>${sub}${u.unknown ? `<span class="badge b-warn">账号不存在</span>` : ""}</span></span></label>
+      ${wr && cap ? cap(wr) : ""}</div>`;
+}
+function memberAdminRowHtml(r, {memAttr = "", memVal = r.raw, lock = false, cap = "", actAttr = "", canRm = false, busy = false} = {}) {
+  const av = memberAvHtml(r.raw || r.user, r.name, poolMemColor(r.name, r.idx));
+  const tag = r.explicit ? "label" : "span";
+  const ck = r.explicit ? `<input type="checkbox" ${memAttr} data-v="${esc(memVal)}" checked${lock ? " disabled" : ""}>` : "";
+  const rm = canRm && r.wAdmin ? `<button type="button" class="btn mini-btn" ${actAttr}="pwrmadm" data-v="${esc(r.user)}"${busy ? " disabled" : ""} ${tip("移除管理员自定义权重并恢复默认 ×1")}>移除</button>` : "";
+  return `<div class="pl-row pl-mem-row">
+      <${tag} class="pl-lbl">${ck}${av}<span class="pl-m"><span class="pl-t"><b>${esc(r.name)}</b>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}<span class="badge b-mute">管理员</span></span></span></${tag}>
+      <span class="pw-inline">${cap}${rm}</span></div>`;
 }
 function poolDrawer(id) {
   const isNew = !id;
@@ -2877,8 +2883,9 @@ function poolDrawer(id) {
       </details>` : "";
   const removedHosts = !isNew ? [...st.origHosts].filter(x => !f.hosts.has(x)) : [];
   const homeIntro = `<div class="sm mut" style="margin-bottom:6px">同池主机须共用调度目录。单条多卡任务（<code>gpus=N</code>）只在同一台物理机运行，不跨机拼卡。</div>`;
+  const optsErrHtml = `<div class="rn-err">${esc(st.optsErr || "尚未读到候选主机与成员")} <button type="button" class="lnk" data-pl="optsretry"${st.busy ? " disabled" : ""}>重试</button></div>`;
   const hostsBody = st.loading ? `<div class="empty">正在读取主机清单…</div>`
-    : st.optsErr ? `<div class="rn-err">${esc(st.optsErr)}</div>`
+    : st.optsErr ? optsErrHtml
     : !can ? `<div class="empty">${POOL_LAN_TIP}</div>`
     : (st.note ? `<div class="rn-state" style="margin-bottom:8px">${esc(st.note)}</div>` : "")
       + homeIntro
@@ -2891,55 +2898,26 @@ function poolDrawer(id) {
     ? `<span class="sm mut">共享调度目录：<code>${esc(targetHome)}</code></span>`
     : `<span class="sm mut">同池主机须共用同一共享调度目录</span>`;
 
-  // 池成员与调度权重合并为单一成员列表（#1110）：按小写账号去重并排除已升管理员的 extraMems，勾选成员后行尾展示紧凑唯一的 [−] ×1 [+] 步进/直输胶囊
-  const users = st.opts?.users || [], admins = st.opts?.admins || [];
-  const knownLow = new Set([...users, ...admins].map(u => u.name.toLowerCase()));
-  const seenUser = new Set();
-  const userItems = [];
-  for (const u of users) {
-    const low = u.name.toLowerCase();
-    if (!low || seenUser.has(low)) continue;
-    seenUser.add(low);
-    userItems.push(u);
-  }
-  for (const m of f.members) {
-    const low = String(m || "").toLowerCase();
-    if (!low || knownLow.has(low) || seenUser.has(low)) continue;
-    seenUser.add(low);
-    userItems.push({name: low, fleet_person: null, unknown: true});
-  }
-  const wRows = !st.loading && can ? poolWeightItems(st) : [];
-  const wByUser = new Map(wRows.map((r, i) => [r.user, {...r, idx: i}]));
+  // 池成员与调度权重合并为单一成员列表（#1110）：成员身份统一由 memberModel 解析，显式管理员只在管理员行出现一次
+  const ready = poolOptsReady(st);
+  const mm = can && ready ? poolMemberModel(st) : {rows: [], wRows: [], totW: 0, adminsLeft: []};
+  const wRows = mm.wRows, totW = mm.totW;
+  const wByUser = new Map(wRows.map(r => [r.user, r]));
   const selGpus = poolSelectedGpus(st);
-  const totW = wRows.reduce((a, r) => a + r.weight, 0);
   const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9);
-  const adminsLeft = admins.filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
-  const admAddHtml = can && !st.loading && adminsLeft.length
-    ? `<div class="pw-adms">${adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-pl="pwaddadm" data-v="${esc(a.name.toLowerCase())}"${dis}>+ 为管理员 ${esc(a.fleet_person || a.name)} 设权重</button>`).join("")}</div>` : "";
+  const admAddHtml = can && ready && mm.adminsLeft.length
+    ? `<div class="pw-adms">${mm.adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-pl="pwaddadm" data-v="${esc(a.low)}"${dis}>+ 为管理员 ${esc(a.person || a.name)} 设权重</button>`).join("")}</div>` : "";
   const wCapHtml = r => memberWeightCapHtml(r, {totW, gpus: selGpus, editW: f.editW, can, busy: st.busy, dataAttr: "data-pl", winAttr: "data-plwin"});
-  const memRows = userItems.map(u => {
-    const low = u.name.toLowerCase(), ck = f.allMembers || f.members.has(low), lock = !can || st.busy || f.allMembers;
-    const wr = ck ? wByUser.get(low) : null;
-    const avIn = avatarInner(u.name);
-    const c = wr ? poolMemColor(wr.name, wr.idx) : "var(--muted)";
-    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(u.fleet_person || u.name))}</span>`;
-    return `<div class="pl-row pl-mem-row${f.allMembers ? " all-on" : ""}">
-      <label class="pl-lbl${f.allMembers ? " mut" : ""}"><input type="checkbox" data-plf="member" data-v="${esc(low)}"${ck ? " checked" : ""}${lock ? " disabled" : ""}>
-      ${av}<span class="pl-m"><span class="pl-t"><b>${esc(u.fleet_person || u.name)}</b>${u.fleet_person && u.fleet_person !== u.name ? `<span class="sm mut">${esc(u.name)}</span>` : ""}${u.unknown ? `<span class="badge b-warn">账号不存在</span>` : ""}</span></span></label>
-      ${wr ? wCapHtml(wr) : ""}</div>`;
-  }).join("");
-  const admWeightRows = wRows.filter(r => r.admin).map((r, i) => {
-    const idx = wByUser.get(r.user)?.idx ?? i;
-    const c = poolMemColor(r.name, idx), avIn = avatarInner(r.raw || r.user);
-    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
-    return `<div class="pl-row pl-mem-row">
-      <span class="pl-lbl">${av}<span class="pl-m"><span class="pl-t"><b>${esc(r.name)}</b>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}<span class="badge b-mute">管理员</span></span></span></span>
-      <span class="pw-inline">${wCapHtml(r)}<button type="button" class="btn mini-btn" data-pl="pwrmadm" data-v="${esc(r.user)}"${dis} ${tip("移除管理员自定义权重并恢复默认 ×1")}>移除</button></span></div>`;
-  }).join("");
-  const weightResetBtn = can && !st.loading && wRows.length
+  const memLock = !can || st.busy;
+  const memRows = mm.rows.map(u => memberRowHtml(u, u.checked ? wByUser.get(u.low) : null,
+    {allMembers: f.allMembers, lock: memLock || f.allMembers, memAttr: 'data-plf="member"', memVal: u.low, cap: wCapHtml})).join("");
+  const admWeightRows = wRows.filter(r => r.admin).map(r => memberAdminRowHtml(r,
+    {memAttr: 'data-plf="member"', memVal: r.user, lock: memLock, cap: wCapHtml(r), actAttr: "data-pl", canRm: true, busy: memLock})).join("");
+  const weightResetBtn = can && ready && wRows.length
     ? `<button type="button" class="btn mini-btn" data-pl="pwreset"${st.busy || !anyCustomW ? " disabled" : ""} ${tip(anyCustomW ? "把本池所有成员权重重置为 ×1（均分）" : "当前已全部均分")}>恢复均分</button>` : "";
   const memWeightBody = st.loading ? `<div class="empty">正在读取账号列表…</div>`
     : !can ? `<div class="empty">${POOL_LAN_TIP}</div>`
+    : !ready ? optsErrHtml
     : `<div class="sm mut" style="margin-bottom:6px">管理员默认有权使用所有算力池；勾选普通用户成员后可在行尾调整本池调度权重（省略或 ×1 为均分，按「竞争期用量 ÷ 权重」排序）。</div>`
       + (wRows.length ? poolWeightBar(wRows, selGpus, {id: "plwbar"}) : "")
       + `<div class="pl-list">
@@ -2951,7 +2929,7 @@ function poolDrawer(id) {
       + admAddHtml;
 
   // 固定底栏 + 编辑态 popConfirm 删除确认
-  const vErr = can && !st.loading ? poolValidation(st) : "";
+  const vErr = can && !st.loading ? (poolOptsReady(st) ? poolValidation(st) : "候选主机与成员未读到，重试后再保存") : "";
   const delOpen = !isNew && popIs("pl-del", id);
   const delWarn = hasAct ? `<div class="rk-need"><div>该算力池当前仍有 ${listsN} 条没跑完的清单。</div>
     <label class="sm pop-ck"><input type="checkbox" data-plf="forceDel"${f.forceDel ? " checked" : ""}${st.busy ? " disabled" : ""}> 强制删除（不中断已在主机上运行的任务，在跑的行原样跑完）</label></div>` : "";
@@ -2986,7 +2964,7 @@ function poolInput(t, how) {
     if (how === "input") {
       PENDING = true;
       const err = poolValidation(PM), sb = document.querySelector('[data-pl="save"]'), ve = document.getElementById("plverr"), en = document.getElementById("plentry"), uw = document.getElementById("plurpwarn");
-      if (sb) sb.disabled = PM.busy || PM.loading || !!err;
+      if (sb) sb.disabled = PM.busy || PM.loading || !!err || !poolOptsReady(PM);
       if (ve) ve.textContent = err;
       if (en && k === "id") { const p = f.id.trim(); en.textContent = p ? (p === "pool" ? "pool" : `pool:${p}`) : "pool:<id>"; }
       if (uw && k === "user_root_prefix") uw.style.display = (f.allMembers || f.members.size > 0) && !f.user_root_prefix.trim() ? "" : "none";
@@ -3051,10 +3029,11 @@ async function poolAct(act, d) {
     st.dirty = true;
     return render(false);
   }
+  if (act === "optsretry") return poolLoadOpts(st);
   if (act === "pwrmadm" && d.v) {
+    // 只删自定义权重，保留管理员的显式成员授权（与共享主机抽屉一致）
     const low = String(d.v).toLowerCase();
     f.weightAdmins.delete(low);
-    f.members.delete(low);
     delete f.weights[low];
     if (f.editW?.user === low) f.editW = null;
     st.dirty = true;
@@ -3098,12 +3077,13 @@ async function poolAct(act, d) {
     return;
   }
   if (act === "save") {
+    if (!poolOptsReady(st)) return;
     const verr = poolValidation(st);
     if (verr) { st.err = verr; return render(false); }
     st.busy = true; st.err = null; render(false);
     try {
       const mw = {};
-      for (const r of poolWeightItems(st)) {
+      for (const r of poolMemberModel(st).wRows) {
         if (Math.abs(r.weight - 1) >= 1e-9) mw[r.user] = r.weight;
       }
       const payload = {

@@ -747,6 +747,45 @@ function _ciKey(obj, n) {
   for (const k of Object.keys(obj)) if (k.toLowerCase() === low) return k;
   return null;
 }
+/**
+ * 共享主机与共有池共用的成员身份模型（唯一实现）：按小写账号去重；显式成员里的管理员只进管理员行；
+ * 候选已正常加载（ready）时查无此人的显式成员才标 unknown，且不进权重条与预计卡数；全员开放时不再列查无此人的旧成员。
+ * @param {{users?: any[], admins?: any[], members?: Iterable<string>, allMembers?: boolean, weights?: Record<string, number>, weightAdmins?: Set<string> | null, ready?: boolean}} [o]
+ */
+function memberModel({users = [], admins = [], members = [], allMembers = false, weights = {}, weightAdmins = null, ready = true} = {}) {
+  const lowOf = x => String(x || "").trim().toLowerCase();
+  const userBy = new Map(), admBy = new Map(), memBy = new Map();
+  for (const a of admins) { const low = lowOf(a?.name); if (low && !admBy.has(low)) admBy.set(low, a); }
+  for (const u of users) { const low = lowOf(u?.name); if (low && !admBy.has(low) && !userBy.has(low)) userBy.set(low, u); }
+  for (const m of members || []) { const low = lowOf(m); if (low && low !== "*" && !memBy.has(low)) memBy.set(low, String(m).trim()); }
+  const item = (u, low, extra = {}) => ({name: String(u.name).trim(), person: u.person || null, avatar_v: u.avatar_v || null, low, ...extra});
+  // 普通成员行：已开通的普通用户 + 未解析的显式成员（加载中或失败时不标查无此人）
+  const rows = [...userBy].map(([low, u]) => item(u, low, {checked: allMembers || memBy.has(low)}));
+  if (!allMembers) {
+    for (const [low, nm] of memBy) {
+      if (!userBy.has(low) && !admBy.has(low)) rows.push({name: nm, person: null, avatar_v: null, low, checked: true, unknown: !!ready});
+    }
+  }
+  const wRows = [], seen = new Set();
+  const custom = low => weights?.[low] > 0 && Math.abs(weights[low] - 1) >= 1e-9;
+  const add = (low, u, admin) => {
+    if (seen.has(low)) return;
+    seen.add(low);
+    const raw = String(u?.name || low).trim();
+    wRows.push({user: low, raw, name: u?.person || raw, admin, explicit: !allMembers && memBy.has(low), wAdmin: admin && (!!weightAdmins?.has(low) || custom(low)), weight: weights?.[low] > 0 ? weights[low] : 1});
+  };
+  if (allMembers) for (const [low, u] of userBy) add(low, u, false);
+  else for (const [low, nm] of memBy) {
+    if (userBy.has(low)) add(low, userBy.get(low), false);
+    else if (admBy.has(low)) add(low, admBy.get(low), true);
+    else if (!ready) add(low, {name: nm}, false);
+  }
+  for (const [low, a] of admBy) if (weightAdmins?.has(low) || custom(low)) add(low, a, true);
+  const totW = wRows.reduce((acc, r) => acc + r.weight, 0);
+  wRows.forEach((r, i) => { r.idx = i; r.pct = totW > 0 ? +(100 * r.weight / totW).toFixed(1) : 0; });
+  const adminsLeft = [...admBy].filter(([low]) => !seen.has(low)).map(([low, a]) => item(a, low));
+  return {rows, wRows, totW, adminsLeft, adminLows: new Set(admBy.keys())};
+}
 function avatarInfo(n, kind = "user") {
   if (!LIVE || !n) return null;
   const low = String(n).toLowerCase();

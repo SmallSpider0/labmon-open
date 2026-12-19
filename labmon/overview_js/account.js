@@ -1515,7 +1515,7 @@ function userPickerFiltered(list, {exclude = "", excludeList = null, query = "",
     const nm = String(s || "").trim(), low = nm.toLowerCase();
     if (!nm || exSet.has(low) || seen.has(low)) continue;
     seen.add(low);
-    base.push({name: nm, person: null, avatar_v: null});
+    base.push({name: nm, person: null, avatar_v: null, missing: true});
   }
   if (!q) return base;
   return base.filter(u => u.name.toLowerCase().includes(q) || (u.person && u.person.toLowerCase().includes(q)));
@@ -1532,15 +1532,17 @@ function userPickerChipsHtml({key, mode = "multi", selected, exclude = "", exclu
   const selLow = new Set(selArr.map(x => String(x || "").toLowerCase()));
   const items = userPickerFiltered(list, {exclude, excludeList, query, selected: selArr});
   if (!items.length) return `<div class="upick-empty">${esc(emptyText)}</div>`;
+  const ready = extCandsReady();
   return items.map(u => {
     const low = u.name.toLowerCase();
     const lockedLbl = lockedBadges && Object.prototype.hasOwnProperty.call(lockedBadges, low) ? lockedBadges[low] : "";
     const on = !lockedLbl && selLow.has(low);
     const dis = disabled || !!lockedLbl;
+    const gone = ready && u.missing ? `<span class="badge b-warn tag-sm">账号不存在</span>` : "";
     return `<button type="button" class="upick-chip${on ? " on" : ""}${lockedLbl ? " is-locked" : ""}" role="${mode === "single" ? "radio" : "checkbox"}" aria-checked="${on}" data-upick="${esc(key)}" data-upick-mode="${mode}" data-u="${esc(u.name)}" ${dis ? "disabled" : ""}>
       ${accAv(u.name, " xs", u.avatar_v)}
       <span class="upick-name">${esc(u.name)}</span>
-      ${u.person && u.person !== u.name ? `<span class="upick-sub">${esc(u.person)}</span>` : ""}
+      ${u.person && u.person !== u.name ? `<span class="upick-sub">${esc(u.person)}</span>` : ""}${gone}
       ${lockedLbl ? `<span class="badge b-mute tag-sm">${esc(lockedLbl)}</span>` : (on ? `<span class="upick-ck" aria-hidden="true">✓</span>` : "")}
     </button>`;
   }).join("");
@@ -1702,56 +1704,28 @@ function extNormWeights(raw) {
   }
   return out;
 }
+// 快照 D.accounts（带角色）与实时候选合并：快照滞后时不遮蔽新开通的账号；ready 仅在候选正常加载后为真，用于判定查无此人
+function extCandsReady() { return extCandsList() !== null && !EXT_CANDS.err; }
 function extAccountsSplit() {
   const cands = extCandsList() || [];
   const candByLow = new Map(cands.map(c => [String(c.name || "").toLowerCase(), c]));
-  const rawAccs = Array.isArray(D.accounts) && D.accounts.length ? D.accounts : null;
+  const meLow = ME?.admin ? String(ME.name || "").toLowerCase() : "";
   const users = [], admins = [], seen = new Set();
-  if (rawAccs) {
-    for (const a of rawAccs) {
-      const nm = String(a?.name || "").trim(), low = nm.toLowerCase();
-      if (!nm || seen.has(low)) continue;
-      seen.add(low);
-      const c = candByLow.get(low);
-      const item = {name: nm, person: a.person || c?.person || null, avatar_v: c?.avatar_v || null, role: a.role === "admin" ? "admin" : "user"};
-      (item.role === "admin" ? admins : users).push(item);
-    }
-  } else {
-    const meLow = ME?.admin ? String(ME.name || "").toLowerCase() : "";
-    for (const c of cands) {
-      const nm = String(c?.name || "").trim(), low = nm.toLowerCase();
-      if (!nm || seen.has(low)) continue;
-      seen.add(low);
-      const isA = !!meLow && low === meLow;
-      const item = {name: nm, person: c.person || null, avatar_v: c.avatar_v || null, role: isA ? "admin" : "user"};
-      (isA ? admins : users).push(item);
-    }
-  }
-  return {users, admins};
-}
-function extWeightItems(f) {
-  const {users, admins} = extAccountsSplit();
-  const byLow = new Map();
-  for (const u of users) byLow.set(u.name.toLowerCase(), {user: u.name.toLowerCase(), raw: u.name, name: u.person || u.name, admin: false});
-  for (const a of admins) byLow.set(a.name.toLowerCase(), {user: a.name.toLowerCase(), raw: a.name, name: a.person || a.name, admin: true});
-  const list = [], seen = new Set();
-  const add = low => {
-    if (!low || seen.has(low)) return;
+  const put = (a, isA) => {
+    const nm = String(a?.name || "").trim(), low = nm.toLowerCase();
+    if (!nm || seen.has(low)) return;
     seen.add(low);
-    const meta = byLow.get(low) || {user: low, raw: low, name: low, admin: false};
-    const w = f.weights?.[low] > 0 ? f.weights[low] : 1;
-    list.push({...meta, weight: w});
+    const c = candByLow.get(low);
+    const item = {name: nm, person: a.person || c?.person || null, avatar_v: c?.avatar_v || null, role: isA ? "admin" : "user"};
+    (isA ? admins : users).push(item);
   };
-  if (f.allMembers) {
-    for (const u of users) add(u.name.toLowerCase());
-  } else {
-    for (const m of f.users || []) add(String(m).toLowerCase());
-  }
-  for (const a of admins) {
-    const low = a.name.toLowerCase();
-    if (f.weightAdmins?.has(low) || (f.weights?.[low] > 0 && Math.abs(f.weights[low] - 1) >= 1e-9)) add(low);
-  }
-  return list;
+  for (const a of Array.isArray(D.accounts) ? D.accounts : []) put(a, a?.role === "admin");
+  for (const c of cands) put(c, !!meLow && String(c?.name || "").trim().toLowerCase() === meLow);
+  return {users, admins, ready: extCandsReady()};
+}
+function extMemberModel(f) {
+  const {users, admins, ready} = extAccountsSplit();
+  return memberModel({users, admins, members: f.users || [], allMembers: !!f.allMembers, weights: f.weights || {}, weightAdmins: f.weightAdmins, ready});
 }
 function extWeightSet(user, w) {
   if (!EXT?.team || EXT.form.weight_pool) return;
@@ -1940,9 +1914,11 @@ function extRevokedInfo(st) {
     ]);
     origList = [...names];
   }
+  // 公共主机上管理员默认可用，后端不撤其权；个人主机共享给管理员则按实际授权算
+  const keepAdm = f.host_mode === "public" ? new Set(extAccountsSplit().admins.map(a => a.name.toLowerCase())) : null;
   const revoked = origList.filter(u => {
     const low = String(u).toLowerCase();
-    return low && low !== "*" && low !== newOwnerLow && !curSet.has(low);
+    return low && low !== "*" && low !== newOwnerLow && !curSet.has(low) && !keepAdm?.has(low);
   });
   let running = 0, queued = 0, queues = 0;
   const byUser = [];
@@ -1955,45 +1931,27 @@ function extRevokedInfo(st) {
   }
   return {revoked, running, queued, queues, byUser};
 }
-function extPublicMemRowsHtml(st, dis) {
+function extCandsErrHtml() {
+  return `<div class="rn-err">加载成员列表失败：${esc(EXT_CANDS.err)} <button type="button" class="lnk" data-upick-act="reload">重试</button></div>`;
+}
+function extPublicMemRowsHtml(st, dis, mm = extMemberModel(st.form)) {
   if (!(Array.isArray(D.accounts) && D.accounts.length) && extCandsList() === null) {
-    if (EXT_CANDS.err) {
-      return `<div class="rn-err">加载成员列表失败：${esc(EXT_CANDS.err)} <button type="button" class="lnk" data-upick-act="reload">重试</button></div>`;
-    }
+    if (EXT_CANDS.err) return extCandsErrHtml();
     return `<div class="empty">${EXT_CANDS.load ? "正在加载成员列表…" : "暂无成员数据"}</div>`;
   }
-  const f = st.form, {users} = extAccountsSplit();
+  const f = st.form;
   const q = String(st.pickQ?.users || "").trim().toLowerCase();
-  const knownLow = new Set(users.map(u => u.name.toLowerCase()));
-  const selSet = new Set((f.users || []).map(x => String(x).toLowerCase()));
-  const items = [...users];
-  for (const m of f.users || []) {
-    const low = String(m || "").toLowerCase();
-    if (!low || low === "*" || knownLow.has(low)) continue;
-    knownLow.add(low);
-    items.push({name: m, person: null, avatar_v: null, role: "user", unknown: true});
-  }
   const filtered = (!f.allMembers && q)
-    ? items.filter(u => u.name.toLowerCase().includes(q) || (u.person && u.person.toLowerCase().includes(q)))
-    : items;
-  const wRows = extWeightItems(f);
-  const wByUser = new Map(wRows.map((r, i) => [r.user, {...r, idx: i}]));
-  const totW = wRows.reduce((a, r) => a + r.weight, 0);
+    ? mm.rows.filter(u => u.name.toLowerCase().includes(q) || (u.person && u.person.toLowerCase().includes(q)))
+    : mm.rows;
+  const wByUser = new Map(mm.wRows.map(r => [r.user, r]));
   const hostGpus = ((D.hosts || []).find(x => x.id === st.id)?.status?.info?.gpus || []).length;
   const can = !f.weight_pool && ME?.admin && canOps();
-  return filtered.map(u => {
-    const low = u.name.toLowerCase(), ck = f.allMembers || selSet.has(low), lock = !!dis || f.allMembers;
-    const wr = ck ? wByUser.get(low) : null;
-    const avIn = avatarInner(u.name);
-    const c = wr ? poolMemColor(wr.name, wr.idx) : "var(--muted)";
-    const av = u.avatar_v && !avIn.has
-      ? `<span class="fav sm has-av" style="--pc:${esc(c)}" aria-hidden="true"><img class="av-img" src="${esc(avatarUrl(u.name, u.avatar_v))}" alt=""></span>`
-      : `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(u.person || u.name))}</span>`;
-    return `<div class="pl-row pl-mem-row${f.allMembers ? " all-on" : ""}">
-      <label class="pl-lbl${f.allMembers ? " mut" : ""}"><input type="checkbox" data-extf="ext_mem" data-v="${esc(u.name)}"${ck ? " checked" : ""}${lock ? " disabled" : ""}>
-      ${av}<span class="pl-m"><span class="pl-t"><b>${esc(u.person || u.name)}</b>${u.person && u.person !== u.name ? `<span class="sm mut">${esc(u.name)}</span>` : ""}${u.unknown ? `<span class="badge b-warn">账号不存在</span>` : ""}</span></span></label>
-      ${wr ? memberWeightCapHtml(wr, {totW, gpus: hostGpus, editW: f.editW, can: !!can, busy: st.busy, dataAttr: "data-ext", winAttr: "data-extwin"}) : ""}</div>`;
-  }).join("") || `<div class="empty">${q ? "没有匹配的成员" : "还没有已开通的普通用户账号（可在「人员与账号」开通）。"}</div>`;
+  const cap = r => memberWeightCapHtml(r, {totW: mm.totW, gpus: hostGpus, editW: f.editW, can: !!can, busy: st.busy, dataAttr: "data-ext", winAttr: "data-extwin"});
+  const rows = filtered.map(u => memberRowHtml(u, u.checked ? wByUser.get(u.low) : null,
+    {allMembers: f.allMembers, lock: !!dis || f.allMembers, memAttr: 'data-extf="ext_mem"', memVal: u.name, cap})).join("");
+  return (EXT_CANDS.err ? extCandsErrHtml() : "")
+    + (rows || `<div class="empty">${q ? "没有匹配的成员" : "还没有已开通的普通用户账号（可在「人员与账号」开通）。"}</div>`);
 }
 function extSearchInput(el) {
   if (!EXT) return;
@@ -2254,12 +2212,10 @@ function extRevokeConfirmBox(st, dis) {
   </div>`;
 }
 function extPublicAuthWeightHtml(st, dis) {
-  const f = st.form, pools = D.pool?.pools || [], {admins} = extAccountsSplit();
+  const f = st.form, pools = D.pool?.pools || [];
   const wpObj = f.weight_pool ? extPoolById(f.weight_pool) : null;
   const isAnchored = !!wpObj;
-  const wRows = extWeightItems(f);
-  const wByUser = new Map(wRows.map((r, i) => [r.user, {...r, idx: i}]));
-  const totW = wRows.reduce((a, r) => a + r.weight, 0);
+  const mm = extMemberModel(f), wRows = mm.wRows, totW = mm.totW;
   const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9);
   const hostGpus = ((D.hosts || []).find(x => x.id === st.id)?.status?.info?.gpus || []).length;
   const scopeSeg = `<div class="field ext-span"><span>开放成员</span><div class="seg form-seg" role="radiogroup" aria-label="开放成员">
@@ -2294,17 +2250,12 @@ function extPublicAuthWeightHtml(st, dis) {
   const notice = isAnchored
     ? `<div class="sm mut">当前同步自 ${esc(wpObj.label || wpObj.id)}。只改本机权重，请切换到「本机单独配置」。</div>` : "";
   const barHtml = poolWeightBar(wRows, hostGpus, {id: "extwbar"});
-  const admWeightRows = wRows.filter(r => r.admin).map((r, i) => {
-    const idx = wByUser.get(r.user)?.idx ?? i;
-    const c = poolMemColor(r.name, idx), avIn = avatarInner(r.raw || r.user);
-    const av = `<span class="fav sm${avIn.has ? " has-av" : ""}" style="--pc:${esc(c)}" aria-hidden="true">${avIn.has ? avIn.html : esc(pabbr(r.name))}</span>`;
-    return `<div class="pl-row pl-mem-row">
-      <span class="pl-lbl">${av}<span class="pl-m"><span class="pl-t"><b>${esc(r.name)}</b>${r.raw && r.name !== r.raw ? `<span class="sm mut">${esc(r.raw)}</span>` : ""}<span class="badge b-mute">管理员</span></span></span></span>
-      <span class="pw-inline">${memberWeightCapHtml(r, {totW, gpus: hostGpus, editW: f.editW, can: !!canEditW, busy: st.busy, dataAttr: "data-ext", winAttr: "data-extwin"})}${canEditW ? `<button type="button" class="btn mini-btn" data-ext="pwrmadm" data-v="${esc(r.user)}"${dis} ${tip("移除管理员自定义权重并恢复默认 ×1")}>移除</button>` : ""}</span></div>`;
-  }).join("");
-  const adminsLeft = admins.filter(a => !wRows.some(r => r.user === a.name.toLowerCase()));
-  const admAddHtml = canEditW && adminsLeft.length
-    ? `<div class="pw-adms">${adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-ext="pwaddadm" data-v="${esc(a.name.toLowerCase())}"${dis}>+ 为管理员 ${esc(a.person || a.name)} 设权重</button>`).join("")}</div>` : "";
+  const admWeightRows = wRows.filter(r => r.admin).map(r => memberAdminRowHtml(r, {
+    memAttr: 'data-extf="ext_mem"', memVal: r.raw, lock: !!dis,
+    cap: memberWeightCapHtml(r, {totW, gpus: hostGpus, editW: f.editW, can: !!canEditW, busy: st.busy, dataAttr: "data-ext", winAttr: "data-extwin"}),
+    actAttr: "data-ext", canRm: canEditW, busy: !!dis})).join("");
+  const admAddHtml = canEditW && mm.adminsLeft.length
+    ? `<div class="pw-adms">${mm.adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-ext="pwaddadm" data-v="${esc(a.low)}"${dis}>+ 为管理员 ${esc(a.person || a.name)} 设权重</button>`).join("")}</div>` : "";
   const searchBar = !f.allMembers
       ? `<div class="upick-bar" style="margin-bottom:6px">
           <input class="ain upick-q" type="search" data-extq="users" value="${esc(st.pickQ?.users || "")}" placeholder="按账号或姓名筛选…" autocomplete="off" ${dis}>
@@ -2312,7 +2263,7 @@ function extPublicAuthWeightHtml(st, dis) {
           <button type="button" class="btn mini-btn" data-ext="mem_all" ${dis}>全选</button>
           <button type="button" class="btn mini-btn" data-ext="mem_clear" ${dis || !(f.users || []).length ? "disabled" : ""}>清空</button>
         </div>` : "";
-  const listHtml = `${searchBar}<div class="pl-list" id="ext-pub-memlist">${extPublicMemRowsHtml(st, dis)}</div>${admWeightRows ? `<div class="pl-list">${admWeightRows}</div>` : ""}${admAddHtml}`;
+  const listHtml = `${searchBar}<div class="pl-list" id="ext-pub-memlist">${extPublicMemRowsHtml(st, dis, mm)}</div>${admWeightRows ? `<div class="pl-list">${admWeightRows}</div>` : ""}${admAddHtml}`;
   const weightSec = `<div class="field ext-span" style="margin-top:4px">
       <div class="ext-w-hd"><b>成员调度权重</b>${helpTip("pool_weight")}<span class="sp"></span>${resetBtn}</div>
       ${modeSeg}${notice}${barHtml}${listHtml}
