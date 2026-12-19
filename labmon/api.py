@@ -938,7 +938,8 @@ def _worker_pool_fit(pcfg: dict, rest: list[str], project: str | None, lst: bool
     fit_fence: dict = {}
     if len(rest) == 2:
         QCTL.check_queue_path(rest[0], rest[1])
-        uf, uf_child = QCTL.check_user_root_fence(who, rest[0], pcfg, jobs=rest[1])
+        uf, uf_child = QCTL.check_user_root_fence(who, rest[0], pcfg, project=project, jobs=rest[1],
+                                                  registered_source=pcfg["host_id"])
         if uf:
             fit_fence = {"user_fence": uf, "user_fence_child": uf_child}
     rc, out = 3, ""
@@ -1017,6 +1018,7 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
     """核对清单路径与项目归属，保留登记时要用的池或主机配置。"""
     add_fence: dict = {}
     add_pool, add_host_cfg = None, None
+    snap = None
     if (sub == "add" or (sub == "fit" and lst)) and len(rest) == 2:
         QCTL.check_queue_path(rest[0], rest[1])
         target_pool = QCTL.pool_for_target(hid, who=who)
@@ -1030,8 +1032,13 @@ def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None
                 add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None) or EP.active_agent_host(str(hid))
                 t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
                 t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared")
-            QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
-        uf, uf_child = QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project, jobs=rest[1], home=rm_home, require_child=(sub == "add"))
+            snap = snapshot()
+            QCTL.check_cross_project(rest[0], rest[1], project, snap, home=t_home, host=hid, standalone=t_sa)
+        uf, uf_child = QCTL.check_user_root_fence(
+            who, rest[0], target_pool, host_cfg=add_host_cfg, hid=hid, project=project, jobs=rest[1],
+            home=rm_home, require_child=(sub == "add"), snap=snap,
+            registered_source=hid if sub == "fit" else None,
+        )
         if uf:
             add_fence = {"user_fence": uf, "user_fence_child": uf_child}
     return add_fence, add_pool, add_host_cfg

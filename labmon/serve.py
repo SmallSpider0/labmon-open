@@ -4687,7 +4687,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_project_init(self, act: str, body: dict, who: U.Ident) -> None:
         name = body.get("name") or None
-        if name is not None and (not isinstance(name, str) or "/" in name or name in (".", "..") or "\x00" in name):
+        if name is not None and not isinstance(name, str):
             raise U.Denied(400, "项目目录名称要是单个目录名")
         host = _str_field(body, "host")
         r = A.project_init(host, name, who=who)
@@ -5280,9 +5280,14 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
             if err := PJ.check_compute_target(pid, to, who=who):
                 raise ConfigError(err)
             to_dom = _domain(to, it)
-            try:                                       # 目录围栏（池的 user_root_prefix、公共与他人共享的独立主机；域按会领它的主机所在池，#671 B4）：搬过去同样要守
-                QCTL.check_user_root_fence(who, root, QCTL.pool_for_target(to, who=who) if to != DOMAIN else None,
-                                           host_cfg=to_h, hid=to, project=pid, jobs=jobs, home=to_dom[1] if to == DOMAIN and to_dom else None)
+            try:
+                root, jobs = QCTL.check_queue_path(root, jobs)
+                prefix, child = QCTL.check_user_root_fence(
+                    who, root, QCTL.pool_for_target(to, who=who) if to != DOMAIN else None,
+                    host_cfg=to_h, hid=to, project=pid, jobs=jobs, require_child=True,
+                    registered_source=frm,
+                    home=to_dom[1] if to == DOMAIN and to_dom else None,
+                )
             except QCTL.QueueError as e:
                 raise ConfigError(str(e)) from e
             if frm and frm != to:
@@ -5302,6 +5307,8 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
                 if reason := A.unknown_project(pid, require=True):
                     raise ConfigError(reason)
                 rc, out = W.run_out("add", to, [root, jobs], project=pid, stop=it.get("stop") or None,
+                                    **({"who": who} if who else {}),
+                                    **({"user_fence": prefix, "user_fence_child": child} if prefix else {}),
                                     **({"home": to_dom[1]} if to == DOMAIN and to_dom else {}),
                                     **({"expect_project": pid} if (own or non_owner_mv) else {}))
             text = " ".join(out.strip().splitlines()[-2:])

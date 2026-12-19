@@ -5,6 +5,7 @@ import re
 import unicodedata
 from typing import Any, Callable, Literal, Mapping, NamedTuple, TypedDict
 
+from .worker import pure as WP
 from .worker.pure import POOL_ID_RE, is_abs_path, matching_mount, norm_path, sensitive_root_reason
 
 DEFAULT_WORKER_HOME_DIR = "labmon"
@@ -318,3 +319,114 @@ def resolve_member_dirs(account: str, host_or_domain: str | Mapping[str, Any], *
     if _dir_key(primary) in occupied:
         raise ValueError(f"存储域 {domain} 的候选目录已被占用，请管理员确认绑定")
     return MemberDirs(primary, (), "discovered" if candidates else "new")
+
+
+class ProjectDirs(NamedTuple):
+    """个人前缀、范围说明与实盘校验参数。别名只用于已有清单。"""
+    prefix: str | None = None
+    label: str = ""
+    child: bool = False
+    aliases: tuple[str, ...] = ()
+    work: str = ""
+    outside: bool = False
+    shared: str = ""
+
+    def base(self, fallback: str = "") -> str:
+        root = self.prefix or fallback or self.work
+        return projects_dir(root) if root else ""
+
+    def reuse(self, root: str) -> bool:
+        """共享盘新增清单不沿用别名或其他成员的登记。"""
+        return not self.shared or _inside(root, self.base(), True)
+
+
+def projects_dir(prefix: str) -> str:
+    """前缀可能已包含 projects，项目初始化与清单推导只追加一次。"""
+    base = prefix.rstrip("/")
+    return base if base.endswith("/projects") else f"{base}/projects"
+
+
+def allow_outside_root(h: Mapping[str, Any], owner: str | None, account: str | None) -> bool:
+    """只给开启原地运行的机主，保留无用户的内部调用。"""
+    return bool(h.get("allow_outside_root") and (account is None or owner == account.lower()))
+
+
+def _expand_user_prefix(tmpl: str, account: str, person: str | None, directory: str) -> str:
+    if not any(tok in tmpl for tok in WP.USER_PREFIX_PLACEHOLDERS):
+        return WP.list_path(tmpl, account)
+    return norm_path(tmpl.replace("{user}", account).replace("{user_lower}", account.lower())
+                     .replace("{person}", person or account).replace("{disk_dir}", directory))
+
+
+def project_dirs(account: str, label: str, *, work: str = "", shared: str = "",
+                 member: MemberDirs | None = None, template: str = "", person: str | None = None,
+                 outside: bool = False) -> ProjectDirs:
+    """统一生成新建前缀和旧目录范围。标准布局仅允许 projects 下的项目子目录。"""
+    # 旧池常预填标准模板。命名域的目录名只取本域绑定，不借用全局计量表。
+    if shared and template:
+        for token in WP.USER_PREFIX_PLACEHOLDERS:
+            base = WP.list_path(shared, token)
+            if norm_path(template) in (base, projects_dir(base)):
+                template = ""
+                break
+
+    def prefix(directory: str) -> str:
+        if template:
+            return _expand_user_prefix(template, account, person, directory)
+        if work:
+            return WP.list_path(work, f"users/{account.lower()}/projects")
+        return projects_dir(WP.list_path(shared, directory))
+
+    primary = prefix(member.primary if member else "")
+    aliases = tuple(prefix(d) for d in member.allowed if d != member.primary) if member else ()
+    return ProjectDirs(primary, label, not template, aliases, work, outside, shared)
+
+
+def _tilde_prefix_ok(nr: str, tilde_pref: str, require_child: bool) -> bool:
+    """当受控前缀含 ~/（远端 HOME 未知）时按路径段严格比对，绝不用看板本机 HOME 展开远端路径。"""
+    rel_segs = WP.path_parts(tilde_pref[2:])
+    nr_segs = WP.path_parts(nr)
+    if not rel_segs or len(nr_segs) < len(rel_segs) + 1:
+        return False
+    win = bool(WP.WIN_DRIVE_RE.match(nr))
+    norm = (lambda s: s.lower()) if win else (lambda s: s)
+    want = [norm(s) for s in rel_segs]
+    got = [norm(s) for s in nr_segs]
+    min_after = 1 if require_child else 0
+    # 前置至少 1 段 HOME（如 /root、/home/lab、C:/Users/lab），且后置满足 require_child
+    max_start = len(got) - len(want) - min_after
+    for i in range(1, max_start + 1):
+        if got[i:i + len(want)] == want:
+            return True
+    return False
+
+
+def _inside(root: str, prefix: str, child: bool) -> bool:
+    if prefix.startswith("~/") and not root.startswith("~/"):
+        return _tilde_prefix_ok(root, prefix, child)
+    return WP.path_under(root, prefix) and (not child or WP.path_key(root) != WP.path_key(prefix))
+
+
+def project_fence(dirs: ProjectDirs, root: str, *, create: bool = False, init_base: bool = False,
+                  registered: Callable[[], bool] | None = None) -> tuple[str | None, bool]:
+    """选择实际命中的围栏，供 worker 复核。旧项目只按已核实的具体根目录放行。"""
+    if not dirs.prefix:
+        return None, False
+    if init_base and WP.path_key(root) == WP.path_key(dirs.base()):
+        return dirs.prefix, False
+    child = dirs.child or create
+    if _inside(root, dirs.prefix, child):
+        return dirs.prefix, child
+    if not create:
+        for alias in dirs.aliases:
+            if _inside(root, alias, child):
+                return alias, child
+    if dirs.work:
+        if _inside(root, projects_dir(dirs.work), True) and registered and registered():
+            return projects_dir(dirs.work), True
+        if (dirs.outside and not _inside(root, WP.list_path(dirs.work, "users"), False)
+                and not _inside(dirs.work, root, False) and not _inside(dirs.prefix, root, False)
+                and not _inside(projects_dir(dirs.work), root, False)):
+            return None, False
+    hint = f"{dirs.prefix}/<项目>/" if child else f"{dirs.prefix}/"
+    raise ValueError(f"{dirs.label}要求清单目录位于 {hint} 下（当前：{root}）")

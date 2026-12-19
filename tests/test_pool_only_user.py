@@ -194,9 +194,12 @@ class PoolOnlyUserBackendTest(_PoolFixture, MediumTest):
             self.assertIn(f"{root}/self/projects/", cm.exception.msg)
         with self.assertRaises(QCTL.QueueError):
             QCTL.check_user_root_fence(self.alice, root, host_cfg=hc, jobs="lab/pa/q.txt")
-        for rel in ("self/projects/p", "projects/p", "public/p", "lab2/p", "weights/p", "datasets/p"):
-            QCTL.check_user_root_fence(self.alice, str(self.shared / rel), host_cfg=hc)
-        self.assertIsNone(QCTL.user_root_prefix_for(self.alice, host_cfg=hc, enforce=False)[0])
+        QCTL.check_user_root_fence(self.alice, str(self.shared / "self/projects/p"), host_cfg=hc)
+        for rel in ("projects/p", "public/p", "lab2/p", "weights/p", "datasets/p"):
+            for who in (self.alice, self.boss):
+                with self.assertRaises(QCTL.QueueError):
+                    QCTL.check_user_root_fence(who, str(self.shared / rel), host_cfg=hc)
+        self.assertEqual(QCTL.user_root_prefix_for(self.alice, host_cfg=hc, enforce=False)[0], root + "/self/projects")
         hc["user_root_prefix"] = root + "/team/{user_lower}/projects"
         self.assertEqual(QCTL.user_root_prefix_for(self.boss, host_cfg=hc, enforce=False)[0], root + "/team/boss/projects")
         self.assertIsNone(QCTL.user_root_prefix_for(self.boss, host_cfg=hc)[0])
@@ -928,7 +931,8 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
             self.hf.write_text(self.hf.read_text().replace(str(self.shared / "admin"), str(self.shared)))
             rc, out = W.project_init("pool:h800", "bare", who=self.alice)
             self.assertEqual(rc, 0, out)
-            self.assertTrue((self.shared / "projects/bare").is_dir(), out)
+            self.assertTrue((self.shared / "alice/projects/bare").is_dir(), out)
+            self.assertFalse((self.shared / "projects/bare").exists())
 
     # ---------- 2. project_init pool[:<id>] + 围栏 + SSH 255 回退 + HTTP 路由 ----------
     def test_project_init_pool_fence_fallback_and_http(self):

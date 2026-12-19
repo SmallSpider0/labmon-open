@@ -884,8 +884,14 @@ user_root_prefix = "/data/lab/{user}"
                 with self.assertRaises(QC.QueueError):
                     A.worker("add", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa", who=alice)
                 self.assertEqual(calls, [])
-                with self.assertRaisesRegex(CF.ConfigError, "清单目录位于 /data/lab/alice/ 下"):
-                    S.reg_move("domain", [{"host": "h1", "project": "pa", "root": "/data/lab/pa", "jobs": "jobs/q.txt"}], who=alice)
+                items = [{"host": "h1", "project": "pa", "root": "/data/lab/pa", "jobs": "jobs/q.txt"}]
+                with self.assertRaisesRegex(CF.ConfigError, "项目 pa 不属于你"):
+                    S.reg_move("domain", items, who=alice)
+                for owner in (None, "alice"):
+                    with self.subTest(owner=owner):
+                        PJ.set_owner("pa", owner, "boss")
+                        with self.assertRaisesRegex(CF.ConfigError, "清单目录位于 /data/lab/alice/<项目>/ 下"):
+                            S.reg_move("domain", items, who=alice)
                 self.assertEqual(calls, [])
         with mock.patch.object(P.PJ, "compute_scope", return_value={"static_hosts": ["h3"], "borrowed_hosts": []}):
             self.assertEqual(QC.domain_fence_pools("pa"), [])

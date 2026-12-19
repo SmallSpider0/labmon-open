@@ -1796,7 +1796,7 @@ class LabmonAgent:
         dr = _expand(p.get("data_root") or self.data_root)
         standalone = bool(p.get("standalone", True))
         name = p.get("name")
-        if name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(name)):
+        if name and (name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(name))):
             return {"ok": False, "rc": 2, "error": "非法项目名"}
         proj_rel = p.get("proj_rel")
         proj_base = p.get("proj_base")
@@ -1814,6 +1814,11 @@ class LabmonAgent:
                 return {"ok": False, "rc": 2, "error": "非法项目相对目录"}
             pbase = os.path.join(dr, *raw_pr.replace("\\", "/").split("/"))
             custom_base = True
+        if custom_base:
+            wp = _load_worker_pure(self.worker_home, require="project_fence_paths")
+            paths = wp.project_fence_paths(pbase) if wp else (pbase, os.path.dirname(pbase))
+            if any(os.path.islink(path) for path in paths) or (name and os.path.islink(os.path.join(pbase, name))):
+                return {"ok": False, "rc": 2, "error": "项目目录不能是符号链接"}
         os.makedirs(dr, exist_ok=True)
         dirs = ["envs", "datasets", "weights", "archive"]
         if standalone:

@@ -17,7 +17,7 @@ COMMON = "labmon/common.js"
 MODEL = "labmon/colab_pool/model.py"
 USERS = "labmon/users.py"
 LEASE = "labmon/lease.py"
-QUEUE = "labmon/queuectl.py"
+STORAGE = "labmon/storage.py"
 
 
 @dataclass(frozen=True)
@@ -59,10 +59,9 @@ RULES = (
         ("labmon/colab_host.py", "build_colab_new_argv")), "COLAB_ACCEL_SPECS"),
     Rule("ENDED_VIEW", "已结束实例可见范围", 180, USERS, "_ended_view", (
         ("labmon/colab_pool/drive_plan.py", "attach_history"),)),
-    Rule("FENCE", "个人目录围栏", 193, QUEUE, "user_root_prefix_for", (
-        (QUEUE, "_expand_user_prefix"), (QUEUE, "_standalone_user_fence"),
-        ("labmon/workerctl.py", "project_init"), ("labmon/worker/disk.py", "WorkDisk.summary")),
-        "check_user_root_fence", implementations=("_configured_prefix", "_disk_prefix", "_check_prefix")),
+    Rule("FENCE", "个人目录围栏", 193, STORAGE, "project_dirs", (
+        ("labmon/worker/disk.py", "WorkDisk.summary"),),
+        "project_fence", implementations=("_expand_user_prefix", "project_dirs.prefix", "_inside")),
 )
 
 
