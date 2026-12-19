@@ -58,8 +58,15 @@ def shared_roots(h: Mapping[str, Any]) -> list[str]:
     return shared_mounts(_shared(h))
 
 
-def public_root(h: Mapping[str, Any]) -> str:
-    """公共资源优先取覆盖工作根的共享挂载点，缺省沿用工作根。"""
+def public_root(h: Mapping[str, Any], *, home_kind: str | None = None) -> str:
+    """独立机只认配置的工作根，临时实例的公共挂载由执行端显式指定。"""
+    if home_kind is None:
+        from .caps import caps_of_entry
+        home_kind = caps_of_entry(h, pool_map={}).home[0]
+    if home_kind == "ephemeral":
+        return str((h.get("status") or {}).get("public_root") or "")
+    if h.get("data_root_defaulted"):
+        return ""
     work = storage_root(h)
     return shared_mount_for(_shared(h), work) or work.rstrip("/")
 

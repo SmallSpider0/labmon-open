@@ -93,6 +93,7 @@ class _HostTraits(_HostId, storage.HostStorage, total=False):
     member_account: str | None
     member_holder: str | None
     data_root: str | None
+    data_root_defaulted: bool
     borrow: dict | None
     lease_until: str | None
     lease_days: float | None
@@ -493,6 +494,7 @@ ENV_PATH_KEYS: frozenset[str] = frozenset({
     "KA_BIN",
     "LABMON_DATA_ROOT",
     "LABMON_SHARED_ROOT",
+    "LABMON_PUBLIC_ROOT",
     "LABMON_LOCAL",
     "LABMON_USER_ROOT_PREFIX",
     "LABMON_USER_FENCE",
@@ -520,7 +522,10 @@ def host_env(
         env["KA_BIN"] = str(h["ka_bin"])
     if h.get("data_root"):
         env["LABMON_DATA_ROOT"] = str(h["data_root"])
-    if c.home[0] == "shared" and (root := storage.public_root(h)):
+    root = storage.public_root(h, home_kind=c.home[0])
+    if c.home[0] != "ephemeral" or root:
+        env["LABMON_PUBLIC_ROOT"] = root
+    if c.home[0] == "shared" and root:
         env["LABMON_SHARED_ROOT"] = root
         mounts = storage.shared_roots(h)
         if len(mounts) > 1:
@@ -1128,12 +1133,12 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         _check_fleet_usage,
     ),
     "task_env": FeatureSpec(
-        "统一任务环境变量（$LABMON_PROJ / $LABMON_SHARED / 硬件自省）",
-        "统一 worker 执行端为任务注入只读项目/共享路径及硬件自省变量（LABMON_GPU_TYPE / LABMON_VRAM_GIB / LABMON_RAM_GIB；推模式 Notebook track / attach 不拉起子进程）",
+        "统一任务环境变量（$LABMON_PROJ / $LABMON_PUBLIC / $LABMON_SHARED / 硬件自省）",
+        "统一 worker 执行端为任务注入只读项目、公共资源和共享盘路径及硬件自省变量（LABMON_GPU_TYPE / LABMON_VRAM_GIB / LABMON_RAM_GIB；推模式 Notebook track / attach 不拉起子进程）",
         lambda c, _rt: (
             (True, "")
             if c.runner == "worker"
-            else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_SHARED 与硬件自省环境变量；需统一队列与环境变量请改用 `labmon queue new colab:<池主> jobs.txt`")
+            else (False, "该临时实例为主动上报模式（Notebook track / attach），不经 worker 启动子进程，不自动注入 $LABMON_PROJ / $LABMON_PUBLIC / $LABMON_SHARED 与硬件自省环境变量；需统一队列与环境变量请改用 `labmon queue new colab:<池主> jobs.txt`")
         ),
     ),
     "colab_drive_share": FeatureSpec(

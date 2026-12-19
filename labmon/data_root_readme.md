@@ -1,8 +1,8 @@
 # 共享盘目录（labmon 管理）
 
-本目录是工作根 `data_root`。项目放在 `project init` 返回的项目目录，任务用 `$LABMON_PROJ` 访问。归档放在工作根的 `archive/<日期>/`。执行器、登记与状态保存在 `worker_home`。只在获授权的目录内写入，临时文件、缓存和中间产物放容器 `/tmp`。
+本目录是工作根 `data_root`。共享盘项目默认放在 `<共享根>/<本人目录>/projects/<项目>`，以 `project init` 返回路径为准，任务用 `$LABMON_PROJ` 访问。归档放在工作根的 `archive/<日期>/`。执行器、登记与状态保存在 `worker_home`。只在获授权的目录内写入，临时文件、缓存和中间产物放容器 `/tmp`。
 
-以下路径相对 `project init` 提示的公共资源根 `$LABMON_SHARED`。工作根可能是它的子目录。例如工作根为 `/data/shared/sub`、挂载点为 `/data/shared` 时，共用环境在 `/data/shared/envs`。
+以下路径相对 `project init` 提示的公共资源根 `$LABMON_PUBLIC`。共享盘上它与 `$LABMON_SHARED` 相同。工作根可能是它的子目录。例如工作根为 `/data/shared/sub`、挂载点为 `/data/shared` 时，共用环境在 `/data/shared/envs`。
 
 ```
 envs/<名称>/         共享 Python 环境，按版本命名（如 py311-torch2.4-cu124）；已有只读共用，新版本直接按最终路径建独立子目录

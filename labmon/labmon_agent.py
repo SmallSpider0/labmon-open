@@ -775,7 +775,7 @@ class LabmonAgent:
         env.pop("LABMON_TOKEN", None)
         return env
 
-    _ENV_PATH_KEYS = ("LABMON_DATA_ROOT", "LABMON_SHARED_ROOT", "LABMON_LOCAL", "LABMON_USER_ROOT_PREFIX", "LABMON_USER_FENCE", "KA_BIN")
+    _ENV_PATH_KEYS = ("LABMON_DATA_ROOT", "LABMON_SHARED_ROOT", "LABMON_PUBLIC_ROOT", "LABMON_LOCAL", "LABMON_USER_ROOT_PREFIX", "LABMON_USER_FENCE", "KA_BIN")
 
     def _apply_env_overlay(self, env: Dict[str, str], src: Optional[Dict[str, str]]) -> None:
         if not isinstance(src, dict):
@@ -784,10 +784,11 @@ class LabmonAgent:
             if k in ("LABMON_AGENT_TOKEN", "LABMON_TOKEN", "LABMON_HOME"):
                 continue
             if isinstance(k, str) and isinstance(v, str) and (k.startswith("LABMON_") or k == "KA_BIN"):
-                env[k] = _expand(v) if k in self._ENV_PATH_KEYS else v
+                env[k] = _expand(v) if v and k in self._ENV_PATH_KEYS else v
 
     def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None) -> Dict[str, str]:
         env = self._clean_child_env()
+        env.pop("LABMON_PUBLIC_ROOT", None)
         env.pop("LABMON_SHARED_MOUNTS", None)
         env.pop("LABMON_SHARED_ROOT", None)  # 只接受本次主机配置或显式挂载的 Drive
         with self._cfg_lock:
@@ -1820,7 +1821,8 @@ class LabmonAgent:
             if any(os.path.islink(path) for path in paths) or (name and os.path.islink(os.path.join(pbase, name))):
                 return {"ok": False, "rc": 2, "error": "项目目录不能是符号链接"}
         os.makedirs(dr, exist_ok=True)
-        dirs = ["envs", "datasets", "weights", "archive"]
+        resources = ("envs", "datasets", "weights")
+        dirs = [*resources, "archive"]
         if standalone:
             dirs.extend(["labmon", ".tmp"])
         for d in dirs:
@@ -1836,18 +1838,19 @@ class LabmonAgent:
         if isinstance(p.get("readme"), str) and p["readme"]:
             _write_atomic(os.path.join(dr, "README.md"), p["readme"])
         lines = []
-        for sub in ("envs", "datasets", "weights"):
+        for sub in resources:
             sd = os.path.join(dr, sub)
             items = sorted(os.listdir(sd)) if os.path.isdir(sd) else []
             lines.append("%s/：%s" % (sub, " ".join(items)))
+        lines.append("资源目录：%s/{%s}" % (dr, ",".join(resources)))
         pbase_disp = pbase.rstrip("/\\")
         if name:
             if standalone:
                 lines.append("已建 %s/%s/（含 code/、queues/、runs/）" % (pbase_disp, name))
             else:
                 lines.append("已建 %s/%s/" % (pbase_disp, name))
-        elif custom_base:
-            lines.append("个人项目目录：%s/" % pbase_disp)
+        else:
+            lines.append("%s项目目录：%s/" % ("个人" if custom_base else "", pbase_disp))
         return {"ok": True, "rc": 0, "out": "\n".join(lines) + "\n"}
 
     def _op_project_worker_state(self, p: dict) -> dict:
@@ -2641,6 +2644,9 @@ class EphemeralAgent(LabmonAgent):
         env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
         if self.drive_root:
             env["LABMON_SHARED_ROOT"] = self.drive_root
+        public = env.get("LABMON_PUBLIC_ROOT") or os.environ.get("LABMON_PUBLIC_ROOT") or self.drive_root
+        if public:
+            env["LABMON_PUBLIC_ROOT"] = _expand(public)
         if self.ckpt_dir:
             env["LABMON_CKPT_DIR"] = self.ckpt_dir
         if self.colab_pool:

@@ -284,25 +284,25 @@ def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
                          enforce: bool = True, host_map: dict | None = None, home: str | None = None,
                          preview: bool = False) -> tuple[str | None, str, bool]:
     """返回（个人前缀、目标说明、是否必须有子目录）。enforce=False 用于默认引导，管理员也按本人展开。"""
-    try:
-        dirs = project_layout(who, pool_cfg=pool_cfg, host_cfg=host_cfg, hid=hid, project=project,
-                              home=home, host_map=host_map, enforce=enforce)
-    except _DiskDirConflict:
-        if preview:  # 列表只省略冲突的目录，实际创建必须报错。
-            return None, "", False
-        raise
+    dirs = project_layout(who, pool_cfg=pool_cfg, host_cfg=host_cfg, hid=hid, project=project,
+                          home=home, host_map=host_map, enforce=enforce, preview=preview)
     return dirs.prefix, dirs.label, dirs.child
 
 
 def project_layout(who: U.Ident | None, *, pool_cfg: dict | None = None, host_cfg: dict | None = None,
                    hid: str | None = None, project: str | None = None, home: str | None = None,
-                   host_map: dict | None = None, enforce: bool = False) -> storage.ProjectDirs:
+                   host_map: dict | None = None, enforce: bool = False, preview: bool = False) -> storage.ProjectDirs:
     """初始化、清单推导和列表共用。旧主机没有个人前缀时只用唯一工作根。"""
     roots: set[str] = set()
     hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
     for pcfg, hosts in _directory_targets(pool_cfg, hc, hid, project, home=home, host_map=host_map):
         if who:
-            dirs = _target_dirs(who, pcfg, hosts, enforce)
+            try:
+                dirs = _target_dirs(who, pcfg, hosts, enforce)
+            except _DiskDirConflict:
+                if preview:  # 列表省略冲突的目录，实际创建仍报错。
+                    return storage.ProjectDirs()
+                raise
             if dirs.prefix:
                 return dirs
         roots.update(str(h["data_root"]) for h in hosts if h.get("data_root"))

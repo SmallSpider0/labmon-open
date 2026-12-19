@@ -895,6 +895,9 @@ def host_defaults(h: dict) -> dict:
     if pub_sa and h.get("member_weights") is not None:
         mw = check_member_weights(h.get("member_weights"), f"主机 {hid}")
     urp = check_user_root_prefix(h.get("user_root_prefix"), f"主机 {hid} 的", allow_tilde=True)
+    # 缺省目录供 worker 自身使用，未指定工作根时不宣告公共资源。
+    if standalone and "data_root" not in h:
+        h = dict(h, data_root_defaulted=True)
     default_root = STANDALONE_DATA_ROOT if standalone else "/data/labmon"
     h = {**MAINT_DEFAULTS, "port": 22, "python": "python3", "data_root": default_root, **h}
     _check_maintenance(h)

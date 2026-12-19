@@ -24,6 +24,7 @@ from . import platform as PF
 from . import pool as P
 from . import projects as PJ
 from . import queuectl as QCTL
+from . import storage
 from . import users as U
 from . import workerctl as W
 from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
@@ -244,6 +245,7 @@ def colab_pool_summary(pool: Mapping[str, Any]) -> dict[str, Any]:
 
     return {
         "pool_id": pid,
+        "public_root": "", "project_root": "",
         "label": label,
         "owner": owner,
         "role": role,
@@ -439,6 +441,7 @@ def _ephemeral_host_rows(who: U.Ident | None, snap_raw: dict, project: str | Non
         e_gpus = e_info.get("gpus") if isinstance(e_info, dict) else None
         eph_out.append({
             **_host_gpu_notes(e),
+            "public_root": storage.public_root(e, home_kind=ec.home[0]) if ec.runner == "worker" else "", "project_root": "",
             "id": str(e["id"]),
             "label": e.get("label") or str(e["id"]),
             "project": e.get("project"),
@@ -455,17 +458,26 @@ def _ephemeral_host_rows(who: U.Ident | None, snap_raw: dict, project: str | Non
     return eph_out
 
 
+def _directory_fields(who: U.Ident | None, h: dict, pool: dict | None, full: dict) -> dict:
+    """与 project init 共用个人目录，Agent 工作根优先展示已经上报的绝对路径。"""
+    dirs = QCTL.project_layout(who, host_cfg=h, pool_cfg=pool, host_map=full, preview=True)
+    public = storage.public_root(h)
+    if public.startswith("~/") and dirs.work:
+        public = dirs.work
+    return {"public_root": public, "project_root": dirs.base(), "user_root": dirs.prefix}
+
+
 def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: dict, scope: dict | None,
-                          filter_other: bool, snap_raw: dict, snap_hosts: dict) -> list[dict]:
+                          allowed: set[str] | None, snap_raw: dict, snap_hosts: dict) -> list[dict]:
     """按项目范围筛选主机，按管理权补充共享成员与托管公钥指纹。"""
     keys = ("id", "returned", "ssh", "port", "label", "borrow", "owner", "lease_until", "python",
             "cpu_quota", "mem_quota_gb", "vram_quota_gb", "mps_vram_gb", "allow_shared_gpu", "allow_outside_root")
     from . import exthost as EH
     out = []
     for raw in user_hosts():
-        if filter_other and is_other_private_host(raw, who):
-            continue
         hid = str(raw.get("id"))
+        if is_other_private_host(raw, who) or (allowed is not None and hid not in allowed):
+            continue
         if scope is not None and (raw.get("returned") or hid not in scope["hosts"]):
             continue
         h = full.get(hid) or raw
@@ -500,6 +512,7 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
         se_gpus = se_info.get("gpus") if isinstance(se_info, dict) else None
         row = {
             **{k: raw.get(k) for k in keys},
+            **_directory_fields(who, h, hp, full),
             "transport": tr,
             "lease_end": le,
             "worker_home": h.get("worker_home"),
@@ -544,14 +557,6 @@ def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: 
     return out
 
 
-def _pool_data_root(p: dict, full: dict) -> str | None:
-    for hid in list(p.get("active_hosts") or []) + list(p.get("hosts") or []):
-        hc_p = full.get(str(hid))
-        if hc_p and hc_p.get("data_root"):
-            return str(hc_p["data_root"])
-    return None
-
-
 def _pool_row(p: dict, full: dict, snap_hosts: dict, who: U.Ident | None) -> dict:
     act_ids = [str(x) for x in (p.get("active_hosts") or [])]
     online_cnt = 0
@@ -572,11 +577,13 @@ def _pool_row(p: dict, full: dict, snap_hosts: dict, who: U.Ident | None) -> dic
         p_state = f"{online_cnt}/{len(act_ids)} 在线"
     else:
         p_state = f"{len(act_ids)} 台在用"
+    members = act_ids + list(p.get("hosts") or [])
+    host = next((full[k] for k in members if full.get(k, {}).get("data_root")), {})
     p_tags = [{"k": "pool", "text": "共有池·独占" if p["exclusive"] else "共有池·开放"}]
     return {
         "id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
         "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"],
-        "data_root": _pool_data_root(p, full), "user_root": QCTL.user_root_prefix_for(who, preview=True, pool_cfg=p, enforce=False, host_map=full)[0],
+        "data_root": host.get("data_root"), **_directory_fields(who, host, p, full),
         "online_hosts": online_cnt,
         "state_text": p_state,
         "gpus_text": _gpus_summary(all_gpus) if all_gpus else "-",
@@ -603,7 +610,7 @@ def _colab_pool_rows(who: U.Ident | None, scope: Mapping[str, Any] | None = None
 def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     """GET /api/hosts：用户级主机清单里的主机（labmon host list、labmon borrow 不给参数时列）。没有清单时 missing 是它的路径。
     传了 project 时经唯一三层求值 projects.compute_scope(project, who=who) 过滤为该项目当前可用主机、共有算力池与借用机，并附 compute_scope 摘要（#357）。
-    管理员（或 who=None）默认排除他人私有的 member_auto 主机及其 home_with 引用（#236）；普通用户交由 serve.py 按 access 筛选本人可用主机（含本人 member_auto）。
+    管理员（或 who=None）默认排除他人私有的 member_auto 主机及其 home_with 引用（#236）；普通用户按现有存储授权筛选本人可用主机（含本人 member_auto）。
     worker_home 已补缺省值；home_with 是与它共用 worker_home 的别的在用主机（config.home_peers，#35 A；已归还或独立机为 []）。
     每台主机附带服务端唯一实现 caps / tags（caps.host_tags）与实时状态/卡汇总；顶层 ephemeral_hosts 列出当前用户可见的在线临时实例（不依赖 hosts.toml，#690 U9 / S4）；
     顶层 colab_pools 列出当前用户可用 Colab 池脱敏摘要（#1210，严格仅本人所属池，异常温和降级）。
@@ -619,20 +626,26 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             res["project"] = project
             res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
         return res
-    filter_other = who is None or who.role == "admin"
     act_all = active_hosts()
-    act = own_hosts(who, hosts=act_all) if filter_other else act_all
     full = {str(h["id"]): h for h in all_hosts()}
     try:
         pm = pools()
     except ConfigError:
         pm = {}
+    allowed = None
+    visible_pools = pm
+    if who is not None and who.role != "admin":
+        visible_pools = P.user_pools(who, pm)
+        allowed = U._storage_hosts(who, U.access(who, snap_raw), visible_pools)
+        act = [h for h in act_all if str(h["id"]) in allowed]
+    else:
+        act = own_hosts(who, hosts=act_all)
     scope = PJ.compute_scope(project, who=who, hosts=act_all, pool_map=pm) if project else None
     if scope is not None:
         act = [h for h in act if str(h.get("id")) in scope["hosts"]]
     snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if isinstance(e, dict) and e.get("id")}
-    out = _configured_host_rows(who, act, full, pm, scope, filter_other, snap_raw, snap_hosts)
-    p_out = [_pool_row(p, full, snap_hosts, who) for p in pm.values() if scope is None or p["id"] in scope["pools"]]
+    out = _configured_host_rows(who, act, full, pm, scope, allowed, snap_raw, snap_hosts)
+    p_out = [_pool_row(p, full, snap_hosts, who) for p in visible_pools.values() if scope is None or p["id"] in scope["pools"]]
     cp_out = _colab_pool_rows(who, scope)
 
     res = {"missing": None, "hosts": out, "pools": p_out, "ephemeral_hosts": eph_out, "colab_pools": cp_out}

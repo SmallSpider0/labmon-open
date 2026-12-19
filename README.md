@@ -44,6 +44,8 @@ labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.
 
 快速安装：登录后在「我的账号 → 账号与安装」复制 AI 上手指令或对应平台的一键安装命令（离线环境展开「无 GitHub / 离线环境备用」）；装完由本人在终端运行 `labmon login`，再用 `labmon host list` 核对权限。看到版本提示时运行 `labmon update`。维护者开发本机看板可在仓库里运行 `python3 -m pip install -e .`。
 
+用 `labmon host list --json` 查看本人可用的公共资源根 `public_root` 和项目父目录 `project_root`。`labmon project init <主机或池> demo` 返回实际项目目录。任务用 `$LABMON_PROJ` 访问项目，用 `$LABMON_PUBLIC/{datasets,weights,envs}` 访问公共资源。仅跨机共享时检查 `$LABMON_SHARED`，独立机上它为空。详见[任务目录](docs/worker.md#共享盘)。
+
 **配套 skill**：[skills/lab-experiments](skills/lab-experiments/SKILL.md) 是给编码智能体的统一操作规程。
 
 - **安装脚本安装**：随命令行一同安装并随 `labmon update` 同步更新（覆盖 Claude Code、Codex、Antigravity、Cursor 入口，已有自定义目录或软链不覆盖；新装 AI 客户端后跑 `labmon skill sync` 补齐；细节见 [api.md「客户端分发」](docs/api.md#客户端分发)）。`labmon wait` 检测到 skill 更新时会唤醒会话一次（`skill_updated`）提示重读。
@@ -87,7 +89,7 @@ labmon worker status srv-a | fit srv-a 任务名… | fit srv-a ROOT JOBS --list
 labmon pool pause pool:lab --minutes 30 --allow proj-a --reason "腾空四卡"  # 内网管理员，省略 --allow 全拦，也可把池入口换成主机 ID
 labmon pool resume pool:lab                    # 提前恢复该目标，在跑任务不受影响
 labmon pause <项目> [--until 11-10] [--now] [--host srv-a] | resume | focus <项目> --until … | unfocus | drain srv-a | undrain srv-a   # 临时指令（项目的缺省所有主机；--until：11-10、11-10 18:30、明天 9:00、+30m、+3h）
-labmon project init srv-a [项目]           # 按共享盘目录规范建目录
+labmon project init shared01 [项目]        # 建个人项目目录，列出公共资源
 labmon project archive|restore <项目 id>  # 项目做完了收起（要求暂时没实验；移除登记、撤权重与指令、看板不再采集，不删数据）/ 加回
 
 labmon host list | return <id> [--now] | restore <id>    # 主机清单：在用 / 借来的 / 已归还，共用共享盘的几台

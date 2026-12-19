@@ -254,6 +254,10 @@ def _cmd_host_list(rest: list[str]) -> int:
         print("[labmon] 当前账号暂无可用主机或共有算力池：请联系管理员分配主机或加入共有算力池，也可通过 labmon host add 接入个人主机或使用 Colab 临时实例。")
         printed = True
     groups: dict = {}                   # 共用 worker 目录的在用主机按目录分组（#35 A；旧看板没有 home_with 时不打）
+    for item in (*pools_list, *hosts_list, *eph_list):
+        if "public_root" in item:
+            target = item.get("host_id") or item["id"]
+            print(f"  {target}  $LABMON_PUBLIC：{item['public_root'] or '—'}  你的项目目录：{item.get('project_root') or '—'}")
     for h in (*hosts_list, *eph_list):
         for note in h.get("gpu_notes") or ():
             print(f"  {h['id']} {note}")
@@ -264,16 +268,20 @@ def _cmd_host_list(rest: list[str]) -> int:
         order = [str(h["id"]) for h in hosts_list if str(h["id"]) in ids]
         print(f"  共用 worker 目录 {home}（同一块共享盘，放在这块盘上的文件各台都读得到）：{'、'.join(order)}")
     for p in pools_list:
-        u_root = p.get("user_root")
-        d_root = p.get("data_root")
-        if u_root:
-            print(f"  {p['host_id']} 你的项目目录：{u_root}（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
-        elif d_root:
-            print(f"  {p['host_id']} 共享盘目录：{str(d_root).rstrip('/')}/projects/（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
+        # 旧看板只有个人前缀和工作根。新看板明确留空时不能猜目录。
+        path = p.get("project_root", p.get("user_root"))
+        if "project_root" not in p and not path and p.get("data_root"):
+            path = str(p["data_root"]).rstrip("/") + "/projects/"
+        if path:
+            target = p["host_id"]
+            label = "你的项目目录" if p.get("user_root") else "共享盘目录"
+            legacy = f"{label}：{path}  " if "project_root" not in p else ""
+            print(f"  {target} {legacy}共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {target}")
     if colab_pools:
         if printed:
             print()
         print(format_colab_pools(colab_pools, section=True))
+        print("  Colab 池按任务分配项目目录，$LABMON_PUBLIC 以实例挂载为准。")
     if a.project and not hosts_list and not pools_list and not eph_list and not colab_pools:
         print(f"[labmon] 项目 {a.project} 当前范围内暂无可用主机或算力池：请前往看板项目「管理 → 主机与队列 → 可用算力」开启")
     return 0

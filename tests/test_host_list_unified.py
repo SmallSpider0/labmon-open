@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import re
 import time
 import unittest
@@ -27,7 +28,7 @@ from labmon import queuectl as QCTL
 from labmon import state as ST
 from labmon import users as U
 from tests.sizes import MediumTest, SmallTest  # noqa: E402
-from tests.fixtures import isolated  # noqa: E402
+from tests.fixtures import host_table_rows, isolated  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -268,7 +269,7 @@ class UnifiedHostListIntegrationTest(MediumTest):
 
     def _assert_admin_rows(self, lines):
         # 2. 池、常驻、共享独立、外租、借用、离线、已归还与在线临时实例全部在同一张表
-        by_key = {ln.strip().split()[0]: ln for ln in lines[2:] if "|" in ln}
+        by_key = host_table_rows(lines)
         self.assertIn("pool:main", by_key)
         self.assertIn("1/1 在线", by_key["pool:main"])
         self.assertIn("1×A6000", by_key["pool:main"])
@@ -330,6 +331,60 @@ class UnifiedHostListIntegrationTest(MediumTest):
         self.assertIn("1×T4", out)
         self.assertIn("Mac MPS", out)
         self.assertNotIn("colab-l4-boss", out)
+
+    def test_directory_fields_for_visible_hosts_and_cli(self):
+        self.hf.write_text("""
+[storage.shared01]
+root = "/data/shared"
+[[hosts]]
+id = "shared01"
+ssh = "shared01"
+storage = "shared01"
+users = ["bob"]
+[[hosts]]
+id = "workstation01"
+ssh = "workstation01"
+standalone = true
+owner = "alice"
+users = ["bob"]
+data_root = "/data/work"
+allow_outside_root = true
+[[hosts]]
+id = "other01"
+ssh = "other01"
+standalone = true
+owner = "alice"
+data_root = "/data/hidden"
+""")
+        result = A.hosts(who=self.bob)
+        expected = {"shared01": ("/data/shared", "/data/shared/bob/projects"),
+                    "workstation01": ("/data/work", "/data/work/users/bob/projects")}
+        self.assertEqual({h["id"] for h in result["hosts"]}, set(expected))
+        self.assertNotIn("/data/hidden", json.dumps(result))
+        for args in (["list"], ["list", "--json"]):
+            buf = io.StringIO()
+            with mock.patch.object(CLI, "_call", return_value=result), contextlib.redirect_stdout(buf):
+                self.assertEqual(CLI.cmd_host(args), 0)
+            out = buf.getvalue()
+            self.assertNotIn("/data/hidden", out)
+            if "--json" in args:
+                rows = json.loads(out)["hosts"]
+                self.assertEqual({h["id"]: (h["public_root"], h["project_root"]) for h in rows}, expected)
+            else:
+                for hid, (public, base) in expected.items():
+                    self.assertIn(f"{hid}  $LABMON_PUBLIC：{public}  你的项目目录：{base}", out)
+
+    def test_ephemeral_public_root_only_from_worker(self):
+        cfg = EP._agent_host_cfg(dict(host_id="vm1", project="proj-b", data_root="/data/work"))
+        for public in ("", "/data/shared"):
+            raw = _agent_raw({"public_root": public}, t=self.now)
+            e = O._host_entry(cfg, raw, None, False, None, self.state_root, self.now)
+            e.update(ephemeral=True, project="proj-b")
+            with mock.patch.object(A, "snapshot", return_value={"hosts": [e]}):
+                row, = A.hosts(who=self.bob)["ephemeral_hosts"]
+                self.assertEqual(row["public_root"], public)
+                self.assertEqual(row["project_root"], "")
+                self.assertFalse(A.hosts(who=self.boss)["ephemeral_hosts"])
 
     def test_cli_unsupported_ops_use_caps_supports_without_leaking_others(self):
         """CLI 对在线临时实例执行不支持操作时统一走 caps.supports() 返回自然中文原因，且绝不泄露他人临时实例。"""
@@ -429,7 +484,7 @@ class UnifiedHostListIntegrationTest(MediumTest):
         with mock.patch.object(CLI, "_call", return_value=r_admin), contextlib.redirect_stdout(buf):
             rc = CLI.cmd_host(["list"])
         self.assertEqual(rc, 0)
-        srv_line = next(ln for ln in buf.getvalue().splitlines() if ln.strip().startswith("srv-self"))
+        srv_line = host_table_rows(buf.getvalue().splitlines())["srv-self"]
         self.assertIn("续租中", srv_line)
         self.assertNotIn("离线", srv_line)
 
@@ -467,6 +522,7 @@ class SkillRewriteConsistencyTest(SmallTest):
             "看到某个标签时多做一步",
             "$LABMON_PROJ",
             "$LABMON_SHARED",
+            "$LABMON_PUBLIC/{datasets,weights,envs}",
             "after=",
             "共有池·独占",
             "借自",
@@ -506,6 +562,7 @@ class SkillRewriteConsistencyTest(SmallTest):
 
     def test_lists_three_column_storage_table(self):
         lists = (ROOT / "skills" / "lab-experiments" / "lists.md").read_text(encoding="utf-8")
+        self.assertIn("$LABMON_PUBLIC/{datasets,weights,envs}", lists)
         m = re.search(r"^\|\s*类别\s*\|(.+)$", lists, flags=re.M)
         self.assertIsNotNone(m, "lists.md 缺少存储盘对照表")
         cols = [c.strip() for c in m.group(1).strip().strip("|").split("|")]

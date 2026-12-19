@@ -882,7 +882,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             _P.apply_task_env(
                 env,
                 cwd,
-                self.shared_root(),
+                self.shared_root(), public_root=self.public_root(),
                 case_insensitive=_OS.is_windows(),
                 gpu_type=hw["gpu_type"],
                 vram_gib=hw["vram_gib"],
@@ -1078,7 +1078,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self._note_scratch(r.get("project"), r.get("name"), r.get("pid"))
             _C.write(base + ".ok", json.dumps({"gpus": [c["uuid"] for c in cards], "gpu_cards": cards,
                                             "accel": _M.accel_kind(cards), "t": _C.time.time(), "cpus": self.cpus_for(r),
-                                            "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(), "hw": hw,
+                                            "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(), "public": self.public_root(), "hw": hw,
                                             **({"master_port": mport} if mport else {}),
                                             **({"adj": _C.GUEST_ADJ} if self.guest() else {}),
                                             **({"nice": nice_inc} if nice_inc else {})}))
@@ -3124,6 +3124,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 共享清单尚有待提交结果时，后续轮次还会补写事件和用量。
             "settled_through": None if self.unsettled else getattr(self, "registry_mono", None),
             "t": _C.time.time(), "mono_t": round(_C.time.monotonic(), 3), **({"boot_id": _bid} if _bid else {}), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": info, "gpu_procs": self.gprocs,
+            **({"public_root": self.public_root()} if os.environ.get("LABMON_INSTANCE_ID") else {}),
             **({"win_maint_cap": win_cap} if win_cap else {}),
             "gpu_procs_ok": self.gp_ok,
             "gate": {"on": self.gate, "at": _C.GATE},
@@ -3247,16 +3248,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         for w in waiting]}, ensure_ascii=False, indent=1))
 
     def qenv(self, q):
-        """队列的变量（读 .env 要起 bash，按修改时间与共享盘口径缓存）。"""
+        """队列的变量（读 .env 要起 bash，按修改时间、共享盘和公共资源根缓存）。"""
         try:
             mt = _C.fsig(q["env"]) if q["env"] else None
         except OSError:
             mt = None
-        sr = self.shared_root()
-        ck = (mt, sr)
+        sr, public = self.shared_root(), self.public_root()
+        ck = (mt, sr, public)
         c = self.envc.get(q["key"])
         if not c or c[0] != ck:
-            c = self.envc[q["key"]] = (ck, _Q.env_of(q, shared_root=sr))
+            c = self.envc[q["key"]] = (ck, _Q.env_of(q, shared_root=sr, public_root=public))
         return c[1]
 
     def job_view(self, j, now=None):

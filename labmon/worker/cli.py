@@ -89,7 +89,7 @@ def slot_main(argv):
             proj_root = (os.environ.get("LABMON_PROJ") or "").strip() or (os.environ.get("QUEUE_ROOT") or "").strip() or os.getcwd()
             hw = ok.get("hw") if isinstance(ok.get("hw"), dict) else {}
             _P.apply_task_env(
-                os.environ, proj_root, shared_root, case_insensitive=_OS.is_windows(),
+                os.environ, proj_root, shared_root, public_root=ok.get("public"), case_insensitive=_OS.is_windows(),
                 gpu_type=hw.get("gpu_type"), vram_gib=hw.get("vram_gib"), ram_gib=hw.get("ram_gib"),
             )
             for d in (os.environ["LABMON_SCRATCH"], os.environ["LABMON_CACHE"]):

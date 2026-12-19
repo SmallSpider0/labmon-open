@@ -3054,6 +3054,7 @@ class SchedMixin(_C.WorkerHomeMixin):
             d = json.loads(_C.read(self.p.sched, "{}") or "{}")
         except ValueError:
             d = {}
+        # 独立模式只决定跨机共享能力。公共资源根由 WorkerHomeMixin 按启动环境读取。
         if "standalone" in d:
             self._sched_standalone = bool(d.get("standalone"))
         st = self.local_home()

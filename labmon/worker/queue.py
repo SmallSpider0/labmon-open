@@ -672,28 +672,29 @@ def expand(s, env):
     return re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda m: env.get(m.group(1) or m.group(2), m.group(0)), s)
 
 
-def env_of(q, shared_root=None):
-    """任务看到的变量（不含单格的 $LABMON_SCRATCH）：标准目录、$LABMON_PROJ / $LABMON_SHARED 加同名 .env。
+def env_of(q, shared_root=None, public_root=None):
+    """任务看到的变量（不含单格的 $LABMON_SCRATCH）：标准目录、$LABMON_PROJ / $LABMON_SHARED / $LABMON_PUBLIC 加同名 .env。
     POSIX 有 bash 时与启动任务一致经 bash set -a 读入；Windows 或无 bash 时走纯 Python parse_dotenv，
     Windows 下同步规范化大小写键并按 PY 注入所属环境 Path。"""
     env = dict(os.environ, QUEUE_ROOT=q["root"], LABMON_CACHE=cache_dir(q["project"]))
     if shared_root is None:
         shared_root = _C.task_shared_root()
-    _P.apply_task_env(env, q["root"], shared_root, case_insensitive=_OS.is_windows())
+    _P.apply_task_env(env, q["root"], shared_root, public_root=public_root, case_insensitive=_OS.is_windows())
     if _OS.is_windows():
         env = _OS.merge_env(env, case_insensitive=True)
     if q["env"]:
+        # 与 build_job_command 一样，展开后恢复受管值，避免 needs= 与任务看到不同目录。
+        managed = {k: env[k] for k in _P.TASK_ENV_KEYS if k in env}
         if _OS.is_windows() or not shutil.which("bash"):
-            txt = _C.read(q["env"], "")
-            env = _OS.parse_dotenv(txt, env)
-            return _OS.inject_py_path(env, cwd=q["root"]) if _OS.is_windows() else env
-        try:
-            out = subprocess.run(["bash", "-c", 'set -a; . "$1" >/dev/null 2>&1; set +a; env -0', "_", q["env"]], cwd=q["root"],
-                                 env=env, capture_output=True, timeout=20).stdout
-            env = dict(x.split("=", 1) for x in out.decode("utf-8", "replace").split("\0") if "=" in x)
-        except (OSError, subprocess.SubprocessError):
-            txt = _C.read(q["env"], "")
-            return _OS.parse_dotenv(txt, env)
+            env = _OS.parse_dotenv(_C.read(q["env"], ""), env)
+        else:
+            try:
+                out = subprocess.run(["bash", "-c", 'set -a; . "$1" >/dev/null 2>&1; set +a; env -0', "_", q["env"]], cwd=q["root"],
+                                     env=env, capture_output=True, timeout=20).stdout
+                env = dict(x.split("=", 1) for x in out.decode("utf-8", "replace").split("\0") if "=" in x)
+            except (OSError, subprocess.SubprocessError):
+                env = _OS.parse_dotenv(_C.read(q["env"], ""), env)
+        env.update(managed)
     return _OS.inject_py_path(env, cwd=q["root"]) if _OS.is_windows() else env
 
 

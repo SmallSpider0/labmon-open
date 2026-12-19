@@ -2823,7 +2823,7 @@ def merge_probe_delta(prev_probe, delta_probe, unchanged_queues, *, expected_pro
 
 
 # ---------- 统一任务只读环境变量（#690 E1 / #721，唯一实现，Python 3.8 纯函数） ----------
-TASK_ENV_KEYS = ("LABMON_PROJ", "LABMON_SHARED", "LABMON_GPU_TYPE", "LABMON_VRAM_GIB", "LABMON_RAM_GIB", "LABMON_GPU_INDICES")
+TASK_ENV_KEYS = ("LABMON_PROJ", "LABMON_SHARED", "LABMON_PUBLIC", "LABMON_GPU_TYPE", "LABMON_VRAM_GIB", "LABMON_RAM_GIB", "LABMON_GPU_INDICES")
 COLAB_TASK_ENV_KEYS = ("LABMON_COLAB_POOL", "LABMON_HIGH_MEM", "LABMON_WORK_DIR", "LABMON_OUT_DIR", "LABMON_CKPT_DIR")
 
 
@@ -2856,14 +2856,15 @@ def _abs_task_path(path):
     return os.path.abspath(os.path.expanduser(s))
 
 
-def task_env(proj_root, shared_root=None, *, gpu_type=None, vram_gib=None, ram_gib=None, colab=None):
+def task_env(proj_root, shared_root=None, *, public_root=None, gpu_type=None, vram_gib=None, ram_gib=None, colab=None):
     """构造任务子进程只读环境变量（#690 E1 / #721 / #1171，唯一实现）：
-    - LABMON_PROJ / LABMON_SHARED：项目工作目录与共享盘根路径；
+    - LABMON_PROJ / LABMON_SHARED / LABMON_PUBLIC：项目目录、共享盘根与公共资源根；
     - LABMON_GPU_TYPE / LABMON_VRAM_GIB / LABMON_RAM_GIB：实际分配 GPU 型号（纯 CPU 留空）、最小单卡显存 GiB（未知留空不伪造 0）、任务可用内存 GiB；
     - colab 字典非空时额外注入 LABMON_COLAB_POOL / LABMON_HIGH_MEM / LABMON_WORK_DIR / LABMON_OUT_DIR / LABMON_CKPT_DIR。"""
     out = {
         "LABMON_PROJ": _abs_task_path(proj_root),
         "LABMON_SHARED": _abs_task_path(shared_root),
+        "LABMON_PUBLIC": _abs_task_path(shared_root if public_root is None else public_root),
         "LABMON_GPU_TYPE": str(gpu_type).strip() if isinstance(gpu_type, str) and gpu_type.strip() else "",
         "LABMON_VRAM_GIB": _fmt_gib(vram_gib),
         "LABMON_RAM_GIB": _fmt_gib(ram_gib),
@@ -2880,7 +2881,7 @@ def task_env(proj_root, shared_root=None, *, gpu_type=None, vram_gib=None, ram_g
     return out
 
 
-def apply_task_env(env, proj_root, shared_root=None, *, case_insensitive=False,
+def apply_task_env(env, proj_root, shared_root=None, *, public_root=None, case_insensitive=False,
                    gpu_type=None, vram_gib=None, ram_gib=None, colab=None):
     """向任务子进程环境字典原地写入只读环境变量（唯一实现，#721 / #1171）。
     - case_insensitive=True（Windows）时先清除大小写变体再写规范大写键，避免双键冲突；
@@ -2907,7 +2908,9 @@ def apply_task_env(env, proj_root, shared_root=None, *, case_insensitive=False,
                 "out_dir": _pick("LABMON_OUT_DIR"),
                 "ckpt_dir": _pick("LABMON_CKPT_DIR"),
             }
-    vals = task_env(proj_root, shared_root, gpu_type=gpu_type, vram_gib=vram_gib, ram_gib=ram_gib, colab=eff_colab)
+    if public_root is None:
+        public_root = env.get("LABMON_PUBLIC_ROOT")
+    vals = task_env(proj_root, shared_root, public_root=public_root, gpu_type=gpu_type, vram_gib=vram_gib, ram_gib=ram_gib, colab=eff_colab)
     if case_insensitive:
         want = {k.lower() for k in vals}
         for existing in list(env.keys()):

@@ -61,6 +61,7 @@ class StorageConfigTest(SmallTest):
             env = caps.host_env(item)
             self.assertEqual(env["LABMON_DATA_ROOT"], "/data/shared")
             self.assertEqual(env["LABMON_SHARED_ROOT"], "/data/shared")
+            self.assertEqual(env["LABMON_PUBLIC_ROOT"], "/data/shared")
         self.assertEqual(h["shared"], ["/data/shared", "/data/archive"])
         self.assertEqual(json.loads(caps.host_env(h)["LABMON_SHARED_MOUNTS"]), h["shared"])
         self.assertEqual(b["shared"], ["/data/shared"])
@@ -174,6 +175,7 @@ class StorageProjectionTest(MediumTest):
             self.assertEqual(storage.public_root(item), "/data/shared")
             self.assertEqual(storage.shared_roots(item), ["/data/shared", "/data/archive"])
             self.assertEqual(caps.host_env(item), caps.host_env(h))
+            self.assertEqual(caps.host_env(item)["LABMON_PUBLIC_ROOT"], "/data/shared")
         self.assertNotIn("worker_home", visible)
         self.assertNotIn("ssh", visible)
 
@@ -222,6 +224,20 @@ class StorageProjectionTest(MediumTest):
         self.assertIsNone(storage.storage_domain_id(h))
         self.assertEqual(storage.shared_roots(h), [])
         self.assertNotIn("LABMON_SHARED_ROOT", caps.host_env(h))
+        self.assertEqual(storage.public_root(h), "")
+        self.assertNotIn("LABMON_PUBLIC_ROOT", caps.host_env(h))
+
+    def test_missing_standalone_root_does_not_publish_worker_default(self):
+        state.write_atomic(config.hosts_file(), '[[hosts]]\nid = "workstation01"\nstandalone = true\n'
+                           'transport = "agent"\nusers = ["alice"]\n')
+        h, = config.all_hosts()
+        entry = fixtures.host_entry(h)
+        visible, = users.view(self.who, {"hosts": [entry]})["hosts"]
+        for item in (h, entry, visible):
+            env = caps.host_env(item)
+            self.assertTrue(env["LABMON_DATA_ROOT"])
+            self.assertEqual(env["LABMON_PUBLIC_ROOT"], "")
+            self.assertNotIn("LABMON_SHARED_ROOT", env)
 
     def test_legacy(self):
         for extra, root, mounts in (
@@ -239,5 +255,6 @@ class StorageProjectionTest(MediumTest):
                 self.assertIsNone(storage.storage_domain_id(item))
                 self.assertEqual(storage.storage_root(item), "/data/shared/sub")
                 self.assertEqual(storage.public_root(item), root)
+                self.assertEqual(caps.host_env(item)["LABMON_PUBLIC_ROOT"], root)
                 self.assertEqual(storage.shared_roots(item), mounts)
                 self.assertEqual(caps.host_env(item).get("LABMON_SHARED_ROOT"), root if mounts else None)
