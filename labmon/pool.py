@@ -1812,20 +1812,20 @@ def shared_board(h: Mapping, entry: Mapping, t: float, *, context: _StatsContext
         return None
     hid = entry["id"]
     pm = CF.pools() if pool_map is None else pool_map
-    policy = CF.host_weight_fields(h, pm)
+    accounts, links, fcfg, owners = context or stats_context()
+    policy = CF.host_weight_fields(h, pm, users_map=accounts)
     cfg = {"hosts": [hid], "members": members, "member_weights": policy["member_weights"]}
     by_host = {hid: dict(entry)}
     st = entry.get("status") or {}
     flags = {hid: _host_gpu_card_flags(st)}
     hv = _host_view(hid, {hid: dict(h)}, by_host, t, fl=flags[hid])
-    accounts, links, fcfg, owners = context or stats_context()
     shares = pool_shares(cfg, users_map=accounts, links=links)
     items = [w for w in st.get("waiting") or () if w.get("name") and not w.get("shared")] if hv["online"] else []
     stats, active, total, contended, crank_n, hl_h = _pool_user_stats(
         cfg, by_host, [hv], items, shares, users_map=accounts, links=links, fcfg=fcfg, owner_cache=owners)
     return {**hv, **_load_metrics(cfg, by_host, [hv], flags, t),
             **policy, "members": list(members), "custom_weights": bool(policy["member_weights"]), "user_stats": stats,
-            "all_users": "*" in members, "member_count": len(members),
+            "all_users": "*" in members, "member_count": len(U.effective_members(members, accounts)),
             "active_w": active, "total_w": total, "contended": contended, "crank_n": crank_n, "hl_h": hl_h}
 
 
@@ -1849,30 +1849,19 @@ def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None
     成员范围：显式 members（或 "*" 展开为全部已开通普通账号）+ member_weights 中配置了非 1 权重的管理员账号。"""
     um = (U._read().get("users") or {}) if users_map is None else users_map
     nmap = U.people_of(um) if links is None else links
-    info: dict[str, tuple[str, bool, str]] = {}
+    info: dict[str, tuple[bool, str]] = {}
     for k, u in um.items():
         low = k.lower()
         person = nmap.get(k, (None, None))[0]
-        info[low] = (k, u.get("role") == "admin", person or k)
-    mw_raw = pcfg.get("member_weights") or {}
-    mw = {str(k).strip().lower(): v for k, v in mw_raw.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
-    mems = list(pcfg.get("members") or [])
-    ordered: list[str] = []
-    if "*" in mems:
-        ordered = sorted(low for low, (_, is_adm, _) in info.items() if not is_adm)
-    else:
-        ordered = [m.strip().lower() for m in mems if isinstance(m, str) and m.strip() and m.strip() != "*"]
-    seen = set(ordered)
-    for k in sorted(mw):
-        if k not in seen and (not info or k in info):
-            ordered.append(k)
-            seen.add(k)
-    if not ordered:
-        return []
+        info[low] = (u.get("role") == "admin", person or k)
+    members = pcfg.get("members") or []
+    ordered = U.effective_members(members, um)
+    mw = CF.effective_weights(members, CF.check_member_weights(pcfg.get("member_weights"), "成员份额"), users_map=um)
+    ordered.extend(sorted(mw.keys() - set(ordered)))
     rows = []
     for low in ordered:
         w = mw.get(low, 1)
-        orig, is_adm, disp = info.get(low, (low, False, low))
+        is_adm, disp = info[low]
         rows.append({"user": low, "name": disp, "weight": w, "admin": is_adm})
     tot = sum(float(r["weight"]) for r in rows)
     for r in rows:
@@ -1963,7 +1952,7 @@ def _attach_pool_fair_ranks(
                 r["pk"] = legacy_pk
             elif adm_used and leg_used:
                 need_extra_legacy = True
-        if not pw_map and eff_pk and str(eff_pk) in sh_pw:
+        if r["weight"] and not pw_map and eff_pk and str(eff_pk) in sh_pw:
             nw = _norm_weight_num(sh_pw[str(eff_pk)])
             if nw != r["weight"]:
                 r["weight"] = nw
@@ -2001,7 +1990,9 @@ def _legacy_member(users_map: dict, links: dict, fcfg: dict | None) -> tuple[str
 
     admins = sorted(k for k, u in users_map.items() if isinstance(u, dict) and u.get("role") == "admin")
     legacy_p = F.legacy_person(fcfg)
-    legacy_adm = next((k for k in admins if legacy_p and links.get(k, (None, None))[0] == legacy_p), None)
+    legacy_adm = U.person_account(legacy_p, links)
+    if legacy_adm not in admins:
+        legacy_adm = None
     if legacy_adm is None and len(admins) == 1:
         legacy_adm = admins[0]
     return legacy_adm, legacy_p
@@ -2064,10 +2055,6 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
     from . import fleet as F
 
     pid = pcfg.get("id")  # 独立机的 share 不带池 ID，严格匹配 None。
-    mw_obj = pcfg.get("member_weights")
-    mw_raw = mw_obj if isinstance(mw_obj, dict) else {}
-    mw = {str(k).strip().lower(): float(v) for k, v in mw_raw.items()
-          if _fin(v) and float(v) > 0}
     legacy_adm, legacy_p = _legacy_member(users_map, links, fcfg)
     admin_p = legacy_p or F.ADMIN_PERSON
     legacy_pk = F.share_key(admin_p)
@@ -2145,7 +2132,8 @@ def _pool_user_stats(pcfg: dict, by_host: dict[str, dict], hviews: list[dict],
         u, disp, pk, is_adm = info
         row = rows_by_user.get(u)
         if row is None:
-            w_val = mw.get(u) or float(pw_map_pre.get(pk, 1.0))
+            # 已撤权的在跑任务仍记实际占用，不再占一份默认权重。
+            w_val = float(pw_map_pre.get(pk, 1.0)) if is_adm else 0.0
             row = {
                 "user": u,
                 "name": disp,
@@ -2522,6 +2510,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
                     flags_by_host[hid_s] = _host_gpu_card_flags(e_h["status"])
         hviews = [_host_view(hid, all_h, by_host, t, fl=flags_by_host.get(str(hid))) for hid in pcfg["hosts"]]
         shares = pool_shares(pcfg, users_map=users_map, links=links)
+        pcfg = {**pcfg, "member_weights": CF.effective_weights(pcfg["members"], pcfg.get("member_weights") or {}, users_map=users_map)}
         raw_items = _collect_pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=t)
         q_stats = _shared_stats(pid, pcfg, by_host, regs, hviews=hviews, now=t, raw_items=raw_items)
         u_stats, active_w, total_w, contended, crank_n, hl_h = _pool_user_stats(

@@ -2743,10 +2743,10 @@ module.exports = function register(ctx) {
     clean(poolHtml, "#1187 普通用户算力池实名缺项");
     const bobRow = (poolHtml.split('<div class="pm-row').find(x => x.includes(">Bob<")) || "").split("</div></div>")[0];
     const bobFair = poolHtml.split('<tr class="sch-pp"').slice(1).map(x => x.split("</tr>")[0]).find(x => x.includes(">Bob<"));
-    ok(bobFair && !bobFair.includes("#2") && !bobFair.includes("12.0"), "成员表缺少竞争账时不得回退本人");
+    ok(bobFair && !bobFair.includes("sch-rk") && !bobFair.includes("sch-cuse-sub") && !bobFair.includes("12.0"), "成员表缺少竞争账时不得回退本人");
     has(bobRow, ">Bob<");
     has(bobRow, 'pm-rk" data-tip="暂无本池竞争顺位">—</span>', "他人缺失 crank 时应显示 —，严禁回退本人顺位 #2：" + bobRow);
-    ok(!bobRow.includes("#2") && !bobRow.includes("12.0"), "他人缺失 crank/puse 绝不得回退本人顺位或用量：" + bobRow);
+    ok(!bobRow.includes(">#2<") && !bobRow.includes("12.0"), "他人缺失 crank/puse 绝不得回退本人顺位或用量：" + bobRow);
     has(poolHtml, "其余 1 人未占用"); has(poolHtml, "Eve");
     ok(!poolHtml.includes("其余 1 位成员当前未占用"), "不得重复叠加 idle_other_count");
 

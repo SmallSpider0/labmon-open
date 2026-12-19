@@ -3525,6 +3525,9 @@ class PoolUserStatsTest(PoolWeightsBase, SmallTest):
 
     def test_member_stats_deserved_parity_and_reprojection_idempotency(self):
         """#1130 审计回归：本人行 deserved 唯一消费 my_stat.deserved_all（非整数权重/老行缺 deserved 零漂移）；预脱敏快照同查看者幂等、跨查看者零泄露。"""
+        from tests.fixtures import add_account
+        add_account("amy", "user", person="Amy")
+        add_account("dave", "user", person="Dave")
         pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
                      "members": ["*"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
@@ -4211,7 +4214,11 @@ class PoolSeriesTest(SmallTest):
 
     def test_shared_host_board_and_range_access(self):
         from labmon import overview as O, caps as CP
+        from tests.fixtures import add_account
         _, sd = self._setup_pool_env()
+        add_account("boss", "admin")
+        add_account("alice", "user")
+        add_account("bob", "user")
         now = 1795200000.0
         base = {"id": "node", "ssh": "root@192.0.2.10", "standalone": True, "worker_home": "/data/w"}
         for attrs, visible in [({}, False), ({"users": ["alice"]}, True), ({"owner": "alice"}, False),

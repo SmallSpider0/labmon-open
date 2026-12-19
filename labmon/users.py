@@ -215,6 +215,35 @@ def _key(users: dict, name: str) -> str | None:
     return low[0] if len(low) == 1 else None
 
 
+def resolve_accounts(names: Iterable[str], *, users_map: dict | None = None, allow_all: bool = False,
+                     owner: str | None = None) -> tuple[list[str], list[str]]:
+    """同一份账号库内解析授权名单，返回规范账号和缺失项。机主排首位，公共资源的全员授权覆盖显式名单。"""
+    accounts = _read()["users"] if users_map is None else users_map
+    valid, missing = [], []
+    seen: set[str] = set()
+    for raw in [owner or "", *names]:
+        name = raw.strip()
+        if allow_all and not owner and name == "*":
+            return ["*"], []
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        key = _key(accounts, name)
+        if key:
+            valid.append(key)
+        else:
+            missing.append(name)
+    return valid, missing
+
+
+def effective_members(members: Iterable[str], users_map: dict) -> list[str]:
+    """有效授权名单（小写）。全员展开为普通账号，逐个授权时保留显式管理员。"""
+    valid, _ = resolve_accounts(members, users_map=users_map, allow_all=True)
+    if "*" in valid:
+        return [k.lower() for k, u in users_map.items() if u.get("role") != "admin"]
+    return [k.lower() for k in valid]
+
+
 def _admins(d: dict) -> list[str]:
     return [k for k, u in d["users"].items() if u.get("role") == "admin"]
 
@@ -1064,26 +1093,20 @@ def person_of(name: str | None) -> tuple[str | None, str | None]:
     return people_of(users)[k] if k else (None, None)
 
 
-def person_notify_accounts(person: str | None) -> list[str]:
-    """组内人员名 → 需定向推送的非管理员账号列表（唯一实现，fleet / fleetops / disk 共用，#486/#489）：
-    - 经 people_of() 不分大小写匹配人员名；
-    - 排除管理员账号（role == admin），避免「持有人/当事人即管理员」收到两份推送；
-    - 按账号名小写去重返回原账号名。"""
-    if not person or not isinstance(person, str) or not person.strip():
-        return []
+def person_account(person: str | None, links: dict[str, tuple[str | None, str | None]]) -> str | None:
+    """按显式绑定反查唯一账号。人员重名、绑定有误或未绑定时不猜。"""
+    if not isinstance(person, str) or not person.strip():
+        return None
     want = person.strip().casefold()
+    matches = [k for k, (p, err) in links.items() if p and not err and p.casefold() == want]
+    return matches[0] if len(matches) == 1 else None
+
+
+def person_notify_accounts(person: str | None) -> list[str]:
+    """持有人定向推送排除已收到管理员提醒的账号。"""
     users = _read()["users"]
-    adm = {k.lower() for k, u in users.items() if u.get("role") == "admin"}
-    seen, out = set(), []
-    for acct, (p, _) in people_of(users).items():
-        if not p or p.casefold() != want:
-            continue
-        low = acct.strip().lower()
-        if not low or low in adm or low in seen:
-            continue
-        seen.add(low)
-        out.append(acct)
-    return out
+    key = person_account(person, people_of(users))
+    return [key] if key and users[key].get("role") != "admin" else []
 
 
 def _wake_member_hosts(acct: str) -> None:
@@ -1208,10 +1231,9 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
         blk = CLP.user_delete_block_reason(k)
         if blk:
             raise Denied(409, blk)
-        try:
-            auto_hosts = [host_defaults(h) for h in user_hosts() if CP.host_caps(h).source == "member" and k.lower() in host_users(h)]
-        except ConfigError:
-            auto_hosts = []
+        auto_hosts = [host_defaults(h) for h in user_hosts() if CP.host_caps(h).source == "member" and k.lower() in host_users(h)]
+        from . import exthost as EH
+        EH.cleanup_user_private_hosts(k, by)
         from . import ephemeral as EP
         from .service import set_user_push
         set_host_users(k, [], by, removing=True)
@@ -1224,8 +1246,6 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
         del d["users"][k]
         for kind in ("sessions", "tokens"):
             d[kind] = {h: r for h, r in d[kind].items() if r.get("user") != k}
-    from . import exthost as EH
-    EH.cleanup_user_private_hosts(k, by)
     if auto_hosts:
         from . import lease as LS
         from . import overview as O
@@ -4551,6 +4571,34 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     return res
 
 
+def _filter_queue_member(rows: list[dict], value: str, people: _ProjectPeople, who: Ident) -> list[dict]:
+    """只筛已投影行。账号按归属匹配，人员按显式绑定匹配，普通成员只能按账号查本人。"""
+    kind, sep, name = value.partition(":")
+    if not sep or kind not in ("account", "person"):
+        kind, name = "", value
+    name = name.strip()
+    if not name:
+        return []
+    admin = who.role == "admin"
+    if not kind:
+        kind = "account" if name == who.name.lower() or (admin and _key(people.users, name)) else "person"
+    if kind == "account":
+        if admin:
+            return [w for w in rows if (people.owner(w.get("project")) or "").strip().lower() == name]
+        return [w for w in rows if not w.get("other") and name == who.name.lower()]
+
+    def matches(w: dict) -> bool:
+        if w.get("other"):
+            person = w.get("person")
+        else:
+            owner = people.owner(w.get("project")) if admin else who.name
+            key = _key(people.users, owner) if owner else None
+            person = people.links.get(key or "", (None, None))[0]
+        return bool(person and person.casefold() == name.casefold())
+
+    return [w for w in rows if matches(w)]
+
+
 def view_pool_queue(
     who: Ident,
     snap: dict | None,
@@ -4609,27 +4657,14 @@ def view_pool_queue(
         people = _ProjectPeople(snap, pm) if mem_flt else None
         if proj_flt:
             projected = [w for w in projected if str(w.get("project") or "") == proj_flt]
-        if mem_flt and people is not None:
-            def _adm_mem_ok(w: dict) -> bool:
-                p_lbl = people.person(w.get("project"), w.get("host") or w.get("est_host"), w.get("shared") or pid, admin=True)
-                return bool(p_lbl and str(p_lbl).strip().lower() == mem_flt)
-            projected = [w for w in projected if _adm_mem_ok(w)]
     else:
         eff_acc = acc if acc is not None else access(who, snap)
         people = _ProjectPeople(snap, allowed_pools)
         projected = _waiting_rows(items_src, eff_acc.projects, people, None, eff_acc.hosts, set(allowed_pools), shared=pid)
         if proj_flt:
             projected = [w for w in projected if not w.get("other") and str(w.get("project") or "") == proj_flt]
-        if mem_flt:
-            self_person, p_err = person_of(who.name)
-            self_names = {who.name.strip().lower()}
-            if self_person and not p_err:
-                self_names.add(str(self_person).strip().lower())
-            def _usr_mem_ok(w: dict) -> bool:
-                if w.get("other"):
-                    return bool(w.get("person") and str(w["person"]).strip().lower() == mem_flt)
-                return mem_flt in self_names
-            projected = [w for w in projected if _usr_mem_ok(w)]
+    if mem_flt and people is not None:
+        projected = _filter_queue_member(projected, mem_flt, people, who)
 
     total = len(projected)
     page = projected[eff_offset : eff_offset + eff_limit]
@@ -4712,12 +4747,15 @@ class _ProjectPeople:
             if isinstance(h, dict) and h.get("id"):
                 self.host_pool.setdefault(h["id"], h.get("pool_id") or (h.get("caps") or {}).get("pool"))
 
+    def owner(self, pid) -> str | None:
+        if pid not in self.owners:
+            self.owners[pid] = self.projects.get(pid, {}).get("owner") or owner_of(pid, self.users)
+        return self.owners[pid]
+
     def person(self, pid, hid=None, shared=None, *, admin=False) -> str | None:
         if not pid:
             return None
-        if pid not in self.owners:
-            self.owners[pid] = self.projects.get(pid, {}).get("owner") or owner_of(pid, self.users)
-        owner = self.owners[pid]
+        owner = self.owner(pid)
         account = _key(self.users, owner) if owner else None
         label = self.sched.get(pid) or self.links.get(account or "", (None, None))[0]
         if admin:
@@ -4733,14 +4771,14 @@ class _ProjectPeople:
 
 
 def _pool_member_account(account: str, cfg: dict, users_map: dict | None = None) -> bool:
-    members = cfg.get("members") or ()
-    if "*" in members or account.lower() in members:
-        return True
-    if users_map:
-        ak = _key(users_map, account)
-        if ak and (users_map.get(ak) or {}).get("role") == "admin":
+    if users_map is not None:
+        key = _key(users_map, account)
+        if not key:
+            return False
+        if users_map[key].get("role") == "admin":
             return True
-    return False
+    members = cfg.get("members") or ()
+    return "*" in members or account.strip().lower() in members
 
 
 def _admin_proj_meta(snap: dict, pids: set[str]) -> dict[str, dict]:

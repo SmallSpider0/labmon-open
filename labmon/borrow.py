@@ -38,13 +38,13 @@ from . import caps as CP
 from . import fleet as F
 from . import fleetops as FO
 from . import lease as LS
-from .config import GIB, HOSTS_LOCK, ConfigError, _member_account, _read_toml, check_future, fmt_time, guest_host, host_defaults, hosts_file, member_manage_state, parse_time, set_fleet_keys, user_hosts
+from .config import GIB, HOSTS_LOCK, ConfigError, _read_toml, check_future, fmt_time, guest_host, host_defaults, hosts_file, member_manage_state, parse_time, set_fleet_keys, user_hosts
 from . import projects as PJ
 from .records import log_events, tell
 from .renew import eta_of
 from .service import log
 from .state import load_json, read_rows_since, save_json, snapshot, state_dir
-from .users import people_of, person_of
+from .users import people_of, person_account, person_of
 from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out
 
 if TYPE_CHECKING:
@@ -467,7 +467,7 @@ def _return_queue_policy(s: dict) -> dict:
     - 持有人未开账号：清空全部借用遗留登记；
     - 持有人为管理员：删除借用期间（borrow_for 或 borrow_since 之后）登记的队列。"""
     from . import overview as O
-    acct = _member_account(s.get("holder"), people_of())
+    acct = person_account(s.get("holder"), people_of())
     if not acct:
         return {"keep_projects": set(), "rm_sched": True}
     allowed = O._member_allowed_projects(acct)

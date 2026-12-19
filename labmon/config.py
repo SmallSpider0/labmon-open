@@ -1220,16 +1220,6 @@ def is_scm_managed_host(h: Mapping[str, Any] | None, *, fleet_servers: list[dict
     return host_platform(h, fleet_servers=fleet_servers) == "scm"
 
 
-def _member_account(holder: str | None, links: dict[str, tuple[str | None, str | None]]) -> str | None:
-    """按 users.people_of() 反查持有人 holder 无误绑定的唯一账号名；未开账号或绑定有误返回 None。"""
-    if not holder:
-        return None
-    for acct, (person, err) in links.items():
-        if not err and person == holder:
-            return acct
-    return None
-
-
 def member_owner(h: Mapping[str, Any] | None) -> str | None:
     """自动接入组员服务器（member_auto，#224/#236）的归属账号名（小写）；非 member_auto 返回 None。"""
     if not _is_member_host(h):
@@ -1285,13 +1275,17 @@ def is_personal_host(h: _Host | None) -> TypeGuard[_Host]:
     return _is_member_host(h) or (is_standalone(h) and not h.get("borrow") and bool(host_owner(h)))
 
 
-def host_shared_users(h: Mapping[str, Any] | None) -> list[str]:
+def host_shared_users(h: Mapping[str, Any] | None, *, effective: bool = False) -> list[str]:
     """个人独立主机已显式共享的他人账号列表（小写去重，不含机主本人，唯一实现，#481）。
-    仅对非 member_auto 的个人独立主机返回 [u for u in host_users(h) if u != host_owner(h)]，其余返回 []。"""
+    能力分类只看配置，统计人数时传 effective 过滤失效账号。"""
     if not h or _is_member_host(h) or not is_personal_host(h):
         return []
     owner = host_owner(h)
-    return [u for u in host_users(h) if u != owner]
+    shared = [u for u in host_users(h) if u != owner]
+    if effective and shared:
+        from .users import _read, effective_members
+        return effective_members(shared, _read()["users"])
+    return shared
 
 
 def host_kind(h: Mapping[str, Any] | None) -> str:
@@ -1460,11 +1454,11 @@ def member_manage_state(s: dict, hosts: list[dict], *, links: dict | None = None
                         snap_e: dict | None = None, relaunch_rec: dict[str, Any] | None = None) -> _MemberState:
     """单台 [[fleet.servers]] 自动接入本人调度的状态唯一判定（#224/#236）：
     user_hosts()、fleetview.view()、fleet.set_member_manage() 共用；开启后的拉起状态统一复用 relaunch_state()。"""
+    from .users import people_of, person_account
     if links is None:
-        from .users import people_of
         links = people_of()
     holder = str(s.get("holder") or "")
-    acct = _member_account(holder, links)
+    acct = person_account(holder, links)
     hosted = host_for_fleet_server(s, raw_hosts=hosts, include_returned=True) is not None
     is_borrowed = bool(s.get("borrow_since")) and not s.get("borrow_returned")
     opt_out = s.get("manage") is False
@@ -1708,40 +1702,62 @@ def _sharing_update(old: dict, updates: dict) -> dict:
     return updates
 
 
-def host_member_weights(h: Mapping[str, Any] | None, pool_map: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, int | float]:
-    """公共固定独立主机当前生效的按人成员权重 {账号: 权重}（唯一实现，#1260）：
-    - 仅对 is_public_standalone(h) 生效，个人机与非独立机返回 {}；
-    - 若配置了 weight_pool 且该共有池存在于 pool_map，实时读取池权重，有指定名单时仅保留授权成员和管理员；
-    - 否则回退读取本机 h["member_weights"]（自动兼容缺失/已删算力池）。"""
+def host_member_weights(h: Mapping[str, Any] | None, pool_map: Mapping[str, Mapping[str, Any]] | None = None,
+                        *, users_map: dict | None = None) -> dict[str, int | float]:
+    """公共固定机按本机授权取有效权重。池仅提供权重值，快照已按本机授权裁剪。"""
     if not h or not is_public_standalone(h):
         return {}
     wp = host_weight_pool(h)
-    if wp and pool_map is not None:
-        pcfg = pool_map.get(wp)
-        if isinstance(pcfg, Mapping):
-            raw = pcfg.get("member_weights")
-            weights = dict(raw) if isinstance(raw, Mapping) else {}
-            members = host_users(h)
-            if not members or "*" in members:
-                return weights
-            allowed = weight_users(members)
-            return {k: v for k, v in weights.items() if k in allowed}
-    raw_mw = h.get("member_weights")
-    if not isinstance(raw_mw, Mapping) or not raw_mw:
+    projected = "caps" in h and "users" not in h
+    source = pool_map.get(wp, h) if wp and pool_map is not None and not projected else h
+    raw = source.get("member_weights")
+    if not raw:
         return {}
     try:
-        return check_member_weights(dict(raw_mw), f"主机 {h.get('id', '?')}")
+        weights = check_member_weights(raw, f"主机 {h.get('id', '?')}")
     except ConfigError:
         return {}
+    if projected:
+        # 快照不含授权名单，不从源池补回已被裁剪的权重。
+        from .users import resolve_accounts
+        valid, _ = resolve_accounts(weights, users_map=users_map)
+        return {k.lower(): weights[k.lower()] for k in valid}
+    return effective_weights(host_users(h), weights, users_map=users_map)
 
 
-def host_weight_fields(h: Mapping, pool_map: Mapping | None) -> dict:
+def host_weight_fields(h: Mapping, pool_map: Mapping | None, *, users_map: dict | None = None) -> dict:
     """主机配置、快照与单机看板共用同一份生效权重及来源。"""
     wp = host_weight_pool(h)
     if pool_map is not None and wp not in pool_map:
         wp = None
     label = str(pool_map[wp].get("label") or wp) if wp and pool_map is not None else None
-    return {"weight_pool": wp, "weight_pool_label": label, "member_weights": host_member_weights(h, pool_map)}
+    return {"weight_pool": wp, "weight_pool_label": label, "member_weights": host_member_weights(h, pool_map, users_map=users_map)}
+
+
+def _remove_account_refs(cfg: dict, field: str, low: str) -> dict:
+    """只移除指定账号的成员和权重，保留其他键的写法和值。"""
+    updates: dict = {}
+    members = cfg.get(field)
+    if isinstance(members, list):
+        kept = [m for m in members if str(m).strip().lower() != low]
+        if kept != members:
+            updates[field] = kept or ([] if field == "members" else None)
+    weights = cfg.get("member_weights")
+    if isinstance(weights, dict):
+        rest = {k: v for k, v in weights.items() if k.strip().lower() != low}
+        if rest != weights:
+            updates["member_weights"] = rest or None
+    return updates
+
+
+def _check_removed(text: str, section: str, low: str) -> None:
+    """复核解析结果，点号键等无法原地改写的授权不能静默漏过。"""
+    data = tomllib.loads(text)
+    hosts = section == "hosts"
+    entries = ((h["id"], h) for h in data.get("hosts", [])) if hosts else data["pools"].items()
+    for key, cfg in entries:
+        if refs := _remove_account_refs(cfg, "users" if hosts else "members", low):
+            raise ConfigError(f"无法清除 {section} 中 {key} 的 {next(iter(refs))}，请检查表头和键名")
 
 
 @_hosts_edit
@@ -1752,6 +1768,14 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
     - 公共固定独立机配了 users = ["*"]（全组成员）时，单人分配与删号均保持 "*" 不变；
     - removing=False（常规公共主机分配）：禁止分配任何个人主机，且写回循环一律跳过 is_personal_host(rh)，撤权时同步清理该机本机 member_weights 中的对应账号；
     - removing=True（users.remove 删号清理）：清空 name 在所有主机（含他人共享个人机）中的 users 项，并同步清理公共固定机本机 member_weights 中的该账号。返回说明。"""
+    if not removing:
+        from . import users as U
+        account = U.account(name)
+        if not account:
+            raise U.Denied(404, f"没有账号 {name}")
+        name = account["name"]
+        if account["role"] == "admin":
+            raise U.Denied(409, f"{name} 是管理员：本来就能用全部主机")
     p, low = hosts_file(), name.strip().lower()
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     bl = _blocks(lines, "[[hosts]]")
@@ -1760,6 +1784,9 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
     if bad:
         raise ConfigError(f"主机清单里没有 {'、'.join(bad)}")
     raw = {str(h.get("id")): h for h in (_read_toml(p).get("hosts") or [])} if p.exists() else {}
+    for hid in raw.keys() - known:
+        if _remove_account_refs(raw[hid], "users", low):
+            raise ConfigError(f"无法定位主机 {hid}，请改写成 [[hosts]] 段后再修改授权")
     local = sorted(hid for hid in hosts if not share_host(raw.get(hid)))
     if local:
         raise ConfigError(f"看板本机不能开给普通用户：{'、'.join(local)}")
@@ -1774,29 +1801,21 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
         rh = raw.get(bid, {})
         if not removing and (is_personal_host(rh) or (keep_standalone and is_public_standalone(rh))):
             continue
-        updates: dict = {}
-        cur = [str(x) for x in rh.get("users") or []] if isinstance(rh.get("users"), list) else []
-        cur_low = [x.strip().lower() for x in cur]
-        if "*" not in cur_low:
-            has = low in cur_low
-            want = bid in hosts
-            if has != want:
-                new = cur + [name] if want else [x for x in cur if x.strip().lower() != low]
-                (add if want else rm).append(bid)
-                updates["users"] = new or None
-        if isinstance(rh.get("member_weights"), dict) and (removing or bid in rm):
-            cur_mw = rh["member_weights"]
-            if any(str(k).strip().lower() == low for k in cur_mw):
-                kept: dict[str, int | float] = {}
-                for k, v in cur_mw.items():
-                    kl = str(k).strip().lower()
-                    if kl == low:
-                        continue
-                    nv = _norm_weight_val(v, f"主机 {bid} 中 {k} 的权重")
-                    if nv is not None:
-                        kept[kl] = nv
-                updates["member_weights"] = kept or None
-                mw_rm.append(bid)
+        cur = rh["users"] if isinstance(rh.get("users"), list) else []
+        if not removing and "*" in (str(x).strip() for x in cur):
+            continue
+        updates = _remove_account_refs(rh, "users", low)
+        if bid in hosts:
+            if "users" in updates:
+                continue
+            updates = {"users": [*cur, name]}
+            add.append(bid)
+        elif "users" in updates:
+            rm.append(bid)
+        elif not removing:
+            continue
+        if "member_weights" in updates:
+            mw_rm.append(bid)
         if not updates:
             continue
         updates = _sharing_update(rh, updates)
@@ -1811,53 +1830,37 @@ def set_host_users(name: str, hosts: list[str], by: str, *, removing: bool = Fal
         f"不再能用 {'、'.join(sorted(rm))}" if rm else "",
         f"移除主机权重 {'、'.join(sorted(mw_rm))}" if mw_rm and not rm else "",
     ) if x)
-    _write_checked(p, "".join(lines), f"{by} 改了 {name} 能用的主机：{what}")
+    _write_checked(p, "".join(lines), f"{by} 改了 {name} 能用的主机：{what}",
+                   check=(lambda text: _check_removed(text, "hosts", low)) if removing else None)
     return f"{name} {what}"
 
 
 def _find_pool_block(lines: list[str], pid: str) -> list[tuple[int, int, str | None]]:
     """在 hosts.toml 各行中定位 [pools.<pid>]（兼容引号写法）块。"""
-    return (_blocks(lines, f"[pools.{pid}]")
-            or _blocks(lines, f'[pools."{pid}"]')
-            or _blocks(lines, f"[pools.'{pid}']"))
+    return _blocks(lines, f"[pools.{pid}]")
 
 
-def _strip_subtable(block: list[str], heads: set[str]) -> list[str]:
-    """移除块体内的指定子表头段，避免与顶层内联表冲突（pool 与 host 共用唯一实现）。"""
+def _strip_subtable(block: list[str], path: tuple[str, ...]) -> list[str]:
+    """移除指定子表，避免与改写后的顶层内联表冲突。"""
     out: list[str] = []
     skip = False
     for ln in block:
-        h = re.sub(r"\s*#.*$", "", ln.strip())
-        if h.startswith("["):
-            if h in heads:
-                skip = True
+        if ln.lstrip().startswith("["):
+            skip = _table_path(ln) == path
+            if skip:
                 while out and not out[-1].strip():
                     out.pop()
-                continue
-            skip = False
         if not skip:
             out.append(ln)
     return out
 
 
 def _strip_pool_subtable(block: list[str], pid: str, sub: str) -> list[str]:
-    """移除 [pools.<pid>] 块体内的 [pools.<pid>.<sub>] 子表（兼容引号写法），避免与顶层内联表冲突。"""
-    return _strip_subtable(block, {
-        f"[pools.{pid}.{sub}]",
-        f'[pools."{pid}".{sub}]',
-        f"[pools.'{pid}'.{sub}]",
-        f'[pools.{pid}."{sub}"]',
-        f'[pools."{pid}"."{sub}"]',
-    })
+    return _strip_subtable(block, ("pools", pid, sub))
 
 
 def _strip_host_subtable(block: list[str], sub: str) -> list[str]:
-    """移除 [[hosts]] 块体内的 [hosts.<sub>] 子表（兼容引号写法），避免与顶层内联表冲突。"""
-    return _strip_subtable(block, {
-        f"[hosts.{sub}]",
-        f'[hosts."{sub}"]',
-        f"[hosts.'{sub}']",
-    })
+    return _strip_subtable(block, ("hosts", sub))
 
 
 @_hosts_edit
@@ -1875,29 +1878,12 @@ def remove_pool_member(name: str, by: str) -> list[str]:
     for pid, cfg in raw_pools.items():
         if not isinstance(cfg, dict):
             continue
-        updates: dict = {}
-        if isinstance(cfg.get("members"), list):
-            cur = [str(x) for x in cfg["members"]]
-            new = [x for x in cur if x.strip().lower() != low]
-            if len(new) != len(cur):
-                updates["members"] = new
-        if isinstance(cfg.get("member_weights"), dict):
-            cur_mw = cfg["member_weights"]
-            if any(str(k).strip().lower() == low for k in cur_mw):
-                kept: dict[str, int | float] = {}
-                for k, v in cur_mw.items():
-                    kl = str(k).strip().lower()
-                    if kl == low:
-                        continue
-                    nv = _norm_weight_val(v, f"[pools.{pid}] 中 {k} 的权重")
-                    if nv is not None:
-                        kept[kl] = nv
-                updates["member_weights"] = kept or None
+        updates = _remove_account_refs(cfg, "members", low)
         if not updates:
             continue
         bl = _find_pool_block(lines, str(pid))
         if not bl:
-            continue
+            raise ConfigError(f"无法定位算力池 {pid}，请改写成 [pools.{pid}] 段后再删账号")
         s, end, _ = bl[0]
         targets.append((s, end, str(pid), updates))
     if not targets:
@@ -1910,7 +1896,8 @@ def remove_pool_member(name: str, by: str) -> list[str]:
         lines = lines[:s + 1] + _set_keys(body, updates, p) + lines[end:]
         rm.append(pid)
     rm.sort()
-    _write_checked(p, "".join(lines), f"{by} 删账号 {name} 时移除共有池成员与权重：{'、'.join(rm)}")
+    _write_checked(p, "".join(lines), f"{by} 删账号 {name} 时移除共有池成员与权重：{'、'.join(rm)}",
+                   check=lambda text: _check_removed(text, "pools", low))
     return rm
 
 
@@ -2282,23 +2269,27 @@ def _check_pools_toml(text: str) -> dict:
 
 def _last_pool_end(lines: list[str]) -> int:
     """找到 hosts.toml 中最后一个 [pools.*] 块的结束行；没有时返回文件末尾。"""
-    end = None
-    for i, l in enumerate(lines):
-        head = re.sub(r"\s*#.*$", "", l.strip())
-        if head.startswith("[pools.") and head.endswith("]"):
-            bl = _blocks(lines, head)
-            if bl:
-                end = max(end or 0, max(e for _, e, _ in bl))
-    return end if end is not None else len(lines)
+    ends = [end for line in lines if line.lstrip().startswith("[") and _table_path(line)[:1] == ("pools",)
+            for _, end, _ in _blocks(lines, line.strip())]
+    return max(ends, default=len(lines))
 
 
-def weight_users(members: list[str]) -> set[str]:
-    """可设置权重的账号为授权成员和管理员，全员授权时取全部账号。"""
+def weight_users(members: list[str], *, users_map: dict | None = None) -> set[str]:
+    """有使用权的现有账号，包括未显式列出的管理员。"""
+    from .users import _read, effective_members
+    accounts = _read()["users"] if users_map is None else users_map
+    return set(effective_members(members, accounts)) | {k.lower() for k, u in accounts.items() if u.get("role") == "admin"}
+
+
+def effective_weights(members: list[str], weights: dict, *, users_map: dict | None = None,
+                      keep_unknown: bool = False) -> dict[str, int | float]:
+    """权重本身不授权。仅在未提交权重、随名单更新旧配置时保留未知账号。"""
     from .users import _read
-    accounts = _read().get("users") or {}
-    if "*" in members:
-        return {k.lower() for k in accounts}
-    return set(members) | {k.lower() for k, u in accounts.items() if u.get("role") == "admin"}
+    accounts = _read()["users"] if users_map is None else users_map
+    allowed = weight_users(members, users_map=accounts)
+    if keep_unknown:
+        allowed.update(weights.keys() - {k.lower() for k in accounts})
+    return {k.strip().lower(): v for k, v in weights.items() if k.strip().lower() in allowed}
 
 
 @_hosts_edit
@@ -2309,7 +2300,7 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
     单机单池互斥、禁独立机/借用机/本机入池、可选 user_root_prefix 路径校验、可选 member_weights 校验与归一化）并校验显式成员账号存在；
     编辑已有池且仍有未完成清单时禁止切换到另一共享域。返回 {"pool", "changed", "msg"}。"""
-    from .users import account as _account
+    from .users import _read, resolve_accounts
     pid = str(pid or "").strip()
     if not POOL_ID_RE.fullmatch(pid):
         raise ConfigError("算力池 ID 不合法：须字母开头，仅含字母、数字、_ 或 -，最多 32 位")
@@ -2327,13 +2318,11 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     raw_members = [] if members is None else members
     if not isinstance(raw_members, list) or not all(isinstance(x, str) and x.strip() for x in raw_members):
         raise ConfigError("池成员要写成账号名列表（或 \"*\"）")
-    norm_members = list(dict.fromkeys(x.strip().lower() for x in raw_members))
-    if "*" in norm_members:
-        norm_members = ["*"]
-    else:
-        missing = [m for m in norm_members if not _account(m)]
-        if missing:
-            raise ConfigError(f"池成员账号不存在：{'、'.join(missing)}（请先在「人员与账号」开通账号）")
+    accounts = _read()["users"]
+    valid, missing = resolve_accounts(raw_members, users_map=accounts, allow_all=True)
+    if missing:
+        raise ConfigError(f"池成员账号不存在：{'、'.join(missing)}（请先在「人员与账号」开通账号）")
+    norm_members = [k.lower() for k in valid]
     if not isinstance(exclusive, bool):
         raise ConfigError("提交模式 exclusive 要是布尔值")
     norm_ar = _UNSET
@@ -2350,7 +2339,6 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
             norm_urp = user_root_prefix.strip() or None
         else:
             raise ConfigError("成员项目目录围栏 user_root_prefix 要是字符串")
-    allowed_weight_users = weight_users(norm_members)
     p = hosts_file()
     raw = _read_toml(p) if p.exists() else {}
     raw_pools = raw.get("pools")
@@ -2364,12 +2352,12 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
     norm_mw = _UNSET
     if member_weights is not _UNSET:
         checked_mw = check_member_weights(member_weights, f"算力池 {pid}")
-        norm_mw = {k: v for k, v in checked_mw.items() if k in allowed_weight_users} or None
+        norm_mw = effective_weights(norm_members, checked_mw, users_map=accounts) or None
     elif not create:
         prev_mw_raw = (existing.get(pid) or {}).get("member_weights")
         if isinstance(prev_mw_raw, dict) and prev_mw_raw:
             prev_checked = check_member_weights(prev_mw_raw, f"算力池 {pid}")
-            pruned = {k: v for k, v in prev_checked.items() if k in allowed_weight_users}
+            pruned = effective_weights(norm_members, prev_checked, users_map=accounts, keep_unknown=True)
             if pruned != prev_checked:
                 norm_mw = pruned or None
     raw_hosts = raw.get("hosts") or []
@@ -2895,18 +2883,43 @@ def set_fleet_holder(sid: str, holder: str, job: str | None = None) -> Path:
     raise ConfigError(f"{p} 的 [[fleet.servers]] 里没有 {sid}")
 
 
+@functools.lru_cache(maxsize=256)
+def _table_path(line: str) -> tuple[str, ...]:
+    """沿用 TOML 的键解析规则，区分带引号的单个键和多级表路径。"""
+    try:
+        node = tomllib.loads(line)
+    except tomllib.TOMLDecodeError:
+        return ()
+    path = []
+    while isinstance(node, dict) and node:
+        key, node = next(iter(node.items()))
+        path.append(key)
+    return tuple(path)
+
+
 def _blocks(lines: list[str], head: str) -> list[tuple[int, int, str | None]]:
     """head（如 [[hosts]]、[[fleet.servers]]、[fleet]、[[groups]]）各块，连同它自己的子表（[[hosts.checks]]、[groups.done_when] 等）：(起始行, 结束行, id)。
     块结束于下一个不是本表子表的 [ 开头的行，块尾的空行与整行注释不算本块。表头行尾的注释（[[markers]]   # 截稿日）照样认（Codex 审查 #128）。"""
-    name = head.strip("[]")
-    subs = (f"[{name}.", f"[[{name}.")
+    path = _table_path(head)
+    headers = [(i, _table_path(line)) for i, line in enumerate(lines) if line.lstrip().startswith("[")]
     out = []
-    for s in [i for i, l in enumerate(lines) if re.sub(r"\s*#.*$", "", l.strip()) == head]:
-        end = next((i for i in range(s + 1, len(lines)) if lines[i].lstrip().startswith("[") and not lines[i].lstrip().startswith(subs)), len(lines))
+    for j, (s, key) in enumerate(headers):
+        if key != path or lines[s].lstrip().startswith("[[") != head.startswith("[["):
+            continue
+        end = len(lines)
+        for pos in range(j + 1, len(headers)):
+            i, sub = headers[pos]
+            if sub == path or sub[:len(path)] != path:
+                end = i
+                break
         while end > s + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
             end -= 1
-        m = next((re.match(r"""\s*id\s*=\s*["']?([^"'\s#]+)""", l) for l in lines[s + 1:end] if re.match(r"\s*id\s*=", l)), None)
-        out.append((s, end, m.group(1) if m else None))
+        ident = next((line for line in lines[s + 1:end] if re.match(r"""\s*(?:id|"id"|'id')\s*=""", line)), None)
+        try:
+            bid = str(tomllib.loads(ident)["id"]) if ident else None
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{head} 的 id 需要写在一行") from exc
+        out.append((s, end, bid))
     return out
 
 
@@ -3144,24 +3157,25 @@ def _set_keys(block: list[str], keys: dict, path: Path | None = None) -> list[st
     top = next((i for i, l in enumerate(block) if l.lstrip().startswith("[")), len(block))
     head, rest = block[:top], block[top:]
     for k, v in keys.items():
-        i = next((n for n, l in enumerate(head) if re.match(r"\s*%s\s*=" % re.escape(k), l)), None)
+        key_rx = r"""(?:{0}|"{0}"|'{0}')""".format(re.escape(k))
+        i = next((n for n, l in enumerate(head) if re.match(r"\s*%s\s*=" % key_rx, l)), None)
         val = _toml_val(v)
         if i is None:
             if val is not None:
                 at = next((n for n, l in enumerate(head) if re.match(r"\s*id\s*=", l)), -1) + 1
                 head.insert(at, f"{k} = {val}\n")
         elif val is None:
-            if re.match(r"\s*%s\s*=\s*(\{[^}]*$|\[[^\]]*$)" % re.escape(k), head[i]):
+            if re.match(r"\s*%s\s*=\s*(\{[^}]*$|\[[^\]]*$)" % key_rx, head[i]):
                 raise ConfigError(f"{path or hosts_file()} 里 {k} 写成了多行表或数组，改成单行再试：{head[i].strip()}")
             head.pop(i)
         else:
             if isinstance(v, dict):
-                if re.match(r"\s*%s\s*=\s*\{[^}]*$" % re.escape(k), head[i]):
+                if re.match(r"\s*%s\s*=\s*\{[^}]*$" % key_rx, head[i]):
                     raise ConfigError(f"{path or hosts_file()} 里 {k} 写成了多行内联表，改成单行再试：{head[i].strip()}")
-            elif re.match(r"\s*%s\s*=\s*(\{|\[[^\]]*$)" % re.escape(k), head[i]):      # 内联表、跨行的数组：这里只改单行的值
+            elif re.match(r"\s*%s\s*=\s*(\{|\[[^\]]*$)" % key_rx, head[i]):      # 内联表、跨行的数组：这里只改单行的值
                 raise ConfigError(f"{path or hosts_file()} 里 {k} 写成了内联表或多行数组，改成单行再试：{head[i].strip()}")
             # 旧值按整个 TOML 值认：基本字符串里的转义（\" 等）不算结尾，中间有空格的原生日期时间与单行内联表整个算（Codex 审查 #128）
-            m = cast(re.Match[str], re.match(r"""(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|\[[^\]]*\]|\{(?:[^"}]|"(?:[^"\\]|\\.)*")*\}|%s|[^\s#]+)(.*)$""" % (re.escape(k), TOML_DT), head[i].rstrip("\n")))
+            m = cast(re.Match[str], re.match(r"""(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|\[[^\]]*\]|\{(?:[^"}]|"(?:[^"\\]|\\.)*")*\}|%s|[^\s#]+)(.*)$""" % (key_rx, TOML_DT), head[i].rstrip("\n")))
             head[i] = f"{m.group(1)}{val}{m.group(3)}\n"
     return head + rest
 
@@ -3291,6 +3305,17 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
     fleet = raw.get("fleet")
     fleet_server_ids = {str(x.get("id")) for x in (fleet or {}).get("servers") or [] if x.get("id") is not None}
     keys = {"returned": None, "platform_holder": holder, "platform_job": job, "platform_pool": pool, "borrow_until": None, "borrow_from": None}   # 上次借来时的约定不带过来
+
+    def inherited_users(source: dict) -> list[str] | None:
+        from .users import resolve_accounts
+        if holder is not None and (host_holder(source, fleet) or "").casefold() != holder.casefold():
+            return None
+        current = source.get("users")
+        if not isinstance(current, list):
+            return None
+        valid, _ = resolve_accounts(current)
+        return valid or None
+
     for s, end, bid in _blocks(lines, "[[hosts]]"):
         h = next((x for x in hosts if str(x.get("id")) == bid), {})
         if h.get("ssh") == ssh and int(h.get("port") or 22) == int(port):
@@ -3298,8 +3323,7 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
                 raise ConfigError(f"{p} 里已有在用的主机 {bid}（{ssh}:{port}）")
             if bid in fleet_server_ids:
                 raise ConfigError(f"{p} 里主机 id {bid} 已被组内服务器占用")
-            if holder is not None and host_holder(h, fleet) != holder:
-                keys["users"] = None                                     # 换了人：开给谁用是原来那人定的
+            keys["users"] = inherited_users(h)
             if update_label and label:
                 keys["label"] = label
             updated = lines[:s + 1] + _set_keys(lines[s + 1:end], keys) + lines[end:]
@@ -3319,8 +3343,7 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
         raise ConfigError(f"{p} 里没有自用主机（写了 platform_job 的 [[hosts]]）可照抄")
     s, end, _ = tpl[0]
     template = next(x for x in hosts if str(x.get("id")) == tpl[0][2])
-    if holder is not None and host_holder(template, fleet) != holder:
-        keys["users"] = None
+    keys["users"] = inherited_users(template)
     block = _set_keys(lines[s + 1:end], {"id": hid, "label": label or hid, "ssh": ssh, "port": int(port), **keys})
     block = [l for l in block if not re.match(r"\s*#", l)]               # 照抄的整行注释是原主机的，不带过来
     new = ["\n", f"# {label or hid}：看板换给自己时加的（照抄 {tpl[0][2]}）\n", "[[hosts]]\n"] + block

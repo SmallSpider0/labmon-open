@@ -399,6 +399,9 @@ class ProjectTotalsIntegrationTest(MediumTest):
 
     def test_overview_collect_live_snapshot_and_permission_isolation(self):
         now = 1795140000.0
+        fixtures.add_account("admin", "admin")
+        fixtures.add_account("amy", "user")
+        fixtures.add_account("bob", "user")
         p_amy = _mk_project(self.tmp, "p-amy")
         p_bob = _mk_project(self.tmp, "p-bob")
         _mk_project(self.tmp, "p-arch")
@@ -438,8 +441,7 @@ class ProjectTotalsIntegrationTest(MediumTest):
         live = serve.live_snapshot()
         self.assertEqual(live["archived"][0]["totals"]["gpu_h"], 3.0)
         amy_id = U.Ident("amy", "user", frozenset({"read"}), "session", "")
-        with mock.patch.object(U, "_read", return_value={"users": {"amy": {"role": "user"}, "bob": {"role": "user"}}}):
-            view_amy = U.view(amy_id, live, lite=True)
+        view_amy = U.view(amy_id, live, lite=True)
         self.assertEqual([p["id"] for p in view_amy["projects"]], ["p-amy"])
         self.assertEqual([a["id"] for a in view_amy["archived"]], ["p-arch"])
         self.assertEqual(view_amy["archived"][0]["totals"]["gpu_h"], 3.0)
@@ -448,6 +450,8 @@ class ProjectTotalsIntegrationTest(MediumTest):
     def test_overview_collect_attaches_totals_to_sched_projects(self):
         """#1131：overview.collect 单次查库同步附挂 totals 到 projects 与 sched.projects（含不在 projects 的活跃调度项目）。"""
         now = time.time()
+        fixtures.add_account("admin", "admin")
+        fixtures.add_account("amy", "user")
         p_amy = _mk_project(self.tmp, "p-amy")
         PJ.set_owner("p-amy", "amy", "admin")
         OV._keep_usage(self.tmp / "overview", "h1", [

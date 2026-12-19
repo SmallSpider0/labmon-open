@@ -1160,7 +1160,7 @@ def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
             raise P.PlatformError("换节点要选目标规格")
         holder = next((x["holder"] for x in FB.slots(cfg) if x["id"] == ids[0]), None)
         p = str(kw.get("person") or "").strip() or None
-        if p and holder and p != holder:
+        if p and holder and p.casefold() != holder.casefold():
             raise P.PlatformError("换节点不换使用人：要同时换人请用「换人」")
         kw.pop("person", None)
     if kind in ("swap", "open"):
@@ -2508,11 +2508,6 @@ def _register_unlisted_server(job_id: str, account: str | None, holder: str | No
     )
     if not raw_holder or not P.NAME_RE.match(raw_holder):
         raise U.Denied(400, f"持有人名字格式不对（只能用字母、数字、_ ~ -，最多 32 个）：{raw_holder or '（空）'}")
-    registered = F.registered_people()
-    existing_person = next((n for n in registered if n.casefold() == raw_holder.casefold()), None)
-    final_holder = existing_person or raw_holder
-    need_add_person = existing_person is None
-
     now = time.time() if t is None else t
     detail, clone_cfg, created = _unlisted_detail(client, now, row, jid, job_name, pool, human=human, verb="登记")
     ssh, port, _, _, target_id = _unlisted_target(
@@ -2525,7 +2520,9 @@ def _register_unlisted_server(job_id: str, account: str | None, holder: str | No
         path = C.hosts_file()
         original = path.read_bytes() if path.exists() else None
         # 锁内复核名册归属，先锁定回滚目标名再调用 set_person，避免写完 people.json 后在审计日志阶段抛错漏回滚。
-        need_add_person = not any(n.casefold() == final_holder.casefold() for n in F.registered_people())
+        existing_person = FB.roster_name(F.registered_people(), raw_holder)
+        final_holder = existing_person or raw_holder
+        need_add_person = existing_person is None
         rollback_person = final_holder if need_add_person else None
         try:
             C.add_fleet_server(
@@ -4462,10 +4459,9 @@ def _mine_host_spec(hid: str, tgt: dict) -> dict:
 
 def _reset_member_host(new: dict, conn: dict, kind: str, ovr_fn: _Clear, ovr_run: _RunSSH | None) -> None:
     from . import overview as O
-    from .config import _member_account
-    from .users import people_of
+    from .users import people_of, person_account
     if kind == "swap" or conn.get("reused"):    # 换人、开回关机删掉的同一个 id：前任留在这台目录下的队列与临时指令清掉，只留新使用人的
-        acct = _member_account(new.get("holder"), people_of())
+        acct = person_account(new.get("holder"), people_of())
         q_pol = {"keep_projects": O._member_allowed_projects(acct) if acct else set(), "rm_sched": True}
         mine_h = _mine_host_spec(new["id"], new)
         ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run, clear_queues=q_pol)
@@ -4500,6 +4496,8 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
     prev = old                                                                 # 新作业接替的服务器（换人/换节点：旧服务器；开机开的是新的）
     key = sid0 or "new"                                                        # op.json 里这一台进度的键
     name = old["holder"] if kind == "move" and old else (person or (prev or {}).get("holder"))
+    if name and kind != "off":
+        name = FB.roster_name(F.registered_people(), name) or name
     r = _Run(pace)
     stopped, touched = False, []                                               # 旧作业停了；_adopt 已改过主机清单（改 holder、加新的、删旧的）：出错时据此决定删不删旧登记
 

@@ -3929,15 +3929,10 @@ class Handler(BaseHTTPRequestHandler):
     def _api_users_hosts(self, act: str, body: dict, who: U.Ident) -> None:
         # 给普通用户开主机（#167）：改主机清单各主机项的 users
         name = _str_field(body, "name")
-        a = U.account(name)
-        if not a:
-            return self._json(404, {"error": f"没有账号 {name}"})
-        if a["role"] == "admin":
-            return self._json(409, {"error": f"{a['name']} 是管理员：本来就能用全部主机"})
         keep = body.get("keep_standalone", False)
         if not isinstance(keep, bool):
             raise U.Denied(400, "keep_standalone 要是布尔值")
-        msg = set_host_users(a["name"], _strings(body, "hosts"), who.name, keep_standalone=keep)
+        msg = set_host_users(name, _strings(body, "hosts"), who.name, keep_standalone=keep)
         self.board.overview.wake.set()
         log(f"账号：{msg}（{who.name}）")
         return self._json(200, {"msg": msg})
@@ -5057,10 +5052,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"msg": msg})
             elif act == "owner":                       # 换项目主人（#167，只给管理员，路由表定）；owner 为空是归回管理员
                 o = str(body.get("owner") or "")
-                a = U.account(o) if o else None
-                if o and not a:
-                    return self._json(404, {"error": f"没有账号 {o}"})
-                msg = PJ.set_owner(pid, a["name"] if a else None, who.name)
+                msg = PJ.set_owner(pid, o or None, who.name)
                 self.board.overview.wake.set()
                 if pid in self.board.projects:
                     self.board.projects[pid].wake.set()

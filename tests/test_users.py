@@ -1929,7 +1929,9 @@ class AdminIsolation479Test(UsersBase, SmallTest):
         self.assertEqual(raw_after["ext-a"].get("users"), ["alice"])
         self.assertEqual(raw_after["ext-a-shared"].get("users"), ["alice", "bob"])
         # 删号 users.remove 同步移除遗留个人独立主机 ext-a 与 ext-a-shared，但不误删公共固定独立主机 pub-sa-multi
-        U.remove("alice", "boss")
+        with mock.patch("labmon.lan.close_host_ssh") as close:
+            U.remove("alice", "boss")
+        self.assertEqual({call.args[0]["id"] for call in close.call_args_list}, {"ext-a", "ext-a-shared"})
         self.assertNotIn("alice", U._read()["users"])
         rem_map = {h["id"]: h for h in CF.user_hosts()}
         self.assertNotIn("ext-a", rem_map)
@@ -3369,6 +3371,9 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
     def test_pool_user_stats_redaction_and_my_stat_projection(self):
         """#1120/#1130：管理员得完整 user_stats；普通成员只见同池人员汇总，禁止账号与项目标识。"""
         from labmon import config as CF
+        self.admin()
+        for key in ("amy", "bob", "carol", "dave"):
+            fixtures.add_account(key, "user", person=key.title())
         boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "kb")
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
         carol = U.Ident("carol", "user", frozenset({"read", "project"}), "session", "kc")
@@ -3422,6 +3427,9 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
     def test_pool_member_stats_legacy_and_wildcard_fallback(self):
         """#1130：同分他人行仅按显示名排序；老快照缺 user_stats 不伪造；全员池 * 本人未入表由 my_stat 兜底。"""
         from labmon import config as CF
+        fixtures.add_account("zoe", "admin", person="Zoe")
+        for key, person in (("bob", "Bob"), ("idle_hi", "IdleHi"), ("amy", "AmyDisplay")):
+            fixtures.add_account(key, "user", person=person)
         amy = U.Ident("amy", "user", frozenset({"read", "project"}), "session", "ka")
         pm = {"p1": {"id": "p1", "host_id": "pool:p1", "label": "池1", "hosts": ["h1"], "active_hosts": ["h1"],
                      "members": ["*"], "member_weights": {}, "exclusive": True, "worker_home": "/data/w"}}
@@ -3439,7 +3447,7 @@ class P2bPrivacyIsolationTest(UsersBase, SmallTest):
                 "queue": {"lists": 1, "claims": {}, "backlog": 0, "items": []},
             }]},
         }
-        with mock.patch.object(CF, "pools", return_value=pm), mock.patch.object(U, "person_of", return_value=("AmyDisplay", None)):
+        with mock.patch.object(CF, "pools", return_value=pm):
             vu = U.view(amy, snap, U.Access(set(), {"h1"}, {"h1"}))
         p_out = vu["pool"]["pools"][0]
         others = [r for r in p_out["user_stats"] if r.get("other")]
