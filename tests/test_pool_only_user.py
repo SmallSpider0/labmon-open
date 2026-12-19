@@ -972,6 +972,7 @@ class PoolOnlyUserShellTest(_PoolFixture, LargeTest):
         self.assertFalse((self.shared / "weights").exists())
         self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out)
         self.assertIn("共享盘同池各机互通", out)
+        self.assertIn("复用单条 SSH 长连接打包上传", out)
         self.assertIn("本次经 h1 执行", out)
 
         # 传池内物理机 h2 同样命中围栏（经 host_pool 识别 pcfg）
