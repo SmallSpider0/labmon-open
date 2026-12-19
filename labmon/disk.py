@@ -6,7 +6,7 @@
 
     状态目录 overview/fleet/disk/：
         index.json    最近一次取回的索引
-        owners.json   页面上改的归属与提醒线 {"owners": {一级目录: 人或"公共"}, "limits": {人: GiB}}
+        owners.json   计量归属 owners、提醒线 limits 和独立的存储域成员绑定 storage
         scans.jsonl   各单位每扫一次一行 {t, u, b}；某时刻的占用按前后两次线性插值（留 35 天）
         hours.jsonl   每小时一行：df 总量、已用、剩余与各人占用（留 1 年）
         state.json    取回的索引在服务器上的修改时刻、已报过的告警（恢复后再报）、名单里各人的颜色（定下后不随排名变）
@@ -23,16 +23,20 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 
 from . import caps as CP
 from . import fleet as F
+from . import storage
 from . import store as DB
 from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, pools, resolve_person_colors
-from .storage import DEFAULT_WORKER_HOME_DIR, mount_roots, shared_mount_for
+from .storage import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS, mount_roots, shared_mount_for
 from .records import log_events
-from .state import append_row, file_sig, iter_rows, load_json, save_json, snapshot, state_root
+from .state import append_row, file_sig, iter_rows, load_json, load_json_strict, save_json, snapshot, state_root
 from .worker import pure as WP
+
+if TYPE_CHECKING:
+    from .users import Ident
 
 _Series = list[tuple[float, float]]
 _Running = tuple[str, str | None, str | None, float | None]
@@ -139,7 +143,6 @@ HOURS_KEEP = 366 * 86400
 LIST_S = 600            # worker 多久列一次目录（删掉的目录在两次之间消失）
 USER_ALERT_COOL_S = 6 * 3600   # 共享盘个人超线/暴涨定向推送冷却（秒，#489）：恢复后短时间内再次越线不重复轰炸
 PUBLIC = "公共"
-PUBLIC_RES_DIRS = ("envs", "datasets", "weights")      # 共享盘公共资源一级目录（唯一定义，与 workerctl.project_init 共用）
 
 
 def shared_top_dir(path: str | None, root: str | None, *, allow_nested: bool = False) -> str | None:
@@ -474,13 +477,115 @@ def owners_sig() -> tuple[int, int, int] | None:
     return file_sig(_f("owners.json"))
 
 
-def settings() -> DiskSettings:
-    s = load_json(_f("owners.json"), {})
-    return {"owners": s.get("owners") or {}, "limits": s.get("limits") or {}}
+def _metering_key(data: dict, field: str) -> str:
+    legacy = "dirs" if field == "owners" else "quotas"
+    return legacy if legacy in data and field not in data else field
+
+
+def _metering(data: dict) -> DiskSettings:
+    return {"owners": data.get(_metering_key(data, "owners")) or {},
+            "limits": data.get(_metering_key(data, "limits")) or {}}
+
+
+class _DomainInfo(NamedTuple):
+    root: str
+    reserved: set[str]
+    single: bool
+    scanners: set[str]
+
+
+def _domain_info(domain: str) -> _DomainInfo:
+    from . import config as C
+    cfg = C._read_toml(hosts_file())
+    domains = cfg.get("storage", {})
+    row = domains.get(domain)
+    if not row:
+        raise ValueError(f"未定义的存储域 {domain}")
+    root = row["root"]
+    reserved = _worker_home_dirs(root)
+    if home := shared_top_dir(row["worker_home"], root, allow_nested=True):
+        reserved.add(home.casefold())
+    # 只认扫描主机的主存储域，read_storage 可含同路径的其他域。
+    scanners = {h["id"] for h in cfg.get("hosts", ()) if h.get("id") and storage.storage_domain_id(h) == domain}
+    return _DomainInfo(root, reserved, len(domains) == 1, scanners)
+
+
+def _read_owners() -> dict:
+    """涉及授权或残留核验时，坏文件不能当作没有绑定。"""
+    try:
+        return load_json_strict(_f("owners.json"), {})
+    except (ValueError, OSError) as e:
+        raise ConfigError("无法读取 owners.json，请管理员修复后重试") from e
+
+
+def settings(*, domain_id: str | None = None) -> DiskSettings:
+    """旧接口只读计量字段。指定域时用已确认绑定补齐计量归属，显式改归仍优先。"""
+    from . import users as U
+    data = load_json(_f("owners.json"), {}) if domain_id is None else _read_owners()
+    result = _metering(data)
+    if domain_id is not None:
+        reserved = _domain_info(domain_id).reserved
+        users = U._read()["users"]
+        bound = storage.member_owners(data, domain_id, users, U.people_of(users), reserved)
+        result["owners"] = {**bound, **result["owners"]}
+    return result
+
+
+def member_references(account: str) -> list[str]:
+    try:
+        return storage.member_references(_read_owners(), account)
+    except ValueError as e:
+        raise ConfigError("无法核对 owners.json 的存储域成员绑定，请管理员修复后重试") from e
+
+
+def set_member_dirs(account: str, domain_id: str, primary: str | None, aliases: list[str] | None = None,
+                    *, who: Ident) -> None:
+    """主节点管理员整组确认，primary=None 解绑。与建号、删号同序持锁。"""
+    from . import lease
+    from . import users as U
+    from .config import HOSTS_LOCK
+
+    domain = storage.member_domain(domain_id)
+    with HOSTS_LOCK:
+        U.recheck(who, "admin", admin=True)
+        lease.need("修改存储域成员目录")
+        reserved: set[str] = set()
+        uid = None
+        if primary is not None:
+            reserved = _domain_info(domain).reserved
+            uid = U.account_uid(account)
+
+        def change(data: dict) -> None:
+            storage.update_member_dirs(data, domain, account, uid, primary, [] if aliases is None else aliases, reserved)
+
+        F.edit_state("disk/owners.json", change, strict=True)
+
+
+def member_dirs(account: str, host_or_domain: str | Mapping, *, snap: DB.JsonRow | None = None) -> storage.MemberDirs:
+    """为唯一解析器装配账号、域与磁盘证据。快照和旧归属只参与未绑定时的候选发现。"""
+    from . import users as U
+    domain = storage.member_domain(host_or_domain)
+    info = _domain_info(domain)
+    users = U._read()["users"]
+    key = U._key(users, account)
+    if not key:
+        raise ValueError("请指定已有账号")
+    data = _read_owners()
+
+    def discover() -> Mapping[str, str]:
+        person, error = U.people_of(users)[key]
+        if error:
+            raise ValueError(error)
+        return _disk_dir_owners(snap, info.root, key, person, discovery=_metering(data)["owners"],
+                                domain=info)[0]
+
+    return storage.resolve_member_dirs(key, domain, data=data, user=users[key], reserved=info.reserved, discover=discover)
 
 
 def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
-                     person: str | None, *, top: str | None = None) -> tuple[dict[str, Literal["self", "other"]], str | None]:
+                     person: str | None, *, top: str | None = None,
+                     discovery: dict[str, str] | None = None,
+                     domain: _DomainInfo | None = None) -> tuple[dict[str, Literal["self", "other"]], str | None]:
     """按归属索引的口径区分本人和他人的一级目录。显式改归优先于旧快照。"""
     from .users import people_of
 
@@ -488,15 +593,21 @@ def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
         if not isinstance(seg, str):
             return None
         s = seg.strip()
+        if discovery is not None and s != seg:
+            return None
         if not s or s in (".", "..") or "/" in s or "\\" in s or "\x00" in s:
             return None
         return s
 
     cur_snap = snapshot() if snap is None else snap
     dk = (cur_snap or {}).get("disk") if isinstance(cur_snap, dict) else None
-    if root and dk and dk.get("root") and WP.path_key(root) != WP.path_key(dk["root"]):
-        dk = None
     disk = dk if isinstance(dk, dict) else {}
+    if root and disk.get("root") and WP.path_key(root) != WP.path_key(disk["root"]):
+        disk = {}
+    if domain is not None:
+        scanner = disk.get("scanner")
+        if not disk.get("root") or not isinstance(scanner, str) or scanner not in domain.scanners:
+            disk = {}
     pub_cf = {d.casefold() for d in default_public_dirs(root or disk.get("root"))}
     people = people_of()
     known_names = set(_names(F.conf()))
@@ -508,12 +619,15 @@ def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
     accounts.add(user.strip().casefold())
     known_cf = {n.casefold() for n in names}
     allow_user = _allow_user_owner(user, person, known_cf, people_map=people)
-    owners_map = {key.strip(): own.strip() for key, own in settings()["owners"].items()
+    # 旧围栏原先只读取 owners，不能把新增的计量来源或成员绑定送进旧围栏。
+    source = (load_json(_f("owners.json"), {}).get("owners") or {}) if discovery is None else discovery
+    owners_map = {key.strip(): own.strip() for key, own in source.items()
                   if _valid_seg(key) and isinstance(own, str) and own.strip()}
 
     # 快照只提供候选目录。保留仅在快照中记录的异名映射，已撤销的显式归属不再使用。
     explicit = set(owners_map)
-    segments = explicit.copy()
+    # 旧计量表没有域 ID。多域时只有同域扫描证实的目录才能成为候选。
+    segments = explicit.copy() if domain is None or domain.single else set()
     previous = disk.get("owners_set") or {}
     for entry in disk.get("owners") or ():
         if not isinstance(entry, dict):
@@ -525,9 +639,15 @@ def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
                 continue
             segments.add(seg)
             key = seg.casefold()
-            if (key not in pub_cf and key not in accounts and key not in known_cf and seg not in previous
-                    and isinstance(name, str) and name.strip() and name != PUBLIC and not entry.get("public")
-                    and name.casefold() != key):
+            if seg in previous or seg in explicit:
+                continue
+            if entry.get("public") or name == PUBLIC:
+                if discovery is not None:
+                    owners_map[seg] = PUBLIC
+                continue
+            if not isinstance(name, str) or not name.strip() or name.casefold() == key:
+                continue
+            if discovery is not None or (key not in pub_cf and key not in accounts and key not in known_cf):
                 owners_map.setdefault(seg, name.strip())
 
     def relation(seg: str) -> Literal["self", "other"] | None:
@@ -547,6 +667,17 @@ def _disk_dir_owners(snap: DB.JsonRow | None, root: str | None, user: str,
         kind = relation(candidate)
         if kind:
             out[candidate] = kind
+        elif discovery is not None:
+            out[candidate] = "other"
+    if discovery is not None:
+        # 公共和未认领的已有目录也占位。无扫描记录时仍检查账号名与他人登记名的冲突。
+        fallback = user.strip().lower()
+        for seg in explicit - segments:
+            if relation(seg) != "self":
+                out[seg] = "other"
+        if relation(fallback) != "self" and not any(s.casefold() == fallback for s in segments):
+            out[fallback] = "other"
+        return out, None
     if not top:
         # 同一来源内按账号、人员、目录名排序，不依赖扫描顺序。
         own = [seg for seg, kind in out.items() if kind == "self"]
@@ -576,15 +707,27 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: DB.JsonRow | 
     return default
 
 
+def _set_metering(field: Literal["owners", "limits"], key: str, value: str | float | None) -> tuple[DiskSettings, object]:
+    """只改指定字段，保留旧文件的字段名、成员绑定与未知扩展。"""
+    def change(data: dict) -> tuple[DiskSettings, object]:
+        target = _metering_key(data, field)
+        if data.get(target) is None:
+            data[target] = {}
+        entries = data[target]
+        was = entries.pop(key, None)
+        if value is not None:
+            entries[key] = value
+        return _metering(data), was
+
+    return F.edit_state("disk/owners.json", change, strict=True)
+
+
 def set_owner(top: str, owner: str | None) -> DiskSettings:
     """一级目录归给谁（人名、「公共」或目录名本身以拆出独立目录）；owner 为空就回到缺省（默认公共目录归「公共」，其余与名字对得上的人，否则目录名本身）。"""
     top = (top or "").strip().strip("/")
     if not top or "/" in top:
         raise ValueError(f"要写共享盘根下的一级目录名：{top or '（空）'}")
-    s = settings()
-    was = s["owners"].get(top)
-    s["owners"].pop(top, None) if not (owner or "").strip() else s["owners"].__setitem__(top, cast(str, owner).strip())
-    save_json(_f("owners.json"), s)
+    s, was = _set_metering("owners", top, (owner or "").strip() or None)
     now = s["owners"].get(top)
     if now != was:
         log_events([{"kind": "config", "who": now or was, "msg": f"共享盘目录 {top} 归到 {now or '缺省'}（原来 {was or '缺省'}）"}])
@@ -593,10 +736,7 @@ def set_owner(top: str, owner: str | None) -> DiskSettings:
 
 def set_limit(name: str, gb: str | float | None) -> DiskSettings:
     """这人的提醒线（GiB）：超过时标红、记事件，并定向提醒本人非管理员账号（带冷却去重，#489）；gb 为空就去掉。"""
-    s = settings()
-    was = s["limits"].get(name)
-    s["limits"].pop(name, None) if gb in (None, "") else s["limits"].__setitem__(name, float(gb))
-    save_json(_f("owners.json"), s)
+    s, was = _set_metering("limits", name, None if gb is None or gb == "" else float(gb))
     now, gib = s["limits"].get(name), (lambda x: "没有" if x is None else f"{x:g} GiB")
     if now != was:
         log_events([{"kind": "config", "who": name, "msg": f"{name} 在共享盘上的提醒线改为 {gib(now)}（原来 {gib(was)}）"}])

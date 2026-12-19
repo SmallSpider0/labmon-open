@@ -173,7 +173,7 @@ GPU 长时间没在用（没跑实验也没开保活）的服务器会被平台�
 | `boot.json`、`platform.json`、`op.json` | 开机参数、上次与平台核对的结果、当前（或上一次）操作的进度，见下 | — |
 | `people.json`、`defaults.json` | 人员名单（每人的镜像、启动命令、备注与来源）；新的人默认 | — |
 | `pools.json` | 上次核对时读回的资源池规格、挂载卷与镜像标签 | — |
-| `disk/` | 共享盘：取回的扫描索引 `index.json`、一级目录归属与提醒线 `owners.json`、各单位每次扫描的大小 `scans.jsonl`（35 天）、每小时一行的 df 与按人用量 `hours.jsonl`（1 年）、`state.json`，见“共享盘” | — |
+| `disk/` | 共享盘：取回的扫描索引 `index.json`、一级目录计量归属、提醒线与[成员目录绑定](deploy.md#成员目录绑定) `owners.json`、各单位每次扫描的大小 `scans.jsonl`（35 天）、每小时一行的 df 与按人用量 `hours.jsonl`（1 年）、`state.json`，见“共享盘” | — |
 
 ### 使用记录
 
