@@ -637,6 +637,109 @@ module.exports = function register(ctx) {
     has(ph, "外部占卡");
     has(tips(ph), "外部（如宿主机）占卡暂停放行");
   });
+  t("overview", "逐卡显存归属三态对照：unknown/unavailable 中性展示、external 保留警告与 null 显存不写 0（#1443 PR 3b）", () => {
+    const S = JSON.parse(JSON.stringify(OV));
+    const mkHost = (id, g, roomUnacct, jobs = [], done = []) => {
+      const h = JSON.parse(JSON.stringify(OV.hosts[0]));
+      Object.assign(h, {id, label: id, standalone: true, owner: "amy", lw: null, work_disk: null, borrow: null, lend: null, done});
+      h.status = {...h.status, running: jobs, external: [], gpu_procs: [], waiting: [],
+        info: {...h.status.info, wsl: true, gpus: Array.isArray(g) ? g : [g]},
+        room: {gpus: {}, unacct: roomUnacct, ram: 32, cpu: 8, cpu_cap: 8}};
+      return h;
+    };
+    const unkJob = {name: "wsl_train_s1", project: "proj-a", root: "/w/proj-a", queue: "jobs.txt", pid: 4100, t0: NOW - 600,
+      gpus: ["U0"], est: {ram: 4, vram: 12, src: "默认"}, acct: {ram: 4, vram: 12288, cpu: 2},
+      use: {vram: null, vram_peak: null, ram: 2.0, ram_peak: 2.5, cores: 1.5, nproc: 1}};
+    S.hosts.push(
+      mkHost("wsl-unknown", {i: 0, uuid: "U0", name: "RTX 4090", used: 12800, total: 24576, util: 72, unacct_kind: "unknown", unacct_mb: 12800, unacct_busy: false, unacct_why: "有运行任务，当前环境无法获取完整的逐进程显存"}, [], [unkJob], [{name: "wsl_eval_s0", project: "proj-a", rc: "0", min: 10, t0: NOW - 1200, t1: NOW - 600, root: "/w/proj-a", queue: "jobs.txt", vram_peak: null}]),
+      mkHost("wsl-external", {i: 0, uuid: "E0", name: "RTX 4090", used: 6400, total: 24576, util: 35, unacct_kind: "external", unacct_mb: 6400, unacct_busy: true, unacct_why: "外部未归因显存 6.2 GiB"}, ["E0"]),
+      mkHost("wsl-unavail", [
+        {i: 0, uuid: "A0", name: "RTX 4090", used: 8192, total: 24576, util: 10, unacct_kind: "unavailable", unacct_mb: 0, unacct_busy: false, unacct_why: "GPU 进程查询失败"},
+        {i: 1, uuid: "A1", name: "RTX 4090", used: 4096, total: 24576, util: 5, unacct_kind: "unavailable", unacct_mb: 4096, unacct_busy: false, unacct_why: "GPU 进程查询失败"},
+      ], ["A1"]),
+    );
+    const C = ovCtx(S, RR);
+    const hpU = page(C, "#/host/wsl-unknown");
+    clean(hpU, "unknown 主机页");
+    has(hpU, "var(--vram-unknown)"); has(hpU, "hatch-soft"); has(hpU, "进程不可见"); has(hpU, "未归属");
+    ok(!hpU.includes("外部占卡") && !hpU.includes("宿主机占卡暂停") && !hpU.includes("b-warn\">进程不可见"), "unknown 不应误报外部占卡或告警样式");
+    const jTblU = run(C, 'jobsTable(D.hosts.find(h => h.id === "wsl-unknown").status.running.map(j => ({...j, h: D.hosts.find(h => h.id === "wsl-unknown")})), false)');
+    const dTblU = run(C, 'doneTable(D.hosts.find(h => h.id === "wsl-unknown").done, false)');
+    has(jTblU, '— <span class="mut">/ —</span>'); ok(!/(?:^|[^\d.])0(?:\.0)?\s*GiB/.test(jTblU), "use.vram=null 不应显示 0 GiB");
+    has(dTblU, '<td class="r">—</td>'); ok(!/(?:^|[^\d.])0(?:\.0)?\s*GiB/.test(dTblU), "vram_peak=null 不应显示 0 GiB");
+    ok(!hpU.includes("NaN") && !hpU.includes("undefined"), "unknown 主机页不应出现 NaN/undefined");
+    const hpE = page(C, "#/host/wsl-external");
+    has(hpE, "var(--warn)"); has(hpE, "外部占卡暂停放行"); has(hpE, "b-warn");
+    const hpA = page(C, "#/host/wsl-unavail");
+    clean(hpA, "unavailable 主机页");
+    has(hpA, "var(--vram-unavail)"); has(hpA, "查询失败"); has(hpA, "查询失败 · 维持暂停");
+    ok(!hpA.includes("外部占卡"), "unavailable 不应误报外部占卡");
+    const fleetU = run(C, 'hostNowSec(D.hosts.find(h => h.id === "wsl-unknown"))');
+    has(fleetU, "var(--vram-unknown)"); has(fleetU, "进程不可见"); ok(!fleetU.includes("外部占卡"), "fleet 抽屉 unknown 不应误报外部占卡");
+    const fleetA = run(C, 'hostNowSec(D.hosts.find(h => h.id === "wsl-unavail"))');
+    has(fleetA, "查询失败"); ok(!fleetA.includes("外部占卡"), "fleet 抽屉 unavailable 不应误报外部占卡");
+    const pv = run(C, `(() => {
+      const vu = poolVramState({online: true}, D.hosts.find(h => h.id === "wsl-unknown"));
+      const va = poolVramState({online: true}, D.hosts.find(h => h.id === "wsl-unavail"));
+      return {vu, va, segsU: poolVramSegs(vu.totMb, vu.byProj, vu.otherMb, vu.extMb, true, () => "var(--accent)", vu.unknownMb, vu.unavailMb),
+        segsA: poolVramSegs(va.totMb, va.byProj, va.otherMb, va.extMb, true, () => "var(--accent)", va.unknownMb, va.unavailMb)};
+    })()`);
+    ok(pv.vu.extMb === 0 && pv.vu.unknownMb === 12800 && pv.segsU.some(s => s.bg === "var(--vram-unknown)" && s.label.includes("未归属")), "池水位条 unknown 应归入未归属");
+    ok(pv.va.extMb === 0 && pv.va.unavailMb === 12288 && pv.segsA.some(s => s.bg === "var(--vram-unavail)" && s.label.includes("查询失败")), "池水位条 unavailable 应归入查询失败");
+    // R1 P2 回归：unavailable 保留历史差额 12288 MiB 但当前物理已用仅 1024 MiB 时，显存条钳制到 <= 1/24 且提示保留历史值
+    const Sdrop = JSON.parse(JSON.stringify(S));
+    const hd = Sdrop.hosts.find(h => h.id === "wsl-unavail");
+    hd.status.info.gpus = [{i: 0, uuid: "A0", name: "RTX 4090", used: 1024, total: 24576, util: 0, unacct_kind: "unavailable", unacct_mb: 12288, unacct_busy: false, unacct_why: "GPU 进程查询失败"}];
+    hd.status.room.unacct = ["A0"];
+    const CD = ovCtx(Sdrop, RR);
+    const dropRes = run(CD, `(() => {
+      const h = D.hosts.find(x => x.id === "wsl-unavail");
+      const info = gpuUnacctInfo(h, h.status.info.gpus[0]);
+      const gsegs = gpuSegs(h, h.status.info.gpus[0]).segs;
+      const pvD = poolVramState({online: true}, h);
+      const blk = hostGpuBlock(h, h.status.info.gpus);
+      const fn = hostNowSec(h);
+      return {info, gsegs, pvD, blk, fn};
+    })()`);
+    const maxPct = 100 * 1024 / 24576 + 0.01;
+    ok(dropRes.info.mb === 12288 && dropRes.info.barMb === 1024 && dropRes.info.tip.includes("12.0 GiB"), "barMb 应钳制到 1024 MiB，提示保留历史 12.0 GiB：" + JSON.stringify(dropRes.info));
+    ok(dropRes.gsegs.length === 1 && dropRes.gsegs[0].w <= maxPct, "gpuSegs 查询失败色块不得超物理已用：" + JSON.stringify(dropRes.gsegs));
+    ok(dropRes.pvD.unavailMb === 1024 && dropRes.pvD.usedMb === 1024 && dropRes.pvD.extMb === 0, "poolVramState 不得超物理已用：" + JSON.stringify(dropRes.pvD));
+    const blkW = Number((dropRes.blk.match(/bar-fill"[^>]*width:([\d.]+)%/) || [])[1] || 0);
+    ok(blkW > 0 && blkW <= maxPct, "hostGpuBlock 显存条不得超 1/24：" + dropRes.blk);
+    const fnVram = dropRes.fn.slice(dropRes.fn.indexOf("显存</span>"));
+    const fnW = Number((fnVram.match(/bar-fill"[^>]*width:([\d.]+)%/) || [])[1] || 0);
+    ok(fnW > 0 && fnW <= maxPct, "hostNowSec 显存条不得超 1/24：" + fnVram.slice(0, 300));
+  });
+  t("overview", "逐卡显存归属项目页与 XSS 转义：pid=null 不写 PID null、unknown 不计入告警台数（#1443 PR 3b）", () => {
+    const PS = JSON.parse(JSON.stringify(PJ));
+    PS.hosts[0].gpus = [{index: 0, uuid: "U0", name: "RTX 4090", util: 72, mem_used: 12800, mem_total: 24576, temp: 60, power: 200, power_limit: 450,
+      unacct_kind: "unknown", unacct_mb: 12800, unacct_busy: false, unacct_why: "说明" + BAD}];
+    PS.hosts[0].gpu_procs = [{pid: null, cmd: "", mem: 6400, gpu_uuid: "U0"}];
+    const PC = mkCtx(pgSrc, PS, {filename: "page.js"});
+    const phU = run(PC, "resourcesCard()");
+    clean(phU, "项目页 unknown resourcesCard");
+    has(phU, "进程不可见"); has(tips(phU), "未核实归属进程");
+    ok(!phU.includes("外部占卡") && !phU.includes("PID null") && !phU.includes("NaN") && !phU.includes("undefined"), "项目页 unknown 不应误报外部占卡或 PID null");
+    const kpiU = run(PC, "(() => { const m = {}; kpiMemCard(m, D.hosts[0].gpus.map(g => ({...g, host: D.hosts[0]})), {multi: false, gpuSum: false, gname: g => 'GPU' + g.index, dot: (_, s) => s, runN: 1}); return m.mem.body; })()");
+    has(kpiU, "未核实归属进程"); has(kpiU, "var(--vram-unknown)");
+    ok(!kpiU.includes("PID null") && !kpiU.includes("外部占卡"), "KPI 显存详情不应显示 PID null 或外部占卡");
+    // 4 台以上主机折叠汇总：仅 unknown 不算告警，external 暂停才计入告警台数
+    const PS4 = JSON.parse(JSON.stringify(PJ));
+    while (PS4.hosts.length < 4) PS4.hosts.push({...JSON.parse(JSON.stringify(PS4.hosts[0])), id: "h-extra-" + PS4.hosts.length, label: "H" + PS4.hosts.length, ok: true, stale: false, mounts: [], gpus: [{index: 0, uuid: "UX", name: "RTX 4090", util: 10, mem_used: 4000, mem_total: 24576, unacct_kind: "unknown", unacct_mb: 4000, unacct_paused: true}]});
+    const foldU = run(mkCtx(pgSrc, PS4, {filename: "page.js"}), "resourcesCard()");
+    ok(!foldU.includes("台有告警"), "unknown 不应计入项目页折叠告警台数");
+    // 项目页 R1 P2 回归：unavailable 保留 12 GiB 历史差额而物理已用仅 1 GiB 时，KPI 显存条钳制到 <= 1/24 且提示保留历史值
+    const PSd = JSON.parse(JSON.stringify(PJ));
+    PSd.hosts[0].gpus = [{index: 0, uuid: "A0", name: "RTX 4090", util: 0, mem_used: 1024, mem_total: 24576, unacct_kind: "unavailable", unacct_mb: 12288, unacct_paused: true, unacct_why: "GPU 进程查询失败"}];
+    PSd.hosts[0].gpu_procs = [];
+    const PCd = mkCtx(pgSrc, PSd, {filename: "page.js"});
+    const resPd = run(PCd, "resourcesCardInner()");
+    const kpiPd = run(PCd, "(() => { const m = {}; kpiMemCard(m, D.hosts[0].gpus.map(g => ({...g, host: D.hosts[0]})), {multi: false, gpuSum: false, gname: g => 'GPU' + g.index, dot: (_, s) => s, runN: 0}); return m.mem.body; })()");
+    has(resPd, "1.0 GiB"); has(tips(resPd), "12.0 GiB");
+    const kpiW = Number((kpiPd.match(/flex:([\d.]+)/) || [])[1] || 0);
+    ok(kpiW > 0 && kpiW <= 100 * 1024 / 24576 + 0.01, "项目页 KPI 查询失败显存条不得超 1/24：" + kpiPd);
+  });
   t("overview", "macOS Apple Silicon MPS 逻辑卡、统一内存与桌面留核渲染（#114 P4）", () => {
     const S = JSON.parse(JSON.stringify(OV));
     const mac = JSON.parse(JSON.stringify(OV.hosts[0]));

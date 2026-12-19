@@ -2,14 +2,17 @@
 :root {
   --bg: #f4f5f7; --card: #ffffff; --fg: #1d2330; --muted: #6b7280; --faint: #9aa1ab; --line: #e4e7ec; --soft: #eef0f3;
   --ok: #1a7f4b; --warn: #a86400; --bad: #c62828; --accent: #2f6fdd; --cpu: #0d9488;
+  --vram-unknown: #b8c2d0; --vram-unavail: #d0d5dd;
 }
 :root[data-theme="dark"] {
   --bg: #121519; --card: #1b1f26; --fg: #e6e8ec; --muted: #9aa3ae; --faint: #6b7380; --line: #2b3139; --soft: #242a32;
   --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --cpu: #2dd4bf;
+  --vram-unknown: #526074; --vram-unavail: #3d4552;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { --bg: #121519; --card: #1b1f26; --fg: #e6e8ec; --muted: #9aa3ae; --faint: #6b7380; --line: #2b3139; --soft: #242a32;
-          --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --cpu: #2dd4bf; }
+          --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --cpu: #2dd4bf;
+          --vram-unknown: #526074; --vram-unavail: #3d4552; }
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
@@ -65,6 +68,12 @@ body { margin: 0; padding: calc(14px + env(safe-area-inset-top)) calc(20px + env
 .segs .sg { height: 6px; background: var(--soft); border-radius: 3px; overflow: hidden; min-width: 0; }
 .segs .sg i { display: block; height: 100%; }
 .meter .bar-fill > i.ovr { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.4) 0 4px, transparent 4px 8px); }
+.meter .bar-fill > i.hatch { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.45) 0 3px, transparent 3px 6px); }
+.meter .bar-fill > i.hatch-soft { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.28) 0 3px, transparent 3px 6px); }
+:root[data-theme="dark"] .meter .bar-fill > i.hatch-soft { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.18) 0 3px, transparent 3px 6px); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .meter .bar-fill > i.hatch-soft { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.18) 0 3px, transparent 3px 6px); }
+}
 .meter > b { position: absolute; top: -3px; width: 2px; height: 12px; background: var(--bad); border-radius: 1px; z-index: 1; }
 .cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; align-items: start; }
 .cols.stack { grid-template-columns: minmax(0, 1fr); }

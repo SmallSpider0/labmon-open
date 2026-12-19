@@ -1643,8 +1643,8 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="node-o" x="388" y="124" width="352" height="94" rx="6"/>
           <text class="t" x="402" y="146">Windows WSL2</text>
           <text class="s" x="402" y="166">· 宿主机占卡时暂停向这张卡派发任务</text>
-          <text class="s" x="402" y="184">· 在跑任务和纯 CPU 任务继续</text>
-          <text class="s" x="402" y="202">· 跨系统路径可能拖慢读写</text>
+          <text class="s" x="402" y="184">· 己方任务进程不可见时按中性未归属展示</text>
+          <text class="s" x="402" y="202">· 在跑与纯 CPU 任务继续；跨系统路径偏慢</text>
 
           <rect class="node-k" x="20" y="230" width="352" height="94" rx="6"/>
           <text class="t" x="34" y="252">原生 Windows（免 WSL2）</text>
@@ -1668,7 +1668,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </figure>
     <details><summary>怎么保护本地文件和桌面性能？</summary><div class="in">
       <ul>
-        <li>独立主机可限制 CPU、内存和显存。桌面程序占用显卡时会暂停向这张卡派新任务。</li>
+        <li>独立主机可限制 CPU、内存和显存。外部程序占卡时暂停派新任务，己方任务逐进程显存不可见时以中性灰块显示为未归属。</li>
         <li>原生 Windows 可以用 <code>install-worker-task.ps1</code> 常驻。Apple Silicon 上的 MPS 任务默认独占逻辑卡。</li>
         <li>本地工作盘默认剩余不到 20 GiB 时提醒，不到 10 GiB 时暂停接新。预览清理只针对缓存，保留项目目录。</li>
         <li>个人机由机主分享给指定成员。公共固定机到「算力池 → 共享主机」开放给团队。</li>

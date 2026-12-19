@@ -792,17 +792,22 @@ function kpiMemCard(map, gl, {multi, gpuSum, gname, dot, runN}) {
       viz: totBar,
     }) + kpiSecHtml("各卡显存", mCards.map(g => {
       const frac = g.mem_total ? g.mem_used / g.mem_total : 0, hi = frac > 0.9;
+      const uInfo = gpuUnacctInfo(null, g);
+      const barSeg = (uInfo.isUnknown || uInfo.isUnavailable) && !hi
+        ? [{w: Math.min(100, frac * 100), bg: uInfo.segBg, cls: uInfo.segCls}]
+        : [{w: Math.min(100, frac * 100), bg: hi ? "var(--bad)" : (uInfo.isExternal && uInfo.paused ? "var(--warn)" : "var(--accent)")}];
+      const uSub = uInfo.short ? ` · ${uInfo.short}` : "";
       return kpiItemHtml({
         main: `${esc(g.host.label)} · GPU${g.index}`,
         val: `${f1(g.mem_used / 1024)} / ${f1(g.mem_total / 1024, 0)} GiB`,
         valCls: hi ? "bad" : "",
-        meter: segBar([{w: Math.min(100, frac * 100), bg: hi ? "var(--bad)" : "var(--accent)"}], {cls: "meter"}),
-        sub: `剩余 ${f1((g.mem_total - g.mem_used) / 1024)} GiB（${f1(frac * 100, 0)}%）${hi ? " · 满载" : ""}`,
+        meter: segBar(barSeg, {cls: "meter"}),
+        sub: `剩余 ${f1((g.mem_total - g.mem_used) / 1024)} GiB（${f1(frac * 100, 0)}%）${hi ? " · 满载" : ""}${uSub}`,
         level: hi ? "bad" : "",
       });
     }).join(""), mCards.length)
       + kpiSecHtml("GPU 进程", mProcs.length ? mProcs.map(p => kpiItemHtml({
-        main: `${multi ? esc(hostShort(p.host)) + " · " : ""}PID ${esc(p.pid)}`,
+        main: `${multi ? esc(hostShort(p.host)) + " · " : ""}${esc(gpuProcName(p))}`,
         val: `${f1((p.mem || 0) / 1024)} GiB`,
         cmd: esc(p.cmd || "—"),
       })).join("") : `<div class="kpop-note" style="margin:0">无 GPU 进程</div>`, mProcs.length),
@@ -2387,13 +2392,27 @@ function resourcesCardInner() {
           ? `GPU${g.index} ${g.name || "Apple Silicon (MPS)"}  MPS 逻辑卡（不采集利用率）`
           : `GPU${g.index} ${g.name}  ${utilText(gpuBusy(h, g.index), g.util).big}  ${f1(g.temp, 0)}°C  ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W`).join("\n")));
       const tot = sum(gp.map(g => g.mem_total)) / 1024;     // 显存探针给的是 MiB
-      const unacctG = gp.filter(g => g.unacct_paused || (g.unacct_mb || 0) >= 512);
-      const anyPaused = unacctG.some(g => g.unacct_paused);
-      const unacctTip = unacctG.map(g => g.unacct_paused
-        ? `GPU${g.index} 外部（如宿主机）占卡暂停放行${g.unacct_mb ? `（约 ${f1(g.unacct_mb / 1024, 1)} GiB）` : ""}`
-        : `GPU${g.index} 外部未归因显存约 ${f1(g.unacct_mb / 1024, 1)} GiB`).join("\n");
-      const procTip = (h.gpu_procs || []).map(p => `PID ${p.pid}  ${f1(p.mem / 1024)} GiB  ${(p.cmd || "").slice(0, 60)}`).join("\n");
-      const memVal = f1(sum(gp.map(g => g.mem_used)) / 1024, 1) + " GiB" + (anyPaused ? ` <span class="badge b-warn">外部占卡</span>` : "");
+      const uInfos = gp.map(g => ({g, u: gpuUnacctInfo(null, g)}));
+      const unacctG = uInfos.filter(x => x.u.active);
+      const anyExtPaused = unacctG.some(x => x.u.isExternal && x.u.paused);
+      const anyUnavailPaused = unacctG.some(x => x.u.isUnavailable && x.u.paused);
+      const anyUnknown = unacctG.some(x => x.u.isUnknown);
+      const anyUnavail = unacctG.some(x => x.u.isUnavailable);
+      const unacctTip = unacctG.map(x => `GPU${x.g.index} ${x.u.tip.split("\n")[0] || x.u.line}`).join("\n");
+      const procTip = (h.gpu_procs || []).map(p => {
+        const mem = f1((p.mem || 0) / 1024);
+        return p.pid != null ? `PID ${p.pid}  ${mem} GiB  ${(p.cmd || "").slice(0, 60)}` : `${gpuProcName(p)}  ${mem} GiB`;
+      }).join("\n");
+      const vBadge = anyExtPaused
+        ? ` <span class="badge b-warn">外部占卡</span>`
+        : anyUnavailPaused
+          ? ` <span class="badge b-mute">查询失败 · 维持暂停</span>`
+          : anyUnknown
+            ? ` <span class="badge b-mute">进程不可见</span>`
+            : anyUnavail
+              ? ` <span class="badge b-mute">查询失败</span>`
+              : "";
+      const memVal = f1(sum(gp.map(g => g.mem_used)) / 1024, 1) + " GiB" + vBadge;
       const mpsOnly = gp.every(g => g.backend === "mps");
       tiles.push(tile(`${mpsOnly ? "MPS 显存" : "显存"} · ${f1(tot, 0)} GiB`, memVal,
         line(H.filter(r => r.mem).map(r => [r.t, sum(r.mem) / 1024]), tot, v => f1(v) + " GiB"),
@@ -2455,7 +2474,7 @@ function resourcesCard() {
   if (activeHosts.length >= 4) {
     const hostWarn = h => ((!h.ok || !!h.stale) && !hostOpLabel(h)) || !!cpuView(h).level
       || (h.mounts || []).some(m => m.min_gb != null && m.avail_gb < m.min_gb)
-      || (h.gpus || []).some(g => g.unacct_paused);
+      || (h.gpus || []).some(g => { const u = gpuUnacctInfo(null, g); return u.isExternal && u.paused; });
     const warnHosts = activeHosts.filter(h => !h.returned && hostWarn(h));
     const wtxt = warnHosts.length
       ? ` · <span style="color:var(--bad)">${warnHosts.length} 台有告警（${warnHosts.slice(0, 3).map(h => esc(hostShort(h))).join("、")}${warnHosts.length > 3 ? " 等" : ""}）</span>`

@@ -362,31 +362,62 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
   const allMps = gs.every(g => g.backend === "mps");
   const hc = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
   const cards = hc?.cards || [], sum = hc?.summary || {total: gs.length, busy: 0, avail: 0, ka: 0, hold: 0, mixedKa: false, hasHold: false, holds: []};
+  const uInfos = gs.map(g => gpuUnacctInfo(h, g));
   const cardTips = gs.map((g, pos) => {
-    const c = cards[pos];
-    const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util), up = unacctPaused(h, g), umb = g.unacct_mb || 0;
+    const c = cards[pos], uInfo = uInfos[pos];
+    const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util);
     const stTag = c && gs.length > 1
       ? (c.hostExclLocked ? `[${c.state === "other_proj" ? c.label : "整机独占"}]` : c.state === "run" ? `[在跑:${c.label}]` : c.state === "other_proj" ? `[${c.label}]` : c.state === "hold" ? `[排空留卡:${c.holdText}]` : c.state === "ext" ? `[${c.label}]` : c.state === "ka" ? "[保活]" : "[空闲]")
       : (c?.hostExclLocked ? `[${c.state === "other_proj" ? c.label : "整机独占"}]` : c?.state === "hold" ? `[排空留卡:${c.holdText}]` : c?.ownerPaused ? "[暂停放行]" : "");
     const utip = isMps ? `（${g.name || "Apple Silicon MPS"} 统一内存，默认单卡互斥）`
-      : up ? `；外部占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}`
-      : umb >= 512 ? `；外部未归因显存约 ${mb2g(umb)} GiB` : "";
+      : uInfo.line ? `；${uInfo.line}` : "";
     return `GPU ${g.i}${g.name ? " " + g.name : ""}${stTag ? " " + stTag : ""}：显存 ${mb2g(g.used)}/${mb2g(g.total)} GiB（${pct(g.used, g.total)}%），${isMps ? "MPS 逻辑卡" : U.tip}${utip}`;
   });
   const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0), vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
   const vPct = vTot ? 100 * vUsed / vTot : 0;
-  const anyUp = gs.some(g => unacctPaused(h, g)), sumUmb = gs.reduce((a, g) => a + (g.unacct_mb || 0), 0);
+  const anyExtPaused = uInfos.some(u => u.isExternal && u.paused);
+  const anyUnavailPaused = uInfos.some(u => u.isUnavailable && u.paused);
+  const anyUnknown = uInfos.some(u => u.isUnknown);
+  const anyUnavail = uInfos.some(u => u.isUnavailable);
+  let sumExtMb = 0, sumExtBarMb = 0, sumUnknownMb = 0, sumUnavailMb = 0;
+  gs.forEach((g, pos) => {
+    const u = uInfos[pos];
+    if (u.isExternal) { sumExtMb += u.mb; sumExtBarMb += u.barMb; }
+    else if (u.isUnknown) sumUnknownMb += u.barMb;
+    else if (u.isUnavailable) sumUnavailMb += u.barMb;
+  });
   const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
   const modelSum = gpuModelSummary(gs);
   const stateHead = [];
   if (gs.length > 1 && !allMps) stateHead.push(`${modelSum ? modelSum + " · " : ""}${gs.length} 卡（空 ${sum.avail}${sum.busy ? `，忙 ${sum.busy}` : ""}${sum.ka ? `，保活 ${sum.ka}` : ""}${sum.hold ? `，排空留卡 ${sum.hold}` : ""}${sum.hostExcl ? "，整机独占" : ""}）`);
   if (sum.holds?.length) stateHead.push(...sum.holds.map(hd => `排空留卡：${holdSummaryText(hd)}`));
   const gpuTip = [...stateHead, allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
-  const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: compact ? "bar xs hrow-bar" : "bar xs"});
+  const vSegs = !vTot ? []
+    : anyExtPaused ? [{w: vPct, bg: "var(--warn)"}]
+    : (sumUnknownMb > 0 || sumUnavailMb > 0) ? (() => {
+      const cap = Math.max(0, vTot);
+      const uMb = Math.min(cap, sumUnknownMb);
+      const naMb = Math.min(Math.max(0, cap - uMb), sumUnavailMb);
+      const eMb = Math.min(Math.max(0, cap - uMb - naMb), sumExtBarMb);
+      const kMb = Math.max(0, Math.min(cap, vUsed) - uMb - naMb - eMb);
+      const segs = [];
+      if (kMb > 0) segs.push({w: 100 * kMb / cap, bg: vPct >= 90 ? "var(--bad)" : "var(--ok)"});
+      if (uMb > 0) segs.push({w: 100 * uMb / cap, bg: "var(--vram-unknown)", cls: "hatch-soft"});
+      if (naMb > 0) segs.push({w: 100 * naMb / cap, bg: "var(--vram-unavail)", cls: "hatch-soft"});
+      if (eMb > 0) segs.push({w: 100 * eMb / cap, bg: "var(--warn)", cls: "hatch"});
+      return segs;
+    })()
+    : [{w: vPct, bg: vPct >= 90 ? "var(--bad)" : "var(--ok)"}];
+  const vbar = segBar(vSegs, {cls: compact ? "bar xs hrow-bar" : "bar xs"});
   const gstrip = (!allMps && cards.length > 1)
     ? `<span class="hc-gstrip${compact ? " hrow-gstrip" : ""}" aria-hidden="true">${cards.map(c => `<i class="hc-gdot st-${c.state}"${c.state === "run" || (c.state === "other_proj" && c.person) ? ` style="--sc:${c.bg}"` : ""}></i>`).join("")}</span>`
     : "";
-  const extTag = anyUp ? `<span class="badge b-warn">外部占卡</span>` : sumUmb >= 512 ? `<span class="hc-ext mut nw">外${mb2g(sumUmb)}G</span>` : "";
+  const extTag = anyExtPaused ? `<span class="badge b-warn">外部占卡</span>`
+    : anyUnavailPaused ? `<span class="badge b-mute">查询失败 · 维持暂停</span>`
+    : sumExtMb >= UNACCT_VRAM_MIN_MB ? `<span class="hc-ext mut nw">外${mb2g(sumExtMb)}G</span>`
+    : anyUnknown ? `<span class="badge b-mute">进程不可见</span>`
+    : anyUnavail ? `<span class="badge b-mute">查询失败</span>`
+    : "";
   const holdTag = sum.hold > 0 ? `<span class="badge b-warn tag-sm">留卡${sum.hold > 1 ? " " + sum.hold : ""}</span>` : "";
   const mixParts = [sum.busy ? `${sum.busy}忙` : "", `${sum.ka}保活`].filter(Boolean);
   const mixTag = sum.mixedKa ? `<span class="hc-mix sm mut nw">${mixParts.join(" ")}</span>` : "";
@@ -3639,8 +3670,6 @@ function doneTable(d, showHost) {
 
 /* ---------- 主机页 ---------- */
 const seg = (w, bg, t = "", label = "", cls = "") => ({w, bg, tip: t, label, cls});
-// 该卡此刻是否因外部（如宿主机）活跃占卡暂停放新任务（仅读 worker 写进 room.unacct 的判定，页面不另写门槛）
-const unacctPaused = (h, g) => (h.status?.room?.unacct || []).includes(g.uuid);
 
 function splitOtherCardVram(otherJobProcs, cardOtherJobs, gpuUuid) {
   const byPerson = new Map();
@@ -3713,10 +3742,11 @@ function splitOtherCardVram(otherJobProcs, cardOtherJobs, gpuUuid) {
 }
 
 function gpuSegs(h, g) {
-  // 实测条只画实际占用（各任务实测＋labmon 之外的进程＋不可见的外部占卡显存差额）；记账预留用竖标（acct-mark）标在记账位置
+  // 实测条只画实际占用（各任务实测＋labmon 之外的进程＋未归属/外部显存差额）；记账预留用竖标（acct-mark）标在记账位置
   const procs = h.status.gpu_procs || [], jobs = jobsOf(h), mine = procs.filter(p => p.uuid === g.uuid);
+  const uInfo = gpuUnacctInfo(h, g);
   const segs = [], resvLines = [];
-  let resvSum = 0, accounted = mine.reduce((a, p) => a + p.mb, 0);
+  let resvSum = 0, accounted = mine.reduce((a, p) => a + (p.mb || 0), 0);
   if (isEphemeralHost(h) && !mine.length) {
     // 推模式临时主机不采进程级 gpu_procs：按运行中使用该卡的任务显存画彩色段，避免整段画灰误报「没有对应进程的显存」（#365）
     const ephJobs = jobs.filter(j => (j.gpus || []).includes(g.uuid));
@@ -3795,7 +3825,7 @@ function gpuSegs(h, g) {
         const srcDesc = ps.length ? `PID ${ps.map(p => p.pid).join(",")}，宿主机 ${ps.map(p => p.hpid).join(",")}` : "逐卡显存采样";
         segs.push(seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（${srcDesc}）`, j.name));
       }
-      const resv = cardResvMb(j, mb);
+      const resv = (uInfo.isUnknown && !(mb > 0)) ? 0 : cardResvMb(j, mb);
       if (resv > 256) {
         resvSum += resv;
         resvLines.push(`${j.name}：记账还没占上的 ${mb2g(resv)} GiB（按每卡估计值预留：${j.est?.src || ""}）`);
@@ -3821,17 +3851,13 @@ function gpuSegs(h, g) {
       segs.push(seg(100 * p.mb / g.total, p.owner === "keepalive" ? "var(--faint)" : "var(--muted)", `${lab}\n${mb2g(p.mb)} GiB`, p.owner === "keepalive" ? "保活" : p.comm || "", "hatch"));
     }
   }
-  const rest = g.used - accounted;
-  const up = unacctPaused(h, g), umb = g.unacct_mb || 0;
-  if (up || umb >= 512 || g.unacct_busy) {
-    const show = umb > 0 ? umb : Math.max(0, rest);
+  const rest = (g.used || 0) - accounted;
+  if (uInfo.active && g.total > 0) {
+    const show = uInfo.mb > 0 ? Math.min(uInfo.barMb, Math.max(0, rest)) : Math.max(0, rest);
     if (show > 0) {
-      const desc = up
-        ? `外部（如宿主机）占卡暂停放行（约 ${mb2g(show)} GiB，本环境不可见其进程）${g.unacct_why ? `\n${g.unacct_why}` : ""}\n默认整卡暂停放新任务且不杀已跑任务，释放后自动恢复`
-        : `外部（如宿主机）未归因显存约 ${mb2g(show)} GiB（本环境不可见其进程）\n已从可放显存中扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`;
-      segs.push(seg(100 * show / g.total, "var(--warn)", desc, "外部占卡", "hatch"));
+      segs.push(seg(100 * show / g.total, uInfo.segBg, uInfo.tip, uInfo.segLabel, uInfo.segCls));
     }
-  } else if (rest > 256) {
+  } else if (rest > 256 && g.total > 0) {
     const restTip = g.backend === "mps"
       ? `系统与其他进程统一内存占用约 ${mb2g(rest)} GiB（按统一内存保守估算）`
       : `没有对应进程的显存 ${mb2g(rest)} GiB（驱动与上下文开销等）`;
@@ -3976,23 +4002,31 @@ function resCard(h) {
   const row = (l, bar, v, spk, lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
   const big = (segs, marks = "") => segBar(segs, {cls: "bar big", marks});
   const hCards = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
-  let s = "", hasGpuAnonOther = false;
+  let s = "", hasGpuAnonOther = false, hasUnknownVram = false, hasUnavailVram = false, hasExtVram = false;
   gs.forEach((g, k) => {
     const isMps = g.backend === "mps", room = st.room?.gpus?.[g.uuid], nm = gs.length > 1 ? `GPU ${g.i} ` : "GPU ";
-    const up = unacctPaused(h, g), umb = g.unacct_mb || 0;
+    const uInfo = gpuUnacctInfo(h, g), up = uInfo.paused, umb = uInfo.mb;
+    if (uInfo.isUnknown) hasUnknownVram = true;
+    else if (uInfo.isUnavailable) hasUnavailVram = true;
+    else if (uInfo.isExternal && uInfo.active) hasExtVram = true;
     const cardSt = hCards?.cards?.[k];
     const holdBadge = cardSt?.holdText ? ` <span class="badge b-warn" ${tip(cardSt.holdText)}>排空留卡</span>` : "";
     const ownerBadge = !up && cardSt?.ownerPaused ? ` <span class="badge b-warn" ${tip("借用主机对方刚退或超出预留，冷静期内暂停放行新任务，回落后自动恢复")}>对方暂停放行</span>` : "";
     const hostExclBadge = !up && cardSt?.hostExclLocked ? ` <span class="badge b-warn" ${tip("当前主机有整机独占任务运行中，本卡暂停放行新任务")}>整机独占锁定</span>` : "";
     const kaBadge = gs.length > 1 && cardSt?.state === "ka" ? ` <span class="badge b-mute" ${tip("空闲可调度（保活运行中，放行任务时自动让出）")}>保活</span>` : "";
+    const neutralBadge = (uInfo.isUnknown || uInfo.isUnavailable)
+      ? ` <span class="badge ${uInfo.badgeCls}" ${tip(uInfo.tip)}>${esc(uInfo.badge)}</span>`
+      : "";
     const uNote = isMps
       ? ` <span class="badge b-mute" ${tip("Apple Silicon MPS 逻辑卡：按统一内存保守估算容量，默认单卡互斥")}>MPS</span>`
         + (room != null ? `<span class="mut" ${tip("按统一内存与记账还能放")}>可放 ${mb2g(room)}</span>` : "")
-      : up
-      ? ` <span class="badge b-warn" ${tip(`外部（如宿主机）占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}\n不报异常、不杀已跑任务，释放后自动恢复`)}>外部占卡暂停放行</span>`
+      : (uInfo.isExternal && up)
+      ? ` <span class="badge b-warn" ${tip(uInfo.tip)}>外部占卡暂停放行</span>`
+      : (uInfo.isUnavailable && up)
+      ? neutralBadge
       : (room != null ? `<span class="mut" ${tip("按记账还能放（空闲 − 运行中任务还没占上的预留）")}>可放 ${mb2g(room)}</span>` : "")
-        + (umb >= 512 ? `<span class="mut" ${tip(`外部（如宿主机）未归因显存约 ${mb2g(umb)} GiB，已从可放显存扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`)}>外部占 ${mb2g(umb)} GiB</span>` : "")
-        + ownerBadge + hostExclBadge + holdBadge + kaBadge;
+        + (uInfo.isExternal && umb >= UNACCT_VRAM_MIN_MB ? `<span class="mut" ${tip(uInfo.tip)}>外部占 ${mb2g(umb)} GiB</span>` : "")
+        + neutralBadge + ownerBadge + hostExclBadge + holdBadge + kaBadge;
     const gsBar = gpuSegs(h, g);
     if (gsBar.hasAnonOther) hasGpuAnonOther = true;
     s += row(nm + (isMps ? "显存（MPS）" : "显存"), big(gsBar.segs, gsBar.mark), `${mb2g(g.used)} / ${mb2g(g.total)} GiB${uNote}`,
@@ -4142,6 +4176,9 @@ function resCard(h) {
     <span><span class="mark-dot"></span>竖标：记账位置（含预留）</span>
     ${hasScratch ? `<span><span class="dot" style="background:var(--muted);opacity:.4"></span>淡色：单格临时</span>` : ""}
     ${any("keepalive") ? `<span><span class="dot" style="background:var(--faint)"></span>GPU 保活</span>` : ""}
+    ${hasUnknownVram ? `<span><span class="dot hatch-soft" style="background:var(--vram-unknown)"></span>未归属（进程不可见）</span>` : ""}
+    ${hasUnavailVram ? `<span><span class="dot hatch-soft" style="background:var(--vram-unavail)"></span>查询失败</span>` : ""}
+    ${hasExtVram ? `<span><span class="dot hatch" style="background:var(--warn)"></span>外部占卡</span>` : ""}
     ${x?.common.length ? `<span><span class="dot" style="background:var(--faint)"></span>公共目录</span>` : ""}
     ${x?.rest.length ? `<span><span class="dot" style="background:var(--muted)"></span>我们的其他目录</span>` : ""}
     <span><span class="dot hatch" style="background:var(--muted)"></span>斜纹：labmon 之外、其他人</span>

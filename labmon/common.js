@@ -3170,6 +3170,91 @@ function gpuIndexText(j, hostGpus = null, {prefix = true} = {}) {
   if (typeof gn === "number" && Number.isInteger(gn)) return gn === 0 ? "纯CPU" : `${gn}卡`;
   return "—";
 }
+// 逐卡显存归属与未归因状态唯一解析（#1443，口径对齐 worker/measure.py unacct_note 与 docs/schema.md）
+const UNACCT_VRAM_MIN_MB = 512;
+function unacctPaused(h, g) {
+  if (!g || typeof g !== "object") return false;
+  if (g.unacct_paused) return true;
+  const list = h?.status?.room?.unacct;
+  if (!Array.isArray(list) || !list.length) return false;
+  const uu = g.uuid != null ? String(g.uuid) : "";
+  const idx = (g.i ?? g.index) != null ? String(g.i ?? g.index) : "";
+  return list.some(x => {
+    const s = String(x);
+    return (uu && s === uu) || (idx && s === idx);
+  });
+}
+function gpuUnacctInfo(h, g) {
+  const empty = {kind: "", paused: false, mb: 0, barMb: 0, busy: false, active: false, isExternal: false, isUnknown: false, isUnavailable: false,
+                 short: "", badge: "", badgeCls: "", segBg: "", segCls: "", segLabel: "", barBg: "", tip: "", line: ""};
+  if (!g || typeof g !== "object") return empty;
+  const rawKind = typeof g.unacct_kind === "string" ? g.unacct_kind : "";
+  const paused = unacctPaused(h, g);
+  const rawMb = finiteNum(g.unacct_mb);
+  const mb = rawMb != null && rawMb > 0 ? rawMb : 0;
+  const usedRaw = finiteNum(g.used ?? g.mem_used);
+  const usedMb = usedRaw != null ? Math.max(0, usedRaw) : null;
+  const busy = !!g.unacct_busy;
+  const why = typeof g.unacct_why === "string" ? g.unacct_why : "";
+  const gib = mb > 0 ? _fmtGib1(mb) : "";
+  // 兼容旧快照缺省 unacct_kind：仅当无明确 kind 时，按原规则把 paused / busy / >=512MiB 归为 external
+  const kind = rawKind === "unknown" || rawKind === "unavailable" || rawKind === "external"
+    ? rawKind
+    : ((paused || busy || mb >= UNACCT_VRAM_MIN_MB) ? "external" : "");
+  // barMb 供显存条绘制：若存在物理已用读数则严格钳制到 usedMb，保留 mb 给提示文案说明历史差额（如 unavailable 维持暂停时物理显存已回落）
+  const barMb = mb > 0
+    ? (usedMb != null ? Math.min(mb, usedMb) : mb)
+    : ((kind === "unknown" || kind === "unavailable") && usedMb != null ? usedMb : 0);
+  if (kind === "unknown") {
+    const base = why || "有运行任务，逐进程显存不可见";
+    const line = `${base}${gib ? `（未归属约 ${gib} GiB）` : ""}`;
+    const tip = `${base}${gib ? `（未归属差额约 ${gib} GiB）` : ""}\n含本机自管任务`;
+    return {
+      kind, paused: false, mb, barMb, busy: false, active: true,
+      isExternal: false, isUnknown: true, isUnavailable: false,
+      short: gib ? `未归属${gib}G` : "进程不可见",
+      badge: "进程不可见", badgeCls: "b-mute",
+      segBg: "var(--vram-unknown)", segCls: "hatch-soft", segLabel: "未归属",
+      barBg: "", tip, line,
+    };
+  }
+  if (kind === "unavailable") {
+    const base = why || "GPU 进程查询失败";
+    const line = base + (paused ? "，维持原暂停" : "");
+    const tip = line + (gib ? `（上次差额约 ${gib} GiB）` : "");
+    return {
+      kind, paused, mb, barMb, busy: false, active: true,
+      isExternal: false, isUnknown: false, isUnavailable: true,
+      short: paused ? "暂停(查失败)" : "查询失败",
+      badge: paused ? "查询失败 · 维持暂停" : "查询失败", badgeCls: "b-mute",
+      segBg: "var(--vram-unavail)", segCls: "hatch-soft", segLabel: "查询失败",
+      barBg: "", tip, line,
+    };
+  }
+  if (kind === "external") {
+    const gibNote = gib ? `（约 ${gib} GiB）` : "";
+    const line = paused
+      ? `外部占卡暂停放行${gibNote}${why ? `：${why}` : ""}`
+      : (busy || mb >= UNACCT_VRAM_MIN_MB)
+        ? `外部未归因显存${gib ? `约 ${gib} GiB` : ""}${busy ? "（已开启共享放行）" : ""}${why ? `：${why}` : ""}`
+        : "";
+    const tip = paused
+      ? `外部（如宿主机）占卡暂停放行${gibNote}${why ? `\n${why}` : ""}\n默认整卡暂停放新任务且不杀已跑任务，释放后自动恢复`
+      : `外部（如宿主机）未归因显存${gib ? `约 ${gib} GiB` : ""}（本环境不可见其进程）\n已从可放显存中扣减${busy ? "（已开启允许与外部共享 GPU）" : ""}`;
+    return {
+      kind, paused, mb, barMb, busy, active: !!(paused || busy || mb >= UNACCT_VRAM_MIN_MB),
+      isExternal: true, isUnknown: false, isUnavailable: false,
+      short: paused ? "外部占卡" : (mb >= UNACCT_VRAM_MIN_MB ? `外${gib}G` : ""),
+      badge: paused ? "外部占卡暂停放行" : "", badgeCls: paused ? "b-warn" : "",
+      segBg: "var(--warn)", segCls: "hatch", segLabel: "外部占卡",
+      barBg: paused ? "var(--warn)" : "", tip, line,
+    };
+  }
+  return empty;
+}
+function gpuProcName(p) {
+  return p && p.pid != null ? `PID ${p.pid}` : "未核实归属进程";
+}
 // 全站唯一逐卡状态归类与聚合口径（#889）：总览 hostGpuBlock、算力池 poolRackCard、主机抽屉 hostNowSec、主机页 resCard 共用
 // state 枚举："run" | "other_proj" | "hold" | "ext" | "ka" | "free"
 function hostGpuCards(h, opts = {}) {
@@ -3182,7 +3267,6 @@ function hostGpuCards(h, opts = {}) {
   const external = (st.external || []).filter(j => j && !isHoldJob(j));
   const hostExclJob = running.find(j => j.excl === "host") || null;
   const gprocs = st.gpu_procs || [];
-  const unacctSet = new Set((st.room?.unacct || []).map(String));
   const rawOwner = st.room?.owner;
   const ownerList = Array.isArray(rawOwner) ? rawOwner : (rawOwner && typeof rawOwner === "object" ? Object.keys(rawOwner) : []);
   const ownerSet = new Set(ownerList.map(String));
@@ -3216,7 +3300,8 @@ function hostGpuCards(h, opts = {}) {
     const busyObj = gpuBusy(h, idx) || (uu ? st.gpu_busy?.[uu] : null) || null;
     const hasKa = !!(busyObj?.ka != null || g.ka || gprocs.some(p => p.uuid === uu && (p.owner === "keepalive" || p.ka)));
     const kaStuckCard = !!(hasKa && kaStuck && (!kaStuckGpus || kaStuckGpus.has(String(idx))));
-    const unacct = !!(g.unacct_paused || (unacctSet.size && ((uu && unacctSet.has(String(uu))) || unacctSet.has(String(idx)))));
+    const uInfo = gpuUnacctInfo(h, g);
+    const unacct = uInfo.paused;
     const ownerPaused = !!(ownerSet.size && ((uu && ownerSet.has(String(uu))) || ownerSet.has(String(idx))));
     const cardHolds = holds.filter(hd => hd.all_cards || hd.excl === "host" || (hd.cards || []).includes("*") || (uu && (hd.cards || []).includes(uu)) || (hd.card_indices || []).includes(idx));
     const primaryHold = cardHolds[0] || null;
@@ -3267,6 +3352,8 @@ function hostGpuCards(h, opts = {}) {
         detailLines = [`${otherNames.length ? `${otherNames.join("、")} 占用` : "他人占用"}${xNote}`];
         if (maxEta) detailLines.push(`预计完成：${tsNear(maxEta)}`);
       }
+      if (uInfo.isUnknown && uInfo.line) detailLines.push(uInfo.line);
+      else if (uInfo.isUnavailable && uInfo.line) detailLines.push(uInfo.line);
       if (holdNote) detailLines.push(`排空计划：${holdNote}`);
     } else if (exts.length || otherJobP.length || orphanJobP.length || otherP.length || unacct || ownerPaused || kaStuckCard) {
       const ownExts = exts.filter(j => !isOther(j) && isVis(j.project));
@@ -3279,20 +3366,24 @@ function hostGpuCards(h, opts = {}) {
         detailLines = [extNames.length ? `${extNames.join("、")} 占用` : "他人占用"];
       } else {
         state = "ext";
+        const pureUnavail = uInfo.isUnavailable && !ownExts.length && !otherP.length && !ownerPaused && !kaStuckCard && !orphanJobP.length;
         label = ownExts.length ? "旧队列"
           : (ownerPaused && !otherP.length && !unacct && !orphanJobP.length) ? "暂停放行"
           : (kaStuckCard && !otherP.length && !unacct && !ownerPaused && !orphanJobP.length) ? "保活卡住"
           : (orphanJobP.length && !otherP.length && !unacct && !ownerPaused) ? "任务占卡"
+          : pureUnavail ? "查询失败"
           : "外部";
-        bg = "var(--muted)";
+        bg = pureUnavail ? "var(--vram-unavail)" : "var(--muted)";
         const namedOther = otherP.filter(p => p.comm);
         detailLines = [
           ownExts.length ? `旧队列：${ownExts.map(j => j.name || "任务").join("、")}`
             : (ownerPaused && !otherP.length && !unacct && !orphanJobP.length) ? "对方刚退 / 暂停放行（借用冷静期暂不放新任务）"
             : (kaStuckCard && !otherP.length && !unacct && !ownerPaused && !orphanJobP.length) ? `保活停不下（暂占该卡，不计入可调度空卡）${kaStuck?.why ? `：${kaStuck.why}` : ""}`
             : (orphanJobP.length && !otherP.length && !unacct && !ownerPaused) ? "任务进程占卡中（暂不计入可调度空卡）"
+            : pureUnavail ? uInfo.line
             : (showAdmin && namedOther.length) ? `外部进程：${namedOther.map(p => `${p.comm}(${Math.round((p.mb || 0) / 1024 * 10) / 10}G)`).join("、")}`
-            : (unacct && g.unacct_why) ? `外部占卡：${g.unacct_why}`
+            : (unacct && uInfo.isExternal && uInfo.line) ? uInfo.line
+            : (unacct && uInfo.isUnavailable) ? uInfo.line
             : ownerPaused ? "对方占卡暂停放行（暂不放新任务）"
             : "外部进程占用",
         ];
@@ -3340,19 +3431,19 @@ function hostGpuCards(h, opts = {}) {
       state = "ka";
       label = "保活";
       bg = "var(--ok)";
-      detailLines = ["空闲可调度（保活运行中，放行任务时自动让出）"];
+      detailLines = [uInfo.isUnknown || uInfo.isUnavailable ? uInfo.line : "空闲可调度（保活运行中，放行任务时自动让出）"];
     } else {
       state = "free";
       label = "空闲";
       bg = "var(--ok)";
-      detailLines = ["空闲可调度"];
+      detailLines = [uInfo.isUnknown || uInfo.isUnavailable ? uInfo.line : "空闲可调度"];
     }
     return {
       i: idx, uuid: uu, name: g.name || "", backend: g.backend || "", g,
       state, kind: state === "ka" ? "free" : state,
       label, bg, pid, pids, person, job, jobs: runs,
       groupKey, groupSize, hostExclLocked,
-      hasKa, kaStuck: kaStuckCard, unacct, ownerPaused, hold: primaryHold, holds: cardHolds, holdText: holdNote,
+      hasKa, kaStuck: kaStuckCard, unacct, unacctKind: uInfo.kind, unacctInfo: uInfo, ownerPaused, hold: primaryHold, holds: cardHolds, holdText: holdNote,
       used: g.used || 0, total: g.total || 0, vPct,
       util: u.big, utilV: u.v, utilObj: u,
       tip: [headLine, ...detailLines, statLine].filter(Boolean).join("\n"),

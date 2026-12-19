@@ -57,7 +57,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "colab_auto_sync": ("overview_colab_auto_sync", "project_colab_auto_sync", "records", "project_events"),     # #1219：Colab 池自动三段 Drive 同步、排队阻塞、热卡多阶段与项目页本人 AI 优先取回入口预览
          "member_colors": ("overview_member_colors", "project_member_colors", "records", "project_events_member_colors"),     # #1235/#1251：双视角全站成员唯一高对比配色、项目锚定人主色、明文进度与无名灰斜纹对照预览
          "announcements": ("overview_announcements", "project_announcements", "records", "project_events"),     # #1291：全站公告三档顶栏横幅、系统暂停联动与三态管理抽屉预览
-         "host_maint": ("overview_host_maint", "project", "records", "project_events")}     # #1369：主机优雅维护全状态（待重启风险、预约、排空、熔断与管理抽屉）双视角预览
+         "host_maint": ("overview_host_maint", "project", "records", "project_events"),     # #1369：主机优雅维护全状态（待重启风险、预约、排空、熔断与管理抽屉）双视角预览
+         "vram_unacct": ("overview_vram_unacct", "project_vram_unacct", "records", "project_events")}     # #1443 PR 3b：逐卡显存归属（unknown / external / unavailable）同框对照预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来

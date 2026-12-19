@@ -1860,6 +1860,51 @@ class HostMaintenancePageTest(LargeTest):
                     from labmon import store as _store
                     _store.close_all()
 
+    def test_vram_unacct_three_states_snapshot_render(self):
+        from pages import snapshots as S
+        ov = S.overview_vram_unacct()
+        pj = S.project_vram_unacct()
+        ov_html = C.render_page("overview.html", ov)
+        pj_html = C.render_page("page.html", pj)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const om=p.ovHtml.match(/<script>([\\s\\S]*)<\\/script>/), pm=p.pjHtml.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const w=mkCtx(om[1], p.ov, {hash:'#/',filename:'overview.js'});\n"
+            "const home=run(w,'home()'), hpU=run(w,'hostPage(\"wsl-unknown\")'), hpE=run(w,'hostPage(\"wsl-external\")'), hpA=run(w,'hostPage(\"wsl-unavail\")');\n"
+            "const pw=mkCtx(pm[1], p.pj, {filename:'page.js'});\n"
+            "const resFold=run(pw,'resourcesCard()'), resP=run(pw,'resourcesCardInner()');\n"
+            "const jTblU=run(w,'jobsTable(D.hosts.find(h=>h.id===\"wsl-unknown\").status.running.map(j=>({...j,h:D.hosts.find(h=>h.id===\"wsl-unknown\")})),false)');\n"
+            "const dTblU=run(w,'doneTable(D.hosts.find(h=>h.id===\"wsl-unknown\").done,false)');\n"
+            "console.log(JSON.stringify({\n"
+            "  homeHasBoth: home.includes('var(--vram-unknown)') && home.includes('进程不可见') && home.includes('外部占卡') && home.includes('查询失败 · 维持暂停'),\n"
+            "  hpUNeutral: hpU.includes('var(--vram-unknown)') && hpU.includes('hatch-soft') && !hpU.includes('外部占卡') && !hpU.includes('NaN') && !hpU.includes('undefined'),\n"
+            "  hpUNoZero: jTblU.includes('— <span class=\"mut\">/ —</span>') && dTblU.includes('<td class=\"r\">—</td>') && !/(?:^|[^\\d.])0(?:\\.0)?\\s*GiB/.test(jTblU),\n"
+            "  hpEWarn: hpE.includes('var(--warn)') && hpE.includes('外部占卡暂停放行'),\n"
+            "  hpANeutral: hpA.includes('var(--vram-unavail)') && hpA.includes('查询失败 · 维持暂停') && !hpA.includes('外部占卡'),\n"
+            "  projFoldOnlyExt: resFold.includes('wsl-external') && !resFold.includes('wsl-unknown') && !resFold.includes('wsl-unavail'),\n"
+            "  projClean: resP.includes('进程不可见') && resP.includes('外部占卡') && resP.includes('查询失败') && !resP.includes('PID null') && !resP.includes('NaN'),\n"
+            "}));\n"
+        )
+        proc = self._run_maint_node(js, {"ovHtml": ov_html, "pjHtml": pj_html, "ov": ov, "pj": pj})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"#1443 PR 3b 逐卡显存归属断言失败 {k}: {res}")
+
+    def test_preview_vram_unacct_admin_visible(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
+            try:
+                out = Path(d, "site")
+                preview.build(out, "vram_unacct", preview.accounts("admin"))
+                ov = json.loads((out / "overview.json").read_text(encoding="utf-8"))
+                hids = {h["id"] for h in ov.get("hosts", [])}
+                for target in ("wsl-unknown", "wsl-external", "wsl-unavail"):
+                    self.assertIn(target, hids, f"preview --kind vram_unacct --as admin 缺少 {target}: {hids}")
+            finally:
+                from labmon import store as _store
+                _store.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

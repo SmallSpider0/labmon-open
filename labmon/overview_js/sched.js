@@ -841,13 +841,14 @@ function poolVramState(h, eh) {
   if (!h.online || !eh?.status?.info) return null;
   const st = eh.status, gs = st.info.gpus || [], running = (st.running || []).filter(j => !j.hold), gprocs = st.gpu_procs || [];
   const byProj = new Map();
-  let totMb = 0, usedMb = 0, freeMb = 0, otherMb = 0, extMb = 0;
+  let totMb = 0, usedMb = 0, freeMb = 0, otherMb = 0, extMb = 0, unknownMb = 0, unavailMb = 0;
   for (const g of gs) {
     const gTot = Math.max(0, Number(g.total || 0));
     if (!(gTot > 0)) continue;
+    const uInfo = gpuUnacctInfo(eh, g);
     const gUsedRaw = Math.max(0, Number(g.used || 0));
-    const gUnacct = Math.max(0, Number(g.unacct_mb || 0));
-    const effUsed = Math.min(gTot, Math.max(gUsedRaw, gUnacct));
+    const gUnacct = uInfo.barMb;
+    const effUsed = Math.min(gTot, Math.max(gUsedRaw, uInfo.isExternal ? gUnacct : 0));
     const mine = gprocs.filter(p => p.uuid === g.uuid);
     const cardRuns = running.filter(j => (j.gpus || []).includes(g.uuid));
     const cardProj = new Map();
@@ -902,9 +903,9 @@ function poolVramState(h, eh) {
           cardOther += mb;
         }
       }
-    } else if (cardRuns.length) {
-      // gpu_procs 缺失或未采到任务进程时，优先按逐卡 use.vram_by（无则按 use.vram / 卡数；缺省均分）分摊扣除外部/保活后的已用显存
-      const avail = Math.max(0, effUsed - nonJobMb - gUnacct);
+    } else if (cardRuns.length && !uInfo.isUnknown && !uInfo.isUnavailable) {
+      // gpu_procs 缺失或未采到任务进程时，仅在显存归属可核实时按逐卡 use.vram_by（无则按 use.vram / 卡数；缺省均分）分摊扣除外部/保活后的已用显存
+      const avail = Math.max(0, effUsed - nonJobMb - (uInfo.isExternal ? gUnacct : 0));
       if (avail > 0) {
         const shares = cardRuns.map(j => {
           const vb = finiteNum(j.use?.vram_by?.[g.uuid]);
@@ -926,18 +927,21 @@ function poolVramState(h, eh) {
         }
       }
     }
-    // 逐卡归一化：确保可见项目 + 他人占用不超过该卡有效已用显存，剩余归入外部/保活/占位
+    // 逐卡归一化：确保可见项目 + 他人占用不超过该卡有效已用显存，剩余按归属分入未归属 / 查询失败 / 外部
     const rawJobSum = [...cardProj.values()].reduce((a, x) => a + x, 0) + cardOther;
     const jobCap = Math.min(effUsed, rawJobSum);
     const scale = rawJobSum > 0 ? jobCap / rawJobSum : 0;
     for (const [pid, mb] of cardProj.entries()) byProj.set(pid, (byProj.get(pid) || 0) + mb * scale);
     otherMb += cardOther * scale;
-    extMb += Math.max(0, effUsed - jobCap);
+    const remMb = Math.max(0, effUsed - jobCap);
+    if (uInfo.isUnknown) unknownMb += remMb;
+    else if (uInfo.isUnavailable) unavailMb += remMb;
+    else extMb += remMb;
     totMb += gTot;
     usedMb += effUsed;
     freeMb += Math.max(0, gTot - effUsed);
   }
-  return {totMb, usedMb, freeMb, byProj, otherMb, extMb, gpuCount: gs.length};
+  return {totMb, usedMb, freeMb, byProj, otherMb, extMb, unknownMb, unavailMb, gpuCount: gs.length};
 }
 // 水位条分段按顺序累加、超过 100% 的截掉（显存、CPU、内存三行与机架卡共用）
 function poolClipSegs(raw) {
@@ -952,7 +956,7 @@ function poolClipSegs(raw) {
   }
   return segs;
 }
-function poolVramSegs(totMb, byProj, otherMb, extMb, showLabels, projColor = color) {
+function poolVramSegs(totMb, byProj, otherMb, extMb, showLabels, projColor = color, unknownMb = 0, unavailMb = 0) {
   if (!(totMb > 0)) return [];
   const raw = [];
   const projs = [...byProj.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
@@ -964,6 +968,14 @@ function poolVramSegs(totMb, byProj, otherMb, extMb, showLabels, projColor = col
   if (otherMb >= 10) {
     const w = 100 * otherMb / totMb;
     raw.push({w, bg: "var(--faint)", label: showLabels ? `他人 ${mb2g(otherMb)}G` : ""});
+  }
+  if (unknownMb >= 10) {
+    const w = 100 * unknownMb / totMb;
+    raw.push({w, bg: "var(--vram-unknown)", cls: "hatch-soft", label: showLabels ? `未归属 ${mb2g(unknownMb)}G` : ""});
+  }
+  if (unavailMb >= 10) {
+    const w = 100 * unavailMb / totMb;
+    raw.push({w, bg: "var(--vram-unavail)", cls: "hatch-soft", label: showLabels ? `查询失败 ${mb2g(unavailMb)}G` : ""});
   }
   if (extMb >= 10) {
     const w = 100 * extMb / totMb;
@@ -1083,7 +1095,7 @@ function poolMemSegs(M, withTips = true, projColor = color) {
 function poolWaterData(p, hostsById, cpuByHost, memByHost, admin) {
   let totGpus = 0, freeGpus = 0, mpsGpus = 0, gpuRunTot = 0;
   const allBs = [], allRaws = [];
-  let vramTotMb = 0, vramUsedMb = 0, vramFreeMb = 0, vramOtherMb = 0, vramExtMb = 0;
+  let vramTotMb = 0, vramUsedMb = 0, vramFreeMb = 0, vramOtherMb = 0, vramExtMb = 0, vramUnknownMb = 0, vramUnavailMb = 0;
   const vramByProj = new Map();
   let cpuTot = 0, cpuUsed = 0, cpuFree = 0, cpuUnknownTot = 0, hasCpuUsed = false;
   let cpuOtherN = 0, cpuOtherBarCores = 0, cpuSys = 0;
@@ -1118,6 +1130,8 @@ function poolWaterData(p, hostsById, cpuByHost, memByHost, admin) {
         vramFreeMb += vr.freeMb;
         vramOtherMb += vr.otherMb;
         vramExtMb += vr.extMb;
+        vramUnknownMb += vr.unknownMb || 0;
+        vramUnavailMb += vr.unavailMb || 0;
         for (const [pid, mb] of vr.byProj.entries()) vramByProj.set(pid, (vramByProj.get(pid) || 0) + mb);
       }
     } else if (h.gpus > 0) {
@@ -1170,7 +1184,7 @@ function poolWaterData(p, hostsById, cpuByHost, memByHost, admin) {
   return {
     admin: !!admin,
     onlineN, totGpus, freeGpus, mpsGpus, gpuRunTot, uAvg, U,
-    vramTotMb, vramUsedMb, vramFreeMb, vramOtherMb, vramExtMb, vramByProj,
+    vramTotMb, vramUsedMb, vramFreeMb, vramOtherMb, vramExtMb, vramUnknownMb, vramUnavailMb, vramByProj,
     cpuTot, cpuUsed, cpuFree, cpuUnknownTot, hasCpuUsed, cpuOtherN, cpuOtherBarCores, cpuSys, cpuByProj,
     memAll,
   };
@@ -1282,7 +1296,7 @@ function poolFoldSec({cls = "", attrs = "", open = false, title, metaHtml = "", 
 }
 // 紧凑实时资源水位条（显存 / CPU / 内存；共享主机附带本地盘第 4 行；算力及保活状态放标题栏轻标，#1153）
 function poolCompactResBars(p, wd) {
-  const {totGpus, mpsGpus, U, uAvg, vramTotMb, vramUsedMb, vramByProj, vramOtherMb, vramExtMb,
+  const {totGpus, mpsGpus, U, uAvg, vramTotMb, vramUsedMb, vramByProj, vramOtherMb, vramExtMb, vramUnknownMb, vramUnavailMb,
     cpuTot, cpuUsed, cpuUnknownTot, hasCpuUsed, cpuOtherN, cpuOtherBarCores, cpuSys, cpuByProj, memAll} = wd;
   const tone = v => v == null ? "" : v >= 95 ? " bad" : v >= 85 ? " warn" : "";
   let utilChip = "";
@@ -1301,7 +1315,7 @@ function poolCompactResBars(p, wd) {
   if (totGpus > 0) {
     if (vramTotMb > 0) {
       const vp = pct(vramUsedMb, vramTotMb) ?? 0;
-      const vSegs = poolVramSegs(vramTotMb, vramByProj, vramOtherMb, vramExtMb, false, segColor);
+      const vSegs = poolVramSegs(vramTotMb, vramByProj, vramOtherMb, vramExtMb, false, segColor, vramUnknownMb, vramUnavailMb);
       rows.push({label: "显存", barHtml: segBar(vSegs, {cls: "bar pres-bar"}), valCls: `num${tone(vp)}`, valHtml: `${mb2g(vramUsedMb)}/${mb2g(vramTotMb)}G<b>${vp}%</b>`});
     } else {
       rows.push({label: "显存", barHtml: `<div class="bar pres-bar empty-bar"></div>`, valCls: "sm mut", valHtml: "暂无数据"});
