@@ -4286,6 +4286,7 @@ function colabEditInit(pid, section = "") {
   const ownerLow = owner.toLowerCase();
   const extraMems = (p.members || []).filter(m => String(m).toLowerCase() !== ownerLow);
   const allMems = [owner, ...extraMems];
+  // 表单权重统一按小写账号作键（与候选排除、成员列表一致），避免大小写变体丢失自定义权重
   /** @type {Record<string, string>} */
   const initWeights = {};
   /** @type {Record<string, number>} */
@@ -4293,7 +4294,7 @@ function colabEditInit(pid, section = "") {
   for (const m of allMems) {
     const w = colabMemberLookup(p.member_weights, m, 1);
     const cleanW = w > 0 && w <= 1000 ? +(w.toFixed(3)) : 1;
-    initWeights[m] = colabWeightText(cleanW);
+    initWeights[m.toLowerCase()] = colabWeightText(cleanW);
     if (Math.abs(cleanW - 1) >= 1e-9) origWeights[m.toLowerCase()] = cleanW;
   }
   const sub = p.subscription || {};
@@ -4404,7 +4405,8 @@ async function colabLoadMembers(st) {
     st.inviteDraft = (st.inviteDraft || []).filter(u => !blockLow.has(String(u).toLowerCase()));
     if (!st.form.weights || typeof st.form.weights !== "object") st.form.weights = {};
     for (const u of [st.owner, ...st.activeMembers]) {
-      if (u && !Object.prototype.hasOwnProperty.call(st.form.weights, u)) st.form.weights[u] = "1";
+      const k = String(u || "").toLowerCase();
+      if (k && !Object.prototype.hasOwnProperty.call(st.form.weights, k)) st.form.weights[k] = "1";
     }
     st.membersErr = null;
   } catch (e) {
@@ -4457,11 +4459,11 @@ function colabWeightRows(st, p, owner) {
   const members = [owner, ...(st.activeMembers || [])];
   const wMap = f.weights || {};
   const rows = members.map(u => {
-    const raw = String(wMap[u] ?? "1").trim();
+    const raw = String(wMap[u.toLowerCase()] ?? "1").trim();
     const num = raw === "" ? 1 : Number(raw);
     const effW = Number.isFinite(num) && num > 0 && num <= 1000 ? +(num.toFixed(3)) : 1;
     const cu7d = colabMemberLookup(p?.member_cu_7d, u, 0);
-    return {user: u, name: u, weight: effW, raw: wMap[u] ?? "1", cu7d, isOwner: u.toLowerCase() === owner.toLowerCase()};
+    return {user: u, name: u, weight: effW, raw: wMap[u.toLowerCase()] ?? "1", cu7d, isOwner: u.toLowerCase() === owner.toLowerCase()};
   });
   const totW = rows.reduce((a, r) => a + r.weight, 0);
   const anyCustom = rows.some(r => Math.abs(r.weight - 1) >= 1e-6 || (String(r.raw).trim() !== "" && String(r.raw).trim() !== "1"));
@@ -4532,7 +4534,7 @@ function colabValidateWeights(st, members) {
   /** @type {Record<string, number>} */
   const normCur = {};
   for (const m of members) {
-    const raw = String(wMap[m] ?? "").trim();
+    const raw = String(wMap[m.toLowerCase()] ?? "").trim();
     if (raw === "") continue;
     const n = Number(raw);
     if (!Number.isFinite(n) || n <= 0 || n > 1000) {
@@ -5001,7 +5003,7 @@ function colabEditWeightInput(el, rerender = false) {
   if (!user) return;
   CED.err = null;
   if (!CED.form.weights || typeof CED.form.weights !== "object") CED.form.weights = {};
-  CED.form.weights[user] = el.value;
+  CED.form.weights[user.toLowerCase()] = el.value;
   if (rerender) {
     render(false);
     return;
@@ -5289,7 +5291,7 @@ async function colabEditAct(act, d = {}) {
     const members = [owner, ...(st.activeMembers || [])];
     /** @type {Record<string, string>} */
     const nextW = {};
-    for (const m of members) nextW[m] = "1";
+    for (const m of members) nextW[m.toLowerCase()] = "1";
     f.weights = nextW;
     return render(false);
   }

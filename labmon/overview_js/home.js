@@ -175,9 +175,15 @@ function logPage(f) {
   if (isNotify) {
     const rawAccs = (D.accounts || (ACC?.users?.users || []).map(u => ({name: u.name, person: u.fleet_person})))
       .filter(a => a && a.name);
-    const accMap = new Map(rawAccs.map(a => [a.name, a.person && a.person !== a.name ? `${a.name}（${a.person}）` : a.name]));
-    if (f.to && !accMap.has(f.to)) accMap.set(f.to, f.to);
-    const accs = [...accMap.entries()].sort((a, b) => byName(a[0], b[0]));
+    // 按小写账号去重，当前筛选值与某账号仅大小写不同时沿用筛选值作选项值，避免出现重复项
+    const accMap = new Map();
+    for (const a of rawAccs) {
+      const low = String(a.name).toLowerCase();
+      if (!accMap.has(low)) accMap.set(low, [a.name, a.person && a.person !== a.name ? `${a.name}（${a.person}）` : a.name]);
+    }
+    const toLow = String(f.to || "").toLowerCase();
+    if (f.to) accMap.set(toLow, [f.to, accMap.get(toLow)?.[1] || f.to]);
+    const accs = [...accMap.values()].sort((a, b) => byName(a[0], b[0]));
     const ncats = pushCatsFor(!!ME?.admin, {includeExtra: true}).map(c => [c.id, c.label]);
     if (f.ncat && !ncats.some(x => x[0] === f.ncat)) ncats.push([f.ncat, pushCatLabel(f.ncat)]);
     const nresOpts = Object.entries(NOTIFY_RES_LABELS);
@@ -221,7 +227,7 @@ function logPage(f) {
       sinceChip,
       f.host && chip("host", "server", hostLabel(f.host)),
       f.who && chip("who", "users", f.who),
-      f.to && chip("to", "users", accMap.get(f.to) || f.to),
+      f.to && chip("to", "users", accMap.get(toLow)?.[1] || f.to),
       f.ncat && chip("ncat", "bell", pushCatLabel(f.ncat)),
       f.nres && chip("nres", "sliders", NOTIFY_RES_LABELS[f.nres] || f.nres),
       f.q && chip("q", "search", `“${f.q}”`),

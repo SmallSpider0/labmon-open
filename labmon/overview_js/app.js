@@ -178,7 +178,8 @@ function render(how) {
   if (r.oldAccount !== undefined && (!LIVE || ME)) {
     const L = r.oldAccount && r.oldAccount !== "+" ? directoryUsers() : null;
     if (L || !r.oldAccount || r.oldAccount === "+" || !ME?.scopes.includes("admin")) {
-      const u = L?.users.find(u => u.name === r.oldAccount);
+      const oldLow = String(r.oldAccount || "").toLowerCase();
+      const u = L?.users.find(u => String(u.name).toLowerCase() === oldLow);
       const person = directoryPeople(L).has(u?.fleet_person) ? u.fleet_person : null;
       history.replaceState(history.state, "", person ? DH.person(person) + (r.oldUsage ? "" : "/account") : "#/people");
       return render(how);

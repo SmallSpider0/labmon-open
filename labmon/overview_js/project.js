@@ -743,10 +743,11 @@ function cfgPatch(pid) {
   for (const e of sec.querySelectorAll("[data-f]")) { const n = t.querySelector(`[data-f="${CSS.escape(e.dataset.f)}"]`); if (n && n.className !== e.className) e.className = n.className; }
 }
 // 项目归属写组内人员名，账号放悬停（#15：与人员页、人员卡同一口径）；人员名取账号库的 fleet_person（只有管理员读得到，读不到的写账号名）
-const acctPerson = (a, L = directoryUsers()) => { const u = L?.users.find(x => x.name === a); return u?.fleet_person || a; };
+const acctPerson = (a, L = directoryUsers()) => { const low = String(a || "").toLowerCase(), u = L?.users.find(x => String(x.name).toLowerCase() === low); return u?.fleet_person || a; };
 function projOwnerSec(p) {
   const open = popIs("owner", p.id), who = p.owner ? acctPerson(p.owner) : "";
-  const label = p.owner ? `<b ${tip("看板账号 " + p.owner)}>${esc(who)}</b>${p.owner === ME?.name ? ' <span class="chip">我</span>' : ""}` : "<b>归管理员</b>";
+  const mine = !!p.owner && String(p.owner).toLowerCase() === String(ME?.name || "").toLowerCase();
+  const label = p.owner ? `<b ${tip("看板账号 " + p.owner)}>${esc(who)}</b>${mine ? ' <span class="chip">我</span>' : ""}` : "<b>归管理员</b>";
   const b = `<button class="btn mini-btn" data-pj="owner" data-p="${esc(p.id)}">更改项目归属</button>`;
   const form = !open ? "" : `<div class="aform acc-pop-form"><label>归属给谁<select class="ain" data-owner ${ACC.load.users ? "disabled" : ""}>
     <option value="">归管理员</option>${(ACC.users?.users || []).map(u => `<option value="${esc(u.name)}"${u.name === POP.owner ? " selected" : ""}>${esc(u.fleet_person && u.fleet_person !== u.name ? `${u.fleet_person}（账号 ${u.name}）` : u.name)}</option>`).join("")}
