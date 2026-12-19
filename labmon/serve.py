@@ -741,6 +741,7 @@ class Project(_Collector):
         - 有明确主人的项目（含普通用户与管理员本人名下项目）推给主人本人，遵循其个人推送 mute 开关；
         - 无主项目（历史遗留或原主人账号已删）推给管理员（多管理员按各自 mute 与推送端点去重）；
         - 常规告警：同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推；
+        - 任务租期告警直接推送，按任务持久化送达记录，重启首轮也推新风险；
         - 未挂 wait 升级告警（wait_escalated=True）：发通知前锁外原子复核最新活跃与领取态防竞态误推，
           推送记录持久化于 wait_state.json.escalated_pushed（按 PUSH_AGAIN_S 清理），跨重启防重推且首轮晚于宽限不永久吞推送。"""
         t = time.time() if t is None else t
@@ -757,15 +758,24 @@ class Project(_Collector):
         st: dict | None = None
         active = False
         esc_pushed: dict[str, float] = {}
-        if any(esc for _, _, esc, _ in cur):
+        if any(esc or key.startswith("task_lease:") for key, _, esc, _ in cur):
             st, active = WT.read_wait_snapshot(self.id, self.out)
             esc_pushed = WT.load_escalated_pushed(st, t, PUSH_AGAIN_S)
         new_msgs: list[str] = []
-        new_esc_keys: list[str] = []
+        receipt_keys: list[str] = []
+        ongoing: list[str] = []
         next_seen = dict(seen)
         snap_for_cycle: dict | None = None
         for k, m, is_esc, raw_a in cur:
-            if is_esc:
+            if k.startswith("task_lease:"):
+                # 双端各自记账。会话先领取也不挡主人首推，持续在场刷新回执以跨重启去重。
+                keys = raw_a.get("task_keys") or [k]
+                fresh = [key for key in keys if key not in seen and key not in esc_pushed]
+                ongoing.extend(key for key in keys if key in seen or key in esc_pushed)
+                if fresh:
+                    new_msgs.append(WT.batch_notice(m, keys, fresh))
+                    receipt_keys.extend(fresh)
+            elif is_esc:
                 assert st is not None
                 if active or WT.unattached_since(self.out, t, pid=self.id, st=st, active=active) is None:
                     continue
@@ -781,12 +791,15 @@ class Project(_Collector):
                     next_seen[k] = t
                     continue
                 new_msgs.append(m)
-                new_esc_keys.append(k)
+                receipt_keys.append(k)
             else:
                 next_seen[k] = t
                 if not first and k not in seen:
                     new_msgs.append(m)
         # 升级消息在通知成功后才进入进程内去重，发送失败或没有收件人时仍可重试。
+        if ongoing:
+            WT.record_escalated_pushed(self.id, self.out, ongoing, t, PUSH_AGAIN_S)
+            next_seen.update(dict.fromkeys(ongoing, t))
         self.pushed = next_seen
         if not new_msgs:
             return []
@@ -796,12 +809,12 @@ class Project(_Collector):
         if not to:
             return []
         thread = notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new_msgs], to=to, cat="project_alert")
-        if new_esc_keys:
+        if receipt_keys:
             # 返回线程表示通知已受理；后台网络结果由通知审计记录。未投递的升级消息仍可重试。
             if thread is None:
                 return []
-            WT.record_escalated_pushed(self.id, self.out, new_esc_keys, t, PUSH_AGAIN_S)
-            self.pushed.update(dict.fromkeys(new_esc_keys, t))
+            WT.record_escalated_pushed(self.id, self.out, receipt_keys, t, PUSH_AGAIN_S)
+            self.pushed.update(dict.fromkeys(receipt_keys, t))
         return new_msgs
 
     def snapshot(self) -> dict | None:

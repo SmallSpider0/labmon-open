@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, TypeVar, TypeVarTuple, TypedDict, Unpack, cast, overload
 
 from . import config as C
+from . import caps as CP
 from . import deploy as DP
 from . import fleet as F
 from . import fleetboot as FB
@@ -4594,6 +4595,60 @@ def _same_period(end1: float | str | None, end2: float | str | None) -> bool:
     return bool(end1 and end2 and abs(float(end1) - float(end2)) < LEASE_PERIOD_TOL_S)
 
 
+def _renew_skipped(ar: dict, sid: str, hid: str, end: float) -> bool:
+    skips = ar.get("skip") or {}
+    return any(_same_period((skips.get(k) or {}).get("lease_end"), end) for k in {sid, hid})
+
+
+def task_lease_windows(snap: dict, t: float) -> dict[str, R.TaskLease]:
+    """每轮按主机取一次生效边界。enabled_by_id 来自 slot_auto_renew_enabled，缺策略只认到期。"""
+    generated = snap.get("generated") or t
+    if t - generated >= C.STALE_S:
+        return {}
+    fleet = snap.get("fleet") or {}
+    ops = fleet.get("ops") or {}
+    ar = ops.get("auto_renew") or {}
+    enabled = ar.get("enabled_by_id") or {}
+    servers = {s["id"]: s for s in fleet.get("servers") or [] if s.get("promoted")}
+    windows = {}
+    for e in snap.get("hosts") or []:
+        if (not C.host_online(e) or e.get("borrow") or e.get("lease_until") or e.get("op_kind")
+                or not C.is_scm_managed_host(e) or not CP.supports(CP.caps_of_entry(e), "task_lease")[0]):
+            continue
+        hid = e["id"]
+        platform = e.get("platform") if isinstance(e.get("platform"), dict) else {}
+        sid = (platform or {}).get("fleet_id") or e.get("fleet_server") or hid
+        server = servers.get(sid) or {}
+        days = e.get("lease_days")
+        if days is None and server:
+            days = ar.get("lease_days", F.DEFAULT_LEASE_DAYS)
+        if not days or float(days) <= 0 or (server.get("borrow") and not server["borrow"].get("returned")):
+            continue
+        status = e.get("status") or {}
+        started = (status.get("info") or {}).get("started")
+        sampled = lease_end(started, days)
+        end = e.get("lease_end") or server.get("lease_end") or sampled
+        boot_rec = (ops.get("boot") or {}).get(sid) or {}
+        effective = F.lease_end(server, {"lease_days": days}, host=e, boot_rec=boot_rec, started=started)
+        age = e.get("age")
+        if age is None and status.get("t"):
+            age = (e.get("clock") or generated) - status["t"]
+        if (not end or end <= t or (sampled and not _same_period(sampled, end))
+                or (effective and not _same_period(effective, end)) or boot_rec.get("needs_ka")
+                or (age or 0) + t - generated >= C.STALE_S):
+            continue
+        force_rec = _tried_mode(ar, sid, end, "force")
+        if (force_rec and force_rec.get("ok") is True) or (_tried_mode(ar, sid, end, "gentle") or {}).get("ok") is True:
+            continue
+        force = warn = 0.0
+        if enabled.get(hid, enabled.get(sid)) is True and not _renew_skipped(ar, sid, hid, end) and force_rec is None:
+            # view 已补齐配置默认值。投影不完整时不推测强续时刻。
+            force = max(0.0, float(ar.get("force_renew_min") or 0) * 60)
+            warn = float(ar.get("force_warn_min") or 0) * 60
+        windows[hid] = R.TaskLease(end, float(days) * 86400, force, warn)
+    return windows
+
+
 def _holder_notify_accounts(s: dict) -> list[str]:
     """复用 fleet.holder_notify_accounts 唯一实现（#486/#489）。"""
     return F.holder_notify_accounts(s)
@@ -5522,8 +5577,7 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
         if FG.grab_active_for(sid) is not None:
             continue
-        if _same_period((ar["skip"].get(sid) or {}).get("lease_end"), end) or (
-                hid != sid and _same_period((ar["skip"].get(hid) or {}).get("lease_end"), end)):
+        if _renew_skipped(ar, sid, hid, end):
             continue
         gentle_rec = _tried_mode(ar, sid, end, "gentle")
         force_rec = _tried_mode(ar, sid, end, "force")
@@ -8381,8 +8435,7 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
             continue
         if FG.grab_active_for(sid) is not None:
             continue
-        if _same_period((ar["skip"].get(sid) or {}).get("lease_end"), end) or (
-                hid != sid and _same_period((ar["skip"].get(hid) or {}).get("lease_end"), end)):
+        if _renew_skipped(ar, sid, hid, end):
             continue
         gentle_rec = _tried_mode(ar, sid, end, "gentle")
         force_rec = _tried_mode(ar, sid, end, "force")
@@ -8587,6 +8640,7 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
                   "pool_enabled": bool((cfg or {}).get("pool_auto_renew", True)),
                   "any_enabled": any_en,
                   "enabled_by_id": en_map,
+                  "lease_days": (cfg or {}).get("lease_days", F.DEFAULT_LEASE_DAYS),
                   "window_h": (cfg or {}).get("auto_renew_h", 24),
                   "drain_h": (cfg or {}).get("auto_renew_drain_h", 2),
                   "force_warn_min": (cfg or {}).get("force_warn_min", 60),

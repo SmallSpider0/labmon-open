@@ -311,7 +311,7 @@ def sync_collect_state(
 
 
 def load_escalated_pushed(st: Mapping[str, Any], t: float, keep_s: float) -> dict[str, float]:
-    """读取 wait_state.json 中仍在 keep_s（PUSH_AGAIN_S）内的已推送升级告警 {key: ts}（#1146）。"""
+    """读取 wait_state.json 中仍在 keep_s（PUSH_AGAIN_S）内已推送的升级与任务租期告警 {key: ts}（#1146）。"""
     raw = st.get("escalated_pushed")
     if not isinstance(raw, Mapping):
         return {}
@@ -322,7 +322,7 @@ def load_escalated_pushed(st: Mapping[str, Any], t: float, keep_s: float) -> dic
 
 
 def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, keep_s: float) -> None:
-    """持久化记录本次推送的升级告警 key → t（自动清理超出 keep_s 的过期项），跨服务重启严格防重推（#1146）。"""
+    """持久化记录已受理的升级与任务租期告警 key → t（自动清理超出 keep_s 的过期项），跨服务重启严格防重推（#1146）。"""
     ks = [str(k) for k in keys if k]
     if not ks:
         return
@@ -538,6 +538,14 @@ def alert_wait_key(
     return key
 
 
+def batch_notice(message: str, keys: list[str], fresh: list[str]) -> str:
+    """同批只发一条。后续追加时点明新任务，避免被摘要里先列的旧任务遮住。"""
+    if len(fresh) == len(keys):
+        return message
+    names = "、".join(k.split(":", 2)[2].rsplit(":", 2)[0] for k in fresh[:3])
+    return f"新增 {len(fresh)} 项（{names}）。{message}"
+
+
 def wait_check(
     cfg: DB.JsonRow,
     out: Path,
@@ -578,9 +586,20 @@ def wait_check(
     stale = collector_stale(cfg, snap, out)
     if stale:
         current["collector_stale"] = stale
+    # 单项键全部参与去重与延迟回执，最后才合并输出。
+    batches = [a["task_keys"] for a in (snap or {}).get("alerts", []) if a.get("task_keys") and a["key"] in current]
+    for keys in batches:
+        current.update(dict.fromkeys(keys, current[keys[0]]))
     if out_current is not None:
         out_current.update(current)
-    return {k: current[k] for k in _new_alerts(sf, current, commit=commit, snap=snap, stored_lanes=stored_lanes)}
+    new = {k: current[k] for k in _new_alerts(sf, current, commit=commit, snap=snap, stored_lanes=stored_lanes)}
+    for keys in batches:
+        fresh = [k for k in keys if k in new]
+        if fresh:
+            for k in fresh[1:]:
+                del new[k]
+            new[fresh[0]] = batch_notice(new[fresh[0]], keys, fresh)
+    return new
 
 
 def _fresh_live(snap: DB.JsonRow | None, name: str) -> bool:

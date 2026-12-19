@@ -2429,6 +2429,8 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         pk = host_platform(c, fleet_ids=fids, fleet_servers=fleet_servers)
         is_scm_managed = is_scm_managed_host(c, fleet_servers=fleet_servers)
         eff_days = c.get("lease_days") if c.get("lease_days") is not None else (fleet_lease_days if in_fleet and is_scm_managed else None)
+        if eff_days is not None and is_scm_managed:
+            e["lease_days"] = eff_days  # 升格机可继承组内周期，任务提醒与下方到期时间同源
         is_priv = is_personal_host(c)
         had_down = bool(hs.get("down"))
         if e.get("lan_off"):

@@ -1093,6 +1093,12 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "对 SCM 非借用、非共有算力池主机创建一次性跨池先开后停抢卡任务",
         _check_platform_grab,
     ),
+    "task_lease": FeatureSpec(
+        "SCM 长任务提醒",
+        "按周期租期提醒项目主人和实验会话核查任务断点",
+        lambda c, _rt: (True, "") if c.platform_ops == "scm" and c.source == "hosts" and c.tenancy != "borrowed"
+        else (False, "仅适用于未借用的 SCM 常驻机"),
+    ),
     "lease_remind": FeatureSpec(
         "租期 / 时长到期提醒",
         "在到期前按阈值推送续租或保存产物提醒",
