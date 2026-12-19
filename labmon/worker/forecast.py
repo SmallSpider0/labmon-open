@@ -1,5 +1,7 @@
 """worker 推演（sim_snapshot / simulate / forecast；算力池共享清单的积压 shared_room / backlog_sched）。"""
 import bisect
+from contextvars import ContextVar
+from functools import wraps
 import json
 import math
 import re
@@ -34,6 +36,48 @@ SIM_ADMIT_SIMPLIFICATIONS = (
 
 
 _SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", "_cc_init", "_live_i", "_charge_t")
+
+
+# 只约束 Worker.forecast 这一轮，嵌套的 shadow、backlog_next 和提示重推共用起点。
+# 独立调用的真准入、fit 与其他线程不继承这一轮预算。
+_forecast_start = ContextVar("forecast_start", default=math.inf)
+
+
+class _ForecastTimeout(Exception):
+    pass
+
+
+def _check_budget():
+    start = _forecast_start.get()
+    if start != math.inf and 0 <= _C.FORECAST_BUDGET_S <= _time.monotonic() - start:
+        raise _ForecastTimeout
+
+
+def _bounded_forecast(fn):
+    @wraps(fn)
+    def run(self, *args, **kwargs):
+        # 收敛过程中会先换依赖结束时刻、共享容量和重推输入，超时须一起还原。
+        saved = {k: getattr(self, k, _UNSET) for k in ("plan_key", "ends", "shv", "blin", "_bl_wait", "_bl_priv_refs")}
+        start = _time.monotonic()
+        token = _forecast_start.set(start)
+        try:
+            return fn(self, *args, **kwargs)
+        except _ForecastTimeout:
+            failed_key = self.plan_key
+            for k, v in saved.items():
+                if v is _UNSET:
+                    vars(self).pop(k, None)
+                else:
+                    setattr(self, k, v)
+            elapsed = _time.monotonic() - start
+            self.plan = dict(self.plan, over=round(elapsed))
+            if self.noted.get("_fc_budget") != failed_key:
+                action = "沿用上次排期" if self.plan["t"] else "暂无可用排期"
+                self.wlog("推演用了 %.1f 秒，超过预算 %g 秒，已中止本轮，%s" % (elapsed, _C.FORECAST_BUDGET_S, action))
+                self.noted["_fc_budget"] = failed_key
+        finally:
+            _forecast_start.reset(token)
+    return run
 
 
 def _live_runs(snap, now):
@@ -623,6 +667,7 @@ def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=No
     返回 (cs, d_t, c_t, fail_code, fail_why, fail_res)；满足约束时 fail_code 为 None，失败时 fail_why 永不为 None。"""
     rx_t, hit_bar, last_why, last_res = rx, False, None, False
     while cs is not None:
+        _check_budget()
         d_t, c_t = _dur_cut_on(rx_t, S, cs, model=model, cache=cache)
         bad_cut = bool(cut_u and not rx_t["hold"] and (
             _P.cut_block(t, cut_u, c_t)
@@ -638,16 +683,18 @@ def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=No
         hit_bar = hit_bar or bad_bar
         if clear_ghold:
             S["gholds"].pop(rx["key"], None)
-        rem_al = _exclude_cards(rx_t, S, cs) if cs else []
-        if not cs or len(rem_al) < rx_t["ngpu"]:
+        rem_al = _exclude_cards(rx_t, S, cs)
+        if rem_al is None:
             if hit_bar:
-                S["code"] = "bar_ps"
-                return None, None, None, "bar_ps", "让位：同卡拼入会拖过预约屏障", False
+                break
             why = _S.why_of(S, "cut")
             S["code"] = "cut"
             return None, None, None, "cut", why, False
         rx_t = dict(rx_t, allowed=rem_al)
         cs, last_why, last_res = _S.place(rx_t, S, t)
+    if hit_bar and (cs is not None or bar_u is not None):
+        S["code"] = "bar_ps"
+        return None, None, None, "bar_ps", "让位：同卡拼入会拖过预约屏障", False
     fcode = S.get("code")
     fwhy = last_why or (_S.why_of(S, fcode) if fcode else "原因不明")
     return None, None, None, fcode, fwhy, bool(last_res)
@@ -1064,6 +1111,7 @@ class _SimRunner:
         return xr
 
     def _place(self, r):
+        _check_budget()
         S, t, lk, reasons = self.S, self.t, r["lane"], self.reasons
         rp = S.get("_ext_reg")
         if rp and rp[4] and t < rp[0]:
@@ -1130,6 +1178,7 @@ class _SimRunner:
                     y["cards"] = 0.0
         dirty = set(vrel_u)
         while True:
+            _check_budget()
             done = [y for y in S["jobs"] if _rel_t1(y) is not None and _rel_t1(y) <= cur_t]
             if done:
                 for y in done:
@@ -1240,6 +1289,7 @@ class _SimRunner:
         self._advance_clock(cur_t)
         S, t = self.S, self.t
         while True:
+            _check_budget()
             reqs = self._collect_reqs(push)
             if S["holds"]:
                 for k in S["holds"].keys() - {r["key"] for r in reqs if not r.get("no_hold")}:
@@ -1363,6 +1413,7 @@ class _SimRunner:
                 sp = _fluid_spec_id(r0, q.get("allowed"), (par_q > 1) or bool(q.get("cap_new")), cache=self.ps_cache, sig_memo=self.fl_sig_memo)
                 cnt, stop_i = 1, None
                 while cnt < len(rem):
+                    _check_budget()
                     rx = q["jobs"][rem[cnt]]
                     if (not _fluid_job_ok(rx, q["project"], self.dep_targets, self.sim_live_ram)
                             or _fluid_spec_id(rx, q.get("allowed"), (par_q > 1) or bool(q.get("cap_new")), cache=self.ps_cache, sig_memo=self.fl_sig_memo) != sp):
@@ -1554,7 +1605,7 @@ class _SimRunner:
                 continue
             pm_h = {lid: pm[vh] for lid, pm in plan["permits"].items() if vh in pm}
             di, bi, _sk, em = _P.fluid_emit_host(t_jump, dom_slots[vh], dom_meta[vh], cnt_h, pm_h,
-                                                 cut_h=cut_h, cut_s_map=dom_cut_s[vh], init_pq=init_pq_by_vh.get(vh))
+                                                 cut_h=cut_h, cut_s_map=dom_cut_s[vh], init_pq=init_pq_by_vh.get(vh), check_budget=_check_budget)
             if em:
                 dom_res.append((di, bi, em))
                 tot_em += sum(em.values())
@@ -1660,8 +1711,13 @@ def _resolve_model_dur(durk, k, model, fallback_dur=None, fallback_cut=None):
 
 
 def _exclude_cards(rx, S, cs):
+    """仅当剩余候选卡严格减少且够用时才重试，空卡放置没有可剔除的卡。"""
+    if not cs or rx["ngpu"] <= 0:
+        return None
+    cur = [c["i"] for c in S["cards"] if rx["allowed"] is None or c["i"] in rx["allowed"]]
     bad = {c["i"] for c in cs}
-    return [c["i"] for c in S["cards"] if (rx["allowed"] is None or c["i"] in rx["allowed"]) and c["i"] not in bad]
+    rem = [i for i in cur if i not in bad]
+    return rem if rx["ngpu"] <= len(rem) < len(cur) else None
 
 
 def _ps_init_live(jobs, now, model=None, cache=None, active=None, limit=None):
@@ -2126,7 +2182,7 @@ def _unpack_priv(h_id, priv, V, now):
     for pi, pl in enumerate(priv or ()):
         if not isinstance(pl, dict) or not isinstance(pl.get("j"), list):
             continue
-        proj, par = pl.get("p"), pi_ok(pl.get("par"), 1) or 1
+        proj, par = pl.get("p"), min(pi_ok(pl.get("par"), 1) or 1, _C.PAR_MAX)
         since = float(pl["s"]) if _fin(pl.get("s")) else float(now)
         al = [int(c) for c in pl["al"] if _iint(c)] if isinstance(pl.get("al"), list) else None
         chunks, p_nms, p_deps, oi0 = [], [], [], 0
@@ -2619,17 +2675,21 @@ class _RoomHost:
                 return nx
         return x
 
-    def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0):
+    def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0, bar_u=None):
         """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。"""
         if self.ext_reg and self.ext_reg[4] and t < self.ext_t:
             self.why, self.code, self.firm, self.res = "借来的主机：对方超出预留，暂不放行", "ext_gpu", True, True
             return None
         xh = x if _spec_done else self.spec_for(x, cache=cache)
+        if (xh["dur"] is not None and not _fin(xh["dur"])) or (end is not None and not _fin(end)):
+            self.why, self.code, self.firm, self.res = "预计时长无效", None, False, False
+            return None
         e = end if end is not None else None if xh["dur"] is None else t + xh["dur"] * 60
         self.firm = True
         if self.card_cap and not self._cc_ready:
             self.init_cc(t)
         while True:
+            _check_budget()
             S = self.at(t, e, xh)
             xh_c, _, why_g = _apply_sim_gates(xh, S, t, card_cap=self.card_cap,
                                               cap_until=self.cap_until, cap_init_lanes=self.cap_init_lanes)
@@ -2648,18 +2708,20 @@ class _RoomHost:
             if end is not None:
                 return S, cs, end
             cut_u = S.get("cut")
-            if cut_u or S["holds"]:
-                cs, d, _, fcode, fwhy, fres = _cut_bar_retry(xh_c, S, t, cs, cut_u=cut_u, model=self.model, cache=cache)
+            # 空卡沿用 _fit 的首次屏障判定。拼卡直接复核有效分钟数，避免从绝对时刻反算丢精度。
+            limit = bar_u if cs else None
+            if cut_u or S["holds"] or limit is not None:
+                cs, d, _, fcode, fwhy, fres = _cut_bar_retry(xh_c, S, t, cs, cut_u=cut_u, bar_u=limit,
+                                                             model=self.model, cache=cache)
                 if cs is None:
                     self.why, self.code, self.res = fwhy, fcode or "cut", bool(fres)
                     return None
-                t1 = None if d is None else t + d * 60
-                if e is None or (t1 is not None and t1 <= e):
-                    return S, cs, t1
-                e = t1
-                continue
-            d, _ = _dur_cut_on(xh_c, S, cs, model=self.model, cache=cache)
+            else:
+                d, _ = _dur_cut_on(xh_c, S, cs, model=self.model, cache=cache)
             t1 = None if d is None else t + d * 60
+            if t1 is not None and not _fin(t1):
+                self.why, self.code = "预计时长无效", None
+                return None
             if e is None or (t1 is not None and t1 <= e):
                 return S, cs, t1
             e = t1
@@ -2669,6 +2731,8 @@ class _RoomHost:
         sv = (self.why, self.code, self.firm, self.res)
         try:
             xh = self.spec_for(x, cache=cache)
+            if xh["dur"] is not None and not _fin(xh["dur"]):
+                return None
             sk = set(self.skip(xh))
             live = [y for n, y in enumerate(self.own) if n not in sk and (_rel_t1(y) is None or _rel_t1(y) > t)]
             live += [y for y in self.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
@@ -2699,6 +2763,7 @@ class _RoomHost:
                     xh_u = xh
                     e = None if xh_u["dur"] is None else ev_t + xh_u["dur"] * 60
                     while True:
+                        _check_budget()
                         S0["jobs"] = [_S.reclaimed_job(y, ev_t) for y in known if _rel_t1(y) > ev_t and (e is None or y["t0"] is None or y["t0"] < e)]
                         S0["holds"], S0["gholds"] = {}, {}
                         ug_u = _util_gate_mode(xh_u, S0["jobs"])
@@ -2712,6 +2777,8 @@ class _RoomHost:
                         if cs_u is None:
                             break
                         t1_u = None if d_u is None else ev_t + d_u * 60
+                        if t1_u is not None and not _fin(t1_u):
+                            break
                         if e is None or (t1_u is not None and t1_u <= e):
                             return (1, unk_n)
                         e = t1_u
@@ -3232,27 +3299,16 @@ class _BacklogRunner:
                 if res_hosts is not None and (m[2] or m[3] == "tag"):
                     res_hosts.append(h)
                 continue
-            got = V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn)
+            got = V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn,
+                          bar_u=b[0] if b is not None else None)
             if got is not None:
-                if b is not None:
-                    xh_b = xh
-                    while got is not None:
-                        d_real = None if got[2] is None else (got[2] - t) / 60.0
-                        if _S.fits_before(t, d_real, b[0]) and not _ps_would_exceed(xh_b, got[1], got[0]["jobs"], t, b[0], model=V.model, cache=ps_cache):
-                            break
-                        rem_al = _exclude_cards(xh_b, got[0], got[1])
-                        if len(rem_al) < xh_b["ngpu"]:
-                            got = None
-                            break
-                        xh_b = dict(xh_b, allowed=rem_al)
-                        got = V.place(xh_b, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn)
-                    if got is None:
-                        if bar_hits is not None:
-                            bar_hits.add(b[1])
-                        if res_hosts is not None:
-                            res_hosts.append(h)
-                        continue
                 return (h, V) + got
+            if b is not None and V.code == "bar_ps":
+                if bar_hits is not None:
+                    bar_hits.add(b[1])
+                if res_hosts is not None:
+                    res_hosts.append(h)
+                continue
             if V.firm:
                 V.memo[mk] = (V.ver, V.until(t), V.res, V.code)
             if yielded is not None and dyn > 0 and not V.res and V.code in _C.CPU_CODES:
@@ -3319,7 +3375,10 @@ class _BacklogRunner:
         if not ch:
             return
         L, cpos, par_l = s["L"], s["cpos"], s["L"].get("par") or 1
+        # 远端折叠计数可达上亿。只展开一个合法并行窗口，未消费的块留到后续事件。
+        need = min(need, _C.PAR_MAX)
         while len(s["left"]) < need and cpos < len(ch):
+            _check_budget()
             blk = ch[cpos]
             rem, base, oi, nm_o, rs_o, zsp = blk
             idx = len(L["jobs"])
@@ -3504,6 +3563,7 @@ class _BacklogRunner:
                         for rk in [rk for rk in self.rmemo if rk[0] == h_id]:
                             del self.rmemo[rk]
                     while dirty:
+                        _check_budget()
                         self.prev_t = t
                         d_now, dirty = dirty, set()
                         _ps_recalc(V.active_at(t) + V.jobs, t, d_now, model=V.model, cache=self.ps_cache, on_update=self._make_ps_updater(h_id, V, push))
@@ -3626,6 +3686,7 @@ class _BacklogRunner:
                     ar += 1
             act_load[s["L"]["key"]] = [ac, ar]
         while True:
+            _check_budget()
             avail = [c for c in cands if (c["lkey"], c["i"]) not in tried]
             if not avail:
                 break
@@ -3715,6 +3776,7 @@ class _BacklogRunner:
         return cands, barriers, u, cu, cur_contended
 
     def _tick(self, t, push):
+        _check_budget()
         self._tick_advance(t, push)
         for s, times in self.resume:
             s["hosts"] = [h for h, at in times.items() if at <= t]
@@ -3762,6 +3824,7 @@ class _BacklogRunner:
             sp = _fluid_spec_id(r0, al, pg, models=ms, cache=self.ps_cache, sig_memo=self.fl_sig_memo)
             cnt, stop_i = 1, None
             while cnt < len(rem_i):
+                _check_budget()
                 rx = L["jobs"][rem_i[cnt]]
                 if (not _fluid_job_ok(rx, L["project"], self.dep_targets, self.live_ram, has_waiter=any(self.H[h].skip(rx) for h in s["hosts"]))
                         or _fluid_spec_id(rx, al, pg, models=ms, cache=self.ps_cache, sig_memo=self.fl_sig_memo) != sp):
@@ -4180,7 +4243,7 @@ class _BacklogRunner:
             di, bi, sk_st, em = _P.fluid_emit_host(t_jump, dom_slots[vh], dom_meta[vh], cnt_h, pm_h,
                                                    cut_h=cut_h, cut_s_map=dom_cut_s[vh],
                                                    no_cross_t=min(fut_own) if fut_own else None,
-                                                   skip_done_lanes=remote_priv, init_pq=init_pq_by_vh.get(vh))
+                                                   skip_done_lanes=remote_priv, init_pq=init_pq_by_vh.get(vh), check_budget=_check_budget)
             if em:
                 per_dom_res[vh] = (di, bi, sk_st, em)
                 tot_emitted += sum(em.values())
@@ -4497,8 +4560,10 @@ class ForecastMixin:
         wait = {k: ds & blog for k, ds in up.items()}
         grow = True
         while grow:
+            _check_budget()
             grow = False
             for k, ds in up.items():
+                _check_budget()
                 more = set().union(*(wait.get(d, ()) for d in ds)) - wait[k]
                 if more:
                     wait[k] |= more
@@ -4607,6 +4672,7 @@ class ForecastMixin:
         def step(item, cur_t, _push):
             k, q = item["k"], item["q"]
             while item["left"]:
+                _check_budget()
                 x = item["left"].pop(0)
                 hint = _S.is_hint_src(x["src" if x["ngpu"] > 0 else "ram_src"])
                 al = _S.solo_cards(S, x, hint, q["allowed"] if x["ngpu"] <= 0 else [i for i in spare if q["allowed"] is None or i in q["allowed"]], solo)
@@ -4949,6 +5015,7 @@ class ForecastMixin:
                 return vt_memo[rk]
             jobs = []
             for n, h in pend:
+                _check_budget()
                 x_r = {"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}
                 dk_r = self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"]))
                 if is_prx:
@@ -5034,6 +5101,7 @@ class ForecastMixin:
                 next_bl_ext[(eo["key"], eo["name"])] = (new_t1, new_vt)
         return dict(sim_run, jobs=s_jobs), next_bl_ext
 
+    @_bounded_forecast
     def forecast(self, queues, reqs, limits, now, pol):
         """推演本机及所负责算力池共享清单未来排期，写进 status.plan（含外部占用统计回归与完成区间 eta_hi，详述见 docs/worker.md）。"""
         self.load_eta()
@@ -5073,7 +5141,7 @@ class ForecastMixin:
         local_ends, run_ends, bl_ext = {}, None, {}
         need_iter = bool(waits or any(e is None for g in gangs.values() for e in g["local"].values()))
         max_pass = 6 if (need_iter or (shl and qs)) else 1
-        t_go = _time.monotonic()
+        t_go = _forecast_start.get()
         over = False
         self.shv = None
         self.blin = ([], {}, {}, {})
@@ -5086,6 +5154,7 @@ class ForecastMixin:
                       peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd,
                       live_ram=live_ram, card_cap_until=card_cap_until)
         for i in range(max_pass):
+            _check_budget()
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
             ends_in.update(((y["project"], y["name"]), y["t1"]) for y in base["jobs"])
@@ -5160,15 +5229,21 @@ class ForecastMixin:
         eta_hi = self._calc_eta_hi(now, t_go, over, qs, focus, base_ends, waits, self.gsim, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes)
         hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
-        if over and self.noted.get("_fc_budget") != self.plan_key:
+        _check_budget()
+        noted = self.noted
+        if over and noted.get("_fc_budget") != self.plan_key:
             self.wlog("推演一轮用了 %.0f 秒，超过预算 %d 秒：这一轮只做了 %d 遍主推演，调 par 提示先不算" % (
                 _time.monotonic() - t_go, _C.FORECAST_BUDGET_S, i + 1))
-            self.noted["_fc_budget"] = self.plan_key
+            noted["_fc_budget"] = self.plan_key
+        lanes = self.plan_lanes(sim_run["jobs"], out, stuck, info, waits, on_dep, more=hints, reasons=reasons, eta_hi=eta_hi)
+        _check_budget()
         self.shq = {k: v for k, v in shq.items() if not v.get("_proxy")}
-        self.plan = {"t": now, "lanes": self.plan_lanes(sim_run["jobs"], out, stuck, info, waits, on_dep, more=hints, reasons=reasons, eta_hi=eta_hi),
+        self.plan = {"t": now, "lanes": lanes,
                      **({"over": round(_time.monotonic() - t_go)} if over else {})}
         self.starts = {(e["key"], e["name"]): round(e["t0"]) for e in out}
         self.gang_eta = first
+        if not over:
+            noted.pop("_fc_budget", None)
 
     def _calc_eta_hi(self, now, t_go, over, qs, focus, base_ends, waits, gangs, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes):
         if over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S * 0.5:
@@ -5283,6 +5358,7 @@ class ForecastMixin:
         idx = {g["uuid"]: g["i"] for g in self.info.get("gpus") or []}
         lanes, rel_ts = {}, {}
         for e in [dict(x, run=True) for x in run] + out:
+            _check_budget()
             lk = e.get("lane") or e["key"]
             rel_ts.setdefault(lk, []).append(_rel_t1(e))
             ln = lanes.setdefault(lk, dict(info[lk], jobs=[], stuck=None, stuck_dep=None))

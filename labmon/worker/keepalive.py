@@ -259,19 +259,21 @@ def watchdogs(procs, skip):
     def running(pid):
         """pid 下面在跑的程序（python 或 skip 里的）：第一个的 PID，没有为 None。保活连同它的整棵子树不算
         （DataLoader 用 spawn 起的子进程命令行不带 keep_alive，不跳过整棵会把拉起保活的看门狗降成可能的）。"""
-        todo = list(kids.get(pid, []))
+        todo, seen = list(kids.get(pid, [])), {pid}
         while todo:
             x = todo.pop()
-            if x in keep:
+            if x in seen or x in keep:
                 continue
+            seen.add(x)
             a = info.get(x, ([], ""))[0]
             if x in skip or a and re.match(r"python[\d.]*$", os.path.basename(a[0])):
                 return x
             todo += kids.get(x, [])
         return None
     for k in keep:
-        x, n = procs[k]["ppid"], 1
-        while x in procs and x != 1 and n <= 20:
+        x, n, seen = procs[k]["ppid"], 1, {k}
+        while x in procs and x != 1 and n <= 20 and x not in seen:
+            seen.add(x)
             up.setdefault(x, (n, k))
             x, n = procs[x]["ppid"], n + 1
         if procs[k]["sid"] != k:
