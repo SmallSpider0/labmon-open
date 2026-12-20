@@ -692,12 +692,16 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 `/overview.json` 与 `/api/disk/detail.json` 的 `disk` 沿用默认共享盘字段，`disk.domains[]` 列出可见盘的 `domain_id`、`kind`、`df`、`at` 和 `pending`。命名域以配置 ID 标识，旧共享盘为 `@shared`，采样过的独立机工作盘为 `local:<主机>`。同一域只算一份，不跨盘相加。详情可用 `?domain=bay` 选共享盘。管理员通过原 `POST /fleet/op/disk` 设置归属或提醒线时，可在请求体中指定 `domain`。
 
+独立机的 `disk.domains[]` 和两个查询响应的 `domains[]` 可含 `ext_mounts[]`。后台扫描每个公共目录时按设备采样，最多 8 块。心跳按挂点合并，取扫描时间最新的样本。每项含挂点 `path`（无法解析时用目标所在目录）和字节数 `total/used/free`。没有样本或读取失败时省略。外挂盘容量单列，不加入本盘 `df` 或 `work_b`。
+
 两个查询接口都需要 `read`。支持 `domain`、`q`、`sort=name|size|modified`、`offset`（从 0 开始）和 `limit`（默认 50，最多 100）。先按当前账号和域裁剪，再搜索、排序和分页。结果含 `total`、`offset`、`remaining_count`。越权和不存在的域或节点都返回 404。可带 `If-None-Match`，权限或归属变动后重新获取。
 
 - `GET /api/disk/tree?domain=bay` 默认从首个可见域根节点开始。将返回的 `children[].node_id` 作为 `node_id` 下钻，节点只能在原域使用。响应含 `domain_id`、`node` 和 `children`。节点有 `name/kind/b/n/m/t/cold/d24/d7/pending/has_children/coverage`。容量和增量为字节，`m` 是内容最后修改时间，`t` 是最早一次组成扫描的时间，均为 Unix 秒。`coverage` 为 `complete`、`partial`、`pending` 或 `stale`。统计不足返回 `null`。仅有子项摘要时不推断增长。按授权可见范围汇总，盘容量另看 `df`。
+  - 独立机项目占用包含该项目的 `.tmp 缓存` 与 `.tmp 临时`，非零时可下钻查看。仅有缓存或临时文件的项目也按项目权限显示。
   - `depth` 为 1–3 的整数，默认 1，此时不返回 `descendants`。`child_limit` 为 1–50 的整数，默认 20。两项填错均返回 400。
   - `depth=2` 展开本页每项的直接子项，`depth=3` 再展开一层。`descendants` 以父节点 `node_id` 为键，值含 `children`、直接子项总数 `total` 和未返回数 `remaining_count`。叶节点省略。`q`、`offset` 和 `limit` 只作用于顶层，各层沿用同一排序，每个父节点最多展开前 `child_limit` 项。
 - `GET /api/disk/public?domain=bay&category=datasets` 返回 `{rc,out,err,data}`，命令行 `--json` 输出 `data`。省略域查全部可见盘，`category` 可选 `datasets`、`weights`、`envs`。`data.category_counts` 统计所选可见域内这三类资源在筛选和分页前的条目数，空分类为 0。`resources[]` 含节点统计、`domain_id`、`category`、`relative_path`、`path`（如 `$LABMON_PUBLIC/datasets/orbit-v1`）和 `cleanup`。执行时须选该域为主域的主机。上游摘要截断时 `partial=true`，搜索也只覆盖已采集项。
+  - 公共目录直属链接指向其他设备或工作根外时，资源条目标 `external:true`，按目标统计 `b/m/n/cold/is_dir`。外链目录超时标 `partial:true`，保留已统计的部分。未轮到的目录沿用上次统计，首次等待时为零。树图中该条目占用为零，目标字节不计入本盘或停机闸门。工作根内同设备链接与坏链按零计。独立机心跳 `storage.work.public_units[]` 的可选 `ext_b` 为该单位外链目标字节合计，`b` 只含本盘。
 - 每项附 `active_refs`、`recent_refs`（含活跃）、`last_ref_at`、`ref_projects`、`ref_users`（按当前登记主人，各最多 32 项）与 `coverage_note`。同一任务多次提到同一资源只计一次。近 90 天仅覆盖已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。旧任务可能缺少记录。普通成员只看本人项目的线索。冷数据表示 90 天未改，不能据此判断读取情况。
 - `POST /api/disk/cleanup` 需要管理员身份和 `admin` 权限。示例请求为 `{"action":"mark","domain":"bay","relative_path":"datasets/orbit-v1","reason":"已有新版本","retain_days":14}`。可选 `replacement` 填同域资源相对路径。缓冲期默认 14 天，允许 7–30 整天。用 `action=cancel` 和原域、原相对路径撤销。未标记时 `cleanup=null`，标记后含 `marked_at/retain_until/retain_days/marked_by/reason/replacement`，查询另给 `remaining_days`。到期保留标记，资源仍可读，看板不删除文件。
 

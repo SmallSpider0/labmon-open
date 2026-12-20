@@ -1,7 +1,9 @@
 """worker 共享盘（Disk）与容器本地盘（LocalDisk）的限速轮流扫描。"""
 import json
 import os
+import re
 import shutil
+import sys
 import stat
 import threading
 
@@ -57,6 +59,12 @@ SCAN_LEASE_S = 900       # 别的主机这么久没续扫描租约，本机接�
 
 
 SCAN_SAVE_S = 10         # 一件接一件做的时候索引最多这么久写一次（整份重写；手上没活了立刻写）
+
+
+EXT_DIR_BUDGET_S = 10
+EXT_UNIT_BUDGET_S = 20
+EXT_RETRY_S = 60
+EXT_IO_GRACE_S = 1  # 留给挂点采样和收尾，单次系统调用卡住时也能交还扫描线程
 
 
 SCAN_AGES = (7, 30, 90, 365)   # 按修改时间分龄的界（天）
@@ -129,12 +137,112 @@ def scan_units(root, split, pace, prune=None, skip=()):
     return out
 
 
-def scan_unit(path, now, pace, prune=None, since=None):
+def _age_bucket(now, st):
+    return sum(1 for x in SCAN_AGES if now - st.st_mtime > x * 86400)
+
+
+def _empty_link(entry):
+    return dict(name=entry.name, b=0, n=0, cold=0, m=None, is_dir=False)
+
+
+def _linked_resource(entry, scan_root, root_dev, now, pace, devices, folders):
+    """只解析直属链接，先收集设备与目录，递归另算预算。"""
+    child = _empty_link(entry)
+    pace()
+    try:
+        st = os.stat(entry.path)
+        real = _P.norm_path(os.path.realpath(entry.path))
+    except OSError:
+        child["partial"] = True
+        return child
+    child["is_dir"] = stat.S_ISDIR(st.st_mode)
+    if st.st_dev == root_dev and _P.path_under(real, scan_root):
+        return child
+    child["external"] = True
+    if st.st_dev not in devices and len(devices) < 8:
+        devices[st.st_dev] = (real, child["is_dir"])
+    if child["is_dir"]:
+        folders.append((child, real))
+    else:
+        size = _stat_bytes(st)
+        child.update(b=size, n=1, m=round(st.st_mtime) or None,
+                     cold=size if _age_bucket(now, st) >= _P.COLD_BUCKET else 0)
+    return child
+
+
+def _scan_links(entries, scan_root, root_dev, now, pace, previous, run_links):
+    """独立交回目录统计，挂点采样超时也保留已扫字节。"""
+    completed = []
+
+    def scan(tick):
+        links, result, devices = _link_stats(entries, scan_root, root_dev, now, tick, previous)
+        completed.append((links, result))
+        mounts = _external_mounts(devices, tick)
+        return links, dict(result, ext_mounts=mounts) if mounts else result
+
+    result = run_links(scan, pace) if run_links else scan(pace)
+    if result is not None:
+        return result
+    if completed:
+        links, extra = completed[0]
+        return links, dict(extra, ext_pending=True)
+    cached = {c["name"]: c for c in previous.get("children", ()) if c.get("external")}
+    links = [dict(cached.get(e.name) or _empty_link(e), partial=True) for e in entries]
+    return links, {"partial": True, "ext_pending": True}
+
+
+def _link_stats(entries, scan_root, root_dev, now, pace, previous):
+    deadline = _C.time.monotonic() + EXT_UNIT_BUDGET_S
+    devices, folders = {}, []
+    links = [_linked_resource(e, scan_root, root_dev, now, pace, devices, folders) for e in entries]
+    result = {}
+    cached = {c["name"]: c for c in previous.get("children", ()) if c.get("external") and c.get("is_dir")}
+    # 游标独立于最大的 32 项，避免小目录永远轮不到。首次优先补未采样的目录。
+    cursor = previous.get("ext_next")
+
+    def order(pair):
+        name = pair[0]["name"]
+        return (name < cursor if cursor else name in cached, name)
+
+    for child, real in sorted(folders, key=order):
+        start = _C.time.monotonic()
+        if start >= deadline:
+            result.setdefault("ext_next", child["name"])
+            child.update(cached.get(child["name"], {}))
+            child["partial"] = True
+            continue
+        tree = _scan_unit(real, now, pace, None, None, external_tree=True,
+                          deadline=min(deadline, start + EXT_DIR_BUDGET_S))
+        child.update(b=tree["b"], n=tree["n"], m=tree["m"], cold=sum(tree["age"][_P.COLD_BUCKET:]))
+        if tree.get("partial"):
+            child["partial"] = True
+        if tree.get("timed_out"):
+            result["ext_pending"] = True
+    if "ext_next" in result:
+        result["ext_pending"] = True
+    if any(c.get("partial") for c in links):
+        result["partial"] = True
+    return links, result, devices
+
+
+def _entries(directory, flags):
+    """逐项读取，预算截断或限速器抛出超时时也及时关闭目录。"""
+    try:
+        yield from os.scandir(directory)
+    except OSError:
+        flags["partial"] = True
+
+
+def scan_unit(path, now, pace, prune=None, since=None, *, root=None, previous=None, run_links=None):
     """扫一个单位：占用（按块，单位内硬链接只算一次，与 du 一致；Windows 无 st_blocks 时回退 st_size）、文件数、最新修改、按修改时间分龄的占用、
     直接子项里最大的 10 个 [名字, 占用, 最新修改]。<目录>/. 只看本层的文件。
     prune、since（容器根盘，LocalDisk 给）：ctime 早于 prune 的目录不进（同 scan_units）、不跨文件系统；只数 ctime 不早于 since 的文件
     （开机以来的新写入；借来的主机上 since 是借来的时刻，prune 仍是开机时刻：只按借来时刻剪会漏掉旧目录里新建的文件），
     目录本身的块不算，“最新修改”取 ctime（写进这个容器的时刻）。"""
+    return _scan_unit(path, now, pace, prune, since, root=root, previous=previous, run_links=run_links)
+
+
+def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_links=None, external_tree=False, deadline=None):
     p_norm = _P.norm_path(path) if not str(path).endswith("/.") else (str(path)[:-2].replace("\\", "/") + "/.")
     flat = p_norm.endswith("/.")
     b = n = 0
@@ -152,30 +260,43 @@ def scan_unit(path, now, pace, prune=None, since=None):
     if _OS.is_reparse_point(first):
         return {"b": 0, "n": 0, "m": None, "age": age, "top": []}
     dev = os.stat(first).st_dev if prune is not None else None
-    # 只增强标准目录。平层单位只含散文件，不再查目录类型。
-    detail = since is None and (first.rsplit("/", 1)[-1] in (*_P.PUBLIC_RES_DIRS, "projects")
-                               or first.rpartition("/")[0].rpartition("/")[2] in _P.PUBLIC_RES_DIRS)
-    counts = {}
-    partial = False
-    stack = [(first, None)]
-    while stack:
-        d, head = stack.pop()
+    entries = []
+    parent, _, name = first.rpartition("/")
+    # 拆分后的项目内部也可能有 datasets/.，只在工作根的公共目录解析链接。
+    public_flat = flat and since is None and name in _P.PUBLIC_RES_DIRS
+    if public_flat:
+        scan_root = _P.norm_path(parent or "/")
+        public_flat = root is None or _P.path_key(scan_root) == _P.path_key(root)
+    if public_flat:
         pace()
-        try:
-            es = list(os.scandir(d))
-        except OSError:
-            partial = True
-            continue
-        for e in es:
+        root_dev = os.stat(first).st_dev
+        scan_root = _P.norm_path(os.path.realpath(scan_root))
+    detail = not external_tree and since is None and (
+        name in (*_P.PUBLIC_RES_DIRS, "projects") or parent.rpartition("/")[2] in _P.PUBLIC_RES_DIRS)
+    counts = {}
+    flags = {}
+    stack = [(first, None)]
+    while stack and not flags.get("timed_out"):
+        d, head = stack.pop()
+        if deadline is not None and _C.time.monotonic() >= deadline:
+            flags.update(partial=True, timed_out=True)
+            break
+        pace()
+        for e in _entries(d, flags):
             pace()
+            if deadline is not None and _C.time.monotonic() >= deadline:
+                flags.update(partial=True, timed_out=True)
+                break
             try:
                 st = e.stat(follow_symlinks=False)
             except OSError:
-                partial = True
+                flags["partial"] = True
                 continue
-            # 跳过目录型重解析点（Windows NTFS junction / 挂载点），防止越界扫外部盘或指回祖先死循环
+            # 外链树内跳过全部次级链接和重解析点，防止回环。
             isdir = stat.S_ISDIR(st.st_mode)
-            if isdir and _OS.is_reparse_point(e.path, st):
+            if (public_flat or external_tree or isdir) and _OS.is_reparse_point(e.path, st):
+                if public_flat:
+                    entries.append(e)
                 continue
             if isdir and (flat or prune is not None and (st.st_dev != dev or st.st_ctime < prune)):
                 continue
@@ -190,7 +311,8 @@ def scan_unit(path, now, pace, prune=None, since=None):
                 if since is None:
                     dsz = _stat_bytes(st, isdir=True)
                     b += dsz
-                    top[h] = top.get(h, 0) + dsz
+                    if not external_tree:
+                        top[h] = top.get(h, 0) + dsz
                 stack.append((e.path, h))
                 continue
             if since is not None and st.st_ctime < since:
@@ -199,10 +321,10 @@ def scan_unit(path, now, pace, prune=None, since=None):
             b += sz
             n += 1
             m = max(m, t)
-            if not flat or detail:
+            if not external_tree and (not flat or detail):
                 top[h] = top.get(h, 0) + sz
                 tm[h] = max(tm.get(h, 0), t)
-            bucket = sum(1 for x in SCAN_AGES if now - st.st_mtime > x * 86400)
+            bucket = _age_bucket(now, st)
             age[bucket] += sz
             if detail:
                 counts[h][0] += 1
@@ -210,12 +332,22 @@ def scan_unit(path, now, pace, prune=None, since=None):
                     counts[h][1] += sz
     ranked = sorted(([k, v, round(tm.get(k, 0)) or None] for k, v in top.items()), key=lambda kv: -kv[1])
     out = {"b": b, "n": n, "m": round(m) or None, "age": age, "top": [] if flat else ranked[:10]}
+    out.update(flags)
+    links = []
+    if entries:
+        links, extra = _scan_links(entries, scan_root, root_dev, now, pace, previous or {}, run_links)
+        out.update(extra)
     if detail:
-        out["children"] = [dict(name=k, b=v, m=mt, n=counts[k][0], cold=counts[k][1], is_dir=counts[k][2])
-                           for k, v, mt in ranked[:32]]
-        out["omitted"] = max(0, len(ranked) - 32)
-    if partial:
-        out["partial"] = True
+        children = [dict(name=k, b=v, m=mt, n=counts[k][0], cold=counts[k][1], is_dir=counts[k][2])
+                    for k, v, mt in ranked[:32]]
+        if links:
+            children.extend(links)
+            children.sort(key=lambda c: -c["b"])
+            ext_b = sum(c["b"] for c in links)
+            if ext_b:
+                out["ext_b"] = ext_b
+        out["children"] = children[:32]
+        out["omitted"] = max(0, len(ranked) + len(links) - 32)
     return out
 
 
@@ -236,6 +368,7 @@ class Disk:
         self.ixf = os.path.join(self.dir, "index.json")
         self.ix, self.job, self.mine, self.lease_t, self.wait = None, None, False, 0.0, None   # wait：共享盘慢、推迟中的说明
         self.rate, self.saved, self.dirty = {}, 0.0, False   # 接连几件共用的限速计数（Pace）；索引上次写盘的时刻、有没有没写的
+        self.link_thread = None
         self.roots, self.lsplit = set(), set()   # 登记了清单的项目根（want）；这次列目录用的拆开的目录（列完并进索引的 split）
 
     def lease(self, now):
@@ -290,7 +423,36 @@ class Disk:
         return scan_units(self.root, split, pace)
 
     def scanner(self, u, now, pace):
-        return scan_unit(u, now, pace)
+        previous = ((self.ix or {}).get("units") or {}).get(u, {})
+        return scan_unit(u, now, pace, root=self.root, previous=previous, run_links=self.run_links)
+
+    def run_links(self, scan, pace):
+        """单次系统调用可能挂住。每盘最多留一个外链线程，超时后普通单位继续扫。"""
+        if self.link_thread is not None and self.link_thread.is_alive():
+            return None
+        stopped = threading.Event()
+        result, errors = [], []
+
+        def tick():
+            if stopped.is_set():
+                raise TimeoutError
+            pace()
+
+        def run():
+            try:
+                result.append(scan(tick))
+            except Exception as exc:  # 交给外层扫描线程统一记录错误
+                errors.append(exc)
+
+        self.link_thread = threading.Thread(target=run, daemon=True)
+        self.link_thread.start()
+        self.link_thread.join(EXT_UNIT_BUDGET_S + EXT_IO_GRACE_S)
+        if self.link_thread.is_alive():
+            stopped.set()
+            return None
+        if errors:
+            raise errors[0]
+        return result[0]
 
     def step(self, now, defer=lambda key, now: None):
         """调度一步：拿着租约、上一件做完了，就收下它的结果、开始下一件（列目录或扫一个单位）。defer（Worker.io_yield）给出推迟的说明时
@@ -334,6 +496,12 @@ class Disk:
             t = _C.time.monotonic()
             try:
                 out["r"] = fn(Pace(self.iops, limit, self.rate))
+                if what == "list":
+                    try:
+                        du = shutil.disk_usage(self.root)
+                        out["df"] = {"total": du.total, "free": du.free, "used": du.used}
+                    except OSError:
+                        pass
             except TimeoutError:
                 out["split"] = True
             except Exception as e:  # noqa: BLE001
@@ -353,11 +521,6 @@ class Disk:
     def drift(self, now):
         """列完单位后对账：对账的量比上次对账变了 slack 以上（大文件追加、原地写入：目录修改时刻看不出），把最近一天有修改的单位提前扫。"""
         ix = self.ix
-        try:
-            du = shutil.disk_usage(self.root)
-            ix["df"] = {"total": du.total, "free": du.free, "used": du.used, "t": round(now)}
-        except OSError:
-            pass
         used = self.acct_of()
         if used is not None and abs(used - ix.get("acct", used)) > self.slack:
             for r in ix["units"].values():
@@ -385,6 +548,8 @@ class Disk:
                     r = units.setdefault(u, {"due": 0})
                     if r.get("t") and dm > r["t"]:     # 目录里增删过东西
                         r["due"] = min(r.get("due", 0), r["t"] + SCAN_COST * r.get("s", 0))
+            if "df" in out:
+                ix["df"] = dict(out["df"], t=round(now))
             self.drift(now)
         elif out.get("split"):
             ix["split"] = sorted(set(ix["split"]) | {what})
@@ -396,8 +561,9 @@ class Disk:
                 new = out["r"]
                 changed = r.get("b") is None or abs(new["b"] - r["b"]) > 2 ** 20 or new["n"] != r.get("n")
                 gap = SCAN_HOT_S if changed else min(SCAN_MAX_S, 2 * r.get("gap", SCAN_HOT_S))
+                delay = EXT_RETRY_S if new.get("ext_pending") else max(gap, SCAN_COST * s)
                 units[what] = dict(new, t=round(now), s=round(s, 1), pb=r.get("b"), pt=r.get("t"), gap=gap,
-                                   due=round(now + max(gap, SCAN_COST * s)))
+                                   due=round(now + delay))
             else:                                     # 出错：一天后再试
                 units[what] = dict(r, err=out.get("err"), due=round(now + 86400))
         self.dirty = True
@@ -517,10 +683,36 @@ class LocalDisk(Disk):
         return {"t": ix.get("t"), "local": local, "own": own if units else None, "wrote": wrote}
 
 
+def _mount_points():
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/mounts", encoding="utf-8", errors="surrogateescape") as f:
+                return [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[1])
+                        for line in f if len(line.split()) >= 2]
+        except OSError:
+            pass
+    return []
+
+
+def _external_mounts(devices, pace):
+    """扫描线程按设备各取一次容量，心跳只读已完成的样本。"""
+    points = _mount_points() if devices else ()
+    mounts = []
+    for path, is_dir in devices.values():
+        pace()
+        mount = _P.matching_mount(path, points) or (path if is_dir else os.path.dirname(path))
+        try:
+            usage = shutil.disk_usage(mount)
+        except OSError:
+            continue
+        mounts.append(dict(path=mount, total=usage.total, used=usage.used, free=usage.free))
+    return mounts
+
+
 class WorkDisk(Disk):
     """独立主机隔离工作盘（<data_root>）的限速轮流扫描（#114）：直接复用 Disk 与 Pace(LOCAL_IOPS)，
-    仅扫 <data_root> 一棵隔离目录树（projects/、datasets/、weights/、envs/、labmon/、.tmp/ 等），绝不遍历系统根盘 /；
-    scan_units/scan_unit 强制 follow_symlinks=False，本机 Mac 在 datasets/ 建软链接指向外部数据时不重复计容、绝不越界扫描个人目录。
+    工作盘统计范围为 <data_root>（projects/、datasets/、weights/、envs/、labmon/、.tmp/ 等）。
+    仅为公共资源直属外链单独统计目标大小，不计入工作盘占用。
     索引本地化存于 <HOME>/disk/index.json（无需跨机扫描租约），仅将精简汇总 storage.work 写入 status.json 带回看板。"""
     key = "wscan"
     iops = LOCAL_IOPS
@@ -557,9 +749,6 @@ class WorkDisk(Disk):
     def lister(self, split, pace):
         return scan_units(self.root, self.splits(split), pace)
 
-    def scanner(self, u, now, pace):
-        return scan_unit(u, now, pace)
-
     def total_bytes(self):
         units = (self.ix or {}).get("units") or {}
         vals = [r["b"] for r in units.values() if r.get("b") is not None]
@@ -576,7 +765,7 @@ class WorkDisk(Disk):
                 continue
             if len(rows) == 96:
                 return rows, True
-            row = {k: r[k] for k in ("b", "m", "n", "t", "partial") if k in r}
+            row = {k: r[k] for k in ("b", "m", "n", "t", "partial", "ext_b") if k in r}
             if r.get("err"):
                 row["partial"] = True
             row.update(u=rel, cold=sum((r.get("age") or [])[_P.COLD_BUCKET:]))
@@ -687,5 +876,10 @@ class WorkDisk(Disk):
         public, truncated = self._public_units(units, b_pref)
         work = {"public_units": public, "public_partial": truncated, "root": base, "b": total_b if units else None, "t": ix.get("t"), "pending": pend,
                 "projects": projs, "common": common}
+        samples = (units.get(b_pref + name + "/.", {}) for name in _P.PUBLIC_RES_DIRS)
+        mounts = {m["path"]: m for r in sorted(samples, key=lambda r: r.get("t") or 0)
+                  for m in r.get("ext_mounts", ())}
+        if mounts:
+            work["ext_mounts"] = list(mounts.values())
         loc_out = {pid: {"cache": v["cache"], "scratch": v["scratch"], **({"m": v["m"]} if v.get("m") else {})} for pid, v in local.items()}
         return work, loc_out

@@ -377,7 +377,7 @@ def _sanitize_public_owner(entry: DB.JsonRow, wh_dirs_cf: set[str],
                 "due": u.get("due"),
                 "err": "扫描出错" if u.get("err") else None,
                 **{k: u[k] for k in ("history_since", "partial", "omitted") if k in u and top in PUBLIC_RES_DIRS},
-                **({"children": [{k: c[k] for k in ("name", "b", "n", "m", "cold", "is_dir") if k in c}
+                **({"children": [{k: c[k] for k in ("name", "b", "n", "m", "cold", "is_dir", "external") if k in c}
                                  for c in u["children"]]} if "children" in u and top in PUBLIC_RES_DIRS else {}),
                 "top": [] if top == "." else [list(x) for x in (u.get("top") or [])[:5] if isinstance(x, (list, tuple))],
             })
@@ -1359,7 +1359,7 @@ def _compute_view(hosts: list[DB.JsonRow], t: float, cfg: DB.JsonRow, *, ix: DB.
 
 def domain_summary(d: dict) -> dict:
     return {k: d[k] for k in ("domain_id", "kind", "df", "at", "pending", "units", "eta", "eta7",
-                              "warn_gb", "host", "work_b") if k in d}
+                              "warn_gb", "host", "work_b", "ext_mounts") if k in d}
 
 
 def _domain_targets(members: list[dict]) -> set[str]:
@@ -1409,9 +1409,11 @@ def _domains(hosts: list[dict], t: float, cfg: dict | None, regs: Sequence[dict]
             continue
         wd = e.get("work_disk") or host_work_disk(e, hc.get(e["id"]), t)
         if wd:
+            work = ((e.get("status") or {}).get("storage") or {}).get("work") or {}
             domains.append({"domain_id": "local:" + e["id"], "kind": "local", "host": e["id"],
                             "df": {k: wd.get(k) for k in ("total", "used", "free")}, "at": wd.get("t"),
-                            "pending": wd.get("pending"), "work_b": wd.get("work_b")})
+                            "pending": wd.get("pending"), "work_b": wd.get("work_b"),
+                            **({"ext_mounts": work["ext_mounts"]} if work.get("ext_mounts") else {})})
     if not domains:
         return None, messages
     result["domains"] = domains
@@ -1726,6 +1728,14 @@ def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = Non
     return [m for k, (m, n) in cur.items() if n and k not in was]
 
 
+def _work_projects(work: dict, local: dict) -> Iterable[tuple[str, dict, dict, int, int, int]]:
+    """工作目录与临时目录独立采样，允许项目仅有缓存或临时文件。"""
+    rows = work.get("projects") or {}
+    for pid in sorted(set(rows) | set(local)):
+        wp, lp = rows.get(pid) or {}, local.get(pid) or {}
+        yield pid, wp, lp, int(wp.get("b") or 0), int(lp.get("cache") or 0), int(lp.get("scratch") or 0)
+
+
 def host_work_disk(e: DB.JsonRow, hcfg: DB.JsonRow | None = None, t: float | None = None) -> WorkDisk | None:
     """独立主机本地工作盘汇总（唯一实现，overview._annotate、disk.project_storage、页面与 labmon disk 共用，#114）：
     区分共享盘与独立机本地工作盘；计算各项目占用、公共目录占用、磁盘闸门与 14 天闲置可回收候选（>= 1 GiB 且无活跃队列），绝不自动删 projects/ 产物。"""
@@ -1751,7 +1761,6 @@ def host_work_disk(e: DB.JsonRow, hcfg: DB.JsonRow | None = None, t: float | Non
     active_p.update(q.get("project") for q in st.get("queues") or [] if q.get("project") and not q.get("empty") and not q.get("sleeping"))
     projects: dict[str, _WorkProject] = {}
     reclaimable: list[_Reclaimable] = []
-    wprojs = wk.get("projects") or {}
     # 从 storage.projects（{物理路径: 项目 id}）建反向索引，避免仅凭项目 ID 猜测目录名
     reg_dir_by_pid = {}
     root_clean = root.rstrip("/")
@@ -1759,14 +1768,8 @@ def host_work_disk(e: DB.JsonRow, hcfg: DB.JsonRow | None = None, t: float | Non
         if rpid and rpath and rpid not in reg_dir_by_pid:
             rp = str(rpath).rstrip("/")
             reg_dir_by_pid[rpid] = rp[len(root_clean) + 1:] if root_clean and rp.startswith(root_clean + "/") else rp
-    all_pids = sorted(set(wprojs) | set(loc))
-    for pid in all_pids:
-        wp = wprojs.get(pid) or {}
-        lp = loc.get(pid) or {}
-        b = int(wp.get("b") or 0)
+    for pid, wp, lp, b, cache_b, scratch_b in _work_projects(wk, loc):
         m = wp.get("m")
-        cache_b = int(lp.get("cache") or 0)
-        scratch_b = int(lp.get("scratch") or 0)
         is_act = pid in active_p
         idle_days = int((t - m) // 86400) if m and t > m else 0
         # 优先使用 WorkDisk.summary 记录的真实目录 dir 或登记映射，绝不盲目用 pid 反推物理路径
@@ -2268,7 +2271,7 @@ def storage_tree(d: dict, now: float) -> dict:
                 child = (*path, c["name"])
                 add(child, c, len(child))
                 meta[child]["is_dir"] = c.get("is_dir")
-            remainder = row["b"] - sum(c["b"] for c in children)
+            remainder = row["b"] - sum(c["b"] for c in children if not c.get("external"))
             if remainder > 0 and (children or flat_public):
                 child = (*path, "")
                 add(child, {"b": remainder, "t": row.get("t"), "partial": True}, len(child))
@@ -2279,7 +2282,8 @@ def storage_tree(d: dict, now: float) -> dict:
     resources = []
     for path, rows in groups.items():
         key = _node_id(domain, path)
-        node = nodes[key] = dict(meta[path], node_id=key, has_children=False, **_tree_stats(rows, now, d.get("sampled_at") or now))
+        node: dict = dict(meta[path], node_id=key, has_children=False, **_tree_stats(rows, now, d.get("sampled_at") or now))
+        nodes[key] = node
         if path:
             parent = _node_id(domain, path[:-1])
             nodes[parent]["has_children"] = True
@@ -2287,7 +2291,12 @@ def storage_tree(d: dict, now: float) -> dict:
         if node["kind"] == "resource":
             node.setdefault("is_dir", True)
             rel = "/".join(path[1:])
+            # 资源卡片展示目标的真实占用，树图只展示本盘分量。
+            if rows[0].get("external"):
+                node["external"] = True
             resources.append(dict(node, category=path[1], relative_path=rel, path="$LABMON_PUBLIC/" + rel, domain_id=domain))
+            if node.get("external"):
+                node.update(b=0, n=0, cold=0, m=None)
     root = _node_id(domain, ())
     if (d.get("partial") or d.get("unscanned")) and nodes[root]["coverage"] == "complete":
         nodes[root]["coverage"] = "partial"
@@ -2296,7 +2305,8 @@ def storage_tree(d: dict, now: float) -> dict:
 
 def local_view(src: dict, e: dict, cfg: dict, projects: set[str] | None) -> dict:
     """工作盘没有共享盘扫描索引，只展示心跳已有的资源和获准项目。"""
-    work = ((e.get("status") or {}).get("storage") or {}).get("work") or {}
+    sg = (e.get("status") or {}).get("storage") or {}
+    work = sg.get("work") or {}
     root = storage.public_root(cfg)
     wh = {DEFAULT_WORKER_HOME_DIR}
     for h in (cfg, e):
@@ -2305,12 +2315,19 @@ def local_view(src: dict, e: dict, cfg: dict, projects: set[str] | None) -> dict
     valid = bool(root and WP.path_key(work.get("root") or "") == WP.path_key(root))
     units = [u for u in work.get("public_units", ()) if valid and u["u"].split("/")[0].casefold() not in wh]
     owners = [{"name": PUBLIC, "public": True, "units": units}]
-    for pid, r in work.get("projects", {}).items():
-        if not valid or projects is not None and pid not in projects:
-            continue
-        # 独立机按登记的项目归组，保留本机汇总，不将项目 ID 误当人员名。
-        owners.append({"name": "项目", "local_project": True,
-                       "units": [{"u": "projects/" + pid, "b": r["b"], "m": r.get("m"), "t": work.get("t"), "top": r.get("top")}]})
+    if valid:
+        for pid, r, loc, b, cache, scratch in _work_projects(work, sg.get("local") or {}):
+            if projects is not None and pid not in projects:
+                continue
+            top: list = list(r.get("top") or ())
+            for label, size in ((".tmp 缓存", cache), (".tmp 临时", scratch)):
+                if size > 0:
+                    top.append([label, size, loc.get("m")])
+            top.sort(key=lambda x: -x[1])
+            changed = max(r.get("m") or 0, loc.get("m") or 0) or None
+            owners.append({"name": "项目", "local_project": True,
+                           "units": [{"u": "projects/" + pid, "b": b + cache + scratch,
+                                      "m": changed, "t": work.get("t"), "top": top}]})
     if valid and projects is None and work.get("b") is not None:
         remainder = work["b"] - sum(u.get("b") or 0 for o in owners for u in o["units"])
         if remainder > 0:
@@ -2422,7 +2439,7 @@ def public_resources(d: dict, snap: dict, now: float) -> list[dict]:
             replacement = mark.get("replacement")
             r["cleanup"] = dict(mark, remaining_days=max(0, math.ceil((mark["retain_until"] - now) / 86400)),
                                 replacement=replacement if replacement in paths else "")
-    return resources
+    return sorted(resources, key=lambda r: -(r.get("b") or 0))
 
 
 def attach_offline_storage(snap: dict, now: float | None = None) -> dict:

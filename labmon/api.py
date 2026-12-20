@@ -2051,6 +2051,8 @@ def disk_query_result(query: dict[str, str], public: bool, load: Callable[[], li
     for r in page:
         mark = r["cleanup"]
         suffix = f"  待清理，缓冲剩 {mark['remaining_days']} 天，{mark['reason']}" if mark else ""
+        if r.get("external"):
+            suffix = "  (外挂盘)" + suffix
         changed = fmt_time(r["m"]) if r.get("m") else "修改时间未知"
         out.p(f"[{r['domain_id']}] {r['path']}  {_gib(r.get('b'))}  {changed}{suffix}")
     if data["remaining_count"]:

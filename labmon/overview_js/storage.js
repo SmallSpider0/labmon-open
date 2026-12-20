@@ -53,6 +53,9 @@ const STG_TREE_CHILD_LIMIT = 20;
 const STG_CLEAN_DAYS = [7, 14, 21, 30];
 const STG_COVERAGE_NOTE = "仅统计近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。冷数据仅表示 90 天未改。";
 const STG_COOP_NOTE = "协作读写、直接新建不覆写";
+const STG_EXT_PUB_TIP = "符号链接指向外挂盘，不计入当前工作盘配额";
+const STG_EXT_TREE_TIP = "位于外挂盘，不占本盘空间，实际大小见上方公共资源";
+const diskExtBadge = (tipTxt = STG_EXT_PUB_TIP) => `<span class="badge b-mute tag-sm stg-ext-badge nw" ${tip(tipTxt)}>外挂盘</span>`;
 const STG_LEGACY_DOMAIN = "@shared";
 const STG_PAGE_LIMIT = 100;
 function diskDefaultDomainId(K = D.disk) {
@@ -599,6 +602,7 @@ function storageOverviewCard({
 } = {}) {
   if (strip) {
     const bannerHtml = (banners || []).filter(Boolean).map(b => {
+      if (b.kind === "ext") return b.html;
       if (b.kind === "alerts") return `<div class="stg-ov-alerts sm">${b.html}</div>`;
       if (b.kind === "note") return `<div class="sm mut stg-ov-scan">${b.html}</div>`;
       return `<div class="storage-banner sb-${esc(b.kind || "info")} sm">${b.html}</div>`;
@@ -955,7 +959,7 @@ function diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, covNote) {
   return `<article class="${cls}" data-stg-res="${esc(relTxt)}">
     <div class="stg-tile-top">
       <b class="stg-tile-nm" ${tip(nameTip)}>${esc(nm)}</b>
-      <span class="stg-tile-r"><span class="num nw stg-tile-sz">${esc(szTxt)}</span>${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}</span>
+      <span class="stg-tile-r">${r.external ? diskExtBadge(STG_EXT_PUB_TIP) : ""}<span class="num nw stg-tile-sz">${esc(szTxt)}</span>${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}</span>
     </div>
     <div class="stg-tile-meta sm">${metaParts}</div>
     ${clLine}
@@ -978,6 +982,7 @@ function diskPubEnvPillHtml(r, domId, allRels, canClean, covNote) {
   const popOpen = !!(STG_CLEAN_DRAFT && STG_CLEAN_DRAFT.key === `${domId}:${relTxt}`);
   return `<div class="stg-env-pill${cl ? " is-cleanup" : ""}${isExpired ? " is-expired" : ""}${popOpen ? " is-pop-open" : ""}" data-stg-res="${esc(relTxt)}" ${tip(relTxt)}>
     <b class="stg-env-nm">${esc(nm)}</b>
+    ${r.external ? diskExtBadge(STG_EXT_PUB_TIP) : ""}
     <span class="num nw stg-env-sz">${esc(szTxt)}</span>
     ${clue ? `<span class="stg-sep" aria-hidden="true">·</span>${clue}` : ""}
     ${clTag}
@@ -1621,9 +1626,14 @@ function diskTreeSubRowsHtml(parentNode, level, ctx) {
       : "";
     const metricHtml = diskTreeMetricHtml(ch, null, ctx.sortCol, null);
     const nmText = ch.kind === "category" ? (STG_PUB_CAT_LABELS[ch.name] || ch.name) : ch.name;
+    const isExt = !!ch.external;
+    const extTag = isExt ? diskExtBadge(STG_EXT_TREE_TIP) : "";
+    const szHtml = isExt
+      ? `<span class="num nw mut" ${tip(STG_EXT_TREE_TIP)}>${esc(driveFmtBytes(ch.b))}</span>`
+      : `<span class="num nw">${ch.b == null ? "待扫描" : esc(driveFmtBytes(ch.b))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span>`;
     const rowHtml = `<div class="stg-tr stg-tr-sub stg-tr-l${level}${isSel ? " is-sel" : ""}${isHi ? " is-hl" : ""}" data-tm-row="${esc(ch.node_id)}" data-tm-sel="${esc(ch.node_id)}" data-tm-has="${canExp ? "1" : "0"}" data-tm-anc="${esc(nextAnc.join(","))}" data-dom="${esc(ctx.domId)}"${hlKey ? ` data-tm-hl="${esc(hlKey)}"` : ""} style="--tr-lv:${level}">
-      <div class="stg-tr-l">${expBtn}<span class="stg-tr-nm" ${tip(ch.name || "")}>${esc(nmText || "")}</span></div>
-      <div class="stg-tr-sz"><span class="num nw">${ch.b == null ? "待扫描" : esc(driveFmtBytes(ch.b))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span></div>
+      <div class="stg-tr-l">${expBtn}<span class="stg-tr-nm" ${tip(ch.name || "")}>${esc(nmText || "")}</span>${extTag}</div>
+      <div class="stg-tr-sz">${szHtml}</div>
       <div class="stg-tr-m sm nw">${metricHtml}</div>
       <div class="stg-tr-acts">${drwBtn}</div>
     </div>`;
@@ -1686,7 +1696,9 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
     const expBtn = canExp
       ? `<button type="button" class="stg-tr-exp" data-tm-toggle="${esc(node.node_id)}" data-dom="${esc(domId)}" aria-expanded="${isOpen}" aria-label="${esc(isOpen ? "收起" : "展开")}">${isOpen ? "▾" : "▸"}</button>`
       : `<span class="stg-tr-exp-sp" aria-hidden="true"></span>`;
+    const isExt = !!node?.external;
     const tags = [
+      isExt ? diskExtBadge(STG_EXT_TREE_TIP) : "",
       owner?.public && nm !== "公共资源" ? `<span class="badge b-pub nw">公共资源</span>` : "",
       owner && !owner.public && !owner.person ? `<span class="sm mut nw">目录</span>` : "",
       owner?.over ? `<span class="badge b-bad tag-sm" ${tip(`超过提醒线 ${owner.limit} GiB`)}>超线</span>` : "",
@@ -1704,9 +1716,12 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
     const metricHtml = isPending
       ? `<span class="sm mut">待扫(${owner.pending})</span>`
       : diskTreeMetricHtml(node, owner, sortCol, heat);
+    const szHtml = isExt
+      ? `<span class="num nw mut" ${tip(STG_EXT_TREE_TIP)}>${esc(driveFmtBytes(bytes))}</span>`
+      : `<span class="num nw">${bytes == null ? "待扫描" : esc(driveFmtBytes(bytes))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span>`;
     const mainRow = `<div class="stg-tr stg-tr-l1${heat ? " heat-" + heat.lv : ""}${isSel ? " is-sel" : ""}${isHi ? " is-hl" : ""}${isPending ? " is-pend" : ""}" ${rowAttrs}${hlKey ? ` data-tm-hl="${esc(hlKey)}"` : ""}>
       <div class="stg-tr-l">${expBtn}<i class="dot" style="background:${fill.bg}"></i><b class="stg-tr-nm" ${tip(nm)}>${esc(nm)}</b>${tags}</div>
-      <div class="stg-tr-sz"><span class="num nw">${bytes == null ? "待扫描" : esc(driveFmtBytes(bytes))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span></div>
+      <div class="stg-tr-sz">${szHtml}</div>
       <div class="stg-tr-m sm nw">${metricHtml}</div>
       <div class="stg-tr-acts">${zoomBtn}${drwBtn}</div>
     </div>`;
@@ -1915,10 +1930,15 @@ function colabDriveMetrics(dr) {
   return {total, freeRaw, used, trashRaw, hasTrash, trash, free, live, usedPct, high, trashAlert, fmtGb};
 }
 
-/** 字节格式化（供 Google Drive 两区与子目录明细共用）。 @param {number | null | undefined} b */
+const TIB = 1024 * GIB;
+/** 字节格式化（供存储总览、外挂盘余量、Google Drive 与子目录明细共用）。 @param {number | null | undefined} b */
 function driveFmtBytes(b) {
   if (b == null || !Number.isFinite(Number(b))) return "—";
   const n = Math.max(0, Number(b));
+  if (n >= TIB) {
+    const tb = n / TIB;
+    return (tb >= 100 ? String(Math.round(tb)) : g1(tb)) + " TiB";
+  }
   if (n >= GIB) {
     const gb = n / GIB;
     return (gb >= 100 ? String(Math.round(gb)) : g1(gb)) + " GiB";
@@ -2432,7 +2452,19 @@ function diskByPersonCard(K, me, opts = {}) {
     + `<div class="scroll"><table class="dku storage-bktbl dk-by-person"><tr><th>成员</th><th>占用总额</th><th class="r">占全盘</th></tr>${rows}</table></div></div>`;
 }
 
+function diskExtMountsHtml(dom) {
+  const raw = Array.isArray(dom?.ext_mounts) ? dom.ext_mounts : [];
+  const items = raw.filter(m => m && m.path && Number.isFinite(Number(m.total)) && Number(m.total) > 0);
+  if (!items.length) return "";
+  return `<div class="stg-ov-ext sm" data-stg-ext-mounts="1">${items.map(m => {
+    const total = Number(m.total);
+    const free = Number.isFinite(Number(m.free)) ? Math.max(0, Number(m.free)) : Math.max(0, total - Math.max(0, Number(m.used) || 0));
+    const used = Number.isFinite(Number(m.used)) ? Math.max(0, Number(m.used)) : Math.max(0, total - free);
+    return `<span class="stg-ext-item num"><span class="mut">外挂盘</span> <code>${esc(m.path)}</code><span class="mut">：已用</span> <b>${esc(driveFmtBytes(used))}</b> <span class="mut">/ ${esc(driveFmtBytes(total))} · 剩 ${esc(driveFmtBytes(free))}</span></span>`;
+  }).join("")}</div>`;
+}
 function diskOverviewStripOpts(K, dom) {
+  const extHtml = diskExtMountsHtml(dom);
   if (dom && dom.kind === "local") {
     const effDf = dom.df || null;
     if (!effDf) return null;
@@ -2444,6 +2476,7 @@ function diskOverviewStripOpts(K, dom) {
       stripMainHtml: `<span class="stg-ov-used num"><b>${GB(usedB)}</b> <span class="mut">/ ${GB(effDf.total)} GiB</span></span><span class="sm mut num">剩 ${GB(effDf.free)} GiB</span>`,
       stripStatsHtml: `<span class="mut">独立主机工作盘</span><span>待扫 <b>${dom.pending || 0}</b></span>${dom.at ? `<span class="mut">同步于 ${esc(ago(dom.at))}</span>` : ""}`,
       barHtml: storageBar([seg(effDf.total > 0 ? 100 * usedB / effDf.total : 0, "var(--accent)", `已用 ${driveFmtBytes(usedB)}`, "")], {cls: "bar stg-ov-bar"}),
+      banners: extHtml ? [{kind: "ext", html: extHtml}] : [],
     };
   }
   const df = K.df, eta = K.eta ?? K.eta7;
@@ -2454,7 +2487,10 @@ function diskOverviewStripOpts(K, dom) {
   const scanNote = K.pending || K.yield
     ? esc(`${K.pending ? `正在扫描目录（剩 ${K.pending} / ${K.units}）${K.now ? `：${K.now.slice((K.root || "").length + 1)}` : ""}` : ""}${K.pending && K.yield ? " · " : ""}${K.yield ? `此刻${K.yield}，暂缓新扫描` : ""}`)
     : "";
-  const banners = al.length ? [{kind: "alerts", html: al.map(a => `<div class="stg-ov-al">⚠ ${esc(a.msg)}</div>`).join("")}] : [];
+  const banners = [
+    ...(extHtml ? [{kind: "ext", html: extHtml}] : []),
+    ...(al.length ? [{kind: "alerts", html: al.map(a => `<div class="stg-ov-al">⚠ ${esc(a.msg)}</div>`).join("")}] : []),
+  ];
   const mainHtml = `<span class="stg-ov-used num">已用 <b${lowSpace ? ' style="color:var(--bad)"' : ""}>${GB(df.used)}</b> <span class="mut">/ ${GB(df.total)} GiB</span></span>
     <span class="sm num${lowSpace ? " stg-bad" : " mut"}">剩 ${GB(df.free)} GiB${eta != null ? ` · 约 ${eta} 天满` : ""}</span>`;
   const isUser = !!(LIVE && ME && !ME.admin);

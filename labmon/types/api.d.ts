@@ -91,6 +91,41 @@ interface WorkerJob {
   cpu_s?: number;
 }
 
+export interface DiskMount {
+  path: string;
+  total: number;
+  used: number;
+  free: number;
+}
+
+export interface DiskDomain {
+  domain_id: string;
+  kind: "local" | "shared";
+  host?: string | null;
+  df?: {total?: number | null; used?: number | null; free?: number | null} | null;
+  work_b?: number | null;
+  ext_mounts?: readonly DiskMount[] | null;
+  [key: string]: unknown;
+}
+
+export interface DiskChild {
+  name: string;
+  b: number | null;
+  m: number | null;
+  n: number | null;
+  cold: number | null;
+  is_dir?: boolean | null;
+  external?: boolean;
+}
+
+export interface DiskPublicResource extends DiskChild {
+  domain_id: string;
+  category: "datasets" | "weights" | "envs";
+  relative_path: string;
+  path: string;
+  node_id: string;
+}
+
 export interface HostEntry extends HostDisplay {
   error?: string | null;
   lan_off?: boolean;
@@ -98,6 +133,12 @@ export interface HostEntry extends HostDisplay {
   series_omitted?: boolean;
   status?: {
     t?: number;
+    storage?: {
+      work?: {
+        ext_mounts?: readonly DiskMount[] | null;
+        public_units?: readonly {u: string; b?: number | null; ext_b?: number | null; children?: readonly DiskChild[] | null}[] | null;
+      } | null;
+    } | null;
     plan?: {lanes?: readonly {
       other?: boolean; person?: string | null; project?: string | null; end?: number; jobs?: readonly WorkerJob[];
     }[]} | null;
@@ -673,7 +714,7 @@ export interface ColabPoolItem {
 
 export interface OverviewSnap {
   generated: number;
-  disk?: {by_person?: readonly {name: string; b: number}[]; [key: string]: unknown} | null;
+  disk?: {domains?: readonly DiskDomain[]; public_resources?: readonly DiskPublicResource[]; by_person?: readonly {name: string; b: number}[]; [key: string]: unknown} | null;
   occ?: Readonly<Record<string, readonly {
     other?: boolean; person?: string | null; p?: string | null; n?: string | null;
     t0?: number | null; t1?: number | null; st?: string;

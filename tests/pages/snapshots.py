@@ -497,7 +497,8 @@ def _disk() -> dict:
          "domains": [
              {"domain_id": "@shared", "kind": "shared", "df": {"total": 1.1e12, "free": 2.2e11, "used": 8.75e11, "t": NOW}, "at": NOW - 60, "pending": 3},
              {"domain_id": "bay", "kind": "shared", "df": {"total": 2.0e12, "free": 9.0e11, "used": 1.1e12, "t": NOW - 90}, "at": NOW - 90, "pending": 0},
-             {"domain_id": "local:gpu-ext", "kind": "local", "df": {"total": 5.0e11, "free": 3.1e11, "used": 1.9e11, "t": NOW - 120}, "at": NOW - 120, "pending": 0},
+             {"domain_id": "local:gpu-ext", "kind": "local", "host": "gpu-ext", "df": {"total": 5.0e11, "free": 3.1e11, "used": 1.9e11, "t": NOW - 120}, "at": NOW - 120, "pending": 0,
+              "ext_mounts": [{"path": "/mnt/ext", "total": int(5.5 * 2 ** 40), "used": int(3.4 * 2 ** 40), "free": int(2.1 * 2 ** 40)}]},
          ],
          "owners": [owner("OWNER", 1.78e11, limit=200), owner("ME", 1.2e11, limit=100, over=True), owner("PERSON3", 5e10),
                     {"name": "公共", "person": False, "public": True, "dirs": [".vscode-server", "datasets", "envs", "labmon", "weights"], "b": 4.5e10, "n": 460, "m": NOW - 5000, "cold": 1.2e10, "d24": 1.5e9, "d7": 2e9, "t0": NOW - 7000, "pending": 0, "limit": None, "over": False,
