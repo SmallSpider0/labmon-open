@@ -85,6 +85,9 @@ a, button, summary, [role="button"], [tabindex], [data-go], [data-drw], [data-jo
 .nav .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav .ct { margin-left: auto; font-size: 11px; color: var(--side-mut); }
 .nav .ct.bad { color: #fff; background: var(--bad); border-radius: 9px; padding: 0 6px; font-weight: 600; }
+.nav .nav-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); margin-left: auto; flex: none; box-shadow: 0 0 0 2px var(--side); }
+.nav.on .nav-dot, .nav:hover .nav-dot { box-shadow: 0 0 0 2px var(--side-on); }
+.mrow-dot-tag { display: inline-flex; align-items: center; font-size: 11px; flex: none; white-space: nowrap; }
 .hico { position: relative; display: flex; flex: none; }
 .hico .cdot { position: absolute; right: -3px; bottom: -2px; width: 8px; height: 8px; box-shadow: 0 0 0 2px var(--side); }
 .nav.on .hico .cdot, .nav:hover .hico .cdot { box-shadow: 0 0 0 2px var(--side-on); }
@@ -113,6 +116,7 @@ body.mini .nav { flex-direction: column; justify-content: center; gap: 1px; heig
 body.mini .nav .ico { width: 20px; height: 20px; }
 body.mini .nav .ab { display: block; font-size: 10.5px; line-height: 1.2; max-width: 40px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 body.mini .nav .ct.bad { position: absolute; top: 2px; right: 0; font-size: 10px; padding: 0 4px; }
+body.mini .nav .nav-dot { position: absolute; top: 4px; right: 6px; margin-left: 0; width: 7px; height: 7px; }
 body.mini .sfoot .nav { width: 40px; }
 #main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow-y: auto; scrollbar-gutter: stable; }
 .bar-top { position: sticky; top: 0; z-index: 3; background: var(--card); border-bottom: 1px solid var(--line);
@@ -1024,6 +1028,33 @@ tr.sch-child td:first-child { padding-left: 22px; }
 .ob-desc code { font-size: 12px; }
 .ob-acts { flex: 0 1 auto; gap: 6px; align-items: center; margin-left: auto; }
 .ob-never { margin: 8px 0 0; }
+/* 总览主页「新手上手清单」紧凑列表卡片（#1479） */
+.ob-ck { margin: 0 0 12px; padding: 12px 14px; border-radius: 10px; border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); }
+.ob-ck.all-push { border-color: var(--line); }
+.ob-ck-hd { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding-bottom: 10px; border-bottom: 1px solid color-mix(in srgb, var(--line) 72%, transparent); }
+.ob-ck-t { font-size: 13.5px; font-weight: 650; color: var(--fg); white-space: nowrap; }
+.ob-ck-cnt { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.ob-ck-bar { flex: 1 1 80px; max-width: 180px; min-width: 56px; height: 5px; border-radius: 999px; background: var(--soft); overflow: hidden; }
+.ob-ck-fill { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .2s ease; }
+.ob-ck.all-push .ob-ck-fill { background: var(--ok); }
+.ob-ck-dismiss { margin-left: auto; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; padding: 3px 8px; cursor: pointer; white-space: nowrap; }
+.ob-ck-dismiss:hover { background: var(--soft); color: var(--fg); }
+.ob-ck-dismiss:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ob-ck-list { display: flex; flex-direction: column; }
+.ob-ck-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 6px 12px; padding: 10px 6px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); min-width: 0; }
+.ob-ck-row:first-child { border-top: 0; }
+.ob-ck-row.is-pri { margin: 4px -4px 0; padding: 10px 10px; border-top: 0; border-radius: 8px; background: color-mix(in srgb, var(--accent) 6%, var(--card)); border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line)); }
+.ob-ck-row.is-pri + .ob-ck-row { border-top: 0; }
+.ob-ck-row.done { opacity: .66; }
+.ob-ck-ico { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--muted) 55%, var(--line)); background: var(--card); display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; line-height: 1; color: #fff; flex: none; }
+.ob-ck-row.is-pri .ob-ck-ico { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
+.ob-ck-row.done .ob-ck-ico { border-color: var(--ok); background: var(--ok); }
+.ob-ck-body { min-width: 0; }
+.ob-ck-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--fg); line-height: 1.35; }
+.ob-ck-row.done .ob-ck-title b { color: var(--muted); font-weight: 550; }
+.ob-ck-req { font-size: 10.5px; padding: 1px 6px; line-height: 1.35; }
+.ob-ck-desc { margin-top: 2px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
+.ob-ck-act { flex: none; display: flex; align-items: center; justify-content: flex-end; }
 .ai-box { display: flex; flex-direction: column; gap: 8px; }
 .ai-desc, .ai-never { margin: 0; line-height: 1.5; }
 .ai-acts { gap: 8px; align-items: center; }
@@ -2444,6 +2475,17 @@ body.more-open { overflow: hidden; }
 .push-rec-title { font-weight: 600; color: var(--fg); margin-right: 6px; }
 .push-rec-reason { color: var(--muted); }
 .push-rec-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+@media (max-width: 640px) {
+  .ob-ck { padding: 11px 11px; }
+  .ob-ck-hd { gap: 6px 8px; }
+  .ob-ck-bar { order: 4; flex: 1 0 100%; max-width: none; }
+  .ob-ck-row { grid-template-columns: 18px minmax(0, 1fr); align-items: start; gap: 6px 10px; padding: 10px 2px; }
+  .ob-ck-row.is-pri { margin: 4px -2px 0; padding: 10px 8px; }
+  .ob-ck-ico { margin-top: 2px; }
+  .ob-ck-act { grid-column: 2; justify-content: flex-start; margin-top: 2px; }
+  .push-rec-bar { padding: 9px 10px; gap: 8px 10px; }
+  .push-rec-acts { width: 100%; justify-content: flex-start; }
+}
 .sess-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 10px; border-radius: 8px; background: var(--soft); font-size: 13px; margin-bottom: 10px; overflow-wrap: anywhere; }
 .sess-warn { margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; font-size: 12.5px; color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--card)); border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line)); overflow-wrap: anywhere; }
 .aform.sess-form { grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: stretch; }

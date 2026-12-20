@@ -366,6 +366,10 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
 .push-rec-title { font-weight: 600; color: var(--fg); margin-right: 6px; }
 .push-rec-reason { color: var(--muted); }
 .push-rec-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+@media (max-width: 640px) {
+  .push-rec-bar { padding: 9px 10px; gap: 8px 10px; }
+  .push-rec-acts { width: 100%; justify-content: flex-start; }
+}
 /* Colab 任务级 Drive 交付状态与本人 AI 优先取回入口（#1219） */
 a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .btn.pri { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }

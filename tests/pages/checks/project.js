@@ -2491,6 +2491,55 @@ function registerProjectPlanCols(ctx) {
   });
 }
 
+function registerProjectPushBanner1479(ctx) {
+  const {ok, t, clean, has, pgSrc, PJ, EVN, mkCtx, run, fire, ADMIN_ME, app} = ctx;
+  t("project", "#1479 本人项目页未配手机推送顶部轻引导条（24h 收起、跨 iframe _top、他人项目与离线静默）", () => {
+    const ttl = 86400000;
+    const ownerNoPush = {...ADMIN_ME, name: "amy", role: "user", role_name: "普通用户", admin: false, ops: false, own: [PJ.id], push_configured: false, push: {set: false}};
+    // 1. 独立打开本人项目页：显示引导条、../../#/me/push、今天先不提示 + 24h TTL
+    const C1 = mkCtx(pgSrc, PJ, {filename: "page.js", me: ownerNoPush});
+    C1.EVD = EVN; run(C1, "EV = EVD; render()");
+    const h1 = app(C1); clean(h1, "#1479 本人项目页推送引导");
+    has(h1, 'data-push-rec="project_push"');
+    has(h1, 'href="../../#/me/push"');
+    has(h1, `data-push-rec-ttl="${ttl}"`);
+    has(h1, ">今天先不提示</button>");
+    ok(!h1.includes('target="_top"'), "独立项目页无需 target=_top");
+    // 点击「今天先不提示」写入时间戳并立刻收起
+    const btn = {
+      dataset: {pushRecDismiss: "project_push", pushRecTtl: String(ttl)},
+      getAttribute: k => k === "data-push-rec-dismiss" ? "project_push" : k === "data-push-rec-ttl" ? String(ttl) : null,
+      closest: q => q === "[data-push-rec-dismiss]" ? btn : null,
+    };
+    fire(C1, "click", btn);
+    ok(!app(C1).includes('data-push-rec="project_push"'), "点击今天先不提示后项目页引导条应消失");
+    const tsSaved = Number(C1.localStorage.getItem("labmon_push_dismiss_project_push"));
+    ok(Number.isFinite(tsSaved) && tsSaved > 1e11, "项目页暂隐应存毫秒时间戳");
+    // 2. 嵌入 iframe 时跳回工作台链接带 target="_top"，防 iframe 嵌套工作台
+    const CE = mkCtx(pgSrc, PJ, {filename: "page.js", embed: true, me: ownerNoPush});
+    CE.EVD = EVN; run(CE, "EV = EVD; render()");
+    has(app(CE), 'target="_top"', "嵌入 iframe 的项目页跳转 #/me/push 应带 target=_top");
+    // 3. D.owner 大小写无关匹配
+    const COwn = mkCtx(pgSrc, {...PJ, owner: "AMY"}, {filename: "page.js", me: {...ownerNoPush, own: undefined}});
+    COwn.EVD = EVN; run(COwn, "EV = EVD; render()");
+    has(app(COwn), 'data-push-rec="project_push"', "D.owner 与 ME.name 大小写无关匹配应展示引导条");
+    // 4. 配好推送 / 他人项目 / D.owner 不匹配 / 管理员巡检无 owner 快照 / 令牌会话 / 离线静态页均静默
+    const cases = [
+      ["已配推送", PJ, {...ownerNoPush, push_configured: true, push: {set: true}}, "http:"],
+      ["他人项目", PJ, {...ownerNoPush, own: ["other-proj"]}, "http:"],
+      ["owner不匹配", {...PJ, owner: "bob"}, {...ownerNoPush, own: [PJ.id]}, "http:"],
+      ["管理员巡检无owner", PJ, {...ADMIN_ME, push_configured: false, push: {set: false}}, "http:"],
+      ["令牌会话", PJ, {...ownerNoPush, account: false}, "http:"],
+      ["离线静态页", PJ, null, "file:"],
+    ];
+    for (const [label, snap, me, protocol] of cases) {
+      const CX = mkCtx(pgSrc, snap, {filename: "page.js", me, protocol});
+      CX.EVD = EVN; run(CX, "EV = EVD; render()");
+      ok(!app(CX).includes('data-push-rec="project_push"'), `${label}不应展示项目页推送引导条`);
+    }
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -2513,4 +2562,5 @@ module.exports = function register(ctx) {
   registerProjectPoolGap875(ctx);
   registerProjectMultiGpuAndDepBtn(ctx);
   registerProjectBottleneck920(ctx);
+  registerProjectPushBanner1479(ctx);
 };
