@@ -13,6 +13,12 @@ BLOCK = "禁止直接 mv（含硬编码前缀/venv，建议只读保留或重建
 REVIEW = "人工确认后可归档/迁入公共区或成员目录"
 
 
+def _reserved_dirs(spec: dict) -> set[str]:
+    """成员绑定与历史扫描共用迁移前后的一级保留目录。"""
+    return {storage._dir_key(top) for home in [spec["worker_home"], *spec.get("worker_homes", [])]
+            if (top := disk.shared_top_dir(home, spec["root"], allow_nested=True))}
+
+
 def migration_preview(data: dict, owners: dict) -> dict:
     """保留已有域，只为明确的旧共享挂载生成新表。全程不改输入。"""
     issues: list[str] = []
@@ -55,16 +61,27 @@ def migration_preview(data: dict, owners: dict) -> dict:
 
     planned = []
     users: dict[str, set[str]] = {}
-    fleet = data.get("fleet") or {}
-    servers = fleet.get("servers") if isinstance(fleet, dict) else None
+    fleet = data["fleet"] if isinstance(data.get("fleet"), dict) else {}
+    servers = fleet["servers"] if isinstance(fleet.get("servers"), list) else []
+    active: dict[str, set[str]] = {}
+    host_domains: dict[str, list[str]] = {}
+
+    def remember(home: str | None, keys: list[str]) -> None:
+        if path := caps.norm_shared_home_path(home):
+            root = pure.matching_mount(path, [domains[k]["root"] for k in keys])
+            for k in keys:
+                if domains[k]["root"] == root:
+                    active.setdefault(k, set()).add(path)
+
     for h in hosts:
         name = str(h.get("id", "?"))
         changes = []
         try:
             target = h
             resolved = storage._resolve_host(h, current)
+            home = resolved.get("worker_home")
             if "storage" not in h:
-                cap = caps.host_caps(h, pool_map={}, fleet_servers=servers if isinstance(servers, list) else [])
+                cap = caps.host_caps(h, pool_map={}, fleet_servers=servers)
                 if cap.home[0] != "shared":
                     continue
                 mounts = [storage._directory(path, f"{name} 的 shared") for path in storage.mount_roots(h.get("shared"))]
@@ -94,6 +111,9 @@ def migration_preview(data: dict, owners: dict) -> dict:
                 target = {k: v for k, v in h.items() if k not in (*storage._DOMAIN_PATHS, "standalone")}
                 target.update(storage=key, read_storage=reads)
                 resolved = storage._resolve_host(target, domains)
+            keys = [resolved["storage_id"], *resolved["read_storage"]]
+            host_domains[name] = keys
+            remember(home, keys)
             planned.append(target)
             users.setdefault(target["storage"], set()).update(config.host_users(resolved))
             root = storage.public_root(resolved, home_kind="shared")
@@ -111,14 +131,27 @@ def migration_preview(data: dict, owners: dict) -> dict:
     except ValueError as exc:
         issues.append(str(exc))
 
+    # 常规池继承成员主机的目录，离线清单还可能带有已解析的池路径。
+    pools = data.get("pools")
+    if isinstance(pools, dict):
+        for pool in pools.values():
+            if isinstance(pool, dict) and isinstance(pool.get("hosts"), list):
+                for hid in pool["hosts"]:
+                    if isinstance(hid, str):
+                        remember(pool.get("worker_home"), host_domains.get(hid.strip(), []))
+    for server in servers or [{}]:
+        if isinstance(server, dict) and not server.get("standalone"):
+            remember(server.get("worker_home") or fleet.get("worker_home"), list(domains))
+
+    report_domains = {k: dict(root=d["root"], worker_home=d["worker_home"], worker_homes=sorted(active.get(k, set())))
+                      for k, d in domains.items()}
     snippets = []
     members = {}
-    for key, spec in domains.items():
+    for key, spec in report_domains.items():
         if key not in raw:
             snippets.append(f"[storage.{key}]\nroot = {config._toml_val(spec['root'])}")
-        home = disk.shared_top_dir(spec["worker_home"], spec["root"], allow_nested=True)
         try:
-            bound = storage._checked_members(owners, key, {home.casefold()} if home else set())
+            bound = storage._checked_members(owners, key, _reserved_dirs(spec))
             members[key] = {d: account for account, binding in bound.items() for d in binding.dirs}
             missing = users.get(key, set()).difference(bound)
             if missing:
@@ -128,7 +161,7 @@ def migration_preview(data: dict, owners: dict) -> dict:
         except ValueError as exc:
             issues.append(str(exc))
     return dict(diagnostics=issues, toml="\n\n".join(snippets), hosts=rows, members=members, history=None,
-                domains={k: {"root": d["root"], "worker_home": d["worker_home"]} for k, d in domains.items()})
+                domains=report_domains)
 
 
 def _risks(path: Path, pace: Pace) -> list[str]:
@@ -163,8 +196,8 @@ def scan_history(root: Path, report: dict, domain: str | None = None) -> list[di
         raise ValueError("请用 --domain 指定扫描目录对应的存储域")
     spec = domains.get(domain, {})
     members = report["members"].get(domain, {})
-    homes = [(spec["worker_home"], [spec["root"]])] if spec else []
-    public = disk.public_dirs_for(spec.get("root"), [], homes, [])
+    reserved = _reserved_dirs(spec) if spec else set()
+    public = disk.public_dirs_for(spec.get("root"), [], [], [])
     pace = Pace(SCAN_IOPS)
     result = []
 
@@ -179,6 +212,8 @@ def scan_history(root: Path, report: dict, domain: str | None = None) -> list[di
         return stat.S_ISDIR(st.st_mode) and not osutil.is_reparse_point(path, st)
 
     for top in sorted(root.iterdir()):
+        if storage._dir_key(top.name) in reserved:
+            continue
         if not directory(top):
             if top.is_symlink():
                 candidate(top, "根下链接")
