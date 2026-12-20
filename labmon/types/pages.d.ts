@@ -302,6 +302,9 @@ declare global {
   function setLangPref(pref: unknown): Language;
   function t(key: string, params?: Record<string, unknown>, opts?: {lang?: string}): string;
   function langToggleHtml(opts?: {variant?: "side" | "more" | "login"}): string;
+  function langPopClose(refocus?: boolean): void;
+  function langPopPlace(): void;
+  function langSyncBtns(): void;
   function announceLevelMeta(level: unknown): {key: AnnouncementLevel; label: string; cls: string; badgeCls: string; svg: string};
   function safeAnnounceLink(raw: unknown): {href: string; external: boolean} | null;
   function resolveAnnounceHref(lk: {href: string; external: boolean}, inProjectPage?: boolean): string;

@@ -980,7 +980,7 @@ function side(r, nm = navModel(r)) {
     g.items.map(item).join("") || `<div class="nav" style="cursor:default;color:var(--side-mut)"><span class="lbl">${g.empty}</span></div>`);
   const helpItem = {href: "#/help", ico: icon("help"), label: t("common.nav_help"), ab: t("common.nav_help"), on: r.drw?.k === "help", cls: "help-nav",
     full: t("common.nav_help")};
-  s += `<div class="sfoot">${langToggleHtml({variant: "side"})}<div class="account-row">${me ? item(me) : ""}${themeToggleBtn({variant: "side"})}</div>${item(helpItem)}</div>`;
+  s += `<div class="sfoot"><div class="account-row">${me ? item(me) : ""}<span class="account-acts">${langToggleHtml({variant: "side"})}${themeToggleBtn({variant: "side"})}</span></div>${item(helpItem)}</div>`;
   return s;
 }
 // 窄屏可编辑底栏（#448、#766、#1121）：管理员默认 4 主 + 更多（总览·项目·主机·算力池），普通用户默认 3 主 + 更多（总览·项目·算力池，无池回退主机；去掉共享盘与我的）；支持 1–4 项本地自定义（TABBAR_VER=2 存量旧布局一次性切回新默认）、项目浮层与长按编辑
@@ -1170,8 +1170,7 @@ function morePanel(r, nm = navModel(r)) {
   return `<div class="mhd"><b>${esc(t("common.nav_all"))}</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="edit">${esc(t("common.nav_edit_bar"))}</button><button class="ib" data-more aria-label="${esc(t("common.close"))}">${icon("x")}</button></div></div>`
     + quickBar
     + grp(t("common.core_grp_workbench"), restTop.map(row)) + secs.map(renderSec).join("")
-    + `<div class="account-row mcard">${me ? row(me) : ""}${themeToggleBtn({variant: "more"})}</div>`
-    + langToggleHtml({variant: "more"});
+    + `<div class="account-row mcard">${me ? row(me) : ""}<span class="account-acts">${langToggleHtml({variant: "more"})}${themeToggleBtn({variant: "more"})}</span></div>`;
 }
 document.body.classList.toggle("mini", ST.get("mini", false));
 

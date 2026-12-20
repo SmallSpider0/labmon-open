@@ -694,7 +694,7 @@ function accShow(k, where, name) {
     <div class="sm mut">${note}</div></div>${guidePanel}`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
-const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(info?.[s]?.[1] || "")}>${esc(info?.[s]?.[0] || s)}</span>`).join(" ");
+const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(scopeDisplayHelp(s, info?.[s]?.[1] || ""))}>${esc(scopeDisplayName(s, info?.[s]?.[0] || s))}</span>`).join(" ");
 const clientLabel = status => ({outdated: t("member.acct_cli_outdated"), below_minimum: t("member.acct_cli_below_min"), unknown: t("member.acct_cli_unknown"), inactive: t("member.acct_cli_inactive")})[status];
 function accClient(x) {
   if (!x.client_commit) return "";
@@ -1485,7 +1485,7 @@ function meCan(M, info) {
     : M.write ? t("member.acct_can_write", {fleet})
     : t("member.acct_can_read", {fleet});
   const ss = Object.keys(info).length ? Object.keys(info).filter(s => M.scopes.includes(s)) : M.scopes;
-  return t("member.acct_can_token", {items: ss.map(s => info[s]?.[1] || info[s]?.[0] || s).join(t("member.acct_sep_semi"))});
+  return t("member.acct_can_token", {items: ss.map(s => scopeDisplayHelp(s, info[s]?.[1] || "") || scopeDisplayName(s, info[s]?.[0] || s)).join(t("member.acct_sep_semi"))});
 }
 
 /* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>、#/ext/share/<id>）：
@@ -2747,7 +2747,7 @@ function accountCardStatus(u, roles, known = true) {
   const status = accStatus(u, true);
   const alert = status || (u.fleet_person_error ? `<span class="badge b-bad" ${tip(u.fleet_person_error)}>${esc(t("member.acct_card_bad_link"))}</span>`
     : lagging ? `<span class="badge b-warn">${esc(t("member.acct_card_lagging", {n: lagging}))}</span>` : "");
-  return `<div class="people-meta sm">${k}<span${u.name !== u.fleet_person ? ` ${tip(t("member.acct_card_acct_tip", {name: u.name}))}` : ""}>${esc(roles?.[u.role] || u.role)}</span>${alert}</div>`;
+  return `<div class="people-meta sm">${k}<span${u.name !== u.fleet_person ? ` ${tip(t("member.acct_card_acct_tip", {name: u.name}))}` : ""}>${esc(roleDisplayName(u.role, roles?.[u.role]))}</span>${alert}</div>`;
 }
 function directoryUsers() {
   if (LIVE && ME?.admin && ME.scopes.includes("admin")) {
@@ -2838,7 +2838,7 @@ function accountSections(u, L) {
     : (u.hosts?.length ? accountList(u.hosts) : esc(t(hasExtra ? "member.acct_sec_hosts_no_sep" : "member.acct_sec_hosts_none")))
       + (poolDisp.length ? `<span class="sm mut">${t("member.acct_sec_hosts_pools", {items: poolDisp.join(t("member.acct_sep_enum"))})}</span>` : "")
       + (u.member_hosts?.length ? `<span class="sm mut">${t("member.acct_sec_hosts_member", {items: accountList(u.member_hosts)})}</span>` : "");
-  const access = permissionRow(esc(t("member.acct_sec_row_role")), esc(L.roles[u.role] || u.role), role)
+  const access = permissionRow(esc(t("member.acct_sec_row_role")), esc(roleDisplayName(u.role, L.roles?.[u.role])), role)
     + (adm ? permissionRow(esc(t("member.acct_sec_row_pubops")), esc(t(u.public_ops ? "member.acct_sec_on" : "member.acct_sec_off")), publicops) : "")
     + permissionRow(esc(t("member.acct_sec_row_ssh")), esc(t(u.ssh_setup ? "member.acct_sec_ssh_yes" : "member.acct_sec_ssh_no")), sshSetup + sshSetupHint)
     + permissionRow(esc(t("member.acct_sec_row_push")), u.push ? `<span class="badge b-ok">${esc(t("member.acct_sec_push_on"))}</span>` : `<span class="badge b-mute">${esc(t("member.acct_sec_push_off"))}</span>`,

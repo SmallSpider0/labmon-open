@@ -2280,8 +2280,9 @@ function registerSvgAndFilterMenu(ctx) {
     const moreHtml = run(C, "morePanel(route())");
     has(moreHtml, 'data-theme-btn="more"', "窄屏「更多」面板底部应包含主题切换按钮");
     for (const html of [sideHtml, moreHtml]) {
-      ok(/class="account-row[^"]*"><a [^>]*href="#\/me"[^>]*>[\s\S]*?<\/a><button [^>]*data-theme-btn=/.test(html), "账号行内主题按钮应独立于账号链接");
-      ok(html.split('href="#/me"').length === 2 && html.split("data-theme-btn=").length === 2, "账号与主题入口各保留一个");
+      ok(/class="account-row[^"]*"><a [^>]*href="#\/me"[^>]*>[\s\S]*?<\/a><span class="account-acts"><button [^>]*data-lang-btn=[\s\S]*?<\/button><button [^>]*data-theme-btn=/.test(html), "账号行内语言与主题图标按钮应并排独立于账号链接");
+      ok(html.split('href="#/me"').length === 2 && html.split("data-lang-btn=").length === 2 && html.split("data-theme-btn=").length === 2, "账号、语言与主题入口各保留一个");
+      ok(!html.includes("lang-seg") && !html.includes("lang-row") && !html.includes("lang-mcard"), "侧栏与更多面板不应再渲染占行的三段语言条");
       has(html, 'title="外观：昼夜定时（浅色）">' + run(C, 'themeIcon("light")') + '</button>', "初次渲染应只显示太阳");
     }
     const P1 = mkCtx(pgSrc, PJ, {filename: "page.js", me: ADMIN_ME});

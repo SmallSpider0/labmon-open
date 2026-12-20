@@ -955,6 +955,21 @@ function _localizeHostTag(tag, h) {
 }
 const roleDisplayName = (role, fallback = "") => langResolved() !== "en" ? (fallback || (role === "admin" ? t("common.role_admin") : role === "user" ? t("common.role_user") : role || "")) : (role === "admin" ? t("common.role_admin") : role === "user" ? t("common.role_user") : (fallback === t("common.role_admin", undefined, {lang: "zh-CN"}) ? t("common.role_admin") : fallback === t("common.role_user", undefined, {lang: "zh-CN"}) ? t("common.role_user") : (fallback || role || "")));
 const entryDisplayName = (entry, fallback = "") => langResolved() !== "en" ? (fallback || (entry === "lan" ? t("common.entry_lan") : entry === "public" ? t("common.entry_public") : entry || "")) : (entry === "lan" ? t("common.entry_lan") : entry === "public" ? t("common.entry_public") : (fallback === t("common.entry_lan", undefined, {lang: "zh-CN"}) ? t("common.entry_lan") : fallback === t("common.entry_public", undefined, {lang: "zh-CN"}) ? t("common.entry_public") : (fallback || entry || "")));
+const scopeDisplayName = (scope, fallback = "") => {
+  const k = `common.scope_${scope}`;
+  const has = typeof scope === "string" && !!I18N?.["zh-CN"]?.common?.[`scope_${scope}`];
+  return langResolved() !== "en" ? (fallback || (has ? t(k) : scope || "")) : (has ? t(k) : (fallback || scope || ""));
+};
+const scopeDisplayHelp = (scope, fallback = "") => {
+  const k = `common.scope_${scope}_help`;
+  const has = typeof scope === "string" && !!I18N?.["zh-CN"]?.common?.[`scope_${scope}_help`];
+  return langResolved() !== "en" ? (fallback || (has ? t(k) : "")) : (has ? t(k) : (fallback || ""));
+};
+const actorDisplayName = by => {
+  const raw = typeof by === "string" ? by.trim() : "";
+  if (!raw || raw === t("common.dashboard", undefined, {lang: "zh-CN"})) return t("common.dashboard");
+  return raw;
+};
 function hostTagList(h, {max = 4, only = null, exclude = null} = {}) {
   if (!h || typeof h !== "object") return [];
   const raw = Array.isArray(h.tags) ? h.tags : _fallbackHostTags(h);
@@ -5267,6 +5282,8 @@ const LANG_NS_RE = /^[a-z][a-z0-9_]*$/;
 const LANG_GLOBE_SVG = '<svg class="ico lang-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>';
 /** @type {((pref: "auto" | "zh-CN" | "en", resolved: "zh-CN" | "en") => void) | null} */
 let LANG_ON_CHANGE = null;
+/** @type {{btn: HTMLElement, variant: "side" | "more" | "login"} | null} */
+let LANG_POP = null;
 let LANG_INITED = false;
 
 /**
@@ -5394,23 +5411,136 @@ function langToggleHtml(opts) {
   const variant = opts?.variant === "more" ? "more" : (opts?.variant === "login" ? "login" : "side");
   const pref = langPref();
   const eff = langResolved(pref);
-  const zhNative = I18N?.["zh-CN"]?.common?.lang_zh || "ZH";
-  const badge = eff === "en" ? "EN" : (I18N?.["zh-CN"]?.common?.lang_badge || "ZH");
-  const segItems = LANG_PREFS.map(id => {
-    const on = pref === id;
-    const text = id === "auto" ? t("common.lang_auto_short") : (id === "zh-CN" ? zhNative : "EN");
-    const full = id === "auto" ? t("common.lang_auto") : (id === "zh-CN" ? zhNative : "English");
-    const langAttr = id === "auto" ? "" : ` lang="${id}"`;
-    return `<button type="button" class="${on ? "on" : ""}" data-lang-set="${id}"${langAttr} aria-pressed="${on}" aria-label="${esc(full)}" title="${esc(full)}">${esc(text)}</button>`;
-  }).join("");
-  const seg = `<div class="seg lang-seg" role="group" aria-label="${esc(t("common.language"))}">${segItems}</div>`;
-  if (variant === "login") return `<div class="lang-login">${seg}</div>`;
-  if (variant === "more") {
-    return `<div class="mcard lang-mcard"><span class="lang-mcard-hd">${LANG_GLOBE_SVG}<span>${esc(t("common.language"))}</span></span>${seg}</div>`;
-  }
+  const open = LANG_POP?.variant === variant;
   const tipTxt = langDescText(pref, eff);
-  return `<div class="lang-row">${LANG_GLOBE_SVG}${seg}`
-    + `<button type="button" class="ib lang-mini-btn" data-lang-cycle aria-label="${esc(tipTxt)}" title="${esc(tipTxt)}">${esc(badge)}</button></div>`;
+  const cls = variant === "login" ? "lang-login-btn" : "ib";
+  return `<button type="button" class="${cls} lang-btn${open ? " on" : ""}" data-lang-btn="${variant}" aria-haspopup="menu" aria-expanded="${open}" aria-label="${esc(tipTxt)}" title="${esc(tipTxt)}">${LANG_GLOBE_SVG}</button>`;
+}
+
+/** 渲染极简语言切换菜单内容（3 项：自动 / 简体中文 / English）。 */
+function langPopHtml() {
+  const pref = langPref();
+  const zhNative = I18N?.["zh-CN"]?.common?.lang_menu_zh || "ZH";
+  return LANG_PREFS.map(id => {
+    const on = pref === id;
+    const label = id === "auto" ? t("common.lang_menu_auto") : (id === "zh-CN" ? zhNative : "English");
+    const langAttr = id === "auto" ? "" : ` lang="${id}"`;
+    return `<button type="button" class="lang-opt${on ? " on" : ""}" role="menuitemradio" aria-checked="${on}" data-lang-set="${id}"${langAttr}>`
+      + `<span class="lang-opt-lbl">${esc(label)}</span>`
+      + `<span class="lang-opt-ck" aria-hidden="true">${on ? "✓" : ""}</span>`
+      + `</button>`;
+  }).join("");
+}
+
+/** @returns {HTMLElement | null} */
+function langPopEl() {
+  let el = document.getElementById("lang-pop");
+  if (!el && document.body && typeof document.createElement === "function") {
+    el = document.createElement("div");
+    el.id = "lang-pop";
+    el.className = "lang-pop";
+    el.setAttribute("role", "menu");
+    el.setAttribute("aria-label", t("common.language"));
+    el.hidden = true;
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+/** 同步页面上所有语言触发按钮与已打开菜单的标题/勾选状态。 */
+function langSyncBtns() {
+  const pref = langPref();
+  const eff = langResolved(pref);
+  const label = langDescText(pref, eff);
+  try {
+    for (const btn of document.querySelectorAll?.("[data-lang-btn]") || []) {
+      const variant = btn.getAttribute("data-lang-btn") || "side";
+      const open = !!(LANG_POP && LANG_POP.variant === variant);
+      btn.setAttribute("aria-expanded", String(open));
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("title", label);
+      btn.classList?.toggle("on", open);
+    }
+  } catch (e) {}
+  const el = document.getElementById("lang-pop");
+  if (el && !el.hidden) el.setAttribute("aria-label", t("common.language"));
+}
+
+/** @param {boolean} [refocus] */
+function langPopClose(refocus = false) {
+  const prev = LANG_POP;
+  LANG_POP = null;
+  const el = document.getElementById("lang-pop");
+  if (el) { el.hidden = true; el.innerHTML = ""; }
+  try {
+    for (const btn of document.querySelectorAll?.("[data-lang-btn]") || []) {
+      btn.setAttribute("aria-expanded", "false");
+      btn.classList?.remove("on");
+    }
+  } catch (e) {}
+  if (refocus && prev?.btn) {
+    const target = prev.btn.isConnected !== false ? prev.btn
+      : /** @type {HTMLElement | null} */ (document.querySelector?.(`[data-lang-btn="${prev.variant}"]`) || null);
+    target?.focus?.();
+  }
+}
+
+function langPopPlace() {
+  if (!LANG_POP) return;
+  const el = document.getElementById("lang-pop");
+  if (!el || el.hidden) return langPopClose(false);
+  let btn = LANG_POP.btn;
+  if (!btn || btn.isConnected === false) {
+    const found = /** @type {HTMLElement | null} */ (document.querySelector?.(`[data-lang-btn="${LANG_POP.variant}"]`) || null);
+    if (!found) return langPopClose(false);
+    btn = LANG_POP.btn = found;
+  }
+  const vw = window.innerWidth || 1280;
+  const [bTop, bBot] = typeof visualViewBand === "function" ? visualViewBand() : [0, 0];
+  const vt = bBot > bTop ? bTop : 0, vb = bBot > bTop ? bBot : (window.innerHeight || 900);
+  const pad = 10;
+  const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {left: 100, right: 128, top: 800, bottom: 828};
+  const w = el.offsetWidth || 184;
+  const h = el.offsetHeight || 116;
+  el.style.right = "";
+  el.style.bottom = "";
+  let left, top;
+  if (LANG_POP.variant === "login") {
+    left = r.right - w;
+    top = r.bottom + 6;
+    if (top + h > vb - pad && r.top - h - 6 >= vt + pad) top = r.top - h - 6;
+  } else {
+    left = LANG_POP.variant === "side" ? r.left : r.right - w;
+    top = r.top - h - 6;
+    if (top < vt + pad && r.bottom + h + 6 <= vb - pad) top = r.bottom + 6;
+  }
+  left = Math.max(pad, Math.min(vw - w - pad, left));
+  top = Math.max(vt + pad, Math.min(vb - h - pad, top));
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+}
+
+/** @param {HTMLElement} btn */
+function langPopOpen(btn) {
+  const el = langPopEl();
+  if (!el || !btn) return;
+  const raw = btn.getAttribute("data-lang-btn");
+  const variant = raw === "more" ? "more" : (raw === "login" ? "login" : "side");
+  if (typeof hideTip === "function") hideTip();
+  if (typeof themePopClose === "function") themePopClose(false);
+  LANG_POP = {btn, variant};
+  el.setAttribute("aria-label", t("common.language"));
+  el.innerHTML = langPopHtml();
+  el.hidden = false;
+  langSyncBtns();
+  langPopPlace();
+}
+
+/** @param {HTMLElement} btn */
+function langPopToggle(btn) {
+  const variant = btn?.getAttribute?.("data-lang-btn") || "side";
+  if (LANG_POP && (LANG_POP.btn === btn || LANG_POP.variant === variant)) return langPopClose(false);
+  langPopOpen(btn);
 }
 
 /**
@@ -5426,6 +5556,7 @@ function setLangPref(pref) {
     ME.resolved_lang = eff;
   }
   langSyncDom();
+  langSyncBtns();
   if (LIVE && typeof ME !== "undefined" && ME && ME.via === "session") {
     const p = location.pathname || "";
     const m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);
@@ -5459,27 +5590,44 @@ function langInit() {
       ME.resolved_lang = eff;
     }
     langSyncDom();
+    langSyncBtns();
+    if (LANG_POP) {
+      const el = document.getElementById("lang-pop");
+      if (el && !el.hidden) { el.innerHTML = langPopHtml(); langPopPlace(); }
+    }
     if (typeof themeSyncUi === "function") themeSyncUi();
     LANG_ON_CHANGE?.(synced, eff);
   });
   document.addEventListener("click", e => {
     const target = /** @type {Element | null} */ (e.target);
+    const btn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-lang-btn]"));
+    if (btn) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      langPopToggle(btn);
+      return;
+    }
     const setBtn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-lang-set]"));
     if (setBtn) {
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation?.();
       setLangPref(setBtn.getAttribute("data-lang-set"));
+      langPopClose(false);
       return;
     }
-    const cycBtn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-lang-cycle]"));
-    if (cycBtn) {
+    if (LANG_POP && !target?.closest?.("#lang-pop")) langPopClose(false);
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && LANG_POP) {
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation?.();
-      setLangPref(langResolved() === "en" ? "zh-CN" : "en");
+      langPopClose(true);
     }
   });
+  window.addEventListener("resize", () => { if (LANG_POP) langPopPlace(); });
 }
 langInit();
 
@@ -5960,6 +6108,7 @@ function themePopOpen(btn) {
   if (!el || !btn) return;
   const variant = btn.getAttribute("data-theme-btn") || "bar";
   if (typeof hideTip === "function") hideTip();
+  if (typeof langPopClose === "function") langPopClose(false);
   THEME_POP = {btn, variant};
   el.innerHTML = themePopHtml();
   el.hidden = false;
