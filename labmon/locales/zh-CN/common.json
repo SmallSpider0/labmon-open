@@ -389,7 +389,7 @@
   "keep_return_total": "借来时对方空着，不预先留；对方回来用时，有这人 GPU 进程的卡、内存超过 {ram} GiB、CPU 超过 {cpu} 核就不放新任务",
   "keep_bump": "（被挤到后 ×{n}）",
   "borrow_orig_holder": "原使用人",
-  "borrow_cut": "{ts} 前跑得完的任务才放行（{why}），",
+  "borrow_cutoff_hint": "{ts} 前跑得完的任务才放行（{why}），",
   "borrow_no_cut": "没约定时间，",
   "borrow_back": "；{who} 用得比预留多（{list}），这部分不再放新任务",
   "borrow_tight": "；快撞上限（{tight}），正在跑的照常跑完，要停和 {who} 商量后点「现在停」",

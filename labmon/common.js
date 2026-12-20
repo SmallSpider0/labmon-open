@@ -865,7 +865,7 @@ const keepText = (k, short, ngpus = 1) => {
 // 借用现在怎样的一句话（看板的卡片、抽屉、主机页，项目页的顶栏与资源组都取它）。now：页面上的“现在”；ngpus：多卡时标清每卡预留与合计
 function borrowText(b, now, ngpus = 1) {
   const who = b.holder || t("common.borrow_orig_holder");
-  const cut = b.cutoff ? t("common.borrow_cut", {ts: tsNear(b.cutoff), why: b.why}) : t("common.borrow_no_cut");
+  const cut = b.cutoff ? t("common.borrow_cutoff_hint", {ts: tsNear(b.cutoff), why: b.why}) : t("common.borrow_no_cut");
   const sep = langResolved() === "en" ? "; " : "；";
   const listSep = langResolved() === "en" ? ", " : "、";
   const fg = (b.back?.length ? t("common.borrow_back", {who, list: b.back.slice(0, 2).join(sep)}) : "")

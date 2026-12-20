@@ -626,7 +626,7 @@ class ServeTest(LargeTest):
         self.assertEqual(pid, "out")                                       # 缺省取 out_dir 的目录名
         O.collect(self.srv.overview.proj_info())                            # 全局页：没有在用主机时只列项目
         home = urllib.request.urlopen(base + "/").read().decode()
-        self.assertIn("<title>labmon 工作台</title>", home)
+        self.assertIn("<title>labmon</title>", home)
         ov = json.loads(urllib.request.urlopen(base + "/overview.json").read())
         self.assertEqual([p["id"] for p in ov["projects"]], [pid])
         ln = ov["projects"][0]["lanes"]

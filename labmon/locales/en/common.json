@@ -389,7 +389,7 @@
   "keep_return_total": "Owner was idle on borrow so nothing is pre-reserved; when they return, admission pauses on GPUs with their processes or when RAM > {ram} GiB or CPU > {cpu} cores",
   "keep_bump": " (×{n} after preemption)",
   "borrow_orig_holder": "owner",
-  "borrow_cut": "Only jobs finishing before {ts} launch ({why}); ",
+  "borrow_cutoff_hint": "Only jobs finishing before {ts} launch ({why}); ",
   "borrow_no_cut": "No return time set; ",
   "borrow_back": "; {who} exceeds reservation ({list}), pausing new jobs there",
   "borrow_tight": "; near limit ({tight}). Running jobs finish normally; coordinate with {who} before clicking Stop now",
