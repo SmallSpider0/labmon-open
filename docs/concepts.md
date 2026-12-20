@@ -252,6 +252,7 @@
 | 240 | 主机维护、独立排空目标与 Windows 票据 | `hostmaint.schedule / begin / tick / step / cancel / finish / reset_breaker / view`、`config.maintenance_hosts`、`hostmaint.override_target`、`worker.common.maintenance_override`、`workerctl.override_each`、`winmaint`、`tools/win/labmon-win-maint.ps1`；页面 `hostMaintState` / `hostMaintBadge` / `hostMaintBanner`（common.js）、`canHostMaint` / `hostMaintNeed` / `hostMaintSec` / `hostMaintAct`（overview_js/fleet.js） |
 | 241 | PR 自动请审与进度监听 | `tools/codex_auto_review.py` 的 `is_review_request` / `is_codex_bot_login` / `parse_codex_review_state`、`tools/pr_watch.py` 的 `evaluate_pr` |
 | 242 | 按存储域绑定成员目录与账号代次 | `storage.resolve_member_dirs`、`storage.update_member_dirs`、`storage._checked_members`、`storage.member_owners`、`disk.member_dirs` / `set_member_dirs` / `settings`、`users.account_uid`、`users.residual_references` |
+| 245 | 语言偏好、双语词典和命名插值 | `i18n.normalize_pref` / `resolve_lang` / `language_fields` / `t` / `frontend_bundle`、`users.set_lang` / `me`、`api.set_me_lang`、`labmon/locales/glossary.toml` |
 
 ## 现有的兼容代码
 
@@ -555,3 +556,5 @@
 242. **按存储域绑定成员目录与账号代次**。由 `disk.member_dirs` 装配账号、配置和同盘快照，`storage.resolve_member_dirs` 区分新建首选与已确认访问集合。仅账号 UID 匹配的主目录和别名进入集合，旧代次占位并阻止回退。计量只按域补齐归属，不能反推授权。删号保留绑定，`users.residual_references` 经 `disk.member_references` 检查所有域。见[维护契约](deploy.md#成员目录绑定)。
 243. **多域磁盘与目录树**。`disk._default_domain` 将旧盘历史固定到原扫描域，`_scope` 隔离扫描索引、小时历史、告警与计量。旧盘继续读原文件，其余域用独立子目录，归属和提醒线写入 `owners.json` 的 `storage.<域>`。`users._domain_sources` 核当前主机与池权限，`users.storage_views` 裁剪，`disk.storage_tree` 唯一构树并识别正式资源。线上与离线预览共用 `api.disk_query_params` 和 `api.disk_query_result` 校验参数、筛选分页、展开子树和统计公共资源分类。worker 的 `scan_unit` 单遍保留最多 32 个增强子项，`WorkDisk._public_units` 最多回传 96 个资源单位。公共资源与成员直属外链共用 `_scan_links` 限时轮扫和 `_external_mounts` 按设备采样。`WorkDisk.scanner` 为成员外链单设预算和缓存，`summary` 只读索引，`_user_unit` 汇总 `storage.work.users`。成员 `b` 与外链 `ext_b` 分账，`ext_partial` 标记不完整，`external` 子项不进入祖先热盘合计。见[存储查询](api.md#存储查询)。
 244. **公共资源查询与待清理**。`worker.pure.public_refs` 从任务命令和声明提取资源相对路径，`disk.keep_public_refs` 只保留任务标识摘要、项目、时间与路径，`reference_hints` 按域和可见项目去重。`disk.mark_cleanup` 只在主节点改标记。查询、覆盖边界和权限见[存储查询](api.md#存储查询)。
+
+245. **语言偏好与词典**。显式偏好保存在 `users.json` 的账号字段 `lang`。页面和[账号接口](api.md#账号接口json都过防跨站检查)共用 `i18n.language_fields`。无请求头上下文时，`resolve_lang` 依次取 `LABMON_LANG`、`LC_ALL`、`LANG` 中首个非空值。词典按 `locales/<语言>/<命名空间>.json` 拆分，`t` 只替换 `{name}`，缺译文时依次回退另一语言和键名。`collect._read_pkg_js` 将 `frontend_bundle` 白名单内的词典填入 `common.js` 的 `I18N`。术语和禁用词由 `tests/test_i18n_ratchet.py` 校验，迁移后用 `python3.11 -m tests.test_i18n_ratchet --update` 下调页面中文行数上限。

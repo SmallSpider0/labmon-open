@@ -176,6 +176,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `POST /api/override/target-pause`、`/api/override/target-resume` | 内网管理员（`admin=True, lan=True`），写入前复核登录、主机管理权及主租约。普通用户 403，公网入口 404。 |
 | `POST /api/override/(drain\|undrain)` | 双路径鉴权（`own="drain"`）：常驻主机仅给具备 `admin` 作用域的管理员（个人主机另核 `users.need_host_manage` 严格仅放行机主本人）；在线临时 Agent 主机允许有该项目写权限的成员（含普通用户，凭 `project` 令牌或浏览器会话）排空/恢复接新，他人项目一律 403 |
 | `POST /api/borrow`、`/api/host/(return\|restore)` | `admin`，只给管理员；公网须开启账号许可；`/api/host/(return\|restore)` 对个人主机经 `users.need_host_manage` 严格仅放行机主本人 |
+| `POST /api/me/lang` | 本人浏览器会话（`account`），仅主服务可写，普通成员和管理员均可用 |
 | `POST /api/password`、`/api/tokens/add`、`POST /api/revoke`、`/api/push`、`/api/push/test`、`POST /api/account/avatar`、`DELETE /api/account/avatar` | 浏览器会话（`account`；头像写操作另过 `lease.need`，仅主服务可写） |
 | `GET /api/users`、`POST /api/users/…`（账号管理） | `admin`，只给管理员，只在内网入口；`POST /api/users/add` 接受可选布尔 `ssh_setup`（缺省 `false`），`POST /api/users/ssh-setup`（`{"name", "enabled"}`）切换「连服务器 SSH」开关并记入「配置改动」审计；`GET /api/users` 另透出看板双入口 `board: {"lan", "public", "public_exact", "has_ca"}`、各成员开关 `users[].ssh_setup` 与只读 `users[].has_lab_ssh`（复用 `users.accessible_ssh_hosts`，不暴露主机明细）、按 `queuectl.user_root_prefix_for` 展开的目录围栏摘要 `users[].root_prefixes` 与活跃池摘要 `pools`（供精简接入指引复用，绝不含设置码与私钥）；管理员从公网入口来时，人员页的「账号与权限」只说一句要从内网入口管理 |
 | 没登记的路径 | GET 按 `read`，POST、PUT 按 `admin` 且只给管理员（新写路由忘了登记时从严） |
@@ -400,6 +401,7 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 - **总览共享清单预计时段**（`/overview.json` 与 `/api/overview/occ.json`）共用 `occ`。算力池按清单去重后取最早的 120 个有效时段。新增项带 `pool_plan: true`、`st: "plan"`、秒级 `t0 < t1` 和原有 `p/n/lane/g`。积压推演机（精确 DES 与流体）对共享清单输出目标主机具体物理卡号 `gpus`（纯 CPU 为 `[]`），已知目标与有效卡号的直接写入 `occ[主机 id]`（纯 CPU 在目标主机用 `g: []`）。仅缺目标或卡号缺失/无效时兜底写入 `occ[pool.pools[i].host_id]`（默认池 `pool`，命名池 `pool:<id>`），无待领项则省略该键。池行的 `g: []` 表示未定位，所需卡数 `gpu_n` 为非负整数，未知时省略。池行仅管理员和池成员可见，非本人明细沿用下文占用脱敏规则。预计块不参与主机负载、留卡或项目页事件。
 - **快照、详情、记录与已登录页面（`/`、`/p/<id>/`、`/overview.json`、`/api/host/<id>/series.json`、`/api/pool/<id>/series.json`、`/api/overview/occ.json`、`/api/disk/detail.json`、`/p/<id>/snapshot.json`、`/p/<id>/events.json`、`/records.json`、`/fleet/<id>.json`、`/fleet/person/<name>.json`、`/api/hosts`）**：下发 `Cache-Control: private, no-cache` + 强 `ETag`（gzip 压缩版带 `-gzip` 后缀区分表示，严格符合 RFC 9110）+ `Vary: Accept-Encoding`；请求带匹配 `If-None-Match`（支持 `*`、多值逗号分隔与 `W/` 弱比较）时返回 `304 Not Modified`（0 字节响应体，保留安全头与会话续期 `Set-Cookie`）。`/overview.json`、四个总览按需接口、`/p/<id>/snapshot.json` 与 `/api/avatar/*` 在内存签名命中时直接 304 短路，跳过投影、读盘、序列化与哈希计算。前端轮询带 `If-None-Match` 收到 `304` 直接跳过 `JSON.parse` 与重绘，切后台时经 `visibilitychange` 暂停 15 秒轮询，切回前台立即补拉并恢复。其中 `/p/<id>/events.json` 支持可选查询参数 `?days=<1..30>`（默认 30，支持整数或浮点并钳位到 `[1, 30]`，非法值回退 30），`days <= 7` 时直接复用全局快照 `occ` 切片；`/records.json` 支持可选主视图 `view=key|alerts|ops|all`（无 `view` 且无 `cat` 时默认 `view=key` 排除高频常规 `wait` 噪音；带 `cat=` 时默认 `view=all` 向后兼容既有分类链接；显式 `view=all` 查全量原始记录不丢一行；非法值返回 400）、时间窗 `days=<(0,365]>` / `since=<>=0>`，响应含 `rows`、`more`、`view` 及带 `cats` 时的 `cats` / `views`；列表行、详情、各分类/视图 Facet 计数与 ETag 共用同一可见性函数 `users.visible`（含管理员对他人私有机的隐藏边界）并在写回缓存前完整复核记录与权限版本签名。
 - **原生 `gzip` 压缩与紧凑 JSON**：`serve.Handler._send` 对 `Accept-Encoding` 支持 `gzip`（尊重 `q=0`）、状态码 200、原始体 `>= 1024` 字节且 `Content-Type` 为文本/HTML/JS/CSS/JSON/SVG 的响应自动压缩（或直发预压缩缓冲）并附 `Content-Encoding: gzip` + `Vary: Accept-Encoding`；不对 `application/gzip` 等二进制流重复压缩。JSON 接口采用紧凑序列化。
+- **页面词典**随 `common.<hash>.js` 预压缩下发。登录页与 `file://` 单文件内联同一份 `I18N[语言][命名空间][键]`，目前包含 `common` 和 `auth`。词典变更会更新页面版本指纹，译文变化也会更新脚本文件名与 ETag。
 - **前端版本指纹与安全自动刷新**：服务端按全部前端静态资源与页面模板内容计算 12 位短哈希（`collect.ui_version()`，随 `collect.asset_sig()` 与静态资源/HTML 壳同一缓存同步更新，纯后端改动不变），在所有已登录响应（含 `304 Not Modified`）统一附带 `X-Labmon-UI-Version`（未登录请求不发送），并在 `/` 与 `/p/<id>/` 的 HTTP HTML 壳中写入 `<meta name="labmon-ui-version">` 锁定首屏基准。工作台、项目页与单机视图经 `common.js` 共享同一套逻辑：轮询发现响应头版本变化时，页面空闲（无打开弹窗/抽屉、焦点不在输入控件、无拖动、无待提交防抖写入与在途写请求）直接经带 `_ui` 缓存破坏参数的 `location.replace()` 绕缓存刷新（服务端对带 `_ui` 的 `/` 与 `/p/<id>/` 请求跳过 `304` 并下发 `Cache-Control: no-store`，加载后由 `uiReloadCleanUrl()` 静默清理地址栏中的 `_ui` 参数）；用户正在操作时不打断，顶部浮出温和提示条并在关闭弹窗、失焦或写入结束后自动刷新（若后续轮询回到当前版本则自动清除待刷新状态与提示条）；通过 `sessionStorage` 记录目标版本防止缓存异常引起刷新死循环，并在 `pageshow`（`event.persisted`）bfcache 恢复时通过轻量 `HEAD /api/me` 核对版本。
 - **敏感接口严格不缓存**：`/login`、`/api/login|setup|logout|password|tokens/add|users/*`、`/api/me`、`/api/admin/backup` 等敏感与写接口及非 200 响应一律保持 `Cache-Control: no-store`。
 
@@ -474,12 +476,19 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 ## 账号接口（JSON，都过防跨站检查）
 
+页面 `ME`、`GET /api/me` 和 `POST /api/me/lang` 共用两个语言字段。
+
+- `lang` 是账号偏好，取 `auto`、`zh-CN` 或 `en`。旧账号没有这个字段时按 `auto` 读取。
+- `resolved_lang` 是本次请求使用的语言，取 `zh-CN` 或 `en`。显式偏好优先。`auto` 按 `Accept-Language` 中的权重选择中文或英文，忽略零权重和无效项，同权按先后顺序。缺失或无匹配时用 `zh-CN`。例如请求头为 `en-US,zh;q=0.8` 时返回 `{"lang":"auto","resolved_lang":"en"}`。未登录时，`/login` 的 `D.resolved_lang` 也按请求头解析。
+- 登录或激活被锁定时回 `429`。设置码过期时，`400` 响应带 `setup_expired: true`。
+
 | 请求 | 回 |
 |---|---|
 | `POST /api/login {"name", "password"}` | 种会话 Cookie，`{"name", "msg"}`；若口令未过但精确匹配该账号真实未过期设置码（锁内复核未锁定且 `setup` 未变更），回 `409 {"error", "need_setup": true}`（已过期回 `400 {"error", "setup_expired": true}`），不计错、不消耗码、不回传原文 |
 | `POST /api/setup {"name", "code", "password"}` | 用设置码设口令并登录，同上 |
 | `POST /api/logout` | 删掉这个会话、清 Cookie |
-| `GET /api/me` | `{"name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "avatar_v"（本人自定义头像版本哈希，未设为 `null`）, "fleet_person"（本账号绑定的组内人员名）, "commit"（在跑的代码是哪个提交）, "started"（服务启动时刻）, "ephemeral_urls"（可选海外推模式边缘入口列表，未配置时为 `[]`，不含任何凭据）}`；`pool_info[].user_root` 给出当前账号的默认个人前缀（含管理员），无个人前缀为 `null`。普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含当前静音类别 `mute`、按角色过滤的可选类别元数据 `cats`、实验会话主动推送规则 `session` 与实时命中/节假日状态 `session_status`） |
+| `GET /api/me` | `{"lang", "resolved_lang", "name", "role", "role_name", "scopes", "via", "entry", "entry_name", "admin", "ops", "write", "account", "avatar_v"（本人自定义头像版本哈希，未设为 `null`）, "fleet_person"（本账号绑定的组内人员名）, "commit"（在跑的代码是哪个提交）, "started"（服务启动时刻）, "ephemeral_urls"（可选海外推模式边缘入口列表，未配置时为 `[]`，不含任何凭据）}`；`pool_info[].user_root` 给出当前账号的默认个人前缀（含管理员），无个人前缀为 `null`。普通用户另有 `own`（项目 id）、`hosts`（获准使用的主机 id）、`pools`（所属有主机共有池的入口列表，如 `["pool"]` 或 `["pool:a100"]`）与 `pool_member`（是否为算力池成员）；浏览器会话另有 `sessions`、`tokens`、`token_scopes`、`scope_info`、`push`（打码的推送摘要，含当前静音类别 `mute`、按角色过滤的可选类别元数据 `cats`、实验会话主动推送规则 `session` 与实时命中/节假日状态 `session_status`） |
+| `POST /api/me/lang {"lang":"en"}` | 只保存本人偏好，返回 `{"lang":"en","resolved_lang":"en"}`。传 `{"lang":"auto"}` 恢复跟随浏览器。缺字段、值不合法或多余字段回 400，未登录回 401，令牌回 403，备用节点回 409。 |
 | `POST /api/password {"old", "new"}` | 改口令：别的浏览器都要重新登录，这个不用；令牌不受影响 |
 | `POST /api/account/avatar {"data"}` | 上传或更新本人自定义头像（仅浏览器会话且过 `lease.need`）：`data` 为 Base64（可带 `data:...;base64,` 前缀，服务端忽略客户端 MIME）；纯标准库校验体积 ≤ `128 KiB`、魔数仅放行静态 PNG / JPEG / WebP、解析真实帧头强制 `1 <= w, h <= 512`（严拒 SVG/HTML/GIF/动图/截断图）；原子落盘到状态目录 `avatars/<sha256>.<ext>`（权限 `600`），返回 `{"avatar_v", "ext", "width", "height", "msg"}` |
 | `DELETE /api/account/avatar {}` | 清除本人自定义头像并恢复默认文字缩写（仅浏览器会话且过 `lease.need`）：同步删除磁盘文件并清空 `avatar_v`/`avatar_ext` |

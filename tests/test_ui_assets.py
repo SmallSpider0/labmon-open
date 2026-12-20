@@ -221,12 +221,7 @@ class PageVersionTest(MediumTest):
     def test_changed_sources_refresh_both_caches_and_header(self):
         root = fixtures.isolated(self, primary=True)
         tok = fixtures.make_token()
-        for src in C._asset_sources():
-            dest = root / src.relative_to(C.HERE)
-            dest.parent.mkdir(exist_ok=True)
-            shutil.copyfile(src, dest)
-        with mock.patch.object(C, "HERE", root.resolve()), mock.patch.object(C, "_ASSET_CACHE", None), \
-                mock.patch.object(C, "_INLINE_CACHE", {}):
+        with fixtures.page_assets(root):
             for src in ("overview.css", "page.css", "page.js"):
                 stem, ext = src.split(".")
                 tpl = stem + ".html"

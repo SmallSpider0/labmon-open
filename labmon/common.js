@@ -6,6 +6,8 @@
 /** @typedef {import("./types/api").AnnouncementItem} AnnouncementItem */
 /** @typedef {import("./types/api").AnnouncementLevel} AnnouncementLevel */
 /* 项目页（page.html）与看板（overview.html）共用：渲染时内联进页面（file:// 打开也能用）。 */
+/** @type {Record<string, Record<string, Record<string, string>>> | null} */
+const I18N = /*__PY:locales__*/null;
 // 经 labmon serve（http）打开时原地取新快照；file:// 打开时整页重载
 const LIVE = location.protocol.startsWith("http");
 let OFFLINE = null, BUSY = false;
@@ -5208,6 +5210,221 @@ document.addEventListener("keydown", e => {
   }
 }, true);
 
+/* ---------- 全站唯一中英双语运行时与语言切换控件（#1491，登录页、工作台、项目页共用） ---------- */
+const LANG_STORAGE_KEY = "labmon_lang";
+const LANG_STO = mkStore("", localStorage);
+/** @type {readonly ("auto" | "zh-CN" | "en")[]} */
+const LANG_PREFS = Object.freeze(["auto", "zh-CN", "en"]);
+const LANG_PLACEHOLDER_RE = /\{([a-zA-Z_][a-zA-Z_0-9]*)\}/g;
+const LANG_NS_RE = /^[a-z][a-z0-9_]*$/;
+const LANG_GLOBE_SVG = '<svg class="ico lang-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>';
+/** @type {((pref: "auto" | "zh-CN" | "en", resolved: "zh-CN" | "en") => void) | null} */
+let LANG_ON_CHANGE = null;
+let LANG_INITED = false;
+
+/**
+ * @param {unknown} raw
+ * @returns {"auto" | "zh-CN" | "en"}
+ */
+function langNormPref(raw) {
+  return raw === "zh-CN" || raw === "en" || raw === "auto" ? raw : "auto";
+}
+
+/** @returns {"zh-CN" | "en" | null} */
+function langSystemResolve() {
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  if (!nav) return null;
+  const list = [];
+  if (Array.isArray(nav.languages)) list.push(...nav.languages);
+  if (typeof nav.language === "string" && nav.language) list.push(nav.language);
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const low = item.trim().toLowerCase();
+    if (!low) continue;
+    if (low === "en" || low.startsWith("en-")) return "en";
+    if (low === "zh" || low.startsWith("zh-")) return "zh-CN";
+  }
+  return null;
+}
+
+/** @returns {"auto" | "zh-CN" | "en"} */
+function langPref() {
+  const me = typeof ME !== "undefined" ? ME : null;
+  if (me && typeof me === "object" && (me.lang === "auto" || me.lang === "zh-CN" || me.lang === "en")) {
+    return me.lang;
+  }
+  return langNormPref(LANG_STO.get(LANG_STORAGE_KEY, "auto"));
+}
+
+/**
+ * @param {unknown} [pref]
+ * @returns {"zh-CN" | "en"}
+ */
+function langResolved(pref) {
+  const p = pref === undefined ? langPref() : langNormPref(pref);
+  if (p === "zh-CN" || p === "en") return p;
+  const sys = langSystemResolve();
+  if (sys) return sys;
+  const me = typeof ME !== "undefined" ? ME : null;
+  if (me?.resolved_lang === "en" || me?.resolved_lang === "zh-CN") return me.resolved_lang;
+  const d = typeof D !== "undefined" ? D : null;
+  if (d?.resolved_lang === "en" || d?.resolved_lang === "zh-CN") return d.resolved_lang;
+  return "zh-CN";
+}
+
+/**
+ * @param {string} key
+ * @param {Record<string, unknown>} [params]
+ * @returns {string}
+ */
+function t(key, params) {
+  if (typeof key !== "string") return String(key ?? "");
+  const dot = key.indexOf(".");
+  if (dot <= 0 || dot >= key.length - 1) return key;
+  const ns = key.slice(0, dot);
+  const name = key.slice(dot + 1);
+  if (!LANG_NS_RE.test(ns) || !I18N) return key;
+  const cur = langResolved();
+  const order = cur === "en" ? ["en", "zh-CN"] : ["zh-CN", "en"];
+  for (const code of order) {
+    const val = I18N[code]?.[ns]?.[name];
+    if (typeof val === "string" && val) {
+      if (!params) return val;
+      return val.replace(LANG_PLACEHOLDER_RE, (m, k) => (
+        Object.prototype.hasOwnProperty.call(params, k) && params[k] !== undefined && params[k] !== null
+          ? String(params[k]) : m
+      ));
+    }
+  }
+  return key;
+}
+
+/** @returns {"zh-CN" | "en"} */
+function langSyncDom() {
+  const code = langResolved();
+  const root = document.documentElement;
+  if (root) {
+    root.lang = code;
+    root.setAttribute?.("lang", code);
+  }
+  return code;
+}
+
+/**
+ * @param {(pref: "auto" | "zh-CN" | "en", resolved: "zh-CN" | "en") => void} fn
+ */
+function langBind(fn) {
+  LANG_ON_CHANGE = typeof fn === "function" ? fn : null;
+}
+
+/**
+ * @param {"auto" | "zh-CN" | "en"} pref
+ * @param {"zh-CN" | "en"} eff
+ */
+function langDescText(pref, eff) {
+  const activeLbl = eff === "en" ? "EN" : (I18N?.["zh-CN"]?.common?.lang_zh || "ZH");
+  const modeLbl = pref === "auto" ? t("common.lang_auto") : activeLbl;
+  if (pref === "auto") return t("common.lang_effective", {mode: modeLbl, active: activeLbl});
+  return t("common.lang_current", {mode: modeLbl});
+}
+
+/**
+ * @param {{variant?: "side" | "more" | "login"}} [opts]
+ * @returns {string}
+ */
+function langToggleHtml(opts) {
+  const variant = opts?.variant === "more" ? "more" : (opts?.variant === "login" ? "login" : "side");
+  const pref = langPref();
+  const eff = langResolved(pref);
+  const zhNative = I18N?.["zh-CN"]?.common?.lang_zh || "ZH";
+  const badge = eff === "en" ? "EN" : (I18N?.["zh-CN"]?.common?.lang_badge || "ZH");
+  const segItems = LANG_PREFS.map(id => {
+    const on = pref === id;
+    const text = id === "auto" ? t("common.lang_auto_short") : (id === "zh-CN" ? zhNative : "EN");
+    const full = id === "auto" ? t("common.lang_auto") : (id === "zh-CN" ? zhNative : "English");
+    const langAttr = id === "auto" ? "" : ` lang="${id}"`;
+    return `<button type="button" class="${on ? "on" : ""}" data-lang-set="${id}"${langAttr} aria-pressed="${on}" aria-label="${esc(full)}" title="${esc(full)}">${esc(text)}</button>`;
+  }).join("");
+  const seg = `<div class="seg lang-seg" role="group" aria-label="${esc(t("common.language"))}">${segItems}</div>`;
+  if (variant === "login") return `<div class="lang-login">${seg}</div>`;
+  if (variant === "more") {
+    return `<div class="mcard lang-mcard"><span class="lang-mcard-hd">${LANG_GLOBE_SVG}<span>${esc(t("common.language"))}</span></span>${seg}</div>`;
+  }
+  const tipTxt = langDescText(pref, eff);
+  return `<div class="lang-row">${LANG_GLOBE_SVG}${seg}`
+    + `<button type="button" class="ib lang-mini-btn" data-lang-cycle aria-label="${esc(tipTxt)}" title="${esc(tipTxt)}">${esc(badge)}</button></div>`;
+}
+
+/**
+ * @param {unknown} pref
+ * @returns {"zh-CN" | "en"}
+ */
+function setLangPref(pref) {
+  const next = langNormPref(pref);
+  LANG_STO.set(LANG_STORAGE_KEY, next);
+  const eff = langResolved(next);
+  if (typeof ME !== "undefined" && ME && typeof ME === "object") {
+    ME.lang = next;
+    ME.resolved_lang = eff;
+  }
+  langSyncDom();
+  if (LIVE && typeof ME !== "undefined" && ME && ME.via === "session") {
+    const p = location.pathname || "";
+    const m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);
+    const url = (m ? "../../" : "") + "api/me/lang";
+    postJSON(url, {lang: next}).then(async r => {
+      if (!r?.ok) return;
+      const body = await r.json().catch(() => null);
+      if (langPref() === next && (body?.resolved_lang === "zh-CN" || body?.resolved_lang === "en") && ME) {
+        ME.resolved_lang = body.resolved_lang;
+      }
+    }).catch(() => {});
+  }
+  if (typeof themeSyncUi === "function") themeSyncUi();
+  LANG_ON_CHANGE?.(next, eff);
+  return eff;
+}
+
+function langInit() {
+  if (LANG_INITED) return;
+  LANG_INITED = true;
+  if (LIVE && typeof ME !== "undefined" && ME && (ME.lang === "auto" || ME.lang === "zh-CN" || ME.lang === "en")) {
+    if (LANG_STO.get(LANG_STORAGE_KEY, null) !== ME.lang) LANG_STO.set(LANG_STORAGE_KEY, ME.lang);
+  }
+  langSyncDom();
+  window.addEventListener("storage", e => {
+    if (!e || (e.key !== null && e.key !== LANG_STORAGE_KEY)) return;
+    const synced = langNormPref(LANG_STO.get(LANG_STORAGE_KEY, "auto"));
+    const eff = langResolved(synced);
+    if (typeof ME !== "undefined" && ME && typeof ME === "object") {
+      ME.lang = synced;
+      ME.resolved_lang = eff;
+    }
+    langSyncDom();
+    if (typeof themeSyncUi === "function") themeSyncUi();
+    LANG_ON_CHANGE?.(synced, eff);
+  });
+  document.addEventListener("click", e => {
+    const target = /** @type {Element | null} */ (e.target);
+    const setBtn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-lang-set]"));
+    if (setBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      setLangPref(setBtn.getAttribute("data-lang-set"));
+      return;
+    }
+    const cycBtn = /** @type {HTMLElement | null} */ (target?.closest?.("[data-lang-cycle]"));
+    if (cycBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      setLangPref(langResolved() === "en" ? "zh-CN" : "en");
+    }
+  });
+}
+langInit();
+
 /* ---------- 全站唯一浅深主题控制器与切换浮层（#1293，工作台、项目页、登录页共用） ---------- */
 const THEME_STORAGE_KEY = "labmon_theme";
 const THEME_STO = mkStore("", localStorage);
@@ -5335,7 +5552,12 @@ const themeFmtHour = h => `${pad(themeNormHour(h, 0))}:00`;
 
 /** @param {string} mode */
 function themeModeInfo(mode) {
-  return THEME_MODES.find(x => x.id === mode) || THEME_MODES[0];
+  const base = THEME_MODES.find(x => x.id === mode) || THEME_MODES[0];
+  const key = base.id === "system" ? "common.lang_auto"
+    : base.id === "schedule" ? "common.theme_schedule"
+    : base.id === "light" ? "common.theme_light"
+    : "common.theme_dark";
+  return {...base, label: t(key)};
 }
 
 /** @param {string} mode */
@@ -5349,8 +5571,9 @@ function themeIcon(mode) {
  * @param {"dark" | "light"} eff
  */
 function themeDescText(mode, eff) {
-  const suffix = mode === eff ? "" : `（${themeModeInfo(eff).label}）`;
-  return `外观：${themeModeInfo(mode).label}${suffix}`;
+  const modeLbl = themeModeInfo(mode).label;
+  if (mode === eff) return t("common.theme_current", {mode: modeLbl});
+  return t("common.theme_effective", {mode: modeLbl, active: themeModeInfo(eff).label});
 }
 
 function themeState() {

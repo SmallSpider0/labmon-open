@@ -36,6 +36,7 @@ from . import disk as DK
 from . import ephemeral as EP
 from . import failures as F
 from . import fleetops as FO
+from . import i18n
 from . import lan as L
 from . import lease as LS
 from . import link as LK
@@ -4666,7 +4667,9 @@ def _read_pkg_js(rel: str) -> str:
     if not p.is_relative_to(HERE) or not p.is_file():
         raise FileNotFoundError(f"找不到内联脚本：{rel}")
     consts = _py_consts()
-    return _PY_SLOT.sub(lambda m: consts[m.group(1)], p.read_text(encoding="utf-8"))
+    if rel == "common.js":
+        consts["locales"] = json.dumps(i18n.frontend_bundle(HERE / "locales"), ensure_ascii=False, separators=(",", ":"))
+    return _PY_SLOT.sub(lambda m: _script_json(consts[m.group(1)]), p.read_text(encoding="utf-8"))
 
 
 def _inline_js(html: str) -> str:
@@ -4677,7 +4680,8 @@ def _inline_js(html: str) -> str:
 def _asset_sources() -> list[Path]:
     """版本指纹、静态资源与两种页面缓存共用的运行期源文件。"""
     pages = [(HERE / tpl).with_suffix(ext) for tpl in _PAGE_TEMPLATES for ext in (".html", ".css")]
-    return [*pages, HERE / "login.html", HERE / "common.js", HERE / "page.js", *sorted((HERE / "overview_js").glob("*.js"))]
+    locales = [p for lang in i18n.SUPPORTED_LANGS for p in sorted((HERE / "locales" / lang).glob("*.json"))]
+    return [*pages, *locales, HERE / "login.html", HERE / "common.js", HERE / "page.js", *sorted((HERE / "overview_js").glob("*.js"))]
 
 
 def _page_css(tpl: str) -> str:
@@ -4854,9 +4858,14 @@ def _page_shell(tpl: str, asset_prefix: str | None) -> str:
     return _inline_template(tpl)
 
 
+def _script_json(raw_json: str) -> str:
+    """脚本内的 JSON 不能提前结束标签。"""
+    return raw_json.replace("<", "\\u003c")
+
+
 def fill_raw(html: str, slot: str, raw_json: str) -> str:
     """把页面里的 /*__<slot>__*/null 换成已序列化的 JSON 字符串（第一处，仅做 < -> \\u003c 安全转义，#524）。"""
-    return html.replace(f"/*__{slot}__*/null", raw_json.replace("<", "\\u003c"), 1)
+    return html.replace(f"/*__{slot}__*/null", _script_json(raw_json), 1)
 
 
 def fill(html: str, slot: str, data: Any, *, compact: bool = False) -> str:

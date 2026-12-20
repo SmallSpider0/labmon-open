@@ -112,12 +112,12 @@ body.mini .nsec .ico, body.mini .nsec .ct { display: none; }
 body.mini .nsec:hover { background: none; }
 body.mini .nsec.fold + .grp { display: block; }
 body.mini .zsep { display: none; }
-body.mini .nav { flex-direction: column; justify-content: center; gap: 1px; height: auto; min-height: 40px; margin: 2px 10px; padding: 6px 0; position: relative; }
+body.mini .nav { flex-direction: column; justify-content: center; gap: 1px; height: auto; min-height: 40px; margin: 2px 4px; padding: 6px 0; position: relative; }
 body.mini .nav .ico { width: 20px; height: 20px; }
-body.mini .nav .ab { display: block; font-size: 10.5px; line-height: 1.2; max-width: 40px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-body.mini .nav .ct.bad { position: absolute; top: 2px; right: 0; font-size: 10px; padding: 0 4px; }
-body.mini .nav .nav-dot { position: absolute; top: 4px; right: 6px; margin-left: 0; width: 7px; height: 7px; }
-body.mini .sfoot .nav { width: 40px; }
+body.mini .nav .ab { display: block; font-size: 10px; line-height: 1.2; max-width: 52px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body.mini .nav .ct.bad { position: absolute; top: 2px; right: 4px; font-size: 10px; padding: 0 4px; }
+body.mini .nav .nav-dot { position: absolute; top: 4px; right: 12px; margin-left: 0; width: 7px; height: 7px; }
+body.mini .sfoot .nav { width: 52px; }
 #main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow-y: auto; scrollbar-gutter: stable; }
 .bar-top { position: sticky; top: 0; z-index: 3; background: var(--card); border-bottom: 1px solid var(--line);
            padding: calc(10px + env(safe-area-inset-top)) 20px 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -3142,10 +3142,7 @@ body.more-open { overflow: hidden; }
   .dkp .dk-pub-dirs { flex-basis: 100%; margin-top: 0; min-width: 0; }
   .dkp td.dkb { grid-column: 1 / -1; min-width: 0; }
   .dkp td[colspan] { grid-column: 1 / -1; }
-  .dkp td:nth-child(3)::before, .dkp td:nth-child(6)::before, .dkp td:nth-child(9)::before { display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
-  .dkp td:nth-child(3)::before { content: "24 小时"; }
-  .dkp td:nth-child(6)::before { content: "90 天没改"; }
-  .dkp td:nth-child(9)::before { content: "统计于"; }
+  .dkp td[data-label]::before { content: attr(data-label); display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
   /* 统一顶部指标摘要条窄屏 2 列卡片网格（#775）：与 Colab KPI 网格保持一致视觉规格 */
   .fsum.usum { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 8px; margin-bottom: 9px; }
   .fsum.usum .fs { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); white-space: normal; overflow-wrap: anywhere; min-width: 0; font-size: 12px; line-height: 1.35; }
@@ -3712,6 +3709,22 @@ body.more-open { overflow: hidden; }
 .account-row > a { flex: 1; min-width: 0; }
 .account-row .mt b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-row.mcard { margin-top: 12px; min-height: 54px; }
+.lang-row { display: flex; align-items: center; gap: 8px; margin: 2px 10px 4px; padding: 2px 2px 4px; }
+.lang-row .lang-ico { width: 15px; height: 15px; color: var(--side-mut); flex: none; }
+.lang-row .lang-seg { margin-left: 0; flex: 1; min-width: 0; border-color: var(--side-line); background: color-mix(in srgb, var(--side-on) 45%, transparent); padding: 2px; gap: 1px; }
+.lang-row .lang-seg button { flex: 1; min-width: 0; padding: 2px 4px; border-radius: 5px; font-size: 11px; color: var(--side-mut); }
+.lang-row .lang-seg button:hover:not(.on) { color: var(--side-fg); }
+.lang-row .lang-seg button.on { background: var(--side-on); color: #fff; font-weight: 600; }
+.lang-row .lang-mini-btn { display: none; width: 40px; height: 28px; color: var(--side-mut); font-size: 11px; font-weight: 600; border-radius: 6px; }
+.lang-row .lang-mini-btn:hover { color: var(--side-fg); background: var(--side-on); }
+body.mini .sfoot .lang-row { justify-content: center; margin: 2px 0; padding: 0; gap: 0; }
+body.mini .sfoot .lang-row .lang-ico, body.mini .sfoot .lang-row .lang-seg { display: none; }
+body.mini .sfoot .lang-row .lang-mini-btn { display: inline-flex; align-items: center; justify-content: center; }
+.lang-mcard { margin-top: 8px; padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.lang-mcard-hd { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--fg); min-width: 0; }
+.lang-mcard-hd .lang-ico { width: 16px; height: 16px; color: var(--muted); flex: none; }
+.lang-mcard .lang-seg { margin-left: 0; flex: none; padding: 2px; gap: 1px; }
+.lang-mcard .lang-seg button { min-height: 28px; padding: 2px 9px; font-size: 12px; border-radius: 5px; }
 body.mini .sfoot .account-row { flex-direction: column; padding-right: 0; gap: 2px; }
 body.mini .sfoot .account-row > a { flex: none; }
 .theme-btn.on { color: var(--accent); background: var(--soft); }

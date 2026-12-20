@@ -2189,5 +2189,74 @@ class HostMaintenancePageTest(LargeTest):
                 _store.close_all()
 
 
+    def test_i18n_login_english_and_lang_switch(self):
+        """#1491：登录页按浏览器英文自动渲染且无残留中文，切换语言保留已填账号与设置码，未登录不请求 /api/me/lang。"""
+        lg = C.render_page("login.html", {"empty": True, "entry": "lan", "entry_name": "内网入口", "next": "", "pw_min": 8, "lock_min": 15, "fails": 5})
+        js = (
+            "const fs=require('fs'),{mkCtx,run,fire}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const calls=[],d={empty:false,entry:'lan',entry_name:'内网入口',next:'',pw_min:8,lock_min:15,fails:5};\n"
+            "const L=mkCtx(m[1],d,{filename:'login.js',path:'/login',hash:'',fetch:(u,o)=>{calls.push([u,o]);return Promise.resolve({ok:false,status:429,json:()=>Promise.resolve({error:'locked'})});}});\n"
+            "L.navigator.language='en-US';L.navigator.languages=['en-US','en'];run(L,'langSyncDom();render();');\n"
+            "const han=/[\\u4e00-\\u9fff]/,enHtml=L.document.getElementById('app').innerHTML;\n"
+            "const enStripped=enHtml.replace(/data-lang-set=\"zh-CN\"[^>]*>[^<]*<\\/button>/g,'').replace(/aria-label=\"中文\"|title=\"中文\"/g,'');\n"
+            "const eEmpty=mkCtx(m[1],{...d,empty:true},{filename:'login.js',path:'/login',hash:''});\n"
+            "eEmpty.navigator.language='en-US';run(eEmpty,'langSyncDom();render();');\n"
+            "const empHtml=eEmpty.document.getElementById('app').innerHTML.replace(/data-lang-set=\"zh-CN\"[^>]*>[^<]*<\\/button>/g,'').replace(/aria-label=\"中文\"|title=\"中文\"/g,'');\n"
+            "L.document.getElementById('name').value='amy';L.document.getElementById('pw').value='secret123';\n"
+            "fire(L,'submit',{closest:()=>null});\n"
+            "(async()=>{await new Promise(r=>setImmediate(r));const lockMsg=L.document.getElementById('msg').textContent;\n"
+            "run(L,'setLangPref(\"zh-CN\")');const zhLang=L.document.documentElement.lang,zhName=L.document.getElementById('name').value,zhHtml=L.document.getElementById('app').innerHTML;\n"
+            "run(L,'setLangPref(\"auto\")');const autoLang=L.document.documentElement.lang,stoAuto=L.localStorage.getItem('labmon_lang');\n"
+            "console.log(JSON.stringify({docEn:enHtml.includes('Sign in')&&enHtml.includes('Use setup code')&&!han.test(enStripped),\n"
+            "  emptyEn:empHtml.includes('No accounts yet')&&!han.test(empHtml),lockEn:lockMsg==='Too many attempts. Try again later.',\n"
+            "  zhSwitch:zhLang==='zh-CN'&&zhName==='amy'&&zhHtml.includes('账号登录'),autoBack:autoLang==='en'&&stoAuto==='\"auto\"',\n"
+            "  noLangPost:!calls.some(c=>String(c[0]).includes('api/me/lang')),noSelect:!enHtml.includes('<select')}));})();\n"
+        )
+        p = self._run_maint_node(js, {"html": lg})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"login i18n 断言失败 {k}: {res}")
+
+    def test_i18n_overview_shell_and_dkp_data_label(self):
+        """#1491：工作台按 navigator.language 与 setLangPref 切换导航/底栏/主题提示并同步 api/me/lang，.dkp 输出 data-label。"""
+        ov = C.render_page("overview.html", S.overview())
+        js = (
+            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const posts=[],O=mkCtx(m[1],inp.data,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,push_configured:false,lang:'auto',resolved_lang:'zh-CN'},\n"
+            "  fetch:(u,o)=>{posts.push([u,o?.body]);return Promise.resolve({ok:true,status:200,json:()=>Promise.resolve({lang:'en',resolved_lang:'en'})});}});\n"
+            "O.navigator.language='en-US';O.navigator.languages=['en-US'];run(O,'setLangPref(\"auto\")');\n"
+            "const sideEn=O.document.getElementById('side').innerHTML,tabEn=O.document.getElementById('tabbar').innerHTML,topEn=O.document.getElementById('top').innerHTML;\n"
+            "O.document.body.classList.add('mini');const sideMiniEn=run(O,'side(route())');O.document.body.classList.remove('mini');\n"
+            "const dkpEn=run(O,'diskWideTableHtml(D.disk,diskActiveDomainId(D.disk))');\n"
+            "run(O,'setLangPref(\"zh-CN\")');const sideZh=O.document.getElementById('side').innerHTML,langZh=O.document.documentElement.lang;\n"
+            "run(O,'setLangPref(\"en\")');const sideEn2=O.document.getElementById('side').innerHTML,langEn=O.document.documentElement.lang;\n"
+            "const moreEn=run(O,'morePanel(route())');\n"
+            "run(O,'MORE_EDIT=true;');const moreEditEn=run(O,'morePanel(route())');run(O,'MORE_EDIT=false;');\n"
+            "const off=mkCtx(m[1],inp.data,{filename:'overview.js',path:'/',protocol:'file:',me:null,fetch:()=>{throw new Error('offline fetch');}});\n"
+            "run(off,'setLangPref(\"en\")');\n"
+            "console.log(JSON.stringify({\n"
+            "  enNav:sideEn.includes('Overview')&&sideEn.includes('GPU Pool')&&sideEn.includes('Storage')&&tabEn.includes('More')&&topEn.includes('Overview'),\n"
+            "  enPolish:sideEn.includes('GPU scheduler')&&sideEn.includes('>People<')&&sideEn.includes('>Notices<')&&sideEn.includes('aria-label=\"Collapse sidebar\"')\n"
+            "    &&sideEn.includes('aria-label=\"My account:')&&sideEn.includes('Push alerts not set up')&&!sideEn.includes('People and accounts')&&!sideEn.includes('Announcements'),\n"
+            "  enMini:sideMiniEn.includes('aria-label=\"Expand sidebar\"')&&sideMiniEn.includes('>Me<')&&sideMiniEn.includes('>New<')&&!sideMiniEn.includes('>我<'),\n"
+            "  enMoreShell:moreEn.includes('<b>All</b>')&&moreEn.includes('>Edit bar</button>')&&moreEn.includes('aria-label=\"Close\"')&&moreEditEn.includes('<b>Edit bar</b>'),\n"
+            "  enControls:sideEn.includes('data-lang-set=\"en\"')&&sideEn.includes('data-lang-cycle')&&moreEn.includes('data-lang-set=\"en\"')&&!sideEn.includes('<select')&&!moreEn.includes('<select'),\n"
+            "  enThemeTip:sideEn.includes('Appearance:'),\n"
+            "  zhBack:langZh==='zh-CN'&&sideZh.includes('算力池')&&sideZh.includes('外观：'),\n"
+            "  enPersisted:langEn==='en'&&sideEn2.includes('GPU Pool')&&O.localStorage.getItem('labmon_lang')==='\"en\"'&&posts.some(p=>p[0]==='api/me/lang'&&p[1]==='{\"lang\":\"en\"}'),\n"
+            "  dkpLabels:dkpEn.includes('data-label=\"24h\"')&&dkpEn.includes('data-label=\"Idle 90d\"')&&dkpEn.includes('data-label=\"Scanned\"'),\n"
+            "  offOk:off.document.documentElement.lang==='en'}));\n"
+        )
+        p = self._run_maint_node(js, {"html": ov, "data": S.overview()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"overview i18n 断言失败 {k}: {res}")
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        self.assertIn(".dkp td[data-label]::before { content: attr(data-label);", css)
+
 if __name__ == "__main__":
     unittest.main()

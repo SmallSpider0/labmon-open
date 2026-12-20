@@ -6,6 +6,7 @@
   "include": [
     "labmon/caps.py",
     "labmon/users.py",
+    "labmon/i18n.py",
     "labmon/worker/pure.py",
     "labmon/worker/forecast.py",
     "labmon/worker/sched.py",
