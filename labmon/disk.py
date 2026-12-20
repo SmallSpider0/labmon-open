@@ -245,6 +245,13 @@ def default_public_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None 
     """共享盘默认归入「公共」的一级目录名集合（唯一实现）：
     包含 PUBLIC_RES_DIRS（envs/datasets/weights）、DEFAULT_WORKER_HOME_DIR（labmon），
     以及当前配置共享盘主机与算力池直接位于共享盘根下一级的 worker_home 目录名。"""
+    roots, wh_items, pool_whs = _shared_roots_and_worker_homes(root, hosts, domain_id=domain_id)
+    return public_dirs_for(root, roots, wh_items, pool_whs)
+
+
+def public_dirs_for(root: str | None, roots: list[str], wh_items: list[tuple[str, list[str]]],
+                    pool_whs: list[str]) -> tuple[str, ...]:
+    """由已知挂载和工作目录生成公共目录，离线预检无需加载本机配置。"""
     dirs: list[str] = [*PUBLIC_RES_DIRS, DEFAULT_WORKER_HOME_DIR]
     seen_low = {d.lower() for d in dirs}
 
@@ -254,7 +261,6 @@ def default_public_dirs(root: str | None = None, hosts: list[DB.JsonRow] | None 
             dirs.append(seg)
 
     fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
-    roots, wh_items, pool_whs = _shared_roots_and_worker_homes(root, hosts, domain_id=domain_id)
     for wh, h_roots in wh_items:
         match_roots = [fixed_root] if fixed_root else (h_roots or roots)
         for r in match_roots:
