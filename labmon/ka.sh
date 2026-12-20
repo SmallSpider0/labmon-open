@@ -3,7 +3,7 @@
 #   ka.sh running [<gpu>...]   有则逐行打印保活进程组号退出 0，无则 1
 #   ka.sh status  [<gpu>...]   逐行打印“卡号 进程组号”（未限单卡记 *）退出 0，无则 1
 #   ka.sh stop    [<gpu>...]   终止全部或指定卡保活并确认退出：0 停净，1 仍在，2 锁/参数错误
-#   ka.sh start   [<gpu>...]   按卡拉起并确认起来（无参默认卡 0）：0 成功，1 超时，2 锁/参数错误
+#   ka.sh start   [<gpu>...]   按卡拉起并确认起来（无参默认卡 0）：0 成功，1 超时，2 锁/参数/配置错误
 #   非法动作或卡号退出 2，失败原因写日志与标准错误。
 set -uo pipefail
 _ENV=${KA_ENV:-"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ka.env"}; [[ -f "$_ENV" ]] && source "$_ENV"
@@ -214,6 +214,13 @@ case "$action" in
       [[ -z "$(printf '%s\n' "$cur" | filter_procs "$idx" "$star" | pgids_from)" ]] && to_start+=("$idx")
     done
     [ "${#to_start[@]}" -eq 0 ] && exit 0
+    [ -d "$AGRI_KA_DIR" ] || fail RESTORE_FAILED "保活目录不存在：${AGRI_KA_DIR}；调用者 ${KA_CALLER:-?}" 2
+    [ -f "$FULL" ] || fail RESTORE_FAILED "保活脚本不存在：${FULL}；调用者 ${KA_CALLER:-?}" 2
+    ( cd "$AGRI_KA_DIR" && case "$AGRI_KA_PY" in
+        */*) [ -f "$AGRI_KA_PY" ] && [ -x "$AGRI_KA_PY" ] ;;
+        *) command -v "$AGRI_KA_PY" >/dev/null 2>&1 ;;
+      esac
+    ) || fail RESTORE_FAILED "保活解释器不可执行：${AGRI_KA_PY}；调用者 ${KA_CALLER:-?}" 2
     mkdir -p "$PID_DIR" 2>/dev/null || true
     for idx in "${to_start[@]}"; do
       ( exec 8>&- 9>&- </dev/null >/dev/null 2>&1

@@ -156,7 +156,7 @@ GPU 长时间没在用（没跑实验也没开保活）的服务器会被平台�
   worker 的 `ka_owned` 与它同一条规则（两份：worker 不 import 本包；`tests/test_ka.py` 对同一组起法核对两边结论一致）。
 - **怎么起**：`start [gpu...]` 支持不带参（向后兼容默认拉起卡 0）或带一个或多个卡索引（支持空格或逗号分隔，如 `start 0 1 2 3` / `start 1,2`），在同一把锁内只拉起缺失的卡（每卡各自导出 `CUDA_VISIBLE_DEVICES=<idx>` 与 `LABMON_KA_GPU=<idx>`，`cd AGRI_KA_DIR` 后 `setsid nohup <AGRI_KA_PY> <完整路径>`）并统一轮询至全部起稳，按卡把进程组号写入容器本地 `/tmp/agri-ka-<AGRI_ROOT 的 cksum>/gpu-<idx>.pid`。命令行里照旧带着脚本名：组里有人 `pkill -f train_keep_alive.py` 照样匹配，被这样停掉就是没了，worker 与守护按“没在跑”照常处理，不告警。
 - **退出码**（契约）：`status [gpu...]` 0 在跑（每行 `<gpu|*> <pgid>`）、1 没有、2 参数非法；`running [gpu...]` 0 在跑（每行一个进程组号，可按卡过滤）、1 没有、2 参数非法；`stop [gpu...]` 0 停了或本来就没有（不带参全停、带卡号仅停目标卡）、1 发完 TERM（等 30 秒）与 KILL 还在、2 拿不到锁（60 秒）或参数非法；
-  `start [gpu...]` 0 起来了或本来在跑、1 20 秒内没见到目标卡保活进程、2 拿不到锁或参数非法；不认识的动作 2。失败时原因记进事件日志，同时写到标准错误（`ka.sh: STOP_FAILED 进程组 … 仍在` 这样一行）。
+  `start [gpu...]` 0 起来了或本来在跑、1 20 秒内没见到目标卡保活进程、2 拿不到锁、参数非法或待启动时目录不存在、脚本缺失、解释器不可执行。不认识的动作退出 2。停启失败原因写入事件日志和标准错误。worker 拉起失败时在 `worker.log` 记录退出码和标准错误末个非空行（最多 200 字）。
 - **锁与事件日志**：锁是 `/tmp/agri-ka-<AGRI_ROOT 的 cksum>.lock`，事件日志是 `AGRI_ROOT/keepalive/events.log`（时间 事件 详情；无参保持 `RESTORED 进程组 G 出生 B；调用者 X`，带卡号写 `RESTORED 进程组 G 出生 B；卡 I；调用者 X`，`STOPPED`、`STOP_FAILED`、`RESTORE_FAILED` 同理）。
   位置与共享盘上原来那份相同：两份同时在用时彼此互斥、写同一份日志；进程组发现仍以每次 `ps` 现找为准（本地按卡 PID 文件仅作辅助记录），谁起的保活两份都认得、停得掉，换用时不必停保活。
 

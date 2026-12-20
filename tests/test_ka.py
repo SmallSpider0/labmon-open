@@ -40,6 +40,70 @@ while True:
 """
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash")
+class KaPreflightTest(LargeTest):
+    REQUIRES = frozenset({"bash", "posix"})
+
+    def test_start_checks_paths_before_waiting(self):
+        """模拟已拿锁且没有保活，配置错误应在启动等待前写明路径和调用者。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            script = d / "keep.py"
+            script.touch()
+            script.chmod(0o600)
+            config = d / "ka.env"
+            config.write_text('flock() { return 0; }\nps() { return 0; }\n')
+            checksum = subprocess.check_output(["cksum"], input=tmp.encode()).split()[0].decode()
+            lock = Path(f"/tmp/agri-ka-{checksum}.lock")
+            lock.touch(exist_ok=False)
+            self.addCleanup(lock.unlink, missing_ok=True)
+            for directory, name, reason, path in (
+                (d / "missing", script.name, "保活目录不存在", d / "missing"),
+                (d, "missing.py", "保活脚本不存在", d / "missing.py"),
+                (d, script.name, "保活解释器不可执行", script),
+            ):
+                with self.subTest(reason=reason):
+                    env = dict(os.environ, KA_ENV=str(config), KA_CALLER="test", KA_START_S="30",
+                               AGRI_ROOT=tmp, AGRI_KA_DIR=str(directory), AGRI_KA_SCRIPT=name, AGRI_KA_PY=str(script))
+                    r = subprocess.run(["bash", str(KA), "start"], env=env, timeout=5, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    expected = f"RESTORE_FAILED {reason}：{path}；调用者 test"
+                    self.assertIn(expected, r.stderr)
+                    self.assertIn(expected, (d / "keepalive" / "events.log").read_text())
+
+    def test_start_resolves_python_from_keepalive_directory(self):
+        """从外层目录调用，假解释器立即退出，预检通过后应走到启动超时。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            caller = Path(tmp)
+            directory = caller / "kad"
+            python = directory / "venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("#!/bin/sh\nexit 1\n")
+            python.chmod(0o700)
+            (caller / "demo-ka-python").symlink_to(python)
+            (directory / "keep.py").touch()
+            config = caller / "ka.env"
+            config.write_text('flock() { return 0; }\nps() { return 0; }\n')
+            checksum = subprocess.check_output(["cksum"], input=tmp.encode()).split()[0].decode()
+            lock = Path(f"/tmp/agri-ka-{checksum}.lock")
+            lock.touch(exist_ok=False)
+            self.addCleanup(lock.unlink, missing_ok=True)
+            pid_dir = Path(f"/tmp/agri-ka-{checksum}")
+            pid_dir.mkdir()
+            self.addCleanup(pid_dir.rmdir)
+            for interpreter, code, reason in (
+                ("./venv/bin/python", 1, "启动后 0 s 内未见进程"),
+                (str(python.parent), 2, f"保活解释器不可执行：{python.parent}"),
+                ("demo-ka-python", 2, "保活解释器不可执行：demo-ka-python"),
+            ):
+                with self.subTest(interpreter=interpreter):
+                    env = dict(os.environ, KA_ENV=str(config), KA_CALLER="test", KA_START_S="0",
+                               AGRI_ROOT=tmp, AGRI_KA_DIR=str(directory), AGRI_KA_SCRIPT="keep.py", AGRI_KA_PY=interpreter)
+                    r = subprocess.run(["bash", str(KA), "start"], cwd=caller, env=env, timeout=5, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, code, r.stderr)
+                    self.assertIn(f"RESTORE_FAILED {reason}；调用者 test", r.stderr)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "ka.sh 读 /proc/<pid>/cwd、用 flock 与 setsid：只在 Linux 上跑")
 class KaTest(LargeTest):
     REQUIRES = frozenset({"bash", "posix"})
@@ -156,7 +220,11 @@ class KaTest(LargeTest):
         self.assertIn("train_keep_alive.py", args)
         born = Path(f"/proc/{g[0]}/stat").read_text().rsplit(")", 1)[1].split()[19]
         self.assertIn(f"RESTORED 进程组 {g[0]} 出生 {born}；调用者 test", (self.d / "root" / "keepalive" / "events.log").read_text())
+        # 已在跑时即使解释器配置失效，判重也应直接成功。
+        with (self.d / "ka.env").open("a") as config:
+            config.write('AGRI_KA_PY="missing-python-demo"\n')
         self.assertEqual(self.ka("start").returncode, 0)
+        self.assertEqual(self.ka("start", "0").returncode, 0)
         self.assertEqual(self.ka("running").stdout.split(), g)
         subprocess.run(["pkill", "-f", str(self.d / "kad" / "train_keep_alive.py")])
         self.assertTrue(self.gone(int(g[0])))

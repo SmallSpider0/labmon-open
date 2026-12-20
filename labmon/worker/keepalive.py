@@ -6,11 +6,19 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 
 from . import common as _C
 from . import measure as _M
 from . import pure as _P
 from .pure import script_arg
+
+
+def _ka_error_suffix(stderr):
+    """停启失败时只附标准错误的最后一个非空行。"""
+    tail = ((stderr or "").strip().splitlines() or [""])[-1][:200]
+    return "：" + tail if tail else ""
+
 
 def ka_log_time(ts):
     """ka.sh 日志行开头的时刻（date -Iseconds，带时区）换成 epoch 秒；不带时区的按本机时区；认不出为 None（复用 worker.pure.parse_iso_time）。"""
@@ -563,17 +571,25 @@ class KeepaliveMixin:
         return {int(v["g"]) for v in self.ka_mine_by.values() if isinstance(v, dict) and v.get("g")}
 
     def ka(self, action, gpus=None):
-        """调用 ka.sh（可选传物理卡序号列表）；stop 另收 stderr，start 不收以免子进程继承管道。"""
+        """调用 ka.sh（可选传物理卡序号列表）。"""
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env.update(KA_CALLER="labmon-worker:" + self.host, KA_ENV=_C.KA_ENV)
         cmd = ["bash", _C.KA_SH, action] + ([str(int(i)) for i in sorted({int(x) for x in gpus})] if gpus is not None else [])
+        if action == "start":
+            # 旧脚本的后台进程可能同时继承标准输出和错误，避免等管道关闭。
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                result = subprocess.run(cmd, env=env, stdout=out, stderr=err, text=True)
+                out.seek(0)
+                err.seek(0)
+                result.stdout = out.read().decode("utf-8", "replace")
+                result.stderr = err.read().decode("utf-8", "replace")
+                return result
         return subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE if action == "stop" else subprocess.DEVNULL, text=True)
 
     def ka_stop(self, gpus=None):
         """ka.sh stop [gpu...]：停了返 None，否则返报错末行。"""
         r = self.ka("stop", gpus=gpus)
-        tail = ((r.stderr or "").strip().splitlines() or [""])[-1][:200]
-        return None if r.returncode == 0 else "ka.sh stop 退出码 %d%s" % (r.returncode, "：" + tail if tail else "")
+        return None if r.returncode == 0 else "ka.sh stop 退出码 %d%s" % (r.returncode, _ka_error_suffix(r.stderr))
 
     def ka_note(self, why, gpus=None, all_stop=False):
         """逐卡记录停保活结果（#102/#889）：连着满 KA_STUCK_S 且 >=2 次标为停不了并记 ka_stuck 事件。"""
@@ -989,8 +1005,11 @@ class KeepaliveMixin:
                     if self.ka_idle_by[c] >= 2:
                         ready.append(c)
             if ready:
-                rc = self.ka("start", None if (single and ready == [0]) else ready).returncode
-                self.wlog(("拉起 GPU 保活" if single else "拉起 GPU 保活（卡 %s）" % ",".join(map(str, ready))) + ("" if rc == 0 else "失败（退出码 %d）" % rc))
+                result = self.ka("start", None if (single and ready == [0]) else ready)
+                msg = "拉起 GPU 保活" if single else "拉起 GPU 保活（卡 %s）" % ",".join(map(str, ready))
+                if result.returncode:
+                    msg += "失败（退出码 %d）%s" % (result.returncode, _ka_error_suffix(result.stderr))
+                self.wlog(msg)
                 self.ka_mark(ready)
                 self._ka_clear_idle(ready)
 

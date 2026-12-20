@@ -171,6 +171,31 @@ class PerGpuKeepaliveTest(LargeTest):
             return {}
         return {int(ln.split()[0]): int(ln.split()[1]) for ln in p.read_text().splitlines() if ln.strip()}
 
+    def test_start_failure_logs_last_stderr_line(self):
+        """批量拉起失败只记最后一条非空原因，最多 200 字，无原因时仅记退出码。"""
+        reason = "ka.sh: RESTORE_FAILED 保活脚本不存在：/demo/keep.py"
+        for tail in (reason, "错" * 201, ""):
+            with self.subTest(tail=tail):
+                w = self._mk_worker()
+                error = f"echo 前文 >&2\necho '{tail}' >&2\necho '  ' >&2\n" if tail else ""
+                self.ka_sh.write_text('[ "$1" = start ] || exit 1\n' + error + 'exit 2\n')
+                for _ in range(2):
+                    w.ka_checked = 0.0
+                    w.keepalive(set())
+                expected = "拉起 GPU 保活（卡 0,1,2,3）失败（退出码 2）" + ("：" + tail[:200] if tail else "")
+                log = Path(w.p.log).read_text()
+                self.assertTrue(log.splitlines()[-1].endswith(expected), log)
+                self.assertNotIn("前文", log)
+
+    def test_start_does_not_wait_for_inherited_stderr(self):
+        """后台进程继承标准输出和错误，脚本退出后 worker 应立即拿到结果。"""
+        w = self._mk_worker()
+        self.ka_sh.write_text("sleep 4 &\necho 输出\necho 失败原因 >&2\nexit 2\n")
+        started = time.monotonic()
+        result = w.ka("start")
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "输出\n", "失败原因\n"))
+
     def test_four_cards_all_idle_starts_all_in_one_call_and_protects_all_pgids(self):
         """4 卡全空连空 2 轮后一次性批量拉起全部 4 张卡保活，全部保活 PGID 受信号保护。"""
         w = self._mk_worker("h4", ncards=4)
