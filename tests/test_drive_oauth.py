@@ -707,7 +707,9 @@ class PurePythonDriveOpsTest(MediumTest):
         self.assertIn("--ckpt-remote", known_flags["push-ckpt"])
         self.assertNotIn("--dst-remote", known_flags["push-ckpt"])
         pat = re.compile(r"labmon colab (?:(drive-login|drive-status|drive-setup|drive-cleanup)|drive (push-ckpt|push-out|ls|push|fetch|pull))\b([^\n`\"']*)")
-        for rel in ("labmon/overview_js/account.js", "labmon/overview_js/colab.js", "README.md", "docs/api.md", "docs/workbench.md", "skills/lab-experiments/colab.md"):
+        for rel in ("labmon/overview_js/account.js", "labmon/overview_js/colab.js", "README.md", "README.en.md",
+                    "docs/onboarding.md", "docs/onboarding.en.md", "docs/api.md", "docs/workbench.md",
+                    "skills/lab-experiments/SKILL.md", "skills/lab-experiments/colab.md"):
             text = (fixtures.ROOT / rel).read_text(encoding="utf-8")
             for m in pat.finditer(text):
                 sub = m.group(1) or m.group(2)

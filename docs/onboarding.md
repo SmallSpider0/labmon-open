@@ -1,5 +1,7 @@
 # 新组员接入与 AI 一键上手指南
 
+[English](onboarding.en.md)
+
 本指南面向首次使用 labmon 的组员（本机无需克隆 labmon 仓库）以及负责开号发包的管理员。文中的地址、主机名与账号名均为示例。
 
 ## 1. 新组员要从管理员拿到什么
@@ -19,7 +21,7 @@
    - 登录后在首页 4 步上手卡点「复制给 AI 开始上手」，或进入「我的 → 账号与安装」点「复制给 AI 的上手指令」，粘贴给 AI 编码助手（Claude Code、Codex、Antigravity 等）。
    - AI 会按当前操作系统装好 `labmon` 与配套 skill，停下来提示你本人在终端运行 `labmon login` 登录（命令行会自己建令牌，不用去「令牌」页新建）。
    - **AI 交互式安全配置连服务器 SSH（仅当管理员开启「连服务器 SSH」且账号下有实验室 SSH 主机时自动附带）**：AI 会先查推荐别名或本机现有 SSH 配置是否已能免密连通（若已有可用别名/连接方式则直接沿用并跳过私钥配置）；未配置时只向你询问管理员私下发来的固定 SSH 私钥文件在本机的保存路径（**红线：绝不生成新密钥，严禁粘贴私钥内容，也严禁让 AI 读取或打印私钥文件内容**），保留已有私钥原路径（绝不移动 `~/.ssh/` 下已有密钥，仅下载/临时目录中的专用固定私钥才移入 `~/.ssh/`），按当前操作系统设权（macOS/Linux 用 `chmod 700/600`；原生 Windows PowerShell 用 `icacls` 去继承且仅本人只读）、写入 `~/.ssh/config`（macOS/Linux 开启 `ControlMaster` 复用；原生 Windows 严禁写 `ControlMaster`/`ControlPath`/`ControlPersist`），最后跑 `ssh <别名> "echo ok"` 验通（若服务器续租换容器报 HostKey 变更，顺手用 `ssh-keygen -R` 清理旧指纹）。若管理员设为「不要（已配好）」，提示词会省略配 SSH 步骤，直接沿用本机已配好的 SSH 连接。
-   - 一篇论文 / 一个研究课题对应一个项目。AI 按 [lab-experiments Skill](../skills/lab-experiments/SKILL.md#首次使用与接入项目) 先查已有项目，同课题后续实验直接加到原项目。
+   - 一篇论文 / 一个研究课题对应一个项目。AI 按 [lab-experiments Skill](../skills/lab-experiments/SKILL.md#first-time-setup-and-project-onboarding) 先查已有项目，同课题后续实验直接加到原项目。
 3. **不用 AI 时手动安装与配 SSH**：在「我的 → 账号与安装」选操作系统，复制一键安装命令到终端运行（配置了双入口时会自动补齐 `--public-url` / `-PublicUrl`；内网自签 HTTPS 时先点击前置的「下载内网 CA 证书（ca.crt）」按钮，再运行下方已带 `--ca-file` / `-CaFile` 的现成命令；仅当管理员开启「连服务器 SSH」且账号下有实验室 SSH 主机时，可展开「手动配置 SSH 命令（不用 AI 时展开）」一键复制对应平台的固定私钥设权与 `~/.ssh/config` 命令；没有 GitHub 的环境展开「无 GitHub / 离线环境备用」，macOS / Linux 用离线脚本 `labmon-install.sh`，Windows 用本地 `powershell -ExecutionPolicy Bypass -File .\install.ps1 ...`）；装完运行 `labmon login`，后续新装 AI 客户端（含 Cursor）运行 `labmon skill sync`。
 4. **配置手机推送（可选）**：进入「我的 → 推送」，点击「设置推送」：
    - **Bark（iOS）**：在 App Store 下载 Bark App，打开后只填推送地址域名后的那段设备 key（不要填整条链接）；可选填 16 / 24 / 32 位 AES 加密密钥（需与 App「推送加密」一致）。

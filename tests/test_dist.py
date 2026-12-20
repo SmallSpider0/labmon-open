@@ -134,6 +134,8 @@ class ClientDistTest(LargeTest):
         (repo / "docs/api.md").write_text("# 接口\n", encoding="utf-8")
         (repo / "docs/intro.html").write_text("<p>页面</p>", encoding="utf-8")
         (repo / "docs/sub/deep.md").write_text("# 子目录\n", encoding="utf-8")
+        (repo / "README.en.md").write_text("# Guide", encoding="utf-8")
+        (repo / "docs/onboarding.en.md").write_text("# Setup", encoding="utf-8")
         (repo / "README.md").write_text("# labmon\n", encoding="utf-8")
         (repo / "examples").mkdir()
         (repo / "examples/monitor.toml").write_text('title = "例子"\n', encoding="utf-8")
@@ -260,6 +262,7 @@ class ClientDistTest(LargeTest):
             # #57：skill 与它链接到的文档照仓库的相对位置放进包目录（../../docs/… 打得开），别的 skill、网页、子目录不带
             names = set(z.namelist())
             self.assertLessEqual({"labmon/skills/lab-experiments/SKILL.md", "labmon/docs/api.md", "labmon/README.md",
+                                  "labmon/README.en.md", "labmon/docs/onboarding.en.md",
                                   "labmon/examples/monitor.toml", "labmon/worker/__init__.py", "labmon/worker/pure.py", "labmon/worker/core.py",
                                   "labmon/colab_pool/__init__.py",
                                   "labmon/overview.css", "labmon/page.css", "labmon/page.js", "labmon/types/api.d.ts",
@@ -1359,7 +1362,6 @@ raise SystemExit(main(["host", "list"]))
         )
         self.assertEqual(win_probe.returncode, 0)
         self._check_win_launchers()
-        self._check_win_skill_copy()
         self._check_win_config()
 
     def _check_win_launchers(self):
@@ -1406,59 +1408,6 @@ raise SystemExit(main(["host", "list"]))
                 dist._install_win_entry(locked_dir, fake_exe)
         self.assertFalse((locked_dir / "labmon.cmd").exists(), "旧 exe 仍在时不应写入被遮蔽的 labmon.cmd")
         self.assertEqual(dist.resolve_fixed(locked_dir / "labmon.exe"), old_exe.resolve())
-
-    def _check_win_skill_copy(self):
-        # 未检测到任何 AI 客户端时，skill_status_lines 列出 ~/.cursor 并提醒 labmon skill sync
-        empty_home = self.root / "empty_ai_home"
-        empty_home.mkdir()
-        with patch.object(Path, "home", return_value=empty_home), patch.dict(os.environ, {"XDG_DATA_HOME": str(empty_home / "data")}):
-            empty_lines = "\n".join(dist.skill_status_lines())
-        self.assertIn("~/.cursor", empty_lines)
-        self.assertIn("labmon skill sync", empty_lines)
-        # Windows 无软链权限回退复制：托管副本随版本自动更新、保留相对文档引用、不覆盖非托管固定入口，且漂移时 skill_status 报 stale_copy
-        win_home = self.root / "win_home"
-        (win_home / ".claude").mkdir(parents=True)
-        pkg1 = self.root / "pkg_v1"
-        pkg2 = self.root / "pkg_v2"
-        for pkg, tag in ((pkg1, "v1"), (pkg2, "v2")):
-            (pkg / "skills/lab-experiments").mkdir(parents=True)
-            (pkg / "docs").mkdir(parents=True)
-            (pkg / "README.md").write_text(f"# README {tag}\n", encoding="utf-8")
-            (pkg / "docs/api.md").write_text(f"# API {tag}\n", encoding="utf-8")
-            (pkg / "skills/lab-experiments/SKILL.md").write_text(
-                f"# {tag}\n参见 [接口](../../docs/api.md) 与 [总览](../../README.md)\n", encoding="utf-8"
-            )
-        v1 = pkg1 / "skills/lab-experiments"
-        v2 = pkg2 / "skills/lab-experiments"
-        with (patch.object(dist, "_is_win", return_value=True),
-              patch.object(Path, "home", return_value=win_home),
-              patch.dict(os.environ, {"XDG_DATA_HOME": str(win_home / "data")}),
-              patch.object(Path, "symlink_to", side_effect=OSError("no symlink privilege"))):
-            # 非托管固定入口在未传 force 时绝不被覆盖
-            fixed_dir = win_home / "data/labmon/skills/lab-experiments"
-            fixed_dir.mkdir(parents=True)
-            (fixed_dir / "custom.txt").write_text("user-owned", encoding="utf-8")
-            warn_notes = dist._link_skill(v1)
-            self.assertTrue(any("已被占用" in n for n in warn_notes))
-            self.assertTrue((fixed_dir / "custom.txt").is_file())
-            shutil.rmtree(fixed_dir)
-            # 正常安装与自动更新
-            dist._link_skill(v1)
-            client_skill = win_home / ".claude/skills/lab-experiments"
-            self.assertIn("_refs/docs/api.md", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
-            self.assertTrue((client_skill / "_refs/docs/api.md").is_file())
-            self.assertTrue((client_skill / "_refs/README.md").is_file())
-            self.assertTrue(dist.skill_status()["ok"])
-            # 更新为 v2：无需 force 自动同步刷新固定入口与客户端托管副本
-            dist._link_skill(v2)
-            self.assertIn("# v2", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
-            self.assertIn("# API v2", (client_skill / "_refs/docs/api.md").read_text(encoding="utf-8"))
-            self.assertTrue(dist.skill_status()["ok"])
-            # 若客户端副本停留在旧版本，skill_status 报告 stale_copy
-            (client_skill / dist.MANAGED_SKILL_MARK).write_text("outdated-sig\n", encoding="utf-8")
-            st_drift = dist.skill_status()
-            self.assertFalse(st_drift["ok"])
-            self.assertEqual(st_drift["entries"][0]["status"], "stale_copy")
 
     def _check_win_config(self):
         # 模拟 Windows 无 os.fchmod：write_atomic(..., mode=0o600) 与 upsert_client_toml 正常写入
@@ -1656,6 +1605,89 @@ raise SystemExit(main(["host", "list"]))
             fb_hint = dist.skill_problem_hint()
         self.assertTrue(any("体检失败" in line and "无法遍历不受信任的装入点" in line for line in fb_lines))
         self.assertIn("无法遍历不受信任的装入点", fb_hint)
+
+
+class SkillBilingualTest(SmallTest):
+    def test_empty_skill_home_hint(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # 未检测到任何 AI 客户端时，skill_status_lines 列出 ~/.cursor 并提醒 labmon skill sync
+        empty_home = root / "empty_ai_home"
+        empty_home.mkdir()
+        with patch.object(Path, "home", return_value=empty_home), patch.dict(os.environ, {"XDG_DATA_HOME": str(empty_home / "data")}):
+            empty_lines = "\n".join(dist.skill_status_lines())
+        self.assertIn("~/.cursor", empty_lines)
+        self.assertIn("labmon skill sync", empty_lines)
+
+    def test_win_skill_copy(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # Windows 无软链权限回退复制：托管副本随版本自动更新、保留相对文档引用、不覆盖非托管固定入口，且漂移时 skill_status 报 stale_copy
+        win_home = root / "win_home"
+        (win_home / ".claude").mkdir(parents=True)
+        pkg1 = root / "pkg_v1"
+        pkg2 = root / "pkg_v2"
+        for pkg, tag in ((pkg1, "v1"), (pkg2, "v2")):
+            (pkg / "skills/lab-experiments").mkdir(parents=True)
+            (pkg / "docs").mkdir(parents=True)
+            for rel in ("README.en.md", "docs/onboarding.en.md"):
+                (pkg / rel).write_text(tag, encoding="utf-8")
+            (pkg / "README.md").write_text(f"# README {tag}\n", encoding="utf-8")
+            (pkg / "docs/api.md").write_text(f"# API {tag}\n", encoding="utf-8")
+            (pkg / "skills/lab-experiments/SKILL.md").write_text(
+                f"# {tag}\n参见 [接口](../../docs/api.md) 与 [总览](../../README.md) [Guide](../../README.en.md) [Setup](../../docs/onboarding.en.md)\n", encoding="utf-8"
+            )
+        v1 = pkg1 / "skills/lab-experiments"
+        v2 = pkg2 / "skills/lab-experiments"
+        with (patch.object(dist, "_is_win", return_value=True),
+              patch.object(Path, "home", return_value=win_home),
+              patch.dict(os.environ, {"XDG_DATA_HOME": str(win_home / "data")}),
+              patch.object(Path, "symlink_to", side_effect=OSError("no symlink privilege"))):
+            # 非托管固定入口在未传 force 时绝不被覆盖
+            fixed_dir = win_home / "data/labmon/skills/lab-experiments"
+            fixed_dir.mkdir(parents=True)
+            (fixed_dir / "custom.txt").write_text("user-owned", encoding="utf-8")
+            warn_notes = dist._link_skill(v1)
+            self.assertTrue(any("已被占用" in n for n in warn_notes))
+            self.assertTrue((fixed_dir / "custom.txt").is_file())
+            shutil.rmtree(fixed_dir)
+            # 正常安装与自动更新
+            dist._link_skill(v1)
+            client_skill = win_home / ".claude/skills/lab-experiments"
+            self.assertIn("_refs/docs/api.md", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertTrue((client_skill / "_refs/docs/api.md").is_file())
+            self.assertTrue((client_skill / "_refs/README.md").is_file())
+            for rel in ("README.en.md", "docs/onboarding.en.md"):
+                self.assertIn(f"(_refs/{rel})", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
+                self.assertEqual((client_skill / "_refs" / rel).read_text(encoding="utf-8"), "v1")
+            self.assertTrue(dist.skill_status()["ok"])
+            # 更新为 v2：无需 force 自动同步刷新固定入口与客户端托管副本
+            dist._link_skill(v2)
+            self.assertIn("# v2", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
+            for rel in ("README.en.md", "docs/onboarding.en.md"):
+                self.assertEqual((client_skill / "_refs" / rel).read_text(encoding="utf-8"), "v2")
+            self.assertIn("# API v2", (client_skill / "_refs/docs/api.md").read_text(encoding="utf-8"))
+            self.assertTrue(dist.skill_status()["ok"])
+            # 若客户端副本停留在旧版本，skill_status 报告 stale_copy
+            (client_skill / dist.MANAGED_SKILL_MARK).write_text("outdated-sig\n", encoding="utf-8")
+            st_drift = dist.skill_status()
+            self.assertFalse(st_drift["ok"])
+            self.assertEqual(st_drift["entries"][0]["status"], "stale_copy")
+
+    def test_skill_diff_summary_bilingual_priority(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old, new = root / "before", root / "after"
+        old.mkdir()
+        new.mkdir()
+        en = "Non-negotiable rules"
+        for before, after in ((None, en), ("普通", en), (en, en), (en, None), ("红线", en), (en, "红线")):
+            with self.subTest(before=before, after=after):
+                if before:
+                    (old / "SKILL.md").write_text(f"## Intro\nold\n## {before}\nprevious", encoding="utf-8")
+                (new / "SKILL.md").write_text("## Intro\nnew" + (f"\n## {after}\nupdated" if after else ""), encoding="utf-8")
+                lines = dist.skill_diff_summary(old, new)
+                self.assertIn(f"「{after or before}」", lines[0])
+                self.assertTrue(lines[0].endswith("+ updated" if after else "- 整节已删除"))
+                if before in (en, "红线") and after and before != after:
+                    self.assertIn(f"「{before}」] - 整节已删除", lines[1])
 
 
 class WinLinkNormalizationTest(SmallTest):

@@ -1956,11 +1956,14 @@ class TimelineSelfFocusCssTest(SmallTest):
         self.assertNotRegex(css, r"^#tlbox \.tl-occ\.tl-dim\s*\{", re.M)
 
     def test_timeline_self_focus_docs_synced(self):
-        help_js = (C.HERE / "overview_js" / "help.js").read_text(encoding="utf-8")
+        zh, en = [json.loads((C.HERE / "locales" / lang / "help.json").read_text(encoding="utf-8")) for lang in ("zh-CN", "en")]
         wb_md = (Path(ROOT) / "docs" / "workbench.md").read_text(encoding="utf-8")
         intro_html = (Path(ROOT) / "docs" / "intro.html").read_text(encoding="utf-8")
-        self.assertIn("实色竖杠", help_js)
-        self.assertIn("置顶标「我」", help_js)
+        self.assertIn("实色竖杠", zh["tip_home_tl_def"])
+        self.assertIn("置顶标「我」", zh["tip_home_tl_p1"])
+        self.assertIn("your bars have a left bar", en["tip_home_tl_def"])
+        self.assertIn("pins first as “Me”", en["tip_home_tl_p1"])
+        self.assertIn("for its timeline", en["sec_quickstart_b3_1"])
         self.assertIn("满饱和 `3px` 实色竖杠", wb_md)
         self.assertIn("固定置顶并轻标「我」", wb_md)
         self.assertIn("左端带实色竖杠", intro_html)

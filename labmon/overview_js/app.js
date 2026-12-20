@@ -1324,10 +1324,12 @@ async function collectNow(fresh) {
 announceBind(() => { if (setTop(topbar(route()))) tipCheck(); });
 langBind((pref, eff) => {
   SIDE_LAST = ""; TAB_LAST = ""; TOP_LAST = ""; LAST = "";
+  if (typeof helpTipClose === "function") helpTipClose();
   for (const f of document.querySelectorAll?.("#frames iframe") || []) {
     try { f.contentWindow?.langSyncFromParent?.(pref, eff); } catch (e) {}
   }
   render(false);
+  if (typeof helpRefreshMountedIntros === "function") helpRefreshMountedIntros(eff);
 });
 if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);

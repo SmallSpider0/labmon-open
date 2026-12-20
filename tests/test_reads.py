@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import NO_HOSTS, board, host_entry, host_table_rows, make_token, register  # noqa: E402
-from tests.sizes import MediumTest  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 from labmon import __main__ as M  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
@@ -36,6 +36,19 @@ def run(argv) -> tuple[int, str, str]:
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = M.main(argv)
     return rc, out.getvalue(), err.getvalue()
+
+
+class SkillReadTest(SmallTest):
+    def test_skill_uses_commands_not_pages(self):
+        # skill 里不再叫会话看页面、自己 curl：要读的都换成命令（#52）。叫用户在页面上做的（权重、归档）可以提。
+        documents = [p.read_text(encoding="utf-8") for p in (ROOT / "skills" / "lab-experiments").glob("*.md")]
+        text = "\n".join(documents)
+        for bad in ("curl", "#/log", "snapshot.json", "主机页", "组内服务器页", "记录页", "项目页「", "项目页车道", "项目页多", "项目页时间线", "labmon fleet", "labmon service"):
+            self.assertFalse(bad in text, f"skill 里还有 {bad}")
+        self.assertNotRegex(text, r"(?i)\b(?:hosts?|fleet|records?|project|team servers?) page\b")
+        text = "\n".join(doc.split("## 中文速查")[0] for doc in documents)
+        for need in ("labmon status", "labmon disk", "labmon records", "$LABMON_CACHE"):
+            self.assertTrue(need in text, f"skill 里没有 {need}")
 
 
 class ReadsTest(MediumTest):
@@ -387,14 +400,6 @@ class ReadsTest(MediumTest):
         self.assertIn("不在项目 p1 用的主机里", err)
         rc, out, _ = run(["records", "p1", "--json", "--cat", "queue"])
         self.assertEqual({e["kind"] for e in json.loads(out)}, {"relaunch", "override"})
-
-    def test_skill_uses_commands_not_pages(self):
-        # skill 里不再叫会话看页面、自己 curl：要读的都换成命令（#52）。叫用户在页面上做的（权重、归档）可以提。
-        text = "".join(p.read_text() for p in sorted((ROOT / "skills" / "lab-experiments").glob("*.md")))
-        for bad in ("curl", "#/log", "snapshot.json", "主机页", "组内服务器页", "记录页", "项目页「", "项目页车道", "项目页多", "项目页时间线", "labmon fleet", "labmon service"):
-            self.assertFalse(bad in text, f"skill 里还有 {bad}")
-        for need in ("labmon status", "labmon disk", "labmon records", "$LABMON_CACHE"):
-            self.assertTrue(need in text, f"skill 里没有 {need}")
 
     def test_lease_end_expose_hosts_collect_and_status(self):
         """#272、#1044：两条命令区分周期续租、外租到期与借用归还，快照保留原始时刻。"""

@@ -15,7 +15,7 @@ from .state import cached_json
 
 SUPPORTED_LANGS = ("zh-CN", "en")
 _BY_PRIMARY = {lang.split("-")[0]: lang for lang in SUPPORTED_LANGS}
-FRONTEND_NAMESPACES = ("common", "auth", "member", "disk", "colab", "onboard", "admin")
+FRONTEND_NAMESPACES = ("common", "auth", "member", "disk", "colab", "onboard", "admin", "help")
 LOCALES = Path(__file__).resolve().parent / "locales"
 PLACEHOLDER = re.compile(r"\{([a-zA-Z_][a-zA-Z_0-9]*)\}")
 _LANGUAGE = re.compile(r"([a-z]+)(?:-[a-z0-9]+)*(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?|\.\d{1,3}))?", re.I)
