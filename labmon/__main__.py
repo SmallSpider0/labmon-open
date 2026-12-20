@@ -12,6 +12,7 @@
     labmon update                                           换成看板在跑的同一版本（看板发的客户端装的才用；#167）
     labmon collect -c monitor.toml                          让看板立即采集这个项目一次，打出结果与链接
     labmon status  [项目 id] [-c monitor.toml] [--json]     项目现状（各主机与卡、车道、运行中、排队的预计开始、失败、计划项、告警；只读）
+    labmon disk migrate-preview [--hosts PATH] [--scan-root PATH] [--json] 只读预览存储迁移
     labmon disk public [--domain 域] [--category datasets|weights|envs] [--json] 查询公共资源
     labmon disk    [项目 id | --me] [-c monitor.toml] [--json] 磁盘用量：查项目存储，或 --me（及无 monitor.toml 时）查本人共享盘汇总与总盘余量（只读）
     labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   项目的记录（拉起、掉线、续租、失败、临时指令……；只读）
@@ -1406,6 +1407,31 @@ def cmd_read(argv: list[str]) -> int:
     看板排好版、这里原样打出；--json 打原始数据。项目缺省取 -c 的 monitor.toml（缺省当前目录的）。
     labmon disk 另支持 --me（以及未传项目 id 且当前目录无 monitor.toml 时自动回退）经 GET /api/disk 查本人共享盘汇总（#211）。"""
     what = argv[0]
+    if argv[:2] == ["disk", "migrate-preview"]:
+        import tomllib
+        from . import config, disk, storage_preview
+        ap = argparse.ArgumentParser(prog="labmon disk migrate-preview", description="只读预览存储配置与历史目录")
+        ap.add_argument("--hosts", type=Path, help="离线主机清单，指定后不读本机绑定")
+        ap.add_argument("--owners", type=Path, help="只读核对指定的 owners.json")
+        ap.add_argument("--scan-root", type=Path, help="只扫描指定的本地共享盘目录")
+        ap.add_argument("--domain", help="扫描目录对应的存储域 ID")
+        ap.add_argument("--json", action="store_true", help="输出 JSON")
+        a = ap.parse_args(argv[2:])
+        try:
+            with (a.hosts or config.hosts_file()).open("rb") as f:
+                data = tomllib.load(f)
+            owners = json.loads(a.owners.read_text(encoding="utf-8")) if a.owners else ({} if a.hosts else disk._read_owners())
+            if not isinstance(owners, dict):
+                raise ValueError("owners.json 须为对象")
+            report = storage_preview.migration_preview(data, owners)
+            report["history"] = storage_preview.scan_history(a.scan_root, report, a.domain) if a.scan_root else None
+        except (ValueError, OSError) as exc:
+            if a.json:
+                print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+                return 2
+            ap.error(str(exc))
+        print(json.dumps(report, ensure_ascii=False) if a.json else storage_preview.render(report))
+        return 0
     if argv[:2] == ["disk", "public"]:
         from .storage import PUBLIC_RES_DIRS
         ap = argparse.ArgumentParser(prog="labmon disk public", description="查询可见存储域的公共资源与待清理标记")

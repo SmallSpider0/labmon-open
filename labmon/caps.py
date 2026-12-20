@@ -348,7 +348,8 @@ def is_ephemeral_agent(rec: Mapping[str, object] | None) -> bool:
     return isinstance(rec, Mapping) and any(str(rec.get(k) or "").strip().lower() == "agent" for k in ("transport", "mode"))
 
 
-def _derive_caps(h: Mapping[str, Any] | None, *, from_entry: bool, pool_map: dict[str, dict] | None = None) -> HostCaps:
+def _derive_caps(h: Mapping[str, Any] | None, *, from_entry: bool, pool_map: dict[str, dict] | None = None,
+                 fleet_servers: list[dict] | None = None) -> HostCaps:
     if h is None:
         h = HostConfig(id="")
     hid = str(h.get("id") or h.get("host_id") or "")
@@ -388,7 +389,7 @@ def _derive_caps(h: Mapping[str, Any] | None, *, from_entry: bool, pool_map: dic
     tr = CF.host_transport(h)
     ops = AGENT_OPS if tr == "agent" else SSH_OPS
     standalone = CF.is_standalone(h)
-    pk = CF.host_platform(h)
+    pk = CF.host_platform(h, fleet_servers=fleet_servers)
 
     home = ("local", hid) if standalone else ("shared", _norm_shared_home(h))
     # 直接借来（guest）与组员自动接入机（member）不扫全组共享盘（workerctl.py:789）；独立机扫本机工作盘
@@ -441,10 +442,11 @@ def _derive_caps(h: Mapping[str, Any] | None, *, from_entry: bool, pool_map: dic
     )
 
 
-def host_caps(h: Mapping[str, Any] | None, *, pool_map: dict[str, dict] | None = None) -> HostCaps:
+def host_caps(h: Mapping[str, Any] | None, *, pool_map: dict[str, dict] | None = None,
+              fleet_servers: list[dict] | None = None) -> HostCaps:
     """从主机配置字典（host_defaults 后或原始配置，以及临时主机条目）推出冻结静态能力结构（唯一实现）。"""
     # config 的原始 TOML 和推模式心跳仍为动态字典，进入推导后按配置字段读取。
-    return _derive_caps(h, from_entry=False, pool_map=pool_map)
+    return _derive_caps(h, from_entry=False, pool_map=pool_map, fleet_servers=fleet_servers)
 
 
 CAPS_DICT_KEYS = frozenset({
