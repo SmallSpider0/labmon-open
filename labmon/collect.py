@@ -4477,7 +4477,7 @@ def _emit_skew_alerts(snap: dict, work: dict) -> None:
             f"progress_skew:{lane_id}:{cls}", "agent",
             f"{where} 的同类任务 {cls} {why}，导致线性 ETA 显著高估（看板已按历史实测自动夹逼）。"
             "请调整脚本的 PROGRESS k/N 刻度使其与真实墙钟耗时大致同权，轻收尾/验证/导出折叠为 1–2 步"
-            "（见 skills/lab-experiments/lists.md「进度行」）；连续跑完 2 条正常样本后本提醒自动解除"))
+            "（见 skills/lab-experiments/lists.md「Progress lines (required)」）；连续跑完 2 条正常样本后本提醒自动解除"))
 
 
 def _segment_eta(pr: Sequence[int] | None, samples: Sequence[Sequence[float]], seg: dict | None, el: float, floor: float | None, is_multi: bool, t: float,

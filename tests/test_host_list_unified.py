@@ -517,41 +517,19 @@ class SkillRewriteConsistencyTest(SmallTest):
 
     def test_skill_unified_flow_and_tag_table(self):
         skill = (ROOT / "skills" / "lab-experiments" / "SKILL.md").read_text(encoding="utf-8")
-        for token in (
-            "一套统一实验流程",
-            "看到某个标签时多做一步",
-            "$LABMON_PROJ",
-            "$LABMON_SHARED",
-            "$LABMON_PUBLIC/{datasets,weights,envs}",
-            "after=",
-            "共有池·独占",
-            "借自",
-            "个人·共享",
-            "限时归还",
-            "限时计费",
-            "本机盘",
-            "临时盘",
-            "客户端直连",
-            "主动上报",
-            "Windows",
-            "Mac MPS",
-            "纯 CPU",
-            "GPU 空载保活",
-            "会话/连接保活",
-            "我的 → 账号与安装",
-            "Get-Command labmon",
-            "gpus=0",
-            "首次接入尚未建立并登记 `monitor.toml` 前免发",
-            "ask_question",
-            "AskUserQuestion",
-            "request_user_input",
-            "推荐项放第一位",
-            "纯终端 Gemini CLI",
-        ):
-            self.assertIn(token, skill, f"SKILL.md 缺少关键内容：{token}")
-        # 不再保留旧的四类主机大段分叉标题与旧菜单名
         self.assertNotIn("## 四类主机与独立主机规范", skill)
         self.assertNotIn("我的账号 → 命令行", skill)
+        skill = skill.split("## 中文速查")[0]
+        for token in (
+            "## Unified experiment workflow", "## Extra steps by host tag", "$LABMON_PROJ", "$LABMON_SHARED",
+            "$LABMON_PUBLIC/{datasets,weights,envs}", "after=", "exclusive pools disallow direct single-host submission",
+            "From <who>", "Personal · Shared", "Timed return", "Metered", "Local disk", "Temp disk", "Agent link", "Push link",
+            "Windows", "Mac MPS", "CPU only", "GPU idle keepalive", "Session/connection keepalive",
+            "My account → Account & setup", "Get-Command labmon", "gpus=0",
+            "Exempt only during initial onboarding before `monitor.toml` is created and registered",
+            "ask_question", "AskUserQuestion", "request_user_input", "recommended option first", "plain-terminal Gemini CLI",
+        ):
+            self.assertIn(token, skill, f"SKILL.md 缺少关键内容：{token}")
         # #825 Codex P1 回归：SKILL.md 内嵌的普通用户最小 monitor.toml 模板必须能通过真实 config.load() 校验
         m_toml = re.search(r"```toml\s*\n(.*?)\n\s*```", skill, flags=re.S)
         self.assertIsNotNone(m_toml, "SKILL.md 缺少最小 monitor.toml 模板代码块")
@@ -563,20 +541,20 @@ class SkillRewriteConsistencyTest(SmallTest):
     def test_lists_three_column_storage_table(self):
         lists = (ROOT / "skills" / "lab-experiments" / "lists.md").read_text(encoding="utf-8")
         self.assertIn("$LABMON_PUBLIC/{datasets,weights,envs}", lists)
-        m = re.search(r"^\|\s*类别\s*\|(.+)$", lists, flags=re.M)
+        m = re.search(r"^\|\s*Category\s*\|(.+)$", lists, flags=re.M)
         self.assertIsNotNone(m, "lists.md 缺少存储盘对照表")
         cols = [c.strip() for c in m.group(1).strip().strip("|").split("|")]
         self.assertEqual(len(cols), 3, f"lists.md 存储盘对照表应为 3 列，实际 {len(cols)} 列：{cols}")
-        self.assertTrue(any("共享盘" in c for c in cols))
-        self.assertTrue(any("本机盘" in c for c in cols))
-        self.assertTrue(any("临时盘" in c for c in cols))
+        self.assertTrue(any("Shared Drive" in c for c in cols))
+        self.assertTrue(any("Local disk" in c for c in cols))
+        self.assertTrue(any("Temp disk" in c for c in cols))
 
     def test_alerts_aligned_with_u8_and_s7_s8(self):
         alerts = (ROOT / "skills" / "lab-experiments" / "alerts.md").read_text(encoding="utf-8")
         for key in ("host_down:", "host_expiring:", "host_cut:", "disk_low:", "gpu_idle:"):
             self.assertIn(key, alerts, f"alerts.md 缺少统一告警键：{key}")
         self.assertIn("CU/hr", alerts)
-        self.assertIn("容器本地盘", alerts)
+        self.assertIn("container local disk", alerts)
         for old_key in ("ephemeral_down:", "ephemeral_ttl:", "ephemeral_disk:", "ext_lease:", "borrow_ending:", "borrow_cut:", "ext_cut:", "work_disk:"):
             self.assertNotIn(old_key, alerts, f"alerts.md 仍残留已删旧告警键：{old_key}")
 
@@ -585,11 +563,12 @@ class SkillRewriteConsistencyTest(SmallTest):
         colab_lines = colab_text.splitlines()
         self.assertLess(len(colab_lines), 130, f"colab.md 应大幅精简，当前 {len(colab_lines)} 行")
         # #821 / #842 / #1239：首次接入 Colab 一次问清（优先调用可点击选择题工具）并引导纯 Python drive-login 与空闲 15 分钟定时 labmon colab sync
-        for tok in ("一次问清", "可点击选择题工具", "drive-login", "15 分钟定时", "labmon colab sync"):
+        for tok in ("Ask once up front", "clickable choice tools", "drive-login", "15-minute idle timer", "labmon colab sync"):
             self.assertIn(tok, colab_text, f"colab.md 缺少 #821 关键内容：{tok}")
         # S6：检查 skills/lab-experiments/ 全文“保活”前均有限定词（GPU 空载保活 / 会话/连接保活 / 两种保活 / 仅作短 exec 保活动词说明时紧跟会话/连接保活段落）
         for p in sorted((ROOT / "skills" / "lab-experiments").glob("*.md")):
             txt = p.read_text(encoding="utf-8")
+            self.assertNotRegex(txt, r"(?i)(self.managed|low.frequency) keepalive|## four (types of hosts|host types)|my account → (cli|command line)")
             self.assertNotIn("自管保活", txt, f"{p.name} 残留旧称呼“自管保活”")
             self.assertNotIn("低频保活", txt, f"{p.name} 残留模糊称呼“低频保活”")
 

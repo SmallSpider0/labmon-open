@@ -65,6 +65,15 @@ def _run_cli(argv: list[str], *, port: int | None = None, token: str | None = No
 class ColabPoolsFormatSmallTest(SmallTest):
     """纯函数唯一实现单测：0 池、单池、多池、离线与结构化脱敏摘要。"""
 
+    def test_skill_and_docs_transparent_routing_contract(self) -> None:
+        colab_skill = (ROOT / "skills" / "lab-experiments" / "colab.md").read_text(encoding="utf-8")
+        main_skill = (ROOT / "skills" / "lab-experiments" / "SKILL.md").read_text(encoding="utf-8")
+        for kw in ("labmon colab pools", "Only 1 available pool → submit directly", "Multiple pools with a clue in the prompt → match uniquely",
+                   "Multiple pools and this project already queues on one → reuse it", "Multiple pools and first Colab use for this project → list once and recommend"):
+            self.assertIn(kw, colab_skill)
+        self.assertIn("labmon colab pools", main_skill)
+        self.assertIn("labmon hosts", main_skill)
+
     def test_storage_and_project_init(self):
         pool = dict(pool_id="colab:orion", drive_sync_ready=True, my_drive=dict(state="shared"))
         for enabled, state, text in ((True, "shared", "Drive 自动同步"), (False, "shared", "未启用同步"),
@@ -293,11 +302,3 @@ class ColabPoolsCliIntegrationTest(MediumTest):
         self.assertEqual(rc_m, 0)
         self.assertIn("colab:alice", out_m)
         self.assertNotIn("没有用户级主机清单", out_m)
-
-    def test_skill_and_docs_transparent_routing_contract(self) -> None:
-        colab_skill = (ROOT / "skills" / "lab-experiments" / "colab.md").read_text(encoding="utf-8")
-        main_skill = (ROOT / "skills" / "lab-experiments" / "SKILL.md").read_text(encoding="utf-8")
-        for kw in ("labmon colab pools", "仅 1 个可用池", "多个可用池且用户话里有线索", "多个可用池且本项目已在某池建过队列", "多个可用池且本项目首次使用 Colab"):
-            self.assertIn(kw, colab_skill)
-        self.assertIn("labmon colab pools", main_skill)
-        self.assertIn("labmon hosts", main_skill)

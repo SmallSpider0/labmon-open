@@ -8,7 +8,7 @@
   不要 setuptools；版本 <pyproject 的版本>+g<提交前 7 位>，另放 labmon/_build.py（COMMIT 是完整提交号）。按提交缓存在内存里。
 - 客户端的版本（version）：装的 wheel 里 _build.COMMIT；从仓库直接跑的是那个 checkout 的 HEAD。命令行每个请求带 X-Labmon-Client: <version>（client.HEADER），
   给 #199（看板认最低客户端版本、wait 自动更新）用；看板的版本是 /api/me 的 commit（在跑的代码）。
-- skill 随客户端分发（#57、#335）：wheel 里照仓库的相对位置带上 skills/lab-experiments，连同它链接到的 README.md、docs/*.md、examples/（MIRROR，放在包目录下，
+- skill 随客户端分发（#57、#335）：wheel 里照仓库的相对位置带上 skills/lab-experiments，连同它链接到的 README.md、README.en.md、docs/*.md、examples/（MIRROR，放在包目录下，
   SKILL 里的 ../../docs/… 在装好的那份里也打得开）。装好后固定入口 <数据目录>/skills/lab-experiments（skill_entry）指到这一版的那份、跟着命令一起切换；
   ~/.claude/skills、~/.codex/skills（或 ~/.agents/skills）、~/.gemini/config/skills、~/.cursor/skills 下的入口指着固定入口（_skill_entries、_link_skill），缺失与断链自动补修，
   已有旧副本或外部软链默认告警不覆盖，支持 force=True 一键覆盖；skill_status 统一体检各入口状态。wait 换版本及服务端/客户端版本漂移比对均复用 skill_changes。
@@ -49,7 +49,7 @@ HERE = Path(__file__).resolve().parent
 NAME = "labmon"
 SKILL = "lab-experiments"
 SKILL_REL = f"skills/{SKILL}"
-MIRROR = ("README.md", "docs", "examples", SKILL_REL)   # 照仓库的相对位置放进包目录；docs 只取一级的 .md
+MIRROR = ("README.md", "README.en.md", "docs", "examples", SKILL_REL)   # 照仓库的相对位置放进包目录；docs 只取一级的 .md
 _CACHE: dict = {}
 _LOCK = threading.Lock()
 
@@ -566,7 +566,7 @@ def _managed_sig(src: Path) -> str:
     return h.hexdigest()
 
 
-_DOC_LINK_RE = re.compile(r"\.\./\.\./(README\.md|docs/|examples/)")
+_DOC_LINK_RE = re.compile(r"\.\./\.\./(README(?:\.en)?\.md|docs/|examples/)")
 
 
 def _materialize_refs(dst: Path, src: Path) -> None:
@@ -576,7 +576,9 @@ def _materialize_refs(dst: Path, src: Path) -> None:
     pkg = src.parent.parent
     refs = dst / "_refs"
     copied = False
-    for name in ("README.md", "docs", "examples"):
+    for name in MIRROR:
+        if name == SKILL_REL:
+            continue
         item = pkg / name
         if not item.exists():
             continue
@@ -1371,12 +1373,17 @@ def _diff_text_lines(old_text: str, new_text: str, line_chars: int) -> list[tupl
     return [("+", x) for x in adds] + [("-", x) for x in dels]
 
 
+def _skill_section_priority(title: str) -> int:
+    """中英文红线同级，其他章节保持原顺序。"""
+    return 0 if "红线" in title or "non-negotiable rules" in title.casefold() else 1
+
+
 def skill_diff_summary(old: Path | None, new: Path | None, *,
                        max_lines: int = SKILL_SUMMARY_MAX_LINES,
                        max_chars: int = SKILL_SUMMARY_MAX_CHARS,
                        line_chars: int = SKILL_SUMMARY_LINE_CHARS) -> list[str]:
     """基于本地新旧 skill 目录生成受控篇幅的精简变更摘要（与 skill_changes 同源复用 _sections）：
-    - 优先展示 SKILL.md，文件内优先展示标题含「红线」的变更节；
+    - 优先展示 SKILL.md，文件内优先展示标题含「红线」或「Non-negotiable rules」的变更节；
     - 受 max_lines 与 max_chars 双重上限约束防刷屏，超出时末尾附截断提示引导重读全文；
     - 任一目录不存在、无差异或读盘失败时优雅降级返回空列表，不抛错。"""
     if old is None or new is None or max_lines <= 0 or max_chars <= 0 or line_chars <= 0:
@@ -1408,7 +1415,7 @@ def skill_diff_summary(old: Path | None, new: Path | None, *,
             added_items: list[str] = []
             if name.endswith(".md"):
                 sy = _sections(text)
-                sec_keys = sorted(sy.keys(), key=lambda k: ("红线" not in k,))
+                sec_keys = sorted(sy.keys(), key=_skill_section_priority)
                 for k in sec_keys:
                     lbl = f"新增 {name}" if (k == "开头" and len(sy) == 1) else f"新增 {name}「{k}」"
                     for ln in sy[k].splitlines():
@@ -1447,10 +1454,12 @@ def skill_diff_summary(old: Path | None, new: Path | None, *,
 
         sx, sy = _sections(xt), _sections(yt)
         changed_keys = [k for k in sy if sx.get(k) != sy[k]]
-        changed_keys.sort(key=lambda k: ("红线" not in k,))
         gone_keys = [k for k in sx if k not in sy]
         file_items: list[str] = []
-        for k in changed_keys:
+        for k in sorted(changed_keys + gone_keys, key=_skill_section_priority):
+            if k not in sy:
+                file_items.append(f"[{name}「{k}」] - 整节已删除")
+                continue
             lbl = f"{name}「{k}」"
             if k not in sx:
                 sec_lines = [_clip_summary_line(c, line_chars) for ln in sy[k].splitlines() if (c := _norm_summary_line(ln))]
@@ -1464,8 +1473,6 @@ def skill_diff_summary(old: Path | None, new: Path | None, *,
                     file_items.extend(f"[{lbl}] {op} {ln}" for op, ln in diffs)
                 else:
                     file_items.append(f"[{lbl}] ~ 格式或空白调整")
-        for k in gone_keys:
-            file_items.append(f"[{name}「{k}」] - 整节已删除")
         if not file_items:
             file_items.append(f"[{name}] ~ 格式或空白调整")
         candidates.extend(file_items)

@@ -292,6 +292,7 @@ declare global {
   function logPending(f: any): boolean;
   function tokAdminOptSync(scope: string): void;
   function helpSyncDeepThemes(): void;
+  function helpRefreshMountedIntros(lang?: Language): void;
   function icon(name: string): string;
   function langNormPref(raw: unknown): MeLangReq["lang"];
   function langSystemResolve(): Language | null;

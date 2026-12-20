@@ -2669,7 +2669,8 @@ class ColabSeriesBoundaryTest(MediumTest):
         self.assertIn("require_drive_sync", deploy_md)
         self.assertIn("切单/释卡前要求确认 Google Drive 同步完成", deploy_md)
         for doc in (colab_md, deploy_md, workbench_md):
-            for kw in ("--out-dir <租约out目录>", "--log <日志路径>", "LABMON_OUT_DIR", "<base-dir>/output", "--attempt-id"):
+            paths = ("--out-dir <lease-out-dir>", "--log <log-path>") if doc == colab_md else ("--out-dir <租约out目录>", "--log <日志路径>")
+            for kw in (*paths, "LABMON_OUT_DIR", "<base-dir>/output", "--attempt-id"):
                 self.assertIn(kw, doc)
         self.assertIn("labmon colab drive push-out", colab_md)
         self.assertNotIn("[--out-dir", colab_md)

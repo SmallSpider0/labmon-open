@@ -41,8 +41,9 @@ class LanguageTest(SmallTest):
             self.assertEqual(i18n.resolve_lang(), "zh-CN")
 
     def test_notification_domains_and_account_languages(self):
-        for domains in i18n.frontend_bundle().values():
-            self.assertEqual(set(domains), {"common", "auth", "member", "disk", "colab", "onboard", "admin"})
+        for lang, domains in i18n.frontend_bundle().items():
+            self.assertEqual(domains["help"], json.loads((i18n.LOCALES / lang / "help.json").read_text(encoding="utf-8")))
+            self.assertEqual(set(domains), {"common", "auth", "member", "disk", "colab", "onboard", "admin", "help"})
             self.assertTrue({"notify", "errors", "cli"}.isdisjoint(domains))
         data = {"Alice": {"lang": "en", "role": "user"}, "old": {}, "auto": {"lang": "auto"},
                 "bad": {"lang": ["en"]}, "cn": {"lang": "zh-CN"}}
@@ -178,6 +179,7 @@ class LanguageAssetsTest(MediumTest):
 
         old_tag, old_version, old_script = asset()
         self.assertIn('"username":"Username"', old_script)
+        self.assertIn('"deep_board":"Visual: what you see on the dashboard"', old_script)
         pages = ("login.html", "overview.html", "page.html")
         for tpl in pages:
             self.assertIn(old_script, collect.render_page(tpl, {}))
@@ -185,7 +187,12 @@ class LanguageAssetsTest(MediumTest):
         path = root / "locales/en/auth.json"
         words = json.loads(path.read_text(encoding="utf-8"))
         state.save_json(path, {**words, "username": "Example</script>/*__PY:sample__*/null"})
+        help_path = root / "locales/en/help.json"
+        self.assertTrue(deploy.is_page("labmon/locales/en/help.json"))
+        state.save_json(help_path, {**json.loads(help_path.read_text(encoding="utf-8")), "deep_board": "Help</script>"})
         tag, version, script = asset()
+        self.assertIn(r"Help\u003c/script>", script)
+        self.assertNotIn("Help</script>", script)
         self.assertNotEqual(tag, old_tag)
         self.assertNotEqual(version, old_version)
         self.assertIn(r"Example\u003c/script>/*__PY:sample__*/null", script)

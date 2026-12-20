@@ -9,6 +9,23 @@ module.exports = function register(ctx) {
     return mkCtx(ovSrc, OV, {hash: "#/", filename: "overview.js", ...opts});
   }
 
+  t("help", "英文帮助正文、图文标签与时间线气泡随语言更新", () => {
+    const C = makeOv({live: true, me: {name: "demo", role: "user", lang: "en"}});
+    run(C, 'nav("#/help/quickstart")');
+    has(drwHtml(C), "click a project for its timeline", "英文快速开始正文");
+    has(drwHtml(C), "Visual: 3-step AI setup", "英文图文标签");
+    const dump = run(C, "JSON.stringify([HELP_SECTIONS, HELP_TIPS, HELP_DEEP_SPECS])");
+    ok(!/[\u4e00-\u9fff]|help\.\w+/.test(dump), "英文帮助含中文或未翻译键");
+    for (const lang of ["en", "zh-CN"]) {
+      run(C, `ME.lang = "${lang}"; helpTipClose(); helpTipToggle({
+        dataset: {help: "home_tl"}, isConnected: true, setAttribute() {}, getAttribute() {}
+      })`);
+      const pop = C.document.getElementById("htip").innerHTML;
+      has(pop, lang === "en" ? "your bars have a left bar" : "实色竖杠", "时间线气泡定义");
+      has(pop, lang === "en" ? "pins first as “Me”" : "置顶标「我」", "时间线气泡要点");
+    }
+  });
+
   function routeValid(C, href) {
     if (href === "#/") return true;
     const isDrw = run(C, `!!parseDrw(${JSON.stringify(href)})`);

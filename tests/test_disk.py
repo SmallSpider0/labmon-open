@@ -481,9 +481,16 @@ class PublicDirsPolicyTest(SmallTest):
             with self.subTest(file=label):
                 for d in DK.PUBLIC_RES_DIRS:
                     self.assertIn(f"{d}/", text)
-                for token in ("已有子目录只读共用", ".tmp", "mv -Tn", "test ! -e", "mkdir envs/<名称>", "最终路径", "rm -rf envs/<名称>", "绝不覆盖已有目录"):
-                    self.assertIn(token, text)
+                tokens = ("已有子目录只读共用", ".tmp", "mv -Tn", "test ! -e", "mkdir envs/<名称>", "最终路径", "rm -rf envs/<名称>", "绝不覆盖已有目录")
                 self.assertNotIn("公共只读", text)
+                if label in ("skill", "lists"):
+                    text = text.split("## 中文速查")[0]
+                    tokens = ("Existing subdirectories", "are shared read-only", ".tmp", "mv -Tn", "test ! -e",
+                              "mkdir envs/<name>", "final path", "rm -rf envs/<name>")
+                    self.assertRegex(text, r"never (?:modify, delete, or )?overwrite an existing directory")
+                    self.assertNotIn("public read-only", text.lower())
+                for token in tokens:
+                    self.assertIn(token, text)
         all_files = {
             **core_files,
             "colab": repo / "skills" / "lab-experiments" / "colab.md",
@@ -501,11 +508,11 @@ class PublicDirsPolicyTest(SmallTest):
         skill = (repo / "skills" / "lab-experiments" / "SKILL.md").read_text(encoding="utf-8")
         lists = (repo / "skills" / "lab-experiments" / "lists.md").read_text(encoding="utf-8")
         alerts = (repo / "skills" / "lab-experiments" / "alerts.md").read_text(encoding="utf-8")
-        for tok in ("开源预训练底座模型", "labmon project init", "$LABMON_SCRATCH", "15%", "disk_person:"):
+        for tok in ("open-source pretrained base weights", "labmon project init", "$LABMON_SCRATCH", "15%", "disk_person:"):
             self.assertIn(tok, skill)
-        for tok in ("开源预训练底座模型", "$LABMON_SCRATCH", "15%"):
+        for tok in ("open-source pretrained base weights", "$LABMON_SCRATCH", "15%"):
             self.assertIn(tok, lists)
-        for tok in ("disk:<项目>", "disk_person:<项目>", "bigwrite:", "labmon disk --me", "$LABMON_SCRATCH", "严禁无视告警"):
+        for tok in ("disk:<project>", "disk_person:<project>", "bigwrite:", "labmon disk --me", "$LABMON_SCRATCH", "never ignore these alerts"):
             self.assertIn(tok, alerts)
 
 

@@ -1,137 +1,154 @@
 ---
 name: lab-experiments
-description: 本机所有科研项目在已接入 labmon 的算力（含实验室共享盘主机、共有算力池、独立 SSH/出站 Agent 主机、个人本机及 Colab 临时实例）上跑正式实验的统一做法：用 labmon 接入项目（先一次问清用户）、体检已接入的项目、写任务清单排队、暂停与插队、持续运行 labmon wait 盯看板和告警、等任务跑完、取回结果。凡是要在已接入 labmon 的远端服务器或本机上跑正式实验/耗时训练/评测/批处理，续跑、暂停、终止实验，看有哪些卡与主机、GPU 与队列状态、磁盘用量，回答实验何时跑完，或处理 labmon 告警时先读它。秒级短命令（单测、lint、快速调试）可直接本地运行；不用于已有独立远端管理工具的项目和一般服务器管理。
+description: Unified workflow for running formal research experiments on labmon-managed compute (shared-drive lab hosts, GPU Pools, standalone SSH or outbound agent hosts, personal machines, and Colab ephemeral instances). Covers onboarding projects, auditing existing projects, writing queue lists, pausing and reordering, watching alerts with labmon wait, waiting for completion, and fetching results. Read this before launching, resuming, pausing, or stopping long training, evaluation, or batch jobs, inspecting hosts, GPUs, queues, or disk usage, estimating finish times, or handling labmon alerts. Short local commands (unit tests, lint, quick checks) can run directly.
 ---
 
-# 实验室算力统一实验规范
+> **Always reply in the language the user is using in the conversation. Follow any explicit language preference from the user.**
 
-工具是 labmon，shell 里直接敲 `labmon`（`~/.config/labmon/client.toml` 指定看板地址）。项目自己的 `AGENTS.md` 比这里优先。
-原则是**快**：不加快照哈希、逐次确认等流程，只守下面会真出事的规则。展开细则见同目录：清单与目录 [lists.md](lists.md)、告警处置 [alerts.md](alerts.md)、各客户端挂 `labmon wait` [sessions.md](sessions.md)、Colab 独有差异 [colab.md](colab.md)。
+# Unified Lab Compute Experiment Guide
 
-> **两种保活严格区分（不混称）**：
-> - **GPU 空载保活**：集群平台防空闲回收的 CUDA 空载占位（由 worker 与 `ka.sh` 自动管，实验会话绝不碰）；
-> - **会话/连接保活**：Colab 统一池模式下由池主本机 `labmon colab host` 自动维持；仅在跑的旧实例需本机后台跑 `labmon colab keepalive` 定时发短 exec 防 kernel 闲置回收。
+The CLI tool is `labmon` (configured via `~/.config/labmon/client.toml`). A project's own `AGENTS.md` takes precedence over this guide.
 
-## 红线
+Keep the workflow **fast**: do not add snapshot hashing or step-by-step confirmations; enforce only the rules that prevent real failures. Details live alongside this file: queue lists and directories in [lists.md](lists.md), alert handling in [alerts.md](alerts.md), client-specific `labmon wait` usage in [sessions.md](sessions.md), and Colab-only differences in [colab.md](colab.md).
 
-- **正式实验一律经 labmon 排队**：耗时训练、评测、批处理一律走 `labmon queue` 排队（含统一 Colab 池 `colab:<池主>`）、`labmon wait` 盯，个人本机与免 SSH 固定机同样如此。仅秒级短命令（单测、lint、快速调试）可直接本地跑。异常不私自绕开；遇工具缺陷或被迫绕过，处置完当次顺手补报 `labmon report`（见「主动提报」）。
-- **不逃 CPU 记账**：耗核任务不写 `cpus=0`（只给几乎不占核的监督/等待脚本）；代码按 `$LABMON_CPUS` 限制线程与多进程数。
-- **不 SSH kill 任务、不碰 GPU 空载保活**：中止在跑任务只用 `labmon queue kill`；绝不自行 `ka.sh start/stop` 或 kill **GPU 空载保活**进程。
-- **不手改队列文件**：新建清单与 `.env`、调 `par`、增删行、重跑失败及共享清单冻结认领 `--force` 处置一律走 `labmon queue new / par / add / rm / retry`（[lists.md「命令」](lists.md#命令)），不手改 `.txt`/`.env`、不手删 `.failed`。
-- **不绕开估计与告警**：被 OOM、旧峰值或告警挡住时，不改任务名、不换 tag、不拆清单绕开，按 [alerts.md](alerts.md) 处理（代码瘦身后用 `labmon worker reset-hist` 写水印）。
-- **进度行要真**：每个任务打印随真实步数推进的 `PROGRESS k/N`（`k > 0` 才算有效进度），严禁外层 shell 打 `0/1`、`1/1` 假壳（[lists.md「进度行」](lists.md#进度行必须)）。
-- **一个项目只一个会话挂 `labmon wait`**，严禁管道过滤输出（如 `2>&1 | grep`），挂法与退出码见 [sessions.md](sessions.md)。
-- **所有主机都用独立环境目录**。共享盘主机、独立本机盘和个人机均禁止在系统全局 Python 或 `conda base` 直接 `pip install` 或修改系统环境。公共环境先在 `project init` 列出的 `envs/` 下查重，缺失才用 `mkdir envs/<名称>` 原子占位，在最终路径创建。仅当本次占位成功但创建失败时才执行 `rm -rf envs/<名称>`。项目私有增量依赖装进项目内 `.venv` 或独立 conda/venv 目录，队列 `.env` 用 `PY=` 显式指定解释器。
-- **守目录隔离与共享盘安全写入**。队列与产物落 `projects/<项目>/`（`--root` 不挂个人根目录），脚本用 `$LABMON_PROJ` 与 `$LABMON_PUBLIC`，不跨人硬依赖他人个人目录。公共 `envs/`、`datasets/`、`weights/` 已有子目录只读共用，绝不覆盖已有目录。公共数据集与开源预训练底座模型不默认下载到个人项目，先用 `labmon disk public --domain bay --category datasets --json` 查目标主域（省略域可列全部，按 `remaining_count` 用 `--offset` 续查）。按返回的 `$LABMON_PUBLIC/...` 引用。共享盘协作读写、直接新建不覆写。待清理资源仍可读，新任务优先用替代版本。摘要缺项需核对 `labmon project init` 列出的公共目录，确认缺失后按 [文件放哪](lists.md#文件放哪) 用 `.tmp` + `mv -Tn` + `test ! -e` 防嵌套原子改名。单次 run 权重 > 5–10 GiB 或批量 sweep 预计总写入 > 30 GiB 的「训完即评、仅留 JSON/图表指标」逐层中间权重/probe/mapper/消融 checkpoint 写本机 `$LABMON_SCRATCH`（同任务内评完仅将指标与极少数代表性权重回写共享盘并清理中间权重，开跑批量 sweep 前先核估算总落盘 ≤ 共享盘剩余 15%）；压缩包解压校验后即删；不扫共享盘或 Drive（严禁 `du`/`find`，用量看 `labmon disk`）。
-- **同一主机只用一条 SSH 长连接**。查目录、建目录、同步代码若分步执行，每次 `ssh` / `scp` 都带同一组参数 `-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/ssh-%C`。多文件打成一个 tar 包，禁止逐文件上传、连续裸连或轮询 SSH。连接超时立即停手，脚本和会话都禁止循环重试，以免延长源 IP 限流。见 [SSH 端口超时](alerts.md#ssh-端口超时)。
-- **SCM 服务器默认每 7 天须重启续租，临期可能提前中断任务。禁止提交单期内跑不完且无法断点续跑的任务。** 长任务须拆分，或把断点持久化到共享盘并验证可恢复，见 [长任务安排](lists.md#scm-长任务)。
-- **平台、租期、借卡、权重与优先由用户定**：会话不碰平台、不自行借卡、不改 `[sched]`。重启即容器重置：标了 `worker = "auto"` 的由看板拉起，否则 `labmon worker start <主机>`。
-- **要用户亲手做的事同时推送**：登录、开工前一次问清、降级确认、Google Drive OAuth 授权等，对话里说的同时发 `labmon notify send`；首次接入尚未建立并登记 `monitor.toml` 前免发，项目登记后再按需推送。
+> **Keep the two kinds of keepalive distinct:**
+> - **GPU idle keepalive**: CUDA idle placeholder run by the worker and `ka.sh` on cluster platforms to prevent idle reclamation. Experiment sessions must never touch it.
+> - **Session/connection keepalive**: handled automatically by the pool owner's local `labmon colab host` daemon for managed Colab pools. Only still-running legacy instances need a local background `labmon colab keepalive` sending short exec pings to prevent kernel idle timeouts.
 
-## 首次使用与接入项目
+## Non-negotiable rules
 
-**一篇论文 / 一个研究课题 = 一个项目（`id`）。** 主实验、消融、复现、调参都复用同一课题项目，例如统一用 `paper-foo`，别把 `exp1`、`abl-lr` 各建成项目。
+- **Queue all formal experiments through labmon**: long training, evaluation, and batch runs must go through `labmon queue` (including managed Colab pools `colab:<owner>`) and be watched with `labmon wait` — this also applies to personal machines and non-SSH fixed hosts. Only seconds-long commands (unit tests, lint, quick checks) may run directly. Do not silently work around errors; if a tool defect forces a workaround, report it in the same turn via `labmon report` (see [Reporting labmon issues and suggestions](#reporting-labmon-issues-and-suggestions)).
+- **Do not bypass CPU accounting**: never put `cpus=0` on CPU-heavy jobs (reserve it for near-idle watch or wait scripts). Limit thread and worker counts using `$LABMON_CPUS`.
+- **Do not SSH-kill jobs or touch GPU idle keepalive**: stop running jobs only with `labmon queue kill`. Never run `ka.sh start/stop` or kill **GPU idle keepalive** processes.
+- **Do not hand-edit queue files**: creating lists and `.env`, adjusting `par`, adding/removing rows, retrying failures, and `--force` handling of frozen claims on shared lists must all go through `labmon queue new / par / add / rm / retry` ([lists.md](lists.md#commands)). Never edit `.txt`/`.env` or delete `.failed` by hand.
+- **Do not bypass estimates or alerts**: when blocked by OOM, stale peak history, or alerts, do not rename jobs, change tags, or split lists. Follow [alerts.md](alerts.md) (after shrinking a job, set a watermark with `labmon worker reset-hist`).
+- **Emit real progress lines**: every job must print `PROGRESS k/N` advancing with actual steps (`k > 0` counts as real progress). Never wrap runs in fake shell `0/1` or `1/1` progress ([lists.md](lists.md#progress-lines-required)).
+- **One `labmon wait` session per project**: never pipe its output (such as `2>&1 | grep`). See [sessions.md](sessions.md) for how to run it and handle exit codes.
+- **Use isolated environment directories on every host**: on shared-drive hosts, standalone local-disk hosts, and personal machines, never run `pip install` into system Python or `conda base` or modify system environments. Check `envs/` listed by `labmon project init` first for shared environments; if missing, reserve it atomically with `mkdir envs/<name>` and create it directly at the final path. Only run `rm -rf envs/<name>` if this session created the placeholder directory and creation then failed. Put project-specific incremental dependencies in a project `.venv` or isolated conda/venv directory, and set `PY=` explicitly in the queue `.env`.
+- **Respect directory isolation and safe shared-drive writes**: keep queues and outputs under `projects/<project>/` (never pass a personal root to `--root`). Use `$LABMON_PROJ` and `$LABMON_PUBLIC` in scripts, and never hard-depend on another member's personal directory. Existing subdirectories under public `envs/`, `datasets/`, and `weights/` are shared read-only — never overwrite an existing directory. Do not download public datasets or open-source pretrained base weights into a personal project by default; first query `labmon disk public --domain bay --category datasets --json` (omit `--domain` to list all domains, paginate via `--offset` using `remaining_count`) and reference the returned `$LABMON_PUBLIC/...` paths. Shared-drive collaboration creates new paths without overwriting. Resources marked pending cleanup remain readable; prefer replacements for new jobs. If a summary is missing an entry, check the public directory listed by `labmon project init`; if genuinely absent, follow [Where files go](lists.md#where-files-go) using `.tmp`, `mv -Tn`, and `test ! -e` to rename atomically without nesting. For run-then-evaluate intermediate weights, probes, mappers, or ablation checkpoints that are only kept for JSON/chart metrics (single run > 5–10 GiB or batch sweep > 30 GiB total), write them to local `$LABMON_SCRATCH`, evaluate inside the same job, copy back only metrics and a few representative weights to the Shared Drive, and clean up intermediates. Before starting a batch sweep, verify estimated total disk output is ≤ 15% of free Shared Drive space. Delete archives right after extracting and verifying. Never scan a Shared Drive or Google Drive with `du`/`find`; check usage with `labmon disk`.
+- **Use one persistent SSH connection per host**: when checking directories, creating paths, or syncing code across multiple steps, pass `-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=~/.ssh/ssh-%C` to every `ssh` / `scp` call. Pack multiple files into a single tar archive — never upload file by file, burst bare connections, or poll over SSH. On connection timeout, stop immediately without retry loops so you do not extend source-IP throttling. See [SSH port timeout](alerts.md#ssh-port-timeout).
+- **SCM servers require periodic reboot/renewal every 7 days by default, and expiring hosts may stop jobs early. Do not submit jobs that cannot finish within one lease period unless they can resume from a checkpoint.** Split long jobs or persist resumable checkpoints on the Shared Drive and verify recovery ([lists.md](lists.md#long-scm-jobs)).
+- **Platform actions, leases, borrowing, weights, and priority belong to the user**: sessions never operate the cloud platform, borrow hosts on their own, or edit `[sched]`. A server reboot resets the container; hosts with `worker = "auto"` are restarted by the dashboard, otherwise run `labmon worker start <host>`.
+- **Push notifications for user-required actions**: whenever you ask the user to act personally (sign-in, initial questions, fallback confirmation, Google Drive OAuth, etc.), also send `labmon notify send`. Exempt only during initial onboarding before `monitor.toml` is created and registered; once registered, notify as needed.
 
-先查 `command -v labmon`（Windows PowerShell 用 `Get-Command labmon`）与 `labmon host list`（未配置退 2，未登录退 3），缺命令请用户从看板「我的 → 账号与安装」运行安装脚本（Python ≥ 3.11），连不上核对 `client.toml` 与证书，未登录请用户 `labmon login`。
+## First-time setup and project onboarding
 
-**先查已有项目。** 在看板核对同课题项目，确认不了就问用户。已有则用 `--project <已有id>` 在原项目追加任务，跳过下方新项目登记；不要按实验重复建项目或到处复制 `monitor.toml`。
+**One paper or research topic = one project (`id`).** Reuse the same project (for example `paper-foo`) for main runs, ablations, reproductions, and sweeps; do not create separate projects like `exp1` or `abl-lr`.
 
-**第 0 步：一次问清。** 先跑 `labmon host list`。托管 Colab 池跳过 `project init` 和 SSH 接入，按 [colab.md](colab.md) 准备输入。固定主机与共有池用 `labmon project init <算力>` 查看个人项目目录和公共资源。在**一条消息**里向用户确认（若当前客户端提供可点击选择题工具，如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`，直接调用该工具弹出选项让用户点选并将推荐项放第一位，避免只发大段纯文本问题列表；无此类 GUI 工具如纯终端 Gemini CLI 时，再退回简短编号文字提问）：
-1. 看板标题与 id（推荐标题为课题名，id 为小写短名）；
-2. 用哪些算力（参考 `labmon host list` 单表，借卡与否由用户定）；
-3. 截止与里程碑（换算北京时间 = AoE + 20h）；
-4. 本机取回路径（推荐项目内按日期建目录）；
-5. 调度权重（推荐 1）与共用环境（优先复用 `envs/` 已有环境）。
-*显存、内存、时长、依赖、进度行、cpus、tag 等由会话自己定，不问用户。*
+First check `command -v labmon` (Windows PowerShell: `Get-Command labmon`) and `labmon host list` (exit 2 means unconfigured, exit 3 means not signed in). If the CLI is missing, ask the user to run the install script from the dashboard under **My account → Account & setup** (Python ≥ 3.11). If unreachable, check `client.toml` and certificates; if signed out, ask the user to run `labmon login`.
 
-**接入步骤**：
-1. `labmon project init <主机|pool[:<id>]> <课题>` 按返回的项目目录上传代码，勿从主机 `data_root` 拼路径。只需上传时，可用一次 SSH 建目录并解包。将“项目目录”替换为返回路径。
-   `tar -czf - src | ssh gpu01 'mkdir -p "项目目录" && tar -xzf - -C "项目目录"'`。
-   所有 worker 任务统一用 `$LABMON_PUBLIC/{datasets,weights,envs}`。先确认根路径非空，空时不可拼接绝对路径。
-2. 项目根目录建 `monitor.toml`（参考 `examples/monitor.toml`；普通用户最小模板如下，不写 `out_dir`/`[[hosts]]`/`[[queues]]`，车道由 `queue new` 自动生成）：
+**Check existing projects first.** Look on the dashboard for a project covering the same topic; if unsure, ask the user. If one exists, add jobs with `--project <existing-id>` and skip registration below. Do not duplicate projects or copy `monitor.toml` across experiments.
+
+**Step 0: Ask once up front.** Run `labmon host list` first. Managed Colab pools skip `project init` and SSH onboarding — follow [colab.md](colab.md). For fixed hosts and GPU Pools, run `labmon project init <compute>` to inspect your project root and public resources. Confirm all items in **one message** (if the client provides a clickable choice tool — such as Antigravity `ask_question`, Claude Code `AskUserQuestion`, or Codex `request_user_input` — call it directly with the recommended option first instead of sending a long text list; fall back to brief numbered text only in plain-terminal CLIs such as plain-terminal Gemini CLI):
+1. Dashboard title and `id` (recommended: topic title and short lowercase `id`);
+2. Target compute (from `labmon host list`; borrowing is always the user's call);
+3. Deadlines and milestones (convert to Beijing time = AoE + 20h);
+4. Local fetch path (recommended: a dated subdirectory inside the project);
+5. Scheduling weight (recommended: `1`) and shared environment (prefer existing `envs/`).
+*Choose VRAM, RAM, runtime estimates, dependencies, progress lines, `cpus`, and `tag` yourself — do not ask the user.*
+
+**Onboarding steps:**
+1. Run `labmon project init <host|pool[:<id>]> <topic>` and upload code to the returned project directory (never construct paths from a host's `data_root`). When uploading only, use one SSH command to create the directory and extract (replacing `<project-dir>` with the returned path):
+   `tar -czf - src | ssh gpu01 'mkdir -p "<project-dir>" && tar -xzf - -C "<project-dir>"'`.
+   All worker jobs reference `$LABMON_PUBLIC/{datasets,weights,envs}`. Confirm the root is non-empty before joining subpaths.
+2. Create `monitor.toml` at the project root (see `examples/monitor.toml`; minimal regular-user template below — omit `out_dir`, `[[hosts]]`, and `[[queues]]`; lanes are registered automatically by `queue new`):
    ```toml
    id = "demo-paper"
-   title = "示例论文课题"
+   title = "Demo paper topic"
    [[markers]]
-   label = "阶段截止"
-   date = "2026-12-20 20:00"   # 北京时间
+   label = "Milestone"
+   date = "2026-12-20 20:00"   # Beijing time
    ```
-3. `labmon check -c monitor.toml` 校验，`labmon project push -c monitor.toml` 登记。配置以看板登记版为准，`labmon wait` 自动双向同步（冲突先 `labmon project pull` 合并）。
-4. 建首条队列并跑 10 秒 `gpus=0` 冒烟验证（`project init` 规范目录唯一存在时可省 `--root`）：
+3. Validate with `labmon check -c monitor.toml`, then register with `labmon project push -c monitor.toml`. The dashboard copy is authoritative; `labmon wait` syncs bidirectionally (on conflict, merge after `labmon project pull`).
+4. Create the first queue and run a 10-second `gpus=0` smoke test (`--root` may be omitted when only one canonical `project init` directory exists):
    ```bash
-   labmon queue new <pool[:<id>]|主机> jobs.txt --root <项目目录> --project <id>
-   labmon queue add <pool[:<id>]|主机> jobs.txt --project <id> --line 'smoke | python3 -c "import time; print(\"PROGRESS 1/2\", flush=True); time.sleep(2); print(\"PROGRESS 2/2\", flush=True)"  # gpus=0 est_min=1'
+   labmon queue new <pool[:<id>]|host> jobs.txt --root <project-dir> --project <id>
+   labmon queue add <pool[:<id>]|host> jobs.txt --project <id> --line 'smoke | python3 -c "import time; print(\"PROGRESS 1/2\", flush=True); time.sleep(2); print(\"PROGRESS 2/2\", flush=True)"  # gpus=0 est_min=1'
    ```
 
-**同项目组织多组实验。** 远端清单与产物统一放在 `projects/<课题>/` 下。任务名用 `main_`、`abl_` 等前缀，默认开启的 `auto_groups` 会在看板自动分计划项；也可在同一项目按资源类维护多条长期清单。
+**Organizing multiple experiment groups in one project.** Keep remote lists and outputs under `projects/<topic>/`. Prefix job names with `main_`, `abl_`, etc. — `auto_groups` is enabled by default and groups them into plan items automatically, or keep multiple long-lived lists per resource class.
 
-**误建过细项目。** 等在跑任务结束、清完待跑任务后，用 `labmon project archive <id>` 收起误建项目。需清除看板记录时，请管理员在「已归档」点「永久删除」。
+**Cleaning up overly fine-grained projects.** Wait for running jobs to finish, clear queued jobs, then run `labmon project archive <id>`. To remove the dashboard record entirely, ask an admin to permanently delete it under Archived.
 
-**已接入老项目体检**：清掉历史残留的 `[[queues]]`/过期检查/旧 **GPU 空载保活**段/已归还 `[[hosts]]`、项目文档里的旧直跑轮询说法及指向容器本地盘的旧 `.venv`；确认可重算缓存走 `$LABMON_CACHE`、开源底座权重走 `$LABMON_PUBLIC/weights/`、截止为北京时间、任务打真实 `PROGRESS k/N`，再用 `labmon check` 核验。
+**Auditing an already-onboarded project**: remove leftover `[[queues]]`, obsolete checks, legacy **GPU idle keepalive** blocks, returned `[[hosts]]`, old direct-run polling docs, and stale `.venv` paths pointing to container-local disk. Verify recomputable caches use `$LABMON_CACHE`, open-source base weights use `$LABMON_PUBLIC/weights/`, deadlines are in Beijing time, jobs print real `PROGRESS k/N`, and `labmon check` passes.
 
-## 一套统一实验流程
+## Unified experiment workflow
 
-所有算力共享同一套工作流；仅在 `labmon host list` 的「标签」列出现特定标签时，按下一节对照表多做一步：
+Every compute target shares one workflow; only when `labmon host list` shows specific tags in the Tag column do you add the extra step from the table below:
 
-1. **看可用算力**：运行 `labmon host list [--project <id>]`（兼容 `labmon hosts`，4 列单表 `算力 | 状态 | 卡 | 标签`，底部自动附带可用 Colab 池摘要；专查全部 Colab 池用 `labmon colab pools [--json]`）。项目配了「可用算力」时该范围是硬约束；收到 `page:compute:` 后重跑核对。**SCM 常驻机**的「租期到」是周期续租时间（重启容器、保留共享盘、重置本地盘，并非永久收回），用 `needs=` 恢复本地依赖、checkpoint 存共享盘。
-2. **写清单与脚本**（详见 [lists.md](lists.md)）：
-   - 先查 `labmon host list --json` 的 `project_root`（本人项目父目录）和 `public_root`（公共资源根）。任务用只读变量 `$LABMON_PROJ` 访问项目，公共资源用 `$LABMON_PUBLIC`。仅需跨机共享时检查 `$LABMON_SHARED` 和目标机挂载。独立机和托管 Colab 池的 `$LABMON_SHARED` 默认空，手工 Agent 只认经核验的 `--drive-root`。不要硬编码绝对路径。
-   - **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时，凡依赖本地盘文件或 `$LABMON_CACHE` 必写 `needs=<本地><主副本>` 或命令开头 `[ -f 路径 ] || 重新生成`；强绑单机独有本地文件则挂单机清单。
-   - **防共享盘 IO 抖动与防撑爆**：开源预训练底座模型先查 `$LABMON_PUBLIC/weights/`，缺失按[文件放哪](lists.md#文件放哪)补入，禁止用 `HF_HOME` 或 `TORCH_HOME` 在 `$LABMON_CACHE` 囤放底座。公共数据集优先复用 `datasets/`；高频随机读写、数据预热及大中间权重（单次 > 5–10 GiB 或批量 sweep 预计 > 30 GiB 的训完即评 checkpoint）落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），开跑批量 sweep 前估算总落盘不超过共享盘剩余 15%，最终指标与极少数代表性权重落共享盘；收到 `disk:`/`disk_person:`/`bigwrite:` 告警按 [alerts.md](alerts.md) 立即止损处置，严禁无视继续写满。
-   - **并发与依赖**：单条多卡任务（`gpus=N`）只在同一台物理机运行，不跨机拼卡。同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，主动上报临时实例可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。
-3. **建队列与开跑**：代码打包 tar 同步后，走 `labmon queue new / add / rm / par / retry`（[lists.md「命令」](lists.md#命令)；`queue move` 与 `worker add` 见 [lists.md「进阶与附录」](lists.md#进阶与附录)）。
-4. **挂 `labmon wait` 盯与处理告警**：按 [sessions.md](sessions.md) 后台挂 `labmon wait -c monitor.toml [--job <名>]`。退 1 时**先重挂 wait 再按 [alerts.md](alerts.md) 当次闭环**；退 0/4 结束；退 5 自主 `labmon update`（源码安装退 3 在源码仓 git 更新）。
-5. **查状态、停与收尾**：
-   - 综合状态与推演 ETA 看 `labmon status [项目]`（不拿 `est_min` 自己外推）；其余：`labmon worker status`、`labmon disk [--me]`、`labmon worker clean`、`labmon records`。
-   - 临时让路 `labmon pause/resume`；中止单任务 `labmon queue kill`；清过时峰值 `labmon worker reset-hist`。
-   - 完成后打包取回至约定的本机新目录（不覆盖已有产物）；共享盘主机失联后废弃单机清单可用 `labmon worker rm` 经同盘主机撤登记。
+1. **Inspect available compute**: run `labmon host list [--project <id>]` (alias `labmon hosts`, 4 columns `Compute | Status | GPUs | Tags`, with a summary of available Colab pools at the bottom; use `labmon colab pools [--json]` to inspect all Colab pools). A project's configured compute scope is a hard constraint; rerun after `page:compute:`. On persistent SCM hosts, “Lease until” is a periodic renewal timestamp (container resets, Shared Drive stays, local disk wipes — not permanent reclaim); recover local dependencies with `needs=` and keep checkpoints on the Shared Drive.
+2. **Write queue lists and scripts** ([lists.md](lists.md)):
+   - Check `project_root` and `public_root` from `labmon host list --json`. Access your project via read-only `$LABMON_PROJ` and shared assets via `$LABMON_PUBLIC`. Inspect `$LABMON_SHARED` and mounts only when sharing across hosts. Standalone hosts and managed Colab pools leave `$LABMON_SHARED` empty by default; manual agents use only a verified `--drive-root`. Do not hardcode absolute paths.
+   - **Shared-list local-disk guard**: when submitting to `pool[:<id>]` or `domain`, any dependency on local disk or `$LABMON_CACHE` must declare `needs=<local><primary-copy>` or start with `[ -f path ] || rebuild`. Bind jobs that depend strictly on one host's unique local files to a single-host list.
+   - **Prevent Shared Drive thrashing and overflow**: check `$LABMON_PUBLIC/weights/` first for open-source pretrained base weights (if missing, add per [Where files go](lists.md#where-files-go); never store base weights in `$LABMON_CACHE` via `HF_HOME` or `TORCH_HOME`). Reuse public `datasets/` when available. Put high-frequency random I/O, data warmups, and large run-then-evaluate intermediate checkpoints (> 5–10 GiB per run or > 30 GiB per sweep) on local disk (`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`), confirm sweep output is ≤ 15% of free Shared Drive space, and keep only final metrics and a few representative weights on the Shared Drive. Act immediately on `disk:`/`disk_person:`/`bigwrite:` alerts ([alerts.md](alerts.md)); never ignore them and fill the disk.
+   - **Concurrency and dependencies**: a multi-GPU job (`gpus=N`) runs on one physical host only. Route multi-host Shared Drive work to `pool[:<id>]` or `domain`; to scale up, run `labmon worker fit … --list` and then `labmon queue par` (do not split lists). Express ordering with `after=`/`afterany=` (all worker hosts support cross-host dependencies; push-mode ephemeral instances can act as upstreams) and multi-host DDP with `gang=group:count`. Do not split a training-then-CPU-summary line just to free VRAM.
+3. **Create queues and launch**: after tar-syncing code, manage everything via `labmon queue new / add / rm / par / retry` ([lists.md](lists.md#commands); `queue move` and `worker add` are in [lists.md](lists.md#advanced-and-appendix)).
+4. **Watch with `labmon wait` and handle alerts**: start `labmon wait -c monitor.toml [--job <name>]` in the background per [sessions.md](sessions.md). On exit 1, **re-attach `wait` first, then close out every alert in [alerts.md](alerts.md) during the same turn**. Exit 0/4 finishes; on exit 5 run `labmon update` (source installs exit 3 — pull in the git repo instead).
+5. **Check status, stop, and wrap up**:
+   - Check combined status and simulated ETAs with `labmon status [project]` (do not extrapolate from `est_min` by hand). Also use `labmon worker status`, `labmon disk [--me]`, `labmon worker clean`, and `labmon records`.
+   - Yield temporarily with `labmon pause/resume`, stop one job with `labmon queue kill`, and clear stale peaks with `labmon worker reset-hist`.
+   - When done, tar-fetch outputs into an agreed new local directory without overwriting existing results. Remove stale single-host list registrations of offline Shared Drive hosts via `labmon worker rm` through a peer sharing the same drive.
 
-## 多算力异构选机与分流
+## Heterogeneous compute routing
 
-同时有个人本机、公共独立机、共有算力池或 Colab 池时，提交前先看 `labmon host list` 与 `labmon status`，对照能力标签（共享盘 / `本机盘` / `Mac MPS` / `纯 CPU`、显存与卡数）和排队拥堵按任务形态主动分流，不要习惯性把全部任务都堆进算力池：
+When you have personal machines, standalone hosts, GPU Pools, and Colab pools at the same time, check `labmon host list` and `labmon status` before submitting and route by workload instead of piling everything onto one pool:
 
-- **纯 CPU 任务（数据清洗、预处理、汇总出图、统计评测、轻量脚本）**：优先分流到**个人本机**或空闲 CPU 主机，避免挤占高配 GPU 机与算力池的 CPU 配额。
-- **中小规模 GPU / MPS 任务（显存适配、单卡小模型消融、快速验证）**：当共有算力池排队拥堵时，主动分流到**个人独显 / Mac MPS 本机**或空闲独立 GPU 主机；投无共享盘主机（`本机盘`，`$LABMON_SHARED=""`）前先核对本机公共资源，确认代码与小数据已就绪。
-- **大显存、多卡或重度依赖共享盘大数据集的正式训练**：投**共有算力池**（或高配共享盘主机）；需要衔接本机前后处理时，用跨主机 `after=` 串联（所有 worker 主机均支持跨机依赖，见 [lists.md](lists.md#依赖成组与占位)）。
+- **CPU-only jobs (cleaning, preprocessing, plots, stats, light scripts)**: route to a **personal machine** or idle CPU host first so you do not consume CPU quota on GPU hosts or pools.
+- **Small/medium GPU or MPS jobs (memory checks, single-GPU small ablations, quick verification)**: when GPU Pools are congested, route to a **personal GPU / Mac MPS machine** or idle standalone GPU host. Before submitting to a `Local disk` host (`$LABMON_SHARED=""`), verify local public assets, code, and small data are ready.
+- **Large-VRAM, multi-GPU, or heavy Shared Drive training**: submit to a **GPU Pool** (or high-spec Shared Drive host), chaining local pre/post-processing with cross-host `after=` ([lists.md](lists.md#dependencies-gangs-and-placeholders)).
 
-## 看到某个标签时多做一步
+## Extra steps by host tag
 
-看 `labmon host list` 的「标签」列；无对应标签直接走上方统一流程：
+Check the Tags column of `labmon host list`; if no special tag applies, follow the unified workflow above:
 
-| `labmon host list` 标签 | 多做一步 / 差异说明 |
+| Tag in `labmon host list` | Extra step / difference |
 |---|---|
-| （无标签） | 默认共享盘常驻自用机；**GPU 空载保活**由 worker 自动管，会话不碰。 |
-| `共有池·独占` / `共有池·开放` / `池·<名>` | 经 `pool[:<id>]` 登记与操作（独占池禁直投单台）；`par=N` 为全池合计；禁 `--gpus` 与 `gang=`；经入口机 SSH 传代码。 |
-| `借自 <人>` / `借来` | 借还由用户在看板定；与共有池同共享盘且无特殊硬件/多卡要求时，**默认投给 `pool[:<id>]` 并调大 `par`，不另建借用机单机直投清单**（借用机自动代领、归还零搬迁）；仅异盘、独有硬件或需 `gang=`/`--gpus` 时单投；对方 **GPU 空载保活**由 worker 处理。 |
-| `个人` / `个人·共享` | 仅机主及授权成员可用，机主非抢占优先；防卡顿可配 `--cpu-quota`/`--mem-quota`/`--vram-quota`；私有本机原地直跑需 `--allow-outside-root`。 |
-| `限时归还` / `外租限时` / `外租` | 长任务必写 `est_min=` 触发截止准入；到期前提前回传核对产物；续租用 `labmon host edit --until`，退租先 `worker rm` 再 `host return`。 |
-| `限时计费` | 按时/CU 计费且有 24h 上限；**新任务投给托管 Colab 池 `colab:<池主>`**。用户说「用 Colab 跑」时先静默执行 `labmon colab pools --json`（人类阅读 `labmon colab pools`）查看可用池（核对 `drive_sync_ready`、`my_drive`、允许顺位 `effective_targets` 和规格费率 `accel_specs`）、待接受邀请与本人共享目录（若有未接受邀请，提醒用户本人在看板 `#/colab` 确认 Google 邮箱接受；加入后自动发现 `my_drive.folder_id`，不手抄目录 ID）：1 池直投并回报现状；多池按线索唯一匹配或按 `labmon queue ls` 沿用本项目已有池并提示可切；多池首次使用一次列状态并推荐在线、余额足、排队少的池请用户确认（完整细则见 [colab.md](colab.md#10-多池发现与透明路由用户说用-colab-跑时)）。成员 AI 主流程为先确保本机已完成一次 `labmon colab drive-login`（纯 Python Drive-only 授权，自动拉取看板团队桌面 OAuth 客户端，零外部同步依赖）→ `labmon colab drive push`（仅轻量源码与配置；数据集/底座权重等大资产默认投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载落盘 Drive；热卡增量依赖用 `python3 -m venv --system-site-packages .venv` 复用自动注入的 `PIP_CACHE_DIR=/tmp/labmon/pip-cache`，不改全局 Python）→ `labmon queue new/add colab:<池主> jobs.txt --project <id>`（把“优先 L4，满了用 A100”写成 `# gpu=L4,A100`，整队相同用 `queue new --gpu L4,A100`，只要求显存下限用 `# vram=20`。另支持 `high_mem=`/`timeout_min=`/`max_cu=` 与 `drive=<相对子目录>`/`drive=none`/`pull=none`；`queue kill` 默认保卡停单，加 `--release` 才停止并释卡）→ `labmon wait`（自动等产物与完整日志交付并打印 `fetch_command`）→ `labmon colab drive fetch`（查看目录可用 `labmon colab drive ls`）。成员无需装 `google-colab-cli` 或启动供给端；池主通过 `labmon colab drive-login` + `labmon colab drive-setup` 一步同时打通目录共享与远端 VM 全自动三段同步（绝不向远端 VM 下发宽权限 Colab 登录令牌）。旧实例核对任务结束和产物交付后再用 `labmon colab stop` 收尾（[colab.md](colab.md)）。 |
-| `本机盘` | 独立工作盘，`$LABMON_SHARED=""`；先 `project init`（WSL2 放原生 ext4）；支持跨机 `after=`/`afterany=`，不支持 `gang=`、`domain`、算力池与跨盘搬登记；`disk_low:` 先 `worker clean`。 |
-| `临时盘` | 实例释放即清本地盘；Colab 池自动同步就绪时由供给端自动检测 `.sync_token` 增量回传断点（长任务 >30m 脚本每 25m 写稳定偶数代断点）并在结束后自动回传产物与完整日志，正常上传不报抢救，同步失败进入限时抢救期间勿删目录或重提（[colab.md](colab.md)）。 |
-| `客户端直连` | 本机客户端主动连接看板（无需开放 SSH 端口）；看日志用 `labmon queue log`，轮换令牌用 `labmon host token --rotate`；文件按已有同步入口进出。 |
-| `主动上报` | 备用监控模式（Notebook `track()`/`attach`/`relay`），无 worker；Colab 新任务统一走统一 Colab 池 `colab:<池主>`（`labmon queue` 排队 + 池主本机 `labmon colab host`），旧实例按 [colab.md](colab.md) 保活与收尾。 |
-| `Windows` | 原生 PowerShell 经 `labmon queue` 跑，不切 WSL2；Python `subprocess` 先 `shutil.which("labmon")`；PowerShell 5.1 不用 `&&`（[lists.md](lists.md#清单行)）。 |
-| `Mac MPS` / `macOS` | 默认留 2 核给桌面；Apple Silicon 单卡互斥并导出 `LABMON_ACCEL=mps`；隔离副本可用 `git worktree add --detach` 或 `cp -cR`。 |
-| `TPU` / `纯 CPU` | `纯 CPU` 仅跑 `gpus=0`；`TPU` 按框架选设备，均守 `$LABMON_CPUS` 上限。 |
+| (none) | Default persistent Shared Drive lab host; **GPU idle keepalive** is managed by the worker — do not touch it. |
+| `Pool · <name>` (exclusive / open) | Register and operate via `pool[:<id>]` (exclusive pools disallow direct single-host submission). `par=N` covers the whole pool; `--gpus` and `gang=` are disallowed. Sync code via the entry SSH host. |
+| `From <who>` / `Borrowed` | Borrowing/returning is controlled on the dashboard. When on the same Shared Drive with no special hardware or multi-GPU needs, **submit to `pool[:<id>]` and raise `par` instead of adding a direct borrowed-host list** (the borrowed host claims jobs automatically and returns cleanly). Use a direct list only for different storage, unique hardware, or `gang=`/`--gpus`. The worker handles the owner's **GPU idle keepalive**. |
+| `Personal` / `Personal · Shared` | Available to the owner and invited members; owner has non-preemptive priority. Optional `--cpu-quota`/`--mem-quota`/`--vram-quota` prevent desktop lag. Running in place on a private local machine requires `--allow-outside-root`. |
+| `Timed return` / `External · Timed` / `External` | Always set `est_min=` for deadline admission. Pull and verify artifacts early before expiry. Renew with `labmon host edit --until`; before returning, run `worker rm` then `host return`. |
+| `Metered` | Billed hourly / by CU with a 24h cap; **submit new jobs to a managed Colab pool `colab:<owner>`**. When the user says "run on Colab", silently run `labmon colab pools --json` (`labmon colab pools` for humans) to inspect `drive_sync_ready`, `my_drive`, allowed `effective_targets`, specs/rates (`accel_specs`), pending invites, and your shared folder (if an invite is pending, remind the user to confirm their Google email and accept at `#/colab`; `my_drive.folder_id` is discovered automatically — never copy folder IDs by hand). Single pool: submit directly and report status. Multiple pools: match any clue uniquely, or reuse this project's existing pool from `labmon queue ls` while noting switching is possible. First time with multiple pools: list statuses once and recommend the best online, funded, low-queue pool for confirmation ([colab.md](colab.md#10-multi-pool-discovery-and-transparent-routing)). Member workflow: run `labmon colab drive-login` once locally (pure Python Drive-only OAuth, auto-fetches the team desktop client, zero external sync dependencies) → `labmon colab drive push` (lightweight code/config only; download datasets/base weights onto Drive via a lightweight CPU/low-cost job inside the Colab VM; isolate incremental deps with `python3 -m venv --system-site-packages .venv` reusing `PIP_CACHE_DIR=/tmp/labmon/pip-cache` without altering global Python) → `labmon queue new/add colab:<owner> jobs.txt --project <id>` (write "prefer L4, fall back to A100" as `# gpu=L4,A100`, whole-queue default via `queue new --gpu L4,A100`, VRAM floor via `# vram=20`; also supports `high_mem=`, `timeout_min=`, `max_cu=`, `drive=<subdir>`, `drive=none`, `pull=none`; `queue kill` keeps the warm instance by default, add `--release` to stop and release) → `labmon wait` (waits for output and full log delivery and prints `fetch_command`) → `labmon colab drive fetch` (browse with `labmon colab drive ls`). Members do not install `google-colab-cli` or run a Provider; pool owners run `labmon colab drive-login` + `labmon colab drive-setup` to enable both folder sharing and 3-stage VM auto-sync (never send wide Colab tokens to remote VMs). Stop legacy instances with `labmon colab stop` only after confirming outputs are delivered ([colab.md](colab.md)). |
+| `Local disk` | Standalone work disk, `$LABMON_SHARED=""`. Run `project init` first (use native ext4 on WSL2). Supports cross-host `after=`/`afterany=`, not `gang=`, `domain`, GPU Pools, or cross-disk registration moves. On `disk_low:`, run `worker clean` first. |
+| `Temp disk` | Local disk is wiped on release. With Colab auto-sync ready, the Provider watches `.sync_token` to incrementally upload checkpoints (long jobs > 30m should write stable even-generation checkpoints every 25m) and uploads outputs plus full logs on completion. Normal uploads do not trigger rescue; during timed rescue after a sync failure, do not delete directories or resubmit ([colab.md](colab.md)). |
+| `Agent link` | Client connects outbound to the dashboard (no inbound SSH port needed). View logs with `labmon queue log`, rotate tokens with `labmon host token --rotate`, and transfer files through the existing sync path. |
+| `Push link` | Fallback push-monitoring mode (Notebook `track()` / `attach` / `relay`), no worker. New Colab jobs use managed pool `colab:<owner>` (`labmon queue` + pool owner's `labmon colab host`). Handle legacy instances per [colab.md](colab.md). |
+| `Windows` | Run natively in PowerShell via `labmon queue` (do not switch to WSL2). In Python `subprocess`, call `shutil.which("labmon")` first. Avoid `&&` in PowerShell 5.1 ([lists.md](lists.md#queue-lines)). |
+| `Mac MPS` / `macOS` | Reserves 2 cores for the desktop by default; Apple Silicon is exclusive per job and exports `LABMON_ACCEL=mps`. Use `git worktree add --detach` or `cp -cR` for isolated copies. |
+| `TPU` / `CPU only` | `CPU only` runs `gpus=0` only; `TPU` selects its device per framework. Both obey `$LABMON_CPUS`. |
 
-*新增外部机用 `labmon host add <id> --ssh user@host`（零私钥上传，只授权看板公钥）或 `--transport agent`；绝不读取或上传用户本机私钥。*
+*Add external hosts with `labmon host add <id> --ssh user@host` (zero private-key upload; authorizes the dashboard public key only) or `--transport agent`. Never read or upload a user's private key.*
 
-## 主动通知用户
+## Notifying the user
 
-只在**必须由用户亲自操作或拍板、不然推进不下去**时（登录、验证码、授权、降级确认、扩算力、借卡、续租、删大文件、关键路径全阻），发一条短消息（首次接入尚未建立并登记 `monitor.toml` 前免发，项目登记后再按需推送）：
+Send a short notification **only when the user must act or decide personally before work can proceed** (sign-in, CAPTCHA, authorization, fallback approval, adding compute, borrowing, renewal, deleting large files, or fully blocked critical path). Exempt during initial onboarding before `monitor.toml` is created and registered:
 ```bash
-labmon notify send "一句话说明阻塞原因与需要用户做的事" [--project <id>] [--title "简短标题"]
+labmon notify send "One-line blocker summary and what the user needs to do" [--project <id>] [--title "Short title"]
 ```
-常规进度、瞬时错误与 `labmon wait` 已覆盖告警不发；被拦或限流时不循环重试、不换项目名绕开。
+Do not send routine progress, transient errors, or alerts already covered by `labmon wait`. On block or rate limit, do not retry in a loop or rename the project to bypass it.
 
-## 主动提报 labmon 问题与改进建议
+## Reporting labmon issues and suggestions
 
-遇到调度/推演/告警/命令异常（`--kind bug`）或使用摩擦/文档缺漏（`--kind friction` / `--kind idea`），**发现即直接提报，不等请示**；靠手动补偿绕过后当次务必顺手补报（留心告警误报/阈值失配、参数缺口、文档与实测不符）：
+Report scheduler, ETA, alert, or CLI bugs (`--kind bug`) and friction or doc gaps (`--kind friction` / `--kind idea`) **as soon as you encounter them, without asking first** — especially after working around an issue manually:
 ```bash
-labmon report "一句话现象或建议" --kind bug --host "主机 id" --at "11-13 14:30" --evidence "实际与预期、影响、脱敏日志片段"
+labmon report "One-line symptom or suggestion" --kind bug --host "<host-id>" --at "11-13 14:30" --evidence "Actual vs expected, impact, sanitized log snippet"
 ```
-脱敏提交，不含密码与令牌；推测注明推测；不改 labmon 代码。
+Sanitize all submissions (no passwords or tokens), mark hypotheses as hypotheses, and do not edit the labmon repo.
 
-## 结束一个项目
+## Archiving a project
 
-项目结束执行 `labmon project archive <id>` 归档（撤登记与指令、停采集、保留数据）；恢复用 `labmon project restore <id>`。
+When a project wraps up, run `labmon project archive <id>` (removes registration and overrides, stops collection, preserves data). Restore later with `labmon project restore <id>`.
+
+---
+
+## 中文速查
+
+- [红线（Non-negotiable rules）](#non-negotiable-rules)
+- [首次接入与老项目体检](#first-time-setup-and-project-onboarding)
+- [统一实验流程](#unified-experiment-workflow)
+- [多算力异构选机与分流](#heterogeneous-compute-routing)
+- [主机标签对照表](#extra-steps-by-host-tag)
+- [主动通知用户](#notifying-the-user)
+- [主动提报问题](#reporting-labmon-issues-and-suggestions)
+- [结束与归档项目](#archiving-a-project)
+- 附件：[清单与目录 lists.md](lists.md) · [告警处置 alerts.md](alerts.md) · [挂 wait sessions.md](sessions.md) · [Colab 细则 colab.md](colab.md)

@@ -175,8 +175,8 @@ if (h.ephemeral && isColabHost(h) && !cur.member_auto) {
             self.assertIn("FEATURE_NEEDS", txt, f"{rel} 缺少 FEATURE_NEEDS 核对要求（#690 Q8）")
             self.assertIn("test_caps_ratchet.py", txt, f"{rel} 缺少 test_caps_ratchet.py 棘轮核对要求")
 
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("labmon/caps.py", readme, "README.md 模块列表未登记 labmon/caps.py")
+        for rel in ("README.md", "README.en.md"):
+            self.assertIn("labmon/caps.py", (ROOT / rel).read_text(encoding="utf-8"), rel)
 
 
 class CapsSourceScanTest(LargeTest):

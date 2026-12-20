@@ -3013,7 +3013,7 @@ function gpuTiles(cards) {
 let HTIP = null;                 // 当前打开的问号微提示：{key, btn}
 let HTIP_CFG = {tips: {}, moreHtml: null, closeIcon: () => "✕"};
 function helpTipConfig(cfg) { HTIP_CFG = {...HTIP_CFG, ...cfg}; }
-const helpTipTitle = (key, spec) => { const tk = `htip_t_${key}`; return langResolved() === "en" && I18N?.en?.common?.[tk] ? t(`common.${tk}`) : (spec?.title || ""); };
+const helpTipTitle = (_key, spec) => spec?.title || "";
 function helpTip(key) {
   const spec = HTIP_CFG.tips?.[key];
   if (!spec) return "";

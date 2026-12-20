@@ -1567,7 +1567,7 @@ function checkUiPlainLanguage(ctx) {
     const helpDump = run(OA, `JSON.stringify({
       secs: HELP_SECTIONS.map(s => [s.title, s.short, s.intro, ...(s.blocks || []).flatMap(b => [b.h, ...(b.items || [])])]),
       tips: Object.values(HELP_TIPS).map(x => [x.title, x.def, ...(x.pts || [])]),
-      deeps: Object.values(HELP_DEEP_SPECS).map(x => [x.title, x.hint || ""]),
+      deeps: Object.values(HELP_DEEP_SPECS).map(x => x.label),
     })`);
     checkCopy("帮助词典 HELP_SECTIONS/HELP_TIPS", helpDump);
   });
