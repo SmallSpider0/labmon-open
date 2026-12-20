@@ -63,6 +63,7 @@ class ExternalDiskTest(MediumTest):
         self.assertEqual(work["b"], local)
         self.assertEqual(self.wd.total_bytes(), local)
         self.assertNotIn("ext_paths", str(work))
+        self.assertNotIn("users", work)
         for name in ("datasets", "weights"):
             unit = self.wd.ix["units"][str(self.root / name) + "/."]
             self.assertTrue(unit["partial"])
@@ -312,7 +313,7 @@ class ExternalDiskTest(MediumTest):
         self.assertNotIn("other", [n["name"] for n in tree["nodes"].values()])
         full = disk.local_view(src, host, cfg, None)
         nodes = {n["name"]: n for n in disk.storage_tree(full, NOW)["nodes"].values()}
-        for name, b in (("全盘", work["b"]), ("系统与未归属", rest), ("orbit", code + cache + scratch),
+        for name, b in (("全盘", work["b"]), ("系统与未归属", rest + code + cache + scratch + hidden), ("orbit", code + cache + scratch),
                         (".tmp 临时", scratch), ("other", hidden), ("weights", 0), ("datasets", local), ("large", 0)):
             self.assertEqual(nodes[name]["b"], b, name)
         snap = {"hosts": [host], "disk": summary, "projects": []}
@@ -337,3 +338,239 @@ class ExternalDiskTest(MediumTest):
         self.assertEqual([nodes[k]["b"] for k in ("全盘", "weights", "其余占用", "item")], [12, 12, 12, 0])
         resource, = disk.public_resources(view, {}, NOW)
         self.assertEqual((resource["b"], resource["external"]), (1000, True))
+
+    def _devices(self, *links):
+        """临时目录内只模拟跨设备，文件内容、解析、列目录和块数均走真实文件系统。"""
+        real_stat = os.stat
+        targets = {str(p) for p in links}
+
+        def sample(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if str(path) in targets and kwargs.get("follow_symlinks", True):
+                return mock.Mock(st_dev=st.st_dev + 1, st_mode=st.st_mode, st_blocks=st.st_blocks, st_mtime=st.st_mtime)
+            return st
+
+        return mock.patch.object(os, "stat", side_effect=sample)
+
+    def test_user_units_and_hot_balance(self):
+        alice, bob = (self.root / "users" / u for u in ("ALICE", "bob"))
+        project = alice / "projects" / "folder"
+        code = self._write(project / "code", 4096)
+        loose = self._write(alice / "projects" / "extra" / "model", 8192)
+        hot = self._write(bob / "notes" / "file", 4096)
+        cold = self._write(self.outside / "alice" / "data", 32768)
+        (alice / "d_drive").symlink_to(self.outside / "alice")
+        (bob / "same").symlink_to(self.outside / "alice")
+        (bob / "internal").symlink_to(project)
+        (self.root / "datasets" / "more").symlink_to(self.outside / "alice")
+        pmap = {str(project): "orbit"}
+        self.wd.want(pmap)
+        with self._devices(alice / "d_drive", bob / "internal", self.root / "datasets" / "more"):
+            units = {p: self.wd.scanner(p, NOW, lambda: None) for p in self.wd.lister(self.wd.forced(), lambda: None)}
+        self.assertIn(str(bob) + "/.", units)
+        self.wd.ix = {"units": units}
+        error = AssertionError("主线程禁 IO")
+        with mock.patch.object(os, "stat", side_effect=error), mock.patch.object(os, "scandir", side_effect=error), \
+                mock.patch("builtins.open", side_effect=error), mock.patch.object(shutil, "disk_usage", side_effect=error):
+            work, _ = self.wd.summary(pmap)
+        self.assertEqual(list(work["projects"]), ["orbit"])
+        self.assertEqual(work["projects"]["orbit"]["b"], code)
+        a, b = work["users"]["ALICE"], work["users"]["bob"]
+        self.assertEqual((a["b"], b["b"], a["ext_b"]), (loose, hot, cold))
+        self.assertEqual(a["ext"][0]["name"], "d_drive")
+        self.assertNotIn("ext", b)
+        self.assertEqual(work["common"]["other"], 0)
+        self.assertEqual(work["b"], code + loose + hot)
+        self.assertEqual(self.wd.total_bytes(), work["b"])
+        self.assertEqual(len(work["ext_mounts"]), 1)
+        from labmon.worker.measure import MeasureMixin
+        meter = MeasureMixin()
+        meter.storage, meter.disk_gate = {"work": work}, None
+        meter.disk_events({}, {"disk_quota_gb": (work["b"] + cold / 2) / config.GIB})
+        self.assertFalse(meter.disk_gate["on"])
+        self.hosts.write_text(f'[[hosts]]\nid="gpu-ext"\nssh="gpu-ext"\nstandalone=true\ndata_root="{self.root}"\n')
+        host = fixtures.host_entry(config.active_hosts()[0], {"storage": meter.storage})
+        tree = self._query("boss", dict(hosts=[host], disk=disk.view([host], NOW), projects=[]))
+        self.assertEqual(tree["node"]["b"], work["b"])
+        member = next(c for c in tree["children"] if c.get("owner") == "ALICE")
+        self.assertEqual((member["b"], member["ext_b"]), (code + loose, cold))
+        children = tree["descendants"][member["node_id"]]["children"]
+        self.assertEqual({c["name"]: c["b"] for c in children}, {"orbit": code, "未登记目录": loose, "d_drive": cold})
+
+    def test_user_cache_rotation_and_shared_budget(self):
+        keys, links = [], []
+        for name in ("alice", "bob"):
+            base = self.root / "users" / name
+            base.mkdir(parents=True)
+            keys.append(str(base) + "/.")
+            for folder in ("a", "b", "c"):
+                for i in range(20):
+                    self._write(self.outside / folder / str(i), 4096)
+                links.append(base / folder)
+                links[-1].symlink_to(self.outside / folder)
+        self.wd.ix = {"units": {}}
+        clock = self._scan_clock()
+        with self._devices(*links), mock.patch.object(worker, "USER_DIR_BUDGET_S", 0.006), \
+                mock.patch.object(worker, "USER_ROUND_BUDGET_S", 0.012):
+            def scan(key, now):
+                unit = self.wd.scanner(key, now, lambda: clock.advance(0.001))
+                self.wd.ix["units"][key] = unit
+                return self.wd.summary()[0]["users"][key.split("/")[-2]]
+
+            first = scan(keys[0], NOW)
+            self.assertTrue(first["ext_partial"])
+            self.assertGreater(first["ext_b"], 0)
+            self.assertTrue(all(item["partial"] for item in first["ext"]))
+            second = scan(keys[1], NOW)
+            self.assertEqual(second["ext_b"], 0)
+            self.assertTrue(second["ext_partial"])
+            with mock.patch.object(worker, "_scan_links", side_effect=AssertionError("热盘重扫不得穿透缓存")):
+                self.assertEqual(scan(keys[0], NOW + 3600), first)
+            again = scan(keys[0], NOW + 7 * 3600)
+            before = {x["name"]: x["b"] for x in first["ext"]}
+            self.assertTrue(any(x["b"] and not before[x["name"]] for x in again["ext"]))
+
+    def _member_snapshot(self):
+        from labmon import projects
+        for name, role in (("boss", "admin"), ("alice", "user"), ("bob", "user")):
+            fixtures.add_account(name, role)
+        for pid, name in (("orbit", "alice"), ("legacy", "alice"), ("hidden", "bob")):
+            projects.put_config(pid, f'id = "{pid}"\ntitle = "{pid}"\n', owner=name)
+        self.hosts.write_text('[[hosts]]\nid="gpu-ext"\nssh="gpu-ext"\nstandalone=true\ndata_root="/work"\nusers=["*"]\n')
+        cfg = config.active_hosts()[0]
+
+        def member(b, size, name, partial=False):
+            return dict(b=b, ext_b=size, ext_partial=partial, top=[["notes", b, NOW]],
+                        ext=[dict(name=name, b=size, m=NOW, is_dir=True, partial=partial)])
+
+        work = dict(root="/work", b=200, t=NOW, projects={
+            "orbit": dict(dir="users/ALICE/projects/train", b=40, d24=10, top=[["ckpt", 40, NOW]]),
+            "legacy": dict(dir="projects/legacy", b=20, d24=-2),
+            "hidden": dict(dir="users/bob/projects/hidden", b=31)},
+            users={"alice": member(5, 40, "drive"), "ALICE": member(10, 30, "drive"),
+                   "bob": member(21, 777, "private"), "carol": member(0, 90, "cold", True),
+                   "dawn": member(0, 100, "cold"), "eve": member(0, 0, "waiting", True)},
+            public_units=[dict(u="datasets/sample", b=30, t=NOW)],
+            ext_mounts=[dict(path="/mnt/ext/bob", total=888, used=777, free=111)])
+        sg = dict(work=work, local={"orbit": dict(cache=7, scratch=3)}, own=200)
+        host = fixtures.host_entry(cfg, {"storage": sg}, now=NOW)
+        host["work_disk"] = disk.host_work_disk(host, cfg, NOW)
+        return dict(hosts=[host], disk=disk.view([host], NOW), projects=[])
+
+    def _query(self, who, snap, **kw):
+        ident = users.Ident(who, "admin" if who == "boss" else "user", frozenset({"read"}), "session", "")
+        return api.disk_query(ident, snap, dict(domain="local:gpu-ext", depth="3", **kw), public=False)
+
+    def test_local_members_permissions_and_subtrees(self):
+        snap = self._member_snapshot()
+        root = self._query("boss", snap)
+        self.assertEqual(root["node"]["b"], sum(n["b"] for n in root["children"]))
+        self.assertEqual(root["node"]["b"], 200)
+        people = {n["owner"]: n for n in root["children"] if n["kind"] == "person"}
+        self.assertEqual(list(people), ["alice", "bob", "dawn", "carol", "eve"])
+        alice = people["alice"]
+        self.assertEqual((alice["b"], alice["ext_b"], alice["d24"]), (85, 70, 8))
+        self.assertTrue(people["eve"]["has_children"] and people["eve"]["ext_partial"])
+        mine = self._query("alice", snap)
+        self.assertEqual({n["name"] for n in mine["children"]}, {"alice", "公共资源"})
+        self.assertEqual(mine["node"]["b"], 115)
+        kids = mine["descendants"][alice["node_id"]]["children"]
+        self.assertEqual(sum(n["b"] for n in kids if n.get("external")), 70)
+        project = next(n for n in kids if n["name"] == "orbit")
+        self.assertEqual((project["kind"], project["b"], project["d24"]), ("project", 50, 10))
+        self.assertEqual({n["name"] for n in mine["descendants"][project["node_id"]]["children"]},
+                         {"ckpt", ".tmp 缓存", ".tmp 临时"})
+        with self.assertRaises(users.Denied) as exc:
+            self._query("alice", snap, node_id=people["bob"]["node_id"])
+        self.assertEqual(exc.exception.code, 404)
+        ident = users.Ident("alice", "user", frozenset({"read"}), "session", "")
+        pub = api.disk_query(ident, snap, {}, public=True)["data"]
+        view = users.view(ident, snap)
+        for source in (mine, pub, view["disk"], view["hosts"][0]["status"]["storage"], view["hosts"][0]["work_disk"]):
+            for value in ("bob", "private", "hidden", "carol", "ext_mounts"):
+                self.assertNotIn(value, str(source))
+        self.assertNotIn("work_b", view["disk"]["domains"][0])
+        self.assertEqual(mine["domains"][0]["work_b"], 115)
+        self.assertEqual(self._query("alice", snap, q="bob")["total"], 0)
+        self.assertEqual(self._query("bob", snap)["node"]["b"], 82)
+        self.assertEqual(self._query("boss", snap), root)
+
+    def test_old_work_and_personal_layout(self):
+        snap = self._member_snapshot()
+        host = snap["hosts"][0]
+        cfg = config.active_hosts()[0]
+        work = host["status"]["storage"]["work"]
+        del work["users"]
+        src = snap["disk"]["domains"][0]
+        for h in (host, cfg):
+            tree = disk.storage_tree(disk.local_view(src, host, h, None), NOW)
+            people = {n["owner"]: n["b"] for n in tree["children"][tree["root"]] if n["kind"] == "person"}
+            self.assertEqual(people, {"alice": 70, "bob": 31})
+        private = dict(cfg, owner="alice")
+        work["projects"]["orbit"]["dir"] = "users/stray/projects/train"
+        tree = disk.storage_tree(disk.local_view(src, host, private, None), NOW)
+        self.assertTrue(any(n["kind"] == "person" for n in tree["children"][tree["root"]]))
+        for p in work["projects"].values():
+            p.pop("dir")
+        tree = disk.storage_tree(disk.local_view(src, host, private, None), NOW)
+        self.assertEqual({n["kind"] for n in tree["children"][tree["root"]]}, {"projects", "public", "misc"})
+
+    def test_user_detail_caps_and_mount_device_identity(self):
+        base = self.root / "users" / "alice"
+        size = self._write(self.outside / "file", 4096)
+        links = []
+        for i in range(14):
+            self._write(base / str(i) / "file", 4096)
+            links.append(base / ("drive" + str(i)))
+            links[-1].symlink_to(self.outside / "file")
+        with self._devices(*links):
+            work, _ = self._summary()
+        user = work["users"]["alice"]
+        self.assertEqual((len(user["ext"]), len(user["top"])), (12, 8))
+        self.assertEqual((user["b"], user["ext_b"], work["b"]), (14 * size,) * 3)
+        self.assertTrue(user["ext_partial"])
+        unit = self.wd.ix["units"][str(base) + "/."]
+        dev, = unit["ext_devs"]
+        units = self.wd.ix["units"]
+        for i in range(9):
+            path = str(self.root / "users" / str(i)) + "/."
+            units[path] = dict(b=0, t=NOW + i + 1, ext_devs=[dev + i], ext_mounts=[dict(path=str(i))])
+        units[str(self.root / "weights") + "/."] = dict(b=0, t=NOW + 10, ext_devs=[dev], ext_mounts=[dict(path="/mnt/ext")])
+        result = self.wd.summary()[0]
+        self.assertEqual(len(result["ext_mounts"]), 8)
+        self.assertEqual(result["ext_mounts"][0]["path"], "/mnt/ext")
+        self.assertNotIn("ext_devs", str(result))
+
+    def test_user_stalled_rescan_retains_bytes_and_exits(self):
+        base = self.root / "users" / "alice"
+        base.mkdir(parents=True)
+        key = str(base) + "/."
+        path = base / "drive"
+        path.symlink_to(self.outside)
+        cold = self._write(self.outside / "data", 4096)
+        with self._devices(path):
+            first = self.wd.scanner(key, NOW, lambda: None)
+            self.wd.ix = {"units": {key: first}}
+            scan = os.scandir
+            blocked, release = threading.Event(), threading.Event()
+
+            def wait(directory):
+                if directory == str(self.outside):
+                    blocked.set()
+                    release.wait(3)
+                return scan(directory)
+
+            with mock.patch.object(os, "scandir", side_effect=wait), mock.patch.object(worker, "USER_ROUND_BUDGET_S", 0.1):
+                try:
+                    now = NOW + worker.USER_LINK_GAP_S
+                    self.wd.start(now, key, lambda pace: self.wd.scanner(key, now, pace), None)
+                    self.assertTrue(blocked.wait(1))
+                    self.wd.job[0].join(1)
+                    self.assertFalse(self.wd.job[0].is_alive())
+                    self.wd.done()
+                    cached = self.wd.summary()[0]["users"]["alice"]
+                    self.assertEqual((cached["b"], cached["ext_b"]), (0, cold))
+                    self.assertTrue(cached["ext_partial"] and cached["ext"][0]["partial"])
+                finally:
+                    release.set()
+                    self.wd.link_thread.join(1)

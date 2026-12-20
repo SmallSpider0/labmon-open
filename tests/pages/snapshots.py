@@ -481,6 +481,43 @@ def _fleet(mine_host: dict) -> dict:
             "names": {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线"}}
 
 
+def local_disk_host(hid: str) -> dict:
+    """合成独立机心跳，预览和页面测试统一经 local_view 生成树。"""
+    gib = 2 ** 30
+    t = NOW - 120
+    private = hid == "workstation"
+    root = "/work"
+    folder = "projects/orbit" if private else "users/alice/projects/orbit"
+    project = dict(dir=folder, b=22 * gib, m=NOW - 1800, d24=2 * gib, top=[["ckpts", 22 * gib, NOW - 1800]])
+    tmp = dict(cache=int(8.2 * gib), scratch=int(2.3 * gib), m=NOW - 3600)
+    work = dict(root=root, t=t, projects={"orbit": project}, common=dict(tmp=tmp["cache"] + tmp["scratch"]), public_units=[])
+    if not private:
+        def member(hot, cold, partial=False):
+            return dict(b=hot * gib, m=t if hot else None, top=[["notes", hot * gib, t]] if hot else [],
+                        ext_b=cold * gib, ext_partial=partial,
+                        ext=[dict(name="d_drive", b=cold * gib, m=t - 86400, is_dir=True, partial=partial)])
+
+        work["users"] = {"alice": member(0, 180), "bob": member(12, 320), "carol": member(0, 1500, True)}
+        work["common"].update(datasets=4 * gib, other=2 * gib)
+        work["ext_mounts"] = [dict(path="/mnt/ext", total=int(5.5 * 2 ** 40), used=int(3.4 * 2 ** 40), free=int(2.1 * 2 ** 40))]
+        work["public_units"] = [
+            dict(u="datasets/.", b=4 * gib, ext_b=90 * gib, n=12, m=NOW - 7200, cold=0, t=t, partial=True, children=[
+                dict(name="local-cache", b=4 * gib, n=12, m=NOW - 7200, cold=0, is_dir=True),
+                dict(name="corpus-ext", b=90 * gib, n=1200, m=NOW - 86400 * 30, cold=30 * gib, is_dir=True, external=True)]),
+            dict(u="weights/.", b=0, ext_b=int(7.5 * gib), n=0, m=None, cold=0, t=t, partial=True, children=[
+                dict(name="encoder-ext", b=int(7.5 * gib), n=3, m=NOW - 86400 * 95, cold=int(7.5 * gib), is_dir=True, external=True)])]
+    work["b"] = project["b"] + sum(work["common"].values()) + sum(r["b"] for r in work.get("users", {}).values())
+    return dict(id=hid, standalone=True, data_root=root, owner="boss" if private else None,
+                status=dict(storage=dict(work=work, local={"orbit": tmp})))
+
+
+def _local_domain(hid: str) -> dict:
+    work = local_disk_host(hid)["status"]["storage"]["work"]
+    df = dict(total=5.0e11, free=3.1e11, used=1.9e11, t=work["t"])
+    return DK.domain_summary(dict(work, domain_id="local:" + hid, kind="local", host=hid, df=df,
+                                  at=work["t"], pending=0, work_b=work["b"]))
+
+
 def _disk() -> dict:
     owner = lambda name, b, **kw: {  # noqa: E731
         "name": name, "person": True, "public": False, "dirs": [name.lower()], "b": b, "n": 150237, "m": NOW - 900, "cold": 2e8, "d24": 7e9, "d7": 8.5e9,
@@ -497,8 +534,7 @@ def _disk() -> dict:
          "domains": [
              {"domain_id": "@shared", "kind": "shared", "df": {"total": 1.1e12, "free": 2.2e11, "used": 8.75e11, "t": NOW}, "at": NOW - 60, "pending": 3},
              {"domain_id": "bay", "kind": "shared", "df": {"total": 2.0e12, "free": 9.0e11, "used": 1.1e12, "t": NOW - 90}, "at": NOW - 90, "pending": 0},
-             {"domain_id": "local:gpu-ext", "kind": "local", "host": "gpu-ext", "df": {"total": 5.0e11, "free": 3.1e11, "used": 1.9e11, "t": NOW - 120}, "at": NOW - 120, "pending": 0,
-              "ext_mounts": [{"path": "/mnt/ext", "total": int(5.5 * 2 ** 40), "used": int(3.4 * 2 ** 40), "free": int(2.1 * 2 ** 40)}]},
+             _local_domain("gpu-ext"), _local_domain("workstation"),
          ],
          "owners": [owner("OWNER", 1.78e11, limit=200), owner("ME", 1.2e11, limit=100, over=True), owner("PERSON3", 5e10),
                     {"name": "公共", "person": False, "public": True, "dirs": [".vscode-server", "datasets", "envs", "labmon", "weights"], "b": 4.5e10, "n": 460, "m": NOW - 5000, "cold": 1.2e10, "d24": 1.5e9, "d7": 2e9, "t0": NOW - 7000, "pending": 0, "limit": None, "over": False,

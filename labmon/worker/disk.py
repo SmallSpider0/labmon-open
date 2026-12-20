@@ -64,6 +64,9 @@ SCAN_SAVE_S = 10         # 一件接一件做的时候索引最多这么久写�
 EXT_DIR_BUDGET_S = 10
 EXT_UNIT_BUDGET_S = 20
 EXT_RETRY_S = 60
+USER_DIR_BUDGET_S = 6
+USER_ROUND_BUDGET_S = 18
+USER_LINK_GAP_S = 6 * 3600
 EXT_IO_GRACE_S = 1  # 留给挂点采样和收尾，单次系统调用卡住时也能交还扫描线程
 
 
@@ -98,7 +101,7 @@ def dot(d):
     return _P.norm_path(d).rstrip("/") + "/."
 
 
-def scan_units(root, split, pace, prune=None, skip=()):
+def scan_units(root, split, pace, prune=None, skip=(), *, split_children=None):
     """扫描单位 {路径: 目录自身的修改时刻}：一级目录下的各子目录（拆过的再往下一层），以及根、各一级目录（与拆过的目录）本层的文件（键为 <目录>/.）。
     prune（容器根盘，LocalDisk 给开机时刻）：ctime 早于它的目录整棵不要（overlay 上开机以后动过的目录都已复制到上层、ctime 晚于开机，
     早于开机的只在镜像层里，下面没有新写入）；不跨文件系统（共享盘、/proc 等挂载点不进），skip 里的也不进。"""
@@ -129,7 +132,7 @@ def scan_units(root, split, pace, prune=None, skip=()):
             ep = _P.norm_path(e.path)
             if prune is not None and (ep in skip_n or st.st_dev != dev or st.st_ctime < prune):
                 continue
-            if depth == 0 or ep in split_n:
+            if depth == 0 or ep in split_n or d == split_children:
                 walk(ep, depth + 1)
             else:
                 out[ep] = st.st_mtime
@@ -145,7 +148,7 @@ def _empty_link(entry):
     return dict(name=entry.name, b=0, n=0, cold=0, m=None, is_dir=False)
 
 
-def _linked_resource(entry, scan_root, root_dev, now, pace, devices, folders):
+def _linked_resource(entry, scan_root, root_dev, now, pace, devices, folders, user):
     """只解析直属链接，先收集设备与目录，递归另算预算。"""
     child = _empty_link(entry)
     pace()
@@ -156,7 +159,9 @@ def _linked_resource(entry, scan_root, root_dev, now, pace, devices, folders):
         child["partial"] = True
         return child
     child["is_dir"] = stat.S_ISDIR(st.st_mode)
-    if st.st_dev == root_dev and _P.path_under(real, scan_root):
+    same, inside = st.st_dev == root_dev, _P.path_under(real, scan_root)
+    # 公共资源沿用原来的宽口径。成员链接必须同时跨设备且在根外。
+    if (same and inside) or (user and (same or inside)):
         return child
     child["external"] = True
     if st.st_dev not in devices and len(devices) < 8:
@@ -170,35 +175,46 @@ def _linked_resource(entry, scan_root, root_dev, now, pace, devices, folders):
     return child
 
 
-def _scan_links(entries, scan_root, root_dev, now, pace, previous, run_links):
+def _scan_links(entries, scan_root, root_dev, now, pace, previous, run_links, *, user_budget=None):
     """独立交回目录统计，挂点采样超时也保留已扫字节。"""
     completed = []
+    # 单个系统调用失去响应时，仍能取回本轮已确认的外链和上次的字节数。
+    cached = {c["name"]: c for c in previous.get("children", ()) if c.get("external")}
+    progress = {}
+    budget = EXT_UNIT_BUDGET_S if user_budget is None else user_budget
 
     def scan(tick):
-        links, result, devices = _link_stats(entries, scan_root, root_dev, now, tick, previous)
+        links, result, devices = _link_stats(entries, scan_root, root_dev, now, tick, cached, previous.get("ext_next"),
+                                            budget, user_budget is not None, progress)
         completed.append((links, result))
-        mounts = _external_mounts(devices, tick)
-        return links, dict(result, ext_mounts=mounts) if mounts else result
+        mounts, devs = _external_mounts(devices, tick)
+        return links, dict(result, ext_mounts=mounts, ext_devs=devs) if mounts else result
 
-    result = run_links(scan, pace) if run_links else scan(pace)
+    wait = budget + EXT_IO_GRACE_S if user_budget is None else budget
+    result = run_links(scan, pace, wait) if run_links else scan(pace)
     if result is not None:
         return result
     if completed:
         links, extra = completed[0]
         return links, dict(extra, ext_pending=True)
-    cached = {c["name"]: c for c in previous.get("children", ()) if c.get("external")}
-    links = [dict(cached.get(e.name) or _empty_link(e), partial=True) for e in entries]
+    links = [dict(progress.get(e.name) or cached.get(e.name) or _empty_link(e), partial=True) for e in entries]
     return links, {"partial": True, "ext_pending": True}
 
 
-def _link_stats(entries, scan_root, root_dev, now, pace, previous):
-    deadline = _C.time.monotonic() + EXT_UNIT_BUDGET_S
+def _link_stats(entries, scan_root, root_dev, now, pace, cached, cursor, budget, user, progress):
+    deadline = _C.time.monotonic() + budget
     devices, folders = {}, []
-    links = [_linked_resource(e, scan_root, root_dev, now, pace, devices, folders) for e in entries]
+    links = []
+    for e in entries:
+        if user and _C.time.monotonic() >= deadline:
+            child = dict(cached.get(e.name) or _empty_link(e), partial=True)
+        else:
+            child = _linked_resource(e, scan_root, root_dev, now, pace, devices, folders, user)
+        links.append(child)
+        if child.get("external"):
+            progress[e.name] = cached.get(e.name, child) if child["is_dir"] else child
     result = {}
-    cached = {c["name"]: c for c in previous.get("children", ()) if c.get("external") and c.get("is_dir")}
     # 游标独立于最大的 32 项，避免小目录永远轮不到。首次优先补未采样的目录。
-    cursor = previous.get("ext_next")
 
     def order(pair):
         name = pair[0]["name"]
@@ -212,10 +228,14 @@ def _link_stats(entries, scan_root, root_dev, now, pace, previous):
             child["partial"] = True
             continue
         tree = _scan_unit(real, now, pace, None, None, external_tree=True,
-                          deadline=min(deadline, start + EXT_DIR_BUDGET_S))
+                          deadline=min(deadline, start + (USER_DIR_BUDGET_S if user else EXT_DIR_BUDGET_S)))
         child.update(b=tree["b"], n=tree["n"], m=tree["m"], cold=sum(tree["age"][_P.COLD_BUCKET:]))
         if tree.get("partial"):
+            old = cached.get(child["name"])
+            if user and old and old["b"] > child["b"]:
+                child.update(old)
             child["partial"] = True
+        progress[child["name"]] = child
         if tree.get("timed_out"):
             result["ext_pending"] = True
     if "ext_next" in result:
@@ -242,7 +262,7 @@ def scan_unit(path, now, pace, prune=None, since=None, *, root=None, previous=No
     return _scan_unit(path, now, pace, prune, since, root=root, previous=previous, run_links=run_links)
 
 
-def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_links=None, external_tree=False, deadline=None):
+def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_links=None, external_tree=False, deadline=None, user_entries=None):
     p_norm = _P.norm_path(path) if not str(path).endswith("/.") else (str(path)[:-2].replace("\\", "/") + "/.")
     flat = p_norm.endswith("/.")
     b = n = 0
@@ -294,7 +314,9 @@ def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_l
                 continue
             # 外链树内跳过全部次级链接和重解析点，防止回环。
             isdir = stat.S_ISDIR(st.st_mode)
-            if (public_flat or external_tree or isdir) and _OS.is_reparse_point(e.path, st):
+            if (user_entries is not None or public_flat or external_tree or isdir) and _OS.is_reparse_point(e.path, st):
+                if user_entries is not None:
+                    user_entries.append((e, st.st_mtime_ns))
                 if public_flat:
                     entries.append(e)
                 continue
@@ -426,7 +448,7 @@ class Disk:
         previous = ((self.ix or {}).get("units") or {}).get(u, {})
         return scan_unit(u, now, pace, root=self.root, previous=previous, run_links=self.run_links)
 
-    def run_links(self, scan, pace):
+    def run_links(self, scan, pace, budget):
         """单次系统调用可能挂住。每盘最多留一个外链线程，超时后普通单位继续扫。"""
         if self.link_thread is not None and self.link_thread.is_alive():
             return None
@@ -446,7 +468,7 @@ class Disk:
 
         self.link_thread = threading.Thread(target=run, daemon=True)
         self.link_thread.start()
-        self.link_thread.join(EXT_UNIT_BUDGET_S + EXT_IO_GRACE_S)
+        self.link_thread.join(budget)
         if self.link_thread.is_alive():
             stopped.set()
             return None
@@ -562,6 +584,8 @@ class Disk:
                 changed = r.get("b") is None or abs(new["b"] - r["b"]) > 2 ** 20 or new["n"] != r.get("n")
                 gap = SCAN_HOT_S if changed else min(SCAN_MAX_S, 2 * r.get("gap", SCAN_HOT_S))
                 delay = EXT_RETRY_S if new.get("ext_pending") else max(gap, SCAN_COST * s)
+                if new.get("ext_due"):
+                    delay = min(delay, new["ext_due"] - now)
                 units[what] = dict(new, t=round(now), s=round(s, 1), pb=r.get("b"), pt=r.get("t"), gap=gap,
                                    due=round(now + delay))
             else:                                     # 出错：一天后再试
@@ -697,8 +721,8 @@ def _mount_points():
 def _external_mounts(devices, pace):
     """扫描线程按设备各取一次容量，心跳只读已完成的样本。"""
     points = _mount_points() if devices else ()
-    mounts = []
-    for path, is_dir in devices.values():
+    mounts, devs = [], []
+    for dev, (path, is_dir) in devices.items():
         pace()
         mount = _P.matching_mount(path, points) or (path if is_dir else os.path.dirname(path))
         try:
@@ -706,13 +730,14 @@ def _external_mounts(devices, pace):
         except OSError:
             continue
         mounts.append(dict(path=mount, total=usage.total, used=usage.used, free=usage.free))
-    return mounts
+        devs.append(dev)
+    return mounts, devs
 
 
 class WorkDisk(Disk):
     """独立主机隔离工作盘（<data_root>）的限速轮流扫描（#114）：直接复用 Disk 与 Pace(LOCAL_IOPS)，
     工作盘统计范围为 <data_root>（projects/、datasets/、weights/、envs/、labmon/、.tmp/ 等）。
-    仅为公共资源直属外链单独统计目标大小，不计入工作盘占用。
+    为公共资源与成员目录直属外链单独统计目标大小，不计入工作盘占用。
     索引本地化存于 <HOME>/disk/index.json（无需跨机扫描租约），仅将精简汇总 storage.work 写入 status.json 带回看板。"""
     key = "wscan"
     iops = LOCAL_IOPS
@@ -723,6 +748,8 @@ class WorkDisk(Disk):
         self.dir = os.path.join(_C.HOME, "disk")
         self.ixf = os.path.join(self.dir, "index.json")
         self.mine = True
+        self.users_root = self.root.rstrip("/") + "/users"
+        self.user_round_end, self.user_spent = 0, 0
 
     def lease(self, now):
         if self.ix is None:
@@ -747,7 +774,44 @@ class WorkDisk(Disk):
         return out
 
     def lister(self, split, pace):
-        return scan_units(self.root, self.splits(split), pace)
+        # 列到 users 时就地拆开各账号，避免为生成 split 再遍历一次。
+        return scan_units(self.root, self.splits(split), pace, split_children=self.users_root)
+
+    def scanner(self, u, now, pace):
+        if not u.endswith("/.") or u[:-2].rpartition("/")[0] != self.users_root:
+            return super().scanner(u, now, pace)
+        entries = []
+        out = _scan_unit(u, now, pace, None, None, root=self.root, user_entries=entries)
+        if not entries:
+            return out
+        previous = ((self.ix or {}).get("units") or {}).get(u, {})
+        # 热盘可提前重扫。只有链接本身变化才使外链缓存提前失效。
+        sig = {e.name: mt for e, mt in entries}
+        if previous.get("ext_sig") != sig:
+            previous = {}
+        cached = {k: v for k, v in previous.items() if k.startswith("ext_") or k == "children"}
+        if previous.get("ext_due", 0) > now:
+            out.update(cached)
+            return out
+        if now >= self.user_round_end:
+            self.user_round_end, self.user_spent = now + SCAN_LIST_S, 0
+        budget = USER_ROUND_BUDGET_S - self.user_spent
+        if budget <= 0:
+            out.update(cached)
+            out.update(ext_due=self.user_round_end, ext_partial=True, ext_sig=sig,
+                       children=[dict(c, partial=True) for c in cached.get("children", ())])
+            return out
+        start = _C.time.monotonic()
+        links, extra = _scan_links([e for e, _ in entries], _P.norm_path(os.path.realpath(self.root)),
+                                   os.stat(self.root).st_dev, now, pace, previous, self.run_links, user_budget=budget)
+        self.user_spent += _C.time.monotonic() - start
+        external = [c for c in links if c.get("external")]
+        out.update(ext_sig=sig, ext_at=now, ext_due=now + USER_LINK_GAP_S, children=external,
+                   ext_partial=bool(extra.get("partial") or extra.get("ext_pending")), ext_b=sum(c["b"] for c in external))
+        for k in ("ext_next", "ext_mounts", "ext_devs"):
+            if k in extra:
+                out[k] = extra[k]
+        return out
 
     def total_bytes(self):
         units = (self.ix or {}).get("units") or {}
@@ -774,9 +838,25 @@ class WorkDisk(Disk):
             rows.append(row)
         return rows, False
 
+    @staticmethod
+    def _user_unit(users, parts, r):
+        """只合并未被项目认领的单位。平层文件留在本层，外链单列。"""
+        user = users.setdefault(parts[1], dict(b=0, m=None, top=[]))
+        user["b"] += r["b"]
+        user["m"] = max(user["m"] or 0, r.get("m") or 0) or None
+        user["top"].append(["/".join(parts[2:]) or "本层文件", r["b"], r.get("m")])
+        if len(parts) != 2:
+            return
+        links = [c for c in r.get("children", ()) if c.get("external")]
+        if links or r.get("ext_partial"):
+            links.sort(key=lambda c: -c["b"])
+            user.update(ext_b=r.get("ext_b", 0), ext_partial=bool(r.get("ext_partial") or len(links) > 12),
+                        ext=[dict(name=c["name"], b=c["b"], m=c["m"], is_dir=c["is_dir"],
+                                  partial=bool(c.get("partial"))) for c in links[:12]])
+
     def summary(self, proj_map=None):
         """返回 (work, local)：
-        work 写入 status.json 的 storage.work（root、b、t、pending、projects {pid: {b, m, d24, top}}、common {envs, datasets, weights, labmon, archive, tmp, other}）；
+        work 写入 status.json 的 storage.work（root、b、t、pending、projects {pid: {b, m, d24, top}}、users 未登记目录与外链、common {envs, datasets, weights, labmon, archive, tmp, other}）；
         local 写入 status.json 的 storage.local（{pid: {cache, scratch}}，与集群 LocalDisk 同口径）。
         proj_map：{项目目录路径: 登记项目 id}（来自队列登记，Worker.scan_local 传入）；优先按已登记目录映射归属项目 ID，
         避免目录名与 --project 不一致时归到虚构项目或误标可回收。"""
@@ -791,29 +871,8 @@ class WorkDisk(Disk):
             key=lambda kv: -len(kv[0]),
         )
 
-        def _mapped_pid(u_path):
-            # 区分仅统计本层文件的 "/." 平层单位（如 projects/.）与整棵目录：平层单位绝不做后代匹配，避免把父目录当成整个项目目录
-            raw_u = str(u_path).replace("\\", "/").rstrip("/")
-            flat = raw_u.endswith("/.")
-            if flat:
-                hp = raw_u[:-2]
-                un = "/" if not hp else (hp + "/" if len(hp) == 2 and hp[1] == ":" else _P.norm_path(hp))
-            else:
-                un = _P.norm_path(raw_u)
-            for root_p, p_id in pmap:
-                if _P.path_under(un, root_p):
-                    return p_id, root_p
-            if flat or un == base or un in (b_pref + "projects", b_pref + "runs", b_pref + "users"):
-                return None, None
-            if _P.path_under(un, b_pref + "users"):
-                u_rel = un[len(b_pref):] if len(un) > len(b_pref) else ""
-                u_parts = _P.path_parts(u_rel)
-                if len(u_parts) <= 3:
-                    return None, None
-            if any(_P.path_key(un) != _P.path_key(root_p) and _P.path_under(root_p, un) for root_p, _ in pmap):
-                return None, None
-            return None, None
-
+        users, samples = {}, []
+        has_users = dot(self.users_root) in units
         local, projs, common = {}, {}, {"envs": 0, "datasets": 0, "weights": 0, "labmon": 0, "archive": 0, "tmp": 0, "other": 0}
         total_b, pend = 0, 0
         for u, r in units.items():
@@ -838,18 +897,16 @@ class WorkDisk(Disk):
             if not parts or parts == ["."]:
                 common["other"] += b
                 continue
-            mpid, mroot = _mapped_pid(un_u)
+            mpid, mroot = next(((pid, path) for path, pid in pmap if _P.path_under(un_u, path)), (None, None))
             top_dir = parts[0]
-            is_user_proj = top_dir == "users" and len(parts) >= 4 and parts[2] == "projects" and parts[3] != "."
-            if mpid is not None or (top_dir in ("projects", "runs") and len(parts) >= 2 and parts[1] != ".") or is_user_proj:
-                pid = mpid if mpid is not None else (f"{parts[1]}/{parts[3]}" if is_user_proj else parts[1])
+            if top_dir == "users":
+                has_users = True
+            if mpid is not None or (top_dir in ("projects", "runs") and len(parts) >= 2):
+                pid = mpid if mpid is not None else parts[1]
                 pe = projs.setdefault(pid, {"b": 0, "m": None, "d24": 0, "top": [], "dir": None})
-                real_root = mroot if mroot is not None else (
-                    (b_pref + f"users/{parts[1]}/projects/{parts[3]}") if is_user_proj else (b_pref + top_dir + "/" + parts[1])
-                )
+                real_root = mroot or (b_pref + top_dir + "/" + parts[1])
                 real_rel = real_root[len(b_pref):] if _P.path_under(real_root, base) and len(real_root) > len(b_pref) else real_root
-                if not pe["dir"] or (top_dir == "projects" and pe["dir"].startswith("runs/")) or (
-                        not (top_dir == "runs" and pe["dir"].startswith("projects/")) and len(real_rel) < len(pe["dir"])):
+                if not pe["dir"] or (real_rel.startswith("runs/"), len(real_rel)) < (pe["dir"].startswith("runs/"), len(pe["dir"])):
                     pe["dir"] = real_rel
                 pe["b"] += b
                 if m and (not pe["m"] or m > pe["m"]):
@@ -862,24 +919,33 @@ class WorkDisk(Disk):
                     sub = un_clean[len(m_pref):] if _P.path_under(un_clean, mroot) and len(un_clean) > len(m_pref) else "."
                 elif top_dir == "runs":
                     sub = "runs/" + "/".join(parts[2:]) if len(parts) > 2 else "runs"
-                elif is_user_proj:
-                    sub = "/".join(parts[4:]) if len(parts) > 4 else "."
                 else:
                     sub = "/".join(parts[2:]) if len(parts) > 2 else "."
                 pe["top"].append([sub, b, m])
+            elif top_dir == "users" and len(parts) >= 2:
+                self._user_unit(users, parts, r)
+                if len(parts) == 2:
+                    samples.append(r)
             elif top_dir in ("envs", "datasets", "weights", "labmon", "archive"):
                 common[top_dir] += b
+                if top_dir in _P.PUBLIC_RES_DIRS and rel == top_dir + "/.":
+                    samples.append(r)
             else:
                 common["other"] += b
-        for pid, pe in projs.items():
+        for pe in (*projs.values(), *users.values()):
             pe["top"] = sorted((x for x in pe["top"] if x[1] > 0), key=lambda x: -x[1])[:8]
         public, truncated = self._public_units(units, b_pref)
         work = {"public_units": public, "public_partial": truncated, "root": base, "b": total_b if units else None, "t": ix.get("t"), "pending": pend,
                 "projects": projs, "common": common}
-        samples = (units.get(b_pref + name + "/.", {}) for name in _P.PUBLIC_RES_DIRS)
-        mounts = {m["path"]: m for r in sorted(samples, key=lambda r: r.get("t") or 0)
-                  for m in r.get("ext_mounts", ())}
+        if has_users:
+            work["users"] = users
+        # 设备号只驻留扫描索引。旧索引刷新并过冷备保留期后可删按挂点兜底。
+        mounts = {}
+        for r in sorted(samples, key=lambda row: row.get("ext_at") or row.get("t") or 0, reverse=True):
+            devs = r.get("ext_devs") or []
+            for i, mount in enumerate(r.get("ext_mounts", ())):
+                mounts.setdefault(devs[i] if devs else mount["path"], mount)
         if mounts:
-            work["ext_mounts"] = list(mounts.values())
+            work["ext_mounts"] = list(mounts.values())[:8]
         loc_out = {pid: {"cache": v["cache"], "scratch": v["scratch"], **({"m": v["m"]} if v.get("m") else {})} for pid, v in local.items()}
         return work, loc_out

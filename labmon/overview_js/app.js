@@ -924,7 +924,7 @@ document.addEventListener("click", e => {
     e.stopPropagation();
     const nid = tmZoom.dataset.tmZoom || "";
     const domId = tmZoom.dataset.dom || diskActiveDomainId(D.disk);
-    diskZoomToNode(nid, tmZoom.dataset.tmName || nid, tmZoom.dataset.tmKind || "", domId);
+    diskZoomToNode(nid, tmZoom.dataset.tmName || nid, tmZoom.dataset.tmKind || "", domId, tmZoom.dataset.tmOwn || "");
     return render("keep");
   }
   const tmMore = e.target.closest?.("[data-tm-more]");
@@ -1393,7 +1393,7 @@ document.addEventListener("dblclick", e => {
   if (!el || e.target.closest?.("[data-tm-zoom]")) return;
   const nid = el.dataset.tmSel || "";
   const domId = el.dataset.dom || diskActiveDomainId(D.disk);
-  diskZoomToNode(nid, el.dataset.tmName || nid, el.dataset.tmKind || "", domId);
+  diskZoomToNode(nid, el.dataset.tmName || nid, el.dataset.tmKind || "", domId, el.dataset.tmOwn || "");
   render("keep");
 });
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）

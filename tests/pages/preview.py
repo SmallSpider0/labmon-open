@@ -272,8 +272,7 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
             if dm.get("kind") == "local" and dm.get("host"):
                 hid = str(dm["host"])
                 if hid not in known_ids:
-                    preview_active_hosts.append({"id": hid, "label": hid, "ssh": f"root@192.0.2.{100 + len(known_ids)}",
-                                                 "standalone": True, "data_root": "/data/labmon"})
+                    preview_active_hosts.append(S.local_disk_host(hid))
                     known_ids.add(hid)
             elif dm.get("kind") == "shared" and dom_id and dom_id != "@shared":
                 hid = f"srv-{dom_id}"
@@ -569,32 +568,9 @@ def _write_disk_assets(out: Path, snap: dict, *, is_adm: bool) -> None:
             pub_res = _enrich_pub(tree["resources"])
             domains_map[dom_id] = {"summary": dm, "detail": det, "tree": tree, "public_resources": pub_res}
         else:
-            gib = 2 ** 30
-            local_src = {
-                "domain_id": dom_id, "worker_home_dirs": ["labmon"], "owners_set": {}, "full": False, "sampled_at": now,
-                "owners": [
-                    {"name": "公共", "public": True, "dirs": ["datasets", "weights"], "units": [
-                        {"u": "datasets/.", "b": 4 * gib, "ext_b": 90 * gib, "n": 12, "m": now - 7200, "cold": 0,
-                         "t": now - 120, "partial": True, "children": [
-                             {"name": "local-cache", "b": 4 * gib, "n": 12, "m": now - 7200, "cold": 0, "is_dir": True},
-                             {"name": "corpus-ext", "b": 90 * gib, "n": 1200, "m": now - 86400 * 30, "cold": 30 * gib,
-                              "is_dir": True, "external": True},
-                         ]},
-                        {"u": "weights/.", "b": 0, "ext_b": int(7.5 * gib), "n": 0, "m": None, "cold": 0,
-                         "t": now - 120, "partial": True, "children": [
-                             {"name": "encoder-ext", "b": int(7.5 * gib), "n": 3, "m": now - 86400 * 95,
-                              "cold": int(7.5 * gib), "is_dir": True, "external": True},
-                         ]},
-                    ]},
-                    {"name": "项目", "local_project": True, "units": [
-                        {"u": "projects/proj-a", "b": int(32.5 * gib), "m": now - 1800, "t": now - 120, "top": [
-                            ["ckpts", 22 * gib, now - 1800],
-                            [".tmp 缓存", int(8.2 * gib), now - 3600],
-                            [".tmp 临时", int(2.3 * gib), now - 5400],
-                        ]},
-                    ]},
-                ],
-            }
+            from pages import snapshots as S
+            host = S.local_disk_host(dm["host"])
+            local_src = DK.local_view(dm, host, host, None if is_adm else set())
             tree = DK.storage_tree(local_src, now)
             pub_res = _enrich_pub(tree["resources"])
             domains_map[dom_id] = {"summary": dm, "detail": None, "tree": tree, "public_resources": pub_res}

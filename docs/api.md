@@ -692,12 +692,18 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 `/overview.json` 与 `/api/disk/detail.json` 的 `disk` 沿用默认共享盘字段，`disk.domains[]` 列出可见盘的 `domain_id`、`kind`、`df`、`at` 和 `pending`。命名域以配置 ID 标识，旧共享盘为 `@shared`，采样过的独立机工作盘为 `local:<主机>`。同一域只算一份，不跨盘相加。详情可用 `?domain=bay` 选共享盘。管理员通过原 `POST /fleet/op/disk` 设置归属或提醒线时，可在请求体中指定 `domain`。
 
-独立机的 `disk.domains[]` 和两个查询响应的 `domains[]` 可含 `ext_mounts[]`。后台扫描每个公共目录时按设备采样，最多 8 块。心跳按挂点合并，取扫描时间最新的样本。每项含挂点 `path`（无法解析时用目标所在目录）和字节数 `total/used/free`。没有样本或读取失败时省略。外挂盘容量单列，不加入本盘 `df` 或 `work_b`。
+独立机工作盘按以下口径计量。
+
+- 有整机明细权限的管理员可在 `disk.domains[]` 和两种查询的 `domains[]` 查看 `ext_mounts[]`。后台合并公共目录与成员目录发现的挂点，按设备号保留最新样本，最多 8 块。每项含挂点 `path`（无法解析时用目标所在目录）和字节数 `total/used/free`。无样本时省略。外挂盘不计入本盘 `df`、`work_b`、配额或 `disk_gate`。
+- 工作根有 `users/` 时，Worker 心跳增加 `storage.work.users`，以目录原名为键。各项的 `b/m/top` 只统计未登记热盘内容，`top` 最多 8 条 `[相对名称,字节,最后修改秒数或 null]`。已登记项目单列在 `work.projects`。`work.b` 等于项目、成员未登记内容、`work.common` 三项之和。`.tmp` 在心跳中计入 `common.tmp`，构树时把可归属部分移给项目。
+- 成员目录仅扫描直属且指向工作根外其他设备的链接。可选的 `ext_b` 是所有外链的目标字节合计，`ext_partial` 表示采样或明细不完整。`ext[]` 按大小最多列 12 条 `{name,b,m,is_dir,partial}`，不传目标路径。后台每个目录预算 6 秒，各账号在 10 分钟内共用 18 秒。轮到后缓存 6 小时，链接变动可提前刷新。超时保留已扫或缓存字节，首次等待按零计。
 
 两个查询接口都需要 `read`。支持 `domain`、`q`、`sort=name|size|modified`、`offset`（从 0 开始）和 `limit`（默认 50，最多 100）。先按当前账号和域裁剪，再搜索、排序和分页。结果含 `total`、`offset`、`remaining_count`。越权和不存在的域或节点都返回 404。可带 `If-None-Match`，权限或归属变动后重新获取。
 
 - `GET /api/disk/tree?domain=bay` 默认从首个可见域根节点开始。将返回的 `children[].node_id` 作为 `node_id` 下钻，节点只能在原域使用。响应含 `domain_id`、`node` 和 `children`。节点有 `name/kind/b/n/m/t/cold/d24/d7/pending/has_children/coverage`。容量和增量为字节，`m` 是内容最后修改时间，`t` 是最早一次组成扫描的时间，均为 Unix 秒。`coverage` 为 `complete`、`partial`、`pending` 或 `stale`。统计不足返回 `null`。仅有子项摘要时不推断增长。按授权可见范围汇总，盘容量另看 `df`。
-  - 独立机项目占用包含该项目的 `.tmp 缓存` 与 `.tmp 临时`，非零时可下钻查看。仅有缓存或临时文件的项目也按项目权限显示。
+  - 公共固定机、心跳含 `users` 或有 `users/<账号>/projects/<项目>` 路径的独立机按人分组。根下按数据返回成员 `person`、公共资源 `public` 和系统与未归属 `misc`。成员的 `owner` 为账号库中的规范名，大小写不同的同账号目录合并。未知账号保留原目录名。项目优先按登记主人归组，无主人再按项目路径归组，仍无归属时进入 `misc`。个人独享机保留 `projects` 分组。
+  - 成员下直接列项目 `project`、未登记目录和外挂盘外链。项目含 `.tmp 缓存` 与 `.tmp 临时`，非零时可下钻。仅有缓存或临时文件的项目也按项目权限显示。成员的 `b` 只含热盘，`d24` 只相加已上报的项目增量。成员有外链时另给 `ext_b/ext_partial`，直属外链节点标 `external:true`，其 `b` 为目标字节，`partial` 表示采样未完成。子项求热盘合计须排除外链。按大小排序时纯外链成员排在有热盘占用的节点之后，按 `ext_b` 降序。
+  - 仅具备该机管理权的管理员能查看全部成员。受限查看者只见本人获准项目、本人未登记目录和外链，以及公共资源。目录归属不授予项目权限。查询的 `work_b` 和根节点按可见范围汇总，域摘要不返回全机工作目录用量或外挂盘挂点。
   - `depth` 为 1–3 的整数，默认 1，此时不返回 `descendants`。`child_limit` 为 1–50 的整数，默认 20。两项填错均返回 400。
   - `depth=2` 展开本页每项的直接子项，`depth=3` 再展开一层。`descendants` 以父节点 `node_id` 为键，值含 `children`、直接子项总数 `total` 和未返回数 `remaining_count`。叶节点省略。`q`、`offset` 和 `limit` 只作用于顶层，各层沿用同一排序，每个父节点最多展开前 `child_limit` 项。
 - `GET /api/disk/public?domain=bay&category=datasets` 返回 `{rc,out,err,data}`，命令行 `--json` 输出 `data`。省略域查全部可见盘，`category` 可选 `datasets`、`weights`、`envs`。`data.category_counts` 统计所选可见域内这三类资源在筛选和分页前的条目数，空分类为 0。`resources[]` 含节点统计、`domain_id`、`category`、`relative_path`、`path`（如 `$LABMON_PUBLIC/datasets/orbit-v1`）和 `cleanup`。执行时须选该域为主域的主机。上游摘要截断时 `partial=true`，搜索也只覆盖已采集项。

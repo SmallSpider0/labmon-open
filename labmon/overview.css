@@ -1563,7 +1563,8 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .stg-ext-item { min-width: 0; overflow-wrap: anywhere; }
 .stg-ext-item code { font-size: 11.5px; color: var(--fg); background: transparent; padding: 0; overflow-wrap: anywhere; }
 .stg-ext-item b { color: var(--fg); font-weight: 600; }
-.stg-ext-badge { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 5px; }
+.stg-ext-badge { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.stg-ext-part { font-size: 10.5px; color: var(--muted); line-height: 1.2; }
 .stg-ov-alerts { margin-top: 8px; padding: 6px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--bad) 26%, var(--line)); background: color-mix(in srgb, var(--bad) 7%, var(--card)); color: var(--bad); display: flex; flex-direction: column; gap: 3px; }
 .stg-ov-scan { margin-top: 6px; }
 /* 公共资源分区画廊（方案 1A） */
@@ -1677,7 +1678,7 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .stg-sort-btn:hover { background: var(--card); color: var(--fg); }
 .stg-sort-btn.on { background: var(--card); color: var(--accent); font-weight: 600; box-shadow: inset 0 0 0 1px var(--line); }
 .stg-tree-list { max-height: 440px; overflow-y: auto; }
-.stg-tr { display: grid; grid-template-columns: minmax(0, 1fr) 74px 56px auto; align-items: center; gap: 6px; padding: 7px 8px; border-bottom: 1px solid var(--line); cursor: pointer; transition: background-color .1s ease; }
+.stg-tr { display: grid; grid-template-columns: minmax(0, 1fr) 74px 56px auto; align-items: center; gap: 3px 6px; padding: 7px 8px; border-bottom: 1px solid var(--line); cursor: pointer; transition: background-color .1s ease; }
 .stg-tr:last-child { border-bottom: 0; }
 .stg-tr:hover, .stg-tr.is-hl { background: color-mix(in srgb, var(--accent) 6%, var(--card)); }
 .stg-tr.is-sel { background: color-mix(in srgb, var(--accent) 11%, var(--card)); box-shadow: inset 2.5px 0 0 var(--accent); }
@@ -1686,6 +1687,9 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .stg-tr-sub:hover, .stg-tr-sub.is-hl { background: color-mix(in srgb, var(--accent) 7%, var(--card)); }
 .stg-tr-sub .stg-tr-l { position: relative; padding-left: 8px; border-left: 1px solid var(--line); }
 .stg-tr-l { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.stg-tr-main { display: flex; flex-direction: column; min-width: 0; gap: 2px; flex: 1; }
+.stg-tr-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.stg-tr-submeta { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 3px 5px; min-width: 0; padding-left: 36px; }
 .stg-tr-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--fg); }
 .stg-tr-sub .stg-tr-nm { font-size: 12px; font-weight: 500; }
 .stg-tr-exp { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; flex: none; }
