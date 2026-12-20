@@ -105,7 +105,8 @@ def _receipt(sent: _Receipt | None, names: list[str]) -> None:
 
 
 def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *, cat: str,
-           sent: _Receipt | None = None, only: tuple[str, ...] | None = None) -> threading.Thread | None:
+           sent: _Receipt | None = None, only: tuple[str, ...] | None = None,
+           handled: _Receipt | None = None) -> threading.Thread | None:
     """系统通知：只收给用户看的文字（掉线与恢复、租期、预备续租、借用、共享盘、平台操作结果；只给实验会话的项目告警与 wake 不进来，#142）。
     to 为空是给管理员的（现有的提醒都是）：macOS 上弹窗，推给已配置个人推送的管理员（#167、#405，同一个目标只推一次）；
     to 给了几个账号（#167：主机掉线恢复给能用它的人、普通用户项目的告警给主人），只推到他们各自在「我的账号」填的，不弹窗。
@@ -113,6 +114,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     按各配置的 mute 偏好过滤，关闭的类别静音跳过并写入轻量推送审计（30 天保留）；显式指定收件人（to 非空）但该账号未配置推送通道时
     同样写入 suppressed/no_push 审计（to 为空广播管理员时跳过未配通道者以免刷屏）；测试推送另经独立入口（category=test）不受静音影响。
     sent 在弹窗或端点发送成功后登记收件人（空串表示本机弹窗）；only 在本轮权限范围内进一步取交集。
+    handled 记录已弹窗或整批无需起线程时已处置的收件人，供调用方去重，不代表手机送达。
     推送另起一个线程逐条推，不等它：失败只记服务日志与推送审计、不重试，不挡采集。返回推送线程（没推就是 None）。
     设了 LABMON_NO_NOTIFY（测试）就什么都不做（仅保留入口 cat 校验），配置也不读。
     这台看板服务是备用（服务租约，#163）时不发：主那台照样发，两台都发就重了；force 是租约自己的那条（“这台成了备用”）。
@@ -137,6 +139,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
     if to is None:
         if (only is None or "" in only) and _popup(msgs):
             _receipt(sent, [""])
+            _receipt(handled, [""])
         names = users.admins()
     else:
         names = list(to)
@@ -180,6 +183,8 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
             by_key[k][0].append(n)
     uniq = [(ns[0] if len(ns) == 1 else tuple(ns), c) for ns, c in by_key.values()]
     if not uniq:
+        if to is not None and handled and seen_names:
+            _receipt(handled, list(seen_names))
         return None
     th = threading.Thread(target=_push_all, args=(uniq, msgs, cat, sent), name="labmon-push")   # 不设 daemon：命令行进程等它推完再退出
     th.start()
