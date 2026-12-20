@@ -1530,7 +1530,7 @@ function grabResolveConfirmText(task, opt) {
     return `<b>${esc(opt.label)}？</b><div class="rn-note">将重新连接平台与源机 <code>${esc(task.sid || "—")}</code>，再次核对旧作业身份、运行状态与强停授权后停止旧机并清理旧登记。</div>`;
   }
   if (act === "retire_old") {
-    return `<b>${esc(opt.label)}？</b><div class="rn-note">旧作业已确认停止，将从主机清单移除旧登记 <code>${esc(task.sid || "—")}</code> 并闭环任务。</div>`;
+    return `<b>${esc(opt.label)}？</b><div class="rn-note">将重新核对平台作业，确认旧作业已停且没有同槽替代作业后，移除旧登记 <code>${esc(task.sid || "—")}</code> 并闭环任务。</div>`;
   }
   if (act === "reset_waiting") {
     return `<b>${esc(opt.label)}？</b><div class="rn-note">已核对确认平台无新作业创建，将清除旧尝试记录并重新放回守候队列。</div>`;

@@ -4,7 +4,7 @@ from unittest import mock
 from labmon import fleet as F, fleetboot as FB, fleetgrab as FG, fleetops as FO
 from labmon import platform as P, renew as R
 from labmon.state import save_json
-from tests.fixtures import fleet_cfg, isolated
+from tests.fixtures import fake_status, fleet_cfg, isolated
 from tests.sizes import SmallTest
 
 
@@ -290,3 +290,99 @@ class OptimisticGrabTest(SmallTest):
         self.assertNotIn("source", R.state()["res"])
         self.cli.stop.assert_not_called()
         self.ovr.assert_not_called()
+
+    def test_managed_retire_requires_current_drain_sample(self):
+        from labmon import overview as O, workerctl
+        import json
+        self._create()
+        self.old["mine"] = True
+        self.hosts["return_mine"] = mock.Mock()
+        self.cfg["servers"].append(dict(self.old, id="new", pool="dest", port=self.old["port"] + 1))
+        tid = self.task["id"]
+        FG.update_task(tid, lambda x: x.update(source_mine=True))
+
+        def ready(*args, **kwargs):
+            fetch.assert_not_called()
+            send.assert_not_called()
+            FG.update_task(tid, lambda x: x["attempt"].update(new_sid="new", new_job_id="fresh", service_ready=True))
+            return {"id": "fresh"}, {"id": "new"}, {}
+
+        self.cli.jobs.return_value = [dict(id="old", taskName="demo", poolName="origin", runningCount=1)]
+        self.cli.roles.side_effect = lambda jid: ([dict(status=5)] if jid == "old" and self.cli.stop.called else
+                                                 [dict(status=1, portMap={"22": self.old["port"] + (jid == "fresh")})])
+        idle = fake_status(host="source", t=self.now, info=dict(gpus=[{"i": 0}]),
+                           overrides=[dict(kind="drain", target="grab", until=self.now + 500)])
+        self.enterContext(mock.patch.object(FO, "snapshot", return_value=dict(
+            hosts=[dict(id="source", worker_up=True, status=idle)])))
+        self.enterContext(mock.patch.object(workerctl, "host_conf", return_value=dict(id="source", worker_home="/tmp/demo", ssh="demo")))
+        send = self.enterContext(mock.patch.object(R, "override_each", return_value=[dict(out="", rc=0)]))
+        self.enterContext(mock.patch.object(O.L, "host_ssh_argv", return_value=["ssh", "demo"]))
+        fetch = self.enterContext(mock.patch.object(O.L, "ssh_run"))
+
+        def reply(st):
+            raw = (O.SEP + "\n").join([json.dumps(st), "", "", f"{self.now}\npid=12\n", ""])
+            return mock.Mock(returncode=0, stdout=raw)
+
+        for case in ("任务在跑", "缺失", "GPU 进程", "空闲"):
+            send.reset_mock()
+            sample = dict(idle, overrides=[dict(kind="drain", target="grab", until=self.now + 600)],
+                          running=[dict(name="late")] if case == "任务在跑" else [],
+                          gpu_procs=[dict(owner="other", comm="demo")] if case == "GPU 进程" else [])
+            fetch.side_effect = [reply(idle), mock.Mock(returncode=1, stderr="超时") if case == "缺失" else reply(sample)]
+            save_json(F.state_file("op.json"), dict(kind="grab", ids=["source"], active=True, servers={}))
+            if case == "任务在跑":
+                with mock.patch.object(FO, "_grab_submit_and_handoff", side_effect=ready):
+                    FO.run_grab(self.cfg, self.cli, tid, pool_rows=[self.row], pace=0, poll=0, hosts=self.hosts,
+                                notify_fn=mock.Mock(), t=self.now)
+            else:
+                FO.run_grab_resolve(self.cfg, self.cli, tid, "retry_stop_old", pace=0, poll=0, wait_s=0,
+                                    ssh_fn=self.ssh, hosts=self.hosts, t=self.now)
+            task = FG.load_state()["tasks"][0]
+            if case != "空闲":
+                self.assertEqual(task["status"], "cleanup_failed", task["last_note"])
+                self.assertIn("排空" if case == "缺失" else case, task["last_note"])
+                self.cli.stop.assert_not_called()
+                self.hosts["return_mine"].assert_not_called()
+                self.assertEqual([c.args[:3] for c in send.call_args_list],
+                                 [("add", "drain", "grab"), ("rm", "drain", "grab")])
+        self.assertEqual(task["status"], "done", task["last_note"])
+        self.cli.stop.assert_called_once_with("old")
+
+    def test_manual_cleanup_rechecks_replacement_even_with_saved_terminal(self):
+        self._create()
+        tid = self.task["id"]
+        FG.update_task(tid, lambda x: x.update(status="cleanup_failed", attempt=dict(new_job_id="fresh", old_stopped=True)))
+        self.cli.roles.side_effect = lambda jid: [dict(status=5 if jid == "old" else 1, portMap={"22": self.old["port"]})]
+        self.cli.jobs.return_value = [dict(id="replacement", taskName="demo", poolName="origin", runningCount=1)]
+        FO.run_grab_reconcile(self.cfg, self.cli, tid, pace=0, t=self.now)
+        att = FG.load_state()["tasks"][0]["attempt"]
+        self.assertFalse(att["old_stopped"])
+        self.assertEqual(att["reconcile_old_state"], "unknown")
+        FG.update_task(tid, lambda x: x["attempt"].update(old_stopped=True))
+        with mock.patch.object(FO, "_mark_off") as drop, mock.patch.object(FO, "start") as start:
+            FO.start_grab_resolve(self.cfg, tid, "retire_old")
+            start.assert_called_once()
+            save_json(F.state_file("op.json"), dict(kind="grab_resolve", ids=["source"], active=True, servers={}))
+            FO.run_grab_resolve(self.cfg, self.cli, tid, "retire_old", pace=0, hosts=self.hosts, t=self.now)
+            drop.assert_not_called()
+        self.assertEqual(FG.load_state()["tasks"][0]["status"], "cleanup_failed")
+        self.assertGreaterEqual(self.cli.roles.call_args_list.count(mock.call("replacement")), 2)
+
+    def test_legacy_overlay_restores_cancellable_deadline(self):
+        end = self.now + 86400
+        R.reserve("source", end, auto=True, ovr=self.ovr)
+        original = R.state()["res"]["source"]
+        R._update(lambda st: st["res"]["source"].update(mode="drain", stage="draining",
+                                                       drain_reason="grab", drain_at=self.now))
+        self.assertTrue(R.lock_drain("source", end, reason="grab", ovr=self.ovr, t=self.now)[0])
+        FO._grab_release_old_drain(self.old, True, self.ovr, end, self.now)
+        restored = R.state()["res"]["source"]
+        self.assertEqual(restored, dict(original, stage="waiting"))
+        R.cancel("source", end, ovr=self.ovr, t=self.now)
+        self.ovr.assert_called_with("rm", "deadline", "source")
+        self.assertNotIn("source", R.state()["res"])
+        R.lock_drain("source", end, reason="auto", ovr=self.ovr, t=self.now)
+        R._update(lambda st: st["res"]["source"].update(drain_reason="grab"))
+        R.lock_drain("source", end, reason="grab", ovr=self.ovr, t=self.now)
+        FO._grab_release_old_drain(self.old, True, self.ovr, end, self.now)
+        self.assertNotIn("source", R.state()["res"])
