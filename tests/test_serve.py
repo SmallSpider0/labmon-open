@@ -7739,10 +7739,90 @@ class DiskQueryTest(SmallTest):
         h["done"] = []
         units = {"/vol/" + u: {"b": 123, "n": 1, "m": t, "t": t} for u in
                  ("datasets/orbit-v1", "weights/halo-7b-v1", "envs/private", "archive/tmp", "rowan/projects/aurora")}
+        units["/vol/datasets/orbit-v1"]["children"] = [dict(name="shards", b=90, n=1, m=t, is_dir=True)]
         ix = {"t": t, "root": "/vol", "host": "oak", "df": {"total": 900, "used": 800, "free": 100, "t": t}, "units": units}
         dk.absorb("1\n" + json.dumps(ix), t, "bay")
         d, _ = dk.update([h], t)
         save_json(state_dir() / "snapshot.json", {"disk": d, "hosts": [h], "generated": t})
+
+    def _tree_page(self, params="", token=None):
+        code, _, raw = fixtures.memory_get("/api/disk/tree?domain=bay" + params, token or self.admin)
+        self.assertEqual(code, 200, raw)
+        return json.loads(raw)
+
+    def test_tree_depth_and_limits(self):
+        base = self._tree_page()
+        self.assertNotIn("descendants", base)
+        self.assertEqual(base, self._tree_page("&depth=1"))
+        public = next(r for r in base["children"] if r["kind"] == "public")
+        pid = public["node_id"]
+        params = f"&limit=1&offset={base['children'].index(public)}"
+        two = self._tree_page(params + "&depth=2")["descendants"]
+        self.assertEqual(list(two), [pid])
+        cats = two[pid]["children"]
+        self.assertEqual([r["name"] for r in cats], ["datasets", "weights"])
+        three = self._tree_page(params + "&depth=3")["descendants"]
+        self.assertEqual(list(three), [pid] + [r["node_id"] for r in cats])
+        for parent in [public, *cats]:
+            kids = three[parent["node_id"]]
+            self.assertEqual(sum(r["b"] for r in kids["children"]), parent["b"])
+            self.assertEqual((kids["total"], kids["remaining_count"]), (len(kids["children"]), 0))
+        short = self._tree_page(params + "&depth=3&child_limit=1")["descendants"]
+        self.assertEqual(list(short), [pid, cats[0]["node_id"]])
+        self.assertEqual(short[pid], dict(children=cats[:1], total=2, remaining_count=1))
+
+    def test_tree_remainder(self):
+        public = next(r for r in self._tree_page()["children"] if r["kind"] == "public")
+        tree = self._tree_page("&depth=3&node_id=" + public["node_id"])
+        category = next(r for r in tree["children"] if r["name"] == "datasets")
+        resource, = tree["descendants"][category["node_id"]]["children"]
+        kids = tree["descendants"][resource["node_id"]]["children"]
+        self.assertEqual([(r["name"], r["b"]) for r in kids], [("shards", 90), ("其余占用", 33)])
+        self.assertEqual(resource["b"], sum(r["b"] for r in kids))
+
+    def test_tree_invalid_params(self):
+        for key, values in (("depth", ("0", "4", "abc", "")), ("child_limit", ("0", "51", "xyz", ""))):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(fixtures.memory_get(f"/api/disk/tree?{key}={value}", self.member)[0], 400)
+
+    def test_tree_cache_by_viewer(self):
+        for first, second in ((self.admin, self.member), (self.member, self.admin)):
+            S._clear_disk_view_caches()
+            for token in (first, second, first):
+                tree = self._tree_page("&depth=2", token)
+                self.assertEqual("rowan" in json.dumps(tree), token == self.admin)
+                self.assertEqual(any(r["kind"] == "misc" for r in tree["children"]), token == self.admin)
+                self.assertTrue(tree["descendants"])
+            self.assertEqual(len(S._DISK_DETAIL_CACHE), 2)
+
+    def test_public_category_counts(self):
+        for params, total in (("", 2), ("&category=datasets", 1), ("&q=halo", 1), ("&limit=1&offset=1", 2)):
+            code, _, raw = fixtures.memory_get("/api/disk/public?domain=bay" + params, self.member)
+            self.assertEqual(code, 200)
+            data = json.loads(raw)["data"]
+            self.assertEqual(data["total"], total)
+            self.assertEqual(data["category_counts"], dict(datasets=1, weights=1, envs=0))
+
+    def test_preview_disk_query(self):
+        from tests.pages import preview
+        snap = S.snapshot()
+        who = U.check({"Authorization": "Bearer " + self.admin}, "read")
+        view = U.storage_views(who, snap, "bay")[0]
+        view["public_resources"] = S.DK.public_resources(view, snap, snap["generated"])
+        view["domains"] = [S.DK.domain_summary(view)]
+        view.pop("projects_visible")
+        preview._write_disk_assets(self.path.parent, dict(snap, disk=view), is_adm=True)
+        handler = preview.Handler.__new__(preview.Handler)
+        handler.directory = str(self.path.parent)
+        handler.prefix = ""
+        for path, query in (("/api/disk/tree", "depth=2"), ("/api/disk/public", "category=datasets")):
+            with mock.patch.object(handler, "_send_json") as send:
+                self.assertTrue(handler._serve_disk_api(path, query))
+                code, result = send.call_args.args
+            self.assertEqual(code, 200)
+            expected = json.loads(fixtures.memory_get(path + "?" + query, self.admin)[2])
+            self.assertEqual(result, expected)
 
     def test_disk_etag_across_token_touches(self):
         for path in ("/api/disk/public?domain=bay", "/api/disk/tree?domain=bay", "/api/disk/detail.json?domain=bay"):

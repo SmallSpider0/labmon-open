@@ -12,6 +12,7 @@ import time
 import unicodedata
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence, TypedDict, Unpack, cast
+from urllib.parse import parse_qsl
 
 from . import agent as AG
 from . import borrow as B
@@ -1947,8 +1948,50 @@ def records(pid: str, host: str | None = None, cat: str | None = None, q: str | 
     return o.done(0, data=rows)
 
 
+def disk_query_params(raw: str) -> dict[str, str]:
+    """保留显式留空的展开参数，其余参数沿用忽略空值的行为。"""
+    query: dict[str, str] = {}
+    for key, value in parse_qsl(raw, keep_blank_values=True):
+        if value or key in ("depth", "child_limit"):
+            query.setdefault(key, value)
+    return query
+
+
 def disk_query(who: U.Ident, snap: dict, query: dict[str, str], *, public: bool) -> dict:
     """先按当前身份投影再搜索分页，未授权的域和节点不区分不存在。"""
+    def load() -> list[dict]:
+        views = U.storage_views(who, snap, query.get("domain"))
+        now = util.now()
+        entries: list[dict] = [dict(summary=DK.domain_summary(d), detail=d) for d in views]
+        if public:
+            for entry in entries:
+                entry["public_resources"] = DK.public_resources(entry["detail"], snap, now)
+        elif entries:
+            entries[0]["tree"] = DK.storage_tree(views[0], now)
+        return entries
+
+    return disk_query_result(query, public, load)
+
+
+def _disk_descendants(children: dict[str, list[dict]], page: list[dict], depth: int, child_limit: int,
+                      sort_key: Callable[[dict], tuple]) -> dict:
+    """从当前页逐层展开，截掉的子项不进入下一层。"""
+    descendants: dict = {}
+    level = page
+    for _ in range(depth - 1):
+        following = []
+        for parent in level:
+            pid = parent["node_id"]
+            if kids := children.get(pid):
+                batch = sorted(kids, key=sort_key)[:child_limit]
+                descendants[pid] = dict(children=batch, total=len(kids), remaining_count=len(kids) - len(batch))
+                following.extend(batch)
+        level = following
+    return descendants
+
+
+def disk_query_result(query: dict[str, str], public: bool, load: Callable[[], list[dict]]) -> dict:
+    """线上和预览共用查询，校验通过后才加载可见域。"""
     try:
         limit, offset = int(query.get("limit", "50")), int(query.get("offset", "0"))
     except ValueError:
@@ -1958,29 +2001,50 @@ def disk_query(who: U.Ident, snap: dict, query: dict[str, str], *, public: bool)
     if (not 1 <= limit <= 100 or offset < 0 or order not in ("name", "size", "modified")
             or category and (not public or category not in DK.PUBLIC_RES_DIRS)):
         raise U.Denied(400, "请检查分类、排序和分页范围")
-    views = U.storage_views(who, snap, query.get("domain"))
-    now = util.now()
-    data: dict = {"domains": [DK.domain_summary(d) for d in views]}
+    try:
+        depth = 1 if public else int(query.get("depth", "1"))
+        child_limit = 20 if public else int(query.get("child_limit", "20"))
+    except ValueError:
+        raise U.Denied(400, "depth 和 child_limit 须为整数") from None
+    if not 1 <= depth <= 3 or not 1 <= child_limit <= 50:
+        raise U.Denied(400, "depth 须为 1–3，child_limit 须为 1–50")
+    entries = load()
+    data: dict = {"domains": [e["summary"] for e in entries]}
+    children: dict[str, list[dict]] = {}
     if public:
-        rows = [r for d in views for r in DK.public_resources(d, snap, now) if not category or r["category"] == category]
-        data.update(policy=DK.COOPERATION, coverage_note=DK.COVERAGE_NOTE,
+        counts = dict.fromkeys(DK.PUBLIC_RES_DIRS, 0)
+        rows = []
+        for entry in entries:
+            for r in entry["public_resources"]:
+                counts[r["category"]] += 1
+                if not category or r["category"] == category:
+                    rows.append(r)
+        views = [e["detail"] or {} for e in entries]
+        data.update(category_counts=counts, policy=DK.COOPERATION, coverage_note=DK.COVERAGE_NOTE,
                     partial=any(d.get("partial") or any(u.get("omitted") or u.get("partial") for o in d.get("owners", ())
                                                         if o.get("public") for u in o.get("units", ())) for d in views))
     else:
-        if not views:
+        if not entries:
             raise U.Denied(404, "存储项不可见或不存在")
-        tree = DK.storage_tree(views[0], now)
+        tree = entries[0]["tree"]
         node = query.get("node_id") or tree["root"]
         if node not in tree["nodes"]:
             raise U.Denied(404, "存储项不可见或不存在")
-        rows = tree["children"].get(node, [])
-        data.update(domain_id=views[0]["domain_id"], node=tree["nodes"][node])
-    matches = [r for r in rows if term in r.get("relative_path", r["name"]).casefold()]
+        children = tree["children"]
+        rows = children.get(node, [])
+        data.update(domain_id=entries[0]["summary"]["domain_id"], node=tree["nodes"][node])
     field = {"size": "b", "modified": "m"}.get(order)
-    matches.sort(key=lambda r: (-(r.get(field) or 0) if field else 0, r.get("relative_path", r["name"]), r["node_id"]))
+
+    def sort_key(r: dict) -> tuple:
+        return (-(r.get(field) or 0) if field else 0, r.get("relative_path", r["name"]), r["node_id"])
+
+    matches = [r for r in rows if term in r.get("relative_path", r["name"]).casefold()]
+    matches.sort(key=sort_key)
     page = matches[offset:offset + limit]
     data.update(total=len(matches), offset=offset, remaining_count=max(0, len(matches) - offset - len(page)))
     if not public:
+        if depth > 1:
+            data["descendants"] = _disk_descendants(children, page, depth, child_limit, sort_key)
         return dict(data, children=page)
     out = Out()
     out.p(DK.COOPERATION)

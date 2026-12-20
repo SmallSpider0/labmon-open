@@ -3012,7 +3012,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, A.my_disk(who, snapshot()))
 
     def _get_disk_query(self, who: U.Ident, path: str) -> None:
-        query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        query = A.disk_query_params(urlsplit(self.path).query)
         public = path == "/api/disk/public"
 
         def parts(u: U.Ident) -> tuple[tuple, tuple]:
