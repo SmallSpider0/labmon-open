@@ -124,6 +124,7 @@ class ClientDistTest(LargeTest):
             shutil.copy(p, package / p.name)
         shutil.copytree(source / "worker", package / "worker", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(source / "colab_pool", package / "colab_pool", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(source / "locales", package / "locales")
         shutil.copytree(source / "types", package / "types")
         shutil.copytree(source / "overview_js", package / "overview_js")
         skill = repo / "skills/lab-experiments"
@@ -275,6 +276,41 @@ class ClientDistTest(LargeTest):
         branch = self.save("开发版")
         with self.assertRaises(dist.Unavailable):
             dist.wheel(branch)
+
+    def test_standalone_client_locales(self):
+        name, data, _ = dist.wheel(self.commit)
+        wheel = self.root / name
+        wheel.write_bytes(data)
+        installed = self.root / "installed"
+        with zipfile.ZipFile(wheel) as archive:
+            self.assertEqual({n for n in archive.namelist() if n.startswith("labmon/locales/")},
+                             {f"labmon/locales/{lang}/{ns}.json" for lang in ("zh-CN", "en") for ns in ("cli", "errors")})
+            archive.extractall(installed)
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from unittest.mock import patch
+from labmon import client, i18n
+from labmon.__main__ import main
+with patch.object(client, "servers", return_value=[{"url": "https://board.invalid"}]), patch.object(
+        client, "_once", side_effect=client._Down(False, "CERTIFICATE_VERIFY_FAILED")):
+    try:
+        client.call("GET", "/api/hosts", patience=0, auth_token="")
+    except client.Unreachable as exc:
+        print(exc)
+print(i18n.error_text("要先登录", i18n.cli_lang()))
+main(["login", "--help"])
+"""
+        for path in (installed, wheel):
+            for lang, help_text, error in (("zh-CN", "输看板账号", "要先登录"), ("en", "Sign in and save", "Sign in first.")):
+                with self.subTest(package=path.name, lang=lang):
+                    output = subprocess.check_output([sys.executable, "-IS", "-c", script, str(path)], cwd=self.root,
+                                                     env={**os.environ, "LABMON_LANG": lang}, text=True)
+                    self.assertIn(help_text, output)
+                    self.assertIn(error, output)
+                    self.assertIn("CERTIFICATE_VERIFY_FAILED", output)
+                    self.assertIn("证书校验没过" if lang == "zh-CN" else "Certificate verification failed", output)
+                    self.assertNotIn("cli.", output)
 
     def test_client_status_uses_history(self):
         self._use_writable_repo()

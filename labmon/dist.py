@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, BinaryIO, Iterator, Literal, NamedTuple, cast,
 from urllib.parse import quote, unquote, urlsplit
 
 from .config import COMMIT_RE, ConfigError, _blocks, _set_keys, _toml_val, fmt_time, host_pair
+from .i18n import SUPPORTED_LANGS
 from .state import load_json, save_json, write_atomic
 from .worker import osutil
 from .workerctl import DEPLOY_REF
@@ -172,7 +173,8 @@ def wheel(commit: str | None) -> tuple[str, bytes, str]:
         tar = _git("archive", "--format=tar", f"{commit}:{prefix}", binary=True, cwd=top)
         ver = _dist_version(commit)
         di = f"{NAME}-{ver}.dist-info"
-        files = _tar_files(tar)
+        locales = {f"{NAME}/locales/{lang}/{ns}.json" for lang in SUPPORTED_LANGS for ns in ("cli", "errors")}
+        files = [(n, data) for n, data in _tar_files(tar) if not n.startswith(f"{NAME}/locales/") or n in locales]
         names = [n for n in _git("ls-tree", "-rz", "--name-only", commit, "--", *MIRROR, cwd=top).split("\0")
                  if n and (not n.startswith("docs/") or (n.endswith(".md") and n.count("/") == 1))]
         if names:

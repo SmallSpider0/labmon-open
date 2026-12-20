@@ -3,10 +3,13 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from functools import lru_cache
+import json
 import os
+import pkgutil
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from zipimport import zipimporter
 
 from .state import cached_json
 
@@ -52,9 +55,31 @@ def language_fields(raw: object, accept_language: str) -> dict[str, str]:
     return {"lang": pref, "resolved_lang": resolve_lang(pref, accept_language)}
 
 
+@lru_cache(maxsize=32)
+def _packed_words(resource: str) -> dict:
+    """压缩包内的资源随进程固定，磁盘词典仍按文件签名刷新。"""
+    try:
+        data = pkgutil.get_data("labmon", resource)
+        words = json.loads(data) if data else None
+    except (OSError, ValueError):
+        return {}
+    return words if isinstance(words, dict) else {}
+
+
+def _words(lang: str, namespace: str) -> dict:
+    if isinstance(__loader__, zipimporter):
+        return _packed_words(f"locales/{lang}/{namespace}.json")
+    return cached_json(LOCALES / lang / (namespace + ".json")) or {}
+
+
 def t(key: str, lang: str = "zh-CN", **params: object) -> str:
-    """仅替换命名参数，缺参数原样保留。缺译文时先试另一语言，再显示键名。"""
-    return _lookup(key, lang, params, key)
+    """仅替换命名参数，缺参数原样保留。缺译文时先试另一语言，命令行保留诊断参数。"""
+    text = _lookup(key, lang, params, "")
+    if text or not key.startswith(("cli.", "errors.")):
+        return text or key
+    label = "Message unavailable" if lang == "en" else "提示缺失"
+    details = ", ".join(f"{name}={value}" for name, value in params.items())
+    return f"[{label}: {details}]" if details else f"[{label}]"
 
 
 def _lookup(key: str, lang: str, params: Mapping[str, object], fallback: str) -> str:
@@ -62,8 +87,7 @@ def _lookup(key: str, lang: str, params: Mapping[str, object], fallback: str) ->
     if not name or not re.fullmatch(r"[a-z][a-z0-9_]*", namespace):
         return fallback
     for code in sorted(SUPPORTED_LANGS, key=lambda s: s != lang):
-        words = cached_json(LOCALES / code / (namespace + ".json"))
-        value = words.get(name) if words else None
+        value = _words(code, namespace).get(name)
         if isinstance(value, str) and value:
             def replace(m: re.Match[str]) -> str:
                 arg = params.get(m[1], m[0])
@@ -170,7 +194,7 @@ def _reverse(namespace: str, entries: tuple[tuple[str, str], ...]) -> tuple[dict
 def _translate(message: str, namespace: str, lang: str) -> str:
     if lang != "en":
         return message
-    entries = cached_json(LOCALES / "zh-CN" / (namespace + ".json")) or {}
+    entries = _words("zh-CN", namespace)
     fixed, patterns = _reverse(namespace, tuple(entries.items()))
     if (key := fixed.get(message)) and not key.startswith("errors.scope_"):
         return _lookup(key, lang, {}, message)
