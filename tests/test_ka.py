@@ -71,6 +71,38 @@ class KaPreflightTest(LargeTest):
                     self.assertIn(expected, r.stderr)
                     self.assertIn(expected, (d / "keepalive" / "events.log").read_text())
 
+    def test_start_resolves_python_from_keepalive_directory(self):
+        """从外层目录调用，假解释器立即退出，预检通过后应走到启动超时。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            caller = Path(tmp)
+            directory = caller / "kad"
+            python = directory / "venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("#!/bin/sh\nexit 1\n")
+            python.chmod(0o700)
+            (caller / "demo-ka-python").symlink_to(python)
+            (directory / "keep.py").touch()
+            config = caller / "ka.env"
+            config.write_text('flock() { return 0; }\nps() { return 0; }\n')
+            checksum = subprocess.check_output(["cksum"], input=tmp.encode()).split()[0].decode()
+            lock = Path(f"/tmp/agri-ka-{checksum}.lock")
+            lock.touch(exist_ok=False)
+            self.addCleanup(lock.unlink, missing_ok=True)
+            pid_dir = Path(f"/tmp/agri-ka-{checksum}")
+            pid_dir.mkdir()
+            self.addCleanup(pid_dir.rmdir)
+            for interpreter, code, reason in (
+                ("./venv/bin/python", 1, "启动后 0 s 内未见进程"),
+                (str(python.parent), 2, f"保活解释器不可执行：{python.parent}"),
+                ("demo-ka-python", 2, "保活解释器不可执行：demo-ka-python"),
+            ):
+                with self.subTest(interpreter=interpreter):
+                    env = dict(os.environ, KA_ENV=str(config), KA_CALLER="test", KA_START_S="0",
+                               AGRI_ROOT=tmp, AGRI_KA_DIR=str(directory), AGRI_KA_SCRIPT="keep.py", AGRI_KA_PY=interpreter)
+                    r = subprocess.run(["bash", str(KA), "start"], cwd=caller, env=env, timeout=5, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, code, r.stderr)
+                    self.assertIn(f"RESTORE_FAILED {reason}；调用者 test", r.stderr)
+
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "ka.sh 读 /proc/<pid>/cwd、用 flock 与 setsid：只在 Linux 上跑")
 class KaTest(LargeTest):

@@ -216,7 +216,11 @@ case "$action" in
     [ "${#to_start[@]}" -eq 0 ] && exit 0
     [ -d "$AGRI_KA_DIR" ] || fail RESTORE_FAILED "保活目录不存在：${AGRI_KA_DIR}；调用者 ${KA_CALLER:-?}" 2
     [ -f "$FULL" ] || fail RESTORE_FAILED "保活脚本不存在：${FULL}；调用者 ${KA_CALLER:-?}" 2
-    [ -x "$AGRI_KA_PY" ] || command -v "$AGRI_KA_PY" >/dev/null 2>&1 || fail RESTORE_FAILED "保活解释器不可执行：${AGRI_KA_PY}；调用者 ${KA_CALLER:-?}" 2
+    ( cd "$AGRI_KA_DIR" && case "$AGRI_KA_PY" in
+        */*) [ -f "$AGRI_KA_PY" ] && [ -x "$AGRI_KA_PY" ] ;;
+        *) command -v "$AGRI_KA_PY" >/dev/null 2>&1 ;;
+      esac
+    ) || fail RESTORE_FAILED "保活解释器不可执行：${AGRI_KA_PY}；调用者 ${KA_CALLER:-?}" 2
     mkdir -p "$PID_DIR" 2>/dev/null || true
     for idx in "${to_start[@]}"; do
       ( exec 8>&- 9>&- </dev/null >/dev/null 2>&1
