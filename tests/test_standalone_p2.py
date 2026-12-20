@@ -397,6 +397,50 @@ class DiskGateWorkDiskCleanTest(MediumTest):
             self.assertFalse(w.scratch_thread.is_alive())
             self.assertTrue(job.is_dir())
 
+    def test_scratch_expire_capability_matches_upstream_entry(self):
+        from labmon import caps as CP
+        from labmon import overview as OV
+
+        sd = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        now = time.time()
+        cases = (
+            ("pub_standalone_ssh", True, ""),
+            ("personal_agent_mac", True, ""),
+            ("leased_other", True, ""),
+            ("scm_self", False, "共享盘"),
+            ("guest_borrow", False, "共享盘"),
+            ("member_auto", False, "共享盘"),
+            ("colab_ephemeral", False, "临时实例"),
+            ("colab_agent", False, "临时实例"),
+            ("colab_pool", False, "临时实例"),
+        )
+        for name, want_ok, want_word in cases:
+            prof = CP.CAP_PROFILES[name]
+            cfg = dict(prof.cfg)
+            if not cfg.get("ephemeral"):
+                cfg = CF.host_defaults(cfg)
+            with self.subTest(profile=name):
+                caps_cfg = CP.host_caps(cfg, pool_map=prof.pool_map)
+                ok_cfg, why_cfg = CP.supports(caps_cfg, "scratch_expire")
+                self.assertEqual(ok_cfg, want_ok)
+                if want_ok:
+                    self.assertEqual(why_cfg, "")
+                else:
+                    self.assertIn(want_word, why_cfg)
+                if not cfg.get("ephemeral"):
+                    entry = OV._host_entry(cfg, None, None, False, None, sd, now)
+                    caps_entry = CP.caps_of_entry(entry, pool_map=prof.pool_map)
+                    self.assertEqual(caps_cfg, caps_entry)
+                    self.assertEqual(CP.supports(caps_entry, "scratch_expire"), (ok_cfg, why_cfg))
+                    self.assertEqual("scratch_expire" in entry["unsupported"], not want_ok)
+                    if not want_ok:
+                        self.assertEqual(entry["unsupported"]["scratch_expire"], why_cfg)
+                else:
+                    entry = dict(cfg)
+                    CP.attach_caps(entry, cfg)
+                    self.assertEqual(CP.caps_of_entry(entry), caps_cfg)
+                    self.assertEqual(entry["unsupported"]["scratch_expire"], why_cfg)
+
     def test_workdisk_no_symlink_escape_and_reclaimable_and_clean_local(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

@@ -166,6 +166,7 @@ labmon wait -c monitor.toml [--job 任务 [--job 项目/任务]]                
 | `keepalive` worker 自动 GPU 保活 | ✓ | — | ✓ | ✓ | — | — | — | — | ✓ | — | — | — |
 | `disk_scan_shared` 共享盘用量扫描 | ✓ | — | — | ✓ | — | — | — | — | ✓ | — | — | — |
 | `disk_scan_work` 本机工作盘扫描与闸门 | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | — | — | — |
+| `scratch_expire` 过期单格临时目录自动回收 | — | — | — | — | ✓ | ✓ | ✓ | ✓ | — | — | — | — |
 | `worker_ctrl` 远程启停 / 限流 worker | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ |
 | `worker_alert` worker 持续异常推送 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — |
 | `compute_scope` 项目可用算力范围管控 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | — |
