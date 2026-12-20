@@ -12,6 +12,7 @@ import secrets
 from collections.abc import Container, Mapping, Sequence
 from typing import Any, Callable, cast
 
+from . import i18n
 from . import caps as CAP
 from . import config as C
 from . import fleet as F
@@ -219,7 +220,7 @@ def format_targets_route(task: dict[str, Any]) -> str:
     targets = task_targets(task)
     if isinstance(mt, dict) and mt.get("pool"):
         if len(targets) > 1 and mt.get("tier"):
-            return f"第 {mt['tier']} 档 {mt['pool']}"
+            return i18n.notice("grab_tier", tier=mt["tier"], pool=mt["pool"])
         return str(mt["pool"])
     if targets:
         return " → ".join(t["pool"] for t in targets)
@@ -1780,11 +1781,11 @@ def recover_orphaned_tasks(
                 task["status"] = "paused"
                 task.pop("pause_requested", None)
                 reset_unsubmitted_match(task)
-                task["last_note"] = "检测到看板进程重启前任务停留在提交前阶段，已自动暂停，请核对后恢复"
+                task["last_note"] = i18n.notice("grab_orphan_before")
             else:
                 task["status"] = "needs_reconcile"
                 task.pop("pause_requested", None)
-                task["last_note"] = "检测到看板进程重启前任务处于提交/交接阶段，已冻结待核对（绝不自动重提）"
+                task["last_note"] = i18n.notice("grab_orphan_after")
                 if isinstance(att, dict):
                     att["stage"] = "needs_reconcile"
             task["rev"] = int(task.get("rev") or 0) + 1
@@ -2098,7 +2099,7 @@ def _append_upgrade_child(
         return None, None
     exp = parent.get("expires_at")
     if exp is not None and cur_now >= float(exp):
-        note = "守候期已满，未继续等更优档"
+        note = i18n.notice("grab_wait_end")
         if note not in str(parent.get("last_note") or ""):
             parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
         return None, note
@@ -2111,7 +2112,7 @@ def _append_upgrade_child(
         return None, reject_why
     dup = next((x for x in st["tasks"] if x.get("status") not in TERMINAL_STATUSES and x.get("sid") == new_sid), None)
     if dup is not None:
-        note = f"新机 {new_sid} 已有活跃抢卡任务（{dup['id']}），未重复续挂"
+        note = i18n.notice("grab_existing", host=new_sid, id=dup["id"])
         parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{note}"
         return None, note
     cur_pool = str(srv_obj.get("pool") or mt["pool"])
@@ -2160,7 +2161,7 @@ def _append_upgrade_child(
     }
     st["tasks"].append(child)
     parent["followup_task_id"] = cid
-    up_note = f"已切到 #{matched_tier} {cur_pool}，已自动续挂更高档位 {better_route}（任务 {cid}，默认不强停实验）"
+    up_note = i18n.notice("grab_upgrade", tier=matched_tier, pool=cur_pool, route=better_route, id=cid)
     parent["last_note"] = f"{parent.get('last_note') or '抢卡成功'}；{up_note}"
     ensure_waiting_next_check(st, cur_now, rng=rng)
     spawned_log.append({

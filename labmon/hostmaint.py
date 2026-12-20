@@ -8,6 +8,7 @@ import subprocess
 from datetime import datetime, timedelta
 from typing import Callable
 
+from . import i18n
 from . import caps, config as C, fleetboot, hostcheck, lease, maint, renew, service, state, util, workerctl
 from .worker.common import maintenance_override
 from .worker.measure import unacct_vram
@@ -480,16 +481,16 @@ def _advance(host: dict, cfg: dict, t: float, win: dict, pm: dict) -> dict:
 
 def _summary(old: dict, new: dict) -> str | None:
     if new.get("deferred", 0) > old.get("deferred", 0):
-        return "维护顺延至 " + C.fmt_time(new["window_start"])
+        return i18n.notice("hm_later", time=C.fmt_time(new["window_start"]))
     if new.get("overdue") and not old.get("overdue") and not new.get("release") and not new.get("counted"):
-        return "维护窗口超时，继续排空并等待核验"
+        return i18n.notice("hm_timeout")
     if new.get("state") == old.get("state") == "blocked":
         return None
     if new.get("state") != old.get("state") or new.get("completed_at") != old.get("completed_at"):
         if new["state"] == "idle":
-            return {"failed": "维护未完全成功，请核查更新状态", "cancel": "维护已取消"}.get(new.get("result"), "维护完成")
+            return i18n.notice({"failed": "hm_partial", "cancel": "hm_cancel"}.get(new.get("result"), "hm_done"))
         if new["state"] != "foreign":
-            return REASONS[new["state"]]
+            return i18n.notice("hm_" + new["state"])
     return None
 
 
@@ -516,11 +517,11 @@ def tick(hosts: list, cfg: dict, t: float, *, lan_ok=True, pool_map=None) -> lis
                     if msg := _summary(e, new):
                         if any(x.get("kind") == "drain" and not maintenance_override(x)
                                for x in (host.get("status") or {}).get("overrides") or []) and not _active(new):
-                            msg += "，其他排空仍生效"
+                            msg = i18n.notice("hm_other", message=msg)
                         new["wake"] = {"host": hid, "key": f"maint:{hid}:{t}", "msg": msg, "t": t}
                         _save(hid, new, t)
                         lease.need("维护通知")
-                        service.notify([f"{hid}：{msg}"], cat="service", to=[e["owner"]] if e.get("owner") else None)
+                        service.notify([i18n.notice("hm_result", host=hid, message=msg)], cat="service", to=[e["owner"]] if e.get("owner") else None)
                     e = new
             elif observe(host, e, t)["foreign"]:
                 e = {"state": "foreign"}

@@ -34,6 +34,7 @@ import shlex
 import time
 from typing import TYPE_CHECKING, Callable, Iterable, Literal, Protocol, TypedDict, TypeVar, cast
 
+from . import i18n
 from . import caps as CP
 from . import fleet as F
 from . import fleetops as FO
@@ -137,9 +138,9 @@ def cutoff(b: dict, lease: float | None) -> tuple[float | None, str | None]:
     """约定时间与依据：borrow_until 与对方租期到期前 MARGIN_S 取早的。b：主机的 borrow 字段（until 是 epoch 秒）。"""
     until, lim = b.get("until"), lease - MARGIN_S if lease else None
     if until and (not lim or until <= lim):
-        return until, "约定"
+        return until, i18n.Notice("约定", "notify.borrow_agreed")  # 中文依据参与截止判断
     if lim:
-        return lim, f"{b.get('holder')} 的租期 {fmt_time(cast(float, lease))} 到期，提前 {MARGIN_S // 3600} 小时"
+        return lim, i18n.notice("borrow_lease", holder=b.get("holder"), end=fmt_time(cast(float, lease)), hours=MARGIN_S // 3600)
     return None, None
 
 
@@ -454,6 +455,18 @@ def cancel_return(sid: str, ovr: _Override = _ovr, t: float | None = None) -> st
     return msg
 
 
+def _keepalive_result(res: str, note: str, ad: str, adn: str, theirs: bool, holder: str) -> str:
+    if res != "ok":
+        return i18n.notice("borrow_skip" if res == "busy" else "borrow_ka_fail", reason=note)
+    if ad == "ok":
+        if adn.startswith("adopt"):
+            return i18n.notice("borrow_adopt", extra=i18n.notice("borrow_previous", holder=holder) if theirs else "")
+        return i18n.notice("borrow_keep")
+    if note.startswith("already"):
+        return i18n.notice("borrow_owner" if theirs else "borrow_present", holder=holder)
+    return i18n.notice("borrow_started")
+
+
 def wrote_note(w: dict | None, holder: str) -> str | None:
     """借用期间本地盘 labmon 目录之外新写的（worker 的 storage.wrote，借来的主机上只数借来以后的，#149）一句话：归还不删它们（只删 /tmp/labmon），
     留在对方机器上、我们拿不到，对方续租时清掉。归还的结果（finish）用它；不到 1 MiB 的不说。"""
@@ -541,13 +554,12 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
     if any(str(x.get("id")) == sid and CP.host_caps(x).source == "member" for x in user_hosts()):
         O.clear_relaunch(sid)
     since = parse_time(s.get("borrow_since"))
-    took = f"（借了 {(time.time() - since) / 3600:.0f} 小时）" if since else ""
+    took = i18n.notice("borrow_took", hours=f'{(time.time() - since) / 3600:.0f}') if since else ""
     if gone:
         if do_probe:
             (probe or FO._probe)(sid)
-        why_gone = ("这台已掉线且平台核对显示作业不在运行，上面的 worker 与任务已随容器停下"
-                    if stopped else "容器换了（续租或重启），上面的 worker 与任务已随旧容器停下，新容器没动")
-        msg = f"已把 {sid} 还给 {s['holder']}{took}：{why_gone}" + (f"；{ovr_note}" if ovr_note else "")
+        why_gone = i18n.notice("borrow_off" if stopped else "borrow_new")
+        msg = i18n.notice("borrow_gone", id=sid, who=s["holder"], took=took, reason=why_gone, extra=f"；{ovr_note}" if ovr_note else "")
         _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
         log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
         return msg
@@ -561,19 +573,15 @@ def finish(sid: str, ssh: Callable[[dict, str], tuple[int, str, str]] | None = N
         res, note = (ka or F.ka_start)(s, cfg, "借用归还")
     rc, out, err = (ssh or F.ssh)(s, f"{w} thaw --host {shlex.quote(sid)}")
     wd = (next((x for x in out.splitlines() if x.startswith("看门狗：")), None) if rc == 0
-          else f"借来时暂停的看门狗没恢复成：{(err or out).strip()[-160:]}")
+          else i18n.notice("borrow_watchdog", reason=(err or out).strip()[-160:]))
     (probe or FO._probe)(sid)
     # 保活是谁的（借来时就在、不是 labmon 开的：borrow.json 的 ka）与 worker 停不停得了（worker 状态的 keepalive.stuck）是两回事，各说各的（#102）
-    notes = [f"清掉了容器里 labmon 的本地目录（{mb} MB）" if mb else None,
-             ("保活是借用期间 worker 开的，已登记成看板的保活（盯着，对方的实验上来就让出）"
-              + (f"；借来时 {s['holder']} 的那个借用期间停过" if theirs else "") if ad == "ok" and adn.startswith("adopt") else
-              "保活是看板登记的那个，接着盯着让路" if ad == "ok" else
-              "保活还在" + (f"（借来时就在、是 {s['holder']} 的，归还不停它）" if theirs else "") if note.startswith("already") else "开了保活（盯着，对方的实验上来就让出）")
-             if res == "ok" else "GPU 上已有别的进程，没开保活" if res == "busy" else f"保活没开成：{note}",
-             f"卡上的保活是借用期间起来的，{adn}，没登记成看板的保活" if ad == "unsure" and theirs else None,
-             f"借用期间 worker 要卡时停不了它（{stuck['why']}，{fmt_time(stuck['t0'])} 起），任务和它同卡分算力" if stuck else None,
+    notes = [i18n.notice("borrow_clean", mb=mb) if mb else None,
+             _keepalive_result(res, note, ad, adn, theirs, s["holder"]),
+             i18n.notice("borrow_unknown_ka", reason=adn) if ad == "unsure" and theirs else None,
+             i18n.notice("borrow_lost_ka", why=stuck["why"], since=fmt_time(stuck["t0"])) if stuck else None,
              wd, wrote_note(wrote, s["holder"])]
-    msg = f"已把 {sid} 还给 {s['holder']}{took}：" + "；".join(x for x in notes if x) + f"。可以告诉 {s['holder']} 了"
+    msg = i18n.notice("borrow_ok", id=sid, who=s["holder"], took=took, details=i18n.notice_parts([x for x in notes if x]))
     _update(lambda st: st.setdefault(sid, {}).update(returning=None, done=round(time.time())))
     log_events([{"kind": "borrow_return", "host": sid, "who": s["holder"], "msg": msg}])
     return msg
@@ -592,8 +600,12 @@ def set_swap(hid: str, until: float | None, holder: str | None, ovr: _Override =
 
 
 def _jobs(run: list[dict]) -> str:
-    return "、".join(cast(str, j.get("name")) + (f"（预计 {fmt_time(cast(float, eta_of(j)), date=False)} 跑完）" if eta_of(j) else "") for j in run[:4]) \
-        + (f" 等 {len(run)} 格" if len(run) > 4 else "")
+    items = []
+    for job in run[:4]:
+        eta = eta_of(job)
+        items.append(i18n.notice("borrow_job", job=job["name"], eta=fmt_time(eta, date=False)) if eta else job["name"])
+    names = i18n.notice_parts(items, separator="list_parts")
+    return i18n.notice("borrow_more_jobs", jobs=names, count=len(run)) if len(run) > 4 else names
 
 
 def late_jobs(ws: dict) -> list[dict]:
@@ -625,8 +637,7 @@ def late_do(why: str | None, user: bool = False) -> str:
     user=True 给用户的写人话（页面上的告警、弹给用户的到期提醒；快照主机的 borrow.late_say）。
     why：borrow.cutoff 给的依据。截止取的是对方租期时延长约定推不迟它，不提延长。"""
     if user:
-        return ("可在主机页「改约定」延长，或让实验会话换主机" if why == "约定"
-                else f"截止按 {why}（无法延长），让实验会话换主机")
+        return i18n.notice("borrow_hint" if why == "约定" else "borrow_fixed", why=why)
     return ("换主机（labmon worker add），或拆进同盘共享清单由别的台认领（labmon queue move --to domain:<清单>）"
             + ("，或请用户延长约定" if why == "约定" else f"；截止按 {why}，无法延长"))
 
@@ -635,8 +646,11 @@ def _late_text(late: list[dict], why: str | None, user: bool = False) -> str:
     """到期提醒（host_expiring / borrow_due 记录）附的一句：截止前跑不完、不会在这台放的任务（user：弹给用户的那份，见 late_do）。"""
     if not late:
         return ""
-    by = "、".join(f"{x['project']} 的 {x['queue']} {x['n']} 个" for x in late[:3]) + (" 等" if len(late) > 3 else "")
-    return f"；排着的 {sum(x['n'] for x in late)} 个任务在约定前跑不完、不会在这台放（{by}）：{late_do(why, user)}"
+    queues: list[str] = [i18n.notice("borrow_queue", project=x["project"], queue=x["queue"], count=x["n"]) for x in late[:3]]
+    by = i18n.notice_parts(queues, separator="list_parts")
+    if len(late) > 3:
+        by = i18n.notice("borrow_more", items=by)
+    return i18n.notice("borrow_late", count=sum(x["n"] for x in late), by=by, action=late_do(why, user))
 
 
 def _say(st: dict, key: str, kind: str, hid: str, who: str | None, msg: str, evs: list[dict], msgs: list[str], *, push: bool = True) -> None:
@@ -691,18 +705,21 @@ def _check_borrow_due(hid: str, st: dict, t: float, cut: float | None, why: str 
                       name: str, who: str, swap: bool, run: list[dict], late: list[dict],
                       say: Callable[[str, str, str], None], ovr: _Override) -> None:
     if cut and cut - DUE_WARN_S <= t < cut:
-        say(f"soon:{round(cut)}", "borrow_due", f"{name} 借用将到期：剩 {(cut - t) / 3600:.1f} 小时（{fmt_time(cut)} 还给 {who}，{why}），"
-            + ("到时在组内页换回" if swap else "到点停放新任务" + (f"，在跑 {_jobs(run)}" if run else "")) + _late_text(late, why, user=True))
+        action = i18n.notice("borrow_swap" if swap else "borrow_running" if run else "borrow_stop", jobs=_jobs(run))
+        say(f"soon:{round(cut)}", "borrow_due",
+            i18n.notice("borrow_soon", name=name, hours=f"{(cut - t) / 3600:.1f}", end=fmt_time(cut), who=who,
+                        why=why, action=action, late=_late_text(late, why, user=True)))
     if cut and t >= cut:
         if not swap and not st.get("returning"):
             st["returning"] = round(t)
             ovr("add", "drain", hid)
-        say(f"due:{round(cut)}", "borrow_due", f"{name} 借用到期：{fmt_time(cut)} 到点，停放新任务，" + (
-            (f"{_jobs(run)} 跑完后" if run else "现在可") + f"在组内页「换人」换回给 {who}" if swap else
-            f"{_jobs(run)} 跑完就还给 {who}" if run else f"现在还给 {who}") + _late_text(late, why, user=True))
+        prefix = "borrow_switch_" if swap else "borrow_"
+        action = i18n.notice(prefix + ("after" if run else "now"), jobs=_jobs(run), who=who)
+        say(f"due:{round(cut)}", "borrow_due", i18n.notice("borrow_due", name=name, end=fmt_time(cut), action=action, late=_late_text(late, why, user=True)))
         if run and t >= cut + OVER_S:
-            say(f"over:{round(cut)}", "borrow_due", f"{name} 借用超时：已超 {(t - cut) / 3600:.0f} 小时，{_jobs(run)} 还在跑；"
-                + (f"跑完换回给 {who}" if swap else "要马上还去看板点「现在停」"))
+            say(f"over:{round(cut)}", "borrow_due",
+                i18n.notice("borrow_over", name=name, hours=f"{(t - cut) / 3600:.0f}", jobs=_jobs(run),
+                            action=i18n.notice("borrow_change" if swap else "borrow_end", who=who)))
 
 
 def _mark_returned(e: dict, st: dict, t: float, done: str, msgs: list[str], out: list[str]) -> None:
@@ -724,7 +741,7 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
     run = [j for j in ws.get("running", []) if not j.get("hold")]
     busy = bool(run or any(ln.get("jobs") for ln in ws.get("todo") or []))   # 我们在这台有任务在跑或在排：对方回来用才影响到用户（#646）
     late, g, back, back_kinds, tight = _borrow_signals(ws, st, swap)
-    who, name, msgs = b.get("holder") or "原使用人", e.get("label", hid), []
+    who, name, msgs = b.get("holder") or i18n.notice("borrow_previous_owner"), e.get("label", hid), []
     say = lambda key, kind, msg, push=True: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs, push=push)   # noqa: E731
     hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还（#1096：开启自动拉起且未到期时暂缓）
     if not swap and hl.get("state") == "down" and FO.job_stopped(hid, after=b.get("since"), down_since=hl.get("since"))[0]:
@@ -741,10 +758,9 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
                 _mark_returned(e, st, t, done, msgs, out)
                 return True
             except ConfigError as x:
-                say(f"nofin:stopped:{round(hl.get('since') or t)}", "borrow_return", f"{name} 作业已停但没还成：{x}")
+                say(f"nofin:stopped:{round(hl.get('since') or t)}", "borrow_return", i18n.notice("borrow_stopped", name=name, reason=x))
     if b.get("until_bad"):                       # 手写的 borrow_until 认不出（config._until）：说一次，不然静默当成没约定
-        say(f"badts:{b['until_bad']}", "borrow", f"{name} 的 borrow_until「{b['until_bad']}」认不出，当作没约定时间：要写成 "
-            f"{fmt_time(t, year=True)} 这样（YYYY-MM-DD HH:MM），改 ~/.config/labmon/hosts.toml 或 labmon borrow {hid} --until …")
+        say(f"badts:{b['until_bad']}", "borrow", i18n.notice("borrow_time", name=name, value=b['until_bad'], example=fmt_time(t, year=True), id=hid))
     aw = g.get("away") or {}                     # 对方说好不用、却回来了（worker 判的）：清掉主机清单的 borrow_away，下面重下指令时就不带了
     if aw.get("end") and b.get("away") and abs(b["away"] - aw["until"]) < 60 and not swap:   # 作废的是现在这一次（刚重新勾的不清）
         set_fleet_keys({"borrow_away": None}, f"{name}：{who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了，恢复按预留借卡", sid=hid)
@@ -754,8 +770,9 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
             st["back"] = round(t)
             st.setdefault("notify_at", {})["gpu" if _back_has_gpu(back_kinds, back, swap) else "cpu_ram"] = round(t)
         who_s = "" if who in name else f" {who}"
-        say(f"away:{aw['end']}", "borrow_back", f"{name}{who_s} 提前回来：{aw.get('why') or '在用'}（原定 {fmt_time(aw['until'])} 前不用），"
-            "恢复按预留借卡，超出部分停放新任务" + ("，在跑任务照常跑完" if run else ""), push=busy)   # 我们闲着：只进记录（#646）
+        say(f"away:{aw['end']}", "borrow_back",
+            i18n.notice("borrow_early", name=name, who=who_s, reason=aw.get("why") or i18n.notice("borrow_busy"),
+                        end=fmt_time(aw["until"]), run=i18n.notice("borrow_continue") if run else ""), push=busy)
     away_on = bool(b.get("away") and t < b["away"])   # 说好不用还有效：新出现的对方 GPU 进程连着两轮才算回来（worker），一轮的不提醒
     if ws and not st.get("returning"):
         _sync(hid, ovr, ws.get("overrides") or [], lease)
@@ -766,10 +783,9 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         has_gpu = _back_has_gpu(back_kinds, back, swap)
         cat = "gpu" if has_gpu else "cpu_ram"
         who_s = "" if who in name else f" {who}"
-        _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"), f"{name}" + (
-            f" 出现他人 GPU 进程：{'、'.join(back[:3])}，停放新任务" if swap else
-            f"{who_s} 超出预留：{'；'.join(back[:3])}，这部分停放新任务") + (
-            "，在跑任务照常跑完" if run else ""),
+        _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"),
+            i18n.notice("borrow_other" if swap else "borrow_excess", name=name, who=who_s, details=("、" if swap else "；").join(back[:3]),
+                        run=i18n.notice("borrow_continue") if run else ""),
             evs, msgs, push=has_gpu and busy)   # 我们在这台没任务在跑也没在排：只进记录，不推（#646）
     elif ws and not back:
         st["back"] = None
@@ -777,8 +793,7 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
         if not st.get("tight"):
             st["tight"] = round(t)
         _say_cool(st, "tight", t, "borrow_back", hid, b.get("holder"),
-                  f"{name} 资源逼近上限：{tight}，在跑{(' ' + _jobs(run)) if run else ''}照常跑完、停放新任务；"
-                  + f"要停和 {who} 商量后去看板点「现在停」",
+                  i18n.notice("borrow_limit", name=name, tight=tight, jobs=i18n.notice("borrow_active", jobs=_jobs(run)) if run else "", who=who),
                   evs, msgs, push=True)
     elif ws and not tight:
         st["tight"] = None
@@ -788,7 +803,7 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
     if hits and not swap:
         st["seen"] = max([v["t"] for v in ws.get("voided") or [] if v.get("how") == "squeeze"] + [g.get("hit") or 0])
         st["bump"] = min(BUMP_MAX, round((st.get("bump") or 1.0) * BUMP_X ** len(hits), 2))
-        say(f"hit:{st['seen']}", "borrow_hit", f"{name} 挤到了 {who}：{'；'.join(hits[:3])}，本次借用预留调到 ×{st['bump']:g}")
+        say(f"hit:{st['seen']}", "borrow_hit", i18n.notice("borrow_hit", name=name, who=who, hits='；'.join(hits[:3]), bump=f"{st['bump']:g}"))
     if st.get("returning") and ws and not run and not swap:
         try:
             done = finish_fn(hid, wrote=(ws.get("storage") or {}).get("wrote"), stuck=(ws.get("keepalive") or {}).get("stuck"),
@@ -797,7 +812,7 @@ def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | No
             _mark_returned(e, st, t, done, msgs, out)
             return True
         except ConfigError as x:                 # 多半是连不上：这一次要还只说一次，连上还掉了再报结果
-            say(f"nofin:{st['returning']}", "borrow_return", f"{name} 没还成：{x}；连上了会自动再还")
+            say(f"nofin:{st['returning']}", "borrow_return", i18n.notice("borrow_retry", name=name, reason=x))
     out += msgs
     ps = b.get("for")
     ep = f"{hid}:{round(b['since'])}" if b.get("since") else hid      # wake 的 key 带这一次借用（#109）：还了又借是新的一次，6 小时内也叫醒；换给自己的没有起点

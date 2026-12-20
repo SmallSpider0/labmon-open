@@ -112,6 +112,87 @@ class LocalizedNotifyTest(NotifyBase, MediumTest):
         for name in self.accounts:
             self.write('push = "ntfy"\n[ntfy]\ntopic = "shared"\n', user=name)
 
+    def assert_buckets(self, msg, cat, english):
+        from labmon import i18n
+        self.assertIsInstance(msg, i18n.Notice)
+        self.one.reset_mock()
+        S.notify([msg], cat=cat, to=["Ann", "old", "auto"]).join(5)
+        self.assertEqual(self.one.call_count, 2)
+        bodies = [c.kwargs["title"] + "：" + c.args[1] if c.kwargs["title"] != "labmon" else c.args[1]
+                  for c in self.one.call_args_list]
+        self.assertIn(english, bodies[0])
+        self.assertEqual(bodies[1], str(msg))
+        self.assertNotEqual(*bodies)
+
+    def test_fleet_grab_and_borrow(self):
+        from labmon import borrow, fleetops as fo
+        with mock.patch.object(fo.FG, "record_task_error", return_value=(True, 3, {"holder": "member"})), \
+                mock.patch.object(fo, "_holder_notify_accounts", return_value=["member"]), \
+                mock.patch.object(fo, "notify") as send, mock.patch.object(fo, "log_events"):
+            fo._grab_record_error_and_notify("t1", "raw log", now=123)
+            self.assertEqual([c.kwargs for c in send.call_args_list],
+                             [{"cat": "fleet_ops"}, {"cat": "host_lease", "to": ["member"]}])
+            msg = send.call_args.args[0][0]
+        self.assert_buckets(msg, "fleet_ops", "3 consecutive errors: raw log")
+        alert = mock.Mock()
+        with mock.patch.object(fo.F, "edit_state"), mock.patch.object(fo, "log_events"):
+            fo._warn_force_renew({}, (600, 1000, {}, True, "idle", False, None), "h", "gpu1", 400, 60, alert)
+        admin, holder = alert.call_args.args[1:]
+        self.assert_buckets(admin, "fleet_ops", "dashboard")
+        self.assert_buckets(holder, "host_lease", "Contact an administrator")
+        say = mock.Mock()
+        borrow._check_borrow_due("h", {}, 10, 20, None, name="gpu1", who="Ann", swap=False,
+                                 run=[], late=[], say=say, ovr=mock.Mock())
+        self.assert_buckets(say.call_args.args[2], "host_lease", "return to Ann")
+
+    def test_hostcheck_and_maintenance(self):
+        from labmon import hostcheck as hc, hostmaint as hm
+        st = {"since": {"tunnel": 0}}
+        now = 86400
+        warn = hc.judge(st, now)
+        with mock.patch.object(hc, "daytime", return_value=True):
+            self.assertEqual(hc.due(st, warn, now, maint_until=now+1), [])
+            messages = hc.due(st, warn, now)
+            self.assertEqual(hc.due(st, warn, now), [])
+        self.assert_buckets(messages[0], "service", "24.0 h")
+        entry = {"id": "m", "owner": "Ann", "state": "verifying"}
+        with mock.patch.object(hm.C, "maintenance_rows", return_value={"h": entry}), \
+                mock.patch.object(hm, "_advance", return_value={"state": "idle"}), mock.patch.object(hm, "_save"), \
+                mock.patch.object(hm, "view"), mock.patch.object(S, "notify") as send:
+            hm.tick([{"id": "h"}], {"h": {"enabled": True}}, now, pool_map={})
+            self.assertEqual(send.call_args.kwargs, {"cat": "service", "to": ["Ann"]})
+            msg = send.call_args.args[0][0]
+        self.assert_buckets(msg, "service", "h: Maintenance complete")
+
+    def test_lease_and_deployed_reports(self):
+        from labmon import projects, records
+        reading = {"lease": {"holder": "b", "renew": 90, "ttl": 60}, "now": 100}
+        with mock.patch.object(LS, "ident", return_value="a"), mock.patch.object(S, "notify") as send:
+            LS.decide({}, [], 90)
+            self.assertEqual(LS.decide({"home": [reading]}, ["home"], 100), "standby")
+            self.assertEqual(send.call_args.kwargs, {"force": True, "cat": "service"})
+            msg = send.call_args.args[0][0]
+        self.assert_buckets(msg, "service", "primary b")
+        orig = {rid: {"reporter": "Ann", "msg": rid + "：原文"} for rid in ("r1", "r2")}
+        with mock.patch.object(projects, "project_ids", return_value=[]), mock.patch.object(S, "notify") as send:
+            records._tell_deployed(orig, {"r1": {"issue": 12}, "r2": {}})
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs, {"to": ["Ann"], "cat": "project_alert"})
+            msg = send.call_args.args[0][0]
+        self.assertIn("r2", msg)
+        self.assertIn("#12", msg)
+        self.assert_buckets(msg, "project_alert", "Fixes deployed")
+        self.assertIn("原文", msg.render("en"))
+
+    def test_announcement_buckets(self):
+        from labmon import announcements
+        for title in ("", "用户标题"):
+            with mock.patch.object(S, "notify") as send:
+                announcements._send({"title": title, "body": "原文 {text}"}, ["Ann", "auto"])
+                self.assertEqual(send.call_args.kwargs, {"to": ["Ann", "auto"], "cat": "project_alert"})
+                msg = send.call_args.args[0][0]
+            self.assert_buckets(msg, "project_alert", "[" + (title or "Announcement") + "] 原文 {text}")
+
     def test_endpoint_buckets_and_receipts(self):
         sent = []
         th = S.notify([self.msg, self.msg], cat="host_lease", to=["ann", "ANN", "bob", "old", "auto"],

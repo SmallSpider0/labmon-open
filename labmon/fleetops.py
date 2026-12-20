@@ -43,6 +43,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, TypeVar, TypeVarTuple, TypedDict, Unpack, cast, overload
 
+from . import i18n
 from . import config as C
 from . import caps as CP
 from . import deploy as DP
@@ -3316,21 +3317,21 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
 def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
     """出错时这一台此刻的状态（给页面与通知），按 op.json 里记的进度标记 x 写。kind：renew / off / swap / open；
     old：停掉的那台（续租里就是它自己；开新的没有）；name：新作业的使用人（自用主机按主机名称叫）。"""
-    again = "续租" if kind == "renew" else "开机"
+    again = i18n.notice("op_renew" if kind == "renew" else "op_open")
     if x.get("up"):
         if kind in ("renew", "recover") and old and C.is_scm_slot(old):
-            what, fix = "worker", "点「继续恢复」（只等 ssh、恢复 worker，不重开作业）"
+            what, fix = "worker", i18n.notice("op_fix_worker")
         elif kind in ("renew", "recover") and old and F.borrowed(old):
-            what, fix = "worker", "等能连上后看板下一轮采集会自动拉起 worker（或手动 labmon worker start）"
+            what, fix = "worker", i18n.notice("op_fix_borrow")
         else:
-            what, fix = "保活", "等能连上后在它的详情页点「开保活」"
-        return (f"{name} 的新作业已在平台上运行，只是 ssh 或 {what}没弄好：{fix}；不要再{again}，"
-                + ("否则会把新作业又停掉。" if kind == "renew" else "免得重复开。"))
+            what, fix = i18n.notice("op_ka"), i18n.notice("op_fix_ka")
+        return i18n.notice("op_up", name=name, what=what, fix=fix, again=again,
+                           warning=i18n.notice("op_warn" if kind == "renew" else "op_duplicate"))
     if x.get("submit_sent"):
-        return f"{name} 的新作业已提交，还没等到运行：到平台上看它的状态；不要再{again}，免得重复开。"
+        return i18n.notice("op_sent", name=name, again=again)
     if x.get("stopped"):
         if kind == "renew":
-            return f"{name} 的旧作业已停、新作业没提交成，这台现在不可用：再点一次续租会克隆重开。"
+            return i18n.notice("op_stopped", name=name)
         # 已发停止请求或已停的操作必有旧服务器。
         if cast(dict, old).get("mine"):
             return (f"你的自用主机 {cast(dict, old)['id']} 的作业已停、已标成归还"
@@ -3338,8 +3339,8 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
         return (f"{cast(dict, old)['holder']} 的作业已停，这台从清单删掉登记（这次没删成的，看板下一轮自动再删）"
                 + ("；新作业还没登记上：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
     if x.get("stop_sent"):
-        return f"{cast(dict, old)['label'] if cast(dict, old).get('mine') else cast(dict, old)['holder']} 的停止请求已发出，还没确认停下：到平台上看它的状态。"
-    return "平台上什么都没动。"
+        return i18n.notice("op_stopping", name=cast(dict, old)["label" if cast(dict, old).get("mine") else "holder"])
+    return i18n.notice("op_none")
 
 
 @overload
@@ -3585,13 +3586,13 @@ def keepalive(s: dict, cfg: dict, ssh_fn: F.SSH, poll: float, wait_s: float) -> 
     每次尝试只连一次：连不上隔 poll 秒再试；连上了但保活没开成就报错，不重试。"""
     if not F.ka_cmd(s, cfg):
         _until(lambda: ssh_fn(s, "true", timeout=60)[0] != 255, "连上", wait_s, poll)
-        return "ssh 已连上；[fleet] 没写 keepalive_cmd，没开保活"
+        return i18n.notice("ka_missing")
     res, note = _until(lambda: (r := F.ka_start(s, cfg, "看板", ssh_fn))[0] != "ssh" and r, "连上", wait_s, poll)
     if res == "busy":
         raise P.PlatformError(f"ssh 连上了，GPU 上还有 {note} 个进程，没开保活，免得和它抢 GPU")
     if res != "ok":
         raise P.PlatformError(f"ssh 连上了，{note or '保活没起来'}")
-    return "ssh 已连上，保活已在跑" if note.startswith("already") else "ssh 已连上，保活已开"
+    return i18n.notice("ka_running" if note.startswith("already") else "ka_started")
 
 
 def _service_identity(s: dict, entry: dict) -> dict:
@@ -3854,23 +3855,23 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 if auto_mode == "force" and not F.borrowed(s):
                     accts = _holder_notify_accounts(s)
                     if accts:
-                        notify([f"{s['holder']}（{sid}）强续完成：{note}"], to=accts, cat="host_lease")
+                        notify([i18n.notice("force_ok", holder=s['holder'], id=sid, note=note)], to=accts, cat="host_lease")
             if s is plan[-1][0]:
                 r.done(note)
             else:
                 r.step(note)
         cur = None
-        prefix = "强续完成" if auto_mode == "force" else "自动续租完成" if auto_mode == "gentle" else "续租完成"
-        notify([f"{prefix}：{'、'.join(done)}"], cat="fleet_ops")
+        key = {"force": "force_done", "gentle": "gentle_done"}.get(auto_mode or "", "renew_done")
+        notify([i18n.notice(key, hosts="、".join(done))], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         note = _note("renew", cur, (cur["label"] if cur.get("mine") else cur["holder"]) if cur else None,
                      op().get("servers", {}).get(cur["id"], {}) if cur else {})
         rest = [srv[i]["holder"] for i in ids if srv[i]["holder"] not in done and srv[i].get("label") not in done
                 and (cur is None or i != cur["id"])]
         if done:
-            note += f"已续完：{'、'.join(done)}。"
+            note = i18n.notice("renew_already", note=note, hosts="、".join(done))
         if cur and rest:
-            note += f"还没动：{'、'.join(rest)}。"
+            note = i18n.notice("renew_pending", note=note, hosts="、".join(rest))
         if auto_mode:
             t_fail = time.time() if t is None else t
             d_s = R.drain_margin_s(cfg)
@@ -3886,7 +3887,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
         steps = op().get("steps") or []
         r.fail(x, note)
         step_name = steps[r.i]["name"] if r.i < len(steps) else "?"
-        notify([f"续租失败（{step_name}）：{x}。{note}"], cat="fleet_ops")
+        notify([i18n.notice("renew_fail", step=step_name, reason=x, note=note)], cat="fleet_ops")
 
 
 class _RecoverPoolFull(P.PlatformError):
@@ -3991,7 +3992,7 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
                     _mark_recover_warned(sid, down_since, "pool_full", now)
                 _notify_recover_event(
                     s,
-                    f"{label} 公用池暂满，自动候补中：{exc}（最长候补 {RECOVER_WAIT_POOL_MAX_S // 60} 分钟，出现空卡即自动拉起）",
+                    i18n.notice("recover_full", label=label, reason=exc, minutes=RECOVER_WAIT_POOL_MAX_S // 60),
                 )
             return
         exc = P.PlatformError(f"公用池满卡候补超时（{RECOVER_WAIT_POOL_MAX_S // 60} 分钟仍无空卡）：{exc}")
@@ -4009,8 +4010,8 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
                     _mark_recover_warned(sid, down_since, "auth_lost", now)
                 _notify_recover_event(
                     s,
-                    f"{label} 自动拉起预检时平台登录失效（{exc}），等待续登后自动重试",
-                    f"{label} 自动拉起预检时平台登录失效（{exc}），联系管理员处理",
+                    i18n.notice("recover_auth", label=label, reason=exc),
+                    i18n.notice("recover_auth_holder", label=label, reason=exc),
                 )
             return
         exc = P.PlatformError(f"提交前重试次数已用尽（已重试 {len(RECOVER_RETRY_DELAYS_S)} 次）：{exc}")
@@ -4022,9 +4023,9 @@ def _handle_recover_failure(sid: str, s: dict, label: str, down_since: int | Non
     steps = op().get("steps") or []
     r.fail(exc, note)
     step_name = steps[r.i]["name"] if r.i < len(steps) else "?"
-    err_msg = f"{label} 自动拉起失败：停在「{step_name}」— {exc}（需人工处理）。{note}"
+    err_msg = i18n.notice("recover_fail", label=label, step=step_name, reason=exc, note=note)
     log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
-    holder_err = f"{label} 自动拉起失败：停在「{step_name}」— {exc}（联系管理员处理）。{note}"
+    holder_err = i18n.notice("recover_fail_holder", label=label, step=step_name, reason=exc, note=note)
     _notify_recover_event(s, err_msg, holder_err)
 
 
@@ -4114,7 +4115,7 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
         _mark_op_done_host(sid, done_t)
         _finish_recover_try(sid, down_since, ok=True, err=None, phase="succeeded", submit_sent=True, final=True, t=done_t)
         r.done(note)
-        _notify_recover_event(s, f"{label} 自动拉起完成：{note}")
+        _notify_recover_event(s, i18n.notice("recover_ok", label=label, note=note))
     except Exception as x:  # noqa: BLE001 — 按提交阶段与异常类型分流候补/退避/硬熔断
         _handle_recover_failure(
             sid, s, label, down_since, board_now() if t is None else t, x, r,
@@ -4596,7 +4597,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             _mark_off(hosts, old, oj, time.time() if t is None else t, drop=kind == "off")
             if kind == "off":
                 r.done("已停；自用主机已标成归还，看板不再连它" if old.get("mine") else "已停；已从清单删掉登记（开机参数、事件与用量留着）")
-                notify([f"{old['holder']}（{sid0}）关机完成"], cat="fleet_ops")
+                notify([i18n.notice("shutdown", holder=old['holder'], id=sid0)], cat="fleet_ops")
                 return
             r.step(f"{_created(cast(dict, oj))} 创建的已停")
         else:
@@ -4633,7 +4634,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
             _reset_member_host(new, conn, kind, ovr_fn, ovr_run)
         _mark_op_done_host(new["id"], board_now() if t is None else t)
         r.done(note)
-        notify([f"{name}（{new['id']}）{'换节点' if kind == 'move' else '开机'}完成：{conn['cmd']}"], cat="fleet_ops")
+        notify([i18n.notice("power", name=name, id=new['id'], action=i18n.notice("op_move" if kind == "move" else "op_open"), command=conn['cmd'])], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
         if stopped and not touched and kind in ("swap", "move") and not cast(dict, old).get("mine"):
             try:                                     # 旧作业停了、主机清单还没被 _adopt 动过：旧的那台与关机一样删掉登记，要接着开就在池里「+ 开新的」（#632）
@@ -4642,7 +4643,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str
                 log(f"{OP_NAMES[kind]} {sid0} 停下后没删成登记：{y!r}")
         note = _note(kind, old, name, op().get("servers", {}).get(key, {}))
         r.fail(x, note)
-        notify([f"{name or key} {OP_NAMES[kind]}停下：{x}"], cat="fleet_ops")
+        notify([i18n.notice("power_fail", name=name or key, action=i18n.notice("op_" + kind), reason=x)], cat="fleet_ops")
 
 
 # ---------- 平台登录态低频探活与两段式自动续租（#319） ----------
@@ -4840,6 +4841,11 @@ def pool_draining_hosts(pid: str | None, *, renew_st: dict | None = None,
     return sorted(out)
 
 
+def _state_notice(state: str | None, fallback: str) -> str:
+    # 状态摘要在每轮逐机计算，沿用现成中文。推送时再读英文词典。
+    return i18n.Notice(F.NAMES[state], "notify.state_" + state) if state and state in F.NAMES else fallback
+
+
 def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict],
                           *, boots: dict | None = None, pool_map: dict[str, dict] | None = None,
                           renew_st: dict | None = None) -> tuple[float | None, bool, str, bool, str | None]:
@@ -4876,11 +4882,11 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
             else:
                 end = eff_end
         if not live:
-            return end, False, "worker 状态不可用", True, "worker 状态不可用"
+            return end, False, i18n.Notice("worker 状态不可用", "notify.state_unavailable"), True, "worker 状态不可用"
         st, work = FB.worker_probe_state(e, borrowed=F.borrowed(s))
         lw = (e or {}).get("lw") or (F.server_lw(fst) if not s.get("mine") else None)
         what = "、".join(w["label"] for w in work if w.get("label"))
-        summary = what or F.NAMES.get(st, str(st or "状态未知"))
+        summary = what or _state_notice(st, str(st or "状态未知"))
         if st not in ("idle", "keepalive"):
             if st == "job":
                 why = f"在跑任务（{what}）" if what else "在跑任务"
@@ -4906,9 +4912,10 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
     smp = fst.get("sample") or {}
     lw = F.server_lw(fst)
     low_load = _fleet_low_load(smp, cfg)
-    summary = F._brief_work(smp) if smp.get("work") else F.NAMES.get("down" if fst.get("down") else smp.get("state"), "状态未知")
+    state_key = "down" if fst.get("down") else smp.get("state")
+    summary = F._brief_work(smp) if smp.get("work") else _state_notice(state_key, "状态未知")
     if smp and not low_load and smp.get("state") in ("idle", "keepalive"):
-        summary = f"{summary}（CPU/内存高负载）"
+        summary = i18n.notice("state_load", summary=summary)
     if fst.get("down") or fst.get("fails"):
         return end, False, summary, False, "连不上"
     if not smp:
@@ -5267,14 +5274,13 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
             label = s["label"] if s.get("mine") else f"{s['holder']}（{s['id']}）"
             due.append((end, f"{label} 约剩 {max(0.1, (end - now) / 3600):.1f} 小时"))
     due.sort(key=lambda x: x[0])
-    due_tail = ("；临期主机：" + "、".join(x[1] for x in due[:4]) + (f" 等 {len(due)} 台" if len(due) > 4 else "")) if due else ""
-    auto_label = (
-        "自动续租与自动拉起" if (auto_renew and auto_recover)
-        else ("自动拉起" if auto_recover else ("自动续租" if auto_renew else "平台操作"))
-    )
+    extra = i18n.notice("login_extra", count=len(due)) if len(due) > 4 else ""
+    due_tail = i18n.notice("login_due", hosts="、".join(x[1] for x in due[:4]), extra=extra) if due else ""
+    auto_label = i18n.notice("login_both" if auto_renew and auto_recover else
+                             "login_restart" if auto_recover else "login_auto" if auto_renew else "login_ops")
 
     if auto_grab:
-        auto_label = f"{auto_label}与自动抢卡" if auto_renew or auto_recover else "自动抢卡"
+        auto_label = i18n.notice("login_more", action=auto_label) if auto_renew or auto_recover else i18n.notice("login_grab")
     ps = _probe_state()
     prev = ps.get("notified") or {}
 
@@ -5287,32 +5293,32 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     if rl_st == "tripped":
         if sess.get("tripped_kind") == "no_password" and not auto_on and not due and st == "none":
             return []
-        why = sess.get("tripped_why") or "未知原因"
+        why = sess.get("tripped_why") or i18n.notice("login_unknown")
         return _emit(
             f"tripped:{round(sess.get('tripped_at') or 0)}",
-            f"平台自动续登已暂停：{why}{due_tail}；请排查后到看板点「重新连接」恢复",
+            i18n.notice("login_trip", reason=why, due=due_tail),
         )
     if rl_st == "backoff":
         bo = sess.get("backoff") or {}
         att = int(bo.get("attempts") or 0)
         mx = int(bo.get("max_attempts") or len(RELOGIN_BACKOFF_DELAYS))
         next_at = bo.get("next_retry_at")
-        why = bo.get("last_error") or "瞬态网络或平台故障"
+        why = bo.get("last_error") or i18n.notice("login_network")
         if att <= 1 and not due and not auto_grab:
             return []
-        next_txt = f"将于 {fmt_time(next_at)} 自动重试" if next_at else "待自动重试"
+        next_txt = i18n.notice("login_at", time=fmt_time(next_at)) if next_at else i18n.notice("login_wait")
         nkey = f"backoff:{att}:{round(next_at or 0)}{':due' if (att <= 1 and due) else ''}"
         return _emit(
             nkey,
-            f"平台自动续登遇瞬态故障（第 {att}/{mx} 次，{next_txt}）：{why}{due_tail}；可等待自动恢复或到看板点「重新连接」",
+            i18n.notice("login_retry", attempt=att, max=mx, next=next_txt, reason=why, due=due_tail),
         )
     if rl_st == "cooldown":
-        why = sess.get("cooldown_why") or "短时间内被异地登录踢下线"
+        why = sess.get("cooldown_why") or i18n.notice("login_other")
         until_t = sess.get("cooldown_until")
-        until_txt = f"（冷却至 {fmt_time(until_t)}）" if until_t else ""
+        until_txt = i18n.notice("login_cool", time=fmt_time(until_t)) if until_t else ""
         return _emit(
             f"cooldown:{round(until_t or 0)}",
-            f"平台自动续登已暂停{until_txt}：{why}{due_tail}",
+            i18n.notice("login_pause", until=until_txt, reason=why, due=due_tail),
         )
     if rl_st == "ok" and not (auto_grab and st in ("none", "expired")):
         return []
@@ -5325,17 +5331,17 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         left_h = max(0.1, ((sess["until"] or now) - now) / 3600)
         return _emit(
             nkey,
-            f"平台登录将于 {fmt_time(sess['until'])} 过期（约剩 {left_h:.1f} 小时）{due_tail}；请到看板点「重新连接」或开启自动续登免中断{auto_label}",
+            i18n.notice("login_expiring", until=fmt_time(sess['until']), hours=f'{left_h:.1f}', due=due_tail, action=auto_label),
         )
     if st == "expired":
         nkey = f"expired:{round(sess['lost_at'] or 0)}"
         return _emit(
             nkey,
-            f"平台登录已失效{due_tail}；{auto_label}已暂停，请到看板点「重新连接」或开启自动续登",
+            i18n.notice("login_expired", due=due_tail, action=auto_label),
         )
     nkey = f"none:{int(now // (6 * 3600))}"
-    hint = "当前已手动退出平台登录" if rl_st == "manual_logout" else "当前未登录平台"
-    return _emit(nkey, f"{hint}{due_tail}；{auto_label}已暂停，请到看板点「重新连接」恢复")
+    hint = i18n.notice("login_manual" if rl_st == "manual_logout" else "login_out")
+    return _emit(nkey, i18n.notice("login_none", hint=hint, due=due_tail, action=auto_label))
 
 
 def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: float, logged_in: bool,
@@ -5347,8 +5353,8 @@ def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: fl
             F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("warned", {}).__setitem__(
                 sid, {"lease_end": round(end), "kind": "auth_lost", "t": round(now)}))
             left_m = max(1, round(left / 60))
-            msg = f"{label} 强续受阻：剩 {left_m} 分钟到期（{fmt_time(end)}），平台登录已失效，请到看板检查自动续登状态或手动续租"
-            holder_msg = f"{label} 强续受阻：剩 {left_m} 分钟到期（{fmt_time(end)}），平台登录已失效，联系管理员续租"
+            msg = i18n.notice("force_auth", label=label, minutes=left_m, end=fmt_time(end))
+            holder_msg = i18n.notice("force_auth_holder", label=label, minutes=left_m, end=fmt_time(end))
             log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
             alert(s, msg, holder_msg)
         return False
@@ -5356,7 +5362,7 @@ def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: fl
         log(f"自动强续 {label}：平台会话正忙，本轮暂缓，下一轮继续")
         return True
     _mark_auto_try(sid, round(end), "force", now)
-    audit_msg = f"{label} 开始强续：剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），当前{summary}"
+    audit_msg = i18n.notice("force_start", label=label, minutes=max(1, round(left / 60)), end=fmt_time(end), summary=summary)
     try:
         (start_fn or start)("renew", cfg, ids=[sid], ack=[sid],
                             auto_mode="force", auto_end=round(end), auto_summary=summary)
@@ -5366,7 +5372,7 @@ def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: fl
             log(f"自动强续 {label} 暂缓：{x}（保留本期强续机会，下一轮继续）")
             return not isinstance(x, MaintenanceBusyError)
         _finish_auto_try(sid, round(end), "force", ok=False, err=str(x), t=now)
-        err_msg = f"{label} 强续启动失败：{x}（本期不再重试）"
+        err_msg = i18n.notice("force_fail", label=label, reason=x)
         log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": err_msg}])
         alert(s, err_msg)
         return True
@@ -5382,9 +5388,9 @@ def _warn_force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, no
         sid, {"lease_end": round(end), "kind": "force_warn", "t": round(now)}))
     left_m = max(1, round(left / 60))
     fm = int(cfg.get("force_renew_min", 30))
-    force_at = f"（预计 {fmt_time(end - force_s, date=False)} 强续）" if force_s > 0 else ""
-    msg = f"{label} 即将强续：剩 {left_m} 分钟到期（{fmt_time(end)}，{summary}），到期前 {fm} 分钟自动强续{force_at}；不续去看板标「本期不续」"
-    holder_msg = f"{label} 即将强续：剩 {left_m} 分钟到期（{fmt_time(end)}，{summary}），到期前 {fm} 分钟自动强续；不续联系管理员"
+    force_at = i18n.notice("force_at", time=fmt_time(end - force_s, date=False)) if force_s > 0 else ""
+    msg = i18n.notice("force_warn", label=label, left=left_m, end=fmt_time(end), summary=summary, minutes=fm, at=force_at)
+    holder_msg = i18n.notice("force_warn_holder", label=label, left=left_m, end=fmt_time(end), summary=summary, minutes=fm)
     log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
     alert(s, msg, holder_msg)
 
@@ -5554,7 +5560,7 @@ def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: s
             log(f"自动续租 {label} 暂缓：{x}（保留本期尝试机会，下一轮继续）")
             return not isinstance(x, MaintenanceBusyError)
         _finish_auto_try(sid, round(end), "gentle", ok=False, err=str(x), t=now)
-        out.append(f"{label} 自动续租失败：{x}（本期不再重试）")
+        out.append(i18n.notice("renew_auto_fail", label=label, reason=x))
         return True
     log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": msg}])
     return True
@@ -6420,8 +6426,8 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
         _mark_recover_warned(sid, since, "auth_lost", now)
         ar["warned"][sid] = {"since": round(since), "kind": "auth_lost", "kinds": ["auth_lost"], "t": round(now)}
         tail = f"（{why}）" if why else ""
-        msg = f"{label} 失联待查：平台登录已失效无法自动拉起{tail}，请到看板检查自动续登状态并处理"
-        holder_msg = f"{label} 失联待查：平台登录已失效无法自动拉起{tail}，联系管理员处理"
+        msg = i18n.notice("lost_admin", label=label, detail=tail)
+        holder_msg = i18n.notice("lost_holder", label=label, detail=tail)
         log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": msg}])
         _alert_holder_and_admin(s, msg, holder_msg)
 
@@ -6497,7 +6503,7 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
                 break
         in_retry = _same_down(ar["retry"].get(sid), since)
         _mark_recover_try(sid, round(since), now)
-        audit_msg = f"{label} 自动拉起中：平台作业已停，正按克隆配置重开"
+        audit_msg = i18n.notice("recover_start", label=label)
         try:
             (start_fn or start)("recover", cfg, ids=[sid], down_since=round(since))
         except Exception as x:  # noqa: BLE001 — 瞬态锁忙暂缓不耗配额，真实启动失败即熔断不重试
@@ -6506,8 +6512,8 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
                 log(f"自动拉起 {label} 暂缓：{x}（保留本次拉起机会，下一轮继续）")
                 break
             _finish_recover_try(sid, round(since), ok=False, err=str(x), phase="blocked", submit_sent=False, final=True, t=now)
-            err_msg = f"{label} 自动拉起失败：{x}（本次不再重试，需人工处理）"
-            holder_err = f"{label} 自动拉起失败：{x}（本次不再重试，联系管理员处理）"
+            err_msg = i18n.notice("recover_stop", label=label, reason=x)
+            holder_err = i18n.notice("recover_stop_holder", label=label, reason=x)
             log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
             _alert_holder_and_admin(s, err_msg, holder_err)
             break
@@ -6558,6 +6564,13 @@ class _GrabCleanupFailed(Exception):
     """新机已就绪，但停旧前复核不通过、停旧失败或旧登记清理失败：保留双机并强告警。"""
 
 
+def _grab_expiry_notice(task_id: str, message: str) -> str:
+    for msg in (i18n.notice("grab_before"), i18n.notice("grab_timeout", id=task_id)):
+        if msg == message:
+            return msg
+    return message
+
+
 def _grab_notify(task: dict[str, Any], msg: str, holder_msg: str | None = None, *,
                  s: dict | None = None, notify_fn: _Notify | None = None) -> None:
     if notify_fn is not None:
@@ -6604,8 +6617,8 @@ def _grab_check_source_and_old_job(
         if not FG.refresh_source_job_id(old, jid, preflight=task, boot_rec=brec, now=now):
             raise _GrabSkipBusy("源作业已被占用或任务已变化，跳过本轮")
         if had_force and not task.get("force_ack"):
-            reason = "源机平台作业已变更" if locked_jid else "源机缺少原作业绑定"
-            msg = f"{reason}，强停授权已撤销并自动切回空闲迁移"
+            reason = i18n.notice("grab_changed" if locked_jid else "grab_unbound")
+            msg = i18n.notice("grab_revoke", reason=reason)
             log_events([{"kind": "grab", "host": old["id"], "who": task.get("holder"), "msg": msg}], now)
             _grab_notify(task, msg, s=old, notify_fn=notify_fn)
     elif jid in FG.claimed_source_job_ids(exclude_task_id=task["id"]):
@@ -6792,12 +6805,12 @@ def _recover_orphaned_grab(
     for task in recovered:
         tid = str(task.get("id") or "")
         st = str(task.get("status") or "")
-        note = str(task.get("last_note") or "")
+        note = task.get("last_note") or ""
         route = FG.format_targets_route(task)
         if st == "needs_reconcile":
-            msg = f"【高优告警】同节点重启检测到在途抢卡任务 {tid}（{task.get('holder')} → {route}）已冻结待核对：{note}"
+            msg = i18n.notice("grab_frozen", id=tid, holder=task.get('holder'), route=route, note=note)
         else:
-            msg = f"同节点重启检测到抢卡任务 {tid}（{task.get('holder')} → {route}）中断于提交前，已自动暂停：{note}"
+            msg = i18n.notice("grab_interrupted", id=tid, holder=task.get('holder'), route=route, note=note)
         log_events([{"kind": "grab", "host": task.get("sid"), "who": task.get("holder"), "msg": msg}], now)
         _grab_notify(task, msg, notify_fn=notify_fn)
         msgs.append(msg)
@@ -6818,7 +6831,7 @@ def _grab_record_error_and_notify(
         expected_statuses=expected_statuses, expected_rev=expected_rev, expected_attempt_id=expected_attempt_id,
     )
     if tripped:
-        msg = f"自动抢卡任务 {task_id} 连续 {cnt} 次出错已自动暂停：{err}"
+        msg = i18n.notice("grab_trip", id=task_id, count=cnt, reason=err)
         log_events([{"kind": "grab", "host": t_after.get("sid"), "who": t_after.get("holder"), "msg": msg}], now)
         _grab_notify(t_after, msg, s=s, notify_fn=notify_fn)
     return tripped, cnt, t_after
@@ -7161,7 +7174,7 @@ def _grab_handle_failure(
         _clear_op_grace(sid)
 
     if isinstance(exc, (_GrabExpiredTask, FG.GrabExpiredError)):
-        msg = str(exc)
+        msg = _grab_expiry_notice(task_id, str(exc))
         r.done(msg)
         if task is not None:
             log_events([{"kind": "grab", "host": task.get("sid"), "who": task.get("holder"), "msg": msg}], now)
@@ -7184,7 +7197,7 @@ def _grab_handle_failure(
         FG.update_task(task_id, _back_busy, now=now)
         r.done(msg)
         if task is not None and FG.mark_warned(task_id, "busy", now):
-            _grab_notify(task, f"自动抢卡跳过本轮（{task['holder']}）：{msg}", s=old, notify_fn=notify_fn)
+            _grab_notify(task, i18n.notice("grab_skip", holder=task['holder'], reason=msg), s=old, notify_fn=notify_fn)
         return
     if isinstance(exc, _GrabPoolGone):
         msg = str(exc)
@@ -7215,7 +7228,7 @@ def _grab_handle_failure(
         FG.update_task(task_id, _mark_paused, now=now)
         r.done(msg)
         if task is not None:
-            _grab_notify(task, f"自动抢卡任务 {task_id} 已自动暂停：{msg}", s=old, notify_fn=notify_fn)
+            _grab_notify(task, i18n.notice("grab_pause", id=task_id, reason=msg), s=old, notify_fn=notify_fn)
         return
     if isinstance(exc, _GrabCleanupFailed):
         msg = str(exc)
@@ -7225,7 +7238,7 @@ def _grab_handle_failure(
         ), now=now)
         r.fail(exc, "新机已登记就绪，旧机尚未完成停止/清理，当前两台并存，请到抢卡抽屉人工善后")
         if task is not None:
-            _grab_notify(task, f"【严重告警】自动抢卡任务 {task_id} 停旧/善后失败（新旧双机并存）：{msg}",
+            _grab_notify(task, i18n.notice("grab_cleanup", id=task_id, reason=msg),
                          s=old, notify_fn=notify_fn)
         return
     if isinstance(exc, _GrabNeedsReconcile) or submit_sent:
@@ -7236,7 +7249,7 @@ def _grab_handle_failure(
         ), now=now)
         r.fail(exc, "提交结果未知或新机未就绪，已自动停用绝不重提，旧机已保留，请先只读核对")
         if task is not None:
-            _grab_notify(task, f"【高优告警】自动抢卡任务 {task_id} 进入待核对（已停用防重提，旧机保留）：{msg}",
+            _grab_notify(task, i18n.notice("grab_check", id=task_id, reason=msg),
                          s=old, notify_fn=notify_fn)
         return
     _, _, t_after = _grab_record_error_and_notify(
@@ -7320,18 +7333,18 @@ def run_grab(
             )
 
         done_t = now_fn()
-        hit_tag = f"（命中 #{plan['tier']} · {plan['pool']}）" if len(FG.task_targets(task)) > 1 else ""
-        done_note = f"抢卡成功{hit_tag}：新机 {new_srv['id']}（{plan['pool']}，22→{ep['port']}）已就绪"
+        hit_tag = i18n.notice("grab_hit", tier=plan['tier'], pool=plan['pool']) if len(FG.task_targets(task)) > 1 else ""
+        done_note = i18n.notice("grab_ready", hit=hit_tag, id=new_srv['id'], pool=plan['pool'], port=ep['port'])
         _, _up_child, up_note = FG.complete_task_and_maybe_upgrade(
             cfg, task_id, now=done_t, done_note=done_note, clear_err=True, new_srv=new_srv, allow_upgrade=True,
         )
         FG.clear_warned(task_id, "busy")
-        full_note = f"{done_note}；{up_note}" if up_note else done_note
+        full_note = i18n.notice("grab_more", note=done_note, upgrade=up_note) if up_note else done_note
         _mark_op_done_host(new_srv["id"], done_t)
         r.done(full_note)
         log_events([{"kind": "grab_done", "host": new_srv["id"], "who": task.get("holder"),
                      "msg": f"自动抢卡任务 {task_id} 完成：{full_note}"}], done_t)
-        _grab_notify(task, f"自动抢卡完成（{task['holder']}）：{full_note}（ssh -p {ep['port']} {ep['node']}）",
+        _grab_notify(task, i18n.notice("grab_done", holder=task['holder'], note=full_note, port=ep['port'], node=ep['node']),
                      s=new_srv, notify_fn=notify_fn)
     except Exception as exc:  # noqa: BLE001
         _grab_handle_failure(
@@ -8195,7 +8208,7 @@ def _grab_launch_selected(
         )
         run_att_id = (running_task.get("attempt") or {}).get("id")
     except FG.GrabExpiredError as exc:
-        emsg = str(exc)
+        emsg = _grab_expiry_notice(selected_task["id"], str(exc))
         log_events([{"kind": "grab", "host": selected_task.get("sid"), "who": selected_task.get("holder"), "msg": emsg}], now)
         _grab_notify(selected_task, emsg, notify_fn=notify_fn)
         out.append(emsg)
@@ -8298,11 +8311,11 @@ def _auto_grab_tick_locked(
         switched, affected = FG.check_lease_owner(LS.ident(), now)
     except FG.GrabCorruptError as exc:
         log(str(exc))
-        msg = "抢卡状态文件损坏，已暂停自动抢卡，请检查 grab.json"
+        msg = i18n.notice("grab_corrupt")
         _grab_notify({}, msg, notify_fn=notify_fn)
         return [msg]
     if switched:
-        msg = f"检测到主备切换，已自动暂停/冻结 {len(affected)} 项自动抢卡任务，请人工核对后恢复"
+        msg = i18n.notice("grab_switch", count=len(affected))
         log_events([{"kind": "grab", "msg": msg}], now)
         _grab_notify({}, msg, notify_fn=notify_fn)
         return [msg]
@@ -8310,7 +8323,7 @@ def _auto_grab_tick_locked(
     out += _recover_orphaned_grab(now, active_op=cur_op, notify_fn=notify_fn)
 
     for exp_t in FG.expire_due_tasks(now):
-        emsg = f"自动抢卡任务 {exp_t['id']}（{exp_t['holder']} → {FG.format_targets_route(exp_t)}）守候到期，已自动结束"
+        emsg = i18n.notice("grab_expired", id=exp_t['id'], holder=exp_t['holder'], route=FG.format_targets_route(exp_t))
         log_events([{"kind": "grab", "host": exp_t.get("sid"), "who": exp_t.get("holder"), "msg": emsg}], now)
         _grab_notify(exp_t, emsg, notify_fn=notify_fn)
         out.append(emsg)
@@ -8382,7 +8395,7 @@ def _auto_grab_tick_locked(
 
             streak = FG.edit_state(_rec_glob_err)
             if tripped_ids:
-                tmsg = f"自动抢卡全局巡检连续 {streak} 次失败，已自动暂停 {len(tripped_ids)} 项待抢任务"
+                tmsg = i18n.notice("grab_global", count=streak, tasks=len(tripped_ids))
                 log_events([{"kind": "grab", "msg": tmsg}], now)
                 _grab_notify({}, tmsg, notify_fn=notify_fn)
                 out.append(tmsg)

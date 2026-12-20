@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, TypedDict, cast
 from urllib.parse import quote, urlsplit
 
-from . import config
+from . import config, i18n
 from . import dist
 from .link import unique_reply_fields
 from .state import write_atomic
@@ -54,7 +54,6 @@ PATIENCE = 15        # 一次性命令连不上最多再试这么久（秒），
 UPDATE_RETRY_S = 300  # wait 与供给端自动更新的尝试间隔
 BACKOFF_MAX = 15     # 退避最长一次
 RETRY = (502, 503, 504)        # 做两遍也没事的请求：这几个都重试
-ADMIN_HINT = "这类事要管理员在内网入口做（看板页面上，或 labmon login --admin 后再跑）"
 HEADER = config.CLIENT_HEADER
 COMMIT_HEADER = config.COMMIT_HEADER
 SKILL_CHANGED_HEADER = config.SKILL_CHANGED_HEADER
@@ -132,12 +131,10 @@ def login_hint(admin: bool = False) -> str:
     """看板回 401（没带令牌、令牌不认）时接在原因后面的那句：下一步谁做、跑哪条（#191）。经 call 进 Failed.msg，命令行各处打原因时都带上。
     admin：要管理员的命令（先用 admin.token，1 小时过期），指到 labmon login --admin。"""
     if os.environ.get("LABMON_TOKEN"):
-        return "环境变量 LABMON_TOKEN 里的令牌看板不认：换一个有效的，或去掉它改用 " + str(token_file(admin))
+        return i18n.cli("env_token", path=token_file(admin))
     if admin:
-        return f"这条命令要管理员令牌，这步交给用户做：用户在这台跑 labmon login --admin（1 小时的 admin 令牌，写到 {token_file(True)}）后再跑"
-    return (f"命令行要一个令牌，这步交给用户做（实验会话不输口令、不建账号）：用户在这台跑 labmon login 输看板账号的口令；"
-            f"或在看板那台机器上以看板服务的账号跑 labmon user token <看板账号> --scope project --out {token_file()}"
-            f"（账号名见 labmon user list；看板不在这台时把这个文件拷到这台同一路径、权限 600）。有了令牌再重跑这条命令")
+        return i18n.cli("admin_login", file=token_file(True))
+    return i18n.cli("login", file=token_file())
 
 
 class Unreachable(Exception):
@@ -161,8 +158,7 @@ def ca_hint(reasons: Iterable[object]) -> str:
     if not any("CERTIFICATE_VERIFY_FAILED" in str(r) for r in reasons):
         return ""
     ca = conf_file().parent / "ca" / "ca.crt"    # 存到哪与 ca 写什么同一个路径（LABMON_CLIENT 改了目录时也对得上）
-    return (f"。证书校验没过：内网入口用私有 CA 时，向看板管理员要签发内网入口证书的 CA 公钥（ca.crt，不是私钥），存到 {ca}，"
-            f"在 {conf_file()} 那个入口的 [[servers]] 里写 ca = \"{ca}\"；已写了 ca 的，核对它是不是签发这个入口证书的那张")
+    return i18n.cli("ca", path=ca, config=conf_file(), certificate=ca)
 
 
 def conf_file() -> Path:
@@ -206,7 +202,7 @@ def admin_expired_hint(now: float | None = None) -> str | None:
         return None
     if (time.time() if now is None else now) < until:
         return None
-    return f"admin.token 已于 {config.fmt_time(until)} 过期，重跑 labmon login --admin（1 小时的 admin 令牌，写到 {f}）后再跑"
+    return i18n.cli("expired", time=config.fmt_time(until), file=f)
 
 
 def has_valid_admin_token(now: float | None = None) -> bool:
@@ -231,11 +227,11 @@ def servers() -> list[_Server]:
     try:
         d = tomllib.loads(f.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as e:
-        raise config.ConfigError(f"读不了 {f}：{e}") from e
+        raise config.ConfigError(i18n.cli("read", file=f, error=e)) from e
     out: list[_Server] = []
     for s in d.get("servers") or []:
         if not isinstance(s, dict) or not str(s.get("url") or "").startswith(("http://", "https://")):
-            raise config.ConfigError(f"{f} 的 [[servers]] 每项要有 url（http:// 或 https:// 开头），写的是 {s!r}")
+            raise config.ConfigError(i18n.cli("url", file=f, value=f'{s!r}'))
         ctx = None
         if s["url"].startswith("https://"):
             ctx = config.pinned(str(Path(s["ca"]).expanduser())) if s.get("ca") else ssl.create_default_context()
@@ -243,7 +239,7 @@ def servers() -> list[_Server]:
                 ctx.load_cert_chain(str(Path(s["cert"]).expanduser()), str(Path(s["key"]).expanduser()) if s.get("key") else None)
         out.append({"url": s["url"].rstrip("/"), "ctx": ctx})
     if not out:
-        raise config.ConfigError(f"{f} 里没有 [[servers]]")
+        raise config.ConfigError(i18n.cli("no_servers", file=f))
     return out
 
 
@@ -271,7 +267,7 @@ def opener(ctx: ssl.SSLContext | None = None, *handlers: urllib.request.BaseHand
 def _once(srv: _Server, method: str, path: str, body: dict[str, Any] | None, headers: dict[str, str], timeout: float,
           op: urllib.request.OpenerDirector | None = None) -> tuple[int, dict[str, Any] | None, Message | dict[str, str]]:
     """发一次：返回 (状态码, JSON 或 None, 响应头)；请求没送到抛 _Down(sent=False)，发出去之后回话断了、超时了抛 _Down(sent=True)。"""
-    hd = {"Accept": "application/json", HEADER: dist.version(), **headers}
+    hd = {"Accept": "application/json", HEADER: dist.version(), **headers, **i18n.cli_headers()}
     data = None
     if method in ("POST", "PUT", "PATCH", "DELETE"):
         hd["Content-Type"] = "application/json"
@@ -352,7 +348,7 @@ def call(method: str, path: str, body: dict[str, Any] | None = None, *, admin: b
         else:
             tok = token(admin) if token_path is None else token_path.read_text(encoding="utf-8").strip()
     except OSError as e:     # 指定的令牌文件读不了，和看板不认令牌一样是凭据问题（401），调用方按认证失败处理（#658）
-        raise Failed(401, f"读不了令牌文件 {token_path}：{e.strerror}") from e
+        raise Failed(401, i18n.cli("read_token", file=token_path, error=e.strerror)) from e
     if tok:
         hd["Authorization"] = f"Bearer {tok}"
     try:
@@ -362,22 +358,24 @@ def call(method: str, path: str, body: dict[str, Any] | None = None, *, admin: b
     if only is not None:
         srvs = [s for s in srvs if s["url"] == only]
         if not srvs:
-            raise Failed(0, f"client.toml 里没有这个地址：{only}")
+            raise Failed(0, i18n.cli("no_url", url=only))
     t0, wait, why = time.time(), 1.0, {}
     while True:
         standby = None
+        standby_count = 0
         for s in srvs:
             try:
                 code, js, rh = _once(s, method, path, body, hd, timeout)
             except _Down as d:
                 if d.sent and not idem:
-                    raise Unreachable(f"请求发到了 {s['url']}，回话断在半路（{d.why}）：不知道做成没有，看一眼再决定要不要重做", lost=True) from d
+                    raise Unreachable(i18n.cli("lost", url=s['url'], reason=d.why), lost=True) from d
                 why[s["url"]] = d.why
                 continue
             # 只有明确的备用回执证明本次未执行。混有业务字段时，写操作不得换地址重发。
             if (code == 409 and isinstance(js, dict) and js.get("standby") is True
                     and (idem or (js.keys() <= {"standby", "error"} and isinstance(js.get("error", ""), str)))):
-                why[s["url"]] = f"备用：{js.get('error')}"
+                why[s["url"]] = i18n.cli("standby", reason=js.get('error'))
+                standby_count += 1
                 standby = standby or js
                 continue
             if idem and code in RETRY:
@@ -391,14 +389,14 @@ def call(method: str, path: str, body: dict[str, Any] | None = None, *, admin: b
             msg = detail if isinstance(detail, str) and detail else f"HTTP {code}"
             uncertain = 300 <= code < 400 or code in RETRY or (code == 409 and (not isinstance(js, dict) or "standby" in js))
             if not idem and uncertain and "核对" not in msg:
-                msg += "，操作可能已生效，请先核对结果"
+                msg += i18n.cli("uncertain")
             if code == 401 and token_path is None and auth_token is None:
                 msg += "；" + login_hint(admin)
             raise Failed(code, msg, js if isinstance(js, dict) else None)
-        if standby and len(why) == len(srvs) and all(w.startswith("备用：") for w in why.values()):   # 都连上了、都是备用：再试也一样
-            raise Failed(409, standby.get("error") or "看板服务是备用", standby)
+        if standby and standby_count == len(srvs):   # 都连上了、都是备用：再试也一样
+            raise Failed(409, standby.get("error") or i18n.cli("standby_default"), standby)
         if time.time() - t0 + wait > patience:
-            raise Unreachable("连不上看板服务（试过 " + "；".join(f"{u}：{w}" for u, w in why.items()) + "）" + ca_hint(why.values()))
+            raise Unreachable(i18n.cli("unreachable", details="；".join(f"{u}：{w}" for u, w in why.items())) + ca_hint(why.values()))
         time.sleep(wait)
         wait = min(wait * 2, BACKOFF_MAX)
 
@@ -410,7 +408,7 @@ def run(method: str, path: str, body: dict[str, Any] | None = None, *, admin: bo
     try:
         r = call(method, path, body, admin=admin, timeout=timeout, token_path=token_path)
     except Failed as e:
-        print(f"[labmon] {e.msg}" + (f"；{ADMIN_HINT}" if admin and token_path is None and e.code == 403 else ""), file=sys.stderr)
+        print(f"[labmon] {e.msg}" + (i18n.cli("admin_hint") if admin and token_path is None and e.code == 403 else ""), file=sys.stderr)
         return 3
     except Unreachable as e:
         print(f"[labmon] {e}", file=sys.stderr)
@@ -430,7 +428,7 @@ def login(name: str | None = None, admin: bool = False, *, never_expire: bool = 
     """labmon login：问名字与口令（不回显、不进参数），在第一个连得上的入口登录、建一个令牌、退出；令牌原文只写进令牌文件（600）。
     缺省建 project 令牌（client.token）；--admin 建 admin 令牌（admin.token，不覆盖 client.token，默认 1 小时，内网配 --never-expire 可长期有效）。"""
     if never_expire and not admin:
-        print("[labmon] --never-expire 仅配合 --admin 使用（普通 project 令牌本身无固定过期时间）", file=sys.stderr)
+        print(i18n.cli("never"), file=sys.stderr)
         return 2
     try:
         srvs = servers()
@@ -438,10 +436,10 @@ def login(name: str | None = None, admin: bool = False, *, never_expire: bool = 
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
     try:
-        name = name or input("看板登录名：").strip()
-        pw = getpass.getpass("口令（自设口令，不是设置码）：")
+        name = name or input(i18n.cli("username")).strip()
+        pw = getpass.getpass(i18n.cli("password"))
     except (KeyboardInterrupt, EOFError):
-        print("\n[labmon] 取消了", file=sys.stderr)
+        print(i18n.cli("cancelled"), file=sys.stderr)
         return 3
     why = []
     for s in srvs:
@@ -456,21 +454,16 @@ def login(name: str | None = None, admin: bool = False, *, never_expire: bool = 
             if isinstance(js, dict) and js.get("need_setup"):
                 setup_url = f"{s['url']}/login?setup&name={quote(name, safe='')}"
                 retry_cmd = "labmon login" + (" --admin" if admin else "") + (" --never-expire" if (admin and never_expire) else "")
-                print(
-                    f"[labmon] {js.get('error') or '你输入的是设置码，不是登录口令'}\n"
-                    f"[labmon] 请先在浏览器打开以下链接，用设置码设好个人口令（本次未计入错误次数）：\n"
-                    f"  {setup_url}\n"
-                    f"[labmon] 设好口令后再重新运行 {retry_cmd}。",
-                    file=sys.stderr,
-                )
+                print(i18n.cli("setup_info", reason=js.get("error") or i18n.cli("setup_reason"),
+                               url=setup_url, command=retry_cmd), file=sys.stderr)
                 return 3
             if isinstance(js, dict) and js.get("setup_expired"):
                 print(
-                    f"[labmon] {js.get('error') or '你输入的是已过期的设置码（24 小时有效），请管理员在「人员与账号」里重新生成'}",
+                    f"[labmon] {js.get('error') or i18n.t('errors.expired', i18n.cli_lang())}",
                     file=sys.stderr,
                 )
                 return 3
-            print(f"[labmon] 登录不上 {s['url']}：{(js or {}).get('error') or f'HTTP {code}'}", file=sys.stderr)
+            print(i18n.cli("login_failed", url=s['url'], reason=(js or {}).get('error') or f'HTTP {code}'), file=sys.stderr)
             return 3
         try:
             label = f"命令行（{socket.gethostname()}）" + ("（管理员）" if admin else "")
@@ -479,7 +472,7 @@ def login(name: str | None = None, admin: bool = False, *, never_expire: bool = 
                 payload["never_expire"] = True
             code, js, _ = _once(s, "POST", "/api/tokens/add", payload, {}, 30, op)
             if code != 200:
-                print(f"[labmon] 建令牌没成：{(js or {}).get('error') or f'HTTP {code}'}", file=sys.stderr)
+                print(i18n.cli("token_failed", reason=(js or {}).get('error') or f'HTTP {code}'), file=sys.stderr)
                 try:
                     _once(s, "POST", "/api/logout", {}, {}, 5, op)
                 except _Down:
@@ -492,22 +485,22 @@ def login(name: str | None = None, admin: bool = False, *, never_expire: bool = 
             if admin:
                 _save_admin_meta(f, js_d.get("until"))
         except _Down as d:
-            print(f"[labmon] 建令牌时连接断了（{d.why}）：再跑一次 labmon login", file=sys.stderr)
+            print(i18n.cli("token_lost", reason=d.why), file=sys.stderr)
             return 2
         try:
             _once(s, "POST", "/api/logout", {}, {}, 5, op)
         except _Down:
             pass
         if admin and js_d.get("until") is None:
-            print(f"[labmon] 已在 {s['url']} 登录 {name}，已写入长期有效（无限期）admin 令牌「{js_d['name']}」（{'、'.join(js_d['scopes'])}）到 {f}，权限 600，可随时在看板「账号与令牌」吊销")
+            print(i18n.cli("signed_admin", url=s['url'], user=name, token=js_d['name'], scopes='、'.join(js_d['scopes']), path=f))
         else:
-            until = f"，{config.fmt_time(js_d['until'])} 过期" if js_d.get("until") else ""
-            print(f"[labmon] 已在 {s['url']} 登录 {name}，建了令牌「{js_d['name']}」（{'、'.join(js_d['scopes'])}{until}），原文写在 {f}（权限 600）；在看板「我的账号」里能吊销")
+            until = i18n.cli("until", time=config.fmt_time(js_d['until'])) if js_d.get("until") else ""
+            print(i18n.cli("signed", url=s['url'], user=name, token=js_d['name'], scopes='、'.join(js_d['scopes']), until=until, path=f))
         hint = stale_hint(js_d.get("commit"))
         if hint:
             print(f"[labmon] {hint}")
         return 0
-    print("[labmon] 连不上看板服务（试过 " + "；".join(why) + "）" + ca_hint(why), file=sys.stderr)
+    print("[labmon] " + i18n.cli("unreachable", details="；".join(why)) + ca_hint(why), file=sys.stderr)
     return 2
 
 
@@ -523,15 +516,13 @@ def stale_hint(server_commit: str | None, skill_changes: list[str] | None = None
         if dist.installed():
             paths = dist.skill_read_paths(changes)
             target = ("、".join(paths[:4]) + (f" 等 {len(paths)} 个文件" if len(paths) > 4 else "")) if paths else str(dist.skill_entry() / "SKILL.md")
-            return (f"看板已更新到 {dist.short(server_commit)}，这份命令行是 {dist.short(mine)}"
-                    f"（含 skill 变更：{shown}）：跑 labmon update 更新，并在继续操作前重读 {target}")
+            return i18n.cli("skill_installed", server=dist.short(server_commit), mine=dist.short(mine), changes=shown, paths=target)
         rels = dist.skill_read_paths(changes, include_base=False)
         target = ("、".join(rels[:4]) + (f" 等 {len(rels)} 个文件" if len(rels) > 4 else "")) if rels else "SKILL.md"
-        return (f"看板已更新到 {dist.short(server_commit)}，本地版本是 {dist.short(mine)}"
-                f"（含 skill 变更：{shown}）：请更新代码，并在继续操作前重读 {target}")
+        return i18n.cli("skill_repo", server=dist.short(server_commit), mine=dist.short(mine), changes=shown, paths=target)
     if not dist.installed():
         return None
-    return f"看板已更新到 {dist.short(server_commit)}，这份命令行是 {dist.short(mine)}：跑 labmon update 换成同一版本"
+    return i18n.cli("stale", server=dist.short(server_commit), mine=dist.short(mine))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -553,7 +544,7 @@ def _download_wheel(source: tuple[str, Iterable[_Server]] | None = None) -> tupl
         raise Failed(0, str(e)) from e
     why = []
     for srv in srvs:
-        req = urllib.request.Request(srv["url"] + "/api/client/wheel", headers={HEADER: dist.version()})
+        req = urllib.request.Request(srv["url"] + "/api/client/wheel", headers={HEADER: dist.version(), **i18n.cli_headers()})
         if tok:
             req.add_unredirected_header("Authorization", f"Bearer {tok}")
         try:
@@ -561,18 +552,18 @@ def _download_wheel(source: tuple[str, Iterable[_Server]] | None = None) -> tupl
                 name = r.headers.get_filename() or ""
                 commit = r.headers.get(COMMIT_HEADER) or ""
                 if not dist.wheel_name_ok(name, commit):
-                    raise Failed(0, "看板给的更新包文件名或版本不对")
+                    raise Failed(0, i18n.cli("wheel"))
                 _LAST_SERVER = srv["url"]
                 return name, r.read(), commit
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise Failed(401, login_hint()) from e
             if e.code not in (409, *RETRY):
-                raise Failed(e.code, f"看板拒绝发更新包：HTTP {e.code}") from e
+                raise Failed(e.code, i18n.cli("wheel_http", code=e.code)) from e
             why.append(f"{srv['url']}：HTTP {e.code}")
         except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
             why.append(f"{srv['url']}：{getattr(e, 'reason', e)}")
-    raise Unreachable("取不到客户端（试过 " + "；".join(why) + "）" + ca_hint(why))
+    raise Unreachable(i18n.cli("download", details="；".join(why)) + ca_hint(why))
 
 
 def install_update(expected: str | None = None, auto: bool = False, *, force_skill: bool = False,
@@ -586,7 +577,7 @@ def install_update(expected: str | None = None, auto: bool = False, *, force_ski
         raise dist.Unavailable(why)
     name, data, commit = _download_wheel(source) if source is not None else _download_wheel()
     if expected and commit != expected:
-        raise dist.Unavailable("下载的版本与刚收到的看板版本不同，等下一轮再试")
+        raise dist.Unavailable(i18n.cli("wheel_version"))
     if commit == dist.version():
         return commit, None
     with tempfile.TemporaryDirectory() as d:
@@ -604,7 +595,7 @@ def install_update(expected: str | None = None, auto: bool = False, *, force_ski
 def update(*, force_skill: bool = False) -> int:
     """从看板取更新包。只在新版本安装成功后切换命令，并在结尾显式打印各客户端 skill 入口体检结果并自动同步精确公网入口（#867）。"""
     if not dist.installed():
-        print("[labmon] 请先在看板的「我的 → 账号与安装」下载安装脚本。仓库里的版本用 git 更新。", file=sys.stderr)
+        print(i18n.cli("install"), file=sys.stderr)
         return 3
     global _LAST_SERVER
     _LAST_SERVER = None
@@ -618,22 +609,22 @@ def update(*, force_skill: bool = False) -> int:
             print(f"[labmon] {e.msg}", file=sys.stderr)
             return 3
         except (OSError, subprocess.SubprocessError, dist.Unavailable) as e:
-            print(f"[labmon] 安装更新失败：{e}", file=sys.stderr)
+            print(i18n.cli("install_error", reason=e), file=sys.stderr)
             return 3
     wheel_srv = _LAST_SERVER
     if got is None:
-        print(f"[labmon] 已是看板的版本（{dist.short(commit)}）")
+        print(i18n.cli("current", version=dist.short(commit)))
         for note in dist.ensure_skill(force=force_skill):       # 补齐缺失/修断链；--force-skill 一键覆盖旧副本
             print(f"[labmon] {note}")
     else:
-        print(f"[labmon] 已安装看板的版本 {dist.short(commit)}")
+        print(i18n.cli("updated", version=dist.short(commit)))
         for note in got.notes:
             print(f"[labmon] {note}")
         mine = dist.skill_of(dist.HERE)
         if got.skill and mine.is_dir() and (changes := dist.skill_changes(mine, got.skill)):
             print(f"[labmon] {dist.skill_note(changes, dist.version(), commit, '在跑的会话请先重挂 labmon wait', old_dir=mine, new_dir=got.skill)}")
         if not dist.path_entry_points_to_fixed(got.path_entry, got.fixed):
-            print(f"[labmon] 请使用 {got.fixed}，{got.path_entry} 仍指向原来的安装")
+            print(i18n.cli("path", fixed=got.fixed, path=got.path_entry))
     for line in dist.skill_status_lines():
         print(f"[labmon] {line}")
     if note := public_sync_note(sync_public_server_from_board(only=wheel_srv)):

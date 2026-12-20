@@ -42,8 +42,8 @@ class LanguageTest(SmallTest):
 
     def test_notification_domains_and_account_languages(self):
         for domains in i18n.frontend_bundle().values():
-            self.assertEqual(set(domains), {"common", "auth", "member", "disk", "colab", "onboard"})
-            self.assertNotIn("notify", domains)
+            self.assertEqual(set(domains), {"common", "auth", "member", "disk", "colab", "onboard", "admin"})
+            self.assertTrue({"notify", "errors", "cli"}.isdisjoint(domains))
         data = {"Alice": {"lang": "en", "role": "user"}, "old": {}, "auto": {"lang": "auto"},
                 "bad": {"lang": ["en"]}, "cn": {"lang": "zh-CN"}}
         names = ["aLiCe", "old", "auto", "bad", "cn", "missing"]

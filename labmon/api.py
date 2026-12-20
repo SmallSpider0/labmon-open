@@ -1666,7 +1666,7 @@ def project_list(who: U.Ident) -> dict:
     rows: list[dict] = []
     o = Out()
     if visible:
-        o.p("项目 ID\t标题\t归属\t状态")
+        o.p(i18n.t("cli.reply_projects", who.lang))
     for pid, owner in sorted(visible.items()):
         p = archived.get(pid) or active.get(pid) or {}
         title = p.get("title")
@@ -1677,10 +1677,10 @@ def project_list(who: U.Ident) -> dict:
                 title = pid
         state = "已归档" if pid in archived else _project_state(p)
         rows.append({"id": pid, "title": title, "owner": owner, "state": state})
-        relation = "本人" if owner else "无主"
-        o.p(f"{pid}\t{title}\t{relation}\t{state}")
+        relation = i18n.t("cli.reply_mine" if owner else "cli.reply_no_owner", who.lang)
+        o.p(f"{pid}\t{title}\t{relation}\t{i18n.cli_label(state, who.lang)}")
     if not rows:
-        o.p("暂无可见项目。可在项目目录里用 labmon project push 登记。")
+        o.p(i18n.t("cli.reply_empty", who.lang))
     return o.done(0, data=rows)
 
 
