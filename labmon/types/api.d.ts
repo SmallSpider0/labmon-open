@@ -116,6 +116,7 @@ export interface DiskChild {
   cold: number | null;
   is_dir?: boolean | null;
   external?: boolean;
+  symlink?: boolean;
   partial?: boolean;
 }
 

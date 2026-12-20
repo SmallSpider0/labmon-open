@@ -542,6 +542,13 @@ def _disk() -> dict:
                          {"u": "weights/llama-8b", "b": 2.2e10, "n": 18, "m": NOW - 86400 * 10, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 6000, "s": 4, "due": NOW + 3600, "top": [["model.safetensors", 1.6e10]]},
                          {"u": "datasets/imagenet", "b": 1.2e10, "n": 240, "m": NOW - 86400 * 120, "cold": 1.2e10, "d24": 0, "d7": 0, "t": NOW - 6500, "s": 6, "due": NOW + 3600, "top": [["train.tar", 1e10]]},
                          {"u": "envs/pt24", "b": 6e9, "n": 120, "m": NOW - 5000, "cold": 0, "d24": 1.5e9, "d7": 2e9, "t": NOW - 5000, "s": 2, "due": NOW + 3600, "top": [["site-packages", 4e9]]},
+                         {"u": "envs/.", "b": 0, "n": 1, "m": NOW - 5000, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 5000, "s": 1, "due": NOW + 3600,
+                          "children": [
+                              {"name": "pt24-link", "b": 0, "n": 0, "m": None, "cold": 0, "is_dir": True, "symlink": True},
+                              {"name": "README.md", "b": 0, "n": 1, "m": NOW - 5000, "cold": 0, "is_dir": False},
+                          ]},
+                         {"u": "datasets/.", "b": 0, "n": 1, "m": NOW - 6500, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 6500, "s": 1, "due": NOW + 3600,
+                          "children": [{"name": "MANIFEST.json", "b": 0, "n": 1, "m": NOW - 6500, "cold": 0, "is_dir": False}]},
                          {"u": "labmon/hosts", "b": 2e9, "n": 42, "m": NOW - 120, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 7000, "s": 1, "due": NOW + 3600, "top": [["status.json", 1e6]]},
                          {"u": ".vscode-server/extensions", "b": 3e9, "n": 40, "m": NOW - 86400 * 40, "cold": 0, "d24": 0, "d7": 0, "t": NOW - 7000, "s": 1, "due": NOW + 3600, "top": []},
                      ], "spark": [[NOW - 86400 * 3, 4e10], [NOW - 86400, 4.05e10], [NOW, 4.2e10]]},

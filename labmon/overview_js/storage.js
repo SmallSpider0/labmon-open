@@ -57,7 +57,13 @@ const STG_EXT_PUB_TIP = "符号链接指向外挂盘，不计入当前工作盘�
 const STG_EXT_TREE_TIP = "位于外挂盘，不占本盘空间，实际大小见上方公共资源";
 const STG_EXT_USER_TIP = "外挂盘单独计量，不计入本盘容量、配额与告警";
 const STG_EXT_PARTIAL_NOTE = "；部分目录仍在扫描中";
+const STG_SYMLINK_TIP = "指向同盘已有路径，空间已计入原目录，不重复统计";
 const diskExtBadge = (tipTxt = STG_EXT_PUB_TIP, label = "外挂盘") => `<span class="badge b-mute tag-sm stg-ext-badge nw" ${tip(tipTxt)}>${esc(label)}</span>`;
+const diskSymlinkBadge = () => `<span class="badge b-mute tag-sm stg-sym-badge nw" ${tip(STG_SYMLINK_TIP)}>软链</span>`;
+function diskPubSizeHtml(r, cls) {
+  if (r?.symlink && !r?.external) return diskSymlinkBadge();
+  return `<span class="num nw ${cls}">${esc(r?.b == null ? "待扫描" : driveFmtBytes(r.b))}</span>`;
+}
 function diskNodeExtTip(node, isPublic = false) {
   if (isPublic) return STG_EXT_TREE_TIP;
   return STG_EXT_USER_TIP + (node?.partial ? STG_EXT_PARTIAL_NOTE : "");
@@ -984,7 +990,6 @@ function diskPubSortItems(items) {
 function diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, covNote) {
   const relTxt = r.relative_path || r.name || "";
   const nm = r.name || relTxt;
-  const szTxt = r.b == null ? "待扫描" : driveFmtBytes(r.b);
   const coldRatio = r.b > 0 && r.cold != null ? Math.round(100 * r.cold / r.b) : null;
   const modPart = coldRatio != null && coldRatio >= 80
     ? `<span class="mut" ${tip("90 天未改仅说明内容长期稳定，不代表未被读取")}>90天未改</span>`
@@ -1004,7 +1009,7 @@ function diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, covNote) {
   return `<article class="${cls}" data-stg-res="${esc(relTxt)}">
     <div class="stg-tile-top">
       <b class="stg-tile-nm" ${tip(nameTip)}>${esc(nm)}</b>
-      <span class="stg-tile-r">${r.external ? diskExtBadge(STG_EXT_PUB_TIP) : ""}<span class="num nw stg-tile-sz">${esc(szTxt)}</span>${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}</span>
+      <span class="stg-tile-r">${r.external ? diskExtBadge(STG_EXT_PUB_TIP) : ""}${diskPubSizeHtml(r, "stg-tile-sz")}${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}</span>
     </div>
     <div class="stg-tile-meta sm">${metaParts}</div>
     ${clLine}
@@ -1014,7 +1019,6 @@ function diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, covNote) {
 function diskPubEnvPillHtml(r, domId, allRels, canClean, covNote) {
   const relTxt = r.relative_path || r.name || "";
   const nm = r.name || relTxt;
-  const szTxt = r.b == null ? "待扫描" : driveFmtBytes(r.b);
   const act = Number(r?.active_refs) || 0;
   const coldRatio = r.b > 0 && r.cold != null ? Math.round(100 * r.cold / r.b) : null;
   const clue = act > 0
@@ -1028,7 +1032,7 @@ function diskPubEnvPillHtml(r, domId, allRels, canClean, covNote) {
   return `<div class="stg-env-pill${cl ? " is-cleanup" : ""}${isExpired ? " is-expired" : ""}${popOpen ? " is-pop-open" : ""}" data-stg-res="${esc(relTxt)}" ${tip(relTxt)}>
     <b class="stg-env-nm">${esc(nm)}</b>
     ${r.external ? diskExtBadge(STG_EXT_PUB_TIP) : ""}
-    <span class="num nw stg-env-sz">${esc(szTxt)}</span>
+    ${diskPubSizeHtml(r, "stg-env-sz")}
     ${clue ? `<span class="stg-sep" aria-hidden="true">·</span>${clue}` : ""}
     ${clTag}
     ${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}

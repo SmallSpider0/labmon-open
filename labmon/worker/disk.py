@@ -162,6 +162,8 @@ def _linked_resource(entry, scan_root, root_dev, now, pace, devices, folders, us
     same, inside = st.st_dev == root_dev, _P.path_under(real, scan_root)
     # 公共资源沿用原来的宽口径。成员链接必须同时跨设备且在根外。
     if (same and inside) or (user and (same or inside)):
+        if not user:
+            child["symlink"] = True
         return child
     child["external"] = True
     if st.st_dev not in devices and len(devices) < 8:

@@ -764,6 +764,43 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
             res = json.loads(p.stdout.strip())
             self.assertTrue(all(res.values()), f"外挂盘渲染断言失败：{res}")
 
+    def test_disk_public_symlink_and_meta_filter_render(self):
+        """公共资源画廊同盘软链显示「软链」标签而非 0 B，且说明/清单元文件不出现（#1489）。"""
+        from labmon import collect as C
+        from tests.pages import snapshots as SN
+        snap = SN.overview()
+        src = C.render_page("overview.html", snap)
+        pub_res = {
+            "resources": snap["disk"]["public_resources"],
+            "total": len(snap["disk"]["public_resources"]),
+            "category_counts": {"datasets": 1, "weights": 1, "envs": 2},
+            "remaining_count": 0,
+        }
+        js = (
+            "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8')),m=p.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const w=mkCtx(m[1],p.snap,{hash:'#/disk',filename:'overview.js',me:{name:'boss',role:'admin',admin:true,ops:true,write:true,own:[],hosts:[],entry:'lan'},fetch:()=>\n"
+            "  Promise.resolve({ok:true,status:200,headers:{get:()=>null},json:async()=>p.pub})});\n"
+            "(async()=>{\n"
+            "  await run(w,'loadDiskPublic(\"@shared\",{force:true})');\n"
+            "  const pubSec=run(w,'diskPublicSection(D.disk,\"@shared\")');\n"
+            "  const pillS=pubSec.indexOf('data-stg-res=\"envs/pt24-link\"'),pillE=pubSec.indexOf('</div>',pillS);\n"
+            "  const pill=pubSec.slice(pillS,pillE);\n"
+            "  const symDs=run(w,'diskPubTileHtml({name:\"ds-alias\",relative_path:\"datasets/ds-alias\",b:0,symlink:true},\"datasets\",\"@shared\",100,[],false,\"\")');\n"
+            "  console.log(JSON.stringify({\n"
+            "    envSymBadge:pill.includes('stg-sym-badge')&&pill.includes('>软链<')&&pill.includes('指向同盘已有路径，空间已计入原目录，不重复统计'),\n"
+            "    envNoZero:!pill.includes('0 B'),\n"
+            "    dsSymBadge:symDs.includes('stg-sym-badge')&&symDs.includes('>软链<')&&!symDs.includes('0 B'),\n"
+            "    noMeta:!pubSec.includes('README.md')&&!pubSec.includes('MANIFEST.json'),\n"
+            "    noCopy:!/复制引用|data-copy=/.test(pubSec)\n"
+            "  }));\n"
+            "})();\n"
+        )
+        p = self._run_node(js, {"html": src, "snap": snap, "pub": pub_res})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertTrue(all(res.values()), f"公共资源软链渲染断言失败：{res}")
+
     def _local_disk_page_payload(self, dom_id: str):
         from labmon import api as A, collect as C
         from tests.pages import preview, snapshots as SN
@@ -2095,7 +2132,10 @@ class HostMaintenancePageTest(LargeTest):
                 pub = get("public?domain=%40shared&limit=100&offset=0&sort=size")
                 self.assertEqual(pub["rc"], 0)
                 rels = {x["relative_path"] for x in pub["data"]["resources"]}
-                self.assertEqual(rels, {"weights/llama-8b", "datasets/imagenet", "envs/pt24"})
+                self.assertEqual(rels, {"weights/llama-8b", "datasets/imagenet", "envs/pt24", "envs/pt24-link"})
+                self.assertEqual(pub["data"]["category_counts"], {"datasets": 1, "weights": 1, "envs": 2})
+                sym = next(x for x in pub["data"]["resources"] if x["relative_path"] == "envs/pt24-link")
+                self.assertTrue(sym.get("symlink"))
                 self.assertEqual(get("detail.json?domain=bay")["disk"]["domain_id"], "bay")
                 get("tree?domain=no-such", 404)
                 get("public?domain=no-such", 404)
