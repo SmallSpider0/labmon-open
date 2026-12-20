@@ -260,7 +260,7 @@ body.mini .sfoot .nav { width: 52px; }
 .hrow:first-child { border-top: 0; }
 .hrow.off .hrow-name { color: var(--muted); }
 .hrow.sel .hrow-main { background: color-mix(in srgb, var(--accent) 9%, var(--card)); }
-.hrow-main { display: grid; grid-template-columns: minmax(200px, 1.35fr) 268px minmax(96px, 0.55fr) 172px; align-items: center; gap: 4px 10px; padding: 6px 6px; border-radius: 7px; font-variant-numeric: tabular-nums; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: background-color .12s; }
+.hrow-main { display: grid; grid-template-columns: minmax(200px, 1.35fr) 268px minmax(96px, 0.55fr) minmax(204px, max-content); align-items: center; gap: 4px 10px; padding: 6px 6px; border-radius: 7px; font-variant-numeric: tabular-nums; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: background-color .12s; }
 .hrow-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .hrow-l { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; }
 .hrow-l > .badge, .hrow-l > .cdot { flex: none; }
@@ -2214,41 +2214,41 @@ html.drw-on { overflow: hidden; }
 #drw .donetbl tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 3; font-weight: 600; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 1; order: 4; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 2 / span 2; order: 5; justify-self: end; }
-#drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(1)::before { content: "结束"; display: inline; margin-right: 4px; }
+#drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(1)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { grid-column: 1; order: 6; }
-#drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "用时"; display: inline; margin-right: 4px; }
+#drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(10) { grid-column: 2 / span 2; order: 7; justify-self: end; }
 #drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 4; }
-#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(1)::before { content: "结束"; display: block; }
+#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(1)[data-label]::before { content: attr(data-label); display: block; }
 #drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 2; order: 5; }
-#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "用时"; display: block; }
+#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: block; }
 #drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9) { grid-column: 3; order: 6; }
-#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9)::before { content: "同卡 / 同机"; display: block; }
+#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9)[data-label]::before { content: attr(data-label); display: block; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(7),
 #drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6) { grid-column: 1; order: 8; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(7)::before,
-#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before { content: "显存峰值"; display: block; }
+#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6)[data-label]::before { content: attr(data-label); display: block; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(8),
 #drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(7) { grid-column: 2; order: 9; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(8)::before,
-#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(7)::before { content: "内存峰值"; display: block; }
+#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(7)[data-label]::before { content: attr(data-label); display: block; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(9),
 #drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(8) { grid-column: 3; order: 10; }
 #drw .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(9)::before,
-#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(8)::before { content: "平均核"; display: block; }
+#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(8)[data-label]::before { content: attr(data-label); display: block; }
 #drw .ovrtbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: start; }
 #drw .ovrtbl tr:last-child { border-bottom: 0; }
 #drw .ovrtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1 / -1; }
 #drw .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1; }
-#drw .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(2)::before { content: "主机"; display: inline; margin-right: 4px; }
+#drw .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(2)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 2; justify-self: end; text-align: right; max-width: 100%; }
 #drw .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; justify-self: start; text-align: left; }
 #drw .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before,
-#drw .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(2)::before { content: "到期"; display: inline; margin-right: 4px; }
+#drw .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(2)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4),
 #drw .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; }
 #drw .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before,
-#drw .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "撤销"; display: inline; margin-right: 4px; }
+#drw .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .qtbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; padding: 7px 2px; border-bottom: 1px solid var(--line); align-items: start; }
 #drw .qtbl tr:last-child { border-bottom: 0; }
 #drw .qtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 1; }
@@ -2257,9 +2257,9 @@ html.drw-on { overflow: hidden; }
 #drw .deptbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 8px; padding: 7px 2px; border-bottom: 1px solid var(--line); align-items: start; }
 #drw .deptbl tr:last-child { border-bottom: 0; }
 #drw .deptbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1 / -1; }
-#drw .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(2)::before { content: "文件"; display: block; }
-#drw .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(3)::before { content: "大小"; display: block; }
-#drw .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(4)::before { content: "续租后"; display: block; }
+#drw .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(2)[data-label]::before { content: attr(data-label); display: block; }
+#drw .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(3)[data-label]::before { content: attr(data-label); display: block; }
+#drw .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: block; }
 #drw .deptbl tr.dep-miss > td:nth-child(2) { grid-column: 1 / span 2; }
 #drw .deptbl tr.dep-miss > td:nth-child(3) { grid-column: 3; justify-self: end; }
 #drw .usgtbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: start; }
@@ -2269,13 +2269,13 @@ html.drw-on { overflow: hidden; }
 #drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 3; }
 #drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(3):empty { display: none; }
 #drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { order: 4; }
-#drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "有数据"; display: block; }
+#drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: block; }
 #drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { order: 5; }
-#drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "实验"; display: block; }
+#drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(5)[data-label]::before { content: attr(data-label); display: block; }
 #drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(6) { order: 6; }
-#drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before { content: "只有保活"; display: block; }
+#drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(6)[data-label]::before { content: attr(data-label); display: block; }
 #drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(7) { order: 7; }
-#drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(7)::before { content: "利用率"; display: block; }
+#drw .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(7)[data-label]::before { content: attr(data-label); display: block; }
 #drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl),
 #drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) > tbody { display: block; width: 100%; }
 #drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:first-child { display: none; }
@@ -2285,11 +2285,11 @@ html.drw-on { overflow: hidden; }
 #drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:empty { display: none; }
 #drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:first-child { grid-column: 1 / -1; padding-bottom: 2px; }
 #drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:not(:first-child)::before { display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
-#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(2)::before { content: "占用"; }
-#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(3)::before { content: "24 小时"; }
-#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(4)::before { content: "90 天没改"; }
-#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(5)::before { content: "最近修改"; }
-#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(6)::before { content: "统计于"; }
+#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(2)[data-label]::before { content: attr(data-label); }
+#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(3)[data-label]::before { content: attr(data-label); }
+#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(4)[data-label]::before { content: attr(data-label); }
+#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(5)[data-label]::before { content: attr(data-label); }
+#drw .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(6)[data-label]::before { content: attr(data-label); }
 #drw .dku.lwt tr, #drw .dku.wdt tr { display: grid; }
 #drw .dku.lwt tr > :first-child, #drw .dku.wdt tr > :first-child { grid-column: 1 / -1; border-bottom: 0; padding-bottom: 0; }
 #drw .dku.lwt th:first-child, #drw .dku.wdt th:first-child { display: none; }
@@ -2308,17 +2308,17 @@ html.drw-on { overflow: hidden; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(4), #drw .jobtbl.no-host tr.job > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
 #drw .jobtbl .prog { min-width: 0; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(5), #drw .jobtbl.no-host tr.job > td:nth-child(4) { grid-column: span 2; order: 5; }
-#drw .jobtbl:not(.no-host) tr.job > td:nth-child(5)::before, #drw .jobtbl.no-host tr.job > td:nth-child(4)::before { content: "预计"; display: inline; margin-right: 4px; }
+#drw .jobtbl:not(.no-host) tr.job > td:nth-child(5)[data-label]::before, #drw .jobtbl.no-host tr.job > td:nth-child(4)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(6), #drw .jobtbl.no-host tr.job > td:nth-child(5) { grid-column: span 2; order: 6; }
-#drw .jobtbl:not(.no-host) tr.job > td:nth-child(6)::before, #drw .jobtbl.no-host tr.job > td:nth-child(5)::before { content: "已跑"; display: inline; margin-right: 4px; }
+#drw .jobtbl:not(.no-host) tr.job > td:nth-child(6)[data-label]::before, #drw .jobtbl.no-host tr.job > td:nth-child(5)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(7), #drw .jobtbl.no-host tr.job > td:nth-child(6) { grid-column: span 1; order: 7; font-size: 11.5px; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(7)::before, #drw .jobtbl.no-host tr.job > td:nth-child(6)::before { content: "GPU"; display: block; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(8), #drw .jobtbl.no-host tr.job > td:nth-child(7) { grid-column: span 1; order: 8; font-size: 11.5px; }
-#drw .jobtbl:not(.no-host) tr.job > td:nth-child(8)::before, #drw .jobtbl.no-host tr.job > td:nth-child(7)::before { content: "显存"; display: block; }
+#drw .jobtbl:not(.no-host) tr.job > td:nth-child(8)[data-label]::before, #drw .jobtbl.no-host tr.job > td:nth-child(7)[data-label]::before { content: attr(data-label); display: block; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(9), #drw .jobtbl.no-host tr.job > td:nth-child(8) { grid-column: span 1; order: 9; font-size: 11.5px; }
-#drw .jobtbl:not(.no-host) tr.job > td:nth-child(9)::before, #drw .jobtbl.no-host tr.job > td:nth-child(8)::before { content: "内存"; display: block; }
+#drw .jobtbl:not(.no-host) tr.job > td:nth-child(9)[data-label]::before, #drw .jobtbl.no-host tr.job > td:nth-child(8)[data-label]::before { content: attr(data-label); display: block; }
 #drw .jobtbl:not(.no-host) tr.job > td:nth-child(10), #drw .jobtbl.no-host tr.job > td:nth-child(9) { grid-column: span 1; order: 10; font-size: 11.5px; }
-#drw .jobtbl:not(.no-host) tr.job > td:nth-child(10)::before, #drw .jobtbl.no-host tr.job > td:nth-child(9)::before { content: "核"; display: block; }
+#drw .jobtbl:not(.no-host) tr.job > td:nth-child(10)[data-label]::before, #drw .jobtbl.no-host tr.job > td:nth-child(9)[data-label]::before { content: attr(data-label); display: block; }
 #drw .jobtbl tr.detail { display: block; }
 #drw .jobtbl tr.detail > td { display: block; width: 100%; padding: 8px 10px; border-radius: 6px; }
 /* 抽屉内等待任务表（与 @media max-width: 860px .waittbl 保持同构，等分两列防右列长文案挤扁左列成竖排） */
@@ -2331,15 +2331,15 @@ html.drw-on { overflow: hidden; }
 #drw .waittbl .w-task { justify-content: space-between; width: 100%; }
 #drw .waittbl .w-task-main { flex: 1 1 auto; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
-#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "落机"; display: inline; margin-right: 4px; }
+#drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5),
 #drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 1; order: 5; text-align: left; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before,
-#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "已等"; display: inline; margin-right: 4px; }
+#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(6),
 #drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { grid-column: 2; order: 6; justify-self: end; text-align: right; max-width: 100%; }
 #drw .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before,
-#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "预计开跑"; display: inline; margin-right: 4px; }
+#drw .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
 #drw .waittbl td > .nw, #drw .waittbl td.colab-eta-cell { white-space: normal; }
 #drw .waittbl .colab-deadline { max-width: 100%; justify-items: end; }
 #drw .waittbl.wqtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 1; }
@@ -2853,13 +2853,13 @@ body.more-open { overflow: hidden; }
   .schtbl tr.sch-pp > td:nth-child(1) { grid-column: 1 / -1; order: 1; }
   .schtbl tr.sch-pp > td:nth-child(3) { grid-column: 1 / -1; order: 2; min-width: 0 !important; }
   .schtbl tr.sch-pp > td:nth-child(4) { grid-column: 1; order: 3; }
-  .schtbl tr.sch-pp > td:nth-child(4)::before { content: "此刻"; display: inline; margin-right: 4px; }
+  .schtbl tr.sch-pp > td:nth-child(4)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .schtbl tr.sch-pp > td:nth-child(5) { grid-column: 2; order: 3; justify-self: end; white-space: nowrap; }
-  .schtbl tr.sch-pp > td:nth-child(5)::before { content: "平均等"; display: inline; margin-right: 4px; }
+  .schtbl tr.sch-pp > td:nth-child(5)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .schtbl tr.sch-pp > td:nth-child(2) { grid-column: 1 / -1; order: 4; }
-  .schtbl tr.sch-pp > td:nth-child(2)::before { content: "权重"; display: inline; margin-right: 6px; }
+  .schtbl tr.sch-pp > td:nth-child(2)[data-label]::before { content: attr(data-label); display: inline; margin-right: 6px; }
   .schtbl tr.sch-pp > td:nth-child(6) { grid-column: 1 / -1; order: 5; }
-  .schtbl tr.sch-pp > td:nth-child(6)::before { content: "累计用量"; display: inline; margin-right: 6px; }
+  .schtbl tr.sch-pp > td:nth-child(6)[data-label]::before { content: attr(data-label); display: inline; margin-right: 6px; }
   .schtbl tr.sch-pp > td:nth-child(7) { grid-column: 1 / -1; order: 6; }
   .schtbl tr.sch-pp > td:nth-child(7):empty { display: none; }
   .sch-cuse-sub { white-space: normal; }
@@ -2869,11 +2869,11 @@ body.more-open { overflow: hidden; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(2) { grid-column: 2; justify-self: end; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(3) { grid-column: 1 / -1; min-width: 0 !important; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(4) { grid-column: 1; }
-  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(4)::before { content: "此刻"; display: inline; margin-right: 4px; }
+  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(5) { grid-column: 2; justify-self: end; }
-  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(5)::before { content: "平均等"; display: inline; margin-right: 4px; }
+  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(5)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(6) { grid-column: 1 / -1; }
-  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(6)::before { content: "累计用量"; display: inline; margin-right: 6px; }
+  .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(6)[data-label]::before { content: attr(data-label); display: inline; margin-right: 6px; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(6):empty { display: none; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(7) { grid-column: 1 / -1; }
   .schtbl tr:not(.m-hd):not(.m-empty):not(.sch-pp) > td:nth-child(7):empty { display: none; }
@@ -2892,17 +2892,17 @@ body.more-open { overflow: hidden; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(4), .jobtbl.no-host tr.job > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
   .jobtbl .prog { min-width: 0; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(5), .jobtbl.no-host tr.job > td:nth-child(4) { grid-column: span 2; order: 5; }
-  .jobtbl:not(.no-host) tr.job > td:nth-child(5)::before, .jobtbl.no-host tr.job > td:nth-child(4)::before { content: "预计"; display: inline; margin-right: 4px; }
+  .jobtbl:not(.no-host) tr.job > td:nth-child(5)[data-label]::before, .jobtbl.no-host tr.job > td:nth-child(4)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(6), .jobtbl.no-host tr.job > td:nth-child(5) { grid-column: span 2; order: 6; }
-  .jobtbl:not(.no-host) tr.job > td:nth-child(6)::before, .jobtbl.no-host tr.job > td:nth-child(5)::before { content: "已跑"; display: inline; margin-right: 4px; }
+  .jobtbl:not(.no-host) tr.job > td:nth-child(6)[data-label]::before, .jobtbl.no-host tr.job > td:nth-child(5)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(7), .jobtbl.no-host tr.job > td:nth-child(6) { grid-column: span 1; order: 7; font-size: 11.5px; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(7)::before, .jobtbl.no-host tr.job > td:nth-child(6)::before { content: "GPU"; display: block; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(8), .jobtbl.no-host tr.job > td:nth-child(7) { grid-column: span 1; order: 8; font-size: 11.5px; }
-  .jobtbl:not(.no-host) tr.job > td:nth-child(8)::before, .jobtbl.no-host tr.job > td:nth-child(7)::before { content: "显存"; display: block; }
+  .jobtbl:not(.no-host) tr.job > td:nth-child(8)[data-label]::before, .jobtbl.no-host tr.job > td:nth-child(7)[data-label]::before { content: attr(data-label); display: block; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(9), .jobtbl.no-host tr.job > td:nth-child(8) { grid-column: span 1; order: 9; font-size: 11.5px; }
-  .jobtbl:not(.no-host) tr.job > td:nth-child(9)::before, .jobtbl.no-host tr.job > td:nth-child(8)::before { content: "内存"; display: block; }
+  .jobtbl:not(.no-host) tr.job > td:nth-child(9)[data-label]::before, .jobtbl.no-host tr.job > td:nth-child(8)[data-label]::before { content: attr(data-label); display: block; }
   .jobtbl:not(.no-host) tr.job > td:nth-child(10), .jobtbl.no-host tr.job > td:nth-child(9) { grid-column: span 1; order: 10; font-size: 11.5px; }
-  .jobtbl:not(.no-host) tr.job > td:nth-child(10)::before, .jobtbl.no-host tr.job > td:nth-child(9)::before { content: "核"; display: block; }
+  .jobtbl:not(.no-host) tr.job > td:nth-child(10)[data-label]::before, .jobtbl.no-host tr.job > td:nth-child(9)[data-label]::before { content: attr(data-label); display: block; }
   .jobtbl tr.detail { display: block; }
   .jobtbl tr.detail > td { display: block; width: 100%; padding: 8px 10px; border-radius: 6px; }
 
@@ -2916,15 +2916,15 @@ body.more-open { overflow: hidden; }
   .waittbl .w-task { justify-content: space-between; width: 100%; }
   .waittbl .w-task-main { flex: 1 1 auto; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
-  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "落机"; display: inline; margin-right: 4px; }
+  .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5),
   .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 1; order: 5; text-align: left; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before,
-  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "已等"; display: inline; margin-right: 4px; }
+  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(6),
   .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { grid-column: 2; order: 6; justify-self: end; text-align: right; max-width: 100%; }
   .waittbl:not(.wqtbl):not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before,
-  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "预计开跑"; display: inline; margin-right: 4px; }
+  .waittbl:not(.wqtbl).no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(5)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .waittbl td > .nw, .waittbl td.colab-eta-cell { white-space: normal; }
   .waittbl .colab-deadline { max-width: 100%; justify-items: end; }
   .waittbl.wqtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 1; }
@@ -2949,42 +2949,42 @@ body.more-open { overflow: hidden; }
   .donetbl tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 3; font-weight: 600; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 1; order: 4; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 2 / span 2; order: 5; justify-self: end; }
-  .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(1)::before { content: "结束"; display: inline; margin-right: 4px; }
+  .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(1)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { grid-column: 1; order: 6; }
-  .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "用时"; display: inline; margin-right: 4px; }
+  .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(5)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(10) { grid-column: 2 / span 2; order: 7; justify-self: end; }
   .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 4; }
-  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(1)::before { content: "结束"; display: block; }
+  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(1)[data-label]::before { content: attr(data-label); display: block; }
   .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { grid-column: 2; order: 5; }
-  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "用时"; display: block; }
+  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: block; }
   .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9) { grid-column: 3; order: 6; }
-  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9)::before { content: "同卡 / 同机"; display: block; }
+  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9)[data-label]::before { content: attr(data-label); display: block; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(7),
   .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6) { grid-column: 1; order: 8; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(7)::before,
-  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before { content: "显存峰值"; display: block; }
+  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(6)[data-label]::before { content: attr(data-label); display: block; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(8),
   .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(7) { grid-column: 2; order: 9; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(8)::before,
-  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(7)::before { content: "内存峰值"; display: block; }
+  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(7)[data-label]::before { content: attr(data-label); display: block; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(9),
   .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(8) { grid-column: 3; order: 10; }
   .donetbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(9)::before,
-  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(8)::before { content: "平均核"; display: block; }
+  .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(8)[data-label]::before { content: attr(data-label); display: block; }
 
   .ovrtbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: start; }
   .ovrtbl tr:last-child { border-bottom: 0; }
   .ovrtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1 / -1; }
   .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1; }
-  .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(2)::before { content: "主机"; display: inline; margin-right: 4px; }
+  .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(2)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 2; justify-self: end; text-align: right; max-width: 100%; }
   .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(2) { grid-column: 1 / -1; justify-self: start; text-align: left; }
   .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before,
-  .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(2)::before { content: "到期"; display: inline; margin-right: 4px; }
+  .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(2)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4),
   .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; }
   .ovrtbl:not(.no-host) tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before,
-  .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3)::before { content: "撤销"; display: inline; margin-right: 4px; }
+  .ovrtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3)[data-label]::before { content: attr(data-label); display: inline; margin-right: 4px; }
   .qtbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; padding: 7px 2px; border-bottom: 1px solid var(--line); align-items: start; }
   .qtbl tr:last-child { border-bottom: 0; }
   .qtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1; order: 1; }
@@ -2993,9 +2993,9 @@ body.more-open { overflow: hidden; }
   .deptbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 8px; padding: 7px 2px; border-bottom: 1px solid var(--line); align-items: start; }
   .deptbl tr:last-child { border-bottom: 0; }
   .deptbl tr:not(.m-hd):not(.m-empty) > td:nth-child(1) { grid-column: 1 / -1; }
-  .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(2)::before { content: "文件"; display: block; }
-  .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(3)::before { content: "大小"; display: block; }
-  .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(4)::before { content: "续租后"; display: block; }
+  .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(2)[data-label]::before { content: attr(data-label); display: block; }
+  .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(3)[data-label]::before { content: attr(data-label); display: block; }
+  .deptbl tr:not(.m-hd):not(.m-empty):not(.dep-miss) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: block; }
   .deptbl tr.dep-miss > td:nth-child(2) { grid-column: 1 / span 2; }
   .deptbl tr.dep-miss > td:nth-child(3) { grid-column: 3; justify-self: end; }
   .usgtbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: start; }
@@ -3005,13 +3005,13 @@ body.more-open { overflow: hidden; }
   .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 3; }
   .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(3):empty { display: none; }
   .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(4) { order: 4; }
-  .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(4)::before { content: "有数据"; display: block; }
+  .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(4)[data-label]::before { content: attr(data-label); display: block; }
   .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(5) { order: 5; }
-  .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(5)::before { content: "实验"; display: block; }
+  .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(5)[data-label]::before { content: attr(data-label); display: block; }
   .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(6) { order: 6; }
-  .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(6)::before { content: "只有保活"; display: block; }
+  .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(6)[data-label]::before { content: attr(data-label); display: block; }
   .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(7) { order: 7; }
-  .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(7)::before { content: "利用率"; display: block; }
+  .usgtbl tr:not(.m-hd):not(.m-empty) > td:nth-child(7)[data-label]::before { content: attr(data-label); display: block; }
 }
 @media (max-width: 720px) {          /* 组内统一「自动运维」抽屉窄屏响应式排版（#356）：单列纵向、输入框左对齐全宽、大触控区、底栏紧凑整齐 */
   .ao-sec { padding: 12px; }
@@ -3120,11 +3120,11 @@ body.more-open { overflow: hidden; }
   .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:empty { display: none; }
   .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:first-child { grid-column: 1 / -1; padding-bottom: 2px; }
   .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:not(:first-child)::before { display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }
-  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(2)::before { content: "占用"; }
-  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(3)::before { content: "24 小时"; }
-  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(4)::before { content: "90 天没改"; }
-  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(5)::before { content: "最近修改"; }
-  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(6)::before { content: "统计于"; }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(2)[data-label]::before { content: attr(data-label); }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(3)[data-label]::before { content: attr(data-label); }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(4)[data-label]::before { content: attr(data-label); }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(5)[data-label]::before { content: attr(data-label); }
+  .dku:not(.lwt):not(.wdt):not(.storage-bktbl) td:nth-child(6)[data-label]::before { content: attr(data-label); }
   /* 本地盘（#149）与独立主机本地工作盘（#114/#354）窄屏两行网格 */
   .dku.lwt tr, .dku.wdt tr { display: grid; }
   .dku.lwt tr > :first-child, .dku.wdt tr > :first-child { grid-column: 1 / -1; border-bottom: 0; padding-bottom: 0; }

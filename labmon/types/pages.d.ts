@@ -13,6 +13,7 @@ declare global {
   let POP: any;
   let FFOCUS: string | null;
   const popX: string;
+  function popXBtn(): string;
   function popIs(k: string, id: string): boolean;
   function popToggle(k: string, id: string, extra?: object): void;
   function popClose(): void;
@@ -299,7 +300,7 @@ declare global {
   function langBind(fn: (pref: MeLangReq["lang"], resolved: Language) => void): void;
   function langSyncDom(): Language;
   function setLangPref(pref: unknown): Language;
-  function t(key: string, params?: Record<string, unknown>): string;
+  function t(key: string, params?: Record<string, unknown>, opts?: {lang?: string}): string;
   function langToggleHtml(opts?: {variant?: "side" | "more" | "login"}): string;
   function announceLevelMeta(level: unknown): {key: AnnouncementLevel; label: string; cls: string; badgeCls: string; svg: string};
   function safeAnnounceLink(raw: unknown): {href: string; external: boolean} | null;

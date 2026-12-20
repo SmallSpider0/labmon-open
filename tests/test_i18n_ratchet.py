@@ -58,8 +58,7 @@ class I18nRatchetTest(SmallTest):
         for lang, domains in self.words.items():
             for domain, entries in domains.items():
                 self.assertIsInstance(entries, dict, domain)
-                if domain not in {"member", "disk", "colab", "onboard"}:
-                    self.assertTrue(entries, domain)
+                self.assertTrue(entries, domain)
                 self.assertEqual(entries.keys(), zh[domain].keys(), domain)
                 for key, value in entries.items():
                     label = f"{lang}/{domain}.{key}"

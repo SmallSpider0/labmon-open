@@ -77,8 +77,8 @@ module.exports = function register(ctx) {
     has(h, `预计 ${run(O, `ts(${NOW + 8 * H})`)}</span>`, "proj-a 预计全部跑完");
     has(h, `投稿截止 ${run(O, `tsMD(${NOW + 3 * 86400})`)} <span class="mut">（3.0 天后）</span>`, "里程碑");
     has(hAll, `${run(O, `ts(${NOW - 1.2 * H})`)} beta_eval_s6`, "最近跑完的注");
-    has(hAll, `<td class="sm nw">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
-    has(h, `<td class="r">${run(O, `dur(${2 * H})`)}</td>`, "jobsTable 已运行");
+    has(hAll, `<td class="sm nw" data-label="结束">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
+    has(h, `<td class="r" data-label="已跑">${run(O, `dur(${2 * H})`)}</td>`, "jobsTable 已运行");
     has(h, "4<small> 跑</small> / 7<small> 等</small>", "运行 / 排队");   // srv-b 上多一条约定归还挡住的
     has(tips(h), "1 条队列受阻"); has(drw(O, "#/kpi/work"), "队列受阻"); has(h, `<span class="badge b-warn w-cap">独占</span>`, "等待表的独占");
   });
@@ -141,7 +141,7 @@ module.exports = function register(ctx) {
   t("overview", "等待表：排位、屏障、预计开始；排不上的写原因、被指令挡住的不推演", () => {
     const h = page(O, "#/");
     has(h, `#1 <span class="badge b-warn">屏障</span>`, "alpha_train_s2");
-    has(h, `<td class="sm nw num" >${run(O, `ts(${NOW + 3 * H})`)}</td>`, "预计开跑");
+    has(h, `<td class="sm nw num" data-label="预计开跑" >${run(O, `ts(${NOW + 3 * H})`)}</td>`, "预计开跑");
     has(h, 'data-tip="推演里排不上：推演到 7 天后还没轮到"', "beta_eval_s1");
     has(h, 'data-tip="被临时指令挡住的不推演"', "beta_eval_s2");
     has(h, "被旧 gpu_queue 占着", "队列受阻");
@@ -185,10 +185,10 @@ module.exports = function register(ctx) {
     has(h, `到 ${run(O, `tsNear(${NOW + 6 * H})`)}`, "优先到期");
     has(h, run(O, "dur(12.5 * 60)"), "平均等");
     // 权重（#143/#1151）：与管理抽屉同一个 schedW，调度表列头已有「权重」故传 compact 省略冗余前缀防挤出列宽；−、+ 在档间走，到头禁用
-    has(h, '<td class="nw"><span class="flag wcap wcap-c"', "调度卡的权重格该是紧凑胶囊"); has(h, 'data-sch="wd" data-p="proj-a"'); has(h, 'data-sch="wu" data-p="proj-b"');
+    has(h, '<td class="nw" data-label="权重"><span class="flag wcap wcap-c"', "调度卡的权重格该是紧凑胶囊"); has(h, 'data-sch="wd" data-p="proj-a"'); has(h, 'data-sch="wu" data-p="proj-b"');
     ok(!/data-sch="w"[ >]/.test(h), "调度卡的权重不该再是弹窗按钮");
     has(h, run(O, "schedW(D.sched.projects[0], {compact: true})"), "调度卡应复用同一个 schedW({compact: true})");
-    ok(!/<td class="nw"><span class="flag wcap wcap-c"[^>]*><span class="k">权重<\/span>/.test(h), "调度表权重格不应重复显示「权重」前缀");
+    ok(!/<td class="nw"[^>]*><span class="flag wcap wcap-c"[^>]*><span class="k">权重<\/span>/.test(h), "调度表权重格不应重复显示「权重」前缀");
     has(run(O, "schedW(D.sched.projects[0])"), ">权重</span>", "默认非紧凑态（抽屉/菜单）仍保留「权重」前缀");
     ok(run(O, "[wStep(2.5, -1), wStep(2.5, 1), wStep(1, -1), wStep(0.1, -1), wStep(1000, 1)].join()") === "2,3,0.75,,", run(O, "[wStep(2.5, -1), wStep(2.5, 1), wStep(1, -1)].join()"));
     const top = run(O, "schedW({id: 'x', w: 1000})"); ok(/data-sch="wu" data-p="x" aria-label="权重调高" disabled/.test(top) && !/data-sch="wd" data-p="x" aria-label="权重调低" disabled/.test(top), "到最高档时 + 该禁用、− 不禁用");
@@ -338,7 +338,7 @@ module.exports = function register(ctx) {
     run(O, "POP = null");
     // 临时指令表：项目级的主机写“全部”、引导到调度卡撤销；单机 pause/drain 对管理员给撤销按钮（#241、#396，不暴露裸 CLI）；总览各主机合起来时项目级的只列一次
     const ot = run(O, `ovrTable([{kind: "focus", target: "proj-a", global: true, h: D.hosts[0]}, {kind: "pause", target: "proj-b", h: D.hosts[0]}], true)`);
-    has(ot, `<td class="nw">全部</td>`); has(ot, "可在调度卡撤销"); ok(!ot.includes("labmon unfocus") && !ot.includes("labmon resume"), "临时指令表不应暴露裸 CLI"); has(ot, 'data-ovr="open" data-kind="pause" data-host="srv-a" data-target="proj-b"');
+    has(ot, `<td class="nw" data-label="主机">全部</td>`); has(ot, "可在调度卡撤销"); ok(!ot.includes("labmon unfocus") && !ot.includes("labmon resume"), "临时指令表不应暴露裸 CLI"); has(ot, 'data-ovr="open" data-kind="pause" data-host="srv-a" data-target="proj-b"');
     const dt = run(O, `ovrTable([{kind: "drain", target: null, h: D.hosts[0]}], false)`);
     has(dt, 'data-ovr="open" data-kind="drain" data-host="srv-a" data-target=""', "drain 的撤销按钮"); ok(!dt.includes("labmon undrain"), "drain 撤销按钮悬停不应暴露裸 CLI");
     // 外租短租机自动租期截止（#421）：显示「租期截止」与「随主机租期自动生效」，不误显“取消预备”
@@ -2182,7 +2182,7 @@ module.exports = function register(ctx) {
     has(poolAdm, '<span class="badge b-warn w-cap">独占整机</span>', "独占整机胶囊");
     has(poolAdm, '<span class="badge b-mute w-cap">纯CPU</span>', "纯 CPU 胶囊");
     has(poolAdm, `<span class="mut">预计</span> ${run(CA, 'esc(hostShort(D.hosts.find(h => h.id === "srv-a")))')}`, "预计落机主机");
-    has(poolAdm, '<td class="nw sm mut">池内自动</td>', "池内自动落机");
+    has(poolAdm, '<td class="nw sm mut" data-label="落机">池内自动</td>', "池内自动落机");
     has(poolAdm, '<span class="badge b-warn">等独占排空</span>', "状态短标签");
     has(poolAdm, '<span class="badge b-bad">依赖失败</span>', "异常阻塞红标");
     has(poolAdm, "pool_dep_broken", "超过 8 条折叠时异常阻塞行应自动钉住可见");

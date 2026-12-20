@@ -213,7 +213,7 @@ module.exports = function register(ctx) {
     const pubDrwE = run(pub, '(() => { POP = {k: "menu:srv-more", id: "srv-e"}; const s = srvDrawer("srv-e"); POP = null; return s; })()');
     ok(!pubDrwE.includes("解除故障待修"));
     run(C, 'D.hosts[0] = {...D.hosts[0], platform_fault: D.fleet.servers.find(x => x.id === "srv-e").platform_fault, error: "连不上", health: {state: "down"}}');
-    ok(run(C, 'hostState(D.hosts[0]).label === PLATFORM_FAULT_LABEL && !alertsOf(D.hosts[0]).some(a => a.msg.includes("掉线"))'));
+    ok(run(C, 'hostState(D.hosts[0]).label === platformFaultLabel() && !alertsOf(D.hosts[0]).some(a => a.msg.includes("掉线"))'));
   });
 
   // #72：换人登记了新的一台、旧的从列表去掉后，开着旧那台的抽屉跟到新的那台（地址原地换掉），不停在“已经没有这一台”
@@ -649,9 +649,9 @@ module.exports = function register(ctx) {
     ok(run(O, 'afterText([["proj-a", "a"], ["proj-a", "b"], ["proj-a", "c"], ["proj-a", "d"], ["proj-a", "e"], ["proj-a", "f"]], "proj-a")') === "a、b、c 等 6 个前置");
     ok(run(O, "hostShort(D.hosts[1])") === "借 OWNER" && run(O, "hostShort(D.hosts[0])") === "srv-a");
     const b = run(O, "hostTags(D.hosts[1], {now: D.generated})"); clean(b, "hostTags"); has(b, "OWNER");
-    const nw = run(O, `noWorkBadge(${NOW - 86400})`); has(nw, run(O, "NO_WORK")); has(nw, run(O, `ts(${NOW - 86400})`));
+    const nw = run(O, `noWorkBadge(${NOW - 86400})`); has(nw, run(O, "noWorkLabel()")); has(nw, run(O, `ts(${NOW - 86400})`));
     ok(run(O, "noWorkBadge(null)") === "");
-    const wg = run(O, `waitGoneBadge(${NOW - 1800}, false)`); has(wg, run(O, "WAIT_GONE_LABEL")); has(wg, "b-mute");
+    const wg = run(O, `waitGoneBadge(${NOW - 1800}, false)`); has(wg, run(O, "waitGoneLabel()")); has(wg, "b-mute");
     ok(run(O, `waitGoneBadge(${NOW - 1800}, true)`) === "" && run(O, "waitGoneBadge(null, false)") === "");
   });
   ta("overview", "保活守护时间：草稿有效且有变化才可点保存或按回车，不合法时当场写范围", async () => {

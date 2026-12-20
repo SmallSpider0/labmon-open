@@ -783,7 +783,7 @@ module.exports = function register(ctx) {
     const det = run(P, `jobDetailsBody("all", "", "")`);
     const row = (det.match(/<tr id="job-colab_s1"[\s\S]*?<\/tr>/) || [""])[0];
     ok(row, "任务明细应有准备阶段任务这一行");
-    const cells = [...row.matchAll(/<td class="r">([^<]*)<\/td>/g)].map(m => m[1]);
+    const cells = [...row.matchAll(/<td class="r"(?: data-label="[^"]*")?>([^<]*)<\/td>/g)].map(m => m[1]);
     ok(cells[cells.length - 1] === "—", `准备阶段任务的“结束 / 预计”应为 —：${JSON.stringify(cells)}`);
     // 6) 项目级“全部完成”：有临时主机还在准备时完成时刻未知，写明暂不推演，不写“没有未完成的任务”（#576 审查）
     const pjK = JSON.parse(JSON.stringify(pj576));
@@ -4280,7 +4280,7 @@ module.exports = function register(ctx) {
     clean(hMulti, "#1248/#1376 多池单选切换条与单选单显");
     has(hMulti, "共 2 个 Colab 池", "单选切换条池数必须排除未激活空壳池");
     has(hMulti, "活跃 <b>0/5</b> 张", "总上限必须仅统计真实池 2+3=5（排除空壳默认 5 张）");
-    has(hMulti, "余额合计 <b>100.0 CU</b>", "余额合计应为 60+40=100 CU");
+    has(hMulti, "余额合计 <b>100.0</b> CU", "余额合计应为 60+40=100 CU");
     has(hMulti, 'class="ent-sw-list"');
     has(hMulti, 'href="#/colab/shared/colab%3Aboss"');
     has(hMulti, 'href="#/colab/shared/colab%3Aamy"');
@@ -4323,7 +4323,7 @@ module.exports = function register(ctx) {
     has(mine, 'data-colab-pool="colab:zoe"');
     const others = switchPools("#/colab/shared", mixed, 1, 2, "shared");
     has(others, "共 2 个 Colab 池");
-    has(others, "余额合计 <b>100.0 CU</b>");
+    has(others, "余额合计 <b>100.0</b> CU");
     has(others, "支持加入多个共享 Colab 池");
     ok(!others.includes('data-colab-pool="colab:zoe"'), "不含自己开放共享的池");
     for (const drawer of ["colabGrab", "colabEdit"]) {

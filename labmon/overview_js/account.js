@@ -1,6 +1,6 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
-const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, sessWinOpen: false, av: null, cliOs: null, tokOpen: false};
+const ACC = {me: null, users: null, googleEmail: null, googleEmailUser: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, sessWinOpen: false, av: null, cliOs: null, tokOpen: false, guideLang: null, guideLangCtx: null};
 function accClearSensitive() {
   ACC.googleEmail = null;
   ACC.googleEmailUser = null;
@@ -11,7 +11,7 @@ function accClearSensitive() {
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
-  const s = ua || "", b = /Edg\//.test(s) ? "Edge" : /Firefox\//.test(s) ? "Firefox" : /Chrome\//.test(s) ? "Chrome" : /Safari\//.test(s) ? "Safari" : s ? "其他客户端" : "浏览器";
+  const s = ua || "", b = /Edg\//.test(s) ? "Edge" : /Firefox\//.test(s) ? "Firefox" : /Chrome\//.test(s) ? "Chrome" : /Safari\//.test(s) ? "Safari" : s ? t("member.acct_ua_other") : t("member.acct_ua_browser");
   const o = /iPhone/.test(s) ? "iPhone" : /iPad/.test(s) ? "iPad" : /Android/.test(s) ? "Android" : /Mac OS X|Macintosh/.test(s) ? "macOS" : /Windows/.test(s) ? "Windows" : /Linux/.test(s) ? "Linux" : "";
   return o ? `${b} · ${o}` : b;
 }
@@ -23,6 +23,7 @@ function accLeave(r) {
   if (ACC.view === view) return;
   ACC.view = view; ACC.visit++;
   ACC.show = ACC.msg = ACC.err = ACC.sess = ACC.av = null;
+  ACC.guideLang = null; ACC.guideLangCtx = null;
   if (POP?.k.startsWith("acc-")) popClose();
   if (!directory) { delete ACC.at.users; }
   if (r.kind !== "me" && !colabView) {
@@ -39,11 +40,12 @@ function accLeave(r) {
     popToggle("acc-push", ME.name, {kind: P.kind || "bark", drafts: {bark: {key: "", secret: "", clear: false}, ntfy: {key: "", secret: "", clear: false}}});
   }
 }
-const ACC_LAN = "账号管理只在内网入口：从内网打开看板再管理账号";
+const ACC_LAN_KEY = "member.acct_lan_only";
+const isAccLanErr = e => e === ACC_LAN_KEY || e === t(ACC_LAN_KEY, undefined, {lang: "zh-CN"}) || e === t(ACC_LAN_KEY, undefined, {lang: "en"});
 const accLan = () => ME?.entry === "lan";
 // 账号列表读不了的那句：公网入口的提示不标红、不给重试
-const accErr = (e, retry = true) => !e ? "" : e === ACC_LAN ? `<p class="sm mut">${esc(e)}</p>`
-  : `<p class="rn-err">${esc(e)}${retry ? ' <button class="lnk" data-acc="reload">重试</button>' : ""}</p>`;
+const accErr = (e, retry = true) => !e ? "" : isAccLanErr(e) ? `<p class="sm mut">${esc(t(ACC_LAN_KEY))}</p>`
+  : `<p class="rn-err">${esc(e)}${retry ? ` <button class="lnk" data-acc="reload">${esc(t("member.acct_retry"))}</button>` : ""}</p>`;
 /** 读取当前登录用户已知 Google 邮箱（在线读 ACC.googleEmail，离线预览读 D._google_email；全站唯一实现）。 */
 function accGoogleEmail() {
   if (LIVE) {
@@ -62,7 +64,7 @@ async function accSaveGoogleEmail(rawEmail, opts = {}) {
   const msgKey = opts.msgKey || "gemail";
   const errKey = opts.errKey || (POP ? "pop" : msgKey);
   if (!LIVE || !ME?.account) {
-    ACC.err = {k: errKey, m: "离线预览或未登录状态为只读，请登录后在线保存 Google 邮箱"};
+    ACC.err = {k: errKey, m: t("member.acct_gemail_offline")};
     render(false);
     return false;
   }
@@ -76,8 +78,8 @@ async function accSaveGoogleEmail(rawEmail, opts = {}) {
       ACC.err = {
         k: errKey,
         m: opts.allowEmptyClearHint && hasCur
-          ? "请填写新的 Google 邮箱；如需清空，请点右侧「清空」按钮确认"
-          : "请填写有效的 Google 邮箱",
+          ? t("member.acct_gemail_need_new")
+          : t("member.acct_gemail_need_valid"),
       };
       render(false);
       return false;
@@ -93,8 +95,8 @@ async function accSaveGoogleEmail(rawEmail, opts = {}) {
     ACC.msg = {
       k: msgKey,
       m: isClear
-        ? (aff > 0 ? `已清空 Google 邮箱，正在撤销 ${aff} 个 Colab 池的托管共享（算力资格与历史文件保留）` : "已清空 Google 邮箱")
-        : (aff > 0 ? `已保存 Google 邮箱，正在同步更新 ${aff} 个 Colab 池的目录共享` : "已保存 Google 邮箱"),
+        ? (aff > 0 ? t("member.acct_gemail_cleared_pools", {n: aff}) : t("member.acct_gemail_cleared"))
+        : (aff > 0 ? t("member.acct_gemail_saved_pools", {n: aff}) : t("member.acct_gemail_saved")),
     };
     if (typeof colabEnsureLive === "function") colabEnsureLive(true);
     opts.onSuccess?.(j);
@@ -117,7 +119,7 @@ function accSyncGoogleEmailInputs(ge) {
 async function accLoad(k) {                            // k：me、users、googleEmail
   if (ACC.load[k]) return;
   ACC.at[k] = Date.now();
-  if (k === "users" && !accLan()) { ACC.users = null; ACC.loadError.users = ACC_LAN; return; }   // 公网入口没有 /api/users（#17）：不发请求，直接说
+  if (k === "users" && !accLan()) { ACC.users = null; ACC.loadError.users = ACC_LAN_KEY; return; }   // 公网入口没有 /api/users（#17）：不发请求，直接说
   if (k === "googleEmail" && (!LIVE || !ME?.account)) { ACC.googleEmail = null; ACC.googleEmailUser = null; ACC.loadError.googleEmail = null; return; }
   const reqUser = ME?.name || null;
   ACC.load[k] = true;
@@ -147,10 +149,10 @@ async function accLoad(k) {                            // k：me、users、googl
       if (ME?.name === reqUser) {
         ACC.googleEmail = null;
         ACC.googleEmailUser = reqUser;
-        ACC.loadError.googleEmail = "读不了：" + (e.message || e);
+        ACC.loadError.googleEmail = t("member.acct_read_err", {msg: e.message || e});
       }
     } else {
-      ACC[k] = null; ACC.loadError[k] = "读不了：" + (e.message || e);
+      ACC[k] = null; ACC.loadError[k] = t("member.acct_read_err", {msg: e.message || e});
     }
   }
   ACC.load[k] = false;
@@ -167,7 +169,7 @@ async function accPost(path, body, k, reload, after) {
     ok = true;
     if (visit === ACC.visit && (!popup || POP === popup)) {
       if (popup) { FFOCUS = popup.trigger || FFOCUS; popClose(); }
-      ACC.msg = {k, m: j.msg || "好了"};
+      ACC.msg = {k, m: j.msg || t("member.acct_done")};
       clearTimeout(ACC.mt); ACC.mt = setTimeout(() => { ACC.msg = null; render(false); }, 60000);
       after?.(j);
     }
@@ -197,31 +199,31 @@ function avatarPickFile(file) {
   ACC.err = ACC.msg = null;
   const name = String(file.name || "").toLowerCase(), type = String(file.type || "").toLowerCase();
   if (type === "image/svg+xml" || name.endsWith(".svg") || name.endsWith(".svgz") || (type && !type.startsWith("image/"))) {
-    ACC.av = null; ACC.err = {k: "av", m: "仅支持 PNG、JPEG、WebP 等静态图片，不支持 SVG 或非图片文件"}; return render(false);
+    ACC.av = null; ACC.err = {k: "av", m: t("member.acct_av_type_err")}; return render(false);
   }
   if (file.size > AV_MAX_FILE) {
-    ACC.av = null; ACC.err = {k: "av", m: "所选图片超过 10 MiB，请换一张小一点的图片"}; return render(false);
+    ACC.av = null; ACC.err = {k: "av", m: t("member.acct_av_size_err")}; return render(false);
   }
   const visit = ACC.visit, reader = new FileReader();
   reader.onerror = () => {
     if (visit !== ACC.visit) return;
-    ACC.av = null; ACC.err = {k: "av", m: "读取图片文件失败，请重试"}; render(false);
+    ACC.av = null; ACC.err = {k: "av", m: t("member.acct_av_read_err")}; render(false);
   };
   reader.onload = () => {
     const img = new Image();
     img.onerror = () => {
       if (visit !== ACC.visit) return;
-      ACC.av = null; ACC.err = {k: "av", m: "无法解析该图片，请换一张 PNG、JPEG 或 WebP 图片"}; render(false);
+      ACC.av = null; ACC.err = {k: "av", m: t("member.acct_av_parse_err")}; render(false);
     };
     img.onload = () => {
       if (visit !== ACC.visit) return;
       const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
-      if (!w || !h) { ACC.av = null; ACC.err = {k: "av", m: "图片尺寸无效"}; return render(false); }
+      if (!w || !h) { ACC.av = null; ACC.err = {k: "av", m: t("member.acct_av_dim_err")}; return render(false); }
       const s = Math.min(w, h), sx = Math.floor((w - s) / 2), sy = Math.floor((h - s) / 2);
       const cv = document.createElement("canvas");
       cv.width = AV_SIZE; cv.height = AV_SIZE;
       const ctx = cv.getContext("2d");
-      if (!ctx) { ACC.av = null; ACC.err = {k: "av", m: "当前浏览器不支持画布裁剪"}; return render(false); }
+      if (!ctx) { ACC.av = null; ACC.err = {k: "av", m: t("member.acct_av_canvas_err")}; return render(false); }
       ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
       const draw = bg => {
         ctx.clearRect(0, 0, AV_SIZE, AV_SIZE);
@@ -247,7 +249,7 @@ function avatarPickFile(file) {
         if (png.startsWith("data:image/png;") && estBytes(png) <= AV_MAX_OUT) out = png;
       }
       if (!out) {
-        ACC.av = null; ACC.err = {k: "av", m: "裁剪后图片仍超过 128 KiB 上限，请换一张细节更简洁的图片"}; return render(false);
+        ACC.av = null; ACC.err = {k: "av", m: t("member.acct_av_out_err")}; return render(false);
       }
       ACC.av = {data: out, bytes: estBytes(out)};
       render(false);
@@ -276,7 +278,13 @@ async function accAct(act, d = {}) {
   if (act === "gemail-rmgo" && popIs("acc-gemailrm", ME.name)) {
     return accSaveGoogleEmail(null, {msgKey: "gemail", errKey: "pop"});
   }
+  if (act === "guide-lang") {
+    ACC.guideLang = d.lang === "en" ? "en" : "zh-CN";
+    ACC.guideLangCtx = d.ctx || "";
+    return render(false);
+  }
   if (act === "open-onboard") {
+    if (ACC.guideLangCtx !== "onboard:" + n) { ACC.guideLang = null; ACC.guideLangCtx = null; }
     popToggle("acc-onboard", n, {route: location.hash, trigger: "open-onboard",
       draft: {un: /^[a-z][a-z0-9._-]{0,31}$/i.test(n) ? n : ""}});
     ACC.show = ACC.err = ACC.msg = null;
@@ -336,7 +344,7 @@ async function accAct(act, d = {}) {
       if (visit === ACC.visit && (!popup || POP === popup)) {
         if (popup) { FFOCUS = popup.trigger || FFOCUS; popClose(); }
         ACC.av = null; syncMyAvatar(null);
-        ACC.msg = {k: "av", m: j.msg || "已恢复默认头像"};
+        ACC.msg = {k: "av", m: j.msg || t("member.acct_av_restored")};
         clearTimeout(ACC.mt); ACC.mt = setTimeout(() => { ACC.msg = null; render(false); }, 60000);
       }
     } catch (e) { if (visit === ACC.visit && (!popup || POP === popup)) ACC.err = {k: popup ? "pop" : "av", m: e.message || String(e)}; }
@@ -358,7 +366,7 @@ async function accAct(act, d = {}) {
     const secret = clearSecret ? "" : (dr.secret || v("acpushsecret"));
     if (sameSet) {
       if (!target && !secret && !clearSecret) {
-        ACC.err = {k: "pop", m: "未填写新密钥或勾选清除项，配置无变化"}; return render(false);
+        ACC.err = {k: "pop", m: t("member.acct_push_no_change")}; return render(false);
       }
       const conf = {};
       if (target) conf[k === "bark" ? "key" : "topic"] = target;
@@ -368,7 +376,7 @@ async function accAct(act, d = {}) {
       return accPost("push", body, "push", "me", j => syncMyPush(j.push));
     }
     if (!target) {
-      ACC.err = {k: "pop", m: k === "bark" ? "要填 Bark 推送密钥" : "要填 ntfy 主题"}; return render(false);
+      ACC.err = {k: "pop", m: k === "bark" ? t("member.acct_push_need_bark") : t("member.acct_push_need_ntfy")}; return render(false);
     }
     const conf = k === "bark" ? {key: target, encrypt_key: secret} : {topic: target, token: secret};
     return accPost("push", {push: k, [k]: conf}, "push", "me", j => syncMyPush(j.push));
@@ -377,8 +385,8 @@ async function accAct(act, d = {}) {
   if (act === "out") { accClearSensitive(); await postJSON("api/logout", {}).catch(() => null); return toLogin(); }
   if (act === "pw" && popIs("acc-pw", ME.name)) {
     document.activeElement?.blur();
-    if (!v("acpo") || !v("acpn")) { ACC.err = {k: "pop", m: "原口令、新口令都要填"}; return render(false); }
-    if (v("acpn") !== v("acpn2")) { ACC.err = {k: "pop", m: "两遍新口令不一样"}; return render(false); }
+    if (!v("acpo") || !v("acpn")) { ACC.err = {k: "pop", m: t("member.acct_pw_need_both")}; return render(false); }
+    if (v("acpn") !== v("acpn2")) { ACC.err = {k: "pop", m: t("member.acct_pw_mismatch")}; return render(false); }
     return accPost("password", {old: v("acpo"), new: v("acpn")}, "pw", "me");
   }
   if (act === "tok" && popIs("acc-tok", ME.name)) {
@@ -392,9 +400,13 @@ async function accAct(act, d = {}) {
   }
   if (act === "onboard" && POP?.k === "acc-onboard") {
     const name = v("acun").trim(), person = POP.id, sshSetup = POP.draft?.ss === "1";
-    if (!name || !person) { ACC.err = {k: "pop", m: "要填登录名并确认组内人员"}; return render(false); }
+    if (!name || !person) { ACC.err = {k: "pop", m: t("member.acct_onboard_need_fields")}; return render(false); }
     return accPost("users/add", {name, admin: POP.draft?.ur === "admin", person, ssh_setup: sshSetup}, act, "users",
-      j => { ACC.show = {k: "code", where: act, name, subject: person, ssh_setup: sshSetup, v: j.code}; ACC.msg = null; });
+      j => {
+        if (ACC.guideLang && ACC.guideLangCtx === "onboard:" + person) ACC.guideLangCtx = "user:" + name;
+        ACC.show = {k: "code", where: act, name, subject: person, ssh_setup: sshSetup, v: j.code};
+        ACC.msg = null;
+      });
   }
   const U = ACC.users?.users?.find(u => u.name === n);
   if (act === "publicopsgo") return accPost("users/public-ops", {name: n, enabled: !U?.public_ops}, "list", "users");
@@ -414,7 +426,7 @@ async function accAct(act, d = {}) {
       ok = true;
       if (visit === ACC.visit && (!popup || POP === popup)) {
         if (popup) { FFOCUS = popup.trigger || FFOCUS; popClose(); }
-        ACC.msg = {k: "list", m: j.msg || "已完成"};
+        ACC.msg = {k: "list", m: j.msg || t("member.acct_completed")};
         clearTimeout(ACC.mt); ACC.mt = setTimeout(() => { ACC.msg = null; render(false); }, 60000);
       }
     } catch (e) { if (visit === ACC.visit && (!popup || POP === popup)) ACC.err = {k: popup ? "pop" : "list", m: e.message || String(e)}; }
@@ -457,7 +469,7 @@ function mySshHosts(M) {
     const snap = snapById.get(id);
     const online = !!(snap && snap.worker_up && !snap.error);
     const tier = Number.isInteger(h.tier) ? h.tier : (h.pool ? 0 : 1);
-    const tag = String(h.tag || (tier === 0 ? "所属算力池" : tier === 1 ? "可用主机" : tier === 2 ? "实验室主机" : "SSH 主机"));
+    const tag = String(h.tag || (tier === 0 ? t("member.acct_ssh_tag_pool") : tier === 1 ? t("member.acct_ssh_tag_host") : tier === 2 ? t("member.acct_ssh_tag_lab") : t("member.acct_ssh_tag_ssh")));
     byId.set(id, {
       id,
       label: String(h.label || snap?.label || id),
@@ -481,11 +493,11 @@ function manualSshSetupText(sshHost, os = "unix") {
   const userLine = info.user ? [`  User ${info.user}`] : [];
   if (os === "win") {
     return [
-      "# 1. 创建 .ssh 目录并设置固定私钥权限（原生 Windows PowerShell；管理员私下发的固定私钥可存至下述路径，若已在 ~/.ssh/ 下请保留原路径并修改下方 IdentityFile，勿移动原密钥）",
+      t("member.acct_mssh_win_1"),
       'New-Item -ItemType Directory -Force "$env:USERPROFILE\\.ssh" | Out-Null',
       `icacls "$env:USERPROFILE\\.ssh\\${info.keyFile}" /inheritance:r /grant:r "$($env:USERNAME):(R)"`,
       "",
-      "# 2. 追加写入 %USERPROFILE%\\.ssh\\config（重要：原生 Windows 严禁写 ControlMaster / ControlPath / ControlPersist）",
+      t("member.acct_mssh_win_2"),
       `Host ${info.alias}`,
       `  HostName ${info.host}`,
       `  Port ${info.port}`,
@@ -494,17 +506,17 @@ function manualSshSetupText(sshHost, os = "unix") {
       "  IdentitiesOnly yes",
       "  ServerAliveInterval 60",
       "",
-      "# 3. 首次连通测试（看到 ok 即连通；若服务器换容器报 HostKey 变更，先执行清旧指纹）",
+      t("member.acct_mssh_win_3"),
       `ssh ${info.alias} "echo ok"`,
       `# ssh-keygen -R "${info.hostKeySpec}"`,
     ].join("\n");
   }
   return [
-    `# 1. 创建 ~/.ssh 目录并设置固定私钥权限（macOS / Linux；管理员私下发的固定私钥可存为 ~/.ssh/${info.keyFile}，若已在 ~/.ssh/ 下请保留原路径并修改下方 IdentityFile，勿移动原密钥）`,
+    t("member.acct_mssh_unix_1", {keyFile: info.keyFile}),
     "mkdir -p ~/.ssh && chmod 700 ~/.ssh",
     `chmod 600 ~/.ssh/${info.keyFile}`,
     "",
-    "# 2. 追加写入 ~/.ssh/config（支持连接复用）",
+    t("member.acct_mssh_unix_2"),
     `Host ${info.alias}`,
     `  HostName ${info.host}`,
     `  Port ${info.port}`,
@@ -516,7 +528,7 @@ function manualSshSetupText(sshHost, os = "unix") {
     "  ControlPath ~/.ssh/cm-%r@%h:%p",
     "  ControlPersist 15m",
     "",
-    "# 3. 首次连通测试（看到 ok 即连通；若服务器换容器报 HostKey 变更，先执行清旧指纹）",
+    t("member.acct_mssh_unix_3"),
     `ssh ${info.alias} "echo ok"`,
     `# ssh-keygen -R "${info.hostKeySpec}"`,
   ].join("\n");
@@ -547,13 +559,28 @@ function guideBoardUrls(base, opts = {}) {
   const primary = lanUrl || pubUrl || curUrl;
   return {lanUrl, pubUrl, pubExact, primary, hasCa, dual: !!(lanUrl && pubUrl && lanUrl !== pubUrl)};
 }
-function guideAccessSummary(u, L) {
+function accGuideLang(ctx = "") {
+  if (ctx && ACC.guideLangCtx && ACC.guideLangCtx !== ctx) {
+    ACC.guideLang = null;
+    ACC.guideLangCtx = null;
+  }
+  if (ACC.guideLang === "zh-CN" || ACC.guideLang === "en") return ACC.guideLang;
+  return langResolved();
+}
+function guideLangSegHtml(lang, ctx = "") {
+  const zhLbl = I18N?.["zh-CN"]?.common?.lang_zh || "ZH";
+  const enLbl = I18N?.en?.common?.lang_en || "EN";
+  const cur = lang === "en" ? "en" : "zh-CN";
+  const btn = (code, label) => `<button type="button" role="radio" aria-checked="${cur === code}" class="${cur === code ? "on" : ""}" lang="${code}" data-acc="guide-lang" data-lang="${code}"${ctx ? ` data-ctx="${esc(ctx)}"` : ""}>${esc(label)}</button>`;
+  return `<div class="seg" style="margin-left:0" role="radiogroup" aria-label="${esc(t("onboard.guide_lang_aria", undefined, {lang: cur}))}">${btn("zh-CN", zhLbl)}${btn("en", enLbl)}</div>`;
+}
+function guideAccessSummary(u, L, opts) {
   if (!u) return {pools: [], hosts: [], rootPrefixes: []};
   const pools = (u.pools || []).map(pid => {
     const cleanId = String(pid).replace(/^pool:/, "");
     const p = L?.pools?.[cleanId] || (D.pool?.pools || []).find(x => x.id === cleanId || x.host_id === pid || x.host_id === `pool:${cleanId}`);
     const entry = p?.host_id || (cleanId === "pool" ? "pool" : `pool:${cleanId}`);
-    return p?.label && p.label !== entry ? `${p.label}（${entry}）` : entry;
+    return p?.label && p.label !== entry ? t("onboard.guide_res_pool_named", {label: p.label, entry}, opts) : entry;
   });
   const hosts = u.role === "admin" ? [] : [...new Set([...(u.hosts || []), ...(u.member_hosts || [])])];
   const rootPrefixes = Array.isArray(u.root_prefixes) ? u.root_prefixes.filter(x => x && x.prefix) : [];
@@ -562,65 +589,70 @@ function guideAccessSummary(u, L) {
 const setupLoginUrl = (baseUrl, name) => baseUrl ? `${baseUrl.replace(/\/+$/, "")}/login?setup&name=${encodeURIComponent(name)}` : "";
 // 管理员发给新成员的精简接入指引（~10–12 行，绝不含设置码与私钥；连服务器 SSH 与 AI 提示词收口至用户登录后看板按权限自动带出，#655、#822、#861、#1105）
 function setupGuideText(name, base, opts = {}) {
+  const gLang = opts?.lang === "en" || opts?.lang === "zh-CN" ? opts.lang : langResolved();
+  const gOpts = {lang: gLang};
+  const gt = (k, p) => t("onboard." + k, p, gOpts);
   const urls = guideBoardUrls(base, opts);
   const u = opts.user || null;
   const L = opts.listing || null;
-  const sum = guideAccessSummary(u, L);
-  const caBrowserNote = urls.hasCa ? "（首次打开若见自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
-  const pubPrefixNote = urls.pubExact ? "" : "（如管理员另告知公网路径前缀，请补在域名后）";
-  const pwaTip = target => `   - 手机看进度建议：在手机浏览器中把${target}保存为网页 App（iOS Safari 点「分享 → 添加到主屏幕」，Android 浏览器点菜单「添加到主屏幕 / 安装应用」），外出随时看实验进度。`;
+  const sum = guideAccessSummary(u, L, gOpts);
+  const caBrowserNote = urls.hasCa ? gt("guide_ca_browser_note") : "";
+  const pubPrefixNote = urls.pubExact ? "" : gt("guide_pub_prefix_note");
+  const pwaTip = target => gt("guide_pwa_tip", {target});
   const loginLines = [];
   if (urls.dual) {
-    loginLines.push(`   - 内网入口（日常使用）：${setupLoginUrl(urls.lanUrl, name)} — 日常在实验室操作看板、首次激活登录与接入均使用此入口${caBrowserNote}`);
-    loginLines.push(`   - 公网入口（仅实验室外手机看进度）：${setupLoginUrl(urls.pubUrl, name)} — 仅在实验室外用手机等设备查看实验进度时使用${pubPrefixNote}`);
-    loginLines.push(pwaTip("公网入口"));
+    loginLines.push(gt("guide_dual_lan", {url: setupLoginUrl(urls.lanUrl, name), note: caBrowserNote}));
+    loginLines.push(gt("guide_dual_pub", {url: setupLoginUrl(urls.pubUrl, name), note: pubPrefixNote}));
+    loginLines.push(pwaTip(gt("guide_pwa_target_pub")));
   } else if (urls.primary) {
     const isPubOnly = urls.primary === urls.pubUrl && !urls.lanUrl;
     const isLanOnly = urls.primary === urls.lanUrl && !urls.pubUrl;
     const needWarn = urls.hasCa && urls.primary.startsWith("https://") && urls.primary === urls.lanUrl;
     const needPubNote = !urls.pubExact && urls.primary === urls.pubUrl;
     if (isPubOnly) {
-      loginLines.push(`   - 打开 ${setupLoginUrl(urls.primary, name)}${needPubNote ? pubPrefixNote : ""}`);
-      loginLines.push(pwaTip("此入口"));
+      loginLines.push(gt("guide_open_url", {url: setupLoginUrl(urls.primary, name), note: needPubNote ? pubPrefixNote : ""}));
+      loginLines.push(pwaTip(gt("guide_pwa_target_this")));
     } else if (isLanOnly) {
-      loginLines.push(`   - 内网入口（日常使用）：${setupLoginUrl(urls.primary, name)} — 日常在实验室操作看板、首次激活登录与接入均使用此入口${needWarn ? caBrowserNote : ""}`);
+      loginLines.push(gt("guide_dual_lan", {url: setupLoginUrl(urls.primary, name), note: needWarn ? caBrowserNote : ""}));
     } else {
-      loginLines.push(`   - 打开 ${setupLoginUrl(urls.primary, name)}${needWarn ? caBrowserNote : needPubNote ? pubPrefixNote : ""}`);
+      loginLines.push(gt("guide_open_url", {url: setupLoginUrl(urls.primary, name), note: needWarn ? caBrowserNote : needPubNote ? pubPrefixNote : ""}));
     }
   } else {
-    loginLines.push(`   - 打开 看板网址/login?setup&name=${encodeURIComponent(name)}`);
+    loginLines.push(gt("guide_open_placeholder", {name: encodeURIComponent(name)}));
   }
 
   const lines = [
-    `labmon 账号接入指引（登录名：${name}）：`,
-    "1. 激活并登录看板（用管理员另发的一次性设置码在「用设置码激活」设个人口令；设置码不是登录口令，24 小时有效、用一次即作废）：",
+    gt("guide_header", {name}),
+    gt("guide_step1"),
     ...loginLines,
   ];
 
+  const listSep = gt("guide_list_sep"), semiSep = gt("guide_semi_sep"), childSuf = gt("ai_child_suffix");
   const resLines = [];
-  if (sum.pools.length) resLines.push(`   - 共有算力池：${sum.pools.join("、")}`);
-  if (sum.hosts.length) resLines.push(`   - 可用主机：${sum.hosts.join("、")}`);
+  if (sum.pools.length) resLines.push(gt("guide_res_pools", {items: sum.pools.join(listSep)}));
+  if (sum.hosts.length) resLines.push(gt("guide_res_hosts", {items: sum.hosts.join(listSep)}));
   if (sum.rootPrefixes.length) {
-    const rpTxt = sum.rootPrefixes.map(r => `${r.label || r.target} → ${r.prefix}${r.require_child ? "/<项目>/" : "/"}`).join("；");
-    resLines.push(`   - 目录围栏：${rpTxt}（项目代码与任务清单请放在此目录内）`);
+    const rpTxt = sum.rootPrefixes.map(r => `${r.label || r.target} → ${r.prefix}${r.require_child ? childSuf : "/"}`).join(semiSep);
+    resLines.push(gt("guide_res_root", {items: rpTxt}));
   }
   if (resLines.length) {
-    lines.push("已开通算力与目录围栏：", ...resLines);
+    lines.push(gt("guide_res_title"), ...resLines);
   }
 
   const needSsh = !!(u?.ssh_setup);
+  const never = onboardText("never", gOpts);
   if (needSsh) {
     lines.push(
-      "2. 登录后在首页或「我的 → 账号与安装」点「复制给 AI 开始上手」贴给 AI 助手，它会顺带帮你装好 labmon、配置连服务器的 SSH 并接入项目（不用 AI 也可在该页手动安装与配 SSH）。",
-      `3. 安全提醒：${ONBOARD.never}请将管理员私下发的固定 SSH 私钥文件存到本机，给 AI 上手时仅告知文件路径，绝不粘贴私钥内容。`,
+      gt("guide_step2_ssh"),
+      gt("guide_step3_ssh", {never}),
     );
   } else {
     lines.push(
-      "2. 登录后在首页或「我的 → 账号与安装」点「复制给 AI 开始上手」贴给 AI 助手，它会帮你装好 labmon 并接入项目（不用 AI 也可在该页手动安装）。",
-      `3. 安全提醒：${ONBOARD.never}`,
+      gt("guide_step2_no_ssh"),
+      gt("guide_step3_no_ssh", {never}),
     );
   }
-  lines.push(`4. ${ONBOARD.projectRule}不要每个实验单独建项目。`);
+  lines.push(gt("guide_step4", {rule: onboardText("projectRule", gOpts)}));
   return lines.join("\n");
 }
 function tokAdminOptSync(scope) {
@@ -638,61 +670,68 @@ function accShow(k, where, name) {
   const S = ACC.show;
   if (S?.k !== k || (where && S.where !== where) || (name && S.name !== name)) return "";
   const tok = k === "tok";
-  let guideBtn = "";
+  let guideBtn = "", guidePanel = "";
   let needSsh = false;
   if (!tok) {
     const L = ACC.users;
     const u = L?.users?.find(x => x.name === S.name) || {name: S.name, fleet_person: S.subject || null, ssh_setup: !!S.ssh_setup};
     needSsh = !!u.ssh_setup;
-    const guide = setupGuideText(S.name, undefined, {user: u, listing: L, board: L?.board});
-    guideBtn = `<button class="btn mini-btn" data-copy="${esc(guide)}">复制接入指引</button>`;
+    const gCtx = "user:" + S.name;
+    const gLang = accGuideLang(gCtx);
+    const gOpts = {lang: gLang};
+    const guide = setupGuideText(S.name, undefined, {user: u, listing: L, board: L?.board, lang: gLang});
+    guideBtn = `<button class="btn mini-btn" data-copy="${esc(guide)}">${esc(t("onboard.copy_guide", undefined, gOpts))}</button>`;
+    guidePanel = `<div class="guide-lang-bar" style="margin-top:6px"><div class="row wrap" style="align-items:center;gap:8px;margin-bottom:4px"><span class="sm mut">${esc(t("onboard.guide_lang_label"))}</span>${guideLangSegHtml(gLang, gCtx)}</div><details class="dfold guide-preview"><summary class="sm mut">${esc(t("onboard.guide_preview_summary", undefined, gOpts))}</summary><pre class="account-ai-pre">${esc(guide)}</pre></details></div>`;
   }
-  const tokExp = S.until ? `；${tsNear(S.until)} 过期` : Array.isArray(S.scopes) && S.scopes.includes("admin") ? "；长期有效（无限期，可随时吊销）" : "";
-  return `<div class="secret" role="status"><div class="row wrap"><b>${tok ? `令牌「${esc(S.name)}」` : `${esc(S.name)} 的设置码`}</b><span class="sp"></span>
-      <button class="btn mini-btn" data-copy="${esc(S.v)}">复制${tok ? "" : "设置码"}</button>${guideBtn}<button class="btn mini-btn" data-acc="showx">知道了</button></div>
+  const tokExp = S.until ? t("member.acct_tok_exp", {when: tsNear(S.until)}) : Array.isArray(S.scopes) && S.scopes.includes("admin") ? t("member.acct_tok_perm") : "";
+  const tokHeader = `<code>Authorization: Bearer &lt;${esc(t("member.acct_tok_header_ph"))}&gt;</code>`;
+  const note = tok
+    ? t("member.acct_show_tok_note", {header: tokHeader, exp: esc(tokExp)})
+    : t("member.acct_show_code_note") + (needSsh ? t("member.acct_show_code_ssh_note") : "");
+  return `<div class="secret" role="status"><div class="row wrap"><b>${esc(tok ? t("member.acct_show_tok_title", {name: S.name}) : t("member.acct_show_code_title", {name: S.name}))}</b><span class="sp"></span>
+      <button class="btn mini-btn" data-copy="${esc(S.v)}">${esc(t(tok ? "member.acct_copy_tok" : "member.acct_copy_code"))}</button>${guideBtn}<button class="btn mini-btn" data-acc="showx">${esc(t("member.acct_got_it"))}</button></div>
     <code class="v">${esc(S.v)}</code>
-    <div class="sm mut">${tok ? `只显示这一次，关掉或离开这页就看不到了（看板只存哈希）。脚本里带请求头 <code>Authorization: Bearer &lt;令牌&gt;</code>${tokExp}。`
-      : `一次性激活码（<b>不是登录口令</b>），24 小时内有效、用一次就作废，只显示这一次。把设置码和「复制接入指引」分开交给这人，提醒先在登录页「用设置码激活」设个人口令（接入指引不含设置码与私钥）。${needSsh ? "<b>记得私下把固定 SSH 私钥文件发给这人。</b>" : ""}`}</div></div>`;
+    <div class="sm mut">${note}</div></div>${guidePanel}`;
 }
 const accGo = (act, n, text, danger = false) => `<button class="btn pri${danger ? " dz" : ""}" data-acc="${act}" data-n="${esc(n)}" ${ACC.busy ? "disabled" : ""}>${text}</button>`;
 const accScopes = (ss, info) => ss.map(s => `<span class="chip" ${tip(info?.[s]?.[1] || "")}>${esc(info?.[s]?.[0] || s)}</span>`).join(" ");
-const clientLabels = {outdated: "可更新", below_minimum: "低于最低版本", unknown: "版本待确认", inactive: "超过 30 天未报告"};
+const clientLabel = status => ({outdated: t("member.acct_cli_outdated"), below_minimum: t("member.acct_cli_below_min"), unknown: t("member.acct_cli_unknown"), inactive: t("member.acct_cli_inactive")})[status];
 function accClient(x) {
   if (!x.client_commit) return "";
   const status = x.client_status;
-  const label = clientLabels[status];
+  const label = clientLabel(status);
   const action = status === "outdated" || status === "below_minimum";
   const short = x.client_commit.slice(0, 7);
   if (!action && !label) {
-    return `<div class="sm mut"><span ${tip(`客户端版本 ${short}`)}>客户端</span> · ${tsNear(x.client_seen)}</div>`;
+    return `<div class="sm mut"><span ${tip(t("member.acct_cli_ver_tip", {ver: short}))}>${esc(t("member.acct_cli_label"))}</span> · ${tsNear(x.client_seen)}</div>`;
   }
-  return `<div class="sm mut"><span ${tip(`客户端版本 ${short}`)}>客户端</span>${action ? ` <code>${esc(short)}</code>` : ""} · ${tsNear(x.client_seen)}
-    ${label ? `<span class="badge ${status === "below_minimum" ? "b-bad" : action ? "b-warn" : "b-mute"}">${label}</span>` : ""}
-    ${action ? "运行 <code>labmon update</code>" : ""}</div>`;
+  return `<div class="sm mut"><span ${tip(t("member.acct_cli_ver_tip", {ver: short}))}>${esc(t("member.acct_cli_label"))}</span>${action ? ` <code>${esc(short)}</code>` : ""} · ${tsNear(x.client_seen)}
+    ${label ? `<span class="badge ${status === "below_minimum" ? "b-bad" : action ? "b-warn" : "b-mute"}">${esc(label)}</span>` : ""}
+    ${action ? `${esc(t("member.acct_cli_run_update"))}<code>labmon update</code>` : ""}</div>`;
 }
 // 一行会话或令牌（「我的账号」两张卡、「账号」里展开的明细共用）：x 是会话（有 ua）或令牌（有 scopes）
 function accItem(x, info, owner = "") {
   const tok = !!x.scopes;
   const permAdmin = tok && x.scopes.includes("admin") && x.until == null;
-  const name = tok ? `<b>${esc(x.name)}</b> ${accScopes(x.scopes, info)}${permAdmin ? ` <span class="badge b-warn" ${tip("长期有效的管理员令牌，可随时吊销")}>长期有效</span>` : ""}` : `<b ${tip(x.ua || "")}>${esc(uaName(x.ua))}</b>${x.this ? ` <span class="badge b-ok">这个浏览器</span>` : ""}`;
-  const recent = x.seen ? `最后用 ${tsNear(x.seen)}` : "还没用过";
-  const when = [tok ? recent : "", tok ? `${tsNear(x.t)} 创建` : `${esc(x.entry_name || "")} · ${tsNear(x.t)} 登录`,
-    x.until ? `${tsNear(x.until)} ${tok ? "过期" : "到期"}` : tok ? (permAdmin ? "长期有效（无限期）" : "不过期") : ""].filter(Boolean).join(" · ");
+  const name = tok ? `<b>${esc(x.name)}</b> ${accScopes(x.scopes, info)}${permAdmin ? ` <span class="badge b-warn" ${tip(t("member.acct_perm_admin_tip"))}>${esc(t("member.acct_perm_badge"))}</span>` : ""}` : `<b ${tip(x.ua || "")}>${esc(uaName(x.ua))}</b>${x.this ? ` <span class="badge b-ok">${esc(t("member.acct_this_browser"))}</span>` : ""}`;
+  const recent = x.seen ? t("member.acct_last_used", {when: tsNear(x.seen)}) : t("member.acct_never_used");
+  const when = [tok ? recent : "", tok ? t("member.acct_created_at", {when: tsNear(x.t)}) : t("member.acct_signed_in_at", {entry: esc(entryDisplayName(x.entry, x.entry_name || "")), when: tsNear(x.t)}),
+    x.until ? t(tok ? "member.acct_expires_tok" : "member.acct_expires_sess", {when: tsNear(x.until)}) : tok ? t(permAdmin ? "member.acct_perm_long" : "member.acct_no_expiry") : ""].filter(Boolean).join(" · ");
   const attr = `data-id="${esc(x.id)}"${owner ? ` data-n="${esc(owner)}"` : ""}`;
   const btn = x.this && !owner ? "" : popConfirm(
-    `<button class="btn mini-btn" data-acc="${owner ? "urv1" : "rv"}" ${attr}>吊销${tok ? "令牌" : "会话"}</button>`,
+    `<button class="btn mini-btn" data-acc="${owner ? "urv1" : "rv"}" ${attr}>${esc(t(tok ? "member.acct_revoke_tok" : "member.acct_revoke_sess"))}</button>`,
     popIs("acc-revoke", x.id) && POP.name === (owner || undefined),
-    `<b>吊销这个${tok ? "令牌" : "会话"}？</b><div class="rn-note">${tok ? "使用此令牌的脚本和命令行将无法继续访问看板。" : "这个浏览器下次请求时需要重新登录。"}</div>${accLine("pop")}`,
-    `<button class="btn pri dz" data-acc="revokego" ${attr} data-where="${owner ? "list" : tok ? "tok" : "session"}" ${ACC.busy ? "disabled" : ""}>确认吊销</button>`);
+    `<b>${esc(t(tok ? "member.acct_revoke_tok_title" : "member.acct_revoke_sess_title"))}</b><div class="rn-note">${esc(t(tok ? "member.acct_revoke_tok_note" : "member.acct_revoke_sess_note"))}</div>${accLine("pop")}`,
+    `<button class="btn pri dz" data-acc="revokego" ${attr} data-where="${owner ? "list" : tok ? "tok" : "session"}" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_confirm_revoke"))}</button>`);
   return `<div class="urow sm-row"><div class="u">${icon(tok ? "lock" : "user")}<div class="t">${name}${tok ? "" : ` <span class="sm mut">${recent}</span>`}<div class="sm mut">${when}</div>${tok ? accClient(x) : ""}</div></div>
     ${btn ? `<div class="acts">${btn}</div>` : ""}</div>`;
 }
-const SESS_DAYS = [[1, "一"], [2, "二"], [3, "三"], [4, "四"], [5, "五"], [6, "六"], [7, "日"]];
-const SESS_DAY_KIND = {holiday: "中国法定节假日", workday_makeup: "调休补班日", weekday: "工作日", weekend: "周末"};
+const sessDays = () => [[1, t("member.acct_day_1")], [2, t("member.acct_day_2")], [3, t("member.acct_day_3")], [4, t("member.acct_day_4")], [5, t("member.acct_day_5")], [6, t("member.acct_day_6")], [7, t("member.acct_day_7")]];
+const sessDayKind = k => ({holiday: t("member.acct_dk_holiday"), workday_makeup: t("member.acct_dk_makeup"), weekday: t("member.acct_dk_weekday"), weekend: t("member.acct_dk_weekend")})[k] || k;
+const sessPresetLabel = k => t(`member.acct_sp_${k}_label`);
+const sessPresetDesc = k => t(`member.acct_sp_${k}_desc`);
 const SESS_PRESETS = {
   offwork: {
-    label: "非工作时间（推荐）",
-    desc: "工作日 18:30–次日 09:00（含早间 00:00–09:00）+ 周末全天 + 中国法定节假日，补班日按工作日计",
     cn_holidays: true,
     windows: [
       {days: [1, 2, 3, 4, 5], start: "00:00", end: "09:00"},
@@ -701,21 +740,14 @@ const SESS_PRESETS = {
     ],
   },
   weekend: {
-    label: "仅周末与节假日",
-    desc: "仅周六日全天与中国法定节假日允许推送，调休补班日不推送",
     cn_holidays: true,
     windows: [{days: [6, 7], start: "00:00", end: "24:00"}],
   },
   always: {
-    label: "全天候",
-    desc: "每天 24 小时均允许（仍受项目白名单与冷却/24 小时上限约束）",
     cn_holidays: true,
     windows: [{days: [1, 2, 3, 4, 5, 6, 7], start: "00:00", end: "24:00"}],
   },
-  custom: {
-    label: "自定义",
-    desc: "自由组合星期与起止时段（结束早于开始即跨午夜，次日凌晨按前一天日类型判定）",
-  },
+  custom: {},
 };
 const SESS_MAX_WIN = 8;
 const ME_PUSH_POLL_MS = 60000, ME_ONBOARD_POLL_MS = 30000;
@@ -772,14 +804,14 @@ function sessPayload(d) {
   return {projects, tz: d.tz || "Asia/Shanghai", cn_holidays: !!d.cn_holidays, windows: cloneWins(d.windows)};
 }
 function sessValidate(d) {
-  if (d.mode === "pick" && !d.projects.size) return "选择「指定项目」时请至少勾选一个项目，或切回「关闭」";
+  if (d.mode === "pick" && !d.projects.size) return t("member.acct_sess_err_pick");
   if (d.mode !== "off") {
-    if (!d.windows.length && !d.cn_holidays) return "请至少添加一条允许时段，或开启「跟随中国法定节假日与调休」";
+    if (!d.windows.length && !d.cn_holidays) return t("member.acct_sess_err_empty");
     for (let i = 0; i < d.windows.length; i++) {
       const w = d.windows[i];
-      if (!w.days.length) return `第 ${i + 1} 条时段请至少选一天`;
-      if (!/^\d{2}:\d{2}$/.test(w.start) || !/^\d{2}:\d{2}$/.test(w.end)) return `第 ${i + 1} 条时段的时间格式不对`;
-      if (w.start === w.end) return `第 ${i + 1} 条时段的起止时间不能相同（全天请勾选「全天」）`;
+      if (!w.days.length) return t("member.acct_sess_err_days", {i: i + 1});
+      if (!/^\d{2}:\d{2}$/.test(w.start) || !/^\d{2}:\d{2}$/.test(w.end)) return t("member.acct_sess_err_fmt", {i: i + 1});
+      if (w.start === w.end) return t("member.acct_sess_err_same", {i: i + 1});
     }
   }
   return null;
@@ -831,7 +863,7 @@ function sessAct(act, ds = {}) {
     return render(false);
   }
   if (act === "quick-all") {
-    if (!(M.push || {}).set) { ACC.err = {k: "sess", m: "请先在上方配置个人推送通道"}; return render(false); }
+    if (!(M.push || {}).set) { ACC.err = {k: "sess", m: t("member.acct_sess_need_push")}; return render(false); }
     const pk = ds.preset === "always" ? "always" : "offwork";
     const pr = SESS_PRESETS[pk];
     d.mode = "all";
@@ -842,7 +874,7 @@ function sessAct(act, ds = {}) {
     return accPost("push", {session: sessPayload(d)}, "sess", "me", j => { syncMyPush(j.push); ACC.sess = null; });
   }
   if (act === "save") {
-    if (!(M.push || {}).set) { ACC.err = {k: "sess", m: "请先在上方配置个人推送通道"}; return render(false); }
+    if (!(M.push || {}).set) { ACC.err = {k: "sess", m: t("member.acct_sess_need_push")}; return render(false); }
     const err = sessValidate(d);
     if (err) { ACC.err = {k: "sess", m: err}; return render(false); }
     return accPost("push", {session: sessPayload(d)}, "sess", "me", j => { syncMyPush(j.push); ACC.sess = null; });
@@ -851,9 +883,9 @@ function sessAct(act, ds = {}) {
 function sessWinNote(w) {
   const allDay = w.start === "00:00" && w.end === "24:00";
   if (allDay) return "";
-  if (w.end === "24:00" || (w.end === "00:00" && w.start !== "00:00")) return '<span class="sm mut">至当日午夜 24:00</span>';
-  if (w.start > w.end) return `<span class="badge b-warn">跨午夜至次日 ${esc(w.end)}（按前一天日类型）</span>`;
-  if (w.start === w.end) return '<span class="badge b-bad">起止时间不能相同</span>';
+  if (w.end === "24:00" || (w.end === "00:00" && w.start !== "00:00")) return `<span class="sm mut">${esc(t("member.acct_win_midnight"))}</span>`;
+  if (w.start > w.end) return `<span class="badge b-warn">${esc(t("member.acct_win_cross", {end: w.end}))}</span>`;
+  if (w.start === w.end) return `<span class="badge b-bad">${esc(t("member.acct_win_same"))}</span>`;
   return "";
 }
 function sessInput(el, how = "change") {
@@ -891,7 +923,7 @@ function sessInput(el, how = "change") {
 function sessionPushSec(M) {
   const P = M.push || {};
   if (!P.set) {
-    return dSec("实验会话主动推送", `<p class="sm mut">配置上方推送通道后，可在此设置实验会话主动推送时段。</p>${accLine("sess")}`, helpTip("acc_sess_push"));
+    return dSec(t("member.acct_sess_title"), `<p class="sm mut">${esc(t("member.acct_sess_unset"))}</p>${accLine("sess")}`, helpTip("acc_sess_push"));
   }
   const st = P.session_status || {}, hs = st.holiday_status || {};
   const d = sessEnsure(M), preset = sessPresetOf(d), dis = ACC.busy ? "disabled" : "";
@@ -901,64 +933,64 @@ function sessionPushSec(M) {
   const qLimit = Number.isFinite(Number(q.limit)) && Number(q.limit) > 0 ? Number(q.limit) : (M.admin ? 100 : 30);
   const qUsed = Number.isFinite(Number(q.used)) && Number(q.used) >= 0 ? Number(q.used) : 0;
   const qCls = qUsed >= qLimit ? "b-bad" : qUsed >= Math.ceil(qLimit * 0.8) ? "b-warn" : "b-mute";
-  const statusBar = `<div class="sess-bar"><span class="badge ${st.allowed ? "b-ok" : st.code === "muted" ? "b-warn" : "b-mute"}">${st.allowed ? "当前允许推送" : "当前拦截"}</span>
-        <span>${esc(st.reason || "默认关闭")}</span>
-        ${st.day_kind ? `<span class="badge b-mute">${esc(SESS_DAY_KIND[st.day_kind] || st.day_kind)}</span>` : ""}
-        <span class="badge ${qCls}">24 小时已用 ${qUsed} / ${qLimit} 条</span></div>`;
+  const statusBar = `<div class="sess-bar"><span class="badge ${st.allowed ? "b-ok" : st.code === "muted" ? "b-warn" : "b-mute"}">${esc(t(st.allowed ? "member.acct_sess_allowed" : "member.acct_sess_blocked"))}</span>
+        <span>${esc(st.reason || t("member.acct_sess_default_off"))}</span>
+        ${st.day_kind ? `<span class="badge b-mute">${esc(sessDayKind(st.day_kind))}</span>` : ""}
+        <span class="badge ${qCls}">${esc(t("member.acct_sess_quota", {used: qUsed, limit: qLimit}))}</span></div>`;
   const holWarn = hs.warning && d.cn_holidays ? `<div class="sess-warn">${esc(hs.warning)}</div>` : "";
-  const modeBtns = [["off", "关闭"], ["all", "全部本人项目"], ["pick", "指定项目"]].map(([k, label]) =>
-    `<button type="button" role="radio" aria-checked="${d.mode === k}" class="${d.mode === k ? "on" : ""}" data-sess="mode" data-val="${k}" ${dis}>${label}</button>`).join("");
+  const modeBtns = [["off", t("member.acct_sess_mode_off")], ["all", t("member.acct_sess_mode_all")], ["pick", t("member.acct_sess_mode_pick")]].map(([k, label]) =>
+    `<button type="button" role="radio" aria-checked="${d.mode === k}" class="${d.mode === k ? "on" : ""}" data-sess="mode" data-val="${k}" ${dis}>${esc(label)}</button>`).join("");
   const projPick = d.mode === "pick" ? `<div class="rg-tos sess-projs">${candProjs.length ? candProjs.map(pid =>
     `<label class="rg-to"><input type="checkbox" data-sessproj="${esc(pid)}"${d.projects.has(pid) ? " checked" : ""} ${dis}><span><b>${esc(pid)}</b>${D.projects?.find(p => p.id === pid)?.title ? ` <span class="sm mut">${esc(D.projects.find(p => p.id === pid).title)}</span>` : ""}</span></label>`).join("")
-    : `<div class="sm mut">当前没有可勾选的项目（请先接入并登记项目）。</div>`}</div>` : "";
+    : `<div class="sm mut">${esc(t("member.acct_sess_no_projs"))}</div>`}</div>` : "";
   const presetBtns = ["offwork", "weekend", "always", "custom"].map(k =>
-    `<button type="button" role="radio" aria-checked="${preset === k}" class="${preset === k ? "on" : ""}" data-sess="preset" data-val="${k}" ${dis}>${esc(SESS_PRESETS[k].label)}</button>`).join("");
+    `<button type="button" role="radio" aria-checked="${preset === k}" class="${preset === k ? "on" : ""}" data-sess="preset" data-val="${k}" ${dis}>${esc(sessPresetLabel(k))}</button>`).join("");
   const winRows = d.windows.map((w, i) => {
     const allDay = w.start === "00:00" && w.end === "24:00";
-    const daysHtml = SESS_DAYS.map(([n, lb]) =>
-      `<button type="button" class="sess-day${w.days.includes(n) ? " on" : ""}" aria-pressed="${w.days.includes(n)}" data-sess="day" data-idx="${i}" data-day="${n}" ${dis}>${lb}</button>`).join("");
+    const daysHtml = sessDays().map(([n, lb]) =>
+      `<button type="button" class="sess-day${w.days.includes(n) ? " on" : ""}" aria-pressed="${w.days.includes(n)}" data-sess="day" data-idx="${i}" data-day="${n}" ${dis}>${esc(lb)}</button>`).join("");
     return `<div class="sess-win">
-      <div class="sess-days" role="group" aria-label="第 ${i + 1} 条时段星期">${daysHtml}</div>
+      <div class="sess-days" role="group" aria-label="${esc(t("member.acct_sess_day_aria", {i: i + 1}))}">${daysHtml}</div>
       <div class="sess-times">
-        <label class="sess-all sm"><input type="checkbox" data-sessall="${i}"${allDay ? " checked" : ""} ${dis}> 全天</label>
+        <label class="sess-all sm"><input type="checkbox" data-sessall="${i}"${allDay ? " checked" : ""} ${dis}> ${esc(t("member.acct_sess_all_day"))}</label>
         ${allDay ? `<span class="sm mut">00:00 – 24:00</span>`
-          : `<input type="time" class="ain sess-tin" aria-label="第 ${i + 1} 条开始时间" data-sesstime="${i}:start" value="${esc(w.start)}" ${dis}><span class="sm mut">至</span><input type="time" class="ain sess-tin" aria-label="第 ${i + 1} 条结束时间" data-sesstime="${i}:end" value="${esc(w.end === "24:00" ? "00:00" : w.end)}" ${dis}>`}
+          : `<input type="time" class="ain sess-tin" aria-label="${esc(t("member.acct_sess_start_aria", {i: i + 1}))}" data-sesstime="${i}:start" value="${esc(w.start)}" ${dis}><span class="sm mut">${esc(t("member.acct_sess_to"))}</span><input type="time" class="ain sess-tin" aria-label="${esc(t("member.acct_sess_end_aria", {i: i + 1}))}" data-sesstime="${i}:end" value="${esc(w.end === "24:00" ? "00:00" : w.end)}" ${dis}>`}
         <span class="sess-note">${sessWinNote(w)}</span>
         <span class="sp"></span>
-        <button type="button" class="btn mini-btn" data-sess="rm-win" data-idx="${i}" ${dis}>删除</button>
+        <button type="button" class="btn mini-btn" data-sess="rm-win" data-idx="${i}" ${dis}>${esc(t("member.acct_delete"))}</button>
       </div></div>`;
   }).join("");
-  const yearsNote = hs.years?.length ? `已内置 ${hs.years.join("、")} 年中国法定节假日数据。` : "已内置中国法定节假日数据。";
-  const winsDetail = `<div class="field"><span>自定义时段（最多 ${SESS_MAX_WIN} 条，时区 ${esc(d.tz)}）</span>
-        <div class="sess-wins">${winRows || '<div class="sm mut">当前无自定义时段（仅法定节假日允许时可留空）。</div>'}</div>
+  const yearsNote = hs.years?.length ? t("member.acct_sess_years_known", {years: hs.years.join(t("member.acct_sep_enum"))}) : t("member.acct_sess_years_def");
+  const winsDetail = `<div class="field"><span>${esc(t("member.acct_sess_custom_hd", {max: SESS_MAX_WIN, tz: d.tz}))}</span>
+        <div class="sess-wins">${winRows || `<div class="sm mut">${esc(t("member.acct_sess_custom_empty"))}</div>`}</div>
         <div class="row wrap" style="gap:8px;align-items:center;margin-top:4px">
-          <button type="button" class="btn mini-btn" data-sess="add-win" ${d.windows.length >= SESS_MAX_WIN || ACC.busy ? "disabled" : ""}>+ 添加时段</button>
-          <span class="sm mut">${d.windows.length} / ${SESS_MAX_WIN} 条</span>
+          <button type="button" class="btn mini-btn" data-sess="add-win" ${d.windows.length >= SESS_MAX_WIN || ACC.busy ? "disabled" : ""}>${esc(t("member.acct_sess_add_win"))}</button>
+          <span class="sm mut">${esc(t("member.acct_sess_win_cnt", {n: d.windows.length, max: SESS_MAX_WIN}))}</span>
         </div></div>
-      <label class="rg-to sess-hol"><input type="checkbox" data-sesshol${d.cn_holidays ? " checked" : ""} ${dis}><span><b>跟随中国法定节假日与调休</b><div class="sm mut">法定节假日全天允许推送，调休补班日按工作日规则计算。${esc(yearsNote)}</div></span></label>`;
+      <label class="rg-to sess-hol"><input type="checkbox" data-sesshol${d.cn_holidays ? " checked" : ""} ${dis}><span><b>${esc(t("member.acct_sess_hol_title"))}</b><div class="sm mut">${esc(t("member.acct_sess_hol_desc", {years: yearsNote}))}</div></span></label>`;
   const winFoldOpen = preset === "custom" || !!ACC.sessWinOpen || ACC.err?.k === "sess";
   const winSection = preset === "custom"
     ? winsDetail
     : `<details class="dfold sess-fold" data-sessfold${winFoldOpen ? " open" : ""}>
-        <summary><span class="sm">查看 / 微调具体时段</span><span class="sm mut">（${d.windows.length} 条规则 · 时区 ${esc(d.tz)}；修改任意项自动切换为自定义）</span></summary>
+        <summary><span class="sm">${esc(t("member.acct_sess_fold_sum"))}</span><span class="sm mut">${esc(t("member.acct_sess_fold_meta", {n: d.windows.length, tz: d.tz}))}</span></summary>
         <div class="sess-fold-body">${winsDetail}</div>
       </details>`;
   const schedArea = d.mode === "off" ? "" : `<div class="sess-block">
-      <div class="field"><span>推送时段预设</span><div class="seg form-seg sess-seg" role="radiogroup" aria-label="推送时段预设">${presetBtns}</div>
-        <div class="sm mut sess-preset-sum">${esc(SESS_PRESETS[preset].desc)}${preset !== "custom" ? `（时区 ${esc(d.tz)}）` : ""}</div></div>
+      <div class="field"><span>${esc(t("member.acct_sess_preset_lbl"))}</span><div class="seg form-seg sess-seg" role="radiogroup" aria-label="${esc(t("member.acct_sess_preset_lbl"))}">${presetBtns}</div>
+        <div class="sm mut sess-preset-sum">${esc(sessPresetDesc(preset))}${preset !== "custom" ? esc(t("member.acct_sess_preset_tz", {tz: d.tz})) : ""}</div></div>
       ${winSection}
     </div>`;
   const saveDis = !P.set || ACC.busy ? "disabled" : "";
-  return dSec("实验会话主动推送", `${statusBar}${holWarn}
+  return dSec(t("member.acct_sess_title"), `${statusBar}${holWarn}
     <div class="aform sess-form">
-      <div class="field"><span>允许推送的项目</span><div class="seg form-seg" role="radiogroup" aria-label="允许推送的项目">${modeBtns}</div>
-        <div class="sm mut">仅作用于实验会话主动发起的推送，不影响主机掉线、租期等系统运维告警；每项目 10 分钟冷却 1 条，24 小时上限 ${M.admin ? "100" : "30"} 条。</div>
+      <div class="field"><span>${esc(t("member.acct_sess_projs_lbl"))}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_sess_projs_lbl"))}">${modeBtns}</div>
+        <div class="sm mut">${esc(t("member.acct_sess_projs_desc", {limit: M.admin ? "100" : "30"}))}</div>
         ${projPick}</div>
       ${schedArea}
       <div class="row wrap" style="gap:8px;align-items:center">
-        <button type="button" class="btn pri" data-sess="save" ${saveDis}>${ACC.busy ? "保存中…" : "保存规则"}</button>
-        ${dirty ? '<span class="sm mut">有未保存修改</span>' : ""}
-        <span class="sm mut">只更新此卡片规则，不改动上方推送密钥；上方「测试推送」不受时段限制。</span>
+        <button type="button" class="btn pri" data-sess="save" ${saveDis}>${esc(t(ACC.busy ? "member.acct_saving" : "member.acct_sess_save"))}</button>
+        ${dirty ? `<span class="sm mut">${esc(t("member.acct_sess_dirty"))}</span>` : ""}
+        <span class="sm mut">${esc(t("member.acct_sess_foot"))}</span>
       </div>
     </div>${accLine("sess")}`, helpTip("acc_sess_push"));
 }
@@ -976,10 +1008,10 @@ function pushBarkUrlHint(val, server) {
   const srv = String(server || PUSH_DEF_SERVERS.bark).replace(/\/+$/, "");
   if (/^https?:\/\//i.test(s)) {
     const low = s.toLowerCase(), pref = srv.toLowerCase() + "/";
-    if (low.startsWith(pref)) return "检测到完整 Bark 链接：保存时将自动提取设备 key";
-    return `注意：链接域名与当前生效地址（${srv}）不一致，保存将被拦截，请只填域名后的设备 key`;
+    if (low.startsWith(pref)) return t("member.acct_bark_url_ok");
+    return t("member.acct_bark_url_mismatch", {srv});
   }
-  if (/[\s/?#]/.test(s)) return "注意：设备 key 不能含 /、?、# 或空白，请只填域名后的随机字符段";
+  if (/[\s/?#]/.test(s)) return t("member.acct_bark_key_bad");
   return "";
 }
 function pushDraftInput(el) {
@@ -1010,68 +1042,68 @@ function pushSec(M) {
   const clearOn = !!(sameSet && hasSecret && dr.clear);
   const curSrv = (sameSet && P.server) ? P.server : PUSH_DEF_SERVERS[kind];
   const customSrvNote = sameSet && P.server && P.server !== PUSH_DEF_SERVERS[kind]
-    ? `<div class="sm mut">当前自建地址 <code>${esc(P.server)}</code> 将自动保留。</div>` : "";
-  const b = (act, title) => `<button class="btn" data-acc="${act}" ${ACC.busy ? "disabled" : ""}>${title}</button>`;
+    ? `<div class="sm mut">${t("member.acct_push_custom_srv", {srv: `<code>${esc(P.server)}</code>`})}</div>` : "";
+  const b = (act, title) => `<button class="btn" data-acc="${act}" ${ACC.busy ? "disabled" : ""}>${esc(title)}</button>`;
   const guideSteps = bark
     ? `<ol class="push-guide-ol">
-        <li>在 iPhone App Store 下载 Bark App 并打开，允许通知权限；</li>
-        <li>首页会显示类似 <code>https://api.day.app/AbCdEf123456/...</code> 的地址，<b>只复制域名后那一段随机字符（如 <code>AbCdEf123456</code>）</b>填到下方「推送密钥」（若误贴同服完整链接，保存时会自动提取设备 key）；</li>
-        <li>下方「加密密钥」<b>一般直接留空即可</b>；如需端到端加密，在 Bark 顶部「推送加密」开启后把 16 / 24 / 32 位密钥贴过来。</li>
+        <li>${t("member.acct_bark_step_1")}</li>
+        <li>${t("member.acct_bark_step_2")}</li>
+        <li>${t("member.acct_bark_step_3")}</li>
       </ol>`
     : `<ol class="push-guide-ol">
-        <li>安卓 / 多端安装 <b>ntfy App</b>，点右下角 <code>+</code> 订阅一个<b>不易被猜到的随机主题名</b>（如 <code>labmon-alice-9x4k</code>）；</li>
-        <li>把<b>完全相同的主题名</b>填到下方「主题」框；</li>
-        <li>使用官方公开服（<code>ntfy.sh</code>）时，「访问令牌」<b>留空即可</b>（仅自建鉴权服才需要填）。</li>
+        <li>${t("member.acct_ntfy_step_1")}</li>
+        <li>${t("member.acct_ntfy_step_2")}</li>
+        <li>${t("member.acct_ntfy_step_3")}</li>
       </ol>`;
   const guide = `<div class="push-guide" data-push-guide="${bark ? "bark" : "ntfy"}">
-    <div class="push-guide-hd"><b>${bark ? "Bark 拿值步骤（iOS）" : "ntfy 拿值步骤（安卓 / 多端）"}</b>
-      <a class="push-guide-more" href="${esc(DH.help("faq"))}" data-help-go="faq" data-help-deep="push">查看图文配置步骤 →</a></div>
+    <div class="push-guide-hd"><b>${esc(t(bark ? "member.acct_bark_guide_hd" : "member.acct_ntfy_guide_hd"))}</b>
+      <a class="push-guide-more" href="${esc(DH.help("faq"))}" data-help-go="faq" data-help-deep="push">${esc(t("member.acct_push_guide_more"))}</a></div>
     ${guideSteps}
   </div>`;
-  const keyPh = sameSet ? "已保存，留空保持不变" : bark ? "只填域名后那段 key，如 AbCdEf123456" : "填入与 App 相同的随机主题名，如 labmon-alice-9x4k";
-  const secPh = clearOn ? "已勾选清除，保存后将移除" : sameSet ? (hasSecret ? "已保存，留空保持不变" : "未设置，留空即可") : bark ? "日常可留空；开启加密时填 16 / 24 / 32 位密钥" : "公开服 ntfy.sh 留空即可；自建鉴权服选填";
+  const keyPh = sameSet ? t("member.acct_push_key_ph_saved") : t(bark ? "member.acct_push_key_ph_bark" : "member.acct_push_key_ph_ntfy");
+  const secPh = clearOn ? t("member.acct_push_sec_ph_clear") : sameSet ? t(hasSecret ? "member.acct_push_key_ph_saved" : "member.acct_push_sec_ph_unset") : t(bark ? "member.acct_push_sec_ph_bark" : "member.acct_push_sec_ph_ntfy");
   const clearBox = sameSet && hasSecret
-    ? `<label class="pop-ck"><input type="checkbox" data-pushclear${clearOn ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><span>${bark ? "清除已保存的加密密钥（改为明文推送）" : "清除已保存的访问令牌"}</span></label>` : "";
+    ? `<label class="pop-ck"><input type="checkbox" data-pushclear${clearOn ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><span>${esc(t(bark ? "member.acct_push_clear_bark" : "member.acct_push_clear_ntfy"))}</span></label>` : "";
   const urlHint = bark ? pushBarkUrlHint(dr.key, curSrv) : "";
-  const edit = popConfirm(b("push", P.set ? "更换推送配置" : "设置推送"), open, open ? `<div class="aform acc-pop-form push-pop-form">
-    <div class="field"><span>推送方式</span><div class="seg form-seg" role="radiogroup" aria-label="推送方式">
+  const edit = popConfirm(b("push", t(P.set ? "member.acct_push_edit" : "member.acct_push_set")), open, open ? `<div class="aform acc-pop-form push-pop-form">
+    <div class="field"><span>${esc(t("member.acct_push_kind_lbl"))}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_push_kind_lbl"))}">
       <button type="button" role="radio" aria-checked="${bark}" class="${bark ? "on" : ""}" data-pushkind="bark">Bark</button>
       <button type="button" role="radio" aria-checked="${!bark}" class="${!bark ? "on" : ""}" data-pushkind="ntfy">ntfy</button>
     </div></div>
     ${guide}
-    <label>${bark ? "推送密钥（必填）" : "主题（必填）"}<input id="acpushkey" class="ain" type="password" data-pushf="key" value="${esc(dr.key || "")}" placeholder="${esc(keyPh)}" autocomplete="off"></label>
+    <label>${esc(t(bark ? "member.acct_push_key_bark" : "member.acct_push_key_ntfy"))}<input id="acpushkey" class="ain" type="password" data-pushf="key" value="${esc(dr.key || "")}" placeholder="${esc(keyPh)}" autocomplete="off"></label>
     ${bark ? `<div class="sm mut push-url-hint" id="acpushhint">${esc(urlHint)}</div>` : ""}
-    <label>${bark ? "加密密钥（可选，一般留空）" : "访问令牌（可选，公开服留空）"}<input id="acpushsecret" class="ain" type="password" data-pushf="secret" value="${esc(clearOn ? "" : (dr.secret || ""))}" placeholder="${esc(secPh)}" autocomplete="off" ${clearOn ? "disabled" : ""}></label>
+    <label>${esc(t(bark ? "member.acct_push_sec_bark" : "member.acct_push_sec_ntfy"))}<input id="acpushsecret" class="ain" type="password" data-pushf="secret" value="${esc(clearOn ? "" : (dr.secret || ""))}" placeholder="${esc(secPh)}" autocomplete="off" ${clearOn ? "disabled" : ""}></label>
     ${clearBox}${customSrvNote}
-    <p class="sm mut">保存后可点「测试推送」验证手机能否收到（测试推送不受类别开关静音影响）。</p></div>
-    ${accLine("pop")}` : "", accGo("pushgo", name, "保存"), true);
-  const rm = P.set || P.error ? popConfirm(b("pushrm", "删除推送配置"), popIs("acc-pushrm", name),
-    `<div class="rn-note">删除这份配置后，看板停止向这个目标推送。</div>${accLine("pop")}`, accGo("pushrmgo", name, "删除", true)) : "";
+    <p class="sm mut">${esc(t("member.acct_push_test_note"))}</p></div>
+    ${accLine("pop")}` : "", accGo("pushgo", name, esc(t("member.acct_save"))), true);
+  const rm = P.set || P.error ? popConfirm(b("pushrm", t("member.acct_push_rm")), popIs("acc-pushrm", name),
+    `<div class="rn-note">${esc(t("member.acct_push_rm_note"))}</div>${accLine("pop")}`, accGo("pushrmgo", name, esc(t("member.acct_delete")), true)) : "";
   const mutedSet = new Set(P.mute || []);
   const mutedNames = (P.mute || []).map(id => cats.find(c => c.id === id)?.label || id);
   const catCard = P.set ? `<div class="push-cats">
-    <div class="push-cats-hd"><b>接收推送类别</b><span class="sm mut">${mutedNames.length ? `已关闭类别：${mutedNames.map(esc).join("、")}` : "已开启全部可选推送类别"}</span></div>
+    <div class="push-cats-hd"><b>${esc(t("member.acct_push_cats_hd"))}</b><span class="sm mut">${esc(mutedNames.length ? t("member.acct_push_cats_muted", {names: mutedNames.join(t("member.acct_sep_enum"))}) : t("member.acct_push_cats_all"))}</span></div>
     <div class="rg-tos">${cats.map(c =>
       `<label class="rg-to"><input type="checkbox" data-pushcat="${esc(c.id)}"${!mutedSet.has(c.id) ? " checked" : ""} ${ACC.busy ? "disabled" : ""}><span><b>${esc(c.label)}</b><div class="sm mut">${esc(c.desc)}</div></span></label>`).join("")}</div>
-  </div>` : `<div class="sm mut" style="margin-top:6px">配置推送通道后，可在此直接开关各类推送通知。</div>`;
+  </div>` : `<div class="sm mut" style="margin-top:6px">${esc(t("member.acct_push_cats_unset"))}</div>`;
   const sessOffNudge = P.set && sessModeOf(P) === "off"
     ? `<div class="sess-nudge${ACC.msg?.k === "push" ? " hi" : ""}" role="status">
-        <div class="sess-nudge-txt"><b>顺手开启「实验会话主动推送」？</b><span class="sm mut">下方开关当前为关闭，AI 遇阻塞或需你确认时不会发手机提醒。</span></div>
+        <div class="sess-nudge-txt"><b>${esc(t("member.acct_push_nudge_title"))}</b><span class="sm mut">${esc(t("member.acct_push_nudge_desc"))}</span></div>
         <div class="row wrap sess-nudge-acts">
-          <button type="button" class="btn pri mini-btn" data-sess="quick-all" data-preset="offwork" ${ACC.busy ? "disabled" : ""}>一键开启全部本人项目（非工作时间）</button>
-          <button type="button" class="btn mini-btn" data-sess="quick-all" data-preset="always" ${ACC.busy ? "disabled" : ""}>全天开启</button>
+          <button type="button" class="btn pri mini-btn" data-sess="quick-all" data-preset="offwork" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_nudge_offwork"))}</button>
+          <button type="button" class="btn mini-btn" data-sess="quick-all" data-preset="always" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_nudge_always"))}</button>
         </div></div>` : "";
-  return dSec("推送", `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : "还没设置推送"}</span>
-    ${edit}${P.set ? b("pushtest", "测试推送") : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}${sessOffNudge}`, helpTip("acc_push"));
+  return dSec(t("member.acct_push_title"), `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : esc(t("member.acct_push_unset"))}</span>
+    ${edit}${P.set ? b("pushtest", t("member.acct_push_test")) : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}${sessOffNudge}`, helpTip("acc_push"));
 }
 function recentPushSec(M) {
   const f = {cat: "notify", to: M.name};
-  const note = `<span class="sm mut">最近 5 条发给本账号的推送（保留 30 天）</span>`;
-  return dSec("最近推送", recSlice(f, 5, "最近还没有推给你的记录。", {
+  const note = `<span class="sm mut">${esc(t("member.acct_recent_push_note"))}</span>`;
+  return dSec(t("member.acct_recent_push_title"), recSlice(f, 5, t("member.acct_recent_push_empty"), {
     hideTo: true,
     hideHost: true,
     moreHref: "#/log?cat=notify",
-    moreLabel: "查看全部 →",
+    moreLabel: t("member.acct_recent_push_more"),
   }), note);
 }
 const CLI_REPO_RAW = "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main";
@@ -1094,46 +1126,51 @@ function clientInstallCmd(base, os = "unix", opts = {}) {
 }
 // 接入主机 AI 提示词选项定义（#690 U3b、#754）：精简为「个人电脑 / 外部服务器（临时租借 | 固定服务器）」，全站唯一真相源
 const AI_HOST_GROUPS = [
-  {id: "personal", label: "个人电脑"},
-  {id: "server", label: "外部服务器"},
+  {id: "personal", get label() { return t("onboard.host_group_personal"); }},
+  {id: "server", get label() { return t("onboard.host_group_server"); }},
 ];
 const AI_SERVER_TYPES = [
-  {id: "server_temp", label: "临时租借（默认）"},
-  {id: "server_fixed", label: "固定服务器"},
+  {id: "server_temp", get label() { return t("onboard.server_type_temp"); }},
+  {id: "server_fixed", get label() { return t("onboard.server_type_fixed"); }},
 ];
 const AI_HOST_SCENES = {
-  personal: {id: "personal", desc: "个人 Mac / Windows / Linux / WSL2：AI 会逐项确认系统、防卡顿上限与工作目录，默认使用客户端直连（无需开放 SSH 端口）。"},
-  server_temp: {id: "server_temp", desc: "临时租借的外部服务器：AI 会逐项确认连通方式（SSH 公钥授权或客户端直连）、租期到期时间与工作目录，并自动开启临期保护。"},
-  server_fixed: {id: "server_fixed", desc: "长期固定使用的外部服务器：AI 会逐项确认连通方式、是否属实验室共享盘主机以及工作目录与资源上限。"},
+  personal: {id: "personal", get desc() { return t("onboard.host_scene_personal_desc"); }},
+  server_temp: {id: "server_temp", get desc() { return t("onboard.host_scene_server_temp_desc"); }},
+  server_fixed: {id: "server_fixed", get desc() { return t("onboard.host_scene_server_fixed_desc"); }},
 };
 const _boardBaseUrl = () => typeof location !== "undefined" ? new URL(".", location.href).href : "";
 // 向用户提问确认时的跨客户端可点击选择题工具引导（#842）：aiOnboardPrompt 的 setup / project / host 共用唯一短句
-const AI_QA_TOOL_HINT = "向我提问确认时，若当前客户端提供可点击选择题工具（如 Antigravity 的 `ask_question`、Claude Code 的 `AskUserQuestion`、Codex 的 `request_user_input`），请直接调用该工具弹出选项让我点选（推荐项放第一位），避免只发大段纯文本问题列表；若无此类 GUI 工具（如纯终端 CLI），再退回简短编号文字提问。";
+const aiQaToolHint = opts => t("onboard.ai_qa_tool_hint", undefined, opts);
+Object.defineProperty(globalThis, "AI_QA_TOOL_HINT", {get: () => aiQaToolHint(), configurable: true});
 
 // 复制给 AI 的统一提示词生成函数（#655、#690 U3b、#754、#822、#842、#1184）：全站唯一实现，按 opts.kind 覆盖上手安装（setup）、接入主机（host）、登记新项目（project）、Colab 池主接入（colab）与 Colab 共享池成员使用（colab_member）；
 // 绝不附带口令、设置码、令牌或私钥，具体执行细节以 lab-experiments skill 为准
 function aiOnboardPrompt(base, entry, opts = {}) {
+  const gLang = opts?.lang === "en" || opts?.lang === "zh-CN" ? opts.lang : langResolved();
+  const gOpts = {lang: gLang};
+  const gt = (k, p) => t("onboard." + k, p, gOpts);
+  const qaHint = aiQaToolHint(gOpts);
   const b = String(base || "").trim().replace(/\/+$/, "");
   const lanUrl = String(opts?.lanUrl || "").trim().replace(/\/+$/, "");
   const pubUrl = String(opts?.publicUrl || "").trim().replace(/\/+$/, "");
   const hasDual = !!(lanUrl && pubUrl && lanUrl !== pubUrl);
   const urlPart = hasDual
-    ? `（看板内网：${lanUrl}；公网：${pubUrl}）`
-    : (b ? `（看板地址：${b}）` : "");
+    ? gt("ai_url_dual", {lanUrl, pubUrl})
+    : (b ? gt("ai_url_single", {url: b}) : "");
   const peerLan = lanUrl || String(opts?.peerBase || "").trim().replace(/\/+$/, "");
   const hasCa = opts?.hasCa != null
     ? (!!opts.hasCa && (entry !== "public" || /^https:\/\//i.test(peerLan)))
     : (entry !== "public");
-  const caPart = hasCa ? "；内网自签 HTTPS 时请先让我在已登录浏览器下载本地 CA 公钥证书（labmon-ca.crt），再通过 --ca-file / -CaFile 传入（勿在未登录终端直接 curl 看板下载）" : "";
+  const caPart = hasCa ? gt("ai_ca_part") : "";
   const caBrowserExtra = (opts?.lanUrl || opts?.publicUrl || opts?.hasCa != null) && hasCa
-    ? "（首次在浏览器打开内网看板若遇自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
+    ? gt("ai_ca_browser_extra") : "";
   const kind = opts?.kind || "setup";
-  const projectScope = ONBOARD.projectRule + "不要每个实验单独建项目。请先确认我是否已有同课题项目，已有就直接用 `--project <已有id>` 复用。";
+  const projectScope = gt("ai_project_scope", {rule: onboardText("projectRule", gOpts)});
 
   if (kind === "colab_drive_setup") {
-    const pid = String(opts?.poolId || "").trim() || "colab:<你的账号>";
+    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_owner");
     const label = String(opts?.poolLabel || "").trim();
-    const labelPart = label && label !== pid ? `（${label}）` : "";
+    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
     const poolRoot = String(opts?.poolRoot || "").trim();
     const rootShow = poolRoot || "labmon_pool";
     const driveSetupCmd = poolRoot
@@ -1141,75 +1178,57 @@ function aiOnboardPrompt(base, entry, opts = {}) {
       : `labmon colab drive-setup --pool ${pid} --json`;
     const isSyncOnly = !!opts?.shareReady && !opts?.autoSyncReady;
     const isUpgrade = !!opts?.upgradeRequired;
-    const goalLine = isUpgrade
-      ? `请帮我升级本机 Colab 供给端并体检配置 Colab 池 \`${pid}\`${labelPart} 的 Google Drive 目录共享与自动同步${urlPart}：`
-      : isSyncOnly
-        ? `请帮我为 Colab 池 \`${pid}\`${labelPart} 补齐 Google Drive 自动同步配置（开跑前预拉输入、运行中存断点、结束后自动回传产物与完整日志）${urlPart}：`
-        : `请帮我检查并配通 Colab 池 \`${pid}\`${labelPart} 的 Google Drive 目录共享与自动同步${urlPart}：`;
-    const step2Line = isSyncOnly
-      ? `2. 完成本机纯 Python Google Drive 登录：运行 \`labmon colab drive-login\` 完成 Drive-only 授权（无需安装外部同步工具；本机未配客户端时会自动拉取看板团队配置，个人凭据仅 0600 保存在本机绝不上传看板）。提示我：首次浏览器授权如出现 Google 未验证应用警告，点左下角「高级 → 转至应用（不安全）→ 继续」即可，仅首次需要，后续长期免重复确认。${AI_QA_TOOL_HINT}`
-      : `2. 完成本机纯 Python Google Drive 登录并体检：先运行 \`labmon colab drive-login\` 完成 Drive-only 授权（本机未配客户端时自动拉取看板团队桌面 OAuth 配置；若两端均未配置，提醒管理员在看板 \`#/colab\` 顶部配置一次或用 \`--client-file\` 导入自建桌面 JSON），再运行 \`${driveSetupCmd}\` 验证目录共享与全自动同步一次就绪。提示我：首次浏览器授权如出现 Google 未验证应用警告，点左下角「高级 → 转至应用（不安全）→ 继续」即可，仅首次需要，后续长期免重复确认。${AI_QA_TOOL_HINT}`;
-    const step3Line = isUpgrade
-      ? `3. 重装常驻守护并核验：运行 \`labmon colab host install --pool ${pid}\` 重装本机常驻守护使新版生效，再运行 \`labmon colab host status --pool ${pid} --json\` 确认守护在线且 \`drive_share_ready: true\` 与 \`drive_sync_ready: true\`，并顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新云盘空间分布。`
-      : isSyncOnly
-        ? `3. 体检并重启守护核验：运行 \`${driveSetupCmd}\` 确认 \`drive_share_ready: true\` 且 \`drive_sync_ready: true\`，再运行 \`labmon colab host install --pool ${pid}\` 更新常驻守护并用 \`labmon colab host status --pool ${pid} --json\` 验证；随后可顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新空间分布。`
-        : `3. 核验守护与空间分布：确认 \`drive_share_ready: true\` 与 \`drive_sync_ready: true\` 后，运行 \`labmon colab host status --pool ${pid} --json\` 核验常驻守护，并顺带运行 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 刷新云盘空间分布。`;
+    const goalKey = isUpgrade ? "ai_ds_goal_upgrade" : isSyncOnly ? "ai_ds_goal_sync" : "ai_ds_goal_default";
+    const step2Key = isSyncOnly ? "ai_ds_step2_sync" : "ai_ds_step2_full";
+    const step3Key = isUpgrade ? "ai_ds_step3_upgrade" : isSyncOnly ? "ai_ds_step3_sync" : "ai_ds_step3_default";
     return [
-      goalLine,
+      gt(goalKey, {pid, labelPart, urlPart}),
       "",
-      `1. 检查版本与现状：先运行 \`labmon update\` 确认本机命令行与 \`lab-experiments\` skill 为最新版，然后读 \`lab-experiments\` skill 的 \`colab.md\`，并运行 \`labmon colab host status --pool ${pid} --json\` 查看当前供给端与 Drive 体检状态。`,
-      step2Line,
-      step3Line,
-      "4. 安全边界：绝不要向我索要看板口令、设置码、供给端令牌、Google 账号密码或任何私钥内容；所有登录与授权均由我本人在本机完成。",
+      gt("ai_ds_step1", {pid}),
+      gt(step2Key, {driveSetupCmd, qaHint}),
+      gt(step3Key, {pid, driveSetupCmd, rootShow}),
+      gt("ai_ds_step4"),
     ].join("\n");
   }
 
   if (kind === "colab") {
-    const pid = String(opts?.poolId || "").trim() || "colab:<你的账号>";
+    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_owner");
     const label = String(opts?.poolLabel || "").trim();
-    const labelPart = label && label !== pid ? `（${label}）` : "";
+    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
     const poolRoot = String(opts?.poolRoot || "").trim();
     const rootShow = poolRoot || "labmon_pool";
     const driveSetupCmd = poolRoot
       ? `labmon colab drive-setup --pool ${pid} --pool-root ${poolRoot} --json`
       : `labmon colab drive-setup --pool ${pid} --json`;
     return [
-      `请帮我把个人 Google Colab 供给端接入 labmon 看板${urlPart}，目标 Colab 池为 \`${pid}\`${labelPart}：`,
+      gt("ai_colab_goal", {urlPart, pid, labelPart}),
       "",
-      `1. 更新命令行与 skill：先运行 \`labmon update\` 确认本机命令行与 \`lab-experiments\` skill 为最新版（若尚未安装或未登录，先帮我安装${caPart}并停下来让我本人在终端运行 \`labmon login\`）；然后读已安装的 \`lab-experiments\` skill（\`SKILL.md\` 与 \`colab.md\`）。`,
-      "2. 检测并安装 `google-colab-cli`（最低要求 `>= 0.8.0`，推荐最新）：检查本机是否已有 `colab` 命令及版本（`colab --version`），缺失时按当前操作系统帮我安装 `google-colab-cli`，若低于 `0.8.0` 先征得我同意再运行 `pip install -U google-colab-cli`（或 `pipx upgrade google-colab-cli`）升级（勿静默自动升级），并停下来引导我本人完成一次 Google OAuth 登录（`colab login`）；绝不要向我索要 Google 账号密码或 OAuth 凭据。",
-      `3. 纯 Python Google Drive 授权与体检（零外部同步依赖、一步到位）：\`google-colab-cli\` 仅管 Colab 算力，Drive 目录共享与全自动三段同步统一走纯 Python Drive-only OAuth（只申请 \`drive\` 权限，凭据以 \`0600\` 留在 \`~/.config/labmon/drive_oauth.json\` 绝不上传看板，VM 仅在内存消费短寿命 \`access_token\`）。引导我本人在终端运行 \`labmon colab drive-login\`（自动发现本机 \`~/.config/labmon/drive_oauth_client.json\` 或看板团队配置；首次浏览器授权如出现 Google 未验证应用警告，提示我点左下角「高级 → 转至应用（不安全）→ 继续」即可，仅首次需要，后续长期免重复确认），再运行 \`${driveSetupCmd}\` 一次性完成池目录共享、撤权与远端 VM 全自动三段同步体检；若需开启「切单/释卡前要求确认 Google Drive 同步完成」，通过 \`POST /api/colab/pools/${pid}/config\`（或池编辑抽屉）开启，应急补传用 \`labmon colab drive push-out --out-dir <租约out目录> --log <日志路径> --ckpt-dir <断点目录> --run-id <instance_id> --attempt-id <attempt_id>\`（统一池租约 \`LABMON_OUT_DIR\` 与 \`work/\` 平级而非 \`<base-dir>/output\`，严禁向 VM 导出 \`refresh_token\`）。Drive 暂未就绪时先完成算力供给端接入，不阻塞算力使用。${AI_QA_TOOL_HINT}`,
-      `4. 领取受限供给端令牌（零明文粘贴）：在本机运行 \`labmon colab host token --pool ${pid} --save\`，自动走我已登录的 labmon 会话领取受限供给端令牌并以 \`0600\` 权限落盘；严禁要求我贴明文令牌、看板口令、设置码或任何私钥，也不要用工具读取或打印令牌文件内容。`,
-      `5. 安装本机常驻守护并完成验收：运行 \`labmon colab host install --pool ${pid}\` 安装本机常驻守护，再运行 \`labmon colab host status --pool ${pid} --json\` 确认守护在线与 Drive 分级体检结果（\`drive_scope_level\` / \`drive_share_ready\` / \`drive_sync_ready\`），且看板 \`#/colab\` 显示本机供给端在线；若同时开启了收尾同步保护，顺带确认 \`effective_require_drive_sync\` 为 \`true\` 且 \`labmon colab sync --scan-drive --pool-root ${rootShow}\` 空间摘要可刷新。`,
+      gt("ai_colab_step1", {caPart}),
+      gt("ai_colab_step2"),
+      gt("ai_colab_step3", {driveSetupCmd, pid, qaHint}),
+      gt("ai_colab_step4", {pid}),
+      gt("ai_colab_step5", {pid, rootShow}),
     ].join("\n");
   }
 
   if (kind === "colab_member") {
-    const pid = String(opts?.poolId || "").trim() || "colab:<池主>";
+    const pid = String(opts?.poolId || "").trim() || gt("ai_default_colab_host");
     const label = String(opts?.poolLabel || "").trim();
-    const labelPart = label && label !== pid ? `（${label}）` : "";
-    const member = String(opts?.member || "").trim() || "<成员>";
+    const labelPart = label && label !== pid ? gt("ai_label_part", {label}) : "";
+    const member = String(opts?.member || "").trim() || gt("ai_default_member");
     const poolRoot = String(opts?.poolRoot || "").trim();
     const hasDrive = typeof opts?.hasDrive === "boolean" ? opts.hasDrive : !!poolRoot;
     const rootShow = poolRoot || "labmon_pool";
     const steps = [
-      `检查客户端与 skill：确认本机已安装并登录 \`labmon\`（若旧版先运行 \`labmon update\`，未安装先帮我装好${caPart}，未登录时停下来让我本人在终端运行 \`labmon login\`；绝不要向我索要看板口令、设置码、令牌或任何私钥），然后读已安装的 \`lab-experiments\` skill（\`SKILL.md\` 与 \`colab.md\`）。`,
-      `自动发现可用池、待接受邀请与个人共享目录：先运行 \`labmon colab pools --json\` 查看可用池（\`pools\`，重点核对 \`drive_sync_ready\` 与 \`my_drive\`）与待接受邀请（\`invitations\`）。若尚未加入 \`${pid}\`，停下来请我本人在看板 \`#/colab\` 确认本人 Google 邮箱并点击接受邀请；加入后直接从返回结果的 \`my_drive\` 自动读取共享目录 \`folder_id\` 与授权状态（绝不要让我手抄 \`folder_id\`，也不要向池主索要 OAuth 凭据）。`,
-      `核对课题项目并按 AI 优先主流程跑实验：${projectScope}默认按以下四步闭环执行，开卡、三段自动同步、热卡复用与空闲释卡均由池主供给端自动完成：① 若需上传轻量源码与配置，运行 \`labmon colab drive push ${pid} --project <proj> ./src\`（仅传轻量源码与配置；数据集、底座权重等大资产请优先投轻量 CPU/低耗卡任务在 Colab VM 内网直接下载或构建落盘 Drive；热卡增量环境用 \`python3 -m venv --system-site-packages .venv\` 隔离并复用自动注入的 \`PIP_CACHE_DIR=/tmp/labmon/pip-cache\`，不改全局 Python）；② 运行 \`labmon queue new ${pid} jobs.txt --project <proj>\` 与 \`labmon queue add ${pid} jobs.txt --project <proj> --line '...'\` 投放任务（行尾支持 \`gpu=\`、\`high_mem=\`、\`timeout_min=\`、\`max_cu=\` 及 \`drive=<相对子目录>\` / \`drive=none\` / \`pull=none\`）；③ 用 \`labmon wait\` 盯进度（计算结束后自动等待产物与完整日志确认，并直接返回 \`fetch_command\`，实时日志用 \`labmon queue log\`）；④ 结束后直接运行返回的 \`labmon colab drive fetch ${pid} --project <proj> --job <编号> --dst ./results\` 取回产物与完整日志（如需按子目录直接拉取，运行 \`labmon colab drive pull --local --pool ${pid} --src projects/<proj>/<子目录> --dst ./results\`）。`,
+      gt("ai_cm_step1", {caPart}),
+      gt("ai_cm_step2", {pid}),
+      gt("ai_cm_step3", {pid, projectScope}),
+      gt(hasDrive || opts?.driveShareReady || opts?.autoSyncReady ? "ai_cm_step4_drive" : "ai_cm_step4_nodrive", {rootShow, member}),
     ];
-    if (hasDrive || opts?.driveShareReady || opts?.autoSyncReady) {
-      steps.push(
-        `个人共享目录与本机 Drive 登录：我的源码、断点与产物位于个人共享目录 \`${rootShow}/users/${member}/projects/<proj>/\`（公共只读资产在 \`${rootShow}/shared/\`）。首次使用 \`labmon colab drive push\` / \`fetch\` / \`ls\` 前，先引导我本人在终端运行一次 \`labmon colab drive-login\`（自动拉取看板团队桌面 OAuth 客户端，凭据 0600 留在本机；首次浏览器授权如出现 Google 未验证应用警告，点左下角「高级 → 转至应用（不安全）→ 继续」即可，仅首次需要，后续长期免重复确认），也可通过看板任务页或 Drive 网页链接人工查看。Drive 暂时不可用时继续处理不依赖 Drive 的算力排队步骤。`,
-      );
-    } else {
-      steps.push(
-        `结果取回与异常降级：加入后若池主已配置 Drive 自动同步，可直接通过 \`labmon colab pools --json\` 发现本人 \`my_drive\` 目录，本机运行一次 \`labmon colab drive-login\` 后即可按 \`labmon colab drive push\` / \`fetch\` / \`ls\` 或看板网页链接取回结果；Drive 尚未就绪时不影响正常使用算力池排队。`,
-      );
-    }
     return [
-      `请帮我在当前课题项目里按需使用共享 Colab 算力池 \`${pid}\`${labelPart}${urlPart} 跑实验（无需把现有实验全量迁移过来）：`,
+      gt("ai_cm_goal", {pid, labelPart, urlPart}),
       "",
-      "先说明权限边界：我是该共享池的普通成员，**无需安装 `google-colab-cli`、也无需启动本机供给端**；接受邀请和自动接收个人 Drive 目录共享时由我本人在看板确认 Google 邮箱，池主凭据绝不跨人共享。",
+      gt("ai_cm_boundary"),
       "",
       ...steps.map((s, i) => `${i + 1}. ${s}`),
     ].join("\n");
@@ -1217,68 +1236,69 @@ function aiOnboardPrompt(base, entry, opts = {}) {
 
   if (kind === "project") {
     return [
-      `请帮我把当前课题接入 labmon 看板${urlPart}：`,
+      gt("ai_proj_goal", {urlPart}),
       "",
-      "1. 检查客户端：确认本机已安装并登录 `labmon`（未安装先装好并提示我本人运行 `labmon login`，绝不要向我索要口令、设置码、令牌或私钥）；读已安装的 `lab-experiments` skill（SKILL.md）。",
-      `2. 核对项目与算力：${projectScope}运行 \`labmon host list\` 查看我可用的服务器、共有算力池与个人主机，按项目需求与我确认目标算力及目录位置。${AI_QA_TOOL_HINT}`,
-      "3. 首次登记：课题尚未登记时，按 skill 生成配置，运行 `labmon check` 校验，再由命令行登记到看板，不在网页手动建项目。",
-      "4. 规范跑实验：后续实验全部按 skill 经 labmon 排队并用 `labmon wait` 盯进度，不再绕过 labmon 直接上卡。",
+      gt("ai_proj_step1"),
+      gt("ai_proj_step2", {projectScope, qaHint}),
+      gt("ai_proj_step3"),
+      gt("ai_proj_step4"),
     ].join("\n");
   }
 
   if (kind === "host") {
     const scene = Object.prototype.hasOwnProperty.call(AI_HOST_SCENES, opts?.scene) ? opts.scene : "auto";
-    const sceneQuestions = {
-      auto: "请先问清楚我要接入的是「个人电脑」还是「外部服务器（临时租借 / 固定服务器）」，再按机器类型逐项交互式向我提问确认连通方式（免开 SSH 的客户端直连或 SSH 零私钥公钥授权）、租期到期时间（`--until`）或防卡顿资源上限、以及工作目录（WSL2 放在 Linux ext4 盘）。",
-      personal: "目标机器是我的个人电脑。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 操作系统（Mac / Windows / Linux / WSL2）；② 是否需要配置防卡顿 CPU/内存/显存上限；③ 工作目录（WSL2 放在 Linux ext4 盘，不要放 `/mnt/c` 等 Windows 9p 盘）。确认后默认采用免开 SSH 的客户端直连（`labmon host add --transport agent`）完成接入。",
-      server_temp: "目标机器是临时租借的外部服务器。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 连通方式（SSH 零私钥专用 Ed25519 公钥授权，或免开 SSH 的客户端直连）；② 租期到期时间（登记 `--until` 开启临期提醒与到期前不放跑不完长任务的截止准入）；③ 工作目录。确认后再执行接入。",
-      server_fixed: "目标机器是长期使用的固定外部服务器。请先逐项向我交互式提问确认（不要让我一次性手填所有参数）：① 连通方式（SSH 零私钥专用 Ed25519 公钥授权，或免开 SSH 的客户端直连）；② 是否属于实验室共享盘主机（若需并入共享域或共有算力池，请提示由管理员在看板配置，客户端直连主机不可入池）；③ 工作目录与资源上限。确认后再执行接入。",
-    }[scene];
+    const sceneQuestions = gt("ai_host_q_" + scene);
     return [
-      `请帮我把一台算力主机接入 labmon 看板${urlPart}：`,
+      gt("ai_host_goal", {urlPart}),
       "",
-      "1. 确认环境：检查本机 `labmon --version` 与 `labmon skill status`（未安装或未登录时先帮我安装" + caPart + "，并停下来让我本人在终端运行 `labmon login`）。读已安装的 `lab-experiments` skill（SKILL.md）。",
-      `2. 交互式确认信息：${sceneQuestions}${AI_QA_TOOL_HINT}`,
-      "3. 自动完成接入与自检：全部确认后，按 skill 与 `labmon host` 命令自动完成主机接入、连通测试与 worker 拉起，确认 `labmon host list` 中状态正常。",
-      "4. 安全边界：绝不要向我索要看板口令、设置码、令牌或任何 SSH 私钥（我会自己保留私钥并在终端完成授权）。",
+      gt("ai_host_step1", {caPart}),
+      gt("ai_host_step2", {sceneQuestions, qaHint}),
+      gt("ai_host_step3"),
+      gt("ai_host_step4"),
     ].join("\n");
   }
 
+  const listSep = gt("guide_list_sep"), semiSep = gt("guide_semi_sep"), childSuf = gt("ai_child_suffix");
   const extraBits = [];
   const pools = Array.isArray(opts?.pools) ? opts.pools.filter(Boolean) : [];
   const hosts = Array.isArray(opts?.hosts) ? opts.hosts.filter(Boolean) : [];
   const rps = Array.isArray(opts?.rootPrefixes) ? opts.rootPrefixes.filter(x => x?.prefix) : [];
-  if (pools.length) extraBits.push(`已开通共有算力池：${pools.join("、")}`);
-  if (hosts.length) extraBits.push(`已分配主机：${hosts.join("、")}`);
-  if (rps.length) extraBits.push(`目录围栏：${rps.map(r => `${r.label || r.target} 限 ${r.prefix}${r.require_child ? "/<项目>/" : "/"}`).join("；")}`);
+  if (pools.length) extraBits.push(gt("ai_setup_extra_pools", {items: pools.join(listSep)}));
+  if (hosts.length) extraBits.push(gt("ai_setup_extra_hosts", {items: hosts.join(listSep)}));
+  if (rps.length) {
+    extraBits.push(gt("ai_setup_extra_rp", {
+      items: rps.map(r => gt("ai_setup_rp_item", {label: r.label || r.target, prefix: r.prefix, suffix: r.require_child ? childSuf : "/"})).join(semiSep),
+    }));
+  }
   const sshHost = opts?.sshHost || null;
   const sshInfo = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
   const sshNote = sshInfo
-    ? `上传代码优先使用上面已验通的 SSH 入口/别名（如 \`${sshInfo.alias}\` 或我本机已有可用别名；私钥留在本机，绝不读取或粘贴私钥内容）。`
-    : "上传代码沿用本机已配好的 SSH 连接即可（绝不向我索要或读取私钥内容）。";
-  const scopeNote = extraBits.length ? `（${extraBits.join("；")}）` : "";
+    ? gt("ai_setup_ssh_note_with_host", {alias: sshInfo.alias})
+    : gt("ai_setup_ssh_note_none");
+  const scopeNote = extraBits.length ? gt("ai_setup_scope_note", {items: extraBits.join(semiSep)}) : "";
   const steps = [
-    "安装：按当前操作系统（macOS / Linux / Windows），从 https://github.com/SmallSpider0/labmon-open 把 labmon 装进独立虚拟环境，配置上面的看板地址" + caPart + caBrowserExtra + "，并同步 lab-experiments skill；确认 `labmon --version` 和 `labmon skill status` 正常。",
-    "停下来让我登录：提示我本人在终端运行 `labmon login`。绝不要向我索要看板口令、设置码、令牌或任何 SSH 私钥内容，我也不会把私钥内容发给你。",
+    gt("ai_setup_step_install", {caPart, caBrowserExtra}),
+    gt("ai_setup_step_login"),
   ];
   if (sshInfo) {
-    const userClause = sshInfo.user ? `、User \`${sshInfo.user}\`` : "";
-    steps.push(
-      `配置连服务器的 SSH（目标：${sshHost.label || sshHost.id}，\`${sshInfo.raw}\`，端口 ${sshInfo.port}，推荐别名 \`${sshInfo.alias}\`）：`
-      + `先检查别名 \`${sshInfo.alias}\` 或本机现有 SSH 配置是否已能免密连通该主机，若已可用则直接沿用该已验通的别名/连接方式并跳过私钥配置（不要假设 \`${sshInfo.alias}\` 必然存在）；`
-      + "未配置时只向我询问管理员私下发来的固定 SSH 私钥文件在本机的保存路径（红线：绝不要生成新密钥，绝不要要求我粘贴私钥内容，也绝不要用工具读取或打印私钥文件内容）；"
-      + `确认路径后保留已有私钥原路径（若私钥已在 \`~/.ssh/\` 下切勿移动或重命名以免破坏其他连接；仅当其位于下载/临时目录且为专用固定私钥时才可移入 \`~/.ssh/${sshInfo.keyFile}\`），`
-      + "按当前操作系统确保目录与该私钥文件仅本人可读（macOS / Linux：`mkdir -p ~/.ssh && chmod 700 ~/.ssh && chmod 600 <私钥路径>`；原生 Windows PowerShell：`New-Item -ItemType Directory -Force \"$env:USERPROFILE\\.ssh\" | Out-Null` 后 `icacls \"<私钥路径>\" /inheritance:r /grant:r \"$($env:USERNAME):(R)\"`），"
-      + `写入 \`~/.ssh/config\`（Host \`${sshInfo.alias}\`、HostName \`${sshInfo.host}\`、Port ${sshInfo.port}${userClause}、IdentityFile 指向上述确认的私钥路径、IdentitiesOnly yes、ServerAliveInterval 60；macOS / Linux 加 \`ControlMaster auto\` / \`ControlPath ~/.ssh/cm-%r@%h:%p\` / \`ControlPersist 15m\`，原生 Windows 严禁写 \`ControlMaster\` 类选项），`
-      + `最后执行 \`ssh ${sshInfo.alias} "echo ok"\` 验通（若遇 \`REMOTE HOST IDENTIFICATION HAS CHANGED\` 先跑 \`ssh-keygen -R "${sshInfo.hostKeySpec}"\` 清旧指纹再试）。`,
-    );
+    const userClause = sshInfo.user ? gt("ai_setup_ssh_user_clause", {user: sshInfo.user}) : "";
+    steps.push(gt("ai_setup_step_ssh", {
+      label: sshHost.label || sshHost.id,
+      raw: sshInfo.raw,
+      port: sshInfo.port,
+      alias: sshInfo.alias,
+      keyFile: sshInfo.keyFile,
+      host: sshInfo.host,
+      userClause,
+      hostKeySpec: sshInfo.hostKeySpec,
+    }));
   }
   steps.push(
-    `接入项目：我登录后，读已安装的 \`lab-experiments\` skill（SKILL.md），运行 \`labmon host list\` 看我能用的服务器和共有算力池${scopeNote}，再按 skill 接入当前课题。${projectScope}代码怎么上传、任务交到哪里都以 skill 为准；${sshNote}${AI_QA_TOOL_HINT}`,
-    "以后只经 labmon 跑实验：清理项目里原有的直连 SSH 跑实验脚本、`nohup`/`tmux` 后台跑法、自管 GPU 保活脚本和相关旧说明；之后所有实验按 skill 经 labmon 排队，不再绕过 labmon 直接上卡。命令行提示客户端或 skill 落后时，自己运行 `labmon update`。",
+    gt("ai_setup_step_project", {scopeNote, projectScope, sshNote, qaHint}),
+    gt("ai_setup_step_done"),
   );
   return [
-    `请帮我在这台电脑上安装 labmon，并用它接入当前课题${urlPart}：`,
+    gt("ai_setup_goal", {urlPart}),
     "",
     ...steps.map((s, i) => `${i + 1}. ${s}`),
   ].join("\n");
@@ -1295,7 +1315,7 @@ function computeHostHwSummary(h) {
       ? gpuModelSummary(names, {singleCount: gs.length > 1})
       : "";
     const memG = Math.round(Math.max(...gs.map(g => Number(g?.total || 0))) / 1024);
-    return model ? `${model}${memG > 0 ? `（${memG}G）` : ""}` : `${gs.length} 张 GPU${memG > 0 ? `（${memG}G）` : ""}`;
+    return model ? `${model}${memG > 0 ? `（${memG}G）` : ""}` : `${t("member.acct_hw_gpus", {n: gs.length})}${memG > 0 ? `（${memG}G）` : ""}`;
   }
   const posNum = (...vs) => {
     for (const v of vs) {
@@ -1309,31 +1329,34 @@ function computeHostHwSummary(h) {
   const bits = [];
   if (cpus > 0) {
     const cpuTxt = Number.isInteger(cpus) ? String(cpus) : String(Math.round(cpus * 10) / 10);
-    bits.push(`${cpuTxt} 核 CPU`);
+    bits.push(t("member.acct_hw_cpus", {n: cpuTxt}));
   }
-  if (ramG > 0) bits.push(`${Math.round(ramG)}G 内存`);
+  if (ramG > 0) bits.push(t("member.acct_hw_ram", {n: Math.round(ramG)}));
   return bits.join(" · ");
 }
 
 // 统一 AI 提示词展示外壳（#690 U3b、#754）：接入主机抽屉、首页引导、新建项目抽屉与「我的 → 账号与安装」共用
-function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLabel = "",
-  desc = "", scenes = null, activeScene = "", sceneAttr = "", sceneLabel = "接入场景",
+function aiPromptBox({prompt, copyLabel = "", previewLabel = "",
+  desc = "", scenes = null, activeScene = "", sceneAttr = "", sceneLabel = "",
   subScenes = null, activeSubScene = "", subSceneAttr = "", subSceneLabel = "",
   previewOpen = true, extraActs = "", footHtml = "", showCopy = true, showNever = true} = {}) {
-  const preLbl = previewLabel || (showNever ? "预览提示词（不含口令、令牌或私钥）" : "预览提示词（不含口令或令牌）");
+  const cLbl = copyLabel || t("onboard.ai_box_default_copy");
+  const sLbl = sceneLabel || t("onboard.ai_box_default_scene_label");
+  const subLbl = subSceneLabel || t("onboard.ai_box_default_sub_label");
+  const preLbl = previewLabel || t(showNever ? "onboard.ai_box_preview_key" : "onboard.ai_box_preview_tok");
   const sceneHtml = Array.isArray(scenes) && scenes.length
-    ? `<div class="seg form-seg ai-scenes" role="radiogroup" aria-label="${esc(sceneLabel)}">${scenes.map(s =>
+    ? `<div class="seg form-seg ai-scenes" role="radiogroup" aria-label="${esc(sLbl)}">${scenes.map(s =>
         `<button type="button" role="radio" aria-checked="${s.id === activeScene}" class="${s.id === activeScene ? "on" : ""}" ${sceneAttr}="${esc(s.id)}">${esc(s.label)}</button>`
       ).join("")}</div>` : "";
   const subSceneHtml = Array.isArray(subScenes) && subScenes.length
-    ? `<div class="ai-subwrap">${subSceneLabel ? `<span class="ai-sublbl">${esc(subSceneLabel)}</span>` : ""}<div class="seg form-seg ai-subscenes" role="radiogroup" aria-label="${esc(subSceneLabel || "服务器类型")}">${subScenes.map(s =>
+    ? `<div class="ai-subwrap">${subSceneLabel ? `<span class="ai-sublbl">${esc(subSceneLabel)}</span>` : ""}<div class="seg form-seg ai-subscenes" role="radiogroup" aria-label="${esc(subLbl)}">${subScenes.map(s =>
         `<button type="button" role="radio" aria-checked="${s.id === activeSubScene}" class="${s.id === activeSubScene ? "on" : ""}" ${subSceneAttr}="${esc(s.id)}">${esc(s.label)}</button>`
       ).join("")}</div></div>` : "";
   const preHtml = previewOpen
     ? `<pre class="account-ai-pre">${esc(prompt)}</pre>`
     : `<details class="dfold account-ai-preview"><summary class="sm mut">${esc(preLbl)}</summary><pre class="account-ai-pre">${esc(prompt)}</pre></details>`;
   const actsHtml = (showCopy || extraActs)
-    ? `<div class="row wrap ai-acts">${showCopy ? `<button type="button" class="btn pri mini-btn" data-copy="${esc(prompt)}">${esc(copyLabel)}</button>` : ""}${extraActs}</div>` : "";
+    ? `<div class="row wrap ai-acts">${showCopy ? `<button type="button" class="btn pri mini-btn" data-copy="${esc(prompt)}">${esc(cLbl)}</button>` : ""}${extraActs}</div>` : "";
   return `<div class="ai-box">${sceneHtml}${subSceneHtml}${desc ? `<p class="sm mut ai-desc">${esc(desc)}</p>` : ""}${actsHtml}${preHtml}${showNever ? `<p class="sm mut ai-never">${esc(ONBOARD.never)}</p>` : ""}${footHtml}</div>`;
 }
 function clientSec(M) {
@@ -1354,45 +1377,45 @@ function clientSec(M) {
   const manualSshText = prefSsh ? manualSshSetupText(prefSsh, os) : "";
   const manualSshFold = manualSshText
     ? `<details class="dfold account-ai-preview">
-        <summary class="sm mut">手动配置 SSH 命令（不用 AI 时展开）</summary>
+        <summary class="sm mut">${esc(t("member.acct_ssh_manual_sum"))}</summary>
         <div class="cli-extra">
           <div class="row wrap" style="justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
-            <span class="sm mut">目标：<b>${esc(prefSsh.label)}</b>（<code>${esc(sshInfo.raw)}:${sshInfo.port}</code>，别名 <code>${esc(sshInfo.alias)}</code>）</span>
-            <button type="button" class="btn mini-btn" data-copy="${esc(manualSshText)}">复制 SSH 配置命令</button>
+            <span class="sm mut">${esc(t("member.acct_ssh_target"))}<b>${esc(prefSsh.label)}</b>（<code>${esc(sshInfo.raw)}:${sshInfo.port}</code>${esc(t("member.acct_ssh_alias_lbl"))}<code>${esc(sshInfo.alias)}</code>）</span>
+            <button type="button" class="btn mini-btn" data-copy="${esc(manualSshText)}">${esc(t("member.acct_ssh_copy_cmd"))}</button>
           </div>
           <pre class="account-ai-pre">${esc(manualSshText)}</pre>
         </div>
       </details>`
     : "";
-  const osSeg = `<div class="seg form-seg" role="radiogroup" aria-label="客户端操作系统">
+  const osSeg = `<div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_cli_os_aria"))}">
     <button type="button" role="radio" aria-checked="${os === "unix"}" class="${os === "unix" ? "on" : ""}" data-acc="cli-os" data-os="unix">macOS / Linux</button>
     <button type="button" role="radio" aria-checked="${os === "win"}" class="${os === "win" ? "on" : ""}" data-acc="cli-os" data-os="win">Windows</button>
   </div>`;
   const caBlock = showCa ? `<div class="row wrap" style="gap:8px;align-items:center">
-      <a class="btn mini-btn" href="api/client/ca.crt" download="labmon-ca.crt">下载内网 CA 证书（ca.crt）</a>
-      <span class="sm mut">内网自签 HTTPS 请先在当前已登录浏览器下载 <code>labmon-ca.crt</code>（默认保存至 <code>${esc(defaultCa)}</code>），再运行下方命令；若保存路径不同，请替换 <code>${os === "win" ? "-CaFile" : "--ca-file"}</code> 后的路径。</span>
+      <a class="btn mini-btn" href="api/client/ca.crt" download="labmon-ca.crt">${esc(t("member.acct_ca_dl"))}</a>
+      <span class="sm mut">${t("member.acct_ca_note", {cert: "<code>labmon-ca.crt</code>", path: `<code>${esc(defaultCa)}</code>`, flag: `<code>${os === "win" ? "-CaFile" : "--ca-file"}</code>`})}</span>
     </div>` : "";
   const pNorm = norm(primaryUrl), pubNorm = norm(publicUrl);
   const addPub = pubNorm && (!pNorm || pubNorm.toLowerCase() !== pNorm.toLowerCase());
   const winLocalCmd = `powershell -ExecutionPolicy Bypass -File .\\install.ps1 -Url "${pNorm}"${addPub ? ` -PublicUrl "${pubNorm}"` : ""}${defaultCa ? ` -CaFile "${defaultCa}"` : ""}`;
   const offlineBlock = os === "win"
-    ? `<div class="sm mut">无 GitHub 或受限网络时，可下载仓库中的 <code>install.ps1</code> 到本机后在 PowerShell 运行：<code>${esc(winLocalCmd)}</code>（也可加 <code>-Repo &lt;本地仓库目录&gt;</code> 离线安装）。</div>`
+    ? `<div class="sm mut">${t("member.acct_offline_win", {script: "<code>install.ps1</code>", cmd: `<code>${esc(winLocalCmd)}</code>`, flag: `<code>${esc(t("member.acct_offline_repo_arg"))}</code>`})}</div>`
     : `<div class="row wrap" style="gap:8px;align-items:center">
-        <a class="btn mini-btn" href="${esc(offlineUrl)}" download="labmon-install.sh">下载离线安装脚本</a>
-        <span class="sm mut">内嵌完整 wheel 与配置，下载后执行 <code>sh ~/Downloads/labmon-install.sh</code>。</span>
+        <a class="btn mini-btn" href="${esc(offlineUrl)}" download="labmon-install.sh">${esc(t("member.acct_offline_dl"))}</a>
+        <span class="sm mut">${t("member.acct_offline_note", {cmd: "<code>sh ~/Downloads/labmon-install.sh</code>"})}</span>
       </div>`;
   const body = `<div class="account-install">
     <div class="cli-block">
-      <div class="cli-hd"><b>发给 AI 自动装</b><span class="sm mut">复制到 Claude Code / Codex / Cursor 等 AI 助手自动完成安装${prefSsh ? "、配置连服务器 SSH " : ""}与上手</span></div>
-      ${aiPromptBox({prompt, copyLabel: "复制给 AI 的上手指令", previewLabel: prefSsh ? "预览发给 AI 的上手指令（不含口令、令牌或私钥）" : "预览发给 AI 的上手指令（不含口令或令牌）", previewOpen: false, showNever: !!prefSsh})}
+      <div class="cli-hd"><b>${esc(t("member.acct_cli_ai_hd"))}</b><span class="sm mut">${esc(t(prefSsh ? "member.acct_cli_ai_sub_ssh" : "member.acct_cli_ai_sub_nossh"))}</span></div>
+      ${aiPromptBox({prompt, copyLabel: t("member.acct_cli_ai_copy"), previewLabel: t(prefSsh ? "member.acct_cli_ai_prev_ssh" : "member.acct_cli_ai_prev_nossh"), previewOpen: false, showNever: !!prefSsh})}
     </div>
     <div class="cli-block">
-      <div class="cli-hd"><b>手动安装</b>${osSeg}</div>
+      <div class="cli-hd"><b>${esc(t("member.acct_cli_manual_hd"))}</b>${osSeg}</div>
       ${caBlock}
-      <div class="account-command"><code tabindex="0" aria-label="安装命令">${esc(cmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(cmd)}">复制命令</button></div>
-      <p class="sm mut">安装完成后在终端运行 <code>labmon login</code>；后续新装 AI 客户端可运行 <code>labmon skill sync</code>，升级用 <code>labmon update</code>。</p>
+      <div class="account-command"><code tabindex="0" aria-label="${esc(t("member.acct_cli_cmd_aria"))}">${esc(cmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(cmd)}">${esc(t("member.acct_cli_copy_cmd"))}</button></div>
+      <p class="sm mut">${t("member.acct_cli_after", {login: "<code>labmon login</code>", sync: "<code>labmon skill sync</code>", update: "<code>labmon update</code>"})}</p>
       <details class="dfold account-ai-preview">
-        <summary class="sm mut">无 GitHub / 离线环境备用</summary>
+        <summary class="sm mut">${esc(t("member.acct_cli_offline_sum"))}</summary>
         <div class="cli-extra">
           ${offlineBlock}
         </div>
@@ -1400,8 +1423,8 @@ function clientSec(M) {
       ${manualSshFold}
     </div>
   </div>`;
-  return dSec("安装与上手", body,
-    `${helpTip("acc_cli")}${M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : ""}`);
+  return dSec(t("member.acct_cli_sec_title"), body,
+    `${helpTip("acc_cli")}${M.commit ? `<span class="sm mut" ${tip(t("member.acct_cli_ver_tip_board", {ver: M.commit.slice(0, 7)}))}>${esc(t("member.acct_cli_tool_lbl"))}</span>` : ""}`);
 }
 // Colab 额度有无同步判定与 90 天 FIFO 批次渲染（#700/#1173，供 #/colab 与 /api/me 同步共用）
 const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || c.subscription || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
@@ -1409,36 +1432,36 @@ function colabLotsHtml(C, now) {
   const lots = Array.isArray(C.lots) ? C.lots : [];
   if (!lots.length || (!C.showSingle && !C.subscription && lots.length <= 1)) return "";
   const items = lots.map(x => {
-    const src = x.sub && x.grant_date ? `${esc(x.grant_date)} 发放` : (x.pre ? "额外/记账前" : "批次账");
-    let expTxt = '<span class="mut">到期日未填</span>';
+    const src = x.sub && x.grant_date ? esc(t("member.acct_lot_grant", {date: x.grant_date})) : esc(t(x.pre ? "member.acct_lot_pre" : "member.acct_lot_batch"));
+    let expTxt = `<span class="mut">${esc(t("member.acct_lot_no_exp"))}</span>`;
     if (x.exp_date) {
       const days = x.exp != null ? Math.floor((x.exp - now) / 86400) : null;
       const cls = days != null && days <= 0 ? "color:var(--bad);font-weight:600" : (days != null && days <= 3 ? "color:var(--warn);font-weight:600" : "");
-      const left = days == null ? "" : (days < 0 ? `（已过期 ${-days} 天）` : (days === 0 ? "（今日到期）" : `（剩 ${days} 天）`));
-      expTxt = `<span${cls ? ` style="${cls}"` : ""}>${esc(x.exp_date)} 到期${left}</span>`;
+      const left = days == null ? "" : (days < 0 ? t("member.acct_lot_expired", {days: -days}) : (days === 0 ? t("member.acct_lot_today") : t("member.acct_lot_left", {days})));
+      expTxt = `<span${cls ? ` style="${cls}"` : ""}>${esc(t("member.acct_lot_exp_lbl", {date: x.exp_date, left}))}</span>`;
     }
     return `<span class="colab-lot-item"><span class="mut">${src}</span> · <b>${esc(String(x.cu))} CU</b> · ${expTxt}</span>`;
   }).join("");
-  return `<div class="colab-lots sm"><span class="colab-lots-lbl mut">按 FIFO 消耗顺序：</span><div class="colab-lots-list">${items}</div></div>`;
+  return `<div class="colab-lots sm"><span class="colab-lots-lbl mut">${esc(t("member.acct_lot_fifo"))}</span><div class="colab-lots-list">${items}</div></div>`;
 }
-const accountList = xs => xs?.length ? xs.map(esc).join("、") : "没有";
+const accountList = xs => xs?.length ? xs.map(esc).join(t("member.acct_sep_enum")) : esc(t("member.acct_none"));
 const poolEntryHtml = pid => {
   const s = String(pid || "");
   const p = (D.pool?.pools || []).find(x => (x.host_id || (x.id === "pool" ? "pool" : `pool:${x.id}`)) === s || x.id === s);
   const entry = p?.host_id || (s === "pool" || s.startsWith("pool:") ? s : `pool:${s}`);
   return p?.label && p.label !== entry ? `${esc(p.label)}（<code>${esc(entry)}</code>）` : `<code>${esc(entry)}</code>`;
 };
-const ME_TABS = [["overview", "账号与安装"], ["push", "通知推送"], ["security", "安全与令牌"]];
+const meTabsList = () => [["overview", t("member.acct_tab_overview")], ["push", t("member.acct_tab_push")], ["security", t("member.acct_tab_security")]];
 function meTabs(tab) {
-  return `<nav class="ftabs" aria-label="账号设置">${ME_TABS.map(([k, label]) =>
-    `<a class="ftab${tab === k ? " on" : ""}" href="#/me${k === "overview" ? "" : "/" + k}"${tab === k ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
+  return `<nav class="ftabs" aria-label="${esc(t("member.acct_tabs_aria"))}">${meTabsList().map(([k, label]) =>
+    `<a class="ftab${tab === k ? " on" : ""}" href="#/me${k === "overview" ? "" : "/" + k}"${tab === k ? ' aria-current="page"' : ""}>${esc(label)}</a>`).join("")}</nav>`;
 }
 function accountFormSubPop(k, name, label, fields) {
   return {
     open: popIs("acc-" + k, name),
     keep: true,
     body: () => `<form class="aform acc-pop-form" data-accf="${k}" method="post" autocomplete="on">
-    ${fields}${accLine("pop")}<div class="pop-b"><button class="btn pri" type="submit" ${ACC.busy ? "disabled" : ""}>${label}</button>${popX}</div></form>`,
+    ${fields}${accLine("pop")}<div class="pop-b"><button class="btn pri" type="submit" ${ACC.busy ? "disabled" : ""}>${label}</button>${popXBtn()}</div></form>`,
     go: null,
   };
 }
@@ -1451,18 +1474,18 @@ function avatarRemoveSubPop(M) {
   return {
     open: popIs("acc-avrm", M.name),
     keep: false,
-    body: () => `<b>恢复默认头像？</b><div class="rn-note">将删除当前自定义图片头像，改回文字缩写圆章。</div>${accLine("pop")}`,
-    go: () => `<button type="button" class="btn pri dz" data-acc="av-rmgo" ${ACC.busy ? "disabled" : ""}>确认恢复</button>`,
+    body: () => `<b>${esc(t("member.acct_av_rm_title"))}</b><div class="rn-note">${esc(t("member.acct_av_rm_note"))}</div>${accLine("pop")}`,
+    go: () => `<button type="button" class="btn pri dz" data-acc="av-rmgo" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_av_rm_go"))}</button>`,
   };
 }
 // 「我的账号」页头那句能做什么（#15）：浏览器登录的按角色说人话；令牌打开的按令牌的作用域说它能做的事（scope_info 的说明），不列作用域名
 function meCan(M, info) {
-  const fleet = "他人服务器、人员管理与平台操作只有管理员看得到";
-  if (M.account) return M.admin ? `可以管理全部项目、主机与账号${M.ops ? "，也能做平台操作（续租、开关机、换人、借卡）" : `；平台操作：${OPS_NOTE}`}。`
-    : M.write ? `可以查看能用的主机、本人共享盘与自己持有的服务器，管理自己的项目（调度、配置、登记与归档）。${fleet}。`
-    : `可以查看能用的主机、本人共享盘与自己持有的服务器，不能改项目。${fleet}。`;
+  const fleet = t("member.acct_can_fleet");
+  if (M.account) return M.admin ? (M.ops ? t("member.acct_can_admin_ops") : t("member.acct_can_admin_noops", {note: opsNoteText()}))
+    : M.write ? t("member.acct_can_write", {fleet})
+    : t("member.acct_can_read", {fleet});
   const ss = Object.keys(info).length ? Object.keys(info).filter(s => M.scopes.includes(s)) : M.scopes;
-  return `这个令牌能做：${ss.map(s => info[s]?.[1] || info[s]?.[0] || s).join("；")}。`;
+  return t("member.acct_can_token", {items: ss.map(s => info[s]?.[1] || info[s]?.[0] || s).join(t("member.acct_sep_semi"))});
 }
 
 /* ---------- 外部主机右侧抽屉（#/ext/new、#/ext/<id>、#/ext/share/<id>）：
@@ -1524,25 +1547,25 @@ function userPickerFiltered(list, {exclude = "", excludeList = null, query = "",
   if (!q) return base;
   return base.filter(u => u.name.toLowerCase().includes(q) || (u.person && u.person.toLowerCase().includes(q)));
 }
-function userPickerChipsHtml({key, mode = "multi", selected, exclude = "", excludeList = null, lockedBadges = null, query = "", disabled = false, emptyText = "没有匹配的成员"} = {}) {
+function userPickerChipsHtml({key, mode = "multi", selected, exclude = "", excludeList = null, lockedBadges = null, query = "", disabled = false, emptyText = ""} = {}) {
   const list = extCandsList();
   if (list === null) {
     if (EXT_CANDS.err) {
-      return `<div class="rn-err">加载成员列表失败：${esc(EXT_CANDS.err)} <button type="button" class="lnk" data-upick-act="reload">重试</button></div>`;
+      return `<div class="rn-err">${esc(t("member.acct_upick_err", {err: EXT_CANDS.err}))} <button type="button" class="lnk" data-upick-act="reload">${esc(t("member.acct_retry"))}</button></div>`;
     }
-    return `<div class="upick-empty">${EXT_CANDS.load ? "正在加载成员列表…" : "暂无成员数据"}</div>`;
+    return `<div class="upick-empty">${esc(t(EXT_CANDS.load ? "member.acct_upick_loading" : "member.acct_upick_no_data"))}</div>`;
   }
   const selArr = Array.isArray(selected) ? selected : (selected ? [selected] : []);
   const selLow = new Set(selArr.map(x => String(x || "").toLowerCase()));
   const items = userPickerFiltered(list, {exclude, excludeList, query, selected: selArr});
-  if (!items.length) return `<div class="upick-empty">${esc(emptyText)}</div>`;
+  if (!items.length) return `<div class="upick-empty">${esc(emptyText || t("member.acct_upick_empty"))}</div>`;
   const ready = extCandsReady();
   return items.map(u => {
     const low = u.name.toLowerCase();
     const lockedLbl = lockedBadges && Object.prototype.hasOwnProperty.call(lockedBadges, low) ? lockedBadges[low] : "";
     const on = !lockedLbl && selLow.has(low);
     const dis = disabled || !!lockedLbl;
-    const gone = ready && u.missing ? `<span class="badge b-warn tag-sm">账号不存在</span>` : "";
+    const gone = ready && u.missing ? `<span class="badge b-warn tag-sm">${esc(t("member.acct_upick_missing"))}</span>` : "";
     return `<button type="button" class="upick-chip${on ? " on" : ""}${lockedLbl ? " is-locked" : ""}" role="${mode === "single" ? "radio" : "checkbox"}" aria-checked="${on}" data-upick="${esc(key)}" data-upick-mode="${mode}" data-u="${esc(u.name)}" ${dis ? "disabled" : ""}>
       ${accAv(u.name, " xs", u.avatar_v)}
       <span class="upick-name">${esc(u.name)}</span>
@@ -1551,20 +1574,20 @@ function userPickerChipsHtml({key, mode = "multi", selected, exclude = "", exclu
     </button>`;
   }).join("");
 }
-function renderUserPicker({key, mode = "multi", selected, exclude = "", excludeList = null, lockedBadges = null, query = "", disabled = false, emptyText = "没有匹配的成员"} = {}) {
+function renderUserPicker({key, mode = "multi", selected, exclude = "", excludeList = null, lockedBadges = null, query = "", disabled = false, emptyText = ""} = {}) {
   const selArr = Array.isArray(selected) ? selected : (selected ? [selected] : []);
   const cnt = selArr.length;
   const barTools = mode === "multi"
-    ? `<span class="sm mut upick-cnt" data-upick-cnt="${esc(key)}">已选 ${cnt} 人</span>
-       <button type="button" class="btn mini-btn" data-upick-act="all" data-upick-key="${esc(key)}" ${disabled ? "disabled" : ""}>全选</button>
-       <button type="button" class="btn mini-btn" data-upick-act="clear" data-upick-key="${esc(key)}" ${disabled || !cnt ? "disabled" : ""}>清空</button>`
-    : `<span class="sm mut upick-cnt" data-upick-cnt="${esc(key)}">${selArr[0] ? `已选：${esc(selArr[0])}` : "未选择"}</span>`;
+    ? `<span class="sm mut upick-cnt" data-upick-cnt="${esc(key)}">${esc(t("member.acct_upick_cnt", {n: cnt}))}</span>
+       <button type="button" class="btn mini-btn" data-upick-act="all" data-upick-key="${esc(key)}" ${disabled ? "disabled" : ""}>${esc(t("member.acct_upick_all"))}</button>
+       <button type="button" class="btn mini-btn" data-upick-act="clear" data-upick-key="${esc(key)}" ${disabled || !cnt ? "disabled" : ""}>${esc(t("member.acct_clear"))}</button>`
+    : `<span class="sm mut upick-cnt" data-upick-cnt="${esc(key)}">${esc(selArr[0] ? t("member.acct_upick_sel", {name: selArr[0]}) : t("member.acct_upick_unsel"))}</span>`;
   return `<div class="upick" data-upick-box="${esc(key)}" data-upick-mode="${mode}" data-upick-ex="${esc(exclude || "")}">
     <div class="upick-bar">
-      <input class="ain upick-q" type="search" data-upick-q="${esc(key)}" value="${esc(query || "")}" placeholder="按账号或姓名筛选…" autocomplete="off" ${disabled ? "disabled" : ""}>
+      <input class="ain upick-q" type="search" data-upick-q="${esc(key)}" value="${esc(query || "")}" placeholder="${esc(t("member.acct_upick_ph"))}" autocomplete="off" ${disabled ? "disabled" : ""}>
       ${barTools}
     </div>
-    <div class="upick-grid" role="${mode === "single" ? "radiogroup" : "group"}" aria-label="${mode === "single" ? "选择机主账号" : "选择成员"}">${userPickerChipsHtml({key, mode, selected: selArr, exclude, excludeList, lockedBadges, query, disabled, emptyText})}</div>
+    <div class="upick-grid" role="${mode === "single" ? "radiogroup" : "group"}" aria-label="${esc(t(mode === "single" ? "member.acct_upick_owner_aria" : "member.acct_upick_mem_aria"))}">${userPickerChipsHtml({key, mode, selected: selArr, exclude, excludeList, lockedBadges, query, disabled, emptyText})}</div>
   </div>`;
 }
 function userPickerSearch(el) {
@@ -1585,7 +1608,7 @@ function userPickerSearch(el) {
       lockedBadges: locked,
       query: el.value,
       disabled: !LIVE || CED.busy,
-      emptyText: "没有可邀请的其他账号",
+      emptyText: t("member.acct_upick_colab_empty"),
     });
     return;
   }
@@ -1753,7 +1776,7 @@ function extWCommit(user, raw) {
   if (!s) return render(false);
   const v = Number(s);
   if (!Number.isFinite(v) || v <= 0 || v > 1000) {
-    EXT.err = "成员调度权重要写 0 到 1000 之间的正数";
+    EXT.err = t("member.acct_ext_w_err");
     return render(false);
   }
   extWeightSet(user, v);
@@ -1792,12 +1815,12 @@ async function extLoad(id) {
     if (st.team) {
       st.choices = (j.hosts || []).filter(h => canShareHost(h) && (id ? h.id === id && h.users?.length : !h.users?.length));
       if (st.choices.length) selectSharedHost(st, st.choices[0]);
-      else if (id) st.err = "主机已停止共享或不可管理";
+      else if (id) st.err = t("member.acct_ext_gone");
       st.loading = false;
       return render(false);
     }
     const h = (j.hosts || []).find(x => x.id === id);
-    if (!h) { st.err = `找不到外部主机 ${id}（或无权访问）`; st.loading = false; return render(false); }
+    if (!h) { st.err = t("member.acct_ext_not_found", {id}); st.loading = false; return render(false); }
     st.form = extDefaultForm(h);
     st.origShared = [...st.form.users];
     st.origAllMembers = !!st.form.allMembers;
@@ -1936,12 +1959,12 @@ function extRevokedInfo(st) {
   return {revoked, running, queued, queues, byUser};
 }
 function extCandsErrHtml() {
-  return `<div class="rn-err">加载成员列表失败：${esc(EXT_CANDS.err)} <button type="button" class="lnk" data-upick-act="reload">重试</button></div>`;
+  return `<div class="rn-err">${esc(t("member.acct_upick_err", {err: EXT_CANDS.err}))} <button type="button" class="lnk" data-upick-act="reload">${esc(t("member.acct_retry"))}</button></div>`;
 }
 function extPublicMemRowsHtml(st, dis, mm = extMemberModel(st.form)) {
   if (!(Array.isArray(D.accounts) && D.accounts.length) && extCandsList() === null) {
     if (EXT_CANDS.err) return extCandsErrHtml();
-    return `<div class="empty">${EXT_CANDS.load ? "正在加载成员列表…" : "暂无成员数据"}</div>`;
+    return `<div class="empty">${esc(t(EXT_CANDS.load ? "member.acct_upick_loading" : "member.acct_upick_no_data"))}</div>`;
   }
   const f = st.form;
   const q = String(st.pickQ?.users || "").trim().toLowerCase();
@@ -1955,7 +1978,7 @@ function extPublicMemRowsHtml(st, dis, mm = extMemberModel(st.form)) {
   const rows = filtered.map(u => memberRowHtml(u, u.checked ? wByUser.get(u.low) : null,
     {allMembers: f.allMembers, lock: !!dis || f.allMembers, memAttr: 'data-extf="ext_mem"', memVal: u.name, cap})).join("");
   return (EXT_CANDS.err ? extCandsErrHtml() : "")
-    + (rows || `<div class="empty">${q ? "没有匹配的成员" : "还没有已开通的普通用户账号（可在「人员与账号」开通）。"}</div>`);
+    + (rows || `<div class="empty">${esc(t(q ? "member.acct_ext_no_match" : "member.acct_ext_no_users"))}</div>`);
 }
 function extSearchInput(el) {
   if (!EXT) return;
@@ -2078,7 +2101,7 @@ async function extAct(act, d = {}) {
     const isPub = !!ME?.admin && f.host_mode === "public";
     const ownerVal = ME?.admin ? (isPub ? "" : (f.owner || ME.name || "").trim()) : (ME?.name || "");
     if (ME?.admin && !isPub && !ownerVal) {
-      st.err = "请先为个人私有主机选择一位机主账号";
+      st.err = t("member.acct_ext_need_owner");
       if (st.isNew) st.manualOpen = true;
       return render(false);
     }
@@ -2108,8 +2131,8 @@ async function extAct(act, d = {}) {
       allow_shared_gpu: !!f.allow_shared_gpu,
       allow_outside_root: !!f.allow_outside_root,
     };
-    if (st.isNew && !body.id) { st.err = "请填写主机 id（小写字母、数字、- 或 _）"; st.manualOpen = true; return render(false); }
-    if (!isAg && !ME?.admin && !body.ssh) { st.err = "请填写 SSH 地址（如 user@203.0.113.10），或切换为客户端直连模式"; if (st.isNew) st.manualOpen = true; return render(false); }
+    if (st.isNew && !body.id) { st.err = t("member.acct_ext_need_id"); st.manualOpen = true; return render(false); }
+    if (!isAg && !ME?.admin && !body.ssh) { st.err = t("member.acct_ext_need_ssh"); if (st.isNew) st.manualOpen = true; return render(false); }
     st.busy = true; st.err = st.msg = null; render(false);
     try {
       const url = st.isNew ? "api/hosts/external" : `api/hosts/external/${encodeURIComponent(st.id)}`;
@@ -2129,7 +2152,7 @@ async function extAct(act, d = {}) {
       if (j.agent_token_info) st.agentInfo = j.agent_token_info;
       if (j.agent_guide) st.agentGuide = j.agent_guide;
       if (j.host?.agent) st.agentRT = j.host.agent;
-      st.msg = j.msg || "已保存";
+      st.msg = j.msg || t("member.acct_ext_saved");
       if (typeof standaloneMetaInvalidate === "function") standaloneMetaInvalidate();
       if (ME?.admin) collectNow(true); else poll();
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); if (st.isNew) st.manualOpen = true; } }
@@ -2156,7 +2179,7 @@ async function extAct(act, d = {}) {
       if (EXT === st && st.visit === visit) {
         st.key = {pubkey: j.pubkey, fingerprint: j.fingerprint, auth_cmd: j.auth_cmd};
         st.keyFresh = true;
-        st.msg = j.msg || "已轮换专用密钥";
+        st.msg = j.msg || t("member.acct_ext_key_rotated");
       }
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); if (st.isNew) st.manualOpen = true; } }
     if (EXT === st && st.visit === visit) { st.busy = false; render(false); }
@@ -2173,7 +2196,7 @@ async function extAct(act, d = {}) {
         st.agentInfo = j.token_info || null;
         st.agentGuide = j.agent_guide || null;
         st.keyFresh = true;
-        st.msg = j.msg || "已轮换 Agent 令牌";
+        st.msg = j.msg || t("member.acct_ext_tok_rotated");
       }
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); if (st.isNew) st.manualOpen = true; } }
     if (EXT === st && st.visit === visit) { st.busy = false; render(false); }
@@ -2199,19 +2222,20 @@ async function extAct(act, d = {}) {
 function extRevokeConfirmBox(st, dis) {
   const rc = st.revokeConfirm;
   if (!rc) return "";
-  const names = rc.revoked.map(esc).join("、");
+  const sep = t("member.acct_sep_enum"), semi = t("member.acct_sep_semi");
+  const names = rc.revoked.map(esc).join(sep);
   const details = rc.byUser.map(x => {
-    const bits = [x.running ? `${x.running} 个在跑任务` : "", x.queued ? `${x.queued} 个待跑任务` : "", !x.queued && x.queues ? `${x.queues} 条已登记队列` : ""].filter(Boolean);
-    return `${esc(x.name)}：${bits.join("、")}`;
-  }).join("；");
-  return `<div class="ext-rev-box" role="alertdialog" aria-label="确认撤回共享">
-    <b>${rc.withdraw ? "确认收回共享？主机接入配置会保留。" : `确认撤回 ${names} 的共享授权？`}</b>
-    <div class="sm mut">收回后不再启动新任务，在跑任务默认继续到结束。受影响的项目会收到通知。</div>
-    ${rc.running > 0 ? `<label class="sm pop-ck"><input type="checkbox" data-extf="forceStopRevoked" ${rc.forceStop ? "checked" : ""} ${dis}> 同时终止本机上受影响的 ${rc.running} 个在跑任务</label>` : ""}
-    ${details ? `<div class="sm mut">当前本机占用明细：${details}</div>` : ""}
+    const bits = [x.running ? t("member.acct_ext_rev_run", {n: x.running}) : "", x.queued ? t("member.acct_ext_rev_queued", {n: x.queued}) : "", !x.queued && x.queues ? t("member.acct_ext_rev_queues", {n: x.queues}) : ""].filter(Boolean);
+    return `${esc(x.name)}: ${bits.join(sep)}`;
+  }).join(semi);
+  return `<div class="ext-rev-box" role="alertdialog" aria-label="${esc(t("member.acct_ext_rev_aria"))}">
+    <b>${rc.withdraw ? esc(t("member.acct_ext_rev_withdraw")) : t("member.acct_ext_rev_members", {names})}</b>
+    <div class="sm mut">${esc(t("member.acct_ext_rev_note"))}</div>
+    ${rc.running > 0 ? `<label class="sm pop-ck"><input type="checkbox" data-extf="forceStopRevoked" ${rc.forceStop ? "checked" : ""} ${dis}> ${esc(t("member.acct_ext_rev_force", {n: rc.running}))}</label>` : ""}
+    ${details ? `<div class="sm mut">${t("member.acct_ext_rev_detail", {details})}</div>` : ""}
     <div class="ext-rev-acts">
-      <button type="button" class="btn pri${rc.forceStop ? " dz" : ""}" data-ext="save-confirm" ${dis}>${rc.forceStop ? "确认撤回并终止在跑任务" : "确认收回共享"}</button>
-      <button type="button" class="btn" data-ext="save-cancel" ${dis}>取消</button>
+      <button type="button" class="btn pri${rc.forceStop ? " dz" : ""}" data-ext="save-confirm" ${dis}>${esc(t(rc.forceStop ? "member.acct_ext_rev_go_force" : "member.acct_ext_rev_go"))}</button>
+      <button type="button" class="btn" data-ext="save-cancel" ${dis}>${esc(t("member.acct_cancel"))}</button>
     </div>
   </div>`;
 }
@@ -2222,13 +2246,13 @@ function extPublicAuthWeightHtml(st, dis) {
   const mm = extMemberModel(f), wRows = mm.wRows, totW = mm.totW;
   const anyCustomW = wRows.some(r => Math.abs(r.weight - 1) >= 1e-9);
   const hostGpus = ((D.hosts || []).find(x => x.id === st.id)?.status?.info?.gpus || []).length;
-  const scopeSeg = `<div class="field ext-span"><span>开放成员</span><div class="seg form-seg" role="radiogroup" aria-label="开放成员">
-      <button type="button" role="radio" aria-checked="${!!f.allMembers}" class="${f.allMembers ? "on" : ""}" data-extseg="user_scope" data-val="all" ${dis}>全员开放</button>
-      <button type="button" role="radio" aria-checked="${!f.allMembers}" class="${!f.allMembers ? "on" : ""}" data-extseg="user_scope" data-val="pick" ${dis}>指定成员</button>
+  const scopeSeg = `<div class="field ext-span"><span>${esc(t("member.acct_ext_scope_lbl"))}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_ext_scope_lbl"))}">
+      <button type="button" role="radio" aria-checked="${!!f.allMembers}" class="${f.allMembers ? "on" : ""}" data-extseg="user_scope" data-val="all" ${dis}>${esc(t("member.acct_ext_scope_all"))}</button>
+      <button type="button" role="radio" aria-checked="${!f.allMembers}" class="${!f.allMembers ? "on" : ""}" data-extseg="user_scope" data-val="pick" ${dis}>${esc(t("member.acct_ext_scope_pick"))}</button>
     </div></div>`;
   const poolSel = isAnchored && pools.length > 1
     ? (pools.length <= 4
-        ? `<div class="wqs ext-pool-chips" role="radiogroup" aria-label="选择共有池">${pools.map(p => {
+        ? `<div class="wqs ext-pool-chips" role="radiogroup" aria-label="${esc(t("member.acct_ext_pool_aria"))}">${pools.map(p => {
             const on = p.id === wpObj.id;
             return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-extseg="weight_pool" data-val="${esc(p.id)}" ${dis}>${esc(p.label || p.id)}</button>`;
           }).join("")}</div>`
@@ -2238,38 +2262,38 @@ function extPublicAuthWeightHtml(st, dis) {
             active: true,
             options: pools.map(p => ({value: p.id, label: p.label || p.id})),
             open: popIs("menu:fm:ext:weight_pool", ""),
-            ariaLabel: "选择共有池",
+            ariaLabel: t("member.acct_ext_pool_aria"),
             cls: "fm-form fm-sm",
             attrs: dis.trim(),
           }))
     : "";
   const modeSeg = pools.length
-    ? `<div class="ext-w-bar"><div class="seg form-seg" role="radiogroup" aria-label="成员权重来源">
-        <button type="button" role="radio" aria-checked="${isAnchored}" class="${isAnchored ? "on" : ""}" data-extseg="weight_mode" data-val="pool" ${dis}>同步共有池权重</button>
-        <button type="button" role="radio" aria-checked="${!isAnchored}" class="${!isAnchored ? "on" : ""}" data-extseg="weight_mode" data-val="local" ${dis}>本机单独配置</button>
+    ? `<div class="ext-w-bar"><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_ext_wsrc_aria"))}">
+        <button type="button" role="radio" aria-checked="${isAnchored}" class="${isAnchored ? "on" : ""}" data-extseg="weight_mode" data-val="pool" ${dis}>${esc(t("member.acct_ext_wsrc_pool"))}</button>
+        <button type="button" role="radio" aria-checked="${!isAnchored}" class="${!isAnchored ? "on" : ""}" data-extseg="weight_mode" data-val="local" ${dis}>${esc(t("member.acct_ext_wsrc_local"))}</button>
       </div>${poolSel}</div>` : "";
   const canEditW = !isAnchored;
   const resetBtn = canEditW && wRows.length
-    ? `<button type="button" class="btn mini-btn" data-ext="pwreset"${st.busy || !anyCustomW ? " disabled" : ""}>恢复均分</button>` : "";
+    ? `<button type="button" class="btn mini-btn" data-ext="pwreset"${st.busy || !anyCustomW ? " disabled" : ""}>${esc(t("member.acct_ext_w_reset"))}</button>` : "";
   const notice = isAnchored
-    ? `<div class="sm mut">当前同步自 ${esc(wpObj.label || wpObj.id)}。只改本机权重，请切换到「本机单独配置」。</div>` : "";
+    ? `<div class="sm mut">${esc(t("member.acct_ext_w_sync_note", {pool: wpObj.label || wpObj.id}))}</div>` : "";
   const barHtml = poolWeightBar(wRows, hostGpus, {id: "extwbar"});
   const admWeightRows = wRows.filter(r => r.admin).map(r => memberAdminRowHtml(r, {
     memAttr: 'data-extf="ext_mem"', memVal: r.raw, lock: !!dis,
     cap: memberWeightCapHtml(r, {totW, gpus: hostGpus, editW: f.editW, can: !!canEditW, busy: st.busy, dataAttr: "data-ext", winAttr: "data-extwin"}),
     actAttr: "data-ext", canRm: canEditW, busy: !!dis})).join("");
   const admAddHtml = canEditW && mm.adminsLeft.length
-    ? `<div class="pw-adms">${mm.adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-ext="pwaddadm" data-v="${esc(a.low)}"${dis}>+ 为管理员 ${esc(a.person || a.name)} 设权重</button>`).join("")}</div>` : "";
+    ? `<div class="pw-adms">${mm.adminsLeft.map(a => `<button type="button" class="btn mini-btn" data-ext="pwaddadm" data-v="${esc(a.low)}"${dis}>${esc(t("member.acct_ext_adm_add", {name: a.person || a.name}))}</button>`).join("")}</div>` : "";
   const searchBar = !f.allMembers
       ? `<div class="upick-bar" style="margin-bottom:6px">
-          <input class="ain upick-q" type="search" data-extq="users" value="${esc(st.pickQ?.users || "")}" placeholder="按账号或姓名筛选…" autocomplete="off" ${dis}>
-          <span class="sm mut">已选 ${(f.users || []).length} 人</span>
-          <button type="button" class="btn mini-btn" data-ext="mem_all" ${dis}>全选</button>
-          <button type="button" class="btn mini-btn" data-ext="mem_clear" ${dis || !(f.users || []).length ? "disabled" : ""}>清空</button>
+          <input class="ain upick-q" type="search" data-extq="users" value="${esc(st.pickQ?.users || "")}" placeholder="${esc(t("member.acct_upick_ph"))}" autocomplete="off" ${dis}>
+          <span class="sm mut">${esc(t("member.acct_upick_cnt", {n: (f.users || []).length}))}</span>
+          <button type="button" class="btn mini-btn" data-ext="mem_all" ${dis}>${esc(t("member.acct_upick_all"))}</button>
+          <button type="button" class="btn mini-btn" data-ext="mem_clear" ${dis || !(f.users || []).length ? "disabled" : ""}>${esc(t("member.acct_clear"))}</button>
         </div>` : "";
   const listHtml = `${searchBar}<div class="pl-list" id="ext-pub-memlist">${extPublicMemRowsHtml(st, dis, mm)}</div>${admWeightRows ? `<div class="pl-list">${admWeightRows}</div>` : ""}${admAddHtml}`;
   const weightSec = `<div class="field ext-span" style="margin-top:4px">
-      <div class="ext-w-hd"><b>成员调度权重</b>${helpTip("pool_weight")}<span class="sp"></span>${resetBtn}</div>
+      <div class="ext-w-hd"><b>${esc(t("member.acct_ext_w_title"))}</b>${helpTip("pool_weight")}<span class="sp"></span>${resetBtn}</div>
       ${modeSeg}${notice}${barHtml}${listHtml}
     </div>`;
   return `${scopeSeg}${weightSec}`;
@@ -2287,7 +2311,7 @@ function selectSharedHost(st, h) {
   const source = h.weight_pool || st.defaultPool;
   if (source && !extPoolById(source)) {
     st.form = null;
-    st.err = "算力池列表已变化，请刷新后重试";
+    st.err = t("member.acct_ext_pools_changed");
     return;
   }
   extApplyAnchorPool(f, source, h.member_weights);
@@ -2301,13 +2325,13 @@ function sharedDrawer(id) {
     extCandsNeed();
   }
   const st = EXT, f = st.form, dis = st.busy ? "disabled" : "";
-  const title = id ? "编辑共享主机" : "添加共享主机";
-  const hint = '尚未接入的机器，请先到<a href="#/hosts/custom">主机页</a>点「+ 接入主机」。';
-  const head = dHead(`<span class="fav">${icon("server")}</span>`, title, id ? esc(f?.label || id) : "");
+  const title = t(id ? "member.acct_sh_edit_title" : "member.acct_sh_add_title");
+  const hint = `${esc(t("member.acct_sh_hint_pre"))}<a href="#/hosts/custom">${esc(t("member.acct_sh_hint_link"))}</a>${esc(t("member.acct_sh_hint_post"))}`;
+  const head = dHead(`<span class="fav">${icon("server")}</span>`, esc(title), id ? esc(f?.label || id) : "");
   const err = st.err ? `<div class="rn-err">${esc(st.err)}</div>` : "";
-  if (!f) return head + `<div class="db">${err || (st.loading ? "正在读取主机…" : "暂无可添加的公共独立机。" + hint)}</div>`;
+  if (!f) return head + `<div class="db">${err || (st.loading ? esc(t("member.acct_sh_loading")) : esc(t("member.acct_sh_empty")) + hint)}</div>`;
   const choicesCtl = st.choices.length <= 4
-    ? `<div class="wqs" role="radiogroup" aria-label="独立主机">${st.choices.map(h => {
+    ? `<div class="wqs" role="radiogroup" aria-label="${esc(t("member.acct_sh_host_lbl"))}">${st.choices.map(h => {
         const on = h.id === st.id;
         return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-extseg="shared_host" data-val="${esc(h.id)}" ${dis}>${esc(h.label || h.id)}</button>`;
       }).join("")}</div>`
@@ -2317,15 +2341,15 @@ function sharedDrawer(id) {
         active: true,
         options: st.choices.map(h => ({value: h.id, label: h.label || h.id})),
         open: popIs("menu:fm:ext:shared_host", ""),
-        ariaLabel: "独立主机",
+        ariaLabel: t("member.acct_sh_host_lbl"),
         cls: "fm-form",
         attrs: dis.trim(),
       });
-  const choices = id ? "" : `<div class="field ext-span"><span>独立主机</span>${choicesCtl}</div><div class="sm mut ext-span">${hint}</div>`;
+  const choices = id ? "" : `<div class="field ext-span"><span>${esc(t("member.acct_sh_host_lbl"))}</span>${choicesCtl}</div><div class="sm mut ext-span">${hint}</div>`;
   const actions = st.revokeConfirm ? extRevokeConfirmBox(st, dis) : `<div class="rn">
-    <button class="btn pri" type="button" data-ext="save" ${dis}>${st.busy ? "保存中…" : "保存"}</button>
-    ${id ? `<button class="btn dz" type="button" data-ext="withdraw" ${dis}>收回共享</button>` : ""}
-    <button class="btn" type="button" data-dclose ${dis}>取消</button></div>`;
+    <button class="btn pri" type="button" data-ext="save" ${dis}>${esc(t(st.busy ? "member.acct_saving" : "member.acct_save"))}</button>
+    ${id ? `<button class="btn dz" type="button" data-ext="withdraw" ${dis}>${esc(t("member.acct_sh_withdraw"))}</button>` : ""}
+    <button class="btn" type="button" data-dclose ${dis}>${esc(t("member.acct_cancel"))}</button></div>`;
   return head + `<div class="db"><div class="card aform ext-grid">${choices}${extPublicAuthWeightHtml(st, dis)}</div></div>
     <footer class="dft">${err}${actions}</footer>`;
 }
@@ -2340,7 +2364,7 @@ async function saveSharedHost(st, act) {
   }
   const users = withdraw ? [] : f.allMembers ? ["*"] : f.users;
   if (!withdraw && !users.length) {
-    st.err = "请至少选择一位成员";
+    st.err = t("member.acct_sh_need_member");
     return render(false);
   }
   if (act !== "save-confirm") {
@@ -2366,7 +2390,7 @@ async function saveSharedHost(st, act) {
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     standaloneMetaInvalidate();
     if (EXT === st) {
-      poolMsg(j.msg || "已保存共享设置");
+      poolMsg(j.msg || t("member.acct_sh_saved"));
       closeDrw();
     }
     return collectNow(false);
@@ -2401,93 +2425,94 @@ function extHostDrawer(id, mode = "") {
 
   // 公共机只改归属，个人机保留机主选人。
   const ownerSec = ME?.admin
-    ? `<div class="field ext-span"><span>主机归属</span><div class="seg form-seg" role="radiogroup" aria-label="主机归属">
-        <button type="button" role="radio" aria-checked="${!isPersonal}" class="${!isPersonal ? "on" : ""}" data-extseg="host_mode" data-val="public" ${dis}>实验室公共固定机</button>
-        <button type="button" role="radio" aria-checked="${isPersonal}" class="${isPersonal ? "on" : ""}" data-extseg="host_mode" data-val="personal" ${dis}>个人私有主机</button>
-      </div><div class="sm mut">${!isPersonal ? "接入后，到「算力池 → 共享主机」开放给团队。" : "归属指定机主本人管理（支持再共享给其他成员，有空资源时机主项目非抢占优先）"}</div></div>
-      ${isPersonal ? `<div class="field ext-span"><span>选择机主</span>${renderUserPicker({key: "owner", mode: "single", selected: effOwner, query: st.pickQ.owner, disabled: !!dis, emptyText: "没有匹配的账号"})}</div>` : ""}`
-    : `<div class="sm mut ext-span">归属：<b>${esc(ME?.name || "本人")}</b>（个人主机，最多 3 台；可在下方选择共享给指定成员）</div>`;
+    ? `<div class="field ext-span"><span>${esc(t("member.acct_ext_owner_lbl"))}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_ext_owner_lbl"))}">
+        <button type="button" role="radio" aria-checked="${!isPersonal}" class="${!isPersonal ? "on" : ""}" data-extseg="host_mode" data-val="public" ${dis}>${esc(t("member.acct_ext_mode_pub"))}</button>
+        <button type="button" role="radio" aria-checked="${isPersonal}" class="${isPersonal ? "on" : ""}" data-extseg="host_mode" data-val="personal" ${dis}>${esc(t("member.acct_ext_mode_pers"))}</button>
+      </div><div class="sm mut">${esc(t(!isPersonal ? "member.acct_ext_mode_pub_desc" : "member.acct_ext_mode_pers_desc"))}</div></div>
+      ${isPersonal ? `<div class="field ext-span"><span>${esc(t("member.acct_ext_pick_owner"))}</span>${renderUserPicker({key: "owner", mode: "single", selected: effOwner, query: st.pickQ.owner, disabled: !!dis, emptyText: t("member.acct_ext_no_owner_match")})}</div>` : ""}`
+    : `<div class="sm mut ext-span">${t("member.acct_ext_owner_self", {name: `<b>${esc(ME?.name || t("member.acct_ext_owner_me_fallback"))}</b>`})}</div>`;
 
   const sharePickerHtml = isPersonal
-    ? `<div class="field ext-span"><span>共享给其他成员（可选）</span>
-        ${renderUserPicker({key: "users", mode: "multi", selected: f.users, exclude: effOwner, query: st.pickQ.users, disabled: !!dis, emptyText: "暂无其他可共享成员"})}
-        <div class="sm mut">留空为纯个人私有；被共享成员（含管理员）仅可用本人项目与目录围栏，无主机管理权；有空资源时机主项目非抢占优先。撤回共享默认温和收尾。</div></div>`
+    ? `<div class="field ext-span"><span>${esc(t("member.acct_ext_share_opt"))}</span>
+        ${renderUserPicker({key: "users", mode: "multi", selected: f.users, exclude: effOwner, query: st.pickQ.users, disabled: !!dis, emptyText: t("member.acct_ext_share_empty")})}
+        <div class="sm mut">${esc(t("member.acct_ext_share_desc"))}</div></div>`
     : "";
 
+  const agentState = st.agentRT?.online ? t("member.acct_ext_ag_online") : st.agentInfo?.prefix ? t("member.acct_ext_ag_prefix", {prefix: st.agentInfo.prefix}) : t("member.acct_ext_ag_wait");
   const agentCard = isAg ? (st.agentTok || st.agentInfo ? `<div class="secret" role="status">
-      <div class="row wrap"><b>客户端直连令牌（免开 SSH）</b>
-        <span class="sm mut">${st.agentRT?.online ? "当前在线" : st.agentInfo?.prefix ? `前缀 ${esc(st.agentInfo.prefix)}…` : "等待首次连接"}</span><span class="sp"></span>
-        ${can && !st.isNew ? `<button class="btn mini-btn" type="button" data-ext="rotate_token" ${dis}>轮换令牌</button>` : ""}</div>
+      <div class="row wrap"><b>${esc(t("member.acct_ext_ag_title"))}</b>
+        <span class="sm mut">${esc(agentState)}</span><span class="sp"></span>
+        ${can && !st.isNew ? `<button class="btn mini-btn" type="button" data-ext="rotate_token" ${dis}>${esc(t("member.acct_ext_ag_rotate"))}</button>` : ""}</div>
       ${st.agentTok
-        ? `<div class="secret-sub-hd"><span class="sm mut">一次性主机令牌原文（仅显示这一次，看板只存哈希，仅绑定此主机且绝不开放任意 shell）：</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentTok)}">复制令牌</button></div>
+        ? `<div class="secret-sub-hd"><span class="sm mut">${esc(t("member.acct_ext_ag_tok_note"))}</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentTok)}">${esc(t("member.acct_ext_ag_copy_tok"))}</button></div>
            <code class="v" style="word-break:break-all">${esc(st.agentTok)}</code>`
-        : `<div class="sm mut" style="margin:4px 0">看板只存令牌哈希不保留明文；如需在目标机重新配置请点右上角「轮换令牌」。</div>`}
-      ${st.agentGuide?.install_cmd ? `<div class="secret-sub-hd"><span class="sm mut">macOS / Linux（先下载 <code>/api/client/agent.py</code> 到 <code>~/.local/share/labmon/labmon_agent.py</code>）：</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.install_cmd)}">复制常驻安装命令</button></div>
+        : `<div class="sm mut" style="margin:4px 0">${esc(t("member.acct_ext_ag_hash_note"))}</div>`}
+      ${st.agentGuide?.install_cmd ? `<div class="secret-sub-hd"><span class="sm mut">${t("member.acct_ext_ag_unix_note", {src: "<code>/api/client/agent.py</code>", dst: "<code>~/.local/share/labmon/labmon_agent.py</code>"})}</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.install_cmd)}">${esc(t("member.acct_ext_ag_copy_cmd"))}</button></div>
         <code class="v" style="word-break:break-all">${esc(st.agentGuide.install_cmd)}</code>` : ""}
-      ${st.agentGuide?.win_install_cmd ? `<div class="secret-sub-hd"><span class="sm mut">原生 Windows（PowerShell，免提权无弹窗计划任务；已装客户端也可直接 <code>python -m labmon.labmon_agent install …</code>）：</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.win_install_cmd)}">复制 Windows 安装命令</button></div>
+      ${st.agentGuide?.win_install_cmd ? `<div class="secret-sub-hd"><span class="sm mut">${t("member.acct_ext_ag_win_note", {cmd: "<code>python -m labmon.labmon_agent install …</code>"})}</span><button class="btn mini-btn" type="button" data-copy="${esc(st.agentGuide.win_install_cmd)}">${esc(t("member.acct_ext_ag_copy_win"))}</button></div>
         <code class="v" style="word-break:break-all">${esc(st.agentGuide.win_install_cmd)}</code>` : ""}
     </div>`
-    : `<div class="sm mut" style="margin-top:8px">保存后将自动颁发绑定此主机的受限客户端令牌与 macOS / Linux / Windows 常驻安装命令（无需开放 SSH 端口，仅接受白名单队列与 worker 控制动作）。</div>`) : "";
+    : `<div class="sm mut" style="margin-top:8px">${esc(t("member.acct_ext_ag_pending"))}</div>`) : "";
   const keyCardRaw = isAg ? agentCard : (st.key ? `<div class="secret" role="status">
-      <div class="row wrap"><b>看板专用公钥（零私钥上传）</b><span class="sm mut">${esc(st.key.fingerprint || "")}</span><span class="sp"></span>
-        <button class="btn mini-btn" type="button" data-copy="${esc(st.key.pubkey)}">复制公钥</button>
-        ${can ? `<button class="btn mini-btn" type="button" data-ext="rotate" ${dis}>轮换密钥</button>` : ""}</div>
-      <div class="secret-sub-hd"><span class="sm mut">将下面命令粘贴到目标机执行一次，授权看板公钥登录（私钥仅留看板本机隔离目录，绝不索要个人私钥）：</span><button class="btn mini-btn" type="button" data-copy="${esc(st.key.auth_cmd)}">复制授权命令</button></div>
+      <div class="row wrap"><b>${esc(t("member.acct_ext_key_title"))}</b><span class="sm mut">${esc(st.key.fingerprint || "")}</span><span class="sp"></span>
+        <button class="btn mini-btn" type="button" data-copy="${esc(st.key.pubkey)}">${esc(t("member.acct_ext_key_copy"))}</button>
+        ${can ? `<button class="btn mini-btn" type="button" data-ext="rotate" ${dis}>${esc(t("member.acct_ext_key_rotate"))}</button>` : ""}</div>
+      <div class="secret-sub-hd"><span class="sm mut">${esc(t("member.acct_ext_key_note"))}</span><button class="btn mini-btn" type="button" data-copy="${esc(st.key.auth_cmd)}">${esc(t("member.acct_ext_key_copy_auth"))}</button></div>
       <code class="v" style="word-break:break-all">${esc(st.key.auth_cmd)}</code></div>`
-    : `<div class="sm mut" style="margin-top:8px">${f.ssh_key === "system" ? "使用看板宿主机的默认 SSH 密钥（仅管理员可用）。" : "保存后将自动为这台主机生成专属 Ed25519 公钥与一行 authorized_keys 授权命令（零私钥上传）。"}</div>`);
+    : `<div class="sm mut" style="margin-top:8px">${esc(t(f.ssh_key === "system" ? "member.acct_ext_key_sys" : "member.acct_ext_key_gen"))}</div>`);
   const hasExistingCred = !st.isNew && ((isAg && !!(st.agentTok || st.agentInfo)) || (!isAg && !!st.key));
   const credSummary = isAg
-    ? `安装命令与 Agent 令牌（${st.agentRT?.online ? "当前在线" : st.agentInfo?.prefix ? `前缀 ${st.agentInfo.prefix}…` : "等待首次连接"}）`
-    : `看板专用公钥与授权命令（${st.key?.fingerprint || "已生成"}）`;
+    ? t("member.acct_ext_cred_ag", {state: agentState})
+    : t("member.acct_ext_cred_key", {fp: st.key?.fingerprint || t("member.acct_ext_cred_gen")});
   const keyCard = hasExistingCred && !st.agentTok && !st.keyFresh
-    ? `<details class="dfold ext-key-fold" data-extkey${st.keyOpen ? " open" : ""}><summary><span class="sm">查看 ${esc(credSummary)}</span></summary><div style="margin-top:8px">${keyCardRaw}</div></details>`
+    ? `<details class="dfold ext-key-fold" data-extkey${st.keyOpen ? " open" : ""}><summary><span class="sm">${esc(t("member.acct_ext_cred_view", {sum: credSummary}))}</span></summary><div style="margin-top:8px">${keyCardRaw}</div></details>`
     : keyCardRaw;
   const testRes = st.test ? (st.test.ok
-    ? `<div class="rn-state">${esc(st.test.msg || "连通正常")}</div>`
-    : `<div class="rn-err">${esc(st.test.error || "连通失败")}${st.test.hint ? `<div class="sm mut" style="margin-top:4px">建议：${esc(st.test.hint)}</div>` : ""}</div>`) : "";
+    ? `<div class="rn-state">${esc(st.test.msg || t("member.acct_ext_test_ok"))}</div>`
+    : `<div class="rn-err">${esc(st.test.error || t("member.acct_ext_test_fail"))}${st.test.hint ? `<div class="sm mut" style="margin-top:4px">${esc(t("member.acct_ext_test_hint", {hint: st.test.hint}))}</div>` : ""}</div>`) : "";
   const mainForm = `<div class="aform ext-grid">
-      <div class="field ext-span"><span>接入方式 ${helpTip("ext_transport")}</span><div class="seg form-seg" role="radiogroup" aria-label="接入方式">
-        <button type="button" role="radio" aria-checked="${!isAg}" class="${!isAg ? "on" : ""}" data-extseg="transport" data-val="ssh" ${dis}>SSH 连接</button>
-        <button type="button" role="radio" aria-checked="${isAg}" class="${isAg ? "on" : ""}" data-extseg="transport" data-val="agent" ${dis}>客户端直连（免开 SSH）</button>
-      </div><div class="sm mut">${isAg ? "经本机客户端主动连接看板，无需开放 SSH 端口，适合个人电脑与内网固定服务器" : "看板经专用 Ed25519 公钥连目标机（零私钥上传）"}</div></div>
-      ${inp("id", "主机 ID", isAg ? "mac-studio" : "ext-4090", st.isNew ? "" : "readonly")}
-      ${inp("label", "显示名称", isAg ? "MacBook / 实验室固定机" : "外租 4090 / WSL2-本机")}
-      <div class="field ext-span"><span>平台类型 ${helpTip("ext_lease")}</span><div class="seg form-seg" role="radiogroup" aria-label="平台类型">
-        <button type="button" role="radio" aria-checked="${f.platform_kind === "other"}" class="${f.platform_kind === "other" ? "on" : ""}" data-extseg="platform_kind" data-val="other" ${dis}>外租平台</button>
-        <button type="button" role="radio" aria-checked="${f.platform_kind === "none"}" class="${f.platform_kind === "none" ? "on" : ""}" data-extseg="platform_kind" data-val="none" ${dis}>自有机器</button>
-      </div><div class="sm mut">${f.platform_kind === "other" ? "只做租期提醒，不做平台操作" : "个人电脑（Mac/Windows/Linux）或实验室固定独立服务器"}</div></div>
-      ${f.platform_kind === "other" ? inp("lease_until", "租期到期（可选）", "2026-12-01 18:00", "", "ext-span") : ""}
-      ${isAg ? "" : `${inp("ssh", ME?.admin ? "SSH 地址（留空为看板本机）" : "SSH 地址（user@host）", "ubuntu@203.0.113.10")}
-      ${inp("port", "SSH 端口", "22", 'type="number" min="1" max="65535"')}
-      ${ME?.admin ? `<div class="field ext-span"><span>SSH 密钥</span><div class="seg form-seg" role="radiogroup" aria-label="SSH 密钥">
-        <button type="button" role="radio" aria-checked="${f.ssh_key !== "system"}" class="${f.ssh_key !== "system" ? "on" : ""}" data-extseg="ssh_key" data-val="managed" ${dis}>看板专用</button>
-        <button type="button" role="radio" aria-checked="${f.ssh_key === "system"}" class="${f.ssh_key === "system" ? "on" : ""}" data-extseg="ssh_key" data-val="system" ${dis}>宿主机默认</button>
+      <div class="field ext-span"><span>${esc(t("member.acct_ext_tr_lbl"))} ${helpTip("ext_transport")}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_ext_tr_lbl"))}">
+        <button type="button" role="radio" aria-checked="${!isAg}" class="${!isAg ? "on" : ""}" data-extseg="transport" data-val="ssh" ${dis}>${esc(t("member.acct_ext_tr_ssh"))}</button>
+        <button type="button" role="radio" aria-checked="${isAg}" class="${isAg ? "on" : ""}" data-extseg="transport" data-val="agent" ${dis}>${esc(t("member.acct_ext_tr_ag"))}</button>
+      </div><div class="sm mut">${esc(t(isAg ? "member.acct_ext_tr_ag_desc" : "member.acct_ext_tr_ssh_desc"))}</div></div>
+      ${inp("id", t("member.acct_ext_f_id"), isAg ? "mac-studio" : "ext-4090", st.isNew ? "" : "readonly")}
+      ${inp("label", t("member.acct_ext_f_label"), t(isAg ? "member.acct_ext_f_label_ag_ph" : "member.acct_ext_f_label_ssh_ph"))}
+      <div class="field ext-span"><span>${esc(t("member.acct_ext_pk_lbl"))} ${helpTip("ext_lease")}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_ext_pk_lbl"))}">
+        <button type="button" role="radio" aria-checked="${f.platform_kind === "other"}" class="${f.platform_kind === "other" ? "on" : ""}" data-extseg="platform_kind" data-val="other" ${dis}>${esc(t("member.acct_ext_pk_other"))}</button>
+        <button type="button" role="radio" aria-checked="${f.platform_kind === "none"}" class="${f.platform_kind === "none" ? "on" : ""}" data-extseg="platform_kind" data-val="none" ${dis}>${esc(t("member.acct_ext_pk_none"))}</button>
+      </div><div class="sm mut">${esc(t(f.platform_kind === "other" ? "member.acct_ext_pk_other_desc" : "member.acct_ext_pk_none_desc"))}</div></div>
+      ${f.platform_kind === "other" ? inp("lease_until", t("member.acct_ext_f_lease"), "2026-12-01 18:00", "", "ext-span") : ""}
+      ${isAg ? "" : `${inp("ssh", t(ME?.admin ? "member.acct_ext_f_ssh_adm" : "member.acct_ext_f_ssh_user"), "ubuntu@203.0.113.10")}
+      ${inp("port", t("member.acct_ext_f_port"), "22", 'type="number" min="1" max="65535"')}
+      ${ME?.admin ? `<div class="field ext-span"><span>${esc(t("member.acct_ext_f_key"))}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("member.acct_ext_f_key"))}">
+        <button type="button" role="radio" aria-checked="${f.ssh_key !== "system"}" class="${f.ssh_key !== "system" ? "on" : ""}" data-extseg="ssh_key" data-val="managed" ${dis}>${esc(t("member.acct_ext_f_key_managed"))}</button>
+        <button type="button" role="radio" aria-checked="${f.ssh_key === "system"}" class="${f.ssh_key === "system" ? "on" : ""}" data-extseg="ssh_key" data-val="system" ${dis}>${esc(t("member.acct_ext_f_key_system"))}</button>
       </div></div>` : ""}`}
     </div>${keyCard}`;
   const shareFormHtml = `<div class="aform ext-grid">${ownerSec}${sharePickerHtml}</div>`;
-  const shareTitle = isPersonal ? "归属与共享成员" : "主机归属";
+  const shareTitle = t(isPersonal ? "member.acct_ext_share_title_pers" : "member.acct_ext_share_title_pub");
   const shareSec = dSec(shareTitle, shareFormHtml,
-    isShareMode ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(st.id))}">完整主机配置</button>` : "");
+    isShareMode ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(st.id))}">${esc(t("member.acct_ext_share_full_btn"))}</button>` : "");
   const shareCnt = (f.users || []).length;
   const shareSummary = isPersonal
-    ? `机主 ${effOwner || "本人"} · ${shareCnt ? `已共享给 ${shareCnt} 人` : "仅本人使用"}`
-    : "实验室公共固定机";
+    ? t("member.acct_ext_share_sum_pers", {owner: effOwner || t("member.acct_ext_owner_me_fallback"), state: shareCnt ? t("member.acct_ext_share_sum_cnt", {n: shareCnt}) : t("member.acct_ext_share_sum_only")})
+    : t("member.acct_ext_mode_pub");
   const shareFoldSec = `<section class="card"><details class="dfold ext-share-fold" data-extshare${st.shareOpen || st.revokeConfirm ? " open" : ""}>
-      <summary><b>${shareTitle}</b><span class="sm mut">（${esc(shareSummary)}）</span></summary>
+      <summary><b>${esc(shareTitle)}</b><span class="sm mut">（${esc(shareSummary)}）</span></summary>
       <div class="aform ext-grid" style="margin-top:8px">${ownerSec}${sharePickerHtml}</div>
     </details></section>`;
-  const quotaBodyHtml = `<div class="sm mut" style="margin-bottom:8px">设置该主机允许 labmon 使用的资源上限，避免实验抢占个人电脑日常交互（修改后无需重启 worker 自动生效；macOS 默认保留 2 核，外部占卡默认暂停放行）。</div>
+  const quotaBodyHtml = `<div class="sm mut" style="margin-bottom:8px">${esc(t("member.acct_ext_quota_desc"))}</div>
     <div class="aform ext-grid">
-      ${inp("cpu_quota", "CPU 核数上限", "留空自动（Mac 留 2 核）", 'type="number" min="1"')}
-      ${inp("mem_quota_gb", "内存上限（GiB）", "留空按宿主机自动", 'type="number" min="1"')}
-      ${inp("vram_quota_gb", "单卡显存上限（GiB）", "留空按卡满额", 'type="number" min="1"')}
-      ${inp("mps_vram_gb", "MPS 显存上限（GiB）", "仅 Apple Silicon 用", 'type="number" min="1"')}
-      <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_shared_gpu" ${f.allow_shared_gpu ? "checked" : ""} ${dis}> 外部（如宿主机桌面/游戏）占卡时允许按剩余显存共享放行（默认整卡暂停，个人电脑与 WSL2 建议关闭）</label>
+      ${inp("cpu_quota", t("member.acct_ext_q_cpu"), t("member.acct_ext_q_cpu_ph"), 'type="number" min="1"')}
+      ${inp("mem_quota_gb", t("member.acct_ext_q_mem"), t("member.acct_ext_q_mem_ph"), 'type="number" min="1"')}
+      ${inp("vram_quota_gb", t("member.acct_ext_q_vram"), t("member.acct_ext_q_vram_ph"), 'type="number" min="1"')}
+      ${inp("mps_vram_gb", t("member.acct_ext_q_mps"), t("member.acct_ext_q_mps_ph"), 'type="number" min="1"')}
+      <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_shared_gpu" ${f.allow_shared_gpu ? "checked" : ""} ${dis}> ${esc(t("member.acct_ext_q_shared_gpu"))}</label>
     </div>`;
-  const quotaSec = dSec("资源上限（防卡顿）", quotaBodyHtml, helpTip("ext_quota"));
+  const quotaSec = dSec(t("member.acct_ext_q_title"), quotaBodyHtml, helpTip("ext_quota"));
   const hasWslWarn = /^\/mnt\/[a-zA-Z](?:\/|$)/.test((f.data_root || "").trim());
   const wslMntWarn = hasWslWarn
-    ? `<div class="sm ext-span" style="color:var(--warn)">⚠ 路径指向 Windows 盘（WSL2 9p 挂载），大量小文件、日志与检查点读写极慢；WSL2 下建议改到 Linux ext4 盘（如 ~/.local/share/labmon/work）</div>` : "";
+    ? `<div class="sm ext-span" style="color:var(--warn)">${esc(t("member.acct_ext_wsl_warn"))}</div>` : "";
   const isSharedHost = !!ME?.admin && extIsShared(f);
   const advDirty = hasWslWarn
     || !!f.allow_outside_root
@@ -2497,28 +2522,28 @@ function extHostDrawer(id, mode = "") {
     || String(f.disk_stop_gb ?? "10") !== "10"
     || String(f.disk_quota_gb ?? "").trim() !== "";
   const adv = `<details class="dfold" data-extadv${st.advOpen || advDirty ? " open" : ""}>
-      <summary>高级选项（工作目录、原地直跑、Python 与磁盘水位）</summary>
+      <summary>${esc(t("member.acct_ext_adv_sum"))}</summary>
       <div class="aform ext-grid" style="margin-top:8px">
-        ${inp("data_root", "工作目录", isAg ? "~/.local/share/labmon/work 或 D:/labmon-work" : "~/.local/share/labmon/work", "", "ext-span")}
+        ${inp("data_root", t("member.acct_ext_f_root"), isAg ? t("member.acct_ext_f_root_ag_ph") : "~/.local/share/labmon/work", "", "ext-span")}
         ${wslMntWarn}
-        <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_outside_root" ${f.allow_outside_root ? "checked" : ""} ${dis}> 允许在工作目录外原地运行项目（<code>labmon queue new</code> 自动将状态与日志外置到工作目录 <code>runs/</code>，不污染 Git 仓库；仍禁止敏感系统目录） ${helpTip("ext_outside")}</label>
-        ${isSharedHost ? `<div class="sm mut ext-span">当前为多人共享/公共主机，非机主成员始终受目录围栏约束；原地直跑仅建议个人专用本机按需开启。</div>` : ""}
-        ${inp("python", "远端 Python", isAg ? "python3 或 C:/Python311/python.exe" : "python3")}
-        ${inp("disk_quota_gb", "工作区配额（GiB）", "留空不限", 'type="number" min="1"')}
-        ${inp("disk_warn_gb", "磁盘预警线（GiB）", "20", 'type="number" min="0"')}
-        ${inp("disk_stop_gb", "磁盘停止线（GiB）", "10", 'type="number" min="0"')}
+        <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_outside_root" ${f.allow_outside_root ? "checked" : ""} ${dis}> ${t("member.acct_ext_f_outside", {cmd: "<code>labmon queue new</code>", runs: "<code>runs/</code>"})} ${helpTip("ext_outside")}</label>
+        ${isSharedHost ? `<div class="sm mut ext-span">${esc(t("member.acct_ext_f_outside_shared"))}</div>` : ""}
+        ${inp("python", t("member.acct_ext_f_py"), isAg ? t("member.acct_ext_f_py_ag_ph") : "python3")}
+        ${inp("disk_quota_gb", t("member.acct_ext_f_dquota"), t("member.acct_ext_f_dquota_ph"), 'type="number" min="1"')}
+        ${inp("disk_warn_gb", t("member.acct_ext_f_dwarn"), "20", 'type="number" min="0"')}
+        ${inp("disk_stop_gb", t("member.acct_ext_f_dstop"), "10", 'type="number" min="0"')}
       </div></details>`;
   const delOpen = popIs("ext-del", st.id);
-  const delHint = isAg ? "将从主机清单移除并同步吊销 Agent 主机令牌、清理服务端状态。" : "将从主机清单移除并同步销毁看板专用私钥、断开 SSH 长连接。";
+  const delHint = t(isAg ? "member.acct_ext_del_hint_ag" : "member.acct_ext_del_hint_ssh");
   const delPop = !st.isNew && can ? popConfirm(
-    `<button class="btn danger" type="button" data-ext="delask" ${dis}>删除外部主机</button>`,
+    `<button class="btn danger" type="button" data-ext="delask" ${dis}>${esc(t("member.acct_ext_del_btn"))}</button>`,
     delOpen,
-    !delOpen ? "" : `<b>确认删除外部主机 ${esc(st.id)}？</b><div class="sm mut">${delHint}</div>
-      <label class="sm pop-ck"><input type="checkbox" data-extf="forceDel" ${st.forceDel ? "checked" : ""}> 强制删除（即使仍有排队或在跑任务）</label>${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}`,
-    `<button class="btn pri dz" type="button" data-ext="delgo" ${dis}>确认删除</button>`, true) : "";
-  const dangerSec = delPop ? `<section class="card dz"><div class="dz-r"><div><b>删除外部主机</b><div class="sm mut">${delHint}</div></div><span class="pop-l">${delPop}</span></div></section>` : "";
+    !delOpen ? "" : `<b>${esc(t("member.acct_ext_del_ask", {id: st.id}))}</b><div class="sm mut">${esc(delHint)}</div>
+      <label class="sm pop-ck"><input type="checkbox" data-extf="forceDel" ${st.forceDel ? "checked" : ""}> ${esc(t("member.acct_ext_del_force"))}</label>${st.err ? `<div class="rn-err">${esc(st.err)}</div>` : ""}`,
+    `<button class="btn pri dz" type="button" data-ext="delgo" ${dis}>${esc(t("member.acct_ext_del_go"))}</button>`, true) : "";
+  const dangerSec = delPop ? `<section class="card dz"><div class="dz-r"><div><b>${esc(t("member.acct_ext_del_btn"))}</b><div class="sm mut">${esc(delHint)}</div></div><span class="pop-l">${delPop}</span></div></section>` : "";
   const revBox = extRevokeConfirmBox(st, dis);
-  const saveTxt = st.busy ? "保存中…" : st.isNew ? (isAg ? "保存并生成 Agent 令牌" : "保存并生成公钥") : isShareMode ? "保存共享设置" : "保存修改";
+  const saveTxt = st.busy ? t("member.acct_saving") : st.isNew ? t(isAg ? "member.acct_ext_save_ag" : "member.acct_ext_save_ssh") : t(isShareMode ? "member.acct_ext_save_share" : "member.acct_ext_save_edit");
   const manualOpen = !!(st.manualOpen || st.err || st.msg || st.key || st.agentTok);
   const aiHostSec = st.isNew ? (() => {
     const isServer = st.aiGroup === "server";
@@ -2526,54 +2551,55 @@ function extHostDrawer(id, mode = "") {
     const curScene = AI_HOST_SCENES[sceneId] || AI_HOST_SCENES.personal;
     const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
     const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "host", scene: curScene.id, hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
-    const colabBtn = LIVE && ME ? `<a class="btn mini-btn" href="#/colab">前往 Colab 池</a>` : "";
-    const colabNote = `<div class="ai-colab-note"><span>Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入。</span>${colabBtn}</div>`;
-    return dSec("让 AI 帮你接入主机", aiPromptBox({
+    const colabBtn = LIVE && ME ? `<a class="btn mini-btn" href="#/colab">${esc(t("member.acct_ext_colab_btn"))}</a>` : "";
+    const colabNote = `<div class="ai-colab-note"><span>${esc(t("member.acct_ext_colab_note"))}</span>${colabBtn}</div>`;
+    return dSec(t("member.acct_ext_ai_title"), aiPromptBox({
       prompt,
-      copyLabel: "复制给 AI 的接入提示词",
+      copyLabel: t("member.acct_ext_ai_copy"),
       desc: curScene.desc,
       scenes: AI_HOST_GROUPS,
       activeScene: isServer ? "server" : "personal",
       sceneAttr: 'data-extseg="ai_group" data-val',
-      sceneLabel: "机器类型",
+      sceneLabel: t("onboard.ai_box_default_scene_label"),
       subScenes: isServer ? AI_SERVER_TYPES : null,
       activeSubScene: st.aiServerType === "server_fixed" ? "server_fixed" : "server_temp",
       subSceneAttr: 'data-extseg="ai_server_type" data-val',
-      subSceneLabel: "服务器类型",
+      subSceneLabel: t("onboard.ai_box_default_sub_label"),
       previewOpen: false,
       showNever: isServer,
-      extraActs: `<a class="btn mini-btn" href="${esc(DH.help("standalone"))}">查看接入说明</a>`,
+      extraActs: `<a class="btn mini-btn" href="${esc(DH.help("standalone"))}">${esc(t("member.acct_ext_ai_help"))}</a>`,
       footHtml: colabNote,
     }), helpTip("ai_onboard"));
   })() : "";
   const extSubSec = (title, body, extra = "") => `<div class="ext-subsec"><div class="ext-subhd"><b>${esc(title)}</b>${extra}</div>${body}</div>`;
+  const basicTitle = t("member.acct_ext_basic_title"), qTitle = t("member.acct_ext_q_title");
   const manualBody = st.isNew
-    ? `${revBox}${extSubSec(shareTitle, shareFormHtml)}${extSubSec("基本信息与连接", mainForm)}${extSubSec("资源上限（防卡顿）", quotaBodyHtml, helpTip("ext_quota"))}<div class="ext-subsec">${adv}</div>`
-    : `${revBox}${dSec("基本信息与连接", mainForm)}${shareFoldSec}${quotaSec}<section class="card">${adv}</section>`;
+    ? `${revBox}${extSubSec(shareTitle, shareFormHtml)}${extSubSec(basicTitle, mainForm)}${extSubSec(qTitle, quotaBodyHtml, helpTip("ext_quota"))}<div class="ext-subsec">${adv}</div>`
+    : `${revBox}${dSec(basicTitle, mainForm)}${shareFoldSec}${quotaSec}<section class="card">${adv}</section>`;
   const manualSaveRow = can
-    ? `<div class="row wrap ext-manual-acts"><button class="btn pri" type="button" data-ext="save" ${dis || st.revokeConfirm ? "disabled" : ""}>${saveTxt}</button></div>`
+    ? `<div class="row wrap ext-manual-acts"><button class="btn pri" type="button" data-ext="save" ${dis || st.revokeConfirm ? "disabled" : ""}>${esc(saveTxt)}</button></div>`
     : `<div class="ext-manual-acts">${opsNote()}</div>`;
   const manualFold = `<details class="dfold ext-manual-fold" data-extmanual${manualOpen ? " open" : ""}>
-      <summary><b>不用 AI，手动填写主机配置</b><span class="sm mut">（归属、连接、资源上限与高级选项）</span></summary>
+      <summary><b>${esc(t("member.acct_ext_manual_sum"))}</b><span class="sm mut">${esc(t("member.acct_ext_manual_sub"))}</span></summary>
       <div class="ext-manual-body">${manualBody}${manualSaveRow}</div>
     </details>`;
   const foot = st.isNew
-    ? `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose ${dis}>关闭</button></div></footer>`
+    ? `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose ${dis}>${esc(t("member.acct_close"))}</button></div></footer>`
     : can ? `<footer class="dft"><div class="rn">
-      <button class="btn pri" type="button" data-ext="save" ${dis || st.revokeConfirm ? "disabled" : ""}>${saveTxt}</button>
-      ${!isShareMode ? `<button class="btn" type="button" data-ext="test" ${st.testing || st.busy ? "disabled" : ""}>${st.testing ? "测试中…" : "测试连通"}</button>` : ""}
-      <button class="btn" type="button" data-dclose ${dis}>关闭</button></div></footer>` : `<footer class="dft">${opsNote()}</footer>`;
+      <button class="btn pri" type="button" data-ext="save" ${dis || st.revokeConfirm ? "disabled" : ""}>${esc(saveTxt)}</button>
+      ${!isShareMode ? `<button class="btn" type="button" data-ext="test" ${st.testing || st.busy ? "disabled" : ""}>${esc(t(st.testing ? "member.acct_ext_testing" : "member.acct_ext_test"))}</button>` : ""}
+      <button class="btn" type="button" data-dclose ${dis}>${esc(t("member.acct_close"))}</button></div></footer>` : `<footer class="dft">${opsNote()}</footer>`;
   const sections = st.isNew
     ? `${aiHostSec}${manualFold}`
     : isShareMode
     ? `${revBox}${shareSec}`
     : `${manualBody}${dangerSec}`;
   return dHead(`<span class="fav">${icon(isShareMode ? "users" : "server")}</span>`,
-      st.isNew ? "接入主机" : isShareMode ? `共享主机 · ${esc(st.id)}` : `主机配置 · ${esc(st.id)}`,
-      st.isNew ? "选择机器类型复制给 AI 引导接入，或展开手动配置"
-        : isShareMode ? "管理这台个人主机的共享成员；机主项目优先，共享成员按目录隔离"
-        : (isAg ? "独立工作盘，通过本机客户端直连看板，无需开放 SSH" : "独立工作盘，使用看板专用公钥经 SSH 连接，不触发平台操作"))
-    + `<div class="db">${st.loading ? `<div class="empty">正在读取配置…</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}${sections}</div>${foot}`;
+      esc(st.isNew ? t("member.acct_ext_head_new") : isShareMode ? t("member.acct_ext_head_share", {id: st.id}) : t("member.acct_ext_head_edit", {id: st.id})),
+      esc(st.isNew ? t("member.acct_ext_sub_new")
+        : isShareMode ? t("member.acct_ext_sub_share")
+        : t(isAg ? "member.acct_ext_sub_ag" : "member.acct_ext_sub_ssh")))
+    + `<div class="db">${st.loading ? `<div class="empty">${esc(t("member.acct_ext_loading"))}</div>` : ""}${st.msg ? `<div class="rn-state">${esc(st.msg)}</div>` : ""}${st.err && !delOpen ? `<div class="rn-err">${esc(st.err)}</div>` : ""}${testRes}${sections}</div>${foot}`;
 }
 
 // 轻量「+ 新项目」引导抽屉（#/project/new，#690 U3b / Q16）：仅复制 AI 登记项目提示词，不新增网页直接建项目的后端写接口
@@ -2581,21 +2607,28 @@ function newProjectDrawer() {
   const urls = guideBoardUrls(null, {me: (typeof ACC !== "undefined" && ACC.me) || ME});
   const prompt = aiOnboardPrompt(urls.primary, ME?.entry, {kind: "project", hasCa: urls.hasCa, lanUrl: urls.lanUrl, publicUrl: urls.pubUrl});
   const steps = `<ol class="onboard-list sm">
-    <li>AI 会先查同课题是否已登记，再按 <code>lab-experiments</code> skill 复用项目或登记新项目。</li>
-    <li>登记完成后项目会自动出现在总览与侧边栏，无需在网页手动填写表单。</li>
+    <li>${t("member.acct_np_step1", {skill: "<code>lab-experiments</code>"})}</li>
+    <li>${esc(t("member.acct_np_step2"))}</li>
   </ol>`;
-  const manual = `<details class="dfold" style="margin-top:8px"><summary class="sm mut">不用 AI，手动在项目目录命令行登记</summary>
-    <div class="sm mut" style="margin-top:6px;line-height:1.6">先确认看板上还没有同课题项目，再按顺序执行：<code>labmon host list</code> 查看可用算力 → <code>labmon project init &lt;主机|pool|pool:&lt;id&gt;&gt; &lt;项目名&gt;</code> 初始化远端项目目录 → 在本地项目根目录编写 <code>monitor.toml</code> → <code>labmon check -c monitor.toml</code> 校验 → <code>labmon project push -c monitor.toml</code> 正式登记到看板。详细流程见 <a href="${esc(DH.help("quickstart"))}">快速上手</a>。</div></details>`;
-  return dHead(`<span class="fav">${icon("plus")}</span>`, "新项目", ONBOARD.projectRule + ONBOARD.projectReuse)
-    + `<div class="db">${dSec("让 AI 帮你登记新项目", aiPromptBox({
+  const manual = `<details class="dfold" style="margin-top:8px"><summary class="sm mut">${esc(t("member.acct_np_manual_sum"))}</summary>
+    <div class="sm mut" style="margin-top:6px;line-height:1.6">${t("member.acct_np_manual_body", {
+      c1: "<code>labmon host list</code>",
+      c2: `<code>${esc(t("member.acct_np_init_cmd"))}</code>`,
+      f1: "<code>monitor.toml</code>",
+      c3: "<code>labmon check -c monitor.toml</code>",
+      c4: "<code>labmon project push -c monitor.toml</code>",
+      link: `<a href="${esc(DH.help("quickstart"))}">${esc(t("member.acct_np_help_link"))}</a>`,
+    })}</div></details>`;
+  return dHead(`<span class="fav">${icon("plus")}</span>`, esc(t("member.acct_np_title")), esc(ONBOARD.projectRule + ONBOARD.projectReuse))
+    + `<div class="db">${dSec(t("member.acct_np_sec_title"), aiPromptBox({
         prompt,
-        copyLabel: "复制给 AI 的登记项目提示词",
-        desc: "在课题 / 论文代码根目录打开 AI 编码助手，粘贴这段提示词。",
+        copyLabel: t("member.acct_np_copy"),
+        desc: t("member.acct_np_desc"),
         previewOpen: false,
         showNever: false,
-        extraActs: `<a class="btn mini-btn" href="${esc(DH.help("quickstart"))}">快速上手</a>`,
+        extraActs: `<a class="btn mini-btn" href="${esc(DH.help("quickstart"))}">${esc(t("member.acct_np_help_link"))}</a>`,
       }) + steps + manual, helpTip("ai_onboard"))}</div>`
-    + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>关闭</button></div></footer>`;
+    + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose>${esc(t("member.acct_close"))}</button></div></footer>`;
 }
 function googleEmailSec(M) {
   if (!M?.account) return "";
@@ -2605,91 +2638,92 @@ function googleEmailSec(M) {
   const loading = !!ACC.load.googleEmail && !valid;
   const open = popIs("acc-gemail", M.name);
   const draft = open ? (POP.draft || {}) : {};
-  const editPop = accountFormPop("gemail", M.name, ge ? "修改" : "设置", `
-    <label>Google 邮箱<input class="ain" id="acge" type="email" data-pop-field="ge" value="${esc(draft.ge ?? (ge || ""))}" placeholder="如 name@example.com" autocomplete="email" required></label>
-    <p class="sm mut">修改后将先撤销旧邮箱的托管共享，再自动共享给新邮箱（同步覆盖你已加入的全部 Colab 池）。</p>`);
+  const editPop = accountFormPop("gemail", M.name, t(ge ? "member.acct_edit" : "member.acct_set"), `
+    <label>${esc(t("member.acct_ge_title"))}<input class="ain" id="acge" type="email" data-pop-field="ge" value="${esc(draft.ge ?? (ge || ""))}" placeholder="${esc(t("member.acct_ge_ph"))}" autocomplete="email" required></label>
+    <p class="sm mut">${esc(t("member.acct_ge_edit_note"))}</p>`);
   const rmPop = ge ? popConfirm(
-    `<button type="button" class="btn" data-acc="gemail-rm" ${ACC.busy ? "disabled" : ""}>清空</button>`,
+    `<button type="button" class="btn" data-acc="gemail-rm" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_clear"))}</button>`,
     popIs("acc-gemailrm", M.name),
-    `<b>清空 Google 邮箱？</b><div class="rn-note">将撤销你已加入 Colab 池的托管 Google Drive 目录共享；你的算力使用资格与历史文件均会保留，之后可随时重新填写邮箱恢复自动共享。</div>${accLine("pop")}`,
-    accGo("gemail-rmgo", M.name, "确认清空", true)) : "";
+    `<b>${esc(t("member.acct_ge_rm_title"))}</b><div class="rn-note">${esc(t("member.acct_ge_rm_note"))}</div>${accLine("pop")}`,
+    accGo("gemail-rmgo", M.name, esc(t("member.acct_ge_rm_go")), true)) : "";
   const valHtml = loading
-    ? `<span class="account-target mut" data-google-email-val="1">正在读取…</span>`
+    ? `<span class="account-target mut" data-google-email-val="1">${esc(t("member.acct_ge_loading"))}</span>`
     : ge
       ? `<span class="account-target mono" data-google-email-val="1">${esc(ge)}</span>`
-      : `<span class="account-target mut" data-google-email-val="1">未设置</span>`;
+      : `<span class="account-target mut" data-google-email-val="1">${esc(t("member.acct_ge_unset"))}</span>`;
   const loadErr = ACC.loadError.googleEmail
-    ? `<div class="rn-err">${esc(ACC.loadError.googleEmail)} <button type="button" class="lnk" data-acc="gemail-reload">重试</button></div>` : "";
-  return dSec("Google 邮箱", `<div class="row wrap account-push account-gemail">${valHtml}${editPop}${rmPop}</div>
-    <div class="sm mut" style="margin-top:6px">用于接收共享 Colab 池的个人 Google Drive 目录自动共享；仅本人、已加入池的池主及该池授权管理员在管理视图可见。</div>${loadErr}${accLine("gemail")}`, helpTip("colab_drive"));
+    ? `<div class="rn-err">${esc(ACC.loadError.googleEmail)} <button type="button" class="lnk" data-acc="gemail-reload">${esc(t("member.acct_retry"))}</button></div>` : "";
+  return dSec(t("member.acct_ge_title"), `<div class="row wrap account-push account-gemail">${valHtml}${editPop}${rmPop}</div>
+    <div class="sm mut" style="margin-top:6px">${esc(t("member.acct_ge_desc"))}</div>${loadErr}${accLine("gemail")}`, helpTip("colab_drive"));
 }
 function mePage(tab, r = null) {
-  if (!LIVE || !ME) return `<div class="card"><div class="empty">账号要经看板服务（labmon serve）打开才看得到。</div></div>`;
+  if (!LIVE || !ME) return `<div class="card"><div class="empty">${esc(t("member.acct_me_offline"))}</div></div>`;
   if (!ACC.at.me) accLoad("me");
   const M = ACC.me || ME, info = M.scope_info || {};
-  const pwSub = M.account ? accountFormSubPop("pw", M.name, "修改口令", `
+  const pwSub = M.account ? accountFormSubPop("pw", M.name, t("member.acct_me_pw_btn"), `
     <input type="text" name="username" autocomplete="username" value="${esc(M.name)}" hidden>
-    <label>原口令<input class="ain" id="acpo" type="password" autocomplete="current-password" required></label>
-    <label>新口令<input class="ain" id="acpn" type="password" autocomplete="new-password" required></label>
-    <label>确认新口令<input class="ain" id="acpn2" type="password" autocomplete="new-password" required></label>
-    <p class="sm mut">修改后，其他浏览器需要重新登录。</p>`) : null;
+    <label>${esc(t("member.acct_me_pw_old"))}<input class="ain" id="acpo" type="password" autocomplete="current-password" required></label>
+    <label>${esc(t("member.acct_me_pw_new"))}<input class="ain" id="acpn" type="password" autocomplete="new-password" required></label>
+    <label>${esc(t("member.acct_me_pw_new2"))}<input class="ain" id="acpn2" type="password" autocomplete="new-password" required></label>
+    <p class="sm mut">${esc(t("member.acct_me_pw_note"))}</p>`) : null;
   const avRmSub = M.account && M.avatar_v ? avatarRemoveSubPop(M) : null;
   const avInner = ACC.av ? `<span class="uav has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>` : accAv(M.name);
   const accBusy = !!ACC.busy;
   const avEl = M.account
-    ? `<button type="button" class="acc-av-btn" data-acc="av-pick" aria-label="更换头像" ${tip("点击更换头像")} ${accBusy ? "disabled" : ""}>${avInner}<span class="acc-av-ov" aria-hidden="true">更换</span></button>`
+    ? `<button type="button" class="acc-av-btn" data-acc="av-pick" aria-label="${esc(t("member.acct_av_change_aria"))}" ${tip(t("member.acct_av_change_tip"))} ${accBusy ? "disabled" : ""}>${avInner}<span class="acc-av-ov" aria-hidden="true">${esc(t("member.acct_av_change_short"))}</span></button>`
     : avInner;
   const avFileInp = M.account ? `<input type="file" id="acavfile" data-avfile accept="image/png,image/jpeg,image/webp" hidden>` : "";
-  const accMenu = M.account ? popMenu("acc-actions", M.name, {label: "账号操作", disabled: accBusy}, [
-    {label: "修改口令", ico: "lock", id: "open-pw", attrs: 'data-acc="open-pw"'},
-    {label: "更换头像", ico: "user", disabled: accBusy, attrs: 'data-acc="av-pick"'},
+  const accMenu = M.account ? popMenu("acc-actions", M.name, {label: t("member.acct_me_actions"), disabled: accBusy}, [
+    {label: t("member.acct_me_pw_btn"), ico: "lock", id: "open-pw", attrs: 'data-acc="open-pw"'},
+    {label: t("member.acct_av_change_aria"), ico: "user", disabled: accBusy, attrs: 'data-acc="av-pick"'},
     M.avatar_v ? {sep: true} : null,
-    M.avatar_v ? {label: "恢复默认头像", ico: "undo", danger: true, disabled: accBusy, attrs: 'data-acc="av-rm"'} : null,
+    M.avatar_v ? {label: t("member.acct_av_rm_btn"), ico: "undo", danger: true, disabled: accBusy, attrs: 'data-acc="av-rm"'} : null,
   ], {subPops: [pwSub, avRmSub]}) : "";
   const avPrev = M.account && ACC.av ? `<div class="av-prev" role="status"><span class="uav s has-av" aria-hidden="true"><img class="av-img" src="${esc(ACC.av.data)}" alt=""></span>
-      <span class="sm">已居中裁剪为 ${AV_SIZE}×${AV_SIZE}（约 ${Math.max(1, Math.round(ACC.av.bytes / 1024))} KiB），确认后生效</span><span class="sp"></span>
-      <button type="button" class="btn pri mini-btn" data-acc="av-save" ${ACC.busy ? "disabled" : ""}>${ACC.busy ? "上传中…" : "保存头像"}</button>
-      <button type="button" class="btn mini-btn" data-acc="av-cancel" ${ACC.busy ? "disabled" : ""}>取消</button></div>` : "";
+      <span class="sm">${esc(t("member.acct_av_preview", {size: AV_SIZE, kb: Math.max(1, Math.round(ACC.av.bytes / 1024))}))}</span><span class="sp"></span>
+      <button type="button" class="btn pri mini-btn" data-acc="av-save" ${ACC.busy ? "disabled" : ""}>${esc(t(ACC.busy ? "member.acct_av_uploading" : "member.acct_av_save"))}</button>
+      <button type="button" class="btn mini-btn" data-acc="av-cancel" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_cancel"))}</button></div>` : "";
   const hostN = M.admin ? (D.hosts || []).length : myHosts().length;
   const poolN = M.admin ? (D.pool?.pools || []).length : Math.max((M.pools || []).length, (D.pool?.pools || []).length);
   const projN = M.admin ? (D.projects || []).length : (M.own || []).length;
   const sumParts = [
-    hostN ? `可用 ${hostN} 台主机` : "",
-    poolN ? `${poolN} 个算力池` : "",
-    projN ? `${projN} 个项目` : "",
+    hostN ? t("member.acct_me_host_n", {n: hostN}) : "",
+    poolN ? t("member.acct_me_pool_n", {n: poolN}) : "",
+    projN ? t("member.acct_me_proj_n", {n: projN}) : "",
   ].filter(Boolean);
   const head = `<section class="card"><div class="acc-hd">${avEl}${avFileInp}<div class="who"><div class="acc-name"><b>${esc(M.name)}</b>
-      <span class="badge ${M.admin ? "b-ok" : "b-mute"}">${esc(M.role_name)}</span>${M.admin ? `<span class="badge b-mute">从${esc(M.entry_name)}来</span>` : ""}</div>
+      <span class="badge ${M.admin ? "b-ok" : "b-mute"}">${esc(roleDisplayName(M.role, M.role_name))}</span>${M.admin ? `<span class="badge b-mute">${esc(t("member.acct_me_from_entry", {entry: entryDisplayName(M.entry, M.entry_name)}))}</span>` : ""}</div>
       <div class="sm mut acc-can">${esc(meCan(M, info))}</div>${sumParts.length ? `<div class="sm mut acc-summary">${esc(sumParts.join(" · "))}</div>` : ""}</div>
-      ${M.account ? `<div class="acc-hd-actions">${accMenu}<button class="btn" data-acc="out">${icon("power")}退出登录</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
-  if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">用令牌打开的页面不能改账号：在浏览器里登录后再来。</div></div>`;
+      ${M.account ? `<div class="acc-hd-actions">${accMenu}<button class="btn" data-acc="out">${icon("power")}${esc(t("member.acct_me_logout"))}</button></div>` : ""}</div>${avPrev}${accLine("av")}${accLine("pw")}${accLine("top")}${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}</section>`;
+  if (!M.account) return head + clientSec(M) + `<div class="card"><div class="empty">${esc(t("member.acct_me_token_ro"))}</div></div>`;
   if (tab === "push") return head + pushSec(M) + sessionPushSec(M) + recentPushSec(M);
   if (tab === "security") {
     const ss = M.sessions || [], tk = M.tokens || [];
-    const sess = dSec("登录的浏览器", (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
-      : `<div class="empty">没有。</div>`) + accLine("session"), `${helpTip("acc_sessions")}<span class="sm mut">${ss.length} 个，30 天没用的自动过期</span>`);
+    const sess = dSec(t("member.acct_me_sess_title"), (ss.length ? `<div class="ulist">${ss.map(x => accItem(x, info)).join("")}</div>`
+      : `<div class="empty">${esc(t("member.acct_empty_dot"))}</div>`) + accLine("session"), `${helpTip("acc_sessions")}<span class="sm mut">${esc(t("member.acct_me_sess_meta", {n: ss.length}))}</span>`);
     const draft = popIs("acc-tok", M.name) ? POP.draft : {};
     const sel = draft.toks || (M.token_scopes || [])[0];
     const opts = (M.token_scopes || []).map(s => `<label class="rg-to"><input type="radio" name="acs" data-pop-field="toks" value="${esc(s)}"${s === sel ? " checked" : ""}><span><b>${esc(info[s]?.[0] || s)}</b>${info[s]?.[1] ? `<div class="sm mut">${esc(info[s][1])}</div>` : ""}</span></label>`).join("");
     const hasAdmScope = !!(M.admin && (M.token_scopes || []).includes("admin"));
     const admOpt = hasAdmScope ? `<div class="field" id="acne-wrap"${sel === "admin" ? "" : " hidden"}>${
       M.entry === "lan"
-        ? `<label class="pop-ck"><input type="checkbox" id="acne" data-pop-field="tokne"${draft.tokne ? " checked" : ""}><span>长期有效（无限期，仅限个人可信本机，可随时吊销）</span></label>`
-        : `<label class="pop-ck"><input type="checkbox" id="acne" disabled><span>长期有效（仅内网可签发长期管理员令牌）</span></label>`
+        ? `<label class="pop-ck"><input type="checkbox" id="acne" data-pop-field="tokne"${draft.tokne ? " checked" : ""}><span>${esc(t("member.acct_me_tok_perm_lan"))}</span></label>`
+        : `<label class="pop-ck"><input type="checkbox" id="acne" disabled><span>${esc(t("member.acct_me_tok_perm_pub"))}</span></label>`
     }</div>` : "";
-    const tokPop = accountFormPop("tok", M.name, "创建令牌", `
-      <label>名称<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="如：部署脚本" maxlength="40" autocomplete="off"></label>
-      <div class="field"><span>能做什么</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="能做什么">${opts}</div></div>${admOpt}`);
-    const tokBody = `<div class="sm mut" style="margin-bottom:8px">日常命令行/AI 用 <code>labmon login</code> 自动生成，一般无需手动新建；仅独立脚本（部署、备份、Colab 无头接入）才需手动创建。请求头带 <code>Authorization: Bearer &lt;令牌&gt;</code>，原文只在建好时显示一次，看板只存哈希。</div>
-      ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">还没有令牌。</div>`}
+    const tokPop = accountFormPop("tok", M.name, t("member.acct_me_tok_create"), `
+      <label>${esc(t("member.acct_me_tok_name"))}<input class="ain" id="acn" data-pop-field="tokn" value="${esc(draft.tokn || "")}" placeholder="${esc(t("member.acct_me_tok_name_ph"))}" maxlength="40" autocomplete="off"></label>
+      <div class="field"><span>${esc(t("member.acct_me_tok_scope"))}</span><div class="rg-tos" id="acs" role="radiogroup" aria-label="${esc(t("member.acct_me_tok_scope"))}">${opts}</div></div>${admOpt}`);
+    const tokHeader = `<code>Authorization: Bearer &lt;${esc(t("member.acct_tok_header_ph"))}&gt;</code>`;
+    const tokBody = `<div class="sm mut" style="margin-bottom:8px">${t("member.acct_me_tok_note", {login: "<code>labmon login</code>", header: tokHeader})}</div>
+      ${tk.length ? `<div class="ulist">${tk.map(x => accItem(x, info)).join("")}</div>` : `<div class="empty">${esc(t("member.acct_me_tok_empty"))}</div>`}
       ${accShow("tok")}${accLine("tok")}`;
     let toks = "";
     if (M.admin) {
-      toks = dSec("令牌", tokBody, `${helpTip("acc_tokens")}<span class="sm mut">${tk.length} 个 · 日常用 <code>labmon login</code> 自动生成</span><span class="sp"></span>${tokPop}`);
+      toks = dSec(t("member.acct_me_tok_title"), tokBody, `${helpTip("acc_tokens")}<span class="sm mut">${t("member.acct_me_tok_meta_adm", {n: tk.length, login: "<code>labmon login</code>"})}</span><span class="sp"></span>${tokPop}`);
     } else {
       const tokOpen = !!(r?.openTokens || ACC.tokOpen || popIs("acc-tok", M.name) || ACC.show?.k === "tok" || ACC.msg?.k === "tok" || ACC.err?.k === "tok");
       toks = `<section class="card"><details class="dfold tok-fold" data-tokfold${tokOpen ? " open" : ""}>
-        <summary class="tok-sum"><b>高级：手动创建脚本令牌</b><span class="sm mut">${tk.length ? `已有 ${tk.length} 个` : "日常用 labmon login 自动管理，一般无需手动创建"}</span></summary>
+        <summary class="tok-sum"><b>${esc(t("member.acct_me_tok_fold_sum"))}</b><span class="sm mut">${esc(tk.length ? t("member.acct_me_tok_fold_has", {n: tk.length}) : t("member.acct_me_tok_fold_none"))}</span></summary>
         <div class="tok-body"><div class="row wrap" style="gap:8px;align-items:center;margin-bottom:8px">${helpTip("acc_tokens")}<span class="sp"></span>${tokPop}</div>${tokBody}</div>
       </details></section>`;
     }
@@ -2698,22 +2732,22 @@ function mePage(tab, r = null) {
   return head + googleEmailSec(M) + clientSec(M);
 }
 function accStatus(u, brief = false) {
-  if (u.lock) return `<span class="badge b-bad">${brief ? "已锁定" : `锁到 ${tsNear(u.lock)}`}</span>`;
-  if (u.pw) return brief ? "" : `<span class="badge b-ok">可登录</span>`;
-  if (u.setup > Date.now() / 1000) return `<span class="badge b-warn">等设口令${brief ? "" : ` · ${tsNear(u.setup)} 前有效`}</span>`;
-  return `<span class="badge b-bad">设置码已过期</span>`;
+  if (u.lock) return `<span class="badge b-bad">${esc(brief ? t("member.acct_st_locked_short") : t("member.acct_st_locked_full", {when: tsNear(u.lock)}))}</span>`;
+  if (u.pw) return brief ? "" : `<span class="badge b-ok">${esc(t("member.acct_st_ok"))}</span>`;
+  if (u.setup > Date.now() / 1000) return `<span class="badge b-warn">${esc(brief ? t("member.acct_st_setup_short") : t("member.acct_st_setup_full", {when: tsNear(u.setup)}))}</span>`;
+  return `<span class="badge b-bad">${esc(t("member.acct_st_expired"))}</span>`;
 }
 // 人员卡上「看板账号」那一行（#15）：账号的角色与要处理的状态单独一行、带标签，不与下面服务器那一行（人员在组内的状态）混在一起
 function accountCardStatus(u, roles, known = true) {
-  const k = '<span class="pk">看板账号</span>';
+  const k = `<span class="pk">${esc(t("member.acct_card_acct_lbl"))}</span>`;
   // 账号列表没取到（公网入口不取、只读令牌、正在读或读不了）：不说“未开通”（#17）
-  if (!known) return `<div class="people-meta sm">${k}<span class="mut">${accLan() ? "—" : "在内网入口查看"}</span></div>`;
-  if (!u) return `<div class="people-meta sm">${k}<span class="mut">未开通</span></div>`;
+  if (!known) return `<div class="people-meta sm">${k}<span class="mut">${esc(accLan() ? "—" : t("member.acct_card_lan_only"))}</span></div>`;
+  if (!u) return `<div class="people-meta sm">${k}<span class="mut">${esc(t("member.acct_card_uncreated"))}</span></div>`;
   const lagging = u.tokens.filter(t => t.client_commit && ["outdated", "below_minimum"].includes(t.client_status)).length;
   const status = accStatus(u, true);
-  const alert = status || (u.fleet_person_error ? `<span class="badge b-bad" ${tip(u.fleet_person_error)}>关联有误</span>`
-    : lagging ? `<span class="badge b-warn">${lagging} 个待更新</span>` : "");
-  return `<div class="people-meta sm">${k}<span${u.name !== u.fleet_person ? ` ${tip("账号 " + u.name)}` : ""}>${esc(roles?.[u.role] || u.role)}</span>${alert}</div>`;
+  const alert = status || (u.fleet_person_error ? `<span class="badge b-bad" ${tip(u.fleet_person_error)}>${esc(t("member.acct_card_bad_link"))}</span>`
+    : lagging ? `<span class="badge b-warn">${esc(t("member.acct_card_lagging", {n: lagging}))}</span>` : "");
+  return `<div class="people-meta sm">${k}<span${u.name !== u.fleet_person ? ` ${tip(t("member.acct_card_acct_tip", {name: u.name}))}` : ""}>${esc(roles?.[u.role] || u.role)}</span>${alert}</div>`;
 }
 function directoryUsers() {
   if (LIVE && ME?.admin && ME.scopes.includes("admin")) {
@@ -2736,114 +2770,118 @@ function accountSections(u, L) {
   const self = u.name === ME?.name, adm = u.role === "admin", last = adm && L.admins <= 1, n = esc(u.name), pk = k => popIs("acc-" + k, u.name);
   const b = (k, cls, text, dis, hint) => `<button class="btn ${cls}" data-acc="${k}" data-n="${n}" ${dis ? "disabled" : ""} ${hint ? tip(hint) : ""}>${text}</button>`;
   const err = accLine("pop"), nk = u.sessions.length + u.tokens.length;
-  const role = popConfirm(b("role", "mini-btn", "更改角色", last, last ? "最后一个管理员撤不掉：先把别人设为管理员" : ""), pk("role"),
-    (adm ? `<b>把 ${n} 改成普通用户</b>：这人的会话与令牌从下一次请求起按项目和主机授权，看不到组内服务器、平台操作与账号。${self ? `<div class="pop-w">这是你自己：改完你就不能再管账号了。</div>` : ""}`
-      : `<b>把 ${n} 设为管理员</b>：此账号可以管理所有项目和账号。<div class="sm mut">续租、开关机、换人和借卡可从内网操作，也可按账号开启公网平台操作。</div>`) + err, accGo("rolego", u.name, adm ? "改成普通用户" : "设为管理员"));
-  const publicops = adm ? popConfirm(b("publicops", "mini-btn", u.public_ops ? "关闭" : "开启", ME.entry !== "lan", ME.entry !== "lan" ? "从内网入口修改此设置" : ""), pk("publicops"), `<b>${u.public_ops ? "关闭" : "开启"} ${n} 的公网平台操作</b><p>包括续租、开关机、换人、借还和保活管理。</p>${err}`, accGo("publicopsgo", u.name, "确认")) : "";
+  const role = popConfirm(b("role", "mini-btn", esc(t("member.acct_sec_role_btn")), last, last ? t("member.acct_sec_role_last_tip") : ""), pk("role"),
+    (adm ? t("member.acct_sec_role_to_user", {name: n}) + (self ? `<div class="pop-w">${esc(t("member.acct_sec_role_self_warn"))}</div>` : "")
+      : t("member.acct_sec_role_to_admin", {name: n})) + err, accGo("rolego", u.name, esc(t(adm ? "member.acct_sec_role_go_user" : "member.acct_sec_role_go_admin"))));
+  const publicops = adm ? popConfirm(b("publicops", "mini-btn", esc(t(u.public_ops ? "member.acct_sec_turn_off" : "member.acct_sec_turn_on")), ME.entry !== "lan", ME.entry !== "lan" ? t("member.acct_sec_lan_edit_tip") : ""), pk("publicops"), t("member.acct_sec_pubops_body", {act: esc(t(u.public_ops ? "member.acct_sec_turn_off" : "member.acct_sec_turn_on")), name: n}) + err, accGo("publicopsgo", u.name, esc(t("member.acct_confirm")))) : "";
   const sshSetup = popConfirm(
-    b("sshsetup", "mini-btn", u.ssh_setup ? "改为不要" : "改为要", ME.entry !== "lan", ME.entry !== "lan" ? "从内网入口修改此设置" : ""),
+    b("sshsetup", "mini-btn", esc(t(u.ssh_setup ? "member.acct_sec_ssh_off_btn" : "member.acct_sec_ssh_on_btn")), ME.entry !== "lan", ME.entry !== "lan" ? t("member.acct_sec_lan_edit_tip") : ""),
     pk("sshsetup"),
-    (u.ssh_setup
-      ? `<b>将 ${n} 的「连服务器 SSH」设为不要（已配好）</b><p>表示这人已配好连服务器的 SSH：看板 AI 提示词与手动安装区将省略配 SSH 步骤，上传代码沿用本机已配好的 SSH 连接。</p>`
-      : `<b>为 ${n} 开启「连服务器 SSH」</b><p>表示这人尚未配好连服务器的 SSH：记得私下把固定 SSH 私钥文件发给这人；这人登录后，看板 AI 提示词与手动安装区会自动附带实验室 SSH 配置步骤。</p>`) + err,
-    accGo("sshsetupgo", u.name, "确认"));
+    t(u.ssh_setup ? "member.acct_sec_ssh_off_body" : "member.acct_sec_ssh_on_body", {name: n}) + err,
+    accGo("sshsetupgo", u.name, esc(t("member.acct_confirm"))));
   const sshSetupHint = u.ssh_setup && !u.has_lab_ssh
-    ? `<div class="sm mut" style="flex-basis:100%">暂无已分配的实验室 SSH 主机，分配主机或加入共有池后生效</div>` : "";
+    ? `<div class="sm mut" style="flex-basis:100%">${esc(t("member.acct_sec_ssh_no_host"))}</div>` : "";
   const opsItems = [
-    !self ? {label: "重置口令", sub: "生成 24 小时设置码并吊销现有令牌", attrs: `data-acc="reset" data-n="${n}"`} : null,
-    {label: "吊销全部会话与令牌", sub: nk ? `${u.sessions.length} 个会话、${u.tokens.length} 个令牌` : "当前无会话与令牌", disabled: !nk, attrs: `data-acc="urv" data-n="${n}"`},
+    !self ? {label: t("member.acct_sec_ops_reset"), sub: t("member.acct_sec_ops_reset_sub"), attrs: `data-acc="reset" data-n="${n}"`} : null,
+    {label: t("member.acct_sec_ops_rv"), sub: nk ? t("member.acct_sec_ops_rv_has", {s: u.sessions.length, t: u.tokens.length}) : t("member.acct_sec_ops_rv_none"), disabled: !nk, attrs: `data-acc="urv" data-n="${n}"`},
     !self ? {sep: true} : null,
-    !self ? {label: "删除账号", sub: last ? "最后一个管理员删不掉" : "会话、令牌与推送一并删除", danger: true, disabled: last, attrs: `data-acc="rm" data-n="${n}"`} : null,
+    !self ? {label: t("member.acct_sec_ops_rm"), sub: last ? t("member.acct_sec_ops_rm_last") : t("member.acct_sec_ops_rm_sub"), danger: true, disabled: last, attrs: `data-acc="rm" data-n="${n}"`} : null,
   ];
-  const opsMenu = popMenu("acc-ops", u.name, {label: "账号操作", cls: "mini-btn", id: "acc-ops-" + u.name}, opsItems, {
+  const opsMenu = popMenu("acc-ops", u.name, {label: t("member.acct_me_actions"), cls: "mini-btn", id: "acc-ops-" + u.name}, opsItems, {
     subPops: [
       {open: !self && pk("reset"),
-        body: `<b>重置 ${n} 的口令</b>：原口令立即失效，这人已登录的浏览器都要重新登录，${u.tokens.length ? `${u.tokens.length} 个令牌一并吊销（命令行与实验会话要重新 labmon login）` : "令牌也一并吊销"}。给一个新的设置码（24 小时有效），交给这人在登录页设新口令。${err}`,
-        go: accGo("resetgo", u.name, "重置")},
+        body: t("member.acct_sec_ops_reset_body", {name: n, toks: esc(u.tokens.length ? t("member.acct_sec_ops_reset_tok_has", {n: u.tokens.length}) : t("member.acct_sec_ops_reset_tok_none"))}) + err,
+        go: accGo("resetgo", u.name, esc(t("member.acct_sec_ops_reset_go")))},
       {open: pk("urv"),
-        body: `<b>吊销 ${n} 的全部会话与令牌</b>（${u.sessions.length} 个会话、${u.tokens.length} 个令牌）：下一次请求就失效，口令不变。${err}`,
-        go: accGo("urvgo", u.name, "吊销")},
+        body: t("member.acct_sec_ops_rv_body", {name: n, s: u.sessions.length, t: u.tokens.length}) + err,
+        go: accGo("urvgo", u.name, esc(t("member.acct_sec_ops_rv_go")))},
       {open: !self && pk("rm"),
-        body: `<b>删除账号 ${n}</b>：这人的会话、令牌与推送配置一并删除，名下项目归管理员。${err}`,
-        go: accGo("rmgo", u.name, "删除", true)},
+        body: t("member.acct_sec_ops_rm_body", {name: n}) + err,
+        go: accGo("rmgo", u.name, esc(t("member.acct_delete")), true)},
     ],
   });
   const pick = L.hosts || [], open = pk("hosts");
-  const hostHint = L.hosts_error ? "主机清单暂不可用" : "主机清单里没有可分配的主机";
-  const edit = adm ? "" : popConfirm(b("hosts", "mini-btn", "分配主机", !pick.length, !pick.length ? hostHint : ""),
+  const hostHint = t(L.hosts_error ? "member.acct_sec_hosts_err" : "member.acct_sec_hosts_empty");
+  const edit = adm ? "" : popConfirm(b("hosts", "mini-btn", esc(t("member.acct_sec_hosts_btn")), !pick.length, !pick.length ? hostHint : ""),
     open, open ? `<div class="rg-tos">${pick.map(h => h.standalone
-      ? `<label class="rg-to mut"><input type="checkbox"${h.all_users || POP.sel.has(h.id) ? " checked" : ""} disabled><b>${esc(h.label)}</b><span class="sm mut">${esc(h.id)} · ${h.all_users ? "全组成员 · " : ""}<a href="#/pool/shared">在算力池页修改</a></span></label>`
-      : `<label class="rg-to"><input type="checkbox" data-achost="${esc(h.id)}"${POP.sel.has(h.id) ? " checked" : ""}><b>${esc(h.label)}</b><span class="sm mut">${esc(h.id)}${h.returned ? " · 已归还" : ""}</span></label>`
+      ? `<label class="rg-to mut"><input type="checkbox"${h.all_users || POP.sel.has(h.id) ? " checked" : ""} disabled><b>${esc(h.label)}</b><span class="sm mut">${esc(h.id)} · ${h.all_users ? esc(t("member.acct_sec_hosts_all")) : ""}<a href="#/pool/shared">${esc(t("member.acct_sec_hosts_pool_link"))}</a></span></label>`
+      : `<label class="rg-to"><input type="checkbox" data-achost="${esc(h.id)}"${POP.sel.has(h.id) ? " checked" : ""}><b>${esc(h.label)}</b><span class="sm mut">${esc(h.id)}${h.returned ? esc(t("member.acct_sec_hosts_ret")) : ""}</span></label>`
     ).join("")}</div>${err}` : "",
-    accGo("hostsgo", u.name, "保存"), true);
-  const ownerOpts = `<option value="">归管理员（无特定主人）</option>` + (L.users || []).map(x => `<option value="${esc(x.name)}"${x.name === u.name ? " selected" : ""}>${esc(x.name)}${x.role === "admin" ? "（管理员）" : ""}</option>`).join("");
+    accGo("hostsgo", u.name, esc(t("member.acct_save"))), true);
+  const ownerOpts = `<option value="">${esc(t("member.acct_sec_owner_none"))}</option>` + (L.users || []).map(x => `<option value="${esc(x.name)}"${x.name === u.name ? " selected" : ""}>${esc(x.name)}${x.role === "admin" ? esc(t("member.acct_sec_owner_adm")) : ""}</option>`).join("");
   const projects = (u.projects || []).map(id => {
     const eid = esc(id);
     const lbl = visibleProject(id) ? `<a href="#/p/${encodeURIComponent(id)}">${esc(pname(id))}</a>` : `<code>${eid}</code>`;
     const poOpen = popIs("acc-powner", id);
-    const poBtn = `<button class="btn mini-btn" data-acc="powner" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>移交</button>`;
-    const poPop = popConfirm(poBtn, poOpen, poOpen ? `<b>移交项目 ${eid}</b><label class="field"><span>新主人</span><select class="ain" id="acpo-u">${ownerOpts}</select></label>${err}` : "",
-      `<button class="btn pri" data-acc="pownergo" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>确认移交</button>`);
+    const poBtn = `<button class="btn mini-btn" data-acc="powner" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_sec_proj_handover"))}</button>`;
+    const poPop = popConfirm(poBtn, poOpen, poOpen ? `<b>${esc(t("member.acct_sec_proj_handover_t", {id}))}</b><label class="field"><span>${esc(t("member.acct_sec_proj_new_owner"))}</span><select class="ain" id="acpo-u">${ownerOpts}</select></label>${err}` : "",
+      `<button class="btn pri" data-acc="pownergo" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_sec_proj_handover_go"))}</button>`);
     return `<span class="row wrap" style="gap:4px;display:inline-flex;align-items:center">${lbl}${poPop}</span>`;
-  }).join(" ") || "暂无直接归属项目";
+  }).join(" ") || esc(t("member.acct_sec_proj_empty"));
   const archList = u.archived || [];
   const archRows = archList.map(a => {
     const eid = esc(a.id), erev = esc(a.revision || ""), ttl = a.title && a.title !== a.id ? `${esc(a.title)}（<code>${eid}</code>）` : `<code>${eid}</code>`;
-    const rBtn = `<button class="btn mini-btn" data-acc="prestore" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>恢复</button>`;
+    const rBtn = `<button class="btn mini-btn" data-acc="prestore" data-n="${n}" data-p="${eid}" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_sec_arch_restore"))}</button>`;
     const dOpen = popIs("acc-pdel", a.id);
-    const dBtn = `<button class="btn mini-btn danger" data-acc="pdel" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>永久删除</button>`;
-    const dPop = popConfirm(dBtn, dOpen, dOpen ? `<b>永久删除已归档项目 ${eid}</b><p class="sm mut">仅删除看板登记目录与归档记录，不动共享盘实验文件与用量日志；删完无法从已归档恢复。</p>${err}` : "",
-      `<button class="btn pri dz" data-acc="pdelgo" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>确认删除</button>`);
+    const dBtn = `<button class="btn mini-btn danger" data-acc="pdel" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_sec_arch_del"))}</button>`;
+    const dPop = popConfirm(dBtn, dOpen, dOpen ? `<b>${esc(t("member.acct_sec_arch_del_t", {id: a.id}))}</b><p class="sm mut">${esc(t("member.acct_sec_arch_del_note"))}</p>${err}` : "",
+      `<button class="btn pri dz" data-acc="pdelgo" data-n="${n}" data-p="${eid}" data-rev="${erev}" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_sec_arch_del_go"))}</button>`);
     return `<div class="acc-arch-row"><span class="acc-arch-ttl">${ttl}</span><span class="row" style="gap:4px;flex:none">${rBtn}${dPop}</span></div>`;
   }).join("");
   const archOpen = archList.some(a => popIs("acc-pdel", a.id));
   const archSec = archList.length
-    ? `<details class="dfold acc-arch-fold"${archOpen ? " open" : ""}><summary class="sm mut">已归档项目（${archList.length}）</summary><div class="acc-arch-list">${archRows}</div></details>`
+    ? `<details class="dfold acc-arch-fold"${archOpen ? " open" : ""}><summary class="sm mut">${esc(t("member.acct_sec_arch_sum", {n: archList.length}))}</summary><div class="acc-arch-list">${archRows}</div></details>`
     : "";
   const poolDisp = (u.pools || []).map(poolEntryHtml);
   const hasExtra = !!(u.member_hosts?.length || poolDisp.length);
-  const hosts = adm ? "全部主机 · 管理员权限" : L.hosts_error ? hostHint
-    : (u.hosts?.length ? accountList(u.hosts) : hasExtra ? "未单独分配" : "未分配主机")
-      + (poolDisp.length ? `<span class="sm mut">（所属算力池：${poolDisp.join("、")}）</span>` : "")
-      + (u.member_hosts?.length ? `<span class="sm mut">（自动接入本人服务器：${accountList(u.member_hosts)}）</span>` : "");
-  const access = permissionRow("账号角色", esc(L.roles[u.role] || u.role), role)
-    + (adm ? permissionRow("公网平台操作", u.public_ops ? "已开启" : "未开启", publicops) : "")
-    + permissionRow("连服务器 SSH", u.ssh_setup ? "要（需配固定私钥）" : "不要（已配好）", sshSetup + sshSetupHint)
-    + permissionRow("手机推送", u.push ? '<span class="badge b-ok">已配置</span>' : '<span class="badge b-mute">未配置</span>',
-      `<a class="btn mini-btn" href="${esc(logHref({cat: "notify", to: u.name}))}">推送记录 →</a>`)
-    + permissionRow("直接归属项目", projects)
-    + permissionRow("主机使用权限", hosts, edit);
-  const items = xs => xs.length ? `<div class="ulist">${xs.map(x => accItem(x, L.scope_info, u.name)).join("")}</div>` : '<div class="empty">没有。</div>';
-  const meta = [u.by ? `${esc(u.by)} ${tsNear(u.t)} 添加` : "", u.seen ? `最后用 ${tsNear(u.seen)}` : "还没用过"].filter(Boolean);
-  const created = `<p class="account-created sm mut">${meta.join(" · ")}</p>`;
-  const guideText = setupGuideText(u.name, undefined, {user: u, listing: L, board: L?.board});
-  const guideCopyBtn = `<span class="sp"></span><button type="button" class="btn mini-btn" data-copy="${esc(guideText)}">复制接入指引</button>`;
-  const guideSec = dSec("接入指引", `<p class="sm mut" style="margin:0 0 6px">含看板双入口、已开通算力与 AI 上手引导（${u.ssh_setup ? "含固定私钥连服务器 SSH" : "已配好连服务器的 SSH，省略配 SSH"}），<b>不含设置码与私钥</b>。</p>
-    <details class="dfold guide-preview"><summary class="sm mut">预览接入指引全文（不含设置码与私钥）</summary><pre class="account-ai-pre">${esc(guideText)}</pre></details>`, guideCopyBtn);
+  const hosts = adm ? esc(t("member.acct_sec_hosts_all_adm")) : L.hosts_error ? esc(hostHint)
+    : (u.hosts?.length ? accountList(u.hosts) : esc(t(hasExtra ? "member.acct_sec_hosts_no_sep" : "member.acct_sec_hosts_none")))
+      + (poolDisp.length ? `<span class="sm mut">${t("member.acct_sec_hosts_pools", {items: poolDisp.join(t("member.acct_sep_enum"))})}</span>` : "")
+      + (u.member_hosts?.length ? `<span class="sm mut">${t("member.acct_sec_hosts_member", {items: accountList(u.member_hosts)})}</span>` : "");
+  const access = permissionRow(esc(t("member.acct_sec_row_role")), esc(L.roles[u.role] || u.role), role)
+    + (adm ? permissionRow(esc(t("member.acct_sec_row_pubops")), esc(t(u.public_ops ? "member.acct_sec_on" : "member.acct_sec_off")), publicops) : "")
+    + permissionRow(esc(t("member.acct_sec_row_ssh")), esc(t(u.ssh_setup ? "member.acct_sec_ssh_yes" : "member.acct_sec_ssh_no")), sshSetup + sshSetupHint)
+    + permissionRow(esc(t("member.acct_sec_row_push")), u.push ? `<span class="badge b-ok">${esc(t("member.acct_sec_push_on"))}</span>` : `<span class="badge b-mute">${esc(t("member.acct_sec_push_off"))}</span>`,
+      `<a class="btn mini-btn" href="${esc(logHref({cat: "notify", to: u.name}))}">${esc(t("member.acct_sec_push_log"))}</a>`)
+    + permissionRow(esc(t("member.acct_sec_row_proj")), projects)
+    + permissionRow(esc(t("member.acct_sec_row_hosts")), hosts, edit);
+  const items = xs => xs.length ? `<div class="ulist">${xs.map(x => accItem(x, L.scope_info, u.name)).join("")}</div>` : `<div class="empty">${esc(t("member.acct_empty_dot"))}</div>`;
+  const meta = [u.by ? t("member.acct_sec_meta_add", {by: u.by, when: tsNear(u.t)}) : "", u.seen ? t("member.acct_last_used", {when: tsNear(u.seen)}) : t("member.acct_never_used")].filter(Boolean);
+  const created = `<p class="account-created sm mut">${esc(meta.join(" · "))}</p>`;
+  const gCtx = "user:" + u.name;
+  const gLang = accGuideLang(gCtx);
+  const gOpts = {lang: gLang};
+  const guideText = setupGuideText(u.name, undefined, {user: u, listing: L, board: L?.board, lang: gLang});
+  const guideCopyBtn = `<span class="sp"></span><button type="button" class="btn mini-btn" data-copy="${esc(guideText)}">${esc(t("onboard.copy_guide", undefined, gOpts))}</button>`;
+  const guideSec = dSec(t("onboard.guide_sec_title", undefined, gOpts), `<p class="sm mut" style="margin:0 0 6px">${esc(t(u.ssh_setup ? "onboard.guide_sec_desc_ssh" : "onboard.guide_sec_desc_no_ssh", undefined, gOpts))}<b>${esc(t("onboard.guide_sec_desc_secret_note", undefined, gOpts))}</b>${gLang === "en" ? "." : "。"}</p>
+    <div class="row wrap" style="align-items:center;gap:8px;margin-bottom:6px"><span class="sm mut">${esc(t("onboard.guide_lang_label"))}</span>${guideLangSegHtml(gLang, gCtx)}</div>
+    <details class="dfold guide-preview"><summary class="sm mut">${esc(t("onboard.guide_preview_summary", undefined, gOpts))}</summary><pre class="account-ai-pre">${esc(guideText)}</pre></details>`, guideCopyBtn);
   const opsFeedback = accShow("code", "list", u.name) + accLine("list");
   const opsSec = opsMenu || opsFeedback
-    ? dSec("账号操作", opsFeedback || `<p class="sm mut" style="margin:0">重置口令、吊销会话或删除账号均需二次确认。</p>`, opsMenu ? `<span class="sp"></span>${opsMenu}` : "")
+    ? dSec(t("member.acct_me_actions"), opsFeedback || `<p class="sm mut" style="margin:0">${esc(t("member.acct_sec_ops_note"))}</p>`, opsMenu ? `<span class="sp"></span>${opsMenu}` : "")
     : "";
-  return `${dSec("访问权限", access + archSec + created)}
+  return `${dSec(t("member.acct_sec_access_title"), access + archSec + created)}
     ${guideSec}
-    ${dSec("登录的浏览器", items(u.sessions), `<span class="sm mut">${u.sessions.length} 个</span>`)}
-    ${dSec("令牌", items(u.tokens), `<span class="sm mut">${u.tokens.length} 个</span>`)}
+    ${dSec(t("member.acct_me_sess_title"), items(u.sessions), `<span class="sm mut">${esc(t("member.acct_sec_cnt", {n: u.sessions.length}))}</span>`)}
+    ${dSec(t("member.acct_me_tok_title"), items(u.tokens), `<span class="sm mut">${esc(t("member.acct_sec_cnt", {n: u.tokens.length}))}</span>`)}
     ${opsSec}`;
 }
 function onboardPop(n) {
   const open = popIs("acc-onboard", n), draft = open ? POP.draft : {};
+  const gCtx = "onboard:" + n, gLang = open ? accGuideLang(gCtx) : langResolved();
   const btn = `<button class="btn mini-btn" id="open-onboard" data-acc="open-onboard" data-n="${esc(n)}"
-    aria-haspopup="dialog" aria-expanded="${open}">开通账号</button>`;
+    aria-haspopup="dialog" aria-expanded="${open}">${esc(t("member.acct_ob_btn"))}</button>`;
   return popConfirm(btn, open, open ? `<form class="aform acc-pop-form" data-accf="onboard" method="post">
-    <p class="sm mut">为 <b>${esc(n)}</b> 开通看板账号</p>
-    <label>登录名<input class="ain" id="acun" data-pop-field="un" value="${esc(draft.un || "")}" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
-    <div class="field"><span>账号角色</span><div class="seg form-seg" id="acur" role="radiogroup" aria-label="账号角色">
-      <button type="button" role="radio" aria-checked="${draft.ur !== "admin"}" class="${draft.ur !== "admin" ? "on" : ""}" data-pop-seg="ur" data-val="user">普通用户</button>
-      <button type="button" role="radio" aria-checked="${draft.ur === "admin"}" class="${draft.ur === "admin" ? "on" : ""}" data-pop-seg="ur" data-val="admin">管理员</button>
+    <p class="sm mut">${t("member.acct_ob_title", {name: `<b>${esc(n)}</b>`})}</p>
+    <label>${esc(t("member.acct_ob_username"))}<input class="ain" id="acun" data-pop-field="un" value="${esc(draft.un || "")}" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+    <div class="field"><span>${esc(t("member.acct_ob_role"))}</span><div class="seg form-seg" id="acur" role="radiogroup" aria-label="${esc(t("member.acct_ob_role"))}">
+      <button type="button" role="radio" aria-checked="${draft.ur !== "admin"}" class="${draft.ur !== "admin" ? "on" : ""}" data-pop-seg="ur" data-val="user">${esc(t("member.acct_ob_role_user"))}</button>
+      <button type="button" role="radio" aria-checked="${draft.ur === "admin"}" class="${draft.ur === "admin" ? "on" : ""}" data-pop-seg="ur" data-val="admin">${esc(t("member.acct_ob_role_admin"))}</button>
     </div></div>
-    <div class="field"><span>连服务器 SSH</span><div class="seg form-seg" id="acss" role="radiogroup" aria-label="连服务器 SSH">
-      <button type="button" role="radio" aria-checked="${draft.ss !== "1"}" class="${draft.ss !== "1" ? "on" : ""}" data-pop-seg="ss" data-val="0">不要（已配好）</button>
-      <button type="button" role="radio" aria-checked="${draft.ss === "1"}" class="${draft.ss === "1" ? "on" : ""}" data-pop-seg="ss" data-val="1">要（需配固定私钥）</button>
+    <div class="field"><span>${esc(t("member.acct_ob_ssh"))}</span><div class="seg form-seg" id="acss" role="radiogroup" aria-label="${esc(t("member.acct_ob_ssh"))}">
+      <button type="button" role="radio" aria-checked="${draft.ss !== "1"}" class="${draft.ss !== "1" ? "on" : ""}" data-pop-seg="ss" data-val="0">${esc(t("member.acct_ob_ssh_no"))}</button>
+      <button type="button" role="radio" aria-checked="${draft.ss === "1"}" class="${draft.ss === "1" ? "on" : ""}" data-pop-seg="ss" data-val="1">${esc(t("member.acct_ob_ssh_yes"))}</button>
     </div></div>
-    ${accLine("pop")}<div class="pop-b"><button class="btn pri" type="submit" ${ACC.busy ? "disabled" : ""}>开通账号</button>${popX}</div></form>` : "", null, true);
+    <div class="field"><span>${esc(t("onboard.guide_lang_label"))}</span>${guideLangSegHtml(gLang, gCtx)}</div>
+    ${accLine("pop")}<div class="pop-b"><button class="btn pri" type="submit" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_ob_btn"))}</button>${popXBtn()}</div></form>` : "", null, true);
 }
