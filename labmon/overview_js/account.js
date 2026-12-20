@@ -34,6 +34,10 @@ function accLeave(r) {
     ACC.tokOpen = false;
     ACC.sessWinOpen = false;
   }
+  if (r.kind === "me" && r.tab === "push" && LIVE && ME?.account && !POP && isPushConfigured(ACC.me || ME) === false) {
+    const P = (ACC.me || ME).push || {};
+    popToggle("acc-push", ME.name, {kind: P.kind || "bark", drafts: {bark: {key: "", secret: "", clear: false}, ntfy: {key: "", secret: "", clear: false}}});
+  }
 }
 const ACC_LAN = "账号管理只在内网入口：从内网打开看板再管理账号";
 const accLan = () => ME?.entry === "lan";

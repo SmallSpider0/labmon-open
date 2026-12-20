@@ -300,6 +300,33 @@ module.exports = function register(ctx) {
     const F = mkCtx(ovSrc, OV, {filename: "overview.js", protocol: "file:", me: null});
     ok(run(F, 'pushRecommendBanner({scene: "offline", reason: "离线不展示"})') === "", "离线 file:// 必须静默");
   });
+  t("common", "#1479 pushRecommendBanner / dismissPushRecommend 支持 ttlMs 限时暂隐与 target=_top 白名单", () => {
+    const C = mkCtx(ovSrc, OV, {filename: "overview.js", me: {...ADMIN_ME, push_configured: false, push: {set: false}}});
+    const ttl = 86400000;
+    const h = run(C, `pushRecommendBanner({scene: "ttl_demo", reason: "提醒", href: "../../#/me/push", target: "_top", ttlMs: ${ttl}, dismissLabel: "今天先不提示"})`);
+    has(h, 'href="../../#/me/push"');
+    has(h, 'target="_top"');
+    has(h, `data-push-rec-ttl="${ttl}"`);
+    has(h, ">今天先不提示</button>");
+    const hBadTgt = run(C, `pushRecommendBanner({scene: "ttl_bad", reason: "提醒", target: "_blank"})`);
+    ok(!hBadTgt.includes('target='), "非 _top target 应忽略");
+    // 点击限时收起按钮写入毫秒时间戳，到期后自动恢复，旧永久标记 1 不拦自动恢复
+    const savedBtn = {
+      dataset: {pushRecDismiss: "ttl_demo", pushRecTtl: String(ttl)},
+      getAttribute: k => k === "data-push-rec-dismiss" ? "ttl_demo" : k === "data-push-rec-ttl" ? String(ttl) : null,
+      closest: q => q === "[data-push-rec-dismiss]" ? savedBtn : null,
+    };
+    fire(C, "click", savedBtn);
+    const rawTs = Number(C.localStorage.getItem("labmon_push_dismiss_ttl_demo"));
+    ok(Number.isFinite(rawTs) && rawTs > 1e11, "ttlMs 模式应存毫秒时间戳，实际：" + rawTs);
+    ok(run(C, `pushRecommendDismissed("ttl_demo", ${ttl})`) === true, "TTL 未过期应处于已收起态");
+    const CExp = mkCtx(ovSrc, OV, {filename: "overview.js", me: {...ADMIN_ME, push_configured: false}});
+    CExp.localStorage.setItem("labmon_push_dismiss_ttl_demo", String(Date.now() - ttl - 1000));
+    ok(run(CExp, `pushRecommendDismissed("ttl_demo", ${ttl})`) === false, "超过 TTL 后应自动恢复显示");
+    CExp.localStorage.setItem("labmon_push_dismiss_ttl_old", "1");
+    ok(run(CExp, `pushRecommendDismissed("ttl_old", ${ttl})`) === false, "带 ttlMs 时旧永久标记 1 不应阻断恢复");
+    ok(run(CExp, `pushRecommendDismissed("ttl_old")`) === true, "不传 ttlMs 时维持原有永久标记兼容");
+  });
   t("common", "#1251/#1266 全站 24 色高对比色板、活跃优先占前 12 主色、person_colors 优先消费与离线/旧快照无碰撞兜底", () => {
     once("personColor");
     once("buildPersonColorFallback");

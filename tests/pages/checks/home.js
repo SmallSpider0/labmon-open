@@ -852,7 +852,7 @@ module.exports = function register(ctx) {
   t("overview", "前端 UI 打磨（#237）：分段按钮组、外部机抽屉重构、窄屏磁盘徽标、算力池标题与告警折叠等 10 项回归", () => {
     // P0-1 & P0-2：推送方式、开通账号角色、外部机平台/密钥分段按钮组；外部机抽屉固定底栏、高级选项默认折叠/非默认展开、独立危险区 popConfirm
     const A = accCtx(OV, ADMIN_ME, "#/me/push"); run(A, "ACC.at.me = 1; ACC.at.users = 1; ACC.users = " + JSON.stringify(USERS));
-    run(A, 'accAct("push")');
+    ok(run(A, 'popIs("acc-push", ME.name)'), "未配推送进入 #/me/push 应默认展开推送配置表单");
     const pushH = page(A, "#/me/push");
     has(pushH, 'class="seg form-seg"', "推送方式应改用分段按钮组");
     has(pushH, 'data-pushkind="bark"'); has(pushH, 'data-pushkind="ntfy"');
@@ -3671,5 +3671,74 @@ module.exports = function register(ctx) {
     const otherSec = dComp.slice(iOther);
     has(otherSec, "通用临时 Agent", "kind=custom 通用临时 Agent 应在「其他可用主机」中展示");
     ok(!otherSec.includes("Colab 池内实例"), "已归入 Colab 池分组的临时主机不得重复出现在「其他可用主机」");
+  });
+
+  t("overview", "#1479 总览主页新手上手清单（3 步勾选 + 24h 收起）与侧边栏/移动端未配推送常驻红点", () => {
+    const ttl = 86400000;
+    const S = clone(OV);
+    S.disk = null; S.colab_pools = []; S.colab_invitation_count = 0;
+    S.pool = {pools: []};
+    S.projects = (S.projects || []).map(p => ({...p, alerts: 0}));
+    const meNoPushExpTok = {...ADMIN_ME, push_configured: false, push: {set: false}, tokens: [{id: "t0", name: "old", scopes: ["read"], until: Math.floor(Date.now() / 1000) - 60}]};
+    const A = accCtx(S, meNoPushExpTok, "#/");
+    const h = page(A, "#/");
+    clean(h, "#1479 未配推送新手清单");
+    has(h, 'data-home-checklist');
+    has(h, "新手上手清单");
+    has(h, "1 / 3");
+    has(h, "推荐必配");
+    has(h, 'href="#/me/push">去配置推送 →</a>');
+    has(h, 'href="#/me/tokens">去生成令牌 →</a>');
+    has(h, 'data-push-rec-dismiss="home_onboard_push"');
+    has(h, `data-push-rec-ttl="${ttl}"`);
+    has(h, ">今天先收起</button>");
+    ok(!h.includes("不再提示"), "未配推送时严禁提供永久不再提示");
+    // 桌面侧边栏、移动端底栏「更多」与「更多」内账号行均常驻红点提醒
+    has(el(A, "side").innerHTML, 'class="nav-dot"', "侧边栏「我的账号」应显示红点");
+    has(el(A, "tabbar").innerHTML, 'class="tbb dot"', "移动端底栏「更多」应显示红点");
+    run(A, "MORE = true; drawNav();");
+    has(el(A, "morep").innerHTML, "未配推送", "移动端「更多」内我的账号行应显示未配推送微标");
+    // 点击「今天先收起」隐藏清单 24h，但侧边栏红点仍常驻；过期后清单恢复
+    const btn = {
+      dataset: {pushRecDismiss: "home_onboard_push", pushRecTtl: String(ttl)},
+      getAttribute: k => k === "data-push-rec-dismiss" ? "home_onboard_push" : k === "data-push-rec-ttl" ? String(ttl) : null,
+      closest: q => q === "[data-push-rec-dismiss]" ? btn : null,
+    };
+    fire(A, "click", btn);
+    ok(!el(A, "view").innerHTML.includes("data-home-checklist"), "收起后 24h 内应隐藏清单");
+    has(el(A, "side").innerHTML, 'class="nav-dot"', "收起清单后侧边栏红点仍应常驻");
+    const AExp = accCtx(S, meNoPushExpTok, "#/");
+    AExp.localStorage.setItem("labmon_push_dismiss_home_onboard_push", String(Date.now() - ttl - 1000));
+    has(page(AExp, "#/"), "data-home-checklist", "超过 24h 后清单应自动恢复显示");
+    // 配好推送但无有效令牌：红点立刻消失、推送行绿勾、右上角改为「完成收起」且允许永久收起
+    const mePushOnly = {...ADMIN_ME, push_configured: true, push: {set: true, target: "Bark · abc…xyz"}, tokens: []};
+    const AP = accCtx(S, mePushOnly, "#/");
+    const hp = page(AP, "#/");
+    has(hp, "2 / 3");
+    has(hp, "已配置（Bark · abc…xyz）");
+    has(hp, 'data-push-rec-dismiss="home_onboard_done"');
+    has(hp, ">完成收起</button>");
+    ok(!hp.includes("data-push-rec-ttl="), "配好推送后完成收起应为永久收起");
+    ok(!el(AP, "side").innerHTML.includes('class="nav-dot"'), "配好推送后侧边栏红点应立即消失");
+    ok(!el(AP, "tabbar").innerHTML.includes('class="tbb dot"'), "配好推送且无其他未在底栏告警时红点应消失");
+    run(AP, "MORE = true; drawNav();");
+    ok(!el(AP, "morep").innerHTML.includes("未配推送"), "配好推送后「更多」内不应再有未配推送微标");
+    // 3 项全勾完自动消失；离线与非浏览器令牌会话零渲染
+    const meAllDone = {...mePushOnly, tokens: [{id: "t1", name: "cli", scopes: ["project"], until: null}]};
+    ok(!page(accCtx(S, meAllDone, "#/"), "#/").includes("data-home-checklist"), "3 项全完成后应自动消失");
+    ok(!page(accCtx(S, {...meNoPushExpTok, account: false}, "#/"), "#/").includes("data-home-checklist"), "令牌会话不渲染新手清单");
+    const Offline = mkCtx(ovSrc, S, {filename: "overview.js", protocol: "file:", me: null});
+    ok(!page(Offline, "#/").includes("data-home-checklist"), "离线静态导出不渲染新手清单");
+    ok(!el(Offline, "side").innerHTML.includes('class="nav-dot"'), "离线静态导出侧边栏无红点");
+    // 无项目普通用户展示 4 步「开始使用」大卡时，不双卡堆叠「新手上手清单」
+    const SU = clone(ctx.J("overview_user.json")); SU.projects = [];
+    const hZero = page(accCtx(SU, {...ADMIN_ME, admin: false, role: "user", own: [], hosts: [], push_configured: false, push: {set: false}}, "#/"), "#/");
+    has(hZero, "开始使用");
+    ok(!hZero.includes("data-home-checklist"), "展示 4 步开始使用卡时不得重复叠加新手上手清单");
+    // 只读普通用户（有项目）可见清单且正确显示已接入项目数
+    const SRead = clone(ctx.J("overview_user.json"));
+    const hRead = page(accCtx(SRead, {...ADMIN_ME, admin: false, role: "user", write: false, scopes: ["read"], own: ["proj-a"], push_configured: false, push: {set: false}, tokens: []}, "#/"), "#/");
+    has(hRead, "data-home-checklist");
+    has(hRead, "已接入 1 个项目");
   });
 };

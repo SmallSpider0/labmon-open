@@ -1867,6 +1867,85 @@ function personalHostHintBanner(scene = "home", {checkOnboard = false} = {}) {
     + `</div></div>`;
 }
 
+// 总览主页「新手上手清单」状态与渲染（#1479）：仅登录浏览器会话且未展示 4 步「开始使用」大卡时出现；
+// 复用全站唯一 isPushConfigured / pushRecommendDismissed / dismissPushRecommend，未配推送仅允许 24 小时暂隐。
+const HOME_CHECKLIST_TTL_MS = 24 * 3600 * 1000;
+function homeChecklistState() {
+  const hidden = {show: false, pushOk: false, tokOk: false, projOk: false, validTokN: 0, projN: 0, doneN: 0, scene: "", ttlMs: 0, dismissLabel: "", pushTarget: ""};
+  if (!LIVE || !ME || !ME.account || homeOnboardState().show) return hidden;
+  const M = (typeof ACC !== "undefined" && ACC.me) || ME;
+  const pushOk = isPushConfigured(M) === true;
+  const nowS = Date.now() / 1000;
+  const validToks = (Array.isArray(M?.tokens) ? M.tokens : []).filter(tk => tk && (tk.until == null || Number(tk.until) > nowS));
+  const tokOk = validToks.length > 0;
+  const projN = M.admin ? (D.projects || []).length : Math.max((D.projects || []).length, Array.isArray(M.own) ? M.own.length : 0);
+  const projOk = projN > 0;
+  const doneN = [pushOk, tokOk, projOk].filter(Boolean).length;
+  if (doneN === 3) return {...hidden, pushOk, tokOk, projOk, validTokN: validToks.length, projN, doneN};
+  const scene = pushOk ? "home_onboard_done" : "home_onboard_push";
+  const ttlMs = pushOk ? 0 : HOME_CHECKLIST_TTL_MS;
+  const dismissLabel = pushOk ? "完成收起" : "今天先收起";
+  return {
+    show: !pushRecommendDismissed(scene, ttlMs),
+    pushOk, tokOk, projOk,
+    validTokN: validToks.length, projN, doneN,
+    scene, ttlMs, dismissLabel,
+    pushTarget: String(M?.push?.target || ""),
+  };
+}
+function homeChecklistCard() {
+  const st = homeChecklistState();
+  if (!st.show) return "";
+  const pctDone = Math.round((st.doneN / 3) * 100);
+  const rows = [
+    {
+      ok: st.pushOk,
+      pri: !st.pushOk,
+      title: "配置手机推送",
+      badge: !st.pushOk ? `<span class="badge b-bad ob-ck-req">推荐必配</span>` : "",
+      desc: st.pushOk
+        ? `已配置（${esc(st.pushTarget || "手机推送")}）`
+        : "实验跑完、任务报错、租期/磁盘告急或会话断开时第一时间提醒",
+      act: st.pushOk ? "" : `<a class="btn pri mini-btn nw" href="#/me/push">去配置推送 →</a>`,
+    },
+    {
+      ok: st.tokOk,
+      pri: false,
+      title: "配置命令行凭证",
+      badge: "",
+      desc: st.tokOk
+        ? `已有 ${st.validTokN} 个有效令牌`
+        : "生成令牌或运行 labmon login，接入 CLI 与实验会话",
+      act: st.tokOk ? "" : `<a class="btn mini-btn nw" href="#/me/tokens">去生成令牌 →</a>`,
+    },
+    {
+      ok: st.projOk,
+      pri: false,
+      title: "接入首个实验项目",
+      badge: "",
+      desc: st.projOk
+        ? `已接入 ${st.projN} 个项目`
+        : (canNewProject() ? "登记首个课题项目，统一排队、看进度与收告警" : "由管理员登记首个项目后在此查看"),
+      act: st.projOk ? "" : (canNewProject() ? `<button type="button" class="btn mini-btn nw" data-drw="#/project/new">新建项目 →</button>` : `<span class="sm mut nw">由管理员登记</span>`),
+    },
+  ];
+  const rowsHtml = rows.map(r => `<div class="ob-ck-row${r.ok ? " done" : ""}${r.pri ? " is-pri" : ""}">`
+    + `<span class="ob-ck-ico" aria-hidden="true">${r.ok ? "✓" : ""}</span>`
+    + `<div class="ob-ck-body"><div class="ob-ck-title"><b>${esc(r.title)}</b>${r.badge}</div><div class="ob-ck-desc sm">${r.desc}</div></div>`
+    + (r.act ? `<div class="ob-ck-act">${r.act}</div>` : "")
+    + `</div>`).join("");
+  const ttlAttr = st.ttlMs > 0 ? ` data-push-rec-ttl="${st.ttlMs}"` : "";
+  return `<section class="card ob-ck${st.pushOk ? " all-push" : ""}" role="region" aria-label="新手上手清单" data-push-rec="${esc(st.scene)}" data-home-checklist>`
+    + `<div class="ob-ck-hd">`
+    + `<b class="ob-ck-t">新手上手清单</b>`
+    + `<span class="ob-ck-cnt num sm">${st.doneN} / 3</span>`
+    + `<div class="ob-ck-bar" role="progressbar" aria-valuenow="${st.doneN}" aria-valuemin="0" aria-valuemax="3" aria-label="已完成 ${st.doneN} / 3 项"><span class="ob-ck-fill" style="width:${pctDone}%"></span></div>`
+    + `<button type="button" class="ob-ck-dismiss" data-push-rec-dismiss="${esc(st.scene)}"${ttlAttr}>${esc(st.dismissLabel)}</button>`
+    + `</div>`
+    + `<div class="ob-ck-list">${rowsHtml}</div>`
+    + `</section>`;
+}
+
 function home(opts = {}) {
   const {show: showOb, noHost, poolAllReturned, colabPoolN, colabInvN, hasColabCompute} = homeOnboardState();
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
@@ -1923,8 +2002,9 @@ function home(opts = {}) {
   const safetyHtml = baseSafetyHtml + svcAlertHtml;
   const personalHintHtml = !showOb ? personalHostHintBanner("home", {checkOnboard: true}) : "";
   const topSlotHtml = safetyHtml + personalHintHtml;
+  const checklistHtml = !showOb ? homeChecklistCard() : "";
   const alertsAfterKpi = activeOrder[0] === "kpi";
-  let s = intro + (topSlotHtml && !alertsAfterKpi ? topSlotHtml : "");
+  let s = intro + checklistHtml + (topSlotHtml && !alertsAfterKpi ? topSlotHtml : "");
   let shownMods = 0;
   for (const id of activeOrder) {
     const body = renderMod[id]();

@@ -4578,10 +4578,10 @@ function logTailRenderBody(st) {
   return `<div class="logtail-wrap">${tools}${banner}${body}${foot}</div>`;
 }
 
-/* ---------- 全站唯一「未配手机推送」场景化引导组件（#1213） ---------- */
+/* ---------- 全站唯一「未配手机推送」场景化引导组件（#1213、#1479） ---------- */
 const PUSH_REC_STO = mkStore("labmon_push_dismiss_");
-/** @type {Set<string>} */
-const PUSH_REC_MEM = new Set();
+/** @type {Map<string, number>} */
+const PUSH_REC_MEM = new Map();
 
 /**
  * 统一判定当前登录用户是否已配置手机推送（优先读 ME.push?.set，其次 ME.push_configured；未登录返回 null）。
@@ -4597,32 +4597,43 @@ function isPushConfigured(me = null) {
 }
 
 /**
- * 读取某引导场景是否已点击「暂不提示」（经唯一 mkStore 读 localStorage，兼容无痕/禁用 storage）。
+ * 读取某引导场景是否处于「暂不提示」有效期内（经唯一 mkStore 读 localStorage，兼容无痕/禁用 storage）。
+ * 传入 ttlMs > 0 时仅认可未过期的毫秒时间戳（旧永久标记 1 不拦自动恢复）；不传则维持原有永久语义。
  * @param {string} scene
+ * @param {number} [ttlMs]
  * @returns {boolean}
  */
-function pushRecommendDismissed(scene) {
+function pushRecommendDismissed(scene, ttlMs = 0) {
   const s = String(scene || "").trim();
   if (!s) return false;
-  return PUSH_REC_MEM.has(s) || !!PUSH_REC_STO.get(s, false);
+  const ttl = Number(ttlMs) > 0 ? Math.floor(Number(ttlMs)) : 0;
+  const raw = PUSH_REC_MEM.has(s) ? PUSH_REC_MEM.get(s) : PUSH_REC_STO.get(s, null);
+  if (raw == null || raw === false || raw === 0 || raw === "") return false;
+  if (ttl > 0) {
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 1e11 && (Date.now() - raw) < ttl;
+  }
+  return !!raw;
 }
 
 /**
- * 按场景持久化「暂不提示」（经唯一 mkStore 写入 labmon_push_dismiss_<scene> 并同步内存兜底集合）。
+ * 按场景持久化「暂不提示」（经唯一 mkStore 写入 labmon_push_dismiss_<scene> 并同步内存兜底映射）。
+ * 传入 ttlMs > 0 时记录当前毫秒时间戳以便到期自动恢复；不传则写入永久标记 1。
  * @param {string} scene
+ * @param {number} [ttlMs]
  */
-function dismissPushRecommend(scene) {
+function dismissPushRecommend(scene, ttlMs = 0) {
   const s = String(scene || "").trim();
   if (!s) return;
-  PUSH_REC_MEM.add(s);
-  PUSH_REC_STO.set(s, 1);
+  const val = Number(ttlMs) > 0 ? Date.now() : 1;
+  PUSH_REC_MEM.set(s, val);
+  PUSH_REC_STO.set(s, val);
 }
 
 /**
- * 全站唯一「未配手机推送」场景化引导轻提示条（#1213）：
- * - 已配置手机推送、未登录（或离线 file://）、或当前 scene 已点击「暂不提示」时静默返回空串；
- * - 未配置时渲染视觉克制的轻提示条，含场景说明、「去配手机推送 →」（默认直达 #/me/push）与「暂不提示」。
- * @param {{scene: string, reason: string, title?: string, href?: string, ctaLabel?: string, dismissLabel?: string, cls?: string, me?: any}} opts
+ * 全站唯一「未配手机推送」场景化引导轻提示条（#1213、#1479）：
+ * - 已配置手机推送、未登录（或离线 file://）、或当前 scene 处于暂隐期内时静默返回空串；
+ * - 未配置时渲染视觉克制的轻提示条，含场景说明、「去配手机推送 →」（默认直达 #/me/push）与收起按钮（可选 ttlMs 限时暂隐、target="_top" 跨 iframe 跳顶层）。
+ * @param {{scene: string, reason: string, title?: string, href?: string, target?: string, ctaLabel?: string, dismissLabel?: string, ttlMs?: number, cls?: string, me?: any}} opts
  * @returns {string}
  */
 function pushRecommendBanner(opts) {
@@ -4631,18 +4642,21 @@ function pushRecommendBanner(opts) {
   const reason = String(opts.reason || "").trim();
   if (!scene || !reason) return "";
   if (isPushConfigured(opts.me) !== false) return "";
-  if (pushRecommendDismissed(scene)) return "";
+  const ttlMs = Number(opts.ttlMs) > 0 ? Math.floor(Number(opts.ttlMs)) : 0;
+  if (pushRecommendDismissed(scene, ttlMs)) return "";
   const title = opts.title === undefined ? "建议配置手机推送" : String(opts.title || "").trim();
   const rawHref = String(opts.href || "#/me/push").trim();
   const href = /^(?:#\/|\/(?!\/)|\.{1,2}\/|https?:\/\/)/i.test(rawHref) ? rawHref : "#/me/push";
+  const targetAttr = opts.target === "_top" ? ' target="_top"' : "";
   const ctaLabel = String(opts.ctaLabel || "去配手机推送 →").trim() || "去配手机推送 →";
   const dismissLabel = String(opts.dismissLabel || "暂不提示").trim() || "暂不提示";
+  const ttlAttr = ttlMs > 0 ? ` data-push-rec-ttl="${ttlMs}"` : "";
   const extraCls = opts.cls ? " " + esc(opts.cls) : "";
   return `<div class="push-rec-bar${extraCls}" role="status" data-push-rec="${esc(scene)}">`
     + `<div class="push-rec-body">${title ? `<span class="push-rec-title">${esc(title)}</span>` : ""}<span class="push-rec-reason">${esc(reason)}</span></div>`
     + `<div class="push-rec-acts">`
-    + `<a class="btn pri mini-btn" href="${esc(href)}" data-push-rec-go="${esc(scene)}">${esc(ctaLabel)}</a>`
-    + `<button type="button" class="btn mini-btn" data-push-rec-dismiss="${esc(scene)}">${esc(dismissLabel)}</button>`
+    + `<a class="btn pri mini-btn" href="${esc(href)}"${targetAttr} data-push-rec-go="${esc(scene)}">${esc(ctaLabel)}</a>`
+    + `<button type="button" class="btn mini-btn" data-push-rec-dismiss="${esc(scene)}"${ttlAttr}>${esc(dismissLabel)}</button>`
     + `</div></div>`;
 }
 
@@ -4652,7 +4666,8 @@ document.addEventListener("click", e => {
   if (!btn) return;
   const scene = String(btn.getAttribute?.("data-push-rec-dismiss") || btn.dataset?.pushRecDismiss || "").trim();
   if (!scene) return;
-  dismissPushRecommend(scene);
+  const ttlRaw = Number(btn.getAttribute?.("data-push-rec-ttl") || btn.dataset?.pushRecTtl || 0);
+  dismissPushRecommend(scene, Number.isFinite(ttlRaw) && ttlRaw > 0 ? ttlRaw : 0);
   btn.closest?.("[data-push-rec]")?.remove?.();
   if (typeof render === "function") render(false);
 });

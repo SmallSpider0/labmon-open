@@ -472,6 +472,26 @@ function topline() {
   return s + alertBox(D.alerts, SS.get("agal", false), {itemSuffix: pageAlertLogTailBtn}) + platformFaultNotes(D.hosts);
 }
 
+// 判定当前登录浏览器用户是否为本项目主人（优先 D.owner 大小写无关匹配，其次普通用户 ME.own；管理员巡检无 owner 字段的快照保守返回 false）。
+function isMyProjectPage() {
+  if (!LIVE || !ME || !ME.account || !D?.id) return false;
+  const meLow = String(ME.name || "").trim().toLowerCase();
+  if (D.owner) return !!meLow && String(D.owner).trim().toLowerCase() === meLow;
+  if (Array.isArray(ME.own)) return ME.own.includes(D.id);
+  return false;
+}
+function projectPushBanner() {
+  if (!isMyProjectPage()) return "";
+  return pushRecommendBanner({
+    scene: "project_push",
+    reason: "配置手机推送后，本项目跑完、报错或会话断开会第一时间提醒。",
+    ttlMs: 86400000,
+    href: "../../#/me/push",
+    target: EMBED ? "_top" : "",
+    dismissLabel: "今天先不提示",
+  });
+}
+
 /* ---------- 指标块与点击详情抽屉（唯一数据构造 KPI_MAP，#733） ---------- */
 let KPI_MAP = {}, KPI_OPEN = null, KPI_TRIGGER = null, KPI_VP = null;
 const kpiTipText = (...parts) => [...parts.filter(Boolean), "点击查看完整明细"].join("\n");
@@ -2786,6 +2806,7 @@ function render() {
   patchSections(app, {
     ann: EMBED ? "" : announceBannerHtml(D.announcements, {snap: D, inProjectPage: true}),
     top: topline(),
+    push: projectPushBanner(),
     kpi: chartSection("", kpis),
     tl: lanes ? timelineCard() : "",
     cols: D.groups.length || lanes ? `<div class="cols${colsStack() ? " stack" : ""}">${groupsCard()}${lanes ? chartSection("run", runningCard) : ""}</div>` : "",

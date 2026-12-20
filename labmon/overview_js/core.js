@@ -908,8 +908,12 @@ function navModel(r) {
       full: "记录：系统事件、平台操作、配置改动", sub: "系统事件"});
   }
   if (manageItems.length) secs.push({id: "manage", name: "管理", ct: "", sep: true, items: manageItems});
+  const pushMissing = !!(LIVE && ME && ME.account && isPushConfigured((typeof ACC !== "undefined" && ACC.me) || ME) === false);
   const me = LIVE && ME ? {k: "me", href: "#/me", ico: accAv(ME.name, " nv"), label: ME.name, ab: "我", on: r.kind === "me", cls: "me",
-    full: ME.admin ? `我的账号：${ME.name}（${ME.role_name}，从${ME.entry_name}来）` : `我的账号：${ME.name}（${ME.role_name}）`,
+    dot: pushMissing, dotTip: pushMissing ? "未配置手机推送" : "",
+    full: ME.admin
+      ? `我的账号：${ME.name}（${ME.role_name}，从${ME.entry_name}来）${pushMissing ? " · 未配置手机推送" : ""}`
+      : `我的账号：${ME.name}（${ME.role_name}）${pushMissing ? " · 未配置手机推送" : ""}`,
     sub: ME.admin ? `${ME.role_name} · ${ME.entry_name}` : ME.role_name} : null;
   return {top, secs, me, alN, flN: flOnlyN, dkN, cbN};
 }
@@ -956,8 +960,8 @@ function side(r, nm = navModel(r)) {
   const mini = document.body.classList.contains("mini");
   const sec = (id, name, n, body) => `<div class="nsec ${fold[id] ? "fold" : ""}" data-sec="${id}" role="button" tabindex="0"
     aria-expanded="${!fold[id]}">${icon("chev")}${name}<span class="ct">${n}</span></div><div class="grp">${body}</div>`;
-  const item = x => `<a class="nav ${x.on ? "on" : ""}${x.cls ? " " + x.cls : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""} ${mini ? tip(x.full || x.label) : ""}>
-    ${x.ico}<span class="lbl">${esc(x.label)}</span>${x.tag ? `<span class="nav-tag">${x.tag}</span>` : ""}${x.ab ? `<span class="ab">${esc(x.ab)}</span>` : ""}${x.bad ? `<span class="ct bad">${x.bad}</span>` : ""}</a>`;
+  const item = x => `<a class="nav ${x.on ? "on" : ""}${x.cls ? " " + x.cls : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}${x.dotTip ? ` aria-label="${esc(x.full || x.label)}"` : ""} ${mini ? tip(x.full || x.label) : ""}>
+    ${x.ico}<span class="lbl">${esc(x.label)}</span>${x.tag ? `<span class="nav-tag">${x.tag}</span>` : ""}${x.ab ? `<span class="ab">${esc(x.ab)}</span>` : ""}${x.bad ? `<span class="ct bad">${x.bad}</span>` : x.dot ? `<span class="nav-dot" role="img" aria-label="${esc(x.dotTip || "提醒")}"${x.dotTip ? ` title="${esc(x.dotTip)}"` : ""}></span>` : ""}</a>`;
   let s = `<div class="brand-bar"><a class="brand" href="#/" aria-label="labmon 工作台">${LOGO()}<span class="lbl"><b>labmon</b><small>调度与实验工作台</small></span></a>`
     + `<button type="button" class="side-tgl" data-side title="${mini ? "展开侧边栏（[）" : "收起侧边栏（[）"}" aria-label="${mini ? "展开侧边栏" : "收起侧边栏"}">${icon(mini ? "expand" : "collapse")}</button></div>`;
   // 上段是一级工作台入口，下方聚焦项目列表，分隔线下是管理入口
@@ -1085,7 +1089,7 @@ function tabbar(r, nm = navModel(r)) {
     return tab({...x, on}, attr);
   });
   const moreOn = MORE || (!items.some(x => x.on) && rest.some(x => x.on));
-  tabs.push(tab({ico: icon("dots"), label: "更多", tbLabel: "更多", on: moreOn, dot: rest.some(x => x.bad)}, `href="#" data-more role="button" aria-expanded="${MORE}"`, " tb-more"));
+  tabs.push(tab({ico: icon("dots"), label: "更多", tbLabel: "更多", on: moreOn, dot: rest.some(x => x.bad || x.dot)}, `href="#" data-more role="button" aria-expanded="${MORE}"`, " tb-more"));
   return tabs.join("");
 }
 function morePanel(r, nm = navModel(r)) {
@@ -1119,7 +1123,7 @@ function morePanel(r, nm = navModel(r)) {
   const {top, secs, me} = nm;
   const {ids: barIds} = tabbarSlots(r, nm), inBar = new Set(barIds);
   const row = x => `<a class="mrow${x.on ? " on" : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b>${x.sub ? `<span class="sm mut">${esc(x.sub)}</span>` : ""}</span>
-    ${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}${icon("chevr")}</a>`;
+    ${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : x.dot ? `<span class="badge b-bad mrow-dot-tag"${x.dotTip ? ` title="${esc(x.dotTip)}"` : ""}>未配推送</span>` : ""}${icon("chevr")}</a>`;
   const grp = (name, rows) => rows.length ? `<div class="mgrp">${name}</div><div class="mcard">${rows.join("")}</div>` : "";
   const quick = [], quickKeys = new Set();
   const qItem = x => `<a class="mq-item${x.on ? " on" : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}><span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b><span class="sm mut">${esc(x.sub || "")}</span></span>${x.bad ? `<span class="badge b-bad">${x.bad}</span>` : ""}</a>`;
