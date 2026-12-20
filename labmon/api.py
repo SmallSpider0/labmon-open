@@ -2036,7 +2036,8 @@ def disk_query_result(query: dict[str, str], public: bool, load: Callable[[], li
     field = {"size": "b", "modified": "m"}.get(order)
 
     def sort_key(r: dict) -> tuple:
-        return (-(r.get(field) or 0) if field else 0, r.get("relative_path", r["name"]), r["node_id"])
+        external = -(r.get("ext_b") or 0) if field == "b" and not r.get("b") else 0
+        return (-(r.get(field) or 0) if field else 0, external, r.get("relative_path", r["name"]), r["node_id"])
 
     matches = [r for r in rows if term in r.get("relative_path", r["name"]).casefold()]
     matches.sort(key=sort_key)

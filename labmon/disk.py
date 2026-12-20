@@ -31,7 +31,7 @@ from . import fleet as F
 from . import storage
 from . import util
 from . import store as DB
-from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_shared_host, pools, resolve_person_colors
+from .config import GIB, ConfigError, active_hosts, all_hosts, hosts_file, is_personal_host, is_shared_host, pools, resolve_person_colors
 from .storage import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS, mount_roots, shared_mount_for
 from .records import log_events
 from .state import append_row, file_sig, iter_rows, load_json, load_json_strict, save_json, snapshot, state_root
@@ -2201,7 +2201,7 @@ def _children(row: dict) -> list[dict]:
                     for x in row.get("top") or () if isinstance(x, (tuple, list)) and len(x) >= 2]
     return [dict(c, t=row.get("t"), partial=bool(c.get("partial") or row.get("partial") or row.get("err")))
             for c in children if isinstance(c.get("name"), str) and c["name"] not in ("", ".", "..")
-            and "/" not in str(c["name"]) and isinstance(c.get("b"), (int, float))]
+            and (row.get("local_kind") or "/" not in str(c["name"])) and isinstance(c.get("b"), (int, float))]
 
 
 def storage_tree(d: dict, now: float) -> dict:
@@ -2247,10 +2247,29 @@ def storage_tree(d: dict, now: float) -> dict:
                       and top.casefold() not in wh and d.get("owners_set", {}).get(top, PUBLIC) == PUBLIC)
             if not d.get("full", True) and owner.get("public") and not public:
                 continue
+            start = 0
             if public:
                 path = ("public", *parts)
-            elif owner.get("local_project"):
-                path = parts
+            elif row.get("local_kind"):
+                group = owner["local_group"]
+                path = (group, row["name"] if group == "projects" else rel)
+                if row["local_kind"] == "directory":
+                    # 外链直接挂在成员下，只把热盘行交给祖先求和。
+                    start = len(path)
+                    add((group,), row)
+                    for link in row.get("ext", ()):
+                        child = (group, rel + "/" + link["name"])
+                        add(child, dict(link, t=row.get("t")), len(child))
+                        meta[child] = dict(name=link["name"], kind="directory", is_dir=link.get("is_dir"),
+                                           external=True, partial=bool(link.get("partial")))
+                    extra = row.get("ext_b", 0) - sum(c["b"] for c in row.get("ext", ()))
+                    if extra > 0 or row.get("ext_partial") and not row.get("ext"):
+                        child = (group, rel + "/")
+                        add(child, dict(b=extra, t=row.get("t"), partial=True), len(child))
+                        meta[child] = dict(name="其余外链" if extra else "待扫描外链", kind="other", external=True, partial=True)
+                    if not row["b"]:
+                        continue
+                meta[path] = dict(name=row["name"], kind=row["local_kind"])
             elif top.casefold() not in wh and (owner.get("person") or owner.get("mine")) and top != ".":
                 path = ("person:" + owner["name"], *(parts[1:] if len(owner["dirs"]) == 1 else parts))
             else:
@@ -2261,7 +2280,7 @@ def storage_tree(d: dict, now: float) -> dict:
                 path = path[:-1]
             if row.get("top") and "children" not in row:
                 row = dict(row, partial=True)
-            add(path, row)
+            add(path, row, start)
             if row.get("b") is None or (parts[-1] == "." and not flat_public):
                 continue
             children = _children(row)
@@ -2283,6 +2302,15 @@ def storage_tree(d: dict, now: float) -> dict:
     for path, rows in groups.items():
         key = _node_id(domain, path)
         node: dict = dict(meta[path], node_id=key, has_children=False, **_tree_stats(rows, now, d.get("sampled_at") or now))
+        if node["kind"] == "person" and d.get("kind") == "local":
+            node["owner"] = node["name"]
+            links = [r for r in rows if "ext_b" in r]
+            if links:
+                node.update(ext_b=sum(r["ext_b"] for r in links), ext_partial=any(r["ext_partial"] for r in links))
+        if node["kind"] in ("person", "project", "projects", "misc") and d.get("kind") == "local":
+            changes = [r["d24"] for r in rows if r.get("d24") is not None]
+            if changes:
+                node["d24"] = sum(changes)
         nodes[key] = node
         if path:
             parent = _node_id(domain, path[:-1])
@@ -2303,8 +2331,66 @@ def storage_tree(d: dict, now: float) -> dict:
     return {"root": root, "nodes": nodes, "children": children_by_id, "resources": resources}
 
 
-def local_view(src: dict, e: dict, cfg: dict, projects: set[str] | None) -> dict:
-    """工作盘没有共享盘扫描索引，只展示心跳已有的资源和获准项目。"""
+def _local_account(row: dict) -> str | None:
+    parts = WP.path_parts(row.get("dir") or "")
+    return parts[1] if len(parts) >= 4 and parts[0] == "users" and parts[2] == "projects" else None
+
+
+def local_by_person(cfg: Mapping, work: dict) -> bool:
+    """独享机沿用项目视图。旧心跳已有成员项目路径时也按人归组。"""
+    return ("users" in work or not is_personal_host(cfg)
+            or any(_local_account(r) for r in (work.get("projects") or {}).values()))
+
+
+def _local_owners(work: dict, local: dict, cfg: dict, projects: set[str] | None, viewer: str | None) -> list[dict]:
+    """项目以登记主人为准，旧项目按目录兜底。目录归属不授予项目权限。"""
+    from . import users as U
+    grouped = local_by_person(cfg, work)
+    accounts = U._read()["users"] if grouped else {}
+    groups: dict[str | None, dict] = {}
+
+    def bucket(name: str | None) -> list:
+        if name not in groups:
+            group = "person:" + name if name else ("misc" if grouped else "projects")
+            groups[name] = dict(name=name or ("系统与未归属" if grouped else "项目"), person=bool(name),
+                                local_group=group, units=[])
+        return groups[name]["units"]
+
+    for pid, r, loc, b, cache, scratch in _work_projects(work, local):
+        if projects is not None and pid not in projects:
+            continue
+        name = None
+        if grouped:
+            name = U.owner_of(pid, accounts)
+            if not name and (raw := _local_account(r)):
+                name = U._key(accounts, raw) or raw
+            if projects is not None and viewer and name != viewer:
+                continue
+        top: list = list(r.get("top") or ())
+        for label, size in ((".tmp 缓存", cache), (".tmp 临时", scratch)):
+            if size > 0:
+                top.append([label, size, loc.get("m")])
+        top.sort(key=lambda x: -x[1])
+        changed = max(r.get("m") or 0, loc.get("m") or 0) or None
+        bucket(name).append(dict(u="projects/" + pid, name=pid, local_kind="project", b=b + cache + scratch,
+                                 m=changed, t=work.get("t"), top=top, d24=r.get("d24")))
+    for raw, user in work.get("users", {}).items():
+        account = U._key(accounts, raw)
+        if projects is not None and (not account or account != viewer):
+            continue
+        if not (user.get("b") or user.get("ext") or user.get("ext_b") or user.get("ext_partial")):
+            continue
+        row = dict(user, u="users/" + raw, name="未登记目录", local_kind="directory", t=work.get("t"))
+        if user.get("ext") or "ext_b" in user or user.get("ext_partial"):
+            links = user.get("ext") or ()
+            row.update(ext_b=user.get("ext_b", sum(c["b"] for c in links)),
+                       ext_partial=bool(user.get("ext_partial") or any(c.get("partial") for c in links)))
+        bucket(account or raw).append(row)
+    return list(groups.values())
+
+
+def local_view(src: dict, e: dict, cfg: dict, projects: set[str] | None, *, viewer: str | None = None) -> dict:
+    """工作盘没有共享盘扫描索引，只展示心跳已有的资源和获准项目、成员目录。"""
     sg = (e.get("status") or {}).get("storage") or {}
     work = sg.get("work") or {}
     root = storage.public_root(cfg)
@@ -2314,25 +2400,23 @@ def local_view(src: dict, e: dict, cfg: dict, projects: set[str] | None) -> dict
             wh.add(seg.casefold())
     valid = bool(root and WP.path_key(work.get("root") or "") == WP.path_key(root))
     units = [u for u in work.get("public_units", ()) if valid and u["u"].split("/")[0].casefold() not in wh]
-    owners = [{"name": PUBLIC, "public": True, "units": units}]
+    owners: list[dict] = [{"name": PUBLIC, "public": True, "units": units}]
     if valid:
-        for pid, r, loc, b, cache, scratch in _work_projects(work, sg.get("local") or {}):
-            if projects is not None and pid not in projects:
-                continue
-            top: list = list(r.get("top") or ())
-            for label, size in ((".tmp 缓存", cache), (".tmp 临时", scratch)):
-                if size > 0:
-                    top.append([label, size, loc.get("m")])
-            top.sort(key=lambda x: -x[1])
-            changed = max(r.get("m") or 0, loc.get("m") or 0) or None
-            owners.append({"name": "项目", "local_project": True,
-                           "units": [{"u": "projects/" + pid, "b": b + cache + scratch,
-                                      "m": changed, "t": work.get("t"), "top": top}]})
-    if valid and projects is None and work.get("b") is not None:
-        remainder = work["b"] - sum(u.get("b") or 0 for o in owners for u in o["units"])
+        owners.extend(_local_owners(work, sg.get("local") or {}, cfg, projects, viewer))
+    measured = sum(u.get("b") or 0 for o in owners for u in o["units"])
+    if projects is not None:
+        src = dict(src, work_b=measured)
+        src.pop("ext_mounts", None)
+    elif valid and work.get("b") is not None:
+        remainder = work["b"] - measured
         if remainder > 0:
-            owners.append({"name": "其他", "units": [dict(u="其余占用", b=remainder, t=work.get("t"), partial=True)]})
-    return dict(src, owners=owners, root=root, worker_home_dirs=sorted(wh), partial=bool(
+            row = dict(u="其余占用", b=remainder, t=work.get("t"), partial=True)
+            misc = next((o for o in owners if o.get("local_group") == "misc"), None)
+            if misc:
+                misc["units"].append(row)
+            else:
+                owners.append(dict(name="系统与未归属", units=[row]))
+    return dict(src, kind="local", full=projects is None, owners=owners, root=root, worker_home_dirs=sorted(wh), partial=bool(
         not valid or "public_units" not in work or work.get("public_partial") or work.get("pending")))
 
 

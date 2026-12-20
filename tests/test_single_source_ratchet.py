@@ -59,9 +59,7 @@ RULES = (
         ("labmon/colab_host.py", "build_colab_new_argv")), "COLAB_ACCEL_SPECS"),
     Rule("ENDED_VIEW", "已结束实例可见范围", 180, USERS, "_ended_view", (
         ("labmon/colab_pool/drive_plan.py", "attach_history"),)),
-    Rule("FENCE", "个人目录围栏", 193, STORAGE, "project_dirs", (
-        ("labmon/worker/disk.py", "WorkDisk.summary"),),
-        "project_fence", implementations=("_expand_user_prefix", "project_dirs.prefix", "_inside")),
+    Rule("FENCE", "个人目录围栏", 193, STORAGE, "project_dirs", companion="project_fence", implementations=("_expand_user_prefix", "project_dirs.prefix", "_inside")),
 )
 
 

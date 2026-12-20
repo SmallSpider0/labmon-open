@@ -2422,6 +2422,22 @@ def _clean_work_disk(wd: dict, own: set) -> dict:
     return out
 
 
+def _hide_local_totals(host: dict, status: dict) -> None:
+    """受限成员可查整盘余量，工作目录计量只经已按账号裁剪的树返回。"""
+    storage_view = status.get("storage") or {}
+    work = storage_view.get("work") or {}
+    storage_view.pop("own", None)
+    for key in ("common", "b"):
+        work.pop(key, None)
+    wd = host.get("work_disk") or {}
+    wd.pop("work_b", None)
+    if "dirs" in wd:
+        wd["dirs"] = [d for d in wd["dirs"] if d.get("p") or d.get("name") in DK.PUBLIC_RES_DIRS]
+    for src in (wd, status):
+        if gate := src.get("disk_gate"):
+            src["disk_gate"] = {k: v for k, v in gate.items() if k not in ("work_gb", "why")}
+
+
 def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
     """裁剪快照主机项上的 borrow：管理员在可见主机上保留完整借用上下文（away / back / for / late）；
     普通用户剔除 away、脱敏 back 进程明细，for/late 仅留本人项目。"""
@@ -3213,8 +3229,8 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     raw_done = [r for r in (h.get("done") or []) if isinstance(r, dict)]
 
     nst = {k: v for k, v in st.items() if k in _STATUS_KEYS} if isinstance(st, dict) else {}
-    if show_others and (work := (nst.get("storage") or {}).get("work")) and "public_units" in work:
-        nst["storage"] = {**nst["storage"], "work": {k: v for k, v in work.items() if k != "public_units"}}
+    if show_others and (work := (nst.get("storage") or {}).get("work")):
+        nst["storage"] = {**nst["storage"], "work": {k: v for k, v in work.items() if k not in ("public_units", "users")}}
     if isinstance(st, dict) and "crash_hold" in st:
         nst["crash_hold"] = [r for r in st["crash_hold"] if r["project"] in own_set
                              or (show_others and r["project"] not in (exclude_projs or ()))]
@@ -3263,6 +3279,9 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
     _clean_restricted_jobs(nst, st, own_set, own_run_names, own_all_names, raw_run, raw_ext, vis_hosts, vis_pools,
                            people_res, h.get("id"), times or _RunTimes(st))
     _clean_restricted_resources(nst, st, own_set, vis_pools)
+    work = (st.get("storage") or {}).get("work")
+    if (work or nh.get("work_disk")) and DK.local_by_person(h, work or {}):
+        _hide_local_totals(nh, nst)
     if isinstance(st.get("gpu_procs"), list):
         other_jobs_all = [j for j in raw_run + raw_ext if j.get("project") not in own_set]
         other_by_pid = {j["pid"]: j for j in other_jobs_all if j.get("pid") is not None}
@@ -4029,7 +4048,13 @@ def _domain_sources(who: Ident, snap: dict, acc: Access | None) -> list[dict]:
     shared = [d for d in DK.shared_views(dk) if d.get("domain_id") in allowed or d.get("domain_id") == DK.LEGACY_DOMAIN]
     local = [d for d in dk.get("domains", ()) if d.get("kind") == "local" and d.get("domain_id") in allowed
              and d.get("domain_id") == "local:" + str(d.get("host"))]
-    return shared + local
+    # 外挂盘挂点可能回退到个人目录。受限视图也不返回全机工作目录总量。
+    for d in local:
+        full = who.role == "admin" and can_manage_host(who, configured[d["host"]])
+        if not full:
+            d = {k: v for k, v in d.items() if k not in ("ext_mounts", "work_b")}
+        shared.append(dict(d, full=full))
+    return shared
 
 
 def personal_disk(who: Ident, snap: dict) -> dict | None:
@@ -4072,8 +4097,8 @@ def storage_views(who: Ident, snap: dict, domain: str | None) -> list[dict]:
             e, cfg = hosts.get(hid), configured.get(hid)
             if not e or not cfg or is_other_private_host(e, who):
                 continue
-            full = full and can_manage_host(who, cfg)
-            d = DK.local_view(src, e, cfg, None if full else projects)
+            full = src["full"]
+            d = DK.local_view(src, e, cfg, None if full else projects, viewer=who.name)
         else:
             d = _view_one_disk(who, {**snap, "disk": src}, projects, acc=acc, person=person)
             if not d:

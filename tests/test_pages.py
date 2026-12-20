@@ -741,8 +741,8 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
                 "  await run(w,'Promise.all([loadDiskPublic(\"local:gpu-ext\",{force:true}),loadDiskTree(\"local:gpu-ext\",\"\",{depth:3,force:true})])');\n"
                 "  const pubNode=p.tr.children.find(c=>c.kind==='public');\n"
                 "  const dsNode=p.tr.descendants[pubNode.node_id].children.find(c=>c.name==='datasets');\n"
-                "  const prjRoot=p.tr.children.find(c=>c.kind==='projects');\n"
-                "  const prjA=p.tr.descendants[prjRoot.node_id].children.find(c=>c.name==='proj-a');\n"
+                "  const prjRoot=p.tr.children.find(c=>c.kind==='person'&&c.owner==='alice');\n"
+                "  const prjA=p.tr.descendants[prjRoot.node_id].children.find(c=>c.kind==='project'&&c.name==='orbit');\n"
                 "  run(w,`STG_TM_OPEN.add(${JSON.stringify(pubNode.node_id)});STG_TM_OPEN.add(${JSON.stringify(dsNode.node_id)});STG_TM_OPEN.add(${JSON.stringify(prjRoot.node_id)});STG_TM_OPEN.add(${JSON.stringify(prjA.node_id)});`);\n"
                 "  const locH=run(w,'diskTab()');\n"
                 "  const extEnv=run(w,'diskPubEnvPillHtml({name:\"env-ext\",relative_path:\"envs/env-ext\",b:2*1024**3,external:true},\"local:gpu-ext\",[],false,\"\")');\n"
@@ -763,6 +763,112 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
             self.assertEqual(p.returncode, 0, p.stderr)
             res = json.loads(p.stdout.strip())
             self.assertTrue(all(res.values()), f"外挂盘渲染断言失败：{res}")
+
+    def _local_disk_page_payload(self, dom_id: str):
+        from labmon import api as A, collect as C
+        from tests.pages import preview, snapshots as SN
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            snap = SN.overview()
+            preview._write_disk_assets(out, snap, is_adm=True)
+            entry = json.loads((out / "api/disk/domains_data.json").read_text(encoding="utf-8"))["map"][dom_id]
+            pub = A.disk_query_result({"domain": dom_id, "sort": "size"}, True, lambda: [entry])
+            tr = A.disk_query_result({"domain": dom_id, "depth": "3", "sort": "size"}, False, lambda: [entry])
+            me = {"name": "boss", "role": "admin", "admin": True, "ops": True, "write": True, "own": [], "hosts": [], "entry": "lan"}
+            return {"html": C.render_page("overview.html", snap), "snap": snap, "me": me, "pub": pub, "tr": tr}
+
+    def test_local_public_person_tree_and_treemap_excludes_ext(self):
+        """公共固定机按人展示、人员配色继承、纯外挂盘保留与 Treemap 严排外链（#1487）。"""
+        payload = self._local_disk_page_payload("local:gpu-ext")
+        js = (
+            "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8')),m=p.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const w=mkCtx(m[1],p.snap,{hash:'#/disk',filename:'overview.js',me:p.me,fetch:u=>{\n"
+            "  const s=String(u),b=s.includes('api/disk/public')?p.pub:s.includes('api/disk/tree')?p.tr:{};\n"
+            "  return Promise.resolve({ok:true,status:200,headers:{get:()=>null},json:async()=>b});}});\n"
+            "(async()=>{\n"
+            "  const byOwner=o=>p.tr.children.find(c=>c.kind==='person'&&c.owner===o);\n"
+            "  const alice=byOwner('alice'),bob=byOwner('bob'),carol=byOwner('carol');\n"
+            "  p.tr.descendants[alice.node_id].children.push({node_id:'n_ext_other',name:'其余外链',kind:'other',external:true,partial:true,b:2*1024**3,has_children:false,coverage:'partial'});\n"
+            "  run(w,'diskSelectDomain(\"local:gpu-ext\");');\n"
+            "  await run(w,'Promise.all([loadDiskPublic(\"local:gpu-ext\",{force:true}),loadDiskTree(\"local:gpu-ext\",\"\",{depth:3,force:true})])');\n"
+            "  run(w,`STG_TM_OPEN.add(${JSON.stringify(alice.node_id)});STG_TM_OPEN.add(${JSON.stringify(bob.node_id)});STG_TM_OPEN.add(${JSON.stringify(carol.node_id)});`);\n"
+            "  const h=run(w,'diskTab()'),tm=h.slice(h.indexOf('data-stg-tm=\"1\"')),svg=tm.slice(0,tm.indexOf('</svg>'));\n"
+            "  const col=expr=>run(w,expr);\n"
+            "  const cA=col('diskTreemapFill('+JSON.stringify(alice)+',\"owner\",\"\").bg');\n"
+            "  const cB=col('diskTreemapFill('+JSON.stringify(bob)+',\"owner\",\"\").bg');\n"
+            "  const cC=col('diskTreemapFill('+JSON.stringify(carol)+',\"owner\",\"\").bg');\n"
+            "  const cOrb=col('diskTreemapFill({kind:\"project\",name:\"orbit\",b:1024},\"owner\",\"alice\").bg');\n"
+            "  const cUnreg=col('diskTreemapFill({kind:\"directory\",name:\"未登记目录\",b:1024},\"owner\",\"bob\").bg');\n"
+            "  const sqTot=col('squarifyTreemap('+JSON.stringify(p.tr.children)+',0,0,740,420).total');\n"
+            "  const sqAlice=col('squarifyTreemap('+JSON.stringify(p.tr.descendants[alice.node_id].children)+',0,0,740,420).total');\n"
+            "  run(w,`diskZoomToNode(${JSON.stringify(alice.node_id)},\"alice\",\"person\",\"local:gpu-ext\",\"alice\");`);\n"
+            "  const zA=run(w,'diskTab()'),zATm=zA.slice(zA.indexOf('data-stg-tm=\"1\"')),zASvg=zATm.slice(0,zATm.indexOf('</svg>'));\n"
+            "  run(w,`STG_TM_ZOOM=[];diskZoomToNode(${JSON.stringify(carol.node_id)},\"carol\",\"person\",\"local:gpu-ext\",\"carol\");`);\n"
+            "  const zC=run(w,'diskTab()');\n"
+            "  const bobRow=tm.slice(tm.indexOf(`data-tm-row=\"${bob.node_id}\"`));\n"
+            "  const carolRow=tm.slice(tm.indexOf(`data-tm-row=\"${carol.node_id}\"`));\n"
+            "  console.log(JSON.stringify({\n"
+            "    order:tm.indexOf('>alice</b>')<tm.indexOf('>bob</b>')&&tm.indexOf('>bob</b>')<tm.indexOf('>carol</b>'),\n"
+            "    colors:cA!=='var(--muted)'&&cB!=='var(--muted)'&&cC!=='var(--muted)'&&cA!==cB&&cOrb===cA&&cUnreg===cB,\n"
+            "    sqHot:sqTot===p.tr.node.b&&sqAlice===alice.b&&!svg.includes('d_drive')&&!svg.includes('其余外链')&&!svg.includes('aria-label=\"carol'),\n"
+            "    badges:h.includes('外挂盘 180 GiB')&&h.includes('外挂盘 320 GiB')&&h.includes('外挂盘 1.5 TiB · 扫描中')&&h.includes('外挂盘单独计量，不计入本盘容量、配额与告警'),\n"
+            "    carolRow:carolRow.includes('0 B')&&carolRow.includes('1.5 TiB')&&carolRow.includes('扫描中')&&carolRow.includes('外挂盘单独计量，不占本盘比例'),\n"
+            "    aliceSub:tm.includes('项目</span>')&&tm.includes('+2.0')&&tm.includes('其余外链')&&tm.includes('2.0 GiB')&&bobRow.includes('未登记目录')&&tm.includes('width:100.0%'),\n"
+            "    zoomExclude:!zASvg.includes('d_drive')&&zA.includes('d_drive')&&zC.includes('本盘暂无占用，外挂盘见右侧明细。'),\n"
+            "    zoomColor:zA.includes(`background:${cA}`)\n"
+            "  }));\n"
+            "})();\n"
+        )
+        p = self._run_node(js, payload)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertTrue(all(res.values()), f"公共固定机按人展示断言失败：{res}")
+
+    def test_local_person_drawer_and_workstation_projects(self):
+        """local 域 person/外链抽屉无共享盘管理按钮、独享机保留 projects 且 stray_dir 保持中性灰。"""
+        pub_p = self._local_disk_page_payload("local:gpu-ext")
+        ws_p = self._local_disk_page_payload("local:workstation")
+        js = (
+            "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8')),m=p.pub.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const w=mkCtx(m[1],p.pub.snap,{hash:'#/disk',filename:'overview.js',me:p.pub.me,fetch:u=>{\n"
+            "  const s=String(u);\n"
+            "  const dom=s.includes('local%3Aworkstation')?'ws':'pub';\n"
+            "  const b=s.includes('api/disk/public')?p[dom].pub:s.includes('api/disk/tree')?p[dom].tr:{};\n"
+            "  return Promise.resolve({ok:true,status:200,headers:{get:()=>null},json:async()=>b});}});\n"
+            "(async()=>{\n"
+            "  run(w,'diskSelectDomain(\"local:gpu-ext\");');\n"
+            "  await run(w,'Promise.all([loadDiskPublic(\"local:gpu-ext\",{force:true}),loadDiskTree(\"local:gpu-ext\",\"\",{depth:3,force:true})])');\n"
+            "  const alice=p.pub.tr.children.find(c=>c.kind==='person'&&c.owner==='alice');\n"
+            "  const carol=p.pub.tr.children.find(c=>c.kind==='person'&&c.owner==='carol');\n"
+            "  const cExt=p.pub.tr.descendants[carol.node_id].children.find(c=>c.external);\n"
+            "  const tm=run(w,'diskTab()');\n"
+            "  const drwA=run(w,`diskDrawer({domain:'local:gpu-ext',id:'alice',nodeId:${JSON.stringify(alice.node_id)}})`);\n"
+            "  const drwC=run(w,`diskDrawer({domain:'local:gpu-ext',id:'carol',nodeId:${JSON.stringify(cExt.node_id)}})`);\n"
+            "  const drwNoId=run(w,`diskDrawer({domain:'local:gpu-ext',id:'alice',nodeId:''})`);\n"
+            "  run(w,`diskZoomToNode(${JSON.stringify(alice.node_id)},'alice','person','local:gpu-ext','alice');`);\n"
+            "  const zCrumb=run(w,'diskTab()');\n"
+            "  run(w,'diskSelectDomain(\"local:workstation\");');\n"
+            "  await run(w,'Promise.all([loadDiskPublic(\"local:workstation\",{force:true}),loadDiskTree(\"local:workstation\",\"\",{depth:3,force:true})])');\n"
+            "  const wsH=run(w,'diskTab()');\n"
+            "  const stray=run(w,'diskTreemapFill({kind:\"directory\",name:\"stray_dir\",b:1024},\"owner\",\"\").bg');\n"
+            "  console.log(JSON.stringify({\n"
+            "    rowDrwHasNid:tm.includes(`/local%3Agpu-ext/alice/${encodeURIComponent(alice.node_id)}`),\n"
+            "    crumbHasNid:zCrumb.includes(`/local%3Agpu-ext/alice/${encodeURIComponent(alice.node_id)}`),\n"
+            "    drwA:drwA.includes('热盘占用')&&drwA.includes('180 GiB')&&!drwA.includes('管理归属与提醒线')&&!drwA.includes('还没有存储数据。'),\n"
+            "    drwC:drwC.includes('外挂盘')&&drwC.includes('1.5 TiB')&&drwC.includes('扫描中')&&drwC.includes('本盘占比')&&!drwC.includes('管理归属与提醒线'),\n"
+            "    drwFallback:!drwNoId.includes('管理归属与提醒线')&&!drwNoId.includes('还没有存储数据。'),\n"
+            "    wsProjects:wsH.includes('>projects</b>')&&!wsH.includes('>alice</b>')&&!wsH.includes('stg-ext-badge'),\n"
+            "    noCopyPub:!/复制引用|data-copy=/.test(tm.slice(tm.indexOf('data-stg-pub=\"1\"'),tm.indexOf('data-stg-tm=\"1\"'))),\n"
+            "    strayGray:stray==='var(--muted)'\n"
+            "  }));\n"
+            "})();\n"
+        )
+        p = self._run_node(js, {"pub": pub_p, "ws": ws_p})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertTrue(all(res.values()), f"抽屉或独享机回归失败：{res}")
 
     def test_shared_claimers_upstream_returned_host_e2e(self):
         """#906 真实上游集成断言：collect._hosts 产出的 pool 伪主机、池成员、已归还 rhd 与池外借用机喂给 page.html 后，
@@ -1960,11 +2066,7 @@ class HostMaintenancePageTest(LargeTest):
 
 
     def test_preview_disk_api_routes(self):
-        import functools
-        import threading
-        from http.server import ThreadingHTTPServer
-        from urllib.error import HTTPError
-        from urllib.request import urlopen
+        from io import BytesIO
 
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
             try:
@@ -1972,39 +2074,38 @@ class HostMaintenancePageTest(LargeTest):
                 preview.build(out, "normal", preview.accounts("admin"))
                 ov_disk = json.loads((out / "overview.json").read_text(encoding="utf-8"))["disk"]
                 dom_by_id = {x["domain_id"]: x for x in ov_disk["domains"]}
-                self.assertEqual(set(dom_by_id), {"@shared", "bay", "local:gpu-ext"})
+                self.assertEqual(set(dom_by_id), {"@shared", "bay", "local:gpu-ext", "local:workstation"})
                 self.assertEqual(dom_by_id["local:gpu-ext"]["ext_mounts"][0]["path"], "/mnt/ext")
-                preview.Handler.prefix = ""
-                srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(preview.Handler, directory=str(out)))
-                th = threading.Thread(target=srv.serve_forever, daemon=True)
-                th.start()
-                base = f"http://127.0.0.1:{srv.server_port}"
-                try:
-                    with urlopen(f"{base}/api/disk/tree?domain=%40shared&limit=100&offset=0&sort=size") as r:
-                        self.assertEqual(r.status, 200)
-                        tr = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(tr["domain_id"], "@shared")
-                    self.assertTrue(any(c["kind"] == "misc" for c in tr["children"]))
-                    with urlopen(f"{base}/api/disk/public?domain=%40shared&limit=100&offset=0&sort=size") as r:
-                        self.assertEqual(r.status, 200)
-                        pub = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(pub["rc"], 0)
-                    rels = {x["relative_path"] for x in pub["data"]["resources"]}
-                    self.assertEqual(rels, {"weights/llama-8b", "datasets/imagenet", "envs/pt24"})
-                    with urlopen(f"{base}/api/disk/detail.json?domain=bay") as r:
-                        self.assertEqual(r.status, 200)
-                        det = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(det["disk"]["domain_id"], "bay")
-                    with self.assertRaises(HTTPError) as ctx:
-                        urlopen(f"{base}/api/disk/tree?domain=no-such")
-                    self.assertEqual(ctx.exception.code, 404)
-                    with self.assertRaises(HTTPError) as ctx:
-                        urlopen(f"{base}/api/disk/public?domain=no-such")
-                    self.assertEqual(ctx.exception.code, 404)
-                finally:
-                    srv.shutdown()
-                    srv.server_close()
-                    th.join(timeout=2)
+
+                def get(path, status=200):
+                    # 与线上测试一样直接驱动处理器，保留 HTTP 路由与响应校验，不监听端口。
+                    req = object.__new__(preview.Handler)
+                    req.directory, req.prefix = str(out), ""
+                    req.command, req.path, req.request_version = "GET", "/api/disk/" + path, "HTTP/1.1"
+                    req.requestline, req.headers, req.wfile = "GET " + req.path, {}, BytesIO()
+                    req.log_request = lambda *args: None
+                    req.do_GET()
+                    head, body = req.wfile.getvalue().split(b"\r\n\r\n", 1)
+                    self.assertEqual(int(head.split()[1]), status)
+                    return json.loads(body)
+
+                tr = get("tree?domain=%40shared&limit=100&offset=0&sort=size")
+                self.assertEqual(tr["domain_id"], "@shared")
+                self.assertTrue(any(c["kind"] == "misc" for c in tr["children"]))
+                pub = get("public?domain=%40shared&limit=100&offset=0&sort=size")
+                self.assertEqual(pub["rc"], 0)
+                rels = {x["relative_path"] for x in pub["data"]["resources"]}
+                self.assertEqual(rels, {"weights/llama-8b", "datasets/imagenet", "envs/pt24"})
+                self.assertEqual(get("detail.json?domain=bay")["disk"]["domain_id"], "bay")
+                get("tree?domain=no-such", 404)
+                get("public?domain=no-such", 404)
+                tree = get("tree?domain=local:gpu-ext&depth=3")
+                people = {n["owner"]: n for n in tree["children"] if n["kind"] == "person"}
+                self.assertEqual(list(people), ["alice", "bob", "carol"])
+                self.assertEqual(people["carol"]["b"], 0)
+                self.assertTrue(people["carol"]["ext_partial"])
+                self.assertEqual(tree["node"]["b"], dom_by_id["local:gpu-ext"]["work_b"])
+                self.assertEqual(get("tree?domain=local:workstation")["children"][0]["kind"], "projects")
             finally:
                 from labmon import store as _store
                 _store.close_all()

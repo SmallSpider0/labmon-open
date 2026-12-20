@@ -116,6 +116,30 @@ export interface DiskChild {
   cold: number | null;
   is_dir?: boolean | null;
   external?: boolean;
+  partial?: boolean;
+}
+
+export interface DiskTreeNode extends DiskChild {
+  node_id: string;
+  kind: "root" | "person" | "public" | "misc" | "projects" | "project" | "directory" | "files" | "category" | "resource" | "other";
+  owner?: string;
+  ext_b?: number;
+  ext_partial?: boolean;
+  d24: number | null;
+  d7: number | null;
+  t: number | null;
+  pending: number;
+  coverage: "complete" | "partial" | "pending" | "stale";
+  has_children: boolean;
+}
+
+export interface WorkDiskUser {
+  b: number;
+  m: number | null;
+  top?: readonly (readonly [string, number, number | null])[];
+  ext_b?: number;
+  ext_partial?: boolean;
+  ext?: readonly {name: string; b: number; m: number | null; is_dir: boolean; partial: boolean}[];
 }
 
 export interface DiskPublicResource extends DiskChild {
@@ -135,6 +159,7 @@ export interface HostEntry extends HostDisplay {
     t?: number;
     storage?: {
       work?: {
+        users?: Readonly<Record<string, WorkDiskUser>>;
         ext_mounts?: readonly DiskMount[] | null;
         public_units?: readonly {u: string; b?: number | null; ext_b?: number | null; children?: readonly DiskChild[] | null}[] | null;
       } | null;
