@@ -293,6 +293,7 @@
 - 2026-12-22 并行死依赖跳过滚动升级兼容（3 处）：`probe.py:aggregate_lane_waiting` 与 `waits.py:_job_state_core` 保留 `PAR_WIN_DEADLOCK_MARK` 文案回退；`worker/deps.py`（`compute_dead_deps` / `dead_dep_closure`）与 `worker/pure.py:clean_dep_lane` 对未报 `deps2` 或缺 `da` 的旧元数据保守按 `"unknown"` 边处理；各机升级且旧夹具迁完后于 2026-12-22 后可删。
 - 2027-01-10 worker `usage.jsonl` 历史行缺 `vram_card_peak` 均摊回退（`worker/sched.py` `_peak_val`/`peak_rows` 回退 `vram_peak / max(1, len(gpus))`）：旧行滑出 30 天窗口后于 2027-01-10 后可删。
 - 2026-12-23 前端 `common.js:hostHoldSummary` 对缺 `status.room.hold_summary` 的旧/离线快照做只读脱敏规约兜底：旧静态快照滚出后于 2026-12-23 后可删。
+- `disk._normalize_public_resource` 对旧版 `index.json` 快照中 `envs` 下缺 `symlink` 字段、`b == 0` 且非文档/数据后缀的非目录非外链项按同盘软链保留并补 `symlink=True`：各 worker 升级并刷新全部旧版索引后可删。
 - 2027-03-01 历史未写 `platform_kind` 的旧升格入池 `hosts.toml` 兼容识别（`config._host_fleet_match_kind` 在未归还时按同 `(ssh, port)` 关联，`config.host_platform` 反查 `hosts.toml`）：存量已升格条目均补齐 `platform_kind = "scm"` 且同 `id` 后可删。
 - 2027-06-01 历史旧色板与中性灰 `#888780` 自动迁移兼容（`config.LEGACY_GRAY_COLOR` / `is_legacy_gray`、`config.LEGACY_PALETTE_MAP` / `migrate_palette_color`、`common.js:_LEGACY_PALETTE_MAP`）：存量 `colors.json` 与 `disk/state.json` 全部迁入新 24 色高对比色板并滚过冷备保留期后于 2027-06-01 后可删。
 - 2027-06-01 历史 `auto_recover.json` 中缺少 `submit_sent` 字段的旧失败 `tried` 记录保守硬熔断兼容（`fleetops._is_submit_hard_tripped` 的 `"submit_sent" not in rec` 分支）：存量节点均写过新格式状态且旧记录滚出后于 2027-06-01 后可删。

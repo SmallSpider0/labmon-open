@@ -377,7 +377,7 @@ def _sanitize_public_owner(entry: DB.JsonRow, wh_dirs_cf: set[str],
                 "due": u.get("due"),
                 "err": "扫描出错" if u.get("err") else None,
                 **{k: u[k] for k in ("history_since", "partial", "omitted") if k in u and top in PUBLIC_RES_DIRS},
-                **({"children": [{k: c[k] for k in ("name", "b", "n", "m", "cold", "is_dir", "external") if k in c}
+                **({"children": [{k: c[k] for k in ("name", "b", "n", "m", "cold", "is_dir", "external", "symlink") if k in c}
                                  for c in u["children"]]} if "children" in u and top in PUBLIC_RES_DIRS else {}),
                 "top": [] if top == "." else [list(x) for x in (u.get("top") or [])[:5] if isinstance(x, (list, tuple))],
             })
@@ -2204,6 +2204,38 @@ def _children(row: dict) -> list[dict]:
             and (row.get("local_kind") or "/" not in str(c["name"])) and isinstance(c.get("b"), (int, float))]
 
 
+_PUBLIC_META_PREFIXES = ("readme", "manifest", "backup-manifest", "license", "changelog")
+_PUBLIC_DOC_SUFFIXES = (".md", ".txt", ".json", ".tsv", ".csv", ".yml", ".yaml", ".toml", ".log")
+
+
+def _is_public_meta_file(name: str) -> bool:
+    """判断公共资源根目录下的普通文件是否为说明/清单元文件（隐藏点文件或常见文档/清单前缀）。"""
+    low = name.strip().casefold()
+    if not low or low.startswith("."):
+        return True
+    return any(low.startswith(p) for p in _PUBLIC_META_PREFIXES)
+
+
+def _normalize_public_resource(node: dict, category: str) -> dict | None:
+    """过滤公共资源画廊中的元文件与散落非环境文件，并兼容旧快照的 envs 同盘软链。"""
+    name = str(node.get("name") or "")
+    is_dir = bool(node.get("is_dir"))
+    external = bool(node.get("external"))
+    symlink = bool(node.get("symlink"))
+    if not is_dir and not external and not symlink and _is_public_meta_file(name):
+        return None
+    if category == "envs" and not is_dir and not external and not symlink:
+        # 可删：各 worker 升级并刷新全部旧版 index.json 后移除旧快照同盘软链兜底。
+        if node.get("b") == 0 and not name.strip().casefold().endswith(_PUBLIC_DOC_SUFFIXES):
+            symlink = True
+        else:
+            return None
+    out = dict(node)
+    if symlink and not external:
+        out["symlink"] = True
+    return out
+
+
 def storage_tree(d: dict, now: float) -> dict:
     """一次按前缀归并，单位只贡献一次。下钻行、公共资源和标记白名单共用同一批节点。"""
     domain = d.get("domain_id") or LEGACY_DOMAIN
@@ -2290,6 +2322,8 @@ def storage_tree(d: dict, now: float) -> dict:
                 child = (*path, c["name"])
                 add(child, c, len(child))
                 meta[child]["is_dir"] = c.get("is_dir")
+                if c.get("symlink"):
+                    meta[child]["symlink"] = True
             remainder = row["b"] - sum(c["b"] for c in children if not c.get("external"))
             if remainder > 0 and (children or flat_public):
                 child = (*path, "")
@@ -2322,7 +2356,11 @@ def storage_tree(d: dict, now: float) -> dict:
             # 资源卡片展示目标的真实占用，树图只展示本盘分量。
             if rows[0].get("external"):
                 node["external"] = True
-            resources.append(dict(node, category=path[1], relative_path=rel, path="$LABMON_PUBLIC/" + rel, domain_id=domain))
+            if rows[0].get("symlink"):
+                node["symlink"] = True
+            item = _normalize_public_resource(node, path[1])
+            if item is not None:
+                resources.append(dict(item, category=path[1], relative_path=rel, path="$LABMON_PUBLIC/" + rel, domain_id=domain))
             if node.get("external"):
                 node.update(b=0, n=0, cold=0, m=None)
     root = _node_id(domain, ())

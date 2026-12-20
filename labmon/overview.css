@@ -1563,7 +1563,7 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .stg-ext-item { min-width: 0; overflow-wrap: anywhere; }
 .stg-ext-item code { font-size: 11.5px; color: var(--fg); background: transparent; padding: 0; overflow-wrap: anywhere; }
 .stg-ext-item b { color: var(--fg); font-weight: 600; }
-.stg-ext-badge { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.stg-ext-badge, .stg-sym-badge { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .stg-ext-part { font-size: 10.5px; color: var(--muted); line-height: 1.2; }
 .stg-ov-alerts { margin-top: 8px; padding: 6px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--bad) 26%, var(--line)); background: color-mix(in srgb, var(--bad) 7%, var(--card)); color: var(--bad); display: flex; flex-direction: column; gap: 3px; }
 .stg-ov-scan { margin-top: 6px; }

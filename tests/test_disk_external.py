@@ -81,6 +81,8 @@ class ExternalDiskTest(MediumTest):
             for key in ("alias", "broken"):
                 self.assertEqual(items[key]["b"], 0)
                 self.assertNotIn("external", items[key])
+            self.assertTrue(items["alias"].get("symlink"))
+            self.assertFalse(items["alias"].get("is_dir"))
         mount, = work["ext_mounts"]
         self.assertEqual(mount["total"], shutil.disk_usage(mount["path"]).total)
         self.assertGreater(mount["used"], 0)
@@ -574,3 +576,43 @@ class ExternalDiskTest(MediumTest):
                 finally:
                     release.set()
                     self.wd.link_thread.join(1)
+
+    def test_public_symlink_meta_filter_and_legacy_fallback(self):
+        real_env = self.root / "envs" / "base-env"
+        self._write(real_env / "bin" / "python", 4096)
+        (self.root / "envs" / "env-link").symlink_to(real_env, target_is_directory=True)
+        for name in ("README.md", "MANIFEST.json", "BACKUP-MANIFEST.tsv", "notes.txt", ".DS_Store"):
+            self._write(self.root / "envs" / name, 512)
+        for name in ("README.md", "LICENSE", "CHANGELOG.md", ".gitkeep"):
+            self._write(self.root / "datasets" / name, 512)
+        self._write(self.root / "datasets" / "table.parquet", 4096)
+        work, _ = self._summary()
+        env_unit = next(u for u in work["public_units"] if u["u"] == "envs/.")
+        env_children = {c["name"]: c for c in env_unit["children"]}
+        self.assertEqual((env_children["env-link"]["b"], env_children["env-link"]["is_dir"], env_children["env-link"]["symlink"]), (0, True, True))
+        self.assertEqual(env_unit.get("ext_b", 0), 0)
+        self.assertNotIn("ext_mounts", work)
+        units = list(work["public_units"])
+        units.append({"u": "envs/base-env", "b": 4096, "n": 1, "m": 1, "t": NOW, "cold": 0})
+        view = dict(domain_id="bay", kind="shared", full=True, owners=[dict(name=disk.PUBLIC, public=True, units=units)])
+        rs = {r["relative_path"]: r for r in disk.public_resources(view, {}, NOW)}
+        self.assertEqual(set(rs), {"envs/base-env", "envs/env-link", "datasets/table.parquet"})
+        self.assertTrue(rs["envs/env-link"].get("symlink"))
+        legacy_row = {"u": "envs/.", "b": 512, "t": NOW, "children": [
+            {"name": "old-link", "b": 0, "n": 0, "m": None, "cold": 0, "is_dir": False},
+            {"name": "empty.txt", "b": 0, "n": 1, "m": 1, "cold": 0, "is_dir": False},
+            {"name": "setup.sh", "b": 512, "n": 1, "m": 1, "cold": 0, "is_dir": False},
+            {"name": "MANIFEST.tsv", "b": 0, "n": 1, "m": 1, "cold": 0, "is_dir": False},
+        ]}
+        legacy_view = dict(domain_id="bay", kind="shared", full=True, owners=[dict(name=disk.PUBLIC, public=True, units=[legacy_row])])
+        lrs = disk.public_resources(legacy_view, {}, NOW)
+        self.assertEqual([r["relative_path"] for r in lrs], ["envs/old-link"])
+        self.assertTrue(lrs[0].get("symlink"))
+        # 普通用户投影保留 symlink 字段
+        pub_entry = dict(name=disk.PUBLIC, public=True, dirs=["envs"], units=[env_unit])
+        san = disk._sanitize_public_owner(pub_entry, {"labmon"})
+        san_items = {c["name"]: c for c in san["units"][0]["children"]}
+        self.assertTrue(san_items["env-link"].get("symlink"))
+        # category_counts 与 total 排除已过滤元文件
+        res = api.disk_query_result({"domain": "bay"}, True, lambda: [dict(summary=dict(domain_id="bay", kind="shared"), detail=view, public_resources=list(rs.values()))])
+        self.assertEqual((res["data"]["total"], res["data"]["category_counts"]), (3, {"datasets": 1, "weights": 0, "envs": 2}))
