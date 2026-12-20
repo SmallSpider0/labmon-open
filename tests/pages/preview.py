@@ -712,7 +712,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def _serve_disk_api(self, rel_path: str, query: str) -> bool:
-        from labmon import disk as DK
+        from labmon import api as A, users as U
+
 
         if rel_path not in ("/api/disk/tree", "/api/disk/public", "/api/disk/detail.json"):
             return False
@@ -722,7 +723,7 @@ class Handler(SimpleHTTPRequestHandler):
             return True
         store = json.loads(fp.read_text(encoding="utf-8"))
         dmap = store.get("map") or {}
-        qs = {k: v[0] for k, v in parse_qs(query, keep_blank_values=True).items()}
+        qs = A.disk_query_params(query)
         if rel_path == "/api/disk/detail.json":
             dom_id = (qs.get("domain") or store.get("default_domain") or "").strip()
             entry = dmap.get(dom_id)
@@ -731,71 +732,25 @@ class Handler(SimpleHTTPRequestHandler):
                 return True
             self._send_json(200, {"disk": entry["detail"], "generated": store.get("generated")}, etag_prefix=f"preview-dkdet-{dom_id}")
             return True
-        try:
-            limit = int(qs.get("limit", "50"))
-            offset = int(qs.get("offset", "0"))
-        except ValueError:
-            self._send_json(400, {"error": "分页参数须为整数"})
-            return True
+
         is_pub = rel_path == "/api/disk/public"
-        category = (qs.get("category") or "").strip()
-        term = (qs.get("q") or "").casefold()
-        order = (qs.get("sort") or ("name" if is_pub else "size")).strip()
-        if (not 1 <= limit <= 100 or offset < 0 or order not in ("name", "size", "modified")
-                or category and (not is_pub or category not in DK.PUBLIC_RES_DIRS)):
-            self._send_json(400, {"error": "请检查分类、排序和分页范围"})
-            return True
-        dom_q = (qs.get("domain") or "").strip()
-        field = {"size": "b", "modified": "m"}.get(order)
-        if is_pub:
-            if dom_q:
-                if dom_q not in dmap:
-                    self._send_json(404, {"error": "存储项不可见或不存在"})
-                    return True
-                entries = [dmap[dom_q]]
-            else:
-                entries = list(dmap.values())
-            rows = [r for ent in entries for r in (ent.get("public_resources") or []) if not category or r.get("category") == category]
-            matches = [r for r in rows if term in str(r.get("relative_path") or r.get("name") or "").casefold()]
-            matches.sort(key=lambda r: (-(r.get(field) or 0) if field else 0, r.get("relative_path", r.get("name", "")), r.get("node_id", "")))
-            page = matches[offset:offset + limit]
-            data = {
-                "domains": store.get("domains") or [],
-                "policy": store.get("policy") or DK.COOPERATION,
-                "coverage_note": store.get("coverage_note") or DK.COVERAGE_NOTE,
-                "partial": any(bool((ent.get("detail") or {}).get("partial")) for ent in entries),
-                "total": len(matches),
-                "offset": offset,
-                "remaining_count": max(0, len(matches) - offset - len(page)),
-                "resources": page,
-            }
-            self._send_json(200, {"rc": 0, "out": "", "err": "", "data": data}, etag_prefix="preview-dkpub")
-            return True
-        dom_id = dom_q or str(store.get("default_domain") or "")
-        entry = dmap.get(dom_id)
-        if not entry:
-            self._send_json(404, {"error": "存储项不可见或不存在"})
-            return True
-        tree = entry.get("tree") or {}
-        nodes = tree.get("nodes") or {}
-        nid = (qs.get("node_id") or tree.get("root") or "").strip()
-        if nid not in nodes:
-            self._send_json(404, {"error": "存储项不可见或不存在"})
-            return True
-        rows = (tree.get("children") or {}).get(nid) or []
-        matches = [r for r in rows if term in str(r.get("relative_path") or r.get("name") or "").casefold()]
-        matches.sort(key=lambda r: (-(r.get(field) or 0) if field else 0, r.get("relative_path", r.get("name", "")), r.get("node_id", "")))
-        page = matches[offset:offset + limit]
-        resp = {
-            "domains": store.get("domains") or [],
-            "domain_id": dom_id,
-            "node": nodes[nid],
-            "children": page,
-            "total": len(matches),
-            "offset": offset,
-            "remaining_count": max(0, len(matches) - offset - len(page)),
-        }
-        self._send_json(200, resp, etag_prefix=f"preview-dktree-{dom_id}")
+
+        def load() -> list[dict]:
+            domain = qs.get("domain")
+            if not domain:
+                default = store.get("default_domain")
+                return sorted(dmap.values(), key=lambda e: e["summary"]["domain_id"] != default)
+            entry = dmap.get(domain or store.get("default_domain"))
+            if not entry:
+                raise U.Denied(404, "存储项不可见或不存在")
+            return [entry]
+
+        try:
+            result = A.disk_query_result(qs, is_pub, load)
+        except U.Denied as exc:
+            self._send_json(exc.code, {"error": exc.msg})
+        else:
+            self._send_json(200, result, etag_prefix="preview-dkpub" if is_pub else "preview-dktree")
         return True
 
     def do_GET(self):

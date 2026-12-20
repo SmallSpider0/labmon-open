@@ -651,7 +651,7 @@ labmon url [项目 id] [--json] # 看板入口链接（每个入口一行）；�
 | `POST /api/fleet/manage {"id", "on"}` | `{"id", "on", "msg", "manage"}`：将已开账号的组员名下服务器切为「接入本人调度」（`on=true`，删 `manage` 键并清 `relaunch` 冷却，由主服务后台按共享盘已部署代码自动拉起）或「仅监控」（`on=false`，先停 worker 并记 `auto:monitor` 标记再写 `manage = false`，不杀在跑任务）；严格与 worker 代码部署分离（绝不推送或替换 worker 代码）；已在 `[[hosts]]` 配置、关机、借用中或未开账号回 409（`fleet.set_member_manage`） |
 
 | `GET /api/disk/public` | 查询可见域的公共资源，响应沿用命令行信封，详见[存储查询](#存储查询) |
-| `GET /api/disk/tree` | 只读查询当前节点和一页直接子项 |
+| `GET /api/disk/tree` | 查询当前节点和一页直接子项，可展开至三层 |
 | `POST /api/disk/cleanup` | 主节点管理员标记待清理或撤销，只写标记 |
 | `GET /api/disk` | `{"rc", "out", "err", "data"}`：`out` 是排好的总盘概况与本人共享盘用量，`data` 是 `disk.person_storage` 的脱敏结果（`api.my_disk`） |
 | `GET /api/projects` | `{"rc", "out", "err", "data"}`，`data` 为按 ID 排序的 `{id, title, owner, state}` 数组，无项目时为 `[]`。普通用户仅见本人项目，管理员另见无主项目（`owner: null`）。按登记列出，状态取归档标记或最近一次总览摘要（在跑、等待、空闲、待采集）。备用返回 409 供客户端切换。 |
@@ -695,7 +695,9 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 两个查询接口都需要 `read`。支持 `domain`、`q`、`sort=name|size|modified`、`offset`（从 0 开始）和 `limit`（默认 50，最多 100）。先按当前账号和域裁剪，再搜索、排序和分页。结果含 `total`、`offset`、`remaining_count`。越权和不存在的域或节点都返回 404。可带 `If-None-Match`，权限或归属变动后重新获取。
 
 - `GET /api/disk/tree?domain=bay` 默认从首个可见域根节点开始。将返回的 `children[].node_id` 作为 `node_id` 下钻，节点只能在原域使用。响应含 `domain_id`、`node` 和 `children`。节点有 `name/kind/b/n/m/t/cold/d24/d7/pending/has_children/coverage`。容量和增量为字节，`m` 是内容最后修改时间，`t` 是最早一次组成扫描的时间，均为 Unix 秒。`coverage` 为 `complete`、`partial`、`pending` 或 `stale`。统计不足返回 `null`。仅有子项摘要时不推断增长。按授权可见范围汇总，盘容量另看 `df`。
-- `GET /api/disk/public?domain=bay&category=datasets` 返回 `{rc,out,err,data}`，命令行 `--json` 输出 `data`。省略域查全部可见盘，`category` 可选 `datasets`、`weights`、`envs`。`resources[]` 含节点统计、`domain_id`、`category`、`relative_path`、`path`（如 `$LABMON_PUBLIC/datasets/orbit-v1`）和 `cleanup`。执行时须选该域为主域的主机。上游摘要截断时 `partial=true`，搜索也只覆盖已采集项。
+  - `depth` 为 1–3 的整数，默认 1，此时不返回 `descendants`。`child_limit` 为 1–50 的整数，默认 20。两项填错均返回 400。
+  - `depth=2` 展开本页每项的直接子项，`depth=3` 再展开一层。`descendants` 以父节点 `node_id` 为键，值含 `children`、直接子项总数 `total` 和未返回数 `remaining_count`。叶节点省略。`q`、`offset` 和 `limit` 只作用于顶层，各层沿用同一排序，每个父节点最多展开前 `child_limit` 项。
+- `GET /api/disk/public?domain=bay&category=datasets` 返回 `{rc,out,err,data}`，命令行 `--json` 输出 `data`。省略域查全部可见盘，`category` 可选 `datasets`、`weights`、`envs`。`data.category_counts` 统计所选可见域内这三类资源在筛选和分页前的条目数，空分类为 0。`resources[]` 含节点统计、`domain_id`、`category`、`relative_path`、`path`（如 `$LABMON_PUBLIC/datasets/orbit-v1`）和 `cleanup`。执行时须选该域为主域的主机。上游摘要截断时 `partial=true`，搜索也只覆盖已采集项。
 - 每项附 `active_refs`、`recent_refs`（含活跃）、`last_ref_at`、`ref_projects`、`ref_users`（按当前登记主人，各最多 32 项）与 `coverage_note`。同一任务多次提到同一资源只计一次。近 90 天仅覆盖已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。旧任务可能缺少记录。普通成员只看本人项目的线索。冷数据表示 90 天未改，不能据此判断读取情况。
 - `POST /api/disk/cleanup` 需要管理员身份和 `admin` 权限。示例请求为 `{"action":"mark","domain":"bay","relative_path":"datasets/orbit-v1","reason":"已有新版本","retain_days":14}`。可选 `replacement` 填同域资源相对路径。缓冲期默认 14 天，允许 7–30 整天。用 `action=cancel` 和原域、原相对路径撤销。未标记时 `cleanup=null`，标记后含 `marked_at/retain_until/retain_days/marked_by/reason/replacement`，查询另给 `remaining_days`。到期保留标记，资源仍可读，看板不删除文件。
 
