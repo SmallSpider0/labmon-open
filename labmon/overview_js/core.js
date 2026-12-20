@@ -847,8 +847,8 @@ function navModel(r) {
   const hostsUp = (D.hosts || []).filter(h => h.worker_up).length, hostsTotal = (D.hosts || []).length;
   const hostsBad = alN + flOnlyN;
   const top = [
-    {k: "home", href: "#/", ico: icon("dash"), label: "总览", on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : "总览"},
-    {k: "hosts", href: "#/hosts", ico: icon("server"), label: "主机", ab: "主机", on: r.kind === "hosts", bad: hostsBad,
+    {k: "home", href: "#/", ico: icon("dash"), label: t("common.nav_home"), on: r.kind === "home", bad: n, full: n ? `总览：${n} 条告警` : t("common.nav_home")},
+    {k: "hosts", href: "#/hosts", ico: icon("server"), label: t("common.nav_hosts"), ab: t("common.nav_hosts"), on: r.kind === "hosts", bad: hostsBad,
       full: hostsBad ? `主机：${hostsUp}/${hostsTotal} 台在线，${hostsBad} 条提醒` : `主机：${hostsUp}/${hostsTotal} 台在线`,
       sub: hostsTotal ? `${hostsUp}/${hostsTotal} 台在线` : "查看与接入主机"},
   ];
@@ -857,7 +857,7 @@ function navModel(r) {
   if (sharedN || D.pool?.pools?.length || poolErr || (LIVE && ME?.admin)) {
     const ps = D.pool?.pools || [], pbad = poolErr ? 1 : 0;
     const pPend = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0), pFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), pGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
-    top.push({k: "pool", href: "#/pool", ico: icon("zap"), label: "算力池", ab: "算力池", on: r.kind === "pool", bad: pbad,
+    top.push({k: "pool", href: "#/pool", ico: icon("zap"), label: t("common.nav_pool"), ab: t("common.nav_pool"), on: r.kind === "pool", bad: pbad,
       full: poolErr ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : sharedN ? `共享主机 ${sharedN} 台` : "算力池：尚未配置共有型算力池",
       sub: poolErr ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : sharedN ? `${sharedN} 台共享主机` : "尚未配置 · 点击管理"});
   }
@@ -868,7 +868,7 @@ function navModel(r) {
   const cbBal = cbPools.reduce((a, p) => a + (typeof p.balance === "number" ? p.balance : 0), 0);
   const cbHasBal = cbPools.some(p => typeof p.balance === "number");
   const cbInvTxt = cbInv ? `${cbInv} 个待接受邀请` : "";
-  top.push({k: "colab", href: "#/colab", ico: icon("cloud"), label: "Colab池", ab: "Colab池", on: r.kind === "colab", bad: cbN,
+  top.push({k: "colab", href: "#/colab", ico: icon("cloud"), label: t("common.nav_colab"), ab: t("common.nav_colab"), on: r.kind === "colab", bad: cbN,
     full: cbPools.length
       ? `Colab池：${cbPools.length} 个池，在线 ${cbLive} 台${cbHasBal ? `，剩 ${g1(cbBal)} CU` : ""}${cbInvTxt ? `，${cbInvTxt}` : ""}${cbN > cbInv ? `，${cbN - cbInv} 条提醒` : ""}`
       : (cbInvTxt ? `Colab池：${cbInvTxt}` : "Colab池：个人与互信共享 Colab池"),
@@ -879,11 +879,11 @@ function navModel(r) {
   const hasDriveDk = typeof hasDriveDisk === "function" && hasDriveDisk();
   if (hasPlatformDk || hasDriveDk) {
     const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : D.disk?.error ? "读取失败" : "Google Drive";
-    top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "存储", ab: "存储", on: r.kind === "disk", bad: dkN,
+    top.push({k: "disk", href: "#/disk", ico: icon("db"), label: t("common.nav_disk"), ab: t("common.nav_disk"), on: r.kind === "disk", bad: dkN,
       full: dkN ? `存储（${diskSubTxt}，${dkN} 条提醒）` : `存储（${diskSubTxt}）`, sub: diskSubTxt});
   }
   const secs = [
-    {id: "proj", name: "项目", ct: D.projects.length, empty: "没有项目", items: D.projects.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
+    {id: "proj", name: t("common.nav_projects"), ct: D.projects.length, empty: t("common.no_data"), items: D.projects.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
       ico: `<span class="av" style="background:${color(p.id)};color:${inkOn(D.colors[p.id])}">${esc(abbr(p.id))}</span>`, label: p.title || p.id, bad: p.alerts || 0,
       full: `${p.title || p.id}${p.alerts ? `：${p.alerts} 条告警` : ""}${p.no_work_since ? `（${NO_WORK}）` : ""}`,
       sub: p.no_work_since ? NO_WORK : p.generated ? `${ts(p.generated)} 更新` : ""})).concat(archItem(r), newProjItem(r))},
@@ -891,43 +891,47 @@ function navModel(r) {
   const manageItems = [];
   if (!selfView) {
     const pplN = Object.keys(fops(false).people || {}).length;
-    manageItems.push({k: "people", href: "#/people", ico: icon("users"), label: "人员与账号", ab: "人员",
+    manageItems.push({k: "people", href: "#/people", ico: icon("users"), label: t("common.nav_people"), ab: t("common.nav_people_short"),
       on: r.kind === "people", bad: 0,
-      full: "人员与账号管理", sub: pplN ? `${pplN} 人` : "组内人员与账号"});
+      full: t("common.nav_people"), sub: pplN ? `${pplN} 人` : "组内人员与账号"});
   }
   if (LIVE && ME?.admin) {
     const actManualN = (D?.announcements || []).filter(a => (a?.source || "manual") === "manual").length;
-    manageItems.push({k: "announce", href: "#/announcements", drw: "#/announcements", ico: icon("bell"), label: "全站公告", ab: "公告",
+    manageItems.push({k: "announce", href: "#/announcements", drw: "#/announcements", ico: icon("bell"), label: t("common.nav_announcements"), ab: t("common.nav_announcements"),
       on: r.drw?.k === "announce", bad: 0,
       full: actManualN ? `全站公告：当前 ${actManualN} 条手工公告生效中` : "全站公告：发布、编辑与撤下通知横幅",
       sub: actManualN ? `${actManualN} 条生效中` : "发布与管理横幅"});
   }
   if (LIVE) {
-    manageItems.push({k: "log", href: "#/log", ico: icon("clock"), label: "记录", ab: "记录",
+    manageItems.push({k: "log", href: "#/log", ico: icon("clock"), label: t("common.nav_log"), ab: t("common.nav_log"),
       on: r.kind === "log", bad: 0,
       full: "记录：系统事件、平台操作、配置改动", sub: "系统事件"});
   }
-  if (manageItems.length) secs.push({id: "manage", name: "管理", ct: "", sep: true, items: manageItems});
+  if (manageItems.length) secs.push({id: "manage", name: t("common.nav_manage"), ct: "", sep: true, items: manageItems});
   const pushMissing = !!(LIVE && ME && ME.account && isPushConfigured((typeof ACC !== "undefined" && ACC.me) || ME) === false);
-  const me = LIVE && ME ? {k: "me", href: "#/me", ico: accAv(ME.name, " nv"), label: ME.name, ab: "我", on: r.kind === "me", cls: "me",
-    dot: pushMissing, dotTip: pushMissing ? "未配置手机推送" : "",
-    full: ME.admin
-      ? `我的账号：${ME.name}（${ME.role_name}，从${ME.entry_name}来）${pushMissing ? " · 未配置手机推送" : ""}`
-      : `我的账号：${ME.name}（${ME.role_name}）${pushMissing ? " · 未配置手机推送" : ""}`,
+  const pushTip = pushMissing ? t("common.nav_push_unset") : "";
+  const meFullBase = LIVE && ME
+    ? (ME.admin
+      ? t("common.nav_account_admin_full", {name: ME.name, role: ME.role_name, entry: ME.entry_name})
+      : t("common.nav_account_full", {name: ME.name, role: ME.role_name}))
+    : "";
+  const me = LIVE && ME ? {k: "me", href: "#/me", ico: accAv(ME.name, " nv"), label: ME.name, ab: t("common.nav_me_short"), on: r.kind === "me", cls: "me",
+    dot: pushMissing, dotTip: pushTip,
+    full: `${meFullBase}${pushTip ? ` · ${pushTip}` : ""}`,
     sub: ME.admin ? `${ME.role_name} · ${ME.entry_name}` : ME.role_name} : null;
   return {top, secs, me, alN, flN: flOnlyN, dkN, cbN};
 }
 // 项目段末尾的「已归档 N 个」（有归档的项目时才有）：打开已归档的抽屉，在那里恢复（#97）
 function archItem(r) {
   const A = D.archived || [];
-  return A.length ? [{href: DH.arch(), on: r.drw?.k === "arch", ico: `<span class="hico">${icon("archive")}</span>`, label: `已归档 ${A.length} 个`, ab: "归档",
-    full: `已归档：${A.map(e => e.title || e.id).join("、")}`, sub: A.map(e => e.title || e.id).join("、")}] : [];
+  return A.length ? [{href: DH.arch(), on: r.drw?.k === "arch", ico: `<span class="hico">${icon("archive")}</span>`, label: langResolved() === "en" ? `${t("common.nav_archive")} (${A.length})` : `已归档 ${A.length} 个`, ab: t("common.nav_archive_short"),
+    full: `${t("common.nav_archive")}: ${A.map(e => e.title || e.id).join("、")}`, sub: A.map(e => e.title || e.id).join("、")}] : [];
 }
 // 常驻「新项目」入口权限与侧栏项（#690 U3b / Q16、#754）：点击打开 AI 登记项目轻量抽屉，不新增网页直建项目的后端写接口
 const canNewProject = () => !LIVE || !!(ME && (ME.admin || ME.write));
 function newProjItem(r) {
   if (!canNewProject()) return [];
-  return [{href: "#/project/new", drw: "#/project/new", ico: `<span class="hico">${icon("plus")}</span>`, label: "新项目", ab: "新建",
+  return [{href: "#/project/new", drw: "#/project/new", ico: `<span class="hico">${icon("plus")}</span>`, label: t("common.nav_new_project"), ab: t("common.nav_new_project_short"),
     on: r.drw?.k === "newproj", cls: "nav-add",
     full: "新项目：复制提示词交给 AI 助手登记项目", sub: "复制提示词交给 AI 登记项目"}];
 }
@@ -962,15 +966,15 @@ function side(r, nm = navModel(r)) {
     aria-expanded="${!fold[id]}">${icon("chev")}${name}<span class="ct">${n}</span></div><div class="grp">${body}</div>`;
   const item = x => `<a class="nav ${x.on ? "on" : ""}${x.cls ? " " + x.cls : ""}" href="${x.href}"${x.drw ? ` data-drw="${esc(x.drw)}"` : ""}${x.dotTip ? ` aria-label="${esc(x.full || x.label)}"` : ""} ${mini ? tip(x.full || x.label) : ""}>
     ${x.ico}<span class="lbl">${esc(x.label)}</span>${x.tag ? `<span class="nav-tag">${x.tag}</span>` : ""}${x.ab ? `<span class="ab">${esc(x.ab)}</span>` : ""}${x.bad ? `<span class="ct bad">${x.bad}</span>` : x.dot ? `<span class="nav-dot" role="img" aria-label="${esc(x.dotTip || "提醒")}"${x.dotTip ? ` title="${esc(x.dotTip)}"` : ""}></span>` : ""}</a>`;
-  let s = `<div class="brand-bar"><a class="brand" href="#/" aria-label="labmon 工作台">${LOGO()}<span class="lbl"><b>labmon</b><small>调度与实验工作台</small></span></a>`
-    + `<button type="button" class="side-tgl" data-side title="${mini ? "展开侧边栏（[）" : "收起侧边栏（[）"}" aria-label="${mini ? "展开侧边栏" : "收起侧边栏"}">${icon(mini ? "expand" : "collapse")}</button></div>`;
+  let s = `<div class="brand-bar"><a class="brand" href="#/" aria-label="labmon ${esc(t("common.dashboard"))}">${LOGO()}<span class="lbl"><b>labmon</b><small>${esc(t("common.brand_sub"))}</small></span></a>`
+    + `<button type="button" class="side-tgl" data-side title="${esc(t(mini ? "common.nav_side_expand_tip" : "common.nav_side_collapse_tip"))}" aria-label="${esc(t(mini ? "common.nav_side_expand" : "common.nav_side_collapse"))}">${icon(mini ? "expand" : "collapse")}</button></div>`;
   // 上段是一级工作台入口，下方聚焦项目列表，分隔线下是管理入口
   s += `<div class="top1">${top.map(item).join("")}</div>`;
   for (const g of secs) s += (g.sep ? `<div class="zsep"></div>` : "") + sec(g.id, g.name, g.ct,
     g.items.map(item).join("") || `<div class="nav" style="cursor:default;color:var(--side-mut)"><span class="lbl">${g.empty}</span></div>`);
-  const helpItem = {href: "#/help", ico: icon("help"), label: "使用说明", ab: "说明", on: r.drw?.k === "help", cls: "help-nav",
-    full: "使用说明：查看当前角色对应的功能与流程指南"};
-  s += `<div class="sfoot"><div class="account-row">${me ? item(me) : ""}${themeToggleBtn({variant: "side"})}</div>${item(helpItem)}</div>`;
+  const helpItem = {href: "#/help", ico: icon("help"), label: t("common.nav_help"), ab: t("common.nav_help"), on: r.drw?.k === "help", cls: "help-nav",
+    full: t("common.nav_help")};
+  s += `<div class="sfoot">${langToggleHtml({variant: "side"})}<div class="account-row">${me ? item(me) : ""}${themeToggleBtn({variant: "side"})}</div>${item(helpItem)}</div>`;
   return s;
 }
 // 窄屏可编辑底栏（#448、#766、#1121）：管理员默认 4 主 + 更多（总览·项目·主机·算力池），普通用户默认 3 主 + 更多（总览·项目·算力池，无池回退主机；去掉共享盘与我的）；支持 1–4 项本地自定义（TABBAR_VER=2 存量旧布局一次性切回新默认）、项目浮层与长按编辑
@@ -990,24 +994,24 @@ function tabbarCatalog(r, nm = navModel(r)) {
   const items = [];
   const push = (id, grp, x) => items.push({...x, id, grp});
   const home = top.find(x => x.k === "home");
-  if (home) push("home", "常用功能", {...home, tbLabel: "总览"});
+  if (home) push("home", "常用功能", {...home, tbLabel: t("common.nav_home")});
   push("projects", "常用功能", {
     href: D.projects.length === 1 ? `#/p/${encodeURIComponent(D.projects[0].id)}` : "#",
-    ico: icon("list"), label: "项目（聚合）", tbLabel: "项目", on: r.kind === "p", bad: pBad,
+    ico: icon("list"), label: langResolved() === "en" ? t("common.nav_projects") : "项目（聚合）", tbLabel: t("common.nav_projects"), on: r.kind === "p", bad: pBad,
     sub: D.projects.length ? `共 ${D.projects.length} 个项目${D.projects.length > 1 ? " · 点击展开列表" : " · 点击直达"}` : (canNewProject() ? "暂无项目 · 点击新建" : "暂无项目"),
     isProjAgg: true,
   });
   const hosts = top.find(x => x.k === "hosts");
-  if (hosts) push("hosts", "常用功能", {...hosts, tbLabel: "主机"});
+  if (hosts) push("hosts", "常用功能", {...hosts, tbLabel: t("common.nav_hosts")});
   const pool = top.find(x => x.k === "pool");
-  if (pool) push("pool", "常用功能", {...pool, tbLabel: "算力池"});
+  if (pool) push("pool", "常用功能", {...pool, tbLabel: t("common.nav_pool")});
   const colab = top.find(x => x.k === "colab");
-  if (colab) push("colab", "常用功能", {...colab, tbLabel: "Colab池"});
+  if (colab) push("colab", "常用功能", {...colab, tbLabel: t("common.nav_colab")});
   const disk = top.find(x => x.k === "disk");
-  if (disk) push("disk", "常用功能", {...disk, tbLabel: "存储"});
-  if (me) push("me", "常用功能", {...me, label: "我的账号", tbLabel: "我的"});
+  if (disk) push("disk", "常用功能", {...disk, tbLabel: t("common.nav_disk")});
+  if (me) push("me", "常用功能", {...me, label: t("common.nav_account"), tbLabel: langResolved() === "en" ? t("common.nav_account") : "我的"});
   for (const x of fsec?.items || []) {
-    const tbLabel = x.k === "people" ? "人员" : x.k === "announce" ? "公告" : x.k === "log" ? "记录" : x.ab || x.label;
+    const tbLabel = x.k === "people" ? t("common.nav_people_short") : x.k === "announce" ? t("common.nav_announcements") : x.k === "log" ? t("common.nav_log") : x.ab || x.label;
     push(x.k, fsec.name, {...x, tbLabel});
   }
   for (const x of secs.find(g => g.id === "proj")?.items || []) {
@@ -1089,7 +1093,7 @@ function tabbar(r, nm = navModel(r)) {
     return tab({...x, on}, attr);
   });
   const moreOn = MORE || (!items.some(x => x.on) && rest.some(x => x.on));
-  tabs.push(tab({ico: icon("dots"), label: "更多", tbLabel: "更多", on: moreOn, dot: rest.some(x => x.bad || x.dot)}, `href="#" data-more role="button" aria-expanded="${MORE}"`, " tb-more"));
+  tabs.push(tab({ico: icon("dots"), label: t("common.nav_more"), tbLabel: t("common.nav_more"), on: moreOn, dot: rest.some(x => x.bad || x.dot)}, `href="#" data-more role="button" aria-expanded="${MORE}"`, " tb-more"));
   return tabs.join("");
 }
 function morePanel(r, nm = navModel(r)) {
@@ -1114,7 +1118,7 @@ function morePanel(r, nm = navModel(r)) {
         <span class="mic">${x.ico}</span><span class="mt"><b>${esc(x.label)}</b>${x.sub ? `<span class="sm mut">${esc(x.sub)}</span>` : ""}</span>
         <span class="badge ${on ? "b-ok" : "b-mute"}">${on ? "已放底栏" : "+ 加入"}</span></button>`;
     };
-    return `<div class="mhd"><b>编辑底栏</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="reset">恢复默认</button><button type="button" class="btn pri mini-btn" data-tb="done">完成</button></div></div>
+    return `<div class="mhd"><b>${esc(t("common.nav_edit_bar"))}</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="reset">恢复默认</button><button type="button" class="btn pri mini-btn" data-tb="done">完成</button></div></div>
       <div class="mgrp">当前底栏（${items.length} / ${TABBAR_MAX} 项，「更多」固定在最右）</div>
       <div class="mcard tbed-slots">${slotChips}<div class="tbed-slot locked"><span class="tbed-sn">更多</span><span class="sm mut">固定</span></div></div>
       ${MORE_ERR ? `<div class="rn-err" style="margin-top:6px">${esc(MORE_ERR)}</div>` : ""}
@@ -1138,7 +1142,7 @@ function morePanel(r, nm = navModel(r)) {
     manageItems.find(x => x.k === "announce"),
     manageItems.find(x => x.k === "log"),
     top.find(x => x.k === "home"),
-    {k: "help", href: "#/help", ico: icon("help"), label: "使用说明", sub: "快速上手与指南", on: r.drw?.k === "help"},
+    {k: "help", href: "#/help", ico: icon("help"), label: t("common.nav_help"), sub: "快速上手与指南", on: r.drw?.k === "help"},
   ];
   for (const x of quickCands) {
     if (!x || inBar.has(x.k) || quickKeys.has(x.k)) continue;
@@ -1154,10 +1158,11 @@ function morePanel(r, nm = navModel(r)) {
     return grp(g.name, g.items.flatMap(x => [row(x), ...(x.subs || []).map(([label, href, ico]) => row({label, href, ico, on: location.hash === href}))]));
   };
   const restTop = top.filter(x => !quickKeys.has(x.k) && !inBar.has(x.k));
-  return `<div class="mhd"><b>全部</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="edit">编辑底栏</button><button class="ib" data-more aria-label="收起">${icon("x")}</button></div></div>`
+  return `<div class="mhd"><b>${esc(t("common.nav_all"))}</b><div class="mhd-acts"><button type="button" class="btn mini-btn" data-tb="edit">${esc(t("common.nav_edit_bar"))}</button><button class="ib" data-more aria-label="${esc(t("common.close"))}">${icon("x")}</button></div></div>`
     + quickBar
     + grp("工作台", restTop.map(row)) + secs.map(renderSec).join("")
-    + `<div class="account-row mcard">${me ? row(me) : ""}${themeToggleBtn({variant: "more"})}</div>`;
+    + `<div class="account-row mcard">${me ? row(me) : ""}${themeToggleBtn({variant: "more"})}</div>`
+    + langToggleHtml({variant: "more"});
 }
 document.body.classList.toggle("mini", ST.get("mini", false));
 
@@ -1193,12 +1198,12 @@ function topbar(r, colab = null) {
   const annHtml = announceTopBar();
   const fs = r.kind === "p" ? frameState() : null, gen = fs?.now || D.generated, off = OFFLINE || fs?.offline;
   const age = Date.now() / 1000 - gen, stale = age > 300;
-  let title = "调度总览", crumbs = null, extra = "", rightAct = "";
+  let title = t("common.overview_title"), crumbs = null, extra = "", rightAct = "";
   if (r.kind === "home") {
     extra = homeSessionPill();
     rightAct = `<button type="button" class="btn home-cust-btn" data-drw="${esc(DH.homeCustom())}" ${tip("自定义总览模块顺序、显隐、展示密度与置顶")} aria-label="自定义总览">${icon("sliders")}<span class="dsk">自定义</span></button>`;
   } else if (r.kind === "hosts") {
-    title = "主机";
+    title = t("common.nav_hosts");
     extra = hostsTabs(r.tab);
     if (canAddHost() && (!r.tab || r.tab === "all" || r.tab === "custom")) {
       rightAct = `<button type="button" class="btn pri mini-btn hosts-add-btn" data-drw="#/ext/new" ${tip("接入个人电脑或外部服务器")}>${icon("plus")}<span>接入主机</span></button>`;
@@ -1207,7 +1212,7 @@ function topbar(r, colab = null) {
     const h = D.hosts.find(x => x.id === r.id);
     title = h ? h.label : r.id; crumbs = hostBackCrumbs(h); extra = h ? hostStateBadge(h, D?.generated) : "";
   } else if (r.kind === "pool") {
-    title = "算力池";
+    title = t("common.nav_pool");
     const {shared, tab, count} = poolPageState(r);
     if (shared.length || (LIVE && ME?.admin)) {
       extra = resourceTabs("算力类型", "#/pool", tab, [
@@ -1218,7 +1223,7 @@ function topbar(r, colab = null) {
     if (tab === "all") rightAct = poolNewBtn("mini-btn pri");
     else if (LIVE && ME?.admin) rightAct = `<button class="btn mini-btn pri" type="button" ${canOps() ? 'data-drw="#/pool/shared/new"' : `disabled ${tip("当前入口无主机管理权限")}`}>+ 添加共享主机</button>`;
   } else if (r.kind === "colab") {
-    title = "Colab池";
+    title = t("common.nav_colab");
     const model = colab || colabPageModel();
     const {mine, sharedByOthers} = model;
     const activeTab = colabPageTab(r, model);
@@ -1228,19 +1233,19 @@ function topbar(r, colab = null) {
     ]);
     rightAct = colabDriveOauthTopBtn();
   } else if (r.kind === "disk") {
-    title = "存储";
+    title = t("common.nav_disk");
     extra = typeof diskTabsHtml === "function" ? diskTabsHtml(r) : "";
   } else if (r.kind === "people") {
-    title = "人员与账号";
+    title = t("common.nav_people");
   } else if (r.kind === "log") {
-    title = "记录"; extra = LIVE ? logTabs(r.f) : "";
+    title = t("common.nav_log"); extra = LIVE ? logTabs(r.f) : "";
   } else if (r.kind === "p") {
     const p = D.projects.find(x => x.id === r.id);
     const meta = !p ? D.proj_meta?.[r.id] : null;
     title = p?.title || meta?.title || r.id;
   } else if (r.kind === "me") {
-    TOP_TITLE = "我的账号";
-    return annHtml + `<div class="account-content account-top"><h1>我的账号</h1>${LIVE && ME?.account ? meTabs(r.tab) : ""}
+    TOP_TITLE = t("common.nav_account");
+    return annHtml + `<div class="account-content account-top"><h1>${esc(TOP_TITLE)}</h1>${LIVE && ME?.account ? meTabs(r.tab) : ""}
       ${off ? `<div class="account-feedback" role="status">${offBadge(off)}</div>` : ""}</div>`;
   }
   TOP_TITLE = title;

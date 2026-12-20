@@ -1,5 +1,5 @@
 // 模板注入的全局值。登录页没有快照，项目页没有工作台登记表。
-import type {AnnouncementItem, AnnouncementLevel, MeResp, OverviewSnap, ProjectEvents, ProjectSnap} from "./api";
+import type {AnnouncementItem, AnnouncementLevel, Language, MeLangReq, MeResp, OverviewSnap, ProjectEvents, ProjectSnap} from "./api";
 
 declare global {
   let ME: MeResp | null;
@@ -292,6 +292,15 @@ declare global {
   function tokAdminOptSync(scope: string): void;
   function helpSyncDeepThemes(): void;
   function icon(name: string): string;
+  function langNormPref(raw: unknown): MeLangReq["lang"];
+  function langSystemResolve(): Language | null;
+  function langPref(): MeLangReq["lang"];
+  function langResolved(pref?: unknown): Language;
+  function langBind(fn: (pref: MeLangReq["lang"], resolved: Language) => void): void;
+  function langSyncDom(): Language;
+  function setLangPref(pref: unknown): Language;
+  function t(key: string, params?: Record<string, unknown>): string;
+  function langToggleHtml(opts?: {variant?: "side" | "more" | "login"}): string;
   function announceLevelMeta(level: unknown): {key: AnnouncementLevel; label: string; cls: string; badgeCls: string; svg: string};
   function safeAnnounceLink(raw: unknown): {href: string; external: boolean} | null;
   function resolveAnnounceHref(lk: {href: string; external: boolean}, inProjectPage?: boolean): string;

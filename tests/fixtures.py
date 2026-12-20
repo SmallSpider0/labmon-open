@@ -548,11 +548,25 @@ def add_account(name, role, by="测试", **kw):
     return U.add(name, role, by, person=person, **kw)
 
 
+@contextlib.contextmanager
+def page_assets(root):
+    """在隔离目录里修改页面源文件，两种页面缓存都随用例恢复。"""
+    from unittest import mock
+    from labmon import collect
+    for src in collect._asset_sources():
+        dest = root / src.relative_to(collect.HERE)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+    with mock.patch.object(collect, "HERE", root.resolve()), mock.patch.object(collect, "_ASSET_CACHE", None), \
+            mock.patch.object(collect, "_INLINE_CACHE", {}):
+        yield
+
+
 def memory_get(path, token):
     return memory_request(path, token)
 
 
-def memory_request(path, token, *, body=None, etag=None):
+def memory_request(path, token, *, body=None, etag=None, headers=None):
     """内存流走真实 GET / POST 路由与响应头，不监听端口。"""
     import io
     from http.client import HTTPMessage, parse_headers
@@ -566,7 +580,10 @@ def memory_request(path, token, *, body=None, etag=None):
     req.command, req.path, req.request_version = "GET" if body is None else "POST", path, "HTTP/1.1"
     req.headers = HTTPMessage()
     req.headers["Host"] = "localhost"
-    req.headers["Authorization"] = "Bearer " + token
+    if token is not None:
+        req.headers["Authorization"] = "Bearer " + token
+    for key, value in (headers or {}).items():
+        req.headers[key] = value
     if etag:
         req.headers["If-None-Match"] = etag
     req.requestline = f"{req.command} {path} HTTP/1.1"

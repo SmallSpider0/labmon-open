@@ -6960,7 +6960,7 @@ class UiVersionHeader559Test(MediumTest):
         self.assertEqual(v1, C.ui_version())
         # 仅覆盖前端静态资源与页面模板，不含 .py 后端文件
         srcs = C._asset_sources()
-        self.assertTrue(all(p.suffix in (".html", ".js", ".css") for p in srcs))
+        self.assertTrue(all(p.suffix in (".html", ".js", ".css") or (p.suffix == ".json" and p.parent.parent == C.HERE / "locales") for p in srcs))
         self.assertIn(C.HERE / "common.js", srcs)
         self.assertIn(C.HERE / "overview.html", srcs)
         self.assertIn(C.HERE / "page.html", srcs)

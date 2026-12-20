@@ -101,6 +101,7 @@ class ServeRoutesTableSmallTest(SmallTest):
             ("/api/login", S.OPEN, False, False, None, False),
             ("/api/setup", S.OPEN, False, False, None, False),
             ("/api/logout", S.OPEN, False, False, None, False),
+            ("/api/me/lang", U.ACCOUNT, False, False, "self", False),
             ("/api/password", U.ACCOUNT, False, False, "self", False),
             ("/api/tokens/add", U.ACCOUNT, False, False, "self", False),
             ("/api/revoke", U.ACCOUNT, False, False, "self", False),

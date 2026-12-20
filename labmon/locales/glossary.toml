@@ -1,0 +1,26 @@
+# 独立标签按此表翻译。句中按语境调整词形和大小写。
+[terms]
+"算力池" = "GPU Pool"
+"自动抢卡" = "Auto-Grab"
+"续租" = "Renew"
+"临期强续" = "Urgent Renew"
+"借用" = "Borrow"
+"保活" = "Keepalive"
+"独立主机" = "Standalone Host"
+"公共固定机" = "Shared Host"
+"外挂盘" = "External Drive"
+"待办队列" = "Queue"
+"看板" = "Dashboard"
+"设置码" = "Setup code"
+"口令" = "Password"
+"登录名" = "Username"
+
+# 正则表达式，忽略大小写。禁用宣传话术与常见直译。
+[forbidden]
+zh-CN = ['一站式', '赋能', '无缝', '智能助力', '实时预览', '轻松搞定', '全方位助力']
+en = [
+  '\bseamless(?:ly)?\b', '\bone[-\s]?stop\b', '\bempower\w*\b',
+  '\bintelligent(?:ly)?\b', '\breal[-\s]?time\s+preview\b',
+  '\b(?:rob|snatch|grab|steal)(?:s|bed|bing|ing)?\s+(?:(?:a|the)\s+)?(?:gpu\s+)?cards?\b',
+  '\bcomputing power pool\b', '\bkeep alive service\b', '\bplug[- ]?in disk\b',
+]

@@ -151,6 +151,7 @@ from . import wait_hint, waits as WT
 from . import workerctl as W
 from .worker import DOMAIN, queue_stop_path  # pyright: ignore[reportGeneralTypeIssues]  worker 门面按 _EXPORTS 动态导出
 from . import api as A
+from . import i18n
 from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
@@ -2599,9 +2600,14 @@ class Handler(BaseHTTPRequestHandler):
         except ConfigError:
             return {"lan": None, "public": None, "public_exact": False, "has_ca": False}
 
+    def _accept_lang(self) -> str:
+        """读取请求 Accept-Language；兼容直接构造 Handler.__new__ 的单测。"""
+        hdrs = getattr(self, "headers", None)
+        return hdrs.get("Accept-Language", "") if hdrs is not None else ""
+
     def _me(self, who: U.Ident) -> dict:
         """GET /api/me 与页面上的 ME：users.me 加上在跑的代码是哪个提交、何时启动（deploy.RUNNING；部署脚本等它换成新提交，#164）。"""
-        out = U.me(who, self.entry) | {"commit": DP.RUNNING["commit"], "started": DP.RUNNING["started"]}
+        out = U.me(who, self.entry, self._accept_lang()) | {"commit": DP.RUNNING["commit"], "started": DP.RUNNING["started"]}
         if changes := self._client_skill_changes(DP.RUNNING["commit"]):
             out["skill_changes"] = changes
         person, perr = U.person_of(who.name)
@@ -2647,6 +2653,7 @@ class Handler(BaseHTTPRequestHandler):
         except U.Denied:
             pass
         return self._send(200, C.render_page("login.html", {"empty": not U.any_user(), "entry": self.entry, "entry_name": U.ENTRIES[self.entry], "next": nxt,
+                                                            "resolved_lang": i18n.resolve_lang(accept_language=self._accept_lang()),
                                                             "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}))
 
     # ---------- 请求 ----------
@@ -3979,6 +3986,9 @@ class Handler(BaseHTTPRequestHandler):
         U.logout(self.headers)
         self.cookies.append(self._cookie(None))
         return self._json(200, {"msg": "已退出"})
+
+    def _api_me_lang(self, act: str, body: dict, who: U.Ident) -> None:
+        return self._json(200, A.set_me_lang(who, body, self._accept_lang()))
 
     def _api_password(self, act: str, body: dict, who: U.Ident) -> None:
         return self._json(200, {"msg": U.change_pw(who, _str_field(body, "old"), _str_field(body, "new"))})
@@ -5826,7 +5836,8 @@ ROUTES = [
     _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path", handler="_get_project_read"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new", handler="_put_project_config"),     # 推项目配置（#161）：第一次推的人是主人（#167）
-    # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话
+    # 自己的语言、口令、令牌、推送、头像（#167、#458）：只认浏览器会话
+    _R("POST", r"/api/me/lang", U.ACCOUNT, own="self", handler="_api_me_lang"),
     _R("POST", r"/api/password", U.ACCOUNT, own="self", handler="_api_password"),
     _R("POST", r"/api/tokens/add", U.ACCOUNT, own="self", handler="_api_tokens_add"),
     _R("POST", r"/api/revoke", U.ACCOUNT, own="self", handler="_api_revoke"),

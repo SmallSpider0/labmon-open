@@ -3,7 +3,7 @@
 文件：状态根目录下的 users.json（权限 600）。口令只存 PBKDF2 哈希，设置码、会话与令牌只存 SHA-256，原文不落盘、不打印、不进日志：
     {"users": {名字: {"role": "admin"|"user", "pw": "pbkdf2_sha256$轮数$盐$哈希" 或 null（还没设、被重置了）,
                       "setup": {"h": 设置码的 SHA-256, "until": epoch 秒} 或 null, "fails": 连着输错几次, "lock": 锁到何时,
-                      "uid": 账号代次, "t": 建于, "by": 谁建的, "fleet_person": 绑着的组内人员名 或 null（暂不关联；#19 起每个账号都有这个键，people_of）}},
+                      "lang": 语言偏好（缺省 auto）, "uid": 账号代次, "t": 建于, "by": 谁建的, "fleet_person": 绑着的组内人员名 或 null（暂不关联；#19 起每个账号都有这个键，people_of）}},
      "sessions": {SHA-256: {"user", "t", "seen", "until", "entry", "ua"}},
      "tokens":   {SHA-256: {"user", "name", "scopes", "t", "seen", "until"（admin 令牌默认 1 小时，内网显式 never_expire 为 null，其余 null）}}}
 读改写整段互斥（_edit：进程内锁 + 旁边 users.lock 上的 flock；看板服务与命令行 labmon user 会同时改）；读按 inode、修改时刻、大小缓存（_read），
@@ -39,6 +39,7 @@ from typing import Any, Iterable, Mapping, cast
 
 from . import caps as CP
 from . import disk as DK
+from . import i18n
 from . import storage
 from . import lease as LS
 from . import projects as PJ
@@ -422,7 +423,7 @@ def setup(name: str, code: str, pw: str, entry: str, ua: str = "", t: float | No
     def apply(d, k, new):
         u = d["users"][k]
         if (u.get("setup") or {}).get("until", 0) < t:
-            raise Denied(400, "设置码已过期（24 小时有效），请管理员在「人员与账号」里重新生成")
+            raise Denied(400, "设置码已过期（24 小时有效），请管理员在「人员与账号」里重新生成", {"setup_expired": True})
         u.update(pw=new, setup=None)
         _log(f"账号 {k} 用设置码设了口令")
         return _session(d, k, entry, ua, t), k
@@ -909,7 +910,20 @@ def accessible_ssh_hosts(who: Ident, *, hosts: list[dict] | None = None, pool_ma
     return out
 
 
-def me(who: Ident, entry: str) -> dict:
+def set_lang(who: Ident, raw: object) -> str:
+    """仅本人会话可写，锁内复核会话及主节点身份。"""
+    try:
+        pref = i18n.normalize_pref(raw, strict=True)
+    except ValueError as exc:
+        raise Denied(400, str(exc)) from exc
+    with _edit() as d:
+        recheck(who, ACCOUNT)
+        LS.need("修改语言偏好")
+        d["users"][who.name]["lang"] = pref
+    return pref
+
+
+def me(who: Ident, entry: str, accept_language: str = "") -> dict:
     """GET /api/me 与页面上的 ME（看板服务发页面时填进去）：谁、角色、实际作用域、从哪个入口来、能不能做平台操作（ops）与项目的写操作（write）；
     浏览器会话另给自己的会话与令牌（「我的账号」页），并按管理员开关 ssh_setup 下发权限过滤后的活跃实验室 SSH 入口 ssh_hosts（#861、#865）。"""
     d = _read()
@@ -918,7 +932,7 @@ def me(who: Ident, entry: str) -> dict:
     out = {"name": who.name, "role": who.role, "role_name": ROLES[who.role], "scopes": sorted(who.scopes - {ACCOUNT}), "via": who.via,
            "entry": entry, "entry_name": ENTRIES.get(entry, entry), "admin": who.role == "admin",
            "ops": can_ops(who, entry), "write": "project" in who.scopes, "account": ACCOUNT in who.scopes,
-           "avatar_v": u.get("avatar_v"), "ssh_setup": ssh_setup}
+           "avatar_v": u.get("avatar_v"), "ssh_setup": ssh_setup, **i18n.language_fields(u.get("lang"), accept_language)}
     if who.role != "admin":                           # 普通用户：自己的项目与能用的主机（#167；页面上按项目判能不能改，canWrite(pid)）
         acc = access(who)
         out["own"], out["hosts"] = sorted(acc.projects), sorted(acc.allowed)

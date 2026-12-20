@@ -902,7 +902,20 @@ export interface TokenAddResp extends TokenView {
   msg: string;
 }
 
-export interface MeResp {
+export type Language = "zh-CN" | "en";
+
+export interface MeLangReq {
+  /** 账号偏好，auto 跟随浏览器。 */
+  lang: "auto" | Language;
+}
+
+/** POST /api/me/lang 的返回值，也是 GET /api/me 与页面 ME 的一部分。 */
+export interface MeLangResp extends MeLangReq {
+  /** 按偏好与本次请求的 Accept-Language 解析。 */
+  resolved_lang: Language;
+}
+
+export interface MeResp extends MeLangResp {
   name: string;
   role: "admin" | "user";
   role_name: string;

@@ -215,7 +215,7 @@ function render(how) {
   const colab = r.kind === "colab" ? colabPageModel() : null;
   const topChanged = setTop(topbar(r, colab));
   if (sideChanged || topChanged) tipCheck();            // 侧边栏、顶栏实际重画后：悬停着的元素没了就收起提示
-  document.title = (r.kind === "home" ? "调度总览" : (document.querySelector(".bar-top h1")?.textContent || TOP_TITLE)) + " · labmon";
+  document.title = (r.kind === "home" ? t("common.overview_title") : (document.querySelector(".bar-top h1")?.textContent || TOP_TITLE)) + " · labmon";
   setIcon(nm.alN + nm.flN + nm.dkN + (nm.cbN || 0) + D.projects.reduce((k, p) => k + (p.alerts || 0), 0));
   if (r.kind === "p" && !visibleProject(r.id) && !(D.archived || []).some(p => p.id === r.id)) {
     syncFrameActive(null);
@@ -1323,6 +1323,7 @@ async function collectNow(fresh) {
   });
 }
 announceBind(() => { if (setTop(topbar(route()))) tipCheck(); });
+langBind(() => { SIDE_LAST = ""; TAB_LAST = ""; TOP_LAST = ""; LAST = ""; render(false); });
 if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);
 if (LIVE && fops().op?.active) pollOps();

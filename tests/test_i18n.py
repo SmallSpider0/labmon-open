@@ -1,0 +1,174 @@
+"""语言协商、个人偏好与页面资产用离线词典和隔离账号验收。"""
+import gzip
+import json
+import os
+import time
+from unittest import mock
+
+from labmon import collect, deploy, i18n, lease, serve, state, users
+from tests import fixtures
+from tests.sizes import MediumTest, SmallTest
+
+
+class LanguageTest(SmallTest):
+    def test_language_priority(self):
+        for header, expected in [
+            ("en-US,en;q=0.9,zh-CN;q=0.8", "en"),
+            ("fr, en;q=0.4, zh-Hans;q=0.8", "zh-CN"),
+            ("zh;q=0.7, EN-gb ; Q=0.9", "en"),
+            ("en;q=0.8,zh-CN;q=0.8", "en"),
+            ("en;q=0,zh", "zh-CN"),
+            ("en;q=bad,en;q=1.1, *", "zh-CN"),
+            ("fr,english,zh-Hans", "zh-CN"),
+            ("zh-Hans,en", "zh-CN"),
+            ("", "zh-CN"),
+        ]:
+            self.assertEqual(i18n.resolve_lang("auto", header), expected, header)
+        self.assertEqual(i18n.resolve_lang("en", "zh"), "en")
+        self.assertEqual(i18n.resolve_lang("zh-CN", "en"), "zh-CN")
+        self.assertEqual(i18n.normalize_pref(None), "auto")
+        with self.assertRaises(ValueError):
+            i18n.normalize_pref("EN", strict=True)
+
+    def test_environment(self):
+        self.assertEqual(i18n.resolve_lang(env_lang="en_GB.UTF-8"), "en")
+        with mock.patch.dict(os.environ, {"LABMON_LANG": "zh-CN", "LC_ALL": "en_US.UTF-8", "LANG": "zh"}):
+            self.assertEqual(i18n.resolve_lang(), "zh-CN")
+            os.environ["LABMON_LANG"] = ""
+            self.assertEqual(i18n.resolve_lang(), "en")
+            self.assertEqual(i18n.language_fields(None, "")["resolved_lang"], "zh-CN")
+            os.environ["LC_ALL"] = ""
+            self.assertEqual(i18n.resolve_lang(), "zh-CN")
+
+    def test_render_and_cache(self):
+        self.assertEqual(i18n.t("auth.password_short", "en", min=8), "Use at least 8 characters.")
+        self.assertIn("{min}", i18n.t("auth.password_short"))
+        self.assertEqual(i18n.t("common.theme_current", "en", mode=r"\1{mode}"), r"Appearance: \1{mode}")
+        self.assertEqual(i18n.t("auth.unknown"), "auth.unknown")
+        self.assertEqual(i18n.t("unknown"), "unknown")
+        bundle = i18n.frontend_bundle()
+        bundle["en"]["auth"]["username"] = ""
+        self.assertEqual(i18n.t("auth.username", "en"), "Username")
+
+    def test_missing_translation_and_backend_only_domain(self):
+        root = fixtures.mkdtemp(self)
+        state.save_json(root / "zh-CN/api.json", {"test": "你好，{name}"})
+        state.save_json(root / "en/api.json", {"other": "Hi, {name}"})
+        with mock.patch.object(i18n, "LOCALES", root):
+            self.assertEqual(i18n.t("api.test", "en", name="A"), "你好，A")
+            self.assertEqual(i18n.t("api.other", name="B"), "Hi, B")
+            self.assertNotIn("api", i18n.frontend_bundle()["en"])
+
+
+class LanguageAccountTest(MediumTest):
+    def setUp(self):
+        fixtures.isolated(self, primary=True)
+        self.enterContext(mock.patch.object(users, "ITER", 1000))
+        self.enterContext(mock.patch.object(serve, "log"))
+        self.token = fixtures.make_token()
+        code = fixtures.add_account("member", "user")
+        session, _ = users.setup("member", code, "test-password", "lan")
+        self.headers = {"Cookie": f"{users.COOKIE}={session}", "Accept-Language": "en-US"}
+
+    def request(self, body=None, expected=200):
+        path = "/api/me" if body is None else "/api/me/lang"
+        status, headers, raw = fixtures.memory_request(path, None, headers=self.headers, body=body)
+        self.assertEqual(status, expected)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        return json.loads(raw)
+
+    def test_preference_round_trip(self):
+        self.assertNotIn("lang", users._read()["users"]["member"])
+        me = self.request()
+        self.assertEqual((me["lang"], me["resolved_lang"]), ("auto", "en"))
+        for pref, actual in (("zh-CN", "zh-CN"), ("en", "en"), ("auto", "zh-CN")):
+            if pref == "en":
+                self.headers["Accept-Language"] = "zh"
+            fields = self.request({"lang": pref})
+            self.assertEqual(fields, {"lang": pref, "resolved_lang": actual})
+            me = self.request()
+            self.assertEqual({k: me[k] for k in fields}, fields)
+        self.assertNotIn("lang", users._read()["users"]["boss"])
+        self.headers["Accept-Language"] = "en"
+        self.assertEqual(self.request()["resolved_lang"], "en")
+
+    def test_page_cache_tracks_browser_and_account(self):
+        state.save_json(state.state_dir() / "snapshot.json", {"generated": 1, "hosts": [], "projects": []})
+        status, headers, raw = fixtures.memory_request("/", None, headers=self.headers)
+        self.assertEqual(status, 200)
+        self.assertIn(b'"resolved_lang": "en"', raw)
+        self.headers["Accept-Language"] = "zh"
+        status, headers, raw = fixtures.memory_request("/", None, headers=self.headers, etag=headers["ETag"])
+        self.assertEqual(status, 200)
+        self.assertIn(b'"resolved_lang": "zh-CN"', raw)
+        self.request({"lang": "en"})
+        status, headers, raw = fixtures.memory_request("/", None, headers=self.headers, etag=headers["ETag"])
+        self.assertEqual(status, 200)
+        self.assertIn(b'"lang": "en"', raw)
+        self.assertIn(b'"resolved_lang": "en"', raw)
+
+    def test_invalid_and_unauthorized_writes(self):
+        for token, expected in ((None, 401), (self.token, 403)):
+            status, _, _ = fixtures.memory_request("/api/me/lang", token, body={"lang": "en"})
+            self.assertEqual(status, expected)
+        for value in ("", "EN", "en-US", " zh-CN", "fr", None, True, 0, [], {}):
+            self.request({"lang": value}, 400)
+        self.request({}, 400)
+        self.request({"name": "boss", "lang": "en"}, 400)
+        self.assertEqual(self.request()["lang"], "auto")
+
+    def test_standby_and_revocation(self):
+        lease.set_marker(False, "测试备用节点")
+        self.assertTrue(self.request({"lang": "en"}, 409)["standby"])
+        lease.set_marker(True, "测试主节点")
+        with mock.patch.object(lease, "primary", side_effect=[True, False]):
+            self.request({"lang": "en"}, 409)
+        who = users.ident(self.headers)
+        users.logout(self.headers)
+        with self.assertRaises(users.Denied):
+            users.set_lang(who, "en")
+        self.assertNotIn("lang", users._read()["users"]["member"])
+
+    def test_login_language_and_errors(self):
+        status, _, raw = fixtures.memory_request("/login", None, headers={"Accept-Language": "en"})
+        self.assertEqual(status, 200)
+        self.assertIn(b'"resolved_lang": "en"', raw)
+        code = fixtures.add_account("other", "user", t=time.time() - users.SETUP_S - 10)
+        body = {"name": "other", "code": code, "password": "test-password"}
+        status, _, raw = fixtures.memory_request("/api/setup", None, body=body)
+        self.assertEqual(status, 400)
+        self.assertTrue(json.loads(raw)["setup_expired"])
+        with users._edit() as data:
+            data["users"]["other"]["lock"] = time.time() + 90
+        status, _, raw = fixtures.memory_request("/api/login", None, body=body)
+        self.assertEqual(status, 429)
+        self.assertEqual(set(json.loads(raw)), {"error"})
+
+
+class LanguageAssetsTest(MediumTest):
+    def test_bundle_and_version_refresh(self):
+        root = fixtures.isolated(self, primary=True)
+        token = fixtures.make_token()
+        self.enterContext(fixtures.page_assets(root))
+
+        def asset():
+            name, = [n for n in collect.static_assets() if n.startswith("common.")]
+            status, headers, raw = fixtures.memory_request("/assets/" + name, token, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(status, 200)
+            return headers["ETag"], headers["X-Labmon-UI-Version"], gzip.decompress(raw).decode()
+
+        old_tag, old_version, old_script = asset()
+        self.assertIn('"username":"Username"', old_script)
+        pages = ("login.html", "overview.html", "page.html")
+        for tpl in pages:
+            self.assertIn(old_script, collect.render_page(tpl, {}))
+        self.assertTrue(deploy.is_page("labmon/locales/en/auth.json"))
+        path = root / "locales/en/auth.json"
+        words = json.loads(path.read_text(encoding="utf-8"))
+        state.save_json(path, {**words, "username": "Example</script>/*__PY:sample__*/null"})
+        tag, version, script = asset()
+        self.assertNotEqual(tag, old_tag)
+        self.assertNotEqual(version, old_version)
+        self.assertIn(r"Example\u003c/script>/*__PY:sample__*/null", script)
+        for tpl in pages:
+            self.assertIn(script, collect.render_page(tpl, {}))

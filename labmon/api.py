@@ -21,6 +21,7 @@ from . import disk as DK
 from . import util
 from . import ephemeral as EP
 from . import fleet as F
+from . import i18n
 from . import lease as LS
 from . import platform as PF
 from . import pool as P
@@ -62,6 +63,13 @@ if TYPE_CHECKING:
 OVR = {"pause": ("add", "pause"), "resume": ("rm", "pause"), "focus": ("add", "focus"), "unfocus": ("rm", "focus"),
        "drain": ("add", "drain"), "undrain": ("rm", "drain")}
 WORKER_ACTS = ("start", "stop", "status", "add", "rm", "limit", "fit", "clean", "reset-hist")
+
+
+def set_me_lang(who: U.Ident, body: dict, accept_language: str) -> dict[str, str]:
+    """只收语言偏好，目标账号取自请求身份。"""
+    if body.keys() != {"lang"}:
+        raise U.Denied(400, "请只提交 lang 字段")
+    return i18n.language_fields(U.set_lang(who, body["lang"]), accept_language)
 
 
 class Out:
