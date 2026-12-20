@@ -282,9 +282,9 @@ class ClientDistTest(LargeTest):
         wheel = self.root / name
         wheel.write_bytes(data)
         installed = self.root / "installed"
+        expected = {p.relative_to(self.repo).as_posix() for p in (self.package / "locales").rglob("*") if p.is_file()}
         with zipfile.ZipFile(wheel) as archive:
-            self.assertEqual({n for n in archive.namelist() if n.startswith("labmon/locales/")},
-                             {f"labmon/locales/{lang}/{ns}.json" for lang in ("zh-CN", "en") for ns in ("cli", "errors")})
+            self.assertEqual({n for n in archive.namelist() if n.startswith("labmon/locales/")}, expected)
             archive.extractall(installed)
         script = """
 import sys
