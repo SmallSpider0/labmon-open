@@ -1136,9 +1136,10 @@ function squarifyTreemap(items, x, y, w, h, opts = {}) {
   const active = kept.slice();
   if (merged.length) {
     const mb = merged.reduce((a, it) => a + it.b, 0);
+    const mergedCount = merged.reduce((a, x) => a + (Number(x.unloaded_count) || 1), 0);
     active.push({
       node_id: "__more__",
-      name: `其余 ${merged.length} 项`,
+      name: `其余 ${mergedCount} 项`,
       kind: "more",
       b: mb,
       n: merged.every(x => x.n != null) ? merged.reduce((a, x) => a + x.n, 0) : null,
@@ -1149,7 +1150,7 @@ function squarifyTreemap(items, x, y, w, h, opts = {}) {
       t: merged.every(x => x.t != null) ? Math.min(...merged.map(x => x.t)) : null,
       has_children: false,
       is_more: true,
-      merged_count: merged.length,
+      merged_count: mergedCount,
     });
   }
   const area = w * h;
@@ -1298,28 +1299,31 @@ function diskTreeData(K, domId) {
 }
 function diskTreeChildrenOf(K, domId, parentId, td) {
   if (!parentId) return {children: [], total: 0, remaining: 0, loading: false, err: null};
-  const desc = td?.descendants?.[parentId];
-  if (desc && Array.isArray(desc.children)) {
-    return {
-      children: desc.children,
-      total: desc.total != null ? Number(desc.total) : desc.children.length,
-      remaining: desc.remaining_count != null ? Math.max(0, Number(desc.remaining_count)) : 0,
-      loading: false,
-      err: null,
-    };
-  }
   const rec = diskTreeCacheGet(domId, parentId, 1);
-  if (rec?.data && Array.isArray(rec.data.children)) {
+  const livePack = rec?.data && Array.isArray(rec.data.children) ? (() => {
     const ch = rec.data.children;
     const total = rec.data.total != null ? Number(rec.data.total) : ch.length;
     const rem = rec.data.remaining_count != null ? Math.max(0, Number(rec.data.remaining_count)) : Math.max(0, total - ch.length);
     return {children: ch, total, remaining: rem, loading: !!rec.busy, err: rec.err || null};
-  }
+  })() : null;
+  const desc = td?.descendants?.[parentId];
+  const descPack = desc && Array.isArray(desc.children) ? (() => {
+    const total = desc.total != null ? Number(desc.total) : desc.children.length;
+    const rem = desc.remaining_count != null ? Math.max(0, Number(desc.remaining_count)) : Math.max(0, total - desc.children.length);
+    return {children: desc.children, total, remaining: rem, loading: !!rec?.busy, err: rec?.err || null};
+  })() : null;
   const sameDom = !!(K && domId === diskDefaultDomainId(K));
-  if (!LIVE && sameDom && Array.isArray(K?.tree?.children?.[parentId])) {
+  const offlinePack = !LIVE && sameDom && Array.isArray(K?.tree?.children?.[parentId]) ? (() => {
     const ch = K.tree.children[parentId];
     return {children: ch, total: ch.length, remaining: 0, loading: false, err: null};
+  })() : null;
+  if (offlinePack) return offlinePack;
+  if (livePack && descPack) {
+    if (livePack.remaining < descPack.remaining || livePack.children.length >= descPack.children.length) return livePack;
+    return descPack;
   }
+  if (livePack) return livePack;
+  if (descPack) return descPack;
   return {children: [], total: 0, remaining: 0, loading: !!rec?.busy, err: rec?.err || null};
 }
 function diskTreeHasDescendant(nodeId, targetId, K, domId, td, guard = 0) {
@@ -1456,16 +1460,31 @@ function diskTmNestedBoxHtml(r, opts) {
   const szW = szDisp ? textW(szDisp) + 8 : 0;
   const nmMaxPx = Math.max(24, rw - 20 - szW - zoomReserve);
   const truncNm = fit(nm, nmMaxPx);
-  const innerLayout = squarifyTreemap(subItems, rx + pad, ry + hdrH + 2, Math.max(0, rw - pad * 2), Math.max(0, rh - hdrH - pad - 2), {
+  const loadedSubB = subItems.reduce((a, c) => a + (Number(c.b) || 0), 0);
+  const subRem = Math.max(0, Number(subPack?.remaining) || 0);
+  const unloadedSubB = subRem > 0 && Number(r.b) > loadedSubB ? (Number(r.b) - loadedSubB) : 0;
+  const layoutItems = unloadedSubB > 0
+    ? [...subItems, {
+        node_id: "__unloaded__",
+        name: `未加载 ${subRem} 项`,
+        kind: "unscanned",
+        b: unloadedSubB,
+        has_children: false,
+        is_unloaded: true,
+        unloaded_count: subRem,
+      }]
+    : subItems;
+  const innerLayout = squarifyTreemap(layoutItems, rx + pad, ry + hdrH + 2, Math.max(0, rw - pad * 2), Math.max(0, rh - hdrH - pad - 2), {
     maxItems: level === 1 ? 12 : 8,
     minFrac: 0.024,
   });
+  const parentDenom = Math.max(Number(r.b) || 0, innerLayout.total || 0);
   const nextAnc = [...ancestors, r.node_id];
   const innerSvg = innerLayout.rects.map(sub => {
     const subOpts = {
       ...opts,
       level: level + 1,
-      total: innerLayout.total || r.b,
+      total: parentDenom,
       ctxOwner: childOwner,
       ancestors: nextAnc,
       pathPrefix: fullPath,
@@ -1609,7 +1628,7 @@ function diskTreeSubRowsHtml(parentNode, level, ctx) {
       <div class="stg-tr-acts">${drwBtn}</div>
     </div>`;
     return rowHtml + (isOpen ? diskTreeSubRowsHtml(ch, level + 1, {...ctx, ownerName, ancestors: nextAnc}) : "");
-  }).join("") + (pack.remaining > 0 ? `<div class="stg-tr-note sm mut" style="padding-left:${level * 16 + 10}px">还有 ${pack.remaining} 个较小子项</div>` : "");
+  }).join("") + (pack.remaining > 0 ? `<div class="stg-tr-note sm mut" style="padding-left:${level * 16 + 10}px">${LIVE ? `<button type="button" class="lnk sm" data-stg-more="tree" data-dom="${esc(ctx.domId)}" data-nid="${esc(parentNode.node_id)}" ${pack.loading ? "disabled" : ""}>${pack.loading ? "加载中…" : `加载更多（还有 ${pack.remaining} 项）`}</button>` : `还有 ${pack.remaining} 个较小子项`}</div>` : "");
 }
 function diskTreePaneHtml(K, domId, td, opts = {}) {
   const isUser = !!(LIVE && ME && !ME.admin);

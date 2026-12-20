@@ -573,4 +573,67 @@ module.exports = function registerStorageChecks(ctx) {
     has(errHtml, 'data-stg-retry="tree"');
     ok(!errHtml.includes("目录明细"), "节点 404 错误时不得静默回退渲染所属人员全部目录");
   });
+
+  ta("overview", "PR #1477 R1 P2 回归：展开截断节点优先采用独立完整缓存 + 嵌套树图（2/3层）保留未加载占位面积与真实占父比例", async () => {
+    const G = 2 ** 30;
+    const S = clone(OV);
+    const l2Kids = Array.from({length: 40}, (_, i) => ({
+      node_id: `l2_${i}`, name: `exp-${String(i).padStart(2, "0")}`, kind: "directory",
+      b: 10 * G, n: 10, m: NOW - 600, t: NOW - 60, cold: 0, d24: 0, d7: 0, pending: 0,
+      has_children: i === 0, coverage: "complete",
+    }));
+    const l3Kids = Array.from({length: 30}, (_, i) => ({
+      node_id: `l3_${i}`, name: `sub-${String(i).padStart(2, "0")}`, kind: "directory",
+      b: (10 / 30) * G, n: 2, m: NOW - 600, t: NOW - 60, cold: 0, d24: 0, d7: 0, pending: 0,
+      has_children: false, coverage: "complete",
+    }));
+    const ownerId = "p_owner_40";
+    const bigTree = {
+      root: "root_40",
+      nodes: {
+        root_40: {node_id: "root_40", name: "全盘", kind: "root", b: 400 * G, has_children: true},
+        [ownerId]: {node_id: ownerId, name: "OWNER", kind: "person", b: 400 * G, has_children: true},
+        ...Object.fromEntries(l2Kids.map(c => [c.node_id, c])),
+        ...Object.fromEntries(l3Kids.map(c => [c.node_id, c])),
+      },
+      children: {
+        root_40: [{node_id: ownerId, name: "OWNER", kind: "person", b: 400 * G, has_children: true}],
+        [ownerId]: l2Kids,
+        l2_0: l3Kids,
+      },
+    };
+    S.disk.tree = bigTree;
+    const {C, flush} = mkDiskCtx(S, {fetch: mkDiskFetch(S)});
+    page(C, "#/disk");
+    await flush();
+
+    // 1. 截断态（depth=2 仅返回前 20 项，remaining_count=20）：嵌套树图应保留「未加载 20 项」200 GiB 占位块，且子块占比按 400 GiB 计算为 2.5%（绝不虚高为 5.0%）
+    const hTrunc = page(C, "#/disk");
+    clean(hTrunc, "PR #1477 R1 截断态嵌套树图");
+    has(hTrunc, "未加载 20 项", "截断子层应在嵌套树图中渲染未加载占位块保留剩余面积");
+    has(hTrunc, "占比 2.5%", "40×10 GiB 父节点 400 GiB 截断为 20 项后，单个 10 GiB 子块占父比例应为 2.5%");
+    ok(!hTrunc.includes("占比 5.0%"), "截断子层不得丢弃未加载字节导致可见子块占比虚高翻倍为 5.0%");
+
+    // 2. 点击展开 OWNER：触发加载独立缓存拿到完整 40 项，树表与嵌套树图应优先消费独立完整缓存（展示完整 40 项，含 exp-39，且不再残留截断占位）
+    run(C, `diskToggleTreeNode(${JSON.stringify(ownerId)}, "@shared");`);
+    await flush();
+    const hFull = page(C, "#/disk");
+    clean(hFull, "PR #1477 R1 展开后完整缓存");
+    const subRows = hFull.match(/data-tm-row="l2_\d+"/g) || [];
+    ok(subRows.length === 40, `展开后应优先使用独立完整缓存展示全部 40 个子项，实际：${subRows.length}`);
+    has(hFull, "exp-39", "独立完整缓存中的第 40 项 exp-39 应展示在树表中");
+    ok(!hFull.includes("未加载 20 项"), "拿到完整 40 项缓存后嵌套树图不应再显示未加载 20 项占位");
+
+    // 3. 切到 depth=3（第 3 层 l2_0 下有 30 项被 child_limit=20 截断为 20 项）：L3 同样保留未加载 10 项占位与真实占父比例（1/30 ≈ 3.3%，而非 1/20 = 5.0%）
+    const S3 = clone(S);
+    const {C: C3, flush: fl3} = mkDiskCtx(S3, {fetch: mkDiskFetch(S3)});
+    run(C3, `STG_TM_DEPTH = 3; STG_TM_ZOOM = [{node_id: ${JSON.stringify(ownerId)}, name: "OWNER", kind: "person"}];`);
+    page(C3, "#/disk");
+    await fl3();
+    const hL3 = page(C3, "#/disk");
+    clean(hL3, "PR #1477 R1 L3 截断守恒");
+    has(hL3, "未加载 10 项", "L3 截断子层同样应渲染未加载占位块");
+    has(hL3, "占比 3.3%", "L3 子块占父比例应按真实父体积计算（1/30 ≈ 3.3%）");
+    ok(!hL3.includes("占比 5.0%"), "L3 截断子层不得虚高为 5.0%");
+  });
 };
