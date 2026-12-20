@@ -35,6 +35,7 @@ from .config import ConfigError, fleet_server_for_host, fmt_dur, fmt_time, is_sc
 from .records import log_events
 from .service import log
 from .state import load_json, save_json, state_dir
+from .util import now as board_now
 from .worker.pure import card_fit_rank
 from .workerctl import override_each, run_out
 
@@ -223,11 +224,19 @@ def _event(hid: str, msg: str, detail: str | None = None) -> None:
     log_events([{"kind": "renew", "host": hid, "msg": msg, "detail": detail}])
 
 
-def _ovr(action: str, kind: str, hid: str, until: float | None = None, at: float | None = None) -> int:
+def _ovr(action: str, kind: str, hid: str, until: float | None = None, at: float | None = None, *, target: str | None = None) -> int:
     """在主机的 worker 上加或撤临时指令（drain / deadline），返回退出码；worker 的回话（生效中：…）或 ssh 连不上的原因记进服务日志。"""
-    r = override_each(action, kind, None, [hid], until, False, at)[0]
-    log(f"续租 {hid}：指令 {action} {kind} → {r['out'].strip() or ('完成' if r['rc'] == 0 else '退出码 %d' % r['rc'])}")
+    r = override_each(action, kind, target, [hid], until, False, at)[0]
+    label = "抢卡" if target == "grab" else "续租"
+    log(f"{label} {hid}：指令 {action} {kind} → {r['out'].strip() or ('完成' if r['rc'] == 0 else '退出码 %d' % r['rc'])}")
     return r["rc"]
+
+
+def _grab_drain(action: str, hid: str, ovr: Override | None, until: float | None = None) -> bool:
+    """worker 按种类和目标区分指令。抢卡不覆盖续租、维护或手动排空。"""
+    if ovr is None or ovr is _ovr:
+        return _ovr(action, "drain", hid, until, target="grab") == 0
+    return ovr(action, "drain", hid, until) == 0
 
 
 def _release(hid: str, ovr: Override = _ovr) -> int:
@@ -274,7 +283,7 @@ _RESERVATION = ("res", "kept")
 
 
 @_serialized
-def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: Override = _ovr,
+def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: Override | None = None,
                drain_s: float | None = None, t: float | None = None, expected: dict | None = None) -> tuple[bool, dict]:
     """S2 原子先锁 drain（#908 唯一实现）：温和自动续租或硬排空前必须先下发 drain 并确认落盘（rc == 0），
     锁住 worker 不再放行新任务，再由调用方发起续租。返回 (是否落盘成功, 最新 res 条目)。"""
@@ -284,8 +293,16 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: 
     current = state()
     if expected is not None and not _unchanged(hid, expected, current, _CONTAINER + _RESERVATION):
         return False, {}
-    if (current["res"].get(hid) or {}).get("state") == "held":
+    prior = current["res"].get(hid) or {}
+    if prior.get("state") == "held":
         return False, {}
+    if reason == "grab":
+        if prior.get("drain_reason") == "grab":
+            return False, prior  # 旧版无目标的锁尚未结清，避免混用两种指令。
+        # 临时锁随操作释放，进程崩溃时最多保留十分钟。原有预备与本期取消记录都不动。
+        until = round(t if t is not None else board_now()) + 600
+        return _grab_drain("add", hid, ovr, until), prior
+    ovr = ovr or _ovr
     until = lease_end + EXTRA_S if lease_end else None
     rc = ovr("add", "drain", hid, until)
     if rc != 0:
@@ -330,14 +347,25 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: 
 
 
 @_serialized
-def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr: Override = _ovr, drain_s: float | None = None,
+def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr: Override | None = None, drain_s: float | None = None,
                       t: float | None = None, reasons: tuple[str, ...] = ("idle_fast",)) -> bool:
     """未到硬排空时刻（t < end - drain_h）提前排空锁的安全解挂（#908 唯一实现）：
     仅当主机处于 mode == 'drain' 且 drain_reason 命中 reasons（默认仅 'idle_fast'，S4-b 回滚可传 ('grace_stop',)）
-    且非 'held' 时，自动撤掉 drain 回退到 S1 deadline，避免提前数小时锁死空卡。"""
+    且非 'held' 时解除提前排空。续租恢复 S1 截止，抢卡只撤自己添加的临时排空。"""
     cur = state()["res"].get(hid)
+    if "grab" in reasons and (cur or {}).get("drain_reason") != "grab":
+        return _grab_drain("rm", hid, ovr)
+    ovr = ovr or _ovr
     if not isinstance(cur, dict) or cur.get("mode") != "drain" or cur.get("drain_reason") not in reasons or cur.get("state") == "held":
         return False
+    if cur.get("drain_reason") == "grab":
+        # 可删：旧版抢卡写入 res 的临时锁全部结清后移除。已到硬截止时留给续租接管。
+        if cur.get("deadline") and (board_now() if t is None else t) >= cur["deadline"]:
+            return False
+        if ovr("rm", "drain", hid):
+            return False
+        _update(lambda st: st["res"].pop(hid, None))
+        return True
     if ovr("rm", "drain", hid) != 0:
         return False
     margin = float(cur.get("drain_s") or (MARGIN_S if drain_s is None else drain_s))

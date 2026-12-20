@@ -31,9 +31,9 @@ class GrabSourceTest(MediumTest):
 
     def _run(self, state="job"):
         self.now += 60
-        ev = FO.JobEvidence("active", "job-new", {"id": "job-new"}, identity_ok=True)
+        # 模拟上轮核对已经看到替代作业，提交前只读这份本地证据。
+        F.edit_state("boot.json", lambda d: d[self.sid].update(job_id="job-new", clone_job="job-new"))
         with (mock.patch.object(FO, "platform_conf"), mock.patch.object(FO, "login"),
-              mock.patch.object(FO.P, "job_inventory"), mock.patch.object(FO, "_job_evidence", return_value=ev),
               mock.patch.object(FO, "_grab_prepare_plan", side_effect=FO._GrabPoolGone("继续等卡")),
               mock.patch.object(FO, "_Run"), mock.patch.object(FO, "_grab_notify") as notices):
             FO.run_grab(self.cfg, None, self.tid, probe=lambda *a: (state, "train.py"), t=self.now)
@@ -103,7 +103,7 @@ class GrabSourceTest(MediumTest):
             other = dict(self.src, **{key: val})
             with self.subTest(key=key), mock.patch.object(FB, "slots", return_value=[other]):
                 with self.assertRaises(FO._GrabPauseTask):
-                    FO._grab_check_source_and_old_job(mock.Mock(), cli, self.cfg, task, other,
+                    FO._grab_check_source_and_old_job(self.cfg, task, other,
                                                       probe=mock.Mock(), probe_mine=mock.Mock(), now=T0)
                 with self.assertRaises(FO._GrabCleanupFailed):
                     FO._grab_verify_before_retire(mock.Mock(), cli, self.cfg, task, self.src, "dest",
@@ -266,7 +266,7 @@ class GrabSourceTest(MediumTest):
                     picked = FO._grab_pick_from_pools(
                         self.cfg, self.cli, [self.row], st["tasks"], st, now=T0, next_at=T0 + 60,
                         force_s=1800, slot_map={self.sid: src}, hosts_by_id={}, fleet_sts={}, boots=FO.boot(),
-                        busy_ids=set(), human_fn=lambda: None,
+                        busy_ids=set(),
                     )[0]
                 self.assertEqual(picked is not None, expected)
 
@@ -281,7 +281,7 @@ class GrabSourceTest(MediumTest):
         self.assertGreater(FG.load_state()["pool_cool"]["pool-b"], T0 + 180)
         self.row.update(queueNum=0, quantityAvailable=1)
         FO.auto_grab_tick(self.cfg, t=T0 + 180, client=self.cli, start_fn=self.start, pace=0)
-        self.assertEqual((self.cli.pools.call_count, self.cli.specs.call_count), (3, 2))
+        self.assertEqual((self.cli.pools.call_count, self.cli.specs.call_count), (3, 1))
         self.start.assert_called_once()
         self.assertEqual(self.start.call_args.kwargs["target_spec"], "42")
         self.assertNotIn("pool-b", FG.load_state()["pool_cool"])
@@ -361,15 +361,15 @@ class GrabSourceTest(MediumTest):
 
         def change_owner(*a, **kw):
             self.src["holder"] = "other"
-            return P.JobInventory([], True, 1)
+            return True
 
-        with mock.patch.object(P, "job_inventory", side_effect=change_owner):
+        with mock.patch.object(FO.LS, "primary", side_effect=change_owner):
             with self.assertRaises(FO._GrabPauseTask):
                 FO._grab_submit_and_handoff(
-                    mock.Mock(), cli, self.cfg, task, self.src, {"id": "job-old"}, plan,
+                    mock.Mock(), cli, self.cfg, task, self.src, plan,
                     key=self.sid, account=None, wait_s=0, poll=0, ssh_fn=mock.Mock(), forget_fn=mock.Mock(),
                     ssh_poll=0, ssh_wait_s=0, hosts={}, probe=mock.Mock(), start_worker=None, ovr=None,
-                    stop_old_worker=None, now_fn=lambda: T0, mark_sent=mock.Mock(),
+                    now_fn=lambda: T0, mark_sent=mock.Mock(),
                 )
         cli.submit.assert_not_called()
         self.assertFalse(FG.load_state()["tasks"][0]["attempt"]["submit_sent"])

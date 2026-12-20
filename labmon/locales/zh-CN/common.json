@@ -78,5 +78,8 @@
   "no_data": "暂无数据",
   "request_failed": "请求失败（{status}）",
   "network_error": "连不上看板，请稍后重试。",
-  "session_expired": "登录已过期，请重新登录。"
+  "session_expired": "登录已过期，请重新登录。",
+  "grab_tpl_source_job": "命中后读取源机模板",
+  "disk_tmp_cache_review": "待核查",
+  "disk_tmp_cache_review_tip": "独立机 .tmp 缓存不会随续租自动清空。请核查遗留缓存和误放的开源底座模型，公共底座移到 $LABMON_PUBLIC/weights/ 后再清理。"
 }
