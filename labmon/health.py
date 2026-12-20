@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Mapping, TypedDict, cast
 
+from .i18n import notice
 from .config import fmt_dur, fmt_time, parse_time, relaunch_state, worker_on
 from .worker.keepalive import ka_card_stuck
 from .worker.pure import _fin
@@ -303,24 +304,35 @@ def host_down_why(caps: HostCaps, *, lease_expired: bool = False, platform_up: b
     """按主机能力 caps 生成贴合连通方式与平台类型的掉线原因与处置（唯一实现，#690 U8 + S3）。
     overview.health 记入 hs['down'] 与 host_down 事件；项目页 host_down 告警由 collect.host_down_alert 共用同口径。"""
     if lease_expired:
-        return "租期已到，去外平台续租或迁移" if caps.platform_ops == "remind" else "租期已到，需在平台续租"
+        return notice("expired_external") if caps.platform_ops == "remind" else notice("expired")
     if caps.platform_ops == "scm" and platform_up is False:
-        return "平台网页也打不开，多半是平台故障"
+        return notice("platform_down")
     if caps.platform_ops == "scm" and platform_up is True:
-        return "平台正常但这台失联，作业可能已停，去平台核对重开"
+        return notice("platform_up")
     if caps.link == "agent":
-        return "客户端失联超时，查目标机网络和 labmon-agent"
+        return notice("agent_down")
     if caps.link == "push":
-        return "失联超时，实例可能已失联或被回收"
-    return "SSH 连不上，查网络、主机状态或 SSH 限流"
+        return notice("push_down")
+    return notice("ssh_down")
 
 
 def host_down_event_msg(caps: HostCaps, label: str, since: float, why: str) -> str:
     """按主机能力 caps 生成工作台 host_down 事件与通知正文（唯一实现，#690 U8 + S3）。"""
-    at = fmt_time(since, date=False)
-    if caps.link in ("agent", "push"):
-        return f"{label} 掉线：{at} 起，{why}"
-    return f"{label} 掉线：{at} 起连不上，{why}"
+    return down_notice(label, since, why, unreachable=caps.link not in ("agent", "push"))
+
+
+def down_notice(label: str, since: float, why: str, *, unreachable: bool = False) -> str:
+    return notice("unreachable" if unreachable else "down", title="down_title", title_params={"host": label},
+                  at=fmt_time(since, date=False), why=why)
+
+
+def up_notice(label: str, seconds: float) -> str:
+    return notice("up", title="up_title", title_params={"host": label}, minutes=round(seconds / 60))
+
+
+def lease_notice(label: str, end: float, t: float, hint: str) -> str:
+    return notice("lease", title="lease_title", title_params={"host": label},
+                  hours=f"{(end - t) / 3600:.0f}", at=fmt_time(end), hint=notice(hint))
 
 
 def lease_end(started: float | None, days: float | str | None, until: str | float | None = None) -> float | None:

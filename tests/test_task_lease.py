@@ -210,6 +210,9 @@ class TaskLeaseFlowTest(MediumTest):
             self.assertIn("extra", poll()[0])
             self.assertIn("extra", serve.Project(self.pid).push_owner(updated, self.t + 10)[0])
             self.assertEqual(notify.call_count, 3)
+            body = notify.call_args.args[0][0].render("en")
+            self.assertIn("New jobs: 1 (extra)", body)
+            self.assertIn("lease limit", body)
 
     def test_project_view_isolation_and_deferred_delivery(self):
         self.raw["jobs"] = [dict(name=f"run{i}", est_min=12000) for i in range(3)]

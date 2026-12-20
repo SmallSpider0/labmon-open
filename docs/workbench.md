@@ -392,10 +392,11 @@ labmon host maint a reset
 
 ## 系统通知与推送
 
-`service.notify` 是系统通知的唯一出口，只收给用户看的文字：掉线与恢复、worker 异常、租期、预备续租、借用到点、共享盘、平台操作结果及 WSL 宿主机体检提醒。每次调用强制绑定明确推送类别 tag（`push.EVENT_CATS`：`project_alert` / `host_lease` / `session_action` / `fleet_ops` / `service`，入口强校验 `push.require_cat` 禁止漏传或野字符串逃逸静音开关；试推独立登记为不可静音的 `test` 类别）。推送与弹窗经 `push.split_notice` 按首个中文冒号拆分锁屏短标题与正文并对同批重复消息去重；Bark 加密时标题与正文一并加密，外层仅留不含内容的兜底提示。只给实验会话的告警（`to = "agent"` 与全局 `wake`）不进入推送；设 `LABMON_NO_NOTIFY=1`（测试）时不弹框也不推送。
+`service.notify` 是系统通知的唯一出口，只收给用户看的文字：掉线与恢复、worker 异常、租期、预备续租、借用到点、共享盘、平台操作结果及 WSL 宿主机体检提醒。每次调用强制绑定明确推送类别 tag（`push.EVENT_CATS`：`project_alert` / `host_lease` / `session_action` / `fleet_ops` / `service`，入口强校验 `push.require_cat` 禁止漏传或野字符串逃逸静音开关；试推独立登记为不可静音的 `test` 类别）。双语推送分别生成标题和正文。旧消息和弹窗沿用 `push.split_notice` 按首个中文冒号拆分；Bark 加密时标题与正文一并加密，外层仅留不含内容的兜底提示。只给实验会话的告警（`to = "agent"` 与全局 `wake`）不进入推送；设 `LABMON_NO_NOTIFY=1`（测试）时不弹框也不推送。
 
-- **macOS 弹窗**：看板跑在 macOS 上时同步弹窗。
-- **推到手机**：统一在网页「我的账号 → 推送」保存个人配置，落盘在看板服务主机 `~/.config/labmon/notify.d/<账号>.toml`（账号名小写，权限 `600`，不进仓库与冷备；目录可由 `LABMON_NOTIFY_DIR` 覆盖）。管理员通知推给已配通道的管理员（同目标去重），定向通知推给目标账号；每次发送重读文件，修改无需重启服务。
+- **macOS 弹窗**：管理员广播在本机弹一次中文通知。
+- **手机通知语言**。账号选 EN 后，个人共享盘、主机掉线与恢复、临期、常见项目告警、Colab 池提醒和测试推送使用英文。自动和中文均收中文。未翻译的通知保留原文。
+- **推到手机**：统一在网页「我的账号 → 推送」保存个人配置，落盘在看板服务主机 `~/.config/labmon/notify.d/<账号>.toml`（账号名小写，权限 `600`，不进仓库与冷备；目录可由 `LABMON_NOTIFY_DIR` 覆盖）。管理员通知发给已配通道的管理员，定向通知发给目标账号。共用端点时，同批标题和正文相同只发一次，各账号单独记账。
 
   ```toml
   push = "bark"                 # bark（iPhone）或 ntfy（安卓）
@@ -410,7 +411,7 @@ labmon host maint a reset
   ```
 
   - **防 SSRF 边界**：网页与个人配置仅允许渠道官方地址（`https://api.day.app` / `https://ntfy.sh`）或宿主机各管理员 `notify.d/<管理员>.toml` 已声明的同渠道自建地址，禁止 HTTP 3xx 重定向并对远端返回脱敏。
-  - **加密与长度**：Bark 设 `encrypt_key` 后经系统 `openssl` 做 AES-CBC（随机 IV）加密，外层仅保留标题 `labmon` 与“有新通知，手机没解开加密内容，详见看板”。正文超 2400 字节自动截短并注明“…（详见看板）”，确保加密后在苹果推送 4 KB 上限内。
+  - **加密与长度**：Bark 设 `encrypt_key` 后经系统 `openssl` 做 AES-CBC（随机 IV）加密，外层仅保留标题 `labmon` 与“有新通知，手机没解开加密内容，详见看板”。正文超 2400 字节自动截短，按推送语言提示查看看板，确保加密后在苹果推送 4 KB 上限内。
   - **异步发送与审计**：独立线程发送，单条超时 10 秒、失败不重试、不阻塞采集与平台操作；成功、静音跳过与失败均写服务日志并记入「记录 → 推送」审计（保留 30 天，绝不存密钥）。显式指定收件人但未配通道记 `suppressed`（`code="no_push"`），管理员广播自动跳过未配通道者。
 - **试推**：在网页「我的账号 → 推送」点「测试推送」，或在宿主机跑 `labmon notify test [--user 账号] [文字]`（退出码 0 成功、1 未配或失败、3 配置错误）。
 - **未配推送强引导与新手上手清单**：全站共用唯一判定（`isPushConfigured`）与引导条（`pushRecommendBanner`，支持限时暂隐）：

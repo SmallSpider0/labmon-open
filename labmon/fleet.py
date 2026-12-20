@@ -61,6 +61,7 @@ GPU 进程（宿主机 PID 经 /proc/<pid>/sched 对回容器 PID）与其父进
 from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Mapping, Protocol, TypeGuard, TypeVar, cast
 
+from .i18n import notice
 from .worker.osutil import file_lock
 import hashlib
 import math
@@ -75,7 +76,7 @@ from pathlib import Path
 from . import lan as L
 from . import lease as LS
 from .config import GIB, LEGACY_POOL_KEYS, POOL, ConfigError, _read_toml, all_hosts, check_fleet_manage, check_legacy_pool, fmt_time, guest_host, host_defaults, hosts_file, is_pool_id, is_promoted_fleet, is_shared_host, member_manage_state, parse_time, set_fleet_keys  # noqa: F401
-from .health import container_step, lease_due, link_step
+from .health import down_notice, lease_notice, up_notice, container_step, lease_due, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
@@ -1314,16 +1315,16 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
                 boots = load_json(state_file("boot.json"), {})
                 boot_rec = boots.get(s["id"]) if isinstance(boots, dict) else None
                 end = lease_end(st, cfg, boot_rec=boot_rec)
-                why = "租期已到，需在平台续租" if end and t >= end - 3600 else f"连不上（{err}）"
+                why = notice("expired") if end and t >= end - 3600 else notice("connection_error", error=err)
                 st["down"] = why
-                msg = f"{label} 掉线：{fmt_time(st['since'], date=False)} 起，{why}"
+                msg = down_notice(label, st["since"], why)
                 _event("fleet_down", s["id"], msg, t, s["holder"])
                 if not FO.host_fault(s["id"]):
                     out.append(msg)
     else:
         FO.clear_host_fault(s["id"])
         if link_step(cast("LinkState", st), True, t) == "up":
-            msg = f"{label} 恢复连接：离线 {round((t - st['since']) / 60)} 分钟"
+            msg = up_notice(label, t - st["since"])
             _event("fleet_up", s["id"], msg, t, s["holder"])
             if not suppress_up:
                 out.append(msg)
@@ -1936,7 +1937,7 @@ def lease_notices(cfg: dict, sts: dict, t: float, per_user: dict[str, list[str]]
             if per_user is not None:
                 accts = holder_notify_accounts(srv[i])
                 if accts:
-                    hmsg = f"{srv[i]['holder']}（{srv[i]['id']}）租期将到：剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])} 到期），联系管理员续租"
+                    hmsg = lease_notice(f"{srv[i]['holder']}（{srv[i]['id']}）", ends[i][1], t, "contact")
                     for acct in accts:
                         per_user.setdefault(acct, []).append(hmsg)
         out.append(msg)

@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .state import cached_json
 
 SUPPORTED_LANGS = ("zh-CN", "en")
 _BY_PRIMARY = {lang.split("-")[0]: lang for lang in SUPPORTED_LANGS}
-FRONTEND_NAMESPACES = ("common", "auth")
+FRONTEND_NAMESPACES = ("common", "auth", "member", "disk", "colab", "onboard")
 LOCALES = Path(__file__).resolve().parent / "locales"
 PLACEHOLDER = re.compile(r"\{([a-zA-Z_][a-zA-Z_0-9]*)\}")
 _LANGUAGE = re.compile(r"([a-z]+)(?:-[a-z0-9]+)*(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?|\.\d{1,3}))?", re.I)
@@ -51,15 +52,64 @@ def language_fields(raw: object, accept_language: str) -> dict[str, str]:
 
 def t(key: str, lang: str = "zh-CN", **params: object) -> str:
     """仅替换命名参数，缺参数原样保留。缺译文时先试另一语言，再显示键名。"""
+    return _lookup(key, lang, params, key)
+
+
+def _lookup(key: str, lang: str, params: Mapping[str, object], fallback: str) -> str:
     namespace, _, name = key.partition(".")
     if not name or not re.fullmatch(r"[a-z][a-z0-9_]*", namespace):
-        return key
+        return fallback
     for code in sorted(SUPPORTED_LANGS, key=lambda s: s != lang):
         words = cached_json(LOCALES / code / (namespace + ".json"))
         value = words.get(name) if words else None
         if isinstance(value, str) and value:
-            return PLACEHOLDER.sub(lambda m: str(params.get(m[1], m[0])), value)
-    return key
+            def replace(m: re.Match[str]) -> str:
+                arg = params.get(m[1], m[0])
+                return arg.render(code) if isinstance(arg, Notice) else str(arg)
+
+            return PLACEHOLDER.sub(replace, value)
+    return fallback
+
+
+class Notice(str):
+    """快照只保留中文。翻译参数与回执仅随本轮内存对象传递。"""
+    hosts: tuple[str, ...] = ()
+    sent: Callable[[list[str]], None] | None = None
+    only: tuple[str, ...] | None = None
+    key: str
+    fallback_body: str
+    fallback_title: str = "labmon"
+    params: Mapping[str, object]
+    title_key: str
+    title_params: Mapping[str, object]
+
+    def __new__(cls, fallback: str, key: str = "", params: Mapping[str, object] | None = None, *,
+                title_key: str = "", title_params: Mapping[str, object] | None = None):
+        msg = super().__new__(cls, fallback)
+        msg.fallback_body = fallback
+        msg.key, msg.params = key, dict(params or {})
+        msg.title_key, msg.title_params = title_key, dict(title_params or {})
+        return msg
+
+    def render(self, lang: str) -> str:
+        if lang == "zh-CN":
+            return self.fallback_body
+        return _lookup(self.key, lang, self.params, self.fallback_body)
+
+    def title(self, lang: str) -> str:
+        return _lookup(self.title_key, lang, self.title_params, self.fallback_title)
+
+
+def notice(key: str, *, title: str = "", title_params: Mapping[str, object] | None = None,
+           **params: object) -> Notice:
+    """从通知词典构造中文快照与可延迟渲染的标题、正文。"""
+    key = "notify." + key
+    title_key = "notify." + title if title else ""
+    head = _lookup(title_key, "zh-CN", title_params or {}, "") if title else ""
+    text = _lookup(key, "zh-CN", params, "")
+    msg = Notice(f"{head}：{text}" if head else text, key, params, title_key=title_key, title_params=title_params)
+    msg.fallback_body, msg.fallback_title = text, head or "labmon"
+    return msg
 
 
 def frontend_bundle(root: Path | None = None) -> dict[str, dict[str, dict[str, str]]]:

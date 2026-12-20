@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+from ..i18n import notice
 from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import store as DB
@@ -190,7 +191,7 @@ def _rollback_launch_reservation(
                         reason=f"注册临时 Agent 连续失败 {fails} 次（{reason}），自动熔断停卡止损",
                         events=events,
                     )
-                    notify_msg = (owner, f"Colab 池 {pid} 热卡 {sname} 注册临时 Agent 连续失败 {fails} 次，已自动停卡止损：{reason}")
+                    notify_msg = (owner, notice("register", pool=pid, session=sname, count=fails, reason=reason))
                 else:
                     card["state"] = "warm_idle"
                     # 保留原有首次空闲/创建时间，绝不重置 idle_since 导致失败热卡永远躲过空闲释放
@@ -721,12 +722,12 @@ def _advance_supply_alert(pid, grab, status, now):
     count = summary["managed_unconfirmed"]
     alerted = previous.get("alerted", False) and (health.offline_frozen or not health.reconciled)
     if health.offline_frozen and count and not alerted:
-        notices.append(f"Colab 供给端离线，仍有 {count} 张托管卡可能计费。已暂停新派单，请恢复连接并核对任务及结果。")
+        notices.append(notice("offline", count=count))
         alerted = True
     for _, card in slot_items(grab):
-        notice = rescue_notice(card, now=now)
-        if notice:
-            notices.append(notice)
+        rescue = rescue_notice(card, now=now)
+        if rescue:
+            notices.append(rescue)
     cli = status.get("colab_cli")
     supply = {"status": summary["provider_status"], "alerted": alerted,
               "version": status.get("guard_version") or 0}
@@ -757,8 +758,8 @@ def colab_provider_health_tick(*, t: float | None = None) -> dict[str, Any]:
             changed, notices = _advance_supply_alert(pid, grab, agent.provider_status(pid, t=now), now)
             if changed:
                 _save_grab_in_tx(conn, pid, ps, grab, now)
-        for notice in notices:
+        for msg in notices:
             LS.need("通知 Colab 池主")
-            _notify_colab_grab(str(row[1]), notice)
+            _notify_colab_grab(str(row[1]), msg)
             sent += 1
     return {"notices": sent}

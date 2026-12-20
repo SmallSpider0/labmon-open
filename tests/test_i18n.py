@@ -40,6 +40,19 @@ class LanguageTest(SmallTest):
             os.environ["LC_ALL"] = ""
             self.assertEqual(i18n.resolve_lang(), "zh-CN")
 
+    def test_notification_domains_and_account_languages(self):
+        for domains in i18n.frontend_bundle().values():
+            self.assertEqual(set(domains), {"common", "auth", "member", "disk", "colab", "onboard"})
+            self.assertNotIn("notify", domains)
+        data = {"Alice": {"lang": "en", "role": "user"}, "old": {}, "auto": {"lang": "auto"},
+                "bad": {"lang": ["en"]}, "cn": {"lang": "zh-CN"}}
+        names = ["aLiCe", "old", "auto", "bad", "cn", "missing"]
+        with mock.patch.object(users, "_read", return_value={"users": data}) as read, \
+                mock.patch.dict(os.environ, {"LANG": "en_US", "LC_ALL": "en_GB", "LABMON_LANG": "en"}):
+            self.assertEqual(users.notify_langs(names), {"aLiCe": "en", **dict.fromkeys(names[1:], "zh-CN")})
+            read.assert_called_once_with()
+            self.assertEqual(users.account("alice"), {"name": "Alice", "role": "user"})
+
     def test_render_and_cache(self):
         self.assertEqual(i18n.t("auth.password_short", "en", min=8), "Use at least 8 characters.")
         self.assertIn("{min}", i18n.t("auth.password_short"))

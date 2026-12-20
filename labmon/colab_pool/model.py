@@ -1553,6 +1553,7 @@ def _new_host_id_for_session(session_name: str) -> str:
 
 
 def _notify_colab_grab(owner: str, msg: str) -> None:
+    """原样转交池主通知，保留按账号渲染所需的词条和参数。"""
     try:
         from .. import service as SV
         SV.notify([msg], to=[owner], cat="host_lease")

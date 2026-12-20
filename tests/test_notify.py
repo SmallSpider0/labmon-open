@@ -100,6 +100,102 @@ class NotifyBase:
         return th
 
 
+class LocalizedNotifyTest(NotifyBase, MediumTest):
+    def setUp(self):
+        super().setUp()
+        from labmon import health, users
+        self.msg = health.up_notice("gpu1", 240)
+        self.accounts = {"Ann": {"lang": "en"}, "bob": {"lang": "en"}, "old": {}, "auto": {"lang": "auto"}}
+        self.enterContext(mock.patch.object(users, "_read", return_value={"users": self.accounts}))
+        self.one = self.enterContext(mock.patch.object(P, "one"))
+        self.audit = self.enterContext(mock.patch.object(S, "_audit_notify"))
+        for name in self.accounts:
+            self.write('push = "ntfy"\n[ntfy]\ntopic = "shared"\n', user=name)
+
+    def test_endpoint_buckets_and_receipts(self):
+        sent = []
+        th = S.notify([self.msg, self.msg], cat="host_lease", to=["ann", "ANN", "bob", "old", "auto"],
+                      sent=sent.append)
+        th.join(5)
+        self.assertEqual(sent, [["Ann", "bob"], ["old", "auto"]])
+        self.assertEqual([(c.kwargs["title"], c.args[1]) for c in self.one.call_args_list],
+                         [("gpu1 back online", "Offline for 4 min."), ("gpu1 恢复连接", "离线 4 分钟")])
+        self.assertEqual([c.args[0] for c in self.audit.call_args_list], ["Ann", "bob", "old", "auto"])
+        self.assertEqual(self.popups, [])
+
+    def test_missing_keys_and_legacy(self):
+        from labmon import i18n
+        old = "10:30 https://example.org/abc"
+        msgs = [i18n.Notice("原文", "notify.absent"), old, "提醒：旧消息", self.msg]
+        with mock.patch.object(i18n, "cached_json", side_effect=lambda path: {} if path.parent.name == "en" else
+                               {"up": "离线 {minutes} 分钟", "up_title": "{host} 恢复连接"}):
+            S.notify(msgs, cat="host_lease", to=["Ann", "auto"]).join(5)
+        self.assertEqual([c.args[1] for c in self.one.call_args_list], ["原文", old, "旧消息", "离线 4 分钟"])
+        self.assertEqual(self.audit.call_count, 8)
+
+    def test_broadcast_only_force_and_disabled(self):
+        from labmon import users
+        with mock.patch.object(users, "notify_langs", wraps=users.notify_langs) as langs, \
+                mock.patch.object(S, "user_push", wraps=S.user_push) as conf, \
+                mock.patch.object(users, "admins", return_value=["Ann", "bob", "old"]):
+            self.assertIsNone(S.notify([self.msg], cat="host_lease", to=[]))
+            with mock.patch.dict(os.environ, LABMON_NO_NOTIFY="1"):
+                self.assertIsNone(S.notify([self.msg], cat="host_lease", force=True))
+            with mock.patch.object(LS, "primary", return_value=False):
+                self.assertIsNone(S.notify([self.msg], cat="host_lease"))
+                langs.assert_not_called()
+                conf.assert_not_called()
+                S.notify([self.msg], cat="host_lease", only=("", "ANN", "old"), force=True).join(5)
+            langs.assert_called_once()
+            self.assertEqual(self.popups, ["gpu1 恢复连接：离线 4 分钟"])
+            self.assertEqual([c.args[0] for c in self.audit.call_args_list], ["Ann", "old"])
+
+    def test_suppression_failure_and_test_push(self):
+        self.accounts.update(bad={"lang": "en"}, empty={"lang": "en"})
+        self.write("invalid =", user="bad")
+        self.write('push = "ntfy"\nmute = ["host_lease"]\n[ntfy]\ntopic = "shared"\n', user="bob")
+        self.one.side_effect = OSError("offline")
+        sent = []
+        S.notify([self.msg], cat="host_lease", to=["bad", "empty", "bob", "ann"], sent=sent.extend).join(5)
+        self.assertEqual(sent, [])
+        self.assertEqual({c.args[0]: c.kwargs["code"] for c in self.audit.call_args_list},
+                         {"bad": "bad_config", "empty": "no_push", "bob": "muted", "Ann": "send_failed"})
+        for call in self.audit.call_args_list:
+            self.assertEqual(call.kwargs["title"], "gpu1 back online")
+            self.assertEqual(call.kwargs["text"], "Offline for 4 min.")
+        self.one.side_effect = None
+        S.user_push_test("bob")
+        self.assertEqual(self.one.call_args.kwargs["title"], "labmon test")
+        self.assertIn("Push notifications are working", self.audit.call_args.kwargs["text"])
+
+    def test_body_and_explicit_title(self):
+        from labmon import i18n
+        text = "10:30 https://example.org/：" + "长" * P.BODY_MAX
+        n = i18n.notice("project", title="project_title", title_params={"project": "A: B"}, message=text)
+        for lang, suffix in (("en", P.MORE_EN), ("zh-CN", P.MORE)):
+            title, body = S._render([n], lang)[0]
+            self.assertEqual(title, "A: B")
+            self.assertTrue(body.startswith("10:30 https://example.org/："))
+            self.assertTrue(body.endswith(suffix))
+            self.assertLessEqual(P._json_len(body), P.BODY_MAX)
+
+    def test_host_and_project_messages(self):
+        from labmon import caps, collect, health, i18n
+        caps1 = caps.host_caps({"id": "gpu1", "ssh": "user@example.org"})
+        down = health.host_down_event_msg(caps1, "gpu1", 100, health.host_down_why(caps1))
+        low = collect.disk_low_alert(caps1, "gpu1", "gpu1", "/work", "work", 1.2)
+        failed = collect._failure_alert({"id": "job"}, {"host": "gpu1", "id": "q"}, "failed:job", "gpu1", "p")
+        msgs = [down, health.lease_notice("gpu1", 3600, 0, "external"), low["page"],
+                i18n.notice("wait", message=failed["msg"], note=collect.NO_WAIT_NOTE)]
+        rendered = S._render(msgs, "en")
+        self.assertIn("SSH failed", rendered[0][1])
+        self.assertIn("Renew on the external platform", rendered[1][1])
+        self.assertIn("1.2 GiB free", rendered[2][1])
+        self.assertIn("Job job failed", rendered[3][1])
+        self.assertIn("restart labmon wait", rendered[3][1])
+        self.assertEqual(json.loads(json.dumps(msgs)), msgs)
+
+
 class NotifyTest(NotifyBase, MediumTest):
     def test_no_config_only_popup(self):
         # 管理员没配个人推送：只弹窗，不推
@@ -1132,6 +1228,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         # bob 收到未入池的 member_auto 机 s_auto 1 条（overview.health 跳过 in_fleet 租期，不重不漏）
         self.assertEqual(len(per_user["bob"]), 1)
         self.assertIn("s_auto", per_user["bob"][0])
+        self.assertIn("Contact an admin", S._render(per_user["bob"], "en")[0][1])
         self.assertNotIn("boss1", per_user)
 
         self._assert_link_notices(cfg, started, t0)
@@ -1154,6 +1251,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
             if want_user:
                 self.assertEqual(list(u_down), [want_user])
                 self.assertIn(sid, u_down[want_user][0])
+                self.assertIn("Connection failed (timeout)", S._render(u_down[want_user], "en")[0][1])
             else:
                 self.assertEqual(u_down, {})
             # 恢复连接
@@ -1241,6 +1339,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertEqual(m1, [])
         self.assertEqual(list(pu1), ["amy"])
         self.assertIn("提醒线 20 GiB", pu1["amy"][0])
+        self.assertIn("20 GiB alert threshold", S._render(pu1["amy"], "en")[0][1])
 
         # 2. 持续超线下一轮（15 秒后）不重复推送
         pu2: dict[str, list[str]] = {}
@@ -1281,6 +1380,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         self.assertTrue(any("BOSS1 共享盘暴涨：近 24 小时" in m for m in groups.get("fleet_ops") or []))
         self.assertEqual(list((user_groups.get("project_alert") or {}).keys()), ["amy"])
         self.assertIn("AMY 共享盘暴涨：近 24 小时", user_groups["project_alert"]["amy"][0])
+        self.assertIn("in 24 hours", S._render(user_groups["project_alert"]["amy"], "en")[0][1])
         # 端到端推送校验：amy 收到 project_alert（静音后不收）
         threads = []
         orig_notify = S.notify
@@ -1505,6 +1605,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
             pi_nw = SV.Overview([p]).proj_info()[0]
             self.assertEqual((pi_nw["alerts"], pi_nw["alert_msgs"], pi_nw["wait_gone_since"]), (1, [C.NO_WORK_UNATTACHED_PAGE], None))
         self.assertEqual(len(sent), 2)
+        self.assertIn("Experiments finished", S._render(sent[1], "en")[0][1])
 
     def test_wait_deliver_failure_rid_expiry_restart_and_reattach(self):
         """P1-1：响应写出 socket 失败不提交 reported/rid，超 RID_KEEP_S 与服务重启后仍可升级或重挂领走，写出成功才提交。"""

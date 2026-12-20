@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, cast
 
+from ..i18n import notice
 from .. import fleetgrab as FG
 from .. import lease as LS
 from .. import projects as PJ
@@ -1250,7 +1251,7 @@ def _reconcile_start_failure_in_tx(
         report.card["reconcile_reason"] = reason
         report.card.pop("start_op_payload", None)
         report.out["start_uncertain_held"] = True
-        notify_msg = (report.owner, f"Colab 池 {report.pid} 热卡 {report.sname} 启动结果未明（{reset_err or 'start_uncertain'}），已隔离对账防重复执行")
+        notify_msg = (report.owner, notice("start", pool=report.pid, session=report.sname, reason=reset_err or "start_uncertain"))
     return need_flush, notify_msg
 
 
@@ -1259,9 +1260,9 @@ def _reconcile_blocked_reset(report: _LeaseReport, stage: str, reset_err: str, d
     notify_msg = None
     changed = False
     if stage == "sync_failed":
-        notice = rescue_notice(report.card, now=report.now)
-        if notice:
-            notify_msg = (report.owner, notice)
+        rescue = rescue_notice(report.card, now=report.now)
+        if rescue:
+            notify_msg = (report.owner, rescue)
             changed = True
         report.out["sync_failed_held"] = True
     elif report.card.get("state") != "releasing":

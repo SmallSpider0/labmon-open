@@ -262,6 +262,17 @@ def account(name: str | None) -> dict | None:
     return {"name": k, "role": users[k].get("role")} if k else None
 
 
+def notify_langs(names: Iterable[str]) -> dict[str, str]:
+    """后台没有浏览器语言。仅显式选择英文的账号接收英文推送。"""
+    users = _read()["users"]
+    result = {}
+    for name in names:
+        key = _key(users, name)
+        pref = i18n.normalize_pref(users[key].get("lang") if key else None)
+        result[name] = "en" if pref == "en" else "zh-CN"
+    return result
+
+
 def account_uid(name: str) -> str:
     """仅在管理员确认目录时为旧账号补代次。调用方持有 HOSTS_LOCK，直到绑定写回。"""
     users = _read()["users"]
