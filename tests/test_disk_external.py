@@ -297,6 +297,7 @@ class ExternalDiskTest(MediumTest):
         code = self._write(self.root / "projects/orbit/train", 4096)
         cache = self._write(self.root / ".tmp/cache/orbit/model", 32768)
         scratch = self._write(self.root / ".tmp/jobs/orbit/log", 16384)
+        os.utime(self.root / ".tmp/jobs/orbit/log", (2, 2))
         hidden = self._write(self.root / ".tmp/cache/other/part", 8192)
         rest = self._write(self.root / "archive/file", 4096)
         work, loc = self._summary()
@@ -309,7 +310,7 @@ class ExternalDiskTest(MediumTest):
         view = disk.local_view(src, host, cfg, {"orbit"})
         self.assertNotIn("projects/other", str(view))
         project = view["owners"][1]["units"][0]
-        self.assertEqual(project["top"][:2], [[".tmp 缓存", cache, 1], [".tmp 临时", scratch, 1]])
+        self.assertEqual(project["top"][:2], [[".tmp 缓存", cache, 1], [".tmp 临时", scratch, 2]])
         tree = disk.storage_tree(view, NOW)
         self.assertEqual(tree["nodes"][tree["root"]]["b"], local + code + cache + scratch)
         self.assertNotIn("other", [n["name"] for n in tree["nodes"].values()])

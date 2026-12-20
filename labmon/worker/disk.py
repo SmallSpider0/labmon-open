@@ -255,16 +255,17 @@ def _entries(directory, flags):
         flags["partial"] = True
 
 
-def scan_unit(path, now, pace, prune=None, since=None, *, root=None, previous=None, run_links=None):
+def scan_unit(path, now, pace, prune=None, since=None, *, root=None, previous=None, run_links=None, expire_before=None):
     """扫一个单位：占用（按块，单位内硬链接只算一次，与 du 一致；Windows 无 st_blocks 时回退 st_size）、文件数、最新修改、按修改时间分龄的占用、
     直接子项里最大的 10 个 [名字, 占用, 最新修改]。<目录>/. 只看本层的文件。
+    expire_before（过期清理）：遇到近期修改或跨盘的子项即停止，返回 partial，禁止删除。
     prune、since（容器根盘，LocalDisk 给）：ctime 早于 prune 的目录不进（同 scan_units）、不跨文件系统；只数 ctime 不早于 since 的文件
     （开机以来的新写入；借来的主机上 since 是借来的时刻，prune 仍是开机时刻：只按借来时刻剪会漏掉旧目录里新建的文件），
     目录本身的块不算，“最新修改”取 ctime（写进这个容器的时刻）。"""
-    return _scan_unit(path, now, pace, prune, since, root=root, previous=previous, run_links=run_links)
+    return _scan_unit(path, now, pace, prune, since, root=root, previous=previous, run_links=run_links, expire_before=expire_before)
 
 
-def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_links=None, external_tree=False, deadline=None, user_entries=None):
+def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_links=None, external_tree=False, deadline=None, user_entries=None, expire_before=None):
     p_norm = _P.norm_path(path) if not str(path).endswith("/.") else (str(path)[:-2].replace("\\", "/") + "/.")
     flat = p_norm.endswith("/.")
     b = n = 0
@@ -280,8 +281,10 @@ def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_l
     else:
         first = p_norm
     if _OS.is_reparse_point(first):
+        if expire_before is not None:
+            return {"partial": True}
         return {"b": 0, "n": 0, "m": None, "age": age, "top": []}
-    dev = os.stat(first).st_dev if prune is not None else None
+    dev = os.stat(first).st_dev if prune is not None or expire_before is not None else None
     entries = []
     parent, _, name = first.rpartition("/")
     # 拆分后的项目内部也可能有 datasets/.，只在工作根的公共目录解析链接。
@@ -314,6 +317,8 @@ def _scan_unit(path, now, pace, prune, since, *, root=None, previous=None, run_l
             except OSError:
                 flags["partial"] = True
                 continue
+            if expire_before is not None and (st.st_mtime >= expire_before or st.st_dev != dev):
+                return {"partial": True}
             # 外链树内跳过全部次级链接和重解析点，防止回环。
             isdir = stat.S_ISDIR(st.st_mode)
             if (user_entries is not None or public_flat or external_tree or isdir) and _OS.is_reparse_point(e.path, st):
@@ -439,7 +444,7 @@ class Disk:
 
     def hint(self, d):
         """有任务在 d 下跑完：d 里的单位尽快重扫（仍守 SCAN_COST）。"""
-        for u, r in ((self.ix or {}).get("units") or {}).items():
+        for u, r in list(((self.ix or {}).get("units") or {}).items()):
             if _P.path_under(u, d):
                 r["due"] = min(r.get("due", 0), r.get("t", 0) + SCAN_COST * r.get("s", 0))
 
@@ -889,10 +894,12 @@ class WorkDisk(Disk):
                 common["tmp"] += b
                 rel_l = _P.path_parts(un_u[len(l_pref):] if len(un_u) > len(l_pref) else "")
                 if len(rel_l) >= 2 and rel_l[0] in ("cache", "jobs") and rel_l[1] != ".":
-                    ent = local.setdefault(rel_l[1], {"cache": 0, "scratch": 0, "m": None})
+                    ent = local.setdefault(rel_l[1], {"cache": 0, "scratch": 0})
                     ent["cache" if rel_l[0] == "cache" else "scratch"] += b
-                    if m and (not ent["m"] or m > ent["m"]):
-                        ent["m"] = m
+                    if m:
+                        ent["m"] = max(ent.get("m", 0), m)
+                        if rel_l[0] == "cache":
+                            ent["cache_m"] = max(ent.get("cache_m", 0), m)
                 continue
             rel = un_u[len(b_pref):] if _P.path_under(un_u, base) and len(un_u) > len(b_pref) else un_u
             parts = _P.path_parts(rel)
@@ -949,5 +956,4 @@ class WorkDisk(Disk):
                 mounts.setdefault(devs[i] if devs else mount["path"], mount)
         if mounts:
             work["ext_mounts"] = list(mounts.values())[:8]
-        loc_out = {pid: {"cache": v["cache"], "scratch": v["scratch"], **({"m": v["m"]} if v.get("m") else {})} for pid, v in local.items()}
-        return work, loc_out
+        return work, local

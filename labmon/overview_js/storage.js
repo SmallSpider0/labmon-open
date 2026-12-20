@@ -102,8 +102,12 @@ function diskTreeNodeCompare(a, b) {
   if (bExtB !== aExtB) return bExtB - aExtB;
   return String(a?.name || "").localeCompare(String(b?.name || ""));
 }
-function diskNodeRoleTag(node, isExt = false) {
+function diskNodeRoleTag(node, isExt = false, localProject = false) {
   if (isExt) return "";
+  if (localProject && node?.kind === "directory" && node.name === ".tmp 缓存" && node.b > 0 &&
+      (node.b >= 20 * 1024 ** 3 || (node.m > 0 && (D.generated || Date.now() / 1000) - node.m > 14 * 86400))) {
+    return diskExtBadge("独立机 .tmp 缓存不会随续租自动清空。请核查遗留缓存和误放的开源底座模型，公共底座移到 $LABMON_PUBLIC/weights/ 后再清理。", "待核查");
+  }
   if (node?.kind === "project") return `<span class="badge b-mute tag-sm nw">项目</span>`;
   return "";
 }
@@ -1720,7 +1724,7 @@ function diskTreeSubRowsHtml(parentNode, level, ctx) {
       ? `<span class="mut" ${tip("外挂盘单独计量，不占本盘比例")}>—</span>`
       : diskTreeMetricHtml(ch, null, ctx.sortCol, null);
     const nmText = ch.kind === "category" ? (STG_PUB_CAT_LABELS[ch.name] || ch.name) : ch.name;
-    const extTag = isExt ? diskExtBadge(diskNodeExtTip(ch, isPubExt)) : diskNodeRoleTag(ch, false);
+    const extTag = isExt ? diskExtBadge(diskNodeExtTip(ch, isPubExt)) : diskNodeRoleTag(ch, false, ctx.isLocal && parentNode.kind === "project");
     const szHtml = isExt
       ? diskExtSizeCellHtml(ch, isPubExt)
       : `<span class="num nw">${ch.b == null ? "待扫描" : esc(driveFmtBytes(ch.b))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span>`;
@@ -1804,7 +1808,7 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
     const personExt = !isExt ? diskPersonExtBadgeHtml(node) : "";
     const tags = [
       extBadge,
-      diskNodeRoleTag(node, isExt),
+      diskNodeRoleTag(node, isExt, isLocal && STG_TM_ZOOM[STG_TM_ZOOM.length - 1]?.kind === "project"),
       owner?.public && nm !== "公共资源" ? `<span class="badge b-pub nw">公共资源</span>` : "",
       owner && !owner.public && !owner.person ? `<span class="sm mut nw">目录</span>` : "",
       owner?.over ? `<span class="badge b-bad tag-sm" ${tip(`超过提醒线 ${owner.limit} GiB`)}>超线</span>` : "",
@@ -1834,7 +1838,7 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
       ${subMeta}
     </div>`;
     const subRows = isOpen
-      ? diskTreeSubRowsHtml(node, 2, {K, domId, td, mode: opts.mode, sortCol, ownerName: opts.ctxOwner || "", ancestors: [], readOnly: isUser})
+      ? diskTreeSubRowsHtml(node, 2, {K, domId, td, isLocal, mode: opts.mode, sortCol, ownerName: opts.ctxOwner || "", ancestors: [], readOnly: isUser})
       : "";
     return mainRow + subRows;
   }).join("");

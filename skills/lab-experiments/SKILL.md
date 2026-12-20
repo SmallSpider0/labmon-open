@@ -67,7 +67,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 
 **误建过细项目。** 等在跑任务结束、清完待跑任务后，用 `labmon project archive <id>` 收起误建项目。需清除看板记录时，请管理员在「已归档」点「永久删除」。
 
-**已接入老项目体检**：清掉历史残留的 `[[queues]]`/过期检查/旧 **GPU 空载保活**段/已归还 `[[hosts]]`、项目文档里的旧直跑轮询说法及指向容器本地盘的旧 `.venv`；确认缓存走 `$LABMON_CACHE`、截止为北京时间、任务打真实 `PROGRESS k/N`，再用 `labmon check` 核验。
+**已接入老项目体检**：清掉历史残留的 `[[queues]]`/过期检查/旧 **GPU 空载保活**段/已归还 `[[hosts]]`、项目文档里的旧直跑轮询说法及指向容器本地盘的旧 `.venv`；确认可重算缓存走 `$LABMON_CACHE`、开源底座权重走 `$LABMON_PUBLIC/weights/`、截止为北京时间、任务打真实 `PROGRESS k/N`，再用 `labmon check` 核验。
 
 ## 一套统一实验流程
 
@@ -77,7 +77,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 2. **写清单与脚本**（详见 [lists.md](lists.md)）：
    - 先查 `labmon host list --json` 的 `project_root`（本人项目父目录）和 `public_root`（公共资源根）。任务用只读变量 `$LABMON_PROJ` 访问项目，公共资源用 `$LABMON_PUBLIC`。仅需跨机共享时检查 `$LABMON_SHARED` 和目标机挂载。独立机和托管 Colab 池的 `$LABMON_SHARED` 默认空，手工 Agent 只认经核验的 `--drive-root`。不要硬编码绝对路径。
    - **共享清单跨容器盘守卫**：投给 `pool[:<id>]`/`domain` 时，凡依赖本地盘文件或 `$LABMON_CACHE` 必写 `needs=<本地><主副本>` 或命令开头 `[ -f 路径 ] || 重新生成`；强绑单机独有本地文件则挂单机清单。
-   - **防共享盘 IO 抖动与防撑爆**：开源预训练底座模型与公共数据集优先复用公共 `weights/`/`datasets/`（禁默认重复下进个人项目目录）；高频随机读写、数据预热及大中间权重（单次 > 5–10 GiB 或批量 sweep 预计 > 30 GiB 的训完即评 checkpoint）落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），开跑批量 sweep 前估算总落盘不超过共享盘剩余 15%，最终指标与极少数代表性权重落共享盘；收到 `disk:`/`disk_person:`/`bigwrite:` 告警按 [alerts.md](alerts.md) 立即止损处置，严禁无视继续写满。
+   - **防共享盘 IO 抖动与防撑爆**：开源预训练底座模型先查 `$LABMON_PUBLIC/weights/`，缺失按[文件放哪](lists.md#文件放哪)补入，禁止用 `HF_HOME` 或 `TORCH_HOME` 在 `$LABMON_CACHE` 囤放底座。公共数据集优先复用 `datasets/`；高频随机读写、数据预热及大中间权重（单次 > 5–10 GiB 或批量 sweep 预计 > 30 GiB 的训完即评 checkpoint）落容器本地盘（`$LABMON_SCRATCH`/`$LABMON_CACHE` + `needs=`），开跑批量 sweep 前估算总落盘不超过共享盘剩余 15%，最终指标与极少数代表性权重落共享盘；收到 `disk:`/`disk_person:`/`bigwrite:` 告警按 [alerts.md](alerts.md) 立即止损处置，严禁无视继续写满。
    - **并发与依赖**：单条多卡任务（`gpus=N`）只在同一台物理机运行，不跨机拼卡。同共享盘多机默认投 `pool[:<id>]` 或 `domain` 自动认领，扩并发先 `labmon worker fit … --list` 再 `labmon queue par`（不拆清单）；前后关系写 `after=`/`afterany=`（所有 worker 主机均支持跨机依赖，主动上报临时实例可作上游），多机 DDP 写 `gang=组名:人数`；前训练后 CPU 汇总不必为腾显存拆行。
 3. **建队列与开跑**：代码打包 tar 同步后，走 `labmon queue new / add / rm / par / retry`（[lists.md「命令」](lists.md#命令)；`queue move` 与 `worker add` 见 [lists.md「进阶与附录」](lists.md#进阶与附录)）。
 4. **挂 `labmon wait` 盯与处理告警**：按 [sessions.md](sessions.md) 后台挂 `labmon wait -c monitor.toml [--job <名>]`。退 1 时**先重挂 wait 再按 [alerts.md](alerts.md) 当次闭环**；退 0/4 结束；退 5 自主 `labmon update`（源码安装退 3 在源码仓 git 更新）。

@@ -332,6 +332,71 @@ class DiskGateWorkDiskCleanTest(MediumTest):
         self.assertIn("本地盘空间不足", got_n[0])
         self.assertFalse(dst_f.exists())
 
+    def test_expire_only_idle_standalone_jobs(self):
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        local = d / ".tmp"
+        m = worker_module(d, LABMON_LOCAL=str(local), LABMON_DATA_ROOT=str(d))
+        w = m.Worker("node", standalone=True)
+        Path(w.p.dir).mkdir(parents=True, exist_ok=True)
+        jobs = local / "jobs/demo"
+        now = time.time()
+        old = now - 8 * 86400
+        cache = local / "cache/demo"
+        for path in [cache] + [jobs / key for key in ("expired", "new", "live", "running", "updated", "recent")]:
+            path.mkdir(parents=True)
+            (path / "part").write_bytes(b"x")
+            if path.name != "updated":
+                os.utime(path / "part", (old, old))
+            if path.name != "new":
+                os.utime(path, (old, old))
+        os.utime(jobs / "recent", (now - 6 * 86400,) * 2)
+        (jobs / "link").symlink_to(cache, target_is_directory=True)
+        Path(w.p.active_scratch).write_text(json.dumps({"demo/live": os.getpid()}))
+        w.running["q"] = {"project": "demo", "name": "running"}
+        with mock.patch.object(w.wdisk, "hint") as hint:
+            w.expire_scratch(now)
+            w.scratch_thread.join(5)
+            self.assertFalse(w.scratch_thread.is_alive())
+            self.assertFalse((jobs / "expired").exists())
+            self.assertEqual({p.name for p in jobs.iterdir()}, {"new", "live", "running", "updated", "recent", "link"})
+            self.assertTrue((cache / "part").exists())
+            self.assertIn("demo/expired", Path(w.p.log).read_text())
+            hint.assert_called_once_with(str(jobs.resolve()))
+            first = w.scratch_thread
+            w.expire_scratch(now + 300)
+            self.assertIs(w.scratch_thread, first)
+
+    def test_expiry_rechecks_launch_and_skips_temporary_hosts(self):
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        local = d / ".tmp"
+        m = worker_module(d, LABMON_LOCAL=str(local), LABMON_DATA_ROOT=str(d))
+        w = m.Worker("node", standalone=False)
+        Path(w.p.dir).mkdir(parents=True, exist_ok=True)
+        job = local / "jobs/demo/race"
+        job.mkdir(parents=True)
+        os.utime(job, (1, 1))
+        now = time.time()
+        w.expire_scratch(now)
+        self.assertIsNone(w.scratch_thread)
+        w.standalone = True
+        w.wdisk = m.WorkDisk("node", str(d))
+        with mock.patch.dict(os.environ, {"LABMON_INSTANCE_ID": "temporary"}):
+            w.expire_scratch(now)
+            self.assertIsNone(w.scratch_thread)
+        scan = m.disk.scan_unit
+
+        def launch(*args, **kwargs):
+            result = scan(*args, **kwargs)
+            Path(w.p.active_scratch).write_text(json.dumps({"demo/race": os.getpid()}))
+            return result
+
+        with mock.patch.object(m.disk, "scan_unit", side_effect=launch) as check:
+            w.expire_scratch(now)
+            w.scratch_thread.join(5)
+            check.assert_called_once()
+            self.assertFalse(w.scratch_thread.is_alive())
+            self.assertTrue(job.is_dir())
+
     def test_workdisk_no_symlink_escape_and_reclaimable_and_clean_local(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

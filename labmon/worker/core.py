@@ -24,6 +24,7 @@ from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
 from . import forecast as _FC
+from . import cli as _CLI
 
 
 WIN_MAINT_CAP = _C.WIN_MAINT_ROOT + "/outbox/capability.json"
@@ -86,6 +87,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.p = _C.Paths(host)
         self.disk = _D.Disk(shared, host) if (shared and not self.standalone) else None   # 共享盘用量（只有拿着租约的那台在扫）
         self.ldisk = _D.LocalDisk(host)          # 容器根盘开机以来的新写入与 labmon 目录的用量（每台扫自己的，#149）
+        self.scratch_due, self.scratch_thread = 0, None
         self.wdisk = _D.WorkDisk(host) if self.standalone else None   # 独立主机隔离工作盘（仅扫 <data_root>，不扫根盘 /，#114）
         self.disk_gate = {"on": False, "why": None, "free_gb": None, "stop_gb": None, "quota_gb": None, "work_gb": None}
         self.running = {}     # 请求 key（run_key：串行清单是队列 key、并行清单是 队列 key|任务名；单元是 slot:<id>）→ 运行中的任务或单元
@@ -3050,6 +3052,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.stagers = {k: v for k, v in self.stagers.items() if v["th"].is_alive() or k in live}
         self.defer = {k: v for k, v in self.defer.items() if k in ("scan", "lscan") or k in live}
 
+    def expire_scratch(self, now):
+        """独立机每小时在后台查一次，沿用手动清理的锁和原子移出。"""
+        if not self.local_home() or os.environ.get("LABMON_INSTANCE_ID") or now < self.scratch_due or (self.scratch_thread and self.scratch_thread.is_alive()):
+            return
+        self.scratch_due = now + 3600
+        self.scratch_thread = threading.Thread(target=self.disk_do, args=(
+            "过期单格", lambda: _CLI.clean_local(self.p, scratch=True, yes=True, worker=self)), daemon=True)
+        self.scratch_thread.start()
+
     def scan_local(self, queues, now):
         """每 LOCAL_EVERY 秒扫一次待跑任务的本地依赖（续租前看会不会丢）；本地盘（LocalDisk）与拿着租约时的共享盘（Disk）各走一步。
         本地盘的扫法：根盘测得准（info.rootfs 的 ok）且知道开机时刻时扫整个根盘、只进开机以后动过的目录；借来的主机上只数借来以后的
@@ -3067,6 +3078,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             def work():
                 if self.wdisk is None:
                     self.wdisk = _D.WorkDisk(self.host)
+                self.expire_scratch(now)
                 self.wdisk.want(pmap)
                 self.wdisk.step(now, self.io_yield)
                 self.disk_ends(now)
