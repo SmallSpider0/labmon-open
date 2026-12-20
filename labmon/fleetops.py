@@ -763,7 +763,7 @@ def platform_conf(cfg: dict) -> tuple[str, str]:
 
 def _classify_relogin_error(exc: Exception) -> tuple[bool, str]:
     """自动续登失败原因二分（唯一实现，#934）：返回 (is_transient, kind)。
-    - A 类确定性错误（False）：AuthError、明确业务/账号拒绝 Refused（非验证码过期/空值）、HTTP 4xx 与其余未知 PlatformError → 立即永久硬熔断；
+    - A 类确定性错误（False）：AuthError、明确业务/账号拒绝 Refused（非验证码过期/空值）、除限流外的 HTTP 4xx 与其余未知 PlatformError → 立即永久硬熔断；
     - B 类瞬态故障（True）：TransientError、非 HTTPError 的 OSError/TimeoutError/URLError、HTTP 5xx 与明确验证码过期/失效/空值 → 长间隔有限次退避自愈。"""
     if isinstance(exc, P.AuthError):
         return False, "auth_error"
@@ -775,6 +775,8 @@ def _classify_relogin_error(exc: Exception) -> tuple[bool, str]:
     if isinstance(exc, P.TransientError):
         return True, "transient"
     if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 429:
+            return True, "transient"
         if 500 <= int(getattr(exc, "code", 0) or 0) <= 599:
             return True, "http_5xx"
         return False, "error"
@@ -812,7 +814,7 @@ def _trip_relogin(why: str, *, kind: str = "error", t: float | None = None, who:
 
 
 def _record_relogin_backoff(why: str, *, t: float | None = None, who: str | None = None,
-                            expect_gen: int | None = None, advance: bool = True) -> dict | None:
+                            expect_gen: int | None = None, advance: bool = True, retry_after: int = 0) -> dict | None:
     """记录 B 类瞬态平台/网络故障退避状态（1h → 2h → 4h，最多自动重试 3 次，总跨度 7 小时；#934）。
     - advance=True（后台自动续登触发）：递增 attempts；超过 3 次自动重试（第 4 次失败）升级为永久硬熔断 tripped（kind='backoff_exhausted'）；
     - advance=False（手动重连或操作按需触发）：进入或保留退避态但不额外消耗自动重试配额；
@@ -856,6 +858,7 @@ def _record_relogin_backoff(why: str, *, t: float | None = None, who: str | None
         next_at = now + delay_s
         if not advance and prev_n > 0 and prev.get("next_retry_at") and float(prev["next_retry_at"]) > now:
             next_at = round(float(prev["next_retry_at"]))
+        next_at = max(next_at, now + retry_after)
         bo = {"attempts": new_n, "next_retry_at": next_at, "last_error": why, "at": now}
         rl.update(tripped=False, manual_logout=False, backoff=bo)
         for k in ("tripped_at", "tripped_why", "tripped_kind", "cooldown_until", "cooldown_why"):
@@ -932,9 +935,9 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password: Call
             if is_trans:
                 auto_en = bool(cfg.get("auto_relogin", True))
                 if trigger == "auto":
-                    _record_relogin_backoff(str(x), t=now, who=account, expect_gen=gen0, advance=True)
+                    _record_relogin_backoff(str(x), t=now, who=account, expect_gen=gen0, retry_after=P.retry_after(x), advance=True)
                 elif auto_en and not cur_sess_ok and sess_chk["relogin_state"] not in ("tripped", "manual_logout", "cooldown"):
-                    _record_relogin_backoff(str(x), t=now, who=account, expect_gen=gen0, advance=False)
+                    _record_relogin_backoff(str(x), t=now, who=account, expect_gen=gen0, retry_after=P.retry_after(x), advance=False)
             else:
                 _trip_relogin(str(x), kind=err_kind, t=now, who=account, expect_gen=gen0)
             raise
@@ -2675,29 +2678,33 @@ def _mark_op_done_host(sid: str, at: float) -> None:
     F.edit_state("op.json", upd)
 
 
-def _probe(sid: str, *, suppress_up: bool = False) -> tuple[str | None, str]:
+def _probe(sid: str, *, suppress_up: bool = False, grab: bool = False) -> tuple[str | None, str]:
     """现在探一次这一台（与看板共用状态与锁），返回 (状态, 在跑什么)；连不上算 down。
     suppress_up=True 供续租/自动拉起/重开善后探测使用：仅抑制当前主机的「恢复连接」推送（仍记 fleet_up 事件并清 down 状态），
     其余主机的租期提醒与保活守护异常均照常经 notify_tick 分发（#808）。"""
     groups: dict[str, list[str]] = {}
     per_user: dict[str, list[str]] = {}
+    started = board_now()
     F.tick(force=sid, busy=busy(), groups=groups, per_user=per_user, suppress_up=suppress_up)
     F.notify_tick(groups, per_user)
     st = F._load_state().get(sid) or {}
     if st.get("fails"):
         return "down", st.get("error") or "连不上"
     smp = st.get("sample") or {}
+    if grab and ((st.get("last") or 0) < started or smp.get("gpu_procs_ok") is not True
+                 or not smp.get("gpus") or any(g.get("unacct_busy") for g in smp["gpus"])):
+        return None, "未取得有效的 GPU 探测结果"
     return smp.get("state"), F._brief_work(smp) if smp.get("work") else ""
 
 
-def _probe_mine(hid: str, *, borrowed: bool = False) -> tuple[str | None, str]:
+def _probe_mine(hid: str, *, borrowed: bool = False, grab: bool = False) -> tuple[str | None, str]:
     """自用主机与借用中组内服务器此刻的状态：取看板最近一次采集（worker 的任务与 GPU 进程归属），不另外 ssh。
     快照里没有这台、或 worker 没状态：状态 None（没探到，与组内服务器从没探过一样，要勾「已说好」才动）。"""
     snap = snapshot()
     e = next((x for x in snap.get("hosts") or [] if x.get("id") == hid), None)
     if e is None:
         return None, "没探到"
-    state, work = FB.worker_probe_state(e, borrowed=borrowed)
+    state, work = FB.worker_probe_state(e, borrowed=borrowed, grab=grab)
     return state, "、".join(w["label"] for w in work if w.get("label"))
 
 
@@ -2723,7 +2730,7 @@ def _risk(s: dict, st: str | None, what: str, lw: dict | None = None, kind: str 
         return f"worker 还有任务在跑（{what}）" if worker_side else f"在跑实验（{what}）"
     if st == "unknown":
         return f"有 labmon 之外的 GPU 进程（{what}）" if worker_side else f"有未识别的 GPU 进程（{what}）"
-    if st is None:
+    if st is None or (kind == "grab" and st not in ("idle", "keepalive")):
         return "没探到这台此刻在跑什么"
     if ignore_lw and C.is_scm_slot(s):
         return None
@@ -3303,12 +3310,12 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
 
 @overload
 def _pool_running_gpus(jobs: list[dict] | P.JobInventory, cfg: dict, priv: bool, *, unlisted_gpus: dict | None = None,
-                       return_unknown: Literal[True], include_local_online: bool = False) -> _UnknownCounts: ...
+                       verified_jobs: Mapping[str, str] | None = None, return_unknown: Literal[True], include_local_online: bool = False) -> _UnknownCounts: ...
 
 
 @overload
 def _pool_running_gpus(jobs: list[dict] | P.JobInventory, cfg: dict, priv: bool, *, unlisted_gpus: dict | None = None,
-                       return_unknown: Literal[False] = False, include_local_online: bool = False) -> _Counts: ...
+                       verified_jobs: Mapping[str, str] | None = None, return_unknown: Literal[False] = False, include_local_online: bool = False) -> _Counts: ...
 
 
 def _slot_local_online(s: dict, ctx: dict) -> bool:
@@ -3331,7 +3338,7 @@ def _slot_local_online(s: dict, ctx: dict) -> bool:
 
 def _pool_running_gpus(jobs: list[dict] | P.JobInventory, cfg: dict, priv: bool, *,
                        unlisted_gpus: dict | None = None,
-                       return_unknown: bool = False,
+                       verified_jobs: Mapping[str, str] | None = None, return_unknown: bool = False,
                        include_local_online: bool = False) -> _Counts | _UnknownCounts:
     """平台活跃作业（运行 + 创建/排队）按专用/公用池汇总占用 GPU 总卡数（_quota 与 _enforce_pool_quota 共用唯一实现，#903/#1096）。
     - 本地及 unlisted_gpus 均无确切卡数的作业按至少 1 卡计入下界，并在 return_unknown=True 时额外返回这些未知作业列表；
@@ -3381,6 +3388,9 @@ def _pool_running_gpus(jobs: list[dict] | P.JobInventory, cfg: dict, priv: bool,
                 continue
             brec = ctx["boots"].get(sid)
             bjid = P.job_id({"id": brec.get("job_id")}) if isinstance(brec, dict) else None
+            if verified_jobs and verified_jobs.get(sid) in by_jid:
+                # 已核实的当前作业确实计入后，不再补算同一台的旧登记。
+                continue
             if bjid and bjid in seen_all_ids:
                 # 该已知作业已在本次列表里出现（且非活跃），不按本地缓存重算
                 continue
@@ -3457,7 +3467,7 @@ def _enforce_pool_quota(cli: P.Client, cfg: dict, pool: str, add_gpus: int, *,
     """即将新增平台占用前的统一 GPU 卡数配额门禁（选项 A，run_renew 停机重开、run_recover、_new_job、run_grab 共用唯一实现，#903/#1096/#1098）：
     1) 未配置上限直接放行（仍阻断同类别未善后的双机并存 cleanup_failed）；
     2) 汇总目标池类全部已见活跃作业（运行 + 创建/排队，按 job_id 去重）并结合本地确认在线记录防遗漏，叠加 grab 在途预留 reserved_gpus；
-    3) 跨池迁移传 replacement={old_jid, old_pool, old_gpus} 时，严格要求 old_pool 与 pool 同配额类别、old_jid 已明确计入当前 by_jid 且未被其他任务认领才扣除旧卡，绝不跨类或用兜底扣旧；
+    3) 跨池迁移传 replacement={sid, old_jid, old_pool, old_gpus} 时，严格要求 old_pool 与 pool 同配额类别、old_jid 已明确计入当前 by_jid 且未被其他任务认领才扣除旧卡，绝不跨类或用兜底扣旧；
     4) 已见活跃作业存在未知卡数时按需调 cli.roles 实查补全，仍无法核实时阻断；
     5) 所有已见活跃作业卡数完整且核算后 <= lim 时允许放行（历史未全读时温和注明，解除 >50 历史死锁）。"""
     pending_cln = FG.has_pending_cleanup(cfg, pool)
@@ -3465,7 +3475,10 @@ def _enforce_pool_quota(cli: P.Client, cfg: dict, pool: str, add_gpus: int, *,
         raise P.PlatformError(f"同类资源池存在双机待善后任务 {pending_cln['id']}，请先完成善后再提交新作业{suffix}")
     priv, lim = _pool_limit(cfg, pool)
     history_complete = _jobs_history_complete(jobs)
-    n, by_jid, unknown = _pool_running_gpus(jobs, cfg, priv, unlisted_gpus=unlisted_gpus,
+    verified = {}
+    if replacement and replacement.get("sid") and (jid := P.job_id({"id": replacement.get("old_jid")})):
+        verified[replacement["sid"]] = jid
+    n, by_jid, unknown = _pool_running_gpus(jobs, cfg, priv, unlisted_gpus=unlisted_gpus, verified_jobs=verified,
                                             return_unknown=True, include_local_online=not history_complete)
     if lim is None:
         return n, lim, priv
@@ -3512,7 +3525,8 @@ def _enforce_pool_quota(cli: P.Client, cfg: dict, pool: str, add_gpus: int, *,
         return n, lim, priv
     resolved, unresolved = _resolve_unknown_job_gpus(cli, todo, human=human, skip_ids=probed_ids)
     merged = {**(unlisted_gpus or {}), **resolved}
-    n2, by_jid2 = _pool_running_gpus(jobs, cfg, priv, unlisted_gpus=merged, include_local_online=not history_complete)
+    n2, by_jid2 = _pool_running_gpus(jobs, cfg, priv, unlisted_gpus=merged, verified_jobs=verified,
+                                      include_local_online=not history_complete)
     old_gpus2, _ = _calc_deduct(by_jid2)
     after2 = max(0, n2 - old_gpus2) + eff_reserved + add_gpus
     if after2 > lim:
@@ -3569,7 +3583,7 @@ def _require_recovered(slots: Iterable[dict]) -> None:
             raise P.PlatformError(f"{s['id']} 请先完成远端恢复，避免再次中断新作业")
 
 
-def _record_running(s: dict, new: dict, clone: dict, source: str, t: float) -> dict | None:
+def _record_running(s: dict, new: dict, clone: dict, source: str, t: float, *, old_jid: str | None = None) -> dict | None:
     """新作业与待恢复标记同次落盘，保留到对应 worker 真正拉起。"""
     managed = C.is_fleet_worker_managed(s)
 
@@ -3577,13 +3591,16 @@ def _record_running(s: dict, new: dict, clone: dict, source: str, t: float) -> d
         entry = b.setdefault(s["id"], {})
         created = new.get("createTime") or fmt_time(t, year=True, sec=True)
         entry.update(holder=s["holder"], job=s["job"], job_id=new["id"], created=created,
+                     prev_job_id=old_jid, reopened_job_id=P.job_id(new), reopened_source=FG.source_identity(s),
                      clone=clone, clone_job=new["id"], src=source, t=round(t))
         if managed:
             entry["pending_ka"] = _service_identity(s, entry)
         else:
             entry.pop("pending_ka", None)
         return entry.get("pending_ka")
-    return F.edit_state("boot.json", record)
+    marker = F.edit_state("boot.json", record)
+    FG.refresh_source_job_id(s, P.job_id(new), old_jid=old_jid, now=t)
+    return marker
 
 
 def _finish_service(s: dict, marker: dict) -> None:
@@ -3777,7 +3794,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 on_refused=lambda _sid=sid, _tok=guard_token: _clear_renew_submit_guard(_sid, guard_token=_tok),
             )
             t1 = board_now() if t is None else t
-            marker = _record_running(s, new, c, "续租", t1)
+            marker = _record_running(s, new, c, "续租", t1, old_jid=P.job_id(j))
             _clear_renew_submit_guard(sid, guard_token=guard_token, on_success=True)
             if not s.get("mine"):
                 F.sync_started(sid, parse_time(new.get("createTime")) or t1)
@@ -4040,7 +4057,7 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Calla
                          old_jid=P.job_id({"id": brec.get("job_id")}), port=s["port"],
                          on_before_submit=_on_before_submit, on_refused=_on_refused)
         t1 = board_now() if t is None else t
-        marker = _record_running(s, new, c, "自动拉起", t1)
+        marker = _record_running(s, new, c, "自动拉起", t1, old_jid=P.job_id({"id": brec.get("job_id")}))
         if not s.get("mine"):
             F.sync_started(sid, parse_time(new.get("createTime")) or t1)
         _clear_stopped(sid)
@@ -4423,15 +4440,19 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
 
     reused = []                                    # 开新的落回关机删掉的那台的 ssh 与端口：同一个 id 重新登记（上一任可能是别人）
 
-    def upd(b: dict[str, Any]) -> None:
+    def upd(b: dict[str, Any]) -> str | None:
         if prev and prev["id"] != nsid:
             b.pop(prev["id"], None)
         x = b.setdefault(nsid, {})
+        previous = P.job_id({"id": x.get("job_id")})
         if d0 := x.pop("dropped", None):
             reused.append(d0.get("holder"))
         x.update(d, holder=name, job=job, job_id=nj.get("id"), created=nj.get("createTime"), clone=plan["c"], clone_job=nj.get("id"),
                  clone_t=round(t1), src={"swap": "换人", "move": "换节点", "open": "开机"}[kind], t=round(t1))
-    F.edit_state("boot.json", upd)
+        return previous
+    previous = F.edit_state("boot.json", upd)
+    if kind == "open":
+        FG.refresh_source_job_id(dict(new, mine=to_me), P.job_id(nj), old_jid=previous, now=t1)
     if not to_me:
         F.sync_started(nsid, parse_time(nj.get("createTime")) or t1)
     _clear_stopped(nsid)
@@ -5201,7 +5222,9 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     pool_map, hosts_cfg = _pools_safe(), _hosts_cfg_map()
     _, auto_renew = _auto_renew_enabled_map(cfg, slots=slots, pool_map=pool_map, hosts_cfg=hosts_cfg)
     auto_recover = bool(cfg.get("auto_recover"))
-    auto_on = auto_renew or auto_recover
+    auto_grab = any(x.get("status") == "waiting" or x.get("status") in FG.ACTIVE_EXEC_STATUSES
+                    for x in FG.load_state(strict=False)["tasks"])
+    auto_on = auto_renew or auto_recover or auto_grab
     boots = boot()
     due = []
     for s in slots:
@@ -5216,6 +5239,8 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         else ("自动拉起" if auto_recover else ("自动续租" if auto_renew else "平台操作"))
     )
 
+    if auto_grab:
+        auto_label = f"{auto_label}与自动抢卡" if auto_renew or auto_recover else "自动抢卡"
     ps = _probe_state()
     prev = ps.get("notified") or {}
 
@@ -5239,7 +5264,7 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         mx = int(bo.get("max_attempts") or len(RELOGIN_BACKOFF_DELAYS))
         next_at = bo.get("next_retry_at")
         why = bo.get("last_error") or "瞬态网络或平台故障"
-        if att <= 1 and not due:
+        if att <= 1 and not due and not auto_grab:
             return []
         next_txt = f"将于 {fmt_time(next_at)} 自动重试" if next_at else "待自动重试"
         nkey = f"backoff:{att}:{round(next_at or 0)}{':due' if (att <= 1 and due) else ''}"
@@ -5255,7 +5280,7 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
             f"cooldown:{round(until_t or 0)}",
             f"平台自动续登已暂停{until_txt}：{why}{due_tail}",
         )
-    if rl_st == "ok":
+    if rl_st == "ok" and not (auto_grab and st in ("none", "expired")):
         return []
     if st not in ("expired", "expiring") and not (auto_on and st == "none"):
         return []
@@ -5501,6 +5526,36 @@ def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: s
     return True
 
 
+def _renew_candidates(cfg: dict, slots: Iterable[dict], now: float, hosts_by_id: dict, fleet_sts: dict,
+                      boots: dict, pool_map: dict, hosts_cfg: dict, rst: dict, ar: dict, force_s: float) -> list[_Candidate]:
+    """续租与抢卡避让共用。本期强续失败不再占窗口，已认领未结束的强续仍占窗口。"""
+    ar_rec = auto_recover_state()
+    cands = []
+    maintaining = C.maintenance_hosts(renewal=True)
+    for s in slots:
+        en, pid = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
+        if not en or _pending_service(s, boots.get(s["id"], {})):
+            continue
+        sid0 = s["id"]
+        hid0 = C.fleet_host_id(s) or sid0
+        if sid0 in maintaining or hid0 in maintaining:
+            continue
+        if _is_unresolved_submit((ar_rec.get("tried") or {}).get(sid0)) or (
+                hid0 != sid0 and _is_unresolved_submit((ar_rec.get("tried") or {}).get(hid0))):
+            continue
+        end, is_idle, summary, worker_side, _ = _host_lease_and_state(
+            s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map, renew_st=rst,
+        )
+        if not end or end <= now or _renew_skipped(ar, sid0, hid0, end):
+            continue
+        if any((_tried_mode(ar, sid0, end, mode) or {}).get("ok") is True for mode in ("gentle", "force")):
+            continue
+        if end - now <= force_s and (_tried_mode(ar, sid0, end, "force") or {}).get("ok") is False:
+            continue
+        cands.append((end - now, end, s, is_idle, summary, worker_side, pid))
+    return cands
+
+
 def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
                     start_fn: _Start | None = None, notify_fn: _Notify | None = None, ovr_fn: R.Override | None = None, grace_stop_fn: _Stop | None = None) -> list[str]:
     """四阶段算力池优雅自动续租 + 组内两段式自动续租主调度（#319/#908）：
@@ -5530,28 +5585,9 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     boots = boot()
     rst = R.state()
     ar = auto_renew_state()
-    ar_rec = auto_recover_state()
     sess = session(now, cfg)
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
-    cands = []
-    maintaining = C.maintenance_hosts(renewal=True)
-    for s in slots:
-        en, pid = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
-        if not en or _pending_service(s, boots.get(s["id"], {})):
-            continue
-        sid0 = s["id"]
-        hid0 = C.fleet_host_id(s) or sid0
-        if sid0 in maintaining or hid0 in maintaining:
-            continue
-        if _is_unresolved_submit((ar_rec.get("tried") or {}).get(sid0)) or (
-                hid0 != sid0 and _is_unresolved_submit((ar_rec.get("tried") or {}).get(hid0))):
-            continue
-        end, is_idle, summary, worker_side, _ = _host_lease_and_state(
-            s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map, renew_st=rst,
-        )
-        if not end or end <= now:
-            continue
-        cands.append((end - now, end, s, is_idle, summary, worker_side, pid))
+    cands = _renew_candidates(cfg, slots, now, hosts_by_id, fleet_sts, boots, pool_map, hosts_cfg, rst, ar, force_s)
     if not cands:
         return []
     cands.sort(key=lambda x: x[0])
@@ -5577,12 +5613,8 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
         if FG.grab_active_for(sid) is not None:
             continue
-        if _renew_skipped(ar, sid, hid, end):
-            continue
         gentle_rec = _tried_mode(ar, sid, end, "gentle")
         force_rec = _tried_mode(ar, sid, end, "force")
-        if (gentle_rec and gentle_rec.get("ok") is True) or (force_rec and force_rec.get("ok") is True):
-            continue
         warned = ar["warned"].get(sid) or {}
         same_warn = _same_period(warned.get("lease_end"), end)
 
@@ -6463,7 +6495,7 @@ class _GrabPoolGone(Exception):
 
 
 class _GrabPauseTask(Exception):
-    """源机身份变化、被借用、入共有池或授权失效：自动暂停任务等待人工核对。"""
+    """源机身份或迁移资格变化，暂停任务等待人工核对。"""
 
 
 class _GrabExpiredTask(Exception):
@@ -6503,17 +6535,19 @@ def _grab_notify(task: dict[str, Any], msg: str, holder_msg: str | None = None, 
 def _grab_probe_source(old: dict, probe: _Probe, probe_mine: _Probe) -> tuple[str | None, str, dict | None]:
     if C.is_fleet_worker_managed(old):
         hid = C.fleet_host_id(old) or old["id"]
-        st, what = cast("_MineProbe", probe_mine)(hid, borrowed=F.borrowed(old)) if probe_mine is _probe_mine else probe_mine(hid)
+        st, what = _probe_mine(hid, borrowed=F.borrowed(old), grab=True) if probe_mine is _probe_mine else probe_mine(hid)
     else:
-        st, what = probe(old["id"])
-    return st, what, _lw(old)
+        st, what = _probe(old["id"], grab=True) if probe is _probe else probe(old["id"])
+    return st if st in ("idle", "keepalive", "job", "unknown") else None, what, _lw(old)
 
 
 def _grab_check_source_and_old_job(
     r: _Run, cli: P.Client, cfg: dict, task: dict[str, Any], old: dict, *,
-    probe: _Probe, probe_mine: _Probe, now: float,
+    probe: _Probe, probe_mine: _Probe, now: float, notify_fn: _Notify | None = None,
 ) -> tuple[dict | None, list[dict], bool]:
     """迁移模式提交前核查源机合规性、作业身份与实验风险。返回 (oj, old_roles, old_already_stopped)。"""
+    if not FG.source_matches(task, old):
+        raise _GrabPauseTask(FG.SOURCE_CHANGED)
     ok_src, src_why = FG.check_source_eligible(cfg, old)
     if not ok_src:
         raise _GrabPauseTask(src_why or f"源机 {old['id']} 当前不满足跨池迁移条件")
@@ -6525,13 +6559,20 @@ def _grab_check_source_and_old_job(
     locked_jid = str(task.get("source_job_id") or "").strip() or None
     if ev.state == "terminal" and ev.identity_ok:
         return None, [], True
-    if ev.state != "active" or not ev.identity_ok or ev.row is None:
-        raise P.PlatformError(ev.reason or f"无法核实源机 {old['id']} 的平台作业状态")
-    if locked_jid and ev.job_id and str(ev.job_id) != locked_jid:
-        raise _GrabPauseTask(f"源机 {old['id']} 平台作业已变更（原 {locked_jid} → 现 {ev.job_id}），强停授权失效，已自动暂停")
-    if not locked_jid and ev.job_id:
-        FG.update_task(task["id"], lambda x: x.update(source_job_id=str(ev.job_id)), now=now)
-        task["source_job_id"] = str(ev.job_id)
+    if ev.state != "active" or not ev.identity_ok or ev.row is None or not ev.job_id:
+        raise _GrabSkipBusy(ev.reason or "暂时无法核实源机作业，等待下次探测")
+    jid = str(ev.job_id)
+    if jid != locked_jid:
+        had_force = task.get("force_ack")
+        if not FG.refresh_source_job_id(old, jid, preflight=task, boot_rec=brec, now=now):
+            raise _GrabSkipBusy("源作业已被占用或任务已变化，跳过本轮")
+        if had_force and not task.get("force_ack"):
+            reason = "源机平台作业已变更" if locked_jid else "源机缺少原作业绑定"
+            msg = f"{reason}，强停授权已撤销并自动切回空闲迁移"
+            log_events([{"kind": "grab", "host": old["id"], "who": task.get("holder"), "msg": msg}], now)
+            _grab_notify(task, msg, s=old, notify_fn=notify_fn)
+    elif jid in FG.claimed_source_job_ids(exclude_task_id=task["id"]):
+        raise _GrabSkipBusy("源作业已被占用，跳过本轮")
 
     st, what, lw = _grab_probe_source(old, probe, probe_mine)
     if st is None:
@@ -6637,7 +6678,7 @@ def _grab_prepare_plan(
     used = FB.used_ports(cfg, _unlisted_ports(cli, cfg, jobs, r.human, lambda m: r.mark("run", m),
                                               gpus_out=unlisted_gpus, probed_out=probed_ids))
     replacement = (
-        {"old_jid": P.job_id(oj), "old_pool": old["pool"], "old_gpus": need_gpus}
+        {"sid": old["id"], "old_jid": P.job_id(oj), "old_pool": old["pool"], "old_gpus": need_gpus}
         if (old is not None and oj is not None and not old_already_stopped)
         else None
     )
@@ -6715,6 +6756,7 @@ def _grab_ready_new_service(
         if old is not None and C.is_fleet_worker_managed(old):
             old_hid = C.fleet_host_id(old) or old["id"]
             if stop_old_worker is not None:
+                _grab_current_source(cfg, task, P.PlatformError)
                 rc, out_msg = stop_old_worker(old_hid)
                 if rc != 0:
                     raise P.PlatformError(f"安全停止旧 worker {old_hid} 失败：{out_msg}")
@@ -6774,6 +6816,25 @@ def _grab_record_error_and_notify(
     return tripped, cnt, t_after
 
 
+def _grab_current_source(cfg: dict, task: dict, err_cls: type[Exception]) -> dict:
+    """平台操作可能跨越多次配置变更，每次不可逆操作前重新核对登记。"""
+    current = F.conf() or cfg
+    s = next((x for x in FB.slots(current) if x["id"] == task.get("sid")), None)
+    if s is None or not FG.source_matches(task, s):
+        raise err_cls(FG.SOURCE_CHANGED)
+    ok, why = FG.check_source_eligible(current, s)
+    if not ok:
+        raise err_cls(why or "源机不再符合迁移条件，请人工核对")
+    return s
+
+
+def _grab_retire_registration(cfg: dict, task: dict, hosts: _HostEdits, now: float) -> None:
+    """已确认停旧的人工善后，只清理原登记。"""
+    if any(x["id"] == task.get("sid") for x in FB.slots(cfg)):
+        old = _grab_current_source(cfg, task, FG.GrabError)
+        _mark_off(hosts, old, {"id": task["source_job_id"]} if task.get("source_job_id") else None, now, drop=True)
+
+
 def _grab_verify_before_retire(
     r: _Run, cli: P.Client, cfg: dict, task: dict[str, Any], old: dict, new_jid: str | None,
     *, probe: _Probe, probe_mine: _Probe, ssh_fn: F.SSH | None = None,
@@ -6804,12 +6865,9 @@ def _grab_verify_before_retire(
         rc, _out, _err = ssh_chk(new_srv, "true", timeout=60)
         if rc != 0:
             raise err_cls(f"停旧前复核发现新机 {new_sid} SSH 不可达（rc={rc}），已保留旧机以防双空")
-    cur_old = next((x for x in FB.slots(cfg) if x["id"] == old["id"]), None)
-    if cur_old is None:
-        raise err_cls(f"停旧前发现源机 {old['id']} 已不在主机清单中，请人工核对")
-    ok_src, src_why = FG.check_source_eligible(cfg, cur_old)
-    if not ok_src:
-        raise err_cls(f"停旧前源机状态变化（{src_why}），已保留双机请人工善后")
+    cur_old = _grab_current_source(cfg, task, err_cls)
+    if not task.get("source_job_id"):
+        raise err_cls("缺少源作业绑定，已保留双机，请人工核对")
     st, what, lw = _grab_probe_source(cur_old, probe, probe_mine)
     if st is None:
         raise err_cls(f"停旧前无法探测旧机 {old['id']} 状态，已保留双机请人工核对")
@@ -6830,6 +6888,8 @@ def _grab_recheck_and_retire_old(
     now_fn: Callable[[], float],
 ) -> None:
     """停旧前第二次复核 + 停止旧作业 + 两阶段配置提交第 2 阶段退役旧机。"""
+    if P.job_id(oj) != task.get("source_job_id"):
+        raise _GrabCleanupFailed("源作业与绑定不符，已保留双机，请人工核对")
     cur_old = _grab_verify_before_retire(
         r, cli, cfg, task, old, str(nj.get("id") or ""),
         probe=probe, probe_mine=probe_mine, check_new_health=False,
@@ -6887,6 +6947,8 @@ def _grab_submit_and_handoff(
     def _on_before_submit() -> None:
         nonlocal sent_local
         att_id = (task.get("attempt") or {}).get("id") if isinstance(task.get("attempt"), dict) else None
+        if old is not None:
+            _grab_current_source(cfg, task, _GrabPauseTask)
         outcome, cur_t = FG.mark_submitting(task_id, now=now_fn(), expected_attempt_id=att_id)
         if outcome == "paused":
             raise _GrabPauseTask(cur_t.get("last_note") or "提交前收到暂停请求，已安全暂停，未向平台提交")
@@ -6995,6 +7057,15 @@ def _grab_handle_failure(
         att = x.get("attempt") if isinstance(x.get("attempt"), dict) else None
         return bool(att and att.get("id") == attempt_id)
 
+    auth = exc if isinstance(exc, P.AuthError) else exc.__context__
+    if isinstance(auth, P.AuthError) and cli is not None:
+        logout(f"自动抢卡时平台登录失效，已退出：{auth}", mark_expired=True, lost_why=str(auth), t=now, expect_cli=cli)
+    att = (task or {}).get("attempt") or {}
+    sid = (task or {}).get("sid")
+    if sid and not submit_sent and not att.get("submit_sent") and not att.get("old_stop_sent"):
+        _srv(sid, no_handoff=True)
+        _clear_op_grace(sid)
+
     if isinstance(exc, (_GrabExpiredTask, FG.GrabExpiredError)):
         _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
         msg = str(exc)
@@ -7015,9 +7086,8 @@ def _grab_handle_failure(
             if x.get("status") != "running" or not _same_attempt(x):
                 return
             x["status"] = "paused" if x.pop("pause_requested", False) else "waiting"
-            x["err_count"] = 0
             x["last_note"] = msg
-            x["next_retry_at"] = None
+            x["source_retry_at"] = round(now + FG.SOURCE_COOL_S)
             FG.reset_unsubmitted_match(x)
 
         FG.update_task(task_id, _back_busy, now=now)
@@ -7080,8 +7150,6 @@ def _grab_handle_failure(
                          s=old, notify_fn=notify_fn)
         return
     _grab_release_old_drain(old, locked_old_drain, ovr, old_lease_end, now)
-    if isinstance(exc, P.AuthError) and cli is not None:
-        logout(f"自动抢卡时平台登录失效，已退出：{exc}", mark_expired=True, lost_why=str(exc), t=now, expect_cli=cli)
     _, _, t_after = _grab_record_error_and_notify(
         task_id, str(exc), now=now, s=old, notify_fn=notify_fn, count_error=True,
         expected_statuses=("running", "waiting", "submitting"), expected_attempt_id=attempt_id,
@@ -7129,8 +7197,7 @@ def run_grab(
         if task is None:
             raise P.PlatformError(f"找不到抢卡任务 {task_id}")
         if task.get("status") not in ("running", "waiting"):
-            r.done(f"任务 {task_id} 当前状态为 {task.get('status')}，跳过执行")
-            return
+            raise _GrabAbortedTask(f"任务 {task_id} 当前状态为 {task.get('status')}，跳过执行")
         if task.get("status") == "waiting":
             task = FG.mark_running(
                 task_id, now=now_fn(), target_pool=target_pool, target_spec=target_spec, matched_tier=matched_tier,
@@ -7150,7 +7217,7 @@ def run_grab(
             if old is None:
                 raise _GrabPauseTask(f"源服务器 {task.get('sid')} 已不在主机清单中，任务自动暂停")
             oj, _, old_already_stopped = _grab_check_source_and_old_job(
-                r, cli, cfg, task, old, probe=probe, probe_mine=probe_mine, now=now_fn(),
+                r, cli, cfg, task, old, probe=probe, probe_mine=probe_mine, now=now_fn(), notify_fn=notify_fn,
             )
             if not old_already_stopped and C.is_fleet_worker_managed(old):
                 old_hid = C.fleet_host_id(old) or old["id"]
@@ -7199,7 +7266,7 @@ def run_grab(
                 )
             else:
                 try:
-                    _mark_off(hosts, old, None, now_fn(), drop=True)
+                    _mark_off(hosts, _grab_current_source(cfg, task, _GrabCleanupFailed), None, now_fn(), drop=True)
                 except Exception as exc:  # noqa: BLE001
                     raise _GrabCleanupFailed(f"清理已停旧机登记 {old['id']} 失败：{exc}") from None
                 FG.update_task(task_id, lambda x: (x.get("attempt") or {}).update(old_stopped=True, old_retired=True), now=now_fn())
@@ -7472,9 +7539,7 @@ def run_grab_resolve(
             r.step("清理旧机登记")
             if not att.get("old_stopped"):
                 raise P.PlatformError("旧作业尚未确认停止，请先执行「复核后重试停止旧机」或只读核对")
-            old = next((x for x in FB.slots(cfg) if x["id"] == task.get("sid")), None)
-            if old is not None:
-                _mark_off(hosts, old, {"id": task.get("source_job_id")} if task.get("source_job_id") else None, now_fn(), drop=True)
+            _grab_retire_registration(cfg, task, hosts, now_fn())
             _, _, up_note = FG.complete_task_and_maybe_upgrade(
                 cfg, task_id, now=now_fn(), done_note="已完成旧机登记清理并闭环",
                 attempt_patch={"old_retired": True}, allow_upgrade=(status == "cleanup_failed"),
@@ -7489,9 +7554,7 @@ def run_grab_resolve(
                 raise P.PlatformError("仅 cleanup_failed 状态支持重试停止旧机")
             platform_conf(cfg)
             cli = login(r, cli, cfg, password=password, client_factory=client_factory, account=account)
-            old = next((x for x in FB.slots(cfg) if x["id"] == task.get("sid")), None)
-            if old is None:
-                raise P.PlatformError(f"源机 {task.get('sid')} 已不在主机清单中")
+            old = _grab_current_source(cfg, task, P.PlatformError)
             old_jid = str(task.get("source_job_id") or "").strip()
             if not old_jid:
                 raise P.PlatformError("缺少旧作业 ID，无法安全停止旧机")
@@ -7591,9 +7654,7 @@ def start_grab_resolve(cfg: dict, task_id: str, action: str, *, rev: object = No
             "add_mine": lambda *a: C.add_mine_host(*a)[1],
             "return_mine": lambda hid: C.set_returned(hid, fmt_time(now, year=True)),
         }
-        old = next((x for x in FB.slots(cfg) if x["id"] == task.get("sid")), None)
-        if old is not None:
-            _mark_off(hosts_ed, old, {"id": task.get("source_job_id")} if task.get("source_job_id") else None, now, drop=True)
+        _grab_retire_registration(cfg, task, hosts_ed, now)
         _, _, up_note = FG.complete_task_and_maybe_upgrade(
             cfg, task_id, now=now, done_note="已完成旧机登记清理并闭环",
             attempt_patch={"old_retired": True}, allow_upgrade=(task.get("status") == "cleanup_failed"),
@@ -7606,24 +7667,18 @@ def start_grab_resolve(cfg: dict, task_id: str, action: str, *, rev: object = No
     return FG.view(cfg)
 
 
-def _pool_rows_has_capacity(rows: list[dict] | None, pool_name: str, pool_id: str | int | None, need_gpus: int) -> bool:
-    """用本轮单次 cli.pools() 结果做粗筛：目标池是否有单个规格明确显示 quantityAvailable >= need_gpus。"""
-    if not rows:
-        return False
-    specs = FB.specs_from_pools(rows, pool_id) if pool_id not in (None, "") else []
+def _pool_capacity(rows: list[dict], pool_name: str, pool_id: str | int | None, need_gpus: int) -> dict[str, list]:
+    """仅记录粗筛足卡的规格及余量、排队与调度状态；空字典表示未看到可用余量。"""
+    specs = FB.specs_from_pools(rows, pool_id)
     if not specs:
-        for r in rows:
-            if isinstance(r, dict) and r.get("poolName") == pool_name:
-                av = FB._opt_int(r.get("quantityAvailable"))
-                if av is not None and av >= need_gpus:
-                    return True
-        return False
+        specs = [r for r in rows if isinstance(r, dict) and r.get("poolName") == pool_name]
+    available = {}
     for sp in specs:
         av = FB._opt_int(sp.get("quantityAvailable"))
         amt = FB._opt_int(sp.get("specificationAmount"))
         if av is not None and av >= need_gpus and (amt is None or amt <= 0 or amt >= need_gpus):
-            return True
-    return False
+            available[str(sp.get("specificationId"))] = [av, sp.get("queueNum"), sp.get("isSchedule")]
+    return available
 
 
 def _grab_short_spec_reason(note: str | None) -> str:
@@ -7642,11 +7697,11 @@ def _try_grab_before_recover(
     start_fn: _Start | None = None, human: Callable[[], None] = lambda: None,
 ) -> bool:
     """源机挂有 waiting 抢卡任务且突然停机时，复用统一逐档探测给目标池 1 次抢卡机会；全无卡/过期则立即返回 False 交还 auto_recover 原池保卡。"""
-    if FG.is_expired(task, now) or not FG.task_targets(task):
+    if FG.is_expired(task, now) or now < FG.retry_at(task) or not FG.task_targets(task):
         return False
     st_all = FG.load_state(strict=False)
     q_usage = FB.quota_usage(cfg)
-    res_pair = FG.reserved_gpus_by_class(cfg, state=st_all)
+    res_pair = FG.reserved_gpus_by_class(cfg, state=st_all, active_job_ids=q_usage["active_job_ids"])
     boots = boot()
     rows: list[dict] = []
     extra_specs: dict[str, list[dict]] = {}
@@ -7693,6 +7748,8 @@ def _try_grab_before_recover(
         )
         return True
     except Exception as exc:  # noqa: BLE001 — 目标池尝鲜失败立刻交还 auto_recover 保卡
+        if isinstance(exc, P.AuthError):
+            logout("抢卡巡检时平台登录失效，已退出", mark_expired=True, lost_why=str(exc), t=now, expect_cli=cli)
         log(f"源机 {s['id']} 停机时优先抢目标池 {FG.format_targets_route(task)} 未命中，转交原池自动拉起：{exc}")
         if running_att_id:
             try:
@@ -7723,14 +7780,16 @@ def _grab_tier_local_check(
     prefix = f"第{tier}档 {tpool}"
     if FG.has_pending_cleanup(cfg, tpool, state=st) is not None:
         return None, f"{prefix} 同类池待善后", False
-    cool_until = pool_cool.get(tpool)
-    if isinstance(cool_until, (int, float)) and now < float(cool_until):
-        return None, f"{prefix} 冷却中", False
     pid = FB.pool_id_of(tpool, pool_rows=rows)
     if pid in (None, ""):
         return None, f"{prefix} 缺池ID", False
-    if not _pool_rows_has_capacity(rows, tpool, pid, need_gpus):
+    if not _pool_capacity(rows, tpool, pid, need_gpus):
         return None, f"{prefix} 满卡", True
+    cool_until = pool_cool.get(tpool)
+    if isinstance(cool_until, (int, float)) and now < cool_until:
+        if (st.get("pool_capacity") or {}).get(tpool) == _pool_capacity(rows, tpool, pid, 1):
+            return None, f"{prefix} 冷却中", False
+        pool_cool.pop(tpool)
     q_chk = FG.quota_preview_for_pool(
         cfg, tpool, mode=str(task.get("mode") or "open"), sid=sid,
         source_pool=task.get("source_pool"), gpus=need_gpus, state=st,
@@ -7954,7 +8013,7 @@ def _grab_pick_from_pools(
     pool_cool = dict(st.get("pool_cool") or {})
     pool_probed_at = dict(st.get("pool_probed_at") or {})
     q_usage = FB.quota_usage(cfg)
-    res_pair = FG.reserved_gpus_by_class(cfg, state=st)
+    res_pair = FG.reserved_gpus_by_class(cfg, state=st, active_job_ids=q_usage["active_job_ids"])
     specs_cache: dict[str, list[dict]] = {}
     specs_err_pools: dict[str, str] = {}
     inspected_pools: list[str] = []
@@ -7963,18 +8022,13 @@ def _grab_pick_from_pools(
     task_reasons: dict[str, str] = {}
     clean_probed_ids: set[str] = set()
 
-    eligible_tasks: list[dict[str, Any]] = []
-    for task in ready_cands:
-        sid = task.get("sid")
-        if sid:
-            if sid in busy_ids:
-                continue
-            s_obj = slot_map.get(sid)
-            if s_obj is not None and force_s > 0:
-                end, _, _, _, _ = _host_lease_and_state(s_obj, cfg, hosts_by_id, fleet_sts, boots=boots)
-                if end and 0 < end - now <= force_s:
-                    continue
-        eligible_tasks.append(task)
+    sources = [slot_map[x["sid"]] for x in ready_cands if x.get("sid") in slot_map]
+    avoid = set(busy_ids)
+    if force_s > 0 and sources:
+        cands = _renew_candidates(cfg, sources, now, hosts_by_id, fleet_sts, boots, _pools_safe(),
+                                  _hosts_cfg_map(), R.state(), auto_renew_state(), force_s)
+        avoid.update(c[2]["id"] for c in cands if c[0] <= force_s)
+    eligible_tasks = [x for x in ready_cands if x.get("sid") not in avoid]
 
     allowed_pools = _grab_select_probe_pools(
         cfg, rows, eligible_tasks, st, now=now, boots=boots, pool_cool=pool_cool,
@@ -8159,7 +8213,9 @@ def _grab_ready_cands(now: float) -> tuple[dict[str, Any], list[dict[str, Any]],
     nxt = st.get("next_check_at")
     if isinstance(nxt, (int, float)) and now < float(nxt):
         return None
-    ready_cands = [x for x in waiting if not (x.get("next_retry_at") and now < float(x["next_retry_at"]))]
+    ready_cands = [x for x in waiting if now >= FG.retry_at(x)]
+    # 默认巡检间隔长于源机冷却。先让未试过的候选执行，再按忙退时间轮转，同组保留优先级。
+    ready_cands.sort(key=lambda x: x.get("source_retry_at") or 0)
     if not ready_cands:
         return None
     snap_revs = {x["id"]: int(x.get("rev") or 0) for x in ready_cands}
@@ -8274,6 +8330,7 @@ def _auto_grab_tick_locked(
             return out
         except (P.PlatformError, OSError) as exc:
             err = str(exc)
+            next_at = max(next_at, math.ceil(now + P.retry_after(exc)))
             tripped_ids: list[str] = []
 
             def _rec_glob_err(d: dict[str, Any]) -> int:
@@ -8312,8 +8369,19 @@ def _auto_grab_tick_locked(
         if auth_lost:
             return out
 
+        capacities = {}
+        for pool, until in pool_cool.items():
+            if not isinstance(until, (int, float)) or until <= now:
+                continue
+            capacity = _pool_capacity(rows, pool, FB.pool_id_of(pool, pool_rows=rows), 1)
+            # 源机避让时没机会精查，保留上次冷却时的余量。见到零余量后允许下次恢复时再查。
+            if capacity and until == st["pool_cool"].get(pool):
+                capacity = st["pool_capacity"].get(pool, {})
+            capacities[pool] = capacity
+
         def _save_poll(d: dict[str, Any]) -> None:
             d["error_streak"] = 0
+            d["pool_capacity"] = capacities
             FG.apply_poll_next_check(d, now, next_at=next_at, expected_settings_rev=poll_settings_rev, rng=rng)
             d["pool_cool"] = {k: v for k, v in pool_cool.items() if isinstance(v, (int, float)) and float(v) > now}
             active_pools = {

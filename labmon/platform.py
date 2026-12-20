@@ -15,6 +15,7 @@ import getpass
 import hashlib
 import http.client
 import http.cookiejar
+import math
 import inspect
 import json
 import os
@@ -28,11 +29,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .config import fmt_time, host_ssh_key
 from .state import write_atomic
+from .util import now as board_now
 
 SECRETS = {"platform": "labmon-platform", "platform-token": "labmon-platform-token"}   # 种类 → 钥匙串的服务名（已有条目接着用）
 SECRET_NAMES = {"platform": "平台密码", "platform-token": "平台登录令牌"}
@@ -61,7 +64,7 @@ def is_http_404(exc: BaseException) -> bool:
 
 
 class AuthError(PlatformError):
-    """令牌失效（code -2）：同一账号只保留一个登录，网页上有人登录就会把这里顶下线。"""
+    """令牌失效（HTTP 401 或 code -2）：同一账号只保留一个登录，网页上有人登录就会把这里顶下线。"""
 
 
 class Refused(PlatformError):
@@ -69,7 +72,26 @@ class Refused(PlatformError):
 
 
 class TransientError(PlatformError):
-    """瞬态平台或网络故障（网络超时/连接重置/DNS、HTTP 5xx、维护页非 JSON、偶发验证码空值等），自动续登可按长间隔有限次退避自愈。"""
+    """瞬态平台或网络故障（网络超时/连接重置/DNS、HTTP 429/5xx、维护页非 JSON、偶发验证码空值等），自动续登可按长间隔有限次退避自愈。"""
+
+    def __init__(self, msg: str = "", *, http_status: int | None = None, retry_after: int = 0) -> None:
+        super().__init__(msg, http_status=http_status)
+        self.retry_after = retry_after
+
+
+def retry_after(exc: Exception) -> int:
+    """平台限流等待下限，兼容秒数和 HTTP 日期。"""
+    if isinstance(exc, TransientError):
+        return exc.retry_after
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 429:
+        return 0
+    value = str((exc.headers or {}).get("Retry-After") or "").strip()
+    try:
+        if value.isdecimal():
+            return int(value)
+        return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - board_now()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
 
 
 # ---------- RSA（只用标准库） ----------
@@ -715,19 +737,33 @@ class Client:
         self.base = base.rstrip("/")
         self.timeout = timeout
         self.token: str | None = None
+        self._retry_until = 0.0
         self.user_id: str | int | None = None
         self.http = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.http.addheaders = [("User-Agent", UA), ("Accept-Language", "zh-CN,zh;q=0.9")]
 
+    def _open(self, req: str | urllib.request.Request, timeout: float) -> Any:
+        left = math.ceil(self._retry_until - time.monotonic())
+        if left > 0:
+            raise TransientError("平台限流，请稍后重试", http_status=429, retry_after=left)
+        try:
+            return self.http.open(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            if code == 401:
+                self.token = None
+                raise AuthError("平台登录已失效（HTTP 401）", http_status=code) from None
+            if code == 429 or 500 <= code <= 599:
+                delay = retry_after(exc)
+                if delay:
+                    self._retry_until = time.monotonic() + delay
+                raise TransientError(f"平台请求失败：{exc}", http_status=code, retry_after=delay) from None
+            raise PlatformError(f"平台请求失败：{exc}", http_status=code) from None
+
     def _get(self, url: str) -> str:
         try:
-            with self.http.open(url, timeout=self.timeout) as r:
+            with self._open(url, self.timeout) as r:
                 return r.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            code = int(getattr(e, "code", 0) or 0)
-            if 500 <= code <= 599:
-                raise TransientError(f"{url} 请求失败：{e}", http_status=code) from None
-            raise PlatformError(f"{url} 请求失败：{e}", http_status=code or None) from None
         except (OSError, http.client.HTTPException) as e:
             raise TransientError(f"{url} 请求失败：{e}") from None
 
@@ -741,13 +777,8 @@ class Client:
         req = urllib.request.Request(self.base + "/api" + path, data=data, method=method, headers=hdr)
         req_timeout = self.timeout if timeout is None else timeout
         try:
-            with self.http.open(req, timeout=req_timeout) as r:
+            with self._open(req, req_timeout) as r:
                 d = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            code = int(getattr(e, "code", 0) or 0)
-            if 500 <= code <= 599:
-                raise TransientError(f"{path} 请求失败：{e}", http_status=code) from None
-            raise PlatformError(f"{path} 请求失败：{e}", http_status=code or None) from None
         except (OSError, http.client.HTTPException) as e:
             raise TransientError(f"{path} 请求失败：{e}") from None
         except ValueError:

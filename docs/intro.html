@@ -1821,7 +1821,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="node-r" x="308" y="38" width="148" height="72" rx="6"/>
           <text class="t" x="318" y="62">首命中先开新机</text><text class="s" x="318" y="82">锁定档位防重提</text><text class="s" x="318" y="98">SSH、登记、保活</text>
           <rect class="node-p" x="470" y="38" width="136" height="72" rx="6"/>
-          <text class="t" x="480" y="62">复核再停旧机</text><text class="s" x="480" y="82">默认不打断实验</text><text class="s" x="480" y="98">停旧确认后退役</text>
+          <text class="t" x="480" y="62">复核再停旧机</text><text class="s" x="480" y="82">外部换作业撤授权</text><text class="s" x="480" y="98">空闲即迁移</text>
           <rect class="node-k" x="620" y="38" width="120" height="72" rx="6"/>
           <text class="t" x="630" y="62">完结或阶梯续挂</text><text class="s" x="630" y="82">首档命中即结束</text><text class="s" x="630" y="98">次优闭环续更优</text>
           <path class="edge" d="M144,74 H156" marker-end="url(#a20)"/><path class="edge" d="M294,74 H306" marker-end="url(#a20)"/><path class="edge" d="M456,74 H468" marker-end="url(#a20)"/><path class="edge" d="M606,74 H618" marker-end="url(#a20)"/>
@@ -1835,7 +1835,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
     </figure>
     <details><summary>跨池迁移、多档位与阶梯升级有哪些安全边界？</summary><div class="in">
       <ul>
-        <li>默认仅在源机空闲、仅保活或已停机时切换；允许强停在跑实验须逐任务单独勾选，且仅绑定当前源作业生命周期，所有自动续挂的阶梯升级任务均强制关闭强停授权。</li>
+        <li>默认等源机空闲、仅保活或已停机再切换。强停须逐任务勾选，看板续租或拉起同一源机时保留授权。外部换作业撤销强停授权，空闲即迁移。源机身份变化时暂停核对。自动续挂不继承授权。</li>
         <li>借用中、已升格常驻或已加入共有算力池的服务器，以及多角色作业模板，首版不支持跨池自动抢卡；每轮复用最新池余量数据并受单轮精查池预算保护，单档满卡或配额满自动顺延下一档。</li>
         <li>连续非满卡错误达上限自动暂停，守候到期自动结束；主备切换时自动暂停待抢任务并冻结在途提交记录，防双节点重复开机。</li>
         <li>守候中、已暂停或出错暂停的任务支持在线编辑目标池、规格、策略与检查间隔；公网未开启操作许可时抽屉仅只读查看，不渲染写按钮。</li>

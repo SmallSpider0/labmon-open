@@ -37,6 +37,7 @@ MAX_WAIT_H = 720
 MIN_PRIORITY = 0
 MAX_PRIORITY = 9999
 MAX_ERR_STREAK = 3
+SOURCE_COOL_S = 40
 RETRY_BACKOFF_S = (120, 300)
 POOL_COOL_S = 180
 MAX_HISTORY = 100
@@ -114,6 +115,7 @@ def _blank_state() -> dict[str, Any]:
         "next_check_at": None,
         "last_check": None,
         "pool_cool": {},
+        "pool_capacity": {},
         "pool_probed_at": {},
         "error_streak": 0,
         "tasks": [],
@@ -203,6 +205,9 @@ def reset_unsubmitted_match(task: dict[str, Any]) -> None:
     """提交前中止/退回守候时清除未提交的 matched_target，并将顶层 target_pool/target_spec 复原为第 1 档。"""
     targets = task_targets(task)
     task["matched_target"] = None
+    # 已退回守候的预检不再占用源作业，避免阻挡后续续租同步。
+    if task.get("status") == "waiting" and not (task.get("attempt") or {}).get("submit_sent"):
+        task["attempt"] = None
     if targets:
         task["target_pool"] = targets[0]["pool"]
         task["target_spec"] = targets[0]["spec"] or None
@@ -268,6 +273,7 @@ def _normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     st["next_check_at"] = raw.get("next_check_at")
     st["last_check"] = raw.get("last_check") if isinstance(raw.get("last_check"), dict) else None
     st["pool_cool"] = dict(raw.get("pool_cool") or {}) if isinstance(raw.get("pool_cool"), dict) else {}
+    st["pool_capacity"] = dict(raw.get("pool_capacity") or {}) if isinstance(raw.get("pool_capacity"), dict) else {}
     st["pool_probed_at"] = dict(raw.get("pool_probed_at") or {}) if isinstance(raw.get("pool_probed_at"), dict) else {}
     st["error_streak"] = int(raw.get("error_streak") or 0)
     tasks = raw.get("tasks")
@@ -463,6 +469,12 @@ def next_check_at(
     return round(now + cast(int, norm["interval_s"]))
 
 
+def retry_at(task: dict[str, Any]) -> float:
+    """源机忙与平台错误分别计时，按较晚的时刻恢复候选资格。"""
+    return max((v for v in (task.get("next_retry_at"), task.get("source_retry_at"))
+                if isinstance(v, (int, float)) and not isinstance(v, bool)), default=0)
+
+
 def next_due_at(now: float | None = None) -> float | None:
     """只读计算 SCM 目标池自动抢卡下一次需要唤醒的绝对时间戳（无 waiting 任务时返回 None，零平台请求）。"""
     cur = board_now() if now is None else float(now)
@@ -474,11 +486,8 @@ def next_due_at(now: float | None = None) -> float | None:
     nxt = float(raw_nxt) if isinstance(raw_nxt, (int, float)) and not isinstance(raw_nxt, bool) else cur
     cands: list[float] = []
     for t in waiting:
-        nretry = t.get("next_retry_at")
-        if isinstance(nretry, (int, float)) and not isinstance(nretry, bool):
-            cands.append(max(nxt, float(nretry)))
-        else:
-            cands.append(nxt)
+        nretry = retry_at(t)
+        cands.append(max(nxt, nretry))
         exp = t.get("expires_at")
         if isinstance(exp, (int, float)) and not isinstance(exp, bool):
             cands.append(float(exp))
@@ -601,6 +610,25 @@ def _raw_hosts_and_pools() -> tuple[list[dict], dict[str, dict]]:
     return raw_hosts, pm
 
 
+SOURCE_CHANGED = "源机身份已变更，请核对持有人、作业名、资源池、端口及管理身份"
+
+
+def source_identity(s: dict) -> dict[str, Any]:
+    """迁移任务绑定的登记身份，平台作业 ID 可随受控重开变化。"""
+    return dict(sid=s["id"], holder=s["holder"], source_job=s.get("job") or s["holder"],
+                source_pool=s["pool"], source_port=int(s.get("port") or 0), source_mine=bool(s.get("mine")))
+
+
+def source_matches(task: dict, s: dict) -> bool:
+    return all(task.get(k) == v for k, v in source_identity(s).items())
+
+
+def _controlled_successor(task: dict, rec: dict, jid: str | None, s: dict) -> bool:
+    return bool(jid and task.get("source_job_id") and task["source_job_id"] == rec.get("prev_job_id")
+                and rec.get("reopened_job_id") == jid == P.job_id({"id": rec.get("job_id")})
+                and rec.get("reopened_source") == source_identity(s) and source_matches(task, s))
+
+
 def check_source_eligible(cfg: dict, s: dict) -> tuple[bool, str | None]:
     """校验源机是否允许创建/执行跨池抢卡迁移（创建、预览与执行前共用唯一实现）。"""
     if F.borrowed(s):
@@ -716,7 +744,7 @@ def _evaluate_targets(
 
 def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any] | None = None,
                        account: str | None = None, check_duplicate: bool = True,
-                       require_template: bool = True,
+                       require_template: bool = True, people: dict | None = None,
                        exclude_task_id: str | None = None) -> dict[str, Any]:
     """统一校验抢卡创建/预览请求（支持多档位优先级目标池，满卡时允许挂起，严守准入红线）。"""
     mode = _normalize_mode(body.get("mode"))
@@ -753,13 +781,16 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
         if isinstance(raw_clone, dict) and FB.is_multi_role_clone(raw_clone):
             raise GrabError(f"{sid} 为多角色作业模板，首版暂不支持跨池自动抢卡", code=409)
         src_clone = raw_clone if isinstance(raw_clone, dict) else None
-        holder = str(old["holder"])
+        if exclude_task_id:
+            prior = next((x for x in st["tasks"] if x["id"] == exclude_task_id), None)
+            if prior and prior.get("sid") == sid and not source_matches(prior, old):
+                raise GrabError(SOURCE_CHANGED, code=409)
+        identity = source_identity(old)
+        holder, source_pool = identity["holder"], identity["source_pool"]
         gpus = _source_gpus(cfg, old, boots)
-        source_pool = str(old["pool"])
-        source_job_id = P.job_id({"id": brec.get("job_id")}) if isinstance(brec, dict) else None
-        source_job = str(old.get("job") or holder)
-        source_port = int(old.get("port") or 0)
-        source_mine = bool(old.get("mine"))
+        from . import fleetops as FO
+        known_id, bound, _ = FO._bound_known_id(old, brec)
+        source_job_id = known_id if bound else None
         if check_duplicate:
             dup = next(
                 (
@@ -781,7 +812,7 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
         holder = str(body.get("holder") or body.get("person") or "").strip()
         if not holder or not P.NAME_RE.match(holder):
             raise GrabError(f"空位补开必须指定合法持有人（字母、数字、_ ~ -，最多 32 个）：{holder or '（空）'}", code=400)
-        ppl = FB.people(cfg)
+        ppl = FB.people(cfg) if people is None else people
         pp = ppl.get(holder) or {}
         img, _, _ = FB.settings_of(pp)
         if not img:
@@ -794,9 +825,7 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
         sid = None
         source_pool = None
         source_job_id = None
-        source_job = None
-        source_port = None
-        source_mine = False
+        identity = dict(sid=None, holder=holder, source_pool=None, source_job=None, source_port=None, source_mine=False)
 
     target_evals = _evaluate_targets(
         cfg, targets, info=info, source_pool=source_pool,
@@ -815,13 +844,8 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
     return {
         "mode": mode,
         "request_id": request_id,
-        "sid": sid,
+        **identity,
         "source_job_id": source_job_id,
-        "source_job": source_job,
-        "source_port": source_port,
-        "source_mine": source_mine,
-        "holder": holder,
-        "source_pool": source_pool,
         "targets": targets,
         "target_evals": target_evals,
         "target_pool": first["pool"],
@@ -865,7 +889,9 @@ def quota_preview_for_pool(
             raw_old = (usage.get("by_id") or {}).get(sid) if sid else None
             if isinstance(raw_old, int) and not isinstance(raw_old, bool) and raw_old > 0:
                 deduct = raw_old
-    res_priv, res_pub = reserved_gpus_by_class(cfg, exclude_task_id=exclude_task_id, state=state) if reserved_pair is None else reserved_pair
+    res_priv, res_pub = reserved_pair or reserved_gpus_by_class(
+        cfg, exclude_task_id=exclude_task_id, state=state, active_job_ids=usage.get("active_job_ids", ()),
+    )
     reserved = res_priv if tgt_priv else res_pub
     after = max(0, used - deduct) + reserved + int(gpus)
     return {
@@ -970,7 +996,7 @@ def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
     info = FB.pools_info()
     checked_at = info.get("t")
     q = FB.quota_usage(cfg)
-    reserved_pair = reserved_gpus_by_class(cfg, exclude_task_id=ex_tid, state=st)
+    reserved_pair = reserved_gpus_by_class(cfg, exclude_task_id=ex_tid, state=st, active_job_ids=q["active_job_ids"])
     target_checks = [
         _check_single_target_preview(cfg, ev, spec, st, checked_at=checked_at, q=q, reserved_pair=reserved_pair)
         for ev in spec["target_evals"]
@@ -1001,7 +1027,7 @@ def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
                 risks.append(f"第 {tc['tier']} 档 {tc['pool']}：{'；'.join(tc['reasons'])}")
     if spec["mode"] == "migrate":
         if spec["force_ack"]:
-            risks.append("已开启强停授权：抢到目标池且新机就绪后，即使旧机正在运行实验也会停止旧机")
+            risks.append("已开启强停授权，源作业核实后可中断实验。外部换作业或缺少绑定时撤销授权，等空闲再迁移")
         else:
             risks.append("默认不打断旧机在跑实验：若命中空位时旧机正在跑实验，将跳过本轮等待空闲")
     return {
@@ -1039,13 +1065,15 @@ def create_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
     now = board_now() if t is None else t
     owner = LS.ident()
     created_flag = False
+    # people 可能补写人员登记，须在获取全局状态写锁前完成。
+    people = FB.people(cfg) if _normalize_mode(body.get("mode")) == "open" else {}
 
     def _mutate(st: dict[str, Any]) -> dict[str, Any]:
         nonlocal created_flag
         req_id = str(body.get("request_id") or "").strip() or None
         existing = next((x for x in st["tasks"] if x.get("request_id") == req_id), None) if req_id else None
         spec = validate_task_spec(
-            cfg, body, state=st, account=account,
+            cfg, body, state=st, account=account, people=people,
             check_duplicate=True, require_template=True,
             exclude_task_id=(existing["id"] if existing is not None else None),
         )
@@ -1259,6 +1287,8 @@ def edit_task(
     now = board_now() if t is None else t
     ts = round(now)
     tid = str(body.get("id") or body.get("task_id") or "").strip()
+    current = _find_task(load_state(), tid)
+    people = FB.people(cfg) if current["mode"] == "open" else {}
     has_poll = "interval_s" in body
     has_note = "note" in body
     new_note: str | None = None
@@ -1286,7 +1316,7 @@ def edit_task(
 
         merged, has_wait = _edit_task_merge_body(task, body)
         spec = validate_task_spec(
-            cfg, merged, state=st, account=account,
+            cfg, merged, state=st, account=account, people=people,
             check_duplicate=True, require_template=True, exclude_task_id=task["id"],
         )
 
@@ -1405,6 +1435,14 @@ def resume_task(cfg: dict, task_id: str, *, rev: object = None, account: str | N
             s = next((x for x in FB.slots(cfg) if x["id"] == task["sid"]), None)
             if s is None:
                 raise GrabError(f"源服务器 {task['sid']} 已不在清单中，无法恢复迁移任务", code=409)
+            if not source_matches(task, s):
+                raise GrabError(SOURCE_CHANGED, code=409)
+            rec = load_json(F.state_file("boot.json"), {}).get(task["sid"]) or {}
+            jid = P.job_id({"id": rec.get("job_id")})
+            if _controlled_successor(task, rec, jid, s):
+                task["source_job_id"] = jid
+            if task.get("source_job_id") in claimed_source_job_ids(exclude_task_id=task["id"], state=st):
+                raise GrabError("源作业已被其他抢卡任务占用", code=409)
             ok_src, src_why = check_source_eligible(cfg, s)
             if not ok_src:
                 raise GrabError(src_why or f"源服务器 {task['sid']} 当前不允许恢复抢卡", code=409)
@@ -1412,6 +1450,7 @@ def resume_task(cfg: dict, task_id: str, *, rev: object = None, account: str | N
         task["status"] = "waiting"
         task["err_count"] = 0
         task["next_retry_at"] = None
+        task.pop("source_retry_at", None)
         task["last_err"] = None
         task["last_reason"] = None
         task["last_note"] = "已人工核对并恢复守候"
@@ -1514,6 +1553,49 @@ def claimed_source_job_ids(*, exclude_task_id: str | None = None, state: dict[st
         if task.get("status") in RESERVED_STATUSES and task.get("source_job_id"):
             out.add(str(task["source_job_id"]))
     return out
+
+
+def refresh_source_job_id(s: dict, new_jid: str | None, *, old_jid: str | None = None,
+                          now: float | None = None, preflight: dict[str, Any] | None = None,
+                          boot_rec: dict | None = None) -> bool:
+    """受控重开只更新守候任务。巡检锁内复核执行轮次与作业占用，绑定和撤权同次落盘。"""
+    sid = s["id"]
+    if not new_jid or (preflight is None and not grab_waiting_for(sid)):
+        return False
+
+    def _mutate(st: dict[str, Any]) -> dict | None:
+        if preflight is None:
+            task = grab_waiting_for(sid, state=st)
+            if not task or task.get("attempt"):
+                return None
+        else:
+            task = _find_task(st, preflight["id"])
+            att = task.get("attempt") or {}
+            if (task.get("status") != "running" or att.get("submit_sent")
+                    or att.get("id") != preflight["attempt"]["id"]):
+                return None
+        if not source_matches(task, s):
+            task.update(status="paused", last_note=SOURCE_CHANGED)
+        else:
+            if new_jid in claimed_source_job_ids(exclude_task_id=task["id"], state=st):
+                return None
+            locked = task.get("source_job_id")
+            if preflight is None:
+                if not old_jid or locked != old_jid:
+                    return None
+            elif task.get("force_ack") and locked != new_jid and not _controlled_successor(task, boot_rec or {}, new_jid, s):
+                task.update(force_ack=False, force_ack_by=None, force_ack_at=None)
+            task["source_job_id"] = new_jid
+        task["rev"] = int(task.get("rev") or 0) + 1
+        task["updated_at"] = round(board_now() if now is None else now)
+        return copy.deepcopy(task)
+
+    updated = edit_state(_mutate)
+    if not updated or updated["status"] == "paused":
+        return False
+    if preflight is not None:
+        preflight.update(updated)
+    return True
 
 
 def reserved_gpus_by_class(cfg: dict, *, exclude_task_id: str | None = None,
@@ -1753,6 +1835,7 @@ def mark_running(
         tier_default_spec = targets[tier - 1]["spec"] if 1 <= tier <= len(targets) else ""
         eff_spec = str(target_spec if target_spec not in (None, "") else tier_default_spec).strip()
         task["status"] = "running"
+        task.pop("source_retry_at", None)
         task["matched_target"] = {"pool": eff_pool, "spec": eff_spec, "tier": tier}
         task["target_pool"] = eff_pool
         task["target_spec"] = eff_spec or None
@@ -1905,8 +1988,9 @@ def record_task_error(
             return False, int(task.get("err_count") or 0), copy.deepcopy(task)
         tripped, cnt = apply_task_error_streak(
             task, err, now,
-            count_error=count_error, last_reason=last_reason, on_reset=reset_unsubmitted_match,
+            count_error=count_error, last_reason=last_reason,
         )
+        reset_unsubmitted_match(task)
         return tripped, cnt, copy.deepcopy(task)
 
     return edit_state(_mutate)
@@ -2014,7 +2098,7 @@ def _append_upgrade_child(
     new_jid = P.job_id({"id": att.get("new_job_id") or (brec.get("job_id") if isinstance(brec, dict) else None)})
     cid = f"g_{secrets.token_hex(4)}"
     better_route = " → ".join(x["pool"] for x in better)
-    # 强停授权仅绑定原任务与原源作业生命周期，所有自动续挂子任务统一关闭强停授权（#1108 红队 P0）
+    # 强停授权仅限原任务，所有自动续挂子任务统一关闭强停授权（#1108 红队 P0）
     child: dict[str, Any] = {
         "id": cid,
         "rev": 1,
@@ -2022,13 +2106,9 @@ def _append_upgrade_child(
         "mode": "migrate",
         "priority": _task_priority(parent),
         "status": "waiting",
-        "sid": new_sid,
+        **source_identity(dict(srv_obj, id=new_sid, pool=cur_pool, holder=srv_obj.get("holder") or parent["holder"],
+                               port=srv_obj.get("port") or att.get("new_port"))),
         "source_job_id": new_jid,
-        "source_job": str(srv_obj.get("job") or parent.get("holder") or ""),
-        "source_port": int(srv_obj.get("port") or att.get("new_port") or 0),
-        "source_mine": bool(srv_obj.get("mine")),
-        "holder": str(srv_obj.get("holder") or parent.get("holder") or ""),
-        "source_pool": cur_pool,
         "targets": copy.deepcopy(better),
         "matched_target": None,
         "target_pool": better[0]["pool"],

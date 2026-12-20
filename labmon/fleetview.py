@@ -260,7 +260,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                      "gpus": mg_cnt, "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
                      "guard": F.guard_state(x, {}, cfg, t)})
     q_all = FB.quota_usage(cfg, hosts=hosts, sts=sts, boots=boots, servers=servers, mine_rows=mine, plat=plat)
-    quota = {k: v for k, v in q_all.items() if k != "by_id"}
+    quota = {k: v for k, v in q_all.items() if k not in ("by_id", "active_job_ids")}
     unknown = [{"id": x["id"], "holder": x["holder"], **w} for x in servers for w in (x["sample"] or {}).get("work", []) if w["kind"] == "unknown"]
     holders = sorted(({"holder": k, "servers": sorted({x["id"] for x in servers + mine if x["holder"] == k} | set(v)),
                        **_stats([p for ps in v.values() for p in ps], t - 30 * 86400), **_lending(v)}
