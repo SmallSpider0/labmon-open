@@ -56,6 +56,19 @@ class PreviewTests(SmallTest):
 
 
 class ScanTests(MediumTest):
+    def test_unused_shared_root_does_not_create_domain(self):
+        data = {"shared_root": "/vol/retired", "hosts": [{"id": "a", "shared": ["/vol/active"]}]}
+        members = {"u1": {"uid": "v1", "primary": "personal"}}
+        report = preview.migration_preview(data, {"storage": {"shared01": {"members": members}}})
+        self.assertEqual(tomllib.loads(report["toml"])["storage"], {"shared01": {"root": "/vol/active"}})
+        self.assertEqual(set(report["domains"]), {"shared01"})
+        self.assertNotIn("缺少成员绑定", str(report["diagnostics"]))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "old").mkdir()
+            item, = preview.scan_history(root, report)
+            self.assertEqual(item["path"], "old")
+
     def test_layout_and_risks(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -50,7 +50,6 @@ def migration_preview(data: dict, owners: dict) -> dict:
         issues.append("顶层 shared_root 仅作迁移线索。共用容器账号不能确定成员归属，请逐机核对挂载后移除此项")
         try:
             fallback = storage._directory(data["shared_root"], "shared_root")
-            identify(fallback)
         except ValueError as exc:
             issues.append(str(exc))
 
