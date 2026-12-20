@@ -769,7 +769,7 @@ class Project(_Collector):
         - 有明确主人的项目（含普通用户与管理员本人名下项目）推给主人本人，遵循其个人推送 mute 开关；
         - 无主项目（历史遗留或原主人账号已删）推给管理员（多管理员按各自 mute 与推送端点去重）；
         - 常规告警：同一条（按 key）一直在、或消失不到 PUSH_AGAIN_S 又出现的不重推；服务重启后的第一轮只记不推；
-        - 任务租期告警直接推送，按任务持久化送达记录，重启首轮也推新风险；
+        - 任务租期告警直接推送，按任务持久化通知处置记录，重启首轮也推新风险；
         - 未挂 wait 升级告警（wait_escalated=True）：发通知前锁外原子复核最新活跃与领取态防竞态误推，
           推送记录持久化于 wait_state.json.escalated_pushed（按 PUSH_AGAIN_S 清理），跨重启防重推且首轮晚于宽限不永久吞推送。"""
         t = time.time() if t is None else t
@@ -786,9 +786,12 @@ class Project(_Collector):
         st: dict | None = None
         active = False
         esc_pushed: dict[str, float] = {}
+        blocked: set[str] = set()
         if any(esc or key.startswith("task_lease:") for key, _, esc, _ in cur):
             st, active = WT.read_wait_snapshot(self.id, self.out)
             esc_pushed = WT.load_escalated_pushed(st, t, PUSH_AGAIN_S)
+            # 被拦截的告警从处置时起计时，持续出现也不续期，方便补配推送后重试。
+            blocked = set(st.get("escalated_blocked", [])) & esc_pushed.keys()
         new_msgs: list[str] = []
         receipt_keys: list[str] = []
         ongoing: list[str] = []
@@ -799,7 +802,7 @@ class Project(_Collector):
                 # 双端各自记账。会话先领取也不挡主人首推，持续在场刷新回执以跨重启去重。
                 keys = raw_a.get("task_keys") or [k]
                 fresh = [key for key in keys if key not in seen and key not in esc_pushed]
-                ongoing.extend(key for key in keys if key in seen or key in esc_pushed)
+                ongoing.extend(key for key in keys if key not in blocked and (key in seen or key in esc_pushed))
                 if fresh:
                     new_msgs.append(WT.batch_notice(m, keys, fresh))
                     receipt_keys.extend(fresh)
@@ -815,7 +818,10 @@ class Project(_Collector):
                     wkey = k
                 if WT.alert_delivered(st, wkey, t):
                     continue
-                if k in seen or WT.F.canonical(st, k) in esc_pushed:
+                canonical = WT.F.canonical(st, k)
+                if canonical in blocked:
+                    continue
+                if k in seen or canonical in esc_pushed:
                     next_seen[k] = t
                     continue
                 new_msgs.append(m)
@@ -824,7 +830,6 @@ class Project(_Collector):
                 next_seen[k] = t
                 if not first and k not in seen:
                     new_msgs.append(m)
-        # 升级消息在通知成功后才进入进程内去重，发送失败或没有收件人时仍可重试。
         if ongoing:
             WT.record_escalated_pushed(self.id, self.out, ongoing, t, PUSH_AGAIN_S)
             next_seen.update(dict.fromkeys(ongoing, t))
@@ -836,12 +841,14 @@ class Project(_Collector):
         to = [account["name"]] if account else U.admins()
         if not to:
             return []
-        thread = notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new_msgs], to=to, cat="project_alert")
+        handled: list[str] = []
+        thread = notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new_msgs],
+                        to=to, cat="project_alert", handled=handled.extend)
         if receipt_keys:
-            # 返回线程表示通知已受理；后台网络结果由通知审计记录。未投递的升级消息仍可重试。
-            if thread is None:
+            # 整批被拦截也记账，避免每轮重复审计。备用节点或禁用通知时留待重试。
+            if thread is None and not handled:
                 return []
-            WT.record_escalated_pushed(self.id, self.out, receipt_keys, t, PUSH_AGAIN_S)
+            WT.record_escalated_pushed(self.id, self.out, receipt_keys, t, PUSH_AGAIN_S, blocked=thread is None)
             self.pushed.update(dict.fromkeys(receipt_keys, t))
         return new_msgs
 

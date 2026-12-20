@@ -107,6 +107,14 @@ class NotifyTest(NotifyBase, MediumTest):
         self.assertEqual(self.popups, ["a 掉线"])
         self.assertEqual(self.reqs, [])
 
+    def test_handled_popup_and_blank(self):
+        handled = []
+        with mock.patch.object(S, "_popup", return_value=True):
+            self.assertIsNone(S.notify(["  "], cat="service", handled=handled.extend))
+            self.assertEqual(handled, [])
+            self.assertIsNone(S.notify(["服务提醒"], cat="service", handled=handled.extend))
+            self.assertEqual(handled, [""])
+
     def test_legacy_global_notify_toml_is_ignored(self):
         # 即使存在旧的全局 notify.toml，看板服务也不再读取（#405 单一配置源）
         self.conf.write_text('push = "bark"\n[bark]\nkey = "LEGACY"\n')
@@ -1378,33 +1386,84 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         v_adm = self.U.view(ident_boss, {"generated": t_slot + 240, "lan": {"ok": True}, **snap_slot_down})
         self.assertNotIn("host_active_projects", v_adm)
 
-    def test_real_notify_requires_accepted_thread_before_escalation_receipt(self):
+    def _owner_alert(self):
         from labmon import deploy as DP, serve as SV, waits as WT
-        from labmon.state import load_json, save_json
+        from labmon.state import save_json
 
-        self.PJ.put_config("demo", 'id = "demo"\n', {}, None, owner="amy", by="test", ops=True)
+        self.PJ.put_config("demo", 'id = "demo"\n', {}, None, owner="boss1", by="test", ops=True)
         project = SV.Project("demo")
         sf = WT.state_file(project.out)
         save_json(sf, {"wait_t": 1000})
         key = "failed:job:q:demo:r1:t:100"
         alert = {"key": key, "msg": "任务失败", "to": "both", "wait_escalated": True}
         self.assertIs(SV.notify, S.notify)
-        with mock.patch.dict(DP.RUNNING, started=1000):
-            with mock.patch.object(LS, "primary", return_value=False):
-                self.assertEqual(project.push_owner([alert], t=2000), [])
-            with mock.patch.object(S, "user_push", return_value=None):
-                self.assertEqual(project.push_owner([alert], t=2001), [])
-            with mock.patch.object(S, "user_push", return_value={"push": "ntfy", "mute": ["project_alert"]}):
-                self.assertEqual(project.push_owner([alert], t=2002), [])
-            self.assertFalse(load_json(sf, {}).get("escalated_pushed"))
-            self.assertFalse(project.pushed)
-            self.assertFalse(self.reqs)
-            received = threading.Event()
-            with mock.patch.object(S, "_push_all", side_effect=lambda *args: received.set()):
-                self.assertEqual(project.push_owner([alert], t=2003), ["任务失败"])
-                self.assertTrue(received.wait(3))
-            self.assertEqual(load_json(sf, {})["escalated_pushed"], {key: 2003})
-            self.assertEqual(SV.Project("demo").push_owner([alert], t=2004), [])
+        self.enterContext(mock.patch.dict(DP.RUNNING, started=1000))
+        return project, sf, alert
+
+    def _check_handled_alert(self, code, result="suppressed", *, lease=False):
+        from labmon import records as RC, serve as SV
+        from labmon.state import load_json
+
+        project, sf, alert = self._owner_alert()
+        if lease:
+            alert = {"key": "task_lease:demo", "msg": "租期不足", "to": "both"}
+        for t in (2000, 2120, 2240):
+            project.push_owner([alert], t=t)
+        rows = RC.records(cat="notify", to="boss1", ncat="project_alert")
+        self.assertEqual([(r["result"], r["code"]) for r in rows], [(result, code)])
+        self.assertIn(alert["key"], project.pushed)
+        self.assertIn(alert["key"], load_json(sf, {})["escalated_pushed"])
+        self.assertEqual(SV.Project("demo").push_owner([alert], t=2360), [])
+        self.assertFalse(self.reqs)
+        if result == "suppressed":
+            S.set_user_push("boss1", {"push": "ntfy", "ntfy": {"topic": "test-topic"}, "mute": []})
+            self.assertEqual(project.push_owner([alert], t=2000 + SV.PUSH_AGAIN_S - 1), [])
+            self._check_owner_send(project, alert, 2000 + SV.PUSH_AGAIN_S)
+            self.assertFalse(load_json(sf, {}).get("escalated_blocked"))
+
+    def test_owner_no_push_once(self):
+        S.user_push_file("boss1").unlink()
+        self._check_handled_alert("no_push")
+
+    def test_owner_muted_once(self):
+        S.set_user_push("boss1", {"mute": ["project_alert"]})
+        self._check_handled_alert("muted", lease=True)
+
+    def test_owner_bad_config_once(self):
+        self.write("push = [", user="boss1")
+        self._check_handled_alert("bad_config", "failed")
+
+    def _check_owner_send(self, project, alert, t):
+        from labmon import serve as SV
+        threads = []
+
+        def send(*args, **kwargs):
+            thread = S.notify(*args, **kwargs)
+            threads.append(thread)
+            return thread
+
+        with mock.patch.object(SV, "notify", side_effect=send):
+            self.assertEqual(project.push_owner([alert], t=t), [alert["msg"]])
+        threads[0].join(5)
+        self.assertEqual(len(self.reqs), 1)
+
+    def test_owner_retry_after_standby_or_disabled(self):
+        from labmon import records as RC, serve as SV
+        from labmon.state import load_json
+
+        project, sf, alert = self._owner_alert()
+        with mock.patch.object(LS, "primary", return_value=False):
+            self.assertEqual(project.push_owner([alert], t=2000), [])
+        with mock.patch.dict(os.environ, {"LABMON_NO_NOTIFY": "1"}):
+            self.assertEqual(project.push_owner([alert], t=2001), [])
+        self.assertFalse(load_json(sf, {}).get("escalated_pushed"))
+        self.assertFalse(project.pushed)
+        self.assertFalse(RC.records(cat="notify"))
+        self.assertFalse(self.reqs)
+        self._check_owner_send(project, alert, 2003)
+        self.assertEqual(load_json(sf, {})["escalated_pushed"], {alert["key"]: 2003})
+        self.assertEqual(SV.Project("demo").push_owner([alert], t=2004), [])
+        self.assertEqual([r["result"] for r in RC.records(cat="notify")], ["sent"])
 
     def test_unattached_wait_escalation_and_push_owner(self):
         """#1146 方案 A：正常在跑无异常不推手机；未挂 wait 时未领走 agent/no_work 立即升级推人，both 附注不双推。"""
@@ -1419,7 +1478,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         sf = WT.state_file(out)
         sf.parent.mkdir(parents=True, exist_ok=True)
         sf.write_text(json.dumps({"reported": [], "last": {}, "t": now - 3600, "wait_t": now - 3600}))
-        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs)) or threading.Thread()), \
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, **kw: sent.append(list(msgs)) or threading.Thread()), \
                 mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
             p = SV.Project("p-amy")
             p.push_owner([], t=now - 60)                                         # 首轮基线
@@ -1497,7 +1556,7 @@ class NotifyMatrixIntegrationTest(NotifyBase, MediumTest):
         nw1 = f"no_work:{round(now - 20)}"
         nw2 = f"no_work:{round(now + 400)}"
         sent: list[list[str]] = []
-        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: sent.append(list(msgs)) or threading.Thread()), \
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, **kw: sent.append(list(msgs)) or threading.Thread()), \
                 mock.patch.dict(DP.RUNNING, {"started": 1000.0}):
             p1 = SV.Project("p-rst")
             # 1) 重启首轮晚于宽限（pushed=None）：常规 disk 保持首轮静默，未推过的升级 no_work 照推并落盘

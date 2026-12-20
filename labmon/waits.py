@@ -311,7 +311,7 @@ def sync_collect_state(
 
 
 def load_escalated_pushed(st: Mapping[str, Any], t: float, keep_s: float) -> dict[str, float]:
-    """读取 wait_state.json 中仍在 keep_s（PUSH_AGAIN_S）内已推送的升级与任务租期告警 {key: ts}（#1146）。"""
+    """读取 wait_state.json 中仍在 keep_s（PUSH_AGAIN_S）内已受理的升级与任务租期告警 {key: ts}（#1146）。"""
     raw = st.get("escalated_pushed")
     if not isinstance(raw, Mapping):
         return {}
@@ -321,7 +321,7 @@ def load_escalated_pushed(st: Mapping[str, Any], t: float, keep_s: float) -> dic
     }
 
 
-def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, keep_s: float) -> None:
+def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, keep_s: float, *, blocked: bool = False) -> None:
     """持久化记录已受理的升级与任务租期告警 key → t（自动清理超出 keep_s 的过期项），跨服务重启严格防重推（#1146）。"""
     ks = [str(k) for k in keys if k]
     if not ks:
@@ -332,8 +332,14 @@ def record_escalated_pushed(pid: str, out: Path, keys: Iterable[str], t: float, 
         _recover_snapshot(sf, st)
         kept = load_escalated_pushed(st, t, keep_s)
         st["escalated_pushed"] = kept
-        for k in F.receipts(st, ks, "escalated_pushed"):
-            kept[k] = float(t)
+        accepted = F.receipts(st, ks, "escalated_pushed")
+        retry = set(st.pop("escalated_blocked", [])) & kept.keys()
+        retry.difference_update(accepted)
+        if blocked:
+            retry.update(accepted)
+        if retry:
+            st["escalated_blocked"] = sorted(retry)
+        kept.update(dict.fromkeys(accepted, float(t)))
         save_json(sf, st)
 
 

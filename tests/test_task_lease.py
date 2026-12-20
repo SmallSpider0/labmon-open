@@ -197,7 +197,7 @@ class TaskLeaseFlowTest(MediumTest):
             self.assertFalse(project.push_owner(alerts, self.t))
             notify.return_value = object()
             self.assertEqual(len(project.push_owner(alerts, self.t + 1)), 1)
-            self.assertEqual(notify.call_args.kwargs, {"to": ["tester"], "cat": "project_alert"})
+            self.assertEqual(notify.call_args.kwargs, {"to": ["tester"], "cat": "project_alert", "handled": mock.ANY})
             self.assertFalse(serve.Project(self.pid).push_owner(alerts, self.t + 2))
             self.raw["jobs"].pop(0)
             remaining = self.collect_risks(5)
