@@ -45,6 +45,12 @@ class PreviewTests(SmallTest):
         self.assertIn("同一个主存储域", str(report["diagnostics"]))
         self.assertNotIn("[storage.shared01]", report["toml"])
 
+    def test_old_worker_home_conflicts_with_member_alias(self):
+        data = {"hosts": [{"id": "a", "shared": ["/vol/share"], "worker_home": "/vol/share/meta"}]}
+        members = {"u1": {"uid": "v1", "primary": "personal", "aliases": ["META"]}}
+        report = preview.migration_preview(data, {"storage": {"shared01": {"members": members}}})
+        self.assertIn("个人目录 META 与保留目录", str(report["diagnostics"]))
+
     def test_static_errors_and_bindings(self):
         bad = [{"storage": "missing"}, {"storage": "bay", "data_root": "/vol"},
                {"storage": "bay", "standalone": True}, {"storage": "bay", "local_dir": "/vol/tmp"}]
@@ -68,6 +74,35 @@ class ScanTests(MediumTest):
             (root / "old").mkdir()
             item, = preview.scan_history(root, report)
             self.assertEqual(item["path"], "old")
+
+    def test_legacy_worker_home_is_not_history(self):
+        data = {"hosts": [{"id": "a", "shared": ["/vol/share"], "worker_home": "/vol/share/meta"}]}
+        report = preview.migration_preview(data, {})
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("meta", "labmon", "stray_dir"):
+                (root / name).mkdir()
+            (root / "meta/labmon_server.json").write_text("{}", encoding="utf-8")
+            self.assertEqual([r["path"] for r in preview.scan_history(root, report)], ["stray_dir"])
+        spec = report["domains"]["shared01"]
+        self.assertEqual(spec["worker_home"], "/vol/share/labmon")
+        self.assertIn("/vol/share/meta", spec["worker_homes"])
+
+    def test_pool_and_fleet_homes_are_reserved_per_domain(self):
+        data = {"storage": {"east": {"root": "/vol/e"}, "west": {"root": "/vol/w"}},
+                "hosts": [{"id": "a", "storage": "east"}, {"id": "b", "shared": ["/vol/e"],
+                                                           "worker_home": "/vol/e/meta"}],
+                "pools": {"team": {"hosts": ["a"], "worker_home": "/vol/e/pool"},
+                          "legacy": {"hosts": ["b"]}},
+                "fleet": {"worker_home": "/vol/e/group", "servers": [{"id": "c"}, {"id": "d", "worker_home": "/vol/e/sys/wk"}]}}
+        report = preview.migration_preview(data, {})
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = ["GROUP", "POOL", "meta", "stray_dir", "sys"]
+            for name in names:
+                (root / name).mkdir()
+            self.assertEqual([r["path"] for r in preview.scan_history(root, report, "east")], ["stray_dir"])
+            self.assertEqual([r["path"] for r in preview.scan_history(root, report, "west")], names)
 
     def test_layout_and_risks(self):
         with TemporaryDirectory() as tmp:
