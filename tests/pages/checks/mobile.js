@@ -533,11 +533,17 @@ module.exports = function register(ctx) {
     has(colabPage, 'class="pool-ws-grid"', "Colab 一级页应复用 54:46 双栏 .pool-ws-grid");
     assertAllTablesInScroll(colabPage, "#768/#1173 colabPage");
 
-    // 4. 管理员共享盘页与普通用户共享盘页：表格均在 .scroll 内且零异常泄漏
+    // 4. 管理员共享盘页（默认联动与宽表视图）与普通用户共享盘页：表格均在 .scroll 内且零异常泄漏
     const admDisk = page(A, "#/disk");
     clean(admDisk, "#768 管理员共享盘页");
-    has(admDisk, '<table class="dkp">');
+    has(admDisk, 'data-stg-tree-pane="1"');
     assertAllTablesInScroll(admDisk, "#768 admDisk");
+    run(A, 'STG_TM_VIEW = "table";');
+    const admDiskTbl = page(A, "#/disk");
+    clean(admDiskTbl, "#768 管理员共享盘宽表");
+    has(admDiskTbl, '<table class="dkp">');
+    assertAllTablesInScroll(admDiskTbl, "#768 admDiskTbl");
+    run(A, 'STG_TM_VIEW = "split";');
     const U = accCtx(OVU, OWNER_ME, "#/disk");
     const usrDisk = page(U, "#/disk");
     clean(usrDisk, "#768 普通用户共享盘页");
@@ -764,15 +770,18 @@ module.exports = function register(ctx) {
     const footM = hlp.match(/<div class="help-foot">([\s\S]*?)<\/div><\/div>$/);
     ok(footM && footM[1].includes("help-deep-foot") && footM[1].includes("help-pager"), "完整图文指南与翻页按钮应收在同一个 .help-foot 中");
 
-    // 3. 共享盘「按人」表头排序与长说明收进 helpTip
+    // 3. 共享盘排序（联动树表排序条与宽表表头排序）与长说明收进 helpTip
     const dk0 = page(A, "#/disk");
     clean(dk0, "#1111 共享盘排序前");
-    has(dk0, 'data-help="disk_overview"', "按人卡标题应复用 helpTip(disk_overview)");
-    ok(!dk0.includes("共享盘根下的一级目录按名字归人（不分大小写）"), "按人卡标题不应再残留 95 字长说明");
+    has(dk0, 'data-help="disk_overview"', "空间分布标题应复用 helpTip(disk_overview)");
+    ok(!dk0.includes("共享盘根下的一级目录按名字归人（不分大小写）"), "不应再残留 95 字长说明");
     run(A, 'DK_SORT = {col: "d24", dir: -1}');
+    const dkD24Split = page(A, "#/disk");
+    has(dkD24Split, 'class="stg-sort-btn on" data-dksort="d24"', "默认联动树表按 24h 排序应高亮按钮");
+    run(A, 'STG_TM_VIEW = "table"');
     const dkD24 = page(A, "#/disk");
-    has(dkD24, 'class="dk-sort on r" aria-sort="descending"><button type="button" class="dk-th-btn" data-dksort="d24"', "按 24 小时降序应标箭头与 aria-sort");
-    run(A, 'DK_SORT = {col: "b", dir: -1}');
+    has(dkD24, 'class="dk-sort on r" aria-sort="descending"><button type="button" class="dk-th-btn" data-dksort="d24"', "宽表按 24 小时降序应标箭头与 aria-sort");
+    run(A, 'STG_TM_VIEW = "split"; DK_SORT = {col: "b", dir: -1}');
 
     // 4. Colab Drive 横幅分级：非高优提示用紧凑灰底 .storage-note，高优超过 85% 用彩色告警横幅
     const mkOwn = drive => ({pool_id: "colab:boss", owner: "boss", label: "Boss 池", is_owner: true, drive});
