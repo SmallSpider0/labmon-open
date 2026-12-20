@@ -807,50 +807,41 @@ class TestRelayEndToEndBoard(LargeTest):
         rec = EP.load_json(EP._file("colab-first-exit"), None)
         self.assertEqual((rec["state"], rec["released"], rec["jobs"][0]["status"]), ("down", True, "done"))
 
-    def test_heartbeat_fails_over_to_next_client_entry(self):
-        """client.toml 首个入口持续 504：心跳经 EphemeralTracker 的入口轮换发到后面健康的入口（同 attach 的多 --url）。"""
+    def _assert_entry_failover(self, host_id, code, body):
         real_srvs = client.servers()
-        dead = dict(real_srvs[0], url="http://192.0.2.1:9")
+        first = dict(real_srvs[0], url="http://192.0.2.1:9")
         real_once = client._once
         hits: list = []
+        proc = self._spawn_until_eof()
 
         def once(srv, *a, **kw):
             hits.append(srv["url"])
-            if srv["url"] == dead["url"]:
-                return 504, {"error": "gateway timeout"}, {}
+            if srv["url"] == first["url"]:
+                return code, body, {}
             return real_once(srv, *a, **kw)
 
-        proc = _spawn("import time; time.sleep(0.8)")
-        self.addCleanup(_reap, proc)
-        with mock.patch.object(client, "servers", return_value=[dead] + real_srvs), \
-                mock.patch.object(client, "_once", side_effect=once), mock.patch("sys.stderr"):
-            rc = self._relay(_local_kernel([]), pid=proc.pid, host_id="colab-failover")
+        def finish_target(_sec):
+            # 首轮心跳完成后才让目标自然退出，终态上报应沿用健康入口。
+            proc.stdin.close()
+            proc.wait(timeout=5)
+
+        with mock.patch.object(client, "servers", return_value=[first] + real_srvs), \
+                mock.patch.object(client, "_once", side_effect=once), \
+                mock.patch.object(CR.ColabRelay, "_wait", side_effect=finish_target):
+            rc = self._relay(_local_kernel([]), pid=proc.pid, host_id=host_id)
         self.assertEqual(rc, 0)
-        rec = EP.load_json(EP._file("colab-failover"), None)
+        rec = EP.load_json(EP._file(host_id), None)
         self.assertIsNotNone(rec)
         self.assertEqual((rec["state"], rec["jobs"][0]["status"]), ("down", "done"))
-        self.assertIn(real_srvs[0]["url"], hits)
-        self.assertLessEqual(hits.count(dead["url"]), 1)              # 记住健康入口后不再每跳先撞坏入口
+        self.assertEqual(hits, [first["url"], real_srvs[0]["url"], real_srvs[0]["url"]])
+
+    def test_heartbeat_fails_over_to_next_client_entry(self):
+        """首个入口持续 504，心跳切换到健康入口。"""
+        self._assert_entry_failover("colab-failover", 504, {"error": "gateway timeout"})
 
     def test_standby_entry_is_skipped_to_primary(self):
-        """client.toml 首个入口是备用看板（409 standby）：心跳照下一个入口试，不当作被拒退出 3（同 client.call 的切换语义）。"""
-        real_srvs = client.servers()
-        standby = dict(real_srvs[0], url="http://192.0.2.2:9")
-        real_once = client._once
-
-        def once(srv, *a, **kw):
-            if srv["url"] == standby["url"]:
-                return 409, {"error": "这台是备用", "standby": True}, {}
-            return real_once(srv, *a, **kw)
-
-        proc = _spawn("import time; time.sleep(0.8)")
-        self.addCleanup(_reap, proc)
-        with mock.patch.object(client, "servers", return_value=[standby] + real_srvs), \
-                mock.patch.object(client, "_once", side_effect=once), mock.patch("sys.stderr"):
-            rc = self._relay(_local_kernel([]), pid=proc.pid, host_id="colab-standby")
-        self.assertEqual(rc, 0)
-        rec = EP.load_json(EP._file("colab-standby"), None)
-        self.assertEqual((rec["state"], rec["jobs"][0]["status"]), ("down", "done"))
+        """首个入口是备用看板（409 standby），心跳切换到主看板。"""
+        self._assert_entry_failover("colab-standby", 409, {"error": "这台是备用", "standby": True})
 
     def _signal_target(self, setup):
         # 信号处理器装好后才通知父进程，避免启动慢时误发 SIGTERM。
