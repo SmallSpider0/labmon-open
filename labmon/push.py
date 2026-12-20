@@ -84,6 +84,7 @@ _CIPHERS = {16: "aes-128-cbc", 24: "aes-192-cbc", 32: "aes-256-cbc"}
 # 经 JSON、AES 填充、base64（×4/3）后再加 bark-server 的外层（约 200 字节），2400 还在上限以内；不加密的 Bark 与 ntfy（4 KB）同样够。
 BODY_MAX = 2400
 MORE = "…（详见看板）"
+MORE_EN = "… (See dashboard)"
 # 加密推送的外层正文（#702）：只有手机上 Bark 的通知扩展没解开（被系统杀掉、崩溃、超时）时才显示，不含内容；
 # 不带它时 bark-server 填的是 Empty Message，看着像空推送
 SEALED = "有新通知（手机未解开加密内容），打开看板查看"
@@ -644,17 +645,18 @@ def _json_len(s: str) -> int:
     return len(json.dumps(s, ensure_ascii=False).encode(errors="replace")) - 2
 
 
-def body(msg: object) -> str:
+def body(msg: object, *, lang: str = "zh-CN") -> str:
     """推出去的正文（#702，唯一实现）：去掉首尾空白，空的回空串（不发）；转成 JSON 超过 BODY_MAX 字节的截短，末尾注明 MORE。截过的再过一遍不变。"""
     s = msg.strip() if isinstance(msg, str) else ""
     if _json_len(s) <= BODY_MAX:
         return s
-    room, n, cut = BODY_MAX - _json_len(MORE), 0, 0
+    more = MORE_EN if lang == "en" else MORE
+    room, n, cut = BODY_MAX - _json_len(more), 0, 0
     for cut, ch in enumerate(s):
         n += _json_len(ch)
         if n > room:
             break
-    return s[:cut].rstrip() + MORE
+    return s[:cut].rstrip() + more
 
 
 def split_notice(msg: str, default_title: str = "labmon") -> tuple[str, str]:

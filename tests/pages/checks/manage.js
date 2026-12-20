@@ -828,8 +828,10 @@ module.exports = function register(ctx) {
     ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.sch-tog\s*\{\s*margin-left:\s*auto/.test(ovHtml), "窄屏 .sch-tog 应维持右对齐");
     ok(/\.schtbl \.wcap-c\s*\{\s*padding:\s*2px 3px/.test(ovHtml), "调度表子行紧凑权重胶囊应压缩横向内边距防溢出");
     ok(/@media\s*\(max-width:\s*860px\)[\s\S]*?\.schtbl\s*\{[^}]*table-layout:\s*auto;\s*min-width:\s*0/.test(ovHtml), "窄屏 .schtbl 应重置 table-layout 与 min-width 不破坏卡片化布局");
-    ok(/\.schtbl tr\.sch-pp > td:nth-child\(5\)::before\s*\{[^}]*content:\s*"平均等"/.test(ovHtml), "窄屏人头行平均等列应有前缀标签");
-    ok(/\.schtbl tr\.sch-pp > td:nth-child\(6\)::before\s*\{[^}]*content:\s*"累计用量"/.test(ovHtml), "窄屏人头行累计用量列应有前缀标签");
+    ok(/\.schtbl tr\.sch-pp > td:nth-child\(5\)\[data-label\]::before\s*\{[^}]*content:\s*attr\(data-label\)/.test(ovHtml), "窄屏人头行平均等列应使用 attr(data-label) 前缀标签");
+    ok(/\.schtbl tr\.sch-pp > td:nth-child\(6\)\[data-label\]::before\s*\{[^}]*content:\s*attr\(data-label\)/.test(ovHtml), "窄屏人头行累计用量列应使用 attr(data-label) 前缀标签");
+    has(h7, 'data-label="平均等"', "人头行平均等列应带 data-label");
+    has(h7, 'data-label="累计用量"', "人头行累计用量列应带 data-label");
     ok(!h7.includes('colspan="2"'), "人头行应还原独立平均等列，不再用 colspan=2 合并");
     // 4. #1151 人头行加权平均等待：proj-a(12.5m × 3) + proj-a2(2.5m × 1) = (37.5 + 2.5)/4 = 10m；无样本显示 —
     const ovWait = structuredClone(ov);

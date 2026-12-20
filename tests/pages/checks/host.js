@@ -50,8 +50,8 @@ module.exports = function register(ctx) {
   t("overview", "jobsTable / jobDetail / jobLine 的时刻与时长", () => {
     const r = run(O, `(() => { const a = D.hosts[0], j = {...a.status.running[0], h: a};
       return [jobsTable([j], true), jobsTable([{...j, t0: null}], true), jobDetail(j), jobLine(j), jobLine({...j, t0: null})]; })()`);
-    has(r[0], `<td class="r">${run(O, `dur(${2 * H})`)}</td>`); has(r[0], `剩 ${run(O, `dur(${9 * H})`)} · ${run(O, `tsHM(${NOW + 9 * H})`)}`, "预计结束");
-    has(r[1], `<td class="r">—</td>`, "没有 t0");
+    has(r[0], `<td class="r" data-label="已跑">${run(O, `dur(${2 * H})`)}</td>`); has(r[0], `剩 ${run(O, `dur(${9 * H})`)} · ${run(O, `tsHM(${NOW + 9 * H})`)}`, "预计结束");
+    has(r[1], `<td class="r" data-label="已跑">—</td>`, "没有 t0");
     has(r[2], `开始于 ${run(O, `ts(${NOW - 2 * H})`)}`);
     has(r[3], `已跑 ${run(O, `dur(${2 * H})`)}，预计 ${run(O, `tsHM(${NOW + 9 * H})`)}`); ok(!r[4].includes("已跑"), "没有 t0 还写已跑");
   });
@@ -361,10 +361,11 @@ module.exports = function register(ctx) {
     // 改约定：已有的约定照旧；没约定的借用缺省仍是不约定
     run(O, `POP = null; borrowAct("bedit", "srv-b")`); ok(run(O, "POP.until") === run(O, `dtLocal(${until})`) && !run(O, "POP.wnow"), "改约定的缺省该是现在的约定");
     // 改了日期、时或分：空着的另外几段从现在补上；日期只填一半（badInput）算没填完
-    run(O, `WB = (() => { const ps = [{value: "2026-12-20", validity: {}}, {value: ""}, {value: ""}], say = {dataset: {none: "不约定", empty: "不约定"}, innerHTML: ""};
+    const nextDay = run(O, "dtLocal(whenNow() + 86400).slice(0, 10)");
+    run(O, `WB = (() => { const ps = [{value: "${nextDay}", validity: {}}, {value: ""}, {value: ""}], say = {dataset: {none: "不约定", empty: "不约定"}, innerHTML: ""};
       const box = {querySelectorAll: q => q === ".when-in" ? ps : [], querySelector: () => say, classList: {toggle(c, on) { box.bad = on; }}};
       ps.forEach(p => { p.closest = () => box; }); return {ps, say, box}; })(); POP = {k: "bor", id: "srv-d", until: "", wnow: true}; whenInput(WB.ps[0])`);
-    ok(run(O, "POP.until") === "2026-12-20T" + run(O, "dtLocal(whenNow()).slice(11)") && run(O, "POP.wnow") === false, "选了日期没补时分：" + run(O, "POP.until"));
+    ok(run(O, "POP.until") === `${nextDay}T` + run(O, "dtLocal(whenNow()).slice(11)") && run(O, "POP.wnow") === false, "选了日期没补时分：" + run(O, "POP.until"));
     has(run(O, "WB.say.innerHTML"), "到 <b>"); ok(!run(O, "WB.box.bad"), "补齐的不该标红");
     run(O, `WB.ps[0].value = ""; WB.ps[0].validity = {badInput: true}; whenInput(WB.ps[0])`);
     ok(run(O, "whenHalf(POP.until)"), "日期只填一半该算没填完：" + run(O, "POP.until")); has(run(O, "WB.say.innerHTML"), "没填完"); ok(run(O, "WB.box.bad"), "没填完的要标红");
@@ -419,7 +420,7 @@ module.exports = function register(ctx) {
     const sn = NOW + 120, sd = new Date(sn * 1000).toDateString() === new Date().toDateString();
     const sc2 = run(O, `POP = null; D.sched.projects[0].focus = {until: ${sn}}; schedCard()`);
     has(sc2, `（到 ${run(O, `tsNear(${sn})`)}）`, "规则一句"); has(tips(sc2), `到 ${run(O, `tsNear(${sn})`)}`, "优先小标签的悬停");
-    const ot = run(O, `ovrTable([{kind: "focus", target: "proj-a", until: ${sn}, h: D.hosts[0]}], true)`); has(ot, `<td class="sm">${run(O, `tsNear(${sn})`)}</td>`, "临时指令表的到期");
+    const ot = run(O, `ovrTable([{kind: "focus", target: "proj-a", until: ${sn}, h: D.hosts[0]}], true)`); has(ot, `<td class="sm" data-label="到期">${run(O, `tsNear(${sn})`)}</td>`, "临时指令表的到期");
     if (sd) for (const [s, w] of [[sc2, "规则一句"], [ot, "临时指令表"]]) ok(!s.includes(run(O, `ts(${sn})`)), w + "：今天的还写月-日");
     // 恶意字符串：对方名字进了表单
     const E = ovCtx(OVE, RRE);
@@ -666,7 +667,7 @@ module.exports = function register(ctx) {
     const jTblU = run(C, 'jobsTable(D.hosts.find(h => h.id === "wsl-unknown").status.running.map(j => ({...j, h: D.hosts.find(h => h.id === "wsl-unknown")})), false)');
     const dTblU = run(C, 'doneTable(D.hosts.find(h => h.id === "wsl-unknown").done, false)');
     has(jTblU, '— <span class="mut">/ —</span>'); ok(!/(?:^|[^\d.])0(?:\.0)?\s*GiB/.test(jTblU), "use.vram=null 不应显示 0 GiB");
-    has(dTblU, '<td class="r">—</td>'); ok(!/(?:^|[^\d.])0(?:\.0)?\s*GiB/.test(dTblU), "vram_peak=null 不应显示 0 GiB");
+    has(dTblU, '<td class="r" data-label="显存峰值">—</td>'); ok(!/(?:^|[^\d.])0(?:\.0)?\s*GiB/.test(dTblU), "vram_peak=null 不应显示 0 GiB");
     ok(!hpU.includes("NaN") && !hpU.includes("undefined"), "unknown 主机页不应出现 NaN/undefined");
     const hpE = page(C, "#/host/wsl-external");
     has(hpE, "var(--warn)"); has(hpE, "外部占卡暂停放行"); has(hpE, "b-warn");

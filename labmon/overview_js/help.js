@@ -3,20 +3,37 @@
 const helpIsAdmin = () => isAdminView();
 
 // 新用户上手说法：首页「开始使用」、接入指引与帮助「快速开始」共用此对象。
+const ONBOARD_KEYS = {
+  account: "onboard.account",
+  hosts: "onboard.hosts",
+  ssh: "onboard.ssh",
+  projectRule: "onboard.project_rule",
+  projectReuse: "onboard.project_reuse",
+  projectGroups: "onboard.project_groups",
+  never: "onboard.never",
+  manual: "onboard.manual",
+};
+function onboardText(field, opts) {
+  const key = Object.prototype.hasOwnProperty.call(ONBOARD_KEYS, field) ? ONBOARD_KEYS[field] : `onboard.${field}`;
+  return t(key, undefined, opts);
+}
+function onboardAiItems(opts) {
+  return [
+    t("onboard.ai_1", undefined, opts),
+    t("onboard.ai_2", undefined, opts),
+    t("onboard.ai_3", undefined, opts),
+  ];
+}
 const ONBOARD = {
-  account: "看板网址、登录名和一次性设置码（日常在实验室用内网入口；公网入口仅在实验室外用手机看进度，建议在手机浏览器「添加到主屏幕」保存为网页 App；设置码不是登录口令，24 小时有效、用一次作废，需先在登录页「用设置码激活」设个人口令）",
-  hosts: "给你开通能用的服务器，或把你加入共有算力池",
-  ssh: "上传代码用的 SSH 登录（尚未配好连服务器的 SSH 时，由管理员开启「连服务器 SSH」并私下发固定私钥；已配好的直接沿用即可）",
-  projectRule: "一篇论文 / 一个研究课题对应一个项目。",
-  projectReuse: "同课题的新实验直接追加到原项目。",
-  projectGroups: "用 main_、abl_ 等任务名前缀，看板默认按前缀分计划项。",
-  ai: [
-    "在首页点「复制给 AI 开始上手」，或去「我的账号 → 账号与安装」复制上手指令，交给 AI 安装 labmon 和 skill",
-    "AI 提示时，本人在终端运行 labmon login 登录",
-    "若管理员开启了「连服务器 SSH」，按 AI 提示告知管理员私下发来的固定私钥文件路径即可自动配通，再按 skill 接入项目",
-  ],
-  never: "口令、设置码、令牌和 SSH 私钥内容只留自己手里，不贴给 AI（配 SSH 时仅可告知本机私钥文件路径，勿让 AI 读取私钥内容）。",
-  manual: "不用 AI 时，在「我的账号 → 账号与安装」复制一键安装命令，再运行 labmon login。",
+  get account() { return onboardText("account"); },
+  get hosts() { return onboardText("hosts"); },
+  get ssh() { return onboardText("ssh"); },
+  get projectRule() { return onboardText("projectRule"); },
+  get projectReuse() { return onboardText("projectReuse"); },
+  get projectGroups() { return onboardText("projectGroups"); },
+  get ai() { return onboardAiItems(); },
+  get never() { return onboardText("never"); },
+  get manual() { return onboardText("manual"); },
 };
 
 // 页面上列出 ONBOARD 条目（首页「开始使用」用）；labmon login 按命令样式显示

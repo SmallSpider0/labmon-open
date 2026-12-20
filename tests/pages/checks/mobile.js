@@ -687,7 +687,7 @@ module.exports = function register(ctx) {
     for (const sel of [
       "#drw :is(.jobtbl, .waittbl, .donetbl, .ovrtbl, .qtbl, .deptbl, .usgtbl)",
       "#drw .donetbl tr:not(.m-hd):not(.m-empty)",
-      "#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9)::before",
+      "#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(9)[data-label]::before",
       "#drw .ovrtbl tr:not(.m-hd):not(.m-empty)",
       "#drw .qtbl tr:not(.m-hd):not(.m-empty)",
       "#drw .deptbl tr:not(.m-hd):not(.m-empty)",
@@ -697,8 +697,12 @@ module.exports = function register(ctx) {
     ]) {
       has(topCss, sel, `顶层 CSS（@media 之前）缺少抽屉表格卡片化规则 ${sel}`);
     }
+    for (const idx of [1, 4, 6, 7, 8, 9]) {
+      ok(topCss.includes(`#drw .donetbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(${idx})[data-label]::before { content: attr(data-label);`), `#drw .donetbl 第 ${idx} 列应使用 attr(data-label)`);
+    }
+    const dtCheck = run(ovCtx(OV, RR), "doneTable(D.hosts[0].done, false)");
     for (const lbl of ["结束", "用时", "同卡 / 同机", "显存峰值", "内存峰值", "平均核"]) {
-      ok(topCss.includes(`content: "${lbl}"`), `#drw .donetbl 卡片化应完整标出指标「${lbl}」`);
+      ok(dtCheck.includes(`data-label="${lbl}"`), `#drw .donetbl 卡片化应完整标出指标「${lbl}」`);
     }
     ok(/\.rtab\s*\{[^}]*max-width:\s*100%[^}]*min-width:\s*0/.test(topCss), ".rtab 须限制最大宽度防长 note 撑出卡片");
     ok(/\.rtab \.mut\s*\{[^}]*text-overflow:\s*ellipsis/.test(topCss), ".rtab .mut 须省略过长摘要");

@@ -115,7 +115,10 @@ def py_code_lines(src: str, *, tree: ast.AST | None = None) -> list[str]:
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _JS_TOKEN_RE = re.compile(
-    r"""(?P<str>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)"""
+    # 仅在表达式起点保护单行正则，字符类里的引号和斜杠不参与字符串、注释识别。
+    r"""(?P<regex>(?:^|(?<=[(\[=,;!?&|])|(?<==>)|(?<=\breturn))[ \t]*/(?![*/])"""
+    r"""(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\\[\r\n])+/[dgimsuvy]*(?![\w$/*]))"""
+    r"""|(?P<str>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)"""
     r"""|(?P<line>//[^\n]*)"""
     r"""|(?P<block>/\*.*?\*/)""",
     re.S,
@@ -128,7 +131,7 @@ def strip_js_html_comments(src: str, *, is_html: bool = False) -> str:
         src = _HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), src)
 
     def _repl(m: re.Match[str]) -> str:
-        if m.group("str") is not None:
+        if m.group("str") is not None or m.group("regex") is not None:
             return m.group(0)
         if m.group("block") is not None:
             return "\n" * m.group(0).count("\n")

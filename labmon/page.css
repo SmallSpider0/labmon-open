@@ -318,9 +318,7 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .jdet td.r { text-align: left; white-space: normal; }
   .jdet td:nth-child(1) { grid-column: 1 / span 2; font-weight: 600; }
   .jdet td:nth-child(2) { grid-column: 3; justify-self: end; text-align: right; }
-  .jdet td:nth-child(3)::before { content: "预计"; display: block; font-size: 10.5px; color: var(--muted); line-height: 1.2; }
-  .jdet td:nth-child(4)::before { content: "已用/实际"; display: block; font-size: 10.5px; color: var(--muted); line-height: 1.2; }
-  .jdet td:nth-child(6)::before { content: "结束/预计"; display: block; font-size: 10.5px; color: var(--muted); line-height: 1.2; }
+  .jdet td[data-label]::before { content: attr(data-label); display: block; font-size: 10.5px; color: var(--muted); line-height: 1.2; }
   .jdet-art { max-width: 100%; }
 }
 .tag-sm { font-size: 10.5px; padding: 1px 5px; }

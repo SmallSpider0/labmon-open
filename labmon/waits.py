@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
+from .i18n import notice
 from . import caps as CP
 from . import deploy as DP
 from . import ephemeral as EP
@@ -549,7 +550,7 @@ def batch_notice(message: str, keys: list[str], fresh: list[str]) -> str:
     if len(fresh) == len(keys):
         return message
     names = "、".join(k.split(":", 2)[2].rsplit(":", 2)[0] for k in fresh[:3])
-    return f"新增 {len(fresh)} 项（{names}）。{message}"
+    return notice("added", count=len(fresh), names=names, message=message)
 
 
 def wait_check(

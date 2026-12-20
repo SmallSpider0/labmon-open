@@ -127,6 +127,7 @@ class SupplyTest(MediumTest):
                 provider.colab_provider_health_tick(t=T0 + 185 + n)
             self.assertEqual(send.call_count, 1)
             self.assertEqual(send.call_args.kwargs, {"to": ["alice"], "cat": "host_lease"})
+            self.assertIn("Colab provider offline", service._render(send.call_args.args[0], "en")[0][1])
 
     def _prepare_card(self, **fields):
         _seed_created_card(self.pid, self.name)
@@ -210,6 +211,7 @@ class SupplyTest(MediumTest):
                 leases._reconcile_pool_lease_sync(self.pid, "h1", "vm-1", {"pool_lease": pl}, T0 + t)
             self.assertEqual(send.call_count, 1)
             self.assertEqual(send.call_args.kwargs, {"to": ["alice"], "cat": "host_lease"})
+            self.assertIn("Colab results", service._render(send.call_args.args[0], "en")[0][1])
         with store.colab_read_conn() as conn:
             ps = json.loads(conn.execute("SELECT provider_state FROM colab_pools WHERE pool_id=?", (self.pid,)).fetchone()[0])
         card = ps["grab"]["warm_cards"][self.name]

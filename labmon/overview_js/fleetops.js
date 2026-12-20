@@ -763,7 +763,7 @@ function perHist(pd) {
     const rowNav = x ? ` class="link" tabindex="0" data-drw="${esc(DH.srv(v.id))}"` : host ? ` class="link" tabindex="0" data-drw="${esc(DH.host(v.id))}"` : "";
     const tag = cur ? "" : host ? ' <span class="sm mut">公共固定机</span>' : ` <span class="sm mut">${!x ? "已不在清单里" : v.from ? "已还" : "已换人"}</span>`;
     return `<tr${rowNav}><td class="nw"><b>${esc(v.id)}</b>${tag}</td>
-      <td class="sm nw">${tsMD(v.first)} – ${tsMD(v.last)}</td><td class="sm nw">${lend}</td><td class="r">${v.hours} 小时</td><td class="r">${fpct(v.frac?.job)}</td><td class="r">${fpct(v.frac?.keepalive)}</td><td class="r">${v.util_job != null ? Math.round(v.util_job) + "%" : "—"}</td></tr>`; }).join("");
+      <td class="sm nw">${tsMD(v.first)} – ${tsMD(v.last)}</td><td class="sm nw">${lend}</td><td class="r" data-label="${esc(t("member.dir_usg_col_data"))}">${v.hours} 小时</td><td class="r" data-label="${esc(t("member.dir_usg_col_job"))}">${fpct(v.frac?.job)}</td><td class="r" data-label="${esc(t("member.dir_usg_col_ka"))}">${fpct(v.frac?.keepalive)}</td><td class="r" data-label="${esc(t("member.dir_usg_col_util"))}">${v.util_job != null ? Math.round(v.util_job) + "%" : "—"}</td></tr>`; }).join("");
   const lg = d.total?.frac?.lent ? `<span><span class="dot hatch" style="background:${PSC.lent}"></span>借出</span>` : "";
   return `<div class="sm" style="margin-bottom:8px">${fSum(d.total)}${(d.total?.n && lendLines(d.total).length) ? ` · ${esc(lendLines(d.total).join("、"))}` : ""}</div><div class="dbars" style="--mx:${mx}">${cols}</div><div class="hax">${ax}</div>${fLegend(lg)}
     ${rows ? `<div class="scroll" style="margin-top:8px"><table class="usgtbl"><tr class="m-hd"><th>服务器</th><th>用的日子</th><th>借来 / 借出</th><th class="r">有数据</th><th class="r">实验</th><th class="r">只有保活</th><th class="r">实验时利用率</th></tr>${rows}</table></div>` : ""}`;
@@ -774,15 +774,15 @@ function directoryDrawer(d) {
   const u = people.has(n) ? directoryAccount(n, L) : null;
   const usage = !u || d.section !== "account";
   const p = fops().people?.[n] || (L?.people?.includes(n) ? {slots: []} : null);
-  const info = u ? `看板账号 ${u.name}` : "";       // 账号的事在标题下单独一行写明是看板账号（#15）
+  const info = u ? t("member.dir_board_account_named", {name: u.name}) : "";       // 账号的事在标题下单独一行写明是看板账号（#15）
   const status = u
     ? `<div class="directory-status sm"><span class="mut">${esc([info, L.roles[u.role] || u.role].filter(Boolean).join(" · "))}</span>${accStatus(u)}</div>`
     : "";
   const paths = [DH.person(n) + "/account", DH.person(n)];
-  const tabs = u && n ? `<nav class="ftabs drawer-tabs" aria-label="详情分区">${["账号与权限", "服务器与用量"].map((label, i) =>
-    `<a class="ftab${i === Number(Boolean(usage)) ? " on" : ""}" href="${esc(paths[i])}"${i === Number(Boolean(usage)) ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>` : "";
+  const tabs = u && n ? `<nav class="ftabs drawer-tabs" aria-label="${esc(t("member.dir_tabs_aria"))}">${[t("member.dir_tab_account"), t("member.dir_tab_usage")].map((label, i) =>
+    `<a class="ftab${i === Number(Boolean(usage)) ? " on" : ""}" href="${esc(paths[i])}"${i === Number(Boolean(usage)) ? ' aria-current="page"' : ""}>${esc(label)}</a>`).join("")}</nav>` : "";
   if (d.section === "account" && !u && !L && ACC.load.users) {
-    return dHead(pfav(n), esc(n), "") + '<div class="db"><div class="empty">读取账号中…</div></div>';
+    return dHead(pfav(n), esc(n), "") + `<div class="db"><div class="empty">${esc(t("member.dir_loading_account"))}</div></div>`;
   }
   const error = ME?.scopes.includes("admin") && ACC.loadError.users;
   const linkError = accErr(error);
@@ -791,10 +791,10 @@ function directoryDrawer(d) {
   // 开通后账号刷新可能已经合卡，设置码仍留在发起的人员抽屉。
   const setup = n && ACC.show?.subject === n ? accShow("code", "onboard") : "";
   const openAccount = setup || (L?.person_choices?.includes(n) && !u
-    ? `<div class="row wrap"><span class="sm mut">未开通</span>${onboardPop(n)}</div>` : "");
-  const onboard = openAccount ? dSec("看板账号", openAccount) : "";
+    ? `<div class="row wrap"><span class="sm mut">${esc(t("member.dir_not_created"))}</span>${onboardPop(n)}</div>` : "");
+  const onboard = openAccount ? dSec(t("member.dir_board_account"), openAccount) : "";
   return dHead(pfav(n), esc(n), "", right,
-    isMe ? '<span class="chip">我</span>' : "", status) + tabs + `<div class="db">${linkError}${!usage && u.fleet_person_error ? `<p class="rn-err">${esc(u.fleet_person_error)}</p>` : ""}${onboard}${usage ? (D.fleet && !D.fleet.error ? personSections(n, p, u) : dSec("服务器与用量", '<p class="sm mut">暂未读到组内服务器数据。</p>')) : accountSections(u, L)}</div>`;
+    isMe ? `<span class="chip">${esc(t("member.dir_me"))}</span>` : "", status) + tabs + `<div class="db">${linkError}${!usage && u.fleet_person_error ? `<p class="rn-err">${esc(u.fleet_person_error)}</p>` : ""}${onboard}${usage ? (D.fleet && !D.fleet.error ? personSections(n, p, u) : dSec(t("member.dir_tab_usage"), `<p class="sm mut">${esc(t("member.dir_no_fleet_data"))}</p>`)) : accountSections(u, L)}</div>`;
 }
 function personSections(n, p, u) {
   const hasAccount = !!u;

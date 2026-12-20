@@ -302,6 +302,7 @@ class ColabGrabStateMachineTest(MediumTest):
                 now_t += 600
             self.assertTrue(er["tripped"])
             notify_mock.assert_called_once()
+            self.assertIn("Auto-Grab paused", notify_mock.call_args.args[1].render("en"))
         self.assertEqual(CLP.get_pool_host_view(pid, who=alice, t=now_t)["grab"]["tasks"][0]["status"], "tripped")
 
     def test_lost_ack_freezes_needs_reconcile_and_never_reopens(self) -> None:
@@ -1057,6 +1058,7 @@ class ColabHostRedteamRegressionTest(MediumTest):
                     AG.provider_record_heartbeat(pid, {**_sample(cur_t), "reconciled": True, "sessions_ok": True, "sessions": [{"name": "labmon-pool-alice-r9", "endpoint": "e9", "accel": "T4"}]}, provider_id="p1", t=cur_t)
                     CLP.colab_grab_tick(pid, t=cur_t)
             notify_m.assert_called_once()
+            self.assertIn("confirm shutdown", notify_m.call_args.args[1].render("en"))
         AG.provider_poll(pid, timeout=0.0, t=cur_t + 1)
         cur_t += 1000
         AG.provider_record_heartbeat(pid, {**_sample(cur_t), "reconciled": True, "sessions_ok": True, "sessions": [{"name": "labmon-pool-alice-r9", "endpoint": "e9", "accel": "T4"}]}, provider_id="p1", t=cur_t)
@@ -1369,6 +1371,7 @@ class ColabHostSystemConvergenceTest(MediumTest):
                         provider_id="p1", t=T0 + 25 + step * 10,
                     )
             notify_m.assert_called_once()
+            self.assertIn("failed agent registrations", notify_m.call_args.args[1].render("en"))
         wc_end = CLP.get_pool_host_view(pid, who=alice, t=T0 + 60)["warm_cards"][0]
         self.assertEqual(wc_end["state"], "releasing")
 

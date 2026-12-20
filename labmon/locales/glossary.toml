@@ -1,5 +1,12 @@
 # 独立标签按此表翻译。句中按语境调整词形和大小写。
 [terms]
+"共享盘" = "Shared Drive"
+"提醒线" = "Alert Threshold"
+"掉线" = "Offline"
+"恢复连接" = "Back Online"
+"租期" = "Lease"
+"供给端" = "Provider"
+"推送" = "Push Notifications"
 "算力池" = "GPU Pool"
 "自动抢卡" = "Auto-Grab"
 "续租" = "Renew"

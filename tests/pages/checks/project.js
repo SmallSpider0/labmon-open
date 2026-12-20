@@ -111,11 +111,11 @@ function registerProjectOverview(ctx) {
   });
   t("project", "任务明细（全部）：预计时长、已用 / 实际、开始与结束按 tsNear", () => {
     run(P, 'SS.set("jobsOpen", true); LS.get = (k, d) => k === "filter" ? "all" : d; render()'); const h = app(P); clean(h, "任务明细");
-    has(h, `<td class="r">${run(P, "dur(28.5 * 60)")}</td>`, "实际");
-    has(h, `<td class="r hide-sm">${run(P, `tsNear(${NOW - 5 * H})`)}</td><td class="r">${run(P, `tsNear(${NOW - 4.5 * H})`)}</td>`, "开始 / 结束");
-    has(h, `<td class="r">${run(P, "dur(120 * 60)")}</td>`, "已用"); has(h, `清单估时 ${run(P, "dur(300 * 60)")}，预计按同 tag alpha-train 近 11 个`, "估时提示");
+    has(h, `<td class="r" data-label="已用/实际">${run(P, "dur(28.5 * 60)")}</td>`, "实际");
+    has(h, `<td class="r hide-sm">${run(P, `tsNear(${NOW - 5 * H})`)}</td><td class="r" data-label="结束/预计">${run(P, `tsNear(${NOW - 4.5 * H})`)}</td>`, "开始 / 结束");
+    has(h, `<td class="r" data-label="已用/实际">${run(P, "dur(120 * 60)")}</td>`, "已用"); has(h, `清单估时 ${run(P, "dur(300 * 60)")}，预计按同 tag alpha-train 近 11 个`, "估时提示");
     has(h, "被终止"); has(h, "暂停中");
-    has(h, `<td class="r">—</td>`, "没有估时");
+    has(h, `<td class="r" data-label="预计">—</td>`, "没有估时");
   });
 }
 
@@ -765,13 +765,13 @@ function registerProjectStorageAndPools(ctx) {
   });
   t("sparse", "项目缺省快照：探针失败、已归还、缺清单、没有任务、暂时没实验", () => {
     const Q = pjCtx(PJS, {colors: {}, events: {}, occ: {}}); const h = app(Q); clean(h, "项目页");
-    has(h, "已归还"); has(h, run(Q, "NO_WORK")); has(h, "采集超时"); has(h, "没跑完");
+    has(h, "已归还"); has(h, run(Q, "noWorkLabel()")); has(h, "采集超时"); has(h, "没跑完");
     has(h, `<div class="v">—</div>`, "全部完成没有预计");
     const Q2 = pjCtx(PJS, {}); clean(app(Q2), "events 为空对象");
   });
   t("sparse", "车道都收起了（#117：清单都跑完一天以上，快照里一条车道、一个任务也没有，主机还在）：照常画、标暂时没实验", () => {
     const Q = pjCtx({...PJS, lanes: [], jobs: [], alerts: []}, {colors: {}, events: {}, occ: {}}); const h = app(Q); clean(h, "项目页");
-    has(h, run(Q, "NO_WORK")); has(h, "采集超时", "主机照列");
+    has(h, run(Q, "noWorkLabel()")); has(h, "采集超时", "主机照列");
     run(Q, 'LS.get = (k, d) => k === "filter" ? "all" : d; render()'); clean(app(Q), "任务明细筛全部");
   });
   t("project", "项目页的算力池（#24、#671）：池里没有这个项目的共享清单时顶栏不列它，不画进时间线，资源小图不画它", () => {

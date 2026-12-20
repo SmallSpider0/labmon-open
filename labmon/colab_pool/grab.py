@@ -9,6 +9,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from ..i18n import notice
 from .. import colab_cli as CC
 from .. import fleetgrab as FG
 from .. import lease as LS
@@ -327,7 +328,7 @@ def _apply_grab_failure(
         reply.grab["error_streak"] = int(reply.grab.get("error_streak") or 0) + 1
         reply.out.update(action="tripped" if tripped else "error_retry", err_count=err_cnt, tripped=tripped)
         if tripped:
-            msg = f"Colab 池 {reply.pid} 自动抢卡连续 {err_cnt} 次出错已熔断暂停（{detail or err_kind or '未知异常'}）"
+            msg = notice("grab", pool=reply.pid, count=err_cnt, reason=detail or err_kind or notice("unknown"))
             reply.events.append({"kind": "grab", "host": reply.pid, "who": reply.owner, "msg": msg})
             notify_msg = (reply.owner, msg)
     return notify_msg
@@ -1494,7 +1495,7 @@ def _handle_stop_ack(
                     out["stop_fail_count"] = cnt
                     if cnt >= GRAB_STOP_ALERT_STREAK and not card.get("release_alerted"):
                         card["release_alerted"] = True
-                        notify_msg = (owner, f"Colab 池连续 {cnt} 次停卡未确认，请核对托管会话，避免继续消耗 CU。")
+                        notify_msg = (owner, notice("stop", count=cnt))
         _record_processed_op(grab, op_id, "stop", out, ts)
         _save_grab_in_tx(conn, pid, pstate, grab, now)
 

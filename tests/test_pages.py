@@ -197,7 +197,11 @@ class PagesTest(LargeTest):
                 self.assertRegex(s, r'const postJSON = \(url, body = \{\}, how\) => api\(url, \{method: "POST", headers: \{"Content-Type": "application/json"\}')
             # 请求都经 api（连不上时说人话、按需重试，#177）：模板里不另写 fetch；“看板服务连不上”的说法只在 common.js 的 netText
             self.assertEqual(len(re.findall(r"\bfetch\(", s)), int(f == "common.js"), f)
-            self.assertEqual(s.count("看板服务连不上"), int(f == "common.js"), f)
+            self.assertEqual(s.count("看板服务连不上"), 0, f)
+            if f == "common.js":
+                self.assertIn('t("common.net_down")', s)
+                zh_common = json.loads(Path(ROOT, "labmon/locales/zh-CN/common.json").read_text(encoding="utf-8"))
+                self.assertTrue(zh_common["net_down"].startswith("看板服务连不上"))
 
     def test_urls_relative(self):
         """页面上的请求、链接与 iframe 都写相对地址（#165）：TX 的 nginx 把公网入口挂在 /<前缀>/ 下，以 / 开头的会跑出前缀。
@@ -2080,7 +2084,7 @@ class HostMaintenancePageTest(LargeTest):
             "console.log(JSON.stringify({\n"
             "  homeHasBoth: home.includes('var(--vram-unknown)') && home.includes('进程不可见') && home.includes('外部占卡') && home.includes('查询失败 · 维持暂停'),\n"
             "  hpUNeutral: hpU.includes('var(--vram-unknown)') && hpU.includes('hatch-soft') && !hpU.includes('外部占卡') && !hpU.includes('NaN') && !hpU.includes('undefined'),\n"
-            "  hpUNoZero: jTblU.includes('— <span class=\"mut\">/ —</span>') && dTblU.includes('<td class=\"r\">—</td>') && !/(?:^|[^\\d.])0(?:\\.0)?\\s*GiB/.test(jTblU),\n"
+            "  hpUNoZero: jTblU.includes('— <span class=\"mut\">/ —</span>') && dTblU.includes('<td class=\"r\" data-label=\"显存峰值\">—</td>') && !/(?:^|[^\\d.])0(?:\\.0)?\\s*GiB/.test(jTblU),\n"
             "  hpEWarn: hpE.includes('var(--warn)') && hpE.includes('外部占卡暂停放行'),\n"
             "  hpANeutral: hpA.includes('var(--vram-unavail)') && hpA.includes('查询失败 · 维持暂停') && !hpA.includes('外部占卡'),\n"
             "  projFoldOnlyExt: resFold.includes('wsl-external') && !resFold.includes('wsl-unknown') && !resFold.includes('wsl-unavail'),\n"
@@ -2262,6 +2266,134 @@ class HostMaintenancePageTest(LargeTest):
             self.assertTrue(v, f"overview i18n 断言失败 {k}: {res}")
         css = (C.HERE / "overview.css").read_text(encoding="utf-8")
         self.assertIn(".dkp td[data-label]::before { content: attr(data-label);", css)
+
+    def test_i18n_member_pages_english_and_iframe_sync(self):
+        """#1491 PR 2：五大成员高频页英文渲染零裸 key/NaN/undefined，项目页 iframe 跟随同步且 .jdet data-label 英文化。"""
+        ov = C.render_page("overview.html", S.overview_colab())
+        pg = C.render_page("page.html", S.project())
+        js = (
+            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const om=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/),pm=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b)[a-z0-9_]+\\b/;\n"
+            "const okPage=s=>!keyRe.test(s)&&!s.includes('NaN')&&!s.includes('undefined');\n"
+            "const O=mkCtx(om[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,lang:'en',resolved_lang:'en'}});\n"
+            "run(O,'setLangPref(\"en\");ACC.at.me=1;ACC.me={...ME,sessions:[],tokens:[],role:\"admin\"};');\n"
+            "const go=h=>{O.location.hash=h;run(O,'render(true)');return O.document.getElementById('view').innerHTML;};\n"
+            "const homeH=go('#/'),diskH=go('#/disk'),meH=go('#/me'),colabH=go('#/colab');\n"
+            "const P=mkCtx(pm[1],inp.pjData,{filename:'page.js',path:'/p/proj-a/',hash:'',me:{...ADMIN_ME,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "run(P,'SS.set(\"jobsOpen\",true);window.langSyncFromParent(\"en\",\"en\")');\n"
+            "const projH=P.document.getElementById('app').innerHTML;\n"
+            "console.log(JSON.stringify({\n"
+            "  homeOk:okPage(homeH)&&(homeH.includes('Setup checklist')||homeH.includes('Overview')),\n"
+            "  diskOk:okPage(diskH)&&!diskH.includes('一键复制引用')&&!diskH.includes('Copy reference'),\n"
+            "  meOk:okPage(meH)&&(meH.includes('Sessions')||meH.includes('Account')||meH.includes('Password')),\n"
+            "  colabOk:okPage(colabH)&&colabH.includes('Colab'),\n"
+            "  projOk:okPage(projH)&&P.document.documentElement.lang==='en'&&projH.includes('data-label=\"Est.\"')&&projH.includes('data-label=\"Used/Act.\"')&&projH.includes('data-label=\"End/ETA\"'),\n"
+            "  projSync:!projH.includes('任务明细')&&/job details/i.test(projH),\n"
+            "  rawKeys:{home:homeH.match(keyRe)?.[0],disk:diskH.match(keyRe)?.[0],me:meH.match(keyRe)?.[0],colab:colabH.match(keyRe)?.[0],proj:projH.match(keyRe)?.[0]}}));\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov, "pg": pg, "ovData": S.overview_colab(), "pjData": S.project()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k in ("homeOk", "diskOk", "meOk", "colabOk", "projOk", "projSync"):
+            self.assertTrue(res[k], f"member pages en 断言失败 {k}: {res}")
+        self.assertIn(".jdet td[data-label]::before { content: attr(data-label);", (C.HERE / "page.css").read_text(encoding="utf-8"))
+
+    def test_i18n_invite_guide_seg_isolated(self):
+        """#1491 PR 2：中文管理员界面切 .seg 复制英文指引，不调用 setLangPref、不改全局语言，预览与复制一致且 .secret 保持 3 按钮。"""
+        ov = C.render_page("overview.html", S.overview())
+        users_listing = {"roles": {"user": "成员", "admin": "管理员"}, "scope_info": {}, "admins": 1, "people": ["amy"], "person_choices": [],
+                         "board": {"lan_url": "http://127.0.0.1:8780"},
+                         "users": [{"name": "amy", "fleet_person": "amy", "role": "user", "hosts": ["srv-a"], "pools": [], "projects": [], "sessions": [], "tokens": []}]}
+        js = (
+            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const calls=[],A=mkCtx(m[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/people/amy/account',\n"
+            "  me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'},\n"
+            "  fetch:(u,o)=>{calls.push([u,o?.body]);const body=String(u).includes('users')?inp.users:{code:'NEW-CODE'};return Promise.resolve({ok:true,status:200,json:()=>Promise.resolve(body)});}});\n"
+            "run(A,`render(true);ACC.at.users=1;ACC.users=${JSON.stringify(inp.users)};ACC.show={page:'users',k:'code',where:'list',name:'amy',v:'SECRET-CODE-9999'};render(false)`);\n"
+            "const zhDrw=A.document.getElementById('drwp').innerHTML;\n"
+            "const secretBlock=(zhDrw.match(/<div class=\"secret\"[\\s\\S]*?<\\/div><\\/div>/)||[''])[0];\n"
+            "run(A,'accAct(\"guide-lang\",{lang:\"en\",ctx:\"user:amy\"})');\n"
+            "const enDrw=A.document.getElementById('drwp').innerHTML;\n"
+            "const preMatch=enDrw.match(/<div class=\"guide-lang-bar\"[\\s\\S]*?<pre class=\"account-ai-pre\">([\\s\\S]*?)<\\/pre>/);\n"
+            "const copyMatch=enDrw.match(/class=\"secret\"[\\s\\S]*?data-copy=\"([^\"]+)\"[^>]*>Copy setup guide<\\/button>/);\n"
+            "const unesc=s=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'\"').replace(/&#39;/g,\"'\").replace(/&amp;/g,'&');\n"
+            "const preTxt=preMatch?unesc(preMatch[1]):'',copyTxt=copyMatch?unesc(copyMatch[1]):'';\n"
+            "console.log(JSON.stringify({\n"
+            "  secret3:(secretBlock.match(/<button\\b/g)||[]).length===3,\n"
+            "  segOutside:!secretBlock.includes('data-acc=\"guide-lang\"')&&enDrw.includes('data-acc=\"guide-lang\"'),\n"
+            "  globalZh:A.document.documentElement.lang==='zh-CN'&&run(A,'ME.lang')==='zh-CN'&&!calls.some(c=>String(c[0]).includes('api/me/lang')),\n"
+            "  exactMatch:preTxt.length>40&&preTxt===copyTxt,\n"
+            "  enNoHan:!/[\\u4e00-\\u9fff]/.test(copyTxt)&&copyTxt.includes('setup code')&&copyTxt.includes('not your password')&&!copyTxt.includes('SECRET-CODE-9999'),\n"
+            "  noSelect:!enDrw.includes('<select')}));\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov, "ovData": S.overview(), "users": users_listing})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"invite guide seg 断言失败 {k}: {res}")
+
+    def test_i18n_onboard_and_colab_prompts_bilingual(self):
+        """#1491 PR 2：中文界面下六类 AI 接入提示词可显式生成英文且零中文/零裸 key，普通成员 Colab 提示词不含池主供给端命令或凭据。"""
+        ov = C.render_page("overview.html", S.overview())
+        js = (
+            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const O=mkCtx(m[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
+            "const kinds=['setup','host','project','colab','colab_member','colab_drive_setup'];\n"
+            "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b)[a-z0-9_]+\\b/;\n"
+            "const out=kinds.map(k=>[k,run(O,`aiOnboardPrompt('https://board.example','public',{kind:'${k}',poolId:'pool-1',poolLabel:'Demo Pool',member:'amy',poolRoot:'/drive/root',hasDrive:true,lang:'en'})`)]);\n"
+            "const cmEn=run(O,`colabMemberOnboardPrompt({pool_id:'pool-1',label:'Demo Pool',drive_root:'/drive/root',drive_share_ready:true,drive_sync_ready:true},{lang:'en'})`);\n"
+            "const bad=out.filter(([,s])=>/[\\u4e00-\\u9fff]/.test(s)||keyRe.test(s)||!s).map(([k])=>k);\n"
+            "const leaks=['colab host token','colab host install','colab host status','colab login','lmcp_','Bearer '].filter(w=>cmEn.includes(w));\n"
+            "console.log(JSON.stringify({globalZh:run(O,'langResolved()')==='zh-CN',bad,leaks,cmClean:!/[\\u4e00-\\u9fff]/.test(cmEn)&&cmEn.includes('pool-1')}));\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov, "ovData": S.overview()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertTrue(res["globalZh"])
+        self.assertEqual(res["bad"], [], res)
+        self.assertEqual(res["leaks"], [], res)
+        self.assertTrue(res["cmClean"], res)
+
+    def test_i18n_visual_review_8_fixes(self):
+        """#1491 PR 2：回归浏览器验收查出的 8 项双语漏翻/重复单位/裁切问题。"""
+        ov = C.render_page("overview.html", S.overview_colab())
+        js = (
+            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const han=/[\\u4e00-\\u9fff]/;\n"
+            "const O=mkCtx(m[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/me',me:{...ADMIN_ME,account:true,role:'admin',role_name:'管理员',entry:'lan',entry_name:'内网入口',lang:'en',resolved_lang:'en'}});\n"
+            "run(O,'setLangPref(\"en\");ACC.at.me=1;ACC.me={...ME,sessions:[{id:\"s1\",t:D.generated-60,entry:\"lan\",entry_name:\"内网入口\",this:true}],tokens:[]};render(true);');\n"
+            "const sideH=O.document.getElementById('side').innerHTML,meH=O.document.getElementById('view').innerHTML;\n"
+            "const grabErr=run(O,'colabFriendlyErr(\"档位 A100:hm 满卡/无余量（412），冷却 120 秒后顺延/重试\")');\n"
+            "const attT=run(O,'colabGrabAttTitle({tripped:true,title:\"自动抢卡已暂停\"})');\n"
+            "const ws=run(O,'[\"excl\",\"fair\",\"cpu\",\"paused\",\"dep_fail\",\"miss\",\"lease\"].map(s=>waitStateMeta({state:s}).label)');\n"
+            "const tags=run(O,'hostTags({id:\"h1\",pool_id:\"shared\",pool_label:\"A6000\",tags:[{k:\"tenancy\",text:\"池·A6000\",tip:\"所属共有算力池：A6000\"},{k:\"lifetime\",text:\"限时归还\",tip:\"x\"}]})');\n"
+            "const bTags=run(O,'hostTags({id:\"h2\",borrow:{holder:\"OWNER\",since:D.generated-60},tags:[{k:\"tenancy\",text:\"借自 OWNER\",tip:\"x\"}]})');\n"
+            "const dk=run(O,'[diskNodeLabel(\"公共\"),diskNodeLabel(\"公共资源\",\"public\"),diskNodeLabel(\"系统与未归属\",\"misc\"),diskNodeLabel(\".tmp 缓存\")]');\n"
+            "const ht=run(O,'[\"sched\",\"disk_overview\",\"colab_queue_grab\"].map(helpTip)');\n"
+            "const cbBal=run(O,'t(\"colab.sw_head_bal\",{cu:\"<b>505.5</b>\"})');\n"
+            "const popH=run(O,'popX');\n"
+            "console.log(JSON.stringify({\n"
+            "  cancelOk:popH.includes('Cancel')&&!popH.includes('取消'),\n"
+            "  cuOk:cbBal==='Total <b>505.5</b> CU'&&!cbBal.includes('CU CU'),\n"
+            "  grabOk:attT==='Auto-grab paused'&&!han.test(grabErr)&&!grabErr.includes('，')&&grabErr.includes('Tier '),\n"
+            "  wsOk:ws.every(x=>x&&!han.test(x)),\n"
+            "  tagsOk:tags.includes('A6000')&&!tags.includes('池·')&&!tags.includes('限时归还')&&bTags.includes('OWNER')&&!bTags.includes('借自'),\n"
+            "  dkOk:JSON.stringify(dk)===JSON.stringify(['Public','Shared resources','System & unattributed','.tmp cache']),\n"
+            "  meOk:!sideH.includes('管理员')&&!sideH.includes('内网入口')&&!meH.includes('管理员')&&!meH.includes('内网入口')&&meH.includes('Admin'),\n"
+            "  htOk:ht.every(x=>x.includes('About ')&&!han.test(x))}));\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov, "ovData": S.overview_colab()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"visual review 8 fixes 失败 {k}: {res}")
+        css = (C.HERE / "overview.css").read_text(encoding="utf-8")
+        self.assertIn("minmax(204px, max-content)", css)
 
 if __name__ == "__main__":
     unittest.main()

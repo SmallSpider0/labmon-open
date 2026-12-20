@@ -843,8 +843,9 @@ class Project(_Collector):
         if not to:
             return []
         handled: list[str] = []
-        thread = notify([f"{self.cfg.get('title') or self.id}：{m}" for m in new_msgs],
-                        to=to, cat="project_alert", handled=handled.extend)
+        title = {"project": self.cfg.get("title") or self.id}
+        messages: list[str] = [i18n.notice("project", title="project_title", title_params=title, message=m) for m in new_msgs]
+        thread = notify(messages, to=to, cat="project_alert", handled=handled.extend)
         if receipt_keys:
             # 整批被拦截也记账，避免每轮重复审计。备用节点或禁用通知时留待重试。
             if thread is None and not handled:

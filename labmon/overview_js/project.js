@@ -2,7 +2,7 @@
 const nrm = s => String(s ?? "").replace(/\/+$/, "");          // 目录比较时去掉末尾的 /
 const sameQ = (a, root, jobs) => nrm(a.root) === nrm(root) && a.queue === jobs;
 // 登记的停法（worker add --stop）：缺省 boundary（等当前任务跑完）不写
-const stopText = s => !s || s === "boundary" ? "" : s === "term" ? "暂停时优雅终止进程" : s.startsWith("file:") ? `暂停时写停止文件 ${s.slice(5)}` : s;
+const stopText = s => !s || s === "boundary" ? "" : s === "term" ? t("member.proj_stop_term") : s.startsWith("file:") ? t("member.proj_stop_file", {file: s.slice(5)}) : s;
 // 一条登记此刻的进度（项目抽屉的行、主机页「队列」、接上卡共用）：ln 对上的车道（项目快照里 主机 + root + 清单），run 在跑几个，left 还有几个没跑（含在跑的），idle 空着；说不出的为 null。
 // 在跑与没跑优先取车道；对不上车道、或车道这轮没读到（run、unfinished 为空值）时在用主机取 worker 状态：running 与 todo（这条清单还会跑的，在跑的在内；暂停、drain 的推演里没有，todo 里照样有），
 // todo 里没有的只有标了 empty 才算空着，否则说不出；已归还的对不上车道也说不出。/overview.json 的 todo 只带行数 n（#603），离线导出是全量、数 jobs
@@ -17,18 +17,18 @@ function regLeft(x, q, p, {liveOnly = false} = {}) {
 // 状态一格：运行中 N 个（还有 M 个没跑）、还有 N 个没跑、已休眠、空着、—
 function regState(L) {
   const {run, left, idle, sleeping} = L;
-  return run ? `<span class="badge b-ok">运行中 ${run} 个</span>${left > run ? ` <span class="sm">还有 ${left - run} 个没跑</span>` : ""}`
-    : left ? `<span class="badge b-warn">还有 ${left} 个没跑</span>`
-    : sleeping ? `<span class="badge b-mute" ${tip("空满 2 天已自动休眠：不占卡也不读状态目录，往清单里加任务自动唤醒")}>已休眠</span>`
-    : idle ? `<span class="badge b-mute" ${tip("清单里没有待办：不占卡，往清单里加任务就接着跑")}>空着</span>`
-    : `<span class="sm mut" ${tip("这条清单的进度没读到")}>—</span>`;
+  return run ? `<span class="badge b-ok">${esc(t("member.proj_reg_running", {n: run}))}</span>${left > run ? ` <span class="sm">${esc(t("member.proj_reg_left", {n: left - run}))}</span>` : ""}`
+    : left ? `<span class="badge b-warn">${esc(t("member.proj_reg_left", {n: left}))}</span>`
+    : sleeping ? `<span class="badge b-mute" ${tip(t("member.proj_reg_sleep_tip"))}>${esc(t("member.proj_reg_sleep"))}</span>`
+    : idle ? `<span class="badge b-mute" ${tip(t("member.proj_reg_idle_tip"))}>${esc(t("member.proj_reg_idle"))}</span>`
+    : `<span class="sm mut" ${tip(t("member.proj_reg_unk_tip"))}>—</span>`;
 }
 const regGpus = q => q.gpus == null || q.gpus === "" ? "" : [].concat(q.gpus).join(",");
 // 一条登记的一行（项目抽屉「展开」里，只读）：车道名、清单、状态，停法、限定卡、登记时刻
 function regRow(x, q, p) {
   const L = regLeft(x, q, p), so = stopText(q.stop), gp = regGpus(q);
-  const name = L.ln ? `<b>${esc(L.ln.label)}</b>` : `<span class="mut" ${tip("项目页的车道按登记生成：刚登记或刚换了主机，项目看板下一轮采集后出现在这台下面")}>下一轮采集后显示</span>`;
-  const ex = [so ? esc(so) : "", gp ? `限定卡 ${esc(gp)}` : "", q.added ? `${esc(q.added)} 登记` : ""].filter(Boolean);
+  const name = L.ln ? `<b>${esc(L.ln.label)}</b>` : `<span class="mut" ${tip(t("member.proj_reg_next_poll_tip"))}>${esc(t("member.proj_reg_next_poll"))}</span>`;
+  const ex = [so ? esc(so) : "", gp ? esc(t("member.proj_reg_gpus", {gpus: gp})) : "", q.added ? esc(t("member.proj_reg_added", {at: q.added})) : ""].filter(Boolean);
   return `<div class="rg-row"><span class="ln">${name}</span><span class="rq"><code>${esc(nrm(q.root))}/<b>${esc(q.jobs)}</b></code></span><span class="rs">${regState(L)}</span>`
     + (ex.length ? `<span class="sm mut rx">${ex.join(" · ")}</span>` : "") + `</div>`;
 }
@@ -39,10 +39,13 @@ function regTally(x, qs, p) {
   return n;
 }
 // 项目「管理」抽屉每台主机一行的条与数：按在跑、在等、跑完、没读到分色（颜色与上面的图例同一份 REG_ST）
-const REG_ST = [["run", "在跑", "var(--ok)"], ["wait", "在等", "var(--warn)"], ["done", "跑完", "var(--faint)"], ["unk", "没读到进度", "var(--line)"]];
+const REG_ST = [["run", "member.proj_reg_st_run", "var(--ok)"], ["wait", "member.proj_reg_st_wait", "var(--warn)"], ["done", "member.proj_reg_st_done", "var(--faint)"], ["unk", "member.proj_reg_st_unk", "var(--line)"]];
 const tallyBar = (n, all) => segBar(all ? REG_ST.map(([k, , c]) => ({w: 100 * (n[k] || 0) / all, bg: c})) : [], {cls: "bar thin rg-bar"});
-const tallyHtml = (n, all) => `<span class="rg-n">${all} 条清单：${REG_ST.filter(([k]) => n[k]).map(([k, t, c]) => k === "unk" ? `<span class="mut" ${tip("这几条的进度没读到")}>${n[k]} 条${t}</span>`
-  : `<span style="color:${k === "done" ? "var(--muted)" : c}">${n[k]} ${t}</span>`).join(" · ")}</span>`;
+const tallyHtml = (n, all) => `<span class="rg-n">${esc(t("member.proj_reg_tally", {n: all}))}${REG_ST.filter(([k]) => n[k]).map(([k, lk, c]) => {
+  const lbl = t(lk);
+  return k === "unk" ? `<span class="mut" ${tip(t("member.proj_reg_tally_unk_tip"))}>${esc(t("member.proj_reg_tally_unk", {n: n[k], label: lbl}))}</span>`
+    : `<span style="color:${k === "done" ? "var(--muted)" : c}">${esc(t("member.proj_reg_tally_item", {n: n[k], label: lbl}))}</span>`;
+}).join(" · ")}</span>`;
 // 项目页收起的车道（只在登记里有的、跑完久了没动，collect._quiet；项目快照的 quiet）：抽屉的逐条清单不列
 const regQuiet = (p, x, q) => (p?.quiet || []).some(l => l.host === x.host && sameQ(l, q.root, q.jobs));
 /* 按主机换、不用一台（#95 起，#121 改成按主机，#133 改名）：「换到其他主机」= 这个项目在这台的清单全在目标主机上登记（worker add 把原来那份删掉），
@@ -54,7 +57,7 @@ const regHost = id => { const h = D.hosts.find(e => e.id === id); return h ? hos
 const regItem = (x, q) => ({host: x.host, root: q.root, jobs: q.jobs, project: q.project, stop: q.stop || null});
 const regMine = (hid, pid) => { const x = regOf(hid, pid); return x ? {x, qs: (x.queues || []).filter(q => q.project === pid)} : null; };
 // 一台主机此刻空着几张卡（复用 common.js 唯一 hostGpuCards.summary.avail 口径，同步排除整机独占、留卡排空与暂停放行卡）：「换到」与可用算力里给人挑主机用
-const freeCards = h => { const hc = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE}); return hc?.cards?.length ? `空 ${hc.summary.avail}/${hc.cards.length} 张卡` : ""; };
+const freeCards = h => { const hc = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE}); return hc?.cards?.length ? t("member.proj_free_cards", {avail: hc.summary.avail, total: hc.cards.length}) : ""; };
 // 能换去的主机：worker 目录相同（同一块共享盘，换过去时才删得掉原来那份）的别的在用主机；借来的只给别的项目用的置灰（worker 也会拒），drain、worker 没在跑的写在后面；
 // info 是给人挑的：空着几张卡、租期
 // 他人自动接入的组员服务器（#236）：前端双保险，不出现在 regTo / adoptCard / 可用算力勾选
@@ -72,38 +75,41 @@ function regTo(x, pid) {
     return !h?.pool_exclusive && !isOtherMemberAuto(h);       // 独占共有算力池与他人 member_auto 不能手动搬过去
   }).map(y => {        // 独立主机不列：不共享 worker 目录
     const h = D.hosts.find(e => e.id === y.host), b = h?.borrow, ov = h?.status?.overrides || [];
-    const no = b?.for?.length && !b.for.includes(pid) ? `借来的，只给 ${b.for.join("、")} 用`
-      : !projAllowsHost(pid, y.host) ? "不在本项目可用算力范围内，先在上方「可用算力」开启" : "";
-    const note = no || [ov.some(o => o.kind === "drain") ? "drain 中，不放行" : "", h?.worker_slow ? "worker 这一轮慢，写完状态后放行" : !h?.worker_up ? "worker 没在跑，拉起后放行" : ""].filter(Boolean).join("，");
+    const no = b?.for?.length && !b.for.includes(pid) ? t("member.proj_borrow_only", {list: b.for.join(t("member.proj_list_sep"))})
+      : !projAllowsHost(pid, y.host) ? t("member.proj_reg_out_of_scope") : "";
+    const note = no || [ov.some(o => o.kind === "drain") ? t("member.proj_reg_draining") : "", h?.worker_slow ? t("member.proj_reg_worker_slow") : !h?.worker_up ? t("member.proj_reg_worker_down") : ""].filter(Boolean).join(t("member.proj_comma_sep"));
     return {id: y.host, name: h ? hostShort(h) : y.label || y.host, no: !!no, note, info: [freeCards(h), h ? leaseText(h) : ""].filter(Boolean).join(" · ")};
   });
 }
 // 一台主机那一行的两个按钮（项目抽屉「主机与队列」）：「换到其他主机」（只有一台能去时直接写它的名字；一台都不能去时置灰、悬停说原因）、「不用这台」（这项目在这台有任务在跑时置灰，服务端再查一次）
 function regHostBtns(x, qs, p) {
   if (!canWrite(p.id)) return "";
-  const id = `${x.host}\n${p.id}`, to = regTo(x, p.id), ok = to.filter(t => !t.no), from = esc(regHost(x.host)), who = esc(pname(p.id)), n = qs.length;
+  const id = `${x.host}\n${p.id}`, to = regTo(x, p.id), ok = to.filter(opt => !opt.no), from = esc(regHost(x.host)), who = esc(pname(p.id)), n = qs.length;
   const run = qs.reduce((a, q) => a + (regLeft(x, q, p).run || 0), 0), gp = qs.filter(q => regGpus(q)).length;
   const da = `data-h="${esc(x.host)}" data-p="${esc(p.id)}"`;
   const b = (act, text, hint, dis) => `<button class="btn mini-btn" data-reg="${act}" ${da} ${dis ? "disabled" : ""} ${tip(hint)}>${text}</button>`;
-  const go = (act, text) => `<button class="btn pri" data-reg="${act}" ${da} ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "正在做…" : text}</button>`;
+  const go = (act, text) => `<button class="btn pri" data-reg="${act}" ${da} ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("member.proj_working") : text)}</button>`;
   const err = () => POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "";
-  const open = popIs("rmv", id), tgt = open && to.find(t => t.id === POP.to), tn = tgt ? `<b>${esc(tgt.name)}</b>` : "选好的那台";
-  const why = x.standalone ? "独立主机不共享 worker 目录，不能把登记搬到别的主机"
-    : !to.length ? "没有能换去的在用主机：要有使用权限，并与这台共用 worker 目录（同一块共享盘）" : `能换去的主机都不收它：${to.map(t => `${t.name}（${t.note}）`).join("、")}`;
-  const mvBtn = ok.length ? b("mv", ok.length === 1 ? `换到 ${esc(ok[0].name)}` : "换到其他主机", `把这项目在这台的 ${n} 条清单改到别的在用主机上跑`, false) : b("mv", "换到其他主机", why, true);
-  const pick = to.length > 1 ? `<div class="rg-tos">${to.map(t => `<label class="rg-to${t.no ? " mut" : ""}"><input type="radio" name="regto" data-regto="${esc(t.id)}"${POP?.to === t.id ? " checked" : ""}${t.no ? " disabled" : ""}>`
-    + `<b>${esc(t.name)}</b><span class="sm mut">${esc([t.info, t.note].filter(Boolean).join(" · "))}</span></label>`).join("")}</div>` : tgt?.info || tgt?.note ? `<div class="sm mut">${esc([tgt.info, tgt.note].filter(Boolean).join(" · "))}</div>` : "";
+  const open = popIs("rmv", id), tgt = open && to.find(opt => opt.id === POP.to), tn = tgt ? `<b>${esc(tgt.name)}</b>` : esc(t("member.proj_reg_chosen_host"));
+  const why = x.standalone ? t("member.proj_reg_mv_standalone")
+    : !to.length ? t("member.proj_reg_mv_none") : t("member.proj_reg_mv_blocked", {list: to.map(opt => t("member.proj_reg_mv_blocked_item", {name: opt.name, note: opt.note})).join(t("member.proj_list_sep"))});
+  const mvBtn = ok.length ? b("mv", ok.length === 1 ? esc(t("member.proj_reg_mv_one", {host: ok[0].name})) : esc(t("member.proj_reg_mv_other")), t("member.proj_reg_mv_tip", {n}), false) : b("mv", esc(t("member.proj_reg_mv_other")), why, true);
+  const pick = to.length > 1 ? `<div class="rg-tos">${to.map(opt => `<label class="rg-to${opt.no ? " mut" : ""}"><input type="radio" name="regto" data-regto="${esc(opt.id)}"${POP?.to === opt.id ? " checked" : ""}${opt.no ? " disabled" : ""}>`
+    + `<b>${esc(opt.name)}</b><span class="sm mut">${esc([opt.info, opt.note].filter(Boolean).join(" · "))}</span></label>`).join("")}</div>` : tgt?.info || tgt?.note ? `<div class="sm mut">${esc([tgt.info, tgt.note].filter(Boolean).join(" · "))}</div>` : "";
+  const mvNote = to.length > 1 ? t("member.proj_reg_mv_note_pick", {who: `<b>${who}</b>`, from: `<b>${from}</b>`, n}) : t("member.proj_reg_mv_note_to", {who: `<b>${who}</b>`, from: `<b>${from}</b>`, n, to: tn});
+  const mvSub = [run ? t("member.proj_reg_mv_run", {from, run, to: tn}) : t("member.proj_reg_mv_pending", {to: tn}), gp ? t("member.proj_reg_mv_gpus", {n: gp, from}) : "",
+    t("member.proj_reg_mv_stop_notify")].filter(Boolean).join(t("member.proj_sent_sep"));
   const mv = popConfirm(mvBtn, open, !open ? "" :
-    `<div class="rn-note">把 <b>${who}</b> 在 <b>${from}</b> 上的 ${n} 条清单改到${to.length > 1 ? "哪台跑：" : ` ${tn} 跑`}</div>${pick}
-    <div class="sm mut">${[run ? `${from} 上正在跑的 ${run} 个跑完再走，没跑的到 ${tn} 接着跑` : `没跑的到 ${tn} 接着跑`, gp ? `${gp} 条原来限定了 ${from} 的卡号，换过去不限` : "",
-      "暂停时怎么停跟着走；实验会话会收到一条消息"].filter(Boolean).join("。")}。</div>${err()}`, go("mvgo", "换过去"), true);
+    `<div class="rn-note">${mvNote}</div>${pick}<div class="sm mut">${mvSub}${t("member.proj_sent_end")}</div>${err()}`, go("mvgo", t("member.proj_reg_mv_go")), true);
   const proxyRm = !x.standalone && x.state === "active" && x.stale;
   const blocking = proxyRm
     ? qs.reduce((a, q) => a + (regLeft(x, q, p, {liveOnly: true}).run || 0), 0) : run;
-  const pool = x.state === "pool", dom = x.host === DOMAIN_ID, rmText = dom ? "撤回共享清单" : pool ? "从算力池撤回" : "不用这台";
-  const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", rmText, blocking ? `有 ${blocking} 个任务在跑：先暂停或等跑完` : `${from} 不再跑这项目的 ${n} 条清单（清单文件、结果和日志都不删）`, !!blocking), popIs("rrm", id), !popIs("rrm", id) ? "" :
-    `<div class="rn-note">${dom ? `把 <b>${who}</b> 的 ${n} 条同盘共享清单撤回：这块共享盘上各台不再认领其中的任务` : pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：池内各台不再认领其中的任务` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${proxyRm ? "（可经同盘在用主机代办）" : x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
-    <div class="sm mut">清单文件、结果和日志都不删；要再用，可在实验会话重新提交清单。有任务在跑时会拒绝。实验会话会收到一条消息。</div>${err()}`, go("rmgo", rmText));
+  const pool = x.state === "pool", dom = x.host === DOMAIN_ID, rmText = t(dom ? "member.proj_reg_rm_shared" : pool ? "member.proj_reg_rm_pool" : "member.proj_reg_rm_host");
+  const rmNote = dom ? t("member.proj_reg_rm_note_dom", {who: `<b>${who}</b>`, n})
+    : pool ? t("member.proj_reg_rm_note_pool", {who: `<b>${who}</b>`, n})
+    : t("member.proj_reg_rm_note_host", {from: `<b>${from}</b>`, who: `<b>${who}</b>`, n, proxy: proxyRm ? t("member.proj_reg_rm_proxy_stale") : x.state === "active" ? "" : t("member.proj_reg_rm_proxy")});
+  const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", esc(rmText), blocking ? t("member.proj_reg_rm_busy_tip", {n: blocking}) : t("member.proj_reg_rm_tip", {from: regHost(x.host), n}), !!blocking), popIs("rrm", id), !popIs("rrm", id) ? "" :
+    `<div class="rn-note">${rmNote}</div><div class="sm mut">${esc(t("member.proj_reg_rm_keep"))}</div>${err()}`, go("rmgo", rmText));
   return `<div class="rg-b">${mv}${rm}</div>`;
 }
 async function regPost(act, body) {
@@ -123,7 +129,7 @@ async function regAct(act, d) {
   else {
     if (!P) return;
     if (act === "mvgo" && !regTo(x, d.p).some(t => t.id === P.to && !t.no)) {
-      P.err = "选一台现在能换去的主机"; return render(false);
+      P.err = t("member.proj_reg_pick_target"); return render(false);
     }
     P.busy = true; P.err = null; render(false);
     try {
@@ -155,7 +161,7 @@ function adoptCard(h) {
   const row = (x, q) => {
     const id = regId(x, q), L = regLeft(x, q, D.projects.find(p => p.id === q.project));
     const bNo = only && !only.includes(q.project), sNo = !projAllowsHost(q.project, h.id), no = bNo || sNo;
-    const why = bNo ? `这台是借来的，只给 ${only.join("、")} 用` : sNo ? "当前主机不在该项目的可用算力范围内，请先在项目「管理 → 主机与队列 → 可用算力」开启" : "";
+    const why = bNo ? t("member.proj_borrow_only_this", {list: only.join(t("member.proj_list_sep"))}) : sNo ? t("member.proj_adopt_out_of_scope") : "";
     if (!(id in ADOPT.sel)) ADOPT.sel[id] = !no && L.left > 0;
     return `<label class="rg-row ad-row${no ? " mut" : ""}" ${why ? tip(why) : ""}><input type="checkbox" data-adopt="${esc(id)}"${ADOPT.sel[id] && !no ? " checked" : ""}${no ? " disabled" : ""}>
       <span class="rq"><code>${esc(nrm(q.root))}/<b>${esc(q.jobs)}</b></code></span><span class="rs">${regState(L)}</span></label>`;
@@ -165,23 +171,25 @@ function adoptCard(h) {
     for (const q of x.queues || []) if (q.project) (by[q.project] ||= []).push(q);
     return Object.entries(by).map(([pid, qs]) => `<div class="ad-p"><div class="sm">${projName(pid, {always: true})}</div>${qs.map(q => row(x, q)).join("")}</div>`).join("");
   };
-  const head = x => `<b>${esc(x.label || x.host)}</b>${x.returned ? `（${esc(ts(x.returned))} 归还）` : x.state === "unlisted" ? "（主机清单里已没有）" : ""}`;
+  const head = x => `<b>${esc(x.label || x.host)}</b>${x.returned ? esc(t("member.proj_adopt_returned_at", {at: ts(x.returned)})) : x.state === "unlisted" ? esc(t("member.proj_adopt_unlisted")) : ""}`;
   const [first, ...rest] = A.src, prev = first.host === A.me.prev;
   const top = host(first), more = rest.map(x => `<div class="sm ad-h">${head(x)}</div>${host(x)}`).join("");    // 先画行：没动过的勾选在这里取缺省
   const picked = A.src.flatMap(x => (x.queues || []).filter(q => q.project && ADOPT.sel[regId(x, q)] && !(only && !only.includes(q.project)) && projAllowsHost(q.project, h.id)));
   const nq = xs => xs.reduce((a, x) => a + (x.queues || []).filter(q => q.project).length, 0);
-  return `<div class="card adopt"><div class="chd wrap"><b>接上原来的项目</b><span class="sm mut">这台还没有登记队列</span></div>
-    <div class="sm">${prev ? `上一台自用主机 ${head(first)} 登记着：` : `已归还的主机 ${head(first)} 上登记着：`}</div>${top}
-    ${rest.length ? `<details class="dfold"${rest.some(x => (x.queues || []).some(q => ADOPT.sel[regId(x, q)])) ? " open" : ""}><summary class="sm">别的已归还主机上还有 ${nq(rest)} 条</summary>${more}</details>` : ""}
+  const adoptLead = prev ? t("member.proj_adopt_prev", {host: head(first)}) : t("member.proj_adopt_other", {host: head(first)});
+  const adoptGoLbl = ADOPT.busy ? t("member.proj_adopt_moving") : picked.length ? t("member.proj_adopt_move_n", {n: picked.length}) : t("member.proj_adopt_move");
+  return `<div class="card adopt"><div class="chd wrap"><b>${esc(t("member.proj_adopt_title"))}</b><span class="sm mut">${esc(t("member.proj_adopt_sub"))}</span></div>
+    <div class="sm">${adoptLead}</div>${top}
+    ${rest.length ? `<details class="dfold"${rest.some(x => (x.queues || []).some(q => ADOPT.sel[regId(x, q)])) ? " open" : ""}><summary class="sm">${esc(t("member.proj_adopt_more", {n: nq(rest)}))}</summary>${more}</details>` : ""}
     ${ADOPT.err ? `<div class="rn-err">${esc(ADOPT.err)}</div>` : ""}${regMsg()}
-    <div class="rn"><button class="btn pri" data-reg="adopt" data-h="${esc(h.id)}" ${!picked.length || ADOPT.busy ? "disabled" : ""}>${ADOPT.busy ? "正在搬…" : `搬到这台${picked.length ? `（${picked.length} 条）` : ""}`}</button>
-    <span class="sm mut">搬过来后原主机上的登记删掉；${h.worker_up ? "下一轮开始放行" : "worker 拉起后开始放行"}。本地依赖（needs=）在这台上由 worker 放行前重新准备；原来限定的卡号不带。</span></div></div>`;
+    <div class="rn"><button class="btn pri" data-reg="adopt" data-h="${esc(h.id)}" ${!picked.length || ADOPT.busy ? "disabled" : ""}>${esc(adoptGoLbl)}</button>
+    <span class="sm mut">${esc(t("member.proj_adopt_note", {when: t(h.worker_up ? "member.proj_adopt_when_next" : "member.proj_adopt_when_up")}))}</span></div></div>`;
 }
 // 平台操作“换给自己”“开机”做完的那句结果后面：这台还没有登记、上一台（regs 的 prev）留着登记时，提示到主机页接上
 function adoptHint(hid) {
   const me = regOf(hid), pv = me?.prev && regOf(me.prev);
   const n = (pv?.queues || []).filter(q => q.project).length;
-  return me && Array.isArray(me.queues) && !me.queues.length && n ? `。上一台 ${esc(pv.label || pv.host)} 上登记着 ${n} 条队列：<a href="${esc(DH.host(hid))}" data-drw="${esc(DH.host(hid))}">在主机详情接上</a>` : "";
+  return me && Array.isArray(me.queues) && !me.queues.length && n ? t("member.proj_adopt_hint", {host: esc(pv.label || pv.host), n, link: `<a href="${esc(DH.host(hid))}" data-drw="${esc(DH.host(hid))}">${esc(t("member.proj_adopt_hint_link"))}</a>`}) : "";
 }
 async function adoptGo(hid) {
   const h = D.hosts.find(e => e.id === hid), A = h && adoptSrc(h), only = h?.borrow?.for?.length ? h.borrow.for : null;
@@ -254,66 +262,66 @@ function projComputeSec(p) {
   const knownKeys = new Set([...statics.map(h => h.id), ...pools.map(pl => `pool:${pl.id}`), ...colabPools.map(cp => cp.pool_id)]);
   const regHosts = new Set((D.regs || []).filter(x => (x.queues || []).some(q => q.project === p.id)).map(x => x.host));
   const stale = mode === "pick" ? [...sel].filter(k => !knownKeys.has(k)) : [];
-  const badge = mode === "all" ? `<span class="badge b-ok">不限</span>`
-    : `<span class="badge b-acc">指定 ${sel.size - stale.length} 项</span>`;
-  const help = "控制本项目允许使用的主机与共有算力池：\n• 不限：继承账号全部可用主机、共有算力池与命中本项目的借用机\n• 指定范围：仅允许勾选的静态主机与共有算力池（pool:<id> 实时展开，自动跟随扩缩容/换机/撤离），未在范围内的排任务、换主机与负载均衡推荐会被拒绝\n• 临时借用机按借用约定自动关联，归还后自动移除，不写入配置\n• 本项目的在线临时实例（如 Colab）为个人付费算力，不计入组内份额，只读显示";
+  const badge = mode === "all" ? `<span class="badge b-ok">${esc(t("member.proj_cs_all"))}</span>`
+    : `<span class="badge b-acc">${esc(t("member.proj_cs_pick_n", {n: sel.size - stale.length}))}</span>`;
+  const help = t("member.proj_cs_help");
   const da = `data-p="${esc(p.id)}"`;
   const modeBar = write
-    ? `<div class="cs-mode" role="radiogroup" aria-label="可用算力模式">`
-      + `<label class="${mode === "all" ? "on" : ""}"><input type="radio" name="csmode-${esc(p.id)}" value="all" data-csmode ${da}${mode === "all" ? " checked" : ""}${E?.busy ? " disabled" : ""}>不限</label>`
-      + `<label class="${mode === "pick" ? "on" : ""}"><input type="radio" name="csmode-${esc(p.id)}" value="pick" data-csmode ${da}${mode === "pick" ? " checked" : ""}${E?.busy ? " disabled" : ""}>指定范围</label></div>`
+    ? `<div class="cs-mode" role="radiogroup" aria-label="${esc(t("member.proj_cs_mode_aria"))}">`
+      + `<label class="${mode === "all" ? "on" : ""}"><input type="radio" name="csmode-${esc(p.id)}" value="all" data-csmode ${da}${mode === "all" ? " checked" : ""}${E?.busy ? " disabled" : ""}>${esc(t("member.proj_cs_all"))}</label>`
+      + `<label class="${mode === "pick" ? "on" : ""}"><input type="radio" name="csmode-${esc(p.id)}" value="pick" data-csmode ${da}${mode === "pick" ? " checked" : ""}${E?.busy ? " disabled" : ""}>${esc(t("member.proj_cs_pick"))}</label></div>`
     : "";
   let pickHtml = "";
   if (mode === "all") {
-    const sum = [statics.length ? `自用/外部主机 ${statics.length} 台` : "", pools.length ? `共有算力池 ${pools.length} 个` : "", colabPools.length ? `Colab 池 ${colabPools.length} 个` : ""].filter(Boolean).join(" · ") || "当前账号暂无可用静态主机或算力池";
-    pickHtml = `<div class="sm mut">当前继承账号全部可用算力：${esc(sum)}。</div>`;
+    const sum = [statics.length ? t("member.proj_cs_sum_static", {n: statics.length}) : "", pools.length ? t("member.proj_cs_sum_pool", {n: pools.length}) : "", colabPools.length ? t("member.proj_cs_sum_colab", {n: colabPools.length}) : ""].filter(Boolean).join(" · ") || t("member.proj_cs_sum_none");
+    pickHtml = `<div class="sm mut">${esc(t("member.proj_cs_inherit", {sum}))}</div>`;
   } else {
     const hostRows = statics.map(h => {
       const ck = sel.has(h.id);
       const hTags = hostTags(h, {compact: true});
-      const tags = [hTags, regHosts.has(h.id) ? `<span class="chip">已登记</span>` : ""].filter(Boolean).join(" ");
+      const tags = [hTags, regHosts.has(h.id) ? `<span class="chip">${esc(t("member.proj_cs_registered"))}</span>` : ""].filter(Boolean).join(" ");
       const info = [freeCards(h), expiryOf(h)?.text || "", !h.worker_up ? wkDownWord(h) : ""].filter(Boolean).join(" · ");
       return `<label class="cs-item${write ? "" : " ro"}"><input type="checkbox" data-csel="${esc(h.id)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
         + `<b>${esc(hostShort(h))}</b>${tags ? " " + tags : ""}<span class="sp"></span>${info ? `<span class="sm mut nw">${esc(info)}</span>` : ""}</label>`;
     }).join("");
     const poolRows = pools.map(pl => {
       const ref = `pool:${pl.id}`, ck = sel.has(ref), n = (pl.hosts || []).length;
-      const modeTag = pl.exclusive === false ? `<span class="badge b-mute">开放</span>` : `<span class="badge b-acc">独占</span>`;
-      const info = `${n} 台主机 · 空 ${pl.free_gpus ?? 0}/${pl.gpus ?? 0} 卡`;
-      return `<label class="cs-item${write ? "" : " ro"}" ${tip("按逻辑池引用，自动跟随池内扩缩容、换机与 drain")}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
+      const modeTag = pl.exclusive === false ? `<span class="badge b-mute">${esc(t("member.proj_cs_pool_open"))}</span>` : `<span class="badge b-acc">${esc(t("member.proj_cs_pool_excl"))}</span>`;
+      const info = t("member.proj_cs_pool_info", {n, free: pl.free_gpus ?? 0, total: pl.gpus ?? 0});
+      return `<label class="cs-item${write ? "" : " ro"}" ${tip(t("member.proj_cs_pool_tip"))}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
         + `<b>${esc(pl.label || pl.id)}</b> <code>${esc(ref)}</code> ${modeTag}<span class="sp"></span><span class="sm mut nw">${esc(info)}</span></label>`;
     }).join("");
     const colabPoolRows = colabPools.map(cp => {
       const ref = cp.pool_id, ck = sel.has(ref);
-      const modeTag = cp.shared ? `<span class="badge b-acc">共享 ${cp.members?.length || 1} 人</span>` : `<span class="badge b-mute">个人池</span>`;
+      const modeTag = cp.shared ? `<span class="badge b-acc">${esc(t("member.proj_cs_colab_shared", {n: cp.members?.length || 1}))}</span>` : `<span class="badge b-mute">${esc(t("member.proj_cs_colab_personal"))}</span>`;
       const effCap = colabEffectiveCap(cp);
-      const info = `并发上限 ${effCap} 张 · 排队 ${cp.job_counts?.queued || 0}`;
-      return `<label class="cs-item${write ? "" : " ro"}" ${tip("私有或互信共享的 Colab 池，不计入组内公用份额")}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
+      const info = t("member.proj_cs_colab_info", {cap: effCap, queued: cp.job_counts?.queued || 0});
+      return `<label class="cs-item${write ? "" : " ro"}" ${tip(t("member.proj_cs_colab_tip"))}><input type="checkbox" data-csel="${esc(ref)}" ${da}${ck ? " checked" : ""}${E?.busy ? " disabled" : dis}>`
         + `<b>${esc(cp.label || ref)}</b> <code>${esc(ref)}</code> ${modeTag}<span class="sp"></span><span class="sm mut nw">${esc(info)}</span></label>`;
     }).join("");
-    pickHtml = (statics.length ? `<div class="cs-grp"><div class="cs-glbl">自用与外部主机</div>${hostRows}</div>` : "")
-      + (pools.length ? `<div class="cs-grp"><div class="cs-glbl">共有算力池（动态展开）</div>${poolRows}</div>` : "")
-      + (colabPools.length ? `<div class="cs-grp"><div class="cs-glbl">Colab 池（个人 / 互信共享）</div>${colabPoolRows}</div>` : "")
-      + (!statics.length && !pools.length && !colabPools.length ? `<div class="sm mut">当前没有可勾选的自用/外部主机或算力池。</div>` : "");
+    pickHtml = (statics.length ? `<div class="cs-grp"><div class="cs-glbl">${esc(t("member.proj_cs_grp_static"))}</div>${hostRows}</div>` : "")
+      + (pools.length ? `<div class="cs-grp"><div class="cs-glbl">${esc(t("member.proj_cs_grp_pool"))}</div>${poolRows}</div>` : "")
+      + (colabPools.length ? `<div class="cs-grp"><div class="cs-glbl">${esc(t("member.proj_cs_grp_colab"))}</div>${colabPoolRows}</div>` : "")
+      + (!statics.length && !pools.length && !colabPools.length ? `<div class="sm mut">${esc(t("member.proj_cs_pick_none"))}</div>` : "");
     if (stale.length) {
-      pickHtml += `<div class="cs-stale"><span>已自动忽略失效项（已归还主机或已移除算力池）：${stale.map(x => `<code>${esc(x)}</code>`).join("、")}</span>`
-        + (write ? `<button class="btn mini-btn" data-cs="clear-stale" ${da}${E?.busy ? " disabled" : ""}>清理失效项</button>` : "") + `</div>`;
+      pickHtml += `<div class="cs-stale"><span>${t("member.proj_cs_stale", {list: stale.map(x => `<code>${esc(x)}</code>`).join(t("member.proj_list_sep"))})}</span>`
+        + (write ? `<button class="btn mini-btn" data-cs="clear-stale" ${da}${E?.busy ? " disabled" : ""}>${esc(t("member.proj_cs_clear_stale"))}</button>` : "") + `</div>`;
     }
   }
   const borHtml = borrowed.length
-    ? `<div class="cs-bor"><div class="cs-glbl">自动关联的借用主机（只读）</div>${borrowed.map(h => {
+    ? `<div class="cs-bor"><div class="cs-glbl">${esc(t("member.proj_cs_bor_title"))}</div>${borrowed.map(h => {
         const b = h.borrow || {};
-        const due = b.until ? `约定 ${ts(b.until)} 还` : h.lease_end ? `租期到 ${ts(h.lease_end)}` : "未约归还时刻";
+        const due = b.until ? t("member.proj_cs_bor_due", {at: ts(b.until)}) : h.lease_end ? t("member.proj_cs_bor_lease", {at: ts(h.lease_end)}) : t("member.proj_cs_bor_no_due");
         const sx = LIVE ? srvForHost(h) : null;
-        const link = sx ? `<a href="${esc(DH.srv(sx.id))}" data-drw="${esc(DH.srv(sx.id))}">组内详情</a>`
-          : LIVE && ME?.admin ? `<a href="#/hosts/scm">平台服务器</a>` : "";
+        const link = sx ? `<a href="${esc(DH.srv(sx.id))}" data-drw="${esc(DH.srv(sx.id))}">${esc(t("member.proj_cs_bor_srv_link"))}</a>`
+          : LIVE && ME?.admin ? `<a href="#/hosts/scm">${esc(t("member.proj_cs_bor_scm_link"))}</a>` : "";
         const dh = DH.host(h.id);
         return `<div class="cs-brow"><a href="${esc(dh)}" data-drw="${esc(dh)}"><b>${esc(hostShort(h))}</b></a>`
-          + `<span class="badge b-acc" ${tip("借用主机由 borrow_for 实时关联，归还后自动消失，不写入项目配置")}>自动关联</span>`
-          + `<span class="sm mut">借 ${esc(b.holder || "?")} · ${esc(due)}</span><span class="sp"></span>${link}</div>`;
+          + `<span class="badge b-acc" ${tip(t("member.proj_cs_bor_tip"))}>${esc(t("member.proj_cs_bor_auto"))}</span>`
+          + `<span class="sm mut">${esc(t("member.proj_cs_bor_who", {holder: b.holder || "?"}))} · ${esc(due)}</span><span class="sp"></span>${link}</div>`;
       }).join("")}</div>` : "";
   const ephHtml = ephs.length
-    ? `<div class="cs-bor cs-eph"><div class="cs-glbl">本项目的临时实例（只读 · 个人付费算力，不计入组内份额）</div>${ephs.map(h => {
+    ? `<div class="cs-bor cs-eph"><div class="cs-glbl">${esc(t("member.proj_cs_eph_title"))}</div>${ephs.map(h => {
         const ex = expiryHtml(h), rt = ephemeralRateText(h);
         const dh = DH.host(h.id);
         return `<div class="cs-brow"><a href="${esc(dh)}" data-drw="${esc(dh)}"><b>${esc(h.label || h.id)}</b></a>`
@@ -321,13 +329,14 @@ function projComputeSec(p) {
           + `<span class="sm mut">${esc(ephemeralSpec(h))}${rt ? ` · ${esc(rt)}` : ""}${ex ? ` · ${ex}` : ""}</span></div>`;
       }).join("")}</div>` : "";
   const msgHtml = CSMSG?.pid === p.id ? `<div class="rn-state">${esc(CSMSG.msg)}</div>` : "";
+  const saveSummary = mode === "all" ? t("member.proj_cs_save_all") : t("member.proj_cs_save_pick", {n: sel.size - stale.length}) + (stale.length ? t("member.proj_cs_save_stale", {n: stale.length}) : "");
   const saveHtml = write && (dirty || E?.err)
-    ? `<div class="cs-save"><span class="sm mut">${mode === "all" ? "将切回「不限」" : `将保存 ${sel.size - stale.length} 项可用算力${stale.length ? `（含 ${stale.length} 项未清理失效项）` : ""}`}</span><span class="sp"></span>`
-      + `<button class="btn" data-cs="reset" ${da}${E?.busy ? " disabled" : ""}>撤销</button>`
-      + `<button class="btn pri" data-cs="save" ${da}${E?.busy ? " disabled" : ""}>${E?.busy ? "正在保存…" : "保存可用算力"}</button>`
+    ? `<div class="cs-save"><span class="sm mut">${esc(saveSummary)}</span><span class="sp"></span>`
+      + `<button class="btn" data-cs="reset" ${da}${E?.busy ? " disabled" : ""}>${esc(t("member.proj_undo"))}</button>`
+      + `<button class="btn pri" data-cs="save" ${da}${E?.busy ? " disabled" : ""}>${esc(E?.busy ? t("member.proj_saving") : t("member.proj_cs_save_btn"))}</button>`
       + (E?.err ? `<div class="rn-err" style="flex-basis:100%">${esc(E.err)}</div>` : "") + `</div>`
     : "";
-  return `<div class="cs-box" id="csbox-${esc(p.id)}"><div class="cs-hd"><b>可用算力</b>${badge}<span class="ii" ${tip(help)}>ⓘ</span></div>${msgHtml}${modeBar}${pickHtml}${borHtml}${ephHtml}${saveHtml}</div>`;
+  return `<div class="cs-box" id="csbox-${esc(p.id)}"><div class="cs-hd"><b>${esc(t("member.proj_cs_title"))}</b>${badge}<span class="ii" ${tip(help)}>ⓘ</span></div>${msgHtml}${modeBar}${pickHtml}${borHtml}${ephHtml}${saveHtml}</div>`;
 }
 function csInput(t) {
   const pid = t.dataset.p, p = D.projects.find(x => x.id === pid);
@@ -364,7 +373,7 @@ async function csAct(act, pid) {
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       delete CSE[pid];
       if (j.compute) p.compute = j.compute;
-      const cur = CSMSG = {pid, msg: j.msg || "已更新可用算力范围"};
+      const cur = CSMSG = {pid, msg: j.msg || t("member.proj_cs_saved")};
       setTimeout(() => { if (CSMSG === cur) { CSMSG = null; render(false); } }, 60000);
       return collectNow(true);
     } catch (e) { if (CSE[pid] === E) { E.busy = false; E.err = e.message || String(e); } }
@@ -374,9 +383,9 @@ async function csAct(act, pid) {
 // 「主机与队列」：上半区「可用算力」（项目级三层动态范围配置，#357），下半区「已登记清单」（这个项目的清单登记在哪几台，在用的在前，每台一行 .rg，逐条清单折在「展开 N 条」里只读）。
 // monitor.toml 列着、哪台都没登记的车道单列“只显示”；车道所在主机这轮登记没读到（regs 里没有这台，或 queues 为空值）的不算没登记
 function projRegSec(p) {
-  const R = D.regs, note = `${helpTip("proj_queues")}<span class="sm mut">先定可用算力范围，再由实验会话提交清单</span>`;
+  const R = D.regs, note = `${helpTip("proj_queues")}<span class="sm mut">${esc(t("member.proj_queues_note"))}</span>`;
   const top = projComputeSec(p);
-  if (!R) return dSec("主机与队列", top + `<div class="cs-subh"><b>已登记清单</b></div><div class="empty">还没有登记数据：看板服务下一轮采集后再看。</div>`, note);
+  if (!R) return dSec(t("member.proj_queues_title"), top + `<div class="cs-subh"><b>${esc(t("member.proj_reg_list_title"))}</b></div><div class="empty">${esc(t("member.proj_reg_no_data"))}</div>`, note);
   const grp = R.map(x => ({x, qs: (x.queues || []).filter(q => q.project === p.id)})).filter(g => g.qs.length);
   const known = l => R.some(x => x.host === l.host && x.queues), reg = l => R.some(x => x.host === l.host && (x.queues || []).some(q => sameQ(l, q.root, q.jobs)));
   const only = (p.lanes || []).filter(l => known(l) && !reg(l)), unk = (p.lanes || []).filter(l => !known(l));
@@ -386,39 +395,39 @@ function projRegSec(p) {
     const name = h ? `<a href="${esc(DH.host(x.host))}" data-drw="${esc(DH.host(x.host))}" ${tip(h.label)}>${esc(hostShort(h))}</a>`
       : pool ? `<a href="${isPoolId(x.host) ? `#/pool/public/${encodeURIComponent(x.host.startsWith("pool:") ? x.host.slice(5) : x.host)}` : "#/pool"}" ${tip(x.host)}>${esc(x.label || x.host)}</a>`
       : `<span ${tip(x.host)}>${esc(x.label || x.host)}</span>`;
-    const tags = [pool ? `<span class="badge b-acc" ${tip(x.host === DOMAIN_ID ? `交给${sharedWhat(DOMAIN_ID).name}的清单：${sharedWhat(DOMAIN_ID).who}逐行认领，在跑的行跑在认领它的那台`
-      : "交给共有算力池的清单，登记在池的共享队列里：池内各台逐行认领，在跑的行跑在认领它的那台")}>共享队列</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip("主机清单里已经没有这一台，它的清单记录还留在共享盘上")}>主机清单里没有</span>`
-      : off ? `<span class="badge b-mute">已归还${x.returned ? " " + esc(ts(x.returned)) : ""}</span>` : "",
-      x.stale ? `<span class="badge b-warn" ${tip(off ? "代读它的那台在用主机这一轮没连上，或本机不在内网" : "这台这一轮没读到状态")}>这轮没读到，用的是 ${x.t ? esc(ts(x.t)) : "上一轮"} 的</span>` : ""].filter(Boolean);
+    const tags = [pool ? `<span class="badge b-acc" ${tip(x.host === DOMAIN_ID ? t("member.proj_reg_shared_dom_tip", {name: sharedWhat(DOMAIN_ID).name, who: sharedWhat(DOMAIN_ID).who})
+      : t("member.proj_reg_shared_pool_tip"))}>${esc(t("member.proj_reg_shared_q"))}</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip(t("member.proj_reg_unlisted_tip"))}>${esc(t("member.proj_reg_unlisted"))}</span>`
+      : off ? `<span class="badge b-mute">${esc(t("member.proj_reg_returned", {at: x.returned ? " " + ts(x.returned) : ""}))}</span>` : "",
+      x.stale ? `<span class="badge b-warn" ${tip(t(off ? "member.proj_reg_stale_off_tip" : "member.proj_reg_stale_tip"))}>${esc(t("member.proj_reg_stale", {at: x.t ? ts(x.t) : t("member.proj_reg_prev_round")}))}</span>` : ""].filter(Boolean);
     const shown = qs.filter(q => !regQuiet(p, x, q)), hid = qs.length - shown.length;
     const sleepN = qs.filter(q => regQuiet(p, x, q) && (q.sleeping || (p?.quiet || []).some(l => l.sleeping && l.host === x.host && sameQ(l, q.root, q.jobs)))).length;   // 空满 2 天已自动休眠（#164）
-    const hidNote = hid ? `<div class="sm mut rg-hid" ${tip("项目页已收起这几条车道：空清单、已休眠、已摘登记或已归还无未完成，或最后一次活动早于设定的收起时长。往清单里加任务自动唤醒、重新显示"
-      + (sleepN ? `\n其中 ${sleepN} 条空满 2 天已自动休眠：worker 只检查清单文件是否变动，不读状态目录；不再用的可点击「不用这台」或在实验会话摘掉` : ""))}>另有 ${hid} 条已收起，不列${sleepN ? `（含 ${sleepN} 条已休眠）` : ""}</div>` : "";
-    const body = shown.length ? `<details class="dfold rg-q"><summary class="sm">展开 ${shown.length} 条</summary>${shown.map(q => regRow(x, q, p)).join("")}${hidNote}</details>` : hidNote;
+    const hidTip = t("member.proj_reg_hid_tip") + (sleepN ? "\n" + t("member.proj_reg_hid_sleep_tip", {n: sleepN}) : "");
+    const hidNote = hid ? `<div class="sm mut rg-hid" ${tip(hidTip)}>${esc(t("member.proj_reg_hid", {n: hid}) + (sleepN ? t("member.proj_reg_hid_sleep", {n: sleepN}) : ""))}</div>` : "";
+    const body = shown.length ? `<details class="dfold rg-q"><summary class="sm">${esc(t("member.proj_reg_expand", {n: shown.length}))}</summary>${shown.map(q => regRow(x, q, p)).join("")}${hidNote}</details>` : hidNote;
     return `<div class="rg${off ? " rg-off" : ""}"><div class="rg-i"><div class="rg-nm">${name} ${tags.join(" ")}</div><div class="rg-tl">${tallyBar(n, qs.length)}${tallyHtml(n, qs.length)}</div></div>`
       + `${regHostBtns(x, qs, p)}${body ? `<div class="rg-x">${body}</div>` : ""}</div>`;
-  }).join("") || `<div class="empty">哪台主机上都没有登记这个项目的清单。</div>`;
-  const legend = grp.length ? `<div class="rg-lg">${REG_ST.slice(0, 3).map(([, t, c]) => `<span><i style="background:${c}"></i>${t}</span>`).join("")}</div>` : "";
+  }).join("") || `<div class="empty">${esc(t("member.proj_reg_empty"))}</div>`;
+  const legend = grp.length ? `<div class="rg-lg">${REG_ST.slice(0, 3).map(([, lk, c]) => `<span><i style="background:${c}"></i>${esc(t(lk))}</span>`).join("")}</div>` : "";
   const lrow = l => `<div class="rg-row"><span class="ln">${esc(l.label)}</span><span class="rq"><code>${esc(nrm(l.root))}/<b>${esc(l.queue)}</b></code></span><span class="sm mut">${esc(hn(l.host))}</span></div>`;
-  if (only.length) s += `<details class="dfold rg-more"><summary class="sm" ${tip("项目配置中列出了这几条车道，但目前没有主机接管它们，不会自动放行")}>只显示（配置列着、未分配主机）${only.length} 条</summary>${only.map(lrow).join("")}</details>`;
-  if (unk.length) s += `<div class="sm mut" style="margin-top:6px" ${tip(unk.map(l => `${hn(l.host)} ${l.label}`).join("\n"))}>另有 ${unk.length} 条车道所在主机的登记读不到（已归还、又没有与它共用 worker 目录的在用主机）。</div>`;
-  s += `<div class="sm mut" style="margin-top:8px">各清单具体落到哪台主机或共有算力池，由实验会话按上方可用算力范围提交。</div>`;
-  return dSec("主机与队列", top + `<div class="cs-subh"><b>已登记清单</b><span class="sm mut">worker 照这些清单放行</span></div>` + regMsg() + legend + s, note);
+  if (only.length) s += `<details class="dfold rg-more"><summary class="sm" ${tip(t("member.proj_reg_only_tip"))}>${esc(t("member.proj_reg_only", {n: only.length}))}</summary>${only.map(lrow).join("")}</details>`;
+  if (unk.length) s += `<div class="sm mut" style="margin-top:6px" ${tip(unk.map(l => `${hn(l.host)} ${l.label}`).join("\n"))}>${esc(t("member.proj_reg_unk_lanes", {n: unk.length}))}</div>`;
+  s += `<div class="sm mut" style="margin-top:8px">${esc(t("member.proj_reg_foot"))}</div>`;
+  return dSec(t("member.proj_queues_title"), top + `<div class="cs-subh"><b>${esc(t("member.proj_reg_list_title"))}</b><span class="sm mut">${esc(t("member.proj_reg_list_sub"))}</span></div>` + regMsg() + legend + s, note);
 }
 // 「调度」：这一个项目的已用 / 应得条（与调度卡同一个 shareBar）、权重、优先、暂停（按钮与调度卡同一套：schedW、schedFlag，POST /sched/…）；优先、暂停照调度卡写范围（所有主机，或只在哪几台），悬停写到期与撤销命令
-const flagCell = (k, x, on) => x[k] ? `<span ${tip(flagTip(k, x))}>${on}${esc(flagText(k, x))}</span>` : `<span class="mut">没有</span>`;
+const flagCell = (k, x, on) => x[k] ? `<span ${tip(flagTip(k, x))}>${on}${esc(flagText(k, x))}</span>` : `<span class="mut">${esc(t("member.proj_flag_none"))}</span>`;
 function projSchedSec(p) {
   const x = D.sched?.projects?.find(o => o.id === p.id);
-  if (!x) return dSec("调度", `<div class="empty">还没有调度数据（各主机的 worker 状态里没有份额）。</div>`, `<span class="sm mut">所有主机生效</span>`);
-  const flag = (k, t, on) => `<span class="flag pop-l"><span class="k">${t}</span>${flagCell(k, x, on)}${canWrite(p.id) ? schedFlag(x, k) : ""}</span>`;
+  if (!x) return dSec(t("member.proj_sched_title"), `<div class="empty">${esc(t("member.proj_sched_empty"))}</div>`, `<span class="sm mut">${esc(t("member.proj_sched_all_hosts"))}</span>`);
+  const flag = (k, lbl, on) => `<span class="flag pop-l"><span class="k">${esc(lbl)}</span>${flagCell(k, x, on)}${canWrite(p.id) ? schedFlag(x, k) : ""}</span>`;
   const multi = hasMultiProjShare(x);
   const barHtml = multi
-    ? `${shareBar(x)}<div class="sm mut" style="margin-top:4px">名下已用 / 应得（竖线）· 此刻占 ${wtxt(x.cards)} 张卡 · 排队 ${x.queued} 个</div>`
-    : `<div class="sm mut">近期用量 ${g1(x.use)} 卡·时 · 此刻占 ${wtxt(x.cards)} 张卡 · 排队 ${x.queued} 个</div>`;
-  return dSec("调度", (SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : "")
+    ? `${shareBar(x)}<div class="sm mut" style="margin-top:4px">${esc(t("member.proj_sched_bar", {cards: wtxt(x.cards), queued: x.queued}))}</div>`
+    : `<div class="sm mut">${esc(t("member.proj_sched_usage", {use: g1(x.use), cards: wtxt(x.cards), queued: x.queued}))}</div>`;
+  return dSec(t("member.proj_sched_title"), (SMSG ? `<div class="rn-state">${esc(SMSG)}</div>` : "")
     + `<div>${barHtml}</div>`
-    + `<div class="flags">${schedW(x)}${flag("focus", "优先", "优先中")}${flag("paused", "暂停", `<span style="color:var(--warn)">暂停中</span>`)}</div>`,
-    `<span class="sm mut">所有主机生效，同总览的调度卡</span>`);
+    + `<div class="flags">${schedW(x)}${flag("focus", t("member.proj_flag_focus"), esc(t("member.proj_flag_focus_on")))}${flag("paused", t("member.proj_flag_paused"), `<span style="color:var(--warn)">${esc(t("member.proj_flag_paused_on"))}</span>`)}</div>`,
+    `<span class="sm mut">${esc(t("member.proj_sched_note"))}</span>`);
 }
 /* 「项目配置」（#122，#133 改版）：控件一直显示，能改的那几项经 POST /project/config 写回看板上的 monitor.toml（#161 起配置以登记目录里那份为准，projects.set_config → config.set_project：
    只改相关行、按 load 校验、记配置改动、告诉实验会话；实验会话的 labmon wait 把它拉回项目目录）。
@@ -470,17 +479,17 @@ function cfgDiff(o, v) {
 function cfgErrs(S, set) {
   const out = {}, num = (k, x) => {
     const s = S[k] || {}, n = String(x).trim(), name = s.name || k, f = +n;
-    if (n === "" || !isFinite(f)) return `${name}要填数`;
-    if (s.lo != null && (f < s.lo || f > s.hi)) return `${name}要在 ${s.lo}–${s.hi} ${s.unit || ""}之间`;
-    return s.int && f !== Math.round(f) ? `${name}要填整数` : null;
+    if (n === "" || !isFinite(f)) return t("member.proj_cfg_err_num", {name});
+    if (s.lo != null && (f < s.lo || f > s.hi)) return t("member.proj_cfg_err_range", {name, lo: s.lo, hi: s.hi, unit: s.unit || ""});
+    return s.int && f !== Math.round(f) ? t("member.proj_cfg_err_int", {name}) : null;
   };
   const tmax = S.title?.max ?? 60, lmax = S.label?.max ?? 40;
-  if ("title" in set && (!set.title || set.title.length > tmax)) out.title = `标题不能空，最多 ${tmax} 个字`;
+  if ("title" in set && (!set.title || set.title.length > tmax)) out.title = t("member.proj_cfg_err_title", {max: tmax});
   for (const k of ["interval", "refresh", "hide_done_hours"]) if (k in set) { const e = num(k, set[k]); if (e) out[k] = e; }
   for (const k in set.alerts || {}) { const e = num(k, set.alerts[k]); if (e) out[k] = e; }
-  (set.groups || []).forEach((g, i) => { if (!g.label || g.label.length > lmax) out["g:" + i] = `名字不能空，最多 ${lmax} 个字`; });
+  (set.groups || []).forEach((g, i) => { if (!g.label || g.label.length > lmax) out["g:" + i] = t("member.proj_cfg_err_label", {max: lmax}); });
   (set.markers || []).forEach((m, i) => {
-    const e = cfTs(m.date) == null ? "要选日期" : m.label.length > lmax ? `名字最多 ${lmax} 个字` : null;
+    const e = cfTs(m.date) == null ? t("member.proj_cfg_err_date") : m.label.length > lmax ? t("member.proj_cfg_err_mlabel", {max: lmax}) : null;
     if (e) out["m:" + i] = e;
   });
   return out;
@@ -500,10 +509,11 @@ function cfgCtx(p) {
 }
 const cfB = (X, act, text, attrs = "") => `<button ${attrs.includes("class=") ? "" : `class="btn mini-btn" `}data-cfb="${act}" ${X.da}${X.dis} ${attrs}>${text}</button>`;
 // 一项设置的外壳：改了的左边蓝线，出错的标红、原因写在下面；ks 是这一行管的键（「原 X ↺」一次还原它们）
-function cfRow(X, f, ks, name, ctl, {hint = "", was = "", cls = ""} = {}) {
+function cfRow(X, f, ks, name, ctl, {hint = "", was = "", rawWas = false, cls = ""} = {}) {
   const d = ks.some(k => X.dirty.has(k)), e = ks.map(k => X.errs[k]).find(Boolean);
+  const wasLbl = was ? (rawWas ? was : t("member.proj_cfg_was", {val: was})) + " ↺" : "";
   return `<div class="fr${cls ? " " + cls : ""}${d ? " dirty" : ""}${e ? " err" : ""}" data-f="${f}">${name ? `<span class="l">${name}</span>` : ""}<div class="c">${ctl}`
-    + `<span data-cfv="w:${f}">${d && was && X.write ? cfB(X, "undo:" + ks.join(","), `${was.startsWith("还原") ? "" : "原 "}${was} ↺`, `class="lnk cf-was" ${tip("还原成保存过的值")}`) : ""}</span>`
+    + `<span data-cfv="w:${f}">${d && was && X.write ? cfB(X, "undo:" + ks.join(","), wasLbl, `class="lnk cf-was" ${tip(t("member.proj_cfg_undo_tip"))}`) : ""}</span>`
     + `<div class="cf-msg" data-cfv="e:${f}">${e ? `<span class="cf-err">${esc(e)}</span>` : hint}</div></div></div>`;
 }
 // 时长一项：紧凑胶囊常用档 + 按需自定义输入框；off：启动参数定死了，整排置灰
@@ -513,13 +523,14 @@ function cfDurRow(X, k, unit, hint, extra = "", off = false) {
   const customOn = !matched || CF_CUSTOM.has(`${X.p.id}:${k}`);
   const chips = presets.map(x => {
     const on = !customOn && +valStr === x;
-    return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-cfsel="${k}" data-v="${x}" ${X.da}${dis}>${cfDur(k, x)}${x === s.dft ? "（缺省）" : ""}</button>`;
+    return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-cfsel="${k}" data-v="${x}" ${X.da}${dis}>${esc(cfDur(k, x) + (x === s.dft ? t("member.proj_cfg_default") : ""))}</button>`;
   }).join("")
-    + `<button type="button" class="wq${customOn ? " on" : ""}" role="radio" aria-checked="${customOn}" data-cfsel="${k}" data-v="__custom__" ${X.da}${dis}>自定义</button>`;
+    + `<button type="button" class="wq${customOn ? " on" : ""}" role="radio" aria-checked="${customOn}" data-cfsel="${k}" data-v="__custom__" ${X.da}${dis}>${esc(t("member.proj_cfg_custom"))}</button>`;
+  const lbl = s.name || k;
   const numInp = customOn
-    ? `<span class="cf-own"><input class="cf-num" type="number" inputmode="decimal" data-cf="${k}" ${X.da} value="${esc(val)}"${s.lo != null ? ` min="${s.lo}" max="${s.hi}"` : ""} step="${s.int ? 1 : "any"}" aria-label="${esc(s.name || k)}（${unit}）"${dis}><span class="sm mut">${unit}</span></span>`
+    ? `<span class="cf-own"><input class="cf-num" type="number" inputmode="decimal" data-cf="${k}" ${X.da} value="${esc(val)}"${s.lo != null ? ` min="${s.lo}" max="${s.hi}"` : ""} step="${s.int ? 1 : "any"}" aria-label="${esc(t("member.proj_cfg_unit_aria", {name: lbl, unit}))}"${dis}><span class="sm mut">${esc(unit)}</span></span>`
     : "";
-  return cfRow(X, k, [k], esc(s.name || k), `<div class="cf-ln"><div class="cf-chips" role="radiogroup" aria-label="${esc(s.name || k)}常用档">${chips}</div>${numInp}</div>${extra}`,
+  return cfRow(X, k, [k], esc(lbl), `<div class="cf-ln"><div class="cf-chips" role="radiogroup" aria-label="${esc(t("member.proj_cfg_presets_aria", {name: lbl}))}">${chips}</div>${numInp}</div>${extra}`,
     {hint, was: cfDur(k, X.o[k]), cls: off ? "off" : ""});
 }
 function cfAdvSummary(X) {
@@ -528,17 +539,17 @@ function cfAdvSummary(X) {
   const rf = ok("refresh", 30), hd = ok("hide_done_hours", 24);
   const a = X.v.alerts || {}, oa = X.o.alerts || {};
   const aOk = k => !X.errs[k] && String(a[k] ?? "").trim() !== "" && isFinite(+a[k]) ? +a[k] : +oa[k] || 0;
-  const parts = [`采集 ${cfDur("interval", iv)}`, `刷新 ${cfDur("refresh", rf)}`, `收起 ${cfDur("hide_done_hours", hd)}`];
-  if ("gpu_idle_util" in a && "gpu_idle_min" in a) parts.push(`空闲 <${aOk("gpu_idle_util")}%/${aOk("gpu_idle_min")}分`);
-  if ("stale_min" in a) parts.push(`过期 ${aOk("stale_min")}分`);
-  if ("log_silent_min" in a) { const ls = aOk("log_silent_min"); parts.push(ls > 0 ? `静默 ${ls}分` : "静默关"); }
+  const parts = [t("member.proj_adv_iv", {dur: cfDur("interval", iv)}), t("member.proj_adv_rf", {dur: cfDur("refresh", rf)}), t("member.proj_adv_hd", {dur: cfDur("hide_done_hours", hd)})];
+  if ("gpu_idle_util" in a && "gpu_idle_min" in a) parts.push(t("member.proj_adv_idle", {util: aOk("gpu_idle_util"), min: aOk("gpu_idle_min")}));
+  if ("stale_min" in a) parts.push(t("member.proj_adv_stale", {min: aOk("stale_min")}));
+  if ("log_silent_min" in a) { const ls = aOk("log_silent_min"); parts.push(ls > 0 ? t("member.proj_adv_log", {min: ls}) : t("member.proj_adv_log_off")); }
   return parts.join(" · ");
 }
 // 采集与刷新的节奏：看 10 分钟（采集间隔长时放宽到 4 个间隔），刻度用重复的渐变画
 function cfRhythm(X) {
   const ok = k => !X.errs[k] && +X.v[k] > 0 ? +X.v[k] : +X.o[k] || 60, iv = X.c.interval_fixed ? +X.c.interval || 60 : ok("interval"), rf = ok("refresh"), W = Math.max(600, 4 * iv);
   const tk = (st, cls) => `<div class="tk${cls}" style="--st:${(100 * st / W).toFixed(3)}%"></div>`;
-  return `<div class="rhy" data-cfv="rhy" ${tip(`采集：每 ${dur(iv)} 读一次各主机与日志；刷新：打开的项目页每 ${dur(rf)} 重画一次`)}><span>采集</span>${tk(iv, "")}<span>刷新</span>${tk(rf, " r")}`
+  return `<div class="rhy" data-cfv="rhy" ${tip(t("member.proj_rhy_tip", {iv: dur(iv), rf: dur(rf)}))}><span>${esc(t("member.proj_rhy_collect"))}</span>${tk(iv, "")}<span>${esc(t("member.proj_rhy_refresh"))}</span>${tk(rf, " r")}`
     + `<div class="ax"><span>0</span><span>${cfDur("", W / 2)}</span><span>${cfDur("", W)}</span></div></div>`;
 }
 // 里程碑：复用 common.js 唯一可拖动时间轴（points 模式：已过变灰、「现在」红竖线、拖动圆点改日期、点空白处新增）+ 下方明细行联动
@@ -577,19 +588,19 @@ function cfMarkerSyncRowDom(pid, idx, dateStr, now) {
   const [d] = dateStr.split(" ");
   const dtIn = /** @type {HTMLInputElement | null} */ (row.querySelector(`input[data-cf="md:${idx}"]`));
   if (dtIn && dtIn.value !== d) dtIn.value = d;
-  const t = cfTs(dateStr);
-  row.classList.toggle("gone", t != null && t < now);
+  const mt = cfTs(dateStr);
+  row.classList.toggle("gone", mt != null && mt < now);
   const mw = row.querySelector(`[data-cfv="mw:${idx}"]`);
-  if (mw) mw.textContent = t == null ? "" : t < now ? "已过" : `还有 ${cfDur("", t - now)}`;
+  if (mw) mw.textContent = mt == null ? "" : mt < now ? t("member.proj_mk_past") : t("member.proj_mk_in", {dur: cfDur("", mt - now)});
 }
 function cfMarkers(X) {
   const now = D.generated;
   const ms = X.v.markers.map((m, i) => ({...m, i, t: cfTs(m.date)})).filter(m => m.t != null);
-  let track = `<div class="sm mut cf-none">没有里程碑：项目页的时间线上不画竖线。</div>`;
+  let track = `<div class="sm mut cf-none">${esc(t("member.proj_mk_none"))}</div>`;
   if (ms.length || X.write) {
     const {lo, hi} = cfMarkerSpan(ms, now);
     const sameYear = new Date(1000 * lo).getFullYear() === new Date(1000 * hi).getFullYear();
-    const fmtEdge = t => { const s = cfDayStr(t); return sameYear ? s.slice(5, 10) : s.slice(0, 7); };
+    const fmtEdge = x => { const s = cfDayStr(x); return sameYear ? s.slice(5, 10) : s.slice(0, 7); };
     const pts = ms.map(m => {
       const customLbl = String(m.label || "").trim();
       const shortDay = m.date.slice(5, 10);
@@ -600,9 +611,9 @@ function cfMarkers(X) {
         autoLabel: !customLbl,
         sub: shortDay,
         gone: m.t < now,
-        ariaLabel: `里程碑 ${customLbl || m.date}`,
+        ariaLabel: t("member.proj_mk_aria", {name: customLbl || m.date}),
         valText: m.date,
-        tip: `${customLbl || m.date}：${m.date}${X.write ? "（左右拖动可改日期）" : ""}`,
+        tip: t("member.proj_mk_tip", {name: customLbl || m.date, date: m.date}) + (X.write ? t("member.proj_mk_drag_hint") : ""),
       };
     });
     track = renderAxisSlider({
@@ -615,47 +626,47 @@ function cfMarkers(X) {
       ticks: [{val: lo, label: fmtEdge(lo)}, {val: hi, label: fmtEdge(hi)}],
       allowAdd: X.write,
       disabled: !X.write,
-      headerLeft: ms.length ? (X.write ? "拖动圆点改日期 · 点空白处新增" : "里程碑时间轴") : "点击时间轴空白处可快速添加里程碑",
-      headerRight: ms.length ? `${ms.length} 个` : "",
-      ariaLabel: "项目里程碑时间轴",
+      headerLeft: ms.length ? t(X.write ? "member.proj_mk_hdr_edit" : "member.proj_mk_hdr_ro") : t("member.proj_mk_hdr_empty"),
+      headerRight: ms.length ? t("member.proj_mk_count", {n: ms.length}) : "",
+      ariaLabel: t("member.proj_mk_axis_aria"),
       meta: {p: X.p.id, lo: Math.round(lo), hi: Math.round(hi)},
     });
   }
   const lmax = X.S.label?.max ?? 40;
   const rows = X.v.markers.map((m, i) => {
-    const t = cfTs(m.date), [d, hm = ""] = m.date.split(" "), e = X.errs["m:" + i];
-    return `<div class="mk-row${t != null && t < now ? " gone" : ""}${e ? " err" : ""}" data-f="m:${i}"><input class="cf-dt" type="date" data-cf="md:${i}" ${X.da} value="${esc(d)}" aria-label="日期"${X.dis}>`
-      + `<input class="cf-dt cf-tm" type="time" data-cf="mt:${i}" ${X.da} value="${esc(hm)}" step="300" aria-label="时刻（可不填：当天结束）"${X.dis}>`
-      + `<input class="cf-txt" data-cf="ml:${i}" ${X.da} value="${esc(m.label)}" maxlength="${lmax}" placeholder="名字" aria-label="名字"${X.dis}>`
-      + `<span class="mk-w" data-cfv="mw:${i}">${t == null ? "" : t < now ? "已过" : `还有 ${cfDur("", t - now)}`}</span>${cfB(X, `mdel:${i}`, "×", `class="cf-x" aria-label="删掉这个里程碑"`)}`
+    const mt = cfTs(m.date), [d, hm = ""] = m.date.split(" "), e = X.errs["m:" + i];
+    return `<div class="mk-row${mt != null && mt < now ? " gone" : ""}${e ? " err" : ""}" data-f="m:${i}"><input class="cf-dt" type="date" data-cf="md:${i}" ${X.da} value="${esc(d)}" aria-label="${esc(t("member.proj_mk_date_aria"))}"${X.dis}>`
+      + `<input class="cf-dt cf-tm" type="time" data-cf="mt:${i}" ${X.da} value="${esc(hm)}" step="300" aria-label="${esc(t("member.proj_mk_time_aria"))}"${X.dis}>`
+      + `<input class="cf-txt" data-cf="ml:${i}" ${X.da} value="${esc(m.label)}" maxlength="${lmax}" placeholder="${esc(t("member.proj_mk_name_ph"))}" aria-label="${esc(t("member.proj_mk_name_ph"))}"${X.dis}>`
+      + `<span class="mk-w" data-cfv="mw:${i}">${mt == null ? "" : mt < now ? esc(t("member.proj_mk_past")) : esc(t("member.proj_mk_in", {dur: cfDur("", mt - now)}))}</span>${cfB(X, `mdel:${i}`, "×", `class="cf-x" aria-label="${esc(t("member.proj_mk_del_aria"))}"`)}`
       + `<div class="cf-msg" data-cfv="me:${i}">${e ? `<span class="cf-err">${esc(e)}</span>` : ""}</div></div>`;
   }).join("");
-  return cfRow(X, "markers", ["markers"], "", `<div data-cfv="mtl">${track}</div>${rows}${X.write ? cfB(X, "madd", "＋ 加里程碑", `class="cf-add"`) : ""}`, {was: "还原里程碑", cls: "wide"});
+  return cfRow(X, "markers", ["markers"], "", `<div data-cfv="mtl">${track}</div>${rows}${X.write ? cfB(X, "madd", t("member.proj_mk_add"), `class="cf-add"`) : ""}`, {was: t("member.proj_mk_undo"), rawWas: true, cls: "wide"});
 }
 // 计划项：写明的（[[groups]]，能改名、换色）与自动归出来的（只读名字与颜色，标「自动」）在同一个列表里，都能按住把手拖动或 ↑↓ 排顺序（拖动见 sortBind）；
 // 挪到要写的位置的自动组标「保存后写明」（cfgKeep，#150）。每行这组几个任务、跑完几个（项目快照的 groups），没归组的另写一句
 function cfGroups(X) {
   const st = Object.fromEntries((X.p.groups || []).map(g => [g.id, g])), n = X.v.groups.length, lmax = X.S.label?.max ?? 40, keep = X.set.groups ? X.set.groups.length : 0;
-  const cnt = g => !g ? `<span class="mut">还没有任务</span>` : `${g.total} 个 · 跑完 ${g.done}${g.failed ? ` · <span style="color:var(--bad)">失败 ${g.failed}</span>` : ""}${g.running ? ` · 在跑 ${g.running}` : ""}`;
+  const cnt = g => !g ? `<span class="mut">${esc(t("member.proj_gp_none_jobs"))}</span>` : [t("member.proj_gp_total_done", {total: g.total, done: g.done}), g.failed ? `<span style="color:var(--bad)">${esc(t("member.proj_gp_failed", {n: g.failed}))}</span>` : "", g.running ? esc(t("member.proj_gp_running", {n: g.running})) : ""].filter(Boolean).join(" · ");
   const own = X.v.groups.map((g, i) => {
     const hex = cfHex(g.color), e = X.errs["g:" + i], w = g.auto && i < keep;
     const name = g.auto ? `<span class="gp-c"><i style="background:${esc(g.color || "var(--muted)")}"></i></span><span class="gp-l">${esc(g.label)}</span>`
-      + (w ? `<span class="badge b-acc" ${tip(`保存时写入固定计划项（前缀 ${g.id}，固定当前颜色），之后可改名、换色`)}>保存后写明</span>`
-        : `<span class="badge b-mute" ${tip("按任务名前缀自动归出来的：拖到写明的计划项之间（或排到别的自动组前面）保存，就转为固定计划项，之后可改名、换色")}>自动</span>`)
-      : `<span class="gp-c" ${tip("换颜色")}><span data-cfv="gc:${i}"><i style="background:${esc(hex || g.color || "var(--muted)")}"></i></span><input type="color" data-cf="gc:${i}" ${X.da} value="${hex || "#888888"}" aria-label="计划项 ${esc(g.id)} 的颜色"${X.dis}></span>`
-      + `<input class="cf-txt" data-cf="g:${i}" ${X.da} value="${esc(g.label)}" maxlength="${lmax}" aria-label="计划项 ${esc(g.id)} 的名字"${X.dis}>`;
-    return `<div class="gp-row${g.auto ? " auto" : ""}${w ? " new" : ""}${e ? " err" : ""}" data-f="g:${i}" data-gi="${i}" ${X.da}><span class="gp-hd"${X.write && n > 1 ? ` data-sort ${tip("按住拖动排顺序")}` : ""} aria-hidden="true">⋮⋮</span>`
-      + name + `<code class="sm gp-id" ${tip(g.auto ? "自动组的 id（名字前缀）" : "计划项 id")}>${esc(g.id)}</code>`
-      + `<span class="sm gp-n">${cnt(st[g.id])}</span><span class="gp-ud">${cfB(X, `up:${i}`, "↑", `class="cf-x" aria-label="上移"${i ? "" : " disabled"}`)}${cfB(X, `down:${i}`, "↓", `class="cf-x" aria-label="下移"${i < n - 1 ? "" : " disabled"}`)}</span>`
+      + (w ? `<span class="badge b-acc" ${tip(t("member.proj_gp_promote_tip", {id: g.id}))}>${esc(t("member.proj_gp_promote"))}</span>`
+        : `<span class="badge b-mute" ${tip(t("member.proj_gp_auto_tip"))}>${esc(t("member.proj_gp_auto"))}</span>`)
+      : `<span class="gp-c" ${tip(t("member.proj_gp_color_tip"))}><span data-cfv="gc:${i}"><i style="background:${esc(hex || g.color || "var(--muted)")}"></i></span><input type="color" data-cf="gc:${i}" ${X.da} value="${hex || "#888888"}" aria-label="${esc(t("member.proj_gp_color_aria", {id: g.id}))}"${X.dis}></span>`
+      + `<input class="cf-txt" data-cf="g:${i}" ${X.da} value="${esc(g.label)}" maxlength="${lmax}" aria-label="${esc(t("member.proj_gp_name_aria", {id: g.id}))}"${X.dis}>`;
+    return `<div class="gp-row${g.auto ? " auto" : ""}${w ? " new" : ""}${e ? " err" : ""}" data-f="g:${i}" data-gi="${i}" ${X.da}><span class="gp-hd"${X.write && n > 1 ? ` data-sort ${tip(t("member.proj_gp_drag_tip"))}` : ""} aria-hidden="true">⋮⋮</span>`
+      + name + `<code class="sm gp-id" ${tip(t(g.auto ? "member.proj_gp_auto_id_tip" : "member.proj_gp_id_tip"))}>${esc(g.id)}</code>`
+      + `<span class="sm gp-n">${cnt(st[g.id])}</span><span class="gp-ud">${cfB(X, `up:${i}`, "↑", `class="cf-x" aria-label="${esc(t("member.proj_gp_up"))}"${i ? "" : " disabled"}`)}${cfB(X, `down:${i}`, "↓", `class="cf-x" aria-label="${esc(t("member.proj_gp_down"))}"${i < n - 1 ? "" : " disabled"}`)}</span>`
       + `<div class="cf-msg" data-cfv="ge:${i}">${e ? `<span class="cf-err">${esc(e)}</span>` : ""}</div></div>`;
   }).join("");
   // 草稿生成之后才归出来的自动组：不在草稿里，只读列在后面（保存、撤销后进下一份草稿）
   const late = (X.p.groups || []).filter(g => g.auto && !X.v.groups.some(x => x.id === g.id)).map(g => `<div class="gp-row auto"><span class="gp-hd"></span><span class="gp-c"><i style="background:${esc(g.color || "var(--muted)")}"></i></span>`
-    + `<span class="gp-l">${esc(g.label)}</span><span class="badge b-mute" ${tip("改着计划项时新归出来的：保存或撤销之后才能排顺序")}>自动</span><span class="sm gp-n">${cnt(g)}</span></div>`).join("");
-  const un = X.p.ungrouped ? `<div class="sm cf-un">另有 ${X.p.ungrouped} 个任务没归进任何组${X.c.auto_groups ? "（名字里没有 _ 或 - 前缀）" : "（自动归组关着）"}</div>` : "";
-  const none = !own && !late ? `<div class="sm mut cf-none">${X.p.groups ? "还没有计划项：未配置固定计划项，也还没有能自动归组的任务。" : "这一轮还没读到项目的任务。"}</div>` : "";
-  const sw = `<label class="swr"><span class="sw"><input type="checkbox" data-cf="auto_groups" ${X.da} ${X.v.auto_groups ? "checked" : ""}${X.dis}><i></i></span>其余任务按名字前缀自动归组</label>`;
-  return cfRow(X, "groups", ["groups", "auto_groups"], "", (own ? `<div class="gp-list">${own}</div>` : "") + late + none + un + sw + `<div class="sm mut cf-ft">高级归组规则请在项目配置文件中调整。</div>`, {was: "还原计划项", cls: "wide"});
+    + `<span class="gp-l">${esc(g.label)}</span><span class="badge b-mute" ${tip(t("member.proj_gp_late_tip"))}>${esc(t("member.proj_gp_auto"))}</span><span class="sm gp-n">${cnt(g)}</span></div>`).join("");
+  const un = X.p.ungrouped ? `<div class="sm cf-un">${esc(t("member.proj_gp_ungrouped", {n: X.p.ungrouped, why: t(X.c.auto_groups ? "member.proj_gp_ungrouped_nopfx" : "member.proj_gp_ungrouped_off")}))}</div>` : "";
+  const none = !own && !late ? `<div class="sm mut cf-none">${esc(t(X.p.groups ? "member.proj_gp_empty" : "member.proj_gp_unread"))}</div>` : "";
+  const sw = `<label class="swr"><span class="sw"><input type="checkbox" data-cf="auto_groups" ${X.da} ${X.v.auto_groups ? "checked" : ""}${X.dis}><i></i></span>${esc(t("member.proj_gp_auto_sw"))}</label>`;
+  return cfRow(X, "groups", ["groups", "auto_groups"], "", (own ? `<div class="gp-list">${own}</div>` : "") + late + none + un + sw + `<div class="sm mut cf-ft">${esc(t("member.proj_gp_ft"))}</div>`, {was: t("member.proj_gp_undo"), rawWas: true, cls: "wide"});
 }
 // 告警：一条一句话，数字嵌在句子里，右边一张小图告诉人这个数大概什么意思
 function cfAlerts(X) {
@@ -668,15 +679,17 @@ function cfAlerts(X) {
   // 数据过期的实际门槛（config.stale_limit，与 labmon wait、项目页标红同一个）：没改草稿取后端算好的 s；改了采集间隔或这项时拿后端给的系数当场套（#141）
   const SL = X.c.stale, st = Math.max(0, ok("stale_min")), siv = X.c.interval_fixed ? +SL.iv || iv : iv, floor = SL.runs * siv;
   const lim = X.dirty.has("interval") || X.dirty.has("stale_min") ? Math.max(floor, st * 60) + SL.pad : +SL.s, span = lim * 1.3;
-  return row("al-gpu", ["gpu_idle_util", "gpu_idle_min"], "zap", `GPU 利用率（近 10 分钟平均，保活按 0 算）低于 ${n("gpu_idle_util", 52)} % 持续 ${n("gpu_idle_min")} 分钟，常驻机结合任务步进告警，计费机有步进也报`,
-      `${segBar([{w: u, bg: "color-mix(in srgb, var(--warn) 55%, transparent)"}], {cls: "bar thin", marks: `<b style="left:${u}%"></b>`})}<span>0 · 低于 ${+u.toFixed(1)}% 算空闲 · 100%</span>`)
-    + row("al-stale", ["stale_min"], "clock", `数据 ${n("stale_min")} 分钟没更新，算过期`,
+  const staleDetail = st * 60 < floor
+    ? t("member.proj_al_stale_floor", {runs: SL.runs, iv: cfDur("", siv), pad: cfDur("", SL.pad), min: +st})
+    : t("member.proj_al_stale_val", {min: +st, pad: cfDur("", SL.pad)});
+  return row("al-gpu", ["gpu_idle_util", "gpu_idle_min"], "zap", t("member.proj_al_gpu_desc", {util: n("gpu_idle_util", 52), min: n("gpu_idle_min")}),
+      `${segBar([{w: u, bg: "color-mix(in srgb, var(--warn) 55%, transparent)"}], {cls: "bar thin", marks: `<b style="left:${u}%"></b>`})}<span>${esc(t("member.proj_al_gpu_vis", {u: +u.toFixed(1)}))}</span>`)
+    + row("al-stale", ["stale_min"], "clock", t("member.proj_al_stale_desc", {min: n("stale_min")}),
       `<div class="bar thin tks" style="--st:${(100 * siv / span).toFixed(3)}%"><b style="left:${(100 * lim / span).toFixed(2)}%"></b></div>`
-      + `<span ${tip(`labmon wait 的 collector_stale 与项目页顶栏“N 分钟未更新”都按这个门槛：${SL.runs} 次采集与填的值取大，再加 ${cfDur("", SL.pad)}`)}>实际按 ${cfDur("", lim)}：`
-      + (st * 60 < floor ? `至少等 ${SL.runs} 次采集（每 ${cfDur("", siv)}）加 ${cfDur("", SL.pad)}，填的 ${+st} 分钟不起作用` : `填的 ${+st} 分钟加 ${cfDur("", SL.pad)}`) + `</span>`)
-    + row("al-log", ["log_silent_min"], "list", `<label class="sw cf-sw"><input type="checkbox" data-cf="logon" ${X.da} ${on ? "checked" : ""} aria-label="日志静默告警"${X.dis}><i></i></label>`
-      + ` 运行中任务的日志 ${on ? n("log_silent_min") : `<input class="cf-num" type="number" value="" placeholder="—" style="width:58px" aria-label="日志多久没更新告警（关着）" disabled>`} 分钟没更新就告警`,
-      on ? `<span>日志停 ${cfDur("", ls * 60)} 就报</span>` : `<span>关着：不报</span>`);
+      + `<span ${tip(t("member.proj_al_stale_tip", {runs: SL.runs, pad: cfDur("", SL.pad)}))}>${esc(t("member.proj_al_stale_eff", {lim: cfDur("", lim), detail: staleDetail}))}</span>`)
+    + row("al-log", ["log_silent_min"], "list", `<label class="sw cf-sw"><input type="checkbox" data-cf="logon" ${X.da} ${on ? "checked" : ""} aria-label="${esc(t("member.proj_al_log_aria"))}"${X.dis}><i></i></label> `
+      + t("member.proj_al_log_desc", {min: on ? n("log_silent_min") : `<input class="cf-num" type="number" value="" placeholder="—" style="width:58px" aria-label="${esc(t("member.proj_al_log_off_aria"))}" disabled>`}),
+      on ? `<span>${esc(t("member.proj_al_log_vis_on", {dur: cfDur("", ls * 60)}))}</span>` : `<span>${esc(t("member.proj_al_log_vis_off"))}</span>`);
 }
 // monitor.toml 前后对照（「看改动」）：顶层键与 [alerts] 一行一改，计划项逐块写改了什么（自动组写成的新块整段列出），里程碑整组写新的
 function cfgDiffText(X) {
@@ -692,46 +705,46 @@ function cfgDiffText(X) {
       if (g.label !== ob[g.id].label) pm("label", ob[g.id].label, g.label);
       if ("color" in g) pm("color", ob[g.id].color, g.color);
     }
-    if (set.groups.map(g => g.id).join("\u0000") !== [...was, ...add.map(g => g.id)].join("\u0000")) L.push(`[[groups]] 顺序改成 <span class="a">${set.groups.map(g => esc(g.label)).join("、")}</span>`);
+    if (set.groups.map(g => g.id).join("\u0000") !== [...was, ...add.map(g => g.id)].join("\u0000")) L.push(t("member.proj_diff_order", {list: `<span class="a">${set.groups.map(g => esc(g.label)).join(t("member.proj_list_sep"))}</span>`}));
   }
-  if (set.markers) L.push(`[[markers]] 整组换成 <span class="a">${set.markers.map(m => esc(m.label && m.label !== m.date ? `${m.date} ${m.label}` : m.date)).join("、") || "没有"}</span>`);
+  if (set.markers) L.push(t("member.proj_diff_markers", {list: `<span class="a">${set.markers.map(m => esc(m.label && m.label !== m.date ? `${m.date} ${m.label}` : m.date)).join(t("member.proj_list_sep")) || esc(t("member.proj_diff_none"))}</span>`}));
   return `<pre class="cf-diff">${L.join("\n")}</pre>`;
 }
 // 改了没保存：贴在这一节底部的保存条（改了几项、看改动、撤销、保存）；没改动时为空
 function cfgSaveBar(X) {
   const {E, set, errs} = X;
   if (!X.write || !E || (!Object.keys(set).length && !E.err)) return "";
-  const S = X.S, names = [...X.dirty].map(k => k === "groups" ? "计划项" : k === "markers" ? "里程碑" : S[k]?.name || (k === "auto_groups" ? "自动归组" : k)), nb = Object.keys(errs).length;
-  return `<span class="what">改了 <b>${names.length}</b> 项：${esc(names.join("、"))}</span>${cfB(X, "diff", E.show ? "收起改动" : "看改动", `class="lnk"`)}`
-    + `${cfB(X, "reset", "撤销", `class="btn"${E.busy ? " disabled" : ""}`)}<button class="btn pri" data-cfb="save" ${X.da} ${E.busy || nb ? "disabled" : ""} ${nb ? tip(`有 ${nb} 项填得不对：先改好标红的那几行`) : ""}>${E.busy ? "正在保存…" : "保存配置"}</button>`
+  const S = X.S, names = [...X.dirty].map(k => k === "groups" ? t("member.proj_cfg_groups_h") : k === "markers" ? t("member.proj_cfg_markers_h") : S[k]?.name || (k === "auto_groups" ? t("member.proj_cfg_auto_groups_name") : k)), nb = Object.keys(errs).length;
+  return `<span class="what">${t("member.proj_cfg_changed", {n: `<b>${names.length}</b>`, list: esc(names.join(t("member.proj_list_sep")))})}</span>${cfB(X, "diff", esc(t(E.show ? "member.proj_cfg_hide_diff" : "member.proj_cfg_show_diff")), `class="lnk"`)}`
+    + `${cfB(X, "reset", esc(t("member.proj_undo")), `class="btn"${E.busy ? " disabled" : ""}`)}<button class="btn pri" data-cfb="save" ${X.da} ${E.busy || nb ? "disabled" : ""} ${nb ? tip(t("member.proj_cfg_fix_errs", {n: nb})) : ""}>${esc(t(E.busy ? "member.proj_saving" : "member.proj_cfg_save_btn"))}</button>`
     + (E.err && !E.field ? `<div class="rn-err">${esc(E.err)}</div>` : "") + (E.show && Object.keys(set).length ? cfgDiffText(X) : "")
-    + `<div class="sm mut cf-tell">保存后记一条配置改动，并通知实验会话自动同步到项目目录。</div>`;
+    + `<div class="sm mut cf-tell">${esc(t("member.proj_cfg_save_tell"))}</div>`;
 }
 function projCfgSec(p) {
   const c = p.cfg;
-  if (!c) return dSec("项目配置", `<div class="empty">还没有配置摘要：看板服务下一轮采集后再看。</div>`, helpTip("proj_config"));
+  if (!c) return dSec(t("member.proj_cfg_title"), `<div class="empty">${esc(t("member.proj_cfg_no_data"))}</div>`, helpTip("proj_config"));
   const X = cfgCtx(p), v = X.v, tmax = X.S.title?.max ?? 60;
-  const ids = `<div class="sm mut cf-idn">配置以看板为准，保存后自动同步给实验会话。</div>`;
-  const title = cfRow(X, "title", ["title"], "", `<input class="ttl" data-cf="title" ${X.da} value="${esc(v.title)}" maxlength="${tmax}" aria-label="标题"${X.dis}>`, {was: `「${esc(X.o.title)}」`, cls: "wide"});
-  const fixed = c.interval_fixed ? `<div class="sm cf-fix">看板服务启动时锁定了采集间隔（每 ${cfDur("", +c.interval || 0)} 一次），此处暂不可修改。</div>` : "";
-  const h = (ic, t, s = "") => `<div class="cf-h">${icon(ic)}${t}<span class="sp"></span>${s ? `<span class="sm">${s}</span>` : ""}</div>`;
+  const ids = `<div class="sm mut cf-idn">${esc(t("member.proj_cfg_source"))}</div>`;
+  const title = cfRow(X, "title", ["title"], "", `<input class="ttl" data-cf="title" ${X.da} value="${esc(v.title)}" maxlength="${tmax}" aria-label="${esc(t("member.proj_cfg_title_aria"))}"${X.dis}>`, {was: t("member.proj_cfg_quote", {val: esc(X.o.title)}), cls: "wide"});
+  const fixed = c.interval_fixed ? `<div class="sm cf-fix">${esc(t("member.proj_cfg_iv_fixed", {dur: cfDur("", +c.interval || 0)}))}</div>` : "";
+  const h = (ic, lbl, s = "") => `<div class="cf-h">${icon(ic)}${esc(lbl)}<span class="sp"></span>${s ? `<span class="sm">${esc(s)}</span>` : ""}</div>`;
   const advDirty = CF_ADV_KEYS.some(k => X.dirty.has(k));
   const advErr = CF_ADV_KEYS.some(k => !!X.errs[k]);
   const advOpen = !!(CF_ADV_OPEN.has(p.id) || advDirty || advErr);
   const advHtml = `<details class="dfold cf-adv" data-cfadv="${esc(p.id)}"${advOpen ? " open" : ""}>
-      <summary><b>高级配置（采集节奏与告警阈值）</b><span class="sm mut cf-adv-sum" data-cfv="advsum">${esc(cfAdvSummary(X))}</span></summary>
+      <summary><b>${esc(t("member.proj_cfg_adv_title"))}</b><span class="sm mut cf-adv-sum" data-cfv="advsum">${esc(cfAdvSummary(X))}</span></summary>
       <div class="cf-adv-body">
-        <div class="cf-sec">${h("clock", "采集与显示")}${cfDurRow(X, "interval", "秒", "", fixed + cfRhythm(X), !!c.interval_fixed)}${cfDurRow(X, "refresh", "秒", "打开的项目页多久重画一次")}`
-    + `${cfDurRow(X, "hide_done_hours", "小时", "跑完这么久没动的车道自动收起（项目配置里单独指定的车道除外）")}</div>`
-    + `<div class="cf-sec">${h("zap", "告警阈值")}${cfAlerts(X)}</div>`
+        <div class="cf-sec">${h("clock", t("member.proj_cfg_collect_h"))}${cfDurRow(X, "interval", t("member.proj_unit_sec"), "", fixed + cfRhythm(X), !!c.interval_fixed)}${cfDurRow(X, "refresh", t("member.proj_unit_sec"), esc(t("member.proj_cfg_refresh_hint")))}`
+    + `${cfDurRow(X, "hide_done_hours", t("member.proj_unit_hour"), esc(t("member.proj_cfg_hide_done_hint")))}</div>`
+    + `<div class="cf-sec">${h("zap", t("member.proj_cfg_alerts_h"))}${cfAlerts(X)}</div>`
     + `</div></details>`;
   const body = (CFMSG ? `<div class="rn-state">${esc(CFMSG)}</div>` : "") + ids + title
-    + `<div class="cf-sec">${h("flag", "里程碑", "项目页时间线上的竖线")}${cfMarkers(X)}</div>`
-    + `<div class="cf-sec">${h("list", "计划项", "项目页「计划项」按这些组数完成数" + (X.write && v.groups.length ? "；按住 ⋮⋮ 拖动或 ↑↓ 排顺序，点名字直接改" : ""))}${cfGroups(X)}</div>`
+    + `<div class="cf-sec">${h("flag", t("member.proj_cfg_markers_h"), t("member.proj_cfg_markers_sub"))}${cfMarkers(X)}</div>`
+    + `<div class="cf-sec">${h("list", t("member.proj_cfg_groups_h"), t("member.proj_cfg_groups_sub") + (X.write && v.groups.length ? t("member.proj_cfg_groups_edit") : ""))}${cfGroups(X)}</div>`
     + advHtml
-    + (X.write ? "" : `<div class="sm mut cf-ft">${LIVE ? "只读：你的账号没有项目的写权限，要改找管理员。" : "只读：离线页面不能保存修改，请在看板服务中调整。"}</div>`)
+    + (X.write ? "" : `<div class="sm mut cf-ft">${esc(t(LIVE ? "member.proj_cfg_ro_live" : "member.proj_cfg_ro_offline"))}</div>`)
     + `<div class="cf-save" data-cfv="save">${cfgSaveBar(X)}</div>`;
-  return dSec("项目配置", body, `${helpTip("proj_config")}<span class="sm mut">${X.write ? "改完保存后立即生效并同步" : "只读"}</span>`, "cfgsec");
+  return dSec(t("member.proj_cfg_title"), body, `${helpTip("proj_config")}<span class="sm mut">${esc(t(X.write ? "member.proj_cfg_note_rw" : "member.proj_ro"))}</span>`, "cfgsec");
 }
 // 打字时就地换上展示块（data-cfv）与行的 class（data-f），输入框不动：焦点在输入框里时整页重画被挡着（editing）
 function cfgPatch(pid) {
@@ -747,15 +760,15 @@ const acctPerson = (a, L = directoryUsers()) => { const low = String(a || "").to
 function projOwnerSec(p) {
   const open = popIs("owner", p.id), who = p.owner ? acctPerson(p.owner) : "";
   const mine = !!p.owner && String(p.owner).toLowerCase() === String(ME?.name || "").toLowerCase();
-  const label = p.owner ? `<b ${tip("看板账号 " + p.owner)}>${esc(who)}</b>${mine ? ' <span class="chip">我</span>' : ""}` : "<b>归管理员</b>";
-  const b = `<button class="btn mini-btn" data-pj="owner" data-p="${esc(p.id)}">更改项目归属</button>`;
-  const form = !open ? "" : `<div class="aform acc-pop-form"><label>归属给谁<select class="ain" data-owner ${ACC.load.users ? "disabled" : ""}>
-    <option value="">归管理员</option>${(ACC.users?.users || []).map(u => `<option value="${esc(u.name)}"${u.name === POP.owner ? " selected" : ""}>${esc(u.fleet_person && u.fleet_person !== u.name ? `${u.fleet_person}（账号 ${u.name}）` : u.name)}</option>`).join("")}
+  const label = p.owner ? `<b ${tip(t("member.proj_owner_acct_tip", {acct: p.owner}))}>${esc(who)}</b>${mine ? ` <span class="chip">${esc(t("member.proj_owner_me"))}</span>` : ""}` : `<b>${esc(t("member.proj_owner_admin"))}</b>`;
+  const b = `<button class="btn mini-btn" data-pj="owner" data-p="${esc(p.id)}">${esc(t("member.proj_owner_change"))}</button>`;
+  const form = !open ? "" : `<div class="aform acc-pop-form"><label>${esc(t("member.proj_owner_pick"))}<select class="ain" data-owner ${ACC.load.users ? "disabled" : ""}>
+    <option value="">${esc(t("member.proj_owner_admin"))}</option>${(ACC.users?.users || []).map(u => `<option value="${esc(u.name)}"${u.name === POP.owner ? " selected" : ""}>${esc(u.fleet_person && u.fleet_person !== u.name ? t("member.proj_owner_opt", {person: u.fleet_person, acct: u.name}) : u.name)}</option>`).join("")}
     </select></label></div>${accErr(ACC.loadError.users, false)}${accLine("load")}${pjErr()}`;
-  const go = ACC.load.users || !ACC.users ? "" : pjGo("ownergo", p.id, "保存");
+  const go = ACC.load.users || !ACC.users ? "" : pjGo("ownergo", p.id, t("member.proj_save"));
   const edit = canWrite() && ME.account ? popConfirm(b, open, form, go, true) : "";
-  const totHtml = projTotalsHtml(p.totals, {sep: " / ", cls: "proj-tot num", empty: "暂无记录"});
-  return dSec("项目归属", `${permissionRow("归属", label, edit)}${permissionRow("累计用量", totHtml)}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`, helpTip("proj_owner"));
+  const totHtml = projTotalsHtml(p.totals, {sep: " / ", cls: "proj-tot num", empty: t("member.proj_tot_empty")});
+  return dSec(t("member.proj_owner_title"), `${permissionRow(t("member.proj_owner_lbl"), label, edit)}${permissionRow(t("member.proj_tot_lbl"), totHtml)}${PJMSG && PJMSG.pid === p.id ? `<div class="rn-state">${esc(PJMSG.msg)}</div>` : ""}`, helpTip("proj_owner"));
 }
 function projDrawer(id) {
   const p = D.projects.find(x => x.id === id);
@@ -766,46 +779,44 @@ function projDrawer(id) {
       const sp = (D.sched?.projects || []).find(x => x.id === id);
       const person = meta.person || sp?.person || "";
       const totHtml = sp?.totals
-        ? projTotalsHtml(sp.totals, {sep: " / ", cls: "proj-tot num", empty: "暂无记录"})
-        : `<span class="mut">暂无调度表累计记录</span>`;
-      const body = `${permissionRow("归属", `<b>${esc(person || "其他成员")}</b>`)}`
-        + `${permissionRow("累计用量", totHtml)}`
-        + `<div class="sm mut" style="margin-top:8px">这是成员项目，此处仅提供只读信息。调度请在<a href="#/pool">算力池</a>页操作，更改归属请在<a href="#/people">人员与账号</a>页操作。</div>`;
-      return dHead(`<span class="fav">${esc(title.slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(title), `${esc(id)} · 他人项目（只读查看）`)
-        + `<div class="db">${dSec("成员项目", body)}</div>`;
+        ? projTotalsHtml(sp.totals, {sep: " / ", cls: "proj-tot num", empty: t("member.proj_tot_empty")})
+        : `<span class="mut">${esc(t("member.proj_member_no_tot"))}</span>`;
+      const body = `${permissionRow(t("member.proj_owner_lbl"), `<b>${esc(person || t("member.proj_member_other"))}</b>`)}`
+        + `${permissionRow(t("member.proj_tot_lbl"), totHtml)}`
+        + `<div class="sm mut" style="margin-top:8px">${t("member.proj_member_note", {pool: `<a href="#/pool">${esc(t("member.proj_link_pool"))}</a>`, people: `<a href="#/people">${esc(t("member.proj_link_people"))}</a>`})}</div>`;
+      return dHead(`<span class="fav">${esc(title.slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(title), t("member.proj_member_sub", {id}))
+        + `<div class="db">${dSec(t("member.proj_member_title"), body)}</div>`;
     }
-    return dHead(`<span class="fav">?</span>`, esc(id), "看板服务里没有这个项目") + `<div class="db"><div class="card empty">${(D.archived || []).some(e => e.id === id)
-      ? `已经归档了：在<a href="${DH.arch()}" data-drw="${DH.arch()}">已归档</a>里恢复。` : "可能已从看板服务里摘掉。"}</div></div>`;
+    return dHead(`<span class="fav">?</span>`, esc(id), t("member.proj_missing_sub")) + `<div class="db"><div class="card empty">${(D.archived || []).some(e => e.id === id)
+      ? t("member.proj_missing_arch", {link: `<a href="${DH.arch()}" data-drw="${DH.arch()}">${esc(t("member.proj_link_arch"))}</a>`}) : esc(t("member.proj_missing_gone"))}</div></div>`;
   }
-  return dHead(`<span class="fav">${esc((p.title || id).slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(p.title || id), `${esc(id)} · 管理`)
+  return dHead(`<span class="fav">${esc((p.title || id).slice(0, 1))}<span class="cdot" style="background:${color(id)}"></span></span>`, esc(p.title || id), t("member.proj_manage_sub", {id}))
     + `<div class="db">${projOwnerSec(p)}${projRegSec(p)}${projSchedSec(p)}${projCfgSec(p)}${projArchSec(p)}</div>`;
 }
 // 「归档」与「已归档」抽屉（#97，projects.archive / restore）：做完的项目收起、要时加回。能不能归档由看板算好（项目的 archive_block：null 能，否则一句原因），
 // 页面只照它置灰与写原因。POST /project/archive|restore|delete，回执写在已归档的抽屉顶上（PJMSG），一分钟后收起
 let PJMSG = null;
-const ARCH_DOES = `移除这个项目在各主机上的登记（已归还的主机上留着的也移除），撤掉它的权重与暂停、优先，看板不再采集它。`;
-const ARCH_KEEPS = `不删：看板上的配置与输出目录、共享盘上的文件、用量记录都留着；在侧栏的「已归档」里能恢复（恢复后需由实验会话重新提交清单）。`;
 const pjErr = () => POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "";
-const pjGo = (act, id, text, danger = false) => `<button class="btn ${danger ? " danger" : "pri"}" data-pj="${act}" data-p="${esc(id)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "正在处理…" : text}</button>`;
-// 抽屉最下面的危险区（#133）：一句话说清归档做什么、留什么，按钮红框；确认弹窗里写全（ARCH_DOES、ARCH_KEEPS）
+const pjGo = (act, id, text, danger = false) => `<button class="btn ${danger ? " danger" : "pri"}" data-pj="${act}" data-p="${esc(id)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("member.proj_handling") : text)}</button>`;
+// 抽屉最下面的危险区（#133）：一句话说清归档做什么、留什么，按钮红框；确认弹窗里写全（proj_arch_does / proj_arch_keeps）
 function projArchSec(p) {
   if (LIVE && !canWrite(p.id)) return "";
   const blk = p.archive_block, known = "archive_block" in p;
-  const say = `<div class="sm mut">移除各主机上的登记、撤掉调度设置、看板不再采集；数据与配置都留着，能恢复。</div>`;
-  const why = !LIVE ? `<div class="sm mut">在本机的看板服务上归档。</div>`
-    : !known ? `<div class="sm mut">还不知道能不能归档：看板服务下一轮采集后再看</div>` : blk ? `<div class="sm" style="color:var(--warn)">现在不能归档：${esc(blk)}</div>` : "";
+  const say = `<div class="sm mut">${esc(t("member.proj_arch_say"))}</div>`;
+  const why = !LIVE ? `<div class="sm mut">${esc(t("member.proj_arch_offline"))}</div>`
+    : !known ? `<div class="sm mut">${esc(t("member.proj_arch_unknown"))}</div>` : blk ? `<div class="sm" style="color:var(--warn)">${esc(t("member.proj_arch_blocked", {why: blk}))}</div>` : "";
   const regs = (D.regs || []).flatMap(x => (x.queues || []).filter(q => q.project === p.id).map(() => x.host)), nh = new Set(regs).size;
-  const btn = `<button class="btn danger" data-pj="a" data-p="${esc(p.id)}" ${canWrite(p.id) && known && blk == null ? "" : "disabled"}>${icon("archive")}归档项目</button>`;
-  const pop = !canWrite(p.id) ? "" : popConfirm(btn, popIs("pa", p.id), !popIs("pa", p.id) ? "" : `<div class="rn-note"><b>归档 ${esc(p.title || p.id)}</b>：${ARCH_DOES}
-      ${regs.length ? `这一轮读到 ${nh} 台主机上有它的 ${regs.length} 条登记。` : "这一轮没读到它的登记。"}<br>${ARCH_KEEPS}</div>${pjErr()}`, pjGo("ago", p.id, "归档"));
-  return `<section class="card dz"><div class="dz-r"><div><b>归档这个项目</b>${say}${why}</div>${pop ? `<span class="pop-l">${pop}</span>` : ""}</div></section>`;
+  const btn = `<button class="btn danger" data-pj="a" data-p="${esc(p.id)}" ${canWrite(p.id) && known && blk == null ? "" : "disabled"}>${icon("archive")}${esc(t("member.proj_arch_btn"))}</button>`;
+  const pop = !canWrite(p.id) ? "" : popConfirm(btn, popIs("pa", p.id), !popIs("pa", p.id) ? "" : `<div class="rn-note"><b>${esc(t("member.proj_arch_pop_h", {name: p.title || p.id}))}</b>${esc(t("member.proj_arch_does"))}
+      ${esc(regs.length ? t("member.proj_arch_regs", {nh, nr: regs.length}) : t("member.proj_arch_no_regs"))}<br>${esc(t("member.proj_arch_keeps"))}</div>${pjErr()}`, pjGo("ago", p.id, t("member.proj_arch_go")));
+  return `<section class="card dz"><div class="dz-r"><div><b>${esc(t("member.proj_arch_title"))}</b>${say}${why}</div>${pop ? `<span class="pop-l">${pop}</span>` : ""}</div></section>`;
 }
 const canDeleteProject = () => LIVE && ME?.admin && ME.scopes?.includes("admin");
 let ARCH_UI = {q: "", sort: "t", open: new Set()};   // 已归档抽屉的筛选/排序/展开状态（离开抽屉时 archLeave 复位）
 function archLeave() {
   ARCH_UI = {q: "", sort: "t", open: new Set()};
 }
-const archCountText = (shown, total, q) => q ? `匹配 ${shown} / ${total}` : `共 ${total} 个`;
+const archCountText = (shown, total, q) => q ? t("member.proj_arch_match", {shown, total}) : t("member.proj_arch_total", {total});
 function archView(A) {
   const q = ARCH_UI.q.trim().toLowerCase();
   const base = A.map((e, i) => ({e, i})).filter(({e}) => !q
@@ -819,7 +830,7 @@ function archView(A) {
       if (ub.ch !== ua.ch) return ub.ch - ua.ch;
     } else if (sort === "name") {
       const na = String(a.e.title || a.e.id || ""), nb = String(b.e.title || b.e.id || "");
-      const cmp = na.localeCompare(nb, "zh-CN", {numeric: true, sensitivity: "base"});
+      const cmp = na.localeCompare(nb, langResolved(), {numeric: true, sensitivity: "base"});
       if (cmp) return cmp;
       const ic = String(a.e.id || "").localeCompare(String(b.e.id || ""));
       if (ic) return ic;
@@ -833,29 +844,28 @@ function archRowHtml(e) {
   const rg = e.regs || [], sk = e.skipped || [];
   const title = e.title || e.id;
   const open = ARCH_UI.open.has(e.id);
-  const btn = `<button type="button" class="btn mini-btn" data-pj="r" data-p="${esc(e.id)}">${icon("undo")}恢复</button>`;
-  const pop = !canWrite(e.id) ? "" : popConfirm(btn, popIs("pr", e.id), !popIs("pr", e.id) ? "" : `<div class="rn-note"><b>恢复 ${esc(title)}</b>：看板接着采集它，项目页回到侧栏。
-      清单不自动恢复：恢复后需由实验会话重新提交。</div>${pjErr()}`, pjGo("rgo", e.id, "恢复"));
-  const deleteBtn = `<button type="button" class="btn mini-btn danger" data-pj="d" data-p="${esc(e.id)}">永久删除</button>`;
+  const btn = `<button type="button" class="btn mini-btn" data-pj="r" data-p="${esc(e.id)}">${icon("undo")}${esc(t("member.proj_arch_restore"))}</button>`;
+  const pop = !canWrite(e.id) ? "" : popConfirm(btn, popIs("pr", e.id), !popIs("pr", e.id) ? "" : `<div class="rn-note"><b>${esc(t("member.proj_arch_restore_h", {name: title}))}</b>${esc(t("member.proj_arch_restore_note"))}</div>${pjErr()}`, pjGo("rgo", e.id, t("member.proj_arch_restore")));
+  const deleteBtn = `<button type="button" class="btn mini-btn danger" data-pj="d" data-p="${esc(e.id)}">${esc(t("member.proj_arch_del"))}</button>`;
   const remove = !canDeleteProject() ? "" : popConfirm(deleteBtn, popIs("pd", e.id),
-    !popIs("pd", e.id) ? "" : `<div class="rn-note"><b>永久删除 ${esc(title)}</b>
-      <div>将删除看板配置、项目缓存和归档记录，删除后无法恢复。共享实验文件、用量和审计记录会保留。</div></div>${pjErr()}`,
-    pjGo("dgo", e.id, "永久删除", true));
+    !popIs("pd", e.id) ? "" : `<div class="rn-note"><b>${esc(t("member.proj_arch_del_h", {name: title}))}</b>
+      <div>${esc(t("member.proj_arch_del_note"))}</div></div>${pjErr()}`,
+    pjGo("dgo", e.id, t("member.proj_arch_del"), true));
   const acts = [pop, remove].filter(Boolean).join("");
-  const totHtml = projTotalsHtml(e.totals, {prefix: "累计 ", sep: " / ", cls: "proj-tot num", empty: "暂无用量"});
+  const totHtml = projTotalsHtml(e.totals, {prefix: t("member.proj_arch_tot_pfx"), sep: " / ", cls: "proj-tot num", empty: t("member.proj_arch_tot_empty")});
   const regBtn = rg.length
-    ? `<button type="button" class="arch-exp${open ? " on" : ""}" data-arch="exp" data-p="${esc(e.id)}" aria-expanded="${open}"><span class="arch-arr" aria-hidden="true">${open ? "▾" : "▸"}</span>${rg.length} 条登记</button>`
-    : `<span class="arch-noreg">无登记</span>`;
+    ? `<button type="button" class="arch-exp${open ? " on" : ""}" data-arch="exp" data-p="${esc(e.id)}" aria-expanded="${open}"><span class="arch-arr" aria-hidden="true">${open ? "▾" : "▸"}</span>${esc(t("member.proj_arch_reg_n", {n: rg.length}))}</button>`
+    : `<span class="arch-noreg">${esc(t("member.proj_arch_no_reg"))}</span>`;
   const skipBtn = sk.length
-    ? `<button type="button" class="arch-skip-tag${open ? " on" : ""}" data-arch="exp" data-p="${esc(e.id)}" aria-expanded="${open}" ${tip(sk.join("\n"))}>⚠ ${sk.length} 项未动</button>`
+    ? `<button type="button" class="arch-skip-tag${open ? " on" : ""}" data-arch="exp" data-p="${esc(e.id)}" aria-expanded="${open}" ${tip(sk.join("\n"))}>⚠ ${esc(t("member.proj_arch_skip_n", {n: sk.length}))}</button>`
     : "";
   const sep = `<span class="arch-sep" aria-hidden="true">·</span>`;
-  const metaParts = [`<span>归档于 <span class="num">${esc(ts(e.t))}</span></span>`, totHtml, regBtn];
+  const metaParts = [`<span>${t("member.proj_arch_at", {at: `<span class="num">${esc(ts(e.t))}</span>`})}</span>`, totHtml, regBtn];
   if (skipBtn) metaParts.push(skipBtn);
   const det = rg.length || sk.length
     ? `<div class="arch-det"${open ? "" : " hidden"}>`
-      + (rg.length ? `<div class="arch-det-sec"><div class="arch-det-h">已移除的登记（${rg.length}）</div>${rg.map(x => `<div class="arch-reg-item"><code>${esc(nrm(x.root))}/<b>${esc(x.jobs)}</b></code><span class="mut">${esc(x.host)}</span></div>`).join("")}</div>` : "")
-      + (sk.length ? `<div class="arch-det-sec arch-det-warn"><div class="arch-det-h">未动（${sk.length}）</div>${sk.map(x => `<div class="arch-skip-item">${esc(x)}</div>`).join("")}</div>` : "")
+      + (rg.length ? `<div class="arch-det-sec"><div class="arch-det-h">${esc(t("member.proj_arch_det_regs", {n: rg.length}))}</div>${rg.map(x => `<div class="arch-reg-item"><code>${esc(nrm(x.root))}/<b>${esc(x.jobs)}</b></code><span class="mut">${esc(x.host)}</span></div>`).join("")}</div>` : "")
+      + (sk.length ? `<div class="arch-det-sec arch-det-warn"><div class="arch-det-h">${esc(t("member.proj_arch_det_skip", {n: sk.length}))}</div>${sk.map(x => `<div class="arch-skip-item">${esc(x)}</div>`).join("")}</div>` : "")
       + `</div>`
     : "";
   return `<div class="arch-row" data-arch-id="${esc(e.id)}">`
@@ -863,10 +873,10 @@ function archRowHtml(e) {
     + `<div class="arch-meta">${metaParts.join(sep)}</div>${det}</div>`;
 }
 function archListHtml(A, list) {
-  if (!A.length) return `<div class="card empty">没有归档的项目。</div>`;
+  if (!A.length) return `<div class="card empty">${esc(t("member.proj_arch_empty"))}</div>`;
   if (!list.length) {
-    return `<div class="card empty arch-empty"><div>没有匹配「${esc(ARCH_UI.q.trim())}」的已归档项目。</div>`
-      + `<button type="button" class="btn mini-btn" data-arch="clear">清空筛选</button></div>`;
+    return `<div class="card empty arch-empty"><div>${esc(t("member.proj_arch_no_match", {q: ARCH_UI.q.trim()}))}</div>`
+      + `<button type="button" class="btn mini-btn" data-arch="clear">${esc(t("member.proj_arch_clear_filt"))}</button></div>`;
   }
   return `<div class="card arch-list">${list.map(archRowHtml).join("")}</div>`;
 }
@@ -921,14 +931,14 @@ function archAct(act, d = {}) {
 }
 function archDrawer() {
   const A = D.archived || [], {q, list} = archView(A);
-  const sorts = [["t", "最近归档"], ["use", "累计用量"], ["name", "名称"]];
+  const sorts = [["t", t("member.proj_arch_sort_t")], ["use", t("member.proj_arch_sort_use")], ["name", t("member.proj_arch_sort_name")]];
   const bar = A.length ? `<div class="arch-bar">`
-    + `<label class="lgq arch-qbox">${icon("search")}<input id="arch-q" type="search" data-archq placeholder="搜索项目名或 id" value="${esc(ARCH_UI.q)}" aria-label="搜索已归档项目" autocomplete="off">`
-    + `<button type="button" id="arch-clr" class="arch-clr" data-arch="clear" aria-label="清空搜索"${ARCH_UI.q ? "" : " hidden"}>×</button></label>`
-    + `<div class="arch-bar-r"><div class="seg arch-sort" role="group" aria-label="排序方式">${sorts.map(([v, l]) =>
-      `<button type="button" data-arch="sort" data-v="${v}" class="${ARCH_UI.sort === v ? "on" : ""}" aria-pressed="${ARCH_UI.sort === v}">${l}</button>`).join("")}</div>`
+    + `<label class="lgq arch-qbox">${icon("search")}<input id="arch-q" type="search" data-archq placeholder="${esc(t("member.proj_arch_search_ph"))}" value="${esc(ARCH_UI.q)}" aria-label="${esc(t("member.proj_arch_search_aria"))}" autocomplete="off">`
+    + `<button type="button" id="arch-clr" class="arch-clr" data-arch="clear" aria-label="${esc(t("member.proj_arch_clear_aria"))}"${ARCH_UI.q ? "" : " hidden"}>×</button></label>`
+    + `<div class="arch-bar-r"><div class="seg arch-sort" role="group" aria-label="${esc(t("member.proj_arch_sort_aria"))}">${sorts.map(([v, l]) =>
+      `<button type="button" data-arch="sort" data-v="${v}" class="${ARCH_UI.sort === v ? "on" : ""}" aria-pressed="${ARCH_UI.sort === v}">${esc(l)}</button>`).join("")}</div>`
     + `<span id="arch-cnt" class="arch-cnt sm mut num">${esc(archCountText(list.length, A.length, q))}</span></div></div>` : "";
-  return dHead(`<span class="fav">${icon("archive")}</span>`, "已归档的项目", "恢复后看板接着采集")
+  return dHead(`<span class="fav">${icon("archive")}</span>`, t("member.proj_arch_drw_title"), t("member.proj_arch_drw_sub"))
     + `<div class="db">${typeof PJMSG === "string" ? `<div class="rn-state">${esc(PJMSG)}</div>` : ""}${bar}<div id="arch-list">${archListHtml(A, list)}</div></div>`;
 }
 async function pjAct(act, pid) {

@@ -1741,7 +1741,10 @@ def _failure_alert(j: dict, lane: dict, key: str, where: str, pid: str, *, detai
         queue = lane.get("queue") or "<清单>"
         detail = f"；要重跑请执行 labmon queue retry {host} {queue} --project {pid} --job {name}"
     reason = f"任务被终止（退出码 {j['killed']}）" if j.get("killed") else "任务失败"
-    return alert(key, "agent", f"{reason}：{name}（{where}）{detail}{tail}") | {
+    text = f"{reason}：{name}（{where}）{detail}{tail}"
+    msg = i18n.Notice(text, "notify.killed" if j.get("killed") else "notify.failed",
+                      {"job": name, "where": where, "code": j.get("killed")})
+    return alert(key, "agent", msg) | {
         "host": host, "lane": lane["id"], "job": name,
     }
 
@@ -1953,7 +1956,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             # key 带主机与归还时刻（#129）：搬到别的主机、那台又还掉是新的一件；归还期间不变
             alerts.append(alert(f"returned_unfinished:{q['id']}:{q['host']}:{int(returned)}", "both",
                                 f"{left}：把这条清单 labmon worker add 到别的在用主机（车道跟着登记走，monitor.toml 不用改）",
-                                f"{left}，在项目「管理」换到别的主机"))
+                                i18n.notice("returned", host=hcfg[q["host"]]["label"], queue=q["name"], count=unfinished)))
     elif cut_a is not None:
         alerts.append(cut_a)
     elif dead_cond and not suppressed:
@@ -2481,11 +2484,13 @@ def _job_progress_alerts(j: dict, al_cfg: dict, alerts: list[dict], t: float, wh
                                 f"任务 {j['id']}（{where}）已跑 {fmt_dur(el)}，超出预计 {fmt_dur(over_s)}，这一次的日志里一直没有有效进度更新（PROGRESS k/N，k>0），"
                                 "看板估不出它到哪了、何时跑完；先看它还在不在干活（工作台运行中任务展开看 CPU 与日志末尾），"
                                 "还没开跑的同类任务先给脚本补上随步骤推进的进度行（docs/worker.md「进度行」）"))
+        alerts[-1]["msg"] = i18n.Notice(alerts[-1]["msg"], "notify.progress", {"job": j["id"], "minutes": round(over_s / 60)})
     if fresh and al_cfg["log_silent_min"] and raw_silent > al_cfg["log_silent_min"] * 60:
         tier = _silent_tier(silent_s, al_cfg["log_silent_min"] * 60)
         key = f"log_silent:{j['id']}{run}:{tier}" if tier else f"log_silent:{j['id']}{run}"
         extra_hint = "（长静默升级提醒：请核查是否卡死，确认卡死可用 labmon queue kill 受控终止）" if tier else ""
-        alerts.append(alert(key, "agent", f"任务 {j['id']} 的日志已 {raw_silent / 60:.0f} 分钟没更新{extra_hint}"))
+        text = f"任务 {j['id']} 的日志已 {raw_silent / 60:.0f} 分钟没更新{extra_hint}"
+        alerts.append(alert(key, "agent", i18n.Notice(text, "notify.silent", {"job": j["id"], "minutes": f"{raw_silent / 60:.0f}"})))
 
 
 def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict], where: str) -> None:
@@ -3155,6 +3160,8 @@ def _append_gpu_idle_alert(hd: dict, lanes: list[dict], gpu_left: dict, snap: di
         page_msg = (f"{hd['label']} GPU 空转：已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%{page_res}"
                     f"（剩 {unfinished} 个任务{page_why}），不用就停实例免烧 CU")
         agent_msg = f"{head}。先检查任务是否卡住或未用到 GPU；无需继续就执行 labmon colab stop 停实例（或看板「停止实例」）止损"
+        page_msg = i18n.Notice(page_msg, "notify.gpu_idle", {"host": hd["label"], "minutes": f"{eff_min:g}",
+                                                             "util": f"{al_cfg['gpu_idle_util']:.0f}", "count": unfinished})
         alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
     else:
         alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
@@ -3167,7 +3174,7 @@ def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, l
     """检查共享内存、CPU 限流、排空与空闲关机风险，收集跨主机合并的资源建议。"""
     shm_w = shm_small_warn((st.get("info") or {}).get("rootfs"), running=all_proj_run_gpu) if isinstance(st, dict) else None
     if shm_w:
-        alerts.append(alert(f"shm_small:{hd['id']}", "user", f"{hd['label']}：{shm_w}"))
+        alerts.append(alert(f"shm_small:{hd['id']}", "user", i18n.Notice(f"{hd['label']}：{shm_w}", "notify.shm", {"host": hd["label"]})))
     # CPU 被配额限流（#39）：worker 判的（Worker.throttle，门槛只在那边），持续满时本项目有超核的任务才报；key 带这一段的起点，同一段只叫醒一次
     th = (st or {}).get("throttle")
     over = [o for o in (th or {}).get("over") or [] if o.get("project") == cfg["id"]] if (th or {}).get("alert") else []
@@ -3178,7 +3185,9 @@ def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, l
         alerts.append(alert(f"throttle:{hd['id']}:{cast(dict, th)['since']}", "both",
                             f"{say}。没设的 OMP/MKL/OPENBLAS 线程数 worker 已缺省成 $LABMON_CPUS，仍超核的是别处写死了：查代码、.env 与清单行前缀里的线程数与进程数"
                             "（OMP_NUM_THREADS 等、torch.set_num_threads、DataLoader num_workers、进程池；按 nproc 取的是宿主机的核数），改成按 $LABMON_CPUS；"
-                            "确实要更多核就在清单那一行写 cpus=，下次放行按它记账", say))
+                            "确实要更多核就在清单那一行写 cpus=，下次放行按它记账",
+                            i18n.Notice(say, "notify.throttle", {"host": hd["label"], "rate": thr,
+                                                                "jobs": ", ".join(o["name"] for o in over)})))
     # 开跑给的核数给少了、给多了（#46）与手写 ram= 虚高（#873）：worker 判的（cpu_fit / ram_fit），本项目的清单任务才报、只给会话；
     # 车道按清单认（目录 + 清单，list_path），同时支持共有池/同盘域共享清单车道（lane.host 为 pool/pool:<id>/domain）。
     # 按类（cls：tag，否则去种子号同名）跨主机合并、循环后一起报（#91）
@@ -3202,7 +3211,7 @@ def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, l
     # 队列跑完到 worker 拉起保活之间有约半分钟空档，平台按空闲关机要几个小时：连续空闲 IDLE_GRACE_S 才报
     hs["idle_since"] = (hs.get("idle_since") or t) if idle else None
     for c in idle if hs["idle_since"] and t - hs["idle_since"] >= IDLE_GRACE_S else []:
-        idle_say = f"{hd['label']}：{c['when_idle']}（卡上没有进程、也没有任务在跑）"
+        idle_say = i18n.notice("idle", host=hd["label"], reason=c["when_idle"])
         alerts.append(alert(f"idle:{hd['id']}:{c['id']}", "both",
                             f"{idle_say}：先看本项目没跑的任务为什么没放（项目页车道状态、labmon worker status {hd['id']}），"
                             f"worker 不在就 labmon worker start {hd['id']}；保活由 worker 管，不自己 ka.sh start", idle_say))
@@ -3372,6 +3381,18 @@ def _lease_estimate(j: dict, leases: Sequence[R.TaskLease | None], state: dict, 
     return R.task_lease_risk(leases, t, duration, elapsed_min=elapsed), src
 
 
+def _task_notice(page: str, lane: str, rows: list[tuple], risk: dict) -> str:
+    """沿用租期判定和页面原文，只取推送需要的字段。"""
+    if risk["kind"] == "long":
+        action = i18n.notice("task_long", hours=f"{risk['limit_s'] / 3600:g}")
+    elif risk["kind"] == "unknown":
+        action = i18n.notice("task_unknown")
+    else:
+        action = i18n.notice("task_running" if risk["running"] else "task_queued")
+    jobs = ", ".join(r[1] for r in rows[:3]) + (f" … ({len(rows)})" if len(rows) > 3 else "")
+    return i18n.Notice(page, "notify.task", {"lane": lane, "jobs": jobs, "at": fmt_time(risk["cutoff_ts"]), "action": action})
+
+
 def _task_lease_alerts(cfg: dict, snap: dict, glob: dict, state: dict, probes: dict, t: float) -> None:
     prev = state.pop("lease_progress", {})
     windows = FO.task_lease_windows(glob, t)
@@ -3439,7 +3460,7 @@ def _task_lease_alerts(cfg: dict, snap: dict, glob: dict, state: dict, probes: d
         detail = R.task_lease_detail(risk, source)
         queue = lanes[lid].get("queue") or lid
         msg = f"清单 {queue}　{page}" + (f"以 {name} 为例，" if len(rows) > 1 else "") + detail
-        item = alert(key, "both", msg, page)
+        item = alert(key, "both", msg, _task_notice(page, lanes[lid]["label"], rows, risk))
         if len(rows) > 1:
             item["task_keys"] = [r[0] for r in rows]
         snap["alerts"].append(item)
@@ -3463,7 +3484,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             if p.get("release_in_grace"):
                 continue
             if p.get("releasing"):
-                msg = f"{hd['label']} 释卡未确认，实例可能仍在计费，请核对 colab stop"
+                msg = i18n.notice("release", host=hd["label"])
                 alerts.append(alert(f"host_down:{hd['id']}:{p.get('instance_id') or 'none'}", "both", msg, msg))
                 continue
             lost = p.get("lost_jobs") or []
@@ -3486,6 +3507,8 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             else:
                 agent_msg = f"{page_msg}。确认旧实例离线后，在新 Colab 实例挂载云盘从 ckpt/latest.pt 续跑"
             iid = p.get("instance_id") or "none"
+            page_msg = i18n.Notice(page_msg, "notify.lost", {"host": hd["label"], "jobs": ", ".join(x["id"] for x in lost),
+                                                         "paths": ", ".join(arts) or "—"})
             alerts.append(alert(f"host_down:{hd['id']}:{iid}", "both", agent_msg, page_msg))
             continue
         end_ts = hd.get("ttl_end") if hd.get("ttl_end") is not None else EP.ttl_end(hd.get("started_at"))
@@ -3532,7 +3555,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             page_msg = f"{head}。确认 checkpoint 已存 Drive，勿开新任务"
             agent_msg = f"{head}{art_s}。确认 checkpoint 已同步至 Google Drive，勿在该实例再开新任务；跑不完就准备新开 Colab 实例挂载云盘续跑"
         iid = hd.get("instance_id") or p.get("instance_id") or "none"
-        alerts.append(alert(f"host_expiring:{hd['id']}:{iid}", "both", agent_msg, page_msg))
+        alerts.append(alert(f"host_expiring:{hd['id']}:{iid}", "both", agent_msg, i18n.Notice(page_msg, "notify.expiring", {"host": hd["label"]})))
     for jid, xs in sorted(EP.duplicate_jobs(cfg["id"], t).items()):
         hosts_s = "、".join(f"{x['label']}（{x['instance_id']}）" for x in xs)
         arts = list(dict.fromkeys(x["artifact_dir"] for x in xs if x.get("artifact_dir")))
@@ -3551,7 +3574,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
                      f"{EP.COLAB_RELAY_HINT} 补挂；"
                      f"卡住或不再需要的 labmon colab stop -s <会话> 止损；不是本会话开的先问用户。"
                      f"处理完 labmon colab sync 一次，活跃数不再多于在线数告警即消失")
-        alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, page_msg))
+        alerts.append(alert(f"ephemeral_unmonitored:{um['user']}:{round(um['since'])}", "both", agent_msg, i18n.Notice(page_msg, "notify.unmonitored", {"count": extra})))
     cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(
         (caps_of_entry(h).source == "ephemeral" and h.get("ok")) or h.get("colab_pool")
         for h in snap["hosts"]
@@ -3565,7 +3588,7 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
         page_msg = f"{head}，去充值或停掉不急的实例"
         agent_msg = (f"{head}。数字看 labmon status 的「Colab 额度」段；先让在跑任务把 checkpoint 存到 Drive，别再往 Colab 加新任务；"
                      f"告诉用户充值，或停掉不急的实例（labmon colab stop -s <会话>）。用户充值后 labmon colab sync 一次，数字够了告警即消失")
-        alerts.append(alert(f"colab_budget:{cb['user']}:{'+'.join(kinds)}", "both", agent_msg, page_msg))
+        alerts.append(alert(f"colab_budget:{cb['user']}:{'+'.join(kinds)}", "both", agent_msg, i18n.Notice(page_msg, "notify.budget", {})))
 
 
 def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float) -> None:
@@ -3760,13 +3783,13 @@ def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
         if not low:
             continue
         if dg.get("on"):
-            short = f"{sw.get('label') or hid} 磁盘闸门已开启（暂停放新任务）"
+            short = i18n.notice("disk_gate", host=sw.get("label") or hid)
             full = f"{sw.get('label') or hid}：{dg.get('why') or short}；可用 labmon worker clean {hid} --project {cfg['id']} 预览清理自管缓存，删 projects/ 旧产物前先问用户"
         elif quota_gb and wb is not None and wb >= 0.85 * quota_gb * GIB:
-            short = f"{sw.get('label') or hid} 本地工作盘已占 {gb(wb)} / {quota_gb:g} GiB（达 85% 预警）"
+            short = i18n.notice("disk_quota", host=sw.get("label") or hid, used=gb(wb), quota=f"{quota_gb:g}")
             full = f"{short}：请运行 labmon disk 查看各目录与可回收项，先清理缓存（labmon worker clean {hid} --project {cfg['id']}），删旧产物前先问用户"
         else:
-            short = f"{sw.get('label') or hid} 本地工作盘只剩 {gb(cast(float, free))} GiB（低于 {warn_gb:g} GiB）"
+            short = i18n.notice("disk_free", host=sw.get("label") or hid, free=gb(cast(float, free)), limit=f"{warn_gb:g}")
             full = f"{short}：请运行 labmon disk 查看占用并清理缓存（labmon worker clean {hid} --project {cfg['id']}），低于停止线将暂停放新任务"
         snap["alerts"].append(alert(ak, "both", full, short))
         seen_keys.add(ak)
@@ -3779,7 +3802,8 @@ def _shared_alerts(cfg: dict, snap: dict, glob_snap: dict, st: DK.ProjectStorage
         head = (f"共享盘上本项目近 24 小时 +{gb(st['d24'])} GiB" + (f"（{dir_name(top['name'])} +{gb(top['d24'])} GiB）" if top and top["d24"] > 0 else "")
                 + (f"，共享盘剩 {gb(cast(float, st['free']))} GiB，按这个速度约 {cast(float, st['free']) / st['d24']:.1f} 天占满" if st.get("free") else ""))
         snap["alerts"].append(alert(f"disk:{cfg['id']}", "both",
-                                    head + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），不再用的中间结果清掉；删结果、旧 checkpoint 前先问用户", head))
+                                    head + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），不再用的中间结果清掉；删结果、旧 checkpoint 前先问用户",
+                                    i18n.Notice(head, "notify.project_disk", {"delta": gb(st["d24"])})))
     else:
         person_al = _person_disk_burst_alert(cfg, snap, st, glob_snap)
         if person_al is not None:
@@ -3819,13 +3843,13 @@ def write_text(js: list[dict]) -> str:
             + (f"（同期还有 {more} 个本项目任务，一起算在内）" if more > 0 else ""))
 
 
-NO_WAIT_NOTE = "当前未挂 labmon wait，实验会话未收到，请查看或重挂"
-NO_WORK_UNATTACHED_PAGE = "实验已跑完，但当前未挂 labmon wait，AI 会话未收到，请回会话查看或续跑"
+NO_WAIT_NOTE = i18n.notice("wait_note")
+NO_WORK_UNATTACHED_PAGE = i18n.notice("finished")
 
 
 def _prev_no_work_page(since: float) -> str:
-    """宽限期内短暂跑空后新任务已开始、但上一批跑完仍未送达会话时的升级文案（#1146）。"""
-    return f"上一批实验于 {fmt_time(since)} 跑完，但当时未挂 labmon wait，AI 会话未收到，请回会话查看或续跑"
+    """上一批跑完仍未送达会话。"""
+    return i18n.notice("previous", at=fmt_time(since))
 
 
 def _is_real_job(j: Mapping[str, Any]) -> bool:
@@ -3947,8 +3971,8 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float, glob_snap: dict |
             prev_s = a.get("prev_no_work_since")
             page = _prev_no_work_page(float(prev_s)) if isinstance(prev_s, (int, float)) else NO_WORK_UNATTACHED_PAGE
         else:
-            base = str(a.get("page") or a.get("msg") or "")
-            page = base if NO_WAIT_NOTE in base else f"{base}（{NO_WAIT_NOTE}）"
+            base = a.get("page") or a.get("msg") or ""
+            page = base if NO_WAIT_NOTE in base else i18n.notice("wait", message=base, note=NO_WAIT_NOTE)
         if to == "agent":
             snap["alerts"][i] = {**a, "to": "both", "page": page, "wait_escalated": True}
         else:
@@ -3987,7 +4011,7 @@ def host_expiring_lease_alert(hid: str, label: str, lease_end_ts: float, t: floa
     msg = (f"外租主机 {label} 临近到期（{left_txt}）：请尽快将产物与日志回传本机或持久存储并逐项核对，"
            f"勿再投跑不完的长任务；如需继续使用请联系用户在外平台续租并更新到期时间（labmon host edit {hid} --until …），"
            f"退租后执行 labmon host return {hid}")
-    return alert(f"host_expiring:{hid}:{tier}:{round(lease_end_ts)}", "agent", msg)
+    return alert(f"host_expiring:{hid}:{tier}:{round(lease_end_ts)}", "agent", i18n.Notice(msg, "notify.expiring", {"host": label}))
 
 
 def host_cut_alert(q: dict, where: str, unfinished: int, waiting: str, hd: dict, h_cfg: dict) -> dict | None:
@@ -3996,10 +4020,11 @@ def host_cut_alert(q: dict, where: str, unfinished: int, waiting: str, hd: dict,
     - 外租短租主机（caps.platform_ops == 'remind' 且 caps.deadline，非借来）：发 host_cut:<车道>:<主机>[:<到期时刻>]；
     - SCM 预备续租截止（续租后主机还会回来）：返回 None。"""
     head = f"{where} 还有 {unfinished} 个任务不会在这台放行：{waiting}"
+    params = {"where": where, "count": unfinished}
     bw = hd.get("borrow") or {}
     if bw.get("late"):
         ep = f"{q['host']}:{round(bw['since'])}" if bw.get("since") else q["host"]
-        return alert(f"host_cut:{q['id']}:{ep}", "both", f"{head}；{bw.get('late_do')}", f"{head}；{bw.get('late_say')}")
+        return alert(f"host_cut:{q['id']}:{ep}", "both", f"{head}；{bw.get('late_do')}", i18n.Notice(f"{head}；{bw.get('late_say')}", "notify.cut", params))
     hcaps = host_caps(h_cfg)
     if not bw and hcaps.platform_ops == "remind" and hcaps.deadline:
         le = hd.get("lease_end")
@@ -4009,7 +4034,7 @@ def host_cut_alert(q: dict, where: str, unfinished: int, waiting: str, hd: dict,
         agent_msg = (f"{head}；外租主机到期前跑不完，不会在这台放行：请把清单换到其他可用主机（labmon worker add），"
                      f"或请用户在外平台续租并更新到期时间（labmon host edit {q['host']} --until …）")
         page_msg = f"{head}；外租主机到期前跑不完，可在外平台续租并更新到期时间，或由实验会话换到其他主机"
-        return alert(f"host_cut:{q['id']}:{ep}", "both", agent_msg, page_msg)
+        return alert(f"host_cut:{q['id']}:{ep}", "both", agent_msg, i18n.Notice(page_msg, "notify.cut", params))
     return None
 
 
@@ -4021,9 +4046,10 @@ def disk_low_alert(caps: HostCaps, hid: str, label: str, path: str, mount_label:
         low = f"临时主机 {label} 云盘 {mount_label} 仅剩 {avail_gb:.2f} GiB（低于 {lim:g} GiB）"
         return alert(
             f"disk_low:{hid}:{path}", "agent",
-            f"{low}：请及时清理云盘上旧 checkpoint 或已无用的归档，避免训练回写失败（严禁对 Google Drive 跑 du/find）",
+            i18n.Notice(f"{low}：请及时清理云盘上旧 checkpoint 或已无用的归档，避免训练回写失败（严禁对 Google Drive 跑 du/find）",
+                        "notify.cloud_low", {"host": label, "mount": mount_label, "free": f"{avail_gb:.2f}", "limit": f"{lim:g}"}),
         )
-    low = f"{label} {mount_label} 只剩 {avail_gb:.1f} GiB"
+    low = i18n.notice("low", host=label, mount=mount_label, free=f"{avail_gb:.1f}")
     if caps.disk_scan == "work":
         return alert(
             f"disk_low:{hid}:{path}", "both",

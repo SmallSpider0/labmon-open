@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from ..i18n import notice
 from ..colab_vm_guard import RESULT_RESCUE_HARD_S, RESULT_RESCUE_S
 from .model import card_slots, managed_unconfirmed_cards
 
@@ -221,10 +222,10 @@ def rescue_notice(card: dict[str, Any], *, now: float) -> str | None:
     if card.get("sync_failed") and not card.get("guard_alerted"):
         card["guard_alerted"] = True
         if card.get("sync_mode") == "auto":
-            return "Colab 产物与完整日志尚未确认，已暂停复用。供给端将自动重试，请检查连接、授权与本人目录绑定。"
+            return notice("rescue_auto")
         if card.get("guard_reason") == "missing_target":
-            return "Colab 实验结果尚未同步，缺少已登记的交付目标。请用原尝试身份执行 push-out。"
-        return "Colab 实验结果尚未同步，已暂停复用。请恢复供给端连接，若未登记交付目标，请尽快执行原尝试的 push-out。"
+            return notice("rescue_missing")
+        return notice("rescue")
     return None
 
 

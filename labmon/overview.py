@@ -58,6 +58,8 @@ from .collect import REG_GONE_S, crash_wakes, eta_by_progress, write_page
 from .worker.pure import target_pause_hit, target_pause_view
 from . import storage
 from .config import CLUSTER_DATA_ROOT, DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_dur, fmt_time, home_host, home_key, host_kind, host_online, host_member_weights, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, host_weight_fields, host_weight_pool, is_legacy_gray, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, maintenance_hosts, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, resolve_project_colors, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .i18n import Notice
+from .health import lease_notice, up_notice
 from .health import ALERT_COOLDOWN_S, CollectionSample, alert_step, alert_summary, container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step, worker_alerts
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -2281,11 +2283,8 @@ def _missing_file_notices(e: dict, c: dict, hs: dict, label: str, is_priv: bool,
     return miss
 
 
-class AlertNotice(str):
-    """快照只序列化正文。发送回执、恢复收件人仅在本轮采集与分发之间传递。"""
-    hosts: tuple[str, ...]
-    sent: Callable[[list[str]], None] | None = None
-    only: tuple[str, ...] | None = None
+class AlertNotice(Notice):
+    """需按主机复核权限、单独登记回执的摘要。"""
 
 
 def _alert_sent(path: Path, owner: str | None, refs: list[tuple[str, str, float]], names: list[str]) -> None:
@@ -2517,7 +2516,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         else:
             hs["last_ok"] = round(t, 3)
             if step == "up":
-                msg = f"{label} 恢复连接：离线 {round((t - hs['since']) / 60)} 分钟"
+                msg = up_notice(label, t - hs["since"])
                 evs.append({"host": e["id"], "kind": "host_up", "msg": msg})
                 if not in_fleet and not is_priv:
                     out.append(msg)
@@ -2545,8 +2544,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe: Callable[[str], bool] 
         if end:
             e["lease_end"] = end
             if not in_fleet and lease_due([(hs, end)], t):
-                hint = "去外平台续租或迁移" if pk == "other" else "可在主机页点「预备续租」"
-                msg = f"{label} 租期将到：剩 {(end - t) / 3600:.0f} 小时（{fmt_time(end)} 到期），{hint}"
+                msg = lease_notice(label, end, t, "external" if pk == "other" else "prepare")
                 evs.append({"host": e["id"], "kind": "lease", "msg": msg})
                 if not is_priv:
                     out.append(msg)

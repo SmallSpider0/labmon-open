@@ -245,7 +245,7 @@ module.exports = function register(ctx) {
       return [jobsTable([jb], true), waitingTable(ws, true), doneTable([{...a.done[0], h: b}], true), rankTip(ws[1], ws), ovrTable([{...a.status.overrides[0], h: b}], true)]; })()`);
     has(r[0], `>${run(O, "hostShort(D.hosts[1])")}</a>`, "jobsTable 主机列"); ok(!r[0].includes(">srv-b</a>"), "jobsTable 还写 id");
     has(r[1], `<td class="nw">借 OWNER</td>`, "waitingTable 主机列"); has(r[2], `<td class="nw">借 OWNER</td>`, "doneTable 主机列"); has(r[3], "借 OWNER 上在等的", "rankTip");
-    has(r[4], `<td class="nw">借 OWNER</td>`, "ovrTable 主机列");
+    has(r[4], `<td class="nw" data-label="主机">借 OWNER</td>`, "ovrTable 主机列");
     has(page(O, "#/"), `${run(O, "esc(hostShort(D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0]))")} · `, "KPI 的注");
   });
   t("common", "车道名只有 common.js 的 laneName(车道, 主机表)：几台主机时加主机短名、后面接清单名（laneLabel）；工作台的车道标签取快照里 projects[].lanes 的 label", () => {
@@ -777,7 +777,7 @@ module.exports = function register(ctx) {
 
   t("common", "U3a 核心契约（#690 / #723）：唯一展示原语、删旧实现、三处统一主机卡物理防误触、统一抽屉、侧栏接入与管理、账户算力表及 S1/S2/S9/Q13", () => {
     // 1. 唯一展示原语只在 common.js 有一份
-    for (const fn of ["isEphemeralHost", "isLocalDiskHost", "isAgentHost", "isMemberHost", "hostTagList", "hostTags", "HOST_STATE_WORDS", "hostState", "hostStateBadge", "expiryOf", "expiryHtml", "expiryLine", "expiryLegend", "diskLine", "poolBadgeSvg"]) {
+    for (const fn of ["isEphemeralHost", "isLocalDiskHost", "isAgentHost", "isMemberHost", "hostTagList", "hostTags", "hostStateWords", "hostState", "hostStateBadge", "expiryOf", "expiryHtml", "expiryLine", "expiryLegend", "diskLine", "poolBadgeSvg"]) {
       once(fn);
     }
     // 2. 旧平行实现已彻底删除，不留兼容层
@@ -791,7 +791,7 @@ module.exports = function register(ctx) {
     // 3. 10 类全档案：5 个唯一状态词、至多 4 个标签、默认共享盘常驻机 0 标签、统一主机抽屉与全部路由零报错
     const OVP = J("overview_profiles.json");
     const C = accCtx(OVP, ADMIN_ME, "#/");
-    const WORDS = new Set(run(C, "HOST_STATE_WORDS"));
+    const WORDS = new Set(run(C, "hostStateWords()"));
     ok(JSON.stringify([...WORDS]) === JSON.stringify(["在跑", "空闲", "准备中", "暂停接新", "掉线"]), "全站状态词必须严格为 5 个：" + JSON.stringify([...WORDS]));
     for (const h of OVP.hosts) {
       const st = run(C, `hostState(D.hosts.find(x => x.id === ${JSON.stringify(h.id)}), D.generated)`);

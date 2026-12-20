@@ -1,9 +1,8 @@
 /* ---------- 渲染 ---------- */
 // 本机不在内网：各页顶上一条说明（数据停在离开前，不探测、不报掉线，平台操作做不了）
-const lanBar = () => LANOFF() ? `<div class="lanbar"><b>本机不在内网</b><span>${D.lan.since ? ts(D.lan.since) + " 起，" : ""}平台与各服务器都连不上，下面是离开前的数据。`
-  + `这期间不探测、不报掉线，统计里算没有数据；续租、换人等平台操作要回到内网再做。回到内网后下一轮采集自动恢复。</span></div>` : "";
+const lanBar = () => LANOFF() ? `<div class="lanbar"><b>${esc(t("common.app_lan_off_title"))}</b><span>${D.lan.since ? t("common.app_lan_off_since", {ts: ts(D.lan.since)}) : ""}${esc(t("common.app_lan_off_body"))}</span></div>` : "";
 // 这台看板服务是备用（服务租约，#163）：各页顶上一条，说主是谁、何时能接管；数据停在当主时的最后一轮，写操作回 409
-const standbyBar = () => D.server?.role === "standby" ? `<div class="lanbar"><b>备用</b><span>${esc(D.server.say || "")}</span></div>` : "";
+const standbyBar = () => D.server?.role === "standby" ? `<div class="lanbar"><b>${esc(t("common.app_standby"))}</b><span>${esc(D.server.say || "")}</span></div>` : "";
 // 首页平台登录态与自动续登状态汇总（#319、#750、#917、#934）：复用 common.js 唯一 reloginState / reloginBackoffText，全页任意时刻至多渲染 1 处 #home-reconnect
 function sessionMeta() {
   if (!canOps() || !D.fleet?.ops?.session) return null;
@@ -16,7 +15,7 @@ function sessionMeta() {
         return !!(h && (h.platform_kind === "scm" || h.platform));
       })));
   const autoOn = !!(renewOn || rec.enabled);
-  const autoLabel = renewOn && rec.enabled ? "自动续租与自动拉起" : rec.enabled ? "自动拉起" : "自动续租";
+  const autoLabel = t(renewOn && rec.enabled ? "common.app_auto_both" : rec.enabled ? "common.app_auto_recover" : "common.app_auto_renew");
   const autoReloginOn = s.auto_relogin !== false;
   const rlState = reloginState(s, autoReloginOn);
   const tripped = rlState === "tripped", backoff = rlState === "backoff", cool = rlState === "cooldown", manualOut = rlState === "manual_logout";
@@ -25,34 +24,34 @@ function sessionMeta() {
   const barOn = tripped || backoff || cool || ((!autoReloginOn || manualOut) && (expiring || lost));
   return {o, s, st, rlState, autoReloginOn, tripped, backoff, cool, manualOut, autoOn, autoLabel, expiring, lost, barOn};
 }
-function reconnectBtn(label = "重新连接", {pri = false, id = "home-reconnect", hint = "解除暂停/冷却并单次无感重连平台，不触发续租或关机"} = {}) {
+function reconnectBtn(label = t("common.app_reconnect"), {pri = false, id = "home-reconnect", hint = t("common.app_reconnect_tip")} = {}) {
   const o = fops(), dis = o.op?.active || RCONN_BUSY ? "disabled" : "";
-  return `<button type="button" class="btn mini-btn${pri ? " pri" : ""}"${id ? ` id="${esc(id)}"` : ""} data-fop="reconnect" ${dis} ${tip(hint)}>${esc(RCONN_BUSY ? "重连中…" : label)}</button>`;
+  return `<button type="button" class="btn mini-btn${pri ? " pri" : ""}"${id ? ` id="${esc(id)}"` : ""} data-fop="reconnect" ${dis} ${tip(hint)}>${esc(RCONN_BUSY ? t("common.app_reconnecting") : label)}</button>`;
 }
 // 首页与主机页顶部平台异常/退避/熔断紧凑提示条（#319/#917/#934）：仅在熔断、瞬态退避、防互踢冷却或关闭自动续登/手动退出且需关注时展示；正常不占版面
 function sessionBar() {
   const m = sessionMeta();
   if (!m || !m.barOn) return "";
   const {s, tripped, backoff, cool, manualOut, autoOn, autoLabel, expiring, lost} = m;
-  let cls = "lanbar", msg = "", act = reconnectBtn("重新连接", {pri: tripped || (!backoff && !cool && lost)});
+  let cls = "lanbar", msg = "", act = reconnectBtn(t("common.app_reconnect"), {pri: tripped || (!backoff && !cool && lost)});
   if (tripped) {
     cls = "lanbar bad";
-    msg = `<b>平台自动续登已暂停</b><span>${esc(s.tripped_why || "自动登录失败")}；排查后点右侧重新连接恢复</span>`;
+    msg = `<b>${esc(t("common.app_relogin_paused"))}</b><span>${esc(t("common.app_relogin_paused_msg", {why: s.tripped_why || t("common.app_auto_login_failed")}))}</span>`;
   } else if (backoff) {
-    msg = `<b>平台自动续登等待重试</b><span>${esc(reloginBackoffText(s))}；平台恢复后自动重试，也可点右侧重新连接</span>`;
+    msg = `<b>${esc(t("common.app_relogin_wait"))}</b><span>${esc(t("common.app_relogin_wait_msg", {msg: reloginBackoffText(s)}))}</span>`;
   } else if (cool) {
     const coolTs = safeTs(s.cooldown_until);
-    const untilTxt = coolTs ? `（至 ${coolTs}）` : "";
-    msg = `<b>平台自动续登冷却中</b><span>${esc(s.cooldown_why || "短时间内被异地登录踢下线")}${untilTxt}</span>`;
-    act = reconnectBtn("立即重连");
+    const untilTxt = coolTs ? t("common.app_until_paren", {ts: coolTs}) : "";
+    msg = `<b>${esc(t("common.app_relogin_cool"))}</b><span>${esc(s.cooldown_why || t("common.app_kicked_other"))}${esc(untilTxt)}</span>`;
+    act = reconnectBtn(t("common.app_reconnect_now"));
   } else if (expiring) {
     const untilN = finiteNum(s.until), untilTs = safeTs(untilN);
-    const whenTxt = untilTs ? `将于 ${untilTs} 到期（约剩 ${dur(Math.max(0, untilN - D.generated))}），` : "";
-    msg = `<b>平台登录即将过期</b><span>${whenTxt}已关闭自动续登，可点右侧重连或开启自动续登免中断${autoLabel}</span>`;
+    const whenTxt = untilTs ? t("common.app_expiring_when", {ts: untilTs, rem: dur(Math.max(0, untilN - D.generated))}) : "";
+    msg = `<b>${esc(t("common.app_sess_expiring"))}</b><span>${esc(t("common.app_sess_expiring_msg", {when: whenTxt, auto: autoLabel}))}</span>`;
   } else {
     cls = "lanbar bad";
-    const why = manualOut ? "已手动退出平台登录" : (s.lost_why || "当前未登录平台");
-    msg = `<b>平台登录已失效</b><span>${esc(why)}${autoOn ? `；${autoLabel}已暂停，点右侧重新连接恢复` : ""}</span>`;
+    const why = manualOut ? t("common.app_sess_manual_out") : (s.lost_why || t("common.app_sess_none"));
+    msg = `<b>${esc(t("common.app_sess_expired"))}</b><span>${esc(autoOn ? t("common.app_sess_expired_auto", {why, auto: autoLabel}) : why)}</span>`;
   }
   return `<div class="${cls}" id="sessbar">${msg}<span class="sp"></span>${act}${FERR ? `<div class="rn-err" role="alert" style="flex-basis:100%">${esc(FERR)}</div>` : ""}</div>`;
 }
@@ -66,39 +65,39 @@ function homeSessionPill() {
   const rem = untilTs ? Math.max(0, untilN - D.generated) : null;
   const cls = tripped || (!backoff && (st === "expired" || (st === "none" && !manualOut && !cool))) ? " bad"
     : backoff || cool || manualOut || st === "expiring" ? " warn" : " psess-ok";
-  const txt = tripped ? "平台续登 · 已暂停"
-    : backoff ? (bo ? `平台续登 · 重试中 ${bo.attempts}/${bo.max}` : "平台续登 · 重试中")
-    : cool ? "平台续登 · 冷却中"
-    : manualOut ? "平台登录 · 已退出"
-    : st === "ok" ? `平台登录 · 剩 ${rem != null ? dur(rem) : "有效"}`
-    : st === "expiring" ? `平台登录 · 剩 ${rem != null ? dur(rem) : "即将过期"}`
-    : st === "expired" ? "平台登录 · 已失效"
-    : "平台未登录";
+  const txt = tripped ? t("common.app_pill_paused")
+    : backoff ? (bo ? t("common.app_pill_retry_n", {n: bo.attempts, max: bo.max}) : t("common.app_pill_retry"))
+    : cool ? t("common.app_pill_cool")
+    : manualOut ? t("common.app_pill_out")
+    : st === "ok" ? t("common.app_pill_ok_rem", {rem: rem != null ? dur(rem) : t("common.app_pill_ok")})
+    : st === "expiring" ? t("common.app_pill_ok_rem", {rem: rem != null ? dur(rem) : t("common.app_pill_expiring")})
+    : st === "expired" ? t("common.app_pill_expired")
+    : t("common.app_pill_none");
   const tips = [];
-  if (tripped) tips.push(`自动续登已暂停：${s.tripped_why || "自动登录失败"}`);
-  else if (backoff) tips.push(`自动续登等待重试：${reloginBackoffText(s)}`);
+  if (tripped) tips.push(t("common.app_tip_paused", {why: s.tripped_why || t("common.app_auto_login_failed")}));
+  else if (backoff) tips.push(t("common.app_tip_wait", {msg: reloginBackoffText(s)}));
   else if (cool) {
     const coolTs = safeTs(s.cooldown_until);
-    tips.push(`防异地互踢冷却中${coolTs ? `（至 ${coolTs}）` : ""}：${s.cooldown_why || "短时间内再次掉线"}`);
+    tips.push(t("common.app_tip_cool", {until: coolTs ? t("common.app_until_paren", {ts: coolTs}) : "", why: s.cooldown_why || t("common.app_kicked_again")}));
   }
-  else if (manualOut) tips.push("已手动退出平台登录（后台不再自动抢登，点重连或发起平台操作时恢复）");
-  else if (untilTs && (st === "ok" || st === "expiring")) tips.push(`将于 ${untilTs} 到期（约剩 ${dur(rem)}）`);
-  else if (st === "expired") tips.push(s.lost_why ? `平台登录已失效：${s.lost_why}` : "平台登录已失效");
-  else if (st === "none") tips.push("当前未登录平台");
+  else if (manualOut) tips.push(t("common.app_tip_manual_out"));
+  else if (untilTs && (st === "ok" || st === "expiring")) tips.push(t("common.app_tip_expires", {ts: untilTs, rem: dur(rem)}));
+  else if (st === "expired") tips.push(s.lost_why ? t("common.app_tip_expired_why", {why: s.lost_why}) : t("common.app_sess_expired"));
+  else if (st === "none") tips.push(t("common.app_sess_none"));
   const atTs = safeTs(s.at), lostTs = safeTs(s.lost_at), probeTs = safeTs(s.probe_t), reloginTs = safeTs(s.relogin_at);
-  if (atTs && (st === "ok" || st === "expiring")) tips.push(`登录于 ${atTs}`);
-  if (lostTs && st === "expired") tips.push(`失效于 ${lostTs}`);
-  if (probeTs) tips.push(`最近检查 ${probeTs}${s.probe_err ? `（异常：${s.probe_err}）` : "（正常）"}`);
-  tips.push(`自动续登：${autoReloginOn ? `已开启（提前 ${s.lead_h ?? 12} 小时）` : "已关闭"}`);
+  if (atTs && (st === "ok" || st === "expiring")) tips.push(t("common.app_tip_signed_in_at", {ts: atTs}));
+  if (lostTs && st === "expired") tips.push(t("common.app_tip_expired_at", {ts: lostTs}));
+  if (probeTs) tips.push(s.probe_err ? t("common.app_tip_checked_err", {ts: probeTs, err: s.probe_err}) : t("common.app_tip_checked_ok", {ts: probeTs}));
+  tips.push(autoReloginOn ? t("common.app_tip_autorelogin_on", {h: s.lead_h ?? 12}) : t("common.app_tip_autorelogin_off"));
   const rTxt = reloginReasonText(s.relogin_reason);
-  if (reloginTs) tips.push(`最近续登：${reloginTs}${rTxt ? `（${rTxt}）` : ""}`);
+  if (reloginTs) tips.push(rTxt ? t("common.app_tip_relogin_at_why", {ts: reloginTs, why: rTxt}) : t("common.app_tip_relogin_at", {ts: reloginTs}));
   const needAct = !barOn && (tripped || backoff || cool || manualOut || (!autoReloginOn && st !== "ok") || (st === "none" && rlState === "off"));
-  const act = needAct ? reconnectBtn("重连") : "";
+  const act = needAct ? reconnectBtn(t("common.app_reconnect_short")) : "";
   const errHtml = !barOn && FERR ? `<span class="rn-err" role="alert">${esc(FERR)}</span>` : "";
   return `<span class="psess${cls}" id="home-psess"><span class="psess-txt" ${tip(tips.join("\n"))}>${esc(txt)}</span>${act}${errHtml}</span>`;
 }
 const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "bgo", "bretgo", "bkeep", "reconnect", "skiprenew", "skiprecover", "pools-refresh", "adopt-go"]);
-const noNet = (e, el) => flashTip(e, "本机不在内网：回到内网再操作", el);
+const noNet = (e, el) => flashTip(e, t("common.app_no_net_flash"), el);
 // 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
 let FRAME = null;
 const frameEl = id => [...document.querySelectorAll("#frames iframe")].find(f => f.dataset.p === id);
@@ -220,7 +219,7 @@ function render(how) {
   if (r.kind === "p" && !visibleProject(r.id) && !(D.archived || []).some(p => p.id === r.id)) {
     syncFrameActive(null);
     view.hidden = false; frames.hidden = true; FRAME = null; frameFit();
-    view.innerHTML = LAST = '<div class="card empty">看板上没有这个项目，或你的账号无权查看。</div>';
+    view.innerHTML = LAST = `<div class="card empty">${esc(t("common.app_proj_missing"))}</div>`;
     if (how === true) pageScroller().scrollTop = 0;
     return drawer(r);
   }
@@ -710,7 +709,7 @@ document.addEventListener("click", e => {
     const act = ltActEl.dataset.ltAct;
     if (act === "refresh") { logTailRefreshWork(); return; }
     if (act === "copy" && WLT.data?.text) {
-      copyText(WLT.data.text).then(ok => { if (ok) flashTip(e, "已复制任务日志", ltActEl); });
+      copyText(WLT.data.text).then(ok => { if (ok) flashTip(e, t("common.app_copied_log"), ltActEl); });
       return;
     }
   }
@@ -997,7 +996,7 @@ document.addEventListener("click", e => {
     const orig = cp.dataset.copyLabel || cp.textContent;
     cp.dataset.copyLabel = orig;
     copyText(cp.dataset.copy).then(ok => {
-      if (ok) { cp.textContent = "已复制"; setTimeout(() => { cp.textContent = orig; }, 1500); }
+      if (ok) { cp.textContent = t("common.copied"); setTimeout(() => { cp.textContent = orig; }, 1500); }
     });
     return;
   }
@@ -1323,7 +1322,13 @@ async function collectNow(fresh) {
   });
 }
 announceBind(() => { if (setTop(topbar(route()))) tipCheck(); });
-langBind(() => { SIDE_LAST = ""; TAB_LAST = ""; TOP_LAST = ""; LAST = ""; render(false); });
+langBind((pref, eff) => {
+  SIDE_LAST = ""; TAB_LAST = ""; TOP_LAST = ""; LAST = "";
+  for (const f of document.querySelectorAll?.("#frames iframe") || []) {
+    try { f.contentWindow?.langSyncFromParent?.(pref, eff); } catch (e) {}
+  }
+  render(false);
+});
 if (history.state?.bg) BG = parsePage(history.state.bg);
 RHASH = location.hash; render(true);
 if (LIVE && fops().op?.active) pollOps();

@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 
+from .i18n import notice
 from . import caps as CP
 from . import fleet as F
 from . import storage
@@ -1689,14 +1690,18 @@ def _alerts(v: DB.JsonRow, t: float, per_user: dict[str, list[str]] | None = Non
         cur["low"] = (f"共享盘告急：只剩 {free / GIB:.0f} GiB（低于 {v['warn_gb']} GiB）", True)
     if v["eta"] is not None and v["eta"] < v["soon_days"] and free < SOON_FREE * df["total"]:
         cur["soon"] = (f"共享盘将满：按近 24 小时速度约 {v['eta']} 天占满（剩 {free / GIB:.0f} GiB）", True)
+    prefix = f"[{v['domain_id']}] " if v.get("domain_id") not in (None, LEGACY_DOMAIN) else ""
+    if prefix:
+        cur = {k: (prefix + m, n) for k, (m, n) in cur.items()}
     for o in v["owners"]:
+        title = {"name": o["name"], "prefix": prefix}
         if _burst(o["d24"], v):
-            cur["burst:" + o["name"]] = (f"{o['name']} 共享盘暴涨：近 24 小时 +{o['d24'] / GIB:.0f} GiB，约 {free / o['d24']:.1f} 天占满剩余 {free / GIB:.0f} GiB", True)
+            cur["burst:" + o["name"]] = (notice("burst", title="burst_title", title_params=title,
+                                                delta=f"{o['d24'] / GIB:.0f}", days=f"{free / o['d24']:.1f}", free=f"{free / GIB:.0f}"), True)
         if o["over"]:
-            cur["over:" + o["name"]] = (f"{o['name']} 共享盘超线：已占 {o['b'] / GIB:.0f} GiB（提醒线 {o['limit']:g} GiB）", False)
+            cur["over:" + o["name"]] = (notice("over", title="over_title", title_params=title,
+                                               used=f"{o['b'] / GIB:.0f}", limit=f"{o['limit']:g}"), False)
     st = load_json(_f("state.json", scope), {})
-    if v.get("domain_id") not in (None, LEGACY_DOMAIN):
-        cur = {k: (f"[{v['domain_id']}] {m}", n) for k, (m, n) in cur.items()}
     was = set(st.get("alerts") or [])
     evs = [{"kind": "disk", "who": k.split(":", 1)[1] if ":" in k else None, "msg": m} for k, (m, _) in cur.items() if k not in was]
     log_events(evs, t)

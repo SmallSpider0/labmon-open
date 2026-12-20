@@ -12,16 +12,16 @@ function sharedParts() {
   const sum = rs => rs.reduce((a, r) => a + r.gb, 0), ours = sum(rows), used = dk.total - dk.free;
   return {dk, byP, common, rest, ours, used, others: rows.length && !K.pending ? Math.max(0, used - ours) : null, sum, pending: K.pending};
 }
-const dirList = rs => rs.slice(0, 6).map(r => `${r.name} ${g1(r.gb)} GiB`).join("\n") + (rs.length > 6 ? `\n… 共 ${rs.length} 个目录` : "");
+const dirList = rs => rs.slice(0, 6).map(r => `${r.name} ${g1(r.gb)} GiB`).join("\n") + (rs.length > 6 ? `\n${t("disk.dir_list_more", {count: rs.length})}` : "");
 function sharedBar(x, thin) {
   const P = gb => 100 * gb / x.dk.total;
   const segs = Object.entries(x.byP).map(([p, rs]) => seg(P(x.sum(rs)), color(p), `${p}：${g1(x.sum(rs))} GiB\n${dirList(rs)}`, thin ? "" : p));
-  if (x.common.length) segs.push(seg(P(x.sum(x.common)), "var(--faint)", `公共目录 ${g1(x.sum(x.common))} GiB\n${dirList(x.common)}`, thin ? "" : "公共"));
-  if (x.rest.length) segs.push(seg(P(x.sum(x.rest)), "var(--muted)", `我们的其他目录 ${g1(x.sum(x.rest))} GiB（没登记队列的项目、旧目录）\n${dirList(x.rest)}`, thin ? "" : "其他目录"));
+  if (x.common.length) segs.push(seg(P(x.sum(x.common)), "var(--faint)", t("disk.shared_common_tip", {gb: g1(x.sum(x.common)), dirs: dirList(x.common)}), thin ? "" : t("disk.shared_common_lbl")));
+  if (x.rest.length) segs.push(seg(P(x.sum(x.rest)), "var(--muted)", t("disk.shared_rest_tip", {gb: g1(x.sum(x.rest)), dirs: dirList(x.rest)}), thin ? "" : t("disk.shared_rest_lbl")));
   const oc = "color-mix(in srgb, var(--muted) 45%, var(--soft))";          // 别人的用量淡一些，突出我们自己的
-  segs.push(x.others == null ? seg(P(Math.max(0, x.used - x.ours)), oc, `其余已用 ${g1(Math.max(0, x.used - x.ours))} GiB（${x.pending ? `还有 ${x.pending} 个目录没统计完，` : ""}暂不区分我们的与别人的）`, "", "hatch")
-    : seg(P(x.others), oc, `其他人的 ${g1(x.others)} GiB（总已用 − 我们目录下的）；按人看在「共享盘」页`, thin ? "" : "其他人", "hatch"));
-  const marks = x.dk.warn_gb ? `<b style="left:${100 - P(x.dk.warn_gb)}%" ${tip(`剩余低于 ${x.dk.warn_gb} GiB 告警`)}></b>` : "";
+  segs.push(x.others == null ? seg(P(Math.max(0, x.used - x.ours)), oc, t("disk.shared_others_unknown_tip", {gb: g1(Math.max(0, x.used - x.ours)), pending: x.pending ? t("disk.shared_others_pending_part", {count: x.pending}) : ""}), "", "hatch")
+    : seg(P(x.others), oc, t("disk.shared_others_tip", {gb: g1(x.others)}), thin ? "" : t("disk.shared_others_lbl"), "hatch"));
+  const marks = x.dk.warn_gb ? `<b style="left:${100 - P(x.dk.warn_gb)}%" ${tip(t("disk.warn_below_tip", {gb: x.dk.warn_gb}))}></b>` : "";
   return segBar(segs, {cls: `bar ${thin ? "thin" : "big"}`, style: "flex:1", marks});
 }
 const G = b => b == null ? "—" : b >= GIB ? g1(b / GIB) + " GiB" : Math.round(b / 2 ** 20) + " MiB";
@@ -47,26 +47,26 @@ let STG_CLEAN_DRAFT = null;
 let STG_PUB_CACHE = new Map();
 let STG_TREE_CACHE = new Map();
 let STG_DET_CACHE = new Map();
-const STG_PUB_CAT_LABELS = {datasets: "数据集", weights: "模型权重", envs: "公共环境"};
+const stgPubCatLabel = cat => ({datasets: t("disk.cat_datasets"), weights: t("disk.cat_weights"), envs: t("disk.cat_envs")}[cat] || "");
 const STG_PUB_DEFAULT_LIMIT = 8;
 const STG_TREE_CHILD_LIMIT = 20;
 const STG_CLEAN_DAYS = [7, 14, 21, 30];
-const STG_COVERAGE_NOTE = "仅统计近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。冷数据仅表示 90 天未改。";
-const STG_COOP_NOTE = "协作读写、直接新建不覆写";
-const STG_EXT_PUB_TIP = "符号链接指向外挂盘，不计入当前工作盘配额";
-const STG_EXT_TREE_TIP = "位于外挂盘，不占本盘空间，实际大小见上方公共资源";
-const STG_EXT_USER_TIP = "外挂盘单独计量，不计入本盘容量、配额与告警";
-const STG_EXT_PARTIAL_NOTE = "；部分目录仍在扫描中";
-const STG_SYMLINK_TIP = "指向同盘已有路径，空间已计入原目录，不重复统计";
-const diskExtBadge = (tipTxt = STG_EXT_PUB_TIP, label = t("common.external_drive")) => `<span class="badge b-mute tag-sm stg-ext-badge nw" ${tip(tipTxt)}>${esc(label)}</span>`;
-const diskSymlinkBadge = () => `<span class="badge b-mute tag-sm stg-sym-badge nw" ${tip(STG_SYMLINK_TIP)}>软链</span>`;
+const stgCoverageNote = () => t("disk.coverage_note");
+const stgCoopNote = () => t("disk.coop_note");
+const stgExtPubTip = () => t("disk.ext_pub_tip");
+const stgExtTreeTip = () => t("disk.ext_tree_tip");
+const stgExtUserTip = () => t("disk.ext_user_tip");
+const stgExtPartialNote = () => t("disk.ext_partial_note");
+const stgSymlinkTip = () => t("disk.symlink_tip");
+const diskExtBadge = (tipTxt = stgExtPubTip(), label = t("common.external_drive")) => `<span class="badge b-mute tag-sm stg-ext-badge nw" ${tip(tipTxt)}>${esc(label)}</span>`;
+const diskSymlinkBadge = () => `<span class="badge b-mute tag-sm stg-sym-badge nw" ${tip(stgSymlinkTip())}>${esc(t("disk.symlink_badge"))}</span>`;
 function diskPubSizeHtml(r, cls) {
   if (r?.symlink && !r?.external) return diskSymlinkBadge();
-  return `<span class="num nw ${cls}">${esc(r?.b == null ? "待扫描" : driveFmtBytes(r.b))}</span>`;
+  return `<span class="num nw ${cls}">${esc(r?.b == null ? t("disk.pending_scan") : driveFmtBytes(r.b))}</span>`;
 }
 function diskNodeExtTip(node, isPublic = false) {
-  if (isPublic) return STG_EXT_TREE_TIP;
-  return STG_EXT_USER_TIP + (node?.partial ? STG_EXT_PARTIAL_NOTE : "");
+  if (isPublic) return stgExtTreeTip();
+  return stgExtUserTip() + (node?.partial ? stgExtPartialNote() : "");
 }
 function diskPersonExtBadgeHtml(node) {
   if (node?.kind !== "person") return "";
@@ -74,13 +74,13 @@ function diskPersonExtBadgeHtml(node) {
   const part = !!node.ext_partial;
   if (!(extB > 0 || part)) return "";
   const label = extB > 0
-    ? `外挂盘 ${driveFmtBytes(extB)}${part ? " · 扫描中" : ""}`
-    : "外挂盘 扫描中";
-  return diskExtBadge(STG_EXT_USER_TIP + (part ? STG_EXT_PARTIAL_NOTE : ""), label);
+    ? t("disk.ext_badge_size", {size: driveFmtBytes(extB), part: part ? t("disk.ext_badge_part_suffix") : ""})
+    : t("disk.ext_badge_scanning");
+  return diskExtBadge(stgExtUserTip() + (part ? stgExtPartialNote() : ""), label);
 }
 function diskExtSizeCellHtml(node, isPublic = false) {
   const extTip = diskNodeExtTip(node, isPublic);
-  const part = !isPublic && node?.partial ? `<span class="stg-ext-part nw">扫描中</span>` : "";
+  const part = !isPublic && node?.partial ? `<span class="stg-ext-part nw">${esc(t("disk.scanning"))}</span>` : "";
   return `<span class="num nw mut" ${tip(extTip)}>${esc(driveFmtBytes(node?.b))}</span>${part}`;
 }
 function diskOwnerColor(name, isPerson = false) {
@@ -108,7 +108,7 @@ function diskNodeRoleTag(node, isExt = false, localProject = false) {
       (node.b >= 20 * 1024 ** 3 || (node.m > 0 && (D.generated || Date.now() / 1000) - node.m > 14 * 86400))) {
     return diskExtBadge(t("common.disk_tmp_cache_review_tip"), t("common.disk_tmp_cache_review"));
   }
-  if (node?.kind === "project") return `<span class="badge b-mute tag-sm nw">项目</span>`;
+  if (node?.kind === "project") return `<span class="badge b-mute tag-sm nw">${esc(t("disk.role_project"))}</span>`;
   return "";
 }
 const STG_LEGACY_DOMAIN = "@shared";
@@ -145,11 +145,11 @@ function diskActiveDomainId(K = D.disk) {
 }
 function diskDomainLabel(dm) {
   const id = typeof dm === "string" ? dm : String(dm?.domain_id || "");
-  if (id === STG_LEGACY_DOMAIN) return "默认共享盘";
+  if (id === STG_LEGACY_DOMAIN) return t("disk.domain_default_shared");
   if (id.startsWith("local:")) {
     const hid = id.slice(6);
     const h = (D.hosts || []).find(x => x.id === hid);
-    return `独立机 · ${h ? hostShort(h) : hid}`;
+    return t("disk.domain_local", {host: h ? hostShort(h) : hid});
   }
   return dm?.label || id;
 }
@@ -162,18 +162,18 @@ function diskDomainSwitcherHtml(K = D.disk) {
       const id = dm.domain_id, on = id === curId;
       return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-stg-domain="${esc(id)}">${esc(diskDomainLabel(dm))}</button>`;
     }).join("");
-    return `<div class="stg-dom-bar"><span class="sm mut">存储域</span><div class="seg" role="radiogroup" aria-label="选择存储域">${btns}</div></div>`;
+    return `<div class="stg-dom-bar"><span class="sm mut">${esc(t("disk.domain_label"))}</span><div class="seg" role="radiogroup" aria-label="${esc(t("disk.domain_aria"))}">${btns}</div></div>`;
   }
   const fmKey = "stg:domain";
   const opts = list.map(dm => ({value: dm.domain_id, label: diskDomainLabel(dm)}));
-  return `<div class="stg-dom-bar"><span class="sm mut">存储域</span>${filterMenu({
+  return `<div class="stg-dom-bar"><span class="sm mut">${esc(t("disk.domain_label"))}</span>${filterMenu({
     key: fmKey,
     value: curId,
     active: false,
     allLabel: diskDomainLabel(diskActiveDomain(K)),
     options: opts,
     open: popIs("menu:fm:" + fmKey, ""),
-    ariaLabel: "选择存储域",
+    ariaLabel: t("disk.domain_aria"),
     cls: "fm-sm",
   })}</div>`;
 }
@@ -478,11 +478,12 @@ async function loadDiskPublic(domId, {append = false, force = false} = {}) {
   if (changed && diskDetailVisible()) render(false);
 }
 const DKC = n => n === "公共" ? "var(--pub)" : knownPersonColor(n) || "var(--muted)";
-const diskDirName = d => d === "." ? "根目录文件" : d + "/";
+const diskDirName = d => d === "." ? t("disk.root_files") : d + "/";
 const diskPubDirsText = (dirs, max = 4) => {
   const xs = (dirs || []).map(diskDirName);
   if (!xs.length) return "";
-  return xs.length > max ? `${xs.slice(0, max).join("、")} 等 ${xs.length} 项` : xs.join("、");
+  const sep = t("disk.list_sep");
+  return xs.length > max ? t("disk.list_more", {items: xs.slice(0, max).join(sep), count: xs.length}) : xs.join(sep);
 };
 const diskOf = (n, K = diskDetailData()) => (K?.owners || []).find(o => o.name === n);
 const diskSelfOwners = K => {
@@ -492,7 +493,7 @@ const diskSelfOwners = K => {
     pub: os.find(o => o && o.public) || null,
   };
 };
-const ago = t => t ? dur(D.generated - t) + "前" : "—";
+const ago = tsVal => tsVal ? t("disk.ago", {dur: dur(D.generated - tsVal)}) : "—";
 // 共享盘增长的关注档（#108，按人表、人员卡、抽屉里的各目录共用）：照近 24 小时与近 7 天里快的那个速度，多少天占满剩余；
 // HEAT_HI 天内或这人的暴涨告警在（burst:）记「暴涨」，HEAT_MID 天内且每天至少涨 1 GiB 记「在涨」，其余不标。配色用 --heat，不借告警红
 const HEAT_HI = 7, HEAT_MID = 30;
@@ -500,10 +501,18 @@ function diskHeat(x, burst = false, K = diskDetailData()) {
   const free = K?.df?.free, d7 = (x.d7 || 0) / 7, r = Math.max(x.d24 || 0, d7), days = free > 0 && r > 0 ? free / r : null;
   const lv = burst || (days != null && days < HEAT_HI) ? "hi" : days != null && days < HEAT_MID && r >= GIB ? "mid" : null;
   if (!lv) return null;
-  const why = [`近 24 小时 ${dGB(x.d24)} GiB，近 7 天 ${dGB(x.d7)} GiB`,
-    days != null ? `照${r > (x.d24 || 0) ? "近 7 天" : "近 24 小时"}的速度（每天 ${g1(r / GIB)} GiB）约 ${days < 1 ? "不到 1" : Math.round(days)} 天占满剩余的 ${GB(free)} GiB` : "",
-    burst ? "已触发暴涨告警" : "", `${HEAT_HI} 天内会占满或有暴涨告警记「暴涨」，${HEAT_MID} 天内记「在涨」`].filter(Boolean).join("\n");
-  return {lv, txt: lv === "hi" ? "暴涨" : "在涨", why};
+  const why = [
+    t("disk.heat_why_rates", {d24: dGB(x.d24), d7: dGB(x.d7)}),
+    days != null ? t("disk.heat_why_eta", {
+      win: r > (x.d24 || 0) ? t("disk.heat_win_7d") : t("disk.heat_win_24h"),
+      rate: g1(r / GIB),
+      days: days < 1 ? t("disk.heat_days_lt1") : Math.round(days),
+      free: GB(free),
+    }) : "",
+    burst ? t("disk.heat_why_burst") : "",
+    t("disk.heat_why_rule", {hi: HEAT_HI, mid: HEAT_MID}),
+  ].filter(Boolean).join("\n");
+  return {lv, txt: lv === "hi" ? t("disk.heat_hi") : t("disk.heat_mid"), why};
 }
 const heatTag = h => h ? ` <span class="heat ${h.lv}" ${tip(h.why)}>${h.ic ?? (h.lv === "hi" ? "⇈" : "↑")}${h.txt}</span>` : "";
 const heatNum = (h, v) => `<span class="${h ? "heat-n " + h.lv : ""}">${v}</span>`;
@@ -512,23 +521,23 @@ const burstOf = (n, K = diskDetailData()) => (K?.alerts || []).some(a => a.key =
 /* ---------- 本地盘开机以来的新写入（#149）：L 是 fleet.local_writes 算好的（GiB；自用与借来的主机 h.lw，组内服务器与组内页的自用主机 x.lw）。
    续租、关机、换人会清空它。画法与共享盘同一套：分段条 seg、斜纹是 labmon 之外的，关注档用 heatTag / heatNum 与 --heat ---------- */
 const lwOut = L => (L?.user || 0) + (L?.shm || 0);          // labmon 之外的新写入加容器私有的 /dev/shm：门槛（risk）与提醒说的都是它
-const lwPath = p => p.endsWith("/.") ? (p.slice(0, -2) || "/") + "（本层）" : p;    // 一、二级目录本层的文件记成 <目录>/.
+const lwPath = p => p.endsWith("/.") ? t("disk.lw_here_suffix", {path: p.slice(0, -2) || "/"}) : p;    // 一、二级目录本层的文件记成 <目录>/.
 // 过门槛（risk）时的一句话（同 fleet.lw_text，口径相同）：写了多少、大头在哪、verb 会清空
-function lwText(L, verb = "续租") {
+function lwText(L, verb = t("common.renew")) {
   if (!L?.risk) return "";
-  const top = (L.scan?.top || []).slice(0, 3).map(x => lwPath(x[0])).join("、");
-  return `本地盘开机以来 labmon 之外写了 ${g1(lwOut(L))} GiB${top ? `（${top}）` : ""}，${verb}会清空，要留的先挪到共享盘`;
+  const top = (L.scan?.top || []).slice(0, 3).map(x => lwPath(x[0])).join(t("disk.list_sep"));
+  return t("disk.lw_text", {gb: g1(lwOut(L)), top: top ? t("disk.lw_top_wrap", {top}) : "", verb});
 }
 // 关注档：labmon 之外写的过门槛记 hi（组内卡片、主机页、抽屉的小标与数字）
-const lwHeat = L => L?.risk ? {lv: "hi", ic: "", txt: `本地盘 ${g1(lwOut(L))} GiB`, why: lwText(L, "续租、关机、换人")} : null;
+const lwHeat = L => L?.risk ? {lv: "hi", ic: "", txt: t("disk.lw_heat_txt", {gb: g1(lwOut(L))}), why: lwText(L, t("disk.lw_verb_all"))} : null;
 // labmon 之外的各段：扫出的目录一段一段（过门槛用 --heat，否则灰），其余几处、没分到目录的淡一些；P 把 GiB 换成条上的百分比；shm 带上 /dev/shm 一段
 function lwSegs(L, P, shm = false) {
   const sc = L.scan, hot = L.risk ? "var(--heat)" : "var(--muted)", pale = `color-mix(in srgb, ${hot} 45%, var(--soft))`;
-  const segs = (sc?.top || []).map(([p, g, m]) => seg(P(g), hot, `${lwPath(p)}\n${G(g * GIB)}${m ? `，最近写入 ${ago(m)}` : ""}`, lwPath(p).split("/").filter(Boolean).pop() || "/", "hatch"));
-  if (sc?.more?.[1] > 0) segs.push(seg(P(sc.more[1]), pale, `其余 ${sc.more[0]} 处 ${G(sc.more[1] * GIB)}`, "", "hatch"));
+  const segs = (sc?.top || []).map(([p, g, m]) => seg(P(g), hot, t("disk.lw_seg_written", {path: lwPath(p), size: G(g * GIB), mod: m ? t("disk.lw_seg_mod", {ago: ago(m)}) : ""}), lwPath(p).split("/").filter(Boolean).pop() || "/", "hatch"));
+  if (sc?.more?.[1] > 0) segs.push(seg(P(sc.more[1]), pale, t("disk.lw_seg_more", {count: sc.more[0], size: G(sc.more[1] * GIB)}), "", "hatch"));
   const rest = L.user - (sc?.b || 0);
-  if (rest > 0.05) segs.push(seg(P(rest), pale, sc ? `没分到目录的 ${G(rest * GIB)}：扫过以后新写的、还没扫到的，或起算以前写的` : `labmon 之外 ${G(rest * GIB)}：还没扫路径`, "", "hatch"));
-  if (shm && L.shm) segs.push(seg(P(L.shm), hot, `/dev/shm（容器私有的内存盘）${G(L.shm * GIB)}：续租同样清空`, "/dev/shm", "hatch"));
+  if (rest > 0.05) segs.push(seg(P(rest), pale, sc ? t("disk.lw_seg_unassigned", {size: G(rest * GIB)}) : t("disk.lw_seg_unscanned", {size: G(rest * GIB)}), "", "hatch"));
+  if (shm && L.shm) segs.push(seg(P(L.shm), hot, t("disk.lw_seg_shm", {size: G(L.shm * GIB)}), "/dev/shm", "hatch"));
   return segs;
 }
 // 总量条：labmon 的缓存与单格临时用项目色（loc：worker 的 storage.local，字节，主机才有），labmon 之外的见 lwSegs（斜纹，过门槛变 --heat）；
@@ -539,37 +548,43 @@ function lwBar(L, loc = {}, whole = false) {
   const segs = [];
   let m = 0;
   for (const [p, v] of Object.entries(loc || {})) {
-    if (v.cache) segs.push(seg(P(v.cache / GIB), color(p), `${p} 缓存 $LABMON_CACHE：${G(v.cache)}`, p));
-    if (v.scratch) segs.push(seg(P(v.scratch / GIB), color(p), `${p} 单格临时 $LABMON_SCRATCH：${G(v.scratch)}`, "", "resv"));
+    if (v.cache) segs.push(seg(P(v.cache / GIB), color(p), t("disk.lw_bar_cache_tip", {project: p, size: G(v.cache)}), p));
+    if (v.scratch) segs.push(seg(P(v.scratch / GIB), color(p), t("disk.lw_bar_scratch_tip", {project: p, size: G(v.scratch)}), "", "resv"));
     m += (v.cache + v.scratch) / GIB;
   }
-  if ((L.own || 0) - m > 0.05) segs.push(seg(P(L.own - m), "var(--faint)", `labmon 的其他文件 ${G((L.own - m) * GIB)}（扫描索引等）`));
+  if ((L.own || 0) - m > 0.05) segs.push(seg(P(L.own - m), "var(--faint)", t("disk.lw_bar_own_tip", {size: G((L.own - m) * GIB)})));
   if (L.ok) segs.push(...lwSegs(L, P, whole));
-  else segs.push(seg(P(L.user), "var(--line)", `其余已用 ${G(L.user * GIB)}：根盘不是有配额的 overlay，含镜像自带的，测不准开机以来写了多少`));
+  else segs.push(seg(P(L.user), "var(--line)", t("disk.lw_bar_non_overlay_tip", {size: G(L.user * GIB)})));
   return segBar(segs, {cls: "bar big", style: whole ? "margin:6px 0" : "flex:1"});
 }
 // 资源行右边的数字：已用 / 总量，labmon 之外的（过门槛用 --heat）
-const lwVal = L => `${g1(L.used)} / ${Math.round(L.total)} GiB${L.ok ? `<span class="mut">labmon 之外 ${heatNum(lwHeat(L), g1(L.user))}</span>` : `<span class="mut">测不准</span>`}`;
-const LW_TIP = "容器根盘（overlay，平台给的配额）：已用就是开机以来写进来的，续租、关机、换人都会清空；条按配额画\n不是有配额的 overlay 时已用含镜像自带的，测不准";
+const lwVal = L => `${g1(L.used)} / ${Math.round(L.total)} GiB${L.ok ? `<span class="mut">${t("disk.lw_val_outside", {val: heatNum(lwHeat(L), g1(L.user))})}</span>` : `<span class="mut">${esc(t("disk.lw_val_inaccurate"))}</span>`}`;
+Object.defineProperty(globalThis, "LW_TIP", {get: () => t("disk.lw_tip"), configurable: true});
 // 明细（组内服务器抽屉的「本地盘」、主机页的「本地盘」选项卡共用）：按写的总量画的总量条（lwBar whole，宽窄看得出大头）＋ 目录表（大小、最近写入）、
 // 扫描进度与没扫的原因。o.started：容器启动时刻（扫的起点晚于它的是借来的主机，只数借来以后的）；o.why：还没扫时的原因；o.loc：worker 的 storage.local
 function lwBlock(L, o = {}) {
-  if (!L) return `<div class="empty">还没读到根盘。</div>`;
-  if (!L.ok) return `<div class="empty">根盘不是有配额的 overlay：已用 ${g1(L.used)} / ${Math.round(L.total)} GiB 含镜像自带的，测不准开机以来写了多少，不扫路径。</div>`;
+  if (!L) return `<div class="empty">${esc(t("disk.lw_empty"))}</div>`;
+  if (!L.ok) return `<div class="empty">${esc(t("disk.lw_non_overlay", {used: g1(L.used), total: Math.round(L.total)}))}</div>`;
   const sc = L.scan, hh = lwHeat(L);
-  const since = sc?.since && o.started && sc.since > o.started + 60 ? `${ts(sc.since)} 以后` : "开机以来";
-  const head = `<div class="sm">开机以来写了 <b>${g1(L.used)} GiB</b>（labmon 之外 ${heatNum(hh, g1(L.user) + " GiB")}${L.own != null ? `，labmon 的缓存与临时 ${g1(L.own)} GiB` : ""}）${L.shm ? `，/dev/shm ${g1(L.shm)} GiB` : ""}；续租、关机、换人都会清空${heatTag(hh)}</div>`;
-  const dot = (c, t, k = "") => `<span><span class="dot ${k}" style="background:${c}"></span>${t}</span>`, loc = Object.entries(o.loc || {});
-  const bar = L.used + (L.shm || 0) > 0.001 ? lwBar(L, o.loc, true) + `<div class="legend">${loc.filter(([, v]) => v.cache).map(([p]) => dot(color(p), `${esc(p)} 的缓存`)).join("")}
-    ${loc.some(([, v]) => v.scratch) ? dot("var(--muted);opacity:.4", "淡色：单格临时") : ""}${dot(L.risk ? "var(--heat)" : "var(--muted)", `斜纹：labmon 之外，按目录${L.risk ? "（过 1 GiB 变紫）" : ""}`, "hatch")}<span>条上悬停看明细</span></div>` : "";
+  const since = sc?.since && o.started && sc.since > o.started + 60 ? t("disk.lw_since_ts", {ts: ts(sc.since)}) : t("disk.lw_since_boot");
+  const head = `<div class="sm">${t("disk.lw_head", {
+    used: g1(L.used),
+    outside: heatNum(hh, g1(L.user) + " GiB"),
+    own: L.own != null ? t("disk.lw_head_own", {own: g1(L.own)}) : "",
+    shm: L.shm ? t("disk.lw_head_shm", {shm: g1(L.shm)}) : "",
+    heat: heatTag(hh),
+  })}</div>`;
+  const dot = (c, lbl, k = "") => `<span><span class="dot ${k}" style="background:${c}"></span>${lbl}</span>`, loc = Object.entries(o.loc || {});
+  const bar = L.used + (L.shm || 0) > 0.001 ? lwBar(L, o.loc, true) + `<div class="legend">${loc.filter(([, v]) => v.cache).map(([p]) => dot(color(p), esc(t("disk.lw_legend_cache", {project: p})))).join("")}
+    ${loc.some(([, v]) => v.scratch) ? dot("var(--muted);opacity:.4", esc(t("disk.lw_legend_scratch"))) : ""}${dot(L.risk ? "var(--heat)" : "var(--muted)", esc(t("disk.lw_legend_outside", {hot: L.risk ? t("disk.lw_legend_hot_note") : ""})), "hatch")}<span>${esc(t("disk.lw_legend_hover"))}</span></div>` : "";
   const rows = (sc?.top || []).map(([p, g, m]) => `<tr><td class="sm"><code>${esc(lwPath(p)).replaceAll("/", "/<wbr>")}</code></td><td class="r">${G(g * GIB)}</td><td class="r sm">${ago(m)}</td></tr>`).join("")
-    + (sc?.more?.[0] ? `<tr><td class="sm mut">其余 ${sc.more[0]} 处</td><td class="r">${G(sc.more[1] * GIB)}</td><td></td></tr>` : "");
-  const st = !sc ? o.why || "还没扫路径"
-    : [sc.err === "nofind" ? "这台没有 GNU find，扫不了路径，只有总量" : "",
-       sc.partial ? "上次没扫完（限时），数字只算扫到的；间隔翻倍再扫" : "",
-       sc.pending ? `还有 ${sc.pending} 个目录没扫，数字只算扫过的` : "",
-       sc.t ? `扫于 ${ago(sc.t)}：只看文件的大小与时间，不读内容；变了才重扫` : ""].filter(Boolean).join("；");
-  return head + bar + (rows ? `<div class="scroll"><table class="dku lwt"><tr><th>${esc(since)}新写的目录</th><th class="r">大小</th><th class="r">最近写入</th></tr>${rows}</table></div>` : "")
+    + (sc?.more?.[0] ? `<tr><td class="sm mut">${esc(t("disk.lw_row_more", {count: sc.more[0]}))}</td><td class="r">${G(sc.more[1] * GIB)}</td><td></td></tr>` : "");
+  const st = !sc ? o.why || t("disk.lw_st_none")
+    : [sc.err === "nofind" ? t("disk.lw_st_nofind") : "",
+       sc.partial ? t("disk.lw_st_partial") : "",
+       sc.pending ? t("disk.lw_st_pending", {count: sc.pending}) : "",
+       sc.t ? t("disk.lw_st_scanned", {ago: ago(sc.t)}) : ""].filter(Boolean).join(t("disk.semi_sep"));
+  return head + bar + (rows ? `<div class="scroll"><table class="dku lwt"><tr><th>${esc(t("disk.lw_tbl_dir", {since}))}</th><th class="r">${esc(t("disk.col_size"))}</th><th class="r">${esc(t("disk.lw_col_written"))}</th></tr>${rows}</table></div>` : "")
     + `<div class="sm mut" style="margin-top:4px">${esc(st)}</div>`;
 }
 // 主机页上的（资源行、「本地盘」选项卡）：借来的主机续租是对方的事，不标关注档
@@ -579,13 +594,14 @@ const hostLw = h => h.borrow && h.lw ? {...h.lw, risk: false} : h.lw;
 function lwLeft(h, who) {
   const sc = h?.lw?.scan;
   if (!sc || sc.b * GIB < 2 ** 20) return "";
-  const top = sc.top.slice(0, 3).map(x => lwPath(x[0])).join("、");
-  return `<div class="pop-w">借用期间本地盘 labmon 目录之外新写了 ${G(sc.b * GIB)}（多半是我们的任务写的${top ? "：" + esc(top) : ""}）。归还只删 /tmp/labmon，这些留在 ${esc(who)} 那边、我们拿不到；要留的先挪到共享盘。</div>`;
+  const top = sc.top.slice(0, 3).map(x => lwPath(x[0])).join(t("disk.list_sep"));
+  return `<div class="pop-w">${t("disk.lw_left_note", {size: G(sc.b * GIB), top: top ? t("disk.lw_left_top", {top: esc(top)}) : "", who: esc(who)})}</div>`;
 }
 // 统计进度（主机页、共享盘页的说明）
-const diskProg = K => (K.pending ? `各目录由 ${K.scanner || "—"} 的 worker 限速轮流统计：还有 ${K.pending} / ${K.units} 个没扫${K.now ? `，正在扫 ${K.now.slice((K.root || "").length + 1)}` : ""}`
-  : `各目录由 ${K.scanner || "—"} 的 worker 限速轮流统计，变了的每小时、没变的最长一周再扫；索引更新于 ${ts(K.at)}`)
-  + (K.yield ? `\n此刻${K.yield}：先不开始新的扫描，同一件最多推迟 30 分钟` : "");
+const diskProg = K => (K.pending
+  ? t("disk.disk_prog_pending", {scanner: K.scanner || "—", pending: K.pending, units: K.units, now: K.now ? t("disk.disk_prog_now", {dir: K.now.slice((K.root || "").length + 1)}) : ""})
+  : t("disk.disk_prog_done", {scanner: K.scanner || "—", at: ts(K.at)}))
+  + (K.yield ? t("disk.disk_prog_yield", {reason: K.yield}) : "");
 // 统一容量走势折线图（#690 U3b / Q17，共享盘 30 天小曲线 mini 与 Colab Google Drive 容量走势共用唯一实现）：
 // pts: [[tSec, val], ...]；compact=true 为行内 70x16 迷你折线，compact=false 为带数值与起止日期的宽幅折线块
 function storageTrendSvg(pts, opts = {}) {
@@ -595,8 +611,8 @@ function storageTrendSvg(pts, opts = {}) {
   const c = opts.color || "var(--accent)";
   if (v.length < 2) {
     return compact
-      ? `<span class="sm mut nw">攒数据中</span>`
-      : `<div class="sm mut storage-trend-empty">容量走势：攒数据中（同步至少 2 次后显示近 30 天变化）</div>`;
+      ? `<span class="sm mut nw">${esc(t("disk.trend_collecting_mini"))}</span>`
+      : `<div class="sm mut storage-trend-empty">${esc(t("disk.trend_collecting"))}</div>`;
   }
   const vals = v.map(p => Number(p[1]));
   const lo = Math.min(...vals), hi = Math.max(...vals);
@@ -607,13 +623,13 @@ function storageTrendSvg(pts, opts = {}) {
   const yOf = val => spanY > 1e-6
     ? (h - padY - (h - 2 * padY) * (val - lo) / spanY)
     : h / 2;
-  const coords = v.map(([t, val]) => [
-    padX + (w - 2 * padX) * (Number(t) - t0) / spanX,
+  const coords = v.map(([tsVal, val]) => [
+    padX + (w - 2 * padX) * (Number(tsVal) - t0) / spanX,
     yOf(Number(val)),
   ]);
   const xy = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
   const tipStr = `${ts(t0)} ${fmt(vals[0])} → ${ts(t1)} ${fmt(vals[vals.length - 1])}`
-    + (compact ? "" : `\n区间最低 ${fmt(lo)} · 最高 ${fmt(hi)}（共 ${v.length} 个采样点）`);
+    + (compact ? "" : t("disk.trend_tip_range", {lo: fmt(lo), hi: fmt(hi), count: v.length}));
   if (compact) {
     return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" ${tip(tipStr)}><polyline fill="none" stroke="${c}" stroke-width="1.5" points="${xy}"/></svg>`;
   }
@@ -621,17 +637,17 @@ function storageTrendSvg(pts, opts = {}) {
   const area = `${first[0].toFixed(1)},${(h - 1).toFixed(1)} ${xy} ${last[0].toFixed(1)},${(h - 1).toFixed(1)}`;
   const dotX = (100 * last[0] / w).toFixed(2), dotY = (100 * last[1] / h).toFixed(2);
   const delta = vals[vals.length - 1] - vals[0];
-  const deltaTxt = Math.abs(delta) >= 0.05 ? `（${delta > 0 ? "+" : ""}${g1(delta)} GiB）` : "";
+  const deltaTxt = Math.abs(delta) >= 0.05 ? t("disk.trend_delta", {val: `${delta > 0 ? "+" : ""}${g1(delta)}`}) : "";
   return `<div class="storage-trend" data-storage-trend="1">
-    <div class="storage-trend-hd sm"><span class="mut">${esc(opts.label || "容量走势（近 30 天）")}</span><span class="num">${esc(fmt(vals[0]))} → <b>${esc(fmt(vals[vals.length - 1]))}</b><span class="mut">${esc(deltaTxt)}</span></span></div>
+    <div class="storage-trend-hd sm"><span class="mut">${esc(opts.label || t("disk.trend_label"))}</span><span class="num">${esc(fmt(vals[0]))} → <b>${esc(fmt(vals[vals.length - 1]))}</b><span class="mut">${esc(deltaTxt)}</span></span></div>
     <div class="storage-trend-plot">
-      <svg class="storage-trend-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${esc(opts.label || "容量走势折线图")}" ${tip(tipStr)}>
+      <svg class="storage-trend-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${esc(opts.label || t("disk.trend_aria"))}" ${tip(tipStr)}>
         <polygon fill="${c}" opacity="0.12" points="${area}"/>
         <polyline fill="none" stroke="${c}" stroke-width="1.8" vector-effect="non-scaling-stroke" points="${xy}"/>
       </svg>
       <span class="storage-trend-dot" aria-hidden="true" style="left:${dotX}%;top:${dotY}%;background:${c}"></span>
     </div>
-    <div class="storage-trend-ft sm mut"><span>${esc(tsMD(t0))}</span><span>最低 ${esc(fmt(lo))} · 最高 ${esc(fmt(hi))}</span><span>${esc(tsMD(t1))}</span></div>
+    <div class="storage-trend-ft sm mut"><span>${esc(tsMD(t0))}</span><span>${esc(t("disk.trend_ft_range", {lo: fmt(lo), hi: fmt(hi)}))}</span><span>${esc(tsMD(t1))}</span></div>
   </div>`;
 }
 // 30 天小曲线（各人每天的占用）：直接委托唯一 storageTrendSvg
@@ -698,19 +714,19 @@ function storageOverviewCard({
 
 function diskBar(K, opts = {}) {
   const T = K.df.total, os = K.owners.filter(o => o.b > 0), main = os.slice(0, 7), rest = os.slice(7), rb = rest.reduce((a, o) => a + o.b, 0);
-  const segs = main.map(o => seg(100 * o.b / T, DKC(o.name), `${o.name}：${GB(o.b)} GiB（${(o.dirs || []).map(diskDirName).join("、")}）`, opts.compact ? "" : o.name));
-  if (rb) segs.push(seg(100 * rb / T, "var(--muted)", `其他 ${rest.length} 个：${GB(rb)} GiB\n` + rest.map(o => `${o.name} ${GB(o.b)}`).join("\n"), opts.compact ? "" : "其他"));
-  if (K.unscanned > GIB) segs.push(seg(100 * K.unscanned / T, "var(--muted)", `未统计 ${GB(K.unscanned)} GiB：df 已用 − 已统计的各目录${K.pending ? `（还有 ${K.pending} 个目录没扫）` : "（统计以后的变化）"}`, "", "hatch"));
+  const segs = main.map(o => seg(100 * o.b / T, DKC(o.name), t("disk.bar_owner_tip", {name: o.name, gb: GB(o.b), dirs: (o.dirs || []).map(diskDirName).join(t("disk.list_sep"))}), opts.compact ? "" : o.name));
+  if (rb) segs.push(seg(100 * rb / T, "var(--muted)", t("disk.bar_other_tip", {count: rest.length, gb: GB(rb), rows: rest.map(o => `${o.name} ${GB(o.b)}`).join("\n")}), opts.compact ? "" : t("disk.bar_other_lbl")));
+  if (K.unscanned > GIB) segs.push(seg(100 * K.unscanned / T, "var(--muted)", t("disk.bar_unscanned_tip", {gb: GB(K.unscanned), suffix: K.pending ? t("disk.bar_unscanned_pending", {count: K.pending}) : t("disk.bar_unscanned_drift")}), "", "hatch"));
   const legend = opts.legend === false ? [] : [
     ...main.map(o => [DKC(o.name), `${o.name} ${GB(o.b)}`, ""]),
-    ...(rb ? [["var(--muted)", `其他 ${GB(rb)}`, ""]] : []),
-    ...(K.unscanned > GIB ? [["var(--muted)", `未统计 ${GB(K.unscanned)}`, "hatch"]] : []),
-    ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""],
+    ...(rb ? [["var(--muted)", t("disk.bar_legend_other", {gb: GB(rb)}), ""]] : []),
+    ...(K.unscanned > GIB ? [["var(--muted)", t("disk.bar_legend_unscanned", {gb: GB(K.unscanned)}), "hatch"]] : []),
+    ["var(--bad)", t("disk.bar_warn_line", {gb: K.warn_gb}), ""],
   ];
   return storageBar(segs, {
     cls: opts.cls || (opts.compact ? "bar stg-ov-bar" : "bar big"),
     warnPct: 100 - 100 * K.warn_gb * GIB / T,
-    warnTip: `剩余低于 ${K.warn_gb} GiB 告警`,
+    warnTip: t("disk.warn_below_tip", {gb: K.warn_gb}),
     legend,
   });
 }
@@ -718,27 +734,27 @@ function diskBarSelf(K, me, pub = undefined, opts = {}) {
   if (pub === undefined) pub = diskSelfOwners(K).pub;
   const T = K.df.total, myB = me?.b || 0, pubB = pub?.b || 0, other = Math.max(0, K.df.used - myB - pubB);
   const segs = [];
-  if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(diskDirName).join("、")}）`, opts.compact ? "" : me.name));
-  if (pubB > 0) segs.push(seg(100 * pubB / T, "var(--pub)", `公共资源：${GB(pubB)} GiB（${(pub.dirs || []).map(diskDirName).join("、")}）`, opts.compact ? "" : "公共资源"));
+  if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), t("disk.bar_owner_tip", {name: me.name, gb: GB(myB), dirs: (me.dirs || []).map(diskDirName).join(t("disk.list_sep"))}), opts.compact ? "" : me.name));
+  if (pubB > 0) segs.push(seg(100 * pubB / T, "var(--pub)", t("disk.bar_pub_tip", {gb: GB(pubB), dirs: (pub.dirs || []).map(diskDirName).join(t("disk.list_sep"))}), opts.compact ? "" : t("disk.bar_pub_res")));
   if (other > 0) {
-    const deduct = myB > 0 && pubB > 0 ? "本人与公共资源" : pubB > 0 ? "公共资源" : "本人已统计目录";
-    segs.push(seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − ${deduct}）`, opts.compact ? "" : "其他已用", "hatch"));
+    const deduct = myB > 0 && pubB > 0 ? t("disk.bar_deduct_both") : pubB > 0 ? t("disk.bar_deduct_pub") : t("disk.bar_deduct_me");
+    segs.push(seg(100 * other / T, "var(--muted)", t("disk.bar_other_used_tip", {gb: GB(other), deduct}), opts.compact ? "" : t("disk.bar_other_used_lbl"), "hatch"));
   }
   const legend = opts.legend === false ? [] : [
     ...(myB > 0 ? [[DKC(me.name), `${me.name} ${GB(myB)} GiB`, ""]] : []),
-    ...(pubB > 0 ? [["var(--pub)", `公共资源 ${GB(pubB)} GiB`, ""]] : []),
-    ...(other > 0 ? [["var(--muted)", `其他已用 ${GB(other)} GiB`, "hatch"]] : []),
-    ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""],
+    ...(pubB > 0 ? [["var(--pub)", t("disk.bar_legend_pub", {gb: GB(pubB)}), ""]] : []),
+    ...(other > 0 ? [["var(--muted)", t("disk.bar_legend_other_used", {gb: GB(other)}), "hatch"]] : []),
+    ["var(--bad)", t("disk.bar_warn_line", {gb: K.warn_gb}), ""],
   ];
   return storageBar(segs, {
     cls: opts.cls || (opts.compact ? "bar stg-ov-bar" : "bar big"),
     warnPct: 100 - 100 * K.warn_gb * GIB / T,
-    warnTip: `剩余低于 ${K.warn_gb} GiB 告警`,
+    warnTip: t("disk.warn_below_tip", {gb: K.warn_gb}),
     legend,
   });
 }
 function diskPubCategoryLabel(cat) {
-  return STG_PUB_CAT_LABELS[cat] || cat || "其他";
+  return stgPubCatLabel(cat) || cat || t("disk.cat_other");
 }
 function diskCanCleanup() {
   return !!(LIVE && ME?.admin && (!Array.isArray(ME.scopes) || ME.scopes.includes("admin")));
@@ -773,8 +789,8 @@ function diskPublicModel(K, domId = diskActiveDomainId(K)) {
       categoryCounts: diskCategoryCountsOf(rs, liveRec.data.category_counts),
       remaining,
       partial: !!liveRec.data.partial,
-      policy: liveRec.data.policy || STG_COOP_NOTE,
-      coverageNote: liveRec.data.coverage_note || STG_COVERAGE_NOTE,
+      policy: liveRec.data.policy || stgCoopNote(),
+      coverageNote: liveRec.data.coverage_note || stgCoverageNote(),
       loading: !!liveRec.busy,
       err: liveRec.err || null,
       live: true,
@@ -789,8 +805,8 @@ function diskPublicModel(K, domId = diskActiveDomainId(K)) {
       categoryCounts: diskCategoryCountsOf(rs, K.category_counts),
       remaining: 0,
       partial: !!K.partial,
-      policy: STG_COOP_NOTE,
-      coverageNote: STG_COVERAGE_NOTE,
+      policy: stgCoopNote(),
+      coverageNote: stgCoverageNote(),
       loading: false,
       err: null,
       live: false,
@@ -802,8 +818,8 @@ function diskPublicModel(K, domId = diskActiveDomainId(K)) {
     categoryCounts: {datasets: 0, weights: 0, envs: 0},
     remaining: 0,
     partial: false,
-    policy: STG_COOP_NOTE,
-    coverageNote: STG_COVERAGE_NOTE,
+    policy: stgCoopNote(),
+    coverageNote: stgCoverageNote(),
     loading: !!(LIVE && (!liveRec || liveRec.busy)),
     err: liveRec?.err || null,
     live: false,
@@ -818,11 +834,11 @@ function diskCleanupRemDays(cl) {
 function diskCleanupDetailTip(cl) {
   if (!cl) return "";
   return [
-    cl.reason ? `原因：${cl.reason}` : "",
-    cl.replacement ? `替代：${cl.replacement}` : "",
-    cl.marked_by ? `标记人：${cl.marked_by}` : "",
-    cl.retain_until ? `缓冲至 ${tsMD(cl.retain_until)}` : "",
-    "到期仅保留提醒，资源仍可读，不自动删除文件。",
+    cl.reason ? t("disk.cleanup_tip_reason", {val: cl.reason}) : "",
+    cl.replacement ? t("disk.cleanup_tip_replacement", {val: cl.replacement}) : "",
+    cl.marked_by ? t("disk.cleanup_tip_by", {val: cl.marked_by}) : "",
+    cl.retain_until ? t("disk.cleanup_tip_until", {date: tsMD(cl.retain_until)}) : "",
+    t("disk.cleanup_tip_note"),
   ].filter(Boolean).join("\n");
 }
 function diskPubRefPart(r, note) {
@@ -831,22 +847,23 @@ function diskPubRefPart(r, note) {
   const last = r?.last_ref_at ? ago(r.last_ref_at) : "";
   const projs = Array.isArray(r?.ref_projects) ? r.ref_projects : [];
   const users = Array.isArray(r?.ref_users) ? r.ref_users : [];
-  const cov = r?.coverage_note || note || STG_COVERAGE_NOTE;
+  const cov = r?.coverage_note || note || stgCoverageNote();
   if (!act && !rec) {
-    return `<span class="mut" ${tip(cov)}>90天无引用</span>`;
+    return `<span class="mut" ${tip(cov)}>${esc(t("disk.ref_none_90d"))}</span>`;
   }
+  const sep = t("disk.list_sep");
   const lines = [
-    `活跃引用 ${act} · 近 90 天显式引用 ${rec}`,
-    projs.length ? `项目：${projs.slice(0, 6).join("、")}${projs.length > 6 ? ` 等 ${projs.length} 个` : ""}` : "",
-    users.length ? `相关人员：${users.slice(0, 6).join("、")}${users.length > 6 ? ` 等 ${users.length} 人` : ""}` : "",
-    last ? `最近引用：${last}` : "",
+    t("disk.ref_tip_counts", {act, rec}),
+    projs.length ? t("disk.ref_tip_projects", {items: projs.slice(0, 6).join(sep), more: projs.length > 6 ? t("disk.ref_tip_more_items", {count: projs.length}) : ""}) : "",
+    users.length ? t("disk.ref_tip_users", {items: users.slice(0, 6).join(sep), more: users.length > 6 ? t("disk.ref_tip_more_users", {count: users.length}) : ""}) : "",
+    last ? t("disk.ref_tip_last", {ago: last}) : "",
     cov,
   ].filter(Boolean).join("\n");
   if (act > 0) {
-    const txt = rec > act ? `活跃 ${act} · 90天 ${rec}` : `活跃 ${act}`;
+    const txt = rec > act ? t("disk.ref_act_both", {act, rec}) : t("disk.ref_act_only", {act});
     return `<span class="stg-ref-act num" ${tip(lines)}><i class="cdot"></i>${esc(txt)}</span>`;
   }
-  return `<span class="num" ${tip(lines)}>90天 ${rec}</span>`;
+  return `<span class="num" ${tip(lines)}>${esc(t("disk.ref_recent_only", {rec}))}</span>`;
 }
 function diskCleanupPop(r, domId, allRels, opts = {}) {
   if (!diskCanCleanup()) return "";
@@ -857,43 +874,43 @@ function diskCleanupPop(r, domId, allRels, opts = {}) {
   const dr = STG_CLEAN_DRAFT && STG_CLEAN_DRAFT.key === key ? STG_CLEAN_DRAFT : null;
   const open = !!dr;
   const compact = !!opts.compact;
-  const actLabel = marked ? "撤销待清理" : "标记待清理";
+  const actLabel = marked ? t("disk.cleanup_cancel_btn") : t("disk.cleanup_mark_btn");
   const btn = compact
     ? `<button type="button" class="stg-act-btn${marked ? " is-marked" : ""}${open ? " is-open" : ""}" data-stg-clean="open" data-dom="${esc(domId)}" data-rel="${esc(rel)}" data-marked="${marked ? "1" : "0"}" aria-label="${esc(actLabel)}" aria-haspopup="dialog" aria-expanded="${open}" ${tip(actLabel)}>⋯</button>`
     : `<button type="button" class="btn mini-btn${marked ? "" : " warn-ghost"}" data-stg-clean="open" data-dom="${esc(domId)}" data-rel="${esc(rel)}" data-marked="${marked ? "1" : "0"}" aria-haspopup="dialog" aria-expanded="${open}">${esc(actLabel)}</button>`;
   if (!open) return `<div class="popw pop-l${compact ? " stg-act-popw" : ""}" data-stg-clean-wrap="1">${btn}</div>`;
-  const closeBtn = `<button type="button" class="btn" data-stg-clean="close" ${dr.busy ? "disabled" : ""}>取消</button>`;
+  const closeBtn = `<button type="button" class="btn" data-stg-clean="close" ${dr.busy ? "disabled" : ""}>${esc(t("common.cancel"))}</button>`;
   if (marked) {
-    const body = `<b>撤销待清理标记？</b>
-      <div class="rn-note">将移除 <code>${esc(rel)}</code> 的缓冲期提醒标记（原原因：${esc(r.cleanup.reason || "—")}），文件不受影响。</div>
+    const body = `<b>${esc(t("disk.cleanup_cancel_title"))}</b>
+      <div class="rn-note">${t("disk.cleanup_cancel_note", {code: `<code>${esc(rel)}</code>`, reason: esc(r.cleanup.reason || "—")})}</div>
       ${dr.err ? `<div class="rn-err">${esc(dr.err)}</div>` : ""}`;
-    const go = `<button type="button" class="btn pri" data-stg-clean="cancel" data-dom="${esc(domId)}" data-rel="${esc(rel)}" ${dr.busy ? "disabled" : ""}>${dr.busy ? "处理中…" : "确认撤销"}</button>`;
+    const go = `<button type="button" class="btn pri" data-stg-clean="cancel" data-dom="${esc(domId)}" data-rel="${esc(rel)}" ${dr.busy ? "disabled" : ""}>${esc(dr.busy ? t("disk.cleanup_working") : t("disk.cleanup_cancel_confirm"))}</button>`;
     return `<div class="popw pop-l${compact ? " stg-act-popw is-open" : ""}" data-stg-clean-wrap="1">${btn}<div class="pop" role="dialog" data-stg-clean-pop="1">${body}<div class="rn">${go}${closeBtn}</div></div></div>`;
   }
   const curDays = STG_CLEAN_DAYS.includes(Number(dr.days)) ? Number(dr.days) : 14;
-  const daySeg = `<div class="seg form-seg" role="radiogroup" aria-label="缓冲天数">${STG_CLEAN_DAYS.map(dy => {
+  const daySeg = `<div class="seg form-seg" role="radiogroup" aria-label="${esc(t("disk.cleanup_days_aria"))}">${STG_CLEAN_DAYS.map(dy => {
     const on = dy === curDays;
-    return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-stg-clean="days" data-v="${dy}" ${dr.busy ? "disabled" : ""}>${dy} 天</button>`;
+    return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-stg-clean="days" data-v="${dy}" ${dr.busy ? "disabled" : ""}>${esc(t("disk.cleanup_day_opt", {days: dy}))}</button>`;
   }).join("")}</div>`;
-  const replOpts = [{value: "", label: "不指定替代资源"}, ...allRels.filter(x => x !== rel).map(x => ({value: x, label: x}))];
+  const replOpts = [{value: "", label: t("disk.cleanup_repl_none")}, ...allRels.filter(x => x !== rel).map(x => ({value: x, label: x}))];
   const replFmKey = "dkcleanrepl:" + key;
-  const replHtml = allRels.length > 1 ? `<div class="stg-clean-fld"><span class="sm mut">替代资源（可选）</span>${filterMenu({
+  const replHtml = allRels.length > 1 ? `<div class="stg-clean-fld"><span class="sm mut">${esc(t("disk.cleanup_repl_label"))}</span>${filterMenu({
     key: replFmKey,
     value: dr.replacement || "",
     active: !!dr.replacement,
-    allLabel: "不指定替代资源",
+    allLabel: t("disk.cleanup_repl_none"),
     options: replOpts,
     open: popIs("menu:fm:" + replFmKey, ""),
-    ariaLabel: "选择替代资源",
+    ariaLabel: t("disk.cleanup_repl_aria"),
     cls: "fm-sm",
   })}</div>` : "";
-  const body = `<b>标记待清理 · <code>${esc(rel)}</code></b>
-    <label class="stg-clean-fld"><span class="sm mut">原因（必填）</span><input id="dkclean-reason" class="fld-in wide" maxlength="240" value="${esc(dr.reason || "")}" placeholder="如：已有新版本 v2" autocomplete="off" ${dr.busy ? "disabled" : ""}></label>
-    <div class="stg-clean-fld"><span class="sm mut">缓冲期</span>${daySeg}</div>
+  const body = `<b>${t("disk.cleanup_mark_title", {code: `<code>${esc(rel)}</code>`})}</b>
+    <label class="stg-clean-fld"><span class="sm mut">${esc(t("disk.cleanup_reason_label"))}</span><input id="dkclean-reason" class="fld-in wide" maxlength="240" value="${esc(dr.reason || "")}" placeholder="${esc(t("disk.cleanup_reason_ph"))}" autocomplete="off" ${dr.busy ? "disabled" : ""}></label>
+    <div class="stg-clean-fld"><span class="sm mut">${esc(t("disk.cleanup_grace_label"))}</span>${daySeg}</div>
     ${replHtml}
-    <div class="rn-note">到期仅保留提醒，资源仍可读，看板不自动删除任何文件。</div>
+    <div class="rn-note">${esc(t("disk.cleanup_mark_note"))}</div>
     ${dr.err ? `<div class="rn-err">${esc(dr.err)}</div>` : ""}`;
-  const go = `<button type="button" class="btn pri" data-stg-clean="mark" data-dom="${esc(domId)}" data-rel="${esc(rel)}" ${dr.busy ? "disabled" : ""}>${dr.busy ? "提交中…" : "确认标记"}</button>`;
+  const go = `<button type="button" class="btn pri" data-stg-clean="mark" data-dom="${esc(domId)}" data-rel="${esc(rel)}" ${dr.busy ? "disabled" : ""}>${esc(dr.busy ? t("disk.cleanup_submitting") : t("disk.cleanup_mark_confirm"))}</button>`;
   return `<div class="popw pop-l${compact ? " stg-act-popw is-open" : ""}" data-stg-clean-wrap="1">${btn}<div class="pop" role="dialog" data-stg-clean-pop="1">${body}<div class="rn">${go}${closeBtn}</div></div></div>`;
 }
 async function diskCleanupAct(act, d = {}) {
@@ -927,7 +944,7 @@ async function diskCleanupAct(act, d = {}) {
     const inp = document.getElementById("dkclean-reason");
     const reason = String((inp ? inp.value : dr.reason) || "").trim();
     dr.reason = reason;
-    if (!reason) { dr.err = "请填写标记原因"; return render(false); }
+    if (!reason) { dr.err = t("disk.cleanup_reason_req"); return render(false); }
     dr.busy = true; dr.err = null; render(false);
     try {
       const days = STG_CLEAN_DAYS.includes(Number(dr.days)) ? Number(dr.days) : 14;
@@ -944,7 +961,7 @@ async function diskCleanupAct(act, d = {}) {
       STG_CLEAN_DRAFT = null;
       if (POP?.k?.startsWith("menu:fm:dkcleanrepl:")) popClose();
       diskInvalidateLiveCaches(domId);
-      STG_CLEAN_MSG = {dom: domId, msg: `已标记 ${rel} 待清理（缓冲 ${days} 天，到期不自动删除）`};
+      STG_CLEAN_MSG = {dom: domId, msg: t("disk.cleanup_marked_msg", {rel, days})};
       clearTimeout(STG_CLEAN_T);
       STG_CLEAN_T = setTimeout(() => { STG_CLEAN_MSG = null; render(false); }, 15000);
       await loadDiskPublic(domId, {force: true});
@@ -964,7 +981,7 @@ async function diskCleanupAct(act, d = {}) {
       STG_CLEAN_DRAFT = null;
       if (POP?.k?.startsWith("menu:fm:dkcleanrepl:")) popClose();
       diskInvalidateLiveCaches(domId);
-      STG_CLEAN_MSG = {dom: domId, msg: `已撤销 ${rel} 的待清理标记`};
+      STG_CLEAN_MSG = {dom: domId, msg: t("disk.cleanup_canceled_msg", {rel})};
       clearTimeout(STG_CLEAN_T);
       STG_CLEAN_T = setTimeout(() => { STG_CLEAN_MSG = null; render(false); }, 15000);
       await loadDiskPublic(domId, {force: true});
@@ -996,15 +1013,15 @@ function diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, covNote) {
   const nm = r.name || relTxt;
   const coldRatio = r.b > 0 && r.cold != null ? Math.round(100 * r.cold / r.b) : null;
   const modPart = coldRatio != null && coldRatio >= 80
-    ? `<span class="mut" ${tip("90 天未改仅说明内容长期稳定，不代表未被读取")}>90天未改</span>`
-    : (r.m ? `<span class="mut">${esc(ago(r.m))}改</span>` : "");
+    ? `<span class="mut" ${tip(t("disk.pub_cold_tip"))}>${esc(t("disk.pub_cold_badge"))}</span>`
+    : (r.m ? `<span class="mut">${esc(t("disk.pub_mod_ago", {ago: ago(r.m)}))}</span>` : "");
   const refPart = diskPubRefPart(r, covNote);
   const metaParts = [refPart, modPart].filter(Boolean).join(`<span class="stg-sep" aria-hidden="true">·</span>`);
   const cl = r.cleanup;
   const rem = cl ? diskCleanupRemDays(cl) : 0;
   const isExpired = !!(cl && rem <= 0);
   const clLine = cl
-    ? `<div class="stg-tile-cl${isExpired ? " is-exp" : ""}" ${tip(diskCleanupDetailTip(cl))}>${esc(isExpired ? "待清理 · 已到期" : `待清理 · 剩 ${rem} 天`)}${cl.reason ? ` · ${esc(cl.reason)}` : ""}${cl.replacement ? ` → <code>${esc(cl.replacement)}</code>` : ""}</div>`
+    ? `<div class="stg-tile-cl${isExpired ? " is-exp" : ""}" ${tip(diskCleanupDetailTip(cl))}>${esc(isExpired ? t("disk.pub_cl_expired") : t("disk.pub_cl_rem", {days: rem}))}${cl.reason ? ` · ${esc(cl.reason)}` : ""}${cl.replacement ? ` → <code>${esc(cl.replacement)}</code>` : ""}</div>`
     : "";
   const pct = maxB > 0 && r.b > 0 ? Math.max(2, Math.min(100, (100 * r.b) / maxB)) : 0;
   const nameTip = relTxt && relTxt !== nm ? `${nm}\n${relTxt}` : nm;
@@ -1013,7 +1030,7 @@ function diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, covNote) {
   return `<article class="${cls}" data-stg-res="${esc(relTxt)}">
     <div class="stg-tile-top">
       <b class="stg-tile-nm" ${tip(nameTip)}>${esc(nm)}</b>
-      <span class="stg-tile-r">${r.external ? diskExtBadge(STG_EXT_PUB_TIP) : ""}${diskPubSizeHtml(r, "stg-tile-sz")}${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}</span>
+      <span class="stg-tile-r">${r.external ? diskExtBadge(stgExtPubTip()) : ""}${diskPubSizeHtml(r, "stg-tile-sz")}${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}</span>
     </div>
     <div class="stg-tile-meta sm">${metaParts}</div>
     ${clLine}
@@ -1026,16 +1043,16 @@ function diskPubEnvPillHtml(r, domId, allRels, canClean, covNote) {
   const act = Number(r?.active_refs) || 0;
   const coldRatio = r.b > 0 && r.cold != null ? Math.round(100 * r.cold / r.b) : null;
   const clue = act > 0
-    ? `<span class="stg-ref-act num" ${tip(covNote)}><i class="cdot"></i>活跃 ${act}</span>`
-    : (coldRatio != null && coldRatio >= 80 ? `<span class="mut">90天未改</span>` : (r.m ? `<span class="mut">${esc(ago(r.m))}改</span>` : ""));
+    ? `<span class="stg-ref-act num" ${tip(covNote)}><i class="cdot"></i>${esc(t("disk.ref_act_only", {act}))}</span>`
+    : (coldRatio != null && coldRatio >= 80 ? `<span class="mut">${esc(t("disk.pub_cold_badge"))}</span>` : (r.m ? `<span class="mut">${esc(t("disk.pub_mod_ago", {ago: ago(r.m)}))}</span>` : ""));
   const cl = r.cleanup;
   const rem = cl ? diskCleanupRemDays(cl) : 0;
   const isExpired = !!(cl && rem <= 0);
-  const clTag = cl ? `<span class="stg-env-cl${isExpired ? " is-exp" : ""}" ${tip(diskCleanupDetailTip(cl))}>${esc(isExpired ? "待清理·到期" : `待清理·剩${rem}天`)}</span>` : "";
+  const clTag = cl ? `<span class="stg-env-cl${isExpired ? " is-exp" : ""}" ${tip(diskCleanupDetailTip(cl))}>${esc(isExpired ? t("disk.pub_env_cl_expired") : t("disk.pub_env_cl_rem", {days: rem}))}</span>` : "";
   const popOpen = !!(STG_CLEAN_DRAFT && STG_CLEAN_DRAFT.key === `${domId}:${relTxt}`);
   return `<div class="stg-env-pill${cl ? " is-cleanup" : ""}${isExpired ? " is-expired" : ""}${popOpen ? " is-pop-open" : ""}" data-stg-res="${esc(relTxt)}" ${tip(relTxt)}>
     <b class="stg-env-nm">${esc(nm)}</b>
-    ${r.external ? diskExtBadge(STG_EXT_PUB_TIP) : ""}
+    ${r.external ? diskExtBadge(stgExtPubTip()) : ""}
     ${diskPubSizeHtml(r, "stg-env-sz")}
     ${clue ? `<span class="stg-sep" aria-hidden="true">·</span>${clue}` : ""}
     ${clTag}
@@ -1053,13 +1070,13 @@ function diskPubCategoryBlock(cat, items, totalCatCount, domId, allRels, canClea
   const limit = STG_PUB_DEFAULT_LIMIT;
   const visible = expanded ? sorted : sorted.slice(0, limit);
   const hiddenN = Math.max(0, sorted.length - visible.length);
-  const countTxt = opts.filtering ? `${sorted.length} / ${Math.max(totalCatCount, sorted.length)} 项` : `${Math.max(totalCatCount, sorted.length)} 项`;
+  const countTxt = opts.filtering ? t("disk.pub_count_filter", {shown: sorted.length, total: Math.max(totalCatCount, sorted.length)}) : t("disk.pub_count", {total: Math.max(totalCatCount, sorted.length)});
   const sumTxt = sumB > 0 ? ` · ${driveFmtBytes(sumB)}` : "";
   const body = cat === "envs"
     ? `<div class="stg-env-flow">${visible.map(r => diskPubEnvPillHtml(r, domId, allRels, canClean, opts.covNote)).join("")}</div>`
     : `<div class="stg-pub-grid">${visible.map(r => diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, opts.covNote)).join("")}</div>`;
   const foldBtn = !autoExp && sorted.length > limit
-    ? `<div class="stg-pub-fold"><button type="button" class="lnk sm" data-stg-pexp="${cat}">${expanded ? "收起 ↑" : `展开其余 ${hiddenN} 个${label} ↓`}</button></div>`
+    ? `<div class="stg-pub-fold"><button type="button" class="lnk sm" data-stg-pexp="${cat}">${esc(expanded ? t("disk.pub_fold_less") : t("disk.pub_fold_more", {count: hiddenN, label}))}</button></div>`
     : "";
   return `<div class="stg-pub-sec stg-pub-sec-${cat}" data-stg-pub-sec="${cat}">
     <div class="stg-pub-sec-hd">${diskPubIconSvg(cat)}<span class="stg-pub-sec-ttl">${esc(label)}</span><span class="sm mut num">${esc(countTxt + sumTxt)}</span></div>
@@ -1094,44 +1111,44 @@ function diskPublicSection(K, domId = diskActiveDomainId(K)) {
   const catSum = catCounts.datasets + catCounts.weights + catCounts.envs;
   const totalCount = m.total != null ? Math.max(m.total, catSum) : Math.max(allRes.length, catSum);
   const summaryParts = [
-    totalCount > catSum ? `共 ${totalCount} 项` : "",
-    catCounts.datasets > 0 ? `数据集 ${catCounts.datasets}${sumByCat.datasets > 0 ? ` (${driveFmtBytes(sumByCat.datasets)})` : ""}` : "",
-    catCounts.weights > 0 ? `权重 ${catCounts.weights}${sumByCat.weights > 0 ? ` (${driveFmtBytes(sumByCat.weights)})` : ""}` : "",
-    catCounts.envs > 0 ? `环境 ${catCounts.envs}${sumByCat.envs > 0 ? ` (${driveFmtBytes(sumByCat.envs)})` : ""}` : "",
+    totalCount > catSum ? t("disk.pub_sum_total", {count: totalCount}) : "",
+    catCounts.datasets > 0 ? t("disk.pub_sum_datasets", {count: catCounts.datasets, sz: sumByCat.datasets > 0 ? ` (${driveFmtBytes(sumByCat.datasets)})` : ""}) : "",
+    catCounts.weights > 0 ? t("disk.pub_sum_weights", {count: catCounts.weights, sz: sumByCat.weights > 0 ? ` (${driveFmtBytes(sumByCat.weights)})` : ""}) : "",
+    catCounts.envs > 0 ? t("disk.pub_sum_envs", {count: catCounts.envs, sz: sumByCat.envs > 0 ? ` (${driveFmtBytes(sumByCat.envs)})` : ""}) : "",
   ].filter(Boolean).join(" · ");
   const infoTip = [
-    m.policy || STG_COOP_NOTE,
-    m.coverageNote || STG_COVERAGE_NOTE,
-    m.partial ? "部分目录仅有摘要。" : "",
-    m.remaining > 0 ? "筛选与搜索基于当前已加载项。" : "",
+    m.policy || stgCoopNote(),
+    m.coverageNote || stgCoverageNote(),
+    m.partial ? t("disk.pub_partial_note") : "",
+    m.remaining > 0 ? t("disk.pub_loaded_scope_note") : "",
   ].filter(Boolean).join("\n");
-  const filterSeg = `<div class="seg stg-pub-fseg" role="radiogroup" aria-label="筛选公共资源">
-    <button type="button" role="radio" aria-checked="${filter === "all"}" class="${filter === "all" ? "on" : ""}" data-stg-pfilter="all">全部</button>
-    <button type="button" role="radio" aria-checked="${filter === "cleanup"}" class="${filter === "cleanup" ? "on" : ""}" data-stg-pfilter="cleanup">待清理${cleanupN > 0 ? ` <span class="ct warn">${cleanupN}</span>` : ""}</button>
-    <button type="button" role="radio" aria-checked="${filter === "active"}" class="${filter === "active" ? "on" : ""}" data-stg-pfilter="active">活跃${activeN > 0 ? ` <span class="ct">${activeN}</span>` : ""}</button>
+  const filterSeg = `<div class="seg stg-pub-fseg" role="radiogroup" aria-label="${esc(t("disk.pub_filter_aria"))}">
+    <button type="button" role="radio" aria-checked="${filter === "all"}" class="${filter === "all" ? "on" : ""}" data-stg-pfilter="all">${esc(t("disk.pub_filter_all"))}</button>
+    <button type="button" role="radio" aria-checked="${filter === "cleanup"}" class="${filter === "cleanup" ? "on" : ""}" data-stg-pfilter="cleanup">${esc(t("disk.pub_filter_cleanup"))}${cleanupN > 0 ? ` <span class="ct warn">${cleanupN}</span>` : ""}</button>
+    <button type="button" role="radio" aria-checked="${filter === "active"}" class="${filter === "active" ? "on" : ""}" data-stg-pfilter="active">${esc(t("disk.pub_filter_active"))}${activeN > 0 ? ` <span class="ct">${activeN}</span>` : ""}</button>
   </div>`;
   const showSearch = allRes.length >= 6 || !!qRaw;
-  const searchHtml = showSearch ? `<input type="search" id="stg-pub-q" class="fld-in stg-pub-q" data-stg-q="1" value="${esc(STG_PUB_Q)}" placeholder="搜名称" aria-label="搜索公共资源" autocomplete="off">` : "";
+  const searchHtml = showSearch ? `<input type="search" id="stg-pub-q" class="fld-in stg-pub-q" data-stg-q="1" value="${esc(STG_PUB_Q)}" placeholder="${esc(t("disk.pub_search_ph"))}" aria-label="${esc(t("disk.pub_search_aria"))}" autocomplete="off">` : "";
   const canClean = diskCanCleanup();
   const msgHtml = STG_CLEAN_MSG?.dom === domId ? `<div class="rn-state sm" style="margin-bottom:6px">${esc(STG_CLEAN_MSG.msg)}</div>` : "";
-  const errHtml = m.err ? `<div class="rn-err sm" style="margin-bottom:6px">公共资源加载失败：${esc(m.err)} <button type="button" class="lnk" data-stg-retry="pub" data-dom="${esc(domId)}">重试</button></div>` : "";
-  const secOpts = {autoExpand: !!qRaw, filtering, covNote: m.coverageNote || STG_COVERAGE_NOTE};
+  const errHtml = m.err ? `<div class="rn-err sm" style="margin-bottom:6px">${esc(t("disk.pub_load_err", {err: m.err}))} <button type="button" class="lnk" data-stg-retry="pub" data-dom="${esc(domId)}">${esc(t("common.retry"))}</button></div>` : "";
+  const secOpts = {autoExpand: !!qRaw, filtering, covNote: m.coverageNote || stgCoverageNote()};
   const sectionsHtml = [
     diskPubCategoryBlock("datasets", byCat.datasets, catCounts.datasets, domId, allRels, canClean, secOpts),
     diskPubCategoryBlock("weights", byCat.weights, catCounts.weights, domId, allRels, canClean, secOpts),
     diskPubCategoryBlock("envs", byCat.envs, catCounts.envs, domId, allRels, canClean, secOpts),
   ].filter(Boolean).join("");
   const emptyMsg = m.loading && !allRes.length
-    ? "公共资源加载中…"
-    : (m.err ? "请重试加载公共资源。" : (qRaw ? "没有匹配的公共资源。" : (filter === "cleanup" ? "当前没有待清理标记。" : (filter === "active" ? "当前没有活跃引用项。" : "暂无公共资源（datasets / weights / envs）。"))));
+    ? t("disk.pub_loading")
+    : (m.err ? t("disk.pub_empty_err") : (qRaw ? t("disk.pub_empty_search") : (filter === "cleanup" ? t("disk.pub_empty_cleanup") : (filter === "active" ? t("disk.pub_empty_active") : t("disk.pub_empty_none")))));
   const moreHtml = m.remaining > 0
-    ? `<div class="stg-more-row"><button type="button" class="btn mini-btn" data-stg-more="pub" data-dom="${esc(domId)}" ${m.loading ? "disabled" : ""}>${m.loading ? "加载中…" : `加载更多（还有 ${m.remaining} 项）`}</button></div>`
+    ? `<div class="stg-more-row"><button type="button" class="btn mini-btn" data-stg-more="pub" data-dom="${esc(domId)}" ${m.loading ? "disabled" : ""}>${esc(m.loading ? t("common.loading") : t("disk.load_more", {count: m.remaining}))}</button></div>`
     : "";
   return `<section class="card stg-pub-card" data-stg-pub="1">
     <div class="chd wrap stg-pub-hd">
-      <b>公共资源</b>
+      <b>${esc(t("disk.bar_pub_res"))}</b>
       ${summaryParts ? `<span class="sm mut num stg-pub-sum">${esc(summaryParts)}</span>` : ""}
-      <span class="sm mut stg-pub-info" tabindex="0" aria-label="口径与引用覆盖说明" ${tip(infoTip)}>ⓘ</span>
+      <span class="sm mut stg-pub-info" tabindex="0" aria-label="${esc(t("disk.pub_info_aria"))}" ${tip(infoTip)}>ⓘ</span>
       <span class="sp"></span>
       <div class="stg-pub-ctrl">${filterSeg}${searchHtml}</div>
     </div>
@@ -1197,7 +1214,7 @@ function squarifyTreemap(items, x, y, w, h, opts = {}) {
     const mergedCount = merged.reduce((a, x) => a + (Number(x.unloaded_count) || 1), 0);
     active.push({
       node_id: "__more__",
-      name: `其余 ${mergedCount} 项`,
+      name: t("disk.tm_more_name", {count: mergedCount}),
       kind: "more",
       b: mb,
       n: merged.every(x => x.n != null) ? merged.reduce((a, x) => a + x.n, 0) : null,
@@ -1262,30 +1279,30 @@ function diskTreemapFill(node, mode, ctxOwner = "") {
 }
 function diskTreemapLegend(mode) {
   if (mode === "cold") {
-    return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--tm-cold-1)"></i>&lt;25%</span><span><i class="dot" style="background:var(--tm-cold-2)"></i>25–50%</span><span><i class="dot" style="background:var(--tm-cold-3)"></i>50–75%</span><span><i class="dot" style="background:var(--tm-cold-4)"></i>≥75% 90天未改</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>未知</span></div>`;
+    return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--tm-cold-1)"></i>&lt;25%</span><span><i class="dot" style="background:var(--tm-cold-2)"></i>25–50%</span><span><i class="dot" style="background:var(--tm-cold-3)"></i>50–75%</span><span><i class="dot" style="background:var(--tm-cold-4)"></i>${esc(t("disk.tm_legend_cold_4"))}</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>${esc(t("disk.tm_legend_unk"))}</span></div>`;
   }
   if (mode === "d7") {
-    return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--tm-d7-neg)"></i>减少</span><span><i class="dot" style="background:var(--tm-d7-flat)"></i>平稳</span><span><i class="dot" style="background:var(--tm-d7-1)"></i>&lt;10 GiB</span><span><i class="dot" style="background:var(--tm-d7-2)"></i>10–50</span><span><i class="dot" style="background:var(--tm-d7-3)"></i>50–200</span><span><i class="dot" style="background:var(--tm-d7-4)"></i>≥200 GiB</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>未知</span></div>`;
+    return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--tm-d7-neg)"></i>${esc(t("disk.tm_legend_d7_neg"))}</span><span><i class="dot" style="background:var(--tm-d7-flat)"></i>${esc(t("disk.tm_legend_d7_flat"))}</span><span><i class="dot" style="background:var(--tm-d7-1)"></i>&lt;10 GiB</span><span><i class="dot" style="background:var(--tm-d7-2)"></i>10–50</span><span><i class="dot" style="background:var(--tm-d7-3)"></i>50–200</span><span><i class="dot" style="background:var(--tm-d7-4)"></i>≥200 GiB</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>${esc(t("disk.tm_legend_unk"))}</span></div>`;
   }
-  return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--pub)"></i>公共资源</span><span><i class="dot" style="background:var(--muted)"></i>系统与未归属</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>待扫描/其他已用</span><span class="mut tm-hint-dsk">单击聚焦联动 · 双击放大</span><span class="mut tm-hint-mob">点块联动下方树表</span></div>`;
+  return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--pub)"></i>${esc(t("disk.bar_pub_res"))}</span><span><i class="dot" style="background:var(--muted)"></i>${esc(t("disk.tm_legend_misc"))}</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>${esc(t("disk.tm_legend_unscanned"))}</span><span class="mut tm-hint-dsk">${esc(t("disk.tm_legend_hint_dsk"))}</span><span class="mut tm-hint-mob">${esc(t("disk.tm_legend_hint_mob"))}</span></div>`;
 }
 function diskTreemapNodeTip(r, total, pathLabel = "") {
   const share = total > 0 ? `${(100 * r.b / total).toFixed(1)}%` : "—";
-  const coldTxt = r.cold != null && r.b > 0 ? `${driveFmtBytes(r.cold)}（${Math.round(100 * r.cold / r.b)}%）` : "—";
+  const coldTxt = r.cold != null && r.b > 0 ? t("disk.tm_tip_cold_val", {size: driveFmtBytes(r.cold), pct: Math.round(100 * r.cold / r.b)}) : "—";
   const extLine = (Number(r.ext_b) > 0 || r.ext_partial)
-    ? `外挂盘：${Number(r.ext_b) > 0 ? driveFmtBytes(r.ext_b) : "—"}${r.ext_partial ? "（扫描中）" : ""}（单独计量，不计入热盘面积）`
+    ? t("disk.tm_tip_ext", {size: Number(r.ext_b) > 0 ? driveFmtBytes(r.ext_b) : "—", part: r.ext_partial ? t("disk.tm_tip_ext_part") : ""})
     : "";
   const title = pathLabel || r.name || "";
   return [
     title,
-    `占用：${driveFmtBytes(r.b)}（占比 ${share}）`,
+    t("disk.tm_tip_used", {size: driveFmtBytes(r.b), share}),
     extLine,
-    `近 24 小时：${r.d24 != null ? dGB(r.d24) + " GiB" : "历史不足"}`,
-    `近 7 天：${r.d7 != null ? dGB(r.d7) + " GiB" : "历史不足"}`,
-    `90 天未改：${coldTxt}`,
-    r.n != null ? `文件数：${r.n.toLocaleString()}` : "",
-    r.m ? `最近修改：${ago(r.m)}` : "",
-    r.t ? `统计于：${ago(r.t)}` : "",
+    t("disk.tm_tip_d24", {val: r.d24 != null ? dGB(r.d24) + " GiB" : t("disk.tm_tip_hist_short")}),
+    t("disk.tm_tip_d7", {val: r.d7 != null ? dGB(r.d7) + " GiB" : t("disk.tm_tip_hist_short")}),
+    t("disk.tm_tip_cold", {val: coldTxt}),
+    r.n != null ? t("disk.tm_tip_files", {count: r.n.toLocaleString()}) : "",
+    r.m ? t("disk.tm_tip_modified", {ago: ago(r.m)}) : "",
+    r.t ? t("disk.tm_tip_scanned", {ago: ago(r.t)}) : "",
   ].filter(Boolean).join("\n");
 }
 function diskOfflineDescendants(tree, rootChildren, depth) {
@@ -1319,7 +1336,7 @@ function diskTreeData(K, domId) {
     const total = liveRec.data.total != null ? Number(liveRec.data.total) : ch.length;
     const remaining = liveRec.data.remaining_count != null ? Math.max(0, Number(liveRec.data.remaining_count)) : Math.max(0, total - ch.length);
     return {
-      node: liveRec.data.node || {name: reqNodeId ? activeZoom.name : "全盘", kind: "root"},
+      node: liveRec.data.node || {name: reqNodeId ? activeZoom.name : t("disk.tm_root_all"), kind: "root"},
       children: ch,
       descendants: liveRec.data.descendants && typeof liveRec.data.descendants === "object" ? liveRec.data.descendants : {},
       total,
@@ -1335,7 +1352,7 @@ function diskTreeData(K, domId) {
     const nid = reqNodeId && K.tree.nodes[reqNodeId] ? reqNodeId : K.tree.root;
     const ch = Array.isArray(K.tree.children?.[nid]) ? K.tree.children[nid] : [];
     return {
-      node: K.tree.nodes[nid] || {name: "全盘", kind: "root"},
+      node: K.tree.nodes[nid] || {name: t("disk.tm_root_all"), kind: "root"},
       children: ch,
       descendants: diskOfflineDescendants(K.tree, ch, effDepth),
       total: ch.length,
@@ -1369,7 +1386,7 @@ function diskTreeData(K, domId) {
       const total = warmDesc.total != null ? Number(warmDesc.total) : ch.length;
       const rem = warmDesc.remaining_count != null ? Math.max(0, Number(warmDesc.remaining_count)) : Math.max(0, total - ch.length);
       return {
-        node: warmNode || {name: activeZoom?.name || "目录", kind: activeZoom?.kind || "directory", b: null},
+        node: warmNode || {name: activeZoom?.name || t("disk.tm_root_dir"), kind: activeZoom?.kind || "directory", b: null},
         children: ch,
         descendants: warmAllDesc,
         total,
@@ -1382,7 +1399,7 @@ function diskTreeData(K, domId) {
     }
   }
   return {
-    node: {name: reqNodeId ? (activeZoom?.name || "目录") : "全盘", kind: reqNodeId ? "directory" : "root", b: null},
+    node: {name: reqNodeId ? (activeZoom?.name || t("disk.tm_root_dir")) : t("disk.tm_root_all"), kind: reqNodeId ? "directory" : "root", b: null},
     children: [],
     descendants: {},
     total: 0,
@@ -1486,6 +1503,18 @@ function diskTmHlKey(node) {
   if (!node || node.is_more || node.is_unloaded || node.kind === "unscanned") return "";
   return node.kind === "person" ? `owner:${node.owner || node.name}` : `node:${node.node_id}`;
 }
+function diskNodeLabel(name, kind = "") {
+  const s = String(name || "");
+  if (!s) return s;
+  if (langResolved() !== "en") return s;
+  const zh = k => t(k, undefined, {lang: "zh-CN"});
+  if (s === zh("disk.bar_pub_res") || (kind === "public" && s === zh("disk.own_public_name"))) return t("disk.bar_pub_res");
+  if (s === zh("disk.own_public_name")) return t("disk.own_public_name");
+  if (s === zh("disk.tm_legend_misc") || (kind === "misc" && s === zh("disk.tm_legend_misc"))) return t("disk.tm_legend_misc");
+  if (s === zh("disk.tmp_cache_name")) return t("disk.tmp_cache_name");
+  if (s === zh("disk.tmp_temp_name")) return t("disk.tmp_temp_name");
+  return s;
+}
 function diskTmLeafSvg(r, opts) {
   const {level, total, mode, ctxOwner, domId, idSuffix, ancestors, pathPrefix, rootSel} = opts;
   const gap = level === 1 ? 2.5 : (level === 2 ? 2 : 1.5);
@@ -1495,7 +1524,8 @@ function diskTmLeafSvg(r, opts) {
   const fill = diskTreemapFill(r, mode, ctxOwner);
   const isHatch = fill.cls === "tm-c-unk";
   const nm = String(r.name || "");
-  const fullPath = pathPrefix ? `${pathPrefix} / ${nm}` : nm;
+  const dispNm = diskNodeLabel(nm, r.kind);
+  const fullPath = pathPrefix ? `${pathPrefix} / ${dispNm}` : dispNm;
   const hlKey = diskTmHlKey(r);
   const isHi = hlKey && STG_TM_HI === hlKey;
   const isSel = !!(STG_TM_SEL && r.node_id === STG_TM_SEL);
@@ -1504,7 +1534,7 @@ function diskTmLeafSvg(r, opts) {
   const szStr = driveFmtBytes(r.b);
   const showName = rw >= (level >= 3 ? 38 : 46) && rh >= (level >= 3 ? 20 : 24);
   const showSize = rw >= 54 && rh >= (level >= 3 ? 34 : 38);
-  const trunc = showName ? fit(nm, Math.max(18, rw - 12)) : "";
+  const trunc = showName ? fit(dispNm, Math.max(18, rw - 12)) : "";
   const canAct = r.is_more || (r.node_id && r.kind !== "unscanned" && !r.is_unloaded);
   const ownName = r.kind === "person" ? (r.owner || nm) : (r.owner || ctxOwner || "");
   const ancAttr = ancestors.length ? ` data-tm-anc="${esc(ancestors.join(","))}"` : "";
@@ -1519,7 +1549,7 @@ function diskTmLeafSvg(r, opts) {
       + (showSize ? `<text x="${(rx + 6).toFixed(1)}" y="${(ry + (level >= 3 ? 25.5 : 30)).toFixed(1)}" class="tm-sz">${esc(fit(szFull, Math.max(20, rw - 12)))}</text>` : "")
     : "";
   const rectFill = isHatch ? ` fill="url(#tm-hatch-${idSuffix})"` : "";
-  return `<g class="tm-cell tm-l${level} ${fill.cls}${isHi ? " is-hl" : ""}${isSel ? " is-sel" : ""}${isDim ? " is-dim" : ""}${r.has_children ? " has-sub" : ""}" style="--tm-c:${fill.bg}"${canAct ? ` tabindex="0" role="button"` : ""} aria-label="${esc(`${nm} ${szStr}`)}" ${attrs}${hlAttr} ${tip(diskTreemapNodeTip(r, total, fullPath))}>
+  return `<g class="tm-cell tm-l${level} ${fill.cls}${isHi ? " is-hl" : ""}${isSel ? " is-sel" : ""}${isDim ? " is-dim" : ""}${r.has_children ? " has-sub" : ""}" style="--tm-c:${fill.bg}"${canAct ? ` tabindex="0" role="button"` : ""} aria-label="${esc(`${dispNm} ${szStr}`)}" ${attrs}${hlAttr} ${tip(diskTreemapNodeTip(r, total, fullPath))}>
     <rect class="tm-cell-bg" x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" rx="${radius}"${rectFill}/>
     ${lblHtml}
   </g>`;
@@ -1544,7 +1574,8 @@ function diskTmNestedBoxHtml(r, opts) {
   const pad = level === 1 ? 3 : 2;
   const fill = diskTreemapFill(r, mode, ctxOwner);
   const nm = String(r.name || "");
-  const fullPath = pathPrefix ? `${pathPrefix} / ${nm}` : nm;
+  const dispNm = diskNodeLabel(nm, r.kind);
+  const fullPath = pathPrefix ? `${pathPrefix} / ${dispNm}` : dispNm;
   const szStr = driveFmtBytes(r.b);
   const pctStr = total > 0 ? `${(100 * r.b / total).toFixed(1)}%` : "";
   const hlKey = diskTmHlKey(r);
@@ -1555,14 +1586,14 @@ function diskTmNestedBoxHtml(r, opts) {
   const szDisp = rw >= 168 && pctStr ? `${szStr} · ${pctStr}` : (rw >= 118 ? szStr : "");
   const szW = szDisp ? textW(szDisp) + 8 : 0;
   const nmMaxPx = Math.max(24, rw - 20 - szW - zoomReserve);
-  const truncNm = fit(nm, nmMaxPx);
+  const truncNm = fit(dispNm, nmMaxPx);
   const loadedSubB = subItems.reduce((a, c) => a + (Number(c.b) || 0), 0);
   const subRem = Math.max(0, Number(subPack?.remaining) || 0);
   const unloadedSubB = subRem > 0 && Number(r.b) > loadedSubB ? (Number(r.b) - loadedSubB) : 0;
   const layoutItems = unloadedSubB > 0
     ? [...subItems, {
         node_id: "__unloaded__",
-        name: `未加载 ${subRem} 项`,
+        name: t("disk.ws_unloaded_name", {count: subRem}),
         kind: "unscanned",
         b: unloadedSubB,
         has_children: false,
@@ -1593,7 +1624,7 @@ function diskTmNestedBoxHtml(r, opts) {
   const radius = level === 1 ? 6 : 4;
   const hdPath = `M${(rx + radius).toFixed(1)},${ry.toFixed(1)} H${(rx + rw - radius).toFixed(1)} Q${(rx + rw).toFixed(1)},${ry.toFixed(1)} ${(rx + rw).toFixed(1)},${(ry + radius).toFixed(1)} V${(ry + hdrH).toFixed(1)} H${rx.toFixed(1)} V${(ry + radius).toFixed(1)} Q${rx.toFixed(1)},${ry.toFixed(1)} ${(rx + radius).toFixed(1)},${ry.toFixed(1)} Z`;
   const zoomBtn = showZoom
-    ? `<g class="tm-zoom-btn" tabindex="0" role="button" aria-label="${esc(`局部放大 ${nm}`)}" data-tm-zoom="${esc(r.node_id)}" data-tm-name="${esc(nm)}" data-tm-kind="${esc(r.kind || "")}" data-tm-own="${esc(r.kind === "person" ? (r.owner || nm) : (r.owner || ctxOwner || ""))}" data-dom="${esc(domId)}" ${tip("局部放大此目录")}>
+    ? `<g class="tm-zoom-btn" tabindex="0" role="button" aria-label="${esc(t("disk.tm_zoom_aria", {name: nm}))}" data-tm-zoom="${esc(r.node_id)}" data-tm-name="${esc(nm)}" data-tm-kind="${esc(r.kind || "")}" data-tm-own="${esc(r.kind === "person" ? (r.owner || nm) : (r.owner || ctxOwner || ""))}" data-dom="${esc(domId)}" ${tip(t("disk.tm_zoom_tip"))}>
         <rect x="${(rx + rw - 20).toFixed(1)}" y="${(ry + 3).toFixed(1)}" width="16" height="16" rx="3.5"/>
         <text x="${(rx + rw - 12).toFixed(1)}" y="${(ry + 14.5).toFixed(1)}" text-anchor="middle">⤢</text>
       </g>`
@@ -1646,7 +1677,7 @@ function diskTreemapSvg(items, w, h, mode, opts = {}) {
       : diskTmLeafSvg(r, cellOpts);
   }).join("");
   const patId = `tm-hatch-${idSuffix}`;
-  return `<svg class="${esc(cls)}${rootSel ? " has-sel" : ""}" viewBox="0 0 ${w} ${h}" role="img" aria-label="存储空间分布嵌套矩形图">
+  return `<svg class="${esc(cls)}${rootSel ? " has-sel" : ""}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(t("disk.tm_svg_aria"))}">
     <defs><pattern id="${patId}" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
       <rect width="8" height="8" fill="var(--tm-unk)"/>
       <line x1="0" y1="0" x2="0" y2="8" stroke="var(--line)" stroke-width="2.5"/>
@@ -1689,10 +1720,10 @@ function diskTreeSubRowsHtml(parentNode, level, ctx) {
   if (level > 3) return "";
   const pack = diskTreeChildrenOf(ctx.K, ctx.domId, parentNode.node_id, ctx.td);
   if (pack.err) {
-    return `<div class="stg-tr-note rn-err sm" style="padding-left:${level * 16 + 10}px">加载失败：${esc(pack.err)} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(ctx.domId)}" data-nid="${esc(parentNode.node_id)}">重试</button></div>`;
+    return `<div class="stg-tr-note rn-err sm" style="padding-left:${level * 16 + 10}px">${esc(t("disk.tree_load_err", {err: pack.err}))} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(ctx.domId)}" data-nid="${esc(parentNode.node_id)}">${esc(t("common.retry"))}</button></div>`;
   }
   if (!pack.children.length) {
-    return `<div class="stg-tr-note sm mut" style="padding-left:${level * 16 + 10}px">${pack.loading ? "子目录加载中…" : "暂无子目录明细"}</div>`;
+    return `<div class="stg-tr-note sm mut" style="padding-left:${level * 16 + 10}px">${esc(pack.loading ? t("disk.tree_sub_loading") : t("disk.tree_sub_empty"))}</div>`;
   }
   const sorted = pack.children.slice().sort(diskTreeNodeCompare);
   const maxB = Math.max(1, ...sorted.filter(x => !x?.external).map(x => Number(x.b) || 0));
@@ -1712,30 +1743,30 @@ function diskTreeSubRowsHtml(parentNode, level, ctx) {
     const fill = isExt ? {bg: "var(--muted)"} : diskTreemapFill(ch, ctx.mode, ownerName);
     const pctW = !isExt && ch.b > 0 ? Math.max(2, Math.min(100, (100 * ch.b) / maxB)) : 0;
     const expBtn = canExp
-      ? `<button type="button" class="stg-tr-exp" data-tm-toggle="${esc(ch.node_id)}" data-dom="${esc(ctx.domId)}" aria-expanded="${isOpen}" aria-label="${esc(isOpen ? "收起" : "展开")}">${isOpen ? "▾" : "▸"}</button>`
+      ? `<button type="button" class="stg-tr-exp" data-tm-toggle="${esc(ch.node_id)}" data-dom="${esc(ctx.domId)}" aria-expanded="${isOpen}" aria-label="${esc(isOpen ? t("disk.tree_collapse") : t("disk.tree_expand"))}">${isOpen ? "▾" : "▸"}</button>`
       : `<span class="stg-tr-exp-sp" aria-hidden="true"></span>`;
     const drwHref = ch.kind !== "unscanned" && ch.node_id
       ? DH.disk(drwOwner, ctx.domId, ch.node_id)
       : "";
     const drwBtn = drwHref && !ctx.readOnly
-      ? `<button type="button" class="stg-tr-ico" data-drw="${esc(drwHref)}" aria-label="${esc(`打开 ${ch.name} 存储明细`)}" ${tip("打开存储明细抽屉")}>↗</button>`
+      ? `<button type="button" class="stg-tr-ico" data-drw="${esc(drwHref)}" aria-label="${esc(t("disk.tree_open_detail_aria", {name: ch.name}))}" ${tip(t("disk.tree_open_detail_tip"))}>↗</button>`
       : "";
     const metricHtml = isExt
-      ? `<span class="mut" ${tip("外挂盘单独计量，不占本盘比例")}>—</span>`
+      ? `<span class="mut" ${tip(t("disk.tree_ext_metric_tip"))}>—</span>`
       : diskTreeMetricHtml(ch, null, ctx.sortCol, null);
-    const nmText = ch.kind === "category" ? (STG_PUB_CAT_LABELS[ch.name] || ch.name) : ch.name;
+    const nmText = ch.kind === "category" ? diskPubCategoryLabel(ch.name) : diskNodeLabel(ch.name, ch.kind);
     const extTag = isExt ? diskExtBadge(diskNodeExtTip(ch, isPubExt)) : diskNodeRoleTag(ch, false, ctx.isLocal && parentNode.kind === "project");
     const szHtml = isExt
       ? diskExtSizeCellHtml(ch, isPubExt)
-      : `<span class="num nw">${ch.b == null ? "待扫描" : esc(driveFmtBytes(ch.b))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span>`;
+      : `<span class="num nw">${ch.b == null ? esc(t("disk.pending_scan")) : esc(driveFmtBytes(ch.b))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span>`;
     const rowHtml = `<div class="stg-tr stg-tr-sub stg-tr-l${level}${isSel ? " is-sel" : ""}${isHi ? " is-hl" : ""}" data-tm-row="${esc(ch.node_id)}" data-tm-sel="${esc(ch.node_id)}" data-tm-has="${canExp ? "1" : "0"}" data-tm-anc="${esc(nextAnc.join(","))}" data-dom="${esc(ctx.domId)}"${hlKey ? ` data-tm-hl="${esc(hlKey)}"` : ""} style="--tr-lv:${level}">
-      <div class="stg-tr-l">${expBtn}<div class="stg-tr-main"><div class="stg-tr-top"><span class="stg-tr-nm" ${tip(ch.name || "")}>${esc(nmText || "")}</span>${extTag}</div></div></div>
+      <div class="stg-tr-l">${expBtn}<div class="stg-tr-main"><div class="stg-tr-top"><span class="stg-tr-nm" ${tip(nmText || "")}>${esc(nmText || "")}</span>${extTag}</div></div></div>
       <div class="stg-tr-sz">${szHtml}</div>
       <div class="stg-tr-m sm nw">${metricHtml}</div>
       <div class="stg-tr-acts">${drwBtn}</div>
     </div>`;
     return rowHtml + (isOpen ? diskTreeSubRowsHtml(ch, level + 1, {...ctx, ownerName, ancestors: nextAnc}) : "");
-  }).join("") + (pack.remaining > 0 ? `<div class="stg-tr-note sm mut" style="padding-left:${level * 16 + 10}px">${LIVE ? `<button type="button" class="lnk sm" data-stg-more="tree" data-dom="${esc(ctx.domId)}" data-nid="${esc(parentNode.node_id)}" ${pack.loading ? "disabled" : ""}>${pack.loading ? "加载中…" : `加载更多（还有 ${pack.remaining} 项）`}</button>` : `还有 ${pack.remaining} 个较小子项`}</div>` : "");
+  }).join("") + (pack.remaining > 0 ? `<div class="stg-tr-note sm mut" style="padding-left:${level * 16 + 10}px">${LIVE ? `<button type="button" class="lnk sm" data-stg-more="tree" data-dom="${esc(ctx.domId)}" data-nid="${esc(parentNode.node_id)}" ${pack.loading ? "disabled" : ""}>${esc(pack.loading ? t("common.loading") : t("disk.load_more", {count: pack.remaining}))}</button>` : esc(t("disk.tree_sub_more_static", {count: pack.remaining}))}</div>` : "");
 }
 function diskTreePaneHtml(K, domId, td, opts = {}) {
   const isUser = !!(LIVE && ME && !ME.admin);
@@ -1776,10 +1807,10 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
     return diff || ((b.node?.b ?? b.owner?.b ?? 0) - (a.node?.b ?? a.owner?.b ?? 0)) || ((b.node?.ext_b || 0) - (a.node?.ext_b || 0));
   });
   const maxB = Math.max(1, ...entries.filter(e => !e.node?.external).map(e => Number(e.node?.b ?? e.owner?.b) || 0));
-  const sortBtns = [["b", "占用"], ["d24", "24h"], ["d7", "7天"], ["cold", "90天"]].map(([col, lbl]) => {
+  const sortBtns = [["b", t("disk.sort_used")], ["d24", t("disk.sort_d24")], ["d7", t("disk.sort_d7")], ["cold", t("disk.sort_cold")]].map(([col, lbl]) => {
     const on = sortCol === col;
     const arr = on ? (sortDir < 0 ? " ↓" : " ↑") : "";
-    return `<button type="button" class="stg-sort-btn${on ? " on" : ""}" data-dksort="${col}" aria-pressed="${on}">${lbl}${arr}</button>`;
+    return `<button type="button" class="stg-sort-btn${on ? " on" : ""}" data-dksort="${col}" aria-pressed="${on}">${esc(lbl)}${arr}</button>`;
   }).join("");
   const rowsHtml = entries.map(({node, owner}) => {
     const isPending = !node && owner?.t0 == null;
@@ -1787,6 +1818,7 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
     const isPubExt = node?.kind === "resource" || opts.ctxOwner === "公共";
     const nm = node ? node.name : owner.name;
     const kind = node ? node.kind : (owner.public ? "public" : (owner.person ? "person" : "directory"));
+    const dispNm = diskNodeLabel(nm, kind);
     const ownKey = node?.kind === "person" ? (node.owner || nm) : (node?.owner || opts.ctxOwner || "");
     const bytes = node?.b != null ? node.b : (owner?.t0 != null ? owner.b : null);
     const fill = isExt ? {bg: "var(--muted)"} : (node ? diskTreemapFill(node, opts.mode, opts.ctxOwner) : {bg: DKC(owner.name)});
@@ -1802,36 +1834,36 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
       ? (node && (isLocal || (kind !== "person" && kind !== "public" && !owner)) ? DH.disk(drwTarget, domId, node.node_id) : DH.disk(drwTarget, domId))
       : "";
     const expBtn = canExp
-      ? `<button type="button" class="stg-tr-exp" data-tm-toggle="${esc(node.node_id)}" data-dom="${esc(domId)}" aria-expanded="${isOpen}" aria-label="${esc(isOpen ? "收起" : "展开")}">${isOpen ? "▾" : "▸"}</button>`
+      ? `<button type="button" class="stg-tr-exp" data-tm-toggle="${esc(node.node_id)}" data-dom="${esc(domId)}" aria-expanded="${isOpen}" aria-label="${esc(isOpen ? t("disk.tree_collapse") : t("disk.tree_expand"))}">${isOpen ? "▾" : "▸"}</button>`
       : `<span class="stg-tr-exp-sp" aria-hidden="true"></span>`;
     const extBadge = isExt ? diskExtBadge(diskNodeExtTip(node, isPubExt)) : "";
     const personExt = !isExt ? diskPersonExtBadgeHtml(node) : "";
     const tags = [
       extBadge,
       diskNodeRoleTag(node, isExt, isLocal && STG_TM_ZOOM[STG_TM_ZOOM.length - 1]?.kind === "project"),
-      owner?.public && nm !== "公共资源" ? `<span class="badge b-pub nw">公共资源</span>` : "",
-      owner && !owner.public && !owner.person ? `<span class="sm mut nw">目录</span>` : "",
-      owner?.over ? `<span class="badge b-bad tag-sm" ${tip(`超过提醒线 ${owner.limit} GiB`)}>超线</span>` : "",
+      owner?.public && nm !== "公共资源" ? `<span class="badge b-pub nw">${esc(t("disk.bar_pub_res"))}</span>` : "",
+      owner && !owner.public && !owner.person ? `<span class="sm mut nw">${esc(t("disk.dir_tag"))}</span>` : "",
+      owner?.over ? `<span class="badge b-bad tag-sm" ${tip(t("disk.over_limit_tip", {limit: owner.limit}))}>${esc(t("disk.over_limit_badge"))}</span>` : "",
       heat ? heatTag(heat) : "",
     ].filter(Boolean).join("");
     const zoomBtn = canExp && !isExt
-      ? `<button type="button" class="stg-tr-ico stg-tr-zoom" data-tm-zoom="${esc(node.node_id)}" data-tm-name="${esc(nm)}" data-tm-kind="${esc(kind)}" data-tm-own="${esc(ownKey)}" data-dom="${esc(domId)}" aria-label="${esc(`放大 ${nm}`)}" ${tip("在左图局部放大")}>⤢</button>`
+      ? `<button type="button" class="stg-tr-ico stg-tr-zoom" data-tm-zoom="${esc(node.node_id)}" data-tm-name="${esc(nm)}" data-tm-kind="${esc(kind)}" data-tm-own="${esc(ownKey)}" data-dom="${esc(domId)}" aria-label="${esc(t("disk.tree_zoom_btn_aria", {name: dispNm}))}" ${tip(t("disk.tree_zoom_btn_tip"))}>⤢</button>`
       : "";
     const drwBtn = drwHref
-      ? `<button type="button" class="stg-tr-ico" data-drw="${esc(drwHref)}" aria-label="${esc(`打开 ${nm} 存储抽屉`)}" ${tip("打开独立存储抽屉")}>↗</button>`
+      ? `<button type="button" class="stg-tr-ico" data-drw="${esc(drwHref)}" aria-label="${esc(t("disk.tree_open_drw_aria", {name: dispNm}))}" ${tip(t("disk.tree_open_drw_tip"))}>↗</button>`
       : "";
     const rowAttrs = node
       ? `data-tm-row="${esc(node.node_id)}" data-tm-sel="${esc(node.node_id)}" data-tm-has="${canExp ? "1" : "0"}" data-dom="${esc(domId)}"`
       : (drwHref ? `data-drw="${esc(drwHref)}"` : "");
     const metricHtml = isExt
-      ? `<span class="mut" ${tip("外挂盘单独计量，不占本盘比例")}>—</span>`
-      : (isPending ? `<span class="sm mut">待扫(${owner.pending})</span>` : diskTreeMetricHtml(node, owner, sortCol, heat));
+      ? `<span class="mut" ${tip(t("disk.tree_ext_metric_tip"))}>—</span>`
+      : (isPending ? `<span class="sm mut">${esc(t("disk.tree_pending_n", {count: owner.pending}))}</span>` : diskTreeMetricHtml(node, owner, sortCol, heat));
     const szHtml = isExt
       ? diskExtSizeCellHtml(node, isPubExt)
-      : `<span class="num nw">${bytes == null ? "待扫描" : esc(driveFmtBytes(bytes))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span>`;
+      : `<span class="num nw">${bytes == null ? esc(t("disk.pending_scan")) : esc(driveFmtBytes(bytes))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span>`;
     const subMeta = personExt ? `<div class="stg-tr-submeta">${personExt}</div>` : "";
     const mainRow = `<div class="stg-tr stg-tr-l1${heat ? " heat-" + heat.lv : ""}${isSel ? " is-sel" : ""}${isHi ? " is-hl" : ""}${isPending ? " is-pend" : ""}" ${rowAttrs}${hlKey ? ` data-tm-hl="${esc(hlKey)}"` : ""}>
-      <div class="stg-tr-l">${expBtn}<i class="dot" style="background:${fill.bg}"></i><div class="stg-tr-main"><div class="stg-tr-top"><b class="stg-tr-nm" ${tip(nm)}>${esc(nm)}</b>${tags}</div></div></div>
+      <div class="stg-tr-l">${expBtn}<i class="dot" style="background:${fill.bg}"></i><div class="stg-tr-main"><div class="stg-tr-top"><b class="stg-tr-nm" ${tip(dispNm)}>${esc(dispNm)}</b>${tags}</div></div></div>
       <div class="stg-tr-sz">${szHtml}</div>
       <div class="stg-tr-m sm nw">${metricHtml}</div>
       <div class="stg-tr-acts">${zoomBtn}${drwBtn}</div>
@@ -1844,35 +1876,35 @@ function diskTreePaneHtml(K, domId, td, opts = {}) {
   }).join("");
   const selfOwner = isUser && K ? diskSelfOwners(K).me : null;
   const userSelfFallback = isUser && K && !topNodes.length && selfOwner
-    ? `<div class="stg-self-fallback"><div class="stg-bp-hd sm"><b>本人目录</b><span class="mut">只读</span></div>${diskOwner(selfOwner.name, false, {domain: domId, compactSummary: true})}</div>`
+    ? `<div class="stg-self-fallback"><div class="stg-bp-hd sm"><b>${esc(t("disk.tree_self_dir_title"))}</b><span class="mut">${esc(t("common.read_only"))}</span></div>${diskOwner(selfOwner.name, false, {domain: domId, compactSummary: true})}</div>`
     : "";
   const userEmptySelf = isUser && K && !selfOwner
-    ? `<div class="sm mut stg-self-empty">${K.person ? `共享盘上暂无归属 ${esc(K.person)} 的目录。` : "共享盘上暂无本人目录。"}</div>`
+    ? `<div class="sm mut stg-self-empty">${esc(K.person ? t("disk.tree_self_empty_person", {name: K.person}) : t("disk.tree_self_empty_me"))}</div>`
     : "";
   const byPersonHtml = isUser && K ? diskByPersonCard(K, selfOwner, {embedded: true}) : "";
   const footHint = !isUser
-    ? `<div class="sm mut stg-tree-foot">点行聚焦并展开子目录 · 点 ↗ 开存储抽屉</div>`
+    ? `<div class="sm mut stg-tree-foot">${esc(t("disk.tree_foot_hint"))}</div>`
     : "";
   return `<div class="stg-tree-pane" data-stg-tree-pane="1">
-    <div class="stg-sort-bar"><span class="sm mut">排序</span><div class="stg-sort-btns">${sortBtns}</div></div>
-    <div class="stg-tree-list">${rowsHtml || userSelfFallback || `<div class="empty">${td.loading ? "加载中…" : "暂无已统计目录。"}</div>`}${userEmptySelf}</div>
+    <div class="stg-sort-bar"><span class="sm mut">${esc(t("disk.sort_label"))}</span><div class="stg-sort-btns">${sortBtns}</div></div>
+    <div class="stg-tree-list">${rowsHtml || userSelfFallback || `<div class="empty">${esc(td.loading ? t("common.loading") : t("disk.tree_empty"))}</div>`}${userEmptySelf}</div>
     ${byPersonHtml}
     ${footHint}
   </div>`;
 }
 function diskWideTableHtml(K, domId) {
   if (!K?.owners?.length) {
-    return `<div class="empty">当前存储域暂无按人汇总表。</div>`;
+    return `<div class="empty">${esc(t("disk.wide_empty"))}</div>`;
   }
   const diskOwnerCell = (o, h) => {
-    const dirsAll = (o.dirs || []).map(diskDirName).join("、");
+    const dirsAll = (o.dirs || []).map(diskDirName).join(t("disk.list_sep"));
     if (o.public) {
-      const pubTip = `公共归属与系统目录${dirsAll ? "：" + dirsAll : ""}\n点开查看目录明细与调整归属`;
+      const pubTip = t("disk.wide_pub_tip", {dirs: dirsAll ? t("disk.wide_pub_dirs_colon", {dirs: dirsAll}) : ""});
       const sub = diskPubDirsText(o.dirs, 4);
-      return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b> <span class="badge b-pub nw" ${tip(pubTip)}>公共资源</span>${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}${sub ? `<div class="sm mut dk-pub-dirs" ${tip(dirsAll)}>${esc(sub)}</div>` : ""}`;
+      return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(diskNodeLabel(o.name))}</b> <span class="badge b-pub nw" ${tip(pubTip)}>${esc(t("disk.bar_pub_res"))}</span>${o.over ? ` <span class="badge b-bad nw" ${tip(t("disk.over_limit_tip", {limit: o.limit}))}>${esc(t("disk.over_limit_badge"))}</span>` : ""}${heatTag(h)}${sub ? `<div class="sm mut dk-pub-dirs" ${tip(dirsAll)}>${esc(sub)}</div>` : ""}`;
     }
-    const dirTag = o.person ? "" : ` <span class="sm mut nw"${o.t0 == null ? "" : ` ${tip("不在人员名单里：按目录名列出；点开可以归给某人或「公共」")}`}>目录</span>`;
-    return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${dirTag}${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}`;
+    const dirTag = o.person ? "" : ` <span class="sm mut nw"${o.t0 == null ? "" : ` ${tip(t("disk.wide_dir_tip"))}`}>${esc(t("disk.dir_tag"))}</span>`;
+    return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(diskNodeLabel(o.name))}</b>${dirTag}${o.over ? ` <span class="badge b-bad nw" ${tip(t("disk.over_limit_tip", {limit: o.limit}))}>${esc(t("disk.over_limit_badge"))}</span>` : ""}${heatTag(h)}`;
   };
   const sortCol = ["b", "d24", "d7", "cold"].includes(DK_SORT.col) ? DK_SORT.col : "b";
   const sortDir = DK_SORT.dir >= 0 ? 1 : -1;
@@ -1887,7 +1919,7 @@ function diskWideTableHtml(K, domId) {
     const on = sortCol === col;
     const aria = on ? (sortDir < 0 ? "descending" : "ascending") : "none";
     const arr = on ? (sortDir < 0 ? "↓" : "↑") : "↕";
-    return `<th class="dk-sort${on ? " on" : ""}${cls ? " " + cls : ""}" aria-sort="${aria}"><button type="button" class="dk-th-btn" data-dksort="${col}">${lbl}<span class="dk-sarr" aria-hidden="true">${arr}</span></button></th>`;
+    return `<th class="dk-sort${on ? " on" : ""}${cls ? " " + cls : ""}" aria-sort="${aria}"><button type="button" class="dk-th-btn" data-dksort="${col}">${esc(lbl)}<span class="dk-sarr" aria-hidden="true">${arr}</span></button></th>`;
   };
   const rows = visOwners.map(o => {
     const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name, K), K);
@@ -1897,14 +1929,14 @@ function diskWideTableHtml(K, domId) {
     const drwHref = DH.disk(o.name, domId);
     return o.t0 == null ? `<tr class="link${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
       <td>${diskOwnerCell(o, null)}</td>
-      <td colspan="8" class="sm mut">还没扫（${o.pending} 个目录排着）</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
+      <td colspan="8" class="sm mut">${esc(t("disk.wide_pending_row", {count: o.pending}))}</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
       <td>${diskOwnerCell(o, h)}</td>
       <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / maxB, bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dk">${GB(o.b)}</span></div></td>
       <td class="r" data-label="${esc(t("common.col_24h"))}">${heatNum(h, dGB(o.d24))}</td><td class="r hide-sm">${heatNum(h, dGB(o.d7))}</td><td class="hide-sm">${mini(o.spark, DKC(o.name))}</td>
-      <td class="r" data-label="${esc(t("common.col_cold_90d"))}" ${tip("最后修改在 90 天以前的文件")}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
-      <td class="r sm mut" data-label="${esc(t("common.col_scanned_at"))}" ${tip(o.pending ? `还有 ${o.pending} 个目录没扫` : "这人各目录里最久没重扫的那个")}>${o.pending ? `还差 ${o.pending} 个` : ago(o.t0)}</td></tr>`;
+      <td class="r" data-label="${esc(t("common.col_cold_90d"))}" ${tip(t("disk.wide_cold_tip"))}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
+      <td class="r sm mut" data-label="${esc(t("common.col_scanned_at"))}" ${tip(o.pending ? t("disk.wide_pend_tip_n", {count: o.pending}) : t("disk.wide_pend_tip_oldest"))}>${esc(o.pending ? t("disk.wide_pend_cell", {count: o.pending}) : ago(o.t0))}</td></tr>`;
   }).join("");
-  return `<div class="scroll"><table class="dkp"><tr><th>人</th>${sortTh("b", "占用")}${sortTh("d24", "24 小时", "r")}${sortTh("d7", "7 天", "r hide-sm")}<th class="hide-sm">近 30 天</th>${sortTh("cold", "90 天没改", "r")}<th class="r hide-sm">文件数</th><th class="r hide-sm">最近修改</th><th class="r">统计于</th></tr>${rows}</table></div>`;
+  return `<div class="scroll"><table class="dkp"><tr><th>${esc(t("disk.wide_col_person"))}</th>${sortTh("b", t("disk.col_used"))}${sortTh("d24", t("common.col_24h"), "r")}${sortTh("d7", t("disk.wide_col_d7"), "r hide-sm")}<th class="hide-sm">${esc(t("disk.wide_col_30d"))}</th>${sortTh("cold", t("common.col_cold_90d"), "r")}<th class="r hide-sm">${esc(t("disk.col_files"))}</th><th class="r hide-sm">${esc(t("disk.col_modified"))}</th><th class="r">${esc(t("common.col_scanned_at"))}</th></tr>${rows}</table></div>`;
 }
 function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
   const td = diskTreeData(K, domId);
@@ -1923,39 +1955,39 @@ function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
   const totalB = td.node?.b != null && td.node.b > loadedB ? Number(td.node.b) : loadedB;
   const unloadedB = td.remaining > 0 && td.node?.b != null ? Math.max(0, Number(td.node.b) - loadedB) : 0;
   let mapItems = unloadedB > 0
-    ? [...children, {node_id: "__unloaded__", name: `未加载 ${td.remaining} 项`, kind: "unscanned", b: unloadedB, has_children: false, is_unloaded: true, unloaded_count: td.remaining}]
+    ? [...children, {node_id: "__unloaded__", name: t("disk.ws_unloaded_name", {count: td.remaining}), kind: "unscanned", b: unloadedB, has_children: false, is_unloaded: true, unloaded_count: td.remaining}]
     : children.slice();
   if (isUser && !STG_TM_ZOOM.length && K?.df?.used != null && !mapItems.some(x => x.kind === "unscanned")) {
     const otherB = Math.max(0, K.df.used - loadedB);
     if (otherB > GIB) {
-      mapItems.push({node_id: "__other_used__", name: "其他已用", kind: "unscanned", b: otherB, has_children: false});
+      mapItems.push({node_id: "__other_used__", name: t("disk.bar_other_used_lbl"), kind: "unscanned", b: otherB, has_children: false});
     }
   }
   const zoomPerson = STG_TM_ZOOM.find(s => s.kind === "person");
   const ctxOwner = zoomPerson ? (zoomPerson.owner || zoomPerson.name) : (STG_TM_ZOOM[0]?.kind === "public" ? "公共" : "");
-  const depthSeg = curView !== "table" ? `<div class="seg stg-depth-seg" role="radiogroup" aria-label="嵌套深度">
-    ${[1, 2, 3].map(d => `<button type="button" role="radio" aria-checked="${curDepth === d}" class="${curDepth === d ? "on" : ""}" data-stg-tdepth="${d}">${d}层</button>`).join("")}
+  const depthSeg = curView !== "table" ? `<div class="seg stg-depth-seg" role="radiogroup" aria-label="${esc(t("disk.ws_depth_aria"))}">
+    ${[1, 2, 3].map(d => `<button type="button" role="radio" aria-checked="${curDepth === d}" class="${curDepth === d ? "on" : ""}" data-stg-tdepth="${d}">${esc(t("disk.ws_depth_opt", {n: d}))}</button>`).join("")}
   </div>` : "";
-  const modeSeg = curView !== "table" ? `<div class="seg" role="radiogroup" aria-label="着色方式">
-    <button type="button" role="radio" aria-checked="${curMode === "owner"}" class="${curMode === "owner" ? "on" : ""}" data-stg-tmode="owner">归属</button>
-    <button type="button" role="radio" aria-checked="${curMode === "cold"}" class="${curMode === "cold" ? "on" : ""}" data-stg-tmode="cold">90天未改</button>
-    <button type="button" role="radio" aria-checked="${curMode === "d7"}" class="${curMode === "d7" ? "on" : ""}" data-stg-tmode="d7">7天增长</button>
+  const modeSeg = curView !== "table" ? `<div class="seg" role="radiogroup" aria-label="${esc(t("disk.ws_mode_aria"))}">
+    <button type="button" role="radio" aria-checked="${curMode === "owner"}" class="${curMode === "owner" ? "on" : ""}" data-stg-tmode="owner">${esc(t("disk.ws_mode_owner"))}</button>
+    <button type="button" role="radio" aria-checked="${curMode === "cold"}" class="${curMode === "cold" ? "on" : ""}" data-stg-tmode="cold">${esc(t("disk.ws_mode_cold"))}</button>
+    <button type="button" role="radio" aria-checked="${curMode === "d7"}" class="${curMode === "d7" ? "on" : ""}" data-stg-tmode="d7">${esc(t("disk.ws_mode_d7"))}</button>
   </div>` : "";
-  const viewSeg = `<div class="seg" role="radiogroup" aria-label="展示视图">
-    <button type="button" role="radio" aria-checked="${curView === "split"}" class="${curView === "split" ? "on" : ""}" data-stg-tview="split">联动</button>
-    <button type="button" role="radio" aria-checked="${curView === "map"}" class="${curView === "map" ? "on" : ""}" data-stg-tview="map">全图</button>
-    ${hasWideTable ? `<button type="button" role="radio" aria-checked="${curView === "table"}" class="${curView === "table" ? "on" : ""}" data-stg-tview="table">宽表</button>` : ""}
+  const viewSeg = `<div class="seg" role="radiogroup" aria-label="${esc(t("disk.ws_view_aria"))}">
+    <button type="button" role="radio" aria-checked="${curView === "split"}" class="${curView === "split" ? "on" : ""}" data-stg-tview="split">${esc(t("disk.ws_view_split"))}</button>
+    <button type="button" role="radio" aria-checked="${curView === "map"}" class="${curView === "map" ? "on" : ""}" data-stg-tview="map">${esc(t("disk.ws_view_map"))}</button>
+    ${hasWideTable ? `<button type="button" role="radio" aria-checked="${curView === "table"}" class="${curView === "table" ? "on" : ""}" data-stg-tview="table">${esc(t("disk.ws_view_table"))}</button>` : ""}
   </div>`;
   const zoomBar = STG_TM_ZOOM.length ? (() => {
     const crumbs = [{node_id: "", name: rootLabel, depth: -1}, ...STG_TM_ZOOM.map((x, i) => ({...x, depth: i}))];
     const lastStep = STG_TM_ZOOM[STG_TM_ZOOM.length - 1];
     const isLocalDom = dom?.kind === "local";
     const drwBtn = !isUser && (lastStep.kind === "person" || lastStep.kind === "public")
-      ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.disk(lastStep.kind === "public" ? "公共" : (lastStep.owner || lastStep.name), domId, isLocalDom ? lastStep.node_id : ""))}">明细抽屉 ↗</button>`
+      ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.disk(lastStep.kind === "public" ? "公共" : (lastStep.owner || lastStep.name), domId, isLocalDom ? lastStep.node_id : ""))}">${esc(t("disk.ws_drw_btn"))}</button>`
       : "";
     return `<div class="tm-zoom-bar">
-      <button type="button" class="btn mini-btn" data-tm-crumb="-1">← 回到全盘</button>
-      <nav class="tm-crumbs sm" aria-label="放大层级">${crumbs.map((c, i) => {
+      <button type="button" class="btn mini-btn" data-tm-crumb="-1">${esc(t("disk.ws_back_root"))}</button>
+      <nav class="tm-crumbs sm" aria-label="${esc(t("disk.ws_crumbs_aria"))}">${crumbs.map((c, i) => {
         const last = i === crumbs.length - 1;
         return `${i > 0 ? `<span class="tm-csep" aria-hidden="true">/</span>` : ""}${last
           ? `<span class="tm-crumb on" aria-current="location">${esc(c.name)}</span>`
@@ -1968,17 +2000,17 @@ function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
     ? (() => {
         const diff = K.df.used - totalB;
         if (Math.abs(diff) <= GIB) return "";
-        if (diff > 0) return `<div class="sm mut tm-reconcile">文件系统已用 ${esc(driveFmtBytes(K.df.used))} · 目录已统计 ${esc(driveFmtBytes(totalB))} · 未对账 ${esc(driveFmtBytes(diff))}</div>`;
-        return `<div class="sm mut tm-reconcile">目录已统计 ${esc(driveFmtBytes(totalB))} 高于文件系统已用 ${esc(driveFmtBytes(K.df.used))}（扫描时差或硬链接重叠）</div>`;
+        if (diff > 0) return `<div class="sm mut tm-reconcile">${esc(t("disk.ws_reconcile_pos", {df: driveFmtBytes(K.df.used), tree: driveFmtBytes(totalB), diff: driveFmtBytes(diff)}))}</div>`;
+        return `<div class="sm mut tm-reconcile">${esc(t("disk.ws_reconcile_neg", {tree: driveFmtBytes(totalB), df: driveFmtBytes(K.df.used)}))}</div>`;
       })()
     : "";
   const moreHtml = td.remaining > 0
-    ? `<div class="stg-more-row"><button type="button" class="btn mini-btn" data-stg-more="tree" data-dom="${esc(domId)}" data-nid="${esc(td.nodeId || "")}" ${td.loading ? "disabled" : ""}>${td.loading ? "加载中…" : `加载更多（还有 ${td.remaining} 项）`}</button></div>`
+    ? `<div class="stg-more-row"><button type="button" class="btn mini-btn" data-stg-more="tree" data-dom="${esc(domId)}" data-nid="${esc(td.nodeId || "")}" ${td.loading ? "disabled" : ""}>${esc(td.loading ? t("common.loading") : t("disk.load_more", {count: td.remaining}))}</button></div>`
     : "";
   const errHtml = td.err
-    ? `<div class="rn-err sm" style="margin-bottom:6px">目录树加载失败：${esc(td.err)} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(domId)}" data-nid="${esc(td.nodeId || "")}">重试</button></div>`
+    ? `<div class="rn-err sm" style="margin-bottom:6px">${esc(t("disk.ws_tree_err", {err: td.err}))} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(domId)}" data-nid="${esc(td.nodeId || "")}">${esc(t("common.retry"))}</button></div>`
     : "";
-  const emptyHtml = `<div class="empty">${hasExtOnly ? "本盘暂无占用，外挂盘见右侧明细。" : (td.loading && !children.length ? "空间分布加载中…" : (td.err ? "请重试加载目录树。" : "当前层级暂无已统计的占用明细。"))}</div>`;
+  const emptyHtml = `<div class="empty">${esc(hasExtOnly ? t("disk.ws_empty_ext") : (td.loading && !children.length ? t("disk.ws_empty_loading") : (td.err ? t("disk.ws_empty_err") : t("disk.ws_empty_none"))))}</div>`;
   const pathPrefix = STG_TM_ZOOM.map(x => x.name).join(" / ");
   const mapW = curView === "map" ? 1080 : 740;
   const mapH = curView === "map" ? 440 : 420;
@@ -2001,7 +2033,7 @@ function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
   }
   return `<section class="card stg-ws-card" data-stg-tm="1" data-tm-depth="${curDepth}" data-tm-mode="${curMode}" data-tm-view="${curView}">
     <div class="chd wrap stg-ws-hd">
-      <b>空间分布与明细</b>${helpTip("disk_overview")}
+      <b>${esc(t("disk.ws_title"))}</b>${helpTip("disk_overview")}
       <span class="sp"></span>
       <div class="stg-ws-ctrl">${depthSeg}${modeSeg}${viewSeg}</div>
     </div>
@@ -2010,13 +2042,16 @@ function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
 }
 
 // Google Drive 共享目录白名单标签与多共享盘选项卡（#1374，复用唯一 resourceTabs / storageOverviewCard / storageBar / storageTrendSvg）
-const DRIVE_SHARED_LABELS = {
-  datasets: "共享数据集（datasets）",
-  weights: "共享权重（weights）",
-  envs: "共享环境（envs）",
-  cache: "共享缓存（cache）",
-  "tmp-transfer": "临时中转（tmp-transfer）",
-};
+function driveSharedLabel(name) {
+  const keys = {
+    datasets: "disk.drive_shared_datasets",
+    weights: "disk.drive_shared_weights",
+    envs: "disk.drive_shared_envs",
+    cache: "disk.drive_shared_cache",
+    "tmp-transfer": "disk.drive_shared_tmp",
+  };
+  return keys[name] ? t(keys[name]) : name;
+}
 /** Google Drive 目录原地展开状态集合（key: `${poolId}:${group}:${name}`）。 @type {Set<string>} */
 const DRIVE_DIR_OPEN = new Set();
 /** @param {string} key */
@@ -2104,7 +2139,7 @@ function diskTabsModel(r = route()) {
   const hasDrive = all.length > 0;
   /** @type {[string, string, string][]} */
   const tabs = [];
-  if (hasPlatform) tabs.push(["all", "平台共享盘", ""]);
+  if (hasPlatform) tabs.push(["all", t("disk.tab_platform"), ""]);
   if (hasDrive) {
     const low = all.some(p => !!p?.drive_storage?.space_low);
     const ct = all.length > 1 ? `<span class="ct${low ? " bad" : ""}">${all.length}</span>` : (low ? `<span class="ct bad">!</span>` : "");
@@ -2118,7 +2153,7 @@ function diskTabsModel(r = route()) {
 function diskTabsHtml(r = route()) {
   const m = diskTabsModel(r);
   if (m.tabs.length <= 1) return "";
-  return resourceTabs("存储类型", "#/disk", m.activeTab, m.tabs);
+  return resourceTabs(t("disk.tabs_aria"), "#/disk", m.activeTab, m.tabs);
 }
 
 /**
@@ -2195,27 +2230,27 @@ function driveDirRowsHtml(poolId, groupKey, dirs, denomBytes, opts) {
     const expKey = `${poolId}:${groupKey}:${name}`;
     const open = DRIVE_DIR_OPEN.has(expKey);
     const dotCol = isProj ? color(name) : "var(--pub)";
-    const labelTxt = isProj ? name : (DRIVE_SHARED_LABELS[name] || name);
+    const labelTxt = isProj ? name : driveSharedLabel(name);
     const pctNum = showPct ? (Math.round(1000 * bytes / denomBytes) / 10) : null;
     const barW = denomBytes > 0 ? Math.max(bytes > 0 ? 1 : 0, Math.min(100, 100 * bytes / denomBytes)) : 0;
     const projLink = isProj && visibleProject(name)
-      ? `<a class="drive-proj-lnk sm nw" href="#/p/${encodeURIComponent(name)}" ${tip(`打开项目 ${name}`)}>项目 →</a>`
+      ? `<a class="drive-proj-lnk sm nw" href="#/p/${encodeURIComponent(name)}" ${tip(t("disk.drive_proj_tip", {name}))}>${esc(t("disk.drive_proj_lnk"))}</a>`
       : "";
     const metaRight = [
       pctNum != null ? `${pctNum.toFixed(1)}%` : "",
-      files > 0 ? `${files.toLocaleString()} 个文件` : "",
+      files > 0 ? t("disk.drive_files_n", {count: files.toLocaleString()}) : "",
     ].filter(Boolean).join(" · ");
-    const subCountTxt = subdirs.length ? `<span class="sm mut nw">${subdirs.length} 个子目录</span>` : "";
+    const subCountTxt = subdirs.length ? `<span class="sm mut nw">${esc(t("disk.drive_subdirs_n", {count: subdirs.length}))}</span>` : "";
     const mainRow = `<tr class="drive-dir-row${open ? " is-open" : ""}" tabindex="0" role="button" aria-expanded="${open}" data-drive-exp="${esc(expKey)}">
       <td><span class="drive-dir-name"><span class="drive-chev" aria-hidden="true">${icon("chev")}</span><i class="dot" style="background:${dotCol}"></i><b>${esc(labelTxt)}</b>${subCountTxt}${projLink}</span></td>
       <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: dotCol}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${driveFmtBytes(bytes)}</span></div></td>
-      <td class="r sm mut nw">${metaRight || "—"}</td>
+      <td class="r sm mut nw">${esc(metaRight) || "—"}</td>
     </tr>`;
     if (!open) return mainRow;
     const subDenom = Math.max(bytes, subdirs.reduce((a, x) => a + Math.max(0, Number(x?.bytes) || 0), 0), 1);
     if (!subdirs.length) {
-      const emptyTxt = files > 0 ? `共 ${files.toLocaleString()} 个文件，暂无二级子目录明细` : "暂无二级子目录明细";
-      return mainRow + `<tr class="drive-sub-row drive-sub-empty-row" data-drive-sub="${esc(expKey)}"><td colspan="3" class="sm mut drive-sub-name">${emptyTxt}</td></tr>`;
+      const emptyTxt = files > 0 ? t("disk.drive_sub_empty_files", {count: files.toLocaleString()}) : t("disk.drive_sub_empty");
+      return mainRow + `<tr class="drive-sub-row drive-sub-empty-row" data-drive-sub="${esc(expKey)}"><td colspan="3" class="sm mut drive-sub-name">${esc(emptyTxt)}</td></tr>`;
     }
     const subRows = subdirs.map(sd => {
       const sName = String(sd?.name || "");
@@ -2223,11 +2258,11 @@ function driveDirRowsHtml(poolId, groupKey, dirs, denomBytes, opts) {
       const sFiles = Math.max(0, Math.round(Number(sd?.files) || 0));
       const sPct = Math.round(1000 * sBytes / subDenom) / 10;
       const sW = Math.max(sBytes > 0 ? 2 : 0, Math.min(100, 100 * sBytes / subDenom));
-      const sMeta = [`${sPct.toFixed(1)}%`, sFiles > 0 ? `${sFiles.toLocaleString()} 个文件` : ""].filter(Boolean).join(" · ");
+      const sMeta = [`${sPct.toFixed(1)}%`, sFiles > 0 ? t("disk.drive_files_n", {count: sFiles.toLocaleString()}) : ""].filter(Boolean).join(" · ");
       return `<tr class="drive-sub-row" data-drive-sub="${esc(expKey)}">
         <td class="drive-sub-name"><code>${esc(sName)}</code></td>
         <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: sW, bg: dotCol}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${driveFmtBytes(sBytes)}</span></div></td>
-        <td class="r sm mut nw">${sMeta}</td>
+        <td class="r sm mut nw">${esc(sMeta)}</td>
       </tr>`;
     }).join("");
     return mainRow + subRows;
@@ -2246,19 +2281,19 @@ function driveOwnerCard(pool) {
   const syncedAt = pool?.drive_summary?.at ?? pool?.drive?.at ?? pool?.drive?.updated_at ?? null;
   const subParts = [
     pool?.label ? esc(pool.label) : "",
-    pool?.drive?.remote ? `远端 <code>${esc(pool.drive.remote)}</code>` : "",
-    syncedAt ? `同步于 ${esc(tsNear(syncedAt))}` : "",
+    pool?.drive?.remote ? t("disk.drive_remote_sub", {code: `<code>${esc(pool.drive.remote)}</code>`}) : "",
+    syncedAt ? esc(t("disk.drive_synced_at", {at: tsNear(syncedAt)})) : "",
   ].filter(Boolean).join(" · ");
-  const colabLink = `<a class="btn mini-btn" href="#/colab/mine">Colab 池 →</a>`;
+  const colabLink = `<a class="btn mini-btn" href="#/colab/mine">${esc(t("disk.drive_colab_btn"))}</a>`;
   if (!ds) {
     return `<div data-drive-pool="${esc(pid)}" data-drive-zone="owner">${storageOverviewCard({
-      title: "我的 Google Drive",
-      sub: subParts || "仅本人可见",
+      title: t("disk.drive_owner_title"),
+      sub: subParts || esc(t("disk.drive_owner_only_me")),
       help: helpTip("colab_drive"),
       extra: `<span class="sp"></span>${colabLink}`,
       card: true,
       cls: "drive-owner-card",
-      emptyHtml: `<div class="sm mut">尚未同步 Google Drive 空间数据。在本机运行 <code>labmon colab drive-login</code> 与 <code>labmon colab sync --scan-drive</code> 即可同步配额、走势与白名单目录占用。</div>`,
+      emptyHtml: `<div class="sm mut">${t("disk.drive_owner_empty_html")}</div>`,
     })}</div>`;
   }
   const totalB = ds.total_bytes != null && ds.total_bytes > 0 ? Number(ds.total_bytes) : 0;
@@ -2282,38 +2317,38 @@ function driveOwnerCard(pool) {
   const scanLiveB = projB + memB + shB;
   const shrinkScale = usedB != null && scanLiveB > liveB + 0.05 * GIB && scanLiveB > 0 ? liveB / scanLiveB : 1;
   const barP = b => P(b * shrinkScale);
-  const driftTip = shrinkScale < 1 ? "（按最新活跃占比缩放；目录扫描尚未刷新）" : "";
+  const driftTip = shrinkScale < 1 ? t("disk.drive_drift_tip") : "";
 
   // 顶部总额度分段条（复用唯一 storageBar）
   const segs = [];
   /** @type {[string, string, string][]} */
   const legend = [];
   if (projB > 0) {
-    segs.push(seg(barP(projB), "var(--accent)", `我的项目：${driveFmtBytes(projB)}${driftTip}`, "我的项目"));
-    legend.push(["var(--accent)", `我的项目 ${driveFmtBytes(projB)}`, ""]);
+    segs.push(seg(barP(projB), "var(--accent)", t("disk.drive_seg_proj_tip", {size: driveFmtBytes(projB), tip: driftTip}), t("disk.drive_seg_proj")));
+    legend.push(["var(--accent)", t("disk.drive_legend_item", {label: t("disk.drive_seg_proj"), size: driveFmtBytes(projB)}), ""]);
   }
   if (memB > 0) {
-    segs.push(seg(barP(memB), "var(--heat)", `池内成员：${driveFmtBytes(memB)}${driftTip}`, "池内成员"));
-    legend.push(["var(--heat)", `池内成员 ${driveFmtBytes(memB)}`, ""]);
+    segs.push(seg(barP(memB), "var(--heat)", t("disk.drive_seg_mem_tip", {size: driveFmtBytes(memB), tip: driftTip}), t("disk.drive_seg_mem")));
+    legend.push(["var(--heat)", t("disk.drive_legend_item", {label: t("disk.drive_seg_mem"), size: driveFmtBytes(memB)}), ""]);
   }
   if (shB > 0) {
-    segs.push(seg(barP(shB), "var(--pub)", `公共共享：${driveFmtBytes(shB)}${driftTip}`, "公共共享"));
-    legend.push(["var(--pub)", `公共共享 ${driveFmtBytes(shB)}`, ""]);
+    segs.push(seg(barP(shB), "var(--pub)", t("disk.drive_seg_shared_tip", {size: driveFmtBytes(shB), tip: driftTip}), t("disk.drive_seg_shared")));
+    legend.push(["var(--pub)", t("disk.drive_legend_item", {label: t("disk.drive_seg_shared"), size: driveFmtBytes(shB)}), ""]);
   }
   if (otherB != null && otherB > 0) {
-    segs.push(seg(P(otherB), "var(--muted)", `Drive 其他文件：${driveFmtBytes(otherB)}（非 labmon 文件脱敏汇总）`, "Drive 其他", "hatch"));
-    legend.push(["var(--muted)", `Drive 其他 ${driveFmtBytes(otherB)}`, "hatch"]);
+    segs.push(seg(P(otherB), "var(--muted)", t("disk.drive_seg_other_tip", {size: driveFmtBytes(otherB)}), t("disk.drive_seg_other"), "hatch"));
+    legend.push(["var(--muted)", t("disk.drive_legend_item", {label: t("disk.drive_seg_other"), size: driveFmtBytes(otherB)}), "hatch"]);
   }
   if (trashB > 0) {
-    segs.push(seg(P(trashB), "var(--warn)", `回收站：${driveFmtBytes(trashB)}（清空可释放）`, "回收站", "hatch"));
-    legend.push(["var(--warn)", `回收站 ${driveFmtBytes(trashB)}`, "hatch"]);
+    segs.push(seg(P(trashB), "var(--warn)", t("disk.drive_seg_trash_tip", {size: driveFmtBytes(trashB)}), t("disk.drive_seg_trash"), "hatch"));
+    legend.push(["var(--warn)", t("disk.drive_legend_item", {label: t("disk.drive_seg_trash"), size: driveFmtBytes(trashB)}), "hatch"]);
   }
-  if (totalB > 0) legend.push(["var(--bad)", "85% 预警线", ""]);
+  if (totalB > 0) legend.push(["var(--bad)", t("disk.drive_legend_warn"), ""]);
 
   // 横幅：回收站清理、空间紧张、截断、离池残留、目录扫描过期
   const cleanupCmd = "labmon colab drive-cleanup";
   const trashActs = trashB > 0
-    ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="${cleanupCmd}">复制清空命令</button></div>`
+    ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">${esc(t("disk.drive_trash_open"))}</a><button type="button" class="btn mini-btn" data-copy="${cleanupCmd}">${esc(t("disk.drive_trash_copy"))}</button></div>`
     : "";
   const banners = [];
   const members = Array.isArray(ds.members) ? ds.members : [];
@@ -2321,28 +2356,30 @@ function driveOwnerCard(pool) {
   if (trashAlert) {
     banners.push({
       kind: high ? "bad" : "warn",
-      html: `${high ? `总盘已用 <b>${usedPct}%</b>，` : ""}回收站占用 <b>${driveFmtBytes(trashB)}</b>，清空可立即释放空间。${trashActs}`,
+      html: high
+        ? t("disk.drive_banner_trash_hi", {pct: usedPct, size: driveFmtBytes(trashB), acts: trashActs})
+        : t("disk.drive_banner_trash", {size: driveFmtBytes(trashB), acts: trashActs}),
     });
   } else if (high) {
     banners.push({
       kind: usedPct >= 95 ? "bad" : "warn",
-      html: `总盘已用 <b>${usedPct}%</b>${freeB != null ? `（剩 ${driveFmtBytes(freeB)}）` : ""}，建议清理旧产物或清空回收站。${trashActs}`,
+      html: t("disk.drive_banner_high", {pct: usedPct, free: freeB != null ? t("disk.drive_banner_high_free", {size: driveFmtBytes(freeB)}) : "", acts: trashActs}),
     });
   } else if (trashB > 0) {
-    banners.push({kind: "note", html: `回收站当前有 <b>${driveFmtBytes(trashB)}</b> 可清理。${trashActs}`});
+    banners.push({kind: "note", html: t("disk.drive_banner_trash_note", {size: driveFmtBytes(trashB), acts: trashActs})});
   }
   if (shrinkScale < 1) {
     banners.push({
       kind: "note",
-      html: `最新活跃占用 <b>${driveFmtBytes(liveB)}</b>，低于上次目录扫描合计（${driveFmtBytes(scanLiveB)}），总占用条已按最新占比缩放；运行 <code>labmon colab sync --scan-drive</code> 可刷新明细。`,
+      html: t("disk.drive_banner_drift", {live: driveFmtBytes(liveB), scan: driveFmtBytes(scanLiveB)}),
     });
   }
   if (exMembers.length) {
-    const exTxt = exMembers.map(m => `<b>${esc(m.user)}</b>（${driveFmtBytes(m.bytes)}）`).join("、");
-    banners.push({kind: "warn", html: `检测到已离池成员残留目录：${exTxt}。确认备份后可在 Google Drive 中清理释放空间。`});
+    const exTxt = exMembers.map(m => t("disk.drive_ex_mem_item", {user: esc(m.user), size: driveFmtBytes(m.bytes)})).join(t("disk.list_sep"));
+    banners.push({kind: "warn", html: t("disk.drive_banner_ex_mem", {items: exTxt})});
   }
   if (ds.truncated) {
-    banners.push({kind: "warn", html: "目录明细达到单次上报体积上限，已按体积省略部分小项。"});
+    banners.push({kind: "warn", html: esc(t("disk.drive_banner_trunc_owner"))});
   }
 
   // 近 30 天趋势图（复用唯一 storageTrendSvg）
@@ -2354,21 +2391,21 @@ function driveOwnerCard(pool) {
       return hv != null && Number.isFinite(hv) ? [p.t, hv] : null;
     })
     .filter(Boolean);
-  const trendHtml = storageTrendSvg(histPts, {compact: false, label: "Drive 已用容量走势（近 30 天）", color: high ? "var(--warn)" : "var(--accent)"});
+  const trendHtml = storageTrendSvg(histPts, {compact: false, label: t("disk.drive_trend_label"), color: high ? "var(--warn)" : "var(--accent)"});
 
   // 4 组收纳表格
   /** @type {string[]} */
   const bkRows = [];
   const projects = Array.isArray(ds.projects) ? ds.projects : [];
-  bkRows.push(driveGroupHeaderRow("我的项目", projects.length ? "点一行原地展开子目录" : "暂无已统计项目目录"));
+  bkRows.push(driveGroupHeaderRow(t("disk.drive_seg_proj"), projects.length ? t("disk.drive_grp_proj_sub_open") : t("disk.drive_grp_proj_sub_empty")));
   if (projects.length) {
     bkRows.push(driveDirRowsHtml(pid, "proj", projects, denomB, {kind: "project", showPct: totalB > 0}));
   } else {
-    bkRows.push(`<tr><td colspan="3" class="sm mut">暂无项目目录明细。</td></tr>`);
+    bkRows.push(`<tr><td colspan="3" class="sm mut">${esc(t("disk.drive_proj_empty"))}</td></tr>`);
   }
 
   if (members.length) {
-    bkRows.push(driveGroupHeaderRow("池内成员占用", "按成员汇总，不可展开他人私有目录"));
+    bkRows.push(driveGroupHeaderRow(t("disk.drive_grp_mem_title"), t("disk.drive_grp_mem_sub")));
     const sortedMem = members.slice().sort((a, b) => (a.in_pool === b.in_pool ? 0 : a.in_pool ? -1 : 1) || (b.bytes || 0) - (a.bytes || 0));
     sortedMem.forEach((m, idx) => {
       const uName = String(m?.user || "");
@@ -2377,7 +2414,7 @@ function driveOwnerCard(pool) {
       const col = inPool ? (typeof poolMemColor === "function" ? poolMemColor(uName, idx) : "var(--heat)") : "var(--muted)";
       const pctNum = totalB > 0 ? (Math.round(1000 * mBytes / totalB) / 10) : null;
       const barW = denomB > 0 ? Math.max(mBytes > 0 ? 1 : 0, Math.min(100, 100 * mBytes / denomB)) : 0;
-      const stTag = inPool ? `<span class="badge b-mute tag-sm">在池</span>` : `<span class="badge b-warn tag-sm">已离池残留</span>`;
+      const stTag = inPool ? `<span class="badge b-mute tag-sm">${esc(t("disk.drive_mem_in_pool"))}</span>` : `<span class="badge b-warn tag-sm">${esc(t("disk.drive_mem_ex_pool"))}</span>`;
       bkRows.push(`<tr class="drive-member-row">
         <td><i class="dot${inPool ? "" : " hatch"}" style="background:${col}"></i> <b>${esc(uName)}</b> ${stTag}</td>
         <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: barW, bg: col, cls: inPool ? "" : "hatch"}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${driveFmtBytes(mBytes)}</span></div></td>
@@ -2387,38 +2424,38 @@ function driveOwnerCard(pool) {
   }
 
   const sharedDirs = Array.isArray(ds.shared_dirs) ? ds.shared_dirs : [];
-  bkRows.push(driveGroupHeaderRow("公共共享目录", sharedDirs.length ? "cache / datasets · 点一行展开子目录" : "暂无公共共享目录"));
+  bkRows.push(driveGroupHeaderRow(t("disk.drive_grp_shared_title"), sharedDirs.length ? t("disk.drive_grp_shared_sub_open") : t("disk.drive_grp_shared_sub_empty")));
   if (sharedDirs.length) {
     bkRows.push(driveDirRowsHtml(pid, "shared", sharedDirs, denomB, {kind: "shared", showPct: totalB > 0}));
   } else {
-    bkRows.push(`<tr><td colspan="3" class="sm mut">暂无公共共享目录明细。</td></tr>`);
+    bkRows.push(`<tr><td colspan="3" class="sm mut">${esc(t("disk.drive_shared_empty"))}</td></tr>`);
   }
 
-  bkRows.push(driveGroupHeaderRow("Drive 其他文件", "非 labmon 文件脱敏汇总，不展开私有路径"));
+  bkRows.push(driveGroupHeaderRow(t("disk.drive_grp_other_title"), t("disk.drive_grp_other_sub")));
   const otherPct = otherB != null && totalB > 0 ? `${(Math.round(1000 * otherB / totalB) / 10).toFixed(1)}%` : "—";
   const otherW = otherB != null && denomB > 0 ? Math.max(otherB > 0 ? 1 : 0, Math.min(100, 100 * otherB / denomB)) : 0;
   bkRows.push(`<tr class="drive-other-row">
-    <td><i class="dot hatch" style="background:var(--muted)"></i> Drive 其他文件 <span class="sm mut">非 labmon</span></td>
+    <td><i class="dot hatch" style="background:var(--muted)"></i> ${esc(t("disk.drive_grp_other_title"))} <span class="sm mut">${esc(t("disk.drive_other_non_labmon"))}</span></td>
     <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: otherW, bg: "var(--muted)", cls: "hatch"}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dkg">${otherB != null ? driveFmtBytes(otherB) : "—"}</span></div></td>
     <td class="r sm mut nw">${otherPct}</td>
   </tr>`);
 
   const kpis = [
     {
-      k: "总盘已用",
+      k: esc(t("disk.drive_kpi_used")),
       v: totalB > 0 ? `${driveFmtGb(effUsedB / GIB)}<small> / ${driveFmtGb(totalB / GIB)} GiB</small>` : `${driveFmtBytes(effUsedB)}`,
-      sub: totalB > 0 ? `已用 ${usedPct}% · 剩 ${driveFmtBytes(freeB)}` : "尚未上报总额度",
+      sub: esc(totalB > 0 ? t("disk.drive_kpi_used_sub", {pct: usedPct, free: driveFmtBytes(freeB)}) : t("disk.drive_kpi_no_quota")),
       bad: usedPct >= 95,
       warn: high && usedPct < 95,
     },
-    {k: "活跃占用", v: `${driveFmtBytes(liveB)}`, sub: "总已用 − 回收站"},
-    {k: "回收站", v: `${driveFmtBytes(trashB)}`, sub: trashB > 0 ? "清空可释放" : "无需清理", warn: trashAlert},
-    {k: "我的项目", v: `${driveFmtBytes(projB)}`, sub: `${projects.length} 个项目目录`},
+    {k: esc(t("disk.drive_kpi_live")), v: `${driveFmtBytes(liveB)}`, sub: esc(t("disk.drive_kpi_live_sub"))},
+    {k: esc(t("disk.drive_seg_trash")), v: `${driveFmtBytes(trashB)}`, sub: esc(trashB > 0 ? t("disk.drive_kpi_trash_sub_has") : t("disk.drive_kpi_trash_sub_empty")), warn: trashAlert},
+    {k: esc(t("disk.drive_seg_proj")), v: `${driveFmtBytes(projB)}`, sub: esc(t("disk.drive_kpi_proj_sub", {count: projects.length}))},
   ];
-  const badges = high ? `<span class="badge ${usedPct >= 95 ? "b-bad" : "b-warn"}">空间紧张</span>` : "";
+  const badges = high ? `<span class="badge ${usedPct >= 95 ? "b-bad" : "b-warn"}">${esc(t("disk.drive_space_low"))}</span>` : "";
 
   return `<div data-drive-pool="${esc(pid)}" data-drive-zone="owner">${storageOverviewCard({
-    title: "我的 Google Drive",
+    title: t("disk.drive_owner_title"),
     sub: subParts,
     badges,
     help: helpTip("colab_drive"),
@@ -2426,13 +2463,13 @@ function driveOwnerCard(pool) {
     card: true,
     cls: "drive-owner-card",
     kpis,
-    barHtml: storageBar(segs, {warnPct: totalB > 0 ? 85 : null, warnTip: "使用率达 85% 提醒清理", legend}),
+    barHtml: storageBar(segs, {warnPct: totalB > 0 ? 85 : null, warnTip: t("disk.drive_warn_tip"), legend}),
     banners,
     trendHtml,
-    breakdownTitle: "分类占用明细（仅汇总白名单目录，不暴露私有路径）",
-    breakdownCols: [["目录 / 归属", false], ["占用", false], ["占比 / 文件数", true]],
+    breakdownTitle: esc(t("disk.drive_bk_title")),
+    breakdownCols: [[t("disk.drive_bk_col_dir"), false], [t("disk.col_used"), false], [t("disk.drive_bk_col_meta"), true]],
     breakdownRows: bkRows,
-    footHtml: `手动刷新分布可在本机运行 <code>labmon colab sync --scan-drive</code>。`,
+    footHtml: t("disk.drive_foot"),
   })}</div>`;
 }
 
@@ -2451,38 +2488,38 @@ function driveSharedCard(pool) {
 
   /** @type {string[]} */
   const rows = [];
-  rows.push(driveGroupHeaderRow("我在此池的目录", projects.length ? `共 ${driveFmtBytes(projSum)} · 点一行展开子目录` : "暂无已统计项目目录"));
+  rows.push(driveGroupHeaderRow(t("disk.drive_sh_grp_mine"), projects.length ? t("disk.drive_sh_grp_mine_sub", {size: driveFmtBytes(projSum)}) : t("disk.drive_grp_proj_sub_empty")));
   if (projects.length) {
     rows.push(driveDirRowsHtml(pid, "sproj", projects, maxItemB, {kind: "project", showPct: false}));
   } else {
-    rows.push(`<tr><td colspan="3" class="sm mut">暂无本人在该池的项目目录明细（需池主共享个人目录并完成扫描）。</td></tr>`);
+    rows.push(`<tr><td colspan="3" class="sm mut">${esc(t("disk.drive_sh_mine_empty"))}</td></tr>`);
   }
-  rows.push(driveGroupHeaderRow("池内公共目录", sharedDirs.length ? `共 ${driveFmtBytes(shSum)} · 点一行展开子目录` : "暂无公共目录"));
+  rows.push(driveGroupHeaderRow(t("disk.drive_sh_grp_pub"), sharedDirs.length ? t("disk.drive_sh_grp_mine_sub", {size: driveFmtBytes(shSum)}) : t("disk.drive_sh_grp_pub_empty")));
   if (sharedDirs.length) {
     rows.push(driveDirRowsHtml(pid, "sshared", sharedDirs, maxItemB, {kind: "shared", showPct: false}));
   } else {
-    rows.push(`<tr><td colspan="3" class="sm mut">暂无该池公共目录明细。</td></tr>`);
+    rows.push(`<tr><td colspan="3" class="sm mut">${esc(t("disk.drive_sh_pub_empty"))}</td></tr>`);
   }
 
   const spaceBadge = ds.space_low
-    ? `<span class="badge b-warn" ${tip("池主 Google Drive 空间已紧张，建议及时清理旧产物或联系池主")}>空间紧张</span>`
+    ? `<span class="badge b-warn" ${tip(t("disk.drive_sh_space_tip"))}>${esc(t("disk.drive_space_low"))}</span>`
     : "";
   const banners = [];
   if (ds.space_low) {
-    banners.push({kind: "warn", html: "该池所在 Google Drive 空间紧张，建议清理不再需要的旧产物或提醒池主清理。"});
+    banners.push({kind: "warn", html: esc(t("disk.drive_sh_space_banner"))});
   }
   if (ds.truncated) {
-    banners.push({kind: "note", html: "目录明细达到单次上报体积上限，已省略部分小项。"});
+    banners.push({kind: "note", html: esc(t("disk.drive_sh_trunc_banner"))});
   }
   const subParts = [
-    owner ? `池主 ${esc(owner)}` : "",
-    syncedAt ? `同步于 ${esc(tsNear(syncedAt))}` : "尚未同步目录分布",
+    owner ? esc(t("disk.drive_sh_owner_sub", {owner})) : "",
+    syncedAt ? esc(t("disk.drive_synced_at", {at: tsNear(syncedAt)})) : esc(t("disk.drive_sh_not_synced")),
   ].filter(Boolean).join(" · ");
 
   return `<section class="card drive-shared-card" data-drive-pool="${esc(pid)}" data-drive-zone="shared">
-    <div class="chd wrap"><b>${esc(label)}</b>${spaceBadge}<span class="sm mut">${subParts}</span><span class="sp"></span><a class="btn mini-btn" href="#/colab/shared">查看池 →</a></div>
+    <div class="chd wrap"><b>${esc(label)}</b>${spaceBadge}<span class="sm mut">${subParts}</span><span class="sp"></span><a class="btn mini-btn" href="#/colab/shared">${esc(t("disk.drive_sh_view_pool"))}</a></div>
     ${banners.map(b => `<div class="storage-banner sb-${esc(b.kind)} sm">${b.html}</div>`).join("")}
-    <div class="scroll"><table class="dku storage-bktbl drive-tbl"><tr><th>目录</th><th>占用</th><th class="r">文件数</th></tr>${rows.join("")}</table></div>
+    <div class="scroll"><table class="dku storage-bktbl drive-tbl"><tr><th>${esc(t("disk.tm_root_dir"))}</th><th>${esc(t("disk.col_used"))}</th><th class="r">${esc(t("disk.col_files"))}</th></tr>${rows.join("")}</table></div>
   </section>`;
 }
 
@@ -2490,14 +2527,14 @@ function driveSharedCard(pool) {
 function driveTab(_targetPoolId = "") {
   const {mine, sharedByOthers} = driveStoragePools();
   if (!mine.length && !sharedByOthers.length) {
-    return `<div class="card empty">当前没有关联的 Colab 池，暂无法查看 Google Drive 空间。前往 <a href="#/colab">Colab 池</a> 接入个人池或加入共享池后即可查看。</div>`;
+    return `<div class="card empty">${t("disk.drive_tab_empty")}</div>`;
   }
   let html = "";
   if (mine.length) {
     html += mine.map(p => driveOwnerCard(p)).join("");
   }
   if (sharedByOthers.length) {
-    const hd = `<div class="drive-sec-hd"><h2 class="sm">共享给我的池目录</h2><span class="sm mut">按池独立统计，仅展示本人项目与池内公共目录</span></div>`;
+    const hd = `<div class="drive-sec-hd"><h2 class="sm">${esc(t("disk.drive_sh_sec_title"))}</h2><span class="sm mut">${esc(t("disk.drive_sh_sec_sub"))}</span></div>`;
     html += `<div class="drive-shared-zone" data-drive-shared-zone="1">${hd}${sharedByOthers.map(p => driveSharedCard(p)).join("")}</div>`;
   }
   return html;
@@ -2511,7 +2548,7 @@ function colabPoolDriveStrip(pool) {
   let body = "";
   if (pool?.is_owner) {
     if (!ds) {
-      body = `<span class="badge b-mute tag-sm">未同步</span><span class="sm mut">尚未同步 Google Drive 空间</span>`;
+      body = `<span class="badge b-mute tag-sm">${esc(t("disk.drive_strip_unsynced"))}</span><span class="sm mut">${esc(t("disk.drive_strip_unsynced_desc"))}</span>`;
     } else {
       const totalB = ds.total_bytes != null && ds.total_bytes > 0 ? Number(ds.total_bytes) : 0;
       const usedB = ds.used_bytes != null ? Math.max(0, Number(ds.used_bytes)) : null;
@@ -2519,26 +2556,26 @@ function colabPoolDriveStrip(pool) {
       const usedPct = totalB > 0 && usedB != null ? Math.min(100, Math.round(100 * usedB / totalB)) : null;
       const high = !!ds.space_low || (usedPct != null && usedPct >= 85);
       const pctBadge = usedPct != null
-        ? `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"} tag-sm">已用 ${usedPct}%</span>`
+        ? `<span class="badge ${usedPct >= 95 ? "b-bad" : high ? "b-warn" : "b-mute"} tag-sm">${esc(t("disk.drive_strip_pct", {pct: usedPct}))}</span>`
         : "";
       const quotaTxt = totalB > 0 && usedB != null
         ? `<span class="sm num"><b>${driveFmtGb(usedB / GIB)}</b> / ${driveFmtGb(totalB / GIB)} GiB</span>`
-        : usedB != null ? `<span class="sm num">已用 <b>${driveFmtBytes(usedB)}</b></span>` : `<span class="sm mut">已同步目录分布</span>`;
-      const trashTxt = trashB > 0 ? `<span class="sm mut num">回收站 ${driveFmtBytes(trashB)}</span>` : "";
+        : usedB != null ? `<span class="sm num">${t("disk.drive_strip_used", {size: driveFmtBytes(usedB)})}</span>` : `<span class="sm mut">${esc(t("disk.drive_strip_synced_dist"))}</span>`;
+      const trashTxt = trashB > 0 ? `<span class="sm mut num">${esc(t("disk.drive_strip_trash", {size: driveFmtBytes(trashB)}))}</span>` : "";
       body = `${pctBadge}${quotaTxt}${trashTxt}`;
     }
   } else {
     const projects = Array.isArray(ds?.projects) ? ds.projects : [];
     const projSum = projects.reduce((a, x) => a + Math.max(0, Number(x?.bytes) || 0), 0);
-    const spaceBadge = ds?.space_low ? `<span class="badge b-warn tag-sm">空间紧张</span>` : "";
+    const spaceBadge = ds?.space_low ? `<span class="badge b-warn tag-sm">${esc(t("disk.drive_space_low"))}</span>` : "";
     const mineTxt = projects.length
-      ? `<span class="sm num">我的目录 <b>${driveFmtBytes(projSum)}</b>（${projects.length} 项）</span>`
-      : `<span class="sm mut">本人与公共目录明细见共享盘</span>`;
+      ? `<span class="sm num">${t("disk.drive_strip_my_dirs", {size: driveFmtBytes(projSum), count: projects.length})}</span>`
+      : `<span class="sm mut">${esc(t("disk.drive_strip_see_shared"))}</span>`;
     body = `${spaceBadge}${mineTxt}`;
   }
   return `<div class="colab-drive-strip" data-colab-drive-strip="${esc(pid)}">
     <span class="colab-drive-strip-l"><b class="sm">Google Drive</b>${body}</span>
-    <a class="colab-drive-strip-lnk sm nw" href="${href}">去存储页看明细 →</a>
+    <a class="colab-drive-strip-lnk sm nw" href="${href}">${esc(t("disk.drive_strip_open"))}</a>
   </div>`;
 }
 
@@ -2552,19 +2589,19 @@ function diskByPersonCard(K, me, opts = {}) {
     const isSelf = !!((K.person && r.name === K.person) || (me && !me.public && r.name === me.name));
     const col = isSelf ? (knownPersonColor(r.name) || "var(--accent)") : poolMemColor(r.name, idx);
     const pct = totB > 0 ? `${Math.round(100 * r.b / totB)}%` : "—";
-    const meBadge = isSelf ? ` <span class="badge b-ok pm-me">你</span>` : "";
+    const meBadge = isSelf ? ` <span class="badge b-ok pm-me">${esc(t("disk.bp_you"))}</span>` : "";
     return `<tr${isSelf ? ' class="dk-bp-self"' : ""}><td><i class="dot" style="background:${esc(col)}"></i> <b>${esc(r.name)}</b>${meBadge}</td>`
       + `<td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * r.b / maxB, bg: col}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dk">${GB(r.b)} GiB</span></div></td>`
       + `<td class="r sm num mut">${pct}</td></tr>`;
   }).join("");
   if (opts.embedded) {
     return `<div class="stg-bp-box" data-disk-by-person="1">
-      <div class="stg-bp-hd sm"><b>按人占用</b><span class="mut">同盘成员总额（只读）</span></div>
-      <div class="scroll"><table class="dku storage-bktbl dk-by-person"><tr><th>成员</th><th>占用总额</th><th class="r">占全盘</th></tr>${rows}</table></div>
+      <div class="stg-bp-hd sm"><b>${esc(t("disk.bp_title"))}</b><span class="mut">${esc(t("disk.bp_sub_embed"))}</span></div>
+      <div class="scroll"><table class="dku storage-bktbl dk-by-person"><tr><th>${esc(t("disk.bp_col_member"))}</th><th>${esc(t("disk.bp_col_total"))}</th><th class="r">${esc(t("disk.bp_col_share"))}</th></tr>${rows}</table></div>
     </div>`;
   }
-  return `<div class="card" data-disk-by-person="1"><div class="chd wrap"><b>按人占用</b><span class="sm mut">同盘成员占用总额（只读 · 单位 GiB，不含他人目录明细）</span></div>`
-    + `<div class="scroll"><table class="dku storage-bktbl dk-by-person"><tr><th>成员</th><th>占用总额</th><th class="r">占全盘</th></tr>${rows}</table></div></div>`;
+  return `<div class="card" data-disk-by-person="1"><div class="chd wrap"><b>${esc(t("disk.bp_title"))}</b><span class="sm mut">${esc(t("disk.bp_sub_card"))}</span></div>`
+    + `<div class="scroll"><table class="dku storage-bktbl dk-by-person"><tr><th>${esc(t("disk.bp_col_member"))}</th><th>${esc(t("disk.bp_col_total"))}</th><th class="r">${esc(t("disk.bp_col_share"))}</th></tr>${rows}</table></div></div>`;
 }
 
 function diskExtMountsHtml(dom) {
@@ -2575,7 +2612,7 @@ function diskExtMountsHtml(dom) {
     const total = Number(m.total);
     const free = Number.isFinite(Number(m.free)) ? Math.max(0, Number(m.free)) : Math.max(0, total - Math.max(0, Number(m.used) || 0));
     const used = Number.isFinite(Number(m.used)) ? Math.max(0, Number(m.used)) : Math.max(0, total - free);
-    return `<span class="stg-ext-item num"><span class="mut">外挂盘</span> <code>${esc(m.path)}</code><span class="mut">：已用</span> <b>${esc(driveFmtBytes(used))}</b> <span class="mut">/ ${esc(driveFmtBytes(total))} · 剩 ${esc(driveFmtBytes(free))}</span></span>`;
+    return `<span class="stg-ext-item num"><span class="mut">${esc(t("common.external_drive"))}</span> <code>${esc(m.path)}</code><span class="mut">${esc(t("disk.ext_mount_used"))}</span> <b>${esc(driveFmtBytes(used))}</b> <span class="mut">${esc(t("disk.ext_mount_free", {total: driveFmtBytes(total), free: driveFmtBytes(free)}))}</span></span>`;
   }).join("")}</div>`;
 }
 function diskOverviewStripOpts(K, dom) {
@@ -2588,34 +2625,34 @@ function diskOverviewStripOpts(K, dom) {
       strip: true,
       title: diskDomainLabel(dom),
       help: helpTip("disk_overview"),
-      stripMainHtml: `<span class="stg-ov-used num"><b>${GB(usedB)}</b> <span class="mut">/ ${GB(effDf.total)} GiB</span></span><span class="sm mut num">剩 ${GB(effDf.free)} GiB</span>`,
-      stripStatsHtml: `<span class="mut">独立主机工作盘</span><span>待扫 <b>${dom.pending || 0}</b></span>${dom.at ? `<span class="mut">同步于 ${esc(ago(dom.at))}</span>` : ""}`,
-      barHtml: storageBar([seg(effDf.total > 0 ? 100 * usedB / effDf.total : 0, "var(--accent)", `已用 ${driveFmtBytes(usedB)}`, "")], {cls: "bar stg-ov-bar"}),
+      stripMainHtml: `<span class="stg-ov-used num"><b>${GB(usedB)}</b> <span class="mut">/ ${GB(effDf.total)} GiB</span></span><span class="sm mut num">${esc(t("disk.ov_free_eta", {free: GB(effDf.free), eta: ""}))}</span>`,
+      stripStatsHtml: `<span class="mut">${esc(t("disk.ov_local_sub"))}</span><span>${t("disk.ov_local_pending", {count: dom.pending || 0})}</span>${dom.at ? `<span class="mut">${esc(t("disk.drive_synced_at", {at: ago(dom.at)}))}</span>` : ""}`,
+      barHtml: storageBar([seg(effDf.total > 0 ? 100 * usedB / effDf.total : 0, "var(--accent)", t("disk.ov_used_seg", {size: driveFmtBytes(usedB)}), "")], {cls: "bar stg-ov-bar"}),
       banners: extHtml ? [{kind: "ext", html: extHtml}] : [],
     };
   }
   const df = K.df, eta = K.eta ?? K.eta7;
   const lowSpace = df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days);
   const al = [...(K.alerts || []), ...(K.error ? [{msg: K.error}] : [])];
-  const syncMeta = [K.scanner || "", K.at ? `${ago(K.at)}同步` : ""].filter(Boolean).join(" · ");
+  const syncMeta = [K.scanner || "", K.at ? t("disk.ov_sync_ago", {ago: ago(K.at)}) : ""].filter(Boolean).join(" · ");
   const scanTip = diskProg(K);
   const scanNote = K.pending || K.yield
-    ? esc(`${K.pending ? `正在扫描目录（剩 ${K.pending} / ${K.units}）${K.now ? `：${K.now.slice((K.root || "").length + 1)}` : ""}` : ""}${K.pending && K.yield ? " · " : ""}${K.yield ? `此刻${K.yield}，暂缓新扫描` : ""}`)
+    ? esc(`${K.pending ? t("disk.ov_scanning", {pending: K.pending, units: K.units, now: K.now ? t("disk.ov_scanning_now", {dir: K.now.slice((K.root || "").length + 1)}) : ""}) : ""}${K.pending && K.yield ? " · " : ""}${K.yield ? t("disk.ov_yield", {reason: K.yield}) : ""}`)
     : "";
   const banners = [
     ...(extHtml ? [{kind: "ext", html: extHtml}] : []),
     ...(al.length ? [{kind: "alerts", html: al.map(a => `<div class="stg-ov-al">⚠ ${esc(a.msg)}</div>`).join("")}] : []),
   ];
-  const mainHtml = `<span class="stg-ov-used num">已用 <b${lowSpace ? ' style="color:var(--bad)"' : ""}>${GB(df.used)}</b> <span class="mut">/ ${GB(df.total)} GiB</span></span>
-    <span class="sm num${lowSpace ? " stg-bad" : " mut"}">剩 ${GB(df.free)} GiB${eta != null ? ` · 约 ${eta} 天满` : ""}</span>`;
+  const mainHtml = `<span class="stg-ov-used num">${esc(t("disk.ov_used_lbl"))} <b${lowSpace ? ' style="color:var(--bad)"' : ""}>${GB(df.used)}</b> <span class="mut">/ ${GB(df.total)} GiB</span></span>
+    <span class="sm num${lowSpace ? " stg-bad" : " mut"}">${esc(t("disk.ov_free_eta", {free: GB(df.free), eta: eta != null ? t("disk.ov_eta_days", {days: eta}) : ""}))}</span>`;
   const isUser = !!(LIVE && ME && !ME.admin);
   if (isUser) {
     const {me, pub} = diskSelfOwners(K);
-    const meVal = me ? (me.t0 == null ? "待扫描" : `${GB(me.b)} GiB`) : "名下暂无目录";
-    const meSub = me && me.t0 != null && me.limit ? ` · 提醒线 ${me.limit} GiB` : "";
+    const meVal = me ? (me.t0 == null ? t("disk.pending_scan") : `${GB(me.b)} GiB`) : t("disk.ov_me_no_dirs");
+    const meSub = me && me.t0 != null && me.limit ? t("disk.ov_me_limit", {limit: me.limit}) : "";
     const burst = !!(me && burstOf(me.name, K));
-    const statsHtml = `<span${me?.over ? ' class="stg-bad"' : ""}>本人 <b>${esc(meVal)}</b>${meSub ? `<span class="mut">${esc(meSub)}</span>` : ""}</span>`
-      + (me && me.t0 != null ? `<span${burst ? ' class="stg-bad"' : ""}>24h <b>${dGB(me.d24)}G</b></span><span>90天未改 <b>${GB(me.cold)}G</b></span>` : "")
+    const statsHtml = `<span${me?.over ? ' class="stg-bad"' : ""}>${esc(t("disk.ov_me_label"))} <b>${esc(meVal)}</b>${meSub ? `<span class="mut">${esc(meSub)}</span>` : ""}</span>`
+      + (me && me.t0 != null ? `<span${burst ? ' class="stg-bad"' : ""}>${esc(t("disk.sort_d24"))} <b>${dGB(me.d24)}G</b></span><span>${esc(t("disk.ws_mode_cold"))} <b>${GB(me.cold)}G</b></span>` : "")
       + (syncMeta ? `<span class="mut stg-ov-sync" ${tip(`${K.root || ""}\n${scanTip}`)}>${esc(syncMeta)}</span>` : "");
     return {
       strip: true,
@@ -2628,7 +2665,7 @@ function diskOverviewStripOpts(K, dom) {
     };
   }
   const hasBurst = (K.alerts || []).some(a => a.key.startsWith("burst:"));
-  const statsHtml = `<span${hasBurst ? ' class="stg-bad"' : ""}>24h <b>${dGB(K.d24)}G</b></span><span>7天 <b>${dGB(K.d7)}G</b></span><span>90天未改 <b>${GB(K.cold)}G</b></span>`
+  const statsHtml = `<span${hasBurst ? ' class="stg-bad"' : ""}>${esc(t("disk.sort_d24"))} <b>${dGB(K.d24)}G</b></span><span>${esc(t("disk.sort_d7"))} <b>${dGB(K.d7)}G</b></span><span>${esc(t("disk.ws_mode_cold"))} <b>${GB(K.cold)}G</b></span>`
     + (syncMeta ? `<span class="mut stg-ov-sync" ${tip(`${K.root || ""}\n${scanTip}`)}>${esc(syncMeta)}</span>` : "");
   return {
     strip: true,
@@ -2645,23 +2682,23 @@ let DK_SORT = {col: "b", dir: -1};
 function diskTab() {
   const domId = diskActiveDomainId(D.disk);
   const dom = diskActiveDomain(D.disk);
-  if (!D.disk) return `<div class="card empty">还没有存储数据：${LIVE && ME && !ME.admin ? "等待管理员在自用主机启用统计。" : "在自用主机拉起新版 worker 后自动开始统计。"}</div>`;
+  if (!D.disk) return `<div class="card empty">${esc(LIVE && ME && !ME.admin ? t("disk.ov_empty_member") : t("disk.ov_empty_admin"))}</div>`;
   if (LIVE) ensureDiskDetail(domId);
   const K = diskDetailData(domId);
   const domSwitch = diskDomainSwitcherHtml(D.disk);
   if (dom && dom.kind === "local") {
     const ovOpts = diskOverviewStripOpts(null, dom);
-    const ovHtml = ovOpts ? storageOverviewCard(ovOpts) : `<div class="card empty">尚未收到该独立主机的工作盘上报。</div>`;
+    const ovHtml = ovOpts ? storageOverviewCard(ovOpts) : `<div class="card empty">${esc(t("disk.ov_local_empty"))}</div>`;
     return domSwitch + ovHtml + diskPublicSection(null, domId) + diskWorkspaceSection(null, domId);
   }
   if (!K) {
     const detRec = STG_DET_CACHE.get(domId);
     const waitHtml = detRec?.err
-      ? `<div class="card rn-err">存储域 ${esc(diskDomainLabel(dom || domId))} 加载失败：${esc(detRec.err)} <button type="button" class="lnk" data-stg-retry="detail" data-dom="${esc(domId)}">重试</button></div>`
-      : `<div class="card empty">正在加载存储域 ${esc(diskDomainLabel(dom || domId))}…</div>`;
+      ? `<div class="card rn-err">${esc(t("disk.ov_dom_err", {name: diskDomainLabel(dom || domId), err: detRec.err}))} <button type="button" class="lnk" data-stg-retry="detail" data-dom="${esc(domId)}">${esc(t("common.retry"))}</button></div>`
+      : `<div class="card empty">${esc(t("disk.ov_dom_loading", {name: diskDomainLabel(dom || domId)}))}</div>`;
     return domSwitch + waitHtml + diskPublicSection(null, domId) + diskWorkspaceSection(null, domId);
   }
-  if (!K.df) return domSwitch + `<div class="card rn-err">${esc(K.error || "存储数据读不了")}</div>`;
+  if (!K.df) return domSwitch + `<div class="card rn-err">${esc(K.error || t("disk.ov_read_err"))}</div>`;
   return domSwitch + storageOverviewCard(diskOverviewStripOpts(K, dom)) + diskPublicSection(K, domId) + diskWorkspaceSection(K, domId);
 }
 // 人员卡上的一行
@@ -2669,10 +2706,10 @@ function personDiskLine(n) {
   const K = diskDetailData();
   const o = diskOf(n, K);
   if (!o || (o.t0 == null && !(o.pending > 0))) return "";
-  const total = o.t0 == null ? "待扫描" : `${GB(o.b)} GiB`;
-  const title = `共享盘：${(o.dirs || []).map(diskDirName).join("、")}${o.pending ? `\n还有 ${o.pending} 个目录没扫` : ""}`;
-  const alert = o.over ? '<span style="color:var(--bad)">超线</span>' : heatTag(diskHeat(o, burstOf(n, K), K));
-  return `<div class="sm mut people-disk" ${tip(title)}>${alert ? alert + " · " : ""}共享盘 ${total}</div>`;
+  const total = o.t0 == null ? t("disk.pending_scan") : `${GB(o.b)} GiB`;
+  const title = t("disk.person_disk_tip", {dirs: (o.dirs || []).map(diskDirName).join(t("disk.list_sep")), pending: o.pending ? t("disk.person_disk_pend", {count: o.pending}) : ""});
+  const alert = o.over ? `<span style="color:var(--bad)">${esc(t("disk.over_limit_badge"))}</span>` : heatTag(diskHeat(o, burstOf(n, K), K));
+  return `<div class="sm mut people-disk" ${tip(title)}>${alert ? alert + " · " : ""}${esc(t("disk.person_disk_line", {total}))}</div>`;
 }
 // 独立存储明细抽屉（#/disk-drw/<domain>/<id>[/<nodeId>]）：单一职责只展存储，绝不发起 /fleet/person/ 请求或混入服务器算力历史
 function diskDrawer(d) {
@@ -2688,8 +2725,8 @@ function diskDrawer(d) {
   const owner = diskOf(name, K);
   const inFleet = isAdm && !!(fops(false)?.people?.[name] || (owner?.person && (D.fleet?.holders || []).some(h => h.holder === name)));
   const foot = inFleet
-    ? `<footer class="dft"><div class="rn"><a class="btn mini-btn" href="${esc(DH.person(name))}" data-drw="${esc(DH.person(name))}">去人员页看算力用量 →</a><button type="button" class="btn" data-dclose>关闭</button></div></footer>`
-    : `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>关闭</button></div></footer>`;
+    ? `<footer class="dft"><div class="rn"><a class="btn mini-btn" href="${esc(DH.person(name))}" data-drw="${esc(DH.person(name))}">${esc(t("disk.drw_to_people"))}</a><button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`
+    : `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>${esc(t("common.close"))}</button></div></footer>`;
 
   // 若指定了特定树节点（如叶子项目/资源节点），优先渲染或按需拉取服务端节点存储明细，不静默回退所属人员全部目录
   if (nodeId) {
@@ -2701,75 +2738,75 @@ function diskDrawer(d) {
       const isMemColor = node.kind === "person" || !!node.owner || (domObj?.kind === "local" && !!name && !["projects", "公共", "公共资源", "系统与未归属"].includes(name) && !["public", "misc", "projects", "category", "resource"].includes(node.kind || ""));
       const avCol = isExt ? "var(--muted)" : diskOwnerColor(node.owner || (node.kind === "person" ? node.name : (owner?.name || name)), isMemColor);
       const szSub = isExt
-        ? (isPubExt ? "外挂盘（不占本盘）" : (node.partial ? "外挂盘 · 扫描中" : "外挂盘（不计入本盘）"))
-        : (hasExt ? "热盘占用" : "");
+        ? (isPubExt ? t("disk.drw_ext_pub") : (node.partial ? t("disk.drw_ext_part") : t("disk.drw_ext_other")))
+        : (hasExt ? t("disk.drw_hot_used") : "");
       const extKpi = hasExt
-        ? `<div class="kpi"><div class="k">外挂盘</div><div class="v">${Number(node.ext_b) > 0 ? esc(driveFmtBytes(node.ext_b)) : "—"}</div><div class="s">${node.ext_partial ? "扫描中 · 不计入本盘" : "单独计量 · 不计入本盘"}</div></div>`
+        ? `<div class="kpi"><div class="k">${esc(t("common.external_drive"))}</div><div class="v">${Number(node.ext_b) > 0 ? esc(driveFmtBytes(node.ext_b)) : "—"}</div><div class="s">${esc(node.ext_partial ? t("disk.drw_ext_part_sub") : t("disk.drw_ext_done_sub"))}</div></div>`
         : "";
       const kpis = `<div class="kpis stg-drw-kpis">
-        <div class="kpi"><div class="k">占用</div><div class="v">${node.b == null ? "待扫描" : esc(driveFmtBytes(node.b))}</div>${szSub ? `<div class="s">${esc(szSub)}</div>` : ""}</div>
+        <div class="kpi"><div class="k">${esc(t("disk.col_used"))}</div><div class="v">${node.b == null ? esc(t("disk.pending_scan")) : esc(driveFmtBytes(node.b))}</div>${szSub ? `<div class="s">${esc(szSub)}</div>` : ""}</div>
         ${extKpi}
-        <div class="kpi"><div class="k">24 小时</div><div class="v">${!isExt && node.d24 != null ? esc(dGB(node.d24) + " GiB") : "—"}</div></div>
-        <div class="kpi"><div class="k">7 天</div><div class="v">${!isExt && node.d7 != null ? esc(dGB(node.d7) + " GiB") : "—"}</div></div>
-        <div class="kpi"><div class="k">90 天未改</div><div class="v">${node.cold != null ? esc(driveFmtBytes(node.cold)) : "—"}</div></div>
+        <div class="kpi"><div class="k">${esc(t("common.col_24h"))}</div><div class="v">${!isExt && node.d24 != null ? esc(dGB(node.d24) + " GiB") : "—"}</div></div>
+        <div class="kpi"><div class="k">${esc(t("disk.wide_col_d7"))}</div><div class="v">${!isExt && node.d7 != null ? esc(dGB(node.d7) + " GiB") : "—"}</div></div>
+        <div class="kpi"><div class="k">${esc(t("common.col_cold_90d"))}</div><div class="v">${node.cold != null ? esc(driveFmtBytes(node.cold)) : "—"}</div></div>
       </div>`;
       const metaRows = [
-        ["类型", node.kind || "目录"],
-        ...(isExt ? [["本盘占比", "—"], ["外挂盘", isPubExt ? "不占本盘" : (node.partial ? "扫描中" : "已扫完")]] : []),
-        ["文件数", node.n != null ? node.n.toLocaleString() : "—"],
-        ["最近修改", node.m ? ago(node.m) : "—"],
-        ["统计于", node.t ? ago(node.t) : "—"],
-        ["覆盖度", node.coverage || "—"],
+        [t("disk.drw_meta_kind"), node.kind || t("disk.dir_tag")],
+        ...(isExt ? [[t("disk.drw_meta_share"), "—"], [t("common.external_drive"), isPubExt ? t("disk.drw_ext_not_on_disk") : (node.partial ? t("disk.scanning") : t("disk.drw_ext_done"))]] : []),
+        [t("disk.col_files"), node.n != null ? node.n.toLocaleString() : "—"],
+        [t("disk.col_modified"), node.m ? ago(node.m) : "—"],
+        [t("common.col_scanned_at"), node.t ? ago(node.t) : "—"],
+        [t("disk.drw_meta_cov"), node.coverage || "—"],
       ];
       const badge = isExt ? ` ${diskExtBadge(diskNodeExtTip(node, isPubExt))}` : "";
-      return dHead(`<span class="fav" style="background:${avCol};color:var(--on-acc,#fff)">${icon("db")}</span>`, `${esc(node.name || name)}${badge}`, esc(sub))
-        + `<div class="db">${dSec("占用摘要", kpis + kvHtml(metaRows))}</div>${foot}`;
+      return dHead(`<span class="fav" style="background:${avCol};color:var(--on-acc,#fff)">${icon("db")}</span>`, `${esc(diskNodeLabel(node.name || name, node.kind))}${badge}`, esc(sub))
+        + `<div class="db">${dSec(t("disk.drw_summary"), kpis + kvHtml(metaRows))}</div>${foot}`;
     }
     if (LIVE && D.disk) {
       ensureDiskTree(domId, nodeId, 1);
       const rec = diskTreeCacheGet(domId, nodeId, 1);
       const nodeBody = rec?.err
-        ? `<div class="rn-err sm">节点明细加载失败：${esc(rec.err)} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(domId)}" data-nid="${esc(nodeId)}">重试</button></div>`
-        : `<div class="empty">节点明细加载中…</div>`;
-      return dHead(`<span class="fav" style="background:${DKC(owner?.name || name)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name || "存储明细"), esc(sub))
-        + `<div class="db">${dSec("占用摘要", nodeBody)}</div>${foot}`;
+        ? `<div class="rn-err sm">${esc(t("disk.drw_node_err", {err: rec.err}))} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(domId)}" data-nid="${esc(nodeId)}">${esc(t("common.retry"))}</button></div>`
+        : `<div class="empty">${esc(t("disk.drw_node_loading"))}</div>`;
+      return dHead(`<span class="fav" style="background:${DKC(owner?.name || name)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name || t("disk.drw_default_title")), esc(sub))
+        + `<div class="db">${dSec(t("disk.drw_summary"), nodeBody)}</div>${foot}`;
     }
-    return dHead(`<span class="fav" style="background:${DKC(owner?.name || name)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name || "存储明细"), esc(sub))
-      + `<div class="db"><div class="empty">未找到该目录节点的存储明细。</div></div>${foot}`;
+    return dHead(`<span class="fav" style="background:${DKC(owner?.name || name)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name || t("disk.drw_default_title")), esc(sub))
+      + `<div class="db"><div class="empty">${esc(t("disk.drw_node_not_found"))}</div></div>${foot}`;
   }
   if (domObj?.kind === "local") {
-    return dHead(`<span class="fav" style="background:${diskOwnerColor(name, true)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name ? `${name} 的存储` : "存储明细"), esc(sub))
-      + `<div class="db"><div class="empty">独立主机工作盘不按共享盘目录配置归属与提醒线，请在存储页展开树表查看明细。</div></div>${foot}`;
+    return dHead(`<span class="fav" style="background:${diskOwnerColor(name, true)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name ? t("disk.drw_named_title", {name}) : t("disk.drw_default_title")), esc(sub))
+      + `<div class="db"><div class="empty">${esc(t("disk.drw_local_note"))}</div></div>${foot}`;
   }
   if (!K?.df) {
-    return dHead(`<span class="fav">${icon("db")}</span>`, esc(name || "存储明细"), esc(sub)) + `<div class="db"><div class="empty">还没有存储数据。</div></div>`;
+    return dHead(`<span class="fav">${icon("db")}</span>`, esc(name || t("disk.drw_default_title")), esc(sub)) + `<div class="db"><div class="empty">${esc(t("disk.drw_no_data"))}</div></div>`;
   }
   const canEdit = isAdm && !(LIVE && ME && !ME.admin);
   const kpis = owner ? `<div class="kpis stg-drw-kpis">
-    <div class="kpi"><div class="k">占用</div><div class="v">${owner.t0 == null ? "待扫描" : esc(driveFmtBytes(owner.b))}</div><div class="s">${owner.t0 != null && K?.df?.total ? `占全盘 ${Math.round(100 * owner.b / K.df.total)}%` : (owner.pending ? `${owner.pending} 个目录待扫描` : "")}</div></div>
-    <div class="kpi"><div class="k">24 小时</div><div class="v">${owner.t0 == null ? "—" : esc(dGB(owner.d24) + " GiB")}</div></div>
-    <div class="kpi"><div class="k">7 天</div><div class="v">${owner.t0 == null ? "—" : esc(dGB(owner.d7) + " GiB")}</div></div>
-    <div class="kpi"><div class="k">90 天未改</div><div class="v">${owner.t0 == null ? "—" : esc(driveFmtBytes(owner.cold))}</div><div class="s">${owner.t0 != null && owner.n != null ? `${owner.n.toLocaleString()} 个文件` : ""}</div></div>
+    <div class="kpi"><div class="k">${esc(t("disk.col_used"))}</div><div class="v">${owner.t0 == null ? esc(t("disk.pending_scan")) : esc(driveFmtBytes(owner.b))}</div><div class="s">${esc(owner.t0 != null && K?.df?.total ? t("disk.drw_share_pct", {pct: Math.round(100 * owner.b / K.df.total)}) : (owner.pending ? t("disk.drw_pending_dirs", {count: owner.pending}) : ""))}</div></div>
+    <div class="kpi"><div class="k">${esc(t("common.col_24h"))}</div><div class="v">${owner.t0 == null ? "—" : esc(dGB(owner.d24) + " GiB")}</div></div>
+    <div class="kpi"><div class="k">${esc(t("disk.wide_col_d7"))}</div><div class="v">${owner.t0 == null ? "—" : esc(dGB(owner.d7) + " GiB")}</div></div>
+    <div class="kpi"><div class="k">${esc(t("common.col_cold_90d"))}</div><div class="v">${owner.t0 == null ? "—" : esc(driveFmtBytes(owner.cold))}</div><div class="s">${owner.t0 != null && owner.n != null ? esc(t("disk.drive_files_n", {count: owner.n.toLocaleString()})) : ""}</div></div>
   </div>` : "";
-  const title = name ? `${name} 的存储` : "存储明细";
+  const title = name ? t("disk.drw_named_title", {name}) : t("disk.drw_default_title");
   const av = `<span class="fav" style="background:${DKC(name)};color:#fff">${icon("db")}</span>`;
   return dHead(av, esc(title), esc(sub))
-    + `<div class="db">${kpis ? dSec("占用摘要", kpis) : ""}${dSec("目录明细", diskOwner(name, canEdit, {domain: domId}), owner ? `<span class="sm mut">${esc((owner.dirs || []).map(diskDirName).join("、"))}</span>` : "", "stg-dirs")}</div>${foot}`;
+    + `<div class="db">${kpis ? dSec(t("disk.drw_summary"), kpis) : ""}${dSec(t("disk.drw_dirs_title"), diskOwner(name, canEdit, {domain: domId}), owner ? `<span class="sm mut">${esc((owner.dirs || []).map(diskDirName).join(t("disk.list_sep")))}</span>` : "", "stg-dirs")}</div>${foot}`;
 }
 // 存储明细抽屉内的目录与归属管理（默认只读展示各目录名与占用，右上角「管理归属与提醒线」展开下拉与提醒线输入）
 function diskOwner(n, manage = true, opts = {}) {
   const domId = opts.domain || diskActiveDomainId(D.disk);
   if (LIVE && D.disk) ensureDiskDetail(domId);
   const K = diskDetailData(domId), o = diskOf(n, K), edit = manage && canOps(), compactSummary = !!opts.compactSummary;
-  if (!K?.df) return `<div class="empty">还没有存储数据。</div>`;
+  if (!K?.df) return `<div class="empty">${esc(t("disk.drw_no_data"))}</div>`;
   const managing = edit && !!FDK.manage;
   const manageBtn = edit
-    ? `<button type="button" class="btn mini-btn" data-dkmanage="1" aria-expanded="${managing}">${managing ? "收起管理" : "管理归属与提醒线"}</button>`
+    ? `<button type="button" class="btn mini-btn" data-dkmanage="1" aria-expanded="${managing}">${esc(managing ? t("disk.own_manage_hide") : t("disk.own_manage_open"))}</button>`
     : "";
-  const lim = managing ? `<div class="row" style="gap:6px;margin-top:8px"><span class="sm mut">提醒线</span><input id="dklim" class="fld-in" style="width:80px" value="${esc(FDK.limit ?? o?.limit ?? "")}" placeholder="不设" inputmode="decimal" autocomplete="off">
-      <span class="sm mut">GiB</span>${fopBtn("dklim", "保存")}<span class="sm mut">超过只在页面上标红、记事件，不弹通知</span></div>` : "";
+  const lim = managing ? `<div class="row" style="gap:6px;margin-top:8px"><span class="sm mut">${esc(t("disk.own_limit_label"))}</span><input id="dklim" class="fld-in" style="width:80px" value="${esc(FDK.limit ?? o?.limit ?? "")}" placeholder="${esc(t("disk.own_limit_ph"))}" inputmode="decimal" autocomplete="off">
+      <span class="sm mut">GiB</span>${fopBtn("dklim", t("common.save"))}<span class="sm mut">${esc(t("disk.own_limit_note"))}</span></div>` : "";
   if (!o) {
-    return `${edit ? `<div class="row wrap" style="margin-bottom:6px"><span class="sm mut">${o?.limit ? `提醒线 ${o.limit} GiB` : ""}</span><span class="sp"></span>${manageBtn}</div>` : ""}<div class="empty">存储中暂无归到 ${esc(n)} 的目录。</div>${lim}${fErr()}`;
+    return `${edit ? `<div class="row wrap" style="margin-bottom:6px"><span class="sm mut">${o?.limit ? esc(t("disk.own_limit_val", {limit: o.limit})) : ""}</span><span class="sp"></span>${manageBtn}</div>` : ""}<div class="empty">${esc(t("disk.own_empty", {name: n}))}</div>${lim}${fErr()}`;
   }
   const names = [...new Set([...(K.names || []), "公共"])];
   const pubSet = new Set((Array.isArray(K.public_dirs) ? K.public_dirs : []).map(x => String(x).toLowerCase()));
@@ -2777,16 +2814,16 @@ function diskOwner(n, manage = true, opts = {}) {
   const own = d => {
     if (!managing) return "";
     const cur = K.owners_set?.[d] || "";
-    const defLbl = isDefPub(d) ? "默认（公共）" : "按名字（缺省）";
+    const defLbl = isDefPub(d) ? t("disk.own_def_public") : t("disk.own_def_name");
     const opts = [{value: "", label: defLbl}];
     if (isDefPub(d) && !names.includes(d)) {
-      opts.push({value: d, label: `单独列出（${d}/）`});
+      opts.push({value: d, label: t("disk.own_solo_opt", {dir: d})});
     }
     if (cur && !names.includes(cur) && !(isDefPub(d) && cur === d)) {
       opts.push({value: cur, label: cur});
     }
     for (const m of names) {
-      opts.push({value: m, label: m});
+      opts.push({value: m, label: m === "公共" ? t("disk.own_public_name") : m});
     }
     const fmKey = "dkown:" + d;
     return filterMenu({
@@ -2796,7 +2833,7 @@ function diskOwner(n, manage = true, opts = {}) {
       allLabel: defLbl,
       options: opts,
       open: popIs("menu:fm:" + fmKey, ""),
-      ariaLabel: `${d}/ 归给谁`,
+      ariaLabel: t("disk.own_assign_aria", {dir: d}),
       cls: "fm-sm",
       attrs: `data-dkown="${esc(d)}"`,
     });
@@ -2814,26 +2851,36 @@ function diskOwner(n, manage = true, opts = {}) {
     return hit ? sum : null;
   };
   const units = hasUnits ? o.units.map(u => { const h = u.b == null ? null : diskHeat(u, false, K);
-    return `<tr${h ? ` class="heat-${h.lv}"` : ""}><td class="sm" ${tip([u.u, ...(u.top || []).map(([k, b]) => `${k}  ${GB(b)} GiB`)].join("\n"))}><code>${esc(u.u).replaceAll("/", "/<wbr>")}</code>${u.err ? ` <span style="color:var(--bad)" ${tip(u.err)}>出错</span>` : ""}${heatTag(h)}</td>
-      ${u.b == null ? `<td class="r mut">还没扫</td><td></td><td></td><td></td>` : `<td class="r">${GB(u.b)}</td><td class="r">${heatNum(h, dGB(u.d24))}</td><td class="r">${GB(u.cold)}</td><td class="r sm">${ago(u.m)}</td>`}
-      <td class="r sm mut" ${u.s != null ? tip(`扫了 ${u.s} 秒；下次 ${ts(u.due)}`) : ""}>${u.t ? ago(u.t) : "—"}</td></tr>`; }).join("") : "";
-  const pendNote = o.pending ? `<span class="mut">（还有 ${o.pending}${hasUnits ? ` / ${o.units.length}` : ""} 个目录没扫，数字只算扫过的）</span>` : "";
+    return `<tr${h ? ` class="heat-${h.lv}"` : ""}><td class="sm" ${tip([u.u, ...(u.top || []).map(([k, b]) => `${k}  ${GB(b)} GiB`)].join("\n"))}><code>${esc(u.u).replaceAll("/", "/<wbr>")}</code>${u.err ? ` <span style="color:var(--bad)" ${tip(u.err)}>${esc(t("disk.own_unit_err"))}</span>` : ""}${heatTag(h)}</td>
+      ${u.b == null ? `<td class="r mut" data-label="${esc(t("disk.col_used"))}">${esc(t("disk.own_unit_not_scanned"))}</td><td></td><td></td><td></td>` : `<td class="r" data-label="${esc(t("disk.col_used"))}">${GB(u.b)}</td><td class="r" data-label="${esc(t("common.col_24h"))}">${heatNum(h, dGB(u.d24))}</td><td class="r" data-label="${esc(t("common.col_cold_90d"))}">${GB(u.cold)}</td><td class="r sm" data-label="${esc(t("disk.col_modified"))}">${ago(u.m)}</td>`}
+      <td class="r sm mut" data-label="${esc(t("common.col_scanned_at"))}" ${u.s != null ? tip(t("disk.own_unit_tip", {s: u.s, due: ts(u.due)})) : ""}>${u.t ? ago(u.t) : "—"}</td></tr>`; }).join("") : "";
+  const pendNote = o.pending ? `<span class="mut">${esc(t("disk.own_pending_note", {pending: o.pending, total: hasUnits ? ` / ${o.units.length}` : ""}))}</span>` : "";
   const body = hasUnits
-    ? `<div class="scroll" style="margin-top:6px"><table class="dku"><tr><th>目录</th><th class="r">占用</th><th class="r">24 小时</th><th class="r">90 天没改</th><th class="r">最近修改</th><th class="r">统计于</th></tr>${units}</table></div>
-      <div class="sm mut" style="margin-top:4px">单位 GiB；悬停目录名看全名与最大子项</div>`
-    : `<div class="empty">${D.disk?.detail_omitted && LIVE ? (DISK_DET.err ? "目录明细取不到：" + esc(DISK_DET.err) : "目录明细加载中…") : "暂无目录明细。"}</div>`;
+    ? `<div class="scroll" style="margin-top:6px"><table class="dku"><tr><th>${esc(t("disk.tm_root_dir"))}</th><th class="r">${esc(t("disk.col_used"))}</th><th class="r">${esc(t("common.col_24h"))}</th><th class="r">${esc(t("common.col_cold_90d"))}</th><th class="r">${esc(t("disk.col_modified"))}</th><th class="r">${esc(t("common.col_scanned_at"))}</th></tr>${units}</table></div>
+      <div class="sm mut" style="margin-top:4px">${esc(t("disk.own_unit_foot"))}</div>`
+    : `<div class="empty">${esc(D.disk?.detail_omitted && LIVE ? (DISK_DET.err ? t("disk.own_det_err", {err: DISK_DET.err}) : t("disk.own_det_loading")) : t("disk.own_det_empty"))}</div>`;
   if (compactSummary) {
     const pendLine = pendNote ? `<div class="sm" style="margin-bottom:4px">${pendNote}</div>` : "";
     return `${pendLine}${body}`;
   }
-  const limTag = o.limit && !managing ? ` · 提醒线 ${o.limit} GiB` : "";
+  const limTag = o.limit && !managing ? ` · ${esc(t("disk.own_limit_val", {limit: o.limit}))}` : "";
   const dirsHtml = managing
-    ? `<div class="dk-manage-box">${o.dirs.map(d => `<div class="row sm" style="gap:6px;margin-bottom:4px"><code>${esc(d === "." ? "（根目录下的文件）" : d + "/")}</code>${d === "." ? "" : `<span class="mut">归给</span>${own(d)}`}</div>`).join("")}${lim}</div>`
+    ? `<div class="dk-manage-box">${o.dirs.map(d => `<div class="row sm" style="gap:6px;margin-bottom:4px"><code>${esc(d === "." ? t("disk.own_root_dir") : d + "/")}</code>${d === "." ? "" : `<span class="mut">${esc(t("disk.own_assign_to"))}</span>${own(d)}`}</div>`).join("")}${lim}</div>`
     : `<div class="dk-dir-chips">${o.dirs.map(d => {
-      const b = dirBytes(d), lbl = d === "." ? "（根目录下的文件）" : d + "/";
+      const b = dirBytes(d), lbl = d === "." ? t("disk.own_root_dir") : d + "/";
       return `<span class="chip"><code>${esc(lbl)}</code>${b != null ? ` <span class="mut num">${GB(b)} GiB</span>` : ""}</span>`;
     }).join("")}</div>`;
-  return `<div class="row wrap dk-own-hd"><div class="sm">占 <b>${GB(o.b)} GiB</b>（全盘的 ${Math.round(100 * o.b / K.df.total)}%）· 24 小时 ${dGB(o.d24)} · 7 天 ${dGB(o.d7)} · 90 天没改过 ${GB(o.cold)} GiB · ${o.n.toLocaleString()} 个文件${limTag}${pendNote}${heatTag(diskHeat(o, burstOf(n, K), K))}</div>${manageBtn ? `<span class="sp"></span>${manageBtn}` : ""}</div>
+  return `<div class="row wrap dk-own-hd"><div class="sm">${t("disk.own_head", {
+    used: GB(o.b),
+    pct: Math.round(100 * o.b / K.df.total),
+    d24: dGB(o.d24),
+    d7: dGB(o.d7),
+    cold: GB(o.cold),
+    files: o.n.toLocaleString(),
+    lim: limTag,
+    pend: pendNote,
+    heat: heatTag(diskHeat(o, burstOf(n, K), K)),
+  })}</div>${manageBtn ? `<span class="sp"></span>${manageBtn}` : ""}</div>
     ${dirsHtml}${body}${fErr()}`;
 }
 async function diskSet(body) {
@@ -2855,17 +2902,17 @@ function workDiskBar(wd, thin = false) {
   const common = (wd.dirs || []).filter(d => !d.p && COMMON.has(d.name));
   const rest = (wd.dirs || []).filter(d => !d.p && !COMMON.has(d.name));
   const sumB = xs => xs.reduce((a, d) => a + (d.b || 0), 0);
-  const segs = projs.map(([p, v]) => seg(P((v.b || 0) / GIB), color(p), `${p}：${GB(v.b)} GiB${v.d24 ? `（24 小时 ${dGB(v.d24)}）` : ""}`, thin ? "" : p));
+  const segs = projs.map(([p, v]) => seg(P((v.b || 0) / GIB), color(p), t("disk.wd_proj_tip", {p, gb: GB(v.b), d24: v.d24 ? t("disk.wd_proj_d24", {val: dGB(v.d24)}) : ""}), thin ? "" : p));
   const cb = sumB(common);
-  if (cb > 0) segs.push(seg(P(cb / GIB), "var(--faint)", `公共目录 ${GB(cb)} GiB（${common.map(d => d.name).join("、")}）`, thin ? "" : "公共"));
+  if (cb > 0) segs.push(seg(P(cb / GIB), "var(--faint)", t("disk.wd_common_tip", {gb: GB(cb), dirs: common.map(d => d.name).join(t("disk.list_sep"))}), thin ? "" : t("disk.shared_common_lbl")));
   const rb = sumB(rest);
-  if (rb > 0) segs.push(seg(P(rb / GIB), "var(--muted)", `工作盘其他目录 ${GB(rb)} GiB`, thin ? "" : "其他"));
+  if (rb > 0) segs.push(seg(P(rb / GIB), "var(--muted)", t("disk.wd_rest_tip", {gb: GB(rb)}), thin ? "" : t("disk.wd_rest_lbl")));
   const diskUsed = Math.max(0, (wd.total - (wd.free || 0)) / GIB), workUsed = (wd.work_b || 0) / GIB;
   const outside = Math.max(0, diskUsed - workUsed);
-  if (outside > 0.1) segs.push(seg(P(outside), "color-mix(in srgb, var(--muted) 45%, var(--soft))", `盘上其他文件 ${g1(outside)} GiB（工作根目录之外，不扫描）`, thin ? "" : "盘上其他", "hatch"));
+  if (outside > 0.1) segs.push(seg(P(outside), "color-mix(in srgb, var(--muted) 45%, var(--soft))", t("disk.wd_outside_tip", {gb: g1(outside)}), thin ? "" : t("disk.wd_outside_lbl"), "hatch"));
   let marks = "";
-  if (wd.stop_gb > 0 && wd.stop_gb < T) marks += `<b style="left:${100 - P(wd.stop_gb)}%" ${tip(`剩余低于 ${wd.stop_gb} GiB 触发磁盘闸门暂停放新任务`)}></b>`;
-  else if (wd.warn_gb > 0 && wd.warn_gb < T) marks += `<b style="left:${100 - P(wd.warn_gb)}%" ${tip(`剩余低于 ${wd.warn_gb} GiB 告警`)}></b>`;
+  if (wd.stop_gb > 0 && wd.stop_gb < T) marks += `<b style="left:${100 - P(wd.stop_gb)}%" ${tip(t("disk.wd_stop_tip", {gb: wd.stop_gb}))}></b>`;
+  else if (wd.warn_gb > 0 && wd.warn_gb < T) marks += `<b style="left:${100 - P(wd.warn_gb)}%" ${tip(t("disk.warn_below_tip", {gb: wd.warn_gb}))}></b>`;
   return segBar(segs, {cls: `bar ${thin ? "thin" : "big"}`, style: "flex:1", marks});
 }
 let WCLEAN_MSG = null, WCLEAN_T = 0, WCLEAN_SEQ = 0;
@@ -2884,23 +2931,23 @@ function canWorkClean(h) {
 function workCleanPop(h, where = "block") {
   if (!canWorkClean(h)) return "";
   const off = !h.worker_up || !!h.error;
-  if (off) return `<button type="button" class="btn mini-btn" disabled ${tip("worker 未运行或主机离线，无法清理缓存")}>预览清理缓存</button>`;
+  if (off) return `<button type="button" class="btn mini-btn" disabled ${tip(t("disk.wclean_off_tip"))}>${esc(t("disk.wclean_btn"))}</button>`;
   const key = `${h.id}:${where}`, open = popIs("wclean", key);
-  const btn = `<button type="button" class="btn mini-btn" data-wclean="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${tip("先预览可释放的临时缓存项数与体积，确认后再清理；不会触碰项目产物与日志")}>预览清理缓存</button>`;
+  const btn = `<button type="button" class="btn mini-btn" data-wclean="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}" ${tip(t("disk.wclean_btn_tip"))}>${esc(t("disk.wclean_btn"))}</button>`;
   let body = "", go = "";
   if (open) {
     const projs = ME.admin ? [] : cleanProjectsOf(h);
     const pick = projs.length > 1
-      ? `<div class="field" style="margin:6px 0"><span class="sm mut">项目</span><div class="seg form-seg" role="radiogroup" aria-label="选择清理项目">${projs.map(p => `<button type="button" role="radio" aria-checked="${POP.project === p}" class="${POP.project === p ? "on" : ""}" data-wclean="proj" data-host="${esc(h.id)}" data-where="${esc(where)}" data-p="${esc(p)}" ${POP.busy ? "disabled" : ""}>${esc(p)}</button>`).join("")}</div></div>`
-      : projs.length === 1 ? `<div class="sm mut" style="margin:4px 0">范围：项目 <code>${esc(POP.project)}</code></div>` : "";
-    const status = POP.busy && !POP.out ? `<div class="sm mut" style="margin:6px 0">正在扫描可清理的临时缓存…</div>`
+      ? `<div class="field" style="margin:6px 0"><span class="sm mut">${esc(t("disk.role_project"))}</span><div class="seg form-seg" role="radiogroup" aria-label="${esc(t("disk.wclean_proj_aria"))}">${projs.map(p => `<button type="button" role="radio" aria-checked="${POP.project === p}" class="${POP.project === p ? "on" : ""}" data-wclean="proj" data-host="${esc(h.id)}" data-where="${esc(where)}" data-p="${esc(p)}" ${POP.busy ? "disabled" : ""}>${esc(p)}</button>`).join("")}</div></div>`
+      : projs.length === 1 ? `<div class="sm mut" style="margin:4px 0">${t("disk.wclean_scope_one", {code: `<code>${esc(POP.project)}</code>`})}</div>` : "";
+    const status = POP.busy && !POP.out ? `<div class="sm mut" style="margin:6px 0">${esc(t("disk.wclean_scanning"))}</div>`
       : POP.out ? `<pre style="margin:6px 0;max-height:180px;overflow:auto;font-size:11px;white-space:pre-wrap">${esc(POP.out)}</pre>` : "";
-    const scope = ME.admin ? "此主机全部项目的" : `项目 <code>${esc(POP.project)}</code> 的`;
-    const ack = POP.hasTargets && !POP.busy ? `<label class="ack"><input type="checkbox" data-pack ${POP.ack ? "checked" : ""}><span>我已核对上方清空范围，确认删除不可恢复</span></label>` : "";
-    body = `<b>清理 ${esc(hostShort(h))} 自管缓存</b>${pick}${status}
-      <div class="rn-note">清空范围：${scope}临时缓存与单任务临时目录。删除后不可恢复；单任务临时目录会跳过在跑任务，但共享缓存会直接删除（若在跑任务正读取缓存将受影响），绝不触碰项目产物与日志。</div>
+    const scope = ME.admin ? esc(t("disk.wclean_scope_all")) : t("disk.wclean_scope_proj", {code: `<code>${esc(POP.project)}</code>`});
+    const ack = POP.hasTargets && !POP.busy ? `<label class="ack"><input type="checkbox" data-pack ${POP.ack ? "checked" : ""}><span>${esc(t("disk.wclean_ack"))}</span></label>` : "";
+    body = `<b>${esc(t("disk.wclean_title", {host: hostShort(h)}))}</b>${pick}${status}
+      <div class="rn-note">${t("disk.wclean_note", {scope})}</div>
       ${ack}${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
-    go = `<button type="button" class="btn pri dz" data-wclean="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP.busy || !POP.hasTargets || !POP.ack ? "disabled" : ""}>${POP.busy && POP.running ? "清理中…" : "确认清理"}</button>`;
+    go = `<button type="button" class="btn pri dz" data-wclean="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP.busy || !POP.hasTargets || !POP.ack ? "disabled" : ""}>${esc(POP.busy && POP.running ? t("disk.wclean_running") : t("disk.wclean_confirm"))}</button>`;
   }
   return popConfirm(btn, open, body, go, true);
 }
@@ -2918,11 +2965,11 @@ async function wcleanFetch(host, key, project, yes) {
     if (!r.ok || (j.rc != null && j.rc !== 0)) throw new Error(j.error || (j.err || j.out || "").trim() || ("HTTP " + r.status));
     const out = (j.out || "").trim();
     if (yes) {
-      wcleanMsg(host, out || "已完成自管缓存清理");
+      wcleanMsg(host, out || t("disk.wclean_done"));
       POP = null;
       return collectNow(true);
     }
-    POP.busy = false; POP.running = false; POP.out = out || "没有可清理的自管缓存或已结束单格临时目录";
+    POP.busy = false; POP.running = false; POP.out = out || t("disk.wclean_empty");
     POP.hasTargets = !!out && !/没有可清理的/.test(out);
   } catch (e) {
     if (!popIs("wclean", key) || WCLEAN_SEQ !== seq) return;
@@ -2952,28 +2999,38 @@ function wcleanAct(act, d = {}) {
   }
 }
 function workDiskBlock(wd, h) {
-  if (!wd) return `<div class="empty">还没读到这台独立主机的本地工作盘（等待 worker 下一轮上报）。</div>`;
+  if (!wd) return `<div class="empty">${esc(t("disk.wd_empty"))}</div>`;
   const gateOn = !!(wd.disk_gate?.on || h?.status?.disk_gate?.on);
-  const gate = gateOn ? `<span class="badge b-bad">磁盘闸门已触发：暂停放新任务</span>` : "";
-  const quota = wd.quota_gb ? ` · 软配额 ${wd.quota_gb} GiB` : "";
-  const wbText = wd.work_b != null ? `${GB(wd.work_b)} GiB` : "待扫描";
-  const head = `<div class="sm" style="margin-bottom:6px">本地工作盘 <code>${esc(wd.root)}</code>：工作区 <b>${wbText}</b>，整盘剩 <b style="${wd.low || gateOn ? "color:var(--bad)" : ""}">${GB(wd.free)}</b> / ${GB(wd.total)} GiB${quota}（预警 ${wd.warn_gb} GiB / 停止线 ${wd.stop_gb} GiB）${gate ? " " + gate : ""}</div>
-    <div class="sm mut" style="margin-bottom:6px">本地工作盘数据持久保存，不会随续租清空；labmon 绝不自动删除 <code>projects/</code> 下的产物与日志。14 天未修改且无活跃队列的大目录会标注「可回收」。</div>`;
+  const gate = gateOn ? `<span class="badge b-bad">${esc(t("disk.wd_gate_badge"))}</span>` : "";
+  const quota = wd.quota_gb ? t("disk.wd_quota", {gb: wd.quota_gb}) : "";
+  const wbText = wd.work_b != null ? `${GB(wd.work_b)} GiB` : t("disk.pending_scan");
+  const head = `<div class="sm" style="margin-bottom:6px">${t("disk.wd_head", {
+    code: `<code>${esc(wd.root)}</code>`,
+    work: esc(wbText),
+    sty: wd.low || gateOn ? ' style="color:var(--bad)"' : "",
+    free: GB(wd.free),
+    total: GB(wd.total),
+    quota: esc(quota),
+    warn: wd.warn_gb,
+    stop: wd.stop_gb,
+    gate: gate ? " " + gate : "",
+  })}</div>
+    <div class="sm mut" style="margin-bottom:6px">${t("disk.wd_note")}</div>`;
   const reclaimSet = new Set((wd.reclaimable || []).map(x => x.u));
   const dirs = [...(wd.dirs || [])].sort((a, b) => (b.b || 0) - (a.b || 0));
   const rows = dirs.map(d => {
     const rec = reclaimSet.has(d.u);
     const lbl = d.p ? `<span class="dot" style="background:${color(d.p)}"></span> <code>${esc(d.u).replaceAll("/", "/<wbr>")}</code>` : `<code>${esc(d.u).replaceAll("/", "/<wbr>")}</code>`;
-    return `<tr><td class="sm">${lbl}${rec ? ` <span class="badge b-warn" ${tip("超过 14 天未修改、占用 ≥ 1 GiB 且无活跃队列，请确认后手动清理")}>可回收</span>` : ""}</td>
+    return `<tr><td class="sm">${lbl}${rec ? ` <span class="badge b-warn" ${tip(t("disk.wd_reclaim_tip"))}>${esc(t("disk.wd_reclaim_badge"))}</span>` : ""}</td>
       <td class="r">${G(d.b)}</td><td class="r">${d.d24 != null ? dGB(d.d24) : "—"}</td><td class="r sm">${d.m ? ago(d.m) : "—"}</td></tr>`;
   }).join("");
   const localCache = h.status?.storage?.local || {};
   const cacheBytes = Object.values(localCache).reduce((a, v) => a + (v.cache || 0) + (v.scratch || 0), 0);
   const cleanBtn = workCleanPop(h, "block");
   const msg = WCLEAN_MSG?.host === h.id ? `<div class="rn-state" style="margin-top:6px">${esc(WCLEAN_MSG.msg)}</div>` : "";
-  const foot = `<div class="row wrap" style="margin-top:6px;gap:8px;align-items:center"><span class="sm mut">自管缓存与单格临时：${G(cacheBytes)}（仅清自管缓存，不动项目产物与日志）${wd.pending ? ` · 还有 ${wd.pending} 个目录待扫` : ""}</span>${cleanBtn}</div>${msg}`;
+  const foot = `<div class="row wrap" style="margin-top:6px;gap:8px;align-items:center"><span class="sm mut">${esc(t("disk.wd_cache_foot", {size: G(cacheBytes), pend: wd.pending ? t("disk.wd_cache_pend", {count: wd.pending}) : ""}))}</span>${cleanBtn}</div>${msg}`;
   return head + workDiskBar(wd, false)
-    + (rows ? `<div class="scroll" style="margin-top:8px"><table class="dku wdt"><tr><th>工作目录</th><th class="r">大小</th><th class="r">24 小时</th><th class="r">最近修改</th></tr>${rows}</table></div>` : `<div class="empty" style="margin-top:6px">工作目录下还没有已统计的子目录。</div>`)
+    + (rows ? `<div class="scroll" style="margin-top:8px"><table class="dku wdt"><tr><th>${esc(t("disk.wd_col_dir"))}</th><th class="r">${esc(t("disk.col_size"))}</th><th class="r">${esc(t("common.col_24h"))}</th><th class="r">${esc(t("disk.col_modified"))}</th></tr>${rows}</table></div>` : `<div class="empty" style="margin-top:6px">${esc(t("disk.wd_empty_dirs"))}</div>`)
     + foot;
 }
 // 独立主机个人归属与管理权前端唯一判断（#481/#483，与后端 users.can_manage_host 严格对齐）：
@@ -2993,13 +3050,13 @@ const canStartWorker = h => !!(h && !isEphemeralHost(h) && !needsKa(srvForHost(h
 function workerStartSpec(h) {
   if (!canStartWorker(h)) return null;
   const busy = WSTART_BUSY === h.id, off = !!(h.error || h.lan_off);
-  const tipTxt = off ? (h.lan_off ? "看板当前不在内网，暂无法启动 worker" : `主机当前不可达（${h.error}），连上后可启动 worker`)
-    : "调用看板拉起这台主机的 labmon_worker（手动停用过也会恢复）";
+  const tipTxt = off ? (h.lan_off ? t("disk.wstart_lan_off_tip") : t("disk.wstart_down_tip", {err: h.error}))
+    : t("disk.wstart_tip");
   return {
     busy,
     disabled: busy || off,
-    btnLabel: busy ? "启动中…" : "启动 worker",
-    menuLabel: busy ? "启动中…" : "拉起 worker",
+    btnLabel: busy ? t("disk.wstart_busy") : t("disk.wstart_btn"),
+    menuLabel: busy ? t("disk.wstart_busy") : t("disk.wstart_menu"),
     attrs: `data-wstart="${esc(h.id)}"`,
     tip: tipTxt,
   };
@@ -3025,10 +3082,10 @@ async function startWorkerAct(hid) {
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     if (j.rc && j.rc !== 0) {
-      const tail = String(j.out || "").trim().split("\n").filter(Boolean).pop() || `启动失败（退出码 ${j.rc}）`;
+      const tail = String(j.out || "").trim().split("\n").filter(Boolean).pop() || t("disk.wstart_fail_rc", {rc: j.rc});
       WSTART_ERR = {host: hid, m: tail};
     } else {
-      WSTART_MSG = {host: hid, m: "已启动 worker，正在刷新状态…"};
+      WSTART_MSG = {host: hid, m: t("disk.wstart_ok")};
       clearTimeout(WSTART_T);
       WSTART_T = setTimeout(() => { WSTART_MSG = null; render(false); }, 15000);
       await collectNow(true);
@@ -3047,17 +3104,17 @@ function canStopEphemeral(h) {
   if (ME.admin) return true;
   return !!(h.project && (ME.own || []).includes(h.project));
 }
-function ephStopPop(h, where = "host", label = "停止实例") {
+function ephStopPop(h, where = "host", label = t("disk.eph_stop_default")) {
   if (!canStopEphemeral(h)) return "";
   if (h.want_stop) {
-    return `<button type="button" class="btn mini-btn" disabled ${tip("已下发停止指令，实例将在 30 秒内触发优雅终止并尝试释放运行时")}>已下发停止，30 秒内生效</button>`;
+    return `<button type="button" class="btn mini-btn" disabled ${tip(t("disk.eph_stop_sent_tip"))}>${esc(t("disk.eph_stop_sent"))}</button>`;
   }
   const key = `${h.id}:${where}:${h.instance_id || ""}`, open = popIs("eph-stop", key);
   const btn = `<button type="button" class="btn mini-btn danger" data-ephstop="open" data-host="${esc(h.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
-  const body = open ? `<b>停止临时实例 ${esc(h.label || h.id)}？</b>
-    <div class="rn-note">将向该实例下发远程停止指令：30 秒内会通知训练进程优雅终止并等待保存检查点，上报完成后自动尝试释放运行时实例止损。</div>
+  const body = open ? `<b>${esc(t("disk.eph_stop_title", {name: h.label || h.id}))}</b>
+    <div class="rn-note">${esc(t("disk.eph_stop_note"))}</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
-  const go = `<button type="button" class="btn pri dz" data-ephstop="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "下发中…" : "确认停止"}</button>`;
+  const go = `<button type="button" class="btn pri dz" data-ephstop="go" data-host="${esc(h.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("disk.eph_stop_busy") : t("disk.eph_stop_confirm"))}</button>`;
   return popConfirm(btn, open, body, go, true);
 }
 async function ephStopAct(act, d = {}) {
@@ -3082,7 +3139,7 @@ async function ephStopAct(act, d = {}) {
       cur.stop_at = j.stop_at || Date.now() / 1000;
       if (POP === pop) popClose();
       EPH_STOP_ERR = null;
-      EPH_STOP_MSG = {host, where, m: j.msg || "已下发停止，30 秒内生效"};
+      EPH_STOP_MSG = {host, where, m: j.msg || t("disk.eph_stop_sent")};
       clearTimeout(EPH_STOP_T);
       EPH_STOP_T = setTimeout(() => { EPH_STOP_MSG = null; render(false); }, 30000);
       render(false);
@@ -3108,31 +3165,31 @@ function ephEndedMeta(e, now = (D?.generated || Date.now() / 1000)) {
   const releasing = !!e?.releasing;
   const released = !!e?.released;
   const badgeCls = releasing ? "b-warn" : lostRun ? "b-bad" : st.cls;
-  const badgeLabel = releasing ? "释卡待确认" : lostRun ? "意外掉线" : (st.detail || st.label);
+  const badgeLabel = releasing ? t("disk.eph_rel_pending") : lostRun ? t("disk.eph_lost_offline") : (st.detail || st.label);
   const note = releasing
-    ? (e?.error || "释卡未确认，实例可能仍在计费，请核对 colab stop")
+    ? (e?.error || t("disk.eph_rel_err"))
     : released
-      ? (e?.release_reason || "已正常释放")
-      : (e?.error || "已离线");
-  const endVerb = releasing ? "进入释卡待确认" : "结束";
+      ? (e?.release_reason || t("disk.eph_released"))
+      : (e?.error || t("common.offline"));
+  const endVerb = releasing ? t("disk.eph_end_enter_rel") : t("disk.eph_end_verb");
   return {st, lostRun, releasing, released, badgeCls, badgeLabel, tip: st.tip, note, endVerb};
 }
 const endedAlerts = () => (D.ephemeral_ended || []).filter(e => e?.releasing || ephEndedLost(e))
   .map(e => ({to: "user", msg: e.releasing
-    ? `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）释卡待确认：${e.error || "实例可能仍在计费，请核对 colab stop"}`
-    : `${ephemeralSpec(e)} 临时实例（${pname(e.project)}）意外掉线：${e.error || "失联超时"}`}));
+    ? t("disk.eph_alert_rel", {spec: ephemeralSpec(e), project: pname(e.project), error: e.error || t("disk.eph_rel_err")})
+    : t("disk.eph_alert_lost", {spec: ephemeralSpec(e), project: pname(e.project), error: e.error || t("disk.eph_alert_timeout")})}));
 function ephEndedRows(es, where) {
   const now = D.generated || Date.now() / 1000;
   return `<div class="ulist colab-inst-list">${es.map(e => {
     const m = ephEndedMeta(e, now), up = ephemeralUptime(e, now), rt = ephemeralRateHtml(e, "");
     const projHtml = e.project ? ` <span class="sm mut">· ${visibleProject(e.project) ? `<a href="#/p/${encodeURIComponent(e.project)}">${esc(e.project)}</a>` : esc(e.project)}</span>` : "";
-    const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? `（产物 <code>${esc(j.artifact_dir)}</code>）` : ""}`).join("、");
-    const nameTip = `实例 ${e.id}${e.instance_id ? `（${e.instance_id}）` : ""}\n关掉的实例开不回来，再要卡重新抢；用量按规格记在「我的 Colab → 近期使用情况」`;
+    const lost = (e.lost_jobs || []).map(j => `${esc(j.id)}${j.artifact_dir ? t("disk.eph_lost_dir", {code: `<code>${esc(j.artifact_dir)}</code>`}) : ""}`).join(t("disk.list_sep"));
+    const nameTip = t("disk.eph_name_tip", {id: e.id, inst: e.instance_id ? `（${e.instance_id}）` : ""});
     return `<div class="urow sm-row"><div class="u">${icon("cloud")}<div class="t">
       <b ${tip(nameTip)}>${esc(ephemeralSpec(e))}</b> <span class="badge ${m.badgeCls}" ${tip(m.tip)}>${esc(m.badgeLabel)}</span>${projHtml}
-      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} ${m.endVerb}` : ""} · ${esc(m.note)}</div>
-      ${lost ? `<div class="sm eph-lost">中断的任务：${lost}</div>` : ""}</div></div>
-      <div class="acts">${ephCleanPop(e, where, "清除")}</div></div>`;
+      <div class="sm mut" ${tip(up.tip)}>${up.html}${rt ? ` · ${rt}` : ""}${e.down_at ? ` · ${tsNear(e.down_at)} ${esc(m.endVerb)}` : ""} · ${esc(m.note)}</div>
+      ${lost ? `<div class="sm eph-lost">${t("disk.eph_lost_line", {jobs: lost})}</div>` : ""}</div></div>
+      <div class="acts">${ephCleanPop(e, where, t("disk.eph_clean_btn"))}</div></div>`;
   }).join("")}</div>`;
 }
 // 一段「刚结束的临时实例」：标题、清除全部、反馈与列表（总览与「我的 Colab」共用；总览的折叠标题已写了名字与个数，title=false 时只留中断数）
@@ -3141,12 +3198,12 @@ function ephEndedSec(es, where, title = true) {
   const relN = es.filter(e => e?.releasing).length;
   const lostN = es.filter(ephEndedLost).length;
   const parts = [];
-  if (relN) parts.push(`<span style="color:var(--warn)">${relN} 个释卡待确认</span>`);
-  if (lostN) parts.push(`<span style="color:var(--bad)">${lostN} 个中断了任务</span>`);
-  const tagHtml = parts.join("，");
-  const headText = relN === es.length ? "释卡待确认的临时实例" : "刚结束的临时实例";
-  return `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">${headText}</b><span class="sm mut">${es.length} 个${tagHtml ? `，${tagHtml}` : ""}</span>` : tagHtml ? `<span class="sm">${tagHtml}</span>` : ""}
-      <span class="sm mut" ${tip("关掉的临时实例开不回来，不再作为主机显示；释卡待确认实例需核实已停止后才可清理；已释放的留 1 小时，中断了任务的留 24 小时。用量按规格记在「我的 Colab → 近期使用情况」")}>ⓘ</span><span class="sp"></span>${ephCleanAllPop(es, where)}</div>
+  if (relN) parts.push(`<span style="color:var(--warn)">${esc(t("disk.eph_rel_pending_n", {count: relN}))}</span>`);
+  if (lostN) parts.push(`<span style="color:var(--bad)">${esc(t("disk.eph_lost_n", {count: lostN}))}</span>`);
+  const tagHtml = parts.join(t("disk.eph_head_tags_sep"));
+  const headText = relN === es.length ? t("disk.eph_head_rel") : t("disk.eph_head_ended");
+  return `<div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px">${title ? `<b class="sm">${esc(headText)}</b><span class="sm mut">${t("disk.eph_head_count", {count: es.length, tags: tagHtml ? `${esc(t("disk.eph_head_tags_sep"))}${tagHtml}` : ""})}</span>` : tagHtml ? `<span class="sm">${tagHtml}</span>` : ""}
+      <span class="sm mut" ${tip(t("disk.eph_info_tip"))}>ⓘ</span><span class="sp"></span>${ephCleanAllPop(es, where)}</div>
     ${EPH_CLEAN_MSG?.where === where ? `<div class="rn-state">${esc(EPH_CLEAN_MSG.m)}</div>` : ""}
     ${EPH_CLEAN_ERR?.where === where ? `<div class="rn-err">${esc(EPH_CLEAN_ERR.m)}</div>` : ""}
     ${ephEndedRows(es, where)}`;
@@ -3154,10 +3211,8 @@ function ephEndedSec(es, where, title = true) {
 // 旧的主机地址（#/host/<已结束实例>）与抽屉已结束态共用
 function ephEndedCard(e, where = "host") {
   const isDrw = where === "host-drw";
-  const foot = `<div class="sm mut" style="margin-top:6px">再要卡请重新申请；这次的用量记在 <a href="#/colab">Colab池</a>。${isDrw ? "" : ` <a href="#/colab">返回 Colab池</a>`}</div>`;
-  const hd = e?.releasing
-    ? `<b>这台临时实例释卡待确认</b><span class="sm mut">实例可能仍在计费，请先核实已停止</span>`
-    : `<b>这台临时实例已结束</b><span class="sm mut">关掉的实例开不回来，不再作为主机显示</span>`;
+  const foot = `<div class="sm mut" style="margin-top:6px">${t("disk.eph_card_foot", {back: isDrw ? "" : t("disk.eph_card_back")})}</div>`;
+  const hd = e?.releasing ? t("disk.eph_card_hd_rel") : t("disk.eph_card_hd_ended");
   return `<div class="card"><div class="chd wrap">${hd}</div>
     <div style="padding:${isDrw ? "0" : "0 14px 12px"}">${ephEndedSec([e], where, false)}${foot}</div></div>`;
 }
@@ -3168,25 +3223,25 @@ function canCleanEphemeral(e) {
   if (ME.admin) return true;
   return (ME.own || []).includes(e.project);
 }
-function ephCleanPop(e, where = "host", label = "清除") {
+function ephCleanPop(e, where = "host", label = t("disk.eph_clean_btn")) {
   if (!canCleanEphemeral(e)) return "";
   const key = `${e.id}:${where}`, open = popIs("eph-clean", key);
   const btn = `<button type="button" class="btn mini-btn" data-ephclean="open" data-host="${esc(e.id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(label)}</button>`;
-  const body = open ? `<b>清除这条 ${esc(ephemeralSpec(e))} 临时实例记录？</b>
-    <div class="rn-note">只从看板移除这条已结束记录（实例 ${esc(e.id)} 的状态与曲线文件），<b>保留 30 天用量历史</b>。</div>
+  const body = open ? `<b>${esc(t("disk.eph_clean_title", {spec: ephemeralSpec(e)}))}</b>
+    <div class="rn-note">${t("disk.eph_clean_note", {id: esc(e.id)})}</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
-  const go = `<button type="button" class="btn pri" data-ephclean="go" data-host="${esc(e.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清除中…" : "确认清除"}</button>`;
+  const go = `<button type="button" class="btn pri" data-ephclean="go" data-host="${esc(e.id)}" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("disk.eph_clean_busy") : t("disk.eph_clean_confirm"))}</button>`;
   return popConfirm(btn, open, body, go, true);
 }
 function ephCleanAllPop(es, where = "home") {
   const cands = (es || []).filter(canCleanEphemeral);
   if (cands.length < 2) return "";
   const key = `all:${where}`, open = popIs("eph-clean", key);
-  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open-all" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">全部清除（${cands.length}）</button>`;
-  const body = open ? `<b>清除全部刚结束的临时实例记录？</b>
-    <div class="rn-note">移除你有权管理的项目下所有已结束临时实例的看板记录，在线实例不动，<b>保留 30 天用量历史</b>。</div>
+  const btn = `<button type="button" class="btn mini-btn" data-ephclean="open-all" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}">${esc(t("disk.eph_clean_all_btn", {count: cands.length}))}</button>`;
+  const body = open ? `<b>${esc(t("disk.eph_clean_all_title"))}</b>
+    <div class="rn-note">${t("disk.eph_clean_all_note")}</div>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}` : "";
-  const go = `<button type="button" class="btn pri" data-ephclean="go-all" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "清除中…" : "确认清除"}</button>`;
+  const go = `<button type="button" class="btn pri" data-ephclean="go-all" data-where="${esc(where)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("disk.eph_clean_busy") : t("disk.eph_clean_confirm"))}</button>`;
   return popConfirm(btn, open, body, go, true);
 }
 async function ephCleanAct(act, d = {}) {
@@ -3218,7 +3273,7 @@ async function ephCleanAct(act, d = {}) {
       }
       if (POP === pop) popClose();
       EPH_CLEAN_ERR = null;
-      EPH_CLEAN_MSG = {where, m: j.msg || "已清除临时实例记录"};
+      EPH_CLEAN_MSG = {where, m: j.msg || t("disk.eph_clean_ok")};
       clearTimeout(EPH_CLEAN_T);
       EPH_CLEAN_T = setTimeout(() => { EPH_CLEAN_MSG = null; render(false); }, 15000);
       const curHost = /^#\/host\/([^/?#]+)/.exec(location.hash || "");
@@ -3237,40 +3292,41 @@ async function ephCleanAct(act, d = {}) {
 }
 function depsTable(h) {
   const deps = h.status?.local?.jobs || [], miss = missW(h);
-  if (!deps.length && !miss.length) return `<div class="empty">没有待跑任务声明本地依赖（清单行尾 needs=）。</div>`;
-  return `<div class="scroll"><table class="deptbl"><tr class="m-hd"><th>任务</th><th class="r">文件</th><th class="r">大小</th><th>续租后</th></tr>
-    ${miss.map(w => `<tr class="dep-miss"><td>${projCell(w)} <b>${esc(w.name)}</b></td><td colspan="2" class="sm mut">缺文件，挡在队首</td><td><span class="badge b-bad">缺文件</span></td></tr>`).join("")}
-    ${deps.map(j => `<tr><td>${esc(j.project)} <b>${esc(j.job)}</b></td><td class="r" ${tip(j.files.join("\n"))}>${j.files.length}</td><td class="r num">${G(j.bytes)}</td>
-      <td>${j.heal ? `<span class="badge b-mute" ${tip(j.how === "redo" ? "命令会先 [ -f … ] || 重新生成" : "needs= 写了共享盘主副本：放行前先拷到本地盘" + (j.how === "copy" ? "" : "，没有主副本的重新生成"))}>${esc(healText([j]))}</span>`
-        : `<span class="badge b-bad" ${tip("续租完先不恢复放行，等你处理")}>会失败</span>`}</td></tr>`).join("")}</table></div>`;
+  if (!deps.length && !miss.length) return `<div class="empty">${esc(t("disk.dep_empty"))}</div>`;
+  return `<div class="scroll"><table class="deptbl"><tr class="m-hd"><th>${esc(t("disk.dep_col_task"))}</th><th class="r">${esc(t("disk.dep_col_files"))}</th><th class="r">${esc(t("disk.col_size"))}</th><th>${esc(t("disk.dep_col_after_renew"))}</th></tr>
+    ${miss.map(w => `<tr class="dep-miss"><td>${projCell(w)} <b>${esc(w.name)}</b></td><td colspan="2" class="sm mut">${esc(t("disk.dep_miss_row"))}</td><td><span class="badge b-bad">${esc(t("disk.dep_miss_badge"))}</span></td></tr>`).join("")}
+    ${deps.map(j => `<tr><td>${esc(j.project)} <b>${esc(j.job)}</b></td><td class="r" data-label="${esc(t("disk.dep_col_files"))}" ${tip(j.files.join("\n"))}>${j.files.length}</td><td class="r num" data-label="${esc(t("disk.col_size"))}">${G(j.bytes)}</td>
+      <td data-label="${esc(t("disk.dep_col_after_renew"))}">${j.heal ? `<span class="badge b-mute" ${tip(j.how === "redo" ? t("disk.dep_heal_redo_tip") : t("disk.dep_heal_copy_tip", {extra: j.how === "copy" ? "" : t("disk.dep_heal_copy_extra")}))}>${esc(healText([j]))}</span>`
+        : `<span class="badge b-bad" ${tip(t("disk.dep_fail_tip"))}>${esc(t("disk.dep_fail_badge"))}</span>`}</td></tr>`).join("")}</table></div>`;
 }
 // 主机页「队列」的一行（只读）：项目、清单（限定卡）、状态；按项目换到别的主机、不用这台在项目的「管理」抽屉里（#121、#133）
 function queueRow(h, q) {
   const x = regOf(h.id), L = x ? regLeft(x, q, D.projects.find(p => p.id === q.project)) : null, gp = regGpus(q);
-  return `<tr><td>${projCell(q)}</td><td class="sm">${esc(q.root)}/<b>${esc(q.jobs)}</b>${gp ? ` <span class="chip">卡 ${esc(gp)}</span>` : ""}</td>
+  return `<tr><td>${projCell(q)}</td><td class="sm">${esc(q.root)}/<b>${esc(q.jobs)}</b>${gp ? ` <span class="chip">${esc(t("disk.q_gpu_chip", {gpus: gp}))}</span>` : ""}</td>
     <td class="sm nw">${L ? regState(L) : q.empty ? regState({idle: true}) : ""}</td></tr>`;
 }
 // 单机「记录」折叠选项卡唯一实现（#780）：hostPage 与 hostDrawer 共用，默认折叠按需懒渲染
 function hostRecTabs(h) {
-  const st = h.status, evTab = {id: "events", name: "事件", note: recNote({host: h.id}, 40), body: () => recSlice({host: h.id}, 40)};
+  const st = h.status, evTab = {id: "events", name: t("disk.rec_tab_events"), note: recNote({host: h.id}, 40), body: () => recSlice({host: h.id}, 40)};
   if (!st) return [evTab];
   const canQ = !isEphemeralHost(h) && hostSupports(h, "queue").ok, isLoc = isLocalDiskHost(h);
   const done = (h.done || []).slice(-15).reverse(), ho = st.overrides || [], qs = st.queues || [], tags = Object.entries(st.limits?.tags || {});
   const deps = st.local?.jobs || [];
-  const tabs = [{id: "done", name: "最近跑完", note: done.length ? `${ts(done[0].t1)} ${esc(done[0].name || "")}` : "无", body: () => doneTable(done.map(r => ({...r, h})), false)}, evTab];
+  const none = t("disk.rec_none");
+  const tabs = [{id: "done", name: t("disk.rec_tab_done"), note: done.length ? `${ts(done[0].t1)} ${esc(done[0].name || "")}` : none, body: () => doneTable(done.map(r => ({...r, h})), false)}, evTab];
   if (canQ) {
     tabs.push(
-      {id: "ovr", name: "临时指令", note: [ho.length ? `${ho.length} 条` : "无", ...tags.map(([k, v]) => `${esc(k)} ≤ ${v}`)].join("，"), body: () => ovrTable(ho.map(o => ({...o, h})), false)},
-      {id: "queues", name: "队列", note: nOf(qs.length), body: () => (qs.length ? `<div class="scroll"><table class="qtbl">${qs.map(q => queueRow(h, q)).join("")}</table></div>` : `<div class="empty">没有登记队列。</div>`)
-        + (qs.length && LIVE ? `<div class="sm mut" style="margin-top:6px">按项目换到别的主机、不用这台，在项目页的「管理」里。</div>` : "")},
-      {id: "deps", name: "本地依赖", note: deps.length ? `${deps.length} 格` : "无", body: () => depsTable(h)},
-      {id: "lw", name: isLoc ? "本地工作盘" : "本地盘",
-        note: isLoc ? (h.work_disk ? (h.work_disk.disk_gate?.on || h.status?.disk_gate?.on ? "已暂停放行" : `剩 ${GB(h.work_disk.free)} GiB${(h.work_disk.reclaimable || []).length ? ` · ${h.work_disk.reclaimable.length} 处可回收` : ""}`) : "无")
-          : (h.lw?.ok ? `labmon 之外 ${g1(h.lw.user)} GiB` : h.lw ? "测不准" : "无"),
+      {id: "ovr", name: t("disk.rec_tab_ovr"), note: [ho.length ? t("disk.rec_ovr_n", {count: ho.length}) : none, ...tags.map(([k, v]) => `${esc(k)} ≤ ${v}`)].join(t("disk.comma_sep")), body: () => ovrTable(ho.map(o => ({...o, h})), false)},
+      {id: "queues", name: t("disk.rec_tab_queues"), note: nOf(qs.length), body: () => (qs.length ? `<div class="scroll"><table class="qtbl">${qs.map(q => queueRow(h, q)).join("")}</table></div>` : `<div class="empty">${esc(t("disk.rec_q_empty"))}</div>`)
+        + (qs.length && LIVE ? `<div class="sm mut" style="margin-top:6px">${esc(t("disk.rec_q_hint"))}</div>` : "")},
+      {id: "deps", name: t("disk.rec_tab_deps"), note: deps.length ? t("disk.rec_deps_n", {count: deps.length}) : none, body: () => depsTable(h)},
+      {id: "lw", name: isLoc ? t("disk.rec_tab_lw_work") : t("disk.rec_tab_lw_root"),
+        note: isLoc ? (h.work_disk ? (h.work_disk.disk_gate?.on || h.status?.disk_gate?.on ? t("disk.rec_lw_paused") : t("disk.rec_lw_free", {gb: GB(h.work_disk.free), rec: (h.work_disk.reclaimable || []).length ? t("disk.rec_lw_rec_n", {count: h.work_disk.reclaimable.length}) : ""})) : none)
+          : (h.lw?.ok ? t("disk.lw_val_outside", {val: `${g1(h.lw.user)} GiB`}) : h.lw ? t("disk.lw_val_inaccurate") : none),
         body: () => isLoc ? workDiskBlock(h.work_disk, h)
-          : lwBlock(hostLw(h), {started: st.info?.started, loc: st.storage?.local, why: "worker 还没扫到：限速轮流扫，开机或借来后头一轮要一会儿"})});
+          : lwBlock(hostLw(h), {started: st.info?.started, loc: st.storage?.local, why: t("disk.rec_lw_why")})});
     if (!(LIVE && ME && !ME.admin)) tabs.push(
-      {id: "log", name: "worker 日志", note: h.log.length ? `${Math.min(40, h.log.length)} 行` : "无", body: () => h.log.length ? `<pre>${esc(h.log.slice(-40).join("\n"))}</pre>` : `<div class="empty">没有日志。</div>`});
+      {id: "log", name: t("disk.rec_tab_log"), note: h.log.length ? t("disk.rec_log_n", {count: Math.min(40, h.log.length)}) : none, body: () => h.log.length ? `<pre>${esc(h.log.slice(-40).join("\n"))}</pre>` : `<div class="empty">${esc(t("disk.rec_log_empty"))}</div>`});
   }
   return tabs;
 }
@@ -3278,12 +3334,12 @@ function hostPage(id) {
   const h = D.hosts.find(x => x.id === id);
   if (!h) {
     const e = (D.ephemeral_ended || []).find(x => x.id === id);
-    return e ? ephEndedCard(e) : `<div class="card empty">没有这台主机（可能已归还，或是已结束的临时实例）。<a href="#/hosts">返回主机页</a></div>`;
+    return e ? ephEndedCard(e) : `<div class="card empty">${t("disk.host_not_found")}</div>`;
   }
   const st = h.status, canQ = !isEphemeralHost(h) && hostSupports(h, "queue").ok;
   let s = alertBox(alertsOf(h), ST.get("agal", false)) + hostCard(h, {mode: "page", where: "host"}) + (!isEphemeralHost(h) && hostSupports(h, "platform_renew").ok ? renewCard(h) : "");
   const opL = hostOpLabel(h);
-  if (!st) return s + `<div class="card empty">${esc(h.error && opL ? `${opL}，平台操作期间暂时连不上，完成后自动恢复。` : h.error || h.status_error || "这台主机上还没有 worker 状态。")}</div>` + recCard("host", hostRecTabs(h));
+  if (!st) return s + `<div class="card empty">${esc(h.error && opL ? t("disk.host_op_wait", {op: opL}) : h.error || h.status_error || t("disk.host_no_worker_st"))}</div>` + recCard("host", hostRecTabs(h));
   s += (canQ ? adoptCard(h) : "") + resCard(h);
   s += tasksCard([h], jobsOf(h).map(j => ({...j, h})), (st.waiting || []).map(w => ({...w, h})), false);
   s += recCard("host", hostRecTabs(h));
