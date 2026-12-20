@@ -42,8 +42,8 @@ class LanguageTest(SmallTest):
 
     def test_notification_domains_and_account_languages(self):
         for domains in i18n.frontend_bundle().values():
-            self.assertEqual(set(domains), {"common", "auth", "member", "disk", "colab", "onboard"})
-            self.assertNotIn("notify", domains)
+            self.assertEqual(set(domains), {"common", "auth", "member", "disk", "colab", "onboard", "admin"})
+            self.assertTrue({"notify", "errors", "cli"}.isdisjoint(domains))
         data = {"Alice": {"lang": "en", "role": "user"}, "old": {}, "auto": {"lang": "auto"},
                 "bad": {"lang": ["en"]}, "cn": {"lang": "zh-CN"}}
         names = ["aLiCe", "old", "auto", "bad", "cn", "missing"]
@@ -70,6 +70,12 @@ class LanguageTest(SmallTest):
         with mock.patch.object(i18n, "LOCALES", root):
             self.assertEqual(i18n.t("api.test", "en", name="A"), "你好，A")
             self.assertEqual(i18n.t("api.other", name="B"), "Hi, B")
+            state.save_json(root / "en/api.json", {"test": "Hello, {name}!"})
+            self.assertEqual(i18n.t("api.test", "en", name="A"), "Hello, A!")
+            message = i18n.cli("unreachable", details="CERTIFICATE_VERIFY_FAILED") + i18n.cli("ca", path="ca.crt")
+            self.assertIn("CERTIFICATE_VERIFY_FAILED", message)
+            self.assertIn("ca.crt", message)
+            self.assertNotIn("cli.", message)
             self.assertNotIn("api", i18n.frontend_bundle()["en"])
 
 

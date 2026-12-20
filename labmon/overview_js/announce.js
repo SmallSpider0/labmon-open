@@ -5,14 +5,16 @@
    - 草稿驻留 ANN_DRW，编辑或输入期间定时轮询绝不冲掉用户输入，请求失败保留草稿并展示服务端 error。 */
 
 const ANNOUNCE_TEMPLATES = Object.freeze([
-  Object.freeze({id: "maint", label: "计划维护预告", level: "warn", dur: "4h", scopeKind: "all", title: "计划维护预告", body: "看板将短暂中断，请提前保存未提交的修改。"}),
-  Object.freeze({id: "pool", label: "算力池调整", level: "warn", dur: "1h", scopeKind: "firstPool", title: "算力池调整", body: "即将调整池内资源，新任务可能需要排队。"}),
-  Object.freeze({id: "disk", label: "磁盘清理", level: "warn", dur: "24h", scopeKind: "all", title: "磁盘清理", body: "请检查共享盘用量，移走不再使用的临时文件。"}),
-  Object.freeze({id: "feature", label: "新功能通知", level: "info", dur: "3d", scopeKind: "all", title: "新功能通知", body: "新功能已上线，使用方法见帮助。"}),
+  Object.freeze({id: "maint", level: "warn", dur: "4h", scopeKind: "all", labelKey: "admin.announce_tpl_maint_label", titleKey: "admin.announce_tpl_maint_title", bodyKey: "admin.announce_tpl_maint_body"}),
+  Object.freeze({id: "pool", level: "warn", dur: "1h", scopeKind: "firstPool", labelKey: "admin.announce_tpl_pool_label", titleKey: "admin.announce_tpl_pool_title", bodyKey: "admin.announce_tpl_pool_body"}),
+  Object.freeze({id: "disk", level: "warn", dur: "24h", scopeKind: "all", labelKey: "admin.announce_tpl_disk_label", titleKey: "admin.announce_tpl_disk_title", bodyKey: "admin.announce_tpl_disk_body"}),
+  Object.freeze({id: "feature", level: "info", dur: "3d", scopeKind: "all", labelKey: "admin.announce_tpl_feature_label", titleKey: "admin.announce_tpl_feature_title", bodyKey: "admin.announce_tpl_feature_body"}),
 ]);
 
 const ANN_DUR_SECONDS = Object.freeze({"1h": 3600, "4h": 14400, "24h": 86400, "3d": 259200});
-const ANN_DUR_LABELS = Object.freeze({"1h": "1 小时", "4h": "4 小时", "24h": "24 小时", "3d": "3 天", none: "长期有效", custom: "自定义到期"});
+const ANN_DUR_ORDER = Object.freeze(["1h", "4h", "24h", "3d", "none", "custom"]);
+const annDurLabel = k => t(`admin.announce_dur_${k}`);
+const annMsgText = v => !v ? "" : (typeof v === "string" ? v : t(v.key, v.params));
 const ANN_URGENT_MAX_S = 86400;
 
 let ANN_DRW = null;
@@ -21,11 +23,11 @@ const canAnnounceManage = () => LIVE && !!ME?.admin;
 const canAnnounceWrite = () => canAnnounceManage() && !LANOFF() && ME?.entry === "lan" && !!ME?.scopes?.includes("admin") && D?.server?.role !== "standby";
 
 function announceReadonlyTip() {
-  if (!LIVE || !ME?.admin) return "仅管理员可管理全站公告";
-  if (D?.server?.role === "standby") return "当前为备用看板（只读），请到主看板发布、编辑或撤下公告";
-  if (LANOFF()) return "本机不在内网：回到内网后再发布或修改公告";
-  if (ME.entry !== "lan") return "仅内网管理员入口可发布、编辑或撤下公告（不随公网平台操作开放）";
-  if (!ME.scopes?.includes("admin")) return "当前会话缺少管理员（admin）作用域，仅可只读查看";
+  if (!LIVE || !ME?.admin) return t("admin.announce_ro_admin_only");
+  if (D?.server?.role === "standby") return t("admin.announce_ro_standby");
+  if (LANOFF()) return t("admin.announce_ro_lan_off");
+  if (ME.entry !== "lan") return t("admin.announce_ro_entry");
+  if (!ME.scopes?.includes("admin")) return t("admin.announce_ro_scope");
   return "";
 }
 
@@ -68,7 +70,7 @@ function annPoolScopeValue(p) {
 }
 
 function announceScopeOptions(currentScope = "all") {
-  const opts = [{value: "all", label: "全员可见（所有登录用户）"}];
+  const opts = [{value: "all", label: t("admin.announce_scope_all_opt")}];
   const seen = new Set(["all"]);
   for (const p of D?.pool?.pools || []) {
     if (!p?.id && !p?.host_id) continue;
@@ -76,8 +78,8 @@ function announceScopeOptions(currentScope = "all") {
     if (seen.has(val)) continue;
     seen.add(val);
     const pid = val.slice(5);
-    const name = p.label || (pid === "pool" ? "默认池" : pid);
-    opts.push({value: val, label: `算力池 · ${name}（${val}）`});
+    const name = p.label || (pid === "pool" ? t("admin.announce_default_pool") : pid);
+    opts.push({value: val, label: t("admin.announce_scope_pool_opt", {name, val})});
   }
   for (const h of D?.hosts || []) {
     if (!h?.id) continue;
@@ -85,18 +87,18 @@ function announceScopeOptions(currentScope = "all") {
       const pval = `pool:${h.pool_id}`;
       if (!seen.has(pval)) {
         seen.add(pval);
-        opts.push({value: pval, label: `算力池 · ${h.pool_label || h.pool_id}（${pval}）`});
+        opts.push({value: pval, label: t("admin.announce_scope_pool_opt", {name: h.pool_label || h.pool_id, val: pval})});
       }
     }
     if (h.pool || isPoolId(h.id) || h.id === DOMAIN_ID) continue;
     const hval = `host:${h.id}`;
     if (seen.has(hval)) continue;
     seen.add(hval);
-    const lbl = h.label && h.label !== h.id ? `${h.label}（${h.id}）` : h.id;
-    opts.push({value: hval, label: `主机 · ${lbl}`});
+    const lbl = h.label && h.label !== h.id ? (langResolved() === "en" ? `${h.label} (${h.id})` : `${h.label}（${h.id}）`) : h.id;
+    opts.push({value: hval, label: t("admin.announce_scope_host_opt", {name: lbl})});
   }
   if (currentScope && !seen.has(currentScope)) {
-    opts.push({value: currentScope, label: `${announceScopeLabel(currentScope, D)}（原范围）`});
+    opts.push({value: currentScope, label: t("admin.announce_scope_orig_opt", {label: announceScopeLabel(currentScope, D)})});
   }
   return opts;
 }
@@ -210,25 +212,25 @@ function annComputeWindow(f, nowSec = Date.now() / 1000) {
   let startSec = Math.floor(nowSec);
   if (f.startMode === "keep" && finiteNum(f.origStartsAt) != null) startSec = Math.floor(f.origStartsAt);
   else if (f.startMode === "custom") startSec = annPartsToEpoch(f.startDate, f.startHour, f.startMin);
-  if (startSec == null) return {startSec: null, endSec: null, err: "请选择有效的定时开始时间"};
+  if (startSec == null) return {startSec: null, endSec: null, err: t("admin.announce_err_start_invalid")};
   let endSec = null;
   if (f.durMode === "none") {
     endSec = null;
   } else if (f.durMode === "custom") {
     endSec = annPartsToEpoch(f.endDate, f.endHour, f.endMin);
-    if (endSec == null) return {startSec, endSec: null, err: "请选择有效的自定义到期时间"};
+    if (endSec == null) return {startSec, endSec: null, err: t("admin.announce_err_end_invalid")};
   } else {
     const durS = ANN_DUR_SECONDS[f.durMode] || 86400;
     endSec = startSec + durS;
   }
   if (endSec != null && endSec <= Math.max(startSec, nowSec)) {
     return {startSec, endSec, err: f.startMode === "keep" && f.durMode !== "custom"
-      ? "按原开始时刻算出的到期时间已过去，请延长有效期或改选「立即生效」"
-      : "到期时间必须晚于开始时间和当前时间"};
+      ? t("admin.announce_err_end_past_keep")
+      : t("admin.announce_err_end_past")};
   }
   if (f.level === "urgent") {
     if (endSec == null || endSec - startSec > ANN_URGENT_MAX_S) {
-      return {startSec, endSec, err: "紧急公告必须设置到期时间，且距开始最长 24 小时"};
+      return {startSec, endSec, err: t("admin.announce_err_urgent_dur")};
     }
   }
   return {startSec, endSec, err: ""};
@@ -236,25 +238,26 @@ function annComputeWindow(f, nowSec = Date.now() / 1000) {
 
 function announceValidate(f, nowSec = Date.now() / 1000) {
   const title = (f.title || "").trim(), body = (f.body || "").trim(), link = (f.link || "").trim();
-  if (title.length > 80) return {field: "title", err: "标题最多 80 字"};
-  if (!body) return {field: "body", err: "请填写公告正文"};
-  if (body.length > 500) return {field: "body", err: "公告正文最多 500 字"};
-  if (link.length > 2048) return {field: "link", err: "链接最多 2048 字"};
-  if (link && !safeAnnounceLink(link)) return {field: "link", err: "链接仅支持 #/…、单斜线开头的站内路径或 http(s):// 地址"};
+  if (title.length > 80) return {field: "title", err: t("admin.announce_err_title_len")};
+  if (!body) return {field: "body", err: t("admin.announce_err_body_req")};
+  if (body.length > 500) return {field: "body", err: t("admin.announce_err_body_len")};
+  if (link.length > 2048) return {field: "link", err: t("admin.announce_err_link_len")};
+  if (link && !safeAnnounceLink(link)) return {field: "link", err: t("admin.announce_err_link_fmt")};
   const scopeOpts = announceScopeOptions(f.scope);
-  if (!scopeOpts.some(o => o.value === f.scope)) return {field: "scope", err: "请从列表选择有效的可见范围"};
+  if (!scopeOpts.some(o => o.value === f.scope)) return {field: "scope", err: t("admin.announce_err_scope")};
   const win = annComputeWindow(f, nowSec);
   const field = win.startSec == null ? "startDate" : f.durMode === "custom" ? "endDate" : "durMode";
   return {field: win.err ? field : "", err: win.err};
 }
 
 function annAdvancedSummary(f) {
-  const at = prefix => `${f[prefix + "Date"] || "待选日期"} ${f[prefix + "Hour"]}:${f[prefix + "Min"]}`;
-  const start = f.startMode === "now" ? "立即生效" : (f.startMode === "keep" ? safeTs(f.origStartsAt) : at("start")) + " 生效";
-  const duration = f.durMode === "custom" ? at("end") + " 到期" : ANN_DUR_LABELS[f.durMode];
+  const at = prefix => `${f[prefix + "Date"] || t("admin.announce_pick_date")} ${f[prefix + "Hour"]}:${f[prefix + "Min"]}`;
+  const start = f.startMode === "now" ? t("admin.announce_start_now")
+    : t("admin.announce_start_at", {at: f.startMode === "keep" ? safeTs(f.origStartsAt) : at("start")});
+  const duration = f.durMode === "custom" ? t("admin.announce_end_at", {at: at("end")}) : annDurLabel(f.durMode);
   const short = text => text.length > 24 ? text.slice(0, 23) + "…" : text;
   return [announceScopeLabel(f.scope, D), start, duration, short(f.title.trim()), short(f.link.trim()),
-    !f.dismissible && "不可关闭", f.notify && "同步手机推送"].filter(Boolean).join(" · ");
+    !f.dismissible && t("admin.announce_no_dismiss"), f.notify && t("admin.announce_sync_push")].filter(Boolean).join(" · ");
 }
 
 function annHourMinSelects(prefix, hourVal, minVal, dis) {
@@ -265,10 +268,10 @@ function annHourMinSelects(prefix, hourVal, minVal, dis) {
     mins.push(pad(curMin));
     mins.sort();
   }
-  const hOpts = Array.from({length: 24}, (_, h) => `<option value="${pad(h)}"${pad(h) === hourVal ? " selected" : ""}>${pad(h)} 时</option>`).join("");
-  const mOpts = mins.map(m => `<option value="${m}"${m === minVal ? " selected" : ""}>${m} 分</option>`).join("");
-  return `<select class="ain" data-annf="${prefix}Hour" aria-label="${prefix === "start" ? "开始小时" : "到期小时"}"${dis}>${hOpts}</select>`
-    + `<select class="ain" data-annf="${prefix}Min" aria-label="${prefix === "start" ? "开始分钟" : "到期分钟"}"${dis}>${mOpts}</select>`;
+  const hOpts = Array.from({length: 24}, (_, h) => `<option value="${pad(h)}"${pad(h) === hourVal ? " selected" : ""}>${esc(t("admin.announce_hour_opt", {h: pad(h)}))}</option>`).join("");
+  const mOpts = mins.map(m => `<option value="${m}"${m === minVal ? " selected" : ""}>${esc(t("admin.announce_min_opt", {m}))}</option>`).join("");
+  return `<select class="ain" data-annf="${prefix}Hour" aria-label="${esc(t(prefix === "start" ? "admin.announce_start_hour_aria" : "admin.announce_end_hour_aria"))}"${dis}>${hOpts}</select>`
+    + `<select class="ain" data-annf="${prefix}Min" aria-label="${esc(t(prefix === "start" ? "admin.announce_start_min_aria" : "admin.announce_end_min_aria"))}"${dis}>${mOpts}</select>`;
 }
 
 function announceRowStatus(row, nowSec = Date.now() / 1000) {
@@ -277,31 +280,51 @@ function announceRowStatus(row, nowSec = Date.now() / 1000) {
   const stTxt = safeTs(st) || "—";
   const edTxt = safeTs(ed);
   if (st > nowSec) {
-    return {code: "scheduled", label: "定时待生效", badgeCls: "b-acc", windowTxt: `${stTxt} 生效` + (edTxt ? ` → ${edTxt}` : " · 长期有效")};
+    return {
+      code: "scheduled",
+      label: t("admin.announce_st_scheduled"),
+      badgeCls: "b-acc",
+      windowTxt: edTxt ? t("admin.announce_win_sched_end", {st: stTxt, ed: edTxt}) : t("admin.announce_win_sched_none", {st: stTxt}),
+    };
   }
   if (ed != null && nowSec >= ed) {
-    return {code: "expired", label: "已到期", badgeCls: "b-mute", windowTxt: `${stTxt} → ${edTxt || "—"}`};
+    return {code: "expired", label: t("admin.announce_st_expired"), badgeCls: "b-mute", windowTxt: `${stTxt} → ${edTxt || "—"}`};
   }
-  return {code: "active", label: "生效中", badgeCls: "b-ok", windowTxt: `${stTxt} 起` + (edTxt ? ` → ${edTxt} 到期` : " · 长期有效")};
+  return {
+    code: "active",
+    label: t("admin.announce_st_active"),
+    badgeCls: "b-ok",
+    windowTxt: edTxt ? t("admin.announce_win_active_end", {st: stTxt, ed: edTxt}) : t("admin.announce_win_active_none", {st: stTxt}),
+  };
+}
+
+function annWinPreviewText(f) {
+  const win = annComputeWindow(f);
+  if (win.err || win.startSec == null) return "";
+  return t("admin.announce_win_preview", {
+    start: f.startMode === "now" ? t("admin.announce_win_now_save") : (safeTs(win.startSec) || "—"),
+    end: win.endSec != null ? t("admin.announce_win_end_at", {ts: safeTs(win.endSec)}) : t("admin.announce_win_end_none"),
+  });
 }
 
 function annFormSecHtml(st, canW, dis) {
   const f = st.form, isEdit = st.mode === "edit", isUrgent = f.level === "urgent";
-  const tplsHtml = `<div class="ann-tpls" role="group" aria-label="快捷模板">${ANNOUNCE_TEMPLATES.map(t =>
-    `<button type="button" class="btn mini-btn ann-tpl" data-ann-tpl="${t.id}"${dis} ${tip(`填充「${t.label}」草稿（仅填表单，不触发真实维护或暂停）`)}>+ ${esc(t.label)}</button>`
-  ).join("")}</div>`;
-  const lvHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>公告级别</span><span class="sm mut">${isUrgent ? "红色强提醒 · 强制展示不可关闭 · 最长 24 小时" : f.level === "warn" ? "黄色提醒 · CLI 同步提示一次" : "蓝色常规通知"}</span></div>`
-    + `<div class="ann-lv-seg" role="radiogroup" aria-label="公告级别">${[
-      ["info", "通知（蓝）"],
-      ["warn", "注意（黄）"],
-      ["urgent", "紧急（红）"],
+  const tplsHtml = `<div class="ann-tpls" role="group" aria-label="${esc(t("admin.announce_tpl_group_aria"))}">${ANNOUNCE_TEMPLATES.map(tpl => {
+    const lbl = t(tpl.labelKey);
+    return `<button type="button" class="btn mini-btn ann-tpl" data-ann-tpl="${tpl.id}"${dis} ${tip(t("admin.announce_tpl_tip", {label: lbl}))}>+ ${esc(lbl)}</button>`;
+  }).join("")}</div>`;
+  const lvHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>${esc(t("admin.announce_lv_lbl"))}</span><span class="sm mut">${esc(t(isUrgent ? "admin.announce_lv_hint_urgent" : f.level === "warn" ? "admin.announce_lv_hint_warn" : "admin.announce_lv_hint_info"))}</span></div>`
+    + `<div class="ann-lv-seg" role="radiogroup" aria-label="${esc(t("admin.announce_lv_lbl"))}">${[
+      ["info", t("admin.announce_lv_opt_info")],
+      ["warn", t("admin.announce_lv_opt_warn")],
+      ["urgent", t("admin.announce_lv_opt_urgent")],
     ].map(([k, lbl]) => {
       const m = announceLevelMeta(k), on = f.level === k;
-      return `<button type="button" class="ann-lv-opt${on ? " on" : ""}" role="radio" aria-checked="${on}" data-ann-act="level" data-v="${k}"${dis}>${m.svg}<span>${lbl}</span></button>`;
+      return `<button type="button" class="ann-lv-opt${on ? " on" : ""}" role="radio" aria-checked="${on}" data-ann-act="level" data-v="${k}"${dis}>${m.svg}<span>${esc(lbl)}</span></button>`;
     }).join("")}</div></div>`;
   const scopeOpts = announceScopeOptions(f.scope);
   const scopeCtl = scopeOpts.length <= 4
-    ? `<div class="ann-chips" id="ann-scope" role="radiogroup" aria-label="可见范围">${scopeOpts.map(o => {
+    ? `<div class="ann-chips" id="ann-scope" role="radiogroup" aria-label="${esc(t("admin.announce_scope_lbl"))}">${scopeOpts.map(o => {
         const on = o.value === f.scope;
         return `<button type="button" class="ann-chip${on ? " on" : ""}" role="radio" aria-checked="${on}" data-ann-act="scope" data-v="${esc(o.value)}"${dis}>${esc(o.label)}</button>`;
       }).join("")}</div>`
@@ -312,65 +335,62 @@ function annFormSecHtml(st, canW, dis) {
         active: true,
         options: scopeOpts.map(o => ({value: o.value, label: o.label})),
         open: popIs("menu:fm:ann:scope", ""),
-        ariaLabel: "可见范围",
+        ariaLabel: t("admin.announce_scope_lbl"),
         cls: "fm-form",
         attrs: dis.trim(),
       });
-  const scopeHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>可见范围</span><span class="sm mut">限定池/主机时仅对应可见成员与管理员可见</span></div>${scopeCtl}</div>`;
-  const titleHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-title"><span>标题（可选）</span><span class="sm mut num" id="ann-title-cnt">${(f.title || "").trim().length}/80</span></label>`
-    + `<input class="ain" id="ann-title" type="text" data-annf="title" maxlength="80" value="${esc(f.title)}" placeholder="如 共享盘清理 / 计划维护预告（纯文本）" autocomplete="off"${dis}></div>`;
-  const bodyHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-body"><span>正文（必填，纯文本）</span><span class="sm mut num" id="ann-body-cnt">${(f.body || "").trim().length}/500</span></label>`
-    + `<textarea class="ann-ta" id="ann-body" data-annf="body" maxlength="500" rows="3" placeholder="简明说明影响范围、时间与需要成员配合的动作…"${dis}>${esc(f.body)}</textarea></div>`;
+  const scopeHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>${esc(t("admin.announce_scope_lbl"))}</span><span class="sm mut">${esc(t("admin.announce_scope_hint"))}</span></div>${scopeCtl}</div>`;
+  const titleHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-title"><span>${esc(t("admin.announce_title_lbl"))}</span><span class="sm mut num" id="ann-title-cnt">${(f.title || "").trim().length}/80</span></label>`
+    + `<input class="ain" id="ann-title" type="text" data-annf="title" maxlength="80" value="${esc(f.title)}" placeholder="${esc(t("admin.announce_title_ph"))}" autocomplete="off"${dis}></div>`;
+  const bodyHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-body"><span>${esc(t("admin.announce_body_lbl"))}</span><span class="sm mut num" id="ann-body-cnt">${(f.body || "").trim().length}/500</span></label>`
+    + `<textarea class="ann-ta" id="ann-body" data-annf="body" maxlength="500" rows="3" placeholder="${esc(t("admin.announce_body_ph"))}"${dis}>${esc(f.body)}</textarea></div>`;
   const startModes = isEdit && finiteNum(f.origStartsAt) != null
-    ? [["keep", `保持原开始（${safeTs(f.origStartsAt)}）`], ["now", "改为立即生效"], ["custom", "自定义时刻"]]
-    : [["now", "立即生效"], ["+1h", "1 小时后"], ["custom", "定时开始"]];
+    ? [["keep", t("admin.announce_start_keep", {ts: safeTs(f.origStartsAt)})], ["now", t("admin.announce_start_to_now")], ["custom", t("admin.announce_start_custom")]]
+    : [["now", t("admin.announce_start_now")], ["+1h", t("admin.announce_start_1h")], ["custom", t("admin.announce_start_sched")]];
   const startPicker = f.startMode === "custom"
-    ? `<div class="ann-dt"><input class="ain" type="date" data-annf="startDate" value="${esc(f.startDate)}" aria-label="开始日期"${dis}>${annHourMinSelects("start", f.startHour, f.startMin, dis)}</div>`
+    ? `<div class="ann-dt"><input class="ain" type="date" data-annf="startDate" value="${esc(f.startDate)}" aria-label="${esc(t("admin.announce_start_date_aria"))}"${dis}>${annHourMinSelects("start", f.startHour, f.startMin, dis)}</div>`
     : "";
-  const startHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>开始时间</span></div>`
+  const startHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>${esc(t("admin.announce_start_lbl"))}</span></div>`
     + `<div class="ann-chips">${startModes.map(([k, lbl]) =>
       `<button type="button" class="ann-chip${f.startMode === k ? " on" : ""}" data-ann-act="startMode" data-v="${k}"${dis}>${esc(lbl)}</button>`
     ).join("")}</div>${startPicker}</div>`;
-  const durChoices = Object.entries(ANN_DUR_LABELS).map(([k, label]) =>
-    [k, label, isUrgent && (k === "3d" || k === "none")]);
+  const durChoices = ANN_DUR_ORDER.map(k => [k, annDurLabel(k), isUrgent && (k === "3d" || k === "none")]);
   const endPicker = f.durMode === "custom"
-    ? `<div class="ann-dt"><input class="ain" type="date" data-annf="endDate" value="${esc(f.endDate)}" aria-label="到期日期"${dis}>${annHourMinSelects("end", f.endHour, f.endMin, dis)}</div>`
+    ? `<div class="ann-dt"><input class="ain" type="date" data-annf="endDate" value="${esc(f.endDate)}" aria-label="${esc(t("admin.announce_end_date_aria"))}"${dis}>${annHourMinSelects("end", f.endHour, f.endMin, dis)}</div>`
     : "";
-  const win = annComputeWindow(f);
-  const winPreview = !win.err && win.startSec != null
-    ? `生效窗口：${f.startMode === "now" ? "保存后立即生效" : (safeTs(win.startSec) || "—")} → ${win.endSec != null ? `${safeTs(win.endSec)} 到期` : "长期有效（手动撤下前持续展示）"}`
-    : "";
-  const durHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>有效期（从开始时间算起）</span>${isUrgent ? '<span class="sm" style="color:var(--bad)">紧急最长 24h</span>' : ""}</div>`
+  const winPreview = annWinPreviewText(f);
+  const durHtml = `<div class="ann-fgrp"><div class="ann-flbl"><span>${esc(t("admin.announce_dur_lbl"))}</span>${isUrgent ? `<span class="sm" style="color:var(--bad)">${esc(t("admin.announce_dur_urgent_cap"))}</span>` : ""}</div>`
     + `<div class="ann-chips">${durChoices.map(([k, lbl, lock]) =>
-      `<button type="button" class="ann-chip${f.durMode === k ? " on" : ""}" data-ann-act="durMode" data-v="${k}"${!canW || st.busy || lock ? " disabled" : ""}${lock ? " " + tip("紧急公告必须设置到期时间，最长 24 小时") : ""}>${esc(lbl)}</button>`
+      `<button type="button" class="ann-chip${f.durMode === k ? " on" : ""}" data-ann-act="durMode" data-v="${k}"${!canW || st.busy || lock ? " disabled" : ""}${lock ? " " + tip(t("admin.announce_dur_urgent_tip")) : ""}>${esc(lbl)}</button>`
     ).join("")}</div>${endPicker}`
     + `<div class="sm mut" id="ann-win-preview" style="margin-top:3px">${esc(winPreview)}</div></div>`;
-  const linkHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-link"><span>跳转链接（可选）</span><span class="sm mut">支持 #/…、/站内路径 或 https://…</span></label>`
-    + `<input class="ain" id="ann-link" type="text" data-annf="link" maxlength="2048" value="${esc(f.link)}" placeholder="如 #/disk 或 https://…" autocomplete="off"${dis}></div>`;
+  const linkHtml = `<div class="ann-fgrp"><label class="ann-flbl" for="ann-link"><span>${esc(t("admin.announce_link_lbl"))}</span><span class="sm mut">${esc(t("admin.announce_link_hint"))}</span></label>`
+    + `<input class="ain" id="ann-link" type="text" data-annf="link" maxlength="2048" value="${esc(f.link)}" placeholder="${esc(t("admin.announce_link_ph"))}" autocomplete="off"${dis}></div>`;
   const disChecked = !isUrgent && !!f.dismissible;
   const checksHtml = `<div class="ann-checks">`
     + `<label class="ann-ck${isUrgent || !canW ? " dis" : ""}"><input type="checkbox" data-annf="dismissible"${disChecked ? " checked" : ""}${!canW || st.busy || isUrgent ? " disabled" : ""}>`
-    + `<span><b>允许用户关闭横幅</b><br><span class="sm mut">${isUrgent ? "紧急公告强制展示，不可关闭" : "关闭状态按账号独立保存在本机浏览器，不影响其他账号"}</span></span></label>`
+    + `<span><b>${esc(t("admin.announce_dismiss_title"))}</b><br><span class="sm mut">${esc(t(isUrgent ? "admin.announce_dismiss_hint_urgent" : "admin.announce_dismiss_hint"))}</span></span></label>`
     + (!isEdit
       ? `<label class="ann-ck${!canW ? " dis" : ""}"><input type="checkbox" data-annf="notify"${f.notify ? " checked" : ""}${dis}>`
-        + `<span><b>同步手机推送</b><br><span class="sm mut">默认不勾选；勾选后按可见范围推送（沿用告警通道与个人静音，即时推送间隔至少 1 分钟，定时公告在生效后采集轮次推送）</span></span></label>`
-      : `<div class="sm mut">编辑现有公告不重复触发手机推送；如需再次推送请撤下后新建。</div>`)
+        + `<span><b>${esc(t("admin.announce_sync_push"))}</b><br><span class="sm mut">${esc(t("admin.announce_notify_hint"))}</span></span></label>`
+      : `<div class="sm mut">${esc(t("admin.announce_notify_edit_note"))}</div>`)
     + `</div>`;
   const {err: vErr, field} = canW ? announceValidate(f) : {err: "", field: ""};
   const advError = field && field !== "body";
   const actRow = canW
     ? `<div class="rn" style="margin-top:4px">`
-      + `<button type="button" class="btn pri" id="ann-submit" data-ann-act="save"${st.busy || !!vErr ? " disabled" : ""}>${st.busy && !st.removingId ? "保存中…" : isEdit ? "保存修改" : "发布公告"}</button>`
+      + `<button type="button" class="btn pri" id="ann-submit" data-ann-act="save"${st.busy || !!vErr ? " disabled" : ""}>${esc(st.busy && !st.removingId ? t("common.saving") : isEdit ? t("member.acct_ext_save_edit") : t("admin.announce_btn_publish"))}</button>`
       + (isEdit
-        ? `<button type="button" class="btn" data-ann-act="cancel-edit"${st.busy ? " disabled" : ""}>取消编辑</button>`
-        : `<button type="button" class="btn" data-ann-act="reset"${st.busy ? " disabled" : ""}>清空草稿</button>`)
+        ? `<button type="button" class="btn" data-ann-act="cancel-edit"${st.busy ? " disabled" : ""}>${esc(t("admin.announce_btn_cancel_edit"))}</button>`
+        : `<button type="button" class="btn" data-ann-act="reset"${st.busy ? " disabled" : ""}>${esc(t("admin.announce_btn_clear"))}</button>`)
       + `<span class="sm mut" id="ann-verr"${advError ? " data-advanced" : ""} role="status">${esc(vErr)}</span></div>`
     : `<div class="sm mut">${esc(announceReadonlyTip())}</div>`;
-  const feedback = (st.note ? `<div class="rn-state" role="status">${esc(st.note)}</div>` : "")
-    + (st.err ? `<div class="rn-err" role="alert">${esc(st.err)}</div>` : "");
+  const noteTxt = annMsgText(st.note), errTxt = annMsgText(st.err);
+  const feedback = (noteTxt ? `<div class="rn-state" role="status">${esc(noteTxt)}</div>` : "")
+    + (errTxt ? `<div class="rn-err" role="alert">${esc(errTxt)}</div>` : "");
   const open = f.advOpen || f.advDirty || advError;
   const advanced = `<details class="dfold pl-adv" id="ann-adv"${open ? " open" : ""}>`
-    + `<summary><b>高级选项</b><span class="sm mut" id="ann-adv-summary">${esc(annAdvancedSummary(f))}</span></summary>`
+    + `<summary><b>${esc(t("admin.announce_adv_title"))}</b><span class="sm mut" id="ann-adv-summary">${esc(annAdvancedSummary(f))}</span></summary>`
     + tplsHtml + `<div class="ann-form">${titleHtml}${scopeHtml}${startHtml}${durHtml}${linkHtml}${checksHtml}</div></details>`;
   return `<div class="ann-form">${feedback}${lvHtml}${bodyHtml}${actRow}${advanced}</div>`;
 }
@@ -380,23 +400,23 @@ function annListSecHtml(st, canW) {
   const sysRows = (D?.announcements || []).filter(r => r && r.source && r.source !== "manual");
   const sysHtml = sysRows.length
     ? `<div class="ann-sys-list">${sysRows.map(r => {
-        const srcLbl = r.source === "maint" ? "系统联动 · 计划维护" : "系统联动 · 暂停放行";
+        const srcLbl = t(r.source === "maint" ? "admin.announce_sys_maint" : "admin.announce_sys_pause");
         const endFull = safeTs(r.ends_at);
         return `<div class="ann-sys-row" data-mk="annsys:${esc(r.id)}">`
-          + `<div class="ann-card-hd"><span class="badge b-warn">注意</span><span class="badge b-mute">${esc(srcLbl)}</span>`
+          + `<div class="ann-card-hd"><span class="badge b-warn">${esc(t("common.ann_lv_warn"))}</span><span class="badge b-mute">${esc(srcLbl)}</span>`
           + (r.scope && r.scope !== "all" ? `<span class="ann-tag">${esc(announceScopeLabel(r.scope, D))}</span>` : "")
-          + `<span class="sm mut" style="margin-left:auto">自动生效与撤下（不可在此编辑）</span></div>`
+          + `<span class="sm mut" style="margin-left:auto">${esc(t("admin.announce_sys_readonly"))}</span></div>`
           + `<div class="ann-card-bd">${r.title ? `<b>${esc(r.title)}</b> ` : ""}${esc(r.body || "")}</div>`
-          + (endFull ? `<div class="ann-card-ft"><span>预计至 ${esc(endFull)}</span></div>` : "")
+          + (endFull ? `<div class="ann-card-ft"><span>${esc(t("admin.announce_sys_until", {ts: endFull}))}</span></div>` : "")
           + `</div>`;
       }).join("")}</div>`
     : "";
   if (st.loading && !Array.isArray(st.list)) {
-    return sysHtml + `<div class="empty">正在读取手工公告列表…</div>`;
+    return sysHtml + `<div class="empty">${esc(t("admin.announce_list_loading"))}</div>`;
   }
   const rows = Array.isArray(st.list) ? st.list : [];
   if (!rows.length) {
-    return sysHtml + `<div class="empty">当前没有未撤下的手工公告。</div>`;
+    return sysHtml + `<div class="empty">${esc(t("admin.announce_list_empty"))}</div>`;
   }
   const order = {active: 0, scheduled: 1, expired: 2};
   const enriched = rows.map(r => ({r, st: announceRowStatus(r, nowSec)}))
@@ -406,24 +426,27 @@ function annListSecHtml(st, canW) {
     const isEditing = st.mode === "edit" && st.editId === r.id;
     const isRemoving = st.removingId === r.id;
     const lk = safeAnnounceLink(r.link);
-    const rmLabel = isRemoving ? "撤下中…" : rs.code === "scheduled" ? "取消定时" : rs.code === "expired" ? "移除" : "提前撤下";
+    const rmLabel = isRemoving ? t("admin.announce_rm_busy")
+      : rs.code === "scheduled" ? t("admin.announce_rm_cancel_sched")
+      : rs.code === "expired" ? t("admin.announce_rm_expired")
+      : t("admin.announce_rm_now");
     const acts = canW
       ? `<span class="ann-card-acts">`
-        + `<button type="button" class="btn mini-btn" data-ann-act="edit" data-id="${esc(r.id)}"${st.busy ? " disabled" : ""}>${isEditing ? "编辑中" : "编辑"}</button>`
-        + `<button type="button" class="btn mini-btn" data-ann-act="remove" data-id="${esc(r.id)}"${st.busy ? " disabled" : ""}>${rmLabel}</button>`
+        + `<button type="button" class="btn mini-btn" data-ann-act="edit" data-id="${esc(r.id)}"${st.busy ? " disabled" : ""}>${esc(t(isEditing ? "admin.announce_btn_editing" : "admin.announce_btn_edit"))}</button>`
+        + `<button type="button" class="btn mini-btn" data-ann-act="remove" data-id="${esc(r.id)}"${st.busy ? " disabled" : ""}>${esc(rmLabel)}</button>`
         + `</span>`
       : "";
     return `<div class="ann-card${isEditing ? " ed" : ""}${rs.code === "expired" ? " exp" : ""}" data-mk="annrow:${esc(r.id)}" data-ann-row="${esc(r.id)}" data-ann-state="${rs.code}">`
       + `<div class="ann-card-hd"><span class="badge ${lv.badgeCls}">${esc(lv.label)}</span>`
       + `<span class="badge ${rs.badgeCls}">${esc(rs.label)}</span>`
       + `<span class="ann-tag">${esc(announceScopeLabel(r.scope, D))}</span>`
-      + (!r.dismissible || r.level === "urgent" ? `<span class="ann-tag">不可关闭</span>` : "")
+      + (!r.dismissible || r.level === "urgent" ? `<span class="ann-tag">${esc(t("admin.announce_no_dismiss"))}</span>` : "")
       + `${acts}</div>`
       + (r.title ? `<div style="font-weight:650;font-size:13px">${esc(r.title)}</div>` : "")
       + `<div class="ann-card-bd">${esc(r.body || "")}</div>`
       + `<div class="ann-card-ft"><span class="num">${esc(rs.windowTxt)}</span>`
-      + (r.by ? `<span>发布人：${esc(r.by)}</span>` : "")
-      + (lk ? `<a class="ann-link" href="${esc(resolveAnnounceHref(lk, false))}"${lk.external ? ' target="_blank" rel="noopener noreferrer"' : ""}>链接${lk.external ? " ↗" : " →"}</a>` : "")
+      + (r.by ? `<span>${esc(t("admin.announce_row_by", {by: r.by}))}</span>` : "")
+      + (lk ? `<a class="ann-link" href="${esc(resolveAnnounceHref(lk, false))}"${lk.external ? ' target="_blank" rel="noopener noreferrer"' : ""}>${esc(t("admin.announce_row_link"))}${lk.external ? " ↗" : " →"}</a>` : "")
       + `</div></div>`;
   }).join("");
   return sysHtml + `<div class="ann-list">${cards}</div>`;
@@ -440,19 +463,19 @@ function announceDrawer() {
   const schN = rows.filter(r => announceRowStatus(r, nowSec).code === "scheduled").length;
   const expN = rows.length - actN - schN;
   const listCountSummary = rows.length
-    ? `<span class="sm mut num">生效中 ${actN} · 定时 ${schN} · 已到期 ${expN}</span>`
+    ? `<span class="sm mut num">${esc(t("admin.announce_list_summary", {active: actN, sched: schN, exp: expN}))}</span>`
     : "";
   return dHead(
     `<span class="fav">${icon("bell")}</span>`,
-    "全站公告",
-    canW ? "工作台、项目页顶栏与 CLI 双端同步触达" : announceReadonlyTip()
+    t("common.nav_announcements"),
+    canW ? t("admin.announce_drawer_sub") : announceReadonlyTip()
   )
     + `<div class="db">`
-    + dSec(isEdit ? "编辑手工公告" : "发布新公告", annFormSecHtml(st, canW, dis), helpTip("announcements"))
-    + dSec(`手工公告列表（${rows.length}）`, annListSecHtml(st, canW), listCountSummary)
+    + dSec(t(isEdit ? "admin.announce_sec_edit" : "admin.announce_sec_new"), annFormSecHtml(st, canW, dis), helpTip("announcements"))
+    + dSec(t("admin.announce_list_hd", {n: rows.length}), annListSecHtml(st, canW), listCountSummary)
     + `</div>`
-    + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose${st.busy ? " disabled" : ""}>关闭</button>`
-    + (!canW ? `<span class="sm mut">${esc(announceReadonlyTip())}</span>` : `<span class="sm mut">到期自动下线，也可随时提前撤下</span>`)
+    + `<footer class="dft"><div class="rn"><button class="btn" type="button" data-dclose${st.busy ? " disabled" : ""}>${esc(t("common.close"))}</button>`
+    + (!canW ? `<span class="sm mut">${esc(announceReadonlyTip())}</span>` : `<span class="sm mut">${esc(t("admin.announce_ft_hint"))}</span>`)
     + `</div></footer>`;
 }
 
@@ -476,12 +499,7 @@ function announceSyncLiveDom() {
   const sb = document.getElementById("ann-submit");
   if (sb) sb.disabled = ANN_DRW.busy || !!vErr;
   const wp = document.getElementById("ann-win-preview");
-  if (wp) {
-    const win = annComputeWindow(f);
-    wp.textContent = !win.err && win.startSec != null
-      ? `生效窗口：${f.startMode === "now" ? "保存后立即生效" : (safeTs(win.startSec) || "—")} → ${win.endSec != null ? `${safeTs(win.endSec)} 到期` : "长期有效（手动撤下前持续展示）"}`
-      : "";
-  }
+  if (wp) wp.textContent = annWinPreviewText(f);
 }
 
 function announceInput(el, how) {
@@ -506,14 +524,14 @@ function announceInput(el, how) {
 
 function announceApplyTemplate(tplId) {
   if (!ANN_DRW || !canAnnounceWrite() || ANN_DRW.busy) return;
-  const tpl = ANNOUNCE_TEMPLATES.find(t => t.id === tplId);
+  const tpl = ANNOUNCE_TEMPLATES.find(x => x.id === tplId);
   if (!tpl) return;
   const f = annBlankForm();
   f.advDirty = true;
   f.level = tpl.level;
   f.durMode = tpl.dur;
-  f.title = tpl.title;
-  f.body = tpl.body;
+  f.title = t(tpl.titleKey);
+  f.body = t(tpl.bodyKey);
   f.dismissible = tpl.level !== "urgent";
   f.notify = false;
   if (tpl.scopeKind === "firstPool") {
@@ -527,7 +545,7 @@ function announceApplyTemplate(tplId) {
   ANN_DRW.form = f;
   ANN_DRW.dirty = true;
   ANN_DRW.err = "";
-  ANN_DRW.note = `已填入「${tpl.label}」模板草稿，核对后点击「发布公告」生效。`;
+  ANN_DRW.note = {key: "admin.announce_note_tpl", params: {label: t(tpl.labelKey)}};
   render("keep");
 }
 
@@ -611,7 +629,7 @@ async function announceAct(act, d = {}) {
   if (act === "edit" && d.id) {
     const rows = Array.isArray(st.list) ? st.list : (D?.announcements_all || []);
     const row = rows.find(x => x && x.id === d.id);
-    if (!row) { st.err = "找不到这条手工公告，可能已被撤下"; return render("keep"); }
+    if (!row) { st.err = {key: "admin.announce_err_missing"}; return render("keep"); }
     st.mode = "edit";
     st.editId = row.id;
     st.form = annFormFromRow(row);
@@ -636,7 +654,7 @@ async function announceAct(act, d = {}) {
           st.form = annBlankForm();
           st.dirty = false;
         }
-        st.note = "已撤下该条手工公告。";
+        st.note = {key: "admin.announce_note_removed"};
         await announceRefreshAfterWrite(visit);
       }
     } catch (e) {
@@ -695,7 +713,7 @@ async function announceAct(act, d = {}) {
         st.editId = "";
         st.form = annBlankForm();
         st.dirty = false;
-        st.note = isEdit ? "公告修改已保存。" : "新公告已发布。";
+        st.note = {key: isEdit ? "admin.announce_note_updated" : "admin.announce_note_created"};
         await announceRefreshAfterWrite(visit);
       }
     } catch (e) {

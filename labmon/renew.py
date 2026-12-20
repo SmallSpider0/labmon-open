@@ -28,6 +28,7 @@ from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Protocol, TypedDict, TypeVar, cast
 
+from . import i18n
 from . import fleet as F
 from . import health as H
 from . import platform as P
@@ -897,17 +898,17 @@ def after(hid: str, label: str, lease_end: float | None,
     rc, out = start_worker(hid)
     if rc:
         raise P.PlatformError(f"worker 拉起失败（退出码 {rc}）")
-    notes.append("worker 已拉起")
+    notes.append(i18n.notice("worker_started"))
     drop_res = False
     if loss.get("fatal"):
-        notes.append(f"保持不放行：{_names(loss['fatal'])} 要用的本地文件已清空，处理后点「恢复放行」")
+        notes.append(i18n.notice("worker_held", jobs=_names(loss["fatal"])))
     elif (reservation := state()["res"].get(hid)) is not None:
         if reservation.get("state") == "held":
             raise P.PlatformError("启动期间主机进入保持不放行状态，请核对本地依赖后继续恢复")
         rc = _release(hid, ovr)
         if rc:
             raise P.PlatformError(f"worker 已拉起，解除预备失败（退出码 {rc}）")
-        notes.append("已恢复放行")
+        notes.append(i18n.notice("worker_ready"))
         drop_res = True
     now = round(t if t is not None else time.time())
     ready_wake = not loss.get("fatal")
@@ -925,4 +926,4 @@ def after(hid: str, label: str, lease_end: float | None,
     _update(finish)
     msg = f"{label} 续租完成" + (f"，新租期约到 {fmt_time(lease_end)}" if lease_end else "") + f"：{'；'.join(notes)}"
     _event(hid, msg, out.strip()[-400:])
-    return "；".join(notes)
+    return i18n.notice_parts(notes)

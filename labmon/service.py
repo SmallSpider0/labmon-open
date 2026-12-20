@@ -107,6 +107,12 @@ def _receipt(sent: _Receipt | None, names: list[str]) -> None:
 _Rendered = tuple[tuple[str, str], ...]
 
 
+def standby_notice(key: str, **params: object) -> i18n.Notice:
+    """主备切换推送、页面横幅与写请求拒绝共用同一条租约消息。"""
+    name = "errors." + key
+    return i18n.Notice(i18n.t(name, "zh-CN", **params), name, params)
+
+
 def _render(msgs: list[str], lang: str) -> _Rendered:
     """以实际发出的标题、正文去重。旧消息仍按全角冒号拆分。"""
     pairs = {}

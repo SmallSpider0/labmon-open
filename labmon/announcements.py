@@ -5,7 +5,7 @@ import secrets
 import sys
 from urllib.parse import urlsplit
 
-from . import lease, maint, service, state, users, util
+from . import i18n, lease, maint, service, state, users, util
 from .agent import HOST_ID_RE
 from .config import ConfigError, is_pool_id, pool_id_of
 from .worker.osutil import lock_file, unlock_file
@@ -118,7 +118,8 @@ def _ready(data: dict, now: float) -> bool:
 
 def _send(row: dict, recipients: list[str]) -> None:
     if recipients:
-        service.notify([f"【{row['title'] or '公告'}】{row['body']}"], to=recipients, cat="project_alert")
+        msg = i18n.notice("announcement", heading=row["title"] or i18n.notice("ann_default"), body=row["body"])
+        service.notify([msg], to=recipients, cat="project_alert")
 
 
 def push_due() -> None:
@@ -224,8 +225,8 @@ def announcements_view(who: users.Ident, now: float, *, overview_data: dict | No
             active.append(item)
     if current := maint.active(now):
         automatic = current.by == "hostmaint"
-        body = "宿主机维护重启中，预计几分钟内恢复，完成后自动解除。" if automatic else "维护期间看板可能短暂不可用。"
-        notice = _system("maint", "all", "看板计划维护", body, None if automatic else current.until)
+        body = i18n.t("notify.maint_auto" if automatic else "notify.maint_body", who.lang)
+        notice = _system("maint", "all", i18n.t("notify.maint_title", who.lang), body, None if automatic else current.until)
         if automatic:
             # 命令行按公告 ID 去重，每次重启都要能提醒。
             notice["id"] = f"maint:all:hostmaint:{current.started}"
@@ -233,8 +234,8 @@ def announcements_view(who: users.Ident, now: float, *, overview_data: dict | No
     for target, rule in (view.get("target_pause") or {}).items():
         scope = _scope(target)
         if _paused(rule, now) and _visible(scope, who, view):
-            title = "算力池暂停" if is_pool_id(target) else "主机暂停"
-            active.append(_system("target_pause", scope, title, f"{target} 已暂停放行新任务，获准项目除外。", rule.get("until")))
+            title = i18n.t("notify.paused_pool" if is_pool_id(target) else "notify.paused_host", who.lang)
+            active.append(_system("target_pause", scope, title, i18n.t("notify.paused_body", who.lang, target=target), rule.get("until")))
     active.sort(key=lambda r: (LEVELS.index(r["level"]), r["source"] == "manual", -r["created_at"]))
     result = {"announcements": active}
     if admin:
@@ -265,7 +266,7 @@ def hint(response: dict) -> None:
                     seen.update({r["id"]: True for r in fresh})
                     state.save_json(path, seen)
                     for r in fresh:
-                        print(f"[labmon] {r.get('title') or '公告'}：{r.get('body', '')}", file=sys.stderr)
+                        print(i18n.cli("announcement", heading=r.get("title") or i18n.cli("ann_default"), body=r.get("body", "")), file=sys.stderr)
             finally:
                 unlock_file(token)
     except (OSError, ValueError):

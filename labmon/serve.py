@@ -158,7 +158,7 @@ from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, effective_group_color, effective_project_color, group_count, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
+from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_FIXED_LIMIT, REPORT_KINDS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       events_sig, log_events, project_host_events, records, records_sig, report, report_headers, report_summary, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import cached_json, file_sig, snapshot, state_dir
@@ -314,7 +314,7 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
     """构造 /overview.json 响应缓存的 (稳定逻辑键, 易变版本签名)：覆盖所有影响 users.view(who, live_snapshot()) 的状态文件与权限维度。"""
     sd = state_dir()
     hf = hosts_file()
-    lkey = (str(sd), str(hf), who.name, who.role)
+    lkey = (str(sd), str(hf), who.name, who.role, who.lang)
     ver = (
         snap_sig,
         AN.cache_sig(),
@@ -402,7 +402,9 @@ def _ver_cache_load(
         perm_after = _perm_sig(who=cur)
         perm_changed = perm_after != perm_before
         if perm_after[1] != perm_before[1]:
-            cur = U.recheck(cur, need=need, admin=admin)
+            fresh = U.recheck(cur, need=need, admin=admin)
+            fresh.lang = cur.lang  # 本次请求采用鉴权时协商的展示语言
+            cur = fresh
         if attempt == 2:
             if perm_changed:
                 raise U.Denied(503, "权限或配置正在并发变更，请稍后重试")
@@ -442,7 +444,7 @@ def _proj_snap_entry(
     v_sig = CLP.viewer_pools_sig(viewer) if viewer is not None else ()
     full_sig: tuple[Any, ...] = (psig, v_sig)
     if viewer is not None:
-        full_sig += (_vis_cache_parts(viewer), AN.cache_sig())
+        full_sig += (_vis_cache_parts(viewer), AN.cache_sig(), viewer.lang)
     pkey = f"{f}::{(viewer.name, viewer.role) if viewer is not None else '*'}"
     hit = _lru_get(_PROJ_SNAP_CACHE, pkey)
     if hit is not None and hit[0] == full_sig:
@@ -1730,7 +1732,14 @@ class Handler(BaseHTTPRequestHandler):
             raw_body = _packed_raw(packed)
         return self._send(200, raw_body, ctype, extra=extra, cache=cache, etag=etag, gz_body=gz, etag_val=tag)
 
+    _lang = "zh-CN"
+
+    def _request_lang(self, pref: str = "auto") -> str:
+        override = self.headers.get("X-Labmon-Lang")
+        return override if override in i18n.SUPPORTED_LANGS else i18n.resolve_lang(pref, self._accept_lang())
+
     def _json(self, code: int, obj: object, *, cache: str = "no-store", etag: bool = False) -> None:
+        obj = i18n.localize_response(code, obj, self._lang)
         return self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), "application/json", cache=cache, etag=etag)
 
     def _gate(self) -> bool:
@@ -1741,6 +1750,7 @@ class Handler(BaseHTTPRequestHandler):
           网页用 fetch 带上这个类型跨站发，要先过预检（OPTIONS），本服务不答。页面上的写请求都经 common.js 的 postJSON。
         - 带了 Sec-Fetch-Site 的只认 same-origin 与 none（命令行不带）。不看 Origin：页面带 Referrer-Policy: no-referrer，同源 POST 的 Origin 是 null。
         登录、改口令也是 JSON POST，一样过这道。"""
+        self._lang = self._request_lang()
         self.cookies: list[str] = []         # 这次回话要带的 Set-Cookie（登录、退出、会话续期）
         self._b, self._got = None, False     # 请求体只读一遍（_body）：_own 核对象时先读，路由里再用同一份
         self._authed = False                 # 仅 _allow 鉴权与对象校验通过后置 True，防连接复用串态与未鉴权泄露提交号（#432）
@@ -1825,8 +1835,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             who = U.check(self.headers, r.scope, admin=r.admin)
         except U.Denied as x:
+            self._lang = self._request_lang(x.lang)
             self._send_denied(x, path, m)
             return False
+        self._lang = who.lang = self._request_lang(who.lang)
         if r.ops and not U.can_ops(who, self.entry):
             self._json(403, {"error": "此账号尚未开启公网平台操作，请从内网入口设置"})
             return False
@@ -3600,7 +3612,7 @@ class Handler(BaseHTTPRequestHandler):
             raw_snap = snapshot()
             view = U.view(who, raw_snap)
             result = A.status(pid, view, viewer=who.name, raw_glob=raw_snap)
-            return self._json(200, {**result, **A.announcement_fields(who, view or None)})
+            return self._json(200, {**i18n.cli_response(result, self._lang), **A.announcement_fields(who, view or None)})
         if what == "disk":
             return self._json(200, A.disk(pid))
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -3969,7 +3981,7 @@ class Handler(BaseHTTPRequestHandler):
     def _cli_done(self, who: U.Ident, what: str, res: dict, *, silent: bool = False) -> None:
         if not silent:
             log(f"命令行（{who.name}）：{what.strip()}：退出码 {res['rc']}")
-        return self._json(200, res)
+        return self._json(200, i18n.cli_response(res, self._lang))
 
     def _api_login(self, act: str, body: dict, who: U.Ident | None) -> None:
         ua = (self.headers.get("User-Agent") or "")[:160]
@@ -4674,7 +4686,7 @@ class Handler(BaseHTTPRequestHandler):
             rid = report(who.name, title, evidence, pid, hid, occurred, capped=who.role != "admin", report_kind=rkind)
         except ReportQuota as x:
             raise U.Denied(429, str(x)) from x
-        return self._json(201, {"rc": 0, "out": f"[labmon] 已提交问题报告 {rid}\n", "report_id": rid})
+        return self._json(201, {"rc": 0, "out": i18n.t("cli.report", self._lang, id=rid), "report_id": rid})
 
     def _api_report_triage(self, act: str, body: dict, who: U.Ident) -> None:
         LS.need("标记问题报告处置状态")
@@ -4699,7 +4711,8 @@ class Handler(BaseHTTPRequestHandler):
         rids = list(dict.fromkeys(rids))
         what = rids[0] if len(rids) == 1 else f"{len(rids)} 份"
         log(f"问题报告处置：{what} -> {status}（{who.name}）")
-        return self._json(200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {what} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
+        return self._json(200, {"rc": 0, "out": i18n.t("cli.triage", self._lang, id=what if self._lang == "zh-CN" or len(rids) == 1 else len(rids),
+                                                  status=i18n.t("cli." + status, self._lang)),
                                 "report_id": rids[0], "report_ids": rids, "triage": tr,
                                 "reports_summary": report_summary(see=lambda e: U.can_see_report(who, e))})
 
@@ -4722,7 +4735,7 @@ class Handler(BaseHTTPRequestHandler):
         if n:
             log(f"问题报告自动推进：{n} 份 -> {to}（{who.name}）")
         reply = {"rc": 0, "advanced": n, "pending": res["pending"], "stale": res["stale"],
-                 "out": f"[labmon] {n} 份问题报告推进为{REPORT_TRIAGE_LABELS[to]}\n"}
+                 "out": i18n.t("cli.advance", self._lang, n=n, status=i18n.t("cli." + to, self._lang))}
         if to == "deployed":
             reply["unhandled"] = [{"report_id": h["report_id"], "reporter": h["reporter"], "t": h["t"]} for h in res["unhandled"]]
         return self._json(200, reply)
@@ -4777,7 +4790,8 @@ class Handler(BaseHTTPRequestHandler):
         may = lambda hid: U.may_host(who, hid)
         running = DP.RUNNING["commit"]
         extra_skill = {"skill_changes": changes} if (changes := self._client_skill_changes(running)) else {}
-        return self._json(200, {**A.announcement_fields(who), **A.check(unquote(m[1]), _str_field(body, "text"), may, probe=bool(body.get("probe"))), "commit": running, **extra_skill})   # 在跑的提交：命令行与自己的不同时提示 labmon update（#167）
+        result = A.check(unquote(m[1]), _str_field(body, "text"), may, probe=bool(body.get("probe")))
+        return self._json(200, {**A.announcement_fields(who), **i18n.cli_response(result, self._lang), "commit": running, **extra_skill})
 
     def _api_worker(self, act: str, body: dict, who: U.Ident) -> None:
         sub = act[len("worker/"):]

@@ -84,6 +84,8 @@ class Denied(Exception):
     """不让做：code 是 HTTP 状态码（401 没登录或凭据失效、403 没权限或改口令时原口令不对、400/404/409 输入不对或不能做、429 锁着），
     msg 是给人看的一句；extra 为可选附加字段（如 need_setup / setup_expired，绝不含凭据原文）。"""
 
+    lang = "auto"
+
     def __init__(self, code: int, msg: str, extra: dict | None = None):
         super().__init__(msg)
         self.code, self.msg, self.extra = code, msg, dict(extra) if extra else {}
@@ -99,6 +101,7 @@ class Ident:
     via: str
     key: str
     cookie: str | None = None
+    lang: str = "auto"  # 鉴权时取账号偏好，HTTP 投影时使用本次协商值
 
 
 def path() -> Path:
@@ -755,7 +758,7 @@ def _resolve_ident(d: dict, via: str, key: str, t: float | None = None) -> tuple
         scopes = ROLE_SCOPES[role] | {ACCOUNT}
     else:
         scopes = frozenset(set().union(*(IMPLIES.get(s, set()) for s in rec.get("scopes") or [])) & ROLE_SCOPES[role])
-    return Ident(rec["user"], role, frozenset(scopes), via, key), now
+    return Ident(rec["user"], role, frozenset(scopes), via, key, lang=i18n.normalize_pref(u.get("lang"))), now
 
 
 def _require_scope(who: Ident, need, admin: bool = False) -> Ident:
@@ -813,7 +816,12 @@ def _observe(r: dict, version: str | None, t: float) -> bool:
 def check(headers, need, admin: bool = False, t: float | None = None) -> Ident:
     """看板的唯一鉴权入口（serve.Handler._allow 按路由表调）：need 是要的作用域（字符串，或几个里有一个就行的元组；None 只要登录），
     admin 只给管理员。不过时抛 Denied（401 没登录或凭据失效、403 没权限）。入口的限制由路由表和 can_ops 管。"""
-    return _require_scope(ident(headers, t), need, admin=admin)
+    who = ident(headers, t)
+    try:
+        return _require_scope(who, need, admin=admin)
+    except Denied as exc:
+        exc.lang = who.lang
+        raise
 
 
 def recheck(who: Ident, need=None, admin: bool = False, t: float | None = None) -> Ident:

@@ -25,6 +25,7 @@ import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
+from . import i18n
 from . import util
 from . import lease as LS
 from . import maint as MT
@@ -296,43 +297,47 @@ def _gib(mb: float) -> str:
     return f"{mb / 1024:.1f} GiB"
 
 
+def _elapsed(seconds: float) -> i18n.Notice:
+    value, unit = fmt_dur(seconds).split()
+    return i18n.notice({"秒": "hc_sec", "分钟": "hc_min", "小时": "hc_hour", "天": "hc_day"}[unit], n=value)
+
+
 def judge(st: dict, t: float) -> dict[str, str]:
     """此刻成立的提醒：{key: 给用户的一句话}。只看状态（sample 记好的），门槛见 LIM。"""
     w, wl, s, out = st.get("win") or {}, st.get("wsl") or {}, st.get("since") or {}, {}
-    who = w.get("name") or "看板服务所在机"
+    who = w.get("name") or i18n.notice("hc_host")
     u = st.get("upd") or {}
     old = [(x, t - u["seen"].get(x["id"], t)) for x in u.get("list") or []]
     hot = [(x, a) for x, a in old if a >= (LIM["sec_s"] if x["sec"] else LIM["any_s"])]
     if hot:
         ns = sum(1 for x in u["list"] if x["sec"])
-        out["updates"] = (f"{who} 有 {len(u['list'])} 个 Windows 更新没装" + (f"（安全更新 {ns} 个）" if ns else "")
-                          + f"，最久的已挂 {fmt_dur(max(a for _, a in hot))}：找个空档手动装，装完按提示重启")
+        security = i18n.notice("hc_security", count=ns) if ns else ""
+        out["updates"] = i18n.notice("hc_updates", host=who, count=len(u["list"]), security=security, elapsed=_elapsed(max(a for _, a in hot)))
     if risk(st, t)["reboot_risk"]:
-        out["reboot_risk"] = "Windows 已等待重启，可能中断正在运行的任务。请安排维护。"
+        out["reboot_risk"] = i18n.notice("hc_risk")
     elif "reboot" in s and t - s["reboot"] > LIM["reboot_s"]:
-        out["reboot"] = f"{who} 等待重启：装完更新已等 {fmt_dur(t - s['reboot'])}，找空档重启（服务会自启）"
+        out["reboot"] = i18n.notice("hc_reboot", host=who, elapsed=_elapsed(t - s['reboot']))
     if w.get("boot") and t - w["boot"] > LIM["uptime_d"] * 86400:
-        out["uptime"] = f"{who} 连续开机过久：已开机 {fmt_dur(t - w['boot'])}，找空档装更新并重启"
+        out["uptime"] = i18n.notice("hc_uptime", host=who, elapsed=_elapsed(t - w['boot']))
     p = w.get("pause_until")
     if p and p <= t and risk(st, t)["win_ok"]:
-        out["pause_expired"] = "Windows 更新暂停已到期，请安排维护。"
+        out["pause_expired"] = i18n.notice("hc_expired")
     if p and t < p <= t + LIM["pause_s"]:
-        out["pause"] = (f"{who} 暂停更新将到期：{fmt_time(p)} 到期（剩 {fmt_dur(p - t)}），"
-                        "到期后夜里会自动重启，改手动或延长暂停")
+        out["pause"] = i18n.notice("hc_pause", host=who, end=fmt_time(p), elapsed=_elapsed(p - t))
     if "win_mem" in s and t - s["win_mem"] >= LIM["low_s"]:
-        out["win_mem"] = f"{who} Windows 内存不足：仅剩 {_gib(w['free_mb'])}（持续 {fmt_dur(t - s['win_mem'])}）"
+        out["win_mem"] = i18n.notice("hc_win", host=who, free=_gib(w['free_mb']), elapsed=_elapsed(t - s['win_mem']))
     if "wsl_mem" in s and t - s["wsl_mem"] >= LIM["low_s"]:
-        out["wsl_mem"] = f"{who} WSL 内存不足：仅剩 {_gib(wl['avail_mb'])} / {_gib(wl['total_mb'])}（持续 {fmt_dur(t - s['wsl_mem'])}）"
+        out["wsl_mem"] = i18n.notice("hc_wsl", host=who, free=_gib(wl['avail_mb']), total=_gib(wl['total_mb']), elapsed=_elapsed(t - s['wsl_mem']))
     hits = (st.get("oom") or {}).get("hits") or []
     if hits:
-        out["oom"] = f"{who} WSL 发生 OOM：近 24 小时 {sum(h[1] for h in hits)} 次（最近 {fmt_time(hits[-1][0])}），内存上限可能偏小"
+        out["oom"] = i18n.notice("hc_oom", host=who, count=sum(h[1] for h in hits), last=fmt_time(hits[-1][0]))
     if (wl.get("rss_mb") or 0) > LIM["rss_mb"]:
-        out["rss"] = f"看板进程内存偏高：已占 {_gib(wl['rss_mb'])}，重启服务（systemctl --user restart labmon）"
+        out["rss"] = i18n.notice("hc_rss", rss=_gib(wl['rss_mb']))
     if "tunnel" in s and t - s["tunnel"] > LIM["tunnel_s"]:
-        out["tunnel"] = f"公网隧道中断：{TUNNEL_UNIT} 已断 {fmt_dur(t - s['tunnel'])}，校外打不开看板"
+        out["tunnel"] = i18n.notice("hc_tunnel", unit=TUNNEL_UNIT, elapsed=_elapsed(t - s['tunnel']))
     if "win_err" in s and t - s["win_err"] > LIM["err_s"]:
-        e = (st.get("err") or {}).get("win") or u.get("err") or "原因不明"
-        out["win_err"] = f"{who} 状态读取失败：已持续 {fmt_dur(t - s['win_err'])}，{e}"
+        e = (st.get("err") or {}).get("win") or u.get("err") or i18n.notice("hc_unknown")
+        out["win_err"] = i18n.notice("hc_read", host=who, elapsed=_elapsed(t - s['win_err']), reason=e)
     return out
 
 

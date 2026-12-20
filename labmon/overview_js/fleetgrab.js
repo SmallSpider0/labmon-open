@@ -2,18 +2,18 @@
 
 // 12 态唯一中文标签与视觉分级（与 labmon/fleetgrab.py 状态机严格一致）
 const GRAB_STATUS = {
-  waiting:         {label: "守候中",           cls: "b-ok",   cat: "active"},
-  paused:          {label: "已暂停",           cls: "b-mute", cat: "active"},
-  running:         {label: "预检中",           cls: "b-warn", cat: "exec"},
-  submitting:      {label: "提交中",           cls: "b-warn", cat: "exec"},
-  handoff:         {label: "交接新机中",       cls: "b-warn", cat: "exec"},
-  retiring:        {label: "停旧退役中",       cls: "b-warn", cat: "exec"},
-  needs_reconcile: {label: "待核对",           cls: "b-bad",  cat: "attention"},
-  cleanup_failed:  {label: "待善后（双机并存）", cls: "b-bad",  cat: "attention"},
-  tripped:         {label: "出错已暂停",       cls: "b-bad",  cat: "attention"},
-  done:            {label: "已完成",           cls: "b-ok",   cat: "history"},
-  cancelled:       {label: "已取消",           cls: "b-mute", cat: "history"},
-  expired:         {label: "守候到期",         cls: "b-mute", cat: "history"},
+  waiting:         {get label() { return t("admin.grab_st_waiting"); },         cls: "b-ok",   cat: "active"},
+  paused:          {get label() { return t("common.ws_lbl_paused"); },          cls: "b-mute", cat: "active"},
+  running:         {get label() { return t("admin.grab_st_running"); },         cls: "b-warn", cat: "exec"},
+  submitting:      {get label() { return t("admin.grab_st_submitting"); },      cls: "b-warn", cat: "exec"},
+  handoff:         {get label() { return t("admin.grab_st_handoff"); },         cls: "b-warn", cat: "exec"},
+  retiring:        {get label() { return t("admin.grab_st_retiring"); },        cls: "b-warn", cat: "exec"},
+  needs_reconcile: {get label() { return t("colab.gnext_reconcile_lbl"); },     cls: "b-bad",  cat: "attention"},
+  cleanup_failed:  {get label() { return t("admin.grab_st_cleanup_failed"); },  cls: "b-bad",  cat: "attention"},
+  tripped:         {get label() { return t("admin.grab_st_tripped"); },         cls: "b-bad",  cat: "attention"},
+  done:            {get label() { return t("colab.grab_st_done"); },            cls: "b-ok",   cat: "history"},
+  cancelled:       {get label() { return t("colab.grab_st_cancelled"); },       cls: "b-mute", cat: "history"},
+  expired:         {get label() { return t("colab.grab_st_expired"); },         cls: "b-mute", cat: "history"},
 };
 const GRAB_EXEC_SET = new Set(["running", "submitting", "handoff", "retiring"]);
 const GRAB_EDITABLE_SET = new Set(["waiting", "paused", "tripped"]);
@@ -27,16 +27,19 @@ const GRAB_MAX_WAIT_H = 720;
 const GRAB_MIN_PRIO = 0;
 const GRAB_MAX_PRIO = 9999;
 const GRAB_TPL_LABEL = {
-  target_pool: "目标池已有模板",
-  source_clone: "源机克隆重建",
-  get source_job() { return t("common.grab_tpl_source_job"); },
-  holder_clone: "持有人历史克隆重建",
-  source_rebuild: "源机克隆重建",
-  holder_rebuild: "持有人历史克隆重建",
-  missing: "缺少模板",
-  missing_pool_id: "缺少池 ID",
-  multi_role: "多角色模板（暂不支持）",
+  get target_pool()     { return t("admin.grab_tpl_target_pool"); },
+  get source_clone()    { return t("admin.grab_tpl_source_clone"); },
+  get source_job()      { return t("common.grab_tpl_source_job"); },
+  get holder_clone()    { return t("admin.grab_tpl_holder_clone"); },
+  get source_rebuild()  { return t("admin.grab_tpl_source_clone"); },
+  get holder_rebuild()  { return t("admin.grab_tpl_holder_clone"); },
+  get missing()         { return t("admin.grab_tpl_missing"); },
+  get missing_pool_id() { return t("admin.grab_tpl_missing_pool_id"); },
+  get multi_role()      { return t("admin.grab_tpl_multi_role"); },
 };
+
+const grabSemiSep = () => (langResolved() === "en" ? "; " : "；");
+const grabParen = s => (langResolved() === "en" ? ` (${s})` : `（${s}）`);
 
 const GRAB_FAIL_BACKOFF_MS = 15000;
 
@@ -110,19 +113,21 @@ function grabTaskTargets(t) {
 }
 
 // 统一生成多档位目标池路线文案、命中标注与 tooltip（队列、卡片、详情与历史共用唯一实现）
-function grabRouteSummary(t, {compact = false, includeSpec = false} = {}) {
-  const targets = grabTaskTargets(t);
-  const mt = t?.matched_target && t.matched_target.pool ? t.matched_target : null;
+function grabRouteSummary(task, {compact = false, includeSpec = false} = {}) {
+  const targets = grabTaskTargets(task);
+  const mt = task?.matched_target && task.matched_target.pool ? task.matched_target : null;
   const fullSeq = targets.map((item, i) => `#${i + 1} ${item.pool}`).join(" → ");
   if (mt) {
     const tier = Number(mt.tier) || Math.max(1, targets.findIndex(x => x.pool === mt.pool) + 1);
     const sp = includeSpec && mt.spec ? ` · ${specName(mt.pool, mt.spec)}` : "";
     const multi = targets.length > 1;
-    const text = multi ? `命中 #${tier} · ${mt.pool}${sp}` : `${mt.pool}${sp}`;
+    const text = multi ? t("admin.grab_route_hit_text", {tier, pool: mt.pool, sp}) : `${mt.pool}${sp}`;
     const html = multi
-      ? `<span class="badge b-ok grab-hit-tag">命中 #${tier}</span> <b>${esc(mt.pool)}</b>${esc(sp)}`
+      ? `<span class="badge b-ok grab-hit-tag">${esc(t("admin.grab_route_hit_tag", {tier}))}</span> <b>${esc(mt.pool)}</b>${esc(sp)}`
       : `<b>${esc(mt.pool)}</b>${esc(sp)}`;
-    const tipText = multi ? `已命中第 ${tier} 档 ${mt.pool}（配置顺序：${fullSeq}）` : `目标池：${mt.pool}`;
+    const tipText = multi
+      ? t("admin.grab_route_hit_tip", {tier, pool: mt.pool, seq: fullSeq})
+      : t("admin.grab_route_target_tip", {pool: mt.pool});
     return {text, html, tipText, matched: true, targets};
   }
   if (!targets.length) return {text: "—", html: "—", tipText: "", matched: false, targets};
@@ -132,21 +137,21 @@ function grabRouteSummary(t, {compact = false, includeSpec = false} = {}) {
     return {
       text: `${one.pool}${sp}`,
       html: `<b>${esc(one.pool)}</b>${esc(sp)}`,
-      tipText: `目标池：${one.pool}`,
+      tipText: t("admin.grab_route_target_tip", {pool: one.pool}),
       matched: false,
       targets,
     };
   }
   if (compact) {
-    const text = `${targets[0].pool} 等${targets.length}池`;
-    return {text, html: esc(text), tipText: `目标池优先级：${fullSeq}`, matched: false, targets};
+    const text = t("admin.grab_route_compact", {pool: targets[0].pool, n: targets.length});
+    return {text, html: esc(text), tipText: t("admin.grab_route_prio_tip", {seq: fullSeq}), matched: false, targets};
   }
-  const text = targets.map(item => item.pool + (includeSpec && item.spec ? `（${specName(item.pool, item.spec)}）` : "")).join(" → ");
+  const text = targets.map(item => item.pool + (includeSpec && item.spec ? grabParen(specName(item.pool, item.spec)) : "")).join(" → ");
   const html = targets.map((item, i) => {
-    const sp = includeSpec && item.spec ? `<span class="sm mut">（${esc(specName(item.pool, item.spec))}）</span>` : "";
+    const sp = includeSpec && item.spec ? `<span class="sm mut">${esc(grabParen(specName(item.pool, item.spec)))}</span>` : "";
     return `${i === 0 ? `<b>${esc(item.pool)}</b>` : esc(item.pool)}${sp}`;
   }).join(`<span class="mut"> → </span>`);
-  return {text, html, tipText: `目标池优先级：${fullSeq}`, matched: false, targets};
+  return {text, html, tipText: t("admin.grab_route_prio_tip", {seq: fullSeq}), matched: false, targets};
 }
 
 function grabSummary() {
@@ -192,19 +197,19 @@ function grabGenReqId() {
 
 // 源机跨池抢卡资格前端唯一判定（与后端 fleetgrab.check_source_eligible + caps.FEATURE_NEEDS.platform_grab 对齐）
 function grabSourceEligibility(x) {
-  if (!x) return {ok: false, reason: "找不到该服务器", existing: null};
+  if (!x) return {ok: false, reason: t("admin.grab_elg_not_found"), existing: null};
   const existing = grabTaskForSrv(x.id);
   if (existing) {
     const st = GRAB_STATUS[existing.status]?.label || existing.status;
-    return {ok: false, existing, reason: `已有未结束的抢卡任务（${existing.id} · ${st}）`};
+    return {ok: false, existing, reason: t("admin.grab_elg_active", {id: existing.id, status: st})};
   }
-  if (borrowOf(x)) return {ok: false, existing: null, reason: "借用中暂不支持跨池自动抢卡，请先归还"};
-  if (isPromotedSrv(x)) return {ok: false, existing: null, reason: "已升格为常驻主机，首版暂不支持跨池自动抢卡"};
+  if (borrowOf(x)) return {ok: false, existing: null, reason: t("admin.grab_elg_borrowed")};
+  if (isPromotedSrv(x)) return {ok: false, existing: null, reason: t("admin.grab_elg_promoted")};
   const h = hostForSrv(x);
-  if (h?.pool_id) return {ok: false, existing: null, reason: "属于共有算力池成员，首版暂不支持跨池自动抢卡"};
+  if (h?.pool_id) return {ok: false, existing: null, reason: t("admin.grab_elg_pool_member")};
   if (h?.caps) {
     const sup = hostSupports(h, "platform_grab");
-    if (!sup.ok) return {ok: false, existing: null, reason: sup.why || "当前主机形态不支持跨池自动抢卡"};
+    if (!sup.ok) return {ok: false, existing: null, reason: sup.why || t("admin.grab_elg_unsupported")};
   }
   return {ok: true, existing: null, reason: ""};
 }
@@ -252,10 +257,10 @@ function grabCountdownSec(v = grabView()) {
 
 function grabCountdownText(v = grabView()) {
   const s = grabCountdownSec(v);
-  if (s == null) return "无待抢守候";
-  if (s <= 0) return "即将巡检";
+  if (s == null) return t("admin.grab_cd_none");
+  if (s <= 0) return t("admin.grab_cd_due");
   const m = Math.floor(s / 60), r = s % 60;
-  return m > 0 ? `${m} 分 ${r < 10 ? "0" + r : r} 秒` : `${r} 秒`;
+  return m > 0 ? t("admin.grab_cd_ms", {m, s: r < 10 ? "0" + r : r}) : t("admin.grab_cd_s", {s: r});
 }
 
 // 复用秒钟，按实际时间限次补读。到顶后保留计数，直到下一轮才重新计时。
@@ -281,7 +286,7 @@ function grabClockSync() {
     GRAB_CLOCK = setInterval(() => {
       const el = document.querySelector("[data-grab-cd]");
       if (!el || !LIVE || !DKEY?.startsWith("grab:") || grabCountdownSec() == null) { grabClockStop(); return; }
-      el.textContent = "下次巡检：" + grabCountdownText();
+      el.textContent = t("admin.grab_next_check", {val: grabCountdownText()});
       const due = ME?.admin && grabCountdownSec() === 0 && Date.now() >= GRAB.retryAfter;
       if (grabFollow(due, GRAB.loading)) return grabLoad(true, true);
     }, 1000);
@@ -336,9 +341,9 @@ function grabSyncEditWithView(data = grabView()) {
   const cur = tasks.find(x => x.id === E.id);
   if (!cur || !GRAB_EDITABLE_SET.has(cur.status)) {
     const tid = E.id;
-    const stLbl = cur ? (GRAB_STATUS[cur.status]?.label || cur.status) : "已结束或已取消";
+    const stLbl = cur ? (GRAB_STATUS[cur.status]?.label || cur.status) : t("admin.grab_st_ended_or_cancelled");
     GRAB.edit = null;
-    GRAB.msg = `任务 ${tid} 已变为「${stLbl}」，已退出编辑`;
+    GRAB.msg = t("admin.grab_edit_exited_status", {id: tid, status: stLbl});
     return;
   }
   const srvSrev = data?.settings_rev;
@@ -373,7 +378,7 @@ async function grabLoad(force = false, follow = false) {
     const failAt = Date.now();
     GRAB.at = failAt;
     GRAB.retryAfter = failAt + GRAB_FAIL_BACKOFF_MS;
-    GRAB.err = "读取自动抢卡状态失败：" + (e.message || e);
+    GRAB.err = t("admin.grab_load_err", {err: e.message || e});
     changed = true;
   } finally {
     deadline.clear();
@@ -430,19 +435,19 @@ function grabOpsLink() {
   const activeN = waitN + runN;
   const dotClr = corrupt || attN > 0 ? "var(--bad)" : runN > 0 ? "var(--warn)" : waitN > 0 ? "var(--ok)" : "";
   const parts = [
-    waitN ? `守候中 ${waitN}` : "",
-    runN ? `执行中 ${runN}` : "",
-    pausedN ? `已暂停 ${pausedN}` : "",
-    attN ? `待人工处理 ${attN}` : "",
-    corrupt ? "状态文件损坏" : "",
+    waitN ? t("admin.grab_cnt_waiting", {n: waitN}) : "",
+    runN ? t("admin.grab_cnt_running", {n: runN}) : "",
+    pausedN ? t("admin.grab_cnt_paused", {n: pausedN}) : "",
+    attN ? t("admin.grab_cnt_attention_long", {n: attN}) : "",
+    corrupt ? t("admin.grab_state_corrupt") : "",
   ].filter(Boolean);
   const hint = parts.length
-    ? `自动抢卡（${parts.join(" · ")}）；点开查看队列、调整巡检间隔或处理异常`
-    : "打开「自动抢卡」抽屉：跨池迁移（先开后停）与目标池空位补开";
+    ? t("admin.grab_ops_hint_active", {parts: parts.join(" · ")})
+    : t("admin.grab_ops_hint_idle");
   const badge = attN > 0 || corrupt
     ? `<span class="ct bad">${corrupt ? "!" : attN}</span>`
     : activeN > 0 ? `<span class="mut">${activeN}</span>` : "";
-  return `<button type="button" class="btn" id="fleet-grab-btn" data-drw="${DH.grab()}" ${tip(hint)}>${icon("zap")}自动抢卡${badge ? " " + badge : ""}${dotClr ? `<span class="cdot" style="background:${dotClr}"></span>` : ""}</button>`;
+  return `<button type="button" class="btn" id="fleet-grab-btn" data-drw="${DH.grab()}" ${tip(hint)}>${icon("zap")}${esc(t("common.auto_grab"))}${badge ? " " + badge : ""}${dotClr ? `<span class="cdot" style="background:${dotClr}"></span>` : ""}</button>`;
 }
 
 function grabCardTag(x) {
@@ -455,27 +460,27 @@ function grabCardTag(x) {
   const routeTip = rt.tipText ? ` · ${rt.tipText}` : "";
   const chip = (cls, hint, label) => `<button type="button" class="badge ${cls} grab-chip" data-drw="${DH.grab()}" ${tip(hint)}><span class="grab-chip-txt">${esc(label)}</span></button>`;
   if (st === "cleanup_failed") {
-    return chip("b-bad", `跨池抢卡新旧双机并存，需人工善后${routeTip}；点击打开自动抢卡抽屉`, "抢卡待善后");
+    return chip("b-bad", t("admin.grab_chip_cleanup_tip", {route: routeTip}), t("admin.grab_chip_cleanup"));
   }
   if (st === "needs_reconcile") {
-    return chip("b-bad", `抢卡提交或交接结果未明，需先只读核对${routeTip}；点击打开自动抢卡抽屉`, "抢卡待核对");
+    return chip("b-bad", t("admin.grab_chip_reconcile_tip", {route: routeTip}), t("admin.grab_chip_reconcile"));
   }
   if (st === "tripped") {
-    return chip("b-bad", `抢卡连续出错已自动暂停${routeTip}；点击查看原因并恢复`, "抢卡已暂停");
+    return chip("b-bad", t("admin.grab_chip_tripped_tip", {route: routeTip}), t("admin.grab_chip_paused"));
   }
   if (GRAB_EXEC_SET.has(st)) {
     const execTxt = rt.matched ? ` · ${rt.text}` : target;
-    return chip("b-warn", `正在执行跨池抢卡（${GRAB_STATUS[st]?.label || st}${routeTip}）；点击查看进度`, `抢卡执行中${execTxt}`);
+    return chip("b-warn", t("admin.grab_chip_exec_tip", {status: GRAB_STATUS[st]?.label || st, route: routeTip}), t("admin.grab_chip_exec", {target: execTxt}));
   }
   if (st === "waiting") {
     const up = !!gt.parent_task_id;
-    const lbl = up ? `阶梯升级中${target}` : `抢卡守候中${target}`;
+    const lbl = up ? t("admin.grab_chip_upgrade", {target}) : t("admin.grab_chip_waiting", {target});
     const hint = up
-      ? `由任务 ${gt.parent_task_id} 命中次优档后自动续挂，继续守候更优档位（任务 ${gt.id}${routeTip}）；点击打开自动抢卡抽屉`
-      : `正在守候目标池空位（任务 ${gt.id}${routeTip}）；点击打开自动抢卡抽屉`;
+      ? t("admin.grab_chip_upgrade_tip", {parent: gt.parent_task_id, id: gt.id, route: routeTip})
+      : t("admin.grab_chip_waiting_tip", {id: gt.id, route: routeTip});
     return chip("b-ok", hint, lbl);
   }
-  return chip("b-mute", `跨池抢卡已暂停（任务 ${gt.id}${routeTip}）；点击打开自动抢卡抽屉`, `抢卡已暂停${target}`);
+  return chip("b-mute", t("admin.grab_chip_paused_tip", {id: gt.id, route: routeTip}), t("admin.grab_chip_paused_route", {target}));
 }
 
 /* ---------- 巡检设置校验与保存（POST /fleet/grab/settings） ---------- */
@@ -504,29 +509,29 @@ function grabEnsureCfgDraft() {
 
 function grabParseIntInRange(raw, label, lo, hi) {
   const s = String(raw ?? "").trim();
-  if (!/^\d+$/.test(s)) return {val: null, err: `${label}须为 ${lo}–${hi} 的整数`};
+  if (!/^\d+$/.test(s)) return {val: null, err: t("admin.grab_err_int_range", {label, lo, hi})};
   const n = Number(s);
-  if (n < lo || n > hi) return {val: null, err: `${label}须在 ${lo}–${hi} 之间`};
+  if (n < lo || n > hi) return {val: null, err: t("admin.grab_err_between", {label, lo, hi})};
   return {val: n, err: ""};
 }
 
 function grabCheckPriority(raw) {
   const s = String(raw ?? "").trim();
   if (s === "") return {val: 50, err: ""};
-  const r = grabParseIntInRange(s, "优先级", GRAB_MIN_PRIO, GRAB_MAX_PRIO);
-  return r.err ? {val: null, err: `优先级须为 ${GRAB_MIN_PRIO}–${GRAB_MAX_PRIO} 的整数（0 为最高）`} : r;
+  const r = grabParseIntInRange(s, t("admin.grab_lbl_priority"), GRAB_MIN_PRIO, GRAB_MAX_PRIO);
+  return r.err ? {val: null, err: t("admin.grab_err_priority", {lo: GRAB_MIN_PRIO, hi: GRAB_MAX_PRIO})} : r;
 }
 
 function grabCheckWaitHours(raw, infinite) {
   if (infinite) return {val: 0, err: ""};
-  const r = grabParseIntInRange(raw, "守候时长", GRAB_MIN_WAIT_H, GRAB_MAX_WAIT_H);
-  return r.err ? {val: null, err: `守候时长须为 ${GRAB_MIN_WAIT_H}–${GRAB_MAX_WAIT_H} 小时，或开启无限守候`} : r;
+  const r = grabParseIntInRange(raw, t("admin.grab_lbl_wait_h"), GRAB_MIN_WAIT_H, GRAB_MAX_WAIT_H);
+  return r.err ? {val: null, err: t("admin.grab_err_wait_h", {lo: GRAB_MIN_WAIT_H, hi: GRAB_MAX_WAIT_H})} : r;
 }
 
 function grabCheckPollSec(raw) {
   const sec = grabIntervalParseSec(raw);
   if (!Number.isFinite(sec)) {
-    return {sec: null, bad: ["interval_s"], errs: [`巡检间隔须为 ${GRAB_INTERVAL_MIN_S}–${GRAB_INTERVAL_MAX_S} 的整数秒（15 秒 – 60 分钟）`]};
+    return {sec: null, bad: ["interval_s"], errs: [t("colab.val_grab_interval", {min: GRAB_INTERVAL_MIN_S, max: GRAB_INTERVAL_MAX_S})]};
   }
   return {sec, bad: [], errs: []};
 }
@@ -539,7 +544,7 @@ function grabCheckCfg() {
   if (dwRaw === "" || dwRaw === "0") {
     dw = 0;
   } else {
-    const rDw = grabParseIntInRange(dwRaw, "默认守候时长", GRAB_MIN_WAIT_H, GRAB_MAX_WAIT_H);
+    const rDw = grabParseIntInRange(dwRaw, t("admin.grab_lbl_default_wait"), GRAB_MIN_WAIT_H, GRAB_MAX_WAIT_H);
     if (rDw.err) { bad.push("default_wait_h"); errs.push(rDw.err); }
     else dw = rDw.val;
   }
@@ -559,7 +564,7 @@ function grabCheckCfg() {
 function grabSyncCfgUi() {
   const {bad, errs, body} = grabCheckCfg();
   const hint = document.querySelector("[data-grab-cfghint]");
-  if (hint) { hint.textContent = errs.join("；"); hint.hidden = !errs.length; }
+  if (hint) { hint.textContent = errs.join(grabSemiSep()); hint.hidden = !errs.length; }
   document.querySelector('[data-grab="cfg-save"]')?.toggleAttribute("disabled", !body || GRAB.cfgBusy || !canOps());
   document.querySelector('[data-grab="cfg-reset"]')?.toggleAttribute("disabled", !GRAB.cfgDraft || GRAB.cfgBusy || !canOps());
   for (const k of ["interval_s", "default_wait_h"]) {
@@ -648,12 +653,13 @@ function grabAvailablePools(spec, excludeIdx = -1) {
 function grabPoolOptionsHtml(avail, selectedPool) {
   const hasSel = !selectedPool || avail.some(([p]) => p === selectedPool);
   const missOpt = !hasSel
-    ? `<option value="${esc(selectedPool)}" selected>${esc(`${selectedPool}（当前列表未确认）`)}</option>`
+    ? `<option value="${esc(selectedPool)}" selected>${esc(t("admin.grab_opt_unconfirmed", {val: selectedPool}))}</option>`
     : "";
   return missOpt + avail.map(([p, info]) => {
-    const av = info.exhausted ? "当前满卡（可守候）" : info.avail_gpus != null ? `空 ${info.avail_gpus} 卡` : "余量待查";
-    const tpl = info.has_template ? "有模板" : "可重建";
-    return `<option value="${esc(p)}"${selectedPool === p ? " selected" : ""}>${esc(`${p}（${info.private ? "专用" : "公用"} · ${av} · ${tpl}）`)}</option>`;
+    const av = info.exhausted ? t("admin.grab_pool_exhausted") : info.avail_gpus != null ? t("admin.grab_pool_avail", {n: info.avail_gpus}) : t("admin.grab_pool_unknown");
+    const tpl = info.has_template ? t("admin.grab_pool_has_tpl") : t("admin.grab_pool_rebuild");
+    const scope = info.private ? t("admin.grab_pool_priv") : t("admin.grab_pool_pub");
+    return `<option value="${esc(p)}"${selectedPool === p ? " selected" : ""}>${esc(t("admin.grab_pool_opt", {pool: p, scope, av, tpl}))}</option>`;
   }).join("");
 }
 
@@ -661,30 +667,30 @@ function grabSpecOptionsHtml(specs, selectedSpec) {
   const list = specs || [];
   const hasSel = !selectedSpec || list.some(sp => sp.specificationId === selectedSpec);
   const missOpt = !hasSel
-    ? `<option value="${esc(selectedSpec)}" selected>${esc(`${selectedSpec}（当前列表未确认）`)}</option>`
+    ? `<option value="${esc(selectedSpec)}" selected>${esc(t("admin.grab_opt_unconfirmed", {val: selectedSpec}))}</option>`
     : "";
-  return `<option value="">自动选择兼容规格（按最贴近卡数）</option>` + missOpt + list.map(sp => {
+  return `<option value="">${esc(t("admin.grab_spec_auto"))}</option>` + missOpt + list.map(sp => {
     const nm = sp.specificationName || sp.specificationId;
-    const q = sp.queueNum != null ? ` · 排队 ${sp.queueNum}` : "";
-    return `<option value="${esc(sp.specificationId)}"${selectedSpec === sp.specificationId ? " selected" : ""}>${esc(`${nm}（空 ${sp.quantityAvailable ?? "—"}/${sp.specificationAmount ?? "—"}${q}）`)}</option>`;
+    const q = sp.queueNum != null ? t("admin.grab_spec_queue", {n: sp.queueNum}) : "";
+    return `<option value="${esc(sp.specificationId)}"${selectedSpec === sp.specificationId ? " selected" : ""}>${esc(t("admin.grab_spec_opt", {name: nm, avail: sp.quantityAvailable ?? "—", total: sp.specificationAmount ?? "—", q}))}</option>`;
   }).join("");
 }
 
 function grabValidateTargets(targets, {mode = "open", sid = "", source_pool = ""} = {}) {
   const list = targets || [];
-  if (!list.length || !list[0]?.pool) return "请选择目标资源池";
-  if (list.length > GRAB_MAX_TARGETS) return `目标资源池最多配置 ${GRAB_MAX_TARGETS} 档`;
+  if (!list.length || !list[0]?.pool) return t("admin.grab_err_pick_pool");
+  if (list.length > GRAB_MAX_TARGETS) return t("admin.grab_err_max_targets", {n: GRAB_MAX_TARGETS});
   const seen = new Set();
   for (let i = 0; i < list.length; i++) {
     const p = String(list[i]?.pool || "").trim();
-    if (!p) return `请选择第 ${i + 1} 档目标资源池`;
-    if (seen.has(p)) return `目标资源池不能重复：${p}`;
+    if (!p) return t("admin.grab_err_pick_tier_pool", {n: i + 1});
+    if (seen.has(p)) return t("admin.grab_err_dup_pool", {pool: p});
     seen.add(p);
   }
   if (mode === "migrate") {
     const srcPool = (sid ? srvById(sid)?.pool : "") || source_pool || "";
     if (srcPool && list.some(t => t.pool === srcPool)) {
-      return `${sid || "源机"} 当前就在 ${srcPool}，不能将源池放入目标列表（同池请用「换节点」）`;
+      return t("admin.grab_err_src_in_targets", {src: sid || t("admin.grab_src_fallback"), pool: srcPool});
     }
   }
   return "";
@@ -784,29 +790,29 @@ function grabWizPayload(withReqId = false) {
 
 function grabWizValidate({includePreview = true} = {}) {
   const W = GWIZ;
-  if (!W) return "向导未打开";
+  if (!W) return t("admin.grab_err_wiz_closed");
   grabWizSyncLegacy(W);
   const targets = W.targets || [];
   const tErr = grabValidateTargets(targets, {mode: W.mode, sid: W.sid});
   if (tErr) return tErr;
   if (W.mode === "migrate") {
-    if (!W.sid) return "请选择源服务器";
+    if (!W.sid) return t("admin.grab_err_pick_src");
     const s = srvById(W.sid);
-    if (!s) return `找不到源服务器 ${W.sid}`;
+    if (!s) return t("admin.grab_err_src_missing", {id: W.sid});
     const elg = grabSourceEligibility(s);
     if (!elg.ok) return elg.reason;
   } else {
     const h = String(W.holder || "").trim();
-    if (!h || !NAME_RE.test(h)) return "请选择或填写合法持有人名称";
+    if (!h || !NAME_RE.test(h)) return t("admin.grab_err_holder_invalid");
     const g = String(W.gpus ?? "").trim();
-    if (!/^\d+$/.test(g) || Number(g) < 1 || Number(g) > 64) return "GPU 卡数须为 1–64 的整数";
+    if (!/^\d+$/.test(g) || Number(g) < 1 || Number(g) > 64) return t("admin.grab_err_gpus_range");
   }
   const pChk = grabCheckPriority(W.priority);
   if (pChk.err) return pChk.err;
   const wChk = grabCheckWaitHours(W.wait_h, W.infinite);
   if (wChk.err) return wChk.err;
   if (includePreview && W.pv && W.pv.can_create === false) {
-    return W.pv.block_reason || "全部目标资源池均缺少可用开机模板，无法创建";
+    return W.pv.block_reason || t("admin.grab_err_no_template_all");
   }
   return "";
 }
@@ -922,8 +928,8 @@ async function grabAct(act, d = {}) {
       const tid = j.task?.id || "";
       GWIZ = null;
       GRAB.msg = j.created === false
-        ? `命中幂等请求，已返回现有抢卡任务 ${tid}`
-        : `已创建抢卡任务 ${tid}，进入守候队列`;
+        ? t("admin.grab_msg_idempotent", {id: tid})
+        : t("admin.grab_msg_created", {id: tid});
     } catch (e) {
       if (GWIZ === W) { W.busy = false; W.err = e.message || String(e); }
     }
@@ -932,13 +938,13 @@ async function grabAct(act, d = {}) {
   if (act === "cfg-save") {
     if (!canOps() || GRAB.cfgBusy) return;
     const {body, errs} = grabCheckCfg();
-    if (!body) { GRAB.cfgErr = errs.join("；") || null; return render("keep"); }
+    if (!body) { GRAB.cfgErr = errs.join(grabSemiSep()) || null; return render("keep"); }
     GRAB.cfgBusy = true; GRAB.cfgErr = null; GRAB.cfgMsg = null; render("keep");
     try {
       const j = await grabPost("settings", body);
       if (j.grab) grabApplyView(j.grab);
       GRAB.cfgDraft = null;
-      GRAB.cfgMsg = `已保存：每 ${axisFmtSec(j.settings?.interval_s ?? body.interval_s)} 固定巡检`;
+      GRAB.cfgMsg = t("admin.grab_msg_cfg_saved", {interval: axisFmtSec(j.settings?.interval_s ?? body.interval_s)});
     } catch (e) {
       GRAB.cfgErr = e.message || String(e);
     }
@@ -968,7 +974,7 @@ async function grabAct(act, d = {}) {
         if (j.grab) grabApplyView(j.grab);
         okN++;
       }
-      GRAB.msg = act === "pause-all" ? `已暂停 ${okN} 项守候任务` : `已恢复 ${okN} 项任务守候`;
+      GRAB.msg = act === "pause-all" ? t("admin.grab_msg_paused_all", {n: okN}) : t("admin.grab_msg_resumed_all", {n: okN});
     } catch (e) {
       GRAB.err = e.message || String(e);
     }
@@ -991,11 +997,11 @@ async function grabAct(act, d = {}) {
         if (j.ops.op?.active) pollOps();
       }
       if (POP === pop) popClose();
-      GRAB.msg = act === "pause" ? `已暂停任务 ${tid}`
-        : act === "resume" ? `已恢复任务 ${tid} 守候`
-        : act === "cancel" ? `已取消任务 ${tid}`
-        : act === "reconcile" ? `已发起只读核对（任务 ${tid}），不重复提交新作业`
-        : `已执行善后动作（任务 ${tid}）`;
+      GRAB.msg = act === "pause" ? t("admin.grab_msg_paused_one", {id: tid})
+        : act === "resume" ? t("admin.grab_msg_resumed_one", {id: tid})
+        : act === "cancel" ? t("admin.grab_msg_cancelled_one", {id: tid})
+        : act === "reconcile" ? t("admin.grab_msg_reconcile_one", {id: tid})
+        : t("admin.grab_msg_resolve_one", {id: tid});
     } catch (e) {
       if (POP === pop && pop) { pop.busy = false; pop.err = e.message || String(e); }
       else GRAB.err = e.message || String(e);
@@ -1045,7 +1051,7 @@ function grabInitEdit(t) {
 }
 
 function grabEditValidate(E = GRAB.edit) {
-  if (!E) return "编辑表单未打开";
+  if (!E) return t("admin.grab_err_edit_closed");
   const tErr = grabValidateTargets(E.targets, {mode: E.mode, sid: E.sid, source_pool: E.source_pool});
   if (tErr) return tErr;
   const pChk = grabCheckPriority(E.priority);
@@ -1059,12 +1065,12 @@ function grabEditValidate(E = GRAB.edit) {
 
 function grabEditAdvSummary(E) {
   const sec = grabIntervalParseSec(E.interval_s);
-  const parts = [`巡检 ${Number.isFinite(sec) ? axisFmtSec(sec) : "—"}`];
-  if (E.mode === "migrate") parts.push(E.force_stop ? "允许强停" : "不强停在跑实验");
-  if ((E.targets || []).length > 1) parts.push(E.continue_upgrade ? "命中次优后继续" : "命中即停");
+  const parts = [t("admin.grab_edit_sum_poll", {val: Number.isFinite(sec) ? axisFmtSec(sec) : "—"})];
+  if (E.mode === "migrate") parts.push(E.force_stop ? t("admin.grab_edit_sum_force_on") : t("admin.grab_edit_sum_force_off"));
+  if ((E.targets || []).length > 1) parts.push(E.continue_upgrade ? t("admin.grab_edit_sum_up_on") : t("admin.grab_edit_sum_up_off"));
   const note = String(E.note || "").trim();
-  if (note) parts.push("备注：" + (note.length > 16 ? note.slice(0, 16) + "…" : note));
-  return `更多设置（${parts.join(" · ")}）`;
+  if (note) parts.push(t("admin.grab_edit_sum_note", {note: note.length > 16 ? note.slice(0, 16) + "…" : note}));
+  return t("admin.grab_edit_sum_wrap", {parts: parts.join(" · ")});
 }
 
 function grabSyncEditUi() {
@@ -1129,10 +1135,10 @@ async function grabEditAct(act, d = {}) {
     const cur = (grabView()?.tasks || []).find(x => x.id === E.id);
     if (!cur || !GRAB_EDITABLE_SET.has(cur.status)) {
       GRAB.edit = null;
-      GRAB.msg = `任务 ${E.id} 已不可编辑，已退出编辑`;
+      GRAB.msg = t("admin.grab_msg_edit_uneditable", {id: E.id});
     } else {
       GRAB.edit = grabInitEdit(cur);
-      GRAB.msg = `已重新载入任务 ${cur.id} 最新配置`;
+      GRAB.msg = t("admin.grab_msg_edit_reloaded", {id: cur.id});
     }
     return render(false);
   }
@@ -1176,7 +1182,7 @@ async function grabEditAct(act, d = {}) {
       const j = await grabPost("edit", grabEditPayload(E));
       if (GRAB.edit === E) GRAB.edit = null;
       if (j.grab) grabApplyView(j.grab);
-      GRAB.msg = j.msg || `已保存任务 ${E.id} 配置`;
+      GRAB.msg = j.msg || t("admin.grab_msg_edit_saved", {id: E.id});
     } catch (e) {
       if (GRAB.edit === E) {
         E.busy = false;
@@ -1282,48 +1288,48 @@ function grabSettingsHtml(v) {
   const ops = canOps(), c = v?.summary || {waiting: 0, running: 0, paused: 0, attention: 0};
   const cur = grabCurSettings(), dr = grabCfgDraft(), {bad, errs, body} = grabCheckCfg();
   const lc = v?.last_check, lcTs = safeTs(lc?.t);
-  const lcTxt = lcTs ? `上次巡检 ${lcTs}${lc.note ? " · " + lc.note : ""}` : "尚无巡检记录";
+  const lcTxt = lcTs ? t("admin.grab_last_check", {ts: lcTs, note: lc.note ? " · " + lc.note : ""}) : t("admin.grab_last_check_none");
   const dis = !ops || GRAB.cfgBusy ? " disabled" : "";
   const batchBtns = ops ? [
-    c.waiting > 0 ? `<button type="button" class="btn mini-btn" data-grab="pause-all" ${GRAB.busy ? "disabled" : ""} ${tip("暂停全部守候中的抢卡任务，立即停止后台巡检")}>${icon("pause")}全部暂停</button>` : "",
-    c.paused > 0 ? `<button type="button" class="btn mini-btn" data-grab="resume-all" ${GRAB.busy ? "disabled" : ""} ${tip("恢复全部已暂停的任务继续守候（出错暂停的任务需单条核对后恢复）")}>${icon("play")}全部恢复</button>` : "",
+    c.waiting > 0 ? `<button type="button" class="btn mini-btn" data-grab="pause-all" ${GRAB.busy ? "disabled" : ""} ${tip(t("admin.grab_pause_all_tip"))}>${icon("pause")}${esc(t("admin.grab_pause_all"))}</button>` : "",
+    c.paused > 0 ? `<button type="button" class="btn mini-btn" data-grab="resume-all" ${GRAB.busy ? "disabled" : ""} ${tip(t("admin.grab_resume_all_tip"))}>${icon("play")}${esc(t("admin.grab_resume_all"))}</button>` : "",
   ].filter(Boolean).join("") : "";
   const numFld = (k, label, lo, hi, tipTxt = "") => `<label for="grab-cfg-${k}" ${tipTxt ? tip(tipTxt) : ""}>${label}<input id="grab-cfg-${k}" class="fld-in ao-in" type="number" inputmode="numeric" min="${lo}" max="${hi}" step="1" data-grab-cfg="${k}" value="${esc(dr[k] ?? "")}" aria-invalid="${bad.includes(k)}"${dis}></label>`;
   const cfgOpen = !!(GRAB.cfgOpen || GRAB.cfgDraft || GRAB.cfgErr || GRAB.cfgMsg);
-  const cfgSum = `检查间隔：${axisFmtSec(cur.interval_s)} · 点击调整自动检查（默认守候 ${cur.default_wait_h ? cur.default_wait_h + "h" : "无限"}）`;
+  const cfgSum = t("admin.grab_cfg_sum", {interval: axisFmtSec(cur.interval_s), wait: cur.default_wait_h ? cur.default_wait_h + "h" : t("admin.grab_inf_short")});
   const axSec = grabIntervalParseSec(dr.interval_s);
   const axisHtml = renderGrabIntervalAxis({
     kind: "fleet-grab",
     id: "fgrab-ax",
     val: Number.isFinite(axSec) ? axSec : cur.interval_s,
-    headerLeft: "固定巡检间隔",
-    ariaLabel: "目标池自动抢卡固定巡检间隔调节",
+    headerLeft: t("colab.gd_axis_hdr"),
+    ariaLabel: t("admin.grab_axis_aria"),
     disabled: !ops || GRAB.cfgBusy,
   });
   return `<section class="ao-sec grab-bar-sec" id="grab-settings">
     <div class="grab-status-bar">
       <div class="ao-tags">
-        <span class="badge ${c.waiting ? "b-ok" : "b-mute"}">守候中 ${c.waiting || 0}</span>
-        ${c.running ? `<span class="badge b-warn">执行中 ${c.running}</span>` : ""}
-        ${c.paused ? `<span class="badge b-mute">已暂停 ${c.paused}</span>` : ""}
-        ${c.attention ? `<span class="badge b-bad">待处理 ${c.attention}</span>` : ""}
-        <span class="chip" data-grab-cd>下次巡检：${esc(grabCountdownText(v))}</span>
+        <span class="badge ${c.waiting ? "b-ok" : "b-mute"}">${esc(t("admin.grab_cnt_waiting", {n: c.waiting || 0}))}</span>
+        ${c.running ? `<span class="badge b-warn">${esc(t("admin.grab_cnt_running", {n: c.running}))}</span>` : ""}
+        ${c.paused ? `<span class="badge b-mute">${esc(t("admin.grab_cnt_paused", {n: c.paused}))}</span>` : ""}
+        ${c.attention ? `<span class="badge b-bad">${esc(t("admin.grab_cnt_attention_short", {n: c.attention}))}</span>` : ""}
+        <span class="chip" data-grab-cd>${esc(t("admin.grab_next_check", {val: grabCountdownText(v)}))}</span>
       </div>
-      <div class="row wrap" style="gap:6px">${batchBtns}${LIVE ? `<button type="button" class="btn mini-btn" data-grab="refresh" ${GRAB.loading ? "disabled" : ""}>${icon("renew")}${GRAB.loading ? "刷新中…" : "刷新"}</button>` : ""}</div>
+      <div class="row wrap" style="gap:6px">${batchBtns}${LIVE ? `<button type="button" class="btn mini-btn" data-grab="refresh" ${GRAB.loading ? "disabled" : ""}>${icon("renew")}${esc(GRAB.loading ? t("common.lt_refreshing") : t("common.refresh"))}</button>` : ""}</div>
     </div>
     <details class="dfold grab-cfg-fold" data-grabcfgfold${cfgOpen ? " open" : ""}>
       <summary class="sm">${esc(cfgSum)}</summary>
-      <div class="sm mut" style="margin-top:6px">多任务共享单轮一次池查询，无守候任务时零巡检、零平台请求 · ${esc(lcTxt)}</div>
+      <div class="sm mut" style="margin-top:6px">${esc(t("admin.grab_cfg_shared_note", {last: lcTxt}))}</div>
       ${axisHtml}
-      <div class="sm mut grab-axis-note">默认 1 分钟，最低 15 秒（再低可能触发平台限流）</div>
+      <div class="sm mut grab-axis-note">${esc(t("admin.grab_axis_note"))}</div>
       <div class="ao-gd-bar" style="margin-top:4px">
         <div class="ao-grid">
-          ${numFld("interval_s", "巡检间隔（秒）", GRAB_INTERVAL_MIN_S, GRAB_INTERVAL_MAX_S, "每次巡检后的固定等待秒数（15–3600）")}
-          ${numFld("default_wait_h", "默认守候（小时，0=无限）", 0, 720, "新建任务缺省守候时长；填 0 表示无限守候")}
+          ${numFld("interval_s", esc(t("colab.gd_int_lbl")), GRAB_INTERVAL_MIN_S, GRAB_INTERVAL_MAX_S, t("admin.grab_cfg_int_tip"))}
+          ${numFld("default_wait_h", esc(t("admin.grab_cfg_dw_lbl")), 0, 720, t("admin.grab_cfg_dw_tip"))}
         </div>
-        ${ops ? `<div class="ao-gd-acts"><button type="button" class="btn" data-grab="cfg-reset" ${!GRAB.cfgDraft || GRAB.cfgBusy ? "disabled" : ""}>重置</button><button type="button" class="btn pri" data-grab="cfg-save" ${!body || GRAB.cfgBusy ? "disabled" : ""}>${GRAB.cfgBusy ? "保存中…" : "保存巡检设置"}</button></div>` : ""}
+        ${ops ? `<div class="ao-gd-acts"><button type="button" class="btn" data-grab="cfg-reset" ${!GRAB.cfgDraft || GRAB.cfgBusy ? "disabled" : ""}>${esc(t("member.acct_sec_ops_reset_go"))}</button><button type="button" class="btn pri" data-grab="cfg-save" ${!body || GRAB.cfgBusy ? "disabled" : ""}>${esc(GRAB.cfgBusy ? t("common.saving") : t("admin.grab_cfg_save"))}</button></div>` : ""}
       </div>
-      <div class="rn-err" data-grab-cfghint role="status"${errs.length ? "" : " hidden"}>${esc(errs.join("；"))}</div>
+      <div class="rn-err" data-grab-cfghint role="status"${errs.length ? "" : " hidden"}>${esc(errs.join(grabSemiSep()))}</div>
       ${GRAB.cfgErr ? `<div class="rn-err" role="alert">${esc(GRAB.cfgErr)}</div>` : ""}
       ${GRAB.cfgMsg ? `<div class="rn-state" role="status">${esc(GRAB.cfgMsg)}</div>` : ""}
       ${!ops ? `<div class="sm mut" style="margin-top:6px">${opsNote()}</div>` : ""}
@@ -1334,49 +1340,50 @@ function grabSettingsHtml(v) {
 function grabAdvSummary(W) {
   const targets = W.targets || [];
   const chosenSpecs = targets.filter(t => t?.spec);
-  let specTxt = "自动选规格";
+  let specTxt = t("admin.grab_adv_spec_auto");
   if (chosenSpecs.length === 1 && targets.length === 1) {
-    specTxt = "规格 " + (specName(chosenSpecs[0].pool, chosenSpecs[0].spec) || chosenSpecs[0].spec);
+    specTxt = t("admin.grab_adv_spec_one", {spec: specName(chosenSpecs[0].pool, chosenSpecs[0].spec) || chosenSpecs[0].spec});
   } else if (chosenSpecs.length > 0) {
-    specTxt = `已指定 ${chosenSpecs.length} 档规格`;
+    specTxt = t("admin.grab_adv_spec_n", {n: chosenSpecs.length});
   }
-  const waitTxt = W.infinite ? "无限守候" : `守候 ${W.wait_h || 48}h`;
+  const waitTxt = W.infinite ? t("admin.grab_wait_inf") : t("admin.grab_adv_wait_h", {h: W.wait_h || 48});
   const prioRaw = String(W.priority ?? "").trim();
   const prioTxt = `P${prioRaw === "" ? 50 : prioRaw}`;
-  return `高级选项（${specTxt} · ${waitTxt} · ${prioTxt}）`;
+  return t("admin.grab_adv_sum_wrap", {spec: specTxt, wait: waitTxt, prio: prioTxt});
 }
 
 function grabPreviewHtml(W) {
-  if (W.pvBusy) return `<div class="sm mut" style="margin-top:8px">正在本地预览各档模板、余量与配额…</div>`;
-  if (!LIVE || W.pvOffline) return `<div class="sm mut" style="margin-top:8px">离线预览模式跳过实时预检（生产看板将实时核对各档模板与净配额）</div>`;
+  if (W.pvBusy) return `<div class="sm mut" style="margin-top:8px">${esc(t("admin.grab_pv_busy"))}</div>`;
+  if (!LIVE || W.pvOffline) return `<div class="sm mut" style="margin-top:8px">${esc(t("admin.grab_pv_offline"))}</div>`;
   if (W.pvErr) return `<div class="rn-err" style="margin-top:8px">${esc(W.pvErr)}</div>`;
   if (!W.pv) return "";
   const pv = W.pv, checks = Array.isArray(pv.target_checks) ? pv.target_checks : null;
   if (checks && checks.length) {
     const blocked = pv.can_create === false;
     const anyReady = checks.some(c => c.ok);
+    const colon = langResolved() === "en" ? ": " : "：";
     const rows = checks.map(tc => {
       let stateTxt = "", mark = "•", cls = "warn";
       if (!tc.template_ok) {
-        mark = "✕"; cls = "err"; stateTxt = "缺模板（不可用）";
+        mark = "✕"; cls = "err"; stateTxt = t("admin.grab_pv_no_tpl");
       } else if (tc.ok) {
         mark = "✓"; cls = "ok";
-        const avTxt = tc.free_gpus != null ? `有空 ${tc.free_gpus} 卡` : "有空";
-        stateTxt = `${avTxt} · 可直接开`;
+        const avTxt = tc.free_gpus != null ? t("admin.grab_pv_free_n", {n: tc.free_gpus}) : t("admin.grab_pv_free");
+        stateTxt = t("admin.grab_pv_ready", {avail: avTxt});
       } else if (tc.unknown_free && tc.quota?.ok !== false) {
-        stateTxt = "余量待查（创建后巡检核对）";
+        stateTxt = t("admin.grab_pv_unknown");
       } else {
-        const whyShort = tc.exhausted ? "满卡" : (!tc.quota?.ok ? "配额满" : (tc.reasons?.[0] || "暂不可开"));
-        stateTxt = `${whyShort}（守候）`;
+        const whyShort = tc.exhausted ? t("admin.grab_pv_full") : (!tc.quota?.ok ? t("admin.grab_pv_quota_full") : (tc.reasons?.[0] || t("admin.grab_pv_unavail")));
+        stateTxt = t("admin.grab_pv_wait_why", {why: whyShort});
       }
       const spTxt = tc.resolved_spec_name ? ` · ${tc.resolved_spec_name}` : "";
-      const tipDetail = tc.reasons?.length ? tc.reasons.join("；") : (tc.quota?.note || "");
-      return `<li class="grab-pv-item" ${tipDetail ? tip(tipDetail) : ""}><span class="i ${cls}">${mark}</span><span><b>#${tc.tier} ${esc(tc.pool)}</b>${esc(spTxt)}：${esc(stateTxt)}</span></li>`;
+      const tipDetail = tc.reasons?.length ? tc.reasons.join(grabSemiSep()) : (tc.quota?.note || "");
+      return `<li class="grab-pv-item" ${tipDetail ? tip(tipDetail) : ""}><span class="i ${cls}">${mark}</span><span><b>#${tc.tier} ${esc(tc.pool)}</b>${esc(spTxt)}${colon}${esc(stateTxt)}</span></li>`;
     }).join("");
     const headTxt = blocked
-      ? (pv.block_reason || "全部目标池均缺少可用开机模板，无法创建")
-      : anyReady ? "预检通过：存在可直接开机的档位，将按优先级首命中执行"
-      : "预检通过：当前各档暂不可开，创建后进入守候并按序探测";
+      ? (pv.block_reason || t("admin.grab_pv_blocked_all"))
+      : anyReady ? t("admin.grab_pv_ok_ready")
+      : t("admin.grab_pv_ok_wait");
     return `<div class="wz-ok${blocked || !anyReady ? " warn" : ""}" style="margin-top:8px">
       <span class="i ${blocked ? "err" : "ok"}">${blocked ? "!" : "✓"}</span>
       <div class="grab-pv-body"><div>${esc(headTxt)}</div><ul class="grab-pv-list">${rows}</ul></div>
@@ -1385,9 +1392,10 @@ function grabPreviewHtml(W) {
   const q = pv.quota || {};
   const tplTxt = GRAB_TPL_LABEL[pv.template_source] || pv.template_source || "—";
   const risks = (pv.risks || []).map(r => `<li>${esc(r)}</li>`).join("");
+  const tplErr = pv.template_error ? grabParen(esc(pv.template_error)) : "";
   return `<div class="wz-ok${!q.ok || !pv.template_ok ? " warn" : ""}" style="margin-top:8px">
     <span class="i ${q.ok && pv.template_ok ? "ok" : "err"}">${q.ok && pv.template_ok ? "✓" : "!"}</span>
-    <span>模板：<b>${esc(tplTxt)}</b>${pv.template_error ? `（${esc(pv.template_error)}）` : ""} · 配额：${esc(q.note || "—")}
+    <span>${t("admin.grab_pv_legacy", {tpl: `<b>${esc(tplTxt)}</b>`, err: tplErr, quota: esc(q.note || "—")})}
       ${risks ? `<ul class="grab-risks">${risks}</ul>` : ""}</span></div>`;
 }
 
@@ -1405,28 +1413,34 @@ function grabWizardHtml() {
   const ppl = Object.keys(fops().people || {}).sort(byName);
   const srcOpts = allSrvs.map(s => {
     const elg = grabSourceEligibility(s);
-    const label = `${s.holder} · ${s.id}（${s.pool || "未标池"} · ${s.gpus || 1} 卡）${elg.ok ? "" : " — " + elg.reason}`;
+    const label = t("admin.grab_wiz_src_opt", {
+      holder: s.holder,
+      id: s.id,
+      pool: s.pool || t("admin.grab_wiz_src_unpooled"),
+      gpus: s.gpus || 1,
+      reason: elg.ok ? "" : " — " + elg.reason,
+    });
     return `<option value="${esc(s.id)}"${W.sid === s.id ? " selected" : ""}${elg.ok ? "" : " disabled"}>${esc(label)}</option>`;
   }).join("");
 
   let modeFields = "";
   if (isMig) {
     const srcInfo = src
-      ? `<div class="sm mut grab-src-meta">持有人 <b>${esc(src.holder)}</b> · 当前池 ${esc(src.pool || "—")} · 沿用 ${esc(src.gpus || 1)} 卡 · 状态 ${fBadge(src)}</div>`
-      : `<div class="sm mut">当前没有可迁移的源服务器（借用中、已升格常驻、共有池成员及已有活跃任务的服务器不支持重复挂起）</div>`;
+      ? `<div class="sm mut grab-src-meta">${t("admin.grab_wiz_src_meta", {holder: `<b>${esc(src.holder)}</b>`, pool: esc(src.pool || "—"), gpus: esc(src.gpus || 1), badge: fBadge(src)})}</div>`
+      : `<div class="sm mut">${esc(t("admin.grab_wiz_no_src"))}</div>`;
     modeFields = `<div class="grab-fld">
-        <label for="gw-sid">源服务器</label>
-        <select id="gw-sid" class="fld-in wide" data-gw="sid">${srcOpts || `<option value="">暂无可选源机</option>`}</select>
+        <label for="gw-sid">${esc(t("admin.grab_lbl_src_srv"))}</label>
+        <select id="gw-sid" class="fld-in wide" data-gw="sid">${srcOpts || `<option value="">${esc(t("admin.grab_opt_no_src"))}</option>`}</select>
         ${srcInfo}
       </div>`;
   } else {
     const holderOpts = ppl.map(n => `<option value="${esc(n)}"${W.holder === n ? " selected" : ""}>${esc(n)}</option>`).join("");
     const ch = gpuChoices(spAmt);
-    const gpuChips = ch.map(n => `<button type="button" class="wq${Number(W.gpus) === n ? " on" : ""}" data-grab="wiz-gpu" data-val="${n}">${n} 卡</button>`).join("");
+    const gpuChips = ch.map(n => `<button type="button" class="wq${Number(W.gpus) === n ? " on" : ""}" data-grab="wiz-gpu" data-val="${n}">${esc(t("admin.grab_gpu_n", {n}))}</button>`).join("");
     modeFields = `<div class="ao-grid grab-open-grid">
-        <label for="gw-holder">持有人<select id="gw-holder" class="fld-in" data-gw="holder">${holderOpts || `<option value="">暂无人员</option>`}</select></label>
+        <label for="gw-holder">${esc(t("admin.grab_lbl_holder"))}<select id="gw-holder" class="fld-in" data-gw="holder">${holderOpts || `<option value="">${esc(t("admin.grab_opt_no_people"))}</option>`}</select></label>
         <div class="grab-gpu-fld">
-          <label for="gw-gpus">GPU 卡数<input id="gw-gpus" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="${spAmt || 64}" step="1" data-gw="gpus" value="${esc(W.gpus ?? 1)}"></label>
+          <label for="gw-gpus">${esc(t("admin.grab_lbl_gpu_cnt"))}<input id="gw-gpus" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="${spAmt || 64}" step="1" data-gw="gpus" value="${esc(W.gpus ?? 1)}"></label>
           <div class="wqs">${gpuChips}</div>
         </div>
       </div>`;
@@ -1437,34 +1451,34 @@ function grabWizardHtml() {
     const avail = grabAvailablePools(W, idx);
     const opts = grabPoolOptionsHtml(avail, item.pool);
     const tag = multiTier
-      ? `<span class="chip grab-tier-tag">${idx === 0 ? "#1 优先" : `#${idx + 1} 备选`}</span>`
+      ? `<span class="chip grab-tier-tag">${esc(idx === 0 ? t("admin.grab_tier_pri") : t("admin.grab_tier_alt", {n: idx + 1}))}</span>`
       : "";
     const acts = multiTier
       ? `<div class="grab-tier-acts">
-          <button type="button" class="btn mini-btn" data-grab="wiz-tier-up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""} ${tip("上移优先级")}>↑</button>
-          <button type="button" class="btn mini-btn" data-grab="wiz-tier-down" data-idx="${idx}" ${idx === targets.length - 1 ? "disabled" : ""} ${tip("下移优先级")}>↓</button>
-          <button type="button" class="btn mini-btn danger" data-grab="wiz-tier-del" data-idx="${idx}" ${tip("移除该备选池")}>×</button>
+          <button type="button" class="btn mini-btn" data-grab="wiz-tier-up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""} ${tip(t("admin.grab_tier_up_tip"))}>↑</button>
+          <button type="button" class="btn mini-btn" data-grab="wiz-tier-down" data-idx="${idx}" ${idx === targets.length - 1 ? "disabled" : ""} ${tip(t("admin.grab_tier_down_tip"))}>↓</button>
+          <button type="button" class="btn mini-btn danger" data-grab="wiz-tier-del" data-idx="${idx}" ${tip(t("admin.grab_tier_rm_backup_tip"))}>×</button>
         </div>`
       : "";
     return `<div class="grab-tier-row" data-tier-idx="${idx}">
       ${tag}
-      <select id="gw-pool-${idx}" class="fld-in" data-gw="tier_pool" data-idx="${idx}" aria-label="第 ${idx + 1} 档目标资源池">${opts || `<option value="">暂无可选目标池</option>`}</select>
+      <select id="gw-pool-${idx}" class="fld-in" data-gw="tier_pool" data-idx="${idx}" aria-label="${esc(t("admin.grab_tier_pool_aria", {n: idx + 1}))}">${opts || `<option value="">${esc(t("admin.grab_opt_no_pool"))}</option>`}</select>
       ${acts}
     </div>`;
   }).join("");
   const canAddMore = targets.length < GRAB_MAX_TARGETS && grabAvailablePools(W).length > 0;
   const upgradeRow = multiTier
-    ? `<label class="pop-ck grab-up-ck"><input type="checkbox" id="gw-upgrade" data-gw="continue_upgrade"${W.continue_upgrade ? " checked" : ""}> 抢到次优档后自动继续等更优档 <span class="sm mut">（先落次优池保底，完成后自动续挂更高优先级池；续挂任务默认不继承强停授权）</span></label>`
+    ? `<label class="pop-ck grab-up-ck"><input type="checkbox" id="gw-upgrade" data-gw="continue_upgrade"${W.continue_upgrade ? " checked" : ""}> ${esc(t("admin.grab_wiz_upgrade_lbl"))} <span class="sm mut">${esc(t("admin.grab_wiz_upgrade_hint"))}</span></label>`
     : "";
   const tierSecHtml = `<div class="grab-fld" style="margin-top:8px">
     <div class="grab-tiers-hd">
-      <label for="gw-pool-0">${multiTier ? "目标资源池（按序探测，首命中即抢）" : "目标资源池"}</label>
-      ${multiTier ? `<span class="sm mut">${targets.length} / ${GRAB_MAX_TARGETS} 档</span>` : ""}
+      <label for="gw-pool-0">${esc(multiTier ? t("admin.grab_wiz_tiers_multi_lbl") : t("admin.grab_lbl_target_pool"))}</label>
+      ${multiTier ? `<span class="sm mut">${esc(t("admin.grab_wiz_tier_cnt", {cur: targets.length, max: GRAB_MAX_TARGETS}))}</span>` : ""}
     </div>
     <div class="grab-tiers">${tierRowsHtml}</div>
     <div class="row wrap" style="gap:8px;align-items:center;margin-top:2px">
-      <button type="button" class="btn mini-btn" data-grab="wiz-tier-add" ${canAddMore ? "" : "disabled"} ${tip(targets.length >= GRAB_MAX_TARGETS ? `最多配置 ${GRAB_MAX_TARGETS} 档目标池` : "增加备选池：前档满卡或超额时自动顺延尝试")}>+ 添加备选池</button>
-      ${!canAddMore && targets.length < GRAB_MAX_TARGETS ? `<span class="sm mut">已选完当前全部可用目标池</span>` : ""}
+      <button type="button" class="btn mini-btn" data-grab="wiz-tier-add" ${canAddMore ? "" : "disabled"} ${tip(targets.length >= GRAB_MAX_TARGETS ? t("admin.grab_wiz_add_tier_max_tip", {n: GRAB_MAX_TARGETS}) : t("admin.grab_wiz_add_tier_tip"))}>${esc(t("admin.grab_wiz_add_tier_btn"))}</button>
+      ${!canAddMore && targets.length < GRAB_MAX_TARGETS ? `<span class="sm mut">${esc(t("admin.grab_wiz_all_pools_used"))}</span>` : ""}
     </div>
     ${upgradeRow}
   </div>`;
@@ -1472,13 +1486,15 @@ function grabWizardHtml() {
   const specFieldsHtml = targets.map((item, idx) => {
     const specs = poolMap.get(item.pool)?.specs || [];
     const specOpts = grabSpecOptionsHtml(specs, item.spec);
-    const lbl = multiTier ? `#${idx + 1} ${item.pool || "目标池"} 规格（可选）` : "目标规格（可选）";
+    const lbl = multiTier
+      ? t("admin.grab_wiz_spec_tier_lbl", {n: idx + 1, pool: item.pool || t("admin.grab_fallback_pool")})
+      : t("admin.grab_wiz_spec_lbl");
     return `<label for="gw-spec-${idx}">${esc(lbl)}<select id="gw-spec-${idx}" class="fld-in" data-gw="tier_spec" data-idx="${idx}">${specOpts}</select></label>`;
   }).join("");
 
-  const waitChips = [[24, "24 小时"], [48, "48 小时"], [72, "72 小时"], [168, "7 天"]].map(([h, lbl]) =>
-    `<button type="button" class="wq${!W.infinite && Number(W.wait_h) === h ? " on" : ""}" data-grab="wiz-wait" data-val="${h}">${lbl}</button>`
-  ).join("") + `<button type="button" class="wq${W.infinite ? " on" : ""}" data-grab="wiz-wait" data-val="inf">无限守候</button>`;
+  const waitChips = [[24, t("colab.gd_wait_h", {h: 24})], [48, t("colab.gd_wait_h", {h: 48})], [72, t("colab.gd_wait_h", {h: 72})], [168, t("common.tl_win_week")]].map(([h, lbl]) =>
+    `<button type="button" class="wq${!W.infinite && Number(W.wait_h) === h ? " on" : ""}" data-grab="wiz-wait" data-val="${h}">${esc(lbl)}</button>`
+  ).join("") + `<button type="button" class="wq${W.infinite ? " on" : ""}" data-grab="wiz-wait" data-val="inf">${esc(t("admin.grab_wait_inf"))}</button>`;
 
   const advBox = `<details class="dfold grab-adv" data-gwadv${W.advOpen ? " open" : ""}>
     <summary class="sm">${esc(grabAdvSummary(W))}</summary>
@@ -1486,28 +1502,28 @@ function grabWizardHtml() {
       <div class="ao-grid">${specFieldsHtml}</div>
       <div class="ao-grid grab-open-grid" style="margin-top:8px">
         <div class="grab-gpu-fld">
-          <label for="gw-wait">守候时长（小时）<input id="gw-wait" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="720" step="1" data-gw="wait_h" value="${esc(W.wait_h ?? 48)}"${W.infinite ? " disabled" : ""}></label>
+          <label for="gw-wait">${esc(t("admin.grab_lbl_wait_h_unit"))}<input id="gw-wait" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="720" step="1" data-gw="wait_h" value="${esc(W.wait_h ?? 48)}"${W.infinite ? " disabled" : ""}></label>
           <div class="wqs">${waitChips}</div>
         </div>
-        <label for="gw-prio" ${tip("数值越小越先抢，0 为最高优先级，默认 50")}>优先级（0–9999，0 最高）<input id="gw-prio" class="fld-in ao-in" type="number" inputmode="numeric" min="0" max="9999" step="1" data-gw="priority" value="${esc(W.priority === 0 ? "0" : (W.priority ?? 50))}"></label>
+        <label for="gw-prio" ${tip(t("admin.grab_wiz_prio_tip"))}>${esc(t("admin.grab_wiz_prio_lbl"))}<input id="gw-prio" class="fld-in ao-in" type="number" inputmode="numeric" min="0" max="9999" step="1" data-gw="priority" value="${esc(W.priority === 0 ? "0" : (W.priority ?? 50))}"></label>
       </div>
     </div>
   </details>`;
 
   const forceBox = isMig ? `<div class="rk-need" style="margin-top:10px">
-    <div class="sm"><b>先开后停策略：</b>新机确认运行、SSH、登记与必需服务全部就绪后才会停止旧机。本策略保障资源连续，但不会无损迁移运行中的实验进程。</div>
-    <label class="pop-ck" style="margin-top:6px"><input type="checkbox" id="gw-force" data-gw="force_ack"${W.force_ack ? " checked" : ""}> 允许强停这台机上正在跑的实验（已沟通 / 自用）</label>
-    <div class="sm mut" style="margin-top:4px">默认等源机空闲、仅保活或已停机再切换。看板续租或拉起同一源机时保留本任务授权。外部换作业会撤销强停授权，空闲即可迁移。源机身份变化时暂停核对。自动续挂不继承授权。</div>
+    <div class="sm"><b>${esc(t("admin.grab_wiz_policy_head"))}</b>${esc(t("admin.grab_wiz_policy_body"))}</div>
+    <label class="pop-ck" style="margin-top:6px"><input type="checkbox" id="gw-force" data-gw="force_ack"${W.force_ack ? " checked" : ""}> ${esc(t("admin.grab_wiz_force_lbl"))}</label>
+    <div class="sm mut" style="margin-top:4px">${esc(t("admin.grab_wiz_force_note"))}</div>
   </div>` : "";
 
   const pvHtml = grabPreviewHtml(W);
   const why = grabWizValidate();
   return `<section class="ao-sec grab-wiz" id="grab-wizard">
     <div class="ao-sec-hd">
-      <b>新建自动抢卡任务</b>
-      <div class="seg" role="group" aria-label="抢卡模式">
-        <button type="button" class="btn mini-btn${isMig ? " pri" : ""}" data-grab="wiz-mode" data-mode="migrate">跨池迁移</button>
-        <button type="button" class="btn mini-btn${!isMig ? " pri" : ""}" data-grab="wiz-mode" data-mode="open">空位补开</button>
+      <b>${esc(t("admin.grab_wiz_title"))}</b>
+      <div class="seg" role="group" aria-label="${esc(t("admin.grab_wiz_mode_aria"))}">
+        <button type="button" class="btn mini-btn${isMig ? " pri" : ""}" data-grab="wiz-mode" data-mode="migrate">${esc(t("admin.grab_mode_migrate"))}</button>
+        <button type="button" class="btn mini-btn${!isMig ? " pri" : ""}" data-grab="wiz-mode" data-mode="open">${esc(t("admin.grab_mode_open"))}</button>
       </div>
     </div>
     ${modeFields}
@@ -1517,30 +1533,47 @@ function grabWizardHtml() {
     ${pvHtml}
     ${W.err ? `<div class="rn-err" role="alert" style="margin-top:8px">${esc(W.err)}</div>` : ""}
     <div class="rn" style="margin-top:10px">
-      <button type="button" class="btn pri" data-grab="wiz-submit" ${why || W.busy ? "disabled" : ""}>${W.busy ? "提交中…" : "开始守候"}</button>
-      <button type="button" class="btn" data-grab="wiz-cancel" ${W.busy ? "disabled" : ""}>取消</button>
+      <button type="button" class="btn pri" data-grab="wiz-submit" ${why || W.busy ? "disabled" : ""}>${esc(W.busy ? t("colab.inv_submitting") : t("admin.grab_wiz_submit"))}</button>
+      <button type="button" class="btn" data-grab="wiz-cancel" ${W.busy ? "disabled" : ""}>${esc(t("common.cancel"))}</button>
       ${why ? `<span class="sm" style="color:var(--warn)">${esc(why)}</span>` : ""}
     </div>
   </section>`;
 }
 
-function grabResolveConfirmText(task, opt) {
-  const act = opt.action;
-  if (act === "retry_stop_old") {
-    return `<b>${esc(opt.label)}？</b><div class="rn-note">将重新连接平台与源机 <code>${esc(task.sid || "—")}</code>，再次核对旧作业身份、运行状态与强停授权后停止旧机并清理旧登记。</div>`;
-  }
-  if (act === "retire_old") {
-    return `<b>${esc(opt.label)}？</b><div class="rn-note">将重新核对平台作业，确认旧作业已停且没有同槽替代作业后，移除旧登记 <code>${esc(task.sid || "—")}</code> 并闭环任务。</div>`;
-  }
-  if (act === "reset_waiting") {
-    return `<b>${esc(opt.label)}？</b><div class="rn-note">已核对确认平台无新作业创建，将清除旧尝试记录并重新放回守候队列。</div>`;
-  }
-  return `<b>${esc(opt.label)}？</b><div class="rn-note">确认你已人工核对（例如决定保留双机或已在平台手工处理完毕）并关闭任务 <code>${esc(task.id)}</code>？</div>`;
+function grabResolveOptLabel(task, opt) {
+  const act = opt?.action || "";
+  const keyMap = {
+    retry_stop_old: "admin.grab_res_lbl_retry_stop_old",
+    retire_old: "admin.grab_res_lbl_retire_old",
+    mark_cleaned: task?.status === "cleanup_failed" ? "admin.grab_res_lbl_mark_cleaned_cleanup" : "admin.grab_res_lbl_mark_cleaned",
+    close_verified: "admin.grab_res_lbl_close_verified",
+    reset_waiting: "admin.grab_res_lbl_reset_waiting",
+  };
+  const key = keyMap[act];
+  if (langResolved() !== "en") return opt?.label || (key ? t(key) : act);
+  return key ? t(key) : (opt?.label || act);
 }
 
-function grabEditFormHtml(t) {
+function grabResolveConfirmText(task, opt) {
+  const act = opt.action;
+  const qm = langResolved() === "en" ? "?" : "？";
+  const head = `<b>${esc(grabResolveOptLabel(task, opt))}${qm}</b>`;
+  const sidCode = `<code>${esc(task.sid || "—")}</code>`;
+  if (act === "retry_stop_old") {
+    return `${head}<div class="rn-note">${t("admin.grab_resolve_retry_stop_old", {sid: sidCode})}</div>`;
+  }
+  if (act === "retire_old") {
+    return `${head}<div class="rn-note">${t("admin.grab_resolve_retire_old", {sid: sidCode})}</div>`;
+  }
+  if (act === "reset_waiting") {
+    return `${head}<div class="rn-note">${esc(t("admin.grab_resolve_reset_waiting"))}</div>`;
+  }
+  return `${head}<div class="rn-note">${t("admin.grab_resolve_close_manual", {id: `<code>${esc(task.id)}</code>`})}</div>`;
+}
+
+function grabEditFormHtml(task) {
   const E = GRAB.edit;
-  if (!canOps() || !E || E.id !== t.id || !GRAB_EDITABLE_SET.has(t.status)) return "";
+  if (!canOps() || !E || E.id !== task.id || !GRAB_EDITABLE_SET.has(task.status)) return "";
   const poolMap = new Map(grabKnownPools());
   const targets = E.targets || [];
   const multiTier = targets.length > 1;
@@ -1550,14 +1583,14 @@ function grabEditFormHtml(t) {
     const pOpts = grabPoolOptionsHtml(avail, item.pool);
     const sOpts = grabSpecOptionsHtml(poolMap.get(item.pool)?.specs || [], item.spec);
     const acts = `<div class="grab-tier-acts">
-      <button type="button" class="btn mini-btn" data-grab="edit-tier-up" data-idx="${idx}" ${idx === 0 || E.busy ? "disabled" : ""} ${tip("上移优先级")}>↑</button>
-      <button type="button" class="btn mini-btn" data-grab="edit-tier-down" data-idx="${idx}" ${idx === targets.length - 1 || E.busy ? "disabled" : ""} ${tip("下移优先级")}>↓</button>
-      <button type="button" class="btn mini-btn danger" data-grab="edit-tier-del" data-idx="${idx}" ${targets.length <= 1 || E.busy ? "disabled" : ""} ${tip("删除该档位")}>×</button>
+      <button type="button" class="btn mini-btn" data-grab="edit-tier-up" data-idx="${idx}" ${idx === 0 || E.busy ? "disabled" : ""} ${tip(t("admin.grab_tier_up_tip"))}>↑</button>
+      <button type="button" class="btn mini-btn" data-grab="edit-tier-down" data-idx="${idx}" ${idx === targets.length - 1 || E.busy ? "disabled" : ""} ${tip(t("admin.grab_tier_down_tip"))}>↓</button>
+      <button type="button" class="btn mini-btn danger" data-grab="edit-tier-del" data-idx="${idx}" ${targets.length <= 1 || E.busy ? "disabled" : ""} ${tip(t("admin.grab_edit_del_tier_tip"))}>×</button>
     </div>`;
     return `<div class="grab-edit-tier" data-edit-tier="${idx}">
-      <span class="chip grab-tier-tag">${idx === 0 ? "#1 优先" : `#${idx + 1} 备选`}</span>
-      <select id="ge-pool-${idx}" class="fld-in" data-ge="tier_pool" data-idx="${idx}" aria-label="第 ${idx + 1} 档目标资源池"${dis}>${pOpts || `<option value="">暂无可选目标池</option>`}</select>
-      <select id="ge-spec-${idx}" class="fld-in" data-ge="tier_spec" data-idx="${idx}" aria-label="第 ${idx + 1} 档目标规格"${dis}>${sOpts}</select>
+      <span class="chip grab-tier-tag">${esc(idx === 0 ? t("admin.grab_tier_pri") : t("admin.grab_tier_alt", {n: idx + 1}))}</span>
+      <select id="ge-pool-${idx}" class="fld-in" data-ge="tier_pool" data-idx="${idx}" aria-label="${esc(t("admin.grab_tier_pool_aria", {n: idx + 1}))}"${dis}>${pOpts || `<option value="">${esc(t("admin.grab_opt_no_pool"))}</option>`}</select>
+      <select id="ge-spec-${idx}" class="fld-in" data-ge="tier_spec" data-idx="${idx}" aria-label="${esc(t("admin.grab_edit_spec_aria", {n: idx + 1}))}"${dis}>${sOpts}</select>
       ${acts}
     </div>`;
   }).join("");
@@ -1569,9 +1602,9 @@ function grabEditFormHtml(t) {
     return poolMiss || specMiss;
   });
   const canAdd = targets.length < GRAB_MAX_TARGETS && grabAvailablePools(E).length > 0;
-  const waitChips = [[24, "24h"], [48, "48h"], [72, "72h"], [168, "7天"]].map(([h, lbl]) =>
-    `<button type="button" class="wq${!E.infinite && Number(E.wait_h) === h ? " on" : ""}" data-grab="edit-wait" data-val="${h}"${dis}>${lbl}</button>`
-  ).join("") + `<button type="button" class="wq${E.infinite ? " on" : ""}" data-grab="edit-wait" data-val="inf"${dis}>无限</button>`;
+  const waitChips = [[24, "24h"], [48, "48h"], [72, "72h"], [168, t("colab.hist_rng_short_7d")]].map(([h, lbl]) =>
+    `<button type="button" class="wq${!E.infinite && Number(E.wait_h) === h ? " on" : ""}" data-grab="edit-wait" data-val="${h}"${dis}>${esc(lbl)}</button>`
+  ).join("") + `<button type="button" class="wq${E.infinite ? " on" : ""}" data-grab="edit-wait" data-val="inf"${dis}>${esc(t("admin.grab_inf_chip"))}</button>`;
   const err = grabEditValidate(E);
   const pollChk = grabCheckPollSec(E.interval_s);
   const pollErr = pollChk.errs.length > 0;
@@ -1579,32 +1612,32 @@ function grabEditFormHtml(t) {
   const edAxSec = pollChk.sec != null ? pollChk.sec : grabCurSettings().interval_s;
   const edAxisHtml = renderGrabIntervalAxis({
     kind: "fleet-grab-edit",
-    id: `fgrab-ed-ax-${t.id}`,
+    id: `fgrab-ed-ax-${task.id}`,
     val: edAxSec,
-    headerLeft: "队列巡检间隔",
-    ariaLabel: "任务编辑队列巡检间隔调节",
+    headerLeft: t("admin.grab_edit_axis_hdr"),
+    ariaLabel: t("admin.grab_edit_axis_aria"),
     disabled: !!dis,
   });
   const conflictHtml = (E.conflict || E.stale)
-    ? `<div class="rn-err" role="alert">检测到任务或队列巡检设置已在别处更新（当前草稿未覆盖最新版本号）。<button type="button" class="btn mini-btn" data-grab="edit-reload" style="margin-left:8px">重新载入最新配置</button></div>`
+    ? `<div class="rn-err" role="alert">${esc(t("admin.grab_edit_conflict"))}<button type="button" class="btn mini-btn" data-grab="edit-reload" style="margin-left:8px">${esc(t("admin.grab_edit_reload"))}</button></div>`
     : "";
-  return `<div class="grab-edit-box" data-grab-edit="${esc(t.id)}">
+  return `<div class="grab-edit-box" data-grab-edit="${esc(task.id)}">
     <div class="grab-tiers-hd">
-      <span class="sm"><b>目标池档位</b>（${targets.length}/${GRAB_MAX_TARGETS}）</span>
-      <button type="button" class="btn mini-btn" data-grab="edit-tier-add" ${canAdd && !E.busy ? "" : "disabled"}>+ 添加档位</button>
+      <span class="sm"><b>${esc(t("admin.grab_edit_tiers_hd"))}</b>${grabParen(`${targets.length}/${GRAB_MAX_TARGETS}`)}</span>
+      <button type="button" class="btn mini-btn" data-grab="edit-tier-add" ${canAdd && !E.busy ? "" : "disabled"}>${esc(t("admin.grab_edit_add_tier"))}</button>
     </div>
     <div class="grab-tiers">${tierRows}</div>
-    ${hasUnconfirmed ? `<div class="sm mut">注：标有「当前列表未确认」的原目标池或规格已保留原值显示，保存时按原值提交。</div>` : ""}
+    ${hasUnconfirmed ? `<div class="sm mut">${esc(t("admin.grab_edit_unconfirmed_note"))}</div>` : ""}
     <div class="grab-edit-grid">
-      <label class="sm" for="ge-prio" ${tip("数值越小越先抢，0 为最高优先级")}>优先级（P0–P9999）
+      <label class="sm" for="ge-prio" ${tip(t("admin.grab_edit_prio_tip"))}>${esc(t("admin.grab_edit_prio_lbl"))}
         <input id="ge-prio" class="fld-in ao-in" type="number" inputmode="numeric" min="0" max="9999" step="1" data-ge="priority" value="${esc(E.priority)}"${dis}>
       </label>
       <div class="grab-gpu-fld">
         <div class="grab-edit-wait-row">
-          <label class="sm" for="ge-wait">守候时长（小时）
+          <label class="sm" for="ge-wait">${esc(t("admin.grab_lbl_wait_h_unit"))}
             <input id="ge-wait" class="fld-in ao-in" type="number" inputmode="numeric" min="1" max="720" step="1" data-ge="max_wait_h" value="${esc(E.wait_h)}"${E.infinite || E.busy ? " disabled" : ""}>
           </label>
-          <label class="pop-ck grab-edit-inf"><input type="checkbox" id="ge-inf" data-ge="infinite"${E.infinite ? " checked" : ""}${dis}> 无限守候</label>
+          <label class="pop-ck grab-edit-inf"><input type="checkbox" id="ge-inf" data-ge="infinite"${E.infinite ? " checked" : ""}${dis}> ${esc(t("admin.grab_wait_inf"))}</label>
         </div>
         <div class="wqs">${waitChips}</div>
       </div>
@@ -1613,18 +1646,18 @@ function grabEditFormHtml(t) {
       <summary class="sm" data-geadv-sum>${esc(grabEditAdvSummary(E))}</summary>
       <div class="grab-edit-adv-body">
         <div class="grab-edit-checks">
-          ${E.mode === "migrate" ? `<label class="pop-ck"><input type="checkbox" id="ge-force" data-ge="force_stop"${E.force_stop ? " checked" : ""}${dis}> 允许强停在跑实验（已沟通 / 自用）</label>` : ""}
-          ${multiTier ? `<label class="pop-ck"><input type="checkbox" id="ge-upgrade" data-ge="continue_upgrade"${E.continue_upgrade ? " checked" : ""}${dis}> 命中次优档后继续守候更优档</label>` : ""}
+          ${E.mode === "migrate" ? `<label class="pop-ck"><input type="checkbox" id="ge-force" data-ge="force_stop"${E.force_stop ? " checked" : ""}${dis}> ${esc(t("admin.grab_edit_force_lbl"))}</label>` : ""}
+          ${multiTier ? `<label class="pop-ck"><input type="checkbox" id="ge-upgrade" data-ge="continue_upgrade"${E.continue_upgrade ? " checked" : ""}${dis}> ${esc(t("admin.grab_edit_upgrade_lbl"))}</label>` : ""}
         </div>
-        <label class="sm grab-edit-note" for="ge-note">备注（可选）
-          <input id="ge-note" class="fld-in" type="text" maxlength="200" placeholder="例如：等 8 卡空闲再切、已和持有人确认" data-ge="note" value="${esc(E.note)}"${dis}>
+        <label class="sm grab-edit-note" for="ge-note">${esc(t("admin.grab_edit_note_lbl"))}
+          <input id="ge-note" class="fld-in" type="text" maxlength="200" placeholder="${esc(t("admin.grab_edit_note_ph"))}" data-ge="note" value="${esc(E.note)}"${dis}>
         </label>
         <div class="grab-edit-poll">
           ${edAxisHtml}
           <div class="grab-edit-poll-row">
-            <label class="sm" for="ge-interval">巡检间隔（秒）</label>
-            <input id="ge-interval" class="fld-in ao-in" type="number" inputmode="numeric" min="15" max="3600" step="1" aria-label="固定巡检间隔（秒）" data-ge="interval_s" value="${esc(E.interval_s)}"${dis}>
-            <span class="sm mut">秒 · 全队列共享单次查询，最低 15 秒（再低可能触发平台限流）</span>
+            <label class="sm" for="ge-interval">${esc(t("colab.gd_int_lbl"))}</label>
+            <input id="ge-interval" class="fld-in ao-in" type="number" inputmode="numeric" min="15" max="3600" step="1" aria-label="${esc(t("admin.grab_edit_int_aria"))}" data-ge="interval_s" value="${esc(E.interval_s)}"${dis}>
+            <span class="sm mut">${esc(t("admin.grab_edit_int_note"))}</span>
           </div>
         </div>
       </div>
@@ -1633,115 +1666,115 @@ function grabEditFormHtml(t) {
     ${E.err ? `<div class="rn-err" role="alert">${esc(E.err)}</div>` : ""}
     ${conflictHtml}
     <div class="rn grab-edit-acts">
-      <button type="button" class="btn pri mini-btn" data-grab="edit-save" ${err || E.busy ? "disabled" : ""}>${E.busy ? "保存中…" : "保存修改"}</button>
-      <button type="button" class="btn mini-btn" data-grab="edit-cancel" ${E.busy ? "disabled" : ""}>取消</button>
-      ${E.waitChanged && !E.infinite ? `<span class="sm mut">修改时长后将自当前时刻重新计时</span>` : ""}
+      <button type="button" class="btn pri mini-btn" data-grab="edit-save" ${err || E.busy ? "disabled" : ""}>${esc(E.busy ? t("common.saving") : t("member.acct_ext_save_edit"))}</button>
+      <button type="button" class="btn mini-btn" data-grab="edit-cancel" ${E.busy ? "disabled" : ""}>${esc(t("common.cancel"))}</button>
+      ${E.waitChanged && !E.infinite ? `<span class="sm mut">${esc(t("admin.grab_edit_wait_reset_note"))}</span>` : ""}
     </div>
   </div>`;
 }
 
-function grabTaskCard(t, {isAttention = false, isHistory = false} = {}) {
+function grabTaskCard(task, {isAttention = false, isHistory = false} = {}) {
   const ops = canOps();
-  const stInfo = GRAB_STATUS[t.status] || {label: t.status || "未知", cls: "b-mute"};
-  const prio = grabPrio(t);
-  const modeTxt = t.mode === "migrate" ? "跨池迁移" : "空位补开";
-  const rt = grabRouteSummary(t, {includeSpec: true});
-  const routeTxt = t.mode === "migrate"
-    ? `<b>${esc(t.sid || "—")}</b>（${esc(t.source_pool || "—")}） → <span ${rt.tipText ? tip(rt.tipText) : ""}>${rt.html}</span>`
-    : `<b>${esc(t.holder || "—")}</b> → <span ${rt.tipText ? tip(rt.tipText) : ""}>${rt.html}</span>`;
-  const expTxt = t.expires_at ? `守候至 ${tsNear(t.expires_at)}` : "无限守候";
-  const att = t.attempt && typeof t.attempt === "object" ? t.attempt : null;
-  const forceBadge = t.force_ack
-    ? `<span class="badge b-warn" ${tip(`已授权强停在跑实验${t.force_ack_by ? "（" + t.force_ack_by + " 授权）" : ""}${safeTs(t.force_ack_at) ? " · " + safeTs(t.force_ack_at) : ""}`)}>允许强停实验</span>`
+  const stInfo = GRAB_STATUS[task.status] || {label: task.status || t("disk.tm_legend_unk"), cls: "b-mute"};
+  const prio = grabPrio(task);
+  const modeTxt = task.mode === "migrate" ? t("admin.grab_mode_migrate") : t("admin.grab_mode_open");
+  const rt = grabRouteSummary(task, {includeSpec: true});
+  const routeTxt = task.mode === "migrate"
+    ? `<b>${esc(task.sid || "—")}</b>${grabParen(esc(task.source_pool || "—"))} → <span ${rt.tipText ? tip(rt.tipText) : ""}>${rt.html}</span>`
+    : `<b>${esc(task.holder || "—")}</b> → <span ${rt.tipText ? tip(rt.tipText) : ""}>${rt.html}</span>`;
+  const expTxt = task.expires_at ? t("admin.grab_card_exp", {ts: tsNear(task.expires_at)}) : t("admin.grab_wait_inf");
+  const att = task.attempt && typeof task.attempt === "object" ? task.attempt : null;
+  const forceBadge = task.force_ack
+    ? `<span class="badge b-warn" ${tip(t("admin.grab_card_force_tip", {by: task.force_ack_by ? t("admin.grab_card_force_by", {by: task.force_ack_by}) : "", at: safeTs(task.force_ack_at) ? " · " + safeTs(task.force_ack_at) : ""}))}>${esc(t("admin.grab_card_force_badge"))}</span>`
     : "";
-  const upBadge = t.parent_task_id
-    ? `<span class="badge b-ok" ${tip(`由任务 ${t.parent_task_id} 命中次优档后自动续挂，继续等待更优档位`)}>阶梯升级中</span>`
+  const upBadge = task.parent_task_id
+    ? `<span class="badge b-ok" ${tip(t("admin.grab_card_up_tip", {id: task.parent_task_id}))}>${esc(t("admin.grab_card_up_badge"))}</span>`
     : "";
-  const followupHtml = t.followup_task_id
-    ? ` · <span class="sm">已自动续挂更高档位 <code>${esc(t.followup_task_id)}</code></span>`
+  const followupHtml = task.followup_task_id
+    ? ` · <span class="sm">${t("admin.grab_card_followup", {id: `<code>${esc(task.followup_task_id)}</code>`})}</span>`
     : "";
 
   let evidenceHtml = "";
-  if (t.status === "cleanup_failed") {
+  if (task.status === "cleanup_failed") {
     evidenceHtml = `<div class="rn-err" style="margin-top:6px">
-      <b>双机并存待善后：</b>新机 <code>${esc(att?.new_sid || att?.new_job_id || "—")}</code> 已运行，旧机 <code>${esc(t.sid || "—")}</code>（作业 ${esc(t.source_job_id || "—")}）仍未完成停止或退役。本任务已停止自动申请，请先核对或选择善后方式。
-      ${t.last_err ? `<div class="sm" style="margin-top:4px">原因：${esc(t.last_err)}</div>` : ""}
+      <b>${esc(t("admin.grab_ev_cleanup_head"))}</b>${t("admin.grab_ev_cleanup_body", {new_id: `<code>${esc(att?.new_sid || att?.new_job_id || "—")}</code>`, old_id: `<code>${esc(task.sid || "—")}</code>`, job: esc(task.source_job_id || "—")})}
+      ${task.last_err ? `<div class="sm" style="margin-top:4px">${esc(t("admin.grab_ev_reason", {err: task.last_err}))}</div>` : ""}
     </div>`;
-  } else if (t.status === "needs_reconcile") {
+  } else if (task.status === "needs_reconcile") {
     const recLine = att?.reconcile_at
-      ? `<div class="sm mut" style="margin-top:4px">上次核对（${ts(att.reconcile_at)}）：新作业 ${esc(att.reconcile_new_state || "未知")}${att.reconcile_old_state ? ` · 旧作业 ${esc(att.reconcile_old_state)}` : ""}</div>`
+      ? `<div class="sm mut" style="margin-top:4px">${esc(t("admin.grab_ev_last_rec", {ts: ts(att.reconcile_at), new_st: att.reconcile_new_state || t("disk.tm_legend_unk"), old_part: att.reconcile_old_state ? t("admin.grab_ev_last_rec_old", {old_st: att.reconcile_old_state}) : ""}))}</div>`
       : "";
     evidenceHtml = `<div class="rn-err" style="margin-top:6px">
-      <b>结果未知已自动停用（绝不自动重提）：</b>请先点「核对恢复」执行只读查询，核实平台真实作业状态后再决定善后。
-      ${att?.new_job_id ? `<div class="sm">已记录新作业 ID：<code>${esc(att.new_job_id)}</code></div>` : ""}
-      ${t.last_err ? `<div class="sm" style="margin-top:4px">错误：${esc(t.last_err)}</div>` : ""}${recLine}
+      <b>${esc(t("admin.grab_ev_rec_head"))}</b>${esc(t("admin.grab_ev_rec_body"))}
+      ${att?.new_job_id ? `<div class="sm">${t("admin.grab_ev_new_job", {id: `<code>${esc(att.new_job_id)}</code>`})}</div>` : ""}
+      ${task.last_err ? `<div class="sm" style="margin-top:4px">${esc(t("admin.grab_ev_error", {err: task.last_err}))}</div>` : ""}${recLine}
     </div>`;
-  } else if (t.status === "tripped") {
+  } else if (task.status === "tripped") {
     evidenceHtml = `<div class="rn-err" style="margin-top:6px">
-      <b>连续 ${esc(t.err_count || 3)} 次非满卡错误已自动暂停：</b>${esc(t.last_err || t.last_note || "请排查后恢复守候")}
+      <b>${esc(t("admin.grab_ev_trip_head", {n: task.err_count || 3}))}</b>${esc(task.last_err || task.last_note || t("admin.grab_ev_trip_fallback"))}
     </div>`;
   }
 
   let actsHtml = "";
-  const actions = Array.isArray(t.actions) ? t.actions : [];
+  const actions = Array.isArray(task.actions) ? task.actions : [];
   if (ops && !isHistory) {
     const btns = [];
     if (actions.includes("reconcile")) {
-      btns.push(`<button type="button" class="btn pri mini-btn" data-grab="reconcile" data-id="${esc(t.id)}" data-rev="${esc(t.rev)}" ${GRAB.busy || fops().op?.active ? "disabled" : ""} ${tip("仅向平台发只读查询核对新旧作业状态，绝不重复提交新作业")}>${icon("search")}核对恢复</button>`);
+      btns.push(`<button type="button" class="btn pri mini-btn" data-grab="reconcile" data-id="${esc(task.id)}" data-rev="${esc(task.rev)}" ${GRAB.busy || fops().op?.active ? "disabled" : ""} ${tip(t("admin.grab_act_reconcile_tip"))}>${icon("search")}${esc(t("admin.grab_act_reconcile"))}</button>`);
     }
     if (actions.includes("resolve")) {
-      for (const opt of t.resolve_options || []) {
-        const popKey = `${t.id}:${opt.action}`, open = popIs("grab-resolve", popKey);
+      for (const opt of task.resolve_options || []) {
+        const popKey = `${task.id}:${opt.action}`, open = popIs("grab-resolve", popKey);
         const isDanger = opt.action === "retry_stop_old";
-        const btn = `<button type="button" class="btn mini-btn${isDanger ? " danger" : ""}" data-grab="resolve-pop" data-id="${esc(t.id)}" data-action="${esc(opt.action)}" data-rev="${esc(t.rev)}" ${GRAB.busy || fops().op?.active ? "disabled" : ""}>${esc(opt.label)}</button>`;
+        const btn = `<button type="button" class="btn mini-btn${isDanger ? " danger" : ""}" data-grab="resolve-pop" data-id="${esc(task.id)}" data-action="${esc(opt.action)}" data-rev="${esc(task.rev)}" ${GRAB.busy || fops().op?.active ? "disabled" : ""}>${esc(grabResolveOptLabel(task, opt))}</button>`;
         const err = open && POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "";
-        const go = `<button type="button" class="btn pri${isDanger ? " dz" : ""}" data-grab="resolve" data-id="${esc(t.id)}" data-action="${esc(opt.action)}" data-rev="${esc(t.rev)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "执行中…" : "确认执行"}</button>`;
-        btns.push(popConfirm(btn, open, open ? grabResolveConfirmText(t, opt) + err : "", open ? go : "", false));
+        const go = `<button type="button" class="btn pri${isDanger ? " dz" : ""}" data-grab="resolve" data-id="${esc(task.id)}" data-action="${esc(opt.action)}" data-rev="${esc(task.rev)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("admin.grab_running_busy") : t("admin.grab_act_resolve_go"))}</button>`;
+        btns.push(popConfirm(btn, open, open ? grabResolveConfirmText(task, opt) + err : "", open ? go : "", false));
       }
     }
-    if (actions.includes("edit") && GRAB_EDITABLE_SET.has(t.status)) {
-      const isEditing = GRAB.edit?.id === t.id;
-      btns.push(`<button type="button" class="btn mini-btn${isEditing ? " pri" : ""}" data-grab="edit-open" data-id="${esc(t.id)}" aria-expanded="${isEditing ? "true" : "false"}" ${GRAB.busy || GRAB.edit?.busy ? "disabled" : ""}>${isEditing ? "收起编辑" : "编辑"}</button>`);
+    if (actions.includes("edit") && GRAB_EDITABLE_SET.has(task.status)) {
+      const isEditing = GRAB.edit?.id === task.id;
+      btns.push(`<button type="button" class="btn mini-btn${isEditing ? " pri" : ""}" data-grab="edit-open" data-id="${esc(task.id)}" aria-expanded="${isEditing ? "true" : "false"}" ${GRAB.busy || GRAB.edit?.busy ? "disabled" : ""}>${esc(isEditing ? t("admin.grab_act_edit_close") : t("admin.grab_act_edit"))}</button>`);
     }
     if (actions.includes("pause")) {
-      btns.push(`<button type="button" class="btn mini-btn" data-grab="pause" data-id="${esc(t.id)}" data-rev="${esc(t.rev)}" ${GRAB.busy ? "disabled" : ""}>${icon("pause")}暂停</button>`);
+      btns.push(`<button type="button" class="btn mini-btn" data-grab="pause" data-id="${esc(task.id)}" data-rev="${esc(task.rev)}" ${GRAB.busy ? "disabled" : ""}>${icon("pause")}${esc(t("colab.gact_pause"))}</button>`);
     }
     if (actions.includes("resume")) {
-      btns.push(`<button type="button" class="btn pri mini-btn" data-grab="resume" data-id="${esc(t.id)}" data-rev="${esc(t.rev)}" ${GRAB.busy ? "disabled" : ""}>${icon("play")}${t.status === "tripped" ? "恢复守候" : "恢复"}</button>`);
+      btns.push(`<button type="button" class="btn pri mini-btn" data-grab="resume" data-id="${esc(task.id)}" data-rev="${esc(task.rev)}" ${GRAB.busy ? "disabled" : ""}>${icon("play")}${esc(task.status === "tripped" ? t("admin.grab_act_resume_wait") : t("colab.gact_resume"))}</button>`);
     }
     if (actions.includes("cancel")) {
-      const open = popIs("grab-cancel", t.id);
-      const btn = `<button type="button" class="btn mini-btn danger" data-grab="cancel-pop" data-id="${esc(t.id)}" data-rev="${esc(t.rev)}" ${GRAB.busy ? "disabled" : ""}>取消</button>`;
-      const body = `<b>取消抢卡任务 ${esc(t.id)}？</b><div class="rn-note">取消后移出守候队列，不影响原服务器运行。</div>${open && POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
-      const go = `<button type="button" class="btn pri dz" data-grab="cancel" data-id="${esc(t.id)}" data-rev="${esc(t.rev)}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "取消中…" : "确认取消"}</button>`;
+      const open = popIs("grab-cancel", task.id);
+      const btn = `<button type="button" class="btn mini-btn danger" data-grab="cancel-pop" data-id="${esc(task.id)}" data-rev="${esc(task.rev)}" ${GRAB.busy ? "disabled" : ""}>${esc(t("common.cancel"))}</button>`;
+      const body = `<b>${esc(t("admin.grab_cancel_pop_head", {id: task.id}))}</b><div class="rn-note">${esc(t("admin.grab_cancel_pop_body"))}</div>${open && POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`;
+      const go = `<button type="button" class="btn pri dz" data-grab="cancel" data-id="${esc(task.id)}" data-rev="${esc(task.rev)}" ${POP?.busy ? "disabled" : ""}>${esc(POP?.busy ? t("admin.grab_cancelling") : t("admin.grab_act_cancel_go"))}</button>`;
       btns.push(popConfirm(btn, open, open ? body : "", open ? go : "", false));
     }
     if (btns.length) actsHtml = `<div class="rn grab-acts">${btns.join("")}</div>`;
   }
 
-  const editBox = !isHistory ? grabEditFormHtml(t) : "";
+  const editBox = !isHistory ? grabEditFormHtml(task) : "";
 
-  const newSrvLink = isHistory && t.status === "done" && att?.new_sid && srvById(att.new_sid)
-    ? ` · <a href="${esc(DH.srv(att.new_sid))}" data-drw="${esc(DH.srv(att.new_sid))}">查看新机 ${esc(att.new_sid)}</a>`
+  const newSrvLink = isHistory && task.status === "done" && att?.new_sid && srvById(att.new_sid)
+    ? ` · <a href="${esc(DH.srv(att.new_sid))}" data-drw="${esc(DH.srv(att.new_sid))}">${esc(t("admin.grab_card_view_new", {id: att.new_sid}))}</a>`
     : "";
   const timeMeta = isHistory
-    ? (safeTs(t.done_at || t.updated_at) ? `${safeTs(t.done_at || t.updated_at)} 结束` : "")
-    : `${expTxt}${t.next_retry_at && t.next_retry_at > (D.generated || 0) ? ` · 下次自动重试 ${tsHM(t.next_retry_at)}` : ""}`;
+    ? (safeTs(task.done_at || task.updated_at) ? t("admin.grab_card_ended_at", {ts: safeTs(task.done_at || task.updated_at)}) : "")
+    : `${expTxt}${task.next_retry_at && task.next_retry_at > (D.generated || 0) ? t("admin.grab_card_next_retry", {ts: tsHM(task.next_retry_at)}) : ""}`;
 
-  const noteTxt = (t.status === "waiting" && t.last_reason) ? t.last_reason : (t.last_note || t.last_reason || "");
-  const userNoteHtml = t.note ? `<div class="sm grab-user-note">备注：${esc(t.note)}</div>` : "";
-  return `<div class="grab-card${isAttention ? " att" : ""}${isHistory ? " hist" : ""}" data-grab-id="${esc(t.id)}">
+  const noteTxt = (task.status === "waiting" && task.last_reason) ? task.last_reason : (task.last_note || task.last_reason || "");
+  const userNoteHtml = task.note ? `<div class="sm grab-user-note">${esc(t("admin.grab_card_note", {note: task.note}))}</div>` : "";
+  return `<div class="grab-card${isAttention ? " att" : ""}${isHistory ? " hist" : ""}" data-grab-id="${esc(task.id)}">
     <div class="grab-hd">
       <div class="grab-hd-l">
-        <span class="chip">${modeTxt}</span>
-        <span class="chip grab-prio" ${tip("数值越小优先级越高，0 为最高")}>P${prio}</span>
+        <span class="chip">${esc(modeTxt)}</span>
+        <span class="chip grab-prio" ${tip(t("admin.grab_card_prio_tip"))}>P${prio}</span>
         <span class="badge ${stInfo.cls}">${esc(stInfo.label)}</span>
         ${upBadge}
         ${forceBadge}
       </div>
-      <span class="sm mut nw"><code>${esc(t.id)}</code></span>
+      <span class="sm mut nw"><code>${esc(task.id)}</code></span>
     </div>
-    <div class="grab-route">${routeTxt} <span class="sm mut">· ${esc(t.gpus || 1)} 卡 · ${esc(t.holder || "—")}</span></div>
+    <div class="grab-route">${routeTxt} <span class="sm mut">· ${esc(t("admin.grab_gpu_n", {n: task.gpus || 1}))} · ${esc(task.holder || "—")}</span></div>
     ${userNoteHtml}
     <div class="sm mut grab-meta">${esc(timeMeta)}${noteTxt ? ` · ${esc(noteTxt)}` : ""}${followupHtml}${newSrvLink}</div>
     ${evidenceHtml}${actsHtml}${editBox}
@@ -1772,23 +1805,23 @@ function grabDrawer(sub = "") {
   const op = fops().op;
   const opHtml = op?.steps && GRAB_OP_KINDS.has(op.kind) ? `<div class="card" id="fpanel">${opProgress(op)}</div>` : "";
   const headRight = canOps()
-    ? `<button type="button" class="btn pri mini-btn" data-grab="wiz-open">${GWIZ?.open ? "收起向导" : "+ 新建抢卡"}</button>`
+    ? `<button type="button" class="btn pri mini-btn" data-grab="wiz-open">${esc(GWIZ?.open ? t("admin.grab_wiz_close") : t("admin.grab_wiz_new_btn"))}</button>`
     : "";
   const attHtml = attList.length
-    ? `<section class="ao-sec grab-att-sec" id="grab-attention"><div class="ao-sec-hd"><b>需人工核对 / 善后（${attList.length}）</b><span class="sm mut">未确认前不会重复提交或自动停旧</span></div><div class="grab-list">${attList.map(t => grabTaskCard(t, {isAttention: true})).join("")}</div></section>`
+    ? `<section class="ao-sec grab-att-sec" id="grab-attention"><div class="ao-sec-hd"><b>${esc(t("admin.grab_sec_att_title", {n: attList.length}))}</b><span class="sm mut">${esc(t("admin.grab_sec_att_sub"))}</span></div><div class="grab-list">${attList.map(t => grabTaskCard(t, {isAttention: true})).join("")}</div></section>`
     : "";
   const queueHtml = `<section class="ao-sec" id="grab-active">
-    <div class="ao-sec-hd"><b>活跃队列（${queueList.length}）</b><span class="sm mut">按优先级数值升序串行（P0 最高），单次只切换 1 项</span></div>
+    <div class="ao-sec-hd"><b>${esc(t("admin.grab_sec_queue_title", {n: queueList.length}))}</b><span class="sm mut">${esc(t("admin.grab_sec_queue_sub"))}</span></div>
     ${queueList.length
       ? `<div class="grab-list">${queueList.map(t => grabTaskCard(t)).join("")}</div>`
-      : `<div class="sm mut" style="padding:8px 0">当前没有守候或执行中的抢卡任务。${canOps() ? "点右上角「+ 新建抢卡」，或从服务器详情 / 目标池分组快捷创建。" : ""}</div>`}
+      : `<div class="sm mut" style="padding:8px 0">${esc(t("admin.grab_empty_queue"))}${canOps() ? (langResolved() === "en" ? " " : "") + esc(t("admin.grab_empty_queue_ops")) : ""}</div>`}
   </section>`;
   const histHtml = histList.length
-    ? `<section class="ao-sec" id="grab-history"><details class="dfold" data-grabhist${GRAB.histOpen ? " open" : ""}><summary class="sm"><b>最近已完成 / 取消 / 到期记录（${histList.length} 条）</b></summary><div class="grab-list" style="margin-top:8px">${histList.map(t => grabTaskCard(t, {isHistory: true})).join("")}</div></details></section>`
+    ? `<section class="ao-sec" id="grab-history"><details class="dfold" data-grabhist${GRAB.histOpen ? " open" : ""}><summary class="sm"><b>${esc(t("admin.grab_sec_hist_title", {n: histList.length}))}</b></summary><div class="grab-list" style="margin-top:8px">${histList.map(t => grabTaskCard(t, {isHistory: true})).join("")}</div></details></section>`
     : "";
 
   setTimeout(grabClockSync, 0);
-  return dHead(`<span class="fav">${icon("zap")}</span>`, "自动抢卡", "目标池满卡守候 · 跨池先开后停 · 空位补开", headRight, helpTip("scm_grab"))
+  return dHead(`<span class="fav">${icon("zap")}</span>`, t("common.auto_grab"), t("admin.grab_drw_sub"), headRight, helpTip("scm_grab"))
     + `<div class="db ao-body" id="fleet-grab-drawer">
       ${v.corrupt_error ? `<div class="rn-err" role="alert">${esc(v.corrupt_error)}</div>` : ""}
       ${GRAB.err ? `<div class="rn-err" role="alert">${esc(GRAB.err)}</div>` : ""}

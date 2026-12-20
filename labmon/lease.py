@@ -197,16 +197,15 @@ def text(v: LeaseView | None = None) -> str:
     v = view() if v is None else v
     if not v or v["role"] != "standby":
         return ""
+    from .service import standby_notice
     if v.get("bad"):
-        return (f"这台看板服务是备用：{v['home']} 下的租约文件写坏了（{v['bad']}），两边都不自动抢；"
-                "确认没有别的看板服务在跑后，在这台上 labmon server lease --take")
+        return standby_notice("standby_bad", home=v["home"], reason=v["bad"])
     if v.get("holder"):
         if TYPE_CHECKING:
             # 租约有效且有持有人时，view 同时给出续约和接管时刻。
             assert v["renew"] is not None and v["until"] is not None
-        return (f"这台看板服务是备用：主是 {v['holder']}，最后续约 {fmt_time(v['renew'])}；"
-                f"它停了的话最晚 {fmt_time(v['until'])} 起这台自动接管。要动东西到主那台做")
-    return "这台看板服务是备用（租约不在这台手里）：要动东西到主那台做；确认没有别的看板服务在跑时 labmon server lease --take"
+        return standby_notice("standby_holder", holder=v["holder"], renew=fmt_time(v["renew"]), until=fmt_time(v["until"]))
+    return standby_notice("standby_unknown")
 
 
 def need(what: str = "这件事") -> None:

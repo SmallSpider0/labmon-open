@@ -281,7 +281,7 @@ def advance_reports(to: str, *, by: str, issues: Iterable[int | str] | None = No
 
 def _tell_deployed(origs: dict[str, _Event], latest: dict[str, _Event]) -> None:
     """已部署的报告告诉报告人：项目还登记着的经 tell 给实验会话，报告人本人经个人推送（推送失败只记日志，不影响状态）。"""
-    from . import projects as PJ
+    from . import i18n, projects as PJ
     from .service import notify
     active = set(PJ.project_ids())
     by_proj: dict[str, list[str]] = {}
@@ -296,7 +296,7 @@ def _tell_deployed(origs: dict[str, _Event], latest: dict[str, _Event]) -> None:
     for pid, lines in by_proj.items():
         tell(pid, "report", f"问题报告的修复已部署上线：{'；'.join(lines)}。照常使用，仍有问题再用 labmon report 报", src="部署")
     for name, lines in by_user.items():
-        notify([f"问题报告已部署：{'；'.join(lines)}"], to=[name], cat="project_alert")
+        notify([i18n.notice("deployed", title="deployed_title", reports="；".join(lines))], to=[name], cat="project_alert")
 
 
 def _collect_triage(events: Iterable[_Event]) -> dict[str, _Event]:

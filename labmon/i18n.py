@@ -1,16 +1,21 @@
 """看板与命令行共用的语言偏好、词典与纯文本插值。"""
 from __future__ import annotations
 
+from contextvars import ContextVar
+from functools import lru_cache
+import json
 import os
+import pkgutil
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from zipimport import zipimporter
 
 from .state import cached_json
 
 SUPPORTED_LANGS = ("zh-CN", "en")
 _BY_PRIMARY = {lang.split("-")[0]: lang for lang in SUPPORTED_LANGS}
-FRONTEND_NAMESPACES = ("common", "auth", "member", "disk", "colab", "onboard")
+FRONTEND_NAMESPACES = ("common", "auth", "member", "disk", "colab", "onboard", "admin")
 LOCALES = Path(__file__).resolve().parent / "locales"
 PLACEHOLDER = re.compile(r"\{([a-zA-Z_][a-zA-Z_0-9]*)\}")
 _LANGUAGE = re.compile(r"([a-z]+)(?:-[a-z0-9]+)*(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?|\.\d{1,3}))?", re.I)
@@ -50,9 +55,31 @@ def language_fields(raw: object, accept_language: str) -> dict[str, str]:
     return {"lang": pref, "resolved_lang": resolve_lang(pref, accept_language)}
 
 
+@lru_cache(maxsize=32)
+def _packed_words(resource: str) -> dict:
+    """压缩包内的资源随进程固定，磁盘词典仍按文件签名刷新。"""
+    try:
+        data = pkgutil.get_data("labmon", resource)
+        words = json.loads(data) if data else None
+    except (OSError, ValueError):
+        return {}
+    return words if isinstance(words, dict) else {}
+
+
+def _words(lang: str, namespace: str) -> dict:
+    if isinstance(__loader__, zipimporter):
+        return _packed_words(f"locales/{lang}/{namespace}.json")
+    return cached_json(LOCALES / lang / (namespace + ".json")) or {}
+
+
 def t(key: str, lang: str = "zh-CN", **params: object) -> str:
-    """仅替换命名参数，缺参数原样保留。缺译文时先试另一语言，再显示键名。"""
-    return _lookup(key, lang, params, key)
+    """仅替换命名参数，缺参数原样保留。缺译文时先试另一语言，命令行保留诊断参数。"""
+    text = _lookup(key, lang, params, "")
+    if text or not key.startswith(("cli.", "errors.")):
+        return text or key
+    label = "Message unavailable" if lang == "en" else "提示缺失"
+    details = ", ".join(f"{name}={value}" for name, value in params.items())
+    return f"[{label}: {details}]" if details else f"[{label}]"
 
 
 def _lookup(key: str, lang: str, params: Mapping[str, object], fallback: str) -> str:
@@ -60,8 +87,7 @@ def _lookup(key: str, lang: str, params: Mapping[str, object], fallback: str) ->
     if not name or not re.fullmatch(r"[a-z][a-z0-9_]*", namespace):
         return fallback
     for code in sorted(SUPPORTED_LANGS, key=lambda s: s != lang):
-        words = cached_json(LOCALES / code / (namespace + ".json"))
-        value = words.get(name) if words else None
+        value = _words(code, namespace).get(name)
         if isinstance(value, str) and value:
             def replace(m: re.Match[str]) -> str:
                 arg = params.get(m[1], m[0])
@@ -117,3 +143,110 @@ def frontend_bundle(root: Path | None = None) -> dict[str, dict[str, dict[str, s
     root = root or LOCALES
     return {lang: {ns: cached_json(root / lang / (ns + ".json")) or {} for ns in FRONTEND_NAMESPACES}
             for lang in SUPPORTED_LANGS}
+
+
+CLI_PREF = ContextVar("cli_pref", default="auto")
+
+
+def cli_lang() -> str:
+    return resolve_lang(CLI_PREF.get())
+
+
+def cli_headers() -> dict[str, str]:
+    pref = CLI_PREF.get()
+    headers = {"Accept-Language": cli_lang()}
+    if pref in SUPPORTED_LANGS:
+        headers["X-Labmon-Lang"] = pref
+    return headers
+
+
+def cli(key: str, **params: object) -> str:
+    return t("cli." + key, cli_lang(), **params)
+
+
+@lru_cache(maxsize=8)
+def _reverse(namespace: str, entries: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], list[tuple[re.Pattern[str], str]]]:
+    """只对整句匹配。普通参数限定为单个标识符，路径与诊断可含空格。"""
+    fixed = {}
+    patterns = []
+    for key, value in entries:
+        if namespace == "cli" and not key.startswith("reply_"):
+            continue
+        name = namespace + "." + key
+        if not PLACEHOLDER.search(value):
+            fixed[value] = name
+            continue
+        parts = PLACEHOLDER.split(value)
+        pattern = re.escape(parts[0])
+        for field, literal in zip(parts[1::2], parts[2::2]):
+            capture = r"[\w.:@/-]+"
+            if field in ("home", "reason", "renew", "until", "holder", "label"):
+                capture = ".+?"
+            elif field == "scope":
+                capture = "「[^」]+」(?:或「[^」]+」)*"
+            elif field == "hosts":
+                capture = "(?:：[^，]+)?"
+            pattern += f"(?P<{field}>{capture})" + re.escape(literal)
+        patterns.append((re.compile(pattern), name))
+    return fixed, patterns
+
+
+def _translate(message: str, namespace: str, lang: str) -> str:
+    if lang != "en":
+        return message
+    entries = _words("zh-CN", namespace)
+    fixed, patterns = _reverse(namespace, tuple(entries.items()))
+    if (key := fixed.get(message)) and not key.startswith("errors.scope_"):
+        return _lookup(key, lang, {}, message)
+    for pattern, key in patterns:
+        if match := pattern.fullmatch(message):
+            params = match.groupdict()
+            if "scope" in params:
+                params["scope"] = " or ".join(_lookup(fixed.get(label, ""), lang, {}, label)
+                                              for label in params["scope"][1:-1].split("」或「"))
+            return _lookup(key, lang, params, message)
+    return message
+
+
+def error_text(message: str, lang: str) -> str:
+    return message.render(lang) if isinstance(message, Notice) else _translate(message, "errors", lang)
+
+
+def localize_response(code: int, obj: object, lang: str) -> object:
+    if code >= 400 and lang == "en" and isinstance(obj, dict) and isinstance(obj.get("error"), str):
+        return {**obj, "error": error_text(obj["error"], lang)}
+    return obj
+
+
+def cli_label(message: str, lang: str) -> str:
+    return _translate(message, "cli", lang)
+
+
+def cli_response(result: dict, lang: str) -> dict:
+    """只译命令行自身的提示，原始命令输出和多行日志不拆行处理。"""
+    if lang != "en":
+        return result
+    reply = result.copy()
+    for field in ("usage", "err", "out"):
+        value = result.get(field)
+        if not isinstance(value, str) or not value:
+            continue
+        prefix = "[labmon] " if value.startswith("[labmon] ") else ""
+        if field == "out" and not prefix:
+            continue
+        message = value.removeprefix(prefix).removesuffix("\n")
+        text = cli_label(message, lang)
+        if text == message and field != "out":
+            text = error_text(message, lang)
+        reply[field] = prefix + text + ("\n" if value.endswith("\n") else "")
+    return reply
+
+
+def notice_parts(parts: list[str], *, separator: str = "parts") -> str:
+    """合并同一事件的短说明，保留各段的延迟翻译。"""
+    if not parts:
+        return ""
+    message = parts[0]
+    for part in parts[1:]:
+        message = notice(separator, first=message, second=part)
+    return message

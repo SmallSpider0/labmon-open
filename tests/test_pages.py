@@ -2208,17 +2208,23 @@ class HostMaintenancePageTest(LargeTest):
             "const L=mkCtx(m[1],d,{filename:'login.js',path:'/login',hash:'',fetch:(u,o)=>{calls.push([u,o]);return Promise.resolve({ok:false,status:429,json:()=>Promise.resolve({error:'locked'})});}});\n"
             "L.navigator.language='en-US';L.navigator.languages=['en-US','en'];run(L,'langSyncDom();render();');\n"
             "const han=/[\\u4e00-\\u9fff]/,enHtml=L.document.getElementById('app').innerHTML;\n"
-            "const enStripped=enHtml.replace(/data-lang-set=\"zh-CN\"[^>]*>[^<]*<\\/button>/g,'').replace(/aria-label=\"中文\"|title=\"中文\"/g,'');\n"
             "const eEmpty=mkCtx(m[1],{...d,empty:true},{filename:'login.js',path:'/login',hash:''});\n"
             "eEmpty.navigator.language='en-US';run(eEmpty,'langSyncDom();render();');\n"
-            "const empHtml=eEmpty.document.getElementById('app').innerHTML.replace(/data-lang-set=\"zh-CN\"[^>]*>[^<]*<\\/button>/g,'').replace(/aria-label=\"中文\"|title=\"中文\"/g,'');\n"
+            "const empHtml=eEmpty.document.getElementById('app').innerHTML;\n"
+            "const lgBtn={isConnected:true,attrs:{'data-lang-btn':'login'},getAttribute(k){return this.attrs[k]??null;},setAttribute(k,v){this.attrs[k]=String(v);},classList:{toggle(){},remove(){},add(){}},getBoundingClientRect:()=>({left:320,right:350,top:20,bottom:50}),focus(){}};\n"
+            "fire(L,'click',{closest:s=>s==='[data-lang-btn]'?lgBtn:null});\n"
+            "const popOpen=L.document.getElementById('lang-pop');\n"
+            "const popHtml=popOpen?popOpen.innerHTML:'';\n"
+            "fire(L,'keydown',null,{key:'Escape'});\n"
+            "const popEscHidden=!L.document.getElementById('lang-pop')||L.document.getElementById('lang-pop').hidden;\n"
             "L.document.getElementById('name').value='amy';L.document.getElementById('pw').value='secret123';\n"
             "fire(L,'submit',{closest:()=>null});\n"
             "(async()=>{await new Promise(r=>setImmediate(r));const lockMsg=L.document.getElementById('msg').textContent;\n"
             "run(L,'setLangPref(\"zh-CN\")');const zhLang=L.document.documentElement.lang,zhName=L.document.getElementById('name').value,zhHtml=L.document.getElementById('app').innerHTML;\n"
             "run(L,'setLangPref(\"auto\")');const autoLang=L.document.documentElement.lang,stoAuto=L.localStorage.getItem('labmon_lang');\n"
-            "console.log(JSON.stringify({docEn:enHtml.includes('Sign in')&&enHtml.includes('Use setup code')&&!han.test(enStripped),\n"
+            "console.log(JSON.stringify({docEn:enHtml.includes('Sign in')&&enHtml.includes('Use setup code')&&enHtml.includes('data-lang-btn=\"login\"')&&!han.test(enHtml),\n"
             "  emptyEn:empHtml.includes('No accounts yet')&&!han.test(empHtml),lockEn:lockMsg==='Too many attempts. Try again later.',\n"
+            "  popMenu:popHtml.includes('Auto (System)')&&popHtml.includes('data-lang-set=\"zh-CN\"')&&popHtml.includes('data-lang-set=\"en\"')&&popHtml.includes('aria-checked=\"true\" data-lang-set=\"auto\"')&&popEscHidden,\n"
             "  zhSwitch:zhLang==='zh-CN'&&zhName==='amy'&&zhHtml.includes('账号登录'),autoBack:autoLang==='en'&&stoAuto==='\"auto\"',\n"
             "  noLangPost:!calls.some(c=>String(c[0]).includes('api/me/lang')),noSelect:!enHtml.includes('<select')}));})();\n"
         )
@@ -2232,7 +2238,7 @@ class HostMaintenancePageTest(LargeTest):
         """#1491：工作台按 navigator.language 与 setLangPref 切换导航/底栏/主题提示并同步 api/me/lang，.dkp 输出 data-label。"""
         ov = C.render_page("overview.html", S.overview())
         js = (
-            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
             "const posts=[],O=mkCtx(m[1],inp.data,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,push_configured:false,lang:'auto',resolved_lang:'zh-CN'},\n"
             "  fetch:(u,o)=>{posts.push([u,o?.body]);return Promise.resolve({ok:true,status:200,json:()=>Promise.resolve({lang:'en',resolved_lang:'en'})});}});\n"
@@ -2243,6 +2249,21 @@ class HostMaintenancePageTest(LargeTest):
             "run(O,'setLangPref(\"zh-CN\")');const sideZh=O.document.getElementById('side').innerHTML,langZh=O.document.documentElement.lang;\n"
             "run(O,'setLangPref(\"en\")');const sideEn2=O.document.getElementById('side').innerHTML,langEn=O.document.documentElement.lang;\n"
             "const moreEn=run(O,'morePanel(route())');\n"
+            "let focused=0;const sideBtn={isConnected:true,attrs:{'data-lang-btn':'side'},getAttribute(k){return this.attrs[k]??null;},setAttribute(k,v){this.attrs[k]=String(v);},classList:{toggle(){},remove(){},add(){}},getBoundingClientRect:()=>({left:168,right:196,top:820,bottom:848}),focus(){focused++;}};\n"
+            "fire(O,'click',{closest:s=>s==='[data-lang-btn]'?sideBtn:null});\n"
+            "const popEl=O.document.getElementById('lang-pop'),popHtml=popEl?popEl.innerHTML:'';\n"
+            "const popOpen=!popEl?.hidden&&popHtml.includes('Auto (System)')&&popHtml.includes('data-lang-set=\"zh-CN\"')&&popHtml.includes('data-lang-set=\"en\"')&&popHtml.includes('aria-checked=\"true\" data-lang-set=\"en\"');\n"
+            "const optZh={getAttribute:k=>k==='data-lang-set'?'zh-CN':null};\n"
+            "fire(O,'click',{closest:s=>s==='[data-lang-set]'?optZh:null});\n"
+            "const pickClosed=!!popEl?.hidden&&O.document.documentElement.lang==='zh-CN';\n"
+            "fire(O,'click',{closest:s=>s==='[data-lang-btn]'?sideBtn:null});\n"
+            "const reopen=!popEl?.hidden;\n"
+            "fire(O,'click',{closest:()=>null});\n"
+            "const outClosed=!!popEl?.hidden;\n"
+            "fire(O,'click',{closest:s=>s==='[data-lang-btn]'?sideBtn:null});\n"
+            "fire(O,'keydown',null,{key:'Escape'});\n"
+            "const escClosed=!!popEl?.hidden&&focused===1;\n"
+            "run(O,'setLangPref(\"en\")');\n"
             "run(O,'MORE_EDIT=true;');const moreEditEn=run(O,'morePanel(route())');run(O,'MORE_EDIT=false;');\n"
             "const off=mkCtx(m[1],inp.data,{filename:'overview.js',path:'/',protocol:'file:',me:null,fetch:()=>{throw new Error('offline fetch');}});\n"
             "run(off,'setLangPref(\"en\")');\n"
@@ -2252,7 +2273,8 @@ class HostMaintenancePageTest(LargeTest):
             "    &&sideEn.includes('aria-label=\"My account:')&&sideEn.includes('Push alerts not set up')&&!sideEn.includes('People and accounts')&&!sideEn.includes('Announcements'),\n"
             "  enMini:sideMiniEn.includes('aria-label=\"Expand sidebar\"')&&sideMiniEn.includes('>Me<')&&sideMiniEn.includes('>New<')&&!sideMiniEn.includes('>我<'),\n"
             "  enMoreShell:moreEn.includes('<b>All</b>')&&moreEn.includes('>Edit bar</button>')&&moreEn.includes('aria-label=\"Close\"')&&moreEditEn.includes('<b>Edit bar</b>'),\n"
-            "  enControls:sideEn.includes('data-lang-set=\"en\"')&&sideEn.includes('data-lang-cycle')&&moreEn.includes('data-lang-set=\"en\"')&&!sideEn.includes('<select')&&!moreEn.includes('<select'),\n"
+            "  enControls:sideEn.includes('data-lang-btn=\"side\"')&&sideEn.includes('aria-haspopup=\"menu\"')&&sideMiniEn.includes('data-lang-btn=\"side\"')&&moreEn.includes('data-lang-btn=\"more\"')&&!sideEn.includes('lang-seg')&&!moreEn.includes('lang-seg')&&!sideEn.includes('<select')&&!moreEn.includes('<select'),\n"
+            "  enLangMenu:popOpen&&pickClosed&&reopen&&outClosed&&escClosed,\n"
             "  enThemeTip:sideEn.includes('Appearance:'),\n"
             "  zhBack:langZh==='zh-CN'&&sideZh.includes('算力池')&&sideZh.includes('外观：'),\n"
             "  enPersisted:langEn==='en'&&sideEn2.includes('GPU Pool')&&O.localStorage.getItem('labmon_lang')==='\"en\"'&&posts.some(p=>p[0]==='api/me/lang'&&p[1]==='{\"lang\":\"en\"}'),\n"
@@ -2272,7 +2294,7 @@ class HostMaintenancePageTest(LargeTest):
         ov = C.render_page("overview.html", S.overview_colab())
         pg = C.render_page("page.html", S.project())
         js = (
-            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8'));\n"
             "const om=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/),pm=inp.pg.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
             "const keyRe=/\\b(?:common|auth|member|disk|colab|onboard)\\.(?!md\\b|txt\\b|json\\b|py\\b|sh\\b)[a-z0-9_]+\\b/;\n"
@@ -2307,7 +2329,7 @@ class HostMaintenancePageTest(LargeTest):
                          "board": {"lan_url": "http://127.0.0.1:8780"},
                          "users": [{"name": "amy", "fleet_person": "amy", "role": "user", "hosts": ["srv-a"], "pools": [], "projects": [], "sessions": [], "tokens": []}]}
         js = (
-            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
             "const calls=[],A=mkCtx(m[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/people/amy/account',\n"
             "  me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'},\n"
@@ -2339,7 +2361,7 @@ class HostMaintenancePageTest(LargeTest):
         """#1491 PR 2：中文界面下六类 AI 接入提示词可显式生成英文且零中文/零裸 key，普通成员 Colab 提示词不含池主供给端命令或凭据。"""
         ov = C.render_page("overview.html", S.overview())
         js = (
-            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
             "const O=mkCtx(m[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/',me:{...ADMIN_ME,account:true,lang:'zh-CN',resolved_lang:'zh-CN'}});\n"
             "const kinds=['setup','host','project','colab','colab_member','colab_drive_setup'];\n"
@@ -2362,7 +2384,7 @@ class HostMaintenancePageTest(LargeTest):
         """#1491 PR 2：回归浏览器验收查出的 8 项双语漏翻/重复单位/裁切问题。"""
         ov = C.render_page("overview.html", S.overview_colab())
         js = (
-            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const fs=require('fs'),{mkCtx,run,fire,ADMIN_ME}=require('./tests/pages/dom.js');\n"
             "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
             "const han=/[\\u4e00-\\u9fff]/;\n"
             "const O=mkCtx(m[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/me',me:{...ADMIN_ME,account:true,role:'admin',role_name:'管理员',entry:'lan',entry_name:'内网入口',lang:'en',resolved_lang:'en'}});\n"
@@ -2394,6 +2416,41 @@ class HostMaintenancePageTest(LargeTest):
             self.assertTrue(v, f"visual review 8 fixes 失败 {k}: {res}")
         css = (C.HERE / "overview.css").read_text(encoding="utf-8")
         self.assertIn("minmax(204px, max-content)", css)
+
+    def test_i18n_admin_browser_polish_fixes(self):
+        """#1491 PR 3 浏览器复核 4 项修复：续租去重复 left、善后按钮按 action 英文化、角色/作用域英文映射、保活归属 看板→Dashboard。"""
+        ov = C.render_page("overview.html", S.overview())
+        js = (
+            "const fs=require('fs'),{mkCtx,run,ADMIN_ME}=require('./tests/pages/dom.js');\n"
+            "const inp=JSON.parse(fs.readFileSync(0,'utf8')),m=inp.ov.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+            "const han=/[\\u4e00-\\u9fff]/;\n"
+            "const O=mkCtx(m[1],inp.ovData,{filename:'overview.js',path:'/',hash:'#/hosts/scm',me:{...ADMIN_ME,account:true,lang:'en',resolved_lang:'en'}});\n"
+            "run(O,'setLangPref(\"en\");');\n"
+            "const rnEn=run(O,'t(\"admin.scm_rn_warn_not_urgent\",{rem:leaseRem(D.generated+6*86400)})');\n"
+            "const opts=[['cleanup_failed',{action:'retry_stop_old',label:'复核后重试停止旧机'}],['cleanup_failed',{action:'retire_old',label:'清理旧机登记'}],"
+            "['cleanup_failed',{action:'mark_cleaned',label:'确认已手工善后并关闭'}],['needs_reconcile',{action:'mark_cleaned',label:'确认已手工处理并关闭'}],"
+            "['needs_reconcile',{action:'close_verified',label:'确认已核对并关闭'}],['needs_reconcile',{action:'reset_waiting',label:'已确认无新作业，重置回守候'}]];\n"
+            "const resEn=run(O,'('+JSON.stringify(opts)+').map(([st,o])=>[grabResolveOptLabel({id:\"g1\",sid:\"s1\",status:st},o),grabResolveConfirmText({id:\"g1\",sid:\"s1\",status:st},o)])');\n"
+            "const cardEn=run(O,'accountCardStatus({name:\"amy\",fleet_person:\"AMY\",role:\"user\",tokens:[]},{user:\"普通用户\",admin:\"管理员\"},true)');\n"
+            "const scEn=run(O,'accScopes([\"read\",\"project\",\"deploy\",\"backup\",\"reports\",\"admin\"],{read:[\"只读\",\"看\"],project:[\"项目\",\"写\"],deploy:[\"部署\",\"部\"],backup:[\"备份\",\"备\"],reports:[\"问题报告\",\"报\"],admin:[\"管理员\",\"全\"]})');\n"
+            "const meTokEn=run(O,'meCan({account:false,scopes:[\"read\",\"deploy\"]},{read:[\"只读\",\"看\"],deploy:[\"部署\",\"部\"]})');\n"
+            "const gdEn=run(O,'guardText({guard:{status:\"ours\",by:\"看板\",t:D.generated-60,until:D.generated+60}})');\n"
+            "const actEn=run(O,'[actorDisplayName(\"看板\"),actorDisplayName(\"alice\"),actorDisplayName(\"\")]');\n"
+            "run(O,'setLangPref(\"zh-CN\");');\n"
+            "const rnZh=run(O,'t(\"admin.scm_rn_warn_not_urgent\",{rem:leaseRem(D.generated+6*86400)})');\n"
+            "const resZh=run(O,'grabResolveOptLabel({id:\"g1\",status:\"cleanup_failed\"},{action:\"retry_stop_old\",label:\"复核后重试停止旧机\"})');\n"
+            "const gdZh=run(O,'guardText({guard:{status:\"ours\",by:\"看板\",t:D.generated-60,until:D.generated+60}})');\n"
+            "console.log(JSON.stringify({\n"
+            "  rnOk:rnEn.includes('6.0d left')&&!rnEn.includes('left left')&&rnZh.includes('租期还剩')&&!rnZh.includes('还剩剩'),\n"
+            "  resOk:resEn.every(([l,c])=>l&&!han.test(l)&&!han.test(c))&&resZh==='复核后重试停止旧机',\n"
+            "  roleScopeOk:cardEn.includes('Member')&&!han.test(cardEn)&&scEn.includes('Read-only')&&scEn.includes('Deploy')&&!han.test(scEn)&&!han.test(meTokEn),\n"
+            "  actorOk:gdEn.includes('Keepalive by Dashboard')&&!gdEn.includes('看板')&&JSON.stringify(actEn)===JSON.stringify(['Dashboard','alice','Dashboard'])&&gdZh.includes('看板开的保活')}));\n"
+        )
+        p = self._run_maint_node(js, {"ov": ov, "ovData": S.overview()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"admin browser polish fix 失败 {k}: {res}")
 
 if __name__ == "__main__":
     unittest.main()

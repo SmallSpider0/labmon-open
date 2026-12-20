@@ -84,7 +84,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
 from urllib.parse import quote, urlencode
 
 from . import backup as BK
-from . import client, dist
+from . import client, dist, i18n
 from . import collect as C
 from . import fleet as F
 from . import fleetops as FO
@@ -126,10 +126,10 @@ if TYPE_CHECKING:
 
 
 def _summary(snap: dict, where: str) -> None:
-    hosts = "，".join(f"{h['label']}{'正常' if h['ok'] else '失败：' + str(h['error'])}" for h in snap["hosts"])
-    print(f"[labmon] {fmt_time(snap['generated'])} {hosts}；告警 {len(snap['alerts'])} 条；页面 {where}", flush=True)
+    hosts = "，".join(i18n.cli("collect_ok" if h["ok"] else "collect_fail", label=h["label"], reason=h.get("error")) for h in snap["hosts"])
+    print(i18n.cli("collected", time=fmt_time(snap["generated"]), hosts=hosts, count=len(snap["alerts"]), page=where), flush=True)
     for a in snap["alerts"]:
-        print("  告警：" + a["msg"], flush=True)
+        print(i18n.cli("collect_alert", message=a["msg"]), flush=True)
 
 
 def _call(method: str, path: str, body: dict[str, Any] | None = None, **kw: Unpack[_CallOptions]) -> dict[str, Any] | int:
@@ -137,7 +137,7 @@ def _call(method: str, path: str, body: dict[str, Any] | None = None, **kw: Unpa
     try:
         return client.call(method, path, body, **kw)
     except client.Failed as e:
-        print(f"[labmon] {e.msg}" + (f"；{client.ADMIN_HINT}" if kw.get("admin") and e.code == 403 else ""), file=sys.stderr)
+        print(f"[labmon] {e.msg}" + (i18n.cli("admin_hint") if kw.get("admin") and e.code == 403 else ""), file=sys.stderr)
         return 3
     except client.Unreachable as e:
         print(f"[labmon] {e}", file=sys.stderr)
@@ -836,12 +836,15 @@ def _wait_update(commit: str | None, cfg_path: str, jobs: list[str], watch: dict
         if pub_synced is not None:
             resume["pub_synced"] = [pub_synced[0], pub_synced[1]]
         env[WAIT_RESUME] = json.dumps(resume, separators=(",", ":"))
-        args = [str(inst.fixed), "wait", "-c", cfg_path]
+        args = [str(inst.fixed)]
+        if (pref := i18n.CLI_PREF.get()) in i18n.SUPPORTED_LANGS:
+            args.extend(["--lang", pref])
+        args.extend(["wait", "-c", cfg_path])
         for job in jobs:
             args.append(f"--job={job}")
         if take:
             args.append("--take")
-        print(f"[labmon] 已安装 {dist.short(got)}，准备继续等待", flush=True)
+        print(i18n.cli("wait_updated", version=dist.short(got)), flush=True)
         if dist._is_win():
             raise SystemExit(subprocess.call([str(executable), *args[1:]], env=env))
         os.execve(executable, args, env)
@@ -869,7 +872,7 @@ def _wait_outdated(msg: str, commit: str | None, cfg_path: str, jobs: list[str],
     if dist.installed():
         err = _wait_update(commit if isinstance(commit, str) else None, cfg_path, jobs, watch, session, take, wid)
         if err:
-            print(f"[labmon] 自动更新不成：{err}；跑 labmon update 后再挂等待", file=sys.stderr, flush=True)
+            print(i18n.cli("wait_failed", reason=err), file=sys.stderr, flush=True)
     return client.CLIENT_OUTDATED_RC
 
 
@@ -886,7 +889,7 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
     try:
         b = brief(cfg_path)
     except ConfigError as e:
-        print(f"[labmon] 配置错误：{e}", file=sys.stderr)
+        print(i18n.cli("config_error", reason=e), file=sys.stderr)
         return 3
     limit = stale_limit(b["interval"], b["stale_min"])
     jobs = jobs or []
@@ -894,11 +897,11 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
     if saved:
         dist.ensure_skill()                            # 旧版本换过来的那次没建 skill 入口：补上
         if msg := _skill_woke(saved):
-            print(f"[labmon] {fmt_time(time.time())} 新告警 1 条", flush=True)
+            print(i18n.cli("wait_alerts", time=fmt_time(time.time()), count=1), flush=True)
             print(f"  - [skill_updated] {msg}", flush=True)
             return 1
     else:
-        print(f"[labmon] 等告警：每轮先同步一次 {cfg_path}，再问看板 {b['id']} 有没有告警（看板那边最多挂 {HOLD_MAX}s）", flush=True)
+        print(i18n.cli("waiting", path=cfg_path, project=b['id'], seconds=HOLD_MAX), flush=True)
     if prob := dist.skill_problem_hint():
         print(f"[labmon] {prob}", file=sys.stderr, flush=True)
     return _wait_poll(cfg_path, jobs, take, b, limit, saved)
@@ -931,7 +934,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
                     print(f"[labmon] {r['msg']}", file=sys.stderr)
                     return 3
                 if r["act"] == "error" and not synced and r.get("code") == 400:     # 第一轮配置就不对：同以前读配置出错
-                    print(f"[labmon] 配置错误：{r['msg']}", file=sys.stderr)
+                    print(i18n.cli("config_error", reason=r['msg']), file=sys.stderr)
                     return 3
                 synced = True
                 if r["act"] in ("push", "pull"):
@@ -955,21 +958,19 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
             now = time.time()
             down = down or now
             if now - down > WAIT_OFFLINE_MAX_S:
-                print(f"[labmon] {fmt_time(now)} 新告警 1 条", flush=True)
-                print(f"  - [server_unreachable] 连不上看板服务已 {(now - down) / 60:.0f} 分钟：{e}。告诉用户先看网络与看板服务（TX 隧道、看板那台机器），"
-                      f"然后马上重挂 labmon wait（它自己退避重试，断网时不会退出，连着 {WAIT_OFFLINE_MAX_S // 60} 分钟连不上才退一次）；别绕开看板去直接操作服务器", flush=True)
+                print(i18n.cli("wait_alerts", time=fmt_time(now), count=1), flush=True)
+                print(i18n.cli("wait_down", minutes=f'{(now - down) / 60:.0f}', reason=e, limit=WAIT_OFFLINE_MAX_S // 60), flush=True)
                 return 1
             if now - down > limit and not told:
                 told = True
-                print(f"[labmon] {fmt_time(now)} 连不上看板服务已 {(now - down) / 60:.0f} 分钟：{e}；接着重试，连回来报 server_back", file=sys.stderr, flush=True)
+                print(i18n.cli("wait_retry", time=fmt_time(now), minutes=f'{(now - down) / 60:.0f}', reason=e), file=sys.stderr, flush=True)
             time.sleep(back)
             back = min(back * 2, client.BACKOFF_MAX)
             continue
         watch, new, st, done = res.get("watch"), res.get("new") or {}, res.get("jobs") or [], bool(res.get("done"))
         if told:                                       # 这段断网过了门槛：连回来的这一轮叫醒会话，回头看有没有错过的事
             now = time.time()
-            new = {"server_back": f"看板服务又连上了：{fmt_time(cast(float, down))} 到 {fmt_time(now)} 连不上（{(now - cast(float, down)) / 60:.0f} 分钟）。这期间出现又消失的告警不会再报，"
-                                  "用 labmon status、labmon check 看看有没有错过的事（任务失败、借到卡、页面上的改动）", **new}
+            new = {"server_back": i18n.cli("wait_back", start=fmt_time(cast(float, down)), end=fmt_time(now), minutes=f'{(now - cast(float, down)) / 60:.0f}'), **new}
         down, back, rid, take, told = None, 1.0, uuid.uuid4().hex, False, False
         b_urls = res.get("board_urls")
         if isinstance(b_urls, dict):
@@ -986,8 +987,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
                     print(f"[labmon] {note}", flush=True)
         if res.get("client_status") == "unknown" and not hinted:       # 比不出先后（比看板新、分支上跑）：不拦、不换包，提示一次（#17）
             hinted = True
-            print(f"[labmon] 看板认不出这个命令行的版本（{dist.short(dist.version())}，看板在跑 {dist.short(res.get('commit'))}）："
-                  "照常等；要与看板一致就跑 labmon update", file=sys.stderr, flush=True)
+            print(i18n.cli("wait_unknown", version=dist.short(dist.version()), server=dist.short(res.get('commit'))), file=sys.stderr, flush=True)
         if jobs and first:
             shown_st = _print_wait_jobs(st, shown_st, first=True)
         first = False
@@ -997,7 +997,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
             if res.get("client_status") == "outdated" and isinstance(commit, str) and dist.installed():
                 if commit != retry_commit or time.monotonic() >= retry_at:
                     if err := _wait_update(commit, cfg_path, jobs, watch, sess, wid=wid, pub_synced=pub_synced):
-                        print(f"[labmon] 暂时更新不了，继续等待：{err}", file=sys.stderr, flush=True)
+                        print(i18n.cli("wait_delay", reason=err), file=sys.stderr, flush=True)
                     retry_commit, retry_at = commit, time.monotonic() + WAIT_UPDATE_RETRY_S
             if changes and isinstance(commit, str) and commit != skill_drift_warned:
                 if hint := client.stale_hint(commit, changes):
@@ -1010,7 +1010,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
                 skill_drift_warned = res["commit"]
                 print(f"[labmon] {hint}", file=sys.stderr, flush=True)
         if new:
-            print(f"[labmon] {fmt_time(time.time())} 新告警 {len(new)} 条", flush=True)
+            print(i18n.cli("wait_alerts", time=fmt_time(time.time()), count=len(new)), flush=True)
             for k, m in new.items():
                 print(f"  - [{k}] {m}", flush=True)
         if jobs:
@@ -1029,13 +1029,13 @@ def cmd_check(cfg_path: str, probe: bool = False) -> int:
         b = brief(cfg_path)
         text = Path(cfg_path).expanduser().read_text(encoding="utf-8")
     except (ConfigError, OSError) as e:
-        print(f"[labmon] 配置错误：{e}", file=sys.stderr)
+        print(i18n.cli("config_error", reason=e), file=sys.stderr)
         return 3
     with client.suppress_stale_hint():
         try:
             r = client.call("POST", f"/api/project/{quote(b['id'], safe='')}/check", {"text": text, **({"probe": True} if probe else {})})
         except client.Failed as e:
-            print(f"[labmon] 配置错误：{e.msg}" if e.code == 400 else f"[labmon] {e.msg}", file=sys.stderr)
+            print(i18n.cli("config_error", reason=e.msg) if e.code == 400 else f"[labmon] {e.msg}", file=sys.stderr)
             return 3
         except client.Unreachable as e:
             print(f"[labmon] {e}", file=sys.stderr)
@@ -1045,7 +1045,7 @@ def cmd_check(cfg_path: str, probe: bool = False) -> int:
         try:
             print(f"[labmon] {PS.say(PS.status(cfg_path), cfg_path)}")
         except (ConfigError, PJ.Refused, client.Unreachable) as e:
-            print(f"[labmon] 与看板上那份比不了：{e}")
+            print(i18n.cli("compare", reason=e))
     for m in r.get("after") or []:
         print(m)
     hint = client.stale_hint(r.get("commit"), r.get("skill_changes"))
@@ -1061,7 +1061,7 @@ def cmd_collect(cfg_path: str) -> int:
     try:
         pid = brief(cfg_path)["id"]
     except ConfigError as e:
-        print(f"[labmon] 配置错误：{e}", file=sys.stderr)
+        print(i18n.cli("config_error", reason=e), file=sys.stderr)
         return 3
     snap = _call("POST", f"/p/{quote(pid, safe='')}/collect", timeout=600)
     if isinstance(snap, int):
@@ -1169,9 +1169,7 @@ def cmd_report(argv: list[str]) -> int:
     return client.run("POST", "/api/report", payload, ap=ap, timeout=30)
 
 
-READS = {"status": "项目现状：各主机与卡、各车道、运行中（进度、预计结束、CPU、日志最后一行）、排队的预计开始、失败、计划项、告警",
-         "disk": "项目的磁盘：共享盘上本项目各目录的大小与近 24 小时、7 天的增量，整块盘剩多少、几天满；各主机本地盘上本项目的缓存与单格临时",
-         "records": "项目的记录（记录页里与本项目有关的：开始、失败、拉起、掉线、续租、临时指令……），新的在前"}
+READS = ("status", "disk", "records")
 
 
 def cmd_tell(argv: list[str]) -> int:
@@ -1353,9 +1351,9 @@ def cmd_colab(argv: list[str]) -> int:
 
 
 def cmd_announce(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog="labmon announce", description="查看或管理全站公告")
+    ap = argparse.ArgumentParser(prog="labmon announce", description=i18n.cli("ann_help"))
     subs = ap.add_subparsers(dest="action", required=True)
-    add = subs.add_parser("add", help="发布手工公告")
+    add = subs.add_parser("add", help=i18n.cli("ann_add"))
     add.add_argument("--level", choices=AN.LEVELS, default="info")
     add.add_argument("--body", required=True)
     add.add_argument("--title", default="")
@@ -1366,10 +1364,10 @@ def cmd_announce(argv: list[str]) -> int:
     end = add.add_mutually_exclusive_group()
     end.add_argument("--ends")
     end.add_argument("--duration", choices=("1h", "4h", "24h", "3d"))
-    ls = subs.add_parser("ls", help="查看当前公告")
-    ls.add_argument("--all", action="store_true", help="管理员查看全部手工公告")
+    ls = subs.add_parser("ls", help=i18n.cli("ann_ls"))
+    ls.add_argument("--all", action="store_true", help=i18n.cli("ann_all"))
     ls.add_argument("--json", action="store_true")
-    subs.add_parser("rm", help="撤下手工公告").add_argument("id")
+    subs.add_parser("rm", help=i18n.cli("ann_rm")).add_argument("id")
     a = ap.parse_args(argv)
     path = "/api/announcements"
     if a.action == "ls":
@@ -1377,16 +1375,16 @@ def cmd_announce(argv: list[str]) -> int:
         if isinstance(result, int):
             return result
         if a.all and "all" not in result:
-            print("[labmon] 只有管理员能查看全部公告", file=sys.stderr)
+            print(i18n.cli("ann_admin"), file=sys.stderr)
             return 3
         rows = result["all" if a.all else "announcements"]
         if a.json:
             print(json.dumps(rows, ensure_ascii=False))
         else:
             for row in rows:
-                since = fmt_time(row["starts_at"]) if row.get("starts_at") is not None else "生效中"
-                until = fmt_time(row["ends_at"]) if row.get("ends_at") is not None else "长期"
-                print(row["id"], row["level"], row["scope"], f"{since} 至 {until}", row["title"], row["body"], row.get("link") or "")
+                since = fmt_time(row["starts_at"]) if row.get("starts_at") is not None else i18n.cli("active")
+                until = fmt_time(row["ends_at"]) if row.get("ends_at") is not None else i18n.cli("indefinite")
+                print(row["id"], row["level"], row["scope"], i18n.cli("interval", start=since, end=until), row["title"], row["body"], row.get("link") or "")
         return 0
     if a.action == "rm":
         result = _call("POST", path + "/remove", {"id": a.id}, admin=True)
@@ -1443,21 +1441,21 @@ def cmd_read(argv: list[str]) -> int:
         a = ap.parse_args(argv[2:])
         query = urlencode({k: v for k, v in vars(a).items() if k != "json" and v is not None})
         return client.run("GET", "/api/disk/public" + ("?" + query if query else ""), ap=ap, timeout=60, as_json=a.json)
-    ap = argparse.ArgumentParser(prog=f"labmon {what}", description=READS[what])
-    ap.add_argument("project", nargs="?", help="项目 id（缺省取 -c 那份 monitor.toml 的 id）")
-    ap.add_argument("-c", "--config", default=None, help="项目目录里的配置文件（缺省 monitor.toml）")
-    ap.add_argument("--json", action="store_true", help="打原始数据（JSON）：status 是项目快照（docs/schema.md），disk 是存储数据，records 是记录行")
+    ap = argparse.ArgumentParser(prog=f"labmon {what}", description=i18n.cli("read_" + what))
+    ap.add_argument("project", nargs="?", help=i18n.cli("read_project"))
+    ap.add_argument("-c", "--config", default=None, help=i18n.cli("config"))
+    ap.add_argument("--json", action="store_true", help=i18n.cli("read_json"))
     if what == "disk":
-        ap.add_argument("--me", action="store_true", help="查看本人在共享盘的用量汇总与总盘余量（经 GET /api/disk）")
+        ap.add_argument("--me", action="store_true", help=i18n.cli("disk_me"))
     if what == "records":
-        ap.add_argument("--host", help="只看这台主机的")
-        ap.add_argument("--cat", help="只看这一类：link 连接、op 平台操作、config 配置改动、lease 租期、borrow 借用、sched 调度、disk 共享盘、queue 队列……")
-        ap.add_argument("-q", help="按词搜（空格分开的几个词都要出现）")
-        ap.add_argument("-n", type=int, default=30, help="最多几条（缺省 30）")
+        ap.add_argument("--host", help=i18n.cli("read_host"))
+        ap.add_argument("--cat", help=i18n.cli("read_cat"))
+        ap.add_argument("-q", help=i18n.cli("read_search"))
+        ap.add_argument("-n", type=int, default=30, help=i18n.cli("read_limit"))
     a = ap.parse_args(argv[1:])
     if what == "disk" and a.me:
         if a.project or a.config:
-            ap.error("--me 不能和项目 id 或 -c 同用")
+            ap.error(i18n.cli("disk_conflict"))
         return client.run("GET", "/api/disk", ap=ap, timeout=60, as_json=a.json)
     pid = a.project
     if not pid:
@@ -1467,7 +1465,7 @@ def cmd_read(argv: list[str]) -> int:
         try:
             pid = brief(cfg)["id"]
         except ConfigError as e:
-            print(f"[labmon] 配置错误：{e}（在项目目录里跑，或写项目 id）", file=sys.stderr)
+            print(i18n.cli("read_config", reason=e), file=sys.stderr)
             return 3
     q = urlencode({k: v for k, v in (("host", getattr(a, "host", None)), ("cat", getattr(a, "cat", None)), ("q", getattr(a, "q", None)),
                                      ("limit", getattr(a, "n", None))) if v})
@@ -1483,15 +1481,15 @@ def _queue_project(pid: str | None, cfg: str | None) -> str | None:
     try:
         return brief(cfg or "monitor.toml")["id"]
     except ConfigError as e:
-        print(f"[labmon] 配置错误：{e}（请加 --project <项目 id>，或在含 monitor.toml 的项目目录里运行）", file=sys.stderr)
+        print(i18n.cli("queue_config", reason=e), file=sys.stderr)
         return None
 
 
 def _queue_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="labmon queue", description="受控队列查看、追加、移除、跨清单挪行、调并行数、新建登记、终止与重跑失败任务（#304、#336、#340、#409）")
+    ap = argparse.ArgumentParser(prog="labmon queue", description=i18n.cli("queue_help"))
     sub = ap.add_subparsers(dest="sub", required=True)
 
-    p_ls = sub.add_parser("ls", help="查看项目已登记队列与任务行状态")
+    p_ls = sub.add_parser("ls", help=i18n.cli("queue_ls"))
     p_ls.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_ls.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_ls.add_argument("--host", help="只看这台主机或共有池（如 29、pool、pool:gpu）")
@@ -1499,7 +1497,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--root", help="只看这个清单目录")
     p_ls.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_add = sub.add_parser("add", help="向已登记队列原子追加（或 --before 插前）任务行")
+    p_add = sub.add_parser("add", help=i18n.cli("queue_add"))
     p_add.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_add.add_argument("jobs", help="清单文件名（相对 root，如 jobs.txt）")
     p_add.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
@@ -1510,7 +1508,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--before", help="插在指定未跑任务名之前")
     p_add.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_rm = sub.add_parser("rm", help="从已登记队列原子移除未跑/失败任务行并清理 .failed/.verify/.rc（禁删在线运行任务，可级联移除或预览）")
+    p_rm = sub.add_parser("rm", help=i18n.cli("queue_rm"))
     p_rm.add_argument("host", help="目标主机 id 或共有池入口")
     p_rm.add_argument("jobs", help="清单文件名（相对 root）")
     p_rm.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
@@ -1523,7 +1521,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
     p_rm.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_mv = sub.add_parser("move", help="同项目跨清单/跨主机安全挪行，或同清单内单锁原子重排（省 --before 置尾）")
+    p_mv = sub.add_parser("move", help=i18n.cli("queue_move"))
     p_mv.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_mv.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_mv.add_argument("--from", dest="src", required=True, help="源清单：<host|pool|pool:<id>>:<jobs>")
@@ -1534,7 +1532,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_mv.add_argument("--before", help="插在目标清单指定未跑任务名之前")
     p_mv.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_par = sub.add_parser("par", help="原子调整已登记清单头部并行数（# labmon: par=N）")
+    p_par = sub.add_parser("par", help=i18n.cli("queue_par"))
     p_par.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_par.add_argument("jobs", help="清单文件名（相对 root，如 jobs.txt）")
     p_par.add_argument("par", type=int, help="目标并行数（1..32 的正整数）")
@@ -1543,7 +1541,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_par.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
     p_par.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_new = sub.add_parser("new", help="受控新建清单与配套 .env 并自动完成 worker add 登记")
+    p_new = sub.add_parser("new", help=i18n.cli("queue_new"))
     p_new.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_new.add_argument("jobs", help="新清单文件名（相对 root，必须以 .txt 结尾，如 queues/gpu_29.txt）")
     p_new.add_argument(
@@ -1560,7 +1558,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--stop", choices=["boundary", "term"], help="登记时的停止策略（缺省 boundary）")
     p_new.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_kill = sub.add_parser("kill", help="受控终止单个运行中任务（进程组 SIGTERM→SIGKILL，默认写 .failed；--requeue 作废重排）")
+    p_kill = sub.add_parser("kill", help=i18n.cli("queue_kill"))
     p_kill.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_kill.add_argument("job", help="要终止的运行中任务名")
     p_kill.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
@@ -1570,7 +1568,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_kill.add_argument("--root", help="清单所在目录（同主机/池多条目录跑同名任务时消歧）")
     p_kill.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_retry = sub.add_parser("retry", help="受控重跑失败或待核验任务（锁内校验无环、删 .failed/.verify/.rc 并唤醒休眠清单）")
+    p_retry = sub.add_parser("retry", help=i18n.cli("queue_retry"))
     p_retry.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_retry.add_argument("jobs", help="清单文件名（相对 root，如 jobs.txt）")
     p_retry.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
@@ -1582,7 +1580,7 @@ def _queue_parser() -> argparse.ArgumentParser:
     p_retry.add_argument("--root", help="清单所在目录（同主机多条同名清单时必写）")
     p_retry.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_log = sub.add_parser("log", help="读取已登记队列下指定任务的受限日志尾部")
+    p_log = sub.add_parser("log", help=i18n.cli("queue_log"))
     p_log.add_argument("host", help="目标主机 id 或共有池入口（如 mac-dev、29、pool）")
     p_log.add_argument("jobs", help="清单相对路径（如 jobs/gpu.txt）")
     p_log.add_argument("job", help="任务名")
@@ -1603,7 +1601,7 @@ def _queue_output(a: argparse.Namespace, r: dict | int, field: str = "out") -> i
     else:
         sys.stdout.write(r.get(field) or "")
         for item in r.get("warnings") or []:
-            print(f"[labmon] 租期提醒　{item['message']}", file=sys.stderr)
+            print(i18n.cli("queue_lease", message=item['message']), file=sys.stderr)
         for warning in ("audit_warning", "state_warning"):
             if r.get(warning):
                 print(f"[labmon] {r[warning]}", file=sys.stderr)
@@ -1625,11 +1623,11 @@ def cmd_queue(argv: list[str]) -> int:
 
     if a.sub == "add":
         if bool(a.lines) == bool(a.stdin):
-            ap.error("queue add 必须二选一指定 --line \"...\" 或 --stdin")
+            ap.error(i18n.cli("queue_input"))
         if a.stdin:
             lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
             if not lines:
-                ap.error("--stdin 未读到有效任务行")
+                ap.error(i18n.cli("queue_stdin"))
         else:
             lines = list(a.lines)
         body = {"project": pid, "host": a.host, "jobs": a.jobs, "lines": lines,
@@ -1693,9 +1691,9 @@ def cmd_queue(argv: list[str]) -> int:
 
     if a.sub == "retry":
         if bool(a.job_names) == bool(a.all_failed):
-            ap.error("queue retry 必须二选一指定 --job <名> 或 --all-failed")
+            ap.error(i18n.cli("queue_select"))
         if a.force and not a.job_names:
-            ap.error("--force 只能和 --job 一起用")
+            ap.error(i18n.cli("queue_force"))
         body = {
             "project": pid, "host": a.host, "jobs": a.jobs,
             **({"names": list(a.job_names)} if a.job_names else {"all_failed": True}),
@@ -1778,55 +1776,55 @@ def _cmd_url(argv: list[str]) -> int:
 
 
 def _main_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="labmon", description="本机各项目在实验室 GPU 服务器上跑实验的统一工具（看板、worker、组内服务器）", epilog=__doc__,
+    examples = __doc__ if i18n.cli_lang() == "zh-CN" else i18n.cli("examples")
+    ap = argparse.ArgumentParser(prog="labmon", description=i18n.cli("description"), epilog=i18n.cli("global_lang") + "\n" + (examples or ""),
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help="显示当前客户端版本并退出")
+    ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help=i18n.cli("version"))
     # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
     ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "pool", "project", "fleet", "notify", "tell", "hostcheck", *OVR, "borrow", "user",
                                     "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", "announce", *READS],
-                    help="见下面的用法；pool / pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / announce / status / disk / records 各有自己的 --help")
+                    help=i18n.cli("commands"))
     ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
                                                "archive", "push", "pull"],
-                    help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
-                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（list/push/pull/init/archive/restore，每篇论文或每个研究课题一个项目），fleet 的动作（status/probe/boot/import）")
-    ap.add_argument("target", nargs="?", help="host / worker / fleet 的主机 id；project init 的主机或算力池（<主机|pool|pool:<id>>）；project archive / restore 的项目 id；notify test 的文字")
-    ap.add_argument("rest", nargs="*", help="worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件")
-    ap.add_argument("--gpus", help="worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）")
-    ap.add_argument("--project", help="worker add / reset-hist 必写（worker clean 可选）：看板的项目 id（monitor.toml 里的 id；pause、focus、借卡的“只给谁用”都按它认）")
-    ap.add_argument("--tag", help="worker reset-hist：按任务 tag 重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
-    ap.add_argument("--name", help="worker reset-hist：按任务名或去种子前缀重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
-    ap.add_argument("--all-tags", dest="all_tags", action="store_true", help="worker reset-hist：按项目一键重置全部历史资源峰值与 OOM 下限（与 --tag/--name 互斥）")
-    ap.add_argument("--stop", help="worker add：暂停时怎么停：boundary（缺省）/ term / file:<相对 ROOT 的路径>")
-    ap.add_argument("--par", type=int, help=f"worker add：登记后通过唯一 op_queue_par 写入清单头 # labmon: par=N（1..{PAR_MAX} 正整数，不读 .env）")
-    ap.add_argument("--list", action="store_true", help="worker fit：位置参数是 ROOT JOBS，看这条清单还会跑的行能在共用 worker 目录的几台在用主机上再开几条车道（要 --project）")
-    ap.add_argument("--cache", action="store_true", help="worker clean：仅清理自管缓存（<LOCAL>/cache）")
-    ap.add_argument("--scratch", action="store_true", help="worker clean：仅清理已结束任务的临时目录（<LOCAL>/jobs）")
-    ap.add_argument("--dry-run", dest="dry_run", action="store_true", help="worker clean：仅列出可清理项，不删文件（默认行为）")
-    ap.add_argument("--yes", action="store_true", help="worker clean：显式确认实际删除自管缓存/临时目录（绝不碰 projects/ 产物）")
-    ap.add_argument("--at", help="host return 的归还时间（缺省为现在）：2026-11-04 18:40、11-04 18:40、18:40、明天 9:00，写进清单的是带年份的")
-    ap.add_argument("--now", action="store_true", help="host return 借来的组内服务器：正在跑的按各自的停法停下，不等跑完")
-    ap.add_argument("-c", "--config", action="append", help="项目目录里的配置文件（缺省 monitor.toml）")
-    ap.add_argument("--probe", action="store_true", help="check：打印各主机的完整探针规格 JSON")
-    ap.add_argument("--out", help="render 的输出目录（缺省看板上这个项目的输出目录）")
-    ap.add_argument("--admin", action="store_true", help="使用 labmon login --admin 建的管理员令牌（project push 改 [[hosts]]/[[queues]] 或管理员 worker start/stop/limit 时用）")
-    ap.add_argument("--job", action="append", help="wait：同时等这个任务跑完（可多次、也可逗号分隔；写法同清单 after=，别的项目的写 项目/任务）")
-    ap.add_argument("--take", action="store_true", help="wait：改由本会话等这个项目（另一个会话正挂着的 wait 下一轮退出，#142）")
-    ap.add_argument("--interval", type=int, help="serve / service install 的采集间隔（秒，缺省取配置）")
-    ap.add_argument("--port", type=int, help=f"serve 的端口（缺省 {PORT}）")
-    ap.add_argument("--public-port", type=int, help="serve / service install：另起公网入口（只绑 127.0.0.1，给隧道接；平台操作不在这里做）；service install 写 0 去掉")
+                    help=i18n.cli("actions"))
+    ap.add_argument("target", nargs="?", help=i18n.cli("target"))
+    ap.add_argument("rest", nargs="*", help=i18n.cli("rest"))
+    ap.add_argument("--gpus", help=i18n.cli("gpus"))
+    ap.add_argument("--project", help=i18n.cli("project"))
+    ap.add_argument("--tag", help=i18n.cli("tag"))
+    ap.add_argument("--name", help=i18n.cli("job_name"))
+    ap.add_argument("--all-tags", dest="all_tags", action="store_true", help=i18n.cli("all_tags"))
+    ap.add_argument("--stop", help=i18n.cli("stop"))
+    ap.add_argument("--par", type=int, help=i18n.cli("par", limit=PAR_MAX))
+    ap.add_argument("--list", action="store_true", help=i18n.cli("list"))
+    ap.add_argument("--cache", action="store_true", help=i18n.cli("cache"))
+    ap.add_argument("--scratch", action="store_true", help=i18n.cli("scratch"))
+    ap.add_argument("--dry-run", dest="dry_run", action="store_true", help=i18n.cli("dry_run"))
+    ap.add_argument("--yes", action="store_true", help=i18n.cli("yes"))
+    ap.add_argument("--at", help=i18n.cli("at"))
+    ap.add_argument("--now", action="store_true", help=i18n.cli("now"))
+    ap.add_argument("-c", "--config", action="append", help=i18n.cli("config"))
+    ap.add_argument("--probe", action="store_true", help=i18n.cli("probe"))
+    ap.add_argument("--out", help=i18n.cli("output"))
+    ap.add_argument("--admin", action="store_true", help=i18n.cli("admin"))
+    ap.add_argument("--job", action="append", help=i18n.cli("job"))
+    ap.add_argument("--take", action="store_true", help=i18n.cli("take"))
+    ap.add_argument("--interval", type=int, help=i18n.cli("interval_s"))
+    ap.add_argument("--port", type=int, help=i18n.cli("port", port=PORT))
+    ap.add_argument("--public-port", type=int, help=i18n.cli("public_port"))
     return ap
 
 
 def _cmd_fleet(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     if a.sub not in (None, "status", "probe", "boot", "import") or (a.sub in ("probe", "import") and not a.target) \
             or (a.sub == "import" and len(a.rest) != 1):
-        ap.error("用法：labmon fleet [status [id]] | probe <id> | boot [id] | import <id> <Json 文件>")
+        ap.error(i18n.cli("fleet_usage"))
     try:
         if a.sub == "boot":
             return FO.show_boot(a.target)
         if a.sub == "import":
             e = FO.import_json(a.target, Path(a.rest[0]).expanduser().read_text(encoding="utf-8"))
-            print(f"[labmon] 已存 {a.target} 的开机参数：{e.get('image')}，端口 {e.get('ports')}，{e.get('cpu')} 核 / {e.get('memory')} GB")
+            print(i18n.cli("fleet_import", host=a.target, image=e.get('image'), ports=e.get('ports'), cpu=e.get('cpu'), memory=e.get('memory')))
             return 0
         return FV.show(a.target, probe=a.sub == "probe")
     except PlatformError as e:
@@ -1840,7 +1838,7 @@ def _cmd_fleet(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
 def _cmd_project(ap: argparse.ArgumentParser, a: argparse.Namespace, configs: list[str]) -> int:
     if a.sub in ("push", "pull"):
         if a.target or len(configs) > 1:
-            ap.error(f"用法：labmon project {a.sub} [-c monitor.toml]")
+            ap.error(i18n.cli("sync_usage", action=a.sub))
         try:
             print("[labmon] " + (PS.push(configs[0], admin=a.admin) if a.sub == "push" else PS.pull(configs[0])), flush=True)
             return 0
@@ -1851,7 +1849,7 @@ def _cmd_project(ap: argparse.ArgumentParser, a: argparse.Namespace, configs: li
             print(f"[labmon] {e}", file=sys.stderr)
             return 2
     if a.sub not in ("init", "archive", "restore") or not a.target or len(a.rest) > (a.sub == "init"):
-        ap.error("用法：labmon project list [--json] | labmon project push|pull [-c monitor.toml] | labmon project init <主机|pool|pool:<id>> [项目名] | labmon project archive|restore <项目 id>")
+        ap.error(i18n.cli("project_usage"))
     if a.sub == "init":
         return client.run("POST", "/api/project/init", {"host": a.target, "name": a.rest[0] if a.rest else None}, ap=ap)
     r = _call("POST", f"/project/{a.sub}", {"project": a.target})
@@ -1863,43 +1861,39 @@ def _cmd_project(ap: argparse.ArgumentParser, a: argparse.Namespace, configs: li
 
 def _cmd_worker(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     if a.sub not in WORKER_ACTS or not a.target:
-        ap.error("用法：labmon worker start|stop|status <主机> | labmon worker add <主机> ROOT JOBS --project <项目 id> [--gpus 0] [--par N]"
-                 " | labmon worker rm <主机> ROOT JOBS | labmon worker limit <主机> tag=N | labmon worker fit <主机> 任务名… [--project <项目 id>]"
-                 " | labmon worker fit <主机> ROOT JOBS --list --project <项目 id>"
-                 " | labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--dry-run] [--yes]"
-                 " | labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
+        ap.error(i18n.cli("worker_usage"))
     if a.list and (a.sub != "fit" or len(a.rest) != 2 or not a.project):
-        ap.error("--list 只用于 worker fit：labmon worker fit <主机> ROOT JOBS --list --project <项目 id>")
+        ap.error(i18n.cli("worker_list"))
     if (a.cache or a.scratch or a.dry_run or a.yes) and a.sub != "clean":
-        ap.error("--cache、--scratch、--dry-run、--yes 只用于 worker clean")
+        ap.error(i18n.cli("worker_clean"))
     if (a.tag or a.name or a.all_tags) and a.sub != "reset-hist":
-        ap.error("--tag、--name、--all-tags 只用于 worker reset-hist")
+        ap.error(i18n.cli("worker_hist"))
     if a.par is not None:
         if a.sub != "add":
-            ap.error("--par 只用于 worker add")
+            ap.error(i18n.cli("reply_par"))
         if a.par < 1 or a.par > PAR_MAX:
-            ap.error(f"--par 必须是 1..{PAR_MAX} 的正整数")
+            ap.error(i18n.cli("worker_par", limit=PAR_MAX))
     if a.sub == "clean" and a.rest:
-        ap.error("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
+        ap.error(i18n.cli("reply_clean"))
     if a.sub == "reset-hist":
         if a.rest:
-            ap.error("worker reset-hist 不接受额外位置参数：labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
+            ap.error(i18n.cli("reset_args"))
         if not a.project:
-            ap.error("worker reset-hist 需要 --project <项目 id>（monitor.toml 里的 id）")
+            ap.error(i18n.cli("reset_project"))
         if a.all_tags and (a.tag or a.name):
-            ap.error("worker reset-hist 的 --all-tags 与 --tag / --name 互斥，请勿同时指定")
+            ap.error(i18n.cli("reply_mutual"))
         if not (a.tag or a.name or a.all_tags):
-            ap.error("worker reset-hist 需要指定 --tag、--name 或 --all-tags（防止误清全项目历史）")
+            ap.error(i18n.cli("reply_reset"))
         return client.run("POST", "/api/worker/reset-hist", {
             "host": a.target, "args": [], "project": a.project, "tag": a.tag, "name": a.name,
             **({"all_tags": True} if a.all_tags else {}),
         }, ap=ap)
     if a.sub == "fit" and not a.rest:
-        ap.error("worker fit 需要任务名")
+        ap.error(i18n.cli("worker_fit"))
     if a.sub in ("add", "rm") and len(a.rest) != 2:
-        ap.error(f"worker {a.sub} 需要 ROOT JOBS")
+        ap.error(i18n.cli("worker_args", action=a.sub))
     if a.sub == "add" and not a.project:            # worker 缺省取共享盘目录名，与看板的项目 id 常不一样：暂停、优先、借卡的“只给谁用”就对不上
-        ap.error("worker add 需要 --project <项目 id>（monitor.toml 里的 id）")
+        ap.error(i18n.cli("worker_project"))
     use_admin = a.admin or (a.sub in ("start", "stop", "limit") and client.has_valid_admin_token())
     return client.run("POST", f"/api/worker/{a.sub}", {"host": a.target, "args": a.rest, "gpus": a.gpus, "project": a.project, "stop": a.stop,
                                                        **({"par": a.par} if a.par is not None else {}),
@@ -1912,14 +1906,14 @@ def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int
     """执行共用主解析器的命令，先校验跨命令选项。"""
     configs = a.config or ["monitor.toml"]
     if (a.job or a.take) and a.cmd != "wait":
-        ap.error("--job、--take 只用于 wait")
+        ap.error(i18n.cli("wait_options"))
     if a.probe and a.cmd != "check":
-        ap.error("--probe 只用于 check")
+        ap.error(i18n.cli("probe_option"))
     if a.out and a.cmd != "render":
-        ap.error("--out 只用于 render（collect 由看板采，写看板上这个项目的输出目录）")
+        ap.error(i18n.cli("out_option"))
     if a.cmd == "hostcheck":
         if a.sub or a.target:
-            ap.error("用法：labmon hostcheck")
+            ap.error(i18n.cli("hostcheck_usage"))
         from . import hostcheck
         return hostcheck.cli()
     if a.cmd == "fleet":
@@ -1930,18 +1924,18 @@ def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int
         return _cmd_worker(ap, a)
     if a.cmd == "serve":
         if a.config:
-            ap.error("serve 不再带 -c：项目用 labmon project push 登记、labmon project archive 收起")
+            ap.error(i18n.cli("serve_config"))
         return serve(a.port or PORT, a.interval, a.public_port or None)
     if a.cmd == "service":
         if a.config:
-            ap.error("service 不再带 -c：项目用 labmon project push 登记、labmon project archive 收起")
+            ap.error(i18n.cli("service_config"))
         fn = {"install": lambda: S.install(a.port, a.interval, a.public_port),
               "status": S.status, "restart": S.restart, "stop": S.stop}.get(a.sub or "status")
         if fn is None:
-            ap.error("用法：labmon service install [--port P] [--public-port Q] [--interval 秒] | labmon service status|restart|stop")
+            ap.error(i18n.cli("service_usage"))
         return fn()
     if len(configs) > 1:
-        ap.error(f"{a.cmd} 只认一个 -c（给了 {len(configs)} 个）")
+        ap.error(i18n.cli("one_config", cmd=a.cmd, count=len(configs)))
     if a.cmd == "check":
         return cmd_check(configs[0], probe=a.probe)
     if a.cmd == "collect":
@@ -1950,12 +1944,12 @@ def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int
         try:
             pid = brief(configs[0])["id"]
         except ConfigError as e:
-            print(f"[labmon] 配置错误：{e}", file=sys.stderr)
+            print(i18n.cli("config_error", reason=e), file=sys.stderr)
             return 3
         out = Path(a.out or PJ.out_dir(pid)).expanduser()
         snap = load_json(out / "snapshot.json", None)
         if snap is None:
-            print(f"[labmon] {out / 'snapshot.json'} 不存在，先跑一次 collect", file=sys.stderr)
+            print(i18n.cli("snapshot", path=out / 'snapshot.json'), file=sys.stderr)
             return 2
         print(C.render(snap, out))
         return 0
@@ -1964,6 +1958,21 @@ def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    pref = "auto"
+    if argv and argv[0].partition("=")[0] == "--lang":
+        size = 1 if "=" in argv[0] else 2
+        parser = argparse.ArgumentParser(prog="labmon", add_help=False)
+        parser.add_argument("--lang", choices=("auto", *i18n.SUPPORTED_LANGS))
+        pref = parser.parse_args(argv[:size]).lang
+        argv = argv[size:]
+    token = i18n.CLI_PREF.set(pref)
+    try:
+        return _dispatch(argv)
+    finally:
+        i18n.CLI_PREF.reset(token)
+
+
+def _dispatch(argv: list[str]) -> int:
     dist.hold_version()                                # 看板装的：这版在用，别的命令更新时不删它（#18）
     if argv in (["--version"], ["-V"]):
         print(f"labmon {dist.version()}")
@@ -1983,8 +1992,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] and argv[0] in OVR:
         return cmd_override(argv)
     if argv[:2] == ["project", "list"]:
-        ap = argparse.ArgumentParser(prog="labmon project list", description="列出工作台可见项目（含已归档）")
-        ap.add_argument("--json", action="store_true", help="输出项目摘要数组")
+        ap = argparse.ArgumentParser(prog="labmon project list", description=i18n.cli("projects"))
+        ap.add_argument("--json", action="store_true", help=i18n.cli("project_json"))
         return client.run("GET", "/api/projects", as_json=ap.parse_args(argv[2:]).json)
     if argv[:1] == ["host"]:
         return cmd_host(argv[1:])
@@ -2001,13 +2010,13 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["backup"]:
         return BK.cli(argv[1:])
     if argv[:1] == ["login"]:
-        lp = argparse.ArgumentParser(prog="labmon login", description="输看板账号的口令换一个令牌，存进 client.toml 旁边的 client.token（权限 600）")
-        lp.add_argument("--name", help="看板账号（缺省现问）")
-        lp.add_argument("--admin", action="store_true", help="另建 admin 令牌（admin.token，默认 1 小时过期）：借卡、归还主机、drain、worker start|stop|limit 用")
-        lp.add_argument("--never-expire", action="store_true", help="仅配合 --admin 且在内网入口有效：签发长期有效（无限期）的管理员令牌，可随时在看板吊销")
+        lp = argparse.ArgumentParser(prog="labmon login", description=i18n.cli("login_help"))
+        lp.add_argument("--name", help=i18n.cli("login_name"))
+        lp.add_argument("--admin", action="store_true", help=i18n.cli("login_admin"))
+        lp.add_argument("--never-expire", action="store_true", help=i18n.cli("login_never"))
         la = lp.parse_args(argv[1:])
         if la.never_expire and not la.admin:
-            lp.error("--never-expire 仅配合 --admin 使用（普通 project 令牌本身无固定过期时间）")
+            lp.error(i18n.cli("never_error"))
         return client.login(la.name, la.admin, never_expire=la.never_expire)
     if argv[:1] == ["report"]:
         return cmd_report(argv[1:])
@@ -2022,8 +2031,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] and argv[0] in READS:
         return cmd_read(argv)
     if argv[:1] == ["update"]:
-        up = argparse.ArgumentParser(prog="labmon update", description="从看板下载新版并更新命令行")
-        up.add_argument("--force-skill", action="store_true", help="一键覆盖旧副本或指向其他位置的客户端 skill 入口，使其指向当前固定入口")
+        up = argparse.ArgumentParser(prog="labmon update", description=i18n.cli("update_help"))
+        up.add_argument("--force-skill", action="store_true", help=i18n.cli("update_skill"))
         ua = up.parse_args(argv[1:])
         return client.update(force_skill=ua.force_skill)
     if argv[:1] == ["skill"]:
