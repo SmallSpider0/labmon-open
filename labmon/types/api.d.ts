@@ -101,10 +101,10 @@ export interface DiskMount {
 export interface DiskDomain {
   domain_id: string;
   kind: "local" | "shared";
-  host?: string;
+  host?: string | null;
   df?: {total?: number | null; used?: number | null; free?: number | null} | null;
   work_b?: number | null;
-  ext_mounts?: readonly DiskMount[];
+  ext_mounts?: readonly DiskMount[] | null;
   [key: string]: unknown;
 }
 
@@ -135,10 +135,10 @@ export interface HostEntry extends HostDisplay {
     t?: number;
     storage?: {
       work?: {
-        ext_mounts?: readonly DiskMount[];
-        public_units?: readonly {u: string; b?: number | null; ext_b?: number; children?: readonly DiskChild[]}[];
-      };
-    };
+        ext_mounts?: readonly DiskMount[] | null;
+        public_units?: readonly {u: string; b?: number | null; ext_b?: number | null; children?: readonly DiskChild[] | null}[] | null;
+      } | null;
+    } | null;
     plan?: {lanes?: readonly {
       other?: boolean; person?: string | null; project?: string | null; end?: number; jobs?: readonly WorkerJob[];
     }[]} | null;
