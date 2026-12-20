@@ -1,7 +1,9 @@
 """worker 共享盘（Disk）与容器本地盘（LocalDisk）的限速轮流扫描。"""
 import json
 import os
+import re
 import shutil
+import sys
 import stat
 import threading
 
@@ -129,12 +131,42 @@ def scan_units(root, split, pace, prune=None, skip=()):
     return out
 
 
-def scan_unit(path, now, pace, prune=None, since=None):
+def _age_bucket(now, st):
+    return sum(1 for x in SCAN_AGES if now - st.st_mtime > x * 86400)
+
+
+def _linked_resource(entry, scan_root, root_dev, now, pace):
+    """仅解析公共目录直属链接。目标树复用限速扫描，单独记账且不再跟链。"""
+    child = dict(name=entry.name, b=0, n=0, cold=0, m=None, is_dir=False)
+    pace()
+    try:
+        st = os.stat(entry.path)
+        real = _P.norm_path(os.path.realpath(entry.path))
+    except OSError:
+        return child, None, True
+    child["is_dir"] = stat.S_ISDIR(st.st_mode)
+    if st.st_dev == root_dev and _P.path_under(real, scan_root):
+        return child, None, False
+    if child["is_dir"]:
+        tree = _scan_unit(real, now, pace, None, None, external_tree=True)
+        child.update(b=tree["b"], n=tree["n"], m=tree["m"], cold=sum(tree["age"][_P.COLD_BUCKET:]), external=True)
+        return child, real, bool(tree.get("partial"))
+    size = _stat_bytes(st)
+    child.update(b=size, n=1, m=round(st.st_mtime) or None, external=True,
+                 cold=size if _age_bucket(now, st) >= _P.COLD_BUCKET else 0)
+    return child, real, False
+
+
+def scan_unit(path, now, pace, prune=None, since=None, *, root=None):
     """扫一个单位：占用（按块，单位内硬链接只算一次，与 du 一致；Windows 无 st_blocks 时回退 st_size）、文件数、最新修改、按修改时间分龄的占用、
     直接子项里最大的 10 个 [名字, 占用, 最新修改]。<目录>/. 只看本层的文件。
     prune、since（容器根盘，LocalDisk 给）：ctime 早于 prune 的目录不进（同 scan_units）、不跨文件系统；只数 ctime 不早于 since 的文件
     （开机以来的新写入；借来的主机上 since 是借来的时刻，prune 仍是开机时刻：只按借来时刻剪会漏掉旧目录里新建的文件），
     目录本身的块不算，“最新修改”取 ctime（写进这个容器的时刻）。"""
+    return _scan_unit(path, now, pace, prune, since, root=root)
+
+
+def _scan_unit(path, now, pace, prune, since, *, root=None, external_tree=False):
     p_norm = _P.norm_path(path) if not str(path).endswith("/.") else (str(path)[:-2].replace("\\", "/") + "/.")
     flat = p_norm.endswith("/.")
     b = n = 0
@@ -152,9 +184,19 @@ def scan_unit(path, now, pace, prune=None, since=None):
     if _OS.is_reparse_point(first):
         return {"b": 0, "n": 0, "m": None, "age": age, "top": []}
     dev = os.stat(first).st_dev if prune is not None else None
-    # 只增强标准目录。平层单位只含散文件，不再查目录类型。
-    detail = since is None and (first.rsplit("/", 1)[-1] in (*_P.PUBLIC_RES_DIRS, "projects")
-                               or first.rpartition("/")[0].rpartition("/")[2] in _P.PUBLIC_RES_DIRS)
+    links, ext_paths = [], []
+    parent, _, name = first.rpartition("/")
+    # 拆分后的项目内部也可能有 datasets/.，只在工作根的公共目录解析链接。
+    public_flat = flat and since is None and name in _P.PUBLIC_RES_DIRS
+    if public_flat:
+        scan_root = _P.norm_path(parent or "/")
+        public_flat = root is None or _P.path_key(scan_root) == _P.path_key(root)
+    if public_flat:
+        pace()
+        root_dev = os.stat(first).st_dev
+        scan_root = _P.norm_path(os.path.realpath(scan_root))
+    detail = not external_tree and since is None and (
+        name in (*_P.PUBLIC_RES_DIRS, "projects") or parent.rpartition("/")[2] in _P.PUBLIC_RES_DIRS)
     counts = {}
     partial = False
     stack = [(first, None)]
@@ -173,9 +215,15 @@ def scan_unit(path, now, pace, prune=None, since=None):
             except OSError:
                 partial = True
                 continue
-            # 跳过目录型重解析点（Windows NTFS junction / 挂载点），防止越界扫外部盘或指回祖先死循环
+            # 外链树内跳过全部次级链接和重解析点，防止回环。
             isdir = stat.S_ISDIR(st.st_mode)
-            if isdir and _OS.is_reparse_point(e.path, st):
+            if (public_flat or external_tree or isdir) and _OS.is_reparse_point(e.path, st):
+                if public_flat:
+                    child, target, failed = _linked_resource(e, scan_root, root_dev, now, pace)
+                    links.append(child)
+                    partial |= failed
+                    if target and len(ext_paths) < 8 and target not in ext_paths:
+                        ext_paths.append(target)
                 continue
             if isdir and (flat or prune is not None and (st.st_dev != dev or st.st_ctime < prune)):
                 continue
@@ -190,7 +238,8 @@ def scan_unit(path, now, pace, prune=None, since=None):
                 if since is None:
                     dsz = _stat_bytes(st, isdir=True)
                     b += dsz
-                    top[h] = top.get(h, 0) + dsz
+                    if not external_tree:
+                        top[h] = top.get(h, 0) + dsz
                 stack.append((e.path, h))
                 continue
             if since is not None and st.st_ctime < since:
@@ -199,10 +248,10 @@ def scan_unit(path, now, pace, prune=None, since=None):
             b += sz
             n += 1
             m = max(m, t)
-            if not flat or detail:
+            if not external_tree and (not flat or detail):
                 top[h] = top.get(h, 0) + sz
                 tm[h] = max(tm.get(h, 0), t)
-            bucket = sum(1 for x in SCAN_AGES if now - st.st_mtime > x * 86400)
+            bucket = _age_bucket(now, st)
             age[bucket] += sz
             if detail:
                 counts[h][0] += 1
@@ -211,9 +260,18 @@ def scan_unit(path, now, pace, prune=None, since=None):
     ranked = sorted(([k, v, round(tm.get(k, 0)) or None] for k, v in top.items()), key=lambda kv: -kv[1])
     out = {"b": b, "n": n, "m": round(m) or None, "age": age, "top": [] if flat else ranked[:10]}
     if detail:
-        out["children"] = [dict(name=k, b=v, m=mt, n=counts[k][0], cold=counts[k][1], is_dir=counts[k][2])
-                           for k, v, mt in ranked[:32]]
-        out["omitted"] = max(0, len(ranked) - 32)
+        children = [dict(name=k, b=v, m=mt, n=counts[k][0], cold=counts[k][1], is_dir=counts[k][2])
+                    for k, v, mt in ranked[:32]]
+        if links:
+            children.extend(links)
+            children.sort(key=lambda c: -c["b"])
+            ext_b = sum(c["b"] for c in links)
+            if ext_b:
+                out["ext_b"] = ext_b
+            if ext_paths:
+                out["ext_paths"] = ext_paths
+        out["children"] = children[:32]
+        out["omitted"] = max(0, len(ranked) + len(links) - 32)
     if partial:
         out["partial"] = True
     return out
@@ -290,7 +348,7 @@ class Disk:
         return scan_units(self.root, split, pace)
 
     def scanner(self, u, now, pace):
-        return scan_unit(u, now, pace)
+        return scan_unit(u, now, pace, root=self.root)
 
     def step(self, now, defer=lambda key, now: None):
         """调度一步：拿着租约、上一件做完了，就收下它的结果、开始下一件（列目录或扫一个单位）。defer（Worker.io_yield）给出推迟的说明时
@@ -517,10 +575,40 @@ class LocalDisk(Disk):
         return {"t": ix.get("t"), "local": local, "own": own if units else None, "wrote": wrote}
 
 
+def _mount_points():
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/mounts", encoding="utf-8", errors="surrogateescape") as f:
+                return sorted((re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[1])
+                               for line in f if len(line.split()) >= 2), key=len, reverse=True)
+        except OSError:
+            pass
+    return []
+
+
+def _external_mounts(units, prefix):
+    """只查索引中的少量目标，按设备取一次余量，心跳不带目标列表。"""
+    paths = [p for name in _P.PUBLIC_RES_DIRS for p in units.get(prefix + name + "/.", {}).get("ext_paths", ())]
+    points = _mount_points() if paths else ()
+    mounts = {}
+    for path in dict.fromkeys(paths):
+        try:
+            st = os.stat(path)
+            if st.st_dev in mounts:
+                continue
+            base = path if stat.S_ISDIR(st.st_mode) else os.path.dirname(path)
+            mount = next((p for p in points if _P.path_under(path, p)), base)
+            usage = shutil.disk_usage(mount)
+            mounts[st.st_dev] = dict(path=mount, total=usage.total, used=usage.used, free=usage.free)
+        except OSError:
+            continue
+    return list(mounts.values())
+
+
 class WorkDisk(Disk):
     """独立主机隔离工作盘（<data_root>）的限速轮流扫描（#114）：直接复用 Disk 与 Pace(LOCAL_IOPS)，
-    仅扫 <data_root> 一棵隔离目录树（projects/、datasets/、weights/、envs/、labmon/、.tmp/ 等），绝不遍历系统根盘 /；
-    scan_units/scan_unit 强制 follow_symlinks=False，本机 Mac 在 datasets/ 建软链接指向外部数据时不重复计容、绝不越界扫描个人目录。
+    工作盘统计范围为 <data_root>（projects/、datasets/、weights/、envs/、labmon/、.tmp/ 等）。
+    仅为公共资源直属外链单独统计目标大小，不计入工作盘占用。
     索引本地化存于 <HOME>/disk/index.json（无需跨机扫描租约），仅将精简汇总 storage.work 写入 status.json 带回看板。"""
     key = "wscan"
     iops = LOCAL_IOPS
@@ -557,9 +645,6 @@ class WorkDisk(Disk):
     def lister(self, split, pace):
         return scan_units(self.root, self.splits(split), pace)
 
-    def scanner(self, u, now, pace):
-        return scan_unit(u, now, pace)
-
     def total_bytes(self):
         units = (self.ix or {}).get("units") or {}
         vals = [r["b"] for r in units.values() if r.get("b") is not None]
@@ -576,7 +661,7 @@ class WorkDisk(Disk):
                 continue
             if len(rows) == 96:
                 return rows, True
-            row = {k: r[k] for k in ("b", "m", "n", "t", "partial") if k in r}
+            row = {k: r[k] for k in ("b", "m", "n", "t", "partial", "ext_b") if k in r}
             if r.get("err"):
                 row["partial"] = True
             row.update(u=rel, cold=sum((r.get("age") or [])[_P.COLD_BUCKET:]))
@@ -687,5 +772,8 @@ class WorkDisk(Disk):
         public, truncated = self._public_units(units, b_pref)
         work = {"public_units": public, "public_partial": truncated, "root": base, "b": total_b if units else None, "t": ix.get("t"), "pending": pend,
                 "projects": projs, "common": common}
+        mounts = _external_mounts(units, b_pref)
+        if mounts:
+            work["ext_mounts"] = mounts
         loc_out = {pid: {"cache": v["cache"], "scratch": v["scratch"], **({"m": v["m"]} if v.get("m") else {})} for pid, v in local.items()}
         return work, loc_out

@@ -262,7 +262,26 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
     orig_qlogs = snap.get("_queue_logs")
     raw_snap = snap
     use_lite = kind in ("lite", "pool_backlog")
-    with patch.object(U, "user_hosts", return_value=hosts), patch.object(CF, "pools", return_value=pm_mock):
+    preview_active_hosts = list(hosts)
+    if ident.role == "admin" and isinstance(snap.get("disk"), dict):
+        known_ids = {h["id"] for h in preview_active_hosts}
+        for dm in snap["disk"].get("domains") or ():
+            if not isinstance(dm, dict):
+                continue
+            dom_id = str(dm.get("domain_id") or "")
+            if dm.get("kind") == "local" and dm.get("host"):
+                hid = str(dm["host"])
+                if hid not in known_ids:
+                    preview_active_hosts.append({"id": hid, "label": hid, "ssh": f"root@192.0.2.{100 + len(known_ids)}",
+                                                 "standalone": True, "data_root": "/data/labmon"})
+                    known_ids.add(hid)
+            elif dm.get("kind") == "shared" and dom_id and dom_id != "@shared":
+                hid = f"srv-{dom_id}"
+                if hid not in known_ids:
+                    preview_active_hosts.append({"id": hid, "label": hid, "ssh": f"root@192.0.2.{100 + len(known_ids)}",
+                                                 "storage_id": dom_id, "shared": f"/data/{dom_id}"})
+                    known_ids.add(hid)
+    with patch.object(U, "user_hosts", return_value=hosts), patch.object(U, "active_hosts", return_value=preview_active_hosts), patch.object(CF, "pools", return_value=pm_mock):
         acc = U.access(ident, snap) if ident.role != "admin" else None
         snap, me = U.view(ident, snap, acc, lite=use_lite), U.me(ident, entry)
         if use_lite:
@@ -550,11 +569,31 @@ def _write_disk_assets(out: Path, snap: dict, *, is_adm: bool) -> None:
             pub_res = _enrich_pub(tree["resources"])
             domains_map[dom_id] = {"summary": dm, "detail": det, "tree": tree, "public_resources": pub_res}
         else:
+            gib = 2 ** 30
             local_src = {
                 "domain_id": dom_id, "worker_home_dirs": ["labmon"], "owners_set": {}, "full": False, "sampled_at": now,
-                "owners": [{"name": "公共", "public": True, "dirs": ["datasets"], "units": [
-                    {"u": "datasets/local-cache", "b": 4.0e9, "n": 12, "m": now - 7200, "cold": 0, "t": now - 120},
-                ]}],
+                "owners": [
+                    {"name": "公共", "public": True, "dirs": ["datasets", "weights"], "units": [
+                        {"u": "datasets/.", "b": 4 * gib, "ext_b": 90 * gib, "n": 12, "m": now - 7200, "cold": 0,
+                         "t": now - 120, "partial": True, "children": [
+                             {"name": "local-cache", "b": 4 * gib, "n": 12, "m": now - 7200, "cold": 0, "is_dir": True},
+                             {"name": "corpus-ext", "b": 90 * gib, "n": 1200, "m": now - 86400 * 30, "cold": 30 * gib,
+                              "is_dir": True, "external": True},
+                         ]},
+                        {"u": "weights/.", "b": 0, "ext_b": int(7.5 * gib), "n": 0, "m": None, "cold": 0,
+                         "t": now - 120, "partial": True, "children": [
+                             {"name": "encoder-ext", "b": int(7.5 * gib), "n": 3, "m": now - 86400 * 95,
+                              "cold": int(7.5 * gib), "is_dir": True, "external": True},
+                         ]},
+                    ]},
+                    {"name": "项目", "local_project": True, "units": [
+                        {"u": "projects/proj-a", "b": int(32.5 * gib), "m": now - 1800, "t": now - 120, "top": [
+                            ["ckpts", 22 * gib, now - 1800],
+                            [".tmp 缓存", int(8.2 * gib), now - 3600],
+                            [".tmp 临时", int(2.3 * gib), now - 5400],
+                        ]},
+                    ]},
+                ],
             }
             tree = DK.storage_tree(local_src, now)
             pub_res = _enrich_pub(tree["resources"])

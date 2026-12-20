@@ -1559,6 +1559,11 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .stg-ov-stats .stg-bad, .stg-ov-stats .stg-bad b, .stg-bad { color: var(--bad); }
 .stg-ov-sync { cursor: default; }
 .stg-ov-bar { height: 8px; border-radius: 4px; }
+.stg-ov-ext { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 7px; color: var(--muted); }
+.stg-ext-item { min-width: 0; overflow-wrap: anywhere; }
+.stg-ext-item code { font-size: 11.5px; color: var(--fg); background: transparent; padding: 0; overflow-wrap: anywhere; }
+.stg-ext-item b { color: var(--fg); font-weight: 600; }
+.stg-ext-badge { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 5px; }
 .stg-ov-alerts { margin-top: 8px; padding: 6px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--bad) 26%, var(--line)); background: color-mix(in srgb, var(--bad) 7%, var(--card)); color: var(--bad); display: flex; flex-direction: column; gap: 3px; }
 .stg-ov-scan { margin-top: 6px; }
 /* 公共资源分区画廊（方案 1A） */

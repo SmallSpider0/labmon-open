@@ -715,6 +715,55 @@ if (!editHtml.includes('data-cedf="sub_grant_day"') || !editHtml.includes('value
         for k, val in res.items():
             self.assertTrue(val, f"{k} 失败：{res}")
 
+    def test_disk_external_mounts_and_links_render(self):
+        """外挂盘余量行、公共资源外链卡片与树表外链子项提示回归（#1485）。"""
+        from labmon import api as A, collect as C
+        from tests.pages import preview, snapshots as SN
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            snap = SN.overview()
+            preview._write_disk_assets(out, snap, is_adm=True)
+            store = json.loads((out / "api/disk/domains_data.json").read_text(encoding="utf-8"))
+            entry = store["map"]["local:gpu-ext"]
+            pub_res = A.disk_query_result({"domain": "local:gpu-ext", "sort": "size"}, True, lambda: [entry])
+            tr_res = A.disk_query_result({"domain": "local:gpu-ext", "depth": "3", "sort": "size"}, False, lambda: [entry])
+            src = C.render_page("overview.html", snap)
+            me = {"name": "boss", "role": "admin", "admin": True, "ops": True, "write": True, "own": [], "hosts": [], "entry": "lan"}
+            js = (
+                "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');\n"
+                "const p=JSON.parse(fs.readFileSync(0,'utf8')),m=p.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+                "const w=mkCtx(m[1],p.snap,{hash:'#/disk',filename:'overview.js',me:p.me,fetch:u=>{\n"
+                "  const s=String(u),b=s.includes('api/disk/public')?p.pub:s.includes('api/disk/tree')?p.tr:{};\n"
+                "  return Promise.resolve({ok:true,status:200,headers:{get:()=>null},json:async()=>b});}});\n"
+                "(async()=>{\n"
+                "  const sharedH=run(w,'diskTab()');\n"
+                "  run(w,'diskSelectDomain(\"local:gpu-ext\");');\n"
+                "  await run(w,'Promise.all([loadDiskPublic(\"local:gpu-ext\",{force:true}),loadDiskTree(\"local:gpu-ext\",\"\",{depth:3,force:true})])');\n"
+                "  const pubNode=p.tr.children.find(c=>c.kind==='public');\n"
+                "  const dsNode=p.tr.descendants[pubNode.node_id].children.find(c=>c.name==='datasets');\n"
+                "  const prjRoot=p.tr.children.find(c=>c.kind==='projects');\n"
+                "  const prjA=p.tr.descendants[prjRoot.node_id].children.find(c=>c.name==='proj-a');\n"
+                "  run(w,`STG_TM_OPEN.add(${JSON.stringify(pubNode.node_id)});STG_TM_OPEN.add(${JSON.stringify(dsNode.node_id)});STG_TM_OPEN.add(${JSON.stringify(prjRoot.node_id)});STG_TM_OPEN.add(${JSON.stringify(prjA.node_id)});`);\n"
+                "  const locH=run(w,'diskTab()');\n"
+                "  const extEnv=run(w,'diskPubEnvPillHtml({name:\"env-ext\",relative_path:\"envs/env-ext\",b:2*1024**3,external:true},\"local:gpu-ext\",[],false,\"\")');\n"
+                "  const pubSec=locH.slice(locH.indexOf('data-stg-pub=\"1\"'),locH.indexOf('data-stg-tm=\"1\"'));\n"
+                "  const tmSec=locH.slice(locH.indexOf('data-stg-tm=\"1\"'));\n"
+                "  console.log(JSON.stringify({\n"
+                "    noExtOnShared:!sharedH.includes('data-stg-ext-mounts=\"1\"'),\n"
+                "    extRow:locH.includes('data-stg-ext-mounts=\"1\"')&&locH.includes('/mnt/ext')&&locH.includes('3.4 TiB')&&locH.includes('5.5 TiB')&&locH.includes('剩 2.1 TiB'),\n"
+                "    pubBadge:pubSec.includes('corpus-ext')&&pubSec.includes('90.0 GiB')&&pubSec.includes('stg-ext-badge')&&pubSec.includes('符号链接指向外挂盘，不计入当前工作盘配额')&&!/复制引用|data-copy=/.test(pubSec),\n"
+                "    envBadge:extEnv.includes('env-ext')&&extEnv.includes('2.0 GiB')&&extEnv.includes('stg-ext-badge'),\n"
+                "    treeExt:tmSec.includes('corpus-ext')&&tmSec.includes('0 B')&&tmSec.includes('位于外挂盘，不占本盘空间，实际大小见上方公共资源'),\n"
+                "    tmpMerged:tmSec.includes('.tmp 缓存')&&tmSec.includes('.tmp 临时'),\n"
+                "    localNoBadge:!pubSec.slice(pubSec.indexOf('data-stg-res=\"datasets/local-cache\"'),pubSec.indexOf('</article>',pubSec.indexOf('data-stg-res=\"datasets/local-cache\"'))).includes('stg-ext-badge')\n"
+                "  }));\n"
+                "})();\n"
+            )
+            p = self._run_node(js, {"html": src, "snap": snap, "me": me, "pub": pub_res, "tr": tr_res})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            res = json.loads(p.stdout.strip())
+            self.assertTrue(all(res.values()), f"外挂盘渲染断言失败：{res}")
+
     def test_shared_claimers_upstream_returned_host_e2e(self):
         """#906 真实上游集成断言：collect._hosts 产出的 pool 伪主机、池成员、已归还 rhd 与池外借用机喂给 page.html 后，
         表头仅计现役池外借用机、绝不把已归还/不在 D.hosts 的历史机计入 +N外部，悬停弹窗精准区分三类标签。"""
@@ -1921,6 +1970,10 @@ class HostMaintenancePageTest(LargeTest):
             try:
                 out = Path(d, "site")
                 preview.build(out, "normal", preview.accounts("admin"))
+                ov_disk = json.loads((out / "overview.json").read_text(encoding="utf-8"))["disk"]
+                dom_by_id = {x["domain_id"]: x for x in ov_disk["domains"]}
+                self.assertEqual(set(dom_by_id), {"@shared", "bay", "local:gpu-ext"})
+                self.assertEqual(dom_by_id["local:gpu-ext"]["ext_mounts"][0]["path"], "/mnt/ext")
                 preview.Handler.prefix = ""
                 srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(preview.Handler, directory=str(out)))
                 th = threading.Thread(target=srv.serve_forever, daemon=True)
