@@ -302,7 +302,7 @@
 - 2027-06-01 存量个人 Colab JSON 文件自动无损迁入 SQLite v5 统一 1 人池（`colab_pool.pools.ensure_migrated` 与备机只读回退 `colab_pool.pools._read_legacy_provider_state`，迁完后原 `ephemeral/users/<user>.json` 改名为 `*.migrated`）：全节点迁移完成并过冷备保留期后于 2027-06-01 后可删。
 - 旧单槽启动预约由 `colab_pool.model._restore_start_binding` 按原指令恢复执行身份，既有投递标为未知。旧预约全部结束且可恢复备份不再包含旧预约后可删。
 - 存量 Colab 池缺少并发模式时由 `colab_pool.model._norm_colab_grab` 保留手动上限。全部存量池及可恢复备份均已显式保存模式后可删缺省分支。
-- 旧版抢卡在 `res` 写入的 `drain_reason=grab` 全部结清后，可删 `renew.unlock_idle_drain` 中对应回滚分支。
+- 旧版抢卡在 `res` 写入的 `drain_reason=grab` 全部结清后，可删 `renew.lock_drain` 中先加独立锁再撤旧锁的迁移分支及已停机清理 `forget_stopped_grab`。
 - 2027-06-01 历史抢卡配置缺少 `interval_s` 时的单向只读兼容回退（`fleetgrab.normalize_grab_settings` 与前端 `common.js:grabIntervalNormSec` 依次回退 `min_s` / `min_min * 60` 并钳位至 `[15, 3600]`）：存量 `grab.json`、SQLite `colab_pools` 与离线旧快照均重存单一 `interval_s` 格式并过冷备保留期后于 2027-06-01 后可删。
 
 

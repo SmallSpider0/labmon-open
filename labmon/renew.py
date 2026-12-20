@@ -282,6 +282,18 @@ _CONTAINER = ("renewing", "done")
 _RESERVATION = ("res", "kept")
 
 
+def _legacy_grab(rec: dict) -> bool:
+    # 可删：旧版抢卡写入 res 的锁全部结清后，连同迁移和已停机清理分支一起移除。
+    return rec.get("drain_reason") == "grab" and rec.get("state") != "held"
+
+
+@_serialized
+def forget_stopped_grab(hid: str) -> None:
+    """已确认源容器停止，旧版抢卡只剩本地记录，无需连接 worker。"""
+    if _legacy_grab(state()["res"].get(hid) or {}):
+        _update(lambda st: st["res"].pop(hid, None))
+
+
 @_serialized
 def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: Override | None = None,
                drain_s: float | None = None, t: float | None = None, expected: dict | None = None) -> tuple[bool, dict]:
@@ -297,11 +309,23 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: 
     if prior.get("state") == "held":
         return False, {}
     if reason == "grab":
-        if prior.get("drain_reason") == "grab":
-            return False, prior  # 旧版无目标的锁尚未结清，避免混用两种指令。
         # 临时锁随操作释放，进程崩溃时最多保留十分钟。原有预备与本期取消记录都不动。
         until = round(t if t is not None else board_now()) + 600
-        return _grab_drain("add", hid, ovr, until), prior
+        if not _grab_drain("add", hid, ovr, until):
+            return False, prior
+        # 先锁新目标再撤旧锁，避免交接时放行任务。
+        if _legacy_grab(prior):
+            migrated = False
+            try:
+                if (ovr or _ovr)("rm", "drain", hid):
+                    return False, prior
+                _update(lambda st: st["res"].pop(hid, None))
+                migrated = True
+            finally:
+                if not migrated:
+                    _grab_drain("rm", hid, ovr)
+            return True, {}
+        return True, prior
     ovr = ovr or _ovr
     until = lease_end + EXTRA_S if lease_end else None
     rc = ovr("add", "drain", hid, until)
@@ -352,20 +376,12 @@ def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr: Override | None
     """未到硬排空时刻（t < end - drain_h）提前排空锁的安全解挂（#908 唯一实现）：
     仅当主机处于 mode == 'drain' 且 drain_reason 命中 reasons（默认仅 'idle_fast'，S4-b 回滚可传 ('grace_stop',)）
     且非 'held' 时解除提前排空。续租恢复 S1 截止，抢卡只撤自己添加的临时排空。"""
-    cur = state()["res"].get(hid)
-    if "grab" in reasons and (cur or {}).get("drain_reason") != "grab":
+    if "grab" in reasons:
         return _grab_drain("rm", hid, ovr)
+    cur = state()["res"].get(hid)
     ovr = ovr or _ovr
     if not isinstance(cur, dict) or cur.get("mode") != "drain" or cur.get("drain_reason") not in reasons or cur.get("state") == "held":
         return False
-    if cur.get("drain_reason") == "grab":
-        # 可删：旧版抢卡写入 res 的临时锁全部结清后移除。已到硬截止时留给续租接管。
-        if cur.get("deadline") and (board_now() if t is None else t) >= cur["deadline"]:
-            return False
-        if ovr("rm", "drain", hid):
-            return False
-        _update(lambda st: st["res"].pop(hid, None))
-        return True
     if ovr("rm", "drain", hid) != 0:
         return False
     margin = float(cur.get("drain_s") or (MARGIN_S if drain_s is None else drain_s))

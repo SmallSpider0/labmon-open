@@ -6900,7 +6900,7 @@ def _grab_retire_job(r: _Run, cli: P.Client, task: dict, old: dict) -> dict | No
     ev = _job_evidence(cli, old, boot_rec=rec, inventory=inv, human=r.human)
     if not ev.identity_ok or ev.job_id != jid:
         raise _GrabCleanupFailed(ev.reason or "源作业身份不符，保留双机请人工核对")
-    if ev.state == "terminal" and inv.history_complete and _roles_state(ev.roles)[0] == "terminal":
+    if ev.state == "terminal" and inv.history_complete:
         return None
     if (ev.state != "active" or not ev.row or P.job_id(ev.row) != jid
             or not P.roles_port_ok(ev.roles, old["port"]) or _roles_state(ev.roles)[0] != "active"
@@ -6951,7 +6951,9 @@ def _grab_recheck_and_retire_old(
 
             stop_job(r, cli, old["id"], oj, old["job"], wait_s, poll,
                      hid=hid if C.is_scm_slot(old) else None, pool=old["pool"], before_stop=before_stop)
-            locked = False
+            locked = False  # 停机已销毁容器，临时排空随 worker 消失。
+        elif C.is_fleet_worker_managed(old):
+            R.forget_stopped_grab(hid)
         FG.update_task(task["id"], lambda x: x["attempt"].update(old_stopped=True), now=now_fn())
         _mark_off(hosts, _grab_current_source(cfg, task, _GrabCleanupFailed), oj, now_fn(), drop=True)
         FG.update_task(task["id"], lambda x: x["attempt"].update(old_retired=True), now=now_fn())

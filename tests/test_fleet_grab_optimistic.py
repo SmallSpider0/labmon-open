@@ -239,6 +239,54 @@ class OptimisticGrabTest(SmallTest):
     def test_legacy_temporary_drain_does_not_turn_into_preparation(self):
         end = self.now + 6 * 86400
         R._update(lambda st: st["res"].update(source=dict(mode="drain", drain_reason="grab", deadline=end - 7200)))
-        FO._grab_release_old_drain(self.old, True, self.ovr, end, self.now)
-        self.ovr.assert_called_once_with("rm", "drain", "source")
+        with mock.patch.object(R, "override_each", return_value=[dict(out="", rc=0)]) as send:
+            self.assertTrue(R.lock_drain("source", end, reason="grab", t=self.now)[0])
+            FO._grab_release_old_drain(self.old, True, None, end, self.now)
+        self.assertEqual([c.args[:3] for c in send.call_args_list],
+                         [("add", "drain", "grab"), ("rm", "drain", None), ("rm", "drain", "grab")])
         self.assertFalse(R.state()["res"])
+
+    def test_retry_stop_old_migrates_legacy_grab_drain(self):
+        self._create()
+        self.old["mine"] = True
+        self.hosts["return_mine"] = mock.Mock()
+        self.cfg["servers"].append(dict(self.old, id="new", pool="dest", port=self.old["port"] + 1))
+        FG.update_task(self.task["id"], lambda x: x.update(
+            status="cleanup_failed", source_mine=True, attempt=dict(new_sid="new", new_job_id="fresh")))
+        R._update(lambda st: st["res"].update(source=dict(mode="drain", drain_reason="grab", deadline=self.now + 3600)))
+        self.cli.jobs.return_value = [dict(id="old", taskName="demo", poolName="origin", runningCount=1)]
+        self.cli.roles.side_effect = lambda jid: ([dict(status=5)] if jid == "old" and self.cli.stop.called else
+                                                 [dict(status=1, portMap={"22": self.old["port"] + (jid == "fresh")})])
+        save_json(F.state_file("op.json"), dict(kind="grab_resolve", ids=["source"], active=True, servers={}))
+        with mock.patch.object(R, "override_each", return_value=[dict(out="", rc=0)]) as send:
+            FO.run_grab_resolve(self.cfg, self.cli, self.task["id"], "retry_stop_old", pace=0, poll=0, wait_s=0,
+                                probe_mine=lambda hid: ("idle", ""), ssh_fn=self.ssh, hosts=self.hosts, t=self.now)
+        task = FG.load_state()["tasks"][0]
+        self.assertEqual(task["status"], "done", task.get("last_err"))
+        self.cli.stop.assert_called_once_with("old")
+        self.hosts["return_mine"].assert_called_once_with("source")
+        self.assertNotIn("source", R.state()["res"])
+        self.assertEqual([c.args[:3] for c in send.call_args_list],
+                         [("add", "drain", "grab"), ("rm", "drain", None)])
+
+    def test_complete_inventory_retires_missing_source_without_roles(self):
+        self._create()
+        self.old["mine"] = self.task["source_mine"] = True
+        self.hosts["return_mine"] = mock.Mock()
+        R._update(lambda st: st["res"].update(source=dict(mode="drain", drain_reason="grab")))
+        self.cli.roles.return_value = []
+        self.cli.jobs.return_value = []
+        inv = P.job_inventory(self.cli, task_name="demo", pool_name="origin", pool_fallback=True)
+        self.assertTrue(inv.history_complete)
+        ev = FO._job_evidence(self.cli, self.old, boot_rec=FO.boot()["source"], inventory=inv)
+        self.assertEqual((ev.state, ev.identity_ok, ev.job_id), ("terminal", True, "old"))
+        FG.update_task(self.task["id"], lambda x: x.update(attempt=dict(new_job_id="fresh")))
+        FO._grab_recheck_and_retire_old(
+            FO._Run(0), self.cli, self.cfg, self.task, self.old, "fresh",
+            hosts=self.hosts, probe=mock.Mock(), probe_mine=mock.Mock(),
+            wait_s=0, poll=0, now_fn=lambda: self.now, ovr=self.ovr)
+        self.assertTrue(FG.load_state()["tasks"][0]["attempt"]["old_retired"])
+        self.hosts["return_mine"].assert_called_once_with("source")
+        self.assertNotIn("source", R.state()["res"])
+        self.cli.stop.assert_not_called()
+        self.ovr.assert_not_called()
