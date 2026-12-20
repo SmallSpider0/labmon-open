@@ -53,6 +53,7 @@ if TYPE_CHECKING:
         public_max: int | None
         private_pools: list[str]
         by_id: dict[str, int]
+        active_job_ids: set[str]
 
 
 def image_of(e: dict) -> str | None:
@@ -60,7 +61,7 @@ def image_of(e: dict) -> str | None:
     return ((c.get("cloneTaskRoleVOList") or [{}])[0]).get("imageName") or e.get("image")
 
 
-def worker_probe_state(e: dict | None, *, borrowed: bool = False, maintenance: bool = False) -> tuple[str | None, list[dict]]:
+def worker_probe_state(e: dict | None, *, borrowed: bool = False, maintenance: bool = False, grab: bool = False) -> tuple[str | None, list[dict]]:
     """自用主机与借用中组内服务器的平台操作口径状态与负载列表（fleetboot.mine、fleetview.view 与 fleetops._probe_mine 共用）：
     worker 的任务在跑（含只用 CPU 的）算 job、只有保活（含 p.ka）算 keepalive、没状态是 None。
     labmon 之外的非保活 GPU 进程：自用主机一律算 unknown；借用中组内服务器（borrowed=True）按容器内找不找得到 pid 区分——
@@ -80,8 +81,12 @@ def worker_probe_state(e: dict | None, *, borrowed: bool = False, maintenance: b
 
     kinds = {_kind(p) for p in procs}
     # 维护可忽略纯占位，但必须能排除查询失败、未知进程和宿主机不可见占卡。
-    if maintenance and (st.get("gpu_procs_ok") is not True or (st.get("info") or {}).get("gpus_stale")
-                        or unacct_busy_cards(st) or kinds - {"keepalive", "job"}):
+    info = st.get("info") or {}
+    query_failed = st.get("gpu_procs_ok") is not True or info.get("gpus_stale")
+    if grab and (query_failed or not F.worker_fresh(e) or not info.get("gpus")
+                 or any(g.get("unacct_kind") == "unavailable" for g in info["gpus"])):
+        return None, []
+    if (maintenance or grab) and (query_failed or unacct_busy_cards(st) or kinds - {"keepalive", "job"}):
         kinds.add("unknown")
     running = [j for j in st.get("running") or [] if not (maintenance and j.get("hold") is True and not j.get("gpus"))]
     state = ("down" if hl.get("state") == "down" else "job" if "job" in kinds or running
@@ -561,7 +566,8 @@ def pool_specs(pool: str) -> list[dict]:
 
 def spec_of(specs: list[dict], spec_id: str | None) -> dict | None:
     """规格列表里找 specificationId == spec_id 的那一项。"""
-    return next((x for x in specs or [] if x.get("specificationId") == spec_id), None)
+    return next((x for x in specs or [] if x.get("specificationId") not in (None, "")
+                 and str(x["specificationId"]) == str(spec_id)), None)
 
 
 def spec_name(specs: list[dict], spec_id: str | None) -> str | None:
@@ -739,14 +745,10 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
     """看板口径专用/公用池 GPU 卡数与台数唯一汇总（fleetview.view 与 fleetboot.preview 共用，#903/#1102）：
     - private / public 为运行中已占 GPU 卡数（排除已确认 platform_stopped 的旧登记，与 private_max / public_max 同口径）；
     - private_servers / public_servers 为对应台数，private_stopped / public_stopped 为排除的已停台数；
+    - active_job_ids 仅含实际计入卡数的作业，供抢卡预留去重。
     - by_id 给出每台服务器计入的卡数（platform_stopped 记 0），供 preview 换人/换节点扣减 old_gpus 保持加减守恒。"""
     from . import fleetops as FO
     priv_pools = list(cfg.get("private_pools") or [])
-    need_boots = (
-        servers is None or mine_rows is None
-        or any(_pos_gpus(x.get("gpus")) is None for x in (servers or []))
-        or any(_pos_gpus(x.get("gpus")) is None for x in (mine_rows or []))
-    )
     if servers is None or mine_rows is None:
         if hosts is None:
             hosts = (snapshot() or {}).get("hosts") or []
@@ -757,7 +759,7 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
     else:
         snap_by_id = {e["id"]: e for e in hosts or [] if isinstance(e, dict) and e.get("id")}
     if boots is None:
-        boots = load_json(F.state_file("boot.json"), {}) if need_boots else {}
+        boots = load_json(F.state_file("boot.json"), {})
     priv_gpus = pub_gpus = priv_n = pub_n = priv_stopped = pub_stopped = 0
     by_id: dict[str, int] = {}
     if servers is not None:
@@ -855,6 +857,8 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
         "public_max": cfg.get("public_max"),
         "private_pools": priv_pools,
         "by_id": by_id,
+        "active_job_ids": {jid for sid, n in by_id.items() if n > 0
+                           and (jid := P.job_id({"id": ((boots or {}).get(sid) or {}).get("job_id")}))},
     }
 
 

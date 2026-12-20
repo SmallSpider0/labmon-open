@@ -1496,7 +1496,7 @@ function grabWizardHtml() {
   const forceBox = isMig ? `<div class="rk-need" style="margin-top:10px">
     <div class="sm"><b>先开后停策略：</b>新机确认运行、SSH、登记与必需服务全部就绪后才会停止旧机。本策略保障资源连续，但不会无损迁移运行中的实验进程。</div>
     <label class="pop-ck" style="margin-top:6px"><input type="checkbox" id="gw-force" data-gw="force_ack"${W.force_ack ? " checked" : ""}> 允许强停这台机上正在跑的实验（已沟通 / 自用）</label>
-    <div class="sm mut" style="margin-top:4px">默认关闭：未勾选时仅在源机空闲、仅保活或已停机时切换；勾选授权仅绑定本任务及当前源作业生命周期（自动续挂的阶梯升级任务不继承强停授权）。</div>
+    <div class="sm mut" style="margin-top:4px">默认等源机空闲、仅保活或已停机再切换。看板续租或拉起同一源机时保留本任务授权。外部换作业会撤销强停授权，空闲即可迁移。源机身份变化时暂停核对。自动续挂不继承授权。</div>
   </div>` : "";
 
   const pvHtml = grabPreviewHtml(W);

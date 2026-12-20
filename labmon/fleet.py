@@ -652,10 +652,13 @@ def parse(raw: str) -> dict:
             else:
                 samples.setdefault(int(p[0]), []).append(util)
     smp["gpus"] = []
+    query_ok = sec.get("gpu_query") == ["0 0"] and "apps" in sec
     for l in sec.get("gpu", []):
         p = [x.strip() for x in l.split(",")]
         if len(p) == 6 and p[0].isdigit():
             ss = samples.get(int(p[0])) or []
+            if not (p[1] and p[3].isdigit() and p[4].isdigit() and (ss or p[5].isdigit())):
+                query_ok = False
             smp["gpus"].append({"i": int(p[0]), "uuid": p[1], "name": p[2], "used": _num(p[3], 0), "total": _num(p[4], 0),
                                 "util": round(sum(ss) / len(ss), 1) if ss else _num(p[5]), "samples": ss,
                                 "zero": int(p[0]) not in invalid_util and len(ss) >= 2 and all(x == 0 for x in ss)})
@@ -664,6 +667,9 @@ def parse(raw: str) -> dict:
         p = [x.strip() for x in l.split(",")]
         if len(p) >= 2 and p[0].isdigit():
             smp["apps"].append({"hpid": int(p[0]), "mb": _num(p[1], 0), "uuid": p[2] if len(p) > 2 else None})
+    # 空进程表与查询失败必须区分，抢卡停旧只接受本次两项查询均成功的样本。
+    smp["gpu_procs_ok"] = (query_ok and bool(smp["gpus"]) and len(smp["gpus"]) == len(sec["gpu"])
+                           and len(smp["apps"]) == len(sec["apps"]))
     smp["map"] = {}
     for l in sec.get("map", []):
         p = l.split(None, 2)
@@ -1053,7 +1059,7 @@ def analyze(smp: dict, cfg: dict) -> dict:
     share = shareable(vr, vt, ur, cr, smp["cpu_quota"], mr if ma is None else ma, m["limit"] if m else None, cfg)
     vscode = any(".vscode-server" in x["args"] for x in ps.values())
     terms = sum(1 for x in ps.values() if re.match(r"sshd: \S+@pts/", x["args"]))
-    return {"state": st, "work": work, "util": util, "util_real": ur, "vram": sum(g["used"] for g in smp["gpus"]), "vram_total": vt,
+    return {"state": st, "work": work, "gpu_procs_ok": smp.get("gpu_procs_ok", False), "util": util, "util_real": ur, "vram": sum(g["used"] for g in smp["gpus"]), "vram_total": vt,
             "vram_real": vr, "vram_ka": sum(w["mb"] for w in work if w["kind"] == "keepalive"), "cpu": smp["cpu"], "cpu_real": cr,
             "cpu_quota": smp["cpu_quota"], "nproc": smp["nproc"], "mem": m, "mem_real": mr, "mem_anon": ma, "share": bool(share),
             "gpus": [{**{k: g[k] for k in ("i", "uuid", "name", "used", "total", "util")},

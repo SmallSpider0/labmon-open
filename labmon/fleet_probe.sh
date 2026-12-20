@@ -38,12 +38,16 @@ echo "shm $(awk '$2 == "/dev/shm" {s = $1} END {print s}' /proc/mounts) $(df -Pk
 c0=$(cpuns); t0=$(date +%s%N)
 echo "@@ gpu"
 nvidia-smi --query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null
+GPU_RC=$?
 echo "@@ util"
 timeout 5 nvidia-smi --query-gpu=index,utilization.gpu --format=csv,noheader,nounits -lms 500 2>/dev/null
 c1=$(cpuns); t1=$(date +%s%N)
 echo "@@ cpu"
 echo "$c0 $t0 $c1 $t1"
 APPS=$(nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid --format=csv,noheader,nounits 2>/dev/null)
+APPS_RC=$?
+echo "@@ gpu_query"
+echo "$GPU_RC $APPS_RC"
 echo "@@ apps"
 echo "$APPS"
 # nvidia-smi 给的是宿主机 PID：经 /proc/<pid>/sched 第一行对回容器里的 PID，顺带记工作目录
