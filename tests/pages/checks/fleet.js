@@ -250,15 +250,20 @@ module.exports = function register(ctx) {
     ok(!ovHtml.includes("var(--border)"), "overview.html 不应引入未定义的 var(--border)");
     const dh = page(C, "#/disk");
     clean(dh, "#912 共享盘页");
-    // 按人表格：公共行带「公共资源」徽章、var(--pub) 标识色与包含的一级目录副文案
+    // 联动树表与宽表：公共行使用 var(--pub) 标识色，树表不重复贴「公共资源」徽章，宽表保留徽章与一级目录副文案
     has(dh, 'background:var(--pub)', "共享盘页应为公共行与 diskBar 使用 var(--pub)");
-    has(dh, 'class="badge b-pub nw"', "公共行应带轻量 .b-pub 徽章");
-    has(dh, ">公共资源</span>", "公共行徽章文案应为公共资源");
-    has(dh, 'class="sm mut dk-pub-dirs"', "公共行应展示包含的一级目录副文案");
-    has(dh, ".vscode-server/、datasets/、envs/、labmon/", "副文案应展示公共包含的一级目录");
-    has(tips(dh), "公共归属与系统目录：.vscode-server/、datasets/、envs/、labmon/、weights/", "悬停提示应展示公共目录明细");
+    ok(!dh.includes('>公共资源</b><span class="badge b-pub'), "树表「公共资源」行不应紧挨着重复贴「公共资源」徽章");
+    run(C, 'STG_TM_VIEW = "table";');
+    const dhTbl = page(C, "#/disk");
+    clean(dhTbl, "#912 共享盘宽表");
+    has(dhTbl, 'class="badge b-pub nw"', "宽表公共行应带轻量 .b-pub 徽章");
+    has(dhTbl, ">公共资源</span>", "宽表公共行徽章文案应为公共资源");
+    has(dhTbl, 'class="sm mut dk-pub-dirs"', "宽表公共行应展示包含的一级目录副文案");
+    has(dhTbl, ".vscode-server/、datasets/、envs/、labmon/", "副文案应展示公共包含的一级目录");
+    has(tips(dhTbl), "公共归属与系统目录：.vscode-server/、datasets/、envs/、labmon/、weights/", "悬停提示应展示公共目录明细");
     // 未认领目录仍显示灰色圆点与「目录」字样
-    ok(/background:var\(--muted\)[\s\S]*?<b>stray_dir<\/b>\s*<span class="sm mut nw"[^>]*>目录<\/span>/.test(dh), "未认领目录应保持灰色与目录标记");
+    ok(/background:var\(--muted\)[\s\S]*?<b>stray_dir<\/b>\s*<span class="sm mut nw"[^>]*>目录<\/span>/.test(dhTbl), "未认领目录应保持灰色与目录标记");
+    run(C, 'STG_TM_VIEW = "split";');
     // diskBar 中公共色块与下方图例一致使用 var(--pub)
     const barHtml = run(C, "diskBar(D.disk)");
     ok(/style="[^"]*background:var\(--pub\)[^"]*"[^>]*>公共</.test(barHtml) || /background:var\(--pub\)[\s\S]*?公共/.test(barHtml), "diskBar 色块应包含公共与 var(--pub)");
@@ -357,10 +362,10 @@ module.exports = function register(ctx) {
     has(dh, 'background:var(--pub)', "进度条与图例应使用 var(--pub)");
     has(dh, "公共资源 80.0 GiB", "图例应展示公共资源体积");
     has(dh, "其他已用 300 GiB", "匿名其他已用应扣减本人与公共（500 - 120 - 80 = 300）");
-    has(dh, 'data-stg-pub="1"', "应渲染独立公共资源板块");
+    has(dh, 'data-stg-pub="1"', "应渲染独立公共资源分区画廊");
     ok(!dh.includes('data-fold="diskPublic"'), "不应再渲染旧版折叠公共资源卡");
-    has(dh, 'class="badge b-pub tag-sm">数据集</span>', "应带公共资源分类徽章");
-    has(dh, "datasets/coco", "公共资源列表应包含数据集");
+    has(dh, 'data-stg-pub-sec="datasets"', "应渲染数据集独立分区");
+    has(dh, "datasets/coco", "公共资源画廊应包含数据集");
     ok(!dh.includes('data-fold="diskMisc"') && !dh.includes("<code>labmon</code>"), "普通用户不应接收或展示系统杂项节点");
     ok(!/data-dkown|id="dklim"|data-fop=|data-stg-clean=|复制引用/.test(dh), "普通用户公共资源区块严禁出现管理写入口或复制引用按钮");
     // 仅公共无本人目录时，绝不把 owners[0] 误当本人
@@ -591,8 +596,10 @@ module.exports = function register(ctx) {
     has(narrow, ".dku:not(.lwt):not(.wdt):not(.storage-bktbl) tr:not(:first-child) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "窄屏 3 列带标签网格行");
     has(narrow, ".dku.storage-bktbl tr:not(:first-child) { display: grid; grid-template-columns: minmax(0, 1fr) auto;", "Drive 分布表窄屏专用 2 列网格");
     has(narrow, ".dkp tr.link { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));", "按人表窄屏 3 列带标签网格行");
+    run(O, 'STG_TM_VIEW = "table";');
     const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
-    ok(hd.length > 20, "按人表没有 dkp");
+    run(O, 'STG_TM_VIEW = "split";');
+    ok(hd.length > 20, "宽表视图按人表没有 dkp");
     for (const c of ["近 30 天", "文件数", "最近修改"]) has(hd, `hide-sm">${c}</th>`, "窄屏收起 " + c);
     has(hd, 'hide-sm" aria-sort=', "7 天列应在窄屏收起并支持排序");
     has(hd, 'data-dksort="b"', "占用列应支持表头排序");
@@ -623,7 +630,12 @@ module.exports = function register(ctx) {
     has(h.why, "约 3 天占满剩余"); has(h.why, "照近 24 小时的速度");
     ok(run(O, `diskHeat({d24: ${2 * G}, d7: 0}, false, {df: {free: ${4 * G}}})?.lv`) === "hi", "显式传入域对象 K 时按该域剩余容量计算");
     ok(run(O, `diskHeat({d24: ${2 * G}, d7: 0}, false, {df: {free: ${900 * G}}})`) === null, "显式传入大余量域 K 时不误报");
+    const dSplit = page(O, "#/disk");
+    has(dSplit, "heat-hi", "默认联动树表 OWNER 暴涨行应标高");
+    has(dSplit, "⇈暴涨</span>", "默认联动树表带暴涨文字与箭头");
+    run(O, 'STG_TM_VIEW = "table";');
     const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
+    run(O, 'STG_TM_VIEW = "split";');
     const own = hd.slice(hd.indexOf('data-drw="#/disk-drw/%40shared/OWNER"') - 110); ok(own.slice(0, 110).includes("heat-hi"), "OWNER 有暴涨告警：行标高");
     has(own, '⇈暴涨</span>', "带文字与箭头"); has(own, '<span class="heat-n hi">+6.5</span>', "24 小时数字同色加粗");
     ok(!hd.includes("color:var(--bad)\">+"), "增量不再用告警红");

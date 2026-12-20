@@ -30,11 +30,15 @@ const G = b => b == null ? "—" : b >= GIB ? g1(b / GIB) + " GiB" : Math.round(
 // HTTP 轻量化视图下（D.disk.detail_omitted: true，#528）owners[].units 与 30 天 hist 经 api/disk/detail.json 按需拉取并按 D.generated 缓存刷新
 let DISK_DET = {d: null, gen: null, busy: false, err: null, errGen: null, req: 0, domain: ""};
 let STG_DOMAIN = "";
-let STG_CAT = "all";
+let STG_PUB_FILTER = "all";
 let STG_PUB_Q = "";
+let STG_PUB_EXP = {datasets: false, weights: false, envs: false};
+let STG_TM_DEPTH = 2;
 let STG_TM_MODE = "owner";
-let STG_TM_VIEW = "map";
-let STG_TM_PATH = [];
+let STG_TM_VIEW = "split";
+let STG_TM_ZOOM = [];
+let STG_TM_SEL = "";
+let STG_TM_OPEN = new Set();
 let STG_TM_HI = "";
 let STG_TREE = {key: "", gen: null, data: null, busy: false, err: null, errGen: null, req: 0};
 let STG_PUB = {key: "", gen: null, data: null, busy: false, err: null, errGen: null, req: 0};
@@ -43,7 +47,9 @@ let STG_CLEAN_DRAFT = null;
 let STG_PUB_CACHE = new Map();
 let STG_TREE_CACHE = new Map();
 let STG_DET_CACHE = new Map();
-const STG_PUB_CAT_LABELS = {all: "全部", datasets: "数据集", weights: "模型权重", envs: "公共环境"};
+const STG_PUB_CAT_LABELS = {datasets: "数据集", weights: "模型权重", envs: "公共环境"};
+const STG_PUB_DEFAULT_LIMIT = 8;
+const STG_TREE_CHILD_LIMIT = 20;
 const STG_CLEAN_DAYS = [7, 14, 21, 30];
 const STG_COVERAGE_NOTE = "仅统计近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。冷数据仅表示 90 天未改。";
 const STG_COOP_NOTE = "协作读写、直接新建不覆写";
@@ -116,21 +122,24 @@ function diskDomainSwitcherHtml(K = D.disk) {
 function diskSelectDomain(nextId) {
   if (!nextId || nextId === STG_DOMAIN) return;
   STG_DOMAIN = String(nextId);
-  STG_TM_PATH = [];
+  STG_TM_ZOOM = [];
+  STG_TM_SEL = "";
+  STG_TM_OPEN = new Set();
   STG_TM_HI = "";
-  STG_CAT = "all";
+  STG_PUB_FILTER = "all";
   STG_PUB_Q = "";
+  STG_PUB_EXP = {datasets: false, weights: false, envs: false};
   STG_CLEAN_DRAFT = null;
   const cachedDet = STG_DET_CACHE.get(STG_DOMAIN);
   if (cachedDet) DISK_DET = {...cachedDet};
   else DISK_DET = {d: null, gen: null, busy: false, err: null, errGen: null, req: DISK_DET.req, domain: STG_DOMAIN};
-  const cachedTree = STG_TREE_CACHE.get(`${STG_DOMAIN}:`);
+  const cachedTree = diskTreeCacheGet(STG_DOMAIN, "", STG_TM_DEPTH);
   STG_TREE = cachedTree ? {...cachedTree} : {key: "", gen: null, data: null, busy: false, err: null, errGen: null, req: STG_TREE.req};
   const cachedPub = STG_PUB_CACHE.get(STG_DOMAIN);
   STG_PUB = cachedPub ? {...cachedPub} : {key: "", gen: null, data: null, busy: false, err: null, errGen: null, req: STG_PUB.req};
   if (LIVE) {
     ensureDiskDetail(STG_DOMAIN);
-    ensureDiskTree(STG_DOMAIN, "");
+    ensureDiskTree(STG_DOMAIN, "", STG_TM_DEPTH);
     ensureDiskPublic(STG_DOMAIN);
   }
 }
@@ -236,31 +245,61 @@ function diskMergeByKey(prev, next, keyFn) {
   }
   return out;
 }
-function ensureDiskTree(domId = "", nodeId = "") {
+function diskTreeDepthNorm(depth) {
+  const n = Number(depth);
+  return n === 1 || n === 3 ? n : 2;
+}
+function diskTreeCacheKey(domId, nodeId = "", depth = STG_TM_DEPTH) {
+  return `${domId}:${nodeId || ""}:d${diskTreeDepthNorm(depth)}`;
+}
+function diskTreeCacheGet(domId, nodeId = "", minDepth = 1) {
+  const want = diskTreeDepthNorm(minDepth);
+  const exact = STG_TREE_CACHE.get(diskTreeCacheKey(domId, nodeId, want));
+  if (exact?.data) return exact;
+  for (let d = 3; d >= want; d--) {
+    const rec = STG_TREE_CACHE.get(diskTreeCacheKey(domId, nodeId, d));
+    if (rec?.data) return rec;
+  }
+  return exact || STG_TREE_CACHE.get(`${domId}:${nodeId || ""}`) || null;
+}
+function ensureDiskTree(domId = "", nodeId = "", depth = STG_TM_DEPTH) {
   if (!LIVE || !D.disk) return;
   const dom = domId || diskActiveDomainId(D.disk);
-  const cKey = `${dom}:${nodeId || ""}`;
+  const effDepth = diskTreeDepthNorm(depth);
+  const cKey = diskTreeCacheKey(dom, nodeId, effDepth);
   const gen = D.generated;
+  for (let d = 3; d >= effDepth; d--) {
+    const sup = STG_TREE_CACHE.get(diskTreeCacheKey(dom, nodeId, d));
+    if (sup && (sup.busy || (sup.data && sup.gen === gen))) return;
+  }
   const cur = STG_TREE_CACHE.get(cKey);
   if (cur && (cur.busy || cur.gen === gen || (cur.err && cur.errGen === gen))) return;
-  setTimeout(() => loadDiskTree(dom, nodeId));
+  setTimeout(() => loadDiskTree(dom, nodeId, {depth: effDepth}));
 }
-async function loadDiskTree(domId, nodeId = "", {append = false, force = false} = {}) {
+async function loadDiskTree(domId, nodeId = "", {depth = STG_TM_DEPTH, append = false, force = false} = {}) {
   if (!LIVE || !D.disk) return;
   const gen = D.generated;
-  const cKey = `${domId}:${nodeId || ""}`;
-  const prevRec = STG_TREE_CACHE.get(cKey) || {key: cKey, gen: null, data: null, busy: false, err: null, errGen: null, req: 0};
+  const effDepth = diskTreeDepthNorm(depth);
+  const cKey = diskTreeCacheKey(domId, nodeId, effDepth);
+  const prevRec = STG_TREE_CACHE.get(cKey) || {key: cKey, gen: null, data: null, busy: false, err: null, errGen: null, req: 0, depth: effDepth};
   if (prevRec.busy) return;
   if (!append && !force && (prevRec.gen === gen || (prevRec.err && prevRec.errGen === gen))) return;
   const offset = append && Array.isArray(prevRec.data?.children) ? prevRec.data.children.length : 0;
   const seq = ++STG_TREE.req;
-  const rec = {key: cKey, gen: prevRec.gen, data: prevRec.data, busy: true, err: null, errGen: null, req: seq};
+  const rec = {key: cKey, gen: prevRec.gen, data: prevRec.data, busy: true, err: null, errGen: null, req: seq, depth: effDepth};
   STG_TREE_CACHE.set(cKey, rec);
   const eKey = `disk:tree:${cKey}`;
   if (!rec.data || force) etagClear(eKey);
   let changed = false;
   try {
-    const qs = new URLSearchParams({domain: domId, limit: String(STG_PAGE_LIMIT), offset: String(offset), sort: "size"});
+    const qs = new URLSearchParams({
+      domain: domId,
+      limit: String(STG_PAGE_LIMIT),
+      offset: String(offset),
+      sort: "size",
+      depth: String(effDepth),
+    });
+    if (effDepth > 1) qs.set("child_limit", String(STG_TREE_CHILD_LIMIT));
     if (nodeId) qs.set("node_id", nodeId);
     let body = null;
     let notMod = false;
@@ -277,12 +316,14 @@ async function loadDiskTree(domId, nodeId = "", {append = false, force = false} 
     if (notMod) {
       rec.gen = gen; rec.err = null; rec.errGen = null;
     } else if (body && Array.isArray(body.children)) {
+      const nextDesc = body.descendants && typeof body.descendants === "object" ? body.descendants : {};
       if (append && rec.data && Array.isArray(rec.data.children)) {
         const merged = diskMergeByKey(rec.data.children, body.children, x => x?.node_id);
         rec.data = {
           ...body,
           node: body.node || rec.data.node,
           children: merged,
+          descendants: {...(rec.data.descendants || {}), ...nextDesc},
           total: body.total != null ? Number(body.total) : (rec.data.total ?? merged.length),
           offset: body.offset != null ? Number(body.offset) : offset,
           remaining_count: body.remaining_count != null ? Math.max(0, Number(body.remaining_count)) : Math.max(0, (body.total ?? merged.length) - merged.length),
@@ -290,6 +331,7 @@ async function loadDiskTree(domId, nodeId = "", {append = false, force = false} 
       } else {
         rec.data = {
           ...body,
+          descendants: nextDesc,
           total: body.total != null ? Number(body.total) : body.children.length,
           offset: body.offset != null ? Number(body.offset) : 0,
           remaining_count: body.remaining_count != null ? Math.max(0, Number(body.remaining_count)) : 0,
@@ -547,12 +589,28 @@ function storageBar(segs, opts = {}) {
 }
 
 // 统一存储总览展示组件（#690 U3b / Q17，实验室共享盘 diskTab 与 Colab Google Drive colabDriveSec 共用唯一实现）
+// strip=true 为存储页 v2 顶部紧凑容量带形态（一行指标 + 进度条 + 可选告警/扫描提示）
 function storageOverviewCard({
   title, sub = "", badges = "", help = "", extra = "",
   kpis = [], barHtml = "", banners = [], trendHtml = "",
   breakdownTitle = "", breakdownCols = [], breakdownRows = [],
   footHtml = "", emptyHtml = "", card = true, cls = "",
+  strip = false, stripMainHtml = "", stripStatsHtml = "",
 } = {}) {
+  if (strip) {
+    const bannerHtml = (banners || []).filter(Boolean).map(b => {
+      if (b.kind === "alerts") return `<div class="stg-ov-alerts sm">${b.html}</div>`;
+      if (b.kind === "note") return `<div class="sm mut stg-ov-scan">${b.html}</div>`;
+      return `<div class="storage-banner sb-${esc(b.kind || "info")} sm">${b.html}</div>`;
+    }).join("");
+    return `<section class="card stg-ov-strip${cls ? " " + cls : ""}" data-storage-card="card">
+      <div class="stg-ov-top">
+        <div class="stg-ov-main">${title ? `<b class="stg-ov-ttl">${esc(title)}</b>` : ""}${stripMainHtml}</div>
+        <div class="stg-ov-stats sm num">${stripStatsHtml}${help}</div>
+      </div>
+      ${barHtml}${bannerHtml}${footHtml ? `<div class="sm mut stg-ov-scan">${footHtml}</div>` : ""}
+    </section>`;
+  }
   const kpiHtml = kpis.length ? `<div class="kpis">${kpis.map(x => {
     const sty = x.bad ? "color:var(--bad)" : x.warn ? "color:var(--warn)" : "";
     return `<div class="kpi"><div class="k">${x.k}</div><div class="v"${sty ? ` style="${sty}"` : ""}>${x.v}</div><div class="s">${x.sub || ""}</div></div>`;
@@ -579,38 +637,69 @@ function storageOverviewCard({
   </section>`;
 }
 
-function diskBar(K) {
+function diskBar(K, opts = {}) {
   const T = K.df.total, os = K.owners.filter(o => o.b > 0), main = os.slice(0, 7), rest = os.slice(7), rb = rest.reduce((a, o) => a + o.b, 0);
-  const segs = main.map(o => seg(100 * o.b / T, DKC(o.name), `${o.name}：${GB(o.b)} GiB（${(o.dirs || []).map(diskDirName).join("、")}）`, o.name));
-  if (rb) segs.push(seg(100 * rb / T, "var(--muted)", `其他 ${rest.length} 个：${GB(rb)} GiB\n` + rest.map(o => `${o.name} ${GB(o.b)}`).join("\n"), "其他"));
+  const segs = main.map(o => seg(100 * o.b / T, DKC(o.name), `${o.name}：${GB(o.b)} GiB（${(o.dirs || []).map(diskDirName).join("、")}）`, opts.compact ? "" : o.name));
+  if (rb) segs.push(seg(100 * rb / T, "var(--muted)", `其他 ${rest.length} 个：${GB(rb)} GiB\n` + rest.map(o => `${o.name} ${GB(o.b)}`).join("\n"), opts.compact ? "" : "其他"));
   if (K.unscanned > GIB) segs.push(seg(100 * K.unscanned / T, "var(--muted)", `未统计 ${GB(K.unscanned)} GiB：df 已用 − 已统计的各目录${K.pending ? `（还有 ${K.pending} 个目录没扫）` : "（统计以后的变化）"}`, "", "hatch"));
-  const legend = [...main.map(o => [DKC(o.name), `${o.name} ${GB(o.b)}`, ""]), ...(rb ? [["var(--muted)", `其他 ${GB(rb)}`, ""]] : []),
-    ...(K.unscanned > GIB ? [["var(--muted)", `未统计 ${GB(K.unscanned)}`, "hatch"]] : []), ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""]];
-  return storageBar(segs, {warnPct: 100 - 100 * K.warn_gb * GIB / T, warnTip: `剩余低于 ${K.warn_gb} GiB 告警`, legend});
+  const legend = opts.legend === false ? [] : [
+    ...main.map(o => [DKC(o.name), `${o.name} ${GB(o.b)}`, ""]),
+    ...(rb ? [["var(--muted)", `其他 ${GB(rb)}`, ""]] : []),
+    ...(K.unscanned > GIB ? [["var(--muted)", `未统计 ${GB(K.unscanned)}`, "hatch"]] : []),
+    ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""],
+  ];
+  return storageBar(segs, {
+    cls: opts.cls || (opts.compact ? "bar stg-ov-bar" : "bar big"),
+    warnPct: 100 - 100 * K.warn_gb * GIB / T,
+    warnTip: `剩余低于 ${K.warn_gb} GiB 告警`,
+    legend,
+  });
 }
-function diskBarSelf(K, me, pub = undefined) {
+function diskBarSelf(K, me, pub = undefined, opts = {}) {
   if (pub === undefined) pub = diskSelfOwners(K).pub;
   const T = K.df.total, myB = me?.b || 0, pubB = pub?.b || 0, other = Math.max(0, K.df.used - myB - pubB);
   const segs = [];
-  if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(diskDirName).join("、")}）`, me.name));
-  if (pubB > 0) segs.push(seg(100 * pubB / T, "var(--pub)", `公共资源：${GB(pubB)} GiB（${(pub.dirs || []).map(diskDirName).join("、")}）`, "公共资源"));
+  if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(diskDirName).join("、")}）`, opts.compact ? "" : me.name));
+  if (pubB > 0) segs.push(seg(100 * pubB / T, "var(--pub)", `公共资源：${GB(pubB)} GiB（${(pub.dirs || []).map(diskDirName).join("、")}）`, opts.compact ? "" : "公共资源"));
   if (other > 0) {
     const deduct = myB > 0 && pubB > 0 ? "本人与公共资源" : pubB > 0 ? "公共资源" : "本人已统计目录";
-    segs.push(seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − ${deduct}）`, "其他已用", "hatch"));
+    segs.push(seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − ${deduct}）`, opts.compact ? "" : "其他已用", "hatch"));
   }
-  const legend = [
+  const legend = opts.legend === false ? [] : [
     ...(myB > 0 ? [[DKC(me.name), `${me.name} ${GB(myB)} GiB`, ""]] : []),
     ...(pubB > 0 ? [["var(--pub)", `公共资源 ${GB(pubB)} GiB`, ""]] : []),
     ...(other > 0 ? [["var(--muted)", `其他已用 ${GB(other)} GiB`, "hatch"]] : []),
     ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""],
   ];
-  return storageBar(segs, {warnPct: 100 - 100 * K.warn_gb * GIB / T, warnTip: `剩余低于 ${K.warn_gb} GiB 告警`, legend});
+  return storageBar(segs, {
+    cls: opts.cls || (opts.compact ? "bar stg-ov-bar" : "bar big"),
+    warnPct: 100 - 100 * K.warn_gb * GIB / T,
+    warnTip: `剩余低于 ${K.warn_gb} GiB 告警`,
+    legend,
+  });
 }
 function diskPubCategoryLabel(cat) {
   return STG_PUB_CAT_LABELS[cat] || cat || "其他";
 }
 function diskCanCleanup() {
   return !!(LIVE && ME?.admin && (!Array.isArray(ME.scopes) || ME.scopes.includes("admin")));
+}
+function diskCategoryCountsOf(rs, rawCounts) {
+  const out = {datasets: 0, weights: 0, envs: 0};
+  if (rawCounts && typeof rawCounts === "object") {
+    let valid = false;
+    for (const k of ["datasets", "weights", "envs"]) {
+      if (rawCounts[k] != null && Number.isFinite(Number(rawCounts[k]))) {
+        out[k] = Math.max(0, Number(rawCounts[k]));
+        valid = true;
+      }
+    }
+    if (valid) return out;
+  }
+  for (const r of rs || []) {
+    if (r?.category in out) out[r.category]++;
+  }
+  return out;
 }
 function diskPublicModel(K, domId = diskActiveDomainId(K)) {
   if (LIVE) ensureDiskPublic(domId);
@@ -622,6 +711,7 @@ function diskPublicModel(K, domId = diskActiveDomainId(K)) {
     return {
       resources: rs,
       total,
+      categoryCounts: diskCategoryCountsOf(rs, liveRec.data.category_counts),
       remaining,
       partial: !!liveRec.data.partial,
       policy: liveRec.data.policy || STG_COOP_NOTE,
@@ -637,6 +727,7 @@ function diskPublicModel(K, domId = diskActiveDomainId(K)) {
     return {
       resources: rs,
       total: rs.length,
+      categoryCounts: diskCategoryCountsOf(rs, K.category_counts),
       remaining: 0,
       partial: !!K.partial,
       policy: STG_COOP_NOTE,
@@ -649,6 +740,7 @@ function diskPublicModel(K, domId = diskActiveDomainId(K)) {
   return {
     resources: [],
     total: null,
+    categoryCounts: {datasets: 0, weights: 0, envs: 0},
     remaining: 0,
     partial: false,
     policy: STG_COOP_NOTE,
@@ -658,42 +750,46 @@ function diskPublicModel(K, domId = diskActiveDomainId(K)) {
     live: false,
   };
 }
-function diskRefSummaryHtml(r) {
-  const act = Number(r?.active_refs) || 0;
-  const rec = Number(r?.recent_refs) || 0;
-  const last = r?.last_ref_at ? ago(r.last_ref_at) : "";
-  const projs = Array.isArray(r?.ref_projects) ? r.ref_projects : [];
-  const users = Array.isArray(r?.ref_users) ? r.ref_users : [];
-  const note = r?.coverage_note || STG_COVERAGE_NOTE;
-  if (!rec && !act) {
-    return `<span class="sm mut" ${tip(note)}>暂无显式引用</span>`;
-  }
-  const lines = [
-    `活跃引用 ${act} · 近 90 天显式引用 ${rec}`,
-    projs.length ? `项目：${projs.slice(0, 6).join("、")}${projs.length > 6 ? ` 等 ${projs.length} 个` : ""}` : "",
-    users.length ? `相关人员：${users.slice(0, 6).join("、")}${users.length > 6 ? ` 等 ${users.length} 人` : ""}` : "",
-    last ? `最近引用：${last}` : "",
-    note,
-  ].filter(Boolean).join("\n");
-  const mainTxt = act > 0 ? `活跃 ${act} · 90天 ${rec}` : `90天 ${rec}`;
-  const sub = last ? `<div class="sm mut">${esc(last)}</div>` : "";
-  return `<span class="sm num" ${tip(lines)}>${act > 0 ? `<span class="badge b-ok tag-sm">${esc(mainTxt)}</span>` : esc(mainTxt)}</span>${sub}`;
+function diskCleanupRemDays(cl) {
+  if (!cl) return 0;
+  return cl.remaining_days != null
+    ? Number(cl.remaining_days)
+    : Math.max(0, Math.ceil(((cl.retain_until || 0) - (D.generated || Date.now() / 1000)) / 86400));
 }
-function diskCleanupBadgeHtml(r) {
-  const cl = r?.cleanup;
+function diskCleanupDetailTip(cl) {
   if (!cl) return "";
-  const rem = cl.remaining_days != null ? cl.remaining_days : Math.max(0, Math.ceil(((cl.retain_until || 0) - (D.generated || Date.now() / 1000)) / 86400));
-  const detail = [
+  return [
     cl.reason ? `原因：${cl.reason}` : "",
     cl.replacement ? `替代：${cl.replacement}` : "",
     cl.marked_by ? `标记人：${cl.marked_by}` : "",
     cl.retain_until ? `缓冲至 ${tsMD(cl.retain_until)}` : "",
     "到期仅保留提醒，资源仍可读，不自动删除文件。",
   ].filter(Boolean).join("\n");
-  const label = rem > 0 ? `待清理 · 剩 ${rem} 天` : "待清理 · 已到期";
-  return ` <span class="badge ${rem > 0 ? "b-warn" : "b-bad"} nw" ${tip(detail)}>${esc(label)}</span>`;
 }
-function diskCleanupPop(r, domId, allRels) {
+function diskPubRefPart(r, note) {
+  const act = Number(r?.active_refs) || 0;
+  const rec = Number(r?.recent_refs) || 0;
+  const last = r?.last_ref_at ? ago(r.last_ref_at) : "";
+  const projs = Array.isArray(r?.ref_projects) ? r.ref_projects : [];
+  const users = Array.isArray(r?.ref_users) ? r.ref_users : [];
+  const cov = r?.coverage_note || note || STG_COVERAGE_NOTE;
+  if (!act && !rec) {
+    return `<span class="mut" ${tip(cov)}>90天无引用</span>`;
+  }
+  const lines = [
+    `活跃引用 ${act} · 近 90 天显式引用 ${rec}`,
+    projs.length ? `项目：${projs.slice(0, 6).join("、")}${projs.length > 6 ? ` 等 ${projs.length} 个` : ""}` : "",
+    users.length ? `相关人员：${users.slice(0, 6).join("、")}${users.length > 6 ? ` 等 ${users.length} 人` : ""}` : "",
+    last ? `最近引用：${last}` : "",
+    cov,
+  ].filter(Boolean).join("\n");
+  if (act > 0) {
+    const txt = rec > act ? `活跃 ${act} · 90天 ${rec}` : `活跃 ${act}`;
+    return `<span class="stg-ref-act num" ${tip(lines)}><i class="cdot"></i>${esc(txt)}</span>`;
+  }
+  return `<span class="num" ${tip(lines)}>90天 ${rec}</span>`;
+}
+function diskCleanupPop(r, domId, allRels, opts = {}) {
   if (!diskCanCleanup()) return "";
   const rel = String(r?.relative_path || "");
   if (!rel) return "";
@@ -701,15 +797,19 @@ function diskCleanupPop(r, domId, allRels) {
   const key = `${domId}:${rel}`;
   const dr = STG_CLEAN_DRAFT && STG_CLEAN_DRAFT.key === key ? STG_CLEAN_DRAFT : null;
   const open = !!dr;
-  const btn = `<button type="button" class="btn mini-btn${marked ? "" : " warn-ghost"}" data-stg-clean="open" data-dom="${esc(domId)}" data-rel="${esc(rel)}" data-marked="${marked ? "1" : "0"}" aria-haspopup="dialog" aria-expanded="${open}">${marked ? "撤销待清理" : "标记待清理"}</button>`;
-  if (!open) return `<div class="popw pop-l" data-stg-clean-wrap="1">${btn}</div>`;
+  const compact = !!opts.compact;
+  const actLabel = marked ? "撤销待清理" : "标记待清理";
+  const btn = compact
+    ? `<button type="button" class="stg-act-btn${marked ? " is-marked" : ""}${open ? " is-open" : ""}" data-stg-clean="open" data-dom="${esc(domId)}" data-rel="${esc(rel)}" data-marked="${marked ? "1" : "0"}" aria-label="${esc(actLabel)}" aria-haspopup="dialog" aria-expanded="${open}" ${tip(actLabel)}>⋯</button>`
+    : `<button type="button" class="btn mini-btn${marked ? "" : " warn-ghost"}" data-stg-clean="open" data-dom="${esc(domId)}" data-rel="${esc(rel)}" data-marked="${marked ? "1" : "0"}" aria-haspopup="dialog" aria-expanded="${open}">${esc(actLabel)}</button>`;
+  if (!open) return `<div class="popw pop-l${compact ? " stg-act-popw" : ""}" data-stg-clean-wrap="1">${btn}</div>`;
   const closeBtn = `<button type="button" class="btn" data-stg-clean="close" ${dr.busy ? "disabled" : ""}>取消</button>`;
   if (marked) {
     const body = `<b>撤销待清理标记？</b>
       <div class="rn-note">将移除 <code>${esc(rel)}</code> 的缓冲期提醒标记（原原因：${esc(r.cleanup.reason || "—")}），文件不受影响。</div>
       ${dr.err ? `<div class="rn-err">${esc(dr.err)}</div>` : ""}`;
     const go = `<button type="button" class="btn pri" data-stg-clean="cancel" data-dom="${esc(domId)}" data-rel="${esc(rel)}" ${dr.busy ? "disabled" : ""}>${dr.busy ? "处理中…" : "确认撤销"}</button>`;
-    return `<div class="popw pop-l" data-stg-clean-wrap="1">${btn}<div class="pop" role="dialog" data-stg-clean-pop="1">${body}<div class="rn">${go}${closeBtn}</div></div></div>`;
+    return `<div class="popw pop-l${compact ? " stg-act-popw is-open" : ""}" data-stg-clean-wrap="1">${btn}<div class="pop" role="dialog" data-stg-clean-pop="1">${body}<div class="rn">${go}${closeBtn}</div></div></div>`;
   }
   const curDays = STG_CLEAN_DAYS.includes(Number(dr.days)) ? Number(dr.days) : 14;
   const daySeg = `<div class="seg form-seg" role="radiogroup" aria-label="缓冲天数">${STG_CLEAN_DAYS.map(dy => {
@@ -735,7 +835,7 @@ function diskCleanupPop(r, domId, allRels) {
     <div class="rn-note">到期仅保留提醒，资源仍可读，看板不自动删除任何文件。</div>
     ${dr.err ? `<div class="rn-err">${esc(dr.err)}</div>` : ""}`;
   const go = `<button type="button" class="btn pri" data-stg-clean="mark" data-dom="${esc(domId)}" data-rel="${esc(rel)}" ${dr.busy ? "disabled" : ""}>${dr.busy ? "提交中…" : "确认标记"}</button>`;
-  return `<div class="popw pop-l" data-stg-clean-wrap="1">${btn}<div class="pop" role="dialog" data-stg-clean-pop="1">${body}<div class="rn">${go}${closeBtn}</div></div></div>`;
+  return `<div class="popw pop-l${compact ? " stg-act-popw is-open" : ""}" data-stg-clean-wrap="1">${btn}<div class="pop" role="dialog" data-stg-clean-pop="1">${body}<div class="rn">${go}${closeBtn}</div></div></div>`;
 }
 async function diskCleanupAct(act, d = {}) {
   if (!diskCanCleanup()) return;
@@ -816,105 +916,171 @@ async function diskCleanupAct(act, d = {}) {
     }
   }
 }
+function diskPubIconSvg(cat) {
+  if (cat === "datasets") {
+    return `<svg class="stg-cat-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M2 6.5h12M6.5 6.5v7"/></svg>`;
+  }
+  if (cat === "weights") {
+    return `<svg class="stg-cat-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2L14 5.5 8 9 2 5.5 8 2z"/><path d="M2 8.8L8 12.2 14 8.8"/><path d="M2 11.8L8 15 14 11.8"/></svg>`;
+  }
+  return `<svg class="stg-cat-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M5 6.5l2 1.5-2 1.5M8.5 9.5H11"/></svg>`;
+}
+function diskPubSortItems(items) {
+  return (items || []).slice().sort((a, b) => {
+    const cl = (b?.cleanup ? 1 : 0) - (a?.cleanup ? 1 : 0);
+    if (cl) return cl;
+    return (b?.b || 0) - (a?.b || 0) || String(a?.relative_path || a?.name || "").localeCompare(String(b?.relative_path || b?.name || ""));
+  });
+}
+function diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, covNote) {
+  const relTxt = r.relative_path || r.name || "";
+  const nm = r.name || relTxt;
+  const szTxt = r.b == null ? "待扫描" : driveFmtBytes(r.b);
+  const coldRatio = r.b > 0 && r.cold != null ? Math.round(100 * r.cold / r.b) : null;
+  const modPart = coldRatio != null && coldRatio >= 80
+    ? `<span class="mut" ${tip("90 天未改仅说明内容长期稳定，不代表未被读取")}>90天未改</span>`
+    : (r.m ? `<span class="mut">${esc(ago(r.m))}改</span>` : "");
+  const refPart = diskPubRefPart(r, covNote);
+  const metaParts = [refPart, modPart].filter(Boolean).join(`<span class="stg-sep" aria-hidden="true">·</span>`);
+  const cl = r.cleanup;
+  const rem = cl ? diskCleanupRemDays(cl) : 0;
+  const isExpired = !!(cl && rem <= 0);
+  const clLine = cl
+    ? `<div class="stg-tile-cl${isExpired ? " is-exp" : ""}" ${tip(diskCleanupDetailTip(cl))}>${esc(isExpired ? "待清理 · 已到期" : `待清理 · 剩 ${rem} 天`)}${cl.reason ? ` · ${esc(cl.reason)}` : ""}${cl.replacement ? ` → <code>${esc(cl.replacement)}</code>` : ""}</div>`
+    : "";
+  const pct = maxB > 0 && r.b > 0 ? Math.max(2, Math.min(100, (100 * r.b) / maxB)) : 0;
+  const nameTip = relTxt && relTxt !== nm ? `${nm}\n${relTxt}` : nm;
+  const popOpen = !!(STG_CLEAN_DRAFT && STG_CLEAN_DRAFT.key === `${domId}:${relTxt}`);
+  const cls = `stg-tile stg-tile-${cat === "weights" ? "wt" : "ds"}${cl ? " is-cleanup" : ""}${isExpired ? " is-expired" : ""}${popOpen ? " is-pop-open" : ""}`;
+  return `<article class="${cls}" data-stg-res="${esc(relTxt)}">
+    <div class="stg-tile-top">
+      <b class="stg-tile-nm" ${tip(nameTip)}>${esc(nm)}</b>
+      <span class="stg-tile-r"><span class="num nw stg-tile-sz">${esc(szTxt)}</span>${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}</span>
+    </div>
+    <div class="stg-tile-meta sm">${metaParts}</div>
+    ${clLine}
+    <div class="stg-tile-bar" aria-hidden="true"><i style="width:${pct.toFixed(1)}%"></i></div>
+  </article>`;
+}
+function diskPubEnvPillHtml(r, domId, allRels, canClean, covNote) {
+  const relTxt = r.relative_path || r.name || "";
+  const nm = r.name || relTxt;
+  const szTxt = r.b == null ? "待扫描" : driveFmtBytes(r.b);
+  const act = Number(r?.active_refs) || 0;
+  const coldRatio = r.b > 0 && r.cold != null ? Math.round(100 * r.cold / r.b) : null;
+  const clue = act > 0
+    ? `<span class="stg-ref-act num" ${tip(covNote)}><i class="cdot"></i>活跃 ${act}</span>`
+    : (coldRatio != null && coldRatio >= 80 ? `<span class="mut">90天未改</span>` : (r.m ? `<span class="mut">${esc(ago(r.m))}改</span>` : ""));
+  const cl = r.cleanup;
+  const rem = cl ? diskCleanupRemDays(cl) : 0;
+  const isExpired = !!(cl && rem <= 0);
+  const clTag = cl ? `<span class="stg-env-cl${isExpired ? " is-exp" : ""}" ${tip(diskCleanupDetailTip(cl))}>${esc(isExpired ? "待清理·到期" : `待清理·剩${rem}天`)}</span>` : "";
+  const popOpen = !!(STG_CLEAN_DRAFT && STG_CLEAN_DRAFT.key === `${domId}:${relTxt}`);
+  return `<div class="stg-env-pill${cl ? " is-cleanup" : ""}${isExpired ? " is-expired" : ""}${popOpen ? " is-pop-open" : ""}" data-stg-res="${esc(relTxt)}" ${tip(relTxt)}>
+    <b class="stg-env-nm">${esc(nm)}</b>
+    <span class="num nw stg-env-sz">${esc(szTxt)}</span>
+    ${clue ? `<span class="stg-sep" aria-hidden="true">·</span>${clue}` : ""}
+    ${clTag}
+    ${canClean ? diskCleanupPop(r, domId, allRels, {compact: true}) : ""}
+  </div>`;
+}
+function diskPubCategoryBlock(cat, items, totalCatCount, domId, allRels, canClean, opts = {}) {
+  const sorted = diskPubSortItems(items);
+  if (!sorted.length) return "";
+  const label = diskPubCategoryLabel(cat);
+  const sumB = sorted.reduce((a, r) => a + (Number(r?.b) || 0), 0);
+  const maxB = Math.max(0, ...sorted.map(r => Number(r?.b) || 0));
+  const autoExp = !!opts.autoExpand;
+  const expanded = autoExp || !!STG_PUB_EXP[cat];
+  const limit = STG_PUB_DEFAULT_LIMIT;
+  const visible = expanded ? sorted : sorted.slice(0, limit);
+  const hiddenN = Math.max(0, sorted.length - visible.length);
+  const countTxt = opts.filtering ? `${sorted.length} / ${Math.max(totalCatCount, sorted.length)} 项` : `${Math.max(totalCatCount, sorted.length)} 项`;
+  const sumTxt = sumB > 0 ? ` · ${driveFmtBytes(sumB)}` : "";
+  const body = cat === "envs"
+    ? `<div class="stg-env-flow">${visible.map(r => diskPubEnvPillHtml(r, domId, allRels, canClean, opts.covNote)).join("")}</div>`
+    : `<div class="stg-pub-grid">${visible.map(r => diskPubTileHtml(r, cat, domId, maxB, allRels, canClean, opts.covNote)).join("")}</div>`;
+  const foldBtn = !autoExp && sorted.length > limit
+    ? `<div class="stg-pub-fold"><button type="button" class="lnk sm" data-stg-pexp="${cat}">${expanded ? "收起 ↑" : `展开其余 ${hiddenN} 个${label} ↓`}</button></div>`
+    : "";
+  return `<div class="stg-pub-sec stg-pub-sec-${cat}" data-stg-pub-sec="${cat}">
+    <div class="stg-pub-sec-hd">${diskPubIconSvg(cat)}<span class="stg-pub-sec-ttl">${esc(label)}</span><span class="sm mut num">${esc(countTxt + sumTxt)}</span></div>
+    ${body}${foldBtn}
+  </div>`;
+}
 function diskPublicSection(K, domId = diskActiveDomainId(K)) {
   const m = diskPublicModel(K, domId);
   const allRes = Array.isArray(m.resources) ? m.resources : [];
-  const totalCount = m.total != null ? m.total : allRes.length;
   const allRels = allRes.map(r => String(r?.relative_path || "")).filter(Boolean);
-  const counts = {all: totalCount, datasets: 0, weights: 0, envs: 0};
-  for (const r of allRes) {
-    if (r?.category in counts) counts[r.category]++;
-  }
-  const activeCat = STG_CAT in STG_PUB_CAT_LABELS ? STG_CAT : "all";
+  const catCounts = m.categoryCounts || {datasets: 0, weights: 0, envs: 0};
+  const cleanupN = allRes.filter(r => !!r?.cleanup).length;
+  const activeN = allRes.filter(r => Number(r?.active_refs) > 0).length;
+  const filter = ["all", "cleanup", "active"].includes(STG_PUB_FILTER) ? STG_PUB_FILTER : "all";
   const qRaw = String(STG_PUB_Q || "").trim();
   const qLow = qRaw.toLowerCase();
-  const filtered = allRes
-    .filter(r => activeCat === "all" || r?.category === activeCat)
-    .filter(r => !qLow || `${r?.relative_path || ""} ${r?.name || ""} ${r?.path || ""}`.toLowerCase().includes(qLow))
-    .slice()
-    .sort((a, b) => (b?.b || 0) - (a?.b || 0) || String(a?.relative_path || "").localeCompare(String(b?.relative_path || "")));
-  const catSeg = `<div class="seg stg-cat-seg" role="radiogroup" aria-label="公共资源分类">${["all", "datasets", "weights", "envs"].map(k => {
-    const on = activeCat === k;
-    return `<button type="button" role="radio" aria-checked="${on}" class="${on ? "on" : ""}" data-stg-cat="${k}">${esc(STG_PUB_CAT_LABELS[k])} <span class="ct">${counts[k]}</span></button>`;
-  }).join("")}</div>`;
+  const filtering = filter !== "all" || !!qRaw;
+  const matched = allRes.filter(r => {
+    if (filter === "cleanup" && !r?.cleanup) return false;
+    if (filter === "active" && !(Number(r?.active_refs) > 0)) return false;
+    if (qLow && !`${r?.relative_path || ""} ${r?.name || ""} ${r?.path || ""}`.toLowerCase().includes(qLow)) return false;
+    return true;
+  });
+  const byCat = {datasets: [], weights: [], envs: []};
+  const sumByCat = {datasets: 0, weights: 0, envs: 0};
+  for (const r of allRes) {
+    if (r?.category in sumByCat) sumByCat[r.category] += Number(r?.b) || 0;
+  }
+  for (const r of matched) {
+    if (r?.category in byCat) byCat[r.category].push(r);
+  }
+  const catSum = catCounts.datasets + catCounts.weights + catCounts.envs;
+  const totalCount = m.total != null ? Math.max(m.total, catSum) : Math.max(allRes.length, catSum);
+  const summaryParts = [
+    totalCount > catSum ? `共 ${totalCount} 项` : "",
+    catCounts.datasets > 0 ? `数据集 ${catCounts.datasets}${sumByCat.datasets > 0 ? ` (${driveFmtBytes(sumByCat.datasets)})` : ""}` : "",
+    catCounts.weights > 0 ? `权重 ${catCounts.weights}${sumByCat.weights > 0 ? ` (${driveFmtBytes(sumByCat.weights)})` : ""}` : "",
+    catCounts.envs > 0 ? `环境 ${catCounts.envs}${sumByCat.envs > 0 ? ` (${driveFmtBytes(sumByCat.envs)})` : ""}` : "",
+  ].filter(Boolean).join(" · ");
+  const infoTip = [
+    m.policy || STG_COOP_NOTE,
+    m.coverageNote || STG_COVERAGE_NOTE,
+    m.partial ? "部分目录仅有摘要。" : "",
+    m.remaining > 0 ? "筛选与搜索基于当前已加载项。" : "",
+  ].filter(Boolean).join("\n");
+  const filterSeg = `<div class="seg stg-pub-fseg" role="radiogroup" aria-label="筛选公共资源">
+    <button type="button" role="radio" aria-checked="${filter === "all"}" class="${filter === "all" ? "on" : ""}" data-stg-pfilter="all">全部</button>
+    <button type="button" role="radio" aria-checked="${filter === "cleanup"}" class="${filter === "cleanup" ? "on" : ""}" data-stg-pfilter="cleanup">待清理${cleanupN > 0 ? ` <span class="ct warn">${cleanupN}</span>` : ""}</button>
+    <button type="button" role="radio" aria-checked="${filter === "active"}" class="${filter === "active" ? "on" : ""}" data-stg-pfilter="active">活跃${activeN > 0 ? ` <span class="ct">${activeN}</span>` : ""}</button>
+  </div>`;
   const showSearch = allRes.length >= 6 || !!qRaw;
   const searchHtml = showSearch ? `<input type="search" id="stg-pub-q" class="fld-in stg-pub-q" data-stg-q="1" value="${esc(STG_PUB_Q)}" placeholder="搜名称" aria-label="搜索公共资源" autocomplete="off">` : "";
   const canClean = diskCanCleanup();
   const msgHtml = STG_CLEAN_MSG?.dom === domId ? `<div class="rn-state sm" style="margin-bottom:6px">${esc(STG_CLEAN_MSG.msg)}</div>` : "";
   const errHtml = m.err ? `<div class="rn-err sm" style="margin-bottom:6px">公共资源加载失败：${esc(m.err)} <button type="button" class="lnk" data-stg-retry="pub" data-dom="${esc(domId)}">重试</button></div>` : "";
-  const bodyHtml = !filtered.length
-    ? `<div class="empty">${m.loading && !allRes.length ? "公共资源加载中…" : (m.err ? "请重试加载公共资源。" : (qRaw ? "没有匹配的公共资源。" : (allRes.length ? "该分类暂无公共资源。" : "暂无可展示的公共资源（datasets / weights / envs）。")))}</div>`
-    : `<div class="scroll"><table class="stg-pub-tbl">
-        <tr><th>名称</th><th class="r">占用</th><th class="r hide-sm">最近修改</th><th class="r">近 90 天显式引用</th>${canClean ? `<th class="r">操作</th>` : ""}</tr>
-        ${filtered.map(r => {
-          const catTxt = diskPubCategoryLabel(r.category);
-          const coldRatio = r.b > 0 && r.cold != null ? Math.round(100 * r.cold / r.b) : null;
-          const coldNote = coldRatio != null && coldRatio >= 80 ? ` <span class="badge b-mute tag-sm" ${tip("90 天未改仅说明内容长期稳定，不代表未被读取")}>90天未改</span>` : "";
-          const clBadge = diskCleanupBadgeHtml(r);
-          const relTxt = r.relative_path || r.name || "";
-          const clSub = r.cleanup?.reason ? `<div class="sm mut stg-pub-sub">待清理原因：${esc(r.cleanup.reason)}${r.cleanup.replacement ? ` · 替代 <code>${esc(r.cleanup.replacement)}</code>` : ""}</div>` : "";
-          const modTxt = r.m ? ago(r.m) : "—";
-          return `<tr class="stg-pub-row${r.cleanup ? " is-cleanup" : ""}">
-            <td class="stg-pub-name">
-              <div class="stg-pub-nm"><i class="dot" style="background:var(--pub)"></i><b>${esc(r.name || relTxt)}</b><span class="badge b-pub tag-sm">${esc(catTxt)}</span>${coldNote}${clBadge}</div>
-              <div class="sm mut mono stg-pub-path">${esc(relTxt)}</div>${clSub}
-            </td>
-            <td class="r num nw stg-pub-sz">${r.b == null ? "待扫描" : esc(driveFmtBytes(r.b))}</td>
-            <td class="r sm hide-sm nw stg-pub-mod">${esc(modTxt)}</td>
-            <td class="r stg-pub-ref">${diskRefSummaryHtml(r)}</td>
-            ${canClean ? `<td class="r nw stg-pub-act">${diskCleanupPop(r, domId, allRels)}</td>` : ""}
-          </tr>`;
-        }).join("")}
-      </table></div>`;
+  const secOpts = {autoExpand: !!qRaw, filtering, covNote: m.coverageNote || STG_COVERAGE_NOTE};
+  const sectionsHtml = [
+    diskPubCategoryBlock("datasets", byCat.datasets, catCounts.datasets, domId, allRels, canClean, secOpts),
+    diskPubCategoryBlock("weights", byCat.weights, catCounts.weights, domId, allRels, canClean, secOpts),
+    diskPubCategoryBlock("envs", byCat.envs, catCounts.envs, domId, allRels, canClean, secOpts),
+  ].filter(Boolean).join("");
+  const emptyMsg = m.loading && !allRes.length
+    ? "公共资源加载中…"
+    : (m.err ? "请重试加载公共资源。" : (qRaw ? "没有匹配的公共资源。" : (filter === "cleanup" ? "当前没有待清理标记。" : (filter === "active" ? "当前没有活跃引用项。" : "暂无公共资源（datasets / weights / envs）。"))));
   const moreHtml = m.remaining > 0
     ? `<div class="stg-more-row"><button type="button" class="btn mini-btn" data-stg-more="pub" data-dom="${esc(domId)}" ${m.loading ? "disabled" : ""}>${m.loading ? "加载中…" : `加载更多（还有 ${m.remaining} 项）`}</button></div>`
     : "";
-  const footNote = `<div class="sm mut stg-pub-foot">${esc(m.coverageNote || STG_COVERAGE_NOTE)}${m.partial ? " · 部分目录仅有摘要。" : ""}${m.remaining > 0 ? " · 搜索与分类计数基于当前已加载项。" : ""}</div>`;
   return `<section class="card stg-pub-card" data-stg-pub="1">
-    <div class="chd wrap"><b>公共资源</b><span class="badge b-pub nw">${totalCount} 项</span><span class="sm mut">${esc(m.policy || STG_COOP_NOTE)}</span><span class="sp"></span>${searchHtml}</div>
-    <div class="stg-pub-toolbar">${catSeg}</div>
-    ${msgHtml}${errHtml}${bodyHtml}${moreHtml}${footNote}
+    <div class="chd wrap stg-pub-hd">
+      <b>公共资源</b>
+      ${summaryParts ? `<span class="sm mut num stg-pub-sum">${esc(summaryParts)}</span>` : ""}
+      <span class="sm mut stg-pub-info" tabindex="0" aria-label="口径与引用覆盖说明" ${tip(infoTip)}>ⓘ</span>
+      <span class="sp"></span>
+      <div class="stg-pub-ctrl">${filterSeg}${searchHtml}</div>
+    </div>
+    ${msgHtml}${errHtml}${sectionsHtml || `<div class="empty">${esc(emptyMsg)}</div>`}${moreHtml}
   </section>`;
 }
-function diskMiscFold(K, domId = diskActiveDomainId(K)) {
-  if (!K && !STG_TREE_CACHE.get(`${domId}:`)?.data) return "";
-  const sameDom = !!(K && domId === diskDefaultDomainId(K));
-  const rootLive = STG_TREE_CACHE.get(`${domId}:`)?.data;
-  const rootChildren = Array.isArray(rootLive?.children)
-    ? rootLive.children
-    : (!LIVE && sameDom && K?.tree && Array.isArray(K.tree.children?.[K.tree.root]) ? K.tree.children[K.tree.root] : []);
-  const miscNode = rootChildren.find(c => c && c.kind === "misc");
-  if (!miscNode) return "";
-  const open = !!ST.get("cardOpen", {}).diskMisc;
-  let items = [];
-  let loading = false;
-  let err = null;
-  if (LIVE && miscNode.node_id) {
-    const cKey = `${domId}:${miscNode.node_id}`;
-    const rec = STG_TREE_CACHE.get(cKey);
-    if (open) ensureDiskTree(domId, miscNode.node_id);
-    if (rec?.data && Array.isArray(rec.data.children)) items = rec.data.children;
-    loading = !!rec?.busy;
-    err = rec?.err || null;
-  } else if (sameDom && K?.tree?.children?.[miscNode.node_id]) {
-    items = K.tree.children[miscNode.node_id];
-  }
-  const knownSum = miscNode.b != null ? miscNode.b : items.reduce((a, x) => a + (x.b || 0), 0);
-  const bodyHtml = err
-    ? `<div class="rn-err sm">杂项加载失败：${esc(err)} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(domId)}" data-nid="${esc(miscNode.node_id)}">重试</button></div>`
-    : !items.length
-      ? `<div class="empty">${loading ? "杂项明细加载中…" : (open ? "暂无子项明细。" : "展开查看系统与未归属目录明细")}</div>`
-      : `<div class="scroll"><table class="stg-misc-tbl"><tr><th>目录</th><th class="r">占用</th><th class="r hide-sm">最近修改</th></tr>${items.map(it => `<tr class="stg-misc-row">
-          <td class="sm stg-misc-name"><code>${esc(it.name || "").replaceAll("/", "/<wbr>")}</code> <span class="badge b-mute tag-sm">${esc(it.kind === "files" ? "根目录文件" : it.kind === "other" ? "其他杂项" : "系统与未归属")}</span></td>
-          <td class="r num nw stg-misc-sz">${it.b == null ? "待扫描" : esc(driveFmtBytes(it.b))}</td>
-          <td class="r sm hide-sm nw stg-misc-mod">${it.m ? esc(ago(it.m)) : "—"}</td>
-        </tr>`).join("")}</table></div>`;
-  return `<details class="card fold dk-misc-fold" data-fold="diskMisc"${open ? " open" : ""}>
-    <summary class="chd wrap dk-misc-sum">${icon("chev")}<b>系统与未归属占用</b><span class="sm mut">已从公共资源拆出</span><span class="sp"></span><span class="sm num">${knownSum == null ? "待扫描" : esc(driveFmtBytes(knownSum))}</span></summary>
-    <div class="dk-misc-body">${bodyHtml}</div>
-  </details>`;
-}
-/* ---------- 原生 SVG Squarified Treemap（零外部图表库，字节守恒） ---------- */
+/* ---------- 原生 SVG SpaceSniffer 嵌套矩形树图 + 右侧联动树表（零外部库，字节守恒） ---------- */
 function squarifyLayoutRow(row, rx, ry, rw, rh) {
   const sum = row.reduce((a, it) => a + it._a, 0);
   const out = [];
@@ -1040,16 +1206,17 @@ function diskTreemapLegend(mode) {
     return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--tm-cold-1)"></i>&lt;25%</span><span><i class="dot" style="background:var(--tm-cold-2)"></i>25–50%</span><span><i class="dot" style="background:var(--tm-cold-3)"></i>50–75%</span><span><i class="dot" style="background:var(--tm-cold-4)"></i>≥75% 90天未改</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>未知</span></div>`;
   }
   if (mode === "d7") {
-    return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--tm-d7-neg)"></i>减少</span><span><i class="dot" style="background:var(--tm-d7-flat)"></i>基本稳定</span><span><i class="dot" style="background:var(--tm-d7-1)"></i>&lt;10 GiB</span><span><i class="dot" style="background:var(--tm-d7-2)"></i>10–50</span><span><i class="dot" style="background:var(--tm-d7-3)"></i>50–200</span><span><i class="dot" style="background:var(--tm-d7-4)"></i>≥200 GiB</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>历史不足</span></div>`;
+    return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--tm-d7-neg)"></i>减少</span><span><i class="dot" style="background:var(--tm-d7-flat)"></i>平稳</span><span><i class="dot" style="background:var(--tm-d7-1)"></i>&lt;10 GiB</span><span><i class="dot" style="background:var(--tm-d7-2)"></i>10–50</span><span><i class="dot" style="background:var(--tm-d7-3)"></i>50–200</span><span><i class="dot" style="background:var(--tm-d7-4)"></i>≥200 GiB</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>未知</span></div>`;
   }
-  return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--pub)"></i>公共资源</span><span><i class="dot" style="background:var(--muted)"></i>系统与未归属</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>待扫描/未对账</span><span class="mut">点块下钻 · 悬停联动</span></div>`;
+  return `<div class="legend tm-legend"><span><i class="dot" style="background:var(--pub)"></i>公共资源</span><span><i class="dot" style="background:var(--muted)"></i>系统与未归属</span><span><i class="dot hatch" style="background:var(--tm-unk)"></i>待扫描/其他已用</span><span class="mut tm-hint-dsk">单击聚焦联动 · 双击放大</span><span class="mut tm-hint-mob">点块联动下方树表</span></div>`;
 }
-function diskTreemapNodeTip(r, total) {
+function diskTreemapNodeTip(r, total, pathLabel = "") {
   const share = total > 0 ? `${(100 * r.b / total).toFixed(1)}%` : "—";
   const coldTxt = r.cold != null && r.b > 0 ? `${driveFmtBytes(r.cold)}（${Math.round(100 * r.cold / r.b)}%）` : "—";
+  const title = pathLabel || r.name || "";
   return [
-    r.name + (r.is_more ? "" : (r.has_children ? "（点击下钻）" : "（点击看明细）")),
-    `占用：${driveFmtBytes(r.b)}（占当前层 ${share}）`,
+    title,
+    `占用：${driveFmtBytes(r.b)}（占比 ${share}）`,
     `近 24 小时：${r.d24 != null ? dGB(r.d24) + " GiB" : "历史不足"}`,
     `近 7 天：${r.d7 != null ? dGB(r.d7) + " GiB" : "历史不足"}`,
     `90 天未改：${coldTxt}`,
@@ -1058,62 +1225,40 @@ function diskTreemapNodeTip(r, total) {
     r.t ? `统计于：${ago(r.t)}` : "",
   ].filter(Boolean).join("\n");
 }
-function diskTreemapSvg(items, w, h, mode, opts = {}) {
-  const cls = opts.cls || "tm-svg";
-  const domId = opts.domId || STG_LEGACY_DOMAIN;
-  const ctxOwner = opts.ctxOwner || "";
-  const layout = squarifyTreemap(items, 0, 0, w, h, {maxItems: opts.maxItems || 18, minFrac: opts.minFrac ?? 0.012});
-  if (!layout.rects.length) return "";
-  const gap = 2;
-  const cells = layout.rects.map(r => {
-    const rw = Math.max(0, r.w - gap), rh = Math.max(0, r.h - gap);
-    const rx = r.x + gap / 2, ry = r.y + gap / 2;
-    const fill = diskTreemapFill(r, mode, ctxOwner);
-    const pctStr = layout.total > 0 ? `${(100 * r.b / layout.total).toFixed(1)}%` : "";
-    const isHatch = fill.cls === "tm-c-unk";
-    const hlKey = r.is_more ? "" : (r.kind === "person" ? `owner:${r.name}` : `node:${r.node_id}`);
-    const isHi = hlKey && STG_TM_HI === hlKey;
-    const showName = rw >= 48 && rh >= 26;
-    const showSize = rw >= 54 && rh >= 42;
-    const maxCh = Math.max(3, Math.floor((rw - 12) / 7.2));
-    const nm = String(r.name || "");
-    const trunc = nm.length > maxCh ? nm.slice(0, maxCh - 1) + "…" : nm;
-    const canAct = r.is_more || r.has_children || (r.node_id && r.kind !== "unscanned");
-    const attrs = r.is_more
-      ? `data-tm-more="1"`
-      : `data-tm-node="${esc(r.node_id)}" data-tm-name="${esc(nm)}" data-tm-has="${r.has_children ? "1" : "0"}" data-tm-kind="${esc(r.kind || "")}" data-tm-own="${esc(r.kind === "person" ? nm : (r.owner || ctxOwner || ""))}" data-dom="${esc(domId)}"`;
-    const hlAttr = hlKey ? ` data-tm-hl="${esc(hlKey)}"` : "";
-    const lblHtml = showName
-      ? `<text x="${(rx + 8).toFixed(1)}" y="${(ry + 18).toFixed(1)}" class="tm-lbl">${esc(trunc)}</text>`
-        + (showSize ? `<text x="${(rx + 8).toFixed(1)}" y="${(ry + 33).toFixed(1)}" class="tm-sz">${esc(driveFmtBytes(r.b))}${rw >= 96 && pctStr ? ` · ${pctStr}` : ""}</text>` : "")
-      : "";
-    return `<g class="tm-cell ${fill.cls}${isHi ? " is-hl" : ""}${r.has_children ? " has-sub" : ""}"${canAct ? ` tabindex="0" role="button"` : ""} aria-label="${esc(`${nm} ${driveFmtBytes(r.b)}`)}" ${attrs}${hlAttr} ${tip(diskTreemapNodeTip(r, layout.total))}>
-      <rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" rx="5" fill="${isHatch ? `url(#tm-hatch-${opts.idSuffix || "d"})` : fill.bg}"/>
-      ${lblHtml}
-    </g>`;
-  }).join("");
-  const patId = `tm-hatch-${opts.idSuffix || "d"}`;
-  return `<svg class="${esc(cls)}" viewBox="0 0 ${w} ${h}" role="img" aria-label="存储空间占用矩形图">
-    <defs><pattern id="${patId}" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-      <rect width="8" height="8" fill="var(--tm-unk)"/>
-      <line x1="0" y1="0" x2="0" y2="8" stroke="var(--line)" stroke-width="2.5"/>
-    </pattern></defs>
-    ${cells}
-  </svg>`;
+function diskOfflineDescendants(tree, rootChildren, depth) {
+  const out = {};
+  if (!tree?.children || depth <= 1) return out;
+  let level = rootChildren;
+  for (let d = 1; d < depth; d++) {
+    const next = [];
+    for (const p of level) {
+      const pid = p?.node_id;
+      const kids = pid && Array.isArray(tree.children[pid]) ? tree.children[pid] : null;
+      if (kids && kids.length) {
+        const sorted = kids.slice().sort((a, b) => (b.b || 0) - (a.b || 0) || String(a.name || "").localeCompare(String(b.name || "")));
+        const batch = sorted.slice(0, STG_TREE_CHILD_LIMIT);
+        out[pid] = {children: batch, total: sorted.length, remaining_count: Math.max(0, sorted.length - batch.length)};
+        next.push(...batch);
+      }
+    }
+    level = next;
+  }
+  return out;
 }
 function diskTreeData(K, domId) {
-  const activeNode = STG_TM_PATH.length ? STG_TM_PATH[STG_TM_PATH.length - 1] : null;
-  const reqNodeId = activeNode?.node_id || "";
-  if (LIVE) ensureDiskTree(domId, reqNodeId);
-  const cKey = `${domId}:${reqNodeId}`;
-  const liveRec = STG_TREE_CACHE.get(cKey);
+  const effDepth = diskTreeDepthNorm(STG_TM_DEPTH);
+  const activeZoom = STG_TM_ZOOM.length ? STG_TM_ZOOM[STG_TM_ZOOM.length - 1] : null;
+  const reqNodeId = activeZoom?.node_id || "";
+  if (LIVE) ensureDiskTree(domId, reqNodeId, effDepth);
+  const liveRec = diskTreeCacheGet(domId, reqNodeId, effDepth) || diskTreeCacheGet(domId, reqNodeId, 1);
   if (liveRec?.data && Array.isArray(liveRec.data.children)) {
     const ch = liveRec.data.children;
     const total = liveRec.data.total != null ? Number(liveRec.data.total) : ch.length;
     const remaining = liveRec.data.remaining_count != null ? Math.max(0, Number(liveRec.data.remaining_count)) : Math.max(0, total - ch.length);
     return {
-      node: liveRec.data.node || {name: reqNodeId ? activeNode.name : "全盘", kind: "root"},
+      node: liveRec.data.node || {name: reqNodeId ? activeZoom.name : "全盘", kind: "root"},
       children: ch,
+      descendants: liveRec.data.descendants && typeof liveRec.data.descendants === "object" ? liveRec.data.descendants : {},
       total,
       remaining,
       nodeId: reqNodeId,
@@ -1129,6 +1274,7 @@ function diskTreeData(K, domId) {
     return {
       node: K.tree.nodes[nid] || {name: "全盘", kind: "root"},
       children: ch,
+      descendants: diskOfflineDescendants(K.tree, ch, effDepth),
       total: ch.length,
       remaining: 0,
       nodeId: reqNodeId,
@@ -1137,94 +1283,546 @@ function diskTreeData(K, domId) {
       live: false,
     };
   }
+  const exactBusy = STG_TREE_CACHE.get(diskTreeCacheKey(domId, reqNodeId, effDepth));
   return {
-    node: {name: reqNodeId ? (activeNode?.name || "目录") : "全盘", kind: reqNodeId ? "directory" : "root", b: null},
+    node: {name: reqNodeId ? (activeZoom?.name || "目录") : "全盘", kind: reqNodeId ? "directory" : "root", b: null},
     children: [],
+    descendants: {},
     total: 0,
     remaining: 0,
     nodeId: reqNodeId,
-    loading: !!(LIVE && (!liveRec || liveRec.busy)),
-    err: liveRec?.err || null,
+    loading: !!(LIVE && (!exactBusy || exactBusy.busy)),
+    err: exactBusy?.err || liveRec?.err || null,
     live: false,
   };
 }
-function diskTreemapSection(K, domId = diskActiveDomainId(K)) {
+function diskTreeChildrenOf(K, domId, parentId, td) {
+  if (!parentId) return {children: [], total: 0, remaining: 0, loading: false, err: null};
+  const desc = td?.descendants?.[parentId];
+  if (desc && Array.isArray(desc.children)) {
+    return {
+      children: desc.children,
+      total: desc.total != null ? Number(desc.total) : desc.children.length,
+      remaining: desc.remaining_count != null ? Math.max(0, Number(desc.remaining_count)) : 0,
+      loading: false,
+      err: null,
+    };
+  }
+  const rec = diskTreeCacheGet(domId, parentId, 1);
+  if (rec?.data && Array.isArray(rec.data.children)) {
+    const ch = rec.data.children;
+    const total = rec.data.total != null ? Number(rec.data.total) : ch.length;
+    const rem = rec.data.remaining_count != null ? Math.max(0, Number(rec.data.remaining_count)) : Math.max(0, total - ch.length);
+    return {children: ch, total, remaining: rem, loading: !!rec.busy, err: rec.err || null};
+  }
+  const sameDom = !!(K && domId === diskDefaultDomainId(K));
+  if (!LIVE && sameDom && Array.isArray(K?.tree?.children?.[parentId])) {
+    const ch = K.tree.children[parentId];
+    return {children: ch, total: ch.length, remaining: 0, loading: false, err: null};
+  }
+  return {children: [], total: 0, remaining: 0, loading: !!rec?.busy, err: rec?.err || null};
+}
+function diskTreeHasDescendant(nodeId, targetId, K, domId, td, guard = 0) {
+  if (!nodeId || !targetId || guard > 3) return false;
+  if (nodeId === targetId) return true;
+  const sub = diskTreeChildrenOf(K, domId, nodeId, td).children;
+  for (const c of sub) {
+    if (c?.node_id === targetId || diskTreeHasDescendant(c?.node_id, targetId, K, domId, td, guard + 1)) return true;
+  }
+  return false;
+}
+function diskTreeFindNodeInCache(domId, nodeId, K) {
+  if (!nodeId) return null;
+  for (const rec of STG_TREE_CACHE.values()) {
+    const data = rec?.data;
+    if (!data || data.domain_id !== domId) continue;
+    if (data.node?.node_id === nodeId) return data.node;
+    const hit = (data.children || []).find(c => c?.node_id === nodeId);
+    if (hit) return hit;
+    if (data.descendants && typeof data.descendants === "object") {
+      for (const box of Object.values(data.descendants)) {
+        const dh = (box?.children || []).find(c => c?.node_id === nodeId);
+        if (dh) return dh;
+      }
+    }
+  }
+  const sameDom = !!(K && domId === diskDefaultDomainId(K));
+  if (!LIVE && sameDom && K?.tree?.nodes?.[nodeId]) return K.tree.nodes[nodeId];
+  return null;
+}
+function diskSelectTreeNode(nid, domId, {ancestors = [], hasSub = false} = {}) {
+  if (!nid || nid === "__more__" || nid === "__unloaded__" || nid === "__other_used__") return;
+  STG_TM_SEL = nid;
+  for (const aid of ancestors) {
+    if (aid) STG_TM_OPEN.add(aid);
+  }
+  if (hasSub) {
+    STG_TM_OPEN.add(nid);
+    if (LIVE && D.disk) ensureDiskTree(domId, nid, 2);
+  }
+}
+function diskToggleTreeNode(nid, domId) {
+  if (!nid) return;
+  if (STG_TM_OPEN.has(nid)) {
+    STG_TM_OPEN.delete(nid);
+  } else {
+    STG_TM_OPEN.add(nid);
+    if (LIVE && D.disk) ensureDiskTree(domId, nid, 2);
+  }
+}
+function diskZoomToNode(nid, name, kind, domId) {
+  if (!nid || nid === "__more__" || nid === "__unloaded__" || nid === "__other_used__") return;
+  const idx = STG_TM_ZOOM.findIndex(x => x.node_id === nid);
+  if (idx >= 0) {
+    STG_TM_ZOOM = STG_TM_ZOOM.slice(0, idx + 1);
+  } else {
+    STG_TM_ZOOM = [...STG_TM_ZOOM, {node_id: nid, name: name || nid, kind: kind || ""}];
+  }
+  STG_TM_SEL = "";
+  STG_TM_HI = "";
+  if (LIVE && D.disk) ensureDiskTree(domId, nid, STG_TM_DEPTH);
+}
+function diskTmHlKey(node) {
+  if (!node || node.is_more || node.is_unloaded || node.kind === "unscanned") return "";
+  return node.kind === "person" ? `owner:${node.name}` : `node:${node.node_id}`;
+}
+function diskTmLeafSvg(r, opts) {
+  const {level, total, mode, ctxOwner, domId, idSuffix, ancestors, pathPrefix, rootSel} = opts;
+  const gap = level === 1 ? 2.5 : (level === 2 ? 2 : 1.5);
+  const rw = Math.max(0, r.w - gap), rh = Math.max(0, r.h - gap);
+  if (rw < 1 || rh < 1) return "";
+  const rx = r.x + gap / 2, ry = r.y + gap / 2;
+  const fill = diskTreemapFill(r, mode, ctxOwner);
+  const isHatch = fill.cls === "tm-c-unk";
+  const nm = String(r.name || "");
+  const fullPath = pathPrefix ? `${pathPrefix} / ${nm}` : nm;
+  const hlKey = diskTmHlKey(r);
+  const isHi = hlKey && STG_TM_HI === hlKey;
+  const isSel = !!(STG_TM_SEL && r.node_id === STG_TM_SEL);
+  const isDim = !!(level === 1 && rootSel && !isSel);
+  const pctStr = total > 0 ? `${(100 * r.b / total).toFixed(1)}%` : "";
+  const szStr = driveFmtBytes(r.b);
+  const showName = rw >= (level >= 3 ? 38 : 46) && rh >= (level >= 3 ? 20 : 24);
+  const showSize = rw >= 54 && rh >= (level >= 3 ? 34 : 38);
+  const trunc = showName ? fit(nm, Math.max(18, rw - 12)) : "";
+  const canAct = r.is_more || (r.node_id && r.kind !== "unscanned" && !r.is_unloaded);
+  const ownName = r.kind === "person" ? nm : (r.owner || ctxOwner || "");
+  const ancAttr = ancestors.length ? ` data-tm-anc="${esc(ancestors.join(","))}"` : "";
+  const attrs = r.is_more
+    ? `data-tm-more="1"${ancAttr}`
+    : `data-tm-sel="${esc(r.node_id)}" data-tm-name="${esc(nm)}" data-tm-has="${r.has_children ? "1" : "0"}" data-tm-kind="${esc(r.kind || "")}" data-tm-own="${esc(ownName)}" data-dom="${esc(domId)}"${ancAttr}`;
+  const hlAttr = hlKey ? ` data-tm-hl="${esc(hlKey)}"` : "";
+  const radius = level === 1 ? 5 : (level === 2 ? 3.5 : 2.5);
+  const szFull = rw >= 98 && pctStr ? `${szStr} · ${pctStr}` : szStr;
+  const lblHtml = showName
+    ? `<text x="${(rx + 6).toFixed(1)}" y="${(ry + (level >= 3 ? 13.5 : 16)).toFixed(1)}" class="tm-lbl${level >= 3 ? " tm-lbl-sm" : ""}">${esc(trunc)}</text>`
+      + (showSize ? `<text x="${(rx + 6).toFixed(1)}" y="${(ry + (level >= 3 ? 25.5 : 30)).toFixed(1)}" class="tm-sz">${esc(fit(szFull, Math.max(20, rw - 12)))}</text>` : "")
+    : "";
+  const rectFill = isHatch ? ` fill="url(#tm-hatch-${idSuffix})"` : "";
+  return `<g class="tm-cell tm-l${level} ${fill.cls}${isHi ? " is-hl" : ""}${isSel ? " is-sel" : ""}${isDim ? " is-dim" : ""}${r.has_children ? " has-sub" : ""}" style="--tm-c:${fill.bg}"${canAct ? ` tabindex="0" role="button"` : ""} aria-label="${esc(`${nm} ${szStr}`)}" ${attrs}${hlAttr} ${tip(diskTreemapNodeTip(r, total, fullPath))}>
+    <rect class="tm-cell-bg" x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" rx="${radius}"${rectFill}/>
+    ${lblHtml}
+  </g>`;
+}
+function diskTmNestedBoxHtml(r, opts) {
+  const {level, maxDepth, total, mode, ctxOwner, domId, idSuffix, K, td, ancestors, pathPrefix, rootSel} = opts;
+  const gap = level === 1 ? 3 : 2;
+  const rw = Math.max(0, r.w - gap), rh = Math.max(0, r.h - gap);
+  const minW = level === 1 ? 76 : 72;
+  const minH = level === 1 ? 52 : 46;
+  const childOwner = r.kind === "person" ? r.name : (r.kind === "public" ? "公共" : ctxOwner);
+  const isSelfSel = !!(STG_TM_SEL && r.node_id === STG_TM_SEL);
+  const containsSel = isSelfSel || (STG_TM_SEL ? diskTreeHasDescendant(r.node_id, STG_TM_SEL, K, domId, td) : false);
+  const wantExpand = level < maxDepth || (isSelfSel && level < 3);
+  const subPack = wantExpand && r.has_children && rw >= minW && rh >= minH ? diskTreeChildrenOf(K, domId, r.node_id, td) : null;
+  const subItems = (subPack?.children || []).filter(c => c && c.b != null && c.b > 0);
+  if (!subItems.length) {
+    return diskTmLeafSvg(r, opts);
+  }
+  const rx = r.x + gap / 2, ry = r.y + gap / 2;
+  const hdrH = level === 1 ? 22 : 17;
+  const pad = level === 1 ? 3 : 2;
+  const fill = diskTreemapFill(r, mode, ctxOwner);
+  const nm = String(r.name || "");
+  const fullPath = pathPrefix ? `${pathPrefix} / ${nm}` : nm;
+  const szStr = driveFmtBytes(r.b);
+  const pctStr = total > 0 ? `${(100 * r.b / total).toFixed(1)}%` : "";
+  const hlKey = diskTmHlKey(r);
+  const isHi = hlKey && STG_TM_HI === hlKey;
+  const isDim = !!(level === 1 && rootSel && !containsSel);
+  const showZoom = level === 1 && containsSel && r.has_children && rw >= 110;
+  const zoomReserve = showZoom ? 22 : 0;
+  const szDisp = rw >= 168 && pctStr ? `${szStr} · ${pctStr}` : (rw >= 118 ? szStr : "");
+  const szW = szDisp ? textW(szDisp) + 8 : 0;
+  const nmMaxPx = Math.max(24, rw - 20 - szW - zoomReserve);
+  const truncNm = fit(nm, nmMaxPx);
+  const innerLayout = squarifyTreemap(subItems, rx + pad, ry + hdrH + 2, Math.max(0, rw - pad * 2), Math.max(0, rh - hdrH - pad - 2), {
+    maxItems: level === 1 ? 12 : 8,
+    minFrac: 0.024,
+  });
+  const nextAnc = [...ancestors, r.node_id];
+  const innerSvg = innerLayout.rects.map(sub => {
+    const subOpts = {
+      ...opts,
+      level: level + 1,
+      total: innerLayout.total || r.b,
+      ctxOwner: childOwner,
+      ancestors: nextAnc,
+      pathPrefix: fullPath,
+      rootSel: "",
+    };
+    return (level + 1 < maxDepth || (STG_TM_SEL === sub.node_id && level + 1 < 3)) && sub.has_children
+      ? diskTmNestedBoxHtml(sub, subOpts)
+      : diskTmLeafSvg(sub, subOpts);
+  }).join("");
+  const radius = level === 1 ? 6 : 4;
+  const hdPath = `M${(rx + radius).toFixed(1)},${ry.toFixed(1)} H${(rx + rw - radius).toFixed(1)} Q${(rx + rw).toFixed(1)},${ry.toFixed(1)} ${(rx + rw).toFixed(1)},${(ry + radius).toFixed(1)} V${(ry + hdrH).toFixed(1)} H${rx.toFixed(1)} V${(ry + radius).toFixed(1)} Q${rx.toFixed(1)},${ry.toFixed(1)} ${(rx + radius).toFixed(1)},${ry.toFixed(1)} Z`;
+  const zoomBtn = showZoom
+    ? `<g class="tm-zoom-btn" tabindex="0" role="button" aria-label="${esc(`局部放大 ${nm}`)}" data-tm-zoom="${esc(r.node_id)}" data-tm-name="${esc(nm)}" data-tm-kind="${esc(r.kind || "")}" data-dom="${esc(domId)}" ${tip("局部放大此目录")}>
+        <rect x="${(rx + rw - 20).toFixed(1)}" y="${(ry + 3).toFixed(1)}" width="16" height="16" rx="3.5"/>
+        <text x="${(rx + rw - 12).toFixed(1)}" y="${(ry + 14.5).toFixed(1)}" text-anchor="middle">⤢</text>
+      </g>`
+    : "";
+  const ownName = r.kind === "person" ? nm : (r.owner || ctxOwner || "");
+  const ancAttr = ancestors.length ? ` data-tm-anc="${esc(ancestors.join(","))}"` : "";
+  const boxAttrs = `data-tm-sel="${esc(r.node_id)}" data-tm-name="${esc(nm)}" data-tm-has="1" data-tm-kind="${esc(r.kind || "")}" data-tm-own="${esc(ownName)}" data-dom="${esc(domId)}"${ancAttr}`;
+  const hlAttr = hlKey ? ` data-tm-hl="${esc(hlKey)}"` : "";
+  return `<g class="tm-box tm-l${level}-box ${fill.cls}${isHi ? " is-hl" : ""}${containsSel ? " is-sel" : ""}${isDim ? " is-dim" : ""}" style="--tm-c:${fill.bg}" ${hlAttr}>
+    <g class="tm-box-hit" tabindex="0" role="button" aria-label="${esc(`${nm} ${szStr}`)}" ${boxAttrs} ${tip(diskTreemapNodeTip(r, total, fullPath))}>
+      <rect class="tm-box-bg" x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" rx="${radius}"/>
+      <path class="tm-box-hd" d="${hdPath}"/>
+      <line class="tm-box-sep" x1="${rx.toFixed(1)}" y1="${(ry + hdrH).toFixed(1)}" x2="${(rx + rw).toFixed(1)}" y2="${(ry + hdrH).toFixed(1)}"/>
+      ${level === 1 ? `<circle class="tm-hd-dot" cx="${(rx + 10).toFixed(1)}" cy="${(ry + hdrH / 2).toFixed(1)}" r="3.2" fill="var(--tm-c)"/>` : ""}
+      <text x="${(rx + (level === 1 ? 17 : 6)).toFixed(1)}" y="${(ry + (level === 1 ? 15 : 12.5)).toFixed(1)}" class="tm-hd-nm${level > 1 ? " tm-hd-nm-sm" : ""}">${esc(truncNm)}</text>
+      ${szDisp ? `<text x="${(rx + rw - 6 - zoomReserve).toFixed(1)}" y="${(ry + (level === 1 ? 15 : 12.5)).toFixed(1)}" text-anchor="end" class="tm-hd-sz">${esc(szDisp)}</text>` : ""}
+    </g>
+    ${zoomBtn}
+    ${innerSvg}
+  </g>`;
+}
+function diskTreemapSvg(items, w, h, mode, opts = {}) {
+  const cls = opts.cls || "tm-svg";
+  const domId = opts.domId || STG_LEGACY_DOMAIN;
+  const ctxOwner = opts.ctxOwner || "";
+  const maxDepth = Math.max(1, Number(opts.depth) || 1);
+  const layout = squarifyTreemap(items, 0, 0, w, h, {maxItems: opts.maxItems || 18, minFrac: opts.minFrac ?? 0.012});
+  if (!layout.rects.length) return "";
+  const idSuffix = opts.idSuffix || "d";
+  const rootSel = opts.K && STG_TM_SEL && layout.rects.some(r => r.node_id === STG_TM_SEL || diskTreeHasDescendant(r.node_id, STG_TM_SEL, opts.K, domId, opts.td))
+    ? STG_TM_SEL
+    : "";
+  const cells = layout.rects.map(r => {
+    const cellOpts = {
+      level: 1,
+      maxDepth,
+      total: layout.total,
+      mode,
+      ctxOwner,
+      domId,
+      idSuffix,
+      K: opts.K,
+      td: opts.td,
+      ancestors: [],
+      pathPrefix: opts.pathPrefix || "",
+      rootSel,
+    };
+    return (maxDepth >= 2 || STG_TM_SEL === r.node_id) && r.has_children
+      ? diskTmNestedBoxHtml(r, cellOpts)
+      : diskTmLeafSvg(r, cellOpts);
+  }).join("");
+  const patId = `tm-hatch-${idSuffix}`;
+  return `<svg class="${esc(cls)}${rootSel ? " has-sel" : ""}" viewBox="0 0 ${w} ${h}" role="img" aria-label="存储空间分布嵌套矩形图">
+    <defs><pattern id="${patId}" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="var(--tm-unk)"/>
+      <line x1="0" y1="0" x2="0" y2="8" stroke="var(--line)" stroke-width="2.5"/>
+    </pattern></defs>
+    ${cells}
+  </svg>`;
+}
+function diskOwnerMetaMap(K) {
+  const byName = new Map();
+  let pubOwner = null;
+  for (const o of (K?.owners || [])) {
+    if (!o) continue;
+    byName.set(o.name, o);
+    if (o.public) pubOwner = o;
+  }
+  return {byName, pubOwner};
+}
+function diskTreeMetricHtml(node, owner, sortCol, heat) {
+  if (sortCol === "cold") {
+    const v = node?.cold ?? owner?.cold;
+    return v != null ? `<span class="num mut">${esc(driveFmtBytes(v))}</span>` : `<span class="mut">—</span>`;
+  }
+  if (sortCol === "d7") {
+    const v = node?.d7 ?? owner?.d7;
+    return v != null ? `<span class="num">${heatNum(heat, dGB(v))}</span>` : `<span class="mut">—</span>`;
+  }
+  const v24 = node?.d24 ?? owner?.d24;
+  if (v24 != null) return `<span class="num">${heatNum(heat, dGB(v24))}</span>`;
+  const v7 = node?.d7 ?? owner?.d7;
+  return v7 != null ? `<span class="num mut">${esc(dGB(v7))}</span>` : `<span class="mut">—</span>`;
+}
+function diskTreeRowSortVal(item, sortCol) {
+  const n = item.node, o = item.owner;
+  if (sortCol === "d24") return Number(n?.d24 ?? o?.d24 ?? -Infinity);
+  if (sortCol === "d7") return Number(n?.d7 ?? o?.d7 ?? -Infinity);
+  if (sortCol === "cold") return Number(n?.cold ?? o?.cold ?? -Infinity);
+  return Number(n?.b ?? o?.b ?? -1);
+}
+function diskTreeSubRowsHtml(parentNode, level, ctx) {
+  if (level > 3) return "";
+  const pack = diskTreeChildrenOf(ctx.K, ctx.domId, parentNode.node_id, ctx.td);
+  if (pack.err) {
+    return `<div class="stg-tr-note rn-err sm" style="padding-left:${level * 16 + 10}px">加载失败：${esc(pack.err)} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(ctx.domId)}" data-nid="${esc(parentNode.node_id)}">重试</button></div>`;
+  }
+  if (!pack.children.length) {
+    return `<div class="stg-tr-note sm mut" style="padding-left:${level * 16 + 10}px">${pack.loading ? "子目录加载中…" : "暂无子目录明细"}</div>`;
+  }
+  const sorted = pack.children.slice().sort((a, b) => (b.b || 0) - (a.b || 0) || String(a.name || "").localeCompare(String(b.name || "")));
+  const maxB = Math.max(1, ...sorted.map(x => Number(x.b) || 0));
+  const ownerName = parentNode.kind === "person" ? parentNode.name : (parentNode.kind === "public" ? "公共" : (ctx.ownerName || parentNode.name));
+  const nextAnc = [...ctx.ancestors, parentNode.node_id];
+  return sorted.map(ch => {
+    const canExp = !!(ch.has_children && level < 3);
+    const isOpen = canExp && STG_TM_OPEN.has(ch.node_id);
+    const isSel = STG_TM_SEL === ch.node_id;
+    const hlKey = diskTmHlKey(ch);
+    const isHi = hlKey && STG_TM_HI === hlKey;
+    const fill = diskTreemapFill(ch, ctx.mode, ownerName);
+    const pctW = ch.b > 0 ? Math.max(2, Math.min(100, (100 * ch.b) / maxB)) : 0;
+    const expBtn = canExp
+      ? `<button type="button" class="stg-tr-exp" data-tm-toggle="${esc(ch.node_id)}" data-dom="${esc(ctx.domId)}" aria-expanded="${isOpen}" aria-label="${esc(isOpen ? "收起" : "展开")}">${isOpen ? "▾" : "▸"}</button>`
+      : `<span class="stg-tr-exp-sp" aria-hidden="true"></span>`;
+    const drwHref = ch.kind !== "unscanned" && ch.node_id
+      ? DH.disk(ownerName, ctx.domId, ch.node_id)
+      : "";
+    const drwBtn = drwHref && !ctx.readOnly
+      ? `<button type="button" class="stg-tr-ico" data-drw="${esc(drwHref)}" aria-label="${esc(`打开 ${ch.name} 存储明细`)}" ${tip("打开存储明细抽屉")}>↗</button>`
+      : "";
+    const metricHtml = diskTreeMetricHtml(ch, null, ctx.sortCol, null);
+    const nmText = ch.kind === "category" ? (STG_PUB_CAT_LABELS[ch.name] || ch.name) : ch.name;
+    const rowHtml = `<div class="stg-tr stg-tr-sub stg-tr-l${level}${isSel ? " is-sel" : ""}${isHi ? " is-hl" : ""}" data-tm-row="${esc(ch.node_id)}" data-tm-sel="${esc(ch.node_id)}" data-tm-has="${canExp ? "1" : "0"}" data-tm-anc="${esc(nextAnc.join(","))}" data-dom="${esc(ctx.domId)}"${hlKey ? ` data-tm-hl="${esc(hlKey)}"` : ""} style="--tr-lv:${level}">
+      <div class="stg-tr-l">${expBtn}<span class="stg-tr-nm" ${tip(ch.name || "")}>${esc(nmText || "")}</span></div>
+      <div class="stg-tr-sz"><span class="num nw">${ch.b == null ? "待扫描" : esc(driveFmtBytes(ch.b))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span></div>
+      <div class="stg-tr-m sm nw">${metricHtml}</div>
+      <div class="stg-tr-acts">${drwBtn}</div>
+    </div>`;
+    return rowHtml + (isOpen ? diskTreeSubRowsHtml(ch, level + 1, {...ctx, ownerName, ancestors: nextAnc}) : "");
+  }).join("") + (pack.remaining > 0 ? `<div class="stg-tr-note sm mut" style="padding-left:${level * 16 + 10}px">还有 ${pack.remaining} 个较小子项</div>` : "");
+}
+function diskTreePaneHtml(K, domId, td, opts = {}) {
+  const isUser = !!(LIVE && ME && !ME.admin);
+  const sortCol = ["b", "d24", "d7", "cold"].includes(DK_SORT.col) ? DK_SORT.col : "b";
+  const sortDir = DK_SORT.dir >= 0 ? 1 : -1;
+  const {byName, pubOwner} = diskOwnerMetaMap(K);
+  const topNodes = (td.children || []).filter(c => c && c.kind !== "unscanned");
+  const seenOwners = new Set();
+  const entries = topNodes.map(node => {
+    const owner = node.kind === "person" ? byName.get(node.name) : (node.kind === "public" ? pubOwner : null);
+    if (owner) seenOwners.add(owner.name);
+    return {node, owner};
+  });
+  if (!isUser && !STG_TM_ZOOM.length && Array.isArray(K?.owners)) {
+    for (const o of K.owners) {
+      if (!o || seenOwners.has(o.name)) continue;
+      if (o.t0 == null && !(o.pending > 0)) continue;
+      if (o.t0 != null && o.b > 0 && topNodes.length) continue;
+      entries.push({node: null, owner: o});
+    }
+  }
+  entries.sort((a, b) => {
+    const aPend = a.node?.b == null && a.owner?.t0 == null ? 1 : 0;
+    const bPend = b.node?.b == null && b.owner?.t0 == null ? 1 : 0;
+    if (aPend !== bPend) return aPend - bPend;
+    const aMisc = a.node?.kind === "misc" ? 1 : 0;
+    const bMisc = b.node?.kind === "misc" ? 1 : 0;
+    if (sortCol === "b" && aMisc !== bMisc) return aMisc - bMisc;
+    const diff = (diskTreeRowSortVal(a, sortCol) - diskTreeRowSortVal(b, sortCol)) * sortDir;
+    return diff || ((b.node?.b ?? b.owner?.b ?? 0) - (a.node?.b ?? a.owner?.b ?? 0));
+  });
+  const maxB = Math.max(1, ...entries.map(e => Number(e.node?.b ?? e.owner?.b) || 0));
+  const sortBtns = [["b", "占用"], ["d24", "24h"], ["d7", "7天"], ["cold", "90天"]].map(([col, lbl]) => {
+    const on = sortCol === col;
+    const arr = on ? (sortDir < 0 ? " ↓" : " ↑") : "";
+    return `<button type="button" class="stg-sort-btn${on ? " on" : ""}" data-dksort="${col}" aria-pressed="${on}">${lbl}${arr}</button>`;
+  }).join("");
+  const rowsHtml = entries.map(({node, owner}) => {
+    const isPending = !node && owner?.t0 == null;
+    const nm = node ? node.name : owner.name;
+    const kind = node ? node.kind : (owner.public ? "public" : (owner.person ? "person" : "directory"));
+    const bytes = node?.b != null ? node.b : (owner?.t0 != null ? owner.b : null);
+    const fill = node ? diskTreemapFill(node, opts.mode, opts.ctxOwner) : {bg: DKC(owner.name)};
+    const heat = owner && owner.t0 != null ? diskHeat(owner, burstOf(owner.name, K), K) : null;
+    const canExp = !!(node && node.has_children);
+    const isOpen = canExp && STG_TM_OPEN.has(node.node_id);
+    const isSel = !!(node && STG_TM_SEL === node.node_id);
+    const hlKey = node ? diskTmHlKey(node) : (owner?.public ? "" : `owner:${owner.name}`);
+    const isHi = hlKey && STG_TM_HI === hlKey;
+    const pctW = bytes != null && bytes > 0 ? Math.max(2, Math.min(100, (100 * bytes) / maxB)) : 0;
+    const drwTarget = owner ? owner.name : (kind === "public" ? "公共" : nm);
+    const drwHref = !isUser
+      ? (node && kind !== "person" && kind !== "public" && !owner ? DH.disk(drwTarget, domId, node.node_id) : DH.disk(drwTarget, domId))
+      : "";
+    const expBtn = canExp
+      ? `<button type="button" class="stg-tr-exp" data-tm-toggle="${esc(node.node_id)}" data-dom="${esc(domId)}" aria-expanded="${isOpen}" aria-label="${esc(isOpen ? "收起" : "展开")}">${isOpen ? "▾" : "▸"}</button>`
+      : `<span class="stg-tr-exp-sp" aria-hidden="true"></span>`;
+    const tags = [
+      owner?.public && nm !== "公共资源" ? `<span class="badge b-pub nw">公共资源</span>` : "",
+      owner && !owner.public && !owner.person ? `<span class="sm mut nw">目录</span>` : "",
+      owner?.over ? `<span class="badge b-bad tag-sm" ${tip(`超过提醒线 ${owner.limit} GiB`)}>超线</span>` : "",
+      heat ? heatTag(heat) : "",
+    ].filter(Boolean).join("");
+    const zoomBtn = canExp
+      ? `<button type="button" class="stg-tr-ico stg-tr-zoom" data-tm-zoom="${esc(node.node_id)}" data-tm-name="${esc(nm)}" data-tm-kind="${esc(kind)}" data-dom="${esc(domId)}" aria-label="${esc(`放大 ${nm}`)}" ${tip("在左图局部放大")}>⤢</button>`
+      : "";
+    const drwBtn = drwHref
+      ? `<button type="button" class="stg-tr-ico" data-drw="${esc(drwHref)}" aria-label="${esc(`打开 ${nm} 存储抽屉`)}" ${tip("打开独立存储抽屉")}>↗</button>`
+      : "";
+    const rowAttrs = node
+      ? `data-tm-row="${esc(node.node_id)}" data-tm-sel="${esc(node.node_id)}" data-tm-has="${canExp ? "1" : "0"}" data-dom="${esc(domId)}"`
+      : (drwHref ? `data-drw="${esc(drwHref)}"` : "");
+    const metricHtml = isPending
+      ? `<span class="sm mut">待扫(${owner.pending})</span>`
+      : diskTreeMetricHtml(node, owner, sortCol, heat);
+    const mainRow = `<div class="stg-tr stg-tr-l1${heat ? " heat-" + heat.lv : ""}${isSel ? " is-sel" : ""}${isHi ? " is-hl" : ""}${isPending ? " is-pend" : ""}" ${rowAttrs}${hlKey ? ` data-tm-hl="${esc(hlKey)}"` : ""}>
+      <div class="stg-tr-l">${expBtn}<i class="dot" style="background:${fill.bg}"></i><b class="stg-tr-nm" ${tip(nm)}>${esc(nm)}</b>${tags}</div>
+      <div class="stg-tr-sz"><span class="num nw">${bytes == null ? "待扫描" : esc(driveFmtBytes(bytes))}</span><span class="stg-tr-bar"><i style="width:${pctW.toFixed(1)}%;background:${fill.bg}"></i></span></div>
+      <div class="stg-tr-m sm nw">${metricHtml}</div>
+      <div class="stg-tr-acts">${zoomBtn}${drwBtn}</div>
+    </div>`;
+    const subRows = isOpen
+      ? diskTreeSubRowsHtml(node, 2, {K, domId, td, mode: opts.mode, sortCol, ancestors: [], readOnly: isUser})
+      : "";
+    return mainRow + subRows;
+  }).join("");
+  const selfOwner = isUser && K ? diskSelfOwners(K).me : null;
+  const userSelfFallback = isUser && K && !topNodes.length && selfOwner
+    ? `<div class="stg-self-fallback"><div class="stg-bp-hd sm"><b>本人目录</b><span class="mut">只读</span></div>${diskOwner(selfOwner.name, false, {domain: domId, compactSummary: true})}</div>`
+    : "";
+  const userEmptySelf = isUser && K && !selfOwner
+    ? `<div class="sm mut stg-self-empty">${K.person ? `共享盘上暂无归属 ${esc(K.person)} 的目录。` : "共享盘上暂无本人目录。"}</div>`
+    : "";
+  const byPersonHtml = isUser && K ? diskByPersonCard(K, selfOwner, {embedded: true}) : "";
+  const footHint = !isUser
+    ? `<div class="sm mut stg-tree-foot">点行聚焦并展开子目录 · 点 ↗ 开存储抽屉</div>`
+    : "";
+  return `<div class="stg-tree-pane" data-stg-tree-pane="1">
+    <div class="stg-sort-bar"><span class="sm mut">排序</span><div class="stg-sort-btns">${sortBtns}</div></div>
+    <div class="stg-tree-list">${rowsHtml || userSelfFallback || `<div class="empty">${td.loading ? "加载中…" : "暂无已统计目录。"}</div>`}${userEmptySelf}</div>
+    ${byPersonHtml}
+    ${footHint}
+  </div>`;
+}
+function diskWideTableHtml(K, domId) {
+  if (!K?.owners?.length) {
+    return `<div class="empty">当前存储域暂无按人汇总表。</div>`;
+  }
+  const diskOwnerCell = (o, h) => {
+    const dirsAll = (o.dirs || []).map(diskDirName).join("、");
+    if (o.public) {
+      const pubTip = `公共归属与系统目录${dirsAll ? "：" + dirsAll : ""}\n点开查看目录明细与调整归属`;
+      const sub = diskPubDirsText(o.dirs, 4);
+      return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b> <span class="badge b-pub nw" ${tip(pubTip)}>公共资源</span>${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}${sub ? `<div class="sm mut dk-pub-dirs" ${tip(dirsAll)}>${esc(sub)}</div>` : ""}`;
+    }
+    const dirTag = o.person ? "" : ` <span class="sm mut nw"${o.t0 == null ? "" : ` ${tip("不在人员名单里：按目录名列出；点开可以归给某人或「公共」")}`}>目录</span>`;
+    return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${dirTag}${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}`;
+  };
+  const sortCol = ["b", "d24", "d7", "cold"].includes(DK_SORT.col) ? DK_SORT.col : "b";
+  const sortDir = DK_SORT.dir >= 0 ? 1 : -1;
+  const visOwners = K.owners.filter(o => o.t0 != null || o.pending > 0).slice().sort((a, b) => {
+    const aNull = a.t0 == null ? 1 : 0, bNull = b.t0 == null ? 1 : 0;
+    if (aNull !== bNull) return aNull - bNull;
+    const diff = ((a[sortCol] || 0) - (b[sortCol] || 0)) * sortDir;
+    return diff || ((b.b || 0) - (a.b || 0));
+  });
+  const maxB = Math.max(1, ...visOwners.map(o => o.b || 0));
+  const sortTh = (col, lbl, cls = "") => {
+    const on = sortCol === col;
+    const aria = on ? (sortDir < 0 ? "descending" : "ascending") : "none";
+    const arr = on ? (sortDir < 0 ? "↓" : "↑") : "↕";
+    return `<th class="dk-sort${on ? " on" : ""}${cls ? " " + cls : ""}" aria-sort="${aria}"><button type="button" class="dk-th-btn" data-dksort="${col}">${lbl}<span class="dk-sarr" aria-hidden="true">${arr}</span></button></th>`;
+  };
+  const rows = visOwners.map(o => {
+    const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name, K), K);
+    const hlKey = o.public ? "" : `owner:${o.name}`;
+    const isHi = hlKey && STG_TM_HI === hlKey;
+    const hlAttr = hlKey ? ` data-tm-hl="${esc(hlKey)}"` : "";
+    const drwHref = DH.disk(o.name, domId);
+    return o.t0 == null ? `<tr class="link${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
+      <td>${diskOwnerCell(o, null)}</td>
+      <td colspan="8" class="sm mut">还没扫（${o.pending} 个目录排着）</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
+      <td>${diskOwnerCell(o, h)}</td>
+      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / maxB, bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dk">${GB(o.b)}</span></div></td>
+      <td class="r">${heatNum(h, dGB(o.d24))}</td><td class="r hide-sm">${heatNum(h, dGB(o.d7))}</td><td class="hide-sm">${mini(o.spark, DKC(o.name))}</td>
+      <td class="r" ${tip("最后修改在 90 天以前的文件")}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
+      <td class="r sm mut" ${tip(o.pending ? `还有 ${o.pending} 个目录没扫` : "这人各目录里最久没重扫的那个")}>${o.pending ? `还差 ${o.pending} 个` : ago(o.t0)}</td></tr>`;
+  }).join("");
+  return `<div class="scroll"><table class="dkp"><tr><th>人</th>${sortTh("b", "占用")}${sortTh("d24", "24 小时", "r")}${sortTh("d7", "7 天", "r hide-sm")}<th class="hide-sm">近 30 天</th>${sortTh("cold", "90 天没改", "r")}<th class="r hide-sm">文件数</th><th class="r hide-sm">最近修改</th><th class="r">统计于</th></tr>${rows}</table></div>`;
+}
+function diskWorkspaceSection(K, domId = diskActiveDomainId(K)) {
   const td = diskTreeData(K, domId);
   const dom = diskActiveDomain(K || D.disk);
   const rootLabel = diskDomainLabel(dom);
+  const isUser = !!(LIVE && ME && !ME.admin);
+  const curDepth = diskTreeDepthNorm(STG_TM_DEPTH);
   const curMode = ["owner", "cold", "d7"].includes(STG_TM_MODE) ? STG_TM_MODE : "owner";
-  const curView = STG_TM_VIEW === "list" ? "list" : "map";
+  const hasWideTable = !isUser && !!(K?.owners?.length);
+  const curView = (STG_TM_VIEW === "table" && hasWideTable) ? "table" : (STG_TM_VIEW === "map" ? "map" : "split");
   const children = (td.children || []).filter(c => c && c.b != null && c.b > 0)
     .slice()
     .sort((a, b) => (b.b || 0) - (a.b || 0) || String(a.name || "").localeCompare(String(b.name || "")));
-  const pendingChildren = (td.children || []).filter(c => c && (c.b == null || c.b <= 0));
   const loadedB = children.reduce((a, c) => a + (c.b || 0), 0);
   const totalB = td.node?.b != null && td.node.b > loadedB ? Number(td.node.b) : loadedB;
   const unloadedB = td.remaining > 0 && td.node?.b != null ? Math.max(0, Number(td.node.b) - loadedB) : 0;
-  const mapItems = unloadedB > 0
+  let mapItems = unloadedB > 0
     ? [...children, {node_id: "__unloaded__", name: `未加载 ${td.remaining} 项`, kind: "unscanned", b: unloadedB, has_children: false, is_unloaded: true, unloaded_count: td.remaining}]
-    : children;
-  const ctxOwner = STG_TM_PATH.find(s => s.kind === "person")?.name || (STG_TM_PATH[0]?.kind === "public" ? "公共" : "");
-
-  // 面包屑导航（超过 3 级在窄屏折叠中间层）
-  const crumbs = [{node_id: "", name: rootLabel, depth: -1}, ...STG_TM_PATH.map((x, i) => ({...x, depth: i}))];
-  const crumbHtml = `<nav class="tm-crumbs sm" aria-label="目录层级">${crumbs.map((c, i) => {
-    const last = i === crumbs.length - 1;
-    const mid = i > 0 && i < crumbs.length - 2 && crumbs.length > 3;
-    const cls = `tm-crumb${last ? " on" : ""}${mid ? " hide-sm" : ""}`;
-    return `${i > 0 ? `<span class="tm-csep${mid ? " hide-sm" : ""}" aria-hidden="true">/</span>` : ""}${last
-      ? `<span class="${cls}" aria-current="location">${esc(c.name)}</span>`
-      : `<button type="button" class="${cls}" data-tm-crumb="${c.depth}">${esc(c.name)}</button>`}`;
-  }).join("")}</nav>`;
-
-  const viewSeg = `<div class="seg" role="radiogroup" aria-label="空间分布视图">
-    <button type="button" role="radio" aria-checked="${curView === "map"}" class="${curView === "map" ? "on" : ""}" data-stg-tview="map">矩形图</button>
-    <button type="button" role="radio" aria-checked="${curView === "list"}" class="${curView === "list" ? "on" : ""}" data-stg-tview="list">列表</button>
-  </div>`;
-  const modeSeg = `<div class="seg" role="radiogroup" aria-label="着色方式">
+    : children.slice();
+  if (isUser && !STG_TM_ZOOM.length && K?.df?.used != null && !mapItems.some(x => x.kind === "unscanned")) {
+    const otherB = Math.max(0, K.df.used - loadedB);
+    if (otherB > GIB) {
+      mapItems.push({node_id: "__other_used__", name: "其他已用", kind: "unscanned", b: otherB, has_children: false});
+    }
+  }
+  const ctxOwner = STG_TM_ZOOM.find(s => s.kind === "person")?.name || (STG_TM_ZOOM[0]?.kind === "public" ? "公共" : "");
+  const depthSeg = curView !== "table" ? `<div class="seg stg-depth-seg" role="radiogroup" aria-label="嵌套深度">
+    ${[1, 2, 3].map(d => `<button type="button" role="radio" aria-checked="${curDepth === d}" class="${curDepth === d ? "on" : ""}" data-stg-tdepth="${d}">${d}层</button>`).join("")}
+  </div>` : "";
+  const modeSeg = curView !== "table" ? `<div class="seg" role="radiogroup" aria-label="着色方式">
     <button type="button" role="radio" aria-checked="${curMode === "owner"}" class="${curMode === "owner" ? "on" : ""}" data-stg-tmode="owner">归属</button>
     <button type="button" role="radio" aria-checked="${curMode === "cold"}" class="${curMode === "cold" ? "on" : ""}" data-stg-tmode="cold">90天未改</button>
     <button type="button" role="radio" aria-checked="${curMode === "d7"}" class="${curMode === "d7" ? "on" : ""}" data-stg-tmode="d7">7天增长</button>
+  </div>` : "";
+  const viewSeg = `<div class="seg" role="radiogroup" aria-label="展示视图">
+    <button type="button" role="radio" aria-checked="${curView === "split"}" class="${curView === "split" ? "on" : ""}" data-stg-tview="split">联动</button>
+    <button type="button" role="radio" aria-checked="${curView === "map"}" class="${curView === "map" ? "on" : ""}" data-stg-tview="map">全图</button>
+    ${hasWideTable ? `<button type="button" role="radio" aria-checked="${curView === "table"}" class="${curView === "table" ? "on" : ""}" data-stg-tview="table">宽表</button>` : ""}
   </div>`;
-
-  // 当前层级若为人员或叶子/子目录，提供直接打开独立存储抽屉的入口
-  const activeStep = STG_TM_PATH.length ? STG_TM_PATH[STG_TM_PATH.length - 1] : null;
-  const openDetailBtn = activeStep && (activeStep.kind === "person" || activeStep.kind === "public")
-    ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.disk(activeStep.kind === "public" ? "公共" : activeStep.name, domId))}">查看明细 →</button>`
-    : "";
-
-  // 尚未对账提示（只提示总盘差额，不归给任何人或公共资源）
-  const reconcileHtml = !STG_TM_PATH.length && K?.df?.used != null && totalB > 0
+  const zoomBar = STG_TM_ZOOM.length ? (() => {
+    const crumbs = [{node_id: "", name: rootLabel, depth: -1}, ...STG_TM_ZOOM.map((x, i) => ({...x, depth: i}))];
+    const lastStep = STG_TM_ZOOM[STG_TM_ZOOM.length - 1];
+    const drwBtn = !isUser && (lastStep.kind === "person" || lastStep.kind === "public")
+      ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.disk(lastStep.kind === "public" ? "公共" : lastStep.name, domId))}">明细抽屉 ↗</button>`
+      : "";
+    return `<div class="tm-zoom-bar">
+      <button type="button" class="btn mini-btn" data-tm-crumb="-1">← 回到全盘</button>
+      <nav class="tm-crumbs sm" aria-label="放大层级">${crumbs.map((c, i) => {
+        const last = i === crumbs.length - 1;
+        return `${i > 0 ? `<span class="tm-csep" aria-hidden="true">/</span>` : ""}${last
+          ? `<span class="tm-crumb on" aria-current="location">${esc(c.name)}</span>`
+          : `<button type="button" class="tm-crumb" data-tm-crumb="${c.depth}">${esc(c.name)}</button>`}`;
+      }).join("")}</nav>
+      <span class="sp"></span>${drwBtn}
+    </div>`;
+  })() : "";
+  const reconcileHtml = !STG_TM_ZOOM.length && !isUser && K?.df?.used != null && totalB > 0
     ? (() => {
         const diff = K.df.used - totalB;
         if (Math.abs(diff) <= GIB) return "";
-        if (diff > 0) return `<div class="sm mut tm-reconcile">文件系统已用 ${esc(driveFmtBytes(K.df.used))} · 目录已统计 ${esc(driveFmtBytes(totalB))} · 尚未对账 ${esc(driveFmtBytes(diff))}</div>`;
-        return `<div class="sm mut tm-reconcile">目录已统计 ${esc(driveFmtBytes(totalB))} 高于文件系统已用 ${esc(driveFmtBytes(K.df.used))}（存在扫描时差或硬链接重叠，矩形按已统计占比绘制）</div>`;
+        if (diff > 0) return `<div class="sm mut tm-reconcile">文件系统已用 ${esc(driveFmtBytes(K.df.used))} · 目录已统计 ${esc(driveFmtBytes(totalB))} · 未对账 ${esc(driveFmtBytes(diff))}</div>`;
+        return `<div class="sm mut tm-reconcile">目录已统计 ${esc(driveFmtBytes(totalB))} 高于文件系统已用 ${esc(driveFmtBytes(K.df.used))}（扫描时差或硬链接重叠）</div>`;
       })()
     : "";
-
-  const listRows = children.map(c => {
-    const pctNum = totalB > 0 ? (100 * c.b / totalB) : 0;
-    const fill = diskTreemapFill(c, curMode, ctxOwner);
-    const hlKey = c.kind === "person" ? `owner:${c.name}` : `node:${c.node_id}`;
-    const isHi = STG_TM_HI === hlKey;
-    const meta = [
-      c.d7 != null ? `7天 ${dGB(c.d7)} GiB` : "",
-      c.cold != null ? `90天未改 ${driveFmtBytes(c.cold)}` : "",
-    ].filter(Boolean).join(" · ");
-    const goAttr = c.has_children
-      ? `data-tm-node="${esc(c.node_id)}" data-tm-name="${esc(c.name)}" data-tm-has="1" data-tm-kind="${esc(c.kind || "")}" data-tm-own="${esc(c.kind === "person" ? c.name : (c.owner || ctxOwner || ""))}" data-dom="${esc(domId)}"`
-      : `data-drw="${esc(DH.disk(c.kind === "person" ? c.name : (c.owner || ctxOwner || c.name), domId, c.node_id))}"`;
-    return `<div class="tm-li${isHi ? " is-hl" : ""}" tabindex="0" role="button" ${goAttr} data-tm-hl="${esc(hlKey)}">
-      <div class="tm-li-top">
-        <span class="tm-li-nm"><i class="dot" style="background:${fill.bg}"></i><b>${esc(c.name)}</b>${c.has_children ? `<span class="tm-li-sub mut sm">可下钻</span>` : ""}</span>
-        <span class="num sm nw"><b>${esc(driveFmtBytes(c.b))}</b> <span class="mut">${pctNum.toFixed(1)}%</span></span>
-      </div>
-      <div class="tm-li-bar">${segBar([{w: Math.max(1, pctNum), bg: fill.bg}], {cls: "bar thin"})}</div>
-      ${meta ? `<div class="tm-li-meta sm mut">${esc(meta)}</div>` : ""}
-    </div>`;
-  }).join("") + pendingChildren.map(c => `<div class="tm-li is-pending"><div class="tm-li-top"><span class="tm-li-nm"><i class="dot hatch" style="background:var(--tm-unk)"></i><b>${esc(c.name)}</b></span><span class="sm mut">待扫描</span></div></div>`).join("");
-
   const moreHtml = td.remaining > 0
     ? `<div class="stg-more-row"><button type="button" class="btn mini-btn" data-stg-more="tree" data-dom="${esc(domId)}" data-nid="${esc(td.nodeId || "")}" ${td.loading ? "disabled" : ""}>${td.loading ? "加载中…" : `加载更多（还有 ${td.remaining} 项）`}</button></div>`
     : "";
@@ -1232,21 +1830,33 @@ function diskTreemapSection(K, domId = diskActiveDomainId(K)) {
     ? `<div class="rn-err sm" style="margin-bottom:6px">目录树加载失败：${esc(td.err)} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(domId)}" data-nid="${esc(td.nodeId || "")}">重试</button></div>`
     : "";
   const emptyHtml = `<div class="empty">${td.loading && !children.length ? "空间分布加载中…" : (td.err ? "请重试加载目录树。" : "当前层级暂无已统计的占用明细。")}</div>`;
-  const mapHtml = mapItems.length
+  const pathPrefix = STG_TM_ZOOM.map(x => x.name).join(" / ");
+  const mapW = curView === "map" ? 1080 : 740;
+  const mapH = curView === "map" ? 440 : 420;
+  const mapBlock = mapItems.length
     ? `<div class="tm-canvas">
-        ${diskTreemapSvg(mapItems, 720, 280, curMode, {cls: "tm-svg tm-svg-dsk", maxItems: 18, minFrac: 0.012, idSuffix: "d", domId, ctxOwner})}
-        ${diskTreemapSvg(mapItems, 320, 190, curMode, {cls: "tm-svg tm-svg-mob", maxItems: 6, minFrac: 0.025, idSuffix: "m", domId, ctxOwner})}
+        ${diskTreemapSvg(mapItems, mapW, mapH, curMode, {cls: "tm-svg tm-svg-dsk", maxItems: 18, minFrac: 0.01, idSuffix: "d", domId, ctxOwner, depth: curDepth, K, td, pathPrefix})}
+        ${diskTreemapSvg(mapItems, 340, 200, curMode, {cls: "tm-svg tm-svg-mob", maxItems: 6, minFrac: 0.025, idSuffix: "m", domId, ctxOwner, depth: 1, K, td, pathPrefix})}
       </div>${diskTreemapLegend(curMode)}`
     : emptyHtml;
-
-  return `<section class="card stg-tm-card" data-stg-tm="1" data-tm-mode="${curMode}" data-tm-view="${curView}">
-    <div class="chd wrap"><b>空间分布</b>${openDetailBtn}<span class="sp"></span>${viewSeg}</div>
-    <div class="tm-bar">${crumbHtml}${modeSeg}</div>
-    ${errHtml}
-    ${curView === "map" ? mapHtml : ""}
-    ${children.length || pendingChildren.length ? `<div class="tm-list${curView === "list" ? " is-full" : ""}">${listRows}</div>` : (curView === "list" ? emptyHtml : "")}
-    ${moreHtml}
-    ${reconcileHtml}
+  let bodyHtml = "";
+  if (curView === "table") {
+    bodyHtml = diskWideTableHtml(K, domId);
+  } else if (curView === "map") {
+    bodyHtml = `<div class="stg-ws-map-only">${mapBlock}${moreHtml}${reconcileHtml}</div>`;
+  } else {
+    bodyHtml = `<div class="stg-ws-grid">
+      <div class="stg-ws-left">${mapBlock}${moreHtml}${reconcileHtml}</div>
+      <div class="stg-ws-right">${diskTreePaneHtml(K, domId, td, {mode: curMode, ctxOwner})}</div>
+    </div>`;
+  }
+  return `<section class="card stg-ws-card" data-stg-tm="1" data-tm-depth="${curDepth}" data-tm-mode="${curMode}" data-tm-view="${curView}">
+    <div class="chd wrap stg-ws-hd">
+      <b>空间分布与明细</b>${helpTip("disk_overview")}
+      <span class="sp"></span>
+      <div class="stg-ws-ctrl">${depthSeg}${modeSeg}${viewSeg}</div>
+    </div>
+    ${zoomBar}${errHtml}${bodyHtml}
   </section>`;
 }
 
@@ -1778,7 +2388,7 @@ function colabPoolDriveStrip(pool) {
   </div>`;
 }
 
-function diskByPersonCard(K, me) {
+function diskByPersonCard(K, me, opts = {}) {
   const raw = Array.isArray(K?.by_person) ? K.by_person : [];
   const list = raw.filter(r => r && typeof r.name === "string" && r.name && typeof r.b === "number" && Number.isFinite(r.b) && r.b >= 0);
   if (!list.length) return "";
@@ -1793,8 +2403,72 @@ function diskByPersonCard(K, me) {
       + `<td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * r.b / maxB, bg: col}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dk">${GB(r.b)} GiB</span></div></td>`
       + `<td class="r sm num mut">${pct}</td></tr>`;
   }).join("");
+  if (opts.embedded) {
+    return `<div class="stg-bp-box" data-disk-by-person="1">
+      <div class="stg-bp-hd sm"><b>按人占用</b><span class="mut">同盘成员总额（只读）</span></div>
+      <div class="scroll"><table class="dku storage-bktbl dk-by-person"><tr><th>成员</th><th>占用总额</th><th class="r">占全盘</th></tr>${rows}</table></div>
+    </div>`;
+  }
   return `<div class="card" data-disk-by-person="1"><div class="chd wrap"><b>按人占用</b><span class="sm mut">同盘成员占用总额（只读 · 单位 GiB，不含他人目录明细）</span></div>`
     + `<div class="scroll"><table class="dku storage-bktbl dk-by-person"><tr><th>成员</th><th>占用总额</th><th class="r">占全盘</th></tr>${rows}</table></div></div>`;
+}
+
+function diskOverviewStripOpts(K, dom) {
+  if (dom && dom.kind === "local") {
+    const effDf = dom.df || null;
+    if (!effDf) return null;
+    const usedB = effDf.used ?? (effDf.total != null && effDf.free != null ? Math.max(0, effDf.total - effDf.free) : 0);
+    return {
+      strip: true,
+      title: diskDomainLabel(dom),
+      help: helpTip("disk_overview"),
+      stripMainHtml: `<span class="stg-ov-used num"><b>${GB(usedB)}</b> <span class="mut">/ ${GB(effDf.total)} GiB</span></span><span class="sm mut num">剩 ${GB(effDf.free)} GiB</span>`,
+      stripStatsHtml: `<span class="mut">独立主机工作盘</span><span>待扫 <b>${dom.pending || 0}</b></span>${dom.at ? `<span class="mut">同步于 ${esc(ago(dom.at))}</span>` : ""}`,
+      barHtml: storageBar([seg(effDf.total > 0 ? 100 * usedB / effDf.total : 0, "var(--accent)", `已用 ${driveFmtBytes(usedB)}`, "")], {cls: "bar stg-ov-bar"}),
+    };
+  }
+  const df = K.df, eta = K.eta ?? K.eta7;
+  const lowSpace = df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days);
+  const al = [...(K.alerts || []), ...(K.error ? [{msg: K.error}] : [])];
+  const syncMeta = [K.scanner || "", K.at ? `${ago(K.at)}同步` : ""].filter(Boolean).join(" · ");
+  const scanTip = diskProg(K);
+  const scanNote = K.pending || K.yield
+    ? esc(`${K.pending ? `正在扫描目录（剩 ${K.pending} / ${K.units}）${K.now ? `：${K.now.slice((K.root || "").length + 1)}` : ""}` : ""}${K.pending && K.yield ? " · " : ""}${K.yield ? `此刻${K.yield}，暂缓新扫描` : ""}`)
+    : "";
+  const banners = al.length ? [{kind: "alerts", html: al.map(a => `<div class="stg-ov-al">⚠ ${esc(a.msg)}</div>`).join("")}] : [];
+  const mainHtml = `<span class="stg-ov-used num">已用 <b${lowSpace ? ' style="color:var(--bad)"' : ""}>${GB(df.used)}</b> <span class="mut">/ ${GB(df.total)} GiB</span></span>
+    <span class="sm num${lowSpace ? " stg-bad" : " mut"}">剩 ${GB(df.free)} GiB${eta != null ? ` · 约 ${eta} 天满` : ""}</span>`;
+  const isUser = !!(LIVE && ME && !ME.admin);
+  if (isUser) {
+    const {me, pub} = diskSelfOwners(K);
+    const meVal = me ? (me.t0 == null ? "待扫描" : `${GB(me.b)} GiB`) : "名下暂无目录";
+    const meSub = me && me.t0 != null && me.limit ? ` · 提醒线 ${me.limit} GiB` : "";
+    const burst = !!(me && burstOf(me.name, K));
+    const statsHtml = `<span${me?.over ? ' class="stg-bad"' : ""}>本人 <b>${esc(meVal)}</b>${meSub ? `<span class="mut">${esc(meSub)}</span>` : ""}</span>`
+      + (me && me.t0 != null ? `<span${burst ? ' class="stg-bad"' : ""}>24h <b>${dGB(me.d24)}G</b></span><span>90天未改 <b>${GB(me.cold)}G</b></span>` : "")
+      + (syncMeta ? `<span class="mut stg-ov-sync" ${tip(`${K.root || ""}\n${scanTip}`)}>${esc(syncMeta)}</span>` : "");
+    return {
+      strip: true,
+      help: helpTip("disk_overview"),
+      stripMainHtml: mainHtml,
+      stripStatsHtml: statsHtml,
+      barHtml: diskBarSelf(K, me, pub, {compact: true, legend: true}),
+      banners,
+      footHtml: scanNote,
+    };
+  }
+  const hasBurst = (K.alerts || []).some(a => a.key.startsWith("burst:"));
+  const statsHtml = `<span${hasBurst ? ' class="stg-bad"' : ""}>24h <b>${dGB(K.d24)}G</b></span><span>7天 <b>${dGB(K.d7)}G</b></span><span>90天未改 <b>${GB(K.cold)}G</b></span>`
+    + (syncMeta ? `<span class="mut stg-ov-sync" ${tip(`${K.root || ""}\n${scanTip}`)}>${esc(syncMeta)}</span>` : "");
+  return {
+    strip: true,
+    help: helpTip("disk_overview"),
+    stripMainHtml: mainHtml,
+    stripStatsHtml: statsHtml,
+    barHtml: diskBar(K, {compact: true, legend: false}),
+    banners,
+    footHtml: scanNote,
+  };
 }
 
 let DK_SORT = {col: "b", dir: -1};
@@ -1806,120 +2480,19 @@ function diskTab() {
   const K = diskDetailData(domId);
   const domSwitch = diskDomainSwitcherHtml(D.disk);
   if (dom && dom.kind === "local") {
-    const effDf = dom.df || null;
-    if (!effDf) return domSwitch + `<div class="card empty">尚未收到该独立主机的工作盘上报。</div>` + diskPublicSection(null, domId) + diskTreemapSection(null, domId);
-    const usedB = effDf.used ?? (effDf.total != null && effDf.free != null ? Math.max(0, effDf.total - effDf.free) : 0);
-    const localCard = storageOverviewCard({
-      title: diskDomainLabel(dom),
-      help: helpTip("disk_overview"),
-      sub: "独立主机持久工作盘",
-      card: true,
-      kpis: [
-        {k: "已用", v: `${GB(usedB)}<small> / ${GB(effDf.total)} GiB</small>`, sub: `剩 ${GB(effDf.free)} GiB`},
-        {k: "待扫描", v: `${dom.pending || 0}`, sub: dom.at ? `统计于 ${ago(dom.at)}` : "等待上报"},
-      ],
-      barHtml: storageBar([seg(effDf.total > 0 ? 100 * usedB / effDf.total : 0, "var(--accent)", `已用 ${driveFmtBytes(usedB)}`, "已用")], {}),
-    });
-    return domSwitch + localCard + diskPublicSection(null, domId) + diskTreemapSection(null, domId) + diskMiscFold(null, domId);
+    const ovOpts = diskOverviewStripOpts(null, dom);
+    const ovHtml = ovOpts ? storageOverviewCard(ovOpts) : `<div class="card empty">尚未收到该独立主机的工作盘上报。</div>`;
+    return domSwitch + ovHtml + diskPublicSection(null, domId) + diskWorkspaceSection(null, domId);
   }
   if (!K) {
     const detRec = STG_DET_CACHE.get(domId);
     const waitHtml = detRec?.err
       ? `<div class="card rn-err">存储域 ${esc(diskDomainLabel(dom || domId))} 加载失败：${esc(detRec.err)} <button type="button" class="lnk" data-stg-retry="detail" data-dom="${esc(domId)}">重试</button></div>`
       : `<div class="card empty">正在加载存储域 ${esc(diskDomainLabel(dom || domId))}…</div>`;
-    return domSwitch + waitHtml + diskPublicSection(null, domId) + diskTreemapSection(null, domId) + diskMiscFold(null, domId);
+    return domSwitch + waitHtml + diskPublicSection(null, domId) + diskWorkspaceSection(null, domId);
   }
   if (!K.df) return domSwitch + `<div class="card rn-err">${esc(K.error || "存储数据读不了")}</div>`;
-  const df = K.df, eta = K.eta ?? K.eta7;
-  const al = [...(K.alerts || []), ...(K.error ? [{msg: K.error}] : [])];
-  if (LIVE && ME && !ME.admin) {
-    const {me, pub} = diskSelfOwners(K);
-    const hasByPerson = Array.isArray(K.by_person) && K.by_person.length > 0;
-    const s = domSwitch + storageOverviewCard({
-      title: "容量总览",
-      help: helpTip("disk_overview"),
-      sub: `${esc(K.root)} · 总盘余量与本人占用`,
-      card: true,
-      kpis: [
-        {k: "总盘已用", v: `${GB(df.used)}<small> / ${GB(df.total)} GiB</small>`, sub: `剩 ${GB(df.free)} GiB${eta != null ? `，按近 ${K.eta != null ? "24 小时" : "7 天"}的速度约 ${eta} 天满` : "，最近没在涨"}`, bad: df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days)},
-        {k: "本人占用", v: me ? (me.t0 == null ? "待扫描" : `${GB(me.b)}<small> GiB</small>`) : "—", sub: me ? (me.t0 == null ? `还有 ${me.pending} 个目录排着` : `占全盘 ${Math.round(100 * me.b / df.total)}%${me.limit ? ` · 提醒线 ${me.limit} GiB` : ""}`) : "名下暂无目录", bad: !!me?.over},
-        {k: "本人近 24 小时", v: me && me.t0 != null ? `${dGB(me.d24)}<small> GiB</small>` : "—", sub: me && me.t0 != null ? `近 7 天 ${dGB(me.d7)} GiB` : "—", bad: !!(me && burstOf(me.name, K))},
-        {k: "本人 90 天没改过", v: me && me.t0 != null ? `${GB(me.cold)}<small> GiB</small>` : "—", sub: me && me.t0 != null ? `${me.n.toLocaleString()} 个文件` : "—"},
-      ],
-      barHtml: diskBarSelf(K, me, pub),
-      banners: al.length ? [{kind: "alerts", html: al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}] : [],
-      footHtml: esc(diskProg(K)),
-    });
-    const pubSec = diskPublicSection(K, domId);
-    const tmSec = diskTreemapSection(K, domId);
-    const byPersonCard = hasByPerson ? diskByPersonCard(K, me) : "";
-    const myCard = me
-      ? `<div class="card"><div class="chd wrap"><b>本人目录</b><span class="sm mut">只读</span></div>${diskOwner(me.name, false, {domain: domId})}</div>`
-      : `<div class="card empty">${K.person ? `共享盘上暂无归属 ${esc(K.person)} 的目录。` : "共享盘上暂无本人目录。"}</div>`;
-    return s + pubSec + tmSec + byPersonCard + myCard + diskMiscFold(K, domId);
-  }
-  const top = (k, n = 2) => K.owners.filter(o => o[k] > GIB / 20).sort((a, b) => b[k] - a[k]).slice(0, n).map(o => `${esc(o.name)} ${dGB(o[k])}`).join(" · ") || "没有明显增长";
-  let s = domSwitch + storageOverviewCard({
-    title: "容量总览",
-    help: helpTip("disk_overview"),
-    sub: `${esc(K.root)} · 每分钟读 df`,
-    card: true,
-    kpis: [
-      {k: "已用", v: `${GB(df.used)}<small> / ${GB(df.total)} GiB</small>`, sub: `剩 ${GB(df.free)} GiB${eta != null ? `，按近 ${K.eta != null ? "24 小时" : "7 天"}的速度约 ${eta} 天满` : "，最近没在涨"}`, bad: df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days)},
-      {k: "近 24 小时", v: `${dGB(K.d24)}<small> GiB</small>`, sub: top("d24"), bad: (K.alerts || []).some(a => a.key.startsWith("burst:"))},
-      {k: "近 7 天", v: `${dGB(K.d7)}<small> GiB</small>`, sub: top("d7")},
-      {k: "90 天没改过", v: `${GB(K.cold)}<small> GiB</small>`, sub: K.owners.filter(o => o.cold > GIB).sort((a, b) => b.cold - a.cold).slice(0, 2).map(o => `${esc(o.name)} ${GB(o.cold)}`).join(" · ") || "—"},
-    ],
-    barHtml: diskBar(K),
-    banners: al.length ? [{kind: "alerts", html: al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}] : [],
-    footHtml: esc(diskProg(K)),
-  });
-  s += diskPublicSection(K, domId);
-  s += diskTreemapSection(K, domId);
-  const diskOwnerCell = (o, h) => {
-    const dirsAll = (o.dirs || []).map(diskDirName).join("、");
-    if (o.public) {
-      const pubTip = `公共归属与系统目录${dirsAll ? "：" + dirsAll : ""}\n点开查看目录明细与调整归属`;
-      const sub = diskPubDirsText(o.dirs, 4);
-      return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b> <span class="badge b-pub nw" ${tip(pubTip)}>公共资源</span>${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}${sub ? `<div class="sm mut dk-pub-dirs" ${tip(dirsAll)}>${esc(sub)}</div>` : ""}`;
-    }
-    const dirTag = o.person ? "" : ` <span class="sm mut nw"${o.t0 == null ? "" : ` ${tip("不在人员名单里：按目录名列出；点开可以归给某人或「公共」")}`}>目录</span>`;
-    return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${dirTag}${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}`;
-  };
-  const sortCol = ["b", "d24", "d7", "cold"].includes(DK_SORT.col) ? DK_SORT.col : "b";
-  const sortDir = DK_SORT.dir >= 0 ? 1 : -1;
-  const visOwners = K.owners.filter(o => o.t0 != null || o.pending > 0).slice().sort((a, b) => {
-    const aNull = a.t0 == null ? 1 : 0, bNull = b.t0 == null ? 1 : 0;
-    if (aNull !== bNull) return aNull - bNull;
-    const diff = ((a[sortCol] || 0) - (b[sortCol] || 0)) * sortDir;
-    return diff || ((b.b || 0) - (a.b || 0));
-  });
-  const maxB = Math.max(1, ...visOwners.map(o => o.b || 0));
-  const sortTh = (col, lbl, cls = "") => {
-    const on = sortCol === col;
-    const aria = on ? (sortDir < 0 ? "descending" : "ascending") : "none";
-    const arr = on ? (sortDir < 0 ? "↓" : "↑") : "↕";
-    return `<th class="dk-sort${on ? " on" : ""}${cls ? " " + cls : ""}" aria-sort="${aria}"><button type="button" class="dk-th-btn" data-dksort="${col}">${lbl}<span class="dk-sarr" aria-hidden="true">${arr}</span></button></th>`;
-  };
-  const rows = visOwners.map(o => {
-    const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name, K), K);
-    const hlKey = o.public ? "" : `owner:${o.name}`;
-    const isHi = hlKey && STG_TM_HI === hlKey;
-    const hlAttr = hlKey ? ` data-tm-hl="${esc(hlKey)}"` : "";
-    const drwHref = DH.disk(o.name, domId);
-    return o.t0 == null ? `<tr class="link${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
-      <td>${diskOwnerCell(o, null)}</td>
-      <td colspan="8" class="sm mut">还没扫（${o.pending} 个目录排着）</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}${isHi ? " is-hl" : ""}" tabindex="0" data-drw="${esc(drwHref)}"${hlAttr}>
-      <td>${diskOwnerCell(o, h)}</td>
-      <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / maxB, bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw bar-val w-dk">${GB(o.b)}</span></div></td>
-      <td class="r">${heatNum(h, dGB(o.d24))}</td><td class="r hide-sm">${heatNum(h, dGB(o.d7))}</td><td class="hide-sm">${mini(o.spark, DKC(o.name))}</td>
-      <td class="r" ${tip("最后修改在 90 天以前的文件")}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
-      <td class="r sm mut" ${tip(o.pending ? `还有 ${o.pending} 个目录没扫` : "这人各目录里最久没重扫的那个")}>${o.pending ? `还差 ${o.pending} 个` : ago(o.t0)}</td></tr>`;
-  }).join("");
-  s += `<div class="card"><div class="chd wrap"><b>按人</b>${helpTip("disk_overview")}<span class="sm mut">单位 GiB · 点表头排序 · 点行看存储明细</span></div>
-    <div class="scroll"><table class="dkp"><tr><th>人</th>${sortTh("b", "占用")}${sortTh("d24", "24 小时", "r")}${sortTh("d7", "7 天", "r hide-sm")}<th class="hide-sm">近 30 天</th>${sortTh("cold", "90 天没改", "r")}<th class="r hide-sm">文件数</th><th class="r hide-sm">最近修改</th><th class="r">统计于</th></tr>${rows}</table></div></div>`;
-  s += diskMiscFold(K, domId);
-  return s;
+  return domSwitch + storageOverviewCard(diskOverviewStripOpts(K, dom)) + diskPublicSection(K, domId) + diskWorkspaceSection(K, domId);
 }
 // 人员卡上的一行
 function personDiskLine(n) {
@@ -1950,13 +2523,7 @@ function diskDrawer(d) {
 
   // 若指定了特定树节点（如叶子项目/资源节点），优先渲染或按需拉取服务端节点存储明细，不静默回退所属人员全部目录
   if (nodeId) {
-    const liveHit = [...STG_TREE_CACHE.values()].map(rec => rec?.data).find(data => data?.domain_id === domId && (data.node?.node_id === nodeId || (data.children || []).some(c => c.node_id === nodeId)));
-    const sameDom = !!(K && domId === diskDefaultDomainId(K));
-    const node = liveHit?.node?.node_id === nodeId
-      ? liveHit.node
-      : (liveHit?.children || []).find(c => c.node_id === nodeId)
-        || (!LIVE && sameDom && K?.tree?.nodes ? K.tree.nodes[nodeId] : null)
-        || null;
+    const node = diskTreeFindNodeInCache(domId, nodeId, K);
     if (node) {
       const kpis = `<div class="kpis stg-drw-kpis">
         <div class="kpi"><div class="k">占用</div><div class="v">${node.b == null ? "待扫描" : esc(driveFmtBytes(node.b))}</div></div>
@@ -1975,8 +2542,8 @@ function diskDrawer(d) {
         + `<div class="db">${dSec("占用摘要", kpis + kvHtml(metaRows))}</div>${foot}`;
     }
     if (LIVE && D.disk) {
-      ensureDiskTree(domId, nodeId);
-      const rec = STG_TREE_CACHE.get(`${domId}:${nodeId}`);
+      ensureDiskTree(domId, nodeId, 1);
+      const rec = diskTreeCacheGet(domId, nodeId, 1);
       const nodeBody = rec?.err
         ? `<div class="rn-err sm">节点明细加载失败：${esc(rec.err)} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(domId)}" data-nid="${esc(nodeId)}">重试</button></div>`
         : `<div class="empty">节点明细加载中…</div>`;

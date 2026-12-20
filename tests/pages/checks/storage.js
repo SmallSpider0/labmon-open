@@ -5,7 +5,7 @@ const {ADMIN_ME, mkCtx, run, fire} = require("./helpers.js").__dom || require(".
 module.exports = function registerStorageChecks(ctx) {
   const {t, ta, ok, has, clean, clone, ovSrc, OV, OVU, RR, NOW, ovCtx, accCtx, page, drw, el, J} = ctx;
 
-  t("overview", "PR7b 存储工作台：顶层入口改名、多存储域切换与四板块顺序（零原生 select）", () => {
+  t("overview", "存储页 v2：顶层入口、多存储域切换与三板块顺序（零原生 select）", () => {
     const O = ovCtx(OV, RR, "#/disk");
     const sd = el(O, "side").innerHTML;
     has(sd, 'href="#/disk"');
@@ -13,20 +13,22 @@ module.exports = function registerStorageChecks(ctx) {
     ok(!sd.includes(">共享盘<"), "侧栏不应再显示旧名「共享盘」");
 
     const h = page(O, "#/disk");
-    clean(h, "PR7b 存储页");
+    clean(h, "存储页 v2");
     ok(!/<select\b/i.test(h), "存储页严禁出现原生 <select>");
     has(h, 'data-stg-domain="@shared"');
     has(h, 'data-stg-domain="bay"');
     has(h, 'data-stg-domain="local:gpu-ext"');
     has(el(O, "top").innerHTML, ">存储<");
 
-    // 四板块清晰自上而下顺序
-    const iOverview = h.indexOf(">容量总览<");
+    // 三板块自上而下顺序：顶部紧凑容量带 → 公共资源分区画廊 → 空间分布与明细工作区
+    const iOverview = h.indexOf('class="card stg-ov-strip"');
     const iPub = h.indexOf('data-stg-pub="1"');
-    const iTm = h.indexOf('data-stg-tm="1"');
-    const iPeople = h.indexOf(">按人<");
-    ok(iOverview >= 0 && iPub > iOverview && iTm > iPub && iPeople > iTm,
-      `存储页 4 板块顺序应为 总览→公共资源→空间分布→按人，实际位置：${iOverview}, ${iPub}, ${iTm}, ${iPeople}`);
+    const iWs = h.indexOf('data-stg-tm="1"');
+    ok(iOverview >= 0 && iPub > iOverview && iWs > iPub,
+      `存储页 3 板块顺序应为 紧凑总览带→公共资源→空间分布与明细，实际位置：${iOverview}, ${iPub}, ${iWs}`);
+    ok(!h.includes('class="kpis"'), "顶部紧凑容量带不应再堆叠 4 张大块 KPI 卡");
+    ok(!h.includes('class="tm-list'), "空间分布下方不应再渲染重复的 .tm-list 卡片网格");
+    ok(!h.includes('data-fold="diskMisc"'), "页底不应再保留独立的系统杂项折叠条");
 
     // >5 个存储域时自动切为 filterMenu（仍无原生 <select>）
     const S6 = clone(OV);
@@ -39,12 +41,12 @@ module.exports = function registerStorageChecks(ctx) {
       {domain_id: "local:n3", kind: "local", df: S6.disk.df, at: NOW, pending: 0},
     ];
     const h6 = page(ovCtx(S6, RR, "#/disk"), "#/disk");
-    clean(h6, "PR7b 多存储域 filterMenu");
+    clean(h6, "存储页 v2 多存储域 filterMenu");
     has(h6, 'data-fmenu="stg:domain"');
     ok(!/<select\b/i.test(h6), ">5 个存储域也不得出现原生 <select>");
   });
 
-  // 辅助：用 OV.disk 中服务端唯一构树产出的 tree / public_resources 模拟 /api/disk/* 接口
+  // 辅助：用 OV.disk 中服务端唯一构树产出的 tree / public_resources 模拟 /api/disk/*（含 depth=1..3 descendants 与 category_counts）
   function mkDiskFetch(snap, {extra, onCall} = {}) {
     return (url, opts) => {
       const u = String(url);
@@ -59,19 +61,37 @@ module.exports = function registerStorageChecks(ctx) {
       if (u.includes("api/disk/tree")) {
         const qs = new URL(u, "http://127.0.0.1/").searchParams;
         const domId = qs.get("domain") || snap.disk.domain_id || "@shared";
+        const depth = Math.max(1, Math.min(3, Number(qs.get("depth") || 1)));
+        const childLim = Math.max(1, Math.min(50, Number(qs.get("child_limit") || 20)));
         const tree = snap.disk.tree;
         if (domId !== (snap.disk.domain_id || "@shared") || !tree) {
-          return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({domain_id: domId, node: {name: "全盘", kind: "root", b: 0}, children: [], total: 0, offset: 0, remaining_count: 0})});
+          return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({domain_id: domId, node: {name: "全盘", kind: "root", b: 0}, children: [], descendants: {}, total: 0, offset: 0, remaining_count: 0})});
         }
         const nid = qs.get("node_id") || tree.root;
-        const ch = tree.children[nid] || [];
-        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({domain_id: domId, node: tree.nodes[nid], children: ch, total: ch.length, offset: 0, remaining_count: 0})});
+        const ch = (tree.children[nid] || []).slice().sort((a, b) => (b.b || 0) - (a.b || 0));
+        const descendants = {};
+        let lvl = ch;
+        for (let d = 1; d < depth; d++) {
+          const next = [];
+          for (const p of lvl) {
+            const kids = (tree.children[p.node_id] || []).slice().sort((a, b) => (b.b || 0) - (a.b || 0));
+            if (kids.length) {
+              const batch = kids.slice(0, childLim);
+              descendants[p.node_id] = {children: batch, total: kids.length, remaining_count: Math.max(0, kids.length - batch.length)};
+              next.push(...batch);
+            }
+          }
+          lvl = next;
+        }
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({domain_id: domId, node: tree.nodes[nid], children: ch, ...(depth > 1 ? {descendants} : {}), total: ch.length, offset: 0, remaining_count: 0})});
       }
       if (u.includes("api/disk/public")) {
         const qs = new URL(u, "http://127.0.0.1/").searchParams;
         const domId = qs.get("domain") || snap.disk.domain_id || "@shared";
         const rs = domId === (snap.disk.domain_id || "@shared") ? (snap.disk.public_resources || []) : [];
-        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({rc: 0, data: {domains: snap.disk.domains || [], policy: "协作读写、直接新建不覆写", coverage_note: "仅统计近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。", partial: false, resources: rs, total: rs.length, offset: 0, remaining_count: 0}})});
+        const cc = {datasets: 0, weights: 0, envs: 0};
+        for (const r of rs) if (r.category in cc) cc[r.category]++;
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({rc: 0, data: {domains: snap.disk.domains || [], policy: "协作读写、直接新建不覆写", coverage_note: "仅统计近 90 天已登记任务的显式引用，不含代码硬编码与 SSH 直接读取。", partial: false, category_counts: cc, resources: rs, total: rs.length, offset: 0, remaining_count: 0}})});
       }
       return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({})});
     };
@@ -89,65 +109,72 @@ module.exports = function registerStorageChecks(ctx) {
     return {C, flush};
   }
 
-  ta("overview", "PR7b 公共资源独立板块：分类切换、显式引用盲区、待清理缓冲与杂项拆分（无复制引用按钮）", async () => {
+  ta("overview", "存储页 v2 公共资源分区画廊（1A）：数据集/权重独立卡片网格、环境微卡、待清理置顶与超 8 项折叠（无复制按钮）", async () => {
     const {C, flush} = mkDiskCtx(OV, {fetch: mkDiskFetch(OV)});
     page(C, "#/disk");
     await flush();
     const h = page(C, "#/disk");
-    clean(h, "PR7b 公共资源板块");
+    clean(h, "存储页 v2 公共资源画廊");
     const pubStart = h.indexOf('data-stg-pub="1"');
     const tmStart = h.indexOf('data-stg-tm="1"');
-    ok(pubStart >= 0 && tmStart > pubStart, "应渲染独立公共资源板块");
+    ok(pubStart >= 0 && tmStart > pubStart, "应渲染独立公共资源分区画廊");
     const pubHtml = h.slice(pubStart, tmStart);
 
-    // 严禁「复制引用」按钮
-    ok(!/复制引用|data-copy=/.test(pubHtml), "公共资源板块严禁出现一键复制引用按钮");
-    // 系统杂项不混入公共资源列表
-    ok(!pubHtml.includes(".vscode-server") && !pubHtml.includes("labmon/hosts"), "系统杂项不得混入公共资源列表");
-    // 分类 .seg 与显式引用盲区说明
-    has(pubHtml, 'data-stg-cat="all"');
-    has(pubHtml, 'data-stg-cat="datasets"');
-    has(pubHtml, 'data-stg-cat="weights"');
-    has(pubHtml, 'data-stg-cat="envs"');
+    // 严禁「复制引用」按钮与混排旧表格
+    ok(!/复制引用|data-copy=/.test(pubHtml), "公共资源画廊严禁出现一键复制引用按钮");
+    ok(!pubHtml.includes("stg-pub-tbl"), "公共资源应改用分区卡片画廊，不再渲染旧混排表");
+    ok(!pubHtml.includes(".vscode-server") && !pubHtml.includes("labmon/hosts"), "系统杂项不得混入公共资源画廊");
+    // 数据集、模型权重、公共环境三区顺序独立展示
+    const iDs = pubHtml.indexOf('data-stg-pub-sec="datasets"');
+    const iWt = pubHtml.indexOf('data-stg-pub-sec="weights"');
+    const iEnv = pubHtml.indexOf('data-stg-pub-sec="envs"');
+    ok(iDs >= 0 && iWt > iDs && iEnv > iWt, "公共资源应按 数据集 → 模型权重 → 公共环境 独立分区");
+    has(pubHtml, 'class="stg-pub-grid"');
+    has(pubHtml, 'class="stg-env-flow"');
+    has(pubHtml, 'data-stg-pfilter="all"');
+    has(pubHtml, 'data-stg-pfilter="cleanup"');
+    has(pubHtml, 'data-stg-pfilter="active"');
     has(pubHtml, "不含代码硬编码与 SSH 直接读取");
     has(pubHtml, "待清理 · 剩 12 天");
     has(pubHtml, "活跃 2 · 90天 5");
+    // 卡片内不再重复贴分类徽章，管理员操作收进轻量 ⋯ 按钮
+    ok(!pubHtml.includes('class="badge b-pub tag-sm">数据集</span>'), "独立分区卡片内不应重复贴分类徽章");
+    has(pubHtml, 'class="stg-act-btn');
 
-    // 独立折叠的系统与未归属杂项区（展开后经 /api/disk/tree 取杂项子项）
-    has(h, 'data-fold="diskMisc"');
-    run(C, 'ST.set("cardOpen", {diskMisc: true});');
-    page(C, "#/disk");
-    await flush();
-    has(page(C, "#/disk"), ".vscode-server");
+    // 切到待清理筛选仅保留待清理项
+    run(C, 'STG_PUB_FILTER = "cleanup";');
+    const hCl = page(C, "#/disk");
+    const pubCl = hCl.slice(hCl.indexOf('data-stg-pub="1"'), hCl.indexOf('data-stg-tm="1"'));
+    has(pubCl, "imagenet");
+    ok(!pubCl.includes("llama-8b") && !pubCl.includes("pt24"), "切到待清理筛选后不应显示未标记资源");
+    run(C, 'STG_PUB_FILTER = "all";');
 
-    // 切到 datasets 分类仅显示 datasets 项
-    run(C, 'STG_CAT = "datasets";');
-    const hDs = page(C, "#/disk");
-    const pubDs = hDs.slice(hDs.indexOf('data-stg-pub="1"'), hDs.indexOf('data-stg-tm="1"'));
-    has(pubDs, "imagenet");
-    ok(!pubDs.includes("llama-8b") && !pubDs.includes("pt24"), "切到 datasets 后不应显示权重或环境");
-
-    // 窄屏（375px）防回归：公共资源表与杂项表不复用 .dku（防误吃按人表 nth-child::before 错位标签），且待清理高亮行与普通行左内边距对齐
-    ok(pubHtml.includes('<table class="stg-pub-tbl">') && !pubHtml.includes('class="dku stg-pub-tbl"'), "公共资源表不应挂 .dku 类以免误套按人表窄屏标签");
-    ok(page(C, "#/disk").includes('<table class="stg-misc-tbl">') && !page(C, "#/disk").includes('class="dku stg-misc-tbl"'), "系统杂项表不应挂 .dku 类以免误套按人表窄屏标签");
-    has(pubHtml, "stg-pub-sz");
-    has(pubHtml, "stg-pub-mod");
-    has(pubHtml, "stg-pub-ref");
-    has(pubHtml, "stg-pub-act");
-    const cssText = require("fs").readFileSync(require("path").join(process.cwd(), "labmon", "overview.css"), "utf8");
-    const stgMob = cssText.slice(cssText.indexOf(".stg-pub-tbl tr.stg-pub-row"));
-    has(stgMob, "padding: 9px 10px;", "公共资源表窄屏行应统一左右内边距 10px 防止待清理高亮条贴边");
-    has(stgMob, ".stg-pub-tbl tr.stg-pub-row.is-cleanup { box-shadow: inset 3px 0 0 var(--warn); }", "窄屏待清理高亮竖线应移至卡片行外框");
-    has(stgMob, ".stg-pub-tbl tr.stg-pub-row.is-cleanup > td:first-child { box-shadow: none; }", "窄屏待清理行首单元格不应重复绘高亮竖线压字");
-    has(stgMob, '.stg-pub-tbl td.stg-pub-sz::before { content: "占用"; }');
-    has(stgMob, '.stg-pub-tbl td.stg-pub-mod::before { content: "最近修改"; }');
-    has(stgMob, '.stg-pub-tbl td.stg-pub-ref::before { content: "近 90 天显式引用"; }');
-    ok(!stgMob.includes("stg-pub-act::before") && !stgMob.includes("24 小时") && !stgMob.includes("90 天没改"), "公共资源表与杂项表窄屏不得出现错位标签");
+    // 超 8 项折叠展开 + 搜索命中自动展开 + 待清理置顶
+    const S12 = clone(OV);
+    S12.disk.public_resources = Array.from({length: 11}, (_, i) => ({
+      node_id: `w_${i}`, name: `model-${i}`, kind: "resource", category: "weights", relative_path: `weights/model-${i}`,
+      path: `$LABMON_PUBLIC/weights/model-${i}`, domain_id: "@shared", b: (20 - i) * 1e9, n: 10, m: NOW - 3600,
+      t: NOW - 60, cold: 0, d24: 0, d7: 0, pending: 0, has_children: false, coverage: "complete",
+      active_refs: i === 0 ? 1 : 0, recent_refs: i === 0 ? 2 : 0, last_ref_at: NOW - 300, ref_projects: [], ref_users: [],
+      coverage_note: "仅统计显式引用",
+      cleanup: i === 10 ? {reason: "已废弃", retain_until: NOW + 5 * 86400, remaining_days: 5} : null,
+    }));
+    const {C: C12, flush: fl12} = mkDiskCtx(S12, {fetch: mkDiskFetch(S12)});
+    page(C12, "#/disk");
+    await fl12();
+    const h12 = page(C12, "#/disk");
+    has(h12, "展开其余 3 个模型权重 ↓");
+    ok(h12.indexOf("model-10") >= 0 && h12.indexOf("model-10") < h12.indexOf("model-0"), "待清理项应排在分区最前面防折叠隐藏");
+    ok(!h12.includes("model-9"), "默认最多显示 8 项，第 10 项应被折叠");
+    run(C12, 'STG_PUB_Q = "model-9";');
+    has(page(C12, "#/disk"), "model-9", "搜索关键词应自动展开命中项");
+    run(C12, 'STG_PUB_Q = ""; STG_PUB_EXP.weights = true;');
+    has(page(C12, "#/disk"), "收起 ↑");
 
     // 管理员打开待清理标记弹窗：.seg 天数（7/14/21/30，默认 14）、零原生 <select>、明确不自动删文件
-    run(C, 'STG_CAT = "all"; STG_CLEAN_DRAFT = {key: "@shared:weights/llama-8b", dom: "@shared", rel: "weights/llama-8b", marked: false, reason: "", days: 14, replacement: "", busy: false, err: null};');
+    run(C, 'STG_CLEAN_DRAFT = {key: "@shared:weights/llama-8b", dom: "@shared", rel: "weights/llama-8b", marked: false, reason: "", days: 14, replacement: "", busy: false, err: null};');
     const hPop = page(C, "#/disk");
-    clean(hPop, "PR7b 待清理缓冲弹窗");
+    clean(hPop, "存储页 v2 待清理缓冲弹窗");
     has(hPop, 'data-stg-clean-pop="1"');
     has(hPop, 'data-stg-clean="days" data-v="7"');
     has(hPop, 'data-stg-clean="days" data-v="14"');
@@ -157,20 +184,21 @@ module.exports = function registerStorageChecks(ctx) {
     ok(!/<select\b/i.test(hPop), "待清理弹窗严禁使用原生 <select>");
   });
 
-  ta("overview", "PR7b 原生 SVG Squarified Treemap：字节守恒、小块合并、下钻面包屑与三档着色", async () => {
-    const {C, flush} = mkDiskCtx(OV, {fetch: mkDiskFetch(OV)});
-    // R1-1：前端已删除第二套构树与覆盖度算法
-    ok(run(C, 'typeof diskLocalTreeFallback === "undefined" && typeof diskCoverageStats === "undefined"'),
-      "前端不得保留 diskLocalTreeFallback 或 diskCoverageStats");
+  ta("overview", "存储页 v2 SpaceSniffer 嵌套树图与左右联动工作区（2A + 3A）：点击保留原结构、原地展开、双击放大、宽表切换与柔和样式", async () => {
+    const calls = [];
+    const {C, flush} = mkDiskCtx(OV, {fetch: mkDiskFetch(OV, {onCall: u => calls.push(u)})});
+    // 唯一事实源：前端绝不保留第二套构树或旧独立杂项折叠
+    ok(run(C, 'typeof diskLocalTreeFallback === "undefined" && typeof diskCoverageStats === "undefined" && typeof diskMiscFold === "undefined"'),
+      "前端不得保留 diskLocalTreeFallback、diskCoverageStats 或已废弃的 diskMiscFold");
     // 字节守恒 + 无 NaN/Infinity + 小块合并
     const layoutRes = run(C, `(() => {
       const items = Array.from({length: 25}, (_, i) => ({node_id: "n" + i, name: "dir-" + i, b: i < 4 ? (100 - i * 10) * GIB : 0.2 * GIB}));
-      const res = squarifyTreemap(items, 0, 0, 720, 280, {maxItems: 10, minFrac: 0.015});
+      const res = squarifyTreemap(items, 0, 0, 740, 420, {maxItems: 10, minFrac: 0.015});
       const sumBytes = res.rects.reduce((a, r) => a + r.b, 0);
       const sumArea = res.rects.reduce((a, r) => a + r.w * r.h, 0);
       const finite = res.rects.every(r => [r.x, r.y, r.w, r.h].every(v => Number.isFinite(v) && v >= -1e-6));
       const hasMore = res.rects.some(r => r.is_more && /^其余 \\d+ 项$/.test(r.name));
-      return {sumBytes, total: res.total, sumArea, expectedArea: 720 * 280, finite, hasMore, count: res.rects.length};
+      return {sumBytes, total: res.total, sumArea, expectedArea: 740 * 420, finite, hasMore, count: res.rects.length};
     })()`);
     ok(Math.abs(layoutRes.sumBytes - layoutRes.total) < 1, "Treemap 字节守恒失败：" + JSON.stringify(layoutRes));
     ok(Math.abs(layoutRes.sumArea - layoutRes.expectedArea) < 1, "Treemap 面积守恒失败：" + JSON.stringify(layoutRes));
@@ -179,43 +207,83 @@ module.exports = function registerStorageChecks(ctx) {
 
     page(C, "#/disk");
     await flush();
+    ok(calls.some(u => u.includes("api/disk/tree") && u.includes("depth=2")), "默认应向 /api/disk/tree 请求 depth=2");
     const h = page(C, "#/disk");
-    clean(h, "PR7b Treemap 桌面+窄屏");
+    clean(h, "存储页 v2 SpaceSniffer 工作区");
+    has(h, 'class="stg-ws-grid"');
     has(h, 'class="tm-svg tm-svg-dsk"');
     has(h, 'class="tm-svg tm-svg-mob"');
+    has(h, 'class="tm-box tm-l1-box', "默认 depth=2 应渲染带标题头的 L1 嵌套外框");
+    has(h, 'class="tm-box-hd"', "L1 嵌套外框应带顶部标题条");
+    has(h, 'class="tm-cell tm-l2', "L1 外框内部应直接嵌套渲染 L2 子目录块");
     ok(!h.includes('preserveAspectRatio="none"'), "Treemap SVG 禁止 stretch");
+    has(h, 'data-stg-tdepth="1"');
+    has(h, 'data-stg-tdepth="2"');
+    has(h, 'data-stg-tdepth="3"');
     has(h, 'data-stg-tmode="owner"');
     has(h, 'data-stg-tmode="cold"');
     has(h, 'data-stg-tmode="d7"');
+    has(h, 'data-stg-tview="split"');
     has(h, 'data-stg-tview="map"');
-    has(h, 'data-stg-tview="list"');
-    // 双向高亮锚点同时出现在 Treemap 与按人表
+    has(h, 'data-stg-tview="table"');
+    has(h, 'data-stg-tree-pane="1"');
     has(h, 'data-tm-hl="owner:OWNER"');
 
-    // 下钻 OWNER → 经服务端树节点 → 面包屑回退
-    const ownerNodeId = (OV.disk.tree.children[OV.disk.tree.root] || []).find(c => c.name === "OWNER")?.node_id || "";
-    ok(!!ownerNodeId, "OWNER 节点应存在于服务端目录树中");
-    run(C, `STG_TM_PATH = [{node_id: ${JSON.stringify(ownerNodeId)}, name: "OWNER", kind: "person"}];`);
+    // 单击外框 OWNER：保留全盘所有外框原结构不跳全屏，高对比聚焦并在右表原地展开子目录
+    const rootKids = OV.disk.tree.children[OV.disk.tree.root] || [];
+    const ownerNode = rootKids.find(c => c.name === "OWNER");
+    const miscNode = rootKids.find(c => c.kind === "misc");
+    ok(!!ownerNode && !!miscNode, "OWNER 与 misc 节点应存在于服务端目录树中");
+    run(C, `diskSelectTreeNode(${JSON.stringify(ownerNode.node_id)}, "@shared", {hasSub: true});`);
+    const hSel = page(C, "#/disk");
+    clean(hSel, "存储页 v2 单击聚焦保留原结构");
+    ok(run(C, "STG_TM_ZOOM.length === 0"), "单击外框严禁整画布跳全屏局部放大");
+    has(hSel, 'class="tm-svg tm-svg-dsk has-sel"');
+    has(hSel, 'is-sel"');
+    has(hSel, 'is-dim"');
+    has(hSel, `data-tm-zoom="${ownerNode.node_id}"`, "选中外框标题栏应浮现局部放大按钮 ⤢");
+    has(hSel, "ME", "单击 OWNER 后全盘其他外框（如 ME）仍保留原结构");
+    has(hSel, "stg-tr-sub", "右侧树表应原地展开 OWNER 的子目录行");
+
+    // 方案 3A：系统与未归属（misc）收归空间分布外框与树表末行，原地展开可见 .vscode-server
+    run(C, `diskToggleTreeNode(${JSON.stringify(miscNode.node_id)}, "@shared");`);
+    await flush();
+    const hMisc = page(C, "#/disk");
+    has(hMisc, "系统与未归属");
+    has(hMisc, ".vscode-server");
+
+    // 主动局部放大（双击或点 ⤢）才进入局部特写并出现「← 回到全盘」面包屑
+    run(C, `diskZoomToNode(${JSON.stringify(ownerNode.node_id)}, "OWNER", "person", "@shared");`);
+    await flush();
+    const hZoom = page(C, "#/disk");
+    clean(hZoom, "存储页 v2 局部放大");
+    has(hZoom, "← 回到全盘");
+    has(hZoom, 'data-tm-crumb="-1"');
+    has(hZoom, ">OWNER</span>");
+    run(C, "STG_TM_ZOOM = []; STG_TM_SEL = '';");
+
+    // 深度 3 层、90天未改 / 7天增长 着色及 宽表 视图切换
+    run(C, 'STG_TM_DEPTH = 3;');
     page(C, "#/disk");
     await flush();
-    const hDrill = page(C, "#/disk");
-    clean(hDrill, "PR7b Treemap 下钻");
-    has(hDrill, 'data-tm-crumb="-1"');
-    has(hDrill, ">OWNER</span>");
-    has(hDrill, "查看明细 →");
-
-    // 切换 90天未改 / 7天增长 着色及 list 视图
+    ok(calls.some(u => u.includes("api/disk/tree") && u.includes("depth=3")), "切到 3 层应请求 depth=3");
     run(C, 'STG_TM_MODE = "cold";');
     has(page(C, "#/disk"), "≥75% 90天未改");
     run(C, 'STG_TM_MODE = "d7";');
     has(page(C, "#/disk"), "≥200 GiB");
-    run(C, 'STG_TM_VIEW = "list";');
-    has(page(C, "#/disk"), 'class="tm-list is-full"');
+    run(C, 'STG_TM_VIEW = "table";');
+    const hTbl = page(C, "#/disk");
+    has(hTbl, '<table class="dkp">');
+    has(hTbl, "近 30 天");
 
-    // 375px 窄屏响应规则存在
+    // 视觉降噪与柔和双主题 CSS 契约：彻底删除 .tm-lbl 白字与 text-shadow，且窄屏响应用单列卡片 + 精简 1 层图
     const css = require("fs").readFileSync(require("path").join(process.cwd(), "labmon", "overview.css"), "utf8");
-    has(css, ".tm-svg-mob { display: block; }", "窄屏应切换紧凑移动端 Treemap SVG");
-    has(css, ".stg-pub-tbl tr.stg-pub-row { display: grid;", "窄屏公共资源表应网格堆叠无横滑");
+    const tmLblRule = css.slice(css.indexOf(".tm-lbl {"), css.indexOf(".tm-lbl {") + 140);
+    ok(!tmLblRule.includes("#ffffff") && !tmLblRule.includes("text-shadow"), "Treemap 文字必须彻底删除纯白字与 text-shadow");
+    has(css, "--res-ds:", "应定义公共资源数据集区分色");
+    has(css, "--res-wt:", "应定义公共资源权重区分色");
+    has(css, ".tm-svg-mob { display: block; }", "窄屏应切换精简 1 层移动端 Treemap SVG");
+    has(css, ".stg-pub-grid { grid-template-columns: minmax(0, 1fr); }", "窄屏公共资源网格应为单列紧凑卡无横滑");
   });
 
   ta("overview", "PR7b R1 回归：多域隔离不借默认域、待清理草稿与替代选单解耦、>100 分页字节守恒与 FDK 清草稿", async () => {
@@ -298,7 +366,7 @@ module.exports = function registerStorageChecks(ctx) {
     await run(C2, 'loadDiskPublic("@shared", {append: true})');
     await run(C2, 'loadDiskTree("@shared", "", {append: true})');
     const hP2 = page(C2, "#/disk");
-    ok(run(C2, 'STG_PUB_CACHE.get("@shared").data.resources.length === 120 && STG_TREE_CACHE.get("@shared:").data.children.length === 120'), "续载后应合并为 120 项");
+    ok(run(C2, 'STG_PUB_CACHE.get("@shared").data.resources.length === 120 && diskTreeCacheGet("@shared", "", STG_TM_DEPTH).data.children.length === 120'), "续载后应合并为 120 项");
     ok(!hP2.includes("加载更多（还有 20 项）") && !hP2.includes("未加载 20 项"), "续载完成后应隐藏加载更多与未加载占位");
     failTree = true;
     await run(C2, 'loadDiskTree("@shared", "", {force: true})');

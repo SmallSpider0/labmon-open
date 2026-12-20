@@ -649,7 +649,12 @@ document.addEventListener("keydown", e => {
     e.preventDefault();
     return tlClearFocus();
   }
-  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[tabindex][data-pfold],[tabindex][data-drive-exp],[tabindex][data-tm-node],[tabindex][data-tm-more]")) { e.preventDefault(); e.target.click(); }
+  if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && STG_TM_SEL && !typingEl(e.target)) {
+    e.preventDefault();
+    STG_TM_SEL = "";
+    return render("keep");
+  }
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[tabindex][data-hjump],[data-sec],[tabindex][data-pfold],[tabindex][data-drive-exp],[tabindex][data-tm-sel],[tabindex][data-tm-zoom],[tabindex][data-tm-more]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
   if (POP_LOCK) setTimeout(() => popTapUnlock(0), 0);    // 点击已命中：本轮事件链结束后立即解除底栏/--kb 锁定并重新量位（#750）
@@ -851,26 +856,46 @@ document.addEventListener("click", e => {
   if (dkm) { FDK.manage = !FDK.manage; return render("keep"); }
   const stgDom = e.target.closest?.("button[data-stg-domain]");
   if (stgDom) { diskSelectDomain(stgDom.dataset.stgDomain); return render("keep"); }
-  const stgCat = e.target.closest?.("button[data-stg-cat]");
-  if (stgCat) { STG_CAT = stgCat.dataset.stgCat || "all"; return render("keep"); }
+  const stgPf = e.target.closest?.("button[data-stg-pfilter]");
+  if (stgPf) { STG_PUB_FILTER = stgPf.dataset.stgPfilter || "all"; return render("keep"); }
+  const stgPexp = e.target.closest?.("button[data-stg-pexp]");
+  if (stgPexp) {
+    const cat = stgPexp.dataset.stgPexp || "";
+    if (cat in STG_PUB_EXP) STG_PUB_EXP[cat] = !STG_PUB_EXP[cat];
+    return render("keep");
+  }
+  const stgTd = e.target.closest?.("button[data-stg-tdepth]");
+  if (stgTd) {
+    STG_TM_DEPTH = diskTreeDepthNorm(stgTd.dataset.stgTdepth);
+    if (LIVE && D.disk) {
+      const domId = diskActiveDomainId(D.disk);
+      const curZoom = STG_TM_ZOOM.length ? STG_TM_ZOOM[STG_TM_ZOOM.length - 1].node_id : "";
+      ensureDiskTree(domId, curZoom, STG_TM_DEPTH);
+    }
+    return render("keep");
+  }
   const stgTm = e.target.closest?.("button[data-stg-tmode]");
   if (stgTm) { STG_TM_MODE = stgTm.dataset.stgTmode || "owner"; return render("keep"); }
   const stgTv = e.target.closest?.("button[data-stg-tview]");
-  if (stgTv) { STG_TM_VIEW = stgTv.dataset.stgTview === "list" ? "list" : "map"; return render("keep"); }
+  if (stgTv) {
+    const v = stgTv.dataset.stgTview;
+    STG_TM_VIEW = v === "map" || v === "table" ? v : "split";
+    return render("keep");
+  }
   const stgCl = e.target.closest?.("[data-stg-clean]");
   if (stgCl) { return diskCleanupAct(stgCl.dataset.stgClean, stgCl.dataset); }
   const stgMore = e.target.closest?.("[data-stg-more]");
   if (stgMore && !stgMore.disabled) {
     const domId = stgMore.dataset.dom || diskActiveDomainId(D.disk);
     if (stgMore.dataset.stgMore === "pub") return loadDiskPublic(domId, {append: true});
-    if (stgMore.dataset.stgMore === "tree") return loadDiskTree(domId, stgMore.dataset.nid || "", {append: true});
+    if (stgMore.dataset.stgMore === "tree") return loadDiskTree(domId, stgMore.dataset.nid || "", {depth: STG_TM_DEPTH, append: true});
     return;
   }
   const stgRetry = e.target.closest?.("[data-stg-retry]");
   if (stgRetry) {
     const domId = stgRetry.dataset.dom || diskActiveDomainId(D.disk);
     if (stgRetry.dataset.stgRetry === "pub") return loadDiskPublic(domId, {force: true});
-    if (stgRetry.dataset.stgRetry === "tree") return loadDiskTree(domId, stgRetry.dataset.nid || "", {force: true});
+    if (stgRetry.dataset.stgRetry === "tree") return loadDiskTree(domId, stgRetry.dataset.nid || "", {depth: STG_TM_DEPTH, force: true});
     if (stgRetry.dataset.stgRetry === "detail") {
       diskInvalidateLiveCaches(domId);
       return loadDiskDetail(domId);
@@ -880,24 +905,53 @@ document.addEventListener("click", e => {
   const tmCrumb = e.target.closest?.("button[data-tm-crumb]");
   if (tmCrumb) {
     const dep = Number(tmCrumb.dataset.tmCrumb);
-    STG_TM_PATH = dep < 0 ? [] : STG_TM_PATH.slice(0, dep + 1);
+    STG_TM_ZOOM = dep < 0 ? [] : STG_TM_ZOOM.slice(0, dep + 1);
+    STG_TM_SEL = "";
     STG_TM_HI = "";
-    if (LIVE && D.disk) ensureDiskTree(diskActiveDomainId(D.disk), STG_TM_PATH.length ? STG_TM_PATH[STG_TM_PATH.length - 1].node_id : "");
+    if (LIVE && D.disk) ensureDiskTree(diskActiveDomainId(D.disk), STG_TM_ZOOM.length ? STG_TM_ZOOM[STG_TM_ZOOM.length - 1].node_id : "", STG_TM_DEPTH);
     return render("keep");
   }
-  if (e.target.closest?.("[data-tm-more]")) { STG_TM_VIEW = "list"; return render("keep"); }
-  const tmNode = e.target.closest?.("[data-tm-node]");
-  if (tmNode && !e.target.closest("a, button, input, .popw")) {
-    const nid = tmNode.dataset.tmNode || "";
-    const hasSub = tmNode.dataset.tmHas === "1";
-    const domId = tmNode.dataset.dom || diskActiveDomainId(D.disk);
-    if (hasSub && nid) {
-      STG_TM_PATH = [...STG_TM_PATH, {node_id: nid, name: tmNode.dataset.tmName || nid, kind: tmNode.dataset.tmKind || ""}];
-      STG_TM_HI = "";
-      if (LIVE && D.disk) ensureDiskTree(domId, nid);
-      return render("keep");
+  const tmTgl = e.target.closest?.("[data-tm-toggle]");
+  if (tmTgl) {
+    e.stopPropagation();
+    const nid = tmTgl.dataset.tmToggle || "";
+    const domId = tmTgl.dataset.dom || diskActiveDomainId(D.disk);
+    diskToggleTreeNode(nid, domId);
+    return render("keep");
+  }
+  const tmZoom = e.target.closest?.("[data-tm-zoom]");
+  if (tmZoom) {
+    e.stopPropagation();
+    const nid = tmZoom.dataset.tmZoom || "";
+    const domId = tmZoom.dataset.dom || diskActiveDomainId(D.disk);
+    diskZoomToNode(nid, tmZoom.dataset.tmName || nid, tmZoom.dataset.tmKind || "", domId);
+    return render("keep");
+  }
+  const tmMore = e.target.closest?.("[data-tm-more]");
+  if (tmMore) {
+    const ancs = (tmMore.dataset.tmAnc || "").split(",").filter(Boolean);
+    for (const a of ancs) STG_TM_OPEN.add(a);
+    if (STG_TM_VIEW === "map") STG_TM_VIEW = "split";
+    return render("keep");
+  }
+  const tmSel = e.target.closest?.("[data-tm-sel]");
+  if (tmSel && !e.target.closest("a, button, input, .popw, [data-tm-zoom], [data-tm-toggle]")) {
+    const nid = tmSel.dataset.tmSel || "";
+    const hasSub = tmSel.dataset.tmHas === "1";
+    const domId = tmSel.dataset.dom || diskActiveDomainId(D.disk);
+    const ancestors = (tmSel.dataset.tmAnc || "").split(",").filter(Boolean);
+    const fromRow = !!tmSel.dataset.tmRow;
+    if (fromRow && STG_TM_SEL === nid && hasSub) {
+      diskToggleTreeNode(nid, domId);
+    } else {
+      diskSelectTreeNode(nid, domId, {ancestors, hasSub});
     }
-    return nav(DH.disk(tmNode.dataset.tmOwn || tmNode.dataset.tmName || "", domId, nid));
+    render("keep");
+    if (!fromRow && nid && typeof document.querySelector === "function") {
+      const escN = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(nid) : nid.replace(/["\\]/g, "\\$&");
+      document.querySelector(`[data-tm-row="${escN}"]`)?.scrollIntoView?.({block: "nearest", behavior: "smooth"});
+    }
+    return;
   }
   const dre = e.target.closest?.("[data-drive-exp]");
   if (dre && !e.target.closest("a, button, input, .popw") && !selecting()) {
@@ -1334,6 +1388,14 @@ function setTmHi(key) {
     document.querySelectorAll?.(`[data-tm-hl="${escK}"]`).forEach(el => el.classList.add("is-hl"));
   }
 }
+document.addEventListener("dblclick", e => {
+  const el = e.target?.closest?.(".tm-canvas [data-tm-sel][data-tm-has='1']");
+  if (!el || e.target.closest?.("[data-tm-zoom]")) return;
+  const nid = el.dataset.tmSel || "";
+  const domId = el.dataset.dom || diskActiveDomainId(D.disk);
+  diskZoomToNode(nid, el.dataset.tmName || nid, el.dataset.tmKind || "", domId);
+  render("keep");
+});
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);
 window.visualViewport?.addEventListener("scroll", vvFit);
