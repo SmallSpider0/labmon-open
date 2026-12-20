@@ -2405,9 +2405,9 @@ def _local_owners(work: dict, local: dict, cfg: dict, projects: set[str] | None,
             if projects is not None and viewer and name != viewer:
                 continue
         top: list = list(r.get("top") or ())
-        for label, size in ((".tmp 缓存", cache), (".tmp 临时", scratch)):
+        for label, size, mt in ((".tmp 缓存", cache, loc.get("cache_m", loc.get("m"))), (".tmp 临时", scratch, loc.get("m"))):
             if size > 0:
-                top.append([label, size, loc.get("m")])
+                top.append([label, size, mt])
         top.sort(key=lambda x: -x[1])
         changed = max(r.get("m") or 0, loc.get("m") or 0) or None
         bucket(name).append(dict(u="projects/" + pid, name=pid, local_kind="project", b=b + cache + scratch,

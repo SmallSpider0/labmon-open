@@ -20,7 +20,6 @@ from . import measure as _M
 from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
-from . import core as _W
 from . import fit as _FT
 
 def slot_main(argv):
@@ -129,64 +128,77 @@ def _job_alive(pid):
     return _OS.is_pid_alive(pid) or _OS.is_pgrp_alive(pid)
 
 
-def _running_scratches(p):
+def _running_scratches(p, worker=None):
     """实时读取运行中的单格临时集合 {(proj_seg, job_seg)}（合并 status.json 与 active_scratch.json）：
     - status.json 损毁时返回 None（调用方跳过 jobs/ 清理，绝不误删）；
     - worker 活着时信任 status.running + external；worker 退出时按各任务自身进程/进程组是否存活判定；
     - 同步合并 active_scratch.json 中仍存活的进程，覆盖 Worker.start() 刚起进程尚未 write_status 的窗口。"""
     running = set()
-    raw_st = _C.read(p.status, "")
-    if raw_st:
+    jobs = [*worker.running.values(), *worker.ext.values()] if worker else []
+    raw_st = _C.read(p.status, strict=worker is not None)
+    if raw_st is not None:
         try:
             st = json.loads(raw_st)
         except ValueError:
             return None
-        w_alive = _C.alive(_C.read_pid(p.pid), ("labmon_worker",))
+        w_alive = worker is not None or _C.alive(_C.read_pid(p.pid), ("labmon_worker",))
         for j in (st.get("running") or []) + (st.get("external") or []):
             if not (isinstance(j, dict) and j.get("project") and j.get("name")):
                 continue
             jpid = j.get("pid")
             if w_alive or jpid is None or _job_alive(jpid):
-                running.add((_C.NAME_RE.sub("_", j["project"]), _C.NAME_RE.sub("_", j["name"])))
-    raw_act = _C.read(p.active_scratch, "")
-    if raw_act:
+                jobs.append(j)
+    for j in jobs:
+        if j.get("project") and j.get("name"):
+            running.add((_C.NAME_RE.sub("_", j["project"]), _C.NAME_RE.sub("_", j["name"])))
+    raw_act = _C.read(p.active_scratch, strict=worker is not None)
+    if raw_act is not None:
         try:
             act = json.loads(raw_act)
         except ValueError:
             return None
-        if isinstance(act, dict):
-            for k, jpid in act.items():
-                if "/" in str(k) and _job_alive(jpid):
-                    a, b = str(k).split("/", 1)
-                    running.add((a, b))
-    return running
+        if not isinstance(act, dict):
+            return None
+        for k, jpid in act.items():
+            if "/" in k and _job_alive(jpid):
+                a, b = k.split("/", 1)
+                running.add((a, b))
+    # 自动巡检在大小写不敏感的工作盘也要保护同一目录。
+    return {(a.casefold(), b.casefold()) for a, b in running} if worker else running
 
 
-def clean_local(p, project=None, cache=False, scratch=False, yes=False):
+def clean_local(p, project=None, cache=False, scratch=False, yes=False, *, worker=None):
     """清理本机自管临时目录（<LABMON_LOCAL>/{cache,jobs}）：
     - 绝不触碰 projects/、datasets/、weights/、envs/ 或任何 <LABMON_LOCAL> 之外的路径（经 realpath 严格校验且不跟随符号链接）；
-    - 默认仅预览（dry-run），显式传 yes=True 才执行删除；
+    - 默认仅预览（dry-run），显式传 yes=True 才执行删除。worker 后台巡检只收超过 7 天的单格；
     - 清理 jobs/ 单格临时目录时与 Worker.start/grant 共用 scratch_lock：扫描在锁外执行，删除每个单格目录前在锁内重新核实任务存活并原子移出后锁外删除，彻底避免扫描期间新起任务被误删。"""
-    do_cache = cache or (not cache and not scratch)
-    do_scratch = scratch or (not cache and not scratch)
+    do_cache = worker is None and (cache or not scratch)
+    now = _C.time.time()
+    cutoff = now - 7 * 86400 if worker else None
+    pace = _D.Pace(_D.LOCAL_IOPS)
+    do_scratch = scratch or not cache
     base = os.path.realpath(_C.LOCAL)
     running = set()
     if do_scratch:
-        got = _running_scratches(p)
+        got = _running_scratches(p, worker)
         if got is None:
+            if worker:
+                worker.wlog("任务状态无法解析，跳过过期单格清理")
+                return 0
             print("状态文件 %s 无法解析，为避免误删运行中任务的临时目录已跳过 jobs/ 清理" % p.status)
             do_scratch = False
         else:
             running = got
+    stamps = {}
     targets = []
     skipped = []
 
     def _safe_child(path):
-        if os.path.islink(path):
+        if _OS.is_reparse_point(path):
             return None
         rp = os.path.realpath(path)
         try:
-            if rp == base or os.path.commonpath((base, rp)) != base:
+            if (worker and rp != path) or rp == base or os.path.commonpath((base, rp)) != base:
                 return None
         except ValueError:
             return None
@@ -205,7 +217,7 @@ def clean_local(p, project=None, cache=False, scratch=False, yes=False):
                     targets.append(("cache", nm, rp, sz, None))
     if do_scratch:
         jdir = os.path.join(base, "jobs")
-        if os.path.isdir(jdir) and not os.path.islink(jdir):
+        if os.path.isdir(jdir) and not _OS.is_reparse_point(jdir):
             pnames = [proj_seg] if proj_seg else sorted(os.listdir(jdir))
             for pnm in pnames:
                 pdir = os.path.join(jdir, pnm)
@@ -215,15 +227,28 @@ def clean_local(p, project=None, cache=False, scratch=False, yes=False):
                 for jnm in sorted(os.listdir(prp)):
                     if jnm.startswith(".labmon_del_"):
                         continue
-                    if (pnm, jnm) in running:
+                    skey = (pnm.casefold(), jnm.casefold()) if worker else (pnm, jnm)
+                    if skey in running:
                         skipped.append(os.path.join(prp, jnm))
                         continue
                     jpath = os.path.join(prp, jnm)
                     jrp = _safe_child(jpath)
-                    if jrp and os.path.exists(jrp):
-                        sz = _D.scan_unit(jrp, _C.time.time(), _D.Pace(_D.LOCAL_IOPS))["b"] if os.path.isdir(jrp) else os.lstat(jrp).st_size
-                        targets.append(("scratch", "%s/%s" % (pnm, jnm), jrp, sz, (pnm, jnm)))
+                    if not jrp or not os.path.exists(jrp):
+                        continue
+                    isdir = os.path.isdir(jrp)
+                    if cutoff is not None:
+                        pace()
+                        if not isdir or _C.NAME_RE.search(pnm + jnm) or os.path.ismount(jrp):
+                            continue
+                        stamps[jrp] = _C.fsig(jrp)
+                        if stamps[jrp][1] >= cutoff * 10**9:
+                            continue
+                    result = _D.scan_unit(jrp, now, pace, expire_before=cutoff) if isdir else {"b": os.lstat(jrp).st_size}
+                    if not (worker and result.get("partial")):
+                        targets.append(("scratch", "%s/%s" % (pnm, jnm), jrp, result["b"], skey))
     if not targets:
+        if worker:
+            return 0
         print("没有可清理的自管缓存或已结束单格临时目录（目录：%s）" % base)
         if skipped:
             print("  已跳过 %d 个在跑任务的单格临时目录" % len(skipped))
@@ -243,25 +268,40 @@ def clean_local(p, project=None, cache=False, scratch=False, yes=False):
             del_path = rp
             if kind == "scratch" and skey is not None:
                 # 在 scratch_lock 锁内重新核实任务状态，防扫描到删除期间 Worker.start/grant 新启任务被误删
-                with _C.flock(p.scratch_lock):
-                    cur_run = _running_scratches(p)
+                with _C.flock(p.scratch_lock, required=True):
+                    cur_run = _running_scratches(p, worker)
                     if cur_run is None or skey in cur_run:
                         skipped.append(rp)
                         continue
                     if not os.path.exists(rp):
                         continue
+                    if worker and (not worker.local_home() or _safe_child(rp) != rp or _C.fsig(rp) != stamps[rp]):
+                        continue
                     staged = os.path.join(os.path.dirname(rp), ".labmon_del_%d_%d" % (os.getpid(), idx))
                     os.rename(rp, staged)
                     del_path = staged
             if os.path.isdir(del_path) and not os.path.islink(del_path):
-                shutil.rmtree(del_path)
+                shutil.rmtree(del_path, ignore_errors=worker is not None)
+                if worker and os.path.lexists(del_path):
+                    worker.wlog("过期单格 %s 未清理完，残留在 %s" % (label, del_path))
+                    continue
             else:
                 os.unlink(del_path)
             freed += sz
             n += 1
+            if worker:
+                worker.wlog("已清理超过 7 天的单格临时目录 %s（%s）" % (label, _fmt_bytes(sz)))
+                worker.wdisk.hint(os.path.dirname(rp))
+                continue
             print("  已清理 [%s] %s（%s）" % (kind_zh[kind], label, _fmt_bytes(sz)))
         except OSError as e:
-            print("  清理失败 %s：%s" % (rp, e), file=sys.stderr)
+            msg = "清理失败 %s：%s" % (rp, e)
+            if worker:
+                worker.wlog(msg)
+            else:
+                print("  " + msg, file=sys.stderr)
+    if worker:
+        return 0
     os.makedirs(p.dir, exist_ok=True)
     with _C.flock(p.events):
         _C.append_jsonl(p.events, {"t": round(_C.time.time()), "kind": "worker",
@@ -671,6 +711,7 @@ def main(argv=None):
             subprocess.Popen(entry + child_argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              **_OS.daemon_popen_kwargs())
             return 0
+        from . import core as _W
         return _W.Worker(a.host, a.shared, standalone=True if a.standalone else None).run(a.replace)
     if a.cmd == "clean":
         return clean_local(p, project=a.project, cache=a.cache, scratch=a.scratch, yes=a.yes and not a.dry_run)

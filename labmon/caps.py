@@ -951,6 +951,16 @@ def _check_disk_scan_work(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool
     return False, "临时实例不启用独立工作盘扫描"
 
 
+def _check_scratch_expire(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
+    if caps.source == "ephemeral" or caps.home[0] == "ephemeral":
+        return False, "临时实例生命周期结束后自动销毁，不启用过期单格临时目录定时回收"
+    if caps.runner != "worker":
+        return False, "当前主机未运行 worker，不启用过期单格临时目录定时回收"
+    if caps.home[0] != "local" or caps.disk_scan != "work":
+        return False, "共享盘主机不启用本机 .tmp/jobs 定时自动回收"
+    return True, ""
+
+
 def _check_worker_ctrl(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.runner != "worker" or "worker_start" not in caps.ops:
         return False, "临时实例未运行常驻 worker，不支持远程启停与限流 worker"
@@ -1120,6 +1130,11 @@ FEATURE_NEEDS: dict[str, FeatureSpec] = {
         "本机工作盘扫描与闸门",
         "扫描独立主机工作目录并在余量过低时暂停放行",
         _check_disk_scan_work,
+    ),
+    "scratch_expire": FeatureSpec(
+        "过期单格临时目录自动回收",
+        "持久独立机每小时后台检查 .tmp/jobs，仅回收目录与内容均超过 7 天未改且无活跃引用的单格残留（临时实例与共享盘主机不启用）",
+        _check_scratch_expire,
     ),
     "worker_ctrl": FeatureSpec(
         "远程启停 / 限流 worker",

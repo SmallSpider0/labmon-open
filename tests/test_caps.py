@@ -163,6 +163,11 @@ EXPECTED_MATRIX: dict[str, dict[str, bool]] = {
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
         "leased_other": True, "pool_member": False, "colab_ephemeral": False, "colab_agent": False, "colab_pool": False,
     },
+    "scratch_expire": {
+        "scm_self": False, "member_auto": False, "guest_borrow": False, "swap_borrow": False,
+        "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,
+        "leased_other": True, "pool_member": False, "colab_ephemeral": False, "colab_agent": False, "colab_pool": False,
+    },
     "worker_ctrl": {
         "scm_self": True, "member_auto": True, "guest_borrow": True, "swap_borrow": True,
         "pub_standalone_ssh": True, "personal_agent_mac": True, "personal_agent_win": True,

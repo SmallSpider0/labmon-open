@@ -711,7 +711,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 - `GET /api/disk/tree?domain=bay` 默认从首个可见域根节点开始。将返回的 `children[].node_id` 作为 `node_id` 下钻，节点只能在原域使用。响应含 `domain_id`、`node` 和 `children`。节点有 `name/kind/b/n/m/t/cold/d24/d7/pending/has_children/coverage`。容量和增量为字节，`m` 是内容最后修改时间，`t` 是最早一次组成扫描的时间，均为 Unix 秒。`coverage` 为 `complete`、`partial`、`pending` 或 `stale`。统计不足返回 `null`。仅有子项摘要时不推断增长。按授权可见范围汇总，盘容量另看 `df`。
   - 公共固定机、心跳含 `users` 或有 `users/<账号>/projects/<项目>` 路径的独立机按人分组。根下按数据返回成员 `person`、公共资源 `public` 和系统与未归属 `misc`。成员的 `owner` 为账号库中的规范名，大小写不同的同账号目录合并。未知账号保留原目录名。项目优先按登记主人归组，无主人再按项目路径归组，仍无归属时进入 `misc`。个人独享机保留 `projects` 分组。
-  - 成员下直接列项目 `project`、未登记目录和外挂盘外链。项目含 `.tmp 缓存` 与 `.tmp 临时`，非零时可下钻。仅有缓存或临时文件的项目也按项目权限显示。成员的 `b` 只含热盘，`d24` 只相加已上报的项目增量。成员有外链时另给 `ext_b/ext_partial`，直属外链节点标 `external:true`，其 `b` 为目标字节，`partial` 表示采样未完成。子项求热盘合计须排除外链。按大小排序时纯外链成员排在有热盘占用的节点之后，按 `ext_b` 降序。
+  - 成员下直接列项目 `project`、未登记目录和外挂盘外链。项目含 `.tmp 缓存` 与 `.tmp 临时`，非零时可下钻。缓存节点的 `m` 取 `storage.local[项目].cache_m`，缺失时沿用项目临时区合并时间 `m`。仅有缓存或临时文件的项目也按项目权限显示。成员的 `b` 只含热盘，`d24` 只相加已上报的项目增量。成员有外链时另给 `ext_b/ext_partial`，直属外链节点标 `external:true`，其 `b` 为目标字节，`partial` 表示采样未完成。子项求热盘合计须排除外链。按大小排序时纯外链成员排在有热盘占用的节点之后，按 `ext_b` 降序。
   - 仅具备该机管理权的管理员能查看全部成员。受限查看者只见本人获准项目、本人未登记目录和外链，以及公共资源。目录归属不授予项目权限。查询的 `work_b` 和根节点按可见范围汇总，域摘要不返回全机工作目录用量或外挂盘挂点。
   - `depth` 为 1–3 的整数，默认 1，此时不返回 `descendants`。`child_limit` 为 1–50 的整数，默认 20。两项填错均返回 400。
   - `depth=2` 展开本页每项的直接子项，`depth=3` 再展开一层。`descendants` 以父节点 `node_id` 为键，值含 `children`、直接子项总数 `total` 和未返回数 `remaining_count`。叶节点省略。`q`、`offset` 和 `limit` 只作用于顶层，各层沿用同一排序，每个父节点最多展开前 `child_limit` 项。
