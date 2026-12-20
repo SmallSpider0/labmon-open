@@ -1808,7 +1808,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
   <!-- 目标池自动抢卡 -->
   <div class="algo" id="a-grab">
     <h3>目标池自动抢卡与多档位阶梯升级</h3>
-    <p class="prose">目标池满卡时可挂多档位抢卡任务（最多 5 档优先级，支持跨池迁移或空位补开）。按序检查，命中即提交。空卡被抢完就等下轮，不计失败。新机就绪后再复核并停旧。</p>
+    <p class="prose">目标池满卡时可挂多档位抢卡任务（最多 5 档优先级，支持跨池迁移或空位补开）。按序检查，命中即提交。空卡被抢完就等下轮，不计失败。新机就绪后再复核并停旧。未授权强停时，受管旧机排空后仍有任务或无法确认空闲，就保留双机。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 220" role="img" aria-label="目标池自动抢卡五步流程：15 秒到 60 分钟可调固定检查共享一次池查询并按最多 5 档顺序顺延检查（守候、暂停或出错暂停的任务可在线编辑目标与检查间隔）、核实单规格足卡零排队与按档净配额、命中直发，空卡被抢完就等下轮，新机运行后核对 SSH 并登记保活、再次核对旧机身份与强停授权后停止旧机退役、命中首档完结或命中次优档闭环后自动续挂更优档位，结果未明或停旧失败立即自动停用交人工核对与善后">
@@ -1821,7 +1821,7 @@ eval|$PY eval.py    # est_min=30 after=train</code></pre>
           <rect class="node-r" x="308" y="38" width="148" height="72" rx="6"/>
           <text class="t" x="318" y="62">命中即提交</text><text class="s" x="318" y="82">抢完等下轮</text><text class="s" x="318" y="98">SSH、登记、保活</text>
           <rect class="node-p" x="470" y="38" width="136" height="72" rx="6"/>
-          <text class="t" x="480" y="62">复核再停旧机</text><text class="s" x="480" y="82">外部换作业撤授权</text><text class="s" x="480" y="98">新机就绪再排空</text>
+          <text class="t" x="480" y="62">复核再停旧机</text><text class="s" x="480" y="82">外部换作业撤授权</text><text class="s" x="480" y="98">排空后再查负载</text>
           <rect class="node-k" x="620" y="38" width="120" height="72" rx="6"/>
           <text class="t" x="630" y="62">完结或阶梯续挂</text><text class="s" x="630" y="82">首档命中即结束</text><text class="s" x="630" y="98">次优闭环续更优</text>
           <path class="edge" d="M144,74 H156" marker-end="url(#a20)"/><path class="edge" d="M294,74 H306" marker-end="url(#a20)"/><path class="edge" d="M456,74 H468" marker-end="url(#a20)"/><path class="edge" d="M606,74 H618" marker-end="url(#a20)"/>

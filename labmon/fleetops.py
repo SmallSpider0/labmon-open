@@ -2730,6 +2730,10 @@ def _probe_mine(hid: str, *, borrowed: bool = False, grab: bool = False) -> tupl
         return None, "没探到"
     if grab and (e.get("age") or 0) + (board_now() - snap["generated"] if snap.get("generated") else 0) >= C.STALE_S:
         return None, "主机状态已过期"
+    return _worker_load(e, borrowed=borrowed, grab=grab)
+
+
+def _worker_load(e: dict, *, borrowed: bool = False, grab: bool = False) -> tuple[str | None, str]:
     state, work = FB.worker_probe_state(e, borrowed=borrowed, grab=grab)
     return state, "、".join(w["label"] for w in work if w.get("label"))
 
@@ -6832,11 +6836,37 @@ def _grab_current_source(cfg: dict, task: dict, err_cls: type[Exception]) -> dic
     return s
 
 
-def _grab_retire_registration(cfg: dict, task: dict, hosts: _HostEdits, now: float) -> None:
-    """已确认停旧的人工善后，只清理原登记。"""
-    if any(x["id"] == task.get("sid") for x in FB.slots(cfg)):
-        old = _grab_current_source(cfg, task, FG.GrabError)
-        _mark_off(hosts, old, {"id": task["source_job_id"]} if task.get("source_job_id") else None, now, drop=True)
+def _grab_drained_probe(hid: str, until: float, poll: float) -> tuple[str | None, str]:
+    """worker 先读指令再采样，只有带本次排空的状态才可用于停旧。"""
+    from . import overview as O, workerctl
+
+    host = workerctl.host_conf(hid)
+    deadline = time.monotonic() + 25
+    while (remaining := int(deadline - time.monotonic())) > 0:
+        raw, err = O.fetch(host, timeout=remaining, status_only=True)
+        if err or not raw:
+            break
+        parts = raw.split(O.SEP + "\n")
+        if len(parts) < 4:
+            break
+        clock, alive = O._clock_alive(parts[3])
+        try:
+            st = json.loads(parts[0] or "{}")
+        except ValueError:
+            break
+        if (alive and clock and clock < until and st.get("host") == hid
+                and 0 <= clock + 1 - st.get("t", 0) < C.STALE_S
+                and any(o.get("kind") == "drain" and o.get("target") == "grab" and o.get("until") == until
+                        for o in st.get("overrides") or [])):
+            if not isinstance(st.get("running"), list) or not isinstance(st.get("gpu_procs"), list):
+                break
+            state, what = _worker_load(dict(status=st, worker_up=True), grab=True)
+            if state is not None:
+                return state, what
+            break
+        if poll > 0:
+            time.sleep(min(poll, 3, max(0, deadline - time.monotonic())))
+    raise _GrabCleanupFailed("未取得本次排空生效后的有效 worker 负载，已保留双机")
 
 
 def _grab_verify_before_retire(
@@ -6928,9 +6958,12 @@ def _grab_recheck_and_retire_old(
                 raise _GrabCleanupFailed("停旧前主备租约已变化")
             if C.is_fleet_worker_managed(old):
                 end = lease_end(parse_time((boot().get(old["id"]) or {}).get("created")), cfg.get("lease_days"))
-                locked, _ = R.lock_drain(hid, end, reason="grab", ovr=ovr, t=now_fn())
+                drain_at = now_fn()
+                locked, _ = R.lock_drain(hid, end, reason="grab", ovr=ovr, t=drain_at)
                 if not locked:
                     raise _GrabCleanupFailed("旧机排空失败，已保留双机")
+                if not task.get("force_ack") and probe_mine is _probe_mine:
+                    probe_mine = lambda host_id: _grab_drained_probe(host_id, R.grab_drain_until(drain_at), poll)
 
             def before_stop() -> None:
                 nonlocal old
@@ -7464,16 +7497,16 @@ def run_grab_reconcile(
             )
         old_state = None
         if task.get("mode") == "migrate" and task.get("source_job_id"):
-            r.human()
+            att["old_stopped"] = False
             try:
-                o_roles = cli.roles(str(task["source_job_id"]))
-                old_state, _ = _roles_state(o_roles)
+                old = _grab_current_source(cfg, task, _GrabCleanupFailed)
+                stopped = _grab_retire_job(r, cli, task, old) is None
+                old_state = "terminal" if stopped else "active"
+                att["old_stopped"] = stopped
                 notes.append(f"旧作业 {task['source_job_id']}：{old_state}")
-                if old_state == "terminal":
-                    att["old_stopped"] = True
             except P.AuthError:
                 raise
-            except (P.PlatformError, OSError) as oexc:
+            except (_GrabCleanupFailed, P.PlatformError, OSError) as oexc:
                 old_state = "unknown"
                 notes.append(f"旧作业 {task['source_job_id']} 查询失败（{oexc}），已保留新作业核对结果")
 
@@ -7552,12 +7585,22 @@ def run_grab_resolve(
                          "msg": f"核对确认无新作业后重置抢卡任务 {task_id} 回守候"}], now_fn())
             return
 
+        if act not in ("retire_old", "retry_stop_old"):
+            raise P.PlatformError(f"不支持的善后动作：{act}")
+        if act == "retry_stop_old" and status != "cleanup_failed":
+            raise P.PlatformError("仅 cleanup_failed 状态支持重试停止旧机")
+        platform_conf(cfg)
+        cli = login(r, cli, cfg, password=password, client_factory=client_factory, account=account)
+        old = _grab_current_source(cfg, task, P.PlatformError)
         if act == "retire_old":
             r.mark("run")
             r.step("清理旧机登记")
             if not att.get("old_stopped"):
                 raise P.PlatformError("旧作业尚未确认停止，请先执行「复核后重试停止旧机」或只读核对")
-            _grab_retire_registration(cfg, task, hosts, now_fn())
+            if _grab_retire_job(r, cli, task, old) is not None:
+                raise P.PlatformError("旧作业仍在运行，已保留登记")
+            LS.need("清理旧机登记")
+            _mark_off(hosts, _grab_current_source(cfg, task, P.PlatformError), {"id": task["source_job_id"]}, now_fn(), drop=True)
             _, _, up_note = FG.complete_task_and_maybe_upgrade(
                 cfg, task_id, now=now_fn(), done_note="已完成旧机登记清理并闭环",
                 attempt_patch={"old_retired": True}, allow_upgrade=(status == "cleanup_failed"),
@@ -7567,32 +7610,23 @@ def run_grab_resolve(
                          "msg": f"人工善后清理旧机登记，抢卡任务 {task_id} 闭环" + (f"（{up_note}）" if up_note else "")}], now_fn())
             return
 
-        if act == "retry_stop_old":
-            if status != "cleanup_failed":
-                raise P.PlatformError("仅 cleanup_failed 状态支持重试停止旧机")
-            platform_conf(cfg)
-            cli = login(r, cli, cfg, password=password, client_factory=client_factory, account=account)
-            old = _grab_current_source(cfg, task, P.PlatformError)
-            try:
-                _grab_recheck_and_retire_old(
-                    r, cli, cfg, task, old, str(att.get("new_job_id") or ""), hosts=hosts,
-                    probe=probe, probe_mine=probe_mine, wait_s=wait_s, poll=poll, now_fn=now_fn,
-                    retry_ssh=ssh_fn or F.ssh,
-                )
-            except _GrabCleanupFailed as exc:
-                err_msg = str(exc)
-                FG.update_task(task_id, lambda x: x.update(last_err=err_msg, last_note=err_msg), now=now_fn())
-                raise
-            _, _, up_note = FG.complete_task_and_maybe_upgrade(
-                cfg, task_id, now=now_fn(), done_note="人工善后已停止旧机并清理登记",
-                attempt_patch={"old_stopped": True, "old_retired": True}, clear_err=True, allow_upgrade=True,
+        try:
+            _grab_recheck_and_retire_old(
+                r, cli, cfg, task, old, str(att.get("new_job_id") or ""), hosts=hosts,
+                probe=probe, probe_mine=probe_mine, wait_s=wait_s, poll=poll, now_fn=now_fn,
+                retry_ssh=ssh_fn or F.ssh,
             )
-            r.done(f"已停止旧机并清理旧登记；{up_note}" if up_note else "已停止旧机并清理旧登记")
-            log_events([{"kind": "grab_done", "host": task.get("sid"), "who": account,
-                         "msg": f"人工善后重试停旧成功，抢卡任务 {task_id} 完成" + (f"（{up_note}）" if up_note else "")}], now_fn())
-            return
-
-        raise P.PlatformError(f"不支持的善后动作：{act}")
+        except _GrabCleanupFailed as exc:
+            err_msg = str(exc)
+            FG.update_task(task_id, lambda x: x.update(last_err=err_msg, last_note=err_msg), now=now_fn())
+            raise
+        _, _, up_note = FG.complete_task_and_maybe_upgrade(
+            cfg, task_id, now=now_fn(), done_note="人工善后已停止旧机并清理登记",
+            attempt_patch={"old_stopped": True, "old_retired": True}, clear_err=True, allow_upgrade=True,
+        )
+        r.done(f"已停止旧机并清理旧登记；{up_note}" if up_note else "已停止旧机并清理旧登记")
+        log_events([{"kind": "grab_done", "host": task.get("sid"), "who": account,
+                     "msg": f"人工善后重试停旧成功，抢卡任务 {task_id} 完成" + (f"（{up_note}）" if up_note else "")}], now_fn())
     except Exception as exc:  # noqa: BLE001
         r.fail(exc)
 
@@ -7612,7 +7646,7 @@ def start_grab_reconcile(cfg: dict, task_id: str, *, rev: object = None, account
 
 
 def start_grab_resolve(cfg: dict, task_id: str, action: str, *, rev: object = None, account: str | None = None) -> dict[str, Any]:
-    """HTTP 接口入口：校验任务版本与动作；纯本地善后直接原子完成，需连平台的 retry_stop_old 经 op.json 串行锁启动。"""
+    """HTTP 接口入口：校验任务版本与动作；纯本地善后直接原子完成，需连平台的停旧与清理登记 经 op.json 串行锁启动。"""
     LS.need("善后自动抢卡任务")
     st = FG.load_state(strict=True)
     task = FG._find_task(st, task_id, rev)
@@ -7621,7 +7655,7 @@ def start_grab_resolve(cfg: dict, task_id: str, action: str, *, rev: object = No
     act = str(action or "").strip()
     if act not in ("retry_stop_old", "retire_old", "mark_cleaned", "close_verified", "reset_waiting"):
         raise FG.GrabError(f"不支持的善后动作：{act}", code=400)
-    if act in ("mark_cleaned", "close_verified", "reset_waiting", "retire_old"):
+    if act in ("mark_cleaned", "close_verified", "reset_waiting"):
         if op().get("active"):
             raise P.PlatformError("正在操作平台，等它做完")
         now = board_now()
@@ -7651,21 +7685,10 @@ def start_grab_resolve(cfg: dict, task_id: str, action: str, *, rev: object = No
             log_events([{"kind": "grab", "host": task.get("sid"), "who": account,
                          "msg": f"核对确认无新作业后重置抢卡任务 {task_id} 回守候"}], now)
             return FG.view(cfg, t=now)
-        if not att.get("old_stopped"):
+    if act == "retire_old":
+        if not (task.get("attempt") or {}).get("old_stopped"):
             raise FG.GrabError("旧作业尚未确认停止，请先执行「复核后重试停止旧机」或只读核对", code=409)
-        hosts_ed = {
-            "holder": C.set_fleet_holder, "add": C.add_fleet_server, "remove": C.remove_fleet_server,
-            "add_mine": lambda *a: C.add_mine_host(*a)[1],
-            "return_mine": lambda hid: C.set_returned(hid, fmt_time(now, year=True)),
-        }
-        _grab_retire_registration(cfg, task, hosts_ed, now)
-        _, _, up_note = FG.complete_task_and_maybe_upgrade(
-            cfg, task_id, now=now, done_note="已完成旧机登记清理并闭环",
-            attempt_patch={"old_retired": True}, allow_upgrade=(task.get("status") == "cleanup_failed"),
-        )
-        log_events([{"kind": "grab", "host": task.get("sid"), "who": account,
-                     "msg": f"人工善后清理旧机登记，抢卡任务 {task_id} 闭环" + (f"（{up_note}）" if up_note else "")}], now)
-        return FG.view(cfg, t=now)
+        _grab_current_source(cfg, task, FG.GrabError)
     ids = [task["sid"]] if task.get("sid") else []
     start("grab_resolve", cfg, ids=ids, account=account, task_id=task_id, action=act)
     return FG.view(cfg)

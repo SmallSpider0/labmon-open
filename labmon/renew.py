@@ -282,6 +282,11 @@ _CONTAINER = ("renewing", "done")
 _RESERVATION = ("res", "kept")
 
 
+def grab_drain_until(t: float) -> float:
+    """保留本次指令的时间精度，停旧时用到期时刻匹配 worker 回执。"""
+    return t + 600
+
+
 def _legacy_grab(rec: dict) -> bool:
     # 可删：旧版抢卡写入 res 的锁全部结清后，连同迁移和已停机清理分支一起移除。
     return rec.get("drain_reason") == "grab" and rec.get("state") != "held"
@@ -310,7 +315,7 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: 
         return False, {}
     if reason == "grab":
         # 临时锁随操作释放，进程崩溃时最多保留十分钟。原有预备与本期取消记录都不动。
-        until = round(t if t is not None else board_now()) + 600
+        until = grab_drain_until(t if t is not None else board_now())
         if not _grab_drain("add", hid, ovr, until):
             return False, prior
         # 先锁新目标再撤旧锁，避免交接时放行任务。
@@ -319,12 +324,20 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: 
             try:
                 if (ovr or _ovr)("rm", "drain", hid):
                     return False, prior
-                _update(lambda st: st["res"].pop(hid, None))
+                # 旧版新建的纯锁也填了 auto、end、deadline，但创建与排空同刻。后续巡检可改变 state。
+                pure = prior.get("t") is not None and prior["t"] == prior.get("drain_at")
+                if prior.get("auto") and prior.get("deadline") and prior.get("end") and not pure:
+                    prior = dict(prior, mode="deadline", stage="waiting", state="waiting")
+                    prior.pop("drain_reason", None)
+                    prior.pop("drain_at", None)
+                    _update(lambda st: st["res"].update({hid: prior}))
+                else:
+                    _update(lambda st: st["res"].pop(hid, None))
+                    prior = {}
                 migrated = True
             finally:
                 if not migrated:
                     _grab_drain("rm", hid, ovr)
-            return True, {}
         return True, prior
     ovr = ovr or _ovr
     until = lease_end + EXTRA_S if lease_end else None

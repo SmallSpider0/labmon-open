@@ -175,7 +175,7 @@ def _event_sh(h: dict, d: str) -> str:
             f"else echo 'FALLBACK {epoch}'; tail -n 100 {path} 2>/dev/null | base64; echo; fi; ")
 
 
-def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
+def fetch(h: dict, timeout: int = 60, *, status_only: bool = False) -> tuple[str | None, str | None]:
     """一次 ssh 读回状态、日志尾、用量历史尾、增量事件，以及共享盘扫描索引（服务器上的修改时刻变了才传）；返回 (原文, 错误)。
     h["put"] 是给 worker 的文件 {文件名: 内容}（eta.json、sched.json、returned.json），与上次写的不同（不看写的时刻 t）才顺带写进这台的目录；
     目录还没有（worker 没 start 过）就写不进去，远端把真写成的文件名回显在输出末尾，只有这些才记成已发（_SENT），下一轮再写。
@@ -184,6 +184,11 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     h["lease"]（collect 给的 "renew"）：先在这台的 worker_home 上续服务租约（lease.remote_sh），租约这一刻是这台看板服务的才写 put（#163）；
     读回的租约是倒数第二段（lease_part 取）。没给的（测试直接调）照旧写。"""
     d = shell_path(h["worker_home"].rstrip("/") + "/hosts/" + h["id"])
+    status = f"cat {d}/status.json 2>/dev/null; echo; echo {SEP}; "
+    clock = f"echo {SEP}; date +%s; {_alive_sh(d)}"
+    if status_only:
+        # 停旧前等 worker 回报排空，保留原分段位置，跳过历史、事件与盘索引。
+        return _fetch_remote(h, f"{status}echo {SEP}; {clock}echo {SEP}", None, {}, timeout)
     events = _event_sh(h, d)
     ix = shell_path(h["worker_home"].rstrip("/") + "/disk/index.json")
     new = {n: v for n, v in (h.get("put") or {}).items()
@@ -203,10 +208,14 @@ def fetch(h: dict, timeout: int = 60) -> tuple[str | None, str | None]:
     # 服务租约（#163）：先续约，$lok 为 0（这一刻租约是这台看板服务的）才写 put；读回的租约作为倒数第二段带回（collect 交给 lease.decide）
     lz = LS.remote_sh(h, h["lease"]) if h.get("lease") else "lease=; lok=0; "
     ix_cmd = "" if host_caps(h).home[0] == "local" else f"m=$(stat -c %Y {ix} 2>/dev/null || stat -f %m {ix} 2>/dev/null); echo \"$m\"; [ -n \"$m\" ] && [ \"$m\" != {DK.seen(storage.storage_domain_id(h) or DK.LEGACY_DOMAIN)} ] && cat {ix}; "
-    remote = (f"{lz}put=; {put}cat {d}/status.json 2>/dev/null; echo; echo {SEP}; tail -n 40 {d}/worker.log 2>/dev/null; "
-              f"echo {SEP}; tail -n {n} {d}/usage.jsonl 2>/dev/null; echo {SEP}; date +%s; {_alive_sh(d)}"
+    remote = (f"{lz}put=; {put}{status}tail -n 40 {d}/worker.log 2>/dev/null; "
+              f"echo {SEP}; tail -n {n} {d}/usage.jsonl 2>/dev/null; {clock}"
               f"echo {SEP}; {events}echo {SEP}; cat {d}/stopped 2>/dev/null; echo; "
               f"echo {SEP}; {ix_cmd}echo; echo {SEP}; {_reg_cmd(h)}echo {SEP}; echo \"$lease\"; echo {SEP}; echo \"$put\"")
+    return _fetch_remote(h, remote, stdin_data, new, timeout)
+
+
+def _fetch_remote(h: dict, remote: str, stdin_data: str | None, new: dict, timeout: int) -> tuple[str | None, str | None]:
     if h.get("ssh"):
         try:
             cmd = L.host_ssh_argv(h) + [remote]
