@@ -1,18 +1,19 @@
 """公共目录直属软链、独立机临时占用和查询投影的离线回归。"""
 import os
 import shutil
+import threading
 from unittest import mock
 
 from labmon import api, config, disk, users
 from labmon.worker import disk as worker
 from tests import fixtures
-from tests.sizes import SmallTest
+from tests.sizes import MediumTest
 
 
 NOW = 1800000000
 
 
-class ExternalDiskTest(SmallTest):
+class ExternalDiskTest(MediumTest):
     def setUp(self):
         tmp = fixtures.isolated(self)
         self.root = tmp.resolve() / "work"
@@ -58,7 +59,7 @@ class ExternalDiskTest(SmallTest):
         size, data, local = self._links()
         with mock.patch.object(shutil, "disk_usage", wraps=shutil.disk_usage) as usage:
             work, _ = self._summary()
-        usage.assert_called_once()
+        self.assertEqual(usage.call_count, 2)  # 两个公共单位各采一次
         self.assertEqual(work["b"], local)
         self.assertEqual(self.wd.total_bytes(), local)
         self.assertNotIn("ext_paths", str(work))
@@ -84,6 +85,166 @@ class ExternalDiskTest(SmallTest):
         self.assertGreater(mount["used"], 0)
         self.assertGreater(mount["free"], 0)
 
+    def test_summary_uses_latest_cached_mount_without_io(self):
+        def sample(path, used):
+            return dict(path=path, total=100, used=used, free=100 - used)
+
+        latest, other = sample("/a", 40), sample("/b", 20)
+        self.wd.ix = {"units": {
+            str(self.root / "envs") + "/.": dict(b=1, t=20, ext_mounts=[latest]),
+            str(self.root / "weights") + "/.": dict(b=2, t=10, ext_mounts=[sample("/a", 10), other]),
+            str(self.root / "projects/orbit"): dict(b=3, ext_mounts=[sample("/c", 30)]),
+        }}
+        error = AssertionError("主线程禁 IO")
+        with mock.patch.object(os, "stat", side_effect=error), mock.patch.object(shutil, "disk_usage", side_effect=error), \
+                mock.patch("builtins.open", side_effect=error), mock.patch.object(os, "scandir", side_effect=error):
+            work, _ = self.wd.summary({str(self.root / "projects/orbit"): "orbit"})
+        self.assertCountEqual(work["ext_mounts"], [latest, other])
+        self.assertEqual(work["b"], 6)
+
+    def test_device_limit_after_deduplication(self):
+        base = self.root / "datasets"
+        for i in range(9):
+            path = self.outside / ("a" if i < 8 else "b") / str(i)
+            self._write(path, 4096)
+            (base / str(i)).symlink_to(path)
+        real_stat = os.stat
+        entries = sorted(os.scandir(base), key=lambda e: e.name)
+
+        def fake_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if os.path.dirname(path) == str(base):
+                return mock.Mock(st_dev=101 if os.path.basename(path) == "8" else 100, st_mode=st.st_mode,
+                                 st_blocks=8, st_mtime=1)
+            return st
+
+        points = [str(self.outside / k) for k in ("a", "b")]
+        with mock.patch.object(os, "stat", side_effect=fake_stat), mock.patch.object(os, "scandir", return_value=entries), \
+                mock.patch.object(worker, "_mount_points", return_value=points), \
+                mock.patch.object(shutil, "disk_usage", wraps=shutil.disk_usage) as usage:
+            unit = self.wd.scanner(str(base) + "/.", NOW, lambda: None)
+        self.assertEqual(usage.call_count, 2)
+        self.assertCountEqual([m["path"] for m in unit["ext_mounts"]], points)
+
+    def _scan_clock(self):
+        clock = fixtures.Clock(fixed=0)
+        clock.monotonic = clock.time
+        self.addCleanup(setattr, worker._C, "time", worker._C.time)
+        worker._C.time = clock
+        return clock
+
+    def test_directory_limit_leaves_time_for_next_link(self):
+        base = self.root / "weights"
+        for name, count in (("a", 30), ("b", 1)):
+            for i in range(count):
+                self._write(self.outside / name / str(i), 4096)
+            (base / name).symlink_to(self.outside / name, target_is_directory=True)
+        clock = self._scan_clock()
+        with mock.patch.object(worker, "EXT_DIR_BUDGET_S", 0.005), mock.patch.object(worker, "EXT_UNIT_BUDGET_S", 0.020):
+            unit = self.wd.scanner(str(base) + "/.", NOW, lambda: clock.advance(0.001))
+        items = {c["name"]: c for c in unit["children"]}
+        self.assertTrue(items["a"]["partial"])
+        self.assertTrue(0 < items["a"]["n"] < 30)
+        self.assertNotIn("partial", items["b"])
+        self.assertEqual(items["b"]["n"], 1)
+        self.assertLess(clock.time(), 0.020)
+
+    def test_budget_rotates_and_preserves_previous_stats(self):
+        base = self.root / "datasets"
+        key = str(base) + "/."
+        for name in ("a", "b", "c"):
+            for i in range(12):
+                size = self._write(self.outside / name / str(i), 4096)
+            (base / name).symlink_to(self.outside / name, target_is_directory=True)
+        old = dict(name="c", b=1234, cold=456, n=5, m=789, external=True, is_dir=True)
+        units = {key: {"children": [old]}}
+        self.wd.ix = {"units": units, "listed": NOW, "split": []}
+        clock = self._scan_clock()
+
+        def scan():
+            with mock.patch.object(worker, "EXT_UNIT_BUDGET_S", 0.008), mock.patch.object(worker, "EXT_DIR_BUDGET_S", 0.005):
+                return self.wd.scanner(key, NOW, lambda: clock.advance(0.001))
+
+        first = scan()
+        items = {c["name"]: c for c in first["children"]}
+        self.assertTrue(first["partial"] and first["ext_pending"] and items["a"]["partial"])
+        self.assertTrue(0 < items["a"]["n"] < 12)
+        self.assertEqual(items["a"]["b"], items["a"]["n"] * size)
+        self.assertEqual(items["c"], dict(old, partial=True))
+        self.assertEqual((items["b"]["b"], items["b"]["external"], items["b"]["partial"]), (0, True, True))
+        self.assertEqual((first["b"], first["n"], first["ext_b"]), (0, 0, items["a"]["b"] + old["b"]))
+        self.wd.job = (None, key, NOW, dict(r=first, s=20))
+        self.wd.done()
+        self.assertLessEqual(units[key]["due"], NOW + 20 + worker.EXT_RETRY_S)
+        project = str(self.root / "projects/orbit")
+        self._write(self.root / "projects/orbit/train", 4096)
+        units[project] = {"due": NOW}
+        self.wd.pick(units[key]["due"], lambda *_: None)
+        self.wd.job[0].join(2)
+        self.assertEqual(self.wd.job[1], project)
+        self.wd.done()
+        self.assertEqual(units[project]["n"], 1)
+        second = scan()
+        self.assertGreater(next(c["n"] for c in second["children"] if c["name"] == "b"), 0)
+        self.assertEqual(second["ext_next"], "c")
+        self.assertEqual(set(units), {key, project})
+
+    def test_background_capacity_survives_index_reload(self):
+        self._links()
+        self.wd.ixf = str(self.outside / "index.json")
+        self.wd.ix = {"units": {}, "split": []}
+        key = str(self.root / "datasets") + "/."
+        usage = shutil.disk_usage
+
+        def sample(path):
+            self.assertIsNot(threading.current_thread(), threading.main_thread())
+            return usage(path)
+
+        with mock.patch.object(shutil, "disk_usage", side_effect=sample) as calls:
+            self.wd.start(NOW, "list", lambda pace: self.wd.lister(set(), pace), None)
+            self.wd.job[0].join(2)
+            self.wd.done()
+            self.assertGreater(self.wd.ix["df"]["total"], 0)
+            self.wd.start(NOW, key, lambda pace: self.wd.scanner(key, NOW, pace), None)
+            self.wd.job[0].join(2)
+            self.wd.done()
+            self.assertEqual(calls.call_count, 2)
+        self.wd.save(NOW)
+        self.wd.ix = None
+        self.wd.load()
+        mounts = self.wd.ix["units"][key]["ext_mounts"]
+        self.assertEqual(self.wd.summary()[0]["ext_mounts"], mounts)
+
+    def test_stalled_capacity_does_not_hold_scanner(self):
+        size = self._write(self.outside / "large", 4096)
+        (self.root / "datasets/large").symlink_to(self.outside / "large")
+        key = str(self.root / "datasets") + "/."
+        started, release = threading.Event(), threading.Event()
+
+        def blocked(path):
+            started.set()
+            release.wait(3)
+            raise OSError
+
+        with mock.patch.object(worker, "EXT_UNIT_BUDGET_S", 0.05), mock.patch.object(worker, "EXT_IO_GRACE_S", 0.05), \
+                mock.patch.object(shutil, "disk_usage", side_effect=blocked) as usage:
+            try:
+                self.wd.start(NOW, key, lambda pace: self.wd.scanner(key, NOW, pace), None)
+                self.assertTrue(started.wait(1))
+                self.wd.job[0].join(1)
+                self.assertFalse(self.wd.job[0].is_alive())
+                got = self.wd.job[3]["r"]
+                self.assertEqual((got["b"], got["ext_b"], got["ext_pending"]), (0, size, True))
+                self.assertTrue(self.wd.scanner(key, NOW, lambda: None)["partial"])
+                usage.assert_called_once()
+                local = self._write(self.root / ".tmp/cache/orbit/data", 4096)
+                unit = self.wd.scanner(str(self.root / ".tmp/cache/orbit"), NOW, lambda: None)
+                self.assertEqual(unit["b"], local)
+            finally:
+                release.set()
+                self.wd.job[0].join(1)
+                self.wd.link_thread.join(1)
+
     def test_mount_resolution_and_failure(self):
         self._links()
         folder = str(self.outside)
@@ -102,7 +263,8 @@ class ExternalDiskTest(SmallTest):
             (base / str(i)).symlink_to(self.outside / "item")
         unit = worker.scan_unit(str(base) + "/.", NOW, lambda: None)
         self.assertEqual((len(unit["children"]), unit["omitted"], unit["ext_b"]), (32, 3, size * 35))
-        self.assertEqual(unit["ext_paths"], [str(self.outside / "item")])
+        self.assertEqual(len(unit["ext_mounts"]), 1)
+        self.assertNotIn("ext_paths", unit)
         for path, since in ((str(base), None), (str(base) + "/.", 0)):
             self.assertNotIn("ext_b", worker.scan_unit(path, NOW, lambda: None, since=since))
 
@@ -121,7 +283,7 @@ class ExternalDiskTest(SmallTest):
         with mock.patch.object(os, "scandir", side_effect=restricted):
             project = self.wd.scanner(str(nested) + "/.", NOW, lambda: None)
             public = self.wd.scanner(str(self.root / "datasets") + "/.", NOW, lambda: None)
-        self.assertNotIn("ext_paths", project)
+        self.assertNotIn("ext_mounts", project)
         self.assertNotIn("partial", project)
         self.assertTrue(public["partial"])
         self.assertTrue(public["children"][0]["external"])
