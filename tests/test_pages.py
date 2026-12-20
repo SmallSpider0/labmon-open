@@ -1955,6 +1955,44 @@ class HostMaintenancePageTest(LargeTest):
                 from labmon import store as _store
                 _store.close_all()
 
+    def test_real_offline_overview_renders_treemap_and_public_resources(self):
+        from labmon import config as CF, disk as DK
+        now = 1800000000
+        gib = 1024 ** 3
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st", "LABMON_HOSTS": d + "/hosts.toml"}):
+            try:
+                Path(d, "hosts.toml").write_text('[[hosts]]\nid="oak"\nssh="oak"\n', encoding="utf-8")
+                unit = lambda g: {"b": g * gib, "n": 3, "m": now - 60, "t": now, "cold": 0}
+                ix = {"root": "/vol", "host": "oak", "t": now,
+                      "df": {"total": 100 * gib, "used": 9 * gib, "free": 91 * gib, "t": now},
+                      "units": {"/vol/mira/p1": unit(3), "/vol/datasets/orbit-v1": unit(2), "/vol/weights/halo-7b": unit(4)}}
+                DK.absorb("1\n" + json.dumps(ix), now)
+                real_disk = DK.view(CF.active_hosts(), now)
+                snap = {"generated": now, "hosts": [], "colors": {}, "notices": [], "lan": True,
+                        "fleet": None, "disk": real_disk, "pool": None, "occ": {}, "sched": None, "regs": [],
+                        "projects": [], "archived": [], "hostcheck": None, "server": None}
+                out = Path(d, "index.html")
+                C.write_page("overview.html", snap, out)
+                self.assertNotIn("tree", snap["disk"])
+                self.assertNotIn("public_resources", snap["disk"])
+                src = out.read_text(encoding="utf-8")
+                js = (
+                    "const fs=require('fs'),{mkCtx,run}=require('./tests/pages/dom.js');\n"
+                    "const inp=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+                    "const m=inp.html.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+                    "const ctx=mkCtx(m[1],inp.data,{hash:'#/disk',filename:'overview.js',protocol:'file:'});\n"
+                    "const h=run(ctx,'diskTab()');\n"
+                    "console.log(JSON.stringify({live:run(ctx,'LIVE'),pub:h.includes('orbit-v1')&&h.includes('halo-7b'),tm:h.includes('tm-svg-dsk')}));\n"
+                )
+                embedded = json.loads(src.split("let D = ", 1)[1].split(";\n", 1)[0])
+                p = self._run_maint_node(js, {"html": src, "data": embedded})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                res = json.loads(p.stdout.strip())
+                self.assertEqual(res, {"live": False, "pub": True, "tm": True})
+            finally:
+                from labmon import store as _store
+                _store.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

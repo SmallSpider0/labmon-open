@@ -4963,6 +4963,8 @@ def render_page(tpl: str, data: dict, title: str | None = None, asset_prefix: st
     - asset_prefix 非空（HTTP 服务模式，如 'assets/' 或 '../../assets/'，#460、#519）：拆出带内容哈希的静态 JS/CSS，仅内联紧凑 JSON DATA 与 ME。"""
     if tpl == "overview.html" and isinstance(data, dict):
         data = _normalize_overview_waiting(data)
+        if asset_prefix is None:
+            data = DK.attach_offline_storage(data, now=data.get("generated"))
     dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if asset_prefix is not None else json.dumps(data, ensure_ascii=False)
     return render_page_raw(tpl, dump, title=title, asset_prefix=asset_prefix)
 

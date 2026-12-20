@@ -49,6 +49,9 @@ const STG_COVERAGE_NOTE = "仅统计近 90 天已登记任务的显式引用，�
 const STG_COOP_NOTE = "协作读写、直接新建不覆写";
 const STG_LEGACY_DOMAIN = "@shared";
 const STG_PAGE_LIMIT = 100;
+function diskDefaultDomainId(K = D.disk) {
+  return K?.domain_id || STG_LEGACY_DOMAIN;
+}
 function diskDomains(K = D.disk) {
   const raw = Array.isArray(K?.domains) ? K.domains : [];
   const seen = new Set(), out = [];
@@ -59,7 +62,7 @@ function diskDomains(K = D.disk) {
     out.push(dm);
   }
   if (!out.length && (K?.df || K?.error || (Array.isArray(K?.owners) && K.owners.length))) {
-    out.push({domain_id: K?.domain_id || STG_LEGACY_DOMAIN, kind: "shared", df: K?.df || null, at: K?.at ?? null, pending: K?.pending || 0});
+    out.push({domain_id: diskDefaultDomainId(K), kind: "shared", df: K?.df || null, at: K?.at ?? null, pending: K?.pending || 0});
   }
   return out;
 }
@@ -138,7 +141,7 @@ function diskDetailVisible() {
 function diskDetailData(domId = "") {
   const K = D.disk;
   if (!K) return null;
-  const defId = K.domain_id || STG_LEGACY_DOMAIN;
+  const defId = diskDefaultDomainId(K);
   const want = domId || diskActiveDomainId(K);
   const cached = STG_DET_CACHE.get(want);
   if (cached?.d && (cached.gen === D.generated || diskDetailVisible())) return cached.d;
@@ -155,7 +158,7 @@ function ensureDiskDetail(domId = "") {
   const want = domId || diskActiveDomainId(K);
   const dom = diskDomains(K).find(x => x.domain_id === want);
   if (dom?.kind === "local") return;
-  const defId = K.domain_id || STG_LEGACY_DOMAIN;
+  const defId = diskDefaultDomainId(K);
   if (want === defId && !K.detail_omitted) return;
   const gen = D.generated;
   const cur = STG_DET_CACHE.get(want) || (want === defId ? DISK_DET : null);
@@ -166,7 +169,7 @@ async function loadDiskDetail(domId = "") {
   const K = D.disk, gen = D.generated;
   if (!LIVE || !K) return;
   const want = domId || diskActiveDomainId(K);
-  const defId = K.domain_id || STG_LEGACY_DOMAIN;
+  const defId = diskDefaultDomainId(K);
   const key = want === defId ? "disk:detail" : `disk:detail:${want}`;
   const prevRec = STG_DET_CACHE.get(want) || {d: null, gen: null, busy: false, err: null, errGen: null, req: 0, domain: want};
   if (prevRec.busy || prevRec.gen === gen || (prevRec.err && prevRec.errGen === gen)) return;
@@ -393,8 +396,8 @@ const ago = t => t ? dur(D.generated - t) + "前" : "—";
 // 共享盘增长的关注档（#108，按人表、人员卡、抽屉里的各目录共用）：照近 24 小时与近 7 天里快的那个速度，多少天占满剩余；
 // HEAT_HI 天内或这人的暴涨告警在（burst:）记「暴涨」，HEAT_MID 天内且每天至少涨 1 GiB 记「在涨」，其余不标。配色用 --heat，不借告警红
 const HEAT_HI = 7, HEAT_MID = 30;
-function diskHeat(x, burst = false) {
-  const free = D.disk?.df?.free, d7 = (x.d7 || 0) / 7, r = Math.max(x.d24 || 0, d7), days = free > 0 && r > 0 ? free / r : null;
+function diskHeat(x, burst = false, K = diskDetailData()) {
+  const free = K?.df?.free, d7 = (x.d7 || 0) / 7, r = Math.max(x.d24 || 0, d7), days = free > 0 && r > 0 ? free / r : null;
   const lv = burst || (days != null && days < HEAT_HI) ? "hi" : days != null && days < HEAT_MID && r >= GIB ? "mid" : null;
   if (!lv) return null;
   const why = [`近 24 小时 ${dGB(x.d24)} GiB，近 7 天 ${dGB(x.d7)} GiB`,
@@ -628,7 +631,7 @@ function diskPublicModel(K, domId = diskActiveDomainId(K)) {
       live: true,
     };
   }
-  const sameDom = !!(K && domId === (K.domain_id || STG_LEGACY_DOMAIN));
+  const sameDom = !!(K && domId === diskDefaultDomainId(K));
   if (!LIVE && sameDom && Array.isArray(K.public_resources)) {
     const rs = K.public_resources;
     return {
@@ -875,7 +878,7 @@ function diskPublicSection(K, domId = diskActiveDomainId(K)) {
 }
 function diskMiscFold(K, domId = diskActiveDomainId(K)) {
   if (!K && !STG_TREE_CACHE.get(`${domId}:`)?.data) return "";
-  const sameDom = !!(K && domId === (K.domain_id || STG_LEGACY_DOMAIN));
+  const sameDom = !!(K && domId === diskDefaultDomainId(K));
   const rootLive = STG_TREE_CACHE.get(`${domId}:`)?.data;
   const rootChildren = Array.isArray(rootLive?.children)
     ? rootLive.children
@@ -1119,7 +1122,7 @@ function diskTreeData(K, domId) {
       live: true,
     };
   }
-  const sameDom = !!(K && domId === (K.domain_id || STG_LEGACY_DOMAIN));
+  const sameDom = !!(K && domId === diskDefaultDomainId(K));
   if (!LIVE && sameDom && K?.tree && K.tree.nodes) {
     const nid = reqNodeId && K.tree.nodes[reqNodeId] ? reqNodeId : K.tree.root;
     const ch = Array.isArray(K.tree.children?.[nid]) ? K.tree.children[nid] : [];
@@ -1899,7 +1902,7 @@ function diskTab() {
     return `<th class="dk-sort${on ? " on" : ""}${cls ? " " + cls : ""}" aria-sort="${aria}"><button type="button" class="dk-th-btn" data-dksort="${col}">${lbl}<span class="dk-sarr" aria-hidden="true">${arr}</span></button></th>`;
   };
   const rows = visOwners.map(o => {
-    const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name, K));
+    const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name, K), K);
     const hlKey = o.public ? "" : `owner:${o.name}`;
     const isHi = hlKey && STG_TM_HI === hlKey;
     const hlAttr = hlKey ? ` data-tm-hl="${esc(hlKey)}"` : "";
@@ -1920,11 +1923,12 @@ function diskTab() {
 }
 // 人员卡上的一行
 function personDiskLine(n) {
-  const o = diskOf(n);
+  const K = diskDetailData();
+  const o = diskOf(n, K);
   if (!o || (o.t0 == null && !(o.pending > 0))) return "";
   const total = o.t0 == null ? "待扫描" : `${GB(o.b)} GiB`;
   const title = `共享盘：${(o.dirs || []).map(diskDirName).join("、")}${o.pending ? `\n还有 ${o.pending} 个目录没扫` : ""}`;
-  const alert = o.over ? '<span style="color:var(--bad)">超线</span>' : heatTag(diskHeat(o, burstOf(n)));
+  const alert = o.over ? '<span style="color:var(--bad)">超线</span>' : heatTag(diskHeat(o, burstOf(n, K), K));
   return `<div class="sm mut people-disk" ${tip(title)}>${alert ? alert + " · " : ""}共享盘 ${total}</div>`;
 }
 // 独立存储明细抽屉（#/disk-drw/<domain>/<id>[/<nodeId>]）：单一职责只展存储，绝不发起 /fleet/person/ 请求或混入服务器算力历史
@@ -1934,22 +1938,20 @@ function diskDrawer(d) {
   const nodeId = String(d?.nodeId || "");
   if (LIVE && D.disk) ensureDiskDetail(domId);
   const K = diskDetailData(domId);
-  const domLabel = diskDomainLabel(diskDomains(D.disk).find(x => x.domain_id === domId) || domId);
+  const domObj = diskDomains(D.disk).find(x => x.domain_id === domId);
+  const domLabel = diskDomainLabel(domObj || domId);
   const sub = `${domLabel}${K?.root ? ` · ${K.root}` : ""}`;
   const isAdm = isAdminView();
-  if (!K?.df && !(diskDomains(D.disk).find(x => x.domain_id === domId)?.kind === "local")) {
-    return dHead(`<span class="fav">${icon("db")}</span>`, esc(name || "存储明细"), esc(sub)) + `<div class="db"><div class="empty">还没有存储数据。</div></div>`;
-  }
   const owner = diskOf(name, K);
   const inFleet = isAdm && !!(fops(false)?.people?.[name] || (owner?.person && (D.fleet?.holders || []).some(h => h.holder === name)));
   const foot = inFleet
     ? `<footer class="dft"><div class="rn"><a class="btn mini-btn" href="${esc(DH.person(name))}" data-drw="${esc(DH.person(name))}">去人员页看算力用量 →</a><button type="button" class="btn" data-dclose>关闭</button></div></footer>`
     : `<footer class="dft"><div class="rn"><button type="button" class="btn" data-dclose>关闭</button></div></footer>`;
 
-  // 若指定了特定树节点（如叶子项目/资源节点），优先渲染服务端节点存储明细
+  // 若指定了特定树节点（如叶子项目/资源节点），优先渲染或按需拉取服务端节点存储明细，不静默回退所属人员全部目录
   if (nodeId) {
     const liveHit = [...STG_TREE_CACHE.values()].map(rec => rec?.data).find(data => data?.domain_id === domId && (data.node?.node_id === nodeId || (data.children || []).some(c => c.node_id === nodeId)));
-    const sameDom = !!(K && domId === (K.domain_id || STG_LEGACY_DOMAIN));
+    const sameDom = !!(K && domId === diskDefaultDomainId(K));
     const node = liveHit?.node?.node_id === nodeId
       ? liveHit.node
       : (liveHit?.children || []).find(c => c.node_id === nodeId)
@@ -1972,6 +1974,20 @@ function diskDrawer(d) {
       return dHead(`<span class="fav" style="background:${DKC(owner?.name || name)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(node.name || name), esc(sub))
         + `<div class="db">${dSec("占用摘要", kpis + kvHtml(metaRows))}</div>${foot}`;
     }
+    if (LIVE && D.disk) {
+      ensureDiskTree(domId, nodeId);
+      const rec = STG_TREE_CACHE.get(`${domId}:${nodeId}`);
+      const nodeBody = rec?.err
+        ? `<div class="rn-err sm">节点明细加载失败：${esc(rec.err)} <button type="button" class="lnk" data-stg-retry="tree" data-dom="${esc(domId)}" data-nid="${esc(nodeId)}">重试</button></div>`
+        : `<div class="empty">节点明细加载中…</div>`;
+      return dHead(`<span class="fav" style="background:${DKC(owner?.name || name)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name || "存储明细"), esc(sub))
+        + `<div class="db">${dSec("占用摘要", nodeBody)}</div>${foot}`;
+    }
+    return dHead(`<span class="fav" style="background:${DKC(owner?.name || name)};color:var(--on-acc,#fff)">${icon("db")}</span>`, esc(name || "存储明细"), esc(sub))
+      + `<div class="db"><div class="empty">未找到该目录节点的存储明细。</div></div>${foot}`;
+  }
+  if (!K?.df && !(domObj?.kind === "local")) {
+    return dHead(`<span class="fav">${icon("db")}</span>`, esc(name || "存储明细"), esc(sub)) + `<div class="db"><div class="empty">还没有存储数据。</div></div>`;
   }
   const canEdit = isAdm && !(LIVE && ME && !ME.admin);
   const kpis = owner ? `<div class="kpis stg-drw-kpis">
@@ -2042,7 +2058,7 @@ function diskOwner(n, manage = true, opts = {}) {
     }
     return hit ? sum : null;
   };
-  const units = hasUnits ? o.units.map(u => { const h = u.b == null ? null : diskHeat(u);
+  const units = hasUnits ? o.units.map(u => { const h = u.b == null ? null : diskHeat(u, false, K);
     return `<tr${h ? ` class="heat-${h.lv}"` : ""}><td class="sm" ${tip([u.u, ...(u.top || []).map(([k, b]) => `${k}  ${GB(b)} GiB`)].join("\n"))}><code>${esc(u.u).replaceAll("/", "/<wbr>")}</code>${u.err ? ` <span style="color:var(--bad)" ${tip(u.err)}>出错</span>` : ""}${heatTag(h)}</td>
       ${u.b == null ? `<td class="r mut">还没扫</td><td></td><td></td><td></td>` : `<td class="r">${GB(u.b)}</td><td class="r">${heatNum(h, dGB(u.d24))}</td><td class="r">${GB(u.cold)}</td><td class="r sm">${ago(u.m)}</td>`}
       <td class="r sm mut" ${u.s != null ? tip(`扫了 ${u.s} 秒；下次 ${ts(u.due)}`) : ""}>${u.t ? ago(u.t) : "—"}</td></tr>`; }).join("") : "";
@@ -2062,7 +2078,7 @@ function diskOwner(n, manage = true, opts = {}) {
       const b = dirBytes(d), lbl = d === "." ? "（根目录下的文件）" : d + "/";
       return `<span class="chip"><code>${esc(lbl)}</code>${b != null ? ` <span class="mut num">${GB(b)} GiB</span>` : ""}</span>`;
     }).join("")}</div>`;
-  return `<div class="row wrap dk-own-hd"><div class="sm">占 <b>${GB(o.b)} GiB</b>（全盘的 ${Math.round(100 * o.b / K.df.total)}%）· 24 小时 ${dGB(o.d24)} · 7 天 ${dGB(o.d7)} · 90 天没改过 ${GB(o.cold)} GiB · ${o.n.toLocaleString()} 个文件${limTag}${pendNote}${heatTag(diskHeat(o, burstOf(n, K)))}</div>${manageBtn ? `<span class="sp"></span>${manageBtn}` : ""}</div>
+  return `<div class="row wrap dk-own-hd"><div class="sm">占 <b>${GB(o.b)} GiB</b>（全盘的 ${Math.round(100 * o.b / K.df.total)}%）· 24 小时 ${dGB(o.d24)} · 7 天 ${dGB(o.d7)} · 90 天没改过 ${GB(o.cold)} GiB · ${o.n.toLocaleString()} 个文件${limTag}${pendNote}${heatTag(diskHeat(o, burstOf(n, K), K))}</div>${manageBtn ? `<span class="sp"></span>${manageBtn}` : ""}</div>
     ${dirsHtml}${body}${fErr()}`;
 }
 async function diskSet(body) {

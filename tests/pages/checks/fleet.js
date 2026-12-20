@@ -621,6 +621,8 @@ module.exports = function register(ctx) {
     run(O, "D.disk.df.free = SAVED");
     const h = run(O, `diskHeat({d24: ${free / 3}, d7: 0})`);
     has(h.why, "约 3 天占满剩余"); has(h.why, "照近 24 小时的速度");
+    ok(run(O, `diskHeat({d24: ${2 * G}, d7: 0}, false, {df: {free: ${4 * G}}})?.lv`) === "hi", "显式传入域对象 K 时按该域剩余容量计算");
+    ok(run(O, `diskHeat({d24: ${2 * G}, d7: 0}, false, {df: {free: ${900 * G}}})`) === null, "显式传入大余量域 K 时不误报");
     const d = page(O, "#/disk"), hd = d.slice(d.indexOf('<table class="dkp">'));
     const own = hd.slice(hd.indexOf('data-drw="#/disk-drw/%40shared/OWNER"') - 110); ok(own.slice(0, 110).includes("heat-hi"), "OWNER 有暴涨告警：行标高");
     has(own, '⇈暴涨</span>', "带文字与箭头"); has(own, '<span class="heat-n hi">+6.5</span>', "24 小时数字同色加粗");

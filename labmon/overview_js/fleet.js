@@ -1617,7 +1617,7 @@ const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n =>
             extShare: id => "#/ext/share/" + encodeURIComponent(id),
             pool: (id = "") => id ? "#/pool/edit/" + encodeURIComponent(id) : "#/pool/new",
             announce: () => "#/announcements",
-            disk: (id, dom = "", nodeId = "") => "#/disk-drw/" + encodeURIComponent(dom || "@shared") + "/" + encodeURIComponent(id || "") + (nodeId ? "/" + encodeURIComponent(nodeId) : ""),
+            disk: (id, dom = "", nodeId = "") => "#/disk-drw/" + encodeURIComponent(dom || diskDefaultDomainId(D.disk)) + "/" + encodeURIComponent(id || "") + (nodeId ? "/" + encodeURIComponent(nodeId) : ""),
             help: (sec = "") => sec ? "#/help/" + encodeURIComponent(sec) : "#/help"};
 let DKEY = null, DLAST = "";
 const dHead = (av, title, sub, right = "", mark = "", status = "") => { const b = dBack(), hov = !matchMedia("(hover: none)").matches;
