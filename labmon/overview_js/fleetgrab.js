@@ -29,6 +29,7 @@ const GRAB_MAX_PRIO = 9999;
 const GRAB_TPL_LABEL = {
   target_pool: "目标池已有模板",
   source_clone: "源机克隆重建",
+  get source_job() { return t("common.grab_tpl_source_job"); },
   holder_clone: "持有人历史克隆重建",
   source_rebuild: "源机克隆重建",
   holder_rebuild: "持有人历史克隆重建",

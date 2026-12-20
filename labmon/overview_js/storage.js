@@ -58,7 +58,7 @@ const STG_EXT_TREE_TIP = "位于外挂盘，不占本盘空间，实际大小见
 const STG_EXT_USER_TIP = "外挂盘单独计量，不计入本盘容量、配额与告警";
 const STG_EXT_PARTIAL_NOTE = "；部分目录仍在扫描中";
 const STG_SYMLINK_TIP = "指向同盘已有路径，空间已计入原目录，不重复统计";
-const diskExtBadge = (tipTxt = STG_EXT_PUB_TIP, label = "外挂盘") => `<span class="badge b-mute tag-sm stg-ext-badge nw" ${tip(tipTxt)}>${esc(label)}</span>`;
+const diskExtBadge = (tipTxt = STG_EXT_PUB_TIP, label = t("common.external_drive")) => `<span class="badge b-mute tag-sm stg-ext-badge nw" ${tip(tipTxt)}>${esc(label)}</span>`;
 const diskSymlinkBadge = () => `<span class="badge b-mute tag-sm stg-sym-badge nw" ${tip(STG_SYMLINK_TIP)}>软链</span>`;
 function diskPubSizeHtml(r, cls) {
   if (r?.symlink && !r?.external) return diskSymlinkBadge();
@@ -106,7 +106,7 @@ function diskNodeRoleTag(node, isExt = false, localProject = false) {
   if (isExt) return "";
   if (localProject && node?.kind === "directory" && node.name === ".tmp 缓存" && node.b > 0 &&
       (node.b >= 20 * 1024 ** 3 || (node.m > 0 && (D.generated || Date.now() / 1000) - node.m > 14 * 86400))) {
-    return diskExtBadge("独立机 .tmp 缓存不会随续租自动清空。请核查遗留缓存和误放的开源底座模型，公共底座移到 $LABMON_PUBLIC/weights/ 后再清理。", "待核查");
+    return diskExtBadge(t("common.disk_tmp_cache_review_tip"), t("common.disk_tmp_cache_review"));
   }
   if (node?.kind === "project") return `<span class="badge b-mute tag-sm nw">项目</span>`;
   return "";

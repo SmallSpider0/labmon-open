@@ -336,8 +336,11 @@ def last_mine(pool: str | None, skip: str | None = None, *, cfg: dict | None = N
     return max(hs, key=lambda h: parse_time(str(h["returned"])) or 0, default=None)
 
 
-def job_name(person: str, taken: set[str]) -> str:
+def job_name(person: str, taken: set[str], *, suffix: str = "") -> str:
     """作业名：缺省就是名字；同名的已在跑就加后缀 -2、-3……（还要合平台作业名的规则）。"""
+    if suffix:
+        # 抢卡按尝试区分作业，留足后缀空间，避免同人短时间重开时认错旧作业。
+        person = f"{person[:31 - len(suffix)]}-{suffix}"
     if person not in taken:
         return person
     for k in range(2, 100):
@@ -502,6 +505,7 @@ def _strip_pool_binding(base: dict, target_pool_id: str | int, target_spec: str 
 
 def resolve_target_base(cfg: dict, *, target_pool: str, target_pool_id: str | int | None = None,
                         source_clone: dict | None = None, holder: str | None = None,
+                        source_job_id: str | None = None,
                         target_spec: str | None = None,
                         pool_rows: list[dict] | None = None) -> tuple[dict | None, str, str | None]:
     """跨池目标作业基础克隆配置唯一装配入口（#1098）：
@@ -540,6 +544,9 @@ def resolve_target_base(cfg: dict, *, target_pool: str, target_pool_id: str | in
             base["envMap"] = {}
         return base, "target_pool", None
 
+    if source_job_id and not source_clone:
+        # 预览和巡检只确认有可读来源，命中后再核实并缓存实际模板。
+        return None, "source_job", None
     fallback_clone = source_clone
     src_kind = "source_clone"
     if fallback_clone is None and holder:
@@ -1005,6 +1012,41 @@ def pick_target_spec(specs: list[dict], need_gpus: int, *, prefer_spec: str | No
     return cands[0][1], cands[0][2]
 
 
+GRAB_SPEC_TTL = 300
+
+
+def grab_pool_specs(pool: str, pid: str | int | None, rows: list[dict], now: float,
+                    need: int, prefer: str | None) -> list[dict] | None:
+    """优先采用本轮明确可用的规格。仅单卡允许用同池近期核实的规格补缺，余量一律取本轮。"""
+    specs = specs_from_pools(rows, pid)
+    if specs and pick_target_spec(specs, need, prefer_spec=prefer)[0]:
+        return specs
+    if need != 1 or pid in (None, "") or not rows:
+        return None
+    info = pools_info()
+    rec = (info.get("pools") or {}).get(pool) or {}
+    at = rec.get("specs_at", info.get("t"))
+    if str(rec.get("id")) != str(pid) or not at or not 0 <= now - at < GRAB_SPEC_TTL:
+        return None
+    cached = rec.get("specs") or []
+    current = [r for r in rows if isinstance(r, dict) and r.get("poolName") == pool and str(r.get("poolId")) == str(pid)]
+    if not current or (not specs and len(current) != 1):
+        return None
+    merged = []
+    for row in specs or current:
+        sid = row.get("specificationId")
+        if sid in (None, ""):
+            sp, _ = pick_target_spec(cached, 1, prefer_spec=prefer)
+        else:
+            sp = spec_of(cached, str(sid))
+        if not sp or (row.get("specificationName") and sp.get("specificationName") != row["specificationName"]):
+            return None
+        # 已知的排队、禁用和余量变化优先于缓存。
+        merged.append({**sp, **{k: row[k] for k in SPEC_FIELDS if row.get(k) not in (None, "")},
+                       "quantityAvailable": row.get("quantityAvailable")})
+    return merged if pick_target_spec(merged, 1, prefer_spec=prefer)[0] else None
+
+
 def fetch_pool_specs(cli: P.Client, pool_id: str | int | None, human: Callable[[], None] = lambda: None, *,
                      pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True) -> list[dict]:
     """只读读取指定 pool_id 的实时规格列表（cli.specs 优先，缺少规格 ID 时优先用已有 pool_rows，否则按 allow_pool_refetch 回退 cli.pools；唯一实现，#1096/#1098）。"""
@@ -1127,7 +1169,7 @@ def tcp_cached(node: str, port: int, t: float | None = None, tcp: _Probe = tcp_o
 
 
 def pick_port(cfg: dict, nodes: list[str], used: dict[str, set[int]], prefer: int | None = None,
-              release: _Endpoints = (), tcp: _Probe = tcp_open, what: str = "原端口") -> tuple[int, str]:
+              release: _Endpoints = (), tcp: _Probe | None = tcp_open, what: str = "原端口") -> tuple[int, str]:
     """挑端口，返回 (端口, 为什么选它)。prefer：优先的端口（接替的那台的“原端口”，或 back_port 给的“上次的端口”，说法由 what 给）；
     release：马上要停掉的 (节点, 端口)，不算占用。登记里没占的候选才向节点试连，最多 TCP_MAX 个；都占着就停下报错，不接着扫整段。
     “为什么”只在这里生成，向导预览与真操作（fleetops._new_job）同一句。"""
@@ -1148,7 +1190,7 @@ def pick_port(cfg: dict, nodes: list[str], used: dict[str, set[int]], prefer: in
             raise P.PlatformError(f"{'、'.join(nodes)} 上试了 {'、'.join(map(str, tried))} 都有东西在听（没登记的容器或别的服务），没再试："
                                   f"先与平台核对，或在 [fleet] port_range 里换一段")
         tried.append(p)
-        if any((n, p) not in rel and tcp(n, p) for n in nodes):
+        if tcp is not None and any((n, p) not in rel and tcp(n, p) for n in nodes):
             continue
         low = f"{lo}–{hi} 里最小的空闲端口"
         return p, (f"沿用{what}" if p == prefer else f"{what} {prefer} 被占，改用 {p}（{low}）" if prefer else low)
@@ -1194,7 +1236,8 @@ def find_image(cli: P.Client, image: str, human: Callable[[], None] = lambda: No
 def check(cli: P.Client, c: dict, human: Callable[[], None] = lambda: None, freed: bool = False,
           freed_gpus: int | None = None, *, specs: list[dict] | None = None,
           strict_spec: bool = False, require_zero_queue: bool = False,
-          pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True) -> list[dict]:
+          pool_rows: list[dict] | None = None, allow_pool_refetch: bool = True,
+          local_only: bool = False) -> list[dict]:
     """提交前逐项核对（只读）：[{"item", "ok": True/False/None, "note"}]。freed：同池同规格先停一台再开（按 freed_gpus 或默认 1 计入空出卡数）。"""
     s = summary(c)
     out = [{"item": "作业名", "ok": bool(P.NAME_RE.match(s["name"] or "")), "note": s["name"]},
@@ -1227,11 +1270,11 @@ def check(cli: P.Client, c: dict, human: Callable[[], None] = lambda: None, free
     else:
         use_specs = (
             specs
-            if specs is not None
+            if specs is not None or local_only
             else fetch_pool_specs(cli, pool_id, human, pool_rows=pool_rows, allow_pool_refetch=allow_pool_refetch)
         )
         ok, note = check_spec(
-            use_specs,
+            use_specs or [],
             s["spec"],
             freed=freed,
             gpus=req_gpus,
@@ -1240,17 +1283,22 @@ def check(cli: P.Client, c: dict, human: Callable[[], None] = lambda: None, free
             require_zero_queue=require_zero_queue,
         )
     out.append({"item": "规格", "ok": ok, "note": note})
+    want = [v.get("storagePath") for v in c.get("cloneStorageVolumeVOList") or []]
+    if not all(want):
+        out.append({"item": "挂载卷", "ok": False, "note": "克隆配置缺少挂载卷 storagePath"})
+    if local_only:
+        if not s["image"]:
+            out.append({"item": "镜像", "ok": False, "note": "克隆配置缺少镜像"})
+        return out
     human()
     vols = cli.volumes()
     paths = {v.get("fullPath") for v in vols}
-    want = [v.get("storagePath") for v in c.get("cloneStorageVolumeVOList") or []]
-    if any(not w for w in want):
-        out.append({"item": "挂载卷", "ok": False, "note": "克隆配置缺少挂载卷 storagePath"})
-    elif not vols or not any("fullPath" in v for v in vols):
-        out.append({"item": "挂载卷", "ok": None, "note": "存储卷列表格式认不出，没核对"})
-    else:
-        miss = [w for w in want if w not in paths]
-        out.append({"item": "挂载卷", "ok": not miss, "note": "、".join(miss) + " 不是这个账号的" if miss else "、".join(s["volumes"]) or "无"})
+    if all(want):
+        if not vols or not any("fullPath" in v for v in vols):
+            out.append({"item": "挂载卷", "ok": None, "note": "存储卷列表格式认不出，没核对"})
+        else:
+            miss = [w for w in want if w not in paths]
+            out.append({"item": "挂载卷", "ok": not miss, "note": "、".join(miss) + " 不是这个账号的" if miss else "、".join(s["volumes"]) or "无"})
     human()
     ok, note = find_image(cli, s["image"] or "", human)
     out.append({"item": "镜像", "ok": ok, "note": note})
@@ -1282,6 +1330,8 @@ def _merge_pools(old: dict | None, rows: list[dict] | None, t: float, *,
         row_seen.add(name)
         p = pools.setdefault(name, {"id": None, "hosts": [], "specs": []})
         if r.get("poolId") not in (None, ""):
+            if str(p.get("id")) != str(r["poolId"]):
+                p["specs"] = []
             p["id"] = r["poolId"]
         if r.get("host"):
             hs = row_hosts.setdefault(name, [])
@@ -1302,11 +1352,19 @@ def _merge_pools(old: dict | None, rows: list[dict] | None, t: float, *,
         raw = extra.get(name)
         if _has_spec_id(raw):
             p["specs"] = _norm_specs(raw)
+            p["specs_at"] = t
         else:
             sp = specs_from_pools(rows, p.get("id")) if p.get("id") not in (None, "") else []
-            if sp:
+            # 仅有粗筛余量时不能把上一轮精查时间刷新为当前时刻。
+            p.setdefault("specs_at", base.get("t"))
+            if sp and all(x.get("queueNum") is not None and x.get("isSchedule") is not None for x in sp):
                 p["specs"] = sp
-            elif name not in row_seen or (name in extra and raw == []):
+                p["specs_at"] = t
+            elif sp:
+                p["specs"] = [{**(spec_of(p.get("specs") or [], x["specificationId"]) or {}),
+                               **{k: v for k, v in x.items() if v is not None},
+                               "quantityAvailable": x.get("quantityAvailable")} for x in sp]
+            elif (rows is not None and name not in row_seen) or (name in extra and raw == []):
                 p["specs"] = []
     sample = dict(base.get("sample") or {}) if isinstance(base.get("sample"), dict) else {}
     if rows:

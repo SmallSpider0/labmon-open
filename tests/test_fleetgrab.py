@@ -96,6 +96,7 @@ class GrabPlat(FleetPlat):
                          "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}],
         }
         self.submit_drop_resp = False
+        self.coarse_pools = False
 
     def api(self, method, path, q, body, hdr):
         if path == "/submitWork/getResourcePool/1":
@@ -108,6 +109,8 @@ class GrabPlat(FleetPlat):
             for pname, pid in self.pool_map.items():
                 for sp in self.specs.get(pid, []):
                     rows.append({**sp, "poolId": pid, "poolName": pname, "host": self.pool_ip[pname]})
+                    if self.coarse_pools:
+                        rows[-1].pop("queueNum", None)
             return {"code": "0", "data": rows}
         if path == "/submitWork/addWorkTask" and self.submit_drop_resp:
             self.calls.append((path, q, body))
@@ -822,6 +825,7 @@ class FleetGrabReviewRegressionsTest(_GrabBase):
         task, _ = FG.create_task(cfg, {"mode": "migrate", "sid": "22-15151", "target_pool": POOL_A}, account="boss", t=T0)
         self._init_op(cfg, "grab", ["22-15151"])
         submits = []
+        F.edit_state("boot.json", lambda b: b[task["sid"]].pop("clone"))
         orig_submit, orig_clone = cli.submit, cli.clone
 
         def _clone_and_pause(jid):
@@ -880,6 +884,7 @@ class FleetGrabReviewRegressionsTest(_GrabBase):
         self.assertEqual(picked, [t0["id"]])
 
     def test_specs_and_start_errors_notify_on_tripped(self):
+        self.plat.coarse_pools = True  # 缺排队字段时才需要规格接口
         cfg = self._cfg(public_max=4)
         self._seed_pool_a_tpl()
         cli = self._login(T0)
@@ -1134,7 +1139,7 @@ class FleetGrabMultiTierTest(_GrabBase):
         self.assertEqual(len(picked), 1)
         self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), (POOL_PRIV, 2))
         spec_calls = [c[0] for c in self.plat.calls if c[0].startswith("/submitWork/getResourceSpecification/")]
-        self.assertEqual(spec_calls, ["/submitWork/getResourceSpecification/p-priv"])
+        self.assertEqual(spec_calls, [])  # 本轮池表已给出完整可用规格
         hosts, hst = self._fake_hosts([], cfg=cfg)
         self._init_op(cfg, "grab", ["22-15151"])
         with mock.patch.object(F, "ka_start", return_value=("ok", "started")):
@@ -1159,7 +1164,7 @@ class FleetGrabMultiTierTest(_GrabBase):
         self.assertEqual(len(picked), 1)
         self.assertEqual((picked[0]["target_pool"], picked[0]["matched_tier"]), (POOL_PRIV, 2))
         spec_calls = [c[0] for c in self.plat.calls if c[0].startswith("/submitWork/getResourceSpecification/")]
-        self.assertEqual(spec_calls, ["/submitWork/getResourceSpecification/p-priv"])
+        self.assertEqual(spec_calls, [])  # 本轮池表已给出完整可用规格
 
         # 场景 2：全档不可用（第 1 档满卡 + 第 2 档配额满）→ 汇总紧凑 last_reason
         FG.update_task(t_q["id"], lambda x: x.update(status="cancelled"), now=T0 + 410)
@@ -1173,6 +1178,7 @@ class FleetGrabMultiTierTest(_GrabBase):
         self.assertIn(f"第2档 {POOL_A} 配额满", cur["last_reason"])
 
     def test_shared_specs_single_call_and_spec_error_counts_once_per_round(self):
+        self.plat.coarse_pools = True  # 缺排队字段时才需要规格接口
         cfg = self._cfg(public_max=6, private_max=6)
         self._seed_pool_a_tpl("BOB")
         cli = self._login(T0)
@@ -1349,6 +1355,7 @@ class FleetGrabRedTeamRegressionsTest(_GrabBase):
     """10. Issue #1108 红队审计回归（防复活、已停源机配额、身份就绪门禁、锁内过期、池冷却、单轮预算与未知余量）。"""
 
     def test_no_resurrect_cancelled_or_paused_on_specs_or_start_error(self):
+        self.plat.coarse_pools = True  # 缺排队字段时才需要规格接口
         cfg = self._cfg(public_max=6, private_max=6)
         self._seed_pool_a_tpl("BOB")
         cli = self._login(T0)
@@ -1511,6 +1518,7 @@ class FleetGrabRedTeamRegressionsTest(_GrabBase):
         self.assertIn("本轮预算已满（下轮续查）", cur["last_reason"])
 
     def _setup_four_pools_1gpu_free_2gpu_queued(self, *, pool_d_2gpu_free: bool = True) -> None:
+        self.plat.coarse_pools = True  # 缺排队字段时才需要规格接口
         pinfo = FB.pools_info()
         pinfo["t"] = round(T0)
         for pn, pid, ip in [(POOL_A, "p-pub-a", "192.0.2.23"), (POOL_PRIV, "p-priv", "192.0.2.21"),

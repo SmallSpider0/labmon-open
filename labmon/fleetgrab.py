@@ -704,6 +704,7 @@ def _evaluate_targets(
     info: dict[str, Any],
     source_pool: str | None,
     src_clone: dict | None,
+    source_job_id: str | None,
     holder: str,
     sid: str | None,
 ) -> list[dict[str, Any]]:
@@ -721,11 +722,11 @@ def _evaluate_targets(
         tspecs = ((info.get("pools") or {}).get(tpool) or {}).get("specs") or []
         if tspec and tspecs and FB._has_spec_id(tspecs) and FB.spec_of(tspecs, tspec) is None:
             raise GrabError(f"第 {tier} 档目标池 {tpool} 中不存在规格 {tspec}", code=400)
-        base, tpl_src, tpl_err = FB.resolve_target_base(
+        _, tpl_src, tpl_err = FB.resolve_target_base(
             cfg,
             target_pool=tpool,
             target_pool_id=tpool_id,
-            source_clone=src_clone,
+            source_clone=src_clone, source_job_id=source_job_id,
             holder=holder,
             target_spec=tspec,
         )
@@ -735,7 +736,7 @@ def _evaluate_targets(
             "pool_id": tpool_id,
             "spec": item["spec"],
             "specs": tspecs,
-            "template_ok": base is not None,
+            "template_ok": tpl_err is None,
             "template_source": tpl_src,
             "template_error": tpl_err,
         })
@@ -829,7 +830,7 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
 
     target_evals = _evaluate_targets(
         cfg, targets, info=info, source_pool=source_pool,
-        src_clone=src_clone, holder=holder, sid=sid,
+        src_clone=src_clone, source_job_id=source_job_id, holder=holder, sid=sid,
     )
     if len(target_evals) == 1 and target_evals[0]["template_source"] == "multi_role":
         raise GrabError(target_evals[0]["template_error"] or "目标池为多角色作业模板，首版暂不支持抢卡", code=409)
@@ -864,6 +865,24 @@ def validate_task_spec(cfg: dict, body: dict[str, Any], *, state: dict[str, Any]
     }
 
 
+def grab_quota_usage(cfg: dict) -> dict:
+    """登记占用加上次核对的未登记作业。按已计入的 ID 去重，未知卡数不能放宽上限。"""
+    from . import fleetops as FO
+    plat = FO.platform_state()
+    usage = dict(FB.quota_usage(cfg, plat=plat))
+    active = usage["active_job_ids"]
+    for row in P.unique_jobs(plat.get("running") or []):
+        jid = P.job_id(row)
+        if row.get("sid") or jid in active:
+            continue
+        key = "private" if FB.is_private(cfg, row.get("pool")) else "public"
+        count = FO._job_gpus(row, default=None)
+        usage[key] += count or usage[key + "_max"] or 1
+        if jid:
+            active.add(jid)
+    return usage
+
+
 def quota_preview_for_pool(
     cfg: dict,
     pool: str,
@@ -878,7 +897,7 @@ def quota_preview_for_pool(
     exclude_task_id: str | None = None,
 ) -> dict[str, Any]:
     """按单个目标池类别独立核算净增配额（同池类别迁移扣旧，跨类别绝不扣旧；预览与巡检共用唯一实现）。"""
-    usage: Mapping[str, Any] = FB.quota_usage(cfg) if q is None else q
+    usage: Mapping[str, Any] = grab_quota_usage(cfg) if q is None else q
     tgt_priv = FB.is_private(cfg, pool)
     used = usage["private"] if tgt_priv else usage["public"]
     lim = usage["private_max"] if tgt_priv else usage["public_max"]
@@ -995,7 +1014,7 @@ def preview_task(cfg: dict, body: dict[str, Any], *, account: str | None = None,
     spec = validate_task_spec(cfg, body, state=st, account=account, check_duplicate=False, require_template=False, exclude_task_id=ex_tid)
     info = FB.pools_info()
     checked_at = info.get("t")
-    q = FB.quota_usage(cfg)
+    q = grab_quota_usage(cfg)
     reserved_pair = reserved_gpus_by_class(cfg, exclude_task_id=ex_tid, state=st, active_job_ids=q["active_job_ids"])
     target_checks = [
         _check_single_target_preview(cfg, ev, spec, st, checked_at=checked_at, q=q, reserved_pair=reserved_pair)
@@ -1842,7 +1861,7 @@ def mark_running(
         tier_tag = f"第 {tier} 档 {eff_pool}" if len(targets) > 1 else eff_pool
         task["last_note"] = f"命中目标池空位（{tier_tag}），开始提交前校验"
         task["attempt"] = {
-            "id": f"a_{secrets.token_hex(4)}",
+            "id": f"a_{secrets.token_hex(8)}",
             "started_at": ts,
             "tier": tier,
             "target_pool": eff_pool,
@@ -1872,7 +1891,8 @@ def mark_running(
     return out
 
 
-def mark_submitting(task_id: str, *, now: float, expected_attempt_id: str | None = None) -> tuple[str, dict[str, Any]]:
+def mark_submitting(task_id: str, *, now: float, expected_attempt_id: str | None = None,
+                    plan: dict | None = None, before_ids: list[str] | None = None) -> tuple[str, dict[str, Any]]:
     """发 cli.submit() 前在单次 grab.json 锁内原子校验暂停请求、截止时间与状态并持久化提交意图：
     - 若已收到 pause_requested：拒绝进入 submitting，原子落盘 paused 并复原未提交命中，返回 ('paused', task)；
     - 若任务已不在 running 或 attempt.id 不匹配：拒绝提交并返回 ('aborted', task)；
@@ -1907,6 +1927,12 @@ def mark_submitting(task_id: str, *, now: float, expected_attempt_id: str | None
         task["last_note"] = "已持久化提交意图，正在向平台提交新作业"
         att_d = task.setdefault("attempt", {})
         if isinstance(att_d, dict):
+            if plan is not None:
+                mt = {"pool": plan["pool"], "spec": plan["spec"], "tier": plan["tier"]}
+                task.update(matched_target=mt, target_pool=mt["pool"], target_spec=mt["spec"])
+                att_d.update(tier=mt["tier"], target_pool=mt["pool"], target_pool_id=plan["pool_id"],
+                             target_spec=mt["spec"], job_name=plan["job"], port=plan["port"],
+                             gpus=plan["gpus"], before_ids=before_ids)
             att_d.update(submit_sent=True, submit_at=ts, stage="submitting")
             if not task.get("matched_target"):
                 act = task_active_target(task)
