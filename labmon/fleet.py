@@ -81,7 +81,7 @@ from .health import lease_end as _lease_end
 from .records import log_events
 from .state import append_row, load_json, load_json_strict, save_json, snapshot, state_dir as _state_dir
 from .worker.measure import UNACCT_FIELDS, unacct_vram
-from .worker.pure import _fin, admission_info, fair_ranks, is_hold, list_path, mem_unevictable, path_key, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
+from .worker.pure import UNSPLIT_VRAM, _fin, admission_info, fair_ranks, is_hold, list_path, mem_unevictable, path_key, person_use, proc_tree, script_arg, wait_state, waiting_gpu_n
 from .worker.sched import contended_from
 
 if TYPE_CHECKING:
@@ -1095,7 +1095,8 @@ def _gpu_usage(gpus: list[dict], kinds: set[str], vr: float, util: float | None)
     active = False
     for g in gpus:
         kind = g.get("unacct_kind")
-        if kind == "unknown":
+        vr += g.get("vram_est_mb") or 0
+        if kind in UNSPLIT_VRAM:
             kinds.add("job")
         elif kind == "external" or (not kind and g.get("unacct_busy")):
             kinds.add("unknown")

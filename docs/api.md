@@ -439,8 +439,8 @@ Schema v10 新增 `colab_public_submissions`。池配置的 `provider_state.publ
 
 ## GPU 用量字段
 
-- `/overview.json` 的 `hosts[].status.info.gpus[]` 和 `/p/<id>/snapshot.json` 的 `hosts[].gpus[]` 共用 [逐卡归属字段](schema.md#工作台的全局快照与接口)。普通成员和池成员可读获准主机的归属、物理差额与暂停状态。总览中的他人任务保留匿名卡位，普通成员的项目快照只展示能核实属于本项目的 GPU 进程详情（`pid` 为 `null` 时页面显示「未核实归属进程」）。前端显存条统一消费 `unacct_kind` 区分外部占卡、进程不可见与查询失败。
-- `labmon status`、`labmon worker status`、`labmon worker fit` 和 `labmon host list` 都按卡说明显存归属。逐进程显存不可见时提示有任务在跑，查询失败时说明是否维持原暂停。主机清单通过可选的 `gpu_notes` 字符串列表返回这些说明，不含任务名或路径。
+- `/overview.json` 的 `hosts[].status.info.gpus[]` 和 `/p/<id>/snapshot.json` 的 `hosts[].gpus[]` 共用 [逐卡归属字段](schema.md#工作台的全局快照与接口)。普通成员和池成员可读获准主机的归属、物理差额与暂停状态。总览中的他人任务保留匿名卡位，普通成员的项目快照只展示能核实属于本项目的 GPU 进程详情（`pid` 为 `null` 时页面显示「未核实归属进程」）。前端显存条统一消费 `unacct_kind` 区分外部占卡、仅整卡显存、进程不可见与查询失败。
+- `labmon status`、`labmon worker status`、`labmon worker fit` 和 `labmon host list` 都按卡说明显存归属。驱动只报整卡用量时，独用按增量估算，拼卡提示无法拆分，查询失败时说明是否维持原暂停。主机清单通过可选的 `gpu_notes` 字符串列表返回这些说明，不含任务名或路径。
 - worker 状态 `running[].cards` 表示当前分摊的卡数，`gpu_s` 是已累计卡秒。离卡或挂起后当前卡数为零，累计值保留。`shared_room.live_cards` 按运行行号给出推演用的即时卡数。
 - `share.run` 保留前五项 `[项目, 当前卡数, 起点, 预计结束, c_spans]`，有积分时追加 `[gpu_s, 积分截止时刻, c_gpu_s]`。末项是竞争期卡秒，缺测可为 `null`。读取端兼容四、五项旧行。
 - 完成记录 `usage.jsonl` 的 `cards` 是扣除挂起后每秒平均占卡数，保留三位小数。看板按 `gpu_s / 3600` 累计 `gpu_h`，旧记录沿用原卡数与时长。项目 `gpu_mine.card_s` 按任务在近 24 小时内的时长比例折算，利用率样本仍是整卡读数。详见[调度记账](scheduler.md#资源模型)。

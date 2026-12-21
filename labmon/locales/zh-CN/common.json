@@ -831,6 +831,8 @@
   "vram_unacct_tip": "{base}{gib}\n含本机自管任务",
   "vram_unacct_gib": "（未归属差额约 {gib} GiB）",
   "vram_unacct_short": "未归属{gib}G",
+  "vram_card_only": "仅整卡显存",
+  "vram_card_only_tip": "当前环境驱动（如 WSL2）不提供单进程显存，同卡多任务无法拆分逐任务显存，按整卡剩余显存正常调度",
   "vram_proc_hidden": "进程不可见",
   "vram_unattr": "未归属",
   "vram_qfail_base": "GPU 进程查询失败",

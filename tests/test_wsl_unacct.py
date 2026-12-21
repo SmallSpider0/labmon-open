@@ -271,7 +271,7 @@ class GpuObservationTest(SmallTest):
         hd = snap["hosts"][0]
         self.assertNotIn("训练命令", json.dumps(hd, ensure_ascii=False))
         self.assertEqual(probe["gpu_procs"][0]["cmd"], "训练命令")
-        self.assertEqual([g["unacct_kind"] for g in hd["gpus"]], ["external", "unknown"])
+        self.assertEqual([g["unacct_kind"] for g in hd["gpus"]], ["external", ""])
         self.assertEqual([bool(g.get("unacct_paused")) for g in hd["gpus"]], [True, False])
         self.assertEqual([b["now"] for b in hd["busy"]], [75, 34])
         self.job["project"] = "demo"
@@ -478,6 +478,75 @@ class GpuObservationTest(SmallTest):
         self.assertEqual(m.card_free(snap)[self.card], 11776)
         self.assertTrue(w._ka_unacct(self.card, True, w.other["unacct"]))
 
+    def test_card_delta_and_release(self):
+        w, j, card = self.w, self.job, self.card
+        j["excl"] = None
+        w.running.clear()
+        os.environ["LABMON_GPUS"] = card + ":23776:24576:0"
+        w.sample([])
+        w.running["train"] = j
+        self.procs[102] = dict(self.procs[101], hpid=102, ppid=101)
+        os.environ.update(LABMON_GPUS=card + ":13360:24576:40", LABMON_GPU_APPS=f"101:[N/A]:{card},102:0:{card}")
+        w.sample([])
+        g, u = w.info["gpus"][0], j["use"]
+        self.assertEqual((g["unacct_kind"], g.get("unacct_mb", 0)), ("", 0))
+        self.assertEqual(u["vram_by"], {card: 10416})
+        for key in ("vram", "vram_peak", "vram_card_peak"):
+            self.assertAlmostEqual(u[key] / 1024, 10.17, places=2)
+        snap, now = w.snapshot({}), self.m.time.time()
+        self.assertEqual(self.m.card_free(snap)[card], 13360)
+        u["v_off"] = now - 600
+        with mock.patch.object(self.m.sched, "vram_tail_ok", return_value=True):
+            w.vram_release(now)
+        self.assertFalse(j.get("vrel"))
+        self.assertFalse(self.m.job_reclaim_events(snap["jobs"][0], now, snap, tail_min=10, end_t=now + 1800))
+        os.environ["LABMON_GPUS"] = card + ":24000:24576:0"
+        w.sample([])
+        self.assertEqual(u["vram"], 0)
+        self.assertNotIn("v_off", u)
+        os.environ.update(LABMON_GPUS=card + ":13360:24576:40", LABMON_GPU_APPS="")
+        w.sample([])
+        self.assertEqual(w.info["gpus"][0]["unacct_kind"], "unknown")
+        self.assertIsNone(u["vram"])
+        self.assertEqual(u["vram_peak"], 10416)
+
+    def test_card_only_shared_and_missing_binding(self):
+        w, j, card = self.w, self.job, self.card
+        j["excl"] = None
+        self.procs[102] = dict(self.procs[101], hpid=102, sid=102, pgid=102)
+        second = dict(j, name="second", key="second", pid=102, use={})
+        w.running["second"] = second
+        os.environ["LABMON_GPU_APPS"] = f"101:0:{card},102:0:{card}"
+        w.sample([])
+        g = w.info["gpus"][0]
+        self.assertEqual((g["unacct_kind"], g["unacct_mb"]), ("card_only", 12800))
+        self.assertFalse(g.get("unacct_busy"))
+        for job in (j, second):
+            self.assertIsNone(job["use"]["vram"])
+            self.assertIsNone(job["use"]["vram_peak"])
+            self.assertFalse(job["use"]["vram_by"])
+        snap = w.snapshot({})
+        w.write_status([], {}, {}, self.m.POLICY, {}, self.m.time.time())
+        st = json.loads(Path(w.p.status).read_text())
+        for view in (snap, self.m.fit_snapshot(st), self.m.sim_snapshot(snap, None)):
+            self.assertEqual(self.m.card_free(view)[card], 8192)
+            self.assertFalse(view["unacct"])
+        self.assertIn("仅整卡显存", self.m.measure.unacct_note(g, False))
+        for extra in ("", f",102:0:{card},999999:0:{card}", f",102:128:{card}"):
+            os.environ["LABMON_GPU_APPS"] = f"101:0:{card}" + extra
+            w.sample([])
+            self.assertEqual(w.info["gpus"][0]["unacct_kind"], "unknown")
+
+    def test_card_delta_per_uuid_without_baseline(self):
+        card, other = self.card, "GPU-wsl-1"
+        self.job.update(ngpu=2, gpus=[card, other])
+        os.environ["LABMON_GPUS"] += f",{other}:20480:24576:22"
+        with mock.patch.object(self.m.measure, "gpu_procs", return_value=([(101, None, card), (101, 0, other)], True)):
+            self.w.sample([])
+        u = self.job["use"]
+        self.assertEqual(u["vram_by"], {card: 12800, other: 4096})
+        self.assertEqual((u["vram"], u["vram_peak"], u["vram_card_peak"]), (16896, 16896, 12800))
+
     def test_empty_table_never_voids_or_creates_zero_peak(self):
         w, j = self.w, self.job
         with mock.patch.object(w, "void_job") as void:
@@ -575,7 +644,7 @@ class GpuObservationTest(SmallTest):
         w.sample([])
         u = j["use"]
         self.assertEqual(u["vram_peak"], 12800)
-        for apps in ("", "101:[N/A]:" + self.card):
+        for apps in ("", "101:[N/A]:" + self.card + ",999999:0:" + self.card):
             os.environ["LABMON_GPU_APPS"] = apps
             w.sample([])
             self.assertIsNone(u.get("v_off"))

@@ -806,7 +806,7 @@ function kpiMemCard(map, gl, {multi, gpuSum, gname, dot, runN}) {
     }) + kpiSecHtml(t("member.page_mem_sec"), mCards.map(g => {
       const frac = g.mem_total ? g.mem_used / g.mem_total : 0, hi = frac > 0.9;
       const uInfo = gpuUnacctInfo(null, g);
-      const barSeg = (uInfo.isUnknown || uInfo.isUnavailable) && !hi
+      const barSeg = (uInfo.isUnsplit || uInfo.isUnavailable) && !hi
         ? [{w: Math.min(100, frac * 100), bg: uInfo.segBg, cls: uInfo.segCls}]
         : [{w: Math.min(100, frac * 100), bg: hi ? "var(--bad)" : (uInfo.isExternal && uInfo.paused ? "var(--warn)" : "var(--accent)")}];
       const uSub = uInfo.short ? ` · ${uInfo.short}` : "";
@@ -2441,7 +2441,7 @@ function resourcesCardInner() {
       const unacctG = uInfos.filter(x => x.u.active);
       const anyExtPaused = unacctG.some(x => x.u.isExternal && x.u.paused);
       const anyUnavailPaused = unacctG.some(x => x.u.isUnavailable && x.u.paused);
-      const anyUnknown = unacctG.some(x => x.u.isUnknown);
+      const unsplitBadges = gpuUnsplitBadges(unacctG.map(x => x.u), t("member.page_res_proc_hidden"));
       const anyUnavail = unacctG.some(x => x.u.isUnavailable);
       const unacctTip = unacctG.map(x => `GPU${x.g.index} ${x.u.tip.split("\n")[0] || x.u.line}`).join("\n");
       const procTip = (h.gpu_procs || []).map(p => {
@@ -2452,11 +2452,9 @@ function resourcesCardInner() {
         ? ` <span class="badge b-warn">${esc(t("member.page_res_ext_gpu"))}</span>`
         : anyUnavailPaused
           ? ` <span class="badge b-mute">${esc(t("member.page_res_qfail_paused"))}</span>`
-          : anyUnknown
-            ? ` <span class="badge b-mute">${esc(t("member.page_res_proc_hidden"))}</span>`
-            : anyUnavail
+          : unsplitBadges || (anyUnavail
               ? ` <span class="badge b-mute">${esc(t("member.page_res_qfail"))}</span>`
-              : "";
+              : "");
       const memVal = f1(sum(gp.map(g => g.mem_used)) / 1024, 1) + " GiB" + vBadge;
       const mpsOnly = gp.every(g => g.backend === "mps");
       tiles.push(tile(`${t(mpsOnly ? "member.page_res_mps_vram" : "member.page_res_vram")} · ${f1(tot, 0)} GiB`, memVal,

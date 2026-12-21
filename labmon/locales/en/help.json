@@ -28,7 +28,7 @@
   "sec_overview_b3_1": "The top banner shows site notices, planned maintenance, and pauses. Expand multiple items; dismissing a normal notice hides it only for this account on this browser.",
   "sec_overview_b3_2": "Click top metric cards on Overview for compute, running/queued, lease or quota, and alert drawers. When full, the soonest free GPU and packable VRAM are shown.",
   "sec_overview_b3_3": "A running project without labmon wait only shows a grey “No session” badge. Once work finishes or hits an unclaimed issue, alerts escalate and push immediately.",
-  "sec_overview_b3_4": "Click the terminal icon (>_ ) beside a running job for live logs; finished jobs keep summaries on the project page. Open a host for per-GPU VRAM, owner, and pause reason (hidden processes show as neutral grey, not external load). Click Customize to tune phone and desktop layouts separately.",
+  "sec_overview_b3_4": "Click the terminal icon (>_ ) beside a running job for live logs; finished jobs keep summaries on the project page. Open a host for per-GPU VRAM, owner, and pause reason (hidden processes appear in grey. Card-level readings give estimates for solo jobs only). Click Customize to tune phone and desktop layouts separately.",
   "sec_overview_b3_5": "After clicking “Collect now” on a project page you can keep browsing; it refreshes when done. Admins can also collect from Overview.",
   "sec_overview_b3_6": "Search past alerts in Activity. Pick “All raw” to inspect every queue wait, or search “event gap” if logs look discontinuous.",
   "sec_standalone_title": "Add your computer or server",

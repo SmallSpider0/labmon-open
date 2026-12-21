@@ -422,7 +422,7 @@ def gpu_bindings(jobs, mine, procs, gp):
     """逐卡返回绑定任务是否可见、用卡进程是否已退出。只在任务存活期间记住见过的用卡进程。"""
     seen = {}
     for g in gp:
-        if g.get("_j") and _gpu_mb(g):
+        if g.get("_j") and g.get("pid"):
             seen.setdefault(id(g["_j"]), set()).add((g["uuid"], g["pid"]))
     for j in jobs:
         if j.get("hold") or _C.is_hold(j["name"]) or j.get("vrel") or j.get("_vwait") or j.get("ngpu") == 0:
@@ -430,26 +430,30 @@ def gpu_bindings(jobs, mine, procs, gp):
         alive = {p for p in mine[id(j)] if procs[p].get("state") not in ("Z", "X")}
         if not alive:
             continue
-        now = seen.get(id(j), set())
+        now = {(u, p) for u, p in seen.get(id(j), ()) if p in alive}
         old = j.get("_gpu_pids") or set()
         # 同一任务可能有多个用卡进程。进程树仍在但显存行消失，连续多轮也不能当成退出。
         lost = {(u, p) for u, p in old - now if p in alive}
         j["_gpu_pids"] = now | lost
         exited = not lost and not now and (bool(old) or (j.get("use") or {}).get("v_off") is not None)
         for uu in j.get("gpus") or ():
-            visible = any(u == uu for u, _ in now) and not any(u == uu for u, _ in lost)
-            yield uu, visible, exited
+            pids = {p for u, p in now if u == uu}
+            visible = bool(pids) and not any(u == uu for u, _ in lost)
+            yield uu, visible, exited, (id(j), set() if j.get("ext") else pids)
 
 
-_UNVERIFIED_WHY = {"unknown": "有运行任务，当前环境无法获取完整的逐进程显存", "unavailable": "GPU 进程查询失败"}
+_UNVERIFIED_WHY = {"card_only": "仅整卡显存，同卡多任务无法拆分，按整卡剩余显存调度",
+                   "unknown": "有运行任务，当前环境无法获取完整的逐进程显存", "unavailable": "GPU 进程查询失败"}
 
 
-def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_ok=True, previous=None):
+def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_ok=True, previous=None, idle=None):
     """逐卡分开计算物理差额（deduct）和归属（kind）。只有确认外部活跃才能新增暂停或独占干扰。
     running_cards 供仅有卡号的调用方使用。采样传入逐任务绑定，防止漏掉同卡未显示的任务。"""
     running = set(running_cards or ())
     missing, active = set(), set()
-    for uu, visible, exited in bindings:
+    bound = {}
+    for uu, visible, exited, (job_id, pids) in bindings:
+        bound.setdefault(uu, {})[job_id] = pids
         running.add(uu)
         if not visible:
             missing.add(uu)
@@ -460,6 +464,7 @@ def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_o
     for g in gp or ():
         by_uuid.setdefault(g.get("uuid"), []).append(g)
     out = {}
+    matched = set(by_uuid) <= {c.get("uuid") for c in gpus or () if c.get("uuid")}
     for c in gpus or ():
         uu = c.get("uuid")
         if not uu or c.get("backend") == "mps":
@@ -479,6 +484,20 @@ def unacct_vram(gpus, gp, running_cards=(), prev_busy=(), *, bindings=(), apps_o
         incomplete = len(valid) != len(rows)
         raw_mb = max(0.0, float(c.get("used") or 0.0) - sum(g["mb"] for g in valid))
         deduct = round(raw_mb, 1) if raw_mb >= _C.UNACCT_VRAM_MB else 0.0
+        # 进程归属与显存可读性分开核对。绑定、存活 PID 和计算行须逐卡吻合。
+        used = c.get("used")
+        if idle is not None and matched and _mfin(used):
+            if not rows and not has_ours and 0 <= used < _C.UNACCT_CLEAR_MB and util is not None and util < _C.UNACCT_UTIL_COOL:
+                idle[uu] = used
+            owners = bound.get(uu)
+            if (owners and uu not in missing and used > 0 and rows and not valid
+                    and all(g.get("owner") == "job" and g.get("pid") in owners.get(id(g.get("_j")), ())
+                            and g.get("mb") in (None, 0, "[N/A]", "N/A") for g in rows)):
+                if len(owners) == 1:
+                    out[uu] = {"estimate": max(0.0, used - idle.get(uu, 0.0)), "mb": 0.0, "deduct": 0.0, "util": util, "busy": False}
+                else:
+                    out[uu] = {"kind": "card_only", "mb": used, "deduct": used, "util": util, "busy": False, "why": _UNVERIFIED_WHY["card_only"]}
+                continue
         was = uu in prev
         threshold = _C.UNACCT_CLEAR_MB if was else _C.UNACCT_BUSY_MB
         hot = util is not None and util >= (_C.UNACCT_UTIL_COOL if was else _C.UNACCT_UTIL_HOT)
@@ -1311,21 +1330,24 @@ class MeasureMixin:
         io = [proc_io(p) for p in pids]
         rd, wr = sum(x[0] for x in io), sum(x[1] for x in io)
         vr = [g for g in gp if g["_j"] is j]
+        obs = unacct or {}
         vb = {}
         for g in vr:
             if _gpu_mb(g):
                 vb[g["uuid"]] = vb.get(g["uuid"], 0.0) + g["mb"]
+            elif gp_ok and "estimate" in obs.get(g["uuid"], {}):
+                vb[g["uuid"]] = obs[g["uuid"]]["estimate"]
+                u["vram_estimated"] = True  # 本次运行不再据空表推断离卡
         vram = sum(vb.values())
         if j.get("ext") and vr:
             j["gpus"] = sorted({g["uuid"] for g in vr})
         on = set(j["gpus"]) | set(vb)
         # 可见部分仍按卡保守记账，整条任务要所有绑定卡都可测才更新峰值。
-        obs = unacct or {}
         missing = on.difference(vb)
         unverified = any(obs.get(x, {}).get("kind") in UNVERIFIED_VRAM for x in on)
         vram_unmeasured = bool(on) and (
             not gp_ok or unverified or any(x in mps_cards or str(x).startswith("mps-") for x in on)
-            or any(not _gpu_mb(g) for g in vr)
+            or any(not _gpu_mb(g) and "estimate" not in obs.get(g["uuid"], {}) for g in vr)
             or bool(missing and (vr or u.get("v_last") is None or missing.intersection(obs))))
         if any(ovram.get(x) for x in on):
             j["owner_gpu"] = True             # 运行期间所用的卡上有过 labmon 之外的进程（借来的主机上据此判断 CUDA OOM 是不是被挤的）
@@ -1338,6 +1360,8 @@ class MeasureMixin:
             if off is not None and t - off >= _C.VRAM_REL_S:
                 u["v_back"] = u.get("v_back", 0) + 1
             u["v_last"] = round(t)
+            u.pop("v_off", None)
+        elif u.get("vram_estimated"):
             u.pop("v_off", None)
         elif u.get("v_off") is None and u.get("v_last") is not None:
             u["v_off"] = round(t)

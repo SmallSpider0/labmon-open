@@ -831,6 +831,8 @@
   "vram_unacct_tip": "{base}{gib}\nIncludes local managed jobs",
   "vram_unacct_gib": " (~{gib} GiB diff)",
   "vram_unacct_short": "Unattr. {gib}G",
+  "vram_card_only": "Card VRAM only",
+  "vram_card_only_tip": "Current GPU driver (e.g. WSL2) does not report per-process VRAM; shared-card tasks cannot be split, scheduling uses remaining card VRAM",
   "vram_proc_hidden": "PIDs hidden",
   "vram_unattr": "Unattr.",
   "vram_qfail_base": "GPU process query failed",

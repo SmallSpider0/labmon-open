@@ -1476,7 +1476,8 @@ def gpu_shares(jobs, gpus):
     return out
 
 
-UNVERIFIED_VRAM = ("unknown", "unavailable")
+UNSPLIT_VRAM = ("unknown", "card_only")
+UNVERIFIED_VRAM = UNSPLIT_VRAM + ("unavailable",)
 
 
 def unacct_busy_cards(st, *, maintenance=True):

@@ -392,13 +392,13 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
   const vPct = vTot ? 100 * vUsed / vTot : 0;
   const anyExtPaused = uInfos.some(u => u.isExternal && u.paused);
   const anyUnavailPaused = uInfos.some(u => u.isUnavailable && u.paused);
-  const anyUnknown = uInfos.some(u => u.isUnknown);
+  const unsplitBadges = gpuUnsplitBadges(uInfos, t("member.home_proc_hidden"));
   const anyUnavail = uInfos.some(u => u.isUnavailable);
   let sumExtMb = 0, sumExtBarMb = 0, sumUnknownMb = 0, sumUnavailMb = 0;
   gs.forEach((g, pos) => {
     const u = uInfos[pos];
     if (u.isExternal) { sumExtMb += u.mb; sumExtBarMb += u.barMb; }
-    else if (u.isUnknown) sumUnknownMb += u.barMb;
+    else if (u.isUnsplit) sumUnknownMb += u.barMb;
     else if (u.isUnavailable) sumUnavailMb += u.barMb;
   });
   const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
@@ -436,9 +436,8 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
   const extTag = anyExtPaused ? `<span class="badge b-warn">${esc(t("member.home_ext_gpu"))}</span>`
     : anyUnavailPaused ? `<span class="badge b-mute">${esc(t("member.home_query_fail_paused"))}</span>`
     : sumExtMb >= UNACCT_VRAM_MIN_MB ? `<span class="hc-ext mut nw">${esc(t("member.home_ext_short", {gb: mb2g(sumExtMb)}))}</span>`
-    : anyUnknown ? `<span class="badge b-mute">${esc(t("member.home_proc_hidden"))}</span>`
-    : anyUnavail ? `<span class="badge b-mute">${esc(t("member.home_query_fail"))}</span>`
-    : "";
+    : unsplitBadges || (anyUnavail ? `<span class="badge b-mute">${esc(t("member.home_query_fail"))}</span>`
+    : "");
   const holdTag = sum.hold > 0 ? `<span class="badge b-warn tag-sm">${esc(t("member.home_hold_badge", {n: sum.hold > 1 ? " " + sum.hold : ""}))}</span>` : "";
   const mixParts = [sum.busy ? t("member.home_mix_busy", {n: sum.busy}) : "", t("member.home_mix_ka", {n: sum.ka})].filter(Boolean);
   const mixTag = sum.mixedKa ? `<span class="hc-mix sm mut nw">${esc(mixParts.join(" "))}</span>` : "";
@@ -3963,10 +3962,10 @@ function gpuSegs(h, g) {
       if (!ps.length && !(j.gpus || []).includes(g.uuid)) continue;
       if (mb > 0) {
         if (!procMb) accounted += mb;
-        const srcDesc = ps.length ? t("member.home_seg_proc_src", {pids: ps.map(p => p.pid).join(","), hpids: ps.map(p => p.hpid).join(",")}) : t("member.home_seg_per_card_src");
+        const srcDesc = procMb > 0 ? t("member.home_seg_proc_src", {pids: ps.map(p => p.pid).join(","), hpids: ps.map(p => p.hpid).join(",")}) : t("member.home_seg_per_card_src");
         segs.push(seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（${srcDesc}）`, j.name));
       }
-      const resv = (uInfo.isUnknown && !(mb > 0)) ? 0 : cardResvMb(j, mb);
+      const resv = (uInfo.isUnsplit && !(mb > 0)) ? 0 : cardResvMb(j, mb);
       if (resv > 256) {
         resvSum += resv;
         resvLines.push(t("member.home_seg_resv_gpu", {name: j.name, gb: mb2g(resv), src: j.est?.src || ""}));
@@ -4159,7 +4158,7 @@ function resCard(h) {
     const ownerBadge = !up && cardSt?.ownerPaused ? ` <span class="badge b-warn" ${tip(t("member.home_res_owner_paused_tip"))}>${esc(t("member.home_res_owner_paused"))}</span>` : "";
     const hostExclBadge = !up && cardSt?.hostExclLocked ? ` <span class="badge b-warn" ${tip(t("member.home_res_host_excl_tip"))}>${esc(t("member.home_res_host_excl"))}</span>` : "";
     const kaBadge = gs.length > 1 && cardSt?.state === "ka" ? ` <span class="badge b-mute" ${tip(t("member.home_res_ka_tip"))}>${esc(t("member.home_tag_keepalive"))}</span>` : "";
-    const neutralBadge = (uInfo.isUnknown || uInfo.isUnavailable)
+    const neutralBadge = (uInfo.isUnsplit || uInfo.isUnavailable)
       ? ` <span class="badge ${uInfo.badgeCls}" ${tip(uInfo.tip)}>${esc(uInfo.badge)}</span>`
       : "";
     const uNote = isMps

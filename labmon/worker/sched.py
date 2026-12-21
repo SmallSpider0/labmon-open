@@ -298,7 +298,7 @@ def job_reclaim_events(j, now, S, *, live_ram=None, vrel_ok=False, tail_min=None
                 if jram - tgt >= _C.RAM_SHRINK_MIN_DROP_GB - 1e-9 and ok_t(t_r):
                     evs.append([t_r, "ram", tgt])
     gs = j.get("gpus") or ()
-    if (not j.get("vrel") and not j.get("excl") and not S.get("kept") and not S.get("guest") and str(S.get("os") or "").lower() != "windows"
+    if (not u.get("vram_estimated") and not j.get("vrel") and not j.get("excl") and not S.get("kept") and not S.get("guest") and str(S.get("os") or "").lower() != "windows"
             and len(gs) == 1 and float((j.get("vram") or {}).get(gs[0], 0.0)) > 0.0):
         c0 = next((c for c in S.get("cards") or () if c["uuid"] == gs[0]), None)
         if (c0 is not None and c0.get("backend") != "mps" and gs[0] not in (S.get("unacct") or ())
@@ -2644,7 +2644,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                                % (j["name"], _C.now_str(prev)[11:16]), name=j["name"], project=j.get("project"))
             j["_vb"] = nb
             gs = j.get("gpus") or []
-            ok = (not off and len(gs) == 1 and u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S
+            ok = (not off and not u.get("vram_estimated") and len(gs) == 1 and u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S
                   and not j.get("excl") and not _C.is_hold(j["name"]) and not j.get("ext")
                   and not any(g in mps or _vram_release_blocked((unacct.get(g) or {}).get("kind"), (unacct.get(g) or {}).get("deduct")) for g in gs))
             if ok and any(_C.hist_key(j, k) in self.vback_keys for k in vram_kinds(j)):
@@ -2762,7 +2762,7 @@ class SchedMixin(_C.WorkerHomeMixin):
                 if ju.get("t") is None:
                     if obs or g in vb:
                         continue
-                elif guest or obs.get("kind") != "unknown":
+                elif guest or obs.get("kind") not in _P.UNSPLIT_VRAM:
                     continue
                 unseen.setdefault(g, []).append(jobs[-1])
         ks = self.ka_stuck()

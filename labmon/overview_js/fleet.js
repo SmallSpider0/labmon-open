@@ -756,7 +756,7 @@ function hostNowSec(h) {
     const uInfos = gs.map(g => gpuUnacctInfo(h, g));
     const anyExtPaused = uInfos.some(u => u.isExternal && u.paused);
     const anyUnavailPaused = uInfos.some(u => u.isUnavailable && u.paused);
-    const anyUnknown = uInfos.some(u => u.isUnknown);
+    const unsplitBadges = gpuUnsplitBadges(uInfos, t("member.sh_proc_invisible"));
     const anyUnavail = uInfos.some(u => u.isUnavailable);
     const nmSummary = gpuModelSummary(gs, {singleCount: gs.length > 1, fallback: "GPU"});
     gpuSumTxt = nmSummary;
@@ -811,12 +811,11 @@ function hostNowSec(h) {
     const extN = (h.status?.external || []).length;
     const vStatusTxt = anyExtPaused ? ` · <span style="color:var(--warn)">${esc(t("member.sh_ext_gpu_busy"))}</span>`
       : anyUnavailPaused ? ` · <span class="mut">${esc(t("member.sh_query_fail_paused"))}</span>`
-      : anyUnknown ? ` · <span class="mut">${esc(t("member.sh_proc_invisible"))}</span>`
+      : unsplitBadges ? ` · ${unsplitBadges}`
       : anyUnavail ? ` · <span class="mut">${esc(t("member.sh_st_query_fail"))}</span>` : "";
     const vStatusBadge = anyExtPaused ? ` <span class="badge b-warn">${esc(t("member.sh_ext_gpu_busy"))}</span>`
       : anyUnavailPaused ? ` <span class="badge b-mute">${esc(t("member.sh_query_fail_paused"))}</span>`
-      : anyUnknown ? ` <span class="badge b-mute">${esc(t("member.sh_proc_invisible"))}</span>`
-      : anyUnavail ? ` <span class="badge b-mute">${esc(t("member.sh_st_query_fail"))}</span>` : "";
+      : unsplitBadges || (anyUnavail ? ` <span class="badge b-mute">${esc(t("member.sh_st_query_fail"))}</span>` : "");
     const vFb = allMps ? nmHtml : `${esc(t("member.sh_n_gpu_sp", {n: gs.length}))}${extN ? ` · ${esc(t("member.sh_ext_count", {n: extN}))}` : ""}${vStatusTxt}`;
     const vSpk = hasSerCap ? sp(x => {
       const gt = (x.gpu || []).reduce((a, g) => a + (g?.[1] || 0), 0);
@@ -824,7 +823,7 @@ function hostNowSec(h) {
       return gt ? 100 * gu / gt : null;
     }, {}, vFb) : vFb;
     const vBarSegs = (() => {
-      const unkMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnknown ? uInfos[pos].barMb : 0), 0);
+      const unkMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnsplit ? uInfos[pos].barMb : 0), 0);
       const unaMb = gs.reduce((a, g, pos) => a + (uInfos[pos].isUnavailable ? uInfos[pos].barMb : 0), 0);
       if (!anyExtPaused && (unkMb > 0 || unaMb > 0)) {
         const cap = Math.max(0, vTot);
@@ -832,7 +831,7 @@ function hostNowSec(h) {
         const kM = Math.max(0, Math.min(cap, vUsed) - uM - naM);
         return [
           ...(kM > 0 ? [[kM, "var(--accent)", t("member.sh_res_attributed_gib", {v: mb2g(kM)})]] : []),
-          ...(uM > 0 ? [[uM, "var(--vram-unknown)", t("member.sh_res_unattr_gib", {v: mb2g(uM)}), "hatch-soft"]] : []),
+          ...(uM > 0 ? [[uM, "var(--vram-unknown)", uInfos.some(u => u.isUnknown) ? t("member.sh_res_unattr_gib", {v: mb2g(uM)}) : t("common.vram_card_only_tip"), "hatch-soft"]] : []),
           ...(naM > 0 ? [[naM, "var(--vram-unavail)", t("member.sh_res_query_fail_gib", {v: mb2g(naM)}), "hatch-soft"]] : []),
         ];
       }
