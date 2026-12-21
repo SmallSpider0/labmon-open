@@ -395,6 +395,13 @@ def _clean_notify_text(s: str | None, limit: int, *, single_line: bool = False) 
     return txt[:limit]
 
 
+def _notify_reason(code: str | None, category: str) -> dict:
+    """新回执保留旧 code，类别静音另标出关闭的类别。"""
+    if code == "muted":
+        return {"reason_code": "cat_disabled", "reason_cat": category}
+    return {"reason_code": code if code == "no_push" else None, "reason_cat": None}
+
+
 def log_notify(to_user: str, category: str, *, result: str, channel: str | None = None,
                code: str | None = None, reason: str | None = None, error: str | None = None,
                title: str | None = None, text: str = "", project: str | None = None,
@@ -419,6 +426,8 @@ def log_notify(to_user: str, category: str, *, result: str, channel: str | None 
         "kind": "notify",
         "nid": uuid.uuid4().hex[:12],
         "category": cat,
+        "by_user": None,
+        **_notify_reason(code, cat),
         "channel": ch,
         "result": result,
         "sent": result == "sent",
@@ -533,6 +542,8 @@ def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: boo
             "result": res,
             "project": project,
             "by": by_user,
+            "by_user": by_user,
+            **_notify_reason(code, "session_action"),
             "to": to_user,
             "sent": bool(sent),
             "suppressed": bool(suppressed),

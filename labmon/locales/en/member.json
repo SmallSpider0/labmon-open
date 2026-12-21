@@ -3217,5 +3217,16 @@
   "sh_work_meta": "VRAM {vram} GiB · {n} GPU procs",
   "sh_work_owner_tip": "Attributed from work dir and Shared Drive paths; defaults to host holder",
   "sh_yield_to": "Yielding to: {who}",
-  "sh_you": "You"
+  "sh_you": "You",
+  "acct_sess_st_no_push": "No push channel configured.",
+  "acct_sess_st_muted": "“{cat}” notifications are turned off.",
+  "acct_sess_st_disabled": "Off by default. Enable below under Allowed projects.",
+  "acct_sess_st_proj_denied": "This project is not in your allowed list.",
+  "acct_sess_st_holiday": "CN public holiday today (allowed all day).",
+  "acct_sess_st_ok": "Inside an allowed push window.",
+  "acct_sess_st_no_windows": "No allowed push windows configured.",
+  "acct_sess_st_outside_next": "Outside allowed hours (next window: {next}).",
+  "acct_sess_st_outside": "Outside allowed hours.",
+  "acct_sess_hol_expired": "CN public holiday data for {year} is not configured yet; falling back to regular weekdays/weekends.",
+  "acct_sess_hol_read_failed": "Failed to load local holiday override; using built-in data."
 }

@@ -224,7 +224,7 @@ module.exports = function register(ctx) {
     const h = page(O, "#/hosts/scm/srv/srv-d");
     ok(O.location.hash === "#/hosts/scm/srv/srv-e", "抽屉没跟到新的那台：" + O.location.hash);
     ok(!h.includes("组内服务器里已经没有这一台"), "换人后抽屉停在“已经没有这一台”");
-    has(h, "swap（→ PERSON4）进行中", "新的那台抽屉里接着给进度");
+    has(h, "换人（→ PERSON4）进行中", "新的那台抽屉里接着给进度");
     run(O, 'OPS = {...OPS, op: {...OPS.op, conn: null}}');            // 不知道换到了哪台：照旧说一句
     has(page(O, "#/hosts/scm/srv/srv-d"), "组内服务器里已经没有这一台"); ok(O.location.hash === "#/hosts/scm/srv/srv-d");
     run(O, 'OPS = {...OPS, op: {...OPS.op, ids: ["srv-x"], conn: {sid: "srv-e", holder: "PERSON4", cmd: "ssh -p 1 x"}}}');   // 别的操作的 conn：不把无关的抽屉带走

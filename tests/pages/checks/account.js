@@ -1977,7 +1977,7 @@ module.exports = function register(ctx) {
 };
 
 function registerAccountActions(ctx) {
-  const {ok, t, ta, clean, has, OV, OVU, run, ADMIN_ME, USER_ME, page, drw, el, OWNER_ME, USERS, accCtx} = ctx;
+  const {ok, t, ta, clean, has, OV, OVU, run, ADMIN_ME, USER_ME, page, drw, el, OWNER_ME, USERS, accCtx, ovCtx} = ctx;
   ta("auth", "管理员换主人、开主机走对应接口，普通用户可以试推", async () => {
     const U = accCtx(OVU, OWNER_ME, "#/me");
     run(U, `ACC.at.me = 1; SF = []; fetch = (u, o) => { if (o?.body) SF.push([u, JSON.parse(o.body)]);
@@ -2242,5 +2242,119 @@ function registerAccountActions(ctx) {
         ok(!noComments.includes(jargon), `#1234 ${f} 面向用户文案不得残留底层术语：${jargon}`);
       }
     }
+  });
+
+  ta("auth", "#1504 PR 1 英文推送摘要、auto 语言同步、6 张字典表、通知记录与历史 Token 友好名", async () => {
+    const enMe = {
+      ...ADMIN_ME,
+      via: "session",
+      lang: "en",
+      resolved_lang: "en",
+      tokens: [
+        {id: "t1", name: "命令行（lab-box）（管理员）", scopes: ["admin"], t: 1796000000},
+        {id: "t2", name: "命令行(dev-node)(管理员)", scopes: ["admin"], t: 1796000000},
+        {id: "t3", name: "命令行（laptop-01）", scopes: ["read"], t: 1796000000},
+        {id: "t4", name: "命令行（管理员）", scopes: ["admin"], t: 1796000000},
+        {id: "t5", name: "部署脚本", scopes: ["deploy"], t: 1796000000},
+      ],
+      push: {
+        set: true, kind: "bark", server: "https://api.day.app", encrypted: true, token: false,
+        target: "Bark https://api.day.app，设备 key eHh…Tf，推送加密",
+        target_meta: {kind: "bark", server: "https://api.day.app", key_preview: "eHh…Tf", topic_preview: "", encrypted: true, has_token: false},
+        mute: ["host_lease"],
+        cats: [
+          {id: "project_alert", label: "项目异常与告警", desc: "项目告警"},
+          {id: "host_lease", label: "主机掉线与租期", desc: "掉线与租期"},
+          {id: "session_action", label: "实验会话请求操作", desc: "会话推送"},
+          {id: "fleet_ops", label: "组内运维与平台操作", desc: "组内运维"},
+          {id: "service", label: "看板服务与主备", desc: "服务主备"},
+        ],
+        session: {projects: ["*"], tz: "Asia/Shanghai", cn_holidays: true, windows: [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}]},
+        session_status: {
+          allowed: false, code: "outside_window", reason: "当前不在允许推送时段内（下次窗口：今日 18:30）",
+          next_window: 1796056200, next_window_text: "今日 18:30", day_kind: "weekday",
+          holiday_status: {year: 2028, covered: false, years: [2026, 2027], expired: true, warning_code: "expired", warning: "2028 年中国法定节假日表尚未配置"},
+        },
+        session_quota: {used: 1, limit: 100},
+      },
+    };
+    const E = accCtx(OV, enMe, "#/me/push");
+    run(E, `ACC.at.me = 1; ACC.me = ${JSON.stringify(enMe)}; ME.lang = "en"; ME.resolved_lang = "en";`);
+    const pushHtml = page(E, "#/me/push");
+    clean(pushHtml, "#1504 en push");
+    has(pushHtml, "Bark https://api.day.app · Device key eHh…Tf · Encrypted", "Bark target_meta 英文摘要");
+    has(pushHtml, "Project alerts", "push cat project_alert 英文");
+    has(pushHtml, "Host offline &amp; leases", "push cat host_lease 英文");
+    has(pushHtml, "Session action requests", "push cat session_action 英文");
+    has(pushHtml, "Team ops &amp; platform", "push cat fleet_ops 英文");
+    has(pushHtml, "Dashboard &amp; failover", "push cat service 英文");
+    has(pushHtml, "Muted: Host offline &amp; leases", "静音摘要英文");
+    has(pushHtml, "Outside allowed hours (next window:", "session_status 英文");
+    ok(!pushHtml.includes("当前不在允许推送时段内"), "英文下不应直出中文 session_status.reason");
+    has(pushHtml, "CN public holiday data for 2028 is not configured yet", "holiday warning_code expired 英文");
+    ok(!pushHtml.includes("cn_holidays.toml"), "不暴露宿主机路径");
+    // ntfy target_meta 与 read_failed + 无 target_meta 回退
+    const ntfyTxt = run(E, 'pushTargetText({set: true, target: "old", target_meta: {kind: "ntfy", server: "https://ntfy.sh", key_preview: "", topic_preview: "lab…", encrypted: false, has_token: true}})');
+    ok(ntfyTxt === "ntfy https://ntfy.sh · Topic lab… · Token auth", "ntfy target_meta 英文：" + ntfyTxt);
+    ok(run(E, 'pushTargetText({set: true, target: "Legacy Target"})') === "Legacy Target", "缺 target_meta 应回退 target");
+    ok(run(E, 'sessionHolidayWarn({warning_code: "read_failed", warning: "bad toml"}, {cn_holidays: true})').includes("Failed to load local holiday override"), "read_failed 英文提示");
+    // 历史默认 CLI Token 名英文友好展示
+    const secHtml = page(E, "#/me/security");
+    has(secHtml, "CLI (lab-box)", "全角括号管理员历史名");
+    has(secHtml, "CLI (dev-node)", "半角括号管理员历史名");
+    has(secHtml, "CLI (laptop-01)", "普通历史名");
+    has(secHtml, "<b>CLI</b>", "无主机名管理员历史名");
+    has(secHtml, "部署脚本", "自定义 Token 名保持原样");
+    // 6 张后端字典表英文映射
+    ok(run(E, 'hostFeatures({}).every(f => f.label && !/[\\u4e00-\\u9fff]/.test(f.label) && !/[\\u4e00-\\u9fff]/.test(f.desc))'), "42 个主机能力均应有英文 label/desc");
+    ok(run(E, 'reportTriagePendingLabel() === "Pending" && reportTriageMeta("accepted")[0] === "Accepted" && reportTriageEntries().every(([, l]) => !/[\\u4e00-\\u9fff]/.test(l))'), "报告处置状态均应有英文");
+    ok(run(E, 'Object.keys(D.event_kinds).every(k => !/[\\u4e00-\\u9fff]/.test(evk(k)[0]))'), "event_kinds 均应有英文");
+    ok(run(E, 'D.event_cats.every(([k]) => !/[\\u4e00-\\u9fff]/.test(eventCatLabel(k)))'), "event_cats 均应有英文");
+    ok(run(E, 'Object.keys(fops().names).every(k => !/[\\u4e00-\\u9fff]/.test(opName(k)))'), "fops().names 均应有英文");
+    ok(run(E, 'opName("grab") === "Auto-Grab" && evk("host_down")[0] === "Offline" && eventCatLabel("disk") === "Shared Drive"'), "术语表精确对齐");
+    // 通知记录英文重绘（含 reason_code 与历史无 reason_code 回退）
+    const T0 = OV.generated;
+    const nRows = [
+      {t: T0 - 10, kind: "notify", category: "host_lease", channel: "ntfy", result: "suppressed", code: "muted", reason_code: "cat_disabled", reason_cat: "host_lease", reason: "已关闭「主机掉线与租期」推送类别", to: "amy", title: "srv-a 掉线", msg: "主机掉线与租期推送静音跳过（amy）", detail: "10:12 起连不上"},
+      {t: T0 - 20, kind: "notify", category: "host_lease", result: "suppressed", code: "no_push", reason_code: "no_push", reason: "未配置个人推送通道", to: "carol", msg: "主机掉线与租期推送已拦截（carol）"},
+      {t: T0 - 30, kind: "session_notify", category: "session_action", channel: "ntfy", result: "suppressed", code: "cooldown", reason: "项目 proj-a 刚向 amy 发过推送", project: "proj-a", by: "amy", to: "amy", title: "Check run", msg: "proj-a 会话推送限流拦截（amy → amy）", detail: "waiting"},
+      {t: T0 - 40, kind: "notify", category: "project_alert", channel: "bark", result: "suppressed", code: "muted", to: "bob", msg: "项目异常与告警推送静音跳过（bob）"},
+    ];
+    const ENLOG = ovCtx(OV, nRows);
+    run(ENLOG, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan", lang: "en", resolved_lang: "en"};');
+    const nHtml = page(ENLOG, "#/log?cat=notify");
+    clean(nHtml, "#1504 en notify rows");
+    has(nHtml, "“Host offline &amp; leases” category is turned off", "cat_disabled 英文原因");
+    has(nHtml, "No push channel configured", "no_push 英文原因");
+    has(nHtml, "Per-project 10 min cooldown active", "历史 cooldown 英文原因");
+    has(nHtml, "“Project alerts” category is turned off", "历史缺 reason_code 的 muted 英文原因");
+    has(nHtml, "Check run — waiting", "保留 title 与 detail 副行");
+    const nText = nHtml.replace(/<[^>]+>/g, " ");
+    ok(!nText.includes("主机掉线与租期推送静音跳过") && !nText.includes("会话推送限流拦截"), "英文下可见文本不应直出原始中文 msg");
+    // 折叠操作组（op_start/op_done）徽标英文映射
+    const opRows = [
+      {t: T0 - 50, kind: "op_start", hosts: ["srv-b"], msg: "开始续租：OWNER srv-b"},
+      {t: T0 - 45, kind: "op_done", hosts: ["srv-b"], msg: "续租（OWNER srv-b）完成"},
+    ];
+    const ENOP = ovCtx(OV, opRows);
+    run(ENOP, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan", lang: "en", resolved_lang: "en"};');
+    const opHtml = page(ENOP, "#/log?view=all");
+    clean(opHtml, "#1504 en op group");
+    has(opHtml, '<span class="rr-k">Renew</span>', "英文下折叠操作组徽标应显示 Renew");
+    ok(!opHtml.includes('<span class="rr-k">续租</span>'), "英文下折叠操作组徽标不应残留中文 续租");
+    // auto 模式静默同步 detected_lang（去重且不改 ME.lang）
+    const autoMe = {...ADMIN_ME, via: "session", lang: "auto", detected_lang: null};
+    const A = accCtx(OV, autoMe, "#/");
+    run(A, 'navigator.languages = ["en-US", "en"]; LANG_DETECTED_SYNCED = ""; SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({lang: "auto", resolved_lang: "en"})}); };');
+    await run(A, 'langSyncDetected(); langSyncDetected(); new Promise(r => { Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve()).then(() => Promise.resolve()).then(r); })');
+    const posts = run(A, "SF");
+    ok(posts.length === 1 && posts[0][0] === "api/me/lang" && posts[0][1].detected_lang === "en" && !("lang" in posts[0][1]), "auto 模式应静默单次同步 detected_lang：" + JSON.stringify(posts));
+    ok(run(A, "ME.lang === 'auto' && ME.detected_lang === 'en'"), "同步后保持 ME.lang=auto 并更新 ME.detected_lang");
+    // colab 默认池名兼容中英与直撇号
+    ok(run(E, '!colabPoolIsUsable({is_owner: true, owner: "amy", label: "amy 的 Colab 池"}) && !colabPoolIsUsable({is_owner: true, owner: "amy", label: "amy’s Colab pool"}) && !colabPoolIsUsable({is_owner: true, owner: "amy", label: "amy\'s Colab pool"})'), "colab 默认池名应兼容中英文");
+    ok(run(E, 'colabPoolIsUsable({is_owner: true, owner: "amy", label: "Custom Pool"})'), "colab 自定义池名应视为已配置");
+    // 中文模式保持原默认 Token 名
+    run(E, 'ME.lang = "zh-CN"; ME.resolved_lang = "zh-CN";');
+    ok(run(E, 'tokenDisplayName("命令行（lab-box）（管理员）") === "命令行（lab-box）（管理员）"'), "中文下保留原 Token 名");
   });
 }

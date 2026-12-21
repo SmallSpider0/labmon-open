@@ -362,6 +362,22 @@ class CallTest(_Base):
             self.assertEqual(client.call("POST", "/api/borrow", {}, admin=True), {"rc": 0})
         self.assertEqual(len(hits), 1)
 
+    def test_login_default_token_label_is_neutral(self):
+        os.environ.pop("LABMON_TOKEN")
+        for is_admin in (False, True):
+            url, hits = self.fake([
+                (200, {"ok": 1}),
+                (200, {"token": "tok-neutral", "name": "CLI (box)", "scopes": ["admin" if is_admin else "project"], "until": None}),
+                (200, {"ok": 1}),
+            ])
+            self.servers(url)
+            with mock.patch("getpass.getpass", return_value="pw"), \
+                    mock.patch("socket.gethostname", return_value="lab-box"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(client.login(name="alice", admin=is_admin), 0)
+            tok_req = next(body for _, path, _, body in hits if path == "/api/tokens/add")
+            self.assertEqual(json.loads(tok_req)["name"], "CLI (lab-box)")
+
     def test_admin_login_never_expire_meta_and_cli_guard(self):
         """#1197：labmon login --admin --never-expire 覆写旧过期 meta 为 until=None，永不误报过期；不带 --admin 时清晰拒绝。"""
         from labmon import __main__ as main_mod

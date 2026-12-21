@@ -688,7 +688,8 @@ function accShow(k, where, name) {
   const note = tok
     ? t("member.acct_show_tok_note", {header: tokHeader, exp: esc(tokExp)})
     : t("member.acct_show_code_note") + (needSsh ? t("member.acct_show_code_ssh_note") : "");
-  return `<div class="secret" role="status"><div class="row wrap"><b>${esc(tok ? t("member.acct_show_tok_title", {name: S.name}) : t("member.acct_show_code_title", {name: S.name}))}</b><span class="sp"></span>
+  const shownName = tok ? tokenDisplayName(S.name) : S.name;
+  return `<div class="secret" role="status"><div class="row wrap"><b>${esc(tok ? t("member.acct_show_tok_title", {name: shownName}) : t("member.acct_show_code_title", {name: shownName}))}</b><span class="sp"></span>
       <button class="btn mini-btn" data-copy="${esc(S.v)}">${esc(t(tok ? "member.acct_copy_tok" : "member.acct_copy_code"))}</button>${guideBtn}<button class="btn mini-btn" data-acc="showx">${esc(t("member.acct_got_it"))}</button></div>
     <code class="v">${esc(S.v)}</code>
     <div class="sm mut">${note}</div></div>${guidePanel}`;
@@ -710,10 +711,24 @@ function accClient(x) {
     ${action ? `${esc(t("member.acct_cli_run_update"))}<code>labmon update</code>` : ""}</div>`;
 }
 // 一行会话或令牌（「我的账号」两张卡、「账号」里展开的明细共用）：x 是会话（有 ua）或令牌（有 scopes）
+const LEGACY_CLI_TOK_HOST_RE = /^\u547d\u4ee4\u884c(?:\uff08(.+?)\uff09|\((.+?)\))(?:\uff08\u7ba1\u7406\u5458\uff09|\(\u7ba1\u7406\u5458\))?$/;
+const LEGACY_CLI_TOK_BARE_RE = /^\u547d\u4ee4\u884c(?:\uff08\u7ba1\u7406\u5458\uff09|\(\u7ba1\u7406\u5458\))?$/;
+function tokenDisplayName(name) {
+  const raw = String(name || "");
+  if (langResolved() !== "en") return raw;
+  const m = LEGACY_CLI_TOK_HOST_RE.exec(raw);
+  if (m) {
+    const inner = (m[1] || m[2] || "").trim();
+    if (inner === "\u7ba1\u7406\u5458") return "CLI";
+    if (inner) return `CLI (${inner})`;
+  }
+  if (LEGACY_CLI_TOK_BARE_RE.test(raw)) return "CLI";
+  return raw;
+}
 function accItem(x, info, owner = "") {
   const tok = !!x.scopes;
   const permAdmin = tok && x.scopes.includes("admin") && x.until == null;
-  const name = tok ? `<b>${esc(x.name)}</b> ${accScopes(x.scopes, info)}${permAdmin ? ` <span class="badge b-warn" ${tip(t("member.acct_perm_admin_tip"))}>${esc(t("member.acct_perm_badge"))}</span>` : ""}` : `<b ${tip(x.ua || "")}>${esc(uaName(x.ua))}</b>${x.this ? ` <span class="badge b-ok">${esc(t("member.acct_this_browser"))}</span>` : ""}`;
+  const name = tok ? `<b>${esc(tokenDisplayName(x.name))}</b> ${accScopes(x.scopes, info)}${permAdmin ? ` <span class="badge b-warn" ${tip(t("member.acct_perm_admin_tip"))}>${esc(t("member.acct_perm_badge"))}</span>` : ""}` : `<b ${tip(x.ua || "")}>${esc(uaName(x.ua))}</b>${x.this ? ` <span class="badge b-ok">${esc(t("member.acct_this_browser"))}</span>` : ""}`;
   const recent = x.seen ? t("member.acct_last_used", {when: tsNear(x.seen)}) : t("member.acct_never_used");
   const when = [tok ? recent : "", tok ? t("member.acct_created_at", {when: tsNear(x.t)}) : t("member.acct_signed_in_at", {entry: esc(entryDisplayName(x.entry, x.entry_name || "")), when: tsNear(x.t)}),
     x.until ? t(tok ? "member.acct_expires_tok" : "member.acct_expires_sess", {when: tsNear(x.until)}) : tok ? t(permAdmin ? "member.acct_perm_long" : "member.acct_no_expiry") : ""].filter(Boolean).join(" · ");
@@ -920,6 +935,35 @@ function sessInput(el, how = "change") {
     return;
   }
 }
+function sessionStatusText(st, d) {
+  const code = st?.code || "";
+  if (code === "no_push") return t("member.acct_sess_st_no_push");
+  if (code === "muted") return t("member.acct_sess_st_muted", {cat: pushCatLabel("session_action")});
+  if (code === "disabled") return t("member.acct_sess_st_disabled");
+  if (code === "project_not_allowed") return t("member.acct_sess_st_proj_denied");
+  if (code === "ok") return t(st?.day_kind === "holiday" ? "member.acct_sess_st_holiday" : "member.acct_sess_st_ok");
+  if (code === "outside_window") {
+    if (d && !d.windows?.length && !d.cn_holidays) return t("member.acct_sess_st_no_windows");
+    const hasNum = typeof st?.next_window === "number" && Number.isFinite(st.next_window);
+    const next = langResolved() === "en"
+      ? (hasNum ? tsNear(st.next_window) : (st?.next_window_text || ""))
+      : (st?.next_window_text || (hasNum ? tsNear(st.next_window) : ""));
+    return next ? t("member.acct_sess_st_outside_next", {next}) : t("member.acct_sess_st_outside");
+  }
+  return st?.reason || t("member.acct_sess_default_off");
+}
+function sessionHolidayWarn(hs, d) {
+  if (!d?.cn_holidays || !hs) return "";
+  if (hs.warning_code === "expired") {
+    return t("member.acct_sess_hol_expired", {year: hs.year || new Date().getFullYear()});
+  }
+  if (hs.warning_code === "read_failed") {
+    if (langResolved() === "zh-CN" && hs.warning) return String(hs.warning);
+    const base = t("member.acct_sess_hol_read_failed");
+    return hs.warning ? `${base} (${hs.warning})` : base;
+  }
+  return hs.warning ? String(hs.warning) : "";
+}
 function sessionPushSec(M) {
   const P = M.push || {};
   if (!P.set) {
@@ -934,10 +978,11 @@ function sessionPushSec(M) {
   const qUsed = Number.isFinite(Number(q.used)) && Number(q.used) >= 0 ? Number(q.used) : 0;
   const qCls = qUsed >= qLimit ? "b-bad" : qUsed >= Math.ceil(qLimit * 0.8) ? "b-warn" : "b-mute";
   const statusBar = `<div class="sess-bar"><span class="badge ${st.allowed ? "b-ok" : st.code === "muted" ? "b-warn" : "b-mute"}">${esc(t(st.allowed ? "member.acct_sess_allowed" : "member.acct_sess_blocked"))}</span>
-        <span>${esc(st.reason || t("member.acct_sess_default_off"))}</span>
+        <span>${esc(sessionStatusText(st, d))}</span>
         ${st.day_kind ? `<span class="badge b-mute">${esc(sessDayKind(st.day_kind))}</span>` : ""}
         <span class="badge ${qCls}">${esc(t("member.acct_sess_quota", {used: qUsed, limit: qLimit}))}</span></div>`;
-  const holWarn = hs.warning && d.cn_holidays ? `<div class="sess-warn">${esc(hs.warning)}</div>` : "";
+  const holWarnText = sessionHolidayWarn(hs, d);
+  const holWarn = holWarnText ? `<div class="sess-warn">${esc(holWarnText)}</div>` : "";
   const modeBtns = [["off", t("member.acct_sess_mode_off")], ["all", t("member.acct_sess_mode_all")], ["pick", t("member.acct_sess_mode_pick")]].map(([k, label]) =>
     `<button type="button" role="radio" aria-checked="${d.mode === k}" class="${d.mode === k ? "on" : ""}" data-sess="mode" data-val="${k}" ${dis}>${esc(label)}</button>`).join("");
   const projPick = d.mode === "pick" ? `<div class="rg-tos sess-projs">${candProjs.length ? candProjs.map(pid =>
@@ -1035,7 +1080,7 @@ function pushCatToggle(catId, checked) {
 }
 function pushSec(M) {
   const P = M.push || {}, name = M.name, open = popIs("acc-push", name), kind = POP?.kind === "ntfy" ? "ntfy" : "bark", bark = kind === "bark";
-  const cats = Array.isArray(P.cats) && P.cats.length ? P.cats : pushCatsFor(!!M.admin);
+  const cats = (Array.isArray(P.cats) && P.cats.length ? P.cats : pushCatsFor(!!M.admin)).map(pushCatLocal);
   const sameSet = !!(P.set && P.kind === kind);
   const hasSecret = bark ? !!P.encrypted : !!P.token;
   const dr = open ? pushDraft(kind) : {key: "", secret: "", clear: false};
@@ -1080,7 +1125,7 @@ function pushSec(M) {
   const rm = P.set || P.error ? popConfirm(b("pushrm", t("member.acct_push_rm")), popIs("acc-pushrm", name),
     `<div class="rn-note">${esc(t("member.acct_push_rm_note"))}</div>${accLine("pop")}`, accGo("pushrmgo", name, esc(t("member.acct_delete")), true)) : "";
   const mutedSet = new Set(P.mute || []);
-  const mutedNames = (P.mute || []).map(id => cats.find(c => c.id === id)?.label || id);
+  const mutedNames = (P.mute || []).map(id => cats.find(c => c.id === id)?.label || pushCatLabel(id));
   const catCard = P.set ? `<div class="push-cats">
     <div class="push-cats-hd"><b>${esc(t("member.acct_push_cats_hd"))}</b><span class="sm mut">${esc(mutedNames.length ? t("member.acct_push_cats_muted", {names: mutedNames.join(t("member.acct_sep_enum"))}) : t("member.acct_push_cats_all"))}</span></div>
     <div class="rg-tos">${cats.map(c =>
@@ -1093,7 +1138,7 @@ function pushSec(M) {
           <button type="button" class="btn pri mini-btn" data-sess="quick-all" data-preset="offwork" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_nudge_offwork"))}</button>
           <button type="button" class="btn mini-btn" data-sess="quick-all" data-preset="always" ${ACC.busy ? "disabled" : ""}>${esc(t("member.acct_push_nudge_always"))}</button>
         </div></div>` : "";
-  return dSec(t("member.acct_push_title"), `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(P.target) : esc(t("member.acct_push_unset"))}</span>
+  return dSec(t("member.acct_push_title"), `<div class="row wrap account-push"><span class="account-target">${P.set ? esc(pushTargetText(P)) : esc(t("member.acct_push_unset"))}</span>
     ${edit}${P.set ? b("pushtest", t("member.acct_push_test")) : ""}${rm}</div>${catCard}${P.error ? `<div class="rn-err">${esc(P.error)}</div>` : ""}${accLine("push")}${sessOffNudge}`, helpTip("acc_push"));
 }
 function recentPushSec(M) {

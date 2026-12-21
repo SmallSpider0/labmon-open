@@ -164,13 +164,15 @@ def cli(key: str, **params: object) -> str:
     return t("cli." + key, cli_lang(), **params)
 
 
-@lru_cache(maxsize=8)
-def _reverse(namespace: str, entries: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], list[tuple[re.Pattern[str], str]]]:
+@lru_cache(maxsize=16)
+def _reverse(namespace: str, entries: tuple[tuple[str, str], ...], prefix: str = "") -> tuple[dict[str, str], list[tuple[re.Pattern[str], str]]]:
     """只对整句匹配。普通参数限定为单个标识符，路径与诊断可含空格。"""
     fixed = {}
     patterns = []
     for key, value in entries:
         if namespace == "cli" and not key.startswith("reply_"):
+            continue
+        if prefix and not key.startswith(prefix):
             continue
         name = namespace + "." + key
         if not PLACEHOLDER.search(value):
@@ -180,7 +182,7 @@ def _reverse(namespace: str, entries: tuple[tuple[str, str], ...]) -> tuple[dict
         pattern = re.escape(parts[0])
         for field, literal in zip(parts[1::2], parts[2::2]):
             capture = r"[\w.:@/-]+"
-            if field in ("home", "reason", "renew", "until", "holder", "label"):
+            if field in ("home", "reason", "renew", "until", "holder", "label", "token_name", "items"):
                 capture = ".+?"
             elif field == "scope":
                 capture = "「[^」]+」(?:或「[^」]+」)*"
@@ -191,11 +193,11 @@ def _reverse(namespace: str, entries: tuple[tuple[str, str], ...]) -> tuple[dict
     return fixed, patterns
 
 
-def _translate(message: str, namespace: str, lang: str) -> str:
+def _translate(message: str, namespace: str, lang: str, *, prefix: str = "") -> str:
     if lang != "en":
         return message
     entries = _words("zh-CN", namespace)
-    fixed, patterns = _reverse(namespace, tuple(entries.items()))
+    fixed, patterns = _reverse(namespace, tuple(entries.items()), prefix)
     if (key := fixed.get(message)) and not key.startswith("errors.scope_"):
         return _lookup(key, lang, {}, message)
     for pattern, key in patterns:
@@ -212,9 +214,18 @@ def error_text(message: str, lang: str) -> str:
     return message.render(lang) if isinstance(message, Notice) else _translate(message, "errors", lang)
 
 
+def ok_text(message: str, lang: str) -> str:
+    """只匹配已知写操作提示（ok_ 前缀）或延迟翻译 Notice，未知自由文本原样透传。"""
+    return message.render(lang) if isinstance(message, Notice) else _translate(message, "errors", lang, prefix="ok_")
+
+
 def localize_response(code: int, obj: object, lang: str) -> object:
-    if code >= 400 and lang == "en" and isinstance(obj, dict) and isinstance(obj.get("error"), str):
+    if lang != "en" or not isinstance(obj, dict):
+        return obj
+    if code >= 400 and isinstance(obj.get("error"), str):
         return {**obj, "error": error_text(obj["error"], lang)}
+    if 200 <= code < 300 and isinstance(obj.get("msg"), str):
+        return {**obj, "msg": ok_text(obj["msg"], lang)}
     return obj
 
 

@@ -3520,7 +3520,7 @@ function rankTip(x, ws) {
 }
 
 // 记录（overview.records，经 /records.json 取）：每种事件的中文名、色调与分类见 overview.py 的 EVENT_KINDS，随快照带来
-const evk = k => D.event_kinds?.[k] || [k, "mute", "queue"];
+const evk = k => eventKindMeta(k);
 const RECS = {};                   // 记录片段：查询串 → {rows, more, gen, busy, err}；全局页采集了新的一轮才重取
 const recQ = (f, n) => new URLSearchParams({...f, limit: n}).toString();
 function recs(q) {
@@ -3624,13 +3624,13 @@ function reportTriagePop(e) {
   if (!LIVE || !ME?.admin || !e.report_id) return "";
   const rid = e.report_id, open = popIs("rtriage", rid), d = open ? POP.draft : {};
   const btn = `<button type="button" class="btn mini-btn" data-rtriage="open" data-rid="${esc(rid)}">${esc(t(e.triage ? "admin.sched_rt_edit" : "admin.sched_rt_open"))}</button>`;
-  const stBtns = Object.entries(REPORT_TRIAGE_META).map(([k, [lab]]) => {
+  const stBtns = reportTriageEntries().map(([k, lab]) => {
     const on = d.status === k;
     return `<button type="button" class="wq${on ? " on" : ""}" role="radio" aria-checked="${on}" data-rtst="${esc(k)}">${esc(lab)}</button>`;
   }).join("");
   const body = open ? `<div class="rt-form"><b>${esc(t("admin.sched_rt_title", {rid}))}</b>
     <div class="rt-fld"><span class="rt-lbl">${esc(t("member.page_jdet_th_st"))}</span><div class="wqs rt-opts" role="radiogroup" aria-label="${esc(t("admin.sched_rt_status_aria"))}">${stBtns}</div></div>
-    <span class="sm mut">${esc(t("admin.sched_rt_auto_note", {fixed: REPORT_TRIAGE_META.fixed?.[0] || "", deployed: REPORT_TRIAGE_META.deployed?.[0] || ""}))}</span>
+    <span class="sm mut">${esc(t("admin.sched_rt_auto_note", {fixed: reportTriageLabel("fixed"), deployed: reportTriageLabel("deployed")}))}</span>
     <label>${esc(t("admin.sched_rt_issue_lbl"))}<input type="number" min="1" step="1" inputmode="numeric" data-pop-field="issue" placeholder="${esc(t("admin.sched_rt_issue_ph"))}" value="${esc(d.issue ?? "")}"></label>
     <label>${esc(t("admin.sched_rt_note_lbl"))}<input type="text" maxlength="200" data-pop-field="note" placeholder="${esc(t("admin.sched_rt_note_ph"))}" value="${esc(d.note ?? "")}"></label>
     ${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}</div>` : "";
@@ -3697,8 +3697,8 @@ function recList(rows, o = {}) {
   };
   return `<div class="rl${o.day ? "" : " long"}">` + recGroup(rows).map(it => {
     if (it.op) {
-      const {start, end, rows: rs} = it.op, name = start.msg.replace(/^开始/, "").split("：")[0], [lab, tone] = end ? evk(end.kind) : [t("member.sh_rec_in_prog"), "warn"];
-      const tail = end ? end.msg.slice(end.msg.indexOf(name) + name.length).replace(/^（[^）]*）/, "").replace(/^完成：?/, "") : "";
+      const {start, end, rows: rs} = it.op, rawName = start.msg.replace(/^开始/, "").split("：")[0], name = fleetOpLabelByName(start.op || rawName, fops().names), [lab, tone] = end ? evk(end.kind) : [t("member.sh_rec_in_prog"), "warn"];
+      const tail = end ? end.msg.slice(end.msg.indexOf(rawName) + rawName.length).replace(/^（[^）]*）/, "").replace(/^完成：?/, "") : "";
       return row({tone, cat: "op", label: name, chips: chips(start), text: "", badge: `<span class="badge b-${tone}">${esc(lab)}</span>`, detail: tail,
                   time: tm(start.t), key: rowKey(end || start), target: recTarget(start), more: t("member.sh_rec_items_n", {n: rs.length}), kids: kids([...rs].reverse())});
     }
@@ -3713,9 +3713,12 @@ function recList(rows, o = {}) {
       const titleTxt = e.title && e.title !== "labmon" ? String(e.title).trim() : "";
       const firstLine = rawDet ? rawDet.split("\n")[0] : "";
       const restLines = rawDet.includes("\n") ? rawDet.split("\n").slice(1).join("\n").trim() : "";
-      const headTxt = titleTxt || firstLine || text;
-      const bodyDet = titleTxt ? rawDet : restLines;
-      const why = e.reason || e.error || "";
+      const isEn = langResolved() === "en";
+      const headTxt = isEn ? notifySummaryText(e) : (titleTxt || firstLine || notifySummaryText(e) || text);
+      const bodyDet = isEn
+        ? (titleTxt && rawDet && titleTxt !== rawDet ? `${titleTxt} — ${rawDet}` : (titleTxt || rawDet))
+        : (titleTxt ? rawDet : restLines);
+      const why = notifyReasonText(e);
       const nExtra = why ? `<div class="rr-nwhy ${nTone}">${esc(why)}</div>` : "";
       return row({tone: nTone, cat: "notify", label: nLab, chips: toChip,
                   text: proj(e) + (e.project ? " " : "") + esc(headTxt),

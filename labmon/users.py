@@ -266,12 +266,15 @@ def account(name: str | None) -> dict | None:
 
 
 def notify_langs(names: Iterable[str]) -> dict[str, str]:
-    """后台没有浏览器语言。仅显式选择英文的账号接收英文推送。"""
+    """自动模式沿用最近一次浏览器上报，尚未上报时用中文。"""
     users = _read()["users"]
     result = {}
     for name in names:
         key = _key(users, name)
-        pref = i18n.normalize_pref(users[key].get("lang") if key else None)
+        u = users[key] if key else {}
+        pref = i18n.normalize_pref(u.get("lang"))
+        if pref == "auto":
+            pref = u.get("detected_lang")
         result[name] = "en" if pref == "en" else "zh-CN"
     return result
 
@@ -929,17 +932,23 @@ def accessible_ssh_hosts(who: Ident, *, hosts: list[dict] | None = None, pool_ma
     return out
 
 
-def set_lang(who: Ident, raw: object) -> str:
+def set_lang(who: Ident, raw: object = ..., *, detected_lang: object = ...) -> str:
     """仅本人会话可写，锁内复核会话及主节点身份。"""
     try:
-        pref = i18n.normalize_pref(raw, strict=True)
+        pref = None if raw is ... else i18n.normalize_pref(raw, strict=True)
     except ValueError as exc:
         raise Denied(400, str(exc)) from exc
+    if detected_lang is not ... and (not isinstance(detected_lang, str) or detected_lang not in i18n.SUPPORTED_LANGS):
+        raise Denied(400, "detected_lang 只接受 zh-CN、en")
     with _edit() as d:
         recheck(who, ACCOUNT)
         LS.need("修改语言偏好")
-        d["users"][who.name]["lang"] = pref
-    return pref
+        u = d["users"][who.name]
+        if pref is not None:
+            u["lang"] = pref
+        if detected_lang is not ...:
+            u["detected_lang"] = detected_lang
+        return i18n.normalize_pref(u.get("lang"))
 
 
 def me(who: Ident, entry: str, accept_language: str = "") -> dict:
@@ -951,7 +960,9 @@ def me(who: Ident, entry: str, accept_language: str = "") -> dict:
     out = {"name": who.name, "role": who.role, "role_name": ROLES[who.role], "scopes": sorted(who.scopes - {ACCOUNT}), "via": who.via,
            "entry": entry, "entry_name": ENTRIES.get(entry, entry), "admin": who.role == "admin",
            "ops": can_ops(who, entry), "write": "project" in who.scopes, "account": ACCOUNT in who.scopes,
-           "avatar_v": u.get("avatar_v"), "ssh_setup": ssh_setup, **i18n.language_fields(u.get("lang"), accept_language)}
+           "avatar_v": u.get("avatar_v"), "ssh_setup": ssh_setup,
+           "detected_lang": u.get("detected_lang") if u.get("detected_lang") in i18n.SUPPORTED_LANGS else None,
+           **i18n.language_fields(u.get("lang"), accept_language)}
     if who.role != "admin":                           # 普通用户：自己的项目与能用的主机（#167；页面上按项目判能不能改，canWrite(pid)）
         acc = access(who)
         out["own"], out["hosts"] = sorted(acc.projects), sorted(acc.allowed)

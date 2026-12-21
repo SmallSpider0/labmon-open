@@ -3042,7 +3042,13 @@ function colabPoolIsUsable(p) {
     || !!p.subscription
     || !!p.expire_at
     || (Array.isArray(p.lots) && p.lots.length > 0);
-  const defaultLabel = p.owner ? `${p.owner} 的 Colab 池` : "";
+  const defaultLabels = p.owner
+    ? [
+        t("colab.default_pool_label", {owner: p.owner}, {lang: "zh-CN"}),
+        t("colab.default_pool_label", {owner: p.owner}, {lang: "en"}),
+        `${p.owner}'s Colab pool`,
+      ]
+    : [];
   const cleanLabel = String(p.label || "").trim();
   const hasManualCfg = p.has_custom_config === true
     || (p.pack_policy && p.pack_policy !== COLAB_POOL_DEFAULTS.pack_policy)
@@ -3053,7 +3059,7 @@ function colabPoolIsUsable(p) {
     || p.default_max_cu != null || p.min_balance_cu > 0 || p.member_cu_limit > 0
     || colabHasFallback(p)
     || typeof p.require_drive_sync === "boolean"
-    || !!(defaultLabel && cleanLabel && cleanLabel !== defaultLabel);
+    || !!(defaultLabels.length && cleanLabel && !defaultLabels.includes(cleanLabel));
   const hasGrabOrAlerts = !!(
     p.grab_progress?.active
     || p.grab_attention

@@ -1739,7 +1739,8 @@ class Handler(BaseHTTPRequestHandler):
         return override if override in i18n.SUPPORTED_LANGS else i18n.resolve_lang(pref, self._accept_lang())
 
     def _json(self, code: int, obj: object, *, cache: str = "no-store", etag: bool = False) -> None:
-        obj = i18n.localize_response(code, obj, self._lang)
+        if code != 200 or self.command in ("POST", "PUT", "PATCH", "DELETE"):
+            obj = i18n.localize_response(code, obj, self._lang)
         return self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), "application/json", cache=cache, etag=etag)
 
     def _gate(self) -> bool:
@@ -2629,7 +2630,7 @@ class Handler(BaseHTTPRequestHandler):
             out["fleet_person_error"] = perr
         if out["account"]:                             # 浏览器会话（「我的账号」）：自己的推送（只有打码的目标，#167）
             self._client_tokens(out["tokens"])
-            out["push"] = S.push_view(who.name, admin=out["admin"])
+            out["push"] = S.push_view(who.name, admin=out["admin"], lang=who.lang)
             out["push_configured"] = bool(out["push"].get("set"))
         else:                                          # 非浏览器会话仅透出只读布尔值，绝不暴露推送密钥或地址（#1213）
             out["push_configured"] = bool(S.push_view(who.name, include_quota=False).get("set"))
@@ -3910,10 +3911,11 @@ class Handler(BaseHTTPRequestHandler):
         p = self.board.projects.get(pid)
         if p and r["changed"]:
             p.wake.set()                                  # 下一轮就按新配置采（once 开头按修改时间重读）
-        msg = (f"登记了项目 {pid}" if r["created"] else f"推上来了 {pid}：" + ("、".join(r["changed"]) or "没有改动"))
+        sep = ", " if self._lang == "en" else "、"
+        msg = (f"登记了项目 {pid}" if r["created"] else f"推上来了 {pid}：" + (sep.join(r["changed"]) or "没有改动"))
         if r["created"] or r["changed"]:
             log(f"项目：{msg}（{who.name}）")
-        return self._send(200, json.dumps({**r, "msg": msg}, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{r["ver"]}"'})
+        return self._send(200, json.dumps(i18n.localize_response(200, {**r, "msg": msg}, self._lang), ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{r["ver"]}"'})
 
     def _delete_account_avatar(self, path: str, who: U.Ident) -> None:
         if self._body() is None:
@@ -4042,10 +4044,10 @@ class Handler(BaseHTTPRequestHandler):
         msg = S.set_user_push(who.name, body)
         removed = not body or ("push" in body and body.get("push") in (None, ""))
         log(f"账号：{who.name} {'删了' if removed else '改了'}自己的推送")
-        return self._json(200, {"msg": msg, "push": S.push_view(who.name, admin=who.role == "admin")})
+        return self._json(200, {"msg": msg, "push": S.push_view(who.name, admin=who.role == "admin", lang=who.lang)})
 
     def _api_push_test(self, act: str, body: dict, who: U.Ident) -> None:
-        return self._json(200, {"msg": S.user_push_test(who.name)})
+        return self._json(200, {"msg": S.user_push_test(who.name, lang=who.lang)})
 
     def _api_users_add(self, act: str, body: dict, who: U.Ident) -> None:
         role = "admin" if body.get("admin") else "user"

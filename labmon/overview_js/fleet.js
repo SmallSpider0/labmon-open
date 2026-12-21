@@ -397,7 +397,7 @@ const fWhat = x => { const a = x.sample || {}, work = (x.work || a.work || []).f
     : work.length ? work.slice(0, 2).map(w => `<span ${tip([w.label, ...(w.names || [])].join("\n"))}>${w.kind === "unknown" ? (langResolved() === "en" ? "? " : "？") : ""}${w.owner && w.owner !== x.holder ? `<b>${esc(w.owner)}</b>${esc(t("admin.fleet_what_owner_sfx"))}` : ""}${esc(w.label)}</span>`).join(t("member.sh_sep_comma")) + (work.length > 2 ? esc(t("admin.fleet_what_more", {n: work.length})) : "")
     : !x.sample ? `<span class="mut">${esc(x.error || t("admin.fleet_not_probed"))}</span>`
     : (a.work || []).length ? `<span class="mut">${esc(x.guard?.status === "ours" ? t("admin.fleet_what_only_ours_ka", {by: actorDisplayName(x.guard.by)}) : t("admin.fleet_what_only_gpu_ka"))}</span>` : `<span class="mut">${esc(t("admin.fleet_no_gpu_proc"))}</span>`; };
-const opName = k => fops().names?.[k] || k;           // 平台操作的中文名（fleetops.OP_NAMES）
+const opName = k => fleetOpLabel(k, fops().names?.[k] || k);
 const fBusy = x => { const op = fops().op; return op?.active && (op.ids || []).includes(x.id) && !renewOpDone(op, x.id) ? `<span class="badge b-warn">${esc(t("admin.fleet_op_busy", {op: opName(op.kind)}))}</span>` : ""; };
 // 保活守护（fleet.guard_state）：这一台现在怎样。卡片的盾牌、抽屉、设置页、提醒条的文字都取它
 const fsnText = k => ({

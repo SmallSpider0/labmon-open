@@ -69,7 +69,10 @@ class NotifyBase:
         patches = [
             mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(LS, "primary", return_value=True),
-            mock.patch.object(S, "_popup", lambda msgs: self.popups.extend(msgs)),
+            mock.patch.object(S, "_popup", lambda msgs, lang: self.popups.extend(
+                (f"{t}: {c}" if lang == "en" else f"{t}：{c}") if t != "labmon" else c
+                for t, c in S._render(msgs, lang)
+            )),
             mock.patch.object(S, "log", lambda m: self.logs.append(m)),
             mock.patch("urllib.request.urlopen", self._urlopen),
         ]
@@ -1180,7 +1183,7 @@ class SessionNotifyCliTest(_SessionFixture, LargeTest):
                     return e.code, json.loads(e.read())
 
             sent_calls = []
-            with mock.patch.object(P, "one", side_effect=lambda c, m, title="labmon": sent_calls.append((c["topic"], title, m))):
+            with mock.patch.object(P, "one", side_effect=lambda c, m, title="labmon", **kw: sent_calls.append((c["topic"], title, m))):
                 self._assert_send_responses(post, tok_amy, tok_boss, sent_calls)
                 self._assert_cli_suppressed(base, tok_amy)
                 self._assert_send_retry(post, tok_boss)
@@ -2184,6 +2187,70 @@ class EncryptedAuditTest(_AuditFixture, LargeTest):
         self.assertEqual(by_key[("bob", "project_alert", "failed", "send_failed")]["error"], "HTTP 500")
         self.assertIn(("boss", "test", "sent", "ok"), by_key)
         self.assertIn(("boss", "test", "failed", "send_failed"), by_key)
+        self.assertEqual((by_key[("amy", "host_lease", "suppressed", "muted")].get("reason_code"),
+                          by_key[("amy", "host_lease", "suppressed", "muted")].get("reason_cat"),
+                          by_key[("amy", "host_lease", "suppressed", "muted")].get("by_user")),
+                         ("cat_disabled", "host_lease", None))
+
+    def test_target_meta_warning_code_and_english_push_helpers(self):
+        from labmon import i18n
+        bark_enc = {"push": "bark", "server": "https://api.day.app", "key": "SECRET1234", "encrypt_key": ENC_KEY, "mute": []}
+        meta = P.target_meta(bark_enc)
+        self.assertEqual(meta, {"kind": "bark", "server": "https://api.day.app", "key_preview": "SEC…34",
+                                "topic_preview": "", "encrypted": True, "has_token": False})
+        short_ntfy = {"push": "ntfy", "server": "https://ntfy.sh", "topic": "abc", "token": "tk-secret", "mute": []}
+        self.assertEqual(P.target_meta(short_ntfy), {"kind": "ntfy", "server": "https://ntfy.sh", "key_preview": "",
+                                                     "topic_preview": "…", "encrypted": False, "has_token": True})
+        self.assertNotIn("SECRET1234", str(meta))
+        self.assertNotIn("tk-secret", str(P.target_meta(short_ntfy)))
+        self.assertEqual(P.split_notice("Alert: server offline at 10:30 https://example.com", lang="en"),
+                         ("Alert", "server offline at 10:30 https://example.com"))
+        self.assertEqual(P.split_notice("10:30 https://example.com failed", lang="en"),
+                         ("labmon", "10:30 https://example.com failed"))
+        long_en = "A" * (P.BODY_MAX + 50)
+        self.assertTrue(P.split_notice(long_en, lang="en")[1].endswith(P.MORE_EN))
+        P.one(bark_enc, "body", title="labmon test", lang="en")
+        form = urllib.parse.parse_qs(self.reqs[-1][0].data.decode())
+        self.assertEqual(form["body"], [P.SEALED_EN])
+        self.assertEqual(P.holiday_table_status(now=_cn_ts(2026, 5, 1, 10, 0))["warning_code"], None)
+        self.assertEqual(P.holiday_table_status(now=_cn_ts(2028, 5, 1, 10, 0))["warning_code"], "expired")
+        bad_ov = self.d / "bad_hol.toml"
+        bad_ov.write_text("[bad\n")
+        self.assertEqual(P.holiday_table_status(now=_cn_ts(2026, 5, 1, 10, 0), holiday_file=bad_ov)["warning_code"], "read_failed")
+        self.assertEqual(
+            i18n.localize_response(200, {"msg": S.set_user_push("boss", {"push": "bark", "bark": {"key": "SECRET1234", "encrypt_key": ENC_KEY}})}, "en"),
+            {"msg": "Saved: sending to Bark https://api.day.app, device key SEC…34, encrypted. Use Test push to verify delivery."},
+        )
+        self.assertEqual(
+            i18n.localize_response(200, {"msg": S.user_push_test("boss", lang="en")}, "en"),
+            {"msg": "Sent to Bark https://api.day.app, device key SEC…34, encrypted. Check your device."},
+        )
+        self.assertEqual(S.push_view("boss")["target_meta"]["key_preview"], "SEC…34")
+
+    def test_notify_test_auto_detected_lang_and_structured_audit(self):
+        from labmon import users as U
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "amy-topic"}})
+        S.set_user_push("bob", {"push": "ntfy", "ntfy": {"topic": "amy-topic"}})
+        with mock.patch.object(U, "notify_langs", return_value={"amy": "en", "bob": "zh-CN"}):
+            S._push_all([("amy", S.user_push("amy")), ("bob", S.user_push("bob"))],
+                        [S._test_notice()], "host_lease")
+        self.assertEqual(len(self.reqs), 2)
+        titles = sorted(json.loads(req.data)["title"] for req, _ in self.reqs)
+        self.assertEqual(titles, ["labmon test", "labmon 试推"])
+        self.reqs.clear()
+        with mock.patch.object(U, "notify_langs", return_value={"amy": "en"}):
+            self.assertEqual(S.notify_test(user="amy"), 0)
+        self.assertEqual(json.loads(self.reqs[0][0].data)["title"], "labmon test")
+        self.assertEqual(self.popups[-1], f"labmon test: {S._test_notice().render('en')}")
+        self.RC.log_notify("amy", "host_lease", result="suppressed", code="no_push", reason=P.NO_PUSH_REASON)
+        self.RC.commit_session_notify("proj-a", "amy", "bob", sent=False, suppressed=True, code="muted", reason="已关闭")
+        rows = self.RC.records(cat="notify")
+        no_push_row = next(r for r in rows if r.get("code") == "no_push")
+        self.assertEqual((no_push_row.get("reason_code"), no_push_row.get("reason_cat"), no_push_row.get("by_user")),
+                         ("no_push", None, None))
+        sess_muted = next(r for r in rows if r["kind"] == "session_notify" and r.get("code") == "muted")
+        self.assertEqual((sess_muted.get("reason_code"), sess_muted.get("reason_cat"), sess_muted.get("by_user"), sess_muted.get("project")),
+                         ("cat_disabled", "session_action", "amy", "proj-a"))
 
 
 if __name__ == "__main__":

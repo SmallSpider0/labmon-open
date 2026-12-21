@@ -466,7 +466,7 @@ def login(name: str | None = None, admin: bool = False, *, never_expire: bool = 
             print(i18n.cli("login_failed", url=s['url'], reason=(js or {}).get('error') or f'HTTP {code}'), file=sys.stderr)
             return 3
         try:
-            label = f"命令行（{socket.gethostname()}）" + ("（管理员）" if admin else "")
+            label = f"CLI ({socket.gethostname()})"
             payload: dict[str, Any] = {"name": label, "scopes": ["admin" if admin else "project"]}
             if admin and never_expire:
                 payload["never_expire"] = True

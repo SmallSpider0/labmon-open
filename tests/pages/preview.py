@@ -109,7 +109,9 @@ def _accounts(U, who: str, *, kind: str = "normal"):
     raw["public"] = U.login("boss", "boss 的假口令", "public", ua["phone"])[0]
     U.login("amy", "amy 的假口令", "lan", ua["win"])
     U.token_add("boss", "部署脚本", ["deploy"])
+    U.token_add("boss", "命令行（lab-box）（管理员）", ["admin"])
     U.token_add("amy", "读数据的脚本", ["read"])
+    U.token_add("amy", "命令行（laptop-01）", ["read"])
     for _ in range(U.FAIL_MAX):                      # bob 连着输错，锁着
         try:
             U.login("bob", "错的", "lan")
@@ -349,14 +351,28 @@ def _write_who_assets(out: Path, kind: str, snap: dict, who, C, S):
         if orig_gemail is not None:
             snap["_google_email"] = orig_gemail if ident.name.lower() == "boss" else f"{ident.name}@example.test"
     cats = P.event_cats(admin=ident.role == "admin")
-    if ident.name == "amy":
+    if ident.name == "boss":
+        sess = {"projects": ["*"], "tz": "Asia/Shanghai", "cn_holidays": True,
+                "windows": [{"days": [1, 2, 3, 4, 5], "start": "00:00", "end": "09:00"},
+                            {"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "24:00"},
+                            {"days": [6, 7], "start": "00:00", "end": "24:00"}]}
+        conf = {"push": "bark", "server": "https://api.day.app", "key": "eHhDemoKeyTf",
+                "encrypt_key": "0123456789abcdef", "mute": [], "session": sess}
+        st = P.allow_session(conf, None)
+        push_obj = {"set": True, "kind": "bark", "server": conf["server"], "encrypted": True, "token": False,
+                    "target": P.target(conf), "target_meta": P.target_meta(conf), "mute": [], "cats": cats,
+                    "session": sess, "session_status": st, "session_quota": {"used": 4, "limit": 100}}
+    elif ident.name == "amy":
         sess = {"projects": ["proj-a"], "tz": "Asia/Shanghai", "cn_holidays": True,
                 "windows": [{"days": [1, 2, 3, 4, 5], "start": "00:00", "end": "09:00"},
                             {"days": [1, 2, 3, 4, 5], "start": "18:30", "end": "24:00"},
                             {"days": [6, 7], "start": "00:00", "end": "24:00"}]}
-        st = P.allow_session({"push": "bark", "server": "https://api.day.app", "key": "abc", "mute": [], "session": sess}, None)
-        push_obj = {"set": True, "kind": "bark", "target": "Bark · abc…xyz", "mute": [], "cats": cats,
-                    "session": sess, "session_status": st}
+        conf = {"push": "ntfy", "server": "https://ntfy.sh", "topic": "labmon-demo-topic",
+                "token": "tk_demo", "mute": ["host_lease"], "session": sess}
+        st = P.allow_session(conf, None)
+        push_obj = {"set": True, "kind": "ntfy", "server": conf["server"], "encrypted": False, "token": True,
+                    "target": P.target(conf), "target_meta": P.target_meta(conf), "mute": ["host_lease"], "cats": cats,
+                    "session": sess, "session_status": st, "session_quota": {"used": 2, "limit": 30}}
     else:
         st = P.allow_session(None, None)
         push_obj = {"set": False, "mute": [], "cats": cats, "session": P.default_session(), "session_status": st}
